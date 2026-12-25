@@ -3496,6 +3496,135 @@ static void test_mpeg_avc_decode_clear_in_vram_mirrors(void) {
     mpeg_finish();
 }
 
+/* ---- a decoder that holds one picture back (#5854) ------------------------------------------
+ * It gives a picture only once the unit after it is in, or when it is drained, as a decoder that
+ * reorders pictures does.  Picture n is a flat 64x64 field of the byte 0x11 * (n + 1).  The test
+ * counts the units the guest took (h264Units) itself, as sceMpegGetAvcAu does. */
+static struct { int submitted, out, eos, fail, asked; } s_hb;
+static int hb_create(void) { memset(&s_hb, 0, sizeof(s_hb)); return 0; }
+static void hb_destroy(int id) { (void)id; }
+static int hb_reset(int id) { (void)id; memset(&s_hb, 0, sizeof(s_hb)); return 0; }
+static int hb_submit(int id, const SrH264AccessUnit *au) {
+    (void)id;
+    if (!au || s_hb.eos) return -1;
+    s_hb.submitted++;
+    return 0;
+}
+static int hb_frame(int id, int eos, const SrH264FrameTarget *target, SrH264FrameInfo *info) {
+    (void)id;
+    s_hb.asked++;
+    if (s_hb.fail) return -1;
+    if (eos) s_hb.eos = 1;
+    if (s_hb.out + (s_hb.eos ? 0 : 1) >= s_hb.submitted) return 0;
+    if (target->kind != SR_H264_TARGET_GUEST || target->frame_width != 64 || target->pixel_mode != 3) return -1;
+    s_hb.out++;
+    if (!sr_guest_fill(target->guest_buffer, (uint8_t)(0x11 * s_hb.out), 64u * 64u * 4u)) return -1;
+    if (info) {
+        info->width = info->height = 64;
+        info->stride = 256;
+        info->native_format = info->delivered_format = SR_H264_PIXEL_8888;
+    }
+    return 1;
+}
+static const SrH264Backend s_hb_backend = {"hold-one-test", hb_create, hb_destroy, hb_reset, hb_submit, hb_frame};
+
+static void test_mpeg_avc_decode_picture_held_back(void) {
+    enum {
+        HB_DESC = 0x08360000u, HB_DATA = 0x08370000u, HB_AU = 0x08380000u, HB_PTR = 0x08390000u,
+        HB_INIT = 0x083a0000u, HB_FRAME = 0x083b0000u, HB_LAST = 0x083c0000u, HB_BYTES = 64u * 64u * 4u,
+    };
+    static const uint8_t au[] = {0x00, 0x00, 0x01, 0x09, 0xf0};
+    const uint32_t decode = 0x0e3c2e9du, stop = 0x740fccd1u;
+    sr_hle_test_register_mpeg_es_handlers();
+    CHECK(sr_h264_select_backend_object(&s_hb_backend), "held-back: the test decoder is selected");
+    MEM_W32(HB_DESC, 0u);
+    CHECK(mpeg_create(HB_DESC, HB_DATA, 0x10000u, 0, 64u, 0, 0) == 0, "held-back: a context");
+    Mpeg *ctx = mpeg_find(HB_DESC);
+    if (!ctx) { CHECK(0, "held-back: the context is found"); goto done; }
+    ctx->streamWidth = ctx->streamHeight = 64u;
+    ctx->pixelMode = 3;
+    ctx->h264 = sr_h264_create();
+    ctx->h264Init = 1;
+    CHECK(ctx->h264 >= 0, "held-back: the test decoder opens");
+    memset(SR_HOST(HB_AU), 0, 24u);
+    MEM_W32(HB_PTR, HB_FRAME);
+
+    MEM_W32(HB_INIT, 0xdeadbeefu);
+    CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == SCE_MPEG_ERROR_NO_DATA &&
+              MEM_R32(HB_INIT) == 0u,
+          "held-back: a decode with no access unit taken keeps its error");
+    ctx->h264Units++;
+    CHECK(sr_h264_submit_au(ctx->h264, au, sizeof(au)) == 0, "held-back: the first unit goes in");
+    MEM_W32(HB_INIT, 0xdeadbeefu);
+    CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == 0u && MEM_R32(HB_INIT) == 0u,
+          "held-back: a decode that only waits for the next unit returns 0 with no picture");
+    ctx->h264Units++;
+    CHECK(sr_h264_submit_au(ctx->h264, au, sizeof(au)) == 0, "held-back: the second unit goes in");
+    MEM_W32(HB_INIT, 0xdeadbeefu);
+    CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == 0u && MEM_R32(HB_INIT) == 1u &&
+              guest_bytes_are(HB_FRAME, HB_BYTES, 0x11u),
+          "held-back: the next decode returns 0 with the first picture");
+
+    /* A decoder that failed is not one that waits: the unit is owed a picture in both. */
+    s_hb.fail = 1;
+    CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == SCE_MPEG_ERROR_NO_DATA &&
+              MEM_R32(HB_INIT) == 0u,
+          "held-back: a decode the decoder failed keeps its error");
+    s_hb.fail = 0;
+
+    /* A stop before the end of the stream does not drain the decoder, which then takes no more. */
+    MEM_W32(HB_PTR, HB_LAST);
+    memset(SR_HOST(HB_LAST), 0xa5, HB_BYTES);
+    MEM_W32(HB_INIT, 0xdeadbeefu);
+    CHECK(guest_mpeg_import(stop, HB_DESC, 64u, HB_PTR, HB_INIT, 0u) == 0u && MEM_R32(HB_INIT) == 0u &&
+              guest_bytes_are(HB_LAST, HB_BYTES, 0xa5u) && !s_hb.eos,
+          "held-back: AvcDecodeStop in mid-stream gives status 0 and leaves the decoder open");
+
+    /* The stream ends with the second unit's picture held.  A destination that cannot take the
+     * whole picture is refused before the decoder is asked, so the picture is not lost. */
+    ctx->streamEnded = 1;
+    const uint32_t small = SR_GUEST_RAM_END - HB_BYTES / 2u;   /* past the arena: a write would crash */
+    CHECK(sr_guest_span_writable(small, HB_BYTES / 2u) && !sr_guest_span_writable(small, HB_BYTES),
+          "held-back: a buffer with room for half a picture");
+    const int asked = s_hb.asked;
+    const uint32_t bad[] = {small, 0u, HB_LAST + 2u};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        MEM_W32(HB_PTR, bad[i]);
+        MEM_W32(HB_INIT, 0xdeadbeefu);
+        CHECK(guest_mpeg_import(stop, HB_DESC, 64u, HB_PTR, HB_INIT, 0u) == SCE_MPEG_ERROR_INVALID_VALUE &&
+                  MEM_R32(HB_INIT) == 0u && s_hb.asked == asked,
+              "held-back: AvcDecodeStop refuses a short, missing or misaligned buffer and keeps the picture");
+    }
+    MEM_W32(HB_PTR, HB_LAST);
+    ctx->ycbcrLag = MPEG_YCBCR_DECODE_LAG;
+    CHECK(guest_mpeg_import(stop, HB_DESC, 64u, HB_PTR, HB_INIT, 0u) == 0u && MEM_R32(HB_INIT) == 0u &&
+              s_hb.asked == asked,
+          "held-back: AvcDecodeStop leaves a picture of the YCbCr path to that path's calls");
+    ctx->ycbcrLag = 0;
+
+    MEM_W32(HB_INIT, 0xdeadbeefu);
+    CHECK(guest_mpeg_import(stop, HB_DESC, 64u, HB_PTR, HB_INIT, 0u) == 0u && MEM_R32(HB_INIT) == 1u &&
+              guest_bytes_are(HB_LAST, HB_BYTES, 0x22u),
+          "held-back: AvcDecodeStop hands over the last picture with status 1");
+    CHECK(ctx->h264Frames == 2 && ctx->picDelivered == 2u && mpeg_pictures_add_up(ctx),
+          "held-back: both pictures are counted as delivered");
+    memset(SR_HOST(HB_LAST), 0xa5, HB_BYTES);
+    MEM_W32(HB_INIT, 0xdeadbeefu);
+    CHECK(guest_mpeg_import(stop, HB_DESC, 64u, HB_PTR, HB_INIT, 0u) == 0u && MEM_R32(HB_INIT) == 0u &&
+              guest_bytes_are(HB_LAST, HB_BYTES, 0xa5u),
+          "held-back: with nothing held AvcDecodeStop gives status 0 and writes no picture");
+    ctx->h264Units++;   /* a unit the drained decoder has no picture for */
+    CHECK(guest_mpeg_import(decode, HB_DESC, HB_AU, 64u, HB_PTR, HB_INIT) == SCE_MPEG_ERROR_NO_DATA &&
+              MEM_R32(HB_INIT) == 0u,
+          "held-back: a decode of a drained decoder keeps its error");
+done:
+    mpeg_finish();
+    (void)sr_h264_select_backend_object(NULL);
+#if defined(SR_H264_FFMPEG)
+    CHECK(sr_h264_select_backend("ffmpeg"), "held-back: the FFmpeg backend is selected again");
+#endif
+}
+
 /* ---- scePsmfPlayer: A/V presentation timing at the guest boundaries (issue #279) -------- */
 
 /* Latch SR_MPEGLOG before the player's first produce call: hle.c caches the flag the first
@@ -4458,6 +4587,137 @@ static void test_player_config_and_break_while_playing(void) {
     CHECK(later && pc_status(AV_PLAYER) == AV_STATUS_PLAYING,
           "psmf-break: after Break the player delivers a later picture and keeps playing (Pts)");
     CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0, "psmf-break: the player is deleted");
+    s_player_image = NULL;
+    s_player_image_size = 0;
+    free(image);
+}
+
+/* Play modes 1 and 2 (#5801).  The loop is the one of pspautotests tests/video/psmfplayer/playmode
+ * (49ed32cd, recorded on a PSP; corroborative, not measured by this project): 100 times read the
+ * movie's time, update, mark the buffer, ask for a picture.  Its rows: mode 1 changed the time 17
+ * times and wrote 32 pictures, mode 2 once and 3.  Mode 0 changed it 49 times and wrote 51 there;
+ * here a picture comes with every call while the movie has one, which stays as it was.  The sound is
+ * read too, which that program does not do: this player's movie stops after some 20 pictures when
+ * nobody takes its sound.
+ *
+ * MUTANT: psmf_mode_picture_due always answers PSMF_DUE_NEXT -- modes 1 and 2 give a picture per call.
+ * MUTANT: copy again from the last display buffer -- the marked bytes come back. */
+#define AV_NID_CHANGE_MODE 0xa3d81169u
+#define PM_BUF_B (GUEST_BUF + 0x40000u)
+#define PM_MARK 0xccccccccu
+#define PM_BYTES (64u * 4u * FIX_H_MBS * 16u)
+typedef struct { int changes, pictures, order, repeats, finished_at; } PmCounts;
+
+/* `rounds` rounds of that loop, or fewer when the movie ends.  The buffer changes with every
+ * round, so a picture given again cannot come from the buffer it was first written to. */
+static PmCounts pm_run(int rounds) {
+    static uint8_t last[PM_BYTES];
+    PmCounts c = {0, 0, 1, 1, -1};
+    CHECK(guest_mpeg_import(AV_NID_GET_CUR_PTS, AV_PLAYER, AV_PTSOUT, 0, 0, 0) == 0, "psmf-playmode: the movie has a time");
+    uint32_t seen = MEM_R32(AV_PTSOUT), shown = seen;
+    int have = 0;
+    for (int i = 0; i < rounds && c.finished_at < 0; i++) {
+        const uint32_t buf = (i & 1) ? PM_BUF_B : GUEST_BUF;
+        (void)guest_mpeg_import(AV_NID_GET_CUR_PTS, AV_PLAYER, AV_PTSOUT, 0, 0, 0);
+        if (MEM_R32(AV_PTSOUT) != seen) { seen = MEM_R32(AV_PTSOUT); c.changes++; }
+        (void)guest_mpeg_import(AV_NID_UPDATE, AV_PLAYER, 0, 0, 0, 0);
+        memset(SR_HOST(GUEST_BUF), 0xcc, PM_BYTES);
+        memset(SR_HOST(PM_BUF_B), 0xcc, PM_BYTES);
+        MEM_W32(AV_VIDEO + 4, buf);
+        const uint32_t r = guest_mpeg_import(AV_NID_GET_VIDEO, AV_PLAYER, AV_VIDEO, 0, 0, 0);
+        if ((r == 0u) != (MEM_R32(buf) != PM_MARK) || (r != 0u && r != AV_ERR_NO_DATA)) c.order = 0;
+        if (r == 0u) {
+            const uint32_t pts = MEM_R32(AV_VIDEO + 8);
+            c.pictures++;
+            if (pts != shown && pts != shown + PSMF_VIDEO_PTS_STEP) c.order = 0;   /* no picture is skipped */
+            if (have && pts == shown && memcmp(SR_HOST(buf), last, PM_BYTES) != 0) c.repeats = 0;
+            memcpy(last, SR_HOST(buf), PM_BYTES);
+            shown = pts;
+            have = 1;
+        }
+        (void)guest_mpeg_import(AV_NID_GET_AUDIO, AV_PLAYER, AV_AUDIO, 0, 0, 0);
+        if (pc_status(AV_PLAYER) == AV_STATUS_FINISHED) c.finished_at = i;
+    }
+    MEM_W32(AV_VIDEO + 4, GUEST_BUF);
+    return c;
+}
+
+static int pm_counts(const char *what, PmCounts c, int changes, int pictures) {
+    if (c.changes == changes && c.pictures == pictures && c.order && c.repeats) return 1;
+    fprintf(stderr, "  %s: %d time changes and %d pictures, want %d and %d; order=%d repeats=%d\n", what,
+            c.changes, c.pictures, changes, pictures, c.order, c.repeats);
+    return 0;
+}
+
+static uint32_t pm_mode(uint32_t mode) {
+    return guest_mpeg_import(AV_NID_CHANGE_MODE, AV_PLAYER, mode, 1u, 0, 0);
+}
+
+static void test_player_play_mode_pace(void) {
+    if (!sr_h264_backend_available()) {
+        media_skip("the pace of the PSMF player's play modes needs an H.264 backend\n");
+        return;
+    }
+    uint32_t size = 0;
+    uint8_t *image = build_psmf_av(&size, AV_LAYOUT_SPLIT);
+    if (!image) { CHECK(0, "psmf-playmode stream builds"); return; }
+    s_player_image = image;
+    s_player_image_size = size;
+    lc_prepare_guest();
+    /* {mode, time changes, pictures} after the first 10 pictures.  The mode 0 run stops at 60
+     * updates, inside the 90-picture movie; its last picture's time is read no more. */
+    static const struct { uint32_t mode; int rounds, changes, pictures; const char *what; } rows[] = {
+        {0u, 60, 59, 60, "psmf-playmode: mode 0 gives a new picture with every call"},
+        {1u, 100, 17, 32, "psmf-playmode: mode 1 gives the recorded 32 pictures and 17 time changes"},
+        {2u, 100, 1, 3, "psmf-playmode: mode 2 gives the recorded 3 pictures and 1 time change"},
+    };
+    for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0 && lc_play_first_picture(AV_PLAYER),
+              "psmf-playmode: the movie plays its first picture");
+        CHECK(pm_counts("before", pm_run(9), 8, 9), "psmf-playmode: the movie plays on");
+        CHECK(pm_mode(rows[i].mode) == 0, "psmf-playmode: the mode is taken");
+        CHECK(pm_counts("row", pm_run(rows[i].rounds), rows[i].changes, rows[i].pictures), rows[i].what);
+        /* Setting the mode again goes on with the same pace, not from its first picture. */
+        if (rows[i].mode == 1u) {
+            int pictures = 0;
+            for (int k = 0; k < 25; k++) {
+                CHECK(pm_mode(1u) == 0, "psmf-playmode: the mode is taken again");
+                pictures += pm_run(1).pictures;
+            }
+            CHECK(pictures == 8, "psmf-playmode: a mode set with every update keeps its pace");
+        }
+        if (rows[i].mode != 0u) {
+            CHECK(pm_mode(0u) == 0 && pm_counts("back", pm_run(20), 19, 20),
+                  "psmf-playmode: back in mode 0 the movie goes on with the next picture, one per call");
+            CHECK(pm_mode(rows[i].mode) == 0 && pm_run(3).pictures == 1,
+                  "psmf-playmode: the mode set anew starts with a new picture");
+        }
+        CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0, "psmf-playmode: the player is deleted");
+    }
+
+    /* The end, and a mode Start sets: a movie in either mode finishes after its last picture. */
+    for (uint32_t mode = 1u; mode <= 2u; mode++) {
+        MEM_W32(AV_CONFIG + 16, mode);
+        CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0 && pm_mode(mode) == AV_ERR_STATUS,
+              "psmf-playmode: a player not started yet refuses a mode");
+        CHECK(lc_play_first_picture(AV_PLAYER), "psmf-playmode: a movie started in the mode shows its first picture");
+        if (mode == 1u) {
+            /* The start's own calls already had the first picture and some updates of the pace. */
+            const PmCounts c = pm_run(100);
+            CHECK(c.order && c.repeats && c.pictures >= 31 && c.pictures <= 33 && c.changes >= 16 && c.changes <= 17,
+                  "psmf-playmode: a movie started in mode 1 plays at its pace");
+        } else {
+            CHECK(pm_mode(0u) == 0 && pm_run(84).pictures == 84 && pm_mode(2u) == 0,
+                  "psmf-playmode: a movie started in mode 2 plays on in mode 0, then steps again");
+        }
+        const PmCounts end = pm_run(1000);
+        CHECK(end.order && end.repeats && end.finished_at >= 0, "psmf-playmode: the movie ends in modes 1 and 2");
+        CHECK(guest_mpeg_import(AV_NID_GET_CUR_PTS, AV_PLAYER, AV_PTSOUT, 0, 0, 0) == 0 &&
+                  (int64_t)MEM_R32(AV_PTSOUT) == av_video_pts(AV_PICTURES - 1),
+              "psmf-playmode: and its last picture was shown");
+        CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0, "psmf-playmode: the player is deleted");
+    }
+    MEM_W32(AV_CONFIG + 16, 0u);
     s_player_image = NULL;
     s_player_image_size = 0;
     free(image);
@@ -7871,13 +8131,15 @@ static void build_atrac_track(uint8_t *t, AtracFuzzTrack *track, int at3) {
     p = atrac_fuzz_chunk(t, at, "fact", fact_size, track);
     uint32_t fact_samples = frames * spf - atrac_fuzz_pick(0u, spf - 1u);
     uint32_t fact_delay = atrac_fuzz_pick(0u, at3 ? 1800u : 4096u);
-    /* From delay 1387 sceAtracSetData accepts a plain AT3 track with an 8-byte fact chunk
-     * only when its samples + delay + 69 fit the data frames (#3703): such a seed keeps its
-     * samples inside the frames, and a one-frame seed, where no sample fits, a lower delay. */
-    if (at3 && fact_size == 8u && fact_delay >= 1387u) {
-        if (frames * spf <= fact_delay + 69u) fact_delay -= 1387u;
-        else if (fact_samples > frames * spf - fact_delay - 69u)
-            fact_samples = frames * spf - fact_delay - 69u;
+    /* With an 8-byte fact chunk the samples, the delay (0 counts as one frame) and the decoder's
+     * own delay must fit the data frames (#3703): such a seed keeps its samples inside them, and
+     * takes a lower delay where none would fit. */
+    if (fact_size == 8u) {
+        const uint32_t held = frames * spf, own = at3 ? 69u : 368u;
+        if (held <= (fact_delay ? fact_delay : spf) + own)
+            fact_delay = 1u + fact_delay % (held - own - 1u);
+        const uint32_t lead = (fact_delay ? fact_delay : spf) + own;
+        if (fact_samples > held - lead) fact_samples = held - lead;
     }
     atrac_put32(t + p, fact_samples);
     atrac_put32(t + p + 4u, fact_delay);
@@ -8385,6 +8647,7 @@ int main(int argc, char **argv) {
     test_mpeg_userdata_imports();
     test_mpeg_csc_swizzled_vram_mirrors();
     test_mpeg_avc_decode_clear_in_vram_mirrors();
+    test_mpeg_avc_decode_picture_held_back();
     test_player_lifecycle_releases_what_it_acquired();
     test_player_get_psmf_info();
     test_player_handle_word();
@@ -8393,6 +8656,7 @@ int main(int argc, char **argv) {
     test_psmf_player_display_in_vram_mirrors();
     test_player_temp_buf_config_and_break_cells();
     test_player_config_and_break_while_playing();
+    test_player_play_mode_pace();
     test_movie_provenance_psmf_player();
     test_movie_provenance_mpeg_csc();
     test_psmf_log_tick_instance_isolation();

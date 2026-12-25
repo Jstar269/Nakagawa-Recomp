@@ -8,7 +8,8 @@ ship in the PSPDEV release archive that ``assets/upstream/pspdev.lock.json`` pin
 program that names one of the corpus's ``git_sources`` comes from that repository at one exact
 commit instead. Either way each file is named here by its Git blob SHA-1 at the pin, and the
 blob ID is recomputed before a build, so other sources than the pin are refused, never used
-silently.
+silently. A program with ``"source": "project"`` is this project's own: its files
+stand beside ``corpus.json``, and only the libraries it links come from the PSPDEV.
 
 Build one guest ELF from an installed copy of the locked PSPDEV release:
 
@@ -61,6 +62,8 @@ FAILURE_CODES_PATH = ROOT / "assets" / "failure_codes.json"
 #: Licences GPL-3.0-or-later can take in (AGENTS.md Section 4); the corpus admits only these.
 COMPATIBLE_LICENSES = frozenset({"BSD-3-Clause", "BSD-2-Clause", "MIT", "Apache-2.0", "Zlib", "CC0-1.0", "Unlicense"})
 MIN_PROGRAMS = 3
+#: A program's ``source`` when its files are tracked beside the corpus file.
+PROJECT_SOURCE = "project"
 
 _SHA1 = re.compile(r"[0-9a-f]{40}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -122,13 +125,18 @@ def _is_contained_relative(path: object) -> TypeGuard[str]:
     return all(part not in ("", ".", "..") for part in path.split("/"))
 
 
-def _check_file_entry(program_id: str, entry: dict[str, Any], seen: set[str], upstream_root: str) -> None:
+def _check_file_entry(program_id: str, entry: dict[str, Any], seen: set[str], upstream_root: str, *,
+                      project: bool = False) -> None:
     path = entry.get("path")
     if not _is_contained_relative(path):
         _fail(f"{program_id}: a file path must be relative and stay inside the samples root: {path!r}")
     if path in seen:
         _fail(f"{program_id}: {path} is listed twice")
     seen.add(path)
+    if project:
+        if set(entry) != {"path"}:
+            _fail(f"{program_id}: {path} is tracked here, so its path is all the corpus says of it")
+        return
     if not _SHA1.fullmatch(str(entry.get("git_blob_sha1", ""))):
         _fail(f"{program_id}: {path} has no 40-hex git_blob_sha1")
     upstream = entry.get("upstream_path")
@@ -229,12 +237,14 @@ def validate(corpus: dict[str, Any], lock: dict[str, Any] | None = None) -> None
         if not isinstance(program_id, str) or not _ID.fullmatch(program_id) or program_id in ids:
             _fail(f"program id {program_id!r} is malformed or repeated")
         ids.add(program_id)
-        if "source" in program and program["source"] not in git_sources:
-            _fail(f"{program_id}: source {program['source']!r} is not one of the corpus's git_sources")
+        project = program.get("source") == PROJECT_SOURCE
+        if "source" in program and not project and program["source"] not in git_sources:
+            _fail(f"{program_id}: source must be {PROJECT_SOURCE!r} or a pinned Git source: {program['source']!r} is "
+                  "not one of the corpus's git_sources")
         upstream_root = "" if "source" in program else "src/samples/"
         seen: set[str] = set()
         for entry in program.get("files", []) + program.get("shared_files", []):
-            _check_file_entry(program_id, entry, seen, upstream_root)
+            _check_file_entry(program_id, entry, seen, upstream_root, project=project)
         sample_dir = program.get("sample_dir")
         if not isinstance(sample_dir, str) or not sample_dir:
             _fail(f"{program_id}: sample_dir is required")
@@ -387,7 +397,7 @@ def build_program(program_id: str, pspdev: Path, out: Path, sources: Path | None
         if not (pspdev / "bin" / tool).is_file():
             _fail(f"PSPDEV installation is missing bin/{tool}")
     source, repository = None, None
-    if "source" in program:
+    if program.get("source", PROJECT_SOURCE) != PROJECT_SOURCE:
         source = corpus["git_sources"][program["source"]]
         if sources is None:
             _fail(f"{program_id}: built from {source['repository']}; pass --sources, the folder fetch wrote")
@@ -396,7 +406,9 @@ def build_program(program_id: str, pspdev: Path, out: Path, sources: Path | None
     with tempfile.TemporaryDirectory(prefix="nk-homebrew-") as temp:
         root = Path(temp)
         for entry in program["files"] + program["shared_files"]:
-            if source is not None and repository is not None:
+            if program.get("source") == PROJECT_SOURCE:
+                data = (CORPUS_PATH.parent / entry["path"]).read_bytes()
+            elif source is not None and repository is not None:
                 data = _pinned_blob(entry, source["commit"], repository)
             else:
                 data = _pinned_source(entry, samples_root)
@@ -837,7 +849,7 @@ def smoke(program_ids: list[str], pspdev: Path, work: Path, sources: Path | None
     for program in programs:
         if (work / program["id"]).exists():
             _fail(f"{program['id']}: --work already holds a result for it; remove that folder or name another")
-        if "source" in program and sources is None:
+        if program.get("source", PROJECT_SOURCE) != PROJECT_SOURCE and sources is None:
             _fail(f"{program['id']}: needs --sources, the folder the fetch command wrote")
     if problems := host_problems(pspdev):
         print("HOMEBREW_SMOKE status=BLOCKED needs=" + "; ".join(problems))

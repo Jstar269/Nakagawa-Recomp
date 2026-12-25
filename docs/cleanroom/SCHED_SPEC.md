@@ -238,9 +238,14 @@ VBLANK ends late by at most the slice (100 us on the deterministic clock, 10 ms 
 whose deadline is at or past the next VBLANK can still end up to a display period late, because
 that step is a whole period and not a move to the VBLANK's edge (project decision, #1296: a
 100 us device wait used to cost a whole display period whenever its thread was the only one).
+A step can reach a deadline that readies nobody, such as a timer whose handler wakes no thread. The
+scheduler then goes round again, as on the paced clock, while a wake-up is still ahead (project
+decision, #4083: it used to end the run there).
 When every waiting thread has an untimed wait and only an enabled guest VBLANK handler could still
 ready one, the run goes on for up to 64 guest VBLANKs on which a handler ran and no thread became
 ready, then ends by name as without a handler (project decision, #5926).
+A thread that is ready but suspended counts as waiting in both rules: a timer's or a VBLANK's handler
+may still resume it (project decision, #4083, #5926; no PSP measurement of a resume from a handler).
 
 ### 3.5 Sleep/wakeup banking and join
 
