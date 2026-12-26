@@ -13527,9 +13527,10 @@ static void run_sas_mix(int emulated) {
    turn JPCSP's values into measured ones. A disc mpeg.prx calls sceVideocodec, sceMpegbase and
    sceAudiocodec; this case calls the same exports after sceUtilityLoadAvModule(AVCODEC, MPEGBASE),
    the way run_mpeg_ycbcr does, and unloads both at the end. Every input is synthetic and held in
-   memory: a baseline H.264 stream of three IDR access units whose every macroblock is I_PCM (the
-   fixture tests/native/psmf_media_selftest.c builds, here with textured samples so a band byte names
-   its source sample). Nothing is written but the case's host0 log; no PSMF, no Memory Stick file.
+   memory: a Main profile H.264 stream of three IDR access units in the form of the project's PSP movie, which
+   a PSP decodes through sceMpeg (hle-mpeg-ycbcr, boot 416): one grey with three macroblocks of textured
+   plain samples. The first stream was refused (0x80628001, boot 414): baseline, 3-byte start codes, every
+   macroblock plain, about 190 KB a picture. The vc-v-* rows change one of its properties back at a time. Nothing is written but the case's host0 log; no PSMF, no Memory Stick file.
 
    The context is the one sceMpegCreate hands the library: a zeroed block whose word at +16 points at
    a zeroed output struct (Open writes through it), plus at +44, +48 and +80 the zeroed structs the
@@ -13561,7 +13562,7 @@ static void run_sas_mix(int emulated) {
      at ctx+16), -yuv (48 words at ctx+44), -b3 (32 words at ctx+48), -sei (48 words at ctx+80) and
      -bands (the 8 band addresses, then per band: readable, FNV-1a of its bytes, non-zero byte
      count) follow. A band is read through the uncached mirror and only when it lies in user RAM or
-     VRAM; luma bands 0..3 are 32640 bytes and chroma bands 4..7 16320 bytes, the 480x272 geometry
+     VRAM (the band rows of a picture elsewhere are PASS with zero words, and -bands says why); luma bands 0..3 are 32640 bytes and chroma bands 4..7 16320 bytes, the 480x272 geometry
      (JPCSP's rule), and for AU a0 the bytes follow as vc-dW-a0-bB-cNN records of 120 words each.
    - Between the d480 AUs and its teardown (item 4): vc-csc-init (CscInit(512): the return and time;
      the coefficient registers are not readable from user mode, so their effect is read from the
@@ -13579,6 +13580,13 @@ static void run_sas_mix(int emulated) {
      zeroed 65-word context for codec 0x1000, 0x1001 and 0x1002, then for 0x1000 with the 16-bit
      value 0x5c5c or 0x5c28 at byte 40 as sceMpegCreate leaves it: 67 words, out0 the return, out1
      the time, out2..out66 the 65 context words.
+   - vc-v-<shape> (12 words, last because one of them can stay in the firmware): one access unit on a fresh d480
+     context, for the stream above (same) and for it with 3-byte start codes (start3), the baseline
+     profile (baseline), level 3.0 (level30), picture order type 0 (order0) or every macroblock plain
+     (plain): out0 a bit for each of Open, GetEDRAM, Init and SetMemory that returned 0, out1 whether Decode
+     ran, out2 its return, out3 its time, out4 the context word at +8, out5 the access unit's size, out6..out8 the
+     output struct's words at +0, +8 and +12, out9 the first band address, out10 the return of Stop and
+     out11 that of Delete.
    - vc-unload (5 words: the two unload returns, wedged, helper-thread failures, loaded), vcodec-words-done
      (out0: the number of records before it). */
 #define VCW_TEST_ID "PSP-VCODEC-001"
@@ -13687,7 +13695,8 @@ static int s_vcw_wedged;
 static int s_vcw_thread_failures;
 static SceUID s_vcw_sema = -1;
 
-/* ---- the synthetic stream: baseline H.264, every macroblock I_PCM ---------------------------- */
+/* ---- the synthetic stream: Main profile H.264, one grey with three plain macroblocks ---------- */
+/* VCW_STREAM_BEGIN */
 
 typedef struct {
     unsigned char *d;
@@ -13746,8 +13755,24 @@ static void vcw_byte_out(VcwOut *o, unsigned char b) {
     else o->over = 1;
 }
 
+/* The form of the stream. s_vcw_same is the one a PSP decodes; each other shape changes one member. */
+typedef struct {
+    const char *name;
+    unsigned char profile, constraints, level;
+    int start3;     /* 3-byte start codes */
+    int order0;     /* pic_order_cnt_type 0 instead of 2 */
+    int plain;      /* every macroblock I_PCM */
+} VcwShape;
+static const VcwShape s_vcw_shapes[] = {
+    {"same", 77u, 0x40u, 21u, 0, 0, 0},     {"start3", 77u, 0x40u, 21u, 1, 0, 0},
+    {"baseline", 66u, 0u, 21u, 0, 0, 0},    {"level30", 77u, 0x40u, 30u, 0, 0, 0},
+    {"order0", 77u, 0x40u, 21u, 0, 1, 0},   {"plain", 77u, 0x40u, 21u, 0, 0, 1},
+};
+#define VCW_SHAPES (sizeof(s_vcw_shapes) / sizeof(s_vcw_shapes[0]))
+
 /* An Annex-B NAL unit: start code, header, the RBSP with emulation prevention. */
-static void vcw_nal(VcwOut *o, unsigned char hdr, const VcwBits *rbsp) {
+static void vcw_nal(VcwOut *o, unsigned char hdr, const VcwBits *rbsp, const VcwShape *shape) {
+    if (!shape->start3) vcw_byte_out(o, 0);
     vcw_byte_out(o, 0);
     vcw_byte_out(o, 0);
     vcw_byte_out(o, 1);
@@ -13764,77 +13789,94 @@ static void vcw_nal(VcwOut *o, unsigned char hdr, const VcwBits *rbsp) {
     }
 }
 
-/* One access unit: an access-unit delimiter, on picture 0 the SPS and PPS, then one IDR slice whose
-   every macroblock is I_PCM (frame_num 0 and an alternating idr_pic_id, as consecutive IDR pictures
-   need). Samples run 1..254 and depend on the macroblock index, so no two macroblocks match.
+/* Whether the macroblock at (x, y) holds plain samples. */
+static int vcw_is_plain(const VcwShape *shape, uint32_t x, uint32_t y) {
+    return shape->plain || (x == y && (x == 0u || x == 1u || x == 6u));
+}
+
+/* One access unit: an access-unit delimiter, the SPS and PPS, then one IDR slice (frame_num 0 and an
+   alternating idr_pic_id, as consecutive IDR pictures need). Its macroblocks are intra 16x16 with DC
+   prediction and no residual, which gives one grey, or plain samples (I_PCM), which run 1..254 and depend on
+   the macroblock index. The deblocking filter is off, so they stay as given.
    Returns the byte count, or 0 when the stream does not fit. */
 static uint32_t vcw_build_au(unsigned char *dst, uint32_t cap, int picture, uint32_t w_mbs, uint32_t h_mbs,
-                             unsigned seed) {
-    static const unsigned char aud[5] = {0, 0, 1, 0x09, 0x10};
+                             unsigned seed, const VcwShape *shape) {
     VcwOut out = {dst, cap, 0, 0};
-    for (unsigned i = 0; i < sizeof(aud); i++) vcw_byte_out(&out, aud[i]);
     unsigned char small[64];
     VcwBits w = {small, sizeof(small), 0, 0, 0, 0};
-    if (picture == 0) {
-        vcw_u(&w, 66u, 8);          /* profile_idc: baseline */
-        vcw_u(&w, 0u, 8);           /* constraint flags */
-        vcw_u(&w, 30u, 8);          /* level_idc 3.0 */
-        vcw_ue(&w, 0u);             /* seq_parameter_set_id */
-        vcw_ue(&w, 0u);             /* log2_max_frame_num_minus4 */
-        vcw_ue(&w, 0u);             /* pic_order_cnt_type */
-        vcw_ue(&w, 0u);             /* log2_max_pic_order_cnt_lsb_minus4 */
-        vcw_ue(&w, 1u);             /* max_num_ref_frames */
-        vcw_bit(&w, 0);             /* gaps_in_frame_num_value_allowed_flag */
-        vcw_ue(&w, w_mbs - 1u);     /* pic_width_in_mbs_minus1 */
-        vcw_ue(&w, h_mbs - 1u);     /* pic_height_in_map_units_minus1 */
-        vcw_bit(&w, 1);             /* frame_mbs_only_flag */
-        vcw_bit(&w, 1);             /* direct_8x8_inference_flag */
-        vcw_bit(&w, 0);             /* frame_cropping_flag */
-        vcw_bit(&w, 0);             /* vui_parameters_present_flag */
-        vcw_trailing(&w);
-        vcw_nal(&out, 0x67, &w);
-        w.n = 0;
-        w.acc = 0;
-        w.bits = 0;
-        vcw_ue(&w, 0u);             /* pic_parameter_set_id */
-        vcw_ue(&w, 0u);             /* seq_parameter_set_id */
-        vcw_bit(&w, 0);             /* entropy_coding_mode_flag: CAVLC */
-        vcw_bit(&w, 0);             /* bottom_field_pic_order_in_frame_present_flag */
-        vcw_ue(&w, 0u);             /* num_slice_groups_minus1 */
-        vcw_ue(&w, 0u);             /* num_ref_idx_l0_default_active_minus1 */
-        vcw_ue(&w, 0u);             /* num_ref_idx_l1_default_active_minus1 */
-        vcw_bit(&w, 0);             /* weighted_pred_flag */
-        vcw_u(&w, 0u, 2);           /* weighted_bipred_idc */
-        vcw_ue(&w, 0u);             /* pic_init_qp_minus26 */
-        vcw_ue(&w, 0u);             /* pic_init_qs_minus26 */
-        vcw_ue(&w, 0u);             /* chroma_qp_index_offset */
-        vcw_bit(&w, 0);             /* deblocking_filter_control_present_flag */
-        vcw_bit(&w, 0);             /* constrained_intra_pred_flag */
-        vcw_bit(&w, 0);             /* redundant_pic_cnt_present_flag */
-        vcw_trailing(&w);
-        vcw_nal(&out, 0x68, &w);
-    }
+    vcw_u(&w, 0u, 3);           /* primary_pic_type: I */
+    vcw_trailing(&w);
+    vcw_nal(&out, 0x09, &w, shape);
+    w.n = 0;
+    vcw_u(&w, shape->profile, 8);
+    vcw_u(&w, shape->constraints, 8);
+    vcw_u(&w, shape->level, 8);
+    vcw_ue(&w, 0u);             /* seq_parameter_set_id */
+    vcw_ue(&w, 0u);             /* log2_max_frame_num_minus4 */
+    vcw_ue(&w, shape->order0 ? 0u : 2u);   /* pic_order_cnt_type */
+    if (shape->order0) vcw_ue(&w, 0u);     /* log2_max_pic_order_cnt_lsb_minus4 */
+    vcw_ue(&w, 1u);             /* max_num_ref_frames */
+    vcw_bit(&w, 0);             /* gaps_in_frame_num_value_allowed_flag */
+    vcw_ue(&w, w_mbs - 1u);     /* pic_width_in_mbs_minus1 */
+    vcw_ue(&w, h_mbs - 1u);     /* pic_height_in_map_units_minus1 */
+    vcw_bit(&w, 1);             /* frame_mbs_only_flag */
+    vcw_bit(&w, 1);             /* direct_8x8_inference_flag */
+    vcw_bit(&w, 0);             /* frame_cropping_flag */
+    vcw_bit(&w, 0);             /* vui_parameters_present_flag */
+    vcw_trailing(&w);
+    vcw_nal(&out, 0x27, &w, shape);
+    w.n = 0;
+    vcw_ue(&w, 0u);             /* pic_parameter_set_id */
+    vcw_ue(&w, 0u);             /* seq_parameter_set_id */
+    vcw_bit(&w, 0);             /* entropy_coding_mode_flag: CAVLC */
+    vcw_bit(&w, 0);             /* bottom_field_pic_order_in_frame_present_flag */
+    vcw_ue(&w, 0u);             /* num_slice_groups_minus1 */
+    vcw_ue(&w, 0u);             /* num_ref_idx_l0_default_active_minus1 */
+    vcw_ue(&w, 0u);             /* num_ref_idx_l1_default_active_minus1 */
+    vcw_bit(&w, 0);             /* weighted_pred_flag */
+    vcw_u(&w, 0u, 2);           /* weighted_bipred_idc */
+    vcw_ue(&w, 0u);             /* pic_init_qp_minus26 */
+    vcw_ue(&w, 0u);             /* pic_init_qs_minus26 */
+    vcw_ue(&w, 0u);             /* chroma_qp_index_offset */
+    vcw_bit(&w, 1);             /* deblocking_filter_control_present_flag */
+    vcw_bit(&w, 0);             /* constrained_intra_pred_flag */
+    vcw_bit(&w, 0);             /* redundant_pic_cnt_present_flag */
+    vcw_trailing(&w);
+    vcw_nal(&out, 0x28, &w, shape);
     VcwBits s = {s_vcw_rbsp, sizeof(s_vcw_rbsp), 0, 0, 0, 0};
     unsigned char pcm[256 + 64 + 64];
     vcw_ue(&s, 0u);                       /* first_mb_in_slice */
-    vcw_ue(&s, 2u);                       /* slice_type: I */
+    vcw_ue(&s, 7u);                       /* slice_type: I, all slices of the picture */
     vcw_ue(&s, 0u);                       /* pic_parameter_set_id */
     vcw_u(&s, 0u, 4);                     /* frame_num */
     vcw_ue(&s, (uint32_t)(picture % 2));  /* idr_pic_id */
-    vcw_u(&s, 0u, 4);                     /* pic_order_cnt_lsb */
+    if (shape->order0) vcw_u(&s, 0u, 4);  /* pic_order_cnt_lsb */
     vcw_bit(&s, 0);                       /* no_output_of_prior_pics_flag */
     vcw_bit(&s, 0);                       /* long_term_reference_flag */
     vcw_ue(&s, 0u);                       /* slice_qp_delta */
+    vcw_ue(&s, 1u);                       /* disable_deblocking_filter_idc */
     for (uint32_t mb = 0; mb < w_mbs * h_mbs; mb++) {
-        for (uint32_t i = 0; i < (uint32_t)sizeof(pcm); i++)
-            pcm[i] = (unsigned char)(1u + (seed + i * 7u + mb * 29u) % 254u);
-        vcw_ue(&s, 25u);                  /* mb_type: I_PCM */
-        vcw_raw(&s, pcm, (uint32_t)sizeof(pcm));
+        const uint32_t x = mb % w_mbs, y = mb / w_mbs;
+        if (vcw_is_plain(shape, x, y)) {
+            for (uint32_t i = 0; i < (uint32_t)sizeof(pcm); i++)
+                pcm[i] = (unsigned char)(1u + (seed + i * 7u + mb * 29u) % 254u);
+            vcw_ue(&s, 25u);              /* mb_type: I_PCM */
+            vcw_raw(&s, pcm, (uint32_t)sizeof(pcm));
+            continue;
+        }
+        vcw_ue(&s, 3u);                   /* mb_type: I_16x16, DC, no coefficients */
+        vcw_ue(&s, 0u);                   /* intra_chroma_pred_mode: DC */
+        vcw_ue(&s, 0u);                   /* mb_qp_delta */
+        if ((x > 0u && vcw_is_plain(shape, x - 1u, y)) || (y > 0u && vcw_is_plain(shape, x, y - 1u)))
+            vcw_u(&s, 3u, 6);             /* coeff_token "none" beside plain samples */
+        else
+            vcw_u(&s, 1u, 1);
     }
     vcw_trailing(&s);
-    vcw_nal(&out, 0x65, &s);
+    vcw_nal(&out, 0x25, &s, shape);
     return (out.over || w.over || s.over) ? 0u : out.n;
 }
+/* VCW_STREAM_END */
 
 static uint32_t vcw_fnv(const volatile unsigned char *p, uint32_t n) {
     uint32_t hash = 2166136261u;
@@ -14086,7 +14128,8 @@ static void vcw_au_records(int emulated, const char *tag, unsigned k, int ran, i
     vcw_record(emulated, id, ran, rc, out, 32u);
 }
 
-/* The bytes of the 8 bands of AU a0 in 120-word records. */
+/* The bytes of the 8 bands of AU a0 in 120-word records. SKIP when the decode did not run or was refused; zero
+   words when a band is not readable from user mode (its -bands word). */
 static void vcw_band_dump(int emulated, const char *tag, int ran, int rc) {
     for (unsigned b = 0; b < 8u; b++) {
         const uint32_t len = vcw_band_bytes(b);
@@ -14106,7 +14149,7 @@ static void vcw_band_dump(int emulated, const char *tag, int ran, int rc) {
                 }
             }
             (void)snprintf(id, sizeof(id), "vc-%s-a0-b%u-c%02u", tag, b, (unsigned int)c);
-            vcw_record(emulated, id, readable, rc, out, VCW_BAND_CHUNK_WORDS);
+            vcw_record(emulated, id, ran && rc == 0, rc, out, VCW_BAND_CHUNK_WORDS);
         }
     }
 }
@@ -14211,7 +14254,8 @@ static void vcw_decode_cells(int emulated, uint32_t w_mbs, const char *tag, int 
     /* The input: three IDR access units, each one picture of its own sample seed. */
     memset(out, 0, sizeof(out));
     for (unsigned k = 0; k < VCW_AUS; k++) {
-        s_vcw_au_size[k] = vcw_build_au(s_vcw_au[k], VCW_AU_CAP, (int)k, w_mbs, VCW_H_MBS, 200u - 80u * k);
+        s_vcw_au_size[k] = vcw_build_au(s_vcw_au[k], VCW_AU_CAP, (int)k, w_mbs, VCW_H_MBS, 200u - 80u * k,
+                                        &s_vcw_shapes[0]);
         s_vcw_au_fnv[k] = s_vcw_au_size[k] ? vcw_fnv(s_vcw_au[k], s_vcw_au_size[k]) : 0u;
     }
     const int built = s_vcw_au_size[0] && s_vcw_au_size[1] && s_vcw_au_size[2];
@@ -14288,6 +14332,65 @@ static void vcw_decode_cells(int emulated, uint32_t w_mbs, const char *tag, int 
     vcw_teardown(emulated, prefix, 0, decoded && ok[2], ok[1], ok[0] || ok[2] || ok[3]);
 }
 
+/* ---- which property of a stream the decoder needs ------------------------------------------------- */
+
+static void vcw_shape_cells(int emulated) {
+    static const int ops[4] = {VCW_OP_OPEN, VCW_OP_EDRAM, VCW_OP_INIT, VCW_OP_SETMEM};
+    for (unsigned n = 0; n < VCW_SHAPES; n++) {
+        char id[96], step[64];
+        uint32_t out[12], us = 0;
+        int rc = 0, ran = 0, ok = 0;
+        memset(out, 0, sizeof(out));
+        const uint32_t size = vcw_build_au(s_vcw_au[0], VCW_AU_CAP, 0, 30u, VCW_H_MBS, 200u, &s_vcw_shapes[n]);
+        vcw_ctx_reset();
+        s_vcw_ctx[VCW_W(44)] = (uint32_t)(uintptr_t)s_vcw_yuv;
+        s_vcw_ctx[VCW_W(48)] = (uint32_t)(uintptr_t)s_vcw_b3;
+        s_vcw_ctx[VCW_W(60)] = 4u;
+        s_vcw_ctx[VCW_W(80)] = (uint32_t)(uintptr_t)s_vcw_sei;
+        for (unsigned s = 0; s < 4u; s++) {
+            if (s == 3u) {
+                s_vcw_ctx[VCW_W(64)] = 480u;
+                s_vcw_ctx[VCW_W(68)] = VCW_H_MBS * 16u;
+                s_vcw_ctx[VCW_W(72)] = 2u;
+            }
+            (void)snprintf(step, sizeof(step), "v-%s-%u", s_vcw_shapes[n].name, s);
+            if (vcw_run(emulated, step, ops[s], s_vcw_ctx, 0, NULL, NULL, &rc, &us) && rc == 0) ok |= 1 << s;
+        }
+        rc = 0;
+        us = 0;
+        if (ok == 15 && size != 0u) {
+            memset(s_vcw_es, 0, sizeof(s_vcw_es));
+            memcpy(s_vcw_es, s_vcw_au[0], size);
+            s_vcw_ctx[VCW_W(36)] = (uint32_t)(uintptr_t)s_vcw_es & 0x0fffffffu;
+            s_vcw_ctx[VCW_W(40)] = size;
+            (void)snprintf(step, sizeof(step), "v-%s-decode", s_vcw_shapes[n].name);
+            ran = vcw_run(emulated, step, VCW_OP_DECODE, s_vcw_ctx, 0, NULL, NULL, &rc, &us);
+        }
+        out[0] = (uint32_t)ok;
+        out[1] = (uint32_t)ran;
+        out[2] = (uint32_t)rc;
+        out[3] = us;
+        out[4] = s_vcw_ctx[VCW_W(8)];
+        out[5] = size;
+        out[6] = s_vcw_b2[0];
+        out[7] = s_vcw_b2[2];
+        out[8] = s_vcw_b2[3];
+        out[9] = s_vcw_yuv[0];
+        const int decode_rc = rc;
+        int stop_rc = 0, delete_rc = 0;
+        (void)snprintf(step, sizeof(step), "v-%s-stop", s_vcw_shapes[n].name);
+        if (ran) (void)vcw_run(emulated, step, VCW_OP_STOP, s_vcw_ctx, 0, NULL, NULL, &stop_rc, &us);
+        (void)snprintf(step, sizeof(step), "v-%s-release", s_vcw_shapes[n].name);
+        if (ok & 2) (void)vcw_run(emulated, step, VCW_OP_RELEASE, s_vcw_ctx, 0, NULL, NULL, &rc, &us);
+        (void)snprintf(step, sizeof(step), "v-%s-delete", s_vcw_shapes[n].name);
+        if (ok & 13) (void)vcw_run(emulated, step, VCW_OP_DELETE, s_vcw_ctx, 0, NULL, NULL, &delete_rc, &us);
+        out[10] = (uint32_t)stop_rc;
+        out[11] = (uint32_t)delete_rc;
+        (void)snprintf(id, sizeof(id), "vc-v-%s", s_vcw_shapes[n].name);
+        vcw_record(emulated, id, ran, decode_rc, out, 12u);
+    }
+}
+
 /* ---- item 5: sceAudiocodecCheckNeedMem -------------------------------------------------------------- */
 
 static void vcw_audio_cells(int emulated) {
@@ -14344,6 +14447,7 @@ static void run_vcodec_words(int emulated) {
     vcw_decode_cells(emulated, 29u, "d464", 0);
     vcw_type_cells(emulated, 1);
     vcw_audio_cells(emulated);
+    vcw_shape_cells(emulated);
 
     /* A wedged call leaves its helper terminated mid-call: the modules stay loaded then. */
     if (!s_vcw_wedged) {

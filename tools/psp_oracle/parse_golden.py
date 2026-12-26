@@ -3771,7 +3771,7 @@ _register_campaign_probe(
 # output structs and band summaries, AU a0's eight band buffers in 120-word chunks, for d480 the
 # CscInit and CscAvc cells (four pixel modes, the first 8192 bytes of each in 128-word chunks) and
 # the teardown; the type 1 cells, after the decode contexts because type 1's Open is refused on a
-# PSP-3000 (boot 149); the five CheckNeedMem cells; the unload record. Every step record is 34
+# PSP-3000 (boot 149); the five CheckNeedMem cells; one decode for each shape of the stream; the unload record. Every step record is 34
 # words (return, microseconds, 32 context words).
 VCODEC_STEP_WORDS = 34
 VCODEC_CHUNK_WORDS = 120
@@ -3783,6 +3783,7 @@ VCODEC_AUS = 3
 VCODEC_AU_ROWS = (("ctx", VCODEC_STEP_WORDS), ("b2", 32), ("yuv", 48), ("b3", 32), ("sei", 48),
                   ("bands", 32))
 VCODEC_AC_CELLS = ("1000", "1001", "1002", "1000-p5c5c", "1000-p5c28")
+VCODEC_SHAPES = ("same", "start3", "baseline", "level30", "order0", "plain")
 
 
 def _vcodec_type_rows(codec_type: int) -> tuple[tuple[str, int], ...]:
@@ -3820,6 +3821,7 @@ VCODEC_WORDS_ROWS = (
     *_vcodec_decode_rows("d464", False),
     *_vcodec_type_rows(1),
     *((f"vc-ac-{cell}", 67) for cell in VCODEC_AC_CELLS),
+    *((f"vc-v-{shape}", 12) for shape in VCODEC_SHAPES),
     ("vc-unload", 5),
 )
 _register_campaign_probe(

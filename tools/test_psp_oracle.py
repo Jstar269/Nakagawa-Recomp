@@ -4308,15 +4308,15 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertIn("sceUtilityUnloadAvModule(PSP_AV_MODULE_MPEGBASE)", section)
         self.assertIn("sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC)", section)
         self.assertIn('vcw_record(emulated, "vcodec-words-done", 1, 0, done, 1u);', section)
-        # The registered stream: strict, 976 records before the done record.
+        # The registered stream: strict, 982 records before the done record.
         spec, counts = CAMPAIGN_PROBE_CASES["vcodec-words"]
         self.assertEqual(spec.test_id, "PSP-VCODEC-001")
         self.assertEqual(spec.terminal_case, "vcodec-words-done")
         self.assertEqual(_campaign_completeness_contract("vcodec-words"), "strict-golden-sequence")
         self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "vcodec-words").name,
                          "vcodec_words_log.txt")
-        self.assertEqual(len(spec.semantic_cases), 976)
-        self.assertEqual(len(set(spec.semantic_cases)), 976)
+        self.assertEqual(len(spec.semantic_cases), 982)
+        self.assertEqual(len(set(spec.semantic_cases)), 982)
         self.assertEqual(spec.semantic_cases[0], "vc-load")
         self.assertEqual(spec.semantic_cases[-1], "vc-unload")
         # The step records are 34 words, the band chunks 120, the converted rows 128; the three
@@ -4353,10 +4353,50 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertLess(cases.index("vc-t0-delete"), cases.index("vc-d480-input"))
         self.assertLess(cases.index("vc-d464-delete"), cases.index("vc-t1-open-c0"))
         self.assertLess(cases.index("vc-t1-delete"), cases.index("vc-ac-1000"))
+        # One decode for each shape of the stream, last: one of them can stay in the firmware.
+        shapes = re.findall(r'\{"([a-z0-9]+)", \d+u, ', section)
+        self.assertEqual(cases[-7:], [*(f"vc-v-{shape}" for shape in shapes), "vc-unload"])
+        self.assertEqual({counts[f"vc-v-{shape}"] for shape in shapes}, {12})
+        self.assertIn("vcw_record(emulated, id, ran, decode_rc, out, 12u);", section)
+        # A band the program cannot read is no missing record; a refused decode is.
+        self.assertIn("vcw_record(emulated, id, ran && rc == 0, rc, out, VCW_BAND_CHUNK_WORDS);", section)
         teardown = section[section.index("static void vcw_teardown("):section.index("/* ---- item 1:")]
         self.assertIn("const int wanted[3] = {stop_ok, edram_ok, delete_ok};", teardown)
         self.assertEqual(section.count("ok[0] || ok[2] || ok[3]);"), 2)
         self.assertNotIn("ok[1], ok[0]);", section)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_the_vcodec_stream_has_the_form_a_psp_decodes(self) -> None:
+        """The first stream was refused on a PSP (boot 414). This one has the form of the movie of
+        hle-mpeg-ycbcr (boot 416): a picture of 0x6a6 bytes. Each other shape changes one property."""
+        probe = (self.root / "tests" / "fixtures" / "psp_oracle" / "probe.c").read_text(encoding="utf-8")
+        source = probe[probe.index("/* VCW_STREAM_BEGIN */"):probe.index("/* VCW_STREAM_END */")]
+        with tempfile.TemporaryDirectory(prefix="nk-vcodec-") as tmp:
+            Path(tmp, "stream.c").write_text(
+                "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n#define VCW_AU_CAP (224u * 1024u)\n"
+                "static unsigned char s_vcw_rbsp[VCW_AU_CAP], au[VCW_AU_CAP];\n" + source +
+                "int main(int argc, char **argv) {\n    (void)argc;\n"
+                "    const uint32_t n = vcw_build_au(au, VCW_AU_CAP, 0, 30u, 17u, 200u, &s_vcw_shapes[argv[1][0] - '0']);\n"
+                "    return fwrite(au, 1, n, stdout) != n || (uint32_t)(argv[1][0] - '0') >= VCW_SHAPES;\n}\n",
+                encoding="utf-8")
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-o", f"{tmp}/stream", f"{tmp}/stream.c"],
+                           check=True)
+            same, start3, baseline, level30, order0, plain = (
+                subprocess.run([f"{tmp}/stream", str(n)], stdout=subprocess.PIPE, check=True, timeout=60).stdout
+                for n in range(6))
+        units = same.split(b"\x00\x00\x00\x01")
+        self.assertEqual([unit[:1].hex() for unit in units], ["", "09", "27", "28", "25"])
+        self.assertEqual(units[2][1:4], bytes((77, 0x40, 21)))
+        self.assertEqual(len(same), 0x6A6)
+        self.assertEqual(start3, same.replace(b"\x00\x00\x00\x01", b"\x00\x00\x01"))
+        self.assertEqual(baseline, same.replace(units[2][:4], bytes((0x27, 66, 0, 21))))
+        self.assertEqual(level30, same.replace(units[2][:4], bytes((0x27, 77, 0x40, 30))))
+        ordered = order0.split(b"\x00\x00\x00\x01")
+        self.assertEqual((ordered[1], ordered[3]), (units[1], units[3]))
+        self.assertEqual(ordered[2][:4], units[2][:4])
+        self.assertNotEqual(ordered[2], units[2])
+        self.assertEqual(plain.split(b"\x00\x00\x00\x01")[:4], units[:4])
+        self.assertGreater(len(plain), 30 * 17 * 384)
 
     def test_vcodec_csc_geometry_fail_record_keeps_raw_dimensions_without_a_return_value(self) -> None:
         meta = META.format(source="psp", model="synthetic", firmware="test",

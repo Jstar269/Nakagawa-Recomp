@@ -8652,7 +8652,7 @@
       "id": "PSP-VCODEC-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as the fixed-shape case 160 Media Engine boundary stream over synthetic AVC access units. No hardware run is cited.",
+      "evidence_note": "Built as the fixed-shape case 160 Media Engine boundary stream over synthetic AVC access units. The run of 2026-12-26 (boot 414) refused every picture of the first stream and is not acceptance-eligible; the stream was replaced after it, so the cells remain NOT_RUN.",
       "group": "media",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
