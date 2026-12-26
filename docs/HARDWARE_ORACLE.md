@@ -5032,12 +5032,22 @@ picture, which has a time stamp, and -1 for the later ones, which have none.
 
 **Sizes and Init** (480x272 in all): mode 1 `0x2FD80` bytes, mode 2 `0x80`, mode 3 `0x2FD00`; modes 0, 4 and -1 `0x806101FE`. Mode 3 answers for wider
 pictures too: 480x288 `0x32A00`, 496x272 and 512x272 `0x33000`, 720x480 `0x7E900`. Init in mode 1 writes the header with the eight plane pointers
-(`yc-m1-after-init`). In mode 2 it writes 2 into words 4 to 11 and 0 into the rest of the 128 bytes (`yc-m2-after-init`). In mode 3 it fills the buffer with a black
+(`yc-m1-after-init`). In mode 2 it writes all 128 bytes: 2 into words 4 to 11 and 0 into words 0 to 3 and 12 to 15; the row lists no more words (`yc-m2-after-init`). In mode 3 it fills the buffer with a black
 frame, `0x10` for 480x272 bytes and `0x80` for the rest (`yc-m3-after-init`; the checksum of such a frame is the recorded one).
 
 **Decoding.** The decoder gives a picture one call late: the first call after Create answers 0 with no picture, for `sceMpegAvcDecodeYCbCr`
 (`yc-m1-decode-1`, `yc-m2-decode-1`) and, after `sceMpegAvcDecodeStopYCbCr`, for `sceMpegAvcDecode` too (`yc-direct-1`). Each stop gave one more picture
 (`yc-m1-stop`, `yc-m2-stop`, `yc-direct-stop`). `yc-csc-full`, `yc-direct-picture` and `yc-m2-csc` show the pictures 1, 3 and 0 of the movie, exactly.
+
+The recorded checksums (32-bit FNV-1a), which the media self-test holds. For a picture it runs over the 512x272 pixels of four bytes, which were filled with `0x5A`
+before; for the frame of mode 3 over the buffer from byte 128 on.
+
+| Row | Checksum | Pixels at (0, 0), (16, 16), (20, 20) and (100, 100) |
+| --- | --- | --- |
+| `yc-csc-full` (mode 1, picture 1) | `0x621FAE29` | `0x90`, `0x722C00`, `0xA05A0F`, `0x278A00` |
+| `yc-direct-picture` (picture 3) | `0x66A07AE2` | `0x92`, `0x742E00`, `0xA35C11`, `0x2A8C00` |
+| `yc-m2-csc` (mode 2, picture 0) | `0xB9D9CA63` | `0x8F`, `0x712A00`, `0x9F590E`, `0x268900` |
+| `yc-m3-after-init` | `0xD684E7C5` | |
 
 **Mode 2 holds a picture.** Its 128 bytes have no plane pointer, and `sceMpegAvcCsc` still converts the real picture (`yc-m2-csc`). The capture of boot 145 read
 a black one there. Its movie was private; a movie that starts black gives the same record, so that capture does not show that nothing is converted.
