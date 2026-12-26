@@ -308,6 +308,26 @@ NkMemstickCollisionResult nk_memstick_savedata_move_resume(const char *saves_roo
                                                            size_t max_groups,
                                                            bool *complete);
 
+/* Resume in steps, for progress and Cancel between groups, with one full check for the whole
+ * run instead of one a step (#3511). The caller holds the stick lock from open to close, and
+ * promotes with nk_memstick_prepare_shared, which reads every old folder and copy again.
+ * open loads the frozen plan and its log and verifies nothing. The first step verifies all old
+ * folders and all copies the log counts as done, so a run trusts nothing an earlier one left.
+ * Later steps compare the names, sizes and times of the old folders with those seen before that
+ * check, and read the folders again when any differs: every step of a move with a few dozen
+ * saves, about 32 times over a larger one, and always after the last group. Each save is still
+ * verified before and after its copy, and each copy is read back. A step that fails makes the
+ * next one verify everything again. */
+typedef struct NkMemstickMoveRun NkMemstickMoveRun;
+NkMemstickCollisionResult nk_memstick_savedata_move_run_open(const char *saves_root,
+                                                             NkMemstickMoveRun **out);
+/* The groups done and all of them, as nk_memstick_savedata_move_progress counts them. */
+void nk_memstick_savedata_move_run_progress(const NkMemstickMoveRun *run, size_t *groups_done,
+                                            size_t *groups_total);
+NkMemstickCollisionResult nk_memstick_savedata_move_run_step(NkMemstickMoveRun *run,
+                                                             size_t max_groups, bool *complete);
+void nk_memstick_savedata_move_run_close(NkMemstickMoveRun *run);
+
 /* Inspect one title's legacy PSP/SAVEDATA folders in a READY layout. This only
  * reads. COPIED with an empty unit name means there is nothing to bring in.
  * A present unit is the next offer, or the last confirmed offer if interrupted.
@@ -391,7 +411,7 @@ NkMemstickSharedResult nk_memstick_prepare_shared(const char *saves_root,
                                                    const char *written_by,
                                                    char *err, size_t err_size);
 /* The step-wise first move: nk_memstick_prepare_shared up to the frozen plan, without copying.
- * MOVING then means the caller copies with nk_memstick_savedata_move_resume in bounded steps
+ * MOVING then means the caller copies in bounded steps (nk_memstick_savedata_move_run_step)
  * and calls nk_memstick_prepare_shared once the copy is complete, which verifies and promotes
  * the stick. A stick already renamed into place is promoted here, so READY needs no copy. */
 NkMemstickSharedResult nk_memstick_open_shared(const char *saves_root,
@@ -451,6 +471,9 @@ bool nk_memstick_savedata_move_set_aside_pending(const char *saves_root);
 /* Test builds only: the next set-aside stops, as a process ended there would, once `renames`
  * of its renames are done (3: after the last, before the marker is removed). -1 turns it off. */
 void nk_memstick_test_stop_set_aside_after(int renames);
+/* Test builds only: the bytes of save files read since the last call, for every hash and copy
+   of a unit (#3511). */
+uint64_t nk_memstick_test_take_payload_bytes(void);
 #endif
 
 /* The frozen first-move plan, and the same old folders scanned again now, as the copy's own
