@@ -31695,8 +31695,7 @@ static void hle_loose_unlink(const char *link) {
 #ifdef _WIN32
     rmdir(link);
 #else
-    struct stat st;
-    if (lstat(link, &st) == 0 && S_ISLNK(st.st_mode)) unlink(link);
+    unlink(link);   /* removes the name itself; a folder that stands there makes it fail */
 #endif
 }
 
