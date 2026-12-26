@@ -3811,6 +3811,67 @@ _register_campaign_probe(
 AUDIO_CHAN_CASES = tuple(f"audio-chan-{cell}" for cell in ("free", "config", "volume", "len", "busy", "time", "end"))
 _register_campaign_probe("audio-chan", "PSP-HLE-AUDIO-CHAN-001", dict.fromkeys(AUDIO_CHAN_CASES, 16))
 
+# sas-rev and sas-rev-set (224 and 225, probe.c): #3413 and #5864, in run_sas_rev's order. A cell has 16 words, a piece
+# of the packed sample stream 64.
+SAS_REV_CELLS = ("off", *(f"t{t}-{side}" for t in (0, 1, 2, 6, 7, 8, 4, 3, 5) for side in "lr"))
+SAS_REV_STREAM_RECORDS = 1200
+SAS_REV_SET_CELLS = (
+    *(f"t{t}-d{delay:03d}-f{feedback:03d}" for t in (6, 7)
+      for delay in (0, 1, 32, 64, 127) for feedback in (0, 64, 127) if (delay, feedback) != (64, 64)),
+    *(f"t{t}-any-{end}" for t in (0, 1, 2, 3, 4, 5, 8) for end in ("low", "high")),
+    "evol-half", "evol-left", "evol-one",
+    *(f"switch-{kind}-{on}" for kind in ("t0", "off") for on in ("none", "dry", "wet", "both")),
+    "later-t0", "later-t4", "later-t6", "small-t0", "small-t4", "level-t0", "level-t4", "level-t8",
+    "again-t4", "other-t4", "dry-t4", "loud-t0",
+    *(f"noise-{value:02d}" for value in range(63, -1, -1)),
+)
+SAS_REV_SET_STREAM_RECORDS = 640
+
+
+def _sas_rev_counts(case: str, cells: Sequence[str], stream_records: int) -> dict[str, int]:
+    return {f"{case}-load": 4, **{f"{case}-{cell}": 16 for cell in cells},
+            **{f"{case}-s{n:04d}": 64 for n in range(stream_records)}}
+
+
+_register_campaign_probe("sas-rev", "PSP-SAS-009", _sas_rev_counts("sas-rev", SAS_REV_CELLS, SAS_REV_STREAM_RECORDS))
+_register_campaign_probe(
+    "sas-rev-set", "PSP-SAS-010", _sas_rev_counts("sas-rev-set", SAS_REV_SET_CELLS, SAS_REV_SET_STREAM_RECORDS)
+)
+
+
+def sas_rev_frames(words: Sequence[int], start_bit: int, frames: int) -> list[tuple[int, int]]:
+    """Unpacks ``frames`` stereo frames from the sample stream of sas-rev or sas-rev-set (see run_sas_rev)."""
+    bit = start_bit
+
+    def take(count: int) -> int:
+        nonlocal bit
+        value = 0
+        for _ in range(count):
+            if bit >= len(words) * 32:
+                raise ProtocolError("sas-rev: the sample stream ends inside a cell")
+            value = value << 1 | (words[bit // 32] >> (31 - bit % 32)) & 1
+            bit += 1
+        return value
+
+    out: list[tuple[int, int]] = []
+    while len(out) < frames:
+        width = take(5)
+        if width == 17:
+            out.extend([(0, 0)] * (32 * (take(8) + 1)))
+            continue
+        sides = []
+        for side in range(2):
+            if side:
+                width = take(5)
+            if width > 16:
+                raise ProtocolError(f"sas-rev: a sample cannot have {width} bits")
+            raw = [take(width) for _ in range(32)]
+            sides.append([value - (1 << width) if width and value >> (width - 1) else value for value in raw])
+        out.extend(zip(*sides, strict=True))
+    if len(out) != frames:
+        raise ProtocolError("sas-rev: a run of silence goes past the cell")
+    return out
+
 # sas-adsr (152, probe.c): the #1296 envelope heights. probe.c's k_sas_adsr_pairs (9 SimpleADSR
 # pairs, 1024 grains each), k_sas_adsr_mode_rows (32 SetADSRmode rows, 16 grains each) and
 # k_sas_adsr_runs (name and on + off grains), in order; heights are 16 per record.

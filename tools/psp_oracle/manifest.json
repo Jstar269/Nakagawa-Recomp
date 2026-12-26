@@ -8749,6 +8749,38 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-SAS-009",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 224: the whole samples of a click through each of the nine SAS effect types, sent left and sent right. No hardware run is cited.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": ["__sceSasRevType", "__sceSasRevParam", "__sceSasRevEVOL", "__sceSasRevVON", "__sceSasSetVolume", "__sceSasCore"],
+      "diagnostic_case_ids": ["sas-rev"],
+      "case_ids": ["sas-rev-*"],
+      "invariant": "Synthetic VAG sounds; the samples are recorded whole, packed without loss, and none is asserted as a PSP result.",
+      "issues": [3413],
+      "risk": "low; synthetic audio data and probe-owned buffers only; no wait, and no cell starts after 170 seconds",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
+      "id": "PSP-SAS-010",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 225: the SAS effects with other delays, feedbacks, volumes, switches and sounds, and the noise at all 64 clock values. No hardware run is cited.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": ["__sceSasRevType", "__sceSasRevParam", "__sceSasRevEVOL", "__sceSasRevVON", "__sceSasSetVolume", "__sceSasCore", "__sceSasSetNoise"],
+      "diagnostic_case_ids": ["sas-rev-set"],
+      "case_ids": ["sas-rev-set-*"],
+      "invariant": "Synthetic VAG sounds and the library's own noise; the samples are recorded whole, packed without loss, and none is asserted as a PSP result.",
+      "issues": [3413, 5864],
+      "risk": "low; synthetic audio data and probe-owned buffers only; no wait, and no cell starts after 170 seconds",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-VCODEC-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",
