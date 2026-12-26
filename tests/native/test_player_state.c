@@ -9713,6 +9713,75 @@ static void test_build_identity_matches_the_python_digest(void) {
     printf("[PLAYER_STATE_TEST] package build identity matches package_cache.py PASS\n");
 }
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+/* #4820: before the digest reads the files one by one, each is opened once ahead of it; on Windows
+ * those opens overlap, so Defender's scans do. The digest is the same with and without them. */
+#if defined(_WIN32) || defined(_WIN64)
+static volatile LONG s_source_opens, s_source_opens_active, s_source_opens_peak;
+static void source_open_hook(bool entering) {
+    if (!entering) {
+        InterlockedDecrement(&s_source_opens_active);
+        return;
+    }
+    InterlockedIncrement(&s_source_opens);
+    LONG active = InterlockedIncrement(&s_source_opens_active);
+    for (LONG peak = s_source_opens_peak; active > peak; peak = s_source_opens_peak) {
+        if (InterlockedCompareExchange(&s_source_opens_peak, active, peak) == peak) break;
+    }
+    Sleep(3);
+}
+#else
+static long s_source_opens, s_source_opens_peak;   /* in turn on one thread */
+static void source_open_hook(bool entering) {
+    if (entering) s_source_opens++;
+    s_source_opens_peak = 1;
+}
+#endif
+
+static void test_build_identity_opens_sources_side_by_side(void) {
+    enum { SOURCES = 64 };
+    char root[NATIVE_TEST_PATH_MAX + 64];
+    snprintf(root, sizeof(root), "%s%cbuild-identity-many", native_test_get_root(),
+             nk_platform_path_separator());
+    static const char *const tools[] = {"tools/analyze.py", "tools/analyze_cfg.py",
+                                        "tools/codegen.py", "tools/title_codegen_plan.py"};
+    for (size_t i = 0; i < sizeof(tools) / sizeof(tools[0]); i++) {
+        write_tree_file(root, tools[i], "tool\n");
+    }
+    for (int i = 0; i < SOURCES; i++) {
+        char relative[64], text[64];
+        snprintf(relative, sizeof(relative), "src/rt/part%d/file%02d.c", i % 4, i);
+        snprintf(text, sizeof(text), "int value%d;\n", i);
+        write_tree_file(root, relative, text);
+    }
+    NkPackageBuildIdentity alone, opened_ahead;
+    nk_title_manifest_test_source_opens(1, source_open_hook);
+    assert(nk_title_manifest_source_build_identity(root, &alone));
+    assert(s_source_opens == 0);
+    nk_title_manifest_test_source_opens(4, source_open_hook);
+    assert(nk_title_manifest_source_build_identity(root, &opened_ahead));
+    nk_title_manifest_test_source_opens(0, NULL);
+    assert(s_source_opens == SOURCES && "every source is opened once ahead of the digest");
+#if defined(_WIN32) || defined(_WIN64)
+    assert(s_source_opens_peak >= 2 && "the opens overlap");
+#else
+    assert(s_source_opens_peak == 1);
+#endif
+    assert(nk_package_build_identity_equal(&alone, &opened_ahead));
+    assert(test_remove_tree(root));
+    printf("[PLAYER_STATE_TEST] the build identity is the same with its sources opened ahead PASS\n");
+}
+#endif
+
+/* Files hashed so far; 0 in a build without the seam, where only the state is checked. */
+static size_t files_hashed(void) {
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    return nk_title_manifest_test_hashed_files();
+#else
+    return 0;
+#endif
+}
+
 static void scan_outdated(PlayerApp *app, const char *version) {
     PlayerOutdatedScan *scan = (PlayerOutdatedScan *)calloc(1, sizeof(*scan));
     assert(scan != NULL);
@@ -11102,6 +11171,41 @@ static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, c
     assert(player_app_build_queue_place(app, game->disc_id, NULL) == 2);
     assert(player_app_build_queue_resume(app));
 
+    /* #4820: a queue the last session left waits for the first scan to say which packages are
+       still outdated: it neither hashes the source tree itself nor drops the entry. In the first
+       frame the scan is only requested (player_loop_start); it runs from the end of that frame. */
+    const bool scan_requested = app->outdated.scan_requested;
+    for (int running = 0; running < 2; ++running) {
+        size_t hashed = files_hashed();
+        int waiting = queue->count;
+        app->outdated.identity_known = false;
+        app->outdated.scan_requested = running == 0;
+        app->outdated.scan_running = running == 1;
+        player_app_rebuild_queue_step(app);
+        assert(queue->active && queue->count == waiting && !app->build_session.is_building);
+        assert(queue->entries[0].state == PLAYER_REBUILD_PENDING && queue->entries[0].pinned);
+        assert(!app->outdated.identity_known && files_hashed() == hashed);
+        app->outdated.scan_running = false;
+        app->outdated.scan_requested = scan_requested;
+        app->outdated.identity_known = true;
+    }
+    {
+        /* No scan is due and none gave an identity (no source tree was found, or it could not be
+           read): the queue has no answer to wait for. It lets both rebuilds go and still does not
+           hash the source tree on the launcher's thread. */
+        const PlayerRebuildQueue waiting = *queue;
+        size_t hashed = files_hashed();
+        app->outdated.identity_known = false;
+        app->outdated.scan_requested = false;
+        player_app_rebuild_queue_step(app);
+        assert(!app->outdated.identity_known && files_hashed() == hashed);
+        assert(!app->build_session.is_building && queue->count == 0 && !queue->active);
+        *queue = waiting;
+        app->outdated.scan_requested = scan_requested;
+        app->outdated.identity_known = true;
+        assert(player_app_rebuild_queue_save(app));
+    }
+
     /* Build Ace first, while PLAY still selects Authentic. Then switch to Ace
        before Authentic starts. Neither check may adopt the other package. */
     uint64_t previous = 0;
@@ -11296,6 +11400,19 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
     app->request_launch = false;
     assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
     assert(!app->request_launch);
+    {
+        /* #4820: before the first scan has read this player's own identity, PLAY starts the game
+           and never hashes the source tree on the launcher's thread. */
+        size_t hashed = files_hashed();
+        app->outdated.reminder_visible = false;
+        app->outdated.identity_known = false;
+        assert(player_app_request_play(app, 0) && app->request_launch);
+        assert(!player_app_rebuild_reminder_visible(app) && !app->outdated.identity_known);
+        assert(files_hashed() == hashed);
+        app->outdated.identity_known = true;
+        app->request_launch = false;
+        assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
+    }
     {
         /* --prepare keeps or rebuilds each of the two on its own age. */
         assert(player_app_selected_package_outdated(app, game));
@@ -34892,6 +35009,9 @@ int main(int argc, char **argv) {
     test_ignored_argument_text_is_shown_visibly();
     test_second_start_says_what_it_did_not_do();
     test_build_identity_matches_the_python_digest();
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    test_build_identity_opens_sources_side_by_side();
+#endif
     test_git_snapshot_sees_a_second_change();
     test_package_build_lifecycle(self_executable);
     test_remove_tools_waits_for_package_build();
