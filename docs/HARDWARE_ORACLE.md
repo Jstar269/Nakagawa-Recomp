@@ -1793,7 +1793,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *Not established: `sceKernelLibcGettimeofday`'s seconds.* out2 is 0: its seconds, read after `sceKernelLibcTime`'s, were
     neither the same nor one more. The word is 0 as well when they are one less or when the call left the time record at
     the 0 it held before, and out3, microseconds under a million, is 1 for that too. The row cannot tell these apart.
-    `tt-libc-time` of `hle-thread-time-calls` and `libcptr-day` of `hle-libc-pointers` record the words themselves.
+    `tt-libc-time` of `hle-thread-time-calls` records the words themselves: there the seconds are `sceKernelLibcTime`'s since
+    midnight UTC, which reads 0 here too.
   - *`sceIoRename`,* in a folder of the probe's own: to a free name 0; to a taken one `0x80010011`; of a missing file
     `0x80010002`; to `ms0:/NKRENAME2/D.BIN`, a folder that does not exist, 0, and the file is then `D.BIN` in its own folder.
     This is the rule of `PSP-HLE-IO-NAMES-001` (#5620) on another boot.
