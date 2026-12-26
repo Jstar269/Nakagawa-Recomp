@@ -9635,6 +9635,7 @@ __asm__(MV_LIBRARY("mv_scePsmfPlayer", "scePsmfPlayer")
         MV_STUB("mv_scePsmfPlayer", 0xE792CD94, nkPlayerReleasePsmf)
         MV_STUB("mv_scePsmfPlayer", 0x46F61F8B, nkPlayerGetVideoData)
         ".text\n");
+uint32_t nkMpegFinish(void);
 uint32_t nkPlayerCreate(void **player, void *data);
 uint32_t nkPlayerDelete(void **player);
 uint32_t nkPlayerSetPsmfCB(void **player, const char *path);
@@ -9667,6 +9668,8 @@ static uint32_t pp_create(const uint32_t *a)
     uint32_t data[3] = {(uint32_t)s_pp_buffer, a[0], a[1]};
     return nkPlayerCreate(&s_pp_player, data);
 }
+static uint32_t pp_mpeg_init(const uint32_t *a) { (void)a; return nkMpegInit(); }
+static uint32_t pp_mpeg_finish(const uint32_t *a) { (void)a; return nkMpegFinish(); }
 static uint32_t pp_temp(const uint32_t *a) { return nkPlayerSetTempBuf(&s_pp_player, s_pp_temp, a[0]); }
 static uint32_t pp_config(const uint32_t *a) { return nkPlayerConfigPlayer(&s_pp_player, (int)a[0], (int)a[1]); }
 static uint32_t pp_set(const uint32_t *a) { return nkPlayerSetPsmfCB(&s_pp_player, (const char *)a[0]); }
@@ -9874,6 +9877,10 @@ static int hle_run(void)
     pp_named_modules();
     const int movie = pp_write_movie();
 
+    /* Without sceMpegInit, as a PSP refused it (boot 406); every other row is after it. */
+    (void)pp_row("pp-create-no-init", pp_create, PP_BUFFER_BYTES, 0x20u, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-mpeg-init", pp_mpeg_init, 0, 0, 0, 0, 0, 0, 0);
+
     /* Create: a buffer one byte under the size the runtime accepts, priorities outside its range, a
        good one, and a second one over the live player. */
     (void)pp_row("pp-create-small", pp_create, 0x285800u - 1u, 0x20u, 0, 0, 0, 0, 0);
@@ -9881,12 +9888,10 @@ static int hle_run(void)
     (void)pp_row("pp-create-prio-high", pp_create, PP_BUFFER_BYTES, 0x6Eu, 0, 0, 0, 0, 0);
     (void)pp_row("pp-create", pp_create, PP_BUFFER_BYTES, 0x20u, 0, 0, 0, 0, 0);
 
-    /* Created, no movie yet. */
+    /* Created, no movie yet. This player makes the whole way to the end of the movie; what could spoil it
+       (Stop, Break and Release too early, a missing file, a refused start) is asked of the next one. */
     (void)pp_plain("pp-init-update", nkPlayerUpdate);
     (void)pp_go("pp-init-start", 0x0Eu, 0u, 0u);
-    (void)pp_plain("pp-init-stop", nkPlayerStop);
-    (void)pp_plain("pp-init-break", nkPlayerBreak);
-    (void)pp_plain("pp-init-release", nkPlayerReleasePsmf);
     (void)pp_plain("pp-init-audio-size", nkPlayerGetAudioOutSize);
     static const int config[][2] = {{0, 0}, {0, 1}, {0, 2}, {0, -1}, {1, -2}, {1, -1}, {1, 0}, {1, 4}, {2, 0}, {-1, 0}, {1, 3}};
     static const char *const config_rows[] = {"pp-config-loop-0", "pp-config-loop-1", "pp-config-loop-2", "pp-config-loop-neg",
@@ -9899,20 +9904,14 @@ static int hle_run(void)
     (void)pp_row("pp-temp", pp_temp, PP_TEMP_BYTES, 0, 0, 0, 0, 0, 0);
     (void)pp_row("pp-temp-twice", pp_temp, PP_TEMP_BYTES, 0, 0, 0, 0, 0, 0);
 
-    /* The movie: a file that is not there, ours, and ours again. */
-    (void)pp_row("pp-set-missing", pp_set, (uint32_t)"host0:/nk_probe_no_movie.pmf", 0, 0, 0, 0, 0, 0);
+    /* The movie, twice. */
     (void)pp_row("pp-set", pp_set, (uint32_t)PP_MOVIE_PATH, 0, 0, 0, 0, 0, 0);
     (void)pp_row("pp-set-twice", pp_set, (uint32_t)PP_MOVIE_PATH, 0, 0, 0, 0, 0, 0);
 
     /* The movie is set, not started. */
     (void)pp_row("pp-standby-temp", pp_temp, PP_TEMP_BYTES, 0, 0, 0, 0, 0, 0);
     (void)pp_plain("pp-standby-update", nkPlayerUpdate);
-    (void)pp_plain("pp-standby-stop", nkPlayerStop);
-    (void)pp_plain("pp-standby-break", nkPlayerBreak);
     (void)pp_plain("pp-standby-audio-size", nkPlayerGetAudioOutSize);
-    (void)pp_go("pp-start-codec", 0x0Bu, 0u, 0u);
-    (void)pp_go("pp-start-stream", 0x0Eu, 9u, 0u);
-    (void)pp_go("pp-start-mode", 0x0Eu, 0u, 9u);
 
     /* Playing. */
     (void)pp_go("pp-start", 0x0Eu, 0u, 0u);
@@ -9945,6 +9944,22 @@ static int hle_run(void)
     (void)pp_row("pp-gone-set", pp_set, (uint32_t)PP_MOVIE_PATH, 0, 0, 0, 0, 0, 0);
     (void)pp_go("pp-gone-start", 0x0Eu, 0u, 0u);
 
+    /* A second player for the early and refused calls. */
+    (void)pp_row("pp-state-create", pp_create, PP_BUFFER_BYTES, 0x20u, 0, 0, 0, 0, 0);
+    (void)pp_plain("pp-init-release", nkPlayerReleasePsmf);
+    (void)pp_plain("pp-init-stop", nkPlayerStop);
+    (void)pp_plain("pp-init-break", nkPlayerBreak);
+    (void)pp_row("pp-state-temp", pp_temp, PP_TEMP_BYTES, 0, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-set-missing", pp_set, (uint32_t)"host0:/nk_probe_no_movie.pmf", 0, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-state-set", pp_set, (uint32_t)PP_MOVIE_PATH, 0, 0, 0, 0, 0, 0);
+    (void)pp_go("pp-start-codec", 0x0Bu, 0u, 0u);
+    (void)pp_go("pp-start-stream", 0x0Eu, 9u, 0u);
+    (void)pp_go("pp-start-mode", 0x0Eu, 0u, 9u);
+    (void)pp_plain("pp-standby-stop", nkPlayerStop);
+    (void)pp_plain("pp-standby-break", nkPlayerBreak);
+    (void)pp_go("pp-state-start", 0x0Eu, 0u, 0u);
+    (void)pp_plain("pp-state-delete", nkPlayerDelete);
+
     /* The riskiest last: deleted while the movie plays, and created over a live player. */
     (void)pp_row("pp-again-create", pp_create, PP_BUFFER_BYTES, 0x20u, 0, 0, 0, 0, 0);
     (void)pp_row("pp-again-temp", pp_temp, PP_TEMP_BYTES, 0, 0, 0, 0, 0, 0);
@@ -9954,6 +9969,7 @@ static int hle_run(void)
     (void)pp_row("pp-third-create", pp_create, PP_BUFFER_BYTES, 0x20u, 0, 0, 0, 0, 0);
     (void)pp_row("pp-create-over", pp_create, PP_BUFFER_BYTES, 0x20u, 0, 0, 0, 0, 0);
     (void)pp_plain("pp-delete-last", nkPlayerDelete);
+    (void)pp_row("pp-mpeg-finish", pp_mpeg_finish, 0, 0, 0, 0, 0, 0, 0);
 
     if (s_pp_linked) {
         (void)sceIoRemove(PP_MOVIE_PATH);

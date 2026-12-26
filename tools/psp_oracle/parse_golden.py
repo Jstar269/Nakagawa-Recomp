@@ -2124,21 +2124,24 @@ _register_campaign_probe(
 # carries the status right after it, whether the player word is set and the call's microseconds. Every
 # player row is SKIP on a console where no module brings the library.
 HLE_PSMF_PLAYER_CALLS = (
-    "pp-create-small", "pp-create-prio-low", "pp-create-prio-high", "pp-create",
-    *(f"pp-init-{call}" for call in ("update", "start", "stop", "break", "release", "audio-size")),
+    "pp-create-no-init", "pp-mpeg-init", "pp-create-small", "pp-create-prio-low", "pp-create-prio-high", "pp-create",
+    *(f"pp-init-{call}" for call in ("update", "start", "audio-size")),
     *(f"pp-config-{value}" for value in ("loop-0", "loop-1", "loop-2", "loop-neg", "pixel-neg2", "pixel-neg1",
                                          "pixel-0", "pixel-4", "key-2", "key-neg", "pixel-3")),
-    "pp-temp-small", "pp-temp", "pp-temp-twice", "pp-set-missing", "pp-set", "pp-set-twice",
-    *(f"pp-standby-{call}" for call in ("temp", "update", "stop", "break", "audio-size")),
-    "pp-start-codec", "pp-start-stream", "pp-start-mode", "pp-start", "pp-start-twice",
+    "pp-temp-small", "pp-temp", "pp-temp-twice", "pp-set", "pp-set-twice",
+    *(f"pp-standby-{call}" for call in ("temp", "update", "audio-size")),
+    "pp-start", "pp-start-twice",
     *(f"pp-playing-{call}" for call in ("update", "audio-size", "config", "temp")),
     "pp-play",
     "pp-played-update", "pp-played-break", "pp-break-twice", "pp-stop", "pp-stop-twice", "pp-restart", "pp-restop",
     "pp-release", "pp-release-twice", "pp-delete",
     *(f"pp-gone-{call}" for call in ("delete", "update", "stop", "break", "release", "audio-size", "config", "temp",
                                      "set", "start")),
+    "pp-state-create", "pp-init-release", "pp-init-stop", "pp-init-break", "pp-state-temp", "pp-set-missing",
+    "pp-state-set", "pp-start-codec", "pp-start-stream", "pp-start-mode", "pp-standby-stop", "pp-standby-break",
+    "pp-state-start", "pp-state-delete",
     "pp-again-create", "pp-again-temp", "pp-again-set", "pp-again-start", "pp-delete-playing", "pp-third-create",
-    "pp-create-over", "pp-delete-last",
+    "pp-create-over", "pp-delete-last", "pp-mpeg-finish",
 )
 HLE_PSMF_PLAYER_ROWS = (
     ("pp-load", 4), ("pp-console-modules", 13), ("pp-named-modules", 3), ("pp-movie", 1),
