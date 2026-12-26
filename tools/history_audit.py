@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
+from functools import cached_property
 import json
 from pathlib import Path
 import re
@@ -98,56 +99,102 @@ MIN_CHARACTERS_PER_REPLACEMENT = 20
 REPLACEMENT_CHARACTER = chr(0xFFFD)
 
 
-# Literal prefilters for the content signatures. Each helper returns exactly the verdict
-# of the regex it names: the literal it checks is part of every possible match, so a text
-# without it cannot match and the regex is skipped. A case-insensitive pattern is checked
-# against the lowercased text. No case-insensitive literal contains an i, because the dotless
-# i does not lowercase to i, and the long s (U+017F) is spelled out where a word needs it,
-# so no match is ever lost. The API-token literals are case-sensitive, so they are checked
-# as written.
-def _has_api_token(text: str) -> bool:
-    if (
-        not any(prefix in text for prefix in ("ghp_", "gho_", "ghr_", "ghs_", "ghu_"))
-        and "github_pat_" not in text and "sk_live_" not in text and "AKIA" not in text
-    ):
-        return False
-    return API_TOKEN_PATTERN.search(text) is not None
+#: The characters outside ASCII that ``re.IGNORECASE`` matches with an ASCII letter: the dotted
+#: capital and dotless small i, the long s and the Kelvin sign.
+ASCII_LETTER_FORMS = (("\u0130", b"i"), ("\u0131", b"i"), ("\u017f", b"s"), ("\u212a", b"k"))
 
 
-def _has_windows_user_path(text: str) -> bool:
-    if ":\\" not in text:  # every match has a drive colon and then a backslash
-        return False
-    return WINDOWS_USER_PATH.search(text) is not None
+def _fold_case(data: bytes) -> bytes:
+    """``data`` with every form of an ASCII letter that ``re.IGNORECASE`` accepts made lowercase."""
+    folded = data.lower()
+    if not folded.isascii():
+        for form, letter in ASCII_LETTER_FORMS:
+            folded = folded.replace(form.encode("utf-8"), letter)
+    return folded
 
 
-def _has_onedrive_path(text: str, lowered: str) -> bool:
-    if "onedr" not in lowered:  # every match contains "OneDr" in some letter case
-        return False
-    return ONEDRIVE_PATH.search(text) is not None
+class Content:
+    """The bytes of one blob or commit message, and the two forms the signatures search."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self.folded = _fold_case(data)
+
+    @cached_property
+    def text(self) -> str | None:
+        """The decoded text, or None for a binary.
+
+        Path, root, repository and vocabulary signatures are not run over binary blobs:
+        replacement decoding turns random bytes (for example public lookup tables)
+        into plausible path text. A NUL byte marks a blob as binary, and so do bytes
+        that are not UTF-8 when they carry a binary signature or are not mostly text
+        (a NUL-free lookup table decodes to a replacement character in about one
+        character of seven). A control character (an ANSI colour code in a log, a
+        form feed in source) or a stray byte that is not UTF-8 (a cp1252 accent) does
+        not make a text binary: it is scanned, through a replacement decoding where
+        needed, or a private path in a coloured log would pass the gate.
+        """
+        if b"\0" in self.data:
+            return None
+        try:
+            return self.data.decode("utf-8")
+        except UnicodeDecodeError:
+            if _binary_magic(self.data) is not None:
+                return None
+            replaced = self.data.decode("utf-8", errors="replace")
+            mostly_text = replaced.count(REPLACEMENT_CHARACTER) * MIN_CHARACTERS_PER_REPLACEMENT <= len(replaced)
+            return replaced if mostly_text else None
 
 
-def _has_temp_path(text: str, lowered: str) -> bool:
-    # Matches are "/tmp/", "/var/tmp/" or a drive path that ends in a Temp directory.
-    if "tmp/" not in lowered and not ("temp\\" in lowered and ":\\" in text):
-        return False
-    return TEMP_PATH.search(text) is not None
+class Signature:
+    """A text pattern, with byte needles that rule it out without decoding or searching the text.
+
+    Every match of the pattern must hold a match of one needle in its case-folded bytes, so
+    content without a needle cannot match. That is sound because a needle names ASCII
+    characters only: UTF-8, a replacement decoding and Latin-1 all keep an ASCII character as
+    its own byte and never make one from other bytes, and ``_fold_case`` turns whatever a
+    case-insensitive pattern accepts for an ASCII letter into that letter. A needle is
+    therefore written in lowercase, leaves out line breaks, other whitespace a pattern matches
+    with ``\\s`` and look-arounds, and may match more than the pattern, never less.
+    """
+
+    def __init__(self, pattern: re.Pattern[str], *needles: bytes, in_binary: bool = False) -> None:
+        self.pattern = pattern
+        self.needles = [re.compile(needle) for needle in needles]
+        self.in_binary = in_binary
+
+    def found_in(self, content: Content) -> bool:
+        if not any(needle.search(content.folded) for needle in self.needles):
+            return False
+        text = content.text
+        if text is None and self.in_binary:
+            text = content.data.decode("latin-1")
+        return text is not None and self.pattern.search(text) is not None
 
 
-def _has_private_repo_url(text: str) -> bool:
-    if "269/" not in text:  # every match contains the account number and a slash
-        return False
-    return PRIVATE_REPO_URL.search(text) is not None
+# Key armour and token prefixes are anchored ASCII signatures that random bytes do not
+# produce, so they are searched in every blob, binary ones included.
+SECRETS = (
+    Signature(PEM_KEY_MATERIAL, rb"private key-----", in_binary=True),
+    Signature(API_TOKEN_PATTERN, rb"gh[oprsu]_[a-z0-9]{36}", rb"github_pat_", rb"sk_live_", rb"akia[0-9a-z]{16}",
+              in_binary=True),
+)
+# A user, share, cloud-folder or temp path. POSIX_USER_PATH also matches wherever
+# MAC_USER_PATH or WSL_USER_PATH would (each of their matches contains a macOS user-folder
+# segment that POSIX_USER_PATH covers), so those two are not searched again.
+LOCAL_PATHS = (
+    Signature(WINDOWS_USER_PATH, rb"\\us" + rb"ers\\", rb"\\documents and settings\\"),
+    Signature(POSIX_USER_PATH, rb"/ho" + rb"me/", rb"/us" + rb"ers/"),
+    Signature(UNC_PATH, rb"\\\\[a-z0-9_.-]+\\"),
+    Signature(ONEDRIVE_PATH, rb"one" + rb"drive"),
+    Signature(TEMP_PATH, rb"/tm" + rb"p/", rb"\\te" + rb"mp\\"),
+)
+PRIVATE_REPO = Signature(PRIVATE_REPO_URL, rb"history-private")
+PRIVATE_VOCABULARY = Signature(PRIVATE_OPERATIONAL_VOCABULARY, rb"pgd_vkey", rb"private[_ -](?:save|trace|dump)")
 
-
-def _has_private_operational_vocabulary(text: str, lowered: str) -> bool:
-    # HST_PGD_VKEY contains "pgd_v". "private" followed by a separator and save, trace or
-    # dump contains "vate", the separator and the word, with the long s written as U+017F.
-    if "pgd_v" not in lowered and not any(
-        "vate" + separator + word in lowered
-        for separator in "_ -" for word in ("trace", "dump", "save", "\u017fave")
-    ):
-        return False
-    return PRIVATE_OPERATIONAL_VOCABULARY.search(text) is not None
+#: A printable ASCII character that neither base64 nor whitespace holds. Content with one is
+#: not an encoded payload; ordinary text shows one within a few bytes.
+NOT_BASE64 = re.compile(rb"[!-*,-.:-<>-@\[-`{-~]")
 
 FORBIDDEN_EXTENSIONS = {
     ".at3", ".bin", ".chd", ".cso", ".dax", ".dmp", ".edat", ".elf", ".gim",
@@ -460,25 +507,12 @@ def _read_blobs(repo_root: Path, blobs: dict[str, str]) -> Iterator[tuple[str, s
                     proc.kill()
 
 
-def _has_secret(text: str) -> bool:
-    return PEM_KEY_MATERIAL.search(text) is not None or _has_api_token(text)
+def _has_any(signatures: Iterable[Signature], content: Content) -> bool:
+    return any(signature.found_in(content) for signature in signatures)
 
 
-def _has_local_path(text: str, lowered: str) -> bool:
-    """A user, share, cloud-folder or temp path.
-
-    POSIX_USER_PATH also matches wherever MAC_USER_PATH or WSL_USER_PATH would (each of
-    their matches contains a macOS user-folder segment that POSIX_USER_PATH covers), so
-    those two are not searched again.
-    """
-    return bool(
-        _has_windows_user_path(text) or POSIX_USER_PATH.search(text) or UNC_PATH.search(text)
-        or _has_onedrive_path(text, lowered) or _has_temp_path(text, lowered)
-    )
-
-
-def private_root_patterns(roots: tuple[str, ...]) -> list[re.Pattern[str]]:
-    """One case-insensitive pattern per distinct private root, in every separator form.
+def private_root_signatures(roots: tuple[str, ...]) -> list[Signature]:
+    """One case-insensitive signature per distinct private root, in every separator form.
 
     A root's slash and backslash spellings are one root: each separator matches a slash or a
     run of backslashes (the doubled form JSON, C and Python literals store). The root must
@@ -486,15 +520,17 @@ def private_root_patterns(roots: tuple[str, ...]) -> list[re.Pattern[str]]:
     or a longer name that only starts with the root, is not a match.
     """
     separator = r"(?:/|\\+)"
-    patterns: dict[str, re.Pattern[str]] = {}
+    signatures: dict[str, Signature] = {}
     for root in roots:
-        parts = [re.escape(part) for part in re.split(r"[\\/]+", root) if part]
+        parts = [part for part in re.split(r"[\\/]+", root) if part]
         if not parts:
             continue
-        body = separator.join(parts)
+        body = separator.join(re.escape(part) for part in parts)
+        # A letter outside ASCII has case forms that _fold_case does not know: no needle then.
+        needle = separator.join(re.escape(part.lower()) for part in parts) if root.isascii() else ""
         body = (separator if root[0] in "/\\" else r"(?<![A-Za-z0-9_])") + body + r"(?![A-Za-z0-9_])"
-        patterns.setdefault(body, re.compile(body, re.IGNORECASE))
-    return list(patterns.values())
+        signatures.setdefault(body, Signature(re.compile(body, re.IGNORECASE), needle.encode("ascii")))
+    return list(signatures.values())
 
 
 def audit_history_blob_contents(repo_root: Path = ROOT,
@@ -508,49 +544,28 @@ def audit_history_blob_contents(repo_root: Path = ROOT,
     """
     findings: list[HistoryFinding] = []
     roots = policy_private_roots(repo_root) if private_roots is None else private_roots
-    root_patterns = private_root_patterns(roots)
+    root_signatures = private_root_signatures(roots)
     policy_path = POLICY_PATH.as_posix()
     blobs = _reachable_blob_ids(repo_root, raw_objects, object_info)
     if not blobs:
         return findings
     for object_id, path, data in _read_blobs(repo_root, blobs):
-        size = len(data)
         commit = f"blob:{object_id[:12]}"
         magic = _binary_magic(data)
-        # Path, root, repository and vocabulary signatures are not run over binary blobs:
-        # replacement decoding turns random bytes (for example public lookup tables)
-        # into plausible path text. A NUL byte marks a blob as binary, and so do bytes
-        # that are not UTF-8 when they carry a binary signature or are not mostly text
-        # (a NUL-free lookup table decodes to a replacement character in about one
-        # character of seven). A control character (an ANSI colour code in a log, a
-        # form feed in source) or a stray byte that is not UTF-8 (a cp1252 accent) does
-        # not make a text binary: it is scanned, through a replacement decoding where
-        # needed, or a private path in a coloured log would pass the gate.
-        text: str | None = None
-        if b"\0" not in data:
-            try:
-                text = data.decode("utf-8")
-            except UnicodeDecodeError:
-                replaced = data.decode("utf-8", errors="replace")
-                if magic is None and replaced.count(REPLACEMENT_CHARACTER) * MIN_CHARACTERS_PER_REPLACEMENT <= len(replaced):
-                    text = replaced
-        # Key armour and token prefixes are anchored ASCII signatures that random bytes
-        # do not produce, so they are searched in every blob, binary ones included.
-        if _has_secret(text if text is not None else data.decode("latin-1")):
+        content = Content(data)
+        if _has_any(SECRETS, content):
             findings.append(HistoryFinding("DEFINITE_SECRET", "HISTORICAL_BLOB_SECRET", commit, path,
                                            "reachable blob contains a private-key or API-token signature [REDACTED]"))
-        lowered = text.lower() if text is not None else ""
-        if text is not None and _has_local_path(text, lowered):
+        if _has_any(LOCAL_PATHS, content):
             findings.append(HistoryFinding("PRIVACY_METADATA", "HISTORICAL_BLOB_LOCAL_PATH", commit, path,
                                            "reachable blob contains a private local path [REDACTED]"))
-        if (text is not None and path != policy_path
-                and any(pattern.search(text) for pattern in root_patterns)):
+        if path != policy_path and _has_any(root_signatures, content):
             findings.append(HistoryFinding("PRIVACY_METADATA", "HISTORICAL_BLOB_PRIVATE_ROOT", commit, path,
                                            "reachable blob names a configured private root [REDACTED]"))
-        if text is not None and _has_private_repo_url(text):
+        if PRIVATE_REPO.found_in(content):
             findings.append(HistoryFinding("PRIVACY_METADATA", "HISTORICAL_BLOB_PRIVATE_REPO", commit, path,
                                            "reachable blob names a private repository [REDACTED]"))
-        if text is not None and _has_private_operational_vocabulary(text, lowered):
+        if PRIVATE_VOCABULARY.found_in(content):
             findings.append(HistoryFinding("PROPRIETARY_ARTIFACT", "HISTORICAL_BLOB_PRIVATE_VOCABULARY", commit, path,
                                            "reachable blob contains private/game-derived operational vocabulary [REDACTED]"))
         if magic:
@@ -558,7 +573,8 @@ def audit_history_blob_contents(repo_root: Path = ROOT,
                                            f"reachable blob contains forbidden/proprietary magic: {magic}"))
         # Base64 tools wrap their output (76 columns for MIME and encodebytes), so the
         # payload is matched with its line breaks and other whitespace removed.
-        if text is not None and size >= 1024 * 1024 and SUSPICIOUS_ENCODED.fullmatch("".join(text.split())):
+        if (len(data) >= 1024 * 1024 and not NOT_BASE64.search(data) and content.text is not None
+                and SUSPICIOUS_ENCODED.fullmatch("".join(content.text.split()))):
             findings.append(HistoryFinding("PROPRIETARY_ARTIFACT", "HISTORICAL_BLOB_ENCODED_PAYLOAD", commit, path,
                                            "large reachable blob is a suspicious encoded payload"))
     return findings
@@ -594,10 +610,11 @@ def audit_history_commit_metadata(repo_root: Path = ROOT,
             continue
         commit_id = commit_sha[:12]
         message_lower = message.lower()
+        content = Content(message.encode("utf-8"))
 
         # The same local-path, repository and vocabulary signatures as the blob pass: a
         # squash merge copies a pull-request body into history as surely as a file.
-        if _has_local_path(message, message_lower):
+        if _has_any(LOCAL_PATHS, content):
             findings.append(HistoryFinding(
                 category="PRIVACY_METADATA",
                 code="COMMIT_LOG_LOCAL_PATH",
@@ -606,7 +623,7 @@ def audit_history_commit_metadata(repo_root: Path = ROOT,
                 detail="Commit message contains local path or directory fragment",
             ))
 
-        if _has_private_repo_url(message):
+        if PRIVATE_REPO.found_in(content):
             findings.append(HistoryFinding(
                 category="PRIVACY_METADATA",
                 code="COMMIT_LOG_PRIVATE_REPO",
@@ -615,7 +632,7 @@ def audit_history_commit_metadata(repo_root: Path = ROOT,
                 detail="Commit message names a private repository [REDACTED]",
             ))
 
-        if _has_private_operational_vocabulary(message, message_lower):
+        if PRIVATE_VOCABULARY.found_in(content):
             findings.append(HistoryFinding(
                 category="PROPRIETARY_ARTIFACT",
                 code="COMMIT_LOG_PRIVATE_VOCABULARY",
@@ -633,7 +650,7 @@ def audit_history_commit_metadata(repo_root: Path = ROOT,
                 detail="Commit message names a configured private root [REDACTED]",
             ))
 
-        if _has_secret(message):
+        if _has_any(SECRETS, content):
             findings.append(HistoryFinding(
                 category="DEFINITE_SECRET",
                 code="COMMIT_LOG_SECRET",

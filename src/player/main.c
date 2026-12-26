@@ -2214,8 +2214,8 @@ static void player_update_poll(PlayerApp *app) {
                 snprintf(app->update.refused_tag, sizeof(app->update.refused_tag), "%s",
                          job->release.tag);
             }
-            /* A download that changed, is gone or could not be checked is not one to unpack by
-               hand: the page then has no folder to open. */
+            /* A download that changed, is gone or could not be checked is not one to install or
+               to unpack by hand: the page then offers neither Install nor the folder. */
             if (job->kind == PLAYER_UPDATE_JOB_INSTALL &&
                 !nk_update_error_leaves_checked_download(job->error.code)) {
                 app->update.zip_path[0] = '\0';
@@ -3326,7 +3326,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             }
             break;
         case PLAYER_UI_SETTINGS_INSTALL_UPDATE:
-            if (app->update.phase == PLAYER_UPDATE_DOWNLOADED) {
+            if (player_update_can_install(&app->update)) {
                 player_update_start(app, PLAYER_UPDATE_JOB_INSTALL);
             }
             break;
@@ -3506,6 +3506,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED: player_app_cycle_build_speed(app); break;
         case PLAYER_UI_SETTINGS_CHOOSE_TEXPACK: player_app_begin_texpack_pick(app); break;
         case PLAYER_UI_SETTINGS_REMOVE_TEXPACK: player_app_clear_enhanced_page_pack(app); break;
+        case PLAYER_UI_SETTINGS_STEP_RENDER_SCALE:
+            player_app_enhanced_page_step_render_scale(app, choice_index);
+            break;
         case PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES:
             player_app_clear_shared_library_cache(app);
             break;
@@ -3986,7 +3989,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     } else if (action->kind == PLAYER_UI_ACTION_REMOVE_CONFIRM) {
         /* Remove from library (#1304): what Nakagawa built goes with it, the
            saves and the disc copy (#2003) only when the dialog's box was ticked. */
-        char reason[NK_MAX_PATH + 96];
+        char reason[PLAYER_ERROR_DETAILS_MAX];
         unsigned picked = (unsigned)action->primary;
         unsigned also = ((picked & PLAYER_UI_REMOVE_ALSO_SAVES) ? PLAYER_REMOVE_ALSO_SAVES : 0u) |
                         ((picked & PLAYER_UI_REMOVE_ALSO_DISC_COPY) ? PLAYER_REMOVE_ALSO_DISC_COPY
@@ -9889,6 +9892,7 @@ static bool player_expose_action_current(const PlayerRun *run) {
         case PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE:
         case PLAYER_UI_SETTINGS_SET_ENHANCED_PART:
         case PLAYER_UI_SETTINGS_CYCLE_ENHANCED_PART:
+        case PLAYER_UI_SETTINGS_STEP_RENDER_SCALE:
             return run->app.active_view == VIEW_ACE_SETTINGS &&
                    run->app.content_flow_serial == run->expose_flow_serial &&
                    strcmp(run->app.enhanced_page_disc, run->expose_enhanced_disc) == 0;
