@@ -849,7 +849,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.preset = "Ultra";
         settings.preset_notice =
             "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color "
-            "on. Authentic uses your settings.";
+            "on. Authentic always draws at 1x.";
     }
     settings.vsync = true;
     /* The refresh-rate advisory case runs on a 144 Hz display; the rest on 60 Hz. */
@@ -1294,7 +1294,7 @@ static PlayerUiAction draw_wizard_case(NkUi *ui, FlowCase which) {
             break;
         case FLOW_WIZ_FONTS:
             wizard.step = 4;
-            wizard.resolution_line = "Internal resolution: 2x (960x544)";
+            wizard.resolution_line = "Resolution in Enhanced: 2x (960x544). Authentic is always 1x.";
             wizard.controller_line = "Controller: keyboard and mouse";
             for (size_t i = 0u; i < sizeof(k_font_lines) / sizeof(k_font_lines[0]); ++i) {
                 wizard.font_lines[wizard.font_line_count++] = font_line(i);
@@ -5403,7 +5403,7 @@ static void test_settings_pages(void) {
        value and the preset's whole note; with another row focused the note is not drawn. */
     g_enhanced_preset_note =
         "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color "
-        "on. Authentic uses your settings.";
+        "on. Authentic always draws at 1x.";
     g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_PRESET;
     {
         static const struct { int w; int h; int text; } views[] = {

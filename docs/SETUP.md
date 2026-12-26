@@ -1473,10 +1473,10 @@ with no options it opens the launcher window and your usual library.
 - **Everything in one folder:** RecompLauncher passes its own data folder (`recompdata` in the game's folder) as
   `--user-data-root`, so the library, builds, settings (`config\settings.json`), saves (`saves\`), logs (`logs\`)
   and cheats (`cheats\UCUS98701.ini`) stay there, separate from the library of a Nakagawa you start yourself.
-- **Settings in RecompLauncher:** the window, internal resolution (1x to 4x), picture scaling, V-Sync, the play mode
-  (Authentic, Enhanced or Ace), Widescreen, texture filtering and supersampling are the player's own settings,
-  written into that `settings.json`; the player reads them when the game starts. RecompLauncher also turns off the
-  player's update check at start, since it brings each release itself.
+- **Settings in RecompLauncher:** the window, internal resolution (1x to 4x, in Enhanced and Ace), picture scaling,
+  V-Sync, the play mode (Authentic, Enhanced or Ace), Widescreen, texture filtering and supersampling are the
+  player's own settings, written into that `settings.json`; the player reads them when the game starts.
+  RecompLauncher also turns off the player's update check at start, since it brings each release itself.
 - `tools/test_recomplauncher_manifest.py` checks the file against the player's options, folders and settings.
   `NK_RECOMPLAUNCHER_SCHEMA=<downloaded schema.json>` adds the full check against
   [the schema](https://recomplauncher.com/schema/recomplauncher.json); tests never download it.
@@ -2426,7 +2426,8 @@ no HTTPS transport for the news, such as Android today, does not offer the switc
 connection either. While a game runs, the player passes three things to the Discord app on this
 PC through Discord's local named pipe (`discord-ipc-0` to `discord-ipc-9`): the game's title as
 the library shows it (for a disc that names no title, the catalog name of a known game or
-`PSP Title (<ID>)`), the play mode (Authentic, Enhanced or Ace) and when the game started, with
+`PSP Title (<ID>)`), the play mode (Authentic, Enhanced or Ace; left out for an Authentic game with cheats on) and
+when the game started, with
 the player's process ID, which Discord's protocol needs. The Discord app then shows them on your
 profile, so Discord learns which game you play. Nothing else
 is sent: no path, save, user name or game memory. If Discord isn't running, the player tries

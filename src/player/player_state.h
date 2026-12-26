@@ -507,7 +507,8 @@ typedef struct {
 #define PLAYER_SAVE_BACKUP_KEEP_MAX 20
 
 typedef struct {
-    int resolution_scale; /* 1 = Native 480x272, 2 = 2x Vita, 3 = 3x 720p, 4 = 4x 1080p */
+    int resolution_scale; /* 1 = Native 480x272, 2 = 2x Vita, 3 = 3x 720p, 4 = 4x 1080p. For Enhanced
+                             and Ace sessions: an Authentic one always draws at 1x (#6091) */
     int present_scaling;  /* NK_PRESENT_SCALING_*: how the game window scales its frames */
     bool fullscreen;
     bool launcher_fullscreen;
@@ -1803,6 +1804,7 @@ struct PlayerApp {
        client that sends it (player_app_discord_tick). */
     char running_title[NK_MAX_TITLE_LEN];
     PlayerPlayMode running_play_mode;
+    unsigned running_changes;      /* PLAYER_RUN_* */
     int64_t running_start_ms;      /* Unix time in milliseconds */
     NkDiscordClient discord;
     bool discord_ready;            /* discord is initialised */
@@ -2573,10 +2575,11 @@ const char *player_present_scaling_label(int scaling);
    a writer: choosing one sets only PlayerSettings.graphics_preset, and an Enhanced or Ace
    session takes the preset's values in place of the Resolution, Scaling, VSync and Game
    fullscreen rows (player_session_apply_graphics_preset). An Authentic session always
-   uses the rows as the user set them, whatever the preset: a render scale above 1x is
-   guest-visible (every present commits to VRAM, docs/ENHANCEMENT_CONTRACT.md), so a
-   preset must not reach Authentic launch output. Editing one of the rows a preset sets
-   makes it Custom, which means the rows apply everywhere. The play mode is not in the table.
+   uses the Scaling, VSync and Game fullscreen rows as the user set them, whatever the preset,
+   and always draws at 1x, whatever the Resolution row says: a render scale above 1x is
+   guest-visible (every present commits to VRAM, docs/ENHANCEMENT_CONTRACT.md 10.3).
+   Editing one of the rows a preset sets makes it Custom, which means the rows apply
+   everywhere. The play mode is not in the table.
    A row also sets some Enhanced parts (PlayerGraphicsPresetRow.part) in place of the
    library's values: player_play_resolve uses them, so the launch line, the upscaler and the
    Enhanced pages agree. A game's own value for a part still wins over the preset. Editing a
@@ -2793,6 +2796,18 @@ const char *player_enhanced_part_label(int part, int value);
 const char *player_enhanced_part_unavailable_label(int part, int value, int smooth);
 /* "Authentic", "Enhanced", "Ace" or "Library default". */
 const char *player_play_mode_name(PlayerPlayMode mode);
+/* What changes the game itself in a run, beside its play mode (#6091). In Authentic such a run
+ * still starts, but nothing calls it Authentic: not the game's page, not Discord, not the log. */
+enum {
+    PLAYER_RUN_CHEATS = 1u << 0    /* the Cheats switch, or this session's --cheats */
+    /* Mods get their bit here, and player_run_changes and player_app_run_changes set it. */
+};
+unsigned player_run_changes(const NkRuntimeConfig *config);       /* of a session as it starts */
+unsigned player_app_run_changes(const PlayerApp *app);            /* of a launch made now */
+/* True when a run in `mode` with those changes may be called Authentic. */
+bool player_run_is_authentic(PlayerPlayMode mode, unsigned changes);
+/* The run's name in the log: player_play_mode_name, or "with cheats, so not Authentic". */
+const char *player_run_log_name(PlayerPlayMode mode, unsigned changes);
 /* The title's saved choice for a disc, or NULL when it follows the library everywhere. */
 const PlayerTitlePlay *player_settings_title_play(const PlayerSettings *settings,
                                                  const char *disc_id);
@@ -3163,6 +3178,7 @@ typedef struct {
     bool save_backup_redirected;
     /* The play mode the session runs in (Authentic, Enhanced or Ace). */
     PlayerPlayMode play_mode;
+    unsigned run_changes;      /* PLAYER_RUN_*: what else changes the game in it */
     /* The shared stick's first move (#2744): the player's version for the layout record, the
        folders "Start without these saves" leaves out, and the step the worker calls between
        groups (progress, and false to cancel). Copied into the session before it starts. */
@@ -3253,7 +3269,8 @@ void player_app_discard_launch_request(PlayerApp *app);
 /* Copy the launch-relevant player settings into a prepared session's runtime
  * configuration (resolution, frame cap, vsync, fullscreen, master volume).
  * These are the user's own rows, what an Authentic session runs with; an Enhanced or Ace
- * session then takes the graphics preset's values (player_session_apply_graphics_preset).
+ * session then takes the graphics preset's values (player_session_apply_graphics_preset). An
+ * Authentic one always draws at 1x: player_launch_work_run and nk_launch_start see to that.
  * The accessibility settings, ui_sounds and the launcher music are launcher-UI state and deliberately not copied. Kept as a
  * named seam so tests can pin the settings -> session mapping without
  * spawning a child. */

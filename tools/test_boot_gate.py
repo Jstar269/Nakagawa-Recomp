@@ -212,6 +212,20 @@ class BootGateTests(unittest.TestCase):
         both = self.parse([ace_stamp, stamp] + self.ordered_prefix() + clean_tail)
         self.assertEqual(both["disqualifyingReasons"], ["ace-mode-run", "present-upscale-run"])
 
+    def test_a_run_with_cheats_on_is_never_boot_evidence(self) -> None:
+        # src/rt/cheats.c prints a CHEATS: line in every run started with cheats on (#6091).
+        clean_tail = [event("first_frame", source="cpu", nonzero_pixels=9)]
+        for line in ("CHEATS: ULUS00000.ini: 2 on, 0 refused, 1 off, 0 for other discs\n",
+                     "[00:01] CHEATS: on, but SR_CHEATS_FILE names no cheat file; nothing is applied\n"):
+            with self.subTest(line=line):
+                result = self.parse([line] + self.ordered_prefix() + clean_tail)
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["cheats"])
+                self.assertEqual(result["disqualifyingReasons"], ["cheats-run"])
+        clean = self.parse(["NOCHEATS: nothing\n"] + self.ordered_prefix() + clean_tail)
+        self.assertTrue(clean["ok"])
+        self.assertFalse(clean["cheats"])
+
     def test_runtime_fault_is_disqualifying(self) -> None:
         result = self.parse(
             self.ordered_prefix()

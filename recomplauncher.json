@@ -36,6 +36,7 @@
       "file": [{ "path": "{data}/config/settings.json" }],
       "ensure": {
         "schema_version": "2",
+        "authentic_draws_at_1x": "true",
         "enhanced/af": "\"16\"",
         "enhanced/text": "\"on\"",
         "enhanced/notice": "\"on\""
@@ -60,7 +61,7 @@
       "id": "resolution_scale",
       "label": "Internal resolution",
       "group": "Display",
-      "help": "What the game draws at. 1x is the PSP's own 480x272.",
+      "help": "What Enhanced and Ace draw at. Authentic is always 1x, the PSP's own 480x272.",
       "choices": [
         { "label": "1x (480x272)", "set": { "resolution_scale": "1" } },
         { "label": "2x (960x544)", "set": { "resolution_scale": "2" } },

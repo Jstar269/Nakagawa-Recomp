@@ -2563,6 +2563,12 @@ static void launch_stick_give_back(NkLaunchSession *session) {
     nk_platform_file_lock_drop(&session->shared_stick_lock);
 }
 
+/* No enhanced build, and the Ace line off (docs/ENHANCEMENT_CONTRACT.md section 10.2). */
+static bool launch_is_authentic(const NkLaunchSession *session) {
+    return !session->enhancement_package_id[0] &&
+           (!session->config.ace_spec[0] || strcmp(session->config.ace_spec, "off") == 0);
+}
+
 static NkResult launch_start_child(NkLaunchSession *session) {
     if (!memchr(session->iso_path, '\0', sizeof(session->iso_path))) {
         snprintf(session->last_error, sizeof(session->last_error),
@@ -2701,7 +2707,9 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         snprintf(env_fps, sizeof(env_fps), "SR_FPS_CAP=%d", session->config.fps_cap);
     }
     snprintf(env_ge, sizeof(env_ge), "SR_GPU_GE=%s", NK_PLAY_GPU_GE);
-    snprintf(env_scale, sizeof(env_scale), "SR_RESOLUTION_SCALE=%d", session->config.resolution_scale);
+    /* Authentic draws at the PSP's own size, whoever built the session and whatever it asks (#6091). */
+    snprintf(env_scale, sizeof(env_scale), "SR_RESOLUTION_SCALE=%d",
+             launch_is_authentic(session) ? 1 : session->config.resolution_scale);
     snprintf(env_present_scaling, sizeof(env_present_scaling), "SR_PRESENT_SCALING=%s",
              session->config.present_scaling == NK_PRESENT_SCALING_INTEGER ? "integer" :
              session->config.present_scaling == NK_PRESENT_SCALING_BILINEAR ? "bilinear" : "sharp");
@@ -2735,7 +2743,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     }
     snprintf(env_tables, sizeof(env_tables), "PSP_VFPU_TABLES=assets%cvfpu", sep);
 
-    const char *envp[64];
+    const char *envp[96];
     int env_count = 0;
     /* An empty value masks an inherited ISO for staged sessions with no ISO. */
     snprintf(env_iso, sizeof(env_iso), "PSP_ISO=%s", session->iso_path);
@@ -3160,6 +3168,22 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         if (w > 0 && (size_t)w < sizeof(env_boot_event)) {
             envp[env_count++] = env_boot_event;
         }
+    }
+    /* An Authentic game doesn't inherit a developer's switch that changes what it draws, plays or has
+       for memory (#6091): a bare name takes it out of the child's environment. A runtime started by
+       hand still reads them. test_player_state fails on a switch that is neither here nor on its list
+       of those an Authentic run may inherit. */
+    if (launch_is_authentic(session)) {
+        static const char *const k_authentic_drops[] = {
+            "SR_GPU_SCALE",         /* the runtime reads it before SR_RESOLUTION_SCALE */
+            "SR_NO2DZ", "SR_NOATEST", "SR_NOBILINEAR", "SR_NOCULL", "SR_NOFOG", "SR_NOLIGHT",
+            "SR_GPU_NORTT",         /* the picture without one of the PSP's drawing steps */
+            "SR_NOH264",            /* no movies */
+            "SR_ALLOC_MAX", "SR_BREAK_FATAL", "SR_HEAP_BASE", "SR_HEAP_REUSE_OFF",
+            "SR_PARTITION_TOP",     /* another memory layout, or a stop the PSP doesn't have */
+        };
+        for (size_t i = 0; i < sizeof(k_authentic_drops) / sizeof(k_authentic_drops[0]); i++)
+            envp[env_count++] = k_authentic_drops[i];
     }
     /* Code the game installs at run time (#1933): a call into it stops, and the runtime writes a
        capture of it to SR_CODE_CAPTURE. The title's folder is the one `nk_cli.py bringup`

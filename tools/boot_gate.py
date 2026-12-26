@@ -72,6 +72,9 @@ NEUTRAL_STALL_OBSERVATIONS = {
 # phase=ace_mode boot event. Its pictures are enhanced, so it is never boot evidence, whatever
 # else the log shows.
 ACE_ON_RE = re.compile(r"(?:^|\s)ACE_MODE: on \(")
+# src/rt/cheats.c prints a CHEATS: line in every run started with cheats on, a refused one included.
+# Such a run is never Authentic (#6091), so it is no boot evidence either.
+CHEATS_RE = re.compile(r"(?:^|\s)CHEATS: ")
 # A run with the presentation upscaler on (SR_PRESENT_UPSCALE, #1273) is stamped the same way: an
 # "ACE_MODE: present upscale <mode>" line and a phase=present_upscale boot event. Its window is
 # enhanced, so it is never boot evidence either.
@@ -139,6 +142,7 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
     malformed_paths = 0
     faults: list[str] = []
     ace_mode = False
+    cheats = False
     present_upscale: str | None = None
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         for line_number, line in enumerate(handle, 1):
@@ -153,6 +157,8 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
                 faults.append(line.strip())
             if ACE_ON_RE.search(line):
                 ace_mode = True
+            if CHEATS_RE.search(line):
+                cheats = True
             upscale = PRESENT_UPSCALE_RE.search(line)
             if upscale and present_upscale is None:
                 present_upscale = upscale.group(1)
@@ -233,6 +239,8 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
         reasons.append("frame-content-unvalidated")
     if ace_mode:
         reasons.append("ace-mode-run")
+    if cheats:
+        reasons.append("cheats-run")
     if present_upscale is not None:
         reasons.append("present-upscale-run")
     if timing_package:
@@ -260,6 +268,7 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
         "faultCount": len(faults),
         "faults": faults[-20:],
         "aceMode": ace_mode,
+        "cheats": cheats,
         "presentUpscale": present_upscale,
         "timingPackage": timing_package,
         "disqualifyingReasons": reasons,

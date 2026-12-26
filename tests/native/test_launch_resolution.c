@@ -865,10 +865,12 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed,
                   "NK_LAUNCH_TEST_UNRELATED=preserve-me\n") != NULL);
     /* Every wired Settings value must reach the spawned child (#settings):
-       frame cap, vsync, render scale, frame scaling, fullscreen and master volume. */
+       frame cap, vsync, frame scaling, fullscreen and master volume. Not the render scale: this
+       session is Authentic, which draws at 1x though the session asks for 2x (#6091). */
     assert(strstr(observed, "SR_FPS_CAP=30\n") != NULL);
     assert(strstr(observed, "SR_VSYNC=0\n") != NULL);
-    assert(strstr(observed, "SR_RESOLUTION_SCALE=2\n") != NULL);
+    assert(session.config.resolution_scale == 2);
+    assert(strstr(observed, "SR_RESOLUTION_SCALE=1\n") != NULL);
     assert(strstr(observed, "SR_PRESENT_SCALING=integer\n") != NULL);
     /* Authentic: off, though the parent says fsr1 and the setting asks for it. */
     assert(session.config.present_upscale == NK_PRESENT_UPSCALE_FSR1);
@@ -1035,6 +1037,8 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_FPS_CAP=native\n") != NULL);
     assert(strstr(observed, "SR_NOVBPACE=1\n") != NULL);
     assert(strstr(observed, "SR_EXPERIMENTAL_60HZ=1\n") != NULL);
+    /* An enhanced build isn't Authentic: the session's scale reaches it. */
+    assert(strstr(observed, "SR_RESOLUTION_SCALE=2\n") != NULL);
     assert(strstr(observed, "SR_DEVELOPER_MODE=1\n") != NULL);
     assert(strstr(observed, "SR_REDUCE_MOTION=off\n") != NULL);
     assert(strstr(observed, "SR_NICKNAME=Kaz \xE3\x83\x8A\n") != NULL);

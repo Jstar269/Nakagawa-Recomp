@@ -229,6 +229,10 @@ struct PlayerUiNk {
     char wizard_detail[160];
     char wizard_blocked[PLAYER_UI_BLOCKED_REASON_MAX];
     char wizard_resolution[96];
+    char settings_resolution[32];
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    char settings_resolution_reported[32];
+#endif
     char wizard_controller[160];
     char wizard_summary[224];
     char disc_reason[PLAYER_UI_BLOCKED_REASON_MAX];
@@ -1155,16 +1159,19 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
             model.font_summary = app->wizard.font_summary;
             model.fonts_all_own = app->wizard.font_own_count >= NK_FONT_PSP_FONT_COUNT;
             break;
-        case WIZARD_STEP_READY_LAUNCH:
+        case WIZARD_STEP_READY_LAUNCH: {
+            PlayerPlayResolved play;
+            player_play_resolve(&app->settings, game->disc_id, &play);
             model.runtime_ready = game->is_prepared;
             snprintf(player->wizard_summary, sizeof(player->wizard_summary),
                      NK_UI_STR(ADAPTER_DISC_SUMMARY),
-                     player_ui_resolution_word(app->settings.resolution_scale),
+                     player_ui_resolution_word(play.on ? play.render_scale : 1),
                      app->settings.fullscreen ? NK_UI_STR(ADAPTER_FULLSCREEN) : NK_UI_STR(ADAPTER_WINDOWED),
                      app->settings.master_volume, game->is_prepared
                          ? NK_UI_STR(ADAPTER_PACKAGE_READY) : NK_UI_STR(ADAPTER_PACKAGE_NOT_BUILT));
             model.summary_line = player->wizard_summary;
             break;
+        }
         case WIZARD_STEP_WELCOME:
         default:
             break;
@@ -1777,6 +1784,20 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         default: model.page = PLAYER_UI_SETTINGS_PAGE_MAIN; break;
     }
     model.resolution = player_ui_resolution_word(app->settings.resolution_scale);
+    if (app->settings.resolution_scale > 1 && app->settings.enhanced.library != PLAYER_PLAY_ENHANCED) {
+        /* The library plays in Authentic, which always draws at 1x: the row says where it counts. */
+        snprintf(player->settings_resolution, sizeof(player->settings_resolution),
+                 NK_UI_STR(ADAPTER_RESOLUTION_ENHANCED_FORMAT), app->settings.resolution_scale);
+        model.resolution = player->settings_resolution;
+    }
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (model.page == PLAYER_UI_SETTINGS_PAGE_MAIN &&
+        strcmp(player->settings_resolution_reported, model.resolution) != 0) {
+        snprintf(player->settings_resolution_reported, sizeof(player->settings_resolution_reported), "%s",
+                 model.resolution);
+        printf("[PLAYER_UI_TEST] next_ui_settings_resolution value=%s\n", model.resolution);
+    }
+#endif
     model.pacing = app->settings.fps_cap < 0 ? NK_UI_STR(SETTINGS_PACING_PSP_TIMING)
                                             : NK_UI_STR(SETTINGS_PACING_NO_EXTRA_CAP);
     model.pacing_sentence = NK_UI_STR(ADAPTER_PACING_DESCRIPTION);
@@ -4588,6 +4609,9 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
     player_play_resolve(&app->settings, game->disc_id, &play);
     bool smooth_wanted = play.on && play.part[PLAYER_PART_SMOOTH] != 0;
     player_play_apply_logic_60(&play, out->enhancement_on);
+    /* A start with cheats on isn't Authentic, and the page doesn't call it that (#6091). */
+    const bool altered = play.mode == PLAYER_PLAY_AUTHENTIC &&
+                         !player_run_is_authentic(play.mode, player_app_run_changes(app));
     out->ace_shown = !out->is_demo;
     out->ace_in_effect = play.on;
     out->play_badge = out->is_demo ? NULL
@@ -4608,11 +4632,15 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
     }
 #endif
     switch (play.chosen) {
-        case PLAYER_PLAY_AUTHENTIC: out->ace_label = NK_UI_STR(ADAPTER_TITLE_MODE_AUTHENTIC); break;
+        case PLAYER_PLAY_AUTHENTIC:
+            out->ace_label = altered ? NK_UI_STR(ADAPTER_TITLE_MODE_CHEATS)
+                                     : NK_UI_STR(ADAPTER_TITLE_MODE_AUTHENTIC);
+            break;
         case PLAYER_PLAY_ENHANCED: out->ace_label = NK_UI_STR(ADAPTER_TITLE_MODE_ENHANCED); break;
         case PLAYER_PLAY_ACE: out->ace_label = NK_UI_STR(ADAPTER_TITLE_MODE_ACE); break;
         default:
             out->ace_label = play.on ? NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_ENHANCED)
+                             : altered ? NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_CHEATS)
                                      : NK_UI_STR(ADAPTER_TITLE_MODE_LIBRARY_AUTHENTIC);
             break;
     }
@@ -4647,7 +4675,8 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
     }
 #endif
     if (play.mode == PLAYER_PLAY_AUTHENTIC) {
-        out->ace_line = NK_UI_STR(ADAPTER_TITLE_AUTHENTIC_DESCRIPTION);
+        out->ace_line = altered ? NK_UI_STR(ADAPTER_TITLE_CHEATS_DESCRIPTION)
+                                : NK_UI_STR(ADAPTER_TITLE_AUTHENTIC_DESCRIPTION);
     } else {
         /* Every part: each as long as its part[64], with the ", " before it. */
         char words[PLAYER_PART_COUNT * (64 + 2)] = "";
@@ -4699,6 +4728,8 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
                  out->ace_line);
         printf("[PLAYER_UI_TEST] next_ui_title_play_line disc=%s line=%s\n", game->disc_id,
                out->ace_line);
+        printf("[PLAYER_UI_TEST] next_ui_title_play_button disc=%s label=%s\n", game->disc_id,
+               out->ace_label);
     }
 #endif
     {

@@ -6538,7 +6538,7 @@ class NativePlayerUiTests(unittest.TestCase):
         medium = lines[-1]
         self.assertEqual(medium["note"],
                          "Medium is used in Enhanced and Ace, with crisp text and FSR 1 on. "
-                         "Authentic uses your settings.")
+                         "Authentic always draws at 1x.")
         settings = run["settings"]
         assert isinstance(settings, dict)
         self.assertEqual(settings.get("graphics_preset"), "medium", "two steps: Low, then Medium")
@@ -6574,7 +6574,7 @@ class NativePlayerUiTests(unittest.TestCase):
         ultra = lines[4]
         self.assertIn("Ultra is used in Enhanced and Ace", ultra["note"])
         self.assertIn("with crisp text, FSR 1 and full 32-bit color on", ultra["note"])
-        self.assertIn("Authentic uses your settings", ultra["note"])
+        self.assertIn("Authentic always draws at 1x", ultra["note"])
         self.assertIn("with crisp text on and FSR 1 off", lines[3]["note"])
         self.assertEqual((lines[-1]["note"],), ("",),
                          "an edited row makes the preset Custom and its note goes")
@@ -13828,6 +13828,41 @@ class NativePlayerUiTests(unittest.TestCase):
         trail = self.focus_trail(back)
         self.assertNotIn(trail[-1], (str(0x2011), str(0x2012)), f"the offer came back: {trail}")
         self.assertEqual(self.title_play(back)["TEST00006"]["ace_offer"], "shown")
+
+    def test_next_ui_resolution_says_that_it_counts_in_enhanced(self) -> None:
+        """#6091: while the library plays in Authentic, which always draws at 1x, the Resolution row
+        says that a higher one is Enhanced's. In an Enhanced library it is the plain value."""
+        for library, values in (("authentic", ["1x native (480x272)", "2x in Enhanced", "4x in Enhanced"]),
+                                ("enhanced", ["1x native (480x272)", "2x (960x544)", "4x"])):
+            with self.subTest(library=library):
+                run = self.next_ui_run("settings", ("WAIT_MS=100",) + ("KEY_RETURN", "WAIT_MS=120") * 2,
+                                       settings={"enhanced": {"default": library}})
+                self.assertEqual([value.strip() for value in re.findall(
+                    r"next_ui_settings_resolution value=(.*)", str(run["stdout"]))], values)
+
+    def test_next_ui_a_game_with_cheats_on_is_not_called_authentic(self) -> None:
+        """#6091: with the Cheats switch on, a game's page calls neither the library's Authentic nor
+        the game's own Authentic by that name, and says why; Enhanced keeps its name."""
+        def page(settings: dict[str, object]) -> tuple[str, str]:
+            run = self.next_ui_run("library", (*self.OPEN_FIRST, "WAIT_MS=200"), wait_background=True,
+                                   settings=settings)
+            out = str(run["stdout"])
+            labels = re.findall(r"next_ui_title_play_button disc=TEST00005 label=(.*)", out)
+            lines = re.findall(r"next_ui_title_play_line disc=TEST00005 line=(.*)", out)
+            self.assertTrue(labels and lines, out)
+            return labels[-1].strip(), lines[-1].strip()
+
+        own = {"title_play": {"TEST00005": {"mode": "authentic"}}}
+        enhanced = {"title_play": {"TEST00005": {"mode": "enhanced"}}}
+        why = "Cheats are on, so this isn't Authentic. Turn cheats off to play the game as released."
+        plain = "Authentic: plays exactly as released, with nothing added."
+        self.assertEqual(page({"cheats": False}), ("Play mode: Authentic (library default)", plain))
+        self.assertEqual(page({"cheats": True}), ("Play mode: With cheats (library default)", why))
+        self.assertEqual(page({"cheats": False, **own}), ("Play mode: Authentic", plain))
+        self.assertEqual(page({"cheats": True, **own}), ("Play mode: With cheats", why))
+        label, line = page({"cheats": True, **enhanced})
+        self.assertEqual(label, "Play mode: Enhanced")
+        self.assertTrue(line.startswith("Enhanced for this game:"), line)
 
     def test_next_ui_title_play_mode_button_steps_its_modes(self) -> None:
         """#2055: the title page's Play mode button steps Library default, Authentic, Enhanced

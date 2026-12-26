@@ -52,6 +52,7 @@
 #include "psp_seal_fixture.h"
 #include "pgf_golden_vectors.h"
 #include "../../src/rt/recomp.h"
+#include "../../src/rt/env_registry.h"
 #include "../../src/ui/nk_ui_text.h"
 /* The runtime's SR_ACE parser, built into this test by source (it uses the C library only),
  * so every line the player writes is checked against the parser that reads it (#2054). */
@@ -2384,6 +2385,26 @@ static int repeat_launch_child_mode(void) {
         long parsed = strtol(code_text, &end, 10);
         if (!end || *end || parsed < 0 || parsed > 125) return 2;
         exit_code = (int)parsed;
+    }
+    /* The whole environment, one "NAME=value" a line, for a test that asks for it (#6091). */
+    const char *env_path = getenv("NK_REPEAT_LAUNCH_ENV_FILE");
+    if (env_path && *env_path) {
+        FILE *env = nk_fopen_utf8(env_path, "wb");
+        if (!env) return 9;
+#if defined(_WIN32) || defined(_WIN64)
+        LPWCH all = GetEnvironmentStringsW();
+        for (LPWCH one = all; one && *one; one += wcslen(one) + 1u) {
+            char line[4096];
+            if (WideCharToMultiByte(CP_UTF8, 0, one, -1, line, (int)sizeof(line), NULL, NULL) > 0) {
+                fprintf(env, "%s\n", line);
+            }
+        }
+        if (all) FreeEnvironmentStringsW(all);
+#else
+        extern char **environ;
+        for (char **one = environ; *one; one++) fprintf(env, "%s\n", *one);
+#endif
+        if (fclose(env) != 0) return 9;
     }
     const char *memstick = getenv("SR_MEMSTICK");
     char marker[NK_MAX_PATH * 2];
@@ -24668,7 +24689,7 @@ static void test_ssaa_guard(void) {
     /* A file from before the guard: the library at 4x, the Resolution row at 4x. One title has 4x
        anyway, one its own plain 4x, one is Ace, one Authentic; TEST96100 follows the library. */
     write_text_file(path,
-        "{\"schema_version\": 2, \"resolution_scale\": 4,"
+        "{\"schema_version\": 2, \"authentic_draws_at_1x\": true, \"resolution_scale\": 4,"
         " \"enhanced\": {\"default\": \"enhanced\", \"ssaa\": \"4\"},"
         " \"title_play\": {\"TEST96101\": {\"ssaa\": \"4-anyway\"},"
         " \"TEST96102\": {\"ssaa\": \"4\"},"
@@ -25365,7 +25386,8 @@ static void test_play_mode_render_scale(void) {
     assert(player_app_load_settings(back, path) == NK_OK);
     assert(player_settings_title_render_scale(&back->settings, "TEST98101", &own) == 3 && own);
     write_text_file(path,
-        "{\"schema_version\": 2, \"resolution_scale\": 2, \"enhanced\": {\"default\": \"enhanced\"},"
+        "{\"schema_version\": 2, \"authentic_draws_at_1x\": true, \"resolution_scale\": 2,"
+        " \"enhanced\": {\"default\": \"enhanced\"},"
         " \"title_play\": {\"TEST98101\": {\"render_scale\": 5}, \"TEST98102\": {\"render_scale\": \"3\"},"
         " \"TEST98103\": {\"render_scale\": 0}, \"TEST98104\": {\"mode\": \"authentic\", \"render_scale\": 4}}}");
     memset(back, 0, sizeof(*back));
@@ -25403,6 +25425,124 @@ static void test_play_mode_render_scale(void) {
     printf("PASS: a game's own render scale is set on its page and kept from its pause menu, wins over the "
            "library's in Enhanced and Ace, and goes back to following it\n");
 }
+
+/* #6091: v0.1.0 drew Authentic at the Resolution row's scale. Whoever played it at 2x or more is in
+ * Enhanced with that scale and nothing else on: the library, or one game. Each case is a settings
+ * file of v0.1.0 ("enhanced" with its parts, "title_play" without a scale). */
+#define V010_PARTS "\"af\": \"16\", \"text\": \"on\", \"readout\": \"on\", \"notice\": \"on\", \"smooth\": \"x2\""
+static void authentic_1x_load(PlayerApp *app, const char *path, int scale, const char *preset, const char *library,
+                              const char *titles) {
+    char text[2048];
+    snprintf(text, sizeof(text), "{\"schema_version\": 2, \"resolution_scale\": %d, \"present_scaling\": \"integer\","
+             " \"graphics_preset\": \"%s\", \"enhanced\": {\"default\": \"%s\", " V010_PARTS "}, \"title_play\": {%s}}",
+             scale, preset, library, titles);
+    write_text_file(path, text);
+    memset(app, 0, sizeof(*app));
+    assert(player_app_load_settings(app, path) == NK_OK);
+}
+
+/* Enhanced at `scale` with every part off. */
+static bool authentic_1x_only_scale(const PlayerApp *app, const char *disc_id, int scale) {
+    PlayerPlayResolved r;
+    char line[ACE_SPEC_MAX];
+    player_play_resolve(&app->settings, disc_id, &r);
+    if (r.mode != PLAYER_PLAY_ENHANCED || r.render_scale != scale) return false;
+    for (int p = 0; p < PLAYER_PART_COUNT; p++) {
+        if (r.part[p] != 0) return false;
+    }
+    return player_play_launch_line(&r, line, sizeof(line)) && !strstr(line, "on") && !strstr(line, "x2") &&
+           player_play_present_upscale(&r) == NK_PRESENT_UPSCALE_OFF;
+}
+
+static void test_scaled_authentic_moves_to_enhanced(void) {
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerApp *back = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerPlayResolved was, r;
+    char path[NK_MAX_PATH];
+    assert(app && back);
+    snprintf(path, sizeof(path), "%s%cauthentic-1x-settings.json", native_test_get_root(), nk_platform_path_separator());
+
+    /* The library plays in Authentic at 3x: every game that follows it moves, a new one too. */
+    authentic_1x_load(app, path, 3, "custom", "authentic", "");
+    assert(app->settings.enhanced.library == PLAYER_PLAY_ENHANCED && app->settings.resolution_scale == 3);
+    assert(authentic_1x_only_scale(app, "TEST98101", 3));
+    assert(app->settings.present_scaling == NK_PRESENT_SCALING_INTEGER);
+    assert(dev_log_contains(app, "Authentic now always draws at 1x: what played in it at 3x is in Enhanced at 3x"));
+
+    /* One game chose Authentic in an Enhanced library: only it moves. */
+    authentic_1x_load(app, path, 2, "custom", "enhanced", "\"TEST98101\": {\"mode\": \"authentic\", \"wide\": \"fill\"}");
+    assert(authentic_1x_only_scale(app, "TEST98101", 2));
+    player_play_resolve(&app->settings, "TEST98102", &r);
+    assert(r.on && r.render_scale == 2 && r.part[PLAYER_PART_FILTERING] == 16 && r.part[PLAYER_PART_SMOOTH] == 1);
+
+    /* One game chose Authentic in an Authentic library: both move. */
+    authentic_1x_load(app, path, 4, "custom", "authentic", "\"TEST98101\": {\"mode\": \"authentic\"}");
+    assert(authentic_1x_only_scale(app, "TEST98101", 4) && authentic_1x_only_scale(app, "TEST98102", 4));
+    assert(player_settings_title_play(&app->settings, "TEST98101")->mode == PLAYER_PLAY_ENHANCED);
+
+    /* A game that follows an Authentic library, with parts of its own that never ran: they stay off. */
+    authentic_1x_load(app, path, 2, "custom", "authentic",
+                      "\"TEST98101\": {\"mode\": \"library\", \"smooth\": \"x2\", \"ace_offer\": \"shown\"}");
+    assert(authentic_1x_only_scale(app, "TEST98101", 2));
+    assert(player_settings_title_play(&app->settings, "TEST98101")->ace_offer == PLAYER_ACE_OFFER_SHOWN);
+
+    /* Games in Enhanced and Ace play as before, though the library's parts and preset they used are gone. */
+    for (int preset = 0; preset < 2; preset++) {
+        static const char *const k_discs[] = {"TEST98101", "TEST98102"};
+        const char *word = preset ? "ultra" : "custom";
+        for (size_t i = 0; i < 2u; i++) {
+            authentic_1x_load(app, path, 1, word, "authentic",
+                              "\"TEST98101\": {\"mode\": \"enhanced\", \"text\": \"off\"}, \"TEST98102\": {\"mode\": \"ace\"}");
+            app->settings.resolution_scale = 2;
+            player_play_resolve(&app->settings, k_discs[i], &was);
+            authentic_1x_load(app, path, 2, word, "authentic",
+                              "\"TEST98101\": {\"mode\": \"enhanced\", \"text\": \"off\"}, \"TEST98102\": {\"mode\": \"ace\"}");
+            player_play_resolve(&app->settings, k_discs[i], &r);
+            assert(was.on && was.part[PLAYER_PART_FILTERING] == 16 && was.render_scale == (preset ? 4 : 2));
+            assert(memcmp(&was, &r, sizeof(r)) == 0);
+            assert(authentic_1x_only_scale(app, "TEST98103", 2));
+        }
+    }
+
+    /* A preset in an Enhanced library stays: only the Authentic game moves, to the row's scale. */
+    authentic_1x_load(app, path, 3, "ultra", "enhanced", "\"TEST98101\": {\"mode\": \"authentic\"}");
+    assert(app->settings.graphics_preset == PLAYER_PRESET_ULTRA && authentic_1x_only_scale(app, "TEST98101", 3));
+
+    /* At 1x nothing moves, and nothing is said. */
+    authentic_1x_load(app, path, 1, "custom", "authentic", "\"TEST98101\": {\"mode\": \"authentic\"}");
+    assert(app->settings.enhanced.library == PLAYER_PLAY_AUTHENTIC && app->settings.enhanced.part[PLAYER_PART_SMOOTH] == 1);
+    assert(player_settings_title_play(&app->settings, "TEST98101")->mode == PLAYER_PLAY_AUTHENTIC);
+    assert(!dev_log_contains(app, "Authentic now always draws at 1x"));
+
+    /* Once only: a player who goes back to Authentic afterwards stays there, with the scale kept for
+       Enhanced. */
+    authentic_1x_load(app, path, 3, "custom", "authentic", "\"TEST98101\": {\"mode\": \"authentic\"}");
+    app->settings.enhanced.library = PLAYER_PLAY_AUTHENTIC;
+    {
+        PlayerTitlePlay own = *player_settings_title_play(&app->settings, "TEST98101");
+        own.mode = PLAYER_PLAY_AUTHENTIC;
+        app->settings.title_play[0] = own;
+    }
+    assert(player_app_save_settings(app, path) == NK_OK);
+    assert(player_app_load_settings(back, path) == NK_OK);
+    assert(back->settings.resolution_scale == 3);
+    player_play_resolve(&back->settings, "TEST98101", &r);
+    assert(!r.on && r.mode == PLAYER_PLAY_AUTHENTIC);
+    player_play_resolve(&back->settings, "TEST98102", &r);
+    assert(!r.on && r.mode == PLAYER_PLAY_AUTHENTIC);
+    /* A file that was moved and saved reads the same again. */
+    authentic_1x_load(app, path, 3, "custom", "authentic", "\"TEST98101\": {\"mode\": \"authentic\"}");
+    assert(player_app_save_settings(app, path) == NK_OK);
+    memset(back, 0, sizeof(*back));
+    assert(player_app_load_settings(back, path) == NK_OK);
+    assert(authentic_1x_only_scale(back, "TEST98101", 3) && authentic_1x_only_scale(back, "TEST98102", 3));
+
+    assert(nk_remove_utf8(path) == 0);
+    free(back);
+    free(app);
+    printf("PASS: whoever played Authentic above 1x is in Enhanced with only that on, library and game\n");
+}
+#undef V010_PARTS
 
 /* Late pad sampling (contract 11.3.9, 11.2 item 2): off in a fresh file and in every graphics
  * preset, read at both levels, the title's value wins, it survives a save and a load, only an Ace
@@ -25584,12 +25724,13 @@ static void test_play_mode_tess_settings(void) {
 static void graphics_preset_session(const PlayerSettings *settings, NkRuntimeConfig *config,
                                     PlayerPlayResolved *r, char *line, size_t cap) {
     /* The launch path's order (player_launch_work_run): the rows, the play mode, then the
-       preset for an Enhanced or Ace session. */
+       preset for an Enhanced or Ace session and the scale, 1x in Authentic. */
     memset(config, 0, sizeof(*config));
     player_app_apply_settings_to_session(settings, config);
     player_play_config_session(settings, "TEST92150", false, false, config, r);
     assert(player_play_launch_line(r, line, cap));
     player_session_apply_graphics_preset(settings, r->on, config);
+    config->resolution_scale = r->on ? r->render_scale : 1;
 }
 
 
@@ -25616,7 +25757,7 @@ static void graphics_preset_boot_fixture(PlayerApp *app, PlayerLaunchWork *work,
 
 static void test_graphics_preset_fsr1_refusal(void) {
     const char *normal =
-        "Medium is used in Enhanced and Ace, with crisp text and FSR 1 on. Authentic uses your settings.";
+        "Medium is used in Enhanced and Ace, with crisp text and FSR 1 on. Authentic always draws at 1x.";
     const char *refusal =
         "BOOT_EVENT phase=present_upscale_refused mode=fsr1 reason=queue_no_compute t_ns=90\n";
     const char *supported = "BOOT_EVENT phase=present_upscale mode=fsr1 t_ns=90\n";
@@ -25922,7 +26063,7 @@ static void test_save_recovery_refused_notice(void) {
 
 static void test_graphics_preset_twin_refusal(const char *event_path) {
     const char *normal =
-        "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color on. Authentic uses your settings.";
+        "Ultra is used in Enhanced and Ace, with crisp text, FSR 1 and full 32-bit color on. Authentic always draws at 1x.";
     const char *refusal =
         "BOOT_EVENT phase=twin_refused reason=format_blit t_ns=90\n";
     char producer_event[1024];
@@ -26112,16 +26253,16 @@ static void test_graphics_presets(void) {
             assert(player_app_graphics_preset_note(app, note, sizeof(note)));
             assert(strstr(note, row->label) != NULL &&
                    strstr(note, " is used in Enhanced and Ace") != NULL &&
-                   strstr(note, "Authentic uses your settings.") != NULL);
+                   strstr(note, "Authentic always draws at 1x.") != NULL);
             assert(strcmp(note + strlen(row->label),
                           row->part[PLAYER_PART_TWIN] == 1
                               ? " is used in Enhanced and Ace, with crisp text, FSR 1 and full "
-                                "32-bit color on. Authentic uses your settings."
+                                "32-bit color on. Authentic always draws at 1x."
                           : row->part[PLAYER_PART_UPSCALE] == 1
                               ? " is used in Enhanced and Ace, with crisp text and FSR 1 on. "
-                                "Authentic uses your settings."
+                                "Authentic always draws at 1x."
                               : " is used in Enhanced and Ace, with crisp text on and FSR 1 off. "
-                                "Authentic uses your settings.") == 0);
+                                "Authentic always draws at 1x.") == 0);
 
             /* Authentic: the session's config and launch line equal Custom's with the same
                rows, under every preset. The library's parts are the opposite of the preset's,
@@ -26138,7 +26279,7 @@ static void test_graphics_presets(void) {
             assert(!r.on && !custom_r.on);
             assert(strcmp(line, "off") == 0 && strcmp(custom_line, "off") == 0);
             assert(memcmp(&config, &custom_config, sizeof(config)) == 0);
-            assert(config.resolution_scale == custom.resolution_scale &&
+            assert(custom.resolution_scale != row->resolution_scale && config.resolution_scale == 1 &&
                    config.present_scaling == NK_PRESENT_SCALING_BILINEAR && !config.vsync &&
                    config.fullscreen == (fs != 0));
             assert(config.present_upscale == NK_PRESENT_UPSCALE_OFF && strcmp(config.ace_spec, "off") == 0);
@@ -26476,7 +26617,8 @@ static void test_graphics_presets(void) {
 
     /* The rows a file holds are kept as they are beside its preset. */
     write_text_file(path,
-        "{\"schema_version\": 2, \"graphics_preset\": \"high\", \"resolution_scale\": 2}");
+        "{\"schema_version\": 2, \"authentic_draws_at_1x\": true, \"graphics_preset\": \"high\","
+        " \"resolution_scale\": 2}");
     memset(back, 0, sizeof(*back));
     assert(player_app_load_settings(back, path) == NK_OK);
     assert(back->settings.resolution_scale == 2);
@@ -28304,6 +28446,405 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
     native_test_set_env("SR_ACE", NULL);
     free(app);
     printf("[PLAYER_STATE_TEST] acceptance selects the stock runtime package PASS\n");
+}
+
+/* #6091: an Authentic run gets nothing from the player's settings, a game's own choices or the
+ * environment that is not on these two lists. One real start with every setting changed is compared
+ * with one of a fresh file, and one with every switch of the runtime set by the shell. A new setting
+ * or switch fails here until it is kept out of an Authentic run or listed with its reason. */
+
+/* What the settings may change, by the variable that tells the runtime. */
+static const struct { const char *name, *why; } k_authentic_settings[] = {
+    {"SR_FPS_CAP", "Frame pacing: how often the finished picture is shown; the game's clock stays"},
+    {"SR_FULLSCREEN", "the window"},
+    {"SR_PRESENT_SCALING", "how the finished picture is fitted to the window"},
+    {"SR_VSYNC", "how the finished picture is shown"},
+    {"SR_MASTER_VOLUME", "the volume, as on a PSP"},
+    {"SR_NICKNAME", "the PSP's own setting"},
+    {"SR_REDUCE_MOTION", "Nakagawa's menus over the game"},
+    {"SR_HIGH_CONTRAST_FOCUS", "Nakagawa's menus over the game"},
+    {"SR_DEVELOPER_MODE", "Nakagawa's developer pages; they only show"},
+    {"SR_ADHOC_ENABLED", "the PSP's wireless play, over a server the player chose"},
+    {"SR_ADHOC_NAME_MARK", "wireless play"},
+    {"SR_ADHOC_SERVER", "wireless play"},
+    {"SR_ADHOC_PORT_OFFSET", "wireless play"},
+    {"SR_ADHOC_OFF_FILE", "wireless play"},
+    {"SR_LOCAL_PLAY_HOST", "wireless play in one room"},
+};
+
+/* What the environment may bring, '*' for any text; the first row that fits counts. The player never
+ * sets these. */
+static const struct { const char *name, *why; } k_authentic_switches[] = {
+    /* They write down what the game does. */
+    {"*LOG", "a log"}, {"SR_TEX_DUMP_*", "limits of the texture dump, which is off"},
+    {"SR_*DUMP*", "files of what the game drew or played"},
+    {"SR_*TRACE*", "a record"}, {"SR_*WATCH*", "a record"}, {"SR_*STAT", "numbers"}, {"SR_*STATS", "numbers"},
+    {"SR_*SNAP*", "pictures"},
+    {"SR_INPUT_PROFILE", "the player's buttons"}, {"SR_*PROFILE*", "numbers"}, {"SR_*DIAG*", "a log"},
+    {"SR_PERF*", "numbers"}, {"SR_FLIGHT*", "a record"}, {"SR_VIDEOREC*", "a recording"},
+    {"SR_SAMPLE*", "a record"}, {"SR_VERIFY*", "checks beside the game"},
+    {"SR_STORE_CONTEXT*", "a record"}, {"SR_NAN_TRAP*", "a log"}, {"SR_CALLCOUNT*", "numbers"},
+    {"SR_GE_CAPTURE*", "a capture"}, {"SR_GESCENE*", "a capture"}, {"SR_GE_PRIM*", "numbers"},
+    {"SR_GEMAT*", "a log"}, {"SR_GEUNK", "a log"}, {"SR_GE_ARM_RECT", "a record"},
+    {"SR_GPU_TIMESTAMPS", "numbers"}, {"SR_GPU_PRESENT_DBG", "a log"}, {"SR_PIXWHO", "a log"},
+    {"SR_EXEC_SHARE_JSON", "numbers"}, {"SR_MISS_SEEDS", "a list"}, {"SR_PCSAMPLE", "numbers"},
+    {"SR_DEBUG", "a log"}, {"SR_CODE_CAPTURE", "a copy of code the game made, for its next build"},
+    {"SR_ALLOC_GUARD", "a log"}, {"SR_MPEGAV", "a log"}, {"SR_STALE_DETECT", "a check"},
+    {"SR_TRACK_LAST_WRITER", "a record"}, {"SR_HUD", "the developer's numbers over the picture"},
+    {"SR_QUIET", "no log"}, {"SR_VULKAN_VALIDATION", "a check"},
+    /* The same picture by another way, which the renderer's own tests compare. */
+    {"SR_*_DISABLE", "a shortcut turned off"}, {"SR_GPU_TNL", "the same bits, on the graphics card"},
+    {"SR_GPU_DST_READ", "the same blends"}, {"SR_GPU_READBACK_FULL", "the same bytes"},
+    {"SR_GPU_SUBMIT_BATCH", "how work is handed over"}, {"SR_GPU_SYNC_SUBMIT", "how work is handed over"},
+    {"SR_GPU_XFER_RING_KB", "how work is handed over"}, {"SR_GPU_PIPELINE_CACHE", "a cache"},
+    /* A developer's scripted run: it presses the buttons, or replays a run. */
+    {"SR_*PAD*", "scripted buttons, and the touch buttons of Android"}, {"SR_NOINPUT", "a scripted run"},
+    {"SR_OSK_*", "scripted answers"}, {"SR_DIALOG_UI", "scripted answers"},
+    {"SR_SAVEDATA_LIST_SELECT", "scripted answers"}, {"SR_PAUSE_SCRIPT", "a scripted run"},
+    {"SR_ROUTE_*", "a scripted run"}, {"SR_EXIT_AT_VBLANK", "a scripted run's end"},
+    {"SR_RECORD", "a recorded run"}, {"SR_REPLAY*", "a recorded run"},
+    {"SR_LOADSTATE", "a recorded run"}, {"SR_SAVESTATE_*", "a recorded run"},
+    {"SR_DETERMINISTIC_*", "the clock a recorded run needs"}, {"SR_IDENTITY_SEED", "a recorded run's PSP"},
+    {"SR_VBLANK_Q_US", "a log's limit; the clock doesn't use it"},
+    {"SR_GE_TIMING", "the PSP's measured drawing time, closer to the PSP than without"},
+    {"SR_REAL_MODULE_START", "the game's own module start or ours, for finding out why a game stops"},
+    /* The PC. */
+    {"SR_AUDIO_*", "the PC's sound output"}, {"SR_HEADLESS", "no window and no sound"},
+    {"SR_WINDOW_HIDDEN", "no window"}, {"SR_VIDEO", "no window"},
+    {"SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "a scripted run's end, and it refuses Ace and cheats"},
+    {"SR_EXE_DIR", "where Nakagawa's files are"},
+    {"SR_SYSTEM_REGISTRY", "where the PSP's settings are kept"},
+    /* They act only in Enhanced or Ace. */
+    {"SR_ACE_*", "Enhanced only"}, {"SR_GPU_TWIN_*", "Enhanced only"}, {"SR_TEX_*_MB", "Enhanced only"},
+    /* The project's test programs. */
+    {"SR_UI_TEST_*", "test builds only"}, {"SR_GPU_*_CASE", "test programs only"},
+};
+
+static bool authentic_name_matches(const char *pattern, const char *name) {
+    for (; *pattern && *pattern != '*'; pattern++, name++) {
+        if (*pattern != *name) return false;
+    }
+    if (!*pattern) return !*name;
+    for (;; name++) {
+        if (authentic_name_matches(pattern + 1, name)) return true;
+        if (!*name) return false;
+    }
+}
+
+/* The value of `name` in a child's environment (one "NAME=value" a line), or NULL. */
+static const char *authentic_env_line(const char *env, const char *name, size_t *length) {
+    const size_t n = strlen(name);
+    for (const char *line = env; line && *line;) {
+        const char *end = strchr(line, '\n');
+        if (strncmp(line, name, n) == 0 && line[n] == '=') {
+            *length = (end ? (size_t)(end - line) : strlen(line)) - n - 1u;
+            return line + n + 1u;
+        }
+        line = end ? end + 1 : NULL;
+    }
+    return NULL;
+}
+
+/* The settings file's keys and another value for each; NULL is a value only the player writes. */
+static const struct { const char *key, *value; } k_every_setting[] = {
+    {"schema_version", NULL}, {"network_mode", NULL}, {"news_area_version", NULL},
+    {"online_play_consent_card", NULL}, {"online_play_ask_again", NULL}, {"authentic_draws_at_1x", NULL},
+    {"enhanced", NULL}, {"title_play", NULL},   /* authentic_changed_settings makes these two */
+    {"texture_packs", NULL}, {"picker_folder", NULL},
+    {"resolution_scale", "4"}, {"present_scaling", "\"integer\""}, {"graphics_preset", "\"ultra\""},
+    {"fps_cap", "0"}, {"vsync", "false"}, {"fullscreen", "true"}, {"launcher_fullscreen", "true"},
+    {"launcher_window_maximized", "true"}, {"launcher_window_position_valid", "true"},
+    {"launcher_window_x", "7"}, {"launcher_window_y", "9"}, {"launcher_window_width", "1000"},
+    {"launcher_window_height", "700"}, {"online_news", "true"}, {"online_reports", "true"},
+    {"developer_mode", "true"}, {"online_play", "true"}, {"online_play_server", "\"socom.cc\""},
+    {"online_play_consent", "\"socom.cc\""}, {"online_play_port_offset", "123"},
+    {"local_play", "true"}, {"local_play_address", "\"192.168.77.5/24\""},
+    {"local_play_consent", "\"192.168.77.5/24\""}, {"font_note_hidden", "[\"TEST00001\"]"},
+    {"reduce_motion", "true"}, {"reduce_motion_choice", "\"on\""}, {"high_contrast_focus", "\"on\""},
+    {"interface_size", "150"}, {"text_size", "125"}, {"ui_sounds", "true"}, {"launcher_music", "true"},
+    {"launcher_music_volume", "30"}, {"save_backup_keep", "2"}, {"launcher_game_music", "false"},
+    {"launcher_theme", "\"walk-theme\""}, {"theme_unlocks", "[\"walk-theme\"]"},
+    {"library_sort", "\"name\""}, {"share_system_libraries", "false"}, {"build_speed", "\"fastest\""},
+    {"check_updates_at_start", "true"}, {"update_question_asked", "true"}, {"discord_presence", "true"},
+    {"achievements_enabled", "true"}, {"download_cover_art", "true"}, {"cheats", "true"},
+    {"rebuild_prompt_version", "\"0.1.0\""}, {"nickname", "\"Walker\""}, {"nickname_asked", "true"},
+    {"master_volume", "35"},
+};
+
+typedef struct {
+    PlayerApp *app;
+    char settings[NK_MAX_PATH];
+    char pack[NK_MAX_PATH];
+    char env[NK_MAX_PATH];
+    char report[NK_MAX_PATH];
+} AuthenticWalk;
+
+/* Loads settings with every key at its other value, for a game that is Authentic by the library's
+   default (`own` false) or by its own choice. Online and local play exclude each other, so one of
+   them is left alone, and cheats have their own case. The file is saved again and must hold every
+   value: one that was not taken would prove nothing. */
+static void authentic_changed_settings(AuthenticWalk *w, bool own, bool local_play, bool cheats) {
+    char parts[2048] = "";
+    size_t used = 0u;
+    for (int p = 0; p < PLAYER_PART_COUNT; p++) {
+        const PlayerEnhancedPartInfo *info = player_enhanced_part(p);
+        int on = 0;
+        while (info && on < info->value_count && info->values[on] == 0) on++;
+        assert(info && on < info->value_count);
+        used += (size_t)snprintf(parts + used, sizeof(parts) - used, ", \"%s\": \"%s\"", info->key,
+                                 info->words[on]);
+        assert(used < sizeof(parts));
+    }
+    char *fresh = read_text_file(w->settings);
+    char error[128];
+    NkJsonNode *root = nk_json_parse(fresh, strlen(fresh), error, sizeof(error));
+    assert(root && nk_json_is_object(root));
+    static char text[16384];
+    used = (size_t)snprintf(text, sizeof(text),
+                            "{\"schema_version\": 2,\n  \"authentic_draws_at_1x\": true,\n"
+                            "  \"enhanced\": {\"default\": \"authentic\"%s},\n"
+                            "  \"title_play\": {\"TEST00001\": {\"mode\": \"%s\"%s, \"render_scale\": 4}},\n"
+                            "  \"texture_packs\": {\"TEST00001\": \"", parts, own ? "authentic" : "library", parts);
+    for (const char *c = w->pack; *c; c++) {
+        if (*c == '\\') text[used++] = '\\';
+        text[used++] = *c;
+    }
+    used += (size_t)snprintf(text + used, sizeof(text) - used, "\"}");
+    for (size_t i = 0; i < root->u.obj.count; i++) {
+        const char *key = root->u.obj.members[i].key;
+        size_t k = 0;
+        while (k < sizeof(k_every_setting) / sizeof(k_every_setting[0]) &&
+               strcmp(k_every_setting[k].key, key) != 0) k++;
+        if (k == sizeof(k_every_setting) / sizeof(k_every_setting[0]))
+            fprintf(stderr, "FAIL: the setting \"%s\" is new: give it another value in k_every_setting\n", key);
+        assert(k < sizeof(k_every_setting) / sizeof(k_every_setting[0]));
+        if (!k_every_setting[k].value || strncmp(key, local_play ? "online_play" : "local_play", 10) == 0 ||
+            (!cheats && strcmp(key, "cheats") == 0)) continue;
+        used += (size_t)snprintf(text + used, sizeof(text) - used, ",\n  \"%s\": %s", key,
+                                 k_every_setting[k].value);
+        assert(used + 256u < sizeof(text));
+    }
+    snprintf(text + used, sizeof(text) - used, ",\n  \"online_play_consent_card\": %d,\n  \"news_area_version\": 1\n}\n",
+             PLAYER_ONLINE_PLAY_CARD);
+    nk_json_free(root);
+    free(fresh);
+    char changed[NK_MAX_PATH + 16];
+    snprintf(changed, sizeof(changed), "%s.changed", w->settings);
+    write_text_file(changed, text);
+    assert(player_app_load_settings(w->app, changed) == NK_OK);
+    assert(player_app_save_settings(w->app, changed) == NK_OK);
+    char *saved = read_text_file(changed);
+    for (size_t k = 0; k < sizeof(k_every_setting) / sizeof(k_every_setting[0]); k++) {
+        const char *key = k_every_setting[k].key;
+        char line[160];
+        if (!k_every_setting[k].value || strncmp(key, local_play ? "online_play" : "local_play", 10) == 0 ||
+            (!cheats && strcmp(key, "cheats") == 0)) continue;
+        snprintf(line, sizeof(line), "\n  \"%s\": %s", key, k_every_setting[k].value);
+        if (!strstr(saved, line)) fprintf(stderr, "FAIL: the settings file did not take%s\n", line);
+        assert(strstr(saved, line));
+    }
+    assert(strstr(saved, "\"render_scale\": 4") && strstr(saved, parts));
+    free(saved);
+    assert(nk_remove_utf8(changed) == 0);
+}
+
+/* One real start of the game through the player; the child's environment, to be freed. */
+static char *authentic_start(AuthenticWalk *w) {
+    w->app->launch_headless = true;
+    bool started = player_app_launch_game(w->app, 0);
+    if (!started) fprintf(stderr, "FAIL: no start: %s\n", w->app->last_error.details);
+    assert(started);
+    assert(nk_launch_wait(&w->app->launch_session, 10000) == 0);
+    char *env = read_text_file(w->env);
+    assert(env && nk_remove_utf8(w->env) == 0);
+    return env;
+}
+
+static void authentic_stop(AuthenticWalk *w) {
+    w->app->launch_time_ms = 1000u;
+    assert(player_app_monitor_game_session(w->app, 1600u));
+    assert(!w->app->is_game_running);
+}
+
+static void authentic_expect(const char *env, const char *name, const char *value) {
+    size_t length = 0u;
+    const char *got = authentic_env_line(env, name, &length);
+    const bool same = value ? got && length == strlen(value) && strncmp(got, value, length) == 0 : !got;
+    if (!same) fprintf(stderr, "FAIL: the run has %s=%.*s, not %s\n", name, (int)(got ? length : 7u),
+                       got ? got : "<unset>", value ? value : "<unset>");
+    assert(same);
+}
+
+/* Every variable of `env` that differs from `fresh`, or is only in one of them, is on the list. */
+static unsigned authentic_unlisted(const char *env, const char *fresh, bool *used) {
+    unsigned unlisted = 0u;
+    for (int side = 0; side < 2; side++) {
+        const char *here = side ? fresh : env, *there = side ? env : fresh;
+        for (const char *line = here; line && *line;) {
+            const char *end = strchr(line, '\n'), *equals = strchr(line, '=');
+            const size_t all = end ? (size_t)(end - line) : strlen(line);
+            char name[128];
+            size_t length = 0u, k = 0u;
+            const char *other;
+            if (equals && (size_t)(equals - line) < sizeof(name) && equals > line && equals < line + all) {
+                snprintf(name, sizeof(name), "%.*s", (int)(equals - line), line);
+                other = authentic_env_line(there, name, &length);
+                /* A new file for each start. */
+                if (strcmp(name, "SR_BOOT_EVENT_FILE") == 0) other = NULL;
+                else if (!other || length != all - (size_t)(equals - line) - 1u || strncmp(other, equals + 1, length) != 0) {
+                    while (k < sizeof(k_authentic_settings) / sizeof(k_authentic_settings[0]) &&
+                           strcmp(k_authentic_settings[k].name, name) != 0) k++;
+                    if (k < sizeof(k_authentic_settings) / sizeof(k_authentic_settings[0])) {
+                        used[k] = true;
+                    } else {
+                        fprintf(stderr, "FAIL: a setting reaches an Authentic run and is not listed: %.*s\n",
+                                (int)all, line);
+                        unlisted++;
+                    }
+                }
+            }
+            line = end ? end + 1 : NULL;
+        }
+    }
+    return unlisted;
+}
+
+static void test_authentic_run_takes_only_what_is_listed(const char *self_executable) {
+    static const struct { const char *name, *files; } k_switches[] = {
+#define X(name, kind, fallback, files, purpose) {name, files},
+        NK_ENV_REGISTRY(X)
+#undef X
+    };
+    enum { SWITCHES = sizeof(k_switches) / sizeof(k_switches[0]),
+           SETTINGS = sizeof(k_authentic_settings) / sizeof(k_authentic_settings[0]) };
+    const char sep = nk_platform_path_separator();
+    char root[NK_MAX_PATH], iso[NK_MAX_PATH], data_root[NK_MAX_PATH + 64], media[256];
+    AuthenticWalk w;
+    bool used[SETTINGS] = {false};
+    bool inherited[sizeof(k_authentic_switches) / sizeof(k_authentic_switches[0])] = {false};
+    unsigned unlisted = 0u;
+    memset(&w, 0, sizeof(w));
+    snprintf(root, sizeof(root), "%s%cauthentic-walk", native_test_get_root(), sep);
+    snprintf(iso, sizeof(iso), "%s%cauthentic-walk.iso", native_test_get_root(), sep);
+    snprintf(data_root, sizeof(data_root), "%s%ctests%cfixtures%cprofile_zero", root, sep, sep, sep);
+    snprintf(w.settings, sizeof(w.settings), "%s%cauthentic-walk.json", native_test_get_root(), sep);
+    snprintf(w.pack, sizeof(w.pack), "%s%cauthentic-walk-pack", native_test_get_root(), sep);
+    snprintf(w.env, sizeof(w.env), "%s%cauthentic-walk-env.txt", native_test_get_root(), sep);
+    snprintf(w.report, sizeof(w.report), "%s%cauthentic-walk-report.txt", native_test_get_root(), sep);
+    assert(nk_platform_mkdir_p(data_root) && nk_platform_mkdir_p(w.pack));
+    write_iso_with_fixture_eboot(iso, NULL, 0u, 0u);
+    snprintf(media, sizeof(media), "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\","
+             "\"sha256\":\"%s\"},\"modules\":[]}", FIXTURE_SHA256);
+    write_runtime_package_fixture_with_source_media(root, "TEST00001", "synthetic-allegrex-v1",
+        SR_CPUSTATE_ABI_VERSION, "synthetic-allegrex-v1.exe", FIXTURE_SHA256, self_executable, media);
+    w.app = (PlayerApp *)calloc(1, sizeof(*w.app));
+    assert(w.app);
+    player_app_settings_init_default(&w.app->settings);
+    nk_library_init(&w.app->library);
+    NkGameEntry entry = {0};
+    snprintf(entry.disc_id, sizeof(entry.disc_id), "TEST00001");
+    snprintf(entry.title_id, sizeof(entry.title_id), "synthetic-allegrex-v1");
+    snprintf(entry.title_name, sizeof(entry.title_name), "Synthetic walk");
+    snprintf(entry.iso_path, sizeof(entry.iso_path), "%s", iso);
+    snprintf(entry.selected_executable, sizeof(entry.selected_executable), "EBOOT.BIN");
+    entry.status = NK_STATUS_IDENTIFIED;
+    assert(nk_library_add_or_update(&w.app->library, &entry) == NK_OK);
+    player_app_sync_library(w.app);
+    player_app_set_runtime_root(w.app, root);
+    native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", w.report);
+    native_test_set_env("NK_REPEAT_LAUNCH_ENV_FILE", w.env);
+    assert(player_app_save_settings(w.app, w.settings) == NK_OK);
+
+    /* The settings: the library's Authentic and the game's own, with online play and local play. */
+    char *fresh = authentic_start(&w);
+    authentic_stop(&w);
+    for (int round = 0; round < 2; round++) {
+        NkDiscordActivity activity;
+        authentic_changed_settings(&w, round != 0, round != 0, false);
+        char *env = authentic_start(&w);
+        assert(w.app->running_play_mode == PLAYER_PLAY_AUTHENTIC && w.app->running_changes == 0u);
+        assert(player_app_discord_activity(w.app, &activity) && strcmp(activity.state, "Authentic") == 0);
+        assert(dev_log_contains(w.app, "started TEST00001 (Synthetic walk), Authentic"));
+        authentic_expect(env, "SR_RESOLUTION_SCALE", "1");
+        authentic_expect(env, "SR_ACE", "off");
+        authentic_expect(env, "SR_TEX_REPLACE", "");
+        authentic_expect(env, "SR_CHEATS", "0");
+        unlisted += authentic_unlisted(env, fresh, used);
+        authentic_stop(&w);
+        free(env);
+    }
+    for (size_t k = 0; k < SETTINGS; k++) {
+        if (used[k]) continue;
+        fprintf(stderr, "FAIL: %s is listed, but no setting reaches a run by it\n", k_authentic_settings[k].name);
+        unlisted++;
+    }
+
+    /* Cheats: the game starts, still at 1x, and nothing calls it Authentic. */
+    {
+        NkDiscordActivity activity;
+        authentic_changed_settings(&w, true, false, true);
+        char *env = authentic_start(&w);
+        assert(w.app->running_play_mode == PLAYER_PLAY_AUTHENTIC && w.app->running_changes == PLAYER_RUN_CHEATS);
+        assert(!player_run_is_authentic(w.app->running_play_mode, w.app->running_changes));
+        assert(player_app_run_changes(w.app) == PLAYER_RUN_CHEATS);
+        assert(player_app_discord_activity(w.app, &activity) && !activity.state[0] &&
+               strcmp(activity.details, "Synthetic walk") == 0);
+        assert(dev_log_contains(w.app, "started TEST00001 (Synthetic walk), with cheats, so not Authentic"));
+        authentic_expect(env, "SR_CHEATS", "1");
+        authentic_expect(env, "SR_RESOLUTION_SCALE", "1");
+        authentic_stop(&w);
+        free(env);
+    }
+
+    /* The switches of the runtime, all set by the shell. */
+    player_app_settings_init_default(&w.app->settings);
+    static char *before[SWITCHES];
+    static bool had[SWITCHES];
+    for (size_t i = 0; i < SWITCHES; i++) {
+        const char *name = k_switches[i].name;
+        if (strncmp(name, "SR_", 3) != 0) continue;    /* the system's own, and test programs' */
+        before[i] = capture_environment_value(name, &had[i]);
+        /* A Memory Stick folder that the shell names is used on purpose (nk_launch.h), so it is a real
+           one here. */
+        set_environment_value(name, strcmp(name, "SR_MEMSTICK") == 0 ? w.pack : "walked");
+    }
+    char *env = authentic_start(&w);
+    for (size_t i = 0; i < SWITCHES; i++) {
+        if (strncmp(k_switches[i].name, "SR_", 3) == 0) restore_environment_value(k_switches[i].name, before[i], had[i]);
+        before[i] = NULL;
+    }
+    authentic_expect(env, "SR_RESOLUTION_SCALE", "1");
+    authentic_expect(env, "SR_GPU_SCALE", NULL);
+    for (size_t i = 0; i < SWITCHES; i++) {
+        const char *name = k_switches[i].name;
+        size_t length = 0u, k = 0u;
+        const char *value = authentic_env_line(env, name, &length);
+        if (strncmp(name, "SR_", 3) != 0 || !value || length != 6u || strncmp(value, "walked", 6u) != 0) continue;
+        while (k < sizeof(k_authentic_switches) / sizeof(k_authentic_switches[0]) &&
+               !authentic_name_matches(k_authentic_switches[k].name, name)) k++;
+        if (k < sizeof(k_authentic_switches) / sizeof(k_authentic_switches[0])) {
+            inherited[k] = true;
+            continue;
+        }
+        if (strstr(k_switches[i].files, "selftest") && !strchr(k_switches[i].files, ',')) continue;
+        fprintf(stderr, "FAIL: an Authentic run inherits %s (%s), and it is not listed\n", name, k_switches[i].files);
+        unlisted++;
+    }
+    for (size_t k = 0; k < sizeof(inherited) / sizeof(inherited[0]); k++) {
+        if (inherited[k]) continue;
+        fprintf(stderr, "FAIL: %s is listed, but an Authentic run inherits no such switch\n",
+                k_authentic_switches[k].name);
+        unlisted++;
+    }
+    authentic_stop(&w);
+    assert(unlisted == 0u);
+    free(env);
+    free(fresh);
+    native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", NULL);
+    native_test_set_env("NK_REPEAT_LAUNCH_ENV_FILE", NULL);
+    free(w.app);
+    printf("PASS: an Authentic run takes only what is listed from %zu settings and %zu switches\n",
+           sizeof(k_every_setting) / sizeof(k_every_setting[0]), (size_t)SWITCHES);
 }
 
 /* A package's cache digests are taken over canonical JSON (sorted keys at every
@@ -34779,6 +35320,7 @@ int main(int argc, char **argv) {
     test_enhanced_package_variants();
     test_live_ace_declarations();
     test_acceptance_launch_uses_stock_package(self_executable);
+    test_authentic_run_takes_only_what_is_listed(self_executable);
     test_package_cache_digest_ignores_key_order();
     test_package_cache_android_sdl3_library();
     test_package_case_sibling_is_outside();
@@ -34817,6 +35359,7 @@ int main(int argc, char **argv) {
     test_play_mode_texscale_settings();
     test_play_mode_depth_settings();
     test_play_mode_render_scale();
+    test_scaled_authentic_moves_to_enhanced();
     test_play_mode_title_page();
     /* Saves a library file under the cache root, so it runs only once that
      * root is the temporary one. */
@@ -39486,6 +40029,7 @@ int main(int argc, char **argv) {
             /* The booleans that are on in a fresh file, none of which connects anywhere. */
             static const char *const on_by_default[] = {
                 "vsync", "share_system_libraries", "launcher_game_music",
+                "authentic_draws_at_1x",   /* what the file is, not a switch (#6091) */
             };
             assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
             assert(s_app2->settings.online_play_consent[0] == '\0');
@@ -41879,7 +42423,8 @@ int main(int argc, char **argv) {
 
         /* #2150: a graphics preset reaches the launch environment of an Enhanced session
            only. An Authentic launch exports the user's own display rows under every preset,
-           exactly as with Custom; an Enhanced launch exports the preset's values. */
+           exactly as with Custom, and 1x whatever the Resolution row says (#6091); an Enhanced
+           launch exports the preset's values. */
         {
             static PlayerSettings kept;   /* static: PlayerSettings is some 450 KB */
             kept = rep->settings;
@@ -41895,9 +42440,11 @@ int main(int argc, char **argv) {
                 repeat_launch_and_settle(rep, 0, 3000, 3500, memstick1);
                 RepeatLaunchReport report = read_repeat_launch_report(report_path);
                 assert(report.valid);
-                assert(strcmp(report.display,
-                              "SR_RESOLUTION_SCALE=2;SR_PRESENT_SCALING=integer;SR_VSYNC=0;"
-                              "SR_FULLSCREEN=0;SR_PRESENT_UPSCALE=off") == 0);
+                assert(strcmp(report.display, enhanced
+                    ? "SR_RESOLUTION_SCALE=2;SR_PRESENT_SCALING=integer;SR_VSYNC=0;"
+                      "SR_FULLSCREEN=0;SR_PRESENT_UPSCALE=off"
+                    : "SR_RESOLUTION_SCALE=1;SR_PRESENT_SCALING=integer;SR_VSYNC=0;"
+                      "SR_FULLSCREEN=0;SR_PRESENT_UPSCALE=off") == 0);
                 assert((strcmp(report.ace, "off") == 0) == !enhanced);
                 snprintf(custom_display, sizeof(custom_display), "%s", report.display);
                 for (int p = PLAYER_PRESET_LOW; p < PLAYER_PRESET_COUNT; p++) {
@@ -41934,12 +42481,12 @@ int main(int argc, char **argv) {
                 }
             }
             /* A title's own render scale (#3391) wins over the row and a preset in an Enhanced launch;
-               an Authentic one keeps the user's row. */
+               an Authentic one draws at 1x. */
             {
                 static const struct { PlayerPlayMode mode; int preset; const char *scale; } k_own[] = {
                     {PLAYER_PLAY_ENHANCED, PLAYER_PRESET_CUSTOM, "SR_RESOLUTION_SCALE=3;"},
                     {PLAYER_PLAY_ENHANCED, PLAYER_PRESET_LOW, "SR_RESOLUTION_SCALE=3;"},
-                    {PLAYER_PLAY_AUTHENTIC, PLAYER_PRESET_LOW, "SR_RESOLUTION_SCALE=2;"},
+                    {PLAYER_PLAY_AUTHENTIC, PLAYER_PRESET_CUSTOM, "SR_RESOLUTION_SCALE=1;"},
                 };
                 PlayerTitlePlay *own = &rep->settings.title_play[0];
                 rep->settings.title_play_count = 1;

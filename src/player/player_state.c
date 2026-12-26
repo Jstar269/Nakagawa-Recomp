@@ -1709,6 +1709,23 @@ const char *player_play_mode_name(PlayerPlayMode mode) {
     }
 }
 
+unsigned player_run_changes(const NkRuntimeConfig *config) {
+    return config && config->cheats ? PLAYER_RUN_CHEATS : 0u;
+}
+
+unsigned player_app_run_changes(const PlayerApp *app) {
+    return app && (app->settings.cheats || app->cheats_session) ? PLAYER_RUN_CHEATS : 0u;
+}
+
+bool player_run_is_authentic(PlayerPlayMode mode, unsigned changes) {
+    return mode == PLAYER_PLAY_AUTHENTIC && changes == 0u;
+}
+
+const char *player_run_log_name(PlayerPlayMode mode, unsigned changes) {
+    if (changes == 0u || mode != PLAYER_PLAY_AUTHENTIC) return player_play_mode_name(mode);
+    return "with cheats, so not Authentic";
+}
+
 static void player_enhanced_defaults(PlayerEnhancedSettings *enhanced) {
     enhanced->library = PLAYER_PLAY_AUTHENTIC;
     for (int p = 0; p < PLAYER_PART_COUNT; p++) enhanced->part[p] = k_enhanced_parts[p].fresh;
@@ -2057,6 +2074,42 @@ static void play_settings_read_legacy(PlayerSettings *settings, const NkJsonNode
         entry.logic_60 = -1;
         (void)title_play_store(settings, &entry);
     }
+}
+
+/* v0.1.0 drew Authentic at the Resolution row's scale; now Authentic is always 1x (#6091). Whoever
+   played it at 2x or more goes to Enhanced with that scale and every part off, so the picture stays
+   as it was: the library, and each game that chose Authentic itself. A game in Enhanced or Ace
+   keeps what it had from the library, now as its own values. True when something moved. */
+static bool play_settings_move_scaled_authentic(PlayerSettings *settings) {
+    const int scale = settings->resolution_scale;
+    const bool library = settings->enhanced.library != PLAYER_PLAY_ENHANCED;
+    bool moved = library;
+    if (scale <= 1) return false;
+    for (int i = 0; i < settings->title_play_count; i++) {
+        PlayerTitlePlay *t = &settings->title_play[i];
+        if (t->mode == PLAYER_PLAY_AUTHENTIC) {
+            t->mode = PLAYER_PLAY_ENHANCED;
+            t->render_scale = scale;
+            for (int p = 0; p < PLAYER_PART_COUNT; p++) t->part[p] = 0;
+            moved = true;
+        } else if (library && t->mode == PLAYER_PLAY_LIBRARY) {
+            /* Its own values waited for Enhanced; it follows the library's off now. */
+            t->render_scale = 0;
+            for (int p = 0; p < PLAYER_PART_COUNT; p++) t->part[p] = -1;
+        } else if (library) {
+            if (!t->render_scale) t->render_scale = player_settings_enhanced_render_scale(settings);
+            for (int p = 0; p < PLAYER_PART_COUNT; p++) {
+                if (t->part[p] < 0) t->part[p] = player_settings_library_part(settings, p);
+            }
+        }
+    }
+    if (library) {
+        /* A preset would bring its own scale and parts. */
+        settings->graphics_preset = PLAYER_PRESET_CUSTOM;
+        settings->enhanced.library = PLAYER_PLAY_ENHANCED;
+        for (int p = 0; p < PLAYER_PART_COUNT; p++) settings->enhanced.part[p] = 0;
+    }
+    return moved;
 }
 
 static bool texpack_utf8_valid(const char *s);
@@ -2839,6 +2892,17 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
     for (int64_t version = sv; version < NK_PLAYER_SETTINGS_SCHEMA_VERSION; ++version) {
         kSettingsMigrations[version - 1](&app->settings, root);
     }
+    {
+        /* An addition to schema version 2, so v0.1.0 still reads the file: a file without the key is
+           from before Authentic was always 1x. */
+        bool strict = false;
+        const bool move = !nk_json_get_bool(nk_json_obj_get(root, "authentic_draws_at_1x"), &strict) || !strict;
+        if (move && play_settings_move_scaled_authentic(&app->settings)) {
+            player_dev_log_add(app, "settings", "Authentic now always draws at 1x: what played in it at %dx "
+                               "is in Enhanced at %dx, with every part off", app->settings.resolution_scale,
+                               app->settings.resolution_scale);
+        }
+    }
 
     nk_json_free(root);
     app->settings_notice[0] = '\0';
@@ -2980,6 +3044,7 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
     fprintf(f, "{\n");
     fprintf(f, "  \"schema_version\": %d,\n", NK_PLAYER_SETTINGS_SCHEMA_VERSION);
     fprintf(f, "  \"resolution_scale\": %d,\n", app->settings.resolution_scale);
+    fprintf(f, "  \"authentic_draws_at_1x\": true,\n");
     fprintf(f, "  \"present_scaling\": \"%s\",\n",
             kPresentScalingNames[present_scaling_valid(app->settings.present_scaling)
                                  ? app->settings.present_scaling : NK_PRESENT_SCALING_SHARP]);
@@ -3304,7 +3369,7 @@ bool player_app_graphics_preset_note(const PlayerApp *app, char *out, size_t cap
         snprintf(with, sizeof(with), ", with %s %s", list[0][0] ? list[0] : list[1],
                  list[0][0] ? "on" : "off");
     }
-    int n = snprintf(out, cap, "%s is used in Enhanced and Ace%s. Authentic uses your settings.",
+    int n = snprintf(out, cap, "%s is used in Enhanced and Ace%s. Authentic always draws at 1x.",
                      row->label, with);
     if (n <= 0 || (size_t)n >= cap) {
         out[0] = '\0';
@@ -5500,7 +5565,10 @@ bool player_app_discord_activity(const PlayerApp *app, NkDiscordActivity *out) {
                                   app->running_play_mode == PLAYER_PLAY_ACE
                               ? app->running_play_mode
                               : PLAYER_PLAY_AUTHENTIC;
-    return nk_discord_activity_make(out, app->running_title, player_play_mode_name(mode),
+    /* A run that may not be called Authentic goes without a mode: Discord status says on its
+       Settings page what it shows, and cheats are not in it. */
+    const bool named = mode != PLAYER_PLAY_AUTHENTIC || player_run_is_authentic(mode, app->running_changes);
+    return nk_discord_activity_make(out, app->running_title, named ? player_play_mode_name(mode) : NULL,
                                     app->running_start_ms);
 }
 
@@ -9357,16 +9425,18 @@ void player_launch_work_run(PlayerLaunchWork *work) {
                    "window. Rebuild the game to use the chosen shape.\n", game->disc_id);
         }
         work->play_mode = ace.on ? ace.mode : PLAYER_PLAY_AUTHENTIC;
+        work->run_changes = player_run_changes(&session->config);
+        printf("[PLAYER] Play mode: %s\n", player_run_log_name(work->play_mode, work->run_changes));
         if (ace.on && ace.ssaa_lowered) {
             printf("[PLAYER] Supersampling 4x runs at 2x at render scale %dx: 4x anyway is not "
                    "chosen\n", ace.render_scale);
         }
         /* The graphics preset (#2150) overlays the display rows for Enhanced and Ace only:
-           an Authentic run keeps the user's own rows, since a render scale above 1x reaches
-           guest VRAM (docs/ENHANCEMENT_CONTRACT.md 10.3). A title's own render scale (#3391)
-           wins over the preset's and the Resolution row's, in those two modes too. */
+           an Authentic run keeps the user's own rows and draws at 1x, since a render scale above
+           1x reaches guest VRAM (docs/ENHANCEMENT_CONTRACT.md 10.3). A title's own render scale
+           (#3391) wins over the preset's and the Resolution row's, in those two modes too. */
         player_session_apply_graphics_preset(&work->settings, ace.on, &session->config);
-        if (ace.on) session->config.resolution_scale = ace.render_scale;
+        session->config.resolution_scale = ace.on ? ace.render_scale : 1;
         session->config.ace_report_path[0] = '\0';
         if (ace.on && player_ace_report_path(session->user_data_root, game->disc_id,
                                              session->config.ace_report_path,
@@ -9851,6 +9921,7 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     snprintf(app->running_title, sizeof(app->running_title), "%s", work->game.title_name);
     snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s", work->game.iso_path);
     app->running_play_mode = work->play_mode;
+    app->running_changes = work->run_changes;
     if (work->play_mode != PLAYER_PLAY_AUTHENTIC &&
         app->launch_session.config.present_upscale == NK_PRESENT_UPSCALE_FSR1) {
         app->fsr1_session_preset = work->settings.graphics_preset;
@@ -9895,8 +9966,9 @@ bool player_app_launch_finish(PlayerApp *app, PlayerLaunchWork *work) {
     }
     player_app_set_kept_copies_notice(app, &app->launch_session);
     printf("[PLAYER] Game started successfully (PID: %d)!\n", app->launch_session.process.process_id);
-    player_dev_log_add(app, "launch", "started %s (%s)", work->game.disc_id,
-                       work->game.title_name);
+    player_dev_log_add(app, "launch", "started %s (%s), %s", work->game.disc_id,
+                       work->game.title_name,
+                       player_run_log_name(work->play_mode, work->run_changes));
     return true;
 }
 

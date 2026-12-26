@@ -990,7 +990,7 @@ it.
 
 The player offers three play modes per game (#2055):
 
-- **Authentic** is the standard: the game as released, recreating the PSP as closely as the project can. It is the
+- **Authentic** is the standard: the original game only, as close to a PSP as the project can make it. It is the
   default for a new library.
 - **Enhanced** turns on the project-authored improvements that work for any game: texture filtering, crisp system
   text, the speed readout, the game badge, widescreen, smooth motion, clean pitched sound, finer patches, smooth
@@ -1001,6 +1001,38 @@ The player offers three play modes per game (#2055):
 - **Ace** is Enhanced plus the improvements made for that game alone. Today that is the title's 60 FPS game logic
   package (section 9). The player offers Ace only for a title with a usable package; its own parts can be turned off
   for that game too.
+
+What each mode may change (#6091):
+
+| What | Authentic | Enhanced | Ace |
+| --- | --- | --- | --- |
+| The resolution the game is drawn at | Always 1x, 480x272 | 1x to 4x | 1x to 4x |
+| How the finished picture reaches the window: Scaling, VSync, Game fullscreen, Frame pacing | The player's choice | The player's choice, or the preset's | As Enhanced |
+| Parts the game can't notice: Smooth motion, Widescreen, Full 32-bit colour, Supersampling, Sharper enlarging, Crisp system text, Unclipped sound, Speed readout, Game badge | No | Each can be on | As Enhanced |
+| Parts the game itself can notice (the list below) | No | Each can be on | As Enhanced, and this game's own |
+| The game's own program | No | No | Its 60 FPS game logic and Wider culling, from its package |
+| Cheats | Allowed, but the run isn't called Authentic | Allowed | Allowed |
+| Mods (not built yet) | As cheats | Allowed | Allowed |
+| Saves | The same saves in every mode | The same | The same |
+
+A game can notice a part when it can read back a changed picture or sound, or measure a changed time (section 11.1).
+These are all of them:
+
+- **In Enhanced and Ace:** a resolution above 1x, Texture filtering, Clean pitched sound (band-limited sound), Finer
+  patches, Smooth far textures, 32-bit depth, Texture scaling, the Smart 2D filter, Texture pack, and Loading speed on
+  Automatic.
+- **In Ace only:** 60 FPS game logic, Wider culling, Stick dead zone, Short waits, Late pad sampling and Soft shadows.
+
+A correction that makes every run more like a PSP is no enhancement. It belongs in every mode, Authentic first.
+
+**The name.** A run with cheats on is not called Authentic: its game's page says "With cheats", Discord status leaves
+the mode out, the launcher's log says "with cheats, so not Authentic", and `tools/boot_gate.py` refuses its log. The
+Cheats switch decides it, before the start and without looking for a cheat that fits the game. The game starts as
+before. `player_run_changes` and `player_app_run_changes` in `src/player/player_state.c` are the one place that knows
+what takes the name away; mods get their bit there.
+
+**Saves.** Every mode uses the same saves, and a save made with cheats, mods or an Ace part that changes gameplay is
+written down as such. The first half is how it works today. Nothing writes the second half down yet.
 
 The parts are project-authored code in the player and the runtime (section 7), not a package: no loader, no AOT change,
 no guest hook. Ace's per-title package is the one exception, and section 9 governs it. The runtime keeps the
@@ -1053,6 +1085,14 @@ resolved the same way: every preset turns crisp text on, and Ultra turns full 32
 presets leave it to the library.
 The launcher also exports `SR_MOVIE_UPSCALE=off` for an Authentic session; an Enhanced or Ace session
 keeps the inherited value, as the movie upscaler has no setting.
+
+An Authentic session always gets `SR_RESOLUTION_SCALE=1`, whatever the settings, the game's own `"render_scale"` or the
+caller of `nk_launch_start` ask for. `SR_GPU_SCALE`, which the runtime reads first, is taken out of its environment.
+So are the developer switches that leave out one of the PSP's drawing steps or the movies, or change the game's memory
+(`k_authentic_drops` in `src/core/nk_launch.c`); a runtime started by hand still reads them.
+`test_authentic_run_takes_only_what_is_listed` (`tests/native/test_player_state.c`) starts a game with every setting
+changed, and again with every switch of `src/rt/env_registry.h` set, and fails when one reaches the run without being on
+its short lists, which give a reason for each. A new setting or switch fails it until somebody decides.
 
 A Nakagawa Lite build (#3492; `make LITE_PROFILE=1`, which defines `SR_LITE_PROFILE`) is one game with its settings
 fixed when it is built, and no launcher starts it. Before the runtime reads any setting, `ace_lite_profile_apply`
@@ -1150,7 +1190,9 @@ An Enhanced or Ace run prints `ACE_MODE: on (tier=..., ...)` at start and `ACE_M
 and its flight recorder bundle carries `runtime.enhancements` (`assets/flight_recorder_schema.json`); an Authentic
 bundle's bytes are unchanged. `tools/flight_diff.py` refuses to compare any bundle that carries the block,
 `tools/boot_gate.py` refuses an Enhanced or Ace run's log, the acceptance checkpoint refuses both
-(`reason=ace_mode`), and the launcher never starts either for it.
+(`reason=ace_mode`), and the launcher never starts either for it. A run started with cheats on prints `CHEATS:` lines
+whatever its mode, and `tools/boot_gate.py` refuses that log too (`cheats-run`). The flight recorder bundle doesn't
+name cheats yet.
 
 A run whose timing package is on (`SR_EXPERIMENTAL_60HZ=1` with a `timing_frame_presentation` package built in) runs
 rewritten game logic whatever its `SR_ACE` line says, so the generated startup stamps it as well, before the package's
@@ -1481,6 +1523,19 @@ and an unknown part value is off. A file with no `"enhanced"` block starts from 
 16x filtering, crisp text and the game badge set for when the player turns Enhanced on. Its `"title_play"` map is
 still read, so a file that sets only `"title_play": {"ULUS10000": {"mode": "ace"}}` plays that title in Ace with the
 default Enhanced parts.
+
+`"authentic_draws_at_1x": true` says that the file is from a player in which Authentic always draws at 1x (#6091). Up
+to v0.1.0 Authentic drew at the Resolution row's scale. When a file without the key has a `"resolution_scale"` above
+1, what played in Authentic moves to Enhanced at that scale with every part off, so its picture stays as it was and
+nothing else comes on:
+
+- The library, when its default is Authentic. A game that follows it loses the values of its own, which never ran. A
+  game in Enhanced or Ace keeps what it used until now, as values of its own. The graphics preset becomes Custom, as a
+  preset would bring its own scale and parts.
+- Each game that chose Authentic itself, whatever the library's default.
+
+At 1x nothing moves. The next save writes the key, so a player who goes back to Authentic stays there. An older player
+reads the file as before. `test_scaled_authentic_moves_to_enhanced` has a case for each.
 
 Development builds after v0.0.1 saved `"ace"`, `"ace_titles"` and `"enhancement_60hz_discs"`. The player reads them only
 when `"enhanced"` is absent, maps them as below (a title that `"title_play"` also names takes its `"title_play"`
@@ -3089,7 +3144,7 @@ the filtered picture (the "Pixels" bullet of section 10.3). It keeps that entry,
 section 11.2 retroactively; a change to it is. A new item is not admitted by analogy with it. Render scale, below,
 is the other existing feature on this line, with its own rule for changes.
 
-A render scale above 1x (the player's Internal Render Resolution, not an Enhanced or Ace item) sits on the same line.
+A render scale above 1x (the player's Resolution row, used in Enhanced and Ace only) sits on the same line.
 Its off switch is 1x, where the picture and every readback are the PSP's values. A change to how the renderer draws
 above 1x is part of this render-scale item, not a new item or a new class, when it keeps 1x byte-identical and above
 1x moves the picture toward the 1x picture. That is a claim about the picture, not about every pixel: the change's

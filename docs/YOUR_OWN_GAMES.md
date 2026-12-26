@@ -297,10 +297,15 @@ Experimental entries require the manifest from their saved profile.
 ## Graphics presets
 
 **Settings > Enhanced > Graphics preset** picks a set of display settings and up to three Enhanced options in one choice. A
-preset is used only when a game plays in Enhanced or Ace. In Authentic, a game always runs with your own **Resolution**,
-**Scaling**, **VSync** and **Game fullscreen** settings, whatever the preset, because a larger render scale also
-changes what the game can copy from its own screen, such as a save picture. Choosing a preset doesn't change those
-settings. Changing **Resolution**, **Scaling** or **VSync** yourself, or **Game fullscreen** under Handheld (the one
+preset is used only when a game plays in Enhanced or Ace. In Authentic, a game always draws at the PSP's own 480x272,
+because a larger picture also changes what the game can copy from its own screen, such as a save picture. **Resolution**
+counts in Enhanced and Ace. **Scaling**, **VSync** and **Game fullscreen** are your own settings in Authentic too,
+whatever the preset. Choosing a preset doesn't change any of them.
+
+Up to v0.1.0, Authentic used your **Resolution**. If you played in Authentic at 2x or more, the update moves the library,
+or the one game, to Enhanced at that resolution with everything else off, so it looks as before. To play the original,
+choose Authentic again.
+ Changing **Resolution**, **Scaling** or **VSync** yourself, or **Game fullscreen** under Handheld (the one
 preset that sets it), sets the preset back to **Custom**, which uses your settings everywhere.
 
 The Graphics preset and Play mode stay above six tabs on Settings > Enhanced and on a game's **Enhanced options**
@@ -390,9 +395,9 @@ The details, including what a pack made for an emulator cannot match here, are i
 ## Cheats
 
 The player can apply a CWCheat file you supply for a game, such as one you already use with
-PPSSPP. Cheats are off until you turn them on, the game's window marks a run that applies one,
-and a code that would patch the game's instructions is refused by name, because a recompiled
-game does not read its code from memory again. Where the file goes, the code forms that run and
+PPSSPP. Cheats are off until you turn them on. A game with them on isn't called Authentic, its
+window marks a run that applies one, and a code that would patch the game's instructions is
+refused by name, because a recompiled game does not read its code from memory again. Where the file goes, the code forms that run and
 what is refused are in [`SETUP.md`](SETUP.md#cheats-cwcheat-files).
 
 ## Keep it to your own games
