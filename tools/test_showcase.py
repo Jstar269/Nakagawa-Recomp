@@ -291,6 +291,59 @@ class ShowcaseFirstFrameCheckpointTests(unittest.TestCase):
         self.assertEqual(BREAKOUT["frame_counters"], ("spr2d", "px2d"))
 
 
+class ShowcaseSystemFontTests(unittest.TestCase):
+    """The smoke's font check: every system font served, each project font shipped in the package."""
+
+    @staticmethod
+    def _log(source: str = "project", missing: int | None = None) -> str:
+        return "".join(
+            f"flash0: Latin registry index={index} requested=f{index}.pgf backing=none source=none "
+            "fallback=missing\n" if index == missing else
+            f"flash0: Latin registry index={index} requested=f{index}.pgf backing=nk{index}.pgf "
+            f"source={source} selection=substitute fallback=project\n"
+            for index in range(showcase.SYSTEM_FONT_COUNT))
+
+    def _package(self) -> Path:
+        folder = tempfile.TemporaryDirectory(prefix="showcase-fonts-")
+        self.addCleanup(folder.cleanup)
+        fonts = Path(folder.name) / "font"
+        fonts.mkdir()
+        for index in range(showcase.SYSTEM_FONT_COUNT):
+            (fonts / f"nk{index}.pgf").write_bytes(b"synthetic")
+            (fonts / f"nk{index}-OFL.txt").write_bytes(b"synthetic")
+        return Path(folder.name)
+
+    def test_a_package_that_ships_and_serves_every_font_passes(self) -> None:
+        showcase.check_system_fonts("TEST00007", self._log(), self._package())
+
+    def test_a_font_the_runtime_did_not_find_is_named(self) -> None:
+        for output in (self._log(missing=17), self._log().rsplit("flash0:", 1)[0]):
+            with self.assertRaisesRegex(showcase.ShowcaseError, "registry index 17$"):
+                showcase.check_system_fonts("TEST00007", output, self._package())
+
+    def test_a_project_font_from_outside_the_package_is_refused(self) -> None:
+        for name in ("nk3.pgf", "nk3-OFL.txt"):
+            package = self._package()
+            (package / "font" / name).unlink()
+            with self.subTest(name=name), self.assertRaisesRegex(
+                    showcase.ShowcaseError, f"no font/{re.escape(name)}"):
+                showcase.check_system_fonts("TEST00007", self._log(), package)
+
+    def test_the_users_own_imported_fonts_need_no_package_file(self) -> None:
+        with tempfile.TemporaryDirectory() as empty:
+            showcase.check_system_fonts("TEST00007", self._log(source="user-imported"), Path(empty))
+
+    def test_the_smoke_stops_at_a_missing_font_and_names_its_log(self) -> None:
+        package = self._package()
+        with mock.patch.multiple(showcase, BUILD_ROOT=package / "build",
+                                 SCREENSHOT_ROOT=package / "screenshots"), \
+                mock.patch.object(showcase, "_runtime_command", return_value=([], {}, package)), \
+                mock.patch.object(showcase, "_run_runtime", return_value=self._log(missing=17)), \
+                self.assertRaisesRegex(showcase.ShowcaseError,
+                                       r"registry index 17; see .*runtime\.log$"):
+            showcase.smoke_all()
+
+
 class ShowcaseScriptedPressTests(unittest.TestCase):
     """A failed check that depends on a scripted press says whether the guest read it."""
 
@@ -357,6 +410,76 @@ class ShowcaseRuntimeRunTests(unittest.TestCase):
 
     def test_exit_budget_is_three_statistics_windows(self) -> None:
         self.assertEqual(showcase.SMOKE_EXIT_VBLANK, 3 * showcase.WINDOW_VBLANKS)
+
+
+class ShowcaseRestartTests(unittest.TestCase):
+    """The restart check's own rules (#5737): it fails for no save, another score or a late frame."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory(prefix="showcase-restart-")
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    def _frame(self, score: int, best: int) -> Path:
+        """A frame with both numbers drawn as breakout/main.c draws them (draw_digit's rectangles)."""
+        pixels = [[bytes((16, 24, 32))] * 480 for _ in range(272)]
+        # Segment a to g: x, y, width and height from the digit's corner.
+        rects = ((2, 0, 12, 3), (14, 2, 3, 12), (14, 17, 3, 12), (2, 28, 12, 3), (-1, 17, 3, 12),
+                 (-1, 2, 3, 12), (2, 14, 12, 3))
+        lit = ("abcdef", "bc", "abdeg", "abcdg", "bcfg", "acdfg", "acdefg", "abc", "abcdefg", "abcdfg")
+        for value, (left, top, color) in ((score, showcase.BREAKOUT_SCORE_AT),
+                                          (best, showcase.BREAKOUT_BEST_AT)):
+            for place, digit in enumerate(f"{value:05d}"):
+                for segment in lit[int(digit)]:
+                    x, y, width, height = rects["abcdefg".index(segment)]
+                    for row in pixels[top + y:top + y + height]:
+                        start = left + place * 22 + x
+                        row[start:start + width] = [color] * width
+        path = self.root / "frame.ppm"
+        path.write_bytes(b"P6\n480 272\n255\n" + b"".join(b"".join(row) for row in pixels))
+        return path
+
+    def test_every_digit_is_read_off_the_frame(self) -> None:
+        for score, best in ((1234, 56789), (0, 98765)):
+            frame = self._frame(score, best)
+            self.assertEqual(showcase.read_breakout_number(frame, showcase.BREAKOUT_SCORE_AT), score)
+            self.assertEqual(showcase.read_breakout_number(frame, showcase.BREAKOUT_BEST_AT), best)
+
+    def test_a_frame_without_the_numbers_is_an_error_not_a_zero(self) -> None:
+        blank = self.root / "blank.ppm"
+        blank.write_bytes(b"P6\n480 272\n255\n" + bytes(480 * 272 * 3))
+        with self.assertRaisesRegex(showcase.ShowcaseError, "is no digit"):
+            showcase.read_breakout_number(blank, showcase.BREAKOUT_BEST_AT)
+
+    def test_a_start_that_shows_another_best_score_fails(self) -> None:
+        showcase.check_restart_frame(self._frame(10, 30), 30, "TEST00008")
+        for best in (0, 10, 20, 40):
+            with self.subTest(best=best), self.assertRaisesRegex(
+                    showcase.ShowcaseError, f"shows best score {best}, but 30 was saved"):
+                showcase.check_restart_frame(self._frame(0, best), 30, "TEST00008")
+
+    def test_a_game_that_reached_the_saved_score_itself_proves_nothing(self) -> None:
+        with self.assertRaisesRegex(showcase.ShowcaseError, "does not show that the save was loaded"):
+            showcase.check_restart_frame(self._frame(30, 30), 30, "TEST00008")
+
+    def test_the_saved_score_comes_from_a_whole_save(self) -> None:
+        with self.assertRaisesRegex(showcase.ShowcaseError, "did not create its save"):
+            showcase.breakout_saved_score(self.root)
+        save = self.root / showcase.BREAKOUT_SAVE
+        save.mkdir(parents=True)
+        (save / "SCORE.BIN").write_bytes((30).to_bytes(4, "little"))
+        with self.assertRaisesRegex(showcase.ShowcaseError, "did not create its save"):
+            showcase.breakout_saved_score(self.root)  # no PARAM.SFO: not a save the PSP lists
+        (save / "PARAM.SFO").write_bytes(b"synthetic")
+        self.assertEqual(showcase.breakout_saved_score(self.root), 30)
+        (save / "SCORE.BIN").write_bytes(b"")
+        with self.assertRaisesRegex(showcase.ShowcaseError, "has 0 bytes"):
+            showcase.breakout_saved_score(self.root)
+
+    def test_a_missing_launcher_fails_by_name(self) -> None:
+        with mock.patch.object(showcase, "PLAYER", self.root / "nakagawa_player"), \
+                self.assertRaisesRegex(showcase.ShowcaseError, "run `make player` first"):
+            showcase._smoke_restart(showcase.DEMOS[1], self.root)
 
 
 class ShowcaseImageTests(unittest.TestCase):

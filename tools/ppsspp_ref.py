@@ -173,10 +173,6 @@ class DebuggerError(Exception):
 
 # ---- timing ---------------------------------------------------------------------------------
 
-def vblank_us(frame: int) -> float:
-    return frame * PERIOD_US_NUM / PERIOD_US_DEN
-
-
 def capture_us(frame: int) -> int:
     """Half a display period after vblank ``frame``: inside the period that frame is shown."""
     return round((2 * frame + 1) * PERIOD_US_NUM / (2 * PERIOD_US_DEN))

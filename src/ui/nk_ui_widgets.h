@@ -30,6 +30,10 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
    nearest control that way, as usual), on the same terms as up and down above: two columns
    of rows pair a row with the one beside it even where a wrapped name sets them unevenly. */
 void nk_ui_focus_beside(NkUi *ui, NkUiId id, NkUiId left, NkUiId right);
+/* After `id` registers this frame, names an element around it, such as its card, that focus
+   moved to `id` brings into view with it: the whole element where the window allows, else `id`
+   and as much of the element above it as fits (#4521). A click shows `id` alone. */
+void nk_ui_focus_shows(NkUi *ui, NkUiId id, NkUiId context);
 bool nk_ui_button_focused(const NkUi *ui, NkUiId id);
 /* The pointer is over control `id` and was the last input (a key or a pad button
    hides hover until the pointer moves). A control under a dialog, or a disabled
@@ -71,6 +75,10 @@ void nk_ui_toggle_content(NkUi *ui, NkUiId id, const char *label, bool on, bool 
 bool nk_ui_toggle(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flags);
 bool nk_ui_toggle_between(NkUi *ui, NkUiId id, const char *label, bool on, uint32_t flags,
                           NkUiId up, NkUiId down);
+/* Names what switch id stands for, just before the switch in every frame, where one id serves
+   several things (a row of a paged list). When the subject changes the switch is drawn at its
+   end at once: another cheat's state is not a change to slide to. */
+void nk_ui_toggle_subject(NkUi *ui, NkUiId id, uint32_t subject);
 
 /* A stable child id for the k-th part of component `id`. */
 NkUiId nk_ui_child_id(NkUiId id, uint32_t k);

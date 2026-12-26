@@ -209,6 +209,8 @@ class ScanFileTests(unittest.TestCase):
 
 
 class ScanTests(unittest.TestCase):
+    _live: list[dict] | None = None
+
     def test_scan_reads_only_tracked_files(self) -> None:
         """An untracked local file under a scan area is never scanned or quoted (audit F-da671bee)."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -238,8 +240,15 @@ class ScanTests(unittest.TestCase):
         hits = pi.scan_text(text, pi.PATTERNS)
         self.assertTrue(any(h["label"] == "handle_type" for h in hits))
 
+    @classmethod
+    def _live_scan(cls) -> list[dict]:
+        """The scan of this repository, made once for every test that reads it: it takes seconds."""
+        if cls._live is None:
+            cls._live = pi.scan()
+        return cls._live
+
     def test_live_inventory_has_expected_class_distribution(self) -> None:
-        files = pi.scan()
+        files = self._live_scan()
         classes = {f["class"] for f in files}
         self.assertEqual(classes, {"semantic_core", "backend", "build", "tests", "manager"})
         by_path = {f["path"]: f for f in files}
@@ -248,7 +257,7 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(by_path["tools/nk_manager.ps1"]["class"], "manager")
 
     def test_live_scan_is_deterministic(self) -> None:
-        a = json.dumps(pi.scan(), sort_keys=True)
+        a = json.dumps(self._live_scan(), sort_keys=True)
         b = json.dumps(pi.scan(), sort_keys=True)
         self.assertEqual(a, b)
 

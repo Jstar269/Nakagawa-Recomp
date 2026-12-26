@@ -416,11 +416,13 @@ class BuildSystemParityTests(unittest.TestCase):
             database = json.loads((cmake_dir / "compile_commands.json").read_text(encoding="utf-8"))
         units = {re.search(r" -c (\S+\.c) -o ", command).group(1)  # type: ignore[union-attr]
                  for command in commands.values()}
+        # The database includes generated sources outside the checkout. Match
+        # the known UI files by absolute path before comparing their commands.
+        ui_paths = {(ROOT / unit).resolve(): unit for unit in units}
         by_unit: dict[str, list[str]] = {}
         for entry in database:
-            relative = Path(entry["file"]).resolve().relative_to(ROOT).as_posix() \
-                if Path(entry["file"]).is_absolute() else entry["file"]
-            if relative in units:
+            relative = ui_paths.get((Path(entry["directory"]) / entry["file"]).resolve())
+            if relative is not None:
                 by_unit.setdefault(relative, []).append(entry.get("command") or " ".join(entry["arguments"]))
         self.assertEqual(set(by_unit), units, "CMake does not compile these UI units")
         for unit, unit_commands in sorted(by_unit.items()):
@@ -697,6 +699,14 @@ class BuildSystemParityTests(unittest.TestCase):
         self.assertIn("target_compile_definitions(test_disc_expand PRIVATE NK_TEST_WRAP_LOCK_RELEASE)",
                       guarded.group(1))
         self.assertNotIn("--wrap=nk_platform_file_lock_release", outside)
+        # So do the flush wraps (a flush that fails fails the import).
+        self.assertIn("-DNK_TEST_WRAP_SYNC -Wl,--wrap=nk_platform_sync_file -Wl,--wrap=nk_platform_sync_dir",
+                      choice.group(2))
+        self.assertNotIn("nk_platform_sync", choice.group(1))
+        self.assertIn("target_compile_definitions(test_disc_expand PRIVATE NK_TEST_WRAP_SYNC)", guarded.group(1))
+        for name in ("nk_platform_sync_file", "nk_platform_sync_dir"):
+            self.assertIn(f'"-Wl,--wrap={name}"', guarded.group(1))
+            self.assertNotIn(f"--wrap={name}", outside)
 
     def test_nk_zip_fread_wrap_is_conditional_in_both(self) -> None:
         """test_nk_zip counts the reads of its nested-header archive by wrapping fread, which

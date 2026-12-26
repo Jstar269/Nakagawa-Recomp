@@ -146,9 +146,28 @@ static int hb_read_package(NkPspCtx *ctx, FILE *f, HbPackage *pkg)
 #define HB_MAX_SECTIONS 256u
 #define HB_MAX_SEGMENTS 64u
 
-static int hb_module_is_kernel_mode(FILE *f, uint64_t program_offset, uint32_t program_size,
-                                    bool *kernel)
+/* The program the module checks read: DATA.PSP in the package file, or a decrypted DATA.PSP
+   in memory (#5125). Every read stays inside the program's size. */
+typedef struct {
+    FILE *f;             /* the package, when the program is read from it */
+    uint64_t offset;     /* where the program starts in f */
+    const uint8_t *data; /* otherwise the program itself */
+    uint64_t size;
+} HbProgram;
+
+static int hb_program_read(const HbProgram *program, uint64_t at, void *buf, size_t len)
 {
+    if (at > program->size || (uint64_t)len > program->size - at) return -1;
+    if (program->data != NULL) {
+        memcpy(buf, program->data + at, len);
+        return 0;
+    }
+    return hb_read_at(program->f, program->offset + at, buf, len);
+}
+
+static int hb_module_is_kernel_mode(const HbProgram *program, bool *kernel)
+{
+    const uint64_t program_size = program->size;
     uint8_t elf[0x34];
     uint8_t header[40];
     uint8_t attr[2];
@@ -157,7 +176,7 @@ static int hb_module_is_kernel_mode(FILE *f, uint64_t program_offset, uint32_t p
     uint64_t record = 0;
     bool found = false;
     *kernel = false;
-    if (hb_read_at(f, program_offset, elf, sizeof(elf)) != 0) return -1;
+    if (hb_program_read(program, 0, elf, sizeof(elf)) != 0) return -1;
     phoff = hb_le32(elf + 28);
     shoff = hb_le32(elf + 32);
     phentsize = hb_le16(elf + 42);
@@ -170,8 +189,8 @@ static int hb_module_is_kernel_mode(FILE *f, uint64_t program_offset, uint32_t p
         if (shnum > HB_MAX_SECTIONS || shentsize != sizeof(header) || shstrndx >= shnum ||
             (uint64_t)shoff + (uint64_t)shnum * sizeof(header) > program_size)
             return -2;
-        if (hb_read_at(f, program_offset + shoff + (uint64_t)shstrndx * sizeof(header), header,
-                       sizeof(header)) != 0)
+        if (hb_program_read(program, shoff + (uint64_t)shstrndx * sizeof(header), header,
+                            sizeof(header)) != 0)
             return -1;
         str_offset = hb_le32(header + 16);
         str_size = hb_le32(header + 20);
@@ -180,15 +199,16 @@ static int hb_module_is_kernel_mode(FILE *f, uint64_t program_offset, uint32_t p
         for (uint32_t i = 0; i < shnum && !found; i++) {
             char name[sizeof(HB_MODULE_INFO_SECTION) + 1];
             uint32_t name_at, want;
-            if (hb_read_at(f, program_offset + shoff + (uint64_t)i * sizeof(header), header,
-                           sizeof(header)) != 0)
+            if (hb_program_read(program, shoff + (uint64_t)i * sizeof(header), header,
+                                sizeof(header)) != 0)
                 return -1;
             name_at = hb_le32(header);
             if (name_at >= str_size) return -2;
             want = str_size - name_at < sizeof(name) - 1 ? str_size - name_at
                                                           : (uint32_t)sizeof(name) - 1u;
             memset(name, 0, sizeof(name));
-            if (hb_read_at(f, program_offset + str_offset + name_at, name, want) != 0) return -1;
+            if (hb_program_read(program, (uint64_t)str_offset + name_at, name, want) != 0)
+                return -1;
             if (strcmp(name, HB_MODULE_INFO_SECTION) != 0) continue;
             if (hb_le32(header + 4) == 8u || hb_le32(header + 20) < HB_MODULE_INFO_SIZE ||
                 (uint64_t)hb_le32(header + 16) + HB_MODULE_INFO_SIZE > program_size)
@@ -202,14 +222,14 @@ static int hb_module_is_kernel_mode(FILE *f, uint64_t program_offset, uint32_t p
         if (phnum > HB_MAX_SEGMENTS || phentsize != 32u ||
             (uint64_t)phoff + (uint64_t)phnum * 32u > program_size)
             return -2;
-        if (hb_read_at(f, program_offset + phoff, header, 32) != 0) return -1;
+        if (hb_program_read(program, phoff, header, 32) != 0) return -1;
         paddr = hb_le32(header + 12);
         if (paddr != 0u) {
             uint64_t offset = paddr & 0x7FFFFFFFu;
             bool inside = false;
             paddr_flag = paddr & 0x80000000u;
             for (uint32_t i = 0; i < phnum && !inside; i++) {
-                if (hb_read_at(f, program_offset + phoff + (uint64_t)i * 32u, header, 32) != 0)
+                if (hb_program_read(program, phoff + (uint64_t)i * 32u, header, 32) != 0)
                     return -1;
                 if (hb_le32(header) == 1u) {
                     uint64_t seg_offset = hb_le32(header + 4);
@@ -225,7 +245,7 @@ static int hb_module_is_kernel_mode(FILE *f, uint64_t program_offset, uint32_t p
         }
     }
     if (!found) return 0;
-    if (hb_read_at(f, program_offset + record, attr, sizeof(attr)) != 0) return -1;
+    if (hb_program_read(program, record, attr, sizeof(attr)) != 0) return -1;
     *kernel = (hb_le16(attr) & 0x1000u) != 0 || paddr_flag != 0;
     return 0;
 }
@@ -276,11 +296,106 @@ static int hb_key(NkPspCtx *ctx, FILE *f, uint64_t program_offset, uint32_t prog
     return NK_PSP_OK;
 }
 
+/* The ELF header a PSP program has: ELF32, little-endian, MIPS, and an executable (2) or a
+   PRX (0xFFA0). head holds the program's first bytes, size its length. */
+static bool hb_psp_elf_header(const uint8_t *head, uint64_t size)
+{
+    return size >= 0x34u && memcmp(head, "\x7f" "ELF", 4) == 0 && head[4] == 1 &&
+           head[5] == 1 && hb_le16(head + 18) == 8u &&
+           (hb_le16(head + 16) == 2u || hb_le16(head + 16) == 0xFFA0u);
+}
+
+static bool hb_memory_image_read(void *context, uint64_t offset, void *dst, uint32_t bytes)
+{
+    return hb_program_read((const HbProgram *)context, offset, dst, bytes) == 0;
+}
+
+/* An encrypted DATA.PSP (#5125): handed to the decryption boundary, and the program it gives
+   checked as the plain path checks one, then dropped. The image keeps the encrypted bytes;
+   the disc route decrypts them again into the title's private folder. NK_PSP_OK when the
+   program is a user-mode PSP program; otherwise out->kind and the return name the refusal. */
+static int hb_check_encrypted(NkPspCtx *ctx, FILE *f, uint64_t program_offset,
+                              uint32_t program_size, NkPbpHomebrewDecrypt decrypt,
+                              NkPbpHomebrew *out)
+{
+    uint8_t *sealed;
+    uint8_t *plain = NULL;
+    size_t plain_size = 0;
+    HbProgram program;
+    const char *violation;
+    bool kernel = false;
+    int rc;
+
+    out->kind = NK_PBP_HB_ENCRYPTED;
+    if (decrypt == NULL) {
+        snprintf(out->decrypt_result, sizeof(out->decrypt_result), "%s",
+                 nk_psp_status_name(NK_PSP_ERR_UNSUPPORTED));
+        return nk_psp_fail(ctx, NK_PSP_ERR_UNSUPPORTED, NULL,
+                           "the package's program is encrypted");
+    }
+    sealed = (uint8_t *)malloc(program_size);
+    if (sealed == NULL) return nk_psp_fail(ctx, NK_PSP_ERR_INTERNAL, NULL, "out of memory");
+    if (hb_read_at(f, program_offset, sealed, program_size) != 0) {
+        free(sealed);
+        return nk_psp_fail(ctx, NK_PSP_ERR_INPUT, NULL,
+                           "the package's program could not be read");
+    }
+    rc = decrypt(ctx, sealed, program_size, &plain, &plain_size);
+    free(sealed);
+    if (rc != NK_PSP_OK) {
+        free(plain);
+        snprintf(out->decrypt_result, sizeof(out->decrypt_result), "%s",
+                 nk_psp_status_name(rc));
+        return NK_PSP_ERR_UNSUPPORTED;
+    }
+    /* The result is checked as the disc route checks a decrypted EBOOT.BIN (the shared
+       ELF32/MIPS layout rule), and as the plain path checks a program. */
+    program.f = NULL;
+    program.offset = 0;
+    program.data = plain;
+    program.size = plain_size;
+    violation = NULL;
+    if (plain == NULL || !hb_psp_elf_header(plain, plain_size)) {
+        violation = "it is not an ELF32 MIPS PSP program";
+    } else {
+        switch (hb_module_is_kernel_mode(&program, &kernel)) {
+        case 0:
+            break;
+        case -2:
+            violation = "its module information is malformed";
+            break;
+        default:
+            violation = "it could not be read";
+            break;
+        }
+    }
+    if (violation == NULL && !kernel) {
+        violation = nk_elf32_mips_layout_violation(hb_memory_image_read, &program,
+                                                   plain_size, false);
+    }
+    free(plain);
+    if (violation != NULL) {
+        snprintf(out->decrypt_result, sizeof(out->decrypt_result), "VALIDATION_FAILURE");
+        (void)nk_psp_fail(ctx, NK_PSP_ERR_UNSUPPORTED, NULL,
+                          "the package's program was decrypted, but the result does not "
+                          "check out as a PSP program (%s)", violation);
+        return NK_PSP_ERR_UNSUPPORTED;
+    }
+    if (kernel) {
+        out->kind = NK_PBP_HB_KERNEL_MODE;
+        return nk_psp_fail(ctx, NK_PSP_ERR_UNSUPPORTED, NULL,
+                           "the package's program is kernel-mode homebrew");
+    }
+    out->kind = NK_PBP_HB_PROGRAM;
+    return NK_PSP_OK;
+}
+
 int nk_pbp_homebrew_inspect_file(NkPspCtx *ctx, const char *pbp_path, const NkPbpInfo *info,
-                                 NkPbpHomebrew *out)
+                                 NkPbpHomebrewDecrypt decrypt, NkPbpHomebrew *out)
 {
     FILE *f;
     HbPackage pkg;
+    HbProgram program;
     uint8_t head[0x34];
     uint8_t sfo[HB_SFO_SIZE];
     uint8_t png[8];
@@ -325,20 +440,34 @@ int nk_pbp_homebrew_inspect_file(NkPspCtx *ctx, const char *pbp_path, const NkPb
         }
     }
     if (program_size >= 4 && memcmp(head, "~PSP", 4) == 0) {
-        out->kind = NK_PBP_HB_ENCRYPTED;
-        fclose(f);
-        return nk_psp_fail(ctx, NK_PSP_ERR_UNSUPPORTED, NULL,
-                           "the package's program is encrypted");
-    }
-    if (program_size < sizeof(head) || memcmp(head, "\x7f" "ELF", 4) != 0 || head[4] != 1 ||
-        head[5] != 1 || hb_le16(head + 18) != 8u ||
-        (hb_le16(head + 16) != 2u && hb_le16(head + 16) != 0xFFA0u)) {
+        out->encrypted = true;
+        /* A DATA.PSAR that holds data beside an encrypted program is a PSN package whose
+           data this route does not read (it is no UMD image: nk_pbp_identify sent it here).
+           Signed homebrew has an empty one. Refused before any key is read. */
+        if (pkg.size > pkg.offsets[7]) {
+            out->kind = NK_PBP_HB_PACKAGE_DATA;
+            fclose(f);
+            return nk_psp_fail(ctx, NK_PSP_ERR_UNSUPPORTED, NULL,
+                               "the package's program is encrypted and its DATA.PSAR holds "
+                               "data that is not a PSN disc image");
+        }
+        rc = hb_check_encrypted(ctx, f, program_offset, program_size, decrypt, out);
+        if (rc != NK_PSP_OK) {
+            fclose(f);
+            return rc;
+        }
+    } else if (!hb_psp_elf_header(head, program_size)) {
         out->kind = NK_PBP_HB_NOT_A_PROGRAM;
         fclose(f);
         return nk_psp_fail(ctx, NK_PSP_ERR_UNSUPPORTED, NULL,
                            "the package's program is not a PSP program");
     }
-    switch (hb_module_is_kernel_mode(f, program_offset, program_size, &kernel)) {
+    program.f = f;
+    program.offset = program_offset;
+    program.data = NULL;
+    program.size = program_size;
+    /* An encrypted program's module information was read from its decrypted bytes above. */
+    switch (out->encrypted ? 0 : hb_module_is_kernel_mode(&program, &kernel)) {
     case 0:
         break;
     case -2:
@@ -504,8 +633,8 @@ static int hb_copy_section(NkPspCtx *ctx, FILE *in, uint64_t offset, uint32_t co
 }
 
 int nk_pbp_homebrew_convert_file(NkPspCtx *ctx, const char *pbp_path, const NkPbpInfo *info,
-                                 const char *iso_path, const NkNpumdimgCallbacks *callbacks,
-                                 NkPbpHomebrew *out)
+                                 NkPbpHomebrewDecrypt decrypt, const char *iso_path,
+                                 const NkNpumdimgCallbacks *callbacks, NkPbpHomebrew *out)
 {
     NkPbpHomebrew local;
     NkPbpHomebrew *hb = out != NULL ? out : &local;
@@ -523,7 +652,7 @@ int nk_pbp_homebrew_convert_file(NkPspCtx *ctx, const char *pbp_path, const NkPb
 
     if (ctx == NULL || pbp_path == NULL || info == NULL || iso_path == NULL)
         return NK_PSP_ERR_INTERNAL;
-    rc = nk_pbp_homebrew_inspect_file(ctx, pbp_path, info, hb);
+    rc = nk_pbp_homebrew_inspect_file(ctx, pbp_path, info, decrypt, hb);
     if (rc != NK_PSP_OK) return rc;
     in = nk_fopen_utf8(pbp_path, "rb");
     if (in == NULL) return nk_psp_fail(ctx, NK_PSP_ERR_INPUT, NULL, "the file could not be opened");

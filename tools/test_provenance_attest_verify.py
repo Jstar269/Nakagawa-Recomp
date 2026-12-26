@@ -395,7 +395,8 @@ class GateCase(unittest.TestCase):
     def approve_blob(self, path: str, raw: bytes, *, record_id: str, classification: str,
                      document: dict | None = None) -> dict:
         """Add a trusted reviewed-blob approval for exactly these bytes."""
-        document = json.loads(json.dumps(document or AUTHORITY_RECORDS))
+        trusted: dict = json.loads(json.dumps(document or AUTHORITY_RECORDS))
+        document = trusted
         document.setdefault("reviewed_blobs", []).append({
             "path": path, "sha256": _sha(raw),
             "classification": classification, "record_id": record_id,
@@ -1100,7 +1101,8 @@ class ExactBlobAuthorizationTests(GateCase):
                 classification: str | None = None, sha256: str | None = None,
                 document: dict | None = None) -> dict:
         """Add a reviewed-blob approval to the trusted authority."""
-        document = json.loads(json.dumps(document or AUTHORITY_RECORDS))
+        trusted: dict = json.loads(json.dumps(document or AUTHORITY_RECORDS))
+        document = trusted
         document.setdefault("reviewed_blobs", []).append({
             "path": path,
             "sha256": sha256 or _sha(raw),

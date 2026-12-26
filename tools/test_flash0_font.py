@@ -873,6 +873,11 @@ class Flash0FontDirRefusalNativeTests(unittest.TestCase):
         self.assertEqual(result["project"], "")
         self.assertEqual(self.named(result["stderr"], FONT_DIR_UNREADABLE), 1, result["stderr"])
 
+    def test_unset_font_dir_is_the_folder_beside_the_executable(self) -> None:
+        """A package keeps its fonts in font/ beside its executable, on every host."""
+        result = self.run_case(self.tmp, None)
+        self.assertEqual(result["project"], str(self.exe.resolve().parent / "font"), result["stderr"])
+
     def test_absolute_font_dir_is_served_without_a_refusal(self) -> None:
         project = self.tmp / "project"
         project.mkdir(parents=True, exist_ok=True)
