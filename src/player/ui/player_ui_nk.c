@@ -453,7 +453,7 @@ struct PlayerUiNk {
     char queue_follow_disc[MAX_DISC_ID_LEN];
     char queue_follow_variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     NkUiId queue_follow_base;
-    bool queue_follow_back;
+    NkUiId queue_follow_button;  /* a button below the rows that takes the focus next, or 0 */
     char build_queue_line[96];   /* the build card's "2 more games wait..." */
     /* After a removal the library focuses the tile that took its place. */
     bool library_focus_pending;
@@ -2457,7 +2457,9 @@ static void player_ui_follow_entry(PlayerUiNk *player, const PlayerRebuildEntry 
 
 /* The build queue (PLAYER_UI_ROUTE_QUEUE): a page of rows, and after Up,
    Down or Remove the focus stays with the game it moved (or, after a
-   removal, the next game's Remove). The changes themselves go to main.c. */
+   removal, the next game's Remove, or Back when one game or none is left to
+   wait). A paging button that turns off hands the focus to the other one.
+   The changes themselves go to main.c. */
 static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp *app,
                                              NkUiScale scale) {
     static int list[MAX_LIBRARY_GAMES];
@@ -2542,11 +2544,13 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
                                     : PLAYER_UI_ID_QUEUE_REMOVE_BASE;
         }
         nk_ui_focus(player->ui, row->building ? PLAYER_UI_ID_QUEUE_BACK : base + slot);
-    } else if (player->queue_follow_disc[0] != '\0' || player->queue_follow_back) {
+    } else if (player->queue_follow_disc[0] != '\0') {
         nk_ui_focus(player->ui, PLAYER_UI_ID_QUEUE_BACK);
+    } else if (player->queue_follow_button != 0u) {
+        nk_ui_focus(player->ui, player->queue_follow_button);
     }
     player->queue_follow_disc[0] = '\0';
-    player->queue_follow_back = false;
+    player->queue_follow_button = 0u;
     memset(&model, 0, sizeof(model));
     model.rows = player->queue_rows;
     model.row_count = shown;
@@ -2578,19 +2582,27 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
                        player->queue_first + PLAYER_UI_QUEUE_ROW_CAP < total) {
                 player->queue_first += PLAYER_UI_QUEUE_ROW_CAP;
             }
+            /* At either end the pressed button turns off: the other still works. */
+            if (player->queue_first == 0u) {
+                player->queue_follow_button = PLAYER_UI_ID_QUEUE_PAGE_NEXT;
+            } else if (player->queue_first + PLAYER_UI_QUEUE_ROW_CAP >= total) {
+                player->queue_follow_button = PLAYER_UI_ID_QUEUE_PAGE_BACK;
+            }
             result.kind = PLAYER_UI_ACTION_NONE;
         } else if ((op == PLAYER_UI_QUEUE_EARLIER || op == PLAYER_UI_QUEUE_LATER) && at < total) {
             player_ui_follow_entry(player, &queue->entries[list[at]]);
             player->queue_follow_base = op == PLAYER_UI_QUEUE_EARLIER
                 ? PLAYER_UI_ID_QUEUE_UP_BASE : PLAYER_UI_ID_QUEUE_DOWN_BASE;
         } else if (op == PLAYER_UI_QUEUE_REMOVE && at < total) {
-            /* The next game's Remove takes the focus, or the one before. */
+            /* The next game's Remove takes the focus, or the one before; Back when at most
+               one game is left to wait, so a press too many doesn't remove the last. */
             size_t next = at + 1u < total ? at + 1u : at > 0u ? at - 1u : total;
-            if (next < total) {
+            size_t left = total - 1u - (model.building ? 1u : 0u);
+            if (next < total && left > 1u) {
                 player_ui_follow_entry(player, &queue->entries[list[next]]);
                 player->queue_follow_base = PLAYER_UI_ID_QUEUE_REMOVE_BASE;
             } else {
-                player->queue_follow_back = true;
+                player->queue_follow_button = PLAYER_UI_ID_QUEUE_BACK;
             }
         }
         /* Pause and Resume are one button: the focus stays on it. */
@@ -3419,12 +3431,13 @@ static void player_ui_open_android(PlayerUiNk *player, const PlayerApp *app) {
                                                             : PLAYER_UI_ID_ANDROID_CHOOSE;
 }
 
-/* One Build for Android control. Back from the NDK screen is handled by the route. */
+/* One Build for Android control. Leaving the NDK screen is handled by the route. */
 static void player_ui_android_op(PlayerUiNk *player, PlayerApp *app, int index, unsigned op) {
     PlayerAndroidExport *export_state = &app->android_export;
     switch ((PlayerUiAndroidOp)op) {
     case PLAYER_UI_ANDROID_OP_CHOOSE_APK:
-        if (!app->build_session.is_building) export_state->request_apk_picker = true;
+        /* Another build doesn't use this choice, so only the game's own turns the button off. */
+        export_state->request_apk_picker = true;
         break;
     case PLAYER_UI_ANDROID_OP_BUILD:
     case PLAYER_UI_ANDROID_OP_CHECK_AGAIN:
@@ -3631,14 +3644,30 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
 /* Add a save with the folder picked: a save of that name already there asks
    before it is replaced, and on a READY shared stick a name that is not the
    game's asks before it is added (#2744). */
-bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app) {
+static bool player_ui_saves_page_has_pick(const PlayerUiNk *player, const PlayerApp *app) {
     int index = player_app_resolve_game(app, &app->saves_pick_game);
-    return player && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES &&
-           !player_ui_nk_flow_view(app->active_view) && index >= 0 &&
+    return player && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES && index >= 0 &&
            player_app_resolve_game(app, &player->title_game) == index &&
            (player->saves_waiting_pick || player->saves_ask == PLAYER_UI_SAVES_ASK_REPLACE ||
             player->saves_ask == PLAYER_UI_SAVES_ASK_OTHER_NAME) &&
            player_app_saves_blocker(app, index) == NULL;
+}
+
+bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app) {
+    return player_ui_saves_page_has_pick(player, app) && !player_ui_nk_flow_view(app->active_view);
+}
+
+bool player_ui_nk_save_pick_waits(const PlayerUiNk *player, const PlayerApp *app) {
+    return (app->active_view == VIEW_ERROR || app->active_view == VIEW_PREREQ_CONSENT ||
+            app->active_view == VIEW_PREREQ_PROGRESS) &&
+           player_ui_saves_page_has_pick(player, app);
+}
+
+bool player_ui_nk_question_open(const PlayerUiNk *player, const PlayerApp *app) {
+    /* Back takes "Tell me when a newer version is out?" down before the next frame notes the answer:
+       a card opened in between would lose it, and the question would come back. */
+    return player && (nk_ui_route_is_question(nk_ui_router_current(player->router)) ||
+                      player->update_question_pushed || player_app_add_build_asked(app));
 }
 
 unsigned player_ui_nk_nav_serial(const PlayerUiNk *player) {
@@ -5147,8 +5176,9 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         int queue_place = player_app_build_queue_place(app, game->disc_id, &queue_total);
         bool building_this = app->build_session.is_building &&
             strcmp(app->build_session.disc_id, game->disc_id) == 0;
+        /* While another version of the game builds, this one can still wait its turn. */
         out->queue_add_offered = queue_place == 0 && primary == PLAYER_UI_PRIMARY_BUILD &&
-                                 !building_this;
+                                 (!building_this || (older && rebuild.other_building));
         out->queue_remove_offered = queue_place > 0 && !(older && rebuild.rebuilding);
     }
     out->primary_action = primary;
@@ -5812,7 +5842,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             app->selected_game_index = index;
             player->title_game = player_game_identity(&app->games[index]);
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
-            (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_TITLE);
+            (void)nk_ui_router_push_by_launcher(player->router, PLAYER_UI_ROUTE_TITLE);
         }
     }
     /* Back to build while Android's build runs (#5427): its game's page with the Build for
@@ -5956,6 +5986,13 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         player->update_question_pushed = false;
         route = nk_ui_router_current(player->router);
+    }
+    if (route != PLAYER_UI_ROUTE_ANDROID &&
+        player->android_shown == PLAYER_ANDROID_EXPORT_NDK_MISSING) {
+        /* The dialog was left on the NDK screen, by Back, Esc, B or another page (#5910): that
+           screen is shown again only by the next build that needs it. */
+        player_app_android_export_leave_ndk(app);
+        player->android_shown = PLAYER_ANDROID_EXPORT_IDLE;
     }
     if (route != PLAYER_UI_ROUTE_TITLE || player_ui_nk_flow_view(app->active_view)) {
         player->ace_offer_disc[0] = '\0';
@@ -6339,7 +6376,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                    (PlayerUiQueueOp)action.primary == PLAYER_UI_QUEUE_OPEN) {
             player->queue_first = 0u;
             player->queue_follow_disc[0] = '\0';
-            player->queue_follow_back = false;
+            player->queue_follow_button = 0u;
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
             (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_QUEUE);
             action.kind = PLAYER_UI_ACTION_NONE;
@@ -7008,7 +7045,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             PlayerAndroidExport *export_state = &app->android_export;
             const PackageBuildSession *build = &app->build_session;
             PlayerUiAndroidModel model;
-            const char *apk_name = export_state->apk_path;
+            const char *apk_path = export_state->apk_path;
+            const char *apk_name;
             memset(&model, 0, sizeof(model));
             model.title = app->games[index].title_name;
             model.title_index = (size_t)index;
@@ -7030,7 +7068,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 nk_ui_focus(player->ui, player->android_focus);
                 player->android_focus = 0u;
             }
-            for (const char *p = export_state->apk_path; *p != '\0'; ++p) {
+            /* An APK chosen in another game's dialog meanwhile is not this build's. */
+            if (model.stage == PLAYER_UI_ANDROID_BUILDING) apk_path = build->android_apk_path;
+            apk_name = apk_path;
+            for (const char *p = apk_path; *p != '\0'; ++p) {
                 if (*p == '/' || *p == '\\') apk_name = p + 1;
             }
             model.apk_name = apk_name[0] != '\0' ? apk_name : NULL;
@@ -7051,10 +7092,6 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.logical_height = scale.logical_h;
             action = player_ui_screen_android(player->ui, &model);
             if (action.kind == PLAYER_UI_ACTION_BACK) {
-                /* The NDK screen is shown again only by the next build that needs it. */
-                if (model.stage == PLAYER_UI_ANDROID_NDK_MISSING) {
-                    player_app_android_export_leave_ndk(app);
-                }
                 (void)nk_ui_router_pop(player->router);
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_ANDROID) {
@@ -7193,9 +7230,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     if (app->close_confirmation_pending) player_ui_quit_notice(player->ui, scale);
     draw_list = nk_ui_end(player->ui);
     if (nk_ui_take_prompt_back(player->ui)) {
-        if (player->saves_waiting_pick) player_ui_nk_cancel_save_pick(player, app);
+        /* Back closes a card over the Saves page, not the pick under it. */
+        if (player->saves_waiting_pick && !player_ui_nk_save_pick_waits(player, app))
+            player_ui_nk_cancel_save_pick(player, app);
         player_ui_push_system_back(player);
-    } else if (app->saves_pick_ready) {
+    } else if (app->saves_pick_ready && !player_ui_nk_save_pick_waits(player, app)) {
         /* Consume a completed save only after the card and prompt bar have both
            handled this frame's input. Back must beat a simultaneous completion,
            and Enter cannot also answer a new question or start another pick. */

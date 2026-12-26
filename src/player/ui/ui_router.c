@@ -14,13 +14,14 @@
 typedef struct {
     PlayerUiRoute route;
     NkUiId focus;
+    bool page;  /* the player went to it: opening and leaving it are moves (nk_ui_router_generation) */
 } PlayerUiRouteEntry;
 
 struct NkUiRouter {
     PlayerUiRouteEntry entries[PLAYER_UI_ROUTE_DEPTH_MAX];
     size_t depth;
     NkUiId focus_restore; /* 0: nothing to restore */
-    unsigned generation;  /* moves on every change of route: what a pick's reply must still match */
+    unsigned generation;  /* moves when the player goes to another page: what a pick's reply must still match */
 };
 
 NkUiRouter *nk_ui_router_create(void) {
@@ -36,24 +37,58 @@ void nk_ui_router_destroy(NkUiRouter *router) {
     free(router);
 }
 
-/* Every route the player draws. A route missing here is refused by replace and
-   push, and its screen can never open (#1281: About was missing). */
+typedef enum {
+    NK_UI_ROUTE_NOT_DRAWN,
+    NK_UI_ROUTE_PAGE,
+    NK_UI_ROUTE_QUESTION  /* lies over the page it is asked on */
+} NkUiRouteKind;
+
+/* What each route is. A route that is not drawn is refused by replace and push, and its screen can
+   never open (#1281: About was missing). A question taken for a page cancels an open file window
+   (#5909: "Tell me when a newer version is out?" was missing). There is no default, so a new route
+   that is not named here stops the build with -Werror. */
+static NkUiRouteKind nk_ui_route_kind(PlayerUiRoute route) {
+    switch (route) {
+        case PLAYER_UI_ROUTE_LIBRARY:
+        case PLAYER_UI_ROUTE_TITLE:
+        case PLAYER_UI_ROUTE_ABOUT:
+        case PLAYER_UI_ROUTE_REMOVE:
+        case PLAYER_UI_ROUTE_SAVES:
+        case PLAYER_UI_ROUTE_STEAM:
+        case PLAYER_UI_ROUTE_QUEUE:
+        case PLAYER_UI_ROUTE_LOVE_ALL:
+        case PLAYER_UI_ROUTE_CHEATS:
+        case PLAYER_UI_ROUTE_ANDROID:
+            return NK_UI_ROUTE_PAGE;
+        case PLAYER_UI_ROUTE_STOP:
+        case PLAYER_UI_ROUTE_REBUILD:
+        case PLAYER_UI_ROUTE_LEAVE:
+        case PLAYER_UI_ROUTE_ADD_BUILD:
+        case PLAYER_UI_ROUTE_UPDATE_QUESTION:
+            return NK_UI_ROUTE_QUESTION;
+        case PLAYER_UI_ROUTE_SETTINGS:
+            break;
+    }
+    return NK_UI_ROUTE_NOT_DRAWN;
+}
+
 static bool nk_ui_router_known(PlayerUiRoute route) {
-    return route == PLAYER_UI_ROUTE_LIBRARY || route == PLAYER_UI_ROUTE_TITLE ||
-           route == PLAYER_UI_ROUTE_ABOUT || route == PLAYER_UI_ROUTE_REMOVE ||
-           route == PLAYER_UI_ROUTE_STOP || route == PLAYER_UI_ROUTE_REBUILD ||
-           route == PLAYER_UI_ROUTE_SAVES || route == PLAYER_UI_ROUTE_STEAM ||
-           route == PLAYER_UI_ROUTE_QUEUE || route == PLAYER_UI_ROUTE_LOVE_ALL ||
-           route == PLAYER_UI_ROUTE_CHEATS || route == PLAYER_UI_ROUTE_ANDROID ||
-           route == PLAYER_UI_ROUTE_LEAVE || route == PLAYER_UI_ROUTE_ADD_BUILD ||
-           route == PLAYER_UI_ROUTE_UPDATE_QUESTION;
+    return nk_ui_route_kind(route) != NK_UI_ROUTE_NOT_DRAWN;
+}
+
+/* Neither a question nor its answer goes to another page. */
+bool nk_ui_route_is_question(PlayerUiRoute route) {
+    return nk_ui_route_kind(route) == NK_UI_ROUTE_QUESTION;
 }
 
 bool nk_ui_router_replace(NkUiRouter *router, PlayerUiRoute route) {
     if (router == NULL || !nk_ui_router_known(route)) {
         return false;
     }
-    if (router->depth != 1u || router->entries[0].route != route) router->generation++;
+    while (nk_ui_router_pop(router)) {
+        /* Each page it leaves counts, a question does not. */
+    }
+    if (router->entries[0].route != route) router->generation++;
     router->entries[0].route = route;
     router->entries[0].focus = 0u;
     router->depth = 1u;
@@ -61,18 +96,27 @@ bool nk_ui_router_replace(NkUiRouter *router, PlayerUiRoute route) {
     return true;
 }
 
-bool nk_ui_router_push(NkUiRouter *router, PlayerUiRoute route) {
+static bool nk_ui_router_open(NkUiRouter *router, PlayerUiRoute route, bool page) {
     PlayerUiRouteEntry *entry;
     if (router == NULL || !nk_ui_router_known(route) || router->depth == 0u ||
         router->depth >= PLAYER_UI_ROUTE_DEPTH_MAX) {
         return false;
     }
     entry = &router->entries[router->depth++];
-    router->generation++;
+    if (page) router->generation++;
     entry->route = route;
     entry->focus = 0u;
+    entry->page = page;
     router->focus_restore = 0u;
     return true;
+}
+
+bool nk_ui_router_push(NkUiRouter *router, PlayerUiRoute route) {
+    return nk_ui_router_open(router, route, !nk_ui_route_is_question(route));
+}
+
+bool nk_ui_router_push_by_launcher(NkUiRouter *router, PlayerUiRoute route) {
+    return nk_ui_router_open(router, route, false);
 }
 
 bool nk_ui_router_pop(NkUiRouter *router) {
@@ -80,7 +124,7 @@ bool nk_ui_router_pop(NkUiRouter *router) {
         return false;
     }
     --router->depth;
-    router->generation++;
+    if (router->entries[router->depth].page) router->generation++;
     router->focus_restore = router->entries[router->depth - 1u].focus;
     return true;
 }
