@@ -1160,9 +1160,9 @@ delivery).
 
 Clock ownership:
 
-- **System time** — `sceKernelGetSystemTime[Low/Wide]` and `sceKernelLibcClock` read `s_vtime_us`
-  directly; the libc clock is elapsed guest time, not Unix time.
-- **RTC calendar** — `sceRtcGetCurrentTick`/current-clock map the same timeline through a one-time
+- **System time** — `sceKernelGetSystemTime[Low/Wide]` reads `s_vtime_us` directly.
+- **RTC calendar** — `sceRtcGetCurrentTick`/current-clock, and `sceKernelLibcClock` as the low word of that
+  tick (`PSP-HLE-THREAD-TIME-001`), map the same timeline through a one-time
   epoch offset (`s_rtc_epoch_tick`), sampled from the host wall clock at first RTC use and anchored
   at guest time zero. After that, RTC reads are pure guest-time arithmetic at the same 1 us/us rate
   as system time. Host wall time never enters an ordinary read path. So the calendar runs ahead of

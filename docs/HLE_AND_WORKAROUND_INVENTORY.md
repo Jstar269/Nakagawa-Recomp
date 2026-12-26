@@ -1111,9 +1111,10 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): a call from a child module's code answers the child
   - Evidence: tests/native/hle_thread_selftest.c:test_module_id_queries_resolve_owning_module
 - **`h_GetModuleIdByAddress`** (`sceKernel`): `sceKernelGetModuleIdByAddress` (0xd8b73127)
-  - Limitation: owned, unowned and unloaded addresses follow the recordings; a kernel address answers 0x8002012E here where the PSP recorded 0x800200D3
+  - Limitation: owned, unowned, unloaded and kernel addresses follow the recordings; the main program is found by its whole image, whose ends are not measured
   - Evidence: PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): an address in a module's text answers that module, one past its end or 0 answers 0x8002012E, a kernel address 0x800200D3
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-id-no-module, mc-id-by-address, mc-unload-loaded)
   - Evidence: tests/native/hle_thread_selftest.c:test_module_id_queries_resolve_owning_module
 - **`h_GetModuleIdList`** (`sceKernel`): `sceKernelGetModuleIdList` (0x644395e2)
   - Limitation: lists only the main module and the modules the runtime loaded (a PSP also lists firmware modules), main first and then in load order, an order that is not measured; the recorded 0x800200D3 covers a NULL pointer and one whose address, end or size has bit 31 set, of which the recording has 0x88000000; a count pointer or buffer that passes that check and is not guest memory has no recorded cell and stops the run by name
@@ -1191,13 +1192,15 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/hash/mt19937ctx.expected (49ed32cd5890d3817d18d253fa7ea95b7faa8279, recorded on a PSP): eight numbers for each of two seeds, two contexts interleaved and a copied one
   - Evidence: tests/native/hle_thread_selftest.c:test_utils_mt19937
 - **`h_LibcClock`** (`sceKernel`): `sceKernelLibcClock` (0x91e4f6a7)
-  - Limitation: returns the low word of the runtime's microsecond clock; the recording shows only that the value advances, not its origin or rate
+  - Limitation: the low word of the RTC tick, as measured; the recording in libc.expected shows only that the value advances
   - Evidence: PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcClock: OK (the value advances)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-libc-clock, tt-libc-time)
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
   - Evidence: tests/native/hle_thread_selftest.c:test_delay_advances_unified_timeline
 - **`h_LibcGettimeofday`** (`sceKernel`): `sceKernelLibcGettimeofday` (0x71ec4271)
-  - Limitation: no PSP measurement: the seconds and microseconds come from the RTC clock, the timezone record's shape and the refusal of an unwritable span are the runtime's own
+  - Limitation: the seconds since midnight UTC and a timezone record of 0, 0, as measured on a console five hours behind UTC; a console with daylight saving time set and the refusal of an unwritable span are not measured
   - Evidence: public ABI (PSPSDK psputils.h: sceKernelLibcGettimeofday)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-libc-time, tt-libc-second)
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
   - Evidence: tests/native/hle_thread_selftest.c:test_bulk_clock_reads_are_side_effect_free
 - **`h_LibcTime`** (`sceKernel`): `sceKernelLibcTime` (0x27cc57f0)
@@ -1205,8 +1208,9 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcTime: a NULL pointer returns the time and writes nothing, a valid one returns and writes it, an invalid one returns 0
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
 - **`h_LoadModule`** (`sceKernel`): `sceKernelLoadModule` (0x977de386)
-  - Limitation: a file that opens and is declared or host-served answers a module UID; the measured cells are start-less helpers in the XMB context; the refusal to load from the Memory Stick in a disc game, the option block and every load error are not measured, and an undeclared module is served by the host or named, not executed
+  - Limitation: a file that opens and is declared or host-served answers a module UID; a path that opens nothing, an unknown device, partition 9 and position 9 are refused as measured; an undeclared module is served by the host or named, not executed, and its file is not read, so one that is empty, cut off or no module loads here where the PSP recorded 0x80020130 and 0x80020148; the refusal to load from the Memory Stick in a disc game is not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, nostart-reload-loaded, nostart-reload-started, nostart-reload-after-unload)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-load-missing, mc-load-no-device, mc-load-empty-path, mc-load-no-colon, mc-load-opt-partition-9, mc-load-opt-position-9)
   - Evidence: uOFW src/kd/modulemgr/loadModule.c (the path is opened in the caller's context, then the device is asked whether a module may load)
   - Evidence: tests/native/hle_thread_selftest.c:test_guest_module_load_binding
 - **`h_LockLwMutex`** (`sceKernel`): `_sceKernelLockLwMutex` (0x7cff8cf3), `sceKernelLockLwMutex` (0xbea46419)
@@ -1437,6 +1441,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Limitation: a start answers the module UID, a second one 0x80020001 and one of an unloaded module 0x8002012E; where module_start returns something other than 0 the module goes, as recorded; a start while another thread is inside the module's module_start or module_stop is refused with 0x80020143 or 0x8002013F, which is not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-start, nostart-start-twice)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-start-own, me-busy-stop, me-args-kernel)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-start-again, mc-start-unloaded, mc-start-opt-stack-0x10, mc-start-opt-priority-5, mc-start-opt-priority-0x7f, mc-start-opt-partition-9)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)
   - Evidence: PSPAutotests tests/modules/startresult/startresult.expected (e37443a6, recorded on a PSP): module_start returning 0 answers the module id and writes status 0
   - Evidence: tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle
@@ -1572,9 +1577,11 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_wait_thread_end_already_ended
   - Evidence: tests/native/hle_thread_selftest.c:test_wait_thread_end_blocking_and_resume
 - **`h_WaitThreadEndCB`** (`sceKernel`): `sceKernelWaitThreadEndCB` (0x840e8133)
-  - Limitation: what a thread that has ended answers with interrupts or dispatch disabled is not recorded; the callback-aware join and the target's exit status are pinned, a callback during the join and the timeouts are not
+  - Limitation: callbacks, timeouts, a suspended waiter and the refusals are pinned to one run; an ended thread in an interrupt handler is refused by inference, and from which SDK version on the wait type has the bit 0x100 is not measured
   - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad thread answers 0x80020197 in every context, a running and a never started one 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler
   - Evidence: PSPAutotests tests/threads/scheduling/waittimeouts.expected (e37443a6, recorded on a PSP): WaitThreadEndCB timeouts answer 0x800201A8
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-cb-one, tt-cb-two, tt-cb-pending, tt-cb-pending-ended, tt-cb-pending-bad-uid, tt-cb-returns-1, tt-cb-target-ends-inside, tt-cb-timeout-inside, tt-cb-timeout-after, tt-cb-timeout-0, tt-wait-suspend, tt-dispatch-off, tt-interrupts-off)
+  - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_wait_thread_end
   - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
   - Evidence: tests/native/hle_thread_selftest.c:test_wait_thread_end_cb_execution
 - **`h_WakeupThread`** (`sceKernel`): `sceKernelWakeupThread` (0xd59ead2f)

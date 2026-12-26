@@ -4389,6 +4389,17 @@ static void test_runtime_placed_modules(void) {
     expect(refused == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
                strstr(out, "guest-module-placement-unsupported module=rt-alpha.prx") != NULL,
            "runtime placement: a position other than Low and High fails closed by name");
+    MEM_W8(RT_OPTION_ADDR + 16u, 9u);
+    expect(rt_load(alpha_guest, RT_OPTION_ADDR) == 0x800200d8u,
+           "runtime placement: position 9 is ILLEGAL_MEMBLOCKTYPE (PSP-HLE-MODULE-CALLS-001 mc-load-opt-position-9)");
+    MEM_W8(RT_OPTION_ADDR + 16u, 0u);
+    MEM_W32(RT_OPTION_ADDR + 4u, 9u);
+    MEM_W32(RT_OPTION_ADDR + 8u, 9u);
+    expect(rt_load(alpha_guest, RT_OPTION_ADDR) == 0x80020132u,
+           "runtime placement: partition 9 is PARTITION_MISMATCH (PSP-HLE-MODULE-CALLS-001 mc-load-opt-partition-9)");
+    MEM_W32(RT_OPTION_ADDR + 4u, 2u);
+    MEM_W32(RT_OPTION_ADDR + 8u, 2u);
+    MEM_W8(RT_OPTION_ADDR + 16u, 3u);
     MEM_W32(RT_OPTION_ADDR + 0u, 16u);   /* `position` lies past the declared size */
     uid = rt_load(alpha_guest, RT_OPTION_ADDR);
     expect(uid != 0u && (uid & 0x80000000u) == 0u &&
@@ -4518,6 +4529,16 @@ static void test_runtime_placed_modules(void) {
         expect(uid != 0u && (uid & 0x80000000u) == 0u && sr_hle_test_module_count() == 1u &&
                    rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
                "runtime placement: LoadModule of an undeclared path that opens records the module");
+        static const struct { const char *path; uint32_t want; } k_bad_paths[] = {   /* PSP-HLE-MODULE-CALLS-001 */
+            {"ms0:/nk_mc_no_such_file.prx", 0x80010002u}, {"ms0:/nk_mc_no_such_folder/a.prx", 0x80010002u},
+            {"", 0x80010002u}, {"nk_mc_no_such_file.prx", 0x80010002u}, {"nk_mc_nodev:/a.prx", 0x80020321u}};
+        for (size_t i = 0; i < sizeof(k_bad_paths) / sizeof(k_bad_paths[0]); ++i) {
+            const uint32_t rc = rt_load(k_bad_paths[i].path, 0u);
+            char what[160];
+            snprintf(what, sizeof(what), "LoadModule(\"%s\") answers 0x%08x (got 0x%08x), as mc-load-* recorded",
+                     k_bad_paths[i].path, k_bad_paths[i].want, rc);
+            expect(rc == k_bad_paths[i].want && sr_hle_test_module_count() == 0u, what);
+        }
         hle_test_setenv("SR_BOOT_PATH", "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN");
         uid = rt_load(undeclared_guest, 0u);
         expect(uid == 0x80020146u /* PROHIBIT_LOADMODULE_DEVICE */ &&
@@ -28937,8 +28958,6 @@ static void test_time_domains_are_coherent(void) {
     uint32_t wide_lo = sr_syscall(&cpu, NID_SCE_KERNEL_GET_SYSTEM_TIME_WIDE);
     uint64_t wide = ((uint64_t)cpu.r[3] << 32) | wide_lo;
     expect(wide == before, "GetSystemTimeWide shares the same timeline");
-    expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_CLOCK) == (uint32_t)before,
-           "libc clock uses scheduler microseconds without a pseudo epoch");
 
     cpu.r[4] = TICK_OUT;
     expect(sr_syscall(&cpu, NID_SCE_RTC_GET_CURRENT_TICK) == 0u,
@@ -28949,6 +28968,8 @@ static void test_time_domains_are_coherent(void) {
            "repeated RTC current tick dispatch succeeds");
     uint64_t rtc2 = selftest_guest_u64(TICK_OUT);
     expect(rtc1 == rtc2, "repeated RTC queries do not advance the guest calendar");
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_CLOCK) == (uint32_t)rtc1,
+           "the libc clock is the low word of the RTC tick (PSP-HLE-THREAD-TIME-001 tt-libc-clock)");
 
     cpu.r[4] = TV_OUT;
     cpu.r[5] = TZ_OUT;
@@ -28959,12 +28980,13 @@ static void test_time_domains_are_coherent(void) {
     uint32_t libc_time_out = TV_OUT + 0x20u;
     cpu.r[4] = libc_time_out;
     uint32_t libc_time = sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_TIME);
-    expect(libc_time == MEM_R32(libc_time_out) && libc_time == tv_sec,
-           "libc time and gettimeofday share the RTC/Unix epoch");
+    expect(libc_time == MEM_R32(libc_time_out) && libc_time == (uint32_t)((rtc1 - 62135596800000000ull) / 1000000u) &&
+               libc_time % 86400u == tv_sec,
+           "libc time counts from 1970 and gettimeofday from midnight UTC (PSP-HLE-THREAD-TIME-001 tt-libc-time)");
     uint32_t profile_zone = sysreg_sysparam_int(6u), profile_daylight = sysreg_sysparam_int(7u);
     int64_t profile_local_minutes = (int64_t)(int32_t)profile_zone + (profile_daylight ? 60 : 0);
-    expect(tv_usec < 1000000u && MEM_R32(TZ_OUT) == 0u - profile_zone && MEM_R32(TZ_OUT + 4u) == profile_daylight,
-           "gettimeofday's timezone record carries the system profile's TIMEZONE and DAYLIGHTSAVINGS (#1382)");
+    expect(tv_usec < 1000000u && MEM_R32(TZ_OUT) == 0u && MEM_R32(TZ_OUT + 4u) == 0u,
+           "gettimeofday's timezone record is 0, 0 (PSP-HLE-THREAD-TIME-001 tt-libc-time)");
 
     cpu.r[4] = DATE_EXPLICIT;
     cpu.r[5] = 60u; /* explicit PSP timezone offset in minutes */
@@ -30755,6 +30777,7 @@ static void test_delay_advances_unified_timeline(void) {
     CpuState cpu;
     memset(&cpu, 0, sizeof(cpu));
     uint64_t before = s_vtime_us;
+    const uint32_t libc_clock_before = sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_CLOCK);
 
     cpu.r[4] = TICK_OUT;
     expect(sr_syscall(&cpu, NID_SCE_RTC_GET_CURRENT_TICK) == 0u,
@@ -30785,8 +30808,8 @@ static void test_delay_advances_unified_timeline(void) {
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_SYSTEM_TIME_LOW) ==
                (uint32_t)(before + 1000u),
            "GetSystemTimeLow shares the microsecond timeline");
-    expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_CLOCK) == (uint32_t)(before + 1000u),
-           "libc clock follows the same scheduler microseconds");
+    const uint32_t libc_clock = sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_CLOCK);
+    expect(libc_clock - libc_clock_before == 1000u, "libc clock follows the same scheduler microseconds");
     cpu.r[4] = TICK_OUT;
     (void)sr_syscall(&cpu, NID_SCE_RTC_GET_CURRENT_TICK);
     expect(selftest_guest_u64(TICK_OUT) - tick_before == 1000u,
@@ -31293,10 +31316,9 @@ static void rtc_expect_profile(int32_t zone, uint32_t daylight, int64_t local_mi
     MEM_W32(TZ_OUT, 0xdeadbeefu);
     MEM_W32(TZ_OUT + 4u, 0xdeadbeefu);
     cpu.r[4] = 0u; cpu.r[5] = TZ_OUT;
-    snprintf(what, sizeof(what), "%s: gettimeofday reports %d minutes west and dsttime %u", setting,
-             (int)(0u - (uint32_t)zone), (unsigned)daylight);
-    expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_GETTIMEOFDAY) == 0u && MEM_R32(TZ_OUT) == 0u - (uint32_t)zone &&
-               MEM_R32(TZ_OUT + 4u) == daylight,
+    snprintf(what, sizeof(what), "%s: gettimeofday's timezone record stays 0, 0 (PSP-HLE-THREAD-TIME-001)", setting);
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_GETTIMEOFDAY) == 0u && MEM_R32(TZ_OUT) == 0u &&
+               MEM_R32(TZ_OUT + 4u) == 0u,
            what);
 }
 
@@ -31571,7 +31593,7 @@ static void test_bulk_clock_reads_are_side_effect_free(void) {
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_GET_SYSTEM_TIME_LOW) ==
                (uint32_t)(before + 5000u),
            "system time advances by the identical delta");
-    expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_CLOCK) == (uint32_t)(before + 5000u),
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_CLOCK) == clock0 + 5000u,
            "libc clock advances by the identical delta");
 }
 
@@ -35506,14 +35528,15 @@ static void test_can_not_wait_semantics(void) {
                  "%s on a never-started target returns CAN_NOT_WAIT", who);
         expect(sr_syscall(&cpu, nid) == CNW_ERR, msg);
 
-        /* One that has ended still answers its exit status; the PSP's answer is not recorded. */
+        /* One that has ended needs no wait, and is refused too (PSP-HLE-THREAD-TIME-001
+         * tt-dispatch-off, tt-interrupts-off, the CB form). */
         TCB *ended = fixture_thread(0x1d4u, TH_DORMANT, 40);
         ended->started = 1;
         ended->exit_status = 0x42;
         memset(&cpu, 0, sizeof cpu);
         cpu.r[4] = ended->uid; cpu.r[5] = 0u;
-        snprintf(msg, sizeof msg, "%s on an ended target answers its exit status", who);
-        expect(sr_syscall(&cpu, nid) == 0x42u, msg);
+        snprintf(msg, sizeof msg, "%s on an ended target returns CAN_NOT_WAIT", who);
+        expect(sr_syscall(&cpu, nid) == CNW_ERR, msg);
 
         /* A running target is a genuine wait. */
         memset(&cpu, 0, sizeof cpu);
@@ -67849,6 +67872,15 @@ static void test_module_id_queries_resolve_owning_module(void) {
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = 0x09f00000u;
     expect(sr_syscall(&cpu, NID_GET_ID_BY_ADDR) == UNKNOWN_MODULE,
            "an address outside every image is owned by no module");
+    static const struct { uint32_t address, want; } k_none[] = {   /* PSP-HLE-MODULE-CALLS-001 mc-id-no-module */
+        {4u, 0x8002012eu}, {0x08000000u, 0x8002012eu}, {0x04000000u, 0x8002012eu}, {0x0c000000u, 0x8002012eu},
+        {0x88000000u, 0x800200d3u}, {0xfffffffcu, 0x800200d3u},
+        {(A_BASE + 0x40u) | 0x40000000u, 0x8002012eu}, {(A_BASE + 0x40u) | 0x80000000u, 0x800200d3u}};
+    for (size_t i = 0; i < sizeof(k_none) / sizeof(k_none[0]); ++i) {
+        memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = k_none[i].address;
+        expect(sr_syscall(&cpu, NID_GET_ID_BY_ADDR) == k_none[i].want,
+               "an address with no module: UNKNOWN_MODULE, or ILLEGAL_ADDR in the kernel's half");
+    }
     memset(&cpu, 0, sizeof(cpu)); cpu.r[31] = 0x09f00000u;
     expect(sr_syscall(&cpu, NID_GET_ID) == UNKNOWN_MODULE,
            "sceKernelGetModuleId from code no module owns is refused");
@@ -78765,6 +78797,170 @@ static void busymod_main_body(CpuState *s) {
     sched_delay_current(50000u);
 }
 
+/* sceKernelWaitThreadEnd and its CB form with callbacks, timeouts and a suspended waiter, as
+ * PSP-HLE-THREAD-TIME-001 recorded them (PSP-3000, 6.61, case 240): each row is what the PSP
+ * answered, with the time left to 2 ms. The time left is what was left when the wait last ended, for
+ * a callback, the target's end or the timeout, not when the call returns: a callback that takes 30 ms
+ * costs nothing of it, nor does the time a waiter spends suspended after its target ended.
+ * MUTANT: take the time left at the call's return -- ends-inside, timeout-inside and suspend fail.
+ *   MUTANT: run a pending callback before an unknown thread is refused -- pending-bad-uid fails. */
+#define JOINT_MAIN_ENTRY 0x089a0680u
+#define JOINT_TARGET_ENTRY 0x089a06c0u
+#define JOINT_NOTIFIER_ENTRY 0x089a0700u
+#define JOINT_CALLBACK_ENTRY 0x089a0740u
+#define JOINT_WAITER_ENTRY 0x089a0780u
+#define JOINT_LEFT 0x089a0800u
+#define JOINT_INFO 0x089a0840u
+#define JOINT_NONE 0xa5a5a5a5u
+typedef struct {
+    const char *id;
+    uint32_t pending, times, gap_us, target_us, timeout_us, takes_us, returns;
+    int plain, bad_uid;
+    uint32_t want, left, runs, count, arg, check, runs_after, waiting, last_notify;
+} JointRow;
+static const JointRow k_joint[] = {
+    {"tt-cb-one", 0, 1, 10000, 40000, 300000, 0, 0, 0, 0, 0x5a, 0x3f8a6, 1, 1, 0x100, 0, 1, 0, 0},
+    {"tt-cb-two", 0, 2, 10000, 40000, 300000, 0, 0, 0, 0, 0x5a, 0x3f8a5, 2, 1, 0x101, 0, 2, 0, 0},
+    {"tt-cb-plain-wait", 0, 2, 10000, 40000, 300000, 0, 0, 1, 0, 0x5a, 0x3f8cc, 0, JOINT_NONE, JOINT_NONE, 1, 1, 0, 0},
+    {"tt-cb-pending", 3, 0, 0, 20000, 300000, 0, 0, 0, 0, 0x5a, 0x445b3, 1, 3, 0x202, 0, 1, 0, JOINT_NONE},
+    {"tt-cb-pending-ended", 1, 0, 0, 0, 300000, 0, 0, 0, 0, 0x5a, 0x493e0, 1, 1, 0x200, 0, 1, 0, JOINT_NONE},
+    {"tt-cb-pending-bad-uid", 1, 0, 0, 0, 300000, 0, 0, 0, 1, 0x80020198u, 0x493e0, 0, JOINT_NONE, JOINT_NONE, 1, 1, 0, JOINT_NONE},
+    {"tt-cb-returns-1", 0, 2, 10000, 40000, 300000, 0, 1, 0, 0, 0x5a, 0x3f8a6, 1, 1, 0x100, 0, 1, 0x800201a1u, 0x800201a1u},
+    {"tt-cb-target-ends-inside", 0, 1, 10000, 20000, 300000, 30000, 0, 0, 0, 0x5a, 0x46cc7, 1, 1, 0x100, 0, 1, 0, 0},
+    /* These two with every time doubled: the fixture's clock moves in steps of 10 ms. */
+    {"tt-cb-timeout-inside", 0, 1, 10000, 180000, 30000, 60000, 0, 0, 0, 0x800201a8u, 2 * 0x26fe, 1, 1, 0x100, 0, 1, 0, 0},
+    {"tt-cb-timeout-after", 0, 1, 10000, 180000, 80000, 20000, 0, 0, 0, 0x800201a8u, 0, 1, 1, 0x100, 0, 1, 0, 0},
+    {"tt-cb-timeout-0", 1, 0, 0, 40000, 0, 0, 0, 0, 0, 0x800201a8u, 0, 1, 1, 0x200, 0, 1, 0, JOINT_NONE},
+};
+static const JointRow *s_joint;
+static uint32_t s_joint_cb, s_joint_runs, s_joint_count, s_joint_arg, s_joint_notify_rc, s_joint_target;
+static uint32_t s_joint_waiter_rc, s_joint_waiter_left, s_joint_target_us, s_joint_status;
+
+static uint32_t joint_call(CpuState *s, uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2) {
+    s->r[4] = a0;
+    s->r[5] = a1;
+    s->r[6] = a2;
+    s->r[7] = 0u;
+    return sr_syscall(s, nid);
+}
+
+static void joint_target_body(CpuState *s) {
+    if (s_joint_target_us) sched_delay_current(s_joint_target_us);
+    (void)joint_call(s, NID_SCE_KERNEL_EXIT_THREAD, s_joint_status, 0u, 0u);
+}
+
+static void joint_notifier_body(CpuState *s) {
+    for (uint32_t i = 0; i < s_joint->times; ++i) {
+        sched_delay_current(s_joint->gap_us);
+        s_joint_notify_rc = joint_call(s, 0xc11ba8c4u, s_joint_cb, 0x100u + i, 0u);
+    }
+}
+
+static void joint_callback_fn(CpuState *s) {
+    s_joint_runs++;
+    s_joint_count = s->r[4];
+    s_joint_arg = s->r[5];
+    if (s_joint->takes_us && s_joint_runs == 1u) sched_delay_current(s_joint->takes_us);
+    s->r[2] = s_joint->returns;
+}
+
+static uint32_t joint_thread(uint32_t entry, int priority) {
+    const uint32_t uid = sched_create_thread_ex(entry, priority, 0x1000u, 0u, "joint");
+    (void)sched_start_thread(uid, 0u, 0u);
+    return uid;
+}
+
+static int joint_near(uint32_t got, uint32_t want) {
+    if (want == 0u || want == 300000u) return got == want;
+    return got + 2000u >= want && got <= want + 2000u;
+}
+
+static void joint_main_body(CpuState *s) {
+    char what[160];
+    for (size_t i = 0; i < sizeof(k_joint) / sizeof(k_joint[0]); ++i) {
+        const JointRow *r = s_joint = &k_joint[i];
+        s_joint_runs = 0u;
+        s_joint_count = s_joint_arg = s_joint_notify_rc = JOINT_NONE;
+        title_hle_write_cstr(JOINT_INFO, "tt");
+        s_joint_cb = joint_call(s, 0xe81caf8fu, JOINT_INFO, JOINT_CALLBACK_ENTRY, 0x5e1f0040u);
+        s_joint_target_us = r->target_us;
+        s_joint_status = 0x5au;
+        const uint32_t target = joint_thread(JOINT_TARGET_ENTRY, 0x18);
+        if (!r->target_us) sched_delay_current(5000u);
+        for (uint32_t k = 0; k < r->pending; ++k)
+            (void)joint_call(s, 0xc11ba8c4u, s_joint_cb, 0x200u + k, 0u);
+        if (r->times) (void)joint_thread(JOINT_NOTIFIER_ENTRY, 0x17);
+        MEM_W32(JOINT_LEFT, r->timeout_us);
+        const uint32_t rc = joint_call(s, r->plain ? NID_CNW_WAIT_THREAD_END : NID_CNW_WAIT_THREAD_END_CB,
+                                       r->bad_uid ? 0xffffffffu : target, JOINT_LEFT, 0u);
+        const uint32_t left = MEM_R32(JOINT_LEFT);
+        snprintf(what, sizeof(what), "%s: answers 0x%x (got 0x%x), left 0x%x (got 0x%x)", r->id, r->want, rc,
+                 r->left, left);
+        expect(rc == r->want && joint_near(left, r->left), what);
+        snprintf(what, sizeof(what), "%s: the callback ran %u times (got %u) with 0x%x and 0x%x (got 0x%x, 0x%x)",
+                 r->id, r->runs, s_joint_runs, r->count, r->arg, s_joint_count, s_joint_arg);
+        expect(s_joint_runs == r->runs && s_joint_count == r->count && s_joint_arg == r->arg, what);
+        const uint32_t check = joint_call(s, 0x349d6d6cu, 0u, 0u, 0u);
+        const uint32_t waiting = joint_call(s, 0x2a3d44ffu, s_joint_cb, 0u, 0u);
+        snprintf(what, sizeof(what), "%s: CheckCallback %u (got %u), then %u runs (got %u), count 0x%x (got 0x%x), "
+                 "last notify 0x%x (got 0x%x)", r->id, r->check, check, r->runs_after, s_joint_runs, r->waiting,
+                 waiting, r->last_notify, s_joint_notify_rc);
+        expect(check == r->check && s_joint_runs == r->runs_after && waiting == r->waiting &&
+                   s_joint_notify_rc == r->last_notify, what);
+        (void)joint_call(s, 0xedba5844u, s_joint_cb, 0u, 0u);
+        (void)joint_call(s, 0x383f7bccu, target, 0u, 0u);
+    }
+}
+
+static void joint_waiter_body(CpuState *s) {
+    MEM_W32(JOINT_LEFT, 300000u);
+    s_joint_waiter_rc = joint_call(s, NID_CNW_WAIT_THREAD_END_CB, s_joint_target, JOINT_LEFT, 0u);
+    s_joint_waiter_left = MEM_R32(JOINT_LEFT);
+}
+
+/* tt-wait-suspend, and the status of a waiter: 0x9 without a declared SDK version, 0x109 with 6.06. */
+static void joint_suspend_body(CpuState *s) {
+    s_joint_target_us = 80000u;
+    s_joint_status = 0x58u;
+    s_joint_waiter_rc = JOINT_NONE;
+    s_joint_target = joint_thread(JOINT_TARGET_ENTRY, 0x18);
+    const uint32_t w = joint_thread(JOINT_WAITER_ENTRY, 0x19);
+    sched_delay_current(10000u);
+    for (int sdk = 0; sdk < 2; ++sdk) {
+        g_sdk_version = sdk ? 0x06060010u : 0u;
+        MEM_W32(JOINT_INFO, 0x68u);
+        expect(joint_call(s, 0x17c1684eu, w, JOINT_INFO, 0u) == 0u && MEM_R32(JOINT_INFO + 0x28u) == 4u &&
+                   MEM_R32(JOINT_INFO + 0x44u) == (sdk ? 0x109u : 9u) &&
+                   MEM_R32(JOINT_INFO + 0x48u) == s_joint_target,
+               sdk ? "tt-wait-*: the CB wait's type is 0x109 with SDK 6.06 declared"
+                   : "tt-wait-*: the CB wait's type is 9 with no SDK version");
+    }
+    g_sdk_version = 0u;
+    expect(joint_call(s, 0x9944f31fu, w, 0u, 0u) == 0u, "tt-wait-suspend: the waiter is suspended");
+    sched_delay_current(100000u);
+    expect(s_joint_waiter_rc == JOINT_NONE, "tt-wait-suspend: it does not run while suspended");
+    expect(joint_call(s, 0x75156e8fu, w, 0u, 0u) == 0u, "tt-wait-suspend: the waiter is resumed");
+    sched_delay_current(5000u);
+    expect(s_joint_waiter_rc == 0x58u && joint_near(s_joint_waiter_left, 0x35c4cu),
+           "tt-wait-suspend: the target's status, and the time left when the target ended");
+}
+
+static void test_psp_measured_wait_thread_end(void) {
+    for (int part = 0; part < 2; ++part) {
+        reset_fixture();
+        sr_hle_init();
+        sr_test_guest_fn_reset();
+        sr_test_register_guest_fn(JOINT_MAIN_ENTRY, part ? joint_suspend_body : joint_main_body);
+        sr_test_register_guest_fn(JOINT_TARGET_ENTRY, joint_target_body);
+        sr_test_register_guest_fn(JOINT_NOTIFIER_ENTRY, joint_notifier_body);
+        sr_test_register_guest_fn(JOINT_CALLBACK_ENTRY, joint_callback_fn);
+        sr_test_register_guest_fn(JOINT_WAITER_ENTRY, joint_waiter_body);
+        sched_run(JOINT_MAIN_ENTRY, 0u, 0u);
+    }
+    sr_test_guest_fn_reset();
+    reset_fixture();
+}
+
 /* The thread inside the start or stop call is terminated: before the unload, or while it waits. */
 static uint32_t s_busymod_kill_nid, s_busymod_kill_uid, s_busymod_kill_rc, s_busymod_late_rc;
 static int s_busymod_kill_while_waiting;
@@ -79045,6 +79241,50 @@ static void test_module_start_thread_join_boundaries(void) {
                s_synth_start_a1 == 0u,
            "start join: a NULL argument block with a length starts module_start with no "
            "argument (uOFW)");
+
+    /* PSP-HLE-MODULE-CALLS-002 me-args-kernel: an argument block at 0x88000000 is the module manager's illegal
+     * address, no status is written and the module stays loaded. For a stop, inferred. */
+    {
+        const uint32_t uid = sr_hle_test_register_module("start_args.prx", SYNTH_MOD_START, SYNTH_MOD_STOP);
+        const unsigned starts = s_synth_start_calls;
+        for (int step = 0; step < 3; ++step) {   /* start refused, start, stop refused */
+            memset(&cpu, 0, sizeof(cpu));
+            cpu.r[4] = uid;
+            cpu.r[5] = step == 1 ? 0u : 16u;
+            cpu.r[6] = step == 1 ? 0u : 0x88000000u;
+            cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
+            MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xa5a5a5a5u);
+            const uint32_t rc = sr_syscall(&cpu, step == 2 ? 0xd1ff982au : 0x50f0c1ecu);
+            expect(step == 1 ? rc == uid : rc == 0x800200d3u && MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0xa5a5a5a5u,
+                   "start and stop arguments: a block in the kernel's half is 0x800200d3 and changes nothing");
+        }
+        expect(s_synth_start_calls == starts + 1u, "start arguments: only the good start ran module_start");
+    }
+    /* PSP-HLE-MODULE-CALLS-001 mc-start-opt-stack-0x10 and mc-start-opt-partition-9: refused, no status, and the
+     * module starts afterwards. */
+    static const struct { uint32_t partition, stack, want; } k_refused[] = {
+        {2u, 0x10u, 0x80020194u}, {2u, 0x1ffu, 0x80020194u}, {9u, 0x3000u, 0x80020132u}};
+    for (size_t i = 0; i < sizeof(k_refused) / sizeof(k_refused[0]); ++i) {
+        const uint32_t uid = sr_hle_test_register_module("start_option.prx", SYNTH_MOD_START, SYNTH_MOD_STOP);
+        const unsigned starts = s_synth_start_calls;
+        MEM_W32(STARTJOIN_OPTION_ADDR, 20u);
+        MEM_W32(STARTJOIN_OPTION_ADDR + 4u, k_refused[i].partition);
+        MEM_W32(STARTJOIN_OPTION_ADDR + 8u, k_refused[i].stack);
+        MEM_W32(STARTJOIN_OPTION_ADDR + 12u, 0x31u);
+        MEM_W32(STARTJOIN_OPTION_ADDR + 16u, 0u);
+        MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xa5a5a5a5u);
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = uid;
+        cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
+        cpu.r[8] = STARTJOIN_OPTION_ADDR;
+        expect(sr_syscall(&cpu, 0x50f0c1ecu) == k_refused[i].want && s_synth_start_calls == starts &&
+                   MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0xa5a5a5a5u,
+               "start option: a stack below 0x200 bytes and a partition 9 are refused and start nothing");
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = uid;
+        expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid && s_synth_start_calls == starts + 1u,
+               "start option: the refused module is still loaded and starts");
+    }
 
     /* An option priority outside 8..0x77 starts nothing; the module stays loaded. */
     s_startjoin_uid = sr_hle_test_register_module("startjoin_priority.prx", SYNTH_MOD_START,
@@ -93644,6 +93884,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_module_stop_join_failure_keeps_stop_single();
     test_module_unload_waits_for_a_running_entry();
     test_module_unload_after_the_caller_is_terminated();
+    test_psp_measured_wait_thread_end();
     test_module_start_thread_join_boundaries();
     test_late_prx_unload_reload_lifecycle();
     test_self_stop_unload_measured_forms();

@@ -39,6 +39,7 @@
  * state errors is source-backed and remains unmeasured on hardware. ---- */
 #define SCE_KERNEL_ERROR_ERROR                      0x80020001u
 #define SCE_KERNEL_ERROR_UNKNOWN_MODULE             0x8002012eu
+#define SCE_KERNEL_ERROR_PARTITION_MISMATCH         0x80020132u
 #define SCE_KERNEL_ERROR_ALREADY_STARTED            0x80020133u
 #define SCE_KERNEL_ERROR_NOT_STARTED                0x80020134u
 #define SCE_KERNEL_ERROR_ALREADY_STOPPED            0x80020135u

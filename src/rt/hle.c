@@ -2750,14 +2750,17 @@ uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
     uint32_t uid = A0, toptr = A1;
     uint32_t self = sched_current_uid();
     if (uid == 0 || uid == self) return 0x80020197u;
+    /* No such thread: refused, and a pending callback stays pending (PSP-HLE-THREAD-TIME-001
+     * tt-cb-pending-bad-uid). */
+    SrThreadInfo target;
+    if (sched_thread_info(uid, &target) != 0) return SCE_KERNEL_ERROR_UNKNOWN_THID;
+    /* Where a thread may not wait, any other target is refused, before guest callbacks: a running one
+     * (waits.expected L208/L217), one that was never started (L206/L207, L214/L215, handler L384/L387)
+     * and one that has ended (PSP-HLE-THREAD-TIME-001 tt-dispatch-off and tt-interrupts-off; in a
+     * handler, and for the plain form, inferred). */
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     uint32_t status = sched_thread_exit_status(uid);
-    /* ILLEGAL_THID wins. Where a thread may not wait, a running target (L208/L217) and one that was
-     * never started (L206/L207, L214/L215, handler L384/L387) are refused, before guest callbacks.
-     * What one that has ended answers there is not recorded: its exit status, as elsewhere. */
-    if (status == 0x800201A4u || status == 0x800201A2u) {
-        const uint32_t refused = hle_wait_refused();
-        if (refused) return refused;
-    }
     if (status != 0x800201A4u) {
         /* Immediate CB joins still dispatch callbacks and leave timeout untouched. */
         if (is_cb && sr_thread_has_pending_callbacks(self)) {
@@ -2793,14 +2796,15 @@ uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
             if (now >= deadline) { status = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
             remaining = (uint32_t)(deadline - now);
         }
+        sched_set_current_wait_kind(9); /* PSP-HLE-THREAD-TIME-001 tt-wait-wakeup */
         int expired = sched_wait_block(invocation, remaining, toptr != 0u);
         if (sched_wait_take_result(invocation, &status)) break;
         if (expired) { status = SCE_KERNEL_ERROR_WAIT_TIMEOUT; break; }
     }
     if (toptr) {
+        /* PSP-HLE-THREAD-TIME-001: tt-cb-target-ends-inside, tt-cb-timeout-inside, tt-wait-suspend. */
         sched_vtime_refresh();
-        uint64_t now = sched_vtime_us();
-        MEM_W32(toptr, now < deadline ? (uint32_t)(deadline - now) : 0u);
+        MEM_W32(toptr, sched_wait_time_left(invocation));
     }
     (void)sched_wait_finish(invocation);
     return status;

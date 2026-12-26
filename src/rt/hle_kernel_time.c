@@ -396,14 +396,14 @@ static uint32_t h_LibcTime(CpuState *s) {
     if (A0) MEM_W32(A0, value);
     return value;
 }
-/* The PSP libc clock surface uses the same one-million-tick-per-second unit as
- * sceKernelGetSystemTime; it is an elapsed guest CPU-time value, not Unix time. */
-static uint32_t h_LibcClock(CpuState *s) { (void)s; return (uint32_t)now_usec(); }
-/* Fill a struct timeval {sec, usec} and struct timezone {minuteswest,dsttime}.
- * Both spans are preflighted before any write. The timezone record carries the
- * system profile's settings in the BSD shape (minutes west of UTC, standard
- * offset only, and the daylight flag); what the PSP itself writes there is
- * unmeasured. */
+/* The low word of the RTC's tick, not the system time (PSP-HLE-THREAD-TIME-001 and -002 tt-libc-clock and
+ * tt-libc-time: sceRtcGetCurrentTick read next is 14 and 12 ms on, while the system time differs from it by a
+ * figure that is another in each run). */
+static uint32_t h_LibcClock(CpuState *s) { (void)s; return (uint32_t)rtc_now_tick(); }
+/* Fill a struct timeval {sec, usec} and struct timezone {minuteswest,dsttime}. The seconds are those since
+ * midnight UTC, not since 1970, and the timezone record is 0, 0 on a console whose local clock is five
+ * hours behind UTC (PSP-HLE-THREAD-TIME-001 and -002 tt-libc-time, tt-libc-second). Both spans are
+ * preflighted before any write; the refusal is unmeasured. */
 static uint32_t h_LibcGettimeofday(CpuState *s) {
     (void)s;
     if (A0 && !sr_guest_span_writable(A0, 8u)) return RTC_ILLEGAL_ADDR;
@@ -411,15 +411,12 @@ static uint32_t h_LibcGettimeofday(CpuState *s) {
     uint64_t tick = rtc_now_tick();
     uint64_t unix_usec = tick >= RTC_UNIX_EPOCH_TICK ? tick - RTC_UNIX_EPOCH_TICK : 0u;
     if (A0) {
-        MEM_W32(A0, (uint32_t)(unix_usec / 1000000u));
+        MEM_W32(A0, (uint32_t)(unix_usec / 1000000u % 86400u));
         MEM_W32(A0 + 4u, (uint32_t)(unix_usec % 1000000u));
     }
     if (A1) {
-        int32_t zone;
-        uint32_t daylight;
-        (void)psp_profile_local_offset_minutes(&zone, &daylight);
-        MEM_W32(A1, 0u - (uint32_t)zone);
-        MEM_W32(A1 + 4u, daylight);
+        MEM_W32(A1, 0u);
+        MEM_W32(A1 + 4u, 0u);
     }
     return 0;
 }

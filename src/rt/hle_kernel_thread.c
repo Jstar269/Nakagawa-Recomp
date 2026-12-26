@@ -532,6 +532,10 @@ static uint32_t h_ReferThreadStatus(CpuState *s) {
     const uint32_t input_size = MEM_R32(A1);
     if (input_size == 0u) return 0;
     const int extended = g_sdk_version > 0x02060010u;
+    /* A wait in the callback form of sceKernelWaitThreadEnd is type 9 with no SDK version and 0x109
+     * with 6.06 (PSP-HLE-THREAD-TIME-001 and -002, tt-wait-*). From which version on, and whether
+     * other CB waits have the bit, is not measured. */
+    if (g_sdk_version >= 0x06060000u && sched_thread_waits_cb_join(A0)) record.prefix.waitType |= 0x100u;
     record.prefix.size = (uint32_t)(extended ? sizeof(record) : sizeof(record.prefix));
     if (extended && input_size > record.prefix.size) {
         fprintf(stderr, "HLE: sceKernelReferThreadStatus ILLEGAL_SIZE (0x800201bc): "

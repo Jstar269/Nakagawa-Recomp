@@ -425,6 +425,8 @@ typedef struct WaitInvocation {
     uint64_t deadline;
     int callback_enabled, result_valid, thread_join;
     int callback_woke;            /* a callback notification ended the current block */
+    int released;                 /* a block has ended, at released_us of virtual time */
+    uint64_t released_us;
     uint32_t result;
     SrWaitState state;
     SrWaitDetach detach;
@@ -5479,6 +5481,8 @@ int sched_wait_state(SrWaitHandle handle, SrWaitState *state, uint32_t *owner) {
 static void sched_wait_record_wake(TCB *owner, int terminal, uint32_t result) {
     WaitInvocation *w = sched_wait_find(owner->active_wait);
     if (!w || w->owner != owner) return;
+    w->released = 1;
+    w->released_us = s_vtime_us;
     if (terminal && !w->result_valid) {
         w->result = result;
         w->result_valid = 1;
@@ -5530,6 +5534,23 @@ void sched_wait_callback(SrWaitHandle handle, int active) {
     if (!w || s_cur < 0 || w->owner != &s_tcb[s_cur] || w->owner->active_wait)
         abort();
     if (!w->result_valid) w->state = active ? SR_WAIT_CALLBACK : SR_WAIT_EXECUTING;
+}
+
+/* What was left of a timed wait when its last block ended: for a callback, the object or the timeout. A
+ * callback that then runs, or the time until this thread runs again, costs nothing of it. Before any
+ * block, what is left now. */
+uint32_t sched_wait_time_left(SrWaitHandle handle) {
+    const WaitInvocation *w = sched_wait_find(handle);
+    if (!w) return 0u;
+    const uint64_t at = w->released ? w->released_us : s_vtime_us;
+    return at < w->deadline ? (uint32_t)(w->deadline - at) : 0u;
+}
+
+/* Whether the thread waits in the callback form of sceKernelWaitThreadEnd. */
+int sched_thread_waits_cb_join(uint32_t uid) {
+    const TCB *t = tcb_by_uid(resolve_thread_uid(uid));
+    const WaitInvocation *w = t && t->state == TH_WAIT_OBJ ? sched_wait_find(t->active_wait) : NULL;
+    return w && w->thread_join && w->callback_enabled;
 }
 
 int sched_wait_take_result(SrWaitHandle handle, uint32_t *result) {

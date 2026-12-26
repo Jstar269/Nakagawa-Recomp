@@ -246,6 +246,20 @@ static int module_path_on_device(const char *path, const char *device) {
     return 1;
 }
 
+/* The path names a device that a PSP does not have: a name before the first ':' that is none of its
+ * filesystems and block devices, with or without a unit number. */
+static int module_path_device_unknown(const char *path) {
+    static const char *const k_devices[] = {"disc", "umd", "isofs", "ms", "fatms", "msstor", "msstor0p", "host",
+                                            "flash", "flashfat", "lflash", "ef", "fatef", "eflash"};
+    const char *colon = path ? strchr(path, ':') : NULL;
+    if (!colon) return 0;
+    size_t length = (size_t)(colon - path);
+    while (length > 0u && path[length - 1u] >= '0' && path[length - 1u] <= '9') length--;
+    for (size_t i = 0; i < sizeof(k_devices) / sizeof(k_devices[0]); ++i)
+        if (strlen(k_devices[i]) == length && module_path_on_device(path, k_devices[i])) return 0;
+    return 1;
+}
+
 /* The running program came from the disc: the program the last sceKernelLoadExec booted, or
  * before any LoadExec the boot path the driver seeds, names disc0: or umd0:. */
 static int module_program_from_disc(void) {
@@ -339,6 +353,10 @@ static const ModuleEntryKind k_module_stop_entry = {
 #define MODULE_SM_LEGAL_ATTR 0x00f06000u
 #define MODULE_SM_OPTION_SIZE 20u
 #define GUEST_MODULE_PARTITION_USER 2u
+/* The module manager's answer to an address it won't read, not the 0x80000103 of other libraries:
+ * PSP-HLE-MODULE-CALLS-001 mc-id-no-module and -002 me-args-kernel. */
+#define MODULE_MGR_ILLEGAL_ADDR 0x800200d3u
+#define GUEST_MODULE_PARTITION_LAST 6u
 
 /* Apply a SceKernelSMOption {size, mpIdStack, stackSize, priority, attribute}, as the module
  * manager reads it (uOFW src/kd/modulemgr/loadModuleChecks_inline.h, _checkSMOptionConditions,
@@ -356,6 +374,8 @@ static uint32_t read_module_sm_option(uint32_t option, ModuleEntryThread *thread
     const uint32_t mpid = MEM_R32(option + 4u), stack_size = MEM_R32(option + 8u);
     const uint32_t priority = MEM_R32(option + 12u), attr = MEM_R32(option + 16u);
     if (attr & ~MODULE_SM_LEGAL_ATTR) return 0x80020001u; /* SCE_KERNEL_ERROR_ERROR */
+    if (mpid > GUEST_MODULE_PARTITION_LAST) /* PSP-HLE-MODULE-CALLS-001 mc-start-opt-partition-9 */
+        return SCE_KERNEL_ERROR_PARTITION_MISMATCH;
     if (mpid != 0u && mpid != GUEST_MODULE_PARTITION_USER) {
         fprintf(stderr, "SEMANTIC_BOUNDARY: MODULE_%s_PARTITION_UNSUPPORTED: %s thread stack "
                         "in partition %u; only the user partition is modelled; refusing\n",
@@ -412,18 +432,22 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
     }
     /* uOFW start-stopModule.c checks the block only when argp is not NULL; a NULL block with
      * a length starts the thread with no argument, as sched_start_thread models it. */
-    if (argp != 0u && arglen != 0u && !sr_guest_span_readable(argp, arglen))
-        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    if (argp != 0u && arglen != 0u && (((argp | arglen | (argp + arglen)) & 0x80000000u) != 0u ||
+                                       !sr_guest_span_readable(argp, arglen)))
+        return MODULE_MGR_ILLEGAL_ADDR;
     /* The module manager creates the entry thread with sceKernelCreateThread (uOFW
      * modulemgr.c, _PrologueModule and _StopModule), whose user-thread priority range is
-     * 8..0x77; a priority outside it is that call's error and no entry runs. uOFW-read, not
-     * PSP-measured for the module manager. */
+     * 8..0x77 and whose smallest stack is 0x200 bytes; anything else is that call's error, no entry
+     * runs and the module stays loaded (PSP-HLE-MODULE-CALLS-001 mc-start-opt-priority-5, -0x7f and
+     * mc-start-opt-stack-0x10; for a stop, inferred). */
     if (thread.priority < 0x08 || thread.priority > 0x77) {
         fprintf(stderr, "PRX_MODULE_%s_THREAD_PRIORITY: %s thread priority 0x%x is outside "
                         "8..0x77; refusing with ILLEGAL_PRIORITY\n", k->tag, k->kind,
                 (unsigned)thread.priority);
         return SCE_KERNEL_ERROR_ILLEGAL_PRIORITY;
     }
+    if (thread.stack_size != 0u && thread.stack_size < 0x200u)
+        return 0x80020194u; /* SCE_KERNEL_ERROR_ILLEGAL_STACK_SIZE */
     /* With dispatch or interrupts suspended the join below cannot wait. Refuse before the entry
      * thread exists, or the entry would run later behind a module still reported in its old
      * state. The result is the wait's own; the PSP's return here is unmeasured. */
@@ -1189,6 +1213,7 @@ static int populate_guest_module(const char *file, uint32_t base, int required) 
 #define GUEST_MODULE_OPTION_BYTES 20u
 #define GUEST_MODULE_POSITION_LOW 0u
 #define GUEST_MODULE_POSITION_HIGH 1u
+#define GUEST_MODULE_POSITION_LAST 4u /* Addr, LowAligned and HighAligned are the others */
 /* The user partition hands out 256-byte slots (alloc_block). */
 #define GUEST_MODULE_PARTITION_GRANULE 0x100u
 
@@ -1339,6 +1364,11 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
     GuestModuleLoadOption opt;
     uint32_t error = read_guest_module_option(option, &opt);
     if (error) return error;
+    /* A partition and a position that do not exist (PSP-HLE-MODULE-CALLS-001 mc-load-opt-partition-9,
+     * mc-load-opt-position-9). */
+    if (opt.mpidtext > GUEST_MODULE_PARTITION_LAST || opt.mpiddata > GUEST_MODULE_PARTITION_LAST)
+        return SCE_KERNEL_ERROR_PARTITION_MISMATCH;
+    if (opt.position > GUEST_MODULE_POSITION_LAST) return 0x800200d8u; /* ILLEGAL_MEMBLOCKTYPE */
     if ((opt.mpidtext && opt.mpidtext != GUEST_MODULE_PARTITION_USER) ||
         (opt.mpiddata && opt.mpiddata != GUEST_MODULE_PARTITION_USER)) {
         snprintf(detail, sizeof(detail), "requested partitions text=%u data=%u; only the user "
@@ -1850,10 +1880,11 @@ static uint32_t module_uid_at(uint32_t addr) {
     return 0u;
 }
 
-/* An address no live module owns -- unmapped, or the range of a module since unloaded --
- * is refused. The PSP's error for it is unmeasured; this is the kernel's unknown-module
- * error, assumed until a hardware capture pins it. */
+/* An address no live module owns -- unmapped, or the range of a module since unloaded -- is
+ * UNKNOWN_MODULE, and one of the kernel's half of the address space ILLEGAL_ADDR
+ * (PSP-HLE-MODULE-CALLS-001 mc-id-no-module, mc-id-by-address, mc-unload-loaded). */
 static uint32_t h_GetModuleIdByAddress(CpuState *s) {
+    if (A0 & 0x80000000u) return MODULE_MGR_ILLEGAL_ADDR;
     uint32_t uid = module_uid_at(A0);
     return uid ? uid : SCE_KERNEL_ERROR_UNKNOWN_MODULE;
 }
@@ -2555,6 +2586,8 @@ static int hle_loadexec_dialog_busy(void) {
  * translated libfont, not an undeclared host-served record with no start entry (#299). */
 static uint32_t h_LoadModule(CpuState *s) {
     char resolved[512];
+    /* An empty path names no file (PSP-HLE-MODULE-CALLS-001 mc-load-empty-path). */
+    if (A0 && sr_guest_span_readable(A0, 1u) && MEM_R8(A0) == 0u) return 0x80010002u;
     uint32_t rc = io_guest_path(A0, resolved, sizeof(resolved));
     /* An unreadable path string is the module manager's illegal address, not an I/O error. */
     if (rc == 0x80010016u) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
@@ -2573,6 +2606,8 @@ static uint32_t h_LoadModule(CpuState *s) {
     if (!sr_title_config_guest_module(resolved, NULL, NULL, NULL, NULL) &&
         !module_path_on_device(resolved, "flash0:")) {
         rc = hle_io_probe_open(resolved);
+        /* mc-load-no-device: a path that opens nothing on a device the PSP does not have. */
+        if (rc == 0x80010002u && module_path_device_unknown(resolved)) rc = HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
         if (rc == 0u && module_program_from_disc() &&
             (module_path_on_device(resolved, "ms0:") || module_path_on_device(resolved, "fatms0:")))
             rc = SCE_KERNEL_ERROR_PROHIBIT_LOADMODULE_DEVICE;

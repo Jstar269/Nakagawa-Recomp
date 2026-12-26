@@ -2425,7 +2425,7 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
   | --- | --- | --- | --- |
-  | `PSP-HLE-MODULE-CALLS-002` | `me-busy-start`, `me-busy-stop`, `me-args-kernel`, `me-start-own`, `me-unload-own`, `me-live-thread`, `me-self-stop`, `me-self-stop-args`, `me-self-stop-refused` | `me-load-cut-52` and `me-load-cut-512` (`0x80020148`) wait for the load cells of case 241; `me-path-kernel` (`0x80010002`) and `me-option-kernel` (`0x80020132`) depend on what the kernel's memory held; start and stop during a running entry; another SDK version | MEASURED (one run) |
+  | `PSP-HLE-MODULE-CALLS-002` | `me-busy-start`, `me-busy-stop`, `me-args-kernel`, `me-start-own`, `me-unload-own`, `me-live-thread`, `me-self-stop`, `me-self-stop-args`, `me-self-stop-refused` | `me-load-cut-52` and `me-load-cut-512` (`0x80020148`, see `PSP-HLE-MODULE-CALLS-001`); `me-path-kernel` (`0x80010002`) and `me-option-kernel` (`0x80020132`) depend on what the kernel's memory held; start and stop during a running entry; another SDK version | MEASURED (one run) |
 
   | Situation | PSP result |
   | --- | --- |
@@ -2443,6 +2443,49 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   Each `module_stop` ran on a thread of its own with priority `0x20`, stack `0x40000` and attribute `0x800000ff`, and
   `sceKernelGetModuleId` there and on the module's own thread answered the module's UID.
+
+- **PSP runs of `hle-thread-time-calls`, the same with SDK 6.06 declared, and `hle-module-calls` (2026-12-26 UTC)**: the
+  console and firmware of boot 412 above; boots 438 (case 240), 442 (case 244) and 440 (case 241), built from
+  `4c5ed6e2e9b9`, game context, one launch each, 58, 59 and 56 records and the done records, all PASS, no hang. The raw
+  records stay in the private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-THREAD-TIME-001` | case 240: `tt-wait-*`, `tt-cb-*`, `tt-dispatch-off`, `tt-interrupts-off`, `tt-alarm-handler`, `tt-libc-clock`, `tt-libc-time`, `tt-libc-second` | `tt-wait-timeout-1` left 1 of 1 µs, one reading; `tt-cache-*`; an ended thread in a handler; the plain form without dispatch | MEASURED (one run) |
+  | `PSP-HLE-THREAD-TIME-002` | case 244, SDK 6.06 declared: `tt-wait-wakeup` and the other five rows with a waiter, `tt-libc-clock`, `tt-libc-time`, `tt-exit-*` | from which SDK version on; the wait type of the plain form and of other CB waits | MEASURED (one run) |
+  | `PSP-HLE-MODULE-CALLS-001` | case 241: `mc-id-no-module`, `mc-id-by-address`, `mc-unload-loaded`, `mc-load-opt-*`, `mc-start-*`, `mc-stop-*`, `mc-unload-*`, `mc-wrong-uid-*`, `mc-load-missing`, `mc-load-no-device`, `mc-load-empty-path`, `mc-load-no-colon`, `mc-load-garbage`, `mc-load-empty-file` | another SDK version (case 245) | MEASURED (one run) |
+
+  `sceKernelWaitThreadEndCB`:
+
+  | Situation | PSP result |
+  | --- | --- |
+  | a pending callback, an unknown thread | `0x80020198`, and the callback stays pending |
+  | a pending callback, an ended thread | the callback runs, then the exit status; the timeout word is untouched |
+  | a callback of 30 ms from 10 ms on, the thread ends at 20 ms | the exit status after 40 ms, 290 of 300 ms left: the time left is that when the callback began |
+  | the same from 5 ms on with a timeout of 15 ms | `0x800201a8` after 35 ms, 10 ms left |
+  | the waiter is suspended, the thread ends at 80 ms, the waiter is resumed at 110 ms | the exit status, 220 of 300 ms left |
+  | dispatch or interrupts off, a running or an ended thread | `0x800201a7`, timeout untouched |
+  | in an alarm handler, a running thread | `0x80020064`, timeout untouched |
+  | `sceKernelReferThreadStatus` of a waiter | wait type 9, with SDK 6.06 declared `0x109`; the wait's id is the thread's UID |
+
+  The libc clocks, in both runs: `sceKernelLibcClock` is the low word of `sceRtcGetCurrentTick`; `sceKernelLibcTime` is
+  the seconds since 1970 in UTC; `sceKernelLibcGettimeofday` gives the seconds since midnight UTC (`0x544f`, where the
+  time was `0x6b2f57cf`) and a timezone record of 0 and 0, although the console's local time is five hours behind UTC.
+
+  Modules, beyond what the entries around this one have:
+
+  | Situation | PSP result |
+  | --- | --- |
+  | `sceKernelGetModuleIdByAddress` of 0, 4, `0x04000000`, `0x08000000`, `0x0c000000`, or a module's address with `0x40000000` | `0x8002012e` |
+  | the same of `0x88000000`, `0xfffffffc`, or a module's address with `0x80000000` | `0x800200d3` |
+  | load option position 9; partition 9 | `0x800200d8`; `0x80020132` |
+  | load option size 0 or 16 with no SDK version | loaded |
+  | start option stack `0x10`; priority 5 or `0x7f`; partition 9 | `0x80020194`; `0x80020193`; `0x80020132`; no status, the module stays loaded |
+  | load of a missing file or folder, an empty path, a path with no device; an unknown device | `0x80010002`; `0x80020321` |
+  | load of a file of 64 bytes `0x4e`; of an empty file | `0x80020148`; `0x80020130` |
+
+  Not modelled: the last row, and the cut-off files of case 243. The runtime doesn't read a file the title's manifest
+  does not declare: such a module is served by the host, whatever the file holds.
 
 - **PSP-3000 run of a module-result test program (2026-12-25)**: PSP-3000 on custom firmware 6.61, operator-declared
   model, XMB context, one run, no hang. The program is not one of this harness's cases: it loads a helper module whose

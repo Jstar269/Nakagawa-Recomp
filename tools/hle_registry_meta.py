@@ -2973,16 +2973,18 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, nostart-reload-loaded, nostart-reload-started, nostart-reload-after-unload)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-load-missing, mc-load-no-device, mc-load-empty-path, mc-load-no-colon, mc-load-opt-partition-9, mc-load-opt-position-9)",
             "uOFW src/kd/modulemgr/loadModule.c (the path is opened in the caller's context, then the device is asked whether a module may load)",
             "tests/native/hle_thread_selftest.c:test_guest_module_load_binding",
         ],
-        "limitation": "a file that opens and is declared or host-served answers a module UID; the measured cells are start-less helpers in the XMB context; the refusal to load from the Memory Stick in a disc game, the option block and every load error are not measured, and an undeclared module is served by the host or named, not executed",
+        "limitation": "a file that opens and is declared or host-served answers a module UID; a path that opens nothing, an unknown device, partition 9 and position 9 are refused as measured; an undeclared module is served by the host or named, not executed, and its file is not read, so one that is empty, cut off or no module loads here where the PSP recorded 0x80020130 and 0x80020148; the refusal to load from the Memory Stick in a disc game is not measured",
     },
     "h_StartModule": {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-start, nostart-start-twice)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-start-own, me-busy-stop, me-args-kernel)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-start-again, mc-start-unloaded, mc-start-opt-stack-0x10, mc-start-opt-priority-5, mc-start-opt-priority-0x7f, mc-start-opt-partition-9)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)",
             "PSPAutotests tests/modules/startresult/startresult.expected (e37443a6, recorded on a PSP): module_start returning 0 answers the module id and writes status 0",
             "tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle",
@@ -3025,9 +3027,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): an address in a module's text answers that module, one past its end or 0 answers 0x8002012E, a kernel address 0x800200D3",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-id-no-module, mc-id-by-address, mc-unload-loaded)",
             "tests/native/hle_thread_selftest.c:test_module_id_queries_resolve_owning_module",
         ],
-        "limitation": "owned, unowned and unloaded addresses follow the recordings; a kernel address answers 0x8002012E here where the PSP recorded 0x800200D3",
+        "limitation": "owned, unowned, unloaded and kernel addresses follow the recordings; the main program is found by its whole image, whose ends are not measured",
     },
     "h_GetModuleId": {
         "status": "partial",
@@ -3662,10 +3665,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcClock: OK (the value advances)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-libc-clock, tt-libc-time)",
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
             "tests/native/hle_thread_selftest.c:test_delay_advances_unified_timeline",
         ],
-        "limitation": "returns the low word of the runtime's microsecond clock; the recording shows only that the value advances, not its origin or rate",
+        "limitation": "the low word of the RTC tick, as measured; the recording in libc.expected shows only that the value advances",
     },
     "h_LibcTime": {
         "status": "partial",
@@ -3679,10 +3683,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "public ABI (PSPSDK psputils.h: sceKernelLibcGettimeofday)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-libc-time, tt-libc-second)",
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
             "tests/native/hle_thread_selftest.c:test_bulk_clock_reads_are_side_effect_free",
         ],
-        "limitation": "no PSP measurement: the seconds and microseconds come from the RTC clock, the timezone record's shape and the refusal of an unwritable span are the runtime's own",
+        "limitation": "the seconds since midnight UTC and a timezone record of 0, 0, as measured on a console five hours behind UTC; a console with daylight saving time set and the refusal of an unwritable span are not measured",
     },
     # Interrupt-enable predicate: returns 1 when the CPU interrupt state is enabled. The selftest
     # reads it before and after SuspendIntr/ResumeIntr in the production scheduler path.
@@ -3883,10 +3888,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad thread answers 0x80020197 in every context, a running and a never started one 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler",
             "PSPAutotests tests/threads/scheduling/waittimeouts.expected (e37443a6, recorded on a PSP): WaitThreadEndCB timeouts answer 0x800201A8",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-cb-one, tt-cb-two, tt-cb-pending, tt-cb-pending-ended, tt-cb-pending-bad-uid, tt-cb-returns-1, tt-cb-target-ends-inside, tt-cb-timeout-inside, tt-cb-timeout-after, tt-cb-timeout-0, tt-wait-suspend, tt-dispatch-off, tt-interrupts-off)",
+            "tests/native/hle_thread_selftest.c:test_psp_measured_wait_thread_end",
             "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
             "tests/native/hle_thread_selftest.c:test_wait_thread_end_cb_execution",
         ],
-        "limitation": "what a thread that has ended answers with interrupts or dispatch disabled is not recorded; the callback-aware join and the target's exit status are pinned, a callback during the join and the timeouts are not",
+        "limitation": "callbacks, timeouts, a suspended waiter and the refusals are pinned to one run; an ended thread in an interrupt handler is refused by inference, and from which SDK version on the wait type has the bit 0x100 is not measured",
     },
     "h_UmdCheckMedium": {
         "status": "partial",

@@ -3259,6 +3259,8 @@ int      sched_wait_notify(SrWaitHandle handle); /* notification, not an object 
 int      sched_wait_complete(SrWaitHandle handle, uint32_t result); /* exact invocation, including callback parents */
 SrWaitHandle sched_wait_begin_join(uint32_t target, uint64_t deadline, int callback_enabled);
 int      sched_wait_take_result(SrWaitHandle handle, uint32_t *result);
+uint32_t sched_wait_time_left(SrWaitHandle handle); /* at the end of the last block */
+int      sched_thread_waits_cb_join(uint32_t uid);
 int      sched_wait_finish(SrWaitHandle handle); /* returns notifications; caller owns preemption */
 void     sched_wait_cancel_object(uint32_t object, uint32_t result);
 void     sched_set_current_wait_kind(int kind); /* latch Refer waitType before blocking */
