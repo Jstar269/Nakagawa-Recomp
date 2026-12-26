@@ -10,7 +10,7 @@ and the HLE selftest links its own fixture table in place of the adapter, so onl
 links the real adapter can see such a swap.
 
 The harness below links the adapter against stand-ins with the exact prototypes of
-``ge_gpu.h`` and ``ge_shared.h``. It needs no Vulkan library or device. For each of the 18
+``ge_gpu.h`` and ``ge_shared.h``. It needs no Vulkan library or device. For each of the 20
 members it checks that the member is the expected function and that a call through the
 member reaches that function with its arguments and returns its result.
 
@@ -55,6 +55,8 @@ EXPECTED_MEMBERS = (
     ("replay_stats_reset", "gegpu_replay_stats_reset"),
     ("replay_stats_get", "gegpu_replay_stats_get"),
     ("cpu_profile_stats_get", "gegpu_cpu_profile_stats_get"),
+    ("render_scale_row", "gegpu_render_scale_row"),
+    ("set_render_scale", "gegpu_set_render_scale"),
     ("texdump_start", "gegpu_texdump_start"),
     ("texdump_unavailable", "gegpu_texdump_unavailable"),
     ("texdump_stop", "gegpu_texdump_stop"),
@@ -99,6 +101,11 @@ void gegpu_replay_stats_reset(void) { CALLED("gegpu_replay_stats_reset"); }
 void gegpu_replay_stats_get(GeGpuReplayStats *out) { CALLED("gegpu_replay_stats_get"); s_arg_ptr = out; }
 void gegpu_cpu_profile_stats_get(GeGpuCpuProfileStats *out) {
     CALLED("gegpu_cpu_profile_stats_get"); s_arg_ptr = out;
+}
+int gegpu_render_scale_row(void) { CALLED("gegpu_render_scale_row"); return 110; }
+int gegpu_set_render_scale(int scale, char *err, size_t err_cap) {
+    CALLED("gegpu_set_render_scale"); s_arg_ptr = err; s_arg_u[0] = (unsigned)scale; s_arg_u[1] = (unsigned)err_cap;
+    return 111;
 }
 int gegpu_texdump_start(const char *dir, char *err, size_t err_cap) {
     CALLED("gegpu_texdump_start"); s_arg_ptr = dir; s_arg_u[0] = (unsigned)err_cap;
@@ -151,6 +158,8 @@ int main(void) {
     SAME(replay_stats_reset, gegpu_replay_stats_reset);
     SAME(replay_stats_get, gegpu_replay_stats_get);
     SAME(cpu_profile_stats_get, gegpu_cpu_profile_stats_get);
+    SAME(render_scale_row, gegpu_render_scale_row);
+    SAME(set_render_scale, gegpu_set_render_scale);
     SAME(texdump_start, gegpu_texdump_start);
     SAME(texdump_unavailable, gegpu_texdump_unavailable);
     SAME(texdump_stop, gegpu_texdump_stop);
@@ -189,8 +198,15 @@ int main(void) {
     s_called = NULL; s_arg_ptr = NULL; if (ops->cpu_profile_stats_get) ops->cpu_profile_stats_get(&ps);
     REACHED(cpu_profile_stats_get, gegpu_cpu_profile_stats_get);
     expect(s_arg_ptr == &ps, "cpu_profile_stats_get", "output");
-    static const char dir[] = "texdump";
     char err[16];
+    s_called = NULL; expect(ops->render_scale_row && ops->render_scale_row() == 110, "render_scale_row", "result");
+    REACHED(render_scale_row, gegpu_render_scale_row);
+    s_called = NULL; s_arg_ptr = NULL; memset(s_arg_u, 0, sizeof s_arg_u);
+    expect(ops->set_render_scale && ops->set_render_scale(3, err, sizeof err) == 111, "set_render_scale", "result");
+    REACHED(set_render_scale, gegpu_set_render_scale);
+    expect(s_arg_ptr == err && s_arg_u[0] == 3u && s_arg_u[1] == sizeof err, "set_render_scale", "arguments");
+
+    static const char dir[] = "texdump";
     s_called = NULL; s_arg_ptr = NULL; s_arg_u[0] = 0;
     expect(ops->texdump_start && ops->texdump_start(dir, err, sizeof err) == 106, "texdump_start", "result");
     REACHED(texdump_start, gegpu_texdump_start);
@@ -207,7 +223,7 @@ int main(void) {
     expect(saved == 108 && changing == 109 && stopped == k_unavailable, "texdump_status", "outputs");
 
     if (s_fails) { printf("renderer table: %d failure(s)\n", s_fails); return 1; }
-    puts("renderer table: 18 members map to their Vulkan functions");
+    puts("renderer table: 20 members map to their Vulkan functions");
     return 0;
 }
 '''
@@ -286,7 +302,7 @@ class RendererTableHarnessTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, f"renderer table check failed:\n{run.stdout}{run.stderr}")
             seen = [tuple(line.split()[1:3]) for line in run.stdout.splitlines() if line.startswith("MEMBER ")]
             self.assertEqual(seen, list(EXPECTED_MEMBERS))
-            self.assertIn("renderer table: 18 members map to their Vulkan functions", run.stdout)
+            self.assertIn("renderer table: 20 members map to their Vulkan functions", run.stdout)
 
 
 @unittest.skipUnless(MAKE, "TOOLCHAIN_MISSING: no make on PATH")
