@@ -1365,7 +1365,6 @@ static void mem_now(double *ws_mib, double *peak_mib) {
 
 /* ------------------------------------------------------------------------------ open timing */
 
-#ifdef NK_TEXREPL_TEST_HOOKS
 /* The most a cell whose work is counted may take on the wall clock. The counts hold the work; this only
  * ends a run whose steps have grown many times dearer, and leaves room for a host full of other builds:
  * hosted runners stall for 3 s (#3607). */
@@ -1375,6 +1374,7 @@ static void mem_now(double *ws_mib, double *peak_mib) {
 #endif
 extern unsigned long long nk_texrepl_test_png_bytes, nk_texrepl_test_evict_looks;   /* texrepl.c */
 
+#ifdef NK_TEXREPL_TEST_HOOKS
 /* Seconds on the host's monotonic clock. */
 static double mono_s(void) {
 #if defined(_WIN32)

@@ -4377,6 +4377,8 @@ class TestAmctrlAndLzrcBounds(unittest.TestCase):
     bytes alone never reach an accepting path: a coded stream is accepted only at
     its end marker, and a stored one only when its declared size fits."""
 
+    tmp: Path
+
     @classmethod
     def setUpClass(cls):
         from tools.nk_core import decrypt_tool
