@@ -3311,6 +3311,272 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-EXACT-001",
+        "status": "implemented",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+        "evidence_cases": [
+          "s-*",
+          "d-*",
+          "eq-*",
+          "mix-*",
+          "ge-exact-blend-done"
+        ],
+        "measurement_note": "Measured by the 2026-12-26 (UTC) PSP-3000 launch (boot 394, game context) of commit 11784b9a4a3b, case ge-exact-blend: 68 records with the done record, all PASS, acceptance-eligible, the console clean afterwards. 67 rules; no pixel differs from the rule of src/rt/ge.c. The software renderer's rules were compared, not the Vulkan renderer. The raw stream stays in the private campaign directory.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_exact_blend.prx",
+        "apis": [
+          "sceGeEdramGetAddr",
+          "sceGeListEnQueue",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceKernelDcacheWritebackAll",
+          "sceKernelDelayThread",
+          "sceKernelGetSystemTimeLow",
+          "sceDisplayGetFrameBuf"
+        ],
+        "diagnostic_case_ids": [
+          "ge-exact-blend"
+        ],
+        "case_ids": [
+          "s-*",
+          "d-*",
+          "eq-*",
+          "mix-*",
+          "ge-exact-blend-done"
+        ],
+        "invariant": "#2808: project-written textures and lists; a compared cell is one 256x256 picture of every pair of two 8-bit inputs of a rule, compared on the PSP with the rule src/rt/ge.c used, by channel, with a digest; a cell that differs adds its first differences and a grid of raw values. A difference is a result, not a failure. The interpolation cells are raw pixels.",
+        "issues": [
+          2808
+        ],
+        "risk": "low; game context only: any scanout or a failed query records one SKIP before the GE or VRAM is touched; VRAM is written at 0x100000 to 0x17ffff only; no list is held at a stall, every wait is bounded, and after a list that does not end nothing more is queued",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
+        "id": "PSP-GE-EXACT-002",
+        "status": "implemented",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+        "evidence_cases": [
+          "tf-*",
+          "ta-*",
+          "dec-*",
+          "env-*",
+          "tx-*",
+          "vc-*",
+          "ge-exact-texfunc-done"
+        ],
+        "measurement_note": "Measured by the 2026-12-26 (UTC) PSP-3000 launch (boot 396, game context) of commit 11784b9a4a3b, case ge-exact-texfunc: 69 records with the done record, all PASS, acceptance-eligible, the console clean afterwards. 68 rules; no pixel differs from the rule of src/rt/ge.c. The software renderer's rules were compared, not the Vulkan renderer. The raw stream stays in the private campaign directory.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_exact_texfunc.prx",
+        "apis": [
+          "sceGeEdramGetAddr",
+          "sceGeListEnQueue",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceKernelDcacheWritebackAll",
+          "sceKernelDelayThread",
+          "sceKernelGetSystemTimeLow",
+          "sceDisplayGetFrameBuf"
+        ],
+        "diagnostic_case_ids": [
+          "ge-exact-texfunc"
+        ],
+        "case_ids": [
+          "tf-*",
+          "ta-*",
+          "dec-*",
+          "env-*",
+          "tx-*",
+          "vc-*",
+          "ge-exact-texfunc-done"
+        ],
+        "invariant": "#2808: project-written textures and lists; a compared cell is one 256x256 picture of every pair of two 8-bit inputs of a rule, compared on the PSP with the rule src/rt/ge.c used, by channel, with a digest; a cell that differs adds its first differences and a grid of raw values. A difference is a result, not a failure. The interpolation cells are raw pixels.",
+        "issues": [
+          2808
+        ],
+        "risk": "low; game context only: any scanout or a failed query records one SKIP before the GE or VRAM is touched; VRAM is written at 0x100000 to 0x17ffff only; no list is held at a stall, every wait is bounded, and after a list that does not end nothing more is queued",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
+        "id": "PSP-GE-EXACT-003",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "This case alone was not launched. Its cells were measured on 2026-12-26 (UTC) by the ge-exact-rest launch, row PSP-GE-EXACT-006.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_exact_filter.prx",
+        "apis": [
+          "sceGeEdramGetAddr",
+          "sceGeListEnQueue",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceKernelDcacheWritebackAll",
+          "sceKernelDelayThread",
+          "sceKernelGetSystemTimeLow",
+          "sceDisplayGetFrameBuf"
+        ],
+        "diagnostic_case_ids": [
+          "ge-exact-filter"
+        ],
+        "case_ids": [
+          "lin-*",
+          "quad-*",
+          "sweep*",
+          "edge*",
+          "ge-exact-filter-done"
+        ],
+        "invariant": "#2808: project-written textures and lists; a compared cell is one 256x256 picture of every pair of two 8-bit inputs of a rule, compared on the PSP with the rule src/rt/ge.c used, by channel, with a digest; a cell that differs adds its first differences and a grid of raw values. A difference is a result, not a failure. The interpolation cells are raw pixels.",
+        "issues": [
+          2808
+        ],
+        "risk": "low; game context only: any scanout or a failed query records one SKIP before the GE or VRAM is touched; VRAM is written at 0x100000 to 0x17ffff only; no list is held at a stall, every wait is bounded, and after a list that does not end nothing more is queued",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
+        "id": "PSP-GE-EXACT-004",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "This case alone was not launched. Its cells were measured on 2026-12-26 (UTC) by the ge-exact-rest launch, row PSP-GE-EXACT-006.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_exact_target.prx",
+        "apis": [
+          "sceGeEdramGetAddr",
+          "sceGeListEnQueue",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceKernelDcacheWritebackAll",
+          "sceKernelDelayThread",
+          "sceKernelGetSystemTimeLow",
+          "sceDisplayGetFrameBuf"
+        ],
+        "diagnostic_case_ids": [
+          "ge-exact-target"
+        ],
+        "case_ids": [
+          "conv-*",
+          "dith-*",
+          "dbl-*",
+          "t565-*",
+          "t5551-*",
+          "t4444-*",
+          "ge-exact-target-done"
+        ],
+        "invariant": "#2808: project-written textures and lists; a compared cell is one 256x256 picture of every pair of two 8-bit inputs of a rule, compared on the PSP with the rule src/rt/ge.c used, by channel, with a digest; a cell that differs adds its first differences and a grid of raw values. A difference is a result, not a failure. The interpolation cells are raw pixels.",
+        "issues": [
+          2808
+        ],
+        "risk": "low; game context only: any scanout or a failed query records one SKIP before the GE or VRAM is touched; VRAM is written at 0x100000 to 0x17ffff only; no list is held at a stall, every wait is bounded, and after a list that does not end nothing more is queued",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
+        "id": "PSP-GE-EXACT-005",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "This case alone was not launched. Its cells were measured on 2026-12-26 (UTC) by the ge-exact-rest launch, row PSP-GE-EXACT-006.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_exact_raster.prx",
+        "apis": [
+          "sceGeEdramGetAddr",
+          "sceGeListEnQueue",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceKernelDcacheWritebackAll",
+          "sceKernelDelayThread",
+          "sceKernelGetSystemTimeLow",
+          "sceDisplayGetFrameBuf"
+        ],
+        "diagnostic_case_ids": [
+          "ge-exact-raster"
+        ],
+        "case_ids": [
+          "fog-*",
+          "fogs-*",
+          "gour*",
+          "persp*",
+          "ge-exact-raster-done"
+        ],
+        "invariant": "#2808: project-written textures and lists; a compared cell is one 256x256 picture of every pair of two 8-bit inputs of a rule, compared on the PSP with the rule src/rt/ge.c used, by channel, with a digest; a cell that differs adds its first differences and a grid of raw values. A difference is a result, not a failure. The interpolation cells are raw pixels.",
+        "issues": [
+          2808
+        ],
+        "risk": "low; game context only: any scanout or a failed query records one SKIP before the GE or VRAM is touched; VRAM is written at 0x100000 to 0x17ffff only; no list is held at a stall, every wait is bounded, and after a list that does not end nothing more is queued",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
+        "id": "PSP-GE-EXACT-006",
+        "status": "implemented",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+        "evidence_cases": [
+          "conv-*",
+          "dith-*",
+          "dbl-*",
+          "t565-*",
+          "t5551-*",
+          "t4444-*",
+          "lin-*",
+          "quad-*",
+          "sweep*",
+          "edge*",
+          "fog-*",
+          "fogs-*",
+          "gour*",
+          "persp*",
+          "ge-exact-rest-done"
+        ],
+        "measurement_note": "Measured by the 2026-12-26 (UTC) PSP-3000 launch (boot 398, game context) of commit 11784b9a4a3b, case ge-exact-rest: 1110 records with the done record, all PASS, acceptance-eligible, the console clean afterwards. 87 of 95 rules without a different pixel; the 8 quad-* rules differ by at most 1 per channel, and the digests of all eight pictures are those of a rule that cuts after each direction (#6099). The software renderer's rules were compared, not the Vulkan renderer. The raw stream stays in the private campaign directory.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_exact_rest.prx",
+        "apis": [
+          "sceGeEdramGetAddr",
+          "sceGeListEnQueue",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceKernelDcacheWritebackAll",
+          "sceKernelDelayThread",
+          "sceKernelGetSystemTimeLow",
+          "sceDisplayGetFrameBuf"
+        ],
+        "diagnostic_case_ids": [
+          "ge-exact-rest"
+        ],
+        "case_ids": [
+          "conv-*",
+          "dith-*",
+          "dbl-*",
+          "t565-*",
+          "t5551-*",
+          "t4444-*",
+          "lin-*",
+          "quad-*",
+          "sweep*",
+          "edge*",
+          "fog-*",
+          "fogs-*",
+          "gour*",
+          "persp*",
+          "ge-exact-rest-done"
+        ],
+        "invariant": "#2808: project-written textures and lists; a compared cell is one 256x256 picture of every pair of two 8-bit inputs of a rule, compared on the PSP with the rule src/rt/ge.c used, by channel, with a digest; a cell that differs adds its first differences and a grid of raw values. A difference is a result, not a failure. The interpolation cells are raw pixels.",
+        "issues": [
+          2808
+        ],
+        "risk": "low; game context only: any scanout or a failed query records one SKIP before the GE or VRAM is touched; VRAM is written at 0x100000 to 0x17ffff only; no list is held at a stall, every wait is bounded, and after a list that does not end nothing more is queued",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-XFER-MIRROR-001",
         "status": "implemented",
         "hardware_evidence": "MEASURED",

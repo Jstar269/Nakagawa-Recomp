@@ -4347,6 +4347,78 @@ def validate_hle_pool_bounds_deletes(sequence: SequenceReport) -> None:
             )
 
 
+# ge-exact-* (270 to 274, probe_ge_sample.c, PSP-GE-EXACT-001 to -005): one 20-word record per
+# compared cell, in order; a cell whose picture differs from the rule src/rt/ge.c uses may add its
+# differences (`<cell>-bad`, three words each) and up to three channel grids (`<cell>-r0`..`-r15`, `-g*`,
+# `-b*`, 64 words). A raw cell is one 8-word record and its pixels, 64 a record. So the stream's length
+# depends on the measurement; every cell and the order are fixed.
+GE_EXACT_FORMATS = ("565", "5551", "4444", "8888")
+GE_EXACT_COMPARED: dict[str, tuple[str, ...]] = {
+    "ge-exact-blend": (
+        *(f"{side}-f{n}" for side in "sd" for n in range(16)), "s-fix", "d-fix", *(f"eq-{n}" for n in range(8)),
+        *(f"mix-{mode}-{a}" for mode in ("023", "123", "223", "067", "045") for a in (1, 64, 127, 128, 254))),
+    "ge-exact-texfunc": (
+        *(f"tf-{n}{tcc}{two}" for two in ("", "x2") for tcc in ("", "a") for n in range(8)),
+        *(f"ta-{n}{tcc}" for n in range(5) for tcc in ("", "a")), "ta-0ax2", "ta-2ax2",
+        *(f"{kind}-{n}{two}" for kind in ("dec", "env") for n in range(4) for two in ("", "x2")),
+        "tx-0", "tx-1", "tx-2", "tx-1a", "tx-2a", "vc-0", "vc-1", "vc-2"),
+    "ge-exact-filter": (
+        *(f"lin-w{n}" for n in range(16)), *(f"quad-{fmt}-{n}" for fmt in (3, 2, 1, 0) for n in (0, 1))),
+    "ge-exact-target": (
+        *(f"conv-{fmt}" for fmt in GE_EXACT_FORMATS),
+        *(f"dith-{fmt}-{n}" for n in (1, 2, 3) for fmt in GE_EXACT_FORMATS),
+        *(f"dbl-{fmt}-{n}" for n in (1, 2) for fmt in GE_EXACT_FORMATS[:3]),
+        *(f"t{fmt}-{mode}" for fmt in GE_EXACT_FORMATS[:3] for mode in (
+            "023-0", "023-1", "023-64", "023-127", "023-128", "023-254", "123-128", "223-128", "323-128",
+            "423-128", "523-128", "045-128", "089-128", "001-128", "01010-128"))),
+    "ge-exact-raster": tuple(f"fog-{n}" for n in range(4)),
+}
+GE_EXACT_RAW: dict[str, tuple[tuple[str, int], ...]] = {
+    "ge-exact-filter": tuple(
+        (f"{kind}{wrap}-{n}", 16) for kind in ("sweep", "edge") for wrap in ("", "-rep") for n in range(6)),
+    "ge-exact-raster": (*((f"fogs-{n}", 4) for n in range(4)), ("gour-span", 56), ("gour-tri0", 64),
+                        ("gour-tri1", 64), ("gourw", 4), ("persp0", 64), ("persp1", 64)),
+}
+
+
+# The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.
+GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
+    **{case: (case,) for case in GE_EXACT_COMPARED},
+    "ge-exact-rest": ("ge-exact-target", "ge-exact-filter", "ge-exact-raster"),
+}
+
+
+def parse_ge_exact_output(text: str, *, require_complete: bool = True) -> SequenceReport:
+    """Parse one ge-exact-* stream: every cell in order, with the difference records it carries."""
+
+    results = parse_output(text).results
+    tests = {f"PSP-GE-EXACT-00{n}": case for n, case in enumerate(GE_EXACT_PARTS, 1)}
+    campaign_case = tests.get(results[0].test_id if results else "")
+    if campaign_case is None:
+        raise ProtocolError("not a ge-exact stream")
+    present = {record.case_id: len([key for key, _value in record.values if key != "result"]) for record in results}
+    counts: dict[str, int] = {}
+    for part in GE_EXACT_PARTS[campaign_case]:
+        for cell in GE_EXACT_COMPARED[part]:
+            counts[cell] = 20
+            bad = present.get(f"{cell}-bad")
+            if bad is not None:
+                if bad == 0 or bad % 3 or bad > 72:
+                    raise ProtocolError(f"{cell}-bad carries {bad} words, not up to 24 differences of three")
+                counts[f"{cell}-bad"] = bad
+            for channel in "rgb":
+                if f"{cell}-{channel}0" in present:
+                    counts.update({f"{cell}-{channel}{n}": 64 for n in range(16)})
+        for cell, records in GE_EXACT_RAW.get(part, ()):
+            counts[cell] = 8
+            counts.update({f"{cell}-{n}": 64 for n in range(records)})
+    spec = StreamSpec(results[0].test_id, tuple(counts), f"{campaign_case}-done")
+    counts[spec.terminal_case] = 1
+    sequence = parse_sequence(text, spec, require_complete=require_complete)
+    _validate_scalar_shape(sequence, counts)
+    return sequence
+
+
 def parse_campaign_probe_output(
     text: str, campaign_case: str, *, require_complete: bool = True
 ) -> SequenceReport:
