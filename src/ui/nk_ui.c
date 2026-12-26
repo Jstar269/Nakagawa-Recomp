@@ -170,6 +170,13 @@ struct NkUi {
        activates a control only when its press and its release both land on it. */
     bool pointer_down;
     NkUiId pointer_press_id;
+    double pointer_press_after_s;   /* that press's NkUiEvent.after_s */
+    /* NK_UI_BUTTON_FINAL: whether this frame drew one, the one registered last in it, and
+       since when they are on the screen: the second frame in a row that has one, as the first
+       is shown only when it ends. INFINITY before that. */
+    bool final_drawn;
+    NkUiId final_id;
+    double final_since_s;
     /* Where the pointer is, in logical px, and whether it is over the window.
        Hover shows only while the pointer was the last input: a key or a pad
        button hides it until the pointer moves again. hover_id is the control
@@ -324,6 +331,19 @@ static void nk_ui_fail(NkUi *ui, unsigned bit, const char *kind, const char *tex
     nk_ui_clay_report_own(ui->clay, bit, kind, text, true);
 }
 
+/* Whether a press of `id`, begun no earlier than after_s, is too early for a button whose
+   action can't be undone. `id` is the control registered last, as whoever draws a control
+   registers it first. */
+static bool nk_ui_final_early(const NkUi *ui, NkUiId id, double after_s) {
+    return id != 0u && id == ui->final_id && !(after_s >= ui->final_since_s + NK_UI_FINAL_WAIT_S);
+}
+
+/* Another page: its final buttons are not on the screen yet. */
+static void nk_ui_final_restart(NkUi *ui) {
+    ui->final_drawn = false;
+    ui->final_since_s = INFINITY;
+}
+
 static void nk_ui_consume_event(NkUi *ui, size_t index) {
     if (ui == NULL || index >= ui->event_count) {
         return;
@@ -429,6 +449,7 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
             }
             if (press) {
                 ui->pointer_press_id = focused;
+                ui->pointer_press_after_s = event->after_s;
                 ui->press_x = event->x;
                 ui->press_y = event->y;
                 if (focused != 0u && nk_ui_focus_press(ui->focus_graph, focused)) {
@@ -445,6 +466,7 @@ static void nk_ui_update_focus_from_events(NkUi *ui) {
                 event->down = true;
                 event->repeat = false;
                 event->target = focused;   /* a click is on the control it lands on */
+                event->after_s = ui->pointer_press_after_s;
                 ++i;
             } else {
                 /* Hover and drags stay separate from focus and activation. */
@@ -606,6 +628,7 @@ NkUi *nk_ui_create(const NkUiConfig *config) {
         ui->text = fixed;
     }
     ui->display_text = config != NULL ? config->display_text : NULL;
+    ui->final_since_s = INFINITY;
     ui->viewport.pixel_w = 1;
     ui->viewport.pixel_h = 1;
     ui->viewport.display_scale = 1.0f;
@@ -685,6 +708,7 @@ void nk_ui_cancel_press(NkUi *ui) {
 void nk_ui_open_page(NkUi *ui) {
     size_t i;
     if (ui == NULL) return;
+    nk_ui_final_restart(ui);
     /* Pages share container ids (every card page is one card), so the old page's scroll would
        carry over. A page that keeps a scroll of its own asks for it when it is drawn. */
     for (i = 0u; i < ui->laid_count; ++i) {
@@ -745,6 +769,9 @@ void nk_ui_push_event(NkUi *ui, const NkUiEvent *event) {
     }
     ui->events[ui->event_count] = *event;
     ui->events[ui->event_count].target = 0u;   /* nk_ui's to set */
+    /* It came after the last frame began, and can have waited since: a frame that took long
+       does not make a press late. */
+    ui->events[ui->event_count].after_s = ui->now_s;
     ++ui->event_count;
 }
 
@@ -874,6 +901,10 @@ void nk_ui_begin(NkUi *ui, double now_s) {
     ui->frame_delta_s = ui->frame_clock_started && now_s > ui->now_s ? now_s - ui->now_s : 0.0;
     ui->frame_clock_started = true;
     ui->now_s = now_s;
+    if (!ui->final_drawn) ui->final_since_s = INFINITY;
+    else if (!isfinite(ui->final_since_s)) ui->final_since_s = now_s;
+    ui->final_drawn = false;
+    ui->final_id = 0u;
     /* Once a frame, as Clay's lifecycle asks: the layout under a still pointer
        may have moved. A frame whose events told Clay already keeps that state,
        so Clay sees a press or release as this frame's. Then Clay's scrolling,
@@ -1208,8 +1239,9 @@ bool nk_ui_take_activation(NkUi *ui, NkUiId id) {
         const NkUiEvent *event = &ui->events[i];
         if (event->type == NK_UI_EV_ACTIVATE && event->down && !event->repeat &&
             (event->target != 0u ? event->target : ui->focused) == id) {
+            const bool early = nk_ui_final_early(ui, id, event->after_s);
             nk_ui_consume_event(ui, i);
-            return true;
+            return !early;
         }
     }
     return false;
@@ -2709,6 +2741,7 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
     }
     ui->transitioning = nk_ui_clay_transitioning(ui->clay) || ui->art_fading ||
                         ui->toggle_sliding;
+    if (!ui->frame_ok) nk_ui_final_restart(ui);   /* the player never sees this frame */
     /* A picture not drawn this frame starts afresh when it comes back. */
     {
         size_t kept = 0u;
@@ -2854,6 +2887,8 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
     if (ui == NULL || id == 0u || ui->focus_graph == NULL) {
         return;
     }
+    ui->final_id = (flags & NK_UI_BUTTON_FINAL) != 0u ? id : 0u;
+    if (ui->final_id != 0u) ui->final_drawn = true;
     if (!nk_ui_clay_element_rect(ui->clay, id, &rect)) {
         ui->layout_pending = true;
     }
@@ -2977,7 +3012,8 @@ bool nk_ui_hovered(const NkUi *ui, NkUiId id) {
 }
 
 bool nk_ui_pressed(const NkUi *ui, NkUiId id) {
-    return nk_ui_hovered(ui, id) && ui->pointer_down && ui->pointer_press_id == id;
+    return nk_ui_hovered(ui, id) && ui->pointer_down && ui->pointer_press_id == id &&
+           !nk_ui_final_early(ui, id, ui->pointer_press_after_s);
 }
 
 void nk_ui_access_add(NkUi *ui, NkUiId id, const char *words) {

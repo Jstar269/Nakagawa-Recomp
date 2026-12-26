@@ -59,7 +59,8 @@ static const char *settings_online_play_name(const PlayerUiSettingsModel *model)
    from the button lands (0: the nearest that way): a button at the edge overlaps no column of
    the rows above, so by position alone Up and Down pass it by (#4764). */
 static bool settings_storage_row(NkUi *ui, NkUiId row_id, NkUiId id, const char *format,
-                                 const char *size, const char *button, NkUiId up, NkUiId down) {
+                                 const char *size, const char *button, uint32_t flags, NkUiId up,
+                                 NkUiId down) {
     NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
     bool activated = false;
     row.align_y = NK_UI_ALIGN_CENTER;
@@ -69,7 +70,7 @@ static bool settings_storage_row(NkUi *ui, NkUiId row_id, NkUiId id, const char 
         nk_ui_text_role(ui, row_id + 1u, nk_ui_frame_text(ui, line),
                         NK_UI_TYPE_BODY_S, nk_ui_theme(ui)->muted);
         nk_ui_spacer(ui, row_id + 2u, sizing_grow(), sizing_fixed(1.0f));
-        activated = nk_ui_button_between(ui, id, button, NK_UI_BUTTON_SMALL, up, down);
+        activated = nk_ui_button_between(ui, id, button, NK_UI_BUTTON_SMALL | flags, up, down);
         access_row(ui, id, line, NULL, button);
         nk_ui_end_container(ui);
     }
@@ -4617,20 +4618,20 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             if (settings_storage_row(ui, SET_ID_TEXT + 0xC8u, PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
                                      NK_UI_STR(SETTINGS_SHARED_CACHE_SIZE_FORMAT),
                                      model->shared_cache_size, NK_UI_STR(SETTINGS_CLEAR_SHARED_LIBRARY_CACHE),
-                                     PLAYER_UI_ID_SETTINGS_BUILD_SPEED,
+                                     NK_UI_BUTTON_FINAL, PLAYER_UI_ID_SETTINGS_BUILD_SPEED,
                                      PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES);
             }
             if (settings_storage_row(ui, SET_ID_TEXT + 0xCDu, PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
                                      NK_UI_STR(SETTINGS_TOOLS_SIZE_FORMAT),
-                                     model->tools_size, NK_UI_STR(SETTINGS_REMOVE_BUILD_TOOLS),
+                                     model->tools_size, NK_UI_STR(SETTINGS_REMOVE_BUILD_TOOLS), 0u,
                                      PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
                                      PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS);
             }
             if (settings_storage_row(ui, SET_ID_TEXT + 0xD0u, PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART,
                                      NK_UI_STR(SETTINGS_COVER_ART_CACHE_SIZE_FORMAT),
-                                     model->cover_art_cache_size, NK_UI_STR(SETTINGS_REFRESH_COVER_ART),
+                                     model->cover_art_cache_size, NK_UI_STR(SETTINGS_REFRESH_COVER_ART), 0u,
                                      PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS,
                                      PLAYER_UI_ID_SETTINGS_BACK)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_REFRESH_COVER_ART);
@@ -4797,7 +4798,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 *result = settings_op(PLAYER_UI_SETTINGS_KEEP_FONTS);
             }
             if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE,
-                             NK_UI_STR(SETTINGS_REMOVE_FONTS), NK_UI_BUTTON_DANGER)) {
+                             NK_UI_STR(SETTINGS_REMOVE_FONTS),
+                             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_CONFIRM_REMOVE_FONTS);
             }
             nk_ui_end_container(ui);
@@ -4897,7 +4899,8 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 *result = settings_op(PLAYER_UI_SETTINGS_BACK);
             }
             if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_CONFIRM_DELETE,
-                             NK_UI_STR(SETTINGS_FACTORY_DELETE), NK_UI_BUTTON_DANGER)) {
+                             NK_UI_STR(SETTINGS_FACTORY_DELETE),
+                             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_FACTORY_DELETE);
             }
             nk_ui_end_container(ui);
@@ -4923,7 +4926,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                     *result = settings_op(PLAYER_UI_SETTINGS_KEEP_TOOLS);
                 }
                 if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE, NK_UI_STR(SETTINGS_REMOVE_TOOLS),
-                                 NK_UI_BUTTON_DANGER)) {
+                                 NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_REMOVE_TOOLS);
                 }
                 nk_ui_end_container(ui);

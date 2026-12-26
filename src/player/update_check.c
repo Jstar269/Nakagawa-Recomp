@@ -870,10 +870,8 @@ static void unopened_error(const PackageHttpResponse *response, NkUpdateError *e
     }
 }
 
-/* The transport to use, with its context. For the native one that is native: the update's own
-   user agent, and the cancel of the PackageHttpOptions the caller gave, if any. */
-static PackageHttpOpen resolve_transport(PackageHttpOpen transport, void **context,
-                                         PackageHttpOptions *native) {
+PackageHttpOpen nk_update_transport(PackageHttpOpen transport, void **context,
+                                    PackageHttpOptions *native) {
     const PackageHttpOptions *given = (const PackageHttpOptions *)*context;
     if (transport) return transport;
     native->user_agent = NK_UPDATE_USER_AGENT;
@@ -995,7 +993,7 @@ bool nk_update_check(const NkUpdateTarget *target, PackageHttpOpen transport,
                   NK_UI_STR(UPDATE_VERSION_UNKNOWN_BODY));
         return false;
     }
-    transport = resolve_transport(transport, &transport_context, &native);
+    transport = nk_update_transport(transport, &transport_context, &native);
     if (!transport) return unsupported(error);
     if (!fetch_text(transport, transport_context, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS,
                     NK_UPDATE_MAX_RELEASES_BYTES, &json, &length, &status, error)) {
@@ -1095,7 +1093,7 @@ static bool download_release(PackageHttpOpen transport, void *transport_context,
         return nk_update_expected_sha256(release, keys, NULL, 0, NULL, 0, NULL, 0, item.sha256,
                                          error);
     }
-    transport = resolve_transport(transport, &transport_context, &native);
+    transport = nk_update_transport(transport, &transport_context, &native);
     if (!transport) return unsupported(error);
     if (!fetch_text(transport, transport_context, release->checksum_url,
                     NK_UPDATE_DOWNLOAD_HOSTS, NK_UPDATE_MAX_CHECKSUM_BYTES, &checksum,

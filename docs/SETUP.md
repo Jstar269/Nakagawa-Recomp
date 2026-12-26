@@ -559,18 +559,19 @@ names the folders on your system and offers two ways:
   it, close Nakagawa, move any new folders aside and rename the backups to their old names. Logs stay where they are;
   disc images inside those folders move with them.
 - **Reset and delete everything** asks a second time. That card says what is lost, your saves and save backups included,
-  and how much space it frees. You can't undo it. Logs and the disc images inside those folders stay, unless you choose
-  **Also delete logs and disc images**, which is off each time. The disc images are everything in `data/discs` and
-  `data/imports`, each `.iso`, `.cso`, `.zso`, `.chd` and `.pbp` file, whether you added it or not, and any other file
-  in your library. An image under another name that is not in your library is deleted. If Nakagawa can't tell which
+  and how much space it frees. You can't undo it. The `-backup-<time>` folders of earlier resets stay. Logs and the
+  disc images inside those folders stay, unless you choose **Also delete logs and disc images**, which is off each
+  time. The disc images are everything in `data/discs` and `data/imports`, each `.iso`, `.cso`, `.zso`, `.chd` and
+  `.pbp` file, whether you added it or not, and any other file in your library. An image under another name that is not in your library is deleted. If Nakagawa can't tell which
   images there are, because your library didn't load or it can't read a part of the folders, it deletes nothing. The
   same goes for something that stays and has too long a path: the reset adds 25 characters or more to it for a moment,
   and Windows takes about 260.
 
 A disc image anywhere else is never touched, in either case. If a folder can't be moved, because a program has a file in
 it open, the reset stops and nothing is deleted. If a moved folder can't be deleted completely, Nakagawa names it: look
-in it for anything you want to keep, then delete it yourself. A folder that is a link to another place can be reset only
-with a backup.
+in it for anything you want to keep, then delete it yourself. If the PC stops in the middle of it, what is left keeps
+a name ending in `-deleting-<time>`, and Nakagawa's log names it at the next start. A folder that is a link to another
+place can be reset only with a backup.
 
 Factory reset supports separate config and data folders. A legacy Linux profile can also be reset when config and
 data name the same existing Nakagawa folder directly. In portable mode, with `--user-data-root`, or on Android,

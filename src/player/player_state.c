@@ -207,6 +207,8 @@ void player_app_note_library_load(PlayerApp *app, NkResult load_result) {
 
 static bool player_saves_recover(char *error, size_t error_size);
 
+static void player_factory_reset_note_left(PlayerApp *app);
+
 void player_app_init(PlayerApp *app) {
     if (!app) return;
     memset(app, 0, sizeof(*app));
@@ -239,6 +241,7 @@ void player_app_init(PlayerApp *app) {
     }
 
     (void)player_saves_recover(NULL, 0u);
+    player_factory_reset_note_left(app);
     /* Told once at start: a game whose old folder an older Nakagawa saved to after the move. */
     player_app_check_older_saves(app, true);
 
@@ -13702,6 +13705,50 @@ static bool player_factory_reset_idle(PlayerApp *app, bool deletes) {
         return false;
     }
     return true;
+}
+
+typedef struct {
+    PlayerApp *app;
+    const char *parent;
+    const char *prefix; /* "<folder's name>-deleting-" */
+} PlayerResetLeft;
+
+static bool player_factory_reset_left_entry(const char *name, bool is_dir, void *ctx) {
+    const PlayerResetLeft *left = (const PlayerResetLeft *)ctx;
+    const size_t length = strlen(left->prefix);
+    if (!is_dir || strncmp(name, left->prefix, length) != 0 ||
+        strspn(name + length, "0123456789") != 8u || name[length + 8u] != '-') return true;
+    fprintf(stderr, "[PLAYER] Factory reset: an earlier reset left what it didn't delete in %s%c%s\n",
+            left->parent, nk_platform_path_separator(), name);
+    player_dev_log_add(left->app, "settings",
+                       "factory reset: an earlier reset left what it didn't delete in %s%c%s",
+                       left->parent, nk_platform_path_separator(), name);
+    return true;
+}
+
+/* A reset that deletes can stop half-way, in a power cut for one, and then its folders stay under
+   the names it gave them, with the saves in them. The next start looks like a first run, so the
+   log names each one. */
+static void player_factory_reset_note_left(PlayerApp *app) {
+    static const NkPathType types[] = {
+        NK_PATH_CONFIG, NK_PATH_DATA, NK_PATH_CACHE, NK_PATH_SAVES
+    };
+    char seen[sizeof(types) / sizeof(types[0])][NK_MAX_PATH];
+    if (!player_factory_reset_known_layout()) return;
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
+        char parent[NK_MAX_PATH];
+        char prefix[NK_MAX_PATH + 16];
+        PlayerResetLeft left = {app, parent, prefix};
+        bool again = false;
+        if (!nk_platform_resolve_path(types[i], seen[i], sizeof(seen[i]))) seen[i][0] = '\0';
+        for (size_t j = 0; j < i && !again; ++j) again = strcmp(seen[i], seen[j]) == 0;
+        size_t n = player_reset_trimmed_length(seen[i]);
+        seen[i][n] = '\0';
+        if (again || n == 0u || !player_path_parent_folder(seen[i], parent, sizeof(parent))) continue;
+        while (n > 0u && !player_report_is_sep(seen[i][n - 1u])) --n;
+        (void)snprintf(prefix, sizeof(prefix), "%s-deleting-", seen[i] + n);
+        (void)nk_platform_list_dir(parent, player_factory_reset_left_entry, &left);
+    }
 }
 
 bool player_app_factory_reset(PlayerApp *app, const char *stamp) {

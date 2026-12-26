@@ -1284,6 +1284,147 @@ static int test_click_needs_press_and_release_on_one_control(void) {
     return 1;
 }
 
+/* One frame of a question at now_s, or of the page before it: a plain button at the same place.
+   Returns the button activated. */
+static NkUiId draw_question(NkUi *ui, bool question, double now_s) {
+    NkUiViewport viewport = {1280, 800, 1.0f, 100, 100, 0.0f, 0.0f};
+    NkUiId id = question ? 20u : 10u;
+    bool pressed;
+    nk_ui_set_viewport(ui, &viewport);
+    nk_ui_begin(ui, now_s);
+    pressed = nk_ui_button(ui, id, "Delete", question ? NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL
+                                                      : NK_UI_BUTTON_DANGER);
+    (void)nk_ui_end(ui);
+    return pressed ? id : 0u;
+}
+
+static void push_press(NkUi *ui, bool pointer, bool down) {
+    NkUiEvent event;
+    if (pointer) {
+        push_pointer(ui, 10.0f, 10.0f, down);
+        return;
+    }
+    if (!down) return;
+    memset(&event, 0, sizeof(event));
+    event.type = NK_UI_EV_ACTIVATE;
+    event.down = true;
+    nk_ui_push_event(ui, &event);
+}
+
+/* The page's button opens the question on the first click, at 1.0; the question is on the screen
+   from the end of the frame at 1.1, so its second counts from 1.2. Whether a press sent after the frame at `down_s` and let go after the one
+   at `up_s` deletes. */
+static bool final_press_counts(bool pointer, double down_s, double up_s) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    bool open = false;
+    bool deleted = false;
+    int frame;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    if (ui == NULL) return false;
+    for (frame = 7; frame < 40; ++frame) {
+        const double now_s = frame / 10.0;
+        NkUiId pressed;
+        if (frame == 9) {
+            nk_ui_focus(ui, 10u);
+            push_press(ui, true, true);
+        }
+        if (frame == 10) push_press(ui, true, false);
+        pressed = draw_question(ui, open, now_s);
+        if (pressed == 10u) {
+            open = true;
+            nk_ui_open_page(ui);
+            nk_ui_focus(ui, 20u);
+        }
+        if (pressed == 20u) deleted = true;
+        if (fabs(now_s - down_s) < 0.01) push_press(ui, pointer, true);
+        if (fabs(now_s - up_s) < 0.01) push_press(ui, pointer, false);
+    }
+    nk_ui_destroy(ui);
+    return open && deleted;
+}
+
+/* A button whose action can't be undone counts no press that began less than a second after it
+   came onto the screen: the second click of a double click on the button that opened the
+   question lands on it. */
+static int test_final_button_waits(void) {
+    NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiConfig config;
+    NkUi *ui;
+    int pointer;
+    for (pointer = 0; pointer <= 1; ++pointer) {
+        CHECK(!final_press_counts(pointer != 0, 1.1, 1.2), "the second click deletes nothing");
+        CHECK(!final_press_counts(pointer != 0, 1.5, 1.6), "nor a slow one");
+        CHECK(!final_press_counts(pointer != 0, 2.1, 2.5), "nor one just before the second is over");
+        CHECK(final_press_counts(pointer != 0, 2.3, 2.4), "a press after the second counts");
+        CHECK(final_press_counts(pointer != 0, 3.4, 3.5), "and so does any later one");
+    }
+    CHECK(!final_press_counts(true, 1.5, 3.0),
+          "a press that began too early does not count when it is let go late");
+
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_LAUNCHER;
+    config.text = &fixed;
+    ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "create the question's context");
+    /* The question's first frame takes five seconds to draw, and the second click comes meanwhile. */
+    (void)draw_question(ui, true, 10.0);
+    nk_ui_focus(ui, 20u);
+    push_press(ui, true, true);
+    push_press(ui, true, false);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 15.0) == 0u && draw_question(ui, true, 15.1) == 0u &&
+              draw_question(ui, true, 15.2) == 0u,
+          "a click made while a slow frame was drawn is not a late one");
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 15.9) == 0u, "the second counts from when the player can see it");
+    /* A screen reader's press is one like any other. */
+    CHECK(nk_ui_access_focus(ui, 20u, true), "a screen reader reaches the button");
+    CHECK(draw_question(ui, true, 15.95) == 0u, "its press waits too");
+    (void)draw_question(ui, true, 16.1);
+    CHECK(nk_ui_access_focus(ui, 20u, true) && draw_question(ui, true, 16.2) == 20u,
+          "and counts after the second");
+    /* Another question in its place, with the same button. */
+    nk_ui_open_page(ui);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 16.3) == 0u, "another page's button starts afresh");
+    (void)draw_question(ui, true, 16.4);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 16.5) == 0u, "for its own second");
+    (void)draw_question(ui, true, 17.5);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 17.6) == 20u, "and works then");
+    /* A question that closed and opened again on one page. */
+    (void)draw_question(ui, false, 17.7);
+    (void)draw_question(ui, true, 17.8);
+    (void)draw_question(ui, true, 17.9);
+    nk_ui_focus(ui, 20u);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 18.0) == 0u, "a question asked again waits again");
+    /* An early press is spent: it does not count later, and no other button gets it. */
+    for (pointer = 0; pointer < 20; ++pointer) {
+        CHECK(draw_question(ui, true, 18.1 + pointer / 10.0) == 0u, "an early press is spent");
+    }
+    /* The held look says that a press counts, so an early one does not have it. */
+    nk_ui_open_page(ui);
+    (void)draw_question(ui, true, 21.0);
+    (void)draw_question(ui, true, 21.1);
+    push_press(ui, true, true);
+    (void)draw_question(ui, true, 21.2);
+    CHECK(!nk_ui_pressed(ui, 20u), "an early press does not look like one that counts");
+    push_press(ui, true, false);
+    (void)draw_question(ui, true, 22.2);
+    push_press(ui, true, true);
+    (void)draw_question(ui, true, 22.3);
+    CHECK(nk_ui_pressed(ui, 20u), "a later one does");
+    nk_ui_destroy(ui);
+    return 1;
+}
+
 /* A row: a control that owns left and right (a segmented control), then a plain
    button to its right. */
 static void horizontal_row_frame(NkUi *ui, NkUiNavDir *taken, bool *took) {
@@ -4346,7 +4487,7 @@ int main(int argc, char **argv) {
         !test_rounding_edges() || !test_progress_sweep() || !test_focused_button_activation() ||
         !test_input_waits_for_a_new_screen_layout() ||
         !test_click_needs_press_and_release_on_one_control() ||
-        !test_control_owns_horizontal() || !test_wave_caps() ||
+        !test_final_button_waits() || !test_control_owns_horizontal() || !test_wave_caps() ||
         !test_image_decode() || !test_image_decode_bounds() ||
         !test_image_resample_wide_average() || !test_image_command() ||
         !test_draw_list_digest() || !test_app_icon() ||

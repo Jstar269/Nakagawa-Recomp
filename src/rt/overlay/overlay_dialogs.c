@@ -79,7 +79,7 @@ NkOverlayAction nk_overlay_page_quit(NkUi *ui, NkOverlayState *state, const NkOv
                 result = nk_overlay_action(NK_OVERLAY_ACT_RESUME, 0);
             }
             if (nk_ui_button(ui, NK_OVERLAY_ID_QUIT_CONFIRM, NK_UI_STR(OVERLAY_QUIT_CONFIRM),
-                             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_NOT_DEFAULT)) {
+                             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_NOT_DEFAULT | NK_UI_BUTTON_FINAL)) {
                 result = nk_overlay_action(NK_OVERLAY_ACT_QUIT, 0);
             }
             nk_ui_end_container(ui);

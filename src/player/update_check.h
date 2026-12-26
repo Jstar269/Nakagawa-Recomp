@@ -225,6 +225,11 @@ bool nk_update_expected_sha256(const NkUpdateRelease *release, const NkUpdateSig
                                const char *signature_pq_text, size_t signature_pq_length,
                                char out_sha256[65], NkUpdateError *error);
 
+/* The transport to use, with its context. For the native one that is native: the update's own
+   user agent, and the cancel of the PackageHttpOptions the caller gave, if any. */
+PackageHttpOpen nk_update_transport(PackageHttpOpen transport, void **context,
+                                    PackageHttpOptions *native);
+
 /* Asks GitHub for the latest full release (NK_UPDATE_RELEASES_URL) and compares it, for
    target (NULL: nk_update_host_target()), with current_version. A NULL transport is the
    native one: where there is none the check is UPDATE_PLATFORM_UNSUPPORTED, and where the

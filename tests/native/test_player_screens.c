@@ -3449,6 +3449,9 @@ static PlayerUiAction activate_title_button(NkUiId id,
     return result;
 }
 
+/* Press in the page's first frame, not once it has shown for a while. */
+static bool g_press_early;
+
 static PlayerUiAction activate_flow_button(NkUiId id, FlowCase which) {
     NkUiConfig config;
     NkUiEvent activate;
@@ -3464,8 +3467,15 @@ static PlayerUiAction activate_flow_button(NkUiId id, FlowCase which) {
     memset(&activate, 0, sizeof(activate));
     activate.type = NK_UI_EV_ACTIVATE;
     activate.down = true;
+    /* A button whose action can't be undone counts a press a second after it shows. */
+    for (int frame = 0; frame < 3 && !g_press_early; ++frame) {
+        nk_ui_begin(ui, 1.5 * frame);
+        (void)draw_flow_case(ui, which);
+        (void)end_frame(ui);
+    }
+    nk_ui_focus(ui, id);
     nk_ui_push_event(ui, &activate);
-    nk_ui_begin(ui, 0.0);
+    nk_ui_begin(ui, 4.5);
     result = draw_flow_case(ui, which);
     (void)end_frame(ui);
     nk_ui_destroy(ui);
@@ -5611,6 +5621,7 @@ static bool enhanced_experimental_tag_whole(FlowCase which, int width, int heigh
 }
 
 static void test_settings_pages(void) {
+    size_t final_answers = 0u;
     static char dump[CASE_DUMP_CAP];
     /* The first sentence of the game page's lead; the rest is read on its own line. */
     char enhanced_title_lead[96];
@@ -5843,11 +5854,30 @@ static void test_settings_pages(void) {
         CHECK(settings_op_is(activate_flow_button(cases[i].id, cases[i].which), cases[i].op),
               cases[i].what);
     }
+    /* What can't be undone takes no press as its page opens (NK_UI_BUTTON_FINAL). */
+    g_press_early = true;
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        static const NkUiId waits[] = {PLAYER_UI_ID_SETTINGS_CONFIRM_DELETE,
+                                       PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE,
+                                       PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES};
+        const PlayerUiAction early = activate_flow_button(cases[i].id, cases[i].which);
+        if (cases[i].id == waits[0] || cases[i].id == waits[1] || cases[i].id == waits[2]) {
+            CHECK(early.kind == PLAYER_UI_ACTION_NONE, "a final answer takes no press as its page opens");
+            ++final_answers;
+        } else {
+            CHECK(settings_op_is(early, cases[i].op), "every other button answers at once");
+        }
+    }
+    CHECK(activate_flow_button(PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE, FLOW_SETTINGS_REMOVE_FONTS).kind == PLAYER_UI_ACTION_NONE,
+          "nor does Remove fonts");
+    CHECK(final_answers == 3u, "the reset, the build tools and the cache were tried");
+    g_press_early = false;
     /* The second question says what is lost, that it is final and what it frees; the box says
        what stays while it is off (#4318). */
     CHECK(flow_case_fits(FLOW_SETTINGS_FACTORY_DELETE, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "saves and save backups") != NULL &&
               strstr(dump, "You can't undo it.") != NULL && strstr(dump, "23.4 GB") != NULL &&
+              strstr(dump, "Backups") != NULL && strstr(dump, "resets stay.") != NULL &&
               strstr(dump, "Logs stay, and so do the disc images in these folders") != NULL,
           "Factory reset's second question names what is lost, the size and what stays");
     CHECK(flow_case_fits(FLOW_SETTINGS_FACTORY_DELETE_EXTRA, 960, 540, dump, sizeof(dump)) &&
@@ -18375,8 +18405,15 @@ static PlayerUiAction activate_remove_button(NkUiId id, const PlayerUiRemoveMode
     memset(&activate, 0, sizeof(activate));
     activate.type = NK_UI_EV_ACTIVATE;
     activate.down = true;
+    /* A button whose action can't be undone counts a press a second after it shows. */
+    for (int frame = 0; frame < 3 && !g_press_early; ++frame) {
+        nk_ui_begin(ui, 1.5 * frame);
+        (void)player_ui_screen_remove(ui, model);
+        (void)end_frame(ui);
+    }
+    nk_ui_focus(ui, id);
     nk_ui_push_event(ui, &activate);
-    nk_ui_begin(ui, 0.0);
+    nk_ui_begin(ui, 4.5);
     result = player_ui_screen_remove(ui, model);
     (void)end_frame(ui);
     nk_ui_destroy(ui);
@@ -18562,6 +18599,12 @@ static void test_remove_from_library(void) {
               !dump_says(dump, "backs up saves before deleting them") &&
               !dump_says(dump, "will be deleted too"),
           "the saves box starts unticked and the saves stay");
+    g_press_early = true;
+    CHECK(activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove).kind == PLAYER_UI_ACTION_NONE,
+          "a press as the question opens removes nothing");
+    CHECK(activate_remove_button(PLAYER_UI_ID_REMOVE_CANCEL, &remove).kind == PLAYER_UI_ACTION_BACK,
+          "Cancel answers at once");
+    g_press_early = false;
     action = activate_remove_button(PLAYER_UI_ID_REMOVE_CONFIRM, &remove);
     CHECK(action.kind == PLAYER_UI_ACTION_REMOVE_CONFIRM && action.title_index == 3u &&
               action.primary == PLAYER_UI_PRIMARY_NONE,
@@ -20234,8 +20277,15 @@ static PlayerUiAction activate_stop_button(NkUiId id, const PlayerUiStopModel *m
     memset(&activate, 0, sizeof(activate));
     activate.type = NK_UI_EV_ACTIVATE;
     activate.down = true;
+    /* A button whose action can't be undone counts a press a second after it shows. */
+    for (int frame = 0; frame < 3 && !g_press_early; ++frame) {
+        nk_ui_begin(ui, 1.5 * frame);
+        (void)player_ui_screen_stop(ui, model);
+        (void)end_frame(ui);
+    }
+    nk_ui_focus(ui, id);
     nk_ui_push_event(ui, &activate);
-    nk_ui_begin(ui, 0.0);
+    nk_ui_begin(ui, 4.5);
     result = player_ui_screen_stop(ui, model);
     (void)end_frame(ui);
     nk_ui_destroy(ui);
@@ -20315,6 +20365,12 @@ static void test_stop_game_asks_first(void) {
     CHECK(action.kind == PLAYER_UI_ACTION_PRIMARY &&
               action.primary == PLAYER_UI_PRIMARY_STOP_GAME && action.title_index == 2u,
           "Stop game stops the game");
+    g_press_early = true;
+    CHECK(activate_stop_button(PLAYER_UI_ID_STOP_CONFIRM, &stop).kind == PLAYER_UI_ACTION_NONE,
+          "a press as the question opens does not stop the game");
+    CHECK(activate_stop_button(PLAYER_UI_ID_STOP_KEEP, &stop).kind == PLAYER_UI_ACTION_BACK,
+          "Keep playing answers at once");
+    g_press_early = false;
     action = activate_stop_button(PLAYER_UI_ID_STOP_KEEP, &stop);
     CHECK(action.kind == PLAYER_UI_ACTION_BACK, "Keep playing leaves the dialog");
     router = nk_ui_router_create();

@@ -234,6 +234,14 @@ user left it by is scrolled into view (`nk_ui_focus_return`). What goes on below
 page's card included. A card page whose buttons would lie under the edge keeps them in a foot that does not scroll
 (`scr_flow_begin_footed`, `scr_flow_foot`), and Down takes each row of the card, cut off or not, before the foot. The
 running build's card is the one page that opens elsewhere: it follows its newest line of output.
+
+A button whose action can't be undone carries `NK_UI_BUTTON_FINAL` (#4318): it counts only a press that began once it
+had been on the screen for a second (`NK_UI_FINAL_WAIT_S`), from the pointer, a finger, the keyboard and a controller
+alike. A question's answer can lie where the button that opened it was, so the second click of a double click would
+give it. An earlier press does nothing, and one held from before does not count when it is let go. The button looks as
+it always does, and Cancel or Back answers at once. DELETE EVERYTHING, REMOVE (from the library), REMOVE FONTS, REMOVE
+TOOLS, CLEAR SHARED LIBRARY CACHE, the launcher's STOP GAME and the pause menu's quit question have it. What keeps a
+backup, such as REPLACE and RESTORE on the Saves card, does not.
 Page Up and Page Down (the pad's triggers) scroll a card page's card where the page has no other use for them.
 
 The pad's right stick scrolls without moving focus, up to 1200 px a second in proportion to the push

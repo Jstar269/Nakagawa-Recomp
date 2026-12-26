@@ -14805,6 +14805,49 @@ static void test_factory_reset_deletes(void) {
     printf("PASS: a reset without a backup deletes the folders, and logs and disc images only when asked\n");
 }
 
+static unsigned delete_log_lines(const PlayerApp *app, const char *path) {
+    unsigned lines = 0u;
+    for (size_t i = 0; i < player_dev_log_count(app); ++i)
+        if (strstr(player_dev_log_line(app, i), path)) ++lines;
+    return lines;
+}
+
+/* The power went while a reset deleted: the next start says in the log where the rest is, and
+   nothing about folders that only look like one of a reset's. */
+static void test_factory_reset_left_is_logged(DeleteFixture *f) {
+    char folders[PLAYER_FACTORY_RESET_FOLDERS][NK_MAX_PATH];
+    char left[3][NK_MAX_PATH + 64];
+    static const char *const other[] = {"-deleting-mine", "-backup-20261223-010213",
+                                        "x-deleting-20261223-010213"};
+    PlayerApp *next = (PlayerApp *)calloc(1, sizeof(*next));
+    assert(next != NULL);
+    memset(f, 0, sizeof(*f));
+    delete_fixture_begin(f);
+    size_t count = player_app_factory_reset_folders(f->app, folders, PLAYER_FACTORY_RESET_FOLDERS);
+    assert(count >= 2u);
+    player_app_init(next);
+    assert(delete_log_lines(next, "-deleting-") == 0u);
+    for (size_t i = 0; i < 3u; ++i) {
+        snprintf(left[i], sizeof(left[i]), "%.*s%s", NK_MAX_PATH - 1, folders[0], other[i]);
+        assert(nk_platform_mkdir_p(left[i]));
+    }
+    for (size_t i = 0; i < 2u; ++i) {
+        snprintf(left[i], sizeof(left[i]), "%.*s-deleting-20261223-010213", NK_MAX_PATH - 1, folders[i]);
+        assert(nk_rename_utf8(folders[i], left[i]) == 0);
+    }
+    snprintf(left[2], sizeof(left[2]), "%.*s-deleting-20261223-010213-2", NK_MAX_PATH - 1, folders[0]);
+    assert(nk_platform_mkdir_p(left[2]));
+    memset(next, 0, sizeof(*next));
+    player_app_init(next);
+    for (size_t i = 0; i < 3u; ++i) {
+        assert(delete_log_lines(next, strrchr(left[i], nk_platform_path_separator()) + 1) >= 1u);
+        assert(nk_platform_dir_exists(left[i]));
+    }
+    assert(delete_log_lines(next, "didn't delete in") == 3u);
+    free(next);
+    delete_fixture_end(f);
+}
+
 /* A failure half-way: a folder that cannot move stops the reset with nothing deleted; one that
    cannot be deleted, or put a disc image back, is named and keeps what it holds. */
 static void test_factory_reset_delete_half_way(void) {
@@ -14869,6 +14912,7 @@ static void test_factory_reset_delete_half_way(void) {
     for (size_t i = 5; i < DELETE_FILES; ++i) assert(nk_platform_file_exists(f->files[i]));
     delete_fixture_end(f);
 #endif
+    test_factory_reset_left_is_logged(f);
     free(f);
     printf("PASS: a reset that stops half-way deletes nothing, or names what it left\n");
 }
@@ -37109,6 +37153,24 @@ int main(int argc, char **argv) {
         player_app_toggle_controls_scope(own);
         assert(!input_settings_is_title_scope(input));
         assert(input_settings_has_title_mapping(input, "OWN00003"));
+
+        /* Neither does one whose backup can't be read either. */
+        char backup[sizeof(own->library.library_path) + 8];
+        snprintf(backup, sizeof(backup), "%s.bak", own->library.library_path);
+        assert(nk_platform_file_exists(backup));
+        for (size_t i = 0; i < 2u; i++) {
+            damaged = nk_fopen_utf8(i ? backup : own->library.library_path, "wb");
+            assert(damaged != NULL && fputs("{", damaged) >= 0 && fclose(damaged) == 0);
+        }
+        assert(nk_library_load(other, own->library.library_path) != NK_OK);
+        player_app_toggle_controls_scope(own);
+        assert(!input_settings_is_title_scope(input));
+        assert(input->file.title_count == NK_INPUT_MAX_PER_TITLE);
+        for (int i = 0; i < NK_INPUT_MAX_PER_TITLE; i++) {
+            snprintf(id, sizeof(id), "OWN0000%d", i);
+            assert(input_settings_has_title_mapping(input, id));
+        }
+        remove(backup);
 
         /* Removed from the file too: its place goes to game 8, and the others keep theirs. */
         remove(own->library.library_path);

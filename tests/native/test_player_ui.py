@@ -4491,7 +4491,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(frames[-1]["wizard_step"], frames[0]["wizard_step"])
             with self.subTest(view=view, answer="Remove fonts"):
                 gone = self.next_ui_run(
-                    view, (*ask, "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN", "WAIT_MS=200"),
+                    view, (*ask, "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=200"),
                     imported_font=True)
                 self.assertNotIn(font, gone["data_folder_files"], gone["stdout"])
                 self.assertIn(confirm, self.focus_trail(gone))
@@ -4524,7 +4524,7 @@ class NativePlayerUiTests(unittest.TestCase):
             with self.subTest(view=view):
                 run = self.next_ui_run(
                     view, ("WAIT_LAID_OUT=5000", f"MOUSE_ON={button}", "WAIT_MS=50", "MOUSE_DOWN",
-                           "WAIT_MS=50", "MOUSE_UP", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=50",
+                           "WAIT_MS=50", "MOUSE_UP", "WAIT_MS=200", "KEY_RIGHT", self.FINAL_WAIT,
                            "KEY_RETURN", "WAIT_MS=200"),
                     invalid_font_cache=True)
                 self.assertIn(str(0x4519), self.focus_trail(run), "the question was asked")
@@ -4755,6 +4755,9 @@ class NativePlayerUiTests(unittest.TestCase):
                          "the token is deleted once, from the run's own store, where the PC "
                          "has a credential store")
 
+    # An answer that can't be undone counts a press once its question has shown for a second.
+    FINAL_WAIT = "WAIT_MS=1300"
+
     def test_settings_factory_reset_deletes_only_after_a_second_question(self) -> None:
         """#4318: Reset and delete everything opens a second question with Back focused.
 
@@ -4773,7 +4776,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertNotIn("Factory reset: ", str(back["stdout"]))
 
         gone = self.run_player("factory-reset",
-                               (*ask, "KEY_DOWN", "WAIT_MS=50", "KEY_RIGHT", "WAIT_MS=50",
+                               (*ask, "KEY_DOWN", "WAIT_MS=50", "KEY_RIGHT", self.FINAL_WAIT,
                                 "KEY_RETURN", "WAIT_MS=300"))
         stdout = str(gone["stdout"])
         self.assertIn(str(0x45EA), self.focus_trail(gone), "Delete everything is reached")
@@ -4785,6 +4788,43 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertRegex(after, r"-deleting-\d{8}-\d{6}(-\d+)?$")
         self.assertNotIn("Factory reset: could not", str(gone["stderr"]))
         self.assertIn("[PLAYER_UI_TEST] factory_reset restart=skipped", stdout)
+
+    def test_factory_reset_delete_takes_no_press_from_before_its_first_second(self) -> None:
+        """#4318: "Delete everything" can lie where "Reset and delete everything" was, as at
+        1280x720 with Large text, and nothing brings the saves back. So it takes no press that
+        begins in the question's first second: the second click of a double click, a double tap,
+        a quick Enter or a quick button on a controller. A press after that deletes.
+
+        Failing before: each of the early ones deleted the saves."""
+        opener, delete = f"MOUSE_ON={0x45E8}", str(0x45EA)
+        view = {"width": 1280, "height": 720,
+                "settings": {"schema_version": 2, "text_size": 125, "interface_size": 0}}
+        def press(kind: str) -> tuple[str, ...]:
+            return (f"{kind}_DOWN", "WAIT_MS=30", f"{kind}_UP")
+        reach = ("KEY_DOWN", "WAIT_MS=50", "KEY_RIGHT", "WAIT_MS=50")
+        cases = {
+            "a double click": (*press("MOUSE"), "WAIT_MS=150", *press("MOUSE")),
+            "a double tap": (*press("TOUCH"), "WAIT_MS=150", *press("TOUCH")),
+            "a press held until late": (*press("MOUSE"), "WAIT_MS=150", "MOUSE_DOWN",
+                                        self.FINAL_WAIT, "MOUSE_UP"),
+            "a quick Enter": (*press("MOUSE"), "WAIT_MS=100", *reach, "KEY_RETURN"),
+            "a quick controller": (*press("MOUSE"), "WAIT_MS=100", *reach, "PAD_SOUTH"),
+        }
+        for name, presses in cases.items():
+            with self.subTest(name):
+                run = self.run_player("factory-reset", ("WAIT_MS=1500", opener, "WAIT_MS=30",
+                                                        *presses, "WAIT_MS=400"), **view)
+                self.assertIn(delete, self.focus_trail(run), "the press is on Delete everything")
+                self.assertEqual(self.screens(run)[-1][0], "confirm_factory_reset")
+                self.assertNotIn("Factory reset: ", str(run["stdout"]))
+        for name, late in {"a click": press("MOUSE"), "a tap": press("TOUCH"),
+                           "Enter": (*reach, "KEY_RETURN"),
+                           "a controller": (*reach, "PAD_SOUTH")}.items():
+            with self.subTest(late=name):
+                run = self.run_player("factory-reset", ("WAIT_MS=1500", opener, "WAIT_MS=30",
+                                                        *press("MOUSE"), self.FINAL_WAIT, *late,
+                                                        "WAIT_MS=400"), **view)
+                self.assertIn("[PLAYER] Factory reset: deleted ", str(run["stdout"]))
 
     def test_factory_reset_view_refuses_an_explicit_data_root(self) -> None:
         refused = self.run_player("factory-reset", dedicated_data_root=True)
@@ -13425,7 +13465,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(frames[-1]["games"], frames[0]["games"], "Cancel removes nothing")
 
         frames = self.remove_run((*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                                  "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400"))
+                                  "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=400"))
         confirm = [frame for frame in frames if frame["next_focus"] == self.REMOVE_CONFIRM]
         self.assertTrue(confirm, "the dialog's Remove button takes focus")
         last = frames[-1]
@@ -13445,7 +13485,7 @@ class NativePlayerUiTests(unittest.TestCase):
         open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
         run = self.run_player(
             "library", (*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400"),
+                        "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=400"),
             wait_background=True,
             env_extra={"NK_UI_TEST_FAIL_REMOVE_CONFIRM_FRAME": "1"})
         self.assert_next_ui_active(str(run["stdout"]))
@@ -13463,7 +13503,7 @@ class NativePlayerUiTests(unittest.TestCase):
         open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
         run = self.run_player(
             "library", (*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                        "KEY_RIGHT", "WAIT_MS=100", "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400"),
+                        "KEY_RIGHT", self.FINAL_WAIT, "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400"),
             wait_background=True,
             env_extra={"NK_UI_TEST_FAIL_REMOVE_CONFIRM_FRAME": "1"})
         stdout = str(run["stdout"])
@@ -13520,7 +13560,7 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run(
             "library", (*self.OPEN_FIRST, "MODAL_EXPOSE_AFTER_RIGHT", "WAIT_MS=200",
                         *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400"),
+                        "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=400"),
             wait_background=True, env_extra={"NK_UI_TEST_LIST_AFTER_EXPOSE": "reorder"})
         frames = run["frames"]
         assert isinstance(frames, list)

@@ -46,7 +46,8 @@ PlayerUiAction player_ui_screen_stop(NkUi *ui, const PlayerUiStopModel *model) {
                 result = action(PLAYER_UI_ACTION_BACK, model->title_index,
                                 PLAYER_UI_PRIMARY_NONE);
             }
-            if (nk_ui_button(ui, PLAYER_UI_ID_STOP_CONFIRM, NK_UI_STR(STOP_ACTION), NK_UI_BUTTON_DANGER)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_STOP_CONFIRM, NK_UI_STR(STOP_ACTION),
+                             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL)) {
                 result = action(PLAYER_UI_ACTION_PRIMARY, model->title_index,
                                 PLAYER_UI_PRIMARY_STOP_GAME);
             }

@@ -141,12 +141,15 @@ static void push(NkUi *ui, NkUiEventType type, NkUiNavDir dir) {
     nk_ui_push_event(ui, &event);
 }
 
+/* The time of the frames frame_with draws. */
+static double g_frame_now_s;
+
 /* One frame, after `type` (when not -1) was queued. */
 static NkOverlayAction frame_with(NkUi *ui, NkOverlayState *state, const NkOverlayModel *model,
                                   int type, NkUiNavDir dir) {
     NkOverlayAction action;
     if (type >= 0) push(ui, (NkUiEventType)type, dir);
-    nk_ui_begin(ui, 0.0);
+    nk_ui_begin(ui, g_frame_now_s);
     action = nk_overlay_frame(ui, state, model);
     CHECK(nk_ui_end(ui) != NULL, "an overlay frame completes");
     return action;
@@ -736,7 +739,13 @@ static void test_quit(void) {
     (void)frame_with(ui, &state, &model, NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
     CHECK(nk_ui_focused(ui) == NK_OVERLAY_ID_QUIT_CONFIRM, "right reaches QUIT TO LIBRARY");
     action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+    CHECK(action.kind == NK_OVERLAY_ACT_NONE && state.screen == NK_OVERLAY_SCREEN_QUIT,
+          "a press in the question's first second does not quit: what is not saved is lost");
+    g_frame_now_s = 1.5;
+    (void)settle(ui, &state, &model);
+    action = frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
     CHECK(action.kind == NK_OVERLAY_ACT_QUIT, "confirming quits");
+    g_frame_now_s = 0.0;
     action = frame_with(ui, &state, &model, NK_UI_EV_BACK, NK_UI_DIR_NONE);
     CHECK(action.kind == NK_OVERLAY_ACT_NONE && state.screen == NK_OVERLAY_SCREEN_MENU,
           "Back on the quit dialog keeps the game paused, on the menu");

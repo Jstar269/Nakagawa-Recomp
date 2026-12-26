@@ -3294,6 +3294,31 @@ static void test_curl_failures(const PackageCurlApi *api) {
     printf("[UPDATE_CHECK_TEST] libcurl failures: PASS\n");
 }
 
+/* What makes Cancel on the page end a stalled request of the system's own connection: the job's
+   cancel is handed on to it. Nothing is asked for here. */
+static void test_native_transport_gets_the_cancel(void) {
+    PackageHttpCancel *cancel = package_http_cancel_create();
+    PackageHttpOptions given, native;
+    void *context = &given;
+    assert(cancel != NULL);
+    memset(&given, 0, sizeof(given));
+    memset(&native, 0xa5, sizeof(native));
+    given.cancel = cancel;
+    assert(nk_update_transport(NULL, &context, &native) == package_builder_native_transport());
+    assert(context == &native && native.cancel == cancel);
+    assert(strcmp(native.user_agent, NK_UPDATE_USER_AGENT) == 0);
+    /* A check nobody can cancel. */
+    context = NULL;
+    assert(nk_update_transport(NULL, &context, &native) == package_builder_native_transport());
+    assert(context == &native && native.cancel == NULL);
+    /* A caller's own transport keeps its own context. */
+    context = cancel;
+    assert(nk_update_transport(curl_transport_open, &context, &native) == curl_transport_open);
+    assert(context == cancel);
+    package_http_cancel_destroy(cancel);
+    printf("[UPDATE_CHECK_TEST] the system's connection gets the cancel: PASS\n");
+}
+
 static void test_curl_cancel(const PackageCurlApi *api) {
     static const char url[] = DOWNLOAD "v0.0.2/file";
     PackageHttpCancel *cancel = package_http_cancel_create();
@@ -3572,6 +3597,7 @@ static void test_linux_transport(void) {
     test_curl_check(&api);
     test_curl_answers(&api);
     test_curl_failures(&api);
+    test_native_transport_gets_the_cancel();
     test_curl_cancel(&api);
     test_curl_download(&api);
 }

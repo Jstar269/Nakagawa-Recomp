@@ -152,7 +152,8 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
                 result = action(PLAYER_UI_ACTION_BACK, model->title_index,
                                 PLAYER_UI_PRIMARY_NONE);
             }
-            if (nk_ui_button(ui, PLAYER_UI_ID_REMOVE_CONFIRM, NK_UI_STR(REMOVE_CONFIRM), NK_UI_BUTTON_DANGER)) {
+            if (nk_ui_button(ui, PLAYER_UI_ID_REMOVE_CONFIRM, NK_UI_STR(REMOVE_CONFIRM),
+                             NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL)) {
                 unsigned also =
                     (model->delete_saves ? PLAYER_UI_REMOVE_ALSO_SAVES : 0u) |
                     (model->delete_disc_copy && model->has_disc_copy && !model->files_shared

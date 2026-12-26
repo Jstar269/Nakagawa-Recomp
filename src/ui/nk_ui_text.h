@@ -920,7 +920,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_SETTINGS_FACTORY_DELETE_EXTRA_OFF "Logs stay, and so do the disc images in these folders: ISO, CSO, ZSO, CHD and PBP files, and any other file in your library."
 #define NK_UI_EN_SETTINGS_FACTORY_DELETE_EXTRA_ON "Logs and the disc images in these folders are deleted too. Disc images anywhere else stay."
 #define NK_UI_EN_SETTINGS_FACTORY_DELETE_FOLDERS "Nakagawa deletes what is in these folders:"
-#define NK_UI_EN_SETTINGS_FACTORY_DELETE_LEAD "This deletes your library, saves and save backups, imported PSP fonts, keys, settings, built games and downloaded build tools. You can't undo it. Nakagawa then starts again with first-run setup."
+#define NK_UI_EN_SETTINGS_FACTORY_DELETE_LEAD "This deletes your library, saves and save backups, imported PSP fonts, keys, settings, built games and downloaded build tools. You can't undo it. Backups from earlier resets stay. Nakagawa then starts again with first-run setup."
 #define NK_UI_EN_SETTINGS_FACTORY_DELETE_OPEN "Reset and delete everything"
 #define NK_UI_EN_SETTINGS_FACTORY_DELETE_TITLE "Delete your saves and everything else?"
 #define NK_UI_EN_SETTINGS_FACTORY_RESET_BACKUP "Reset and keep a backup"
