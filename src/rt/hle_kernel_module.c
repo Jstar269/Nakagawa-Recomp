@@ -457,11 +457,14 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
     caller->r[5] = 0u;
     const uint32_t module_uid = mod->uid;
     LoadedModule *running = find_loaded_module(module_uid);
-    if (running) running->entry_thread = thread_uid;
+    if (running) {
+        running->entry_thread = thread_uid;
+        running->entry_caller = sched_current_uid();
+    }
     uint32_t join_rc = h_WaitThreadEnd_impl(caller, 0);
     /* No thread runs between here and the caller's new state for the module. */
     running = find_loaded_module(module_uid);
-    if (running) running->entry_thread = 0u;
+    if (running) running->entry_thread = running->entry_caller = 0u;
     sched_wake(module_uid);
     /* The module's status is the entry thread's exit status, not the join's result: a join
      * another thread released (ReleaseWaitThread) ends without the entry thread ending. Whether
@@ -2110,8 +2113,8 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
 /* sceKernelUnloadModule while another thread is inside the module's module_start or module_stop waits
  * until that has ended (PSP-HLE-MODULE-CALLS-002 me-busy-start and me-busy-stop, PSP-3000 6.61: an
  * unload 10 ms into an entry of 60 ms came back after 62 ms). The entry's own thread can't wait for
- * itself, and an entry whose caller stopped waiting (a released join) has nobody to end the state: both
- * keep the refusals below, which are not measured. Returns 0, or why the caller may not wait. */
+ * itself, and an entry whose caller stopped waiting (a released join, or that thread was terminated) has
+ * nobody to end the state: both keep the refusals below, which are not measured. Returns 0, or why the caller may not wait. */
 static uint32_t module_wait_for_entry(uint32_t uid) {
     for (;;) {
         const LoadedModule *mod = find_loaded_module(uid);
@@ -2122,6 +2125,17 @@ static uint32_t module_wait_for_entry(uint32_t uid) {
         sched_block_on(uid);
         uint32_t woken = 0u;
         if (sched_take_wake_result(&woken) && woken != 0u) return woken; /* ReleaseWaitThread */
+    }
+}
+
+/* `thread_uid` was terminated. When it was waiting for a module's entry, nobody ends that module's state
+ * any more: whoever waits for the entry goes on, and gets the refusal. */
+void module_entry_caller_gone(uint32_t thread_uid) {
+    for (int i = 0; i < s_nloaded_modules; ++i) {
+        LoadedModule *mod = &s_loaded_modules[i];
+        if (!mod->in_use || mod->entry_caller != thread_uid || thread_uid == 0u) continue;
+        mod->entry_thread = mod->entry_caller = 0u;
+        sched_wake(mod->uid);
     }
 }
 

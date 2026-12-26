@@ -78711,15 +78711,21 @@ static void test_module_stop_join_failure_keeps_stop_single(void) {
  * NOT_REMOVABLE, a stopped one goes and its UID is the answer; start and stop of what is gone are
  * UNKNOWN_MODULE and leave the status alone. An entry that unloads its own module can't wait for
  * itself: it is refused as before (not measured).
+ * When the thread that called the start or stop is terminated, nobody ends the state any more: the
+ * unload, waiting or later, gets the refusal it gets after a released join (not measured).
  * MUTANT: refuse at once again -- the first unload answers MODULE_MGR_BUSY, the second
- *   ALREADY_STOPPING. MUTANT: let the entry's own thread wait too -- the run never ends. */
+ *   ALREADY_STOPPING. MUTANT: let the entry's own thread wait too -- the run never ends. MUTANT:
+ *   terminate without module_entry_caller_gone -- the unload waits for ever (GUEST_DEADLOCK). */
 #define BUSYMOD_MAIN_ENTRY 0x089a0580u
 #define BUSYMOD_OTHER_ENTRY 0x089a05c0u
+#define BUSYMOD_GONE_ENTRY 0x089a0600u
+#define BUSYMOD_KILLER_ENTRY 0x089a0640u
 #define BUSYMOD_SLOW_START 0x089a0200u
 #define BUSYMOD_SLOW_STOP 0x089a0240u
 static uint32_t s_busymod_uid, s_busymod_self_rc, s_busymod_rc[4], s_busymod_other[2];
 static uint32_t s_busymod_inside, s_busymod_inside_at_return;
 static int s_busymod_stop;
+static uint32_t s_busymod_entry_us;
 
 static uint32_t busymod_call(CpuState *s, uint32_t nid) {
     s->r[4] = s_busymod_uid;
@@ -78733,7 +78739,7 @@ static uint32_t busymod_call(CpuState *s, uint32_t nid) {
 static void busymod_slow_entry(CpuState *s) {
     s_busymod_inside = 1u;
     s_busymod_self_rc = busymod_call(s, 0x2e0911aau);
-    sched_delay_current(20000u);
+    sched_delay_current(s_busymod_entry_us);
     s_busymod_inside = 0u;
     s->r[2] = 0u;
 }
@@ -78759,6 +78765,80 @@ static void busymod_main_body(CpuState *s) {
     sched_delay_current(50000u);
 }
 
+/* The thread inside the start or stop call is terminated: before the unload, or while it waits. */
+static uint32_t s_busymod_kill_nid, s_busymod_kill_uid, s_busymod_kill_rc, s_busymod_late_rc;
+static int s_busymod_kill_while_waiting;
+
+static void busymod_kill(CpuState *s) {
+    s->r[4] = s_busymod_kill_uid;
+    s_busymod_kill_rc = sr_syscall(s, s_busymod_kill_nid);
+}
+
+static void busymod_killer_body(CpuState *s) {
+    sched_delay_current(5000u);
+    busymod_kill(s);
+}
+
+static void busymod_gone_body(CpuState *s) {
+    if (s_busymod_stop) (void)busymod_call(s, 0x50f0c1ecu);
+    s_busymod_kill_uid = sched_create_thread_ex(BUSYMOD_OTHER_ENTRY, 0x18, 0x1000u, 0u, "busy");
+    (void)sched_start_thread(s_busymod_kill_uid, 0u, 0u);
+    sched_delay_current(5000u);
+    expect(s_busymod_inside == 1u, "busy module: the thread to terminate is inside the entry");
+    if (s_busymod_kill_while_waiting) {
+        const uint32_t killer = sched_create_thread_ex(BUSYMOD_KILLER_ENTRY, 0x18, 0x1000u, 0u, "killer");
+        (void)sched_start_thread(killer, 0u, 0u);
+    } else {
+        busymod_kill(s);
+    }
+    s_busymod_rc[0] = busymod_call(s, 0x2e0911aau);
+    s_busymod_inside_at_return = s_busymod_inside;
+    sched_delay_current(2u * s_busymod_entry_us);
+    s_busymod_late_rc = busymod_call(s, 0x2e0911aau);
+}
+
+static void test_module_unload_after_the_caller_is_terminated(void) {
+    static const struct { uint32_t nid; int stop, waiting; const char *what; } k_rows[] = {
+        {0x616403bau, 0, 0, "sceKernelTerminateThread of the starter"},
+        {0x383f7bccu, 0, 0, "sceKernelTerminateDeleteThread of the starter"},
+        {0x383f7bccu, 0, 1, "the starter goes while the unload waits"},
+        {0x616403bau, 1, 0, "sceKernelTerminateThread of the stopper"},
+        {0x616403bau, 1, 1, "the stopper goes while the unload waits"},
+    };
+    for (size_t i = 0; i < sizeof(k_rows) / sizeof(k_rows[0]); ++i) {
+        reset_fixture();
+        sr_hle_init();
+        sr_test_guest_fn_reset();
+        sr_hle_test_module_reset();
+        hle_test_setenv("SR_REAL_MODULE_START", "1");
+        sr_test_register_guest_fn(SYNTH_MOD_START, synth_module_start_fn);
+        sr_test_register_guest_fn(SYNTH_MOD_STOP, synth_module_stop_fn);
+        sr_test_register_guest_fn(BUSYMOD_SLOW_START, busymod_slow_entry);
+        sr_test_register_guest_fn(BUSYMOD_SLOW_STOP, busymod_slow_entry);
+        sr_test_register_guest_fn(BUSYMOD_GONE_ENTRY, busymod_gone_body);
+        sr_test_register_guest_fn(BUSYMOD_OTHER_ENTRY, busymod_other_body);
+        sr_test_register_guest_fn(BUSYMOD_KILLER_ENTRY, busymod_killer_body);
+        s_busymod_stop = k_rows[i].stop;
+        s_busymod_entry_us = 200000u;
+        s_busymod_kill_nid = k_rows[i].nid;
+        s_busymod_kill_while_waiting = k_rows[i].waiting;
+        s_busymod_uid = sr_hle_test_register_module(
+            "busy_gone.prx", k_rows[i].stop ? SYNTH_MOD_START : BUSYMOD_SLOW_START,
+            k_rows[i].stop ? BUSYMOD_SLOW_STOP : SYNTH_MOD_STOP);
+        s_busymod_rc[0] = s_busymod_late_rc = s_busymod_kill_rc = 0xdeadbeefu;
+        sched_run(BUSYMOD_GONE_ENTRY, 0u, 0u);
+        const uint32_t busy = k_rows[i].stop ? SCE_KERNEL_ERROR_ALREADY_STOPPING
+                                             : SCE_KERNEL_ERROR_MODULE_MGR_BUSY;
+        expect(s_busymod_kill_rc == 0u, k_rows[i].what);
+        expect(s_busymod_rc[0] == busy && s_busymod_inside_at_return == 1u, k_rows[i].what);
+        expect(s_busymod_late_rc == busy, k_rows[i].what);
+    }
+    hle_test_setenv("SR_REAL_MODULE_START", "0");
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+    reset_fixture();
+}
+
 static void test_module_unload_waits_for_a_running_entry(void) {
     reset_fixture();
     sr_hle_init();
@@ -78773,6 +78853,7 @@ static void test_module_unload_waits_for_a_running_entry(void) {
     sr_test_register_guest_fn(BUSYMOD_OTHER_ENTRY, busymod_other_body);
 
     s_busymod_stop = 0;
+    s_busymod_entry_us = 20000u;
     s_busymod_uid = sr_hle_test_register_module("busy_start.prx", BUSYMOD_SLOW_START, SYNTH_MOD_STOP);
     sched_run(BUSYMOD_MAIN_ENTRY, 0u, 0u);
     expect(s_busymod_rc[0] == SCE_KERNEL_ERROR_NOT_REMOVABLE && s_busymod_inside_at_return == 0u,
@@ -93562,6 +93643,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_prx_stop_entry_boundaries();
     test_module_stop_join_failure_keeps_stop_single();
     test_module_unload_waits_for_a_running_entry();
+    test_module_unload_after_the_caller_is_terminated();
     test_module_start_thread_join_boundaries();
     test_late_prx_unload_reload_lifecycle();
     test_self_stop_unload_measured_forms();

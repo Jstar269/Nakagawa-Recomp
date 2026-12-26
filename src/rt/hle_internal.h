@@ -327,8 +327,10 @@ typedef struct {
     int start_entry_ran;
     LoadedModuleState state;
     /* The thread that runs module_start or module_stop while the caller of the start or stop waits
-     * for it, else 0. sceKernelUnloadModule waits for it too (module_wait_for_entry). */
+     * for it, and that caller; else 0. sceKernelUnloadModule waits for the entry too
+     * (module_wait_for_entry). */
     uint32_t entry_thread;
+    uint32_t entry_caller;
     int in_use;
     /* A guest-placed module: laid out by the guest allocator when the game loaded it
      * and bound to its position-independent translation (`code`, NULL when the module
@@ -1344,6 +1346,7 @@ int load_prx_image(const char *host_path, uint32_t base, const char *name);
 void module_info_from_image(LoadedModule *mod);
 int loadexec_module_file_matches_translation(const char *file);
 uint32_t load_module_by_guest_path(const char *path, uint32_t option);
+void module_entry_caller_gone(uint32_t thread_uid);
 uint32_t h_ok(CpuState *s);
 void hle_register_icache_handlers(void);
 void hle_register_dcache_handlers(void);

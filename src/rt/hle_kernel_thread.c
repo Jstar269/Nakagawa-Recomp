@@ -332,6 +332,11 @@ static uint32_t terminate_intr_answer(const char *import_name, uint32_t uid, int
     }
     return result;
 }
+static uint32_t terminate_thread(uint32_t uid) {
+    const uint32_t result = sched_terminate_thread(uid);
+    if (result == 0u) module_entry_caller_gone(uid);
+    return result;
+}
 static uint32_t terminate_from_interrupt(const char *import_name, uint32_t uid, int delete_after) {
     if (uid == 0u)
         return terminate_intr_answer(import_name, uid, delete_after, SCE_KERNEL_ERROR_ILLEGAL_THID);
@@ -341,7 +346,7 @@ static uint32_t terminate_from_interrupt(const char *import_name, uint32_t uid, 
                                    "dispatch disabled is not modelled", uid);
     if (!delete_after && sched_is_dormant(uid))
         return terminate_intr_answer(import_name, uid, delete_after, SCE_KERNEL_ERROR_DORMANT);
-    uint32_t result = sched_terminate_thread(uid);
+    uint32_t result = terminate_thread(uid);
     if (result == SCE_KERNEL_ERROR_ILLEGAL_CONTEXT)
         return hle_unmodelled_stop(import_name, "of thread 0x%x from the interrupt handler that "
                                    "interrupted it is not modelled", uid);
@@ -353,7 +358,7 @@ static uint32_t terminate_from_interrupt(const char *import_name, uint32_t uid, 
 static uint32_t h_TerminateDeleteThread(CpuState *s) {
     if (sched_servicing_interrupts())
         return terminate_from_interrupt("sceKernelTerminateDeleteThread", A0, 1);
-    uint32_t result = sched_terminate_thread(A0);
+    uint32_t result = terminate_thread(A0);
     if (result != 0) return result;
     result = sched_delete_thread(A0);
     /* Let queued replacement waiters run only after the composite lifecycle
@@ -376,7 +381,7 @@ static uint32_t h_TerminateThread(CpuState *s) {
     /* DORMANT and invalid/self targets have distinct public PSPSDK error
      * classes; sched_terminate_thread supplies ILLEGAL_THID/UNKNOWN_THID. */
     if (sched_is_dormant(A0)) return 0x800201a2u; /* SCE_KERNEL_ERROR_DORMANT */
-    uint32_t result = sched_terminate_thread(A0);
+    uint32_t result = terminate_thread(A0);
     if (result == 0u) sched_preempt();
     return result;
 }
