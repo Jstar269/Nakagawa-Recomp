@@ -8535,25 +8535,7 @@ static void fnt_null_image_group(void)
     static const FntDraw draw = {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0};
     if (fnt_fixture()) fnt_image_row(0u, &draw);
 }
-static const FntRow k_fnt_null_lib_rows[] = {
-    {"font-null-lib-open", FNT_OPEN_WORDS}, {"font-null-lib-memory", FNT_OPEN_WORDS},
-    {"font-null-lib-done", FNT_CODE_WORDS},
-};
-static void fnt_null_lib_group(void)
-{
-    uint32_t error, font;
-    if (!fnt_fixture()) return;
-    fnt_open_row(0u, 1, 1u, &font);
-    fnt_recount();
-    fnt_begin();
-    font = fnt_open_memory(0u, &error);
-    fnt_end_open(font, error);
-    fnt_recount();
-    fnt_begin();
-    fnt_end_code(sceFontDoneLib(0u));
-}
-
-/* A closed font and a finished library whose memory still holds what it held. */
+/* A closed font whose memory still holds what it held. */
 static const FntRow k_fnt_closed_rows[] = {
     {"font-closed-close", FNT_CODE_WORDS}, {"font-closed-info", FNT_INFO_WORDS},
     {"font-closed-char", FNT_CHAR_WORDS}, {"font-closed-image", FNT_IMAGE_WORDS},
@@ -8572,27 +8554,13 @@ static void fnt_closed_group(void)
     fnt_begin();
     fnt_end_code(sceFontClose(s_fnt_font));
 }
-static const FntRow k_fnt_done_rows[] = {
-    {"font-done-with-font", FNT_CODE_WORDS}, {"font-done-open", FNT_OPEN_WORDS},
-    {"font-done-memory", FNT_OPEN_WORDS}, {"font-done-info", FNT_INFO_WORDS},
-    {"font-done-close", FNT_CODE_WORDS}, {"font-done-again", FNT_CODE_WORDS},
-};
+/* A library finished with a font open. No call is made on a library that is NULL, finished or not a
+   library: sceFontOpenUserMemory with a font as the library stopped every user thread of a PSP-3000, the
+   stronger guard thread included, until a power cycle (hle-font-faults, 2026-12-26, boot 408). */
+static const FntRow k_fnt_done_rows[] = {{"font-done-with-font", FNT_CODE_WORDS}};
 static void fnt_done_group(void)
 {
-    uint32_t error, font;
     if (!fnt_fixture()) return;
-    fnt_begin();
-    fnt_end_code(sceFontDoneLib(s_fnt_lib));
-    fnt_open_row(s_fnt_lib, 1, 1u, &font);
-    fnt_recount();
-    fnt_begin();
-    font = fnt_open_memory(s_fnt_lib, &error);
-    fnt_end_open(font, error);
-    fnt_info_row(s_fnt_font);
-    fnt_recount();
-    fnt_begin();
-    fnt_end_code(sceFontClose(s_fnt_font));
-    fnt_recount();
     fnt_begin();
     fnt_end_code(sceFontDoneLib(s_fnt_lib));
 }
@@ -8600,20 +8568,21 @@ static void fnt_done_group(void)
 #define FNT_GROUP(name) {fnt_##name##_group, k_fnt_##name##_rows, sizeof(k_fnt_##name##_rows) / sizeof(k_fnt_##name##_rows[0])}
 static const FntGroup k_fnt_groups[] = {
     FNT_GROUP(newlib), FNT_GROUP(char), FNT_GROUP(image), FNT_GROUP(open), FNT_GROUP(limit),
-    FNT_GROUP(refused), FNT_GROUP(null_lib), FNT_GROUP(null_close), FNT_GROUP(null_info),
-    FNT_GROUP(null_char), FNT_GROUP(null_image), FNT_GROUP(closed), FNT_GROUP(done),
+    FNT_GROUP(refused), FNT_GROUP(done), FNT_GROUP(null_close), FNT_GROUP(null_info),
+    FNT_GROUP(null_char), FNT_GROUP(null_image), FNT_GROUP(closed),
 };
 
 #else /* HLE_CASE_FONT_FAULTS */
 
 /* One cell a group, so a fault costs only its own row. sceLibFont is a user-mode library, so a bad pointer
-   here faults the cell's own user thread; no kernel call is given one. */
+   here faults the cell's own user thread; no kernel call is given one. That was not enough for a wrong library:
+   the cell after the last one below stopped the whole program (see fnt_done_group in hle-font-calls), so it
+   and the four of its kind behind it are gone. */
 
-enum { FNT_DO_CLOSE, FNT_DO_INFO, FNT_DO_CHAR, FNT_DO_IMAGE, FNT_DO_OPEN, FNT_DO_MEMORY, FNT_DO_DONE,
+enum { FNT_DO_CLOSE, FNT_DO_INFO, FNT_DO_CHAR, FNT_DO_IMAGE, FNT_DO_OPEN,
        FNT_DO_MEMORY_SIZE, FNT_DO_IMAGE_BAD, FNT_DO_NULL_OUT, FNT_DO_NEWLIB };
 enum { FNT_THE_LIB, FNT_THE_FONT, FNT_ZEROS, FNT_CLEARED_FONT };
 enum { FNT_FORMAT_5, FNT_FORMAT_BIG, FNT_NO_BUFFER };
-enum { FNT_NO_FREE, FNT_NO_ALLOC, FNT_NO_PARAMS };
 
 typedef struct FntCell {
     FntRow row;
@@ -8622,7 +8591,7 @@ typedef struct FntCell {
 } FntCell;
 
 static const FntCell k_fnt_cells[] = {
-    {{"font-newlib-no-free", FNT_OPEN_WORDS}, FNT_DO_NEWLIB, FNT_NO_FREE},
+    {{"font-newlib-no-free", FNT_OPEN_WORDS}, FNT_DO_NEWLIB, 0},
     {{"font-image-format-5", FNT_IMAGE_WORDS}, FNT_DO_IMAGE_BAD, FNT_FORMAT_5},
     {{"font-image-format-ff", FNT_IMAGE_WORDS}, FNT_DO_IMAGE_BAD, FNT_FORMAT_BIG},
     {{"font-memory-size-0", FNT_OPEN_WORDS}, FNT_DO_MEMORY_SIZE, 0},
@@ -8646,28 +8615,22 @@ static const FntCell k_fnt_cells[] = {
     {{"font-lib-as-font-image", FNT_IMAGE_WORDS}, FNT_DO_IMAGE, FNT_THE_LIB},
     {{"font-lib-as-font-close", FNT_CODE_WORDS}, FNT_DO_CLOSE, FNT_THE_LIB},
     {{"font-font-as-lib-open", FNT_OPEN_WORDS}, FNT_DO_OPEN, FNT_THE_FONT},
-    {{"font-font-as-lib-memory", FNT_OPEN_WORDS}, FNT_DO_MEMORY, FNT_THE_FONT},
-    {{"font-zeros-as-lib-open", FNT_OPEN_WORDS}, FNT_DO_OPEN, FNT_ZEROS},
-    {{"font-zeros-as-lib-done", FNT_CODE_WORDS}, FNT_DO_DONE, FNT_ZEROS},
-    {{"font-font-as-lib-done", FNT_CODE_WORDS}, FNT_DO_DONE, FNT_THE_FONT},
-    {{"font-newlib-no-params", FNT_OPEN_WORDS}, FNT_DO_NEWLIB, FNT_NO_PARAMS},
-    {{"font-newlib-no-alloc", FNT_OPEN_WORDS}, FNT_DO_NEWLIB, FNT_NO_ALLOC},
 };
 #define FNT_CELLS (sizeof(k_fnt_cells) / sizeof(k_fnt_cells[0]))
 static const FntCell *s_fnt_cell;
 static uint8_t s_fnt_zero[4096] __attribute__((aligned(64)));
 
-static void fnt_cell_newlib(int without)
+/* A library whose user gives no function to free with. */
+static void fnt_cell_newlib(void)
 {
     static FntLibParams params;
     uint32_t error = FNT_UNTOUCHED;
     fnt_reset();
     memset(&params, 0, sizeof(params));
     params.num_fonts = 4u;
-    params.alloc_func = without == FNT_NO_ALLOC ? NULL : fnt_alloc;
-    params.free_func = without == FNT_NO_FREE ? NULL : fnt_free;
+    params.alloc_func = fnt_alloc;
     fnt_begin();
-    const uint32_t lib = sceFontNewLib(without == FNT_NO_PARAMS ? NULL : &params, &error);
+    const uint32_t lib = sceFontNewLib(&params, &error);
     if (lib == FNT_NOT_RESIDENT) s_fnt_no_library = 1;
     fnt_end_open(lib, error);
 }
@@ -8724,7 +8687,7 @@ static void fnt_cell_group(void)
     const FntCell *cell = s_fnt_cell;
     uint32_t error, font, handle;
     if (cell->call == FNT_DO_NEWLIB) {
-        fnt_cell_newlib(cell->what);
+        fnt_cell_newlib();
         return;
     }
     if (!fnt_fixture()) return;
@@ -8748,15 +8711,10 @@ static void fnt_cell_group(void)
             font = fnt_open(handle, 1, 1u, &error);
             fnt_end_open(font, error);
             break;
-        case FNT_DO_MEMORY:
-            fnt_begin();
-            font = fnt_open_memory(handle, &error);
-            fnt_end_open(font, error);
-            break;
         case FNT_DO_MEMORY_SIZE: fnt_cell_memory(cell->what); break;
         case FNT_DO_IMAGE_BAD: fnt_cell_image(cell->what); break;
         case FNT_DO_NULL_OUT: fnt_cell_null_out(cell->what); break;
-        default: fnt_begin(); fnt_end_code(sceFontDoneLib(handle)); break;
+        default: break;
     }
 }
 #endif
