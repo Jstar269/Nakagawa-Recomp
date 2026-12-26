@@ -503,6 +503,18 @@ CASE_ID = 120
 # and sceRegCloseRegistry on a closed or forged handle.
 else ifeq ($(CASE),cpu-edges)
 CASE_ID = 209
+# 285 and 286: #6092's costs in CPU cycles at 222 and 333 MHz (probe_hle_issues.c): memory, latencies
+# and VFPU operations; then thread switches, a thread's life and real delays.
+else ifeq ($(CASE),cpu-costs)
+CASE_ID = 285
+else ifeq ($(CASE),thread-costs)
+CASE_ID = 286
+# The scratchpad's costs, in a launch of their own: direct access to it is not measured yet.
+else ifeq ($(CASE),scratch-costs)
+CASE_ID = 287
+# How long the other ways to wait really take, and a semaphore wait without a limit (#6092).
+else ifeq ($(CASE),wait-kinds)
+CASE_ID = 288
 # 124: the module_start thread cell (probe_module_start.c): does the kernel delete the thread
 # that ran module_start, and free its stack, once module_start returns.
 else ifeq ($(CASE),module-start)
@@ -837,6 +849,9 @@ TARGET = $(BUILD_DIR)/intr_cause
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),cpu-edges)
 TARGET = $(BUILD_DIR)/cpu_edges
+OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
+else ifneq ($(filter cpu-costs thread-costs scratch-costs wait-kinds,$(CASE)),)
+TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),vfpu-funnel)
 TARGET = $(BUILD_DIR)/vfpu_funnel
@@ -1194,6 +1209,20 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xB
 USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library SystemCtrlForUser
 endif
+# The cost cases: kuKernelCall, the clock set and its two getters, the displayed buffer's getter for
+# cpu-costs, and from Kernel_Library the calls cpu-edges has; thread-costs and wait-kinds suspend no interrupt.
+ifneq ($(filter cpu-costs thread-costs scratch-costs wait-kinds,$(CASE)),)
+LIBS += -lpspkubridge -lpsppower -lpspdisplay
+USER_MODE_IMPORT_GATE_ARGS += --exact-library KUBridge=0x9060F69D
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library SystemCtrlForUser --forbid-library sceReg
+endif
+ifneq ($(filter cpu-costs scratch-costs,$(CASE)),)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B
+endif
+ifneq ($(filter thread-costs wait-kinds,$(CASE)),)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0xBEA46419,0x15B6446B
+endif
 # hle_utility_imports.S declares the two system-parameter Get calls (the CRT's timezone
 # setup calls the Int one in every PRX) and, for hle-savedata-getsize (case 104) and
 # hle-savedata-nodata (case 180) only, the four savedata dialog calls. Each build is pinned to exactly its own sceUtility set, so
@@ -1322,7 +1351,7 @@ endif
 ifeq ($(CASE),hle-adhoc-pdp)
 LIBS += -lpspnet_adhocctl -lpspnet_adhoc -lpspwlan
 USER_MODE_IMPORT_GATE_ARGS += --only-exact-libraries
-USER_MODE_IMPORT_GATE_ARGS += --exact-library ThreadManForUser=0xB7D098C6,0xF8170FBE,0xB011B11F,0x5BF4DD27,0x0DDCD2C9,0x6B30100F,0x87D9223C,0xA9C2CB9A,0x349D6D6C,0xE81CAF8F,0x19CFF145,0xD6DA4BA1,0x446D8DE6,0xCEADEB47,0xEDBA5844,0x60107536,0xF0B7DA1C,0x28B6489C,0x9FA03CD3,0x809CE29B,0xAA73C935,0x293B45B8,0xC11BA8C4,0x74829B76,0x33BE4024,0x17C1684E,0x730ED8BC,0x876DBFAD,0x3F53E640,0xF475845D,0xDF52098F,0x884C9F90,0x4E3A1105,0x278C0DF5,0x2A3D44FF,0x58B1F937,0xBC6FEBC5,0x55C20A00,0x1FB15A32,0x812346E4,0x30FD48F0,0xA66B0120,0xEF9E4C70,0xC07BB470,0xD979E9BF,0x623AE665,0xF6414A71,0xD8199E4C,0xED1410E0,0x56C039B5,0xBED27435,0xAF36D708,0xB736E9FF,0x39810265,0x89B3D48C,0x20FFF560,0xC68D9437,0xD0AEEE87,0x5F32BEAA,0x328F9E52,0x383F7BCC,0x8FFDF9A2,0x402FCF22,0xCD203292,0x94AA61EE,0x7C0DC2A0,0x8125221D,0x86255ADA,0xE9B3061E,0x18260574,0x0D81716A,0x87D4DD36,0xA8E8C846,0x9ACE131E,0xD59EAD2F,0xFCCFAD26,0x2C34E053,0x369ED59D,0x82BC5777,0x6652B8CA,0x7E65B999,0x71BC9871,0x9944F31F,0x75156E8F,0x3B183E26,0x616403BA,0x034A921F,0xB3A59970,0xD8B299AE,0x627E6F3A,0x64D4540E,0x8218B4DD,0x912354A7,0xE1619D7C,0x94416130,0x8DAFF657,0x32BF938E,0x4A719FB2,0x721067F3
+USER_MODE_IMPORT_GATE_ARGS += --exact-library ThreadManForUser=0xB7D098C6,0xF8170FBE,0xB011B11F,0x5BF4DD27,0x0DDCD2C9,0x6B30100F,0x87D9223C,0xA9C2CB9A,0x349D6D6C,0xE81CAF8F,0x19CFF145,0xD6DA4BA1,0x446D8DE6,0xCEADEB47,0xEDBA5844,0x60107536,0xF0B7DA1C,0x28B6489C,0x9FA03CD3,0x809CE29B,0xAA73C935,0x293B45B8,0xC11BA8C4,0x74829B76,0x33BE4024,0x17C1684E,0x730ED8BC,0x876DBFAD,0x3F53E640,0xF475845D,0xDF52098F,0x884C9F90,0x4E3A1105,0x278C0DF5,0x2A3D44FF,0x58B1F937,0xBC6FEBC5,0x55C20A00,0x1FB15A32,0x812346E4,0x30FD48F0,0xA66B0120,0xEF9E4C70,0xC07BB470,0xD979E9BF,0x623AE665,0xF6414A71,0xD8199E4C,0xED1410E0,0x56C039B5,0xBED27435,0xAF36D708,0xB736E9FF,0x39810265,0x89B3D48C,0x20FFF560,0xC68D9437,0xD0AEEE87,0x5F32BEAA,0x328F9E52,0x383F7BCC,0x8FFDF9A2,0x402FCF22,0xCD203292,0x94AA61EE,0x7C0DC2A0,0x8125221D,0x86255ADA,0xE9B3061E,0x18260574,0x0D81716A,0x87D4DD36,0xA8E8C846,0x9ACE131E,0xD59EAD2F,0xFCCFAD26,0x2C34E053,0x369ED59D,0x82BC5777,0x6652B8CA,0x7E65B999,0x71BC9871,0x9944F31F,0x75156E8F,0x3B183E26,0x616403BA,0x034A921F,0xB3A59970,0x68DA9E36,0xBD123D9E,0x1181E963,0xD8B299AE,0x627E6F3A,0x64D4540E,0x8218B4DD,0x912354A7,0xE1619D7C,0x94416130,0x8DAFF657,0x32BF938E,0x4A719FB2,0x721067F3
 USER_MODE_IMPORT_GATE_ARGS += --exact-library IoFileMgrForUser=0x810C4BC3,0x109F50BC,0x6A638D83,0x42EC03AC,0x27EB27B8,0xB29DDF9C,0xE3EB004C,0xEB092469,0x55F4717D,0xACE946E8
 USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0xBEA46419,0x15B6446B
 USER_MODE_IMPORT_GATE_ARGS += --exact-library ModuleMgrForUser=0xD675EBB8
