@@ -25297,6 +25297,44 @@ static void test_audio_blocking_output_outside_a_guest_thread_returns(void) {
     reset_fixture();
 }
 
+/* A guest thread's wait of a few microseconds moves the clock and can still drain no whole frame. That is no wait
+ * outside a guest thread: the call waits on, until one block is left. The hook moves guest time by what each wait
+ * asks for, as the scheduler does for a guest thread at the least. 44966 us play 1983.0006 frames, so 65 of the
+ * first 2048 are left, one more than the hardware has taken, and the 22 us for that one play 0.9702.
+ *
+ * MUTANT: audio_wait_moved_nothing doesn't compare the clock -- the call returns after the first wait, with a frame
+ *   too many, and the line. */
+static int s_guest_waits;
+static void audio_guest_thread_wait(uint32_t us) { s_guest_waits++; s_vtime_us += us; }
+static void test_audio_wait_that_drains_no_whole_frame_goes_on(void) {
+    extern int hle_audio_queued(int ch);
+    extern void sr_hle_test_audio_wait_note_reset(void);
+    CpuState cpu;
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    char log[4096] = "";
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_audio_wait_note_reset();
+    s_det_clock = 1;
+    s_vtime_us = 1000u;
+    s_guest_waits = 0;
+    sr_hle_test_audio_wait_hook(audio_guest_thread_wait);
+    int ok = audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 2048u, 0u) == 0u &&
+             audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, 0x08a00000u) == 2048u && s_guest_waits == 0;
+    s_vtime_us += 44966u;
+    if (!hle_data_stderr_capture_begin(&capture, &saved_fd)) { expect(0, "audio-wait: capture stderr"); return; }
+    ok = ok && audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, 0x08a00000u) == 2048u;
+    (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    sr_hle_test_audio_wait_hook(NULL);
+    expect(ok && s_guest_waits == 2 && hle_audio_queued(0) == 2048,
+           "audio-wait: a wait that drains no whole frame isn't the last, and one block is left at the return");
+    expect(!strstr(log, "AUDIO_WAIT_UNMOVED"), "audio-wait: and a guest thread's call gets no line");
+    s_det_clock = 0;
+    sr_hle_test_audio_reset();
+    reset_fixture();
+}
+
 /* What a guest can observe of the audio it plays, under the deterministic clock, while the host
  * mixer behaves as `host_depth` says (#2160, #2163): each blocking output's return value, how long
  * it parked the guest in total, and what GetChannelRestLength reported after each. The guest-time
@@ -91344,6 +91382,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_output_telemetry_counts_guest_frames();
     test_audio_queue_drains_in_guest_time_under_the_deterministic_clock();
     test_audio_blocking_output_outside_a_guest_thread_returns();
+    test_audio_wait_that_drains_no_whole_frame_goes_on();
     test_audio_guest_view_is_the_same_with_and_without_a_host_device();
     test_audio_guest_view_ignores_the_host_mixer_speed();
     test_audio_model_wait_is_the_same_for_every_host();
