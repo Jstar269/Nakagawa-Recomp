@@ -70,11 +70,11 @@ static inline void nk_pad_hold_press(NkPadHold *hold, uint32_t pad, uint64_t now
     hold->since_ms = now_ms;
 }
 
-/* True once, when the button has been down for NK_PAD_HOLD_MS. The hold ends with the pad: no
- * release comes from one that is no longer the selected pad. */
+/* True once, when the button has been down for NK_PAD_HOLD_MS. The hold ends with the pad: none
+ * is left once its pad has gone or another pad is the one in use. */
 static inline bool nk_pad_hold_due(NkPadHold *hold, uint32_t selected_id, uint64_t now_ms) {
     if (!hold->down) return false;
-    if (nk_pad_event_is_stale(selected_id, hold->pad)) {
+    if (hold->pad != 0 && hold->pad != selected_id) {
         hold->down = false;
         return false;
     }
