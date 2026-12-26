@@ -294,7 +294,8 @@ ivec4 exact_level(vec2 uv, int level, bool linear) {
     ivec2 whole = ivec2(pc.texsize.xy), sz = max(whole >> level, ivec2(1));
     vec2 p = exact_snap(uv * (vec2(sz) / vec2(whole)));
     bvec2 cm = bvec2(((pc.cfg.x >> 3) & 1) != 0, ((pc.cfg.x >> 4) & 1) != 0);
-    ivec2 lim = textureSize(u_tex, level) - ivec2(1);
+    /* Not textureSize(u_tex, level): lavapipe answers it for one pixel's level where neighbours have others. */
+    ivec2 lim = max(textureSize(u_tex, 0) >> level, ivec2(1)) - ivec2(1);
     return linear ? ct_bilinear(p, sz, cm, ivec2(0), 1, lim, level) : ct_texel(ivec2(floor(p)), sz, cm, ivec2(0), 1, lim, level);
 }
 
@@ -332,7 +333,13 @@ void main() {
         if (z16 < pc.cfg.z || z16 > pc.cfg.w) discard;
     }
 
+    /* The vertex colour at this pixel, cut to whole steps as ge.c and a PSP cut it (PSP-GE-EXACT-006
+     * gour-*): a colour that varies is never rounded up. Interpolation can land a colour that is whole
+     * at every vertex a hair below it, so 1/8192 of a step is added first: less than the 0.00015 by
+     * which the closest measured colour misses a whole step. Finer than a PSP: not cut, because a
+     * texture function that doubles the colour would show every other step alone. */
     vec4 v = v_color * 255.0;
+    if (((pc.bl.x >> 30) & 1) == 0) v = floor(v + vec4(1.0 / 8192.0));
     vec4 col = v;
 
     if ((flags & 32) == 0) {
