@@ -43,6 +43,7 @@ SHADERS = (
     ("comp", Path("shaders/anime4k_cnn_x2_m_6.comp"), Path("anime4k_cnn_x2_m_6_comp.inc")),
     ("comp", Path("shaders/anime4k_cnn_x2_m_7.comp"), Path("anime4k_cnn_x2_m_7_comp.inc")),
     ("comp", Path("shaders/anime4k_cnn_x2_m_8.comp"), Path("anime4k_cnn_x2_m_8_comp.inc")),
+    ("comp", Path("shaders/hdr10.comp"), Path("hdr10_comp.inc")),
 )
 UI_SHADERS = (
     ("vert", Path("shaders/ui.vert"), Path("shaders/ui_vert.inc")),

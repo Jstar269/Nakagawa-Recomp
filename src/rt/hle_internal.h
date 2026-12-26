@@ -1594,6 +1594,9 @@ int ge_signal_handler_running(void);
 int ge_finish_masked_pending(void);
 void ge_finish_deliver_masked(CpuState *s);
 void ge_finish_from_ge_interrupt(void);
+/* The next ge_signal_callback_run() is raised by the GE interrupt itself (a list the GE thread ran,
+ * collected by the scheduler), so it runs although interrupts are being serviced. */
+void ge_signal_from_ge_interrupt(void);
 void ge_finish_masked_reset_for_loadexec(void);
 void ge_sync_wake(void);
 extern GeListInfo s_ge_lists[GE_LIST_MAX];
@@ -1609,6 +1612,10 @@ void ge_list_completed(int slot);
 extern uint64_t s_ge_busy_until_ns;
 extern unsigned s_ge_timing_drawing;
 int ge_timing_on(void);
+/* Display lists on the GE thread (hle_ge.c, SR_GE_THREAD; #4276): when the scheduler next has
+ * something to do about the list in flight (0: now, UINT64_MAX: nothing), and doing it. */
+uint64_t ge_async_next_deadline_us(void);
+void ge_async_service_due(CpuState *s);
 void hle_sas_guest_reset(void);
 extern MsgPipe s_msg_pipes[MSG_PIPE_MAX];
 MsgPipe *msg_pipe_find(uint32_t uid);
@@ -1744,6 +1751,7 @@ void nk_lite_poll_pad(void);
 extern uint64_t s_ctrl_live_poll_ns;
 extern uint32_t s_ctrl_live_taps;
 extern int s_ctrl_live_keyboard;
+extern int s_ctrl_live_remapped;
 extern uint32_t s_ctrl_dialog_held;   /* held from a system dialog until released (#5246) */
 uint64_t ctrl_last_read_poll_ns(void);
 /* How many guest calls, of every read path (buffer reads and peeks, latch reads and peeks),
@@ -1752,6 +1760,8 @@ uint64_t ctrl_last_read_poll_ns(void);
 uint64_t ctrl_read_seq(void);
 int ctrl_refresh_allowed(void);
 int ctrl_refresh_newest(uint32_t buttons, uint8_t lx, uint8_t ly, uint64_t poll_ns, uint32_t taps);
+/* That refresh wrote a stick through Ace's remap: counted unless the latch it replaced was. */
+void ctrl_refresh_note_remap(void);
 /* The button pulses a refresh consumed into the newest sample while no guest call has been handed
  * it: the next VBLANK sample carries them, as it would carry the unconsumed pulses without the
  * part. 0 unless a refresh ran. */

@@ -917,8 +917,9 @@ GRAPHICS PRESET and PLAY MODE remain pinned above six category tabs: PICTURE, MO
 ADVANCED. L and R on a controller, or Q and E on a keyboard, switch tabs; clicking a tab selects it. The explicit
 part-group table covers every PlayerEnhancedPart once, with the existing part IDs, values and settings keys intact.
 PICTURE contains TEXTURE FILTERING; WIDESCREEN; SHARPER ENLARGING; TEXTURE PACK; FULL 32-BIT COLOUR; SUPERSAMPLING;
-SMOOTH FAR TEXTURES; TEXTURE SCALING; SMART 2D FILTER; 32-BIT DEPTH; CRISP SYSTEM TEXT. MOTION contains SMOOTH MOTION and the
-existing global FRAME PACING control. SOUND contains CLEAN PITCHED SOUND and UNCLIPPED SOUND. CONTROLS contains
+SMOOTH FAR TEXTURES; TEXTURE SCALING; SMART 2D FILTER; 32-BIT DEPTH; CRISP SYSTEM TEXT; HDR OUTPUT.
+MOTION contains SMOOTH MOTION, LOW LATENCY and the existing global FRAME PACING control.
+SOUND contains CLEAN PITCHED SOUND and UNCLIPPED SOUND. CONTROLS contains
 STICK DEAD ZONE. ON-SCREEN contains SPEED READOUT and GAME BADGE. ADVANCED contains FINER PATCHES, WIDER CULLING,
 LOADING SPEED, LATE PAD SAMPLING and SOFT SHADOWS. Loading speed offers Automatic, Short waits (Ace) and Off.
 Automatic works in Enhanced or Ace without an Ace package. Older game packages need rebuilding to use Automatic.
@@ -926,8 +927,8 @@ Short waits requires Ace and a package with declared loading waits. On the page 
 SOFT SHADOWS stay listed when that game's own package has none, and the row's sentence says so (#4964). On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL) and, with a folder chosen,
 REMOVE TEXTURE PACK are the last rows of Picture.
 Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. An Experimental
-option (LOADING SPEED and TEXTURE PACK, #5067) carries an EXPERIMENTAL tag the same way, and the panel repeats it. A library
-row with just On and Off uses the shared switch. A game also offers Library, so it keeps the value boxes.
+option (LOADING SPEED and TEXTURE PACK, #5067; LOW LATENCY and HDR OUTPUT) carries an EXPERIMENTAL tag the same way, and the
+panel repeats it. A library row with just On and Off uses the shared switch. A game also offers Library, so it keeps the value boxes.
 Other choices, including FSR 1 and Off, keep their 34 px boxes. The current choice uses the accent with
 `ink` text when on or chosen (16X, ON, FSR 1).
 A current OFF is never filled with the accent: it is marked by the raised box (`surface_high`) with a
@@ -974,7 +975,7 @@ on: the page body scrolls, so the card grows instead of ending either one in an 
 Enhanced or Ace is in effect carries an `ENHANCED` or `ACE` badge at the art's top right. In game, the pause menu's
 caption names the mode and its parts and its Settings page has a live SPEED READOUT row; the launch notice (ENHANCED
 or ACE, top right, 3 s, a cut with Reduce motion) and the readout (top left) are chips on the 16 px safe area. When
-60 FPS logic falls behind with the HUD off, its red `60 FPS logic: <n>/s - SLOWED` warning is a chip under the readout,
+60 FPS logic falls behind with the HUD off, its red `60 FPS logic: <n>/60 - SLOWED` warning is a chip under the readout,
 never in the readout's corner. A second the host could not keep up with ends the readout in GPU LIMITED or PC LIMITED,
 in `warning` (the rule is docs/ENHANCEMENT_CONTRACT.md section 10.3). The notice and the caption list the parts that
 are on, joined by middle dots. A list too long for one line wraps between its parts, never inside one, and never ends
@@ -1041,6 +1042,10 @@ CUSTOM. Going CUSTOM by any edit keeps what the pages showed: the parts the pres
 game keeps the preset, since the game's own value wins over it. A settings file from v0.0.2 with a preset chosen keeps
 its library parts as written, and an Enhanced session takes the preset's parts over them (HIGH with SHARPER ENLARGING
 on in the library launches with FSR 1 off; the page says `OFF (HIGH)`).
+LOW LATENCY (#2299) and HDR OUTPUT (#2298) are presentation parts too, and no preset sets them: they need a driver
+extension or an HDR display, and neither has been measured on a real display. When a session finds that this display or
+graphics driver cannot do one, its row's description says that it has no effect (`player_display_part_sentence`)
+until a session finds that it can; the choice stays as it is.
 The focused preset's detail panel also names device refusals from the latest launch. FSR 1 startup
 failures name the missing compute queue or failed startup; later image-limit or allocation failures
 say affected frames used normal scaling, since another size can still work. Full 32-bit colour

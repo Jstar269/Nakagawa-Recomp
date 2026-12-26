@@ -2132,6 +2132,7 @@ capture.
 | ---------- | ------------- |
 | `SR_VBLANK_Q_US=N` | Host-clock vblank quantum in microseconds. In the default paced profile it does **not** produce vblanks -- the scheduler's rational 60000/1001 source is the only producer -- and only sets the threshold at which a yield is counted as late vblank *service* (reported as `vbl_late_service_yields` by the spin watchdog). It is not a vblank source in any mode: turbo and the deterministic clock take theirs from guest time (#2037) |
 | `SR_WATCHDOG_EXIT=N` | Abort after N vblanks with no new frame; a firing is a NO-NEW-FLIP observation, not a hang verdict -- classify it with the display counters, thread dump, and MPEG/PSMF activity the watchdog prints |
+| `SR_GE_THREAD=1` | Developer switch (issue [#4276](https://github.com/Jstar269/nakagawa-recomp/issues/4276)), off by default: in a paced run, display lists run on a host thread of their own beside the guest ([The GE thread](ARCHITECTURE.md#the-ge-thread)). The turbo and deterministic clocks, a verify build, a GE capture, a draw observer, a store watch, the GE flight-recorder events, the enqueue and transition traces, a scene consumer, a motion tap and the movie texture measurement keep the synchronous path and say so. Startup prints `GE_THREAD: on, ...`; the run ends with one `GE_THREAD: lists= runs= run_ms= waits ...` line that names, for each reason, how often and for how long the guest's thread waited for the GE. `SR_PERF` counts nothing the GE thread does: its `run_ms` is that line's |
 | `SR_GE_TIMING=1` | Opt-in GE completion timing (issue #1296), off by default. A display list that reached its END completes -- finish callback, `sceGeDrawSync`, `sceGeListSync` -- only once guest time passes its cost on one serial GE timeline; the callback is delivered as an interrupt, and the peeks read 2 until it is handled. The cost model in `src/rt/ge.c` is in GE clocks (the bus clock, converted at the emulated bus clock) and every coefficient was measured on a PSP-3000 with `CASE=ge-timing` (PR #1321): per list, command word and PRIM, per vertex by format, per span by width and fill state, texel fetch, CLUT loads and block transfers. Classes the measurement did not cover are charged as the nearest measured class and tagged `UNMEASURED_NEAREST` in the source. Startup prints `GE_TIMING: on, GE time model measured on PSP-3000 ...` |
 | `SR_AUDIO_DISABLED=1` | Disable audio output (null backend). `SR_AUDIO_BACKEND=null` (or `none`, `0`, `off`) does the same; `SR_AUDIO_BACKEND=dummy` keeps the device open on SDL's dummy driver. `SR_HEADLESS=1` also selects the null backend unless `SR_AUDIO_BACKEND` is set |
 | `SR_AUDIODUMP=PATH` | Debug only, off by default. Write the device mix (every channel's stream after the master gain, as SDL is about to submit it) to a 16-bit PCM WAV at the device's own rate and channel count. The header is patched once per second of audio data and at close, and a stats line (`AUDIODUMP: ... frames= silent_frames= clipped_samples= peak= dropped_frames=`) is printed there. `dropped_frames` counts the frames the dump was offered but did not write, whether past its size limit, after a changed device format, or after a failed write; the first refusal prints one line. The file is closed at a normal exit and at `SR_EXIT_AT_VBLANK`, with or without `SR_AUDIOSTAT`; a runtime that is killed, crashes, or ends on another path that skips `atexit` (`sceKernelExitGame`, the watchdog, a route failure) keeps the last once-a-second patch, so up to a second at the end lies past the header's length. It runs on SDL's audio thread and does file I/O there, so it changes host pacing; never compare timing with it on. Audit the file for silence, clipping, gaps and sample rate |
@@ -2798,6 +2799,9 @@ The Vulkan runtime (`src/rt/gpu_sdl3vk/`) includes an opt-in in-game performance
     the game's frame rate. It used to be the overlay's "FPS" line.
   - **VBlank Rate**: Cadence of the scheduler's VBlank ticks in Hertz.
   - **Audio Status**: Whether the host audio stream is actively producing output (`Active` vs. `Inactive`).
+  - **Queue** (`SR_LOW_LATENCY` set, or the Low latency option on): the mean number of finished frames waiting for the
+    display over the last 60 presents, each about 17 ms of delay. `Unavailable` means the graphics driver cannot tell
+    when a frame is shown, and `VSync off` means frames never wait in line.
   - **Updates begun** (active Ace timing package): `Updates begun 1234  20.567 s` pairs the cumulative number of
     logic updates started at the package's update boundary with elapsed host seconds since the run began. The line
     appears only after the first observed update start. Data-only packages without an update boundary never show it.
@@ -2807,8 +2811,8 @@ The Vulkan runtime (`src/rt/gpu_sdl3vk/`) includes an opt-in in-game performance
     measure updates per real second in a clip, subtract the first count from the second and divide by the difference
     in seconds. Use two samples from the same run without a counter reset between them. A load alone does not reset
     the displayed count.
-  - **60 FPS logic** (enhancement builds only): when a 60 Hz logic package runs below 57 updates per second for
-    three seconds, a red `60 FPS logic: <n>/s - SLOWED` line appears, also with the HUD off: then as a chip under
+  - **60 FPS logic** (enhancement builds only): when a 60 Hz logic package runs below 57 updates per 60 guest
+    VBLANKs for three such windows in a row, a red `60 FPS logic: <n>/60 - SLOWED` line appears, also with the HUD off: then as a chip under
     Ace Mode's speed readout when the in-game UI is up, or in a box of its own at the top left without it
     ([ENHANCEMENT_CONTRACT.md section 9.5](ENHANCEMENT_CONTRACT.md#95-update-boundary-gating-counts-logic-updates)).
 - **Timing and Performance Guarantees**:
@@ -2897,6 +2901,11 @@ player and game behave as they do for everyone ([#314](https://github.com/Jstar2
   The selftest also replays the `stall` capture with the software GE, which needs no Vulkan device: a
   list that stops at a stall address, goes on when the address moves and is left stalled in front of
   stale words must replay as the same two runs and the frame the live GE drew.
+- **Replay a capture through the GE thread.** `ge_replay <capture.ngef> --ge-thread` (either backend) hands
+  each list to the thread `SR_GE_THREAD=1` uses ([The GE thread](ARCHITECTURE.md#the-ge-thread)), and `--vram
+  <file>` writes the 2 MiB of VRAM after the replay. The frame, the VRAM and the `--runs` lines must be those of the
+  same replay without `--ge-thread`. `mingw32-make ge-thread-replay-selftest` checks that on every generated
+  capture, through the software GE and the Vulkan backend.
 - **Check the Vulkan renderer under the validation layer.** With the Khronos validation layer installed (the Vulkan
   SDK on Windows, `vulkan-validationlayers` on Ubuntu), set `SR_VULKAN_VALIDATION=1` and
   `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true` (the layer's synchronization validation) and run

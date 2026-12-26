@@ -68,6 +68,7 @@ set(CORE_SOURCES
     src/core/nk_pgf_host.c
     src/rt/pgf_public.c
     src/rt/texrepl.c
+    src/rt/texrepl_dds.c
     src/core/nk_iso.c
     src/core/nk_library.c
     src/core/nk_launch.c
@@ -1413,6 +1414,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/cheats.c
     src/core/nk_cheats.c
     src/rt/ge_capture.c
+    src/rt/ge_thread.c
     src/rt/vfpu_interp.c
     src/rt/hle.c
     src/rt/hle_audio.c
@@ -1485,6 +1487,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/gpu_sdl3vk/tex_scale.c
     src/rt/gpu_sdl3vk/glyph_recon.c
     src/rt/texrepl.c
+    src/rt/texrepl_dds.c
     src/core/nk_zip.c
     src/core/nk_psp_inflate.c
     third_party/xbrz/xbrz.c
@@ -1492,6 +1495,7 @@ set(NK_RUNTIME_SOURCES
     src/rt/gpu_sdl3vk/ace_smooth.c
     src/rt/gpu_sdl3vk/ace_hud.c
     src/rt/gpu_sdl3vk/fsr1_pass.c
+    src/rt/gpu_sdl3vk/hdr_pass.c
     src/rt/gpu_sdl3vk/anime4k_pass.c
     src/core/nk_input_profile.c
     src/core/nk_font.c

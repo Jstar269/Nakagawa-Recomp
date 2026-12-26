@@ -56,6 +56,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #define HLE_BUILD_ROOT SR_SELFTEST_BUILD_ROOT
 
 #include "ge_shared.h"
+#include "ge_thread.h"
 #include "ge_capture.h"      /* the capture a texture decode must tell */
 #include "gpu_sdl3vk/ge_gpu.h"   /* GeGpuFbDescriptor: header-only, no Vulkan */
 #if defined(SR_GE_RENDERER_SEAM) && defined(SR_SDL3VK)
@@ -5100,8 +5101,8 @@ static void test_state_sampler_rows(void) {
     remove(out_path);
 }
 
-/* 60 FPS logic under 57 updates/s for three seconds in a row is reported as slowed; a fast
- * second clears it, and a second with no update (a load or a pause) never counts. */
+/* 60 FPS logic under 57 updates per 60 VBLANKs for three windows in a row is reported as slowed; a
+ * full-rate window clears it, and one with no update (a load or a pause) never counts. */
 static void test_enhancement_logic_speed(void) {
     extern void sr_hle_test_enhancement_speed_vblank(uint32_t vcount);
     static volatile uint32_t updates;
@@ -5120,7 +5121,7 @@ static void test_enhancement_logic_speed(void) {
     v += 60u;
     sr_hle_test_enhancement_speed_vblank(v);
     expect(sr_enhancement_logic_slowed(&rate) && rate == 30u,
-           "logic speed: three seconds at 30 updates/s are reported with their rate");
+           "logic speed: three windows at 30 updates per 60 VBLANKs are reported with their rate");
     updates += 60u;
     v += 60u;
     sr_hle_test_enhancement_speed_vblank(v);
@@ -5137,6 +5138,51 @@ static void test_enhancement_logic_speed(void) {
     sr_hle_test_enhancement_speed_vblank(v);
     expect(!sr_enhancement_logic_slowed(NULL),
            "logic speed: a second without updates restarts the count instead of adding to it");
+    sr_enhancement_register_updates(NULL);
+}
+
+/* The count is in guest VBLANKs, whatever the host's clock did meanwhile (#4293). In fast forward 60
+ * of them pass in a third of a second and the notice counts the same 60. A host that stalls has
+ * several VBLANKs credited at one tick, so a window can be longer: its count is scaled to 60. The
+ * log says what it counts and claims no rate per second. */
+static void test_enhancement_logic_speed_counts_vblanks(void) {
+    extern void sr_hle_test_enhancement_speed_vblank(uint32_t vcount);
+    static volatile uint32_t updates;
+    static const struct { uint32_t vblanks, updates; unsigned rate; const char *what; } runs[] = {
+        { 60u, 40u, 40u, "logic speed (fast forward): 40 updates in 60 VBLANKs read 40" },
+        { 120u, 60u, 30u, "logic speed (stalled host): 60 updates in 120 VBLANKs read 30" },
+        { 90u, 90u, 0u, "logic speed (stalled host): 90 updates in 90 VBLANKs are full speed" },
+        { 600u, 1u, 1u, "logic speed (stalled host): a few updates in a long window still count as slow" },
+    };
+    const uint32_t speed = s_ff_speed;
+    for (size_t i = 0; i < sizeof runs / sizeof runs[0]; i++) {
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        char log[1024] = "", want[160];
+        unsigned rate = 99u;
+        s_ff_speed = i == 0u ? SCHED_FAST_FORWARD_SPEED : 1u;
+        updates = 0u;
+        sr_enhancement_register_updates(&updates);
+        uint32_t v = sr_display_vcount();
+        const int capturing = hle_data_stderr_capture_begin(&capture, &saved_fd);
+        for (int window = 0; window < 3; window++) {
+            updates += runs[i].updates;
+            v += runs[i].vblanks;
+            sr_hle_test_enhancement_speed_vblank(v);
+        }
+        const int slowed = sr_enhancement_logic_slowed(&rate);
+        updates += 60u;
+        sr_hle_test_enhancement_speed_vblank(v + 60u);
+        if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        expect(slowed == (runs[i].rate != 0u) && rate == runs[i].rate, runs[i].what);
+        snprintf(want, sizeof want, "ENHANCEMENT_LOGIC_SLOWED: 60 FPS logic is running at %u updates per 60 VBLANKs; ",
+                 runs[i].rate);
+        expect(capturing && (strstr(log, want) != NULL) == slowed &&
+                   (strstr(log, "ENHANCEMENT_LOGIC_SLOWED: cleared (60 updates per 60 VBLANKs)") != NULL) == slowed &&
+                   strstr(log, "updates/s") == NULL,
+               "logic speed: the log counts updates per 60 VBLANKs and claims no rate per second");
+    }
+    s_ff_speed = speed;
     sr_enhancement_register_updates(NULL);
 }
 
@@ -8333,6 +8379,7 @@ static void test_fd_namespace(void) {
     test_data_guest_key_keeps_sjis_pairs();
     test_state_sampler_rows();
     test_enhancement_logic_speed();
+    test_enhancement_logic_speed_counts_vblanks();
     test_timing_package_activation();
 
     /* Fill every ordinary slot to cover the upper bound and prove std slots can
@@ -51328,6 +51375,718 @@ static void test_ge_queued_lists_run_in_order(void) {
     ge_tim_teardown();
 }
 
+/* ---- display lists on the GE thread (#4276, SR_GE_THREAD) -------------------------------------
+ *
+ * The thread must leave the guest nothing to tell it by, a finish callback's moment apart. One
+ * scenario runs twice, first on the synchronous path, then on the thread with each list left in
+ * flight (sr_hle_test_ge_thread(2)), and everything the guest can see is logged: each call's
+ * return value, each callback with its id in the order they ran, sceGeGetCmd, and digests of
+ * VRAM and of the RAM a transfer wrote, read the way a guest reads them. The two logs and the two
+ * final 2 MiB of VRAM must be equal. Lists draw with the software GE; the same comparison on the
+ * Vulkan backend is ge_replay's (ge-thread-replay-selftest).
+ *
+ * MUTANT (each was built and run, and fails here): without the gate of sr_ge_vram_read_prepare the
+ *   memory digests differ, and the blocked list's pixel below is read too early; without those of
+ *   sr_ge_vram_write_prepare, _commit and sr_gpu_vram_dirty the pixel the CPU stored is the
+ *   draw's; with a ge_thread_fence that replaces the waiting stall address instead of queueing
+ *   behind it the ring list loses a lap; with no collection in the scheduler's service the last
+ *   finish callback has not run. */
+int sr_hle_test_ge_thread(int mode);
+int sr_hle_test_ge_in_flight(void);
+enum {
+    GTH_SIG_FN = 0x08949800u, GTH_FIN_FN = 0x08949840u, GTH_CB = 0x08949880u,
+    GTH_LISTS = 0x08a80000u,        /* 16 lists of 0x4000 bytes */
+    GTH_VTX = 0x08ac0000u,
+    GTH_TEX = 0x08ae0000u,
+    GTH_RAM_COPY = 0x08af0000u,
+    GTH_RING = 0x08b10000u,
+    GTH_LOG_MAX = 1024
+};
+typedef struct { uint32_t tag, a, b; } GthEvent;
+typedef struct {
+    GthEvent guest[GTH_LOG_MAX];      /* what the calls and reads gave, in program order */
+    GthEvent callback[GTH_LOG_MAX];   /* the callbacks, in the order they ran */
+    unsigned guests, callbacks;
+    uint32_t vram[0x200000u / 4u];
+} GthLog;
+static GthLog *s_gth;
+static uint32_t s_gth_cbid;
+
+static void gth_note(uint32_t tag, uint32_t a, uint32_t b) {
+    if (s_gth->guests < GTH_LOG_MAX) s_gth->guest[s_gth->guests] = (GthEvent){ tag, a, b };
+    s_gth->guests++;
+}
+static void gth_callback(uint32_t tag, uint32_t a, uint32_t b) {
+    if (s_gth->callbacks < GTH_LOG_MAX) s_gth->callback[s_gth->callbacks] = (GthEvent){ tag, a, b };
+    s_gth->callbacks++;
+}
+static void gth_sig_fn(CpuState *cpu) { gth_callback(1u, cpu->r[4], cpu->r[6]); cpu->r[2] = 0u; }
+static void gth_fin_fn(CpuState *cpu) { gth_callback(2u, cpu->r[4], cpu->r[5]); cpu->r[2] = 0u; }
+
+/* A digest of guest memory as guest loads read it: a load of VRAM waits for the GE. */
+static uint32_t gth_digest(uint32_t addr, uint32_t bytes) {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < bytes; i += 2u) h = (h ^ MEM_R16(addr + i)) * 16777619u;
+    return h;
+}
+
+static uint32_t s_gth_at;     /* where the list being written continues */
+static void gth_cmd(uint32_t cmd, uint32_t data) {
+    MEM_W32(s_gth_at, (cmd << 24) | (data & 0x00ffffffu));
+    s_gth_at += 4u;
+}
+/* Through-mode sprites and triangles, 16-byte vertices: u16 u, v; 8888 colour; s16 x, y, z. */
+static uint32_t s_gth_vtx;
+static void gth_vertex(uint32_t u, uint32_t v, uint32_t color, int x, int y, uint32_t z) {
+    MEM_W16(s_gth_vtx, (uint16_t)u);
+    MEM_W16(s_gth_vtx + 2u, (uint16_t)v);
+    MEM_W32(s_gth_vtx + 4u, color);
+    MEM_W16(s_gth_vtx + 8u, (uint16_t)x);
+    MEM_W16(s_gth_vtx + 10u, (uint16_t)y);
+    MEM_W16(s_gth_vtx + 12u, (uint16_t)z);
+    s_gth_vtx += 16u;
+}
+static void gth_prim(uint32_t type, uint32_t count, uint32_t first_vertex) {
+    gth_cmd(0x10, (first_vertex >> 8) & 0x000f0000u);   /* BASE */
+    gth_cmd(0x01, first_vertex & 0x00ffffffu);          /* VADDR */
+    gth_cmd(0x04, (type << 16) | count);                /* PRIM */
+}
+static void gth_begin(uint32_t list) {
+    s_gth_at = list;
+    gth_cmd(0x13, 0);                                   /* OFFSETADDR */
+    gth_cmd(0x9c, 0);                                   /* FBP 0x04000000 */
+    gth_cmd(0x9d, 512u);                                /* FBW */
+    gth_cmd(0xd2, 3);                                   /* 8888 */
+    gth_cmd(0x9e, 0x088000u);                           /* ZBP: past the colour buffer */
+    gth_cmd(0x9f, 512u);                                /* ZBW */
+    gth_cmd(0xd4, 0);                                   /* scissor: the screen */
+    gth_cmd(0xd5, 479u | (271u << 10));
+    gth_cmd(0x12, 0x80011eu);                           /* through, u16 uv, 8888, s16 xyz */
+    gth_cmd(0xd3, 0);                                   /* no clear */
+    gth_cmd(0x23, 0);                                   /* no depth test */
+    gth_cmd(0x1e, 0);                                   /* no texture */
+    gth_cmd(0x21, 0);                                   /* no blend */
+    gth_cmd(0x17, 0);                                   /* no light */
+    gth_cmd(0x1d, 0);                                   /* no cull */
+    gth_cmd(0x1f, 0);                                   /* no fog */
+}
+static void gth_end(uint32_t finish_id) {
+    gth_cmd(0x0f, finish_id);
+    gth_cmd(0x0c, 0);
+}
+static uint32_t gth_list(unsigned i) { return GTH_LISTS + i * 0x4000u; }
+static uint32_t gth_enqueue(uint32_t list, uint32_t stall) {
+    const uint32_t id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, list, stall, s_gth_cbid, 0u);
+    gth_note(3u, list, id);
+    return id;
+}
+static void gth_stall(uint32_t id, uint32_t stall) {
+    gth_note(4u, stall, gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, id, stall, 0u, 0u));
+}
+static uint32_t gth_rand(uint32_t *seed) { return (*seed = *seed * 1103515245u + 12345u) >> 8; }
+
+/* `n` random blended triangles with depth. */
+static void gth_triangles(unsigned n, uint32_t *seed) {
+    const uint32_t first = s_gth_vtx;
+    for (unsigned i = 0; i < n * 3u; i++)
+        gth_vertex(0u, 0u, gth_rand(seed) | 0x40000000u, (int)(gth_rand(seed) % 520u) - 20,
+                   (int)(gth_rand(seed) % 300u) - 14, gth_rand(seed) & 0xffffu);
+    gth_prim(3u, n * 3u, first);
+}
+
+static unsigned s_gth_in_flight;   /* calls that left a list in flight */
+
+static void gth_scenario(void) {
+    uint32_t seed = 4276u;
+    s_gth_vtx = GTH_VTX;
+    s_gth_in_flight = 0u;
+    for (uint32_t a = 0; a < 0x200000u; a += 4u) MEM_W32(0x04000000u + a, a * 2654435761u);
+    for (uint32_t a = 0; a < 64u * 64u * 2u; a += 2u) MEM_W16(GTH_TEX + a, (uint16_t)(a * 40503u));
+
+    /* A list with no stall: clear, blended triangles with depth, and its end. */
+    gth_begin(gth_list(0));
+    gth_cmd(0xd3, 0x000701u);                           /* clear colour, alpha and depth */
+    const uint32_t clear = s_gth_vtx;
+    gth_vertex(0u, 0u, 0xff302010u, 0, 0, 0u);
+    gth_vertex(0u, 0u, 0xff302010u, 480, 272, 0u);
+    gth_prim(6u, 2u, clear);
+    gth_cmd(0xd3, 0);
+    gth_cmd(0x23, 1); gth_cmd(0xde, 7);                 /* depth test: greater or equal */
+    gth_cmd(0x21, 1); gth_cmd(0xdf, 0x000032u);         /* src alpha, 1 - src alpha */
+    gth_triangles(60u, &seed);
+    gth_end(0x100u);
+    uint32_t id = gth_enqueue(gth_list(0), 0u);
+    s_gth_in_flight += sr_hle_test_ge_in_flight() != 0;
+    gth_note(5u, 0u, gth_digest(0x04000000u, 512u * 4u * 272u));      /* reads with no sync */
+    gth_note(5u, 1u, gth_digest(0x04088000u, 512u * 2u * 272u));      /* the depth buffer */
+    gth_note(6u, 0xd2u, gsw_call(NID_SCE_GE_GET_CMD, 0xd2u, 0u, 0u, 0u));
+    gth_note(7u, id, gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u));
+
+    /* A streamed list: one stall address per draw, more of them than the thread's queue holds,
+     * with textured sprites that sample what the list before it drew. */
+    gth_begin(gth_list(1));
+    id = gth_enqueue(gth_list(1), gth_list(1));
+    gth_cmd(0x1e, 1);
+    gth_cmd(0xa0, 0x000000u); gth_cmd(0xa8, 0x040000u | 512u);        /* texture: the frame */
+    gth_cmd(0xb8, 6u | (6u << 8));
+    gth_cmd(0xc3, 3); gth_cmd(0xc2, 0); gth_cmd(0xc6, 0); gth_cmd(0xc7, 0);
+    gth_cmd(0xc9, 0x000103u);                           /* replace, RGBA */
+    for (unsigned i = 0; i < 150u; i++) {
+        const uint32_t first = s_gth_vtx;
+        const int x = (int)(gth_rand(&seed) % 430u), y = (int)(gth_rand(&seed) % 240u);
+        gth_vertex(gth_rand(&seed) % 32u, 0u, 0xffffffffu, x, y, 0u);
+        gth_vertex(gth_rand(&seed) % 32u + 32u, 40u, 0xffffffffu, x + 37, y + 23, 0u);
+        gth_cmd(0xcb, 0);                               /* TEXFLUSH */
+        gth_prim(6u, 2u, first);
+        gth_stall(id, s_gth_at);
+        s_gth_in_flight += sr_hle_test_ge_in_flight() != 0;
+    }
+    gth_end(0x101u);
+    gth_stall(id, s_gth_at);
+    gth_stall(id, s_gth_at + 64u);                      /* past the END: ignored */
+    gth_note(8u, 0u, gsw_call(NID_SCE_GE_DRAW_SYNC, 0u, 0u, 0u, 0u));
+    gth_note(5u, 2u, gth_digest(0x04000000u, 512u * 4u * 272u));
+
+    /* A ring: the list jumps back to its start, so a later stall address lies before an earlier
+     * one, and each lap blends one more layer over the screen. The thread must run to each address
+     * in turn: one that went straight to the newest would leave a lap out. */
+    const uint32_t jump = GTH_RING + 0x400u;
+    s_gth_at = GTH_RING;
+    gth_begin(GTH_RING);
+    id = gth_enqueue(GTH_RING, GTH_RING);
+    while (s_gth_at < GTH_RING + 0x140u) gth_cmd(0x00, 0);
+    const uint32_t layer = s_gth_vtx;
+    gth_vertex(0u, 0u, 0x40ff8020u, 0, 0, 0u);
+    gth_vertex(0u, 0u, 0x40ff8020u, 480, 272, 0u);
+    gth_cmd(0x21, 1); gth_cmd(0xdf, 0x000032u);
+    gth_prim(6u, 2u, layer);
+    while (s_gth_at < jump) gth_cmd(0x00, 0);
+    gth_stall(id, GTH_RING + 0x200u);
+    gth_cmd(0x10, (GTH_RING >> 8) & 0x000f0000u);
+    gth_cmd(0x08, GTH_RING & 0x00ffffffu);              /* JUMP to the start */
+    gth_stall(id, GTH_RING + 0x100u);                   /* round once, to an earlier address */
+    gth_stall(id, GTH_RING + 0x300u);
+    gth_stall(id, GTH_RING + 0x080u);                   /* and round again */
+    gth_note(7u, id, gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u));
+    s_gth_at = GTH_RING + 0x080u;
+    gth_triangles(4u, &seed);
+    gth_end(0x102u);
+    gth_stall(id, s_gth_at);
+    gth_note(7u, id, gsw_call(NID_SCE_GE_LIST_SYNC, id, 0u, 0u, 0u));
+    gth_note(5u, 3u, gth_digest(0x04000000u, 512u * 4u * 272u));
+
+    /* Signals: the handlers run between the draws, and the list's finish callback after them. */
+    for (unsigned behaviour = 1u; behaviour <= 2u; behaviour++) {
+        gth_begin(gth_list(1u + behaviour));
+        for (unsigned i = 0; i < 11u; i++) {
+            gth_triangles(3u, &seed);
+            gth_cmd(0x0e, (behaviour << 16) | (0x200u + i));
+            gth_cmd(0x0c, 0);
+        }
+        gth_end(0x110u + behaviour);
+        id = gth_enqueue(gth_list(1u + behaviour), 0u);
+        gth_note(7u, id, gsw_call(NID_SCE_GE_LIST_SYNC, id, 0u, 0u, 0u));
+        gth_note(5u, 4u, gth_digest(0x04000000u, 512u * 4u * 272u));
+    }
+
+    /* Three lists back to back, and what the queue says about each. */
+    uint32_t ids[3];
+    for (unsigned i = 0; i < 3u; i++) {
+        gth_begin(gth_list(4u + i));
+        gth_triangles(20u, &seed);
+        gth_end(0x120u + i);
+    }
+    for (unsigned i = 0; i < 3u; i++) ids[i] = gth_enqueue(gth_list(4u + i), 0u);
+    s_gth_in_flight += sr_hle_test_ge_in_flight() != 0;
+    gth_note(8u, 1u, gsw_call(NID_SCE_GE_DRAW_SYNC, 1u, 0u, 0u, 0u));
+    for (unsigned i = 0; i < 3u; i++) gth_note(7u, ids[i], gsw_call(NID_SCE_GE_LIST_SYNC, ids[i], 1u, 0u, 0u));
+
+    /* A CPU store to a pixel the list in flight draws lands after the draw. */
+    gth_begin(gth_list(7));
+    const uint32_t full = s_gth_vtx;
+    for (unsigned i = 0; i < 12u; i++) {
+        gth_vertex(0u, 0u, 0xff000000u | i * 0x111111u, 0, 0, 0u);
+        gth_vertex(0u, 0u, 0xff000000u | i * 0x111111u, 480, 272, 0u);
+    }
+    gth_prim(6u, 24u, full);
+    gth_end(0x130u);
+    id = gth_enqueue(gth_list(7), 0u);
+    MEM_W32(0x04000000u + (100u * 512u + 200u) * 4u, 0x12345678u);
+    gth_note(9u, MEM_R32(0x04000000u + (100u * 512u + 200u) * 4u), MEM_R32(0x04000000u + (100u * 512u + 201u) * 4u));
+
+    /* A transfer to RAM, read after a sync, and a break of a list stopped at its stall address. */
+    gth_begin(gth_list(8));
+    gth_cmd(0xb2, 0x000000u); gth_cmd(0xb3, 0x040000u | 512u);        /* from the frame */
+    gth_cmd(0xb4, GTH_RAM_COPY & 0x00ffffffu); gth_cmd(0xb5, ((GTH_RAM_COPY >> 8) & 0x00ff0000u) | 512u);
+    gth_cmd(0xeb, 64u | (40u << 10)); gth_cmd(0xec, 0);
+    gth_cmd(0xee, 127u | (31u << 10));
+    gth_cmd(0xea, 1);
+    const uint32_t held = s_gth_at;
+    gth_triangles(5u, &seed);
+    gth_end(0x131u);
+    id = gth_enqueue(gth_list(8), held);
+    gth_note(10u, 0u, gsw_call(NID_SCE_GE_BREAK, 0u, 0u, 0u, 0u));
+    gth_note(5u, 5u, gth_digest(GTH_RAM_COPY, 512u * 4u * 32u));
+    gth_note(7u, id, gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u));
+    gth_stall(id, 0u);
+    gth_note(10u, 1u, gsw_call(NID_SCE_GE_CONTINUE, 0u, 0u, 0u, 0u));
+    s_gth_in_flight += sr_hle_test_ge_in_flight() != 0;
+
+    /* The scheduler collects a list no call asks about: its callback runs as the GE interrupt. */
+    scheduler_service_pending();
+    gth_note(11u, s_gth->callbacks, (uint32_t)sr_hle_test_ge_in_flight());
+    gth_note(8u, 0u, gsw_call(NID_SCE_GE_DRAW_SYNC, 0u, 0u, 0u, 0u));
+    for (uint32_t a = 0; a < 0x200000u; a += 2u) {
+        const uint32_t v = MEM_R16(0x04000000u + a);
+        if (a & 2u) s_gth->vram[a / 4u] |= v << 16;
+        else s_gth->vram[a / 4u] = v;
+    }
+}
+
+static void gth_run(GthLog *log, int mode) {
+    s_gth = log;
+    memset(log, 0, sizeof *log);
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ge_lists_reset();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(GTH_SIG_FN, gth_sig_fn);
+    sr_test_register_guest_fn(GTH_FIN_FN, gth_fin_fn);
+    MEM_W32(GTH_CB, GTH_SIG_FN);
+    MEM_W32(GTH_CB + 4u, 0u);
+    MEM_W32(GTH_CB + 8u, GTH_FIN_FN);
+    MEM_W32(GTH_CB + 12u, 0x4276u);
+    s_gth_cbid = gsw_call(NID_SCE_GE_SET_CALLBACK, GTH_CB, 0u, 0u, 0u);
+    (void)sr_hle_test_ge_thread(mode);
+    gth_scenario();
+    (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, s_gth_cbid, 0u, 0u, 0u);
+    (void)sr_hle_test_ge_thread(0);
+    sr_hle_test_ge_lists_reset();
+    sr_test_guest_fn_reset();
+}
+
+/* The index of the first event that differs, or -1. */
+static int gth_first_difference(const GthEvent *a, unsigned na, const GthEvent *b, unsigned nb) {
+    for (unsigned i = 0; i < na || i < nb; i++)
+        if (i >= na || i >= nb || memcmp(&a[i], &b[i], sizeof a[i]) != 0) return (int)i;
+    return -1;
+}
+
+static void test_ge_thread_scenario_matches_the_synchronous_path(void) {
+    GthLog *sync = malloc(sizeof *sync), *async = malloc(sizeof *async);
+    expect(sync && async, "GE thread: the two logs fit in memory");
+    if (sync && async) {
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        gth_run(sync, 0);
+        expect(s_gth_in_flight == 0u && sync->guests < GTH_LOG_MAX && sync->callbacks == 32u,
+               "GE thread: with the switch off every list has run by the time its call returns, and "
+               "the scenario's 32 callbacks have run");
+        for (int round = 0; round < 3; round++) {
+            char msg[256];
+            gth_run(async, 2);
+            expect(s_gth_in_flight >= 150u, "GE thread: with the switch on the calls leave lists in flight");
+            int at = gth_first_difference(sync->guest, sync->guests, async->guest, async->guests);
+            const GthEvent none = { 0u, 0u, 0u };
+            const GthEvent *x = at < 0 ? &none : &sync->guest[at], *y = at < 0 ? &none : &async->guest[at];
+            snprintf(msg, sizeof msg, "GE thread: every return value and memory digest equals the "
+                     "synchronous path's (first difference %d: %u/%08x/%08x, %u/%08x/%08x)", at,
+                     x->tag, x->a, x->b, y->tag, y->a, y->b);
+            expect(at < 0, msg);
+            at = gth_first_difference(sync->callback, sync->callbacks, async->callback, async->callbacks);
+            snprintf(msg, sizeof msg, "GE thread: the signal and finish callbacks run with the same ids "
+                     "in the same order (first difference %d of %u and %u)", at, sync->callbacks, async->callbacks);
+            expect(at < 0, msg);
+            expect(memcmp(sync->vram, async->vram, sizeof sync->vram) == 0,
+                   "GE thread: the 2 MiB of VRAM, colour and depth, are the synchronous path's");
+        }
+        expect(sr_hle_test_unmodelled_stops() == stops, "GE thread: no call stopped the run by name");
+    }
+    free(sync);
+    free(async);
+}
+
+/* The thread is one: a renderer hook that will not return until the guest has gone on shows the
+ * enqueue returning in the middle of its list, the guest computing beside it, and a load of VRAM
+ * waiting for the whole list. A synchronous enqueue would never return from this hook. */
+static SDL_Semaphore *s_gth_entered, *s_gth_go;
+static int s_gth_hook_thread, s_gth_hook_calls;
+static int gth_blocking_sprite(const GeVtx *a, const GeVtx *b, int persp) {
+    (void)a; (void)b; (void)persp;
+    if (s_gth_hook_calls++ == 0) {
+        s_gth_hook_thread = ge_thread_is_current();
+        SDL_SignalSemaphore(s_gth_entered);
+        SDL_WaitSemaphore(s_gth_go);
+    }
+    return 0;       /* ge.c draws it */
+}
+static int SDLCALL gth_release_later(void *unused) {
+    (void)unused;
+    SDL_Delay(30u);
+    SDL_SignalSemaphore(s_gth_go);
+    return 0;
+}
+
+static void test_ge_thread_runs_beside_the_guest(void) {
+    static const GeGpuHooks hooks = { .sprite = gth_blocking_sprite };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ge_lists_reset();
+    const GeGpuHooks *saved = ge_get_gpu_hooks();
+    s_gth_entered = SDL_CreateSemaphore(0);
+    s_gth_go = SDL_CreateSemaphore(0);
+    s_gth_hook_thread = s_gth_hook_calls = 0;
+    s_gth_vtx = GTH_VTX;
+    s_gth_cbid = 0xffffffffu;
+    gth_begin(gth_list(0));
+    const uint32_t first = s_gth_vtx;
+    gth_vertex(0u, 0u, 0xff00ff00u, 0, 0, 0u);
+    gth_vertex(0u, 0u, 0xff00ff00u, 64, 64, 0u);
+    gth_vertex(0u, 0u, 0xff0000ffu, 64, 0, 0u);
+    gth_vertex(0u, 0u, 0xff0000ffu, 128, 64, 0u);
+    gth_prim(6u, 4u, first);
+    gth_end(0u);
+    MEM_W32(0x04000000u, 0u);
+    MEM_W32(0x04000000u + 100u * 4u, 0u);
+    ge_set_gpu_hooks(&hooks);
+    expect(sr_hle_test_ge_thread(2) == 1, "GE thread: this build has one");
+    const uint32_t id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, gth_list(0), 0u, s_gth_cbid, 0u);
+    SDL_WaitSemaphore(s_gth_entered);
+    const uint32_t beside = *(uint32_t *)SR_HOST(0x04000000u + 100u * 4u);   /* not a guest load */
+    expect(id == 0x35000000u && s_gth_hook_thread == 1 && sr_hle_test_ge_in_flight(),
+           "GE thread: the enqueue returned while the list's first sprite was still being drawn, "
+           "on another thread");
+    SDL_Thread *release = SDL_CreateThread(gth_release_later, "gth-release", NULL);
+    if (!release) SDL_SignalSemaphore(s_gth_go);
+    const uint32_t loaded = MEM_R32(0x04000000u + 100u * 4u);
+    expect(beside == 0u && (loaded & 0x00ffffffu) == 0x000000ffu && s_gth_hook_calls == 2,
+           "GE thread: a load of VRAM returns the pixel the list draws last, not what was there");
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) == 0u && !sr_hle_test_ge_in_flight(),
+           "GE thread: a peek collects the finished list and reads it completed");
+    SDL_WaitThread(release, NULL);
+    (void)sr_hle_test_ge_thread(0);
+    ge_set_gpu_hooks(saved);
+    SDL_DestroySemaphore(s_gth_entered);
+    SDL_DestroySemaphore(s_gth_go);
+    sr_hle_test_ge_lists_reset();
+}
+
+/* A list of two sprites whose first one blocks the GE thread (gth_blocking_sprite) until
+ * s_gth_go is posted, so a test decides what the guest does while the list is in flight. */
+static void gth_block_begin(int mode) {
+    static const GeGpuHooks hooks = { .sprite = gth_blocking_sprite };
+    s_gth_entered = SDL_CreateSemaphore(0);
+    s_gth_go = SDL_CreateSemaphore(0);
+    s_gth_hook_thread = s_gth_hook_calls = 0;
+    (void)sr_hle_test_ge_thread(mode);
+    ge_set_gpu_hooks(&hooks);
+}
+static void gth_block_end(const GeGpuHooks *saved) {
+    (void)sr_hle_test_ge_thread(0);
+    ge_set_gpu_hooks(saved);
+    SDL_DestroySemaphore(s_gth_entered);
+    SDL_DestroySemaphore(s_gth_go);
+}
+static void gth_sprites(unsigned n) {
+    const uint32_t first = s_gth_vtx;
+    for (unsigned i = 0; i < n; i++) {
+        gth_vertex(0u, 0u, 0xff204060u, 0, 0, 0u);
+        gth_vertex(0u, 0u, 0xff204060u, 32, 32, 0u);
+    }
+    gth_prim(6u, n * 2u, first);
+}
+
+/* A streamed list with two SIGNALs before each of its 8 stall addresses, all given while its first
+ * sprite is still drawn, and no call that asks about it: the scheduler collects every part, and each
+ * handler is the GE interrupt's. The part after a handler ends at the next SIGNAL, before or after
+ * the collection hands on the stall addresses it still holds; the hook waits for "before", which a
+ * free run reaches only now and then. Everything must be as on the synchronous path.
+ *
+ * MUTANT (each was built and run, and fails here): a collection inside the scheduler's that is not
+ *   marked as the GE interrupt; signal handlers that never are; stall addresses left at a SIGNAL
+ *   dropped; callbacks without the $gp of the context that enqueued the list. */
+void sr_hle_test_ge_left_hook(void (*hook)(void));
+enum { GTH_PARTS = 8, GTH_GP = 0x08934560 };
+typedef struct { uint32_t kind, id, gp; } GthPart;
+static GthPart s_gth_part[2u * GTH_PARTS + 8u];
+static unsigned s_gth_part_count, s_gth_left_closed;
+static void gth_part_note(CpuState *cpu, uint32_t kind) {
+    if (s_gth_part_count < sizeof s_gth_part / sizeof s_gth_part[0])
+        s_gth_part[s_gth_part_count] = (GthPart){ kind, cpu->r[4], cpu->r[28] };
+    s_gth_part_count++;
+    cpu->r[2] = 0u;
+}
+static void gth_part_sig_fn(CpuState *cpu) { gth_part_note(cpu, 1u); }
+static void gth_part_fin_fn(CpuState *cpu) { gth_part_note(cpu, 2u); }
+static void gth_left_hook(void) {
+    ge_thread_wait(GE_THREAD_WAIT_SCHED);
+    s_gth_left_closed += ge_thread_closed() != 0;
+}
+
+/* Returns whether the list was still in flight, on its first part, when the guest was done. */
+static int gth_parts_run(int threaded, unsigned behaviour, int wait_closed) {
+    const GeGpuHooks *saved = ge_get_gpu_hooks();
+    uint32_t seed = 4276u, stall[GTH_PARTS];
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ge_lists_reset();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(GTH_SIG_FN, gth_part_sig_fn);
+    sr_test_register_guest_fn(GTH_FIN_FN, gth_part_fin_fn);
+    MEM_W32(GTH_CB, GTH_SIG_FN);
+    MEM_W32(GTH_CB + 4u, 0u);
+    MEM_W32(GTH_CB + 8u, GTH_FIN_FN);
+    MEM_W32(GTH_CB + 12u, 0u);
+    s_gth_cbid = gsw_call(NID_SCE_GE_SET_CALLBACK, GTH_CB, 0u, 0u, 0u);
+    memset(s_gth_part, 0, sizeof s_gth_part);
+    s_gth_part_count = s_gth_left_closed = 0u;
+    s_gth_vtx = GTH_VTX;
+    gth_begin(gth_list(0));
+    gth_sprites(2u);
+    for (unsigned i = 0; i < GTH_PARTS; i++) {
+        for (unsigned j = 0; j < 2u; j++) {
+            gth_triangles(1u, &seed);
+            gth_cmd(0x0e, (behaviour << 16) | (0x300u + 2u * i + j));
+            gth_cmd(0x0c, 0);
+        }
+        if (i + 1u == GTH_PARTS) gth_end(0x140u);
+        stall[i] = s_gth_at;
+    }
+    if (threaded) {
+        gth_block_begin(2);
+        if (wait_closed) sr_hle_test_ge_left_hook(gth_left_hook);
+    }
+    CpuState caller;
+    memset(&caller, 0, sizeof caller);
+    caller.r[4] = gth_list(0);
+    caller.r[5] = stall[0];
+    caller.r[6] = s_gth_cbid;
+    caller.r[28] = GTH_GP;
+    const uint32_t id = sr_syscall(&caller, NID_SCE_GE_LIST_ENQUEUE);
+    if (threaded) SDL_WaitSemaphore(s_gth_entered);
+    for (unsigned i = 1; i < GTH_PARTS; i++) {
+        caller.r[4] = id;
+        caller.r[5] = stall[i];
+        (void)sr_syscall(&caller, NID_SCE_GE_LIST_UPDATE_STALL_ADDR);
+    }
+    const int in_flight = sr_hle_test_ge_in_flight() && s_gth_part_count == 0u;
+    if (threaded) SDL_SignalSemaphore(s_gth_go);
+    for (unsigned i = 0; i < 4u * GTH_PARTS; i++) scheduler_service_pending();
+    sr_hle_test_ge_left_hook(NULL);
+    if (threaded) gth_block_end(saved);
+    (void)gsw_call(NID_SCE_GE_UNSET_CALLBACK, s_gth_cbid, 0u, 0u, 0u);
+    sr_hle_test_ge_lists_reset();
+    sr_test_guest_fn_reset();
+    return in_flight;
+}
+
+static void test_ge_thread_scheduler_collects_signals(void) {
+    for (unsigned behaviour = 1u; behaviour <= 2u; behaviour++) {
+        GthPart want[sizeof s_gth_part / sizeof s_gth_part[0]];
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        (void)gth_parts_run(0, behaviour, 0);
+        memcpy(want, s_gth_part, sizeof want);
+        expect(s_gth_part_count == 2u * GTH_PARTS + 1u && want[0].gp == GTH_GP &&
+                   want[2u * GTH_PARTS].kind == 2u && sr_hle_test_unmodelled_stops() == stops,
+               "GE thread: with the switch off the streamed list makes its 16 signal calls and its "
+               "finish call with the caller's $gp");
+        for (int wait_closed = 1; wait_closed >= 0; wait_closed--) {
+            char msg[256];
+            const int in_flight = gth_parts_run(1, behaviour, wait_closed);
+            const unsigned stopped = sr_hle_test_unmodelled_stops() - stops;
+            expect(in_flight, "GE thread: every stall address was given while the list was in flight");
+            snprintf(msg, sizeof msg, "GE thread: SIGNAL behaviour %u, collected by the scheduler (%s): "
+                     "the run does not stop by name (%u stops)", behaviour,
+                     wait_closed ? "closed again before the next stall address" : "free", stopped);
+            expect(stopped == 0u, msg);
+            expect(!wait_closed || s_gth_left_closed >= GTH_PARTS - 2u,
+                   "GE thread: the list closed again before a stall address was handed on");
+            snprintf(msg, sizeof msg, "GE thread: SIGNAL behaviour %u, collected by the scheduler: the "
+                     "same calls in the same order with the same $gp (%u calls)", behaviour, s_gth_part_count);
+            expect(s_gth_part_count == 2u * GTH_PARTS + 1u && memcmp(want, s_gth_part, sizeof want) == 0, msg);
+        }
+    }
+}
+
+/* Each call below comes while the list's first sprite is still drawn, and must see the list as it
+ * ends: the wait is counted once, under the gate's own reason.
+ *
+ * MUTANT (each was built and run, and fails here): no wait in sceGeGetCmd; no gate in
+ *   sr_gpu_vram_dirty; none in display_present_active; none in sr_vblank_tick. */
+static unsigned s_gth_dirty_calls, s_gth_dirty_early;
+static void gth_vram_dirty(uint32_t addr, uint32_t bytes) {
+    (void)addr; (void)bytes;
+    if (ge_thread_is_current()) return;      /* the software GE's own stores */
+    s_gth_dirty_calls++;
+    s_gth_dirty_early += s_gth_hook_calls != 2;
+}
+static uint32_t gth_gate_get_cmd(void) { return gsw_call(NID_SCE_GE_GET_CMD, 0xdfu, 0u, 0u, 0u); }
+static uint32_t gth_gate_cache(void) {
+    return gsw_call(0x79d1c3fau, 0u, 0u, 0u, 0u);       /* sceKernelDcacheWritebackAll */
+}
+static uint32_t gth_gate_present(void) {
+    return gsw_call(NID_SCE_DISPLAY_SET_FRAMEBUF, 0x04000000u, 512u, 3u, 0u);
+}
+static uint32_t gth_gate_vblank(void) { sr_vblank_tick(); return 0u; }
+
+static void test_ge_thread_gates_wait_for_the_list(void) {
+    static const struct {
+        const char *name;
+        uint32_t (*call)(void);
+        GeThreadWait why;
+        uint32_t result;
+        unsigned dirty;       /* cache notices the renderer gets */
+        int latched;          /* a flip is latched for the VBLANK */
+        int collects;
+    } gates[] = {
+        { "sceGeGetCmd", gth_gate_get_cmd, GE_THREAD_WAIT_STATE, 0x000032u, 0u, 0, 1 },
+#ifdef SR_LITE_COMPACT_MEMORY
+        { "cache maintenance", gth_gate_cache, GE_THREAD_WAIT_CACHE, 0u, 1u, 0, 0 },
+#else
+        { "cache maintenance", gth_gate_cache, GE_THREAD_WAIT_CACHE, 0u, 2u, 0, 0 },
+#endif
+        { "a present", gth_gate_present, GE_THREAD_WAIT_PRESENT, 0u, 0u, 0, 0 },
+        { "a VBLANK that presents", gth_gate_vblank, GE_THREAD_WAIT_VBLANK, 0u, 0u, 1, 0 },
+    };
+    static const GeGpuHooks hooks = { .sprite = gth_blocking_sprite, .vram_dirty = gth_vram_dirty };
+    for (size_t i = 0; i < sizeof gates / sizeof gates[0]; i++) {
+        const GeGpuHooks *saved = ge_get_gpu_hooks();
+        GeThreadStats before, after;
+        char msg[256];
+        reset_fixture();
+        sr_hle_init();
+        sr_hle_test_ge_lists_reset();
+        (void)gsw_call(NID_SCE_DISPLAY_SET_FRAMEBUF, 0x04000000u, 512u, 3u, 1u);
+        sr_vblank_tick();
+        if (gates[i].latched)
+            (void)gsw_call(NID_SCE_DISPLAY_SET_FRAMEBUF, 0x04044000u, 512u, 3u, 1u);
+        s_gth_vtx = GTH_VTX;
+        gth_begin(gth_list(0));
+        gth_cmd(0xdf, 0);
+        gth_sprites(2u);
+        gth_cmd(0xdf, 0x000032u);
+        gth_end(0u);
+        gth_block_begin(2);
+        ge_set_gpu_hooks(&hooks);
+        s_gth_dirty_calls = s_gth_dirty_early = 0u;
+        (void)gsw_call(NID_SCE_GE_LIST_ENQUEUE, gth_list(0), 0u, 0xffffffffu, 0u);
+        SDL_WaitSemaphore(s_gth_entered);
+        ge_thread_stats(&before);
+        SDL_Thread *release = SDL_CreateThread(gth_release_later, "gth-release", NULL);
+        if (!release) SDL_SignalSemaphore(s_gth_go);
+        const uint32_t result = gates[i].call();
+        const int drawn = s_gth_hook_calls;
+        ge_thread_stats(&after);
+        unsigned long long waits = 0;
+        for (int w = 0; w < GE_THREAD_WAIT_COUNT; w++) waits += after.waits[w] - before.waits[w];
+        snprintf(msg, sizeof msg, "GE thread: %s waits for the list in flight (result 0x%08x, sprites %d, "
+                 "waits %llu, its own %llu, early notices %u)", gates[i].name, result, drawn, waits,
+                 after.waits[gates[i].why] - before.waits[gates[i].why], s_gth_dirty_early);
+        expect(result == gates[i].result && drawn == 2 && waits == 1u &&
+                   after.waits[gates[i].why] - before.waits[gates[i].why] == 1u &&
+                   s_gth_dirty_calls == gates[i].dirty && s_gth_dirty_early == 0u &&
+                   (sr_hle_test_ge_in_flight() == 0) == gates[i].collects, msg);
+        SDL_WaitThread(release, NULL);
+        gth_block_end(saved);
+        sr_hle_test_ge_lists_reset();
+    }
+}
+
+/* The thread's queue of stall addresses is full and its list does not move: the call that gives one
+ * more waits for room, counted as one wait, and a stronger guest thread whose deadline comes runs
+ * meanwhile. Here only that thread lets the list go on; a host thread does after 2 s, so a wait that
+ * holds the scheduler fails the check instead of hanging. In the second cell the stronger thread also
+ * resets the GE and enqueues until a new list has the old one's slot and id: the waiting call's
+ * address was not meant for it.
+ *
+ * MUTANT (each was built and run, and fails here): the wait without sched_preempt_point; each step
+ *   counted as a wait of its own; no check for a new list in the slot. */
+static uint32_t s_gth_full_id;
+static int s_gth_full_replace;
+static unsigned s_gth_full_refused, s_gth_full_strong, s_gth_full_strong_first;
+static SDL_AtomicInt s_gth_full_fallback;
+static GeThreadStats s_gth_full_before, s_gth_full_after;
+static SDL_Semaphore *s_gth_full_done;
+static int SDLCALL gth_full_fallback(void *unused) {
+    (void)unused;
+    if (!SDL_WaitSemaphoreTimeout(s_gth_full_done, 2000)) {
+        SDL_SetAtomicInt(&s_gth_full_fallback, 1);
+        SDL_SignalSemaphore(s_gth_go);
+    }
+    return 0;
+}
+static void gth_full_strong_fn(CpuState *cpu) {
+    (void)gsw_call(NID_SCE_KERNEL_DELAY_THREAD, 1u, 0u, 0u, 0u);
+    s_gth_full_strong = 1u;
+    s_gth_full_strong_first = SDL_GetAtomicInt(&s_gth_full_fallback) == 0;
+    SDL_SignalSemaphore(s_gth_go);
+    if (s_gth_full_replace) {
+        (void)gsw_call(NID_SCE_GE_BREAK, 1u, 0u, 0u, 0u);
+        (void)gpp_write_list(GPP_LIST2, 0u);
+        uint32_t id = 0u;
+        for (unsigned i = 0; i < 64u && id != s_gth_full_id; i++)
+            id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, GPP_LIST2, GPP_LIST2, 0xffffffffu, 0u);
+        s_gth_full_strong_first &= id == s_gth_full_id;
+    }
+    cpu->r[2] = 0u;
+}
+static void gth_full_main_fn(CpuState *cpu) {
+    const uint32_t thid = gsw_call(NID_SCE_KERNEL_CREATE_THREAD, GPP_NAME, GPP_STRONG_ENTRY, 16u, 0x1000u);
+    (void)gsw_call(NID_SCE_KERNEL_START_THREAD, thid, 0u, 0u, 0u);   /* it runs and parks */
+    s_gth_vtx = GTH_VTX;
+    gth_begin(gth_list(0));
+    gth_sprites(2u);
+    const uint32_t first = s_gth_at;
+    for (unsigned i = 0; i <= GE_THREAD_FENCES; i++) gth_cmd(0x00, 0);
+    gth_end(0u);
+    s_gth_full_id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, gth_list(0), first, 0xffffffffu, 0u);
+    SDL_WaitSemaphore(s_gth_entered);
+    for (unsigned i = 1; i <= GE_THREAD_FENCES; i++)
+        s_gth_full_refused += gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, s_gth_full_id, first + i * 4u, 0u, 0u) != 0u;
+    ge_thread_stats(&s_gth_full_before);
+    SDL_Thread *fallback = SDL_CreateThread(gth_full_fallback, "gth-fallback", NULL);
+    if (!fallback) SDL_SignalSemaphore(s_gth_go);
+    gpp_stop_again();
+    s_gth_full_refused += gsw_call(NID_SCE_GE_LIST_UPDATE_STALL_ADDR, s_gth_full_id, 0u, 0u, 0u) != 0u;
+    ge_thread_stats(&s_gth_full_after);
+    SDL_SignalSemaphore(s_gth_full_done);
+    SDL_WaitThread(fallback, NULL);
+    cpu->r[2] = 0u;
+}
+static void gth_full_cell(int replace) {
+    const GeGpuHooks *saved = ge_get_gpu_hooks();
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ge_lists_reset();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(GPP_MAIN_ENTRY, gth_full_main_fn);
+    sr_test_register_guest_fn(GPP_STRONG_ENTRY, gth_full_strong_fn);
+    title_hle_write_cstr(GPP_NAME, "ge-strong");
+    s_gth_full_replace = replace;
+    s_gth_full_refused = s_gth_full_strong = s_gth_full_strong_first = 0u;
+    SDL_SetAtomicInt(&s_gth_full_fallback, 0);
+    s_gth_full_done = SDL_CreateSemaphore(0);
+    gth_block_begin(3);
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(GPP_MAIN_ENTRY, 0u, 0u);
+    expect(s_gth_full_strong && s_gth_full_strong_first,
+           "GE thread: a stronger thread runs while a stall update waits for room in the full queue");
+    expect(s_gth_full_after.waits[GE_THREAD_WAIT_QUEUE] - s_gth_full_before.waits[GE_THREAD_WAIT_QUEUE] == 1u,
+           "GE thread: the wait for room is counted, once");
+    const uint32_t peek = gsw_call(NID_SCE_GE_LIST_SYNC, s_gth_full_id, 1u, 0u, 0u);
+    expect(s_gth_full_refused == 0u && peek == (replace ? 3u : 0u),
+           replace ? "GE thread: a list that took the slot meanwhile stays at its own stall address"
+                   : "GE thread: a list given more stall addresses than the queue holds reaches its END");
+    gth_block_end(saved);
+    SDL_DestroySemaphore(s_gth_full_done);
+    sr_hle_test_ge_lists_reset();
+    sr_test_guest_fn_reset();
+}
+static void test_ge_thread_full_queue_lets_a_stronger_thread_run(void) {
+    gth_full_cell(0);
+    gth_full_cell(1);
+}
+
 /* #1374: with the opt-in timing model, a blocking sync whose completion interrupt this caller
  * cannot wait for (here: no guest thread) stops the run by name rather than report the list
  * complete before its finish callback ran. Once the completion is delivered, it returns 0. */
@@ -51353,6 +52112,95 @@ static void test_ge_timing_blocking_sync_cannot_wait(void) {
     expect(s_ge_tim_calls == 1u && ge_tim_sync(&cpu, NID_SCE_GE_LIST_SYNC, qid, 0u) == 0u &&
                ge_tim_sync(&cpu, NID_SCE_GE_DRAW_SYNC, 0u, 0u) == 0u,
            "GE timing: once the completion is delivered both blocking forms return 0");
+    sr_hle_test_ge_lists_reset();
+    ge_tim_teardown();
+}
+
+/* A completion that is due before its thread asks: the modelled time passes while the thread
+ * computes, with no scheduler boundary in between to deliver the interrupt. The blocking forms
+ * must let the scheduler deliver it and return 0. Paced guest time follows the host's, so any list
+ * that takes longer on the host than on the modelled GE gets here, and with the GE thread (#4276)
+ * most do. Before, a due completion counted as one that can never be delivered, and the run
+ * stopped by name. */
+static uint32_t s_ge_due_rc[2];
+static unsigned s_ge_due_calls[2];
+static void ge_tim_due_entry_fn(CpuState *cpu) {
+    CpuState sc;
+    memset(&sc, 0, sizeof(sc));
+    const uint32_t qid = ge_tim_enqueue(&sc, GE_TIM_DL);
+    s_vtime_us += 100u;
+    s_ge_due_rc[0] = ge_tim_sync(cpu, NID_SCE_GE_LIST_SYNC, qid, 0u);
+    s_ge_due_calls[0] = s_ge_tim_calls;
+    memset(&sc, 0, sizeof(sc));
+    (void)ge_tim_enqueue(&sc, GE_TIM_DL);
+    s_vtime_us += 100u;
+    s_ge_due_rc[1] = ge_tim_sync(cpu, NID_SCE_GE_DRAW_SYNC, 0u, 0u);
+    s_ge_due_calls[1] = s_ge_tim_calls;
+    cpu->r[2] = 0u;
+}
+static void test_ge_timing_sync_on_a_due_completion(void) {
+    ge_tim_setup();
+    sr_hle_test_ge_lists_reset();
+    sr_hle_test_ge_timing(1);
+    ge_tim_write_list(GE_TIM_DL, 0u);
+    s_ge_due_rc[0] = s_ge_due_rc[1] = 0xffffffffu;
+    s_ge_due_calls[0] = s_ge_due_calls[1] = 99u;
+    sr_test_register_guest_fn(GE_TIM_ENTRY, ge_tim_due_entry_fn);
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    sched_run(GE_TIM_ENTRY, 0u, 0u);
+    expect(sr_hle_test_unmodelled_stops() == stops && s_ge_due_rc[0] == 0u && s_ge_due_calls[0] == 1u,
+           "GE timing: sceGeListSync(qid, 0) on a list whose time has passed delivers its completion "
+           "and returns 0");
+    expect(s_ge_due_rc[1] == 0u && s_ge_due_calls[1] == 2u,
+           "GE timing: sceGeDrawSync(0) with a completion already due delivers it and returns 0");
+    sr_hle_test_ge_lists_reset();
+    ge_tim_teardown();
+}
+
+/* The same with the CPU's interrupts suspended: nothing can deliver the completion, so the sync
+ * stops by name. A stronger thread enables them 1 ms later, so a sync that waits instead of
+ * stopping (MUTANT: ge_timing_wait without its interrupts-enabled test) ends and fails here. */
+static uint32_t s_ge_masked_rc;
+static unsigned s_ge_masked_calls;
+static void ge_tim_unmask_fn(CpuState *cpu) {
+    (void)gsw_call(NID_SCE_KERNEL_DELAY_THREAD, 1000u, 0u, 0u, 0u);
+    (void)gsw_call(NID_SCE_KERNEL_CPU_RESUME_INTR, 1u, 0u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+static void ge_tim_masked_entry_fn(CpuState *cpu) {
+    const uint32_t thid = gsw_call(NID_SCE_KERNEL_CREATE_THREAD, GPP_NAME, GPP_STRONG_ENTRY, 16u, 0x1000u);
+    (void)gsw_call(NID_SCE_KERNEL_START_THREAD, thid, 0u, 0u, 0u);   /* it runs and parks */
+    CpuState sc;
+    memset(&sc, 0, sizeof(sc));
+    const uint32_t qid = ge_tim_enqueue(&sc, GE_TIM_DL);
+    (void)gsw_call(NID_SCE_KERNEL_CPU_SUSPEND_INTR, 0u, 0u, 0u, 0u);
+    s_vtime_us += 100u;
+    memset(&sc, 0, sizeof(sc));
+    s_ge_masked_rc = ge_tim_sync(&sc, NID_SCE_GE_LIST_SYNC, qid, 0u);
+    s_ge_masked_calls = s_ge_tim_calls;
+    (void)gsw_call(NID_SCE_KERNEL_CPU_RESUME_INTR, 1u, 0u, 0u, 0u);
+    cpu->r[2] = 0u;
+}
+static void test_ge_timing_masked_sync_on_a_due_completion(void) {
+    ge_tim_setup();
+    sr_hle_test_ge_lists_reset();
+    sr_hle_test_ge_timing(1);
+    ge_tim_write_list(GE_TIM_DL, 0u);
+    title_hle_write_cstr(GPP_NAME, "ge-unmask");
+    s_ge_masked_rc = 0xffffffffu;
+    s_ge_masked_calls = 99u;
+    sr_test_register_guest_fn(GE_TIM_ENTRY, ge_tim_masked_entry_fn);
+    sr_test_register_guest_fn(GPP_STRONG_ENTRY, ge_tim_unmask_fn);
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    sched_run(GE_TIM_ENTRY, 0u, 0u);
+    expect(s_ge_masked_rc == 0x80020002u && s_ge_masked_calls == 0u &&
+               sr_hle_test_unmodelled_stops() == stops + 1u,
+           "GE timing: with interrupts suspended, sceGeListSync(qid, 0) on a due completion stops by "
+           "name and does not wait");
     sr_hle_test_ge_lists_reset();
     ge_tim_teardown();
 }
@@ -73396,6 +74244,13 @@ static void test_route_stick_reaches_the_guest_through_the_controller_sample(voi
  * guest's sceCtrlReadBufferPositive reads the remapped bytes. Without the key the guest reads the
  * window's bytes, and a route's stick and a digital-mode sample are never remapped. Driven
  * through the real vblank episode service and the real dispatch, as the route stick test is. */
+static long long ace_stick_remapped_count(void) {
+    static char json[16384];
+    long long n = -1;
+    const char *at = ace_report_json(json, sizeof(json)) ? strstr(json, "\"samples_remapped\": ") : NULL;
+    return at && sscanf(at, "\"samples_remapped\": %lld", &n) == 1 ? n : -1;
+}
+
 static void test_ace_stick_remap_reaches_the_guest_only_from_the_live_stick(void) {
     extern int s_ctrl_test_stick;
     extern int ace_init_spec(const char *spec, const char *report_path);
@@ -73440,6 +74295,7 @@ static void test_ace_stick_remap_reaches_the_guest_only_from_the_live_stick(void
     starve_batch(1u);
     r = route_stick_read(&cpu);
     expect(route_stick_is(r, 0u, 255u, 0u), "full throw is latched unchanged");
+    expect(ace_stick_remapped_count() == 3, "the three live samples off rest are counted as remapped");
 
     /* A route step that holds the stick hands the guest its own bytes, remap on or off. */
     s_test_gui_lx = (uint8_t)(128u + 31u);
@@ -73449,6 +74305,7 @@ static void test_ace_stick_remap_reaches_the_guest_only_from_the_live_stick(void
     starve_batch(1u);
     r = route_stick_read(&cpu);
     expect(route_stick_is(r, 0u, 159u, 128u), "a route's stick reaches the guest unremapped");
+    expect(ace_stick_remapped_count() == 3, "the live stick a route replaced is not counted as remapped");
     remove(RT_PATH);
     sr_route_reset();
 
@@ -73465,6 +74322,62 @@ static void test_ace_stick_remap_reaches_the_guest_only_from_the_live_stick(void
     s_test_gui_stick_dead_zone = 0;
     s_test_gui_lx = 128u;
     s_test_gui_ly = 128u;
+    s_ctrl_test_stick = test_stick;
+}
+
+/* A replay hands the guest its recorded bytes whatever the live stick does, so the report counts no
+ * remap and names the part as not run (#3667). A live stick is counted once per host sample, however
+ * many guest samples a sampling cycle makes of it. */
+static uint32_t ctrlc_call(uint32_t nid, uint32_t a0, uint32_t a1);
+static void test_ace_stick_telemetry_with_recorded_input(void) {
+    extern int s_ctrl_test_stick;
+    static const char stick_line[] =
+        "v1;tier=ace;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off;stick=64";
+    static const uint8_t recorded[2] = {10u, 200u};
+    static char json[16384];
+    CpuState cpu;
+    const int test_stick = s_ctrl_test_stick;
+
+    reset_fixture();
+    sr_hle_init();
+    sr_route_reset();
+    ctrl_env("1", "", "", "");
+    sr_ctrl_test_reset_live_input();
+    sr_hle_test_ctrl_sampling_reset();
+    starve_reset();
+    route_stick_mode(&cpu, 1u);
+    ctrl_drain(&cpu);
+    s_ctrl_test_stick = 0;
+    s_test_gui_on = 1;
+    s_test_gui_stick_dead_zone = 30;
+    s_test_gui_lx = (uint8_t)(128u + 90u);
+    s_test_gui_ly = 128u;
+
+    expect(ace_init_spec(stick_line, NULL) == 1, "recorded stick: an Ace line with stick=64");
+    sr_replay_test_serve_pad(recorded);
+    sr_ctrl_sample();
+    expect(route_stick_is(route_stick_read(&cpu), 0u, 10u, 200u), "recorded stick: the guest reads the recorded bytes");
+    sr_replay_test_serve_pad(NULL);
+    expect(ace_stick_remapped_count() == 0, "recorded stick: the live stick it replaced is not counted as remapped");
+    ace_finish();
+    expect(ace_report_json(json, sizeof(json)) > 0 && strstr(json, "\"unavailable\": {\"stick\": \"did not run") != NULL,
+           "recorded stick: the report says the remap did not run");
+
+    expect(ace_init_spec(stick_line, NULL) == 1, "live stick under a sampling cycle: a new run");
+    expect(ctrlc_call(NID_SCE_CTRL_SET_SAMPLING_CYCLE, 5555u, 0u) == 0u, "live stick: a sampling cycle is set");
+    s_vtime_us += 100u;
+    sr_ctrl_sample();
+    expect(ace_stick_remapped_count() == 0, "live stick: a host sample no guest sample took yet is not counted");
+    s_vtime_us += 11110u;
+    expect(ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 64u) >= 2u && ace_stick_remapped_count() == 1,
+           "live stick: one host sample in two cycle samples is counted once");
+
+    (void)ace_init_spec("off", NULL);
+    sr_hle_test_ctrl_sampling_reset();
+    sr_hle_test_ctrl_ring_reset();
+    s_test_gui_on = 0;
+    s_test_gui_stick_dead_zone = 0;
+    s_test_gui_lx = 128u;
     s_ctrl_test_stick = test_stick;
 }
 
@@ -76266,6 +77179,12 @@ static void pad_setfb(uint32_t addr, uint32_t sync) {
     expect(sr_syscall(&cpu, 0x289d82feu) == 0u, "latency: SetFrameBuf accepts the frame");
 }
 
+/* A VBLANK sample whose host input was polled now. */
+static void pad_sample_now(void) {
+    s_test_gui_poll_ns = s_pad_host_ns;
+    sr_ctrl_sample();
+}
+
 static void test_pad_latency_charges_reads_to_new_frames(void) {
     static const uint32_t VRAM_A = 0x04000000u;
     static const uint32_t VRAM_B = 0x04044000u;
@@ -76276,6 +77195,7 @@ static void test_pad_latency_charges_reads_to_new_frames(void) {
     sr_ctrl_test_reset_live_input();
     expect(ace_init_spec(PAD_LATE_LINE, NULL) == 1, "latency: Ace is on");
     s_host_ns_fn = pad_host_clock;
+    s_test_gui_on = 1;                           /* a presenter that takes every frame */
     unsigned long long f0, w0, f, w;
     double mean0, mean;
 
@@ -76286,7 +77206,7 @@ static void test_pad_latency_charges_reads_to_new_frames(void) {
     /* An update reads one sample, then the frame shown is presented again, then the update's
      * new frame: only the new frame is measured, from that sample's poll. */
     s_pad_host_ns = 200u * PAD_MS;
-    sr_ctrl_sample();
+    pad_sample_now();
     s_pad_host_ns = 205u * PAD_MS;
     (void)ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 1u);
     s_pad_host_ns = 210u * PAD_MS;
@@ -76305,7 +77225,7 @@ static void test_pad_latency_charges_reads_to_new_frames(void) {
     s_pad_host_ns = 230u * PAD_MS;
     pad_setfb(VRAM_A, 1u);
     s_pad_host_ns = 232u * PAD_MS;
-    sr_ctrl_sample();
+    pad_sample_now();
     s_pad_host_ns = 235u * PAD_MS;
     (void)ctrlc_call(NID_CTRL_PEEK_LATCH, CTRL_OK_BUF, 0u);
     s_pad_host_ns = 240u * PAD_MS;
@@ -76323,6 +77243,75 @@ static void test_pad_latency_charges_reads_to_new_frames(void) {
     pad_setfb(VRAM_A, 0u);
     expect(pad_latency_counts(&f, &w, &mean) && f == f0 + 2u && w == w0 + 3u,
            "latency: a new frame with no read since the last measured one is not measured");
+    pad_late_teardown();
+}
+
+/* Only a present the presenter took is counted (#3667): one it refused is in neither count and keeps
+ * its read, for the present that first shows that frame or for the new frame that replaces it. A
+ * refresh of the frame shown, after the CPU changed its pixels, is a present with no read. */
+static void test_pad_latency_counts_only_accepted_presents(void) {
+    static const uint32_t VRAM_A = 0x04000000u;
+    static const uint32_t VRAM_B = 0x04088000u;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ctrl_sampling_reset();
+    sr_hle_test_ctrl_ring_reset();
+    sr_ctrl_test_reset_live_input();
+    expect(ace_init_spec(PAD_LATE_LINE, NULL) == 1, "latency (accepted): Ace is on");
+    s_host_ns_fn = pad_host_clock;
+    s_test_gui_on = 1;
+    unsigned long long f0, w0, f, w;
+    double mean0, mean;
+
+    s_pad_host_ns = 100u * PAD_MS;
+    pad_setfb(VRAM_A, 0u);
+    expect(pad_latency_counts(&f0, &w0, &mean0), "latency (accepted): the first present is in the report");
+
+    MEM_W32(VRAM_A, MEM_R32(VRAM_A) ^ 0x00ffffffu);
+    unsigned long presents = s_test_gui_present_calls;
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();
+    expect(s_test_gui_present_calls == presents + 1u && pad_latency_counts(&f, &w, &mean) && f == f0 && w == w0 + 1u,
+           "latency (accepted): a refresh of the changed frame is counted as a present with no read");
+    MEM_W32(VRAM_A, MEM_R32(VRAM_A) ^ 0x00ffffffu);
+    s_test_gui_refuse_once = 1;
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();
+    expect(s_test_gui_present_calls == presents + 2u && pad_latency_counts(&f, &w, &mean) && f == f0 && w == w0 + 1u,
+           "latency (accepted): a refused refresh is not counted");
+    sr_display_advance_vcount(1u);
+    sr_vblank_tick();   /* the refresh again, taken */
+    expect(pad_latency_counts(&f, &w, &mean) && f == f0 && w == w0 + 2u,
+           "latency (accepted): the refresh is counted once the presenter takes it");
+
+    /* A refused new frame, shown by a flip of the same buffer 10 ms on: measured then, from its own
+     * read and not from the read made in between. */
+    s_pad_host_ns = 200u * PAD_MS;
+    pad_sample_now();
+    (void)ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 1u);
+    s_pad_host_ns = 210u * PAD_MS;
+    s_test_gui_refuse_once = 1;
+    pad_setfb(VRAM_B, 0u);
+    expect(!s_test_gui_refuse_once && pad_latency_counts(&f, &w, &mean) && f == f0 && w == w0 + 2u,
+           "latency (accepted): a refused flip is neither measured nor counted");
+    s_pad_host_ns = 215u * PAD_MS;
+    pad_sample_now();
+    (void)ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 1u);
+    s_pad_host_ns = 220u * PAD_MS;
+    pad_setfb(VRAM_B, 0u);
+    expect(pad_latency_counts(&f, &w, &mean) && f == f0 + 1u && w == w0 + 2u &&
+               mean * (double)f - mean0 * (double)f0 > 19.95 && mean * (double)f - mean0 * (double)f0 < 20.05,
+           "latency (accepted): the refused frame is measured from its read when it is first shown");
+
+    /* A refused frame a newer one replaced: its read goes to the frame that is shown. */
+    s_pad_host_ns = 230u * PAD_MS;
+    s_test_gui_refuse_once = 1;
+    pad_setfb(VRAM_A, 0u);
+    s_pad_host_ns = 240u * PAD_MS;
+    pad_setfb(VRAM_B, 0u);
+    expect(pad_latency_counts(&f, &w, &mean) && f == f0 + 2u && w == w0 + 2u &&
+               mean * (double)f - mean0 * (double)f0 > 44.95 && mean * (double)f - mean0 * (double)f0 < 45.05,
+           "latency (accepted): a read outlives the refused frame and times the next one (20 + 25 ms)");
     pad_late_teardown();
 }
 
@@ -76812,7 +77801,7 @@ static void test_pad_late_through_the_boundary(void) {
      * no miss: the update is dropped (interrupted), and the plan's costs, back-off and margin stay
      * as they were. Fails if the wait is judged against the old deadline (late_held, a back-off of
      * ACE_PAD_BACKOFF_UPDATES and a larger margin) or its time is stored as a cost. */
-    for (int speed = 0; speed < 2; speed++) {
+    for (int speed = 0; speed < 3; speed++) {
         pad_late_fixture();
         const uint64_t t = s_pad_vblank_ns;
         TCB *u = pad_update_start();
@@ -76822,8 +77811,9 @@ static void test_pad_late_through_the_boundary(void) {
         memcpy(costs, p->cost, sizeof costs);
         const uint32_t ncost = p->ncost, next = p->next;
         const uint64_t margin = p->extra_margin_ns, measured = p->measured;
-        if (speed) s_ff_speed = SCHED_FAST_FORWARD_SPEED;   /* fast forward after the boundary */
+        if (speed) pace_set_speed(SCHED_FAST_FORWARD_SPEED);   /* fast forward after the boundary */
         else s_pause_count++;                               /* a pause opened and closed in the hold */
+        if (speed == 2) pace_set_speed(1u);                 /* and off again before the wait (#3667) */
         s_pad_host_ns = t + 12u * PAD_MS;
         vm_run(u);                                          /* the hold ends */
         s_cur = (int)(u - s_tcb);
@@ -76831,10 +77821,12 @@ static void test_pad_late_through_the_boundary(void) {
         sr_enhancement_update_waits();
         liveness_finish_waiter(u);
         s_ff_speed = 1u;
+        s_ff_host_anchor_ns = s_ff_pace_anchor_ns = 0u;
         expect(!p->open && p->interrupted == 1u && p->measured == measured && p->late_held == 0u &&
                    p->late_unheld == 0u && p->backoff == 0u && p->extra_margin_ns == margin &&
                    p->ncost == ncost && p->next == next && memcmp(costs, p->cost, sizeof costs) == 0,
-               speed ? "pad: an update whose wait follows a change of speed is dropped, not judged late"
+               speed == 2 ? "pad: an update with fast forward on and off again is dropped, not judged late"
+               : speed ? "pad: an update whose wait follows a change of speed is dropped, not judged late"
                      : "pad: an update whose wait follows a pause is dropped, not judged late");
         pad_late_teardown();
     }
@@ -76936,6 +77928,8 @@ static void test_pad_late_through_the_boundary(void) {
         const uint32_t m = ctrlc_call(NID_SCE_CTRL_READ_BUFFER_POSITIVE, CTRL_OK_BUF, 64u);
         expect(m == 1u && MEM_R8(CTRL_OK_BUF + 8u) == want_x && MEM_R8(CTRL_OK_BUF + 9u) == want_y,
                "pad: the VBLANK latch of that input holds the same stick bytes");
+        if (remap)
+            expect(ace_stick_remapped_count() == 2, "pad: the refreshed sample and the next latch are counted once each");
         s_test_gui_stick_dead_zone = 0;
         s_test_gui_lx = 128u;
         s_test_gui_ly = 128u;
@@ -78446,6 +79440,40 @@ static void test_ace_load_skip_wait_only_where_the_stock_call_blocks(void) {
     s_interrupts_enabled = 1;
     s_dispatch_enabled = 1;
     (void)ace_init_spec("off", NULL);
+    s_cur = -1;
+}
+
+/* An alarm handler runs with no current thread, so nothing can take the skip's 1 us delay: both
+ * skips step aside, and the stock call runs, with $v0 and the skip count as they were (#3667). */
+static int s_ace_alarm_skips[2];
+static uint32_t s_ace_alarm_v0;
+static void ace_skip_alarm_handler(CpuState *cpu) {
+    cpu->r[2] = 0x5au;
+    s_ace_alarm_skips[0] = nk_ace_load_skip_wait(cpu, "T", 0x08800000u);
+    s_ace_alarm_skips[1] = sr_enhancement_wait_skip(cpu, "T", 0x08800000u);
+    s_ace_alarm_v0 = cpu->r[2];
+    s_alm_calls++;
+    cpu->r[2] = 0u;   /* one shot */
+}
+
+static void test_ace_load_skip_declines_in_alarm(void) {
+    (void)alm_fixture();
+    sr_test_guest_fn_reset();
+    sr_test_register_guest_fn(ALM_HANDLER_ENTRY, ace_skip_alarm_handler);
+    expect(ace_init_spec("v1;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;sas=off;tess=off;twin=off;"
+                         "tier=ace;load=fast", NULL) == 1, "ace load skip (alarm): load=fast is on");
+    s_ace_alarm_skips[0] = s_ace_alarm_skips[1] = -1;
+    s_ace_alarm_v0 = 0u;
+    s_vtime_us = 0u;
+    (void)alm_set(100u, ALM_HANDLER_ENTRY, 1u);
+    s_vtime_us = 100u;
+    scheduler_service_pending();
+    expect(s_alm_calls == 1u && s_ace_alarm_skips[0] == 0 && s_ace_alarm_skips[1] == 0,
+           "ace load skip (alarm): with no thread to delay, neither skip is taken");
+    expect(s_ace_alarm_v0 == 0x5au && ace_load_waits_skipped() == 0u,
+           "ace load skip (alarm): $v0 is left alone and nothing is counted");
+    (void)ace_init_spec("off", NULL);
+    sr_test_guest_fn_reset();
     s_cur = -1;
 }
 
@@ -87582,6 +88610,53 @@ static void test_atrac_zero_frame_routes_322(const char *self) {
     }
 }
 
+/* Every test of the GE's kernel interface and of its pictures above was written for lists that run
+ * inside the call. Here they run once more with each list handed to the GE thread and collected
+ * before its call returns (sr_hle_test_ge_thread(1), #4276), so what they pin (PSP cells, queue
+ * rules, signal and finish callbacks, the timing model's microseconds, named stops) is checked
+ * through the thread's own plumbing. Left out: test_ge_list_stops_for_a_stronger_thread and
+ * test_ge_stopped_run_keeps_the_list_totals, whose subject is how the synchronous path gives way, and
+ * test_ge_set_callback_full_table_refuses, which runs no list and wants its line said once a run. */
+static void test_ge_suite_on_the_ge_thread(void) {
+    static void (*const tests[])(void) = {
+        test_kernel_import_sweep_ge_head, test_ge_blocking_sync_waits_for_stalled_list,
+        test_ge_sync_ids_match_psp, test_ge_enqueue_refuses_misaligned_addresses,
+        test_ge_enqueue_busy_on_active_list, test_ge_enqueue_busy_uses_the_paused_resume_address,
+        test_ge_signal_jump_call_ret, test_ge_signal_handler_dispatch,
+        test_ge_list_call_ret_faults_and_long_runs, test_ge_block_transfer_unmeasured_stride_is_named,
+        test_ge_signal_depth_origin_stall,
+        test_ge_break_continue, test_ge_completion_timing, test_ge_finish_callback_reports,
+        test_ge_finish_callbacks_do_not_nest, test_ge_finish_callback_thread_exit,
+        test_ge_finish_callback_waits_for_interrupts, test_ge_queued_lists_run_in_order,
+        test_ge_timing_blocking_sync_cannot_wait, test_ge_timing_sync_on_a_due_completion,
+        test_ge_timing_masked_sync_on_a_due_completion,
+        test_ge_enqueue_busy_while_drawing,
+        test_ge_update_stall_unknown_id, test_ge_guest_sentinel, test_ge_sprite_subpixel_corners,
+        test_ge_unset_callback_refuses_out_of_range_ids,
+        test_ge_consumed_list_ignores_late_stall_address, test_ge_stall_alias_across_call_return,
+        test_ge_stall_alias_linear_from_uncached_list, test_ge_linear_filter_stays_inside_region,
+        test_ge_raster_cells_match_psp, test_ge_weight_cells_match_psp,
+        test_ge_alpha_only_clear_keeps_colour_under_dither,
+        test_ge_depth_bounds_and_through_z_match_psp, test_ge_mip_cells_software_contract,
+        test_ge_mip_cells_match_psp, test_ge_clut_mip_cells_match_psp,
+        test_ge_block_transfer_span_atomicity, test_ge_block_transfer_vram_mirror,
+        test_ge_depth_span_stays_inside_vram, test_ge_reads_vram_under_the_status_word,
+    };
+    const int before = s_failures;
+    if (!sr_hle_test_ge_thread(1)) {
+        expect(0, "GE thread: the GE tests can run on it");
+        return;
+    }
+    for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) tests[i]();
+    GeThreadStats stats;
+    ge_thread_stats(&stats);
+    expect(sr_hle_test_ge_thread(0) == 1 && stats.lists > 100u,
+           "GE thread: the GE tests handed it their lists");
+    if (s_failures != before)
+        fprintf(stderr, "(the %d failures above came from the GE tests on the GE thread)\n",
+                s_failures - before);
+}
+
 static int hle_selftest_main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--psp-oracle") == 0)
         return run_psp_oracle(argc, argv);
@@ -87637,6 +88712,21 @@ static int hle_selftest_main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--rtc-rfc2822-local") == 0) {
         test_rtc_rfc2822_local();
         fprintf(stderr, "rtc-rfc2822-local: %d checks, %d failures\n", s_checks, s_failures);
+        free(g_mem_base);
+        return s_failures ? 1 : 0;
+    }
+
+    if (argc > 1 && strcmp(argv[1], "--ge-thread") == 0) {
+        test_ge_thread_runs_beside_the_guest();
+        test_ge_thread_scenario_matches_the_synchronous_path();
+        test_ge_thread_scheduler_collects_signals();
+        test_ge_thread_gates_wait_for_the_list();
+        if (argc <= 2 || strcmp(argv[2], "scenario") != 0) {   /* ThreadSanitizer: no guest fibers */
+            test_ge_thread_full_queue_lets_a_stronger_thread_run();
+            test_ge_suite_on_the_ge_thread();
+        }
+        ge_thread_report(stderr);
+        fprintf(stderr, "ge-thread: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
     }
@@ -88068,7 +89158,14 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_finish_callback_thread_exit();
     test_ge_finish_callback_waits_for_interrupts();
     test_ge_queued_lists_run_in_order();
+    test_ge_thread_runs_beside_the_guest();
+    test_ge_thread_scenario_matches_the_synchronous_path();
+    test_ge_thread_scheduler_collects_signals();
+    test_ge_thread_gates_wait_for_the_list();
+    test_ge_thread_full_queue_lets_a_stronger_thread_run();
     test_ge_timing_blocking_sync_cannot_wait();
+    test_ge_timing_sync_on_a_due_completion();
+    test_ge_timing_masked_sync_on_a_due_completion();
     test_ge_enqueue_busy_while_drawing();
     test_volatile_mem_output_preflight();
     test_osk_parameter_sizes();
@@ -88222,6 +89319,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_replay_restore_reloads_depth_from_vram();
     test_ge_reads_vram_under_the_status_word();
     test_ge_texture_decode_notes_the_capture();
+    test_ge_suite_on_the_ge_thread();
     test_dcache_maintenance_notifies_renderer();
     test_inline_dcache_op_notifies_renderer();
     test_dcache_writeback_all_cached_store_reaches_the_uncached_alias();
@@ -88600,6 +89698,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_pad_vblank_deadline();
     test_pad_late_through_the_boundary();
     test_pad_latency_charges_reads_to_new_frames();
+    test_pad_latency_counts_only_accepted_presents();
     test_volatile_partition_allocator();
     test_late_prx_unload_keeps_module_owned_objects();
     test_guest_player_unload_leaves_no_threads_or_queues();
@@ -88614,6 +89713,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_wc_display_multi_count_signed();
     test_wc_display_getmode_and_start_cb();
     test_ace_load_skip_wait_only_where_the_stock_call_blocks();
+    test_ace_load_skip_declines_in_alarm();
     test_ace_load_skip_wait_lets_a_lower_priority_thread_run();
     test_ace_load_skip_wait_stops_once_it_paces_updates();
     test_psmf_rejected_stream_names_the_boundary();
@@ -88657,6 +89757,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_route_read_widths_hold_for_their_reads_on_a_starved_host();
     test_route_stick_reaches_the_guest_through_the_controller_sample();
     test_ace_stick_remap_reaches_the_guest_only_from_the_live_stick();
+    test_ace_stick_telemetry_with_recorded_input();
     test_route_recording_carries_the_stick_from_log_to_replay();
 
     check_coroutine_lifecycle();

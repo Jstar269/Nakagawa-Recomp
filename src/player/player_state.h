@@ -420,6 +420,12 @@ typedef enum {
                                   (follow the window), 1 = 16:9, 2 = 21:9, 3 = 32:9. Shown only when
                                   Widescreen is on; the line carries wideshape=<shape> after smart2d,
                                   before cull, only when Widescreen is on and a fixed shape is chosen */
+    PLAYER_PART_LATENCY,       /* low latency (#2299, section 10.26): 0 off, 1 on. Host presentation only;
+                                  off in a fresh file and in every preset. It reaches the runtime as
+                                  SR_LOW_LATENCY (NkRuntimeConfig.low_latency), not in the SR_ACE line */
+    PLAYER_PART_HDR,           /* HDR output (#2298, section 10.27): 0 off, or the luminance of white in
+                                  cd/m2 (200, 300 or 400). Host presentation only; off in a fresh file and in
+                                  every preset. It reaches the runtime as SR_HDR (NkRuntimeConfig.hdr_nits) */
     PLAYER_PART_COUNT
 } PlayerEnhancedPart;
 
@@ -478,6 +484,7 @@ typedef struct {
     char name[128];        /* the folder's own name */
     size_t textures;       /* the textures it lists, replacements and "leave alone" lines alike */
     size_t notes;          /* what it holds that this build reads and does not apply */
+    size_t missing;        /* the images it names that are not in it; counted for a title's page only */
     char error[256];       /* why it was refused, when !ok */
     char other_game[16];   /* refused as made for another game: the first disc ID its [games] lists */
 } PlayerTexturePackInfo;
@@ -1768,6 +1775,9 @@ struct PlayerApp {
     NkFsr1Refusal fsr1_session_refusal;
     int twin_session_preset;         /* only a preset that requested full colour for this launch */
     NkTwinRefusal twin_session_refusal;
+    /* What the last session that asked said of each optional display part: 1 it runs here, -1 this
+       display or graphics driver cannot (the part's row says so), 0 not asked in this player session. */
+    int8_t display_option[NK_DISPLAY_OPTION_COUNT];
     uint16_t render_effects;
     char render_effects_text[384];
     uint16_t render_effects_hidden;
@@ -2822,6 +2832,9 @@ int player_ssaa_factor(int value, int render_scale);
  * part's own sentence, or at PLAYER_SSAA_GUARD_SCALE and above the warning for 4x
  * (PLAYER_SSAA_WARNING) or the cost line for 4x anyway (PLAYER_SSAA_ANYWAY_SENTENCE). */
 const char *player_ssaa_sentence(int value, int render_scale);
+/* An optional display part's sentence: the part's own, or, once a session found that this display
+ * or graphics driver cannot do it, one that says so. NULL for any other part. */
+const char *player_display_part_sentence(const PlayerApp *app, int part);
 #define PLAYER_SSAA_WARNING \
     "About 16 times the graphics work at this resolution; may stutter. Runs at 2x; pick 4x anyway."
 #define PLAYER_SSAA_ANYWAY_SENTENCE \
@@ -2877,8 +2890,10 @@ const char *player_settings_title_pack(const PlayerSettings *settings, const cha
  * image: an image that is missing or does not decode is skipped when the game draws it. */
 bool player_texture_pack_inspect(const char *path, const char *disc_id,
                                  PlayerTexturePackInfo *out);
-/* A title's texture pack (its Enhanced page). Choosing reads the pack first: one that fails is
- * refused with a TEXTURE_PACK_REFUSED message and nothing changes; one that reads is stored and
+/* A title's texture pack (its Enhanced page). Choosing takes the pack in `path`, or the one in the
+ * places nk_texrepl_find_pack looks below it (a memory stick's PSP/TEXTURES/<disc ID>, a folder it was
+ * unpacked in), kept where it is, and reads it first: one that fails is refused with a
+ * TEXTURE_PACK_REFUSED message and nothing changes; one that reads is stored and
  * the title's Texture pack part is set On. Returns whether it was stored. Removing forgets the
  * folder (the folder itself is untouched) and returns the part to the library's. */
 bool player_app_set_title_pack(PlayerApp *app, int game_index, const char *path);

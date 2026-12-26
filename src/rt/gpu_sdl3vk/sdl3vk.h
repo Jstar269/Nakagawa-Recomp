@@ -62,6 +62,68 @@ bool sdl3vk_raise_window(void);
  * count == 0. */
 int sdl3vk_pick_present_mode(int vsync, const int *available, int count);
 
+/* Low latency (SR_LOW_LATENCY, #2299). The scheduler paces the guest, so a present never waits for
+ * the display; but a FIFO (VSync) display that once fell behind keeps showing every frame a period
+ * or more late, for as long as the two run at the same rate. With VK_KHR_present_wait the presenter
+ * knows which presents have reached the screen, and skips one when a frame stays queued. */
+enum { SDL3VK_LOW_LATENCY_OFF = 0,
+       SDL3VK_LOW_LATENCY_ON,
+       SDL3VK_LOW_LATENCY_MEASURE };   /* count the queue and skip nothing: the "before" figure */
+/* "off" (or NULL, or empty), "on", "measure"; -1 for anything else. */
+int sdl3vk_parse_low_latency(const char *value);
+
+/* How this run's presents are watched. */
+typedef enum Sdl3VkLatencyPath {
+    SDL3VK_LATENCY_NONE = 0,       /* not asked for */
+    SDL3VK_LATENCY_UNAVAILABLE,    /* asked for; the device or its driver cannot */
+    SDL3VK_LATENCY_PRESENT_WAIT    /* VK_KHR_present_id and VK_KHR_present_wait */
+} Sdl3VkLatencyPath;
+/* The path for a device that lists `count` extension names (pure, Vulkan-free): PRESENT_WAIT needs
+ * both extensions and both of their features. */
+Sdl3VkLatencyPath sdl3vk_pick_latency_path(bool asked, const char *const *extensions, int count,
+                                           bool present_id, bool present_wait);
+Sdl3VkLatencyPath sdl3vk_latency_path(void);
+
+/* Decides which presents to skip (pure). `waiting` is how many earlier presents have not reached
+ * the screen. A count that never falls below n for a whole window of presents is n frames of
+ * standing delay, unless it is how long the compositor takes, or where in its period the display is
+ * asked, which drifts when the two rates differ a little. A skip tells them apart: only a queue is
+ * shorter right after it. A count a skip did not lower at once becomes `floor` and is left alone for
+ * as long as the swapchain lives. */
+#define SDL3VK_QUEUE_WINDOW 60u   /* presents judged together, about a second */
+#define SDL3VK_QUEUE_SETTLE 8u    /* presents ignored after a skip, whose own gap lowers the count */
+#define SDL3VK_QUEUE_CHECK 16u    /* presents after those that say whether the skip lowered it */
+typedef struct Sdl3VkQueueDrain {
+    unsigned settle, seen;   /* presents still ignored; presents judged in this window */
+    unsigned low, before;    /* the lowest count in this window, and in the one before it */
+    unsigned stood;          /* windows in a row the count has stood above the floor without rising */
+    unsigned last, again;    /* the count the last skip lowered; 1: it had been lowered from there before */
+    unsigned floor, tried;   /* the display path's own count; the count the last skip was made at */
+    unsigned sum, tried_sum; /* the counts of this window added up, and of the one that decided the skip */
+    unsigned due;            /* a skip is decided and waits for a present at that count */
+} Sdl3VkQueueDrain;
+/* 1 when this present is to be skipped. Start with a zeroed state for each swapchain. */
+int sdl3vk_queue_drain_step(Sdl3VkQueueDrain *drain, unsigned waiting);
+/* Presents skipped by Low latency since sdl3vk_init. */
+uint64_t sdl3vk_latency_skipped(void);
+
+/* HDR10 output (SR_HDR, #2298): the finished SDR window, encoded for an HDR10 swapchain with white at
+ * a fixed luminance (hdr_pass.h). "off" (or NULL, or empty) is 0, a whole number of cd/m2 from
+ * SDL3VK_HDR_NITS_MIN to _MAX is itself, anything else -1. */
+#define SDL3VK_HDR_NITS_MIN 80
+#define SDL3VK_HDR_NITS_MAX 500
+int sdl3vk_parse_hdr(const char *value);
+/* The HDR10 pair among a surface's (format, colour space) pairs (pure, Vulkan values as plain ints
+ * like the picker below): A2B10G10R10, else A2R10G10B10, in HDR10_ST2084 with TRANSFER_DST, or -1. */
+int sdl3vk_pick_hdr10_pair(int count, const int *formats, const int *color_spaces,
+                           const unsigned *features);
+typedef enum Sdl3VkHdrState {
+    SDL3VK_HDR_NONE = 0,       /* not asked for */
+    SDL3VK_HDR_UNAVAILABLE,    /* asked for; the window shows SDR */
+    SDL3VK_HDR_ON
+} Sdl3VkHdrState;
+Sdl3VkHdrState sdl3vk_hdr_state(void);
+
 /* Swapchain pre-transform and extent for a surface (pure, Vulkan-free like the picker above).
  * `supported` and `current` are VkSurfaceTransformFlagsKHR bit masks as plain ints (1 =
  * identity, 2 = rotate 90, 8 = rotate 270, and the mirrored rotations 0x20 and 0x80), and
@@ -297,8 +359,8 @@ void sdl3vk_set_audio_active_cb(int (*cb)(void));
  * when the window system reports that it holds the thread (Windows' move/size loop, seen as
  * SDL's live-resize expose); it must only set state and stop the audio device. Any may be NULL. */
 void sdl3vk_set_pump_observer(void (*enter)(void), void (*held)(void), void (*leave)(void));
-/* Whether an enhancement build's 60 FPS logic has fallen behind, and its rate in updates/s
- * (sr_enhancement_logic_slowed in the runtime). With a query that answers yes the presenter
+/* Whether an enhancement build's 60 FPS logic has fallen behind, and its rate in updates
+ * per 60 VBLANKs (sr_enhancement_logic_slowed in the runtime). With a query that answers yes the presenter
  * shows a notice whether or not the HUD is on: in the HUD while it shows, else through the UI
  * pass (below), else in a box of its own at the top left. A HUD that is on but does not fit the
  * window counts as not showing. The box needs a window of at least 240x22 pixels. */
@@ -307,8 +369,8 @@ void sdl3vk_set_logic_slowed_cb(int (*cb)(unsigned *rate));
  * the window's thread, once per press, not while the on-screen keyboard has the keys. NULL (the
  * default) leaves F2 doing nothing. */
 void sdl3vk_set_savestate_key_cb(void (*cb)(void));
-/* That notice's words for a rate in updates/s ("60 FPS logic: 52/s - SLOWED"), as the HUD and
- * the UI pass show them; returns `out`. */
+/* That notice's words for a rate in updates per 60 VBLANKs ("60 FPS logic: 52/60 - SLOWED"), as the
+ * HUD and the UI pass show them; returns `out`. The presenter's own box fits 28 characters. */
 const char *sdl3vk_logic_notice_text(char *out, size_t cap, unsigned rate);
 
 /* Ace Mode's in-game UI pass (src/rt/gpu_sdl3vk/ace_ui.h). Called on every present, after the
@@ -332,7 +394,7 @@ typedef struct {
     uint32_t image_index;
     uint64_t swapchain_gen;
     int logic_slowed;             /* the HUD is off and the logic has fallen behind: show it */
-    unsigned logic_rate;          /* its rate in updates/s */
+    unsigned logic_rate;          /* its rate in updates per 60 VBLANKs */
     struct OskHitMap *keyboard_hits; /* optional output in swapchain pixels */
 } Sdl3VkUiPass;
 void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame));

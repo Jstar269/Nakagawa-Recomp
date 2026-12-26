@@ -305,17 +305,24 @@ preset that sets it), sets the preset back to **Custom**, which uses your settin
 
 The Graphics preset and Play mode stay above six tabs on Settings > Enhanced and on a game's **Enhanced options**
 page: **Picture** (Texture filtering, Widescreen, Sharper enlarging, Texture pack, Full 32-bit colour, Supersampling,
-Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth and Crisp system text), **Motion** (Smooth motion and Frame
-pacing), **Sound** (Clean pitched sound and Unclipped sound), **Controls** (Stick dead zone), **On-screen** (Speed
+Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth, Crisp system text and HDR output), **Motion** (Smooth motion, Low
+latency and Frame pacing), **Sound** (Clean pitched sound and Unclipped sound), **Controls** (Stick dead zone), **On-screen** (Speed
 readout and Game badge), and **Advanced** (Finer patches, Wider culling, Loading speed, Late pad sampling and Soft
 shadows). Each option is one row: move between rows with Up and Down, change the focused row's value with Left and
 Right, or click the value you want. A panel on the right gives the focused option's value, description and caveats.
 On a game's page, inherited values are shown as `Library (value)` in muted text and an override is highlighted.
-Ace-only options carry a tag; options that cannot apply as the page stands stay visible but dimmed, with the reason
-in the panel. A game's **Texture pack folder** and **Remove texture pack** rows are the last rows of Picture.
+Ace-only and Experimental options carry a tag; options that cannot apply as the page stands stay visible but dimmed,
+with the reason in the panel. A game's **Texture pack folder** and **Remove texture pack** rows are the last rows of Picture.
 
 **Widescreen** shows more of a game's 3D scene on a screen wider than 16:9. Objects a game skips off screen can pop
 in at the edges. With **Smooth motion** on, Widescreen is unavailable.
+
+**HDR output** (Experimental) shows a game's normal picture on an HDR display, with white at the brightness you
+choose. Turn HDR on in your system's display settings first; without it the option has no effect, and its panel says so after a game has run.
+
+**Low latency** (Experimental) skips a frame when finished frames stay in line for the display, so what you see
+follows your input sooner. It needs **VSync** and a graphics driver that tells when a frame was shown; after a game has run without one,
+the option's panel says that it has no effect.
 
 To speed up silent disc reads, open **Advanced > Loading speed** and choose **Automatic**. Choose it on the library
 page for all games or on a game's page for that game. Enhanced and Ace can both use it. Loading speed defaults
@@ -351,16 +358,20 @@ preset-refusal note for that part.
 
 A texture pack replaces a game's textures with sharper images while the game plays in Enhanced or Ace. Nakagawa
 ships no pack and downloads none: a pack is a folder you made yourself or got from a community for your game, in
-the layout PSP emulators use (a `textures.ini` and PNG files named for the textures they replace). A folder that
-holds a `textures.zip` is read from that ZIP.
+the layout PSP emulators use (a `textures.ini` and PNG or DDS files named for the textures they replace). A folder
+that holds a `textures.zip` is read from that ZIP. An image can be any size up to 2048 pixels a side. DDS files are
+read in DXT1, DXT3, DXT5, BC7 and plain 24 or
+32-bit colour.
 
 Texture replacement is **Experimental** and off until you choose a pack or turn it on. Performance and the
 absence of regressions with a real game and pack have not been measured.
 
 1. Put the pack's folder anywhere on your PC.
 2. On the game's page, open **Enhanced options** and choose **Texture pack folder**. Pick the folder that holds the
-   `textures.ini`, the PNG files or the `textures.zip`. The row then shows the folder's name and how many textures
-   it lists, and **Texture pack** turns on for that game.
+   `textures.ini`, the image files or the `textures.zip`. You can also pick a memory stick folder that has the pack in
+   `PSP/TEXTURES/<disc ID>`, or the folder the pack was unpacked into: Nakagawa finds the pack there and uses it in
+   place. The row then shows the folder's name and how many textures it lists, and **Texture pack** turns on for that
+   game. If the pack names images it doesn't hold, the row says how many.
 3. Play the game in Enhanced or Ace. In Authentic, the pack is not used.
 
 Choose an ordinary filesystem folder. On Windows, device-namespace paths and paths with a reserved name such as
@@ -426,9 +437,10 @@ files (its own texture scaling works while the game draws and writes no files), 
    changes one of the smaller copies of a texture it stores at several sizes (a mip level), the dump replaces the
    file it wrote for that copy. A file you edited, or one another program saved, is never replaced. To be safe,
    turn **Dump textures** off and copy the folder before you edit its files.
-3. Enlarge the PNG files with your upscaler, a whole number from 2 to 6 times their size (the same on both sides),
-   with no side over 2048 pixels, keeping each file's name: a 512-pixel side can grow 4 times at most. A texture
-   the game stores at several sizes is saved but not replaced yet, so enlarging its files changes nothing
+3. Enlarge the PNG files with your upscaler, to any size with no side over 2048 pixels, keeping each file's name: a
+   512-pixel side can grow 4 times at most. A texture the game stores at several sizes is saved as one file for each
+   size, the smaller ones ending in `_1`, `_2` and so on. Enlarge all of them by the same amount, or enlarge the first
+   and delete the rest: Nakagawa then makes the smaller ones from it
    ([the limits](ENHANCEMENT_CONTRACT.md#1012-texture-replacement)). Delete the files you don't want to change.
 4. Choose that folder as the game's texture pack (the game's **Enhanced options** > **Texture pack folder**).
 

@@ -840,11 +840,37 @@ static int s_wing_x0, s_wing_x1;  /* canvas columns that pass may write, inclusi
 
 volatile int g_sr_vram_read_pending;
 
-void sr_vram_mark_renderer_pending(void) {
-    g_sr_vram_read_pending = 1;
+/* ---- The GE's owner thread (#4276; the contract is in ge_shared.h) --------------------------
+ * ge.c holds only the flag and the gate, so every program that links it has them; the thread
+ * itself is ge_thread.c's, and a program without it never sets the flag. */
+int g_ge_thread_busy;
+static _Thread_local int s_ge_thread_current;
+static void (*s_ge_thread_wait)(GeThreadWait why);
+static void (*s_ge_thread_fatal)(void);
+
+void ge_thread_set_owner_hooks(void (*wait)(GeThreadWait why), void (*fatal)(void)) {
+    s_ge_thread_wait = wait;
+    s_ge_thread_fatal = fatal;
+}
+void ge_thread_adopt_current(void) { s_ge_thread_current = 1; }
+int ge_thread_is_current(void) { return s_ge_thread_current; }
+
+void ge_thread_gate_slow(GeThreadWait why) {
+    if (!s_ge_thread_current && s_ge_thread_wait) s_ge_thread_wait(why);
 }
 
+/* Whether a CPU access to VRAM must take the checked path. While the GE thread owns the GE every
+ * one must, so neither thread clears the flag then. A store of the value it holds is left out:
+ * guest code on the runtime thread reads it on every VRAM access. */
+static void ge_set_vram_read_pending(int pending) {
+    if (g_ge_thread_busy) pending = 1;
+    if (g_sr_vram_read_pending != pending) g_sr_vram_read_pending = pending;
+}
+
+void sr_vram_mark_renderer_pending(void) { ge_set_vram_read_pending(1); }
+
 void ge_set_gpu_hooks(const GeGpuHooks *h) {
+    ge_thread_gate(GE_THREAD_WAIT_STATE);
     s_gpu = h;
 }
 const GeGpuHooks *ge_get_gpu_hooks(void) { return s_gpu; }
@@ -876,6 +902,7 @@ void ge_clut_load_extent(uint32_t *last_bytes, uint32_t *max_bytes) {
 uint32_t ge_state_serial(void) { return s_ge_state_serial; }
 void ge_state_note_external_write(void) { s_ge_state_serial++; }
 void sr_gpu_vram_dirty(uint32_t addr, uint32_t bytes) {
+    ge_thread_gate(GE_THREAD_WAIT_CACHE);
     if (s_gpu && s_gpu->vram_dirty) s_gpu->vram_dirty(addr, bytes);
 }
 
@@ -945,6 +972,7 @@ uint64_t sr_movie_rows_hash(uint32_t addr, uint32_t stride, uint32_t fmt, uint32
 static uint64_t s_movie_dropped;   /* notes dropped because every slot was held (stats line) */
 
 void sr_movie_set_tracking(int on) {
+    ge_thread_gate(GE_THREAD_WAIT_STATE);
     s_movie_tracking = on ? 1 : 0;
     if (!on) memset(s_movie_notes, 0, sizeof(s_movie_notes));
 }
@@ -963,6 +991,7 @@ uint64_t sr_movie_clock(void) { return s_movie_clock; }
 void sr_movie_note_picture(uint32_t owner, uint32_t addr, uint32_t stride, uint32_t fmt,
                            uint32_t width, uint32_t height) {
     if (!s_movie_tracking) return;
+    ge_thread_gate(GE_THREAD_WAIT_STATE);
     uint32_t canon, bytes;
     if (!movie_span(addr, stride, fmt, width, height, &canon, &bytes)) return;
     SrMoviePicture *slot = NULL;
@@ -986,6 +1015,7 @@ void sr_movie_note_picture(uint32_t owner, uint32_t addr, uint32_t stride, uint3
 }
 
 void sr_movie_forget_owner(uint32_t owner) {
+    ge_thread_gate(GE_THREAD_WAIT_STATE);
     for (int i = 0; i < SR_MOVIE_NOTES; i++)
         if (s_movie_notes[i].seq && s_movie_notes[i].owner == owner) s_movie_notes[i].seq = 0;
 }
@@ -1141,6 +1171,7 @@ static void ge_state_init(void) {
 
 uint32_t ge_get_cmd(uint32_t cmd) {
     if (cmd > 0xffu) return 0u;
+    ge_thread_gate(GE_THREAD_WAIT_STATE);
     if (!s_ge_inited) ge_state_init();
     return s_ge_command[cmd];
 }
@@ -1360,7 +1391,7 @@ int ge_zbuf_prepare_current(void) {
 static void ge_zbuf_note_write(void) {
     if (!s_zbuf_guest_valid) return;
     s_zbuf_guest_dirty = 1;
-    g_sr_vram_read_pending = 1;
+    ge_set_vram_read_pending(1);
 }
 
 void ge_zbuf_note_external_write(void) {
@@ -1388,10 +1419,22 @@ void ge_zbuf_invalidate_guest_span(uint32_t addr, uint32_t bytes) {
 static void ge_vram_coherence_failure(const char *code, const char *sentence) {
     fprintf(stderr, "SEMANTIC_BOUNDARY: %s; %s\n", code, sentence);
     fflush(stderr);
+    /* The process ends on the thread that runs the guest, whose state the exit handlers read. */
+    if (s_ge_thread_current && s_ge_thread_fatal) s_ge_thread_fatal();
     exit(EXIT_FAILURE);
 }
 
+static int ge_vram_pending_now(void) {
+    return s_zbuf_guest_dirty || (s_gpu && s_gpu->vram_pending && s_gpu->vram_pending());
+}
+
+void ge_thread_set_busy(int busy) {
+    g_ge_thread_busy = busy;
+    ge_set_vram_read_pending(busy ? 1 : ge_vram_pending_now());
+}
+
 void sr_ge_vram_read_prepare(uint32_t physical_addr, uint32_t width) {
+    ge_thread_gate(GE_THREAD_WAIT_VRAM_READ);
     if (s_zbuf_guest_dirty && ge_zbuf_range_overlaps(physical_addr, width) &&
         !ge_zbuf_materialize_current())
         ge_vram_coherence_failure("VRAM_DEPTH_WRITEBACK_FAILED",
@@ -1400,11 +1443,11 @@ void sr_ge_vram_read_prepare(uint32_t physical_addr, uint32_t width) {
         ge_vram_coherence_failure("VRAM_RENDERER_READBACK_FAILED",
                                   "renderer-owned VRAM could not be materialized for a CPU read yet.");
 
-    g_sr_vram_read_pending = s_zbuf_guest_dirty ||
-        (s_gpu && s_gpu->vram_pending && s_gpu->vram_pending());
+    ge_set_vram_read_pending(ge_vram_pending_now());
 }
 
 void sr_ge_vram_write_prepare(uint32_t physical_addr, uint32_t width) {
+    ge_thread_gate(GE_THREAD_WAIT_VRAM_WRITE);
     uint32_t canonical = sr_vram_cpu_aperture(physical_addr)
                        ? sr_vram_cpu_address(physical_addr) : SR_PHYS(physical_addr);
     if (s_zbuf_guest_dirty && ge_zbuf_range_overlaps(canonical, width) &&
@@ -1455,6 +1498,7 @@ static void ge_note_scanout_cpu_write(uint32_t addr, uint32_t bytes) {
 }
 
 void sr_ge_vram_write_commit(uint32_t physical_addr, uint32_t width) {
+    ge_thread_gate(GE_THREAD_WAIT_VRAM_WRITE);
     uint32_t canonical = sr_vram_cpu_aperture(physical_addr)
                        ? sr_vram_cpu_address(physical_addr) : SR_PHYS(physical_addr);
     if (s_zbuf_guest_valid && ge_zbuf_range_overlaps(canonical, width)) {
@@ -1466,8 +1510,7 @@ void sr_ge_vram_write_commit(uint32_t physical_addr, uint32_t width) {
     if (s_scanout_cpu_watch.first && !s_scanout_cpu_watch.written && !s_ge_capture_own_store)
         ge_note_scanout_cpu_write(canonical, width);
     sr_gpu_vram_dirty(physical_addr, width);
-    g_sr_vram_read_pending = s_zbuf_guest_dirty ||
-        (s_gpu && s_gpu->vram_pending && s_gpu->vram_pending());
+    ge_set_vram_read_pending(ge_vram_pending_now());
 }
 
 uint16_t *ge_zbuf_ptr(void) {
@@ -1781,8 +1824,7 @@ static const uint8_t *ge_vram_quiet_bytes(uint32_t addr, uint32_t bytes) {
         if (s_gpu && s_gpu->vram_read &&
             !(s_gpu->vram_read_quiet && s_gpu->vram_read_quiet(canonical, bytes)))
             return NULL;
-        g_sr_vram_read_pending = s_zbuf_guest_dirty ||
-            (s_gpu && s_gpu->vram_pending && s_gpu->vram_pending());
+        ge_set_vram_read_pending(ge_vram_pending_now());
     }
     return SR_HOST(addr);
 #endif
@@ -2109,6 +2151,7 @@ static uint32_t ge_video_canonical(uint32_t addr) {
 
 void sr_video_frame_note(uint32_t addr, uint32_t bytes) {
     if (!bytes) return;
+    ge_thread_gate(GE_THREAD_WAIT_STATE);
     const uint32_t lo = ge_video_canonical(addr);
     const uint32_t hi = lo + bytes < lo ? UINT32_MAX : lo + bytes;
     int slot = -1;
@@ -2143,6 +2186,7 @@ static void (*s_texdump_exit)(void);
 void sr_texdump_exit_hook(void (*finish)(void)) { s_texdump_exit = finish; }
 
 void sr_texdump_exit_finish(void) {
+    ge_thread_gate(GE_THREAD_WAIT_END);
     void (*finish)(void) = s_texdump_exit;
     s_texdump_exit = NULL;
     if (finish) finish();
@@ -2560,6 +2604,7 @@ static void tnl_gestat_print(uint32_t frame);   /* the GPU T&L section */
 static void ge_scene_frame_begins(uint32_t frame);
 
 void ge_set_frame(uint32_t frame) {
+    ge_thread_gate(GE_THREAD_WAIT_VBLANK);
     ge_capture_configure();
     ge_transition_trace_configure();
     /* Arm the opt-in instruction trace and store watch, then carry the delivered vblank
@@ -3520,6 +3565,26 @@ static int pixel_in_bounds(int x, int y) {
     return x >= 0 && x < raster_columns() && y >= 0 && y < 272 &&
            x >= ge.scis_x1 && x <= ge.scis_x2 && y >= ge.scis_y1 && y <= ge.scis_y2;
 }
+
+/* The pixels pixel_in_bounds() accepts, as one rectangle with inclusive bounds; empty when x1 < x0
+ * or y1 < y0. A loop that visits only these pixels writes what a loop over the whole primitive
+ * writes, because every other pixel is refused before it is read or written (#3407, path 5). */
+static void pixel_bounds_rect(int *x0, int *y0, int *x1, int *y1) {
+    if (__builtin_expect(s_wing != NULL, 0)) {
+        *x0 = s_wing_x0;
+        *x1 = s_wing_x1;
+    } else {
+        int columns = raster_columns() - 1;
+        *x0 = ge.scis_x1 > 0 ? ge.scis_x1 : 0;
+        *x1 = ge.scis_x2 < columns ? ge.scis_x2 : columns;
+    }
+    *y0 = ge.scis_y1 > 0 ? ge.scis_y1 : 0;
+    *y1 = ge.scis_y2 < 271 ? ge.scis_y2 : 271;
+}
+
+/* Sprite pixels whose colour was computed (selftest only: the scissor clamp of #3407). */
+static uint64_t s_sprite_shaded_px;
+uint64_t ge_sprite_selftest_shaded_pixels(void) { return s_sprite_shaded_px; }
 
 static uint32_t read_fb_raw(int x, int y) {
     if (__builtin_expect(s_wing != NULL, 0)) return s_wing->color[WING_PX(x, y)];
@@ -6359,7 +6424,11 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
         if (wc && !wa && !ge.dither_enable && fb_write_mask_native() == 0u &&
             fill_rect_clear_rgb8888(xa, ya, xb, yb, p1))
             return;
-        for (int y=ya; y<yb; y++) for (int x=xa; x<xb; x++)
+        int cx0, cy0, cx1, cy1;
+        pixel_bounds_rect(&cx0, &cy0, &cx1, &cy1);
+        int cxa = xa > cx0 ? xa : cx0, cxb = xb < cx1 + 1 ? xb : cx1 + 1;
+        int cya = ya > cy0 ? ya : cy0, cyb = yb < cy1 + 1 ? yb : cy1 + 1;
+        for (int y=cya; y<cyb; y++) for (int x=cxa; x<cxb; x++)
             put_px_rgba(x, y, p1->r, p1->g, p1->b, p1->a);
         return;
     }
@@ -6418,9 +6487,19 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
                 ge.scis_x1, ge.scis_y1, ge.scis_x2, ge.scis_y2);
     }
 
-    for (int y = ya; y < yb; y++) {
+    /* Only the pixels put_px_rgba_tested would accept are shaded: the sprite's rectangle clipped to
+     * the scissor and the target (pixel_bounds_rect), as a triangle's bounding box already is. Each
+     * pixel's texture coordinate is still taken from the sprite's own corner, so the pixels
+     * written are the same (#3407, path 5). With SR_GESTAT on, the counters shade() keeps (alpha
+     * test failures, fog, texture alpha) count only those pixels, as for a triangle. */
+    int cx0, cy0, cx1, cy1;
+    pixel_bounds_rect(&cx0, &cy0, &cx1, &cy1);
+    int cxa = xa > cx0 ? xa : cx0, cxb = xb < cx1 + 1 ? xb : cx1 + 1;
+    int cya = ya > cy0 ? ya : cy0, cyb = yb < cy1 + 1 ? yb : cy1 + 1;
+    for (int y = cya; y < cyb; y++) {
         float fv = v_start + (float)(y - ya) * v_dir;
-        for (int x = xa; x < xb; x++) {
+        s_sprite_shaded_px += cxb > cxa ? (uint64_t)(cxb - cxa) : 0u;
+        for (int x = cxa; x < cxb; x++) {
             float u = u_start + (float)(x - xa) * u_dir;
             int r, g, b, a;
             if (!shade(u, fv, rho2, spr_auto16, sq, fog, p1->r, p1->g, p1->b, p1->a, &r, &g, &b, &a)) continue;
@@ -7493,6 +7572,18 @@ void ge_scene_set_consumer(GeSceneConsumer fn, void *user) {
     ge_scene_dump_end(0);
     s_scene_fn = fn;
     s_scene_user = user;
+}
+
+const char *ge_thread_refusal(void) {
+    ge_capture_configure();
+    ge_transition_trace_configure();
+    if (g_ge_capture_active || (s_capture_path && !s_capture_done)) return "a GE capture";
+    if (s_draw_observer) return "a draw observer";
+    if (s_tr_enabled > 0) return "the transition trace";
+    if (s_scene_fn && s_scene_fn != ge_scene_probe) return "a scene consumer";
+    if (s_motion_tap) return "a motion tap";
+    if (sr_ge_texture_sample_hook) return "the movie texture measurement";
+    return NULL;
 }
 
 /* Where vertex `i` of a recorded draw lies, with the record's vertex format: 0 when its index
@@ -8923,11 +9014,12 @@ uint32_t ge_run_list(uint32_t addr, int resume) {
     }
     uint64_t profile_started = ge_cpu_profile_begin();
     unsigned long t0 = wall_ms();
-    const int rt_phase_saved = sr_rt_phase;
-    sr_rt_phase = SR_RT_PHASE_GE;
+    /* The phase names what the runtime thread is doing, so the GE thread leaves it alone. */
+    const int rt_phase_saved = s_ge_thread_current ? 0 : sr_rt_phase;
+    if (!s_ge_thread_current) sr_rt_phase = SR_RT_PHASE_GE;
     uint32_t next_addr = ge_run_list_inner(addr, resume);
     if (g_ge_capture_active) ge_capture_note_run_end(next_addr, g_ge_list_commands);
-    sr_rt_phase = rt_phase_saved;
+    if (!s_ge_thread_current) sr_rt_phase = rt_phase_saved;
     if (perf_started) sr_perf_ge_cpu(perf_started);
     if (sr_perf_enabled && s_cpu_profile) {
         uint64_t transform_after = s_cpu_profile_stats.primitive_profile_phase[GE_PRIM_PROFILE_TRANSFORM].ns;
@@ -10194,6 +10286,7 @@ static uint64_t ge_vram_capture_digest(const uint8_t *bytes, size_t size) {
 int ge_vramdump_write(const char *directory, uint32_t vblank,
                       uint32_t display_addr, uint32_t display_stride,
                       uint32_t display_format) {
+    ge_thread_gate(GE_THREAD_WAIT_PRESENT);
     char image_name[64], image_path[1024], sidecar_path[1024];
     FILE *image = NULL, *sidecar = NULL;
     uint32_t clut_command, clut_bytes, clut_format, clut_stride;

@@ -12,7 +12,10 @@
 #undef NDEBUG
 #endif
 #include <assert.h>
+#include <math.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* #2151: the same request/capability policy the running presenter uses, with synthetic query
@@ -84,9 +87,168 @@ static void test_missing_device_features(void) {
  *
  * Exit codes: 0 = all captures byte-exact and validation-clean; 77 = SKIP (no Vulkan or
  * no validation layer installed); 1 = a capture/policy/validation failure. */
+/* Low latency's path (#2299), from fake device extension lists: present-wait only with both
+ * extensions and both features, whatever else the device lists. */
+static void test_latency_path(void) {
+    static const char *const both[] = {"VK_KHR_swapchain", "VK_KHR_present_wait", "VK_KHR_present_id"};
+    static const char *const no_wait[] = {"VK_KHR_present_id", "VK_NV_low_latency2", "VK_AMD_anti_lag"};
+    static const char *const no_id[] = {"VK_KHR_present_wait"};
+    static const char *const later[] = {"VK_KHR_present_id2", "VK_KHR_present_wait2"};
+    assert(sdl3vk_pick_latency_path(true, both, 3, true, true) == SDL3VK_LATENCY_PRESENT_WAIT);
+    assert(sdl3vk_pick_latency_path(false, both, 3, true, true) == SDL3VK_LATENCY_NONE);
+    assert(sdl3vk_pick_latency_path(true, both, 3, false, true) == SDL3VK_LATENCY_UNAVAILABLE);
+    assert(sdl3vk_pick_latency_path(true, both, 3, true, false) == SDL3VK_LATENCY_UNAVAILABLE);
+    assert(sdl3vk_pick_latency_path(true, both, 2, true, true) == SDL3VK_LATENCY_UNAVAILABLE);
+    assert(sdl3vk_pick_latency_path(true, no_wait, 3, true, true) == SDL3VK_LATENCY_UNAVAILABLE);
+    assert(sdl3vk_pick_latency_path(true, no_id, 1, true, true) == SDL3VK_LATENCY_UNAVAILABLE);
+    assert(sdl3vk_pick_latency_path(true, later, 2, true, true) == SDL3VK_LATENCY_UNAVAILABLE);
+    assert(sdl3vk_pick_latency_path(true, NULL, 0, true, true) == SDL3VK_LATENCY_UNAVAILABLE);
+    assert(sdl3vk_parse_low_latency(NULL) == SDL3VK_LOW_LATENCY_OFF);
+    assert(sdl3vk_parse_low_latency("") == SDL3VK_LOW_LATENCY_OFF);
+    assert(sdl3vk_parse_low_latency("off") == SDL3VK_LOW_LATENCY_OFF);
+    assert(sdl3vk_parse_low_latency("on") == SDL3VK_LOW_LATENCY_ON);
+    assert(sdl3vk_parse_low_latency("measure") == SDL3VK_LOW_LATENCY_MEASURE);
+    assert(sdl3vk_parse_low_latency("1") == -1);
+}
+
+/* HDR10's swapchain pair (#2298), from fake surface lists: a 10-bit format in the ST 2084 colour
+ * space that can take a copy, blue-high first; nothing else is HDR10. And SR_HDR's words. */
+static void test_hdr_pick(void) {
+    enum { A2R10 = 58, A2B10 = 64, BGRA8 = 44, RGBA16F = 97 };
+    enum { SRGB = 0, SCRGB = 1000104002, HDR10 = 1000104008, HLG = 1000104010 };
+    enum { COPY = 0x8000 };   /* VK_FORMAT_FEATURE_TRANSFER_DST_BIT */
+    static const int formats[] = { BGRA8, A2R10, A2B10, A2B10, RGBA16F };
+    static const int both[] = { SRGB, HDR10, SRGB, HDR10, SCRGB };
+    static const int red_high[] = { SRGB, HDR10, SRGB, HLG, SCRGB };
+    static const int sdr[] = { SRGB, SRGB, SRGB, HLG, SCRGB };
+    static const int wrong_format[] = { HDR10, SRGB, SRGB, SRGB, HDR10 };
+    static const unsigned all[] = { COPY, COPY, COPY, COPY, COPY };
+    static const unsigned no_copy[] = { COPY, COPY, COPY, 0x80, COPY };
+    assert(sdl3vk_pick_hdr10_pair(5, formats, both, all) == 3);
+    assert(sdl3vk_pick_hdr10_pair(3, formats, both, all) == 1);   /* a list read in part */
+    assert(sdl3vk_pick_hdr10_pair(5, formats, both, no_copy) == 1);
+    assert(sdl3vk_pick_hdr10_pair(5, formats, red_high, all) == 1);
+    assert(sdl3vk_pick_hdr10_pair(5, formats, sdr, all) == -1);
+    assert(sdl3vk_pick_hdr10_pair(5, formats, wrong_format, all) == -1);
+    assert(sdl3vk_pick_hdr10_pair(0, formats, both, all) == -1);
+    assert(sdl3vk_pick_hdr10_pair(5, NULL, both, all) == -1);
+    assert(sdl3vk_parse_hdr(NULL) == 0 && sdl3vk_parse_hdr("") == 0 && sdl3vk_parse_hdr("off") == 0);
+    assert(sdl3vk_parse_hdr("200") == 200 && sdl3vk_parse_hdr("80") == 80 && sdl3vk_parse_hdr("500") == 500);
+    static const char *const bad[] = { "79", "501", "on", "200nits", "-200", " 200", "20000000200", "0" };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) assert(sdl3vk_parse_hdr(bad[i]) == -1);
+}
+
+/* A FIFO display for the skip rule: frames made every `period` ms, one shown at each display
+ * vblank, and each known to be shown `path` ms after that vblank (the compositor's own delay). The
+ * display stops for `hitch` ms after a second, which leaves frames queued, and each frame is made up
+ * to `jitter` ms early or late, the same way every run. Returns the mean delay
+ * from making a frame to its vblank over the last `tail` frames, in ms; *skipped counts skips. */
+static double drain_display_jitter(double period, double display, double path, double hitch, double jitter,
+                                   bool drain, int frames, int tail, unsigned *skipped) {
+    enum { DRAIN_FRAMES_MAX = 36000, QUEUE_MAX = 3 };   /* ten minutes; the images a FIFO swapchain can hold beside the one shown */
+    static double shown_at[DRAIN_FRAMES_MAX];
+    Sdl3VkQueueDrain d;
+    memset(&d, 0, sizeof d);
+    int made = 0;
+    double last_vblank = 0.0, sum = 0.0;
+    int summed = 0;
+    *skipped = 0;
+    assert(frames <= DRAIN_FRAMES_MAX);
+    uint32_t random = 1u;
+    for (int k = 0; k < frames; k++) {
+        random = random * 1664525u + 1013904223u;
+        const double now = 0.4 + (double)k * period +
+                           jitter * ((double)(random >> 16) / 32767.5 - 1.0);
+        unsigned waiting = 0, queued = 0;
+        for (int i = made - 1; i >= 0 && shown_at[i] + path > now; i--) {
+            waiting++;
+            if (shown_at[i] > now) queued++;
+        }
+        if (drain && sdl3vk_queue_drain_step(&d, waiting)) { (*skipped)++; continue; }
+        if (queued >= QUEUE_MAX) continue;   /* DISPLAY_BUSY, as without the part */
+        double at = ceil(now / display) * display;
+        if (at <= last_vblank + display / 2) at = last_vblank + display;
+        if (hitch > 0.0 && at >= 1000.0 && at < 1000.0 + hitch) at = ceil((1000.0 + hitch) / display) * display;
+        shown_at[made++] = last_vblank = at;
+        if (k >= frames - tail) { sum += at - now; summed++; }
+    }
+    return summed ? sum / summed : 0.0;
+}
+
+static double drain_display(double period, double display, double path, double hitch, bool drain,
+                            int frames, int tail, unsigned *skipped) {
+    return drain_display_jitter(period, display, path, hitch, 0.0, drain, frames, tail, skipped);
+}
+
+/* A display a little faster than the game, asked some ms after its vblank (the review of #2299): the
+ * two drift past each other, so the count goes up and down once a beat with nothing queued. Skipping
+ * shortens nothing there, so for ten minutes at most three frames are skipped while that is learned,
+ * whatever the path and the jitter. */
+static void test_queue_drain_drift(void) {
+    const double psp = 1000.0 / 59.94;
+    static const double rates[] = { 59.97, 60.0, 60.05, 60.08, 60.2, 60.5, 61.0 };
+    unsigned skipped = 0;
+    for (size_t r = 0; r < sizeof rates / sizeof rates[0]; r++)
+        for (int path = 0; path <= 30; path++)
+            for (int jitter = 0; jitter <= 1; jitter++) {
+                const double display = 1000.0 / rates[r];
+                (void)drain_display_jitter(psp, display, path, 0.0, jitter, true, 36000, 600, &skipped);
+                if (skipped > 3) {
+                    fprintf(stderr, "low latency: %u frames skipped on a %.2f Hz display that keeps up, "
+                                    "path %d ms, jitter %d ms (want 3 at most)\n", skipped, rates[r], path,
+                            jitter);
+                    abort();
+                }
+            }
+    /* A queue a hitch left is still taken away through the same path and jitter. */
+    for (int path = 0; path <= 30; path += 3) {
+        const double held = drain_display_jitter(psp, psp, path, 60.0, 1.0, false, 7200, 600, &skipped);
+        const double drained = drain_display_jitter(psp, psp, path, 60.0, 1.0, true, 7200, 600, &skipped);
+        assert(held > drained + 0.9 * psp && drained < 1.2 * psp && skipped <= 3);
+    }
+}
+
+static void test_queue_drain(void) {
+    const double psp = 1000.0 / 59.94;
+    unsigned skipped = 0;
+    /* A display that keeps up: nothing is ever skipped. */
+    (void)drain_display(psp, 1000.0 / 60.0, 0.0, 0.0, true, 3600, 600, &skipped);
+    assert(skipped == 0);
+    /* One hitch on a display at the game's own rate: without the part the two frames it left
+     * queued are never made up; with it one skip takes each away, and none follows. */
+    const double held = drain_display(psp, psp, 0.0, 60.0, false, 3600, 600, &skipped);
+    assert(skipped == 0 && held > 2.0 * psp);
+    const double drained = drain_display(psp, psp, 0.0, 60.0, true, 3600, 600, &skipped);
+    assert(drained < psp && skipped == 2);
+    /* A compositor that shows every frame two periods late is no queue: one try finds that out,
+     * and the frames are left alone from then on. With a hitch as well, only the queue goes. */
+    (void)drain_display(psp, psp, 2.0 * psp + 1.0, 0.0, true, 7200, 600, &skipped);
+    assert(skipped == 1);
+    const double both = drain_display(psp, psp, 2.0 * psp + 1.0, 60.0, true, 3600, 600, &skipped);
+    assert(both < psp && skipped == 3);
+    /* A display a hair slower than the game fills up by itself, and is drained again. */
+    const double near = drain_display(psp, 1000.0 / 59.93, 0.0, 60.0, false, 7200, 1200, &skipped);
+    const double near_drained = drain_display(psp, 1000.0 / 59.93, 0.0, 60.0, true, 7200, 1200, &skipped);
+    assert(near > 2.0 * psp && near_drained < psp && skipped <= 5);
+    /* At 59 Hz or 50 Hz the queue fills as fast as it is drained: nothing is gained, nothing is
+     * made worse, and the skips stay few. */
+    for (int hz = 50; hz <= 59; hz += 9) {
+        const double slow = drain_display(psp, 1000.0 / hz, 0.0, 0.0, false, 7200, 3600, &skipped);
+        const double with = drain_display(psp, 1000.0 / hz, 0.0, 0.0, true, 7200, 3600, &skipped);
+        assert(with <= slow + 0.01 && skipped <= 20);
+    }
+    /* A 30 FPS game on the same display never queues. */
+    (void)drain_display(2.0 * psp, psp, 0.0, 60.0, true, 3600, 600, &skipped);
+    assert(skipped == 0);
+}
+
 int main(void) {
     sr_perf_init();
     test_missing_device_features();
+    test_latency_path();
+    test_queue_drain();
+    test_queue_drain_drift();
+    test_hdr_pick();
     /* Settings consumers that need no window: SR_VSYNC picks the swapchain
      * present mode, SR_RESOLUTION_SCALE/SR_GPU_SCALE pick the render scale. */
     /* Swapchain transform and extent (Android rotation): the presenter never pre-rotates its

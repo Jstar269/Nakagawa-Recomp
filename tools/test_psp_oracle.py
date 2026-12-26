@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213},
+                         | {204, 206, 207, 208, 209, 212, 213},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -5183,6 +5183,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 # The 2026-12-22 (UTC) hle-io-open-cells (#2811) and cpu-edges (#3915) runs of
                 # f9cb9ff68 and cd8d0a20f, XMB context, three launches each on a boot of its own.
                 "PSP-HLE-IO-OPEN-001", "PSP-CPU-EDGES-001",
+                # The 2026-12-23 (UTC) hle-io-names run of 1ee181287 (#5619 to #5622, boot 357, XMB context).
+                "PSP-HLE-IO-NAMES-001",
                 # The 2026-12-23 (UTC) hle-hprm-keys run of e8f96af26 (#5678, boot 358, XMB context).
                 "PSP-HLE-HPRM-002",
             },
@@ -7397,6 +7399,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #2811: rows named in the k_hle_ioc_* tables; HleIoOpenCellsProbeTests checks them.
         ("hle-io-open-cells", 208, "hle_io_open_cells", None,
          "HLE_CASE_IO_OPEN_CELLS", "PSP-HLE-IO-OPEN-001"),
+        # #5619 to #5622: rows named in tables; HleIoNamesProbeTests checks them.
+        ("hle-io-names", 212, "hle_io_names", None,
+         "HLE_CASE_IO_NAMES", "PSP-HLE-IO-NAMES-001"),
         # #5678: rows written by one helper per call; HleHprmKeysProbeTests checks them.
         ("hle-hprm-keys", 213, "hle_hprm_keys", "hle_hprm_imports.S",
          "HLE_CASE_HPRM_KEYS", "PSP-HLE-HPRM-002"),
@@ -7623,6 +7628,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         "sceIoWriteAsync", "sceIoPollAsync", "sceIoWaitAsync",
         # hle-io-open-cells: the flash0: asynchronous seeks.
         "sceIoLseekAsync", "sceIoLseek32Async",
+        # hle-io-names: the calls it measures on its own ms0: folder.
+        "sceIoRename", "sceIoOpenAsync", "sceIoChdir", "sceIoChstat",
         # hle-hprm-keys: the random-number pair, the matrix read and the power tick.
         "sceKernelUtilsMt19937Init", "sceKernelUtilsMt19937UInt", "sceGeGetMtx", "scePowerTick",
         "sceNetInit", "sceNetTerm", "sceNetInetInit", "sceNetInetTerm",
@@ -8070,6 +8077,11 @@ class HleMeasureProbeTests(unittest.TestCase):
         for writer in ("hle_step(", "hle_write(", "hle_record(", "hle_skip("):
             self.assertNotIn(writer, probe[pdp_start:pdp_end])
         pdp_lines = (probe.count("\n", 0, pdp_start), probe.count("\n", 0, pdp_end))
+        # hle-io-names' rows make several calls each; HleIoNamesProbeTests checks that every
+        # function that records a row writes the row's step before its first call.
+        ion_start = probe.index("#define HLE_ION_DIR ")
+        ion_lines = (probe.count("\n", 0, ion_start),
+                     probe.count("\n", 0, probe.index("#endif", ion_start)))
         checked = 0
         unstepped: list[str] = []
         for index, line in enumerate(lines):
@@ -8077,6 +8089,8 @@ class HleMeasureProbeTests(unittest.TestCase):
                 continue
             if self.PROTOTYPE_LINE_RE.fullmatch(line):
                 continue  # a whole-line prototype, not a call
+            if ion_lines[0] <= index <= ion_lines[1]:
+                continue  # inside a row that has written its step (above)
             if pdp_lines[0] <= index <= pdp_lines[1]:
                 continue  # called only after its cell's step (above)
             if callback_lines[0] <= index <= callback_lines[1] and callback_clock_line in line:
@@ -8133,7 +8147,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         })
 
     def test_every_loop_is_bounded_except_the_module_stop_park(self) -> None:
-        self.assertEqual(self.probe.count("while ("), 2)
+        self.assertEqual(self.probe.count("while ("), 3)
+        self.assertIn("while (poll == 1 && w[1] < HLE_ION_POLL_CAP)", self.probe)
         self.assertIn("while (!s_hle_stop_requested)", self.probe)
         self.assertIn("while (offset < length)", self.probe)
         self.assertIn("for (uint32_t i = 0; i < HLE_POLL_ITERATIONS; i++) {", self.probe)
@@ -8195,6 +8210,9 @@ class HleMeasureProbeTests(unittest.TestCase):
                           # hle-io-open-cells: its ms0: file before a missing-file row, on a setup
                           # failure and in the cleanup, then its own host0: file.
                           "HLE_IOC_FILE", "HLE_IOC_FILE", "HLE_IOC_FILE", "HLE_IOC_HOST_FILE",
+                          # hle-io-names: its own files before a row, the read-only file the
+                          # PSP refuses to remove, then the cleanup.
+                          "k_hle_ion_files[i]", "HLE_ION_A", "k_hle_ion_files[i]",
                           # hle-io-trunc: its ms0: file, then the same file again (the cell).
                           "HLE_IT_PATH", "HLE_IT_PATH"])
         issues = probe_source(self.fixture / "probe_hle_issues.c")
@@ -17886,6 +17904,49 @@ class HleIoSeekMemoryStickSetupAndCleanupTests(unittest.TestCase):
         self.assertNotIn("while (", body)
 
 
+class HleIoNamesProbeTests(unittest.TestCase):
+    """CASE=hle-io-names (212, PSP-HLE-IO-NAMES-001) in probe_hle_measure.c (#5619 to #5622)."""
+
+    section: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        probe = probe_source(fixture / "probe_hle_measure.c")
+        start = probe.rindex("#if PSP_ORACLE_CASE == HLE_CASE_IO_NAMES\n")
+        cls.section = _c_code(probe[start:probe.index("#endif /* HLE_CASE_IO_NAMES */", start)])
+
+    def test_the_streams_rows_match_the_probes_tables(self) -> None:
+        for prefix, expected in (("io-rename", parse_golden.HLE_IO_NAMES_RENAMES),
+                                 ("io-openasync", parse_golden.HLE_IO_NAMES_ASYNCS),
+                                 ("io-path", parse_golden.HLE_IO_NAMES_PATHS)):
+            with self.subTest(prefix=prefix):
+                names = re.findall(rf'\{{"({prefix}-[a-z0-9-]+)"', self.section)
+                self.assertEqual(tuple(n for n in names if not n.startswith("io-rename-dir")), expected)
+
+    def test_every_row_writes_its_step_before_its_first_call(self) -> None:
+        recording = 0
+        for name, body in _c_function_bodies(self.section).items():
+            if "hle_record(" not in body or name == "hle_ion_list":
+                continue  # hle_ion_list: a loop writes its rows' steps; the open before it runs under the row before
+            recording += 1
+            with self.subTest(function=name):
+                first = re.search(r"\b(?:sceIo\w+|sceKernelDelayThread)\s*\(", body)
+                self.assertIn("hle_step(", body[:first.start()] if first else body)
+        self.assertGreaterEqual(recording, 8)
+
+    def test_only_the_probes_own_folder_is_written(self) -> None:
+        self.assertIn('#define HLE_ION_DIR "ms0:/NKIOSK04"\n', self.section)
+        named = set(re.findall(r'"((?:ms|fatms|flash|disc|umd|host|irda)\d*:[^"\n]*)"', self.section))
+        outside = {path for path in named if "NKIOSK04" not in path.upper()}
+        # The name on another device that the PSP refuses, the top folder, which is only read, and
+        # the current directory put back at the end.
+        self.assertEqual(outside, {"host0:/nk_io_names.txt", "ms0:/", "ms0:", "host0:/"})
+        for call in ("sceIoOpen", "sceIoMkdir", "sceIoRmdir", "sceIoRemove", "sceIoRename", "sceIoChstat"):
+            for top in ('"ms0:/"', '"ms0:"', '"host0:/"'):
+                self.assertNotIn(f"{call}({top}", self.section)
+
+
 class HleHprmKeysProbeTests(unittest.TestCase):
     """CASE=hle-hprm-keys (213, PSP-HLE-HPRM-002) in probe_hle_measure.c (#5678)."""
 
@@ -23482,6 +23543,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
             ("hle-io-open-cells", "PSP-HLE-IO-OPEN-001", "MEASURED"),
             ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),
+            ("hle-io-names", "PSP-HLE-IO-NAMES-001", "MEASURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),

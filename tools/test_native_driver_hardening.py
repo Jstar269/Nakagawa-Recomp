@@ -276,6 +276,8 @@ int gui_stop_requested(void) {{ return 0; }}
 int gui_quit_requested(void) {{ return 0; }}
 void gui_shutdown(void) {{ g_gui_shutdown_calls++; }}
 int ge_capture_exit_due(void) {{ return 0; }}
+int g_ge_thread_busy;
+void ge_thread_gate_slow(GeThreadWait why) {{ (void)why; }}
 void ge_capture_exit_set_deferred(int deferred) {{ (void)deferred; }}
 /* No GE, so no texture dump to finish where the run ends (ge.c, ge_shared.h). */
 void sr_texdump_exit_finish(void) {{}}

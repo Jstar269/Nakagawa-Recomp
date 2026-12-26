@@ -139,6 +139,7 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/cheats.c \
               src/core/nk_cheats.c \
               src/rt/ge_capture.c \
+              src/rt/ge_thread.c \
               src/rt/vfpu_interp.c \
               $(HLE_SRCS) src/rt/audio_resample.c src/rt/flash0_font.c \
               src/rt/mp3_bridge.c \
@@ -172,6 +173,7 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/gpu_sdl3vk/tex_scale.c \
               src/rt/gpu_sdl3vk/glyph_recon.c \
               src/rt/texrepl.c \
+              src/rt/texrepl_dds.c \
               src/core/nk_zip.c \
               src/core/nk_psp_inflate.c \
               third_party/xbrz/xbrz.c \
@@ -179,6 +181,7 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/gpu_sdl3vk/ace_smooth.c \
               src/rt/gpu_sdl3vk/ace_hud.c \
               src/rt/gpu_sdl3vk/fsr1_pass.c \
+              src/rt/gpu_sdl3vk/hdr_pass.c \
               src/rt/gpu_sdl3vk/anime4k_pass.c \
               src/core/nk_shared_helpers.c \
               src/core/nk_input_profile.c \
@@ -235,12 +238,13 @@ HLE_INCLUDES := -Isrc/rt/atrac3p -Isrc/rt/atrac3p/libavcodec -Isrc/rt/atrac3p/li
 
 # The Vulkan GE renderer, with Ace Smooth's HUD mask (ace_hud.c), texture scaling (tex_scale.c)
 # and the xBRZ scaler it runs (third_party/xbrz, GPL-3.0, see its PROVENANCE.md), and texture
-# replacement (texrepl.c, #1880, which reads ZIP packs through nk_zip.c and its inflater), and sharp
+# replacement (texrepl.c, #1880, which reads ZIP packs through nk_zip.c and its inflater and DDS
+# images through texrepl_dds.c, #2580), and sharp
 # game text (glyph_recon.c, #2110). Every build that compiles ge_gpu.c takes all of them.
 # tex_scale.c names soft-shadow textures by an HMAC over the runtime's SHA-256 (vfpu_tables.c),
 # which the runtime's own RT_SRCS already carry.
 GEGPU_SRCS := src/rt/gpu_sdl3vk/ge_gpu.c $(GE_RENDERER_ADAPTER) src/rt/gpu_sdl3vk/ace_hud.c src/rt/gpu_sdl3vk/tex_scale.c \
-              src/rt/gpu_sdl3vk/glyph_recon.c third_party/xbrz/xbrz.c src/rt/texrepl.c \
+              src/rt/gpu_sdl3vk/glyph_recon.c third_party/xbrz/xbrz.c src/rt/texrepl.c src/rt/texrepl_dds.c \
               src/core/nk_zip.c src/core/nk_psp_inflate.c src/rt/vfpu_tables.c
 
 # Everything needed to LINK src/rt/gpu_sdl3vk/sdl3vk.c, in one place. sdl3vk.c
@@ -258,7 +262,7 @@ GEGPU_SRCS := src/rt/gpu_sdl3vk/ge_gpu.c $(GE_RENDERER_ADAPTER) src/rt/gpu_sdl3v
 # Ace Mode's run switch (src/rt/ace.c) decides whether the device asks for anisotropic filtering.
 # Its event pump runs through sr_coro_call_on_thread_stack (src/rt/sr_coro.c), which Android
 # needs for JNI; a selftest without coroutines calls straight through it.
-SDL3VK_SRCS := src/rt/gpu_sdl3vk/sdl3vk.c src/rt/gpu_sdl3vk/fsr1_pass.c src/rt/fbcap_policy.c src/rt/fbcap.c src/rt/videorec.c src/rt/sr_coro.c src/rt/ace.c \
+SDL3VK_SRCS := src/rt/gpu_sdl3vk/sdl3vk.c src/rt/gpu_sdl3vk/hdr_pass.c src/rt/gpu_sdl3vk/fsr1_pass.c src/rt/fbcap_policy.c src/rt/fbcap.c src/rt/videorec.c src/rt/sr_coro.c src/rt/ace.c \
                src/core/nk_shared_helpers.c src/core/nk_input_profile.c src/core/nk_json.c $(PLAYER_PLATFORM_SRC)
 
 $(BUILD_DIR)/atrac3p_%.o: src/rt/atrac3p/%.c src/rt/recomp.h $(RUNTIME_PROFILE_STAMP)
@@ -309,6 +313,7 @@ PORTABLE_CORE_SRCS := src/rt/recomp.c \
                       $(PGF_BACKEND_SRC) \
                       src/rt/savedata.c \
                       src/rt/ge.c \
+                      src/rt/ge_thread.c \
                       src/rt/h264_null.c \
                       src/rt/sr_coro.c \
                       src/rt/sched.c
