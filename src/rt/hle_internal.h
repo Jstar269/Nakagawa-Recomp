@@ -398,6 +398,10 @@ typedef struct {
     uint8_t videoStreamDim[128][2], audioStreamChannels[128];
     uint32_t audioChannels, audioFrequency;
     uint32_t videoCodec, videoStreamNum, audioCodec, audioStreamNum, playMode, playSpeed;
+    /* Since the play mode was set: updates, pictures handed out, and how many of those were new
+     * (psmf_mode_picture_due).  againPixels is the last new one, rows packed, to hand out again. */
+    uint64_t modeUpdates, modePictures, modeAdvances;
+    uint8_t *againPixels; uint32_t againWidth, againHeight, againBpp; int againPixelMode;
     uint32_t pixelMode, loopStatus, warmup, breakRequested, stoppedAfterStart; int64_t currentPts, durationPts, presentationBase;
     SrPsmfProducer *producer;
     struct { uint32_t lba, size; } source;
@@ -555,6 +559,13 @@ typedef struct {
     uint32_t bufferValidBytes;    /* bytes available for decode in the ring */
     uint32_t bufferHeaderSize;    /* physical header prefix; becomes zero after first wrap */
     int bufferState;              /* ATRAC_STATE_* */
+    int leadSamples;              /* decoded samples before the track's first (atrac_file_sample), 0 = not known */
+    int dataOverrun;              /* the data chunk claims more bytes than the RIFF or the buffer holds */
+    int riffTooSmall;             /* it claims more than the RIFF holds, there or not (#5930) */
+    int linearWarmPending;        /* whole or halfway buffer: warm the decoder up before the next output */
+    uint32_t ringWarmFrames;      /* ring: frames to decode and drop before the next output */
+    int streamWraps;              /* ring: loop refills queued and not yet reached */
+    uint32_t streamWrapEnd;       /* ring: file offset the first queued loop refill follows */
     /* Host-side FIFO view of the same guest ring. The PSP stream may split one
      * encoded frame across the physical end; keeping the valid bytes in FIFO
      * order lets the decoder consume that lawful split without rereading the
@@ -1453,6 +1464,7 @@ extern DirFd s_dirfds[64];
 extern int64_t s_closed_res[64];
 extern IoAsyncState s_closed_async_state[64];
 extern uint64_t s_io_dispatch_epoch;
+extern uint32_t s_io_async_pending;   /* descriptors whose async.state is IO_ASYNC_PENDING */
 extern uint64_t s_io_async_sequence;
 extern IoCwd s_io_cwds[64];
 IoCwd *io_cwd_find(uint32_t thread_uid, int create);
@@ -1885,6 +1897,7 @@ static inline void hle_fd_release(Fd *f, int preserve_std_kind) {
     if (f->pgd) sr_pgd_free(f->pgd);
     free(f->truncated_bytes);
     if (f->host) fclose(f->host);
+    if (f->async.state == IO_ASYNC_PENDING) s_io_async_pending--;
     memset(f, 0, sizeof(*f));
     if (preserve_std_kind && kind == FD_KIND_STD) {
         f->kind = FD_KIND_STD;

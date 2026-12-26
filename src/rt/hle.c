@@ -341,6 +341,35 @@ HleEntry *hle_find(uint32_t nid) {
     return result;
 }
 
+/* sr_syscall's lookup: the entry this NID's slot held last time, else hle_find. A game polls the same
+ * few imports, and a search behind the registry's lock cost more than the calls it found (#4665).
+ * An entry is never moved or removed once registered, and only a found one is kept, so a slot that
+ * names the NID is always right. Only the scheduler's host thread, which runs every guest thread,
+ * reads and writes the slots. */
+#define HLE_RECENT_SLOTS 256u
+static HleEntry *s_hle_recent[HLE_RECENT_SLOTS];
+
+static HleEntry *hle_find_import(uint32_t nid) {
+    HleEntry **slot = &s_hle_recent[nid % HLE_RECENT_SLOTS];
+    if (*slot && (*slot)->nid == nid) return *slot;
+    HleEntry *e = hle_find(nid);
+    if (e) *slot = e;
+    return e;
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+/* The number of registered entries hle_find_import does not find, whether the slot was empty, held
+ * another NID or held it already. */
+int sr_hle_test_import_lookup_misses(void) {
+    int misses = 0;
+    for (int round = 0; round < 2; round++)
+        for (int i = 0; i < s_hle_n; i++)
+            misses += hle_find_import(s_hle[i].nid) != &s_hle[i] ||
+                      hle_find_import(s_hle[i].nid) != &s_hle[i];
+    return misses;
+}
+int sr_hle_test_import_lookup_unknown(uint32_t nid) { return hle_find_import(nid) == NULL; }
+#endif
+
 /* ---- kernel object UID + user-memory bump allocator ---- */
 
 /* Single shared UID pool matching PPSSPP: uid = 0x110, 0x111, ... incrementing by 1.
@@ -3728,6 +3757,7 @@ DirFd s_dirfds[64];
 int64_t s_closed_res[64];
 IoAsyncState s_closed_async_state[64];
 uint64_t s_io_dispatch_epoch;
+uint32_t s_io_async_pending;
 uint64_t s_io_async_sequence;
 static atomic_uint s_io_raw_device_boundary_reported;
 static atomic_uint s_io_std_handle_unmeasured_reported;
@@ -3793,6 +3823,7 @@ void hle_fd_init(void) {
     memset(s_closed_async_state, 0, sizeof(s_closed_async_state));
     memset(s_io_cwds, 0, sizeof(s_io_cwds));
     s_io_dispatch_epoch = 0;
+    s_io_async_pending = 0;
     s_io_async_sequence = 0;
     atomic_store_explicit(&s_io_raw_device_boundary_reported, 0u, memory_order_release);
     atomic_store_explicit(&s_io_std_handle_unmeasured_reported, 0u, memory_order_release);
@@ -4570,6 +4601,8 @@ static const char *hle_watchdog_nid_name(uint32_t nid) {
 }
 
 void sr_hle_init(void) {
+    /* Every import comes here: once ready, a load is enough. */
+    if (atomic_load_explicit(&s_hle_init_state, memory_order_acquire) == 2) return;
     int expected = 0;
     if (!atomic_compare_exchange_strong_explicit(&s_hle_init_state, &expected, 1,
                                                   memory_order_acq_rel, memory_order_acquire)) {
@@ -4871,7 +4904,7 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         sr_import_nid = import_nid_saved;
         return ret;
     }
-    HleEntry *e = hle_find(nid);
+    HleEntry *e = hle_find_import(nid);
     if (hle_log_on()) {
         /* Deduplicate: only log each (thread, nid) pair once to avoid drowning
          * in thousands of identical SuspendIntr/ResumeIntr lines. */

@@ -94,6 +94,7 @@
     X("SR_EXPECT_DATA_FILE_COUNT", "number", "unset", "hle_thread_selftest.c", "Expected data-file count the title-config self-test compares with sr_title_config_expected_data_file_count().") \
     X("SR_EXPECT_HLE_DIAGNOSTICS", "string", "unset", "hle_thread_selftest.c", "Expected HLE diagnostics state that the title-config self-test compares against.") \
     X("SR_EXPERIMENTAL_60HZ", "string", "unset (the stock 30 Hz game logic)", "ace.c", "Exactly 1 runs an enhancement-package build's 60 FPS game logic (read by the code tools/codegen.py generates for that build); a Lite build fixes it to 0.") \
+    X("SR_FAST_FORWARD_SPEED", "number", "3", "sched.c", "How many times normal speed fast forward runs at in an Enhanced or Ace run, 2 to 8; a number outside that takes the nearest.") \
     X("SR_FBDIAG", "flag-presence", "off", "hle_display.c", "Prints a FRAMEBUF MISMATCH warning when the presented buffer differs from the GE draw target.") \
     X("SR_FBDUMP", "number", "off", "ge.c,hle_display.c", "Frame count (vcount) from which a framebuffer dump is captured; also enables the GE list snapshot.") \
     X("SR_FBSNAP", "number", "0 (off)", "debug.h,ge.c,hle_display.c", "Takes periodic framebuffer snapshots; a value below 2 selects 40 snapshots, otherwise the value is the snapshot count.") \
@@ -147,6 +148,7 @@
     X("SR_GPU_DEPTH_REF", "path", "unset (no reference check)", "gpu_sdl3vk/ge_gpu_selftest.inc", "Reference file for the coherence self-test's host-depth case: a depth=32-off run writes its depth readback hash, a depth=32 run at the same scale checks it.") \
     X("SR_GPU_DST_READ", "string", "unset (the interlock where the device has it, else the snapshot)", "gpu_sdl3vk/sdl3vk.c", "Destination-read path (snapshot or interlock) of shader blends and stencil; a path the device lacks is refused, an unknown value gets the default.") \
     X("SR_GPU_GE", "flag-nonzero", "off (software GE)", "gui.c", "Enables the GPU GE renderer when set to a non-empty value other than 0.") \
+    X("SR_GPU_LIVE_SCALE_REF", "path", "unset (the live-scale cases fail)", "gpu_sdl3vk/ge_gpu_selftest.inc", "Prefix of the coherence self-test's live-scale reference files: live-scale-ref writes PREFIX.sN at fixed scale N, live-scale checks against them.") \
     X("SR_GPU_LOG", "flag-nonzero", "off", "gpu_sdl3vk/ge_gpu.c", "Enables verbose logging in the Vulkan GE backend and also turns on its statistics.") \
     X("SR_GPU_NORTT", "flag-nonzero", "off", "gpu_sdl3vk/ge_gpu.c", "When nonzero, changes how a texture sourced from a render target is bound in the GPU path.") \
     X("SR_GPU_PIPELINE_CACHE", "string", "on", "gpu_sdl3vk/ge_gpu.c", "Vulkan GE pipeline cache in <data root>/cache/gegpu: unset, empty, 1 or on keeps it; 0 or off turns it off; another value is refused (no cache).") \

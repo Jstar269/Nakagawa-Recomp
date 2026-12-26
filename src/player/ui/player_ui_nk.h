@@ -815,6 +815,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED,    /* Background, Balanced, Fastest */
     PLAYER_UI_SETTINGS_CHOOSE_TEXPACK,       /* a title's Enhanced page: pick its pack's folder */
     PLAYER_UI_SETTINGS_REMOVE_TEXPACK,       /* a title's Enhanced page: forget its pack */
+    PLAYER_UI_SETTINGS_STEP_RENDER_SCALE,    /* a title's Enhanced page: its render scale, by choice_index
+                                                (1 on, -1 back) */
     PLAYER_UI_SETTINGS_EDIT_NICKNAME,        /* the nickname editor (#2197) */
     PLAYER_UI_SETTINGS_TOGGLE_DISCORD,       /* Settings > Online and developer (#2259) */
     PLAYER_UI_SETTINGS_TOGGLE_ACHIEVEMENTS,  /* RetroAchievements opt-in (#1316) */
@@ -863,7 +865,7 @@ typedef enum {
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
    single row-to-group table used by the page and its native screen fixture. Its length is checked
    against PLAYER_PART_COUNT in both translation units that build it. */
-#define PLAYER_UI_ENHANCED_ROWS 23
+#define PLAYER_UI_ENHANCED_ROWS 24
 typedef enum {
     PLAYER_UI_ENHANCED_GROUP_PICTURE = 0,
     PLAYER_UI_ENHANCED_GROUP_MOTION,
@@ -898,7 +900,8 @@ const char *player_ui_enhanced_group_label(PlayerUiEnhancedGroup group);
     X(PLAYER_PART_CULL, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
     X(PLAYER_PART_LOAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
     X(PLAYER_PART_PAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
-    X(PLAYER_PART_SHADOW, PLAYER_UI_ENHANCED_GROUP_ADVANCED)
+    X(PLAYER_PART_SHADOW, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
+    X(PLAYER_PART_FF_SPEED, PLAYER_UI_ENHANCED_GROUP_ADVANCED)
 typedef struct {
     int part;                   /* PlayerEnhancedPart; rows are in visual, not enum, order */
     PlayerUiEnhancedGroup group;
@@ -1013,6 +1016,8 @@ typedef struct {
     bool texpack_chosen;
     const char *texpack_value;      /* "HD pack · 1,204 textures", "None" */
     const char *texpack_sentence;
+    /* A title's page only: its Render scale row's value ("Library (2x)", "3x"), or NULL for no row. */
+    const char *render_scale_value;
     const char *controller_line;    /* "Keyboard ready" or the pad's name */
     const char *saves_folder;
     const char *notice;             /* a settings notice (a failed save), or NULL */
@@ -1691,6 +1696,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_GAME_MUSIC = 0x455Eu,       /* Settings: a game's own clip on its page */
     PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE = 0x455Au,   /* a title's Enhanced page: Texture pack folder */
     PLAYER_UI_ID_SETTINGS_TEXPACK_REMOVE = 0x455Bu,   /* a title's Enhanced page: Remove texture pack */
+    PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE = 0x4535u, /* a title's Enhanced page: Render scale */
     PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS = 0x455Cu,    /* Settings > Online: RA opt-in */
     PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT = 0x455Du,
     PLAYER_UI_ID_ACHIEVEMENTS_NOT_NOW = 0x455Fu,      /* RA's card: NOT NOW */

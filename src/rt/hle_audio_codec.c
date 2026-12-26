@@ -40,7 +40,6 @@
 #define ATRAC_ERROR_NO_DATA 0x80630010u
 #define ATRAC_ERROR_SIZE_TOO_SMALL 0x80630011u
 #define ATRAC_ERROR_ADD_DATA_IS_TOO_BIG 0x80630018u
-#define ATRAC_ERROR_ALLDATA_DECODED 0x80630022u
 /* Measured on a PSP-3000 (#1096): sceAtracDecodeData of a streamed AT3 track
  * after its last buffered frame, with file data still to stream. */
 #define ATRAC_ERROR_BUFFER_IS_EMPTY 0x80630023u
@@ -62,6 +61,104 @@ static int atrac_reset_decoder(Atrac *a);
 static int atrac_samples_per_frame(const Atrac *a) {
     return a->codecType == ATRAC_CODEC_AT3 ? ATRAC3_SAMPLES_PER_FRAME
                                            : ATRAC_SAMPLES_PER_FRAME;
+}
+
+/* Where a track's sound starts (#5685, #5634, #5686).  A file begins with samples that only warm up
+ * the decoder: the fact chunk's sample offset (0 counts as one frame) and the decoder's own delay,
+ * 69 samples for ATRAC3 and 368 for ATRAC3+.  The PSP library numbers samples in the decoded file
+ * ("file samples") from that first real sample, and every row below follows from it.
+ *
+ * PSP-recorded: hrydgard/pspautotests 49ed32cd5890d3817d18d253fa7ea95b7faa8279,
+ * tests/audio/atrac/<name>.expected (a behaviour reference; no code is taken from it).
+ *   headerfields  the first call returns 1680 samples for ATRAC3+ offset 0x800 or 0, 656 for 0x400,
+ *                 and 955 for ATRAC3 offset 0x400 or 0.
+ *   decode, stream  frame 0 is decoded and dropped also in a whole track, and the last call returns
+ *                 what is left (61 samples of 247501) with the end flag.
+ *   resetting, resetpos  a seek's refill starts one frame before the one that holds
+ *                 sample + offset, reaches the frame that holds the sample, and playback then starts
+ *                 at the sample itself (12288 for a seek to 12288).
+ *   sas           plain ATRAC3 loaded whole, offset 1024: before the first decode the library is at
+ *                 sample 1093 (0x445) and its file position is already past frame 0, so the first call
+ *                 returns file frame 1 from its sample 69 on.
+ *   stream        a loop does the same: the refill starts at frame 10 for a loop start in frame 11,
+ *                 frame 10 is decoded and dropped, and the next call returns the 1424 samples of
+ *                 frame 11 from the loop start on.  An smpl loop point counts from the fact offset.
+ * The seek and loop rows are ATRAC3+ with offset 0x800.  Plain ATRAC3 and other offsets follow the
+ * same rule, INFERRED.
+ *
+ * #3703 (PSP-AT3-003, 2026-12-23, whole plain ATRAC3 tracks with sound) measured which frames are
+ * heard at delays 0 .. 3072 and calls the first one at 955 "frame 0".  It matched the frames of one
+ * delay with those of another, so its numbers are relative: with the sas row above, its frame 0 is
+ * file frame 1, and its table (one frame more from 1979, two from 3003) is the rule here.
+ *
+ * leadSamples is 0 when the start is not known, and the track then keeps its earlier frame mapping:
+ * a 4-byte fact chunk, a 12-byte one whose two offsets differ, ATRAC3 offsets 1 .. 954 (their
+ * decode is refused, #1096), and a track whose samples do not fit its data, which a PSP refuses. */
+#define ATRAC3PLUS_DECODER_DELAY 368u
+static uint32_t atrac_decoder_delay(const Atrac *a) {
+    return a->codecType == ATRAC_CODEC_AT3 ? 69u : ATRAC3PLUS_DECODER_DELAY;
+}
+/* The file sample of playback position `pos` (posSample's scale). */
+static uint32_t atrac_file_sample(const Atrac *a, int pos) {
+    if (a->leadSamples) pos += a->leadSamples - a->at3SkipApplied;
+    return pos > 0 ? (uint32_t)pos : 0u;
+}
+/* Whether the calls return exactly the track's samples, the last one what is left: every track whose
+ * start is known.  posSample then counts the samples returned, not the decoder's (#3776). */
+static int atrac_counts_output(const Atrac *a) { return a->leadSamples != 0; }
+/* The first frame to decode for output from track sample `sample`: the frames from it up to the one
+ * that holds the sample only warm up the decoder. */
+static uint32_t atrac_warm_frame(const Atrac *a, int sample) {
+    const int64_t at = (int64_t)sample + a->leadSamples - atrac_decoder_delay(a);
+    const int64_t frame = at / atrac_samples_per_frame(a) - 1;
+    return frame > 0 ? (uint32_t)frame : 0u;
+}
+static uint32_t atrac_frame_offset(const Atrac *a, uint32_t frame) {
+    const uint64_t off = (uint64_t)a->dataByteOffset + (uint64_t)frame * a->bytesPerFrame;
+    return off > 0xffffffffu ? 0xffffffffu : (uint32_t)off;
+}
+/* The file offset after the frame that holds the loop end: where the second buffer starts (second/
+ * getinfo: loop ends 200335 and 200336 give 0x9094 and 0x920c). */
+static uint32_t atrac_loop_end_offset(const Atrac *a) {
+    const uint32_t lead = a->leadSamples ? (uint32_t)a->leadSamples : atrac_decoder_delay(a);
+    const uint32_t at = (a->loopEndSample > 0 ? (uint32_t)a->loopEndSample : 0u) + lead;
+    return atrac_frame_offset(a, at / (uint32_t)atrac_samples_per_frame(a) + 1u);
+}
+/* The sample a loop goes back to.  A loop start before the first or past the last sample names none
+ * to play: the track's start then. */
+static int atrac_loop_start(const Atrac *a) {
+    return a->loopStartSample > 0 && a->loopStartSample < a->endSample ? a->loopStartSample : 0;
+}
+/* Whether the last pass of a track that goes on after its loop end is in the ring or on its way once
+ * `wraps` loop refills are queued: no loop comes after it. */
+static int atrac_last_pass(const Atrac *a, int wraps) {
+    return a->leadSamples && a->bufferState == ATRAC_STATE_STREAMED_LOOP_TRAILER && a->loopNum >= 0 &&
+           a->loopNum <= wraps;
+}
+/* Where the ring's file data ends once `wraps` loop refills are queued.  While a loop is still to
+ * come, a track that goes on after its loop end is fed only up to that end (stream.expected).  A pass
+ * that is past the loop end already (a count set late, a seek, a loop start after the loop end) plays
+ * the frame of its next sample before it loops, so it is fed that frame too. */
+static uint32_t atrac_feed_end(const Atrac *a, int wraps) {
+    if (!a->leadSamples || a->bufferState != ATRAC_STATE_STREAMED_LOOP_TRAILER ||
+        atrac_last_pass(a, wraps))
+        return a->fileSize;
+    const uint32_t loopEnd = atrac_loop_end_offset(a);
+    const int next = (wraps ? atrac_loop_start(a) : a->posSample - a->at3SkipApplied) + a->leadSamples;
+    const uint32_t played = atrac_frame_offset(a, (uint32_t)(next / atrac_samples_per_frame(a)) + 1u);
+    const uint32_t end = played > loopEnd ? played : loopEnd;
+    return end < a->fileSize ? end : a->fileSize;
+}
+/* Where a loop refill starts in the file: the first frame to decode for the loop start. */
+static uint32_t atrac_loop_refill_offset(const Atrac *a) {
+    return atrac_frame_offset(a, atrac_warm_frame(a, atrac_loop_start(a)));
+}
+/* The bytes of the ring's last `count` loop refills: the last may be part of the way in, those before
+ * it are whole. */
+static uint32_t atrac_refill_bytes(const Atrac *a, int count) {
+    if (count <= 0) return 0u;
+    const uint32_t from = atrac_loop_refill_offset(a);
+    return a->size - from + (uint32_t)(count - 1) * (atrac_feed_end(a, -1) - from);
 }
 
 void atrac_stream_window_free(Atrac *a) {
@@ -132,8 +229,26 @@ static void atrac_stream_window_consume(Atrac *a, uint32_t bytes) {
     a->streamWindowQueued -= bytes;
 }
 #define ATRAC_ERROR_BAD_CODEC_PARAMS 0x80630008u
-#define ATRAC3_SETDATA_FIT_MIN_DELAY 1387u   /* lowest fact delay of the #3703 fit sweep */
-#define ATRAC3_FIRST_FRAME_DECODER_DELAY 69u /* the decoder's own delay in samples (#1096) */
+#define ATRAC3_FIRST_FRAME_DECODER_DELAY 69u     /* the decoder's own delay in samples (#1096) */
+#define ATRAC3PLUS_FIRST_FRAME_DECODER_DELAY 368u   /* headerfields.expected (atrac_parse_track) */
+/* Whether a track's first piece, of 44 bytes or more, ends before the header of its data chunk, though the
+ * file goes on: the Set calls refuse it with 0x80630011 (#5930).  INFERRED: setdata.expected has that code
+ * for no bytes at all, and no recording has a longer piece that is still too short.  Under 44 bytes the
+ * calls that take an ID answer 0x80630011 and those that give one 0x80630006; not measured either. */
+static int atrac_piece_too_short(uint32_t buf, uint32_t size) {
+    if (size < 44u || !sr_guest_span_readable(buf, size) || MEM_R32(buf) != 0x46464952u /* 'RIFF' */ ||
+        MEM_R32(buf + 8u) != 0x45564157u /* 'WAVE' */)
+        return 0;
+    const uint64_t file_end = 8u + (uint64_t)MEM_R32(buf + 4u);
+    uint64_t off = 12u;
+    while (off + 8u <= size && off < ATRAC_RIFF_SCAN_MAX) {
+        const uint32_t sz = MEM_R32(buf + (uint32_t)off + 4u);
+        if (MEM_R32(buf + (uint32_t)off) == 0x61746164u /* 'data' */) return 0;
+        off += 8u + (uint64_t)sz + (sz & 1u);
+    }
+    /* The next header is still to come, unless a broken chunk runs past the file. */
+    return off + 8u > size && off + 8u <= file_end;
+}
 static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *refusal) {
     /* Scan the RIFF for "fmt " (frame size / blockAlign), "fact" (total samples),
      * "data" (frame payload offset) and "smpl" (loop points). The input is
@@ -163,8 +278,11 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
     int channels = 0;
     uint16_t formatTag = 0;
     uint8_t at3Extradata[14] = {0};
-    int hasFmt = 0;
+    int hasFmt = 0, fact8 = 0;      /* fact8: an 8-byte fact chunk, whose second word is fact8Offset */
+    uint32_t fact8Offset = 0;
     uint32_t at3FactSize = 0, at3FactDelay = 0;
+    uint32_t factOffset = 0;
+    int factOffsetKnown = 0;
     int endSample = 0;
     int loopStartSample = -1, loopEndSample = -1;
     for (uint32_t off = 12u; off <= scan_end - 8u;) {
@@ -181,6 +299,8 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
         uint32_t avail = scan_end - (off + 8u);
         if (id == 0x74636166u /* 'fact' */) {
             if (sz < 4u || sz > avail) return 0;
+            fact8 = sz == 8u;
+            fact8Offset = fact8 ? MEM_R32(p + 12u) : 0u;
             if (a->codecType == ATRAC_CODEC_AT3) {
                 if (sz != 8u && sz != 12u) return 0;
                 at3FactSize = sz;
@@ -189,6 +309,10 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
             uint32_t samples = MEM_R32(p + 8u);
             if (samples == 0u || samples > 0x7fffffffu) return 0;
             endSample = (int)samples;
+            /* A 12-byte chunk holds the offset twice (sas.expected: 1024, 1024 starts at 1093);
+             * two different values are not measured. */
+            factOffsetKnown = sz == 8u || (sz == 12u && MEM_R32(p + 12u) == MEM_R32(p + 16u));
+            factOffset = factOffsetKnown ? MEM_R32(p + 12u) : 0u;
         } else if (id == 0x20746d66u /* 'fmt ' */) {
             if (sz < 16u || sz > avail) return 0;
             if (hasFmt && a->codecType == ATRAC_CODEC_AT3) return 0;
@@ -249,47 +373,52 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
     }
     if (endSample <= 0) return 0;
     if (a->codecType == ATRAC_CODEC_AT3 && !hasFmt) return 0;
-    /* MEASURED on a PSP-3000 (system software 6.61, XMB context; #3703, PSP-AT3-002
-     * at3-delay-sweep, 2026-12-04,
-     * https://github.com/Jstar269/Nakagawa-Recomp/issues/3703#issuecomment-7420436404):
-     * sceAtracSetData over a whole synthetic plain-stereo AT3 track with an 8-byte fact chunk
-     * accepts the track exactly when its fact samples + delay + 69 (the decoder's own delay)
-     * fit its data frames x 1024.  One sample over is refused with 0x80630008 and leaves the
-     * context without data (the DecodeData that follows returns 0x80630010).  Fitting tracks
-     * were accepted at every delay tried, 1387 .. 3072, with no upper delay bound (1979, 2000,
-     * 2047, 2048, 3000 and 3072 included); overruns were refused at 1797, 1855, 1914, 1978 and
-     * 1979.  The 2026-10-31 sweep (#1096) agrees: its 52964-byte track was accepted at 955 ..
-     * 1797, where it fits, and refused at 1855 .. 3072, where it overruns.  So the rule applies
-     * from 1387, the lowest delay of the #3703 sweep; a refused overrun is measured from 1797
-     * up, and below 1797 it follows from the rule holding at every delay tried.
+    if (dataByteOffset == 0u) return 0;   /* a whole file with nothing to play (atrac_piece_too_short) */
+    /* The samples a track claims must fit its data: with an 8-byte fact chunk, the Set calls take it
+     * exactly when fact samples + sample offset + decoder delay (69 for ATRAC3, 368 for ATRAC3+) are
+     * at most data frames x samples per frame, and an offset of 0 counts as one whole frame.  One
+     * sample over is refused with 0x80630008 and leaves no data (the DecodeData that follows returns
+     * 0x80630010).
      *
-     * Delay 0 and the delays below 1387 keep their acceptance whatever the data length: the
-     * #3703 synthetic delay-0 tracks were refused on the PSP for a reason not yet established,
-     * while the 2026-10-31 sweep accepted delay 0 on a real track's 8 KiB prefix, so the rule
-     * is not extended there.
+     * PSP-recorded: hrydgard/pspautotests 49ed32cd5890d3817d18d253fa7ea95b7faa8279,
+     * tests/audio/atrac/headerfields.expected (a behaviour reference; no code is taken from it):
+     * the exact fit and one sample more, through sceAtracSetDataAndGetID and
+     * sceAtracSetHalfwayBufferAndGetID, for ATRAC3 offsets 0, 1, 0x200, 0x400, 0x500 and 0x1000 and
+     * ATRAC3+ offsets 0, 1, 0x400, 0x800, 0x900 and 0x1000.  MEASURED too for ATRAC3 through
+     * sceAtracSetData on a PSP-3000 at offsets 1387 .. 3072 (6.61, XMB context; #3703, PSP-AT3-002,
+     * https://github.com/Jstar269/Nakagawa-Recomp/issues/3703#issuecomment-7420436404), and the
+     * tracks of #1096 agree.  The #3703 tracks with offset 0 that were refused fit this rule if they
+     * had less than one frame to spare; their sample counts were not written down.
      *
-     * Caveats.  Only the XMB context was measured (the firmware ATRAC library the system menu
-     * keeps loaded); the game context is UNMEASURED.  Only sceAtracSetData over a whole track
-     * was measured; the other Set forms that share this analysis (sceAtracSetDataAndGetID, the
-     * call titles import, the halfway buffers and the MOut calls) are UNMEASURED.  Every
-     * measured track held whole frames, so counting a partial last frame (the data bytes
-     * rounded up to frames) stays INFERRED: it keeps a 52964-byte track (173.97 frames of 304
-     * bytes) the PSP accepted at 1797 accepted, where rounding down would refuse it.  The data
-     * chunk counts only up to the RIFF extent, a project-authored bound: a header claiming
-     * more data than the file holds is not trusted. */
-    if (a->codecType == ATRAC_CODEC_AT3 && at3FactSize == 8u && at3FactDelay >= ATRAC3_SETDATA_FIT_MIN_DELAY) {
-        uint32_t data_bytes = dataChunkSize;
-        const uint32_t data_room = riff_end > dataByteOffset ? riff_end - dataByteOffset : 0u;
-        if (data_bytes > data_room) data_bytes = data_room;
-        const uint64_t frames = bytesPerFrame
-            ? (uint64_t)(data_bytes / bytesPerFrame) + (data_bytes % bytesPerFrame != 0u) : 0u;
-        const uint64_t span = (uint64_t)(uint32_t)endSample + at3FactDelay +
-                              ATRAC3_FIRST_FRAME_DECODER_DELAY;
-        if (span > frames * (uint64_t)ATRAC3_SAMPLES_PER_FRAME) {
+     * The data chunk's own size counts, not what the RIFF or the buffer holds: headerfields and
+     * c0mono.expected accept an ATRAC3 track that claims more data than its file has, and one whose
+     * RIFF size says 1.  (A RIFF size below the header is still refused above.)
+     *
+     * Not recorded, so not refused: 4-byte and 12-byte fact chunks.  A partial last frame counts as a
+     * frame, INFERRED: a 52964-byte track (173.97 frames of 304 bytes) was accepted at 1797 (#1096),
+     * where rounding down would refuse it.  The MOut calls share this check, UNMEASURED. */
+    const int at3 = a->codecType == ATRAC_CODEC_AT3;
+    if (fact8 && bytesPerFrame != 0u) {
+        const uint32_t spf = at3 ? ATRAC3_SAMPLES_PER_FRAME : ATRAC_SAMPLES_PER_FRAME;
+        const uint64_t frames = (uint64_t)(dataChunkSize / bytesPerFrame) +
+                                (dataChunkSize % bytesPerFrame != 0u);
+        const uint64_t span = (uint64_t)(uint32_t)endSample + (fact8Offset ? fact8Offset : spf) +
+                              (at3 ? ATRAC3_FIRST_FRAME_DECODER_DELAY : ATRAC3PLUS_FIRST_FRAME_DECODER_DELAY);
+        if (span > frames * spf) {
             if (refusal) *refusal = ATRAC_ERROR_BAD_CODEC_PARAMS;
             return 0;
         }
     }
+    /* A RIFF size too small for the data chunk: the data that is there counts, so the frames behind the
+     * RIFF's end are played (#5930).  INFERRED: the recordings above only show that the track is taken.
+     * A PSP run that settles it: a whole track at offset 1400 whose RIFF size is one frame too small,
+     * decoded to its end flag.  The other side of the rule: where the RIFF size is right and the data chunk
+     * claims too much, the bytes a game gives behind the file are taken for sound too, once the sample
+     * count needs them.  Nothing in the track tells which of the two sizes is wrong; the same run with the
+     * data chunk one frame too large settles that.  A piece that ends before the RIFF does keeps the RIFF
+     * size. */
+    const uint64_t dataEnd = (uint64_t)dataByteOffset + dataChunkSize;
+    if (size > fileSize && dataEnd > fileSize) fileSize = dataEnd < size ? (uint32_t)dataEnd : size;
     a->fileSize = fileSize;
     a->dataByteOffset = dataByteOffset;
     a->bytesPerFrame = bytesPerFrame;
@@ -302,6 +431,25 @@ static int atrac_parse_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t *re
     a->endSample = endSample;
     a->loopStartSample = loopStartSample;
     a->loopEndSample = loopEndSample;
+    a->dataOverrun = dataEnd > fileSize;
+    a->riffTooSmall = dataEnd > riff_end;
+    a->leadSamples = 0;
+    if (factOffsetKnown && bytesPerFrame != 0u &&
+        !(a->codecType == ATRAC_CODEC_AT3 && factOffset != 0u && factOffset < 955u)) {
+        const uint32_t spf = (uint32_t)atrac_samples_per_frame(a);
+        const uint32_t offset = factOffset ? factOffset : spf;
+        const uint64_t lead = (uint64_t)offset + atrac_decoder_delay(a);
+        const uint64_t frames = (uint64_t)(dataChunkSize / bytesPerFrame) +
+                                (dataChunkSize % bytesPerFrame != 0u);
+        const uint64_t span = lead + (uint32_t)endSample;
+        if (span <= frames * spf && span + spf <= 0x7fffffffu) {
+            a->leadSamples = (int)lead;
+            if (loopEndSample >= 0) {   /* smpl points count from the fact offset */
+                a->loopStartSample = loopStartSample - (int)offset;
+                a->loopEndSample = loopEndSample - (int)offset;
+            }
+        }
+    }
     return 1;
 }
 static int atrac_streamed_state(const Atrac *a) {
@@ -315,7 +463,7 @@ static void atrac_update_buffer_state(Atrac *a) {
                                                : ATRAC_STATE_ALL_DATA_LOADED;
     } else if (a->loopEndSample <= 0) {
         a->bufferState = ATRAC_STATE_STREAMED_NO_LOOP;
-    } else if ((uint32_t)a->loopEndSample >= (uint32_t)a->endSample) {
+    } else if ((uint32_t)a->loopEndSample + (a->leadSamples ? 1u : 0u) >= (uint32_t)a->endSample) {
         a->bufferState = ATRAC_STATE_STREAMED_LOOP_END;
     } else {
         a->bufferState = ATRAC_STATE_STREAMED_LOOP_TRAILER;
@@ -333,6 +481,7 @@ static uint32_t atrac_stream_buffer_base(const Atrac *a) {
     return a->bufferHeaderSize;
 }
 static uint32_t atrac_file_offset_by_sample(const Atrac *a, int sample) {
+    if (a->leadSamples) sample = (int)atrac_file_sample(a, sample);
     if (sample < 0) sample = 0;
     /* Frame*bytesPerFrame can exceed 32 bits for hostile RIFF metadata
      * (huge 'fact' sample count combined with a large blockAlign); clamp
@@ -363,10 +512,14 @@ static void atrac_calculate_stream_info(const Atrac *a, uint32_t *outOffset,
             offset = startUsed;
             writable = a->bufferPos > startUsed ? a->bufferPos - startUsed : 0;
         }
-        if (readOffset >= a->fileSize) {
-            if (a->bufferState == ATRAC_STATE_STREAMED_NO_LOOP) {
-                /* Complete: nothing more to read. */
+        int wraps = a->streamWraps;
+        if (readOffset >= atrac_feed_end(a, wraps)) {
+            if (a->bufferState == ATRAC_STATE_STREAMED_NO_LOOP || atrac_last_pass(a, wraps)) {
+                /* Complete: nothing more to read (UNMEASURED once the last loop is queued). */
                 readOffset = 0; offset = 0; writable = 0;
+            } else if (a->leadSamples) {
+                readOffset = atrac_loop_refill_offset(a);
+                wraps++;
             } else {
                 /* Loop from end: re-read from just before the loop point. */
                 int loopOff = a->loopStartSample - atrac_samples_per_frame(a) * 2;
@@ -375,9 +528,10 @@ static void atrac_calculate_stream_info(const Atrac *a, uint32_t *outOffset,
         }
         {
             uint32_t endCheck;
+            const uint32_t feedEnd = atrac_feed_end(a, wraps);
             if (!sr_size_add_ok(readOffset, writable, &endCheck) ||
-                endCheck > a->fileSize)
-                writable = a->fileSize - readOffset;
+                endCheck > feedEnd)
+                writable = feedEnd > readOffset ? feedEnd - readOffset : 0u;
         }
         if (offset + writable > a->bufferMaxSize) {
             offset = 0;
@@ -435,6 +589,8 @@ static uint32_t atrac_remaining_frames(const Atrac *a) {
     if (atrac_no_frame_size(a)) return 0u;   /* the run has stopped */
     if (atrac_streamed_state(a))
         return a->bufferValidBytes / a->bytesPerFrame;
+    /* getremainframe.expected, stream.expected: the frames from the next one to be returned on. */
+    if (a->leadSamples) currentFileOffset = atrac_file_offset_by_sample(a, a->posSample);
     int remainingBytes = (int)(a->size - currentFileOffset);
     if (remainingBytes < 0) remainingBytes = 0;
     return (uint32_t)remainingBytes / a->bytesPerFrame;
@@ -492,12 +648,10 @@ static int atrac_set_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t bufSi
     a->streamWindowQueued = 0;
     a->bufferMaxSize = bufSize;
     if (a->size > a->fileSize) a->size = a->fileSize;
-    if (a->bytesPerFrame == 0u || a->dataByteOffset == 0u) {
-        /* No frame-size/ring contract in the fed prefix (e.g. a fact-only
-         * envelope or a first buffer that has not reached the fmt/data chunks
-         * yet): the ring cannot be sized, so treat the track as linear
-         * all-data and let a later SetData with more of the file re-enter the
-         * streaming path. */
+    if (a->bytesPerFrame == 0u) {
+        /* No frame size (an ATRAC3+ track with no fmt chunk): the ring cannot be
+         * sized, so treat the track as linear all-data; the call that needs its
+         * frames stops the run by name (atrac_no_frame_size). */
         a->bufferState = ATRAC_STATE_ALL_DATA_LOADED;
         a->bufferPos = 0;
         a->bufferValidBytes = 0;
@@ -506,9 +660,16 @@ static int atrac_set_track(Atrac *a, uint32_t buf, uint32_t size, uint32_t bufSi
     }
     atrac_update_buffer_state(a);
     a->at3PrimeValid = 0;
+    a->streamWraps = 0;
+    a->ringWarmFrames = 0;
+    a->linearWarmPending = a->leadSamples != 0;
     if (atrac_streamed_state(a)) {
         a->bufferHeaderSize = a->dataByteOffset;
-        a->bufferPos = a->dataByteOffset + a->bytesPerFrame;
+        /* The ring starts after frame 0, unless the sound itself starts in it. */
+        const uint32_t firstFrame = (uint32_t)a->leadSamples / (uint32_t)atrac_samples_per_frame(a);
+        a->bufferPos = a->dataByteOffset;
+        if (!a->leadSamples || firstFrame != 0u) a->bufferPos += a->bytesPerFrame;
+        if (firstFrame > 1u) a->ringWarmFrames = firstFrame - 1u;
         a->bufferValidBytes =
             a->size > a->bufferPos ? a->size - a->bufferPos : 0;
         (void)atrac_stream_window_init(a);
@@ -622,6 +783,173 @@ static void atrac_ensure_decoder(Atrac *a) {
                 (int)(a - s_atrac), a->codecType, a->channels, a->bytesPerFrame);
 }
 
+/* Decode host_frame, or `frame` when given, only for the history it leaves in the decoder. */
+static int atrac_decode_for_history(Atrac *a, const uint8_t *frame) {
+    int n = 0;
+    if (!frame) frame = a->host_frame;
+    return a->codecType == ATRAC_CODEC_AT3
+        ? atrac3_bridge_decode(a->dec_at3, frame, (int)a->bytesPerFrame, a->host_pcm, &n)
+        : atrac3p_bridge_decode(a->dec, frame, (int)a->bytesPerFrame, a->host_pcm, &n);
+}
+static int atrac_decoder_ready(const Atrac *a) {
+    return (a->dec || a->dec_at3) && a->host_frame && a->host_pcm &&
+           a->bytesPerFrame <= (uint32_t)a->host_frame_cap;
+}
+static int atrac_copy_linear_frame(Atrac *a, uint32_t off) {
+    uint32_t end;
+    if (!sr_size_add_ok(off, a->bytesPerFrame, &end) || end > a->size ||
+        !sr_guest_span_readable(a->buf + off, a->bytesPerFrame))
+        return 0;
+    for (uint32_t i = 0u; i < a->bytesPerFrame; i++)
+        a->host_frame[i] = (uint8_t)MEM_R8(a->buf + off + i);
+    return 1;
+}
+/* A new ATRAC3+ stream decodes frame 0 at once: the guest may refill the ring before the first
+ * sceAtracDecodeData.  (Plain ATRAC3 keeps a copy of the frame, at3PrimeFrame.)  What a PSP does
+ * with a frame 0 it cannot decode is not measured; the stream then starts without its history. */
+static void atrac_prime_new_stream(Atrac *a) {
+    if (a->codecType != ATRAC_CODEC_AT3PLUS || !atrac_streamed_state(a) ||
+        a->leadSamples < ATRAC_SAMPLES_PER_FRAME || !atrac_decoder_ready(a) ||
+        !atrac_copy_linear_frame(a, a->dataByteOffset))
+        return;
+    if (atrac_decode_for_history(a, NULL) < 0) {
+        (void)atrac_reset_decoder(a);
+        fprintf(stderr, "ATRAC_WARM_UP: ATRAC3+ ID %u: the first frame does not decode; the track "
+                        "starts without it\n", (unsigned)(a - s_atrac));
+    }
+}
+/* Decode and drop the frames that lead up to the next output (atrac_warm_frame).  Returns 1 when
+ * the decoder is warm, 0 when the ring does not hold the next frame yet, -1 when a frame does not
+ * decode. */
+static int atrac_warm_up(Atrac *a) {
+    if (!atrac_decoder_ready(a)) return 1;   /* the caller reports the missing decoder */
+    if (atrac_streamed_state(a)) {
+        for (; a->ringWarmFrames != 0u; a->ringWarmFrames--) {
+            if (a->bufferValidBytes < a->bytesPerFrame) return 0;
+            if (a->at3FirstFramePending && a->at3PrimeValid) {   /* frame 0 comes first */
+                a->at3PrimeValid = 0;
+                if (atrac_decode_for_history(a, a->at3PrimeFrame) < 0) return -1;
+            }
+            if (!atrac_stream_window_peek(a, a->host_frame, a->bytesPerFrame)) return -1;
+            if (atrac_decode_for_history(a, NULL) < 0) return -1;
+            atrac_consume_frame(a);
+        }
+        return 1;
+    }
+    if (!a->linearWarmPending) return 1;
+    const uint32_t spf = (uint32_t)atrac_samples_per_frame(a);
+    const uint32_t target = atrac_file_sample(a, a->posSample) / spf;
+    if ((uint64_t)atrac_frame_offset(a, target) + a->bytesPerFrame > a->size) return 0;
+    for (uint32_t f = atrac_warm_frame(a, a->posSample - a->at3SkipApplied); f < target; f++)
+        if (!atrac_copy_linear_frame(a, atrac_frame_offset(a, f)) ||
+            atrac_decode_for_history(a, NULL) < 0)
+            return -1;
+    a->linearWarmPending = 0;
+    return 1;
+}
+static void atrac_drop_ring_bytes(Atrac *a, uint32_t bytes) {
+    if (bytes > a->bufferValidBytes) bytes = a->bufferValidBytes;
+    atrac_stream_window_consume(a, bytes);
+    a->bufferValidBytes -= bytes;
+    a->bufferPos += bytes;
+    for (uint32_t end = atrac_stream_buffer_end(a); a->bufferPos >= end && end != 0u;
+         end = atrac_stream_buffer_end(a)) {
+        a->bufferPos -= end;
+        a->bufferHeaderSize = 0;
+    }
+}
+/* Playback jumped to posSample (a seek or a loop): warm the decoder up again from the frame that
+ * atrac_warm_frame names, which a ring's next bytes start with. */
+static void atrac_restart_warm_up(Atrac *a) {
+    a->at3SkipApplied = 0;
+    a->at3FirstFramePending = 0;
+    a->at3PrimeValid = 0;
+    a->linearWarmPending = 1;
+    a->ringWarmFrames = atrac_streamed_state(a)
+        ? atrac_file_sample(a, a->posSample) / (uint32_t)atrac_samples_per_frame(a) -
+          atrac_warm_frame(a, a->posSample) : 0u;
+}
+/* A loop rewound posSample.  A ring that already holds the loop refill plays on from it, past
+ * whatever is queued before it; otherwise what is left belongs after the loop, and the refill is asked
+ * for next. */
+static void atrac_loop_rewound(Atrac *a) {
+    if (atrac_streamed_state(a)) {
+        if (a->streamWraps > 0) {
+            const uint32_t refills = atrac_refill_bytes(a, a->streamWraps);
+            if (a->bufferValidBytes > refills) atrac_drop_ring_bytes(a, a->bufferValidBytes - refills);
+            a->streamWraps--;
+            a->streamWrapEnd = atrac_feed_end(a, -1);   /* where the refill just reached ends */
+        } else {
+            atrac_drop_ring_bytes(a, a->bufferValidBytes);
+            a->size = atrac_frame_offset(a, atrac_warm_frame(a, a->posSample));
+        }
+    }
+    atrac_restart_warm_up(a);
+}
+/* Take back the last `bytes` bytes fed to the ring; the file goes on at `size` then. */
+static void atrac_take_back(Atrac *a, uint32_t bytes, uint32_t size) {
+    if (bytes > a->bufferValidBytes) bytes = a->bufferValidBytes;
+    a->size = size;
+    a->bufferValidBytes -= bytes;
+    a->streamWindowQueued -= bytes;
+    a->streamWindowWrite = (a->streamWindowWrite + a->streamWindowSize - bytes) % a->streamWindowSize;
+}
+/* The loop count changed after the ring was filled for the old one: what is not played next is taken
+ * back, and the bytes that are come in its place.  A lower count leaves refills of loops that no
+ * longer come, and what follows the loop end belongs there.  A higher one leaves the bytes after the
+ * loop end, which are not played before the next loop.  UNMEASURED: a PSP plays what follows the
+ * loop from the second buffer. */
+static void atrac_refit_ring(Atrac *a) {
+    if (!a->leadSamples || a->bufferState != ATRAC_STATE_STREAMED_LOOP_TRAILER || !a->streamWindow)
+        return;
+    if (a->loopNum >= 0 && a->loopNum < a->streamWraps) {
+        atrac_take_back(a, atrac_refill_bytes(a, a->streamWraps - a->loopNum),
+                        a->loopNum == 0 ? a->streamWrapEnd : atrac_feed_end(a, -1));
+        a->streamWraps = a->loopNum;
+    }
+    const uint32_t end = atrac_feed_end(a, a->streamWraps);
+    if (a->size > end && a->size - end <= a->bufferValidBytes) atrac_take_back(a, a->size - end, end);
+}
+/* Whether the file holds no further frame for the decoder to take (#5432).  Loop refills that wait
+ * behind the file's last bytes are not part of this pass. */
+static int atrac_data_used_up(const Atrac *a) {
+    if (a->dataOverrun) return 0;
+    if (atrac_streamed_state(a)) {
+        uint64_t left = a->bufferValidBytes;
+        if (a->leadSamples && a->bufferState == ATRAC_STATE_STREAMED_LOOP_END && a->streamWraps > 0)
+            left -= atrac_refill_bytes(a, a->streamWraps);
+        else
+            left += a->fileSize - a->size;
+        return left < a->bytesPerFrame;
+    }
+    if (a->size < a->fileSize) return 0;
+    return (uint64_t)atrac_file_offset_by_sample(a, a->posSample) + a->bytesPerFrame > a->size;
+}
+/* End a track whose data ran out before its fact sample count, so that a game waiting for the end
+ * gets it.  UNMEASURED: with an 8-byte fact chunk such a track is refused before it plays
+ * (atrac_parse_track); this is for a 12-byte one, which no recording judges, and a cut last frame. */
+static void atrac_end_early(Atrac *a) {
+    static int noted;
+    if (!noted) {
+        noted = 1;
+        fprintf(stderr, "ATRAC_DATA_SHORT: ID %u: the file ends before its sample count; the track "
+                        "ends with its last frame (UNMEASURED)\n", (unsigned)(a - s_atrac));
+    }
+    a->posSample = a->endSample;
+    a->at3SkipApplied = 0;
+}
+/* A loop count set after the track returned its last sample: the next call starts with the loop,
+ * UNMEASURED. */
+static int atrac_loop_after_end(const Atrac *a) {
+    return a->leadSamples && a->loopNum != 0 && a->posSample - a->at3SkipApplied >= a->endSample;
+}
+static void atrac_rewind_after_end(Atrac *a) {
+    a->posSample = atrac_loop_start(a);
+    if (a->loopNum > 0) a->loopNum--;
+    (void)atrac_reset_decoder(a);
+    atrac_loop_rewound(a);
+}
+
 static int atrac_log_on(void) {
     static int on = -1;
     if (on < 0) on = getenv("SR_ATRACLOG") != NULL;
@@ -710,11 +1038,32 @@ static void atrac_log_setdata(const Atrac *a, const char *call) {
             call, (int)(a - s_atrac), a->buf, a->size, a->bufferMaxSize, a->fileSize,
             a->bytesPerFrame, a->dataByteOffset, a->endSample, a->bufferState);
 }
-/* SR_ATRACLOG: a Set* call the HLE refused, with its code, so a title whose track never
- * reaches a context shows why. */
+/* The refusal codes already named without SR_ATRACLOG.  The table's size bounds the lines a run can
+ * log; the Set* calls below return fewer codes than it holds.  The AA3 calls have codes of their own, but
+ * for two they share with the RIFF calls. */
+#define ATRAC_REFUSAL_KINDS 16u
+static uint32_t s_atrac_refusals_named[ATRAC_REFUSAL_KINDS];
+static uint32_t s_atrac_refusals_named_count;
+static int s_atrac_first_decode_named;   /* ATRAC_DECODE_REFUSED was logged */
+static int s_atrac_aa3_named;            /* ATRAC_AA3_UNSUPPORTED was logged */
+static int atrac_refusal_first(uint32_t code) {
+    for (uint32_t i = 0; i < s_atrac_refusals_named_count; i++)
+        if (s_atrac_refusals_named[i] == code) return 0;
+    if (s_atrac_refusals_named_count >= ATRAC_REFUSAL_KINDS) return 0;
+    s_atrac_refusals_named[s_atrac_refusals_named_count++] = code;
+    return 1;
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_atrac_refusals_reset(void) {
+    s_atrac_refusals_named_count = 0u;
+    s_atrac_aa3_named = s_atrac_first_decode_named = 0;
+}
+#endif
+/* A Set* call the HLE refused, with its code, so a title whose track never reaches a context
+ * shows why: every one with SR_ATRACLOG, else the first of each code in a run (#5930). */
 static uint32_t atrac_log_set_refusal(uint32_t ret, const char *call, uint32_t buf,
                                       uint32_t readSize, uint32_t bufSize) {
-    if (ret >= 0x80000000u && atrac_log_on())
+    if (ret >= 0x80000000u && (atrac_log_on() || atrac_refusal_first(ret)))
         fprintf(stderr, "ATRAC_SETDATA_REFUSED: %s buf=0x%08x readSize=%u bufSize=%u -> 0x%08x\n",
                 call, buf, readSize, bufSize, ret);
     return ret;
@@ -723,7 +1072,7 @@ static uint32_t atrac_log_set_refusal(uint32_t ret, const char *call, uint32_t b
 static uint32_t atrac_set_new_body(uint32_t buf, uint32_t readSize, uint32_t bufSize,
                                    int mono, const char *call) {
     if (readSize > bufSize) return ATRAC_ERROR_INCORRECT_READ_SIZE;
-    if (bufSize > readSize && !sr_guest_span_readable(buf, bufSize))
+    if ((bufSize > readSize && !sr_guest_span_readable(buf, bufSize)) || atrac_piece_too_short(buf, readSize))
         return ATRAC_ERROR_SIZE_TOO_SMALL;
     uint32_t codec = atrac_riff_codec(buf, readSize);
     uint32_t refusal = 0;
@@ -743,6 +1092,7 @@ static uint32_t atrac_set_new_body(uint32_t buf, uint32_t readSize, uint32_t buf
         return refusal ? refusal : ATRAC_ERROR_UNKNOWN_FORMAT;
     }
     atrac_ensure_decoder(a);
+    atrac_prime_new_stream(a);
     if (a->codecType == ATRAC_CODEC_AT3 && !a->dec_at3) {
         atrac_release_decoder(a);
         atrac_stream_window_free(a);
@@ -785,8 +1135,7 @@ static uint32_t atrac_set_new(uint32_t buf, uint32_t readSize, uint32_t bufSize,
  * Written: buffer, bufferByte, secondBuffer, secondBufferByte, state, numChan, sampleSize, codec,
  * dataOff, fileDataEnd and loopNum, which map one to one onto the runtime's state. Not modelled,
  * and left as they are: the sample-domain fields (decodePos, endSample, loopStart, loopEnd,
- * firstValidSample, numSkipFrames), which count from the first-sample offset the runtime keeps
- * only for plain AT3, and the streaming cursors (curFileOff, streamDataByte, streamOff,
+ * firstValidSample, numSkipFrames), and the streaming cursors (curFileOff, streamDataByte, streamOff,
  * secondStreamOff, curBuffer), whose PSP meaning differs from the runtime's ring view.
  * Read back: loopNum, before every call on the ID, as PPSSPP's UpdateContextFromPSPMem does; a
  * game may keep its own loop count there. PPSSPP also takes back a state the game writes; this
@@ -848,7 +1197,11 @@ static int atrac_ctx_pull(Atrac *a, uint32_t id) {
                                   "writes is unmeasured (#322)", id, state, held);
         return 0;
     }
-    a->loopNum = (int)MEM_R32(info + ATRAC_CTX_LOOP_NUM);
+    const int loops = (int)MEM_R32(info + ATRAC_CTX_LOOP_NUM);
+    if (loops != a->loopNum) {
+        a->loopNum = loops;
+        atrac_refit_ring(a);
+    }
     return 1;
 }
 static Atrac *atrac_of(uint32_t id) {
@@ -910,12 +1263,12 @@ static uint32_t atrac_set_existing_body(uint32_t id, uint32_t buf, uint32_t read
     Atrac *a = atrac_of(id);
     if (!a) return ATRAC_ERROR_BAD_ATRACID;
     if (readSize > bufSize) return ATRAC_ERROR_INCORRECT_READ_SIZE;
-    if (!buf || readSize < 44u || !sr_guest_span_readable(buf, bufSize))
+    if (!buf || readSize < 44u || !sr_guest_span_readable(buf, bufSize) || atrac_piece_too_short(buf, readSize))
         return ATRAC_ERROR_SIZE_TOO_SMALL;
     uint32_t refusal = 0;
     if (mono) {
         int channels = atrac_riff_channels(a->codecType, buf, readSize, &refusal);
-        if (refusal) return refusal;
+        if (channels < 0) return refusal ? refusal : ATRAC_ERROR_UNKNOWN_FORMAT;
         if (channels != 1) return ATRAC_ERROR_NOT_MONO;
     }
     /* A refusal leaves the context as it was (rollback in atrac_set_track); a
@@ -925,6 +1278,7 @@ static uint32_t atrac_set_existing_body(uint32_t id, uint32_t buf, uint32_t read
         return refusal ? refusal : ATRAC_ERROR_UNKNOWN_FORMAT;
     a->outputChannels = mono ? 1 : 2;
     atrac_ensure_decoder(a);
+    atrac_prime_new_stream(a);
     if (a->codecType == ATRAC_CODEC_AT3 && !a->dec_at3)
         return ATRAC_ERROR_UNKNOWN_FORMAT;
     atrac_log_setdata(a, call);
@@ -983,8 +1337,8 @@ static uint32_t h_AtracSetMOutHalfwayBuffer(CpuState *s) {
  * silent and visibly so. */
 #define ATRAC_ERROR_AA3_INVALID_DATA 0x80631003u
 #define ATRAC_ERROR_AA3_SIZE_TOO_SMALL 0x80631004u
-static uint32_t atrac_aa3_refuse(uint32_t buf, uint32_t readSize, uint32_t bufSize,
-                                 uint32_t fileSize, const char *call) {
+static uint32_t atrac_aa3_refusal(uint32_t buf, uint32_t readSize, uint32_t bufSize,
+                                  uint32_t fileSize, const char *call) {
     if (readSize > bufSize) return ATRAC_ERROR_INCORRECT_READ_SIZE;
     if (readSize < 10u || !sr_guest_span_readable(buf, readSize))
         return ATRAC_ERROR_AA3_SIZE_TOO_SMALL;
@@ -1000,12 +1354,20 @@ static uint32_t atrac_aa3_refuse(uint32_t buf, uint32_t readSize, uint32_t bufSi
     uint32_t codec = MEM_R8(ea3 + 32u);
     if (codec != 0u && codec != 1u)
         return ATRAC_ERROR_AA3_INVALID_DATA;
+    if (s_atrac_aa3_named && !atrac_log_on()) return ATRAC_ERROR_UNKNOWN_FORMAT;
+    s_atrac_aa3_named = 1;
     fprintf(stderr,
             "ATRAC_AA3_UNSUPPORTED: %s buf=0x%08x readSize=%u bufSize=%u fileSize=%u "
             "codec byte %u: the OMA/AA3 container is not modelled; refused with "
             "ATRAC_ERROR_UNKNOWN_FORMAT (#1379).\n",
             call, buf, readSize, bufSize, fileSize, codec);
     return ATRAC_ERROR_UNKNOWN_FORMAT;
+}
+static uint32_t atrac_aa3_refuse(uint32_t buf, uint32_t readSize, uint32_t bufSize,
+                                 uint32_t fileSize, const char *call) {
+    const uint32_t ret = atrac_aa3_refusal(buf, readSize, bufSize, fileSize, call);
+    /* A well-formed track has named itself above. */
+    return ret == ATRAC_ERROR_UNKNOWN_FORMAT ? ret : atrac_log_set_refusal(ret, call, buf, readSize, bufSize);
 }
 static uint32_t h_AtracSetAA3DataAndGetID(CpuState *s) {
     return atrac_aa3_refuse(A0, A1, A1, A2, "SetAA3DataAndGetID");
@@ -1108,6 +1470,8 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
     if (samples_out) *samples_out = 0;
     if (skip < 0 || skip >= atrac_samples_per_frame(a)) return -1;
     if (a->bytesPerFrame == 0u) return 0;   /* ring not sized yet (streaming refill) */
+    const int warm = atrac_warm_up(a);
+    if (warm <= 0) return warm;
     if (streamed) {
         if (a->bufferValidBytes < a->bytesPerFrame) return 0;
         if (!a->streamWindow || a->streamWindowQueued < a->bytesPerFrame)
@@ -1162,6 +1526,10 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
      * hardening): the complete outputChannels*kept*2 writable span must be valid,
      * and a rejected output address must not leave partial PCM behind. */
     int kept = n - skip;
+    /* The last call returns what is left of the track, and writes no more than that: a game may have
+     * given the sound a buffer of just its size.  (What a PSP leaves behind the returned samples is
+     * not measured.) */
+    if (atrac_counts_output(a) && kept > a->endSample - a->posSample) kept = a->endSample - a->posSample;
     const int out_ch = atrac_output_channels(a);
     const int16_t *pcm = a->host_pcm + skip * a->channels;
     if (out && !sr_guest_span_writable(out, (uint32_t)kept * (uint32_t)out_ch * 2u))
@@ -1213,18 +1581,22 @@ static int atrac_decode_frame(Atrac *a, uint32_t out, int skip, int *samples_out
  *     returns 1024 samples, identical whatever d is;
  *   1 <= d <= 954: sceAtracSetData accepts the track, but every DecodeData returns 0x80630002 with
  *     0 samples and consumes nothing;
- *   d >= 1387: sceAtracSetData refuses a track whose fact samples + d + 69 run past its data
+ *   any d: sceAtracSetData refuses a track whose fact samples + d + 69 run past its data
  *     frames (atrac_parse_track, #3703).
+ * headerfields.expected (pspautotests 49ed32cd) disagrees for d == 0x200: its first call returns 443
+ * samples, the length rule's count, where #1096 was refused at 500.  The two tracks differ in the
+ * frames (192 bytes with one sound unit there, 304 bytes in stereo here), in the Set call and in the
+ * track itself, and nothing tells which of these decides, so 1 .. 954 stays refused.
  * The #3703 sweep (2026-12-04, XMB context, silent frames) measured the per-call counts of fitting
  * tracks at 1387 .. 3072: the first call returns 1024 - ((d + 69) mod 1024), later calls 1024,
  * and the call that reaches the fact sample count returns the rest with the end flag, also where
  * d + 69 reaches two frames or more (delay 1979 over 4 frames: 1024, 1024; delay 3000 over 5
- * frames: 3, 1024, 1024).  The HLE matches that where the samples fill the data exactly; where the
- * data holds more, its position counts the dropped samples and it ends one call early with a
- * whole frame (#3776).  Which decoded samples those calls carry is not measured (the frames
- * are silent), and 1798 .. 1854 is not measured at all, so above 1797 the length rule is applied
+ * frames: 3, 1024, 1024), and where the data holds more than the samples (delay 1387 over 3 frames
+ * with 1024 samples: 592, 432).  The HLE matches every call (#3776).  Which decoded samples those
+ * calls carry is not measured (the frames are silent), and 1798 .. 1854 is not measured at all, so above 1797 the length rule is applied
  * and ATRAC3_NOT_MEASURED is reported once.  A 12-byte fact chunk is not measured either and
- * keeps the complete decoder frame. */
+ * keeps the complete decoder frame, except where its two offsets are equal (atrac_decoder_delay's
+ * comment, which also says which frames the 2026-12-23 sweep, with sound, heard). */
 #define ATRAC3_FIRST_FRAME_MIN_DELAY 955u        /* smallest nonzero delay the first decode accepts */
 #define ATRAC3_FIRST_FRAME_MEASURED_MAX 1797u    /* largest delay measured on the accepted side */
 /* The leading samples of the first decoded frame the delay word names, whether or not the first
@@ -1244,7 +1616,7 @@ static uint32_t atrac3_first_frame_rule(const Atrac *a, int *skip) {
     *skip = 0;
     if (a->codecType != ATRAC_CODEC_AT3 || !a->at3FirstFramePending)
         return 0;
-    if (a->at3FactSize == 8u) {
+    if (a->at3FactSize == 8u || a->leadSamples) {
         int dropped = atrac3_first_frame_skip(a->at3FactDelay);
         if (dropped < 0) return ATRAC_ERROR_API_FAIL;
         if (a->at3FactDelay > ATRAC3_FIRST_FRAME_MEASURED_MAX && !reported) {
@@ -1294,47 +1666,43 @@ static uint32_t atrac_decode_data(CpuState *s) {
      * measurement is plain AT3; ATRAC3+ follows the same context state here,
      * UNMEASURED. */
     if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
-    /* A prefix with no frame grid is classed ALL_DATA_LOADED by atrac_set_track so that a later
-     * sceAtracSetData with more of the file can still configure the track. Decoding it is not
-     * defined: with no frame size there is no frame to hand the decoder, and with no 'data' chunk
-     * header the frame offsets would start at the RIFF header. Either way the call stops the run
-     * by name instead of decoding header bytes or reporting 0 samples as success (#322). */
+    /* A track with no frame size is classed ALL_DATA_LOADED by atrac_set_track. Decoding it is not
+     * defined: there is no frame to hand the decoder. The call stops the run by name instead of
+     * reporting 0 samples as success (#322). */
     if (atrac_no_frame_size(a)) return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;   /* stopped */
-    if (a->dataByteOffset == 0u)
-        return hle_unmodelled_stop(hle_import_name(sr_last_nid), "ID %u: the fed prefix ends "
-                                   "before the track's 'data' chunk header, so no frame has a "
-                                   "file offset to decode (#322)", (unsigned)(a - s_atrac));
     uint32_t out = A1, decAddr = A2, finAddr = A3, remAddr = stack_arg(s, 0);
     int n = 0, finished = 0;
     /* Past the end of a track that does not loop, the call is refused and nothing is decoded.
-     * Plain AT3 follows #1109. ATRAC3+ takes the same refusal and the same outputs: the code is
-     * PPSSPP-derived, not PSP-measured (hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
-     * Core/HLE/AtracCtx.cpp Atrac::DecodeData returns SCE_ERROR_ATRAC_ALL_DATA_DECODED,
-     * 0x80630024, once currentSample_ >= endSample with loopNum 0, for either codec). */
+     * ATRAC3+ returns 0x80630024 with 0 samples and end flag 1 on every such call, streamed,
+     * halfway and after its last loop.  PSP-recorded: pspautotests 49ed32cd,
+     * tests/audio/atrac/stream.expected.  Plain AT3 follows #1109; its end flag there is not
+     * measured and stays 0. */
     if (a->posSample >= a->endSample && a->loopNum == 0) {
-        if (a->codecType != ATRAC_CODEC_AT3) {
-            static int noted;
-            if (!noted) {
-                noted = 1;
-                fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceAtracDecodeData on "
-                                "ATRAC3+ ID %u past its end returns 0x%08x\n",
-                        (unsigned)(a - s_atrac), ATRAC_ERROR_DECODE_DATA_AFTER_END);
-            }
-        }
         if (decAddr) MEM_W32(decAddr, 0u);
-        if (finAddr) MEM_W32(finAddr, 0u);
+        if (finAddr) MEM_W32(finAddr, a->codecType == ATRAC_CODEC_AT3PLUS ? 1u : 0u);
         if (remAddr) MEM_W32(remAddr, atrac_remaining_frames(a));
         return ATRAC_ERROR_DECODE_DATA_AFTER_END;
     }
     int skip = 0;
     uint32_t first_err = atrac3_first_frame_rule(a, &skip);
     if (first_err) {
+        if (!s_atrac_first_decode_named || atrac_log_on())
+            fprintf(stderr, "ATRAC_DECODE_REFUSED: ID %u: an ATRAC3 track with start delay %u -> 0x%08x, as "
+                            "on a PSP (#1096)\n", (unsigned)(a - s_atrac), a->at3FactDelay, first_err);
+        s_atrac_first_decode_named = 1;
         /* Measured: 0 samples. The other outputs are not recorded, and a
          * repeated call (which refuses again here, nothing being consumed)
          * was not measured. */
         if (decAddr) MEM_W32(decAddr, 0u);
         return first_err;
     }
+    const uint32_t spf = (uint32_t)atrac_samples_per_frame(a);
+    if (atrac_loop_after_end(a)) atrac_rewind_after_end(a);
+    const uint32_t file_sample = atrac_file_sample(a, a->posSample);
+    const int first_call = a->at3FirstFramePending;
+    int played_to = 0;
+    /* The part of the frame before the sample to play: the lead-in, a seek or a loop start. */
+    if (a->leadSamples) skip = (int)(file_sample % spf);
     int decoded_samples = 0;
     int st = atrac_decode_frame(a, out, skip, &decoded_samples);
     if (st < 0) {
@@ -1347,20 +1715,33 @@ static uint32_t atrac_decode_data(CpuState *s) {
         atrac_report_decode_failure(a);
         return ATRAC_ERROR_UNKNOWN_FORMAT;
     }
-    if (st == 0 && a->codecType == ATRAC_CODEC_AT3 &&
-        atrac_streamed_state(a) && a->size < a->fileSize) {
+    if (st == 0 && a->codecType == ATRAC_CODEC_AT3 && !a->dataOverrun &&
+        !(atrac_streamed_state(a) && a->size < a->fileSize) && !atrac_missing_frame_can_refill(a)) {
+        /* No frame is left and none can be fed: past the end, not 0 samples for ever (#5432). */
+        atrac_end_early(a);
+        if (decAddr) MEM_W32(decAddr, 0u);
+        if (finAddr) MEM_W32(finAddr, 0u);
+        if (remAddr) MEM_W32(remAddr, atrac_remaining_frames(a));
+        return ATRAC_ERROR_DECODE_DATA_AFTER_END;
+    }
+    if (st == 0 && a->codecType == ATRAC_CODEC_AT3) {
         /* MEASURED on a PSP-3000 (#1096; tests/fixtures/psp_oracle/README.md
          * `at3-decode`): once the buffered frames of a streamed AT3 track are
          * used up and file data remains to be added, DecodeData returns
          * 0x80630023 with 0 samples and end flag 0, and leaves the remaining-frames
          * output as the caller set it (the probe pre-set -1 and read -1 back).
-         * Nothing is consumed, so sceAtracAddStreamData resumes decoding. */
+         * Nothing is consumed, so sceAtracAddStreamData resumes decoding.
+         * PSP-recorded too for a file whose data chunk claims more frames than the buffer
+         * holds (pspautotests 49ed32cd, tests/audio/atrac/c0mono.expected). */
         if (decAddr) MEM_W32(decAddr, 0u);
         if (finAddr) MEM_W32(finAddr, 0u);
         return ATRAC_ERROR_BUFFER_IS_EMPTY;
     }
     if (st == 0 && a->codecType == ATRAC_CODEC_AT3PLUS) {
-        if (!atrac_missing_frame_can_refill(a)) {
+        /* A data chunk that claims more than the file holds keeps asking for data, as ATRAC3 does
+         * above; for ATRAC3+ INFERRED from that record.  So does one whose RIFF size is too small, after
+         * the last frame that is there, as it did before those frames were played (#5930). */
+        if (!a->dataOverrun && !a->riffTooSmall && !atrac_missing_frame_can_refill(a)) {
             return hle_unmodelled_stop(hle_import_name(sr_last_nid),
                                        "ATRAC3PLUS_FRAME_NOT_REFILLABLE: ID %u cannot supply "
                                        "a complete next frame in buffer state %d (#2875)",
@@ -1384,15 +1765,24 @@ static uint32_t atrac_decode_data(CpuState *s) {
         return ATRAC_ERROR_BUFFER_IS_EMPTY;
     }
     if (st > 0) {
-        /* The guest receives the kept samples. The stream position still
-         * advances by the whole decoder frame, as before this trim existed:
-         * the PSP's position after a shortened first call is NOT_MEASURED
-         * (#1096), so the frame-offset bookkeeping is left unchanged. */
         n = decoded_samples - skip;
         if (a->at3FirstFramePending) a->at3SkipApplied = skip;
         a->at3FirstFramePending = 0;
         if (atrac_streamed_state(a)) atrac_consume_frame(a);
-        a->posSample += decoded_samples;
+        if (atrac_counts_output(a)) {
+            /* The call that reaches the end returns the rest of the track, also when the track then
+             * loops (stream.expected: 61 samples; #3703 for a play-once ATRAC3 track). */
+            const int pos = first_call ? 0 : a->posSample;
+            if (n > a->endSample - pos) n = a->endSample - pos;
+            a->posSample = pos + n;
+            a->at3SkipApplied = 0;
+        } else {   /* the start is not known: the position stays the decoder's */
+            a->posSample += decoded_samples;
+        }
+        if ((a->leadSamples || a->codecType == ATRAC_CODEC_AT3) &&
+            a->posSample - a->at3SkipApplied < a->endSample && atrac_data_used_up(a))
+            atrac_end_early(a);
+        played_to = a->posSample;
         /* The loop end rewinds only while loops remain (loopNum != 0), in every buffer state, so
          * a play-once track with a loop chunk reaches its end and a looped linear track does
          * not play its trailer. PPSSPP-derived, not PSP-measured: hrydgard/ppsspp
@@ -1418,6 +1808,10 @@ static uint32_t atrac_decode_data(CpuState *s) {
                 (void)atrac_reset_decoder(a);
             }
         }
+    }
+    if (st > 0 && a->leadSamples && !finished && a->posSample != played_to) {
+        a->posSample = atrac_loop_start(a);
+        atrac_loop_rewound(a);
     }
     if (decAddr) MEM_W32(decAddr, (uint32_t)n);
     if (finAddr) MEM_W32(finAddr, (uint32_t)finished);
@@ -1514,67 +1908,81 @@ static uint32_t h_AtracGetInternalErrorInfo(CpuState *s) {
     MEM_W32(A1, 0u);
     return 0;
 }
-/* sceAtracIsSecondBufferNeeded(id): 1 while a streamed track still has unfed
- * file bytes, else 0. Public behaviour reference: the PSPSDK ATRAC3+
- * interface and PPSSPP Core/HLE/sceAtrac.cpp. The second buffer exists only
- * for streamed (ring) playback, so ALL_DATA/HALFWAY contexts never need one;
- * within streamed mode the honest "needs more" signal is the decoder's own
- * size < fileSize bookkeeping -- the same condition AddStreamData enforces --
- * so a stream-feeding loop that waits for nonzero cannot hang while data
- * remains. The exact firmware window (loop-refill timing, ring-full gating)
- * is UNMEASURED here. Bad IDs reuse the neighbouring Atrac code. */
+/* The second buffer (#5686).  Streamed music that loops in the middle of its file needs one for what
+ * follows the loop; no other track does.  PSP-recorded: hrydgard/pspautotests
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279, tests/audio/atrac/second/needed.expected,
+ * getinfo.expected and setbuffer.expected (ATRAC3+; plain ATRAC3 follows, INFERRED).  An ID with no
+ * track answers 0x80630010 to all three calls. */
+#define ATRAC_ERROR_SECOND_BUFFER_NOT_NEEDED 0x80630022u
+/* sceAtracIsSecondBufferNeeded(id): 1 for such music, also once the buffer is set, else 0. */
 static uint32_t h_AtracIsSecondBufferNeeded(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
-    return (atrac_streamed_state(a) && a->size < a->fileSize) ? 1u : 0u;
+    if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
+    return a->bufferState == ATRAC_STATE_STREAMED_LOOP_TRAILER ? 1u : 0u;
 }
-/* sceAtracSetSecondBuffer(id, secondBuffer, secondBufferSize): retain the
- * overflow/second buffer for a streamed track. Public behaviour reference:
- * the PSPSDK ATRAC3+ interface and PPSSPP Core/HLE/sceAtrac.cpp, where the
- * Set call stores the buffer reference the second-buffer query path reports.
- * The stored address is never dereferenced by this runtime (loop-refill from
- * the second buffer is UNMEASURED here), so retention is the complete honest
- * behaviour: a nonzero buffer must still be a readable guest span (fail
- * closed like h_AtracSetData), while (0, 0) clears the reference. Whether
- * firmware gates this on streamed state, and the exact error for a null
- * buffer with a nonzero size, are UNMEASURED: the inconsistent pair is
- * refused with the neighbouring SIZE_TOO_SMALL code. Errors reuse the
- * neighbouring Atrac codes. */
+/* sceAtracSetSecondBuffer(id, secondBuffer, secondBufferSize).  The size is checked first: three
+ * frames, or what is left after the loop end when that is less, else 0x80630011.  Then a track that
+ * needs no second buffer is refused with 0x80630022.  A null buffer of a sufficient size is
+ * accepted; it sets no buffer here.  The stored buffer is not played from: the runtime reads what
+ * follows the loop through the ring.  A buffer the guest cannot read is refused with 0x80630011,
+ * UNMEASURED. */
 static uint32_t atrac_set_second_buffer(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
     uint32_t buf = A1, size = A2;
-    if (!buf) {
-        if (size != 0u) return ATRAC_ERROR_SIZE_TOO_SMALL;
-        a->secondBuf = 0u;
-        a->secondBufSize = 0u;
-        return 0;
+    if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
+    const int needed = a->bufferState == ATRAC_STATE_STREAMED_LOOP_TRAILER;
+    uint64_t least = 3u * (uint64_t)a->bytesPerFrame;
+    if (needed) {
+        const uint32_t from = atrac_loop_end_offset(a);
+        const uint32_t left = a->fileSize > from ? a->fileSize - from : 0u;
+        if (left < least) least = left;
     }
-    if (!sr_guest_span_readable(buf, size)) return ATRAC_ERROR_SIZE_TOO_SMALL;
+    if (size < least) return ATRAC_ERROR_SIZE_TOO_SMALL;
+    if (!needed) return ATRAC_ERROR_SECOND_BUFFER_NOT_NEEDED;
+    if (buf && !sr_guest_span_readable(buf, size)) return ATRAC_ERROR_SIZE_TOO_SMALL;
     a->secondBuf = buf;
-    a->secondBufSize = size;
+    a->secondBufSize = buf ? size : 0u;
     return 0;
 }
 static uint32_t h_AtracSetSecondBuffer(CpuState *s) {
     const uint32_t id = A0;
     return atrac_published(id, atrac_set_second_buffer(s));
 }
+/* An ID without a track answers 0x80630010 to sceAtracGetNextSample, sceAtracGetRemainFrame,
+ * sceAtracGetNextDecodePosition and sceAtracGetSoundSample.  MEASURED after a refused sceAtracSetData
+ * (#3703, plain ATRAC3); getsoundsample.expected and getremainframe.expected record the same for two
+ * of them (ATRAC3+), and the other two follow for ATRAC3+, INFERRED. */
 static uint32_t h_AtracGetNextSample(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
+    if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
     if (!A1 || !sr_guest_span_writable(A1, 4u)) return 0x80000103u;   /* ILLEGAL_ADDR */
+    if (atrac_loop_after_end(a)) {   /* the next call starts with the loop */
+        const int frame = atrac_samples_per_frame(a), start = atrac_loop_start(a);
+        const int left = a->endSample - start, whole = frame - (start + a->leadSamples) % frame;
+        MEM_W32(A1, (uint32_t)(left < whole ? left : whole));
+        return 0;
+    }
     /* MEASURED (#1096, PSP-AT3-002): before the first decode of a plain AT3 track with an 8-byte
      * fact chunk, the next call's length is 1024 - ((delay + 69) mod 1024), for every delay
      * sceAtracSetData accepts, including those whose decode is then refused. */
-    if (a->codecType == ATRAC_CODEC_AT3 && a->at3FirstFramePending && a->at3FactSize == 8u) {
-        MEM_W32(A1, (uint32_t)(ATRAC3_SAMPLES_PER_FRAME - atrac3_first_frame_drop(a->at3FactDelay)));
+    if (a->codecType == ATRAC_CODEC_AT3 && a->at3FirstFramePending &&
+        (a->at3FactSize == 8u || a->leadSamples)) {
+        const int first = ATRAC3_SAMPLES_PER_FRAME - atrac3_first_frame_drop(a->at3FactDelay);
+        MEM_W32(A1, (uint32_t)(atrac_counts_output(a) && a->endSample < first ? a->endSample : first));
         return 0;
     }
     int remain = a->endSample - a->posSample;
     if (remain < 0) remain = 0;
-    if (remain > atrac_samples_per_frame(a)) remain = atrac_samples_per_frame(a);
+    /* At most the rest of the frame that holds the next sample. */
+    const int spf = atrac_samples_per_frame(a);
+    const int room = a->leadSamples ? spf - (int)(atrac_file_sample(a, a->posSample) % (uint32_t)spf) : spf;
+    if (remain > room) remain = room;
     MEM_W32(A1, (uint32_t)remain);
     return 0;
 }
 static uint32_t h_AtracGetRemainFrame(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
+    if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
     if (!A1 || !sr_guest_span_writable(A1, 4u)) return 0x80000103u;
     MEM_W32(A1, atrac_remaining_frames(a));
     return 0;
@@ -1593,7 +2001,7 @@ static uint32_t h_AtracGetStreamDataInfo(CpuState *s) {
     return 0;
 }
 static uint32_t atrac_add_stream_data(CpuState *s) {
-    /* a1=size (new bytes available), a2=*writableBytes (updated by the call). */
+    /* sceAtracAddStreamData(id, bytesToAdd): the public call has no third argument. */
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
     uint32_t n = A1, writeOffset = 0, maxWritable = 0, readOffset = 0;
     atrac_calculate_stream_info(a, &writeOffset, &maxWritable, &readOffset);
@@ -1615,16 +2023,16 @@ static uint32_t atrac_add_stream_data(CpuState *s) {
     if (atrac_streamed_state(a) &&
         !atrac_stream_window_append(a, writeOffset, n))
         return ATRAC_ERROR_ADD_DATA_IS_TOO_BIG;
-    a->size = newSize;
+    if (atrac_streamed_state(a) && n != 0u && readOffset != a->size) {
+        if (a->streamWraps == 0) a->streamWrapEnd = a->size;   /* the first bytes of a loop refill */
+        a->streamWraps++;
+    }
+    if (n != 0u) a->size = newSize;   /* no bytes: the file goes on where it was */
     if (atrac_streamed_state(a)) a->bufferValidBytes = newValid;
     atrac_update_buffer_state(a);
     if (atrac_log_on())
         fprintf(stderr, "ATRAC_STREAM_DATA: id=%u n=%u size=%u writable=%u state=%d avail=%u pos=%u\n",
                 A0, n, a->size, maxWritable, a->bufferState, a->bufferValidBytes, a->bufferPos);
-    if (A2 && sr_guest_span_writable(A2, 4u)) {
-        atrac_calculate_stream_info(a, NULL, &maxWritable, NULL);
-        MEM_W32(A2, maxWritable);
-    }
     return 0;
 }
 static uint32_t h_AtracAddStreamData(CpuState *s) {
@@ -1633,18 +2041,30 @@ static uint32_t h_AtracAddStreamData(CpuState *s) {
 }
 /* MEASURED (#1096, PSP-AT3-002): after a shortened first AT3 call the position is the samples
  * the guest has received (955 after a 955-sample call, then 1979, 3003, ...), so the dropped
- * leading samples are taken off the decoder position. */
+ * leading samples are taken off the decoder position. After the call that sets the end flag it
+ * answers 0x80630024 (MEASURED, #3703, plain AT3; ATRAC3+ follows, INFERRED). */
 static uint32_t h_AtracGetNextDecodePosition(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
-    if (a->posSample >= a->endSample) return ATRAC_ERROR_ALLDATA_DECODED;
+    if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
+    if (a->posSample >= a->endSample) return ATRAC_ERROR_DECODE_DATA_AFTER_END;
     int pos = a->posSample - a->at3SkipApplied;
     if (A1) MEM_W32(A1, (uint32_t)(pos > 0 ? pos : 0));
     return 0;
 }
+/* sceAtracGetSoundSample(id, *endSample, *loopStart, *loopEnd).  The end sample is the number of the
+ * last sample, one less than the fact chunk's count.  PSP-recorded: hrydgard/pspautotests
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279, tests/audio/atrac (a behaviour reference; no code is
+ * taken from it): headerfields.expected, counts 60000 (ATRAC3) and 200000 (ATRAC3+) give 59999 and
+ * 199999.  MEASURED for ATRAC3 on a PSP-3000 too (#1096: 176256 gives 176255; #3703).  An ID with
+ * no track answers 0x80630010 and writes nothing (getsoundsample.expected, ATRAC3+; plain ATRAC3
+ * follows, INFERRED). */
 static uint32_t h_AtracGetSoundSample(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
-    if (A1) MEM_W32(A1, (uint32_t)a->endSample);          /* end sample */
-    if (A2) MEM_W32(A2, a->loopStartSample >= 0 ? (uint32_t)a->loopStartSample : 0xFFFFFFFFu);
+    if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
+    if (A1) MEM_W32(A1, (uint32_t)(a->endSample - 1));    /* the last sample */
+    /* A loop start before the first real sample is reported below 0: getsoundsample.expected gives
+     * 0xfffff800 for an smpl start of 0 with offset 0x800. */
+    if (A2) MEM_W32(A2, a->loopEndSample >= 0 ? (uint32_t)a->loopStartSample : 0xFFFFFFFFu);
     if (A3) MEM_W32(A3, a->loopEndSample >= 0 ? (uint32_t)a->loopEndSample : 0xFFFFFFFFu);
     return 0;
 }
@@ -1655,10 +2075,27 @@ static uint32_t h_AtracGetLoopStatus(CpuState *s) {
     return 0;
 }
 /* An ID that is out of range, not in use or stopped is refused like every sibling call, so a
- * game that sets the loop count on a released ID is not told it succeeded. */
+ * game that sets the loop count on a released ID is not told it succeeded.
+ * An ATRAC3+ track without a loop is refused with 0x80630021, whatever the count (0 included), and
+ * plays once.  PSP-recorded: pspautotests 49ed32cd, tests/audio/atrac/stream.expected, replay.expected
+ * (count 0, streamed and halfway) and atractest.expected (count 2, loaded whole); every other count
+ * follows, INFERRED.  The two looped tracks of stream.expected take their count.  No record has a plain ATRAC3 track, which keeps
+ * taking the count, UNMEASURED. */
+#define ATRAC_ERROR_NO_LOOP_INFORMATION 0x80630021u
 static uint32_t h_AtracSetLoopNum(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
+    if (a->codecType == ATRAC_CODEC_AT3PLUS && a->bufferState != 0 && a->loopEndSample < 0) {
+        static int noted;
+        if (!noted && A1 != 0u) {
+            noted = 1;
+            fprintf(stderr, "HLE: sceAtracSetLoopNum(%d) on ATRAC3+ ID %u returns 0x%08x: the track has no "
+                            "loop and plays once\n", (int)A1, (unsigned)(a - s_atrac),
+                    ATRAC_ERROR_NO_LOOP_INFORMATION);
+        }
+        return ATRAC_ERROR_NO_LOOP_INFORMATION;
+    }
     a->loopNum = (int)A1;
+    atrac_refit_ring(a);
     atrac_ctx_push(a);
     return 0;
 }
@@ -1676,12 +2113,13 @@ typedef struct {
 #define ATRAC_ERROR_BAD_FIRST_RESET_SIZE 0x80630016u
 #define ATRAC_ERROR_BAD_SECOND_RESET_SIZE 0x80630017u
 /* The refill for a reset to `sample`, or the error both reset calls return.
- * A streamed track is refilled from the ring start with the frame before the
- * one that holds the sample, so the refill begins with a state-loading frame;
- * the guest may write the frame-aligned ring capacity (at most the rest of
- * the file) and must write two frames. A halfway buffer continues after its
- * fed prefix up to the sample's frame. The reset never needs the second
- * buffer. */
+ * A streamed track is refilled from the ring start with the warm-up frames
+ * before the one that holds the sample (atrac_warm_frame); the guest may write
+ * the frame-aligned ring capacity (at most the rest of the file) and must
+ * write up to the sample's frame, two or three frames. A halfway buffer
+ * continues after its fed prefix through the sample's frame. A track whose
+ * start is not known (leadSamples 0) keeps the earlier two-frame refill. The
+ * reset never needs the second buffer. */
 static uint32_t atrac_reset_buffer_info(const Atrac *a, uint32_t sample,
                                         AtracResetSpan *first,
                                         AtracResetSpan *second) {
@@ -1690,16 +2128,19 @@ static uint32_t atrac_reset_buffer_info(const Atrac *a, uint32_t sample,
         return ATRAC_ERROR_NO_DATA;
     if (a->bufferState == ATRAC_STATE_STREAMED_LOOP_TRAILER && !a->secondBuf)
         return ATRAC_ERROR_SECOND_BUFFER_NEEDED;
-    if (sample > (uint32_t)a->endSample)
+    /* resetting.expected: the last sample is accepted and the one after it refused (ATRAC3+). */
+    if (sample > (uint32_t)a->endSample ||
+        (sample == (uint32_t)a->endSample && a->leadSamples && a->codecType == ATRAC_CODEC_AT3PLUS))
         return ATRAC_ERROR_BAD_SAMPLE;
     uint32_t spf = (uint32_t)atrac_samples_per_frame(a);
+    const uint32_t frame = (sample + (uint32_t)a->leadSamples) / spf;   /* when leadSamples != 0 */
     first->writePos = a->buf;
     first->writable = 0u;
     first->minWrite = 0u;
     first->filePos = 0u;
     if (a->bufferState == ATRAC_STATE_HALFWAY_BUFFER) {
         uint64_t needed = (uint64_t)a->dataByteOffset +
-                          (uint64_t)(sample / spf) * a->bytesPerFrame;
+                          (uint64_t)(a->leadSamples ? frame + 1u : sample / spf) * a->bytesPerFrame;
         uint64_t missing = needed > a->size ? needed - a->size : 0u;
         first->writePos = a->buf + a->size;
         first->writable = a->fileSize > a->size ? a->fileSize - a->size : 0u;
@@ -1708,13 +2149,20 @@ static uint32_t atrac_reset_buffer_info(const Atrac *a, uint32_t sample,
     } else if (atrac_streamed_state(a)) {
         if (atrac_no_frame_size(a)) return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;   /* stopped */
         uint64_t off = a->dataByteOffset;
-        if (sample >= spf)
+        const uint32_t from = atrac_warm_frame(a, (int)sample);
+        if (a->leadSamples)
+            off += (uint64_t)from * a->bytesPerFrame;
+        else if (sample >= spf)
             off += (uint64_t)((sample - spf) / spf) * a->bytesPerFrame;
         uint32_t fileOff = off > 0xffffffffu ? 0xffffffffu : (uint32_t)off;
         uint32_t ringBytes = a->bufferMaxSize / a->bytesPerFrame * a->bytesPerFrame;
         uint32_t rest = a->fileSize > fileOff ? a->fileSize - fileOff : 0u;
         first->writable = rest < ringBytes ? rest : ringBytes;
         first->minWrite = a->bytesPerFrame * 2u;
+        if (a->leadSamples) {
+            const uint64_t warm = (uint64_t)(frame - from + 1u) * a->bytesPerFrame;
+            first->minWrite = warm < rest ? (uint32_t)warm : rest;
+        }
         first->filePos = fileOff;
     }
     second->writePos = a->secondBuf ? a->secondBuf : a->buf;
@@ -1735,9 +2183,9 @@ static uint32_t atrac_reset_buffer_info(const Atrac *a, uint32_t sample,
  * next frames mix the stale ring with the guest's refill, which the decoder
  * rejects. A halfway buffer gains the bytes written after its fed prefix.
  * Counts outside what sceAtracGetBufferInfoForResetting offered are refused
- * and leave the context unchanged. Whether the PSP decodes the state-loading
- * frame to prime the decoder is not measured; like sceAtracSetData, the HLE
- * skips it. */
+ * and leave the context unchanged. The warm-up frames are decoded here, as on a
+ * PSP: resetpos.expected shows them used up when the call returns, and one that
+ * does not decode fails the call with 0x80630002. */
 static uint32_t atrac_reset_play_position(CpuState *s) {
     Atrac *a = atrac_of(A0);
     if (!a) return ATRAC_ERROR_BAD_ATRACID;
@@ -1753,8 +2201,9 @@ static uint32_t atrac_reset_play_position(CpuState *s) {
         /* first.writable bounds the refill by the ring and the file end. */
         a->size = first.filePos + wroteFirst;
         a->bufferHeaderSize = 0;
-        a->bufferPos = a->bytesPerFrame;
-        a->bufferValidBytes = wroteFirst - a->bytesPerFrame;
+        a->bufferPos = a->leadSamples ? 0u : a->bytesPerFrame;
+        a->bufferValidBytes = wroteFirst - a->bufferPos;
+        a->streamWraps = 0;
         (void)atrac_stream_window_init(a);
         atrac_update_buffer_state(a);
     } else if (a->bufferState == ATRAC_STATE_HALFWAY_BUFFER) {
@@ -1763,6 +2212,11 @@ static uint32_t atrac_reset_play_position(CpuState *s) {
     }
     a->posSample = (int)sample;
     (void)atrac_reset_decoder(a);
+    if (a->leadSamples) {
+        atrac_restart_warm_up(a);
+        atrac_refit_ring(a);
+        if (atrac_streamed_state(a) && atrac_warm_up(a) < 0) return ATRAC_ERROR_API_FAIL;
+    }
     if (atrac_log_on())
         fprintf(stderr, "ATRAC_RESET: id=%u sample=%u wrote=%u size=%u pos=%u avail=%u state=%d\n",
                 A0, sample, wroteFirst, a->size, a->bufferPos, a->bufferValidBytes, a->bufferState);
@@ -1778,20 +2232,20 @@ static uint32_t h_AtracResetPlayPosition(CpuState *s) {
  * pspatrac3.h and PPSSPP Core/HLE/sceAtrac.cpp (AtracCtx::GetSecondBufferInfo).
  * Only streamed contexts with a loop trailer need a second buffer; otherwise
  * zero is reported with ATRAC_ERROR_SECOND_BUFFER_NOT_NEEDED (0x80630022).
- * When needed, reports the file offset corresponding to the loop end sample
- * and the remaining track bytes to the end of the file. */
+ * When needed, reports the file offset after the frame that holds the loop end
+ * (atrac_loop_end_offset, PSP-recorded) and the bytes from there to the end of
+ * the file. */
 static uint32_t h_AtracGetSecondBufferInfo(CpuState *s) {
     Atrac *a = atrac_of(A0); if (!a) return ATRAC_ERROR_BAD_ATRACID;
     if (!A1 || !sr_guest_span_writable(A1, 4u) || !A2 || !sr_guest_span_writable(A2, 4u))
         return 0x80000103u; /* ILLEGAL_ADDR */
+    if (a->bufferState == 0) return ATRAC_ERROR_NO_DATA;
     if (a->bufferState != ATRAC_STATE_STREAMED_LOOP_TRAILER) {
         MEM_W32(A1, 0u);
         MEM_W32(A2, 0u);
-        return 0x80630022u; /* SECOND_BUFFER_NOT_NEEDED */
+        return ATRAC_ERROR_SECOND_BUFFER_NOT_NEEDED;
     }
-    uint32_t fileOffset = (a->loopEndSample > 0 && a->bytesPerFrame > 0)
-        ? (a->dataByteOffset + (uint32_t)a->loopEndSample / (uint32_t)atrac_samples_per_frame(a) * a->bytesPerFrame)
-        : 0u;
+    uint32_t fileOffset = a->bytesPerFrame > 0 ? atrac_loop_end_offset(a) : 0u;
     uint32_t desiredSize = (a->fileSize > fileOffset) ? (a->fileSize - fileOffset) : 0u;
     MEM_W32(A1, fileOffset);
     MEM_W32(A2, desiredSize);
@@ -1825,12 +2279,14 @@ static uint32_t h_AtracGetBufferInfoForResetting(CpuState *s) {
  * Counts are signed ints; a count of zero or below reserves nothing for that
  * codec ((0, 0) reserves nothing at all, so every sceAtracGetAtracID then
  * reports ATRAC_ERROR_NO_ATRACID). Slot cost and budget follow the public
- * PPSSPP reference (GPL-2.0-or-later, Core/HLE/sceAtrac.cpp sceAtracReinit),
- * UNMEASURED on a PSP: an ATRAC3+ context costs two units, an ATRAC3 context
- * one, against a budget of six (four for the oldest ATRAC library, whose SDK
- * version this runtime does not track). Requests are granted in order, ATRAC3+
- * first; those that do not fit are dropped and the call returns
- * SCE_KERNEL_ERROR_NO_MEMORY (0x80020190) after granting the ones that fit. */
+ * PPSSPP reference (GPL-2.0-or-later, Core/HLE/sceAtrac.cpp sceAtracReinit):
+ * an ATRAC3+ context costs two units, an ATRAC3 context one, against a budget
+ * of six (four for the oldest ATRAC library, whose SDK version this runtime
+ * does not track). Requests are granted in order, ATRAC3+ first; those that do
+ * not fit are dropped and the call returns SCE_KERNEL_ERROR_NO_MEMORY
+ * (0x80020190) after granting the ones that fit. PSPAutotests
+ * tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP, not by this
+ * project) shows the same grants, but 0x80000022 beyond the budget (#2807). */
 #define ATRAC_REINIT_BUDGET 6
 static uint32_t s_atrac_reinit_count = 0u;
 static uint32_t h_AtracReinit(CpuState *s) {

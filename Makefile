@@ -456,9 +456,11 @@ LIBS       ?= -lSDL3 $(VULKAN_LIB_NAME) $(WIN_ONLY_LIBS) $(POSIX_RUNTIME_LIBS)
 # binds the library's own references, so the library exports only what is declared visible
 # (nk_android_title_main, JNI_OnLoad, the Java_* entry points) and a call between generated
 # bodies or a read of a runtime global goes through no PLT or GOT entry (#3968); CMake's
-# nk_add_title_runtime does the same.
+# nk_add_title_runtime does the same. -mno-outline-atomics: Android's Clang builds for the first
+# 64-bit Arm CPUs and turns each atomic operation into a call that picks the instructions at run
+# time; inline, the operation needs no newer CPU and no call (#4665).
 ifeq ($(NK_TARGET_OS),android)
-override CFLAGS += -fPIC -fvisibility=hidden
+override CFLAGS += -fPIC -fvisibility=hidden -mno-outline-atomics
 TITLE_OUTPUT = $(BUILD_DIR)/lib$(GAME_NAME).so
 TITLE_LINK_FLAGS := -shared -Wl,-Bsymbolic -Wl,--wrap=exit -Wl,--wrap=_exit -Wl,--wrap=_Exit -Wl,--wrap=atexit
 TITLE_ANDROID_OBJ = $(BUILD_DIR)/nk_android_title.o
@@ -515,9 +517,10 @@ endif
 # the define and the flag out and each test prints a named SKIP for its case (CMakeLists.txt
 # makes the same choice for test_disc_expand, the only one of the two it builds). The same
 # variable wraps nk_platform_file_lock_release for test_disc_expand, which checks that a failed
-# import deletes its lock file before it lets the lock go (NK_TEST_WRAP_LOCK_RELEASE). The
-# shared-helpers-selftest's bounded-reader out-of-memory case wraps malloc the same way
-# (SHARED_HELPERS_WRAP_MALLOC; CMakeLists.txt makes the same choice for test_shared_helpers).
+# import deletes its lock file before it lets the lock go (NK_TEST_WRAP_LOCK_RELEASE), and
+# nk_platform_sync_file and nk_platform_sync_dir, whose failure must fail an import
+# (NK_TEST_WRAP_SYNC). The shared-helpers-selftest's bounded-reader out-of-memory case wraps
+# malloc the same way (SHARED_HELPERS_WRAP_MALLOC; CMakeLists.txt makes the same choice for test_shared_helpers).
 ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
 LD_GC_SECTIONS := -Wl,-dead_strip
 DISC_EXPAND_WRAP_MALLOC :=
@@ -527,7 +530,7 @@ NK_ZIP_WRAP_FREAD :=
 PACKAGE_BUILDER_WRAP_KILL :=
 else
 LD_GC_SECTIONS := -Wl,--gc-sections
-DISC_EXPAND_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc -DNK_TEST_WRAP_LOCK_RELEASE -Wl,--wrap=nk_platform_file_lock_release
+DISC_EXPAND_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc -DNK_TEST_WRAP_LOCK_RELEASE -Wl,--wrap=nk_platform_file_lock_release -DNK_TEST_WRAP_SYNC -Wl,--wrap=nk_platform_sync_file -Wl,--wrap=nk_platform_sync_dir
 GE_PATCH_TESS_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc
 SHARED_HELPERS_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc
 NK_ZIP_WRAP_FREAD := -DNK_TEST_WRAP_FREAD -Wl,--wrap=fread
