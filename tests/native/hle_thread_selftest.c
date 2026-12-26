@@ -26516,8 +26516,6 @@ static void test_audio_regular_output_refuses_bad_channels(void) {
 /* sceAudioOneshotOutput (#5802): each point of PSPAutotests tests/audio/blocking/oneshot.expected at
  * 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP; corroborative here), through the
  * production NID, and what the call hands the host. HOST_TESTED, not PSP_HARDWARE evidence.
- * One point differs from the recording, the rest length right after the first call: 0x3c0 (960) there,
- * 1024 here. PSP-HLE-AUDIO-REST-001 saw both F and F - 64 after a blocking output.
  *
  * MUTANT: read every block from the start of the buffer -- the second block repeats the first.
  * MUTANT: reserve the channel -- the release right after answers 0.
@@ -26575,6 +26573,9 @@ static void test_audio_oneshot_output(void) {
                audio_oneshot(AUTO, 1024u, 0u, VOL, VOL, BUF) == 5u,
            "with 7 playing and 6 reserved the automatic choice is 5 (UNMEASURED)");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 6u, 0u, 0u) == 0u, "channel 6 releases");
+    s_vtime_us += 200000u;
+    expect(audio_oneshot(AUTO, 64u, 0u, VOL, VOL, BUF) == 7u && audio_oneshot(AUTO, 64u, 0u, VOL, VOL, BUF) == 6u,
+           "two very short sounds in a row take two channels: the first one's 64 frames still play");
     s_vtime_us += 200000u;
     s_audio_push_calls = 0u;
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 3u, 1024u, 0u) == 3u &&
@@ -28160,17 +28161,36 @@ static void test_audio_output_returns_with_one_block_left(void) {
 
 /* The reserve for late wakes grows (#6095, #67). Every wait ends 40 ms late, more than the display period the
  * reserve starts with: the first such wake can cost sound, the reserve is then three display periods and no
- * later pull is short, while the guest still sees at most its one block. A stall longer than three display
- * periods is a halt and grows nothing, and neither does a wake the reserve covers.
+ * later pull is short, while the guest still sees at most its one block. A wake later than three display
+ * periods leaves that margin alone, and so does one that it covers.
+ *
+ * Such a later wake gives each channel its second block back, which every channel kept until #6095, and after a
+ * hitch the guest's next output returns at once, so that its block fills the hold and not silence. The second half
+ * holds that to the rule before #6095: with every tenth wake late, a gap is on average no longer than there, once the
+ * first hitch is past, and the queue no deeper than there or than the margin needs. `before_ms` was read with this
+ * loop on main at a45e344a5fce.
  *
  * MUTANT: audio_note_late_wake does nothing -- pulls keep coming up short.
- * MUTANT: it has no upper bound -- a 600 ms halt makes the reserve 600 ms. */
+ * MUTANT: the margin has no upper bound -- a 600 ms halt makes it 600 ms.
+ * MUTANT: s_audio_second_block is never set -- 2048 frames lose sound at each wake 60 ms late.
+ * MUTANT: s_audio_owed stays 0 -- each gap is up to a block longer. */
 extern uint32_t sr_hle_test_audio_late_frames(int reset);
 extern void sr_hle_test_audio_wait_was_late(uint64_t us);
 static uint32_t s_reserve_late_us;
 static void audio_reserve_wait(uint32_t us) {
     audio_sim_advance(us);
     sr_hle_test_audio_wait_was_late(s_reserve_late_us);
+}
+
+static unsigned s_reserve_waits;
+static void audio_reserve_tenth_wait(uint32_t us) {
+    const uint32_t late = ++s_reserve_waits % 10u ? 0u : s_reserve_late_us;
+    audio_sim_advance(us + late);
+    sr_hle_test_audio_wait_was_late(late);
+}
+/* The frames the device has played without a sound of the guest's: silence and short pulls. */
+static long audio_reserve_gap(const AudioSimRun *r) {
+    return (long)r->pulls * s_audio_sim_pull - ((long)r->pushed_frames - s_audio_sim_q[0]);
 }
 
 static void test_audio_reserve_grows_with_a_late_wake(void) {
@@ -28207,6 +28227,42 @@ static void test_audio_reserve_grows_with_a_late_wake(void) {
                "reserve: it grows by whole display periods, up to three, and not for a halt");
         audio_sim_end();
     }
+    static const uint32_t late_ms[5] = { 45u, 60u, 80u, 150u, 600u };
+    static const struct { uint32_t frames; double before_ms[5]; } rows[] = {
+        { 256u, { 35.0, 47.7, 67.7, 137.7, 587.7 } },
+        { 768u, { 11.6, 27.3, 47.3, 117.3, 567.3 } },
+        { 1024u, { 0.7, 17.0, 37.0, 107.0, 557.0 } },
+        { 2048u, { 0.0, 0.0, 0.0, 58.8, 508.8 } },
+        { 4096u, { 0.0, 0.0, 0.0, 0.0, 415.5 } },
+    };
+    for (size_t b = 0; b < sizeof(rows) / sizeof(rows[0]); b++)
+        for (size_t l = 0; l < 5u; l++) {
+            AudioSimRun r;
+            char what[160];
+            (void)sr_hle_test_audio_late_frames(1);
+            s_reserve_waits = 0u;
+            s_reserve_late_us = late_ms[l] * 1000u;
+            audio_sim_begin(AUDIO_SIM_REGULAR, rows[b].frames, 441, -1, 0u, &r);
+            sr_hle_test_audio_wait_hook(audio_reserve_tenth_wait);
+            /* The first hitch and the outputs that refill the queue after it. */
+            while (s_reserve_waits < 15u) audio_sim_outputs(1u, &r);
+            const long first = audio_reserve_gap(&r);
+            const unsigned long first_short = r.short_pulls;
+            audio_sim_outputs(200u, &r);
+            const double gap_ms = (double)(audio_reserve_gap(&r) - first) / 44.1 / (s_reserve_waits / 10u - 1u);
+            snprintf(what, sizeof(what), "reserve: %u frames, wakes %u ms late: a gap is no longer than before #6095",
+                     (unsigned)rows[b].frames, (unsigned)late_ms[l]);
+            expect(gap_ms <= rows[b].before_ms[l] + 1.5, what);
+            if (gap_ms > rows[b].before_ms[l] + 1.5) fprintf(stderr, "  %.1f ms, before %.1f\n", gap_ms, rows[b].before_ms[l]);
+            if (rows[b].frames >= 2048u && late_ms[l] <= 80u)
+                expect(r.short_pulls == first_short && first_short <= 5u,
+                       "reserve: with 2048 frames and more only the first such hitch costs sound");
+            const uint32_t two = 2u * rows[b].frames, margin = 441u + 3u * start;
+            expect(r.max_host <= (int)(two > margin ? two : margin) + 1,
+                   "reserve: the queue is no deeper than two blocks, or than the margin needs");
+            expect(r.max_rest <= rows[b].frames, "reserve: the guest is still shown at most its one block");
+            audio_sim_end();
+        }
     (void)sr_hle_test_audio_late_frames(1);
 }
 
@@ -62138,6 +62194,30 @@ static void test_sas_noise_psp_sas_008(void) {
             sas_mix_core(&cpu) == 0u;
     for (uint32_t f = 0; f < SAS_MIX_GRAIN; f++) again = again && sas_mix_short(2u * f) == first[f];
     expect(again, "sas-noise: a second key-on starts the noise from its beginning (inferred)");
+    /* A second noise voice with the same clock doubles the first: each has its own register. A pitch of 0, which
+     * silences a sound, does not silence a noise. Both inferred.
+     * MUTANT: one register for all voices -- the two take turns. MUTANT: the pitch check has no noise exception. */
+    sas_mix_cell_begin(&cpu);
+    int two = sas_mix_init(&cpu, 0u) == 0u;
+    for (uint32_t v = 0; v < 2u; v++) {
+        cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = v; cpu.r[6] = cpu.r[7] = 0x800u; cpu.r[8] = cpu.r[9] = 0u;
+        two = two && sr_syscall(&cpu, NID_SAS_MIX_SET_VOLUME) == 0u && sas_rest_call(&cpu, 0xb7660a23u, v, 63u, 0u) == 0u;
+        cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = v; cpu.r[6] = 0u;
+        two = two && sr_syscall(&cpu, NID_SAS_MIX_SET_PITCH) == 0u && sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, SAS_MIX_CORE, v) == 0u;
+    }
+    two = two && sas_mix_core(&cpu) == 0u;
+    static int16_t both[SAS_MIX_GRAIN];
+    int heard = 0;
+    for (uint32_t f = 0; f < SAS_MIX_GRAIN; f++) { both[f] = sas_mix_short(2u * f); heard |= both[f] != 0; }
+    expect(two && heard, "sas-noise: a noise voice at pitch 0 is heard (inferred)");
+    (void)sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 1u);
+    sas_mix_cell_begin(&cpu);
+    two = two && sas_mix_init(&cpu, 0u) == 0u;
+    cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = 0u; cpu.r[6] = cpu.r[7] = 0x800u; cpu.r[8] = cpu.r[9] = 0u;
+    two = two && sr_syscall(&cpu, NID_SAS_MIX_SET_VOLUME) == 0u && sas_rest_call(&cpu, 0xb7660a23u, 0u, 63u, 0u) == 0u &&
+          sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, SAS_MIX_CORE, 0u) == 0u && sas_mix_core(&cpu) == 0u;
+    for (uint32_t f = 0; f < SAS_MIX_GRAIN; f++) two = two && both[f] == 2 * sas_mix_short(2u * f);
+    expect(two, "sas-noise: two noise voices have a register each (inferred)");
     sr_hle_test_sas_reset();
 }
 
