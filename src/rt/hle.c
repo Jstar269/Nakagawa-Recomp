@@ -3616,6 +3616,19 @@ uint64_t rtc_now_tick(void) {
     return tick;
 }
 
+/* Direct save states (state_direct.h): the calendar goes on from the date the state was taken at. The
+ * profile's time zone is no state: another one is refused, because the program may have computed with it. */
+void hle_rtc_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_rtc_epoch_tick);
+    SR_STATE_FIELD(io, s_rtc_last_tick);
+    SR_STATE_FIELD(io, s_rtc_epoch_initialized);
+    const int64_t here = psp_profile_local_offset_minutes(NULL, NULL);
+    int64_t offset = here;
+    SR_STATE_FIELD(io, offset);
+    if (!io->failed && offset != here)
+        sr_state_fail(io, "the time zone is %lld minutes from UTC, the state's %lld", (long long)here, (long long)offset);
+}
+
 /* ---- IoFileMgrForUser: file IO from the game ISO (src/rt/iso.c) ---- */
 
 int guest_cstr(uint32_t addr, char *out, int max) {

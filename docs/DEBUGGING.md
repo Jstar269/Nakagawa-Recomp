@@ -1941,10 +1941,11 @@ What stage 1 does not do, by design or not yet:
 
 `SR_DIRECT_STATE=1` makes the same variables save and load the running guest itself: loading replays
 nothing. It is a developer switch for programs that stay inside what a direct state holds today, which is
-threads, semaphores, event flags, mutexes, mailboxes, message pipes, callbacks, memory and its pools,
-files of the disc, ATRAC music, sound at 44100 Hz, the display, the GE's software renderer and the pad.
-The player does not offer it, and a program that decodes MP3 or a movie or creates a VTimer is refused by
-name; so is a state while a Memory Stick file is open. The program must be translated with resume points:
+threads, semaphores, event flags, mutexes, mailboxes, calendar, power, message pipes, callbacks, memory
+and its pools, files of the disc, ATRAC music, sound at 44100 Hz, the display, the GE's software renderer
+and the pad. The player does not offer it, and a program that decodes MP3 or a movie or creates a VTimer
+is refused by name; so is a state while a Memory Stick file is open. The program must be translated with
+resume points:
 
 ```bash
 make CC=gcc display-smoke-direct-state    # the project's own guest: save, load, compare, every refusal

@@ -3312,6 +3312,35 @@ DIRECT_IMPORTS += (
         ("_sceKernelTryLockLwMutex", 0x71040D5C), ("sceKernelUnlockLwMutex", 0x15B6446B),
         ("_sceKernelUnlockLwMutex", 0xBEED3A47), ("sceKernelLockLwMutex", 0xBEA46419),
         ("sceKernelLockLwMutexCB", 0x1FC64E09))),
+    ("sceRtc", (("sceRtcGetTime_t", 0x27C4594C), ("sceRtcTickAddYears", 0x42842C77),
+        ("sceRtcGetTickResolution", 0xC41C2853), ("sceRtcGetTick", 0x6FF40ACC), ("sceRtcSetTick", 0x7ED29E40),
+        ("sceRtcGetWin32FileTime", 0xCF561893), ("sceRtcGetTime64_t", 0xE1C93E47),
+        ("sceRtcGetCurrentClock", 0x4CFA57B0), ("sceRtcGetCurrentClockLocalTime", 0xE7C27D1B),
+        ("sceRtcGetCurrentTick", 0x3F7AD767), ("sceRtcConvertUtcToLocalTime", 0x34885E0D),
+        ("sceRtcConvertLocalTimeToUTC", 0x779242A2), ("sceRtcFormatRFC2822LocalTime", 0x7DE6711B),
+        ("sceRtcTickAddSeconds", 0xF2A4AFE5), ("sceRtcTickAddMicroseconds", 0x26D25A5D),
+        ("sceRtcTickAddDays", 0xE51B4B7A), ("sceRtcTickAddMinutes", 0xE6605BCA),
+        ("sceRtcTickAddHours", 0x26D7A24A), ("sceRtcTickAddWeeks", 0xCF3A2CA8), ("sceRtcGetDayOfWeek", 0x57726BC1),
+        ("sceRtcCheckValid", 0x4B1B5E82))),
+    ("ThreadManForUser", (("sceKernelSysClock2USec", 0xBA6B92E2), ("sceKernelUSec2SysClock", 0x110DEC9A),
+        ("sceKernelGetSystemTime", 0xDB738F35), ("sceKernelSysClock2USecWide", 0xE1619D7C),
+        ("sceKernelUSec2SysClockWide", 0xC8CD158C))),
+    ("UtilsForUser", (("sceKernelLibcClock", 0x91E4F6A7), ("sceKernelLibcTime", 0x27CC57F0),
+        ("sceKernelLibcGettimeofday", 0x71EC4271))),
+    ("scePower", (("scePowerGetPllClockFrequencyInt", 0x34F9C463), ("scePowerGetCpuClockFrequencyInt", 0xFDB5BFE9),
+        ("scePowerGetCpuClockFrequency", 0xFEE03A2F), ("scePowerGetBusClockFrequency", 0x478FE6F5),
+        ("scePowerGetBusClockFrequencyInt", 0xBD681969), ("scePowerGetPllClockFrequencyFloat", 0xEA382A27),
+        ("scePowerGetCpuClockFrequencyFloat", 0xB1A52C83), ("scePowerGetBusClockFrequencyFloat", 0x9BADB3EB),
+        ("scePowerSetClockFrequency", 0x737486F2), ("scePowerSetClockFrequency350", 0xEBD177D6),
+        ("scePowerSetClockFrequency630", 0x469989AD), ("scePowerSetCpuClockFrequency", 0x843FBF43),
+        ("scePowerSetBusClockFrequency", 0xB8D7B3FB), ("scePowerIsLowBattery", 0xD3075926),
+        ("scePowerRegisterCallback", 0x04B7766E), ("scePowerUnregisterCallback", 0xDFA8BAF8),
+        ("scePowerGetBatteryLifePercent", 0x2085D15D), ("scePowerIsBatteryCharging", 0x1E490401),
+        ("scePowerIsBatteryExist", 0x0AFD0D8B), ("scePowerIsPowerOnline", 0x87440F5E),
+        ("scePowerGetBatteryChargingStatus", 0xB4432BC8), ("scePowerGetBatteryLifeTime", 0x8EFB3FA2),
+        ("scePowerCheckWlanCoexistenceClock", 0xA85880D0))),
+    ("sceSuspendForUser", (("sceKernelPowerLock", 0xEADB1BD7), ("sceKernelPowerUnlock", 0x3AEE7261),
+        ("sceKernelPowerTick", 0x090CCB3F))),
 )
 V0, S2 = 2, 18
 
@@ -4216,6 +4245,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     # address), "'name" (a string) or "code:name"; "own = call" keeps the answer, and "size" says how
     # long the record is that the call is to write at DIRECT_INFO.
     info, mixed, own_read = DIRECT_INFO, DIRECT_CALLER_GRAIN, DIRECT_READ + DIRECT_READ_BYTES
+    moment, date = DIRECT_INFO + 0x80, DIRECT_INFO + 0x90
     thread_calls = (("own_thread = sceKernelCreateThread", "'caller", "code:helper", 0x1A, 0x1000, 0, 0),
                     ("sceKernelStartThread", "own_thread", 0, 0))
     groups = (
@@ -4326,6 +4356,33 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
             (("__sceSasSetPause", 8, 0), ("__sceSasSetKeyOff", 3), ("__sceSasSetSteepWave", 4, 1),
              ("__sceSasSetTrianglarWave", 4, 1), ("__sceSasSetVoiceATRAC3", 4, 0),
              ("__sceSasConcatenateATRAC3", 4, info, 0), ("__sceSasUnsetATRAC3", 4)))),
+        # The calendar begins at the first question, and what later ones answer goes into the sum.
+        (("sceRtcGetCurrentTick", moment), ("sceRtcGetCurrentClock", date, 60), ("sceRtcGetCurrentClockLocalTime", date),
+         ("sceKernelLibcTime", 0), ("sceKernelLibcClock",), ("sceKernelLibcGettimeofday", info, info + 8),
+         ("sceKernelDelayThread", 900), ("sceRtcGetCurrentTick", moment), ("sceRtcGetTickResolution",),
+         ("sceRtcSetTick", date, moment), ("sceRtcGetTick", date, info), ("sceRtcCheckValid", date),
+         ("sceRtcGetDayOfWeek", 2012, 1, 1), ("sceRtcGetTime_t", date, info), ("sceRtcGetTime64_t", date, info),
+         ("sceRtcGetWin32FileTime", date, info), ("sceRtcConvertUtcToLocalTime", moment, info),
+         ("sceRtcConvertLocalTimeToUTC", moment, info), ("sceRtcFormatRFC2822LocalTime", own_read, moment),
+         *((name, info, moment, 3, 0) for name in (
+             "sceRtcTickAddMicroseconds", "sceRtcTickAddSeconds", "sceRtcTickAddMinutes", "sceRtcTickAddHours",
+             "sceRtcTickAddDays", "sceRtcTickAddWeeks", "sceRtcTickAddYears")), ("sceKernelGetSystemTime", info),
+         ("sceKernelUSec2SysClock", 1234567, info), ("sceKernelSysClock2USec", info, info + 8, info + 12),
+         ("sceKernelUSec2SysClockWide", 1234567), ("sceKernelSysClock2USecWide", 1234567, 0, info, info + 4)),
+        (("scePowerSetClockFrequency", 222, 222, 111), ("scePowerSetBusClockFrequency", 95),
+         ("scePowerSetClockFrequency350", 333, 333, 166), ("scePowerSetClockFrequency630", 300, 266, 133),
+         ("scePowerSetCpuClockFrequency", 200),
+         *((name,) for name in (
+             "scePowerGetPllClockFrequencyInt", "scePowerGetCpuClockFrequencyInt", "scePowerGetCpuClockFrequency",
+             "scePowerGetBusClockFrequency", "scePowerGetBusClockFrequencyInt", "scePowerGetPllClockFrequencyFloat",
+             "scePowerGetCpuClockFrequencyFloat", "scePowerGetBusClockFrequencyFloat", "scePowerIsLowBattery",
+             "scePowerGetBatteryLifePercent", "scePowerIsBatteryCharging", "scePowerIsBatteryExist",
+             "scePowerIsPowerOnline", "scePowerGetBatteryChargingStatus", "scePowerGetBatteryLifeTime",
+             "scePowerCheckWlanCoexistenceClock")),
+         # One callback, one lock and the clocks stay as they are.
+         ("scePowerRegisterCallback", 5, "ticker_callback"), ("scePowerRegisterCallback", 6, "sleeper_callback"),
+         ("sceKernelPowerLock", 0), ("sceKernelPowerLock", 0), ("sceKernelPowerTick", 0),
+         ("sceKernelDelayThread", 900), ("sceKernelPowerUnlock", 0), ("scePowerUnregisterCallback", 6)),
         # The other thread is stronger: it runs whenever the caller gives up the mutex.
         (("own = sceKernelCreateMutex", "'caller", 0x300, 0, 0), ("sceKernelLockMutex", "own", 1, 0),
          ("sceKernelTryLockMutex", "own", 1),

@@ -1126,7 +1126,8 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | MP3 decoders, with their history | `s_mp3`, `src/rt/hle_audio_codec.c`; `Mp3Bridge`, `src/rt/mp3_bridge.c` | refused |
 | Video decoders and players | `s_mpeg`, `src/rt/mpeg.c:236`; `s_psmf_players`, `src/rt/hle_mpeg.c:56`; `s_vc`, `src/rt/hle_videocodec.c:295`; `s_ff`, `src/rt/h264_ffmpeg.c:58` | refused |
 | Utility dialogs, savedata, on-screen keyboard | `s_utility_slot`, `src/rt/hle.c:3082`; `s_list_open`, `src/rt/savedata.c:3735`; `s_session`, `src/rt/osk_overlay.c:351` | refused |
-| Fonts, network, power, clock (RTC), registry, DRM | `s_fontlibs`, `src/rt/hle_font.c:213`; `s_adhocctl`, `src/rt/hle_network.c:784`; `s_pll_freq`, `src/rt/hle_power.c:66`; `s_rtc_epoch_tick`, `src/rt/hle.c:3517`; `s_sreg_nodes`, `src/rt/hle.c:1489`; `s_npdrm_licensee_key`, `src/rt/hle_npdrm.c:24` | refused |
+| Calendar (RTC); the clocks asked for, power callbacks and locks | `s_rtc_epoch_tick`, `src/rt/hle.c`; `s_pll_freq` and `s_power_cb_slots`, `src/rt/hle_power.c` | held (`RTC`, `POWR`); a load in another time zone is refused |
+| Fonts, network, registry, DRM | `s_fontlibs`, `src/rt/hle_font.c:213`; `s_adhocctl`, `src/rt/hle_network.c:784`; `s_sreg_nodes`, `src/rt/hle.c:1489`; `s_npdrm_licensee_key`, `src/rt/hle_npdrm.c:24` | refused |
 | Vulkan GE renderer: targets, depth and caches the GPU owns | `s_gpu`, `src/rt/ge.c:799`; `src/rt/gpu_sdl3vk/ge_gpu.c` | refused |
 | Ace Mode's canvases, twin and statistics; a timing package's update count and the update of the last new button press | `s_wide_slot`, `src/rt/ge.c:826`; `s_twin_slot`, `:3581`; `s_enh_updates` and `s_enh_press_update`, `src/rt/hle_route.c` | refused |
 | Settings that decide what a held import does: the clock slice, the GE time model, the software GE's bisecting switches | `s_det_slice_us`, `src/rt/sched.c`; `SR_GE_TIMING`, `src/rt/hle.c`; `SR_NO2DZ`, `SR_NOATEST`, `SR_NOBILINEAR`, `SR_NOCULL`, `SR_NOFOG`, `SR_NOLIGHT`, `src/rt/ge.c` | held (`SCHD`, `SETT`); a load under another value is refused by the setting's name |
@@ -1153,7 +1154,7 @@ can be taken once the row is held: a request waits up to 60 VBLANKs for that mom
 | Sound channels | reservation, format, volume, frames still queued | held at 44100 Hz | always; the host's own queue starts empty |
 | The guest's mixer (SAS) | voices, envelopes, sample history, noise seed | held | always: a mixer call never waits |
 | ATRAC | the stream window, and the decoder's history inside its library | held | always: a decode is one step, and its time afterwards is a wait like others |
-| Clock (RTC) | the epoch the guest clock counts from | to do | always |
+| Clock (RTC) | the epoch the guest clock counts from | held | always |
 | Vulkan renderer | targets, depth and caches on the graphics card | to do | after a flush, once written back to VRAM |
 | Player movies (PSMF) | demuxer, video and sound decoders | refused | - |
 | Utility dialogs: save data, message, network | the dialog, a running save, the keyboard | refused while one is open | when none is open |

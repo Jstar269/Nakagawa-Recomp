@@ -317,6 +317,61 @@ static const uint32_t k_held_imports[] = {
     0x1fc64e09u, /* sceKernelLockLwMutexCB */
     0xc1734599u, /* sceKernelReferLwMutexStatus */
     0x4c145944u, /* sceKernelReferLwMutexStatusByID */
+    0x27c4594cu, /* sceRtcGetTime_t */
+    0x42842c77u, /* sceRtcTickAddYears */
+    0xc41c2853u, /* sceRtcGetTickResolution */
+    0x6ff40accu, /* sceRtcGetTick */
+    0x7ed29e40u, /* sceRtcSetTick */
+    0xcf561893u, /* sceRtcGetWin32FileTime */
+    0xe1c93e47u, /* sceRtcGetTime64_t */
+    0x4cfa57b0u, /* sceRtcGetCurrentClock */
+    0xe7c27d1bu, /* sceRtcGetCurrentClockLocalTime */
+    0x3f7ad767u, /* sceRtcGetCurrentTick */
+    0x34885e0du, /* sceRtcConvertUtcToLocalTime */
+    0x779242a2u, /* sceRtcConvertLocalTimeToUTC */
+    0x7de6711bu, /* sceRtcFormatRFC2822LocalTime */
+    0xf2a4afe5u, /* sceRtcTickAddSeconds */
+    0x26d25a5du, /* sceRtcTickAddMicroseconds */
+    0xe51b4b7au, /* sceRtcTickAddDays */
+    0xe6605bcau, /* sceRtcTickAddMinutes */
+    0x26d7a24au, /* sceRtcTickAddHours */
+    0xcf3a2ca8u, /* sceRtcTickAddWeeks */
+    0x57726bc1u, /* sceRtcGetDayOfWeek */
+    0x4b1b5e82u, /* sceRtcCheckValid */
+    0xba6b92e2u, /* sceKernelSysClock2USec */
+    0x110dec9au, /* sceKernelUSec2SysClock */
+    0xdb738f35u, /* sceKernelGetSystemTime */
+    0x91e4f6a7u, /* sceKernelLibcClock */
+    0x27cc57f0u, /* sceKernelLibcTime */
+    0x71ec4271u, /* sceKernelLibcGettimeofday */
+    0xe1619d7cu, /* sceKernelSysClock2USecWide */
+    0xc8cd158cu, /* sceKernelUSec2SysClockWide */
+    0x34f9c463u, /* scePowerGetPllClockFrequencyInt */
+    0xfdb5bfe9u, /* scePowerGetCpuClockFrequencyInt */
+    0xfee03a2fu, /* scePowerGetCpuClockFrequency */
+    0x478fe6f5u, /* scePowerGetBusClockFrequency */
+    0xbd681969u, /* scePowerGetBusClockFrequencyInt */
+    0xea382a27u, /* scePowerGetPllClockFrequencyFloat */
+    0xb1a52c83u, /* scePowerGetCpuClockFrequencyFloat */
+    0x9badb3ebu, /* scePowerGetBusClockFrequencyFloat */
+    0x737486f2u, /* scePowerSetClockFrequency */
+    0xebd177d6u, /* scePowerSetClockFrequency350 */
+    0x469989adu, /* scePowerSetClockFrequency630 */
+    0x843fbf43u, /* scePowerSetCpuClockFrequency */
+    0xb8d7b3fbu, /* scePowerSetBusClockFrequency */
+    0xd3075926u, /* scePowerIsLowBattery */
+    0xeadb1bd7u, /* sceKernelPowerLock */
+    0x3aee7261u, /* sceKernelPowerUnlock */
+    0x090ccb3fu, /* sceKernelPowerTick */
+    0x04b7766eu, /* scePowerRegisterCallback */
+    0xdfa8baf8u, /* scePowerUnregisterCallback */
+    0x2085d15du, /* scePowerGetBatteryLifePercent */
+    0x1e490401u, /* scePowerIsBatteryCharging */
+    0x0afd0d8bu, /* scePowerIsBatteryExist */
+    0x87440f5eu, /* scePowerIsPowerOnline */
+    0xb4432bc8u, /* scePowerGetBatteryChargingStatus */
+    0x8efb3fa2u, /* scePowerGetBatteryLifeTime */
+    0xa85880d0u, /* scePowerCheckWlanCoexistenceClock */
 };
 
 static uint32_t s_other_nid;      /* the first import called outside the list */
@@ -693,6 +748,8 @@ static Walk s_sync_walk = {hle_sync_state_walk};
 static Walk s_callback_walk = {hle_callback_state_walk};
 static Walk s_sound_walk = {hle_sound_state_walk};
 static Walk s_pool_walk = {hle_pool_state_walk};
+static Walk s_rtc_walk = {hle_rtc_state_walk};
+static Walk s_power_walk = {hle_power_state_walk};
 static Walk s_atrac_walk = {hle_atrac_state_walk};
 static Walk s_file_walk = {hle_io_state_walk};
 static Walk s_umd_walk = {hle_umd_state_walk};
@@ -713,6 +770,8 @@ static const NkStateExporter k_exporters[] = {
     {"CALB", "callbacks", 1u, walk_save, walk_load, &s_callback_walk},
     {"FILE", "files", 1u, walk_save, walk_load, &s_file_walk},
     {"UMD ", "disc drive", 1u, walk_save, walk_load, &s_umd_walk},
+    {"RTC ", "calendar", 1u, walk_save, walk_load, &s_rtc_walk},
+    {"POWR", "power and clocks", 1u, walk_save, walk_load, &s_power_walk},
     {"ATRC", "ATRAC tracks and decoders", 1u, walk_save, walk_load, &s_atrac_walk},
     {"SOND", "sound channels and the mixer", 1u, walk_save, walk_load, &s_sound_walk},
     {"CTRL", "pad", 1u, walk_save, walk_load, &s_ctrl_walk},

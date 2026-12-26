@@ -247,6 +247,9 @@ void hle_umd_state_walk(SrStateIo *io);
 uint32_t hle_umd_wait_restored(CpuState *s, int with_timer);
 uint32_t hle_umd_wait_cb_restored(CpuState *s);
 uint32_t hle_umd_activate_restored(void);
+/* hle.c: the calendar. hle_power.c: the clocks asked for, the callbacks, the locks. */
+void hle_rtc_state_walk(SrStateIo *io);
+void hle_power_state_walk(SrStateIo *io);
 /* hle_audio_codec.c: the ATRAC tracks with their stream windows and their decoders' history. */
 void hle_atrac_state_walk(SrStateIo *io);
 uint32_t hle_atrac_decode_restored(void);

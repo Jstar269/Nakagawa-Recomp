@@ -9,6 +9,7 @@
 
 #include "hle_internal.h"
 #include "hle_power.h"
+#include "state_direct.h" /* direct save states: clocks and callbacks (#2146) */
 
 #define A0 (s->r[4])
 #define A1 (s->r[5])
@@ -280,6 +281,16 @@ void sr_hle_power_register_battery(void) {
     sr_hle_register(0x87440f5e, "scePowerIsPowerOnline", h_PowerIsPowerOnline);
     sr_hle_register(0xb4432bc8, "scePowerGetBatteryChargingStatus", h_PowerGetBatteryChargingStatus);
     sr_hle_register(0x8efb3fa2, "scePowerGetBatteryLifeTime", h_PowerGetBatteryLifeTime);
+}
+
+/* Direct save states (state_direct.h). The battery's two values above are constants of the runtime. */
+void hle_power_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_pll_freq);
+    SR_STATE_FIELD(io, s_cpu_freq);
+    SR_STATE_FIELD(io, s_bus_freq);
+    SR_STATE_FIELD(io, s_power_cb_slots);
+    SR_STATE_FIELD(io, s_power_lock_count);
+    SR_STATE_FIELD(io, s_power_tick_count);
 }
 
 void sr_hle_power_loadexec_reset(void) {
