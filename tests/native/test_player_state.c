@@ -875,13 +875,46 @@ static bool rewrite_preserving_size_and_mtime(const char *path, const char *byte
 #endif
 }
 
+/* Opens a fixture program for writing. On Windows a program that was just removed can keep its
+ * name until the last handle on it closes (its own process, a virus scan), and until then the
+ * open fails with one of the three errors below (#5502). The open is tried again while Windows
+ * gives one of them, for at most a minute; any other error, and the end of that minute, is
+ * printed and fails the caller. */
+static FILE *open_fixture_program(const char *path) {
+#if defined(_WIN32) || defined(_WIN64)
+    const ULONGLONG give_up = GetTickCount64() + 60000u;
+    for (;;) {
+        SetLastError(ERROR_SUCCESS);
+        FILE *file = fopen(path, "wb");
+        const int crt_error = errno;
+        const DWORD why = GetLastError();
+        if (file) return file;
+        const bool name_held = why == ERROR_SHARING_VIOLATION || why == ERROR_ACCESS_DENIED ||
+                               why == ERROR_DELETE_PENDING;
+        if (!name_held || GetTickCount64() >= give_up) {
+            fprintf(stderr, "[PLAYER_STATE_TEST] cannot write the fixture program %s: errno %d, "
+                    "Windows error %lu\n", path, crt_error, (unsigned long)why);
+            return NULL;
+        }
+        Sleep(20);
+    }
+#else
+    FILE *file = fopen(path, "wb");
+    if (!file) {
+        fprintf(stderr, "[PLAYER_STATE_TEST] cannot write the fixture program %s: errno %d\n",
+                path, errno);
+    }
+    return file;
+#endif
+}
+
 /* Seed a fixture executable with real bytes (a self-copy of this test binary
  * standing in for a recompiled runtime). The stub path keeps writing the
  * historical "fixture" payload, whose digest is FIXTURE_SHA256 below. */
 static void copy_executable_file(const char *source_path,
                                  const char *destination_path) {
     FILE *source = fopen(source_path, "rb");
-    FILE *destination = fopen(destination_path, "wb");
+    FILE *destination = open_fixture_program(destination_path);
     assert(source != NULL);
     assert(destination != NULL);
     uint8_t buffer[16384];
@@ -940,8 +973,45 @@ static bool fixture_is_host_program(const char *path) {
     return program;
 }
 
+static bool fixture_path_starts_with(const char *path, const char *start) {
+    for (; *start; ++path, ++start) {
+        if (!nk_platform_path_chars_equal(*path, *start)) return false;
+    }
+    return true;
+}
+
+/* True for a Python of the computer the test runs on, while PYTHON names this test program as
+   its stand-in. The player tries the next Python when the stand-in does not answer the version
+   check in time, and a real one would then run the test's fixture tree (#5520). */
+static bool outside_python_for_the_stand_in(const char *executable_path) {
+    char self[NK_MAX_PATH];
+    char stand_in[NK_MAX_PATH];
+    char asked[NK_MAX_PATH];
+    char scratch[NK_MAX_PATH];
+    const char *python = getenv("PYTHON");
+    const char *name = executable_path;
+    if (!python || !python[0] || !nk_platform_get_executable_path(self, sizeof(self)) ||
+        !nk_platform_absolute_path(python, stand_in, sizeof(stand_in)) ||
+        !nk_platform_absolute_path(executable_path, asked, sizeof(asked)) ||
+        !nk_platform_absolute_path(native_test_get_root(), scratch, sizeof(scratch)) ||
+        strlen(self) != strlen(stand_in) || !fixture_path_starts_with(stand_in, self)) {
+        return false;
+    }
+    for (const char *c = executable_path; *c; ++c) {
+        if (*c == '/' || *c == '\\') name = c + 1;
+    }
+    return fixture_path_starts_with(name, "python") &&
+           !fixture_path_starts_with(asked, scratch);
+}
+
 static bool placeholder_spawn_guard(const char *executable_path, void *context) {
     (void)context;
+    if (outside_python_for_the_stand_in(executable_path)) {
+        fprintf(stderr, "[PLAYER_STATE_TEST] the stand-in Python did not answer its version check, "
+                "so the player turned to this computer's %s\n", executable_path);
+        assert(!"the stand-in Python answers the player's version check");
+        return false;
+    }
     if (g_tool_spawn_probe && strcmp(executable_path, g_tool_spawn_probe) == 0) {
         g_tool_spawn_probes++;
         return false;
@@ -965,6 +1035,65 @@ static void start_reaches_the_spawn_guard(NkLaunchSession *prepared) {
     assert(strstr(prepared->last_error, "spawn guard") != NULL);
     assert(!prepared->is_running);
     g_placeholder_spawns_expected = g_placeholder_spawns_refused;
+}
+
+#if defined(_WIN32) || defined(_WIN64)
+static DWORD WINAPI release_fixture_program(LPVOID handle) {
+    Sleep(200);
+    CloseHandle((HANDLE)handle);
+    return 0;
+}
+#endif
+
+/* #5502: a fixture program another process holds open is written once that process lets go. */
+static void test_fixture_program_waits_for_its_name(void) {
+#if defined(_WIN32) || defined(_WIN64)
+    char path[NK_MAX_PATH];
+    snprintf(path, sizeof(path), "%s%cheld-5502.exe", native_test_get_root(),
+             nk_platform_path_separator());
+    write_file(path);
+    HANDLE held = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(held != INVALID_HANDLE_VALUE);
+    assert(fopen(path, "wb") == NULL);
+    HANDLE releaser = CreateThread(NULL, 0, release_fixture_program, held, 0, NULL);
+    assert(releaser != NULL);
+    FILE *file = open_fixture_program(path);
+    assert(file != NULL && fclose(file) == 0);
+    WaitForSingleObject(releaser, INFINITE);
+    CloseHandle(releaser);
+    assert(remove(path) == 0);
+    printf("[PLAYER_STATE_TEST] a fixture program held open is written once it is let go PASS\n");
+#endif
+}
+
+static char *capture_environment_value(const char *name, bool *was_set);
+static void restore_environment_value(const char *name, const char *value, bool was_set);
+
+/* #5520: with this program as the stand-in Python, a Python of the computer is told apart from
+   the stand-in and from the ones the test makes in its own folder. */
+static void test_outside_python_is_told_apart(void) {
+    char self[NK_MAX_PATH];
+    char inside[NK_MAX_PATH];
+    bool had_python;
+#if defined(_WIN32) || defined(_WIN64)
+    static const char *const outside = "C:/Programs of this computer/python.exe";
+#else
+    static const char *const outside = "/usr/bin/python3";
+#endif
+    char *saved_python = capture_environment_value("PYTHON", &had_python);
+    assert(nk_platform_get_executable_path(self, sizeof(self)));
+    snprintf(inside, sizeof(inside), "%s%cpython.exe", native_test_get_root(),
+             nk_platform_path_separator());
+    nk_ps_set_env("PYTHON", self);
+    assert(outside_python_for_the_stand_in(outside));
+    assert(!outside_python_for_the_stand_in(inside));
+    assert(!outside_python_for_the_stand_in(self));
+    nk_ps_set_env("PYTHON", outside);   /* no stand-in: the computer's own Python is asked for */
+    assert(!outside_python_for_the_stand_in(outside));
+    restore_environment_value("PYTHON", saved_python, had_python);
+    free(saved_python);
+    printf("[PLAYER_STATE_TEST] the computer's Python is told apart from the stand-in PASS\n");
 }
 
 static void test_placeholder_spawn_guard_tells_a_program_apart(void) {
@@ -19325,7 +19454,45 @@ static void versioned_release_fixture(char *out, size_t size, const char *releas
     assert(written > 0 && (size_t)written < size);
 }
 
-static void test_preview_settings(PlayerApp *app, const char *release, bool v003) {
+/* What v0.0.4 added to settings.json: every value differs from the default, so one the reader
+   drops or resets shows. */
+static void test_v004_settings(const PlayerApp *app) {
+    const PlayerSettings *settings = &app->settings;
+    assert(strcmp(settings->online_play_server, "relay.example.invalid") == 0);
+    /* Saved on, but the card v0.0.4 showed named less than today's (#5842): Online play is off until
+       the player answers again, and asking stays due after a save. */
+    assert(!settings->online_play && settings->online_play_consent[0] == '\0');
+    assert(app->online_play_ask_again);
+    assert(settings->online_play_port_offset == 12345u);
+    assert(settings->online_reports && settings->developer_mode);
+    /* Saved on, but before news had a consent of its own (test_news_consent). */
+    assert(!settings->online_news);
+    assert(!settings->launcher_game_music);
+    assert(strcmp(settings->launcher_theme, "wave") == 0);
+    assert(settings->theme_unlock_count == 1 && strcmp(settings->theme_unlocks[0], "wave") == 0);
+    assert(settings->achievements_enabled && settings->download_cover_art && settings->cheats);
+    assert(settings->font_note_hidden_count == 2);
+    assert(strcmp(settings->font_note_hidden[0], "TEST80003") == 0);
+    assert(strcmp(settings->font_note_hidden[1], "TEST80004") == 0);
+    assert(settings->enhanced.part[PLAYER_PART_DEPTH] == 1);
+    assert(settings->title_play[0].part[PLAYER_PART_DEPTH] == 0);
+    assert(settings->title_play[0].logic_60 == 0);
+    assert(settings->ui_sounds && settings->check_updates_at_start && settings->discord_presence);
+}
+
+/* `patch` is the release's last number: 2 for v0.0.2. */
+static void test_preview_settings(PlayerApp *app, const char *release, int patch) {
+    static const struct {
+        int volume, music_volume;
+        PackageBuildSpeed build_speed;
+        const char *version, *nickname;
+    } saved[] = {
+        {42, 80, PACKAGE_BUILD_SPEED_BALANCED, "0.0.2", NK_NICKNAME_DEFAULT},
+        {57, 37, PACKAGE_BUILD_SPEED_BACKGROUND, "0.0.3", "Fixture Three"},
+        {63, 29, PACKAGE_BUILD_SPEED_FASTEST, "0.0.4", "Fixture Four"},
+    };
+    assert(patch >= 2 && (size_t)(patch - 2) < sizeof(saved) / sizeof(saved[0]));
+    const bool v003 = patch >= 3; /* v0.0.3 added music, the nickname and texture packs */
     char fixture[96];
     char path[NATIVE_TEST_PATH_MAX + 64];
     char backup[NATIVE_TEST_PATH_MAX + 64];
@@ -19344,10 +19511,10 @@ static void test_preview_settings(PlayerApp *app, const char *release, bool v003
         assert(settings->reduce_motion_choice == PLAYER_SYSTEM_CHOICE_ON);
         assert(settings->high_contrast_choice == PLAYER_SYSTEM_CHOICE_OFF);
         assert(settings->interface_size_pct == 125 && settings->text_size_pct == 150);
-        assert(settings->master_volume == (v003 ? 57 : 42));
+        assert(settings->master_volume == saved[patch - 2].volume);
         assert(settings->library_sort == PLAYER_LIBRARY_SORT_NAME);
         assert(!settings->share_system_libraries);
-        assert(strcmp(settings->rebuild_prompt_version, v003 ? "0.0.3" : "0.0.2") == 0);
+        assert(strcmp(settings->rebuild_prompt_version, saved[patch - 2].version) == 0);
         assert(settings->launcher_window_position_valid && !settings->launcher_window_maximized);
         assert(settings->launcher_window_x == 24 && settings->launcher_window_y == 36);
         assert(settings->launcher_window_width == 1440 && settings->launcher_window_height == 810);
@@ -19356,15 +19523,16 @@ static void test_preview_settings(PlayerApp *app, const char *release, bool v003
         assert(strcmp(settings->title_play[0].key, "TEST80003") == 0);
         assert(settings->title_play[0].mode == PLAYER_PLAY_ENHANCED);
         assert(settings->launcher_music == v003);
-        assert(settings->launcher_music_volume == (v003 ? 37 : 80));
-        assert(settings->build_speed == (v003 ? PACKAGE_BUILD_SPEED_BACKGROUND : PACKAGE_BUILD_SPEED_BALANCED));
+        assert(settings->launcher_music_volume == saved[patch - 2].music_volume);
+        assert(settings->build_speed == saved[patch - 2].build_speed);
         assert(settings->nickname_asked == v003);
-        assert(strcmp(settings->nickname, v003 ? "Fixture Three" : NK_NICKNAME_DEFAULT) == 0);
+        assert(strcmp(settings->nickname, saved[patch - 2].nickname) == 0);
         assert(settings->title_pack_count == (v003 ? 1 : 0));
         if (v003) {
             assert(strcmp(settings->title_packs[0].key, "TEST80003") == 0);
             assert(strcmp(settings->title_packs[0].path, "//fixtures.invalid/synthetic-fixtures/texture-pack") == 0);
         }
+        if (patch >= 4) test_v004_settings(app);
         if (pass == 0u) {
             assert(versioned_bytes_equal(path, original, original_size));
             assert(player_app_save_settings(app, path) == NK_OK);
@@ -19580,6 +19748,8 @@ static void test_versioned_library(PlayerApp *app) {
            "and its .bak are kept PASS\n");
     test_preview_library(&library, &reloaded, "v0.0.2", 124000000u);
     test_preview_library(&library, &reloaded, "v0.0.3", 125000000u);
+    test_preview_library(&library, &reloaded, "v0.0.4", 126000000u);
+    assert(library.entries[1].disc_key_version == 2u);
 }
 
 static void test_versioned_user_data(void) {
@@ -19599,8 +19769,9 @@ static void test_versioned_user_data(void) {
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
     assert(app != NULL);
     test_versioned_settings(app);
-    test_preview_settings(app, "v0.0.2", false);
-    test_preview_settings(app, "v0.0.3", true);
+    test_preview_settings(app, "v0.0.2", 2);
+    test_preview_settings(app, "v0.0.3", 3);
+    test_preview_settings(app, "v0.0.4", 4);
     test_versioned_library(app);
     free(app);
     test_news_consent();
@@ -34646,6 +34817,8 @@ int main(int argc, char **argv) {
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     nk_launch_test_set_spawn_guard(placeholder_spawn_guard, NULL);
     test_placeholder_spawn_guard_tells_a_program_apart();
+    test_fixture_program_waits_for_its_name();
+    test_outside_python_is_told_apart();
 #endif
     if (ace_declarations_only) {
         test_live_ace_declarations();

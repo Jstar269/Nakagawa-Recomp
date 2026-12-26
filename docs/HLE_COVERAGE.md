@@ -27,8 +27,8 @@ that an HLE NID routed to a generic success handler is always `unverified`.
 | `hardware-measured` | 64 | 77 |
 | `ppsspp-derived` | 238 | 88 |
 | `game-route` | 0 | 0 |
-| `synthetic` | 488 | 187 |
-| `unverified` | 28 | 22 |
+| `synthetic` | 489 | 187 |
+| `unverified` | 27 | 22 |
 | total | 818 | 374 |
 
 The VFPU census also lists 301 forms the runtime refuses at the
@@ -585,7 +585,7 @@ a title that translates none has generated code unchanged.
 | `0x95a84ee5` | `scePsmfPlayerStart` | mpeg | `synthetic` | HLE selftest dispatch |
 | `0x95fc253b` | `sceUtilityMsgDialogUpdate` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x95fd0c2d` | `sceAudioChangeChannelConfig` | audio | `ppsspp-derived` | handler comment names PPSSPP |
-| `0x977de386` | `sceKernelLoadModule` | kernel_module | `unverified` | no recorded evidence |
+| `0x977de386` | `sceKernelLoadModule` | kernel_module | `synthetic` | HLE selftest dispatch |
 | `0x9790b33c` | `sceUtilitySavedataShutdownStart` | utility | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0x980f4895` | `sceFontGetCharGlyphImage` | font | `synthetic` | HLE selftest dispatch |
 | `0x984c27e7` | `sceDisplayWaitVblankStart` | display | `synthetic` | conformance cells and HLE selftest dispatch |
@@ -897,7 +897,7 @@ a title that translates none has generated code unchanged.
 | `0xf8ef08a6` | `scePsmfPlayerGetCurrentStatus` | mpeg | `synthetic` | HLE selftest dispatch |
 | `0xf8f0752e` | `sceFontPixelToPointV` | font | `synthetic` | HLE selftest dispatch |
 | `0xf8fcd5ba` | `sceKernelUtilsSha1BlockInit` | kernel_utils | `synthetic` | HLE selftest dispatch |
-| `0xf919f628` | `sceKernelTotalFreeMemSize` | kernel_memory | `synthetic` | HLE selftest dispatch |
+| `0xf919f628` | `sceKernelTotalFreeMemSize` | kernel_memory | `synthetic` | HLE selftest dispatch; unlinked hardware note |
 | `0xf9275d98` | `sceKernelLoadModuleBufferUsbWlan` | kernel_module | `synthetic` | HLE selftest dispatch |
 | `0xf983b186` | `__sceSasRevVON` | audio | `synthetic` | HLE selftest dispatch |
 | `0xf9d8eb63` | `sceHttpsEnd` | network | `ppsspp-derived` | registry notes name PPSSPP |

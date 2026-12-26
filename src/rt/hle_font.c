@@ -773,18 +773,6 @@ uint32_t h_FontGetCharGlyphImage(CpuState *s) {
     return 0;
 }
 
-/* Some libfont revisions expose an internal glyph-table-id entry point even though the public
- * sceLibFont NID table only names the character-code form.  Keep the implementation available
- * to the module loader without inventing a firmware NID. */
-uint32_t h_FontGetGlyphImageById(CpuState *s) {
-    if (!A2) return SR_FONT_ERROR_INVALID_ARG;
-    SrFont *f = NULL; const PGF *p = font_acquire(A0, &f);
-    if (!p) { font_release(f); return SR_FONT_ERROR_INVALID_ARG; }
-    PgfDrawStatus drawn = pgf_draw_glyph_by_id_status(p, (int)A1, A2);
-    font_release(f);
-    if (drawn < 0) return font_glyph_image_stop("sceFontGetGlyphImageById", A2, drawn);
-    return drawn == PGF_DRAW_DONE ? 0 : SR_FONT_ERROR_INVALID_ARG;
-}
 /* sceFontSetResolution(lib, float hRes, float vRes): the library's resolution, which
  * sceFontFindOptimumFont uses for a style that names none. Measured on a PSP (pspautotests
  * tests/font/resolution.expected at f573fe8c): 1 and infinity are stored and answer 0; -1, 0,
