@@ -4390,8 +4390,8 @@ static int coherence_texture_ram_bound_cell(const char *what, int keep, uint32_t
 
 static int coherence_run_texture_ram_uncached(void) {
     int ok = coherence_texture_ram_uncached_cell("with a copy", UNCACHED_COPY, 0, 0x08538000u);
-    ok = coherence_texture_ram_bound_cell("with a copy", 1, 0x08780000u) && ok;
-    ok = coherence_texture_ram_bound_cell("with a hash", 0, 0x08784000u) && ok;
+    ok = coherence_texture_ram_bound_cell("with a copy", 1, 0x087C0000u) && ok;
+    ok = coherence_texture_ram_bound_cell("with a hash", 0, 0x087C4000u) && ok;
     ok = coherence_texture_ram_uncached_cell("with a hash", UNCACHED_HASH, 0, 0x08540000u) && ok;
     ok = coherence_texture_ram_uncached_cell("past the copies' bound", UNCACHED_COPY_BOUND, 0, 0x08548000u) && ok;
     return coherence_texture_ram_uncached_cell("mip level 1, with a hash", UNCACHED_HASH, 1, 0x08550000u) && ok;
