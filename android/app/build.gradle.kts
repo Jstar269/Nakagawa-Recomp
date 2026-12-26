@@ -543,7 +543,7 @@ android {
     externalNativeBuild {
         cmake {
             path = file("CMakeLists.txt")
-            version = "4.1.2"
+            version = "4.4.5"
         }
     }
 
