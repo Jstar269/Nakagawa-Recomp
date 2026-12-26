@@ -1921,6 +1921,19 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   The values are listed under [PSP-SAS-006 capture 2026-12-26](#psp-sas-006-capture-2026-12-26).
 
+- **PSP-3000 single-case runs of `sas-rest` and `audio-chan` (night of 2026-12-25 to 26 UTC)**: one PSP-3000, game
+  context, one launch each. `sas-rest` (case 221, `run_sas_rest` in `tests/fixtures/psp_oracle/probe.c`) at
+  `8b0da842ec60` on boot 382: complete, 234 of 234 records, all PASS. `audio-chan` (case 223, `run_audio_chan`) at
+  `b375f7430bfb` on boot 384: complete, 8 of 8 records, all PASS, acceptance-eligible. The raw logs stay private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-SAS-008` | `sas-rest-*` (boot 382) | noise with a pitch or a pause; an effect with a delay or feedback set; a PCM voice at pitch 0; another console | MEASURED: 234 of 234 records |
+  | `PSP-HLE-AUDIO-CHAN-001` | `audio-chan-*` (boot 384) | the same calls while a thread waits; Output2 and SRC; a bad format while a block plays; another console | MEASURED: 8 of 8 records |
+
+  The values are listed under [PSP-SAS-008 capture 2026-12-26](#psp-sas-008-capture-2026-12-26) and
+  [PSP-HLE-AUDIO-CHAN-001 capture 2026-12-26](#psp-hle-audio-chan-001-capture-2026-12-26).
+
 - **PSP-3000 single-case run of `sas-mix` (2026-11-12 UTC)**: one PSP-3000, game context (entered from the XMB by one `nkctl --owner-present game-context` soft reset, the owner at the console), one launch on its own boot (boot 197) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware identity: console
   PSP-3000; system software 6.61 (operator-declared; `flash0:/vsh/etc/version.txt` read `release:6.61:` on
   2026-11-10); PSPLink `pspver` printed `0x06060110` ("6.6.1") in the game context on this boot, which the runner
@@ -4588,9 +4601,9 @@ not expected PSP values.
 | `sas-key` | `PSP-SAS-005` | `MEASURED` (2026-12-25, PSP-3000, boot 374, game context, `972c8d53f`; 13 of 13 records, acceptance-eligible) | #5651: what a SAS voice does when its sound is set while its key is down. See [PSP-SAS-005 capture 2026-12-25](#psp-sas-005-capture-2026-12-25). |
 | `sas-next` | `PSP-SAS-006` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 376, game context, `3cac63e9f808`; 12 of 12 records, acceptance-eligible) | #5651, #6062: what comes after a VAG set over a playing VAG: the first sound plays on to its end or round its loop, and the next key-on starts the new one. See [PSP-SAS-006 capture 2026-12-26](#psp-sas-006-capture-2026-12-26). |
 | `sas-off` | `PSP-SAS-007` | `NOT_RUN` | #5651: what a key-off answers on a voice that was never keyed on, that a PCM sound stopped, that is in its release, that is paused, or that was keyed on without a sound. The runtime infers `0x80420016` for the first two and answers 0 for the others; no hardware result is claimed. |
-| `sas-rest` | `PSP-SAS-008` | `NOT_RUN` | #6094, #5864: SAS noise at ten roughness values, pause, pitch limits, a click through the nine effect types, and argument limits; no hardware result is claimed. |
+| `sas-rest` | `PSP-SAS-008` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 382, game context, `8b0da842ec60`; 234 of 234 records, all PASS) | #6094, #5864, #3413: argument limits, pitch 0, pause, noise at ten clock values and a click through the nine effect types. See [PSP-SAS-008 capture 2026-12-26](#psp-sas-008-capture-2026-12-26). |
 | `at3-calls` | `PSP-AT3-004` | `NOT_RUN` | #6094: the sceAtrac calls a game streams and loops with, and `sceAtracReinit`; no hardware result is claimed. |
-| `audio-chan` | `PSP-HLE-AUDIO-CHAN-001` | `NOT_RUN` | #6094: format, volume and length changes of a regular audio channel; no hardware result is claimed. |
+| `audio-chan` | `PSP-HLE-AUDIO-CHAN-001` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 384, game context, `b375f7430bfb`; 8 of 8 records, acceptance-eligible) | #6094: format, volume and length changes of a regular audio channel. See [PSP-HLE-AUDIO-CHAN-001 capture 2026-12-26](#psp-hle-audio-chan-001-capture-2026-12-26). |
 | `vcodec-words` | `PSP-VCODEC-001` | `NOT_RUN` | Built Media Engine boundary-word cells over synthetic AVC access units; no hardware result is claimed. |
 | `hle-self-stop-unload` | `PSP-HLE-SELFSTOP-001` | `MEASURED` (2026-11-08, PSP-3000, boot 165, `935f225d`; 6 records) | #341: sceKernelSelfStopUnloadModule from a helper PRX's own thread: the call does not return, module_stop runs once and the module is unloaded. |
 | `hle-module-nostart` | `PSP-HLE-MODULE-NOSTART-001` | `MEASURED` (2026-12-08, PSP-3000 6.61 measurement, boot 302, XMB context, `ef9efd3df`; 18 records and the done record, all PASS) | #3939: modules with no `module_start` (one with no `module_stop` either, one with a library export, one with only a `module_stop`): the start returns the UID, an unload of a started module is refused with `0x80020138` until it is stopped, a stop returns 0, a second start returns `0x80020001`, and a second load of a loaded module succeeds. |
@@ -4944,6 +4957,44 @@ Every 16th left sample, in the order they were heard:
   is still the first sound's. The
   runtime starts a sound without the delay (#1296), so it differs in these two samples and in out15 of `end`; every other
   recorded sample is the runtime's, 33 samples later.
+
+### PSP-SAS-008 capture 2026-12-26
+
+`sas-rest` (case 221, `run_sas_rest` in `tests/fixtures/psp_oracle/probe.c`) asks for what no other SAS case covers
+(#6094). The run itself is described above, under "PSP-3000 single-case runs of `sas-rest` and `audio-chan`".
+
+- *Limits:* `__sceSasRevParam` takes 0 to 127 for the delay and the feedback; 128, 129, 256 and -1 are refused, the delay
+  first with `0x80420022`, the feedback with `0x80420021`. `__sceSasRevEVOL` takes 0 to `0x1000` (else `0x80420023`),
+  `__sceSasRevType` -1 to 8 (else `0x80420020`), `__sceSasRevVON` every pair, `__sceSasSetNoise` 0 to 63 (else
+  `0x80420011`), `__sceSasSetPitch` 0 to `0x4000` (else `0x80420012`). `__sceSasSetOutputmode` refuses 2 and -1 with
+  `0x80420003` and keeps the mode. `__sceSasSetSimpleADSR` refuses a second word with bit 13 set (`0x80420013`). Voices -1
+  and 32 answer `0x80420010`, before the value is looked at. `tests/native/hle_thread_selftest.c`
+  (`test_sas_rest_args_psp_sas_008`) has every answer.
+- *Pitch 0:* a VAG voice that plays is silent from the next sample on, keeps its height and goes on where it was when a
+  pitch is set again; one keyed on at pitch 0 is silent and starts with the pitch. At pitch 1 the samples climb in a
+  straight line from 0 to the first one (`fffd fff6 ffef`, every 8th sample).
+- *Pause:* a paused voice is silent after a few samples (`fb01`, 8 samples later `ffe2`, then `ffff`, then 0) and goes on
+  where it was after the resume; a key-on while it is paused answers `0x80420016`.
+- *Noise:* the values 0 and 1 are silent over the 68 grains recorded. The longest run of equal samples is 514, 130, 34, 10,
+  4 and 2 for the values 24, 32, 40, 48, 56 and 63. The runtime does not follow this yet (#5864).
+- *Effects:* a click of 64 samples sent to the effect alone comes back first after 492, 122, 474, 506, 528, 624, 2094, 2094
+  and 250 samples for the types 0 to 8, on both sides, and dies away over 8192 samples or more except for the types 6 and
+  7, which are single echoes. The runtime plays no effect yet (#3413).
+
+### PSP-HLE-AUDIO-CHAN-001 capture 2026-12-26
+
+`audio-chan` (case 223, `run_audio_chan` in `tests/fixtures/psp_oracle/probe.c`) changes the format, the volumes and the
+length of a regular channel (#6094). Every answer is in `tests/native/hle_thread_selftest.c`
+(`test_audio_chan_psp_hle_audio_chan_001`).
+
+- *On a channel that is not reserved:* a format answers `0x80260008`, a length `0x80260001` (a bad one `0x80260006`), a volume
+  0 (a bad one `0x8026000b`), the rest length 0. Channels 8 and -1 answer `0x80260003`, a bad volume first `0x8026000b`.
+- *Values:* formats 0 and `0x10`, else `0x80260007`; volumes up to `0xffff` and negative ones, else `0x8026000b`; lengths that
+  are multiples of 64 from 64 to `0xffc0`, else `0x80260006`.
+- *While a block of 4096 frames plays* and no thread waits, a new format and a second output are refused with `0x80260002`,
+  a new length and a new volume are taken. The rest length reads 4032 right after the output and does not follow the new
+  length. Once the block has played, a new format is taken.
+- *Timing:* four blocks of 1024, 2048 and 64 frames take 92874, 185780 and 5824 us, mono as long as stereo.
 
 ### PSP-SAS-003 extension capture 2026-11-26
 

@@ -5292,6 +5292,9 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-SAS-005",
                 # The sas-next run of 3cac63e9f (#6062, boot 376, game context) on 2026-12-26 (UTC).
                 "PSP-SAS-006",
+                # The sas-rest and audio-chan runs (#6094, boots 382 and 384, game context) the same night.
+                "PSP-SAS-008",
+                "PSP-HLE-AUDIO-CHAN-001",
             },
         )
         self.assertEqual(
@@ -23582,9 +23585,9 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-key", "PSP-SAS-005", "MEASURED"),
             ("sas-next", "PSP-SAS-006", "MEASURED"),
             ("sas-off", "PSP-SAS-007", "NOT_RUN"),
-            ("sas-rest", "PSP-SAS-008", "NOT_RUN"),
+            ("sas-rest", "PSP-SAS-008", "MEASURED"),
             ("at3-calls", "PSP-AT3-004", "NOT_RUN"),
-            ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "NOT_RUN"),
+            ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "MEASURED"),
             ("vcodec-words", "PSP-VCODEC-001", "NOT_RUN"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),
