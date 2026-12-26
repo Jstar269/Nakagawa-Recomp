@@ -3656,7 +3656,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcTime: a NULL pointer returns the time and writes nothing, a valid one returns and writes it, an invalid one returns 0",
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
         ],
-        "limitation": "NULL and valid pointers follow the recording; an invalid pointer answers 0x80000103 here where the PSP recorded 0",
+        "limitation": "NULL, valid and invalid pointers follow the recording; which address it used for the invalid one is not in this repository, so every unwritable address answers 0",
     },
     "h_LibcGettimeofday": {
         "status": "partial",

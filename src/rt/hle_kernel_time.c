@@ -382,9 +382,12 @@ static uint32_t h_USec2SysClockWide(CpuState *s) {
     s->r[3] = 0u;
     return A0;
 }
+/* sceKernelLibcTime(out) returns the time and writes it to a pointer that is not NULL. For one that
+ * cannot be written a PSP returned 0, not an error code (PSPAutotests tests/misc/libc.expected,
+ * e37443a6, recorded on a PSP). */
 static uint32_t h_LibcTime(CpuState *s) {
     (void)s;
-    if (A0 && !sr_guest_span_writable(A0, 4u)) return RTC_ILLEGAL_ADDR;
+    if (A0 && !sr_guest_span_writable(A0, 4u)) return 0u;
     uint64_t tick = rtc_now_tick();
     uint64_t seconds = tick >= RTC_UNIX_EPOCH_TICK
         ? (tick - RTC_UNIX_EPOCH_TICK) / 1000000u : 0u;

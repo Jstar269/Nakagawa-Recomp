@@ -1191,7 +1191,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
   - Evidence: tests/native/hle_thread_selftest.c:test_bulk_clock_reads_are_side_effect_free
 - **`h_LibcTime`** (`sceKernel`): `sceKernelLibcTime` (0x27cc57f0)
-  - Limitation: NULL and valid pointers follow the recording; an invalid pointer answers 0x80000103 here where the PSP recorded 0
+  - Limitation: NULL, valid and invalid pointers follow the recording; which address it used for the invalid one is not in this repository, so every unwritable address answers 0
   - Evidence: PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcTime: a NULL pointer returns the time and writes nothing, a valid one returns and writes it, an invalid one returns 0
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
 - **`h_LoadModule`** (`sceKernel`): `sceKernelLoadModule` (0x977de386)

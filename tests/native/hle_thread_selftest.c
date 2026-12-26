@@ -28243,6 +28243,16 @@ static void test_time_domains_are_coherent(void) {
     uint32_t libc_time = sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_TIME);
     expect(libc_time == MEM_R32(libc_time_out) && libc_time == tv_sec,
            "libc time and gettimeofday share the RTC/Unix epoch");
+    /* PSPAutotests misc/libc.expected (e37443a6): NULL returns the time, a pointer that cannot be
+     * written returns 0. Failing before: the second answered 0x80000103. */
+    cpu.r[4] = 0u;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_TIME) == tv_sec, "libc time returns the time for a NULL pointer");
+    static const uint32_t unwritable[] = {0xdeadbeefu, SR_GUEST_RAM_END - 2u};
+    for (size_t i = 0; i < 2u; i++) {
+        cpu.r[4] = unwritable[i];
+        expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_TIME) == 0u,
+               "libc time returns 0 for a pointer it cannot write");
+    }
     uint32_t profile_zone = sysreg_sysparam_int(6u), profile_daylight = sysreg_sysparam_int(7u);
     int64_t profile_local_minutes = (int64_t)(int32_t)profile_zone + (profile_daylight ? 60 : 0);
     expect(tv_usec < 1000000u && MEM_R32(TZ_OUT) == 0u - profile_zone && MEM_R32(TZ_OUT + 4u) == profile_daylight,
