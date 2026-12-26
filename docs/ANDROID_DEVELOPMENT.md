@@ -101,6 +101,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
      that there is space to copy its files.
    - **The save was not added:** the folder was selected but the copy or validation failed. Read the message
      and keep the original. If it mentions a backup or a copy left aside, keep that too before trying again.
+     Nakagawa can't read an encrypted PSP save yet, so it refuses one.
 
 ## What runs where
 

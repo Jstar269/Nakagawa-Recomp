@@ -91,8 +91,15 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   right shows the focused option's value, description and caveats, and the graphics preset's note. On a game's page,
   inherited values appear as `Library (value)` and a game's own value is highlighted. Ace-only and Experimental
   options carry a tag beside their names, and options that cannot apply as the page stands stay visible but dimmed,
-  with the reason in the panel. Frame pacing is on Motion. A game's Texture pack folder and Remove texture pack rows
-  are the last rows of Picture.
+  with the reason in the panel. Frame pacing is on Motion. A game's Render scale, Texture pack folder and Remove
+  texture pack rows are the last rows of Picture.
+- **Render scale while you play.** In an Enhanced or Ace game on the Vulkan renderer, pause and open **Settings**:
+  **Render scale** changes the internal resolution, 1x to 4x, with no restart. You see it when you resume: the paused
+  picture stays as it was. The game keeps the scale you picked: it starts with it next time, and its Enhanced options
+  page shows it as **Render scale**, where **Library** goes back to the Resolution row's or the graphics preset's. If
+  the graphics card cannot make the larger pictures, the scale stays as it was and the row says to try a lower one. An
+  Authentic game has no such row
+  ([the rules](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)).
 - **Loading speed.** Under **Settings > Enhanced > Advanced**, choose **Automatic** to fast-forward through
   detected silent disc loads. You can set it for the library or override it for one game. It works in Enhanced
   and Ace without an Ace package for the game. Rebuild older game packages to enable Automatic. They keep
@@ -540,7 +547,9 @@ the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_U
 folder in place. On desktop, you can start with a fresh profile by closing the player and launching it with
 `--user-data-root` set to a new empty folder.
 
-**Saves and a real PSP.** Saves made in Nakagawa are plain, unencrypted files, not in the form a real PSP reads.
+**Saves and a real PSP.** Nakagawa can't read an encrypted PSP save yet
+([#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577)): **Add a save** refuses it and leaves your saves as
+they are. Saves made in Nakagawa are plain, unencrypted files, not in the form a real PSP reads.
 PPSSPP reads unencrypted saves, but no save-exchange check has been run for each title. Don't copy Nakagawa's saves
 over the save folder on your PSP's Memory Stick. Before you copy anything onto that card, keep a backup of your PSP's
 saves on your PC.
@@ -770,8 +779,9 @@ player and your own game.
    mingw32-make showcase-smoke      # the demos need WSL 2 and PSPDEV too
    ```
 
-   The demo build takes several minutes. `showcase-smoke` runs both demos headlessly and prints
-   `SHOWCASE_SMOKE: PASS` for each one.
+   The demo build takes several minutes. `showcase-smoke` runs both demos headlessly, builds the
+   player and starts Breakout from it to check that its save loads again, and prints `SHOWCASE_SMOKE: PASS` for
+   each demo.
 
 ## Linux headless showcase
 
@@ -2453,7 +2463,8 @@ gets no download from the player: the Updates page offers the release page inste
 or that was made with another key gets no download either, and the page then doesn't offer the release page.
 **INSTALL** is a separate click: it unpacks the checked file into a new folder
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
-tells you to start the new `bin\nakagawa_player.exe` (on Linux, `bin/nakagawa_player`) yourself. It never
+tells you to start the new `bin\nakagawa_player.exe` (on Linux, `bin/nakagawa_player`) yourself. If it fails
+and the download is still good, **INSTALL** stays on the page to try again without another download. It never
 replaces the running version. Windows' own `tar.exe` unpacks the ZIP. On Linux x86-64 (Experimental until it
 has run on a real Linux desktop) the system's tar, `/usr/bin/tar` or else `/bin/tar`, unpacks the
 `linux-x64.tar.gz`; the player refuses an archive that leaves a link, a special file or anything beside its
