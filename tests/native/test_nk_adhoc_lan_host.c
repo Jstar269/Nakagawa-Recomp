@@ -842,6 +842,7 @@ static void test_hostile_lobby(void) {
     memset(&lim, 0, sizeof lim);
     lim.handshake_ms = 400u;
     lim.lobby_packets_per_s = 40u;
+    lim.flood_ms = 2500u;
     Rig r;
     if (!rig_start(&r, &lim)) return;
     const uint16_t lp = nk_lan_host_lobby_port(r.h);
@@ -951,13 +952,26 @@ static void test_hostile_lobby(void) {
     SPIN_UNTIL(&r, stats(&r).lobby_conns == 0u, 2000u);
     CHECK(stats(&r).lobby_conns == 0u && stats(&r).players == 0u, "half a login then a close leaves nothing");
 
-    /* Flood: more lobby packets per second than the limit. */
+    /* More lobby packets than a second's limit wait for the next second and the player stays; more
+     * in every second for flood_ms is a flood.
+     * MUTANT: the first packet over the limit closes the connection. */
     CHECK(raw_login(&r, &p, MAC_E, "Flooder", PRODUCT, 0u), "a player logs in");
     uint8_t pings[60];
     memset(pings, NK_LOBBY_PING, sizeof pings);
     const uint32_t fl = stats(&r).closed_flood;
-    CHECK(closed_after(&r, &p, pings, sizeof pings) && stats(&r).closed_flood == fl + 1u,
-          "sixty pings in a second against a limit of forty close the connection");
+    for (unsigned i = 0u; i < 2u; i++) {
+        (void)raw_send(&r, &p, pings, sizeof pings);
+        rig_spin(&r, 2500u);
+        CHECK(!raw_closed(&p) && stats(&r).players == 1u && stats(&r).closed_flood == fl,
+              "sixty pings at once against a limit of forty a second leave the player in");
+    }
+    const uint64_t flood_from = test_now_ms(), flood_end = flood_from + 15000u;
+    while (!raw_closed(&p) && test_now_ms() < flood_end) {
+        (void)raw_send(&r, &p, pings, sizeof pings);
+        rig_spin(&r, 100u);
+    }
+    CHECK(raw_closed(&p) && stats(&r).closed_flood == fl + 1u && test_now_ms() - flood_from >= 1500u,
+          "pings over the limit in every second close the connection after the flood limit");
     CHECK(log_has("too many packets per second"), "the host logs the flood by name");
     raw_close(&p);
     rig_stop(&r);
@@ -1133,7 +1147,9 @@ static void test_hostile_data(void) {
     raw_poll(&pb);
     CHECK(pb.in_len == 0u, "a datagram cut short is never delivered");
 
-    /* Flood: more datagrams per second than the limit closes the sender, not the receiver. */
+    /* More datagrams at once than a second's limit, as after a pause: the rest waits for the next
+     * second, all of them arrive, and nobody is closed.
+     * MUTANT: the first datagram over the limit closes the sender. */
     raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
     rig_spin(&r, 50u);
     uint8_t burst[60 * (NK_RELAY_PDP_HEADER_SIZE + 1u)];
@@ -1141,8 +1157,13 @@ static void test_hostile_data(void) {
         (void)nk_relay_pdp_header(burst + i * (NK_RELAY_PDP_HEADER_SIZE + 1u), MAC_B, 0x5000u, 1u);
         burst[i * (NK_RELAY_PDP_HEADER_SIZE + 1u) + NK_RELAY_PDP_HEADER_SIZE] = (uint8_t)i;
     }
-    CHECK(closed_after(&r, &pa, burst, sizeof burst) && stats(&r).closed_flood == 1u && !raw_closed(&pb),
-          "sixty datagrams in a second against a limit of fifty close the sender only");
+    const uint32_t had = stats(&r).pdp_delivered;
+    (void)raw_send(&r, &pa, burst, sizeof burst);
+    SPIN_UNTIL(&r, stats(&r).pdp_delivered - had >= 60u, 5000u);
+    CHECK(stats(&r).pdp_delivered - had == 60u && stats(&r).closed_flood == 0u && !raw_closed(&pa) &&
+              !raw_closed(&pb),
+          "sixty datagrams at once against a limit of fifty a second all arrive (%u did)",
+          (unsigned)(stats(&r).pdp_delivered - had));
     raw_close(&pa);
 
     /* PTP: a connect with no listener is refused; one nobody accepts times out; a listener that
@@ -1543,8 +1564,8 @@ static long raw_send_some(Raw *x, const uint8_t *p, size_t n) {
 
 /* A full 64 KiB of PTP blocks of size 0 (4 bytes each, 16384 of them): no pump relays more than
  * its budget, the bytes moved inside the host's receive buffer stay within the bytes it relayed
- * instead of a shift of the buffer per block (hundreds of megabytes before), the blocks under the
- * rate limit reach the other end, and the sender is still closed as a flood. */
+ * instead of a shift of the buffer per block (hundreds of megabytes before), and all of them reach
+ * the other end, no more than the rate limit in one second; the sender is not closed. */
 static void test_tiny_blocks(void) {
     Rig r;
     if (!rig_start(&r, NULL)) return;
@@ -1559,8 +1580,8 @@ static void test_tiny_blocks(void) {
     const size_t got0 = rcv.in_total;
     size_t off = 0u;
     uint32_t most = 0u;
-    const uint64_t end = test_now_ms() + 5000u;
-    while (stats(&r).closed_flood == flood0 && test_now_ms() < end) {
+    const uint64_t start = test_now_ms(), end = start + 20000u;
+    while (rcv.in_total - got0 < sizeof tiny && !snd.closed && test_now_ms() < end) {
         if (off < sizeof tiny) {
             const long n = raw_send_some(&snd, tiny + off, sizeof tiny - off);
             if (n > 0) off += (size_t)n;
@@ -1569,16 +1590,23 @@ static void test_tiny_blocks(void) {
         nk_lan_host_work_for_test(r.h, &w);
         if (w.frames_last_pump > most) most = w.frames_last_pump;
         raw_poll(&rcv);
+        raw_consume(&rcv, rcv.in_len);
     }
+    const uint64_t took = test_now_ms() - start;
     nk_lan_host_work_for_test(r.h, &w);
     CHECK(most > 0u && most <= NK_LAN_HOST_FRAMES_PER_PUMP,
           "tiny blocks: no pump relays more than %u blocks (at most %u)", NK_LAN_HOST_FRAMES_PER_PUMP,
           (unsigned)most);
-    CHECK(stats(&r).closed_flood == flood0 + 1u && raw_closed(&snd), "tiny blocks: the sender is closed as a flood");
-    SPIN_UNTIL(&r, raw_closed(&rcv), 2000u);
+    CHECK(stats(&r).closed_flood == flood0 && !raw_closed(&snd) && !raw_closed(&rcv),
+          "tiny blocks: neither end is closed");
     const size_t relayed = rcv.in_total - got0;
-    CHECK(relayed == 4096u * NK_RELAY_PTP_DATA_HEADER_SIZE,
-          "tiny blocks: the 4096 blocks under the rate limit reach the other end (%u bytes)", (unsigned)relayed);
+    /* 16384 blocks at 4096 a second take part of a first second, two whole ones and part of a fourth. */
+    CHECK(relayed == sizeof tiny && took >= 2000u,
+          "tiny blocks: all reach the other end at the rate limit (%u bytes in %u ms)", (unsigned)relayed,
+          (unsigned)took);
+    /* The Local play card: a player is out only after a pause of more than 15 s, and pings every 5. */
+    CHECK(w.limits.idle_ms >= 20000u && w.limits.slow_ms > w.limits.idle_ms && w.limits.flood_ms == 60000u,
+          "the default limits keep what the Local play card says");
     CHECK(w.rx_bytes_moved - w0.rx_bytes_moved <= relayed,
           "tiny blocks: the host moves no more bytes inside its buffer than it relayed (%llu moved)",
           (unsigned long long)(w.rx_bytes_moved - w0.rx_bytes_moved));

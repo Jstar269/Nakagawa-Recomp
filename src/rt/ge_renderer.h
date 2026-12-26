@@ -54,6 +54,10 @@ typedef struct GeRendererOps {
     void (*replay_stats_get)(struct GeGpuReplayStats *out);
     void (*cpu_profile_stats_get)(struct GeGpuCpuProfileStats *out);
 
+    /* The render scale's row and its live change (ge_gpu.h, #3391). */
+    int (*render_scale_row)(void);
+    int (*set_render_scale)(int scale, char *err, size_t err_cap);
+
     int (*texdump_start)(const char *dir, char *err, size_t err_cap);
     const char *(*texdump_unavailable)(void);
     void (*texdump_stop)(void);
