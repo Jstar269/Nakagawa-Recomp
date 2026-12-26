@@ -1416,7 +1416,9 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
         if (r > 0) {
             if (sr_h264_taken_unit_has_picture(ctx->h264)) ctx->h264Units++;
             else ctx->h264Pictureless++;
-        } else if (r == 0 && held) {
+        } else if (r == 0 && ctx->streamEnded && ctx->h264Frames + ctx->ycbcrLag < ctx->h264Units) {
+            /* `held` as it is now: the feed can have ended just above, with nothing but sound since the
+             * last unit. */
             ctx->feedDrains = 1;
             r = 1;
         }
