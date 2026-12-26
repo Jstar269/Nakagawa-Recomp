@@ -38,6 +38,7 @@ static void coherence_reset_targets(void) {
     s_cur = NULL;
     for (int i = 0; i < MAX_TGT; i++)
         if (s_tgts[i].used) target_destroy(&s_tgts[i]);
+    vram_pages_check("a case freed its targets");
     s_tmpl_ok = 0;
     s_soft_last.on = 0;                  /* a fresh scene: ge.c drew nothing last */
 }
@@ -2316,8 +2317,9 @@ static int coherence_run_psp_sample_points(void) {
  * - A nearest-filtered sprite at one texel per pixel, either direction, shows the PSP's texel
  *   for each guest pixel (PSP-GE-SAMPLE-001: floor of the coordinate at the pixel centre) in
  *   every device pixel of that pixel, whatever its origin: on a texel edge, half a texel off
- *   (+0.5, PSP-GE-SAMPLE-001's "+0.5-texel" mapping) or a quarter off. Guest VRAM gets that
- *   texel at every scale.
+ *   (+0.5, PSP-GE-SAMPLE-001's "+0.5-texel" mapping) or a quarter off, and whether its corners lie
+ *   on whole pixels or between two. Guest VRAM gets that texel, ge.c's, at every scale.
+ * - Every sprite, textured or not, covers the pixels ge.c covers, so two that abut stay closed.
  * - Every other sprite samples at each device pixel's own centre, as a triangle does, except
  *   that a sample in an edge pixel's outer half takes that pixel's centre (uv-edge-clamp): a
  *   minified nearest one, and linear ones (exact within 2 of the filtered value). Guest VRAM
@@ -2347,20 +2349,34 @@ static float coherence_spr_expect(SprAxis ax, int nearest, uint32_t d, uint32_t 
     return 16.0f * floorf(pos);
 }
 
-typedef struct { int x, n; uint32_t tflt; float u0, u1, v0, v1; const char *name; } SprCell;
+/* (fx, fy): how far the sprite's corners lie from the pixel edges of the pixels (x, y0 + row) it covers. */
+typedef struct { int x, n; uint32_t tflt; float u0, u1, v0, v1; const char *name; float fx, fy; int row; } SprCell;
 
 /* Every sample stays inside texels 0..15, so clamping never decides a value. */
 static const SprCell k_spr_cells[] = {
-    { 100, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-1to1" },
-    { 120, 12, 0x000u, 2.5f, 14.5f, 2.5f, 14.5f, "nearest-half-origin" },
-    { 140, 12, 0x000u, 2.25f, 14.25f, 2.75f, 14.75f, "nearest-quarter-origin" },
-    { 160, 12, 0x000u, 2.0f, 14.0f, 14.5f, 2.5f, "nearest-flipped-v" },
-    { 180, 6, 0x000u, 2.25f, 14.25f, 2.25f, 14.25f, "nearest-minified" },
-    { 200, 12, 0x101u, 2.0f, 14.0f, 2.0f, 14.0f, "linear-1to1" },
-    { 220, 12, 0x101u, 2.5f, 14.5f, 2.5f, 14.5f, "linear-half-origin" },
-    { 240, 12, 0x101u, 2.0f, 14.0f, 14.5f, 2.5f, "linear-flipped-v" },
+    { 100, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-1to1", 0.0f, 0.0f, 0 },
+    { 120, 12, 0x000u, 2.5f, 14.5f, 2.5f, 14.5f, "nearest-half-origin", 0.0f, 0.0f, 0 },
+    { 140, 12, 0x000u, 2.25f, 14.25f, 2.75f, 14.75f, "nearest-quarter-origin", 0.0f, 0.0f, 0 },
+    { 160, 12, 0x000u, 2.0f, 14.0f, 14.5f, 2.5f, "nearest-flipped-v", 0.0f, 0.0f, 0 },
+    /* Between two pixels (#5937): 1x covers the pixels whose centres the corners hold, and the guest
+     * reads the same texels back above 1x. */
+    { 260, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-between-pixels", 0.5f, 0.5f, 0 },
+    { 280, 12, 0x000u, 2.0f, 14.0f, 14.0f, 2.0f, "nearest-between-flipped-v", 0.25f, 0.5f, 0 },
+    { 300, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-between-below", -0.25f, 0.4375f, 0 },
+    { 320, 12, 0x000u, 2.0f, 14.0f, 2.0f, 14.0f, "nearest-between-in-x", 0.5f, 0.0f, 0 },
+    { 180, 6, 0x000u, 2.25f, 14.25f, 2.25f, 14.25f, "nearest-minified", 0.0f, 0.0f, 0 },
+    { 200, 12, 0x101u, 2.0f, 14.0f, 2.0f, 14.0f, "linear-1to1", 0.0f, 0.0f, 0 },
+    { 220, 12, 0x101u, 2.5f, 14.5f, 2.5f, 14.5f, "linear-half-origin", 0.0f, 0.0f, 0 },
+    { 240, 12, 0x101u, 2.0f, 14.0f, 14.5f, 2.5f, "linear-flipped-v", 0.0f, 0.0f, 0 },
+    /* Other sprites between two pixels cover the pixels 1x covers too. The first three abut the
+     * nearest 1:1 one at x 260, to its right, below it and at its corner: no line opens between them. */
+    { 272, 6, 0x000u, 2.0f, 5.0f, 2.0f, 5.0f, "stretched-abuts-right", 0.5f, 0.5f, 0 },
+    { 260, 12, 0x000u, 2.0f, 8.0f, 2.0f, 8.0f, "stretched-abuts-below", 0.5f, 0.5f, 12 },
+    { 272, 12, 0x101u, 2.0f, 14.0f, 2.0f, 14.0f, "linear-abuts-corner", 0.5f, 0.5f, 12 },
+    { 340, 12, 0x101u, 2.0f, 14.0f, 14.0f, 2.0f, "linear-between-flipped-v", 0.25f, 0.5f, 0 },
+    { 360, 12, 0x101u, 2.0f, 8.0f, 2.0f, 8.0f, "linear-stretched-between", -0.25f, 0.4375f, 0 },
 };
-#define SPR_NEAREST_1TO1 4   /* the first four cells: nearest, one texel per pixel */
+#define SPR_NEAREST_1TO1 8   /* the first eight cells: nearest, one texel per pixel */
 
 /* The 16x16 gradient texture and a display list drawing `cells` as through-mode sprites at row y0 of
  * the 8888 target at fba (stride 512), through ge.c's interpreter and the production hooks. */
@@ -2390,7 +2406,51 @@ static int coherence_run_sprite_scaled(void) {
     Target *t = ok ? target_find_by_fba(fba) : NULL;
     ok = t != NULL && coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
                                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 4u, dev);
-    return coherence_sprite_check(cells, ncells, y0, fb, stride, dev, ok);
+    ok = coherence_sprite_check(cells, ncells, y0, fb, stride, dev, ok);
+    if (!ok) return 0;
+    /* ge.c's picture at 1x: every nearest 1:1 cell is what the guest read back at this scale, and every
+     * cell drew the pixels ge.c draws and none in the ring of one pixel around it (the check above left
+     * guest VRAM as the readback wrote it; no texel these cells sample is black). */
+    uint32_t *gpu = (uint32_t *)malloc(bytes);
+    if (!gpu) return 0;
+    memcpy(gpu, fb, bytes);
+    memset(fb, 0, bytes);
+    ge_set_gpu_hooks(NULL);
+    ge_run_list(COH_SAMPLE_LIST, 0);
+    ge_set_gpu_hooks(&k_hooks);
+    int bad = 0;
+    for (int c = 0; c < ncells; c++)
+        for (int y = y0 + cells[c].row - 1; y <= y0 + cells[c].row + cells[c].n; y++)
+            for (int x = cells[c].x - 1; x <= cells[c].x + cells[c].n; x++) {
+                const size_t at = (size_t)y * stride + (size_t)x;
+                const uint32_t got = gpu[at] & 0x00FFFFFFu, soft = fb[at] & 0x00FFFFFFu;
+                const int exact = c < SPR_NEAREST_1TO1 && x >= cells[c].x && x < cells[c].x + cells[c].n &&
+                                  y >= y0 + cells[c].row && y < y0 + cells[c].row + cells[c].n;
+                if ((exact ? got != soft : !got != !soft) && bad++ < 8)
+                    fprintf(stderr, "gpu coherence selftest [sprite-scaled/%s/ge.c]: scale=%d pixel (%d,%d) read "
+                            "back %06x, ge.c draws %06x\n", cells[c].name, s_scale, x, y, gpu[at] & 0x00FFFFFFu,
+                            fb[at] & 0x00FFFFFFu);
+            }
+    free(gpu);
+    sr_gpu_vram_dirty(base, (uint32_t)bytes);
+    /* The same for a sprite without a texture, at (400.5, 10.25): the guest reads pixels 400 to 411 of rows 10 to 21. */
+    s_ge->tex_enable = 0;
+    ge_state_note_external_write();
+    GeVtx p0 = { 400.5f, 10.25f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0x40, 0x80, 0xc0, 0xff }, p1 = p0;
+    p1.x += 12.0f;
+    p1.y += 12.0f;
+    if (hook_sprite(&p0, &p1, 0) != 1 || !submit_pending()) bad++;
+    for (uint32_t y = 9; y < 23u; y++)
+        for (uint32_t x = 399; x < 413u; x++) {
+            const uint32_t got = MEM_R32(base + (y * stride + x) * 4u) & 0x00FFFFFFu;
+            const uint32_t want = x >= 400u && x < 412u && y >= 10u && y < 22u ? 0x00C08040u : 0u;
+            if (got != want && bad++ < 8)
+                fprintf(stderr, "gpu coherence selftest [sprite-scaled/untextured/ge.c]: scale=%d pixel (%u,%u) read back "
+                        "%06x, want %06x\n", s_scale, x, y, got, want);
+        }
+    coherence_reset_targets();
+    if (bad) fprintf(stderr, "gpu coherence selftest [sprite-scaled]: %d pixel(s) differ from ge.c\n", bad);
+    return !bad;
 }
 
 static void coherence_sprite_list(const SprCell *cells, int ncells, int y0, uint32_t fba, uint32_t stride) {
@@ -2431,9 +2491,10 @@ static void coherence_sprite_list(const SprCell *cells, int ncells, int y0, uint
         uint32_t first = COH_SAMPLE_VERTS + (uint32_t)nv * (uint32_t)sizeof(RawSpriteVtx);
         DL_EMIT(0xC6, cells[c].tflt);
         DL_EMIT(0xCB, 0);                                  /* TEXFLUSH */
-        vtx[nv++] = (RawSpriteVtx){ cells[c].u0, cells[c].v0, (float)cells[c].x, (float)y0, 0.0f };
-        vtx[nv++] = (RawSpriteVtx){ cells[c].u1, cells[c].v1, (float)(cells[c].x + cells[c].n),
-                                    (float)(y0 + cells[c].n), 0.0f };
+        const float x = (float)cells[c].x + cells[c].fx, y = (float)(y0 + cells[c].row) + cells[c].fy,
+                    n = (float)cells[c].n;
+        vtx[nv++] = (RawSpriteVtx){ cells[c].u0, cells[c].v0, x, y, 0.0f };
+        vtx[nv++] = (RawSpriteVtx){ cells[c].u1, cells[c].v1, x + n, y + n, 0.0f };
         DL_EMIT(0x01, first & 0x00FFFFFFu);
         DL_EMIT(0x04, (6u << 16) | 2u);
     }
@@ -2451,8 +2512,9 @@ static int coherence_sprite_check(const SprCell *cells, int ncells, int y0, cons
     for (int c = 0; ok && c < ncells; c++) {
         const int nearest = cells[c].tflt == 0u;
         const float n = (float)cells[c].n;
-        const SprAxis ax = { cells[c].u0, (cells[c].u1 - cells[c].u0) / n };
-        const SprAxis ay = { cells[c].v0, (cells[c].v1 - cells[c].v0) / n };
+        const float wu = (cells[c].u1 - cells[c].u0) / n, wv = (cells[c].v1 - cells[c].v0) / n;
+        const SprAxis ax = { cells[c].u0 - cells[c].fx * wu, wu };
+        const SprAxis ay = { cells[c].v0 - cells[c].fy * wv, wv };
         const int exact_readback = nearest && fabsf(fabsf(ax.w) - 1.0f) < 1e-6f &&
                                    fabsf(fabsf(ay.w) - 1.0f) < 1e-6f;
         /* Linear: the filter's weight and rounding are within 2 of the exact value; the old
@@ -2462,7 +2524,7 @@ static int coherence_sprite_check(const SprCell *cells, int ncells, int y0, cons
             for (uint32_t dx = 0; dx < (uint32_t)cells[c].n * s; dx++) {
                 const float wr = coherence_spr_expect(ax, nearest, dx, s, (uint32_t)cells[c].n);
                 const float wg = coherence_spr_expect(ay, nearest, dy, s, (uint32_t)cells[c].n);
-                const uint32_t X = (uint32_t)cells[c].x * s + dx, Y = (uint32_t)y0 * s + dy;
+                const uint32_t X = (uint32_t)cells[c].x * s + dx, Y = (uint32_t)(y0 + cells[c].row) * s + dy;
                 const uint32_t got = dev[(size_t)Y * SCL_W + X];
                 const float er = fabsf((float)(got & 0xFFu) - wr);
                 const float eg = fabsf((float)((got >> 8) & 0xFFu) - wg);
@@ -2476,14 +2538,14 @@ static int coherence_sprite_check(const SprCell *cells, int ncells, int y0, cons
          * otherwise the top-left device sample of each pixel. At scale 1 both are the PSP's. */
         for (uint32_t gy = 0; gy < (uint32_t)cells[c].n; gy++) {
             for (uint32_t gx = 0; gx < (uint32_t)cells[c].n; gx++) {
-                const uint32_t got = fb[(size_t)(y0 + gy) * stride + (size_t)cells[c].x + gx] & 0x00FFFFFFu;
+                const uint32_t got = fb[(size_t)((uint32_t)(y0 + cells[c].row) + gy) * stride + (size_t)cells[c].x + gx] & 0x00FFFFFFu;
                 uint32_t want;
                 if (exact_readback) {
                     const uint32_t r = (uint32_t)floorf(ax.a0 + ((float)gx + 0.5f) * ax.w);
                     const uint32_t g = (uint32_t)floorf(ay.a0 + ((float)gy + 0.5f) * ay.w);
                     want = ((16u * g) << 8) | (16u * r);
                 } else {
-                    const uint32_t X = ((uint32_t)cells[c].x + gx) * s, Y = ((uint32_t)y0 + gy) * s;
+                    const uint32_t X = ((uint32_t)cells[c].x + gx) * s, Y = ((uint32_t)(y0 + cells[c].row) + gy) * s;
                     want = dev[(size_t)Y * SCL_W + X] & 0x00FFFFFFu;
                 }
                 if (got != want && bad++ < 16)
@@ -2623,15 +2685,15 @@ static int coherence_run_uv_edge_clamp(void) {
         { 60.75f, 72.75f, 70.25f, 82.25f, 0x101u, 0.0f, 16.0f, 16.0f, 0.0f, "strip-three-quarter-edges" },
         { 80.5f, 92.5f, 70.5f, 82.5f, 0x000u, 0.0f, 16.0f, 16.0f, 0.0f, "strip-ties-nearest" },
         { 100.5f, 112.5f, 70.5f, 82.5f, 0x101u, 16.0f, 0.0f, 0.0f, 16.0f, "strip-ties-flipped-u" },
-        /* The same rectangles as through-mode sprites (#1300): a sprite covers and samples as the
-         * strip over its rectangle does, its corners kept on the 28.4 grid (ge_sprite_axis). */
+        /* The same rectangles as through-mode sprites (#1300): a sprite samples as the strip over its
+         * rectangle does, on the whole pixels it covers at 1x (ge_sprite_axis, #5937). */
         { 20.5f, 32.5f, 90.5f, 102.5f, 0x101u, 0.0f, 16.0f, 16.0f, 0.0f, "sprite-ties-flipped-v", 1 },
         { 40.25f, 52.25f, 90.75f, 102.75f, 0x101u, 0.0f, 16.0f, 16.0f, 0.0f, "sprite-quarter-edges", 1 },
         { 60.75f, 72.75f, 90.25f, 102.25f, 0x101u, 0.0f, 16.0f, 16.0f, 0.0f, "sprite-three-quarter-edges", 1 },
         { 80.5f, 92.5f, 90.5f, 102.5f, 0x000u, 0.0f, 16.0f, 16.0f, 0.0f, "sprite-ties-nearest", 1 },
         { 100.5f, 112.5f, 90.5f, 102.5f, 0x101u, 16.0f, 0.0f, 0.0f, 16.0f, "sprite-ties-flipped-u", 1 },
         { 120.1875f, 133.75f, 90.3125f, 102.875f, 0x101u, 0.0f, 12.0f, 0.0f, 11.0f, "sprite-glyph-magnified", 1 },
-        /* No 1x pixel centre lies in this x span. At 2x and 4x both primitives draw it. */
+        /* No 1x pixel centre lies in this x span: the strip draws it at 2x and 4x, the sprite never. */
         { 140.0625f, 140.4375f, 70.3125f, 82.875f, 0x101u, 0.0f, 12.0f, 0.0f, 11.0f, "strip-thin", 0 },
         { 140.0625f, 140.4375f, 90.3125f, 102.875f, 0x101u, 0.0f, 12.0f, 0.0f, 11.0f, "sprite-thin", 1 },
         /* A short y span exercises the other axis with x still covering guest pixel centres. */
@@ -2769,16 +2831,20 @@ static int coherence_run_uv_edge_clamp(void) {
         const FracCell *f = &fcells[c];
         const int nearest = f->tflt == 0u;
         int cell_bad = 0;
+        /* A sprite covers whole pixels, the ones whose centres its corners hold (#5937). */
+        const int px0 = (int)ceil((double)f->x0 - 0.5), px1 = (int)ceil((double)f->x1 - 0.5);
+        const int py0 = (int)ceil((double)f->y0 - 0.5), py1 = (int)ceil((double)f->y1 - 0.5);
         const int gx0 = (int)floor(f->x0) - 1, gx1 = (int)ceil(f->x1) + 1;
         const int gy0 = (int)floor(f->y0) - 1, gy1 = (int)ceil(f->y1) + 1;
         for (uint32_t Y = (uint32_t)gy0 * s; Y < (uint32_t)gy1 * s; Y++) {
             const double py = ((double)Y + 0.5) / (double)s;
-            if (py == f->y0 || py == f->y1) continue;
+            if (!f->sprite && (py == f->y0 || py == f->y1)) continue;
             for (uint32_t X = (uint32_t)gx0 * s; X < (uint32_t)gx1 * s; X++) {
                 const double qx = ((double)X + 0.5) / (double)s;
-                if (qx == f->x0 || qx == f->x1) continue;
+                if (!f->sprite && (qx == f->x0 || qx == f->x1)) continue;
                 const uint32_t got = dev[(size_t)Y * SCL_W + X];
-                const int covered = qx >= f->x0 && qx < f->x1 && py >= f->y0 && py < f->y1;
+                const int covered = f->sprite ? qx >= px0 && qx < px1 && py >= py0 && py < py1
+                                              : qx >= f->x0 && qx < f->x1 && py >= f->y0 && py < f->y1;
                 float wr = 0.0f, wg = 0.0f;
                 int fail;
                 if (covered) {
@@ -3199,9 +3265,9 @@ static int coherence_mip_hook_level(const CohMipCase *c, int persp, float rw, in
     return g == 255u - r ? (int)(r >> 6) : -1;
 }
 
-/* Per-fragment levels of detail through the hooks (#1373): psp.frag takes q from the
- * interpolated 1/w in slope mode, and in automatic mode the footprint from the quotient
- * rule raster_tri uses, (d(u/w) - u d(1/w)) / (1/w), per PSP pixel. Only the level is
+/* Per-fragment levels of detail through the hooks (#1373): psp.frag takes a triangle's as
+ * raster_tri does, from the gradient of u/w and v/w per PSP pixel over 1/w (mip-span holds the
+ * cells whose 1/w varies), and a sprite's from its footprint. Only the level is
  * checked, so this also runs alone at SR_GPU_SCALE=2 and 4 (SR_GPU_COHERENCE_CASE=mip-lod),
  * where a device pixel's footprint is 1/scale of a PSP pixel's. */
 static int coherence_run_mip_lod(void) {
@@ -3430,6 +3496,8 @@ static int coherence_run_mip_clut(void) {
     return all;
 }
 
+static int coherence_run_mip_span(void);   /* below, with the transform-mode lists */
+
 static int coherence_run_mip_levels(void) {
     static const CohMipCase cases[] = {
         /* Constant mode: the bias is the level, clamped to the highest level; one half
@@ -3486,6 +3554,7 @@ static int coherence_run_mip_levels(void) {
     if (!coherence_run_mip_level_dirty_same_state()) ok = 0;
     if (!coherence_run_mip_shadow()) ok = 0;
     if (!coherence_run_mip_lod()) ok = 0;
+    if (!coherence_run_mip_span()) ok = 0;
     if (!coherence_run_mip_slope_change()) ok = 0;
     if (!coherence_run_mip_clut()) ok = 0;
     coherence_mip_reset_state();
@@ -3933,6 +4002,49 @@ static int coherence_run_texture_clean_page_index(void) {
     }
     printf("gpu coherence selftest: PASS %-22s clean=1 quiet=1 invalidations=2\n", "texture-clean-page-index");
     coherence_reset_targets();
+    return 1;
+}
+
+/* The page table of the slots (#4664). A CPU store looks only at the slots its pages name, so a slot
+ * whose bytes grow must be named by its new pages at once: a target of stride 256 taken again at
+ * stride 512 covers twice the bytes, and a store into the new half must reach its image. A page no
+ * slot covers names none, and a freed slot leaves none behind. Every hook call of this build also
+ * compares the whole table with the slots (vram_pages_check). */
+static int coherence_run_vram_page_slots(void) {
+    const char *name = "vram-page-slots";
+    const uint32_t fba = 0x00100000u, base = 0x04000000u | fba, empty = 0x001C0000u;
+    const uint32_t at = (200u * 512u + 300u) * 4u, want = 0x00123456u;
+    coherence_reset_depths();
+    memset(SR_HOST(base), 0, 512u * FB_H * 4u);
+    sr_gpu_vram_dirty(base, 512u * FB_H * 4u);
+    ge_set_gpu_hooks(&k_hooks);
+    Target *t = target_color_acquire(fba, 256u, 3u, 1);
+    const uint32_t narrow = vram_page_slots(fba + at, 4u), made = vram_page_slots(fba, 4u);
+    if (t) t = target_color_acquire(fba, 512u, 3u, 1);
+    if (!t) {
+        fprintf(stderr, "gpu coherence selftest [%s]: setup failed\n", name);
+        coherence_reset_depths();
+        return 0;
+    }
+    const uint32_t bit = 1u << (uint32_t)(t - s_tgts);
+    const uint32_t wide = vram_page_slots(fba + at, 4u), none = vram_page_slots(empty, 4u);
+    memcpy(SR_HOST(base + at), &want, sizeof want);
+    sr_gpu_vram_dirty(base + at, sizeof want);
+    int ok = target_sync_cpu_writes(t);
+    memset(SR_HOST(base + at), 0, sizeof want);          /* only the image holds the store now */
+    coherence_image_newer(t);
+    uint32_t got = 0u;
+    ok = ok && target_readback(t);
+    memcpy(&got, SR_HOST(base + at), sizeof got);
+    coherence_reset_depths();
+    const uint32_t freed = vram_page_slots(fba + at, 4u);
+    if (!ok || made != bit || narrow != 0u || wide != bit || none != 0u || freed != 0u || (got & 0x00FFFFFFu) != want) {
+        fprintf(stderr, "gpu coherence selftest [%s]: slots of the first page=%05x (want %05x), of the grown half at "
+                "stride 256=%05x and 512=%05x (want 0, %05x), of an empty page=%05x, freed=%05x (want 0, 0); the store "
+                "into the grown half reads back as %06x, want %06x\n", name, made, bit, narrow, wide, bit, none, freed, got & 0x00FFFFFFu, want);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %-22s fmt=3 stride=256 to 512 scale=%d\n", name, s_scale);
     return 1;
 }
 
@@ -6880,6 +6992,185 @@ static void ptp_transform_setup(StpList *l, int outside) {
     stp_emit(l, 0xCF, 0x3060C0u);
 }
 
+/* mip-span (#5779): a triangle's automatic and slope levels of detail are one value per span of 4
+ * pixels in a row, from the span's reference pixel, on the GPU as in ge.c raster_tri
+ * (raster_tri_lod_span, PSP-GE-MIP-001). Each cell draws one list of triangles on both and compares
+ * the pictures. Every level of the texture is one colour, so a pixel names its level (or, with a
+ * linear mipmap filter, its blend of two) and no other rule of sampling can differ. The pictures may
+ * differ in coverage at a pixel on a triangle's edge, which one renderer draws and the other leaves
+ * black: those few are counted apart. The random meshes hold triangles of every shape, slivers included, whose
+ * spans start at a left edge or at the scissor's, and whose 1/w differs from vertex to vertex; the
+ * huge triangle nearly fills the GE's 4096-pixel grid, where psp.frag's edge functions pass 2^31.
+ * Above 1x a device pixel by an edge can belong to a triangle that does not hold the guest pixel's
+ * centre, so only the wall runs there: one triangle whose 1/w changes along x alone, compared inside
+ * its left part, where the device pixel read back must show the 1x level. Software/Vulkan agreement
+ * is not a PSP measurement; hle_thread_selftest.c test_ge_mip_cells_match_psp has those cells. */
+#define MSP_TEX   0x08420000u              /* level L at MSP_TEX + L * 0x4000, 64 x 64 at level 0 */
+#define MSP_VERTS 0x08440000u
+#define MSP_FB    0x04160000u
+#define MSP_TRIS  160u
+
+enum { MSP_RANDOM, MSP_WALL, MSP_HUGE, MSP_THROUGH };
+typedef struct MspCell {
+    const char *name;
+    int mesh;
+    uint32_t mode, bias16, tflt;           /* TEXLEVEL mode and bias, TEXFILTER */
+    float slope;                           /* TEXLODSLOPE */
+    int matrix;                            /* texture map mode 1, with a q that changes per vertex */
+    uint32_t left;                         /* the scissor's first column */
+    int tolerance;
+} MspCell;
+
+static uint32_t msp_level_colour(unsigned level) { return 0xFF000000u | (0x3C3C3Cu * level + 0x101010u); }
+
+static uint32_t msp_list(const MspCell *c) {
+    for (unsigned level = 0; level < 4u; level++) {
+        const unsigned size = 64u >> level;
+        uint32_t *t = (uint32_t *)SR_HOST(MSP_TEX + level * 0x4000u);
+        for (unsigned i = 0; i < size * size; i++)
+            t[i] = msp_level_colour(level);
+    }
+    StpList l;
+    stp_begin(&l, MSP_FB, 3u, 0);
+    stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0);
+    stp_emit(&l, 0xD4, c->left);
+    for (uint32_t level = 0; level < 4u; level++) {
+        const uint32_t addr = MSP_TEX + level * 0x4000u, log2 = 6u - level;
+        stp_emit(&l, 0xA0 + level, addr & 0x00FFFFFFu);
+        stp_emit(&l, 0xA8 + level, (64u >> level) | ((addr & 0xFF000000u) >> 8));
+        stp_emit(&l, 0xB8 + level, (log2 << 8) | log2);
+    }
+    stp_emit(&l, 0xC2, 3u << 16);
+    stp_emit(&l, 0xC8, c->mode | (c->bias16 & 0xFFu) << 16);
+    stp_emit(&l, 0xD0, tfz_f24(c->slope));
+    stp_emit(&l, 0xC0, c->matrix ? 1u | (1u << 8) : 0u);   /* the matrix takes u, v */
+    stp_emit(&l, 0xC3, 3); stp_emit(&l, 0xC6, c->tflt); stp_emit(&l, 0xC7, 0);
+    stp_emit(&l, 0xC9, 3u | (1u << 8));
+    stp_emit(&l, 0x1E, 1);
+    ptp_transform_setup(&l, 0);
+    stp_emit(&l, 0x1F, 0);
+    stp_emit(&l, 0xD6, 0); stp_emit(&l, 0xD7, 0xFFFFu);
+    /* s = 4 u, t = v, q = 0.25 u + 1: ge.c divides at the vertex. */
+    static const float tgen[12] = { 4, 0, 0.25f, 0, 1, 0, 0, 0, 0, 0, 0, 1 };
+    stp_emit(&l, 0x40, 0);
+    for (int k = 0; k < 12; k++) stp_emit(&l, 0x41, tfz_f24(tgen[k]));
+    RawSpriteVtx *v = (RawSpriteVtx *)SR_HOST(MSP_VERTS);
+    const uint32_t n = c->mesh == MSP_WALL || c->mesh == MSP_HUGE ? 3u : MSP_TRIS * 3u;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t h = wrap_hash(0x57790u + i), g = wrap_hash(0x57791u + i * 7u), t = i / 3u;
+        const uint32_t at = wrap_hash(0x57792u + t);
+        /* A third of the triangles are up to 7 pixels wide, a third up to 40, the rest up to 300. */
+        const uint32_t wide = t % 3u == 0u ? 7u : t % 3u == 1u ? 40u : 300u;
+        float x = (float)(at % 440u) + (float)(h % (wide * 16u)) / 16.0f;
+        float y = (float)((at >> 12) % 232u) + (float)((h >> 16) % (120u * 16u)) / 16.0f;
+        float z = -1.2f + (float)(g % 4801u) / 1000.0f;     /* w = 0.5 z + 2: 1.4 to 3.8 */
+        float tu = (float)((g >> 13) & 255u) / 32.0f, tv = (float)(h >> 24) / 32.0f;
+        if (t % 4u == 3u) { x = floorf(x) + 0.5f; y = floorf(y) + 0.5f; }   /* centres lie on edges */
+        if (c->mesh == MSP_WALL) {
+            x = i == 1u ? 480.0f : 0.0f; y = i == 2u ? 272.0f : 0.0f;
+            z = i == 1u ? 3.6f : -1.2f;
+            tu = i == 1u ? 40.0f : 0.0f; tv = i == 2u ? 2.0f : 0.0f;
+        }
+        if (c->mesh == MSP_HUGE) {        /* a corner on screen, the edge opposite it 2280 pixels away */
+            x = i == 0u ? 0.0f : 2280.0f; y = i == 0u ? 130.0f : i == 1u ? -1910.0f : 2180.0f;
+            z = i == 0u ? -1.2f : i == 1u ? 3.6f : 1.0f;
+            tu = i == 0u ? 0.0f : i == 1u ? 300.0f : 500.0f; tv = i == 2u ? 60.0f : 0.0f;
+        }
+        if (c->mesh == MSP_THROUGH) {
+            v[i] = (RawSpriteVtx){ tu * 16.0f, tv * 16.0f, x, y, 0.0f };
+        } else {
+            const float w = 0.5f * z + 2.0f;
+            v[i] = (RawSpriteVtx){ tu, tv, (x - 240.0f) / 240.0f * w, (136.0f - y) / 136.0f * w, z };
+        }
+    }
+    stp_emit(&l, 0x12, 3u | (3u << 7) | (c->mesh == MSP_THROUGH ? 1u << 23 : 0u));
+    stp_emit(&l, 0x01, MSP_VERTS & 0x00FFFFFFu);
+    stp_emit(&l, 0x04, (3u << 16) | n);
+    stp_emit(&l, 0xC0, 0); stp_emit(&l, 0xC2, 0); stp_emit(&l, 0xC6, 0); stp_emit(&l, 0xC8, 0);
+    stp_emit(&l, 0xD4, 0);
+    stp_emit(&l, 0x1E, 0);
+    stp_end(&l);
+    return 0x08040000u;
+}
+
+static int coherence_run_mip_span(void) {
+    static const MspCell cells[] = {
+        { "auto",          MSP_RANDOM,  0u, 0u,    0x004u, 0.0f,  0, 0u,   0 },
+        { "auto-between",  MSP_RANDOM,  0u, 0xF8u, 0x006u, 0.0f,  0, 0u,   1 },
+        { "slope",         MSP_RANDOM,  2u, 0u,    0x004u, 0.75f, 0, 0u,   0 },
+        { "scissor-left",  MSP_RANDOM,  0u, 0u,    0x006u, 0.0f,  0, 203u, 1 },
+        { "matrix",        MSP_RANDOM,  0u, 0u,    0x006u, 0.0f,  1, 0u,   1 },
+        { "huge",          MSP_HUGE,    0u, 0u,    0x006u, 0.0f,  0, 0u,   1 },
+        { "huge-slope",    MSP_HUGE,    2u, 0u,    0x006u, 0.75f, 0, 0u,   1 },
+        { "through",       MSP_THROUGH, 0u, 0u,    0x006u, 0.0f,  0, 0u,   1 },
+        { "wall",          MSP_WALL,    0u, 0u,    0x006u, 0.0f,  0, 0u,   1 },
+        { "wall-slope",    MSP_WALL,    2u, 0u,    0x006u, 0.75f, 0, 0u,   1 },
+        { "wall-matrix",   MSP_WALL,    0u, 0x10u, 0x006u, 0.0f,  1, 0u,   1 },
+    };
+    const size_t bytes = (size_t)FB_W * FB_H * 4u;
+    uint32_t *fb = (uint32_t *)SR_HOST(MSP_FB), *gpu = (uint32_t *)malloc(bytes);
+    if (!gpu) { fprintf(stderr, "gpu coherence selftest [mip-span]: no reference buffer\n"); return 0; }
+    const GeState saved = *s_ge;
+    int ok = 1;
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        const MspCell *c = &cells[i];
+        if (s_scale > 1 && c->mesh != MSP_WALL) continue;
+        const uint32_t list = msp_list(c);
+        coherence_reset_targets();
+        memset(fb, 0, bytes);
+        sr_gpu_vram_dirty(MSP_FB, (uint32_t)bytes);
+        ge_set_gpu_hooks(&k_hooks);
+        const unsigned long long fallback0 = s_replay_stats.fallback_prims;
+        ge_run_list(list, 0);
+        const unsigned long long fell = s_replay_stats.fallback_prims - fallback0;
+        GeGpuFbDescriptor desc = { .addr = MSP_FB, .format = 3, .stride = FB_W, .width = 480, .height = 272 };
+        int cell_ok = gegpu_sync_guest_fb(&desc) && fell == 0u;
+        if (cell_ok) {
+            memcpy(gpu, fb, bytes);
+            memset(fb, 0, bytes);
+            ge_set_gpu_hooks(NULL);
+            ge_run_list(list, 0);
+            ge_set_gpu_hooks(&k_hooks);
+        }
+        /* Above 1x: the part of the wall well inside its diagonal. */
+        const unsigned w = s_scale > 1 ? 200u : 480u, h = s_scale > 1 ? 120u : 272u;
+        unsigned drawn = 0, differ = 0, edge = 0, fx = 0, fy = 0;
+        uint32_t seen[8] = { 0 };
+        unsigned colours = 0;
+        for (unsigned y = 0; cell_ok && y < h; y++)
+            for (unsigned x = 0; x < w; x++) {
+                const uint32_t want = fb[y * FB_W + x], got = gpu[y * FB_W + x];
+                if (want) drawn++;
+                if (!want != !got) { edge++; continue; }
+                unsigned k = 0;
+                while (k < colours && seen[k] != want) k++;
+                if (k == colours && colours < 8u) seen[colours++] = want;
+                int d = 0;
+                for (unsigned s = 0; s < 32u; s += 8u) {
+                    const int delta = (int)((got >> s) & 0xFFu) - (int)((want >> s) & 0xFFu);
+                    if (delta < -c->tolerance || delta > c->tolerance) d = 1;
+                }
+                if (d && !differ++) { fx = x; fy = y; }
+            }
+        /* Drawn, and with more than two levels (or blends of them), or the cell proves nothing. */
+        if (!cell_ok || differ || edge > 8u || drawn < 5000u || colours < 3u) {
+            fprintf(stderr, "gpu coherence selftest [mip-span %s]: scale=%d readback=%d fallback=%llu drawn=%u "
+                    "colours=%u%s edge=%u differing=%u, first (%u,%u) gpu=%08x software=%08x\n", c->name, s_scale, cell_ok,
+                    fell, drawn, colours, colours == 8u ? "+" : "", edge, differ, fx, fy, gpu[fy * FB_W + fx],
+                    fb[fy * FB_W + fx]);
+            ok = 0;
+            continue;
+        }
+        printf("gpu coherence selftest: PASS mip-span %-14s scale=%d drawn=%u edge=%u differing=0 (tolerance %d)\n",
+               c->name, s_scale, drawn, edge, c->tolerance);
+    }
+    *s_ge = saved;
+    ge_state_note_external_write();
+    free(gpu);
+    coherence_reset_targets();
+    return ok;
+}
+
 /* Lines on the GPU path. hook_line runs ge.c draw_line_vtx's DDA and draws each pixel's own
  * values, so a line list must stay on the GPU (no software fallback) and leave exactly what ge.c
  * leaves. Each list holds hashed lines over a hashed background: shallow and steep, in both
@@ -7088,6 +7379,142 @@ static uint32_t ltp_list(uint32_t base, int kind) {
     stp_emit(&l, 0x50, 1);
     stp_end(&l);
     return 0x08040000u;
+}
+
+/* The lines of #5935 on the GPU path, against ge.c pixel for pixel: lines exactly between two pixels in
+ * both directions and on all four diagonals, 1000 strips with their corners on halves of a pixel, each
+ * in a cell of its own, and 8000 lines shorter than a tenth of a pixel. A strip's pixels must also hang
+ * together, and a tiny line's pixel must lie in its cell, in the GPU's own picture. */
+#define LTI_CELL 24u
+#define LTI_COLS (480u / LTI_CELL)
+#define LTI_LISTS 11
+enum { LTI_DIAGONALS, LTI_STRIPS, LTI_TINY };
+
+static int lti_scene(int list) { return list == 0 ? LTI_DIAGONALS : list <= 5 ? LTI_STRIPS : LTI_TINY; }
+
+static uint32_t lti_list(uint32_t base, int list) {
+    static const float diagonals[8][4] = {
+        {100.5f, 100.0f, 140.5f, 140.0f}, {190.5f, 140.0f, 150.5f, 100.0f}, {200.0f, 100.5f, 240.0f, 140.5f},
+        {290.0f, 140.5f, 250.0f, 100.5f}, {300.5f, 140.0f, 340.5f, 100.0f}, {390.5f, 100.0f, 350.5f, 140.0f},
+        {50.0f, 9.5f, 10.0f, 9.5f}, {9.5f, 60.0f, 9.5f, 20.0f},
+    };
+    const int scene = lti_scene(list);
+    StpList l;
+    stp_begin(&l, base, 3u, 0);
+    stp_emit(&l, 0x24, 0);
+    stp_emit(&l, 0x21, 0);
+    stp_emit(&l, 0x50, 0);
+    const uint32_t vaddr = 0x08060000u, nv = scene == LTI_STRIPS ? 5u : 2u;
+    const uint32_t count = scene == LTI_DIAGONALS ? 8u : scene == LTI_STRIPS ? 200u : 1600u;
+    ParityGuestVtx *v = (ParityGuestVtx *)SR_HOST(vaddr);
+    stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t id = (uint32_t)list * 1600u + i, cell = i % 200u;
+        const float cx = (float)(cell % LTI_COLS * LTI_CELL), cy = (float)(cell / LTI_COLS * LTI_CELL);
+        for (uint32_t k = 0; k < nv; k++) {
+            const uint32_t h = wrap_hash(0x5935u + id * 8u + k);
+            float x, y;
+            if (scene == LTI_DIAGONALS) {
+                x = diagonals[i][2u * k]; y = diagonals[i][2u * k + 1u];
+            } else if (scene == LTI_STRIPS) {               /* halves of a pixel, 2 to 22 into the cell */
+                x = cx + 2.0f + 0.5f * (float)(h % 41u); y = cy + 2.0f + 0.5f * (float)((h >> 16) % 41u);
+            } else {
+                const uint32_t a = wrap_hash(0x5935u + id * 8u);
+                x = cx + 12.0f + (float)(a & 0xFFFu) / 4096.0f; y = cy + 12.0f + (float)((a >> 12) & 0xFFFu) / 4096.0f;
+                if (k) {
+                    x += ((float)(h & 0xFFFu) / 4096.0f - 0.5f) * 0.14f;
+                    y += ((float)((h >> 12) & 0xFFFu) / 4096.0f - 0.5f) * 0.14f;
+                }
+            }
+            v[i * nv + k] = (ParityGuestVtx){ 0xFFFFFFFFu, x, y, 0.0f };
+        }
+        stp_emit(&l, 0x04, (2u << 16) | nv);
+    }
+    stp_emit(&l, 0x50, 1);
+    stp_end(&l);
+    return 0x08040000u;
+}
+
+/* Is every line pixel of the cell reachable from the first one, a step to any of its 8 neighbours at a
+ * time? */
+static int lti_cell_connected(const uint8_t *line, uint32_t cx, uint32_t cy) {
+    uint8_t seen[LTI_CELL * LTI_CELL] = {0};
+    uint32_t stack[LTI_CELL * LTI_CELL], n = 0, total = 0, found = 0;
+    for (uint32_t i = 0; i < LTI_CELL * LTI_CELL; i++) {
+        if (!line[(cy + i / LTI_CELL) * FB_W + cx + i % LTI_CELL]) continue;
+        if (!total++) { stack[n++] = i; seen[i] = 1; }
+    }
+    while (n) {
+        const uint32_t i = stack[--n];
+        found++;
+        for (int d = 0; d < 9; d++) {
+            const int x = (int)(i % LTI_CELL) + d % 3 - 1, y = (int)(i / LTI_CELL) + d / 3 - 1;
+            if (x < 0 || y < 0 || x >= (int)LTI_CELL || y >= (int)LTI_CELL) continue;
+            const uint32_t j = (uint32_t)y * LTI_CELL + (uint32_t)x;
+            if (seen[j] || !line[(cy + (uint32_t)y) * FB_W + cx + (uint32_t)x]) continue;
+            seen[j] = 1;
+            stack[n++] = j;
+        }
+    }
+    return found == total;
+}
+
+static int coherence_run_line_ties(void) {
+    const uint32_t base = 0x04000000u | 0x00140000u, bytes = FB_W * FB_H * 4u;
+    uint8_t *gpu_out = (uint8_t *)malloc(bytes), *sw_out = (uint8_t *)malloc(bytes);
+    uint8_t *line = (uint8_t *)malloc(FB_W * FB_H);
+    if (!gpu_out || !sw_out || !line) { free(gpu_out); free(sw_out); free(line); return 0; }
+    GeState saved = *s_ge;
+    int ok = 1;
+    unsigned differing = 0, broken = 0, away = 0, tiny = 0, diagonal = 0;
+    for (int list = 0; list < LTI_LISTS; list++) {
+        const int scene = lti_scene(list);
+        const GeGpuReplayStats before = s_replay_stats;
+        const int sync = ctp_run(base, 3u, lti_list(base, list), 1, gpu_out);
+        const unsigned long long fell = s_replay_stats.fallback_prims - before.fallback_prims;
+        (void)ctp_run(base, 3u, lti_list(base, list), 0, sw_out);
+        if (sync != GEGPU_SYNC_OK || fell) {
+            fprintf(stderr, "gpu coherence selftest [line-ties]: list %d: sync status %d, %llu software primitives\n",
+                    list, sync, fell);
+            ok = 0;
+            break;
+        }
+        for (uint32_t i = 0; i < FB_W * FB_H; i++) {
+            uint32_t g, w;
+            memcpy(&g, gpu_out + i * 4u, 4);
+            memcpy(&w, sw_out + i * 4u, 4);
+            line[i] = (g & 0xFFFFFFu) == 0xFFFFFFu;
+            if (i % FB_W >= 480u) continue;
+            if (g != w && !differing++)
+                fprintf(stderr, "gpu coherence selftest [line-ties]: list %d x=%u y=%u gpu=%08x ge_c=%08x\n", list,
+                        i % FB_W, i / FB_W, g, w);
+            if (scene == LTI_DIAGONALS) diagonal += line[i];
+            if (scene != LTI_TINY || !line[i]) continue;
+            tiny++;                                        /* 12 to 13 into the cell, and 0.07 + 1/32 around it */
+            const uint32_t x = i % FB_W % LTI_CELL, y = i / FB_W % LTI_CELL;
+            if (x >= 11u && x <= 13u && y >= 11u && y <= 13u) continue;
+            if (!away++)
+                fprintf(stderr, "gpu coherence selftest [line-ties]: list %d draws a tiny line's pixel at x=%u y=%u\n",
+                        list, i % FB_W, i / FB_W);
+        }
+        for (uint32_t c = 0; scene == LTI_STRIPS && c < 200u; c++) {
+            if (lti_cell_connected(line, c % LTI_COLS * LTI_CELL, c / LTI_COLS * LTI_CELL)) continue;
+            if (!broken++) fprintf(stderr, "gpu coherence selftest [line-ties]: list %d strip %u has a gap\n", list, c);
+        }
+        coherence_reset_targets();
+    }
+    free(gpu_out); free(sw_out); free(line);
+    *s_ge = saved;
+    /* Eight lines of 40 pixels, one of which draws the pixel at both of its ends (ge_line_draws). */
+    if (!ok || differing || broken || away || tiny < 150u || diagonal != 321u) {
+        fprintf(stderr, "gpu coherence selftest [line-ties]: %u pixels differ from ge.c, %u strips have a gap, %u of %u "
+                        "tiny lines' pixels lie elsewhere, %u pixels in the eight 40-pixel lines (want 321)\n",
+                differing, broken, away, tiny, diagonal);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %-22s 8 lines between pixels, 1000 strips without a gap, 8000 tiny lines "
+           "(%u pixels), exact\n", "line-ties", tiny);
+    return 1;
 }
 
 static int dro_interlock_refused(void);
@@ -8005,6 +8432,10 @@ static int fallback_counts_scene(int r, GeGpuFallbackCounts c[3]) {
     case GEGPU_FALLBACK_POINT:         /* a textured point with mip levels: its level is ge.c's */
         coherence_point_mip_state();
         break;
+    case GEGPU_FALLBACK_TEXTURE:       /* a 5650 texture over the 8888 pixels the sprite draws (#5780) */
+        s_ge->tex_enable = 1; s_ge->tex_addr = base + (30u * 512u + 30u) * 4u; s_ge->tex_w = s_ge->tex_h = 8;
+        s_ge->tex_bufw = 8u; s_ge->tex_fmt = 0; s_ge->tex_swizzle = 0; s_ge->tex_filter = 0u; s_ge->tex_max_level = 0u;
+        break;
     default: break;
     }
     GeVtx p0 = { 30.0f, 30.0f, 1.0f, 1.0f, 0, 0, 1.0f, 200, 100, 50, 255 };
@@ -8242,7 +8673,7 @@ enum {
     TNLC_MORPH2, TNLC_SKIN1, TNLC_SKIN2_U8, TNLC_SKIN4_U16, TNLC_SKIN8_F, TNLC_LIGHT_DIR,
     TNLC_LIGHT_POINT, TNLC_LIGHT4_MATUPD, TNLC_LIGHT_SKIN, TNLC_OFFSET_VIEWPORT,
     TNLC_NEAR_CROSS, TNLC_SPECULAR, TNLC_FLAT, TNLC_TEXGEN, TNLC_LIGHT_SUBNORMAL,
-    TNLC_SPECULAR_EXACT, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN, TNLC_FAR_WORLD,
+    TNLC_SPECULAR_EXACT, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN, TNLC_TEX_OWN, TNLC_FAR_WORLD,
 };
 
 /* The colour a cell draws over. The far-world cell has no clear: a full-screen clear would put
@@ -8483,6 +8914,16 @@ static uint32_t tnlp_build(const TnlCell *c) {
             tnlp_matrix(&L, 0x40, tg, 12);
             TNLP_W(&L, 0xC0, 1u | (0u << 8));
         }
+    }
+
+    if (c->kind == TNLC_TEX_OWN) {             /* the 8888 colour buffer itself, read as 5650 */
+        TNLP_W(&L, 0x1E, 1);
+        TNLP_W(&L, 0xA0, TNLP_FBA);
+        TNLP_W(&L, 0xA8, TNLP_STRIDE | 0x040000u);
+        TNLP_W(&L, 0xB8, (9u << 8) | 9u);
+        TNLP_W(&L, 0xC2, 0); TNLP_W(&L, 0xC3, 0); TNLP_W(&L, 0xC6, 0); TNLP_W(&L, 0xC7, 0);
+        TNLP_W(&L, 0xC9, 0);                   /* MODULATE */
+        TNLP_W(&L, 0xCB, 0);
     }
 
     if (c->kind == TNLC_FOG_LINEAR || c->kind == TNLC_FOG_INF) {
@@ -8765,6 +9206,7 @@ static int coherence_run_tnl_parity(void) {
         { "specular-ge-powf", TNLC_SPECULAR_EXACT, 1 },
         { "light-4-ge-powf", TNLC_LIGHT4_POW, 1 },
         { "stencil-passes-fan", TNLC_STENCIL_FAN, 0 },
+        { "textured-own-target", TNLC_TEX_OWN, 0 },   /* judged by the triangle (tex_own_forced, #5780) */
     };
     const size_t px = (size_t)TNLP_STRIDE * FB_H;
     TnlpOut sw = { (uint32_t *)malloc(px * 4u), (uint16_t *)malloc(px * 2u) };
@@ -9025,12 +9467,21 @@ static int coherence_write_device(VkImage img, VkImageAspectFlags aspect, VkImag
     return cmd_submit_wait(SR_PERF_GE_TARGET_READBACK_TRANSITION);
 }
 
+/* Every row of the depth buffer, once it is owed, is owed whole. */
+static void coherence_owe_columns(DepthEnt *d) {
+    for (int y = 0; y < FB_H; y++) {
+        d->owed[y].x0 = 0;
+        d->owed[y].x1 = FB_W;
+    }
+}
+
 /* A white-box write of a whole authentic image (coherence_write_device) is a write the host
  * twin (#2050) does not mirror: count it and seed the twin from the image, as an upload from
- * VRAM does, so the twin stays in step. Nothing to do with the twin off. */
+ * VRAM does, so the twin stays in step. Nothing to do with the twin off. For a depth buffer it stands for a
+ * draw over all of it, whose box a write-back writes. */
 static int coherence_wrote_device(Target *t, DepthEnt *d) {
     if (t) t->wgen++;
-    if (d) d->wgen++;
+    if (d) { d->wgen++; d->drew = (SnapRect){ 0, 0, FB_W, FB_H }; coherence_owe_columns(d); }
     if (!s_twin || !cmd_begin()) return !s_twin;
     if (t) (void)twin_seed_target(t, 1);
     if (d) (void)twin_seed_depth(d, 1);
@@ -9744,6 +10195,323 @@ static int wide_frames(const WideBufs *B) {
     return ok_all;
 }
 
+/* A whole-screen effect drawn in strips (#5870). Each case draws WIDE_BG over the screen, then its
+ * strips. A case with colours must leave each wing as one sprite over the whole screen in that colour
+ * leaves it, blended once; a case with none must leave both wings as the background clear did. The
+ * main cases of ge-cpu-profile-validate-selftest's test_ge_wide_strips, on both renderers, each against
+ * its own whole sprite; at render scale 1 the two canvases agree within one step per channel (blending). */
+#define STRIP_C 0x80c08040u   /* half transparent, so an effect drawn twice shows */
+enum { SM_CLEAR = 1, SM_SHORT = 2, SM_ADD = 4, SM_THEN = 8, SM_TEX = 16 };
+typedef struct { float x0, x1; int s0, s1; uint32_t c; int mode; } WideStrip;   /* s0..s1: its clip columns */
+typedef struct { const char *name; uint32_t left, right; int n; WideStrip s[8]; } WideStripCase;
+static const WideStripCase k_wide_strip_cases[] = {
+    { "eight strips, each with its own clip area",
+      STRIP_C, STRIP_C, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "eight strips from right to left",
+      STRIP_C, STRIP_C, 8, {
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 } } },
+    { "a gradient of eight strips",
+      0x8010e040u, 0x80b83840u, 8, {
+      { 0.0f, 64.0f, 0, 63, 0x8010e040u, 0 },
+      { 64.0f, 128.0f, 64, 127, 0x8028c840u, 0 },
+      { 128.0f, 192.0f, 128, 191, 0x8040b040u, 0 },
+      { 192.0f, 256.0f, 192, 255, 0x80589840u, 0 },
+      { 256.0f, 320.0f, 256, 319, 0x80708040u, 0 },
+      { 320.0f, 384.0f, 320, 383, 0x80886840u, 0 },
+      { 384.0f, 448.0f, 384, 447, 0x80a05040u, 0 },
+      { 448.0f, 512.0f, 448, 479, 0x80b83840u, 0 } } },
+    { "eight clear-mode strips, each with its own clip area",
+      STRIP_C, STRIP_C, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, SM_CLEAR },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, SM_CLEAR },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, SM_CLEAR },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_CLEAR },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_CLEAR },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_CLEAR },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_CLEAR },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_CLEAR } } },
+    { "one sprite that ends in the last pixel's far half",
+      STRIP_C, STRIP_C, 1, {
+      { 0.0f, 479.75f, 0, 479, STRIP_C, 0 } } },
+    { "one sprite that starts past the first pixel's centre",
+      0u, 0u, 1, {
+      { 0.75f, 480.0f, 0, 479, STRIP_C, 0 } } },
+    { "a menu's clip area",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 100, 163, STRIP_C, SM_SHORT } } },
+    { "strips that stop before the right edge",
+      0u, 0u, 7, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 } } },
+    { "textured strips",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, SM_TEX },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, SM_TEX },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, SM_TEX },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_TEX },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_TEX },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_TEX },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_TEX },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_TEX } } },
+};
+#define WIDE_NSTRIPS (sizeof k_wide_strip_cases / sizeof k_wide_strip_cases[0])
+
+/* One frame of the strips at the 21:9 wing width; its canvas goes to `canvas`. */
+static int wide_strip_frame(int gpu, const WideStrip *s, int n, uint32_t *canvas) {
+    coherence_reset_targets();
+    ge_wide_set_wing(0);   /* no canvas is left from the last run */
+    if (ge_wide_set_wing(WIDE_D) != WIDE_D) return 0;
+    memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
+    sr_gpu_vram_dirty(WIDE_VRAM, WIDE_VRAM_SIZE);
+    ge_wide_note_display(WIDE_FB);
+    TnlpList L = { (uint32_t *)SR_HOST(WIDE_LIST), 0 };
+    s_wide_vc = WIDE_VTX;
+    TNLP_W(&L, 0x10, 0u);
+    TNLP_W(&L, 0x13, 0u);
+    TNLP_W(&L, 0x9C, WIDE_FB & 0x00FFFFFFu);
+    TNLP_W(&L, 0x9D, 512u | ((WIDE_FB & 0xFF000000u) >> 8));
+    TNLP_W(&L, 0xD2, 3u);
+    TNLP_W(&L, 0x15, 0u);
+    TNLP_W(&L, 0x16, (271u << 10) | 479u);
+    TNLP_W(&L, 0xD4, 0u);
+    TNLP_W(&L, 0xD5, (271u << 10) | 479u);
+    TNLP_W(&L, 0xD6, 0u);
+    TNLP_W(&L, 0xD7, 0xFFFFu);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) TNLP_W(&L, cmd, 0u);   /* every unit off */
+    TNLP_W(&L, 0x50, 0u);
+    TNLP_W(&L, 0xE8, 0u);
+    TNLP_W(&L, 0xE9, 0u);
+    TNLP_W(&L, 0x12, (7u << 2) | (3u << 7) | (1u << 23));                /* 8888 colour, float position, through */
+    uint32_t at = s_wide_vc;
+    wide_vtx(WIDE_BG, 0.0f, 0.0f);
+    wide_vtx(WIDE_BG, 480.0f, 272.0f);
+    TNLP_W(&L, 0xD3, 0x301u);
+    TNLP_W(&L, 0x01, at);
+    TNLP_W(&L, 0x04, (6u << 16) | 2u);
+    for (int i = 0; i < n; i++) {
+        TNLP_W(&L, 0xD3, (s[i].mode & SM_CLEAR) ? 0x301u : 0u);
+        TNLP_W(&L, 0x21, 1u);
+        TNLP_W(&L, 0xDF, (s[i].mode & SM_ADD) ? 0xA2u : 0x32u);          /* source alpha, then 1 - alpha or FIX */
+        TNLP_W(&L, 0x1E, (s[i].mode & SM_TEX) ? 1u : 0u);
+        TNLP_W(&L, 0xD4, (uint32_t)s[i].s0);
+        TNLP_W(&L, 0xD5, ((s[i].mode & SM_SHORT) ? 200u << 10 : 271u << 10) | (uint32_t)s[i].s1);
+        at = s_wide_vc;
+        wide_vtx(s[i].c, s[i].x0, 0.0f);
+        wide_vtx(s[i].c, s[i].x1, 272.0f);
+        TNLP_W(&L, 0x01, at);
+        TNLP_W(&L, 0x04, (6u << 16) | 2u);
+        if (s[i].mode & SM_THEN) {
+            at = s_wide_vc;
+            wide_vtx(WIDE_BAR, 200.0f, 100.0f);
+            wide_vtx(WIDE_BAR, 210.0f, 110.0f);
+            TNLP_W(&L, 0x01, at);
+            TNLP_W(&L, 0x04, (6u << 16) | 2u);
+        }
+    }
+    TNLP_W(&L, 0xD3, 0u);
+    TNLP_W(&L, 0x21, 0u);
+    TNLP_W(&L, 0x1E, 0u);
+    TNLP_W(&L, 0x0F, 0u);
+    TNLP_W(&L, 0x0C, 0u);
+    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+    ge_run_list(WIDE_LIST, 0);
+    ge_set_gpu_hooks(&k_hooks);
+    int ok = 0;
+    if (gpu) ok = gegpu_wide_read(WIDE_FB, canvas);
+    else {
+        const uint32_t *c = ge_wide_canvas(WIDE_FB, NULL);
+        if (c) { memcpy(canvas, c, 512u * FB_H * 4u); ok = 1; }
+    }
+    ge_wide_set_wing(0);
+    return ok;
+}
+
+static int wide_strips(void) {
+    const size_t px = (size_t)512 * FB_H;
+    uint32_t *buf = (uint32_t *)malloc(px * 4u * 4u);
+    if (!buf) return 0;
+    uint32_t *got[2] = { buf, buf + px }, *want[2] = { buf + 2 * px, buf + 3 * px };
+    int ok = 1;
+    for (size_t k = 0; k < WIDE_NSTRIPS; k++) {
+        const WideStripCase *c = &k_wide_strip_cases[k];
+        for (int gpu = 0; gpu < 2; gpu++) {
+            int ran = wide_strip_frame(gpu, c->s, c->n, got[gpu]);
+            for (int side = 0; side < 2; side++) {   /* one sprite over the screen, or the background alone */
+                const uint32_t colour = side ? c->right : c->left;
+                const WideStrip one = { 0.0f, 480.0f, 0, 479, colour, c->s[0].mode };
+                ran &= wide_strip_frame(gpu, &one, colour ? 1 : 0, want[side]);
+            }
+            size_t bad = ran ? 0 : 1;
+            for (size_t i = 0; ran && i < px; i++) bad += got[gpu][i] != want[i % 512u >= WIDE_D][i];
+            if (bad) {
+                fprintf(stderr, "gpu coherence selftest [wide-fill]: %s: %s: %zu wing pixels differ from one "
+                                "sprite's (ran=%d)\n", gpu ? "vulkan" : "software", c->name, bad, ran);
+                ok = 0;
+            }
+        }
+        size_t apart = 0;
+        for (size_t i = 0; s_scale == 1 && i < px; i++) apart += !wide_near(got[0][i], got[1][i]);
+        if (apart) {
+            fprintf(stderr, "gpu coherence selftest [wide-fill]: %s: the renderers' wings differ in %zu pixels\n",
+                    c->name, apart);
+            ok = 0;
+        }
+    }
+    free(buf);
+    if (ok) printf("gpu coherence selftest: PASS %-22s effects drawn in strips, %u cases, scale=%d\n", "wide-fill",
+                   (unsigned)WIDE_NSTRIPS, s_scale);
+    return ok;
+}
+
+/* Textured transform-mode sprites with corners off the pixel grid (#5938), across each edge of the
+ * screen and inside it: both renderers cover the pixel centres inside the corners and sample there
+ * (ge_sprite_span). At render scale 1 guest VRAM is the same byte for byte. Above 1x the guest reads
+ * back the pixels ge.c covers and no other, with the same texels where a sprite shows one texel per
+ * pixel (`exact`, with w 2); elsewhere a readback is each pixel's top-left device sample. Nearest filter; the
+ * texel names its row and column.
+ * The two renderers against each other, not against a PSP. Every corner has the same `w`, 1 or 2: with 1 the
+ * pixels are a PSP's (corner-grid), and the texture runs from edge to edge of them (ge_sprite_span). No
+ * cell puts a pixel's centre on a texel's edge with either: the renderers may round that apart. */
+static int xform_sprite_corners(int w) {
+    static const struct { float x0, x1, y0, y1, u0, u1, v0, v1; int exact; } cells[] = {
+        { -0.5f, 20.0f, -0.5f, 20.0f, 0.25f, 20.75f, 0.25f, 20.75f, 1 },
+        { -0.9375f, 12.3125f, 30.0f, 50.0f, 0.0f, 31.75f, 0.0f, 31.75f, 0 },
+        { 40.3125f, 60.6875f, -7.75f, 9.4375f, 31.75f, 0.0f, 3.0f, 28.75f, 0 },
+        { 60.6875f, 90.25f, 40.75f, 70.3125f, 0.0f, 13.0f, 31.75f, 0.0f, 0 },
+        { 470.3125f, 481.875f, 100.25f, 120.5f, 1.0f, 31.0f, 1.0f, 31.0f, 0 },
+        { 200.5f, 230.5f, 260.5f, 280.5f, 0.3f, 30.3f, 0.3f, 20.3f, 1 },
+    };
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    const float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, (float)w };
+    const uint32_t tex = WIDE_VTX + 0x1000u, ncells = (uint32_t)(sizeof cells / sizeof cells[0]);
+    uint32_t *sw = (uint32_t *)malloc(512u * FB_H * 4u);
+    if (!sw) return 0;
+    for (uint32_t i = 0; i < 1024u; i++) {
+        const uint32_t texel = 0xFF000000u | ((i / 32u + 1u) << 8) | (i % 32u + 1u);
+        memcpy(SR_HOST(tex + 4u * i), &texel, 4);
+    }
+    RawSpriteVtx *v = (RawSpriteVtx *)SR_HOST(WIDE_VTX);
+    for (uint32_t i = 0; i < ncells; i++)
+        for (int e = 0; e < 2; e++)
+            v[2u * i + (uint32_t)e] = (RawSpriteVtx){ (e ? cells[i].u1 : cells[i].u0) / 32.0f,
+                (e ? cells[i].v1 : cells[i].v0) / 32.0f, ((e ? cells[i].x1 : cells[i].x0) - 240.0f) / 240.0f * (float)w,
+                (136.0f - (e ? cells[i].y1 : cells[i].y0)) / 136.0f * (float)w, 0.0f };
+    TnlpList L = { (uint32_t *)SR_HOST(WIDE_LIST), 0 };
+    TNLP_W(&L, 0x10, 0);
+    TNLP_W(&L, 0x9C, WIDE_FB & 0x00FFFFFFu);
+    TNLP_W(&L, 0x9D, 512u | ((WIDE_FB & 0xFF000000u) >> 8));
+    TNLP_W(&L, 0xD2, 3);
+    TNLP_W(&L, 0xD3, 0);
+    TNLP_W(&L, 0x15, 0);
+    TNLP_W(&L, 0x16, ((FB_H - 1u) << 10) | 479u);
+    TNLP_W(&L, 0xD4, 0);
+    TNLP_W(&L, 0xD5, ((FB_H - 1u) << 10) | 479u);
+    TNLP_W(&L, 0xD6, 0);
+    TNLP_W(&L, 0xD7, 0xFFFF);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) TNLP_W(&L, cmd, 0);   /* every unit off */
+    TNLP_W(&L, 0xE8, 0);
+    TNLP_W(&L, 0xE9, 0);
+    tnlp_matrix(&L, 0x3A, ident43, 12);
+    tnlp_matrix(&L, 0x3C, ident43, 12);
+    tnlp_matrix(&L, 0x3E, proj, 16);
+    TNLP_W(&L, 0x42, tnlp_f24(240.0f));
+    TNLP_W(&L, 0x43, tnlp_f24(-136.0f));
+    TNLP_W(&L, 0x44, tnlp_f24(-32000.0f));
+    TNLP_W(&L, 0x45, tnlp_f24(2048.0f));
+    TNLP_W(&L, 0x46, tnlp_f24(2048.0f));
+    TNLP_W(&L, 0x47, tnlp_f24(32767.5f));
+    TNLP_W(&L, 0x4C, (2048u - 240u) << 4);
+    TNLP_W(&L, 0x4D, (2048u - 136u) << 4);
+    TNLP_W(&L, 0x48, tnlp_f24(1.0f));
+    TNLP_W(&L, 0x49, tnlp_f24(1.0f));
+    TNLP_W(&L, 0x4A, 0);
+    TNLP_W(&L, 0x4B, 0);
+    TNLP_W(&L, 0xA0, tex & 0x00FFFFFFu);
+    TNLP_W(&L, 0xA8, 32u | ((tex & 0xFF000000u) >> 8));
+    TNLP_W(&L, 0xB8, (5u << 8) | 5u);
+    TNLP_W(&L, 0xC0, 0);
+    TNLP_W(&L, 0xC2, 0);
+    TNLP_W(&L, 0xC3, 3);
+    TNLP_W(&L, 0xC6, 0);
+    TNLP_W(&L, 0xC7, 0);
+    TNLP_W(&L, 0xC8, 0);
+    TNLP_W(&L, 0xC9, 3u | (1u << 8));                  /* replace, RGBA */
+    TNLP_W(&L, 0x1E, 1);
+    TNLP_W(&L, 0x12, 3u | (3u << 7));                  /* float UV and position, transform mode */
+    TNLP_W(&L, 0x01, WIDE_VTX);
+    TNLP_W(&L, 0x04, (6u << 16) | (2u * ncells));
+    TNLP_W(&L, 0x1E, 0);
+    TNLP_W(&L, 0x0F, 0);
+    TNLP_W(&L, 0x0C, 0);
+    int ok = 1;
+    for (int gpu = 0; gpu < 2; gpu++) {
+        coherence_reset_targets();
+        memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
+        sr_gpu_vram_dirty(WIDE_VRAM, WIDE_VRAM_SIZE);
+        sr_gpu_vram_dirty(tex, 4096u);
+        ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+        ge_run_list(WIDE_LIST, 0);
+        ge_set_gpu_hooks(&k_hooks);
+        GeGpuFbDescriptor desc = { .addr = WIDE_FB, .format = 3, .stride = 512, .width = 480, .height = FB_H };
+        if (gpu && gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK) ok = 0;
+        if (!gpu) memcpy(sw, SR_HOST(WIDE_FB), 512u * FB_H * 4u);
+    }
+    uint32_t bad = 0, missed = 0, extra = 0, covered = 0;
+    for (uint32_t i = 0; ok && i < 512u * FB_H; i++) {
+        uint32_t got;
+        memcpy(&got, SR_HOST(WIDE_FB + 4u * i), 4);
+        const float x = (float)(i % 512u), y = (float)(i / 512u);
+        int exact = s_scale == 1;
+        for (uint32_t c = 0; c < ncells; c++)
+            exact |= w != 1 && cells[c].exact && x > cells[c].x0 - 1.0f && x < cells[c].x1 && y > cells[c].y0 - 1.0f && y < cells[c].y1;
+        covered += sw[i] != 0u;
+        missed += sw[i] != 0u && got == 0u;
+        extra += sw[i] == 0u && got != 0u;
+        if ((exact ? got != sw[i] : !got != !sw[i]) && !bad++)
+            fprintf(stderr, "gpu coherence selftest [wide-fill]: transform-mode sprite corners: w=%d scale=%d "
+                            "(%u,%u) software=%08x vulkan=%08x\n", w, s_scale, i % 512u, i / 512u, (unsigned)sw[i], (unsigned)got);
+    }
+    /* The first cell's own pixels: pixel k samples texel k + 1. Pixel (472, 103) of the fifth cell: with w 1 the
+     * texture runs over pixels 470 to 481 and 100 to 119, else from corner to corner. */
+    uint32_t first = sw[0], last = sw[19u * 512u + 19u];
+    const uint32_t between = sw[103u * 512u + 472u] & 0xFFFFFFu, wanted = w == 1 ? 0x0708u : 0x0607u;
+    if (between != wanted) {
+        fprintf(stderr, "gpu coherence selftest [wide-fill]: transform-mode sprite corners: w=%d pixel (472,103) is "
+                        "%06x in ge.c, not %06x\n", w, (unsigned)between, (unsigned)wanted);
+        ok = 0;
+    }
+    if (bad || !covered || (first & 0xFFFFFFu) != 0x0202u || (last & 0xFFFFFFu) != 0x1515u) {
+        fprintf(stderr, "gpu coherence selftest [wide-fill]: transform-mode sprite corners: w=%d scale=%d %u of %u "
+                        "pixels missed, %u too many, %u differ, first texel %08x, last %08x\n", w, s_scale, missed, covered,
+                extra, bad, (unsigned)first, (unsigned)last);
+        ok = 0;
+    }
+    free(sw);
+    if (ok) printf("gpu coherence selftest: PASS %-22s transform-mode sprite corners, w=%d, %u pixels, scale=%d\n",
+                   "wide-fill", w, covered, s_scale);
+    return ok;
+}
+
 /* ---- finer Bezier and spline patches (#2053): both renderers -------------------------------
  * draw_patch (ge.c) tessellates for both renderers, so the Vulkan backend receives the same
  * finer triangles as the software rasterizer. Through-mode patches with a colour per control
@@ -9991,6 +10759,9 @@ static int coherence_run_wide_fill(void) {
     ok &= wide_aspect("32:9", 3840, 1080, 240, &B);
     ok &= wide_frames(&B);
     ok &= wide_zstencil(&B);
+    ok &= wide_strips();
+    ok &= xform_sprite_corners(2);
+    ok &= xform_sprite_corners(1);
     ok &= wide_present(&B);
     coherence_reset_targets();
     free(buf);
@@ -10158,6 +10929,7 @@ static void coherence_reset_depths(void) {
     coherence_reset_targets();
     (void)cmd_drain(GEGPU_BOUNDARY_LIFETIME);
     depth_slots_release();   /* as gegpu_release frees them: slots not used included */
+    vram_pages_check("a case freed its depth buffers");
 }
 
 /* Depth newer than guest VRAM survives eviction. A draw that writes depth marks its surface
@@ -10376,6 +11148,14 @@ static int coherence_run_depth_zbw_switch(void) {
             ok = 0;
             break;
         }
+        /* Every CPU access to VRAM is compared with the span the entry holds (#4664). */
+        uint32_t first = 0u, end = 0u;
+        if (!ge_zbuf_guest_span_bounds(zb, zbw[i], &first, &end) || d->first != first || d->end != end) {
+            fprintf(stderr, "gpu coherence selftest [%s]: the zbw %u surface holds the span [0x%08x, 0x%08x), "
+                            "its key gives [0x%08x, 0x%08x)\n", name, zbw[i], d->first, d->end, first, end);
+            ok = 0;
+            break;
+        }
         if (!depth_readback_to_guest(d)) {
             fprintf(stderr, "gpu coherence selftest [%s]: readback of the zbw %u surface failed\n", name, zbw[i]);
             ok = 0;
@@ -10393,6 +11173,723 @@ static int coherence_run_depth_zbw_switch(void) {
     if (ok)
         printf("gpu coherence selftest: PASS %-22s fmt=3 stride=%u scale=%d\n", name, stride, s_scale);
     coherence_reset_depths();
+    return ok;
+}
+
+/* Depth readbacks are counted by what made them necessary and by the size of the access (#3322): the
+ * run that has them then says whether to look for a CPU load, a CPU store or a display list's own
+ * access. One of each after a draw that writes depth, and the line a player's log carries. */
+static int coherence_run_depth_readback_causes(void) {
+    const char *name = "depth-readback-causes";
+    const uint32_t base = 0x04100000u, zb = 0x04000000u, at = zb + 0x40u + 10u * 1024u;
+    static const struct { int cause, store, ge; uint32_t bytes; int size; } k_step[] = {
+        { DEPTH_RB_CPU_LOAD, 0, 0, 4u, 0 },    { DEPTH_RB_CPU_STORE, 1, 0, 2u, 0 },
+        { DEPTH_RB_CPU_LOAD, 0, 0, 64u, 1 },   { DEPTH_RB_GE_READ, 0, 1, 1024u, 2 },
+        { DEPTH_RB_GE_WRITE, 1, 1, 2048u, 3 },
+    };
+    coherence_reset_depths();
+    g_sr_vram_read_pending = 0;
+    ge_set_gpu_hooks(&k_hooks);
+    memset(SR_HOST(base), 0, 512u * FB_H * 4u);
+    sr_gpu_vram_dirty(base, 512u * FB_H * 4u);
+    const int phase = sr_rt_phase;
+    int ok = 1;
+    for (size_t i = 0; ok && i < sizeof k_step / sizeof k_step[0]; i++) {
+        memset(s_ge, 0, sizeof(*s_ge));
+        s_ge->fbp = base;
+        s_ge->fbw = s_ge->zbw = 512u;
+        s_ge->fbfmt = 3u;
+        s_ge->zbp = zb;
+        s_ge->scis_x2 = (int)FB_W - 1;
+        s_ge->scis_y2 = (int)FB_H - 1;
+        s_ge->maxz = 65535u;
+        s_ge->ztest_enable = 1;
+        s_ge->ztest = 1u;                      /* ALWAYS */
+        GeVtx p0 = { 0.0f, 0.0f, (float)(0x1000u + i), 1.0f, 0.0f, 0.0f, 1.0f, 0x40, 0x50, 0x60, 0xff }, p1 = p0;
+        p1.x = 480.0f;
+        p1.y = 40.0f;
+        unsigned long before[DEPTH_RB_CAUSES], size = s_cnt_depth_rb_size[k_step[i].cause][k_step[i].size];
+        memcpy(before, s_cnt_depth_rb, sizeof before);
+        ok = hook_sprite(&p0, &p1, 0) && submit_pending();
+        sr_rt_phase = k_step[i].ge ? SR_RT_PHASE_GE : SR_RT_PHASE_AOT;
+        if (k_step[i].store) {
+            sr_guest_vram_write_prepare_bytes(at, k_step[i].bytes);
+            sr_guest_vram_write_commit_bytes(at, k_step[i].bytes);
+        } else sr_guest_vram_read_prepare_bytes(at, k_step[i].bytes);
+        sr_rt_phase = phase;
+        for (int c = 0; c < DEPTH_RB_CAUSES; c++)
+            ok = ok && s_cnt_depth_rb[c] == before[c] + (c == k_step[i].cause ? 1ul : 0ul);
+        ok = ok && s_cnt_depth_rb_size[k_step[i].cause][k_step[i].size] == size + 1ul;
+        if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: step %zu was not counted as one readback of its "
+                         "cause and size\n", name, i);
+    }
+    char line[512];
+    ok = depth_readbacks_line(line, sizeof line) && strstr(line, " cpu-load=") && strstr(line, "[to4=") && ok;
+    if (ok) printf("gpu coherence selftest: PASS %-22s scale=%d\n", name, s_scale);
+    coherence_reset_depths();
+    return ok;
+}
+
+/* live-scale-owed (coherence_run_live_scale_owed) changes the render scale between the steps of the
+ * scripts below: 0 off, else one more than the changes made since. */
+static unsigned s_owed_rescales = 0;
+static int owed_rescale(int gpu) {
+    static const int k_scale[4] = { 4, 1, 3, 2 };
+    char err[160];
+    return !gpu || !s_owed_rescales || gegpu_set_render_scale(k_scale[s_owed_rescales++ % 4u], err, sizeof err);
+}
+
+/* ---- depth buffers the CPU touches while the GPU draws into them (#3322) ------------------
+ *
+ * An access reads back only the rows it can touch, and a store uploads only those, so every other row
+ * stays newer in the image, or newer in guest VRAM, until something needs it. Each case below runs one
+ * list of steps on the GPU and then on ge.c: a sprite drawn with a depth function (or a block
+ * transfer), then one CPU load or store. Every value loaded and, at the end, every byte of the depth buffer and of the colour target
+ * must be the software renderer's. */
+#define SDA_LIST  0x00100000u
+#define SDA_VTX   0x00102000u
+#define SDA_Z     0x04000000u                  /* 512 x 272, 0x44000 bytes with the XOR's reach inside */
+#define SDA_ZSPAN 0x44000u
+#define SDA_C     0x04100000u                  /* 8888, 512 x 272 */
+#define SDA_CSPAN 0x88000u
+enum { SDA_OFF = -1, SDA_NEVER = 0, SDA_ALWAYS = 1, SDA_EQUAL = 2, SDA_GREATER = 6 };
+enum { SDA_NONE, SDA_LOAD, SDA_STORE, SDA_SCAN, SDA_FLUSH };   /* FLUSH: what a capture does first */
+enum { SDA_SPRITE, SDA_SOFT, SDA_BLIT };       /* SOFT: the GPU hands the sprite to ge.c */
+
+typedef struct {
+    uint32_t fbp, fmt, zbp;                    /* fbp 0: no draw */
+    int test, write, x0, y0, x1, y1;
+    uint16_t z;
+    uint32_t color, tex;                       /* tex: a 5650 texture of stride 512 at this address */
+    int how;                                   /* SDA_BLIT: copy the box from the picture at `tex` to `fbp` */
+    int access;
+    uint32_t at, bytes;                        /* SDA_SCAN: a word of each 1024 bytes of [at, at + bytes) */
+    uint32_t value;
+    uint32_t zbw;                              /* 0: 512 */
+    int queued;                                /* what is queued stays so: the step's access comes first */
+} SdaStep;
+
+/* The guest address of depth pixel (x, y) of a buffer of stride 512 at `zbp`. */
+static uint32_t sda_px(uint32_t zbp, uint32_t x, uint32_t y) { return (zbp + (y * 512u + x) * 2u) ^ 0x2040u; }
+
+static void sda_draw(const SdaStep *s) {
+    typedef struct { float u, v; uint32_t c; float x, y, z; } Vtx;
+    const Vtx v[2] = { { (float)s->x0, (float)s->y0, s->color, (float)s->x0, (float)s->y0, (float)s->z },
+                       { (float)s->x1, (float)s->y1, s->color, (float)s->x1, (float)s->y1, (float)s->z } };
+    memcpy(SR_HOST(SDA_VTX), v, sizeof v);
+    uint32_t *dl = (uint32_t *)SR_HOST(SDA_LIST);
+    int p = 0;
+    #define DL_EMIT(cmd, val) dl[p++] = ((uint32_t)(cmd) << 24) | ((val) & 0x00FFFFFFu)
+    DL_EMIT(0x10, 0);
+    if (s->how == SDA_BLIT) {
+        const uint32_t pos = (uint32_t)s->y0 << 10 | (uint32_t)s->x0;
+        DL_EMIT(0xB2, s->tex);
+        DL_EMIT(0xB3, 512u | ((s->tex & 0xFF000000u) >> 8));
+        DL_EMIT(0xB4, s->fbp);
+        DL_EMIT(0xB5, 512u | ((s->fbp & 0xFF000000u) >> 8));
+        DL_EMIT(0xEB, pos);
+        DL_EMIT(0xEC, pos);
+        DL_EMIT(0xEE, (uint32_t)(s->y1 - s->y0 - 1) << 10 | (uint32_t)(s->x1 - s->x0 - 1));
+        DL_EMIT(0xEA, 0);
+        DL_EMIT(0x0F, 0);
+        DL_EMIT(0x0C, 0);
+        ge_run_list(SDA_LIST, 0);
+        return;
+    }
+    DL_EMIT(0x4C, 0);
+    DL_EMIT(0x4D, 0);
+    DL_EMIT(0x9C, s->fbp);
+    DL_EMIT(0x9D, 512u | ((s->fbp & 0xFF000000u) >> 8));
+    DL_EMIT(0x9E, s->zbp);
+    DL_EMIT(0x9F, (s->zbw ? s->zbw : 512u) | ((s->zbp & 0xFF000000u) >> 8));
+    DL_EMIT(0xD2, s->fmt);
+    for (uint32_t cmd = 0x1Du; cmd <= 0x28u; cmd++) DL_EMIT(cmd, 0);
+    DL_EMIT(0xE8, 0);
+    DL_EMIT(0xE9, 0);
+    DL_EMIT(0xD6, 0);
+    DL_EMIT(0xD7, 0xFFFFu);
+    DL_EMIT(0x23, s->test != SDA_OFF);
+    DL_EMIT(0xDE, s->test == SDA_OFF ? SDA_ALWAYS : s->test);
+    DL_EMIT(0xE7, s->write ? 0 : 1);
+    DL_EMIT(0x15, 0);
+    DL_EMIT(0x16, ((FB_H - 1) << 10) | (FB_W - 1));
+    DL_EMIT(0xD4, 0);
+    DL_EMIT(0xD5, ((FB_H - 1) << 10) | (FB_W - 1));
+    if (s->tex) {
+        DL_EMIT(0xA0, s->tex);
+        DL_EMIT(0xA8, 512u | ((s->tex & 0xFF000000u) >> 8));
+        DL_EMIT(0xB8, (8u << 8) | 9u);
+        DL_EMIT(0xC2, 0);
+        DL_EMIT(0xC3, 0);
+        DL_EMIT(0xC6, 0);
+        DL_EMIT(0xC7, (1u << 8) | 1u);
+        DL_EMIT(0xC9, 3);
+        DL_EMIT(0xCB, 0);
+        DL_EMIT(0x1E, 1);
+    }
+    DL_EMIT(0xD3, 0);
+    DL_EMIT(0x12, 3u | (7u << 2) | (3u << 7) | (1u << 23));
+    DL_EMIT(0x01, SDA_VTX);
+    DL_EMIT(0x04, (6u << 16) | 2u);
+    DL_EMIT(0x0F, 0);
+    DL_EMIT(0x0C, 0);
+    #undef DL_EMIT
+    ge_run_list(SDA_LIST, 0);
+}
+
+static int sda_soft_sprite(const GeVtx *p0, const GeVtx *p1, int persp) {
+    (void)p0; (void)p1; (void)persp;
+    return software_fallback_handover(-1, -1) > 0 ? 0 : 1;
+}
+
+/* Run the steps on one renderer from the same VRAM; the loads are folded into *loads, and the two
+ * buffers' final bytes, read as the CPU reads them, go to `out`. */
+static int sda_run(const SdaStep *steps, int n, int gpu, uint64_t *loads, uint8_t *out) {
+    coherence_reset_depths();
+    ge_zbuf_invalidate_guest_span(SDA_Z, 0x00200000u);
+    g_sr_vram_read_pending = 0;
+    memset(SR_HOST(SDA_Z), 0, SDA_ZSPAN);
+    memset(SR_HOST(SDA_C), 0, SDA_CSPAN);
+    GeGpuHooks soft = k_hooks;
+    soft.sprite = sda_soft_sprite;
+    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+    sr_gpu_vram_dirty(SDA_Z, 0x00200000u);
+    *loads = 1469598103934665603ull;
+    for (int i = 0; i < n; i++) {
+        const SdaStep *s = &steps[i];
+        const unsigned long blits = s_cnt_xferblit;
+        if (gpu && s->how == SDA_SOFT) ge_set_gpu_hooks(&soft);
+        if (s->fbp) sda_draw(s);
+        ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+        if (gpu && s_nbatch && !s->queued && !submit_pending()) return 0;
+        if (gpu && s->how == SDA_BLIT && s_cnt_xferblit != blits + 1ul) return 0;
+        if (!owed_rescale(gpu && !s->queued)) return 0;   /* before the access, and again after it; a change submits */
+        if (gpu && s->access == SDA_FLUSH && !gegpu_capture_materialize()) return 0;
+        if (s->access == SDA_STORE) {
+            if (s->bytes == 2u) sr_w16_pc_slow(s->at, (uint16_t)s->value, 0u);
+            else sr_w32_pc_slow(s->at, s->value, 0u);
+        }
+        for (uint32_t o = 0; (s->access == SDA_LOAD && !o) || (s->access == SDA_SCAN && o < s->bytes); o += 1024u)
+            *loads = (*loads ^ sr_r32_slow(s->at + o)) * 1099511628211ull;
+        if (!owed_rescale(gpu && !s->queued)) return 0;
+    }
+    const int ok = sr_guest_copy_in(out, SDA_Z, SDA_ZSPAN) && sr_guest_copy_in(out + SDA_ZSPAN, SDA_C, SDA_CSPAN);
+    ge_set_gpu_hooks(&k_hooks);
+    return ok;
+}
+
+/* The steps on both renderers: 1 when the loads and the final bytes are the same. */
+static int sda_compare(const char *name, const SdaStep *steps, int n) {
+    const size_t span = SDA_ZSPAN + SDA_CSPAN;
+    uint8_t *gpu = (uint8_t *)malloc(span), *sw = (uint8_t *)malloc(span);
+    uint64_t gl = 0, sl = 0;
+    int ok = gpu && sw && sda_run(steps, n, 1, &gl, gpu) && sda_run(steps, n, 0, &sl, sw);
+    if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: a run failed\n", name);
+    if (ok && gl != sl) {
+        fprintf(stderr, "gpu coherence selftest [%s]: the CPU loaded other values than with ge.c\n", name);
+        ok = 0;
+    }
+    for (size_t i = 0; ok && i < span; i++) {
+        if (gpu[i] == sw[i]) continue;
+        fprintf(stderr, "gpu coherence selftest [%s]: guest byte 0x%08x is %02x, ge.c leaves %02x\n", name,
+                (unsigned)(i < SDA_ZSPAN ? SDA_Z + i : SDA_C + (i - SDA_ZSPAN)), gpu[i], sw[i]);
+        ok = 0;
+    }
+    free(gpu);
+    free(sw);
+    coherence_reset_depths();
+    return ok;
+}
+
+/* One small access after each draw, about 290 a frame in Little Britain. The draws write, test and
+ * leave depth in turn, over rows that move about; the accesses are loads, half-word stores and word
+ * stores all over the buffer. Beside the bytes, the bytes copied are bounded: an access costs the rows
+ * of the two 16 KiB blocks around it at most, and only where the GPU's depth is newer; before, each
+ * one copied all 272 rows. Then the cases with a known cost: a scan of the buffer after one draw takes
+ * two readbacks, and draws that cannot change depth (writes off, NEVER, EQUAL) cause none. */
+static int coherence_run_depth_small_access(void) {
+    const char *name = "depth-small-access";
+    enum { N = 96 };
+    SdaStep s[N];
+    uint32_t r = 0x2545F491u;
+    int moving = 0;
+    memset(s, 0, sizeof s);
+    for (int i = 0; i < N; i++) {
+        r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+        const int y = (int)(r % 240u), kind = i % 8;
+        const uint16_t z = (uint16_t)(0x1000u + (uint32_t)i * 211u);
+        s[i] = (SdaStep){ .fbp = SDA_C, .fmt = 3u, .zbp = SDA_Z, .test = SDA_ALWAYS, .write = 1, .x0 = (int)(r >> 8) % 200,
+                          .y0 = y, .x1 = 480, .y1 = y + 8 + (int)(r >> 28), .z = z, .color = 0xFF000000u | (r >> 8) };
+        if (i == 0) { s[i].y0 = 0; s[i].y1 = 272; s[i].x0 = 0; }
+        if (kind == 4) { s[i].test = SDA_GREATER; s[i].y0 = 0; s[i].y1 = 272; }
+        if (kind == 5) { s[i].test = SDA_EQUAL; s[i].y0 = 0; s[i].y1 = 272; s[i].z = s[i - 1].z; }
+        if (kind == 6) { s[i].test = SDA_GREATER; s[i].write = 0; s[i].y0 = 0; s[i].y1 = 272; }
+        if (kind == 7) s[i].test = SDA_NEVER;
+        moving += kind < 5;
+        r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+        s[i].access = i % 3 ? SDA_STORE : SDA_LOAD;
+        s[i].bytes = i % 3 == 1 ? 2u : 4u;
+        s[i].at = sda_px(SDA_Z, (r >> 4) % 254u * 2u, (r >> 16) % 272u);
+        s[i].value = r * 2654435761u;
+    }
+    if (!sda_compare(name, s, N)) return 0;
+
+    /* The cost, on the draws that move depth alone: one access each. */
+    int n = 0;
+    for (int i = 0; i < N; i++) if (i % 8 < 5) s[n++] = s[i];
+    uint8_t *out = (uint8_t *)malloc(SDA_ZSPAN + SDA_CSPAN);
+    uint64_t loads;
+    const unsigned long long before = s_cnt_depth_rb_bytes;
+    const unsigned long rest = s_cnt_depth_rb[DEPTH_RB_REST];
+    int ok = out && sda_run(s, n, 1, &loads, out);
+    const unsigned long long copied = s_cnt_depth_rb_bytes - before, row = (unsigned long long)readback_rows_bytes(DEPTH_BPP, 1u);
+    /* two 16 KiB blocks hold 32 rows and parts of a 33rd; the comparison reads the whole buffer once */
+    const unsigned long long bound = ((unsigned long long)n * 33u + 2u * FB_H) * row;
+    if (ok && (copied > bound || s_cnt_depth_rb[DEPTH_RB_REST] != rest)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: %d draws with an access each copied %llu bytes of depth (at most "
+                "%llu; whole buffers: %llu)\n", name, n, copied, bound, (unsigned long long)n * FB_H * row);
+        ok = 0;
+    }
+    /* A scan after one draw, then draws that leave depth as it is, each with a load of a drawn row. */
+    const SdaStep full = { .fbp = SDA_C, .fmt = 3u, .zbp = SDA_Z, .test = SDA_ALWAYS, .write = 1, .x1 = 480, .y1 = 272,
+                           .z = 0x4321u, .color = 0xFF102030u, .access = SDA_SCAN, .at = SDA_Z, .bytes = SDA_ZSPAN };
+    s[0] = full;
+    for (int i = 1; i < 4; i++) {
+        s[i] = full;
+        s[i].access = SDA_LOAD;
+        s[i].test = i == 1 ? SDA_ALWAYS : i == 2 ? SDA_NEVER : SDA_EQUAL;
+        s[i].write = i != 1;
+        s[i].color = 0xFF000000u | (uint32_t)i << 6;
+    }
+    unsigned long commits = s_cnt_depth_commit;
+    ok = ok && sda_run(s, 1, 1, &loads, out);
+    const unsigned long scan = s_cnt_depth_commit - commits;
+    commits = s_cnt_depth_commit;
+    ok = ok && sda_run(s, 4, 1, &loads, out);
+    const unsigned long still = s_cnt_depth_commit - commits;
+    free(out);
+    if (ok && (scan > 2ul || still != scan)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: a scan of the buffer after one draw took %lu readbacks (at most 2), and "
+                "three draws that leave depth as it is added %lu (want 0)\n", name, scan, still - scan);
+        ok = 0;
+    }
+    ok = ok && sda_compare(name, s, 4);
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s draws=%d accesses=%d bytes=%llu of %llu scan=%lu scale=%d moving=%d\n", name,
+               N, N, copied, (unsigned long long)n * FB_H * row, scan, s_scale, moving);
+    coherence_reset_depths();
+    return ok;
+}
+
+/* A colour target or another depth buffer shares the lower rows of a depth buffer, and an access takes
+ * only some rows of it, or finds that its own are not owed. The rows not taken are older than what is
+ * drawn over them next, and older than what the other surface already held when the access came. */
+static int coherence_run_depth_partial_order(void) {
+    const uint32_t low = sda_px(SDA_Z, 40u, 4u), inner = SDA_Z + 0x20000u, pixel = inner + (20u * 512u + 30u) * 2u;
+    const SdaStep depth = { .fbp = SDA_C, .fmt = 3u, .zbp = SDA_Z, .test = SDA_ALWAYS, .write = 1, .x1 = 480, .y1 = 272,
+                            .z = 0x4321u, .color = 0xFF102030u };
+    const SdaStep over = { .fbp = inner, .fmt = 0u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x0 = 20, .y0 = 10, .x1 = 90,
+                           .y1 = 40, .color = 0xFF00FF00u };
+    const SdaStep load = { .access = SDA_LOAD, .at = low }, load_pixel = { .access = SDA_LOAD, .at = pixel };
+    const SdaStep store = { .access = SDA_STORE, .at = low, .bytes = 2u, .value = 0x6666u };
+    SdaStep held = over;                       /* the target is made and its bytes are in guest VRAM */
+    held.color = 0xFF0000FFu;
+    held.access = SDA_SCAN;
+    held.at = inner;
+    held.bytes = 0x10000u;
+    SdaStep some = depth;                      /* depth in rows 140 to 180 alone, 12 to 52 of the target */
+    some.y0 = 140;
+    some.y1 = 180;
+    int ok = 1;
+    {   /* the target holds newer pixels when the access comes */
+        SdaStep s[5] = { held, depth, over, load, load_pixel };
+        ok = sda_compare("depth-order-target-newer", s, 5) && ok;
+        s[3] = store;
+        ok = sda_compare("depth-order-target-newer-store", s, 5) && ok;
+    }
+    {   /* the access finds none of its rows owed, then the target is drawn: a load, a store, and the
+         * depth still queued when the access comes */
+        SdaStep s[4] = { held, some, load, over };
+        ok = sda_compare("depth-order-not-owed", s, 4) && ok;
+        s[2] = store;
+        ok = sda_compare("depth-order-not-owed-store", s, 4) && ok;
+        s[2] = load;
+        s[1].queued = s[2].queued = 1;
+        ok = sda_compare("depth-order-not-owed-queued", s, 4) && ok;
+    }
+    {   /* the depth was drawn on both sides of the target, away from its pixels the second time */
+        SdaStep again = depth;
+        again.x0 = 200;
+        again.y0 = 140;
+        again.y1 = 180;
+        const SdaStep s[5] = { held, depth, over, again, store };
+        ok = sda_compare("depth-order-both-sides", s, 5) && ok;
+    }
+    {   /* rows written back before, then depth drawn beside the target's pixels in the same rows: a picture of
+         * the target shows its own pixels, not the depth of the whole rows from before */
+        SdaStep all = depth, target = over, beside = depth;
+        all.zbp = beside.zbp = SDA_Z + 0x8000u;
+        all.z = 0x1111u;
+        target.x0 = target.y0 = 0;
+        target.x1 = 220;
+        target.y1 = 110;
+        beside.x0 = 300;
+        beside.y0 = 200;
+        beside.x1 = 340;
+        beside.y1 = 210;
+        beside.z = 0x2222u;
+        const SdaStep s[4] = { all, target, beside, { .fbp = SDA_C, .fmt = 3u, .zbp = 0x04190000u, .test = SDA_ALWAYS,
+                                                      .x1 = 256, .y1 = 128, .color = 0xFFFFFFFFu, .tex = inner } };
+        ok = sda_compare("depth-order-owed-columns", s, 4) && ok;
+    }
+    {   /* the depth is drawn over the target's pixels: only where the CPU sees it, eight rows from its place;
+         * and first, before more boxes elsewhere than the buffer remembers. A load beside the pixels then takes
+         * the depth of those rows to guest VRAM. The buffer is there before the target is drawn */
+        const SdaStep beside = { .access = SDA_LOAD, .at = sda_px(SDA_Z, 300u, 140u) };
+        SdaStep corner = depth, late = depth, over_low = over;
+        corner.x0 = 400;
+        corner.y1 = 8;
+        over_low.y0 = 1;
+        over_low.y1 = 7;
+        late.y0 = 136;
+        late.y1 = 144;
+        SdaStep s[9] = { corner, over_low, late, beside };
+        ok = sda_compare("depth-order-over-swapped", s, 4) && ok;
+        s[1] = over;
+        s[2].y0 = 128;
+        s[2].y1 = 176;
+        for (int i = 3; i < 8; i++) {
+            s[i] = depth;
+            s[i].x0 = 300;
+            s[i].x1 = 340;
+            s[i].y0 = 24 * (i - 3);
+            s[i].y1 = s[i].y0 + 8;
+        }
+        s[8] = beside;
+        ok = sda_compare("depth-order-over-forgotten", s, 9) && ok;
+        /* and the target is drawn over the depth again: those pixels are the newest, also while they are queued */
+        s[3] = over;
+        s[3].color = 0xFFFF00FFu;
+        s[3].queued = 1;
+        s[3].access = SDA_LOAD;
+        s[3].at = beside.at;
+        ok = sda_compare("depth-order-over-queued", s, 4) && ok;
+    }
+    {   /* a target made after the access takes the depth for the pixels it does not draw: a picture of it
+         * shows them */
+        const SdaStep s[4] = { depth, load, over, { .fbp = SDA_C, .fmt = 3u, .zbp = 0x04190000u, .test = SDA_ALWAYS,
+                                                    .x1 = 256, .y1 = 128, .color = 0xFFFFFFFFu, .tex = inner } };
+        ok = sda_compare("depth-order-target-made", s, 4) && ok;
+    }
+    {   /* ge.c writes its own depth of another buffer over the rows; a store into the first buffer then
+         * makes the next draw take all of them from guest VRAM */
+        SdaStep soft = depth, first = depth, tested = depth;
+        first.access = SDA_LOAD;
+        first.at = inner;
+        soft.zbp = inner;
+        soft.z = 0x2222u;
+        soft.y0 = 20;
+        soft.y1 = 60;
+        soft.how = SDA_SOFT;
+        soft.access = SDA_SCAN;
+        soft.at = inner;
+        soft.bytes = 0x20000u;
+        tested.test = SDA_GREATER;
+        tested.z = 0x3000u;
+        const SdaStep s[4] = { first, soft, store, tested };
+        ok = sda_compare("depth-order-soft-depth", s, 4) && ok;
+    }
+    {   /* no access comes: ge.c draws its depth of one buffer over rows that another still owes, and the
+         * readback at the end takes all of them */
+        SdaStep first = depth, soft = depth;
+        first.zbp = SDA_Z + 0x20000u;
+        first.x0 = 244;
+        first.y0 = 117;
+        first.x1 = 378;
+        first.y1 = 174;
+        first.z = 0x2EEFu;
+        soft.fbp = 0x04060000u;
+        soft.fmt = 0u;
+        soft.z = 0x393Cu;
+        soft.how = SDA_SOFT;
+        const SdaStep s[2] = { first, soft };
+        ok = sda_compare("depth-order-soft-over-owed", s, 2) && ok;
+    }
+    {   /* the same with the other depth the newer: ge.c takes a surface whose image is older than what the
+         * other buffer owes over its rows, and draws no depth into it */
+        SdaStep older = depth, newer = depth, soft = depth;
+        older.fbp = soft.fbp = 0x04068000u;
+        older.fmt = soft.fmt = 0u;
+        older.y0 = 183;
+        older.y1 = 191;
+        newer.zbp = inner;
+        newer.y0 = 82;
+        newer.y1 = 210;
+        newer.z = 0x5F94u;
+        soft.write = 0;
+        soft.y0 = 24;
+        soft.y1 = 32;
+        soft.how = SDA_SOFT;
+        const SdaStep s[3] = { older, newer, soft };
+        ok = sda_compare("depth-order-soft-older", s, 3) && ok;
+    }
+    {   /* and ge.c draws depth into it, away from the other's rows, which must keep the newer depth */
+        SdaStep older = depth, newer = depth, soft = depth;
+        older.x1 = 100;
+        older.z = 0x1111u;
+        newer.zbp = inner;
+        newer.y1 = 60;
+        newer.z = 0x2222u;
+        soft.x0 = 4;
+        soft.y0 = 4;
+        soft.x1 = 20;
+        soft.y1 = 20;
+        soft.z = 0x3333u;
+        soft.how = SDA_SOFT;
+        const SdaStep s[3] = { older, newer, soft };
+        ok = sda_compare("depth-order-soft-over-older", s, 3) && ok;
+    }
+    {   /* a depth buffer is loaded for the first time over pixels a target still owes: making the new target
+         * writes them back, and the depth is loaded after that. Its columns past 480 are not drawn. */
+        const SdaStep owing = { .fbp = SDA_Z + 0x30000u, .fmt = 3u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x1 = 480,
+                                .y1 = 272, .color = 0xFF1700F0u };
+        SdaStep loaded = depth;
+        loaded.fbp = 0x04068000u;
+        loaded.fmt = 0u;
+        loaded.zbp = inner;
+        loaded.test = SDA_GREATER;
+        loaded.z = 0x1A7Cu;
+        const SdaStep s[2] = { owing, loaded };
+        ok = sda_compare("depth-order-loaded-over-colour", s, 2) && ok;
+    }
+    {   /* a target takes bytes that another target wrote back (`made`, then `beside`), and depth that a load
+         * left owed lies over them: the target is drawn again, or a sprite samples it */
+        const SdaStep made = { .fbp = SDA_Z + 0x10000u, .zbp = 0x04190000u, .test = SDA_GREATER, .write = 1, .x0 = 46,
+                               .y0 = 99, .x1 = 135, .y1 = 138, .z = 0x0100u, .color = 0xFF0000FFu };
+        const SdaStep beside = { .fbp = inner, .zbp = 0x04190000u, .test = SDA_ALWAYS, .write = 1, .x1 = 480, .y1 = 272,
+                                 .color = 0xFF00FF00u };
+        const SdaStep owed = { .fbp = 0x04060000u, .zbp = SDA_Z, .test = SDA_ALWAYS, .write = 1, .x0 = 159, .y0 = 166,
+                               .x1 = 238, .y1 = 213, .z = 0x8E39u, .color = 0xFFFF0000u, .access = SDA_LOAD,
+                               .at = 0x0402B858u };
+        SdaStep again = made;
+        again.test = SDA_NEVER;
+        again.x0 = 218;
+        again.y0 = 53;
+        again.x1 = 343;
+        again.y1 = 119;
+        SdaStep s[4] = { made, beside, owed, again };
+        ok = sda_compare("depth-order-target-again", s, 4) && ok;
+        s[3] = (SdaStep){ .fbp = SDA_C, .fmt = 3u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x1 = 256, .y1 = 128,
+                          .color = 0xFFFFFFFFu, .tex = made.fbp };
+        ok = sda_compare("depth-order-target-sampled", s, 4) && ok;
+    }
+    {   /* the same with depth still queued when the target is drawn again: submitted first, it would make the
+         * rows the load left look like depth that no access has seen */
+        const SdaStep made = { .fbp = SDA_Z + 0x10000u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .write = 1, .x0 = 46,
+                               .y0 = 99, .x1 = 135, .y1 = 138, .color = 0xFF0000FFu };
+        SdaStep loaded = depth, waits = depth, again = made;
+        loaded.access = SDA_LOAD;
+        loaded.at = low;
+        waits.x0 = 200;
+        waits.y0 = 4;
+        waits.x1 = 300;
+        waits.y1 = 12;
+        waits.z = 0x7777u;
+        waits.queued = 1;
+        again.x0 = 218;
+        again.y0 = 53;
+        again.x1 = 343;
+        again.y1 = 119;
+        again.color = 0xFFFFFFFFu;
+        const SdaStep s[4] = { made, loaded, waits, again };
+        ok = sda_compare("depth-order-target-queued", s, 4) && ok;
+    }
+    {   /* ge.c still holds a surface it drew when it takes another that shares its rows, after a GPU
+         * draw into the first or right away: the first is written to guest VRAM before the second is loaded */
+        SdaStep first = depth, soft = depth, gpu = depth, last = depth;
+        soft.fbp = gpu.fbp = last.fbp = 0x04068000u;
+        soft.fmt = gpu.fmt = last.fmt = 0u;
+        soft.how = last.how = SDA_SOFT;
+        soft.zbp = gpu.zbp = SDA_Z + 0x10000u;
+        first.y0 = 150;
+        first.y1 = 158;
+        first.access = SDA_LOAD;
+        first.at = 0x0400BD58u;
+        soft.x0 = 221;
+        soft.y0 = 30;
+        soft.x1 = 241;
+        soft.y1 = 220;
+        soft.z = 0x1111u;
+        gpu.test = SDA_EQUAL;
+        gpu.x0 = 172;
+        gpu.y0 = 128;
+        gpu.x1 = 192;
+        gpu.y1 = 188;
+        last.test = SDA_EQUAL;
+        last.z = 0x3333u;
+        const SdaStep s[4] = { first, soft, gpu, last };
+        SdaStep two[3] = { first, soft, last };
+        ok = sda_compare("depth-order-soft-moved", s, 4) && ok;
+        ok = sda_compare("depth-order-soft-then-soft", two, 3) && ok;
+        two[2].test = SDA_OFF;                 /* ge.c is not asked for the second one before the GPU is */
+        ok = sda_compare("depth-order-soft-then-untested", two, 3) && ok;
+    }
+    {   /* two buffers owe the same bytes when ge.c takes the surface: the one drawn last lands last,
+         * whichever slot it has and whichever was drawn first */
+        SdaStep a = depth, b = depth, c = depth, soft = depth;
+        a.zbp = c.zbp = inner;
+        a.y1 = 20;
+        a.z = 0x1111u;
+        b.z = 0x2222u;
+        c.y1 = 60;
+        c.z = 0x3333u;
+        soft.x0 = soft.y0 = 4;
+        soft.x1 = soft.y1 = 20;
+        soft.z = 0x4444u;
+        soft.how = SDA_SOFT;
+        const SdaStep s[4] = { a, b, c, soft };
+        ok = sda_compare("depth-order-soft-by-age", s, 4) && ok;
+    }
+    {   /* a depth buffer 256 wide: its rows are narrower than the image, whose columns past the stride hold
+         * the bytes of the next row. A store must bring those along, first with every row owed and then
+         * with none, and a draw over the whole width tests them (it writes none: ge.c would put the columns
+         * past the stride into the next row). */
+        SdaStep wide = depth, tested = depth, put = store, first = load;
+        wide.zbw = tested.zbw = 256u;
+        wide.x1 = 256;
+        tested.test = SDA_GREATER;
+        tested.z = 0x5000u;
+        tested.write = 0;
+        tested.color = 0xFF778899u;
+        put.at = (SDA_Z + (96u * 256u + 20u) * 2u) ^ 0x2040u;   /* row 95 is in another 16 KiB block */
+        put.value = 0x7777u;
+        first.at = put.at;
+        const SdaStep s[4] = { wide, put, tested, load }, t[5] = { wide, first, put, tested, load };
+        ok = sda_compare("depth-order-narrow", s, 4) && ok;
+        ok = sda_compare("depth-order-narrow-read", t, 5) && ok;
+    }
+    {   /* a texture through the reordering view decodes in pieces of up to 64 bytes, but its depth is read
+         * back for the whole range, never for a piece */
+        const SdaStep s[2] = { depth, { .fbp = SDA_C, .fmt = 3u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x1 = 256,
+                                        .y1 = 128, .color = 0xFFFFFFFFu, .tex = SDA_Z | 0x00200000u } };
+        uint8_t *out = (uint8_t *)malloc(SDA_ZSPAN + SDA_CSPAN);
+        uint64_t loads;
+        unsigned long pieces = 0;
+        for (int c = 0; c < DEPTH_RB_ACCESSES; c++) pieces -= s_cnt_depth_rb_size[c][0] + s_cnt_depth_rb_size[c][1];
+        const int ran = out && sda_run(s, 2, 1, &loads, out);
+        for (int c = 0; c < DEPTH_RB_ACCESSES; c++) pieces += s_cnt_depth_rb_size[c][0] + s_cnt_depth_rb_size[c][1];
+        free(out);
+        if (!ran || pieces) {
+            fprintf(stderr, "gpu coherence selftest [depth-order-view]: a texture of the depth took %lu readbacks for its "
+                    "pieces (want 0), ran=%d\n", pieces, ran);
+            ok = 0;
+        }
+    }
+    coherence_reset_depths();
+    if (ok) printf("gpu coherence selftest: PASS %-22s scale=%d\n", "depth-partial-order", s_scale);
+    return ok;
+}
+
+/* What else looks at the guest bytes of a depth buffer of which an access took only some rows. Every
+ * case draws depth over all rows and loads one word near its top; the rows further down are still newer
+ * in the image when the next step uses their bytes in another way. */
+static int coherence_run_depth_partial_users(void) {
+    const uint32_t low = sda_px(SDA_Z, 40u, 4u);
+    const SdaStep depth = { .fbp = SDA_C, .fmt = 3u, .zbp = SDA_Z, .test = SDA_ALWAYS, .write = 1, .x1 = 480, .y1 = 272,
+                            .z = 0x4321u, .color = 0xFF102030u, .access = SDA_LOAD, .at = low };
+    /* The XOR keeps every 16 KiB block in itself, so this is where row 128 of the buffer starts. */
+    const uint32_t inner = SDA_Z + 0x20000u;
+    const SdaStep tested = { .fbp = SDA_C, .fmt = 3u, .zbp = SDA_Z, .test = SDA_GREATER, .write = 1, .x1 = 480, .y1 = 272,
+                             .z = 0x5000u, .color = 0xFF778899u };
+    int ok = 1;
+    {   /* a texture made of the depth values */
+        SdaStep s[2] = { depth, { .fbp = SDA_C, .fmt = 3u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x1 = 256, .y1 = 128,
+                                  .color = 0xFFFFFFFFu, .tex = inner } };
+        ok = sda_compare("depth-partial-texture", s, 2) && ok;
+    }
+    {   /* a colour target over the lower rows, one that draws only a part of them; a load shows both */
+        SdaStep s[2] = { depth, { .fbp = inner, .fmt = 0u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x0 = 20, .y0 = 10,
+                                  .x1 = 90, .y1 = 40, .color = 0xFF00FF00u, .access = SDA_LOAD,
+                                  .at = inner + (20u * 512u + 30u) * 2u } };
+        ok = sda_compare("depth-partial-target", s, 2) && ok;
+    }
+    {   /* the same with the target made before, so that nothing is loaded from guest VRAM for it */
+        SdaStep s[3] = { { .fbp = inner, .fmt = 0u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x0 = 20, .y0 = 10, .x1 = 90,
+                           .y1 = 40, .color = 0xFF0000FFu, .access = SDA_SCAN, .at = inner, .bytes = 0x10000u }, depth };
+        s[2] = s[0];
+        s[2].color = 0xFF00FF00u;
+        s[2].access = SDA_LOAD;                /* one of its pixels first: its write-back, then the depth's */
+        s[2].at = inner + (20u * 512u + 30u) * 2u;
+        ok = sda_compare("depth-partial-redraw", s, 3) && ok;
+    }
+    {   /* the same with a block transfer between two pictures the renderer holds */
+        SdaStep s[4] = { { .fbp = inner, .fmt = 0u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x0 = 20, .y0 = 10, .x1 = 90,
+                           .y1 = 40, .color = 0xFF0000FFu, .access = SDA_SCAN, .at = inner, .bytes = 0x10000u } };
+        s[1] = s[0];
+        s[1].fbp = 0x04050000u;
+        s[1].color = 0xFF00FF00u;
+        s[1].access = SDA_NONE;
+        s[2] = depth;
+        s[3] = (SdaStep){ .fbp = inner, .tex = 0x04050000u, .how = SDA_BLIT, .x0 = 20, .y0 = 10, .x1 = 90, .y1 = 40,
+                          .access = SDA_LOAD, .at = inner + (20u * 512u + 30u) * 2u };
+        ok = sda_compare("depth-partial-transfer", s, 4) && ok;
+    }
+    {   /* another depth buffer that shares the lower rows, held already, that a store made stale: the GPU
+         * then draws with it, or hands the draw to ge.c, which loads it from guest VRAM */
+        SdaStep other = depth;
+        other.zbp = inner;
+        other.z = 0x2222u;
+        other.y1 = 100;
+        other.access = SDA_SCAN;
+        other.at = inner;
+        other.bytes = 0x20000u;
+        SdaStep again = tested;
+        again.zbp = inner;
+        again.z = 0x4000u;
+        again.y1 = 100;
+        SdaStep store = depth;
+        store.access = SDA_STORE;
+        store.at = sda_px(inner, 60u, 200u);   /* below the last row of the first buffer */
+        store.bytes = 2u;
+        store.value = 0x7777u;
+        SdaStep load = { .access = SDA_LOAD, .at = low };
+        SdaStep s[4] = { other, store, load, again };
+        ok = sda_compare("depth-partial-overlap", s, 4) && ok;
+        s[3].how = SDA_SOFT;
+        ok = sda_compare("depth-partial-overlap-soft", s, 4) && ok;
+        /* both images current: a draw with the second one is newer than what the first one still holds */
+        s[1] = depth;
+        s[2] = other;
+        s[2].z = 0x3333u;
+        s[2].access = SDA_LOAD;
+        ok = sda_compare("depth-partial-overlap-drawn", s, 3) && ok;
+    }
+    {   /* ge.c draws next: a row a store changed comes from guest VRAM, the others from the image. Its own
+         * depth is then taken over by a GPU draw of a few rows and written out by a flush. */
+        SdaStep store = { .access = SDA_STORE, .at = sda_px(SDA_Z, 60u, 200u), .bytes = 2u, .value = 0x7777u };
+        SdaStep soft = tested, few = depth;
+        soft.how = SDA_SOFT;
+        soft.y0 = 100;
+        few.y1 = 8;
+        few.z = 0x0123u;
+        few.access = SDA_FLUSH;
+        const SdaStep s[4] = { depth, store, soft, few };
+        ok = sda_compare("depth-partial-soft", s, 3) && ok;
+        ok = sda_compare("depth-partial-flush", s, 4) && ok;
+    }
+    {   /* a colour target drew over the depth buffer, a load took its pixels to guest VRAM, and a store
+         * elsewhere in the buffer makes the next draw take depth from there: all of it, as before */
+        const SdaStep s[4] = {
+            { .fbp = SDA_C, .fmt = 3u, .zbp = SDA_Z, .test = SDA_ALWAYS, .write = 1, .x1 = 480, .y1 = 272, .z = 0x4321u,
+              .color = 0xFF102030u, .access = SDA_SCAN, .at = SDA_Z, .bytes = SDA_ZSPAN },
+            { .fbp = inner, .fmt = 0u, .zbp = 0x04190000u, .test = SDA_ALWAYS, .x0 = 20, .y0 = 10, .x1 = 90, .y1 = 40,
+              .color = 0xFFFFFFFFu, .access = SDA_LOAD, .at = inner + (20u * 512u + 30u) * 2u },
+            { .access = SDA_STORE, .at = low, .bytes = 2u, .value = 0x6666u },
+            tested,
+        };
+        ok = sda_compare("depth-partial-moved", s, 4) && ok;
+    }
+    if (ok) printf("gpu coherence selftest: PASS %-22s scale=%d\n", "depth-partial-users", s_scale);
     return ok;
 }
 
@@ -11967,7 +13464,7 @@ static int coherence_run_ssaa_edge(void) {
 }
 
 /* ssaa-sprite: sprite-scaled's nearest one-texel-per-pixel sprites (on a texel edge, half and a quarter
- * of a texel off, flipped), drawn and presented through the production path. The PSP shows one texel
+ * of a texel off, flipped, between two pixels), drawn and presented through the production path. The PSP shows one texel
  * across each guest pixel, and above 1x every device pixel of it does too (sprite_nearest_axis), so
  * each guest pixel's samples are equal and their average is that texel: the shown image equals the
  * authentic device image at every pixel of the sprites, at 2x and 4x as without supersampling. At
@@ -17160,6 +18657,248 @@ static int coherence_run_psp_raster(void) {
     return ok;
 }
 
+/* ---- the corners of triangles and sprites (#5832) ----
+ * The cells and the mesh of ge-cpu-profile-validate-selftest's test_ge_corner_cells and test_ge_corner_mesh,
+ * drawn by ge.c alone, by this backend with ge.c's transform and lighting, and with psp_tnl.vert's. The 48 cells of the
+ * probe case ge-corner-grid, PSP-GE-FAMILY-003, with the count of pixels a PSP-3000 lit in each. A cell
+ * draws 16 rectangles in a 64x32 window. One edge of rectangle i lies (i - 8) / 64 of a pixel past a
+ * pixel's centre, the other three on whole pixels, so the count gives the first i whose pixel by that
+ * edge changes, and with it the whole picture. arg: bit 0 through mode, bit 1 sprites, bit 2 the top or
+ * bottom edge instead of the left or right one, bit 3 the far side of the viewport's centre (x 32, y 16),
+ * bit 4 a negative viewport scale, bits 5 and 6 the centre's x at 1000 or 3000 instead of 2048, bit 7 the
+ * right or bottom edge. */
+static const struct { uint8_t arg; uint16_t lit; } k_corner_cells[48] = {
+    {0u, 242u}, {8u, 248u}, {4u, 356u}, {12u, 368u}, {1u, 248u}, {9u, 248u}, {5u, 368u}, {13u, 368u},
+    {2u, 250u}, {10u, 256u}, {6u, 356u}, {14u, 368u}, {3u, 256u}, {11u, 256u}, {7u, 368u}, {15u, 368u},
+    {16u, 242u}, {24u, 248u}, {20u, 356u}, {28u, 368u}, {32u, 248u}, {40u, 248u}, {64u, 242u}, {72u, 248u},
+    {128u, 206u}, {136u, 200u}, {132u, 156u}, {140u, 144u}, {129u, 200u}, {137u, 200u}, {133u, 144u},
+    {141u, 144u}, {130u, 206u}, {138u, 200u}, {134u, 156u}, {142u, 144u}, {131u, 200u}, {139u, 200u},
+    {135u, 144u}, {143u, 144u}, {18u, 250u}, {26u, 256u}, {34u, 256u}, {42u, 256u}, {146u, 206u}, {154u, 200u},
+    {162u, 200u}, {170u, 200u},
+};
+#define CORNER_COLOR 0xff4080c0u
+
+/* The rectangle i of a cell, in pixels of the window. */
+static void corner_rect(uint32_t arg, uint32_t i, float r[4]) {
+    const int down = (arg & 4u) != 0u, high = (arg & 8u) != 0u, end = (arg & 128u) != 0u;
+    const float edge = (down ? high ? 20.5f : 4.5f : high ? 44.5f : 12.5f) + ((float)i - 8.0f) / 64.0f;
+    const float whole = end ? down ? high ? 18.0f : 2.0f : high ? 38.0f : 6.0f
+                            : down ? high ? 26.0f : 10.0f : high ? 52.0f : 20.0f;
+    const float from = down ? 4.0f * (float)i : 2.0f * (float)i, to = from + (down ? 4.0f : 2.0f);
+    r[0] = down ? from : end ? whole : edge;
+    r[1] = down ? end ? whole : edge : from;
+    r[2] = down ? to : end ? edge : whole;
+    r[3] = down ? end ? edge : whole : to;
+}
+
+/* Is pixel (x, y) of the window lit on a PSP? */
+static int corner_lit(uint32_t arg, uint32_t lit, uint32_t x, uint32_t y) {
+    const int down = (arg & 4u) != 0u, high = (arg & 8u) != 0u, end = (arg & 128u) != 0u;
+    const uint32_t i = down ? x / 4u : y / 2u, at = down ? y : x;
+    const uint32_t centre = down ? high ? 20u : 4u : high ? 44u : 12u;   /* the pixel by the edge */
+    const uint32_t deep = down ? end ? 2u : 5u : end ? 6u : 7u;          /* the pixels beside it */
+    const uint32_t wide = down ? 4u : 2u, n = lit / wide - 16u * deep;   /* rectangles that light it */
+    if (at == centre) return end ? i >= 16u - n : i < n;
+    return end ? at < centre && at + deep >= centre : at > centre && at <= centre + deep;
+}
+
+/* A mesh of 10 x 6 quads over x 20..460, y 16..256, its inner points moved by up to a third of a quad and
+ * each quad cut along either diagonal, wound either way. Vertex k of triangle t; form 0 through mode, 1
+ * transform mode with w 1, 2 with w 1 and 2 in the same triangles (the model z). */
+#define MESH_TRIS 120u
+#define MESH_FORMS 3
+static uint32_t mesh_hash(uint32_t seed, uint32_t i) {
+    uint32_t x = seed * 0x9e3779b9u + i * 0x85ebca6bu + 0x165667b1u;
+    x ^= x >> 15; x *= 0x2c1b3c6du; x ^= x >> 12; x *= 0x297a2d39u; x ^= x >> 15;
+    return x;
+}
+static void mesh_vertex(uint32_t seed, int form, uint32_t t, uint32_t k, float pos[3]) {
+    static const uint8_t cut[2][6] = { { 0, 1, 2, 2, 1, 3 }, { 0, 1, 3, 3, 2, 0 } };
+    const uint32_t quad = t / 2u, h = mesh_hash(seed, 1000u + quad);
+    if (((h >> (1u + t % 2u)) & 1u) != 0u) k = 2u - k;                  /* the other winding */
+    const uint32_t corner = cut[h & 1u][(t % 2u) * 3u + k];
+    const uint32_t gx = quad % 10u + (corner & 1u), gy = quad / 10u + (corner >> 1), g = gy * 11u + gx;
+    float x = 20.0f + 44.0f * (float)gx, y = 16.0f + 40.0f * (float)gy;
+    if (gx > 0u && gx < 10u) x += ((float)(mesh_hash(seed, 2u * g) & 0xffffu) / 32768.0f - 1.0f) * 14.6f;
+    if (gy > 0u && gy < 6u) y += ((float)(mesh_hash(seed, 2u * g + 1u) & 0xffffu) / 32768.0f - 1.0f) * 13.3f;
+    const float w = form == 2 && (mesh_hash(seed, 500u + g) & 1u) != 0u ? 2.0f : 1.0f;
+    pos[0] = form ? (x - 240.0f) / 240.0f * w : x;
+    pos[1] = form ? (136.0f - y) / 136.0f * w : y;
+    pos[2] = form ? w - 1.0f : 0.0f;
+}
+
+/* The list's state, over a cleared 512-wide 8888 target. Smooth shading, so that psp_tnl.vert may take it. */
+static void corner_begin(TnlpList *L) {
+    TNLP_W(L, 0x10, 0); TNLP_W(L, 0x13, 0);
+    TNLP_W(L, 0x9C, TNLP_FBA); TNLP_W(L, 0x9D, (0x04u << 16) | TNLP_STRIDE);
+    TNLP_W(L, 0x9E, TNLP_ZBA); TNLP_W(L, 0x9F, (0x04u << 16) | TNLP_STRIDE);
+    TNLP_W(L, 0xD2, 3);
+    TNLP_W(L, 0x15, 0); TNLP_W(L, 0x16, (271u << 10) | 479u);
+    TNLP_W(L, 0xD4, 0); TNLP_W(L, 0xD5, (271u << 10) | 479u);
+    TNLP_W(L, 0xD6, 0); TNLP_W(L, 0xD7, 0xFFFF);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) TNLP_W(L, cmd, 0);
+    TNLP_W(L, 0xD3, 0); TNLP_W(L, 0xE7, 1);
+    TNLP_W(L, 0xE8, 0); TNLP_W(L, 0xE9, 0);
+    TNLP_W(L, 0x50, 1);
+    TNLP_W(L, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
+}
+
+/* Transform mode: w is 1 plus the model z. */
+static void corner_viewport(TnlpList *L, float sx, float sy, float cx, float cy, float half_w, float half_h) {
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1 };
+    tnlp_matrix(L, 0x3A, ident43, 12);
+    tnlp_matrix(L, 0x3C, ident43, 12);
+    tnlp_matrix(L, 0x3E, proj, 16);
+    TNLP_W(L, 0x42, tnlp_f24(sx)); TNLP_W(L, 0x43, tnlp_f24(sy)); TNLP_W(L, 0x44, 0);
+    TNLP_W(L, 0x45, tnlp_f24(cx)); TNLP_W(L, 0x46, tnlp_f24(cy)); TNLP_W(L, 0x47, tnlp_f24(32768.0f));
+    TNLP_W(L, 0x4C, (uint32_t)((cx - half_w) * 16.0f)); TNLP_W(L, 0x4D, (uint32_t)((cy - half_h) * 16.0f));
+    TNLP_W(L, 0x12, (7u << 2) | (3u << 7));
+}
+
+static void corner_put(uint32_t *n, uint32_t color, float x, float y, float z) {
+    const float pos[3] = { x, y, z };
+    uint8_t *d = (uint8_t *)SR_HOST(TNLP_VTX) + (size_t)*n * 16u;
+    memcpy(d, &color, 4);
+    memcpy(d + 4, pos, 12);
+    ++*n;
+}
+
+/* Draw the list one way (0 ge.c alone, 1 this backend, 2 with psp_tnl.vert). Returns 0 when it did not reach
+ * the target; *taken counts the PRIMs psp_tnl.vert took. */
+static int corner_draw(TnlpList *L, uint32_t prim, uint32_t n, int route, unsigned long long *taken) {
+    const uint32_t fb = 0x04000000u | TNLP_FBA;
+    TNLP_W(L, 0x10, (TNLP_VTX >> 8) & 0x000F0000u);
+    TNLP_W(L, 0x01, TNLP_VTX & 0x00FFFFFFu);
+    TNLP_W(L, 0x04, (prim << 16) | n);
+    TNLP_W(L, 0x0F, 0);
+    TNLP_W(L, 0x0C, 0);
+    coherence_reset_targets();
+    memset(SR_HOST(fb), 0, TNLP_STRIDE * FB_H * 4u);
+    sr_gpu_vram_dirty(fb, TNLP_STRIDE * FB_H * 4u);
+    ge_tnl_set_enabled(route == 2);
+    ge_tnl_counts(NULL, NULL, 1);
+    ge_set_gpu_hooks(route ? &k_hooks : NULL);
+    const int ran = ge_run_list(TNLP_LIST, 0) == 0;
+    ge_set_gpu_hooks(&k_hooks);
+    ge_tnl_counts(taken, NULL, 0);
+    ge_tnl_set_enabled(-1);
+    GeGpuFbDescriptor desc = { .addr = fb, .format = 3, .stride = TNLP_STRIDE, .width = 480, .height = FB_H };
+    return ran && (!route || gegpu_sync_guest_fb(&desc) == GEGPU_SYNC_OK);
+}
+
+static int coherence_run_corner_grid(void) {
+    static const char *const routes[3] = { "ge.c", "the GPU", "the GPU with its own T&L" };
+    const uint32_t *fb = (const uint32_t *)SR_HOST(0x04000000u | TNLP_FBA);
+    GeState saved = *s_ge;
+    unsigned tnl_cells = 0;
+    int ok = 1;
+    for (uint32_t c = 0; c < 48u; c++) {
+        const uint32_t arg = k_corner_cells[c].arg;
+        const int through = (arg & 1u) != 0u, sprite = (arg & 2u) != 0u, down = (arg & 4u) != 0u;
+        const float neg = (arg & 16u) != 0u ? -1.0f : 1.0f;
+        for (int route = 0; route < 3; route++) {
+            TnlpList L = { (uint32_t *)SR_HOST(TNLP_LIST), 0 };
+            uint32_t n = 0, lit = 0, bad = 0;
+            unsigned long long taken = 0;
+            corner_begin(&L);
+            if (!through)
+                corner_viewport(&L, down ? 32.0f : 32.0f * neg, down ? 16.0f * neg : 16.0f,
+                                (arg & 32u) ? 1000.0f : (arg & 64u) ? 3000.0f : 2048.0f, 2048.0f, 32.0f, 16.0f);
+            for (uint32_t i = 0; i < 16u; i++) {
+                float q[4];
+                corner_rect(arg, i, q);
+                for (uint32_t k = 0; k < 4u && !through; k++) {
+                    q[k] = (k & 1u) ? (q[k] - 16.0f) / 16.0f : (q[k] - 32.0f) / 32.0f;
+                    if ((int)(k & 1u) == down) q[k] *= neg;
+                }
+                static const uint8_t corner[8] = { 0, 1, 2, 2, 1, 3, 0, 3 };
+                for (uint32_t k = sprite ? 6u : 0u; k < (sprite ? 8u : 6u); k++)
+                    corner_put(&n, CORNER_COLOR, q[(corner[k] & 1u) * 2u], q[(corner[k] >> 1) * 2u + 1u], 0.0f);
+            }
+            const int drawn = corner_draw(&L, sprite ? 6u : 3u, n, route, &taken);
+            for (uint32_t i = 0; i < TNLP_STRIDE * FB_H; i++) {
+                const uint32_t x = i % TNLP_STRIDE, y = i / TNLP_STRIDE, on = (fb[i] & 0x00FFFFFFu) != 0u;
+                const int want = x < 64u && y < 32u && corner_lit(arg, k_corner_cells[c].lit, x, y);
+                lit += on;
+                bad += (int)on != want;
+            }
+            tnl_cells += taken > 0;
+            if (drawn && !bad && lit == k_corner_cells[c].lit) continue;
+            fprintf(stderr, "gpu coherence selftest [corner-grid]: cell %u (arg %u) on %s: %u pixels lit, %u on a "
+                    "PSP; %u differ%s\n", c, arg, routes[route], lit, (unsigned)k_corner_cells[c].lit, bad,
+                    drawn ? "" : " (the draw did not reach the target)");
+            ok = 0;
+        }
+    }
+    for (int form = 0; form < MESH_FORMS; form++)
+        for (uint32_t seed = 1; seed <= 6u; seed++)
+            for (int route = 0; route < 3; route++) {
+                TnlpList L = { (uint32_t *)SR_HOST(TNLP_LIST), 0 };
+                uint32_t n = 0, gaps = 0, twice = 0, outside = 0;
+                unsigned long long taken = 0;
+                corner_begin(&L);
+                TNLP_W(&L, 0x21, 1);                 /* add: FIX white times source and destination */
+                TNLP_W(&L, 0xDF, 0xAA);
+                TNLP_W(&L, 0xE0, 0xFFFFFF);
+                TNLP_W(&L, 0xE1, 0xFFFFFF);
+                if (form) corner_viewport(&L, 240.0f, -136.0f, 2048.0f, 2048.0f, 240.0f, 136.0f);
+                for (uint32_t t = 0; t < MESH_TRIS; t++)
+                    for (uint32_t k = 0; k < 3u; k++) {
+                        float pos[3];
+                        mesh_vertex(seed, form, t, k, pos);
+                        corner_put(&n, 0xff010101u, pos[0], pos[1], pos[2]);
+                    }
+                const int drawn = corner_draw(&L, 3u, n, route, &taken);
+                for (uint32_t i = 0; i < TNLP_STRIDE * FB_H; i++) {
+                    const uint32_t x = i % TNLP_STRIDE, y = i / TNLP_STRIDE, v = fb[i] & 0xFFu;
+                    if (x < 20u || x >= 460u || y < 16u || y >= 256u) outside += v != 0u;
+                    else if (v != 1u) { if (v) twice++; else gaps++; }
+                }
+                if (drawn && !gaps && !twice && !outside && (route < 2 || !form || !s_vs_tnl || taken)) continue;
+                fprintf(stderr, "gpu coherence selftest [corner-grid]: mesh form %d seed %u on %s: %u pixels "
+                        "missing, %u drawn twice, %u outside, %llu PRIMs on the GPU's own T&L%s\n", form, seed,
+                        routes[route], gaps, twice, outside, taken,
+                        drawn ? "" : " (the draw did not reach the target)");
+                ok = 0;
+            }
+    /* The texel of a sprite's extra column (unmeasured: this pins the choice, the same on both renderers). From
+     * 12.5625 with u 1 at one texel per pixel, column x shows texel x - 12. */
+    for (uint32_t i = 0; i < 16u; i++) ((uint32_t *)SR_HOST(TNLP_IDX))[i] = 0xff000001u + i;
+    for (int route = 0; route < 2; route++) {
+        TnlpList L = { (uint32_t *)SR_HOST(TNLP_LIST), 0 };
+        unsigned long long taken = 0;
+        static const float v[2][5] = { { 1.0f, 0.0f, 12.5625f, 4.0f, 0.0f }, { 9.0f, 1.0f, 20.5625f, 8.0f, 0.0f } };
+        corner_begin(&L);
+        TNLP_W(&L, 0x1E, 1);
+        TNLP_W(&L, 0xC2, 0); TNLP_W(&L, 0xC3, 3);
+        TNLP_W(&L, 0xA0, TNLP_IDX); TNLP_W(&L, 0xA8, ((TNLP_IDX >> 8) & 0x000F0000u) | 16u); TNLP_W(&L, 0xB8, 4);
+        TNLP_W(&L, 0xC6, 0); TNLP_W(&L, 0xC7, 0x101); TNLP_W(&L, 0xC8, 0); TNLP_W(&L, 0xC9, 0x103);
+        TNLP_W(&L, 0xCB, 0);
+        TNLP_W(&L, 0x12, 3u | (3u << 7) | (1u << 23));
+        memcpy(SR_HOST(TNLP_VTX), v, sizeof v);
+        const int drawn = corner_draw(&L, 6u, 2u, route, &taken);
+        for (uint32_t x = 11u; x < 22u; x++) {
+            const uint32_t want = x >= 12u && x < 21u ? x - 11u : 0u, got = fb[4u * TNLP_STRIDE + x] & 0xFFu;
+            if (drawn && got == want) continue;
+            fprintf(stderr, "gpu coherence selftest [corner-grid]: extra column on %s: column %u holds %u, want %u%s\n",
+                    routes[route], x, got, want, drawn ? "" : " (the draw did not reach the target)");
+            ok = 0;
+        }
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    if (s_vs_tnl && !tnl_cells) {
+        fprintf(stderr, "gpu coherence selftest [corner-grid]: no cell was drawn with the GPU's own T&L\n");
+        ok = 0;
+    }
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s PSP-GE-FAMILY-003: 48 cells on both renderers light the "
+               "PSP's pixels (%u with the GPU's own T&L); 18 meshes with no gap and no overlap\n",
+               "corner-grid", tnl_cells);
+    return ok;
+}
+
 /* The measured DXT windows of PSP-GE-FAMILY-001 (#5608; hle_thread_selftest.c s_dxt_psp has the same
  * rows for ge.c alone): generated blocks drawn 1:1, or over white with blend factors FIX 0 and
  * source alpha, which shows the alpha. ge.c gives the PSP's window; the GPU gives it too, or for
@@ -17755,7 +19494,7 @@ static int coherence_run_host_depth(void) {
             ok = 0;
         }
         DepthEnt *d = ok ? hd_depth() : NULL;
-        if (d) d->guest_dirty = 1;
+        if (d) { d->guest_dirty = 1; coherence_owe_columns(d); }   /* the undrawn rows too */
         ok = d && depth_readback_to_guest(d);
         uint32_t first = 0, end = 0;
         ok = ok && ge_zbuf_guest_span_bounds(0x04000000u + HD_ZBA, 512u, &first, &end);
@@ -18552,6 +20291,214 @@ static int coherence_run_rtt_1x_reads(void) {
                "DXT1, swizzled, mipmapped, another buffer width, depth through three views, after %llu "
                "depth commit(s)) bind no target's image, the control and the nearest CLUT32 read bind T's, and guest "
                "VRAM equals the software renderer's exactly\n", name, s_scale, (unsigned long long)commits);
+    return ok;
+}
+
+/* rtt-own-format (#5780): a draw whose texture lies over its own render target and is not the
+ * target's image as it is: another pixel format, a palette, swizzled rows, mip levels or a reordering
+ * view. ge.c reads guest VRAM texel by texel while it draws, so such a texture changes under the draw;
+ * the GPU path decodes it once, before. Each kind draws into O (stride 512, 16 x 16 cells the GPU drew)
+ * and all of O must equal ge.c's exactly. `sw` is the number of primitives ge.c must take. It is 0
+ * where the texels a primitive samples and the pixels it draws share no byte (side by side in the
+ * same rows, and in adjoining rows under a repeated linear texture), where the texture lies elsewhere
+ * in VRAM, and where O is read in its own format, which binds its image (`direct`). */
+#define ROF_O 0x00100000u
+#define ROF_ELSEWHERE 0x00040000u
+#define ROF_CLUT 0x08058000u
+typedef struct RofDraw { float x0, y0, x1, y1, u0, v0, u1, v1; } RofDraw;
+typedef struct RofKind {
+    const char *what;
+    uint32_t fbfmt, tex, bufw, texfmt, texmode, wlog, hlog, filter, wrap, prim;
+    int apart;                                   /* a TEXENV write between the draws: another state */
+    int sw, direct;
+    RofDraw d[3];                                /* no more draws after an empty box */
+} RofKind;
+static const RofKind k_rof[] = {
+    { "5551 read as 5650, sprites", 1, ROF_O, 512, 0, 0, 9, 8, 0, 0x101, 6, 0, 2, 0,
+      { { 20, 10, 220, 110, 12, 6, 212, 106 }, { 240, 10, 440, 200, 200, 4, 480, 194 } } },
+    { "5551 read as 5650, triangles, linear", 1, ROF_O, 512, 0, 0, 9, 8, 0x101, 0x101, 4, 0, 2, 0,
+      { { 20, 10, 320, 210, 10, 6, 250, 180 } } },
+    { "4444 read as 8888", 2, ROF_O, 256, 3, 0, 8, 8, 0, 0x101, 6, 0, 1, 0,
+      { { 20, 10, 220, 110, 6, 6, 206, 106 } } },
+    { "8888 read through a palette", 3, ROF_O, 512, 5, 0, 9, 9, 0, 0x101, 6, 0, 1, 0,
+      { { 0, 2, 300, 100, 8, 0, 308, 392 } } },
+    { "8888 read through a palette, swizzled", 3, ROF_O, 512, 5, 1, 9, 9, 0, 0x101, 6, 0, 1, 0,
+      { { 0, 2, 300, 100, 8, 0, 308, 392 } } },
+    { "5551 read in its own format through the 0x04200000 view", 1, 0x200000u | ROF_O, 512, 1, 0, 9, 8, 0, 0x101, 6, 0,
+      1, 0, { { 20, 10, 220, 110, 12, 6, 212, 106 } } },
+    { "rows that only the 0x04200000 view moves onto the pixels", 1, 0x200000u | ROF_O, 512, 1, 0, 9, 8, 0, 0x101, 6, 0,
+      1, 0, { { 20, 8, 220, 16, 20, 0, 220, 8 } } },
+    { "a texture that starts before the target", 1, ROF_O - 64u * 1024u, 512, 0, 0, 9, 8, 0, 0x101, 6, 0, 1, 0,
+      { { 20, 10, 220, 110, 12, 66, 212, 166 } } },
+    { "mip level 1 over the target", 1, ROF_ELSEWHERE, 512, 1, 1u << 16, 9, 8, 4, 0x101, 6, 0, 1, 0,
+      { { 20, 10, 220, 110, 12, 6, 412, 206 } } },
+    /* its first pixel centre lies a quarter of a pixel inside the corner, not half: column 38 reads column 39 */
+    { "a sprite with corners off the pixel grid", 1, ROF_O, 512, 0, 0, 9, 8, 0, 0x101, 6, 0, 1, 0,
+      { { 38.25f, 10, 41.25f, 60, 37.25f, 5, 61.25f, 55 } } },
+    { "the same from top to bottom: row 40 reads row 38", 1, ROF_O, 512, 0, 0, 9, 8, 0, 0x101, 6, 0, 1, 0,
+      { { 10, 37.75f, 60, 40.75f, 5, 16.25f, 55, 40.25f } } },
+    { "a sprite that reads the one before it", 1, ROF_O, 512, 0, 0, 9, 8, 0, 0x101, 6, 0, 1, 0,
+      { { 0, 100, 200, 160, 0, 0, 200, 60 }, { 0, 180, 200, 240, 0, 100, 200, 160 } } },
+    { "points that read the one before them", 1, ROF_O, 512, 0, 0, 9, 8, 0, 0x101, 0, 0, 1, 0,
+      { { 15, 10, 0, 0, 16, 10, 0, 0 }, { 14, 10, 0, 0, 15, 10, 0, 0 }, { 13, 10, 0, 0, 14, 10, 0, 0 } } },
+    { "swizzled blocks that share a target row with the pixels", 1, ROF_O, 512, 2, 1, 9, 8, 0, 0x101, 6, 0, 1, 0,
+      { { 40, 0, 56, 1, 0, 0, 8, 4 } } },
+    { "the next swizzled block", 1, ROF_O, 512, 2, 1, 9, 8, 0, 0x101, 6, 0, 0, 0,
+      { { 64, 0, 80, 1, 0, 0, 8, 4 } } },
+    { "swizzled blocks further down the texture", 1, ROF_O, 512, 2, 1, 9, 8, 0, 0x101, 6, 0, 1, 0,
+      { { 20, 96, 100, 106, 0, 100, 80, 110 } } },
+    { "DXT3 blocks further down the texture", 1, ROF_O, 512, 9, 0, 9, 8, 0, 0x101, 6, 0, 1, 0,
+      { { 20, 50, 100, 60, 0, 100, 80, 110 } } },
+    { "texels beside the pixels, but for the second linear tap", 1, ROF_O, 512, 0, 0, 9, 8, 0x101, 0x101, 6, 0, 1, 0,
+      { { 240, 0, 440, 100, 40.5f, 0, 240.5f, 100 } } },
+    { "a sprite that reads the one before it, another state between", 1, ROF_O, 512, 0, 0, 9, 8, 0, 0x101, 6, 1, 0, 0,
+      { { 0, 100, 200, 160, 0, 0, 200, 60 }, { 0, 180, 200, 240, 0, 100, 200, 160 } } },
+    { "texels beside the pixels", 1, ROF_O, 512, 0, 0, 9, 8, 0, 0x101, 6, 0, 0, 0,
+      { { 240, 0, 440, 200, 40, 0, 240, 200 } } },
+    { "texels in the rows above the pixels, repeated, linear", 1, ROF_O, 512, 0, 0, 9, 8, 0x101, 0, 4, 0, 0, 0,
+      { { 0, 100, 400, 200, 0.03125f, 0.03125f, 400.03125f, 100.03125f } } },   /* off the 1/16 weight steps */
+    { "a texture that starts before the target, texels beside the pixels", 1, ROF_O - 64u * 1024u, 512, 0, 0, 9, 8, 0,
+      0x101, 6, 0, 0, 0, { { 240, 0, 440, 180, 40, 64, 240, 244 } } },
+    { "a texture elsewhere in VRAM", 1, ROF_ELSEWHERE, 512, 0, 0, 9, 8, 0, 0x101, 6, 0, 0, 0,
+      { { 20, 10, 220, 110, 12, 6, 212, 106 } } },
+    { "the target in its own format", 1, ROF_O, 512, 1, 0, 9, 8, 0, 0x101, 6, 0, 0, 1,
+      { { 20, 10, 220, 110, 20, 10, 220, 110 }, { 240, 120, 440, 220, 200, 0, 400, 100 } } },
+};
+#define ROF_KINDS (sizeof k_rof / sizeof k_rof[0])
+
+static uint32_t rof_list(const RofKind *k) {
+    StpList l;
+    uint32_t vaddr = 0x08060000u;
+    stp_begin(&l, 0x04000000u | ROF_O, k->fbfmt, 0);
+    stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x25, 0); stp_emit(&l, 0x50, 1);
+    stp_emit(&l, 0x27, 0); stp_emit(&l, 0x28, 0); stp_emit(&l, 0xD6, 0); stp_emit(&l, 0xD7, 0xFFFFu);
+    for (uint32_t i = 0; i < 32u * 17u; i++) {
+        const float x = (float)(i % 32u * 16u), y = (float)(i / 32u * 16u);
+        stp_sprite(&l, &vaddr, 0xFF000000u | (wrap_hash(0x5780u + i) & 0xFFFFFFu), x, y, x + 16.0f, y + 16.0f, 0.0f);
+    }
+    stp_emit(&l, 0xB0, ROF_CLUT & 0x00FFFFFFu); stp_emit(&l, 0xB1, (ROF_CLUT & 0xFF000000u) >> 8);
+    stp_emit(&l, 0xC5, 3u | (0xFFu << 8)); stp_emit(&l, 0xC4, 32u);
+    stp_emit(&l, 0x1E, 1);
+    stp_emit(&l, 0xA0, k->tex); stp_emit(&l, 0xA8, k->bufw | (0x04u << 16));
+    stp_emit(&l, 0xA1, ROF_O); stp_emit(&l, 0xA9, 512u | (0x04u << 16));   /* level 1, for the mip kind */
+    stp_emit(&l, 0xB8, k->wlog | (k->hlog << 8)); stp_emit(&l, 0xB9, (k->wlog - 1u) | ((k->hlog - 1u) << 8));
+    stp_emit(&l, 0xC0, 0); stp_emit(&l, 0xC8, k->texmode >> 16 ? 1u | (16u << 16) : 0u);   /* or level 1 itself */
+    stp_emit(&l, 0xC2, k->texmode); stp_emit(&l, 0xC3, k->texfmt);
+    stp_emit(&l, 0xC6, k->filter); stp_emit(&l, 0xC7, k->wrap);
+    stp_emit(&l, 0xC9, 3u | 0x100u); stp_emit(&l, 0xCB, 0);
+    stp_emit(&l, 0x12, 3u | (3u << 7) | (1u << 23));
+    RawSpriteVtx *v = (RawSpriteVtx *)SR_HOST(vaddr);
+    const uint32_t per = k->prim == 4u ? 4u : k->prim == 0u ? 1u : 2u;
+    uint32_t n = 0;
+    stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
+    for (uint32_t i = 0; i < 3u && (k->d[i].x1 > 0.0f || (k->prim == 0u && k->d[i].x0 > 0.0f)); i++) {
+        const RofDraw *d = &k->d[i];
+        for (uint32_t j = 0; j < per; j++) {
+            const int right = (int)(j & 1u), low = per == 4u ? j >= 2u : right;
+            v[n++] = (RawSpriteVtx){ right ? d->u1 : d->u0, low ? d->v1 : d->v0, right ? d->x1 : d->x0,
+                                     low ? d->y1 : d->y0, 0.0f };
+        }
+        if (k->apart) {
+            stp_emit(&l, 0xCA, i + 1u);
+            stp_emit(&l, 0x04, (k->prim << 16) | per);
+        }
+    }
+    if (!k->apart) stp_emit(&l, 0x04, (k->prim << 16) | n);   /* one PRIM: the draws share a state */
+    stp_emit(&l, 0x1E, 0);
+    stp_end(&l);
+    return 0x08040000u;
+}
+
+static int rof_run(const RofKind *k, int gpu, uint8_t *out) {
+    const uint32_t bytes = 512u * FB_H * (k->fbfmt == 3u ? 4u : 2u);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    uint16_t *e = (uint16_t *)SR_HOST(0x04000000u | ROF_ELSEWHERE);
+    for (uint32_t i = 0; i < 512u * 256u; i++) e[i] = (uint16_t)wrap_hash(0x15780u + i / 8u);
+    uint32_t *clut = (uint32_t *)SR_HOST(ROF_CLUT);
+    for (uint32_t i = 0; i < 256u; i++) clut[i] = 0xFF000000u | wrap_hash(0x25780u + i);
+    sr_gpu_vram_dirty(0x04000000u, GEGPU_VRAM_BYTES);
+    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+    int ok = ge_run_list(rof_list(k), 0) == 0;
+    ge_set_gpu_hooks(&k_hooks);
+    if (gpu) ok = ok && hook_vram_read(0x04000000u | ROF_O, bytes);
+    if (ok) memcpy(out, SR_HOST(0x04000000u | ROF_O), bytes);
+    return ok;
+}
+
+static unsigned long long rof_sw_prims(void) {
+    unsigned long long n = 0;
+    for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++) n += s_fallback_sw_prims[r];
+    return n;
+}
+
+/* The kind "a sprite with corners off the pixel grid" in each mode, asked and not drawn. From corner to corner its
+ * first pixel, 38, samples texel 39, which is under the sprite; from edge to edge of its pixels, as in transform
+ * mode with w 1 (ge_sprite_span), it samples texel 41, beside it. */
+static int rof_ask_modes(const char *name) {
+    static const struct { int persp; float rw; int forced; const char *what; } mode[] = {
+        { 0, 1.0f, 1, "through mode" }, { 1, 1.0f, 0, "transform mode, w 1" }, { 1, 0.5f, 1, "transform mode, w 2" },
+    };
+    int ok = ge_run_list(rof_list(&k_rof[0]), 0) == 0;
+    s_ge->tex_enable = 1;
+    for (unsigned i = 0; ok && i < sizeof mode / sizeof mode[0]; i++) {
+        const float rw = mode[i].rw, q = mode[i].persp ? rw : 1.0f;
+        const GeVtx a = { .x = 38.25f, .y = 10.0f, .u = 37.25f * q, .v = 5.0f * q, .rw = rw };
+        const GeVtx b = { .x = 41.25f, .y = 60.0f, .u = 61.25f * q, .v = 55.0f * q, .rw = rw };
+        s_own_fba = UINT32_MAX;                /* a new decode: no earlier primitive's pixels */
+        const int forced = sprite_own_forced(&a, &b, mode[i].persp) == GEGPU_FALLBACK_TEXTURE;
+        if (forced == mode[i].forced) continue;
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL a sprite with corners off the pixel grid, %s: %s\n", name,
+                mode[i].what, forced ? "sent to ge.c, though its texels lie beside it"
+                                     : "kept on the GPU, though it reads its own pixels");
+        ok = 0;
+    }
+    s_own_fba = UINT32_MAX;
+    return ok;
+}
+
+static int coherence_run_rtt_own_format(void) {
+    const char *name = "rtt-own-format";
+    const size_t cap = 512u * FB_H * 4u;
+    uint8_t *gpu = (uint8_t *)malloc(cap), *sw = (uint8_t *)malloc(cap), *vram = (uint8_t *)malloc(GEGPU_VRAM_BYTES);
+    const GeState saved = *s_ge;
+    int ok = gpu && sw && vram;
+    if (vram) memcpy(vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES);
+    for (unsigned i = 0; gpu && sw && vram && i < ROF_KINDS; i++) {
+        const RofKind *k = &k_rof[i];
+        const uint32_t bpp = k->fbfmt == 3u ? 4u : 2u;
+        const unsigned long direct0 = s_cnt_rtt_direct;
+        const unsigned long long sw0 = rof_sw_prims();
+        int ran = rof_run(k, 1, gpu);
+        const unsigned long long fell = rof_sw_prims() - sw0;
+        const unsigned long direct = s_cnt_rtt_direct - direct0;
+        ran = ran && rof_run(k, 0, sw);
+        unsigned wrong = 0, at = 0;
+        /* Above 1x a guest pixel is its top-left device sample, whose filtered texel is another one. */
+        const int filtered = k->filter == 0x101u && !k->sw && s_scale > 1;
+        for (uint32_t p = 0; ran && !filtered && p < 512u * FB_H; p++)
+            if (memcmp(gpu + p * bpp, sw + p * bpp, bpp) && !wrong++) at = p;
+        if (!ran || wrong || fell != (unsigned long long)k->sw || (direct > 0u) != (k->direct > 0)) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s: %s%u pixels differ from ge.c's (the first at %u,%u); "
+                    "ge.c drew %llu primitives (want %d), %lu direct binds (want %s)\n", name, k->what,
+                    ran ? "" : "the run failed; ", wrong, at % 512u, at / 512u, fell, k->sw, direct,
+                    k->direct ? "some" : "none");
+            ok = 0;
+        }
+    }
+    if (gpu && sw && vram && !rof_ask_modes(name)) ok = 0;
+    if (vram) {
+        coherence_reset_targets();
+        coherence_reset_depths();
+        memcpy(SR_HOST(0x04000000u), vram, GEGPU_VRAM_BYTES);
+        sr_gpu_vram_dirty(0x04000000u, GEGPU_VRAM_BYTES);
+    }
+    *s_ge = saved;
+    free(gpu); free(sw); free(vram);
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s kinds=%u: a texture over the pixels it draws, in another format, "
+               "equals ge.c; one beside them stays on the GPU\n", name, (unsigned)ROF_KINDS);
     return ok;
 }
 
@@ -22047,6 +23994,425 @@ static int coherence_run_depth_view_dirty(void) {
     return 1;
 }
 
+/* overlap-order (#5936): pictures at different addresses that share guest bytes, against ge.c. Each cell is
+ * a script of display lists and guest accesses, run once on the GPU and once through ge.c over the same
+ * VRAM. Every picture a step shows, and all of VRAM at the end, must be ge.c's, pixel by pixel. The places:
+ * S, M and A lie apart; P starts 32 rows inside A, H is P's place as 5650, and Z is a depth buffer inside A
+ * and P (Y: its ninth row). Steps: 'd' a clear-mode box, 'b' the same with the depth buffer at `src` bound and
+ * not written, 't' a 1:1 sprite textured from `src`, 'z' a depth-only box in a depth buffer at the place, drawn
+ * with M as the colour target, 'x' a block transfer from `src`, 's' the display shows the place, 'r' a guest load,
+ * 'w' a guest store. A draw stays queued until something submits it. For 't', `c` is the texture's side as a
+ * power of two (0: 512 texels). */
+enum { OVO_S, OVO_M, OVO_A, OVO_P, OVO_H, OVO_Z, OVO_Y, OVO_PLACES };
+typedef struct { uint32_t fba, fmt; } OvoPlace;
+static const OvoPlace k_ovo_place[OVO_PLACES] = {
+    { 0x000000u, 3u }, { 0x088000u, 3u }, { 0x110000u, 3u }, { 0x120000u, 3u }, { 0x120000u, 0u }, { 0x150000u, 3u },
+    { 0x152000u, 3u },
+};
+#define OVO_ZFAR 0x1A8000u                       /* the depth buffer of every draw but 'z' and 'b' */
+#define OVO_STEPS 15
+#define OVO_SHOWS 3
+typedef struct { char op; uint8_t k; int16_t x, y, w, h; uint8_t c, src; int16_t sx, sy; } OvoStep;
+/* `m_only`: 1, the pixels of M alone are compared at the end; OVO_DIRECT, all of VRAM is, and the sprite must bind
+ * its picture's image, which keeps the detail of a higher render scale. */
+#define OVO_DIRECT 2
+typedef struct { const char *name; OvoStep steps[OVO_STEPS]; int m_only; } OvoCell;
+typedef struct { uint32_t *shown[OVO_SHOWS], *vram; int shows; } OvoRun;
+
+static uint32_t ovo_at(uint8_t k, int x, int y) {
+    const uint32_t bpp = k_ovo_place[k].fmt == 3u ? 4u : 2u;
+    return 0x04000000u | (k_ovo_place[k].fba + ((uint32_t)y * 512u + (uint32_t)x) * bpp);
+}
+
+static uint32_t ovo_list(const OvoStep *s) {
+    const OvoPlace *t = &k_ovo_place[s->op == 'z' ? OVO_M : s->k];
+    const OvoPlace *f = &k_ovo_place[s->src];
+    StpList l = { (uint32_t *)SR_HOST(0x08040000u), 0 };
+    if (s->op == 'x') {
+        stp_emit(&l, 0xB2, f->fba); stp_emit(&l, 0xB3, 512u | (0x04u << 16));
+        stp_emit(&l, 0xB4, t->fba); stp_emit(&l, 0xB5, 512u | (0x04u << 16));
+        stp_emit(&l, 0xEB, (uint32_t)s->sx | ((uint32_t)s->sy << 10));
+        stp_emit(&l, 0xEC, (uint32_t)s->x | ((uint32_t)s->y << 10));
+        stp_emit(&l, 0xEE, (uint32_t)(s->w - 1) | ((uint32_t)(s->h - 1) << 10));
+        stp_emit(&l, 0xEA, t->fmt == 3u ? 1u : 0u);
+        stp_end(&l);
+        return 0x08040000u;
+    }
+    const uint32_t zba = s->op == 'z' ? k_ovo_place[s->k].fba : s->op == 'b' ? f->fba : OVO_ZFAR;
+    stp_emit(&l, 0x10, 0x080000u);
+    stp_emit(&l, 0x9C, t->fba); stp_emit(&l, 0x9D, 512u | (0x04u << 16));
+    stp_emit(&l, 0x9E, zba); stp_emit(&l, 0x9F, 512u | (0x04u << 16));
+    stp_emit(&l, 0xD2, t->fmt);
+    static const uint8_t off[] = { 0x1D, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x27, 0x28, 0xE6, 0xE8, 0xE9, 0x15, 0xD4,
+                                   0x4C, 0x4D, 0xD6 };
+    for (size_t i = 0; i < sizeof off; i++) stp_emit(&l, off[i], 0);
+    stp_emit(&l, 0xD7, 0xFFFFu);
+    stp_emit(&l, 0xE7, 1);
+    stp_emit(&l, 0x16, ((FB_H - 1) << 10) | (FB_W - 1)); stp_emit(&l, 0xD5, ((FB_H - 1) << 10) | (FB_W - 1));
+    stp_emit(&l, 0x1E, s->op == 't');
+    if (s->op == 't') {
+        stp_emit(&l, 0xD3, 0);
+        const uint32_t side = s->c ? s->c : 9u;
+        stp_emit(&l, 0xA0, f->fba); stp_emit(&l, 0xA8, 512u | (0x04u << 16));
+        stp_emit(&l, 0xB8, side | (side << 8));
+        stp_emit(&l, 0xC0, 0); stp_emit(&l, 0xC2, 0); stp_emit(&l, 0xC3, f->fmt);
+        stp_emit(&l, 0xC6, 0); stp_emit(&l, 0xC7, 0x101u); stp_emit(&l, 0xC9, 3u | 0x100u);
+        stp_emit(&l, 0xCB, 0);
+        RawSpriteVtx *v = (RawSpriteVtx *)SR_HOST(0x08060000u);
+        v[0] = (RawSpriteVtx){ s->sx, s->sy, s->x, s->y, 0.0f };
+        v[1] = (RawSpriteVtx){ (float)(s->sx + s->w), (float)(s->sy + s->h), (float)(s->x + s->w), (float)(s->y + s->h), 0.0f };
+        stp_emit(&l, 0x12, 3u | (3u << 7) | (1u << 23));
+        stp_emit(&l, 0x01, 0x060000u);
+        stp_emit(&l, 0x04, (6u << 16) | 2u);
+    } else {
+        uint32_t vaddr = 0x08060000u;
+        stp_emit(&l, 0xD3, s->op == 'z' ? 0x401u : 0x301u);        /* clear mode: depth, or colour and alpha */
+        stp_emit(&l, 0x12, (7u << 2) | (3u << 7) | (1u << 23));
+        stp_sprite(&l, &vaddr, tch_colour(s->c, 5u), s->x, s->y, (float)(s->x + s->w), (float)(s->y + s->h),
+                   (float)(1000 * s->c + 77));
+        stp_emit(&l, 0xD3, 0);
+    }
+    stp_end(&l);
+    return 0x08040000u;
+}
+
+/* What the display shows at place `k`: the presenter's image on the GPU, whose every device pixel must
+ * be its guest pixel's, or guest VRAM converted for ge.c. */
+static int ovo_show(uint8_t k, int gpu, uint32_t *out) {
+    const OvoPlace *p = &k_ovo_place[k];
+    if (!gpu) {
+        sr_ge_vram_read_prepare(ovo_at(k, 0, 0), 512u * FB_H * (p->fmt == 3u ? 4u : 2u));
+        for (uint32_t i = 0; i < DRAW_W * FB_H; i++) {
+            uint32_t raw = 0;
+            memcpy(&raw, SR_HOST(ovo_at(k, (int)(i % DRAW_W), (int)(i / DRAW_W))), p->fmt == 3u ? 4u : 2u);
+            out[i] = fb_unpack(raw, p->fmt);
+        }
+        return 1;
+    }
+    if (gegpu_present(0x04000000u | p->fba, (int)p->fmt, 512u) != GEGPU_PRESENT_SHOWN) return 0;
+    Target *t = target_find_by_fba(p->fba);
+    if (!t || !sdl3vk_wait_image((void *)present_image(t))) return 0;
+    const uint32_t sc = (uint32_t)present_scale(t), w = FB_W * sc, h = FB_H * sc;
+    uint32_t *dev = (uint32_t *)malloc((size_t)w * h * 4u);
+    int ok = dev && twin_read_image(present_image(t), VK_IMAGE_ASPECT_COLOR_BIT, present_layout(t),
+                                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, w, h, dev);
+    for (uint32_t i = 0; ok && i < DRAW_W * FB_H; i++)
+        out[i] = dev[(size_t)(i / DRAW_W * sc) * w + i % DRAW_W * sc];
+    for (uint32_t i = 0; ok && i < DRAW_W * sc * h; i++) {
+        const uint32_t x = i % (DRAW_W * sc), y = i / (DRAW_W * sc);
+        if (dev[(size_t)y * w + x] != out[y / sc * DRAW_W + x / sc]) out[y / sc * DRAW_W + x / sc] ^= 0x01010101u;
+    }
+    free(dev);
+    return ok;
+}
+
+static int ovo_step(const OvoStep *s, int gpu, OvoRun *r) {
+    switch (s->op) {
+        case 's': return r->shows < OVO_SHOWS && ovo_show(s->k, gpu, r->shown[r->shows++]);
+        case 'r': (void)MEM_R32(ovo_at(s->k, s->x, s->y)); return 1;
+        case 'w': MEM_W32(ovo_at(s->k, s->x, s->y), tch_colour(s->c, 5u)); return 1;
+        default: return ge_run_list(ovo_list(s), 0) == 0;
+    }
+}
+
+static int ovo_run(const OvoCell *cell, int gpu, OvoRun *r) {
+    coherence_reset_targets();
+    coherence_reset_depths();
+    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+    sr_ge_vram_write_prepare(0x04000000u, GEGPU_VRAM_BYTES);
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    sr_ge_vram_write_commit(0x04000000u, GEGPU_VRAM_BYTES);
+    r->shows = 0;
+    int ok = 1, step = 0;
+    for (; ok && step < OVO_STEPS && cell->steps[step].op; step++)
+        ok = ovo_step(&cell->steps[step], gpu, r) && owed_rescale(gpu);
+    if (ok) {
+        sr_ge_vram_read_prepare(0x04000000u, GEGPU_VRAM_BYTES);
+        memcpy(r->vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES);
+    } else {
+        fprintf(stderr, "gpu coherence selftest [overlap-order %s]: FAIL %s step %d ('%c') did not run\n", cell->name,
+                gpu ? "GPU" : "ge.c", step, cell->steps[step - 1].op);
+    }
+    ge_set_gpu_hooks(&k_hooks);
+    return ok;
+}
+
+/* The pixels of one picture that are not ge.c's, the first of them printed. */
+static unsigned ovo_differ(const char *cell, const char *what, int n, const uint32_t *got, const uint32_t *want,
+                           uint32_t count, uint32_t width) {
+    unsigned bad = 0;
+    for (uint32_t i = 0; i < count; i++)
+        if (got[i] != want[i] && !bad++)
+            fprintf(stderr, "gpu coherence selftest [overlap-order %s]: %s %d: (%u,%u) = 0x%08x, ge.c 0x%08x\n", cell,
+                    what, n, i % width, i / width, got[i], want[i]);
+    return bad;
+}
+
+/* overlap-plain (#5936): asking who holds the newest pixels costs a frame without overlaps nothing. Frames of
+ * 300 sprites over two display buffers and a tile, none sharing a byte: the tile drawn, 300 sprites textured from
+ * it into the back buffer, a transfer from the back buffer into the tile, and the back buffer shown. Each
+ * present's readback is landed at once, so that no count depends on the GPU's speed. The wanted
+ * counts are those of the renderer before the question was asked; a larger render scale fills the upload
+ * ring sooner, so the queue's submits and waits are compared at 1x, where the host twin adds one submit
+ * per present. */
+#define OVO_PLAIN_FRAMES 4u
+static int coherence_run_overlap_plain(void) {
+    const char *name = "overlap-plain";
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!cmd_drain(GEGPU_BOUNDARY_LIFETIME)) return 0;
+    ge_set_gpu_hooks(&k_hooks);
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    const GeGpuReplayStats before = s_replay_stats;
+    const unsigned long submit0 = s_cnt_submit, back0 = s_cnt_readback, up0 = s_cnt_upload, blit0 = s_cnt_xferblit;
+    int ok = 1;
+    for (uint32_t f = 0; ok && f < OVO_PLAIN_FRAMES; f++) {
+        const uint8_t back = f & 1u ? OVO_M : OVO_S;
+        const OvoStep tile = { 'd', OVO_A, 0, 0, 64, 64, (uint8_t)(f + 1u), 0, 0, 0 };
+        ok = ovo_step(&tile, 1, NULL);
+        for (uint32_t i = 0; ok && i < 300u; i++) {
+            const OvoStep s = { 't', back, (int16_t)(i % 30u * 16u), (int16_t)(i / 30u * 16u), 16, 16, 0, OVO_A,
+                                (int16_t)(i % 4u * 16u), 0 };
+            ok = ovo_step(&s, 1, NULL);
+        }
+        const OvoStep copy = { 'x', OVO_A, 128, 0, 32, 32, 0, back, 16, 16 };
+        ok = ok && ovo_step(&copy, 1, NULL) &&
+             gegpu_present(0x04000000u | k_ovo_place[back].fba, 3, 512u) == GEGPU_PRESENT_SHOWN;
+        for (int i = 0; ok && i < READBACK_FRAMES; i++) ok = readback_finish(&s_readback[i], 1, 1) > 0;
+    }
+    unsigned long long waits = 0;
+    for (int i = 0; i < GEGPU_BOUNDARY_COUNT; i++) waits += s_replay_stats.boundary[i].waits - before.boundary[i].waits;
+    const unsigned long long got[5] = { s_cnt_readback - back0, s_cnt_submit - submit0,
+                                        s_replay_stats.queue_submits - before.queue_submits, waits, s_cnt_upload - up0 };
+    const unsigned long long want[5] = { 4, 8, s_scale > 1 ? got[2] : s_twin ? 16 : 12, s_scale > 1 ? got[3] : 4, 3 };
+    const unsigned long blits = s_cnt_xferblit - blit0;
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || blits != OVO_PLAIN_FRAMES || memcmp(got, want, sizeof got) != 0) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL ran=%d, transfers on the GPU %lu (want %u), write-backs %llu, "
+                "render submits %llu, queue submits %llu, waits %llu, uploads %llu (want %llu, %llu, %llu, %llu, %llu)\n",
+                name, ok, blits, OVO_PLAIN_FRAMES, got[0], got[1], got[2], got[3], got[4], want[0], want[1], want[2],
+                want[3], want[4]);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s %u frames of 300 sprites without overlaps: write-backs %llu, render submits "
+           "%llu, queue submits %llu, waits %llu, uploads %llu, as before\n", name, OVO_PLAIN_FRAMES, got[0], got[1],
+           got[2], got[3], got[4]);
+    return 1;
+}
+
+static int coherence_run_overlap_order(void) {
+    static const OvoCell cells[] = {
+        /* the display shows P, whose newest pixels are in A's picture: P has none of its own, then has */
+        { "show-inside", { { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 }, { 's', OVO_P, 0, 0, 0, 0, 0, 0, 0, 0 },
+                           { 'd', OVO_A, 30, 50, 40, 20, 2, 0, 0, 0 }, { 's', OVO_P, 0, 0, 0, 0, 0, 0, 0, 0 } } },
+        { "show-inside-5650", { { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 }, { 's', OVO_H, 0, 0, 0, 0, 0, 0, 0, 0 } } },
+        /* two pictures drawn over each other, each shown, the later one still queued */
+        { "show-both", { { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 }, { 'd', OVO_P, 30, 10, 40, 20, 2, 0, 0, 0 },
+                         { 's', OVO_A, 0, 0, 0, 0, 0, 0, 0, 0 }, { 's', OVO_P, 0, 0, 0, 0, 0, 0, 0, 0 },
+                         { 'd', OVO_A, 20, 45, 8, 30, 3, 0, 0, 0 }, { 's', OVO_P, 0, 0, 0, 0, 0, 0, 0, 0 } } },
+        /* a transfer out of A, whose pixels P has drawn over: P submitted, then P still queued */
+        { "copy-newer", { { 'd', OVO_M, 0, 0, 100, 100, 4, 0, 0, 0 }, { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 },
+                          { 'd', OVO_P, 30, 10, 40, 20, 2, 0, 0, 0 }, { 'd', OVO_M, 0, 0, 8, 8, 5, 0, 0, 0 },
+                          { 'x', OVO_M, 20, 20, 64, 32, 0, OVO_A, 8, 36 } } },
+        { "copy-queued", { { 'd', OVO_M, 0, 0, 100, 100, 4, 0, 0, 0 }, { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 },
+                           { 'd', OVO_P, 30, 10, 40, 20, 2, 0, 0, 0 },
+                           { 'x', OVO_M, 20, 20, 64, 32, 0, OVO_A, 8, 36 } } },
+        /* a transfer from A into P, which shares A's bytes, while a draw into P waits */
+        { "copy-into-queued", { { 'd', OVO_A, 10, 4, 40, 20, 1, 0, 0, 0 }, { 'd', OVO_P, 30, 10, 40, 20, 2, 0, 0, 0 },
+                                { 'x', OVO_P, 20, 5, 48, 20, 0, OVO_A, 8, 3 }, { 's', OVO_A, 0, 0, 0, 0, 0, 0, 0, 0 },
+                                { 's', OVO_P, 0, 0, 0, 0, 0, 0, 0, 0 } } },
+        /* a transfer from A into P's part of its own source, a row at a time in ge.c */
+        { "copy-over-source", { { 'd', OVO_A, 10, 34, 40, 6, 1, 0, 0, 0 }, { 'd', OVO_A, 10, 40, 40, 6, 2, 0, 0, 0 },
+                                { 'd', OVO_P, 200, 100, 8, 8, 3, 0, 0, 0 },
+                                { 'x', OVO_P, 12, 8, 40, 30, 0, OVO_A, 10, 34 } } },
+        /* a sprite waits with A as its texture; a transfer then writes A */
+        { "sample-then-copy", { { 'd', OVO_S, 0, 0, 80, 80, 6, 0, 0, 0 }, { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 },
+                                { 't', OVO_M, 100, 100, 40, 20, 0, OVO_A, 10, 40 },
+                                { 'x', OVO_A, 8, 36, 64, 32, 0, OVO_S, 0, 0 } } },
+        /* the same, the transfer writing P over A's texels, which a guest load then brings into A */
+        { "sample-then-copy-over", { { 'd', OVO_S, 0, 0, 80, 80, 6, 0, 0, 0 }, { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 },
+                                     { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 },
+                                     { 't', OVO_M, 100, 100, 40, 20, 0, OVO_A, 10, 40 },
+                                     { 'x', OVO_P, 8, 4, 64, 32, 0, OVO_S, 0, 0 }, { 'r', OVO_P, 20, 14, 0, 0, 0, 0, 0, 0 },
+                                     { 't', OVO_M, 200, 100, 40, 20, 0, OVO_A, 10, 40 } } },
+        /* a texture read of depth buffer Z, drawn after the pictures at its place, once P has taken A's
+         * write-back or a guest store made before the depth was drawn */
+        { "depth-write-back", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 10, 40, 40, 20, 1, 0, 0, 0 },
+                                { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_S, 0, 0, 8, 8, 3, 0, 0, 0 },
+                                { 'r', OVO_A, 20, 50, 0, 0, 0, 0, 0, 0 },
+                                { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        { "depth-store", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'w', OVO_P, 20, 20, 0, 0, 3, 0, 0, 0 },
+                           { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        /* a store, or A's write-back, after the depth, of bytes that the texture does not read */
+        { "depth-then-store", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                { 'w', OVO_P, 20, 20, 0, 0, 3, 0, 0, 0 }, { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        { "depth-then-write-back", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                     { 'd', OVO_A, 10, 34, 8, 8, 1, 0, 0, 0 }, { 'r', OVO_A, 12, 36, 0, 0, 0, 0, 0, 0 },
+                                     { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        /* the depth drawn over pixels that A's write-back brought to P: the depth is the newer */
+        { "colour-then-depth", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
+                                 { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        /* A drawn over the depth that the texture reads, and written back into P: the colour is the newer.
+         * M alone: the depth, written back last, covers A's pixels in VRAM, as before #5936 */
+        { "depth-then-colour", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
+                                 { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
+                                 { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+        /* the same, and the newer colour is still found: after a second write-back of other bytes, when it
+         * starts right of the texture's first texel or fills only its last columns, and after more write-backs than a picture remembers */
+        { "colour-then-small", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
+                                 { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
+                                 { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 10, 34, 8, 8, 4, 0, 0, 0 },
+                                 { 'r', OVO_A, 12, 36, 0, 0, 0, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+        { "colour-right-of-start", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
+                                     { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 4, 120, 128, 160, 1, 0, 0, 0 },
+                                     { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 },
+                                     { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 8, 4 } }, 1 },
+        { "colour-in-last-columns", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
+                                      { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 40, 120, 128, 160, 1, 0, 0, 0 },
+                                      { 'r', OVO_A, 42, 122, 0, 0, 0, 0, 0, 0 },
+                                      { 't', OVO_M, 100, 100, 20, 20, 6, OVO_Z, 42, 4 } }, 1 },
+        { "colour-then-many", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 28, 128, 8, 8, 3, 0, 0, 0 },
+                                { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
+                                { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 10, 34, 8, 8, 4, 0, 0, 0 },
+                                { 'r', OVO_A, 12, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 30, 34, 8, 8, 5, 0, 0, 0 },
+                                { 'r', OVO_A, 32, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 50, 34, 8, 8, 6, 0, 0, 0 },
+                                { 'r', OVO_A, 52, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 70, 34, 8, 8, 7, 0, 0, 0 },
+                                { 'r', OVO_A, 72, 36, 0, 0, 0, 0, 0, 0 },
+                                { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+        /* the depth is the newer in the texture: A's newer box lies right of its columns, or below its rows; A
+         * was drawn before the depth and only written back after it; and write-backs of other bytes
+         * follow as many older ones as a picture remembers */
+        { "depth-left-of-colour", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                    { 'd', OVO_A, 100, 128, 8, 40, 1, 0, 0, 0 }, { 'r', OVO_A, 102, 130, 0, 0, 0, 0, 0, 0 },
+                                    { 't', OVO_M, 100, 100, 40, 20, 6, OVO_Z, 0, 0 } }, 1 },
+        { "depth-above-colour", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                  { 'd', OVO_A, 0, 200, 64, 8, 1, 0, 0, 0 }, { 'r', OVO_A, 2, 202, 0, 0, 0, 0, 0, 0 },
+                                  { 't', OVO_M, 100, 100, 40, 20, 6, OVO_Z, 0, 0 } }, 1 },
+        { "depth-over-unwritten", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                 { 'b', OVO_A, 0, 120, 128, 160, 1, OVO_Z, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 12, 0, 0, 0 },
+                                 { 'd', OVO_S, 0, 0, 8, 8, 3, 0, 0, 0 }, { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+        { "depth-after-many", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'd', OVO_A, 0, 120, 128, 160, 1, 0, 0, 0 },
+                                { 'r', OVO_A, 12, 122, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 10, 34, 8, 8, 4, 0, 0, 0 },
+                                { 'r', OVO_A, 12, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 30, 34, 8, 8, 5, 0, 0, 0 },
+                                { 'r', OVO_A, 32, 36, 0, 0, 0, 0, 0, 0 }, { 'd', OVO_A, 50, 34, 8, 8, 6, 0, 0, 0 },
+                                { 'r', OVO_A, 52, 36, 0, 0, 0, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                { 'd', OVO_A, 70, 34, 8, 8, 7, 0, 0, 0 }, { 'r', OVO_A, 72, 36, 0, 0, 0, 0, 0, 0 },
+                                { 'd', OVO_A, 90, 34, 8, 8, 8, 0, 0, 0 }, { 'r', OVO_A, 92, 36, 0, 0, 0, 0, 0, 0 },
+                                { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+        /* a render target P behind its own depth buffer, at A's place; 64 rows of each are used, so no byte is
+         * used twice. The second pass clears the depth again and samples P. With an upload behind P's rows, and
+         * without */
+        { "small-depth-upload", { { 'z', OVO_A, 0, 0, 512, 64, 9, 0, 0, 0 }, { 'b', OVO_P, 0, 0, 512, 64, 1, OVO_A, 0, 0 },
+                                  { 'w', OVO_P, 0, 150, 0, 0, 3, 0, 0, 0 }, { 'w', OVO_P, 40, 150, 0, 0, 4, 0, 0, 0 },
+                                  { 'z', OVO_A, 0, 0, 512, 64, 9, 0, 0, 0 },
+                                  { 't', OVO_M, 100, 100, 40, 20, 6, OVO_P, 0, 0 } }, OVO_DIRECT },
+        { "small-depth", { { 'z', OVO_A, 0, 0, 512, 64, 9, 0, 0, 0 }, { 'b', OVO_P, 0, 0, 512, 64, 1, OVO_A, 0, 0 },
+                           { 'z', OVO_A, 0, 0, 512, 64, 9, 0, 0, 0 }, { 't', OVO_M, 100, 100, 40, 20, 6, OVO_P, 0, 0 } }, OVO_DIRECT },
+        /* depth over P, read back; what was drawn into the buffer since lies beside the texture */
+        { "depth-read-back-before", { { 'd', OVO_P, 0, 0, 512, 136, 9, 0, 0, 0 }, { 'z', OVO_P, 0, 0, 512, 16, 7, 0, 0, 0 },
+                                      { 'r', OVO_P, 8, 2, 0, 0, 0, 0, 0, 0 }, { 'z', OVO_P, 300, 200, 100, 40, 4, 0, 0, 0 },
+                                      { 't', OVO_M, 100, 100, 16, 8, 3, OVO_P, 0, 0 } } },
+        /* the other way round: a depth buffer behind the 64 rows of P, which is drawn last */
+        { "depth-behind-colour", { { 'd', OVO_P, 0, 0, 512, 64, 1, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 64, 9, 0, 0, 0 },
+                                   { 'd', OVO_P, 0, 0, 512, 64, 2, 0, 0, 0 },
+                                   { 't', OVO_M, 100, 100, 16, 8, 5, OVO_Z, 0, 0 } } },
+        /* the CPU sees the first eight rows of a depth buffer where the next eight lie */
+        { "depth-swapped-rows", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 8, 9, 0, 0, 0 },
+                                  { 't', OVO_M, 100, 100, 4, 4, 2, OVO_Y, 0, 0 } } },
+        /* depth drawn beside P's pixels, in the same buffer: writing it back leaves them, and pixels older
+         * than the depth do not follow it */
+        { "depth-beside-colour", { { 'b', OVO_A, 33, 116, 67, 158, 3, OVO_Z, 0, 0 }, { 'd', OVO_P, 156, 101, 33, 26, 5, 0, 0, 0 },
+                                   { 'z', OVO_Z, 69, 6, 13, 37, 5, 0, 0, 0 }, { 'w', OVO_P, 103, 114, 0, 0, 3, 0, 0, 0 },
+                                   { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 59, 3 } } },
+        { "depth-over-colour-read", { { 'z', OVO_Z, 300, 0, 8, 8, 5, 0, 0, 0 }, { 'd', OVO_P, 28, 90, 17, 24, 1, 0, 0, 0 },
+                                      { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                      { 'r', OVO_P, 300, 120, 0, 0, 0, 0, 0, 0 } } },
+        /* the same with P the newer; a depth box written back once is not written again over newer colour */
+        { "colour-over-depth-read", { { 'd', OVO_P, 28, 100, 17, 24, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                      { 'd', OVO_P, 28, 100, 17, 24, 1, 0, 0, 0 },
+                                      { 'r', OVO_P, 300, 120, 0, 0, 0, 0, 0, 0 } } },
+        { "depth-written-once", { { 'z', OVO_Z, 0, 0, 40, 40, 9, 0, 0, 0 }, { 'r', OVO_P, 300, 120, 0, 0, 0, 0, 0, 0 },
+                                  { 'd', OVO_P, 0, 96, 20, 20, 1, 0, 0, 0 }, { 'z', OVO_Z, 300, 0, 8, 8, 5, 0, 0, 0 } } },
+        /* P made again from another format: what the old picture drew is not P's */
+        { "depth-after-rekey", { { 'd', OVO_H, 0, 100, 128, 100, 3, 0, 0, 0 }, { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 },
+                                 { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 }, { 'd', OVO_P, 200, 10, 8, 8, 4, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } } },
+        /* the depth that the texture reads is not the first drawn into the buffer */
+        { "depth-second-box", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 200, 8, 8, 5, 0, 0, 0 },
+                                { 'd', OVO_S, 0, 0, 8, 8, 3, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 64, 9, 0, 0, 0 }, { 't', OVO_M, 100, 100, 20, 20, 5, OVO_Z, 0, 0 } } },
+        /* a colour draw that writes no depth is queued with one that does, over P's pixels */
+        { "depth-queued-with-colour", { { 'z', OVO_Z, 300, 0, 8, 8, 5, 0, 0, 0 }, { 'd', OVO_P, 0, 96, 40, 40, 1, 0, 0, 0 },
+                                        { 'b', OVO_M, 0, 0, 100, 60, 3, OVO_Z, 0, 0 },
+                                        { 'z', OVO_Z, 300, 0, 8, 8, 9, 0, 0, 0 } } },
+        /* P itself drawn over the depth; M alone, as in depth-then-colour */
+        { "colour-drawn-last", { { 'd', OVO_P, 200, 10, 8, 8, 2, 0, 0, 0 }, { 'z', OVO_Z, 0, 0, 512, 272, 9, 0, 0, 0 },
+                                 { 'd', OVO_P, 0, 96, 128, 100, 1, 0, 0, 0 },
+                                 { 't', OVO_M, 100, 100, 40, 20, 0, OVO_Z, 0, 0 } }, 1 },
+    };
+    uint32_t *mem = (uint32_t *)malloc(2u * (OVO_SHOWS * DRAW_W * FB_H * 4u + (size_t)GEGPU_VRAM_BYTES));
+    if (!mem) return 0;
+    OvoRun run[2];
+    uint32_t *p = mem;
+    for (int g = 0; g < 2; g++) {
+        for (int i = 0; i < OVO_SHOWS; i++, p += DRAW_W * FB_H) run[g].shown[i] = p;
+        run[g].vram = p;
+        p += GEGPU_VRAM_BYTES / 4u;
+    }
+    GeState saved = *s_ge;
+    int ok = 1;
+    for (size_t c = 0; c < sizeof cells / sizeof cells[0]; c++) {
+        unsigned bad = 0;
+        const uint32_t from = cells[c].m_only == 1 ? k_ovo_place[OVO_M].fba / 4u : 0u;
+        const uint32_t words = cells[c].m_only == 1 ? 512u * FB_H : GEGPU_VRAM_BYTES / 4u;
+        const unsigned long direct0 = s_cnt_rtt_direct;
+        const int ran = ovo_run(&cells[c], 0, &run[0]) && ovo_run(&cells[c], 1, &run[1]);
+        const int bound = cells[c].m_only != OVO_DIRECT || s_cnt_rtt_direct > direct0;
+        for (int i = 0; ran && i < run[0].shows; i++)
+            bad += ovo_differ(cells[c].name, "shown picture", i + 1, run[1].shown[i], run[0].shown[i], DRAW_W * FB_H, DRAW_W);
+        if (ran) bad += ovo_differ(cells[c].name, "VRAM as words of", 512, run[1].vram + from, run[0].vram + from, words, 512u);
+        if (!ran || bad || !bound) {
+            fprintf(stderr, "gpu coherence selftest [overlap-order %s]: FAIL %u pixels are not ge.c's (scale %d)%s\n",
+                    cells[c].name, bad, s_scale, bound ? "" : "; the sprite did not bind its picture");
+            ok = 0;
+        } else {
+            printf("gpu coherence selftest: PASS overlap-order %s %d shown pictures and %s are ge.c's\n",
+                   cells[c].name, run[0].shows, cells[c].m_only == 1 ? "the sprite" : "all of VRAM");
+        }
+    }
+    free(mem);
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    return ok;
+}
+
+/* live-scale-owed (#3391, #3322): what guest VRAM is owed when the render scale changes. The scripts of
+ * depth-partial-users, depth-partial-order and overlap-order run again with a change between every two
+ * steps, so each part of a depth buffer or picture that only an image holds (rows and columns not read
+ * back, pictures and depth drawn over each other, stores and write-backs that wait) goes through new
+ * images before it is needed. Every load, shown picture and byte must still be ge.c's. */
+static int coherence_run_live_scale_owed(void) {
+    const int was = s_scale;
+    char err[160] = "";
+    s_owed_rescales = 1;
+    int ok = coherence_run_depth_partial_users();
+    ok = coherence_run_depth_partial_order() && ok;
+    ok = coherence_run_overlap_order() && ok;
+    const unsigned changes = s_owed_rescales - 1u;
+    s_owed_rescales = 0;
+    ok = gegpu_set_render_scale(was, err, sizeof err) && changes > 400u && ok;
+    if (ok) printf("gpu coherence selftest: PASS %-22s %u changes of scale between the steps\n", "live-scale-owed", changes);
+    else fprintf(stderr, "gpu coherence selftest [live-scale-owed]: FAIL after %u changes of scale (%s)\n", changes, err);
+    return ok;
+}
+
 /* write-back-order (#3972): targets that share guest bytes, as tiles 128 pixels apart in one 512-pixel
  * 8888 stride do: X at 0x158000, Y at 0x158200 (X's x 128 is Y's x 0) and Z at 0x158400 (X's x 256); S at
  * 0x020000 shares no bytes with them and is only a block transfer's source.
@@ -22128,6 +24494,51 @@ static int wbo_cell(const WboCell *cell) {
     return 1;
 }
 
+/* The same rule over a long mixed run: boxes drawn into X, Y and Z at places a fixed sequence picks, submitted
+ * or left queued, with guest reads and guest stores between them, against a model that keeps the last write of
+ * each pixel. Every read, and every pixel of the shared rows at the end, must be the model's. */
+static int wbo_mixed(void) {
+    enum { STEPS = 600, ROWS = 96, STRIDE = 512 };
+    uint32_t *model = (uint32_t *)calloc((size_t)ROWS * STRIDE, sizeof(*model));
+    if (!model) return 0;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    uint32_t rng = 5937u;
+    int ok = 1, bad = 0;
+    for (int i = 0; ok && i < STEPS && !bad; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        const uint8_t k = (uint8_t)((rng >> 8) % 3u);                /* 128 pixels apart: Z starts at X's x 256 */
+        const int x = 1 + (int)((rng >> 12) % 200u), y = 1 + (int)((rng >> 21) % (ROWS - 9u));
+        const uint32_t at = (uint32_t)y * STRIDE + (uint32_t)x + 128u * k, colour = 0xFF000000u | (uint32_t)(i + 1) * 97u;
+        const uint32_t what = (rng >> 28) & 15u;
+        if (what < 12u) {
+            ge_state_note_external_write();
+            ok = tch_draw(s_wbo_fba[k], 479, 271, x, y, colour, ~0u) && (what < 6u || submit_pending());
+            for (uint32_t p = 0; p < 64u; p++) model[at + (p >> 3) * STRIDE + (p & 7u)] = colour;
+        } else if (what < 14u) {
+            MEM_W32(wbo_at(k, x, y), colour);
+            model[at] = colour;
+        } else {
+            bad = MEM_R32(wbo_at(k, x, y)) != model[at];
+        }
+    }
+    for (uint32_t p = 0; ok && p < (uint32_t)ROWS * STRIDE; p++) bad += MEM_R32(0x04000000u | (s_wbo_fba[0] + p * 4u)) != model[p];
+    *s_ge = saved;
+    free(model);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || bad) {
+        fprintf(stderr, "gpu coherence selftest [write-back-order mixed]: FAIL scale=%d drawn=%d, %d pixel(s) hold an "
+                "older write\n", s_scale, ok, bad);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS write-back-order mixed %d draws, stores and reads: every pixel holds its last "
+           "write\n", STEPS);
+    return 1;
+}
+
 static int coherence_run_write_back_order(void) {
     /* end of steps: op 0; end of wants: c 0xff */
 #define WBO_END { 0, 0, 0, 0, 0 }
@@ -22189,7 +24600,182 @@ static int coherence_run_write_back_order(void) {
     int ok = 1;
     for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++)
         if (!wbo_cell(&cells[i])) ok = 0;
+    if (!wbo_mixed()) ok = 0;
     return ok;
+}
+
+/* stacked-pictures (#5937): two pictures of one 512-pixel 8888 stride, Y some rows below X, each drawn
+ * into in four places every frame and read by nobody. "stacked": Y starts below X's last row, with a
+ * box in each corner of both. "between": Y's boxes lie between X's upper and lower ones. No draw touches
+ * the other picture, so at every scale no frame writes one back, which waits for the GPU: the space
+ * between two draws, and a margin around them, do not count as drawn (before, 5 and 11 write-backs).
+ * Only what X drew before Y was there is one box, which Y's first draws write back. Every box then
+ * reads back with its last colour. */
+static int coherence_run_stacked_pictures(void) {
+    const char *name = "stacked-pictures";
+    static const struct { const char *name; uint32_t rows; int y[2][2]; unsigned long write_backs; } cells[] = {
+        { "stacked", 136u, { { 1, 128 }, { 1, 128 } }, 0u },
+        { "between", 96u, { { 1, 200 }, { 10, 90 } }, 1u },
+    };
+    const uint32_t x = 0x100000u, frames = 6u;
+    int ok = 1;
+    for (size_t c = 0; c < sizeof cells / sizeof cells[0]; c++) {
+        const uint32_t fbas[2] = { x, x + cells[c].rows * 2048u };
+        coherence_reset_targets();
+        coherence_reset_depths();
+        memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+        GeState saved = *s_ge;
+        const unsigned long rb0 = s_cnt_readback;
+        const uint64_t waits0 = s_replay_stats.boundary[GEGPU_BOUNDARY_READBACK].waits;
+        int drew = 1, bad = 0;
+        for (uint32_t f = 0; drew && f < frames; f++) {
+            for (uint32_t k = 0; drew && k < 2u; k++)
+                for (int b = 0; drew && b < 4; b++)
+                    drew = tch_draw(fbas[k], 479, 271, b & 1 ? 472 : 1, cells[c].y[k][b >> 1],
+                                    tch_colour(k * 4u + (uint32_t)b, f), ~0u);
+            drew = drew && submit_pending();
+        }
+        const unsigned long readbacks = s_cnt_readback - rb0;
+        const uint64_t waits = s_replay_stats.boundary[GEGPU_BOUNDARY_READBACK].waits - waits0;
+        for (uint32_t k = 0; drew && k < 2u; k++)
+            for (int b = 0; b < 4; b++)
+                for (int i = 0; i < 8; i++) {   /* the box's diagonal */
+                    const uint32_t row = (uint32_t)(cells[c].y[k][b >> 1] + i), col = (b & 1 ? 472u : 1u) + (uint32_t)i;
+                    bad += MEM_R32(0x04000000u | (fbas[k] + (row * 512u + col) * 4u)) !=
+                           tch_colour(k * 4u + (uint32_t)b, frames - 1u);
+                }
+        *s_ge = saved;
+        coherence_reset_targets();
+        coherence_reset_depths();
+        const unsigned long want = cells[c].write_backs;
+        if (!drew || bad || readbacks != want || waits != want) {
+            fprintf(stderr, "gpu coherence selftest [%s %s]: FAIL scale=%d drawn=%d, %d pixels lost their last box, "
+                    "%lu write-backs (want %lu) and %llu waits for a readback over %u frames\n", name, cells[c].name,
+                    s_scale, drew, bad, readbacks, want, (unsigned long long)waits, frames);
+            ok = 0;
+            continue;
+        }
+        printf("gpu coherence selftest: PASS %s %s scale=%d: %lu write-backs over %u frames, every box holds its last "
+               "colour\n", name, cells[c].name, s_scale, readbacks, frames);
+    }
+    return ok;
+}
+
+/* A clear-mode box of `w` x `h` pixels at (x, y) of the target at `fba`. */
+static int dkp_box(uint32_t fba, uint32_t stride, uint32_t fmt, float x, float y, float w, float h, uint32_t raw) {
+    memset(s_ge, 0, sizeof(*s_ge));
+    s_ge->fbp = 0x04000000u | fba;
+    s_ge->fbw = stride;
+    s_ge->fbfmt = fmt;
+    s_ge->zbp = TCH_ZBP;
+    s_ge->zbw = 512u;
+    s_ge->scis_x2 = (int)stride - 1;
+    s_ge->scis_y2 = FB_H - 1;
+    s_ge->maxz = 65535;
+    s_ge->clear = 1;
+    s_ge->clear_mode = 0x301;
+    ge_state_note_external_write();
+    GeVtx p0 = { x, y, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, (int)(raw & 0xffu), (int)((raw >> 8) & 0xffu),
+                 (int)((raw >> 16) & 0xffu), (int)(raw >> 24) };
+    GeVtx p1 = p0;
+    p1.x = x + w;
+    p1.y = y + h;
+    return hook_sprite(&p0, &p1, 0) == 1;
+}
+
+/* detail-kept (#5937): picture X holds stripes half a pixel wide, which guest VRAM cannot, and is written back.
+ * Another picture over the same bytes, or the CPU, then writes rows of it that do not touch. Above 1x the pixels
+ * written take the guest's value, whole, and every device pixel of the others stays as it was. Before, the bytes
+ * between two rows came from guest VRAM too. At 1x they are taken with it.
+ * Cells: a box and a tall box of a tile 128 pixels into X's rows; boxes at rows 1 and 100 of one; a box over the
+ * end of X's rows; two of a picture with rows half as long, one of them 64 rows tall; one of a 16-bit picture, whose edges cut X's
+ * pixels; and the CPU's writes to rows 0 and 100. Each box is one piece. */
+static int coherence_run_detail_kept(void) {
+    const char *name = "detail-kept";
+    enum { X = 0x100000, ROWS = 140, STRIDE = 512 };
+    static const struct { const char *name; uint32_t off, stride; int x, y[2], w, h; unsigned long at_1x, above; uint32_t fmt; } cells[] = {
+        { "tile", 0x200u, 512u, 10, { 10, -1 }, 8, 8, 1u, 1u, 3u },
+        { "tall-tile", 0x200u, 512u, 10, { 4, -1 }, 100, 128, 1u, 1u, 3u },
+        { "rows-1-and-100", 0x200u, 512u, 10, { 1, 100 }, 300, 1, 2u, 2u, 3u },
+        { "row-end", 500u * 4u, 512u, 8, { 10, -1 }, 8, 8, 1u, 1u, 3u },
+        { "half-stride", 0x200u, 256u, 10, { 10, -1 }, 8, 8, 1u, 1u, 3u },
+        { "half-stride-tall", 0x200u, 256u, 100, { 10, -1 }, 64, 64, 1u, 1u, 3u },   /* some rows run over X's row end */
+        { "cut-pixels", 0x200u, 512u, 11, { 10, -1 }, 8, 40, 1u, 1u, 0u },
+        { "cpu-rows-0-and-100", 0u, 0u, 0, { 0, 100 }, 512, 1, 2u, 2u, 3u },
+    };
+    uint32_t *was = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u), *dev = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u);
+    uint8_t *wrote = (uint8_t *)malloc((size_t)ROWS * STRIDE);
+    const int ok = was && dev && wrote;
+    int failed = !ok;
+    const uint32_t colour = 0xFF2040E0u;
+    GeState saved = *s_ge;
+    for (size_t c = 0; ok && c < sizeof cells / sizeof cells[0]; c++) {
+        coherence_reset_targets();
+        coherence_reset_depths();
+        memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+        memset(wrote, 0, (size_t)ROWS * STRIDE);
+        const uint32_t base = 0x04000000u | X;
+        int drew = 1;
+        for (int i = 0; drew && i < STRIDE; i++) {
+            /* a base colour, then triangles, which keep an edge between two pixels as a sprite does not */
+            const uint32_t raw = 0xFF000000u | (uint32_t)(i * 37 + 11);
+            drew = dkp_box(X, STRIDE, 3u, (float)i, 0.0f, 1.0f, (float)ROWS, 0xFF000000u);
+            GeVtx q[4];
+            for (int k = 0; k < 4; k++)
+                q[k] = (GeVtx){ (float)i + (k & 1 ? 1.0f : 0.5f), k & 2 ? (float)ROWS : 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f,
+                                (int)(raw & 0xffu), (int)((raw >> 8) & 0xffu), (int)((raw >> 16) & 0xffu), 255 };
+            drew = drew && hook_tri(&q[0], &q[1], &q[2], 0) && hook_tri(&q[1], &q[3], &q[2], 0);
+        }
+        drew = drew && submit_pending();
+        (void)MEM_R32(base);                                       /* X is written back */
+        Target *t = target_find_by_fba(X);
+        drew = drew && t && t->clean_gen == t->render_gen &&
+               coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, was);
+        const unsigned long patch0 = s_cnt_patch;
+        const uint32_t y_base = 0x04000000u | (X + cells[c].off), ystride = cells[c].stride ? cells[c].stride : STRIDE;
+        for (int b = 0; drew && b < 2 && cells[c].y[b] >= 0; b++) {
+            if (cells[c].stride)
+                drew = dkp_box(X + cells[c].off, ystride, cells[c].fmt, (float)cells[c].x, (float)cells[c].y[b], (float)cells[c].w,
+                               (float)cells[c].h, colour);
+            for (int v = 0; v < cells[c].h; v++)
+                for (int u = 0; u < cells[c].w; u++) {
+                    const uint32_t at = (uint32_t)(cells[c].y[b] + v) * ystride + (uint32_t)(cells[c].x + u);
+                    if (!cells[c].stride) MEM_W32(base + at * 4u, colour);
+                    wrote[(cells[c].off + at * (cells[c].fmt == 3u ? 4u : 2u)) / 4u] = 1;
+                }
+        }
+        drew = drew && submit_pending();
+        if (cells[c].stride) (void)MEM_R32(y_base + ((uint32_t)cells[c].y[0] * ystride + (uint32_t)cells[c].x) * (cells[c].fmt == 3u ? 4u : 2u));
+        drew = drew && target_sync_cpu_writes(t) && t->gpu_valid &&
+               coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
+                                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, dev);
+        const unsigned long patches = s_cnt_patch - patch0;
+        int lost = 0, stale = 0;
+        const uint32_t s = (uint32_t)s_scale;
+        for (uint32_t y = 0; drew && y < ROWS * s; y++)
+            for (uint32_t x = 0; x < STRIDE * s; x++) {
+                const size_t at = (size_t)y * SCL_W + x;
+                const size_t px = (size_t)(y / s) * STRIDE + x / s;
+                if (wrote[px]) stale += dev[at] != ((const uint32_t *)SR_HOST(base))[px];
+                else lost += dev[at] != was[at];
+            }
+        if (!drew || lost || stale || patches != (s_tscale == 1 ? cells[c].at_1x : cells[c].above)) {
+            fprintf(stderr, "gpu coherence selftest [%s %s]: FAIL scale=%d drawn=%d: %d device pixels nobody wrote "
+                    "changed, %d written ones do not show the write, %lu pieces taken (want %lu)\n", name,
+                    cells[c].name, s_scale, drew, lost, stale, patches,
+                    s_tscale == 1 ? cells[c].at_1x : cells[c].above);
+            failed = 1;
+        } else {
+            printf("gpu coherence selftest: PASS %s %s scale=%d: every pixel nobody wrote kept its detail (%lu pieces)\n",
+                   name, cells[c].name, s_scale, patches);
+        }
+    }
+    *s_ge = saved;
+    free(was); free(dev); free(wrote);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    return !failed;
 }
 
 static int coherence_run_xfer_stride(void) {
@@ -22356,6 +24942,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "batch-state-elision") == 0) return coherence_run_batch_state_elision();
         if (strcmp(only, "scaled-upload") == 0) return coherence_run_scaled_upload();
         if (strcmp(only, "mip-lod") == 0) return coherence_run_mip_lod();
+        if (strcmp(only, "mip-span") == 0) return coherence_run_mip_span();
         if (strcmp(only, "mip-clut") == 0) return coherence_run_mip_clut();
         if (strcmp(only, "readback-rows") == 0) return coherence_run_readback_rows();
         if (strcmp(only, "sprite-scaled") == 0) return coherence_run_sprite_scaled();
@@ -22375,6 +24962,11 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "submit-batch") == 0) return coherence_run_submit_batch();   /* the snapbar mutants */
         if (strcmp(only, "depth-evict-newer") == 0) return coherence_run_depth_evict_newer();
         if (strcmp(only, "depth-zbp-switch") == 0) return coherence_run_depth_zbp_switch();
+        if (strcmp(only, "depth-small-access") == 0) return coherence_run_depth_small_access();
+        if (strcmp(only, "depth-partial-users") == 0) return coherence_run_depth_partial_users();
+        if (strcmp(only, "depth-partial-order") == 0) return coherence_run_depth_partial_order();
+        if (strcmp(only, "depth-readback-causes") == 0) return coherence_run_depth_readback_causes();
+        if (strcmp(only, "vram-page-slots") == 0) return coherence_run_vram_page_slots();
         if (strcmp(only, "depth-zbw-switch") == 0) return coherence_run_depth_zbw_switch();
         if (strcmp(only, "depth-evict-overlap") == 0) return coherence_run_depth_evict_overlap();
         if (strcmp(only, "depth-evict-holder") == 0) return coherence_run_depth_evict_holder();
@@ -22409,14 +25001,17 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "rtt-palette") == 0) return coherence_run_rtt_palette();
         if (strcmp(only, "rtt-depth-alias") == 0) return coherence_run_rtt_depth_alias();
         if (strcmp(only, "rtt-vram-view") == 0) return coherence_run_rtt_vram_view();
+        if (strcmp(only, "line-ties") == 0) return coherence_run_line_ties();
         if (strcmp(only, "color-test") == 0) return coherence_run_color_test();
         if (strcmp(only, "lines") == 0) return coherence_run_lines();
         if (strcmp(only, "points") == 0) return coherence_run_points();
         if (strcmp(only, "rtt-1x-reads") == 0) return coherence_run_rtt_1x_reads();
+        if (strcmp(only, "rtt-own-format") == 0) return coherence_run_rtt_own_format();
         if (strcmp(only, "fallback-counts") == 0) return coherence_run_fallback_counts();
         if (strcmp(only, "fallback-notice") == 0) return coherence_run_fallback_notice();
         if (strcmp(only, "host-depth") == 0) return coherence_run_host_depth();
         if (strcmp(only, "live-scale") == 0) return coherence_run_live_scale();
+        if (strcmp(only, "live-scale-owed") == 0) return coherence_run_live_scale_owed();
         if (strcmp(only, "live-scale-ref") == 0) return coherence_run_live_scale_ref();
         if (strcmp(only, "wide-raster") == 0) return coherence_run_wide_raster();
         if (strncmp(only, "ngef-", 5) == 0) return coherence_run_ngef_ram(only);
@@ -22424,6 +25019,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "movie-target") == 0) return coherence_run_movie_target();
         if (strcmp(only, "movie-strip-coverage") == 0) return coherence_run_movie_strip_coverage();
         if (strcmp(only, "psp-raster") == 0) return coherence_run_psp_raster();
+        if (strcmp(only, "corner-grid") == 0) return coherence_run_corner_grid();
         if (strcmp(only, "psp-dxt") == 0) return coherence_run_psp_dxt();
         if (strcmp(only, "clear-masks") == 0) return coherence_run_clear_masks();
         if (strcmp(only, "soft-shadow") == 0) return coherence_run_soft_shadow();
@@ -22458,7 +25054,11 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "tile-box-margin") == 0) return coherence_run_tile_box_margin();
         if (strcmp(only, "tile-present-commit") == 0) return coherence_run_tile_present_commit();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
+        if (strcmp(only, "overlap-order") == 0) return coherence_run_overlap_order();
+        if (strcmp(only, "overlap-plain") == 0) return coherence_run_overlap_plain();
         if (strcmp(only, "write-back-order") == 0) return coherence_run_write_back_order();
+        if (strcmp(only, "stacked-pictures") == 0) return coherence_run_stacked_pictures();
+        if (strcmp(only, "detail-kept") == 0) return coherence_run_detail_kept();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
         if (strcmp(only, "shutdown-diagnostics") == 0) return coherence_run_shutdown_diagnostics();
@@ -22507,6 +25107,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_upload_sequence()) ok = 0;
     if (!coherence_run_texture_dirty_same_state()) ok = 0;
     if (!coherence_run_texture_clean_page_index()) ok = 0;
+    if (!coherence_run_vram_page_slots()) ok = 0;
     if (!coherence_run_texture_ram_unnotified_change()) ok = 0;
     if (!coherence_run_texture_ram_dcache_line()) ok = 0;
     if (!coherence_run_texture_ram_linear_tail()) ok = 0;
@@ -22552,6 +25153,8 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_tile_present_commit()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;
     if (!coherence_run_write_back_order()) ok = 0;
+    if (!coherence_run_stacked_pictures()) ok = 0;
+    if (!coherence_run_detail_kept()) ok = 0;
     if (!coherence_run_xfer_stride()) ok = 0;
     if (!coherence_run_tex_make_fail()) ok = 0;
     if (!coherence_run_pcache_shader_set()) ok = 0;
@@ -22563,6 +25166,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_mip_levels()) ok = 0;
     if (!coherence_run_psp_sample_points()) ok = 0;
     if (!coherence_run_psp_raster()) ok = 0;
+    if (!coherence_run_corner_grid()) ok = 0;
     if (!coherence_run_psp_dxt()) ok = 0;
     if (!coherence_run_clear_masks()) ok = 0;
     if (!coherence_run_sprite_scaled()) ok = 0;
@@ -22571,6 +25175,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_stencil_parity()) ok = 0;
     if (!coherence_run_logic_op()) ok = 0;
     if (!coherence_run_stencil_constant()) ok = 0;
+    if (!coherence_run_line_ties()) ok = 0;
     if (!coherence_run_color_test()) ok = 0;
     if (!coherence_run_lines()) ok = 0;
     if (!coherence_run_points()) ok = 0;
@@ -22589,6 +25194,10 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_depth_evict_newer()) ok = 0;
     if (!coherence_run_depth_zbp_switch()) ok = 0;
     if (!coherence_run_depth_zbw_switch()) ok = 0;
+    if (!coherence_run_depth_readback_causes()) ok = 0;
+    if (!coherence_run_depth_small_access()) ok = 0;
+    if (!coherence_run_depth_partial_users()) ok = 0;
+    if (!coherence_run_depth_partial_order()) ok = 0;
     if (!coherence_run_depth_evict_overlap()) ok = 0;
     if (!coherence_run_depth_evict_holder()) ok = 0;
     if (!coherence_run_twin_gate()) ok = 0;
@@ -22599,7 +25208,11 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_rtt_edge()) ok = 0;
     if (!coherence_run_rtt_palette()) ok = 0;
     if (!coherence_run_rtt_depth_alias()) ok = 0;
+    /* After the twin cells: the twin check prints its first eight mismatches, which the twin mutants name. */
+    if (!coherence_run_overlap_order()) ok = 0;
+    if (!coherence_run_overlap_plain()) ok = 0;
     if (!coherence_run_rtt_1x_reads()) ok = 0;
+    if (!coherence_run_rtt_own_format()) ok = 0;
     if (!coherence_run_rtt_vram_view()) ok = 0;
     if (!coherence_run_host_depth()) ok = 0;
     if (!coherence_run_ssaa_edge()) ok = 0;

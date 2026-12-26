@@ -1332,8 +1332,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   `tests/native/hle_thread_selftest.c` carries byte for byte; `test_ge_raster_cells_match_psp` runs every cell through
   the software GE and compares its window digest with the PSP's. The same test then switches three
   deliberately wrong raster rules into `src/rt/ge.c` (`ge_test_set_raster_mutant`) and requires each to
-  fail exactly its named cells. A bottom-right fill rule fails `e-tri1`, `e-tri3` and `e-tri5`. Snapping
-  vertices to sixteenths of a pixel with a +0.5 instead of a +0.375 bias fails `e-tri3`. A dither matrix
+  fail exactly its named cells. A bottom-right fill rule fails `e-tri1`, `e-tri3` and `e-tri5`. Rounding
+  corners to the nearest sixteenth of a pixel instead of down fails `e-tri3`. A dither matrix
   read at (x + 1, y + 1) fails the seven dithered cells (`dth-*`, `clr-ca-dth565`, `clr-ca-dth8888`).
   Depth rounding is not pinned: every depth a cell draws or clears is an integer, so rounding depth to
   nearest instead of truncating passes all 189 cells. What the cells establish, for these exact states only (issue #343):

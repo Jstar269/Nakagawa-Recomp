@@ -3,7 +3,8 @@
 // Copyright (C) 2026 the Nakagawa Recomp authors
 // Derived from sal063/PSP-recompilation-project (GPL-2.0-or-later)
 // Restates src/rt/ge.c's project_cvtx and draw_prim's cull order, and ge_gpu.c's put_vert, as
-// reference functions (ge_vertex, pack_rgba, snap_ref, backend_tri, backend_sprite, cull_swap);
+// reference functions (ge_vertex, pack_rgba, snap_ref, first_centre, backend_tri, backend_sprite,
+// cull_swap);
 // the rest of this file was written for it.
 // Modified by Nakagawa Recomp contributors, 2026-11-09.
 // See NOTICE.md for upstream lineage and modification provenance.
@@ -18,7 +19,7 @@
  *   - built positions against a double-precision reference for a translating quad, a strip
  *     skinned by two bones (the reference blends the bone matrix, not the clip positions) and a
  *     morph (the reference blends the weights); vertices exactly on and one float below a 28.4
- *     tie; a sprite's floor rule in both corner orders; fog with one end saturated; colour;
+ *     tie; the pixels a sprite covers in both corner orders; fog with one end saturated; colour;
  *   - t = 1 giving B's own values bit for bit through the same path as any t, and the guard
  *     that reports it when it does not;
  *   - the index-hash gate, a draw the matcher cannot pair drawn as in B and counted with the
@@ -111,7 +112,19 @@ static void set_rgba(GeMotionVtx *v, int r, int g, int b, int a) {
     v->a = a;
 }
 
-/* What ge.c hands to the rasterizer for a vertex reference: project_cvtx, or the through-mode
+/* Where a PSP puts one axis of a corner with w 1 (#5832): cut towards the viewport's centre at the last of
+ * 16 significant bits, then down to a sixteenth. Doubles, and no line of ge_shared.h's line_end_grid. */
+static float corner_ref(double from_centre, double centre) {
+    const double larger = fmax(fabs(from_centre), fabs(centre));
+    double bit = 1.0;
+    while (larger / bit >= 65536.0) bit *= 2.0;
+    while (larger > 0.0 && larger / bit < 32768.0) bit /= 2.0;
+    const double steps = from_centre / bit;
+    const double cut = (steps < 0.0 ? ceil(steps) : floor(steps)) * bit;
+    return (float)(floor((cut + centre) * 16.0) / 16.0);
+}
+
+/* What ge.c hands to the rasterizer for a vertex reference: project_corner_cvtx, or the through-mode
  * vertex as load_vtx leaves it. */
 static void ge_vertex(const MotionTapPrim *p, const GeMotionVtx *r, GeVtx *o) {
     memset(o, 0, sizeof *o);
@@ -128,6 +141,10 @@ static void ge_vertex(const MotionTapPrim *p, const GeMotionVtx *r, GeVtx *o) {
         float ndcx = r->clip[0] * inv_w, ndcy = r->clip[1] * inv_w, ndcz = r->clip[2] * inv_w;
         o->x = ndcx * p->viewport[0] + p->viewport[3] - p->offset[0];
         o->y = ndcy * p->viewport[1] + p->viewport[4] - p->offset[1];
+        if (r->clip[3] == 1.0f) {
+            o->x = corner_ref(r->clip[0] * p->viewport[0], p->viewport[3]) - p->offset[0];
+            o->y = corner_ref(r->clip[1] * p->viewport[1], p->viewport[4]) - p->offset[1];
+        }
         float sz = ndcz * p->viewport[2] + p->viewport[5];
         o->z = sz < 0.0f ? 0.0f : sz > 65535.0f ? 65535.0f : sz;
         o->rw = inv_w;
@@ -149,16 +166,16 @@ static uint32_t pack_rgba(const GeVtx *g) {
     return r | (gg << 8) | (b << 16) | (a << 24);
 }
 
-static float snap_ref(float v) {
-    return floorf(v * 16.0f + 0.375f) * (1.0f / 16.0f);
+static float snap_ref(float v, float rw) {
+    return floorf(v * 16.0f + (rw == 1.0f ? 0.0f : 0.375f)) * (1.0f / 16.0f);
 }
 
 /* What the backend stores for a triangle (its put_vert): the snap, and under flat shading the
  * last vertex's colour. */
 static void backend_tri(int flat, const GeVtx *g, MotionBuiltVert *o) {
     for (int c = 0; c < 3; c++) {
-        o[c].x = snap_ref(g[c].x);
-        o[c].y = snap_ref(g[c].y);
+        o[c].x = snap_ref(g[c].x, g[c].rw);
+        o[c].y = snap_ref(g[c].y, g[c].rw);
         o[c].z = g[c].z;
         o[c].rw = g[c].rw;
         o[c].u = g[c].u;
@@ -168,14 +185,20 @@ static void backend_tri(int flat, const GeVtx *g, MotionBuiltVert *o) {
     }
 }
 
-/* What it stores for a sprite: the floored rectangle, and the second corner's depth, fog and
- * colour. The texture coordinates are not the builder's. */
+/* The first pixel whose centre is at or past `edge`, or at most `late` before it. */
+static float first_centre(float edge, float rw, float late) { return ceilf(snap_ref(edge, rw) - late - 0.5f); }
+
+/* What it stores for a sprite: the pixels it covers (where w is 1 at both corners, one more column for a left edge
+ * a sixteenth past a centre), and the second corner's depth, fog and colour. The texture coordinates are
+ * not the builder's. */
 static void backend_sprite(const GeVtx *g, MotionBuiltVert *o) {
-    const float xa = floorf(fminf(g[0].x, g[1].x)), xb = floorf(fmaxf(g[0].x, g[1].x));
-    const float ya = floorf(fminf(g[0].y, g[1].y)), yb = floorf(fmaxf(g[0].y, g[1].y));
+    const float late = g[0].rw == 1.0f && g[1].rw == 1.0f ? 1.0f / 16.0f : 0.0f;
+    const int l = g[0].x <= g[1].x ? 0 : 1, t = g[0].y <= g[1].y ? 0 : 1;
+    const float xa = first_centre(g[l].x, g[l].rw, late), xb = first_centre(g[1 - l].x, g[1 - l].rw, 0.0f);
+    const float ya = first_centre(g[t].y, g[t].rw, 0.0f), yb = first_centre(g[1 - t].y, g[1 - t].rw, 0.0f);
     for (int c = 0; c < 2; c++) {
-        o[c].x = snap_ref(c ? xb : xa);
-        o[c].y = snap_ref(c ? yb : ya);
+        o[c].x = c ? xb : xa;
+        o[c].y = c ? yb : ya;
         o[c].z = g[1].z;
         o[c].rw = 1.0f;
         o[c].u = o[c].v = 0.0f;
@@ -382,10 +405,10 @@ static uint32_t check_t1(const char *cell, MotionBuild *b, const MotionTapFrame 
 
 static uint32_t s_exact;            /* positions compared exactly (the reference is not near a tie) */
 
-/* `got` is the 28.4 snap of `ref`: exactly, unless the reference lies so close to a tie that
+/* `got` is the 28.4 snap of `ref`, whose vertex has 1/w `rw`: exactly, unless the reference lies so close to a tie that
  * float rounding may fall on either side of it. */
-static void expect_snapped(const char *cell, const char *axis, double ref, float got) {
-    const double g = ref * 16.0 + 0.375, lo = floor(g), frac = g - lo;
+static void expect_snapped(const char *cell, const char *axis, double ref, double rw, float got) {
+    const double g = ref * 16.0 + (rw == 1.0 ? 0.0 : 0.375), lo = floor(g), frac = g - lo;
     CHECK((double)got * 16.0 == floor((double)got * 16.0), "%s: %s %.9g is off the 28.4 grid", cell, axis,
           (double)got);
     if (frac > 0.01 && frac < 0.99) {
@@ -404,11 +427,15 @@ static void expect_screen(const char *cell, const MotionTapPrim *p, const double
         rw = 1.0 / c[3];
         x = c[0] * rw * (double)p->viewport[0] + (double)p->viewport[3] - (double)p->offset[0];
         y = c[1] * rw * (double)p->viewport[1] + (double)p->viewport[4] - (double)p->offset[1];
+        if (rw == 1.0) {
+            x = (double)corner_ref(c[0] * (double)p->viewport[0], p->viewport[3]) - (double)p->offset[0];
+            y = (double)corner_ref(c[1] * (double)p->viewport[1], p->viewport[4]) - (double)p->offset[1];
+        }
         z = c[2] * rw * (double)p->viewport[2] + (double)p->viewport[5];
         z = z < 0.0 ? 0.0 : z > 65535.0 ? 65535.0 : z;
     }
-    expect_snapped(cell, "x", x, o->x);
-    expect_snapped(cell, "y", y, o->y);
+    expect_snapped(cell, "x", x, rw, o->x);
+    expect_snapped(cell, "y", y, rw, o->y);
     CHECK(fabs((double)o->z - z) <= 1e-5 * (1.0 + fabs(z)), "%s: z is %.9g, reference %.9g", cell, (double)o->z, z);
     CHECK(fabs((double)o->rw - rw) <= 1e-6 * fabs(rw), "%s: rw is %.9g, reference %.9g", cell, (double)o->rw, rw);
 }
@@ -625,33 +652,74 @@ static void cell_morph(void) {
     motion_tap_frame_free(fb);
 }
 
-/* The snap is floor(v * 16 + 0.375) / 16: a position whose v * 16 + 0.375 is a whole number is
- * on a tie and takes the step above; one float below it takes the step below. Through mode, so
- * every value here is exact. */
+/* The snap rounds down to a sixteenth: a position on one keeps it, and one float below it takes the step
+ * below. Through mode, so every value here is exact. */
 static void cell_tie(void) {
     Draw d[2];
     d[0] = draw_any(3, 3, 3, 1);
     d[1] = d[0];
-    const float tie = 9.9765625f;                    /* 9.9765625 * 16 + 0.375 = 160 */
     set_clip(&d[0].v[0], 9.0f, 20.0f, 100.0f, 1.0f);
-    set_clip(&d[1].v[0], 10.953125f, 21.953125f, 300.0f, 1.0f);              /* halfway: the tie in x and in y */
+    set_clip(&d[1].v[0], 11.0f, 22.0f, 300.0f, 1.0f);                        /* halfway: a step in x and in y */
     set_clip(&d[0].v[1], 9.0f, 60.0f, 100.0f, 1.0f);
-    set_clip(&d[1].v[1], 10.953125f - ldexpf(1.0f, -19), 60.0f, 100.0f, 1.0f);   /* halfway: one float below it */
+    set_clip(&d[1].v[1], 11.0f - ldexpf(1.0f, -19), 60.0f, 100.0f, 1.0f);        /* halfway: one float below it */
     set_clip(&d[0].v[2], 40.0f, 40.0f, 100.0f, 1.0f);
     set_clip(&d[1].v[2], 40.21875f, 40.0f, 100.0f, 1.0f);                    /* halfway 40.109375: between steps */
     MotionTapFrame *fa = frame(&d[0], 1), *fb = frame(&d[1], 1);
     MotionBuild *b = builder();
     MotionBuiltVert out[3];
     CHECK(plan(b, fa, fb) == 1 && motion_build_prim(b, 0, 0.5f, out, NULL) == MOTION_ITEM_BUILT, "tie: built");
-    CHECK(tie * 16.0f + 0.375f == 160.0f, "tie: the constant is a tie");
-    CHECK(out[0].x == 10.0f && out[0].y == 21.0f, "tie: on the tie the step above (%.9g, %.9g)", (double)out[0].x,
+    CHECK(out[0].x == 10.0f && out[0].y == 21.0f, "tie: on a step it stays (%.9g, %.9g)", (double)out[0].x,
           (double)out[0].y);
     CHECK(out[1].x == 9.9375f, "tie: one float below it the step below (%.9g)", (double)out[1].x);
-    CHECK(out[2].x == 40.125f, "tie: 40.109375 takes the step above its 0.625 point (%.9g)", (double)out[2].x);
+    CHECK(out[2].x == 40.0625f, "tie: 40.109375 takes the step below (%.9g)", (double)out[2].x);
     CHECK(out[0].z == 200.0f && out[0].rw == 1.0f && out[0].fog == 1.0f, "tie: through mode mixes z, rw is 1 "
           "(%g %g %g)", (double)out[0].z, (double)out[0].rw, (double)out[0].fog);
     CHECK(check_t1("tie", b, fb) == 1, "tie: checked at t = 1");
     motion_build_free(b);
+    motion_tap_frame_free(fa);
+    motion_tap_frame_free(fb);
+}
+
+/* Transform mode with w 1 (#5832), off the grid on both sides of the viewport's centre (240, 136): a corner is
+ * cut towards the centre, so those left of and above it go to the sixteenth above, the others to the one below. */
+static void w1_clip(GeMotionVtx *v, float x, float y) {
+    set_clip(v, (x - 240.0f) / 240.0f, (136.0f - y) / 136.0f, 0.0f, 1.0f);
+}
+
+static void cell_w1(void) {
+    static const float tri[3][2] = { { 100.03f, 50.03f }, { 300.03f, 60.03f }, { 110.03f, 200.03f } };
+    static const float want[3][2] = { { 100.0625f, 50.0625f }, { 300.0f, 60.0625f }, { 110.0625f, 200.0f } };
+    Draw a[2], b[2];
+    a[0] = draw_any(3, 3, 6, 0);
+    a[1] = draw_any(6, 2, 7, 0);
+    b[0] = a[0];
+    b[1] = a[1];
+    for (int c = 0; c < 3; c++) {              /* halfway each corner is at `tri` */
+        w1_clip(&a[0].v[c], tri[c][0] - 4.0f, tri[c][1] - 2.0f);
+        w1_clip(&b[0].v[c], tri[c][0] + 4.0f, tri[c][1] + 2.0f);
+    }
+    /* Halfway from (100.53, 50.53) to (300.53, 200.53). The left edge goes to 100.5625, one sixteenth past the
+     * centre of column 100, which it still lights; the top edge at 50.5625 does not light row 50. */
+    w1_clip(&a[1].v[0], 96.53f, 48.53f);
+    w1_clip(&a[1].v[1], 296.53f, 198.53f);
+    w1_clip(&b[1].v[0], 104.53f, 52.53f);
+    w1_clip(&b[1].v[1], 304.53f, 202.53f);
+    MotionTapFrame *fa = frame(a, 2), *fb = frame(b, 2);
+    MotionBuild *m = builder();
+    MotionBuiltVert out[3];
+    CHECK(plan(m, fa, fb) == 1 && motion_build_result(m)->built == 2, "w1: both are built (why %#x)",
+          (unsigned)motion_build_result(m)->why);
+    CHECK(motion_build_prim(m, 0, 0.5f, out, NULL) == MOTION_ITEM_BUILT, "w1: the triangle is built");
+    for (int c = 0; c < 3; c++)
+        CHECK(out[c].x == want[c][0] && out[c].y == want[c][1] && out[c].rw == 1.0f,
+              "w1: triangle corner %d is (%.9g, %.9g), want (%.9g, %.9g)", c, (double)out[c].x, (double)out[c].y,
+              (double)want[c][0], (double)want[c][1]);
+    CHECK(motion_build_prim(m, 1, 0.5f, out, NULL) == MOTION_ITEM_BUILT, "w1: the sprite is built");
+    CHECK(out[0].x == 100.0f && out[0].y == 51.0f && out[1].x == 300.0f && out[1].y == 200.0f,
+          "w1: the sprite covers (%g, %g) to (%g, %g), want (100, 51) to (300, 200)", (double)out[0].x,
+          (double)out[0].y, (double)out[1].x, (double)out[1].y);
+    CHECK(check_t1("w1", m, fb) == 2, "w1: both are checked at t = 1");
+    motion_build_free(m);
     motion_tap_frame_free(fa);
     motion_tap_frame_free(fb);
 }
@@ -730,7 +798,7 @@ static void sprite_at(Draw *d, uint32_t k, float x0, float y0, float x1, float y
     set_clip(&d->v[k * 2u + 1u], x1, y1, z1, 1.0f);
 }
 
-/* A sprite is the rectangle of its two floored corners, with the second corner's depth, fog
+/* A sprite is the rectangle of the pixels it covers between its two corners, with the second corner's depth, fog
  * and colour, whichever corner is the upper left. */
 static void cell_sprite(void) {
     Draw d[2];
@@ -754,8 +822,8 @@ static void cell_sprite(void) {
     CHECK(motion_build_result(b)->built == 2 && motion_build_result(b)->copied == 1, "sprite: two built, one copied");
     /* Halfway the corners are (10.75, 21.0) and (31.0, 40.5). */
     CHECK(motion_build_prim(b, 0, 0.5f, out, mv) == MOTION_ITEM_BUILT, "sprite: record 0 is built");
-    CHECK(out[0].x == 10.0f && out[0].y == 21.0f && out[1].x == 31.0f && out[1].y == 40.0f,
-          "sprite: floored corners (%g, %g) (%g, %g)", (double)out[0].x, (double)out[0].y, (double)out[1].x,
+    CHECK(out[0].x == 11.0f && out[0].y == 21.0f && out[1].x == 31.0f && out[1].y == 40.0f,
+          "sprite: the pixels it covers (%g, %g) (%g, %g)", (double)out[0].x, (double)out[0].y, (double)out[1].x,
           (double)out[1].y);
     CHECK(out[0].z == 200.0f && out[1].z == 200.0f && out[0].rw == 1.0f && out[0].fog == 1.0f &&
           out[0].rgba == 0xFF006496u && out[1].rgba == 0xFF006496u && out[0].u == 0.0f && out[0].v == 0.0f,
@@ -779,7 +847,7 @@ static void cell_sprite(void) {
           (unsigned)motion_build_result(b)->why);
     /* A moving sprite B's backend never drew, having no pixel: nothing of B to move. */
     Draw thin = d[1];
-    sprite_at(&thin, 0, 11.25f, 21.25f, 11.75f, 40.75f, 300.0f);
+    sprite_at(&thin, 0, 11.625f, 21.25f, 11.875f, 40.75f, 300.0f);
     MotionTapFrame *ft = frame(&thin, 1);
     CHECK(plan(b, fa, ft) == 0 && motion_build_result(b)->why == MOTION_WHY_NOT_PLAIN,
           "sprite: one with no pixel in B stops the frame (%#x)", (unsigned)motion_build_result(b)->why);
@@ -802,7 +870,7 @@ static void cell_sprite(void) {
     CHECK(plan(b, fa, fb) == 1 && motion_build_prim(b, 0, 0.5f, out, NULL) == MOTION_ITEM_BUILT,
           "sprite: a transform-mode sprite is built (why %#x)", (unsigned)motion_build_result(b)->why);
     /* Halfway: clip (-0.415, 0.535) and (-0.145, 0.275) over w = 2: x 190.2 and 222.6, y 99.6 and 117.3. */
-    CHECK(out[0].x == 190.0f && out[1].x == 222.0f && out[0].y == 99.0f && out[1].y == 117.0f && out[0].rw == 1.0f,
+    CHECK(out[0].x == 190.0f && out[1].x == 223.0f && out[0].y == 100.0f && out[1].y == 117.0f && out[0].rw == 1.0f,
           "sprite: transform-mode corners (%g, %g) (%g, %g)", (double)out[0].x, (double)out[0].y, (double)out[1].x,
           (double)out[1].y);
     CHECK(check_t1("sprite", b, fb) == 1, "sprite: the transform-mode sprite is checked at t = 1");
@@ -1668,6 +1736,7 @@ int main(void) {
     cell_strip();
     cell_morph();
     cell_tie();
+    cell_w1();
     cell_index_gate();
     cell_sprite();
     cell_fog();
