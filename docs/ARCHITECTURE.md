@@ -1153,7 +1153,10 @@ new module starts at its `module_start` with its own `$gp` and the copied `argle
 new root stack.
 
 This is a synthetic program-replacement contract. Unsupported target classes and arguments fail
-closed with a named refusal, which gives a disc program's whole path. The build declares no copy of
+closed with a named refusal, which gives a disc program's whole path. A `disc0:`/`umd0:` program that the
+mounted disc does not have is not a refusal: the call returns `0x8002012f`
+(`SCE_KERNEL_ERROR_NOFILE`; PPSSPP-derived, not PSP-measured), the log names the path, and the
+game goes on. The build declares no copy of
 the main executable and no fixed-address program linked over it, so a LoadExec of either, a return
 to the main program included, is still refused ([#3519](https://github.com/Jstar269/nakagawa-recomp/issues/3519));
 no network route participates in loading or validation.
