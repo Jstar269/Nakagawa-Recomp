@@ -347,6 +347,10 @@ CASE_ID = 192
 # context only; each cell's window saved and restored, every 256-byte granule checksummed.
 else ifeq ($(CASE),ge-transfer-mirror)
 CASE_ID = 201
+# 280: #5676 and #3311's texture cache cells (probe_ge_sample.c): when a rewritten texture, palette
+# or picture shows, in the same list and the next, and which texels stay old. Game context only.
+else ifeq ($(CASE),ge-tex-cache)
+CASE_ID = 280
 # 194: #3325's antialiased-line cells (probe_ge_aa_line.c, PSP-GE-AALINE-001): the coverage alpha
 # of an antialiased line pixel and where an antialiased textured line takes its texel from.
 else ifeq ($(CASE),ge-aa-line)
@@ -967,6 +971,10 @@ TARGET = $(BUILD_DIR)/ge_depth_bounds
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),ge-transfer-mirror)
 TARGET = $(BUILD_DIR)/ge_transfer_mirror
+OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
+# The GE texture cache cells: the same source as the sample-point cells, case 280.
+else ifeq ($(CASE),ge-tex-cache)
+TARGET = $(BUILD_DIR)/ge_tex_cache
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE antialiased-line cells: their own source with the same writer, ThreadManForUser
 # block and module lifecycle as the GE sample-point cells, case 194.

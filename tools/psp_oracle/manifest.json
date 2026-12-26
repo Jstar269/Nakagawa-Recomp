@@ -3252,6 +3252,65 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-TEXCACHE-001",
+        "status": "implemented",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+        "evidence_cases": [
+          "ram-*",
+          "vram-*",
+          "big-*",
+          "clut-*",
+          "t8-*",
+          "rtt-*",
+          "over-*",
+          "xfer-*",
+          "line-*",
+          "k1-*",
+          "ge-tex-cache-done"
+        ],
+        "measurement_note": "Measured by one PSP-3000 launch on 2026-12-26 UTC (boot 392, game context) of commit acad7c488d90, case ge-tex-cache: 309 records and the done record, all PASS, acceptance-eligible. One console, one launch. A 4 KiB page of 8888 texels that was read stays old after a rewrite, in the same list and the next, in main memory and VRAM, until a TEXFLUSH; TEXSYNC and the texture address set again do not help. After another texture of 1 to 8 KiB it was all old, after 16 KiB all new, and a 32 KiB page was all new at its second draw. One texel brings in 4 x 8 texels. A palette is read by CLUTLOAD alone, and a T8 page that was read keeps its indices. What the GE draws is old to a texture that was read, and new to one that was not, a second frame buffer over the same bytes included. A TEXFLUSH right behind a block transfer in the same list left 140 of 512 texels old, a race. Stores that stay in the CPU's cache are not seen. The values and what they leave open are in docs/HARDWARE_ORACLE.md under PSP-GE-TEXCACHE-001.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_tex_cache.prx",
+        "apis": [
+          "sceGeListEnQueue",
+          "sceGeListUpdateStallAddr",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceGeEdramGetAddr",
+          "sceKernelDcacheWritebackInvalidateAll",
+          "sceKernelDcacheWritebackRange",
+          "sceKernelDelayThread",
+          "sceDisplayGetFrameBuf",
+          "PSP GE texture cache (TEXFLUSH, TEXSYNC, CLUTLOAD)"
+        ],
+        "diagnostic_case_ids": [
+          "ge-tex-cache"
+        ],
+        "case_ids": [
+          "ram-*",
+          "vram-*",
+          "big-*",
+          "clut-*",
+          "t8-*",
+          "rtt-*",
+          "over-*",
+          "xfer-*",
+          "line-*",
+          "k1-*",
+          "ge-tex-cache-done"
+        ],
+        "invariant": "#5676 and #3311: synthetic texels that tell their generation and place. Each cell draws a texture, rewrites it (the CPU through the uncached address or the cache, or the GE), does one thing or nothing and draws it again; the records hold how many texels of the second picture are old, new or neither, and a map of the old ones. None is asserted as a PSP result.",
+        "issues": [
+          5676,
+          3311
+        ],
+        "risk": "low; game context only: any scanout or a failed query makes every record SKIP before the GE or VRAM is touched; VRAM is written at 0x100000 to 0x13ffff only; every wait is bounded, and after a list that does not end every later record is SKIP; the cells that hold a list at a stall address come last; the module refuses to stop while a list may still be queued",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-XFER-MIRROR-001",
         "status": "implemented",
         "hardware_evidence": "MEASURED",
