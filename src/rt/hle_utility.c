@@ -11,6 +11,7 @@
  * (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the utility modules loaded (#2146) */
 
 static uint32_t h_GetSystemParamInt(CpuState *s) {
     uint32_t id = A0, out = A1;
@@ -128,7 +129,6 @@ enum {
 #define SCE_ERROR_AV_MODULE_ALREADY_LOADED 0x80110f02u
 #define SCE_ERROR_AV_MODULE_NOT_LOADED     0x80110f03u
 #define SCE_ERROR_AV_LIBRARY_NOT_FOUND      0x8002013cu
-static unsigned s_utility_usb_loaded;
 
 /* The firmware utility modules sceUtilityLoadModule knows, with the modules each one needs
  * loaded first.  IDs, names and dependencies follow PPSSPP Core/HLE/sceUtility.cpp moduleLoadInfo
@@ -179,6 +179,7 @@ static const UtilityModuleInfo s_utility_modules[] = {
 };
 #define UTILITY_MODULE_COUNT (sizeof(s_utility_modules) / sizeof(s_utility_modules[0]))
 static uint8_t s_utility_module_loaded[UTILITY_MODULE_COUNT];
+static unsigned s_utility_usb_loaded;
 
 static int utility_module_index(uint32_t module) {
     for (size_t i = 0; i < UTILITY_MODULE_COUNT; i++)
@@ -223,6 +224,12 @@ static uint32_t utility_module_unload(const char *api, uint32_t module, int av_a
             s_utility_modules[index].name);
     fflush(stderr);
     return 0;
+}
+
+/* Direct save states (state_direct.h). The registry's settings are the host's, as for any run. */
+void hle_utility_module_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_utility_module_loaded);
+    SR_STATE_FIELD(io, s_utility_usb_loaded);
 }
 
 static uint32_t h_UtilityLoadModule(CpuState *s) {

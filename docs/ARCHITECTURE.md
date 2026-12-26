@@ -1107,7 +1107,7 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Interrupt and dispatch masks, rotation cursor, stack arena | `src/rt/sched.c:431`, `:438`, `:460` to `:463` | held (`SCHD`) |
 | Wait records of thread end, message pipe, variable pool, volatile region and mutex waits | `s_wait_invocations`, `src/rt/sched.c` | held (`SCHD`) |
 | Alarms | `s_alarms`, `src/rt/sched.c` | held (`SCHD`) |
-| DMA channel | `s_xfer_obj`, `src/rt/sched.c:3854` | refused |
+| DMA channel | `s_xfer_obj`, `src/rt/sched.c` | a state waits until the copy has ended |
 | Nested host-to-guest calls | `s_frames`, `src/rt/nested_frames.c:52` | refused |
 | Object identifiers, the user partition with its blocks and gaps, the program's SDK version | `s_uid`, `s_heap`, `s_blocks`, `s_free_blocks` and `g_sdk_version`, `src/rt/hle.c` | held (`KERN`); a load under another `SR_ALLOC_MAX` is refused |
 | Semaphores, event flags and message pipes, with their waiters | `s_sync_chunks`, `s_evf_waiters` and `s_msg_pipes`, `src/rt/hle.c`; `s_sema_waiters`, `src/rt/hle_kernel_sync.c` | held (`SYNC`) |
@@ -1115,6 +1115,7 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Fixed, variable and thread-local pools, memory blocks, the volatile region's lock, with their waiters | `s_fpl_table` and `s_vpl_table`, `src/rt/hle.c`; `s_memory_blocks`, `s_tlspls` and `s_volatile_locked`, `src/rt/hle_kernel_memory.c` | held (`POOL`) |
 | Callbacks, and the one named for the program's exit | `s_callbacks`, `src/rt/hle.c`; `s_exit_cb_uid`, `src/rt/hle_kernel_module.c` | held (`CALB`); refused while one is running |
 | VTimers, VBLANK handlers | `s_vtimers`, `src/rt/hle.c`; `g_vbl`, `src/rt/hle_kernel_interrupt.c` | held (`VTIM`, `INTR`) |
+| System modules loaded with `sceUtilityLoad...Module` | `s_utility_module_loaded` and `s_utility_usb_loaded`, `src/rt/hle_utility.c` | held (`UTIL`) |
 | Loaded modules, their images and export links | `s_loaded_modules`, `src/rt/hle.c:2622`; `s_late_imports`, `:156` | refused |
 | Open files of the disc with position and asynchronous request, working folders, assigned names, Memory Stick callbacks, the disc drive's state and callback | `s_fds`, `s_io_cwds` and `s_memstick_callbacks`, `src/rt/hle.c`; `s_io_aliases`, `src/rt/hle_io.c`; `s_umd_drive_stat`, `src/rt/hle_umd.c` | held (`FILE`, `UMD`); each open file is looked up again on the disc |
 | An open Memory Stick, font, archive or encrypted (PGD) file, an open folder listing, a disc read on the host worker | `Fd.host` and `Fd.pgd`, `src/rt/hle_internal.h`; `s_dirfds`, `src/rt/hle.c`; `s_io_disc_fetches`, `src/rt/hle_io.c` | refused by the file's name while it is open |
@@ -1188,13 +1189,15 @@ GE holds is written back to VRAM first, as before any CPU read.
 **One list of fields.** Each subsystem states its fields once, in a walk that both saves and loads (`SrStateIo`), and
 `nkstate_restore` checks that every loaded segment saves back to the same bytes. A walk also refuses a value the
 runtime would use as an index and could not have saved, because the hashes find damage and not a file somebody made.
-Neither notices a field the walk leaves out. Two comparisons with an uninterrupted run are for that, both in
+Neither notices a field the walk leaves out. Three comparisons with an uninterrupted run are for that, all in
 `display-smoke-direct-state`. Its guest calls every import on the list (a test compares the two) and logs in RAM what
-each answers, and the checkpoint near the end has to be the same. On Linux the gate also compares the two processes' own
+each answers and writes, and the checkpoint near the end has to be the same. On Linux the gate also compares the two processes' own
 `.data` and `.bss`, variable by variable, at the moment of the save and right after the load, before the guest runs and
 sets anything again (`SR_DIRECT_STATE_IMAGE`): only addresses, host clocks and the variables that `DIRECT_HOST_ONLY` in
-the generator lists with a reason may differ. What it cannot see is state on the host's heap, such as a message pipe's
-bytes; only the guest shows that. A new row's walk therefore needs guest code that makes its state matter. Where no
+the generator lists with a reason may differ. State on the host's heap, such as a message pipe's
+bytes, is in no image: each loaded run therefore saves again at frame 50, and that state has to be the uninterrupted
+run's of the same frame in every segment. A field that no walk names shows there only by what the guest does with it, so
+a new row's walk needs guest code that makes its state matter. Where no
 guest can, a native test enters the restored half of the handler itself
 (`test_direct_state_goes_on_with_a_moved_pipe_call`, `..._a_queued_vpl_call` and
 `..._an_atrac_decode`).

@@ -370,8 +370,10 @@ static int image_write(FILE *fp) { (void)fp; return 0; }
  * direct states compares the two, variable by variable (display_smoke/generate.py): a field a walk forgot
  * has not been set again yet. */
 void sr_direct_state_image(void) {
+    static int written_once;   /* a loaded run that saves again keeps the image of its load */
     const char *path = getenv("SR_DIRECT_STATE_IMAGE");
-    if (!path || !path[0]) return;
+    if (!path || !path[0] || written_once) return;
+    written_once = 1;
     const int stop = strncmp(path, "stop:", 5u) == 0;
     if (stop) path += 5;
     FILE *fp = fopen(path, "wb");

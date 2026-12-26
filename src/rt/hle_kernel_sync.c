@@ -172,7 +172,7 @@ static uint32_t h_CreateMsgPipe(CpuState *s) {
     if (partition <= 0 || partition >= 7) return 0x800200d2u;
     if (A2 & ~0x51ffu) return 0x80020191u;
     if (A3 > MSG_PIPE_MAX_CAPACITY) return 0x80020190u; /* NO_MEMORY, as recorded for 0xFFFFFFFF and 0x04000000 */
-    char name[32];
+    char name[32] = {0};   /* copied whole into the object, and so into a save state */
     if (!guest_cstr(A0, name, sizeof(name))) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     /* A3 <= MSG_PIPE_MAX_CAPACITY (1 MiB), so the allocation is bounded and
      * size_t conversion cannot truncate. */
@@ -180,7 +180,8 @@ static uint32_t h_CreateMsgPipe(CpuState *s) {
     for (int i = 0; i < MSG_PIPE_MAX; i++) {
         MsgPipe *p = &s_msg_pipes[i];
         if (p->used) continue;
-        uint8_t *data = capacity ? (uint8_t *)malloc(capacity) : NULL;
+        /* Zeroed: a save state holds the whole buffer, and no leftovers of the host's heap. */
+        uint8_t *data = capacity ? (uint8_t *)calloc(1u, capacity) : NULL;
         if (capacity && !data) return 0x80020190u; /* SCE_KERNEL_ERROR_NO_MEMORY */
         memset(p, 0, sizeof(*p));
         p->used = 1;
@@ -968,7 +969,7 @@ static uint32_t mbx_dequeue(Mbx *m) {
 static uint32_t h_CreateMbx(CpuState *s) {
     /* a0=name, a1=attr, a2=option (PSPSDK SceKernelMbxOptParam, unused). */
     (void)A2;
-    char name[32];
+    char name[32] = {0};   /* as in h_CreateMsgPipe */
     name[0] = '\0';
     if (A0) {
         if (!guest_cstr(A0, name, sizeof(name))) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;

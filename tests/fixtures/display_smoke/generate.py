@@ -3180,7 +3180,7 @@ DIRECT_IMPORTS = (
                           ("sceKernelSendMsgPipe", 0x876DBFAD), ("sceKernelSendMsgPipeCB", 0x7C41F2C2),
                           ("sceKernelReceiveMsgPipe", 0x74829B76), ("sceKernelReceiveMsgPipeCB", 0xFBFA697D),
                           ("sceKernelTrySendMsgPipe", 0x884C9F90), ("sceKernelTryReceiveMsgPipe", 0xDF52098F),
-                          ("sceKernelCreateVpl", 0x56C039B5), ("sceMp3InitResource", 0x35750070))),
+                          ("sceKernelCreateVpl", 0x56C039B5), ("sceMp3InitResource", 0x35750070), ("sceMp3TermResource", 0x3C2FA058))),
     ("sceAudio", (("sceAudioChReserve", 0x5EC81C55), ("sceAudioOutputBlocking", 0x136CAF51),
                   ("sceAudioOutputPannedBlocking", 0x13F592BC), ("sceAudioGetChannelRestLength", 0xB011922F),
                   ("sceAudioOutput2Reserve", 0x01562BA3), ("sceAudioOutput2OutputBlocking", 0x2D53F36E),
@@ -3354,6 +3354,16 @@ DIRECT_IMPORTS += (
         ("sceKernelIsCpuIntrEnable", 0xB55249D2))),
     ("InterruptManager", (("sceKernelRegisterSubIntrHandler", 0xCA04A2B9), ("sceKernelEnableSubIntr", 0xFB8E22EC),
         ("sceKernelReleaseSubIntrHandler", 0xD61E6961), ("sceKernelDisableSubIntr", 0x8A389411))),
+    ("UtilsForUser", (("sceKernelIcacheInvalidateAll", 0x920F104A), ("sceKernelIcacheClearAll", 0xD8779AC6),
+        ("sceKernelIcacheInvalidateRange", 0xC2DF770E), ("sceKernelDcacheWritebackAll", 0x79D1C3FA),
+        ("sceKernelDcacheWritebackInvalidateAll", 0xB435DEC5), ("sceKernelDcacheWritebackRange", 0x3EE30821),
+        ("sceKernelDcacheInvalidateRange", 0xBFA98062), ("sceKernelDcacheWritebackInvalidateRange", 0x34B9FA9E))),
+    ("sceDmac", (("sceDmacMemcpy", 0x617F3FE6), ("sceDmacTryMemcpy", 0xD97F94D8))),
+    ("sceUtility", (("sceUtilityLoadAvModule", 0xC629AF26), ("sceUtilityUnloadAvModule", 0xF7D8D092),
+        ("sceUtilityLoadModule", 0x2A2B3DE0), ("sceUtilityUnloadModule", 0xE49BFE92),
+        ("sceUtilityLoadNetModule", 0x1579A159), ("sceUtilityUnloadNetModule", 0x64D50C56),
+        ("sceUtilityLoadUsbModule", 0x0D5BC6D2), ("sceUtilityUnloadUsbModule", 0xF64910F0),
+        ("sceUtilityGetSystemParamInt", 0xA5DA2406), ("sceUtilityGetSystemParamString", 0x34B78343))),
 )
 V0, S2 = 2, 18
 
@@ -3473,7 +3483,7 @@ def _direct_disc(change: int | None = None) -> bytes:
     root_lba, game_lba, small_lba, data_lba, song_lba, chorus_lba, sectors = 17, 18, 19, 21, 80, 92, 112
     contents = {small_lba: bytes(index * 7 & 0xFF for index in range(3000)),
                 data_lba: b"".join(struct.pack("<I", index * 0x9E3779B1 & 0xFFFFFFFF) for index in range(28741)),
-                song_lba: _direct_song(36), chorus_lba: _direct_chorus(40)}
+                song_lba: _direct_song(40), chorus_lba: _direct_chorus(40)}
     image = bytearray(sectors * 2048)
     root, up = (_iso_dir_record(name, root_lba, 2048, True) for name in (b"\0", b"\1"))
     image[16 * 2048:16 * 2048 + 7] = b"\1CD001\1"
@@ -3569,10 +3579,13 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
             asm.li(T1, command)
             asm.emit(_i(0x2B, T0, T1, 4 * index))
 
+    #: $t0 = 31 * $t0, by way of $t1: odd, so that a difference in a sum never leaves it.
+    times_31 = (_r(ZERO, T0, T1, 5, 0x00), _r(T1, T0, T0, 0, 0x23))
+
     def add_answer(name: str, *more: str) -> None:
-        """A sum = 2 * sum + the last call's answer + those shared words, so that the order counts; $s1 is
+        """A sum = 31 * sum + the last call's answer + those shared words, so that the order counts; $s1 is
         the shared words' base."""
-        asm.emit(_i(0x23, S1, T0, shared(name)), _r(T0, T0, T0, 0, 0x21), _r(T0, V0, T0, 0, 0x21))
+        asm.emit(_i(0x23, S1, T0, shared(name)), *times_31, _r(T0, V0, T0, 0, 0x21))
         for word in more:
             asm.emit(_i(0x23, S1, T1, shared(word)), _r(T0, T1, T0, 0, 0x21))
         asm.emit(_i(0x2B, S1, T0, shared(name)))
@@ -3638,6 +3651,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.emit(_i(0x23, S1, T0, shared("mode")), _i(0x09, ZERO, T1, DIRECT_MODE_NOT_HELD))
     asm.branch(0x05, T0, T1, "threads")
     asm.call("sceMp3InitResource")
+    asm.call("sceMp3TermResource")
     asm.label("threads")
     # A mailbox with a message that is there at every save point; the caller takes it and sends it again.
     asm.li(A0, BASE + DIRECT_DATA_VADDR + at["worker"])
@@ -3852,6 +3866,17 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         # movn: 0 once the run ends
         asm.emit(_i(0x23, S1, T0, shared("stop")), _i(0x09, ZERO, V0, again), _r(ZERO, T0, V0, 0, 0x0B))
         asm.epilogue(S1)
+
+    # record: the caller's last answer, the four words its calls write to most and the record they fill, into
+    # its sum.
+    asm.label("record")
+    add_answer("call_sum", "pool_a", "pool_b", "pool_c", "pool_d")
+    asm.li(T2, DIRECT_INFO)
+    asm.emit(_i(0x09, T2, T3, 0xC0))
+    asm.label("record_word")
+    asm.emit(*times_31, _i(0x23, T2, T1, 0), _r(T0, T1, T0, 0, 0x21), _i(0x09, T2, T2, 4))
+    asm.branch(0x05, T2, T3, "record_word")
+    asm.emit(_i(0x2B, S1, T0, shared("call_sum")), _r(RA, 0, 0, 0, 0x08), _r(0, 0, 0, 0, 0))
 
     # callback(count, argument, common): it stays as long as it returns 0.
     asm.label("callback")
@@ -4198,7 +4223,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         add_answer(f"{name}_sum", f"{name}_samples", f"{name}_end", f"{name}_left")
         asm.li(T2, pcm)
         for offset in range(0, 4096, 508):
-            asm.emit(_i(0x23, T2, T1, offset), _r(T0, T0, T0, 0, 0x21), _r(T0, T1, T0, 0, 0x21))
+            asm.emit(*times_31, _i(0x23, T2, T1, offset), _r(T0, T1, T0, 0, 0x21))
         asm.emit(_i(0x2B, S1, T0, shared(f"{name}_sum")))
 
     # singer: streams the ATRAC3 track from the disc through a small buffer, again and again.
@@ -4443,6 +4468,17 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
          ("own = sceKernelCpuSuspendIntr",), ("sceKernelIsCpuIntrEnable",), ("sceKernelIsCpuIntrSuspended", "own"),
          ("sceKernelCpuResumeIntr", "own"), ("own = sceKernelCpuSuspendIntr",),
          ("sceKernelCpuResumeIntrWithSync", "own")),
+        (("sceKernelDcacheWritebackAll",), ("sceKernelDcacheWritebackInvalidateAll",),
+         *((name, own_read, 0x400) for name in (
+             "sceKernelDcacheWritebackRange", "sceKernelDcacheInvalidateRange", "sceKernelDcacheWritebackInvalidateRange",
+             "sceKernelIcacheInvalidateRange")), ("sceKernelIcacheInvalidateAll",), ("sceKernelIcacheClearAll",),
+         ("sceDmacMemcpy", own_read, DIRECT_READ, 0x2000), ("sceDmacTryMemcpy", own_read + 0x2000, DIRECT_READ, 0x800),
+         ("sceUtilityLoadModule", 0x300), ("sceUtilityLoadAvModule", 1), ("sceUtilityLoadModule", 0x302),
+         ("sceUtilityLoadNetModule", 1), ("sceUtilityLoadUsbModule", 1), ("sceUtilityLoadUsbModule", 2),
+         ("sceKernelDelayThread", 900),
+         ("sceUtilityUnloadModule", 0x302), ("sceUtilityUnloadAvModule", 1), ("sceUtilityUnloadNetModule", 1),
+         ("sceUtilityUnloadUsbModule", 1), ("sceUtilityGetSystemParamInt", 8, info),
+         ("sceUtilityGetSystemParamString", 1, info, 64)),
         # The other thread is stronger: it runs whenever the caller gives up the mutex.
         (("own = sceKernelCreateMutex", "'caller", 0x300, 0, 0), ("sceKernelLockMutex", "own", 1, 0),
          ("sceKernelTryLockMutex", "own", 1),
@@ -4564,7 +4600,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
             asm.call(name)
             if keep:
                 asm.emit(_i(0x2B, S1, V0, shared(keep)))
-            add_answer("call_sum")
+            asm.call("record")
         asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 700))
         asm.emit(_i(0x23, S1, T2, shared("stop")))
         asm.branch(0x05, T2, ZERO, "calls_end")
@@ -4750,6 +4786,8 @@ DIRECT_WAITS = (
 # points are passed over. Three in every run, the last in a wait on a pipe without a buffer that ends
 # before its time is up; in the full tier (_direct_full_tier) each call of the list, and a grid.
 DIRECT_POINTS = ((9, "", 4), (12, "sceKernelTryReceiveMsgPipe", 0), (12, "sceKernelDelaySysClockThread", 0))
+#: Where each loaded run saves once more, for a comparison with the uninterrupted run's state.
+DIRECT_LATER = "50"
 DIRECT_FULL_POINTS = (*DIRECT_POINTS, *((9, call, 0) for call in DIRECT_WAITS),
                       *((frame, "", skip) for frame in (2, 11, 24, 37) for skip in range(1, 72, 10)))
 
@@ -5013,6 +5051,15 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
 
         nids = {name: nid for _, functions in DIRECT_IMPORTS for name, nid in functions}
 
+        # The state of an uninterrupted run at a later frame. A run loaded from any point has to have the same
+        # there, in every segment: that covers what the runtime holds on its heap, which no image shows.
+        later_folder = temp / "later"
+        later_folder.mkdir()
+        code, out = _direct_run(build_dir, SR_SAVESTATE_DIR=str(later_folder), SR_SAVESTATE_AT=DIRECT_LATER, **on)
+        need(code == 0 and saved_frame(out) >= int(DIRECT_LATER), "the later state was not saved", out)
+        later = {segment.tag: segment.payload for segment in
+                 nkstate.parse((later_folder / DIRECT_FILE).read_bytes()).segments}
+
         def from_point(point: tuple[int, str, int]) -> tuple[str, str]:
             frame, call, skip = point
             folder = temp / f"point{frame}-{call}-{skip}"
@@ -5033,11 +5080,18 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             path = folder / DIRECT_FILE
             if symbols:
                 save(images[1])
+            (folder / "later").mkdir()
             code, out = _direct_run(build_dir, SR_REPLAY_CHECKPOINTS=str(folder / "loaded.ckpt"), SR_LOADSTATE=str(path),
+                                    SR_SAVESTATE_DIR=str(folder / "later"), SR_SAVESTATE_AT=DIRECT_LATER,
                                     **({"SR_DIRECT_STATE_IMAGE": str(images[2])} if symbols else {}), **on)
             if code or not same_after(int(saved[1]), folder / "loaded.ckpt", plain):
                 return f"the state saved at {point} does not continue (exit {code})", out
             segments = {segment.tag: segment.payload for segment in nkstate.parse(path.read_bytes()).segments}
+            ours = {segment.tag: segment.payload for segment in
+                    nkstate.parse((folder / "later" / DIRECT_FILE).read_bytes()).segments}
+            differing = [tag for tag in later if ours.get(tag) != later[tag]]
+            if differing or ours.keys() != later.keys():
+                return f"a run loaded from {point} has another state at frame {DIRECT_LATER} in {differing}", out
             if symbols:
                 differing = direct_image_differences(symbols, *(name.read_bytes() for name in images),
                                                      _direct_gone(segments))
@@ -5171,6 +5225,9 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
         finally:
             other.unlink()
 
+        code, out = _direct_run(build_dir, **{**asking, "mode": DIRECT_MODE_NOT_HELD})
+        need(re.findall(r"^DIRECTSTATE_NOT_HELD import=(\w+) nid=0x[0-9a-f]{8} first_frame=[01]$", out, re.MULTILINE)
+             == ["sceMp3InitResource", "sceMp3TermResource"], "a refusal did not list each import that is not held", out)
         code, out = _direct_run(build_dir, SR_LOADSTATE=str(state), SR_DETERMINISTIC_CLOCK=None, **on)
         need(code == 1 and "DIRECTSTATE_REFUSED reason=clock-not-deterministic " in out, "the host clock was taken", out)
         if plain_build_dir is not None:

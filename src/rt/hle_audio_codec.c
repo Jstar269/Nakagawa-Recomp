@@ -172,7 +172,7 @@ static int atrac_stream_window_init(Atrac *a) {
     atrac_stream_window_free(a);
     if (!atrac_streamed_state(a) || a->bufferMaxSize == 0u)
         return 1;
-    a->streamWindow = (uint8_t *)malloc(a->bufferMaxSize);
+    a->streamWindow = (uint8_t *)calloc(1u, a->bufferMaxSize);
     if (!a->streamWindow) return 0;
     a->streamWindowSize = a->bufferMaxSize;
     a->streamWindowRead = 0;

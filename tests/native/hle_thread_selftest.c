@@ -84153,10 +84153,13 @@ static void resume_park_body(CpuState *s) {
 static void check_scheduler_state_walk(void) {
     char why[96] = "";
     expect(sched_state_quiet(why, sizeof why), "direct state: a scheduler with nothing pending is quiet");
-    const uint32_t alarm = sched_alarm_set(1000u, RESUME_PARK_ALARM, 0u);
-    expect(!sched_state_quiet(why, sizeof why) && strstr(why, "alarm") != NULL,
-           "direct state: a pending alarm, which the walk leaves out, is named");
-    (void)sched_alarm_cancel(alarm);
+    s_xfer_obj = 0x7777u;
+    expect(!sched_state_quiet(why, sizeof why) && strstr(why, "DMA") != NULL,
+           "direct state: an open DMA transfer, which the walk leaves out, is named");
+    s_xfer_obj = 0u;
+    const uint32_t alarm = sched_alarm_set(1000u, RESUME_PARK_ALARM, 0x55u);
+    expect(sched_state_quiet(why, sizeof why), "direct state: an alarm, which the walk holds, is quiet");
+    const uint64_t due = s_alarms[0].deadline;
 
     SrStateIo saved = {0}, again = {0};
     const uint64_t vtime = s_vtime_us, tick = s_tick;
@@ -84167,6 +84170,7 @@ static void check_scheduler_state_walk(void) {
     s_vtime_us += 12345u;
     s_tick++;
     s_ntcb = 0;
+    (void)sched_alarm_cancel(alarm);
     s_tcb[0].priority ^= 1;
     s_tcb[0].wakeups += 3;
     SrStateIo loaded = {.loading = 1, .in = saved.out, .in_len = saved.out_len};
@@ -84176,6 +84180,9 @@ static void check_scheduler_state_walk(void) {
                s_tcb[0].priority == first.priority && s_tcb[0].wakeups == first.wakeups &&
                s_tcb[0].stack_base == first.stack_base,
            "direct state: a load puts the clock and the threads back");
+    expect(s_alarm_live == 1u && s_alarms[0].uid == alarm && s_alarms[0].deadline == due &&
+               s_alarms[0].handler == RESUME_PARK_ALARM && s_alarms[0].common == 0x55u,
+           "direct state: a load puts a pending alarm back");
     sched_state_walk(&again);
     expect(again.out_len == saved.out_len && memcmp(again.out, saved.out, saved.out_len) == 0,
            "direct state: a loaded scheduler saves the same bytes");
@@ -84190,6 +84197,7 @@ static void check_scheduler_state_walk(void) {
     s_det_slice_us = slice;
     expect(other.failed && strstr(other.why, "SR_DETERMINISTIC_SLICE_US") != NULL,
            "direct state: a state made under another clock setting is refused by its name");
+    (void)sched_alarm_cancel(alarm);
     free(saved.out);
     free(again.out);
 }

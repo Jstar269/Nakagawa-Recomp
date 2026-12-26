@@ -396,19 +396,41 @@ static const uint32_t k_held_imports[] = {
     0xfb8e22ecu, /* sceKernelEnableSubIntr */
     0xd61e6961u, /* sceKernelReleaseSubIntrHandler */
     0x8a389411u, /* sceKernelDisableSubIntr */
+    0x920f104au, /* sceKernelIcacheInvalidateAll */
+    0xd8779ac6u, /* sceKernelIcacheClearAll */
+    0xc2df770eu, /* sceKernelIcacheInvalidateRange */
+    0x79d1c3fau, /* sceKernelDcacheWritebackAll */
+    0xb435dec5u, /* sceKernelDcacheWritebackInvalidateAll */
+    0x3ee30821u, /* sceKernelDcacheWritebackRange */
+    0xbfa98062u, /* sceKernelDcacheInvalidateRange */
+    0x34b9fa9eu, /* sceKernelDcacheWritebackInvalidateRange */
+    0x617f3fe6u, /* sceDmacMemcpy */
+    0xd97f94d8u, /* sceDmacTryMemcpy */
+    0xc629af26u, /* sceUtilityLoadAvModule */
+    0xf7d8d092u, /* sceUtilityUnloadAvModule */
+    0x2a2b3de0u, /* sceUtilityLoadModule */
+    0xe49bfe92u, /* sceUtilityUnloadModule */
+    0x1579a159u, /* sceUtilityLoadNetModule */
+    0x64d50c56u, /* sceUtilityUnloadNetModule */
+    0x0d5bc6d2u, /* sceUtilityLoadUsbModule */
+    0xf64910f0u, /* sceUtilityUnloadUsbModule */
+    0xa5da2406u, /* sceUtilityGetSystemParamInt */
+    0x34b78343u, /* sceUtilityGetSystemParamString */
 };
 
-static uint32_t s_other_nid;      /* the first import called outside the list */
-static uint32_t s_other_vcount;
-static int s_other_called;
+/* The imports called outside the list, in the order of their first call: any of them refuses a state, and a
+ * refusal names them all. */
+static struct { uint32_t nid, vcount; } s_other[96];
+static uint32_t s_other_count;
 
 static void note_import(uint32_t nid) {
-    if (s_other_called) return;
     for (size_t i = 0; i < sizeof k_held_imports / sizeof k_held_imports[0]; i++)
         if (k_held_imports[i] == nid) return;
-    s_other_called = 1;
-    s_other_nid = nid;
-    s_other_vcount = sr_display_vcount();
+    if (s_other_count == sizeof s_other / sizeof s_other[0]) return;
+    for (uint32_t i = 0; i < s_other_count; i++)
+        if (s_other[i].nid == nid) return;
+    s_other[s_other_count].nid = nid;
+    s_other[s_other_count++].vcount = sr_display_vcount();
 }
 
 /* The blocks an import can be continued from, each with what is left of it as data: the scheduler's
@@ -772,6 +794,7 @@ static Walk s_sync_walk = {hle_sync_state_walk};
 static Walk s_callback_walk = {hle_callback_state_walk};
 static Walk s_sound_walk = {hle_sound_state_walk};
 static Walk s_pool_walk = {hle_pool_state_walk};
+static Walk s_utility_walk = {hle_utility_module_state_walk};
 static Walk s_vtimer_walk = {hle_vtimer_state_walk};
 static Walk s_interrupt_walk = {hle_interrupt_state_walk};
 static Walk s_rtc_walk = {hle_rtc_state_walk};
@@ -796,6 +819,7 @@ static const NkStateExporter k_exporters[] = {
     {"CALB", "callbacks", 1u, walk_save, walk_load, &s_callback_walk},
     {"FILE", "files", 1u, walk_save, walk_load, &s_file_walk},
     {"UMD ", "disc drive", 1u, walk_save, walk_load, &s_umd_walk},
+    {"UTIL", "system modules", 1u, walk_save, walk_load, &s_utility_walk},
     {"VTIM", "VTimers", 1u, walk_save, walk_load, &s_vtimer_walk},
     {"INTR", "VBLANK handlers", 1u, walk_save, walk_load, &s_interrupt_walk},
     {"RTC ", "calendar", 1u, walk_save, walk_load, &s_rtc_walk},
@@ -822,6 +846,13 @@ static void save_refused(const char *reason, const char *detail) {
     s_pending = 0;
     fprintf(stderr, "DIRECTSTATE_REFUSED reason=%s frame=%" PRIu32 " detail=%s\n", reason, sr_display_vcount(),
             detail[0] ? detail : "-");
+    for (uint32_t i = 0; i < s_other_count; i++) {
+        const char *name = hle_import_name(s_other[i].nid);
+        fprintf(stderr, "DIRECTSTATE_NOT_HELD import=%s nid=0x%08" PRIx32 " first_frame=%" PRIu32 "\n",
+                name ? name : "?", s_other[i].nid, s_other[i].vcount);
+    }
+    if (s_other_count == sizeof s_other / sizeof s_other[0])
+        fprintf(stderr, "DIRECTSTATE_NOT_HELD more=unknown: the list is full\n");
     fflush(stderr);
 }
 
@@ -836,10 +867,10 @@ static int authentic(char *detail, size_t cap) {
 /* 1 when the program and the runtime hold nothing a state would miss, whatever the moment. */
 static int save_possible(char *detail, size_t cap) {
     if (!authentic(detail, cap)) return 0;
-    if (s_other_called) {
-        const char *name = hle_import_name(s_other_nid);
+    if (s_other_count) {
+        const char *name = hle_import_name(s_other[0].nid);
         snprintf(detail, cap, "%s (0x%08" PRIx32 "), called at frame %" PRIu32 ": the state behind it has no exporter",
-                 name ? name : "an import", s_other_nid, s_other_vcount);
+                 name ? name : "an import", s_other[0].nid, s_other[0].vcount);
         return 0;
     }
     return hle_ctrl_state_quiet(detail, cap) && ge_state_quiet(detail, cap) &&

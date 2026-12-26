@@ -405,7 +405,7 @@ class DirectStateImportListTest(unittest.TestCase):
         self.assertEqual(len(tables), 2)
         imported = {nid.lower(): name for name, nid in re.findall(r'\("(\w+)", (0x[0-9A-F]{8})\)', "".join(tables))}
         self.assertEqual(imported, {nid: self.NAMES.get(nid) for nid in imported})
-        self.assertEqual(sorted(set(imported.values()) ^ set(self.held().values())), ["sceMp3InitResource"])
+        self.assertEqual(sorted(set(imported.values()) ^ set(self.held().values())), ["sceMp3InitResource", "sceMp3TermResource"])
         code = generator.split("def _direct_code(", 1)[1].split("\ndef ", 1)[0]
         self.assertEqual([name for name in imported.values() if not re.search(rf'(?:"| = ){name}"', code)], [])
 
