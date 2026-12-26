@@ -2418,9 +2418,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   - In all four the other 12 words of M200 kept the sentinel and C000 was unchanged: at `.t` and `.q` both forms
     read two source lanes and write four, as at `.p`.
 
-- **PSP run of `hle-module-calls-edge` (2026-12-26 UTC)**: the project's PSP, boot 412, game context, one launch of
-  case 243 built from `4c5ed6e2e9b9` (branch `claude/psp-modules-threads-20261225`), 13 records and the done record,
-  all PASS, no hang. The helper module of case 242 has a `module_start` and a `module_stop` of its own. The probe
+- **PSP run of `hle-module-calls-edge` (2026-12-26 UTC)**: PSP-3000 (operator-declared model), pspver 6.6.1, custom firmware
+  ARK-5.3.1, boot 412, game context, one launch of case 243 built from `4c5ed6e2e9b9` (branch
+  `claude/psp-modules-threads-20261225`), 13 records and the done record, all PASS, no hang. The helper module of case 242 has a `module_start` and a `module_stop` of its own. The probe
   declares no SDK version. The raw records stay in the private campaign directory.
 
   | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
