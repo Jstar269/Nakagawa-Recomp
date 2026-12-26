@@ -1289,13 +1289,13 @@ static uint32_t read_guest_module_option(uint32_t option, GuestModuleLoadOption 
     if (!option) return 0;
     if (!sr_guest_span_readable(option, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     uint32_t declared = MEM_R32(option);
-    /* A wrong size is refused with SDK 6.06 declared and taken with no SDK version
-     * (PSP-HLE-MODULE-CALLS-003 and -001 mc-load-opt-size-0, -16). From which version on a PSP refuses it is
-     * not measured. Below 6.06 it loads, with a line: a game that was sold works on a PSP, so a refusal that
-     * the PSP does not have would break it. */
+    /* A wrong size is refused with SDK 6.06 declared and taken with no SDK version: measured
+     * (PSP-HLE-MODULE-CALLS-003 and -001 mc-load-opt-size-0, -16). That it is refused from 2.08 on is
+     * uOFW's src/kd/modulemgr/loadModuleChecks_inline.h, _checkLMOptionConditions, the same condition as
+     * the start option's; not measured. */
     if (declared != GUEST_MODULE_OPTION_BYTES) {
         const uint32_t sdk = sr_sdkver_get(&g_sdk_version);
-        const int refused = (sdk & 0xffff0000u) >= 0x06060000u;
+        const int refused = (sdk & 0xffff0000u) >= 0x02080000u;
         module_option_size_note("load", declared, sdk, refused);
         if (refused) return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
     }

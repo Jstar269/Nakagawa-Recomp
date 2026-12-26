@@ -4409,19 +4409,24 @@ static void test_runtime_placed_modules(void) {
                                : loaded == 0x800201bcu && named,
                    "runtime placement: with SDK 6.06 a load option's size other than 20 is ILLEGAL_SIZE, and named");
         }
-        /* Below 6.06 nobody asked a PSP: it loads, and a line says so. */
-        static const uint32_t k_below[] = {0x02070010u, 0x02080010u, 0x05000010u, 0x06050010u};
-        for (size_t i = 0; i < sizeof(k_below) / sizeof(k_below[0]); ++i) {
+        /* Between no version and 6.06 the limit is uOFW's 2.08, not measured. A line names both cases. */
+        static const struct { uint32_t sdk; int refused; } k_between[] = {
+            {0u, 0}, {0x02070010u, 0}, {0x02080000u, 1}, {0x02080010u, 1}, {0x05000010u, 1}, {0x06050010u, 1}};
+        for (size_t i = 0; i < sizeof(k_between) / sizeof(k_between[0]); ++i) {
             for (uint32_t size = 0u; size <= 16u; size += 16u) {
-                g_sdk_version = k_below[i];
+                const int refused = k_between[i].refused;
+                g_sdk_version = k_between[i].sdk;
                 MEM_W32(RT_OPTION_ADDR + 0u, size);
                 rt_capture_begin();
                 const uint32_t loaded = rt_load(alpha_guest, RT_OPTION_ADDR);
                 out = rt_capture_end();
-                expect((loaded & 0x80000000u) == 0u && strstr(out, "PRX_MODULE_OPTION_SIZE: load option") != NULL &&
-                           strstr(out, ": taken") != NULL &&
-                           rt_lifecycle(sr_hle_test_unload_module, loaded, 0u, 0u, 0u) == loaded,
-                       "runtime placement: below SDK 6.06 a load option of another size loads, with a line");
+                expect(strstr(out, "PRX_MODULE_OPTION_SIZE: load option") != NULL &&
+                           strstr(out, refused ? ": refused" : ": taken") != NULL &&
+                           (refused ? loaded == 0x800201bcu
+                                    : (loaded & 0x80000000u) == 0u &&
+                                          rt_lifecycle(sr_hle_test_unload_module, loaded, 0u, 0u, 0u) == loaded),
+                       "runtime placement: a load option of another size loads below SDK 2.08, with a line, and is "
+                       "refused from there on");
             }
         }
         MEM_W32(RT_OPTION_ADDR + 0u, 20u);
