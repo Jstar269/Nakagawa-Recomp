@@ -18913,6 +18913,22 @@ class FontCallsProbeTests(unittest.TestCase):
         self.assertEqual(set(re.findall(r"sceFontDoneLib\((\w+)\)", self.section.split("int sceFontGetCharGlyphImage")[1])),
                          {"lib", "s_fnt_lib"})
 
+    def test_every_open_of_the_case_that_runs_is_on_its_library(self) -> None:
+        """250 never opens a font on anything but a library it made. 251's own cells are behind its #if."""
+        source = re.sub(r"#if PSP_ORACLE_CASE == HLE_CASE_FONT_CALLS *\n(.*?)#else *\n.*?#endif", r"\1", self.section, flags=re.S)
+        self.assertNotIn("k_fnt_cells", source)
+        opens = re.findall(r"\b(?:fnt_open_memory|fnt_open|sceFontOpenUserMemory|sceFontOpen)\(\s*([^,)]+)", source)
+        self.assertGreaterEqual(len(opens), 11)
+        self.assertEqual(set(opens), {"uint32_t lib", "lib", "s_fnt_lib"})
+        made = re.findall(r"\b(?:lib|s_fnt_lib) = ([^;]+);", source)
+        self.assertTrue(made)
+        self.assertEqual([value for value in made if not value.startswith(("fnt_newlib(", "sceFontNewLib(")) and value != "0u"], [])
+
+    def test_the_case_that_hung_the_console_is_not_built(self) -> None:
+        self.assertIn("else ifeq ($(CASE),hle-font-faults)\nCASE_ID = 251\n$(error CASE=hle-font-faults is never built",
+                      self.makefile)
+        self.assertIn("IT HUNG A PSP-3000 UNTIL A POWER CYCLE (2026-12-26) AND NEVER RUNS AGAIN", self.probe)
+
     def test_the_case_that_hung_the_console_says_so_everywhere(self) -> None:
         row = next(line for line in self.readme.splitlines() if line.startswith("| `hle-font-faults` |"))
         self.assertIn("HANGS THE PSP. NEVER RUN IT AGAIN.", row)

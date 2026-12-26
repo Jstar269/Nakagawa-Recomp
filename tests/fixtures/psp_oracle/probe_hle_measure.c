@@ -7976,11 +7976,12 @@ static int hle_run(void)
 #if PSP_ORACLE_CASE == HLE_CASE_FONT_CALLS || PSP_ORACLE_CASE == HLE_CASE_FONT_FAULTS
 
 /* PSP-HLE-FONT-CALLS-001 and -002 (#6094): the eight sceLibFont calls Hot Shots Tennis makes, asked of
-   the font library that is resident on the console (ldstart host0:/libfont.prx before the launch, a
+   a game's font library that the operator loads (ldstart host0:/libfont.prx before the launch, a
    private input). hle-font-calls (250) asks for return values, error codes, what the library
    allocates and frees, which bytes the outputs change, the characters a font lacks and images whose
-   buffer is too small. hle-font-faults (251) passes handles and buffers the library may use unchecked,
-   the riskiest last, in a launch of its own.
+   buffer is too small. hle-font-faults (251) passed handles and buffers the library may use unchecked.
+   IT HUNG A PSP-3000 UNTIL A POWER CYCLE (2026-12-26) AND NEVER RUNS AGAIN: the Makefile refuses to build it,
+   and its source is here for the record only.
 
    Every group of rows runs in a thread of its own with a fresh arena. A group that makes no progress
    for FNT_STALL_US (a fault under PSPLink parks its thread) is recorded: the row it was in as HANG, or
@@ -8446,7 +8447,7 @@ static void fnt_limit_group(void)
     fnt_end(w[9], w);
 }
 
-/* An allocator that refuses the first, second and third request of an open. */
+/* An allocator that refuses the first or the second request of an open. */
 static const FntRow k_fnt_refused_rows[] = {
     {"font-open-refused-0", FNT_OPEN_WORDS}, {"font-open-refused-1", FNT_OPEN_WORDS},
     {"font-open-after-refusal", FNT_OPEN_WORDS}, {"font-memory-refused-0", FNT_OPEN_WORDS},

@@ -295,13 +295,14 @@ CASE_ID = 186
 # flash0: async seeks and other fonts, ioctl forms (probe_hle_measure.c, PSP-HLE-IO-OPEN-001).
 else ifeq ($(CASE),hle-io-open-cells)
 CASE_ID = 208
-# 250 and 251: #6094's sceLibFont calls against the resident font library: the ordinary calls, limits
-# and refusals, then in a launch of their own the handles and buffers that may fault
-# (probe_hle_measure.c, PSP-HLE-FONT-CALLS-001 and -002).
+# 250: #6094's sceLibFont calls against a game's font library: the ordinary calls, limits and refusals
+# (probe_hle_measure.c, PSP-HLE-FONT-CALLS-001).
+# 251 HANGS THE PSP AND NEVER RUNS AGAIN (PSP-HLE-FONT-CALLS-002): it is not built, its number stays taken.
 else ifeq ($(CASE),hle-font-calls)
 CASE_ID = 250
 else ifeq ($(CASE),hle-font-faults)
 CASE_ID = 251
+$(error CASE=hle-font-faults is never built or run again: on 2026-12-26 it hung a PSP-3000 until a power cycle)
 # 164: W-NET-1's nickname limit: owner_name key info and the system-parameter string length
 # refusals, read-only (probe_hle_measure.c, PSP-HLE-NICKNAME-001).
 else ifeq ($(CASE),hle-nickname-limit)

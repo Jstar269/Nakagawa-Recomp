@@ -9963,7 +9963,7 @@
       "apis": ["kuKernelCall", "sceKernelCpuSuspendIntr", "sceKernelCpuResumeIntr", "sceKernelGetThreadId", "sceKernelGetSystemTimeLow", "sceKernelDelayThread", "sceDisplayGetFrameBuf", "scePowerGetCpuClockFrequencyInt", "scePowerGetBusClockFrequencyInt", "scePowerSetClockFrequency"],
       "diagnostic_case_ids": ["cpu-costs"],
       "case_ids": ["clock-*", "cost-222-*", "cost-333-*"],
-      "invariant": "Fixed-shape records of numbers; kernel mode only reads COP0 Count; the only memory written is the probe's own and 8 KiB of eDRAM that no displayed buffer reaches, put back; the CPU clock is restored.",
+      "invariant": "Fixed-shape records of numbers; kernel mode only reads COP0 Count; the only memory written is the probe's own and 8 KiB of eDRAM that no displayed buffer reaches, put back; the CPU and bus clocks are set back, the PLL to the CPU clock, and the CPU clock alone is checked.",
       "issues": [6092],
       "risk": "low; interrupts are suspended for at most some 60 microseconds at a time; no flash, registry or save is touched",
       "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
@@ -9979,7 +9979,7 @@
       "apis": ["kuKernelCall", "sceKernelCreateSema", "sceKernelDeleteSema", "sceKernelSignalSema", "sceKernelWaitSema", "sceKernelPollSema", "sceKernelSleepThread", "sceKernelWakeupThread", "sceKernelCreateThread", "sceKernelStartThread", "sceKernelWaitThreadEnd", "sceKernelDeleteThread", "sceKernelTerminateDeleteThread", "sceKernelDelayThread", "sceKernelGetSystemTimeLow", "scePowerGetCpuClockFrequencyInt", "scePowerGetBusClockFrequencyInt", "scePowerSetClockFrequency"],
       "diagnostic_case_ids": ["thread-costs"],
       "case_ids": ["clock-*", "cost-222-*", "cost-333-*"],
-      "invariant": "Fixed-shape records of numbers; kernel mode only reads COP0 Count; every wait has a limit, the probe's threads and semaphores are deleted and the CPU clock is restored.",
+      "invariant": "Fixed-shape records of numbers; kernel mode only reads COP0 Count; every wait has a limit, the probe's threads and semaphores are deleted and the CPU and bus clocks are set back, the PLL to the CPU clock, and the CPU clock alone is checked.",
       "issues": [6092],
       "risk": "low; the probe's own threads and semaphores only",
       "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
@@ -9995,7 +9995,7 @@
       "apis": ["kuKernelCall", "sceKernelCpuSuspendIntr", "sceKernelCpuResumeIntr", "sceKernelCreateThread", "sceKernelStartThread", "sceKernelWaitThreadEnd", "sceKernelDeleteThread", "sceKernelTerminateDeleteThread", "sceKernelDelayThread", "scePowerGetCpuClockFrequencyInt", "scePowerGetBusClockFrequencyInt", "scePowerSetClockFrequency"],
       "diagnostic_case_ids": ["scratch-costs"],
       "case_ids": ["clock-*", "cost-222-*", "cost-333-*", "scratch-thread-*"],
-      "invariant": "Fixed-shape records of numbers; kernel mode only reads COP0 Count; 16 bytes of the scratchpad are written and put back by a thread that is ended after five seconds; the CPU clock is restored.",
+      "invariant": "Fixed-shape records of numbers; kernel mode only reads COP0 Count; 16 bytes of the scratchpad are written, and put back unless their thread had to be ended after five seconds; the CPU and bus clocks are set back, the PLL to the CPU clock, and the CPU clock alone is checked.",
       "issues": [6092],
       "risk": "medium; a user thread touches the scratchpad directly, which may end the launch",
       "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
@@ -10020,7 +10020,7 @@
       "id": "PSP-HLE-FONT-CALLS-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 250. The calls Hot Shots Tennis makes on the resident font library: libraries, opens and their limits, characters it has and lacks, images whose buffer is too small, and NULL and closed fonts. No run is recorded. It calls nothing on a library that is NULL, finished or not a library (see PSP-HLE-FONT-CALLS-002).",
+      "evidence_note": "Built as case 250. The calls Hot Shots Tennis makes, on a game's font library that the operator loads: libraries, opens and their limits, characters it has and lacks, images whose buffer is too small, and NULL and closed fonts. No run is recorded. It calls nothing on a library that is NULL, finished or not a library (see PSP-HLE-FONT-CALLS-002).",
       "group": "system",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
       "prx": "hle_font_calls.prx",
@@ -10029,14 +10029,14 @@
       "case_ids": ["font-*"],
       "invariant": "Return codes, sizes, counts, metric numbers and checksums only: no byte of a console font, no glyph picture and no font's name; flash0: is only read, and the only write is the host0 log.",
       "issues": [6094],
-      "risk": "medium; the console's font library is given NULL and closed fonts, each group in a thread that is ended when it stalls; a library that stops the thread switching can still hang the console",
-      "reset": "one PRX launch in game context with a font library resident; a Nakagawa Link restart before the next launch"
+      "risk": "medium; the font library is given NULL and closed fonts, each group in a thread that is ended when it stalls; a library that stops the thread switching can still hang the console",
+      "reset": "one PRX launch in game context with a game's font library resident; a Nakagawa Link restart before the next launch"
     },
     {
       "id": "PSP-HLE-FONT-CALLS-002",
       "status": "implemented",
       "hardware_evidence": "CAPTURED",
-      "evidence_note": "HANGS THE PSP; never run it again. Captured by one PSP-3000 launch on 2026-12-26 of commit a5d6c0abb94c, case hle-font-faults, on boot 408 in the game context: 25 records, then the console hung in font-font-as-lib-memory (sceFontOpenUserMemory with a font's handle as the library) and needed a power cycle. The probe's own guard thread, of better priority than the cell's, did not run again; no completion record, so not acceptance-eligible. That cell and the four of its kind behind it are gone from the source.",
+      "evidence_note": "HANGS THE PSP; never run it again. Captured by one PSP-3000 launch on 2026-12-26 of commit a5d6c0abb94c, case hle-font-faults, on boot 408 in the game context, with a game's font library resident: 25 records, then the console hung in font-font-as-lib-memory (sceFontOpenUserMemory with a font's handle as the library) and needed a power cycle. The probe's own guard thread, of better priority than the cell's, did not run again; no completion record, so not acceptance-eligible. That cell and the four of its kind behind it are gone from the source.",
       "group": "system",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
       "prx": "hle_font_faults.prx",

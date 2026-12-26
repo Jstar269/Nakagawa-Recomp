@@ -6254,10 +6254,11 @@ static int hle_run(void)
    once with interrupts on (that reading is the row's last word), CC_WARM times more, then CC_REPEATS times
    with interrupts suspended around it alone, some 10 to 60 microseconds. The row has the smallest,
    middle and largest reading as they were read: the two bridge calls are in every one, and the row
-   "empty" is their price. A cost is (row - empty) / units.
+   "empty" is their price. A cost is (row - empty) / units; a row that begins cold or dirty takes empty-cold,
+   empty-dirty or empty-cold-code in place of empty.
 
    Memory is the probe's own and 8 KiB of eDRAM at 0x041c0000, put back; scratch-costs, a launch of its
-   own, uses 16 bytes of the scratchpad and puts them back. The eDRAM rows are skipped when the displayed buffer reaches there. The clocks are put back at
+   own, uses 16 bytes of the scratchpad and puts them back, unless its thread had to be ended. The eDRAM rows are skipped when the displayed buffer reaches there. The clocks are put back at
    the end. Nothing is written but the host0 log. */
 
 #include <kubridge.h>
@@ -6698,7 +6699,10 @@ static void *cc_argument(const CcCell *cell)
 {
     if (cell->arg == s_cc_near) cc_chain(s_cc_near, CC_LINE, CC_LINES, 0u);
     if (cell->arg == s_cc_far) cc_chain(s_cc_far, CC_FAR, CC_LINES, 0u);
-    if (cell->arg == s_cc_hot) s_cc_hot[0] = (uint32_t)(uintptr_t)s_cc_hot;
+    if (cell->arg == s_cc_hot) {
+        s_cc_hot[0] = (uint32_t)(uintptr_t)s_cc_hot;
+        s_cc_hot[8] = 0x3f800000u;   /* 1.0 for fpu-load-1nop-add: store-load-same leaves a 7, a denormal */
+    }
     if (strncmp(cell->name, "uncached-", 9) == 0) {
         const int far = strcmp(cell->name, "uncached-chase-far") == 0;
         uint8_t *at = far ? s_cc_far : s_cc_near;

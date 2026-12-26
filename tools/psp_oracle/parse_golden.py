@@ -3134,7 +3134,7 @@ _register_campaign_probe("scratch-costs", "PSP-CPU-COSTS-002", SCRATCH_COSTS_ROW
 _register_campaign_probe("wait-kinds", "PSP-WAIT-KINDS-001", WAIT_KINDS_ROWS)
 
 # hle-font-calls (250) and hle-font-faults (251), probe_hle_measure.c: the eight sceLibFont calls of #6094,
-# asked of the console's own font library. A row has as many words as its kind: an open 9, a code 6, a font's
+# asked of a game's font library. A row has as many words as its kind: an open 9, a code 6, a font's
 # or a character's info 9, an image 10. font-hangs counts the groups that never came back.
 # hle-font-faults is registered for the record only and is never run again: a cell that is gone from it, a font
 # passed as the library, hung a PSP-3000 until a power cycle.
