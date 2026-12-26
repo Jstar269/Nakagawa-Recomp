@@ -612,6 +612,9 @@ void nk_title_manifest_test_set_android_inbox_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
 /* Runs once Import has moved the inbox copy it is about to remove into `stage`. */
 extern void (*nk_title_manifest_test_inbox_copy_moved)(const char *stage);
+/* Runs where a start takes away the identity folder such a removal left in the inbox: step 1 before
+   its file is deleted, 2 before the folder is. True stops there, as a killed app would. */
+extern bool (*nk_title_manifest_test_inbox_copy_finish)(const char *folder, int step);
 /* How many files package_hash_file has hashed in this process. */
 size_t nk_title_manifest_test_hashed_files(void);
 bool nk_title_manifest_test_package_cache_entry(uint64_t *out_catalog_epoch,

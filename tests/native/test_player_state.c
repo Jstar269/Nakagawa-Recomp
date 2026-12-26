@@ -7791,10 +7791,28 @@ static void android_inbox_change_listed(void *ctx) {
 }
 #endif
 
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+/* A person's file comes into the folder at step `g_inbox_finish_at` of a start that finishes such a
+   removal, and the app stops there or runs on (step 0: neither, only counted). */
+static int g_inbox_finish_at, g_inbox_finish_seen;
+static bool g_inbox_finish_runs_on;
+static bool android_inbox_finish_stop(const char *folder, int step) {
+    g_inbox_finish_seen++;
+    if (step != g_inbox_finish_at) return false;
+    char added[NK_MAX_PATH * 3];
+    assert(snprintf(added, sizeof(added), "%s/mine.txt", folder) < (int)sizeof(added));
+    write_text_file(added, "a person's file");
+    return !g_inbox_finish_runs_on;
+}
+#endif
+
 /* A run killed between the two moves that take the app's own copy out of the inbox left the package
    in .unpack and the identity folder behind: the next start's clean-up takes both. It takes only the
    package when the record does not name that copy or the identity folder holds a person's file.
-   Failing before: the identity folder stayed, and the page called the inbox unusable. */
+   A second stop, at any point of that clean-up, loses no person's file either, whether it was there
+   before or comes at that moment. Failing before: the identity folder stayed, and the page called the
+   inbox unusable; then it was moved to .unpack and only looked into there, so a stop right after
+   that move let the next start delete a person's file in it. */
 static void android_inbox_copy_half_moved(const char *inbox, const char *file, const char *disc) {
     char identity[NK_MAX_PATH * 2], package[NK_MAX_PATH * 2], record[NK_MAX_PATH * 2];
     char unpack[NK_MAX_PATH * 2], staged[NK_MAX_PATH * 3], mine[NK_MAX_PATH * 3], neighbour[NK_MAX_PATH * 2];
@@ -7804,7 +7822,9 @@ static void android_inbox_copy_half_moved(const char *inbox, const char *file, c
     assert(snprintf(record, sizeof(record), "%s/unpacked-packages/%s.json", inbox, disc) > 0);
     assert(snprintf(unpack, sizeof(unpack), "%s/.unpack", inbox) > 0);
     assert(snprintf(mine, sizeof(mine), "%s/mine.txt", identity) > 0);
-    for (int c = 0; c < 4; c++) {   /* the app's own; no record; a person's file; a package there again */
+    /* The app's own; no record; a person's file; a package there again; a second stop at each step
+       (4, 5) and a file that comes at the last one without a stop (6). */
+    for (int c = 0; c < 7; c++) {
         assert(nk_platform_remove_tree(inbox, NULL));
         assert(nk_title_manifest_unpack_android_file(file, disc, inbox, NULL, error, sizeof(error)));
         android_inbox_neighbour(inbox, neighbour);
@@ -7815,11 +7835,34 @@ static void android_inbox_copy_half_moved(const char *inbox, const char *file, c
         if (c == 1) assert(nk_remove_utf8(record) == 0);
         if (c == 2) write_text_file(mine, "a person's file");
         if (c == 3) assert(nk_platform_mkdir_p_private(package));
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        g_inbox_finish_at = c == 6 ? 2 : c >= 4 ? c - 3 : 0;
+        g_inbox_finish_runs_on = c == 6;
+        g_inbox_finish_seen = 0;
+        nk_title_manifest_test_inbox_copy_finish = android_inbox_finish_stop;
+        if (c == 4 || c == 5) {
+            nk_title_manifest_clear_android_unpack(inbox);
+            assert(nk_platform_dir_exists(staged) && nk_platform_file_exists(mine));
+            g_inbox_finish_at = 0;
+        }
+#else
+        if (c >= 4) continue;
+#endif
         nk_title_manifest_clear_android_unpack(inbox);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        nk_title_manifest_test_inbox_copy_finish = NULL;
+#endif
         assert(nk_platform_path_missing(unpack) && nk_platform_file_exists(neighbour));
         assert(nk_platform_dir_exists(identity) == (c != 0));
         if (c == 0) assert(nk_platform_path_missing(identity) && nk_platform_path_missing(record));
-        if (c == 2) assert(nk_platform_file_exists(mine));
+        if (c == 2 || c >= 4) assert(nk_platform_file_exists(mine));
+        char own[NK_MAX_PATH * 3];
+        assert(snprintf(own, sizeof(own), "%s/title-input-identity.json", identity) < (int)sizeof(own));
+        assert(nk_platform_file_exists(own) == (c != 0 && c < 5)); /* 5, 6: its own file was gone already */
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+        /* The folder is only touched after it was looked into. */
+        assert(g_inbox_finish_seen == (c == 4 ? 1 : c == 0 || c > 4 ? 2 : 0));
+#endif
     }
 }
 

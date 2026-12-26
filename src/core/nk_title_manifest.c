@@ -7396,6 +7396,7 @@ void nk_title_manifest_test_fail_android_file_step(unsigned step) {
     s_bundle_step = 0u;
 }
 void (*nk_title_manifest_test_inbox_copy_moved)(const char *stage);
+bool (*nk_title_manifest_test_inbox_copy_finish)(const char *folder, int step);
 static bool bundle_step_fails(void) { return s_bundle_fail_step != 0u && ++s_bundle_step == s_bundle_fail_step; }
 bool (*nk_title_manifest_test_folder_usable)(const char *path);
 static bool bundle_folder_usable(const char *path) {
@@ -7974,15 +7975,30 @@ static bool android_settle_disc(const char *name, bool is_dir, void *ctx) {
     return disc[0] == '\0';
 }
 
-typedef struct { const char *inbox, *unpack; } AndroidCopyFinish;
+typedef struct {
+    const char *inbox, *unpack;
+    bool stopped; /* a test stopped the app here */
+} AndroidCopyFinish;
+
+static bool android_copy_finish_stops(AndroidCopyFinish *finish, const char *folder, int step) {
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    finish->stopped = nk_title_manifest_test_inbox_copy_finish &&
+                      nk_title_manifest_test_inbox_copy_finish(folder, step);
+#else
+    (void)folder; (void)step;
+#endif
+    return finish->stopped;
+}
 
 /* A run killed between the two moves of android_inbox_copy_remove left the package here and the
- * identity folder in the inbox, where it is no use alone: it follows. Only for the copy the
- * unpack record names, and only when nothing but the package's own files is in the two. */
+ * identity folder in the inbox, where it is no use alone: it goes too. Only for the copy the unpack
+ * record names, and only when nothing but its own file is in the folder. The folder is never moved
+ * here, where everything is deleted: its one file goes, and then the folder if it is empty, so a
+ * run killed at any point, or a file added meanwhile, takes no one else's file along. */
 static bool android_copy_finish(const char *name, bool is_dir, void *ctx) {
-    const AndroidCopyFinish *finish = ctx;
+    AndroidCopyFinish *finish = ctx;
     char stage[NK_MAX_PATH * 2], packages[NK_MAX_PATH * 2], relative[80], path[NK_MAX_PATH * 2];
-    char left[NK_MAX_PATH * 2], staged[NK_MAX_PATH * 2], disc[10] = "", digest[65];
+    char parent[NK_MAX_PATH * 2], left[NK_MAX_PATH * 2], disc[10] = "", digest[65];
     if (!is_dir || !package_join_path(stage, sizeof(stage), finish->unpack, name) ||
         !package_join_path(packages, sizeof(packages), stage, "packages") ||
         !nk_platform_list_dir(packages, android_settle_disc, disc) || !disc[0]) return true;
@@ -7992,17 +8008,19 @@ static bool android_copy_finish(const char *name, bool is_dir, void *ctx) {
     snprintf(relative, sizeof(relative), "packages/%s/%s", disc, NK_AOT_COMPLETION_MANIFEST);
     if (!package_join_path(path, sizeof(path), stage, relative) || !package_hash_file(path, digest) ||
         !android_record_names(finish->inbox, ANDROID_UNPACK_RECORDS, disc, digest)) return true;
-    snprintf(relative, sizeof(relative), "title-input-identities/%s", disc);
-    if (!package_join_path(left, sizeof(left), finish->inbox, relative) ||
-        !package_join_path(staged, sizeof(staged), stage, relative) ||
-        !package_join_path(path, sizeof(path), stage, "title-input-identities") ||
-        !nk_platform_mkdir_p_private(path) || !nk_platform_path_missing(staged) ||
-        nk_rename_noreplace_utf8(left, staged) != 0) return true;
-    if (!android_copy_is_whole(stage, disc, digest)) {
-        (void)nk_rename_noreplace_utf8(staged, left);
-    } else if (android_record_path(finish->inbox, ANDROID_UNPACK_RECORDS, disc, "", path, sizeof(path))) {
+    if (!package_join_path(parent, sizeof(parent), finish->inbox, "title-input-identities") ||
+        !package_join_path(left, sizeof(left), parent, disc) || package_path_is_symlink(parent) ||
+        package_path_is_symlink(left) || !nk_platform_dir_exists(left) ||
+        !package_path_is_within(finish->inbox, left)) return true;
+    AndroidCopyWalk walk = {left, "", NULL, true};
+    if (!android_copy_walk(&walk)) return true;
+    if (android_copy_finish_stops(finish, left, 1)) return false;
+    if (!package_join_path(path, sizeof(path), left, "title-input-identity.json")) return true;
+    (void)nk_remove_utf8(path);
+    if (android_copy_finish_stops(finish, left, 2)) return false;
+    if (nk_platform_remove_empty_dir(left) &&
+        android_record_path(finish->inbox, ANDROID_UNPACK_RECORDS, disc, "", path, sizeof(path)))
         (void)nk_remove_utf8(path);
-    }
     return true;
 }
 
@@ -8010,8 +8028,9 @@ void nk_title_manifest_clear_android_unpack(const char *inbox) {
     char unpack[NK_MAX_PATH * 2];
     if (!inbox || !*inbox || !package_join_path(unpack, sizeof(unpack), inbox, ".unpack") ||
         nk_platform_path_missing(unpack)) return;
-    AndroidCopyFinish finish = {inbox, unpack};
+    AndroidCopyFinish finish = {inbox, unpack, false};
     (void)nk_platform_list_dir(unpack, android_copy_finish, &finish);
+    if (finish.stopped) return;
     if (!nk_platform_remove_tree(unpack, NULL))
         fprintf(stderr, "[PLAYER] An interrupted exported file's staging folder could not be removed.\n");
 }
