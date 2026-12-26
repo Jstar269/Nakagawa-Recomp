@@ -2120,6 +2120,28 @@ class PspOracleAcceptanceGateTests(unittest.TestCase):
         self.assertIn("if (!low_started)", body)
 
 
+def _probe_make(test: unittest.TestCase) -> tuple[str, str, dict[str, str]]:
+    """Make, git and an environment that can run the probe Makefile, or skip the test."""
+    make = shutil.which("mingw32-make") or shutil.which("make")
+    if make is None:
+        test.skipTest("GNU Make is unavailable")
+    git = shutil.which("git")
+    if git is None:
+        test.skipTest("git is unavailable")
+    # The Makefile's $(shell ...) lines use POSIX redirects (2>/dev/null). A make with no
+    # sh on PATH hands them to cmd.exe, which cannot run them, so no guard can be checked.
+    # Windows make needs sh appended to PATH; where none is installed the test skips.
+    make_env = {k: v for k, v in os.environ.items() if k not in GIT_REPOSITORY_VARIABLES}
+    if os.name == "nt" and shutil.which("sh") is None:
+        git_root = Path(git).resolve().parents[1]
+        sh_dirs = [d for d in (git_root / "usr" / "bin", git_root / "bin")
+                   if (d / "sh.exe").is_file()]
+        if not sh_dirs:
+            test.skipTest("the probe Makefile needs a POSIX sh on PATH (Git for Windows usr/bin)")
+        make_env["PATH"] = os.pathsep.join([make_env.get("PATH", ""), str(sh_dirs[0])])
+    return make, git, make_env
+
+
 class PspOracleDeviceIdentityTests(unittest.TestCase):
     """The capture must bind the device's own identity, not a host rewrite."""
 
@@ -2219,26 +2241,10 @@ class PspOracleDeviceIdentityTests(unittest.TestCase):
         self.assertIn("git status --porcelain --untracked-files=normal", makefile)
         self.assertIn("PROBE_BUILD_COMMIT_FULL", makefile)
         self.assertIn("PROBE_BUILD_COMMIT must match the clean checkout HEAD", makefile)
-        make = shutil.which("mingw32-make") or shutil.which("make")
-        if make is None:
-            self.skipTest("GNU Make is unavailable")
+        make, git, make_env = _probe_make(self)
         makefile_path = (
             Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
         )
-        git = shutil.which("git")
-        if git is None:
-            self.skipTest("git is unavailable")
-        # The Makefile's $(shell ...) lines use POSIX redirects (2>/dev/null). A make with no
-        # sh on PATH hands them to cmd.exe, which cannot run them, so no guard can be checked.
-        # Windows make needs sh appended to PATH; where none is installed the test skips.
-        make_env = {k: v for k, v in os.environ.items() if k not in GIT_REPOSITORY_VARIABLES}
-        if os.name == "nt" and shutil.which("sh") is None:
-            git_root = Path(git).resolve().parents[1]
-            sh_dirs = [d for d in (git_root / "usr" / "bin", git_root / "bin")
-                       if (d / "sh.exe").is_file()]
-            if not sh_dirs:
-                self.skipTest("the probe Makefile needs a POSIX sh on PATH (Git for Windows usr/bin)")
-            make_env["PATH"] = os.pathsep.join([make_env.get("PATH", ""), str(sh_dirs[0])])
         missing = subprocess.run(
             [make, "-C", str(makefile_path), "PROBE_BUILD_COMMIT_FULL="],
             capture_output=True,
@@ -4060,6 +4066,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
+                         | {214, 215, 216}
                          | {204, 206, 207, 208, 209, 213},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
@@ -4089,6 +4096,87 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("sas-adsr"), "152")
         self.assertEqual(routes.get("sas-mix"), "155")
         self.assertEqual(routes.get("vcodec-words"), "160")
+        self.assertEqual(routes.get("sysclock-more"), "214")
+        self.assertEqual(routes.get("sysclock-risk"), "215")
+        self.assertEqual(routes.get("ms-free"), "216")
+
+    def test_sysclock_and_ms_free_parsers_follow_the_probe_cells_in_order(self) -> None:
+        # #3429, #3363: the parser's cells are the probe's, in the order the probe writes them.
+        probe = (self.root / "tests" / "fixtures" / "psp_oracle" / "probe.c").read_text(encoding="utf-8")
+        tables = re.findall(r"scm_cells\[\] = \{\n(.*?)\n\};", probe, re.DOTALL)
+        self.assertEqual(len(tables), 2)
+        ms_free = probe[probe.index("static void run_ms_free("):]
+        ms_free = ms_free[:ms_free.index("\n}\n")]
+        cells = {
+            "sysclock-more": re.findall(r'\{"([^"]+)"', tables[0]),
+            "sysclock-risk": re.findall(r'\{"([^"]+)"', tables[1]),
+            "ms-free": re.findall(r'"((?:ms0|fatms0|mscmhc0)-\d+)"', ms_free),
+        }
+        self.assertEqual([len(names) for names in cells.values()], [26, 9, 3])
+        for case, names in cells.items():
+            with self.subTest(case=case):
+                spec, _counts = CAMPAIGN_PROBE_CASES[case]
+                self.assertEqual(list(spec.ordered_cases), [*names, f"{case}-done"])
+
+    def test_sysclock_and_ms_free_numbers_calls_and_counts_agree(self) -> None:
+        # #3429, #3363: the Makefile's number selects the case in probe.c, main() calls its
+        # function, and each record has as many output words as the parser expects.
+        probe = (self.root / "tests" / "fixtures" / "psp_oracle" / "probe.c").read_text(encoding="utf-8")
+        routes = dict(re.findall(r"^else ifeq \(\$\(CASE\),([^\)]+)\)\nCASE_ID = (\d+)$",
+                                 self.makefile, re.MULTILINE))
+        dispatch = probe[probe.index("\nint main("):]
+        for case, function in (("sysclock-more", "run_sysclock_more"),
+                               ("sysclock-risk", "run_sysclock_more"), ("ms-free", "run_ms_free")):
+            macro = "PSP_ORACLE_CASE_" + case.upper().replace("-", "_")
+            with self.subTest(case=case):
+                self.assertEqual(re.findall(rf"^#define {macro} (\d+)$", probe, re.MULTILINE),
+                                 [routes[case]])
+                self.assertRegex(dispatch, rf"(?m)^#elif .*PSP_ORACLE_CASE == {macro}\b.*\n"
+                                           rf"    {function}\(emulated\);$")
+
+        def words(function: str) -> list[int]:
+            body = probe[probe.index(f"static void {function}("):]
+            body = body[:body.index("\n}\n")]
+            return [int(n) for n in re.findall(r"emit_record_extended\(.*, (\d+)\);", body)]
+
+        self.assertEqual(words("scm_run"), [4])
+        self.assertEqual(words("msf_cell"), [9])
+        self.assertEqual(words("run_ms_free"), [1, 1])
+        for case in ("sysclock-more", "sysclock-risk"):
+            spec, counts = CAMPAIGN_PROBE_CASES[case]
+            self.assertEqual(counts, {cell: 4 for cell in spec.ordered_cases[:-1]} | {f"{case}-done": 1})
+        self.assertEqual(CAMPAIGN_PROBE_CASES["ms-free"][1],
+                         {"ms0-2425818": 9, "fatms0-2425818": 9, "mscmhc0-2025806": 1, "ms-free-done": 1})
+
+    def test_make_refuses_sysclock_risk_until_the_hang_is_accepted(self) -> None:
+        # #3429: run the guard itself, on a scratch copy of the Makefile. The empty commit stops
+        # the accepted build at the next guard, before make needs a PSP SDK.
+        make, _git, env = _probe_make(self)
+        refusal = "CASE=sysclock-risk hangs the PSP"
+        with tempfile.TemporaryDirectory(prefix="probe-hang-guard-") as scratch:
+            shutil.copyfile(self.fixture / "Makefile", Path(scratch) / "Makefile")
+            for case, accepted, refused in (("sysclock-risk", "", True), ("sysclock-risk", "0", True),
+                                            ("sysclock-risk", "1", False), ("sysclock-more", "", False)):
+                with self.subTest(case=case, accepted=accepted):
+                    completed = subprocess.run(
+                        [make, "-n", "-C", scratch, f"CASE={case}",
+                         f"SYSCLOCK_RISK_HANGS_PSP={accepted}", "PROBE_BUILD_COMMIT_FULL="],
+                        capture_output=True, text=True, env=env, check=False)
+                    output = completed.stdout + completed.stderr
+                    self.assertNotEqual(completed.returncode, 0)
+                    self.assertEqual(refusal in output, refused, output)
+                    self.assertEqual("PROBE_BUILD_COMMIT could not be determined" in output, not refused,
+                                     output)
+
+    def test_sysclock_risk_hangs_the_psp_so_nothing_builds_or_schedules_it_by_default(self) -> None:
+        # #3429, boot 292: sceKernelSysClock2USec(&clock, NULL, NULL) never returned.
+        fixture = self.root / "tests" / "fixtures" / "psp_oracle"
+        self.assertNotIn("sysclock-risk", CAMPAIGN_QUEUE_CASES)
+        for source in (self.makefile, (fixture / "probe.c").read_text(encoding="utf-8"),
+                       (fixture / "README.md").read_text(encoding="utf-8")):
+            self.assertRegex(source, r"WARNING: (?:sysclock-risk )?HANGS THE PSP")
+        guard = self.makefile[self.makefile.index("ifneq ($(SYSCLOCK_RISK_HANGS_PSP),1)\n"):]
+        self.assertTrue(guard.splitlines()[1].startswith("$(error CASE=sysclock-risk hangs the PSP"))
 
     def test_mpeg_ycbcr_modes_2_and_3_cells_follow_the_mode_1_cells(self) -> None:
         # #302: each mode starts from a fresh ringbuffer, MPEG context and registered stream after
@@ -9097,29 +9185,32 @@ class HleSingleLaunchProbeTests(unittest.TestCase):
                     self.assertNotIn("high:", other["risk"])
                 self.assertNotIn("NULL is the only invalid pointer", other["risk"])
 
-    def test_manual_campaign_refuses_retired_null_out_case(self) -> None:
+    def test_manual_campaign_refuses_retired_cases(self) -> None:
         build_root = self.h.fixture / "build"
         build_root.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="retired-case-", dir=build_root) as scratch:
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    str(self.h.root / "tools" / "psp_oracle" / "run_psplink.py"),
-                    "--campaign-case", f"{self.NULL_CASE}=not-present.prx",
-                    "--source-commit", "0" * 40,
-                    "--model", "PSP-3000",
-                    "--firmware", "6.6.1",
-                    "--host0-root", scratch,
-                    "--session-id", "test-retired-case",
-                ],
-                cwd=self.h.root,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        self.assertNotEqual(completed.returncode, 0)
-        self.assertIn("retired and cannot be scheduled", completed.stderr)
-        self.assertNotIn("campaign PRX is missing", completed.stderr)
+        # sysclock-risk hung the PSP on boot 292 (#3429).
+        for case in (self.NULL_CASE, "sysclock-risk"):
+            with (self.subTest(case=case),
+                  tempfile.TemporaryDirectory(prefix="retired-case-", dir=build_root) as scratch):
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        str(self.h.root / "tools" / "psp_oracle" / "run_psplink.py"),
+                        "--campaign-case", f"{case}=not-present.prx",
+                        "--source-commit", "0" * 40,
+                        "--model", "PSP-3000",
+                        "--firmware", "6.6.1",
+                        "--host0-root", scratch,
+                        "--session-id", "test-retired-case",
+                    ],
+                    cwd=self.h.root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn("retired and cannot be scheduled", completed.stderr)
+                self.assertNotIn("campaign PRX is missing", completed.stderr)
 
     def test_docs_list_each_case_with_its_outcome_outside_the_queue(self) -> None:
         hardware = (self.h.root / "docs" / "HARDWARE_ORACLE.md").read_text(encoding="utf-8")
