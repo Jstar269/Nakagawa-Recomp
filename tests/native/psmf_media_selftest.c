@@ -328,7 +328,8 @@ static const VramDest k_vram_dests[] = {
 #define VRAM_DEST_COUNT (sizeof(k_vram_dests) / sizeof(k_vram_dests[0]))
 
 #define FIX_PICTURES 3
-#define ARENA_BYTES (8u * 1024u * 1024u)
+/* Every guest address of this file must be inside it; the highest cases begin at 0x08e00000. */
+#define ARENA_BYTES (16u * 1024u * 1024u)
 #define GUEST_BUF   (0x08000000u + 0x00400000u)   /* 4 MiB into guest RAM */
 #define GUEST_VRAM_BUF (SR_VRAM_CPU_BASE + 0x00040000u)
 #define GUEST_VRAM_PREFIX_BYTES 0x04000000u
