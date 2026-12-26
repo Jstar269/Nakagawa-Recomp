@@ -239,6 +239,7 @@ typedef struct {
     const unsigned char *body;
     size_t size;
     bool reachable;
+    int http_status;         /* with reachable false: the error GitHub answered with, or 0 */
     bool misdeclared;        /* Content-Length says declared_length, not size */
     size_t declared_length;
 } FakeAnswer;
@@ -278,7 +279,10 @@ static bool fake_open(void *context, const char *url, const char *allowed_hosts,
     for (size_t i = 0; i < net->answer_count; i++) {
         const FakeAnswer *answer = &net->answers[i];
         if (strcmp(answer->url, url) != 0) continue;
-        if (!answer->reachable) return false;
+        if (!answer->reachable) {
+            response->http_status = answer->http_status;
+            return false;
+        }
         net->open = answer;
         net->offset = 0;
         memset(response, 0, sizeof(*response));
@@ -372,6 +376,14 @@ static void test_versions(void) {
        development build that calls itself 0.1.0-dev still ranks above it. */
     assert(compare("0.0.3", "0.0.4") < 0);
     assert(compare("0.1.0-dev", "0.0.4") > 0);
+    /* Older players and pre-release builds see the full release as newer. */
+    assert(compare("0.0.4", "v0.1.0") < 0);
+    assert(compare("0.1.0-dev", "v0.1.0") < 0);
+    assert(compare("0.1.0-rc.1", "v0.1.0") < 0);
+    assert(compare("0.1.0", "v0.1.0") == 0);
+    /* A build from main after v0.1.0 ranks above that release and below the next one. */
+    assert(compare("0.1.1-dev", "v0.1.0") > 0);
+    assert(compare("0.1.1-dev", "v0.1.1") < 0);
     printf("[UPDATE_CHECK_TEST] versions: PASS\n");
 }
 
@@ -1029,7 +1041,7 @@ static void test_signatures(void) {
         assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, other,
                                           strlen(other), minisig2, minisig2_length, sha, &error));
         assert(strcmp(error.code, "UPDATE_SIGNATURE_UNKNOWN_KEY") == 0);
-        assert(strstr(error.message, "release page") != NULL);
+        assert(strstr(error.message, "release page") == NULL);
         /* The .minisig2 alone from another key: refused the same way. */
         other2 = sign_minisig2(&stranger, k_good_checksum, good_length, TEST_TRUSTED_COMMENT);
         assert(!nk_update_expected_sha256(&release, &key, k_good_checksum, good_length, minisig,
@@ -1626,6 +1638,51 @@ static void test_download(void) {
     assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
                                zip, sizeof(zip), NULL, &error));
     assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
+    /* GitHub refuses one of the four files (#5568): never the offline card, nothing asked
+       after it and nothing kept. */
+    for (size_t refused = 0; refused < 4u; refused++) {
+        memset(&net, 0, sizeof(net));
+        add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
+        add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+        add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
+        add_answer(&net, release.zip_url, "hello", 5);
+        net.answers[refused].reachable = false;
+        net.answers[refused].http_status = 429;
+        assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL,
+                                   NULL, zip, sizeof(zip), NULL, &error));
+        assert(strcmp(error.code, "UPDATE_GITHUB_REFUSED") == 0);
+        assert(strcmp(error.detail, "HTTP 429") == 0);
+        assert(net.request_count == refused + 1u && zip[0] == '\0');
+        assert_nothing_left(expected_zip);
+    }
+    /* The release file behind a proxy that asks for a sign-in: the offline card. */
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, release.checksum_url, k_good_checksum, strlen(k_good_checksum));
+    add_answer(&net, release.signature_url, good_sig, strlen(good_sig));
+    add_answer(&net, release.signature_pq_url, good_sig2, strlen(good_sig2));
+    add_answer(&net, release.zip_url, "hello", 5);
+    net.answers[3].reachable = false;
+    net.answers[3].http_status = 407;
+    assert(!nk_update_download(fake_open, &net, &release, &signer.keys, downloads, NULL, NULL,
+                               zip, sizeof(zip), NULL, &error));
+    assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && zip[0] == '\0');
+    assert(strcmp(error.detail, "HTTP 407 (proxy sign-in)") == 0);
+    assert_nothing_left(expected_zip);
+    /* The four failures after which the player offers no release page, and no other. */
+    assert(nk_update_error_distrusts_release("UPDATE_SIGNATURE_INVALID"));
+    assert(nk_update_error_distrusts_release("UPDATE_SIGNATURE_UNKNOWN_KEY"));
+    assert(nk_update_error_distrusts_release("UPDATE_HASH_MISMATCH"));
+    assert(nk_update_error_distrusts_release("UPDATE_CHECKSUM_CONFLICT"));
+    assert(!nk_update_error_distrusts_release("UPDATE_CHECKSUM_WRONG_FILE"));
+    assert(!nk_update_error_distrusts_release("UPDATE_SIGNATURE_UNREADABLE"));
+    assert(!nk_update_error_distrusts_release("UPDATE_OFFLINE"));
+    assert(!nk_update_error_distrusts_release("") && !nk_update_error_distrusts_release(NULL));
+    /* Only a download that was checked again is one to unpack by hand. */
+    assert(nk_update_error_leaves_checked_download("UPDATE_UNPACK_FAILED"));
+    assert(nk_update_error_leaves_checked_download("UPDATE_INSTALL_INCOMPLETE"));
+    assert(!nk_update_error_leaves_checked_download("UPDATE_HASH_MISMATCH"));
+    assert(!nk_update_error_leaves_checked_download("UPDATE_DOWNLOAD_REMOVED"));
+    assert(!nk_update_error_leaves_checked_download("UPDATE_INSTALL_ARCHIVE_UNVERIFIED"));
     printf("[UPDATE_CHECK_TEST] download verification: PASS\n");
 }
 
@@ -2042,6 +2099,32 @@ static void test_redirect_rule(void) {
             assert(script.requests == 1 && script.closed == 1);
         }
     }
+    /* package_http_open_following_any hands such an answer back for the caller to read, from the
+       URL that gave it; what the redirects may do stays the same (#5557). */
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 302, hops[0], NULL);
+    script_hop(&script, 404, NULL, "gone");
+    assert(package_http_open_following_any(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                           &response));
+    assert(response.http_status == 404 && strcmp(response.final_url, hops[0]) == 0);
+    assert(response.has_content_length && response.content_length == 4u);
+    assert(response.read(response.context, body, sizeof(body), &got) && got == 4u);
+    response.close(response.context);
+    assert(script.requests == 2 && script.closed == 2);
+    memset(&script, 0, sizeof(script));
+    script_hop(&script, 302, "https://example.com/elsewhere", NULL);
+    script_hop(&script, 200, NULL, "hello");
+    assert(package_http_open_following_any(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                           &response));
+    assert(script.requests == 1 &&
+           strcmp(response.final_url, "https://example.com/elsewhere") == 0);
+    response.close(response.context);
+    memset(&script, 0, sizeof(script));
+    for (size_t i = 0; i < 6; i++) script_hop(&script, 302, hops[i], NULL);
+    script_hop(&script, 200, NULL, "hello");
+    assert(!package_http_open_following_any(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
+                                            &response));
+    assert(script.requests == 6 && script.closed == script.opened);
     memset(&script, 0, sizeof(script));
     script_hop(&script, 0, NULL, NULL);
     assert(!package_http_open_following(scripted_get_once, &script, NULL, start, UPDATE_HOSTS,
@@ -2661,7 +2744,7 @@ static void test_curl_check(const PackageCurlApi *api) {
     assert(nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result, &error));
     assert_curl_idle();
     /* No full release yet: GitHub answers 404, which is "no releases", not a failure to
-       reach it. Any other refusal stays the offline card. */
+       reach it. Any other refusal says that GitHub refused (#5568). */
     fake_curl_reset();
     (void)fake_curl_answer("HTTP/1.1 404 Not Found\r\n\r\n", "{\"message\":\"Not Found\"}");
     assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
@@ -2673,7 +2756,8 @@ static void test_curl_check(const PackageCurlApi *api) {
     (void)fake_curl_answer("HTTP/1.1 403 Forbidden\r\n\r\n", "{\"message\":\"rate limit\"}");
     assert(!nk_update_check(&k_linux, curl_transport_open, &transport, "0.0.1", &result,
                             &error));
-    assert(strcmp(error.code, "UPDATE_OFFLINE") == 0 && g_curl.requests == 1);
+    assert(strcmp(error.code, "UPDATE_GITHUB_REFUSED") == 0 && g_curl.requests == 1);
+    assert(strcmp(error.detail, "HTTP 403") == 0);
     assert_curl_idle();
     printf("[UPDATE_CHECK_TEST] check through libcurl: PASS\n");
 }
@@ -2717,19 +2801,30 @@ static void test_latest_release_choice(void) {
         }
     }
     /* On any host's one-request client: 404 is "no releases" (GitHub's answer while the
-       repository has no full release), every other refusal the offline card, each after
-       one request with its answer closed. */
+       repository has no full release), every other refusal the refused card (#5568), each
+       after one request with its answer closed. */
     {
-        static const int statuses[] = { 404, 403, 500, 304 };
+        static const int statuses[] = { 404, 403, 429, 500, 304 };
         for (size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); i++) {
             memset(&script, 0, sizeof(script));
             script_hop(&script, statuses[i], NULL, "{\"message\":\"Not Found\"}");
             assert(!nk_update_check(&k_windows, following_open, &script, "0.0.1", &result,
                                     &error));
             assert(strcmp(error.code, statuses[i] == 404 ? "UPDATE_NO_RELEASES"
-                                                         : "UPDATE_OFFLINE") == 0);
+                                                         : "UPDATE_GITHUB_REFUSED") == 0);
+            if (statuses[i] != 404) {
+                assert(strstr(error.message, "GitHub answered") != NULL);
+                assert(strstr(error.message, "internet connection") == NULL);
+            }
             assert(script.requests == 1 && script.opened == 1 && script.closed == 1);
         }
+        /* A proxy that asks for a sign-in answers in GitHub's place: that is not reaching it. */
+        memset(&script, 0, sizeof(script));
+        script_hop(&script, 407, NULL, "proxy");
+        assert(!nk_update_check(&k_windows, following_open, &script, "0.0.1", &result, &error));
+        assert(strcmp(error.code, "UPDATE_OFFLINE") == 0);
+        assert(strcmp(error.detail, "HTTP 407 (proxy sign-in)") == 0);
+        assert(script.requests == 1 && script.opened == 1 && script.closed == 1);
     }
     printf("[UPDATE_CHECK_TEST] latest full release: PASS\n");
 }
@@ -3385,10 +3480,12 @@ static void test_install_folder(void) {
         assert(nk_update_install_supported() ==
                (nk_platform_host_kind() == NK_HOST_WINDOWS ||
                 nk_update_host_target().platform == NK_UPDATE_PLATFORM_LINUX_X64));
+        assert(nk_update_check_supported());   /* the player may offer the check (#5840) */
 #else
         assert(!nk_update_install("missing.zip", install, log_path, NULL, &error));
         assert(strcmp(error.code, "UPDATE_PLATFORM_UNSUPPORTED") == 0);
         assert(!nk_update_install_supported());
+        assert(!nk_update_check_supported());
 #endif
     }
     printf("[UPDATE_CHECK_TEST] install folder: PASS\n");
@@ -3532,12 +3629,15 @@ static void test_interrupted_install_staging(void) {
                  native_test_get_root(), sep);
         snprintf(log_path, sizeof(log_path), "%s%cinstall-retry.log", native_test_get_root(), sep);
         assert(nk_update_claim_staging(staging, &error));
+        NkUpdateArchiveIdentity identity;
+        memset(&identity, 0, sizeof(identity));
+        memset(identity.sha256, 'a', sizeof(identity.sha256) - 1);
+        identity.size_bytes = 1;
+        assert(!nk_update_install("missing.zip", target, log_path, &identity, &error));
+        assert(strcmp(error.code, "UPDATE_DOWNLOAD_REMOVED") == 0);
+        /* Nothing to compare it with: refused, whatever the file is. */
         assert(!nk_update_install("missing.zip", target, log_path, NULL, &error));
-#if defined(__linux__) && !defined(__ANDROID__)
         assert(strcmp(error.code, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED") == 0);
-#else
-        assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
-#endif
         assert(nk_platform_path_missing(staging));
         assert(nk_platform_path_missing(target));
         /* An unmarked folder still stops it, untouched. */
@@ -3551,6 +3651,39 @@ static void test_interrupted_install_staging(void) {
 #endif
     printf("[UPDATE_CHECK_TEST] interrupted install staging: PASS\n");
 }
+
+#if defined(_WIN32) || defined(_WIN64) || (defined(__linux__) && !defined(__ANDROID__))
+static bool fixture_archive_identity(const char *path, NkUpdateArchiveIdentity *identity) {
+    FILE *file = nk_fopen_utf8(path, "rb");
+    NkSha256 hash;
+    unsigned char buffer[4096];
+    unsigned char bytes[32];
+    size_t count;
+    bool ok;
+    if (!file) return false;
+    identity->size_bytes = 0;
+    nk_sha256_init(&hash);
+    while ((count = fread(buffer, 1, sizeof(buffer), file)) != 0) {
+        identity->size_bytes += count;
+        nk_sha256_update(&hash, buffer, count);
+    }
+    ok = !ferror(file);
+    fclose(file);
+    nk_sha256_finish(&hash, bytes);
+    for (size_t i = 0; i < sizeof(bytes); i++) {
+        snprintf(identity->sha256 + i * 2, 3, "%02x", (unsigned)bytes[i]);
+    }
+    return ok;
+}
+
+/* Existing extraction fixtures supply the digest of their own synthetic input. */
+static bool install_fixture(const char *archive, const char *target, const char *log_path,
+                            NkUpdateError *error) {
+    NkUpdateArchiveIdentity identity;
+    assert(fixture_archive_identity(archive, &identity));
+    return nk_update_install(archive, target, log_path, &identity, error);
+}
+#endif
 
 #if defined(_WIN32) || defined(_WIN64)
 /* One file of a synthetic ustar archive (Windows' tar.exe reads it whatever the
@@ -3600,6 +3733,64 @@ static void write_release_archive(const char *path, const char *extra_line) {
     fclose(archive);
 }
 
+/* The ZIP is hashed again at Install: one that changed since its download was verified is
+   deleted and nothing is unpacked; one another program is still writing is refused and
+   kept. nk_platform_open_read_deny_writes, which the install holds it open with, lets
+   Windows' tar.exe read it (test_install_listed_names installs through it) and lets nobody
+   write or delete it. */
+static void test_install_checks_the_zip_again(void) {
+    char sep = nk_platform_path_separator();
+    char archive[NATIVE_TEST_PATH_MAX + 32];
+    char target[NATIVE_TEST_PATH_MAX + 48];
+    char log_path[NATIVE_TEST_PATH_MAX + 24];
+    NkUpdateArchiveIdentity identity;
+    NkUpdateError error;
+    FILE *file;
+    bool shared = true;
+    snprintf(archive, sizeof(archive), "%s%cchanged.zip", native_test_get_root(), sep);
+    snprintf(target, sizeof(target), "%s%cnakagawa-recomp-0.4.0-windows-x64",
+             native_test_get_root(), sep);
+    snprintf(log_path, sizeof(log_path), "%s%cinstall-changed.log", native_test_get_root(), sep);
+    write_release_archive(archive, NULL);
+    assert(fixture_archive_identity(archive, &identity));
+
+    file = nk_fopen_utf8(archive, "ab");
+    assert(file);
+    assert(!nk_update_install(archive, target, log_path, &identity, &error));
+    assert(strcmp(error.code, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED") == 0);
+    assert(strstr(error.message, "could not be checked") != NULL);
+    assert(nk_platform_file_exists(archive) && nk_platform_path_missing(target));
+    fclose(file);
+
+    file = nk_platform_open_read_deny_writes(archive, &shared);
+    assert(file && !shared);
+    assert(nk_fopen_utf8(archive, "ab") == NULL && nk_remove_utf8(archive) != 0);
+    fclose(file);
+
+    /* Another release archive, valid in itself. */
+    write_release_archive(archive, "\r\n");
+    assert(!nk_update_install(archive, target, log_path, &identity, &error));
+    assert(strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0);
+    assert(nk_platform_path_missing(archive) && nk_platform_path_missing(target));
+    assert(strstr(error.message, "Nakagawa deleted it") != NULL);
+
+    /* One that cannot be deleted either: refused the same way, and not called deleted. */
+    write_release_archive(archive, "\r\n");
+    assert(SetFileAttributesA(archive, FILE_ATTRIBUTE_READONLY));
+    assert(!nk_update_install(archive, target, log_path, &identity, &error));
+    assert(strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0);
+    assert(strstr(error.message, "deleted") == NULL);
+    assert(strstr(error.message, "Don't download it by hand") != NULL);
+    assert(nk_platform_file_exists(archive) && nk_platform_path_missing(target));
+    assert(SetFileAttributesA(archive, FILE_ATTRIBUTE_NORMAL));
+    assert(nk_remove_utf8(archive) == 0);
+
+    assert(!nk_update_install(archive, target, log_path, &identity, &error));
+    assert(strcmp(error.code, "UPDATE_DOWNLOAD_REMOVED") == 0);
+    assert(!nk_platform_file_exists(log_path));   /* tar.exe never ran */
+    printf("[UPDATE_CHECK_TEST] install checks the ZIP again: PASS\n");
+}
+
 /* SHA256SUMS.txt names are read as paths: dots inside a file name are a name, a
    component of dots alone is refused, and a line too long for the buffer is a path
    too long for the folder, never a file the unpack left out. */
@@ -3618,7 +3809,7 @@ static void test_install_listed_names(void) {
     snprintf(log_path, sizeof(log_path), "%s%cinstall-names.log", native_test_get_root(), sep);
 
     write_release_archive(archive, NULL);
-    assert(nk_update_install(archive, target, log_path, NULL, &error));
+    assert(install_fixture(archive, target, log_path, &error));
     assert(error.code[0] == '\0');
     assert(nk_platform_file_exists(notes));
     assert(nk_platform_remove_tree(target, NULL));
@@ -3626,7 +3817,7 @@ static void test_install_listed_names(void) {
     write_release_archive(archive,
                           "0000000000000000000000000000000000000000000000000000000000000000"
                           "  licenses/../SHA256SUMS.txt\r\n");
-    assert(!nk_update_install(archive, target, log_path, NULL, &error));
+    assert(!install_fixture(archive, target, log_path, &error));
     assert(strcmp(error.code, "UPDATE_INSTALL_INCOMPLETE") == 0);
     assert(strstr(error.message, "licenses/../SHA256SUMS.txt") != NULL);
     assert(nk_platform_path_missing(target));
@@ -3635,13 +3826,77 @@ static void test_install_listed_names(void) {
     memcpy(long_line, "0000000000000000000000000000000000000000000000000000000000000000  ", 66);
     memcpy(long_line + sizeof(long_line) - 3, "\r\n", 3);
     write_release_archive(archive, long_line);
-    assert(!nk_update_install(archive, target, log_path, NULL, &error));
+    assert(!install_fixture(archive, target, log_path, &error));
     assert(strcmp(error.code, "UPDATE_INSTALL_PATH") == 0);
     assert(strstr(error.message, "too long") != NULL);
     assert(strstr(error.message, "SHA256SUMS.txt") == NULL);
     assert(nk_platform_path_missing(target));
     assert(nk_remove_utf8(archive) == 0);
     printf("[UPDATE_CHECK_TEST] install listed names: PASS\n");
+}
+
+/* #5569: tar.exe unpacks a file whose path is past the system's limit, and the player then
+   cannot find it: the path is what is wrong, not a file the unpack left out. */
+static void test_install_path_past_the_system_limit(void) {
+    char sep = nk_platform_path_separator();
+    char archive[NATIVE_TEST_PATH_MAX + 32];
+    char target[NATIVE_TEST_PATH_MAX + 48];
+    char staging[NATIVE_TEST_PATH_MAX + 64];
+    char deep[260];
+    char name[96];
+    char sums[256];
+    static const char digest[] =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+    static const unsigned char end[1024];
+    size_t used;
+    NkUpdateError error;
+    FILE *file;
+    snprintf(archive, sizeof(archive), "%s%cdeep.zip", native_test_get_root(), sep);
+    memset(name, 'n', sizeof(name) - 1u);
+    name[sizeof(name) - 1u] = '\0';
+    memcpy(name, "licenses/", 9u);
+    file = nk_fopen_utf8(archive, "wb");
+    assert(file);
+    snprintf(sums, sizeof(sums), "%s  bin/nakagawa_player.exe\r\n%s  %s\r\n", digest, digest, name);
+    tar_add(file, "bin/nakagawa_player.exe", "synthetic player\n");
+    tar_add(file, name, "synthetic notes\n");
+    tar_add(file, "SHA256SUMS.txt", sums);
+    assert(fwrite(end, 1, sizeof(end), file) == sizeof(end));
+    assert(fclose(file) == 0);
+
+    /* The staging folder and its mark fit under 260 characters; the listed name does not. */
+    used = (size_t)snprintf(deep, sizeof(deep), "%s%c", native_test_get_root(), sep);
+    assert(used < 200u);
+    memset(deep + used, 'd', 200u - used);
+    deep[200] = '\0';
+    snprintf(staging, sizeof(staging), "%s.partial%c%s", deep, sep, name);
+    if (!nk_platform_path_exceeds_limit(staging, false)) {
+        printf("[UPDATE_CHECK_TEST] install past the path limit: SKIP (this process has long paths)\n");
+        g_skipped++;
+        assert(nk_remove_utf8(archive) == 0);
+        return;
+    }
+    assert(!install_fixture(archive, deep, NULL, &error));
+    assert(strcmp(error.code, "UPDATE_INSTALL_PATH") == 0);
+    assert(strstr(error.message, "whose path is too long") != NULL);
+    assert(strstr(error.message, "Windows Security") == NULL);
+    snprintf(staging, sizeof(staging), "%s.partial", deep);
+    assert(nk_platform_path_missing(deep) && nk_platform_path_missing(staging));
+
+    /* A folder whose own files do not fit is the same card, before anything is made. */
+    memset(deep + 200, 'd', 40u);
+    deep[240] = '\0';
+    assert(!install_fixture(archive, deep, NULL, &error));
+    assert(strcmp(error.code, "UPDATE_INSTALL_PATH") == 0);
+    snprintf(staging, sizeof(staging), "%s.partial", deep);
+    assert(nk_platform_path_missing(staging));
+
+    /* The same archive in a shorter folder installs. */
+    snprintf(target, sizeof(target), "%s%cshort", native_test_get_root(), sep);
+    assert(install_fixture(archive, target, NULL, &error));
+    assert(nk_platform_remove_tree(target, NULL));
+    assert(nk_remove_utf8(archive) == 0);
+    printf("[UPDATE_CHECK_TEST] install past the path limit: PASS\n");
 }
 
 /* An unpack that tar.exe ends with an error names the tool's output file only when the
@@ -3664,7 +3919,7 @@ static void test_install_unpack_failures(void) {
     assert(fputs("this is not an archive\n", not_a_zip) >= 0);
     fclose(not_a_zip);
 
-    assert(!nk_update_install(archive, target, log_path, NULL, &error));
+    assert(!install_fixture(archive, target, log_path, &error));
     assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
     assert(strstr(error.message, "stopped with code") != NULL);
     assert(strstr(error.message, "Couldn't unpack the new version (Windows' archive tool ") == error.message);
@@ -3673,7 +3928,7 @@ static void test_install_unpack_failures(void) {
     assert(nk_platform_file_exists(log_path));
     assert(nk_platform_path_missing(target));
 
-    assert(!nk_update_install(archive, target, NULL, NULL, &error));
+    assert(!install_fixture(archive, target, NULL, &error));
     assert(strcmp(error.code, "UPDATE_UNPACK_FAILED") == 0);
     assert(strstr(error.message, "stopped with code") != NULL);
     assert(strstr(error.message, "details") == NULL);
@@ -3694,7 +3949,7 @@ static void test_install_unpack_failures(void) {
         assert(fwrite(end, 1, sizeof(end), rewrite) == sizeof(end));
         fclose(rewrite);
     }
-    assert(!nk_update_install(archive, target, log_path, NULL, &error));
+    assert(!install_fixture(archive, target, log_path, &error));
     assert(strcmp(error.code, "UPDATE_INSTALL_INCOMPLETE") == 0);
     assert(strstr(error.message, "bin/nakagawa_player.exe") != NULL);
     assert(nk_platform_path_missing(target));
@@ -3872,37 +4127,6 @@ static void tar_release(TarBuffer *tar, const char *player_mode, const char *ext
     tar_entry(tar, LINUX_TOP "/SHA256SUMS.txt", '0', "0000644", sums, NULL);
 }
 
-static bool fixture_archive_identity(const char *path, NkUpdateArchiveIdentity *identity) {
-    FILE *file = nk_fopen_utf8(path, "rb");
-    NkSha256 hash;
-    unsigned char buffer[4096];
-    unsigned char bytes[32];
-    size_t count;
-    bool ok;
-    if (!file) return false;
-    identity->size_bytes = 0;
-    nk_sha256_init(&hash);
-    while ((count = fread(buffer, 1, sizeof(buffer), file)) != 0) {
-        identity->size_bytes += count;
-        nk_sha256_update(&hash, buffer, count);
-    }
-    ok = !ferror(file);
-    fclose(file);
-    nk_sha256_finish(&hash, bytes);
-    for (size_t i = 0; i < sizeof(bytes); i++) {
-        snprintf(identity->sha256 + i * 2, 3, "%02x", (unsigned)bytes[i]);
-    }
-    return ok;
-}
-
-/* Existing extraction fixtures supply the digest of their own synthetic input. */
-static bool install_fixture(const char *archive, const char *target, const char *log_path,
-                            NkUpdateError *error) {
-    NkUpdateArchiveIdentity identity;
-    assert(fixture_archive_identity(archive, &identity));
-    return nk_update_install(archive, target, log_path, &identity, error);
-}
-
 /* Installs in a child whose standard descriptors from first_closed through 2 are closed,
    as a player started without them runs; the test keeps its own output. Exit status: 0
    installed, 1 UPDATE_UNPACK_FAILED, 2 any other refusal, 3 no set-up. */
@@ -3999,9 +4223,49 @@ static void test_linux_install_findings(void) {
     assert(fixture_archive_identity(archive, &other));
     assert(other.size_bytes == identity.size_bytes && strcmp(other.sha256, identity.sha256) != 0);
     identity_ok = !nk_update_install(archive, target, log, &identity, &error) &&
-                  strcmp(error.code, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED") == 0 &&
+                  strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0 &&
+                  strstr(error.message, "Nakagawa deleted it") != NULL &&
+                  nk_platform_path_missing(archive) &&
                   nk_platform_path_missing(log) && nk_platform_path_missing(target) &&
                   nk_platform_path_missing(staging);
+    /* Gone. */
+    identity_ok = identity_ok && !nk_update_install(archive, target, log, &identity, &error) &&
+                  strcmp(error.code, "UPDATE_DOWNLOAD_REMOVED") == 0;
+    /* Another size. */
+    file = nk_fopen_utf8(archive, "wb");
+    assert(file && fputs("short", file) >= 0 && fclose(file) == 0);
+    identity_ok = identity_ok && !nk_update_install(archive, target, log, &identity, &error) &&
+                  strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0 && nk_platform_path_missing(archive);
+    /* Not a file: nothing to read, so nothing is said about its bytes. */
+    assert(nk_platform_mkdir_p(archive));
+    identity_ok = identity_ok && !nk_update_install(archive, target, log, &identity, &error) &&
+                  strcmp(error.code, "UPDATE_INSTALL_ARCHIVE_UNVERIFIED") == 0 &&
+                  nk_platform_dir_exists(archive);
+    assert(rmdir(archive) == 0);
+    /* Changed, in a folder nothing can be deleted from: refused the same way, and not called
+       deleted. Root may delete there, so the leg needs another account. */
+    if (geteuid() != 0) {
+        char kept_folder[NATIVE_TEST_PATH_MAX + 48];
+        char kept[NATIVE_TEST_PATH_MAX + 64];
+        int folder;
+        snprintf(kept_folder, sizeof(kept_folder), "%s/kept", root);
+        snprintf(kept, sizeof(kept), "%s/verified.tar.gz", kept_folder);
+        assert(nk_platform_mkdir_p(kept_folder));
+        tar_release(&tar, "0000751", NULL);
+        tar_write_gzip(&tar, kept);
+        folder = open(kept_folder, O_RDONLY | O_DIRECTORY);
+        assert(folder >= 0 && fchmod(folder, 0555) == 0);
+        identity_ok = identity_ok && !nk_update_install(kept, target, log, &identity, &error) &&
+                      strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0 &&
+                      strstr(error.message, "deleted") == NULL && nk_platform_file_exists(kept);
+        assert(fchmod(folder, 0755) == 0 && close(folder) == 0);
+        assert(nk_platform_remove_tree(kept_folder, NULL));
+    } else {
+        printf("[UPDATE_CHECK_TEST] SKIP a changed download that cannot be deleted: running as root\n");
+        g_skipped++;
+    }
+    tar_release(&tar, "0000751", NULL);
+    tar_write_gzip(&tar, archive);
     printf("[UPDATE_CHECK_TEST] install archive identity: %s\n", identity_ok ? "PASS" : "FAIL");
     if (!nk_platform_path_missing(target)) assert(nk_platform_remove_tree(target, NULL));
     if (!nk_platform_path_missing(log)) assert(nk_remove_utf8(log) == 0);
@@ -4523,6 +4787,8 @@ int main(int argc, char **argv) {
     test_interrupted_install_staging();
 #if defined(_WIN32) || defined(_WIN64)
     test_install_listed_names();
+    test_install_path_past_the_system_limit();
+    test_install_checks_the_zip_again();
     test_install_unpack_failures();
 #endif
     test_unpack_argv();

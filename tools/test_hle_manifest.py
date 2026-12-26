@@ -1109,13 +1109,9 @@ class LiveManifestTests(unittest.TestCase):
         ):
             self.assertIn(needle, tls)
 
-        # Listed by a MEASURED record but left unreviewed: the runtime's sceKernelTotalFreeMemSize
-        # subtracts a 0x100 tail per partition block slot ever used, so where a call opens a new
-        # slot it does not reproduce the published falls (0x200 for two 0x100 brackets, 0 at
-        # cleanup; h_CreateTlspl's limitation says so too), and the HARDWARE_ORACLE.md rows of
+        # Listed by a MEASURED record but left unreviewed: the HARDWARE_ORACLE.md rows of
         # PSP-DISPLAY-004 publish no sceDisplayGetCurrentHcount word.
         for nid, handler, name, record_id in (
-            (0xF919F628, "h_TotalFreeMemSize", "sceKernelTotalFreeMemSize", "PSP-SAFE-SCALAR-001"),
             (0x773DD3A3, "h_DisplayGetCurrentHcount", "sceDisplayGetCurrentHcount", "PSP-DISPLAY-004"),
         ):
             with self.subTest(left=handler):
@@ -1447,9 +1443,9 @@ class LiveManifestTests(unittest.TestCase):
                 self.assertIn(note, source)
         self.assertRegex(source, r"(?m)^    test_sas_core_with_mix_reports_each_refusal_once\(\);$")
         # The record also names these handlers, or the probe calls them. They stay unreviewed: the mixer's
-        # values differ from the record (no key-on delay, no in-between sample, the PCM pitch, the rounding
-        # of a negative volume) and the document publishes no SetVoice, SetVoicePCM or SetPitch answer. The
-        # selftest prints each difference as a named deviation.
+        # values differ from the record (no key-on delay, no in-between sample, the rounding of a negative
+        # volume) and the document publishes no SetVoice, SetVoicePCM or SetPitch answer. The selftest
+        # prints each difference as a named deviation.
         for nid, name, handler in (
             (0x99944089, "__sceSasSetVoice", "h_SasSetVoice"),
             (0xAD84D37F, "__sceSasSetPitch", "h_SasSetPitch"),
@@ -1463,9 +1459,11 @@ class LiveManifestTests(unittest.TestCase):
                 self.assertEqual(self.regs[nid]["status"], "unreviewed")
         for deviation in (
             "KNOWN DEVIATION -0x1000 volume", "KNOWN DEVIATION %s starts with %u zero samples",
-            "KNOWN DEVIATION %s plays no in-between sample", "KNOWN DEVIATION %s rises %d per output sample",
+            "KNOWN DEVIATION %s plays no in-between sample",
         ):
             self.assertIn(deviation, source)
+        # A PCM voice's pitch below 0x1000 is no deviation since #5633: the selftest asserts the cell.
+        self.assertIn('expect(per_sample == 4, "sas-mix-p-pcm-0800-g*', source)
         self.assertRegex(source, r"(?m)^#define SAS_MIX_INVERTED[ \t]+0xf901u")
 
     def test_iofilemgr_sweep_imports_have_named_production_handlers(self) -> None:
@@ -3337,7 +3335,8 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-GE-XFER-MIRROR-001",
                 "PSP-HLE-ADHOCCTL-SWITCH-001", "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-SRC-001",
                 "PSP-HLE-CTRL-LATCH-001",
-                "PSP-HLE-GE-EDRAM-001", "PSP-HLE-HPRM-001", "PSP-HLE-INTR-001", "PSP-HLE-IO-OPEN-001",
+                "PSP-HLE-GE-EDRAM-001", "PSP-HLE-HPRM-001", "PSP-HLE-HPRM-002", "PSP-HLE-INTR-001",
+                "PSP-HLE-IO-OPEN-001",
                 "PSP-HLE-IO-SEEK-001", "PSP-HLE-IO-SEEK-002", "PSP-HLE-IO-TRUNC-001", "PSP-HLE-ISSUES-001",
                 "PSP-HLE-KERNEL-STATUS-001", "PSP-HLE-KERNEL-STATUS-002", "PSP-HLE-MODULE-NOSTART-001",
                 "PSP-HLE-NICKNAME-001",
@@ -3350,6 +3349,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-KERNEL-STATUS-001",
                 "PSP-LLSC-001",
                 "PSP-MODULE-START-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",
+                "PSP-SAS-005", "PSP-SAS-006",
                 "PSP-SMOKE-001", "PSP-SYSTEM-001",
                 "PSP-THREAD-003", "PSP-THREAD-EXIT-001", "PSP-TRACE-001", "PSP-TRANSPORT-001",
                 "PSP-UMDIO-001", "PSP-VFPU-BASICARITH-001", "PSP-VFPU-CCCMOV-001", "PSP-VFPU-CMP-001",

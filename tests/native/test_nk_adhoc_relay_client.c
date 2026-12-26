@@ -641,6 +641,69 @@ static void test_two_clients_loopback(void) {
     srv_destroy(&srv);
 }
 
+/* Nakagawa's mark (#5842), with a server that keeps the names it is sent: A plays with the mark,
+ * B is a program that knows nothing of it, C is another Nakagawa. */
+static void test_name_mark(void) {
+    TestServer srv;
+    srv_init(&srv);
+    const NkAdhocRelayConfig cfg = {"127.0.0.1", srv.lobby_port, srv.data_port, NK_RELAY_PORT_OFFSET};
+    static const uint8_t mac_a[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01};
+    static const uint8_t mac_b[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02};
+    static const uint8_t grp[8] = {'M', 'A', 'R', 'K', 0, 0, 0, 0};
+    static const struct {
+        bool other_marks;
+        const char *a, *a_sent;     /* the name A logs in with, and what the server gets */
+        const char *b, *b_sent;
+        const char *b_sees;         /* the name the other player's game gets for A */
+    } k[] = {
+        {false, "HunterA", "HunterA  ", "HunterB", "HunterB", "HunterA  "},
+        {true, "HunterA", "HunterA  ", "HunterC", "HunterC  ", "HunterA"},
+        {true, "A  ", "A    ", "C ", "C   ", "A  "},
+        {true, "a-name-of-thirty-one-characters", "a-name-of-thirty-one-characters", "C", "C  ",
+         "a-name-of-thirty-one-characters"},
+    };
+    for (size_t i = 0u; i < sizeof k / sizeof k[0]; i++) {
+        NkAdhocRelayClient *ca = nk_relay_client_create(&cfg);
+        NkAdhocRelayClient *cb = nk_relay_client_create(&cfg);
+        CHECK(ca != NULL && cb != NULL, "both relay clients created");
+        nk_relay_client_set_name_mark(ca, true);
+        if (k[i].other_marks) nk_relay_client_set_name_mark(cb, true); /* a new client has it off */
+        NkAdhocTransport *ta = nk_relay_client_transport(ca);
+        NkAdhocTransport *tb = nk_relay_client_transport(cb);
+        NkLobbyEvent ev[8];
+        CHECK(ta->ops->login(ta, mac_a, k[i].a, "ULUS10391") == NK_NET_OK &&
+                  tb->ops->login(tb, mac_b, k[i].b, "ULUS10391") == NK_NET_OK,
+              "case %u: both log in", (unsigned)i);
+        CHECK(ta->ops->connect(ta, grp) == NK_NET_OK, "case %u: A creates the group", (unsigned)i);
+        size_t n = 0u;
+        for (int step = 0; step < 50 && n < 1u; step++) n += pump_take(&srv, ta, tb, ta, ev, 8);
+        CHECK(tb->ops->connect(tb, grp) == NK_NET_OK, "case %u: B joins", (unsigned)i);
+        n = 0u;
+        for (int step = 0; step < 50 && n < 1u; step++) n += pump_take(&srv, ta, tb, ta, ev, 8);
+        CHECK(n == 1u && ev[0].kind == NK_LOBBY_CONNECT && strcmp(ev[0].nickname, k[i].b) == 0,
+              "case %u: A's game gets the other player's plain name", (unsigned)i);
+        n = 0u;
+        for (int step = 0; step < 50 && n < 1u; step++) n += pump_take(&srv, ta, tb, tb, ev, 8);
+        CHECK(n >= 1u && ev[0].kind == NK_LOBBY_CONNECT && strcmp(ev[0].nickname, k[i].b_sees) == 0,
+              "case %u: the other game gets \"%s\"", (unsigned)i, k[i].b_sees);
+        unsigned seen = 0u;
+        for (size_t j = 0u; j < sizeof srv.peers / sizeof srv.peers[0]; j++) {
+            if (!srv.peers[j].logged_in) continue;
+            const char *want = memcmp(srv.peers[j].mac, mac_a, 6) == 0 ? k[i].a_sent : k[i].b_sent;
+            char field[128] = {0};
+            memcpy(field, want, strlen(want));
+            CHECK(memcmp(srv.peers[j].nick, field, sizeof field) == 0,
+                  "case %u: the server gets \"%s\" and zeros after it", (unsigned)i, want);
+            seen++;
+        }
+        CHECK(seen == 2u, "case %u: the server holds both names", (unsigned)i);
+        nk_relay_client_destroy(ca);
+        nk_relay_client_destroy(cb);
+        for (int step = 0; step < 15; step++) srv_pump(&srv);
+    }
+    srv_destroy(&srv);
+}
+
 static void test_bad_server_frames_fail_closed(void) {
     NkAdhocRelayConfig bad = {"", 0, 0, NK_RELAY_PORT_OFFSET};
     CHECK(nk_relay_client_create(&bad) == NULL, "empty host rejected");
@@ -1049,9 +1112,9 @@ static void test_ptp_port_reuse(void) {
 
 /* Audit 2026-11-17 (F-45cfed21): a host name that resolves to more than one address is tried in
  * order until the lobby connects. "localhost" resolves through the hosts table, with no network
- * use; Windows lists ::1 before 127.0.0.1, and the test server listens on 127.0.0.1 only, so the
- * first address is refused and the client must go on to the IPv4 one. Where localhost resolves to
- * 127.0.0.1 alone (a stock Ubuntu hosts file) the case passes on its first address. */
+ * use, to ::1 and 127.0.0.1 on Windows and to 127.0.0.1 alone on a stock Ubuntu. The test server
+ * listens on 127.0.0.1 only. The IPv4 addresses come first, so this connects on its first address;
+ * going on to a later one is test_lobby_passes_over_a_silent_address's. */
 static void test_lobby_tries_each_resolved_address(void) {
     TestServer srv;
     srv_init(&srv);
@@ -1095,6 +1158,109 @@ static void test_lobby_tries_each_resolved_address(void) {
     t->ops->logout(t);
     nk_relay_client_destroy(c);
     srv_destroy(&srv);
+}
+
+/* socom.cc has an IPv6 address whose lobby port drops connections without an answer, so a device
+ * with IPv6 never got into a room. A silent address may cost no time when it is an IPv6 one, and
+ * about two seconds when it is an IPv4 one; the game waits five. The address that connects gets the
+ * login queued before any did, and the data sockets go to it, not to the silent one.
+ * MUTANT: the queued login is dropped on the way to the next address.
+ * MUTANT: the data sockets keep the first address, or do not wait for the lobby. */
+static void test_lobby_passes_over_a_silent_address(void) {
+    static const struct {
+        NkRelayTestSilentAddr kind;
+        uint64_t least_ms, most_ms;
+        const char *what;
+    } cases[] = {{NK_RELAY_TEST_SILENT_IPV6, 0u, 1500u, "a silent IPv6 address"},
+                 {NK_RELAY_TEST_SILENT_IPV4, 1500u, 4500u, "a silent IPv4 address"}};
+    static const uint8_t mac[6] = {0x02, 0x41, 0x42, 0x43, 0x44, 0x45};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        TestServer srv;
+        srv_init(&srv);
+        NkAdhocRelayConfig cfg = {"127.0.0.1", srv.lobby_port, srv.data_port, NK_RELAY_PORT_OFFSET};
+        NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
+        CHECK(c != NULL, "%s: client created", cases[i].what);
+        NkAdhocTransport *t = nk_relay_client_transport(c);
+        nk_relay_client_set_silent_addr_for_test(cases[i].kind);
+        const uint64_t start = test_now_ms();
+        CHECK(t->ops->login(t, mac, "Silent", "ULUS10003") == NK_NET_OK, "%s: login queued",
+              cases[i].what);
+        CHECK(t->ops->pdp_open(t, 0x3200u) >= 0, "%s: PDP socket opened before the lobby connects",
+              cases[i].what);
+        while (test_now_ms() - start < 6000u && !nk_relay_client_lobby_connected(c) &&
+               !nk_relay_client_lobby_dead(c)) {
+            srv_pump(&srv);
+            t->ops->pump(t);
+            test_sleep_ms(2u);
+        }
+        const uint64_t took = test_now_ms() - start;
+        nk_relay_client_set_silent_addr_for_test(NK_RELAY_TEST_SILENT_NONE);
+        CHECK(nk_relay_client_lobby_connected(c), "%s: the lobby connected (error '%s')",
+              cases[i].what, nk_relay_client_last_error(c));
+        CHECK(took >= cases[i].least_ms && took <= cases[i].most_ms, "%s: took %u ms",
+              cases[i].what, (unsigned)took);
+        bool login = false, pdp = false;
+        for (const uint64_t end = test_now_ms() + 3000u; test_now_ms() < end && !(login && pdp);) {
+            srv_pump(&srv);
+            t->ops->pump(t);
+            for (int k = 0; k < 8; k++)
+                if (srv.peers[k].logged_in && memcmp(srv.peers[k].mac, mac, 6u) == 0) login = true;
+            for (int k = 0; k < MAX_SRV_CONNS; k++)
+                if (srv.conns[k].active && srv.conns[k].kind == 0 &&
+                    memcmp(srv.conns[k].src_mac, mac, 6u) == 0) pdp = true;
+            test_sleep_ms(2u);
+        }
+        CHECK(login, "%s: the address that connected got the queued login", cases[i].what);
+        CHECK(pdp, "%s: the PDP socket went to the address that connected", cases[i].what);
+        t->ops->logout(t);
+        nk_relay_client_destroy(c);
+        srv_destroy(&srv);
+    }
+}
+
+/* A server given as numbers is connected inside the login. With no network that connect fails at once,
+ * and the login failed with it: Hot Shots Tennis ignored the failed start and stood in an empty room.
+ * By name the same failure comes after the login. Both now take the login and leave a dead lobby, and
+ * the next login connects again. The system refuses a TCP connect to 255.255.255.255 itself, so nothing
+ * is sent: POSIX hosts in the call, Windows just after it, which is the end a name already had.
+ * MUTANT: the login answers NK_NET_DEAD, as before. */
+static void test_numeric_address_that_cannot_connect(void) {
+    static const uint8_t mac[6] = {0x02, 0x51, 0x52, 0x53, 0x54, 0x55};
+    static const uint8_t grp[8] = {'N', 'O', 'N', 'E', 'T', 0, 0, 0};
+#ifdef _WIN32
+    static const char reason[] = "lobby connection failed";
+#else
+    static const char reason[] = "could not connect to lobby server";
+#endif
+    NkAdhocRelayConfig cfg = {"255.255.255.255", 27312u, 27313u, NK_RELAY_PORT_OFFSET};
+    NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
+    CHECK(c != NULL, "no network: client created");
+    NkAdhocTransport *t = nk_relay_client_transport(c);
+    CHECK(t->ops->login(t, mac, "NoNet", "bad") == NK_NET_BAD_ARG,
+          "no network: a bad product code is still refused");
+    for (int round = 0; round < 2; round++) {
+        CHECK(t->ops->login(t, mac, "NoNet", "ULUS10003") == NK_NET_OK, "no network: the login is taken");
+        for (const uint64_t end = test_now_ms() + 3000u;
+             test_now_ms() < end && !nk_relay_client_lobby_dead(c);) {
+            test_sleep_ms(2u);
+            t->ops->pump(t);
+        }
+        CHECK(nk_relay_client_lobby_dead(c) && !nk_relay_client_lobby_connected(c),
+              "no network: the lobby is dead");
+        t->ops->pump(t);
+        CHECK(strcmp(nk_relay_client_last_error(c), reason) == 0,
+              "no network: the reason is kept (got '%s')", nk_relay_client_last_error(c));
+        CHECK(t->ops->scan(t) == NK_NET_DEAD && t->ops->connect(t, grp) == NK_NET_DEAD,
+              "no network: a scan and a join are refused");
+        CHECK(t->ops->pdp_open(t, 0x3300u) == NK_NET_DEAD && t->ops->ptp_listen(t, 0x3301u, 1) == NK_NET_DEAD &&
+                  t->ops->ptp_open(t, 0x3302u, mac, 0x3303u) == NK_NET_CONNECTION_REFUSED,
+              "no network: no socket opens");
+        CHECK(t->ops->logout(t) == NK_NET_OK, "no network: logout ends the session");
+    }
+    nk_relay_client_shutdown(c, "turned off");
+    CHECK(t->ops->login(t, mac, "NoNet", "ULUS10003") == NK_NET_DEAD,
+          "no network: a client that was shut down still refuses");
+    nk_relay_client_destroy(c);
 }
 
 /* Audit 2026-11-17 (F-23278c14): a descriptor can reach FD_SETSIZE only when the open-file
@@ -1159,94 +1325,6 @@ static void test_posix_high_fd_above_fd_setsize(void) {
 #endif
 }
 
-typedef struct AsyncDnsHookCtx {
-    int calls;
-    unsigned delay_ms;
-    bool succeed;
-    char last_host[NK_ADHOC_SERVER_MAX_LEN + 1u];
-} AsyncDnsHookCtx;
-
-static bool async_dns_test_hook(const char *host, uint8_t out_ipv4[4], void *ctx) {
-    AsyncDnsHookCtx *h = (AsyncDnsHookCtx *)ctx;
-    h->calls++;
-    snprintf(h->last_host, sizeof(h->last_host), "%s", host ? host : "");
-    if (h->delay_ms) test_sleep_ms(h->delay_ms);
-    if (!h->succeed) return false;
-    out_ipv4[0] = 127u;
-    out_ipv4[1] = 0u;
-    out_ipv4[2] = 0u;
-    out_ipv4[3] = 1u;
-    return true;
-}
-
-static void test_async_dns_resolve_nonblocking_and_failure(void) {
-    TestServer srv;
-    srv_init(&srv);
-
-    AsyncDnsHookCtx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.delay_ms = 120u;
-    ctx.succeed = true;
-    nk_relay_client_set_resolve_hook_for_test(async_dns_test_hook, &ctx);
-
-    NkAdhocRelayConfig cfg = {"slow.example.invalid", srv.lobby_port, srv.data_port,
-                              NK_RELAY_PORT_OFFSET};
-    NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
-    CHECK(c != NULL, "async-dns: client created");
-    NkAdhocTransport *t = nk_relay_client_transport(c);
-    static const uint8_t mac[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x51};
-    static const uint8_t grp[8] = {'D', '9', 'T', 'E', 'S', 'T', '0', '1'};
-
-    const uint64_t t0 = test_now_ms();
-    const int lrc = t->ops->login(t, mac, "DnsSlow", "ULUS10009");
-    const uint64_t elapsed = test_now_ms() - t0;
-    CHECK(lrc == NK_NET_OK, "async-dns: login returns immediately");
-    CHECK(elapsed < 50u, "async-dns: login did not block on 120ms DNS (%llu ms)",
-          (unsigned long long)elapsed);
-    CHECK(!nk_relay_client_lobby_dead(c), "async-dns: lobby stays alive while resolving");
-    CHECK(t->ops->connect(t, grp) == NK_NET_OK,
-          "async-dns: connect queued cleanly before resolve finishes");
-    const int pdp = t->ops->pdp_open(t, 0x3000u);
-    CHECK(pdp >= 0, "async-dns: pdp_open queued cleanly before resolve finishes");
-
-    int joined = 0;
-    for (int i = 0; i < 80 && !joined; i++) {
-        test_sleep_ms(5u);
-        srv_pump(&srv);
-        t->ops->pump(t);
-        NkLobbyEvent evs[4];
-        size_t n = t->ops->take_events(t, evs, 4u);
-        for (size_t k = 0; k < n; k++) {
-            if (evs[k].kind == NK_LOBBY_CONNECT_BSSID) joined = 1;
-        }
-    }
-    CHECK(joined == 1, "async-dns: resolved and processed queued CONNECT_BSSID");
-    CHECK(ctx.calls == 1, "async-dns: single resolution per login (calls=%d)", ctx.calls);
-    CHECK(strcmp(ctx.last_host, "slow.example.invalid") == 0, "async-dns: resolved configured host");
-    t->ops->logout(t);
-    nk_relay_client_destroy(c);
-
-    /* Failure surfaces lobby dead + named error asynchronously. */
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.delay_ms = 20u;
-    ctx.succeed = false;
-    c = nk_relay_client_create(&cfg);
-    CHECK(c != NULL, "async-dns-fail: client created");
-    t = nk_relay_client_transport(c);
-    CHECK(t->ops->login(t, mac, "DnsFail", "ULUS10009") == NK_NET_OK,
-          "async-dns-fail: login queued cleanly");
-    for (int i = 0; i < 60 && !nk_relay_client_lobby_dead(c); i++) {
-        test_sleep_ms(5u);
-        t->ops->pump(t);
-    }
-    CHECK(nk_relay_client_lobby_dead(c), "async-dns-fail: dead flag set after failed resolve");
-    CHECK(strstr(nk_relay_client_last_error(c), "resolve") != NULL,
-          "async-dns-fail: last_error mentions resolve (%s)", nk_relay_client_last_error(c));
-    nk_relay_client_destroy(c);
-    nk_relay_client_set_resolve_hook_for_test(NULL, NULL);
-    srv_destroy(&srv);
-}
-
 /* Flags shared between the test thread and the resolver thread. */
 #ifdef _WIN32
 typedef volatile LONG TFlag;
@@ -1268,23 +1346,32 @@ static void t_flag_set(TFlag *f, int v) {
 }
 #endif
 
+/* Ends a wait that would otherwise never finish because the code is broken. No check measures it,
+ * so a slow or busy PC does not come near it. */
+#define TEST_WATCHDOG_MS 30000u
+
 typedef struct LatchHookCtx {
     TFlag started;
     TFlag release;
     TFlag returned;
     TFlag winsock_ok;
+    /* Read by the test only once the client has seen the lookup end. */
+    int calls;
+    bool succeed;
+    char last_host[NK_ADHOC_SERVER_MAX_LEN + 1u];
 } LatchHookCtx;
 
 /* Static so a detached resolver may still use it after the client is gone. */
 static LatchHookCtx g_latch;
 
-/* Stands in for a slow getaddrinfo: blocks until the test releases it (at most 3 s), then uses
- * Winsock the way getaddrinfo would. */
+/* Stands in for a slow getaddrinfo: blocks until the test releases it, then uses Winsock the way
+ * getaddrinfo would. */
 static bool latch_resolve_hook(const char *host, uint8_t out_ipv4[4], void *ctx) {
     LatchHookCtx *h = (LatchHookCtx *)ctx;
-    (void)host;
+    h->calls++;
+    snprintf(h->last_host, sizeof(h->last_host), "%s", host ? host : "");
     t_flag_set(&h->started, 1);
-    const uint64_t end = test_now_ms() + 3000u;
+    const uint64_t end = test_now_ms() + TEST_WATCHDOG_MS;
     while (!t_flag_get(&h->release) && test_now_ms() < end) test_sleep_ms(1u);
 #ifdef _WIN32
     SOCKET probe = socket(AF_INET, SOCK_STREAM, 0);
@@ -1293,12 +1380,88 @@ static bool latch_resolve_hook(const char *host, uint8_t out_ipv4[4], void *ctx)
 #else
     t_flag_set(&h->winsock_ok, 1);
 #endif
-    out_ipv4[0] = 127u;
-    out_ipv4[1] = 0u;
-    out_ipv4[2] = 0u;
-    out_ipv4[3] = 1u;
+    if (h->succeed) {
+        out_ipv4[0] = 127u;
+        out_ipv4[1] = 0u;
+        out_ipv4[2] = 0u;
+        out_ipv4[3] = 1u;
+    }
     t_flag_set(&h->returned, 1);
-    return true;
+    return h->succeed;
+}
+
+/* Login, and what is queued behind it, returns while the lookup is still held (#5738): the hook
+ * ends only once the test releases it, so the order is checked and not a time. */
+static void test_async_dns_resolve_nonblocking_and_failure(void) {
+    TestServer srv;
+    srv_init(&srv);
+
+    memset((void *)&g_latch, 0, sizeof(g_latch));
+    g_latch.succeed = true;
+    nk_relay_client_set_resolve_hook_for_test(latch_resolve_hook, &g_latch);
+
+    NkAdhocRelayConfig cfg = {"slow.example.invalid", srv.lobby_port, srv.data_port,
+                              NK_RELAY_PORT_OFFSET};
+    NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
+    CHECK(c != NULL, "async-dns: client created");
+    NkAdhocTransport *t = nk_relay_client_transport(c);
+    static const uint8_t mac[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x51};
+    static const uint8_t grp[8] = {'D', '9', 'T', 'E', 'S', 'T', '0', '1'};
+
+    CHECK(t->ops->login(t, mac, "DnsSlow", "ULUS10009") == NK_NET_OK,
+          "async-dns: login queued cleanly");
+    CHECK(!t_flag_get(&g_latch.returned), "async-dns: login returned before the lookup finished");
+    CHECK(t->ops->connect(t, grp) == NK_NET_OK,
+          "async-dns: connect queued cleanly before resolve finishes");
+    const int pdp = t->ops->pdp_open(t, 0x3000u);
+    CHECK(pdp >= 0, "async-dns: pdp_open queued cleanly before resolve finishes");
+    t->ops->pump(t);
+    CHECK(!nk_relay_client_lobby_dead(c), "async-dns: lobby stays alive while resolving");
+    CHECK(!t_flag_get(&g_latch.returned),
+          "async-dns: connect, pdp_open and pump did not wait for the lookup");
+    t_flag_set(&g_latch.release, 1);
+
+    int joined = 0;
+    for (uint64_t end = test_now_ms() + TEST_WATCHDOG_MS; !joined && test_now_ms() < end;) {
+        test_sleep_ms(5u);
+        srv_pump(&srv);
+        t->ops->pump(t);
+        NkLobbyEvent evs[4];
+        size_t n = t->ops->take_events(t, evs, 4u);
+        for (size_t k = 0; k < n; k++) {
+            if (evs[k].kind == NK_LOBBY_CONNECT_BSSID) joined = 1;
+        }
+    }
+    CHECK(joined == 1, "async-dns: resolved and processed queued CONNECT_BSSID");
+    CHECK(g_latch.calls == 1, "async-dns: single resolution per login (calls=%d)", g_latch.calls);
+    CHECK(strcmp(g_latch.last_host, "slow.example.invalid") == 0,
+          "async-dns: resolved configured host");
+    t->ops->logout(t);
+    nk_relay_client_destroy(c);
+
+    /* Failure surfaces lobby dead + named error asynchronously. */
+    memset((void *)&g_latch, 0, sizeof(g_latch));
+    c = nk_relay_client_create(&cfg);
+    CHECK(c != NULL, "async-dns-fail: client created");
+    t = nk_relay_client_transport(c);
+    CHECK(t->ops->login(t, mac, "DnsFail", "ULUS10009") == NK_NET_OK,
+          "async-dns-fail: login queued cleanly");
+    t->ops->pump(t);
+    CHECK(!nk_relay_client_lobby_dead(c), "async-dns-fail: lobby stays alive while resolving");
+    CHECK(!t_flag_get(&g_latch.returned),
+          "async-dns-fail: login returned before the lookup finished");
+    t_flag_set(&g_latch.release, 1);
+    for (uint64_t end = test_now_ms() + TEST_WATCHDOG_MS;
+         !nk_relay_client_lobby_dead(c) && test_now_ms() < end;) {
+        test_sleep_ms(5u);
+        t->ops->pump(t);
+    }
+    CHECK(nk_relay_client_lobby_dead(c), "async-dns-fail: dead flag set after failed resolve");
+    CHECK(strstr(nk_relay_client_last_error(c), "resolve") != NULL,
+          "async-dns-fail: last_error mentions resolve (%s)", nk_relay_client_last_error(c));
+    nk_relay_client_destroy(c);
+    nk_relay_client_set_resolve_hook_for_test(NULL, NULL);
+    srv_destroy(&srv);
 }
 
 /* Audit 2026-11-17 (F-b9935c48, F-5a546d12): destroying a client while its server name is still
@@ -1307,6 +1470,7 @@ static bool latch_resolve_hook(const char *host, uint8_t out_ipv4[4], void *ctx)
  * client's WSACleanup dropped the last other one. */
 static void test_destroy_detaches_pending_resolve(void) {
     memset((void *)&g_latch, 0, sizeof(g_latch));
+    g_latch.succeed = true;
 #ifdef _WIN32
     /* Drop main's reference: from here only the client and its resolver hold Winsock. */
     WSACleanup();
@@ -1321,7 +1485,7 @@ static void test_destroy_detaches_pending_resolve(void) {
         static const uint8_t mac[6] = {0x02, 0x41, 0x42, 0x43, 0x44, 0x45};
         CHECK(t->ops->login(t, mac, "Detach", "ULUS10009") == NK_NET_OK,
               "detach: login started a lookup");
-        for (uint64_t end = test_now_ms() + 2000u;
+        for (uint64_t end = test_now_ms() + TEST_WATCHDOG_MS;
              test_now_ms() < end && !t_flag_get(&g_latch.started);)
             test_sleep_ms(1u);
         CHECK(t_flag_get(&g_latch.started), "detach: the resolver is inside its lookup");
@@ -1333,7 +1497,7 @@ static void test_destroy_detaches_pending_resolve(void) {
               nk_relay_client_resolve_jobs_live_for_test(), live_before);
     }
     t_flag_set(&g_latch.release, 1);
-    for (uint64_t end = test_now_ms() + 5000u;
+    for (uint64_t end = test_now_ms() + TEST_WATCHDOG_MS;
          test_now_ms() < end && nk_relay_client_resolve_jobs_live_for_test() != live_before;)
         test_sleep_ms(1u);
     CHECK(nk_relay_client_resolve_jobs_live_for_test() == live_before,
@@ -1357,6 +1521,7 @@ int main(void) {
     }
 #endif
     test_two_clients_loopback();
+    test_name_mark();
     test_bad_server_frames_fail_closed();
     test_shutdown_ends_every_connection();
     test_ptp_accept_waits_for_free_slot();
@@ -1364,6 +1529,8 @@ int main(void) {
     test_pdp_burst_waits_for_queue_room();
     test_ptp_port_reuse();
     test_lobby_tries_each_resolved_address();
+    test_lobby_passes_over_a_silent_address();
+    test_numeric_address_that_cannot_connect();
     test_posix_high_fd_above_fd_setsize();
     test_async_dns_resolve_nonblocking_and_failure();
     test_destroy_detaches_pending_resolve();

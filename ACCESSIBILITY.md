@@ -4,9 +4,8 @@ Nakagawa Recomp turns a PSP game into a native Windows program you play with the
 people with disabilities, and people who use assistive technology, to be able to set the player up, use it and
 contribute to it. This page says what is true today, including what is missing, and how to tell us about a barrier.
 
-It describes the `main` branch. The current release, v0.0.4, is older, so a change made since may not be in it.
-The next release, v0.1.0, is not out yet; its [draft notes](docs/RELEASE_NOTES_v0.1.0.md) say what it is planned to
-include.
+It describes the `main` branch. A release is older than `main`, so a change made since may not be in it. The release's
+own notes say what it includes ([v0.1.0](docs/RELEASE_NOTES_v0.1.0.md)).
 The code and tests are the authority: where this page and the code disagree, the code is current, and a report that
 says so is welcome.
 
@@ -75,6 +74,8 @@ values as a guide for the launcher only.
   the bottom face button to select, the right face button to go back, shoulder buttons to switch tabs, and the right
   stick to scroll a page without moving the focus.
   With Developer mode on, hold Select and press the right shoulder button to open or close the developer log.
+  On the Controls page in Settings, where you can try the buttons, the shoulder buttons, Start and Select with the
+  right shoulder button stay on the page, and the right face button goes back only when you hold it for a second.
 - **Touch and focus.** After a tap, the launcher hides the focus ring and shows buttons you can tap in the prompt
   bar. The next key or controller press, or a click, shows the ring again. Letters typed into the find box or the
   nickname editor keep the touch prompts, as does the system Back action, such as Android's Back button.
@@ -92,8 +93,20 @@ values as a guide for the launcher only.
   system's file picker, which the player does not draw.
 - Game text-entry prompts (the PSP on-screen keyboard) open a keyboard the player draws in the game window: the
   D-pad or arrow keys move, Cross or Enter types the highlighted key, Start or Tab is OK and Circle or Esc is CANCEL,
-  and a hardware keyboard types directly. Like the launcher, it exposes nothing to a screen reader. Only where the
+  and a hardware keyboard types directly. Unlike the launcher, it exposes nothing to a screen reader. Only where the
   window cannot draw it does Windows show its own input box instead.
+
+### With a screen reader (Windows, untested)
+
+- **The launcher answers UI Automation**, the interface Windows' screen readers read a program through
+  ([#2748](https://github.com/Jstar269/nakagawa-recomp/issues/2748)). Each button, switch and tab has a name, a role
+  and a state, and the text around them is there to read. A setting's button is named with its setting and value
+  ("Game volume, 80%, Decrease"). One you can reach but not use now is reported as unavailable, and a row of
+  *Settings > Enhanced* says why.
+- **The launcher tells the screen reader when the focus moves**, with a keyboard or a controller, and when the focused
+  control's value changes.
+- **No screen reader has been tried with it yet**, so we do not say it works with Narrator, NVDA or JAWS. If you use
+  one, [tell us](#report-an-accessibility-barrier) what it reads and what it leaves out.
 
 ### Seeing the launcher
 
@@ -163,7 +176,7 @@ We know about each of these. They are open work, not a promise of dates. Each is
 
 | Limitation | What it means for you | Workaround |
 | --- | --- | --- |
-| **No screen-reader support.** The launcher draws its own interface with SDL3 and does not expose an accessibility tree to NVDA, JAWS or Narrator. | A screen reader cannot read the library, wizard, settings or error screens. | None inside the player. The documentation is plain Markdown. From a source checkout, `python tools/nk_cli.py --help` lists text commands for parts of setup, such as importing fonts and building a game's package ([`docs/SETUP.md`](docs/SETUP.md)). No complete route from setup to play has been tested with a screen reader, and `nk_cli.py launch` prints how a game would be started without starting it. |
+| **Screen-reader support is new and untested.** On Windows the launcher gives its controls and text to UI Automation, but no screen reader has been tried with it. A page that opens, a message that appears and a build's progress are not announced by themselves. The in-game menu, a game's own screens, and the launcher on Linux and Android expose nothing. | A screen reader may miss or misread parts of the launcher, and reads nothing in a game. | On a new page, read the text around the focused control with your screen reader's own review commands. The documentation is plain Markdown. From a source checkout, `python tools/nk_cli.py --help` lists text commands for parts of setup, such as importing fonts and building a game's package ([`docs/SETUP.md`](docs/SETUP.md)). No complete route from setup to play has been tested with a screen reader, and `nk_cli.py launch` prints how a game would be started without starting it. |
 | **Interface size needs room.** Interface size scales text and controls together, and the launcher keeps its 1280 x 720 layout, so it cannot grow beyond what the window holds. | In a 1280 x 720 window every interface size looks the same. | Use *Text size*, which works in any window, or maximise the window. |
 | **Text size stops at 150% and leaves the game alone.** *Text size* covers the launcher's screens; the in-game overlay and the game's own text stay as they are. Some dense rows, such as the Controls page's names and bindings, are cut short with an ellipsis at the larger sizes. | Very low vision may need more than 150%. | Combine it with a larger Interface size in a larger window, or with Windows' Magnifier. |
 | **Windows' contrast themes change only the focus ring.** A contrast theme turns on the high-contrast focus ring, but the launcher keeps its own colours. | The rest of the launcher does not take a contrast theme's colours. | None. |
@@ -180,11 +193,11 @@ We know about each of these. They are open work, not a promise of dates. Each is
 | Environment | Status |
 | --- | --- |
 | Windows 11 x64 with a Vulkan-capable GPU, SDL3 | Supported: this is where the player is built and used today. |
-| Linux x64 (Ubuntu 24.04) | A development player and runtime you build from source ([`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md)). Hosted CI builds them and checks them without a display: the player's UI flows, staging a source-owned demo disc, and the two showcase demos with dummy video and audio. The same headless run includes the player UI tests that step the Accessibility settings (Interface size, Text size, high-contrast focus, Reduce motion) with the keyboard and check that the choices are saved and that Back returns focus to the Accessibility row in Settings. Interactive use on a Linux desktop and use with assistive technology on Linux have not been verified, and the Steam Deck is untested ([`docs/PLATFORMS.md`](docs/PLATFORMS.md)). No published release has carried a Linux player yet. A release may carry an Experimental Linux x64 archive: a window, sound and controllers on a real desktop are unreported ([install and what to check](docs/SETUP.md#linux-x64-archive-experimental)). `make linux-portable` writes a separate Experimental archive of a player you build yourself ([how](docs/SETUP.md#linux-portable-archive-experimental)); it is not a release asset. |
-| Android | Experimental. The launcher builds for arm64 devices, and for the x86_64 emulator as a development route. The showcase demos are packaged for arm64 only and have run in the emulator under ARM translation ([`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md)). There is no Android player release yet; the [v0.1.0 draft notes](docs/RELEASE_NOTES_v0.1.0.md) describe an Experimental launcher-only APK. Playing a game exported unchanged from a PC has not yet been verified on a physical Android device. |
+| Linux x64 (Ubuntu 24.04) | Experimental. v0.1.0 is the first release with a Linux player, as an archive ([v0.1.0 notes](docs/RELEASE_NOTES_v0.1.0.md#linux-x64-archive-experimental)). It also builds from source ([`docs/LINUX_DEVELOPMENT.md`](docs/LINUX_DEVELOPMENT.md)). Hosted CI builds them and checks them without a display: the player's UI flows, staging a source-owned demo disc, and the two showcase demos with dummy video and audio. The same headless run includes the player UI tests that step the Accessibility settings (Interface size, Text size, high-contrast focus, Reduce motion) with the keyboard and check that the choices are saved and that Back returns focus to the Accessibility row in Settings. Interactive use on a Linux desktop and use with assistive technology on Linux have not been verified, and the Steam Deck is untested ([`docs/PLATFORMS.md`](docs/PLATFORMS.md)). A window, sound and controllers on a real desktop are unreported ([install and what to check](docs/SETUP.md#linux-x64-archive-experimental)). `make linux-portable` writes a separate Experimental archive of a player you build yourself ([how](docs/SETUP.md#linux-portable-archive-experimental)); it is not a release asset. |
+| Android | Experimental. The launcher builds for arm64 devices, and for the x86_64 emulator as a development route. The showcase demos are packaged for arm64 only and have run in the emulator under ARM translation ([`docs/ANDROID_DEVELOPMENT.md`](docs/ANDROID_DEVELOPMENT.md)). v0.1.0 is the first release with an Android app, an Experimental APK with the launcher only ([v0.1.0 notes](docs/RELEASE_NOTES_v0.1.0.md#android-arm64-experimental)). Four games exported from a PC have started on one Android device and reached their first screens; play beyond that is unverified. |
 | macOS and consoles | No player to download. Some are planned or in progress ([`docs/PLATFORMS.md`](docs/PLATFORMS.md)); none has been checked for accessibility. |
 | Input | Keyboard and mouse; SDL3 gamepads; touch screens, such as an Android phone's, where the prompt bar becomes buttons to tap (see Input, above). Touch, eye tracking, switch and voice devices have not been tested for accessibility. |
-| Assistive technology | None tested. A tool that works at the operating-system level (a magnifier, a key remapper, an on-screen keyboard) may help, but we have not verified any. |
+| Assistive technology | None tested. On Windows the launcher answers UI Automation, which screen readers use (see With a screen reader, above). A tool that works at the operating-system level (a magnifier, a key remapper, an on-screen keyboard) may help, but we have not verified any. |
 
 ## Contributing accessibly
 
@@ -194,7 +207,9 @@ If you change the launcher, please:
    [`docs/PLAYER_UI_DESIGN.md`](docs/PLAYER_UI_DESIGN.md); do not pick raw colours or sizes.
 2. Keep every action reachable with the D-pad and two buttons, keep focus visible, and register new controls with the
    focus system.
-3. Never use colour as the only signal: add a word or a shape.
+3. Never use colour as the only signal: add a word or a shape. A screen reader reads a control with the text drawn in
+   it; where that is not enough (its name stands beside it, or it is a mark such as `-`), give the words with
+   `nk_ui_access_set` and `nk_ui_access_add` (`src/ui/nk_ui.h`).
 4. Keep targets at least 44 pixels high, or 34 for a small control (`NK_UI_BUTTON_SMALL`), and text at least 4.5:1,
    except text the design marks disabled.
 5. Make motion optional: honour Reduce motion and never require an animation to be understood.

@@ -60,6 +60,7 @@
 #define TITLE_ID_RENDER_TEXT TITLE_ID(0x000074u)
 #define TITLE_ID_LOCAL_PLAY TITLE_ID(0x000075u) /* Local play: this game hosts the room */
 #define TITLE_ID_WONT_BOOT_BUILD TITLE_ID(0x000076u)
+#define TITLE_ID_PLAYERS TITLE_ID(0x000077u) /* how many people play this game online */
 #define TITLE_ID_FONT_NOTE TITLE_ID(0x000078u)
 #define TITLE_ID_FONT_EYEBROW TITLE_ID(0x000079u)
 #define TITLE_ID_FONT_TEXT TITLE_ID(0x00007Au)
@@ -113,6 +114,7 @@
 #define TITLE_ID_ENH_TEXT TITLE_ID(0x000065u)
 #define TITLE_ID_ENH_PROBLEM TITLE_ID(0x000066u)
 #define TITLE_ID_ENH_SESSION TITLE_ID(0x000067u)
+#define TITLE_ID_PACKAGE_NOTICE TITLE_ID(0x000064u)
 #define TITLE_ID_ACE_ROW TITLE_ID(0x000068u)
 #define TITLE_ID_ACE_TEXT TITLE_ID(0x000069u)
 #define TITLE_ID_ACE_LAST TITLE_ID(0x00006Au)
@@ -831,8 +833,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                       ? NK_UI_STR(TITLE_SHOWCASE_BADGE) : NK_UI_STR(TITLE_YOUR_DISC)));
                 nk_ui_end_container(ui);
             }
-            /* Disc verification: what the badge's Verified retail, Modified
-               disc or Unknown dump means for this image. */
+            /* Disc verification: what the badge's Verified retail, Unlisted
+               copy or Unknown dump means for this image. */
             if (title->disc_check_note != NULL && title->disc_check_note[0] != '\0') {
                 nk_ui_text_role(ui, PLAYER_UI_ID_DISC_VERIFY_TITLE_NOTE, title->disc_check_note,
                                 NK_UI_TYPE_BODY_S, theme->muted);
@@ -943,6 +945,14 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_text_role(ui, TITLE_ID_LOCAL_PLAY, model->local_play_line, NK_UI_TYPE_BODY_S,
                                 theme->accent_dark);
             }
+            /* How many people play this game online now (#5842). */
+            if (model->online_players > 0u) {
+                char line[NK_MAX_TITLE_LEN + 64u];
+                (void)snprintf(line, sizeof(line), NK_UI_STR(TITLE_PLAYERS_FORMAT),
+                               model->online_players,
+                               safe_text(model->title->title, NK_UI_STR(TITLE_UNTITLED_GAME)));
+                nk_ui_text_role(ui, TITLE_ID_PLAYERS, line, NK_UI_TYPE_BODY_S, theme->paper);
+            }
             /* Rated as not starting (#5355): building stays possible, so the page says right
                above the build button that the game may not start up yet. */
             if (model->recorded_no_start &&
@@ -1012,10 +1022,11 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                 : PLAYER_UI_QUEUE_REMOVE));
                         }
                     }
-                    /* An exported file (#4212): the way in wherever the page has an inbox folder.
-                       While one is being added the line under the row says so instead. */
-                    if (!player_ui_host_is_pc(model->host) && model->inbox_folder &&
-                        model->inbox_folder[0] && model->android_file_working == NULL) {
+                    /* An exported file (#4212): the way in, for the first build and for a newer
+                       one (#5524). While one is being added the line under the row says so
+                       instead. */
+                    if (!player_ui_host_is_pc(model->host) && model->android_file_offered &&
+                        model->android_file_working == NULL) {
                         const char *choose = NK_UI_STR(TITLE_CHOOSE_ANDROID_FILE);
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, choose, NK_UI_BUTTON_LARGE));
                         if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID_FILE, choose,
@@ -1055,10 +1066,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_text_role(ui, TITLE_ID_COMPAT_UNKNOWN, NK_UI_STR(TITLE_COMPATIBILITY_NO_RESULTS),
                                 NK_UI_TYPE_BODY_S, theme->muted);
             }
-            if (!player_ui_host_is_pc(model->host) && model->inbox_folder && model->inbox_folder[0]) {
+            if (!player_ui_host_is_pc(model->host)) {
                 /* The page asks for the exported file, not for this folder, so only Developer
                    mode shows its path (#5509). */
-                if (model->inbox_folder_shown) {
+                if (model->inbox_folder && model->inbox_folder[0] && model->inbox_folder_shown) {
                     NkUiTextStyle path = nk_ui_type(NK_UI_TYPE_DATA, theme->muted);
                     path.wrap = true;
                     float room = width - 2.0f * gutter - NK_UI_DETAIL_GAP - aside;
@@ -1390,6 +1401,12 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                         NK_UI_STR(TITLE_ENHANCEMENT_SESSION_NOTE),
                                         NK_UI_TYPE_CAPTION, theme->muted);
                     }
+                }
+                /* A file the player added for this game that does nothing (#4965): the game
+                   still starts, so it is a warning, not an error. */
+                if (title->package_notice != NULL && title->package_notice[0] != '\0') {
+                    nk_ui_text_role(ui, TITLE_ID_PACKAGE_NOTICE, title->package_notice,
+                                    NK_UI_TYPE_BODY_S, theme->warning);
                 }
                 nk_ui_end_container(ui);
             }

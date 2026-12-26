@@ -93,7 +93,7 @@ The jobs:
 | `c_coverage` ("C coverage (informational)") | not present | 1 job, added later, on the nightly schedule and a manual run only (not required, a hosted runner; [Coverage](#coverage)) |
 | `coverage_upload` ("Upload coverage to Codecov (informational)") | not present | 1 job, added later, about a minute after `python_tools` (and `c_coverage`) end: the only job with `id-token: write`, it runs no candidate byte (not required, a hosted runner; [Coverage](#coverage)) |
 | `native_tools` | 3 parts, 7.9-9.2 min | 5 parts since #3166 ([Native gates in parallel parts](#native-gates-in-parallel-parts)): `core`, `translation`, `gpu`, `player`, `routes`, medians 7.0-15.1 min over 12 successful full runs (measured 2026-11-27 to 2026-11-28: core 15.1, translation 9.1, gpu 12.9, player 12.3, routes 7.0), against 6.4-12.9 expected from the step medians |
-| `python_tools` | 6 shards, 4.2-18.2 min | 6 shards since #3166, `test_production_smoke` planned class by class: its `TestSanitizedBringup` class alone, 824.16 s (about 13.7 min), and five planned to 701.34 s (about 11.7 min) each (expected; no hosted run has measured this layout yet). Before #3166, 4 shards of whole modules: `test_production_smoke` alone, planned at about 16 min, and three planned at about 14 min; medians 16.4-19.7 min a shard over 50 successful full runs (measured 2026-11-26 to 2026-11-28: the `test_production_smoke` shard 18.5, the others 16.4, 19.7 and 18.4) |
+| `python_tools` | 6 shards, 4.2-18.2 min | 6 shards since #3166, `test_production_smoke` planned class by class. With the weights of 2026-12-21 each plans to 622 s (about 10.4 min; expected, no hosted run has measured this plan yet). With the weights before those, shard 0 took 0.7-0.9 min and the slowest shard 11.5-19.8 min in three full runs. Before #3166, 4 shards of whole modules: `test_production_smoke` alone, planned at about 16 min, and three planned at about 14 min; medians 16.4-19.7 min a shard over 50 successful full runs (measured 2026-11-26 to 2026-11-28: the `test_production_smoke` shard 18.5, the others 16.4, 19.7 and 18.4) |
 | `windows_runtime` | 6 parts, 4.2-9.7 min (4.5-12.0 in run 42258417250) | 6 groups of parts since #3166, medians 8.9-13.3 min over 21 completed full runs (measured 2026-11-27 to 2026-11-28: smoke-ladder-fuzz 10.9, player 10.0, homebrew 10.2, routes 13.3, cosim 8.9, selftests 11.3), against 9.3-13.6 expected (smoke-ladder-fuzz 13.1, player 10.1, homebrew 10.5, cosim 9.3, selftests 12.4, each the sum of its steps' medians, about half a minute under a whole job; routes at its measured 13.6). Before #3166, 4 groups, 8.1-13.9 min in run 43055225113 (smoke 8.1, routes 13.9, selftests 9.3, ladder-fuzz 9.7), medians 7.3-25.0 min over the 20 full runs of 2026-11-25 to 2026-11-26 (smoke 25.0, selftests 20.1, routes 13.6, ladder-fuzz 7.3) |
 | `windows_installer` | — | 1 `windows-2025` job on installer and Windows-runtime routes; reuses the Windows player package artifact |
 | `android_build` ("Android launcher build") | not present | 1 job, added later |
@@ -134,8 +134,7 @@ The jobs:
   for the two homebrew programs, 3 seconds locally in WSL).
 - **Python.** Six shards over the full suite, and five over the Makefile-coupled subset
   (see [Python test sharding](#python-test-sharding)). `test_production_smoke` is planned class
-  by class; its `TestSanitizedBringup` class alone takes about 14 minutes (824.16 s) and has a
-  shard to itself, so a seventh shard would not shorten the job. Before #3166 the units were
+  by class. Before #3166 the units were
   whole modules on four shards, and over 50 successful full runs (2026-11-26 to 2026-11-28) the
   `test_production_smoke` shard's median was 18.5 minutes and another shard's 19.7: the planned
   weights no longer balanced the shards.
@@ -229,8 +228,8 @@ it through `public_export` while it was a step there; the separate `profile_zero
 before that reached it only through the gates that needed it. Each merged job's `timeout-minutes`
 covers its parts: hygiene 35 (15 + 10 + 10), public export 30 (15 + 15) while it held the
 fixture steps, 15 each for it and `guest_fixtures` now, each Windows group 25 per part plus the own
-limit of each step in it (smoke-ladder-fuzz 75, player 25, homebrew 75 with the homebrew import
-routes' 15 and the release prerequisites route's 35, routes 25, cosim 25, selftests 45 with the Windows-only Python tests' 20), and each Python shard 60, twice the former 30 because it
+limit of each step in it (smoke-ladder-fuzz 75, player 25, homebrew 85 with the homebrew import
+routes' 25 and the release prerequisites route's 35, routes 25, cosim 25, selftests 45 with the Windows-only Python tests' 20), and each Python shard 60, twice the former 30 because it
 does about twice the work.
 
 Since #4694 six limits hold more than that, each about twice the slowest successful run among the 60
@@ -537,8 +536,8 @@ remembered theme before the first paint; the other is the theme picker, which ke
 visitor's own browser), and no web fonts. The page itself loads no script or file from another site except
 the showcase video's YouTube player, embedded in the opening section, which runs YouTube's own scripts and
 video inside its frame. It shows two launcher screenshots,
-`docs/media/launcher-library.png` and `docs/media/launcher-building.png`, with their notice, and link
-previews show the share card `docs/images/brand/og-card-2.png`. The artifact also carries the presentation
+`docs/media/launcher-library-2.png` and `docs/media/launcher-building-2.png`, with their notice, and link
+previews show the share card `docs/images/brand/og-card-3.png`. The artifact also carries the presentation
 clip `docs/media/hst-rally.mp4` for the README's link. The build job copies an explicit list of
 files into the artifact, so nothing else in the tree is published, and fails when the page
 names a local file the list does not copy. Before it uploads the artifact, it runs
@@ -653,9 +652,12 @@ native player profile under Xvfb and lavapipe. It checks the refused filename, p
 120 accepted presents, changing cube pixels, and a scripted pause: the guest's clock stops, the
 pause menu is drawn, and the guest's frames continue after it. The environment requires the test to run.
 [Homebrew corpus](COMPATIBILITY.md#homebrew-corpus) gives the local command.
+It then runs `test_build_validates_and_launches_through_the_player` (`tools/test_player_package_route.py`):
+the UI-test player adds a source-owned disc, builds its package, opens it and presses Play, and the test
+checks the frames the guest presented (#4975). A skip fails the step.
 The same part runs the profile-zero production route (`make profile-zero-e2e` with
-`NK_PROFILE_ZERO_REQUIRED=1`). Both build their own player and guest under a scratch build root,
-so neither reads what a `player` step built.
+`NK_PROFILE_ZERO_REQUIRED=1`). All three build their own player and guest under a scratch build root,
+so none reads what a `player` step built.
 
 Steps that read what an earlier step built share its part. `needs.native_tools.result`
 aggregates the parts, so `CI required` fails when any part fails.
@@ -781,6 +783,19 @@ until the runner is discarded: each pool runner is a container that takes one jo
 never reach the pool's image or the next job, and every job repeats the fetch until the
 image carries the package.
 
+The four jobs with the native package list (`quick_c_compile`, `quick_player_ui`, `native_tools`
+and `c_coverage`) restore the downloaded `.deb` files from the Actions cache, so a slow mirror
+matters less. "Key the native apt packages" holds the list and hashes it into the key. Only a run
+of `main` on `main` saves an entry (`save_compiler_cache`, the decision the
+[Windows compiler cache](#cost-and-caching-rules) uses), in `native_tools`' `core` part: GitHub lets
+every pull request read the entries of `main`, but no pull request read another's. It saves only on a
+GitHub-hosted runner, as the nightly run's always is: the image of the
+[self-hosted pool](#self-hosted-linux-runners) already has the packages, so a run there downloads few
+or none and would save a smaller set. The save first
+removes the archives of packages that are not installed at that version, and its key adds a hash of
+the file names left, so an updated package makes a new entry and an unchanged set saves nothing.
+`NativeCacheKeyTests` in `tools/test_public_ci_wiring.py` pins these rules and the SDL3 and SDL3_ttf keys.
+
 `tools/test_public_ci_wiring.py` (`AptInstallHelperTests`) runs the helper against stubs. It
 fails if a step of any workflow or action runs `apt-get` (or `apt install` or `apt update`) itself, if
 a workflow's copy of the helper or the mirror list is not `ci.yml`'s byte for byte, if a failing source
@@ -879,13 +894,23 @@ the pinned NDK in `ANDROID_NDK_HOME`, because the runner image's own value names
 and the build looks there first. Neither check runs anything on a device.
 
 The full-tree pre-commit run retains the publication audit and the Betterleaks
-current-tree scan; the hook runs Betterleaks in directory mode over the files it
-is given (every tracked file under `--all-files`, the staged files at the commit
-stage). The hook is commit-stage only: at pre-push pre-commit supplies no file
-names, which would turn directory mode into a whole-working-tree scan. Hygiene then runs an explicit Betterleaks reachable-history
-scan in git mode and the synthetic canary gate. The history scan passes `--diff-merges=first-parent`
-to `git log`, which otherwise prints no patch for a merge commit, so a value added while resolving
-a merge and removed later is still found; a canary pins that case. It also runs the core purity gate,
+current-tree scan. The commit-stage hook runs Betterleaks v2 in filesystem mode
+over the files pre-commit supplies, either all tracked files in CI or the staged
+files during a commit. Hygiene then runs a Git history scan scoped by
+`--revision` to the PR range or to history reachable from HEAD. Its
+`--include=merges` flag covers secrets added during conflict resolution and removed
+later. A synthetic canary tests both revision scopes. Both scans explicitly load
+`.betterleaks.toml`, redact findings, disable provider validation and analysis, and
+report a finding even on a line with an inline allow marker (`--no-allow-signatures`).
+In v2, `-v` enables provider validation. Betterleaks does not scan the file it loads,
+and that file's filters decide what both scans report, so `.betterleaks.toml` is a
+CI-protected path (`CI_CHANGE_UNAPPROVED` below). The history scan raises the blob
+limit to GitHub's 100 MiB file limit (`--git-max-blob-mib=100`) and fails when
+Betterleaks logs that it skipped content over a limit, which it otherwise does with
+exit 0. The canary makes the pinned binary print that warning, so an upgrade that rewords
+it fails Hygiene. Every check that needs the binary is in the canary, a CI-protected file:
+no Python test job builds the hook, and Hygiene runs no test module, which a pull request
+could change without a CI-change approval. Hygiene also runs the core purity gate,
 [`tools/purity_gate.py`](../tools/purity_gate.py): a hexadecimal literal in PSP user RAM
 (`0x08800000`-`0x09ffffff`, or in C code its uncached and kernel segment mirrors) in
 `src/rt/` code fails it, outside title-config files, native
@@ -985,8 +1010,11 @@ SDL3 from its pinned 3.4.22 release commit with X11, Vulkan, offscreen, desktop 
 and SDL3_ttf 3.2.2 from upstream commit
 `a1ce3670aec736ecbf0936c43f2f0cc53aa61e5b`, with vendored FreeType and HarfBuzz enabled.
 The SDL3 and SDL3_ttf staged installs are cached under keys naming their pinned source versions
-and commits, the SDL3 pin where applicable, the gcc and cmake versions, and the workflow file
-hash. A cache hit skips the build while the pkg-config and runtime feature checks still run. The
+and commits, the SDL3 pin where applicable, the gcc and cmake versions, and a hash of the whole build
+recipe, so an edit elsewhere in the workflow keeps them. Each key step writes the recipe as a script
+and hashes it, and the build step only runs that script. The SDL3 hash also covers the names of the
+Ubuntu packages the job asks for, not their versions: raise the `v2` in its key to rebuild for a newer
+`-dev` package. The SDL3_ttf hash covers the whole SDL3 key, so it changes with it. A cache hit skips the build while the pkg-config and runtime feature checks still run. The
 SDL3_ttf build asserts that CMake selected vendored FreeType and HarfBuzz; a runtime probe prints
 their versions and fails if either backend is unavailable. The job installs Mesa's Vulkan drivers, Vulkan tools,
 the Khronos validation layer, Xvfb, and the X11/XTest development libraries needed by the pinned
@@ -1126,7 +1154,9 @@ builds the CMake player with `BUILD_PLAYER=ON`, runs CTest, and requires the `na
 --help` usage marker. It downloads the PSPDEV archive identified by
 [`pspdev.lock.json`](../assets/upstream/pspdev.lock.json), checking its
 SHA-256 before use. The job runs `make CC=gcc showcase-linux` to build and boot the two
-source-owned showcase packages with dummy SDL video and audio drivers. A failed smoke uploads its
+source-owned showcase packages with dummy SDL video and audio drivers. The target also builds the
+player with Make, and the smoke starts Breakout three times from it to check that a save loads after a
+restart (#5737; [`SHOWCASE.md`](SHOWCASE.md#smoke-evidence-and-limits)). A failed smoke uploads its
 `runtime.log` files and frame captures as the `showcase-smoke-linux-attempt-<n>` artifact. After a
 passing smoke, the job passes the generated
 TEST00007 ISO to the CMake-built player's bounded `--stage-only` route and requires
@@ -1557,27 +1587,25 @@ weights when the suite's cost moves materially, or when the shards' step times d
 apart. The shard step runs `unittest -v`, and every hosted log line carries a
 timestamp, so each test's time on the hosted runner, under coverage, is the gap between
 its status line and the previous test's status line; the gaps are summed per module (per
-class for a split module). The current weights are the medians of those sums over the seven
-newest pull-request runs whose four shards all passed over the whole suite, as of 2026-11-30
-13:00 UTC (runs 46417458281, 46408568450, 46394831660, 46388791762, 46387649616, 46369792520
-and 46348225576), because one hosted runner can be half again as slow as another:
-`test_production_smoke` took 1052 to 1326 seconds across them (median 1061.5), and its
-`TestSanitizedBringup` class has a median of 824.16 seconds, the other twelve classes 237
-seconds together. A module measured below 0.01 seconds is recorded as 0.01. Those runs used
-four shards of whole modules planned from the previous weights (five landing-batch runs on
-2026-11-10), which summed to 3456 seconds while the unit medians now sum to 4331 seconds (72.2
-minutes); the plan said 971, 829, 829 and 829 seconds, and the four unit-test steps took 1060,
-999, 1147 and 1089 seconds (medians over the same seven runs). With whole modules as units, no
-shard count could plan the job below `test_production_smoke`'s own 1061.5 seconds.
+class for a split module). The current weights are the medians of those sums over three
+green landing-batch runs of the whole suite (runs 50946835550, 50837092295 and 50708886478,
+2026-12-21 01:40 to 2026-12-22 03:08 UTC), because one hosted runner can be half again as slow as
+another: the suite's units took 3093, 3765 and 4265 seconds in them. A module measured below
+0.01 seconds is recorded as 0.01. The unit medians sum to 3734 seconds (62.2 minutes).
 
-The suite now runs on six shards, and the Makefile-coupled subset on five. `--plan` gives the
-full suite `test_production_smoke.TestSanitizedBringup` alone at 824.16 seconds and five shards
-of 702.94 seconds; five shards would plan to 867.77 to 867.78 seconds each, 5.3 % above that
-class. The Makefile-coupled subset plans to 863.55 seconds on five shards, 4.8 % above
-it, and to that class alone and five shards of 698.71 to 698.72 seconds on six. These are expected times:
-no hosted run has measured this layout yet. Each count is the fewest shards whose slowest shard
-plans within 5 % of the heaviest unit, the rule `tools/test_ci_test_shards.py` holds both counts
-to; see [Jobs per run](#jobs-per-run).
+The weights before those, from 2026-11-30, gave `test_production_smoke.TestSanitizedBringup`
+824.16 seconds and so a shard of its own. The class had come down to 39 to 53 seconds, so
+shard 0 ended in about a minute while the slowest shard's tests took 690, 1044 and 1190 seconds
+in the same three runs.
+
+The suite runs on six shards, and the Makefile-coupled subset on five. `--plan` gives six shards of
+622 seconds for the full suite, and `--plan --select makefile --num-shards 5` five of 741 seconds.
+Five shards would plan the full suite to 747 seconds each. `tools/test_ci_test_shards.py` holds both
+plans to two bounds: the slowest shard plans within 5 % of the fastest, and none plans over 15
+minutes. The first fails when one unit outweighs a whole shard, as that class did: refresh the
+weights, and if the weight is right, split the module or drop a shard. The second fails when the
+suite outgrows its shards. Neither can see a weight that is wrong while the plan stays even; only
+the shards' own step times show that, so compare them when a full run's shards end far apart.
 The job limit stays at 60 minutes: on the busy self-hosted pool a step that planned to
 about 7 minutes took 17-20 minutes on 2026-11-01.
 `python tools/ci_test_shards.py --check` rejects weights for modules that no longer
@@ -1599,8 +1627,10 @@ in `windows_runtime` and `native_tools` below. Their constituent legal-blocker, 
 fail-closed NID/dispatch, cosimulation, provenance, import-audit, and security
 gates remain in their normal PR jobs and tests. `python_tools` includes a
 one-line summary of skips by `NIGHTLY_TIER`, `WINDOWS_ONLY`, `PRIVATE_INPUT` and
-`TOOLCHAIN_MISSING`. Every python_tools runner has gcc, so a test that skipped with
-`TOOLCHAIN_MISSING:` (no C compiler found) fails the shard: it is a native gate that did not run.
+`TOOLCHAIN_MISSING`. Every python_tools runner has gcc and Make, so a test that skipped with
+`TOOLCHAIN_MISSING:` (no C compiler or no Make found) fails the shard: it is a native gate that did not run.
+A test that needs a tool the runners do not install, such as the `unicorn` package or a MIPS cross
+compiler, says `NOT_RUN:` instead, and hosted CI does not run it.
 
 The nightly `schedule`, manual `workflow_dispatch` and a merge-queue group all force the full CI
 matrix and set `NK_TEST_TIER=full`, so every nightly case runs. The normal local
@@ -1780,7 +1810,7 @@ it the coverage build. Without that build it took 6 min 15 s in run 43089041907 
 in run 43094169097. `c_coverage` took 24 min 35 s in run 43094169097:
 
 - 2 min 30 s of setup, 2 min 3 s of it rebuilding SDL3 and SDL3_ttf, because a changed
-  workflow file misses their cache;
+  workflow file missed their cache until #5445;
 - 21 min 32 s measuring (native core suite 6 min 36 s, GPU self-tests 7 min 3 s);
 - 16 s for gcov collection and 14 s for the upload.
 
@@ -1926,6 +1956,7 @@ and guest fixture jobs (the second builds the fixtures it downloads), cancels su
 `main` never cancel each other: each push, schedule, manual run and merge group is its own
 concurrency group), and avoids repeating the full matrix on
 ordinary main pushes. Besides dependency and tool caches (pip, the SDL3 installs, the
+[native apt archives](#ubuntu-packages-and-mirror-outages) and the
 [Android job's Gradle dependency store](#android-launcher-build), which is saved under the same
 main-only rule, and the release prerequisites route's pinned archives, keyed by
 `assets/prereq_manifest.json` and each checked against its pinned size and SHA-256 before use),
@@ -2048,6 +2079,29 @@ working directory only: in the same run it read the checkout's 11 workflows and 
 `codeql-source/`. On a pull request it therefore analyses the default branch's workflows, not
 the candidate's. That is not changed here.
 
+### Files the scan reads
+
+GitHub's CodeQL status page compares the files CodeQL read with a count of its own, and that count
+leaves out every file of 1,000,000 bytes or more and every file of 40,000 lines or more (the
+defaults of the `scc` counter in the CodeQL bundle). Such a file is missing from the page, but it is
+analysed. With CodeQL 2.27.7, a bug planted in C and Python files from under 1 KB up to 5 MiB, and in
+copies of `src/player/player_state.c` and `tools/test_psp_oracle.py`, was found every time
+([#5827](https://github.com/Jstar269/Nakagawa-Recomp/issues/5827)). No CodeQL option changes the count,
+and no file needs splitting for the scan.
+
+So the page can't show whether a file was skipped. The step "Require one complete SARIF result for
+this language" compares the candidate's copy with the list of read files in the SARIF result:
+
+- A C, C++, Python or Java source that was not read fails the leg by name.
+- A header or `.inc` fragment is read only through a source that includes it. One that was not read is
+  a warning by name, unless the step lists it as known, with the reason. Add a line there only when
+  nothing the scan should see is lost.
+
+"Read" does not mean that every line was analysed. The C/C++ scan runs on Linux with no build
+settings, so it skips code behind another platform's `#if` or a test build's define. The body of
+`src/core/nk_platform_win32.c` is one example, the GPU self-test fragments are another.
+`tools/test_public_ci_wiring.py` (`CodeqlReadSourcesTests`) runs the step's script on sample results.
+
 ### The Java analysis
 
 The `java-kotlin` leg analyses the Java sources of the Android app (`android/`) and of the
@@ -2068,6 +2122,22 @@ no build tool runs, and the extractor infers the libraries from the package name
 import. The step fails the leg if anything else is still in the working directory, or if no
 source is left to analyse. `tools/test_public_ci_wiring.py` (`CodeqlJavaLegTests`) runs the
 step's script on a sample checkout.
+
+Before that step the leg sets up a JDK (`actions/setup-java`, Temurin) of the Java version that
+`android/app/build.gradle.kts` compiles for; `CodeqlJavaLegTests` keeps the two equal. The self-hosted
+runners have no JDK of their own, and without one CodeQL reads the sources with a small JDK from its
+bundle, which lacks some modules and is another version. The extractor uses the `java` on the `PATH`
+and ignores a lone `JAVA_HOME_17_X64`. A hosted runner already has this JDK; a self-hosted one
+downloads it in each job.
+
+CodeQL's status page can still show "Fetching a dependency jar failed" for
+`org.robolectric:android-all-instrumented`. The app does not use Robolectric. With no build definition,
+the extractor looks up each imported package in an index of Maven Central that ships with CodeQL, and
+that index gives this jar as one source of the `android.*` packages. The jar is 162 MB and is
+downloaded from Maven Central. The fetch failed in five of five runs on the self-hosted pool and in
+none of four hosted ones. The public log does not give the reason. The note needs no action: in a
+local comparison with the pinned CodeQL, a run with the jar and a run where its fetch failed put the
+same four other jars on the class path and found the same alerts (none).
 
 What this costs: the analysis sees no generated code and resolves the Android and library
 types less exactly than a real Gradle build would, so a query that needs a precise type can
@@ -2318,7 +2388,7 @@ and each token's remaining budget.
 
 | Code | Fails when |
 | --- | --- |
-| `CI_CHANGE_UNAPPROVED` | the head changes `.github/workflows/**`, `.github/actions/**`, `.pre-commit-config.yaml`, a CI tool (`tools/ci_paths.py`, `tools/ci_required.py`, `tools/ci_test_shards.py`, `tools/ci_test_weights.json`, `tools/requirements-lock.txt`, `tools/ci_trust_verdict.py`, `tools/provenance_mode.py`), the publication gate's code (`.gitattributes`, `tools/publish_audit.py`, `tools/policy_sync.py`, `tools/modified_file_notice_audit.py`, `tools/provenance_record_gap.py`, `tools/history_audit.py` and every module they load or run; `PROTECTED_EXTRA` in the verifier is the list), a `tools/` module named like a standard-library one (it would be imported in place of it), a gate configuration file wherever it stands (`osv-scanner.toml`, whose ignore list would silence the OSV scan; `GATE_CONFIG_NAMES` in the verifier) or any `tools/` file a default-branch workflow names other than a test module (`test_*.py` under `tools/`; "Which `tools/` files are protected" below), without a current approval: the `ci-change-approved` label and a record of this head's protected content written after it |
+| `CI_CHANGE_UNAPPROVED` | the head changes `.github/workflows/**`, `.github/actions/**`, `.pre-commit-config.yaml`, a CI tool (`tools/ci_paths.py`, `tools/ci_required.py`, `tools/ci_test_shards.py`, `tools/ci_test_weights.json`, `tools/requirements-lock.txt`, `tools/ci_trust_verdict.py`, `tools/provenance_mode.py`), the publication gate's code (`.gitattributes`, `tools/publish_audit.py`, `tools/policy_sync.py`, `tools/modified_file_notice_audit.py`, `tools/provenance_record_gap.py`, `tools/history_audit.py` and every module they load or run; `PROTECTED_EXTRA` in the verifier is the list), a `tools/` module named like a standard-library one (it would be imported in place of it), a gate configuration file wherever it stands (`osv-scanner.toml`, whose ignore list would silence the OSV scan; `.betterleaks.toml`, which the Betterleaks hook and history scan load and do not scan themselves, so a filter there would hide a secret; the Betterleaks ignore files `.betterleaksignore` and `.gitleaksignore`; `GATE_CONFIG_NAMES` in the verifier) or any `tools/` file a default-branch workflow names other than a test module (`test_*.py` under `tools/`; "Which `tools/` files are protected" below), without a current approval: the `ci-change-approved` label and a record of this head's protected content written after it |
 | `CI_DEFINITION_BEHIND` | `main` changed one of those files after the branch point; the integrator merges `main` when it lands the pull request; the author merges it only for a real conflict in content that is not generated, or when asked (`AGENTS.md` section 10). No label waives it |
 | `CI_CONTEXT_COLLISION` | another workflow names `Trusted CI verdict`, or a check run uses that name |
 | `FOREIGN_PRODUCER` | a check run or status under an intended context is not from the intended workflow path and event at this head |
@@ -2766,8 +2836,12 @@ hosted images, exactly as before.
 the Python shards, hygiene with its Markdown and main smoke steps, the export audit, the guest
 fixture builds, and `CI required`. The native and translation gates use the `ubuntu-24.04` hosted
 fallback. The other pool-routed jobs use `ubuntu-26.04` when hosted. The pool's image is Ubuntu
-24.04 for all of them. The other Linux jobs never read them and stay on
-their fixed hosted images: `classify`, which decides, the quick checks (`quick_checks`, `ci_quick`),
+24.04 for all of them. `classify`, which decides, runs before there is an output to read, so it takes
+the pool by a narrower rule of its own, for a landing batch only
+([below](#the-first-job-of-a-landing-batch)), and `ubuntu-26.04` on every other run. The other
+Linux jobs never read the outputs and stay on
+their fixed hosted images: the quick checks (`quick_checks`, `quick_c_compile`, `quick_python`,
+`quick_player_ui`, `ci_quick`), which a landing batch does not run,
 the GCC 16 and arm64 canaries, `c_coverage`, `coverage_upload` and `android_build`. The Windows gates
 stay on GitHub's Windows runners. The outputs name the pool only for a trusted run, whose code is
 already the maintainer's:
@@ -2795,7 +2869,8 @@ Every other run, a fork's pull request above all, gets the job's hosted image
 (`ubuntu-24.04` or `ubuntu-26.04`, whichever that job names when it is not on the pool). Two
 repository variables, which only the maintainer can set, gate it further:
 `NK_SELF_HOSTED_LINUX` must be `on`, `landing` or `batch`, and `NK_SELF_HOSTED_HEARTBEAT`
-must be a Unix time less than ten minutes old. `on` sends every trusted run above to the
+must be a Unix time less than ten minutes old when the run attempt was created
+([why then](#when-a-run-reads-the-pools-variables)). `on` sends every trusted run above to the
 pool. `landing` sends only the trusted runs that land work: a push to `main`, a merge group,
 a desk batch branch (`batch/`) and a Ready pull request; for Trusted CodeQL, a push to `main`
 and a wake of a merge group or a batch. A Draft pull request's CI then stays hosted, so a
@@ -2804,10 +2879,10 @@ and a desk batch branch, so a Ready pull request's own CI stays hosted as well (
 tests it again in its batch) and the pool runs only the batches; Trusted CodeQL takes the
 same targets as in `landing`. Each value only narrows the trusted runs above, never widens
 them, and any other value is off. The pool's supervisor refreshes the heartbeat every
-two minutes while the pool is healthy, sets the switch to the mode it was started with (`on`,
-`landing` or `batch`), and turns it `off` when it stops or the pool fails, so a sleeping PC or a
-dead pool sends trusted runs back to hosted runners within minutes instead of leaving them
-queued. Only `runs-on` changes: every step, check name, `CI required` and the Trusted CI
+two minutes while the pool is healthy, sets the switch to the mode it was started with (`on`
+or `landing`; the maintainer sets `batch` by hand), and turns it `off` when it stops or the pool fails, so with a sleeping PC or a
+dead pool, trusted runs created from about ten minutes later on go to hosted runners. A run created before
+that keeps asking for the pool ([Stuck jobs](#when-a-run-reads-the-pools-variables)). Only `runs-on` changes: every step, check name, `CI required` and the Trusted CI
 verdict are the same on either runner.
 
 **The routing is not the security boundary.** On a `pull_request` event, `ci.yml` and
@@ -2833,17 +2908,24 @@ keeps this repository's own runs where they belong. What stops a fork is:
 `LandingOnlyPoolRoutingTests`, `BatchOnlyPoolRoutingTests`) fails if a fork or ordinary
 pull request could route to the pool, or a mode took more than it names, and
 `tools/test_public_ci_wiring.py` (`SelfHostedRunnerWiringTests`) fails if any workflow
-names the pool's labels directly or a job other than the listed ones reads
-`linux_runner` or CodeQL's `analyze_runner`.
+names the pool's labels directly, apart from `classify`'s own `runs-on`, or a job other than the
+listed ones reads `linux_runner` or CodeQL's `analyze_runner`.
 
 **Stuck jobs.** A run routed to the pool whose jobs then cannot start (the pool broke
-after `classify` decided) would wait for a self-hosted runner for up to 24 hours, because
+after the run attempt was created) would wait for a self-hosted runner for up to 24 hours, because
 `timeout-minutes` does not count queue time. While the pool is unhealthy, its supervisor
 turns the switch off, cancels every run that has had a job queued for the pool for more
 than five minutes, and re-runs it once cancelled; the re-run classifies again and goes to
-hosted runners. If the whole PC is off, queued jobs wait and start when the pool returns.
-By hand: set `NK_SELF_HOSTED_LINUX` to `off`, then `gh run cancel <run>` and, once it has
-stopped, `gh run rerun <run>`.
+hosted runners. That rescue can fail: a plain cancel does not end a run whose `CI required` has
+`always()`, so that job still waits for a runner, and the supervisor gives up after ten minutes (two when it
+is stopping). While hosted runners are busy, the run can then stay cancelled with no re-run. If
+the whole PC is off, queued jobs wait and start when the pool returns.
+
+By hand, in this order:
+
+1. Set `NK_SELF_HOSTED_LINUX` to `off`.
+2. `gh run cancel --force <run>`. The force is needed: it also ends jobs that have `always()`.
+3. Once the run has stopped, `gh run rerun <run>`.
 
 **The supervisor's GitHub access.** It needs to create one-job runner registrations,
 delete stale ones, set the two variables, and cancel and re-run runs: repository
@@ -2856,6 +2938,55 @@ packages, Python 3.15.3 in the tool cache, CMake 3.31.6 so the SDL3 caches match
 the CodeQL bundle the pinned CodeQL action uses). Its
 build files and supervisor are kept in the maintainer's workspace, not in this
 repository, because nobody else can run them.
+
+### The first job of a landing batch
+
+Until `classify` has run, nothing is routed. While it was always hosted, a landing batch waited for
+one short hosted job, for up to an hour on a busy day, with the pool idle. `classify` therefore names
+the pool itself when the run is one of the landing desk's batches: a `pull_request` event of a `batch/`
+branch of this repository, opened and sent by the owner, while `NK_SELF_HOSTED_LINUX` is `on`,
+`landing` or `batch`. That is the classifier's rule for a batch, restated as an expression, and
+`tools/test_public_ci_wiring.py` (`FirstJobPoolRoutingTests`) evaluates the expression and fails when
+the two differ. The one difference is that Actions compares strings without letter case, so a branch
+named `Batch/` counts too; it is still the owner's own run.
+
+An expression cannot compute with times, so it cannot check the heartbeat's age. It reads a third
+repository variable instead, `NK_SELF_HOSTED_LEASE`: the UTC time until which the pool is vouched for,
+written like GitHub's own event times (`2026-12-22T01:45:00Z`). `classify` takes the pool only when the
+lease is later than the pull request's `updated_at` in the event, because two such strings compare
+in time order. The supervisor is meant to write now plus ten minutes, the heartbeat's own limit, each time it
+writes the heartbeat. While the variable is unset, out of date or not shaped like such a time (it must
+start with `20`, contain a `T` and end with `Z`), `classify` is hosted, so a pool whose supervisor does not
+write it changes nothing. A re-run's `classify` is always hosted: a re-run repeats the first attempt's
+event, so its `updated_at` is old and even a lease that has run out would beat it.
+
+### When a run reads the pool's variables
+
+A run attempt keeps the repository variables it was created with, however long its jobs wait. GitHub
+documents this only for secrets ("read when a workflow run is queued"); for variables it is measured. On
+2026-12-22 a run created at 01:40 UTC, whose `classify` started at 02:28, still read the switch as `off`
+after it had been `on` for 40 minutes, and a re-run created at 02:29 of an older run read the new values. So:
+
+- **The heartbeat's age is counted at the attempt's creation**, not when `classify` starts. Counted at the
+  start, a healthy pool's heartbeat looked as old as the wait, so every run that queued for more than
+  about eight minutes went to hosted runners, just when the pool was needed. `tools/ci_paths.py`
+  (`attempt_started`) asks GitHub for the attempt's `run_started_at` with the job's read-only token, in
+  `classify` and in Trusted CodeQL's `prepare`, and only for a trusted run while the switch is open. When
+  the time cannot be read, the run is hosted. The run and attempt numbers come from the runner, and the
+  answer from GitHub, so no file in the candidate's tree supplies them.
+- The lease and the event's `updated_at` date from the same moment on a first attempt, so a wait does not
+  change their comparison either.
+- **A run whose pool dies after the run was created no longer falls back to hosted runners by itself.** Before,
+  a long wait made its heartbeat look old. Turning the switch `off` does not move it either, because the
+  attempt does not see the change. Its jobs wait for the pool, or for a cancel and a re-run
+  (**Stuck jobs** above). The re-run is a new attempt, so it reads the switch again.
+
+**A batch whose `classify` waits for a dead pool.** This happens when the pool stops after the attempt was
+created, or when the PC lost power or the supervisor was killed so shortly before that the lease was still
+good. Only the desk creates `batch/` branches, on the same PC as the pool, so a PC that is off starts no
+new batch. If the pool returns, the job starts by itself. Otherwise free the run by hand with the three steps
+above: after a hard stop there is no supervisor to do it, and one that is running can give up. The switch comes
+first, because the re-run's later jobs still follow the switch and the heartbeat.
 
 ## Windows Python and PATH contract
 
@@ -2977,7 +3108,10 @@ developer runs locally, without private inputs:
     checks what the program writes on its Memory Stick: `NAKAGAWA_TEST/HOMEBREW_VIEW.TXT` must
     say it was started as `ms0:/PSP/GAME/NKHBVIEW/EBOOT.PBP`, read `DATA.TXT` beside itself and
     not found `MISSING.TXT`, and the `WRITTEN.TXT` it writes beside itself must be there and
-    nowhere else.
+    nowhere else. The program also saves a score with the PSP's own save function (#5737). The
+    test starts it twice more from the launcher: the second start must load the first one's score,
+    and the third must load the second one's after the save folder, laid out as v0.0.4 left it,
+    was moved to the shared Memory Stick.
   - `test_homebrew_second_folder_stop_keeps_folders_out_of_the_report`: the same program added
     from a second folder stops with `HOMEBREW_ALREADY_ADDED`, and a problem report built from
     that run names neither folder.
@@ -2989,6 +3123,9 @@ developer runs locally, without private inputs:
   list stops there with code 3 (`test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list`); with no
   build tools it may use, it stops with code 3 (`test_prepare_without_build_tools_stops_with_code_3`);
   and a build that fails stops with code 4 (`test_prepare_build_failure_stops_with_code_4`).
+  It also takes a sealed source-owned disc from import to its checked frames as a CSO
+  (`test_sealed_disc_goes_from_cso_to_play_through_the_player`) and as a PSN `EBOOT.PBP`
+  (`test_sealed_disc_goes_from_psn_to_play_through_the_player`) (#4979).
 
   The Windows runner has no PSPDEV, so the homebrew programs come from the `guest_fixtures` job, built
   with the locked PSPDEV from the fixtures' own `main.c` and `Makefile`. That job puts them in
@@ -3000,8 +3137,9 @@ developer runs locally, without private inputs:
   cannot differ today; it is there so that a folder handed over another way (a cache, another
   run) is refused rather than trusted. The step sets `NK_HOMEBREW_E2E_REQUIRED=1`, so a missing
   or unreadable folder, or a tool or player build the route lacks, fails it and never skips
-  (a failed player build reports the build's last lines), and it fails unless the summary is a
-  bare `OK`, so a skipped test does not pass. The tests build the player themselves, so the
+  (a failed player build reports the build's last lines). The two sealed-disc tests don't read that
+  variable and would skip, but the step fails unless the summary is a bare `OK`, so a skipped
+  test does not pass. The tests build the player themselves, so the
   step sets `VULKAN_SDK=/ucrt64`, as the other Windows steps pass it, and `MAKEFLAGS=-j4`.
   Before it was added, the route was checked to fail for the right reason with each half
   broken in turn: with the import keeping no copy of the program's folder, the folder probe
@@ -3012,13 +3150,16 @@ developer runs locally, without private inputs:
   (Windows 11, `-j4`, a shared host, no compiler cache), most of it the player build and the
   two package builds. No compiler-cache saving is assumed: the player and its two test
   programs are each compiled and linked by one command, which the cache does not store, and
-  the builds run under a fresh temporary folder. The step's own limit is 15 minutes. The steps
+  the builds run under a fresh temporary folder. The step's own limit is 25 minutes, 15 until
+  the CSO and PSN discs joined it (#4979). The steps
   ran in `smoke`, measured at 8.1 minutes, rather than in `routes`, measured at 13.9, so that
   the longest Windows group stayed below a Python shard, and the `smoke` group's limit was 40,
   its former 25 plus those 15. Since #3166 they are the `homebrew` part and group, with the
-  same limit of 40, and since #3458 its limit is 75, adding the release prerequisites route's 35.
+  same limit of 40, and since #3458 its limit rose to 75, adding the release
+  prerequisites route's 35; it is 85 with the step's 25.
   Over the 20 full runs of 2026-11-25 to 2026-11-26, in the `smoke`
-  group after its player build, the step took a median of 510 seconds and at most 554. The first
+  group after its player build, the step took a median of 510 seconds and at most 554, without the
+  two sealed-disc tests that joined it later (#4979). The first
   full run of the `homebrew` group, which starts without a restored compiler cache, records
   the figure for the new layout here.
   The `guest_fixtures` job also builds Nakagawa Font Copy (`src/psp_companion/Makefile`), the PSP app

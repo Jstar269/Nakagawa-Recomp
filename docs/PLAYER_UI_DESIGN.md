@@ -523,7 +523,7 @@ the games stay, unchecked. A check that could not finish leaves a `warning` line
 checked", "The disc list could not be read", or "Some disc images were not checked" when too many wait) with HIDE,
 and the reason goes to the developer log. The line stays until HIDE; a later check shows its progress meanwhile.
 Neither button is ever the default focus. The progress is a number, not an animation, and it is on that line
-only: the card's badge, YOUR DISC until then, changes once, to VERIFIED RETAIL, MODIFIED DISC or UNKNOWN DUMP (a
+only: the card's badge, YOUR DISC until then, changes once, to VERIFIED RETAIL, UNLISTED COPY or UNKNOWN DUMP (a
 beta's BETA / UNOFFICIAL stays over UNKNOWN DUMP). A disc added again reads YOUR DISC until its new check ends,
 since its file may hold other bytes now.
 
@@ -580,7 +580,8 @@ LOGIC: ON or OFF (the Settings switch, never the default focus, disabled while a
 package builds), then a `BODY_S` line saying it is an optional enhancement made for this game and that off plays the
 original game as released ([ENHANCEMENT_CONTRACT.md](ENHANCEMENT_CONTRACT.md#9-declarative-frame-rate-rescale-packages-60-hz-logic)
 section 9). When the switch is saved on but the package is gone, the card stays and says why in `error`, and the
-primary action reads ENHANCEMENT UNAVAILABLE. Under the cards, one row that wraps at a larger text size: ADD TO
+primary action reads ENHANCEMENT UNAVAILABLE. A package file for this game that is not used has one `BODY_S` `warning`
+line at the end of the card, which says why; it never blocks the game (#4965). Under the cards, one row that wraps at a larger text size: ADD TO
 STEAM (the [Add to Steam](#add-to-steam-built) dialog), BUILD FOR ANDROID (EXPERIMENTAL) (the
 [Build for Android](#build-for-android-built) dialog, on a PC), REPORT A PROBLEM, and REMOVE FROM LIBRARY (a `DANGER`
 button). ADD TO STEAM, BUILD FOR ANDROID and REMOVE FROM LIBRARY are for a disc the user added and are left off the showcase demos;
@@ -608,6 +609,24 @@ card is the only question; closing the window still asks in the host's box. Back
 where it was. The find box and the nickname editor take Back first: it closes them and asks nothing. On Android
 QUIT ends the launcher as its Back did before. Prompt bar: MOVE, SELECT, CANCEL.
 
+### Add this game build? (built)
+
+On Android, Import and play and Replace and play ask first, once for each build they add, because it contains a
+program. The Stop game card's shape again: the title "Add this game build?", one `BODY_S` line in `paper` ("It contains
+a program that will run on this device. Only add files you exported from your own computer."), then CANCEL (the first
+focus) and ADD, neither of them a danger or primary button. Back is CANCEL, and so is a press that begins and ends
+beside the card, between the two bars. The question goes when its game leaves the library or another card opens. PLAY of
+an installed build never asks, and no setting turns the question off. Prompt bar: MOVE, SELECT, CANCEL.
+
+### Tell me when a newer version is out? (built)
+
+Asked once, over the library, after the nickname prompt (#5840; when it opens:
+[`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)). The Stop game card's shape: the title "Tell me when a newer
+version is out?", one `BODY_S` line in `paper` ("Nakagawa asks GitHub once each time it starts. You can change this in
+Settings > Updates."), then YES (primary, the first focus) and NO. Back and closing the window are NO. Another view
+over the library takes the question down unanswered, and it comes back with the library. A press made before the card
+was drawn does not answer it. Prompt bar: MOVE, SELECT, NO.
+
 ### Remove from library (built)
 
 A flow card, 640 px wide, opened over the title page. Cancel has the first focus, and Back closes it, as Cancel
@@ -619,7 +638,11 @@ per-user save folder. They get their own box, unticked every time the dialog ope
 `muted`, or in `error` once the box is ticked, "Your saves for this game will be deleted too. A backup of them is
 kept first: Saves can restore it if you add the game again." REMOVE backs those folders up before it deletes
 anything, into the backup folder [Saves](#saves-built) lists, which a removal leaves alone; when a backup can't be
-written, nothing is removed and the error card says why. A game with nothing
+written, nothing is removed and the error card says why. The saves go together or not at all (#4947): they move aside
+first, and when one can't, because a program has a file in it open, the others go back and nothing is removed. If a
+save can't go back, or can't be deleted once it is aside, the error card names the folder it is in, and no later
+removal deletes that folder. A backup that finds the saves gone since the removal looked at them stops it too, and
+nothing is removed (#4946). A game with nothing
 built and no saves says so. A second box, also unticked every time, reads "Also delete the decrypted files and disc
 copy (*size*)" (#2003): the decrypted files the disc check wrote (`titles/<DISC_ID>/decrypted`, the folder where a
 user may also put their own) and the disc image Nakagawa expanded or converted (`<user data>/discs/<DISC_ID>`).
@@ -649,13 +672,16 @@ under them says what the last action did, in `ready` when it worked. A `LABEL_S`
 RESTORE asks first, in the same card: "Restore the backup from *date*?" in `BODY` `paper`, "Your current saves
 are backed up first and kept, so you can go back to them." in `muted`, then CANCEL (first focus) and RESTORE
 (`PRIMARY`). On desktop, ADD A SAVE opens the system's folder picker. Pick one save's own folder
-containing `PARAM.SFO`; it can be a backup stored outside `SAVEDATA`. The player copies the selected folder into
+containing `PARAM.SFO`; it can be a backup stored outside `SAVEDATA`. A save that is encrypted, or whose `PARAM.SFO`
+can't be read, is refused with the error card before anything is copied or replaced, because no game could load it or
+save over it (#2577). The player copies the selected folder into
 `PSP/SAVEDATA` for the game. On Experimental Android,
 ADD A SAVE asks for a folder picker, but the on-device round trip is not verified. A save of the same name
 already there asks "A save named *name* is already here. Replace it?" with CANCEL (first focus) and REPLACE
 (`DANGER`). Back answers a question with Cancel; with no question up, Back closes the card.
 
-Restore and Add a save back the saves up first. A restore checks the whole backup before it touches anything, writes it into
+Restore and Add a save back the saves up first. A restore whose backup finds that the saves have gone since it looked at
+them stops, and nothing is restored (#4946). A restore checks the whole backup before it touches anything, writes it into
 a new folder beside the save folder, and only then renames the save folder to `<folder>-backup-<date>` and puts the
 new one in its place; any failure before that swap leaves the saves as they were, and a failed swap puts the old
 folder back. A failure shows the error card ("Your saves were not backed up", "Your saves were not restored" or "The
@@ -753,8 +779,7 @@ or joins the build queue; a build tools download it needs comes first, and the b
 When it is written, a card leads the dialog, right under the game's name and in place of the line about what the
 build makes, so its steps are on screen at 150 % text in the minimum window: ANDROID BUILD READY in `LABEL_S`
 `ready`, the export's folder in `DATA`, how to put it on the device (copy its `.nkandroid` file there and choose
-Choose exported file on the game's page, then Import and play; or copy its `packages` and `title-input-identities`
-folders into `Android/data/io.github.jstar269.nakagawa/files/package-import/`), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
+Choose exported file on the game's page, then Import and play), and a small OPEN FOLDER button, which then has the focus. The APK box and the buttons follow it. A refusal is one `warning` line with what the build said, then
 where its log is (`logs/build_<DISC_ID>_android.log`), with BUILD focused to try again.
 
 Without the Android NDK (`ANDROID_NDK_MISSING`, or `ANDROID_NDK_UNUSABLE` for one that doesn't run) the card is one
@@ -897,7 +922,8 @@ existing global FRAME PACING control. SOUND contains CLEAN PITCHED SOUND and UNC
 STICK DEAD ZONE. ON-SCREEN contains SPEED READOUT and GAME BADGE. ADVANCED contains FINER PATCHES, WIDER CULLING,
 LOADING SPEED, LATE PAD SAMPLING and SOFT SHADOWS. Loading speed offers Automatic, Short waits (Ace) and Off.
 Automatic works in Enhanced or Ace without an Ace package. Older game packages need rebuilding to use Automatic.
-Short waits requires Ace and a package with declared loading waits. On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL) and, with a folder chosen,
+Short waits requires Ace and a package with declared loading waits. On the page of a game in Ace, WIDER CULLING and
+SOFT SHADOWS stay listed when that game's own package has none, and the row's sentence says so (#4964). On a game's page TEXTURE PACK FOLDER (EXPERIMENTAL) and, with a folder chosen,
 REMOVE TEXTURE PACK are the last rows of Picture.
 Each option has one focus stop and its name on the left, with an ACE ONLY tag where it applies. An Experimental
 option (LOADING SPEED and TEXTURE PACK, #5067) carries an EXPERIMENTAL tag the same way, and the panel repeats it. A library
@@ -1108,6 +1134,13 @@ on MOUSE AIM. The settings are the keyboard and mouse's: RESET TO DEFAULTS with 
 100%, and with CONTROLLER shown leaves it as set. Every row shows whole in every launcher window at every text size
 (`test_controller_mouse_aim`).
 
+A controller's buttons can be tried on this page without leaving it: LB, RB, Start and a short B only show under Live
+input. B held for a second goes back to Settings, and the prompt bar says `Hold to go back` beside the pad's own B
+glyph. The hold ends when the window loses the focus. Esc and the mouse act at once. While a control waits for its
+button, B is that button and the prompt bar says `Change`; where a key is waited for, any press on the controller ends
+the wait and the bar says `Cancel`. In the calibration B cancels, and in the mouse aiming settings it goes back to the
+keys.
+
 A host input is named by the label the pad shown prints on it, the pause menu's word for that button (#4987):
 `Cross`, `L1` and `L2` on a PlayStation-type pad, `A`, `LB` and `LT` on an Xbox-type one, `B`, `L` and `ZL` on a
 Switch-type one. A pad of no known family gets the label with its other common name in brackets (`A (Cross)`,
@@ -1122,7 +1155,7 @@ one input fit their button whole: at most 20 characters (`INPUT_SETTINGS_BINDING
 Under the cards RESET TO DEFAULTS (the device shown only) and, with a game selected, USE THIS GAME'S OWN MAPPING or
 USE THE GLOBAL MAPPING; BACK sits at the right end, under the stick card. There is no save step: every change is
 written to the input profile as it is made, and a write that fails says so in the status line. The page opens on the
-first binding.
+first binding, with the selected game's own mapping if it has one and the global one otherwise (#5587).
 
 Every row shows its whole name, and its whole binding when that has at most 20 characters, in every launcher window at
 every text size (`test_controller_rows_read_whole`, #5354). Each default binding and each single input is within that;
@@ -1207,14 +1240,18 @@ Drawn by the runtime over the frozen game frame under the `scrim` while the game
   SELECT, RESUME.
 - Settings (640 px, or 880 px with shorter rows when the window is under 720 px high): Settings rows as in C6, in
   this order. Fullscreen is a toggle, shown only when the game window can change mode. Game scaling is a segmented
-  control (SHARP, INTEGER, SMOOTH; left and right step it, Confirm cycles it). Frame pacing is a segmented control
+  control (SHARP, INTEGER, SMOOTH; left and right step it, Confirm cycles it). Render scale is a segmented control
+  (1X to 4X), shown only in an Enhanced or Ace run on the Vulkan renderer; its description says that the launcher saves
+  it for the game where it does, or what to do after a refused change
+  ([contract 10.25](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)). Frame pacing is a segmented control
   with the library's two choices (PSP TIMING, NO EXTRA CAP), shown only when one of them is in force, so a
   developer's numeric `SR_FPS_CAP` gets no row. The performance HUD is a toggle, and Ace Mode's speed readout one
   more in an Ace run that can draw it. Dump textures, last, is a toggle shown only in an Enhanced or Ace run on the
   Vulkan renderer; its description says what it saves, or why the last start was refused, and while it is on how
   many files it has saved, why it stopped when it did, and how many textures that change every frame it no longer
   saves. A `FOOTNOTE` says the changes apply now and last until the game closes; the player's Settings keep the
-  saved values. BACK.
+  saved values. BACK. With all seven rows in a 960 x 600 window BACK starts below the card's edge; focusing it scrolls
+  to it, and Esc goes back from any row.
 - Controls (640 px, or 880 px in two side-by-side tables when the window is under 720 px high and there are more
   than six rows): a PSP / KEYBOARD / CONTROLLER header in `EYEBROW` and 38 px rows (34 px when split) with `line`
   dividers; an unbound control shows an em dash. The rows describe the mapping in force: the window's own key
@@ -1329,8 +1366,11 @@ wording, do not exist yet.
   visual cue.
 - Colour never carries meaning alone: a status is a marker shape and a word, a selected value has an edge or a fill
   as well as its text colour, and a key the on-screen keyboard cannot type loses its outline as well as dimming.
-- Not there yet: no screen-reader support
-  ([#2748](https://github.com/Jstar269/nakagawa-recomp/issues/2748)); English is the only shipped language;
+- On Windows the launcher gives a screen reader each control's name, role and state, the text around them, and the
+  focus as it moves ([#2748](https://github.com/Jstar269/nakagawa-recomp/issues/2748)). `src/ui` lists them from the
+  calls that draw the page (`nk_ui_access_item`), and `src/player/ui/player_ui_access.c` answers UI Automation with
+  that list. No screen reader has been tried with it.
+- Not there yet: no screen-reader support in the in-game menu, on Linux or on Android; English is the only shipped language;
   no light theme and no colour-blind palette;
   a Windows contrast theme changes the focus ring only. The full list, with workarounds, is in
   [`ACCESSIBILITY.md`](../ACCESSIBILITY.md#known-limitations).

@@ -13,6 +13,9 @@
  *           key table is in it): at every window and display scale every word of every part
  *           is drawn, whole items on each line, inside the chip and the safe area, with no
  *           ellipsis; the keyboard or a list past the chip's lines ends in "and N more".
+ *           Online play's refusal, a message of three lines, in the launcher's fonts: every
+ *           word of it in the toast, on two lines over the keyboard and the save list, and the
+ *           keyboard or a dialog whole under it.
  *           The slowed-logic warning at every one of those windows and scales: under the
  *           readout, left-aligned with it and apart from it (it once sat under the readout's
  *           chip), its words whole, clear of the launch notice, the keyboard and the render
@@ -1682,6 +1685,11 @@ static NkUiTtf *fonts_open(const char *root) {
 }
 #endif
 
+static int box_inside(const int inner[4], const int outer[4]) {
+    return inner[0] >= outer[0] && inner[1] >= outer[1] && inner[2] <= outer[2] &&
+           inner[3] <= outer[3];
+}
+
 #if !defined(ACE_UI_SELFTEST_S1)
 /* ---- the launch notice with every part on ---------------------------------------------------- */
 
@@ -1915,6 +1923,84 @@ static void cell_notice_every_part(const char *fonts_root) {
     (void)fonts_root;
 #endif
 }
+/* Online play's refusal (ace.h), a message that takes three lines, in the launcher's fonts
+ * at small and large windows: the player reads every word of it, over a game's dialog too. Over the
+ * keyboard and the save list the toast has two lines, and the keyboard and the dialog stay whole
+ * under it, inside the safe area.
+ * MUTANT: ACE_UI_HOST_TOAST_LINES 2 -- the message ends in an ellipsis.
+ * MUTANT: three lines over the keyboard -- a small window's keyboard leaves the safe area. */
+#if defined(NK_UI_WITH_SDL_TTF)
+static void toast_online_refusal(const NkUiTextBackend *text) {
+    static const struct { int w, h; float scale; } sizes[] = {
+        {480, 272, 1.0f}, {640, 480, 1.0f}, {640, 480, 1.5f}, {960, 544, 1.0f}, {960, 544, 1.5f},
+        {1280, 720, 1.0f}, {1280, 720, 1.5f}, {1920, 1080, 1.0f}, {1920, 1080, 1.5f},
+        {3840, 2160, 1.0f}, {3840, 2160, 1.5f},
+    };
+    NkUiConfig config;
+    memset(&config, 0, sizeof(config));
+    config.host = NK_UI_HOST_OVERLAY;
+    config.text = text;
+    NkUi *ui = nk_ui_create(&config);
+    CHECK(ui != NULL, "nk_ui_create (the online refusal)");
+    if (!ui) return;
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        const int w = sizes[s].w, h = sizes[s].h;
+        const double scale = (double)sizes[s].scale;
+        for (int under = 0; under < 4; under++) {
+            static const char *const k_under[] = {"alone", "over the keyboard", "over a dialog",
+                                               "over the save list"};
+            AceUiFrame f = frame_modal(w, h, sizes[s].scale);
+            f.host_toast_head = ACE_ONLINE_REFUSED_HEAD;
+            f.host_toast = ACE_ONLINE_REFUSED_TEXT;
+            f.host_toast_alpha = 1.0f;
+            keyboard_open();
+            dialog_open_text("Save the game?", 0x10u);
+            if (under == 1) f.keyboard = &s_keyboard;
+            if (under == 2) f.dialog = &s_dialog;
+            save_list_open_rows(SAVELIST_MODE_LOAD, 12, 0);
+            if (under == 3) f.save_list = &s_save_list;
+            float density = 1.0f;
+            const NkUiDrawList *list = build(ui, &f, &density);
+            const int safe = (int)(16.0f * density) - 1;
+            int chip[4] = {0, 0, 0, 0}, words[4] = {0, 0, 0, 0}, other[4] = {0, 0, 0, 0};
+            char head[64] = "", joined[sizeof ACE_ONLINE_REFUSED_TEXT + 8u] = "";
+            CHECK(list && element_bounds(list, ACE_UI_ID_HOST_TOAST, chip) && chip[0] >= safe &&
+                      chip[1] >= safe && chip[2] <= w - safe && chip[3] <= h - safe,
+                  "%dx%d@%.2f: the online refusal %s leaves the safe area: %d,%d-%d,%d", w, h, scale,
+                  k_under[under], chip[0], chip[1], chip[2], chip[3]);
+            if (!list) continue;
+            (void)chip_words(list, ACE_UI_ID_HOST_TOAST_HEAD, 1, "online refusal's head", text, words, head,
+                             sizeof head, w, h);
+            const int lines = chip_words(list, ACE_UI_ID_HOST_TOAST_TEXT, ACE_UI_HOST_TOAST_LINES,
+                                         "online refusal", text, words, joined, sizeof joined, w, h);
+            const int whole = strcmp(joined, ACE_ONLINE_REFUSED_TEXT) == 0;
+            CHECK(strcmp(head, ACE_ONLINE_REFUSED_HEAD) == 0 && box_inside(words, chip) &&
+                      (under == 1 || under == 3 ? lines == ACE_UI_HOST_TOAST_LINES_SHORT : whole),
+                  "%dx%d@%.2f: the online refusal %s reads \"%s\" over \"%s\" on %d line(s)", w, h, scale,
+                  k_under[under], head, joined, lines);
+            if (under != 1 && under != 2) continue;
+            CHECK(element_bounds(list, under == 1 ? ACE_UI_ID_KEYBOARD : ACE_UI_ID_DIALOG, other) &&
+                      other[1] >= chip[3] && other[3] <= h - safe,
+                  "%dx%d@%.2f: the online refusal (to y %d) %s, which is at %d to %d", w, h, scale, chip[3],
+                  k_under[under], other[1], other[3]);
+        }
+    }
+    nk_ui_destroy(ui);
+}
+#endif
+
+static void cell_toast_online_refusal(const char *fonts_root) {
+#if defined(NK_UI_WITH_SDL_TTF)
+    NkUiTtf *ttf = fonts_root ? fonts_open(fonts_root) : NULL;
+    if (ttf) {
+        NkUiTextBackend text = nk_ui_ttf_backend(ttf);
+        toast_online_refusal(&text);
+        nk_ui_ttf_destroy(ttf);
+    }
+#else
+    (void)fonts_root;
+#endif
+}
 #endif /* !ACE_UI_SELFTEST_S1 */
 
 /* The toast the runtime makes of the player's unlock message (src/rt/gui.c): the eyebrow, the
@@ -1968,11 +2054,6 @@ static int near_colour(uint32_t c, const uint8_t want[3], int within) {
         if (got < (int)want[k] - within || got > (int)want[k] + within) return 0;
     }
     return 1;
-}
-
-static int box_inside(const int inner[4], const int outer[4]) {
-    return inner[0] >= outer[0] && inner[1] >= outer[1] && inner[2] <= outer[2] &&
-           inner[3] <= outer[3];
 }
 
 /* One picture of the achievement toast alone, with the sample badge (variant 1), the drawn
@@ -2531,6 +2612,7 @@ int main(int argc, char **argv) {
     cell_touch_pad();
 #if !defined(ACE_UI_SELFTEST_S1)
     cell_notice_every_part(fonts);
+    cell_toast_online_refusal(fonts);
 #endif
     int gpu = cell_gpu(dir, fonts);
     if (s_fail) {

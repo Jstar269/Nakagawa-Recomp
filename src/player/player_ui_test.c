@@ -90,6 +90,8 @@ static bool player_ui_test_parse_package_status(
 }
 
 /* The name each update phase has in the "update=" lines and WAIT_UPDATE steps. */
+static bool s_ui_test_update_failed;   /* an update step failed (NK_UI_TEST_UPDATE_NEXT_DIR) */
+
 static const char *player_update_phase_name(PlayerUpdatePhase phase) {
     switch (phase) {
         case PLAYER_UPDATE_CHECKING: return "checking";
@@ -217,6 +219,8 @@ static SDL_ThreadID s_ui_test_main_thread;
    (a disc check held for it waits on that). */
 static char s_ui_test_arrival_disc[MAX_DISC_ID_LEN];
 static SDL_AtomicInt s_ui_test_enhancement_arrived;
+/* Frames ended while a game starts (player_ui_test_slow_start). */
+static SDL_AtomicInt s_ui_test_start_frames;
 
 /* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
    system clipboard, so a run never reads or changes the clipboard of the person running
@@ -516,6 +520,18 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.windowID = strcmp(token, "CARD_BUILD=android") == 0;
         return 1;
     }
+    if (strcmp(token, "ASK_ADD_BUILD=card-over") == 0 || strcmp(token, "ASK_ADD_BUILD=view-over") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_CARD_OVER_QUESTION;
+        event->user.windowID = strcmp(token, "ASK_ADD_BUILD=view-over") == 0;
+        return 1;
+    }
+    if (strcmp(token, "ASK_ADD_BUILD=import") == 0 || strcmp(token, "ASK_ADD_BUILD=replace") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_ASK_ADD_BUILD;
+        event->user.windowID = strcmp(token, "ASK_ADD_BUILD=replace") == 0;
+        return 1;
+    }
     if (strcmp(token, "START_OTHER_PACKAGE_BUILD") == 0 ||
         strcmp(token, "END_OTHER_PACKAGE_BUILD") == 0) {
         event->type = SDL_EVENT_USER;
@@ -784,6 +800,15 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->gaxis.value = (Sint16)(percent * 32767 / 100);
         return 1;
     }
+    if (strcmp(token, "PAD_LEFT_TRIGGER=100") == 0 || strcmp(token, "PAD_LEFT_TRIGGER=0") == 0 ||
+        strcmp(token, "PAD_RIGHT_TRIGGER=100") == 0 || strcmp(token, "PAD_RIGHT_TRIGGER=0") == 0) {
+        /* A trigger pressed all the way, or let go. */
+        event->type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+        event->gaxis.axis = token[4] == 'L' ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER
+                                            : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+        event->gaxis.value = strstr(token, "=100") != NULL ? 32767 : 0;
+        return 1;
+    }
     if (strncmp(token, "TEXT=", 5) == 0) {
         /* Typed text, as SDL reports it while text input is on. */
         static char text[64];
@@ -884,6 +909,7 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
             { "DPAD_UP", SDL_GAMEPAD_BUTTON_DPAD_UP },
             { "DPAD_DOWN", SDL_GAMEPAD_BUTTON_DPAD_DOWN },
             { "START", SDL_GAMEPAD_BUTTON_START },
+            { "BACK", SDL_GAMEPAD_BUTTON_BACK },
             { "LEFT_SHOULDER", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER },
             { "RIGHT_SHOULDER", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER }
         };
@@ -1013,7 +1039,7 @@ static uint64_t player_ui_test_frame_hash(SDL_Renderer *renderer) {
 
 void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                                         SDL_Renderer *renderer, bool running,
-                                        uint64_t render_elapsed_ns,
+                                        uint64_t started_ns, uint64_t render_elapsed_ns,
                                         uint64_t validation_calls,
                                         const char *invalid_disc_message,
                                         unsigned script_step) {
@@ -1169,7 +1195,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "backdrop=%d backdrop_shown=%d disc_check=%d drop_pending=%zu drop_notice=%s "
            "music=%s game_music=%s inspect_layout=%d script_step=%u presented=%d font_bytes=%zu "
            "online_play_consented=%d cover_art=%d cheats=%d achievements=%d "
-           "news=%d news_count=%zu no_start_note=%d\n",
+           "news=%d news_count=%zu no_start_note=%d started_ms=%llu\n",
            frame_number, (unsigned long long)SDL_GetTicks(),
            player_ui_test_view_name(app->active_view),
            app->selected_game_index,
@@ -1270,7 +1296,7 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            app->settings.download_cover_art ? 1 : 0, app->settings.cheats ? 1 : 0,
            app->settings.achievements_enabled ? 1 : 0, app->settings.online_news ? 1 : 0,
            app->news_feed.count,
-           no_start_note ? 1 : 0);
+           no_start_note ? 1 : 0, (unsigned long long)(started_ns / 1000000u));
 
     /* RetroAchievements (#1316): its status line each time it changes, in hex so every byte
        reads back exactly. A UI regression run refuses the feature's actions unless
@@ -1957,7 +1983,7 @@ void player_ui_test_end_first_frame(PlayerUiTest *t, const PlayerApp *app,
         validations = validations >= t->first_frame_validation_count
             ? validations - t->first_frame_validation_count : validations;
         player_ui_test_report_frame(
-            0, app, renderer, true,
+            0, app, renderer, true, t->first_frame_started_ns,
             SDL_GetTicksNS() - t->first_frame_started_ns, validations,
             invalid_disc_message, t->script_step);
     }
@@ -1974,6 +2000,28 @@ const char *player_ui_test_report_data_root(void) {
 bool player_ui_test_fail_report_thread_create(void) {
     const char *flag = getenv("NK_UI_TEST_FAIL_REPORT_THREAD_CREATE");
     return flag != NULL && flag[0] == '1';
+}
+
+/* NK_UI_TEST_UPDATE_BLOCK_INSTALL=1: a folder that is not Nakagawa's stands where the downloaded
+   file would unpack, until the install that meets it has failed. */
+static void player_ui_test_block_install(const PlayerApp *app) {
+    const char *flag = getenv("NK_UI_TEST_UPDATE_BLOCK_INSTALL");
+    const char *zip = app->update.zip_path;
+    const char *end = strstr(zip, ".tar.gz");
+    char folder[NK_MAX_PATH];
+    bool done;
+    if (flag == NULL || flag[0] != '1' ||
+        (app->update.phase != PLAYER_UPDATE_DOWNLOADED && app->update.phase != PLAYER_UPDATE_FAILED)) {
+        return;
+    }
+    if (end == NULL) end = strstr(zip, ".zip");
+    done = end != NULL && snprintf(folder, sizeof(folder), "%.*s.partial", (int)(end - zip), zip) <
+                              (int)sizeof(folder);
+    if (done) {
+        done = app->update.phase == PLAYER_UPDATE_DOWNLOADED ? nk_platform_mkdir_p(folder)
+                                                             : nk_platform_remove_empty_dir(folder);
+    }
+    if (!done) fprintf(stderr, "[PLAYER_UI_TEST] the install could not be blocked or unblocked\n");
 }
 
 void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *app) {
@@ -1994,6 +2042,8 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
     }
     if (t->mode && app->update.phase != reported) {
         reported = app->update.phase;
+        /* No update job runs while a failure is shown, so its thread never races this. */
+        if (reported == PLAYER_UPDATE_FAILED) s_ui_test_update_failed = true;
         printf("[PLAYER_UI_TEST] update=%s error=%s notice=%d newest=%s zip=%s "
                "install=%s\n",
                player_update_phase_name(app->update.phase),
@@ -2003,6 +2053,23 @@ void player_ui_test_report_update_phase(const PlayerUiTest *t, const PlayerApp *
                app->update.zip_path[0] ? app->update.zip_path : "none",
                app->update.install_dir[0] ? app->update.install_dir : "none");
         fflush(stdout);
+        player_ui_test_block_install(app);
+        /* NK_UI_TEST_UPDATE_CHANGE_ZIP=append or remove: what happens to the downloaded file
+           between its check and Install. */
+        const char *change = getenv("NK_UI_TEST_UPDATE_CHANGE_ZIP");
+        if (change != NULL && app->update.phase == PLAYER_UPDATE_DOWNLOADED) {
+            bool changed;
+            if (strcmp(change, "remove") == 0) {
+                changed = nk_remove_utf8(app->update.zip_path) == 0;
+            } else {
+                FILE *zip = nk_fopen_utf8(app->update.zip_path, "ab");
+                changed = zip != NULL && fputc('x', zip) == 'x';
+                if (zip != NULL && fclose(zip) != 0) changed = false;
+            }
+            if (!changed) {
+                fprintf(stderr, "[PLAYER_UI_TEST] the downloaded update could not be changed\n");
+            }
+        }
     }
 }
 
@@ -2025,7 +2092,8 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                                 bool background_pending) {
     if (!t->mode) return;
     if (t->fake_game_running && app->is_game_running && !app->boot_event_file_path[0] &&
-        player_ui_nk_test_route(g_ui_test_next_ui) == PLAYER_UI_ROUTE_TITLE) {
+        (player_ui_nk_test_route(g_ui_test_next_ui) == PLAYER_UI_ROUTE_TITLE ||
+         getenv("NK_UI_TEST_GAME_EVENTS_IN_LIBRARY"))) {
         const char *events = getenv("NK_UI_TEST_GAME_EVENTS");
         if (events && strlen(events) < sizeof(app->boot_event_file_path) &&
             strlen(events) < sizeof(app->launch_session.boot_event_file_path)) {
@@ -2324,6 +2392,20 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             if (package_builder_parse_progress_line(line, sizeof(line) - 1u, &step))
                 package_builder_apply_event(&app->build_session, &step);
             player_app_set_view(app, VIEW_BUILDING_PACKAGE);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_CARD_OVER_QUESTION) {
+            /* An error card opens over "Add this game build?". ASK_ADD_BUILD=view-over stands for a
+               place that changes the view by itself and leaves the question set. */
+            const PlayerAddBuildAsk asked = app->add_build_ask;
+            player_app_set_error(app, "ANDROID_FILE_FAILED", "Synthetic card", "Synthetic card over the question.",
+                                 "Back", VIEW_LIBRARY);
+            if (scripted_event.user.windowID != 0) app->add_build_ask = asked;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_ASK_ADD_BUILD) {
+            /* A PC has no package inbox: the question opens as a launch that would import, or
+               Replace and play, opens it. The answer runs the player's own code. */
+            player_app_ask_add_build(app, app->selected_game_index,
+                                     scripted_event.user.windowID != 0);
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD) {
             /* A background build leaves the ready Authentic title on screen.
@@ -2677,7 +2759,32 @@ static void player_ui_test_report_list_order(const PlayerApp *app) {
     printf("\n");
 }
 
+/* NK_UI_TEST_CLOCK_STEP_MS=<n>: the launcher's own clock moves n ms with each frame instead of
+   with the computer's time, so keys that arrive one a frame are always n ms apart. */
+static void player_ui_test_step_clock(const PlayerUiTest *t) {
+    const char *text = t->mode ? getenv("NK_UI_TEST_CLOCK_STEP_MS") : NULL;
+    uint64_t step_ms = 0;
+    if (text && g_ui_test_next_ui && player_ui_test_parse_positive_u64(text, &step_ms)) {
+        /* The launcher's own object; only this file sees it as const. */
+        player_ui_nk_hold_clock((PlayerUiNk *)g_ui_test_next_ui,
+                                (double)((uint64_t)t->frame + 1u) * (double)step_ms / 1000.0);
+    }
+}
+
+/* NK_UI_TEST_HOLD_PACKAGE_RETRY=1: a package check that could not start is not tried again by the
+   launcher itself (it does so after 5 s), so only the player's own retry starts another. */
+static void player_ui_test_hold_package_retry(const PlayerUiTest *t, PlayerApp *app) {
+    const char *hold = t->mode ? getenv("NK_UI_TEST_HOLD_PACKAGE_RETRY") : NULL;
+    if (!hold || strcmp(hold, "1") != 0) return;
+    for (int i = 0; i < MAX_LIBRARY_GAMES; i++) {
+        if (app->runtime_package_worker_failures[i].valid)
+            app->runtime_package_worker_failures[i].retry_after_ms = UINT64_MAX;
+    }
+}
+
 void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app) {
+    player_ui_test_step_clock(t);
+    player_ui_test_hold_package_retry(t, app);
     /* The initial draw has already populated the library grid before the scripted frames. */
     if (t->mode && t->frame == 0 && app->active_view == VIEW_LIBRARY) {
         const char *tools = getenv("NK_UI_TEST_TOOLS");
@@ -2841,12 +2948,13 @@ void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Rendere
         player_ui_test_report_queue_text(app);
         player_ui_test_report_leave_text();
         t->frame++;
+        if (app->launch_pending) SDL_AddAtomicInt(&s_ui_test_start_frames, 1);
         player_ui_test_report_list_order(app);
         uint64_t validations = player_app_ui_test_validation_calls();
         validations = validations >= t->frame_validation_count
             ? validations - t->frame_validation_count : validations;
         player_ui_test_report_frame(t->frame, app, renderer,
-                                   running && !app->should_quit,
+                                   running && !app->should_quit, t->frame_started_ns,
                                    SDL_GetTicksNS() - t->frame_started_ns,
                                    validations, invalid_disc_message, t->script_step);
         if (!running || app->should_quit) {
@@ -3153,8 +3261,33 @@ const char *player_ui_test_slow_start_text(void) {
     return getenv("NK_UI_TEST_SLOW_START_MS");
 }
 
+/* NK_UI_TEST_SLOW_START_FRAMES=<n>: the delay is cut into n parts, and each part ends only once
+   the launcher has drawn a frame since it began. A launcher that stops drawing during the start
+   is then found by that, not by how long a frame took. */
 void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
-    if (launch->slow_start_ms > 0u) SDL_Delay(launch->slow_start_ms);
+    const char *text = getenv("NK_UI_TEST_SLOW_START_FRAMES");
+    uint64_t parts = 0;
+    if (launch->slow_start_ms == 0u) return;
+    if (!text || !player_ui_test_parse_positive_u64(text, &parts)) {
+        SDL_Delay(launch->slow_start_ms);
+        return;
+    }
+    for (uint64_t part = 1; part <= parts; ++part) {
+        const int seen = SDL_GetAtomicInt(&s_ui_test_start_frames);
+        const Uint64 give_up = SDL_GetTicks() + 30000u;
+        SDL_Delay((Uint32)(launch->slow_start_ms / parts));
+        while (SDL_GetAtomicInt(&s_ui_test_start_frames) == seen) {
+            if (SDL_GetTicks() >= give_up) {
+                printf("[PLAYER_UI_TEST] slow_start result=FAIL no frame in part %llu of %llu\n",
+                       (unsigned long long)part, (unsigned long long)parts);
+                fflush(stdout);
+                return;
+            }
+            SDL_Delay(5);
+        }
+    }
+    printf("[PLAYER_UI_TEST] slow_start result=PASS parts=%llu\n", (unsigned long long)parts);
+    fflush(stdout);
 }
 
 void player_ui_test_report_held_action_dropped(const PlayerApp *app, const char *disc_id) {
@@ -3270,10 +3403,13 @@ static bool player_ui_test_file_response(const char *path, const char *url,
 static bool player_update_test_open(void *context, const char *url, const char *allowed_hosts,
                                     PackageHttpResponse *out) {
     const char *dir = getenv("NK_UI_TEST_UPDATE_DIR");
+    /* NK_UI_TEST_UPDATE_NEXT_DIR: the answers from the first failed step on. */
+    const char *next = s_ui_test_update_failed ? getenv("NK_UI_TEST_UPDATE_NEXT_DIR") : NULL;
     const char *name = strrchr(url, '/');
     char path[NK_MAX_PATH];
     (void)context;
     (void)allowed_hosts;
+    if (next) dir = next;
     if (!dir || !name) return false;
     /* A busy machine: each download request (not the release list) answers only
        after NK_UI_TEST_UPDATE_REQUEST_DELAY_MS, so a script that waits a fixed
@@ -3380,6 +3516,48 @@ static bool player_adhoc_list_test_open(void *context, const char *url, const ch
 
 PackageHttpOpen player_ui_test_adhoc_list_transport(void) {
     return player_adhoc_list_test_open;
+}
+
+/* NK_UI_TEST_ADHOC_STATUS_READ_MS: a server that takes this long for each 16 bytes. The close says
+   how much of the file was read, so a test sees whether the player ended the request. */
+static bool player_adhoc_status_test_read(void *context, unsigned char *buffer, size_t capacity,
+                                          size_t *bytes_read) {
+    const char *slow = getenv("NK_UI_TEST_ADHOC_STATUS_READ_MS");
+    if (slow) {
+        SDL_Delay((Uint32)strtoul(slow, NULL, 10));
+        if (capacity > 16u) capacity = 16u;
+    }
+    return player_update_test_read(context, buffer, capacity, bytes_read);
+}
+
+static void player_adhoc_status_test_close(void *context) {
+    PlayerUpdateTestResponse *response = (PlayerUpdateTestResponse *)context;
+    printf("[PLAYER_UI_TEST] adhoc_status_closed whole=%d\n", feof(response->file) ? 1 : 0);
+    fflush(stdout);
+    player_update_test_close(context);
+}
+
+/* The servers' player counts (#5842): NK_UI_TEST_ADHOC_STATUS_DIR holds one made-up status file per
+   host, named as the host. A host without one does not answer; nothing goes online. */
+static bool player_adhoc_status_test_open(void *context, const char *url, const char *allowed_hosts,
+                                          PackageHttpResponse *out) {
+    const char *dir = getenv("NK_UI_TEST_ADHOC_STATUS_DIR");
+    char path[NK_MAX_PATH];
+    (void)context;
+    printf("[PLAYER_UI_TEST] adhoc_status_request=%s\n", url ? url : "(none)");
+    fflush(stdout);
+    if (!package_builder_url_allowed(url, allowed_hosts) || !dir || !dir[0]) return false;
+    if (snprintf(path, sizeof(path), "%s/%s", dir, allowed_hosts) >= (int)sizeof(path) ||
+        !nk_platform_file_exists(path) || !player_ui_test_file_response(path, url, out)) {
+        return false;
+    }
+    out->read = player_adhoc_status_test_read;
+    out->close = player_adhoc_status_test_close;
+    return true;
+}
+
+PackageHttpOpen player_ui_test_adhoc_status_transport(void) {
+    return player_adhoc_status_test_open;
 }
 
 /* NK_UI_TEST_ADHOC_LIST_NO_TRANSPORT: the player starts as a build with no HTTPS transport does
