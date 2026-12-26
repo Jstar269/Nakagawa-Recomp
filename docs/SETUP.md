@@ -1200,7 +1200,8 @@ The importer opens only those lists, one per group, and then only the files a li
 Every PSP model gets the same fonts, so it never opens another model's list. A font that both groups have is
 taken once; if the two differ, the later one in the archive counts and the log says so. A list that needs a key Nakagawa
 does not carry stops the import with that key's tag (`PSAR_FONT_DECODE`). Please report the tag: it is not
-private. Only synthetic archives have been tested. No real updater is confirmed.
+private. One real updater is confirmed: 6.20, from a game disc (UCUS98701). Others were tested only with synthetic
+archives.
 
 Only `flash0:/font/jpn0.pgf`, `kr0.pgf` and `ltn0.pgf` through `ltn15.pgf` in that same directory qualify.
 The importer skips other payloads, including the boot loader (IPL), without reading or decrypting them.
