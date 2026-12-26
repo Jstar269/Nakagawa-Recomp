@@ -8977,6 +8977,24 @@
       "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
     },
     {
+      "id": "PSP-HLE-HPRM-002",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["hk-exist", "hk-key-*", "hk-peek-latch-*", "hk-read-latch-*", "hk-power-tick", "hk-random-*", "hk-matrix-*"],
+      "measurement_note": "Measured by one 2026-12-23 (UTC) PSP-3000 launch (system software 6.61, pspver recorded as 6.6.0; custom firmware ARK-5 5.2.0, operator-declared; PSPLink v3.2.1; boot 358, XMB context, after the transport-write preflight) of commit e8f96af26, case hle-hprm-keys: 26 records and the done record, all PASS, acceptance-eligible with 0 blockers. Nothing was plugged into the headphone socket.",
+      "group": "system",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
+      "prx": "hle_hprm_keys.prx",
+      "apis": ["sceHprmPeekCurrentKey", "sceHprmPeekLatch", "sceHprmReadLatch", "sceHprmIsRemoteExist", "sceHprmIsHeadphoneExist", "sceHprmIsMicrophoneExist", "scePowerTick", "sceKernelUtilsMt19937Init", "sceKernelUtilsMt19937UInt", "sceGeGetMtx"],
+      "diagnostic_case_ids": ["hle-hprm-keys"],
+      "case_ids": ["hk-exist", "hk-key-*", "hk-peek-latch-*", "hk-read-latch-*", "hk-power-tick", "hk-random-*", "hk-matrix-*"],
+      "invariant": "Fixed-shape records of return values and written words, each output preset and followed by a guard word; no bad pointer is passed.",
+      "issues": [5678],
+      "risk": "low; reads only, except the probe's own buffers and the idle timer that scePowerTick resets",
+      "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
+    },
+    {
       "id": "PSP-CPU-EDGES-001",
       "status": "implemented",
       "hardware_evidence": "MEASURED",

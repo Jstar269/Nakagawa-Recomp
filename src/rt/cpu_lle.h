@@ -261,10 +261,9 @@ void sr_cpu_lle_get_vectors(
     uint32_t *interrupt,
     uint32_t *bootstrap);
 
-/* Read-only COP0 identities. Defaults are zero: configuration values, never
- * guessed retail values (spec 3.2). */
+/* Read-only COP0 identities (spec 3.2): PRId's default is zero, a configuration value, never a
+ * guessed retail value. Config always reads zero. */
 void sr_cpu_lle_set_prid(uint32_t prid);
-void sr_cpu_lle_set_config(uint32_t config);
 
 /* Restore every LLE knob in this header to its default and leave the INTC
  * unconfigured (for selftests). */

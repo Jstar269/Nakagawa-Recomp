@@ -1910,8 +1910,8 @@ uint32_t sr_display_vcount(void) { return s_vcount; }
  * `<label> <type> <address> [<offset>...]`: start at <address>, and for each <offset> read the
  * guest word there as a pointer and add <offset>. <type> is u8, s8, u16, s16, u32, s32 or f32.
  * At the end of every serviced vblank one CSV row `vblank,<value>...` is appended to
- * SR_SAMPLE_OUT (default samples.csv); a value whose pointer chain leaves readable guest
- * memory is left empty. A spec the reader cannot use stops the run before it starts. Unset,
+ * SR_SAMPLE_OUT (default samples.csv); a value is left empty when any of its reads leaves
+ * readable guest memory or touches VRAM, which could make the renderer read the GPU back. A spec the reader cannot use stops the run before it starts. Unset,
  * nothing is read or written. */
 enum { HLE_SAMPLE_MAX = 32, HLE_SAMPLE_MAX_OFFSETS = 6 };
 typedef struct {
@@ -1997,11 +1997,14 @@ void hle_state_sample_vblank(uint32_t vcount) {
         uint32_t addr = sample->base;
         int ok = 1;
         for (int k = 0; ok && k < sample->offset_count; k++) {
-            ok = sr_guest_span_readable(addr, 4u);
+            ok = sr_guest_span_readable(addr, 4u) && !sr_vram_cpu_span_touches(addr, 4u);
             if (ok) addr = MEM_R32(addr) + sample->offsets[k];
         }
         uint32_t width = sample->type[1] == '8' ? 1u : sample->type[1] == '1' ? 2u : 4u;
-        if (!ok || !sr_guest_span_readable(addr, width)) { fputc(',', s_sample_out); continue; }
+        if (!ok || !sr_guest_span_readable(addr, width) || sr_vram_cpu_span_touches(addr, width)) {
+            fputc(',', s_sample_out);
+            continue;
+        }
         if (strcmp(sample->type, "u8") == 0) fprintf(s_sample_out, ",%u", (unsigned)MEM_R8(addr));
         else if (strcmp(sample->type, "s8") == 0) fprintf(s_sample_out, ",%d", (int)(int8_t)MEM_R8(addr));
         else if (strcmp(sample->type, "u16") == 0) fprintf(s_sample_out, ",%u", (unsigned)MEM_R16(addr));
@@ -2172,7 +2175,23 @@ void sr_enhancement_update_waits(void) {
     (void)ace_pad_plan_wait(ace_pad_plan(), sched_host_now_ns());
 }
 
+/* The logic update in which a guest call was last handed a new button press (contract section
+ * 9.2, runs_on_press). Host state only: nothing the guest reads changes. */
+static uint32_t s_enh_press_update;
+static int s_enh_press_seen;
+
+void sr_enhancement_pad_press_handed(void) {
+    if (!s_enh_updates) return;
+    s_enh_press_update = *s_enh_updates;
+    s_enh_press_seen = 1;
+}
+
+int sr_enhancement_pad_press(void) {
+    return s_enh_press_seen && s_enh_updates && s_enh_press_update == *s_enh_updates;
+}
+
 void sr_enhancement_register_updates(const volatile uint32_t *counter) {
+    s_enh_press_seen = 0;
 #ifdef SR_SDL3VK
     /* Re-registering the same observed counter can legitimately expose a reset to zero. */
     if (counter != s_enh_updates || !g_timing_package_on) s_enh_boundary_seen = 0;

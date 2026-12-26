@@ -592,6 +592,25 @@ not matched yet. The list is derived from a title's code, so keep it with the ti
 build inputs and out of the repository. A changed list is not a Makefile prerequisite, so
 rebuild the title's `_recomp.c` after merging.
 
+**Seeds from an executable's symbols (#3912).** A few discs carry an executable with its symbol table.
+`miss_seeds.py symbols` adds that table's function symbols to a seed list and keeps the seeds the list
+already holds. The build takes and judges the list through `--miss-seeds` as above:
+
+```powershell
+python tools/miss_seeds.py symbols --elf <executable> [--base <hex>] --out <seed list>
+```
+
+It accepts a function symbol only with an aligned start and a nonzero aligned size, inside one allocated
+executable section and the file bytes of exactly one executable segment. Every other symbol is counted under
+one named reason, and accepted plus rejected is the table's total. Two extents that overlap are both left
+out, and a size is never guessed. Code addresses that only a relocation names are counted
+(`relocation_candidates`) and never written. The count reads absolute words, jumps and a LO16 record right
+after its HI16, from the PSP tables and from the standard tables a `-Wl,-q` link keeps. It prints `not-read`
+with the reason when it cannot resolve them, as for a module with PSP relocations but no `--base`. When the
+file has `.debug_frame`, the DWARF ranges are compared with the accepted symbols; a form the reader does not
+know prints `debug_frame not-read` with the reason, and the seeds are still written. `.debug_info` is not
+read. The list and the counts come from the user's own disc, so they stay private like any other seed list.
+
 **Code a game installs at run time (#1933).** Some games copy code into their BSS or heap from their
 own data files and call it. No translation covers that code, so the call stops as
 `target-not-executable`, and no interpreter runs it (the PR #118 floor). Setting
@@ -831,11 +850,12 @@ coverage classes, such as `unverified` and `synthetic`, are defined in [`HLE_COV
 | `SR_GEWATCH_AFTER=N` | Start GE watch after frame N |
 | `SR_GEMATW=1` | Log GE matrix writes |
 | `SR_NO2DZ=1` | Disable 2D Z-buffer |
-| `SR_GPU_STATS=1` | Emit bounded Vulkan submission/batch/texture/snapshot counters without per-submit logging, and a `GEGPU_FALLBACK present` line for each accepted present that handed primitives to the software rasterizer: the primitives the GPU drew and, by reason, those it handed over and their readbacks (#2151), and the color test's by cause (`color_test_cause`, #3283) |
+| `SR_GPU_STATS=1` | Emit bounded Vulkan submission/batch/texture/snapshot counters without per-submit logging, and a `GEGPU_FALLBACK present` line for each accepted present that handed primitives to the software rasterizer: the primitives the GPU drew and, by reason, those it handed over and their readbacks (#2151), and the color test's by cause (`color_test_cause`, #3283). At shutdown, `GEGPU_FALLBACK_SUMMARY` lists cumulative software primitives, readbacks, and estimated cost by reason and color-test cause, highest cost first in each group. It also gives the totals for refused fallbacks, failed targets, and draws past VRAM. |
 | `SR_GPU_TIMESTAMPS=1` | Measure GPU time with Vulkan timestamp queries: each GE command buffer split by op kind (render batch, snapshot copy, upload, readback, other), printed as a `GEGPU_TS` line every 60 presents and a `GEGPU_TS_TOTAL` line at exit, and the presentation blit; with `SR_PERF_FRAMES` the times also fill the `gpu_*` columns. An op on the interlock destination-read path (#2109) takes no snapshot copy, and its time counts as render batch. Ops overlap on the GPU, so the split is an attribution and the sum is the whole execution span. It changes no rendering, guest memory or wait |
 | `SR_GPU_TWIN_COLOR=1\|native\|0\|off` | Developer override of the launch line's `twin` key (the player's "Full 32-bit colour", #2050), for the Vulkan and the software renderer. It wins whenever it is set, so it overrides the player's setting: `1` turns on full 32-bit colour without dither (also when the player left it off), `native` keeps the authentic colour (for identity checks), `0` and `off` turn off a twin the line asked for (the Ace report names `twin` unavailable: SR_GPU_TWIN_COLOR overrides it); unset or empty leaves the choice to the line. Ace Mode only. Any other value is refused. Guest VRAM is unchanged ([ENHANCEMENT_CONTRACT.md 10.11](ENHANCEMENT_CONTRACT.md#1011-full-32-bit-colour-the-host-twin)). Prints `TWIN:` lines at start and exit |
 | `SR_GPU_TWIN_CAPTURE=authentic` | With the twin on, present and capture the authentic image instead of the twin |
 | `SR_GPU_TWIN_DUMP=PREFIX` | `gpu-coherence-selftest` twin-scene: write each shown image as `PREFIX_t<n>_s<scale>.raw` (RGBA) |
+| `SR_GPU_LIVE_SCALE_REF=PATH` | `gpu-coherence-selftest` live-scale cases: `live-scale-ref` writes `PATH.sN` at each fixed render scale N, and `live-scale` checks its changes of scale against them (the harness's `--live-scale-ref`) |
 | `SR_GPU_DEPTH_REF=PATH` | `gpu-coherence-selftest` host-depth case: a run without `depth=32` writes this reference (its depth readback hash), a `depth=32` run at the same scale checks against it (the harness's `--depth-ref`) |
 | `SR_GPU_SSAA_REF=PATH` | `gpu-coherence-selftest` ssaa-edge case: a run without supersampling writes this reference (its guest VRAM hash), a supersampled run at the same scale checks against it (the harness's `--ssaa-ref`) |
 | `SR_GPU_TWIN_REF=PATH` | `gpu-coherence-selftest` twin cases: a twin-off run writes this reference, a twin-on run at the same scale checks against it (the harness's `--twin-ref`) |
@@ -1090,8 +1110,10 @@ first reads each scripted state.
 On the SDL3/Vulkan presenter (the default window) the keyboard a title opens is drawn in the
 game window (`src/rt/osk_overlay.c` for the state, `src/rt/osk_overlay_paint.c` for the
 drawing), and a person answers it with the pad or the keyboard: the d-pad or arrow keys move,
-Cross or Enter types the highlighted key, Circle or Esc cancels, Start or Tab confirms, and
-L/R switch letter case. A physical keyboard also types directly, and Backspace deletes. The
+Cross types the highlighted key, Circle or Esc cancels, Start or Tab confirms, and L/R switch
+letter case. On a physical keyboard a key bound in the input profile acts as its PSP button and
+does not type its letter: by default X is Cross, Z is Circle, Enter is Start, Q and W are L and
+R, and A and S do nothing here. The other keys type directly, and Backspace deletes. The
 field's maximum length and its inputtype (`SceUtilityOskData` at +0x10, PSPSDK layout) limit
 what it accepts. While it is open the title's pad reads nothing, including the sample whose
 press confirms or cancels it, and guest time keeps running. A button still held when the
@@ -1603,7 +1625,8 @@ frames are byte-identical to an ungated run.
 | `0`, negative or non-numeric | either | none: an explicit `0` still disables FBSNAP |
 
 A host refresh of a static framebuffer counts as a present for FBSNAP. The cadence permits at
-most one capture attempt per VBLANK, preserving the filename of the first attempt.
+most one accepted capture per VBLANK, preserving the filename of the first. A request the busy
+capture slot refuses is reported as `SKIPPED` and asked for again at the next present.
 
 `SR_FBSNAP_AFTER` applies in every row, and `SR_FBDUMP` still takes the capture slot when it
 is set. A window whose text does not parse leaves no window active (reported on stderr as
@@ -1695,12 +1718,12 @@ desktop, and at any host speed:
 | --- | --- | --- |
 | Audio queue depth and the waits of `sceAudioOutput*Blocking` | Follow a model that plays 44100 frames a second of guest time from the first push, whether the host has an output device, none, or a mixer that is full or behind. The host mixer only follows: it may drop or pad, never feeds back | The host mixer's depth; no device means open-loop pacing |
 | Host mixer drops | Logged with counts: `audio: host mixer queue is full ...` on the first drop and each time the count doubles, and `AUDIOSTAT_HOST_DROPPED: pushes=<n> frames=<n>` at exit. A host mixer that ran dry logs `audio: host mixer underrun ...` the same way, counted in `underruns=` of `AUDIOSTAT_HOST` | Same |
-| Memory Stick capacity and free space (`sceIoDevctl` `0x02425818`, the savedata size calls) | A fixed, project-chosen (not measured) card: 65535 clusters of 64 sectors of 512 bytes (one cluster short of 2 GiB, so a signed 32-bit byte count stays positive, #3363), minus the clusters (32 KiB) the files under the Memory Stick folder occupy. Saves the run writes use space. The host volume is not read | The same card, with the host volume's free space when that is smaller |
+| Memory Stick capacity and free space (`sceIoDevctl` `0x02425818`, the savedata size calls) | A fixed, project-chosen (not measured) size: 65535 clusters of 64 sectors of 512 bytes (one cluster short of 2 GiB, so a signed 32-bit byte count stays positive, #3363). The free space is that size minus the clusters (32 KiB) the files under the Memory Stick folder occupy, so saves the run writes use space. Once 512 MiB are in use it stays at 1.5 GiB, until the 32 GiB card behind it has less than that free (#5615). The host volume is not read | The same, with the host volume's free space when that is smaller |
 | WLAN MAC address and OpenPSID on fresh user data | Derived from a seed, never random, and not saved: the MAC is unicast with the locally administered bit set (no console's own address is), the OpenPSID is non-zero. The seed is `SR_IDENTITY_SEED`, default `nakagawa-deterministic-profile-v1`. An identity already in the user data is used as it is | Random, saved on first use |
 
 None of these hides a failure: a host disk that really is full still fails the write with a host
-error, and the synthetic identity is never a console's. With or without the flag, the card is also
-the limit: a write that would need more clusters than it has free is refused with the PSP's
+error, and the synthetic identity is never a console's. With or without the flag, the 32 GiB card
+is also the limit: a write that would need more clusters than it has free is refused with the PSP's
 no-space error and a named `MEMSTICK_FULL` line (#3745). A console-bound value still comes only from
 the user's own overlay.
 
@@ -2223,11 +2246,11 @@ clock     f32 0x08a00020 0x1e0    # field 0x1e0 of the object the global at 0x08
 
 At the end of every serviced vblank, at the same point `SR_EXIT_AT_VBLANK` is checked, one CSV
 row `vblank,<value>...` is appended to `SR_SAMPLE_OUT` (default `samples.csv` in the runtime's
-working directory). A value whose pointer chain leaves readable guest memory is left empty. A
-spec line the reader cannot use (unknown type, bad number, more than 32 samples or six offsets)
-stops the run before it starts. Sampling reads guest memory and never writes it, so two runs of
-the same route are comparable. Addresses are guest addresses, so a spec belongs with the private
-route it measures and is never committed.
+working directory). The cell stays empty if any read in the sample touches VRAM or leaves
+readable guest memory. A spec line the reader cannot use (unknown type, bad number, more than 32
+samples or six offsets) stops the run before it starts. Sampling reads guest memory and never
+writes it, so two runs of the same route are comparable. Addresses are guest addresses, so a spec
+belongs with the private route it measures and is never committed.
 
 ### Adding Watches in Code
 
