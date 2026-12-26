@@ -514,6 +514,17 @@ the selftest build (`SR_VIDEOREC_SELFTEST`), so that case runs on every host. Th
 shown, the renderer is not terminal and the next present is shown. These run on desktop
 drivers; they do not show what an Android device does.
 
+## Linear filtering (#6099)
+
+`psp.frag` mixes the four texels itself, in whole numbers, as `ge.c` does: each row's pair at a weight in
+sixteenths, cut to 8 bits, then the two results, cut again (`bilinear_mix`, `ge_bilinear_mix`). That is what a
+PSP does (PSP-GE-EXACT-006: eight pictures of 65,536 pixels, compared by digest in `bilinear-exact`); a Vulkan
+sampler mixes all four at once and rounds as the GPU likes. It holds for every texture from the cache at the guest's own
+size, with its mip levels, and for a picture bound directly, at every render scale. Where both weights are 0, one texel is
+fetched, not four. A replacement of another size, a scaled copy and a host mip chain keep the sampler. `cfg.x` bits 3 to 7
+carry the wrap modes, the two filters and the switch for it. Between two mip levels each level is filtered and cut first; a PSP's
+blend of two flat levels is measured, that order is not.
+
 ## Render scale and render targets read as textures (#2052)
 
 At a render scale above 1x (`SR_GPU_SCALE`, the player's Internal Render Resolution) every render
@@ -541,8 +552,8 @@ into one target and read it back as a texture keep the scale in these cases:
     never bound directly. Each fragment picks its filter from its footprint per guest pixel, as
     `ge.c` does. With different minification and magnification filters the shader fetches every
     sample itself (for nearest the device texel at the guest texel's centre, as below; for linear
-    the four taps), since a Vulkan sampler may judge the footprint another way. A linear tap pair that straddles a repeated texture's seam is
-    fetched and blended in the shader, wrapped in device texels. Rows of the texture below the
+    the four taps), since a Vulkan sampler may judge the footprint another way. The four taps are
+    mixed in the shader, wrapped in device texels, by the PSP's rule (below). Rows of the texture below the
     target's 272 rows read the image's last row.
   - A texture that starts inside the target, at a pixel-aligned offset, is read through that
     offset (`texsize.zw`): `rtt-scale-offset` runs the bloom-like pass with its buffer as a

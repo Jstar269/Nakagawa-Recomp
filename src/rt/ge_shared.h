@@ -160,6 +160,15 @@ static inline void ge_tex_level_pick(int detail16, uint32_t tex_filter, uint32_t
     }
 }
 
+/* The PSP's bilinear filter on one channel: the four texels a (left) and b of the upper row, c and d of the
+ * lower, at the weights fx and fy of the right and the lower ones in 1/16. Each row's pair is mixed and
+ * truncated to 8 bits first, then the two results are mixed and truncated again (PSP-GE-EXACT-006 quad-*, #6099:
+ * eight pictures of 65536 pixels; one truncation at the end is up to 1 too bright). */
+static inline int ge_bilinear_mix(int a, int b, int c, int d, int fx, int fy) {
+    const int top = (a * (16 - fx) + b * fx) >> 4, bottom = (c * (16 - fx) + d * fx) >> 4;
+    return (top * (16 - fy) + bottom * fy) >> 4;
+}
+
 /* The texture function (TEXFUNC, 0xC9): a textured fragment's colour from the vertex colour
  * `v`, the texel `t` and the environment colour `tex_env` (TEXENVCOLOR, 0xCA), each 0..255 per
  * channel, in r, g, b, a order. TEXFUNC bits 0-2 pick the function (0 modulate, 1 decal,

@@ -8817,11 +8817,11 @@ static void build_state(int persp, int sprite, Batch *b) {
         if (filter_variant == 0u) flags |= F_NEAREST;
         b->pc.texsize[0] = (float)g->tex_w;
         b->pc.texsize[1] = (float)g->tex_h;
-        /* Automatic or slope level of detail, per fragment in psp.frag (#1373). Such a state
+        /* The level of detail, in psp.frag for every mode (#1373), which filters the levels itself. Such a state
          * always samples a cached chain: a render target bound directly has no levels. */
-        if (ge_tex_mip_active(g) && tex_lod_per_fragment(g->tex_level_mode)) {
+        if (ge_tex_mip_active(g)) {
             flags |= F_LODFRAG;
-            lodcfg = (g->tex_level_mode == 2u ? 1u : 0u) | (((g->tex_filter >> 1) & 1u) << 1) |
+            lodcfg = (g->tex_level_mode == 2u ? 1u : 0u) | (tex_lod_per_fragment(g->tex_level_mode) ? 0u : 64u) | (((g->tex_filter >> 1) & 1u) << 1) |
                      ((g->tex_max_level & 7u) << 2);
             b->pc.texenv[3] = g->tex_lod_slope;
             b->pc.fogcol[3] = (float)(int)(g->tex_lod_bias * 16.0f);
@@ -9066,7 +9066,13 @@ static void build_state(int persp, int sprite, Batch *b) {
         if (s_cpu_profile) s_cpu_profile_stats.snapshot_requests++;
         if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SNAPSHOT_REQUEST, 1);
     }
-    b->pc.cfg[0] = (int32_t)((g->tex_func & 7) | (pal_shift << 3) | ((uint32_t)flags << 8));
+    /* A texture from the cache: psp.frag's exact filter wraps or clamps and picks the filter itself (exact_level).
+     * A direct bind has its texture's size in texenv.a, and its bits elsewhere. */
+    uint32_t exact = 0u;
+    if (textured && ((flags & F_LODFRAG) || b->pc.texenv[3] == 0.0f))
+        exact = 1u << 7 | (g->tex_wrap & 1u) << 3 | ((g->tex_wrap >> 8) & 1u) << 4 | (g->tex_filter & 1u) << 5 |
+                ((g->tex_filter >> 8) & 1u) << 6;
+    b->pc.cfg[0] = (int32_t)((g->tex_func & 7) | (pal_shift << 3) | exact | ((uint32_t)flags << 8));
 }
 
 /* ---- built-state template (state rebuilt per CHANGE, not per primitive) ------------------ */

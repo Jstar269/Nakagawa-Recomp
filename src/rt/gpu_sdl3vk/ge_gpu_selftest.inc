@@ -15479,6 +15479,153 @@ static int coherence_run_soft_shadow(void) {
 #define RTE_X   200u
 #define RTE_Y   40u
 #define RTE_RED 0xFF0000FFu
+/* bilinear-exact (#6099): PSP-GE-EXACT-006's eight quad-* pictures. A 512 x 256 texture of random texels is drawn in 256 sprites
+ * of 16 x 16 pixels, one for each pair of weights in 1/16, so each pixel is one mix of four texels. The FNV-1a 64 digest
+ * of the 256 x 256 pixels, a word a step, must be the PSP's: on ge.c, on the GPU from a texture in main RAM, and, for
+ * the 8888 pictures, on the GPU from a picture it drew. Then a random 64 x 64 texture with four levels is drawn with linear
+ * filtering at every sixteenth between them, in constant and in automatic mode: the GPU's pixels are ge.c's. */
+#define BLX_TEX 0x08600000u
+#define BLX_DRAWN 0x00100000u
+static uint32_t blx_hash(uint32_t i) {
+    uint32_t x = i * 0x9E3779B9u + 0x165667B1u;
+    x ^= x >> 15; x *= 0x2C1B3C6Du; x ^= x >> 12; x *= 0x297A2D39u;
+    return x ^ (x >> 15);
+}
+static void blx_sprite(uint32_t *vaddr, uint32_t at, float u0, float v0, float u1, float v1, float x0, float y0, float x1, float y1) {
+    const RawSpriteVtx v[2] = { { u0, v0, x0, y0, 0.0f }, { u1, v1, x1, y1, 0.0f } };
+    memcpy(SR_HOST(*vaddr + at * 40u), v, sizeof v);
+}
+static void blx_texture(StpList *l, uint32_t at, uint32_t bufw, uint32_t lw, uint32_t lh, uint32_t fmt, uint32_t filter) {
+    stp_emit(l, 0x1E, 1); stp_emit(l, 0xA0, at & 0xFFFFFFu); stp_emit(l, 0xA8, ((at >> 24) << 16) | bufw);
+    stp_emit(l, 0xB8, lw | lh << 8); stp_emit(l, 0xC0, 0); stp_emit(l, 0xC2, 0); stp_emit(l, 0xC3, fmt);
+    stp_emit(l, 0xC6, filter); stp_emit(l, 0xC7, 0x101u); stp_emit(l, 0xC8, 0); stp_emit(l, 0xC9, 0x103u); stp_emit(l, 0xCB, 0);
+    stp_emit(l, 0x12, 3u | (3u << 7) | (1u << 23));
+}
+/* The digest of picture `k` of the table; `drawn`: its texture is a picture the GPU drew. */
+static int blx_picture(int k, int gpu, int drawn, uint64_t *digest) {
+    static const uint32_t format[4] = { 3u, 2u, 1u, 0u };
+    const uint32_t fmt = format[k / 2];
+    uint32_t vaddr = 0x08060000u;
+    StpList l;
+    coherence_reset_targets();
+    memset(SR_HOST(0x04000000u), 0, 0x180000u);
+    for (uint32_t i = 0; i < 256u * 512u; i++) ((uint32_t *)SR_HOST(0x04000000u))[i] = 0x3C000000u;
+    sr_gpu_vram_dirty(0x04000000u, 0x180000u);
+    for (uint32_t i = 0; i < 512u * 256u; i++) {
+        const uint32_t t = blx_hash(i + (uint32_t)k * 0x100000u);
+        if (fmt == 3u) ((uint32_t *)SR_HOST(BLX_TEX))[i] = t;
+        else ((uint16_t *)SR_HOST(BLX_TEX))[i] = (uint16_t)(t >> 16);
+    }
+    sr_gpu_vram_dirty(BLX_TEX, 512u * 256u * 4u);
+    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+    stp_begin(&l, 0x04000000u | (drawn ? BLX_DRAWN : 0u), 3u, 0);
+    stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x27, 0); stp_emit(&l, 0x28, 0);
+    if (drawn) {
+        blx_texture(&l, BLX_TEX, 512u, 9u, 8u, 3u, 0u);
+        blx_sprite(&vaddr, 0u, 0.0f, 0.0f, 512.0f, 256.0f, 0.0f, 0.0f, 512.0f, 256.0f);
+        stp_emit(&l, 0x01, vaddr & 0xFFFFFFu); stp_emit(&l, 0x04, (6u << 16) | 2u);
+        vaddr += 40u;
+        stp_emit(&l, 0x9C, 0u); stp_emit(&l, 0x9D, 512u | (0x04u << 16));
+    }
+    blx_texture(&l, drawn ? 0x04000000u | BLX_DRAWN : BLX_TEX, 512u, 9u, 8u, fmt, 0x101u);
+    for (uint32_t i = 0; i < 256u; i++) {
+        const float x = (float)(i % 16u * 16u), y = (float)(i / 16u * 16u), wx = (float)(i % 16u) / 16.0f, wy = (float)(i / 16u) / 16.0f;
+        blx_sprite(&vaddr, i, x + wx, y + wy, x + 16.0f + wx, y + 16.0f + wy, x, y, x + 16.0f, y + 16.0f);
+    }
+    stp_emit(&l, 0x01, vaddr & 0xFFFFFFu); stp_emit(&l, 0x04, (6u << 16) | 512u);
+    stp_emit(&l, 0x1E, 0);
+    stp_end(&l);
+    int ok = ge_run_list(0x08040000u, 0) == 0;
+    ge_set_gpu_hooks(&k_hooks);
+    if (gpu) ok = ok && hook_vram_read(0x04000000u, 512u * 256u * 4u);
+    *digest = 0xCBF29CE484222325ull;
+    for (uint32_t y = 0; y < 256u; y++)
+        for (uint32_t x = 0; x < 256u; x++)
+            *digest = (*digest ^ ((const uint32_t *)SR_HOST(0x04000000u))[y * 512u + x]) * 0x100000001B3ull;
+    return ok;
+}
+/* 64 sprites of 16 x 16 pixels at bias i/16 levels, or, automatic, each magnified and minified by its own footprint. */
+static int blx_levels(int automatic, int gpu, uint32_t *out) {
+    uint32_t vaddr = 0x08060000u, at = BLX_TEX;
+    StpList l;
+    coherence_reset_targets();
+    memset(SR_HOST(0x04000000u), 0, 512u * 256u * 4u);
+    sr_gpu_vram_dirty(0x04000000u, 512u * 256u * 4u);
+    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+    stp_begin(&l, 0x04000000u, 3u, 0);
+    stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x27, 0); stp_emit(&l, 0x28, 0);
+    blx_texture(&l, BLX_TEX, 64u, 6u, 6u, 3u, 0x107u | (3u << 16));    /* linear, between levels too; four levels */
+    for (uint32_t level = 0; level < 4u; level++) {
+        const uint32_t side = 64u >> level;
+        for (uint32_t i = 0; i < side * side; i++) ((uint32_t *)SR_HOST(at))[i] = blx_hash(i + (level << 20) + 77u);
+        stp_emit(&l, 0xA0u + level, at & 0xFFFFFFu); stp_emit(&l, 0xA8u + level, ((at >> 24) << 16) | side);
+        stp_emit(&l, 0xB8u + level, (6u - level) | (6u - level) << 8);
+        at += side * side * 4u;
+    }
+    sr_gpu_vram_dirty(BLX_TEX, at - BLX_TEX);
+    stp_emit(&l, 0xC2, 3u << 16); stp_emit(&l, 0xC6, 0x105u | 2u); stp_emit(&l, 0xC7, 0u); stp_emit(&l, 0xCB, 0);
+    for (uint32_t i = 0; i < 64u; i++) {
+        const float x = (float)(i % 16u * 16u), y = (float)(i / 16u * 16u), step = automatic ? 0.5f + (float)i / 8.0f : 1.0f;
+        const float u = (float)(i * 5u % 16u) / 16.0f + (float)(i % 7u) * 3.0f, v = (float)(i * 11u % 16u) / 16.0f + (float)(i % 5u);
+        stp_emit(&l, 0xC8, (automatic ? 0u : 1u) | (automatic ? 0u : i) << 16);
+        blx_sprite(&vaddr, i, u, v, u + 16.0f * step, v + 16.0f * step, x, y, x + 16.0f, y + 16.0f);
+        stp_emit(&l, 0x01, (vaddr + i * 40u) & 0xFFFFFFu); stp_emit(&l, 0x04, (6u << 16) | 2u);
+    }
+    stp_emit(&l, 0xC6, 0u); stp_emit(&l, 0xC2, 0u); stp_emit(&l, 0xC8, 0u); stp_emit(&l, 0x1E, 0);
+    stp_end(&l);
+    int ok = ge_run_list(0x08040000u, 0) == 0;
+    ge_set_gpu_hooks(&k_hooks);
+    if (gpu) ok = ok && hook_vram_read(0x04000000u, 512u * 256u * 4u);
+    for (uint32_t y = 0; y < 64u; y++) memcpy(out + y * 256u, (const uint32_t *)SR_HOST(0x04000000u) + y * 512u, 1024u);
+    return ok;
+}
+static int coherence_run_bilinear_exact(void) {
+    const char *name = "bilinear-exact";
+    if (s_scale != 1) {      /* the pixels read back lie half a device pixel off a PSP's centres */
+        printf("gpu coherence selftest: PASS %-22s scale=%d: nothing to compare with a PSP above 1x\n", name, s_scale);
+        return 1;
+    }
+    static const uint64_t psp[8] = { 0x664cca5f61f375c6ull, 0x628390c4267ae92bull, 0xb59c228d569836f7ull, 0x14abe07fe83d34d2ull,
+                                     0x4797ff069fc79864ull, 0x1aacdc325101d2cdull, 0x5e1158ca4bb0e3a1ull, 0xc3a2ed0db8093ae3ull };
+    static const char *const way[3] = { "ge.c", "the GPU, from main RAM", "the GPU, from a picture it drew" };
+    GeState saved = *s_ge;
+    uint8_t *vram = (uint8_t *)malloc(GEGPU_VRAM_BYTES);
+    uint32_t *px[2] = { (uint32_t *)malloc(256u * 64u * 4u), (uint32_t *)malloc(256u * 64u * 4u) };
+    int ok = vram && px[0] && px[1];
+    if (vram) memcpy(vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES);
+    for (int w = 0; ok && w < 3; w++)
+        for (int k = 0; k < (w == 2 ? 2 : 8); k++) {
+            uint64_t got = 0;
+            if (blx_picture(k, w != 0, w == 2, &got) && got == psp[k]) continue;
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL picture %d on %s: digest %016llx, a PSP's is %016llx\n", name, k, way[w],
+                    (unsigned long long)got, (unsigned long long)psp[k]);
+            ok = 0;
+        }
+    for (int automatic = 0; ok && automatic < 2; automatic++) {
+        unsigned wrong = 0, drawn = 0;
+        const unsigned long long sw0 = s_replay_stats.fallback_prims;
+        ok = blx_levels(automatic, 1, px[0]);
+        const unsigned long long fell = s_replay_stats.fallback_prims - sw0;
+        ok = ok && blx_levels(automatic, 0, px[1]);
+        for (uint32_t i = 0; i < 256u * 64u; i++) {
+            drawn += px[1][i] != 0u;
+            wrong += ((px[0][i] ^ px[1][i]) & 0xFFFFFFu) != 0u;
+        }
+        if (!ok || wrong || fell || drawn < 16000u) {
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL four levels, %s mode: %u of %u pixels are not ge.c's, %llu primitives on "
+                    "ge.c\n", name, automatic ? "automatic" : "constant", wrong, drawn, fell);
+            ok = 0;
+        }
+    }
+    coherence_reset_targets();
+    if (vram) { memcpy(SR_HOST(0x04000000u), vram, GEGPU_VRAM_BYTES); sr_gpu_vram_dirty(0x04000000u, GEGPU_VRAM_BYTES); }
+    *s_ge = saved;
+    free(vram); free(px[0]); free(px[1]);
+    if (ok) printf("gpu coherence selftest: PASS %-22s eight PSP pictures, on ge.c and the GPU, two of them from a drawn picture; "
+                   "four levels as ge.c\n", name);
+    return ok;
+}
+
 static int coherence_run_rtt_edge(void) {
     const char *name = "rtt-edge";
     static const uint32_t quad_rgba[4] = { 0xFF00FF00u, 0xFFFF0000u, 0xFFFFFF00u, 0xFF808000u };
@@ -22333,6 +22480,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "rtt-scale") == 0) return coherence_run_rtt_scale_at(0);
         if (strcmp(only, "rtt-scale-offset") == 0) return coherence_run_rtt_scale_at(1);
         if (strcmp(only, "rtt-edge") == 0) return coherence_run_rtt_edge();
+        if (strcmp(only, "bilinear-exact") == 0) return coherence_run_bilinear_exact();
         if (strcmp(only, "rtt-palette") == 0) return coherence_run_rtt_palette();
         if (strcmp(only, "rtt-depth-alias") == 0) return coherence_run_rtt_depth_alias();
         if (strcmp(only, "rtt-vram-view") == 0) return coherence_run_rtt_vram_view();
@@ -22522,6 +22670,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_rtt_scale_at(0)) ok = 0;
     if (!coherence_run_rtt_scale_at(1)) ok = 0;
     if (!coherence_run_rtt_edge()) ok = 0;
+    if (!coherence_run_bilinear_exact()) ok = 0;
     if (!coherence_run_rtt_palette()) ok = 0;
     if (!coherence_run_rtt_depth_alias()) ok = 0;
     if (!coherence_run_rtt_1x_reads()) ok = 0;

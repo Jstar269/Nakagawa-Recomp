@@ -80,7 +80,8 @@ layout(set = 2, binding = 0) uniform sampler2D u_dst;
  * 16384 per-fragment level of detail (#1373): TEXLEVEL automatic or slope mode, chosen
  * per fragment as ge.c tex_detail16 and ge_tex_level_pick choose it; cfg.y bits 24-31 =
  * slope mode | mipmap-linear << 1 | highest level << 2, texenv.a = TEXLODSLOPE,
- * fogcol.a = the TEXLEVEL bias in 1/16 (the sampler spans every level).
+ * fogcol.a = the TEXLEVEL bias in 1/16 (the sampler spans every level); bit 6 of those: constant mode,
+ * the bias alone.
  * 32768 constant stencil (ge_gpu.c stencil_fixed_alpha): an 8888 stencil state that reads
  * no destination stores bl.z (0-255) as its alpha; u_dst is not read.
  * 65536 full colour (the host twin with Enhanced 32-bit colour, #2050; never set for the
@@ -96,7 +97,8 @@ layout(set = 2, binding = 0) uniform sampler2D u_dst;
  * mips=on only): the bound texture has levels the host built from the game's one, and is
  * sampled with the level-0 texel coordinate's own gradients per device pixel. */
 layout(push_constant) uniform PC {
-    ivec4 cfg;      /* x = texfunc | flags<<8, y = alpha test (func|ref<<8|mask<<16),
+    ivec4 cfg;      /* x = texfunc | flags<<8; for a texture from the cache also U clamp<<3 | V clamp<<4 |
+                       minified linear<<5 | magnified linear<<6 | 1<<7 (exact_level); y = alpha test (func|ref<<8|mask<<16),
                        z = minz, w = maxz */
     vec4  texenv;   /* rgb = GE_TEXENVCOLOR / 255 */
     vec4  fogcol;   /* rgb = GE_FOGCOLOR / 255 */
@@ -177,15 +179,19 @@ int quant_alpha(int a, int fbfmt) {
     return a;
 }
 
-/* One texel of the bound texture as ge.c sample_tex_level reads it, for the color test's exact
+/* One texel of level `level` of the bound texture as ge.c sample_tex_level reads it, for the exact
  * filter: index `i` clamped or wrapped at the texture's size `sz` (ge.c tex_coord), then, for a
  * render target bound directly, moved to its sub-rect at `off` and to the device texel at the
  * centre of the guest texel at render scale `sc`. */
-ivec4 ct_texel(ivec2 i, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim) {
+ivec2 ct_place(ivec2 i, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim) {
     ivec2 w = ivec2(cm.x ? clamp(i.x, 0, sz.x - 1) : (i.x & (sz.x - 1) & 511),
                     cm.y ? clamp(i.y, 0, sz.y - 1) : (i.y & (sz.y - 1) & 511));
-    ivec2 c = clamp((w + off) * sc + ivec2(sc / 2), ivec2(0), lim);
-    return ivec4(texelFetch(u_tex, c, 0) * 255.0 + vec4(0.5));
+    return clamp((w + off) * sc + ivec2(sc / 2), ivec2(0), lim);
+}
+ivec4 ct_fetch(int x, int y, int level) { return ivec4(texelFetch(u_tex, ivec2(x, y), level) * 255.0 + vec4(0.5)); }
+ivec4 ct_texel(ivec2 i, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim, int level) {
+    ivec2 c = ct_place(i, sz, cm, off, sc, lim);
+    return ct_fetch(c.x, c.y, level);
 }
 
 /* The texel coordinate the color test's exact texel is read at. ge.c floors its own coordinate
@@ -202,24 +208,44 @@ ivec4 ct_texel(ivec2 i, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim) {
  * rare one-pixel key flip near a filter step, on draws main sent to ge.c exactly, for keeping them
  * on the GPU. main's nearest path, which reads at the 1/4096-rounded coordinate, already carries
  * the same float noise. */
-vec2 ct_snap(vec2 u) {
+vec2 snap_within(vec2 u, float least) {
     vec2 s = floor(u * 16.0 + vec2(0.5)) / 16.0;
-    vec2 tol = max(abs(u), vec2(1.0)) * (1.0 / 2097152.0);
+    vec2 tol = max(max(abs(u), vec2(1.0)) * (1.0 / 2097152.0), vec2(least));
     return mix(u, s, lessThanEqual(abs(u - s), tol));
 }
+vec2 ct_snap(vec2 u) { return snap_within(u, 0.0); }
+/* The same for the exact filter of every other draw. Its band is at least 2^-15 texel wide: the
+ * interpolation's error follows the primitive's largest coordinate, which a small |u| does not show
+ * (PSP-GE-RASTER-001 wr-w-neg-lin runs from below 0 to above it). */
+vec2 exact_snap(vec2 u) { return snap_within(u, 1.0 / 32768.0); }
 
-/* ge.c sample_level_f's bilinear filter at level 0: taps floor(u - 0.5) and the next texel, the
- * second tap's weight frac(u - 0.5) truncated to 1/16, each channel the 16 x 16-weighted sum
- * divided by 256, truncated. */
-ivec4 ct_bilinear(vec2 uv, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim) {
+/* ge_shared.h ge_bilinear_mix: each row's pair mixed and truncated, then the two results
+ * (PSP-GE-EXACT-006). A sampler mixes all four at once and rounds as the GPU likes. */
+ivec4 bilinear_mix(ivec4 a, ivec4 b, ivec4 c, ivec4 d, ivec2 f) {
+    ivec4 top = (a * (16 - f.x) + b * f.x) >> 4, bottom = (c * (16 - f.x) + d * f.x) >> 4;
+    return (top * (16 - f.y) + bottom * f.y) >> 4;
+}
+
+/* ge.c sample_level_f's bilinear filter: taps floor(u - 0.5) and the next texel, the second tap's
+ * weight frac(u - 0.5) truncated to 1/16. */
+ivec4 ct_bilinear(vec2 uv, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim, int level) {
     ivec2 q = ivec2(floor((uv - vec2(0.5)) * 16.0));
     ivec2 i0 = q >> 4, f = q & 15;
-    ivec4 t00 = ct_texel(i0, sz, cm, off, sc, lim);
-    ivec4 t10 = ct_texel(i0 + ivec2(1, 0), sz, cm, off, sc, lim);
-    ivec4 t01 = ct_texel(i0 + ivec2(0, 1), sz, cm, off, sc, lim);
-    ivec4 t11 = ct_texel(i0 + ivec2(1, 1), sz, cm, off, sc, lim);
-    return (t00 * ((16 - f.x) * (16 - f.y)) + t10 * (f.x * (16 - f.y)) +
-            t01 * ((16 - f.x) * f.y) + t11 * (f.x * f.y)) >> 8;
+    ivec2 p = ct_place(i0, sz, cm, off, sc, lim);
+    ivec4 t = ct_fetch(p.x, p.y, level);
+    if (f == ivec2(0)) return t;             /* one texel to one pixel: most 2D art and text */
+    ivec2 n = ct_place(i0 + ivec2(1), sz, cm, off, sc, lim);
+    return bilinear_mix(t, ct_fetch(n.x, p.y, level), ct_fetch(p.x, n.y, level), ct_fetch(n.x, n.y, level), f);
+}
+
+/* Level `level` of a texture from the cache at the level-0 coordinate `uv`, as ge.c sample_level_f
+ * reads it. Each level halves the one above, so scaling the coordinate is exact. */
+ivec4 exact_level(vec2 uv, int level, bool linear) {
+    ivec2 whole = ivec2(pc.texsize.xy), sz = max(whole >> level, ivec2(1));
+    vec2 p = exact_snap(uv * (vec2(sz) / vec2(whole)));
+    bvec2 cm = bvec2(((pc.cfg.x >> 3) & 1) != 0, ((pc.cfg.x >> 4) & 1) != 0);
+    ivec2 lim = textureSize(u_tex, level) - ivec2(1);
+    return linear ? ct_bilinear(p, sz, cm, ivec2(0), 1, lim, level) : ct_texel(ivec2(floor(p)), sz, cm, ivec2(0), 1, lim, level);
 }
 
 void main() {
@@ -266,6 +292,7 @@ void main() {
              * outer half takes the edge pixel's own coordinate instead of reaching past it. */
             if (v_uvbox.x <= v_uvbox.z) uv.x = clamp(uv.x, v_uvbox.x, v_uvbox.z);
             if (v_uvbox.y <= v_uvbox.w) uv.y = clamp(uv.y, v_uvbox.y, v_uvbox.w);
+            vec2 uv_raw = uv;
             vec2 uv_ct = ct_snap(uv);   /* the coordinate the color test's exact texel takes */
             uv = floor(uv * 4096.0 + vec2(0.5)) / 4096.0;
             /* Flags bits 17-19: the bound texture is a scaled copy of the guest's (texture
@@ -298,7 +325,11 @@ void main() {
              * path takes (the guest texel's centre, so one device texel per guest texel), the four
              * taps for linear. */
             bool rtt_box = (flags & 16384) == 0 && pc.texenv.a > 0.0;
-            bool rtt_seam = false, rtt_near = false;
+            bool rtt_seam = false, rtt_near = false, rtt_one = false;
+            /* A texture from the cache at the guest's own size is filtered here as ge.c filters it. A
+             * replacement of another size, a scaled copy and a host chain keep the sampler. */
+            bool exact = !rtt_box && ((pc.cfg.x >> 7) & 1) != 0 && tscale == 1 && (flags & 8388608) == 0 &&
+                         textureSize(u_tex, 0) == min(ivec2(pc.texsize.xy), ivec2(512));
             ivec2 rtt_c0 = ivec2(0), rtt_c1 = ivec2(0);
             vec2 rtt_f = vec2(0.0), rtt_gdx = vec2(0.0), rtt_gdy = vec2(0.0);
             if (rtt_box) {
@@ -323,7 +354,8 @@ void main() {
                 } else {
                     vec2 lo = vec2(0.5 / sc), hi = tsz - vec2(0.5 / sc);
                     uv = mix(uv - tsz * floor(uv / tsz), clamp(uv, lo, hi), clampm);
-                    rtt_seam = mixed || any(lessThan(uv, lo)) || any(greaterThan(uv, hi));
+                    rtt_one = sc == 1.0;
+                    rtt_seam = !rtt_one;
                     if (rtt_seam) {
                         vec2 n = tsz * sc, p = uv * sc - vec2(0.5), i0 = floor(p);
                         rtt_f = p - i0;
@@ -336,7 +368,7 @@ void main() {
             uv += pc.texsize.zw;
             vec4 t;
             if (rtt_box) {
-                t = (rtt_near || rtt_seam) ? vec4(0.0)    /* fetched below */
+                t = (rtt_near || rtt_seam || rtt_one) ? vec4(0.0)    /* fetched below */
                                            : textureGrad(u_tex, uv / pc.texsize.xy, rtt_gdx, rtt_gdy) * 255.0;
             } else if ((flags & 16384) != 0) {
                 /* ge.c tex_detail16: automatic mode is log16 of the footprint (the larger
@@ -349,23 +381,31 @@ void main() {
                  * sampler on it while nearest mipmap mode stays on level 0. */
                 int lcfg = (pc.cfg.y >> 24) & 0xFF, lmax = (lcfg >> 2) & 7;
                 int detail16 = int(pc.fogcol.a);
-                if ((lcfg & 1) != 0) {
+                if ((lcfg & 64) != 0) {
+                    /* constant mode: the bias alone */
+                } else if ((lcfg & 1) != 0) {
                     detail16 += 16 + lod_log16(pc.texenv.a) - lod_log16(v_rw);
                 } else {
                     vec2 u0 = v_uv / rw;
                     vec2 dx = (duv_dx - u0 * drw_dx) / rw, dy = (duv_dy - u0 * drw_dy) / rw;
                     detail16 += lod_log16(sqrt(max(dot(dx, dx), dot(dy, dy))));
                 }
-                float lod = 0.0;
+                int level = 0, frac = 0;
                 if (detail16 > 0) {
-                    int level, frac = 0;
                     if ((lcfg & 2) != 0) { level = detail16 >> 4; frac = detail16 & 15; }
                     else                 level = (detail16 + 8) >> 4;
                     if (level >= lmax) { level = lmax; frac = 0; }
-                    lod = float(level) + float(frac) / 16.0;
-                    if (lod == 0.0) lod = 0.25;
                 }
-                t = textureLod(u_tex, uv / pc.texsize.xy, lod) * 255.0;
+                if (exact) {
+                    bool linear = ((pc.cfg.x >> (detail16 > 0 ? 5 : 6)) & 1) != 0;
+                    ivec4 s = exact_level(uv_raw, level, linear);
+                    if (frac > 0) s = (s * (16 - frac) + exact_level(uv_raw, level + 1, linear) * frac) >> 4;
+                    t = vec4(s);
+                } else {
+                    float lod = float(level) + float(frac) / 16.0;
+                    if (detail16 > 0 && lod == 0.0) lod = 0.25;
+                    t = textureLod(u_tex, uv / pc.texsize.xy, lod) * 255.0;
+                }
             } else if ((flags & 8388608) != 0) {
                 /* A host-built chain: the footprint of this device pixel, by the quotient rule
                  * from the derivatives taken above before any discard (explicit gradients need
@@ -376,6 +416,19 @@ void main() {
                 vec2 gs = 1.0 / (rw * lod_scale * pc.texsize.xy);
                 vec2 gdx = (duv_dx - u0 * drw_dx) * gs, gdy = (duv_dy - u0 * drw_dy) * gs;
                 t = textureGrad(u_tex, uv / pc.texsize.xy, gdx, gdy) * 255.0;
+            } else if (exact && (flags & 64) == 0) {
+                /* ge.c shade: minified when the larger squared length of the coordinate's derivatives
+                 * exceeds 1. Above 1x they are taken per device pixel, as a sampler takes them, so a
+                 * texture shown larger than its texels is magnified. Only two different filters need it. */
+                int two = (pc.cfg.x >> 5) & 3;
+                bool linear = two != 0;
+                if (two == 1 || two == 2) {
+                    vec2 u0 = v_uv / rw;
+                    float per = rw * lod_scale;
+                    vec2 fdx = (duv_dx - u0 * drw_dx) / per, fdy = (duv_dy - u0 * drw_dy) / per;
+                    linear = (max(dot(fdx, fdx), dot(fdy, fdy)) > 1.0) == (two == 1);
+                }
+                t = vec4(exact_level(uv_raw, 0, linear));
             } else if (v_uvbox.x <= v_uvbox.z || v_uvbox.y <= v_uvbox.w) {
                 /* A clamped primitive (through mode, so rw is 1) takes its footprint from the
                  * unclamped coordinate: a clamped band has the same minification or
@@ -386,12 +439,19 @@ void main() {
                 t = texture(u_tex, uv / pc.texsize.xy) * 255.0;
             }
             if (rtt_near) t = texelFetch(u_tex, rtt_c0, 0) * 255.0;
+            if (rtt_one)
+                t = vec4(ct_bilinear(exact_snap(uv_raw), ivec2(pc.texenv.a, pc.fogcol.a),
+                                     bvec2(((pc.cfg.y >> 24) & 1) != 0, ((pc.cfg.y >> 25) & 1) != 0), ivec2(pc.texsize.zw), 1,
+                                     textureSize(u_tex, 0) - ivec2(1), 0));
             if (rtt_seam) {
-                vec4 t00 = texelFetch(u_tex, ivec2(rtt_c0.x, rtt_c0.y), 0);
-                vec4 t10 = texelFetch(u_tex, ivec2(rtt_c1.x, rtt_c0.y), 0);
-                vec4 t01 = texelFetch(u_tex, ivec2(rtt_c0.x, rtt_c1.y), 0);
-                vec4 t11 = texelFetch(u_tex, ivec2(rtt_c1.x, rtt_c1.y), 0);
-                t = mix(mix(t00, t10, rtt_f.x), mix(t01, t11, rtt_f.x), rtt_f.y) * 255.0;
+                /* Above 1x: the same rule between device texels. The guest coordinate is a whole
+                 * number of sixteenths, so the weights are too. */
+                vec4 half_up = vec4(0.5);
+                t = vec4(bilinear_mix(ivec4(texelFetch(u_tex, ivec2(rtt_c0.x, rtt_c0.y), 0) * 255.0 + half_up),
+                                      ivec4(texelFetch(u_tex, ivec2(rtt_c1.x, rtt_c0.y), 0) * 255.0 + half_up),
+                                      ivec4(texelFetch(u_tex, ivec2(rtt_c0.x, rtt_c1.y), 0) * 255.0 + half_up),
+                                      ivec4(texelFetch(u_tex, ivec2(rtt_c1.x, rtt_c1.y), 0) * 255.0 + half_up),
+                                      ivec2(rtt_f * 16.0 + vec2(0.5))));
             }
             /* A direct bind read as CLUT32 (cfg.y bit 28, nearest only): the texel's four bytes are
              * the index, R lowest as in guest VRAM; cfg.x bits 3-7 hold CLUTFORMAT's shift, and
@@ -420,8 +480,8 @@ void main() {
                     ivec2 off = rtt_box ? ivec2(pc.texsize.zw) : ivec2(0);
                     int sc = rtt_box ? max(pc.bl.y, 1) : 1;
                     ivec2 lim = textureSize(u_tex, 0) - ivec2(1);
-                    ti = (flags & 64) != 0 ? ct_texel(ivec2(floor(uv_ct)), isz, cm, off, sc, lim)
-                                           : ct_bilinear(uv_ct, isz, cm, off, sc, lim);
+                    ti = (flags & 64) != 0 ? ct_texel(ivec2(floor(uv_ct)), isz, cm, off, sc, lim, 0)
+                                           : ct_bilinear(uv_ct, isz, cm, off, sc, lim, 0);
                 }
                 ivec4 vi = ivec4(v + vec4(0.5));
                 bool dbl = (flags & 4) != 0;

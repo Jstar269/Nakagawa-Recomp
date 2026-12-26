@@ -1993,6 +1993,49 @@ static void test_ge_wide_fill(void) {
  * high, is written in place on the frame, and its wing pass draws only the left wing: canvas
  * columns 0 to WIDE_D - 1 take its colour and keep their alpha, and guest VRAM must equal what
  * Fill off leaves, beyond the sprite's 32 columns too. */
+/* Bilinear filtering's rounding (#6099): PSP-GE-EXACT-006's eight quad-* pictures. Each of the 256 x 256 pixels mixes four
+ * random texels at one of the 256 weight pairs, and the picture's FNV-1a 64 digest, a word a step, must be the PSP's. */
+#define BLX_TEX 0x08600000u
+static uint32_t blx_hash(uint32_t i) {
+    uint32_t x = i * 0x9E3779B9u + 0x165667B1u;
+    x ^= x >> 15; x *= 0x2C1B3C6Du; x ^= x >> 12; x *= 0x297A2D39u;
+    return x ^ (x >> 15);
+}
+static void test_ge_bilinear_psp(void) {
+    static const uint64_t psp[8] = { 0x664CCA5F61F375C6ull, 0x628390C4267AE92Bull, 0xB59C228D569836F7ull, 0x14ABE07FE83D34D2ull,
+                                     0x4797FF069FC79864ull, 0x1AACDC325101D2CDull, 0x5E1158CA4BB0E3A1ull, 0xC3A2ED0DB8093AE3ull };
+    static const uint32_t format[4] = { 3u, 2u, 1u, 0u };
+    uint32_t *fb = (uint32_t *)SR_HOST(0x04100000u);
+    for (uint32_t k = 0; k < 8u; k++) {
+        for (uint32_t i = 0; i < 512u * 256u; i++) {
+            const uint32_t t = blx_hash(i + k * 0x100000u);
+            fb[i] = 0x3C000000u;
+            if (format[k / 2u] == 3u) ((uint32_t *)SR_HOST(BLX_TEX))[i] = t;
+            else ((uint16_t *)SR_HOST(BLX_TEX))[i] = (uint16_t)(t >> 16);
+        }
+        s_pc = LIST_WIDE;
+        W(0x13, 0u); W(0x9C, 0x100000u); W(0x9D, 512u); W(0xD2, 3u); W(0xD4, 0u); W(0xD5, (255u << 10) | 255u);
+        for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);
+        W(0xD3, 0u); W(0xE7, 1u); W(0xE8, 0u); W(0xE9, 0u); W(0x1E, 1u); W(0xC0, 0u); W(0xC2, 0u); W(0xC3, format[k / 2u]);
+        W(0xA0, BLX_TEX & 0x00FFFFFFu); W(0xA8, ((BLX_TEX >> 8) & 0x000F0000u) | 512u); W(0xB8, 9u | (8u << 8));
+        W(0xC6, 0x101u); W(0xC7, 0x101u); W(0xC8, 0u); W(0xC9, 0x103u); W(0xCB, 0u);
+        for (uint32_t i = 0; i < 256u; i++) {
+            const float x = (float)(i % 16u * 16u), y = (float)(i / 16u * 16u), wx = (float)(i % 16u) / 16.0f, wy = (float)(i / 16u) / 16.0f;
+            const float v[10] = { x + wx, y + wy, x, y, 0.0f, x + 16.0f + wx, y + 16.0f + wy, x + 16.0f, y + 16.0f, 0.0f };
+            memcpy(SR_HOST(WIDE_VERTS + i * 40u), v, sizeof v);
+        }
+        W(0x12, 0x00800183u); W(0x10, (WIDE_VERTS >> 8) & 0x000F0000u); W(0x01, WIDE_VERTS & 0x00FFFFFFu);
+        W(0x04, (6u << 16) | 512u); W(0x1E, 0u); W(0x0C, 0u);
+        expect(ge_run_list(LIST_WIDE, 0) == 0, "bilinear_psp", "a list did not reach END");
+        uint64_t digest = 0xCBF29CE484222325ull;
+        for (uint32_t y = 0; y < 256u; y++)
+            for (uint32_t x = 0; x < 256u; x++) digest = (digest ^ fb[y * 512u + x]) * 0x100000001B3ull;
+        char what[96];
+        snprintf(what, sizeof what, "picture %" PRIu32 ": digest %016" PRIx64 ", a PSP's is %016" PRIx64, k, digest, psp[k]);
+        expect(digest == psp[k], "bilinear_psp", what);
+    }
+}
+
 static void test_ge_wide_rgb_clear(void) {
     const char *scenario = "wide_rgb_clear";
     const uint32_t through = (7u << 2) | (3u << 7) | (1u << 23);
@@ -6212,6 +6255,7 @@ int main(int argc, char **argv) {
     test_ge_immediate_stream();
     test_ge_wide_fill();
     test_ge_wide_rgb_clear();
+    test_ge_bilinear_psp();
     test_ge_wide_raster_timing();
     test_ge_raster_stride_bounds();
     test_ge_aa_lines();
