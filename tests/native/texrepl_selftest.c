@@ -76,17 +76,12 @@
 #ifndef NK_SORT_COUNT_COMPARES
 #error "build with -DNK_SORT_COUNT_COMPARES (mk/selftests.mk texrepl-selftest): the sort cells count comparisons"
 #endif
-/* The most the largest image's data may take to refuse when it is all empty dynamic blocks, the
- * bound of the other work cells. With the dynamic-block budget (NK_INFLATE_DYNAMIC_FREE) it takes
- * 77 ms in the Windows build (-O2) and 76 ms under AddressSanitizer (-O1) in WSL; before, 3.1 to
- * 3.4 s and 9.1 to 12.9 s. */
-#define NK_PNG_WORK_SECONDS 2.0
 /* The most the largest image may take to decode with every dynamic block the budget allows
  * (524,384 at one per 64 bytes). Its work is pinned exactly by the table count the cell checks; this
- * bound only catches a block grown dearer. Measured: 722 ms in the Windows build (-O2) and 2.05 s
- * under AddressSanitizer (-O1) in WSL, so a slow or loaded hosted runner (the coverage build, -j2)
- * stays well inside it. */
-#define NK_PNG_ALLOWED_SECONDS 5.0
+ * bound only catches a block grown many times dearer. Measured: 722 ms in the Windows build (-O2)
+ * and 2.05 s under AddressSanitizer (-O1) in WSL. It is wall-clock time, and a host full of other
+ * builds took 6.9 s for the same work (#3607), so the bound leaves room for that. */
+#define NK_PNG_ALLOWED_SECONDS 30.0
 #ifndef NK_INFLATE_COUNT_BUILDS
 #error "build with -DNK_INFLATE_COUNT_BUILDS (mk/selftests.mk texrepl-selftest): the work cells count code tables"
 #endif
@@ -1364,6 +1359,15 @@ static void mem_now(double *ws_mib, double *peak_mib) {
 #endif
 
 /* ------------------------------------------------------------------------------ open timing */
+
+/* The most a cell whose work is counted may take on the wall clock. The counts hold the work; this only
+ * ends a run whose steps have grown many times dearer, and leaves room for a host full of other builds:
+ * hosted runners stall for 3 s (#3607). */
+#define NK_WORK_BACKSTOP_SECONDS 30.0
+#ifndef NK_TEXREPL_TEST_HOOKS
+#error "build with -DNK_TEXREPL_TEST_HOOKS (mk/selftests.mk texrepl-selftest): the work cells count bytes and images"
+#endif
+extern unsigned long long nk_texrepl_test_png_bytes, nk_texrepl_test_evict_looks;   /* texrepl.c */
 
 #ifdef NK_TEXREPL_TEST_HOOKS
 /* Seconds on the host's monotonic clock. */
@@ -3085,19 +3089,25 @@ static void test_png_work(void) {
         free(z.d);
         uint32_t *px = NULL;
         int w = 0, h = 0;
+        nk_inflate_table_builds = 0;
         const double t0 = wall_s();
         const int ok = nk_texrepl_decode_png(png, n, 0, &px, &w, &h, why, sizeof(why));
         const double t = wall_s() - t0;
-        CHECK(!ok && strstr(why, "more than 2 can need") && t < 2.0, "64 MiB of empty %s blocks in a 1x1 PNG: %d in %.2f s, '%s'",
-              dyn ? "dynamic" : "fixed", ok, t, why);
+        CHECK(!ok && strstr(why, "more than 2 can need") && nk_inflate_table_builds == 0,
+              "64 MiB of empty %s blocks in a 1x1 PNG: %d, %llu tables, '%s'",
+              dyn ? "dynamic" : "fixed", ok, nk_inflate_table_builds, why);
         printf("png work: 64 MiB of empty %s blocks in a 1x1 PNG refused in %.1f ms\n", dyn ? "dynamic" : "fixed", t * 1e3);
         free(px);
         free(png);
     }
-    {   /* 5.6 million empty ancillary chunks before a good 1x1 image's data */
+    /* Empty ancillary chunks before a good 1x1 image's data: 20,000, then 5.6 million. The few come first: a
+     * walk from the start for each chunk ends there within a second and fails by its count, where with the
+     * many it would run for hours. */
+    int walked_once = 1;
+    for (int many = 0; many < 2 && walked_once; many++) {
         Bw one = { 0 }, pre = { 0 };
         png_chunk_out(&one, "aaaa", NULL, 0);
-        const size_t count = ((size_t)64 << 20) / 12u - 8u;
+        const size_t count = many ? ((size_t)64 << 20) / 12u - 8u : 20000u;
         pre.cap = count * 12u;
         pre.d = (uint8_t *)malloc(pre.cap);
         for (size_t i = 0; i < count; i++) memcpy(pre.d + i * 12u, one.d, 12u);
@@ -3107,10 +3117,16 @@ static void test_png_work(void) {
         uint8_t *png = png_with_idat(1, 1, 8, 0, &pre, z.d, z.n, &n);
         uint32_t *px = NULL;
         int w = 0, h = 0;
+        nk_texrepl_test_png_bytes = 0;
         const double t0 = wall_s();
         const int ok = nk_texrepl_decode_png(png, n, 0, &px, &w, &h, why, sizeof(why));
         const double t = wall_s() - t0;
-        CHECK(ok && w == 1 && h == 1 && t < 2.0, "%zu empty chunks before a 1x1 image: %d in %.2f s, '%s'", count, ok, t, why);
+        /* Every byte is read once: all but the 8-byte signature, then IHDR's width and height and the image
+         * data's Adler-32 as numbers. */
+        walked_once = nk_texrepl_test_png_bytes == n + 4u;
+        CHECK(ok && w == 1 && h == 1 && walked_once && t < NK_WORK_BACKSTOP_SECONDS,
+              "%zu empty chunks before a 1x1 image: %d in %.2f s, %llu bytes read of a file of %zu, '%s'", count, ok, t,
+              nk_texrepl_test_png_bytes, n, why);
         printf("png work: %zu empty chunks (%.0f MiB) checked in %.1f ms\n", count, n / 1048576.0, t * 1e3);
         free(px);
         free(png);
@@ -3158,9 +3174,10 @@ static void test_png_work(void) {
         free(g.d);
         free(z.d);
     }
-    {   /* within the bound, the most work an image can ask for: the largest image's data, 9/8 of what
-         * it unpacks to, all empty dynamic blocks. Measured, and bounded by a few times an honest
-         * decode of that size. */
+    {   /* The largest image's data, 9/8 of what it unpacks to, all empty dynamic blocks.
+         * They write nothing, so only the 64 free blocks build tables, three each. The count is
+         * written out: taken from NK_INFLATE_DYNAMIC_FREE, it would rise with a larger allowance
+         * and pass however long the refusal takes. */
         const size_t raw_n = (1u + 2048u * 8u) * 2048u;
         Bw z = empty_blocks(raw_n + raw_n / 8u + 64u - 32u, 1, raw1, 0);
         size_t n = 0;
@@ -3168,11 +3185,14 @@ static void test_png_work(void) {
         free(z.d);
         uint32_t *px = NULL;
         int w = 0, h = 0;
+        nk_inflate_table_builds = 0;
         const double t0 = wall_s();
         const int ok = nk_texrepl_decode_png(png, n, 0, &px, &w, &h, why, sizeof(why));
         const double t = wall_s() - t0;
-        CHECK(!ok && strstr(why, "does not unpack (more dynamic blocks than its output needs)") && t < NK_PNG_WORK_SECONDS,
-              "%.1f MiB of empty dynamic blocks in a 2048x2048 RGBA16 PNG: %d in %.2f s, '%s'", n / 1048576.0, ok, t, why);
+        CHECK(!ok && strstr(why, "does not unpack (more dynamic blocks than its output needs)") &&
+                  nk_inflate_table_builds == 192u,
+              "%.1f MiB of empty dynamic blocks in a 2048x2048 RGBA16 PNG: %d, %llu tables, '%s'",
+              n / 1048576.0, ok, nk_inflate_table_builds, why);
         printf("png work: the largest image's data, %.1f MiB of empty dynamic blocks, refused in %.0f ms\n", n / 1048576.0,
                t * 1e3);
         free(px);
@@ -3180,7 +3200,7 @@ static void test_png_work(void) {
     }
     {   /* the most dynamic blocks the budget lets the largest image have: the 64 free ones first,
          * then after every 64 bytes it writes (a fixed block of matches) one more, 524,384 in all;
-         * then the image decodes. Measured, and bounded like the cell above. */
+         * then the image decodes. Measured, and bounded by NK_PNG_ALLOWED_SECONDS. */
         const size_t raw_n = (1u + 2048u * 8u) * 2048u;
         Bw z = { 0 };
         bw_byte(&z, 0x78);
@@ -3239,7 +3259,8 @@ static void test_png_work(void) {
  * again is decoded after twice as many lookups each time, so 1,000 lookups cost it 10 decodes. Every
  * lookup is either a hit (a decode, or the image still held) or deferred.
  * Eviction takes the least recently used image from a list: 40,000 held 1x1 images all make room
- * for one at once, where a scan of every image for each would take 1.6 billion steps. A DEFLATE ZIP
+ * for one at once and each is looked at once, where a scan of every image for each would take 1.6
+ * billion looks. A DEFLATE ZIP
  * entry's read counts its packed bytes beside the file in decode_peak. */
 static void test_cache_churn(void) {
     char dir[512], path[600], err[256] = "";
@@ -3304,14 +3325,16 @@ static void test_cache_churn(void) {
                 held += lookup_unpin(p, id, 0);
             }
             const NkTexReplId bid = { 0x08910000u, 3u, 0x0101u, 0u, 0xffffffffu };
+            nk_texrepl_test_evict_looks = 0;
             const double t0 = wall_s();
             const int got = lookup_unpin(p, bid, 0);
             const double t = wall_s() - t0;
             NkTexReplStats st;
             nk_texrepl_stats(p, &st);
-            CHECK(held == (int)kN && got && st.evicted == kN && t < 0.25,
-                  "40,000 held, then one needing their room: %d held, %d, %llu evicted in %.3f s", held, got,
-                  (unsigned long long)st.evicted, t);
+            CHECK(held == (int)kN && got && st.evicted == kN && nk_texrepl_test_evict_looks == kN &&
+                      t < NK_WORK_BACKSTOP_SECONDS,
+                  "40,000 held, then one needing their room: %d held, %d, %llu evicted, %llu looked at in %.3f s", held,
+                  got, (unsigned long long)st.evicted, nk_texrepl_test_evict_looks, t);
             printf("cache churn: 40000 held 1x1 images evicted for one 200x200 in %.1f ms\n", t * 1e3);
             nk_texrepl_close(p);
         }

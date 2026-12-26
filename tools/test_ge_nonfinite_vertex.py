@@ -185,7 +185,7 @@ static const float kIdent44[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
 
 static float from_bits(uint32_t b) { float f; memcpy(&f, &b, 4); return f; }
 
-static void emit_list(uint32_t list, const float *bone, int nrm_nan) {
+static void emit_list(uint32_t list, const float *bone, int nrm_nan, int probe_corner) {
     s_pc = list;
     W(0x14, 0);                       /* ORIGIN: offset := this word */
     W(0x10, 0);                       /* BASE */
@@ -207,7 +207,8 @@ static void emit_list(uint32_t list, const float *bone, int nrm_nan) {
     W(0xB8, (6u << 8) | 6u);
     W(0xC3, 3);
     W(0x42, f24(240.0f)); W(0x43, f24(136.0f)); W(0x44, f24(1000.0f));
-    W(0x45, f24(240.0f)); W(0x46, f24(136.0f)); W(0x47, f24(30000.0f));
+    W(0x45, f24(probe_corner ? 120.0f : 240.0f));
+    W(0x46, f24(probe_corner ? 68.0f : 136.0f)); W(0x47, f24(30000.0f));
     W(0x4C, 0); W(0x4D, 0);
     mat_upload(0x3A, 0x3B, kIdent43, 12);   /* WORLD */
     mat_upload(0x3C, 0x3D, kIdent43, 12);   /* VIEW */
@@ -470,7 +471,7 @@ int main(int argc, char **argv) {
     else if (strcmp(mode, "patchnan") == 0)
         emit_patch_list(LIST1, bone);
     else
-        emit_list(LIST1, bone, strcmp(mode, "nannormal") == 0);
+        emit_list(LIST1, bone, strcmp(mode, "nannormal") == 0, strcmp(mode, "tridec") == 0);
     if (with_gpu) hook_register();
     clear_fb();
     ge_set_frame(60);
@@ -672,16 +673,29 @@ class TestNonFiniteVertex(unittest.TestCase):
         # each probe, so the silent run is not silent for want of a draw.
         for mode, tag in (("pixwhospr", "SPRITE"), ("pixwhoclr", "CLEARSPR")):
             with self.subTest(mode=mode):
-                quiet = _run(self.exe, mode)
-                self.assertEqual(quiet.returncode, 0, quiet.stdout + quiet.stderr)
-                self.assertIn("DONE", quiet.stdout)
-                self.assertGreater(_out(quiet, "LIT"), 0, "the sprite must still draw")
-                self.assertNotIn("PIXWHO", quiet.stderr,
-                                 "an unarmed probe printed a PIXWHO line")
+                for probe in ({}, {"SR_PIXWHO": "2"}, {"SR_PIXWHO": "2,-1"}):
+                    with self.subTest(probe=probe):
+                        quiet = _run(self.exe, mode, extra_env=probe)
+                        self.assertEqual(quiet.returncode, 0, quiet.stdout + quiet.stderr)
+                        self.assertIn("DONE", quiet.stdout)
+                        self.assertGreater(_out(quiet, "LIT"), 0, "the sprite must still draw")
+                        self.assertNotIn("PIXWHO", quiet.stderr,
+                                         "an unarmed probe printed a PIXWHO line")
                 armed = _run(self.exe, mode, extra_env={"SR_PIXWHO": "2,2"})
                 self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
                 self.assertIn(f"PIXWHO f=60 {tag} ", armed.stderr,
                               "control: an armed probe inside the sprite must report it")
+
+    def test_unarmed_tridec_has_no_probe_tag(self):
+        # The projected rectangle reaches (0, 0), in the sentinel probe's one-pixel margin.
+        quiet = _run(self.exe, "tridec", extra_env={"SR_RTRACE": "1"})
+        self.assertEqual(quiet.returncode, 0, quiet.stdout + quiet.stderr)
+        traces = [line for line in quiet.stderr.splitlines() if line.startswith("TRIDEC ")]
+        self.assertTrue(traces, quiet.stderr)
+        self.assertTrue(all(" PROBE " not in line for line in traces), traces)
+        armed = _run(self.exe, "tridec", extra_env={"SR_RTRACE": "1", "SR_PIXWHO": "0,0"})
+        self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
+        self.assertRegex(armed.stderr, r"(?m)^TRIDEC .* PROBE ")
 
     def test_nan_patch_never_reaches_the_gpu_path(self):
         # Patch/spline tessellation submits through submit_model_triangle, a path with no

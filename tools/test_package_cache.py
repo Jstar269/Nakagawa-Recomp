@@ -16,7 +16,7 @@ import sys
 import tempfile
 import types
 import unittest
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1569,6 +1569,68 @@ class PackageCacheTests(unittest.TestCase):
                     ):
                         package_cache._llvm_tool_identity("clang", environment, "-v")
 
+    def test_makes_flags_are_read_as_make_reads_them(self) -> None:
+        """Each spelling of a setting in MAKEFLAGS and GNUMAKEFLAGS, compared with GNU make itself."""
+        cases: tuple[dict[str, str], ...] = (
+            {}, {"V": "env"}, {"V": "", "MAKEFLAGS": "V?=a"},
+            {"MAKEFLAGS": "V=a"}, {"MAKEFLAGS": "V:=a"}, {"MAKEFLAGS": "V::=a"}, {"MAKEFLAGS": "V+=a"},
+            {"MAKEFLAGS": "V?=a"}, {"MAKEFLAGS": "-j2 -- V=a"}, {"MAKEFLAGS": "k V=a"}, {"MAKEFLAGS": "-j2"},
+            {"MAKEFLAGS": "W=a XV=b V.c=d"}, {"MAKEFLAGS": "V=W=a"},
+            {"MAKEFLAGS": "V=a V:=b"}, {"MAKEFLAGS": "V:=a V+=b"}, {"MAKEFLAGS": "V=a V?=b"}, {"MAKEFLAGS": "V=a V="},
+            {"MAKEFLAGS": "V=a\\ b c"}, {"MAKEFLAGS": "V=a\\\\ b"}, {"MAKEFLAGS": "V=a\\\\\\ b"},
+            {"V": "env", "MAKEFLAGS": "V=a"}, {"V": "env", "MAKEFLAGS": "V+=a"}, {"V": "env", "MAKEFLAGS": "V?=a"},
+            {"V": "env", "MAKEFLAGS": "V="},
+            {"GNUMAKEFLAGS": "V=a"}, {"GNUMAKEFLAGS": "V=a", "MAKEFLAGS": "V=b"},
+            {"GNUMAKEFLAGS": "V=a", "MAKEFLAGS": "V+=b"}, {"GNUMAKEFLAGS": "V=a", "MAKEFLAGS": "V?=b"},
+            {"MAKEFLAGS": "--eval=V:=a"}, {"MAKEFLAGS": "--eval=V=a -j2"}, {"MAKEFLAGS": "--eval V=a"},
+            {"MAKEFLAGS": "--ev=V=a"}, {"MAKEFLAGS": "-EV=a"}, {"MAKEFLAGS": "-kEV=a"}, {"MAKEFLAGS": "kE V=a"},
+            {"MAKEFLAGS": "--eval=V\\ =\\ a"}, {"MAKEFLAGS": "--eval=W=b V=a"},
+            {"MAKEFLAGS": "V\\ =\\ a"}, {"MAKEFLAGS": "V\\ :=a"}, {"MAKEFLAGS": "V=a\\ "},
+            {"MAKEFLAGS": "\\V=a"}, {"MAKEFLAGS": "V\\=a"}, {"MAKEFLAGS": r"V=ll\vm"}, {"MAKEFLAGS": r"V=C:\Games\x"},
+            {"MAKEFLAGS": "V=a\nb"}, {"MAKEFLAGS": "V=a$$$$b"}, {"V": "a$$b"},
+            {"MAKEFLAGS": "-j2 --no-print-directory --output-sync=none -- V=a"},
+            {"MAKEFLAGS": "\n-EV=llvm"}, {"MAKEFLAGS": "\r\v\f-EV=a"}, {"MAKEFLAGS": "\nV=a"},
+        )
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("TOOLCHAIN_MISSING: no make on PATH")
+        makefile = self.root / "flags.mk"
+        makefile.write_text("$(info [$(V)]end)\nall:\n", encoding="utf-8")
+        plain = {name: value for name, value in os.environ.items()
+                 if name.upper() not in ("V", "MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKELEVEL")}
+        for case in cases:
+            with self.subTest(case=case):
+                run = subprocess.run([make, "-f", str(makefile), f"BUILD_ROOT={(self.root / 'build').as_posix()}"],
+                                     env=plain | case, capture_output=True, text=True, timeout=60)
+                self.assertEqual(run.stdout.partition("]end")[0],
+                                 f"[{package_cache._package_make_variable(case, 'V')}", run.stderr)
+
+    def test_a_value_only_make_can_work_out_is_refused(self) -> None:
+        """What the reader doesn't follow is never "not set": no gate and no cache key guesses. Most of
+        these set V in Make itself, and the others are refused because they look as if they did."""
+        for case in (
+                "V!=echo\\ a", "V=$(W)", "V=$(W) V+=b", "V=a$$b", "$(X)", "V$(N)=a", "V$$(N)=a", "kI V=a", "W=$(X)", "--eval=$(X)",
+                "--eval=override\\ V=a", "--eval=include\\ x.mk", "--eval=undefine\\ V", "--eval=V=a\\ \\#c",
+                "--eval=V+=a", "--eval=V=a V+=b", "V=b --eval=V=a", "-- --eval=V=a", "--eval=", "-E",
+                "-I V=a", "-W V=a", "-o V=a", "-C V=a", "--directory V=a"):
+            for flags in ("MAKEFLAGS", "GNUMAKEFLAGS"):
+                with self.subTest(flags=flags, case=case), self.assertRaisesRegex(
+                        package_cache.PackageCacheError,
+                        f"{flags} holds something only Make can work out .* V isn't known here; take it out of {flags}$"):
+                    package_cache._package_make_variable({flags: case}, "V")
+        for environment in ({"V": "$(W)"}, {"V": "env", "MAKEFLAGS": "--eval=V=a"}):
+            with self.subTest(environment=environment), self.assertRaises(package_cache.PackageCacheError):
+                package_cache._package_make_variable(environment, "V")
+        with self.assertRaisesRegex(package_cache.PackageCacheError, "^V holds .*; set V to the plain value$"):
+            package_cache._package_make_variable({"V": "$(W)"}, "V")
+        # `:::=` came with GNU make 4.4; an older one ignores it, and a setting too many is the safe side.
+        self.assertEqual(package_cache._package_make_variable({"MAKEFLAGS": "V:::=a"}, "V"), "a")
+
+    def test_a_trapped_build_is_seen_in_makes_flags(self) -> None:
+        for environment in ({"NAN_TRAP": "1"}, {"MAKEFLAGS": "NAN_TRAP=1"}, {"GNUMAKEFLAGS": "NAN_TRAP:=1"}):
+            self.assertTrue(package_cache.nan_trap_enabled(environment), environment)
+        self.assertFalse(package_cache.nan_trap_enabled({"NAN_TRAP": "1", "MAKEFLAGS": "NAN_TRAP=0"}))
+
     def test_enhancement_package_location_is_shared_by_guard_and_cache_key(self) -> None:
         package_path = self.root / "synthetic-enhancement.json"
         package_path.write_text(json.dumps({
@@ -1578,12 +1640,14 @@ class PackageCacheTests(unittest.TestCase):
             "capabilities": ["hud_overlay", "fps_counter"],
         }), encoding="utf-8")
         environments = (
-            ({"MAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={package_path}"},
+            ({"MAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={package_path.as_posix()}"},
              "MAKEFLAGS ENHANCEMENT_PACKAGE"),
             ({"CODEGEN_USER_ARGS": f"--enhancement-package {package_path}"},
              "CODEGEN_USER_ARGS --enhancement-package"),
             ({"CODEGEN_USER_ARGS": f"--enhancement-package={package_path}"},
              "CODEGEN_USER_ARGS --enhancement-package"),
+            ({"MAKEFLAGS": f"CODEGEN_USER_ARGS=--enhancement-package={package_path.as_posix()}"},
+             "MAKEFLAGS CODEGEN_USER_ARGS --enhancement-package"),
         )
         for environment, expected_source in environments:
             with self.subTest(environment=environment):
@@ -1595,6 +1659,24 @@ class PackageCacheTests(unittest.TestCase):
                 self.assertEqual(
                     options["enhancement_package_id"], "synthetic.enhancement"
                 )
+
+    def test_an_ambient_refusal_says_what_is_known_and_where_it_is_set(self) -> None:
+        def refusal(environment: dict[str, str]) -> str:
+            place = package_cache.ambient_enhancement_package(environment)
+            assert place is not None
+            return cast(str, package_cache.ambient_package_refusal(place))
+
+        self.assertEqual(refusal({"ENHANCEMENT_PACKAGE": "x"}),
+                         "the environment names an enhancement package (ENHANCEMENT_PACKAGE); unset it")
+        self.assertEqual(refusal({"CODEGEN_USER_ARGS": "--enhancement-package=x"}),
+                         "the environment names an enhancement package (CODEGEN_USER_ARGS --enhancement-package); unset it")
+        self.assertEqual(refusal({"GNUMAKEFLAGS": "\n-EENHANCEMENT_PACKAGE=x"}),
+                         "the environment names an enhancement package (GNUMAKEFLAGS ENHANCEMENT_PACKAGE); "
+                         "take it out of GNUMAKEFLAGS")
+        # An unrelated reference: nobody but Make knows whether it names a package.
+        self.assertEqual(refusal({"MAKEFLAGS": "W=$(X)"}),
+                         "the environment may name an enhancement package (MAKEFLAGS, which only Make can work out); "
+                         "take it out of MAKEFLAGS")
 
     def test_completion_manifest_checks_aot_key_components_once(self) -> None:
         package_dir, key, _ = self._new_package_dir("single-aot-key-check")
@@ -2745,7 +2827,8 @@ class PackageCacheTests(unittest.TestCase):
         manifest["game_name"] = "synthetic"
         package_dir, key, _cache = self._runtime_v3_package("android-stamps")
         self._write_build_outputs(package_dir)
-        stamps = (f".flight-identity-{'0' * 40}-none", ".recomp-trace-0")
+        stamps = (f".flight-identity-{'0' * 40}-none", ".recomp-trace-0", ".app-identity-title",
+                  ".a-stamp-no-list-names")
         for name in stamps:
             self.assertTrue((package_dir / name).is_file(), name)
         nk_cli._package_validate(types.SimpleNamespace(
@@ -2787,6 +2870,8 @@ class PackageCacheTests(unittest.TestCase):
             ".codegen-profile-12345678": "stamp",
             f".flight-identity-{'0' * 40}-none": "stamp",
             ".recomp-trace-0": "stamp",
+            ".app-identity-title": "stamp",
+            ".a-stamp-no-list-names": "stamp",
         }.items():
             (package_dir / name).write_text(text, encoding="utf-8")
         staged_inputs = package_dir / "staged-inputs"
@@ -2799,7 +2884,7 @@ class PackageCacheTests(unittest.TestCase):
         (package_dir / "SDL3.dll").write_bytes(b"runtime dll")
         modules = package_dir / "modules"
         modules.mkdir()
-        for name in ("guest.prx", "STAGE.MAP", "overlay.d", "boot.o", "title.rc", "menu.c"):
+        for name in ("guest.prx", "STAGE.MAP", "overlay.d", "boot.o", "title.rc", "menu.c", ".dot.prx"):
             (modules / name).write_bytes(b"guest module " + name.encode())
         assets = package_dir / "assets"
         assets.mkdir()
@@ -2826,7 +2911,7 @@ class PackageCacheTests(unittest.TestCase):
 
         self.assertGreater(removed, 0)
         self.assertTrue(valid, reason)
-        for name in ("guest.prx", "STAGE.MAP", "overlay.d", "boot.o", "title.rc", "menu.c"):
+        for name in ("guest.prx", "STAGE.MAP", "overlay.d", "boot.o", "title.rc", "menu.c", ".dot.prx"):
             self.assertTrue((package_dir / "modules" / name).is_file(),
                             f"guest module {name} was removed as a build output")
         self.assertTrue((package_dir / "assets" / "font.rsp").is_file())
@@ -2838,7 +2923,8 @@ class PackageCacheTests(unittest.TestCase):
             "synthetic_recomp.d", "synthetic.map", "link-objects.rsp",
             "synthetic_recomp_opt.mk", "synthetic_recomp_funcs.h", "synthetic_imports.toml",
             "synthetic_recomp_coverage.json", "codegen_profile.json",
-            "runtime_profile.json", ".codegen-profile-12345678",
+            "runtime_profile.json", ".codegen-profile-12345678", ".app-identity-title",
+            ".a-stamp-no-list-names",
         ):
             self.assertFalse((package_dir / name).exists(), name)
         self.assertFalse((package_dir / "staged-inputs").exists())
