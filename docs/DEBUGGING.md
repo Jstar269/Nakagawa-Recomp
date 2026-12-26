@@ -1807,7 +1807,8 @@ the on-screen-keyboard text and the answers to the dialogs in the game window. A
 Each line is written as soon as it is known, so a run stopped by a capture or a vblank budget keeps a
 recording up to its last checkpoint. A line that cannot be written, on a full disk for example, ends the
 recording with one `RECORDING_STOPPED:` line on stderr. The file then ends at its last whole line and the
-game goes on.
+game goes on. A power cut can leave the last line cut off, or zeros after it: a replay leaves that line out,
+says so on stderr, and goes up to the last checkpoint.
 
 ```powershell
 $env:SR_DETERMINISTIC_CLOCK = "1"

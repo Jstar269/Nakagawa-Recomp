@@ -936,6 +936,24 @@ static void replay_parse(void) {
     if (s_rep_ckpt_count == 0u) refuse("no-checkpoints", line_no);
 }
 
+/* A power cut can stop a run inside a line, or leave zeros after it. That last line is left out, so
+ * the recording still replays to its last checkpoint; a program that ended by itself wrote whole
+ * lines. Anything else is refused as before: a cut first line, or something after the end line. */
+static void replay_drop_cut_line(RecBuf *text, const char *path) {
+    static const char end_line[] = "NKREC_END ";
+    const size_t len = text->len - 1u; /* without its terminator */
+    size_t whole = len;
+    while (whole > 0u && text->data[whole - 1u] == 0u) whole--;
+    while (whole > 0u && text->data[whole - 1u] != (uint8_t)'\n') whole--;
+    if (whole == 0u || whole == len) return;
+    size_t last = whole - 1u;
+    while (last > 0u && text->data[last - 1u] != (uint8_t)'\n') last--;
+    if (whole - last >= sizeof end_line && memcmp(text->data + last, end_line, sizeof end_line - 1u) == 0) return;
+    text->data[whole] = 0u;
+    text->len = whole + 1u;
+    fprintf(stderr, "replay: '%s' stops inside a line, as after a power cut; that line is left out\n", path);
+}
+
 static void replay_setup(const char *path) {
     FILE *fp = rr_fopen("SR_REPLAY", path, "rb");
     if (!fp) {
@@ -958,6 +976,7 @@ static void replay_setup(const char *path) {
     const int read_error = ferror(fp);
     fclose(fp);
     if (read_error || !rec_buf_put(&text, "", 1u)) refuse("io-error", 0);
+    replay_drop_cut_line(&text, path);
     s_rep_text = (char *)text.data;
     if (strlen(s_rep_text) != text.len - 1u) refuse("malformed", 0); /* a NUL inside */
     replay_parse();
