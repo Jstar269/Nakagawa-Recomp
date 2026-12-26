@@ -384,6 +384,18 @@ const char *nk_memstick_bring_in_result_code(NkMemstickCollisionResult result);
 NkMemstickCollisionResult nk_memstick_bring_in_times(const char *saves_root,
                                                      const NkMemstickPlanUnit *offer,
                                                      int64_t *offered_at, int64_t *stick_at);
+/* The offer and its two dates in one look, which reads every byte of the old folder's saves: for a
+ * worker. `watch` (NULL for none) is asked before each entry and each block, with a total of 0;
+ * once it says false the look is STOPPED and holds no answer. */
+typedef struct {
+    NkMemstickCollisionResult result; /* as nk_memstick_savedata_bring_in_offer, or STOPPED */
+    NkMemstickPlanUnit offer;
+    bool dated;                       /* offered_at and stick_at were read */
+    int64_t offered_at, stick_at;
+} NkMemstickBringLook;
+NkMemstickCollisionResult nk_memstick_bring_in_look(const char *saves_root, const char *slot,
+                                                    const NkMemstickBringWatch *watch,
+                                                    NkMemstickBringLook *look);
 
 /* An old per-game folder that an older Nakagawa (v0.0.1 to v0.0.4, which still save there)
  * wrote to after the first move (#4585). */

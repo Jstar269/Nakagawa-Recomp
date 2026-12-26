@@ -1329,6 +1329,15 @@ typedef struct {
 typedef struct PlayerApp PlayerApp;
 #endif
 
+/* Work on the saves that can be watched and stopped (PlayerSavesWork). */
+typedef struct {
+    bool (*step)(void *context, uint64_t done, uint64_t total);
+    void *context;
+    uint64_t done, total;   /* bytes read of those to read; total 0 until the copy begins */
+    bool stopped;
+    bool committed;         /* its last step has begun: it is not asked again */
+} PlayerSavesWatch;
+
 typedef enum {
     PLAYER_COVER_UNCHECKED = 0,
     PLAYER_COVER_CACHED,
@@ -1353,11 +1362,14 @@ struct PlayerApp {
         uint32_t files;              /* deleted so far */
         int percent;                 /* of the disc copy's check */
     } removal;
-    /* The Bring In a worker of the launcher's window runs, from player_app_bring_in_begin to
-       _finish. The worker holds the stick's lock: whatever else wants it is refused by that. */
+    /* The work on the saves that a worker of the launcher's window runs: a Bring In, from
+       player_app_bring_in_begin to _finish, or a Back up, a Restore or an Add a save, from
+       player_app_saves_work_begin to _finish. No game starts, and no drop opens a page, meanwhile. */
     struct {
         bool running;
-    } bring_in;
+    } saves_job;
+    /* On a worker's copy of the app: how its work on the saves is watched. NULL elsewhere. */
+    PlayerSavesWatch *saves_watch;
     struct {
         NkCheatDbSource source;
         char import_path[NK_MAX_PATH];
@@ -2111,6 +2123,9 @@ bool player_app_removal_finish(PlayerApp *app, PlayerRemovalWork *work, char *er
  * library: main.c holds a disc or package check's result and a picked or dropped disc until it
  * is over. */
 bool player_app_removal_running(const PlayerApp *app);
+/* A removal or work on the saves (saves_job) runs: its page stays until it ends, so a picked or a
+ * dropped disc waits. */
+bool player_app_page_is_held(const PlayerApp *app);
 /* A copy of the app for a worker that only reads it; free() releases it. What its pointers
  * name still belongs to the app. NULL without memory. */
 PlayerApp *player_app_worker_copy(const PlayerApp *app);
@@ -2155,7 +2170,8 @@ typedef enum {
     PLAYER_SAVES_FAILED,    /* error says what, in plain words */
     /* Add a save on the shared stick: the save's name begins with none of the game's names, so
        it may be another game's save; ask before adding it */
-    PLAYER_SAVES_ASK_NAME
+    PLAYER_SAVES_ASK_NAME,
+    PLAYER_SAVES_STOPPED    /* the work's step said to stop: everything is as it was */
 } PlayerSavesResult;
 
 /* Where the Saves page works (#2744), by the layout record of the saves folder
@@ -2345,13 +2361,23 @@ bool player_app_save_backup_folder(const GameRecord *game, char *out, size_t out
 const char *player_app_saves_blocker(const PlayerApp *app, int game_index);
 /* A read-only offer for the selected title on a READY stick. player_app_bring_in_begin starts
  * the confirmed write. */
-NkMemstickCollisionResult player_app_bring_in_offer(const PlayerApp *app, int game_index,
-                                                    NkMemstickPlanUnit *offer);
-/* The Bring In question and its note for `offer`, with the date each copy was saved (#4585):
- * the copy in the game's old folder is the one the older Nakagawa saved, and the note says
- * which copy is the later one and which stays active. A date that cannot be read leaves the
- * words without it. */
-void player_app_bring_in_words(const NkMemstickPlanUnit *offer, char *question,
+typedef struct {
+    char saves[NK_MAX_PATH];
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    NkMemstickBringWatch watch;
+    NkMemstickBringLook found;
+} PlayerBringInLook;
+/* It reads every byte of the game's old folder, so it has a part that leaves the window's thread
+ * (#6085): begin fills `look` from the app, and player_bring_in_look_run, which touches only the
+ * look and takes no lock, may run on any thread. False when there is nothing to read:
+ * look->found.result says why. */
+bool player_app_bring_in_look_begin(const PlayerApp *app, int game_index, PlayerBringInLook *look);
+void player_bring_in_look_run(PlayerBringInLook *look);
+/* The Bring In question and its note for what the look found, with the date each copy was saved
+ * (#4585): the copy in the game's old folder is the one the older Nakagawa saved, and the note says
+ * which copy is the later one and which stays active. A date that could not be read leaves the
+ * words without it. Reads no file. */
+void player_app_bring_in_words(const NkMemstickBringLook *look, char *question,
                                size_t question_size, char *note, size_t note_size);
 /* One look for old save folders an older Nakagawa wrote to after the move (#4585). It reads
  * whole save folders, so it has a slow part that leaves the UI thread (#5919):
@@ -2402,10 +2428,11 @@ typedef struct {
     /* Results. */
     NkMemstickCollisionResult result;
     PlayerOlderSavesCheck older;           /* after COPIED: this game's old folder, read again */
-    NkMemstickPlanUnit next;               /* what the page offers now */
-    NkMemstickCollisionResult next_result;
+    /* What the page offers now. STOPPED: it was not looked for, as after a stop or a stick in use,
+       which leave the offer as it was. */
+    NkMemstickBringLook next;
 } PlayerBringInWork;
-/* COPIED: the work is ready to run and app->bring_in.running is set. Anything else is why not. */
+/* COPIED: the work is ready to run and app->saves_job.running is set. Anything else is why not. */
 NkMemstickCollisionResult player_app_bring_in_begin(PlayerApp *app, int game_index,
                                                     const NkMemstickPlanUnit *offer,
                                                     PlayerBringInWork *work);
@@ -2467,6 +2494,36 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
                                       bool replace, bool other_name, const char *stamp,
                                       char *added, size_t added_size, char *error,
                                       size_t error_size);
+/* Back up, Restore and Add a save in three parts, so the launcher keeps drawing while they read
+ * and copy whole saves (#6086). begin and finish run on the thread that owns the app; run is for a
+ * worker, or for this thread without one, and touches only the work and its own copy of the app. */
+typedef enum { PLAYER_SAVES_JOB_BACK_UP = 0, PLAYER_SAVES_JOB_RESTORE, PLAYER_SAVES_JOB_ADD } PlayerSavesJob;
+typedef struct {
+    PlayerApp *app;               /* the worker's copy */
+    int game_index;
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    PlayerSavesJob job;
+    char path[NK_MAX_PATH];       /* RESTORE: the backup. ADD: the folder that was picked */
+    bool replace, other_name;     /* ADD */
+    char stamp[24];
+    /* Its step is asked before each entry and after each block. False stops the work: STOPPED, with
+       the saves, the backups and the picked folder as they were and nothing left of the attempt.
+       Once the last step has begun (the finished backup or save goes to its place) it is not
+       asked again. `total` is 0 until the copy begins. */
+    PlayerSavesWatch watch;
+    /* Results, as the three functions above give them. */
+    PlayerSavesResult result;
+    char kept[NK_MAX_PATH];
+    char added[72];
+    char error[NK_MAX_PATH + 160];
+} PlayerSavesWork;
+/* False: nothing to run, and work->error says why. `path` is NULL for a backup. */
+bool player_app_saves_work_begin(PlayerApp *app, int game_index, PlayerSavesJob job,
+                                 const char *path, bool replace, bool other_name,
+                                 PlayerSavesWork *work);
+void player_saves_work_run(PlayerSavesWork *work);
+/* Keeps what the worker noted for the app, frees the work's copy and returns its result. */
+PlayerSavesResult player_app_saves_work_finish(PlayerApp *app, PlayerSavesWork *work);
 
 void player_app_set_view(PlayerApp *app, PlayerView view);
 void player_app_set_error(PlayerApp *app, const char *code, const char *title, const char *msg, const char *recovery_label, PlayerView return_view);

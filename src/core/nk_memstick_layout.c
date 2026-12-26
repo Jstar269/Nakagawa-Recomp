@@ -4720,18 +4720,19 @@ NkMemstickLayoutResult nk_memstick_mark_changed_after_move(const char *saves_roo
 }
 
 /* The unit's latest write, in Unix seconds; 0 for an empty folder. */
-static bool bring_written_seconds(const char *path, NkMemstickUnitKind kind, int64_t *seconds) {
+static bool bring_written_seconds(const char *path, NkMemstickUnitKind kind, UnitWork *work,
+                                  int64_t *seconds) {
     uint8_t digest[32];
-    UnitWriteTime latest = {{0, 0u}, false, NULL, NULL};
+    UnitWriteTime latest = unit_watched(work);
     bool ok = kind == NK_MEMSTICK_UNIT_TREE ? unit_tree_fingerprint(path, NULL, digest, &latest)
                                             : unit_file_digest(path, NULL, digest, &latest);
     *seconds = ok && latest.present ? latest.value.seconds : 0;
     return ok;
 }
 
-NkMemstickCollisionResult nk_memstick_bring_in_times(const char *saves_root,
-                                                     const NkMemstickPlanUnit *offer,
-                                                     int64_t *offered_at, int64_t *stick_at) {
+static NkMemstickCollisionResult bring_times(const char *saves_root,
+                                             const NkMemstickPlanUnit *offer, UnitWork *work,
+                                             int64_t *offered_at, int64_t *stick_at) {
     if (!offer || !offered_at || !stick_at || !offer->name[0])
         return NK_MEMSTICK_COLLISION_INVALID;
     *offered_at = 0;
@@ -4742,8 +4743,11 @@ NkMemstickCollisionResult nk_memstick_bring_in_times(const char *saves_root,
     if (result != NK_MEMSTICK_COLLISION_COPIED) return result;
     nk_memstick_layout_free(&layout);
     char path[NK_MAX_PATH], psp[NK_MAX_PATH], saves[NK_MAX_PATH];
-    if (!plan_unit_source(&paths, offer, path) ||
-        !bring_written_seconds(path, offer->kind, offered_at))
+    /* The look that found the offer read all of it already. */
+    if (offer->has_written)
+        *offered_at = offer->written.seconds;
+    else if (!plan_unit_source(&paths, offer, path) ||
+             !bring_written_seconds(path, offer->kind, work, offered_at))
         return NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
     /* The stick's save of the same name, found as bring_choose_destination finds it. */
     if (!unit_directory(paths.stick, "PSP", false, psp) ||
@@ -4754,9 +4758,33 @@ NkMemstickCollisionResult nk_memstick_bring_in_times(const char *saves_root,
     if (!unit_directory(saves, offer->name, false, path))
         return NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT;
     if (nk_platform_path_missing(path)) return NK_MEMSTICK_COLLISION_COPIED;
-    return bring_written_seconds(path, NK_MEMSTICK_UNIT_TREE, stick_at)
+    return bring_written_seconds(path, NK_MEMSTICK_UNIT_TREE, work, stick_at)
                ? NK_MEMSTICK_COLLISION_COPIED
                : NK_MEMSTICK_COLLISION_DESTINATION_CONFLICT;
+}
+
+NkMemstickCollisionResult nk_memstick_bring_in_times(const char *saves_root,
+                                                     const NkMemstickPlanUnit *offer,
+                                                     int64_t *offered_at, int64_t *stick_at) {
+    return bring_times(saves_root, offer, NULL, offered_at, stick_at);
+}
+
+NkMemstickCollisionResult nk_memstick_bring_in_look(const char *saves_root, const char *slot,
+                                                    const NkMemstickBringWatch *watch,
+                                                    NkMemstickBringLook *look) {
+    if (!look) return NK_MEMSTICK_COLLISION_INVALID;
+    memset(look, 0, sizeof(*look));
+    UnitWork work = {.watch = watch, .look = {NULL, unit_work_stop, NULL}};
+    work.look.context = &work;
+    look->result = bring_offer(saves_root, slot, &look->offer, &work);
+    if (look->result == NK_MEMSTICK_COLLISION_COPIED && look->offer.name[0])
+        look->dated = bring_times(saves_root, &look->offer, &work, &look->offered_at,
+                                  &look->stick_at) == NK_MEMSTICK_COLLISION_COPIED;
+    if (work.stopped) {
+        memset(look, 0, sizeof(*look));
+        look->result = NK_MEMSTICK_COLLISION_STOPPED;
+    }
+    return look->result;
 }
 
 /* Whether the place this Bring In publishes to already holds exactly the recorded bytes, as when

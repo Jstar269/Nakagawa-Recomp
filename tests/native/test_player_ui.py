@@ -11,6 +11,7 @@ import os
 import platform
 import hashlib
 import hmac
+import io
 import itertools
 import json
 import math
@@ -5355,9 +5356,9 @@ class NativePlayerUiTests(unittest.TestCase):
         """Bring in on a drive that holds the copy for hold_ms at its first block."""
         run = self.next_ui_run(
             "library", (*self.CONFIRM_BRING_IN, *events), dedicated_data_root=True,
-            env_extra={"NK_UI_TEST_BRING_IN_HOLD_MS": str(hold_ms), "NK_UI_TEST_PAGE_TEXT": "1"},
+            env_extra={"NK_UI_TEST_SAVES_HOLD_MS": str(hold_ms), "NK_UI_TEST_PAGE_TEXT": "1"},
             **self.older_save_fixture("TEST00005"))
-        self.assertIn("[PLAYER_UI_TEST] bring_in copying percent=", str(run["stdout"]))
+        self.assertIn("[PLAYER_UI_TEST] saves copying percent=", str(run["stdout"]))
         return run
 
     def assert_nothing_brought_in(self, run: dict[str, object]) -> None:
@@ -5374,7 +5375,7 @@ class NativePlayerUiTests(unittest.TestCase):
         it was done. Failing before: no frame came between the confirmation and the end."""
         run = self.bring_in_run(1200, "WAIT_MS=1000", "WAIT_MS=900")
         stdout, stderr = str(run["stdout"]), str(run["stderr"])
-        copying, _, after = stdout.partition("[PLAYER_UI_TEST] bring_in copying")
+        copying, _, after = stdout.partition("[PLAYER_UI_TEST] saves copying")
         self.assertIn("Copying your saves", after, "the card says what happens")
         self.assertIn("SAVES_BRING_IN BRING_IN_OK: Brought in TEST00005_SLOT.", stderr)
         self.assertIn("Brought in TEST00005_SLOT.", after)
@@ -5409,8 +5410,133 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.bring_in_run(60000, "WAIT_MS=300")
         self.assertLess(time.monotonic() - started, 40.0)
         self.assertIn("SAVES_BRING_IN BRING_IN_STOPPED", str(run["stderr"]))
-        self.assertNotIn("Closing without waiting for Bring in", str(run["stderr"]))
+        self.assertNotIn("Closing without waiting for the copy", str(run["stderr"]))
         self.assert_nothing_brought_in(run)
+
+    OPEN_SAVES = ("WAIT_MS=500", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN")
+
+    def saves_look_run(self, hold_ms: int, *events: str) -> tuple[str, dict[str, object]]:
+        """The Saves page of a game with an older save, on a drive that takes hold_ms to read it."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_SAVES, *events), dedicated_data_root=True,
+            env_extra={"NK_UI_TEST_SAVES_LOOK_HOLD_MS": str(hold_ms), "NK_UI_TEST_PAGE_TEXT": "1"},
+            **self.older_save_fixture("TEST00005"))
+        stdout = str(run["stdout"])
+        self.assertIn("[PLAYER_UI_TEST] saves_look reading", stdout)
+        return stdout, run
+
+    def test_the_saves_page_opens_while_the_older_folder_is_read(self) -> None:
+        """#6085: the page read the whole older folder before it was drawn. Now it shows its rows at
+        once and answers, and the offer comes when the look has it. Failing before: there was no look
+        beside the page."""
+        stdout, run = self.saves_look_run(1500, "WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=200", "KEY_RIGHT",
+                                          "WAIT_MS=1800")
+        reading, _, after = stdout.partition("[PLAYER_UI_TEST] saves_look found=TEST00005_SLOT")
+        self.assertIn(" next_route=8 ", reading)
+        meanwhile = reading.partition("[PLAYER_UI_TEST] saves_look reading")[2]
+        self.assertIn("BACK UP SAVES", meanwhile)
+        self.assertNotIn("BRING IN", meanwhile, "nothing is offered before it is known")
+        self.assertIn("BRING IN", after)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        focus = [int(frame["next_focus"]) for frame in frames if int(frame["next_route"]) == 8]
+        self.assertGreater(len(set(focus)), 1, "the page took the keys meanwhile")
+        self.assertNotIn(0x4429, focus, "the offer takes no focus that was moved")
+
+    def test_an_untouched_saves_page_gives_the_offer_the_focus(self) -> None:
+        stdout, run = self.saves_look_run(300, "WAIT_MS=900")
+        self.assertIn("saves_look found=TEST00005_SLOT", stdout)
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertEqual((int(frames[-1]["next_route"]), int(frames[-1]["next_focus"])), (8, 0x4429))
+
+    def test_leaving_the_saves_page_or_closing_ends_the_look_in_the_older_folder(self) -> None:
+        for ends, events in (("left", ("WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=400")),
+                             ("stopped", ("WAIT_MS=300",))):
+            with self.subTest(ends=ends):
+                started = time.monotonic()
+                stdout, _ = self.saves_look_run(60000, *events)
+                self.assertLess(time.monotonic() - started, 40.0)
+                self.assertNotIn("saves_look found", stdout)
+                self.assertIn(f"[PLAYER_UI_TEST] saves_look {ends}", stdout)
+
+    def saves_work_run(self, kind: str, hold_ms: int, *events: str) -> dict[str, object]:
+        """Back up, Restore or Add a save on a drive that holds the copy at its first block."""
+        unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
+        initial = {f"{unit}/PARAM.SFO": self.save_sfo(), f"{unit}/DATA.BIN": b"working save"}
+        # Beside the saves folder.
+        zip_name = "../titles/TEST00005/save-backups/TEST00005-saves-20261224-101112.zip"
+        backup = io.BytesIO()
+        with zipfile.ZipFile(backup, "w") as archive:
+            for folder in ("PSP/", "PSP/SAVEDATA/", "PSP/SAVEDATA/TEST00005_SLOT/"):
+                archive.writestr(folder, b"")
+            archive.writestr("PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN", b"backed up save")
+        with tempfile.TemporaryDirectory(prefix="saves-work-") as folder:
+            picked = Path(folder) / "TEST00005_NEW"
+            picked.mkdir()
+            (picked / "PARAM.SFO").write_bytes(self.save_sfo())
+            (picked / "DATA.BIN").write_bytes(b"picked save")
+            keys = {
+                "back up": ("KEY_RETURN",),
+                "restore": ("KEY_DOWN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300", "KEY_RIGHT",
+                            "WAIT_MS=200", "KEY_RETURN"),
+                "add": ("KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", f"PICK_FILE={picked}"),
+            }[kind]
+            run = self.next_ui_run(
+                "library", (*self.OPEN_SAVES, "WAIT_MS=600", *keys, *events), dedicated_data_root=True,
+                save_fixture={**initial, **({zip_name: backup.getvalue()} if kind == "restore" else {})},
+                env_extra={"NK_UI_TEST_SAVES_HOLD_MS": str(hold_ms), "NK_UI_TEST_PAGE_TEXT": "1"})
+        self.assertIn("[PLAYER_UI_TEST] saves copying percent=", str(run["stdout"]))
+        run["initial"] = initial
+        run["backups"] = [Path(name).name for name in run["dedicated_files"]  # type: ignore[attr-defined]
+                          if "save-backups" in str(name)]
+        return run
+
+    def test_the_window_answers_while_saves_are_backed_up_restored_or_added(self) -> None:
+        """#6086: the three copied on the window's own thread. Failing before: no frame came between
+        the button and the end."""
+        for kind, says, name in (("back up", "Backed up. It is the newest backup in the list.", ""),
+                                 ("restore", "2026-12-24 10:11:12", "2026-12-24 10:11:12"),
+                                 ("add", "TEST00005_NEW", "TEST00005_NEW")):
+            with self.subTest(kind=kind):
+                run = self.saves_work_run(kind, 900, "WAIT_MS=900", "WAIT_MS=700")
+                after = str(run["stdout"]).partition("[PLAYER_UI_TEST] saves copying")[2]
+                self.assertIn("Copying your saves", after)
+                self.assertIn(name, after)
+                # Android deletes its copy of the picked folder once nobody holds the pick.
+                self.assertIn(f" pick_held={int(kind == 'add')}", after.splitlines()[0])
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertGreaterEqual(
+                    sum((int(f["next_route"]), int(f["next_focus"])) == (8, 0x4426) for f in frames), 3,
+                    "frames are drawn during the copy, with Cancel in focus")
+                self.assertIn(says, self.page_texts(run, "8")[-1])
+                self.assertNotIn("Copying your saves", self.page_texts(run, "8")[-1])
+                saves = run["save_fixture"]
+                assert isinstance(saves, dict)
+                folder = "TEST00005/PSP/SAVEDATA/"
+                self.assertEqual(saves[folder + "TEST00005_SLOT/DATA.BIN"],
+                                 b"backed up save" if kind == "restore" else b"working save")
+                self.assertEqual(saves.get(folder + "TEST00005_NEW/DATA.BIN"),
+                                 b"picked save" if kind == "add" else None)
+
+    def test_cancel_back_and_closing_stop_the_work_on_the_saves(self) -> None:
+        for kind in ("back up", "restore", "add"):
+            for events in (("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=600"),
+                           ("WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=600"), ("WAIT_MS=300",)):
+                with self.subTest(kind=kind, events=events):
+                    started = time.monotonic()
+                    run = self.saves_work_run(kind, 60000, *events)
+                    self.assertLess(time.monotonic() - started, 40.0)
+                    if len(events) > 1:
+                        self.assertIn("Canceled. Nothing was changed.", self.page_texts(run, "8")[-1])
+                    self.assertNotIn("Closing without waiting", str(run["stderr"]))
+                    saves = run["save_fixture"]
+                    assert isinstance(saves, dict)
+                    saves.pop(".nakagawa-stick.lock", None)
+                    self.assertEqual(saves, run["initial"])
+                    self.assertEqual(run["backups"], ["TEST00005-saves-20261224-101112.zip"]
+                                     if kind == "restore" else [])
 
     def test_next_ui_bring_in_stops_the_older_save_check_and_drops_the_hint(self) -> None:
         """#5919: Bring in during the check stops it and is never refused as busy; the brought-in

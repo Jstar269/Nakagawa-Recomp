@@ -6410,6 +6410,56 @@ static void test_memstick_bring_in_asks_at_every_file(const char *base) {
     assert(step.looking >= 4u * FILES);
 }
 
+/* #6085: the Saves page's look finds the offer and both dates, changes nothing, can be stopped at
+   every question, and then holds no answer. */
+static void test_memstick_bring_in_look(const char *base) {
+    puts("[LAUNCH_TEST] The look for a save to bring in can be stopped anywhere and only reads");
+    char root[NK_MAX_PATH], unit[NK_MAX_PATH], path[NK_MAX_PATH];
+    NkMemstickPaths paths;
+    NkMemstickLayout layout;
+    NkMemstickPlanUnit offer;
+    NkMemstickBringLook look;
+    BringTree before;
+    int64_t offered_at, stick_at;
+    memstick_fixture_path(root, base, "bring-look");
+    assert(nk_memstick_layout_paths(root, &paths));
+    for (int side = 0; side < 2; ++side) {
+        memstick_fixture_path(unit, root, side ? "Memory Stick/PSP/SAVEDATA/A-SAVE"
+                                               : "TEST00001/PSP/SAVEDATA/A-SAVE");
+        assert(nk_platform_mkdir_p(unit));
+        memstick_fixture_path(path, unit, "DATA.BIN");
+        memstick_write_aged_file(path, side ? "the stick's" : "the older one",
+                                 side ? 1765000000u : 1765800000u);
+    }
+    assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "test"));
+    assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    nk_memstick_layout_free(&layout);
+    bring_tree_read(root, &before);
+    BringStep step;
+    unsigned at = 1u;
+    for (;; ++at) {
+        memset(&step, 0, sizeof(step));
+        step.at = at;
+        const NkMemstickBringWatch watch = {bring_step, &step};
+        const NkMemstickCollisionResult result =
+            nk_memstick_bring_in_look(root, "TEST00001", &watch, &look);
+        bring_tree_unchanged(root, &before);
+        assert(look.result == result);
+        if (result != NK_MEMSTICK_COLLISION_STOPPED) break;
+        assert(!look.offer.name[0] && !look.dated);
+    }
+    assert(at > 4u && look.result == NK_MEMSTICK_COLLISION_COPIED && look.dated);
+    assert(!strcmp(look.offer.name, "A-SAVE") && look.offer.decision == NK_MEMSTICK_PLAN_KEEP);
+    assert(look.offered_at == 1765800000 && look.stick_at == 1765000000);
+    assert(nk_memstick_savedata_bring_in_offer(root, "TEST00001", &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(!memcmp(offer.digest, look.offer.digest, sizeof(offer.digest)));
+    offer.has_written = false; /* as an interrupted Bring In's record gives it */
+    assert(nk_memstick_bring_in_times(root, &offer, &offered_at, &stick_at) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    assert(offered_at == look.offered_at && stick_at == look.stick_at);
+    bring_tree_free(&before);
+}
+
 static void memstick_bring_in_at_length(const char *base, const char *name, size_t length,
                                         bool keep, bool wide, bool fits) {
     const char sep = nk_platform_path_separator();
@@ -10596,6 +10646,7 @@ int main(int argc, char **argv) {
     test_memstick_bring_in(base);
     test_memstick_bring_in_whole_or_nothing(base);
     test_memstick_bring_in_asks_at_every_file(base);
+    test_memstick_bring_in_look(base);
     test_memstick_bring_in_supersedes_unpublished(base);
     test_memstick_bring_in_finishes_without_its_source(base);
     test_memstick_bring_in_names_a_too_long_path(base);

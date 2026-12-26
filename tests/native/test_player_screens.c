@@ -17973,9 +17973,9 @@ static void test_saves_dialog(void) {
        after Cancel it says that the copy stops, and Cancel is off. */
     {
         PlayerUiSavesModel copying = saves;
-        copying.ask = PLAYER_UI_SAVES_BRINGING_IN;
-        copying.bring_in_name = "ULUS99999DATA07";
-        copying.bring_in_percent = 42;
+        copying.ask = PLAYER_UI_SAVES_COPYING;
+        copying.copy_name = "ULUS99999DATA07";
+        copying.copy_percent = 42;
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_saves(ui, &copying);
         (void)end_frame(ui);
@@ -17986,8 +17986,8 @@ static void test_saves_dialog(void) {
               "a save on its way in shows its name, how far it is and Cancel alone");
         action = activate_saves_button(PLAYER_UI_ID_SAVES_CANCEL, &copying);
         CHECK(saves_op(action) == PLAYER_UI_SAVES_CANCEL, "the copy's Cancel cancels");
-        copying.bring_in_percent = -1;
-        copying.bring_in_stopping = true;
+        copying.copy_percent = -1;
+        copying.copy_stopping = true;
         nk_ui_begin(ui, 0.0);
         (void)player_ui_screen_saves(ui, &copying);
         (void)end_frame(ui);

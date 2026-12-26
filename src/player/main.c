@@ -733,7 +733,7 @@ static void SDLCALL on_file_dialog_callback(void *userdata, const char * const *
 }
 
 static void player_take_disc_pick(PlayerApp *app, unsigned nav_serial) {
-    if (s_content_import || s_import_discard || player_app_removal_running(app)) return;
+    if (s_content_import || s_import_discard || player_app_page_is_held(app)) return;
     SDL_LockSpinlock(&s_disc_pick_lock);
     void *taken = SDL_SetAtomicPointer(&s_disc_pick, NULL);
     const unsigned failed_serial = s_disc_pick_failed_serial;
@@ -774,7 +774,7 @@ static void player_take_disc_pick(PlayerApp *app, unsigned nav_serial) {
 static void player_open_next_dropped_disc(PlayerApp *app) {
     char path[NK_MAX_PATH];
     if (app->wizard.is_extracting || app->psn_conversion_active || s_content_import ||
-        s_import_discard || player_app_removal_running(app)) return;
+        s_import_discard || player_app_page_is_held(app)) return;
     if (!player_app_drop_take(app, path, sizeof(path))) return;
     player_take_picked_file(app, path);
 }
@@ -786,8 +786,8 @@ static void player_open_next_dropped_disc(PlayerApp *app) {
 static void player_finish_drop(PlayerApp *app) {
     player_app_drop_finish(app);
     if (app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS) return;
-    /* It waits for the library too while a game is removed (#5531). */
-    if (player_app_removal_running(app)) return;
+    /* It waits for the library too while a game is removed (#5531) or saves are copied. */
+    if (player_app_page_is_held(app)) return;
     if (app->wizard.is_extracting || app->psn_conversion_active) {
         player_app_drop_discard(app, "a game is being set up");
         return;
@@ -10368,7 +10368,7 @@ static void player_frame_requests(PlayerRun *run) {
     player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
     /* A held drop, or the rest of a batch, when the library is showing again. */
     if (player_view_is_library(app->active_view) && !app->drop_active &&
-        !player_app_removal_running(app) &&
+        !player_app_page_is_held(app) &&
         (app->drop_long_pending || app->drop_next < app->drop_count)) {
         player_app_drop_show_refusal(app);
         player_open_next_dropped_disc(app);
@@ -10664,7 +10664,8 @@ static void player_frame_game_session(PlayerRun *run) {
        the worker below waits until it has let go of the audio device (#2207). */
     player_ui_nk_update_music(run->next_ui, app);
     player_ui_nk_update_inbox(run->next_ui, app);
-    player_ui_nk_update_bring_in(run->next_ui, app);
+    player_ui_nk_update_saves_job(run->next_ui, app);
+    player_ui_nk_update_saves_look(run->next_ui, app);
     player_ui_nk_update_older_saves(run->next_ui, app);
     /* A launch the worker finished becomes the running game, or its card. */
     run->launch_job = player_launch_job_poll(app, run->launch_job, false,
@@ -10777,7 +10778,7 @@ static void player_run_stop_storage(PlayerRun *run) {
 /* Whether a job that can take minutes works in the folders a factory reset moves: the reset
    does not wait for it. A finished staging or PSN job stays allocated until the next one. */
 static bool player_factory_reset_busy(const PlayerRun *run) {
-    return run->launch_job || run->removal_job || run->app.bring_in.running || s_update_job || run->disc_check_job ||
+    return run->launch_job || run->removal_job || run->app.saves_job.running || s_update_job || run->disc_check_job ||
            s_report_job || s_cheat_db_job || s_content_import || s_import_discard ||
            s_android_file ||
            (run->staging_job && !run->staging_job->completion_handled) ||
@@ -10901,9 +10902,9 @@ static int player_shutdown(PlayerRun *run) {
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, true);
 
     player_removal_shutdown(run);
-    if (!player_ui_nk_close_bring_in(run->next_ui, app, PLAYER_CLOSE_WORKER_WAIT_MS)) {
-        fprintf(stderr, "[PLAYER] Closing without waiting for Bring in. The save was not brought "
-                        "in; choose Bring in again.\n");
+    if (!player_ui_nk_close_saves_job(run->next_ui, app, PLAYER_CLOSE_WORKER_WAIT_MS)) {
+        fprintf(stderr, "[PLAYER] Closing without waiting for the copy of the saves. The Saves "
+                        "page shows whether it was finished.\n");
         fflush(stderr);
     }
     /* A launch still on its worker finishes first, so its game is stopped. */

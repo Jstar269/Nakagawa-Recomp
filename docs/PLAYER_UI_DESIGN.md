@@ -708,7 +708,17 @@ Restore and Add a save back the saves up first. A restore whose backup finds tha
 them stops, and nothing is restored (#4946). A restore checks the whole backup before it touches anything, writes it into
 a new folder beside the save folder, and only then renames the save folder to `<folder>-backup-<date>` and puts the
 new one in its place; any failure before that swap leaves the saves as they were, and a failed swap puts the old
-folder back. A failure shows the error card ("Your saves were not backed up", "Your saves were not restored" or "The
+folder back. Add a save makes its copy beside the save folder too.
+
+Back up, Restore and Add a save run on a worker (#6086). Meanwhile the card shows "Copying your saves" in `BODY`
+`paper`, the backup's date or the save's name in `muted`, how far it is as a number and a bar (the bar only sweeps until
+the sizes are known), and CANCEL alone, which has focus. CANCEL or Back stops the work at the next block of a file: the line reads
+"Stopping the copy…" and CANCEL is off until it has stopped, and then the card is back with "Canceled. Nothing was
+changed." A stop leaves the saves and the backups as they were, and so does closing Nakagawa. Once the finished copy
+goes to its place the work can no longer be stopped. The page stays until the work ends: a dropped disc waits for the
+library, and no game starts.
+
+A failure shows the error card ("Your saves were not backed up", "Your saves were not restored" or "The
 save was not added") with the reason in plain words, and BACK returns to the card. While the game starts or runs, every
 button that changes the saves is off and a `warning` line says "Stop the game first: it uses its save folder while it
 runs." The save folder is `<saves>/<DISC_ID>`, the game's Memory Stick; backups are store-only ZIP files in
@@ -723,12 +733,11 @@ new or changed save found in that title's legacy folder. The question names the 
 save folder, with the date the older Nakagawa saved it, and focuses CANCEL first. If the
 shared stick already holds a different save of that name, the stick's save stays active
 and the legacy folder's copy goes to Kept copies; the note gives the stick save's date and
-says which of the two copies is the later one (#4585). The copy runs on a worker. The card
-then shows "Copying your saves" in `BODY` `paper`, the save's name in `muted`, how far it is as
-a number and a bar (the bar only sweeps while the old folder is looked through first), and
-CANCEL alone, which has focus. CANCEL or Back stops it at the next block. Until it has stopped
-the line reads "Stopping the copy…" and CANCEL is off; then the card is back with "Canceled.
-Nothing was changed." Closing Nakagawa stops it the same way. A copy that is stopped, finds the
+says which of the two copies is the later one (#4585). Finding the offer means reading the
+whole legacy folder, so a worker does it after the card has opened (#6085): the rest of the card
+is there at once, and BRING IN appears when the worker has its answer. It then takes the focus the card
+opened with, unless the player moved it. Leaving the page, a game's start and anything that writes
+saves stop the worker first. The copy runs on a worker too, with the card that a backup shows. A copy that is stopped, finds the
 drive full, or whose old folder goes away or changes in the middle leaves nothing behind, and
 BRING IN can be chosen again. When an older Nakagawa saved into a title's legacy folder after the first move, the
 library says so once after the player starts, naming the title and the date, and the

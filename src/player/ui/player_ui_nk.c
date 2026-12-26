@@ -154,7 +154,19 @@ typedef struct {
     PlayerOlderSavesCheck check;
 } PlayerUiOlderSavesJob;
 
-/* The Saves page's Bring in: the copy, on a worker. */
+/* The Saves page's look for a save to bring in, on a worker (#6085). */
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancel;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    SDL_AtomicInt asked;  /* it asked whether to go on: it is in the old folder */
+    bool asked_reported;
+#endif
+    PlayerBringInLook look;
+} PlayerUiSavesLookJob;
+
+/* The Saves page's Bring in, Back up, Restore or Add a save: the copy, on a worker. */
 typedef struct {
     SDL_Thread *thread;
     SDL_AtomicInt done;
@@ -165,8 +177,11 @@ typedef struct {
     SDL_AtomicInt held;    /* the test's hold has begun */
     bool held_reported;
 #endif
-    PlayerBringInWork work;
-} PlayerUiBringInJob;
+    bool bring_in;         /* `bringing`, else `saves` */
+    PlayerBringInWork bringing;
+    PlayerSavesWork saves;
+    char name[NK_MAX_PATH]; /* what the card names: the save or the backup's date */
+} PlayerUiSavesJob;
 
 struct PlayerUiNk {
     SDL_Window *window;     /* the launcher window: Settings reads its display's refresh rate */
@@ -190,7 +205,8 @@ struct PlayerUiNk {
         uint64_t next_ms;             /* when to look at the inbox again */
     } inbox_check;
     PlayerUiOlderSavesJob *older_saves_job; /* the check running now, or NULL */
-    PlayerUiBringInJob *bring_in_job;       /* the Bring in running now, or NULL */
+    PlayerUiSavesLookJob *saves_look_job;   /* the look running now, or NULL */
+    PlayerUiSavesJob *saves_job;            /* the work on the saves running now, or NULL */
     NkUiViewport viewport;
     size_t library_page;
     int enhanced_tab;       /* session UI state; never serialized with player settings */
@@ -418,9 +434,11 @@ struct PlayerUiNk {
     const char *saves_kept[PLAYER_UI_SAVES_UNIT_CAP];
     size_t saves_kept_count;
     size_t saves_kept_more;
-    NkMemstickPlanUnit saves_bring_in;
-    /* The question and note for the offer, with each copy's date (#4585), made with the offer
-       and not each frame, since they read the saves. */
+    /* What the look in the game's old folder found, once it has an answer: empty until then. */
+    NkMemstickBringLook saves_look;
+    bool saves_look_known;
+    char saves_look_disc[NK_MAX_DISC_ID_LEN];
+    /* The question and note for its offer, with each copy's date (#4585). */
     char saves_bring_in_question[NK_MAX_PATH + 160];
     char saves_bring_in_note[320];
     char saves_bring_in_problem[160];
@@ -3343,17 +3361,46 @@ static void player_ui_saves_problem(PlayerUiNk *player, const char *problem) {
     fprintf(stderr, "[PLAYER] The Saves page could not list the saves: %s\n", problem);
 }
 
-/* Whether the Saves page's game has a save on its way in: the card shows that and nothing else. */
-static bool player_ui_bringing_in(const PlayerUiNk *player, const PlayerApp *app) {
-    const int index = player->bring_in_job
-        ? player_app_resolve_game(app, &player->title_game) : -1;
-    return index >= 0 &&
-           strcmp(app->games[index].disc_id, player->bring_in_job->work.disc_id) == 0;
+/* Whether a worker copies saves of the Saves page's game: the card shows that and nothing else. */
+static bool player_ui_saves_working(const PlayerUiNk *player, const PlayerApp *app) {
+    const PlayerUiSavesJob *job = player->saves_job;
+    const int index = job ? player_app_resolve_game(app, &player->title_game) : -1;
+    return index >= 0 && strcmp(app->games[index].disc_id,
+                                job->bring_in ? job->bringing.disc_id : job->saves.disc_id) == 0;
 }
 
-/* `work` has what the page offers now when a Bring in just read it; NULL reads it here. */
-static void player_ui_saves_reload_after(PlayerUiNk *player, PlayerApp *app, int index,
-                                         const PlayerBringInWork *work) {
+/* The page offers nothing to bring in until a look has an answer again. */
+static void player_ui_saves_look_forget(PlayerUiNk *player) {
+    memset(&player->saves_look, 0, sizeof(player->saves_look));
+    player->saves_look_known = false;
+    player->saves_look_disc[0] = '\0';
+    player->saves_bring_in_problem[0] = '\0';
+    player->saves_bring_in_question[0] = '\0';
+    player->saves_bring_in_note[0] = '\0';
+}
+
+static void player_ui_saves_look_keep(PlayerUiNk *player, const char *disc_id,
+                                      const NkMemstickBringLook *found) {
+    const NkMemstickCollisionResult result = found->result;
+    player_ui_saves_look_forget(player);
+    player->saves_look = *found;
+    player->saves_look_known = true;
+    (void)snprintf(player->saves_look_disc, sizeof(player->saves_look_disc), "%s", disc_id);
+    if (found->offer.name[0])
+        player_app_bring_in_words(found, player->saves_bring_in_question,
+                                  sizeof(player->saves_bring_in_question),
+                                  player->saves_bring_in_note,
+                                  sizeof(player->saves_bring_in_note));
+    if (result != NK_MEMSTICK_COLLISION_COPIED && result != NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED &&
+        result != NK_MEMSTICK_COLLISION_INVALID) {
+        (void)snprintf(player->saves_bring_in_problem, sizeof(player->saves_bring_in_problem),
+                       NK_UI_STR(REMOVE_SAVES_BRING_IN_INSPECT_FAILED),
+                       nk_memstick_bring_in_result_code(result));
+    }
+}
+
+/* The page's rows. What there is to bring in comes from the look, on its worker. */
+static void player_ui_saves_reload(PlayerUiNk *player, PlayerApp *app, int index) {
     static const char *const kinds[PLAYER_SAVE_BACKUP_KIND_COUNT] = {
         NK_UI_STR(ADAPTER_SAVES_BACKUP_REGULAR), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_RESTORE),
         NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_ADD), NK_UI_STR(ADAPTER_SAVES_BACKUP_BEFORE_REMOVE),
@@ -3468,27 +3515,6 @@ static void player_ui_saves_reload_after(PlayerUiNk *player, PlayerApp *app, int
             player->saves_refused[i] = player->saves_refused_text[i];
         player->saves_refused_more = total - player->saves_refused_count;
     }
-    NkMemstickCollisionResult offer;
-    if (work != NULL) {
-        player->saves_bring_in = work->next;
-        offer = work->next_result;
-    } else {
-        offer = player_app_bring_in_offer(app, index, &player->saves_bring_in);
-    }
-    player->saves_bring_in_problem[0] = '\0';
-    player->saves_bring_in_question[0] = '\0';
-    player->saves_bring_in_note[0] = '\0';
-    if (player->saves_bring_in.name[0])
-        player_app_bring_in_words(&player->saves_bring_in, player->saves_bring_in_question,
-                                  sizeof(player->saves_bring_in_question),
-                                  player->saves_bring_in_note,
-                                  sizeof(player->saves_bring_in_note));
-    if (offer != NK_MEMSTICK_COLLISION_COPIED && offer != NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED &&
-        offer != NK_MEMSTICK_COLLISION_INVALID) {
-        (void)snprintf(player->saves_bring_in_problem, sizeof(player->saves_bring_in_problem),
-                       NK_UI_STR(REMOVE_SAVES_BRING_IN_INSPECT_FAILED),
-                       nk_memstick_bring_in_result_code(offer));
-    }
     player->saves_list_count = player_app_list_save_backups(
         app, index, player->saves_list, PLAYER_UI_SAVES_LIST_CAP, &player->saves_total);
     if (player->saves_first >= player->saves_list_count) player->saves_first = 0u;
@@ -3520,10 +3546,6 @@ static void player_ui_saves_reload_after(PlayerUiNk *player, PlayerApp *app, int
     }
 }
 
-static void player_ui_saves_reload(PlayerUiNk *player, PlayerApp *app, int index) {
-    player_ui_saves_reload_after(player, app, index, NULL);
-}
-
 static size_t player_ui_saves_page_rows(const PlayerUiNk *player) {
     size_t rows;
     if (player->saves_first >= player->saves_list_count) return 0u;
@@ -3538,7 +3560,7 @@ static void player_ui_saves_status(PlayerUiNk *player, PlayerUiNoteKind kind, co
 
 static NkUiId player_ui_saves_initial_focus(const PlayerUiNk *player) {
     if (player->saves_record_missing) return PLAYER_UI_ID_SAVES_BACK;
-    if (player->saves_bring_in.name[0]) return PLAYER_UI_ID_SAVES_BRING_IN;
+    if (player->saves_look.offer.name[0]) return PLAYER_UI_ID_SAVES_BRING_IN;
     return player->saves_has ? PLAYER_UI_ID_SAVES_BACK_UP : PLAYER_UI_ID_SAVES_ADD;
 }
 
@@ -3658,15 +3680,128 @@ static void player_ui_android_op(PlayerUiNk *player, PlayerApp *app, int index, 
     }
 }
 
+/* On the worker: whether to stop, asked before each entry and each block of a file. */
+static bool player_ui_saves_look_step(void *context, uint64_t done, uint64_t total) {
+    PlayerUiSavesLookJob *job = (PlayerUiSavesLookJob *)context;
+    (void)done;
+    (void)total;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    const char *hold = getenv("NK_UI_TEST_SAVES_LOOK_HOLD_MS");
+    if (!SDL_SetAtomicInt(&job->asked, 1) && hold != NULL) {
+        /* A slow drive. */
+        const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
+        while (SDL_GetTicks() < end && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
+    }
+#endif
+    return SDL_GetAtomicInt(&job->cancel) == 0;
+}
+
+/* Wakes an idle launcher, which waits for an event, once a worker is done. */
+static void player_ui_wake(void) {
+    SDL_Event event;
+    SDL_zero(event);
+    event.type = SDL_EVENT_USER;
+    event.user.code = -1;
+    (void)SDL_PushEvent(&event);
+}
+
+static int SDLCALL player_ui_saves_look_worker(void *userdata) {
+    PlayerUiSavesLookJob *job = (PlayerUiSavesLookJob *)userdata;
+    player_bring_in_look_run(&job->look);
+    SDL_SetAtomicInt(&job->done, 1);
+    player_ui_wake(); /* `job` may be gone by then */
+    return 0;
+}
+
+/* Starts the look for the page's game when it has none yet. It reads whole saves, so it leaves the
+   folders alone while something writes there and while a game starts or runs. */
+static void player_ui_saves_look_start(PlayerUiNk *player, PlayerApp *app) {
+    if (player->saves_look_job || player->saves_look_known || player->saves_job ||
+        nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_SAVES) return;
+    const int index = player_app_resolve_game(app, &player->title_game);
+    if (player_app_saves_blocker(app, index) != NULL) return;
+    PlayerUiSavesLookJob *job = (PlayerUiSavesLookJob *)calloc(1, sizeof(*job));
+    if (!job) return;
+    if (!player_app_bring_in_look_begin(app, index, &job->look)) {
+        player_ui_saves_look_keep(player, app->games[index].disc_id, &job->look.found);
+        free(job);
+        return;
+    }
+    job->look.watch.step = player_ui_saves_look_step;
+    job->look.watch.context = job;
+    job->thread = SDL_CreateThread(player_ui_saves_look_worker, NULL, job);
+    if (!job->thread) {
+        fprintf(stderr, "[PLAYER] The look for older saves has no worker (%s); looking now.\n",
+                SDL_GetError());
+        player_bring_in_look_run(&job->look);
+        player_ui_saves_look_keep(player, job->look.disc_id, &job->look.found);
+        free(job);
+        return;
+    }
+    player->saves_look_job = job;
+}
+
+static void player_ui_saves_look_stop(PlayerUiNk *player) {
+    PlayerUiSavesLookJob *job = player->saves_look_job;
+    if (!job) return;
+    SDL_SetAtomicInt(&job->cancel, 1);
+    SDL_WaitThread(job->thread, NULL);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    printf("[PLAYER_UI_TEST] saves_look stopped\n");
+#endif
+    free(job);
+    player->saves_look_job = NULL;
+}
+
+void player_ui_nk_update_saves_look(PlayerUiNk *player, PlayerApp *app) {
+    if (!player || !player->ready || !app) return;
+    PlayerUiSavesLookJob *job = player->saves_look_job;
+    if (job) {
+        const int index = player_app_resolve_game(app, &player->title_game);
+        const bool page = nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES &&
+                          index >= 0 && strcmp(app->games[index].disc_id, job->look.disc_id) == 0;
+        if (!page) SDL_SetAtomicInt(&job->cancel, 1);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        if (!job->asked_reported && SDL_GetAtomicInt(&job->asked)) {
+            job->asked_reported = true;
+            printf("[PLAYER_UI_TEST] saves_look reading\n");
+        }
+#endif
+        if (!SDL_GetAtomicInt(&job->done)) return;
+        SDL_WaitThread(job->thread, NULL);
+        player->saves_look_job = NULL;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        if (!page) printf("[PLAYER_UI_TEST] saves_look left\n");
+#endif
+        if (page && job->look.found.result != NK_MEMSTICK_COLLISION_STOPPED) {
+            const NkUiId first = player_ui_saves_initial_focus(player);
+            player_ui_saves_look_keep(player, job->look.disc_id, &job->look.found);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            printf("[PLAYER_UI_TEST] saves_look found=%s\n", player->saves_look.offer.name);
+#endif
+            /* The offer takes the focus the page opened with, and none that was moved. */
+            if (player->saves_look.offer.name[0] && player->saves_ask == PLAYER_UI_SAVES_ASK_NONE &&
+                (player->saves_focus == first || (player->saves_focus == 0u &&
+                                                  nk_ui_focused(player->ui) == first)))
+                player->saves_focus = player_ui_saves_initial_focus(player);
+            player_ui_nk_request_present(player);
+        }
+        free(job);
+    }
+    player_ui_saves_look_start(player, app);
+}
+
 static void player_ui_open_saves(PlayerUiNk *player, PlayerApp *app, int index) {
     player->saves_first = 0u;
     player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     player->saves_waiting_pick = false;
     player->saves_status[0] = '\0';
     player->saves_status_kind = PLAYER_UI_NOTE_NEUTRAL;
+    player_ui_saves_look_forget(player);
     player_ui_saves_reload(player, app, index);
-    player->saves_focus = player_ui_bringing_in(player, app) ? PLAYER_UI_ID_SAVES_CANCEL
-                                                            : player_ui_saves_initial_focus(player);
+    player->saves_focus = player_ui_saves_working(player, app)
+        ? PLAYER_UI_ID_SAVES_CANCEL : player_ui_saves_initial_focus(player);
+    player_ui_saves_look_start(player, app);
 }
 
 /* ---- Cheats (#2639): the title page's panel over cheat_db.h's list ---- */
@@ -3839,10 +3974,10 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
     }
 }
 
-/* Add a save with the folder picked: a save of that name already there asks
-   before it is replaced, and on a READY shared stick a name that is not the
-   game's asks before it is added (#2744). */
 bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app) {
+    /* A worker reads the picked folder, which on Android is a copy that goes once nobody holds it. */
+    if (player && player->saves_job && !player->saves_job->bring_in &&
+        player->saves_job->saves.job == PLAYER_SAVES_JOB_ADD) return true;
     int index = player_app_resolve_game(app, &app->saves_pick_game);
     return player && nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES &&
            !player_ui_nk_flow_view(app->active_view) && index >= 0 &&
@@ -3873,65 +4008,21 @@ void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app) {
     player->saves_ask_other_name = false;
 }
 
-static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
-                                const char *picked, bool replace, bool other_name) {
-    char stamp[24];
-    char added[72];
-    char error[NK_MAX_PATH + 160];
-    char text[sizeof(player->saves_status)];
-    PlayerSavesResult result;
-    bool on_stick = player->saves_place == PLAYER_SAVES_SHARED_STICK;
-    added[0] = '\0';
-    error[0] = '\0';
-    player_app_save_stamp_now(stamp, sizeof(stamp));
-    player_ui_nk_stop_older_saves(player);
-    result = player_app_add_save(app, index, picked, replace, other_name, stamp, added,
-                                 sizeof(added), error, sizeof(error));
-    if (result == PLAYER_SAVES_EXISTS || result == PLAYER_SAVES_ASK_NAME) {
-        (void)snprintf(player->saves_ask_path, sizeof(player->saves_ask_path), "%s", picked);
-        (void)snprintf(player->saves_ask_name, sizeof(player->saves_ask_name), "%s", added);
-        player->saves_ask_other_name = other_name;
-        player->saves_ask = result == PLAYER_SAVES_EXISTS ? PLAYER_UI_SAVES_ASK_REPLACE
-                                                          : PLAYER_UI_SAVES_ASK_OTHER_NAME;
-        player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
-        return;
-    }
-    player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
-    player->saves_ask_other_name = false;
-    player->saves_focus = PLAYER_UI_ID_SAVES_ADD;
-    if (result == PLAYER_SAVES_DONE) {
-        player->saves_first = 0u;
-        player_ui_saves_reload(player, app, index);
-        (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_ADD_RESULT),
-                       replace ? NK_UI_STR(ADAPTER_SAVES_REPLACED) : NK_UI_STR(ADAPTER_SAVES_ADDED), added,
-                       !replace ? ""
-                       : on_stick ? NK_UI_STR(ADAPTER_SAVES_REPLACE_KEPT_COPIES)
-                                  : NK_UI_STR(ADAPTER_SAVES_REPLACE_BACKUP),
-                       error[0] != '\0' ? " " : "");
-        if (error[0] != '\0') {
-            size_t used = strlen(text);
-            (void)snprintf(text + used, sizeof(text) - used, "%s", error);
-        }
-        player_ui_saves_status(player, error[0] != '\0' ? PLAYER_UI_NOTE_WARNING
-                                                         : PLAYER_UI_NOTE_DONE, text);
-        return;
-    }
-    player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-    player_app_set_saves_error(app, "SAVES_ADD_FAILED", NK_UI_STR(ADAPTER_SAVES_ADD_ERROR_TITLE),
-                         error[0] != '\0' ? error : NK_UI_STR(ADAPTER_SAVES_ADD_ERROR),
-                         NK_UI_STR(ADAPTER_RECOVERY_BACK),
-                         VIEW_LIBRARY);
+/* Where the end of a job is said: on the Saves page while it still shows the game (its index),
+   else (-1) in the library's notice. */
+static int player_ui_saves_page_of(const PlayerUiNk *player, const PlayerApp *app,
+                                   const char *disc_id) {
+    const int index = player_app_resolve_game(app, &player->title_game);
+    return nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES && index >= 0 &&
+           strcmp(app->games[index].disc_id, disc_id) == 0 ? index : -1;
 }
 
-/* What became of a Bring in: on the Saves page while it still shows the game, else in the
-   library's notice. */
+/* What became of a Bring in. */
 static void player_ui_bring_in_show(PlayerUiNk *player, PlayerApp *app,
                                     const PlayerBringInWork *work,
                                     NkMemstickCollisionResult result) {
     const NkMemstickPlanUnit *unit = &work->offer;
-    const int index = player_app_resolve_game(app, &player->title_game);
-    const bool page = nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES &&
-                      index >= 0 && strcmp(app->games[index].disc_id, work->disc_id) == 0;
+    const int page = player_ui_saves_page_of(player, app, work->disc_id);
     PlayerUiNoteKind kind = PLAYER_UI_NOTE_WARNING;
     char text[sizeof(player->saves_status)];
     if (result == NK_MEMSTICK_COLLISION_COPIED) {
@@ -3951,24 +4042,112 @@ static void player_ui_bring_in_show(PlayerUiNk *player, PlayerApp *app,
                        nk_memstick_bring_in_result_code(result));
     }
     fprintf(stderr, "SAVES_BRING_IN %s: %s\n", nk_memstick_bring_in_result_code(result), text);
-    if (page) {
+    if (page >= 0) {
         player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
-        player_ui_saves_reload_after(player, app, index, work);
+        if (work->next.result != NK_MEMSTICK_COLLISION_STOPPED)
+            player_ui_saves_look_keep(player, work->disc_id, &work->next);
+        player_ui_saves_reload(player, app, page);
         player->saves_focus = player_ui_saves_initial_focus(player);
         player_ui_saves_status(player, kind, text);
     } else {
-        (void)snprintf(app->library_notice, sizeof(app->library_notice), "%s", text);
+        (void)snprintf(app->library_notice, sizeof(app->library_notice), "%.*s",
+                       (int)sizeof(app->library_notice) - 1, text);
     }
     player_ui_nk_request_present(player);
 }
 
+/* What became of a Back up, a Restore or an Add a save (`name`: the backup's date, for a Restore). */
+static void player_ui_saves_work_show(PlayerUiNk *player, PlayerApp *app,
+                                      const PlayerSavesWork *work, const char *name,
+                                      PlayerSavesResult result) {
+    const char *error = work->error;
+    const int page = player_ui_saves_page_of(player, app, work->disc_id);
+    const bool on_stick = player->saves_place == PLAYER_SAVES_SHARED_STICK;
+    const char *more = error[0] != '\0' ? " " : "";
+    PlayerUiNoteKind kind = error[0] != '\0' ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_DONE;
+    char text[sizeof(player->saves_status)] = "";
+    player_ui_nk_request_present(player);
+    if (page >= 0 && (result == PLAYER_SAVES_EXISTS || result == PLAYER_SAVES_ASK_NAME)) {
+        (void)snprintf(player->saves_ask_path, sizeof(player->saves_ask_path), "%s", work->path);
+        (void)snprintf(player->saves_ask_name, sizeof(player->saves_ask_name), "%s", work->added);
+        player->saves_ask_other_name = work->other_name;
+        player->saves_ask = result == PLAYER_SAVES_EXISTS ? PLAYER_UI_SAVES_ASK_REPLACE
+                                                          : PLAYER_UI_SAVES_ASK_OTHER_NAME;
+        player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
+        return;
+    }
+    if (page >= 0) {
+        player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+        player->saves_ask_other_name = false;
+        player->saves_focus = work->job == PLAYER_SAVES_JOB_ADD ? PLAYER_UI_ID_SAVES_ADD
+                                                                : PLAYER_UI_ID_SAVES_BACK_UP;
+        player->saves_first = 0u;
+        /* The stick's saves are others now; a backup changed none, and nor did work that stopped. */
+        if (work->job != PLAYER_SAVES_JOB_BACK_UP && result != PLAYER_SAVES_STOPPED)
+            player_ui_saves_look_forget(player);
+        player_ui_saves_reload(player, app, page);
+    }
+    if (result == PLAYER_SAVES_STOPPED) {
+        kind = PLAYER_UI_NOTE_NEUTRAL;
+        (void)snprintf(text, sizeof(text), "%s", NK_UI_STR(SETTINGS_CHEAT_DB_CANCELLED));
+    } else if (work->job == PLAYER_SAVES_JOB_BACK_UP && result == PLAYER_SAVES_NOTHING) {
+        kind = PLAYER_UI_NOTE_NEUTRAL;
+        (void)snprintf(text, sizeof(text), "%s",
+                       page >= 0 && player->saves_unsure ? NK_UI_STR(ADAPTER_SAVES_UNSURE_TO_BACK_UP)
+                                                         : NK_UI_STR(ADAPTER_SAVES_NONE_TO_BACK_UP));
+    } else if (result != PLAYER_SAVES_DONE) {
+        const char *back = NK_UI_STR(ADAPTER_RECOVERY_BACK);
+        if (page >= 0) player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+        if (work->job == PLAYER_SAVES_JOB_BACK_UP) {
+            player_app_set_saves_error(app, "SAVES_BACKUP_FAILED",
+                                       NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR_TITLE),
+                                       error[0] != '\0' ? error : NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR),
+                                       back, VIEW_LIBRARY);
+        } else if (work->job == PLAYER_SAVES_JOB_RESTORE) {
+            player_app_set_saves_error(app, "SAVES_RESTORE_FAILED",
+                                       NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR_TITLE),
+                                       error[0] != '\0' ? error : NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR),
+                                       back, VIEW_LIBRARY);
+        } else {
+            player_app_set_saves_error(app, "SAVES_ADD_FAILED",
+                                       NK_UI_STR(ADAPTER_SAVES_ADD_ERROR_TITLE),
+                                       error[0] != '\0' ? error : NK_UI_STR(ADAPTER_SAVES_ADD_ERROR),
+                                       back, VIEW_LIBRARY);
+        }
+        return;
+    } else if (work->job == PLAYER_SAVES_JOB_BACK_UP) {
+        kind = PLAYER_UI_NOTE_DONE;
+        (void)snprintf(text, sizeof(text), "%s", NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS));
+    } else if (work->job == PLAYER_SAVES_JOB_RESTORE) {
+        (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_RESTORE_RESULT), name,
+                       work->kept[0] == '\0' ? ""
+                       : on_stick            ? NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)
+                                             : NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER),
+                       more);
+    } else {
+        (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_ADD_RESULT),
+                       work->replace ? NK_UI_STR(ADAPTER_SAVES_REPLACED)
+                                     : NK_UI_STR(ADAPTER_SAVES_ADDED), work->added,
+                       !work->replace ? ""
+                       : on_stick     ? NK_UI_STR(ADAPTER_SAVES_REPLACE_KEPT_COPIES)
+                                      : NK_UI_STR(ADAPTER_SAVES_REPLACE_BACKUP), more);
+    }
+    if (result == PLAYER_SAVES_DONE && work->job != PLAYER_SAVES_JOB_BACK_UP && error[0] != '\0') {
+        const size_t used = strlen(text);
+        (void)snprintf(text + used, sizeof(text) - used, "%s", error);
+    }
+    if (page >= 0) player_ui_saves_status(player, kind, text);
+    else (void)snprintf(app->library_notice, sizeof(app->library_notice), "%.*s",
+                        (int)sizeof(app->library_notice) - 1, text);
+}
+
 /* On the worker, before each entry and each block of a file. */
-static bool player_ui_bring_in_step(void *context, uint64_t done, uint64_t total) {
-    PlayerUiBringInJob *job = (PlayerUiBringInJob *)context;
+static bool player_ui_saves_job_step(void *context, uint64_t done, uint64_t total) {
+    PlayerUiSavesJob *job = (PlayerUiSavesJob *)context;
     if (total != 0u) {
         SDL_SetAtomicInt(&job->percent, done >= total ? 100 : (int)(done * 100u / total));
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-        const char *hold = getenv("NK_UI_TEST_BRING_IN_HOLD_MS");
+        const char *hold = getenv("NK_UI_TEST_SAVES_HOLD_MS");
         if (hold != NULL && done != 0u && !SDL_SetAtomicInt(&job->held, 1)) {
             /* A slow drive, once the first block is copied. */
             const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
@@ -3980,41 +4159,44 @@ static bool player_ui_bring_in_step(void *context, uint64_t done, uint64_t total
 }
 
 static bool player_ui_bring_in_closing(void *context) {
-    return SDL_GetAtomicInt(&((PlayerUiBringInJob *)context)->closing) != 0;
+    return SDL_GetAtomicInt(&((PlayerUiSavesJob *)context)->closing) != 0;
 }
 
-static int SDLCALL player_ui_bring_in_worker(void *userdata) {
-    PlayerUiBringInJob *job = (PlayerUiBringInJob *)userdata;
-    SDL_Event event;
-    player_bring_in_work_run(&job->work);
+static int SDLCALL player_ui_saves_job_worker(void *userdata) {
+    PlayerUiSavesJob *job = (PlayerUiSavesJob *)userdata;
+    if (job->bring_in) player_bring_in_work_run(&job->bringing);
+    else player_saves_work_run(&job->saves);
     SDL_SetAtomicInt(&job->done, 1);
-    /* Only wakes an idle launcher: `job` may be gone by then. */
-    SDL_zero(event);
-    event.type = SDL_EVENT_USER;
-    event.user.code = -1;
-    (void)SDL_PushEvent(&event);
+    player_ui_wake(); /* `job` may be gone by then */
     return 0;
 }
 
-void player_ui_nk_update_bring_in(PlayerUiNk *player, PlayerApp *app) {
-    PlayerUiBringInJob *job = player ? player->bring_in_job : NULL;
+void player_ui_nk_update_saves_job(PlayerUiNk *player, PlayerApp *app) {
+    PlayerUiSavesJob *job = player ? player->saves_job : NULL;
     if (!job || !app) return;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     if (!job->held_reported && SDL_GetAtomicInt(&job->held)) {
         job->held_reported = true;
-        printf("[PLAYER_UI_TEST] bring_in copying percent=%d\n", SDL_GetAtomicInt(&job->percent));
+        printf("[PLAYER_UI_TEST] saves copying percent=%d pick_held=%d\n",
+               SDL_GetAtomicInt(&job->percent), player_ui_nk_holds_save_pick(player, app));
     }
 #endif
     if (!SDL_GetAtomicInt(&job->done)) return;
     if (job->thread) SDL_WaitThread(job->thread, NULL);
-    player->bring_in_job = NULL;
-    player_ui_bring_in_show(player, app, &job->work, player_app_bring_in_finish(app, &job->work));
-    player_older_saves_check_release(&job->work.older);
+    player->saves_job = NULL;
+    if (job->bring_in) {
+        player_ui_bring_in_show(player, app, &job->bringing,
+                                player_app_bring_in_finish(app, &job->bringing));
+        player_older_saves_check_release(&job->bringing.older);
+    } else {
+        player_ui_saves_work_show(player, app, &job->saves, job->name,
+                                  player_app_saves_work_finish(app, &job->saves));
+    }
     free(job);
 }
 
-bool player_ui_nk_close_bring_in(PlayerUiNk *player, PlayerApp *app, uint32_t wait_ms) {
-    PlayerUiBringInJob *job = player ? player->bring_in_job : NULL;
+bool player_ui_nk_close_saves_job(PlayerUiNk *player, PlayerApp *app, uint32_t wait_ms) {
+    PlayerUiSavesJob *job = player ? player->saves_job : NULL;
     if (!job) return true;
     const uint64_t start = SDL_GetTicks();
     SDL_SetAtomicInt(&job->closing, 1);
@@ -4022,50 +4204,94 @@ bool player_ui_nk_close_bring_in(PlayerUiNk *player, PlayerApp *app, uint32_t wa
     while (!SDL_GetAtomicInt(&job->done)) {
         if (SDL_GetTicks() - start >= wait_ms) {
             SDL_DetachThread(job->thread);
-            player->bring_in_job = NULL;
+            player->saves_job = NULL;
             return false;
         }
         SDL_Delay(5u);
     }
-    player_ui_nk_update_bring_in(player, app);
+    player_ui_nk_update_saves_job(player, app);
     return true;
 }
 
-/* Bring in, confirmed. The copy runs on a worker and the card shows it, with Cancel. */
+/* The work is ready: it runs on a worker, and the card shows it with Cancel. */
+static void player_ui_saves_job_start(PlayerUiNk *player, PlayerUiSavesJob *job, const char *name) {
+    (void)snprintf(job->name, sizeof(job->name), "%s", name);
+    SDL_SetAtomicInt(&job->percent, -1);
+    player->saves_job = job;
+    player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
+    player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
+    player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+    job->thread = SDL_CreateThread(player_ui_saves_job_worker, NULL, job);
+    if (!job->thread) {
+        fprintf(stderr, "[PLAYER] The work on the saves has no worker (%s); copying now.\n",
+                SDL_GetError());
+        (void)player_ui_saves_job_worker(job);
+    }
+}
+
+/* Bring in, confirmed. */
 static void player_ui_saves_bring_in(PlayerUiNk *player, PlayerApp *app, int index) {
-    PlayerUiBringInJob *job = player->bring_in_job ? NULL
-                                                   : (PlayerUiBringInJob *)calloc(1, sizeof(*job));
+    PlayerUiSavesJob *job = player->saves_job ? NULL : (PlayerUiSavesJob *)calloc(1, sizeof(*job));
     PlayerBringInWork refused;
-    NkMemstickCollisionResult result;
+    PlayerBringInWork *work = job ? &job->bringing : &refused;
     player_ui_nk_stop_older_saves(player); /* it reads in the old folder */
-    result = player_app_bring_in_begin(app, index, &player->saves_bring_in,
-                                       job ? &job->work : &refused);
+    NkMemstickCollisionResult result =
+        player_app_bring_in_begin(app, index, &player->saves_look.offer, work);
     if (!job && result == NK_MEMSTICK_COLLISION_COPIED) {
-        app->bring_in.running = false;
-        refused.result = result = NK_MEMSTICK_COLLISION_IO; /* no memory for the worker's job */
+        app->saves_job.running = false;
+        result = NK_MEMSTICK_COLLISION_IO; /* no memory for the worker's job */
     }
     if (result != NK_MEMSTICK_COLLISION_COPIED) {
-        PlayerBringInWork *work = job ? &job->work : &refused;
-        work->next = work->offer = player->saves_bring_in;
-        work->next_result = NK_MEMSTICK_COLLISION_COPIED;
+        work->offer = player->saves_look.offer;
+        work->next.result = NK_MEMSTICK_COLLISION_STOPPED; /* the offer stays */
         (void)snprintf(work->disc_id, sizeof(work->disc_id), "%s", app->games[index].disc_id);
         player_ui_bring_in_show(player, app, work, result);
         free(job);
         return;
     }
-    job->work.step = player_ui_bring_in_step;
-    job->work.closing = player_ui_bring_in_closing;
-    job->work.context = job;
-    SDL_SetAtomicInt(&job->percent, -1);
-    player->bring_in_job = job;
-    player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
-    player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
-    player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-    job->thread = SDL_CreateThread(player_ui_bring_in_worker, NULL, job);
-    if (!job->thread) {
-        fprintf(stderr, "[PLAYER] Bring in has no worker (%s); copying now.\n", SDL_GetError());
-        (void)player_ui_bring_in_worker(job);
+    job->bring_in = true;
+    work->step = player_ui_saves_job_step;
+    work->closing = player_ui_bring_in_closing;
+    work->context = job;
+    player_ui_saves_job_start(player, job, work->offer.name);
+}
+
+/* Back up, Restore or Add a save, confirmed; `name` is what the card says beside it. */
+static void player_ui_saves_work(PlayerUiNk *player, PlayerApp *app, int index, PlayerSavesJob kind,
+                                 const char *path, bool replace, bool other_name,
+                                 const char *name) {
+    PlayerUiSavesJob *job = player->saves_job ? NULL : (PlayerUiSavesJob *)calloc(1, sizeof(*job));
+    /* It reads in the folders that this writes to. */
+    if (kind != PLAYER_SAVES_JOB_BACK_UP) player_ui_nk_stop_older_saves(player);
+    if (!job || !player_app_saves_work_begin(app, index, kind, path, replace, other_name,
+                                             &job->saves)) {
+        PlayerSavesWork *refused = job ? &job->saves : (PlayerSavesWork *)calloc(1, sizeof(*refused));
+        if (refused) {
+            refused->job = kind;
+            (void)snprintf(refused->disc_id, sizeof(refused->disc_id), "%s",
+                           app->games[index].disc_id);
+            player_ui_saves_work_show(player, app, refused, name, PLAYER_SAVES_FAILED);
+        }
+        if (!job) free(refused);
+        free(job);
+        return;
     }
+    job->saves.watch.step = player_ui_saves_job_step;
+    job->saves.watch.context = job;
+    player_ui_saves_job_start(player, job, name);
+}
+
+/* Add a save with the folder picked: a save of that name already there asks before it is
+   replaced, and on a READY shared stick a name that is not the game's asks before it is added
+   (#2744). */
+static void player_ui_saves_add(PlayerUiNk *player, PlayerApp *app, int index,
+                                const char *picked, bool replace, bool other_name) {
+    size_t end = strlen(picked), start;
+    char name[NK_MAX_PATH];
+    while (end > 0u && nk_platform_is_path_separator(picked[end - 1u])) --end;
+    for (start = end; start > 0u && !nk_platform_is_path_separator(picked[start - 1u]);) --start;
+    (void)snprintf(name, sizeof(name), "%.*s", (int)(end - start), picked + start);
+    player_ui_saves_work(player, app, index, PLAYER_SAVES_JOB_ADD, picked, replace, other_name, name);
 }
 
 /* Set this save aside, confirmed: the save saves_ask_name (#4850). */
@@ -4078,7 +4304,9 @@ static void player_ui_saves_set_aside(PlayerUiNk *player, PlayerApp *app, int in
     player_ui_nk_stop_older_saves(player); /* it reads in the old folder the save can be in */
     const PlayerSavesResult result = player_app_set_save_aside(
         app, index, player->saves_ask_name, stamp, NULL, 0u, error, sizeof(error));
+    player_ui_saves_look_forget(player);
     player_ui_saves_reload(player, app, index);
+    player_ui_saves_look_start(player, app);
     player->saves_focus = player_ui_saves_initial_focus(player);
     if (result == PLAYER_SAVES_DONE) {
         (void)snprintf(text, sizeof(text), NK_UI_STR(REMOVE_SAVES_ASIDE_DONE_FORMAT),
@@ -4097,19 +4325,14 @@ static void player_ui_saves_set_aside(PlayerUiNk *player, PlayerApp *app, int in
                          NK_UI_STR(ADAPTER_RECOVERY_BACK), VIEW_LIBRARY);
 }
 
-/* One Saves dialog control. Back up and Restore run here, on this frame; Bring in on a worker. */
+/* One Saves dialog control. What copies saves runs on a worker (player_ui_saves_job_start). */
 static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, unsigned op,
                                PlayerUiAction *out_action) {
-    char stamp[24];
     char path[NK_MAX_PATH];
-    char error[sizeof(app->last_error.message)];
-    char text[sizeof(player->saves_status)];
-    PlayerSavesResult result;
     bool blocked = player_app_saves_blocker(app, index) != NULL || player->saves_record_missing;
-    error[0] = '\0';
-    if (player_ui_bringing_in(player, app)) {
+    if (player_ui_saves_working(player, app)) {
         /* Only its Cancel is on the card: the worker stops before its next block. */
-        if (op == PLAYER_UI_SAVES_CANCEL) SDL_SetAtomicInt(&player->bring_in_job->cancel, 1);
+        if (op == PLAYER_UI_SAVES_CANCEL) SDL_SetAtomicInt(&player->saves_job->cancel, 1);
         return;
     }
     if (op == PLAYER_UI_SAVES_OPEN_FOLDER) {
@@ -4135,26 +4358,7 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
     } else if (blocked) {
         player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     } else if (op == PLAYER_UI_SAVES_BACK_UP) {
-        player_app_save_stamp_now(stamp, sizeof(stamp));
-        result = player_app_back_up_saves(app, index, stamp, PLAYER_SAVE_BACKUP_MANUAL, path,
-                                          sizeof(path), error, sizeof(error));
-        player->saves_first = 0u;
-        player_ui_saves_reload(player, app, index);
-        if (result == PLAYER_SAVES_DONE) {
-            player_ui_saves_status(player, PLAYER_UI_NOTE_DONE,
-                                   NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS));
-        } else if (result == PLAYER_SAVES_NOTHING) {
-            player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
-                                   player->saves_unsure
-                                       ? NK_UI_STR(ADAPTER_SAVES_UNSURE_TO_BACK_UP)
-                                       : NK_UI_STR(ADAPTER_SAVES_NONE_TO_BACK_UP));
-        } else {
-            player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-            player_app_set_saves_error(app, "SAVES_BACKUP_FAILED", NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR_TITLE),
-                                 error[0] != '\0' ? error
-                                                  : NK_UI_STR(ADAPTER_SAVES_BACKUP_ERROR),
-                                 NK_UI_STR(ADAPTER_RECOVERY_BACK), VIEW_LIBRARY);
-        }
+        player_ui_saves_work(player, app, index, PLAYER_SAVES_JOB_BACK_UP, NULL, false, false, "");
     } else if (op == PLAYER_UI_SAVES_ADD) {
         player->saves_waiting_pick = true;
         app->saves_pick_ready = false;
@@ -4163,7 +4367,7 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
         player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL,
                                nk_platform_host_kind() == NK_HOST_ANDROID
                                    ? "" : NK_UI_STR(ADAPTER_SAVES_PICK_FOLDER));
-    } else if (op == PLAYER_UI_SAVES_BRING_IN && !blocked && player->saves_bring_in.name[0]) {
+    } else if (op == PLAYER_UI_SAVES_BRING_IN && !blocked && player->saves_look.offer.name[0]) {
         player->saves_ask = PLAYER_UI_SAVES_ASK_BRING_IN;
         player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
     } else if (op >= PLAYER_UI_SAVES_ASIDE_BASE) {
@@ -4201,42 +4405,12 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
     } else if (op == PLAYER_UI_SAVES_CONFIRM &&
                player->saves_ask == PLAYER_UI_SAVES_ASK_RESTORE &&
                player->saves_ask_row < player_ui_saves_page_rows(player)) {
-        char kept[NK_MAX_PATH];
         char when[32];
         const PlayerSaveBackup *backup =
             &player->saves_list[player->saves_first + player->saves_ask_row];
         (void)snprintf(path, sizeof(path), "%s", backup->path);
         (void)snprintf(when, sizeof(when), "%s", player->saves_when[player->saves_ask_row]);
-        player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
-        player->saves_focus = PLAYER_UI_ID_SAVES_BACK_UP;
-        bool on_stick = player->saves_place == PLAYER_SAVES_SHARED_STICK;
-        kept[0] = '\0';
-        player_app_save_stamp_now(stamp, sizeof(stamp));
-        player_ui_nk_stop_older_saves(player);
-        result = player_app_restore_saves(app, index, path, stamp, kept, sizeof(kept), error,
-                                          sizeof(error));
-        player->saves_first = 0u;
-        player_ui_saves_reload(player, app, index);
-        if (result == PLAYER_SAVES_DONE) {
-            (void)snprintf(text, sizeof(text),
-                           NK_UI_STR(ADAPTER_SAVES_RESTORE_RESULT), when,
-                           kept[0] == '\0' ? ""
-                           : on_stick      ? NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)
-                                           : NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER),
-                           error[0] != '\0' ? " " : "");
-            if (error[0] != '\0') {
-                size_t used = strlen(text);
-                (void)snprintf(text + used, sizeof(text) - used, "%s", error);
-            }
-            player_ui_saves_status(player, error[0] != '\0' ? PLAYER_UI_NOTE_WARNING
-                                                              : PLAYER_UI_NOTE_DONE, text);
-        } else {
-            player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-            player_app_set_saves_error(app, "SAVES_RESTORE_FAILED", NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR_TITLE),
-                                 error[0] != '\0' ? error
-                                                  : NK_UI_STR(ADAPTER_SAVES_RESTORE_ERROR),
-                                 NK_UI_STR(ADAPTER_RECOVERY_BACK), VIEW_LIBRARY);
-        }
+        player_ui_saves_work(player, app, index, PLAYER_SAVES_JOB_RESTORE, path, false, false, when);
     }
 }
 
@@ -4654,7 +4828,7 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
             if (translated[i].down) player_ui_find_close(player);
         } else if (translated[i].type == NK_UI_EV_BACK &&
                    nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES &&
-                   (player->saves_ask != PLAYER_UI_SAVES_ASK_NONE || player->bring_in_job != NULL)) {
+                   (player->saves_ask != PLAYER_UI_SAVES_ASK_NONE || player->saves_job != NULL)) {
             /* The Saves card's question, or a save on its way in, answers Back with Cancel and the
                card stays (docs/PLAYER_UI_DESIGN.md); the router would close it. */
             if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
@@ -5231,6 +5405,7 @@ static void player_ui_older_saves_report(PlayerUiOlderSavesJob *job) {
 
 void player_ui_nk_stop_older_saves(PlayerUiNk *player) {
     PlayerUiOlderSavesJob *job = player ? player->older_saves_job : NULL;
+    if (player) player_ui_saves_look_stop(player);
     if (!job) return;
     SDL_SetAtomicInt(&job->cancel, 1);
     SDL_WaitThread(job->thread, NULL);
@@ -7435,15 +7610,16 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.listed = player->saves_list_count;
             model.ask = player->saves_ask;
             model.now_s = player_ui_nk_now_s(player);
-            if (player_ui_bringing_in(player, app)) {
-                model.ask = PLAYER_UI_SAVES_BRINGING_IN;
-                model.bring_in_percent = SDL_GetAtomicInt(&player->bring_in_job->percent);
-                model.bring_in_stopping = SDL_GetAtomicInt(&player->bring_in_job->cancel) != 0;
+            if (player_ui_saves_working(player, app)) {
+                model.ask = PLAYER_UI_SAVES_COPYING;
+                model.copy_name = player->saves_job->name;
+                model.copy_percent = SDL_GetAtomicInt(&player->saves_job->percent);
+                model.copy_stopping = SDL_GetAtomicInt(&player->saves_job->cancel) != 0;
             }
             model.ask_row = player->saves_ask_row;
             model.ask_name = player->saves_ask_name;
-            if (player->saves_bring_in.name[0]) {
-                model.bring_in_name = player->saves_bring_in.name;
+            if (player->saves_look.offer.name[0]) {
+                model.bring_in_name = player->saves_look.offer.name;
                 model.bring_in_question = player->saves_bring_in_question;
                 model.bring_in_note = player->saves_bring_in_note;
             }

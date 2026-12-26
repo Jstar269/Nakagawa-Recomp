@@ -2004,7 +2004,7 @@ typedef enum {
     PLAYER_UI_SAVES_ASK_BRING_IN,   /* Bring in the older player's save? */
     PLAYER_UI_SAVES_ASK_OTHER_NAME, /* Add the save ask_name, whose name is not this game's? */
     PLAYER_UI_SAVES_ASK_ASIDE,      /* Set the refused save ask_name aside? (#4850) */
-    PLAYER_UI_SAVES_BRINGING_IN     /* no question: the save is brought in now, with Cancel */
+    PLAYER_UI_SAVES_COPYING     /* no question: a worker copies saves now, with Cancel */
 } PlayerUiSavesAsk;
 
 /* On a READY shared stick the card lists the game's saves there, a few at a time. */
@@ -2031,8 +2031,9 @@ typedef struct {
     const char *bring_in_question; /* the question with the save's date (#4585), or NULL */
     const char *bring_in_note;  /* where the offered save will go */
     const char *bring_in_problem; /* why an older save could not be inspected */
-    int bring_in_percent;       /* BRINGING_IN: how much of the copy is done, or -1 before it begins */
-    bool bring_in_stopping;     /* BRINGING_IN: Cancel was chosen */
+    const char *copy_name;      /* COPYING: the save or the backup's date, or empty */
+    int copy_percent;           /* COPYING: how much of the copy is done, or -1 before it begins */
+    bool copy_stopping;         /* COPYING: Cancel was chosen */
     double now_s;               /* drives the copy's bar (0 holds it still) */
     const char *const *units;   /* on a READY shared stick, the game's saves there, one line
                                    each ("PSP/SAVEDATA/ULUS10001DATA00 · 120 KB"), or NULL */
@@ -2337,7 +2338,7 @@ bool player_ui_nk_draws_view(int view);
 /* True while the library's find box is open on the library: what the keyboard
    types goes into it, so the host's letter shortcuts and Backspace-as-Back wait. */
 bool player_ui_nk_find_open(const PlayerUiNk *player);
-/* A pick belongs to the Saves card that opened it, through both Add questions. */
+/* A pick belongs to the Saves card that opened it, through both Add questions and the copy. */
 bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app);
 void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app);
 /* Where the player is in its screens, for a file picker's request to remember (0 with no
@@ -2451,17 +2452,20 @@ void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app);
 /* Once per loop: looks for saves an older Nakagawa wrote after the move on a worker, once the
    window has shown a frame, and keeps what it found (#5919). The worker only reads. */
 void player_ui_nk_update_older_saves(PlayerUiNk *player, PlayerApp *app);
-/* Stops that worker and waits for it, one file block at most: called before anything that
+/* Stops that worker, and the Saves page's look, and waits for them, one file block at most: called before anything that
    writes or moves saves, starts a game, or closes. A later loop looks again from the start.
    NULL player is a no-op. */
 void player_ui_nk_stop_older_saves(PlayerUiNk *player);
-/* Once per loop: a Bring In that ended on its worker is shown on the Saves page, or in the
-   library's notice when that page was left. */
-void player_ui_nk_update_bring_in(PlayerUiNk *player, PlayerApp *app);
+/* Once per loop: the Saves page's look for a save to bring in (#6085) starts when the page has no
+   answer yet, is stopped when the page was left, and shows its offer when it ends. */
+void player_ui_nk_update_saves_look(PlayerUiNk *player, PlayerApp *app);
+/* Once per loop: a Bring in, Back up, Restore or Add a save that ended on its worker is shown on the
+   Saves page, or in the library's notice when that page was left. */
+void player_ui_nk_update_saves_job(PlayerUiNk *player, PlayerApp *app);
 /* Closing stops it at its next block and waits for it, at most wait_ms. It leaves the whole save
-   or nothing. False when a slow drive kept it longer: it then ends with the process, and a hidden
-   folder of the copy can stay. NULL player is a no-op. */
-bool player_ui_nk_close_bring_in(PlayerUiNk *player, PlayerApp *app, uint32_t wait_ms);
+   or nothing. False when a slow drive kept it longer: it then ends with the process, and a part of
+   the copy can stay, never at a save's place. NULL player is a no-op. */
+bool player_ui_nk_close_saves_job(PlayerUiNk *player, PlayerApp *app, uint32_t wait_ms);
 /* True when neither the launcher music, an open game page's clip nor the UI sounds
    hold an audio stream and no worker is decoding a track or clip: a game may start.
    True for a NULL player. */

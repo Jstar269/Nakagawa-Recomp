@@ -306,31 +306,31 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
     return result;
 }
 
-/* The card while an older player's save is brought in: its name, how far the copy is, and Cancel,
-   which Back answers too. */
-static void saves_bringing_in(NkUi *ui, const PlayerUiSavesModel *model, float inner,
+/* The card while saves are copied: what is copied, how far it is, and Cancel, which Back answers
+   too. */
+static void saves_copying(NkUi *ui, const PlayerUiSavesModel *model, float inner,
                               PlayerUiAction *result) {
     const NkUiTheme *theme = nk_ui_theme(ui);
     NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
-    const bool copying = model->bring_in_percent >= 0;
+    const bool copying = model->copy_percent >= 0;
     char percent[16];
     nk_ui_text_role(ui, FLOW_ID_MESSAGE,
-                    model->bring_in_stopping ? NK_UI_STR(TITLE_SAVES_MOVE_CANCELLING)
+                    model->copy_stopping ? NK_UI_STR(TITLE_SAVES_MOVE_CANCELLING)
                                              : NK_UI_STR(TITLE_SAVES_MOVE_HEADING),
                     NK_UI_TYPE_BODY, theme->paper);
-    nk_ui_text_role(ui, FLOW_ID_DETAILS, safe_text(model->bring_in_name, ""), NK_UI_TYPE_BODY_S,
-                    theme->muted);
+    if (model->copy_name != NULL && model->copy_name[0] != '\0')
+        nk_ui_text_role(ui, FLOW_ID_DETAILS, model->copy_name, NK_UI_TYPE_BODY_S, theme->muted);
     if (copying) {
         (void)snprintf(percent, sizeof(percent), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT),
-                       model->bring_in_percent);
+                       model->copy_percent);
         nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_frame_text(ui, percent), NK_UI_TYPE_DATA,
                         theme->paper);
     }
     nk_ui_progress_bar(ui, FLOW_ID_BAR, inner,
-                       copying ? (float)model->bring_in_percent / 100.0f : -1.0f, model->now_s);
+                       copying ? (float)model->copy_percent / 100.0f : -1.0f, model->now_s);
     if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
         if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_CANCEL, NK_UI_STR(REMOVE_CANCEL),
-                         model->bring_in_stopping ? NK_UI_BUTTON_DISABLED : 0u)) {
+                         model->copy_stopping ? NK_UI_BUTTON_DISABLED : 0u)) {
             *result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
                              (PlayerUiPrimaryAction)PLAYER_UI_SAVES_CANCEL);
         }
@@ -406,8 +406,8 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
         uint32_t style = NK_UI_BUTTON_DANGER;
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                      NK_UI_SPACE_3);
-        if (model->ask == PLAYER_UI_SAVES_BRINGING_IN) {
-            saves_bringing_in(ui, model, inner, &result);
+        if (model->ask == PLAYER_UI_SAVES_COPYING) {
+            saves_copying(ui, model, inner, &result);
             scr_flow_end(ui, "", prompts, 3u);
             return result;
         }
