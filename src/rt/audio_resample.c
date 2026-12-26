@@ -15,7 +15,8 @@
 /* Blackman-windowed sinc design: 96 taps, a 0-18 kHz passband, and a target
  * of at least 60 dB rejection from the 22.05 kHz output Nyquist upward. The
  * roughly 4 kHz transition suits 44.1/48 kHz game audio while leaving a broad
- * voice-and-music passband. The 0.9-Nyquist cutoff is scaled for downsampling. */
+ * voice-and-music passband. The 0.9-Nyquist cutoff is scaled for downsampling; for a
+ * lower input rate the whole design scales with it, about 0.8 of the input Nyquist. */
 
 /* atan(2^-i) in turns, Q32. These fixed constants and integer CORDIC rotation
  * keep coefficients bit-identical across host libm implementations. */

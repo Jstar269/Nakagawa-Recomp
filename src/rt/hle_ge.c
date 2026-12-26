@@ -361,7 +361,7 @@ static int ge_list_run(CpuState *s, int slot, uint32_t pc, int resume, uint32_t 
         if (ge_take_signal_fault(fault, sizeof(fault))) {
             /* The list stopped at a SIGNAL JUMP, CALL or RET the GE driver refuses, at a
              * SIGNAL behaviour that is not modelled, such as PAUSE (ge.c ge_signal_end), or at a
-             * CALL or RET past its call stack (ge_list_fail): the run stops by name, and the list
+             * RET with an empty call stack (ge_list_fail): the run stops by name, and the list
              * stays at that command. Handler calls queued before it are not made. */
             (void)hle_unmodelled_stop(hle_import_name(import_nid), "%s", fault);
             *next_pc = next;

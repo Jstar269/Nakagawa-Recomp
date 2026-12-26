@@ -217,7 +217,18 @@ void hle_lock(void) {
 }
 void hle_unlock(void) { atomic_flag_clear_explicit(&s_hle_lock, memory_order_release); }
 
-/* The guest address a loaded image exports for nid, or 0. The caller holds hle_lock. */
+/* Whether addr lies in a resident image whose module has started. */
+static int started_image_holds(uint32_t addr) {
+    for (unsigned i = 0; i < s_prx_image_count; i++)
+        if (s_prx_images[i].started && addr >= s_prx_images[i].base && addr < s_prx_images[i].end)
+            return 1;
+    return 0;
+}
+
+/* The guest address a loaded image exports for nid, or 0. When several resident images export
+ * it, the last loaded of the started ones answers, else the last loaded: loading a second
+ * provider, or a start of it that fails, leaves the running one in place (#5333). Which of two
+ * started providers a PSP links is not measured. The caller holds hle_lock. */
 static uint32_t late_import_target_locked(uint32_t nid) {
     unsigned lo = 0, hi = s_late_import_n;
     while (lo < hi) {
@@ -225,7 +236,13 @@ static uint32_t late_import_target_locked(uint32_t nid) {
         if (s_late_imports[mid].nid < nid) lo = mid + 1;
         else hi = mid;
     }
-    return lo < s_late_import_n && s_late_imports[lo].nid == nid ? s_late_imports[lo].target : 0u;
+    if (lo == s_late_import_n || s_late_imports[lo].nid != nid) return 0u;
+    unsigned last = lo;
+    while (last + 1u < s_late_import_n && s_late_imports[last + 1u].nid == nid) last++;
+    if (last != lo)
+        for (unsigned i = last + 1u; i-- > lo;)
+            if (started_image_holds(s_late_imports[i].target)) return s_late_imports[i].target;
+    return s_late_imports[last].target;
 }
 
 uint32_t sr_hle_resolve_late_import(uint32_t nid) {
@@ -467,6 +484,15 @@ static int sr_user_partition_overlaps(uint32_t base, uint32_t end) {
 FreeBlock s_free_blocks[HLE_MAX_FREE_BLOCKS];
 int s_nfree_blocks = 0;
 
+/* Every path that needs one more free range than the host table holds stops the run by name here.
+ * Dropping a freed range would lose its memory for the rest of the run, and refusing an allocation
+ * that a free range holds would report this runtime's limit to the guest as a PSP result (#4638). */
+static void partition_free_ranges_exhausted(void) {
+    (void)hle_unmodelled_stop(hle_import_name(sr_last_nid),
+                              "with %d free ranges in the user partition, the most this runtime "
+                              "records", HLE_MAX_FREE_BLOCKS);
+}
+
 static void free_list_insert_sorted(uint32_t addr, uint32_t size) {
     /* Insert [addr, addr+size) into s_free_blocks sorted by addr and coalesce
      * with touching neighbours. No bump-pointer rollback: the caller owns the
@@ -500,7 +526,7 @@ static void free_list_insert_sorted(uint32_t addr, uint32_t size) {
             s_free_blocks[idx].size = size;
             s_nfree_blocks++;
         } else {
-            fprintf(stderr, "partition_free_block: free block table exhausted\n");
+            partition_free_ranges_exhausted();
         }
     }
 }
@@ -664,8 +690,10 @@ uint32_t alloc_block(uint32_t size) {
         const uint32_t lead = a - f_addr;
         if (f_size < lead || f_size - lead < needed_slot) continue;
         /* Keeping both the head and the tail free needs one more free-list entry. */
-        if (lead != 0u && f_size - lead != needed_slot && s_nfree_blocks >= HLE_MAX_FREE_BLOCKS)
-            continue;
+        if (lead != 0u && f_size - lead != needed_slot && s_nfree_blocks >= HLE_MAX_FREE_BLOCKS) {
+            partition_free_ranges_exhausted();
+            return 0xFFFFFFFFu;
+        }
         found_fb = i;
         addr = a;
         break;
@@ -812,8 +840,7 @@ static int partition_hole_alloc_high_aligned(uint32_t size, uint32_t align, uint
         const int head = base > f_addr, tail = end < f_end;
         if (head && tail) {
             if (s_nfree_blocks >= HLE_MAX_FREE_BLOCKS) {
-                fprintf(stderr, "partition: High request [0x%08x,0x%08x) would split a freed block "
-                        "and the free-block table is full -- refused\n", base, end);
+                partition_free_ranges_exhausted();
                 return 0;
             }
             for (int j = s_nfree_blocks; j > i + 1; j--) s_free_blocks[j] = s_free_blocks[j - 1];
@@ -1024,7 +1051,10 @@ uint32_t sr_alloc_block_at(uint32_t addr, uint32_t size, const char *name) {
     static uint32_t gap_pieces[HLE_MAX_FREE_BLOCKS][2];   /* off the guest coroutine's stack */
     int ngap = have_gap ? skipped_gap_pieces(gap_start, addr, gap_pieces, HLE_MAX_FREE_BLOCKS) : 0;
     need_slots += ngap;
-    if (s_nfree_blocks + need_slots > HLE_MAX_FREE_BLOCKS) return 0xFFFFFFFFu;
+    if (s_nfree_blocks + need_slots > HLE_MAX_FREE_BLOCKS) {
+        partition_free_ranges_exhausted();
+        return 0xFFFFFFFFu;
+    }
 
     int slot = -1;
     for (int i = 0; i < s_nblocks; i++) {
@@ -2687,10 +2717,7 @@ static uint32_t started_module_export(uint32_t nid) {
     if (main_export) return main_export;
     if (atomic_load_explicit(&s_prx_started_count, memory_order_acquire) == 0) return 0;
     uint32_t t = late_import_target(nid);
-    if (!t) return 0;
-    for (unsigned i = 0; i < s_prx_image_count; i++)
-        if (s_prx_images[i].started && t >= s_prx_images[i].base && t < s_prx_images[i].end) return t;
-    return 0;
+    return t && started_image_holds(t) ? t : 0u;
 }
 
 SrVarExport s_var_exports[SR_VAR_EXPORT_MAX];
@@ -2848,18 +2875,6 @@ static void hle_module_thread_exit(uint32_t uid) {
     retire_loaded_module(mod);
     fprintf(stderr, "PRX_SELFSTOP_UNLOADED_SYNTHETIC: uid=0x%x caller thread exited; "
                     "retired the stopped module\n", modid);
-}
-
-int loadexec_ms0_path(const char *path) {
-    static const char prefix[] = "ms0:/";
-    if (!path) return 0;
-    for (size_t i = 0; i < sizeof(prefix) - 1u; i++) {
-        char c = path[i];
-        if (!c) return 0;
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        if (c != prefix[i]) return 0;
-    }
-    return 1;
 }
 
 /* Player quit request (#1392). PSPSDK documents the exit callback as the game's notice that
@@ -3258,6 +3273,7 @@ void sr_hle_release_thread_resources(uint32_t thread_uid) {
         if (abandoned) savedata_dialog_work_abandoned(abandoned);
         io_cwd_release_thread(thread_uid);
         hle_io_release_thread(thread_uid);
+        hle_audio_release_thread(thread_uid);
         mbx_remove_thread_waiters(thread_uid);
         sr_hle_lwmutex_release_thread(thread_uid);
 
@@ -3265,7 +3281,7 @@ void sr_hle_release_thread_resources(uint32_t thread_uid) {
             if (fpl_slot(i)->used) fpl_remove_waiter(fpl_slot(i), thread_uid);
         }
         for (int i = 0; i < TLSPL_MAX; i++) {
-            if (s_tlspls[i].used) tlspl_release_thread(&s_tlspls[i], thread_uid);
+            if (s_tlspls[i].used) (void)tlspl_release_thread(&s_tlspls[i], thread_uid);
         }
     }
 }
@@ -3906,7 +3922,6 @@ int hle_fd_allocate(void) {
  * a PSP-3000 6.61 by PSP-KERNEL-SEM-001 io-seek64 and io-seek64-rdwr, 2026-10-31, probe
  * 0c3cf0da). Other devices keep the named not-supported boundary there (UNMEASURED). A refused
  * seek leaves the position unchanged. WHENCE is already validated (< 3). */
-int loadexec_ms0_path(const char *path);
 
 /* SR_CALLCOUNT instrumentation: per-NID call tallies, dumped at the capture point. */
 static struct { uint32_t nid; const char *nm; unsigned long n; } g_cc[512];
@@ -4553,6 +4568,13 @@ static int hle_describe_wait_object(uint32_t thread_uid, uint32_t obj, char *out
         snprintf(out, cap, "variable pool 0x%x", obj);
         return 1;
     }
+    for (int i = 0; i < TLSPL_MAX; i++) {
+        const TlsplPool *tls = &s_tlspls[i];
+        if (!tls->used || tls->uid != obj) continue;
+        snprintf(out, cap, "thread-local pool 0x%x '%s' free=%u/%u", obj, tls->name,
+                 tls->free_blocks, tls->num_blocks);
+        return 1;
+    }
     return 0;
 }
 
@@ -4964,20 +4986,17 @@ void loadexec_reset_user_partition(void) {
 
 int sr_hle_loadexec_boot_module(const char *guest_path, uint32_t *entry_out,
                                 uint32_t *gp_out) {
+    char program[sizeof(s_loadexec_program_path)];
     const char *file = NULL;
-    int required = 0;
-    SrGuestModulePlacement placement = SR_GUEST_MODULE_FIXED;
-    if (!guest_path || !entry_out || !gp_out || !loadexec_ms0_path(guest_path) ||
-        !sr_title_config_guest_module(guest_path, &file, NULL, &required, &placement) ||
-        !required || placement != SR_GUEST_MODULE_RUNTIME ||
-        !loadexec_manifest_file_safe(file) ||
+    if (!guest_path || !entry_out || !gp_out ||
+        !loadexec_declared_program(guest_path, program, sizeof(program), &file) ||
         !loadexec_module_file_matches_translation(file)) {
         fprintf(stderr, "LOAD_EXEC_PACKAGE_PATH_REFUSED: program is absent from the "
                         "required runtime-module list\n");
         return 0;
     }
 
-    uint32_t uid = load_module_by_guest_path(guest_path, 0u);
+    uint32_t uid = load_module_by_guest_path(program, 0u);
     if (uid == 0u || (uid & 0x80000000u)) {
         fprintf(stderr, "LOAD_EXEC_PROGRAM_LOAD_FAILED: declared package program refused "
                         "by its runtime module loader\n");
@@ -5002,7 +5021,7 @@ int sr_hle_loadexec_boot_module(const char *guest_path, uint32_t *entry_out,
     mod->start_entry_ran = 1;
     mark_module_started(mod->module_start);
     s_loadexec_boot_uid = uid;
-    snprintf(s_loadexec_program_path, sizeof(s_loadexec_program_path), "%s", guest_path);
+    snprintf(s_loadexec_program_path, sizeof(s_loadexec_program_path), "%s", program);
     *entry_out = mod->module_start;
     *gp_out = mod->gp;
     return 1;

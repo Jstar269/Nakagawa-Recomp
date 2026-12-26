@@ -9,6 +9,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import types
@@ -498,14 +499,23 @@ class TestFormatPortabilityCheck(unittest.TestCase):
         self.assertEqual([call for call in calls if str(missing) in call], [], calls)
 
     def test_core_sources_are_the_documented_defaults_and_a_fresh_copy(self) -> None:
-        """The default set is the 24 portable core files, handed out as a copy the caller may edit."""
+        """The default set is the 32 portable core files, handed out as a copy the caller may edit."""
         sources = get_core_sources(REPO_ROOT)
-        self.assertEqual(len(sources), 24)
+        self.assertEqual(len(sources), 32)
         for expected in ("src/rt/recomp.c", "src/rt/cpu_lle.c", "src/rt/sr_coro.c", "src/rt/pgd.c"):
             self.assertIn(expected, sources)
         before = list(get_core_sources(REPO_ROOT))
         sources.append("src/rt/edited_by_the_caller.c")
         self.assertEqual(get_core_sources(REPO_ROOT), before)
+
+    def test_the_pgd_crypto_sources_are_all_checked(self) -> None:
+        """Every runtime links PGD_CRYPTO_SRCS, so a source added there is checked for 32-bit newlib too."""
+        makefile = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
+        listed = re.search(r"^PGD_CRYPTO_SRCS := ((?:.*\\\n)*.*)$", makefile, re.M)
+        assert listed is not None
+        crypto = listed.group(1).replace("\\\n", " ").split()
+        self.assertIn("src/core/nk_psp_aes.c", crypto)
+        self.assertEqual([path for path in crypto if path not in get_core_sources(REPO_ROOT)], [])
 
     def test_the_compile_command_carries_the_core_include_paths(self) -> None:
         """Each core file is compiled with the same include directories the real core build uses."""
@@ -520,7 +530,7 @@ class TestFormatPortabilityCheck(unittest.TestCase):
             self.assertIn("-I" + str(directory), command)
 
     def test_the_cli_checks_the_default_core_file_set(self) -> None:
-        """With no file arguments the CLI compiles all 24 default core files and says so."""
+        """With no file arguments the CLI compiles all 32 default core files and says so."""
         compiled: list[list[str]] = []
 
         def scripted(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess:
@@ -534,8 +544,8 @@ class TestFormatPortabilityCheck(unittest.TestCase):
                 contextlib.redirect_stdout(output):
             rc = main(["--shim-dir", str(self.shim_dir)])
         self.assertEqual(rc, 0)
-        self.assertEqual(len(compiled), 24)
-        self.assertIn("24/24 files clean", output.getvalue())
+        self.assertEqual(len(compiled), 32)
+        self.assertIn("32/32 files clean", output.getvalue())
 
     def test_the_check_defines_the_flight_recorder_macro(self) -> None:
         """A core source that needs the flight recorder linked builds under the check."""

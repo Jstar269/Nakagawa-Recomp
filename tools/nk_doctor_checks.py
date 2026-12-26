@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import importlib
 import json
 import os
@@ -1329,7 +1331,8 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
                       make_command: str | None = None) -> tuple[bool, bool]:
     """(header found, loader library found), asked of the build itself.
 
-    Make evaluates the Makefile as the build will, in `environ`, and runs two recipe lines:
+    Make evaluates the Makefile as the build will, in `environ` but for the language of the
+    messages, and runs two recipe lines:
     one preprocesses `#include <vulkan/vulkan.h>` with the compile flags, the other links a
     program that calls vkGetInstanceProcAddr as the title's link line does, with its whole
     LIBS, and the linker reports who references and who defines that symbol. Its build folder
@@ -1354,7 +1357,9 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
                 [make, "--no-print-directory", f"BUILD_ROOT={Path(build_root).as_posix()}",
                  *(argument for text in _VULKAN_PROBE_EVALS for argument in ("--eval", text)),
                  _VULKAN_PROBE_GOAL],
-                cwd=root, env=dict(environ), capture_output=True, text=True, errors="replace",
+                # The linker's words are read below, so this check alone runs in English.
+                cwd=root, env={**environ, "LC_ALL": "C", "LANGUAGE": ""},
+                capture_output=True, text=True, errors="replace",
                 check=False,
                 timeout=120,
             )
@@ -1390,11 +1395,30 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
         f"unresolved reference of {_VULKAN_LOADER_SYMBOL}" + (f": {failure}" if failure else ""))
 
 
+def linux_system_read_only(path: str = "/usr") -> bool:
+    """Whether no one can write to this system's own files, so the usual package install fails.
+
+    The same two questions as nk_platform_folder_is_read_only (src/core/nk_platform_posix.c):
+    the mount's read-only flag, and access(2)'s EROFS for a read-only btrfs subvolume, which
+    has no mount flag and which os.access cannot tell from a missing permission.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        if os.statvfs(path).f_flag & os.ST_RDONLY:
+            return True
+        access = ctypes.CDLL(None, use_errno=True).access
+    except (OSError, AttributeError):
+        return False
+    return access(os.fsencode(path), os.W_OK) != 0 and ctypes.get_errno() == errno.EROFS
+
+
 def linux_build_library_gaps(
     environ: Mapping[str, str], *,
     sdl3_gap: Callable[[], str | None] | None = None,
     vulkan_gaps: Callable[[Mapping[str, str]], tuple[bool, bool]] | None = None,
     make_command: str | None = None,
+    system_read_only: Callable[[], bool] | None = None,
 ) -> str | None:
     """The refusal for a Linux package build whose development files are missing (#4053).
 
@@ -1402,6 +1426,8 @@ def linux_build_library_gaps(
     Without them the build used to run for minutes and stop in the compiler with no name
     the player could show. The message names each missing piece and what provides it, or,
     when the Vulkan check could give no answer, why (a check with no answer never passes).
+    Where the system's own files are read-only the usual package install fails, so the message
+    names the container route instead (#4057).
 
     The package planner (tools/title_codegen_plan.py --check-build-libraries) asks this as
     its first act, in the environment Make will run in and with the Make it will run
@@ -1433,6 +1459,9 @@ def linux_build_library_gaps(
         ))
         fixes.append("For Vulkan, install libvulkan-dev (vulkan-loader-devel and vulkan-headers "
                      "on Fedora).")
+    if fixes and (system_read_only or linux_system_read_only)():
+        fixes = ["This system's own files are read-only, so build in a distrobox container: see "
+                 "\"Build games on a read-only system\" in docs/SETUP.md."]
     parts: list[str] = []
     if missing:
         parts.append("building a game needs " + " and ".join(missing) +
