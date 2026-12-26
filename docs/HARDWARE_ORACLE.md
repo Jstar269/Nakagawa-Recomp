@@ -2607,7 +2607,11 @@ One console is one data point; see §11. Nothing here closes issue #70
 - **PSP-3000 single-case run of `ge-tex-cache` (2026-12-26 UTC)**: game context, one launch on boot 392, commit
   `acad7c488d90`, case 280 of `tests/fixtures/psp_oracle/probe_ge_sample.c`. 309 records and the done record, all PASS
   and acceptance-eligible; no list timed out and the console was clean afterwards. One console, one launch. The raw
-  records stay in the private campaign directory.
+  records stay in the private campaign directory. From the run's envelope and log: model label PSP-3000, recorded by
+  the operator; system software 6.61 (the device reports 6.6.1); custom firmware ARK 5.3.1; source commit binding
+  MATCH. The `transport-write` preflight was staged at 03:22:46 UTC and passed. The launch lay between the full
+  check at 03:24:12 UTC and the end with status 0 at 03:24:46 UTC. An earlier attempt on this boot stopped before any
+  launch.
 
   | Evidence id | Cells cited | Not cited | Outcome (2026-12-26, `acad7c488d90`) |
   | --- | --- | --- | --- |
