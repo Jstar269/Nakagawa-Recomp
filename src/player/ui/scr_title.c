@@ -873,7 +873,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_STALL_STOP_GAME,
                                      model->startup_stop ? NK_UI_STR(OVERLAY_MENU_QUIT)
                                                          : NK_UI_STR(TITLE_STOP_GAME),
-                                     NK_UI_BUTTON_LARGE | NK_UI_BUTTON_DANGER)) {
+                                     NK_UI_BUTTON_LARGE | NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL)) {
                         result = action(PLAYER_UI_ACTION_STALL_STOP_GAME,
                                         model->title_index, PLAYER_UI_PRIMARY_NONE);
                     }

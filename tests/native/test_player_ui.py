@@ -1285,6 +1285,74 @@ class PlayerUiIdSourceTests(unittest.TestCase):
                                     f"{base}_SPAN {spans[base]:#x} cannot hold 1 + {count}")
 
 
+class FinalButtonSourceTests(unittest.TestCase):
+    """Every DANGER button of the launcher and the pause menu waits a moment before it takes a
+    press (NK_UI_BUTTON_FINAL), or stands here with the reason why it needs none."""
+
+    ASKS = "it opens a question"
+    AGAIN = "what it stops can be started again"
+    WITHOUT = {
+        ("scr_build.c", "PLAYER_UI_ID_JOB_CANCEL"): AGAIN,
+        ("scr_build.c", "flags"): ASKS,                      # the running build's Cancel build
+        ("scr_remove.c", "style"): "Replace keeps the save it replaces",
+        ("scr_remove.c", "stop_flags"): AGAIN,               # Stop build, for Android
+        ("scr_settings.c", "PLAYER_UI_ID_SETTINGS_FACTORY_RESET"): ASKS,
+        ("scr_settings.c", "PLAYER_UI_ID_SETTINGS_FACTORY_DELETE"): ASKS,
+        ("scr_settings.c", "PLAYER_UI_ID_SETTINGS_REMOVE_FONTS"): ASKS,
+        ("scr_title.c", "PLAYER_UI_ID_TITLE_REMOVE"): ASKS,
+        ("scr_wizard.c", "PLAYER_UI_ID_WIZARD_CANCEL"): AGAIN,
+        ("scr_wizard.c", "PLAYER_UI_ID_WIZARD_REMOVE_FONTS"): ASKS,
+    }
+
+    @staticmethod
+    def danger_buttons(source: str) -> list[tuple[str, bool]]:
+        """Each use of NK_UI_BUTTON_DANGER: the button's id, or the variable that holds the
+        flags, and whether NK_UI_BUTTON_FINAL is in the same flags. A width is no button."""
+        code = re.sub(r"/\*.*?\*/", lambda note: " " * len(note[0]), source, flags=re.S)
+        found = []
+        for use in re.finditer(r"\bNK_UI_BUTTON_DANGER\b", code):
+            depth, start = 0, use.start()
+            while depth >= 0 and code[start - 1] != ";":
+                start -= 1
+                depth += (code[start] in ")}") - (code[start] in "({")
+                if depth < 0 and not re.search(r"\w\s*$", code[:start]) and code[start] == "(":
+                    depth = 0                                # a bracket inside the flags
+            opened = code[start:use.start()]
+            called = re.search(r"(\w+)\s*$", code[:start])
+            if opened.startswith("(") and called and called[1] == "nk_ui_button_width":
+                continue
+            name = (re.search(r"\b(?:PLAYER_UI|NK_OVERLAY)_ID_\w+", opened) or
+                    re.search(r"\b(\w+)\s*=", opened))
+            assert name is not None, code[max(0, start - 80):use.end()]
+            flags = re.split(r"[,;{}]", code[use.end():])[0]
+            before = re.split(r"[,;{}=]", opened)[-1]
+            found.append((name[0].rstrip(" ="), "NK_UI_BUTTON_FINAL" in before + flags))
+        return found
+
+    def test_every_danger_button_waits_or_says_why_not(self) -> None:
+        waits, without = set(), set()
+        for folder in ("src/player/ui", "src/rt/overlay"):
+            for path in sorted((ROOT / folder).glob("*.c")):
+                for name, final in self.danger_buttons(path.read_text(encoding="utf-8")):
+                    (waits if final else without).add((path.name, name))
+        self.assertEqual(without, set(self.WITHOUT),
+                         "a DANGER button takes NK_UI_BUTTON_FINAL, or a reason in WITHOUT")
+        self.assertGreaterEqual(len(waits), 8, waits)
+
+    def test_the_reader_sees_each_way_a_button_is_written(self) -> None:
+        read = self.danger_buttons
+        self.assertEqual(read("if (nk_ui_button(ui, PLAYER_UI_ID_A, NK_UI_STR(A), NK_UI_BUTTON_DANGER)) {"),
+                         [("PLAYER_UI_ID_A", False)])
+        self.assertEqual(read("x = {{PLAYER_UI_ID_A, 0u}, {PLAYER_UI_ID_B, S(B),\n"
+                              " NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL, OP}};"),
+                         [("PLAYER_UI_ID_B", True)])
+        self.assertEqual(read("nk_ui_button(ui, PLAYER_UI_ID_C, l, NK_UI_BUTTON_DANGER |\n"
+                              " (on ? 0u : NK_UI_BUTTON_DISABLED));"), [("PLAYER_UI_ID_C", False)])
+        self.assertEqual(read("uint32_t flags = built ? A : NK_UI_BUTTON_DANGER; f(NK_UI_BUTTON_FINAL);"),
+                         [("flags", False)])
+        self.assertEqual(read("w = nk_ui_button_width(ui, l, NK_UI_BUTTON_DANGER); /* NK_UI_BUTTON_DANGER */"), [])
+
+
 class ErrorCodeSourceTests(unittest.TestCase):
     """#2007: every code the player raises as a card has a badge, so none falls through to a
     bare "Problem". The codes are read from the source, so a new one fails here until
@@ -15650,7 +15718,7 @@ class NativePlayerUiTests(unittest.TestCase):
         """#5343: Android's full-screen setting hides the system bars, so it has Cancel and Quit
         only: one Right from Cancel is Quit."""
         _, trail, quit = self.leave_run(
-            "KEY_F11", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100",
+            "KEY_F11", "WAIT_MS=100", "KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", self.FINAL_WAIT,
             "KEY_RETURN", env_extra={"NK_UI_TEST_ANDROID_LEAVE": "1"})
         self.assertEqual((trail, quit), ([self.LEAVE_CANCEL, self.LEAVE_QUIT], True))
 
@@ -15672,7 +15740,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 run, _, quit = self.leave_run(back, "WAIT_MS=100", select)
                 self.assertEqual((self.screens(run)[-1], quit), (self.LIBRARY_VIEW, False))
             with self.subTest(back=back, choice="quit from a window"):
-                _, trail, quit = self.leave_run(back, "WAIT_MS=100", right, "WAIT_MS=100",
+                _, trail, quit = self.leave_run(back, "WAIT_MS=100", right, self.FINAL_WAIT,
                                                    select)
                 self.assertEqual((trail, quit), ([self.LEAVE_CANCEL, self.LEAVE_QUIT], True))
             with self.subTest(back=back, choice="leave full screen"):
@@ -15687,7 +15755,7 @@ class NativePlayerUiTests(unittest.TestCase):
             with self.subTest(back=back, choice="quit from full screen"):
                 _, trail, quit = self.leave_run(
                     "KEY_F11", "WAIT_MS=100", back, "WAIT_MS=100", right, "WAIT_MS=100", right,
-                    "WAIT_MS=100", select)
+                    self.FINAL_WAIT, select)
                 self.assertEqual((trail, quit),
                                  ([self.LEAVE_CANCEL, self.LEAVE_FULL_SCREEN, self.LEAVE_QUIT],
                                   True))
@@ -15700,7 +15768,7 @@ class NativePlayerUiTests(unittest.TestCase):
             return " ".join(texts[-1].split())
 
         run, trail, quit = self.leave_run(
-            "PAD_EAST", "WAIT_MS=100", "PAD_DPAD_RIGHT", "WAIT_MS=100", "PAD_SOUTH",
+            "PAD_EAST", "WAIT_MS=100", "PAD_DPAD_RIGHT", self.FINAL_WAIT, "PAD_SOUTH",
             env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00005",
                        "NK_UI_TEST_MESSAGEBOX_FAIL": "1"})
         self.assertEqual((trail, quit), ([self.LEAVE_CANCEL, self.LEAVE_QUIT], True))

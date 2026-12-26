@@ -84,7 +84,7 @@ PlayerUiAction player_ui_screen_leave(NkUi *ui, const PlayerUiLeaveModel *model)
             {PLAYER_UI_ID_LEAVE_CANCEL, NK_UI_STR(LEAVE_CANCEL), 0u, PLAYER_UI_ACTION_BACK},
             {PLAYER_UI_ID_LEAVE_FULL_SCREEN, NK_UI_STR(LEAVE_FULL_SCREEN), 0u,
              PLAYER_UI_ACTION_LEAVE_FULL_SCREEN},
-            {PLAYER_UI_ID_LEAVE_QUIT, NK_UI_STR(LEAVE_QUIT), NK_UI_BUTTON_DANGER,
+            {PLAYER_UI_ID_LEAVE_QUIT, NK_UI_STR(LEAVE_QUIT), NK_UI_BUTTON_DANGER | NK_UI_BUTTON_FINAL,
              PLAYER_UI_ACTION_QUIT}
         };
         NkUiFlowRow flow;

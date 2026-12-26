@@ -3425,6 +3425,9 @@ static PlayerUiAction activate_library_button(NkUiId id,
     return result;
 }
 
+/* Press in the page's first frame, not once it has shown for a while. */
+static bool g_press_early;
+
 static PlayerUiAction activate_title_button(NkUiId id,
                                              const PlayerUiTitleModel *model) {
     NkUiConfig config;
@@ -3441,16 +3444,20 @@ static PlayerUiAction activate_title_button(NkUiId id,
     memset(&activate, 0, sizeof(activate));
     activate.type = NK_UI_EV_ACTIVATE;
     activate.down = true;
+    /* A button whose action can't be undone counts a press a second after it shows. */
+    for (int frame = 0; frame < 3 && !g_press_early; ++frame) {
+        nk_ui_begin(ui, 1.5 * frame);
+        (void)player_ui_screen_title(ui, model);
+        (void)end_frame(ui);
+    }
+    nk_ui_focus(ui, id);
     nk_ui_push_event(ui, &activate);
-    nk_ui_begin(ui, 0.0);
+    nk_ui_begin(ui, 4.5);
     result = player_ui_screen_title(ui, model);
     (void)end_frame(ui);
     nk_ui_destroy(ui);
     return result;
 }
-
-/* Press in the page's first frame, not once it has shown for a while. */
-static bool g_press_early;
 
 static PlayerUiAction activate_flow_button(NkUiId id, FlowCase which) {
     NkUiConfig config;
@@ -17968,6 +17975,10 @@ static void test_stalled_game_offers_stop_once(void) {
           !strstr(dump, "STOP GAME"), "only Quit to library ends a named startup stop");
     CHECK(activate_title_button(PLAYER_UI_ID_TITLE_STALL_STOP_GAME, &model).kind ==
               PLAYER_UI_ACTION_STALL_STOP_GAME, "Quit to library reaches the notice action");
+    g_press_early = true;
+    CHECK(activate_title_button(PLAYER_UI_ID_TITLE_STALL_STOP_GAME, &model).kind ==
+              PLAYER_UI_ACTION_NONE, "it waits a moment, too");
+    g_press_early = false;
     nk_ui_destroy(ui);
 }
 
@@ -20404,8 +20415,15 @@ static PlayerUiAction activate_leave_button(NkUiId id, const PlayerUiLeaveModel 
     memset(&activate, 0, sizeof(activate));
     activate.type = NK_UI_EV_ACTIVATE;
     activate.down = true;
+    /* A button whose action can't be undone counts a press a second after it shows. */
+    for (int frame = 0; frame < 3 && !g_press_early; ++frame) {
+        nk_ui_begin(ui, 1.5 * frame);
+        (void)player_ui_screen_leave(ui, model);
+        (void)end_frame(ui);
+    }
+    nk_ui_focus(ui, id);
     nk_ui_push_event(ui, &activate);
-    nk_ui_begin(ui, 0.0);
+    nk_ui_begin(ui, 4.5);
     result = player_ui_screen_leave(ui, model);
     (void)end_frame(ui);
     nk_ui_destroy(ui);
@@ -20589,6 +20607,12 @@ static void test_leave_asks_first(void) {
                       PLAYER_UI_ACTION_BACK, "Cancel closes the question");
             CHECK(activate_leave_button(PLAYER_UI_ID_LEAVE_QUIT, &leave).kind ==
                       PLAYER_UI_ACTION_QUIT, "Quit quits");
+            g_press_early = true;
+            CHECK(activate_leave_button(PLAYER_UI_ID_LEAVE_QUIT, &leave).kind ==
+                      PLAYER_UI_ACTION_NONE, "not as the question opens");
+            CHECK(activate_leave_button(PLAYER_UI_ID_LEAVE_CANCEL, &leave).kind ==
+                      PLAYER_UI_ACTION_BACK, "Cancel answers at once");
+            g_press_early = false;
             CHECK(!leave.full_screen ||
                       activate_leave_button(PLAYER_UI_ID_LEAVE_FULL_SCREEN, &leave).kind ==
                           PLAYER_UI_ACTION_LEAVE_FULL_SCREEN, "Leave full screen leaves it");
