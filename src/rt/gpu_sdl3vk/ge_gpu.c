@@ -226,13 +226,6 @@ _Static_assert(MAX_TGT <= ACE_HUD_SLOTS, "every target slot has its Ace HUD list
 #define SUBMIT_BATCH_MAX 128
 #define XFER_RING_DEFAULT_BYTES (8u << 20)
 #define TEX_SHADOW_MAX_BYTES (64u << 20)
-/* Source bytes a frame may compare again for textures it has already compared once (#5676). */
-#define TEX_RECHECK_FRAME_BYTES (4u << 20)
-/* Source bytes a frame compares whole at the textures' first uses in it. Past them, a texture that has
- * stayed the same for TEX_STILL_FRAMES compares in a row is compared a TEX_CHECK_PARTS-th at a time. */
-#define TEX_FIRST_CHECK_FRAME_BYTES (4u << 20)
-#define TEX_STILL_FRAMES 16u
-#define TEX_CHECK_PARTS 8u
 /* A slot can retain more than one recorded render before submission. Each render gets
  * a disjoint range; exhaustion submits early rather than overwriting vertices that an
  * earlier vkCmdDraw in the same command buffer still references. */
@@ -381,8 +374,6 @@ typedef struct {
     uint64_t full_hash;
     int full_hash_valid;
     uint32_t checked_run;                  /* ge_run_serial() */
-    uint64_t checked_frame;                /* xs_now() */
-    uint8_t still, check_part;             /* compares in a row that found it unchanged, and the part next in turn */
     uint64_t lru;
     /* Texture scaling (tex_scale.h): a scaled copy of this entry's content beside the guest-
      * resolution image, never instead of it. `serial` names the content now in `img`; the
@@ -6165,10 +6156,13 @@ static int tex_ent_in_vram(const TexEnt *e) {
     return 1;
 }
 
-static void tex_note_checked(TexEnt *e) {
-    e->checked_run = ge_run_serial();
-    e->checked_frame = xs_now();
-}
+static void tex_note_checked(TexEnt *e) { e->checked_run = ge_run_serial(); }
+
+/* Whether an entry in main RAM is due to be compared with its source: the guest ran since the last
+ * comparison, so it may have written it. This alone decides when a rewrite that came with no cache call
+ * shows: at the next run of the GE that draws the texture, in every mode. What a PSP does while its texture cache
+ * holds the old texels is not measured; a change of that rule belongs here. */
+static int tex_check_due(const TexEnt *e) { return e->checked_run != ge_run_serial(); }
 
 static int tex_shadow_matches(TexEnt *e) {
     const uint8_t *src[8];
@@ -6197,69 +6191,23 @@ static int tex_shadow_matches(TexEnt *e) {
     return match;
 }
 
-static uint32_t s_tex_recheck_bytes;       /* repeated comparisons in frame s_tex_recheck_frame */
-static uint64_t s_tex_recheck_frame;
-static uint32_t s_tex_first_bytes;         /* first comparisons in frame s_tex_first_frame */
-static uint64_t s_tex_first_frame;
-
-/* Whether part `part` of TEX_CHECK_PARTS of the source still is what the shadow holds. */
-static int tex_shadow_part_matches(const TexEnt *e, const uint8_t *const *src, uint32_t part) {
-    for (uint32_t l = 0, off = 0; l <= e->mip.max_level; off += tex_level_bytes(e, l++)) {
-        const uint64_t n = tex_level_bytes(e, l);
-        const size_t a = (size_t)(n * part / TEX_CHECK_PARTS), b = (size_t)(n * (part + 1u) / TEX_CHECK_PARTS);
-        if (memcmp(e->shadow + off + a, src[l] + a, b - a) != 0) return 0;
-    }
-    return 1;
-}
-
 /* Whether the guest rewrote the source of a valid entry in main RAM with no notice (#5676): a store
  * through the uncached address needs no cache call on a PSP, and tex_hash sees only the bytes it
- * samples. The whole source is compared at the entry's first use in a frame, and again in each
- * later run of the GE, before which the guest may have written it, until the frame has spent
- * TEX_RECHECK_FRAME_BYTES on such repeats: a title that feeds one list through hundreds of stall
- * updates would otherwise compare its textures at each. Past that a rewrite shows at the next
- * frame. The first uses have a bound too: a frame compares TEX_FIRST_CHECK_FRAME_BYTES whole, and past
- * them a texture that did not change in its last TEX_STILL_FRAMES compares is looked at a part a frame,
- * so a rewrite of it that tex_hash does not see shows within TEX_CHECK_PARTS frames. One that has no
- * shadow is hashed whole every TEX_CHECK_PARTS frames then. A source with no host pointer has nothing to
- * compare and is left as it is. */
+ * samples. The whole source is compared whenever that is due (tex_check_due), with no bound on the bytes: a bound
+ * makes what is drawn last, the text and the menus, late, or on a still screen wrong for good. An entry
+ * with no shadow compares its full hash. A source with no host pointer has nothing to compare and is
+ * left as it is. */
 static int tex_source_rewritten(TexEnt *e) {
-    if (e->checked_run == ge_run_serial() || tex_ent_in_vram(e)) return 0;
+    if (!tex_check_due(e) || tex_ent_in_vram(e)) return 0;
     const int shadowed = s_tex_shadow_enabled && e->shadow && e->shadow_gen == e->gen;
+    if (!shadowed && !e->full_hash_valid) return 0;
     const uint8_t *src[8];
-    const uint32_t bytes = shadowed || e->full_hash_valid ? tex_shadow_sources(e, src) : 0u;
-    if (!bytes) return 0;
-    const uint64_t now = xs_now();
-    if (e->checked_frame == now) {
-        if (s_tex_recheck_frame != now) { s_tex_recheck_frame = now; s_tex_recheck_bytes = 0u; }
-        if (s_tex_recheck_bytes >= TEX_RECHECK_FRAME_BYTES) return 0;
-        s_tex_recheck_bytes += bytes;
-    } else {
-        if (s_tex_first_frame != now) { s_tex_first_frame = now; s_tex_first_bytes = 0u; }
-        if (e->still >= TEX_STILL_FRAMES && (uint64_t)s_tex_first_bytes + bytes > TEX_FIRST_CHECK_FRAME_BYTES) {
-            const uint32_t part = e->check_part;
-            e->check_part = (uint8_t)((part + 1u) % TEX_CHECK_PARTS);
-            tex_note_checked(e);
-            if (!shadowed && part) return 0;
-            const uint64_t from = cpu_profile_now();
-            const int as_was = shadowed ? tex_shadow_part_matches(e, src, part) : tex_full_hash(e, src) == e->full_hash;
-            cpu_profile_add(GEGPU_CPU_TEXTURE_SHADOW, from);
-            if (!as_was) e->still = 0;
-            return !as_was;
-        }
-        s_tex_first_bytes += bytes;
-    }
+    if (!tex_shadow_sources(e, src)) return 0;
     tex_note_checked(e);
-    int same;
-    if (shadowed) {
-        same = tex_shadow_matches(e);
-    } else {
-        const uint64_t started = cpu_profile_now();
-        same = tex_full_hash(e, src) == e->full_hash;
-        cpu_profile_add(GEGPU_CPU_TEXTURE_SHADOW, started);
-    }
-    if (!same) e->still = 0;
-    else if (e->still < TEX_STILL_FRAMES) e->still++;
+    if (shadowed) return !tex_shadow_matches(e);
+    const uint64_t started = cpu_profile_now();
+    const int same = tex_full_hash(e, src) == e->full_hash;
+    cpu_profile_add(GEGPU_CPU_TEXTURE_SHADOW, started);
     return !same;
 }
 
@@ -9509,6 +9457,40 @@ static int depth_drawn_in_texture(const DepthEnt *d) {
 }
 
 static int hook_vram_read(uint32_t addr, uint32_t bytes);
+static int target_sync_cpu_writes(Target *t);
+static int vram_read_meets_queued(uint64_t off0, uint64_t off1, uint32_t addr, uint32_t bytes);
+
+/* The box of guest VRAM that the box `b` of depth takes, as the CPU sees it (depth_drawn_over). */
+static VramBox depth_vram_box(const DepthEnt *d, const SnapRect *b) {
+    const uint64_t row = (uint64_t)d->zstride * 2u;
+    if (row == 1024u && !(d->zba & 0x3FFFu))
+        return (VramBox){ d->zba, row, 2u, b->x0 & ~63, b->y0 & ~15, (b->x1 + 63) & ~63, (b->y1 + 15) & ~15 };
+    uint64_t lo, hi;
+    depth_guest_span(d, b, &lo, &hi);
+    return (VramBox){ lo, hi - lo, 1u, 0, 0, (int)(hi - lo), 1 };
+}
+
+/* Make the image of `src` hold the newest pixels of the bound texture on the image's own rows, so that it can be
+ * bound as it is: another picture that lies over them is written back, which brings its pixels here
+ * (vram_box_settle). Returns 0 when it cannot: depth newer than the image lies there, which no image takes, or a
+ * write-back failed. The texture's stride is the target's. */
+static int target_image_settle(Target *src) {
+    const uint64_t bpp = src->fmt == 3u ? 4u : 2u, row = (uint64_t)src->stride * bpp;
+    const uint32_t off = vram_off(s_ge->tex_addr);
+    const int left = (int)tgt_rows(src) - (int)((off - src->fba) / row), h = s_ge->tex_h < left ? s_ge->tex_h : left;
+    const VramBox tex = { off, row, bpp, 0, 0, s_ge->tex_w, h };
+    const uint32_t bytes = h > 0 ? (uint32_t)((uint64_t)h * row) : 0u;
+    if (!bytes) return 1;
+    if (s_nbatch && s_cur && (s_cur != src || (s_cur->dep && depth_span_overlaps(s_cur->dep, 0x04000000u + off, bytes))) &&
+        vram_read_meets_queued(off, (uint64_t)off + bytes, 0x04000000u + off, bytes) && !submit_pending()) return 0;
+    for (int i = 0; i < MAX_DEP; i++) {
+        const DepthEnt *d = &s_deps[i];
+        if (!d->used || snap_rect_empty(&d->drew)) continue;
+        const VramBox z = depth_vram_box(d, &d->drew);
+        if (vram_boxes_meet(&z, &tex) && d->zseq > target_age_in_texture(src)) return 0;
+    }
+    return vram_box_settle(&tex, src) && target_sync_cpu_writes(src) && src->gpu_valid;
+}
 
 /* Whether the texture, `toff` bytes into a target of `stride` pixels in format `fmt`, is that
  * target's image as it is: the same pixel format (or an 8888 target read as CLUT32 with nearest
@@ -9551,9 +9533,7 @@ static uint64_t s_span_lru;
 static int s_span_failed;                  /* an image could not be made: read back until the scale changes */
 
 static int vram_read_meets_drawn(const Target *t, uint64_t off0, uint64_t off1);
-static int vram_read_meets_queued(uint64_t off0, uint64_t off1, uint32_t addr, uint32_t bytes);
 static int depth_owes_span(const DepthEnt *d, uint32_t first, uint32_t bytes);
-static int target_sync_cpu_writes(Target *t);
 
 static void span_image_free(SpanImage *p) {
     for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++)
@@ -9615,9 +9595,9 @@ static void span_target_rows(const Target *t, uint32_t base, uint32_t stride, ui
     if (*y1 < *y0) *y1 = *y0;
 }
 
-/* Which target's image holds each of the rows [r0, r1), into `own`. Returns 0 when one is held by none, or
- * when something newer than an image lies there: another target's pixels that wait to be written to guest VRAM, or
- * depth, waiting or written. */
+/* Which target's image holds each of the rows [r0, r1), into `own`. Returns 0 when one is held by none, when
+ * another target's pixels there wait to be written to guest VRAM, or when depth was ever drawn there. No image
+ * takes depth (#5936), and which of the two is newer in a row is not known: `cseq` is of the whole image. */
 static int span_owners(uint32_t base, uint32_t stride, uint32_t fmt, int h, int r0, int r1, int8_t *own) {
     const uint32_t row = stride * (fmt == 3u ? 4u : 2u);
     memset(own + r0, -1, (size_t)(r1 - r0));
@@ -9643,7 +9623,7 @@ static int span_owners(uint32_t base, uint32_t stride, uint32_t fmt, int h, int 
             if (!d->used) continue;
             if (d->guest_dirty && depth_owes_span(d, 0x04000000u + (uint32_t)o0, (uint32_t)(o1 - o0))) return 0;
             depth_guest_span(d, &d->drew, &z0, &z1);
-            if (o0 < z1 && z0 < o1 && d->zseq > s_tgts[own[y]].cseq) return 0;   /* no image takes depth (#5936) */
+            if (o0 < z1 && z0 < o1) return 0;
         }
     }
     return 1;
@@ -10083,8 +10063,11 @@ static void build_state(int persp, int sprite, Batch *b) {
              * It decodes guest VRAM through the view, as ge.c does, once every target's pixels the
              * view can reach are there. */
             const int view_read = (g->tex_addr & 0x00200000u) != 0u;
-            const int as_image = src->gpu_valid && !depth_read && !nortt &&
+            const int image_read = src->gpu_valid && !depth_read && !nortt &&
                 tex_is_target_image(src->stride, src->fmt, toff);
+            /* A texture put together from several images asks for each row itself (span_owners). */
+            const int outdated = image_read && !s_tex_span && !target_image_settle(src);
+            const int as_image = image_read && !outdated;
             uint32_t span_col = 0u;
             SpanImage *const span_img = s_tex_span && as_image ? span_texture(src, &span_col) : NULL;
             const int plain_read = as_image && (!s_tex_span || span_img);
@@ -10171,7 +10154,7 @@ static void build_state(int persp, int sprite, Batch *b) {
                     }
                     s_cnt_rtt_span++;
                 }
-                if (depth_read || s_tex_span) {
+                if (depth_read || outdated || s_tex_span) {
                     const int part = s_span_decoding;
                     s_span_decoding = 0;
                     if (!hook_vram_read(0x04000000u + off, span))

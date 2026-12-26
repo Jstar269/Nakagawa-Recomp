@@ -176,12 +176,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   sees the new pixels.
 - The hash samples 65 places. A guest may rewrite a main-RAM texture between them through the
   uncached address, with no cache call (#5676), so `tex_source_rewritten` compares the whole
-  source with the kept copy (or its full hash when there is no copy): at a texture's first use in
-  a frame, and again in each later run of the GE until the frame has compared
-  `TEX_RECHECK_FRAME_BYTES` again. Past that, such a rewrite shows at the next frame. The first
-  comparisons are bounded too: once a frame has compared `TEX_FIRST_CHECK_FRAME_BYTES`, a texture that
-  has stayed the same for 16 of them is compared an eighth a frame, so such a rewrite shows within
-  eight frames there.
+  source with the kept copy (or its full hash when there is no copy) at a texture's first use in each
+  run of the GE, before which the guest may have written it. No bound on the bytes a frame compares: with
+  one, what is drawn last, the text and the menus, showed late, or on a still screen never.
+  `tex_check_due` alone decides when a comparison is due. When a PSP shows such a rewrite, given the
+  GE's own texture cache, is not measured.
 
 - The automatic and slope modes' mip level is picked in `psp.frag`. A triangle takes one level for
   each span of 4 pixels in a row, from the span's reference pixel, as `ge.c` does
@@ -631,10 +630,15 @@ picture is copied once. `span_image` in the `SR_GPU_STATS` line counts such bind
 row is in no such picture, or another target's pixels or depth lie over it, the whole texture is decoded
 from guest VRAM at 1x, after the pixels and depth the GPU holds in the sampled rows are written back
 (`tex_bind_span`; `rtt_span` counts these). Above 1x every row of the texture counts as sampled, as samples
-lie between the pixel centres. The primitive goes to `ge.c` instead, for
+lie between the pixel centres. Depth that was ever drawn in a row keeps it out of such a copy: no image takes depth, and
+which of the two is newer is known for a whole image only. A texture that stays on the target's rows
+asks `target_image_settle` first: another picture that lies over those texels is written back, which brings its
+pixels into the image, and newer depth there makes it a decode. The primitive goes to `ge.c` instead, for
 the `texture` reason, when the texture overlaps the draw's own colour target or a depth buffer it
 writes, or runs past the end of VRAM. `rtt-below-rows` in `gpu-coherence-selftest` compares all of
-these with `ge.c`; no PSP measurement is involved.
+these with `ge.c`, and `rtt-rows-random` random sequences of draws, CPU writes and reads over pictures and depth buffers that
+share bytes; no PSP measurement is involved. The latter names the sequences that still differ, all with depth and
+colour drawn over the same bytes.
 
 The PSP maps its 2 MiB of VRAM four times. Measured with CPU loads and stores
 (`docs/HARDWARE_ORACLE.md`, `PSP-VRAM-MIRROR-001`): the 0x04000000 and 0x04400000 views read each
