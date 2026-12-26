@@ -103,9 +103,15 @@ class PackageRouteMakeSafetyTests(unittest.TestCase):
     def test_unicode_without_space_is_accepted(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             unicode_path = Path(tmp) / "ビルド出力" / "package"
-            resolved = title_codegen_plan._absolute_path(unicode_path, "output-dir")
+            resolved = title_codegen_plan._absolute_path(unicode_path, "output-dir", make_safe=False)
             self.assertIsInstance(resolved, Path)
             self.assertEqual(resolved.name, "package")
+            # On Windows it never reaches Make by that name (#5618): the build calls it by another.
+            with mock.patch.dict(os.environ):
+                os.environ.pop("NK_BUILD_ROOT", None)
+                root = title_codegen_plan._resolve_make_safe_build_root(unicode_path) \
+                    if sys.platform == "win32" else title_codegen_plan._absolute_path(unicode_path, "x")
+            self.assertFalse(title_codegen_plan._make_unsafe(root.as_posix()))
 
     def test_fullwidth_space_is_refused_as_unmakeable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -530,6 +536,8 @@ class TrackedMachinePathTests(unittest.TestCase):
         "c:\\vulkansdk": "default Vulkan SDK root (docs/SETUP.md)",
         "c:/windows": "Windows system directory, the WINDIR fallback (docs/SETUP.md)",
         "c:\\windows": "Windows system directory, the WINDIR fallback (docs/SETUP.md)",
+        "c:/programdata": "folder of the short-lived build names, the ProgramData fallback (docs/SETUP.md)",
+        "c:\\programdata": "folder of the short-lived build names, the ProgramData fallback (docs/SETUP.md)",
         "c:/path/": "placeholder root in usage examples",
         "c:\\path\\": "placeholder root in usage examples",
     }

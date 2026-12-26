@@ -277,21 +277,6 @@ def check_growth(report: Report, rows: list[dict[str, str]], key: str, name: str
     )
 
 
-ROUTE_NARRATION = re.compile(r"^ROUTE", re.MULTILINE)
-
-
-def check_route(report: Report, text: str) -> None:
-    ok_line = ROUTE_OK.search(text)
-    if ok_line:
-        report.add("route", True,
-                   f"steps={ok_line.group(1)} by_vblank={ok_line.group(2)}")
-        return
-    if ROUTE_NARRATION.search(text):
-        report.add("route", False, "a route program ran but never reported ROUTE_OK")
-        return
-    report.add("route", None, "no route program in this run")
-
-
 def lead_series(text: str, readings: list[tuple[str, str]] | None = None) -> list[int]:
     """The un-consumed audio, in milliseconds, in the order the run reported it.
 
@@ -315,6 +300,15 @@ def _finish_audio(
     max_drift_ms: int,
     max_drift_net_ms: int,
 ) -> None:
+    """Judge the audio chain from the run's own counters.
+
+    Two backends print here and they do not print the same thing, so the audit reads both
+    rather than assuming one: the host audio backend emits a per-window duty line and
+    end-of-run push/callback totals, while the no-host-audio backend emits a single host
+    line carrying the underrun counters. Both publish the same drift pair behind
+    SR_AUDIOSTAT: the queue depth the blocking output paces against, and the total
+    un-consumed audio in milliseconds.
+    """
     if not (host or pushes or callbacks or windows):
         report.add("audio", None, "no audio counters in this run (run with SR_AUDIOSTAT=1)")
         return
@@ -348,36 +342,21 @@ def _finish_audio(
     _finish_audio_drift(report, drift_readings, max_drift_ms, max_drift_net_ms)
 
 
-def check_audio(report: Report, text: str, max_underruns: int, max_drift_ms: int,
-                max_drift_net_ms: int) -> None:
-    """Judge the audio chain from the run's own counters.
-
-    Two backends print here and they do not print the same thing, so the audit reads both
-    rather than assuming one: the host audio backend emits a per-window duty line and
-    end-of-run push/callback totals, while the no-host-audio backend emits a single host
-    line carrying the underrun counters. Both publish the same drift pair behind
-    SR_AUDIOSTAT: the queue depth the blocking output paces against, and the total
-    un-consumed audio in milliseconds.
-    """
-    _finish_audio(
-        report,
-        AUDIOSTAT_HOST.findall(text),
-        AUDIOSTAT_PUSH.findall(text),
-        AUDIOSTAT_CB.findall(text),
-        AUDIOSTAT_WIN.findall(text),
-        AUDIOSTAT_DRIFT.findall(text),
-        max_underruns,
-        max_drift_ms,
-        max_drift_net_ms,
-    )
-
-
 def _finish_audio_drift(
     report: Report,
     readings: list[tuple[str, str]],
     max_drift_ms: int,
     max_drift_net_ms: int,
 ) -> None:
+    """Assert the audio chain is not drifting, from the run's own queue readings.
+
+    Two failures matter and neither is visible in a push count. A queue that reaches the
+    ring's capacity ends in a clamp, where real guest audio is dropped; a queue that only
+    ever grows is drift, which a consumer hears as lag building over minutes even while
+    nothing is dropped. So the check is bounded (never above ``--max-drift-ms``) and
+    non-accumulating (the end of the run is not meaningfully ahead of where it started), and
+    a series that rises at every single window is called out by name.
+    """
     series = lead_series("", readings)
     queued = [int(q) for q, _ms in readings if int(q) >= 0]
     if not series:
@@ -403,60 +382,6 @@ def _finish_audio_drift(
         report.add("audio_drift", False, detail + " failed=" + "; ".join(reasons))
     else:
         report.add("audio_drift", True, detail)
-
-
-def check_audio_drift(report: Report, text: str, max_drift_ms: int,
-                      max_drift_net_ms: int) -> None:
-    """Assert the audio chain is not drifting, from the run's own queue readings.
-
-    Two failures matter and neither is visible in a push count. A queue that reaches the
-    ring's capacity ends in a clamp, where real guest audio is dropped; a queue that only
-    ever grows is drift, which a consumer hears as lag building over minutes even while
-    nothing is dropped. So the check is bounded (never above ``--max-drift-ms``) and
-    non-accumulating (the end of the run is not meaningfully ahead of where it started), and
-    a series that rises at every single window is called out by name.
-    """
-    _finish_audio_drift(report, AUDIOSTAT_DRIFT.findall(text), max_drift_ms, max_drift_net_ms)
-
-
-def check_fatal(report: Report, text: str, counts_only: bool = False) -> None:
-    """Fail on any fatal marker. A raw marker line can name a host path (a table the
-    runtime could not open, for one), so a summary meant for publication (counts_only)
-    names only which marker patterns matched, never the line."""
-    marked = [line for line in text.splitlines() if any(p in line for p in FATAL_PATTERNS)]
-    hits = sorted({line[:120] for line in marked})
-    if hits and counts_only:
-        kinds = ",".join(p for p in FATAL_PATTERNS if any(p in line for line in marked))
-        report.add("fatal", False, f"markers={len(hits)} kinds={kinds}")
-    elif hits:
-        report.add("fatal", False, f"markers={len(hits)} first={hits[0]!r}")
-    else:
-        report.add("fatal", True, "no fatal marker")
-
-
-def check_compat_patches(report: Report, text: str, counts_only: bool) -> None:
-    """Name the temporary compatibility patches that fired; never a failure on its own.
-
-    The ids carry title addresses, so a summary meant for publication passes counts_only.
-    """
-    summary = COMPAT_PATCH_REPORT.search(text)
-    if summary:
-        fired = [(hits, pid.strip()) for hits, pid in COMPAT_PATCH_FIRED.findall(text)]
-        detail = f"fired={summary.group(1)}"
-        if summary.group(1) == "0":
-            detail += " none"
-        elif not counts_only:
-            detail += ": " + "; ".join(f"{pid} hits={hits}" for hits, pid in fired)
-        report.add("compat_patches", True, detail)
-        return
-    first_hits = [pid.strip() for pid in COMPAT_PATCH_FIRST_HIT.findall(text)]
-    if first_hits:
-        detail = f"fired>={len(first_hits)} (no end-of-run report)"
-        if not counts_only:
-            detail += ": " + "; ".join(first_hits)
-        report.add("compat_patches", True, detail)
-        return
-    report.add("compat_patches", None, "no COMPAT_PATCH_REPORT in the log (build predates #1274?)")
 
 
 @dataclass
@@ -579,7 +504,13 @@ def _find_piece_matches(
 
 
 def _scan_stderr_log(report: Report, path: Path, args: argparse.Namespace) -> None:
-    """Stream a run's stderr log once instead of loading the whole file into memory."""
+    """Stream a run's stderr log once instead of loading the whole file into memory.
+
+    A raw fatal line can name a host path (a table the runtime could not open, for one) and a
+    compatibility patch's id carries title addresses, so a summary meant for publication
+    (``--compat-counts-only``) names only which marker patterns matched and how many patches
+    fired. A patch that fired is named, never a failure on its own.
+    """
     fatal_hits: set[str] = set()
     fatal_kinds: set[str] = set()
     route_ok: re.Match[str] | None = None

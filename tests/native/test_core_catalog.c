@@ -226,6 +226,34 @@ static void test_nk_library_save_load_escaping_and_samples(void) {
     assert(nk_library_find_by_disc_id(&loaded, "TEST00002") == NULL);
 }
 
+/* A Linux folder's name can be any bytes. A game in one is refused, since library.json could not
+   name its file; and whatever a record holds, the saved file loads again with every game.
+   MUTANT: the bytes are written as they are: the next load refuses the file, every game with it. */
+static void test_nk_library_only_holds_utf8(void) {
+    printf("[NATIVE_TEST] Testing that library.json holds UTF-8 only...\n");
+    char path[NATIVE_TEST_PATH_MAX];
+    snprintf(path, sizeof(path), "%s%clibrary_utf8.json", native_test_get_root(),
+             nk_platform_path_separator());
+    static NkLibrary lib;
+    nk_library_init(&lib);
+    NkGameEntry good, bad;
+    seed_game_entry(&good, "TEST00004", "Pok\xC3\xA9");
+    seed_game_entry(&bad, "TEST00005", "Latin 1 folder");
+    snprintf(bad.iso_path, sizeof(bad.iso_path), "/games/Pok\xE9/disc.iso");
+    assert(nk_library_add_fresh(&lib, &good) == NK_OK);
+    assert(nk_library_add_fresh(&lib, &bad) == NK_ERROR_IO);
+    assert(nk_library_add_or_update(&lib, &bad) == NK_ERROR_IO);
+    assert(nk_library_count(&lib) == 1);
+
+    lib.entries[lib.count++] = bad;
+    assert(nk_library_save(&lib, path) == NK_OK);
+    static NkLibrary loaded;
+    nk_library_init(&loaded);
+    assert(nk_library_load(&loaded, path) == NK_OK && nk_library_count(&loaded) == 2);
+    assert(strcmp(nk_library_find_by_disc_id(&loaded, "TEST00004")->title_name, good.title_name) == 0);
+    assert(strcmp(nk_library_find_by_disc_id(&loaded, "TEST00005")->iso_path, "/games/Pok?/disc.iso") == 0);
+}
+
 /* F-c01f8c97: last_played is escaped like every other string field. The loader
    decodes escapes, so a value read from a hand-edited or tool-written library can
    hold a quote, a backslash or a control character. Failing before: the value was
@@ -1097,6 +1125,7 @@ int main(void) {
     test_nk_library_add_update_remove_bounds();
     test_nk_library_save_load_escaping_and_samples();
     test_nk_library_last_played_escaped();
+    test_nk_library_only_holds_utf8();
     test_nk_library_full_library_round_trip();
     test_nk_library_null_path_default_routing();
     test_nk_library_corrupt_load_and_backup_recovery();
