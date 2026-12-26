@@ -686,9 +686,11 @@ typedef struct Sdl3VkInfo {
     /* SDL3VK_DST_READ_*: the path the device was made for. */
     int      dst_read;
     /* What vkCreateDevice was given, for the selftests' fallback pins: the extension count,
-     * whether pEnabledFeatures was set, and whether a VkPhysicalDeviceFeatures2 chain was. */
+     * whether pEnabledFeatures was set, whether a VkPhysicalDeviceFeatures2 chain was,
+     * and whether VK_KHR_portability_subset was required (e.g. MoltenVK on macOS). */
     uint32_t device_extensions;
     int      device_features, device_features2;
+    int      portability_subset;
 } Sdl3VkInfo;
 int sdl3vk_get_vk(Sdl3VkInfo *out);
 

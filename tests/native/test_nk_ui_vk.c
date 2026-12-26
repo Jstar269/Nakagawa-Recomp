@@ -70,7 +70,7 @@ static int g_failures = 0;
 #define INSTANCE_FUNCS(X) \
     X(DestroyInstance) X(EnumeratePhysicalDevices) X(GetPhysicalDeviceProperties) \
     X(GetPhysicalDeviceQueueFamilyProperties) X(GetPhysicalDeviceMemoryProperties) \
-    X(CreateDevice) X(GetDeviceProcAddr)
+    X(EnumerateDeviceExtensionProperties) X(CreateDevice) X(GetDeviceProcAddr)
 
 #define DEVICE_FUNCS(X) \
     X(DestroyDevice) X(GetDeviceQueue) X(DeviceWaitIdle) X(CreateCommandPool) \
@@ -141,6 +141,24 @@ static bool loader_open(void) {
     proc = GetProcAddress(module, "vkGetInstanceProcAddr");
     g_gpu.library = (void *)module;
     memcpy(&symbol, &proc, sizeof(symbol));
+#elif defined(__APPLE__)
+    static const char *const candidates[] = {
+        "libvulkan.1.dylib",
+        "libvulkan.dylib",
+        "/opt/homebrew/lib/libvulkan.1.dylib",
+        "/usr/local/lib/libvulkan.1.dylib",
+        "libMoltenVK.dylib",
+        "/opt/homebrew/lib/libMoltenVK.dylib",
+    };
+    void *library = NULL;
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && library == NULL; ++i) {
+        library = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+    }
+    if (library == NULL) {
+        return false;
+    }
+    g_gpu.library = library;
+    symbol = dlsym(library, "vkGetInstanceProcAddr");
 #else
     void *library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (library == NULL) {
@@ -327,6 +345,8 @@ static int gpu_open(char *reason, size_t reason_size) {
     if (!loader_open()) {
 #if defined(_WIN32)
         snprintf(reason, reason_size, "no Vulkan loader (vulkan-1.dll) could be loaded");
+#elif defined(__APPLE__)
+        snprintf(reason, reason_size, "no Vulkan loader (libvulkan.1.dylib / libMoltenVK.dylib) could be loaded");
 #else
         snprintf(reason, reason_size, "no Vulkan loader (libvulkan.so.1) could be loaded");
 #endif
@@ -355,11 +375,20 @@ static int gpu_open(char *reason, size_t reason_size) {
     memset(&instance_info, 0, sizeof(instance_info));
     instance_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     instance_info.pApplicationInfo = &app;
+    const char *inst_extensions[2];
+    uint32_t inst_extension_count = 0;
     if (g_gpu.validation) {
         instance_info.enabledLayerCount = 1;
         instance_info.ppEnabledLayerNames = &layer;
-        instance_info.enabledExtensionCount = 1;
-        instance_info.ppEnabledExtensionNames = &extension;
+        inst_extensions[inst_extension_count++] = extension;
+    }
+    if (has_extension(NULL, "VK_KHR_portability_enumeration")) {
+        inst_extensions[inst_extension_count++] = "VK_KHR_portability_enumeration";
+        instance_info.flags |= (VkInstanceCreateFlags)0x00000001u;
+    }
+    if (inst_extension_count > 0) {
+        instance_info.enabledExtensionCount = inst_extension_count;
+        instance_info.ppEnabledExtensionNames = inst_extensions;
     }
     result = g_gpu.CreateInstance(&instance_info, NULL, &g_gpu.instance);
     if (result != VK_SUCCESS) {
@@ -411,6 +440,27 @@ static int gpu_open(char *reason, size_t reason_size) {
     device_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
+    const char *dev_extensions[1];
+    {
+        uint32_t ext_count = 0;
+        if (g_gpu.EnumerateDeviceExtensionProperties(g_gpu.physical, NULL, &ext_count, NULL) == VK_SUCCESS &&
+            ext_count > 0) {
+            VkExtensionProperties *exts = (VkExtensionProperties *)calloc(ext_count, sizeof(*exts));
+            if (exts != NULL) {
+                if (g_gpu.EnumerateDeviceExtensionProperties(g_gpu.physical, NULL, &ext_count, exts) == VK_SUCCESS) {
+                    for (uint32_t i = 0; i < ext_count; ++i) {
+                        if (strcmp(exts[i].extensionName, "VK_KHR_portability_subset") == 0) {
+                            dev_extensions[0] = "VK_KHR_portability_subset";
+                            device_info.enabledExtensionCount = 1;
+                            device_info.ppEnabledExtensionNames = dev_extensions;
+                            break;
+                        }
+                    }
+                }
+                free(exts);
+            }
+        }
+    }
     result = g_gpu.CreateDevice(g_gpu.physical, &device_info, NULL, &g_gpu.device);
     if (result != VK_SUCCESS) {
         snprintf(reason, reason_size, "vkCreateDevice failed on %.128s (VkResult %d)",

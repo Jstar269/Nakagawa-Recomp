@@ -175,6 +175,19 @@ static int gpu_open(char *why, size_t cap) {
 #if defined(_WIN32)
     HMODULE lib = LoadLibraryA("vulkan-1.dll");
     if (lib) g.gipa = (PFN_vkGetInstanceProcAddr)(void (*)(void))GetProcAddress(lib, "vkGetInstanceProcAddr");
+#elif defined(__APPLE__)
+    static const char *const candidates[] = {
+        "libvulkan.1.dylib",
+        "libvulkan.dylib",
+        "/opt/homebrew/lib/libvulkan.1.dylib",
+        "/usr/local/lib/libvulkan.1.dylib",
+        "libMoltenVK.dylib",
+        "/opt/homebrew/lib/libMoltenVK.dylib",
+    };
+    void *lib = NULL;
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && !lib; i++)
+        lib = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+    if (lib) *(void **)&g.gipa = dlsym(lib, "vkGetInstanceProcAddr");
 #else
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (lib) *(void **)&g.gipa = dlsym(lib, "vkGetInstanceProcAddr");
@@ -197,8 +210,8 @@ static int gpu_open(char *why, size_t cap) {
     g.validation = has_layer(layer) && has_extension(NULL, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     const int sync = g.validation && has_extension(layer, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
     const int settings = sync && has_extension(layer, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
-    const char *extensions[3] = { VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME,
-                                  VK_EXT_LAYER_SETTINGS_EXTENSION_NAME };
+    const char *extensions[4];
+    uint32_t ext_n = 0;
     /* Without the shader-access heuristic, synchronisation validation does not see a dispatch's reads
      * and writes through its descriptors (fsr3_pass_selftest.c measured it on SDK 1.4.363). */
     const VkBool32 on = VK_TRUE;
@@ -236,7 +249,16 @@ static int gpu_open(char *why, size_t cap) {
         ici.pNext = &mci;
         ici.enabledLayerCount = 1;
         ici.ppEnabledLayerNames = &layer;
-        ici.enabledExtensionCount = settings ? 3u : sync ? 2u : 1u;
+        extensions[ext_n++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+        if (sync) extensions[ext_n++] = VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME;
+        if (settings) extensions[ext_n++] = VK_EXT_LAYER_SETTINGS_EXTENSION_NAME;
+    }
+    if (has_extension(NULL, "VK_KHR_portability_enumeration")) {
+        extensions[ext_n++] = "VK_KHR_portability_enumeration";
+        ici.flags |= (VkInstanceCreateFlags)0x00000001u;
+    }
+    if (ext_n > 0) {
+        ici.enabledExtensionCount = ext_n;
         ici.ppEnabledExtensionNames = extensions;
     }
     if (CreateInstance(&ici, NULL, &g.instance) != VK_SUCCESS) {
@@ -310,16 +332,39 @@ static int gpu_open(char *why, size_t cap) {
     f2.pNext = size_control && (sf.subgroupSizeControl || sf.computeFullSubgroups) ? &sf : NULL;
     f2.features.shaderStorageImageReadWithoutFormat = g.facts.storage_read_without_format ? VK_TRUE : VK_FALSE;
     f2.features.shaderStorageImageWriteWithoutFormat = g.facts.storage_write_without_format ? VK_TRUE : VK_FALSE;
-    const char *ext = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
+    const char *dev_ext[2];
+    uint32_t dev_ext_n = 0;
     VkDeviceCreateInfo dci;
     memset(&dci, 0, sizeof(dci));
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    if (g.facts.size_control_extension) {
-        dci.enabledExtensionCount = 1;
-        dci.ppEnabledExtensionNames = &ext;
+    if (g.facts.size_control_extension)
+        dev_ext[dev_ext_n++] = VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME;
+    {
+        PFN_vkEnumerateDeviceExtensionProperties enum_dev_ext =
+            (PFN_vkEnumerateDeviceExtensionProperties)g.gipa(g.instance, "vkEnumerateDeviceExtensionProperties");
+        if (enum_dev_ext) {
+            uint32_t nx = 0;
+            VkExtensionProperties *xs = NULL;
+            if (enum_dev_ext(g.physical, NULL, &nx, NULL) == VK_SUCCESS && nx > 0 &&
+                (xs = (VkExtensionProperties *)calloc(nx, sizeof *xs)) != NULL) {
+                if (enum_dev_ext(g.physical, NULL, &nx, xs) == VK_SUCCESS) {
+                    for (uint32_t i = 0; i < nx; i++) {
+                        if (strcmp(xs[i].extensionName, "VK_KHR_portability_subset") == 0) {
+                            dev_ext[dev_ext_n++] = "VK_KHR_portability_subset";
+                            break;
+                        }
+                    }
+                }
+                free(xs);
+            }
+        }
+    }
+    if (dev_ext_n > 0) {
+        dci.enabledExtensionCount = dev_ext_n;
+        dci.ppEnabledExtensionNames = dev_ext;
     }
     if (CreateDevice(g.physical, &dci, NULL, &g.device) != VK_SUCCESS) {
         /* A device with the queue is there, and could not be made: a failure, not a skip. */

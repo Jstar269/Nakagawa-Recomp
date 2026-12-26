@@ -175,6 +175,19 @@ static int gpu_open(char *why, size_t cap) {
 #if defined(_WIN32)
     HMODULE lib = LoadLibraryA("vulkan-1.dll");
     if (lib) g.gipa = (PFN_vkGetInstanceProcAddr)(void (*)(void))GetProcAddress(lib, "vkGetInstanceProcAddr");
+#elif defined(__APPLE__)
+    static const char *const candidates[] = {
+        "libvulkan.1.dylib",
+        "libvulkan.dylib",
+        "/opt/homebrew/lib/libvulkan.1.dylib",
+        "/usr/local/lib/libvulkan.1.dylib",
+        "libMoltenVK.dylib",
+        "/opt/homebrew/lib/libMoltenVK.dylib",
+    };
+    void *lib = NULL;
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && !lib; i++)
+        lib = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+    if (lib) *(void **)&g.gipa = dlsym(lib, "vkGetInstanceProcAddr");
 #else
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (lib) *(void **)&g.gipa = dlsym(lib, "vkGetInstanceProcAddr");
@@ -191,8 +204,8 @@ static int gpu_open(char *why, size_t cap) {
     g.validation = has_layer(layer) && has_extension(NULL, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     const int sync = g.validation && has_extension(layer, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
     const int settings = sync && has_extension(layer, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
-    const char *extensions[3] = { VK_EXT_DEBUG_UTILS_EXTENSION_NAME, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME,
-                                  VK_EXT_LAYER_SETTINGS_EXTENSION_NAME };
+    const char *extensions[4];
+    uint32_t ext_n = 0;
     /* Without the shader-access heuristic, synchronisation validation does not see a dispatch's
      * reads and writes through its descriptors, so a missing barrier between two passes goes
      * unreported (measured on SDK 1.4.363). */
@@ -231,7 +244,16 @@ static int gpu_open(char *why, size_t cap) {
         ici.pNext = &mci;
         ici.enabledLayerCount = 1;
         ici.ppEnabledLayerNames = &layer;
-        ici.enabledExtensionCount = settings ? 3u : sync ? 2u : 1u;
+        extensions[ext_n++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+        if (sync) extensions[ext_n++] = VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME;
+        if (settings) extensions[ext_n++] = VK_EXT_LAYER_SETTINGS_EXTENSION_NAME;
+    }
+    if (has_extension(NULL, "VK_KHR_portability_enumeration")) {
+        extensions[ext_n++] = "VK_KHR_portability_enumeration";
+        ici.flags |= (VkInstanceCreateFlags)0x00000001u;
+    }
+    if (ext_n > 0) {
+        ici.enabledExtensionCount = ext_n;
         ici.ppEnabledExtensionNames = extensions;
     }
     if (CreateInstance(&ici, NULL, &g.instance) != VK_SUCCESS) {
@@ -291,12 +313,35 @@ static int gpu_open(char *why, size_t cap) {
     memset(&features, 0, sizeof(features));
     features.shaderStorageImageReadWithoutFormat = VK_TRUE;
     features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    const char *dev_ext[1];
     VkDeviceCreateInfo dci;
     memset(&dci, 0, sizeof(dci));
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.pEnabledFeatures = &features;
+    {
+        PFN_vkEnumerateDeviceExtensionProperties enum_dev_ext =
+            (PFN_vkEnumerateDeviceExtensionProperties)g.gipa(g.instance, "vkEnumerateDeviceExtensionProperties");
+        if (enum_dev_ext) {
+            uint32_t nx = 0;
+            VkExtensionProperties *xs = NULL;
+            if (enum_dev_ext(g.physical, NULL, &nx, NULL) == VK_SUCCESS && nx > 0 &&
+                (xs = (VkExtensionProperties *)calloc(nx, sizeof *xs)) != NULL) {
+                if (enum_dev_ext(g.physical, NULL, &nx, xs) == VK_SUCCESS) {
+                    for (uint32_t i = 0; i < nx; i++) {
+                        if (strcmp(xs[i].extensionName, "VK_KHR_portability_subset") == 0) {
+                            dev_ext[0] = "VK_KHR_portability_subset";
+                            dci.enabledExtensionCount = 1;
+                            dci.ppEnabledExtensionNames = dev_ext;
+                            break;
+                        }
+                    }
+                }
+                free(xs);
+            }
+        }
+    }
     if (CreateDevice(g.physical, &dci, NULL, &g.device) != VK_SUCCESS) {
         /* A device with what the pass needs is there, and could not be made: a failure, not a skip. */
         snprintf(why, cap, "vkCreateDevice failed");
