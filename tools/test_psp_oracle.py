@@ -18016,34 +18016,56 @@ class HleMovieProbeTests(unittest.TestCase):
             program = Path(tmp) / "movie"
             Path(tmp, "movie.c").write_text(
                 "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n" + source +
-                "int main(int argc, char **argv) { (void)argv; mv_build_movie(argc > 1); "
-                "return fwrite(s_mv_movie, 1, sizeof(s_mv_movie), stdout) != sizeof(s_mv_movie); }\n",
+                "int main(void) { mv_build_movie(); return fwrite(s_mv_movie, 1, s_mv_movie_bytes, stdout) != s_mv_movie_bytes; }\n",
                 encoding="utf-8")
             subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-o", str(program),
                             str(Path(tmp) / "movie.c")], check=True)
-            for arguments in ((), ("plain",)):
-                with self.subTest(movie=arguments):
-                    self._check_movie(subprocess.run([str(program), *arguments], stdout=subprocess.PIPE, check=True,
-                                                     timeout=60).stdout, plain=bool(arguments))
-
-    def _check_movie(self, movie: bytes, *, plain: bool) -> None:
-        self.assertEqual(len(movie), 61 * 2048)
-        # The first row of the first block of plain samples, whole in the first picture.
-        self.assertEqual(bytes(40 + 4 * x for x in range(16)) in movie[2048:4096], plain)
-        self.assertEqual(movie[:16], b"PSMF0012" + (2048).to_bytes(4, "big") + (60 * 2048).to_bytes(4, "big"))
+            movie = subprocess.run([str(program)], stdout=subprocess.PIPE, check=True, timeout=60).stdout
+        self.assertEqual(movie[:12], b"PSMF0014" + (2048).to_bytes(4, "big"))
+        self.assertEqual(int.from_bytes(movie[12:16], "big"), len(movie) - 2048)
         self.assertEqual(movie[0x80:0x83], b"\x00\x01\xe0")
-        for number in range(60):
-            pack = movie[2048 * (number + 1):2048 * (number + 2)]
+        # The first row of the first block of plain samples, whole in the first picture.
+        self.assertIn(bytes(40 + 4 * x for x in range(16)), movie[2048:4096])
+        packs = [movie[at:at + 2048] for at in range(2048, len(movie), 2048)]
+        firsts = [n for n, pack in enumerate(packs) if pack[14:18] == b"\x00\x00\x01\xbb"]
+        self.assertEqual(len(firsts), 4)
+        for group, (first, end) in enumerate(zip(firsts, [*firsts[1:], len(packs)], strict=True)):
+            with self.subTest(group=group):
+                self._check_group(packs[first:end], 90000 + group * 15 * 3003)
+
+    def _check_group(self, packs: list[bytes], pts: int) -> None:
+        """sceMpegGetAvcAu takes each picture's size from the group's table (private stream 2): without it a
+        PSP found no whole picture in the movie (case 262, boot 404)."""
+        stream, owner, table = b"", [], b""
+        for number, pack in enumerate(packs):
             self.assertEqual(pack[:4], b"\x00\x00\x01\xba")
-            at = pack.index(b"\x00\x00\x01\xe0")
-            size = int.from_bytes(pack[at + 4:at + 6], "big")
-            stamp = pack[at + 9:at + 14]
-            pts = (stamp[0] >> 1 & 7) << 30 | stamp[1] << 22 | (stamp[2] >> 1) << 15 | stamp[3] << 7 | stamp[4] >> 1
-            self.assertEqual(pts, 90000 + number * 3003)
-            self.assertEqual(pack[at + 14:at + 19], b"\x00\x00\x00\x01\x09")
-            rest = at + 6 + size
-            self.assertEqual(pack[rest:rest + 4], b"\x00\x00\x01\xbe")
-            self.assertEqual(rest + 6 + int.from_bytes(pack[rest + 4:rest + 6], "big"), 2048)
+            at = 14
+            while at < 2048:
+                self.assertEqual(pack[at:at + 3], b"\x00\x00\x01")
+                kind, size = pack[at + 3], int.from_bytes(pack[at + 4:at + 6], "big")
+                body = pack[at + 6:at + 6 + size]
+                if kind == 0xE0:
+                    if number == 0:
+                        self.assertEqual(body[:3], b"\x81\xc1\x0d")
+                        self.assertEqual([self._stamp(body[3:8]), self._stamp(body[8:13])], [pts, pts - 3003])
+                    stream += body[3 + body[2]:]
+                    owner += [number] * (size - 3 - body[2])
+                elif kind == 0xBF:
+                    table = body
+                at += 6 + size
+            self.assertEqual(at, 2048)
+        starts = [match.start() for match in re.finditer(b"\x00\x00\x00\x01\x09", stream)]
+        ends = [*starts[1:], len(stream)]
+        sizes = [end - start for start, end in zip(starts, ends, strict=True)]
+        self.assertEqual((starts[0], len(sizes)), (0, 15))
+        expected = b"\x01\xe0" + b"".join(owner[end - 1].to_bytes(2, "big") for end in ends[:4]) + bytes(4)
+        expected += (2 + 4 * 15).to_bytes(2, "big") + (15).to_bytes(2, "big")
+        expected += b"".join((size | (0x800000 if n < 14 else 0)).to_bytes(4, "big") for n, size in enumerate(sizes))
+        self.assertEqual(table, expected)
+
+    @staticmethod
+    def _stamp(field: bytes) -> int:
+        return (field[0] >> 1 & 7) << 30 | field[1] << 22 | (field[2] >> 1) << 15 | field[3] << 7 | field[4] >> 1
 
 
 class HleIoOpenCellsProbeTests(unittest.TestCase):

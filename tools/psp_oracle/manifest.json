@@ -9034,7 +9034,7 @@
       "id": "PSP-MPEG-YCBCR-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",
-      "evidence_note": "The YCbCr mode 2 and 3 cells now each create a fresh ringbuffer, MPEG context and registered stream from the PSMF offset. They were captured on hardware three times (2026-11-07 boot 145, 2026-11-08 boot 152, 2026-11-12 boot 202 in the game context; the probe prints test_id PSP-MPEG-001 and the earlier RC status, and mode 3's second decode blocked each time); the completion contract is unregistered, so the cells remain NOT_RUN. Case 262 (hle-mpeg-ycbcr, probe_hle_measure.c) asks the same with a registered list of rows, the project's own movie and one decode in mode 3; it has not run.",
+      "evidence_note": "The YCbCr mode 2 and 3 cells now each create a fresh ringbuffer, MPEG context and registered stream from the PSMF offset. They were captured on hardware three times (2026-11-07 boot 145, 2026-11-08 boot 152, 2026-11-12 boot 202 in the game context; the probe prints test_id PSP-MPEG-001 and the earlier RC status, and mode 3's second decode blocked each time); the completion contract is unregistered, so the cells remain NOT_RUN. Case 262 (hle-mpeg-ycbcr, probe_hle_measure.c) asks the same with a registered list of rows, the project's own movie and one decode in mode 3; its first run (2026-12-26 boot 404) decoded no picture, because that movie had no table of picture sizes, and does not count.",
       "group": "media",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
