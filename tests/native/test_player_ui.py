@@ -3386,7 +3386,8 @@ class NativePlayerUiTests(unittest.TestCase):
         to_page = ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS + (
             "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_LAID_OUT=5000")
         cleared = self.next_ui_run(
-            "settings", to_page + ("KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=200") + reopen)
+            "settings", to_page + ("KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
+                                   "WAIT_MS=200") + reopen)
         notices = self.cache_page_notices(cleared)
         self.assertEqual(
             notices[-2:],
@@ -3397,7 +3398,8 @@ class NativePlayerUiTests(unittest.TestCase):
             "settings",
             to_page + ("KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
                        "WAIT_VIEW=confirm_remove_tools,5000", "WAIT_LAID_OUT=5000",
-                       "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000", "WAIT_MS=200")
+                       "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
+                       "WAIT_MS=200")
             + reopen,
             downloaded_tool_payload=True,
         )
@@ -3428,7 +3430,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     "settings",
                     ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS
                     + ("KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
-                       "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=200"),
+                       "WAIT_LAID_OUT=5000", "KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
+                       "WAIT_MS=200"),
                     settings=settings,
                 )
                 self.assertIn(f"[PLAYER_UI_TEST] next_ui_settings_notice {warning}",
@@ -6127,7 +6130,7 @@ class NativePlayerUiTests(unittest.TestCase):
             return run["shared_library_cache_exists"] is True
         control = self.next_ui_run(
             "build-cache",
-            ("WAIT_LAID_OUT=5000", f"MOUSE_ON={clear}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60",
+            ("WAIT_LAID_OUT=5000", f"MOUSE_ON={clear}", self.FINAL_WAIT, "MOUSE_DOWN", "WAIT_MS=60",
              "MOUSE_UP", "WAIT_MS=400"),
             downloaded_tool_payload=True, shared_library_cache=True,
         )
@@ -8956,7 +8959,7 @@ class NativePlayerUiTests(unittest.TestCase):
         removal = self.next_ui_run(
             "settings",
             ("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS + to_removal +
-            ("WAIT_MS=1", "KEY_RIGHT", "KEY_RETURN"),
+            ("WAIT_MS=1", "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN", "WAIT_MS=200"),
             downloaded_tool_payload=True,
         )
         # #4456 review: the removal returns to build tools and cache, whose notice says so
@@ -9007,9 +9010,10 @@ class NativePlayerUiTests(unittest.TestCase):
     def test_build_cache_sizes_follow_their_folders_and_actions(self) -> None:
         """#4313: settings measures nested files at the same roots the actions use."""
         run = self.next_ui_run(
-            "build-cache", ("WAIT_MS=400", "KEY_TAB", "KEY_TAB", "KEY_RETURN", "WAIT_MS=400",
-                            "KEY_TAB", "KEY_RETURN", "WAIT_VIEW=confirm_remove_tools,5000",
-                            "KEY_RIGHT", "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
+            "build-cache", ("WAIT_MS=400", "KEY_TAB", "KEY_TAB", self.FINAL_WAIT, "KEY_RETURN",
+                            "WAIT_MS=400", "KEY_TAB", "KEY_RETURN",
+                            "WAIT_VIEW=confirm_remove_tools,5000", "KEY_RIGHT", self.FINAL_WAIT,
+                            "KEY_RETURN", "WAIT_VIEW=build_cache,5000",
                             "WAIT_MS=400"),
             shared_cache={"one/a": bytes(1024), "two/b": bytes(1025)},
             downloaded_tool_payload=True, cover_cache={"cover.png": bytes(4096)})
@@ -13592,7 +13596,7 @@ class NativePlayerUiTests(unittest.TestCase):
         then held it."""
         open_first = ("WAIT_MS=300", self.FIRST_TILE, "MOUSE_DOWN", "MOUSE_UP", "WAIT_MS=300")
         events = (*open_first, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                  "KEY_RIGHT", "WAIT_MS=100", "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400")
+                  "KEY_RIGHT", self.FINAL_WAIT, "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400")
         runs = {}
         for change in ("unchanged", "insert", "reorder", "remove"):
             runs[change] = self.next_ui_run(
@@ -13631,7 +13635,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 run = self.next_ui_run(
                     "library",
                     (*self.OPEN_FIRST, *self.DOWN_TO_REMOVE, "KEY_RETURN", "WAIT_MS=200",
-                     *(tick_saves if ticked else ()), "KEY_RIGHT", "WAIT_MS=100",
+                     *(tick_saves if ticked else ()), "KEY_RIGHT", self.FINAL_WAIT,
                      "MODAL_EXPOSE_AFTER_RETURN", "WAIT_MS=400"),
                     wait_background=True, dedicated_data_root=True, save_fixture=saves,
                     env_extra={"NK_UI_TEST_LIST_AFTER_EXPOSE": change})
@@ -13718,7 +13722,7 @@ class NativePlayerUiTests(unittest.TestCase):
         """#1304: with no tile after the removed one, focus goes to the add card."""
         frames = self.remove_run(("WAIT_MS=300", self.SECOND_TILE, "MOUSE_DOWN", "MOUSE_UP",
                                   "WAIT_MS=300", *self.DOWN_TO_REMOVE, "KEY_RETURN",
-                                  "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN",
+                                  "WAIT_MS=200", "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN",
                                   "WAIT_MS=400"))
         last = frames[-1]
         self.assertEqual(int(last["games"]), int(frames[0]["games"]) - 1, "the title left")
@@ -15881,7 +15885,8 @@ class NativePlayerUiTests(unittest.TestCase):
             ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",  # open the running game's title page
              "KEY_RETURN", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300",  # ask, then Esc
              "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",  # ask, then KEEP PLAYING
-             "KEY_RETURN", "WAIT_MS=300", "KEY_RIGHT", "KEY_RETURN", "WAIT_MS=300",  # STOP GAME
+             "KEY_RETURN", "WAIT_MS=300", "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN",  # STOP GAME
+             "WAIT_MS=300",
              "CLOSE", "CLOSE"),
             post_build_ready=True, wait_background=True,
             env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006",
