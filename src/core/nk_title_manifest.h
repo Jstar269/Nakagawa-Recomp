@@ -352,6 +352,13 @@ bool nk_title_manifest_replace_android_package(
     const char *disc_version, const char *iso_path, uint32_t player_abi_version,
     char *reason, size_t reason_size);
 
+/* Settles the private staging folders (.android-import-*) that an import or a replace left when the
+ * app was killed (#5414). A build that a replace had set aside goes back when its game has no
+ * installed package; then the folder is removed. A build that cannot be put back is kept where it
+ * is. Call it only while no import can run on this data folder: at the start, once this launcher
+ * holds the folder's single-instance lock. */
+void nk_title_manifest_settle_android_imports(const char *user_data_root);
+
 /* How a validation checks the source disc image against the digests its title input identity
  * records (its "source_media": the executable and the modules).
  *
