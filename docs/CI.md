@@ -2144,7 +2144,8 @@ CodeQL's status page can still show "Fetching a dependency jar failed" for
 the extractor looks up each imported package in an index of Maven Central that ships with CodeQL, and
 that index gives this jar as one source of the `android.*` packages. The jar is 162 MB and is
 downloaded from Maven Central. The fetch failed in five of five runs on the self-hosted pool and in
-none of four hosted ones. The public log does not give the reason. The note needs no action: in a
+none of four hosted ones. Maven Central limits downloads of this file per IP address and answers
+429 above that; the self-hosted runners share one address. The note needs no action: in a
 local comparison with the pinned CodeQL, a run with the jar and a run where its fetch failed put the
 same four other jars on the class path and found the same alerts (none).
 
