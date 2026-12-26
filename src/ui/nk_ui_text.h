@@ -523,7 +523,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_TITLE_RECORD_WHOLE_FORMAT "The last recording is complete (%s):"
 #define NK_UI_EN_TITLE_RECORD_CUT_SHORT_FORMAT "The last recording was cut short, for example because the game stopped early or the disk is full. It can still help find the problem (%s):"
 #define NK_UI_EN_TITLE_RECORD_MISSING "The last recording was not made. Check that this PC has free disk space, then turn this on again."
-#define NK_UI_EN_TITLE_RECORD_PRIVATE "It holds the buttons you pressed, the text you typed, the saves you chose, and the date and time. It stays on this device, and a problem report gives only its name."
+#define NK_UI_EN_TITLE_RECORD_PRIVATE "It holds the buttons you pressed, the text you typed, the saves you chose, and the date and time. It stays on this PC, and a problem report gives only its name."
 #define NK_UI_EN_TITLE_ADD_TO_STEAM "Add to Steam"
 #define NK_UI_EN_TITLE_BUILD_FOR_ANDROID "Build for Android (Experimental)"
 #define NK_UI_EN_TITLE_REPORT_PROBLEM "Report a problem"
