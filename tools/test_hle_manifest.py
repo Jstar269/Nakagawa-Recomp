@@ -2243,11 +2243,8 @@ class LiveManifestTests(unittest.TestCase):
             "h_StartModule": "0x800200D2",
             "h_StopModule_Trace": "0x80020136",
             "h_UnloadModule_Trace": "where the PSP measured the module's UID",
-            "h_SasSetOutputmode": "where the PSP recorded 0x80420003",
-            "h_SasSetKeyOff": "where the PSP recorded 0x80420016",
             "h_MpegRingbufferDestruct": "where the PSP recorded them unchanged",
             "h_DcacheWritebackInvalidateRange": "where the PSP recorded 0x80000104",
-            "h_AtracReinit": "0x80020190 here where the PSP recorded 0x80000022",
             "h_ReceiveMsgPipeCB": "0x80000103 here where the PSP recorded 0x800200D3",
             "h_SendMsgPipeCB": "0x80000103 here where the PSP recorded 0x800200D3",
         }
@@ -2370,7 +2367,7 @@ class LiveManifestTests(unittest.TestCase):
                     read.add(handler)
                 answered |= {(handler, int(word, 16)) for word in code.findall(recorded)
                              if int(word, 16) in codes_in(handler)}
-        self.assertLessEqual({"h_AtracReinit", "h_AtracGetRemainFrame", "h_SasSetKeyOff"}, read)
+        self.assertLessEqual({"h_ReceiveMsgPipeCB", "h_SendMsgPipeCB", "h_AtracGetRemainFrame"}, read)
         with self.subTest("a code the handler no longer answers"):
             self.assertEqual(gone, set())
         with self.subTest("a recorded code the handler answers now"):
@@ -3521,7 +3518,7 @@ class EvidenceTierTests(unittest.TestCase):
         self.assertEqual(
             sorted(t["id"] for t in document["tests"] if t.get("hardware_evidence") == "MEASURED"),
             [
-                "PSP-ALARM-001", "PSP-AUDIO-001", "PSP-CACHE-001", "PSP-CPU-EDGES-001",
+                "PSP-ALARM-001", "PSP-AT3-004", "PSP-AUDIO-001", "PSP-CACHE-001", "PSP-CPU-EDGES-001",
                 "PSP-CPU-TIMING-001",
                 "PSP-DISPLAY-001",
                 "PSP-DISPLAY-002", "PSP-DISPLAY-003", "PSP-DISPLAY-004", "PSP-DMAC-001",
@@ -3533,7 +3530,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-GE-SAMPLE-001",
                 "PSP-GE-SYNC-001", "PSP-GE-THROUGHZ-001", "PSP-GE-TIMING-001", "PSP-GE-WEIGHT-001",
                 "PSP-GE-XFER-MIRROR-001",
-                "PSP-HLE-ADHOCCTL-SWITCH-001", "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-REST-002",
+                "PSP-HLE-ADHOCCTL-SWITCH-001", "PSP-HLE-AUDIO-CHAN-001", "PSP-HLE-AUDIO-REST-001", "PSP-HLE-AUDIO-REST-002",
                 "PSP-HLE-AUDIO-SRC-001",
                 "PSP-HLE-CTRL-LATCH-001",
                 "PSP-HLE-GE-EDRAM-001", "PSP-HLE-HPRM-001", "PSP-HLE-HPRM-002", "PSP-HLE-INTR-001",
@@ -3550,7 +3547,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-KERNEL-STATUS-001",
                 "PSP-LLSC-001",
                 "PSP-MODULE-START-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",
-                "PSP-AT3-004", "PSP-HLE-AUDIO-CHAN-001", "PSP-SAS-005", "PSP-SAS-006", "PSP-SAS-007", "PSP-SAS-008",
+                "PSP-SAS-005", "PSP-SAS-006", "PSP-SAS-007", "PSP-SAS-008",
                 "PSP-SMOKE-001", "PSP-SYSTEM-001",
                 "PSP-THREAD-003", "PSP-THREAD-EXIT-001", "PSP-TRACE-001", "PSP-TRANSPORT-001",
                 "PSP-UMDIO-001", "PSP-VFPU-BASICARITH-001", "PSP-VFPU-CCCMOV-001", "PSP-VFPU-CMP-001",

@@ -62125,6 +62125,19 @@ static void test_sas_noise_psp_sas_008(void) {
         snprintf(what, sizeof(what), "PSP-SAS-008 sas-rest-noise-%02u: the noise is a PSP's, sample for sample", (unsigned)value);
         expect(ok, what);
     }
+    /* A second key-on starts the noise from its beginning. Inferred: every record is of a first one.
+     * MUTANT: sas_voice_restart leaves noise_bits as they are -- the grains differ. */
+    static int16_t first[SAS_MIX_GRAIN];
+    sas_mix_cell_begin(&cpu);
+    int again = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_volume(&cpu, 0x1000, 0x1000, 0, 0) == 0u &&
+                sas_mix_envelope(&cpu) == 0u && sas_rest_call(&cpu, 0xb7660a23u, 0u, 63u, 0u) == 0u &&
+                sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
+    for (uint32_t f = 0; f < SAS_MIX_GRAIN; f++) first[f] = sas_mix_short(2u * f);
+    again = again && sas_mix_core(&cpu) == 0u && sas_mix_short(2u * 255u) != first[255] &&
+            sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0u && sas_adsr_key_on(&cpu) == 0u &&
+            sas_mix_core(&cpu) == 0u;
+    for (uint32_t f = 0; f < SAS_MIX_GRAIN; f++) again = again && sas_mix_short(2u * f) == first[f];
+    expect(again, "sas-noise: a second key-on starts the noise from its beginning (inferred)");
     sr_hle_test_sas_reset();
 }
 

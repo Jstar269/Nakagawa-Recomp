@@ -2421,7 +2421,9 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: PPSSPP caa91b54b53585811b0fd84405ea04aec72a952b Core/HLE/sceSas.cpp sceSasSetGrain, the bounds of the init; derived, not PSP-measured
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain
 - **`h_SasSetKeyOff`** (`sceSas`): `__sceSasSetKeyOff` (0xa0cf2fa4)
-  - Limitation: a playing voice goes to its release; a voice with no source, not keyed on or paused answers 0 here where the PSP recorded 0x80420016
+  - Limitation: a playing voice goes to its release, and one with its key up or paused is refused with 0x80420016, as measured; a key-off between a key-on without a sound and the next grain answers 0, which is not measured
+  - Evidence: tools/psp_oracle/manifest.json:PSP-SAS-007
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_off_psp_sas_007_cells
   - Evidence: PSPAutotests tests/audio/sascore/keyoff.expected (e37443a6, recorded on a PSP): 0 for a playing voice; 0x80420016 for a voice with no source, not keyed on or paused; voices -1 and 32 0x80420010
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_pause_flags_and_paused_voice
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_envelope_curve_paths_and_refusals
@@ -2432,7 +2434,9 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/audio/sascore/noise.expected (e37443a6, recorded on a PSP): -1 answers 0x80420011, 0 and up 0, voices -1 and 32 0x80420010
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_state_contracts
 - **`h_SasSetOutputmode`** (`sceSas`): `__sceSasSetOutputmode` (0xe855bf76)
-  - Limitation: modes 0 and 1 are stored as recorded; any other mode answers 0x80420016 here where the PSP recorded 0x80420003
+  - Limitation: modes 0 and 1 are stored and any other is refused with 0x80420003, as measured; a change while a voice plays is not measured
+  - Evidence: tools/psp_oracle/manifest.json:PSP-SAS-008
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_rest_args_psp_sas_008
   - Evidence: PSPAutotests tests/audio/sascore/outputmode.expected (e37443a6, recorded on a PSP): 0 and 1 answer 0, others 0x80420003
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
 - **`h_SasSetPause`** (`sceSas`): `__sceSasSetPause` (0x787d04d5)

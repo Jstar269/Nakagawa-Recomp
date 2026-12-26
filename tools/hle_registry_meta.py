@@ -1944,11 +1944,13 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_SasSetKeyOff": {
         "status": "partial",
         "evidence": [
+            "tools/psp_oracle/manifest.json:PSP-SAS-007",
+            "tests/native/hle_thread_selftest.c:test_sas_off_psp_sas_007_cells",
             "PSPAutotests tests/audio/sascore/keyoff.expected (e37443a6, recorded on a PSP): 0 for a playing voice; 0x80420016 for a voice with no source, not keyed on or paused; voices -1 and 32 0x80420010",
             "tests/native/hle_thread_selftest.c:test_sas_pause_flags_and_paused_voice",
             "tests/native/hle_thread_selftest.c:test_sas_envelope_curve_paths_and_refusals",
         ],
-        "limitation": "a playing voice goes to its release; a voice with no source, not keyed on or paused answers 0 here where the PSP recorded 0x80420016",
+        "limitation": "a playing voice goes to its release, and one with its key up or paused is refused with 0x80420016, as measured; a key-off between a key-on without a sound and the next grain answers 0, which is not measured",
     },
     "h_SasSetPause": {
         "status": "partial",
@@ -1977,10 +1979,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_SasSetOutputmode": {
         "status": "partial",
         "evidence": [
+            "tools/psp_oracle/manifest.json:PSP-SAS-008",
+            "tests/native/hle_thread_selftest.c:test_sas_rest_args_psp_sas_008",
             "PSPAutotests tests/audio/sascore/outputmode.expected (e37443a6, recorded on a PSP): 0 and 1 answer 0, others 0x80420003",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
         ],
-        "limitation": "modes 0 and 1 are stored as recorded; any other mode answers 0x80420016 here where the PSP recorded 0x80420003",
+        "limitation": "modes 0 and 1 are stored and any other is refused with 0x80420003, as measured; a change while a voice plays is not measured",
     },
     "h_SasSetGrain": {
         "status": "partial",
