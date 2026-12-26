@@ -4997,9 +4997,10 @@ rounds to status `0x200`. GetVideoData gave 121 pictures and refused two calls, 
 So each picture came about twice. PSPAutotests' `basic.expected`, with two Updates in each round, gives a new picture in every round. Both
 fit one picture for two Updates. That is a reading of the two runs; no run varied it.
 
-**A second Create over a living player** answers `0x80618005` and clears the player word. `sceMpegFinish` after it answered
-`0x80618009`, as if `sceMpeg` had ended. Creates after earlier Deletes had still worked, so the refused Create, or the Delete without a
-player after it, ended it.
+**A second Create over a living player** answers `0x80618005` and clears the player word. `sceMpegFinish` after it and after the Delete that found no
+player answered `0x80618009`, the answer of a library that is not initialised. The cause is open. The refused Create did not end `sceMpeg` in PSPAutotests:
+in `create.expected` a new Create works right after one, with no new `sceMpegInit`. Whether `sceMpegFinish` answers this while a player lives, case 260
+(`hle-mpeg-lifecycle`) can show.
 
 **Where this project's runtime differs** (`src/rt/hle_mpeg.c` on `main` `a45e344a5`). Create, SetPsmfCB, Start, Update, GetVideoData, Stop,
 ReleasePsmf and Delete were driven with the same movie through the media self-test; ConfigPlayer, SetTempBuf, Break, GetAudioOutSize and the missing
