@@ -1659,6 +1659,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 		if [ "$$cell" = ngef-no-shadow ]; then export SR_GPU_TEX_SHADOW_DISABLE=1; fi; \
 		$(GPU_COHERENCE_LEG) --authentic --scale 1 --case "$$cell" || exit $$?; \
 	done
+	@export SR_GPU_BILINEAR_READS=4; $(GPU_COHERENCE_LEG) --case bilinear-exact
+	$(GPU_COHERENCE_RUN) --scale 2 --case exact-modes
+	$(GPU_COHERENCE_RUN) --scale 4 --case exact-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 4 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 4 --case wide-stride
@@ -2577,9 +2580,9 @@ gpu-texscale-mutant: shader-verify $(RT_GE_O)
 # one colour (shallow, steep, four texels, two) draw without a ribbed row; a rewritten page draws its
 # new tile, never the old, also when the rewrite misses the bytes the cache's content hash samples; more new rectangles than the per-present count are rebuilt over two presents;
 # no guest byte changes. At render scale 1 the setting is idle. The key off is byte-identical: one scene drawn
-# in an authentic run, in an Ace run whose line has no glyphs key and in one with glyphs=off rebuilds and
-# decodes nothing and has one picture hash; with glyphs=on it draws rebuilt glyphs and another hash, so the
-# hash can tell. In an Ace run with the key off (`--glyphs off`) the sharp cell must fail, which shows it is
+# in an Ace run whose line has no glyphs key and in one with glyphs=off rebuilds and decodes nothing and has one
+# picture hash; with glyphs=on it draws rebuilt glyphs and another hash, so the hash can tell. An authentic run rebuilds
+# nothing either; above 1x its picture is another, because Ace filters finer there (ge_gpu.c psp_exact). In an Ace run with the key off (`--glyphs off`) the sharp cell must fail, which shows it is
 # not vacuous. Exit 77 (SKIP) without Vulkan.
 GPU_GLYPH_BUILD = $(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_TEXSCALE_SELFTEST -DSR_GPU_GLYPH_SELFTEST \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" -ffunction-sections -fdata-sections $(LDFLAGS) $(LD_GC_SECTIONS) \
@@ -2606,9 +2609,9 @@ gpu-glyph-selftest: shader-verify $(RT_GE_O)
 	done; \
 	h() { grep -a '^GLYPH-SCENE-HASH ' $(BUILD_DIR)/gpu_glyph_scene_$$1.log; }; \
 	a=$$(h authentic); b=$$(h absent); c=$$(h off); d=$$(h on); \
-	if [ -z "$$a" ] || [ "$$a" != "$$b" ] || [ "$$a" != "$$c" ]; then echo "FAIL gpu-glyph-selftest key-off: the picture differs (authentic '$$a', no key '$$b', glyphs=off '$$c')"; exit 1; fi; \
-	if [ -z "$$d" ] || [ "$$d" = "$$a" ]; then echo "FAIL gpu-glyph-selftest key-on: glyphs=on draws the same picture ('$$d'): the hash cannot see the feature"; exit 1; fi; \
-	echo "PASS gpu-glyph-selftest key-off: the same picture authentic, with no glyphs key and with glyphs=off ($$a); glyphs=on differs ($$d)"
+	if [ -z "$$a" ] || [ -z "$$b" ] || [ "$$b" != "$$c" ]; then echo "FAIL gpu-glyph-selftest key-off: the picture differs (no key '$$b', glyphs=off '$$c'; authentic '$$a')"; exit 1; fi; \
+	if [ -z "$$d" ] || [ "$$d" = "$$b" ]; then echo "FAIL gpu-glyph-selftest key-on: glyphs=on draws the same picture ('$$d'): the hash cannot see the feature"; exit 1; fi; \
+	echo "PASS gpu-glyph-selftest key-off: the same picture with no glyphs key and with glyphs=off ($$b); glyphs=on differs ($$d)"
 
 # gpu-glyph-mutant - the selftest above built with one guard removed per build, each of which must fail
 # the cell that names it: no entry-content check on a bound tile (rewrite), tiles keyed on the cache's sampled

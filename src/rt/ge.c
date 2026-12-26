@@ -3084,8 +3084,8 @@ static int tex_detail16(int auto16, float q) {
  * sprites at level 0: a pixel samples the coordinate interpolated at its centre, texel i
  * covers [i, i + 1) so its centre is i + 0.5, nearest returns texel floor(s), and bilinear
  * takes taps floor(s - 0.5) and the next texel with the second tap's weight frac(s - 0.5)
- * truncated to 1/16; each channel is the 16x16-weighted sum divided by 256, truncated.
- * Callers pass the coordinate at the pixel centre.
+ * truncated to 1/16; each channel is mixed and truncated along the row first, then between the two
+ * rows (ge_bilinear_mix, PSP-GE-EXACT-006). Callers pass the coordinate at the pixel centre.
  *
  * Every level spans the same normalised texture, so with that rule the level-0 coordinate
  * fu is fu * wL / w0 in level L (the GL/Vulkan normalised-coordinate rule the Vulkan
@@ -3113,18 +3113,18 @@ static void sample_level_f(uint32_t level, float fu, float fv_coord, int use_lin
     sample_tex_level(&t, u0+1, v0,   &r1,&g1,&b1,&a1);
     sample_tex_level(&t, u0,   v0+1, &r2,&g2,&b2,&a2);
     sample_tex_level(&t, u0+1, v0+1, &r3,&g3,&b3,&a3);
-    int w0 = (16 - fx) * (16 - fy), w1 = fx * (16 - fy), w2 = (16 - fx) * fy, w3 = fx * fy;
-    *r = (r0 * w0 + r1 * w1 + r2 * w2 + r3 * w3) >> 8;
-    *g = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3) >> 8;
-    *b = (b0 * w0 + b1 * w1 + b2 * w2 + b3 * w3) >> 8;
-    *a = (a0 * w0 + a1 * w1 + a2 * w2 + a3 * w3) >> 8;
+    *r = ge_bilinear_mix(r0, r1, r2, r3, fx, fy);
+    *g = ge_bilinear_mix(g0, g1, g2, g3, fx, fy);
+    *b = ge_bilinear_mix(b0, b1, b2, b3, fx, fy);
+    *a = ge_bilinear_mix(a0, a1, a2, a3, fx, fy);
 }
 
 /* Sample at level-0 texel coordinates. `minifying` picks TEXFILTER's minification or
  * magnification field for filtering within a level (shade() decides it: the footprint test
  * with mip levels off, the level of detail with them on); `level` and `frac` are
  * ge_tex_level_pick's. A blend weighs each channel of the two levels by 16 - frac and frac
- * and truncates the sum's sixteenth (PSP-GE-MIP-001 cl-b0f1: green 255 at 15/16 is 239). */
+ * and truncates the sum's sixteenth (PSP-GE-MIP-001 cl-b0f1: green 255 at 15/16 is 239). That cell reads
+ * flat levels: that each level is filtered and truncated by itself before the blend is not measured. */
 static void sample_tex_f(float fu, float fv_coord, int minifying, uint32_t level, int frac,
                          int *r, int *g, int *b, int *a) {
     static int nobil = -1; if (nobil < 0) nobil = getenv("SR_NOBILINEAR") ? 1 : 0;

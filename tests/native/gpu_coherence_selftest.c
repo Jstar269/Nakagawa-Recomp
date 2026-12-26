@@ -204,7 +204,7 @@ static int validation_clean(void) {
  * it, a supersampled run at the same scale checks it). `--ssaa-budget-mb N`, `--ssaa-max-dim N` and
  * `--ssaa-expect F` force the size check's limits and name the factor ssaa-limit expects.
  * `--live-scale-ref PATH` sets SR_GPU_LIVE_SCALE_REF: the case live-scale-ref writes PATH.sN at each fixed
- * `--scale N`, and the case live-scale (always an Enhanced run) compares its changes of scale with them.
+ * `--scale N`, and the case live-scale compares its changes of scale with them; both are always Enhanced runs.
  * `--init-fail` (with `--depth 32`) makes gegpu_init fail after every part is set up, runs no
  * cell, and checks that the Ace report found 32-bit depth never confirmed.
  * In the sharp game text build (SR_GPU_GLYPH_SELFTEST), `--glyphs on|off|absent` picks the Ace line's
@@ -435,7 +435,8 @@ int main(int argc, char **argv) {
                  twin_key && twin_key_on ? "on" : "off", depth_arg ? ";depth=32" : "",
                  ssaa_arg == 4 ? ";ssaa=4" : ssaa_arg == 2 ? ";ssaa=2" : "", tex_scale_key);
         const char *only = getenv("SR_GPU_COHERENCE_CASE");
-        const int live_scale = only && (strcmp(only, "live-scale") == 0 ||   /* an Enhanced run's own row */
+        /* Enhanced runs' own rows; the fixed runs that live-scale is compared with are Enhanced too, as that filters finer above 1x (psp_exact) */
+        const int live_scale = only && (strcmp(only, "live-scale") == 0 || strcmp(only, "live-scale-ref") == 0 ||
                                         strcmp(only, "live-scale-owed") == 0);
         if ((twin_arg || twin_key || depth_arg || ssaa_arg || live_scale) && !authentic && !ace_init_spec(spec, NULL)) {
             fprintf(stderr, "gpu coherence selftest: FAIL the Ace line for the host twin, depth=32, "

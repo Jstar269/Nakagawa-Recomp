@@ -1253,8 +1253,10 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *Sample point.* Each pixel samples the texture coordinate interpolated at its centre (x + 0.5, y + 0.5);
     with s that coordinate in texels, texel i covers [i, i + 1), so its centre is at i + 0.5. Nearest
     (`TEXFILTER` 0x000) returns texel floor(s). Bilinear (0x101) takes taps floor(s - 0.5) and floor(s - 0.5) + 1
-    with the weight of the second tap equal to frac(s - 0.5) truncated to 1/16; each channel is the 16x16-weighted
-    sum divided by 256, truncated (weight 5/16 of 0 and 0xff gives 79, 15/16 gives 239).
+    with the weight of the second tap equal to frac(s - 0.5) truncated to 1/16; each channel is the weighted sum,
+    truncated (weight 5/16 of 0 and 0xff gives 79, 15/16 gives 239). These cells mix in one direction at a time in
+    each channel, so they do not show where a mix in both directions is cut. PSP-GE-EXACT-006 does (#6099): each row's
+    pair is mixed and truncated first, then the two results.
   - *1:1, integer origin* (`*-1to1-*`, `*-s16-*`: 8x8 pixels at x, y 4..12 to texels 8..16). Pixel x shows texel
     8 + (x - 4) under both filters, with no blend: bilinear at an integer origin is exact, and the last row and
     column take nothing from texel 16.
