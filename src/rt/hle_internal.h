@@ -157,9 +157,9 @@ typedef struct {
     uint32_t size;
 } FreeBlock;
 
-/* Sized with the block table (#4614). It is a host limit of its own: alignment gaps can leave
- * more free ranges than live blocks, and a placement that needs one more range than the table
- * holds fails as MEMBLOCK_ALLOC_FAILED, which a PSP is not known to return. */
+/* Sized with the block table (#4614). It is a host limit of its own: thread stacks separate free
+ * ranges too, so there can be more of them than live blocks. A free or a placement that needs one
+ * more range than the table holds stops the run by name (hle.c partition_free_ranges_exhausted). */
 #define HLE_MAX_FREE_BLOCKS HLE_MAX_PARTITION_BLOCKS
 #define SREG_REG_SLOTS 512u
 #define SREG_CAT_SLOTS 512u
@@ -250,7 +250,8 @@ typedef struct {
     uint32_t block_uid;
     uint32_t attr;
     char name[32];
-    uint32_t *free_blocks;
+    uint32_t *free_blocks; /* a ring of nblocks entries: the freed blocks, oldest first */
+    int free_head;         /* its oldest entry, the next one given out again */
     int nfree;
     int nblocks;
     uint8_t *allocated;
@@ -290,6 +291,7 @@ typedef struct {
  * requests its address. The public EABI creation call supplies block size and
  * block count in addition to the four argument registers. */
 #define TLSPL_MAX 16
+#define TLSPL_MAX_WAITERS 128   /* one per scheduler thread: a thread waits in one call at a time */
 
 typedef struct {
     int used;
@@ -303,7 +305,10 @@ typedef struct {
     uint32_t num_blocks;
     uint32_t total_size;
     uint32_t free_blocks;
-    uint32_t *thread_uids;
+    uint32_t next_block;   /* where the search for a free block starts: after the last one given out */
+    uint32_t *thread_uids; /* each block's holder, 0 when free */
+    SrWaitHandle waiters[TLSPL_MAX_WAITERS];   /* sceKernelGetTlsAddr calls waiting for a block */
+    int nwaiters;
 } TlsplPool;
 
 typedef enum {
@@ -411,6 +416,8 @@ typedef struct {
     int auPtsHead, auPtsCount; uint64_t auPtsLost;
     int64_t displayPts;                        /* last displaypts handed to the guest */
     int displayPtsValid;                       /* a picture has actually reached the guest */
+    /* The last picture handed to the guest, rows packed, for a paused player to hand out again. */
+    uint8_t *heldPicture; uint32_t heldCapacity, heldWidth, heldHeight, heldBpp; int heldPixelMode, heldValid;
     int64_t audioDisplayPts;                   /* last audio-block pts handed to the guest */
     int audioDisplayPtsValid;
     Atrac3pBridge *atrac; int atracChannels, atracAlign;
@@ -553,6 +560,12 @@ typedef struct {
     uint32_t bufferValidBytes;    /* bytes available for decode in the ring */
     uint32_t bufferHeaderSize;    /* physical header prefix; becomes zero after first wrap */
     int bufferState;              /* ATRAC_STATE_* */
+    int leadSamples;              /* decoded samples before the track's first (atrac_file_sample), 0 = not known */
+    int dataOverrun;              /* the data chunk claims more bytes than the RIFF holds */
+    int linearWarmPending;        /* whole or halfway buffer: warm the decoder up before the next output */
+    uint32_t ringWarmFrames;      /* ring: frames to decode and drop before the next output */
+    int streamWraps;              /* ring: loop refills queued and not yet reached */
+    uint32_t streamWrapEnd;       /* ring: file offset the first queued loop refill follows */
     /* Host-side FIFO view of the same guest ring. The PSP stream may split one
      * encoded frame across the physical end; keeping the valid bytes in FIFO
      * order lets the decoder consume that lawful split without rereading the
@@ -1278,7 +1291,7 @@ void vpl_table_reset(void);
 void vpl_release(VplPool *p);
 VplPool *vpl_lookup(uint32_t uid);
 extern TlsplPool s_tlspls[TLSPL_MAX];
-void tlspl_release_thread(TlsplPool *p, uint32_t thread_uid);
+int tlspl_release_thread(TlsplPool *p, uint32_t thread_uid);
 uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb);
 uint32_t ge_call_guest_rv(CpuState *s, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2);
 uint32_t ge_call_guest_gp_rv(CpuState *s, uint32_t fn, uint32_t gp, uint32_t a0, uint32_t a1, uint32_t a2);
@@ -1349,8 +1362,8 @@ FILE *sr_fopen_utf8(const char *path, const wchar_t *mode);
 extern uint32_t s_main_module_uid;
 extern const SrMainModuleRecord *s_main_module_record;
 int another_record_references_image(const LoadedModule *mod);
-int loadexec_ms0_path(const char *path);
-int loadexec_manifest_file_safe(const char *file);
+int loadexec_declared_program(const char *guest_path, char *declared, size_t size,
+                              const char **file_out);
 extern uint32_t s_exit_cb_uid;
 extern int s_exit_request_pending;
 extern uint64_t s_exit_request_deadline_us;
@@ -1368,8 +1381,8 @@ int sr_stream_size_u32(FILE *stream, uint32_t *size_out);
 int sr_ensure_directory_utf8(const char *path);
 #ifdef _WIN32
 FILE *ms0_fopen_existence_utf8(const char *host_path, const wchar_t *mode, Ms0OpenExistence existence);
-#endif
 FILE *ms0_fopen_utf8(const char *host_path, const wchar_t *mode);
+#endif
 #ifndef _WIN32
 int sr_wide_stricmp(const wchar_t *left, const wchar_t *right);
 #endif
@@ -1511,9 +1524,9 @@ uint32_t h_VolatileMemUnlock(CpuState *s);
 uint32_t h_io_ioctl_args(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen, uint32_t out, uint32_t outlen);
 uint32_t io_ioctl_async_complete(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen, uint32_t out, uint32_t outlen);
 int io_memstick_capacity(uint32_t info[5]);
-/* Whether growing one Memory Stick file from old_end to new_end bytes fits the card the capacity
- * devctl reports (#3745): 1 it fits, 0 it does not, -1 the folder could not be read (named on
- * stderr). Either out pointer may be NULL. */
+/* Whether growing one Memory Stick file from old_end to new_end bytes fits what the card has free,
+ * which is never less than the capacity devctl reports (#3745, #5615): 1 it fits, 0 it does not,
+ * -1 the folder could not be read (named on stderr). Either out pointer may be NULL. */
 int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_clusters,
                             uint64_t *free_clusters);
 uint32_t io_async_complete_fd(uint32_t fd);
@@ -1522,6 +1535,7 @@ void hle_register_iofilemgr_handlers(void);
 extern uint32_t g_audio_bufs[9][4];
 extern int g_audio_nbufs[9];
 void hle_audio_guest_reset(void);
+void hle_audio_release_thread(uint32_t thread_uid);
 void hle_mp3_guest_reset(void);
 void hle_register_regular_audio_handlers(void);
 void hle_register_output2_audio_handlers(void);

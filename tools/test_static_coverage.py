@@ -205,6 +205,68 @@ class SharedOwnersCoverageTests(unittest.TestCase):
                 self.assertEqual((cov["translated_words"], cov["interpreter_words"]),
                                  (translated_words, interpreter_words))
 
+    def test_random_graphs_count_as_the_owners_of_each_word_do(self):
+        """The summary static_coverage keeps of a word's owners gives the counts the full owner
+        sets give: calls, tail transfers, loops, entries inside other bodies and unowned words."""
+        import random
+        rng = random.Random(5708)
+        seen = dict.fromkeys(("owned", "owner-conflict", "interior-entry", "unowned-executable",
+                              "padding"), 0)
+        for _ in range(400):
+            size = rng.randint(4, 40)
+            words = []
+            for at in range(size):
+                offset = (rng.randint(0, size - 1) - at - 1) & 0xFFFF
+                target = (SHARED_BASE + 4 * rng.randint(0, size - 1)) >> 2 & 0x03FFFFFF
+                words.append(rng.choice((
+                    0, 0x24020001, 0x24020001, 0x24020001, 0x03E00008, 0x01000008,
+                    0x11000000 | offset, 0x51000000 | offset, 0x10000000 | offset,
+                    0x04110000 | offset, 0x08000000 | target, 0x0C000000 | target)))
+            image = _Words(words)
+            ranges = [(SHARED_BASE, SHARED_BASE + 4 * size)]
+            starts = [SHARED_BASE + 4 * k for k in rng.sample(range(size), rng.randint(1, 4))]
+            translated = {s for s in starts if rng.random() < 0.4}
+            interpreted = {s for s in starts if rng.random() < 0.6}
+            with self.subTest(words=[f"{w:08x}" for w in words], starts=starts,
+                              translated=translated, interpreted=interpreted):
+                state = analyze_cfg.canonical_cfg_state(image, ranges=ranges, entries=starts)
+                classes, translated_words, interpreter_words = _reference_static_coverage(
+                    state, translated, interpreted)
+                for name, count in classes.items():
+                    seen[name] += count
+                cov = analyze.static_coverage(image, ranges, starts, translated=translated,
+                                              interpreted=interpreted)
+                self.assertEqual(
+                    (cov["owner_conflict_words"], cov["interior_entry_words"],
+                     cov["unowned_words"], cov["padding_words"]),
+                    tuple(classes.get(c, 0) for c in ("owner-conflict", "interior-entry",
+                                                      "unowned-executable", "padding")))
+                self.assertEqual((cov["translated_words"], cov["interpreter_words"]),
+                                 (translated_words, interpreter_words))
+        self.assertGreater(min(seen.values()), 100, seen)
+
+    def test_the_walk_does_not_grow_with_the_owners_of_a_word(self):
+        """A region many entries reach is walked a fixed number of times, not once for each
+        entry: the edges looked at are counted through the kinds set each one is tested with."""
+        looked_at = [0]
+
+        class CountingKinds(frozenset):
+            def __contains__(self, kind):
+                looked_at[0] += 1
+                return super().__contains__(kind)
+
+        kinds = CountingKinds(analyze_cfg._CFG_NON_OWNING_KINDS)
+        for entries in (40, 400):
+            image, starts, ranges = self._image(entries)
+            looked_at[0] = 0
+            with unittest.mock.patch.object(analyze_cfg, "_CFG_NON_OWNING_KINDS", kinds):
+                cov = analyze.static_coverage(image, ranges, starts, translated={starts[-1]},
+                                              interpreted=set(starts[:-1]))
+            self.assertEqual((cov["owner_conflict_words"], cov["translated_words"]), (32, 34))
+            # Two edges of each entry's own branch, and the 32 shared words four times at most.
+            # With one walk for each entry the shared words alone were 31 x entries.
+            self.assertLessEqual(looked_at[0], 2 * entries + 4 * 32)
+
     def test_no_word_sorts_its_owners(self):
         image, starts, ranges = self._image(40)
         sorted_owners = []

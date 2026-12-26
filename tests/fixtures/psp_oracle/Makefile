@@ -190,6 +190,10 @@ else ifeq ($(CASE),hle-power-clock)
 CASE_ID = 92
 else ifeq ($(CASE),hle-hprm)
 CASE_ID = 93
+# 213: #5678's calls that SDL and other PSPDEV libraries make: the remote's key and latches,
+# scePowerTick, the Mt19937 pair and sceGeGetMtx (probe_hle_measure.c, PSP-HLE-HPRM-002).
+else ifeq ($(CASE),hle-hprm-keys)
+CASE_ID = 213
 else ifeq ($(CASE),hle-ctrl-latch)
 CASE_ID = 94
 else ifeq ($(CASE),hle-sysparam)
@@ -457,6 +461,12 @@ CASE_ID = 152
 # 155: the #2135/#2054 SAS volume, WithMix and pitch cells (probe.c, run_sas_mix).
 else ifeq ($(CASE),sas-mix)
 CASE_ID = 155
+# 218: #5651, a SAS voice whose sound is set while its key is down (probe.c, run_sas_key).
+else ifeq ($(CASE),sas-key)
+CASE_ID = 218
+# 219: #5651, what comes after a VAG set over a playing VAG (probe.c, run_sas_next).
+else ifeq ($(CASE),sas-next)
+CASE_ID = 219
 # 160: the #286 Media Engine boundary words: sceVideocodec, sceMpegbase and sceAudiocodec
 # CheckNeedMem on synthetic input (probe.c, run_vcodec_words).
 else ifeq ($(CASE),vcodec-words)
@@ -683,6 +693,9 @@ TARGET = $(BUILD_DIR)/hle_power_clock
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_power_imports.o
 else ifeq ($(CASE),hle-hprm)
 TARGET = $(BUILD_DIR)/hle_hprm
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_hprm_imports.o
+else ifeq ($(CASE),hle-hprm-keys)
+TARGET = $(BUILD_DIR)/hle_hprm_keys
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_hprm_imports.o
 else ifeq ($(CASE),hle-ctrl-latch)
 TARGET = $(BUILD_DIR)/hle_ctrl_latch
@@ -1033,6 +1046,13 @@ LIBS += -lpspsascore -lpsputility
 endif
 # #2135, #2054: the SAS volume and pitch probe links the same stubs.
 ifeq ($(CASE),sas-mix)
+LIBS += -lpspsascore -lpsputility
+endif
+# #5651: the SAS key probe links the same stubs.
+ifeq ($(CASE),sas-key)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-next)
 LIBS += -lpspsascore -lpsputility
 endif
 # Fake-success audit: the OSK calls live in libpsputility; the volatile-memory calls are in SuspendForUser.

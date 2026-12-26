@@ -1654,6 +1654,14 @@ _register_campaign_probe(
         "hprm-remote-second", "hprm-headphone-second", "hprm-microphone-second",
     )},
 )
+# hle-hprm-keys (213, probe_hle_measure.c): #5678's calls that SDL and other PSPDEV libraries make.
+_register_campaign_probe(
+    "hle-hprm-keys", "PSP-HLE-HPRM-002",
+    {"hk-exist": 3, "hk-key-0": 3, "hk-peek-latch-0": 6, "hk-read-latch-0": 6, "hk-read-latch-1": 6,
+     "hk-key-1": 3, "hk-peek-latch-1": 6, "hk-read-latch-2": 6, "hk-peek-latch-2": 6,
+     "hk-power-tick": 4, "hk-random-seed-0": 8, "hk-random-seed-5489": 8, "hk-random-seed-max": 8,
+     **{f"hk-matrix-{kind}": 5 for kind in range(13)}},
+)
 _register_campaign_probe(
     "hle-ctrl-latch", "PSP-HLE-CTRL-LATCH-001",
     {"latch-read-initial": 4, "latch-peek-initial": 4, "latch-poll-window": 6,
@@ -3729,6 +3737,30 @@ SAS_MIX_CASES = (
 )
 _register_campaign_probe(
     "sas-mix", "PSP-SAS-003", {case: (4 if case == "sas-mix-load" else 16) for case in SAS_MIX_CASES},
+)
+
+# sas-key (218, probe.c): #5651, a SAS voice whose sound is set while its key is down. The cells are
+# probe.c's k_sas_key_cells table, in order; every record is 16 words but the 4-word load record.
+SAS_KEY_CELLS = ("play-vag", "play-pcm", "wait-vag", "wait-core-vag")
+SAS_KEY_CASES = (
+    "sas-key-load",
+    *(f"sas-key-{cell}-{part}" for cell in SAS_KEY_CELLS for part in ("calls", "set", "key")),
+)
+_register_campaign_probe(
+    "sas-key", "PSP-SAS-005", {case: (4 if case == "sas-key-load" else 16) for case in SAS_KEY_CASES},
+)
+
+# sas-next (219, probe.c): #5651, what comes after a VAG set over a playing VAG. The cells are
+# probe.c's k_sas_next_cells table, in order; every record is 16 words but the 4-word load record.
+SAS_NEXT_CELLS = ("loop", "end")
+SAS_NEXT_CASES = (
+    "sas-next-load",
+    *(f"sas-next-{cell}-{part}" for cell in SAS_NEXT_CELLS
+      for part in ("calls", "before", "seta", "setb", "key")),
+)
+_register_campaign_probe(
+    "sas-next", "PSP-SAS-006",
+    {case: (4 if case == "sas-next-load" else 16) for case in SAS_NEXT_CASES},
 )
 
 # sas-adsr (152, probe.c): the #1296 envelope heights. probe.c's k_sas_adsr_pairs (9 SimpleADSR

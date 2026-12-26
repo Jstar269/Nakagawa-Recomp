@@ -78,6 +78,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_VTIMER 91
 #define HLE_CASE_POWER_CLOCK 92
 #define HLE_CASE_HPRM 93
+#define HLE_CASE_HPRM_KEYS 213
 #define HLE_CASE_CTRL_LATCH 94
 #define HLE_CASE_SYSPARAM 95
 #define HLE_CASE_GE_EDRAM 96
@@ -121,6 +122,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-power-clock"
 #define HLE_TEST_ID "PSP-HLE-POWER-001"
 #define HLE_LOG "host0:/hle_power_clock_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_HPRM_KEYS
+#define HLE_CAMPAIGN_ID "hle-hprm-keys"
+#define HLE_TEST_ID "PSP-HLE-HPRM-002"
+#define HLE_LOG "host0:/hle_hprm_keys_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_HPRM
 #define HLE_CAMPAIGN_ID "hle-hprm"
 #define HLE_TEST_ID "PSP-HLE-HPRM-001"
@@ -585,6 +590,106 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_HPRM */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_HPRM_KEYS
+
+#include <psputils.h>
+
+/* PSP-HLE-HPRM-002 (#5678): the calls SDL and other PSPDEV libraries make that the runtime had no
+   handler for. No remote is plugged in, and nobody presses a key: `hk-exist` records the three
+   presence flags, so a run with a remote shows itself. Every output is preset to HLE_SENTINEL and
+   has a guard word after it. No bad pointer is passed. The random-number context and the matrix
+   buffer are the probe's; sceGeGetMtx only reads the GE. */
+
+/* The current key, 3 words: the return, the word written and the guard after it. */
+static void hle_hk_key(const char *row)
+{
+    u32 key[2] = {HLE_SENTINEL, HLE_SENTINEL};
+    hle_step(row);
+    const int rc = sceHprmPeekCurrentKey(key);
+    const uint32_t w[3] = {(uint32_t)rc, key[0], key[1]};
+    hle_record(row, "PASS", w[0], w, 3u);
+}
+
+/* A latch, 6 words: the return, the four words and the guard. */
+static void hle_hk_latch(const char *row, int (*call)(u32 *))
+{
+    u32 latch[5] = {HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL};
+    hle_step(row);
+    const int rc = call(latch);
+    const uint32_t w[6] = {(uint32_t)rc, latch[0], latch[1], latch[2], latch[3], latch[4]};
+    hle_record(row, "PASS", w[0], w, 6u);
+}
+
+/* The random numbers for one seed, 8 words: the init's return, the context's first, second and last
+   word after it, three draws and the context's first word after them. */
+static void hle_hk_random(const char *row, uint32_t seed)
+{
+    static SceKernelUtilsMt19937Context ctx;
+    memset(&ctx, 0xa5, sizeof(ctx));
+    hle_step(row);
+    uint32_t w[8];
+    w[0] = (uint32_t)sceKernelUtilsMt19937Init(&ctx, seed);
+    w[1] = ctx.count;
+    w[2] = ctx.state[0];
+    w[3] = ctx.state[623];
+    for (unsigned i = 0; i < 3u; i++) w[4u + i] = sceKernelUtilsMt19937UInt(&ctx);
+    w[7] = ctx.count;
+    hle_record(row, "PASS", w[0], w, 8u);
+}
+
+/* One GE matrix, 5 words: the return, the words written (of 17), the OR of their top bytes and of
+   their low bytes, and the first word. */
+static void hle_hk_matrix(const char *row, int type)
+{
+    uint32_t m[17];
+    for (unsigned i = 0; i < 17u; i++) m[i] = HLE_SENTINEL;
+    hle_step(row);
+    uint32_t w[5] = {(uint32_t)sceGeGetMtx(type, m), 0u, 0u, 0u, m[0]};
+    w[4] = m[0];
+    for (unsigned i = 0; i < 17u; i++) {
+        if (m[i] == HLE_SENTINEL) continue;
+        w[1]++;
+        w[2] |= m[i] >> 24;
+        w[3] |= m[i] & 0xffu;
+    }
+    hle_record(row, "PASS", w[0], w, 5u);
+}
+
+static int hle_run(void)
+{
+    hle_step("hk-exist");
+    const uint32_t exist[3] = {(uint32_t)sceHprmIsRemoteExist(), (uint32_t)sceHprmIsHeadphoneExist(),
+                               (uint32_t)sceHprmIsMicrophoneExist()};
+    hle_record("hk-exist", "PASS", exist[0], exist, 3u);
+    hle_hk_key("hk-key-0");
+    hle_hk_latch("hk-peek-latch-0", sceHprmPeekLatch);
+    hle_hk_latch("hk-read-latch-0", sceHprmReadLatch);
+    hle_hk_latch("hk-read-latch-1", sceHprmReadLatch);
+    hle_step("hk-wait");
+    sceKernelDelayThread(100000);
+    hle_hk_key("hk-key-1");
+    hle_hk_latch("hk-peek-latch-1", sceHprmPeekLatch);
+    hle_hk_latch("hk-read-latch-2", sceHprmReadLatch);
+    hle_hk_latch("hk-peek-latch-2", sceHprmPeekLatch);
+    static const int ticks[4] = {PSP_POWER_TICK_ALL, PSP_POWER_TICK_SUSPEND, PSP_POWER_TICK_DISPLAY, 2};
+    uint32_t t[4];
+    hle_step("hk-power-tick");
+    for (unsigned i = 0; i < 4u; i++) t[i] = (uint32_t)scePowerTick(ticks[i]);
+    hle_record("hk-power-tick", "PASS", t[0], t, 4u);
+    hle_hk_random("hk-random-seed-0", 0u);
+    hle_hk_random("hk-random-seed-5489", 5489u);
+    hle_hk_random("hk-random-seed-max", 0xffffffffu);
+    static const char *const matrices[13] = {
+        "hk-matrix-0", "hk-matrix-1", "hk-matrix-2", "hk-matrix-3", "hk-matrix-4", "hk-matrix-5", "hk-matrix-6",
+        "hk-matrix-7", "hk-matrix-8", "hk-matrix-9", "hk-matrix-10", "hk-matrix-11", "hk-matrix-12",
+    };
+    for (int type = 0; type <= 12; type++) hle_hk_matrix(matrices[type], type);
+    return 1;
+}
+
+#endif /* HLE_CASE_HPRM_KEYS */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_CTRL_LATCH

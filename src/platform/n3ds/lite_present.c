@@ -95,6 +95,31 @@ static void lite_poll_present(void) {
         lite_complete_present();
 }
 
+#ifdef SR_LITE_TITLE_DISC_ID
+#define LITE_PANEL_TITLE SR_LITE_TITLE_DISC_ID
+#else
+#define LITE_PANEL_TITLE "GU Cube (PSPSDK sample)"
+#endif
+
+/* The bottom screen has no game picture. It says what is running, which button
+ * is which and how to quit. Drawn once, before the first frame. */
+static void lite_show_panel(void) {
+    consoleInit(GFX_BOTTOM, NULL);
+    printf("Nakagawa Lite (Experimental)\n%.39s\n\n", LITE_PANEL_TITLE);
+    printf("New 3DS         PSP\n"
+           "B               Cross\n"
+           "A               Circle\n"
+           "Y               Square\n"
+           "X               Triangle\n"
+           "L, R            L, R\n"
+           "+Control Pad    Directional buttons\n"
+           "Circle Pad      Analog stick\n\n"
+           "To quit, press START + SELECT together.\n"
+           "Sound is off in this build.\n");
+    gfxFlushBuffers();
+    gfxScreenSwapBuffers(GFX_BOTTOM, false);
+}
+
 void gui_init(const char *title) {
     (void)title;
     if (s_ready || s_quit) return;
@@ -113,6 +138,7 @@ void gui_init(const char *title) {
         gui_shutdown();
         return;
     }
+    lite_show_panel();
     gspSetEventCallback(GSPGPU_EVENT_VBlank0, nk_lite_vblank, NULL, false);
     aptHook(&s_display_hook, lite_apt_hook, NULL);
     s_display_hooked = 1;
