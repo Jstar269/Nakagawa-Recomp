@@ -2626,15 +2626,20 @@ static int io_path_device_known(const char *path) {
  * folder, under the last part of that name, whatever folder it names, one that is not there included
  * (PSP-HLE-IO-NAMES-001 io-rename-*, #5620). The current directory plays no part in it either, so
  * `given` is the game's own text. Another device is 0x80020322, and fatms0: is the same one as ms0:.
+ * Not measured, and refused here with 0x80010016 on every host: a source on another device, a source
+ * or a new name whose last part is empty (a separator at its end), and a second colon in either name.
+ * Only the device's colon ends anything: a name is never cut at another one.
  * 0 with the target's path in `target`, else the refusal. */
 static uint32_t io_rename_target(const char *old_guest, const char *given, char *target, size_t size) {
-    if (sr_ms0_classify(given, NULL) != SR_MS0_OWNED)
+    const char *leaf, *name;   /* first what follows the device, then the last part of it */
+    if (sr_ms0_classify(old_guest, &leaf) != SR_MS0_OWNED) return 0x80010016u;
+    if (sr_ms0_classify(given, &name) != SR_MS0_OWNED)
         return io_path_device_known(given) ? IO_ERROR_CROSS_DEVICE : 0x80010016u;
-    const char *name = given, *folder_end = old_guest;
-    for (const char *c = given; *c; c++) if (*c == '/' || *c == '\\' || *c == ':') name = c + 1;
-    for (const char *c = old_guest; *c; c++) if (*c == '/' || *c == '\\' || *c == ':') folder_end = c + 1;
-    const int n = snprintf(target, size, "%.*s%s", (int)(folder_end - old_guest), old_guest, name);
-    return *name && n > 0 && (size_t)n < size ? 0u : 0x80010016u;
+    if (strchr(leaf, ':') || strchr(name, ':')) return 0x80010016u;
+    for (const char *c = leaf; *c; c++) if (*c == '/' || *c == '\\') leaf = c + 1;
+    for (const char *c = name; *c; c++) if (*c == '/' || *c == '\\') name = c + 1;
+    const int n = snprintf(target, size, "%.*s%s", (int)(leaf - old_guest), old_guest, name);
+    return *leaf && *name && n > 0 && (size_t)n < size ? 0u : 0x80010016u;
 }
 
 /* The next part of a path, past separators and "." parts: a PSP and Windows read DIR/./F as DIR/F
@@ -2733,8 +2738,8 @@ static void io_memstick_follow_rename(const char *old_guest, const char *new_rel
  * (PSP-HLE-IO-NAMES-001 io-rename-*, #5620; PSPAutotests io/file/rename and io/file/file record the
  * same): the object gets the last part of the new name inside its own folder (io_rename_target). A
  * name taken there, its own included and in any case, is 0x80010011 and both stay; a source that is
- * not there is 0x80010002; another device is 0x80020322. Both given names wrong at once, an empty
- * last part and a new name with ".." are not measured. The object resolves beneath the unified
+ * not there is 0x80010002; another device is 0x80020322. Both given names wrong at once, a colon or
+ * an empty last part in either and a new name with ".." are not measured. The object resolves beneath the unified
  * Memory Stick root, never the disc: POSIX uses the descriptor-relative rename in vfs_contained.h;
  * Windows keeps its verified-root by-name checks, then renames the pinned source inside its pinned
  * folder (ms0_rename_by_handle). A source on another device and traversal in its path fail closed
@@ -2883,11 +2888,10 @@ static uint32_t h_IoRename(CpuState *s) {
     if (sr_flash0_font_is_device_path(old_guest) || sr_flash0_font_is_device_path(given))
         return sr_flash0_font_refuse_write(sr_flash0_font_is_device_path(old_guest) ? old_guest : given,
                                            "rename");
-    sr_cd_status st = ms0_posix_guest_relpath(old_guest, old_rel, sizeof(old_rel));
-    if (st != SR_CD_OK) return ms0_posix_psp_error(st);
     const uint32_t refused = io_rename_target(old_guest, given, target, sizeof(target));
     if (refused) return refused;
-    st = ms0_posix_guest_relpath(target, new_rel, sizeof(new_rel));
+    sr_cd_status st = ms0_posix_guest_relpath(old_guest, old_rel, sizeof(old_rel));
+    if (st == SR_CD_OK) st = ms0_posix_guest_relpath(target, new_rel, sizeof(new_rel));
     if (st != SR_CD_OK) return ms0_posix_psp_error(st);
 
     sr_cd_root root;

@@ -9549,6 +9549,7 @@ static void names_put_host(const char *host, const char *text) {
  * part of the new name in its own folder, whatever folder that name gives and wherever the current
  * directory is; a name that is taken there is refused and both stay.
  * Failing before: the file went where the new name pointed and replaced what was there.
+ * MUTANT: end a name at any colon -- the free row of the second colon answers 0, the taken one 0x80010011.
  * MUTANT: build the target from the new name's folder -- the bare, other-folder and missing-folder rows
  *   fail. MUTANT: replace a taken file -- the taken rows fail. */
 static void test_ms0_file_rename_stays_in_its_folder(void) {
@@ -9570,6 +9571,10 @@ static void test_ms0_file_rename_stays_in_its_folder(void) {
         {"-self-lower: its own name in lower case", "ms0:/N/a.txt", 0x80010011u},
         {"-device: another device", "host0:/nk_io_names.txt", 0x80020322u},
         {"another device this runtime serves", "disc0:/C.TXT", 0x80020322u},
+        /* Not measured; refused alike on every host, and never cut down to what follows the colon. */
+        {"a second colon, the rest of the name free", "ms0:/N/X:C.TXT", 0x80010016u},
+        {"a second colon, the rest of the name taken", "ms0:/N/X:B.TXT", 0x80010016u},
+        {"a second colon in the folder's name", "ms0:/X:Y/C.TXT", 0x80010016u},
     };
     char what[200];
     char *saved_ms = hle_test_env_save("SR_MEMSTICK");
@@ -9596,6 +9601,26 @@ static void test_ms0_file_rename_stays_in_its_folder(void) {
     expect(names_rename("ms0:/N/NONE.TXT", "ms0:/N/C.TXT") == 0x80010002u &&
                names_rename("ms0:/N/NONE.TXT", "ms0:/N/B.TXT") == 0x80010002u && names_read_is("ms0:/N/B.TXT", "b"),
            "#5620 io-rename-missing: a missing file is 0x80010002, a taken name or not");
+    /* Not measured, and the same on every host. */
+    expect(names_rename("ms0:/N/Q:A.TXT", "C.TXT") == 0x80010016u,
+           "#5620 a source with a second colon is refused");
+    expect(names_rename("disc0:/A.TXT", "disc0:/C.TXT") == 0x80010016u &&
+               names_rename("ms0:/N/D2/", "D3") == 0x80010016u && names_stat("ms0:/N/D2") == 0u &&
+               names_stat("ms0:/N/D3") == 0x80010002u,
+           "#5620 a source on another device and one that ends in a separator are refused");
+#ifndef _WIN32
+    {   /* Such a file can be there on a host that takes the name: it keeps its name and its bytes. */
+        char host[512];
+        fd_host_path(host, sizeof(host), "ms0:/N/D2");
+        const size_t at = strlen(host);
+        snprintf(host + at, sizeof(host) - at, "/Q:R.TXT");
+        names_put_host(host, "q");
+        expect(names_rename("ms0:/N/D2/Q:R.TXT", "C.TXT") == 0x80010016u &&
+                   fd_host_bytes_equal(host, (const uint8_t *)"q", 1u) &&
+                   names_stat("ms0:/N/D2/C.TXT") == 0x80010002u,
+               "#5620 a source whose name has a colon keeps that name");
+    }
+#endif
     const uint32_t fd = names_call(NAMES_OPEN, "ms0:/N/A.TXT", NAMES_RDONLY, 0u);
     expect(fd < 64u && names_rename("ms0:/N/A.TXT", "ms0:/N/C.TXT") == 0u &&
                names_fd_call(NAMES_READ, fd, NAMES_DATA, 64u) == 1u && names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u &&

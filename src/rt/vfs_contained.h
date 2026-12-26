@@ -1422,6 +1422,9 @@ static inline sr_cd_status sr_cd_rename_leaf(const sr_cd_root *root, const char 
     else if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode)) st = SR_CD_NOT_CONTAINED; /* a link too */
     else if (sr_cd__at_find(parent_fd, taken)) st = SR_CD_ALREADY_EXISTS;
     else if (errno != ENOENT) st = SR_CD_IO_ERROR;
+    /* The host's own rule too: a drive that ignores case beyond ASCII would replace that file. */
+    else if (fstatat(parent_fd, new_name, &info, AT_SYMLINK_NOFOLLOW) == 0) st = SR_CD_ALREADY_EXISTS;
+    else if (errno != ENOENT) st = sr_cd__at_open_fail();
     else if (renameat(parent_fd, leaf, parent_fd, new_name) != 0) st = sr_cd__at_open_fail();
     close(parent_fd);
     return st;
