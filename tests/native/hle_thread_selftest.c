@@ -43695,6 +43695,91 @@ static void test_nested_frames_isolate_concurrent_threads(void) {
     s_cur = -1;
 }
 
+/* #5640: a thread that waits in an interpreted loop gives the CPU to the thread it waits for.
+ * Thread A runs the real interpreter over a loop that makes no call; the real sr_yield, reached
+ * from the loop's backward branch, switches it out in the middle; thread B writes the word; and
+ * A goes on in the same interpreter frame with its registers as they were. The loop gives up
+ * after INTERP_SPIN_LIMIT passes, so an interpreter without the yield point fails, not hangs.
+ *
+ * MUTANT: drop the SR_YIELD_UNPROFILED at the interpreter's transfer (src/rt/guest_interp.c) --
+ *   A runs to the limit and never sees the word. */
+#define INTERP_SPIN_CODE  0x0800b400u
+#define INTERP_SPIN_END   0x0800b41cu
+#define INTERP_SPIN_FLAG  0x0800b480u
+#define INTERP_SPIN_LIMIT (4u * (uint32_t)TIMESLICE)
+static int s_interp_spin_result;
+static CpuState s_interp_spin_end;
+
+static void interp_spin_body(void *arg) {
+    (void)arg;
+    SrGuestInterpFault fault;
+    SrGuestInterpCallBoundary boundary;
+    memset(&boundary, 0, sizeof boundary);
+    boundary.resume_pc = INTERP_SPIN_END;
+    boundary.entry_sp = s_cpu->r[29];
+    s_cpu->r[4] = INTERP_SPIN_FLAG;
+    s_cpu->r[8] = INTERP_SPIN_LIMIT;
+    s_cpu->r[31] = INTERP_SPIN_END;
+    s_interp_spin_result = (int)sr_guest_interp_run_with_boundary(
+        s_cpu, INTERP_SPIN_CODE, &boundary, &fault);
+    s_interp_spin_end = *s_cpu;
+    selftest_park_on_scheduler();
+}
+
+static void interp_spin_peer_body(void *arg) {
+    (void)arg;
+    MEM_W32(INTERP_SPIN_FLAG, 1u);
+    s_cpu->r[2] = s_cpu->r[4] = s_cpu->r[8] = 0xbad0bad0u;
+    selftest_park_on_scheduler();
+}
+
+static void test_an_interpreted_loop_lets_another_thread_run(void) {
+    /* loop: lw v0, 0(a0); bne v0, zero, done; addiu t0, t0, -1; bgtz t0, loop; nop
+     * done: jr ra; nop */
+    static const uint32_t program[] = {
+        0x8c820000u, 0x14400003u, 0x2508ffffu, 0x1d00fffcu, 0u, 0x03e00008u, 0u,
+    };
+    reset_fixture();
+    sr_hle_init();
+    s_pace_on = 0;
+    s_vbl_next_us = 100000000ull;   /* no VBLANK inside the window under test */
+    s_vbl_event_period_rem = 0;
+    expect(sr_exec_span_register(INTERP_SPIN_CODE, INTERP_SPIN_END),
+           "interpreted loop: its code is an executable span");
+    for (uint32_t i = 0; i < sizeof program / sizeof program[0]; i++)
+        MEM_W32(INTERP_SPIN_CODE + 4u * i, program[i]);
+    MEM_W32(INTERP_SPIN_FLAG, 0u);
+    s_interp_spin_result = -1;
+    memset(&s_interp_spin_end, 0, sizeof s_interp_spin_end);
+
+    TCB *a = fixture_thread(0x1e8u, TH_READY, 32);
+    TCB *b = fixture_thread(0x1e9u, TH_READY, 32);
+    a->started = 1;
+    b->started = 1;
+    a->coro = sr_coro_create(interp_spin_body, NULL, (size_t)4 << 20);
+    b->coro = sr_coro_create(interp_spin_peer_body, NULL, (size_t)4 << 20);
+    expect(a->coro != NULL && b->coro != NULL, "interpreted loop: both threads got a coroutine");
+    if (!a->coro || !b->coro) return;
+    const int sched_was_on = sr_sched_on;
+    sr_sched_on = 1;
+    nfi_resume(a);
+    expect(s_interp_spin_result == -1 && a->state == TH_READY &&
+               a->saved.pc == INTERP_SPIN_CODE,
+           "a thread in an interpreted loop is switched out at the loop's backward branch");
+    if (s_interp_spin_result == -1) {
+        nfi_resume(b);
+        nfi_resume(a);
+    }
+    sr_sched_on = sched_was_on;
+    expect(s_interp_spin_result == SR_GUEST_INTERP_CALL_RETURN && s_interp_spin_end.r[2] == 1u,
+           "the interpreted loop ends once the other thread has written the word it waits for");
+    expect(s_interp_spin_end.r[8] == INTERP_SPIN_LIMIT - (uint32_t)TIMESLICE - 1u,
+           "the loop went on in place: one slice of passes, then the one that saw the word");
+    if (a->coro) { sr_coro_destroy(a->coro); a->coro = NULL; }
+    if (b->coro) { sr_coro_destroy(b->coro); b->coro = NULL; }
+    s_cur = -1;
+}
+
 static void test_nested_frame_region_is_reserved_from_thread_stacks(void) {
     uint32_t base = 0, end = 0;
     uint32_t colliding_uid = 0, colliding_base = 0, colliding_end = 0;
@@ -71141,7 +71226,7 @@ static void check_coroutine_lifecycle(void) {
         extern int s_vm_parks;
         extern int s_ctrlc_parks;
         extern int s_rv_parks;
-        int expected_parks = 1 /* MultiCB waiter */ + 9 + 3 + 3 + 6 + 4 + 1 + 1 + 5 + 5 + 1 + 1 + 6 + 3 + 3 + 5 + 4 /* wc waiters */ + 6 /* semaphore service-order waiters */ + 1 /* released LwMutex waiter */ + 4 /* unwritable-timeout call bodies */ + 2 /* released sleepers */ + 2 /* released delayers */ + 2 /* WaitSemaCB delete bodies */ + s_rv_parks + ic_expected_parks() + s_mtx_parks + s_pool_parks + s_mbx_parks + s_msgpipe_parks + s_vm_parks + s_ctrlc_parks;
+        int expected_parks = 1 /* MultiCB waiter */ + 9 + 3 + 3 + 6 + 4 + 1 + 1 + 5 + 5 + 1 + 1 + 6 + 3 + 3 + 5 + 4 /* wc waiters */ + 6 /* semaphore service-order waiters */ + 1 /* released LwMutex waiter */ + 4 /* unwritable-timeout call bodies */ + 2 /* released sleepers */ + 2 /* released delayers */ + 2 /* WaitSemaCB delete bodies */ + s_rv_parks + ic_expected_parks() + s_mtx_parks + s_pool_parks + s_mbx_parks + s_msgpipe_parks + s_vm_parks + s_ctrlc_parks + 2 /* interpreted-loop threads */;
         char msg[1536];
         snprintf(msg, sizeof msg,
                  "every parking body parked exactly once (3 joiners (including #668) + 1 sema CB body "
@@ -71161,6 +71246,7 @@ static void check_coroutine_lifecycle(void) {
                  "+ 6 semaphore service-order waiters + 1 released LwMutex waiter "
                  "+ 4 unwritable-timeout call bodies + 2 released sleepers + 2 released delayers "
                  "+ 2 WaitSemaCB delete bodies "
+                 "+ 2 interpreted-loop threads "
                  "+ %d single-call bodies + %d returned conformance legs + %d mutex legs + %d pool legs + %d mailbox legs "
                  "+ %d Message Pipe waiter/owner legs + %d volatile-memory Lock waiters "
                  "+ %d controller read waiters = %d, observed %lu)",
@@ -72999,13 +73085,14 @@ static void test_route_press_until_import_repeats_the_press_until_the_guest_call
     sr_route_reset();
 }
 
-/* PRESS_UNTIL_NID does not depend on how many imports the guest makes between two route ticks.
- * The ring that WAIT_NID reads holds 64 dispatches (ROUTE_NID_RING in hle.c), so a burst of more
- * than that after the awaited call evicts it before the next tick. Pinned here: the step completes
- * on the next tick after a burst of 80 distinct imports; a second PRESS_UNTIL_NID for the same
+/* WAIT_NID and PRESS_UNTIL_NID do not depend on how many imports the guest makes between two route
+ * ticks. WAIT_NID used to look back over the last 64 dispatches at each tick, so a longer burst
+ * after the awaited call hid it and the route gave up on a call the guest had made. Pinned here:
+ * each step completes on the next tick after a burst of 80 distinct imports; a call made before a
+ * WAIT_NID began does not complete it; a second PRESS_UNTIL_NID for the same
  * import is not completed by the call that finished the first, because arming it clears the flag;
  * and a call made while an earlier WAIT_NID waits does not complete the PRESS_UNTIL_NID after it. */
-static void test_route_press_until_import_completes_after_an_import_burst(void) {
+static void test_route_import_waits_complete_after_an_import_burst(void) {
     uint8_t sigA[576];
     rt_sig(sigA, 0x20);
     const uint32_t open_nid = sr_route_test_nid("sceIoOpen");
@@ -73019,7 +73106,25 @@ static void test_route_press_until_import_completes_after_an_import_burst(void) 
     for (uint32_t i = 0; i < 80u; i++) sr_route_test_import(0x40000000u + i);
     expect(rt_frame(1, sigA) == 0u, "the step completes on the tick after a burst of 80 imports");
     expect(sr_route_status() == RT_DONE,
-           "a call that left the import ring before the next tick still completes PRESS_UNTIL_NID");
+           "a call followed by more than 64 imports before the next tick still completes PRESS_UNTIL_NID");
+    remove(RT_PATH);
+
+    sr_route_reset();
+    rt_write("DELAY 2\nWAIT_NID sceIoOpen 400\nWAIT_NID sceIoOpen 400\nEND\n");
+    expect(sr_route_load(RT_PATH) == 1, "two WAIT_NIDs load for the burst case");
+    (void)rt_frame(0, sigA);
+    sr_route_test_import(open_nid);
+    for (uint32_t v = 1; v < 8; v++) (void)rt_frame(v, sigA);
+    expect(sr_route_status() == RT_RUNNING, "a call made before the WAIT_NID began does not complete it");
+    sr_route_test_import(open_nid);
+    for (uint32_t i = 0; i < 80u; i++) sr_route_test_import(0x40000000u + i);
+    for (uint32_t v = 8; v < 12; v++) (void)rt_frame(v, sigA);
+    expect(sr_route_status() == RT_RUNNING, "one call completes one WAIT_NID, not the one after it");
+    sr_route_test_import(open_nid);
+    for (uint32_t i = 0; i < 80u; i++) sr_route_test_import(0x40000000u + i);
+    (void)rt_frame(12, sigA);
+    expect(sr_route_status() == RT_DONE,
+           "a WAIT_NID completes on the tick after a burst of 80 imports that followed its call");
     remove(RT_PATH);
 
     sr_route_reset();
@@ -88627,6 +88732,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ctrl_sample_timestamp_microsecond_contract();
     test_nested_guest_call_abi();
     test_nested_frames_isolate_concurrent_threads();
+    test_an_interpreted_loop_lets_another_thread_run();
     test_nested_frame_region_is_reserved_from_thread_stacks();
     test_nested_frame_depth_is_bounded_and_fails_closed();
     test_nested_frame_guard_detects_overflow();
@@ -89089,7 +89195,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_route_names_the_buttons_it_presses();
     test_route_gates_on_a_guest_event_not_a_signature();
     test_route_press_until_import_repeats_the_press_until_the_guest_calls_it();
-    test_route_press_until_import_completes_after_an_import_burst();
+    test_route_import_waits_complete_after_an_import_burst();
     test_route_widths_units_parse_and_name_their_refusals();
     test_route_read_widths_match_vblanks_for_a_guest_that_polls_every_vblank();
 

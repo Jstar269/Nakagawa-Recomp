@@ -281,6 +281,27 @@ The native player provides a dedicated Controller Settings screen (`VIEW_CONTROL
 - **Fast forward**: in an Enhanced or Ace run, holding `Tab` (unless your controls bind it to a PSP button) or pressing `F9` runs the game three times as fast, with its sound muted until it returns to normal speed. It has no effect in Authentic mode or while the game is paused ([Fast Forward](ENHANCEMENT_CONTRACT.md#1015-fast-forward)).
 - **Save states** (first stage, opt-in, [issue #2146](https://github.com/Jstar269/nakagawa-recomp/issues/2146)): in a run started with `SR_SAVESTATE_DIR` and `SR_DETERMINISTIC_CLOCK=1`, `F2` saves a state at the next VBLANK; `SR_LOADSTATE` loads one when the game starts. A state replays the run from boot and is checked byte for byte before the game goes live, so loading takes as long as replaying the session. The launcher has no switch for it yet ([Save states](DEBUGGING.md#save-states-2146)). Outside such a run `F2` only says, once, that save states are off. The key is in the SDL3/Vulkan window only.
 
+### 6.2 Xbox controllers on Windows
+
+The player and the game use SDL's default route for Xbox pads on Windows, XInput. It has no Share button and no
+paddles, and it reports the driver's stand-in ID (`045e:02ff`) for an Xbox Elite Series 2, so Settings cannot name the
+pad ([#4312](https://github.com/Jstar269/nakagawa-recomp/issues/4312)) and its paddles cannot be bound
+([#4985](https://github.com/Jstar269/nakagawa-recomp/issues/4985)). No other route is a setting, because none gives the
+paddles and keeps the Guide button. The IDs were read from one Elite Series 2 on a USB cable. The other columns come
+from the source of SDL 3.4.22 and from the MSYS2 `SDL3.dll` that `assets/prereq_manifest.json` pins:
+
+| Route (SDL hint) | ID of the Elite | Paddles | Guide |
+| --- | --- | --- | --- |
+| XInput (default) | `045e:02ff` | None: SDL reads a fixed set of 11 buttons | Yes |
+| Raw Input (`SDL_JOYSTICK_RAWINPUT`) | `045e:02ff` | None in SDL's mapping | Yes |
+| HIDAPI (`SDL_JOYSTICK_HIDAPI_XBOX`) | `045e:02ff` | None: SDL refuses the HID device Windows makes for the pad, so the pad still comes through XInput | Yes |
+| Windows.Gaming.Input (`SDL_JOYSTICK_WGI`, with XInput off) | `045e:0b00` | None in SDL's mapping; whether SDL's unmapped buttons carry them is `NOT_RUN` | None in SDL's mapping |
+| GameInput (`SDL_JOYSTICK_GAMEINPUT`) | `NOT_RUN` | None: the pinned `SDL3.dll` is built without this route, and SDL's code for it reads no paddles | Not available |
+
+What an Elite owner can do instead is in [Your first game](FIRST_GAME.md#6-build-play-and-use-the-controls). The game
+adds the keyboard's buttons to the controller's (`poll_input_on_this_stack` in `src/rt/gpu_sdl3vk/sdl3vk.c`), so a paddle
+that sends a key should work beside the pad; that is `NOT_RUN` on a real Elite. Check this table again when the SDL pin moves.
+
 ---
 
 ## 7. Open-Source UI Typography & Font Strategy
