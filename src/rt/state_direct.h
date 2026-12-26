@@ -247,6 +247,8 @@ void hle_umd_state_walk(SrStateIo *io);
 uint32_t hle_umd_wait_restored(CpuState *s, int with_timer);
 uint32_t hle_umd_wait_cb_restored(CpuState *s);
 uint32_t hle_umd_activate_restored(void);
+/* hle_kernel_module.c: the loaded modules, where their translations are bound, their exports and imports. */
+void hle_module_state_walk(SrStateIo *io);
 /* hle_utility.c: which system modules the program has loaded. */
 void hle_utility_module_state_walk(SrStateIo *io);
 /* hle.c: the VTimers. hle_kernel_interrupt.c: the VBLANK handlers. */

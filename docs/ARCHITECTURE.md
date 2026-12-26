@@ -1014,8 +1014,11 @@ The body ends with one `switch` over `SR_RESUME_KEY(kind, pc)`: a call point run
 `sr_resume_inner` (the frame above) and jumps to the call's label, so the drain and the end check
 run after a resumed callee exactly as after a called one; a parked point jumps to its label. That
 switch is the only list of a body's points. A body with guest-owned `$sp` exits, a live-frame
-resume entry (`r_<addr>`), a runtime-placed module's body, and any statement of another shape have
-no point. `--state-resume` refuses `--stack-census`, `--promote-registers` and `--backend=llvm`,
+resume entry (`r_<addr>`), and any statement of another shape have
+no point. A runtime-placed module's addresses are its base plus a link address, so its cases name
+link addresses and its `switch` takes the base off first; a generated `SrModuleResume` record lists
+which of its functions have points, and they answer only while the module is bound
+(`sr_module_code_resumable`, `src/rt/guest_interp.c`). `--state-resume` refuses `--stack-census`, `--promote-registers` and `--backend=llvm`,
 each of which keeps state a point does not restore, and `--lle-cpu` and `--lle-import-seam`,
 under which every direct call is followed by a flow check and would get no point.
 
@@ -1116,7 +1119,7 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Callbacks, and the one named for the program's exit | `s_callbacks`, `src/rt/hle.c`; `s_exit_cb_uid`, `src/rt/hle_kernel_module.c` | held (`CALB`); refused while one is running |
 | VTimers, VBLANK handlers | `s_vtimers`, `src/rt/hle.c`; `g_vbl`, `src/rt/hle_kernel_interrupt.c` | held (`VTIM`, `INTR`) |
 | System modules loaded with `sceUtilityLoad...Module` | `s_utility_module_loaded` and `s_utility_usb_loaded`, `src/rt/hle_utility.c` | held (`UTIL`) |
-| Loaded modules, their images and export links | `s_loaded_modules`, `src/rt/hle.c:2622`; `s_late_imports`, `:156` | refused |
+| Loaded modules, their images, where their code is bound, export and variable links | `s_loaded_modules`, `s_prx_images`, `s_late_imports`, `s_var_exports` and `s_var_links`, `src/rt/hle.c`; `s_module_bindings`, `src/rt/guest_interp.c` | held (`MODL`) |
 | Open files of the disc with position and asynchronous request, working folders, assigned names, Memory Stick callbacks, the disc drive's state and callback | `s_fds`, `s_io_cwds` and `s_memstick_callbacks`, `src/rt/hle.c`; `s_io_aliases`, `src/rt/hle_io.c`; `s_umd_drive_stat`, `src/rt/hle_umd.c` | held (`FILE`, `UMD`); each open file is looked up again on the disc |
 | An open Memory Stick, font, archive or encrypted (PGD) file, an open folder listing, a disc read on the host worker | `Fd.host` and `Fd.pgd`, `src/rt/hle_internal.h`; `s_dirfds`, `src/rt/hle.c`; `s_io_disc_fetches`, `src/rt/hle_io.c` | refused by the file's name while it is open |
 | Display: scanout, pending latch, VCOUNT | `s_display_active`, `src/rt/hle_display.c:60`; `s_vcount`, `src/rt/hle_route.c:1751` | held (`DISP`) |
@@ -1152,7 +1155,7 @@ can be taken once the row is held: a request waits up to 60 VBLANKs for that mom
 | Open files, seeks, polls | descriptor kind, path, position | held for files of the disc | when no Memory Stick, font, archive or encrypted file and no folder is open |
 | Asynchronous reads | the request: operation, order, result, callback | held | the same, and no disc read on the host worker |
 | UMD state | drive state, callback, change permission | held | always |
-| Modules loaded while running | module records, export links, the code bound to an address | to do | when no module start or stop is running |
+| Modules loaded while running | module records, export links, the code bound to an address | held | when no module start or stop is running, and no thread is inside a function it called in another module |
 | Sound channels | reservation, format, volume, frames still queued | held at 44100 Hz | always; the host's own queue starts empty |
 | The guest's mixer (SAS) | voices, envelopes, sample history, noise seed | held | always: a mixer call never waits |
 | ATRAC | the stream window, and the decoder's history inside its library | held | always: a decode is one step, and its time afterwards is a wait like others |

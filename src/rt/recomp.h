@@ -1867,6 +1867,17 @@ void sr_module_code_non_code_register(const SrModuleNonCode *record);
 /* 1 when `pc` lies in a non-code range of a bound module, with the module's name and the link
  * address; 0 otherwise. A transfer that stops there names it (dispatch_run_interp). */
 int  sr_module_code_non_code(uint32_t pc, const char **name_out, uint32_t *link_out);
+/* The functions of a module that a --state-resume build can enter in their middle (#2172), by
+ * link address, in order. The generated sr_register_all() registers one record per module that
+ * has any, after the module itself; it lasts until sr_module_code_reset(). */
+typedef struct SrModuleResume {
+    const SrModuleCode *code;
+    const uint32_t *offsets;
+    uint32_t count;
+} SrModuleResume;
+void sr_module_code_resume_register(const SrModuleResume *record);
+/* 1 when `body` is such a function of a bound module. */
+int  sr_module_code_resumable(uint32_t body);
 /* 1 when a bound image covers pc and that image is the translation of code captures (#1933):
  * tools/code_capture.py names each such image code_capture_<load>_<fnv1a64>. */
 int  sr_module_code_capture_covers(uint32_t pc);

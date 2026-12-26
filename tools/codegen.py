@@ -5783,10 +5783,8 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
         if options.state_resume:
             # A resume point restores one frame local, the entry $sp of a callable body. A
             # body with another (a checked $sp load's verdict, promoted registers), with none
-            # (a live-frame resume entry) or behind a census wrapper stays as it is, and so
-            # does a runtime-placed module's, whose addresses are not constants.
-            if (resumable or sp_kept or stack_census or promo is not None
-                    or ADDRESS_SPACE.runtime_module):
+            # (a live-frame resume entry) or behind a census wrapper stays as it is.
+            if resumable or sp_kept or stack_census or promo is not None:
                 STATE_RESUME_STATS["plain_bodies"] += 1
             else:
                 before = out
@@ -5797,12 +5795,15 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
         _BODY_SP_CHECKS.clear()
     return out
 
-_STATE_RESUME_ENTRY = re.compile(r"^    SR_YIELD\(s, (0x[0-9a-f]{8}u)\);$")
+#: An address and a body's name as AddressSpace writes them. A runtime-placed module's
+#: addresses are its base variable plus a link address; the link address names the point.
+_STATE_RESUME_ADDRESS = r"(?:0x[0-9a-f]{8}u|\(sr_[0-9a-z]+_base \+ 0x[0-9a-f]{8}u\))"
+_STATE_RESUME_ENTRY = re.compile(rf"^    SR_YIELD\(s, ({_STATE_RESUME_ADDRESS})\);$")
 _STATE_RESUME_YIELD = re.compile(
-    r"SR_YIELD\(s, (0x[0-9a-f]{8}u)\); goto L_([0-9a-f]{8});")
+    rf"SR_YIELD\(s, ({_STATE_RESUME_ADDRESS})\); goto L_([0-9a-f]{{8}});")
 _STATE_RESUME_CALL = re.compile(
-    r"if \(sr_aot_return_boundary_begin\(s, 0x([0-9a-f]{8})u, (0x[0-9a-f]{8}u), 1u\)\) return; "
-    r"f_([0-9a-f]{8})\(s\); SR_TAIL_DRAIN\(s\); "
+    rf"if \(sr_aot_return_boundary_begin\(s, ({_STATE_RESUME_ADDRESS}), ({_STATE_RESUME_ADDRESS}), 1u\)\) "
+    r"return; ((?:f|m[0-9]+|l[0-9a-f]{16})_([0-9a-f]{8}))\(s\); SR_TAIL_DRAIN\(s\); "
     r"if \(sr_aot_return_boundary_end\(s\)\) return;")
 #: What may follow a direct call in its line for the call to get a resume point: the close of
 #: the blocks it sits in. A point's label is jumped to from the body's resume switch, past
@@ -5829,14 +5830,15 @@ _STATE_RESUME_DECLARED = re.compile(r"[\s*]+([A-Za-z_]\w*)")
 #: The names a function-scope statement may start with and be followed by its parentheses.
 #: Text alone cannot tell a call from a macro that declares a local (`DECLARE(x);`), so a
 #: statement shaped like a call is read as one only when its first word is a callable body
-#: (``f_XXXXXXXX``, a prototype in the generated ``_funcs.h``) or one of these runtime names,
+#: (``f_XXXXXXXX`` or a runtime-placed module's ``<prefix>_XXXXXXXX``, each with a generated
+#: prototype) or one of these runtime names,
 #: none of which declares anything at the statement's own scope (each is a function, an
 #: expression, or a ``do { } while (0)`` block; src/rt/recomp.h). Any other name leaves the
 #: body without resume points.
 _STATE_RESUME_CALLS = frozenset(
     ("sr_begin", "sr_end", "sr_tail_record", "sr_swl_pc", "sr_swr_pc", "MEM_W8_PC", "MEM_W16_PC",
      "MEM_W32_PC", "SR_YIELD", "SR_TAIL_DRAIN", "SR_HOST_STACK_CHECK"))
-_STATE_RESUME_BODY_NAME = re.compile(r"f_[0-9a-f]{8}")
+_STATE_RESUME_BODY_NAME = re.compile(r"(?:f|m[0-9]+|l[0-9a-f]{16})_[0-9a-f]{8}")
 #: After a statement's first word: a label's colon, so a new statement starts.
 _STATE_RESUME_COLON = re.compile(r"\s*:(?!:)")
 #: After the parentheses that follow a statement's first word: a name or a bracket, so the
@@ -5958,6 +5960,10 @@ class _StateResumeScan:
         return bool(stack) and stack[-1]
 
 
+#: What only a body with resume points holds.
+STATE_RESUME_MARK = "\n  _nk_resume: {\n"
+
+
 def state_resume_pass(out, start):
     """Give the body in ``out`` (emit_function's lines) its resume points (--state-resume, #2172).
 
@@ -5985,8 +5991,12 @@ def state_resume_pass(out, start):
     The body's first statement becomes ``SR_STATE_RESUME_TEST``, ahead of the host-stack check
     of a body that makes direct calls: a resume makes that check in the switch, and
     sr_resume_validate's question never reaches it.
+
+    A runtime-placed module's points are named by link address: its addresses are not
+    constants, so its switch takes the module's base off the program counter first.
     """
-    body = f"0x{start:08x}u"
+    body = G(start)
+    at = "_nk_e.pc" if ADDRESS_SPACE.base_symbol is None else f"_nk_e.pc - {ADDRESS_SPACE.base_symbol}"
     entry_at = next((i for i, line in enumerate(out) if _STATE_RESUME_ENTRY.match(line)), None)
     if entry_at is None or _STATE_RESUME_ENTRY.match(out[entry_at]).group(1) != body:
         return out
@@ -6000,7 +6010,7 @@ def state_resume_pass(out, start):
         match.group(1) for index, line in enumerate(out)
         if (match := _STATE_RESUME_LABEL.match(line))
         and scan.depth[index] == 1 and scan.depth[index - 1] == 1}
-    cases = [f"      case SR_RESUME_KEY(SR_RESUME_POINT_ENTRY, {body}): "
+    cases = [f"      case SR_RESUME_KEY(SR_RESUME_POINT_ENTRY, 0x{start:08x}u): "
              f"SR_RESUME_AT(_nk_e, SR_RESUME_POINT_ENTRY, 0u); goto _nk_enter;"]
     yield_targets = set()
     call_points = set()
@@ -6013,7 +6023,7 @@ def state_resume_pass(out, start):
             yield_targets.add(target)
             cases.append(f"      case SR_RESUME_KEY(SR_RESUME_POINT_YIELD, 0x{target}u): "
                          f"SR_RESUME_AT(_nk_e, SR_RESUME_POINT_YIELD, 0u); goto L_{target};")
-        return (f"SR_YIELD_PARK(s, {site}, {body}, 0x{target}u, SR_RESUME_POINT_YIELD, _sp_entry); "
+        return (f"SR_YIELD_PARK(s, {site}, {body}, {G(int(target, 16))}, SR_RESUME_POINT_YIELD, _sp_entry); "
                 f"goto L_{target};")
 
     stack_check = emit_host_stack_check(body)
@@ -6033,15 +6043,16 @@ def state_resume_pass(out, start):
                 and scan.depth[index] == 1
                 and not scan.looped(index, call.start())
                 and _STATE_RESUME_CALL_TAIL.match(line[call.end():])):
-            resume, call_pc, callee = call.group(1), call.group(2), call.group(3)
-            call_points.add(resume)
+            resume_pc, call_pc, callee_name, callee = call.groups()
+            resume, callee = resume_pc.rstrip("u)")[-8:], G(int(callee, 16))
+            call_points.add(resume_pc)
             cases.append(f"      case SR_RESUME_KEY(SR_RESUME_POINT_CALL, 0x{resume}u): "
-                         f"SR_RESUME_AT(_nk_e, SR_RESUME_POINT_CALL, 0x{callee}u); sr_resume_inner(s); "
+                         f"SR_RESUME_AT(_nk_e, SR_RESUME_POINT_CALL, {callee}); sr_resume_inner(s); "
                          f"goto R_{resume};")
             line = (_STATE_RESUME_YIELD.sub(park, line[:call.start()])
-                    + f"if (sr_aot_return_boundary_begin_at(s, 0x{resume}u, {call_pc}, "
-                      f"0x{callee}u, {body}, _sp_entry)) return; "
-                      f"f_{callee}(s); R_{resume}: SR_TAIL_DRAIN(s); "
+                    + f"if (sr_aot_return_boundary_begin_at(s, {resume_pc}, {call_pc}, "
+                      f"{callee}, {body}, _sp_entry)) return; "
+                      f"{callee_name}(s); R_{resume}: SR_TAIL_DRAIN(s); "
                       f"if (sr_aot_return_boundary_end(s)) return;"
                     + line[call.end():])
         else:
@@ -6054,7 +6065,7 @@ def state_resume_pass(out, start):
         f"    const SrResumeEntry _nk_e = sr_resume_take(s, {body});",
         *([f"    if (!_nk_e.probe) {{ {stack_check.strip()} }}"] if checks_stack else []),
         "    _sp_entry = _nk_e.sp;",
-        "    switch (SR_RESUME_KEY(_nk_e.kind, _nk_e.pc)) {",
+        f"    switch (SR_RESUME_KEY(_nk_e.kind, {at})) {{",
         *cases,
         f"      default: sr_resume_no_point(s, {body}, &_nk_e); return;",
         "    }",
@@ -6092,6 +6103,8 @@ class RuntimeModuleTranslation:
     unsupported_reason: str | None = None
     texts: list[ModuleText] = dataclass_field(default_factory=list)
     functions: list[tuple[int, int]] = dataclass_field(default_factory=list)  # (link address, nwords)
+    # --state-resume: the link addresses of the functions with resume points, in order.
+    resumable: list[int] = dataclass_field(default_factory=list)
     spans: list[tuple[int, int]] = dataclass_field(default_factory=list)      # (start, end) link space
     stubbed: list[tuple[int, str]] = dataclass_field(default_factory=list)    # (link address, reason)
     # A code overlay (analyze.code_overlay_layout) is bound when guest memory holds these
@@ -6419,6 +6432,8 @@ def translate_runtime_module(index, module_path, profile=None, cfg_gate=False, s
                     sys.stderr.write(f"skip {name}@0x{a:08x}: {exc}\n")
             module.texts.append(ModuleText(text))
             module.functions.append((a, nwords))
+            if STATE_RESUME_MARK in text:
+                module.resumable.append(a)
     finally:
         ADDRESS_SPACE = previous_space
     if non_code_words and not _non_code_disjoint(name, walked_words | known, non_code_words):
@@ -6795,8 +6810,10 @@ def shared_library_units(module, options=None):
     options = _options_for_call(options)
     units = partition_units(module.texts, LIBRARY_UNIT_TARGET_BYTES, LIBRARY_UNIT_MAX_FUNCS)
     unit_hash = module.file_fnv1a64
-    if options.null_page_guard:
-        unit_hash = fnv1a64(module.file_sha256.encode("ascii") + b"\0SR_NULL_PAGE_GUARD=1")
+    variant = (b"\0SR_NULL_PAGE_GUARD=1" if options.null_page_guard else b"") + (
+        b"\0state-resume" if options.state_resume else b"")
+    if variant:
+        unit_hash = fnv1a64(module.file_sha256.encode("ascii") + variant)
     stem = f"nk_lib_{unit_hash:016x}"
     if len(units) == 1:
         return [(f"{stem}.c", units[0])]
@@ -6924,19 +6941,29 @@ def runtime_module_descriptor_lines(module):
                      for lo, hi in module.overlay_check_spans)
         lines.append("};")
     reason = c_string(module.unsupported_reason) if module.unsupported_reason else "NULL"
-    non_code = []
+    records = []
     if module.non_code:
         # Only a module with withdrawals carries the record (and sr_register_all registers it),
         # so every other descriptor is unchanged.
-        non_code.append(f"static const SrModuleSpan sr_m{k}_non_code_spans[] = {{")
-        non_code.extend(f"    {{ 0x{lo:08x}u, 0x{hi:08x}u }}," for lo, hi in module.non_code_spans)
-        non_code += [
+        records.append(f"static const SrModuleSpan sr_m{k}_non_code_spans[] = {{")
+        records.extend(f"    {{ 0x{lo:08x}u, 0x{hi:08x}u }}," for lo, hi in module.non_code_spans)
+        records += [
             "};",
             f"static const SrModuleNonCode sr_m{k}_non_code = {{",
             f"    &sr_m{k}_code, sr_m{k}_non_code_spans, {len(module.non_code_spans)}u, "
             f"{len(module.non_code)}u, "
             f"{sum(hi - lo for lo, hi in module.non_code_spans) // 4}u,",
             "};",
+            "",
+        ]
+    if module.resumable:
+        # Only a --state-resume build has any, so every other descriptor is unchanged.
+        records += [
+            f"static const uint32_t sr_m{k}_resumable[] = {{",
+            *(f"    0x{a:08x}u," for a in module.resumable),
+            "};",
+            f"static const SrModuleResume sr_m{k}_resume = {{ &sr_m{k}_code, sr_m{k}_resumable, "
+            f"{len(module.resumable)}u }};",
             "",
         ]
     lines += [
@@ -6951,7 +6978,7 @@ def runtime_module_descriptor_lines(module):
         f"{check_spans}, {len(module.overlay_check_spans)}u",
         "};",
         "",
-    ] + non_code
+    ] + records
     return lines
 
 
@@ -7892,6 +7919,8 @@ def _registration_lines(elf, ranges, known, base_name, num_files, emitted, resum
         main_out.append(f"    sr_module_code_register(&sr_m{module.index}_code);")
         if module.non_code:
             main_out.append(f"    sr_module_code_non_code_register(&sr_m{module.index}_non_code);")
+        if module.resumable:
+            main_out.append(f"    sr_module_code_resume_register(&sr_m{module.index}_resume);")
     for lo, hi in exec_spans:
         main_out.append(
             f"    if (!sr_exec_span_register(0x{lo:08x}u, 0x{hi:08x}u)) {{"
@@ -7974,7 +8003,7 @@ def _write_chunks(base_name, boundaries, renames, backend, llvm_lowered, llvm_fa
                 prefix = m.group(1)
                 a_val = int(m.group(2), 16)
                 parts.append(f"    sr_register(0x{a_val:08x}u, {prefix}_{a_val:08x});\n")
-                if "\n  _nk_resume: {\n" in ft:
+                if STATE_RESUME_MARK in ft:
                     parts.append(f"    sr_resume_register_body(0x{a_val:08x}u, "
                                  f"{prefix}_{a_val:08x});\n")
         parts.append("}\n")

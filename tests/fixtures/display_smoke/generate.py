@@ -487,14 +487,15 @@ class _PrxSection(NamedTuple):
 
 def _link_prx(text: bytes, code_size: int, stub_offset: int, stub_size: int, data: bytes, data_memory_size: int,
               data_sections: tuple[_PrxSection, ...], relocations: list[tuple[int, int]],
-              data_file_offset: int = DATA_FILE_OFFSET, data_vaddr: int = DATA_VADDR) -> bytes:
+              data_file_offset: int = DATA_FILE_OFFSET, data_vaddr: int = DATA_VADDR,
+              more_section_names: bytes = b"", module_info_offset: int = 0) -> bytes:
     """A two-segment ET_SCE_PRX: .text with the import stubs behind it, then the data segment."""
     relocation_bytes = b"".join(struct.pack("<II", *record) for record in relocations)
     relocation_file_offset = data_file_offset + len(data)
     section_names = (
         b"\0.text\0.sceStub.text\0.rodata.sceModuleInfo\0.rodata\0.lib.stub\0"
         b".rodata.sceNid\0.data\0.reloc.sceModuleInfo\0.bss\0.shstrtab\0"
-    )
+    ) + more_section_names
 
     shstr_offset = relocation_file_offset + len(relocation_bytes)
     section_table_offset = (shstr_offset + len(section_names) + 3) & ~3
@@ -518,7 +519,7 @@ def _link_prx(text: bytes, code_size: int, stub_offset: int, stub_size: int, dat
         section_count - 1,
     )
     program_headers = struct.pack(
-        "<8I", 1, TEXT_FILE_OFFSET, 0, 0, len(text), len(text), 5, 0x1000,
+        "<8I", 1, TEXT_FILE_OFFSET, 0, module_info_offset, len(text), len(text), 5, 0x1000,
     ) + struct.pack(
         "<8I", 1, data_file_offset, data_vaddr, data_vaddr, len(data), data_memory_size, 6, 0x1000,
     )
@@ -3144,6 +3145,7 @@ DIRECT_GRAIN_BUFFER = DIRECT_LISTS + 0x2000
 DIRECT_SAMPLE = DIRECT_LISTS + 0x3000
 DIRECT_VAG = DIRECT_LISTS + 0x3400
 DIRECT_GRAIN = 512
+DIRECT_MODULE_INFO = DIRECT_LISTS + 0x3C00   # what the module calls write
 DIRECT_INFO = DIRECT_LISTS + 0x3800    # what the caller's queries write
 DIRECT_CALLER_GRAIN = DIRECT_LISTS + 0x4000
 DIRECT_READ = DIRECT_LISTS + 0x5000    # what the reader reads, and behind it what the caller does
@@ -3364,6 +3366,11 @@ DIRECT_IMPORTS += (
         ("sceUtilityLoadNetModule", 0x1579A159), ("sceUtilityUnloadNetModule", 0x64D50C56),
         ("sceUtilityLoadUsbModule", 0x0D5BC6D2), ("sceUtilityUnloadUsbModule", 0xF64910F0),
         ("sceUtilityGetSystemParamInt", 0xA5DA2406), ("sceUtilityGetSystemParamString", 0x34B78343))),
+    ("ModuleMgrForUser", (("sceKernelLoadModule", 0x977DE386), ("sceKernelLoadModuleByID", 0xB7F46618),
+        ("sceKernelStartModule", 0x50F0C1EC), ("sceKernelGetModuleId", 0xF0A26395),
+        ("sceKernelGetModuleIdList", 0x644395E2), ("sceKernelGetModuleIdByAddress", 0xD8B73127),
+        ("sceKernelQueryModuleInfo", 0x748CBED9), ("sceKernelStopModule", 0xD1FF982A),
+        ("sceKernelUnloadModule", 0x2E0911AA))),
 )
 V0, S2 = 2, 18
 
@@ -3375,6 +3382,7 @@ class _Assembler:
         self.words: list[int] = []
         self.labels: dict[str, int] = {}
         self.fixups: list[tuple[int, str, str]] = []
+        self.data_fixups: list[tuple[int, int]] = []
 
     def label(self, name: str) -> None:
         self.labels[name] = len(self.words) * 4
@@ -3391,6 +3399,11 @@ class _Assembler:
     def la(self, register: int, label: str) -> None:
         self.fixups.append((len(self.words) * 4, "address", label))
         self.emit(_i(0x0F, ZERO, register, 0), _i(0x09, register, register, 0))
+
+    def la_data(self, register: int, offset: int) -> None:
+        """An address in the data segment, which a module has to have relocated."""
+        self.data_fixups.append((len(self.words) * 4, offset))
+        self.emit(_i(0x0F, ZERO, register, (offset + 0x8000) >> 16), _i(0x09, register, register, offset))
 
     def call(self, label: str, delay: int = 0) -> None:
         self.fixups.append((len(self.words) * 4, "call", label))
@@ -3425,7 +3438,160 @@ class _Assembler:
                 self.words[index + 1] |= target & 0xFFFF
                 relocations += [(offset, relocation_info(R_MIPS_HI16, 0, 0)),
                                 (offset + 4, relocation_info(R_MIPS_LO16, 0, 0))]
+        for offset, _ in self.data_fixups:
+            relocations += [(offset, relocation_info(R_MIPS_HI16, 0, 1)),
+                            (offset + 4, relocation_info(R_MIPS_LO16, 0, 1))]
         return _words(self.words), relocations
+
+
+#: The modules the guest loads while it runs: file, the function it calls there.
+DIRECT_MODULES = (("one.prx", 0x0E4E0D01), ("two.prx", 0x0E4E0D02))
+DIRECT_MODULE_LIBRARY = "DirectPlugin"
+#: The guest's imports from them: a started module serves these, not the runtime.
+DIRECT_MODULE_IMPORTS = ((DIRECT_MODULE_LIBRARY, tuple((f"ask_{name[:3]}", nid) for name, nid in DIRECT_MODULES)),)
+DIRECT_MODULE_THREADS = (("sceKernelCreateThread", 0x446D8DE6), ("sceKernelStartThread", 0xF475845D),
+                         ("sceKernelDelayThread", 0xCEADEB47), ("sceKernelWaitThreadEnd", 0x278C0DF5),
+                         ("sceKernelDeleteThread", 0x9FA03CD3))
+
+
+DIRECT_MODULE_VARIABLE = 0x0E4E0E01
+
+
+def _direct_module(number: int) -> bytes:
+    """A module of the guest's, placed by the runtime wherever it finds room. Its start makes a thread of
+    its own, which counts, two calls deep, until its stop asks it to end and waits for that. Its one function
+    answers with the count. The first module exports its count as a variable too, and the second one's answer
+    adds it: the loader writes its address into the word ``other``."""
+    name, nid = DIRECT_MODULES[number]
+    at = {word: 4 * index for index, word in enumerate(("seed", "count", "stop", "thread", "other"))}   # the data
+
+    asm = _Assembler()
+    asm.label("module_start")
+    asm.prologue(S1)
+    asm.la_data(S1, 0)
+    asm.la(A0, "plugin")
+    asm.la(A1, "count_up")
+    asm.emit(_i(0x2B, S1, ZERO, at["stop"]), _i(0x09, ZERO, A2, 0x1B - number), _i(0x09, ZERO, A3, 0x1000))
+    asm.call("sceKernelCreateThread", _r(ZERO, ZERO, T0, 0, 0x21))
+    asm.emit(_i(0x2B, S1, V0, at["thread"]), _r(V0, ZERO, A0, 0, 0x21), _r(ZERO, ZERO, A1, 0, 0x21))
+    asm.call("sceKernelStartThread", _r(ZERO, ZERO, A2, 0, 0x21))
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+    asm.label("module_stop")
+    asm.prologue(S1)
+    asm.la_data(S1, 0)
+    asm.emit(_i(0x09, ZERO, T0, 1), _i(0x2B, S1, T0, at["stop"]), _i(0x23, S1, A0, at["thread"]))
+    asm.call("sceKernelWaitThreadEnd", _r(ZERO, ZERO, A1, 0, 0x21))
+    asm.call("sceKernelDeleteThread", _i(0x23, S1, A0, at["thread"]))
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+    # ask(value): the value plus the count, and the other module's
+    asm.label("ask")
+    asm.la_data(T0, 0)
+    asm.emit(_i(0x23, T0, T1, at["other"]), _i(0x23, T0, T0, at["count"]))
+    asm.branch(0x04, T1, ZERO, "asked", _r(A0, T0, V0, 0, 0x21))
+    asm.emit(_i(0x23, T1, T1, 0), _r(V0, T1, V0, 0, 0x21))
+    asm.label("asked")
+    asm.emit(_r(RA, 0, 0, 0, 0x08), 0)
+    asm.label("count_up")
+    asm.prologue(S0, S1)
+    asm.la_data(S1, 0)
+    asm.emit(_i(0x23, S1, S0, at["seed"]))
+    asm.label("counting")
+    asm.call("rest", _r(S0, ZERO, A0, 0, 0x21))
+    asm.move(S0, V0)
+    asm.emit(_i(0x2B, S1, S0, at["count"]), _i(0x23, S1, T0, at["stop"]))
+    asm.branch(0x04, T0, ZERO, "counting")
+    asm.move(V0, ZERO)
+    asm.epilogue(S0, S1)
+    # rest(count): 31 * count + 1, after a while
+    asm.label("rest")
+    asm.prologue(S0)
+    asm.move(S0, A0)
+    asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 1900 + 700 * number))
+    asm.emit(_r(ZERO, S0, V0, 5, 0x00), _r(V0, S0, V0, 0, 0x23), _i(0x09, V0, V0, 1))
+    asm.epilogue(S0)
+    code_size = len(asm.words) * 4
+    stubs = (code_size + 15) & ~15
+    for index, (function, _) in enumerate(DIRECT_MODULE_THREADS):
+        asm.labels[function] = stubs + 8 * index
+    # Behind the stubs: the module's record, its names and its tables of exports and imports.
+    tables = stubs + 8 * len(DIRECT_MODULE_THREADS)
+    names = bytearray()
+    for string in ("plugin", DIRECT_MODULE_LIBRARY, "ThreadManForUser"):
+        asm.labels[string] = tables + MODULE_INFO_SIZE + len(names)
+        names += string.encode("ascii") + b"\0"
+    entries = (tables + MODULE_INFO_SIZE + len(names) + 3) & ~3    # the system's exports, then the library's
+    system_table, library_table = entries + 32, entries + 32 + 16
+    stub_table = library_table + 16
+    nids = stub_table + 20 + 24    # the threads' functions, then the variable
+    variable = nids + 4 * len(DIRECT_MODULE_THREADS)
+    end = variable + 16
+    code, relocations = asm.link()
+    text = bytearray(code.ljust(stubs, b"\0") + _words([0x03E00008, 0x0000000C] * len(DIRECT_MODULE_THREADS)))
+    text += bytes(end - len(text))
+    text[tables:tables + MODULE_INFO_SIZE] = struct.pack(
+        "<HH28s5I", 0, 0x0101, f"direct_{name[:3]}".encode("ascii"), 0, entries, entries + 32, stub_table,
+        stub_table + 20 + 24 * number)
+    text[tables + MODULE_INFO_SIZE:tables + MODULE_INFO_SIZE + len(names)] = names
+    struct.pack_into("<IHHBBHI", text, entries, 0, 0, 0x8000, 4, 0, 2, system_table)
+    struct.pack_into("<IHHBBHI", text, entries + 16, asm.labels[DIRECT_MODULE_LIBRARY], 0x0011, 0x0001, 4,
+                     1 - number, 1, library_table)
+    struct.pack_into("<4I", text, system_table, 0xD632ACDB, 0xCEE8593C, asm.labels["module_start"],
+                     asm.labels["module_stop"])
+    # Where the data segment goes: as far behind the text in memory as in the file, so that a section of the
+    # text can be named by a distance from the data.
+    data_file_offset = (TEXT_FILE_OFFSET + len(text) + 0xFF) & ~0xFF
+    data_vaddr = data_file_offset - TEXT_FILE_OFFSET
+    if number == 0:
+        struct.pack_into("<4I", text, library_table, nid, DIRECT_MODULE_VARIABLE, asm.labels["ask"],
+                         data_vaddr + at["count"])
+        relocations.append((library_table + 8, relocation_info(R_MIPS_32, 0, 0)))
+        relocations.append((library_table + 12, relocation_info(R_MIPS_32, 0, 0)))
+    else:
+        struct.pack_into("<2I", text, library_table, nid, asm.labels["ask"])
+        relocations.append((library_table + 4, relocation_info(R_MIPS_32, 0, 0)))
+        # The variable's record: where its reference list is, and its NID. The list: one whole word, then the end.
+        struct.pack_into("<IHHBBHIII", text, stub_table + 20, asm.labels[DIRECT_MODULE_LIBRARY], 0x0011, 0x0009, 6, 1,
+                         0, 0, 0, variable)
+        struct.pack_into("<4I", text, variable, variable + 8, DIRECT_MODULE_VARIABLE,
+                         2 << 26 | (data_vaddr + at["other"]) >> 2, 0)
+        relocations += [(offset, relocation_info(R_MIPS_32, 0, 0)) for offset in (
+            stub_table + 20, stub_table + 20 + 20, variable)]
+    struct.pack_into("<IHHBBHII", text, stub_table, asm.labels["ThreadManForUser"], 0x4001, 0x0009, 5, 0,
+                     len(DIRECT_MODULE_THREADS), nids, stubs)
+    for index, (_, function) in enumerate(DIRECT_MODULE_THREADS):
+        struct.pack_into("<I", text, nids + 4 * index, function)
+    relocations.append((tables + 0x20, relocation_info(R_MIPS_32, 0, 1)))    # $gp
+    relocations += [(offset, relocation_info(R_MIPS_32, 0, 0)) for offset in (
+        *range(tables + 0x24, tables + 0x34, 4), entries + 12, entries + 16, entries + 28, system_table + 8,
+        system_table + 12, stub_table, stub_table + 12, stub_table + 16)]
+    data = struct.pack("<5I", 0x1234 * (number + 1), 0, 0, 0, 0)
+    return _link_prx(
+        bytes(text), code_size, stubs, 8 * len(DIRECT_MODULE_THREADS), data, len(data) + 64,
+        (_PrxSection(".rodata.sceModuleInfo", 1, 2, tables - data_vaddr, MODULE_INFO_SIZE, 4),
+         _PrxSection(".rodata.names", 1, 2, tables + MODULE_INFO_SIZE - data_vaddr, len(names), 1),
+         _PrxSection(".lib.ent", 1, 2, entries - data_vaddr, 32, 4),
+         _PrxSection(".lib.stub", 1, 2, stub_table - data_vaddr, 20 + 24 * number, 4),
+         _PrxSection(".rodata.sceNid", 1, 2, nids - data_vaddr, end - nids, 4),
+         _PrxSection(".data", 1, 3, 0, len(data), 4)),
+        relocations, data_file_offset, data_vaddr, b".lib.ent\0.rodata.names\0", TEXT_FILE_OFFSET + tables)
+
+
+def _direct_title() -> bytes:
+    """The title manifest: which file each module path names, and that the runtime places it."""
+    manifest = {
+        "schema_version": 1, "id": DIRECT_BUILD_STEM, "display_name": "Direct save state guest", "kind": "synthetic",
+        "game_name": DIRECT_BUILD_STEM,
+        "executable": {"base": BASE, "entry": ENTRY, "bss_metadata_source": "elf", "extra_executable_spans": []},
+        "modules": [{"name": name, "required": True, "role": "guest-prx", "placement": "runtime",
+                     "guest_path": f"disc0:/PSP_GAME/{name.upper()}"} for name, _ in DIRECT_MODULES],
+        "filesystem": {"data_root": "", "memory_stick_root": f"build/{DIRECT_BUILD_STEM}/memstick",
+                       "device_prefixes": ["disc0:", "ms0:"]},
+        "hle_profile": "generic", "feature_requirements": ["allegrex-core"], "verification_profile": "display-smoke",
+        "notes": "Source-owned guest of the direct save state gate; no retail bytes.",
+    }
+    return (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("ascii")
 
 
 DIRECT_CALLBACK_OWNERS = ("ticker", "waiter", "sleeper", "joiner", "receiver")
@@ -3434,7 +3600,8 @@ DIRECT_CALLBACK_OWNERS = ("ticker", "waiter", "sleeper", "joiner", "receiver")
 #: The guest's disc and Memory Stick names, which its data segment holds as strings.
 DIRECT_NAMES = ("disc0:/PSP_GAME/DATA.BIN", "disc0:/PSP_GAME/SMALL.BIN", "SMALL.BIN", "disc0:/PSP_GAME", "disc0:",
                 "umd0:", "ms0:", "ms0:/DIR", "ms0:/DIR/A.BIN", "ms0:/DIR/B.BIN", "ms0:/OPEN.BIN", "fatms0:", "msstor0p1:",
-                "disc0:/PSP_GAME/SONG.AT3", "disc0:/PSP_GAME/CHORUS.AT3")
+                "disc0:/PSP_GAME/SONG.AT3", "disc0:/PSP_GAME/CHORUS.AT3",
+                "disc0:/PSP_GAME/ONE.PRX", "disc0:/PSP_GAME/TWO.PRX")
 
 
 #: Four stereo ATRAC3+ units: random bytes made for the tests (tests/native/atrac3p_bridge_selftest.c) that happen
@@ -3480,10 +3647,11 @@ def _riff(*chunks: bytes) -> bytes:
 def _direct_disc(change: int | None = None) -> bytes:
     """The guest's disc image: a file it reads in long pieces and a small one, of bytes made here. ``change``:
     a sector to alter, which gives another disc."""
-    root_lba, game_lba, small_lba, data_lba, song_lba, chorus_lba, sectors = 17, 18, 19, 21, 80, 92, 112
+    root_lba, game_lba, small_lba, data_lba, song_lba, chorus_lba, two_lba, sectors = 17, 18, 19, 21, 80, 92, 112, 116
     contents = {small_lba: bytes(index * 7 & 0xFF for index in range(3000)),
                 data_lba: b"".join(struct.pack("<I", index * 0x9E3779B1 & 0xFFFFFFFF) for index in range(28741)),
-                song_lba: _direct_song(40), chorus_lba: _direct_chorus(40)}
+                song_lba: _direct_song(40), chorus_lba: _direct_chorus(40),
+                two_lba: _direct_module(1)}
     image = bytearray(sectors * 2048)
     root, up = (_iso_dir_record(name, root_lba, 2048, True) for name in (b"\0", b"\1"))
     image[16 * 2048:16 * 2048 + 7] = b"\1CD001\1"
@@ -3492,7 +3660,8 @@ def _direct_disc(change: int | None = None) -> bytes:
                          (game_lba, (_iso_dir_record(b"\0", game_lba, 2048, True), up,
                                      *(_iso_dir_record(name, start, len(contents[start]), False) for name, start in (
                                          (b"DATA.BIN;1", data_lba), (b"SMALL.BIN;1", small_lba),
-                                         (b"SONG.AT3;1", song_lba), (b"CHORUS.AT3;1", chorus_lba)))))):
+                                         (b"SONG.AT3;1", song_lba), (b"CHORUS.AT3;1", chorus_lba),
+                                         (b"TWO.PRX;1", two_lba)))))):
         data = b"".join(records)
         image[lba * 2048:lba * 2048 + len(data)] = data
     for lba, data in contents.items():
@@ -3505,15 +3674,16 @@ def _direct_disc(change: int | None = None) -> bytes:
 def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list[tuple[int, int]], int]:
     """The data segment, the offsets of its named words, its sections, its relocations (the stub
     table's text words are relocated by the caller's stub offset) and its size in memory."""
+    imports = DIRECT_IMPORTS + DIRECT_MODULE_IMPORTS
     names = bytearray()
     offsets: dict[str, int] = {}
     for text in ("worker", "ticker", "waiter", "sleeper", "joiner", "child", "sender", "receiver", "player", "speaker", "caller",
-                 "reader", "singer", "chorus", *DIRECT_NAMES, *(library for library, _ in DIRECT_IMPORTS)):
+                 "reader", "singer", "chorus", "plugins", *DIRECT_NAMES, *(library for library, _ in imports)):
         offsets[text] = MODULE_INFO_SIZE + len(names)
         names += text.encode("ascii") + b"\0"
     libstub = (MODULE_INFO_SIZE + len(names) + 3) & ~3
-    nids = libstub + 20 * len(DIRECT_IMPORTS)
-    config = nids + 4 * sum(len(functions) for _, functions in DIRECT_IMPORTS)
+    nids = libstub + 20 * len(imports)
+    config = nids + 4 * sum(len(functions) for _, functions in imports)
     end = config + 8
     offsets.update(libstub=libstub, nids=nids, frames=config, mode=config + 4)
     for index, name in enumerate(("stop", "count", "value", "ticks", "tick_sum", "sema", "timeout", "wait_sum",
@@ -3528,7 +3698,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
                                   "drive_callback", "timer", "interrupt_sum", "box", "letter", "letter_kind", *(f"lock_{word}" for word in range(8)),
                                   *(f"packet_{word}" for word in range(8)), *(f"feed_{word}" for word in range(11)),
                                   "reader_id", "file", "file_sum",
-                                  "singer_id", "chorus_id", "song_file", "song", "song_samples", "song_end",
+                                  "singer_id", "chorus_id", "plugins_id", "plug_one", "plug_two", "plug_sum", "plug_status", "plug_count", "song_file", "song", "song_samples", "song_end",
                                   "song_left", "song_at", "song_room", "song_offset", "song_sum", "chorus_track",
                                   "chorus_samples", "chorus_end", "chorus_left", "chorus_sum",
                                   "clock", "clock_high", "channel", "turn", "player_sum", "speaker_sum",
@@ -3542,7 +3712,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
     data[MODULE_INFO_SIZE : MODULE_INFO_SIZE + len(names)] = names
     relocations = [(0x2C, relocation_info(R_MIPS_32, 1, 1)), (0x30, relocation_info(R_MIPS_32, 1, 1))]
     nid_at, stub = nids, 0
-    for index, (library, functions) in enumerate(DIRECT_IMPORTS):
+    for index, (library, functions) in enumerate(imports):
         at = libstub + 20 * index
         struct.pack_into("<IHHBBHII", data, at, offsets[library], 0x0101, 0x0009, 5, 0, len(functions), nid_at, stub)
         relocations += [(at, relocation_info(R_MIPS_32, 1, 1)), (at + 12, relocation_info(R_MIPS_32, 1, 1)),
@@ -3559,7 +3729,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
         _PrxSection(".rodata.sceNid", 1, 2, nids, config - nids, 4),
         _PrxSection(".data", 1, 3, config, end - config, 4),
     )
-    return bytes(data), offsets, sections, relocations, end + 960
+    return bytes(data), offsets, sections, relocations, end + 1024
 
 
 def _direct_code(at: dict[str, int]) -> _Assembler:
@@ -3683,7 +3853,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     for name, priority in (("worker", 0x30), ("ticker", 0x18), ("waiter", 0x14), ("sleeper", 0x16),
                            ("joiner", 0x17), ("sender", 0x19), ("receiver", 0x15),
                            ("player", 0x11), ("speaker", 0x12), ("caller", 0x1C), ("reader", 0x1A),
-                           ("singer", 0x13), ("chorus", 0x1D)):
+                           ("singer", 0x13), ("chorus", 0x1D), ("plugins", 0x1C)):
         asm.li(A0, BASE + DIRECT_DATA_VADDR + at[name])
         asm.la(A1, name)
         asm.emit(_i(0x09, ZERO, A2, priority), _i(0x09, ZERO, A3, 0x1000))
@@ -3787,7 +3957,8 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
              _i(0x2B, S2, T0, 104), _i(0x2B, S2, T1, 108))   # the pools' waiters' and the reader's
     asm.emit(_i(0x23, S1, T0, shared("song_sum")), _i(0x23, S1, T1, shared("chorus_sum")),
              _i(0x2B, S2, T0, 112), _i(0x2B, S2, T1, 116))   # the two music threads'
-    asm.emit(_i(0x23, S1, T0, shared("interrupt_sum")), _i(0x2B, S2, T0, 120))   # the interrupt handlers'
+    asm.emit(_i(0x23, S1, T0, shared("interrupt_sum")), _i(0x23, S1, T1, shared("plug_sum")),
+             _i(0x2B, S2, T0, 120), _i(0x2B, S2, T1, 124))   # the interrupt handlers' and the modules'
     asm.li(A0, FRAMEBUFFER)
     asm.emit(_i(0x0C, S0, T0, 1), _r(ZERO, T0, T0, DIRECT_SHOWN_STEP.bit_length() - 1, 0x00), _r(A0, T0, A0, 0, 0x21))
     asm.emit(_i(0x09, ZERO, A1, STRIDE), _i(0x09, ZERO, A2, PIXEL_FORMAT))
@@ -4249,7 +4420,10 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     decode_frame("song", "song", DIRECT_SONG_PCM)
     asm.emit(_i(0x23, S1, A0, shared("song")), _i(0x09, S1, A1, shared("song_at")), _i(0x09, S1, A2, shared("song_room")))
     asm.call("sceAtracGetStreamDataInfo", _i(0x09, S1, A3, shared("song_offset")))
-    asm.emit(_i(0x23, S1, T0, shared("song_room")), _i(0x0B, T0, T0, 0x400))
+    # A piece of 0x400 bytes at a time, but whatever there is when under three frames are left: the last
+    # piece of the file is smaller.
+    asm.emit(_i(0x23, S1, T0, shared("song_room")), _i(0x23, S1, T1, shared("song_left")), _i(0x0B, T0, T0, 0x400),
+             _i(0x0B, T1, T1, 3), _i(0x0E, T1, T1, 1), _r(T0, T1, T0, 0, 0x24))
     asm.branch(0x05, T0, ZERO, "song_is_fed")
     asm.emit(_i(0x23, S1, A0, shared("song_file")), _i(0x23, S1, A1, shared("song_offset")))
     asm.call("sceIoLseek32", _r(ZERO, ZERO, A2, 0, 0x21))
@@ -4297,6 +4471,59 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.emit(_i(0x23, S1, T2, shared("stop")))
     asm.branch(0x04, T2, ZERO, "chorus_goes_on")
     asm.call("sceAtracReleaseAtracID", _i(0x23, S1, A0, shared("chorus_track")))
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
+    # plugins: a module that stays, and another that comes and goes.
+    def module_call(call: str, module: str, *arguments: int) -> None:
+        asm.emit(_i(0x23, S1, A0, shared(module)))
+        for register, value in zip((A1, A2, A3), arguments, strict=False):
+            asm.li(register, value)
+        asm.call(call, _r(ZERO, ZERO, T0, 0, 0x21))   # no option of a start or a stop
+        add_answer("plug_sum", "plug_status")
+
+    asm.label("plugins")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.li(A0, BASE + DIRECT_DATA_VADDR + at["disc0:/PSP_GAME/ONE.PRX"])
+    asm.move(A1, ZERO)
+    asm.call("sceKernelLoadModule", _r(ZERO, ZERO, A2, 0, 0x21))
+    asm.emit(_i(0x2B, S1, V0, shared("plug_one")))
+    status = BASE + DIRECT_DATA_VADDR + at["plug_status"]
+    module_call("sceKernelStartModule", "plug_one", 0, 0, status)
+    asm.label("plugging")
+    asm.call("ask_one", _i(0x09, ZERO, A0, 5))
+    add_answer("plug_sum")
+    asm.li(A0, BASE + DIRECT_DATA_VADDR + at["disc0:/PSP_GAME/TWO.PRX"])
+    asm.emit(_i(0x09, ZERO, A1, 1))
+    asm.call("sceIoOpen", _r(ZERO, ZERO, A2, 0, 0x21))
+    asm.emit(_i(0x2B, S1, V0, shared("plug_count")), _r(V0, ZERO, A0, 0, 0x21), _r(ZERO, ZERO, A1, 0, 0x21))
+    asm.call("sceKernelLoadModuleByID", _r(ZERO, ZERO, A2, 0, 0x21))
+    asm.emit(_i(0x2B, S1, V0, shared("plug_two")))
+    asm.call("sceIoClose", _i(0x23, S1, A0, shared("plug_count")))
+    module_call("sceKernelStartModule", "plug_two", 0, 0, status)
+    asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 6500))
+    asm.call("ask_two", _i(0x09, ZERO, A0, 7))
+    add_answer("plug_sum")
+    asm.li(T0, DIRECT_MODULE_INFO)
+    asm.emit(_i(0x09, ZERO, T1, 96), _i(0x2B, T0, T1, 0))
+    module_call("sceKernelQueryModuleInfo", "plug_two", DIRECT_MODULE_INFO)
+    asm.li(A0, DIRECT_MODULE_INFO + 0x80)
+    asm.emit(_i(0x09, ZERO, A1, 32))
+    asm.call("sceKernelGetModuleIdList", _i(0x09, S1, A2, shared("plug_count")))
+    add_answer("plug_sum", "plug_count")
+    asm.li(T0, DIRECT_MODULE_INFO)
+    asm.call("sceKernelGetModuleIdByAddress", _i(0x23, T0, A0, 0x30))
+    add_answer("plug_sum")
+    asm.call("sceKernelGetModuleId")
+    add_answer("plug_sum")
+    module_call("sceKernelStopModule", "plug_two", 0, 0, status)
+    module_call("sceKernelUnloadModule", "plug_two")
+    asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 3700))
+    asm.emit(_i(0x23, S1, T2, shared("stop")))
+    asm.branch(0x04, T2, ZERO, "plugging")
+    module_call("sceKernelStopModule", "plug_one", 0, 0, status)
+    module_call("sceKernelUnloadModule", "plug_one")
     asm.move(V0, ZERO)
     asm.epilogue(S1)
 
@@ -4694,11 +4921,12 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
 
 def build_direct_prx() -> tuple[bytes, bytes, dict[str, int]]:
     """The direct-state guest, its ~PSP header and the image offsets of its two settings."""
+    imports = DIRECT_IMPORTS + DIRECT_MODULE_IMPORTS
     data, at, sections, data_relocations, memory_size = _direct_data()
     asm = _direct_code(at)
     code_size = len(asm.words) * 4
     stub_offset = (code_size + 15) & ~15
-    stubs = [name for _, functions in DIRECT_IMPORTS for name, _ in functions]
+    stubs = [name for _, functions in imports for name, _ in functions]
     for index, name in enumerate(stubs):
         asm.labels[name] = stub_offset + 8 * index
     code, relocations = asm.link()
@@ -4706,7 +4934,7 @@ def build_direct_prx() -> tuple[bytes, bytes, dict[str, int]]:
     if len(text) > DIRECT_DATA_VADDR:
         raise AssertionError("the direct-state guest's text reaches its data segment")
     table = bytearray(data)
-    for index in range(len(DIRECT_IMPORTS)):
+    for index in range(len(imports)):
         struct.pack_into("<I", table, at["libstub"] + 20 * index + 16,
                          stub_offset + struct.unpack_from("<I", data, at["libstub"] + 20 * index + 16)[0])
     prx = _link_prx(text, code_size, stub_offset, 8 * len(stubs), bytes(table), memory_size, sections,
@@ -4722,7 +4950,8 @@ def generate_direct(out_dir: Path) -> int:
     manifest = {"schema": 1, "kind": "source-owned-psp-direct-state", "base": f"0x{BASE:08x}", "settings": settings,
                 "prx_sha256": sha256(prx)}
     outputs = {out_dir / "guest.prx": prx, out_dir / "guest.psp": psp_header,
-               out_dir / "disc.iso": _direct_disc(),
+               out_dir / "disc.iso": _direct_disc(), out_dir / "title.json": _direct_title(),
+               **{out_dir / name: _direct_module(number) for number, (name, _) in enumerate(DIRECT_MODULES)},
                out_dir / "manifest.json": (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("ascii")}
     changed = [path for path, contents in outputs.items() if write_if_changed(path, contents)]
     print(f"DISPLAY_SMOKE_DIRECT_FIXTURE state={'updated' if changed else 'unchanged'} prx_sha256={sha256(prx)}")
@@ -4757,6 +4986,7 @@ def _direct_run(build_dir: Path, *, frames: int = DIRECT_FRAMES, mode: int = DIR
                               # Presses all through the run, so the pad's history differs from the boot's.
                               "SR_PADPERIOD": "9", "SR_PADWIDTH": "4",
                               "PSP_ISO": str(build_dir / "fixture" / "disc.iso"), "SR_MEMSTICK": str(memory_stick),
+                              "SR_MODULE_DIR": str(build_dir / "fixture"),
                               **values}))
 
 
@@ -4810,6 +5040,10 @@ def _direct_waits(payload: bytes) -> set[str]:
 # one of these, each the host's: it decides nothing the guest can observe. A static variable is named with
 # its file. A new name here needs its reason.
 DIRECT_HOST_ONLY = {
+    "the buffer a module's file is laid out in before it goes to guest memory, which each load begins anew": (
+        "hle_kernel_module.c:s_prx_stage s_prx_stage_base s_prx_stage_len s_prx_stage_cap"),
+    "how often code was bound, which only makes the lookup cache forget what it holds": "sr_code_generation",
+    "which calls from one module into another the log has named": "hle.c:s_linked_n hle.c:s_linked_seen",
     "the host's sound device and its queue, which starts empty (the whole file)": (
         "audio_sdl3.c"),
     "what the save, the load and the checkpoints keep of themselves (two whole files, and their hooks)": (
@@ -4995,28 +5229,40 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
         # And a decoder that starts anew: the history of each plain ATRAC3 track cleared, which is what a
         # reset leaves. The segment is a track's size, 40 bytes, then per track its record, two words, the
         # stream window (its size is the record's word 6), and the history's size and bytes, where the
-        # first two words are the errors.
-        def with_reset_decoders(segment: nkstate.Segment) -> nkstate.Segment:
-            if segment.tag != "ATRC":
-                return segment
+        # first two words are the errors. None without a track in the middle of its sound.
+        def with_reset_decoders(segment: nkstate.Segment) -> nkstate.Segment | None:
             payload = bytearray(segment.payload)
-            size, at, reset = struct.unpack_from("<I", payload)[0], 44, 0
+            size, at, playing = struct.unpack_from("<I", payload)[0], 44, 0
             for _ in range(8):
-                window_size = struct.unpack_from("<I", payload, at + 24)[0]
+                window_size, end_sample, position = (
+                    struct.unpack_from("<I", payload, at + offset)[0] for offset in (24, 1104, 1108))
                 window, decoder = struct.unpack_from("<2I", payload, at + size)
                 at += size + 8 + (window_size if window else 0)
                 if decoder:
                     length = struct.unpack_from("<I", payload, at)[0]
                     if decoder == 0x1001:
+                        playing += any(payload[at + 12:at + 4 + length]) and 4096 < position < end_sample - 8192
                         payload[at + 12:at + 4 + length] = bytes(length - 8)
-                        reset += 1
                     at += 4 + length
-            assert at == len(payload) and reset
-            return nkstate.Segment(segment.tag, segment.version, bytes(payload))
+            assert at == len(payload)
+            return nkstate.Segment(segment.tag, segment.version, bytes(payload)) if playing else None
+
+        # The first of these frames at which the song is in its middle: that depends on everything the guest does.
+        for frame in (13, 16, 19, 22, 25, 28, 31):
+            song = parsed
+            if frame != 13:
+                folder = temp / f"song{frame}"
+                folder.mkdir()
+                _direct_run(build_dir, SR_SAVESTATE_DIR=str(folder), SR_SAVESTATE_AT=str(frame), **on)
+                song = nkstate.parse((folder / DIRECT_FILE).read_bytes())
+            reset = [with_reset_decoders(entry) for entry in song.segments if entry.tag == "ATRC"]
+            if reset[0] is not None:
+                break
+        need(reset[0] is not None, "no state was taken in the middle of the song", out)
 
         control, no_history = temp / "control.nkstate", temp / "reset.nkstate"
         control.write_bytes(rebuilt([with_changed_word(segment) for segment in parsed.segments]))
-        no_history.write_bytes(rebuilt([with_reset_decoders(segment) for segment in parsed.segments]))
+        no_history.write_bytes(rebuilt([reset[0] if segment.tag == "ATRC" else segment for segment in song.segments]))
 
         loading = pool.submit(_direct_run, build_dir, SR_REPLAY_CHECKPOINTS=str(temp / "loaded.ckpt"),
                               SR_LOADSTATE=str(state), SR_SAVESTATE_DIR=str(folders["second"]),
@@ -5032,10 +5278,11 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
              f"the run loaded at frame {first} differs from the uninterrupted run", out)
         second = saved_frame(out)
         code, out = control_run.result()
-        need(code == 0 and "DIRECTSTATE_LOADED " in out and not same_after(first, temp / "control.ckpt", plain),
-             "a state with a changed register went unnoticed", out)
+        need(code == 0 and "DIRECTSTATE_LOADED " in out, f"the run with a changed register exited {code}", out)
+        need(not same_after(first, temp / "control.ckpt", plain), "a state with a changed register went unnoticed", out)
         code, out = reset_run.result()
-        need(code == 0 and "DIRECTSTATE_LOADED " in out and not same_after(first, temp / "reset.ckpt", plain),
+        need(code == 0 and "DIRECTSTATE_LOADED " in out, f"the run with decoders that begin anew exited {code}", out)
+        need(not same_after(frame, temp / "reset.ckpt", plain),
              "a state whose decoders begin anew went unnoticed", out)
 
         code, out = _direct_run(build_dir, SR_REPLAY_CHECKPOINTS=str(temp / "again.ckpt"),

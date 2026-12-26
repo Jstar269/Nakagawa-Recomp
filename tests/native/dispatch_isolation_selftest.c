@@ -656,6 +656,40 @@ static void test_runtime_module_spans_are_searched(void) {
     sr_module_code_reset();
 }
 
+/* A --state-resume build says which functions of a module can be entered in their middle, by link
+ * address: they answer at the base the module is bound at, and at no other time. */
+static const uint32_t k_module_c_resumable[] = { 0x08u, 0x40u, 0x80u };
+static const SrModuleResume k_module_c_resume = { &k_module_c, k_module_c_resumable, 3u };
+
+static void test_runtime_module_resumable_functions(void) {
+    static const uint32_t bases[] = { MODULE_BASE_LOW, MODULE_BASE_LOW + 0x100u };
+    SrModuleBindDetail detail;
+    sr_module_code_reset();
+    sr_exec_span_reset();
+    sr_module_code_register(&k_module_c);
+    sr_module_code_resume_register(&k_module_c_resume);
+    sr_module_code_resume_register(&k_module_c_resume);   /* registers once */
+    CHECK(!sr_module_code_resumable(MODULE_BASE_LOW + 0x08u), "an unbound module has no resumable function");
+    for (size_t b = 0; b < sizeof bases / sizeof bases[0]; b++) {
+        CHECK(sr_module_code_bind(&k_module_c, bases[b], &detail) == SR_MODULE_BIND_OK,
+              "module C binds (address 0x%08x)", detail.address);
+        unsigned answered = 0u;
+        for (uint32_t link = 0u; link < 0x100u; link += 4u)
+            if (sr_module_code_resumable(bases[b] + link)) answered++;
+        CHECK(answered == 3u && sr_module_code_resumable(bases[b] + 0x08u) &&
+                  sr_module_code_resumable(bases[b] + 0x40u) && sr_module_code_resumable(bases[b] + 0x80u),
+              "the three listed functions answer and nothing else (%u)", answered);
+        sr_module_code_unbind(&k_module_c);
+        CHECK(!sr_module_code_resumable(bases[b] + 0x40u), "an unloaded module has no resumable function");
+    }
+    sr_module_code_reset();
+    sr_module_code_register(&k_module_c);
+    CHECK(sr_module_code_bind(&k_module_c, MODULE_BASE_LOW, &detail) == SR_MODULE_BIND_OK &&
+              !sr_module_code_resumable(MODULE_BASE_LOW + 0x40u),
+          "a reset drops the record with the modules");
+    sr_module_code_reset();
+}
+
 static void test_runtime_module_non_code_is_named(void) {
     SrModuleBindDetail detail;
     const char *name = NULL;
@@ -3319,6 +3353,7 @@ int main(int argc, char **argv) {
     test_lookup_cache_concurrent_readers();
     test_runtime_module_binding_is_the_authority_for_its_range();
     test_runtime_module_non_code_is_named();
+    test_runtime_module_resumable_functions();
     test_runtime_module_spans_are_searched();
     test_executable_spans_are_searched();
     test_code_overlays_follow_guest_memory();

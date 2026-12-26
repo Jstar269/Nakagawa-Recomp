@@ -771,6 +771,44 @@ int sr_module_code_non_code(uint32_t pc, const char **name_out, uint32_t *link_o
     return 0;
 }
 
+static const SrModuleResume **s_module_resume;
+static size_t s_module_resume_count;
+
+void sr_module_code_resume_register(const SrModuleResume *record) {
+    if (!record || !record->code || (record->count && !record->offsets)) {
+        fprintf(stderr, "sr_module_code_resume_register: malformed generated record\n");
+        abort();
+    }
+    for (size_t i = 0; i < s_module_resume_count; i++)
+        if (s_module_resume[i] == record) return;
+    const SrModuleResume **grown =
+        realloc((void *)s_module_resume, (s_module_resume_count + 1u) * sizeof(*grown));
+    if (!grown) {
+        fprintf(stderr, "sr_module_code_resume_register: out of memory\n");
+        abort();
+    }
+    s_module_resume = grown;
+    s_module_resume[s_module_resume_count++] = record;
+}
+
+int sr_module_code_resumable(uint32_t body) {
+    const SrModuleBinding *binding = module_binding_for(body);
+    if (!binding) return 0;
+    const uint32_t link = body - binding->base;
+    for (size_t r = 0; r < s_module_resume_count; r++) {
+        const SrModuleResume *record = s_module_resume[r];
+        if (record->code != binding->code) continue;
+        uint32_t lo = 0, hi = record->count;
+        while (lo < hi) {
+            const uint32_t mid = lo + (hi - lo) / 2u;
+            if (record->offsets[mid] < link) lo = mid + 1u;
+            else hi = mid;
+        }
+        return lo < record->count && record->offsets[lo] == link;
+    }
+    return 0;
+}
+
 void sr_module_code_reset(void) {
     for (unsigned i = 0; i < SR_MODULE_CODE_MAX_BOUND; i++) {
         if (atomic_load_explicit(&s_module_binding_live[i], memory_order_acquire)) {
@@ -790,6 +828,9 @@ void sr_module_code_reset(void) {
     s_module_non_code = NULL;
     s_module_non_code_count = 0;
     s_module_non_code_capacity = 0;
+    free((void *)s_module_resume);
+    s_module_resume = NULL;
+    s_module_resume_count = 0;
 }
 
 static void set_fault(

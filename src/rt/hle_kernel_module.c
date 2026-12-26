@@ -11,6 +11,7 @@
  * from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the loaded modules (#2146) */
 #if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
 #include "../platform/n3ds/lite_log.h"
 #endif
@@ -835,7 +836,12 @@ static const char *var_export_add(const char *lib, uint32_t nid, uint32_t addr, 
     return NULL;
 }
 
+static const SrVarImport *s_main_var_imports;   /* for hle_module_state_walk */
+static uint32_t s_main_var_import_count;
+
 void sr_main_var_imports_register(const SrVarImport *imports, uint32_t count) {
+    s_main_var_imports = imports;
+    s_main_var_import_count = count;
     for (uint32_t i = 0; i < count; i++) {
         uint32_t bad_site = 0u;
         const char *why = var_import_add(&imports[i], 0u, SR_VAR_OWNER_MAIN, &bad_site);
@@ -2371,6 +2377,152 @@ static int sr_exit_artifact_path_alloc(const wchar_t *name, char **out) {
 }
 static int hle_loadexec_dialog_busy(void) {
     return utility_slot_busy();   /* any dialog holding the utility slot, until it is back at NONE */
+}
+
+/* ---- direct save states (state_direct.h) ----
+ *
+ * What a loaded module is besides its bytes in guest memory: where its translation is bound, its record,
+ * its image, and what it exports and imports. The generated tables are the same in every process of one
+ * build, so a pointer into them is held as its place there. No module_start or module_stop runs at a
+ * save point: its caller waits in an import that no state describes. */
+
+static void module_code_state(SrStateIo *io, const SrModuleCode **code) {
+    uint32_t place = 0u;   /* 0 none, then its number in the generated table */
+    for (unsigned i = 0; !io->loading && *code && i < sr_module_code_count(); i++)
+        if (sr_module_code_at(i) == *code) place = i + 1u;
+    SR_STATE_FIELD(io, place);
+    if (io->failed || !io->loading) return;
+    *code = place ? sr_module_code_at(place - 1u) : NULL;
+    if (place && !*code) sr_state_fail(io, "a module names translation %u, which this build has not", place);
+}
+
+static const SrVarImport *var_import_table(uint32_t table, uint32_t *count) {
+    if (table == 0u) {
+        *count = s_main_var_import_count;
+        return s_main_var_imports;
+    }
+    table--;
+    if (table < s_var_fixed_table_count) {
+        *count = s_var_fixed_tables[table].count;
+        return s_var_fixed_tables[table].imports;
+    }
+    const SrModuleCode *code = sr_module_code_at(table - s_var_fixed_table_count);
+    *count = code ? code->nvar_imports : 0u;
+    return code ? code->var_imports : NULL;
+}
+
+static void var_link_state(SrStateIo *io, SrVarLink *link) {
+    uint32_t table = 0u, index = 0u, count = 0u;
+    const uint32_t tables = 1u + s_var_fixed_table_count + sr_module_code_count();
+    if (!io->loading) {
+        for (; table < tables; table++) {
+            const SrVarImport *imports = var_import_table(table, &count);
+            for (index = 0u; index < count && &imports[index] != link->imp; index++) { }
+            if (index < count) break;
+        }
+        if (table == tables) sr_state_fail(io, "a variable import is in no generated table");
+    }
+    SR_STATE_FIELD(io, table);
+    SR_STATE_FIELD(io, index);
+    SR_STATE_FIELD(io, link->base);
+    SR_STATE_FIELD(io, link->owner);
+    SR_STATE_FIELD(io, link->value);
+    SR_STATE_FIELD(io, link->exporter);
+    SR_STATE_FIELD(io, link->linked);
+    if (io->failed || !io->loading) return;
+    const SrVarImport *imports = table < tables ? var_import_table(table, &count) : NULL;
+    if (imports && index < count) link->imp = &imports[index];
+    else sr_state_fail(io, "a variable import that this build has not");
+}
+
+void hle_module_state_walk(SrStateIo *io) {
+    const uint32_t codes = sr_module_code_count();
+    uint32_t held = codes;
+    SR_STATE_FIELD(io, held);
+    if (!io->failed && held != codes) sr_state_fail(io, "%u translated modules, this build has %u", held, codes);
+    for (unsigned i = 0; i < codes && !io->failed; i++) {
+        const SrModuleCode *code = sr_module_code_at(i);
+        uint32_t base = *code->base;   /* an unbound one keeps its last */
+        uint8_t bound = sr_module_code_is_bound(code, NULL) != 0;
+        SR_STATE_FIELD(io, base);
+        SR_STATE_FIELD(io, bound);
+        if (io->failed || !io->loading) continue;
+        SrModuleBindDetail detail;
+        if (sr_module_code_is_bound(code, NULL)) sr_module_code_unbind(code);
+        *code->base = base;
+        const SrModuleBindResult result = bound ? sr_module_code_bind(code, base, &detail) : SR_MODULE_BIND_OK;
+        if (result != SR_MODULE_BIND_OK)
+            sr_state_fail(io, "module %s cannot be bound at 0x%08x (%s)", code->name, base,
+                          sr_module_bind_result_name(result));
+    }
+
+    SR_STATE_FIELD(io, s_nloaded_modules);
+    if (!io->failed && (s_nloaded_modules < 0 || s_nloaded_modules > (int)HLE_MAX_LOADED_MODULES))
+        sr_state_fail(io, "%d loaded modules", s_nloaded_modules);
+    for (int i = 0; !io->failed && i < s_nloaded_modules; i++) {
+        LoadedModule v = s_loaded_modules[i];
+        const SrModuleCode *code = v.code;
+        v.code = NULL;
+        SR_STATE_FIELD(io, v);
+        module_code_state(io, &code);
+        if (io->failed) return;
+        if ((uint32_t)v.state > MODULE_STATE_UNLOADED || memchr(v.path, 0, sizeof v.path) == NULL ||
+            memchr(v.info.name, 0, sizeof v.info.name) == NULL || v.info.nsegment > 4u) {
+            sr_state_fail(io, "a loaded module's state, path or name is not one's");
+            return;
+        }
+        v.code = code;
+        if (io->loading) s_loaded_modules[i] = v;
+    }
+
+    SR_STATE_FIELD(io, s_prx_image_count);
+    if (!io->failed && s_prx_image_count > HLE_MAX_LOADED_MODULES)
+        sr_state_fail(io, "%u module images", s_prx_image_count);
+    for (unsigned i = 0; !io->failed && i < s_prx_image_count; i++) {
+        PrxImage *image = &s_prx_images[i];
+        SR_STATE_FIELD(io, image->base);
+        SR_STATE_FIELD(io, image->end);
+        SR_STATE_FIELD(io, image->alloc_uid);
+        SR_STATE_FIELD(io, image->started);
+        module_code_state(io, &image->code);
+    }
+    int started = atomic_load_explicit(&s_prx_started_count, memory_order_acquire);
+    SR_STATE_FIELD(io, started);
+    if (io->loading && !io->failed) atomic_store_explicit(&s_prx_started_count, started, memory_order_release);
+
+    SR_STATE_FIELD(io, s_late_import_n);
+    SR_STATE_FIELD(io, s_late_import_cap);
+    if (io->failed) return;
+    if (s_late_import_n > s_late_import_cap || s_late_import_cap > 0x100000u) {
+        sr_state_fail(io, "%u exported functions", s_late_import_n);
+        return;
+    }
+    if (io->loading) free(s_late_imports);
+    s_late_imports = (LateImportEntry *)hle_state_array(io, s_late_imports, s_late_import_n, s_late_import_cap,
+                                                        sizeof(*s_late_imports));
+    for (unsigned i = 1; i < s_late_import_n && !io->failed; i++)
+        if (s_late_imports[i - 1u].nid > s_late_imports[i].nid)
+            sr_state_fail(io, "the exported functions are not in order");
+
+    SR_STATE_FIELD(io, s_var_export_count);
+    SR_STATE_FIELD(io, s_var_link_count);
+    if (!io->failed && (s_var_export_count > SR_VAR_EXPORT_MAX || s_var_link_count > SR_VAR_LINK_MAX))
+        sr_state_fail(io, "%u exported and %u imported variables", s_var_export_count, s_var_link_count);
+    for (unsigned i = 0; !io->failed && i < s_var_export_count; i++) {
+        SR_STATE_FIELD(io, s_var_exports[i]);
+        if (!io->failed && memchr(s_var_exports[i].lib, 0, sizeof s_var_exports[i].lib) == NULL)
+            sr_state_fail(io, "an exported variable's library name does not end");
+    }
+    for (unsigned i = 0; !io->failed && i < s_var_link_count; i++) var_link_state(io, &s_var_links[i]);
+
+    SR_STATE_FIELD(io, s_last_prx_entry);
+    SR_STATE_FIELD(io, s_last_prx_stop);
+    SR_STATE_FIELD(io, s_last_prx_base);
+    SR_STATE_FIELD(io, s_last_prx_host_served);
+    SR_STATE_FIELD(io, s_deferred_self_stop_uid);
+    SR_STATE_FIELD(io, s_deferred_self_stop_thread_uid);
+    SR_STATE_FIELD(io, s_psmfplayer_lib_version);
+    SR_STATE_FIELD(io, s_main_module_uid);
 }
 
 /* sceKernelLoadModule(path, flags, option). The PSP's module manager opens the path with

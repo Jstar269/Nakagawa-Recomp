@@ -2810,10 +2810,13 @@ void var_owner_remove(uint32_t owner) {
         }
         s_var_links[kept++] = link;
     }
+    /* What is left behind the end goes too: two runs in one state then hold the same bytes. */
+    memset(&s_var_links[kept], 0, (s_var_link_count - kept) * sizeof s_var_links[0]);
     s_var_link_count = kept;
     kept = 0;
     for (unsigned i = 0; i < s_var_export_count; i++)
         if (s_var_exports[i].owner != owner) s_var_exports[kept++] = s_var_exports[i];
+    memset(&s_var_exports[kept], 0, (s_var_export_count - kept) * sizeof s_var_exports[0]);
     s_var_export_count = kept;
 }
 
@@ -4953,7 +4956,6 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         !sched_guest_thread_running())
         return hle_test_run_on_guest_thread(s, nid);
 #endif
-    if (__builtin_expect(sr_import_note != NULL, 0)) sr_import_note(nid);
     io_async_dispatch_tick();
     /* A syscall is where a guest thread can stop making scheduler progress, so the
      * attribution of a late display period has to be able to name it. */
@@ -4983,6 +4985,8 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
         sr_import_nid = import_nid_saved;
         return ret;
     }
+    /* Not for an export of a started module: that is guest code, whose own imports come here. */
+    if (__builtin_expect(sr_import_note != NULL, 0)) sr_import_note(nid);
     HleEntry *e = hle_find(nid);
     if (hle_log_on()) {
         /* Deduplicate: only log each (thread, nid) pair once to avoid drowning

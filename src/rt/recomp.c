@@ -3535,6 +3535,7 @@ void sr_resume_register_body(uint32_t body, RecompFn fn) {
 size_t sr_resume_body_count(void) { return s_resume_body_count; }
 
 static RecompFn resume_body_fn(uint32_t body) {
+    if (sr_module_code_resumable(body)) return sr_module_code_lookup(body, NULL);
     if (s_resume_body_capacity == 0u) return NULL;
     const SrResumeBody *slot = resume_body_slot(s_resume_bodies, s_resume_body_capacity, body);
     return slot->used ? slot->fn : NULL;

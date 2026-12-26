@@ -251,6 +251,40 @@ class RuntimeModuleTranslation(unittest.TestCase):
         self.assertIn('#define SR_NULL_PAGE_GUARD 1\n#include "recomp.h"', source)
         self.assertNotEqual(guarded[0].name, plain[0].name)
 
+    def test_state_resume_gives_a_module_points_named_by_link_address(self):
+        module = codegen.translate_runtime_module(
+            0, str(self.overlays[0][1]), shared=True, options=codegen.CodegenOptions(state_resume=True))
+        prefix, base = self.prefix(0), self.base(0)
+        self.assertEqual(module.resumable, sorted(module.resumable))
+        self.assertIn(ladder.OVERLAY_START_OFF, module.resumable)
+        self.assertNotIn(ladder.OVERLAY_STUB_OFF, module.resumable, "an import stub has no point of its own")
+        start = next(text for (a, _), text in zip(module.functions, module.texts, strict=True)
+                     if a == ladder.OVERLAY_START_OFF)
+        self.assertIn(f"    SR_STATE_ENTRY(s, ({base} + 0x00000000u)); _nk_enter: ;", start)
+        # The base is not a constant: a case names a link address, and the switch takes the base off.
+        self.assertIn(f"switch (SR_RESUME_KEY(_nk_e.kind, _nk_e.pc - {base})) {{", start)
+        self.assertIn("case SR_RESUME_KEY(SR_RESUME_POINT_ENTRY, 0x00000000u): ", start)
+        self.assertNotRegex(start, r"case [^:]*_base")
+        mix = f"{prefix}_{ladder.OVERLAY_MIX_OFF:08x}"
+        call = re.search(rf"begin_at\(s, \({base} \+ 0x([0-9a-f]{{8}})u\), \({base} \+ 0x[0-9a-f]{{8}}u\), "
+                         rf"\({base} \+ 0x{ladder.OVERLAY_MIX_OFF:08x}u\), \({base} \+ 0x00000000u\), _sp_entry\)\) "
+                         rf"return; {mix}\(s\); R_([0-9a-f]{{8}}): ", start)
+        self.assertIsNotNone(call, start)
+        self.assertEqual(call.group(1), call.group(2))
+        self.assertIn(f"case SR_RESUME_KEY(SR_RESUME_POINT_CALL, 0x{call.group(1)}u): SR_RESUME_AT(_nk_e, "
+                      f"SR_RESUME_POINT_CALL, ({base} + 0x{ladder.OVERLAY_MIX_OFF:08x}u)); sr_resume_inner(s); ", start)
+        record = "\n".join(codegen.runtime_module_descriptor_lines(module))
+        self.assertIn(f"static const SrModuleResume sr_m0_resume = {{ &sr_m0_code, sr_m0_resumable, "
+                      f"{len(module.resumable)}u }};", record)
+        # The object cache goes by the unit's name, so this translation has a name of its own.
+        (resumed, _), = codegen.shared_library_units(module, options=codegen.CodegenOptions(state_resume=True))
+        (plain, _), = codegen.shared_library_units(module, options=codegen.CodegenOptions())
+        self.assertNotEqual(resumed, plain)
+
+    def test_without_state_resume_a_module_has_no_points(self):
+        self.assertNotIn("_nk_resume", self.bodies)
+        self.assertNotIn("resum", self.main_c)
+
     def test_an_unchanged_shared_unit_keeps_its_time(self):
         # A shared module's unit is written like a chunk: unchanged bytes keep the file (#3399).
         module = codegen.translate_runtime_module(0, str(self.overlays[0][1]), shared=True)

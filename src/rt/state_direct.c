@@ -416,6 +416,15 @@ static const uint32_t k_held_imports[] = {
     0xf64910f0u, /* sceUtilityUnloadUsbModule */
     0xa5da2406u, /* sceUtilityGetSystemParamInt */
     0x34b78343u, /* sceUtilityGetSystemParamString */
+    0x977de386u, /* sceKernelLoadModule */
+    0xb7f46618u, /* sceKernelLoadModuleByID */
+    0x50f0c1ecu, /* sceKernelStartModule */
+    0xf0a26395u, /* sceKernelGetModuleId */
+    0x644395e2u, /* sceKernelGetModuleIdList */
+    0xd8b73127u, /* sceKernelGetModuleIdByAddress */
+    0x748cbed9u, /* sceKernelQueryModuleInfo */
+    0xd1ff982au, /* sceKernelStopModule */
+    0x2e0911aau, /* sceKernelUnloadModule */
 };
 
 /* The imports called outside the list, in the order of their first call: any of them refuses a state, and a
@@ -794,6 +803,7 @@ static Walk s_sync_walk = {hle_sync_state_walk};
 static Walk s_callback_walk = {hle_callback_state_walk};
 static Walk s_sound_walk = {hle_sound_state_walk};
 static Walk s_pool_walk = {hle_pool_state_walk};
+static Walk s_module_walk = {hle_module_state_walk};
 static Walk s_utility_walk = {hle_utility_module_state_walk};
 static Walk s_vtimer_walk = {hle_vtimer_state_walk};
 static Walk s_interrupt_walk = {hle_interrupt_state_walk};
@@ -814,6 +824,7 @@ static const NkStateExporter k_exporters[] = {
     {"CPU ", "registers", 1u, cpu_save, cpu_load, NULL},
     {NKSTATE_PAGES_TAG, "guest memory", NKSTATE_PAGES_VERSION, pages_save, pages_load, NULL},
     {"KERN", "kernel object ids and the user partition", 1u, walk_save, walk_load, &s_kernel_walk},
+    {"MODL", "loaded modules", 1u, walk_save, walk_load, &s_module_walk},
     {"SYNC", "semaphores, event flags, message pipes, mutexes and mailboxes", 1u, walk_save, walk_load, &s_sync_walk},
     {"POOL", "memory pools", 1u, walk_save, walk_load, &s_pool_walk},
     {"CALB", "callbacks", 1u, walk_save, walk_load, &s_callback_walk},
@@ -891,6 +902,9 @@ static int point_wanted(void) {
     return 0;
 }
 
+/* What stood in the way at the last point that was passed over. */
+static char s_not_quiet[320];
+
 static void save_at_point(void) {
     char detail[320] = "";
     NkStateRequirement required[EXPORTER_COUNT];
@@ -909,8 +923,10 @@ static void save_at_point(void) {
         status = frame_set_describe(&s_frames, detail, sizeof detail);
         free(s_frames.storage);
     }
-    if (status == NKSTATE_NOT_QUIET && sr_display_vcount() - s_asked_vcount < DIRECT_STATE_WAIT_VBLANKS)
+    if (status == NKSTATE_NOT_QUIET && sr_display_vcount() - s_asked_vcount < DIRECT_STATE_WAIT_VBLANKS) {
+        memcpy(s_not_quiet, detail, sizeof s_not_quiet);
         return;   /* the next pass may be the point */
+    }
     if (status == NKSTATE_OK && !point_wanted()) return;
     if (status == NKSTATE_OK) {
         /* The depth surface the GE holds goes back to VRAM first, as before any CPU read. */
@@ -951,8 +967,12 @@ static void state_point(void) {
 /* The run ends with a request still waiting for its point, or before the VBLANK of one: say so,
  * never leave it silent. */
 static void state_exit(void) {
-    char detail[96];
-    if (s_pending) save_refused(nkstate_status_name(NKSTATE_NOT_QUIET), "the run ended before a state could be taken");
+    char detail[400];
+    if (s_pending) {
+        snprintf(detail, sizeof detail, "the run ended before a state could be taken%s%s",
+                 s_not_quiet[0] ? "; at the last point: " : "", s_not_quiet);
+        save_refused(nkstate_status_name(NKSTATE_NOT_QUIET), detail);
+    }
     const uint32_t unreached = sr_direct_state_unreached();
     if (!s_ran || unreached == 0u) return;
     snprintf(detail, sizeof detail, "the run ended before frame %" PRIu32 ", which SR_SAVESTATE_AT asks for", unreached);
