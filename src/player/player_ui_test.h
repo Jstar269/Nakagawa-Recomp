@@ -120,7 +120,7 @@ const char *player_ui_test_view_name(PlayerView view);
    run whose script stays on one step too long, however slowly its frames come. */
 void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
                                  SDL_Renderer *renderer, bool running,
-                                 uint64_t render_elapsed_ns,
+                                 uint64_t started_ns, uint64_t render_elapsed_ns,
                                  uint64_t validation_calls,
                                  const char *invalid_disc_message,
                                  unsigned script_step);

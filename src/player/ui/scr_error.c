@@ -15,7 +15,8 @@
    in its own box when the card has no room for all of it, as RetroAchievements' consent card does
    its text: Back to library, Try again and Copy details stay on screen below it, and Page Up and
    Page Down (the pad's triggers) scroll it a view less one line (#4662). A card with no Details
-   scrolls itself that way, as its sentence can name several folders (#5807). Returns whether it
+   scrolls itself that way, as its sentence can name several folders (#5807). A press before the
+   box or card is first laid out is dropped: the card opens at its first line. Returns whether it
    scrolls, so the card can say how. */
 static bool error_page_scroll(NkUi *ui, NkUiId scroller, NkUiTypeRole role) {
     const NkUiTextStyle text = nk_ui_type(role, 0u);
@@ -31,7 +32,7 @@ static bool error_page_scroll(NkUi *ui, NkUiId scroller, NkUiTypeRole role) {
     }
     if (known && offset > state.max_offset) offset = state.max_offset;
     if (offset < 0.0f) offset = 0.0f;
-    if (fabsf(offset - start) >= 0.5f) nk_ui_scroll_to(ui, scroller, offset);
+    if (known && fabsf(offset - start) >= 0.5f) nk_ui_scroll_to(ui, scroller, offset);
     return known && state.max_offset > 0.5f;
 }
 
