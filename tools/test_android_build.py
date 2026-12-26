@@ -2829,17 +2829,18 @@ class FakeEmulator:
     and Android print, and its launcher follows the player's own steps, seen on the desktop player:
     Enter opens the only game, Enter asks to add its build with Cancel in focus, Tab moves to Add. A
     page that offers no build has Saves in focus: Enter opens the saves, and the next Enter Android's
-    folder picker, as in the first hosted run. A folder that adb made before the app's first start
-    stays closed to the app."""
+    folder picker, as in the first hosted run. It assumes that a folder which adb made before the
+    app's first start is closed to the app; whether Android does that is not known."""
 
     DISC = "ULUS99998"
 
     def __init__(self, *, boots: bool = True, abis: str = "x86_64,arm64-v8a", installed: bool = False,
                  tar_loses: str = "", tar_fails: bool = False, launcher: str = "", title: str = "", deaf_presses: int = 0,
-                 covered: bool = False, adb_hangs: bool = False) -> None:
+                 covered: bool = False, adb_hangs: bool = False, picture_fails: int = 0, early_tabs: int = 0) -> None:
         self.boots, self.abis, self.installed, self.tar_loses = boots, abis, installed, tar_loses
         self.launcher, self.title, self.deaf_presses, self.covered = launcher, title, deaf_presses, covered
         self.adb_hangs, self.tar_fails = adb_hangs, tar_fails
+        self.picture_fails, self.early_tabs = picture_fails, early_tabs
         self.late: tuple[float, dict[str, bytes]] = (0.0, {})  # what exec-in was fed, and when it is written
         self.now = 0.0
         self.private: dict[str, bytes] = {}
@@ -2874,12 +2875,14 @@ class FakeEmulator:
         elif self.launcher != "silent":
             self.launcher_runs, self.page = True, "library"
             self.starts += 1
+            if self.launcher == "logs what the second start clears":
+                self.say(f"no folder rights at start {self.starts}", "vold", "system")
             self.app_folder = self.app_folder or (not self.shell_folder and self.launcher != "no folder")
             self.say("[PLAYER] Log file: player-output.txt (earlier ones beside it, up to 4)")
             if self.launcher == "no frame":
                 return "Status: ok\n"
             opens = {"setup": "setup", "nickname": "nickname_question"}.get(self.launcher, "library")
-            self.say(f"[PLAYER] ANDROID_START page={opens} games=1")
+            self.say(f"[PLAYER] ANDROID_START page={opens} games=1 installed=0")
             if self.launcher != "no game":
                 self.say(f"[PLAYER] ANDROID_GAME disc_id={self.DISC} build={self.build()}")
         return f"Starting: Intent {{ cmp={runner.LAUNCHER} }}\nStatus: ok\nWaitTime: 9000\nComplete\n"
@@ -2888,6 +2891,8 @@ class FakeEmulator:
         """What the app finds of the export."""
         if self.launcher == "half a copy":
             return "missing_manifest"
+        if self.launcher in ("no folder", "unreadable"):
+            return self.launcher.replace(" ", "_")
         return "ready" if self.app_folder and len(self.pushed) == 2 else "empty"
 
     def press(self, key: str) -> None:
@@ -2899,7 +2904,9 @@ class FakeEmulator:
         elif self.deaf_presses:
             self.deaf_presses -= 1
         elif self.page == "question" and key == "TAB":
-            self.focus = "add"
+            self.early_tabs -= 1
+            if self.early_tabs < 0:
+                self.focus = "add"
         elif key == "ENTER":
             if self.page == "library":
                 offered = self.build() == "ready" and self.launcher != "no offer"
@@ -2916,6 +2923,7 @@ class FakeEmulator:
                 self.page, self.focus = "question", "cancel"
                 self.say(f"[PLAYER] ADD_BUILD_ASKED disc_id={self.DISC} replace=0")
             elif self.focus == "cancel" or self.launcher == "refuses":
+                self.say("[PLAYER] ADD_BUILD_ANSWERED add=0")
                 self.page = "title"
             else:
                 self.page = "playing"
@@ -2974,12 +2982,16 @@ class FakeEmulator:
                 raise subprocess.TimeoutExpired(args, kwargs["timeout"])
             return 0, "Success\n"
         if args[0] == "push":
-            self.pushed.append(args[2])
+            if "smokeprobe" not in args[2]:
+                self.pushed.append(args[2])
             return 0, ""
         if args[0] == "exec-in":
             # adb ends once the input is sent; the device's command goes on and its status is lost.
             self.late = (self.now + 3, self.unpacked(kwargs["input"]))
             return 0, ""
+        if args[0] == "exec-out" and "-p" in args and self.picture_fails:
+            self.picture_fails -= 1
+            return 1, "screencap: no picture"
         if args[0] == "exec-out":
             return 0, b"\x89PNG" if "-p" in args else self.picture(drawn=self.launcher != "flat")
         assert args[0] == "shell" and len(args) == 2, args
@@ -3016,7 +3028,8 @@ class FakeEmulator:
             window = "com.android.documentsui/.picker.PickActivity" if self.covered else runner.LAUNCHER
             return 0, f"  mCurrentFocus=Window{{1a2b3c u0 {window}}}\n"
         assert "mkdir" in words, words
-        self.shell_folder = self.shell_folder or ("run-as" not in words and not self.app_folder)
+        self.shell_folder = self.shell_folder or (
+            "run-as" not in words and "smokeprobe" not in args[1] and not self.app_folder)
         return 0, ""
 
 
@@ -3159,6 +3172,8 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
         came up over it, and the build's question, which starts on Cancel."""
         for name, options in (("as expected", {}), ("slow launcher", {"deaf_presses": 2}),
                               ("another window over the launcher", {"covered": True}),
+                              ("pictures that fail", {"picture_fails": 3}), ("a Tab that came too early", {"early_tabs": 1}),
+                              ("a log that the second start clears", {"launcher": "logs what the second start clears"}),
                               ("a picture without a graphics card", {"title": "drawn by the processor"})):
             with self.subTest(name):
                 shutil.rmtree(self.tmp / "payload", True)
@@ -3179,9 +3194,18 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
                 self.assertEqual("BACK" in device.keys, "covered" in options)
                 self.assertEqual(device.starts, 2, "the app makes its own folder before the build is copied")
                 pictures = sorted(path.name for path in (self.tmp / "artifacts").iterdir())
-                self.assertEqual(pictures[:3], ["01-first-start.png", "02-library.png",
-                                                "03-closed-a-window.png" if "covered" in options else "03-game-page.png"])
-                self.assertLess({"last-screen.png", "logcat.txt", "folders.txt"}, set(pictures))
+                if "picture_fails" in options:
+                    self.assertEqual(out.count("no picture 0"), 3)
+                    self.assertEqual(pictures[0][:2], "04")
+                else:
+                    self.assertEqual(pictures[:3], [
+                        "01-first-start.png", "02-library.png",
+                        "03-closed-a-window.png" if "covered" in options else "03-game-page.png"])
+                self.assertLess({"last-screen.png", "logcat.txt", "logcat-first.txt", "folders.txt", "folders-first.txt",
+                                 "folders-copied.txt"}, set(pictures))
+                if name.startswith("a log"):
+                    first = (self.tmp / "artifacts" / "logcat-first.txt").read_text(encoding="utf-8")
+                    self.assertIn("no folder rights at start 1", first)
                 shutil.rmtree(self.tmp / "artifacts")
 
     def test_app_smoke_fails_by_name_and_shows_the_last_log_lines(self) -> None:
@@ -3200,6 +3224,7 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
             ({"launcher": "no game"}, "the game isn't in the library"),
             ({"launcher": "stays"}, "no end of the launcher within 15 s"),
             ({"launcher": "no folder"}, "the app did not make its folder /sdcard/Android/data/"),
+            ({"launcher": "unreadable"}, "the app cannot use the build that was copied to it: unreadable"),
             ({"launcher": "half a copy"}, "the app cannot use the build that was copied to it: missing_manifest"),
             ({"launcher": "no offer"}, "the game's page does not offer the build (none)"),
             ({"launcher": "never asks"}, "the launcher never asked to add the build"),
@@ -3234,10 +3259,14 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
                     self.assertEqual(device.keys, [], "no key before the library, the game and its build are there")
 
     def test_the_smokes_waits_fit_the_limit_of_its_step(self) -> None:
-        """Its step in ci.yml ends it after 35 minutes, and would take the reason and the pictures with it."""
-        waits = (runner.BOOT_SECONDS + runner.INSTALL_SECONDS + 2 * runner.START_SECONDS + 5 * runner.PRESS_SECONDS
+        """Its step in ci.yml ends it at a limit, and would take the reason and the pictures with it."""
+        waits = (runner.BOOT_SECONDS + runner.INSTALL_SECONDS + 2 * runner.START_SECONDS + 6 * runner.PRESS_SECONDS
                  + 3 * runner.PAGE_SECONDS + runner.IMPORT_SECONDS + runner.FRAME_SECONDS + runner.END_SECONDS)
-        self.assertLessEqual(waits, 34 * 60)
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        step = workflow.split("- name: Import and play the test game in the app\n", 1)[1]
+        limit = re.match(r"\s+timeout-minutes: (\d+)\n", step)
+        assert limit is not None
+        self.assertLessEqual(waits, (int(limit[1]) - 1) * 60)
 
     def test_a_flat_or_malformed_screen_is_no_picture(self) -> None:
         self.assertTrue(runner.flat_picture(FakeEmulator.picture(drawn=False)))
@@ -3258,7 +3287,7 @@ class AndroidDeviceTestRunnerTests(unittest.TestCase):
             ANDROID / "app" / "src" / "main" / "cpp" / "nk_android_title.c": (f'"{runner.LOG_TAGS[1]}"',),
             ROOT / "src" / "core" / "nk_platform_posix.c": (f'"{runner.PLAYER_LINE}Log file: ',),
             ROOT / "src" / "player" / "player_state.c": (
-                f'"{runner.QUESTION_LINE}%s', f'"{runner.EXIT_LINE}%d', f'"{runner.START_LINE}%s games=%d',
+                f'"{runner.QUESTION_LINE}%s', f'"{runner.EXIT_LINE}%d', f'"{runner.START_LINE}%s games=%d', f'"{runner.ANSWER_LINE}%d',
                 f'"{runner.GAME_LINE}%s build=%s', '] = "ready"', ': "library";',
                 *(f'"{page}"' for page in runner.START_PAGES)),
             ROOT / "src" / "player" / "ui" / "player_ui_nk.c": ('"[PLAYER] ANDROID_GAME_PAGE %s', '"disc_id=%s build=%s"', '"offered"'),

@@ -39,7 +39,8 @@ test leaves behind is removed by the next ``sync``.
 adb comes from ``NK_ADB`` or ``PATH``; pick the device with adb's own ``ANDROID_SERIAL``. The
 device directory must be under ``/data/local/tmp``, the shell user's scratch area: ``sync`` and
 ``run`` write nothing else on the device. ``app-smoke`` installs the app and writes only its own
-folders, and refuses a device that already has the app, so it never touches a user's data. The
+folders and, for a moment, one beside them that shows what rights adb's folders get. It refuses a
+device that already has the app, so it never touches a user's data. The
 device needs USB debugging; the tool asks for no root and changes no setting. This is test tooling only: it never runs in the player or the runtime.
 """
 
@@ -237,6 +238,7 @@ SMOKE_RECORD = "smoke.json"
 # What the app writes to the system log, each held to its source by tools/test_android_build.py.
 LOG_TAGS = ("nakagawa", "nakagawa-title")
 PLAYER_LINE = "[PLAYER] "
+ANSWER_LINE = "[PLAYER] ADD_BUILD_ANSWERED add="
 START_LINE = "[PLAYER] ANDROID_START page="
 GAME_LINE = "[PLAYER] ANDROID_GAME disc_id="
 PAGE_LINE = "[PLAYER] ANDROID_GAME_PAGE disc_id="
@@ -258,6 +260,7 @@ BOOT_SECONDS = 600
 START_SECONDS = 180
 PRESS_SECONDS = 15
 PAGE_SECONDS = 60
+PICTURE_SECONDS = 20
 IMPORT_SECONDS = 180
 FRAME_SECONDS = 180
 END_SECONDS = 120
@@ -389,12 +392,17 @@ class AppSmoke:
 
     def screen(self, name: str) -> None:
         """Keeps the screen as <name>.png beside the logs."""
-        (self.artifacts / f"{name}.png").write_bytes(self.call("exec-out", "screencap", "-p"))
+        (self.artifacts / f"{name}.png").write_bytes(
+            self.call("exec-out", "screencap", "-p", timeout=PICTURE_SECONDS))
 
     def step(self, name: str) -> None:
-        """Keeps the screen as it is after a step, numbered in the steps' order."""
+        """Keeps the screen as it is after a step, numbered in the steps' order. A picture is
+        evidence: one that fails is named and doesn't end the run."""
         self.pictures += 1
-        self.screen(f"{self.pictures:02d}-{name}")
+        try:
+            self.screen(f"{self.pictures:02d}-{name}")
+        except (RunnerError, OSError) as exc:
+            say(f"no picture {self.pictures:02d}-{name}: {exc}")
 
     def key(self, name: str) -> None:
         self.shell(f"input keyevent KEYCODE_{name}")
@@ -430,7 +438,7 @@ class AppSmoke:
 
     def add_build(self, payload: Path) -> None:
         """The game's export into the folder a PC copies one to. The app has to have made that folder:
-        one that adb makes before the app's first start stays closed to the app."""
+        one that adb makes before the app's first start can stay closed to the app."""
         inbox = APP_EXTERNAL / INBOX_FOLDER
         if self.shell(f"ls -d {inbox}", check=False).strip() != str(inbox):
             raise RunnerError(f"the app did not make its folder {inbox}")
@@ -501,15 +509,19 @@ class AppSmoke:
             raise RunnerError(f"the game's page does not offer the build ({self.page_build(disc_id)})")
         question = QUESTION_LINE + disc_id
         self.press_enter("question", lambda: question in self.app_log(), "the launcher never asked to add the build")
-        answered = 0
+        answered = cancelled = 0
         deadline = time.monotonic() + IMPORT_SECONDS
-        while TITLE_START_LINE not in self.app_log():
+        while TITLE_START_LINE not in (log := self.app_log()):
             if time.monotonic() >= deadline:
                 raise RunnerError("the launcher did not start the game: the build was not added")
-            if (asked := self.app_log().count(question)) > answered:
+            if (asked := log.count(question)) > answered:
                 answered = asked
+                time.sleep(POLL_SECONDS)   # the question is drawn in the frame after its line
                 self.key("TAB")
                 self.step("add-chosen")
+                self.key("ENTER")
+            elif (refused := log.count(f"{ANSWER_LINE}0")) > cancelled:
+                cancelled = refused   # the Tab came too early, and Enter chose Cancel: ask again
                 self.key("ENTER")
             time.sleep(POLL_SECONDS)
         self.step("import")
@@ -534,7 +546,10 @@ class AppSmoke:
         self.check_library(disc_id)
         self.step("first-start")
         self.stop_launcher()
+        self.keep_rights(payload)
         self.add_build(payload)
+        self.keep_folders("folders-copied")
+        self.keep_log("logcat-first")   # the next start clears it
         self.start_launcher()
         if (build := self.check_library(disc_id)) != "ready":
             raise RunnerError(f"the app cannot use the build that was copied to it: {build}")
@@ -544,18 +559,45 @@ class AppSmoke:
     def keep_evidence(self) -> list[str]:
         """Writes the whole system log, the app's folders and the screen beside each other, as far as
         the device still answers, and returns the log's lines."""
-        lines: list[str] = []
+        lines = self.keep_log("logcat")
+        self.keep_folders("folders")
         try:
-            data = self.call("logcat", "-d", "-v", "threadtime", "-b", "main,system,crash")
-            (self.artifacts / "logcat.txt").write_bytes(data)
-            lines = data.decode("utf-8", "replace").splitlines()
-            (self.artifacts / "folders.txt").write_text(
-                self.shell(f"ls -lnR {APP_EXTERNAL}; run-as {APP_ID} ls -lnR files/{PLAYER_FOLDER}", check=False),
-                encoding="utf-8")
             self.screen("last-screen")
         except (RunnerError, OSError) as exc:
             print(f"android-app-smoke: evidence is missing: {exc}", file=sys.stderr)
         return lines
+
+    def keep_log(self, name: str) -> list[str]:
+        try:
+            data = self.call("logcat", "-d", "-v", "threadtime", "-b", "main,system,crash")
+            (self.artifacts / f"{name}.txt").write_bytes(data)
+        except (RunnerError, OSError) as exc:
+            print(f"android-app-smoke: evidence is missing: {exc}", file=sys.stderr)
+            return []
+        return data.decode("utf-8", "replace").splitlines()
+
+    def keep_folders(self, name: str, before: str = "") -> None:
+        """The app's folders with their owners and rights, as adb and as the app's user see them."""
+        inbox = APP_EXTERNAL / INBOX_FOLDER
+        try:
+            listed = self.shell(f"{before}ls -lnR {APP_EXTERNAL} 2>&1; echo as the app:; run-as {APP_ID} ls -lnR {inbox} "
+                                f"files/{PLAYER_FOLDER} 2>&1", check=False)
+            (self.artifacts / f"{name}.txt").write_text(listed, encoding="utf-8")
+        except (RunnerError, OSError) as exc:
+            print(f"android-app-smoke: evidence is missing: {exc}", file=sys.stderr)
+
+    def keep_rights(self, payload: Path) -> None:
+        """What rights a folder gets that adb makes for an app before its first start, tried with an
+        app that doesn't exist, and how this Android serves the shared storage. It shows whether
+        such a folder is closed to its app."""
+        probe = APP_EXTERNAL.parent.parent / f"{APP_ID}.smokeprobe"
+        try:
+            self.shell(f"mkdir -p {probe}/files/made", check=False)
+            self.call("push", str(payload / SMOKE_RECORD), f"{probe}/files/made/", check=False)
+        except RunnerError as exc:
+            print(f"android-app-smoke: evidence is missing: {exc}", file=sys.stderr)
+        self.keep_folders("folders-first", f"getprop ro.fuse.bpf.is_running; mount | grep emulated; "
+                          f"ls -lnR {probe} 2>&1; rm -r {probe}; ")
 
 
 def smoke_failed(smoke: AppSmoke, reason: RunnerError) -> NoReturn:

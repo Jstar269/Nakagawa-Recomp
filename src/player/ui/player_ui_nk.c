@@ -4753,10 +4753,17 @@ static void player_ui_log_android_page(PlayerUiNk *player, const PlayerUiTitle *
     inbox = inbox || getenv("NK_UI_TEST_ANDROID_TITLE") != NULL;
 #endif
     if (!inbox) return;
-    const char *build =
-        title->package_state == PLAYER_UI_PACKAGE_CHECKING ? "checking"
-        : import_ready ? (nk_ui_focused(player->ui) == PLAYER_UI_ID_TITLE_PRIMARY ? "offered" : "ready")
-        : title->package_state == PLAYER_UI_PACKAGE_MISSING ? "none" : "installed";
+    const char *build = "none";
+    switch (title->package_state) {
+    case PLAYER_UI_PACKAGE_CHECKING: build = "checking"; break;
+    case PLAYER_UI_PACKAGE_CHECK_FAILED: build = "check_failed"; break;
+    case PLAYER_UI_PACKAGE_READY: build = "installed"; break;
+    case PLAYER_UI_PACKAGE_MISSING:
+        if (import_ready)
+            build = nk_ui_focused(player->ui) == PLAYER_UI_ID_TITLE_PRIMARY ? "offered" : "ready";
+        break;
+    default: build = "busy"; break; /* its game starts or runs, or a build of it does */
+    }
     snprintf(line, sizeof(line), "disc_id=%s build=%s", disc_id, build);
     if (strcmp(line, player->inbox_check.logged) == 0) return;
     memcpy(player->inbox_check.logged, line, sizeof(line));

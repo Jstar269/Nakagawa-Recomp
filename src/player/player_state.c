@@ -9094,6 +9094,15 @@ static const char *player_android_start_page(const PlayerApp *app) {
     return player_app_update_question_visible(app) ? "update_question" : "library";
 }
 
+/* Something is at root/<kind>/<disc><leaf>, but this app can't use it: most likely its rights. */
+static bool player_android_copy_unreadable(const char *inbox, const char *kind, const char *disc,
+                                           const char *leaf) {
+    char relative[128], path[NK_MAX_PATH];
+    snprintf(relative, sizeof(relative), "%s/%s%s", kind, disc, leaf);
+    if (!player_join_path(path, sizeof(path), inbox, relative) || nk_platform_path_missing(path)) return false;
+    return leaf[0] ? !nk_platform_file_exists(path) : !nk_platform_dir_exists(path);
+}
+
 static const char *player_android_build_state(const PlayerApp *app, const GameRecord *game) {
     static const char *const copies[] = {
         [NK_INBOX_PENDING] = "unavailable", [NK_INBOX_UNAVAILABLE] = "unavailable",
@@ -9106,17 +9115,32 @@ static const char *player_android_build_state(const PlayerApp *app, const GameRe
     snprintf(relative, sizeof(relative), "packages/%s", disc);
     if (!player_join_path(path, sizeof(path), root, relative)) return "unavailable";
     if (!nk_platform_path_missing(path)) return "installed";
-    return copies[nk_title_manifest_inspect_inbox(player_android_inbox_folder(), disc)];
+    const char *inbox = player_android_inbox_folder();
+    if (!inbox) return "no_folder";
+    const NkInboxCopy copy = nk_title_manifest_inspect_inbox(inbox, disc);
+    if (copy != NK_INBOX_READY &&
+        (player_android_copy_unreadable(inbox, "packages", disc, "") ||
+         player_android_copy_unreadable(inbox, "packages", disc, "/" NK_AOT_COMPLETION_MANIFEST) ||
+         player_android_copy_unreadable(inbox, "title-input-identities", disc, "")))
+        return "unreadable";
+    return copies[copy];
 }
 
-void player_app_report_android_start(const PlayerApp *app) {
-    if (!app || !player_android_inbox_folder()) return;
-    printf("[PLAYER] ANDROID_START page=%s games=%d\n", player_android_start_page(app), app->game_count);
-    for (int i = 0; i < app->game_count; i++) {
-        const GameRecord *game = &app->games[i];
-        if (game->is_sample || player_game_is_showcase(game)) continue;
-        printf("[PLAYER] ANDROID_GAME disc_id=%s build=%s\n", game->disc_id,
-               player_android_build_state(app, game));
+void player_app_report_android_start(const PlayerApp *app, bool android) {
+    int installed = 0;
+    if (!app || !android) return;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1)
+            printf("[PLAYER] ANDROID_START page=%s games=%d installed=%d\n", player_android_start_page(app),
+                   app->game_count, installed);
+        for (int i = 0; i < app->game_count; i++) {
+            const GameRecord *game = &app->games[i];
+            if (game->is_sample || player_game_is_showcase(game)) continue;
+            const char *build = player_android_build_state(app, game);
+            const bool there = strcmp(build, "installed") == 0;
+            if (pass == 0) installed += there;
+            else if (!there) printf("[PLAYER] ANDROID_GAME disc_id=%s build=%s\n", game->disc_id, build);
+        }
     }
 }
 
@@ -9131,6 +9155,7 @@ void player_app_add_build_answer(PlayerApp *app, bool add) {
     const bool replace = app->add_build_ask.replace;
     const int index = player_app_resolve_game(app, &app->add_build_ask.game);
     app->add_build_ask.visible = false;
+    printf("[PLAYER] ADD_BUILD_ANSWERED add=%d\n", add);
     if (!add || index < 0 || !player_disc_id_key(app->games[index].disc_id, key)) return;
     if (!replace || player_app_can_replace_and_play(app, index)) player_app_queue_launch(app, index);
     if (!app->request_launch) {

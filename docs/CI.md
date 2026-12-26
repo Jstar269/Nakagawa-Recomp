@@ -1180,7 +1180,9 @@ route built with it, and runs `tools/android_test_runner.py app-smoke` on an emu
 2. Before any key, the launcher's own log lines have to say that it opened on the library
    (`[PLAYER] ANDROID_START page=library`), that the game is there and that its build is ready
    (`[PLAYER] ANDROID_GAME disc_id=... build=ready`). Otherwise the job fails and names what is in the way, such
-   as "the first-run setup is open" or "the game isn't in the library".
+   as "the first-run setup is open" or "the game isn't in the library". Other states of the build are `no_folder` (Android gave
+   the app no folder), `unreadable` (something is there that the app can't use), `empty`, `nested`,
+   `missing_identity`, `missing_manifest` and `unavailable`.
 3. It checks that the screen isn't one flat colour, opens the game with Enter, waits until its page offers the
    build (`[PLAYER] ANDROID_GAME_PAGE ... build=offered`), presses Enter until the launcher asks to add it
    (`[PLAYER] ADD_BUILD_ASKED`), then chooses **Add**.
@@ -1189,7 +1191,8 @@ route built with it, and runs `tools/android_test_runner.py app-smoke` on an emu
 
 Every step waits for a state with a time limit. A crash or an "isn't responding" report of either process, a
 launcher process that ended, a named stop, or a limit that ran out fails the job. The last log lines about
-the app come first and the reason last; the whole log, a picture after each step and the list of the app's files are the artifact
+the app come first and the reason last. The whole log, the first start's log, a picture after each step and lists of the
+app's folders with their owners and rights are the artifact
 `android-smoke-evidence` (14 days).
 
 **What it runs on.** The APK is arm64-v8a only. An emulator needs a processor of its image's own kind to use
