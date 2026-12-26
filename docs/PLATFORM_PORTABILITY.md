@@ -227,9 +227,51 @@ its host tests check. No disc title has booted from this route on a New 3DS or i
 emulator yet. The Old 3DS stop was seen only in an emulator, with the cube build; that is
 not a console measurement.
 
-The same target builds one disc the PC has already compiled. It reuses that disc's
-generated C and its flat image, and runs the title from the SD card. Pass the disc's
-validated title manifest (it must have a `disc` block) and its existing build directory:
+**From a game in Nakagawa.** One command builds a disc that Nakagawa already has and writes
+the files for the SD card:
+
+```sh
+python tools/nk_cli.py build-package <DISC_ID> --target n3ds --n3ds-sdl3 <folder>
+```
+
+It needs the tools of a PC build ([setup](SETUP.md)) and two things more, and downloads neither:
+
+- devkitPro with its **3DS Development** package. It is looked for in the folder `DEVKITPRO`
+  names, then where the installer puts it (`C:\devkitPro` on Windows, `/opt/devkitpro`
+  elsewhere). On Windows the installer sets `DEVKITPRO` to `/opt/devkitpro`, which is no
+  Windows folder; that value is skipped. devkitPro need not be on the search path, which stays
+  as it is: only the build's own processes get devkitPro's shell. Elsewhere the system's own
+  `awk`, `sha256sum` and the other shell tools are used.
+- SDL3 built for the 3DS as a static library: a folder with `include/SDL3/` and
+  `lib/libSDL3.a`, named by `--n3ds-sdl3` or `NK_N3DS_SDL3`. devkitPro has no such package.
+
+Make cannot carry a space in the name of either folder; such a folder is refused by name
+(`PACKAGE_UNSUPPORTED_PATH`).
+
+The game's generated C is shared with the PC build, whose own package stays as it is
+(`tools/nk_core/n3ds_export.py`). The build folder is kept in
+`<user data>/cache/n3ds/<DISC_ID>/`, so a stopped build goes on where it was and a second one
+compiles only what changed. A new Nakagawa, SDL3 or devkitPro compiles everything again: their
+content is compared, not their file dates. The result is
+`<user data>/exports/n3ds/<DISC_ID>/sd/`: copy the `3ds` folder in it to the top of the SD
+card. The folder holds the disc image, the fonts and everything in the table below except the
+saves and the log, which the console writes. It is replaced as a whole, and only when the
+build has passed every check. Files you put in it yourself, such as saves copied back from the
+console, are taken along to the new one; `nakagawa-export.json` beside `sd` lists what the
+build wrote. If the computer went off while the folder was being replaced, the next build puts the
+last one back. If you have made the folder anew by then, the last one stays beside it as
+`.<DISC_ID>.previous-<number>`: the build log names it, and no build deletes it.
+Refusals have names ([failure codes](FAILURE_CODES.md)): a missing tool, a game that asks for the 64 MB of a
+later PSP, and a game whose program is too big are all refused before a file is written for
+the card. An enhanced or Ace build is refused too (`N3DS_EXPORT_STOCK_ONLY`).
+
+To compare two builds, compare the loaded sections of the ELF files, not a hash of the
+`.3dsx`: the packing order of its files differs between Windows and Linux.
+
+**From a build directory.** The same makefile target builds one disc the PC has already
+compiled. It reuses that disc's generated C and its flat image, and runs the title from the
+SD card. Pass the disc's validated title manifest (it must have a `disc` block) and its
+existing build directory:
 
 ```sh
 make -j4 -f mk/lite_3ds.mk LITE_TITLE=1 GAME_NAME=<game> BUILD_DIR=build/<game> \
@@ -243,8 +285,11 @@ stops by name before compiling when an input is wrong: `LITE_TITLE_MANIFEST_REQU
 `LITE_TITLE_GENERATED_INPUT_MISSING`, `LITE_TITLE_IMAGE_MISSING`,
 `LITE_TITLE_DISC_REQUIRED`, `LITE_TITLE_REVISIONS_UNSUPPORTED` (the build accepts one disc
 ID, so a manifest that lists compatible revisions is refused),
-`LITE_TITLE_IMAGE_BASE_UNSUPPORTED` or `LITE_TITLE_IMAGE_LAYOUT_INVALID`. `lite-3ds-image` then checks the memory budget with the
-title's own image, a 4 MiB linear heap and the VFPU tables (`LITE_MEMORY_BUDGET_EXCEEDED`).
+`LITE_TITLE_IMAGE_BASE_UNSUPPORTED` or `LITE_TITLE_IMAGE_LAYOUT_INVALID`. `lite-3ds-image` then checks two sizes.
+The linked program (code, data and bss) must fit between `0x00100000`, where the 3DS maps it,
+and `0x04000000`, where the heap starts: 66,060,288 bytes (`LITE_CODE_WINDOW_EXCEEDED`). The
+memory budget must hold with the title's own image, a 4 MiB linear heap and the VFPU tables
+(`LITE_MEMORY_BUDGET_EXCEEDED`).
 RomFS carries only the build record and the project's VFPU tables. The game's data stays
 on the SD card, in one folder per disc:
 

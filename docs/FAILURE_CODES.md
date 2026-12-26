@@ -252,6 +252,12 @@ Do not rename, remove or rewrite modules in the original image.
 | `ANDROID_EXPORT_STOCK_ONLY` | player | Build for Android makes the stock package only: the app imports no enhanced or Ace package. |
 | `BUILD_PACKAGE_FAILED` | report | The package could not be assembled. |
 | `ENHANCEMENT_UNAVAILABLE` | player | 60 FPS game logic is on for the game, but its enhancement package is missing or not valid. |
+| `N3DS_CODE_WINDOW_EXCEEDED` | route | Build for 3DS: the compiled game is bigger than the 63 MiB a 3DS program can have. No files are written for the SD card. |
+| `N3DS_DISC_UNREADABLE` | route | Build for 3DS: the disc image has no `PARAM.SFO`, or the game's title file names no disc. |
+| `N3DS_EXPORT_FILE_IN_THE_WAY` | route | Build for 3DS: a file or a link in the last export's folder is not from Nakagawa, and the new export cannot take it along to the same place. The last export stays as it was. Move the file the message names, then build again. |
+| `N3DS_EXPORT_STOCK_ONLY` | route | Build for 3DS: an enhanced or Ace build was asked for. A 3DS build makes the unchanged game only. |
+| `N3DS_MEMORY_BUDGET_EXCEEDED` | route | Build for 3DS: the program, the game's memory and the working memory together are more than a New 3DS gives a program. No files are written for the SD card. |
+| `N3DS_PSP_64M_RAM_REQUIRED` | route | Build for 3DS: the game asks for the 64 MB of memory of a later PSP. A 3DS build has room for 32 MB. Refused before anything is compiled. |
 | `TEXTURE_PACK_REFUSED` | player | The texture pack chosen for the game was not kept or not used: its folder or `textures.ini` cannot be read, its `[games]` section lists other games only or more than 64, its path is not a full UTF-8 path under 512 bytes, or 256 games already have one. A game whose stored pack no longer reads is never started with it: **Play without the pack** starts that run without it and keeps the choice. |
 | `PACKAGE_AMBIENT_ENHANCEMENT` | route | An enhancement setting from the environment would change the package; it must be explicit. |
 | `PACKAGE_BUILD_FAILED` | route, player | The package build failed; the problem report's reason gives the tool's message. |
@@ -444,6 +450,9 @@ Do not rename, remove or rewrite modules in the original image.
 | `LIBRARY_WRITE_FAILED` | player | The library could not be saved. |
 | `LINK_OPEN_FAILED` | player | A web link could not be opened in the browser. |
 | `MANIFEST_INVALID` | player | A prerequisite's pinned download entry (URL, size or SHA-256) is invalid. |
+| `N3DS_DEVKITPRO_INCOMPLETE` | route | Build for 3DS: devkitPro is there, but files of its 3DS Development package are missing. The message names them. |
+| `N3DS_DEVKITPRO_MISSING` | route | Build for 3DS: devkitPro, which compiles the game for the console, was found neither in the folder `DEVKITPRO` names nor where its installer puts it. Nakagawa does not download it. |
+| `N3DS_SDL3_MISSING` | route | Build for 3DS: no SDL3 built for the 3DS was named, or the named folder lacks its header or library. |
 | `NEWS_HTTP_STATUS` | player | The news host answered with an HTTP status other than 200. |
 | `NEWS_INVALID` | player | The news feed is not a valid project news file; nothing was changed. |
 | `NEWS_NOT_REACHED` | player | The news host did not answer. |

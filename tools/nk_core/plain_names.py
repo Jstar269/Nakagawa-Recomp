@@ -11,7 +11,9 @@ GCC itself, Python and the player read such names.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -68,11 +70,16 @@ class PlainNames:
     with mode 0o700, which on Windows gives access to its owner, the system and administrators
     only. The junctions go when the process ends. A process that was stopped leaves its folder.
     Each folder is noted in the user's temporary folder, and the next build removes the noted ones.
+
+    ``kept_for`` is a build folder that is kept, with these names in its files. Then the junctions
+    have the same names in every build: that folder's digest takes the place of the random part. It
+    is made anew each time, so one that somebody else made under that name is never used.
     """
 
     PREFIX = "nakagawa-build-"
 
-    def __init__(self) -> None:
+    def __init__(self, kept_for: Path | None = None) -> None:
+        self._kept_for = kept_for
         self._names: dict[str, Path] = {}
         self._folder: Path | None = None
         self._links = 0
@@ -109,7 +116,7 @@ class PlainNames:
                     raise OSError("that folder's own name is not plain")
                 for folder in left_over():
                     _remove(folder)
-                self._folder = Path(tempfile.mkdtemp(prefix=f"{self.PREFIX}{os.getpid()}-", dir=parent))
+                self._folder = self._make_folder(parent)
                 atexit.register(self.close)
                 note = _notes() / self._folder.name
                 note.parent.mkdir(exist_ok=True)
@@ -127,6 +134,16 @@ class PlainNames:
                 f"could not be made in {parent} ({exc.strerror or exc}). Use folders with plain "
                 "letters for Nakagawa and its data (--user-data-root).") from exc
         return link
+
+    def _make_folder(self, parent: Path) -> Path:
+        if self._kept_for is not None:
+            key = os.fsencode(os.path.normcase(os.path.abspath(self._kept_for)))
+            folder = parent / f"{self.PREFIX}for-{hashlib.sha256(key).hexdigest()[:16]}"
+            _remove(folder)  # left by a build of this folder that was stopped
+            with contextlib.suppress(FileExistsError):
+                folder.mkdir(mode=0o700)
+                return folder
+        return Path(tempfile.mkdtemp(prefix=f"{self.PREFIX}{os.getpid()}-", dir=parent))
 
     def close(self) -> None:
         if self._folder is not None:

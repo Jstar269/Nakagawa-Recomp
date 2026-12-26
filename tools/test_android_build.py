@@ -3627,7 +3627,7 @@ class AndroidPackageTargetTests(unittest.TestCase):
         help_text = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", "--help"],
             cwd=ROOT, capture_output=True, text=True, timeout=120, check=True).stdout
-        self.assertRegex(help_text, r"--target \{host,android\}")
+        self.assertRegex(help_text, r"--target \{host,android,n3ds\}")
         source = (ROOT / "tools" / "nk_cli.py").read_text(encoding="utf-8")
         self.assertIn('planner.extend(("--target", package_target))', source)
 

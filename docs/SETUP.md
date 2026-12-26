@@ -509,7 +509,8 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 | `logs/` | the player's, the games' and the builds' logs, in one folder | **Settings** opens it; delete what you like |
 
 A build that was stopped can also leave a small folder `nakagawa-build-…` in `C:\ProgramData`, if the user folder
-has a name such as `Łukasz` or `O'Brien`. It holds only links to folders, and the next such build removes it.
+has a name such as `Łukasz` or `O'Brien`. It holds only links to folders, and the next such build removes it. One
+from a 3DS build is named `nakagawa-build-for-…`, and the next 3DS build of the same game removes it.
 
 Before play, Nakagawa backs up the saves shown on the game's **Saves** page if they changed
 since the last automatic backup. On the shared Memory Stick these are only this game's saves,
@@ -1715,8 +1716,9 @@ On Windows, a folder with a letter outside plain ASCII, or with an apostrophe, a
 or cmd.exe takes for something else, gets a plain name for the build: `José`, `O'Brien` or `Łukasz`, for example
 ([#5618](https://github.com/Jstar269/Nakagawa-Recomp/issues/5618)). That is its 8.3 short name where it is plain,
 otherwise a junction in a new private folder `nakagawa-build-<process>-<random>` in `C:\ProgramData`, which goes at
-the end of the build. This covers the build tools, the source, the temporary folder and the output. If no other
-name can be made, the route stops with `PACKAGE_UNSUPPORTED_PATH` and names the folder.
+the end of the build. A 3DS build names that folder `nakagawa-build-for-<digest>`, the same for every build of a game, so
+that Make finds its earlier objects again. This covers the build tools, the source, the temporary folder and the
+output. If no other name can be made, the route stops with `PACKAGE_UNSUPPORTED_PATH` and names the folder.
 
 `assets/titles/hst-ucus98701.json` is the HST title manifest, part of the repository since 2026-10-27: it carries HST's guest-address runtime bindings, and a `GAME_NAME=hst` build refuses to compile without it rather than silently producing a runtime with every title binding disabled. See [`assets/titles/README.md`](../assets/titles/README.md).
 
