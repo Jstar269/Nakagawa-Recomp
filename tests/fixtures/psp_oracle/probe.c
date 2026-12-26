@@ -2987,11 +2987,12 @@ static int ge_reset_queues(GeIdleWait *after) {
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_CPU_TIMING
 /* GE teardown for every case that calls sceGuInit, on every path out of it.
  *
- * sceGuInit (PSPSDK src/gu/sceGuInit.c; pspsdk c3da4314, the PSPDEV v20261101
- * the probe links) creates the "SceGuSignal" event flag and registers
- * libpspgu's callbackSig and callbackFin with sceGeSetCallback.  Those handlers
- * are code in this PRX.  Only sceGuTerm (src/gu/sceGuTerm.c) removes them, by
- * sceKernelDeleteEventFlag and sceGeUnsetCallback.  A case that returns
+ * sceGuInit (PSPSDK src/gu/sceGuInit.c, as checked at pspsdk c3da4314; the
+ * file is unchanged in the pinned PSPDEV release) creates the "SceGuSignal"
+ * event flag and registers libpspgu's callbackSig and callbackFin with
+ * sceGeSetCallback.  Those handlers are code in this PRX.  Only sceGuTerm
+ * (src/gu/sceGuTerm.c) removes them, by sceKernelDeleteEventFlag and
+ * sceGeUnsetCallback.  A case that returns
  * without it leaves the GE driver holding handlers in memory the runner then
  * unloads, and the next GE interrupt runs freed code in interrupt context.
  *

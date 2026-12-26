@@ -4,15 +4,15 @@
   "source": {
     "project": "PSPSDK",
     "repository": "https://github.com/pspdev/pspsdk",
-    "commit": "687501d09733390ad75d855f73d69a0672b93a12",
+    "commit": "6958d673dc3f52e90c52e8f45ab079ec2941a04a",
     "license_expression": "BSD-3-Clause",
     "license_file": "LICENSE",
     "license_blob_sha1": "6a7c199bb9063529bbb70c1387122adf88c96c42",
     "delivery": {
       "lock": "assets/upstream/pspdev.lock.json",
-      "release": "v20261101",
+      "release": "v20261203",
       "archive_asset": "pspdev-ubuntu-latest-x86_64.tar.gz",
-      "archive_sha256": "5dc9d785a5fd490ee9d5204b90f715efb6c46940ba3944036bbef9c993c17713",
+      "archive_sha256": "31a0ce300f9d8551fb0687a6272459216015dbdfabc2ecbfddb1ac4ce1e7d6b0",
       "samples_root": "psp/sdk/samples"
     }
   },

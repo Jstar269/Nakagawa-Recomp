@@ -6,7 +6,7 @@
  "game_name": "synthetic",
   "executable": {
     "base": 142606336,
-    "entry": 142606572,
+    "entry": 142606672,
     "bss_metadata_source": "elf",
     "extra_executable_spans": []
   },
@@ -29,7 +29,7 @@
   "verification_profile": "synthetic-public",
   "runtime_bindings": {
     "schema_version": 1,
-    "fallback_entry": 142606572,
+    "fallback_entry": 142606672,
     "worker_thread_entry": 142614528,
     "launcher_thread_entry": 142618624
   },

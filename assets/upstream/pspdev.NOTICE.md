@@ -9,12 +9,12 @@ binary distribution.
 
 | Component | Repository | Pin | License disposition |
 | --- | --- | --- | --- |
-| PSPDEV distribution metadata | <https://github.com/pspdev/pspdev> | `v20261101` / `99dee465c534679f16cc7e0d9fc6a5b92d759d7d` | MIT |
-| PSPSDK | <https://github.com/pspdev/pspsdk> | `687501d09733390ad75d855f73d69a0672b93a12` | Root 3-clause BSD grant; `tools/PrxEncrypter` separately GPL-3.0-only |
+| PSPDEV distribution metadata | <https://github.com/pspdev/pspdev> | `v20261203` / `99dee465c534679f16cc7e0d9fc6a5b92d759d7d` | MIT |
+| PSPSDK | <https://github.com/pspdev/pspsdk> | `6958d673dc3f52e90c52e8f45ab079ec2941a04a` | Root 3-clause BSD grant; `tools/PrxEncrypter` separately GPL-3.0-only |
 | PSP toolchain driver | <https://github.com/pspdev/psptoolchain> | `57a4fc650324dea4637ea5ef9dfc2fc292c004f8` | `NOASSERTION` pending component-level SBOM review |
-| Allegrex toolchain scripts | <https://github.com/pspdev/psptoolchain-allegrex> | `a95b7da838d9f506656092c3e0232dcf50389d89` | `NOASSERTION`; fetched compiler components retain their own licenses |
+| Allegrex toolchain scripts | <https://github.com/pspdev/psptoolchain-allegrex> | `f1729ffa96dedcb05a3ecc4c00d1b794131cd6f2` | `NOASSERTION`; fetched compiler components retain their own licenses |
 | Extra toolchain scripts | <https://github.com/pspdev/psptoolchain-extra> | `b5f01b00e428a604832e0dfb4bfbb991d1397e3f` | `NOASSERTION` pending tool-level review |
-| PSP package recipes | <https://github.com/pspdev/psp-packages> | `7531e105c3c3af3ca689c7b59e1c3b5122bfeb12` | Per-package upstream review required |
+| PSP package recipes | <https://github.com/pspdev/psp-packages> | `c681a69060c40185b1e9d766726b95bb551215f3` | Per-package upstream review required |
 | PSPLINK USB | <https://github.com/pspdev/psplinkusb> | `v3.2.1` / `32f2fa9bca0259d68770b9678994e7ad2fd637c3` | BSD-3-Clause |
 
 ## Rules
@@ -29,6 +29,14 @@ binary distribution.
   output hash, expected result, and redistribution disposition.
 - The unresolved `NOASSERTION` entries are deliberate. This notice does not
   claim that the broader publication/SBOM gates are complete.
+
+## Packaged license notices in v20261203
+
+Of the 122 license and notice files compared with the official `v20261101` Ubuntu x86_64 release archive,
+only `psp/share/licenses/newlib/COPYING.NEWLIB` differs. The updated file adds a BSD-2-Clause notice for the
+m68k-atari-elf target. The archive carries the complete updated notice at that path
+(SHA-256 `f3afe48e4bc6ed8466a42e9dacb6be1d8f9cbf5aac15cb8e474a5ccde8b40ef6`).
+The notices reproduced below still match the archive.
 
 ## Packaged license notices in v20261101
 
