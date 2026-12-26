@@ -15611,6 +15611,80 @@ static int blx_onetoone(uint32_t filter, uint32_t wrap, int gpu, uint32_t *out) 
     return ok;
 }
 
+/* A two-texel texture, black and white, drawn 256 pixels wide with linear filtering: how many greys one row of it has. A PSP
+ * mixes in sixteenths, which gives 16. `way`: 0 a texture from the cache, 1 one with levels, 2 a picture the GPU drew. */
+static int exact_modes_greys(int way) {
+    uint32_t vaddr = 0x08060000u;
+    int seen[256] = { 0 }, greys = 0;
+    StpList l;
+    coherence_reset_targets();
+    memset(SR_HOST(0x04000000u), 0, 0x180000u);
+    sr_gpu_vram_dirty(0x04000000u, 0x180000u);
+    for (uint32_t i = 0; i < 64u * 64u; i++) ((uint32_t *)SR_HOST(BLX_TEX))[i] = i & 1u ? 0xFFFFFFFFu : 0xFF000000u;
+    sr_gpu_vram_dirty(BLX_TEX, 64u * 64u * 4u);
+    stp_begin(&l, 0x04000000u | (way == 2 ? BLX_DRAWN : 0u), 3u, 0);
+    stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x27, 0); stp_emit(&l, 0x28, 0);
+    if (way == 2) {
+        blx_texture(&l, BLX_TEX, 64u, 6u, 6u, 3u, 0u);
+        blx_sprite(&vaddr, 0u, 0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 0.0f, 64.0f, 64.0f);
+        stp_emit(&l, 0x01, vaddr & 0xFFFFFFu); stp_emit(&l, 0x04, (6u << 16) | 2u);
+        vaddr += 40u;
+        stp_emit(&l, 0x9C, 0u); stp_emit(&l, 0x9D, 512u | (0x04u << 16));
+    }
+    blx_texture(&l, way == 2 ? 0x04000000u | BLX_DRAWN : BLX_TEX, way == 2 ? 512u : 64u, 6u, 6u, 3u, 0x101u);
+    if (way == 1) {
+        stp_emit(&l, 0xA1, BLX_TEX & 0xFFFFFFu); stp_emit(&l, 0xA9, ((BLX_TEX >> 24) << 16) | 32u); stp_emit(&l, 0xB9, 5u | 5u << 8);
+        stp_emit(&l, 0xC2, 1u << 16); stp_emit(&l, 0xC6, 0x105u); stp_emit(&l, 0xC8, 1u);
+    }
+    blx_sprite(&vaddr, 0u, 0.5f, 0.5f, 1.5f, 1.5f, 0.0f, 0.0f, 256.0f, 16.0f);
+    stp_emit(&l, 0x01, vaddr & 0xFFFFFFu); stp_emit(&l, 0x04, (6u << 16) | 2u);
+    stp_emit(&l, 0xC2, 0u); stp_emit(&l, 0xC6, 0u); stp_emit(&l, 0xC8, 0u); stp_emit(&l, 0x1E, 0);
+    stp_end(&l);
+    if (ge_run_list(0x08040000u, 0) != 0 || !hook_vram_read(0x04000000u, 512u * 16u * 4u)) return -1;
+    for (uint32_t x = 0; x < 256u; x++) greys += !seen[((const uint32_t *)SR_HOST(0x04000000u))[8u * 512u + x] & 255u]++;
+    return greys;
+}
+
+/* exact-modes (#6099): psp_exact's three cases. Authentic has a PSP's 16 greys at every render scale, Enhanced has them at 1x
+ * and a smooth gradient above it; and the host twin is asked for its own scale, not the guest picture's. A drawn picture above 1x is
+ * drawn finer itself, so its gradient is shorter: 16 greys at most, and several times as many in Enhanced. */
+static int coherence_run_exact_modes(void) {
+    const char *name = "exact-modes";
+    static const char *const way_name[3] = { "a texture", "a texture with levels", "a drawn picture" };
+    const int ace = g_ace_on, tscale = s_tscale;
+    GeState saved = *s_ge;
+    int ok = 1, greys[2][3] = { { 0 } };
+    for (int enhanced = 0; ok && enhanced < 2; enhanced++) {
+        g_ace_on = enhanced;
+        for (int scale = 1; ok && scale <= 4; scale++) {
+            Batch b;
+            PushPC pc;
+            memset(&b, 0, sizeof b);
+            b.pc.bl[0] = (int32_t)(enhanced ? 0u : BL_FINER);
+            s_tscale = scale;
+            twin_pc(&b, &pc);
+            ok = pc.bl[1] == scale && (((uint32_t)pc.bl[0] & BL_FINER) != 0u) == (enhanced && scale > 1);
+            if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: FAIL a twin at %dx, %s: %s\n", name, scale, enhanced ? "Enhanced" : "Authentic",
+                             enhanced && scale > 1 ? "exact" : "finer than a PSP");
+        }
+        s_tscale = tscale;
+        for (int way = 0; ok && way < 3; way++) {
+            s_tmpl_ok = 0;
+            const int n = greys[enhanced][way] = exact_modes_greys(way);
+            const int smooth = enhanced && s_scale > 1, drawn = way == 2 && s_scale > 1;
+            ok = smooth ? n >= (drawn ? 3 * greys[0][way] : 64) : drawn ? n > 1 && n <= 16 : n == 16;
+            if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s, linear, in %s at %dx: %d greys, want %s\n", name, way_name[way],
+                             enhanced ? "Enhanced" : "Authentic", s_scale, n, smooth ? "a smooth gradient" : "a PSP's sixteenths");
+        }
+    }
+    g_ace_on = ace; s_tscale = tscale; s_tmpl_ok = 0;
+    coherence_reset_targets();
+    *s_ge = saved;
+    if (ok) printf("gpu coherence selftest: PASS %-22s scale=%d greys in a gradient: Authentic %d, %d, %d; Enhanced %d, %d, %d\n", name, s_scale,
+                   greys[0][0], greys[0][1], greys[0][2], greys[1][0], greys[1][1], greys[1][2]);
+    return ok;
+}
+
 static int coherence_run_bilinear_exact(void) {
     const char *name = "bilinear-exact";
     if (s_scale != 1) {      /* the pixels read back lie half a device pixel off a PSP's centres */
@@ -22523,6 +22597,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "rtt-scale-offset") == 0) return coherence_run_rtt_scale_at(1);
         if (strcmp(only, "rtt-edge") == 0) return coherence_run_rtt_edge();
         if (strcmp(only, "bilinear-exact") == 0) return coherence_run_bilinear_exact();
+        if (strcmp(only, "exact-modes") == 0) return coherence_run_exact_modes();
         if (strcmp(only, "rtt-palette") == 0) return coherence_run_rtt_palette();
         if (strcmp(only, "rtt-depth-alias") == 0) return coherence_run_rtt_depth_alias();
         if (strcmp(only, "rtt-vram-view") == 0) return coherence_run_rtt_vram_view();
@@ -22713,6 +22788,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_rtt_scale_at(1)) ok = 0;
     if (!coherence_run_rtt_edge()) ok = 0;
     if (!coherence_run_bilinear_exact()) ok = 0;
+    if (!coherence_run_exact_modes()) ok = 0;
     if (!coherence_run_rtt_palette()) ok = 0;
     if (!coherence_run_rtt_depth_alias()) ok = 0;
     if (!coherence_run_rtt_1x_reads()) ok = 0;

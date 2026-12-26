@@ -521,7 +521,13 @@ sixteenths, cut to 8 bits, then the two results, cut again (`bilinear_mix`, `ge_
 PSP does (PSP-GE-EXACT-006: eight pictures of 65,536 pixels, compared by digest in `bilinear-exact` at 1x); a Vulkan
 sampler mixes all four at once and rounds as the GPU likes. The rule holds for every texture from the cache at the guest's own
 size, with its mip levels, and for a picture bound directly. Above 1x each device pixel mixes by it, at its own place, so there
-is no PSP picture to equal. Where one weight is 0 two texels are fetched, where both are, one; `SR_GPU_BILINEAR_READS=4` always
+is no PSP picture to equal.
+
+When it holds is one question, `psp_exact(scale)`: in Authentic always, in Enhanced at 1x. In Enhanced above 1x (the host twin asks for
+its own scale) the sampler blends at the coordinate itself, not cut to a sixteenth, so a small texture shown very large is a
+smooth gradient and not 16 steps; `exact-modes` counts them. The color test keeps the PSP's texel in either mode.
+
+Where one weight is 0 two texels are fetched, where both are, one; `SR_GPU_BILINEAR_READS=4` always
 fetches four unless both are 0, for the same picture at another cost, to measure on a card. A replacement of another size, a
 scaled copy, a host mip chain and a draw under Texture filtering (`tex_af_applies`) keep the sampler, which alone can filter
 anisotropically; `gpu-ace-selftest` holds that in pixels. `cfg.x` bits 3 to 7

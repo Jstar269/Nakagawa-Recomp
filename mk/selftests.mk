@@ -1647,6 +1647,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 		$(GPU_COHERENCE_LEG) --authentic --scale 1 --case "$$cell" || exit $$?; \
 	done
 	@export SR_GPU_BILINEAR_READS=4; $(GPU_COHERENCE_LEG) --case bilinear-exact
+	$(GPU_COHERENCE_RUN) --scale 2 --case exact-modes
+	$(GPU_COHERENCE_RUN) --scale 4 --case exact-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 4 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 2 --case target-rekey

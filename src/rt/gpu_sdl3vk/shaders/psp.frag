@@ -109,7 +109,8 @@ layout(push_constant) uniform PC {
     vec4  texsize;  /* xy = tex dimensions, zw = texel offset (render-target sub-rect); a render
                        target's texture size rides in texenv.a and fogcol.a (main) */
     ivec4 dith;     /* 4x4 GE dither matrix, one row per component, 4 x s8 packed per int */
-    ivec4 bl;       /* x = blend srcf | dstf<<8 | eq<<16 | logic op<<24 | logic on<<28,
+    ivec4 bl;       /* x = blend srcf | dstf<<8 | eq<<16 | logic op<<24 | logic on<<28 | finer than a PSP<<29
+                       (ge_gpu.c psp_exact: Enhanced above 1x),
                        y = render scale (>= 1),
                        z = stencil test (32768: the constant stencil), w = stencil ops |
                        alpha write mask<<24 */
@@ -312,9 +313,12 @@ void main() {
              * sixteenths of a copy texel; the coordinate still addresses guest texels. With
              * the bits clear, as for every guest texture and render target, nothing changes. */
             int tscale = ((flags >> 17) & 7) + 1;
+            /* Finer than a PSP: the sampler gets the coordinate itself and blends in its own small steps, so a
+             * texture shown very large has no visible ones. */
+            bool finer = ((pc.bl.x >> 29) & 1) != 0;
             if (tscale > 1) uv *= float(tscale);
             if ((flags & 64) != 0) uv = floor(uv) + vec2(0.5);
-            else uv = floor((uv - vec2(0.5)) * 16.0) / 16.0 + vec2(0.5);
+            else if (!finer) uv = floor((uv - vec2(0.5)) * 16.0) / 16.0 + vec2(0.5);
             if (tscale > 1) uv /= float(tscale);
             /* A render target bound directly (ge_gpu.c build_state, #2052) is a texture inside the
              * target's 512 x 272 image at texel offset texsize.zw. texenv.a and fogcol.a carry the
@@ -339,7 +343,7 @@ void main() {
             bool rtt_seam = false, rtt_near = false, rtt_one = false;
             /* A texture from the cache at the guest's own size is filtered here as ge.c filters it. A
              * replacement of another size, a scaled copy and a host chain keep the sampler. */
-            bool exact = !rtt_box && ((pc.cfg.x >> 7) & 1) != 0 && tscale == 1 && (flags & 8388608) == 0 &&
+            bool exact = !finer && !rtt_box && ((pc.cfg.x >> 7) & 1) != 0 && tscale == 1 && (flags & 8388608) == 0 &&
                          textureSize(u_tex, 0) == min(ivec2(pc.texsize.xy), ivec2(512));
             ivec2 rtt_c0 = ivec2(0), rtt_c1 = ivec2(0);
             vec2 rtt_f = vec2(0.0), rtt_gdx = vec2(0.0), rtt_gdy = vec2(0.0);
@@ -366,7 +370,7 @@ void main() {
                     vec2 lo = vec2(0.5 / sc), hi = tsz - vec2(0.5 / sc);
                     uv = mix(uv - tsz * floor(uv / tsz), clamp(uv, lo, hi), clampm);
                     rtt_one = sc == 1.0;
-                    rtt_seam = !rtt_one;
+                    rtt_seam = !rtt_one && (!finer || mixed || any(lessThan(uv, lo)) || any(greaterThan(uv, hi)));
                     if (rtt_seam) {
                         vec2 n = tsz * sc, p = uv * sc - vec2(0.5), i0 = floor(p);
                         rtt_f = p - i0;
@@ -458,11 +462,11 @@ void main() {
                 /* Above 1x: the same rule between device texels. The guest coordinate is a whole
                  * number of sixteenths, so the weights are too. */
                 vec4 half_up = vec4(0.5);
-                t = vec4(bilinear_mix(ivec4(texelFetch(u_tex, ivec2(rtt_c0.x, rtt_c0.y), 0) * 255.0 + half_up),
-                                      ivec4(texelFetch(u_tex, ivec2(rtt_c1.x, rtt_c0.y), 0) * 255.0 + half_up),
-                                      ivec4(texelFetch(u_tex, ivec2(rtt_c0.x, rtt_c1.y), 0) * 255.0 + half_up),
-                                      ivec4(texelFetch(u_tex, ivec2(rtt_c1.x, rtt_c1.y), 0) * 255.0 + half_up),
-                                      ivec2(rtt_f * 16.0 + vec2(0.5))));
+                vec4 a = texelFetch(u_tex, ivec2(rtt_c0.x, rtt_c0.y), 0) * 255.0, b = texelFetch(u_tex, ivec2(rtt_c1.x, rtt_c0.y), 0) * 255.0;
+                vec4 c = texelFetch(u_tex, ivec2(rtt_c0.x, rtt_c1.y), 0) * 255.0, d = texelFetch(u_tex, ivec2(rtt_c1.x, rtt_c1.y), 0) * 255.0;
+                if (finer) t = mix(mix(a, b, rtt_f.x), mix(c, d, rtt_f.x), rtt_f.y);
+                else t = vec4(bilinear_mix(ivec4(a + half_up), ivec4(b + half_up), ivec4(c + half_up), ivec4(d + half_up),
+                                           ivec2(rtt_f * 16.0 + vec2(0.5))));
             }
             /* A direct bind read as CLUT32 (cfg.y bit 28, nearest only): the texel's four bytes are
              * the index, R lowest as in guest VRAM; cfg.x bits 3-7 hold CLUTFORMAT's shift, and
