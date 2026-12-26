@@ -2383,8 +2383,8 @@ static uint32_t ms0_parent_contained_check(const char *hp, const wchar_t *canoni
  *     inside the root that stays inside it keeps working; where it really lands is checked).
  * The rename then goes through the source handle to a bare leaf name relative to the folder
  * handle, so no folder of either path is resolved by name after its handle is checked. Only the
- * leaf itself is looked up, inside the pinned folder; an existing file there is replaced
- * (ReplaceIfExists), and a link planted at the leaf is the object replaced, never its target.
+ * leaf itself is looked up, inside the pinned folder; anything there already, a link included, is
+ * kept and refuses the rename (ReplaceIfExists is off, #5620).
  *
  * Win32 SetFileInformationByHandle rewrites a rename's name into a full path and refuses a
  * RootDirectory with ERROR_INVALID_PARAMETER, so the rename calls ntdll's NtSetInformationFile
@@ -2424,6 +2424,7 @@ typedef LONG(NTAPI *Ms0NtSetInformationFileFn)(HANDLE, Ms0NtIoStatusBlock *, PVO
 #define MS0_NT_STATUS_PENDING ((LONG)0x00000103L)
 #define MS0_NT_STATUS_NO_SUCH_FILE ((LONG)0xC000000FL)
 #define MS0_NT_STATUS_OBJECT_NAME_NOT_FOUND ((LONG)0xC0000034L)
+#define MS0_NT_STATUS_OBJECT_NAME_COLLISION ((LONG)0xC0000035L)
 #define MS0_NT_STATUS_OBJECT_PATH_NOT_FOUND ((LONG)0xC000003AL)
 
 static uint32_t ms0_rename_win32_error(DWORD err) {
@@ -2431,6 +2432,7 @@ static uint32_t ms0_rename_win32_error(DWORD err) {
 }
 
 static uint32_t ms0_rename_nt_status(LONG status) {
+    if (status == MS0_NT_STATUS_OBJECT_NAME_COLLISION) return 0x80010011u;
     return (status == MS0_NT_STATUS_NO_SUCH_FILE || status == MS0_NT_STATUS_OBJECT_NAME_NOT_FOUND ||
             status == MS0_NT_STATUS_OBJECT_PATH_NOT_FOUND) ? 0x80010002u : 0x80010005u;
 }
@@ -2516,7 +2518,7 @@ static uint32_t ms0_rename_nt(HANDLE src, HANDLE dir, const wchar_t *leaf) {
     if (total < sizeof(Ms0NtRenameInformation)) return 0x80010005u;
     Ms0NtRenameInformation *ri = (Ms0NtRenameInformation *)calloc(1, total);
     if (!ri) return 0x80010005u;
-    ri->ReplaceIfExists = TRUE;
+    ri->ReplaceIfExists = FALSE;   /* a PSP never replaces: a name taken since the check is refused too */
     ri->RootDirectory = dir;
     ri->FileNameLength = (ULONG)name_bytes;
     memcpy(ri->FileName, leaf, name_bytes);
@@ -2620,6 +2622,21 @@ static int io_path_device_known(const char *path) {
     return 0;
 }
 
+/* Where a PSP's sceIoRename puts `old_guest` when the game gives the new name `given`: in its own
+ * folder, under the last part of that name, whatever folder it names, one that is not there included
+ * (PSP-HLE-IO-NAMES-001 io-rename-*, #5620). The current directory plays no part in it either, so
+ * `given` is the game's own text. Another device is 0x80020322, and fatms0: is the same one as ms0:.
+ * 0 with the target's path in `target`, else the refusal. */
+static uint32_t io_rename_target(const char *old_guest, const char *given, char *target, size_t size) {
+    if (sr_ms0_classify(given, NULL) != SR_MS0_OWNED)
+        return io_path_device_known(given) ? IO_ERROR_CROSS_DEVICE : 0x80010016u;
+    const char *name = given, *folder_end = old_guest;
+    for (const char *c = given; *c; c++) if (*c == '/' || *c == '\\' || *c == ':') name = c + 1;
+    for (const char *c = old_guest; *c; c++) if (*c == '/' || *c == '\\' || *c == ':') folder_end = c + 1;
+    const int n = snprintf(target, size, "%.*s%s", (int)(folder_end - old_guest), old_guest, name);
+    return *name && n > 0 && (size_t)n < size ? 0u : 0x80010016u;
+}
+
 /* The next part of a path, past separators and "." parts: a PSP and Windows read DIR/./F as DIR/F
  * (#5619). */
 static const char *io_path_next_part(const char *path) {
@@ -2712,17 +2729,16 @@ static void io_memstick_follow_rename(const char *old_guest, const char *new_rel
     }
 }
 
-/* sceIoRename(oldname, newname). Both names resolve beneath the unified
- * Memory Stick root, never the disc. POSIX uses the descriptor-relative
- * renameat extension in vfs_contained.h; Windows keeps its verified-root
- * by-name checks, then renames the pinned source into the pinned destination
- * folder (ms0_rename_by_handle). Foreign devices and traversal fail closed
- * with EINVAL (0x80010016).
- *
- * A folder on POSIX follows the recorded PSP rule (PSP-HLE-IO-NAMES-001): it gets the last part
- * of the new name inside its own parent, whatever folder the new name gives; a name taken there,
- * its own included, is 0x80010011, and another device 0x80020322. Files, and folders on Windows,
- * still move to where the new name points (#5620). */
+/* sceIoRename(oldname, newname), for files and folders alike, as a PSP-3000 answered
+ * (PSP-HLE-IO-NAMES-001 io-rename-*, #5620; PSPAutotests io/file/rename and io/file/file record the
+ * same): the object gets the last part of the new name inside its own folder (io_rename_target). A
+ * name taken there, its own included and in any case, is 0x80010011 and both stay; a source that is
+ * not there is 0x80010002; another device is 0x80020322. Both given names wrong at once, an empty
+ * last part and a new name with ".." are not measured. The object resolves beneath the unified
+ * Memory Stick root, never the disc: POSIX uses the descriptor-relative rename in vfs_contained.h;
+ * Windows keeps its verified-root by-name checks, then renames the pinned source inside its pinned
+ * folder (ms0_rename_by_handle). A source on another device and traversal in its path fail closed
+ * with EINVAL (0x80010016). */
 #ifdef _WIN32
 #ifdef SR_HLE_THREAD_SELFTEST
 /* Test-only seam (#3743): runs once the by-name checks have passed and before the rename
@@ -2741,11 +2757,15 @@ static uint32_t h_IoRename(CpuState *s) {
     if (path_rc == 0u) path_rc = io_guest_path(A1, newpath, sizeof(newpath));
     if (path_rc != 0u)
         return io_path_error(path_rc, 0x80010016u);
-    if (sr_flash0_font_is_device_path(oldpath) || sr_flash0_font_is_device_path(newpath))
-        return sr_flash0_font_refuse_write(sr_flash0_font_is_device_path(oldpath) ? oldpath : newpath,
+    char given[256], target[sizeof(oldpath) + sizeof(given)];
+    if (!guest_cstr(A1, given, (int)sizeof(given))) return 0x80010016u;
+    if (sr_flash0_font_is_device_path(oldpath) || sr_flash0_font_is_device_path(given))
+        return sr_flash0_font_refuse_write(sr_flash0_font_is_device_path(oldpath) ? oldpath : given,
                                            "rename");
+    const uint32_t refused = io_rename_target(oldpath, given, target, sizeof(target));
+    if (refused) return refused;
     char *old_hp = host_path_alloc(oldpath);
-    char *new_hp = host_path_alloc(newpath);
+    char *new_hp = host_path_alloc(target);
     if (!old_hp || !new_hp) {
         free(old_hp);
         free(new_hp);
@@ -2773,14 +2793,15 @@ static uint32_t h_IoRename(CpuState *s) {
         free(new_hp);
         return 0x80010005u;
     }
-    WIN32_FILE_ATTRIBUTE_DATA fad;
-    if (GetFileAttributesExW(w_new, GetFileExInfoStandard, &fad) &&
-        (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+    /* A name that is taken, by a file or a folder and its own name in any case included, is refused; a
+     * source that is not there answers for itself below. */
+    if (GetFileAttributesW(w_new) != INVALID_FILE_ATTRIBUTES &&
+        GetFileAttributesW(w_old) != INVALID_FILE_ATTRIBUTES) {
         free(w_old);
         free(w_new);
         free(old_hp);
         free(new_hp);
-        return 0x80010015u;
+        return 0x80010011u;
     }
     /* The checks above classify the guest error. ms0_rename_by_handle then pins the source and
      * the destination's folder by handle and checks where each really is, so a folder swapped
@@ -2791,7 +2812,7 @@ static uint32_t h_IoRename(CpuState *s) {
 #endif
     uint32_t moved = ms0_rename_by_handle(w_old, w_new, canonical);
     const char *new_rel = NULL;
-    if (moved == 0u && sr_ms0_classify(newpath, &new_rel) == SR_MS0_OWNED)
+    if (moved == 0u && sr_ms0_classify(target, &new_rel) == SR_MS0_OWNED)
         io_memstick_follow_rename(oldpath, new_rel);
     free(w_old);
     free(w_new);
@@ -2850,68 +2871,30 @@ static uint32_t h_IoMkdir(CpuState *s) {
 #endif /* _WIN32 */
 
 #ifndef _WIN32
-#ifdef SR_CD_BACKEND_POSIX_AT
-/* sceIoRename of a folder. 1 with *result set when old_rel (old_guest) is a folder, 0 when it is
- * not. new_guest is the new name; one without a device is as the game gave it, without the current
- * directory, since it names no other device and only its last part counts. */
-static int ms0_posix_rename_folder(const char *old_guest, const char *old_rel,
-                                   const char *new_guest, uint32_t *result) {
-    char new_rel[SR_CD_REL_MAX], moved_rel[SR_CD_REL_MAX + SR_CD_NAME_MAX];
-    sr_cd_root root;
-    if (ms0_posix_root_open(&root) != SR_CD_OK) return 0;
-    if (sr_cd_dir_is_contained(&root, old_rel) != SR_CD_OK) {
-        sr_cd_root_close(&root);
-        return 0;
-    }
-    if (sr_ms0_classify(new_guest, NULL) != SR_MS0_OWNED && io_path_device_known(new_guest)) {
-        *result = IO_ERROR_CROSS_DEVICE;
-    } else {
-        sr_cd_status st = ms0_posix_guest_relpath(new_guest, new_rel, sizeof(new_rel));
-        if (st == SR_CD_OK) {
-            const char *slash = strrchr(new_rel, '/'), *own = strrchr(old_rel, '/');
-            const char *name = slash ? slash + 1 : new_rel;
-            st = sr_cd_rename_dir(&root, old_rel, name);
-            if (st == SR_CD_OK) {
-                snprintf(moved_rel, sizeof(moved_rel), "%.*s%s",
-                         own ? (int)(own - old_rel) + 1 : 0, old_rel, name);
-                io_memstick_follow_rename(old_guest, moved_rel);
-            }
-        }
-        *result = ms0_posix_psp_error(st);
-    }
-    sr_cd_root_close(&root);
-    return 1;
-}
-#endif
-
 static uint32_t h_IoRename(CpuState *s) {
     sr_savestate_user_write("sceIoRename");
-    char old_guest[256], new_guest[256];
+    char old_guest[256], new_guest[256], given[256], target[sizeof(old_guest) + sizeof(given)];
     char old_rel[SR_CD_REL_MAX], new_rel[SR_CD_REL_MAX];
     uint32_t path_rc = io_guest_path(A0, old_guest, sizeof(old_guest));
     if (path_rc == 0u) path_rc = io_guest_path(A1, new_guest, sizeof(new_guest));
     if (path_rc != 0u)
         return io_path_error(path_rc, ms0_posix_psp_error(SR_CD_INVALID_PATH));
+    if (!guest_cstr(A1, given, (int)sizeof(given))) return ms0_posix_psp_error(SR_CD_INVALID_PATH);
+    if (sr_flash0_font_is_device_path(old_guest) || sr_flash0_font_is_device_path(given))
+        return sr_flash0_font_refuse_write(sr_flash0_font_is_device_path(old_guest) ? old_guest : given,
+                                           "rename");
     sr_cd_status st = ms0_posix_guest_relpath(old_guest, old_rel, sizeof(old_rel));
-#ifdef SR_CD_BACKEND_POSIX_AT
-    char given[sizeof(new_guest)];
-    uint32_t folder_rc;
-    const int bare = guest_cstr(A1, given, (int)sizeof(given)) && !strchr(given, ':');
-    if (st == SR_CD_OK && (bare || !sr_flash0_font_is_device_path(new_guest)) &&
-        ms0_posix_rename_folder(old_guest, old_rel, bare ? given : new_guest, &folder_rc))
-        return folder_rc;
-#endif
-    if (sr_flash0_font_is_device_path(old_guest) || sr_flash0_font_is_device_path(new_guest))
-        return sr_flash0_font_refuse_write(
-            sr_flash0_font_is_device_path(old_guest) ? old_guest : new_guest, "rename");
-    if (st == SR_CD_OK)
-        st = ms0_posix_guest_relpath(new_guest, new_rel, sizeof(new_rel));
+    if (st != SR_CD_OK) return ms0_posix_psp_error(st);
+    const uint32_t refused = io_rename_target(old_guest, given, target, sizeof(target));
+    if (refused) return refused;
+    st = ms0_posix_guest_relpath(target, new_rel, sizeof(new_rel));
     if (st != SR_CD_OK) return ms0_posix_psp_error(st);
 
     sr_cd_root root;
     st = ms0_posix_root_open(&root);
     if (st == SR_CD_OK) {
-        st = sr_cd_rename_file(&root, old_rel, new_rel);
+        const char *slash = strrchr(new_rel, '/');
+        st = sr_cd_rename_leaf(&root, old_rel, slash ? slash + 1 : new_rel);
         sr_cd_root_close(&root);
         if (st == SR_CD_OK) io_memstick_follow_rename(old_guest, new_rel);
     }

@@ -39,8 +39,8 @@
  *                         (guest-I/O extension)
  *   sr_cd_rename_file    rename one regular file between root-relative paths
  *                         (POSIX guest-I/O extension)
- *   sr_cd_rename_dir     give one directory another name inside its own parent
- *                         (POSIX guest-I/O extension)
+ *   sr_cd_rename_leaf    give one file or directory another name inside its own
+ *                         parent, never over a name (POSIX guest-I/O extension)
  *   sr_cd_delete_file    delete one regular file; reject directories, links,
  *                         and special files (POSIX guest-I/O extension)
  *   sr_cd_spell          how the host spells an existing object (POSIX extension)
@@ -460,6 +460,17 @@ static inline int sr_cd_rel_split(const char *rel, char *parent, size_t pcap,
 /* ---- Layer C hook: declared here, defined by each backend --------------- */
 static inline int sr_cd_component_is_host_ok(const char *c, size_t len);
 
+/* ASCII letters only, whatever the process locale: no PSP record covers other letters. */
+static inline int sr_cd__ascii_ci_equal(const char *a, const char *b) {
+    for (;; a++, b++) {
+        unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
+        if (x >= 'A' && x <= 'Z') x = (unsigned char)(x + ('a' - 'A'));
+        if (y >= 'A' && y <= 'Z') y = (unsigned char)(y + ('a' - 'A'));
+        if (x != y) return 0;
+        if (x == '\0') return 1;
+    }
+}
+
 /* A caller-supplied NAME (a leaf to erase, or one component of rel): the
  * generic grammar and then this host's grammar. Both must pass. */
 static inline int sr_cd_name_is_acceptable(const char *name, size_t len) {
@@ -852,17 +863,6 @@ static inline int sr_cd_component_is_host_ok(const char *c, size_t len) {
  * ELOOP, not a redirect. */
 static inline int sr_cd__at_open_dir(int parent, const char *comp) {
     return openat(parent, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-}
-
-/* ASCII letters only, whatever the process locale: no PSP record covers other letters. */
-static inline int sr_cd__ascii_ci_equal(const char *a, const char *b) {
-    for (;; a++, b++) {
-        unsigned char x = (unsigned char)*a, y = (unsigned char)*b;
-        if (x >= 'A' && x <= 'Z') x = (unsigned char)(x + ('a' - 'A'));
-        if (y >= 'A' && y <= 'Z') y = (unsigned char)(y + ('a' - 'A'));
-        if (x != y) return 0;
-        if (x == '\0') return 1;
-    }
 }
 
 /* The Memory Stick's case rule: list the directory `dir_fd` already names and put into `name`
@@ -1398,13 +1398,13 @@ static inline sr_cd_status sr_cd_rename_file(const sr_cd_root *root,
     return sr_cd_rename_file_ex(root, old_rel, new_rel, 1);
 }
 
-/* Give one directory another name inside the parent it is in, open files and all. This is what a
- * PSP's sceIoRename does with a folder (PSP-HLE-IO-NAMES-001 io-rename-dir, -dir-back and
- * -dir-self): only the last part of a new name counts, so there is no destination directory and no
- * way to move a folder into itself. A name an entry of that parent already has, in any case and
- * its own name included, is SR_CD_ALREADY_EXISTS. Checked and then renamed, as above. */
-static inline sr_cd_status sr_cd_rename_dir(const sr_cd_root *root, const char *rel,
-                                            const char *new_name) {
+/* Give one file or directory another name inside the parent it is in, open files and all. This is
+ * what a PSP's sceIoRename does (PSP-HLE-IO-NAMES-001 io-rename-*): only the last part of a new name
+ * counts, so there is no destination directory and no way to move a folder into itself. A name an
+ * entry of that parent already has, in any case and its own name included, is SR_CD_ALREADY_EXISTS;
+ * a source that is not there is SR_CD_NOT_FOUND first. Checked and then renamed, as above. */
+static inline sr_cd_status sr_cd_rename_leaf(const sr_cd_root *root, const char *rel,
+                                             const char *new_name) {
     char parent_rel[SR_CD_REL_MAX], leaf[SR_CD_NAME_MAX], taken[SR_CD_NAME_MAX];
     if (!root || root->fd < 0) return SR_CD_NOT_CONTAINED;
     if (!sr_cd_rel_split(rel, parent_rel, sizeof(parent_rel), leaf, sizeof(leaf)) ||
@@ -1413,15 +1413,14 @@ static inline sr_cd_status sr_cd_rename_dir(const sr_cd_root *root, const char *
     int parent_fd = -1;
     sr_cd_status st = sr_cd__at_walk(root->fd, parent_rel, &parent_fd);
     if (st != SR_CD_OK) return st;
-    int dir_fd = sr_cd__at_enter_dir(parent_fd, leaf); /* a directory, and never through a link */
-    if (dir_fd < 0) {
-        st = sr_cd__at_open_fail();
-        close(parent_fd);
-        return st;
-    }
-    close(dir_fd);
+    struct stat info;
     memcpy(taken, new_name, strlen(new_name) + 1u);
-    if (sr_cd__at_find(parent_fd, taken)) st = SR_CD_ALREADY_EXISTS;
+    if (fstatat(parent_fd, leaf, &info, AT_SYMLINK_NOFOLLOW) != 0 &&
+        !(sr_cd__at_respell(parent_fd, leaf) &&
+          fstatat(parent_fd, leaf, &info, AT_SYMLINK_NOFOLLOW) == 0))
+        st = sr_cd__at_open_fail();
+    else if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode)) st = SR_CD_NOT_CONTAINED; /* a link too */
+    else if (sr_cd__at_find(parent_fd, taken)) st = SR_CD_ALREADY_EXISTS;
     else if (errno != ENOENT) st = SR_CD_IO_ERROR;
     else if (renameat(parent_fd, leaf, parent_fd, new_name) != 0) st = sr_cd__at_open_fail();
     close(parent_fd);
@@ -2069,6 +2068,23 @@ static inline sr_cd_status sr_cd_rename_file(const sr_cd_root *root, const char 
     return sr_cd_rename_file_ex(root, src, dst, 0);
 }
 
+/* As the descriptor backend's, for a file; a folder is SR_CD_IS_DIRECTORY here. */
+static inline sr_cd_status sr_cd_rename_leaf(const sr_cd_root *root, const char *rel, const char *new_name) {
+    char to[SR_CD_REL_MAX], src[SR_CD_HOST_PATH_MAX];
+    if (!rel || !*rel || !new_name || !sr_cd_name_is_acceptable(new_name, strlen(new_name)))
+        return SR_CD_INVALID_PATH;
+    const char *slash = strrchr(rel, '/');
+    const int parent = slash ? (int)(slash - rel) + 1 : 0;
+    const int length = snprintf(to, sizeof(to), "%.*s%s", parent, rel, new_name);
+    if (length <= 0 || (size_t)length >= sizeof(to)) return SR_CD_INVALID_PATH;
+    struct stat info;
+    sr_cd_status st = sr_cd__fat_path(root, rel, src);
+    if (st == SR_CD_OK) st = sr_cd__fat_inspect(src, &info);
+    if (st != SR_CD_OK) return st;
+    if (sr_cd__ascii_ci_equal(rel, to)) return SR_CD_ALREADY_EXISTS;   /* its own name, in any case */
+    return sr_cd_rename_file_ex(root, rel, to, 0);
+}
+
 static inline sr_cd_status sr_cd_delete_dir_shallow(const sr_cd_root *root, const char *rel) {
     if (!rel || !*rel) return SR_CD_INVALID_PATH;
     DIR *dir = NULL;
@@ -2146,6 +2162,12 @@ static inline sr_cd_status sr_cd_mkdir_leaf(const sr_cd_root *root, const char *
 static inline sr_cd_status sr_cd_rename_file(const sr_cd_root *root,
                                               const char *old_rel, const char *new_rel) {
     (void)root; (void)old_rel; (void)new_rel;
+    return SR_CD_UNSUPPORTED_HOST;
+}
+
+static inline sr_cd_status sr_cd_rename_leaf(const sr_cd_root *root, const char *rel,
+                                             const char *new_name) {
+    (void)root; (void)rel; (void)new_name;
     return SR_CD_UNSUPPORTED_HOST;
 }
 

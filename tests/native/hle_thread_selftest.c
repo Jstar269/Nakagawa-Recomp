@@ -8414,7 +8414,7 @@ static void test_fd_namespace(void) {
     expect(fd_host_bytes_equal(rename_dst_host, rename_payload, sizeof(rename_payload) - 1u),
            "sceIoRename preserves file content at destination path");
 
-    /* 4. Rename with replace over existing destination */
+    /* 4. A name that is taken is refused, and both files stay (PSP-HLE-IO-NAMES-001 io-rename-taken, #5620) */
     static const char overwrite_src_guest[] = "ms0:/NAKAGAWA_OVERWRITE_SRC.TXT";
     static const uint8_t overwrite_payload[] = "OVERWRITE_PAYLOAD_NEW\n";
     char overwrite_src_host[256];
@@ -8434,42 +8434,39 @@ static void test_fd_namespace(void) {
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = rename_src_addr;
     cpu.r[5] = rename_dst_addr;
-    expect(sr_hle_test_io_rename(&cpu) == 0u,
-           "sceIoRename replacing existing destination file succeeds");
-    expect(nk_platform_path_missing(overwrite_src_host),
-           "sceIoRename source file removed after replace");
-    expect(fd_host_bytes_equal(rename_dst_host, overwrite_payload, sizeof(overwrite_payload) - 1u),
-           "sceIoRename replaced destination contains new payload");
+    expect(sr_hle_test_io_rename(&cpu) == 0x80010011u,
+           "sceIoRename onto an existing file returns 0x80010011");
+    expect(fd_host_bytes_equal(overwrite_src_host, overwrite_payload, sizeof(overwrite_payload) - 1u) &&
+               fd_host_bytes_equal(rename_dst_host, rename_payload, sizeof(rename_payload) - 1u),
+           "sceIoRename onto an existing file keeps both files");
+    nk_remove_utf8(overwrite_src_host);
 
-    /* 5. A rename that cannot complete leaves an existing destination alone. The Windows leg
-     * used to delete the destination before the move, so a missing source onto it, a rename
-     * onto itself and a case-only rename (the same file on NTFS) each lost the file. */
+    /* 5. A refused rename leaves an existing destination alone. The Windows leg once deleted the
+     * destination before the move, so a missing source onto it, a rename onto itself and a
+     * case-only rename (the same file on NTFS) each lost the file. */
     fd_guest_copy(rename_src_addr, rename_nonexist, sizeof(rename_nonexist));
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = rename_src_addr;
     cpu.r[5] = rename_dst_addr;
     expect(sr_hle_test_io_rename(&cpu) == 0x80010002u,
            "sceIoRename of a missing source onto an existing file returns 0x80010002");
-    expect(fd_host_bytes_equal(rename_dst_host, overwrite_payload, sizeof(overwrite_payload) - 1u),
+    expect(fd_host_bytes_equal(rename_dst_host, rename_payload, sizeof(rename_payload) - 1u),
            "sceIoRename of a missing source leaves the existing destination intact");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = rename_dst_addr;
     cpu.r[5] = rename_dst_addr;
-    expect(sr_hle_test_io_rename(&cpu) == 0u &&
-               fd_host_bytes_equal(rename_dst_host, overwrite_payload, sizeof(overwrite_payload) - 1u),
-           "sceIoRename of a file onto itself succeeds and keeps the file");
+    expect(sr_hle_test_io_rename(&cpu) == 0x80010011u &&
+               fd_host_bytes_equal(rename_dst_host, rename_payload, sizeof(rename_payload) - 1u),
+           "sceIoRename of a file onto itself is 0x80010011 and keeps the file");
     static const char rename_case_guest[] = "ms0:/nakagawa_renamed_result.txt";
-    char rename_case_host[256];
-    fd_host_path(rename_case_host, sizeof(rename_case_host), rename_case_guest);
     fd_guest_copy(rename_src_addr, rename_dst_guest, sizeof(rename_dst_guest));
     fd_guest_copy(rename_dst_addr, rename_case_guest, sizeof(rename_case_guest));
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = rename_src_addr;
     cpu.r[5] = rename_dst_addr;
-    expect(sr_hle_test_io_rename(&cpu) == 0u &&
-               fd_host_bytes_equal(rename_case_host, overwrite_payload, sizeof(overwrite_payload) - 1u),
-           "a case-only sceIoRename succeeds and keeps the file's bytes");
-    nk_remove_utf8(rename_case_host);
+    expect(sr_hle_test_io_rename(&cpu) == 0x80010011u &&
+               fd_host_bytes_equal(rename_dst_host, rename_payload, sizeof(rename_payload) - 1u),
+           "a case-only sceIoRename is 0x80010011 and keeps the file under its name");
     nk_remove_utf8(rename_dst_host);
 
     /* A synchronous write or read whose guest span leaves guest memory is 0x80010016, as
@@ -9545,6 +9542,72 @@ static void names_put_host(const char *host, const char *text) {
 }
 #endif
 
+/* #5620: a file's rename, as a PSP-3000 answered (PSP-HLE-IO-NAMES-001 io-rename-*). The file gets the last
+ * part of the new name in its own folder, whatever folder that name gives and wherever the current
+ * directory is; a name that is taken there is refused and both stay.
+ * Failing before: the file went where the new name pointed and replaced what was there.
+ * MUTANT: build the target from the new name's folder -- the bare, other-folder and missing-folder rows
+ *   fail. MUTANT: replace a taken file -- the taken rows fail. */
+static void test_ms0_file_rename_stays_in_its_folder(void) {
+    static const char ms_root[] = HLE_BUILD_ROOT "/hle_ms0_file_rename";
+    static const struct {
+        const char *cell, *to;
+        uint32_t want;
+    } rows[] = {
+        {"-bare: a bare name, not in the current directory", "C.TXT", 0u},
+        {"-path: a path in the file's own folder", "ms0:/N/C.TXT", 0u},
+        {"-other-dir: a path in another folder", "ms0:/N/D1/C.TXT", 0u},
+        {"-missing-dir: a path in a folder that is not there", "ms0:/N/NONE/C.TXT", 0u},
+        {"-fatms: the same device by its other name", "fatms0:/N/C.TXT", 0u},
+        {"-taken: a name a file of the folder has", "ms0:/N/B.TXT", 0x80010011u},
+        {"-taken-by-dir: a name a folder there has", "ms0:/N/D1", 0x80010011u},
+        {"-taken-here-only: taken in its own folder, free in the one named", "ms0:/N/D2/B.TXT", 0x80010011u},
+        {"a taken name in other case", "b.txt", 0x80010011u},
+        {"-self: its own name", "ms0:/N/A.TXT", 0x80010011u},
+        {"-self-lower: its own name in lower case", "ms0:/N/a.txt", 0x80010011u},
+        {"-device: another device", "host0:/nk_io_names.txt", 0x80020322u},
+        {"another device this runtime serves", "disc0:/C.TXT", 0x80020322u},
+    };
+    char what[200];
+    char *saved_ms = hle_test_env_save("SR_MEMSTICK");
+    nk_platform_remove_tree(ms_root, NULL);
+    nk_platform_mkdir_p(ms_root);
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    sr_hle_init();
+    expect(names_call(NAMES_MKDIR, "ms0:/N", 0777u, 0u) == 0u && names_call(NAMES_MKDIR, "ms0:/N/D1", 0777u, 0u) == 0u &&
+               names_call(NAMES_MKDIR, "ms0:/N/D2", 0777u, 0u) == 0u && names_write("ms0:/N/A.TXT", "a") &&
+               names_write("ms0:/N/B.TXT", "b") && names_write("ms0:/N/D1/B.TXT", "d1") &&
+               names_call(NAMES_CHDIR, "ms0:/N/D1", 0u, 0u) == 0u,
+           "the file-rename fixture is made");
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        const uint32_t got = names_rename("ms0:/N/A.TXT", rows[i].to);
+        const char *const now = rows[i].want == 0u ? "ms0:/N/C.TXT" : "ms0:/N/A.TXT";
+        snprintf(what, sizeof(what), "#5620 io-rename%s%s: 0x%08x (0x%08x)", rows[i].cell[0] == '-' ? "" : ": ",
+                 rows[i].cell, got, rows[i].want);
+        expect(got == rows[i].want && names_read_is(now, "a") && names_read_is("ms0:/N/B.TXT", "b") &&
+                   names_read_is("ms0:/N/D1/B.TXT", "d1") && names_spellings("ms0:/N", "a.txt") == (rows[i].want != 0u) &&
+                   names_spellings("ms0:/N/D1", "c.txt") == 0 && names_stat("ms0:/N/NONE") == 0x80010002u,
+               what);
+        if (got == 0u) (void)names_rename("ms0:/N/C.TXT", "A.TXT");
+    }
+    expect(names_rename("ms0:/N/NONE.TXT", "ms0:/N/C.TXT") == 0x80010002u &&
+               names_rename("ms0:/N/NONE.TXT", "ms0:/N/B.TXT") == 0x80010002u && names_read_is("ms0:/N/B.TXT", "b"),
+           "#5620 io-rename-missing: a missing file is 0x80010002, a taken name or not");
+    const uint32_t fd = names_call(NAMES_OPEN, "ms0:/N/A.TXT", NAMES_RDONLY, 0u);
+    expect(fd < 64u && names_rename("ms0:/N/A.TXT", "ms0:/N/C.TXT") == 0u &&
+               names_fd_call(NAMES_READ, fd, NAMES_DATA, 64u) == 1u && names_fd_call(NAMES_CLOSE, fd, 0u, 0u) == 0u &&
+               names_read_is("ms0:/N/C.TXT", "a"),
+           "#5620 io-rename-open: an open file can be renamed and is read on");
+    expect(names_write("ms0:/TOP.TXT", "t") && names_rename("ms0:/TOP.TXT", "ms0:/N/TOP2.TXT") == 0u &&
+               names_read_is("ms0:/TOP2.TXT", "t") && names_rename("ms0:/TOP2.TXT", "ms0:/N/") == 0x80010016u &&
+               names_read_is("ms0:/TOP2.TXT", "t"),
+           "#5620 a file at the top stays at the top, and a new name with no last part is refused");
+    (void)names_call(NAMES_CHDIR, "ms0:/", 0u, 0u);
+    nk_platform_remove_tree(ms_root, NULL);
+    hle_test_setenv("SR_MEMSTICK", saved_ms);
+    free(saved_ms);
+}
+
 /* #5623: on every host a Memory Stick name is found when it differs only in letter case, and a
  * folder can be renamed. */
 static void test_ms0_letter_case_and_folder_rename(void) {
@@ -9592,8 +9655,7 @@ static void test_ms0_letter_case_and_folder_rename(void) {
     expect(names_rename("ms0:/app/d2", "ms0:/App/D1") == 0u && names_read_is("ms0:/App/D1/A.TXT", "a") &&
                names_spellings("ms0:/App", "d2") == 0,
            "#5623 sceIoRename finds a folder whose name differs only in case");
-#ifndef _WIN32
-    /* The recorded rule for the new name; Windows keeps its own until #5620. */
+    /* The recorded rule for the new name, the same on every host (#5620). */
     expect(names_call(NAMES_CHDIR, "ms0:/App/D1", 0u, 0u) == 0u && names_rename("ms0:/App/D1", "D2") == 0u &&
                names_read_is("ms0:/App/D2/A.TXT", "a") && names_call(NAMES_CHDIR, "ms0:/", 0u, 0u) == 0u,
            "#5623 a folder renamed to a bare name stays in its own parent, not the current directory");
@@ -9625,6 +9687,7 @@ static void test_ms0_letter_case_and_folder_rename(void) {
                names_rename("ms0:/App/D1", "fatms0:/App/D2") == 0u && names_read_is("ms0:/App/D2/A.TXT", "a"),
            "#5623 a folder's new name on another device is 0x80020322, and fatms0: is the same device");
 
+#ifndef _WIN32
     /* Two host files that differ only in case, as someone's own copy can hold: the exact name. */
     char host[512];
     fd_host_path(host, sizeof(host), "ms0:/App/twin.txt");
@@ -10672,18 +10735,18 @@ static void test_ms0_rename_open_handle(void) {
            "#3743 sceIoRename of a missing source returns 0x80010002");
     ms0rn_put_guest("ms0:/A.BIN", "new");
     ms0rn_put_guest("ms0:/B.BIN", "old");
-    expect(ms0rn_rename("ms0:/A.BIN", "ms0:/B.BIN") == 0u && ms0rn_gone_guest("ms0:/A.BIN") &&
-               ms0rn_has_guest("ms0:/B.BIN", "new"),
-           "#3743 sceIoRename onto an existing file replaces it");
+    expect(ms0rn_rename("ms0:/A.BIN", "ms0:/B.BIN") == 0x80010011u && ms0rn_has_guest("ms0:/A.BIN", "new") &&
+               ms0rn_has_guest("ms0:/B.BIN", "old"),
+           "#5620 sceIoRename onto an existing file returns 0x80010011 and keeps both");
     ms0rn_mkdir_guest("ms0:/DDIR");
-    expect(ms0rn_rename("ms0:/B.BIN", "ms0:/DDIR") == 0x80010015u && ms0rn_has_guest("ms0:/B.BIN", "new"),
-           "#3743 sceIoRename onto an existing folder returns 0x80010015 and keeps the source");
+    expect(ms0rn_rename("ms0:/B.BIN", "ms0:/DDIR") == 0x80010011u && ms0rn_has_guest("ms0:/B.BIN", "old"),
+           "#5620 sceIoRename onto an existing folder returns 0x80010011 and keeps the source");
     ms0rn_mkdir_guest("ms0:/F1");
     ms0rn_mkdir_guest("ms0:/F2");
     ms0rn_put_guest("ms0:/F1/M.BIN", "across");
     expect(ms0rn_rename("ms0:/F1/M.BIN", "ms0:/F2/N.BIN") == 0u && ms0rn_gone_guest("ms0:/F1/M.BIN") &&
-               ms0rn_has_guest("ms0:/F2/N.BIN", "across"),
-           "#3743 sceIoRename across folders moves the file");
+               ms0rn_has_guest("ms0:/F1/N.BIN", "across") && ms0rn_gone_guest("ms0:/F2/N.BIN"),
+           "#5620 sceIoRename to a path in another folder renames the file in its own");
     ms0rn_put_guest("ms0:/F1/K.BIN", "inside");
     expect(ms0rn_rename("ms0:/F1", "ms0:/F3") == 0u && ms0rn_gone_guest("ms0:/F1") &&
                ms0rn_has_guest("ms0:/F3/K.BIN", "inside"),
@@ -10709,8 +10772,7 @@ static void test_ms0_rename_open_handle(void) {
         cpu.r[4] = fd;
         if (fd < 64u) (void)sr_hle_test_io_close(&cpu);
     }
-    /* A read-only destination is refused with 0x80010005 (MoveFileExW answered
-     * ERROR_ACCESS_DENIED here too) and both files keep their bytes. */
+    /* A read-only file has its name like any other, and both files keep their bytes. */
     {
         char ro_host[512];
         ms0rn_put_guest("ms0:/RS.BIN", "rs");
@@ -10718,8 +10780,8 @@ static void test_ms0_rename_open_handle(void) {
         fd_host_path(ro_host, sizeof ro_host, "ms0:/RO.BIN");
         expect(SetFileAttributesA(ro_host, FILE_ATTRIBUTE_READONLY) != 0, "#3743 read-only fixture");
         uint32_t rc = ms0rn_rename("ms0:/RS.BIN", "ms0:/RO.BIN");
-        expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/RS.BIN", "rs") && ms0rn_has(ro_host, "ro"),
-               "#3743 sceIoRename onto a read-only file returns 0x80010005 and changes nothing");
+        expect(rc == 0x80010011u && ms0rn_has_guest("ms0:/RS.BIN", "rs") && ms0rn_has(ro_host, "ro"),
+               "#5620 sceIoRename onto a read-only file returns 0x80010011 and changes nothing");
         SetFileAttributesA(ro_host, FILE_ATTRIBUTE_NORMAL);
     }
     /* A source another handle holds without delete sharing cannot be opened for the rename:
@@ -10737,8 +10799,7 @@ static void test_ms0_rename_open_handle(void) {
                "#3743 sceIoRename of a source held without delete sharing returns 0x80010005 and "
                "changes nothing");
     }
-    /* Replacing a destination the guest still holds open is refused with 0x80010005 (the
-     * MoveFileExW route answered ERROR_ACCESS_DENIED too) and both files keep their bytes. */
+    /* So has a file the guest holds open. */
     {
         CpuState cpu;
         ms0rn_put_guest("ms0:/OPENDST.BIN", "dst");
@@ -10748,9 +10809,9 @@ static void test_ms0_rename_open_handle(void) {
         uint32_t fd = sr_hle_test_io_open(&cpu);
         expect(fd >= 3u && fd < 64u, "#3743 the open-destination fixture opens");
         uint32_t rc = ms0rn_rename("ms0:/OPENSRC.BIN", "ms0:/OPENDST.BIN");
-        expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/OPENSRC.BIN", "src") &&
+        expect(rc == 0x80010011u && ms0rn_has_guest("ms0:/OPENSRC.BIN", "src") &&
                    ms0rn_has_guest("ms0:/OPENDST.BIN", "dst"),
-               "#3743 sceIoRename onto a file the guest holds open returns 0x80010005 and keeps both");
+               "#5620 sceIoRename onto a file the guest holds open returns 0x80010011 and keeps both");
         memset(&cpu, 0, sizeof cpu);
         cpu.r[4] = fd;
         if (fd < 64u) (void)sr_hle_test_io_close(&cpu);
@@ -10777,14 +10838,14 @@ static void test_ms0_rename_open_handle(void) {
                "#3743 sceIoRename of a non-ASCII source moves it");
         free(uni_host);
     }
-    /* A case-only rename changes the spelling the directory stores (checked by enumeration,
-     * which a case-insensitive lookup could not tell apart). */
+    /* A case-only rename is a rename to its own name: refused, and the directory keeps the spelling
+     * (checked by enumeration, which a case-insensitive lookup could not tell apart). */
     {
         ms0rn_put_guest("ms0:/CASEONE.BIN", "case");
-        expect(ms0rn_rename("ms0:/CASEONE.BIN", "ms0:/caseone.bin") == 0u &&
-                   ms0rn_stored(ms_root, L"caseone.bin") && !ms0rn_stored(ms_root, L"CASEONE.BIN") &&
-                   ms0rn_has_guest("ms0:/caseone.bin", "case"),
-               "#3743 a case-only sceIoRename stores the new spelling and keeps the bytes");
+        expect(ms0rn_rename("ms0:/CASEONE.BIN", "ms0:/caseone.bin") == 0x80010011u &&
+                   ms0rn_stored(ms_root, L"CASEONE.BIN") && !ms0rn_stored(ms_root, L"caseone.bin") &&
+                   ms0rn_has_guest("ms0:/CASEONE.BIN", "case"),
+               "#5620 a case-only sceIoRename returns 0x80010011 and keeps the stored spelling");
     }
     /* Destination names the guest-path policy refuses never reach the rename: 0x80010016, the
      * source stays. */
@@ -10821,9 +10882,10 @@ static void test_ms0_rename_open_handle(void) {
         fprintf(stderr, "SKIP: #3743 sceIoRename folder-link cases need mklink /J (NTFS); 4 case(s) not run\n");
     } else {
         RemoveDirectoryA(probe);
-        char out_secret[600], out_in[600];
+        char out_secret[600], out_in[600], out_in2[600];
         snprintf(out_secret, sizeof out_secret, "%s/SECRET.BIN", outside);
         snprintf(out_in, sizeof out_in, "%s/IN.BIN", outside);
+        snprintf(out_in2, sizeof out_in2, "%s/IN2.BIN", outside);
         ms0rn_put(out_secret, "secret");
         fd_host_path(host, sizeof host, "ms0:/JSRC");
         expect(ms0rn_junction(host, outside), "#3743 a folder link planted inside the Memory Stick");
@@ -10831,12 +10893,12 @@ static void test_ms0_rename_open_handle(void) {
                    ms0rn_has(out_secret, "secret") && ms0rn_gone_guest("ms0:/STOLEN.BIN"),
                "#3743 sceIoRename out of a folder link leading outside returns 0x80010016");
         ms0rn_put_guest("ms0:/IN.BIN", "in");
-        expect(ms0rn_rename("ms0:/IN.BIN", "ms0:/JSRC/IN.BIN") == 0x80010016u &&
-                   ms0rn_has_guest("ms0:/IN.BIN", "in") && nk_platform_path_missing(out_in),
-               "#3743 sceIoRename into a folder link leading outside returns 0x80010016");
+        expect(ms0rn_rename("ms0:/IN.BIN", "ms0:/JSRC/IN2.BIN") == 0u && ms0rn_has_guest("ms0:/IN2.BIN", "in") &&
+                   nk_platform_path_missing(out_in) && nk_platform_path_missing(out_in2),
+               "#5620 a new name in a folder link leading outside renames the file where it is");
         RemoveDirectoryA(host);
 
-        /* The source's folder becomes a link after the checks. */
+        /* The file's folder, the source's and the target's in one, becomes a link after the checks. */
         Ms0RenameSwap sw;
         memset(&sw, 0, sizeof sw);
         fd_host_path(sw.real, sizeof sw.real, "ms0:/RACE");
@@ -10845,36 +10907,16 @@ static void test_ms0_rename_open_handle(void) {
         ms0rn_mkdir_guest("ms0:/RACE");
         ms0rn_put_guest("ms0:/RACE/SECRET.BIN", "inside");
         sr_hle_test_set_rename_after_check(ms0rn_swap_hook, &sw);
-        uint32_t rc = ms0rn_rename("ms0:/RACE/SECRET.BIN", "ms0:/STOLEN.BIN");
+        uint32_t rc = ms0rn_rename("ms0:/RACE/SECRET.BIN", "ms0:/RACE/STOLEN.BIN");
         sr_hle_test_set_rename_after_check(NULL, NULL);
         if (!sw.made) {
             fprintf(stderr, "SKIP: #3743 swapped source-folder link case: the swap could not be made\n");
         } else {
             fprintf(stderr, "  #3743 rename through a swapped source folder answered 0x%08x\n", (unsigned)rc);
             expect(rc == 0x80010016u && ms0rn_has(out_secret, "secret") &&
-                       ms0rn_gone_guest("ms0:/STOLEN.BIN"),
+                       ms0rn_gone_guest("ms0:/RACE/STOLEN.BIN"),
                    "#3743 a source folder swapped for an outside link after the checks is refused "
                    "with 0x80010016 and nothing outside moves");
-        }
-        RemoveDirectoryA(sw.real);
-
-        /* The destination's folder becomes a link after the checks. */
-        memset(&sw, 0, sizeof sw);
-        fd_host_path(sw.real, sizeof sw.real, "ms0:/RACE2");
-        fd_host_path(sw.moved, sizeof sw.moved, "ms0:/RACE2_OLD");
-        snprintf(sw.outside, sizeof sw.outside, "%s", outside);
-        ms0rn_mkdir_guest("ms0:/RACE2");
-        sr_hle_test_set_rename_after_check(ms0rn_swap_hook, &sw);
-        rc = ms0rn_rename("ms0:/IN.BIN", "ms0:/RACE2/IN.BIN");
-        sr_hle_test_set_rename_after_check(NULL, NULL);
-        if (!sw.made) {
-            fprintf(stderr, "SKIP: #3743 swapped destination-folder link case: the swap could not be made\n");
-        } else {
-            fprintf(stderr, "  #3743 rename into a swapped destination folder answered 0x%08x\n", (unsigned)rc);
-            expect(rc == 0x80010016u && ms0rn_has_guest("ms0:/IN.BIN", "in") &&
-                       nk_platform_path_missing(out_in),
-                   "#3743 a destination folder swapped for an outside link after the checks is "
-                   "refused with 0x80010016 and nothing leaves the Memory Stick");
         }
         RemoveDirectoryA(sw.real);
     }
@@ -88361,6 +88403,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_main_function_exports_link_from_boot();
     test_umd_io_console_model();
     test_ms0_letter_case_and_folder_rename();
+    test_ms0_file_rename_stays_in_its_folder();
     test_ms0_remove_and_rmdir_results();
     test_ms0_unified_namespace();
 #ifdef _WIN32
