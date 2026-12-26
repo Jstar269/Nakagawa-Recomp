@@ -3225,22 +3225,20 @@ default until item 4 is met.
   Enhanced page and on each game's own page (section 10.9), so the library and each title can turn it on or off
   alone (section 11.2, item 2), and the launch line carries `sas=sinc` or `sas=off`. It stays off by default until
   the "nothing worse" runs below exist.
-- **The authentic path.** Without the item the mixer does not interpolate (a zero-order hold). Each output sample
-  plays the decoded sample at the voice's whole position. A 12-bit fraction then advances by the pitch (0x1000 is one
-  source sample per output sample). Above 0x1000 the voice skips samples with no low-pass filter, so it aliases.
-  Below 0x1000 it repeats them, so it carries images of its source band. A step that runs past the end of a 28-sample
-  VAG block lands on the next block's first sample, dropping the overshoot. This rule has been in the mixer since the
-  initial public export. It is not what a PSP does: PSP-SAS-003 shows one in-between value at pitch 0x1800
-  ([#5653](https://github.com/Jstar269/nakagawa-recomp/issues/5653)).
+- **The authentic path.** Without the item each output sample is on the straight line between two decoded samples, at
+  the voice's position, as on a PSP: PSP-SAS-003 shows one such value at pitch 0x1800
+  ([#5653](https://github.com/Jstar269/nakagawa-recomp/issues/5653)). A 12-bit fraction advances by the pitch
+  (0x1000 is one source sample per output sample). Above 0x1000 the voice skips samples with no low-pass filter, so
+  it aliases. Below 0x1000 it draws the line out, so weaker images of its source band remain. How a PSP rounds an
+  in-between value is not settled. Until #5653 the mixer held each sample.
 - **What changes.** A VAG voice's output samples are a Kaiser-windowed sinc (24 zero crossings, beta 7) evaluated at
   the voice's exact position, with a DC gain of exactly 1. Above a pitch of 0x1000 the cutoff drops by the pitch
   ratio, so the source is low-passed below the output's Nyquist frequency before it is decimated. The code is in
   `src/rt/hle_audio.c`, next to the authentic mixer, and `src/rt/sas_resample.h`. PCM and noise voices are mixed as
-  they are without the item: a PCM voice follows a pitch up to 0x1000 and holds each sample, and a noise voice ignores
-  the pitch.
+  they are without the item: a PCM voice follows a pitch up to 0x1000, and a noise voice ignores the pitch.
 - **Guest memory.** VRAM bytes are unchanged. The sample values the SAS core writes into the guest's output buffer
-  change: by the measurements below, the energy aliased above the output's Nyquist frequency falls by 25 to 30 dB,
-  and the images above the source's Nyquist frequency by 78 to 81 dB. A title that reads that buffer back (a level
+  change: by the measurements below, the energy aliased above the output's Nyquist frequency falls by 23 to 30 dB,
+  and the images above the source's Nyquist frequency by 64 to 73 dB. A title that reads that buffer back (a level
   meter, its own effect chain) sees those values. Every other guest-readable SAS result is unchanged: the voice's
   decode position, fraction, envelope, end of sample, end flags and the grain run the authentic statements in the
   authentic order.
@@ -3257,16 +3255,18 @@ default until item 4 is met.
   yet. The copy then mixes the stale bytes into the output samples at the end of the grain whose filter window
   reaches them. Only the mixed values are affected. The copy is discarded, so voice state never changes.
 - **Authentic stays byte-identical (section 11.2, item 1).** `hle-thread-selftest` plays a two-voice authentic run
-  (a loop, a key-off, an end of data) that must match a checksum taken from the mixer before #2054. Main's mixer
-  after the envelope change of #1296 gives the same checksum. A run switched on and then off gives it again, and a
+  (a loop, a key-off, an end of data) that must match a checksum. The one taken before #2054 held until the authentic mixer
+  itself changed to play a PSP's in-between samples and key-on delay (#5653). A run switched on and then off gives it again, and a
   mutant that only rounds the authentic mix differently is caught by that checksum alone.
 - **"Nothing worse" (section 11.2, item 4).** `hle-thread-selftest` plays synthetic VAG data through the guest
   calls, off and on, and fails without the item.
   - **Upward pitches.** A sweep lying wholly above the output's Nyquist frequency once pitched, so all of its
-    output is alias. At pitch 0x1800 the alias energy falls by 25.5 dB (floor 22), at 0x2A00 by 28.1 dB (floor 25)
-    and at 0x4000 by 29.8 dB (floor 26).
+    output is alias. Against a mixer that holds each sample, as the authentic one did until #5653, the alias energy
+    falls by 25.5 dB at pitch 0x1800 (floor 22), by 28.1 dB at 0x2A00 (floor 25) and by 29.8 dB at 0x4000 (floor 26).
+    Against the authentic mixer as it is now it falls by 22.9, 25.1 and 29.9 dB.
   - **Downward pitches.** An in-band sweep, measuring the share of energy above the source's Nyquist frequency at
-    that pitch, where only images land. It falls by 78.4 dB at 0x0B00 (floor 75) and 80.7 dB at 0x0800 (floor 77).
+    that pitch, where only images land. It falls by 78.4 dB at 0x0B00 (floor 75) and 80.7 dB at 0x0800
+    (floor 77) against held samples, and by 64.3 and 72.5 dB against the authentic mixer.
   - **Negative control.** A model of the authentic stepping replays the same stream. It matches the mixer within
     0.5 dB. On that model, linear interpolation and a 4-tap cubic reach at most 2.9 dB upward and 20.9 dB downward,
     so they fail every floor.

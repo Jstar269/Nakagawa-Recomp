@@ -1189,7 +1189,7 @@ class LiveManifestTests(unittest.TestCase):
             0x9EC3676A: (
                 "__sceSasSetADSRmode", "h_SasSetADSRmode", "NID_SAS_ADSR_SET_MODE", "sas_adsr_set_mode",
                 ("0x80420013", "top bit", "baseline's heights", "mask 1", "release-only mask",
-                 "0x00a76d9d", "0x00bf40cd", "224", "key-on delay"),
+                 "0x00a76d9d", "224", "key-on delay"),
             ),
             0x019B25EB: (
                 "__sceSasSetADSR", "h_SasSetADSR", "NID_SAS_ADSR_SET_RATES", "sas_adsr_set_rates",
@@ -1449,10 +1449,9 @@ class LiveManifestTests(unittest.TestCase):
                 self.assertIn(f"if (!{flag}) {{", handler_body)
                 self.assertIn(note, source)
         self.assertRegex(source, r"(?m)^    test_sas_core_with_mix_reports_each_refusal_once\(\);$")
-        # The record also names these handlers, or the probe calls them. They stay unreviewed: the mixer's
-        # values differ from the record (no key-on delay, no in-between sample, the rounding of a negative
-        # volume) and the document publishes no SetVoice, SetVoicePCM or SetPitch answer. The selftest
-        # prints each difference as a named deviation.
+        # The record also names these handlers, or the probe calls them. They stay unreviewed: the document
+        # publishes no SetVoice, SetVoicePCM or SetPitch answer, and how the mixer rounds an in-between sample
+        # is not settled by it. The selftest asserts the published values.
         for nid, name, handler in (
             (0x99944089, "__sceSasSetVoice", "h_SasSetVoice"),
             (0xAD84D37F, "__sceSasSetPitch", "h_SasSetPitch"),
@@ -1464,11 +1463,11 @@ class LiveManifestTests(unittest.TestCase):
                 self.assertEqual(self.regs[nid]["name"], name)
                 self.assertEqual(self.regs[nid]["handler"], handler)
                 self.assertEqual(self.regs[nid]["status"], "unreviewed")
-        for deviation in (
-            "KNOWN DEVIATION -0x1000 volume", "KNOWN DEVIATION %s starts with %u zero samples",
-            "KNOWN DEVIATION %s plays no in-between sample",
+        for asserted in (
+            'expect((uint16_t)at64 == SAS_MIX_INVERTED, what);', 'expect(zeros == SAS_MIX_PSP_ZEROS, what);',
+            'expect(in_between > 0u, "sas-mix-p-vag-1800-g*',
         ):
-            self.assertIn(deviation, source)
+            self.assertIn(asserted, source)
         # A PCM voice's pitch below 0x1000 is no deviation since #5633: the selftest asserts the cell.
         self.assertIn('expect(per_sample == 4, "sas-mix-p-pcm-0800-g*', source)
         self.assertRegex(source, r"(?m)^#define SAS_MIX_INVERTED[ \t]+0xf901u")

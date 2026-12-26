@@ -37,7 +37,7 @@
  * are left out; KeyOn enters the attack state directly, without PPSSPP's
  * STATE_KEYON / STATE_KEYON_STEP delay, because that delay belongs with the
  * mixer's key-on sample delay (the first 32 output samples after a key-on,
- * SasAudio.cpp MixVoice), which this runtime does not model yet; a voice that
+ * SasAudio.cpp MixVoice), which hle_audio.c keeps (SAS_KEY_ON_DELAY); a voice that
  * no envelope call has configured keeps this runtime's previous default curve
  * (sas_envelope_reset). That default departs from both references: PPSSPP
  * (SasAudio.h) and jpcsp (SoundVoice.java) start every rate and the sustain

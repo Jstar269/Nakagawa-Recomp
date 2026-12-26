@@ -1297,6 +1297,8 @@ typedef struct {
     SasEnvelope envelope;
     int env_level;
     int noise;                    /* 0..63 (noise clock) */
+    int delay;                    /* output samples until the sound starts (SAS_KEY_ON_DELAY) */
+    int prev;                     /* the source sample before the one the voice stands on, 0 at its start */
     int32_t noise_wait;           /* sas_noise_sample: counts down to the next step, */
     uint16_t noise_bits;          /* and the register whose value is heard */
     /* Ace Mode's sas=sinc only (host-side, never read otherwise): the decoded samples before
@@ -1415,6 +1417,8 @@ void sr_hle_test_sas_reset(void) {
     s_sas_loop_start_noted = 0;
     s_sas_key_before_source_noted = s_sas_set_while_playing_noted = 0;
 }
+/* The envelope cells count a curve's steps from the start of a grain: no key-on delay in front of them. */
+void sr_hle_test_sas_skip_key_on_delay(uint32_t voice) { s_sasv[voice].delay = 0; }
 #endif
 
 /* SR_SASLOG: decay-gated trace of KeyOn events and SAS mixer active-voice counts, to determine
@@ -1582,12 +1586,16 @@ static void sas_voice_data_ended(SasVoice *v) {
 /* Noise (#5864). A 16-bit register is heard as a signed sample. At each step it moves up one bit, and a 1 comes
  * in where an even number of the bits 0x4e00 is set. The clock value of __sceSasSetNoise sets the samples from
  * one step to the next: with R = 0x20000 >> (value / 4), it is R / (4 + value % 4), rounded down, plus 2. The
- * first step comes after half of R.
+ * first wait is half of R and 4 more, from the end of the key-on delay on.
  *
  * PSP-measured (PSP-SAS-008, sas-rest-noise-*): the values 0, 1, 8, 16, 24, 32, 40, 48, 56 and 63 give every
- * sample and every sum recorded over 66 grains (test_sas_noise_psp_sas_008); the runtime starts the voice 33
- * samples earlier (#1296). Inferred: the values in between, and that each voice has a register of its own, which
+ * sample and every sum recorded over 66 grains (test_sas_noise_psp_sas_008). Inferred: the values in between, and that each voice has a register of its own, which
  * a key-on starts anew; every record is of one voice after __sceSasInit. */
+/* The band-limited path's stream positions for one grain. Index 0 is the first sample the grain plays; base is the
+ * index of the current block's first sample and next that of the block after it; decoded counts the blocks the voice
+ * decoded during the grain, first is the output sample the voice starts at and played how many it has played. */
+typedef struct { int32_t base, next; int first, played, decoded; } SasRsGrain;
+
 static int32_t sas_noise_period(const SasVoice *v) { return 0x20000 >> (v->noise >> 2); }
 
 static int sas_noise_sample(SasVoice *v) {
@@ -1622,6 +1630,48 @@ static int sas_next_sample(SasVoice *v, int *sample) {
     return 1;
 }
 
+/* A sound starts 32 output samples after the grain that follows its key-on: until then the voice is silent and its
+ * envelope stands at 0. PSP-measured: 33 zeros, the 33rd because the line below starts at 0 (PSP-SAS-003, -005
+ * and -006), and 224 envelope steps in the first 256 samples (PSP-SAS-002, sas-adsr-expatk-h00). */
+#define SAS_KEY_ON_DELAY 32
+
+/* The voice's current source sample, as sas_next_sample; `grain` keeps the band-limited path's count of the
+ * blocks it decodes. */
+static void sas_rs_decoded(const SasVoice *v, SasRsGrain *g);
+static int sas_fetch_sample(SasVoice *v, SasRsGrain *grain, int *sample) {
+    const int decodes = v->type == SAS_VOICE_VAG && v->bufi >= v->bufn;
+    if (!sas_next_sample(v, sample)) return 0;
+    if (decodes && grain) sas_rs_decoded(v, grain);
+    return 1;
+}
+
+/* What a voice plays between two source samples: a straight line, at the fraction of its position. For a VAG it goes
+ * from the sample before to the current one. So a sound at pitch 0x1000 is heard one sample behind its position, and
+ * ends before its last sample, because there is none after it to draw the line to. PSP-measured: -1663 halfway between -1791 and
+ * -1535 at pitch 0x1800 (PSP-SAS-003), the climb from 0 at pitch 1 (PSP-SAS-008, sas-rest-pitch-one), and the missing
+ * last sample (PSP-SAS-006, sas-next-end). For PCM it goes from the current sample to the next: the ramp 0x1000 + 8 i
+ * is at i = 16 in output sample 48 (PSP-SAS-005, sas-key-play-pcm), and at pitch 0x0800 it rises 4 a sample
+ * (PSP-SAS-003). What follows the last PCM sample is not measured: the loop's first sample, or the last one held.
+ * The division cuts towards 0, which those rows fit; rounding to the nearest
+ * fits them too. */
+static int sas_between(const SasVoice *v, int sample) {
+    if (v->type == SAS_VOICE_NOISE) return sample;
+    if (v->type == SAS_VOICE_PCM) {
+        if (!v->frac) return sample;
+        const int loops = v->pcm_loop_start >= 0 && v->pcm_loop_start < (int)v->pcm_samples;
+        const uint32_t next = v->pcm_pos + 1u < v->pcm_samples ? v->pcm_pos + 1u
+                              : loops ? (uint32_t)v->pcm_loop_start : v->pcm_pos;
+        return sample + ((int16_t)MEM_R16(v->pcm + next * 2u) - sample) * (int)v->frac / 0x1000;
+    }
+    return v->prev + (sample - v->prev) * (int)v->frac / 0x1000;
+}
+
+/* A voice's sample on one side: the volume first, then the envelope, each rounded down. PSP-measured: 0x0700 at
+ * volume -0x1000 and height 0x3ff00000 is 0xf901 (PSP-SAS-003, sas-mix-v-e-*-m1000). */
+static int sas_side(int sample, int volume, int height) {
+    return (int)((((int64_t)sample * volume >> 12) * height) >> 30);
+}
+
 /* How far a voice moves through its source per output sample, 0x1000 = one source sample. A PCM
  * voice follows a pitch below 0x1000 and plays at 0x1000 above it. PSP-SAS-003 (PSP-3000, system
  * software 6.61; docs/HARDWARE_ORACLE.md) measures both sides: a PCM ramp of 8 per sample rises 4
@@ -1644,16 +1694,12 @@ static uint32_t sas_live_end_flags(void) {
 
 /* ---- pitch and resampling ------------------------------------------------------------------
  *
- * The authentic path (every run without Ace Mode's sas=sinc) does not interpolate: it is a
- * zero-order hold. Each output sample plays the decoded sample at the voice's whole position, then
- * a 12-bit fraction advances by the pitch (0x1000 = one source sample per output sample) and every
- * whole step moves to the next decoded sample. A pitch above 0x1000 skips samples with no low-pass
- * filter (aliasing), and one below repeats them (images of the source band). A step that runs past
- * the end of a 28-sample VAG block lands on the next block's first sample. A PCM voice steps the
- * same way but no faster than 0x1000 (sas_voice_step), and a noise voice ignores the pitch. Holding
- * a sample is not what a PSP does: PSP-SAS-003 has a VAG voice at pitch 0x1800 play -1663 between
- * -1791 and -1535. The published values do not say enough to replace the hold (#5653): which
- * position the first output sample has, and what plays at other fractions and in a PCM voice.
+ * The authentic path (every run without Ace Mode's sas=sinc) plays the straight line between two decoded
+ * samples (sas_between, #5653), as a PSP does. After each output sample a 12-bit fraction advances by the
+ * pitch (0x1000 = one source sample per output sample) and every whole step moves to the next decoded
+ * sample. A pitch above 0x1000 skips samples with no low-pass filter (aliasing), and one below draws the
+ * line out. A PCM voice steps the same way but no faster than 0x1000 (sas_voice_step), and a noise voice
+ * ignores the pitch.
  *
  * With sas=sinc (#2054, docs/ENHANCEMENT_CONTRACT.md section 10.7) a VAG voice runs the same loop:
  * its decode position, fraction, envelope, end of sample and end flags are the authentic ones. The
@@ -1666,11 +1712,6 @@ static int32_t s_rs_k[SAS_GRAIN_MAX];
 static uint16_t s_rs_frac[SAS_GRAIN_MAX];
 static int s_rs_env[SAS_GRAIN_MAX];
 static int16_t s_rs_out[SAS_GRAIN_MAX];
-
-/* Stream positions for one grain. Index 0 is the first sample the grain plays; base is the index
- * of the current block's first sample and next that of the block after it; decoded counts the
- * blocks the voice decoded during the grain. */
-typedef struct { int32_t base, next; int played, decoded; } SasRsGrain;
 
 #ifdef SR_HLE_THREAD_SELFTEST
 /* The most blocks one grain's lookahead decoded past the blocks the voice itself decoded. */
@@ -1685,17 +1726,20 @@ int sr_hle_test_sas_lookahead_lead(void) {
 static void sas_rs_begin(const SasVoice *v, SasRsGrain *g) {
     g->base = -v->bufi;
     g->next = v->bufi < v->bufn ? v->bufn - v->bufi : 0;
-    g->played = 0;
+    g->first = g->played = 0;
     g->decoded = 0;
 }
 
-/* Output sample i played the voice's current sample; decoded says a new block was decoded for it. */
-static void sas_rs_note(const SasVoice *v, SasRsGrain *g, int i, int decoded) {
-    if (decoded) { g->base = g->next; g->next = g->base + v->bufn; g->decoded++; }
-    s_rs_k[i] = g->base + v->bufi;
-    s_rs_frac[i] = (uint16_t)v->frac;
-    s_rs_env[i] = v->env_level;
-    g->played = i + 1;
+static void sas_rs_decoded(const SasVoice *v, SasRsGrain *g) {
+    g->base = g->next; g->next = g->base + v->bufn; g->decoded++;
+}
+
+/* Output sample i plays the voice's position: between the sample before the current one and that one (sas_between). */
+static void sas_rs_note(const SasVoice *v, SasRsGrain *g, int i) {
+    if (!g->played) g->first = i;
+    s_rs_k[g->played] = g->base + v->bufi - 1;
+    s_rs_frac[g->played] = (uint16_t)v->frac;
+    s_rs_env[g->played++] = v->env_level;
 }
 
 /* Mixes the grain the loop recorded. pre is the voice as the grain began. */
@@ -1727,12 +1771,12 @@ static void sas_mix_band_limited(SasVoice *v, const SasVoice *pre, const SasRsGr
 #endif
     (void)ahead_blocks;
     sas_rs_render(src, end, s_rs_k, s_rs_frac, g->played, v->pitch, s_rs_out);
-    for (int i = 0; i < g->played; i++) {
-        int s_env = (int)(((int64_t)s_rs_out[i] * s_rs_env[i]) >> 30);
-        mixl[i] += (s_env * v->voll) >> 12;
-        mixr[i] += (s_env * v->volr) >> 12;
-        mixsl[i] += (s_env * v->effect_l) >> 12;
-        mixsr[i] += (s_env * v->effect_r) >> 12;
+    for (int j = 0; j < g->played; j++) {
+        const int i = g->first + j;
+        mixl[i] += sas_side(s_rs_out[j], v->voll, s_rs_env[j]);
+        mixr[i] += sas_side(s_rs_out[j], v->volr, s_rs_env[j]);
+        mixsl[i] += sas_side(s_rs_out[j], v->effect_l, s_rs_env[j]);
+        mixsr[i] += sas_side(s_rs_out[j], v->effect_r, s_rs_env[j]);
     }
     memcpy(v->rs_hist, src + k_next - SAS_RS_REACH, sizeof(v->rs_hist));
 }
@@ -1806,24 +1850,24 @@ static void sas_mix_stateful(uint32_t out, int add, int32_t in_gain_l, int32_t i
         if (rs) { pre = *v; sas_rs_begin(v, &grain); }
         for (int i = 0; i < n; i++) {
             int samp = 0;
-            int decoded = v->bufi >= v->bufn;
-            if (!sas_next_sample(v, &samp)) { sas_voice_data_ended(v); break; }
-            sas_advance_envelope(v);
-            if (stopped) continue;
+            if (v->delay) { v->delay--; continue; }
+            if (!sas_fetch_sample(v, rs ? &grain : NULL, &samp)) { sas_voice_data_ended(v); break; }
             if (rs) {
-                sas_rs_note(v, &grain, i, decoded);
-            } else {
-                int s_env = (int)(((int64_t)samp * v->env_level) >> 30);
-                mixl[i] += (s_env * v->voll) >> 12;
-                mixr[i] += (s_env * v->volr) >> 12;
-                mixsl[i] += (s_env * v->effect_l) >> 12;
-                mixsr[i] += (s_env * v->effect_r) >> 12;
+                sas_rs_note(v, &grain, i);
+            } else if (!stopped) {
+                const int between = sas_between(v, samp);
+                mixl[i] += sas_side(between, v->voll, v->env_level);
+                mixr[i] += sas_side(between, v->volr, v->env_level);
+                mixsl[i] += sas_side(between, v->effect_l, v->env_level);
+                mixsr[i] += sas_side(between, v->effect_r, v->env_level);
             }
-            v->frac += sas_voice_step(v);
-            while (v->frac >= 0x1000) {
-                v->frac -= 0x1000;
+            sas_advance_envelope(v);
+            if (stopped || v->type == SAS_VOICE_NOISE) continue;
+            for (v->frac += (int)sas_voice_step(v); v->frac >= 0x1000; v->frac -= 0x1000) {
+                if (!sas_fetch_sample(v, rs ? &grain : NULL, &samp)) break;   /* the next output sample ends the voice */
+                v->prev = samp;
                 if (v->type == SAS_VOICE_VAG) v->bufi++;
-                else if (v->type == SAS_VOICE_PCM) v->pcm_pos++;
+                else v->pcm_pos++;
             }
         }
         if (rs) sas_mix_band_limited(v, &pre, &grain, mixl, mixr, mixsl, mixsr);
@@ -1943,7 +1987,8 @@ static uint32_t h_SasInit(CpuState *s) {
 
 /* A voice's playback position and decoder state, back to the start of its source. */
 static void sas_voice_restart(SasVoice *v) {
-    v->noise_bits = 0u; v->noise_wait = sas_noise_period(v) / 2 - (v->noise & 3);
+    v->noise_bits = 0u; v->noise_wait = sas_noise_period(v) / 2 + 4;
+    v->delay = SAS_KEY_ON_DELAY; v->prev = 0;
     v->pos = 0; v->pcm_pos = 0; v->hist1 = v->hist2 = 0; v->bufn = v->bufi = 0; v->frac = 0;
     memset(v->rs_hist, 0, sizeof(v->rs_hist));
 }

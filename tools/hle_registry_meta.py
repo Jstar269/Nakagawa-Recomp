@@ -1848,7 +1848,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_sas_adsr_mode_psp_sas_002_table",
             "tests/native/hle_thread_selftest.c:test_sas_adsr_psp_sas_002_curve_runs",
         ],
-        "limitation": "this status covers the measured cells only: PSP-SAS-002 is one acceptance-eligible launch on a PSP-3000 (system software 6.61, game context) of the probe built from 06a6c942c, 696 records all PASS, and it calls __sceSasSetADSRmode on voice 0 of one core before KeyOn, in its 32-row table after the baseline curves 0/1/1/1 (sas-adsr-m00-calls..sas-adsr-m31-calls and their heights) and in the expatk, expatk-g64, bound and bound-half runs; the selftest replays those calls and asserts the measured words: 0 for attack curves 0, 2 and 4, decay and release curves 1, 3 and 5 and sustain curves 0 to 5 under mask 0xf and under each single-phase mask, 0x80420013 for attack 1, 3 or 5, decay or release 0, 2 or 4, sustain 6 and all four at 5, the baseline's heights after every refusal, mask 1 returning 0 without checking the curves it leaves out, the top bit ignored (0, and the heights of the same curve without it), and a release-only mask leaving the heights before KeyOff alone; the absolute height a curve gives is not claimed: the exponent attack reads 0x00a76d9d at grain 0 of the expatk run on the PSP and 0x00bf40cd here, which is this runtime's curve after 256 steps instead of 224, because the runtime has no key-on delay (#1296); masks above 0xf, a bad core or voice index, other voices and calls while a voice sounds are unmeasured and not reviewed here (#2807)",
+        "limitation": "this status covers the measured cells only: PSP-SAS-002 is one acceptance-eligible launch on a PSP-3000 (system software 6.61, game context) of the probe built from 06a6c942c, 696 records all PASS, and it calls __sceSasSetADSRmode on voice 0 of one core before KeyOn, in its 32-row table after the baseline curves 0/1/1/1 (sas-adsr-m00-calls..sas-adsr-m31-calls and their heights) and in the expatk, expatk-g64, bound and bound-half runs; the selftest replays those calls and asserts the measured words: 0 for attack curves 0, 2 and 4, decay and release curves 1, 3 and 5 and sustain curves 0 to 5 under mask 0xf and under each single-phase mask, 0x80420013 for attack 1, 3 or 5, decay or release 0, 2 or 4, sustain 6 and all four at 5, the baseline's heights after every refusal, mask 1 returning 0 without checking the curves it leaves out, the top bit ignored (0, and the heights of the same curve without it), and a release-only mask leaving the heights before KeyOff alone; the exponent attack reads 0x00a76d9d at grain 0 of the expatk run, 224 steps after the key-on delay; no other absolute height is claimed; masks above 0xf, a bad core or voice index, other voices and calls while a voice sounds are unmeasured and not reviewed here (#2807)",
     },
     "h_SasSetADSR": {
         "status": "partial",
@@ -1857,7 +1857,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_sas_adsr_mode_psp_sas_002_table",
             "tests/native/hle_thread_selftest.c:test_sas_adsr_psp_sas_002_curve_runs",
         ],
-        "limitation": "this status covers the measured cells only: in PSP-SAS-002 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 06a6c942c) __sceSasSetADSR with mask 0xf on voice 0 before KeyOn returns 0 for the table baseline (attack 0x00400000, decay 0x00100000, sustain 0x00004000, release 0x00040000) in all 32 rows of sas-adsr-m00-calls..sas-adsr-m31-calls, and for the rates of the expatk and expatk-g64 runs (0x00020000, 0x00100000, 0, 0x00040000) and of the bound and bound-half runs (0x00400000, 0x00100000, 0, 0x00100000); the selftest replays those calls and asserts those words, and in the bound runs the rates act as linear steps: the attack reaches the top within one grain and the decay holds 0x30000000 from grain 2 to grain 15; the refusals (a mask above 0xf, a negative rate) and other masks are unmeasured, and the absolute heights after KeyOn are not claimed, since the one the record publishes (expatk, 0x00a76d9d) moves with the key-on delay this runtime does not model (#1296); they are not reviewed here (#2807)",
+        "limitation": "this status covers the measured cells only: in PSP-SAS-002 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 06a6c942c) __sceSasSetADSR with mask 0xf on voice 0 before KeyOn returns 0 for the table baseline (attack 0x00400000, decay 0x00100000, sustain 0x00004000, release 0x00040000) in all 32 rows of sas-adsr-m00-calls..sas-adsr-m31-calls, and for the rates of the expatk and expatk-g64 runs (0x00020000, 0x00100000, 0, 0x00040000) and of the bound and bound-half runs (0x00400000, 0x00100000, 0, 0x00100000); the selftest replays those calls and asserts those words, and in the bound runs the rates act as linear steps: the attack reaches the top within one grain and the decay holds 0x30000000 from grain 2 to grain 15; the refusals (a mask above 0xf, a negative rate) and other masks are unmeasured, and of the absolute heights after KeyOn only the one the record publishes is claimed (expatk, 0x00a76d9d, 224 steps after the key-on delay); they are not reviewed here (#2807)",
     },
     "h_SasSetSL": {
         "status": "partial",
@@ -1870,8 +1870,8 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     # The SAS mix group's handlers that PSP-SAS-003 (sas-mix) measures and this runtime reproduces (#2807).
     # The record also calls __sceSasSetVoice, __sceSasSetVoicePCM, __sceSasSetPitch and __sceSasCore; they stay
-    # unreviewed: the document publishes no SetVoice, SetVoicePCM or SetPitch answer, and the mixer's output
-    # differs from the record (no key-on delay, no in-between sample, a negative volume's rounding).
+    # unreviewed: the document publishes no SetVoice, SetVoicePCM or SetPitch answer, and how the mixer rounds an
+    # in-between sample is not settled by it.
     "h_SasCoreWithMix": {
         "status": "partial",
         "evidence": [
@@ -1886,7 +1886,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-SAS-003: sas-mix-*)",
             "tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_volume_cells",
         ],
-        "limitation": "this status covers the measured cells only: in PSP-SAS-003 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 3872796c) __sceSasSetVolume sets voice 0 of a fresh core of grain 256, which plays a flat VAG held at the envelope's top, and the probe reads the grain after four warm-up grains; the selftest replays those calls and asserts the published words: with no volume set after the core's init every plane peaks at 0x06fe (output mode 0 and raw mode 1), 0 on all four sides is silent, 0x800 gives 0x037f, (0, 0, 0x1000, 0x1000) in raw mode leaves the dry planes 0 and the send planes at 0x06fe, -0x1000 on any side returns 0 and plays that side inverted, +0x1001 and -0x1001 on any side return 0x80420018 and keep the previous volume (0x800, so 0x037f on every plane), and a second init of the core after it restores 0x06fe; the handler already answered all of these, so #2807 changes no code here; the inverted value is not claimed: the PSP plays 0xf901 and this runtime 0xf902, because its mixer (__sceSasCore, unreviewed) applies the envelope to the sample before the volume; other volumes, the core and voice-index refusals, a call on a sounding voice, the XMB context and other consoles are unmeasured and not reviewed here (#2807)",
+        "limitation": "this status covers the measured cells only: in PSP-SAS-003 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 3872796c) __sceSasSetVolume sets voice 0 of a fresh core of grain 256, which plays a flat VAG held at the envelope's top, and the probe reads the grain after four warm-up grains; the selftest replays those calls and asserts the published words: with no volume set after the core's init every plane peaks at 0x06fe (output mode 0 and raw mode 1), 0 on all four sides is silent, 0x800 gives 0x037f, (0, 0, 0x1000, 0x1000) in raw mode leaves the dry planes 0 and the send planes at 0x06fe, -0x1000 on any side returns 0 and plays that side inverted, +0x1001 and -0x1001 on any side return 0x80420018 and keep the previous volume (0x800, so 0x037f on every plane), and a second init of the core after it restores 0x06fe; the handler already answered all of these, so #2807 changes no code here; the inverted value is 0xf901, the volume first and then the envelope; other volumes, the core and voice-index refusals, a call on a sounding voice, the XMB context and other consoles are unmeasured and not reviewed here (#2807)",
     },
     "h_AudioSetChannelDataLen": {
         "status": "partial",
@@ -5209,14 +5209,14 @@ UNREVIEWED_REASONS: dict[str, str] = {
     "h_MpegUnRegistStream": "no recording prints its result, and an unknown handle needs a PSP measurement",
     "h_PsmfStart": "#5804 changes it; review against psmfplayer/start.expected once it lands",
     "h_PsmfUpdate": "must be compared with psmfplayer/update.expected as #5793 left it",
-    "h_SasCore": "its mix and envelope differ from PSP-SAS-002 and PSP-SAS-003 where the self-test prints KNOWN DEVIATION",
+    "h_SasCore": "how it rounds an in-between sample, and how a sound that is cut off fades, wait for the PSP's answer to sas-voice",
     "h_SasGetAllEnvelopeHeights": "must be compared with sascore/getheight.expected as #5747 left it",
     "h_SasGetEndFlag": "must be compared with PSP-SAS-001 and PSP-SAS-002 as #5747 left it",
-    "h_SasGetEnvelopeHeight": "the exponential attack at grain 0 differs from PSP-SAS-002, as the self-test prints",
+    "h_SasGetEnvelopeHeight": "only one absolute height of PSP-SAS-002 is published; the others wait for the PSP's answer to sas-voice",
     "h_SasSetKeyOn": "must be compared with sascore/keyon.expected as #5747 left it",
-    "h_SasSetPitch": "the mixer plays a pitched voice differently from PSP-SAS-003, as the self-test prints",
+    "h_SasSetPitch": "how the mixer rounds an in-between sample waits for the PSP's answer to sas-voice",
     "h_SasSetSimpleADSR": "one word pair's end flag differs from PSP-SAS-002, as the self-test prints",
-    "h_SasSetVoice": "the mixer has no key-on delay where PSP-SAS-003 measures one; sascore/vag.expected also accepts addresses and sizes this handler refuses",
+    "h_SasSetVoice": "sascore/vag.expected accepts addresses and sizes this handler refuses",
     "h_SasSetVoicePCM": "must be compared with sascore/pcm.expected as #5747 left it",
     "h_TotalFreeMemSize": "#5814 changes it and gives it a status",
 }

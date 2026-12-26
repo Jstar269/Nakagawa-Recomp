@@ -5000,8 +5000,7 @@ Every 16th left sample, in the order they were heard:
 - *The 33 samples* are the delay PSP-SAS-005 has too. It is probably why the last of the first sound's 896 samples,
   due at 928, is not heard in `end` (the record has 0 there), and why the first sample after the second key-on in `loop`
   is still the first sound's. The
-  runtime starts a sound without the delay (#1296), so it differs in these two samples and in out15 of `end`; every other
-  recorded sample is the runtime's, 33 samples later.
+  runtime plays every recorded sample but that last one: there it is silent at once.
 
 ### PSP-SAS-007 capture 2026-12-26
 
@@ -5024,7 +5023,7 @@ key-off returned 0, and so did `__sceSasCore` and the resume of the paused voice
 - *A grain lifts the key* of a voice that was keyed on without a sound: a key-off is refused and a key-on taken, as
   PSP-SAS-005 has it for a sound that is set then.
 - *The first sample* comes 33 samples after the key-on, as in PSP-SAS-005 and PSP-SAS-006. In `release` the old sound is
-  heard before it. The runtime starts a sound without that delay (#1296); every other recorded word is the runtime's.
+  heard before it, which the runtime does not do; every other recorded word is the runtime's.
 
 ### PSP-AT3-004 capture 2026-12-26
 
