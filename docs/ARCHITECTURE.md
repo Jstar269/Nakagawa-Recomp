@@ -441,6 +441,63 @@ Neither path should be described as an external PSP oracle.
 | `vfpu_interp.c` | Single-instruction VFPU interpreter using the pinned lookup tables in `assets/vfpu/` |
 | `vfpu_fuzz.c` | Differential harness for translated VFPU behavior versus runtime/reference behavior |
 
+### Host-neutral parts and their seams
+
+Four parts of the player and the runtime do work that is not specific to the PSP: reading disc
+images, mapping host input, fitting and saving pictures, and delivering sound. This is the map of
+where each one can be used alone and what still ties it down
+([#4968](https://github.com/Jstar269/nakagawa-recomp/issues/4968)). It describes the code as it is;
+it does not promise a stable API to other projects.
+
+**Usable alone** means that the unit and every project header it includes reach no guest state
+(`recomp.h`, `hle_internal.h`), no player state (`player_state.h`) and no SDL3 or Vulkan header.
+`TestHostNeutralSeamMap` in `tools/test_lint_docs.py` checks that for each file in this table. On
+Linux it also links each unit with only the files its row names (libchdr itself is left out).
+
+| Part | Unit | Interface | Also needs at link time |
+| --- | --- | --- | --- |
+| Disc image | `src/core/nk_iso.c` | `nk_iso.h`: `nk_iso_reader_open`, `_lookup`, `_read`, `_list`, `_close` | `nk_shared_helpers.c`, the platform layer; `nk_title_catalog.c` too, unless built with `NK_ISO_NO_PLAYER_EXTRAS` |
+| Disc image | `src/core/nk_disc_expand.c` | `nk_disc_expand.h`: `nk_disc_expand_file`, `nk_disc_file_identity` | `nk_iso.c` built without `NK_ISO_NO_PLAYER_EXTRAS`, `nk_title_catalog.c`, `nk_psp_inflate.c`, `nk_psp_sha1.c`, `nk_shared_helpers.c`, the platform layer |
+| Disc image | `src/core/nk_disc_chd.c` | `nk_disc_chd.h`: registers the CHD backend | `nk_disc_expand.c` and every file its row names, and the vendored libchdr |
+| Disc image | `src/core/nk_disc_verify.c` | `nk_disc_verify.h`: `nk_disc_hash_file` and the disc list | `nk_psp_inflate.c`, `nk_json.c`, `nk_shared_helpers.c`, the platform layer |
+| Input | `src/core/nk_input_profile.c` | `nk_input_profile.h`: the profile file and the `nk_input_profile_eval_*` functions | `nk_json.c`, `nk_shared_helpers.c`, the platform layer |
+| Input | `src/player/input_settings.c` | `input_settings.h`: capture, conflicts, calibration | `nk_input_profile.c`, `nk_json.c`, `nk_shared_helpers.c`, the platform layer |
+| Presentation | `src/rt/fbcap.c` | `fbcap.h`: `sr_png_encode_rgba`, `sr_png_encode_bound`, `sr_file_publish_new` | `nk_shared_helpers.c`, the platform layer |
+| Audio | `src/rt/audio_resample.c` | `audio_resample.h`: `sr_audio_resampler_init`, `_push`, `_pull`, `_reset`, `_destroy` | Nothing |
+
+The platform layer is `nk_platform.h` with `nk_platform_win32.c`, `nk_platform_posix.c` or
+`nk_platform_n3ds.c`. `nk_title_catalog.c` is generated, in `src/core/generated/`. `nk_psp_sha1.c`,
+which the `nk_disc_expand.c` and `nk_disc_chd.c` rows need, is labelled GPL-3.0-only; the other
+project files in the table carry an "or later" label.
+
+What stays with its present owner, and what is still tied:
+
+- **Disc image.** The ISO9660 parser is already shared: `src/rt/iso_public.c` compiles `nk_iso.c`
+  into the runtime and adds the guest's `disc0:` paths, which stay there. `src/player/iso_reader.c`
+  adds the launcher's result types and includes `player_state.h`, so another tool should call
+  `nk_iso.h` instead. `src/rt/archive_vfs.c` reads a title's archives, not disc images.
+- **Input.** The device snapshot has no type of its own. It is two arrays, `host_buttons` and
+  `host_axes`, that the runtime (`sdl3vk.c`) and the launcher (`main.c`) each fill from SDL3 and
+  hand to the profile code. The conflict and calibration code is in the player's folder but needs
+  none of its screens. `src/rt/hle_input.c` keeps the PSP pad: sampling, latches and `sceCtrl`.
+- **Presentation.** The PNG encoder keeps no state. The rest of `fbcap.c` is the capture service,
+  which holds one capture for the whole process. The rectangle math (`sdl3vk_present_plan`,
+  `sdl3vk_present_plan_inset`, `sdl3vk_present_needs_clear`) needs no device, but it lives in
+  `src/rt/gpu_sdl3vk/sdl3vk.c`, returns a type of that backend, and its header includes `recomp.h`.
+  Windows, swapchains and the present calls stay with the host.
+- **Audio.** The resampler always converts to 44100 Hz stereo. `src/rt/audio_sdl3.c` joins the queues,
+  the limiter, the pause fades and the SDL3 device for the PSP's nine mixer inputs, and reports to
+  `perf.h`; there is no separate PCM ring. `src/rt/hle_audio.c` keeps the PSP's channels, voices and
+  mixing.
+
+`PORTABLE_CORE_SRCS` in `mk/runtime_sources.mk` is a different list: the runtime files that compile
+without SDL3, PSP emulation included. A file's place there says nothing about this map.
+
+**Before a part moves.** Name the second program that will use it. Move the smallest unit that program
+needs, keep the behavior, and run both programs against the same interface in a test. The rectangle
+math is the smallest move left. A unit that writes a file keeps its finish-then-rename step, so a
+failed write never replaces a good file.
+
 ## `src/ref/` — Reference Interpreter
 
 The separate C++ interpreter provides an independent execution implementation for verification
@@ -467,7 +524,11 @@ contains:
 - `fcr31`, `fpcond` — FPU control/condition state;
 - `v[128]` / `vi[128]` — physical VFPU register file;
 - `vfpuCtrl[16]` — VFPU control/prefix/condition state;
-- `cop0[32]` — modeled COP0 register bank; COP0 status is `cop0[SR_CP0_STATUS]`;
+- `cop0[32]` — modeled COP0 register bank; COP0 status is `cop0[SR_CP0_STATUS]`. Count goes up once per
+  CPU clock cycle (`PSP-CPU-EDGES-001`), so `mfc0` computes it from guest time and the CPU clock that is
+  set, and `cop0[SR_CP0_COUNT]` holds only the offset an `mtc0` leaves. No Compare match is modeled.
+  `mfic` and `mtic`, kernel code's access to the interrupt-enable word, stay a named stop
+  ([#5476](https://github.com/Jstar269/nakagawa-recomp/issues/5476));
 - `next_pc`, `in_delay_slot` — branch/delay-slot bookkeeping;
 - `flow_kind`, `flow_target` — runtime transfer metadata;
 - `llbit` — the MIPS32 LLbit used by `ll`/`sc` (see "LL/SC link state" below).
@@ -647,6 +708,20 @@ The live Makefile currently uses:
   `fno-strict-aliasing`, include paths, feature defines, and warnings.
 - **`ge.c`:** a dedicated `-O2 -fno-math-errno` compile rule for software-rasterizer speed.
 - **Portable-core objects:** a separate host-neutral `PORTABLE_CORE_CFLAGS` set, currently `-O0`.
+- **One rounding per operation (#5863):** every set above, and `LITE_CFLAGS` of the 3DS build, ends
+  with `FP_CONTRACT_FLAG` (`-ffp-contract=off`), and `nk_add_title_runtime` in `CMakeLists.txt`
+  gives it to every object of a bundled Android title. Where the target has a joined multiply-add
+  (arm64), GCC joins across statements from `-O2` on and Clang joins within one expression at every
+  level, and the joined operation rounds once where x86-64 rounds twice. The x86-64 baseline has no
+  such instruction, so its code rounds twice with and without the flag. GCC's x86-64 objects are the
+  same either way; Clang's can differ in the order and the vectorising of the operations, because
+  without the flag Clang marks `a * b + c` as joinable and splits it again late. A caller's own
+  `CFLAGS`, `GE_CFLAGS` or `RECOMP_FLAGS` cannot turn it off. On the LLVM route functions with FPU
+  or VFPU instructions stay in C and take the flag there. In the IR a `contract` or `fast` mark
+  decides, not the last compile's flags: the lowering writes none, and the flag keeps them out of
+  the shim's bitcode. Code that needs one rounding calls `fma()`, as the enhancement packages'
+  scaling does (`tools/codegen.py`). `tools/test_build_system_parity.py` and
+  `tools/test_codegen_llvm.py` check each way.
 - **The player:** `RUNTIME_OPT` (direct-Make default `-O0`) for every source but
   `src/core/nk_disc_expand.c`, which is compiled on its own at `PLAYER_DISC_EXPAND_OPT` (`-O2`):
   adding a compressed disc image or a PSN package hashes every byte of it there, five to six
@@ -815,7 +890,9 @@ dispatch-owned call or a callback or interrupt floor. A linked call the interpre
 TAIL step, or from a run a checked generated site began, is a checked call too, so such a return
 can unwind through it. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
 of `$sp`, in generated code and in the interpreter alike. A link write replaces any loaded word
-in its destination register before the delay slot can read it.
+in its destination register before the delay slot can read it. Where only some ways to such a move
+loaded the word, generated code keeps a mark of the loaded registers while the body runs, as the
+interpreter does, and the move is a load only when the way taken loaded it (#5961).
 
 A callable body's entry-SP restore travels with its transfer, and each drain applies the first
 one recorded in its chain: the value the nested returns used to leave. A computed target still
@@ -826,7 +903,14 @@ restore (#1935). A body whose `$sp` load left its frame, a context switch or a l
 moved the guest out of frames entered before it: its record releases them (`SR_TAIL_RELEASES`),
 bounded by the `$sp` it loaded. A load below where `$sp` was leaves every frame. A load at or
 above the body's entry `$sp` leaves only the frames whose restore is at or below that `$sp`, so an
-alloca free in a piece keeps the restore of the body that handed it the frame. A write of `$sp`
+alloca free in a piece keeps the restore of the body that handed it the frame. A body that left for
+a lower address, another stack, and then loads or moves `$sp` back between where it left and its
+entry `$sp` is in its own live frame again, and owes its restore as if it had never left (#5961).
+Generated code (`_SP_RETURNS`) and the interpreter (`sp_returns_to_frame`) decide this alike. A
+copy of `$sp` taken on that other stack (`move s2, sp`, `addiu s2, sp, imm`) counts as a loaded
+word, so a move of it into `$sp` after the return leaves the frame again. A body that comes back
+from a higher address still releases: from there neither can tell another stack from a longjmp,
+which ends the frame. A write of `$sp`
 from two other registers gets the same verdict as a load. A write that moves `$sp` by a
 register, `addu sp, sp, reg` or `add`, leaves the frame only when it lands at or above the
 body's entry `$sp`, as GCC's `eh_return` epilogue `addu sp, sp, v1` does (#3576), and its

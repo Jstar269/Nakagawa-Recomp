@@ -183,6 +183,7 @@ MAKE_WRITTEN_UNPACKAGED = (
     "psmf_media_focused_selftest.rsp", "cosim_link_objs.rsp",
     ".player-ui-flags-entries", ".player-ui-invalidate.lst",
     "player-link.rsp", "player-ui-test-link.rsp", "player-ui-pseudo-link.rsp",
+    "twin-refusal-title.rsp", "display-refusal-title.rsp",
 )
 
 # These records control selftest linking. The configured title chooses its record

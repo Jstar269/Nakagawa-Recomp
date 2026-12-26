@@ -22,6 +22,7 @@ import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -82,8 +83,10 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         if gcc is not None:
             source = cls.tmp / "standin.c"
             source.write_text(
-                "#include <stdio.h>\n#include <string.h>\nint main(int c, char **v) { printf(\"standin-ran\"); "
+                "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+                "int main(int c, char **v) { printf(\"standin-ran\"); "
                 "for (int i = 1; i < c; i++) printf(\" %s\", v[i]); puts(\"\"); "
+                "if (c == 1 && getenv(\"NK_STANDIN_FAIL\")) return 7; "
                 "return c > 1 && strcmp(v[1], \"fail\") == 0 ? 7 : 0; }\n",
                 encoding="utf-8",
             )
@@ -247,6 +250,48 @@ class HleSelftestLinkOnceTests(unittest.TestCase):
         for leftover in (self.tmp / "record").glob("hle_thread_selftest.exe.link-record"):
             leftover.unlink()
         self.assertEqual(len(self.links(self.build("record"))), 1, "no recorded command: link again")
+
+    def test_a_deleted_executable_is_linked_again(self) -> None:
+        """Failing-before (#5963): under the global .SECONDARY make took the missing executable for
+        current, linked nothing and reported success."""
+        title = ("hle-title-selftest-one", "HLE_TITLE_CONFIG=fixture-a")
+        extra: tuple[str, ...]
+        for name, extra, executable in (
+            ("deleted", ("-j4",), "hle_thread_selftest.exe"),
+            ("deleted-title", ("-j4", *title), "hle_title_production_selftest_fixture-a.exe"),
+        ):
+            with self.subTest(executable=executable):
+                if self.standin is None and extra != ("-j4",):
+                    self.skipTest("TOOLCHAIN_MISSING: GCC stand-in unavailable")
+                if self.standin is not None:
+                    extra = (*extra, f"NK_STUB_EXE={self.standin.as_posix()}")
+                self.build(name, extra=extra)
+                self.assertEqual(self.build(name, extra=extra), [], "an unchanged second run links nothing")
+                path = self.tmp / name / executable
+                path.unlink()
+                self.assertEqual(self.build(name, extra=extra), [f"link {path.as_posix()}"])
+                self.assertTrue(path.is_file())
+
+    def test_the_thread_and_title_goals_together_link_the_shared_executable_once(self) -> None:
+        """Failing-before (#5963): under -j the title goal's sub-make linked the thread executable
+        while the first make did, and both ran in one scratch folder."""
+        if self.standin is None:
+            self.skipTest("TOOLCHAIN_MISSING: GCC stand-in unavailable")
+        result, calls = self.run_build("together", extra=(
+            "-j4", f"NK_STUB_EXE={self.standin.as_posix()}", "hle-title-selftest", "hle-thread-selftest"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        shared = f"link {(self.tmp / 'together').as_posix()}/hle_thread_selftest.exe"
+        self.assertEqual(calls.count(shared), 1, [call for call in calls if call.startswith("link ")])
+        ran = [line for line in result.stdout.splitlines() if line.startswith("standin-ran")]
+        self.assertEqual(ran[:2], ["standin-ran", "standin-ran --title-config"], ran)
+        # The order alone does not show the wait, because the stand-in ends at once. A thread run that
+        # fails does: the title goal, named first, starts no program unless it did not wait.
+        with mock.patch.dict(os.environ, {"NK_STANDIN_FAIL": "1"}):
+            result, _calls = self.run_build("together", extra=(
+                "-j4", f"NK_STUB_EXE={self.standin.as_posix()}", "hle-title-selftest", "hle-thread-selftest"))
+        self.assertNotEqual(result.returncode, 0)
+        ran = [line for line in result.stdout.splitlines() if line.startswith("standin-ran")]
+        self.assertEqual(ran, ["standin-ran"], "the title programs ran without waiting for the thread program")
 
     def test_a_dry_run_records_nothing(self) -> None:
         self.build("dry", extra=("-n",))

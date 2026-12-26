@@ -382,6 +382,12 @@ lane). The modules that change tracked files (that file's `separate` groups) the
 one at a time. Parallel lanes share your checkout and memory: set `CONTRIB_TEST_JOBS=1` to run the
 modules one after another, or a larger number when nothing else is running.
 
+A changed tool that has no test module of its own name (`tools/codegen.py`) runs the test modules
+that import it or run it, up to `TOOL_READER_SECONDS` measured seconds in all, those named after the
+tool first and then the quickest. The summary names the ones left out. Any changed file that no test module
+was chosen for and no other gate checks, such as a file under `mk/`, a PowerShell script or a workflow, is
+`NOT_RUN` with its name. `OK` covers neither; hosted CI may check them.
+
 Narrowing is opt-in, module by module. Each entry in `NARROWABLE_MODULES` in
 `tools/contrib_check.py` records a review of the module's test classes. When a module on
 that list is selected only because it names a changed file under `src/` or `tests/native/`, a

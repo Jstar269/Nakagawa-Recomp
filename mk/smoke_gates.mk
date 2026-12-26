@@ -134,11 +134,17 @@ else
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) twin-refusal --build-dir $(DISPLAY_SMOKE_DIR)
 endif
 
+# nk_smoke_link_objects(response file, objects): the refusal links name the runtime's objects in a
+# response file, as the title link does (LINK_OBJECTS_RSP): below a build folder with a long name
+# the paths alone overrun the Windows command line (#5963). A dry run writes nothing.
+nk_smoke_link_objects = $(if $(findstring n,$(firstword -$(MAKEFLAGS))),,$(file >$(1),$(subst \,/,$(2))))
+
 # Only display-smoke-twin-refusal-run calls it, with the display-smoke title's arguments, so the
 # runtime objects are the ones display-smoke built and nothing is compiled again.
 display-smoke-twin-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
+	$(call nk_smoke_link_objects,$(BUILD_DIR)/twin-refusal-title.rsp,$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) $(GPU_COHERENCE_WRAP_CALLOC_LDFLAGS) -o $(BUILD_DIR)/twin-refusal-title$(EXE_EXT) \
-		$(BUILD_DIR)/twin-refusal-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
+		$(BUILD_DIR)/twin-refusal-title.c @$(BUILD_DIR)/twin-refusal-title.rsp $(LIBS)
 
 # display-smoke-display-refusal (#4545) links the display-smoke title's runtime objects, driver.c's
 # main included, with a C guest (generate.py display-refusal-title) and wraps
@@ -168,8 +174,9 @@ endif
 
 # Only display-smoke-display-refusal-run calls it, with the display-smoke title's arguments.
 display-smoke-display-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
+	$(call nk_smoke_link_objects,$(BUILD_DIR)/display-refusal-title.rsp,$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) $(DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS) -o $(BUILD_DIR)/display-refusal-title$(EXE_EXT) \
-		$(BUILD_DIR)/display-refusal-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
+		$(BUILD_DIR)/display-refusal-title.c @$(BUILD_DIR)/display-refusal-title.rsp $(LIBS)
 
 # display-smoke-timing-package builds the same guest with a synthetic timing package (category
 # timing_frame_presentation) and runs the full runtime on the no-window presenter (#3946). A run
@@ -506,7 +513,7 @@ ifeq ($(GE_FRONTEND_PROFILE),1)
 override GE_CFLAGS += -DSR_GE_FRONTEND_PROFILE
 override PORTABLE_CORE_CFLAGS += -DSR_GE_FRONTEND_PROFILE
 endif
-override GE_CFLAGS += -DSR_FLIGHT_RECORDER_LINKED
+override GE_CFLAGS += -DSR_FLIGHT_RECORDER_LINKED $(FP_CONTRACT_FLAG)
 ifneq ($(strip $(REPRODUCIBLE_COMPILE_FLAG)),)
 ifeq ($(filter $(REPRODUCIBLE_COMPILE_FLAG),$(GE_CFLAGS)),)
 override GE_CFLAGS += $(REPRODUCIBLE_COMPILE_FLAG)
@@ -544,7 +551,7 @@ override GE_CFLAGS += -fPIC -fvisibility=hidden
 override RECOMP_FLAGS += -fPIC -fvisibility=hidden
 endif
 override RECOMP_FLAGS += $(STACK_CENSUS_CFLAG)
-override RECOMP_FLAGS += -DSR_FLIGHT_RECORDER_LINKED
+override RECOMP_FLAGS += -DSR_FLIGHT_RECORDER_LINKED $(FP_CONTRACT_FLAG)
 ifneq ($(strip $(REPRODUCIBLE_COMPILE_FLAG)),)
 ifeq ($(filter $(REPRODUCIBLE_COMPILE_FLAG),$(RECOMP_FLAGS)),)
 override RECOMP_FLAGS += $(REPRODUCIBLE_COMPILE_FLAG)

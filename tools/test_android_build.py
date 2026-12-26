@@ -551,7 +551,8 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
         -fno-strict-aliasing, while a package compiles it at PACKAGE_RECOMP_OPT with RECOMP_FLAGS.
         The level comes from package_cache.py (nk_package_optimization) and the flags are the
         Makefile's RECOMP_FLAGS after $(RECOMP_OPT)."""
-        self.assertEqual(self._options("gen"), ["${recomp_opt}", "${recomp_flags}", "${elf_visibility}"])
+        self.assertEqual(self._options("gen"), ["${recomp_opt}", "${recomp_flags}", "${fp_contract}",
+                                                "${elf_visibility}"])
         self.assertIn('nk_package_optimization("${root}" runtime_opt recomp_opt)', self.cmake)
         recomp = re.search(r"^\s*set\(recomp_flags ([^)]*)\)", self.cmake, re.M)
         gcc_only = re.search(r"list\(APPEND recomp_flags ([^)]*)\)", self.cmake)
@@ -2946,6 +2947,8 @@ class AndroidMakeTargetTests(unittest.TestCase):
         self.assertEqual([c for c in compiles if "-fPIC" not in c.split()], [])
         # #3968: and hidden, so the title library exports only its declared entry points.
         self.assertEqual([c for c in compiles if "-fvisibility=hidden" not in c.split()], [])
+        # #5863: and rounds after each operation, as the x86-64 build does.
+        self.assertEqual([c for c in compiles if "-ffp-contract=off" not in c.split()], [])
         generated = [c for c in compiles if re.search(r" -c \S+/demo_recomp_0\.c ", c)]
         self.assertEqual(len(generated), 1)
         self.assertIn("-fno-strict-aliasing", generated[0].split())

@@ -5107,6 +5107,7 @@ static void enhanced_row_tag(FlowCase which, int part, uint32_t child, char *out
             snprintf(out, out_size, "%.*s", (int)word->length, word->text);
         }
     }
+    nk_ui_destroy(ui);
 }
 
 static bool enhanced_experimental_tag_whole(FlowCase which, int width, int height, int part,

@@ -74,9 +74,12 @@ def _overran_the_window(rc: int, output: str) -> bool:
 
 def _write_minimal_elf(
     path: Path, words: tuple[int, ...], *, base: int = 0x1000,
-    exported_entries: tuple[int, ...] = (),
+    exported_entries: tuple[int, ...] = (), text_words: int | None = None,
 ) -> None:
-    """Write a source-owned ELF32 fixture, optionally declaring external entry points."""
+    """Write a source-owned ELF32 fixture, optionally declaring external entry points.
+
+    ``text_words`` is how many of ``words`` the .text section of such a fixture names; the rest
+    are executable bytes that no section names."""
     phnum = 2 if exported_entries else 1
     payload_off = 52 + 32 * phnum
     filesz = len(words) * 4
@@ -114,7 +117,8 @@ def _write_minimal_elf(
         blob[metadata_off:metadata_off + len(metadata)] = metadata
         blob[names_off:names_off + len(names)] = names
         struct.pack_into("<10I", blob, shoff + 40,
-                         1, 1, 6, base, payload_off, filesz, 0, 0, 4, 0)
+                         1, 1, 6, base, payload_off,
+                         filesz if text_words is None else 4 * text_words, 0, 0, 4, 0)
         struct.pack_into("<10I", blob, shoff + 80,
                          names.index(b".lib.ent"), 1, 2, metadata_addr, metadata_off, 16, 0, 0, 4, 0)
         struct.pack_into("<10I", blob, shoff + 120,
@@ -1758,6 +1762,9 @@ int main(int argc, char **argv) {
            (unsigned)g_probe_state.r[4], (unsigned)g_probe_state.r[29],
            (unsigned long)sr_aot_return_unwind_count(),
            g_probe_state.flow_kind == SR_FLOW_FATAL);
+    printf("PROBE_REGS hi=0x%08x lo=0x%08x", (unsigned)g_probe_state.hi, (unsigned)g_probe_state.lo);
+    for (int r = 0; r < 32; r++) printf(" r%d=0x%08x", r, (unsigned)g_probe_state.r[r]);
+    printf("\n");
     return 0;
 }
 """
@@ -2197,6 +2204,7 @@ def _build_depth_probe(
     words: tuple[int, ...], work: Path, *, codegen_args: tuple[str, ...] = (),
     mutate: dict[str, tuple[str, str]] | None = None, vector: int | None = None,
     runtime_module: tuple[int, int, tuple[int, ...]] | None = None,
+    text_words: int | None = None,
 ) -> tuple[Path | None, str]:
     """Translate a source-owned fixture and link it into the depth-probe harness.
 
@@ -2204,7 +2212,8 @@ def _build_depth_probe(
     ``recomp.c``, ``recomp.h``, ``guest_interp.c`` or ``sr_coro.c`` to one exact
     replacement applied to a scratch copy, so a mutant is generated, compiled and run
     through the same production path as the unmutated build. ``vector`` points every LLE
-    exception vector at that guest address.
+    exception vector at that guest address. ``text_words`` ends the .text section after that
+    many words (_write_minimal_elf), in an image that exports its first word.
     """
     assert CC is not None
     mutate = mutate or {}
@@ -2216,7 +2225,8 @@ def _build_depth_probe(
         raise AssertionError(f"unsupported mutation target(s): {sorted(unknown)}")
     elf = work / "fixture.elf"
     _write_minimal_elf(elf, words, base=_PROBE_BASE,
-                       exported_entries=(vector,) if vector is not None else ())
+                       exported_entries=(vector,) if vector is not None else
+                       (_PROBE_BASE,) if text_words is not None else (), text_words=text_words)
     generated = work / "probe.c"
     codegen_tool = _mutated_copy(CODEGEN_TOOL, work, mutate.get("codegen.py"))
     analysis = [name for name in ("analyze.py", "entry_frame_balance.py") if name in mutate]
@@ -2317,7 +2327,7 @@ def _run_depth_probe(exe: Path, iterations: int,
         return -1, f"PROBE_NO_STOP: the run did not stop within {timeout} s", {}
     fields: dict[str, int] = {}
     for line in run.stdout.splitlines():
-        if line.startswith(("DEPTH_PROBE ", "INTERP_PROBE ")):
+        if line.startswith(("DEPTH_PROBE ", "INTERP_PROBE ", "PROBE_REGS ")):
             for item in line.split()[1:]:
                 key, _, value = item.partition("=")
                 fields[key] = int(value, 0)
@@ -3598,6 +3608,22 @@ class GeneratedCallDepthTests(unittest.TestCase):
             {"recomp.c": (".entry_sp = boundary->call_sp,", ".entry_sp = boundary->resume_sp,")},
             lambda r: r[0][0] != 0 or r[0][2].get("v1") != _PROBE_SP,
         )
+
+    def test_an_interrupt_word_access_stops_by_name(self):
+        # mfic and mtic reach the CPU's interrupt-enable word, which is kernel code's (#5476).
+        # In either tier the run stops before the instruction has any effect; the interpreter
+        # names it and its PSP record.
+        for name, word in (("mfic", 0x70020024), ("mtic", 0x70000026)):
+            words = _probe_program([word, _jr(_RA), _NOP])
+            for args, stop in (
+                    ((), "sr_unimplemented: function 0x00001010: opcode 0x1c at 0x00001010"),
+                    (("--omit-aot=0x00001010",),
+                     f"INTERRUPT_WORD: {name} at 0x00001010 is kernel code's access to the "
+                     "interrupt-enable word, measured (PSP-CPU-EDGES-001)")):
+                with self.subTest(name, codegen_args=args):
+                    _generated, results = self._probe(words, (0,), codegen_args=args)
+                    self.assertEqual(results[0][0], 1, results[0][1])
+                    self.assertIn(stop, results[0][1])
 
     def test_an_interpreted_longjmp_reaches_the_setjmp_frame(self):
         # longjmp runs in the interpreter, called by G or tail-called by H. Its `jr $ra` into

@@ -9,6 +9,7 @@
 
 #include "hle_internal.h"
 #include "hle_power.h"
+#include "cpu_lle.h"
 
 #define A0 (s->r[4])
 #define A1 (s->r[5])
@@ -68,6 +69,26 @@ static uint32_t s_pll_freq = SR_POWER_BOOT_PLL_MHZ, s_cpu_freq = SR_POWER_BOOT_C
 
 uint32_t sr_power_bus_clock_mhz(void) { return s_bus_freq; }
 
+/* The CPU clock cycles that have gone by, as 32 bits that wrap: guest time in microseconds times
+ * the CPU clock in MHz, plus what the clock's changes left. COP0 Count follows it
+ * (sr_cpu_set_cycle_source). PSP-CPU-EDGES-001 read 220.8 to 221.1 counts per microsecond at 222
+ * MHz and 331.2 to 331.6 at 333 MHz, half a percent under the clock the getters report; the cause
+ * is not measured, so the reported clock is used. Guest time comes from the scheduler, so under
+ * the deterministic clock the cycles are deterministic too. */
+static uint32_t s_cpu_cycle_offset;
+
+static uint32_t power_cpu_cycles(void) {
+    /* The COSIM guest lane's effects are rolled back, so it takes no new clock sample. */
+    if (!sr_guest_lane_hold.held) sched_vtime_refresh();
+    return (uint32_t)now_usec() * s_cpu_freq + s_cpu_cycle_offset;
+}
+
+/* The cycles go on from their value at the moment of the change, at the new rate. */
+static void power_set_cpu_clock(uint32_t mhz) {
+    s_cpu_cycle_offset += (uint32_t)now_usec() * (s_cpu_freq - mhz);
+    s_cpu_freq = mhz;
+}
+
 uint32_t h_PowerGetPllClockFrequencyInt(CpuState *s) { (void)s; return s_pll_freq; }
 uint32_t h_PowerGetCpuClockFrequencyInt(CpuState *s) { (void)s; return s_cpu_freq; }
 uint32_t h_PowerGetBusClockFrequencyInt(CpuState *s) { (void)s; return s_bus_freq; }
@@ -95,7 +116,7 @@ uint32_t h_PowerSetClockFrequency(CpuState *s) {
     if (A1 == 0u || A1 > 333u) return SCE_ERROR_INVALID_VALUE;
     if (A2 == 0u || A2 > 166u) return SCE_ERROR_INVALID_VALUE;
     s_pll_freq = A0;
-    s_cpu_freq = A1;
+    power_set_cpu_clock(A1);
     s_bus_freq = A2;
     return 0;
 }
@@ -108,7 +129,7 @@ uint32_t h_PowerSetClockFrequency(CpuState *s) {
  * retained verbatim, as h_PowerSetClockFrequency retains its arguments. */
 uint32_t h_PowerSetCpuClockFrequency(CpuState *s) {
     if (A0 < 1u || A0 > s_pll_freq) return SCE_ERROR_INVALID_VALUE;
-    s_cpu_freq = A0;
+    power_set_cpu_clock(A0);
     return 0;
 }
 
@@ -134,6 +155,7 @@ uint32_t h_PowerSetBusClockFrequency(CpuState *s) {
  * clock fixtures from one another. Adds no production behaviour. */
 void sr_hle_test_power_reset(void) {
     s_pll_freq = SR_POWER_BOOT_PLL_MHZ; s_cpu_freq = SR_POWER_BOOT_CPU_MHZ; s_bus_freq = SR_POWER_BOOT_BUS_MHZ;
+    s_cpu_cycle_offset = 0u;
 }
 #endif
 
@@ -233,6 +255,7 @@ void sr_hle_test_power_lock_reset(void) { s_power_lock_count = 0u; s_power_tick_
  * 2026-10-15, record PSP-HLE-POWER-001 (cases pll-clock-float, cpu-clock-float, cpu-clock-alias,
  * bus-clock-float). */
 void sr_hle_power_register_clock(void) {
+    sr_cpu_set_cycle_source(power_cpu_cycles);
     sr_hle_register(0x34f9c463, "scePowerGetPllClockFrequencyInt", h_PowerGetPllClockFrequencyInt);
     sr_hle_register(0xfdb5bfe9, "scePowerGetCpuClockFrequencyInt", h_PowerGetCpuClockFrequencyInt);
     sr_hle_register(0xfee03a2f, "scePowerGetCpuClockFrequency", h_PowerGetCpuClockFrequencyInt);
