@@ -47,20 +47,20 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 ### HLE Semantic Status Census
 
 Registered NIDs: **739** (dedicated **691**, fake_success **3**, controlled_unsupported **45**).
-Semantic handler census: **666** handlers across **30** API families, covering **698** handler-associated NID registrations.
+Semantic handler census: **667** handlers across **30** API families, covering **698** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 23 |
-| `partial` | 611 | 628 |
+| `partial` | 612 | 629 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
-| `unreviewed` | 37 | 39 |
+| `unreviewed` | 37 | 38 |
 
 | API Family | Complete | Partial | Compatibility | Controlled Unsupported | Unreviewed | Total Handlers | NID Registrations |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `newlib` | 0 | 0 | 0 | 0 | 1 | 1 | 1 |
-| `other` | 1 | 2 | 0 | 0 | 0 | 3 | 3 |
+| `other` | 1 | 2 | 0 | 0 | 1 | 4 | 4 |
 | `sceAtrac` | 0 | 25 | 0 | 0 | 9 | 34 | 35 |
 | `sceAudio` | 0 | 18 | 0 | 0 | 1 | 19 | 20 |
 | `sceAudiocodec` | 0 | 5 | 0 | 0 | 0 | 5 | 5 |
@@ -72,7 +72,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
 | `sceHprm` | 0 | 5 | 0 | 0 | 0 | 5 | 6 |
 | `sceImpose` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceIo` | 2 | 31 | 0 | 0 | 1 | 34 | 34 |
-| `sceKernel` | 3 | 182 | 0 | 0 | 8 | 193 | 212 |
+| `sceKernel` | 3 | 183 | 0 | 0 | 7 | 193 | 211 |
 | `sceMp3` | 0 | 22 | 0 | 0 | 0 | 22 | 22 |
 | `sceMpeg` | 0 | 32 | 0 | 2 | 6 | 40 | 40 |
 | `sceMpegbase` | 0 | 6 | 0 | 0 | 0 | 6 | 6 |
@@ -89,7 +89,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **14** | **611** | **1** | **3** | **37** | **666** | **698** |
+| **Total** | **14** | **612** | **1** | **3** | **37** | **667** | **698** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -1167,6 +1167,10 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_kernel_devkit_version_measured
   - Evidence: src/rt/sdkver.h:SR_PSP_FIRMWARE_DEVKIT_VERSION
   - Evidence: hardware oracle 2026-10-15 PSP-SYSTEM-001 case model-profile (0x06060110)
+- **`h_KernelPrintf`** (`sceKernel`): `sceKernelPrintf` (0x13a5abef)
+  - Limitation: the text goes to the host log; the answer for an unreadable format, 0x80000103 here, is not measured, nor is the call with a debug console attached
+  - Evidence: probe case hle-user-misc, row misc-printf (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): 0 for a plain text, for one with a number and a string, and for an empty one
+  - Evidence: tests/native/hle_thread_selftest.c:test_guest_log_framing
 - **`h_KernelStderr`** (`sceKernel`): `sceKernelStderr` (0xf78ba90a)
   - Limitation: returns 0x00936f17; PSP-HLE-STDIO-001 recorded this kernel UID on one PSP-3000 in both measured launch contexts, which agree on it (from the XMB on boots 135 and 222, in the game context on boot 200; ARK-5 5.1.0 and 5.2.0), every launch through PSPLink, whose tty the handle is; its value on a launch without PSPLink, on another console and on other system software is unmeasured; measured in both contexts and reproduced through the handle: a one-byte sceIoWrite returns 1 and the import returns the same handle afterwards; unmeasured in either context: sceIoClose, which answers the refusal modelled from the Stdout close (0x80020325) and closes nothing, a write of more than one byte and sceIoWriteAsync (both return the count), sceIoRead, sceIoLseek, sceIoLseek32 and sceIoIoctl (the runtime's earlier standard-stream error 0x80010009, not a PSP result), and sceIoCloseAsync, which stops at the named boundary IO_STD_HANDLE_OPERATION (0x80010086) (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-STDIO-001: stdio-handles, stdio-write-stderr)
@@ -1193,6 +1197,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_utils_mt19937
 - **`h_LibcClock`** (`sceKernel`): `sceKernelLibcClock` (0x91e4f6a7)
   - Limitation: the low word of the RTC tick, as measured; the recording in libc.expected shows only that the value advances
+  - Evidence: probe case hle-user-misc, row misc-time (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): over a 20 ms delay it advances with the system time, 1 microsecond apart, from another zero
   - Evidence: PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcClock: OK (the value advances)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-libc-clock, tt-libc-time)
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
@@ -1204,7 +1209,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
   - Evidence: tests/native/hle_thread_selftest.c:test_bulk_clock_reads_are_side_effect_free
 - **`h_LibcTime`** (`sceKernel`): `sceKernelLibcTime` (0x27cc57f0)
-  - Limitation: NULL and valid pointers follow the recording; an invalid pointer answers 0x80000103 here where the PSP recorded 0
+  - Limitation: NULL, a valid pointer and the recording's invalid one (0xDEADBEEF) follow it, and so does every address outside memory; a kernel address such as 0x88000000 is still taken here: the call returns the time and writes it to the memory below, and what a PSP does with one is not measured
   - Evidence: PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcTime: a NULL pointer returns the time and writes nothing, a valid one returns and writes it, an invalid one returns 0
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
 - **`h_LoadModule`** (`sceKernel`): `sceKernelLoadModule` (0x977de386)
@@ -2136,8 +2141,9 @@ Semantic handler census: **666** handlers across **30** API families, covering *
 - **`h_NpDrmSetLicenseeKey`** (`sceNp`): `sceNpDrmSetLicenseeKey` (0xa1336091)
   - Limitation: records the 16-byte key and returns 0; the 0x80550902 refusal of a null or unreadable key follows PPSSPP and is not hardware measured; sceNpDrmEdataSetupKey only checks that a key was set, as PPSSPP does, and does not decrypt with its bytes
 - **`h_OpenPSIDGetOpenPSID`** (`sceOpen`): `sceOpenPSIDGetOpenPSID` (0xc69bebce)
-  - Limitation: no PSP measurement: answers 0 with the 16 bytes of the console profile, never a real console's; the refusal of NULL or an unwritable output is the runtime's
+  - Limitation: answers 0 with the 16 bytes of the console profile, never a real console's; the refusal of NULL or an unwritable output is the runtime's
   - Evidence: public ABI (PSPSDK pspopenpsid.h: sceOpenPSIDGetOpenPSID)
+  - Evidence: probe case hle-user-misc, row misc-psid (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): answers 0, writes 16 bytes and nothing behind them, the same both times; the bytes were not recorded
   - Evidence: tests/native/hle_thread_selftest.c:test_console_profile_identity
 - **`h_PowerGetBatteryChargingStatus`** (`scePower`): `scePowerGetBatteryChargingStatus` (0xb4432bc8)
   - Limitation: reports the modeled charging state, measured 0 on AC with a full battery and on battery; the status of a charging battery is not measured

@@ -1087,9 +1087,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "public ABI (PSPSDK pspopenpsid.h: sceOpenPSIDGetOpenPSID)",
+            "probe case hle-user-misc, row misc-psid (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): answers 0, writes 16 bytes and nothing behind them, the same both times; the bytes were not recorded",
             "tests/native/hle_thread_selftest.c:test_console_profile_identity",
         ],
-        "limitation": "no PSP measurement: answers 0 with the 16 bytes of the console profile, never a real console's; the refusal of NULL or an unwritable output is the runtime's",
+        "limitation": "answers 0 with the 16 bytes of the console profile, never a real console's; the refusal of NULL or an unwritable output is the runtime's",
     },
     "h_NetTerm": {
         "status": "partial",
@@ -3664,9 +3665,18 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "runs a pending callback, then waits the full duration; the context refusal is recorded, the callback order and the delay's length are source-tested, not measured",
     },
+    "h_KernelPrintf": {
+        "status": "partial",
+        "evidence": [
+            "probe case hle-user-misc, row misc-printf (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): 0 for a plain text, for one with a number and a string, and for an empty one",
+            "tests/native/hle_thread_selftest.c:test_guest_log_framing",
+        ],
+        "limitation": "the text goes to the host log; the answer for an unreadable format, 0x80000103 here, is not measured, nor is the call with a debug console attached",
+    },
     "h_LibcClock": {
         "status": "partial",
         "evidence": [
+            "probe case hle-user-misc, row misc-time (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): over a 20 ms delay it advances with the system time, 1 microsecond apart, from another zero",
             "PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcClock: OK (the value advances)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-libc-clock, tt-libc-time)",
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
@@ -3680,7 +3690,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcTime: a NULL pointer returns the time and writes nothing, a valid one returns and writes it, an invalid one returns 0",
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
         ],
-        "limitation": "NULL and valid pointers follow the recording; an invalid pointer answers 0x80000103 here where the PSP recorded 0",
+        "limitation": "NULL, a valid pointer and the recording's invalid one (0xDEADBEEF) follow it, and so does every address outside memory; a kernel address such as 0x88000000 is still taken here: the call returns the time and writes it to the memory below, and what a PSP does with one is not measured",
     },
     "h_LibcGettimeofday": {
         "status": "partial",
@@ -5220,7 +5230,7 @@ UNREVIEWED_REASONS: dict[str, str] = {
     "h_CreateNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
     "h_DeleteNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
     "h_IoRename": "#5715 carries its PSP measurements (PSP-HLE-IO-NAMES-001); review it on those once they land",
-    "h_KernelPrintf": "the return value, and the result for an unreadable format, need a PSP measurement",
+    "h_KernelStdioPrintf": "answers the length of the text; the return value needs a PSP measurement",
     "h_LoadExec": "the refusals and what the next program receives need a PSP measurement",
     "h_LoadModuleByID": "no recorded cell and no test enters it through its NID; a load by descriptor needs both",
     "h_ModuleStreamWrite": "#5787 corrects its name and return value",

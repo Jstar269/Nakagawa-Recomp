@@ -29023,9 +29023,23 @@ static void test_time_domains_are_coherent(void) {
     uint32_t libc_time_out = TV_OUT + 0x20u;
     cpu.r[4] = libc_time_out;
     uint32_t libc_time = sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_TIME);
-    expect(libc_time == MEM_R32(libc_time_out) && libc_time == (uint32_t)((rtc1 - 62135596800000000ull) / 1000000u) &&
-               libc_time % 86400u == tv_sec % 86400u,
-           "libc time counts from 1970 and gettimeofday from midnight UTC (PSP-HLE-THREAD-TIME-001 tt-libc-time)");
+    expect(libc_time == MEM_R32(libc_time_out) &&
+               libc_time == (uint32_t)((rtc2 - 62135596800000000ull) / 1000000u),   /* RTC tick of 1970 */
+           "libc time counts from the Unix epoch");
+    /* Failing before: gettimeofday counted from 1970 too. */
+    expect(libc_time >= 86400u && tv_sec % 86400u == libc_time % 86400u,
+           "gettimeofday's seconds are libc time's since midnight UTC, as two PSP boots recorded");
+    /* PSPAutotests misc/libc.expected (e37443a6): NULL returns the time, a pointer that cannot be
+     * written returns 0. Failing before: the second answered 0x80000103. */
+    cpu.r[4] = 0u;
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_TIME) == libc_time,
+           "libc time returns the time for a NULL pointer");
+    static const uint32_t unwritable[] = {0xdeadbeefu, SR_GUEST_RAM_END - 2u};
+    for (size_t i = 0; i < 2u; i++) {
+        cpu.r[4] = unwritable[i];
+        expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_TIME) == 0u,
+               "libc time returns 0 for a pointer it cannot write");
+    }
     uint32_t profile_zone = sysreg_sysparam_int(6u), profile_daylight = sysreg_sysparam_int(7u);
     int64_t profile_local_minutes = (int64_t)(int32_t)profile_zone + (profile_daylight ? 60 : 0);
     expect(tv_usec < 1000000u && MEM_R32(TZ_OUT) == 0u && MEM_R32(TZ_OUT + 4u) == 0u,
@@ -31647,7 +31661,7 @@ static void test_bulk_clock_reads_are_side_effect_free(void) {
         cpu.r[5] = TZ_OUT;
         (void)sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_GETTIMEOFDAY);
         expect(MEM_R32(TV_OUT) == tv_sec0 && MEM_R32(TV_OUT + 4u) == tv_usec0,
-               "10000 gettimeofday reads return the identical Unix time");
+               "10000 gettimeofday reads return the identical time of day");
     }
     expect(s_vtime_us == before,
            "10000 reads of every clock leave the scheduler timeline untouched");
@@ -70137,7 +70151,10 @@ static void test_guest_log_framing(void) {
                    MEM_R32(result) == sizeof(text) - 1u && MEM_R32(result + 4u) == 0u,
                    "guest log: collect the queued write's unchanged byte count");
         } else {
-            expect(rc == sizeof(text) - 1u, "guest log: unchanged guest byte count");
+            /* sceKernelPrintf answers 0 on a PSP (PSP-HLE-USER-MISC-001 misc-printf). Failing before:
+             * it answered the length, as the others do. */
+            expect(rc == (writers[i].nid == 0x13a5abefu ? 0u : sizeof(text) - 1u),
+                   "guest log: the writer's answer, a byte count but for sceKernelPrintf's 0");
         }
         const char *log = rt_capture_end();
         expect(strstr(log, writers[i].prefix) && strstr(log, "diagnostic") &&
@@ -70156,6 +70173,17 @@ static void test_guest_log_framing(void) {
     const char *full = rt_capture_end();
     expect(count_occurrences(full, "GAMELOG: ") == 2 &&
            strcspn(full, "\r\n") < 1023u, "guest log: Android pump cannot split off a bare continuation");
+
+    /* The other two texts of misc-printf. */
+    static const char formatted[] = "%d %s\n", argument[] = "x";
+    fd_guest_copy(buf, formatted, sizeof(formatted));
+    fd_guest_copy(buf + 0x40u, argument, sizeof(argument));
+    rt_capture_begin();
+    const uint32_t two = std_handle_call(0x13a5abefu, buf, 7u, buf + 0x40u);
+    const char *written = rt_capture_end();
+    expect(two == 0u && strstr(written, "GAMELOG: 7 x"), "sceKernelPrintf writes its arguments and answers 0");
+    MEM_W8(buf, 0u);
+    expect(std_handle_call(0x13a5abefu, buf, 0u, 0u) == 0u, "sceKernelPrintf of an empty text answers 0");
 
     /* A diagnostic argument such as a missing guest path also shares the stream. */
     fd_guest_copy(buf, text, sizeof(text));

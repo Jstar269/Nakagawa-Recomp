@@ -143,17 +143,26 @@ static uint32_t h_KernelUtilsMt19937UInt(CpuState *s) {
     return y ^ (y >> 18);
 }
 
-static uint32_t h_KernelPrintf(CpuState *s) {
-    char fmt_check[1024];   /* the whole format must be readable, NUL-terminated guest text */
-    if (!guest_cstr(A0, fmt_check, sizeof(fmt_check)))
-        return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    /* printf formats its variadic words ($5 onward) and returns the formatted
-     * length. The PSP debug console is the host log here; the guest sees only the
-     * return value. */
+/* Formats the variadic words ($5 onward) to the host log, which stands in for the PSP's debug
+ * console. The length of the text, or -1 when the format is not readable, NUL-terminated guest
+ * text; what a PSP answers for that is not measured. */
+static int guest_printf_to_log(CpuState *s) {
+    char fmt_check[1024];
+    if (!guest_cstr(A0, fmt_check, sizeof(fmt_check))) return -1;
     char line[1024];
     int written = sr_guest_format_host(s, A0, 5u, line, (int)sizeof(line));
     nk_guest_log("GAMELOG: %s\n", line);
-    return (uint32_t)written;
+    return written;
+}
+/* sceKernelPrintf returns 0 and not a length: PSP-measured (PSP-HLE-USER-MISC-001 misc-printf) for
+ * "nk\n", for "%d %s\n" and for an empty text, from a user program with no debug console. */
+static uint32_t h_KernelPrintf(CpuState *s) {
+    return guest_printf_to_log(s) < 0 ? SCE_KERNEL_ERROR_ILLEGAL_ADDR : 0u;
+}
+/* The kernel's own printf returns the length here; no PSP was asked for this one. */
+static uint32_t h_KernelStdioPrintf(CpuState *s) {
+    const int written = guest_printf_to_log(s);
+    return written < 0 ? SCE_KERNEL_ERROR_ILLEGAL_ADDR : (uint32_t)written;
 }
 
 /* Positive-capacity termination and the full rendered count follow uOFW
@@ -239,7 +248,7 @@ void hle_register_init_kernel_utils_1(void) {
 /* From sr_hle_init(). */
 void hle_register_init_kernel_utils_2(void) {
     sr_hle_register(0x13a5abef, "sceKernelPrintf", h_KernelPrintf);
-    sr_hle_register(0xcab439df, "printf", h_KernelPrintf);
+    sr_hle_register(0xcab439df, "printf", h_KernelStdioPrintf);
     sr_hle_register(0xe860e75e, "sceKernelUtilsMt19937Init", h_KernelUtilsMt19937Init);
     sr_hle_register(0x06fb8a63, "sceKernelUtilsMt19937UInt", h_KernelUtilsMt19937UInt);
     hle_register_std_handle_handlers();
