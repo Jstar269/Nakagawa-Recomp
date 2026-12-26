@@ -160,7 +160,7 @@ Those operations require separate, transactional workflows with their own proven
 
 ## Commands the doctor sits beneath
 
-Importing a disc, building a package and starting a game are done in the player (**BUILD PACKAGE**,
+Importing a disc, building a package and starting a game are done in the player (**BUILD GAME**,
 **PLAY**) and with `tools/nk_cli.py` (`prepare`, `build-package`, `launch`); the doctor is their
 preflight. These questions about the workspace stay open:
 
@@ -410,8 +410,8 @@ The state of each build and workspace ergonomics item:
    build, configured input, or configured output path, as an advisory `WARN` naming the path at risk;
 5. [DONE - #368] define bounded artifact accumulation and a safe, scoped `clean-all` workflow:
 6. [PARTIAL - #368] stop root-level artifact pollution and document the intended output roots: the
-   `build` lifecycle tests no longer take their `BUILD_DIR` from the repository root, so they cannot
-   make Make write `spaces/` litter into a checkout, and a whitespace-bearing `BUILD_DIR` is refused
+   `build` lifecycle tests no longer take their `BUILD_DIR` from the repository root, so their Make
+   runs cannot write `spaces/` litter into a checkout, and a whitespace-bearing `BUILD_DIR` is refused
    outright; `clean-preview` still selects only its bounded allowlist (the disposable roots in the
    table), and linked-worktree build output is now surfaced by `WORKTREES_BUILD_SIZE`. The fixed
    paths a run or a tool reads or writes outside `BUILD_ROOT` and `LOG_DIR` are one inventory,

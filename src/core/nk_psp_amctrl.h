@@ -15,8 +15,10 @@
  * NkPspCtx so the keyvault rows and amctrl constants come from the KeyStore
  * and a missing entry fails closed by name; results are the boundary's
  * NK_PSP_* codes.  MAC type 2 and cipher type 2 use the console's fuse ID
- * (KIRK commands 5 and 8) and are refused as CONTEXT_REQUIRED; nothing runs
- * them with a default.  The PGD reader lives in src/rt.
+ * (KIRK commands 5 and 8): they run only when the KeyStore holds the user's
+ * own Fuse ID (NK_PSP_CONSOLE_FUSE_ID, #5126) and are refused as
+ * CONTEXT_REQUIRED otherwise; nothing runs them with a default.  The PGD
+ * reader lives in src/rt.
  * sceNpDrmGetFixedKey and the encrypt direction are not ported.
  */
 
@@ -48,17 +50,19 @@ typedef struct
 } CIPHER_KEY;
 
 /* Fixed-key MAC types 1 (plain) and 3 (encrypted again) are enabled; type 2
- * needs the console's fuse ID and fails CONTEXT_REQUIRED. */
+ * needs the user's own Fuse ID in the KeyStore and fails CONTEXT_REQUIRED
+ * without it. */
 int sceDrmBBMacInit(NkPspCtx *ctx, MAC_KEY *mkey, int type);
 int sceDrmBBMacUpdate(NkPspCtx *ctx, MAC_KEY *mkey, const u8 *buf, int size);
 int sceDrmBBMacFinal(NkPspCtx *ctx, MAC_KEY *mkey, u8 *buf, const u8 *vkey);
 /* Compare a stored MAC, returning NK_PSP_ERR_INTEGRITY on mismatch. */
 int sceDrmBBMacFinal2(NkPspCtx *ctx, MAC_KEY *mkey, const u8 *tag, const u8 *vkey);
-/* Derive the version key a type-3 BB MAC was made with. */
+/* Derive the version key a BB MAC (type 1, 2 or 3) was made with. */
 int bbmac_getkey(NkPspCtx *ctx, MAC_KEY *mkey, const u8 *bbmac, u8 *vkey);
 
-/* Cipher type 1 (fixed key), mode 2 (decrypt) is the one enabled; type 2
- * needs the console's fuse ID (CONTEXT_REQUIRED), and mode 1 (encrypt,
+/* Mode 2 (decrypt) of cipher type 1 (fixed key) is enabled, and of type 2
+ * when the KeyStore holds the user's own Fuse ID (CONTEXT_REQUIRED without
+ * it); mode 1 (encrypt,
  * which draws a fresh key from the KIRK PRNG) is not part of the boundary. */
 int sceDrmBBCipherInit(NkPspCtx *ctx, CIPHER_KEY *ckey, int type, int mode,
                        const u8 *header_key, const u8 *version_key, u32 seed);

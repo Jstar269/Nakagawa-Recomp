@@ -496,6 +496,8 @@ uint32_t sdl3vk_buttons(void);
 uint32_t sdl3vk_consume_button_pulses(void);   /* clears the pulses; returns them */
 void     sdl3vk_analog(uint8_t *lx, uint8_t *ly);
 int      sdl3vk_pad_present(void);
+/* The SDL id of the pad the game reads, 0 for none. The pause menu's prompts follow it (#4981). */
+uint32_t sdl3vk_pad_in_use(void);
 
 /* Text entry for the in-window on-screen keyboard (src/rt/osk_overlay.c). While claimed, the
  * window accepts typed text, Escape cancels instead of quitting, and the editing keys are

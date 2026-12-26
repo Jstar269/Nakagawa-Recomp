@@ -12,7 +12,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define NK_COVER_ART_USER_AGENT "NakagawaRecomp/CoverArt"
 #define NK_COVER_ART_READ_CHUNK 16384u
 
 static PackageHttpOpen resolve_transport(PackageHttpOpen transport, void **context) {

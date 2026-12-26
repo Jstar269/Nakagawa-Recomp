@@ -134,8 +134,26 @@ static inline void nk_guest_log(const char *format, ...) {
     if (text != local) free(text);
 }
 
+/* The longest event line, its line end not counted, and the buffer that holds one: a line end
+ * before it, the text, its line end and a terminator. */
+#define NK_EVENT_LINE_MAX 1023u
+#define NK_EVENT_LINE_BUFFER_BYTES (NK_EVENT_LINE_MAX + 3u)
+/* How much of a refused event's text its replacement line quotes. */
+#define NK_EVENT_LINE_HEAD_BYTES 96u
+
+/* One whole event line in out, ready for one write (#4253): with fresh_line a line end first, so
+ * the event starts a line of its own after output that did not end one; then the text, " t_ns="
+ * and the timestamp when it is not 0, and the line end. Returns its length, or 0 when out is
+ * smaller than NK_EVENT_LINE_BUFFER_BYTES. An event over NK_EVENT_LINE_MAX is never cut in
+ * silence: the line is then
+ *   BOOT_EVENT phase=event_not_written reason=too_long bytes=<n> limit=1023 event=<its start>
+ * (reason=format when the text cannot be formatted at all). */
+size_t nk_shared_event_line_format(char *out, size_t out_capacity, bool fresh_line,
+                                   uint64_t timestamp_ns, const char *format, va_list args);
+
 /* Writes the same formatted line to stderr_stream and, when path is nonempty, to an
- * append-binary event file. The caller supplies one timestamp for both records. */
+ * append-binary event file, each in one write, so no other thread's output can land inside it.
+ * The caller supplies one timestamp for both records. */
 void nk_shared_boot_event_vwrite(FILE *stderr_stream, uint64_t timestamp_ns,
                                  const char *format,
                                  va_list args);
@@ -277,6 +295,26 @@ NkSavedataEvent nk_savedata_event_parse(const char *line, char *name, size_t nam
                                         unsigned long *refused);
 
 
+/* Local play's room (#4747): the runtime writes the first line when the room it hosts opens and
+ * the second when it closes, so the player says "this device hosts the room" only while it does.
+ * A line may carry the " t_ns=<digits>" suffix nk_shared_boot_event_vwrite adds. */
+#define NK_LOCAL_PLAY_ROOM_OPEN_EVENT "BOOT_EVENT phase=local_play_room state=open"
+#define NK_LOCAL_PLAY_ROOM_CLOSED_EVENT "BOOT_EVENT phase=local_play_room state=closed"
+/* 1 for the open line, 0 for the closed line, -1 for any other line. */
+int nk_local_play_room_event_parse(const char *line);
+
+/* The render scale picked in the game's pause menu (#3391): the runtime writes this line once the
+ * renderer runs at it, and the player keeps the last one for the game (its title_play entry).
+ *   BOOT_EVENT phase=render_scale scale=<1..4>
+ * A line may carry the " t_ns=<digits>" suffix nk_shared_boot_event_vwrite adds. */
+#define NK_RENDER_SCALE_MAX 4
+#define NK_RENDER_SCALE_EVENT_LINE_MAX 64u
+/* The line for `scale`, without a newline, in out; its length, or 0 (out empty) for a scale outside
+ * 1 to NK_RENDER_SCALE_MAX or an out that is too small. */
+size_t nk_render_scale_event_format(int scale, char *out, size_t out_size);
+/* The scale of such a line, or 0 for any other line. */
+int nk_render_scale_event_parse(const char *line);
+
 /* What the GPU GE renderer, while it runs, hands to the software renderer instead of drawing it
  * (#2151), in the order of ge_gpu.h's GEGPU_FALLBACK_* reasons (ge_gpu.h checks that they
  * agree). When one of them costs enough for long enough (the rule below), the runtime reports
@@ -295,6 +333,7 @@ typedef enum NkRenderEffect {
     NK_RENDER_EFFECT_MIPS,         /* mipmap levels no Vulkan texture holds */
     NK_RENDER_EFFECT_LINE,         /* lines the GPU path does not draw */
     NK_RENDER_EFFECT_POINT,        /* points the GPU path does not draw */
+    NK_RENDER_EFFECT_TEXTURE,      /* texture reads the GPU path does not make */
     NK_RENDER_EFFECT_COUNT
 } NkRenderEffect;
 

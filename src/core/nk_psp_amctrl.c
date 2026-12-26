@@ -11,8 +11,8 @@
  * as GPL-3.0-or-later.
  *
  * Modified for this project (see src/core/PROVENANCE.md):
- *   - the DRM BB MAC (types 1 and 3) and cipher (type 1, decrypt) for
- *     PSN UMD images and disc PGD. Final2 compares all bytes and returns
+ *   - the DRM BB MAC (types 1, 2 and 3) and cipher (types 1 and 2,
+ *     decrypt) for PSN UMD images and disc PGD. Final2 compares all bytes and returns
  *     NK_PSP_ERR_INTEGRITY on mismatch. The PGD reader lives in src/rt.
  *     sceNpDrmGetFixedKey and the encrypt direction are not ported;
  *   - every call takes an NkPspCtx: keyvault rows 0x38, 0x39 and 0x63 go
@@ -22,7 +22,10 @@
  *     name;
  *   - the fuse-ID types (MAC type 2, cipher type 2: KIRK commands 5 and 8)
  *     are refused as CONTEXT_REQUIRED instead of running with a default
- *     fuse ID;
+ *     fuse ID; since 2026-12-20 (#5126) they run, decrypt direction only,
+ *     when the KeyStore holds the user's own Fuse ID, with keyvault row 0x3A
+ *     and the per-console passes kirk5/kirk8, as PPSSPP v2.0's amctrl.c does
+ *     (30ac244e064748164c2ea4a135a597761aa1ab63);
  *   - the work buffers are local and bounded; a cipher run whose length is
  *     not a multiple of 16 derives its last keystream block in full and uses
  *     only the bytes it needs, as upstream's oversized KIRK buffer did;
@@ -36,10 +39,12 @@
 #include <string.h>
 
 #include "nk_psp_amctrl.h"
+#include "nk_psp_keystore.h"
 #include "nk_psp_kirk.h"
 
 #define AMCTRL_CHUNK 0x0800
 #define AMCTRL_MAC_CODE 0x38    /* MAC type 3 (and 1): fixed key */
+#define AMCTRL_CONSOLE_MAC_CODE 0x3A /* MAC type 2: with the console's own key */
 #define AMCTRL_CIPHER_CODE 0x39 /* cipher type 1: fixed key */
 #define AMCTRL_BBMAC_CODE 0x63  /* type-3 MAC wrap, cipher keystream */
 
@@ -90,12 +95,35 @@ static int do_kirk7(NkPspCtx *ctx, u8 *out, const u8 *in, int size, int type)
 	return NK_PSP_OK;
 }
 
-static int refuse_fuse_id(NkPspCtx *ctx, const char *what)
+/* KIRK command 5 with no header: AES-CBC encrypt under the console's own key. */
+static int do_kirk5(NkPspCtx *ctx, u8 *out, const u8 *in, int size)
 {
+	return kirk5(ctx, out, in, (size_t)size);
+}
+
+/* KIRK command 8 with no header: AES-CBC decrypt under the console's own key. */
+static int do_kirk8(NkPspCtx *ctx, u8 *out, const u8 *in, int size)
+{
+	return kirk8(ctx, out, in, (size_t)size);
+}
+
+/* The keyvault row a MAC of this type uses. */
+static int mac_code(int type)
+{
+	return type == 2 ? AMCTRL_CONSOLE_MAC_CODE : AMCTRL_MAC_CODE;
+}
+
+/* Type 2 needs the user's own Fuse ID; the message says only that it is
+ * missing and where it goes, never a value. */
+static int need_console_value(NkPspCtx *ctx, const char *what)
+{
+	if (kirk_console_value_present(ctx)) return NK_PSP_OK;
 	return nk_psp_fail(ctx, NK_PSP_ERR_CONTEXT, NULL,
 	                   "%s is bound to the console that installed it (its "
-	                   "fuse ID); Nakagawa needs that value from your own "
-	                   "PSP and never uses a default", what);
+	                   "fuse ID), and Nakagawa never uses a default. To "
+	                   "unlock it, add your own PSP's Fuse ID to "
+	                   NK_CONSOLE_FILE_DIR "/" NK_CONSOLE_FILE_NAME
+	                   " in Nakagawa's data folder", what);
 }
 
 /*************************************************************/
@@ -123,15 +151,17 @@ static int sub_158(NkPspCtx *ctx, u8 *buf, int size, u8 *key, int key_type)
 
 // type:
 //      1: fixed key, plain MAC
-//      2: use fuse id (refused: CONTEXT_REQUIRED)
+//      2: use fuse id (the user's own; CONTEXT_REQUIRED without it)
 //      3: use fixed id
 int sceDrmBBMacInit(NkPspCtx *ctx, MAC_KEY *mkey, int type)
 {
 	if (ctx == NULL || mkey == NULL) return NK_PSP_ERR_INTERNAL;
 	memset(mkey, 0, sizeof(*mkey));
-	if (type == 2)
-		return refuse_fuse_id(ctx, "this DRM BB MAC (type 2)");
-	if (type != 1 && type != 3) {
+	if (type == 2) {
+		int rc = need_console_value(ctx, "this DRM BB MAC (type 2)");
+		if (rc) return rc;
+	}
+	if (type != 1 && type != 2 && type != 3) {
 		return nk_psp_fail(ctx, NK_PSP_ERR_UNSUPPORTED, NULL,
 		                   "DRM BB MAC type %d is not part of the built-in "
 		                   "decryption boundary", type);
@@ -149,7 +179,7 @@ int sceDrmBBMacUpdate(NkPspCtx *ctx, MAC_KEY *mkey, const u8 *buf, int size)
 
 	if (ctx == NULL || mkey == NULL || size < 0 || (buf == NULL && size != 0))
 		return NK_PSP_ERR_INTERNAL;
-	if ((mkey->type != 1 && mkey->type != 3) || mkey->pad_size < 0 || mkey->pad_size > 16 ||
+	if (mkey->type < 1 || mkey->type > 3 || mkey->pad_size < 0 || mkey->pad_size > 16 ||
 	    size > INT_MAX - 16) {
 		return nk_psp_fail(ctx, NK_PSP_ERR_INTERNAL, NULL,
 		                   "DRM BB MAC state is not initialised");
@@ -174,7 +204,7 @@ int sceDrmBBMacUpdate(NkPspCtx *ctx, MAC_KEY *mkey, const u8 *buf, int size)
 		// save last data to pad buf
 		memcpy(mkey->pad, buf+size, (size_t)mkey->pad_size);
 
-		type = AMCTRL_MAC_CODE;
+		type = mac_code(mkey->type);
 
 		while(size+p > 0){
 			ksize = (size+p>=AMCTRL_CHUNK)? AMCTRL_CHUNK : size+p;
@@ -221,7 +251,7 @@ int sceDrmBBMacFinal(NkPspCtx *ctx, MAC_KEY *mkey, u8 *buf, const u8 *vkey)
 	const u8 *loc_1CD4 = NULL;
 
 	if (ctx == NULL || mkey == NULL || buf == NULL) return NK_PSP_ERR_INTERNAL;
-	if ((mkey->type != 1 && mkey->type != 3) || mkey->pad_size < 0 || mkey->pad_size > 16) {
+	if (mkey->type < 1 || mkey->type > 3 || mkey->pad_size < 0 || mkey->pad_size > 16) {
 		return nk_psp_fail(ctx, NK_PSP_ERR_INTERNAL, NULL,
 		                   "DRM BB MAC state is not initialised");
 	}
@@ -229,7 +259,7 @@ int sceDrmBBMacFinal(NkPspCtx *ctx, MAC_KEY *mkey, u8 *buf, const u8 *vkey)
 	if (retv)
 		return retv;
 
-	code = AMCTRL_MAC_CODE;
+	code = mac_code(mkey->type);
 
 	memset(kbuf, 0, 16);
 	retv = do_kirk4(ctx, kbuf, kbuf, 16, code);
@@ -261,6 +291,16 @@ int sceDrmBBMacFinal(NkPspCtx *ctx, MAC_KEY *mkey, u8 *buf, const u8 *vkey)
 
 	for(i=0; i<0x10; i++){
 		tmp1[i] ^= loc_1CD4[i];
+	}
+
+	// type 2: encrypted again with the console's own key, then the row
+	if(mkey->type==2){
+		retv = do_kirk5(ctx, tmp1, tmp1, 0x10);
+		if(retv)
+			goto _exit;
+		retv = do_kirk4(ctx, tmp1, tmp1, 0x10, code);
+		if(retv)
+			goto _exit;
 	}
 
 	if(vkey){
@@ -330,7 +370,7 @@ int bbmac_getkey(NkPspCtx *ctx, MAC_KEY *mkey, const u8 *bbmac, u8 *vkey)
 
 	memcpy(tmp1, kbuf, 16);
 
-	code = AMCTRL_MAC_CODE;
+	code = mac_code(type);
 	retv = do_kirk7(ctx, kbuf, tmp1, 0x10, code);
 	if(retv)
 		return retv;
@@ -383,7 +423,10 @@ static int sub_428(NkPspCtx *ctx, u8 *dbuf, int size, CIPHER_KEY *ckey)
 			tmp2[i] = ckey->key[i] ^ loc_1CF4[i];
 		}
 
-		retv = do_kirk7(ctx, tmp2, tmp2, 16, AMCTRL_CIPHER_CODE);
+		if(ckey->type==2)
+			retv = do_kirk8(ctx, tmp2, tmp2, 16);
+		else
+			retv = do_kirk7(ctx, tmp2, tmp2, 16, AMCTRL_CIPHER_CODE);
 		if(retv)
 			return retv;
 
@@ -421,7 +464,7 @@ static int sub_428(NkPspCtx *ctx, u8 *dbuf, int size, CIPHER_KEY *ckey)
 }
 
 // type: 1 use fixed key
-//       2 use fuse id (refused: CONTEXT_REQUIRED)
+//       2 use fuse id (the user's own; CONTEXT_REQUIRED without it)
 // mode: 1 for encrypt (not part of the boundary)
 //       2 for decrypt
 int sceDrmBBCipherInit(NkPspCtx *ctx, CIPHER_KEY *ckey, int type, int mode,
@@ -431,9 +474,11 @@ int sceDrmBBCipherInit(NkPspCtx *ctx, CIPHER_KEY *ckey, int type, int mode,
 
 	if (ctx == NULL || ckey == NULL) return NK_PSP_ERR_INTERNAL;
 	memset(ckey, 0, sizeof(*ckey));
-	if (type == 2)
-		return refuse_fuse_id(ctx, "this DRM BB cipher (type 2)");
-	if (type != 1) {
+	if (type == 2) {
+		int rc = need_console_value(ctx, "this DRM BB cipher (type 2)");
+		if (rc) return rc;
+	}
+	if (type != 1 && type != 2) {
 		return nk_psp_fail(ctx, NK_PSP_ERR_UNSUPPORTED, NULL,
 		                   "DRM BB cipher type %d is not part of the built-in "
 		                   "decryption boundary", type);
@@ -465,7 +510,7 @@ int sceDrmBBCipherUpdate(NkPspCtx *ctx, CIPHER_KEY *ckey, u8 *data, int size)
 
 	if (ctx == NULL || ckey == NULL || size < 0 || (data == NULL && size != 0))
 		return NK_PSP_ERR_INTERNAL;
-	if (ckey->type != 1) {
+	if (ckey->type != 1 && ckey->type != 2) {
 		return nk_psp_fail(ctx, NK_PSP_ERR_INTERNAL, NULL,
 		                   "DRM BB cipher state is not initialised");
 	}

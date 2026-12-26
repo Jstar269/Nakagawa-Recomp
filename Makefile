@@ -508,26 +508,31 @@ endif
 # choice reads the target (NK_TARGET_OS, #360) as well as the host. Every link line uses this
 # variable, never the raw option.
 # test_nk_zip counts the reads of its nested-header archive by wrapping fread (NK_ZIP_WRAP_FREAD,
-# the same linkers and the same SKIP on a Mac). test_disc_expand's and ge-patch-tess-selftest's failing-allocator cases wrap malloc: GNU ld,
+# the same linkers and the same SKIP on a Mac).
+# test_package_builder has the host refuse the terminate's SIGTERM by wrapping kill
+# (PACKAGE_BUILDER_WRAP_KILL, #4613; the same linkers and the same SKIP on a Mac). test_disc_expand's and ge-patch-tess-selftest's failing-allocator cases wrap malloc: GNU ld,
 # lld and the MinGW linker take -Wl,--wrap, ld64 has no such option, so a Mac's own build leaves
 # the define and the flag out and each test prints a named SKIP for its case (CMakeLists.txt
 # makes the same choice for test_disc_expand, the only one of the two it builds). The same
 # variable wraps nk_platform_file_lock_release for test_disc_expand, which checks that a failed
-# import deletes its lock file before it lets the lock go (NK_TEST_WRAP_LOCK_RELEASE). The
-# shared-helpers-selftest's bounded-reader out-of-memory case wraps malloc the same way
-# (SHARED_HELPERS_WRAP_MALLOC; CMakeLists.txt makes the same choice for test_shared_helpers).
+# import deletes its lock file before it lets the lock go (NK_TEST_WRAP_LOCK_RELEASE), and
+# nk_platform_sync_file and nk_platform_sync_dir, whose failure must fail an import
+# (NK_TEST_WRAP_SYNC). The shared-helpers-selftest's bounded-reader out-of-memory case wraps
+# malloc the same way (SHARED_HELPERS_WRAP_MALLOC; CMakeLists.txt makes the same choice for test_shared_helpers).
 ifeq ($(NK_TARGET_OS)-$(HOST_KIND),posix-Darwin)
 LD_GC_SECTIONS := -Wl,-dead_strip
 DISC_EXPAND_WRAP_MALLOC :=
 GE_PATCH_TESS_WRAP_MALLOC :=
 SHARED_HELPERS_WRAP_MALLOC :=
 NK_ZIP_WRAP_FREAD :=
+PACKAGE_BUILDER_WRAP_KILL :=
 else
 LD_GC_SECTIONS := -Wl,--gc-sections
-DISC_EXPAND_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc -DNK_TEST_WRAP_LOCK_RELEASE -Wl,--wrap=nk_platform_file_lock_release
+DISC_EXPAND_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc -DNK_TEST_WRAP_LOCK_RELEASE -Wl,--wrap=nk_platform_file_lock_release -DNK_TEST_WRAP_SYNC -Wl,--wrap=nk_platform_sync_file -Wl,--wrap=nk_platform_sync_dir
 GE_PATCH_TESS_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc
 SHARED_HELPERS_WRAP_MALLOC := -DNK_TEST_WRAP_MALLOC -Wl,--wrap=malloc
 NK_ZIP_WRAP_FREAD := -DNK_TEST_WRAP_FREAD -Wl,--wrap=fread
+PACKAGE_BUILDER_WRAP_KILL := -DNK_TEST_WRAP_KILL -Wl,--wrap=kill
 endif
 
 # Portable H.264 backend (src/rt/h264_ffmpeg.c): the pinned FFmpeg n4.4 H.264 decoder subset

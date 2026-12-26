@@ -68,7 +68,7 @@ validated PGFs through `nk_font_import_folder()` in staging. The game reads the 
 ## 3. Building the runtime package
 
 Each game becomes its own native program, called its runtime package. When the user presses
-BUILD PACKAGE, `src/player/package_builder.c` finds Python and the build tools and runs
+BUILD GAME, `src/player/package_builder.c` finds Python and the build tools and runs
 `tools/nk_cli.py build-package <disc id>` (`cmd_build_package()`), then shows the JSON progress
 lines that command prints as stages and a progress bar. A package that is still valid for the
 same inputs is reused, not rebuilt.
@@ -149,7 +149,7 @@ PSP games run several threads at once. The scheduler runs each guest thread on i
 (`src/rt/sr_coro.c`: Win32 fibers on Windows, `ucontext` on Linux, and its own small assembly switch on Android, macOS and the New 3DS) and switches between them: the
 highest-priority ready thread runs, and equal priorities take turns. Translated code calls
 `SR_YIELD` at function entries and loop back-edges, which uses up the running thread's time slice
-and lets the scheduler switch. Threads that wait on a semaphore, an event flag or a delay block
+and lets the scheduler switch; the interpreter does the same at a taken backward jump. Threads that wait on a semaphore, an event flag or a delay block
 until the scheduler wakes them.
 
 ## 10. System calls: `src/rt/hle.c` and the subsystem files

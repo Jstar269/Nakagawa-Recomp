@@ -623,7 +623,7 @@ static int s_fbsnap_win_n = 0;
 static int s_fbsnap_win_parsed;  /* SR_FBSNAP_WINDOWS is read once per process */
 static int s_fbsnap_every = -1;  /* cadence latched by the first FBSNAP-owned present */
 static uint32_t s_fbsnap_after;  /* SR_FBSNAP_AFTER, latched with the cadence */
-static uint32_t s_fbsnap_last;   /* vcount of the last FBSNAP arm */
+static uint32_t s_fbsnap_last;   /* vcount of the last accepted FBSNAP arm */
 static char s_fbcap_armed[128];  /* path armed for the CURRENT frame's present ("" = none) */
 static char s_fbcap_legacy[64];  /* legacy snap_*.ppm path for the same frame ("" = none) */
 uint32_t s_vramdump_vblanks[SR_VRAMDUMP_MAX_VBLANKS];
@@ -856,7 +856,6 @@ static const char *fbcap_arm_for_present(uint32_t vcount, const DisplayFrameStat
         }
         if (!in_window || vcount < s_fbsnap_after || vcount - s_fbsnap_last < (uint32_t)fs)
             return NULL;
-        s_fbsnap_last = vcount;
         if (s_fbsnap_win_n > 0)
             snprintf(s_fbcap_armed, sizeof s_fbcap_armed, "frame_v%u.ppm", vcount);
         else if (!sr_fbcap_path(SR_FBCAP_FBSNAP, vcount, s_fbcap_armed, sizeof s_fbcap_armed))
@@ -867,10 +866,15 @@ static const char *fbcap_arm_for_present(uint32_t vcount, const DisplayFrameStat
             snprintf(s_fbcap_legacy, sizeof s_fbcap_legacy, "snap_%u.ppm",
                      (vcount / (uint32_t)fs) % 8u);
         if (!sr_capture_arm(s_fbcap_armed)) {
+            /* Say so, and leave the cadence where it was: the next present asks again, so a busy
+             * capture slot delays this capture instead of silently losing it (#3902). */
+            fprintf(stderr, "FBSNAP f=%u swapchain capture -> SKIPPED (the capture slot is busy)\n",
+                    vcount);
             s_fbcap_armed[0] = '\0';
             s_fbcap_legacy[0] = '\0';
             return NULL;
         }
+        s_fbsnap_last = vcount;
         return s_fbcap_armed;
     }
 }

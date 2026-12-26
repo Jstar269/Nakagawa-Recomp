@@ -13,7 +13,7 @@
 # before target freshness is evaluated (avoiding timestamp-resolution races).
 ifeq ($(strip $(filter clean-preview,$(MAKECMDGOALS))),)
 ifeq ($(strip $(filter clean distclean,$(MAKECMDGOALS))$(NK_INFO_ONLY)),)
--include $(CODEGEN_PROFILE_STAMP) $(RUNTIME_PROFILE_STAMP) $(RECOMP_PROFILE_STAMP) $(TITLE_CONFIG_STAMP) $(PLAYER_UI_FLAGS_STAMP)
+-include $(CODEGEN_PROFILE_STAMP) $(RUNTIME_PROFILE_STAMP) $(RECOMP_PROFILE_STAMP) $(TITLE_CONFIG_STAMP) $(PLAYER_UI_FLAGS_STAMP) $(FLIGHT_IDENTITY_STAMP)
 # Make ignores a failed optional include even when another target needs that file. A successful
 # remake restarts parsing and removes this check. If the stamp is still missing, fail UI builds.
 ifdef PLAYER_UI_FLAGS_STAMP
@@ -23,6 +23,13 @@ $(PLAYER_UI_OBJS) $(PLAYER_UI_TEST_OBJS) $(PLAYER_UI_PSEUDO_OBJS): | $(PLAYER_UI
 $(PLAYER_UI_FLAGS_STAMP).required:
 	$(error Could not install player UI compile profile $(PLAYER_UI_FLAGS_STAMP))
 endif
+endif
+# A failed optional include must also stop either recorder object from using a stale identity.
+ifeq ($(wildcard $(FLIGHT_IDENTITY_STAMP)),)
+.PHONY: $(FLIGHT_IDENTITY_STAMP).required
+$(BUILD_DIR)/flight_recorder.o $(PORTABLE_CORE_DIR)/flight_recorder.o: | $(FLIGHT_IDENTITY_STAMP).required
+$(FLIGHT_IDENTITY_STAMP).required:
+	$(error Could not record the flight recorder build identity $(FLIGHT_IDENTITY_STAMP))
 endif
 endif
 endif
@@ -210,6 +217,12 @@ $(PROJECT_FONT_GENERATED_DIR)/nkjpn.pgf: $(NOTO_SANS_JP)/NotoSansJP-Regular.ttf 
 $(eval $(call PROJECT_FONT_RULE,korean,nkkr.pgf,tests/fixtures/fonts/gowundodum/GowunDodum-Regular.ttf,tests/fixtures/fonts/gowundodum/PIN.json,tests/fixtures/fonts/gowundodum/OFL.txt,--ks-x-1001-korean,Nakagawa Open Korean,$(PROJECT_KOREAN_FONT_ARGS),Regular))
 
 project-fonts: $(PROJECT_FONT_SLOT_TARGETS)
+
+# What a build ships in font/: each project PGF with its manifest and licence text. The
+# Windows copy step names the same files (tools/copy_build_assets.ps1);
+# tools/test_asset_index_c.py holds the two lists together.
+PROJECT_FONT_STEMS := nkjpn nkltn nkltns nkkr $(foreach i,1 2 3 4 5 6 7 9 10 11 12 13 14 15,nkltn$(i))
+PROJECT_FONT_FILES := $(foreach stem,$(PROJECT_FONT_STEMS),$(stem).pgf $(stem).json $(stem)-OFL.txt)
 
 # Project PGFs are generated before compile but are not link inputs, so keep the
 # dependency order-only and preserve the link set below.

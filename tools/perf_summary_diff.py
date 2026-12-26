@@ -179,8 +179,8 @@ def _close(before: Any, after: Any, tolerance: float) -> bool:
         returned: bool = before == after
         return returned
     if tolerance == 0.0:
-        returned = before == after
-        return returned
+        exact: bool = before == after
+        return exact
     # str() is the shortest decimal that round-trips, so 0.3 means exactly 3/10 as typed,
     # not its binary neighbour (which sits just below 3/10 and would flip the inclusive bound).
     delta = abs(Fraction(after) - Fraction(before))

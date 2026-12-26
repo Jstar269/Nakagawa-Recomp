@@ -95,6 +95,31 @@ static void lite_poll_present(void) {
         lite_complete_present();
 }
 
+#ifdef SR_LITE_TITLE_DISC_ID
+#define LITE_PANEL_TITLE SR_LITE_TITLE_DISC_ID
+#else
+#define LITE_PANEL_TITLE "GU Cube (PSPSDK sample)"
+#endif
+
+/* The bottom screen has no game picture. It says what is running, which button
+ * is which and how to quit. Drawn once, before the first frame. */
+static void lite_show_panel(void) {
+    consoleInit(GFX_BOTTOM, NULL);
+    printf("Nakagawa Lite (Experimental)\n%.39s\n\n", LITE_PANEL_TITLE);
+    printf("New 3DS         PSP\n"
+           "B               Cross\n"
+           "A               Circle\n"
+           "Y               Square\n"
+           "X               Triangle\n"
+           "L, R            L, R\n"
+           "+Control Pad    Directional buttons\n"
+           "Circle Pad      Analog stick\n\n"
+           "To quit, press START + SELECT together.\n"
+           "Sound is off in this build.\n");
+    gfxFlushBuffers();
+    gfxScreenSwapBuffers(GFX_BOTTOM, false);
+}
+
 void gui_init(const char *title) {
     (void)title;
     if (s_ready || s_quit) return;
@@ -113,6 +138,7 @@ void gui_init(const char *title) {
         gui_shutdown();
         return;
     }
+    lite_show_panel();
     gspSetEventCallback(GSPGPU_EVENT_VBlank0, nk_lite_vblank, NULL, false);
     aptHook(&s_display_hook, lite_apt_hook, NULL);
     s_display_hooked = 1;
@@ -139,6 +165,12 @@ int nk_lite_gfx_active(void) { return s_gfx; }
 
 /* Lite has no presenter for host utility dialogs. */
 int gui_dialog_host(void) { return 0; }
+
+/* Nor for the runtime's own in-game messages (recomp.h): each is said on stderr instead. */
+void gui_toast(const char *head, const char *text) {
+    fprintf(stderr, "TOAST: not shown (this window draws no in-game message): %s: %s\n",
+            head ? head : "", text ? text : "");
+}
 
 void nk_lite_poll_pad(void) {
     if (!s_ready || s_quit) return;
@@ -185,6 +217,8 @@ void gui_pump(void) {
 int gui_on(void) { return s_ready; }
 /* The 3DS screen is always one the presenter draws into: no display is refused (#4545). */
 int gui_display_refused(void) { return 0; }
+/* The 3DS screen is always there to draw into: no window is refused (#5083). */
+int gui_window_refused(void) { return 0; }
 int gui_interactive(void) { return s_ready; }
 int gui_quit_requested(void) { return s_quit; }
 int gui_stop_requested(void) { return s_quit && (s_immediate || sr_exit_request_stop_due()); }

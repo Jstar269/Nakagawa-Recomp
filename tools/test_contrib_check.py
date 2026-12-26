@@ -237,7 +237,7 @@ class TestRouting(unittest.TestCase):
     def test_a_readme_or_docs_image_change_selects_the_readme_image_tests(self) -> None:
         """Failing-before (#3351): README.md and docs/images/ route as documentation only, so a
         remote image added to the README selected no module and contrib-check missed it."""
-        for path in ("README.md", "docs/images/showcase-breakout.gif", "docs/images/brand/og-card-2.png"):
+        for path in ("README.md", "docs/images/showcase-breakout.gif", "docs/images/brand/og-card-3.png"):
             with self.subTest(path=path):
                 self.assertIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
         # The match has edges: tools/README.md, other docs and a sibling directory do not select it.
@@ -325,7 +325,9 @@ class TestRouting(unittest.TestCase):
         self.assertEqual(
             # A document no tools module names; its name is split so that this module does
             # not name it either (#3361 selects the readers of a named one).
-            contrib_check.python_test_modules(["ACCESSIBILITY" + ".md", "Makefile", "mk/build_common.mk"]),
+            contrib_check.python_test_modules(
+                ["docs/NATIVE_PLAYER_IMPLEMENTATION" + "_PROGRESS.md", "Makefile", "mk/build_common.mk"]
+            ),
             [],
         )
 
@@ -1937,9 +1939,15 @@ class TestFixedGatesRunInABoundedPool(unittest.TestCase):
         self.assertEqual(gate_peak, contrib_check.DEFAULT_HEAVY_JOBS - 1, text)
         self.assertEqual(all_peak, contrib_check.DEFAULT_HEAVY_JOBS, text)
         self.assertIn("the other gates run alongside the Python step, at most 2 at once", text)
+        # Two light modules share one lane with both job settings unset.
+        _gates, text, gate_peak, _ = self.run_gates(["tools.test_ci_paths", "tools.test_ci_required"])
+        self.assertIn("at most 2 at once", text)
+        self.assertEqual(gate_peak, 2, text)
+
         # Two parallel test lanes leave room for one gate.
-        _gates, text, gate_peak, all_peak = self.run_gates(
-            ["tools.test_ci_paths", "tools.test_ci_required"], env={contrib_check.UNIT_JOBS_ENV: "2"})
+        with mock.patch.object(contrib_check, "UNIT_SECONDS_PER_PROCESS", 0.001):
+            _gates, text, gate_peak, _ = self.run_gates(
+                ["tools.test_ci_paths", "tools.test_ci_required"], env={contrib_check.UNIT_JOBS_ENV: "2"})
         self.assertIn("at most 1 at once", text)
         self.assertEqual(gate_peak, 1, text)
 
@@ -2821,12 +2829,17 @@ class TestInterruptStopsTheStep(unittest.TestCase):
     DRIVER = """
         import _thread
         import pathlib
+        import signal
         import sys
         import threading
         import time
 
         sys.path.insert(0, sys.argv[1])
         import contrib_check
+
+        # A shell can start its background jobs (CI's quick test lanes) with SIGINT ignored, and
+        # their children inherit that. A gate started from a terminal has the default handler.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
 
         root = pathlib.Path(sys.argv[2])
         contrib_check.ROOT = root
@@ -3062,10 +3075,38 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
         self.assertEqual(gate.detail.splitlines()[-1],
                          "not started after the time limit: tools.test_light_b, tools.test_light_c")
 
-    def test_default_is_one_process_for_the_shared_checkout(self) -> None:
-        with mock.patch.dict(os.environ):
+    def test_default_is_two_lanes_with_the_checkout_editors_alone(self) -> None:
+        """#3928: with ``CONTRIB_TEST_JOBS`` unset the step runs two parallel lanes, and the modules
+        that edit tracked files still run alone after them.  Failing before: the default was one."""
+        planned: list[int] = []
+        real_plan = contrib_check.plan_unit_batches
+
+        def plan(modules, data, jobs):
+            planned.append(jobs)
+            return real_plan(modules, data, jobs)
+
+        calls: list[tuple[str, ...]] = []
+
+        def fake_run(command, **_kwargs):
+            calls.append(tuple(arg for arg in command[command.index("unittest") + 1:] if arg != "-v"))
+            return _Completed(0, "", _PASSED)
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(contrib_check.ci_test_shards, "load_weight_data", return_value=self._data()),
+            mock.patch.object(contrib_check, "plan_unit_batches", side_effect=plan),
+            mock.patch.object(contrib_check, "_bounded_process", side_effect=fake_run),
+            mock.patch.dict(os.environ),
+            redirect_stdout(output),
+        ):
             os.environ.pop(contrib_check.UNIT_JOBS_ENV, None)
-            self.assertEqual(contrib_check._unit_jobs(), 1)
+            self.assertEqual(contrib_check._unit_jobs(), 2)
+            gate = contrib_check.unit_gate(self._modules())
+        self.assertEqual(gate.status, contrib_check.PASS, gate.detail)
+        self.assertEqual(planned, [2])
+        self.assertIn("unittest: 2 parallel lane(s), then 2 module(s) alone", output.getvalue())
+        self.assertEqual(calls[-2:], [("tools.test_mutates_a",), ("tools.test_mutates_b",)])
+        self.assertCountEqual(calls, [(module,) for module in self._modules()])
 
     def test_small_selection_keeps_the_minimum_limit_for_each_module(self) -> None:
         _gate, calls = self._gate(self._modules("test_unmeasured_a", "test_unmeasured_b"))
@@ -3094,6 +3135,21 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
         self.assertEqual(gate.status, contrib_check.FAIL)
         self.assertIn("tools.test_heavy_b", gate.detail)
         self.assertIn("FAILED (failures=1)", gate.detail)
+
+    def test_a_skip_in_the_first_lane_does_not_hide_a_failure_in_the_second(self) -> None:
+        skipped = _PASSED.replace("... ok", "... skipped 'unavailable'").replace("OK", "OK (skipped=1)")
+        failure = "second lane diagnostic\nFAILED (failures=1)"
+
+        def outcome(selected, _timeout):
+            if "tools.test_heavy_a" in selected:
+                return _Completed(0, "", skipped)
+            return _Completed(1, "", failure)
+
+        gate, _calls = self._gate(self._modules("test_heavy_a", "test_heavy_b"), jobs="2", outcome=outcome)
+        self.assertEqual(gate.status, contrib_check.FAIL)
+        self.assertIn("tools.test_heavy_a", gate.detail)
+        self.assertIn("tools.test_heavy_b", gate.detail)
+        self.assertIn(failure, gate.output)
 
     def test_a_bad_job_count_fails_instead_of_guessing(self) -> None:
         for value in ("0", "-2", "many"):
@@ -3162,10 +3218,11 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
         ``MODULE.CLASS`` weights.  Failing before: the gate looked up a module-level weight, found
         none and used the 0.5 s default, so the module's limit fell from 6 times its measured
         seconds to the 1800 s floor, and the lane planner packed it as a 0.5 s module."""
-        data = contrib_check.ci_test_shards.load_weight_data()
-        self.assertIn("test_production_smoke", data.split)
-        measured = sum(seconds for unit, seconds in data.weights.items()
-                       if unit.startswith("test_production_smoke."))
+        data = contrib_check.ci_test_shards.parse_weight_data({
+            "default_seconds": 0.5, "separate": [], "split": ["test_production_smoke"],
+            "weights": {"test_production_smoke.TestA": 300.0, "test_production_smoke.TestB": 200.0},
+        })
+        measured = 500.0
         self.assertGreater(6 * measured, contrib_check.UNIT_MIN_TIMEOUT)
         module = "tools.test_production_smoke"
         self.assertAlmostEqual(contrib_check._module_weight(module, data), measured, places=2)

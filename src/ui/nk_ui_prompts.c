@@ -2,7 +2,8 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 /* Prompt glyphs. Every style has a project-drawn geometric form: dots, circles,
-   keycaps and a D-pad cross are rounded rectangles, and a letter or key name is
+   keycaps and a D-pad cross are rounded rectangles, the PlayStation-type face
+   buttons draw their own cross, circle, square and triangle, and a letter or key name is
    ordinary text drawn through the draw list. A host may hand nk_ui the embedded
    Kenney "Input Prompts" glyphs (CC0, third_party/kenney/), which are then drawn,
    tinted, for every style but NEUTRAL. */
@@ -425,6 +426,91 @@ static bool nk_ui_prompt_arrow_keys(const NkUiPromptPx *p) {
     return true;
 }
 
+/* A bar of half-thickness w from (ax, ay) to (bx, by), in device pixels. */
+static bool nk_ui_prompt_bar(const NkUiPromptPx *p, float ax, float ay, float bx, float by,
+                             float w) {
+    float dx = bx - ax;
+    float dy = by - ay;
+    float len = sqrtf(dx * dx + dy * dy);
+    float nx;
+    float ny;
+    float xy[8];
+    if (len <= 0.0f) {
+        return true;
+    }
+    nx = -dy / len * w;
+    ny = dx / len * w;
+    xy[0] = ax + nx; xy[1] = ay + ny;
+    xy[2] = bx + nx; xy[3] = by + ny;
+    xy[4] = bx - nx; xy[5] = by - ny;
+    xy[6] = ax - nx; xy[7] = ay - ny;
+    return nk_ui_draw_add_convex(p->buffer, xy, 4u, p->spec->fg_rgba, p->id);
+}
+
+/* A PlayStation-type face button without its picture: the button's own symbol
+   (cross for confirm, circle for back, square for options, triangle for
+   details, as the pictures place them) on a round face, so the prompt names the
+   button and not only its position. */
+static bool nk_ui_prompt_shape(const NkUiPromptPx *p) {
+    int dia = nk_ui_prompt_even(p->side * 9 / 10);
+    int x0 = p->cx - dia / 2;
+    int y0 = p->cy - dia / 2;
+    int stroke = (dia + 6) / 12;
+    float cx = (float)p->cx;
+    float cy = (float)p->cy;
+    if (stroke < 1) {
+        stroke = 1;
+    }
+    if (!nk_ui_prompt_rect(p, x0, y0, x0 + dia, y0 + dia, dia / 2, p->spec->face_rgba)) {
+        return false;
+    }
+    switch (p->spec->action) {
+    case NK_UI_PROMPT_ACT_CONFIRM: {
+        float s = (float)dia * 0.2f;
+        float w = (float)stroke * 0.5f;
+        return nk_ui_prompt_bar(p, cx - s, cy - s, cx + s, cy + s, w) &&
+               nk_ui_prompt_bar(p, cx - s, cy + s, cx + s, cy - s, w);
+    }
+    case NK_UI_PROMPT_ACT_BACK: {
+        int ring = nk_ui_prompt_even(dia * 11 / 20);
+        int hole = ring - stroke * 2;
+        return nk_ui_prompt_rect(p, p->cx - ring / 2, p->cy - ring / 2, p->cx + ring / 2,
+                                 p->cy + ring / 2, ring / 2, p->spec->fg_rgba) &&
+               (hole < 1 ||
+                nk_ui_prompt_rect(p, p->cx - ring / 2 + stroke, p->cy - ring / 2 + stroke,
+                                  p->cx + ring / 2 - stroke, p->cy + ring / 2 - stroke,
+                                  hole / 2, p->spec->face_rgba));
+    }
+    case NK_UI_PROMPT_ACT_OPTIONS: {
+        int box = nk_ui_prompt_even(dia * 9 / 20);
+        return nk_ui_prompt_rect(p, p->cx - box / 2, p->cy - box / 2, p->cx + box / 2,
+                                 p->cy + box / 2, stroke / 2, p->spec->fg_rgba) &&
+               (box - stroke * 2 < 1 ||
+                nk_ui_prompt_rect(p, p->cx - box / 2 + stroke, p->cy - box / 2 + stroke,
+                                  p->cx + box / 2 - stroke, p->cy + box / 2 - stroke, 0,
+                                  p->spec->face_rgba));
+    }
+    default: {
+        /* An upward triangle, centred on its box rather than its centroid; the
+           hole is the same triangle shrunk by the stroke on every side. */
+        float r = (float)dia * 0.32f;
+        float inner = r - (float)stroke * 2.0f;
+        float gy = cy + r * 0.25f;
+        float outer_xy[6];
+        float hole_xy[6];
+        outer_xy[0] = cx; outer_xy[1] = gy - r;
+        outer_xy[2] = cx + r * 0.866f; outer_xy[3] = gy + r * 0.5f;
+        outer_xy[4] = cx - r * 0.866f; outer_xy[5] = gy + r * 0.5f;
+        hole_xy[0] = cx; hole_xy[1] = gy - inner;
+        hole_xy[2] = cx + inner * 0.866f; hole_xy[3] = gy + inner * 0.5f;
+        hole_xy[4] = cx - inner * 0.866f; hole_xy[5] = gy + inner * 0.5f;
+        return nk_ui_draw_add_convex(p->buffer, outer_xy, 3u, p->spec->fg_rgba, p->id) &&
+               (inner < 1.0f ||
+                nk_ui_draw_add_convex(p->buffer, hole_xy, 3u, p->spec->face_rgba, p->id));
+    }
+    }
+}
+
 /* A Kenney glyph, "contain"-fitted into the box at whole device pixels and
    tinted with the foreground colour (the glyphs are white). */
 static bool nk_ui_prompt_image(const NkUiPromptPx *p, const NkUiImage *image) {
@@ -500,6 +586,8 @@ bool nk_ui_prompt_draw(NkUiDrawBuffer *buffer, const NkUiPromptSpec *spec,
     case NK_UI_PROMPT_LETTERS_A_SOUTH:
     case NK_UI_PROMPT_LETTERS_A_EAST:
         return nk_ui_prompt_circle_letter(&p);
+    case NK_UI_PROMPT_SHAPES:
+        return nk_ui_prompt_shape(&p);
     case NK_UI_PROMPT_KEYCAPS:
         return nk_ui_prompt_keycap(&p);
     case NK_UI_PROMPT_NEUTRAL:

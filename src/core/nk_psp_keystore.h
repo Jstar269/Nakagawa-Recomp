@@ -26,6 +26,21 @@ extern "C" {
 #define NK_KEYSTORE_MAX_ENTRIES 512
 #define NK_KEYSTORE_MAX_BYTES (64u * 1024u)
 
+/*
+ * The player's own console value (#5126): the 8-byte Fuse ID of the user's
+ * own PSP, big-endian as the console reports it (16 hexadecimal digits).
+ * Console-bound DRM (DRM BB MAC and cipher type 2, KIRK commands 5 and 8)
+ * derives its per-console key from it. It comes only from the user: the
+ * built-in tables never carry a "console." entry, and its place on the
+ * user's device is the private console file, NK_CONSOLE_FILE_NAME in the
+ * NK_CONSOLE_FILE_DIR folder of the per-user data folder. Nothing logs,
+ * exports or sends it; messages say only whether one is present.
+ */
+#define NK_PSP_CONSOLE_FUSE_ID "console.fuse_id"
+#define NK_PSP_CONSOLE_FUSE_ID_BYTES 8
+#define NK_CONSOLE_FILE_DIR "keys"
+#define NK_CONSOLE_FILE_NAME "console_fuse_id.json"
+
 typedef struct NkKeystore NkKeystore;
 
 /*
@@ -88,6 +103,16 @@ int nk_keystore_load_json(NkKeystore *ks, const char *text, size_t len,
 /* Read, parse and validate a key file.  Distinguishes absent vs invalid. */
 int nk_keystore_load_file(NkKeystore *ks, const char *path,
                           char *err, size_t err_len);
+
+/* Read the player's private console file at `path` (the KeyStore format,
+ * with "console." entries only) and add its entries to ks.  Returns 0 when
+ * it was read, 1 when there is no file at `path` (ks unchanged), or
+ * NK_PSP_ERR_KEYFILE with err when it cannot be read or breaks a rule: any
+ * other entry name (so the player still reads no key file this way), a value
+ * of the wrong length or not hexadecimal, or an entry ks already holds.  A
+ * refused file adds nothing.  err never holds a value from the file. */
+int nk_keystore_load_console_file(NkKeystore *ks, const char *path,
+                                  char *err, size_t err_len);
 
 /* Flat (hex-string) entry lookup by canonical name.  0 on success. */
 int nk_keystore_get(const NkKeystore *ks, const char *name,

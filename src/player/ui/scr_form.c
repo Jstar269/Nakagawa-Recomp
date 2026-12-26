@@ -180,6 +180,7 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
             uint32_t flags = NK_UI_BUTTON_GROW | (disabled ? NK_UI_BUTTON_DISABLED : 0u);
             pressed = toggle ? nk_ui_toggle_between(ui, id, label, on, flags, 0u, column->down)
                              : nk_ui_button_between(ui, id, label, flags, 0u, column->down);
+            access_row(ui, id, name, toggle ? NULL : value, NULL);
             nk_ui_end_container(ui);
         }
     }
@@ -476,13 +477,10 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     return result;
 }
 
-WizardColumn scr_online_developer_column(NkUi *ui, bool online_on, bool developer, float width) {
-    /* The Online mode row is there only while the stored setting is On. */
+WizardColumn scr_online_developer_column(NkUi *ui, bool developer, float width) {
     const WizardRow rows[] = {
-        {NK_UI_STR(FORM_ONLINE_MODE), NK_UI_STR(FORM_ON), SCR_ONLINE_STORED_ON_SENTENCE},
         {NK_UI_STR(FORM_DEVELOPER_MODE), developer ? NK_UI_STR(FORM_ON) : NK_UI_STR(FORM_OFF),
             WIZARD_DEVELOPER_SENTENCE}
     };
-    return online_on ? scr_wizard_column(ui, rows, 2u, width, false)
-                     : scr_wizard_column(ui, rows + 1, 1u, width, false);
+    return scr_wizard_column(ui, rows, 1u, width, false);
 }
