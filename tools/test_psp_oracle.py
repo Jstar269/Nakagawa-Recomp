@@ -7400,6 +7400,11 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #5678: rows written by one helper per call; HleHprmKeysProbeTests checks them.
         ("hle-hprm-keys", 213, "hle_hprm_keys", "hle_hprm_imports.S",
          "HLE_CASE_HPRM_KEYS", "PSP-HLE-HPRM-002"),
+        # #6094: rows written by one helper per kind of call; HleMovieProbeTests checks them.
+        ("hle-mpeg-lifecycle", 260, "hle_mpeg_lifecycle", None,
+         "HLE_CASE_MPEG_LIFECYCLE", "PSP-HLE-MPEG-LIFECYCLE-001"),
+        ("hle-psmf-player", 261, "hle_psmf_player", None,
+         "HLE_CASE_PSMF_PLAYER", "PSP-HLE-PSMF-PLAYER-001"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -17916,6 +17921,81 @@ class HleHprmKeysProbeTests(unittest.TestCase):
             ("sceKernelUtilsMt19937Init", "&ctx, seed"), ("sceKernelUtilsMt19937UInt", "&ctx")})
         self.assertIn("const int rc = call(latch);", self.section)
         self.assertNotIn("NULL", self.section)
+
+
+class HleMovieProbeTests(unittest.TestCase):
+    """CASE=hle-mpeg-lifecycle (260) and hle-psmf-player (261) in probe_hle_measure.c (#6094)."""
+
+    shared: ClassVar[str]
+    mpeg: ClassVar[str]
+    player: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.probe = probe_source(fixture / "probe_hle_measure.c")
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        shared = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || ")
+        mpeg = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE\n", shared)
+        player = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER\n", mpeg)
+        cls.shared = _c_code(cls.probe[shared:mpeg])
+        cls.mpeg = _c_code(cls.probe[mpeg:cls.probe.index("#endif /* HLE_CASE_MPEG_LIFECYCLE */", mpeg)])
+        cls.player = _c_code(cls.probe[player:cls.probe.index("#endif /* HLE_CASE_PSMF_PLAYER */", player)])
+
+    def test_the_streams_are_the_runs_in_order(self) -> None:
+        run = _c_function_bodies(self.mpeg)["hle_run"]
+        self.assertEqual((*re.findall(r'"(ml-[a-z0-9-]+)"', run), "hle-mpeg-lifecycle-done"),
+                         CAMPAIGN_PROBE_CASES["hle-mpeg-lifecycle"][0].ordered_cases)
+        run = _c_function_bodies(self.player)["hle_run"]
+        run = (run.replace("pp_console_modules();", '"pp-console-modules"').replace("pp_named_modules();", '"pp-named-modules"')
+               .replace("pp_write_movie();", '"pp-movie"').replace("pp_play();", '"pp-play"'))
+        rows = [name for name in re.findall(r'(?<!hle_step\()"(pp-[a-z0-9-]+)"', run)]
+        self.assertEqual((*rows, "hle-psmf-player-done"), CAMPAIGN_PROBE_CASES["hle-psmf-player"][0].ordered_cases)
+
+    def test_no_library_call_can_wait_without_an_end(self) -> None:
+        """Every nk* library function is named only in a declaration, a stub, a link check or the small
+        function that mv_call runs in its helper thread, and mv_call waits with a limit."""
+        call = _c_function_bodies(self.shared)["mv_call"]
+        self.assertEqual(call.count("sceKernelWaitThreadEnd(thid, &timeout)"), 2)
+        self.assertEqual(call.count("timeout = MV_CALL_LIMIT_US;"), 2)
+        self.assertLess(call.index("if (s_mv_blocked)"), call.index("sceKernelCreateThread("))
+        self.assertLess(call.index("hle_step(step)"), call.index("sceKernelStartThread("))
+        for section in (self.mpeg, self.player):
+            for name, body in _c_function_bodies(section).items():
+                if re.search(r"\bnk(?:Mpeg|Player)[A-Za-z]+\(", body):
+                    self.assertRegex(section, rf"static uint32_t {name}\(const uint32_t \*a\)", name)
+
+    def test_no_game_module_is_named(self) -> None:
+        self.assertNotRegex(self.shared + self.player, r"disc0:|\.prx")
+        self.assertNotRegex(self.makefile, r"(?m)^PSMF_(?:PLAYER|LIB)_PATH\s*[:?]?=")
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_the_movie_is_sixty_packs_of_one_stream(self) -> None:
+        source = self.probe[self.probe.index("/* PP_MOVIE_BEGIN"):self.probe.index("/* PP_MOVIE_END */")]
+        with tempfile.TemporaryDirectory(prefix="nk-movie-") as tmp:
+            program = Path(tmp) / "movie"
+            Path(tmp, "movie.c").write_text(
+                "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n" + source +
+                "int main(void) { mv_build_movie(); return fwrite(s_mv_movie, 1, sizeof(s_mv_movie), stdout) != sizeof(s_mv_movie); }\n",
+                encoding="utf-8")
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-o", str(program),
+                            str(Path(tmp) / "movie.c")], check=True)
+            movie = subprocess.run([str(program)], stdout=subprocess.PIPE, check=True, timeout=60).stdout
+        self.assertEqual(len(movie), 61 * 2048)
+        self.assertEqual(movie[:16], b"PSMF0012" + (2048).to_bytes(4, "big") + (60 * 2048).to_bytes(4, "big"))
+        self.assertEqual(movie[0x80:0x83], b"\x00\x01\xe0")
+        for number in range(60):
+            pack = movie[2048 * (number + 1):2048 * (number + 2)]
+            self.assertEqual(pack[:4], b"\x00\x00\x01\xba")
+            at = pack.index(b"\x00\x00\x01\xe0")
+            size = int.from_bytes(pack[at + 4:at + 6], "big")
+            stamp = pack[at + 9:at + 14]
+            pts = (stamp[0] >> 1 & 7) << 30 | stamp[1] << 22 | (stamp[2] >> 1) << 15 | stamp[3] << 7 | stamp[4] >> 1
+            self.assertEqual(pts, 90000 + number * 3003)
+            self.assertEqual(pack[at + 14:at + 19], b"\x00\x00\x00\x01\x09")
+            rest = at + 6 + size
+            self.assertEqual(pack[rest:rest + 4], b"\x00\x00\x01\xbe")
+            self.assertEqual(rest + 6 + int.from_bytes(pack[rest + 4:rest + 6], "big"), 2048)
 
 
 class HleIoOpenCellsProbeTests(unittest.TestCase):

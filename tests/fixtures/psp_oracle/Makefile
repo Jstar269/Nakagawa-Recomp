@@ -283,6 +283,15 @@ CASE_ID = 208
 # refusals, read-only (probe_hle_measure.c, PSP-HLE-NICKNAME-001).
 else ifeq ($(CASE),hle-nickname-limit)
 CASE_ID = 164
+# 260: #6094's sceMpegInit and sceMpegFinish: twice, out of order, with a live handle and before the
+# first Init (probe_hle_measure.c, PSP-HLE-MPEG-LIFECYCLE-001).
+else ifeq ($(CASE),hle-mpeg-lifecycle)
+CASE_ID = 260
+# 261: #6094's scePsmfPlayer walk from Create to Delete, with the status after each call, over a movie
+# the probe builds (probe_hle_measure.c, PSP-HLE-PSMF-PLAYER-001). SKIP rows where the console has no
+# such library; PSMF_PLAYER_PATH and PSMF_LIB_PATH name the operator's own module files.
+else ifeq ($(CASE),hle-psmf-player)
+CASE_ID = 261
 # 106-108: the HLE issue cells (probe_hle_issues.c). 106 is the #356 model-getter and
 # #326 vrnd carry / vscmp batch; 107 the #325 interrupt and timer delivery cells; 108 the
 # #326 VFPU form words (vh2f, vuc2i, vsocp, vwbn, vrndf1/2).
@@ -730,6 +739,12 @@ OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(
 else ifeq ($(CASE),hle-savedata-nodata)
 TARGET = $(BUILD_DIR)/hle_savedata_nodata
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
+else ifeq ($(CASE),hle-mpeg-lifecycle)
+TARGET = $(BUILD_DIR)/hle_mpeg_lifecycle
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-psmf-player)
+TARGET = $(BUILD_DIR)/hle_psmf_player
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-utility-none)
 TARGET = $(BUILD_DIR)/hle_utility_none
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
@@ -1184,6 +1199,24 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343
 endif
 ifeq ($(CASE),hle-savedata-nodata)
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x50C4CD57,0x8874DBE0,0xD4B95FFB,0x9790B33C
+endif
+# hle-mpeg-lifecycle, hle-psmf-player: each media library pinned to the calls its case makes (its own
+# weak import blocks); no registry and no UMD call.
+ifeq ($(CASE),hle-mpeg-lifecycle)
+LIBS += -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpeg=0x682A619B,0x874624D6,0xD7A29F46,0x37295ED8,0x13407F13,0xC132E22F,0xD8C5F121,0x606A4649
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser
+endif
+ifeq ($(CASE),hle-psmf-player)
+LIBS += -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePsmfPlayer=0x235D8787,0x9B71A274,0x58B83577,0x2D0E4E0A,0x1E57A8E7,0x95A84EE5,0xA0B8CA55,0xF8EF08A6,0x3EA82A4B,0x1078C008,0x2BEB1569,0xE792CD94,0x46F61F8B
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser
+ifneq ($(strip $(PSMF_PLAYER_PATH)),)
+CFLAGS += -DPSMF_PLAYER_PATH=$(PSMF_PLAYER_PATH)
+endif
+ifneq ($(strip $(PSMF_LIB_PATH)),)
+CFLAGS += -DPSMF_LIB_PATH=$(PSMF_LIB_PATH)
+endif
 endif
 # hle-utility-none: GetStatus, Update and ShutdownStart of five dialogs and no InitStart, so no
 # dialog can be opened by this build.
