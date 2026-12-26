@@ -3130,8 +3130,8 @@ def savestate_smoke(build_dir: Path) -> int:
 DIRECT_BUILD_STEM = "display-smoke-direct"
 DIRECT_FRAMES = 60
 DIRECT_LOG = 0x08A00000            # per frame, DIRECT_LOG_BYTES: every answer the guest got (_direct_code)
-DIRECT_LOG_BYTES = 128
-DIRECT_DATA_VADDR = 0xA000
+DIRECT_LOG_BYTES = 256
+DIRECT_DATA_VADDR = 0xB000
 DIRECT_LISTS = 0x08B00000          # set-up list, frame list, vertices, pad buffers
 DIRECT_FRAMES_DONE = 0x08B00800
 DIRECT_FRAME_LIST = DIRECT_LISTS + 0x200
@@ -3156,6 +3156,8 @@ DIRECT_SONG_PCM = DIRECT_SONG + 0x2000
 DIRECT_CHORUS = DIRECT_SONG + 0x4000   # a whole track, its sound, and the caller's track
 DIRECT_CHORUS_PCM = DIRECT_CHORUS + 0x8000
 DIRECT_OWN_SONG = DIRECT_CHORUS + 0xA000
+DIRECT_FONT = 0x08B30000           # the writer's font file, what its calls write, and the memory it gives them
+DIRECT_FONT_ROOM = DIRECT_FONT + 0x4000
 DIRECT_SHOWN_STEP = 0x80000        # main shows FRAMEBUFFER and, every other frame, this far behind it
 DIRECT_DEPTH_OFFSET = 0x110000     # the depth surface's offset in VRAM
 DIRECT_MODE_NORMAL, DIRECT_MODE_NOT_HELD, DIRECT_MODE_PAD_WAIT, DIRECT_MODE_STALLED_LIST, DIRECT_MODE_LONG_CALLBACK, \
@@ -3371,6 +3373,14 @@ DIRECT_IMPORTS += (
         ("sceKernelGetModuleIdList", 0x644395E2), ("sceKernelGetModuleIdByAddress", 0xD8B73127),
         ("sceKernelQueryModuleInfo", 0x748CBED9), ("sceKernelStopModule", 0xD1FF982A),
         ("sceKernelUnloadModule", 0x2E0911AA))),
+    ("sceLibFont", (("sceFontNewLib", 0x67F17ED7), ("sceFontOpen", 0xA834319D), ("sceFontDoneLib", 0x574B6FBC),
+        ("sceFontGetFontInfo", 0x0DA7535E), ("sceFontGetCharInfo", 0xDCC80C2F),
+        ("sceFontGetCharGlyphImage", 0x980F4895), ("sceFontFindOptimumFont", 0x099EF33C),
+        ("sceFontSetResolution", 0x48293280), ("sceFontClose", 0x3AEA8CB6), ("sceFontOpenUserMemory", 0xBB8E7FE6),
+        ("sceFontOpenUserFile", 0x57FCB733), ("sceFontGetNumFontList", 0x27F6E642),
+        ("sceFontGetFontList", 0xBC75D85B), ("sceFontSetAltCharacterCode", 0xEE232411),
+        ("sceFontPixelToPointH", 0x74B21701), ("sceFontPixelToPointV", 0xF8F0752E),
+        ("sceFontPointToPixelH", 0x472694CD), ("sceFontPointToPixelV", 0x3C4B7E82))),
 )
 V0, S2 = 2, 18
 
@@ -3430,8 +3440,8 @@ class _Assembler:
             target, index = self.labels[label], offset // 4
             if kind == "branch":
                 self.words[index] |= ((target - offset - 4) >> 2) & 0xFFFF
-            elif kind == "call":
-                self.words[index] = _j(0x03, target)
+            elif kind in ("call", "jump"):
+                self.words[index] = _j(0x03 if kind == "call" else 0x02, target)
                 relocations.append((offset, relocation_info(R_MIPS_26, 0, 0)))
             else:
                 self.words[index] |= (target + 0x8000) >> 16
@@ -3601,7 +3611,7 @@ DIRECT_CALLBACK_OWNERS = ("ticker", "waiter", "sleeper", "joiner", "receiver")
 DIRECT_NAMES = ("disc0:/PSP_GAME/DATA.BIN", "disc0:/PSP_GAME/SMALL.BIN", "SMALL.BIN", "disc0:/PSP_GAME", "disc0:",
                 "umd0:", "ms0:", "ms0:/DIR", "ms0:/DIR/A.BIN", "ms0:/DIR/B.BIN", "ms0:/OPEN.BIN", "fatms0:", "msstor0p1:",
                 "disc0:/PSP_GAME/SONG.AT3", "disc0:/PSP_GAME/CHORUS.AT3",
-                "disc0:/PSP_GAME/ONE.PRX", "disc0:/PSP_GAME/TWO.PRX")
+                "disc0:/PSP_GAME/ONE.PRX", "disc0:/PSP_GAME/TWO.PRX", "disc0:/PSP_GAME/FONT.PGF")
 
 
 #: Four stereo ATRAC3+ units: random bytes made for the tests (tests/native/atrac3p_bridge_selftest.c) that happen
@@ -3644,14 +3654,25 @@ def _riff(*chunks: bytes) -> bytes:
     return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WAVE" + body
 
 
+def _direct_font() -> bytes:
+    """A font of the guest's own: four glyphs of samples made here."""
+    tools = str(Path(__file__).resolve().parents[3] / "tools")
+    if tools not in sys.path:
+        sys.path.append(tools)
+    import pgf_writer
+    return pgf_writer.build_pgf([
+        pgf_writer.Glyph(code, 9, 7 + index, tuple((index * 5 + spot * spot + spot // 9) % 16 for spot in range(9 * (7 + index))))
+        for index, code in enumerate((0x41, 0x42, 0x43, 0x5F))], font_name="DirectFont")
+
+
 def _direct_disc(change: int | None = None) -> bytes:
     """The guest's disc image: a file it reads in long pieces and a small one, of bytes made here. ``change``:
     a sector to alter, which gives another disc."""
-    root_lba, game_lba, small_lba, data_lba, song_lba, chorus_lba, two_lba, sectors = 17, 18, 19, 21, 80, 92, 112, 116
+    root_lba, game_lba, small_lba, data_lba, song_lba, chorus_lba, two_lba, font_lba, sectors = 17, 18, 19, 21, 80, 92, 112, 116, 120
     contents = {small_lba: bytes(index * 7 & 0xFF for index in range(3000)),
                 data_lba: b"".join(struct.pack("<I", index * 0x9E3779B1 & 0xFFFFFFFF) for index in range(28741)),
                 song_lba: _direct_song(40), chorus_lba: _direct_chorus(40),
-                two_lba: _direct_module(1)}
+                two_lba: _direct_module(1), font_lba: _direct_font()}
     image = bytearray(sectors * 2048)
     root, up = (_iso_dir_record(name, root_lba, 2048, True) for name in (b"\0", b"\1"))
     image[16 * 2048:16 * 2048 + 7] = b"\1CD001\1"
@@ -3661,7 +3682,7 @@ def _direct_disc(change: int | None = None) -> bytes:
                                      *(_iso_dir_record(name, start, len(contents[start]), False) for name, start in (
                                          (b"DATA.BIN;1", data_lba), (b"SMALL.BIN;1", small_lba),
                                          (b"SONG.AT3;1", song_lba), (b"CHORUS.AT3;1", chorus_lba),
-                                         (b"TWO.PRX;1", two_lba)))))):
+                                         (b"TWO.PRX;1", two_lba), (b"FONT.PGF;1", font_lba)))))):
         data = b"".join(records)
         image[lba * 2048:lba * 2048 + len(data)] = data
     for lba, data in contents.items():
@@ -3678,7 +3699,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
     names = bytearray()
     offsets: dict[str, int] = {}
     for text in ("worker", "ticker", "waiter", "sleeper", "joiner", "child", "sender", "receiver", "player", "speaker", "caller",
-                 "reader", "singer", "chorus", "plugins", *DIRECT_NAMES, *(library for library, _ in imports)):
+                 "reader", "singer", "chorus", "plugins", "writer", *DIRECT_NAMES, *(library for library, _ in imports)):
         offsets[text] = MODULE_INFO_SIZE + len(names)
         names += text.encode("ascii") + b"\0"
     libstub = (MODULE_INFO_SIZE + len(names) + 3) & ~3
@@ -3698,7 +3719,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
                                   "drive_callback", "timer", "interrupt_sum", "box", "letter", "letter_kind", *(f"lock_{word}" for word in range(8)),
                                   *(f"packet_{word}" for word in range(8)), *(f"feed_{word}" for word in range(11)),
                                   "reader_id", "file", "file_sum",
-                                  "singer_id", "chorus_id", "plugins_id", "plug_one", "plug_two", "plug_sum", "plug_status", "plug_count", "song_file", "song", "song_samples", "song_end",
+                                  "singer_id", "chorus_id", "plugins_id", "plug_one", "plug_two", "plug_sum", "plug_status", "plug_count", "writer_id", "library", "own_font", "disc_font", "system_font", "font_error", "font_next", "font_file", "font_turn", "font_sum", "song_file", "song", "song_samples", "song_end",
                                   "song_left", "song_at", "song_room", "song_offset", "song_sum", "chorus_track",
                                   "chorus_samples", "chorus_end", "chorus_left", "chorus_sum",
                                   "clock", "clock_high", "channel", "turn", "player_sum", "speaker_sum",
@@ -3729,7 +3750,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
         _PrxSection(".rodata.sceNid", 1, 2, nids, config - nids, 4),
         _PrxSection(".data", 1, 3, config, end - config, 4),
     )
-    return bytes(data), offsets, sections, relocations, end + 1024
+    return bytes(data), offsets, sections, relocations, end + 1088
 
 
 def _direct_code(at: dict[str, int]) -> _Assembler:
@@ -3853,7 +3874,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     for name, priority in (("worker", 0x30), ("ticker", 0x18), ("waiter", 0x14), ("sleeper", 0x16),
                            ("joiner", 0x17), ("sender", 0x19), ("receiver", 0x15),
                            ("player", 0x11), ("speaker", 0x12), ("caller", 0x1C), ("reader", 0x1A),
-                           ("singer", 0x13), ("chorus", 0x1D), ("plugins", 0x1C)):
+                           ("singer", 0x13), ("chorus", 0x1D), ("plugins", 0x1C), ("writer", 0x1E)):
         asm.li(A0, BASE + DIRECT_DATA_VADDR + at[name])
         asm.la(A1, name)
         asm.emit(_i(0x09, ZERO, A2, priority), _i(0x09, ZERO, A3, 0x1000))
@@ -3959,6 +3980,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
              _i(0x2B, S2, T0, 112), _i(0x2B, S2, T1, 116))   # the two music threads'
     asm.emit(_i(0x23, S1, T0, shared("interrupt_sum")), _i(0x23, S1, T1, shared("plug_sum")),
              _i(0x2B, S2, T0, 120), _i(0x2B, S2, T1, 124))   # the interrupt handlers' and the modules'
+    asm.emit(_i(0x23, S1, T0, shared("font_sum")), _i(0x2B, S2, T0, 128))   # the writer's
     asm.li(A0, FRAMEBUFFER)
     asm.emit(_i(0x0C, S0, T0, 1), _r(ZERO, T0, T0, DIRECT_SHOWN_STEP.bit_length() - 1, 0x00), _r(A0, T0, A0, 0, 0x21))
     asm.emit(_i(0x09, ZERO, A1, STRIDE), _i(0x09, ZERO, A2, PIXEL_FORMAT))
@@ -4526,6 +4548,127 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     module_call("sceKernelUnloadModule", "plug_one")
     asm.move(V0, ZERO)
     asm.epilogue(S1)
+
+    # writer: a font library with a font of its own, whose file it then overwrites, and one of the system's; it
+    # measures and draws, and opens and closes others, again and again.
+    font_info, font_image, font_params = DIRECT_FONT + 0x3000, DIRECT_FONT + 0x3800, DIRECT_FONT + 0x3F00
+    error = BASE + DIRECT_DATA_VADDR + at["font_error"]
+
+    def font_call(call: str, first: str, *arguments: int) -> None:
+        asm.emit(_i(0x23, S1, A0, shared(first)))
+        for register, value in zip((A1, A2, A3), arguments, strict=False):
+            asm.li(register, value)
+        asm.call(call)
+        add_answer("font_sum")
+
+    def add_written(address: int, size: int) -> None:
+        asm.li(A0, address)
+        asm.call("font_adds", _i(0x09, A0, A1, size))
+
+    asm.label("writer")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.li(A0, BASE + DIRECT_DATA_VADDR + at["disc0:/PSP_GAME/FONT.PGF"])
+    asm.emit(_i(0x09, ZERO, A1, 1))
+    asm.call("sceIoOpen", _r(ZERO, ZERO, A2, 0, 0x21))
+    asm.emit(_i(0x2B, S1, V0, shared("font_file")), _r(V0, ZERO, A0, 0, 0x21))
+    asm.li(A1, DIRECT_FONT)
+    asm.call("sceIoRead", _i(0x09, ZERO, A2, 0x3000))
+    asm.emit(_i(0x2B, S1, V0, shared("font_turn")))
+    asm.call("sceIoClose", _i(0x23, S1, A0, shared("font_file")))
+    asm.li(T0, DIRECT_FONT_ROOM)
+    asm.emit(_i(0x2B, S1, T0, shared("font_next")))
+    asm.li(T1, font_params)
+    asm.emit(_i(0x09, ZERO, T0, 4), _i(0x2B, T1, T0, 4))
+    asm.la(T0, "font_room")
+    asm.emit(_i(0x2B, T1, T0, 12))
+    asm.la(T0, "font_given_back")
+    asm.emit(_i(0x2B, T1, T0, 16))
+    asm.li(A0, font_params)
+    asm.li(A1, error)
+    asm.call("sceFontNewLib")
+    asm.emit(_i(0x2B, S1, V0, shared("library")))
+    add_answer("font_sum", "font_error")
+    asm.li(T0, 0x42C80000)                               # 100.0 and 90.0
+    asm.li(T1, 0x42B40000)
+    asm.emit((0x11 << 26) | (4 << 21) | (T0 << 16) | (12 << 11), (0x11 << 26) | (4 << 21) | (T1 << 16) | (13 << 11))
+    font_call("sceFontSetResolution", "library")
+    asm.emit(_i(0x23, S1, A0, shared("library")), _i(0x23, S1, A2, shared("font_turn")))
+    asm.li(A1, DIRECT_FONT)
+    asm.li(A3, error)
+    asm.call("sceFontOpenUserMemory")
+    asm.emit(_i(0x2B, S1, V0, shared("own_font")))
+    add_answer("font_sum", "font_error")
+    asm.li(A0, DIRECT_FONT)                              # the runtime has a copy: the file is no longer needed
+    asm.call("font_clears", _i(0x09, A0, A1, 0x3000))
+    font_call("sceFontOpen", "library", 2, 0, error)
+    asm.emit(_i(0x2B, S1, V0, shared("system_font")), _i(0x2B, S1, ZERO, shared("font_turn")))
+    asm.li(T1, font_image + 0x40)
+    for offset, value in enumerate((3, 0, 0, 16 | 16 << 16, 16, font_image)):   # 8 bits, 16 by 16 dots
+        asm.li(T0, value)
+        asm.emit(_i(0x2B, T1, T0, 0x100 + 4 * offset))
+    asm.label("writing")
+    asm.emit(_i(0x23, S1, T0, shared("font_turn")), _i(0x09, T0, T0, 1), _i(0x2B, S1, T0, shared("font_turn")))
+    font_call("sceFontOpen", "library", 1, 0, error)
+    asm.emit(_i(0x2B, S1, V0, shared("disc_font")))
+    for font, letter in (("own_font", 0x43), ("own_font", 0xFFFF), ("system_font", 0x67), ("disc_font", 0x41)):
+        font_call("sceFontGetCharInfo", font, letter, font_info)
+        add_written(font_info, 0x3C)
+        asm.li(A0, font_image)
+        asm.call("font_clears", _i(0x09, A0, A1, 256))
+        font_call("sceFontGetCharGlyphImage", font, letter, font_image + 0x140)
+        add_written(font_image, 256)
+        font_call("sceFontGetFontInfo", font, font_info)
+        add_written(font_info, 0x108)
+    font_call("sceFontClose", "disc_font")
+    font_call("sceFontOpenUserFile", "library", BASE + DIRECT_DATA_VADDR + at["disc0:/PSP_GAME/FONT.PGF"], 1, error)
+    asm.emit(_i(0x2B, S1, V0, shared("disc_font")))
+    asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 2100))
+    # A missing letter is drawn as this one, until the next turn.
+    asm.emit(_i(0x23, S1, A0, shared("library")), _i(0x23, S1, T0, shared("font_turn")), _i(0x0C, T0, T0, 1))
+    asm.call("sceFontSetAltCharacterCode", _i(0x09, T0, A1, 0x41))
+    font_call("sceFontGetCharInfo", "disc_font", 0x42, font_info)
+    add_written(font_info, 0x3C)
+    font_call("sceFontClose", "disc_font")
+    font_call("sceFontGetNumFontList", "library", error)
+    font_call("sceFontGetFontList", "library", font_info, 1)
+    add_written(font_info, 0xA8)
+    font_call("sceFontFindOptimumFont", "library", font_info, error)
+    for call in ("sceFontPixelToPointH", "sceFontPixelToPointV", "sceFontPointToPixelH", "sceFontPointToPixelV"):
+        asm.li(T0, 0x40A00000)                           # 5.0
+        asm.emit((0x11 << 26) | (4 << 21) | (T0 << 16) | (12 << 11), _i(0x23, S1, A0, shared("library")))
+        asm.li(A1, error)
+        asm.call(call)
+        asm.emit((0x11 << 26) | (V0 << 16))
+        add_answer("font_sum", "font_error")
+    asm.li(A0, 4300)
+    asm.call("sceKernelDelayThread")
+    asm.emit(_i(0x23, S1, T2, shared("stop")))
+    asm.branch(0x05, T2, ZERO, "written")
+    asm.fixups.append((len(asm.words) * 4, "jump", "writing"))
+    asm.emit(0, 0)
+    asm.label("written")
+    font_call("sceFontClose", "own_font")
+    font_call("sceFontDoneLib", "library")
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+    # From $a0 to $a1: the words go into the sum, or are cleared.
+    asm.label("font_adds")
+    asm.emit(_i(0x23, S1, T0, shared("font_sum")))
+    asm.label("font_adding")
+    asm.emit(*times_31, _i(0x23, A0, T1, 0), _r(T0, T1, T0, 0, 0x21), _i(0x09, A0, A0, 4))
+    asm.branch(0x05, A0, A1, "font_adding")
+    asm.emit(_r(RA, 0, 0, 0, 0x08), _i(0x2B, S1, T0, shared("font_sum")))
+    asm.label("font_clears")
+    asm.emit(_i(0x2B, A0, ZERO, 0), _i(0x09, A0, A0, 4))
+    asm.branch(0x05, A0, A1, "font_clears")
+    asm.emit(_r(RA, 0, 0, 0, 0x08), 0)
+    # What the library asks for memory with: the next piece, and none comes back.
+    asm.label("font_room")
+    asm.li(T1, BASE + DIRECT_DATA_VADDR + at["font_next"])
+    asm.emit(_i(0x23, T1, V0, 0), _r(V0, A1, T0, 0, 0x21), _r(RA, 0, 0, 0, 0x08), _i(0x2B, T1, T0, 0))
+    asm.label("font_given_back")
+    asm.emit(_r(RA, 0, 0, 0, 0x08), _r(ZERO, ZERO, V0, 0, 0x21))
 
     # drive: waits for the stopped drive in each of the ways there are.
     asm.label("drive")
@@ -5192,7 +5335,7 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
 
     with tempfile.TemporaryDirectory(prefix="display-smoke-direct-") as temp_dir, ThreadPoolExecutor(3) as pool:
         temp = Path(temp_dir)
-        folders = {name: temp / name for name in ("first", "second", "refused")}
+        folders = {name: temp / name for name in ("first", "second", "refused", "no fonts")}
         for folder in folders.values():
             folder.mkdir()
         on = {"SR_DIRECT_STATE": "1"}
@@ -5431,6 +5574,8 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             ("another disc", "segment-payload", "the disc image is not the one",
              {"SR_LOADSTATE": str(state), "PSP_ISO": load_disc("other", _direct_disc(change=39))}),
             ("no disc", "segment-payload", "is not open", {"SR_LOADSTATE": str(state), "PSP_ISO": None}),
+            ("other fonts", "segment-payload", "the fonts installed here are not the ones",
+             {"SR_LOADSTATE": str(state), "SR_FONTDIR": str(folders["no fonts"])}),
             ("another file behind an open name", "segment-payload", "is not where it was",
              {"SR_LOADSTATE": load("file", rebuilt([with_other_file(entry) for entry in parsed.segments]))}),
             ("another limit of an allocation", "segment-payload", "SR_ALLOC_MAX",

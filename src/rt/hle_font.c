@@ -10,6 +10,7 @@
 /* Fonts: sceFont (libfont) over parsed PGF fonts. Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: libraries and open fonts (#2146) */
 
 /* sceLibFont. The PSP firmware fonts (flash0 font PGFs) are not on the game ISO, so we load the
  * user-supplied PGF fonts (a font imported into the user-data directory comes first, then an
@@ -1056,6 +1057,104 @@ static uint32_t font_read_user_file(uint32_t guest_path, uint8_t **bytes, uint32
     if (error) { free(data); return error; }
     *bytes = data; *size = n;
     return 0;
+}
+
+/* ---- direct save states (state_direct.h) ----
+ *
+ * A system font is the host's file, so a state holds which one is open and a SHA-256 over all of them:
+ * a load finds the same font again, or is refused. A font the game brought is held with its bytes: the
+ * game may have reused the memory it came from. No library or font is half made at a save point: the
+ * thread that makes one waits in an import that no state describes. */
+
+#define FONT_SYSTEM_COUNT (NK_FONT_SLOT_COUNT + NK_FONT_LATIN_INDEX_COUNT)
+
+static void font_system_digest(uint8_t digest[32]) {
+    static uint8_t s_digest[32];   /* the system fonts stay loaded, unchanged, for the whole run */
+    static int s_digest_ready;
+    if (!s_digest_ready) {
+        uint8_t each[FONT_SYSTEM_COUNT][32] = {{0}};
+        for (int i = 0; i < FONT_SYSTEM_COUNT; i++) {
+            const PGF *pgf = i < NK_FONT_SLOT_COUNT ? s_pgf_slot[i] : s_pgf_latin_index[i - NK_FONT_SLOT_COUNT];
+            size_t size = 0;
+            const uint8_t *image = pgf ? pgf_image(pgf, &size) : NULL;
+            if (image) sr_vfpu_sha256(image, size, each[i]);
+        }
+        sr_vfpu_sha256(each[0], sizeof each, s_digest);
+        s_digest_ready = 1;
+    }
+    memcpy(digest, s_digest, sizeof s_digest);
+}
+
+static void font_state_walk(SrStateIo *io, SrFont *f) {
+    SrFont v = *f;
+    int32_t own = v.ownedPgf != NULL;
+    size_t image_size = 0;
+    const uint8_t *image = own ? pgf_image(v.ownedPgf, &image_size) : NULL;
+    uint32_t size = (uint32_t)image_size;
+    SR_STATE_FIELD(io, v.used);
+    SR_STATE_FIELD(io, v.handle);
+    SR_STATE_FIELD(io, v.lib);
+    SR_STATE_FIELD(io, v.index);
+    SR_STATE_FIELD(io, v.opens);
+    SR_STATE_FIELD(io, v.has_registry_info);
+    SR_STATE_FIELD(io, own);
+    SR_STATE_FIELD(io, size);
+    if (io->failed) return;
+    if ((v.used != 0 && v.used != 1) || v.closing || v.refs || (own != 0 && own != 1) ||
+        v.has_registry_info != (v.used && !own) || v.opens > SR_FONT_MAX_OPENS || (v.used != 0) != (v.opens != 0u) ||
+        size > (own ? 16u * 1024u * 1024u : 0u)) {
+        sr_state_fail(io, "font 0x%08x is not one an open leaves", v.handle);
+        return;
+    }
+    if (!io->loading) {
+        if (own) sr_state_bytes(io, (void *)(uintptr_t)image, size);
+        return;
+    }
+    v.pgf = NULL;
+    v.ownedPgf = NULL;
+    memset(&v.registry_info, 0, sizeof v.registry_info);
+    if (own) {
+        uint8_t *copy = (uint8_t *)malloc(size ? size : 1u);
+        if (!copy) sr_state_fail(io, "out of memory for a font of %u bytes", size);
+        else sr_state_bytes(io, copy, size);
+        if (!io->failed) v.pgf = v.ownedPgf = pgf_open_memory(copy, size);
+        free(copy);
+    } else if (v.used && font_registry_info_for_index((uint32_t)v.index, &v.registry_info) == SR_FONT_REGISTRY_PRESENT) {
+        v.pgf = font_pgf_for_index((uint32_t)v.index);
+    }
+    if (!io->failed && v.used && !v.pgf) sr_state_fail(io, "font 0x%08x cannot be opened again", v.handle);
+    if (io->failed) {
+        if (v.ownedPgf) pgf_close(v.ownedPgf);
+        return;
+    }
+    if (f->ownedPgf) pgf_close(f->ownedPgf);
+    *f = v;
+}
+
+void hle_font_state_walk(SrStateIo *io) {
+    int32_t loaded = atomic_load_explicit(&s_pgf_state, memory_order_acquire) == 2;
+    SR_STATE_FIELD(io, loaded);
+    if (!io->failed && loaded) {
+        uint8_t digest[32], held[32];
+        font_load();
+        font_system_digest(digest);
+        memcpy(held, digest, sizeof held);
+        sr_state_bytes(io, held, sizeof held);
+        if (!io->failed && memcmp(held, digest, sizeof held) != 0)
+            sr_state_fail(io, "the fonts installed here are not the ones it was saved with");
+    }
+    for (size_t i = 0; i < sizeof(s_fontlibs) / sizeof(s_fontlibs[0]) && !io->failed; i++) {
+        SrFontLib v = s_fontlibs[i];
+        SR_STATE_FIELD(io, v);
+        if (io->failed) return;
+        if ((v.used != 0 && v.used != 1) || v.pending || v.numFonts < 0 || v.numFonts > (int)SR_FONT_MAX_FONTS ||
+            v.openCount < 0 || v.openCount > v.numFonts || (v.used && !loaded)) {
+            sr_state_fail(io, "font library 0x%08x is not one a call leaves", v.handle);
+            return;
+        }
+        if (io->loading) s_fontlibs[i] = v;
+    }
+    for (size_t i = 0; i < sizeof(s_fonts) / sizeof(s_fonts[0]) && !io->failed; i++) font_state_walk(io, &s_fonts[i]);
 }
 
 void hle_register_font_handlers(void) {

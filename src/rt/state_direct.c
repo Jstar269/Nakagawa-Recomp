@@ -425,6 +425,24 @@ static const uint32_t k_held_imports[] = {
     0x748cbed9u, /* sceKernelQueryModuleInfo */
     0xd1ff982au, /* sceKernelStopModule */
     0x2e0911aau, /* sceKernelUnloadModule */
+    0x67f17ed7u, /* sceFontNewLib */
+    0xa834319du, /* sceFontOpen */
+    0x574b6fbcu, /* sceFontDoneLib */
+    0x0da7535eu, /* sceFontGetFontInfo */
+    0xdcc80c2fu, /* sceFontGetCharInfo */
+    0x980f4895u, /* sceFontGetCharGlyphImage */
+    0x099ef33cu, /* sceFontFindOptimumFont */
+    0x48293280u, /* sceFontSetResolution */
+    0x3aea8cb6u, /* sceFontClose */
+    0xbb8e7fe6u, /* sceFontOpenUserMemory */
+    0x57fcb733u, /* sceFontOpenUserFile */
+    0x27f6e642u, /* sceFontGetNumFontList */
+    0xbc75d85bu, /* sceFontGetFontList */
+    0xee232411u, /* sceFontSetAltCharacterCode */
+    0x74b21701u, /* sceFontPixelToPointH */
+    0xf8f0752eu, /* sceFontPixelToPointV */
+    0x472694cdu, /* sceFontPointToPixelH */
+    0x3c4b7e82u, /* sceFontPointToPixelV */
 };
 
 /* The imports called outside the list, in the order of their first call: any of them refuses a state, and a
@@ -804,6 +822,7 @@ static Walk s_callback_walk = {hle_callback_state_walk};
 static Walk s_sound_walk = {hle_sound_state_walk};
 static Walk s_pool_walk = {hle_pool_state_walk};
 static Walk s_module_walk = {hle_module_state_walk};
+static Walk s_font_walk = {hle_font_state_walk};
 static Walk s_utility_walk = {hle_utility_module_state_walk};
 static Walk s_vtimer_walk = {hle_vtimer_state_walk};
 static Walk s_interrupt_walk = {hle_interrupt_state_walk};
@@ -830,6 +849,7 @@ static const NkStateExporter k_exporters[] = {
     {"CALB", "callbacks", 1u, walk_save, walk_load, &s_callback_walk},
     {"FILE", "files", 1u, walk_save, walk_load, &s_file_walk},
     {"UMD ", "disc drive", 1u, walk_save, walk_load, &s_umd_walk},
+    {"FONT", "fonts", 1u, walk_save, walk_load, &s_font_walk},
     {"UTIL", "system modules", 1u, walk_save, walk_load, &s_utility_walk},
     {"VTIM", "VTimers", 1u, walk_save, walk_load, &s_vtimer_walk},
     {"INTR", "VBLANK handlers", 1u, walk_save, walk_load, &s_interrupt_walk},

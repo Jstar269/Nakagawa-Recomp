@@ -70,6 +70,9 @@ PGF *pgf_open_w(const wchar_t *path);
 #endif
 PGF *pgf_open_memory(const void *data, size_t size);
 void pgf_close(PGF *p);
+/* The font file an open font was read from: pgf_open_memory of the same bytes gives the same font but for
+ * the file name. */
+const uint8_t *pgf_image(const PGF *p, size_t *size);
 int pgf_has_char(const PGF *p, int char_code);
 void pgf_get_font_info(const PGF *p, uint32_t guest_info);
 int pgf_get_char_info(const PGF *p, int char_code, int alt_char_code, uint32_t guest_info);
