@@ -757,6 +757,10 @@ static int g_raster_calls = 0;
 /* test_draw_evidence: when not empty, font 0 rasterises only these bytes, as a
    text engine whose other glyphs fail. */
 static const char *g_raster_only = "";
+/* The next g_raster_failures calls for this glyph fail; negative: every one does. */
+static uint32_t g_failing_glyph = 0;
+static int g_raster_failures = 0;
+static int g_failing_glyph_calls = 0;
 
 static uint8_t coverage(uint32_t glyph, int row, int col) {
     return (uint8_t)((glyph * 53u + (uint32_t)row * 29u + (uint32_t)col * 17u) & 0xFFu);
@@ -799,6 +803,15 @@ static bool text_raster(void *user, int font, int px, uint32_t glyph, NkUiGlyphB
     (void)px;
     ++g_raster_calls;
     memset(out, 0, sizeof(*out));
+    if (g_failing_glyph != 0 && glyph == g_failing_glyph) {
+        ++g_failing_glyph_calls;
+        if (g_raster_failures != 0) {
+            if (g_raster_failures > 0) {
+                --g_raster_failures;
+            }
+            return false;
+        }
+    }
     if (font == 1) {
         int bx;
         int by;
@@ -819,7 +832,7 @@ static bool text_raster(void *user, int font, int px, uint32_t glyph, NkUiGlyphB
         return true;
     }
     if (glyph == ' ') {
-        return false;
+        return true;    /* blank: drawn, without a pixel */
     }
     if (g_raster_only[0] != '\0' && (glyph > 0xFFu || strchr(g_raster_only, (int)glyph) == NULL)) {
         return false;
@@ -1167,6 +1180,109 @@ static int test_atlas_page_overflow(void) {
     nk_ui_vk_get_stats(vk, &stats);
     CHECK(stats.atlas_rebuilds == 2u && stats.glyphs_drawn == 2u * BIG_COUNT,
           "a frame that needs more than the atlas holds rebuilds every time and still draws");
+    nk_ui_draw_buffer_destroy(&buffer);
+    nk_ui_vk_destroy(vk);
+    target_close(&target);
+    return 1;
+}
+
+/* Draws `buffer` 1000 times and counts the calls for `glyph`, the first `failures` of which
+   fail (negative: all). `first_drawn` is the first frame that drew `quads` glyphs, or -1. */
+static bool draw_failing_glyph(Target *target, const NkUiDrawBuffer *buffer, uint32_t glyph,
+                               int failures, uint32_t quads, int *first_drawn) {
+    NkUiVk *vk = backend_create(&g_text);
+    bool ok = vk != NULL;
+    uint32_t before = 0;
+    int i;
+    *first_drawn = -1;
+    g_failing_glyph = glyph;
+    g_raster_failures = failures;
+    g_failing_glyph_calls = 0;
+    for (i = 0; i < 1000 && ok; ++i) {
+        NkUiVkStats stats;
+        ok = draw(target, vk, &buffer->list, 0x000000FFu);
+        nk_ui_vk_get_stats(vk, &stats);
+        if (*first_drawn < 0 && stats.glyphs_drawn - before == quads) {
+            *first_drawn = i;
+        }
+        before = stats.glyphs_drawn;
+    }
+    g_failing_glyph = 0;
+    g_raster_failures = 0;
+    nk_ui_vk_destroy(vk);
+    return ok;
+}
+
+/* A glyph that failed once comes back without a change of the text; one that always fails is
+   tried a few times, not every frame; a blank one is asked for once. */
+static int test_failed_glyph_is_tried_again(void) {
+    Target target;
+    NkUiDrawBuffer buffer;
+    int first;
+    int c;
+    memset(&buffer, 0, sizeof(buffer));
+    CHECK(target_open(&target, 48, 24), "open a 48 x 24 target");
+    CHECK(nk_ui_draw_add_text(&buffer, (NkUiPixelRect){4, 4, 40, 20}, "A B", 3, 0, 16,
+                              0xFFFFFFFFu, 1u), "white A, a space and B");
+    CHECK(draw_failing_glyph(&target, &buffer, 'B', 1, 2u, &first), "1000 frames, B fails once");
+    CHECK(first > 1 && first <= 300, "B is drawn some seconds later, not at the next frame");
+    CHECK(g_failing_glyph_calls == 2, "B is rasterised once more, then kept");
+    for (c = 0; c < GLYPH_W; ++c) {
+        CHECK(color_close(target_pixel(&target, 24 + c, 9), text_over_black('B', 3, c, 0xFFFFFFFFu), 1),
+              "the texels of B");
+    }
+    CHECK(draw_failing_glyph(&target, &buffer, 'B', -1, 2u, &first), "1000 frames, B always fails");
+    CHECK(first < 0 && g_failing_glyph_calls > 1 && g_failing_glyph_calls <= 20,
+          "B is tried a few times in 1000 frames");
+    CHECK(target_pixel(&target, 7, 9) != 0x000000FFu, "A is drawn all the while");
+    CHECK(draw_failing_glyph(&target, &buffer, ' ', 0, 2u, &first), "1000 frames with a blank");
+    CHECK(first == 0 && g_failing_glyph_calls == 1, "a blank glyph is asked for once");
+    nk_ui_draw_buffer_destroy(&buffer);
+    target_close(&target);
+    return 1;
+}
+
+/* The glyph that comes back finds the atlas full of the frame's own text: the atlas starts
+   again, and the frame still draws every glyph. */
+static int test_failed_glyph_returns_to_a_full_atlas(void) {
+    enum { FULL = 32 }; /* quarter-page glyphs the eight pages hold */
+    char run[FULL + 1];
+    Target target;
+    NkUiDrawBuffer buffer;
+    NkUiVkStats stats;
+    NkUiVk *vk;
+    uint32_t drawn = 0;
+    uint32_t k;
+    int i;
+    memset(&buffer, 0, sizeof(buffer));
+    for (k = 0; k <= FULL; ++k) {
+        run[k] = (char)(BIG_FIRST + k);
+    }
+    CHECK(target_open(&target, 448, 448), "open a 448 x 448 target");
+    vk = backend_create(&g_text);
+    CHECK(vk != NULL, "create the backend");
+    CHECK(nk_ui_draw_add_text(&buffer, (NkUiPixelRect){0, 0, 448, 448}, run, FULL + 1, 1, 400,
+                              0xFFFFFFFFu, 1u), "one glyph more than the atlas holds");
+    g_failing_glyph = BIG_FIRST + FULL;
+    g_raster_failures = 1;
+    for (i = 0; i < 300 && drawn != FULL + 1u; ++i) {
+        uint32_t before;
+        nk_ui_vk_get_stats(vk, &stats);
+        CHECK(stats.atlas_rebuilds == 0u, "the atlas is left alone until the glyph is back");
+        before = stats.glyphs_drawn;
+        CHECK(draw(&target, vk, &buffer.list, 0x000000FFu), "render the run");
+        nk_ui_vk_get_stats(vk, &stats);
+        drawn = stats.glyphs_drawn - before;
+    }
+    g_failing_glyph = 0;
+    g_raster_failures = 0;
+    CHECK(drawn == FULL + 1u && stats.atlas_rebuilds == 1u, "the glyph is back in a new atlas");
+    for (k = 0; k <= FULL; ++k) {
+        int x;
+        int y;
+        big_block(BIG_FIRST + k, &x, &y);
+        CHECK(target_pixel(&target, x + 1, 24 + y + 1) == 0xFFFFFFFFu, "each glyph's block is drawn");
+    }
     nk_ui_draw_buffer_destroy(&buffer);
     nk_ui_vk_destroy(vk);
     target_close(&target);
@@ -1785,6 +1901,8 @@ int main(void) {
     RUN(test_rounded_corner_fringe);
     RUN(test_text);
     RUN(test_atlas_page_overflow);
+    RUN(test_failed_glyph_is_tried_again);
+    RUN(test_failed_glyph_returns_to_a_full_atlas);
     RUN(test_atlas_rebuild_on_scale_change);
     RUN(test_image_commands);
     RUN(test_image_cache_overflow);
