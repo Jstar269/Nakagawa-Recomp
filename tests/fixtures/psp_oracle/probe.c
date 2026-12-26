@@ -172,6 +172,10 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_SAS_OFF 220
 /* #6094, #5864: SAS noise, pitch limits, pause, effects and argument limits; see run_sas_rest. */
 #define PSP_ORACLE_CASE_SAS_REST 221
+/* #6094: the sceAtrac calls a game streams and loops with; see run_at3_calls. */
+#define PSP_ORACLE_CASE_AT3_CALLS 222
+/* #6094: format, volume and length changes of a regular audio channel; see run_audio_chan. */
+#define PSP_ORACLE_CASE_AUDIO_CHAN 223
 /* #286: the Media Engine boundary words (sceVideocodec, sceMpegbase, sceAudiocodec); see run_vcodec_words. */
 #define PSP_ORACLE_CASE_VCODEC_WORDS 160
 
@@ -433,6 +437,10 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/sas_off_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REST
 #define PROBE_HOST0_LOG "host0:/sas_rest_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS
+#define PROBE_HOST0_LOG "host0:/at3_calls_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
+#define PROBE_HOST0_LOG "host0:/audio_chan_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #define PROBE_HOST0_LOG "host0:/vcodec_words_log.txt"
 #endif
@@ -14538,6 +14546,683 @@ static void run_sas_rest(int emulated) {
 }
 #endif
 
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS
+#include <psputility_avmodules.h>
+/* #6094: the sceAtrac calls Hot Shots Tennis makes, on tracks built in RAM: plain ATRAC3 (format 0x0270, two
+   channels, 44100 Hz, 304-byte frames) with synthetic non-silent sound units, as at3-synth-sweep has them,
+   and an smpl chunk where a cell loops. Nothing is compared on the console: status PASS means the calls ran
+   and were recorded, SKIP the same shape when the library does not load. Every output pointer is a valid
+   one; an output word a call leaves alone keeps 0x5a5a5a5a, and a call a cell does not make reads
+   0xfffffffe. No game data.
+
+   Records (test_id PSP-AT3-004), the fixed sequence parse_golden registers for at3-calls, 16 words each but
+   the 2-word load record (AVCODEC and ATRAC3PLUS load):
+   - at3-calls-ids: sceAtracGetAtracID(0), (0x1002), (-1), five times (0x1001), five times (0x1000); then,
+     after all ids are released, ReleaseAtracID of the first again, of -1 and of 6.
+   - at3-calls-unset: an id without data; see a3c_unset. at3-calls-badid: ids -1 and 6; see a3c_badid.
+   - at3-calls-setdata: sceAtracSetData on a new id each; see a3c_setdata.
+   - at3-calls-<cell>-open: the id, SetData, SetLoopNum, then the state words 3 to 14 of a decode record, and
+     the bytes given to SetData. at3-calls-<cell>-d<nn>: sceAtracDecodeData, the samples, the end flag, the
+     remaining frames; GetStreamDataInfo, the write offset in the buffer, the writable bytes, the read offset
+     in the file; GetNextSample and its value; GetNextDecodePosition and its value; GetLoopStatus, the loops
+     left and the status; an FNV-1a hash of the samples. A cell stops two calls after its end.
+     whole   all of the track in memory, no loop in the file;
+     s-all   a buffer of 8 frames, all writable bytes added after each decode;
+     s-part  the same, one frame added once at most one frame remains;
+     s-dry   the same, nothing added until a decode fails;
+     loop0, loop1, loop2, loopn   all in memory, a loop in the file, SetLoopNum 0, 1, 2 and -1;
+     s-loop  a buffer of 8 frames, a loop in the file, SetLoopNum 1.
+   - at3-calls-over: AddStreamData with other counts than asked for; see a3c_over.
+   - at3-calls-reinit<n>: sceAtracReinit(out0, out1), its answer, the ids 0x1000 and then 0x1001 it leaves room
+     for, the error that ends each, and Reinit with one id in use. These cells come last.
+   - at3-calls-done (out0: the record count before it). */
+#define A3C_FRAME 304u
+#define A3C_MAX_FRAMES 24u
+#define A3C_HEADER_MAX 144u
+#define A3C_BUFFER_FRAMES 8u
+#define A3C_NOT_CALLED 0xfffffffeu
+#define A3C_UNTOUCHED 0x5a5a5a5au
+#define A3C_IDS 8
+
+/* PSPSDK's libpspatrac3.a has no stub for sceAtracReinit, so this case links one complete sceAtrac3plus import
+   block of its own, as run_mpeg_ycbcr does for sceMpeg. Library name and version word match libpspatrac3.a;
+   the NIDs are the ones src/rt/nid_names.h names. */
+#define A3C_STUB(nid, name)                                                   \
+    ".set push\n\t.set noreorder\n\t"                                         \
+    ".section .sceStub.text, \"ax\", @progbits\n\t"                          \
+    ".globl " #name "\n\t.type " #name ", @function\n\t"                     \
+    ".ent " #name ", 0\n" #name ":\n\t"                                      \
+    ".word __stub_module_a3c_sceAtrac3plus\n\t.word " #nid "\n\t"          \
+    ".end " #name "\n\t.size " #name ", .-" #name "\n\t"                     \
+    ".section .rodata.sceNid, \"a\"\n\t"                                     \
+    ".word " #nid "\n\t.set pop\n\t"
+__asm__(
+    ".set push\n\t"
+    ".section .rodata.sceResident, \"a\"\n\t"
+    ".word 0\n"
+    "__stub_modulestr_a3c_sceAtrac3plus:\n\t"
+    ".asciz \"sceAtrac3plus\"\n\t"
+    ".align 2\n\t"
+    ".section .lib.stub, \"a\", @progbits\n\t"
+    ".global __stub_module_a3c_sceAtrac3plus\n"
+    "__stub_module_a3c_sceAtrac3plus:\n\t"
+    ".word __stub_modulestr_a3c_sceAtrac3plus\n\t"
+    ".word 0x00090000\n\t"
+    ".word 0x5\n\t"
+    ".word __executable_start\n\t"
+    ".word __executable_start\n\t"
+    ".set pop\n\t"
+    A3C_STUB(0x0E2A73AB, sceAtracSetData)
+    A3C_STUB(0x132F1ECA, sceAtracReinit)
+    A3C_STUB(0x36FAABFB, sceAtracGetNextSample)
+    A3C_STUB(0x5D268707, sceAtracGetStreamDataInfo)
+    A3C_STUB(0x61EB33F5, sceAtracReleaseAtracID)
+    A3C_STUB(0x6A8C3CD5, sceAtracDecodeData)
+    A3C_STUB(0x780F88D1, sceAtracGetAtracID)
+    A3C_STUB(0x7DB31251, sceAtracAddStreamData)
+    A3C_STUB(0x868120B5, sceAtracSetLoopNum)
+    A3C_STUB(0x9AE849A7, sceAtracGetRemainFrame)
+    A3C_STUB(0xE23E3A35, sceAtracGetNextDecodePosition)
+    A3C_STUB(0xFAA4F89B, sceAtracGetLoopStatus)
+    ".text\n");
+int sceAtracSetData(int id, void *data, uint32_t bytes);
+int sceAtracReinit(int at3, int at3plus);
+int sceAtracGetNextSample(int id, uint32_t *samples);
+int sceAtracGetStreamDataInfo(int id, uint32_t *write, uint32_t *writable, uint32_t *read_offset);
+int sceAtracReleaseAtracID(int id);
+int sceAtracDecodeData(int id, void *pcm, uint32_t *samples, uint32_t *end, uint32_t *remain);
+int sceAtracGetAtracID(uint32_t codec);
+int sceAtracAddStreamData(int id, uint32_t bytes);
+int sceAtracSetLoopNum(int id, int loops);
+int sceAtracGetRemainFrame(int id, uint32_t *remain);
+int sceAtracGetNextDecodePosition(int id, uint32_t *position);
+int sceAtracGetLoopStatus(int id, uint32_t *loops, uint32_t *status);
+
+static unsigned char s_a3c_track[A3C_HEADER_MAX + A3C_MAX_FRAMES * A3C_FRAME] __attribute__((aligned(64)));
+static unsigned char s_a3c_buffer[A3C_HEADER_MAX + A3C_MAX_FRAMES * A3C_FRAME] __attribute__((aligned(64)));
+static short s_a3c_pcm[2 * 2048] __attribute__((aligned(64)));
+
+static uint32_t s_a3c_records;
+/* One record: up to 16 words. */
+static void a3c_record(int emulated, const char *case_id, int ok, const uint32_t *out, uint32_t count) {
+    char line[640];
+    int used = snprintf(line, sizeof(line),
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-AT3-004 case_id=%s status=%s result=0x00000000",
+                        case_id, ok ? "PASS" : "SKIP");
+    for (uint32_t i = 0; i < count && used > 0 && used < (int)sizeof(line) - 24; i++) {
+        used += snprintf(line + used, sizeof(line) - (size_t)used, " out%u=0x%08x",
+                         (unsigned int)i, (unsigned int)out[i]);
+    }
+    if (used <= 0 || used >= (int)sizeof(line) - 2) return;
+    line[used++] = '\n';
+    line[used] = '\0';
+    s_a3c_records++;
+    probe_emit_durable(emulated, line, (size_t)used);
+}
+
+static void a3c_put(unsigned char *p, uint32_t v, uint32_t bytes) {
+    for (uint32_t i = 0; i < bytes; i++) p[i] = (unsigned char)(v >> (8u * i));
+}
+
+static void a3c_bits(unsigned char *unit, uint32_t *bit, uint32_t value, uint32_t width) {
+    for (uint32_t i = 0; i < width; i++, (*bit)++)
+        if ((value >> (width - 1u - i)) & 1u) unit[*bit >> 3] |= (unsigned char)(0x80u >> (*bit & 7u));
+}
+
+/* One channel's sound unit: at3_synth_unit's bits (run_at3_synth_sweep), so the same project-made signal. */
+static void a3c_unit(unsigned char *unit, uint32_t tag) {
+    int m[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int amp = (int)(12u + tag % 19u);
+    uint32_t bit = 0u;
+    m[tag % 8u] = ((tag / 8u) & 1u) ? -amp : amp;
+    m[(tag % 8u) ^ 4u] = 6;
+    a3c_bits(unit, &bit, 0x28u, 6u);
+    a3c_bits(unit, &bit, 0u, 15u);
+    a3c_bits(unit, &bit, 1u, 1u);
+    a3c_bits(unit, &bit, 7u, 3u);
+    a3c_bits(unit, &bit, 51u, 6u);
+    for (uint32_t i = 0; i < 8u; i++) a3c_bits(unit, &bit, (uint32_t)m[i] & 0x3fu, 6u);
+}
+
+/* Builds the track; loop_end 0 leaves the smpl chunk out. Returns its bytes. *header: where the frames start. */
+static uint32_t a3c_build(uint32_t frames, uint32_t samples, uint32_t delay, uint32_t loop_start, uint32_t loop_end,
+                          uint32_t *header) {
+    unsigned char *h = s_a3c_track;
+    memset(s_a3c_track, 0, sizeof(s_a3c_track));
+    memcpy(h, "RIFF", 4);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    a3c_put(h + 16, 32u, 4u);
+    a3c_put(h + 20, 0x0270u, 2u);
+    a3c_put(h + 22, 2u, 2u);
+    a3c_put(h + 24, 44100u, 4u);
+    a3c_put(h + 28, 13230u, 4u);
+    a3c_put(h + 32, A3C_FRAME, 2u);
+    a3c_put(h + 36, 14u, 2u);
+    a3c_put(h + 38, 1u, 2u);
+    a3c_put(h + 40, 4096u, 4u);
+    a3c_put(h + 48, 1u, 2u);
+    memcpy(h + 52, "fact", 4);
+    a3c_put(h + 56, 8u, 4u);
+    a3c_put(h + 60, samples, 4u);
+    a3c_put(h + 64, delay, 4u);
+    uint32_t at = 68u;
+    if (loop_end != 0u) {
+        memcpy(h + at, "smpl", 4);
+        a3c_put(h + at + 4u, 60u, 4u);
+        a3c_put(h + at + 8u + 12u, 60u, 4u);
+        a3c_put(h + at + 8u + 28u, 1u, 4u);
+        a3c_put(h + at + 8u + 44u, loop_start, 4u);
+        a3c_put(h + at + 8u + 48u, loop_end, 4u);
+        at += 68u;
+    }
+    memcpy(h + at, "data", 4);
+    a3c_put(h + at + 4u, frames * A3C_FRAME, 4u);
+    at += 8u;
+    a3c_put(h + 4, at + frames * A3C_FRAME - 8u, 4u);
+    for (uint32_t f = 0; f < frames; f++) {
+        a3c_unit(h + at + f * A3C_FRAME, 3u * f + 1u);
+        a3c_unit(h + at + f * A3C_FRAME + A3C_FRAME / 2u, 3u * f + 2u);
+    }
+    *header = at;
+    return at + frames * A3C_FRAME;
+}
+
+static void a3c_fill(uint32_t *w, uint32_t value) {
+    for (uint32_t i = 0; i < 16u; i++) w[i] = value;
+}
+
+/* Words 3 to 14 of a decode record: the state after the call. */
+static void a3c_state(int id, uint32_t *w) {
+    uint32_t write = A3C_UNTOUCHED;
+    for (uint32_t i = 3; i < 15u; i++) w[i] = A3C_UNTOUCHED;
+    w[4] = (uint32_t)sceAtracGetStreamDataInfo(id, &write, &w[6], &w[7]);
+    w[5] = write == A3C_UNTOUCHED ? write : write - (uint32_t)(uintptr_t)s_a3c_buffer;
+    w[8] = (uint32_t)sceAtracGetNextSample(id, &w[9]);
+    w[10] = (uint32_t)sceAtracGetNextDecodePosition(id, &w[11]);
+    w[12] = (uint32_t)sceAtracGetLoopStatus(id, &w[13], &w[14]);
+}
+
+static void a3c_decode(int id, uint32_t *w) {
+    uint32_t samples = A3C_UNTOUCHED, end = A3C_UNTOUCHED, remain = A3C_UNTOUCHED;
+    memset(s_a3c_pcm, 0, sizeof(s_a3c_pcm));
+    const uint32_t rc = (uint32_t)sceAtracDecodeData(id, s_a3c_pcm, &samples, &end, &remain);
+    a3c_state(id, w);
+    w[0] = rc;
+    w[1] = samples;
+    w[2] = end;
+    w[3] = remain;
+    w[15] = 2166136261u;
+    for (uint32_t i = 0; samples <= 2048u && i < samples * 2u; i++) {
+        const uint32_t v = (uint32_t)(uint16_t)s_a3c_pcm[i];
+        w[15] = (w[15] ^ (v & 0xffu)) * 16777619u;
+        w[15] = (w[15] ^ (v >> 8)) * 16777619u;
+    }
+}
+
+/* Gives the library `bytes` more of the track, from the offset it asks for to the place it names. */
+static uint32_t a3c_add(int id, const uint32_t *w, uint32_t bytes, uint32_t track_bytes) {
+    if (w[7] >= track_bytes || w[5] >= sizeof(s_a3c_buffer)) return A3C_NOT_CALLED;
+    if (bytes > track_bytes - w[7]) bytes = track_bytes - w[7];
+    if (bytes > sizeof(s_a3c_buffer) - w[5]) bytes = sizeof(s_a3c_buffer) - w[5];
+    memcpy(s_a3c_buffer + w[5], s_a3c_track + w[7], bytes);
+    sceKernelDcacheWritebackInvalidateAll();
+    return (uint32_t)sceAtracAddStreamData(id, bytes);
+}
+
+static void a3c_ids(int emulated, int ok) {
+    uint32_t w[16];
+    a3c_fill(w, 0u);
+    if (ok) {
+        probe_step(emulated, "at3-calls", "ids");
+        w[0] = (uint32_t)sceAtracGetAtracID(0u);
+        w[1] = (uint32_t)sceAtracGetAtracID(0x1002u);
+        w[2] = (uint32_t)sceAtracGetAtracID(0xffffffffu);
+        for (uint32_t i = 0; i < 5u; i++) w[3u + i] = (uint32_t)sceAtracGetAtracID(0x1001u);
+        for (uint32_t i = 0; i < 5u; i++) w[8u + i] = (uint32_t)sceAtracGetAtracID(0x1000u);
+        for (uint32_t i = 0; i < 13u; i++)
+            if ((int)w[i] >= 0) (void)sceAtracReleaseAtracID((int)w[i]);
+        w[13] = (int)w[3] >= 0 ? (uint32_t)sceAtracReleaseAtracID((int)w[3]) : A3C_NOT_CALLED;
+        w[14] = (uint32_t)sceAtracReleaseAtracID(-1);
+        w[15] = (uint32_t)sceAtracReleaseAtracID(6);
+    }
+    a3c_record(emulated, "at3-calls-ids", ok, w, 16u);
+}
+
+/* The id; GetRemainFrame and its word, GetNextSample and its word, GetStreamDataInfo and its writable bytes,
+   AddStreamData(0) and (304), SetLoopNum(0) and (1), GetNextDecodePosition, GetLoopStatus, DecodeData and its
+   samples, ReleaseAtracID. */
+static void a3c_unset(int emulated, int ok) {
+    uint32_t w[16], x = 0u, y = 0u;
+    a3c_fill(w, ok ? A3C_UNTOUCHED : 0u);
+    if (ok) {
+        probe_step(emulated, "at3-calls", "unset");
+        const int id = sceAtracGetAtracID(0x1001u);
+        w[0] = (uint32_t)id;
+        if (id >= 0) {
+            w[1] = (uint32_t)sceAtracGetRemainFrame(id, &w[2]);
+            w[3] = (uint32_t)sceAtracGetNextSample(id, &w[4]);
+            w[5] = (uint32_t)sceAtracGetStreamDataInfo(id, &x, &w[6], &y);
+            w[7] = (uint32_t)sceAtracAddStreamData(id, 0u);
+            w[8] = (uint32_t)sceAtracAddStreamData(id, A3C_FRAME);
+            w[9] = (uint32_t)sceAtracSetLoopNum(id, 0);
+            w[10] = (uint32_t)sceAtracSetLoopNum(id, 1);
+            w[11] = (uint32_t)sceAtracGetNextDecodePosition(id, &x);
+            w[12] = (uint32_t)sceAtracGetLoopStatus(id, &x, &y);
+            w[13] = (uint32_t)sceAtracDecodeData(id, s_a3c_pcm, &w[14], &x, &y);
+            w[15] = (uint32_t)sceAtracReleaseAtracID(id);
+        }
+    }
+    a3c_record(emulated, "at3-calls-unset", ok, w, 16u);
+}
+
+/* For id -1 and then 6: GetRemainFrame, GetNextSample, GetStreamDataInfo, AddStreamData(0), SetLoopNum(0),
+   SetData, GetNextDecodePosition, DecodeData. */
+static void a3c_badid(int emulated, int ok) {
+    uint32_t w[16], x = 0u, y = 0u, z = 0u, header = 0u;
+    a3c_fill(w, 0u);
+    if (ok) {
+        const uint32_t bytes = a3c_build(6u, 4096u, 1024u, 0u, 0u, &header);
+        probe_step(emulated, "at3-calls", "badid");
+        for (uint32_t i = 0; i < 2u; i++) {
+            const int id = i ? 6 : -1;
+            w[i * 8u] = (uint32_t)sceAtracGetRemainFrame(id, &x);
+            w[i * 8u + 1u] = (uint32_t)sceAtracGetNextSample(id, &x);
+            w[i * 8u + 2u] = (uint32_t)sceAtracGetStreamDataInfo(id, &x, &y, &z);
+            w[i * 8u + 3u] = (uint32_t)sceAtracAddStreamData(id, 0u);
+            w[i * 8u + 4u] = (uint32_t)sceAtracSetLoopNum(id, 0);
+            w[i * 8u + 5u] = (uint32_t)sceAtracSetData(id, s_a3c_track, bytes);
+            w[i * 8u + 6u] = (uint32_t)sceAtracGetNextDecodePosition(id, &x);
+            w[i * 8u + 7u] = (uint32_t)sceAtracDecodeData(id, s_a3c_pcm, &x, &y, &z);
+        }
+    }
+    a3c_record(emulated, "at3-calls-badid", ok, w, 16u);
+}
+
+/* SetData on a new ATRAC3 id: 0, 16, 76 (the header), 76 + 303, 76 + 304, 76 + 608, 76 + 912 bytes of the
+   track, all of it, and 1024 bytes of zeros; all of it on an ATRAC3plus id; then on one
+   id SetData, a decode, SetData again, GetNextDecodePosition and its word, ReleaseAtracID. */
+static void a3c_setdata(int emulated, int ok) {
+    uint32_t w[16], header = 0u;
+    a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+    if (ok) {
+        const uint32_t bytes = a3c_build(8u, 6000u, 1024u, 0u, 0u, &header);
+        const uint32_t sizes[8] = {0u, 16u, header, header + 303u, header + 304u, header + 608u, header + 912u, bytes};
+        memset(s_a3c_buffer, 0, sizeof(s_a3c_buffer));
+        sceKernelDcacheWritebackInvalidateAll();
+        for (uint32_t i = 0; i < 10u; i++) {
+            char step[24];
+            (void)snprintf(step, sizeof(step), "setdata%u", (unsigned int)i);
+            probe_step(emulated, "at3-calls", step);
+            const int id = sceAtracGetAtracID(i == 9u ? 0x1000u : 0x1001u);
+            if (id < 0) continue;
+            w[i] = (uint32_t)sceAtracSetData(id, i == 8u ? s_a3c_buffer : s_a3c_track,
+                                             i < 8u ? sizes[i] : i == 8u ? 1024u : bytes);
+            (void)sceAtracReleaseAtracID(id);
+        }
+        probe_step(emulated, "at3-calls", "setdata-twice");
+        const int id = sceAtracGetAtracID(0x1001u);
+        if (id >= 0) {
+            uint32_t d[16];
+            w[10] = (uint32_t)sceAtracSetData(id, s_a3c_track, bytes);
+            a3c_decode(id, d);
+            w[11] = d[0];
+            w[12] = (uint32_t)sceAtracSetData(id, s_a3c_track, bytes);
+            w[14] = A3C_UNTOUCHED;
+            w[13] = (uint32_t)sceAtracGetNextDecodePosition(id, &w[14]);
+            w[15] = (uint32_t)sceAtracReleaseAtracID(id);
+        }
+    }
+    a3c_record(emulated, "at3-calls-setdata", ok, w, 16u);
+}
+
+enum { A3C_WHOLE, A3C_ALL, A3C_PART, A3C_DRY };
+typedef struct {
+    const char *name;
+    int feed;
+    uint32_t frames, samples, delay, loop_start, loop_end;
+    int loops;            /* SetLoopNum's argument; not called without a loop in the file */
+    uint32_t decodes;
+} A3cPlay;
+static const A3cPlay k_a3c_plays[] = {
+    {"whole", A3C_WHOLE, 6u, 4096u, 1024u, 0u, 0u, 0, 9u},
+    {"s-all", A3C_ALL, 24u, 22000u, 1024u, 0u, 0u, 0, 28u},
+    {"s-part", A3C_PART, 24u, 22000u, 1024u, 0u, 0u, 0, 28u},
+    {"s-dry", A3C_DRY, 24u, 22000u, 1024u, 0u, 0u, 0, 32u},
+    {"loop0", A3C_WHOLE, 10u, 8000u, 1024u, 3072u, 7167u, 0, 12u},
+    {"loop1", A3C_WHOLE, 10u, 8000u, 1024u, 3072u, 7167u, 1, 16u},
+    {"loop2", A3C_WHOLE, 10u, 8000u, 1024u, 3072u, 7167u, 2, 20u},
+    {"loopn", A3C_WHOLE, 10u, 8000u, 1024u, 3072u, 7167u, -1, 16u},
+    {"s-loop", A3C_ALL, 24u, 22000u, 1024u, 5120u, 20479u, 1, 42u},
+};
+#define A3C_PLAYS (sizeof(k_a3c_plays) / sizeof(k_a3c_plays[0]))
+
+static void a3c_play(int emulated, int ok, const A3cPlay *c) {
+    char case_id[40];
+    uint32_t w[16], header = 0u, bytes = 0u;
+    int id = -1, usable = 0, past = 0;
+    a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+    if (ok) {
+        bytes = a3c_build(c->frames, c->samples, c->delay, c->loop_start, c->loop_end, &header);
+        const uint32_t given = c->feed == A3C_WHOLE ? bytes : header + A3C_BUFFER_FRAMES * A3C_FRAME;
+        memset(s_a3c_buffer, 0, sizeof(s_a3c_buffer));
+        memcpy(s_a3c_buffer, s_a3c_track, given);
+        sceKernelDcacheWritebackInvalidateAll();
+        probe_step(emulated, "at3-calls", c->name);
+        id = sceAtracGetAtracID(0x1001u);
+        if (id >= 0) {
+            const uint32_t rc = (uint32_t)sceAtracSetData(id, s_a3c_buffer, given);
+            const uint32_t loop_rc = c->loop_end != 0u || c->feed == A3C_WHOLE
+                                         ? (uint32_t)sceAtracSetLoopNum(id, c->loops) : A3C_NOT_CALLED;
+            usable = (int)rc >= 0;
+            a3c_state(id, w);
+            (void)sceAtracGetRemainFrame(id, &w[3]);
+            w[1] = rc;
+            w[2] = loop_rc;
+        }
+        w[0] = (uint32_t)id;
+        w[15] = given;
+    }
+    (void)snprintf(case_id, sizeof(case_id), "at3-calls-%s-open", c->name);
+    a3c_record(emulated, case_id, ok, w, 16u);
+    for (uint32_t n = 0; n < c->decodes; n++) {
+        a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+        if (usable && past < 3) {
+            (void)snprintf(case_id, sizeof(case_id), "%s-d%02u", c->name, (unsigned int)n);
+            probe_step(emulated, "at3-calls", case_id);
+            a3c_decode(id, w);
+            const int dry = w[0] != 0u;
+            if (past != 0 || (w[0] == 0u && w[2] == 1u) || (dry && c->feed != A3C_DRY)) past++;
+            if (w[4] == 0u && w[6] != 0u && past == 0) {
+                if (c->feed == A3C_ALL || (c->feed == A3C_DRY && dry)) (void)a3c_add(id, w, w[6], bytes);
+                if (c->feed == A3C_PART && w[3] <= 1u) (void)a3c_add(id, w, w[6] < A3C_FRAME ? w[6] : A3C_FRAME, bytes);
+            }
+        }
+        (void)snprintf(case_id, sizeof(case_id), "at3-calls-%s-d%02u", c->name, (unsigned int)n);
+        a3c_record(emulated, case_id, ok, w, 16u);
+    }
+    if (id >= 0) (void)sceAtracReleaseAtracID(id);
+}
+
+/* A buffer of 8 frames with the whole buffer given; words: SetData, AddStreamData(0) and (304) while it is full,
+   three decodes, the writable bytes; AddStreamData of one byte more, the writable bytes; of 0; of 1 byte, the
+   writable bytes; of the rest, the writable bytes; the next decode, its remaining frames; the release. */
+static void a3c_over(int emulated, int ok) {
+    uint32_t w[16], d[16], header = 0u;
+    a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+    if (ok) {
+        const uint32_t bytes = a3c_build(24u, 22000u, 1024u, 0u, 0u, &header);
+        const uint32_t given = header + A3C_BUFFER_FRAMES * A3C_FRAME;
+        memset(s_a3c_buffer, 0, sizeof(s_a3c_buffer));
+        memcpy(s_a3c_buffer, s_a3c_track, given);
+        sceKernelDcacheWritebackInvalidateAll();
+        probe_step(emulated, "at3-calls", "over");
+        const int id = sceAtracGetAtracID(0x1001u);
+        if (id >= 0) {
+            w[0] = (uint32_t)sceAtracSetData(id, s_a3c_buffer, given);
+            if ((int)w[0] >= 0) {
+                w[1] = (uint32_t)sceAtracAddStreamData(id, 0u);
+                w[2] = (uint32_t)sceAtracAddStreamData(id, A3C_FRAME);
+                w[3] = 0u;
+                for (uint32_t i = 0; i < 3u; i++) {
+                    a3c_decode(id, d);
+                    if (d[0] != 0u && w[3] == 0u) w[3] = d[0];
+                }
+                w[4] = d[6];
+                w[5] = (uint32_t)sceAtracAddStreamData(id, d[6] + 1u);
+                a3c_state(id, d);
+                w[6] = d[6];
+                w[7] = (uint32_t)sceAtracAddStreamData(id, 0u);
+                w[8] = a3c_add(id, d, 1u, bytes);
+                a3c_state(id, d);
+                w[9] = d[6];
+                w[10] = a3c_add(id, d, d[6], bytes);
+                a3c_state(id, d);
+                w[11] = d[6];
+                a3c_decode(id, d);
+                w[12] = d[0];
+                w[13] = d[3];
+                w[14] = d[15];
+            }
+            w[15] = (uint32_t)sceAtracReleaseAtracID(id);
+        }
+    }
+    a3c_record(emulated, "at3-calls-over", ok, w, 16u);
+}
+
+static const int k_a3c_reinit[][2] = {{1, 1}, {6, 0}, {0, 3}, {4, 1}, {8, 0}, {0, 0}, {-1, 1}, {2, 2}};
+#define A3C_REINITS (sizeof(k_a3c_reinit) / sizeof(k_a3c_reinit[0]))
+
+/* The last pair is the library's default. */
+static void a3c_reinit(int emulated, int ok, uint32_t n) {
+    char case_id[32];
+    uint32_t w[16];
+    int ids[2 * A3C_IDS];
+    uint32_t held = 0u;
+    a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+    (void)snprintf(case_id, sizeof(case_id), "reinit%u", (unsigned int)n);
+    if (ok) {
+        probe_step(emulated, "at3-calls", case_id);
+        w[0] = (uint32_t)k_a3c_reinit[n][0];
+        w[1] = (uint32_t)k_a3c_reinit[n][1];
+        w[2] = (uint32_t)sceAtracReinit(k_a3c_reinit[n][0], k_a3c_reinit[n][1]);
+        for (uint32_t codec = 0; codec < 2u; codec++) {
+            w[3u + 2u * codec] = 0u;
+            for (uint32_t i = 0; i < (uint32_t)A3C_IDS; i++) {
+                const int id = sceAtracGetAtracID(0x1000u + codec);
+                if (id < 0) {
+                    w[4u + 2u * codec] = (uint32_t)id;
+                    break;
+                }
+                ids[held++] = id;
+                w[3u + 2u * codec]++;
+            }
+        }
+        if (held != 0u) w[7] = (uint32_t)sceAtracReinit(1, 1);
+        w[8] = 0u;
+        for (uint32_t i = 0; i < held; i++) {
+            const uint32_t rc = (uint32_t)sceAtracReleaseAtracID(ids[i]);
+            if (rc != 0u && w[8] == 0u) w[8] = rc;
+        }
+    }
+    (void)snprintf(case_id, sizeof(case_id), "at3-calls-reinit%u", (unsigned int)n);
+    a3c_record(emulated, case_id, ok, w, 16u);
+}
+
+static void run_at3_calls(int emulated) {
+    uint32_t load[2];
+    probe_step(emulated, "at3-calls", "load-avcodec");
+    load[0] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(emulated, "at3-calls", "load-atrac3plus");
+    load[1] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    const int ok = load[1] == 0u;
+    a3c_record(emulated, "at3-calls-load", 1, load, 2u);
+    a3c_ids(emulated, ok);
+    a3c_unset(emulated, ok);
+    a3c_badid(emulated, ok);
+    a3c_setdata(emulated, ok);
+    for (uint32_t i = 0; i < A3C_PLAYS; i++) a3c_play(emulated, ok, &k_a3c_plays[i]);
+    a3c_over(emulated, ok);
+    for (uint32_t i = 0; i < A3C_REINITS; i++) a3c_reinit(emulated, ok, i);
+    const uint32_t done[1] = {s_a3c_records};
+    /* PASS: the run completed. It is not a correctness verdict. */
+    a3c_record(emulated, "at3-calls-done", ok, done, 1u);
+    if (ok) {
+        probe_step(emulated, "at3-calls", "unload-atrac3plus");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    }
+    if (load[0] == 0u) {
+        probe_step(emulated, "at3-calls", "unload-avcodec");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    probe_step(emulated, "at3-calls", "park");
+    probe_teardown(emulated);
+}
+#endif
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
+/* #6094: sceAudioChangeChannelConfig, sceAudioChangeChannelVolume and sceAudioSetChannelDataLen on a regular
+   channel: their arguments at and past the limits, on a free channel, on an idle one and on one that plays, and
+   how long four blocks take after a change. Everything played is silence.
+
+   Records (test_id PSP-HLE-AUDIO-CHAN-001), the fixed sequence parse_golden registers for audio-chan, 16 words
+   each; a call that is not made reads 0xfffffffe:
+   - audio-chan-free: channel 5 while nothing is reserved: ChangeChannelConfig(0) and (1), ChangeChannelVolume
+     (0x8000, 0x8000) and (0x10000, 0), SetChannelDataLen(64) and (0), GetChannelRestLen; channel 8:
+     Config(0), Volume(0, 0) and (0x10000, 0), DataLen(64) and (0), RestLen; channel -1: Config(0),
+     Volume(0, 0), DataLen(64).
+   - audio-chan-config: the reservation (-1, 1024, stereo), then Config with 0x10, 0, 1, -1, 0x20, 0x11, 0x100, 0.
+   - audio-chan-volume: 14 pairs, see k_ach_volume. audio-chan-len: 15 lengths, see k_ach_len, then 4096.
+   - audio-chan-busy: see run_audio_chan.
+   - audio-chan-time: for (1024, stereo), (2048, stereo), (1024, mono) and (64, stereo) the answers of
+     SetChannelDataLen and ChangeChannelConfig, the last of six blocking outputs, and the microseconds of the
+     last four.
+   - audio-chan-end: the drain, its polls, the release, a second release.
+   - audio-chan-done (out0: the record count before it). */
+#define ACH_NOT_CALLED 0xfffffffeu
+#define ACH_DRAIN_POLLS 500u
+static short s_ach_silence[4096 * 2] __attribute__((aligned(64)));
+
+static uint32_t s_ach_records;
+/* One record: up to 16 words. */
+static void ach_record(int emulated, const char *case_id, int ok, const uint32_t *out, uint32_t count) {
+    char line[640];
+    int used = snprintf(line, sizeof(line),
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-HLE-AUDIO-CHAN-001 case_id=%s status=%s result=0x00000000",
+                        case_id, ok ? "PASS" : "SKIP");
+    for (uint32_t i = 0; i < count && used > 0 && used < (int)sizeof(line) - 24; i++) {
+        used += snprintf(line + used, sizeof(line) - (size_t)used, " out%u=0x%08x",
+                         (unsigned int)i, (unsigned int)out[i]);
+    }
+    if (used <= 0 || used >= (int)sizeof(line) - 2) return;
+    line[used++] = '\n';
+    line[used] = '\0';
+    s_ach_records++;
+    probe_emit_durable(emulated, line, (size_t)used);
+}
+
+static void ach_fill(uint32_t *w) {
+    for (uint32_t i = 0; i < 16u; i++) w[i] = ACH_NOT_CALLED;
+}
+
+/* Waits until nothing is left to play, for half a second at most. Returns the polls; the last rest goes to
+   *rest. */
+static uint32_t ach_drain(int channel, uint32_t *rest) {
+    uint32_t polls = 0u;
+    for (; polls < ACH_DRAIN_POLLS; polls++) {
+        *rest = (uint32_t)sceAudioGetChannelRestLen(channel);
+        if ((int)*rest <= 0) break;
+        sceKernelDelayThread(1000);
+    }
+    return polls;
+}
+
+static void run_audio_chan(int emulated) {
+    static const int k_config[8] = {0x10, 0, 1, -1, 0x20, 0x11, 0x100, 0};
+    static const int k_ach_volume[14][2] = {{0x8000, 0x8000}, {0, 0}, {0x8001, 0}, {0, 0x8001}, {0xffff, 0xffff},
+                                            {0x10000, 0}, {0, 0x10000}, {-1, 0}, {0, -1}, {-1, -1}, {-0x8000, 0},
+                                            {0x7fffffff, 0}, {1, 0xffff}, {0x8000, 0x8000}};
+    static const int k_ach_len[15] = {64, 0, 63, 65, 128, 16, 32, 0xffc0, 0xffc1, 0xffff, 0x10000, 0x10040, -1, -64,
+                                      0x8000};
+    uint32_t w[16], rest = 0u;
+    ach_fill(w);
+    probe_step(emulated, "audio-chan", "free");
+    w[0] = (uint32_t)sceAudioChangeChannelConfig(5, 0);
+    w[1] = (uint32_t)sceAudioChangeChannelConfig(5, 1);
+    w[2] = (uint32_t)sceAudioChangeChannelVolume(5, 0x8000, 0x8000);
+    w[3] = (uint32_t)sceAudioChangeChannelVolume(5, 0x10000, 0);
+    w[4] = (uint32_t)sceAudioSetChannelDataLen(5, 64);
+    w[5] = (uint32_t)sceAudioSetChannelDataLen(5, 0);
+    w[6] = (uint32_t)sceAudioGetChannelRestLen(5);
+    w[7] = (uint32_t)sceAudioChangeChannelConfig(8, 0);
+    w[8] = (uint32_t)sceAudioChangeChannelVolume(8, 0, 0);
+    w[9] = (uint32_t)sceAudioChangeChannelVolume(8, 0x10000, 0);
+    w[10] = (uint32_t)sceAudioSetChannelDataLen(8, 64);
+    w[11] = (uint32_t)sceAudioSetChannelDataLen(8, 0);
+    w[12] = (uint32_t)sceAudioGetChannelRestLen(8);
+    w[13] = (uint32_t)sceAudioChangeChannelConfig(-1, 0);
+    w[14] = (uint32_t)sceAudioChangeChannelVolume(-1, 0, 0);
+    w[15] = (uint32_t)sceAudioSetChannelDataLen(-1, 64);
+    ach_record(emulated, "audio-chan-free", 1, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, "audio-chan", "config");
+    const int channel = sceAudioChReserve(PSP_AUDIO_NEXT_CHANNEL, 1024, PSP_AUDIO_FORMAT_STEREO);
+    const int ok = channel >= 0;
+    w[0] = (uint32_t)channel;
+    for (uint32_t i = 0; ok && i < 8u; i++) w[1u + i] = (uint32_t)sceAudioChangeChannelConfig(channel, k_config[i]);
+    ach_record(emulated, "audio-chan-config", ok, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, "audio-chan", "volume");
+    for (uint32_t i = 0; ok && i < 14u; i++)
+        w[i] = (uint32_t)sceAudioChangeChannelVolume(channel, k_ach_volume[i][0], k_ach_volume[i][1]);
+    ach_record(emulated, "audio-chan-volume", ok, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, "audio-chan", "len");
+    for (uint32_t i = 0; ok && i < 15u; i++) w[i] = (uint32_t)sceAudioSetChannelDataLen(channel, k_ach_len[i]);
+    if (ok) w[15] = (uint32_t)sceAudioSetChannelDataLen(channel, 4096);
+    ach_record(emulated, "audio-chan-len", ok, w, 16u);
+
+    /* 4096 samples a block, 93 ms: an output, the rest, the three calls (mono, full volume, 1024 samples), the
+       rest; a second output, the rest, the three calls (stereo, full volume, 4096 samples); a third output, the
+       rest; the drain's polls, the rest after it. */
+    ach_fill(w);
+    if (ok) {
+        probe_step(emulated, "audio-chan", "busy");
+        w[0] = (uint32_t)sceAudioOutput(channel, 0x8000, s_ach_silence);
+        w[1] = (uint32_t)sceAudioGetChannelRestLen(channel);
+        w[2] = (uint32_t)sceAudioChangeChannelConfig(channel, PSP_AUDIO_FORMAT_MONO);
+        w[3] = (uint32_t)sceAudioChangeChannelVolume(channel, 0x8000, 0x8000);
+        w[4] = (uint32_t)sceAudioSetChannelDataLen(channel, 1024);
+        w[5] = (uint32_t)sceAudioGetChannelRestLen(channel);
+        w[6] = (uint32_t)sceAudioOutput(channel, 0x8000, s_ach_silence);
+        w[7] = (uint32_t)sceAudioGetChannelRestLen(channel);
+        w[8] = (uint32_t)sceAudioChangeChannelConfig(channel, PSP_AUDIO_FORMAT_STEREO);
+        w[9] = (uint32_t)sceAudioChangeChannelVolume(channel, 0x8000, 0x8000);
+        w[10] = (uint32_t)sceAudioSetChannelDataLen(channel, 4096);
+        w[11] = (uint32_t)sceAudioOutput(channel, 0x8000, s_ach_silence);
+        w[12] = (uint32_t)sceAudioGetChannelRestLen(channel);
+        w[13] = ach_drain(channel, &rest);
+        w[14] = rest;
+    }
+    ach_record(emulated, "audio-chan-busy", ok, w, 16u);
+
+    static const int k_time[4][2] = {{1024, PSP_AUDIO_FORMAT_STEREO}, {2048, PSP_AUDIO_FORMAT_STEREO},
+                                     {1024, PSP_AUDIO_FORMAT_MONO}, {64, PSP_AUDIO_FORMAT_STEREO}};
+    ach_fill(w);
+    for (uint32_t i = 0; ok && i < 4u; i++) {
+        char step[16];
+        (void)snprintf(step, sizeof(step), "time%u", (unsigned int)i);
+        probe_step(emulated, "audio-chan", step);
+        w[4u * i] = (uint32_t)sceAudioSetChannelDataLen(channel, k_time[i][0]);
+        w[4u * i + 1u] = (uint32_t)sceAudioChangeChannelConfig(channel, k_time[i][1]);
+        uint32_t start = 0u;
+        for (uint32_t n = 0; n < 6u; n++) {
+            w[4u * i + 2u] = (uint32_t)sceAudioOutputBlocking(channel, 0x8000, s_ach_silence);
+            if (n == 1u) start = sceKernelGetSystemTimeLow();
+        }
+        w[4u * i + 3u] = sceKernelGetSystemTimeLow() - start;
+        (void)ach_drain(channel, &rest);
+    }
+    ach_record(emulated, "audio-chan-time", ok, w, 16u);
+
+    ach_fill(w);
+    if (ok) {
+        probe_step(emulated, "audio-chan", "end");
+        w[1] = ach_drain(channel, &w[0]);
+        w[2] = (uint32_t)sceAudioChRelease(channel);
+        w[3] = (uint32_t)sceAudioChRelease(channel);
+    }
+    ach_record(emulated, "audio-chan-end", ok, w, 16u);
+    const uint32_t done[1] = {s_ach_records};
+    /* PASS: the run completed. It is not a correctness verdict. */
+    ach_record(emulated, "audio-chan-done", ok, done, 1u);
+    probe_step(emulated, "audio-chan", "park");
+    probe_teardown(emulated);
+}
+#endif
+
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #include <psputility_avmodules.h>
 /* #286 (W-LLE-1): the words the firmware's own Media Engine boundary writes, so hle_videocodec.c can
@@ -16623,6 +17308,10 @@ int main(int argc, char *argv[]) {
     run_sas_off(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REST
     run_sas_rest(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS
+    run_at3_calls(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
+    run_audio_chan(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
     run_vcodec_words(emulated); /* ends in probe_teardown, which parks until modstop */
 #else

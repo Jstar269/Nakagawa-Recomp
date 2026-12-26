@@ -8717,6 +8717,38 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-AT3-004",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 222: the sceAtrac calls a game streams and loops with, on tracks built in RAM. No hardware run is cited.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": ["sceAtracGetAtracID", "sceAtracSetData", "sceAtracDecodeData", "sceAtracAddStreamData", "sceAtracGetStreamDataInfo", "sceAtracGetRemainFrame", "sceAtracGetNextSample", "sceAtracGetNextDecodePosition", "sceAtracSetLoopNum", "sceAtracGetLoopStatus", "sceAtracReinit", "sceAtracReleaseAtracID"],
+      "diagnostic_case_ids": ["at3-calls"],
+      "case_ids": ["at3-calls-*"],
+      "invariant": "Synthetic ATRAC3 tracks; answers, output words and sample hashes are recorded in a fixed shape and none is asserted as a PSP result.",
+      "issues": [6094],
+      "risk": "low; synthetic tracks and probe-owned buffers only; sceAtracReinit comes last",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
+      "id": "PSP-HLE-AUDIO-CHAN-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 223: format, volume and length changes of a regular audio channel. No hardware run is cited.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": ["sceAudioChReserve", "sceAudioChangeChannelConfig", "sceAudioChangeChannelVolume", "sceAudioSetChannelDataLen", "sceAudioGetChannelRestLen", "sceAudioOutput", "sceAudioOutputBlocking", "sceAudioChRelease"],
+      "diagnostic_case_ids": ["audio-chan"],
+      "case_ids": ["audio-chan-*"],
+      "invariant": "Silence; answers, rests and times are recorded in a fixed shape and none is asserted as a PSP result.",
+      "issues": [6094],
+      "risk": "low; silence on one channel; every drain is bounded",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-VCODEC-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",

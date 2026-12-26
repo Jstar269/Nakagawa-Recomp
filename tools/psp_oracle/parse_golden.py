@@ -3792,6 +3792,25 @@ _register_campaign_probe(
     "sas-rest", "PSP-SAS-008", {case: (4 if case == "sas-rest-load" else 16) for case in SAS_REST_CASES},
 )
 
+# at3-calls (222, probe.c): #6094, in run_at3_calls' order; the plays are k_a3c_plays' names and decode counts.
+AT3_CALLS_PLAYS = (("whole", 9), ("s-all", 28), ("s-part", 28), ("s-dry", 32), ("loop0", 12), ("loop1", 16),
+                   ("loop2", 20), ("loopn", 16), ("s-loop", 42))
+AT3_CALLS_CASES = (
+    "at3-calls-load",
+    *(f"at3-calls-{cell}" for cell in ("ids", "unset", "badid", "setdata")),
+    *(f"at3-calls-{play}-{part}" for play, decodes in AT3_CALLS_PLAYS
+      for part in ("open", *(f"d{n:02d}" for n in range(decodes)))),
+    "at3-calls-over",
+    *(f"at3-calls-reinit{n}" for n in range(8)),
+)
+_register_campaign_probe(
+    "at3-calls", "PSP-AT3-004", {case: (2 if case == "at3-calls-load" else 16) for case in AT3_CALLS_CASES},
+)
+
+# audio-chan (223, probe.c): #6094, in run_audio_chan's order.
+AUDIO_CHAN_CASES = tuple(f"audio-chan-{cell}" for cell in ("free", "config", "volume", "len", "busy", "time", "end"))
+_register_campaign_probe("audio-chan", "PSP-HLE-AUDIO-CHAN-001", dict.fromkeys(AUDIO_CHAN_CASES, 16))
+
 # sas-adsr (152, probe.c): the #1296 envelope heights. probe.c's k_sas_adsr_pairs (9 SimpleADSR
 # pairs, 1024 grains each), k_sas_adsr_mode_rows (32 SetADSRmode rows, 16 grains each) and
 # k_sas_adsr_runs (name and on + off grains), in order; heights are 16 per record.
