@@ -423,6 +423,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
                FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
+               FLOW_SETTINGS_UPDATE_INSTALL_FAILED,
                FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_OFF,
                FLOW_SETTINGS_ACE_TITLE,
                FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON, FLOW_SETTINGS_REFRESH,
@@ -673,6 +674,8 @@ static const DistrustedUpdate k_distrusted[] = {
      "The release's checksum file and GitHub's own checksum for the download don't match, so Nakagawa "
      "didn't download it. Try again later."}};
 static const DistrustedUpdate *g_update_distrusted;
+/* FLOW_SETTINGS_UPDATE_INSTALL_FAILED with a download that changed or is gone. */
+static bool g_update_download_gone = false;
 static const char k_no_fonts_summary[] =
     "None of the 18 PSP fonts is your PSP's original yet, so games show a stand-in that looks different.";
 
@@ -723,7 +726,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             ? PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT
         : which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_FAILED ||
           which == FLOW_SETTINGS_UPDATE_NO_KEY || which == FLOW_SETTINGS_UPDATE_REFUSED ||
-          which == FLOW_SETTINGS_UPDATE_DISTRUSTED || which == FLOW_SETTINGS_UPDATE_AGAIN
+          which == FLOW_SETTINGS_UPDATE_DISTRUSTED || which == FLOW_SETTINGS_UPDATE_AGAIN ||
+          which == FLOW_SETTINGS_UPDATE_INSTALL_FAILED
             ? PLAYER_UI_SETTINGS_PAGE_UPDATES
         : PLAYER_UI_SETTINGS_PAGE_MAIN;
     settings.resolution = "2x (960x544)";
@@ -755,6 +759,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.enhanced_tab = g_enhanced_tab;
         settings.enhanced_tab_chosen = &g_enhanced_tab_chosen;
         settings.texpack_row = title;
+        settings.render_scale_value = title ? "Library (2x)" : NULL;
         settings.texpack_chosen = false;
         settings.texpack_value =
             g_enhanced_texpack_value != NULL ? g_enhanced_texpack_value : "None";
@@ -951,7 +956,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.current_version = NK_PLAYER_VERSION;
     if (which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_NO_KEY ||
         which == FLOW_SETTINGS_UPDATE_REFUSED || which == FLOW_SETTINGS_UPDATE_DISTRUSTED ||
-        which == FLOW_SETTINGS_UPDATE_AGAIN) {
+        which == FLOW_SETTINGS_UPDATE_AGAIN || which == FLOW_SETTINGS_UPDATE_INSTALL_FAILED) {
         /* A newer pre-release with its Windows ZIP, as the check found it. */
         settings.update_step = PLAYER_UI_UPDATE_AVAILABLE;
         settings.update_version = "0.1.1";
@@ -998,6 +1003,15 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.update_error_title = state->title;
         settings.update_error_message = state->message;
         settings.update_distrusted = true;
+    }
+    if (which == FLOW_SETTINGS_UPDATE_INSTALL_FAILED) {
+        settings.update_step = PLAYER_UI_UPDATE_FAILED;
+        settings.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
+        settings.update_folder = g_update_download_gone ? "" : "C:/synthetic/data/downloads";
+        settings.update_error_title = NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED);
+        settings.update_error_message =
+            "C:/synthetic/new-version.partial is in the way and Nakagawa did not make it. "
+            "Delete it, then try again.";
     }
     if (which == FLOW_SETTINGS_UPDATE_FAILED) {
         settings.update_step = PLAYER_UI_UPDATE_FAILED;
@@ -5218,6 +5232,8 @@ static void test_settings_pages(void) {
          "with the library Authentic the graphics preset row still steps the preset"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_ACE_MODE,
          PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE, "a game's Enhanced page steps its play mode"},
+        {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE,
+         PLAYER_UI_SETTINGS_STEP_RENDER_SCALE, "a game's Render scale row steps its own scale"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE,
          PLAYER_UI_SETTINGS_CHOOSE_TEXPACK, "Texture pack folder opens its picker"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
@@ -5251,6 +5267,8 @@ static void test_settings_pages(void) {
          "an update that may not be the project's offers Check again"},
         {FLOW_SETTINGS_UPDATE_AGAIN, PLAYER_UI_ID_UPDATE_DOWNLOAD, PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE,
          "a refused release found again still offers Download"},
+        {FLOW_SETTINGS_UPDATE_INSTALL_FAILED, PLAYER_UI_ID_UPDATE_INSTALL,
+         PLAYER_UI_SETTINGS_INSTALL_UPDATE, "a failed install can be started again"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT,
          PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT, "Problem report opens its page"},
         {FLOW_SETTINGS_REPORT, PLAYER_UI_ID_REPORT_CREATE, PLAYER_UI_SETTINGS_CREATE_REPORT,
@@ -5347,6 +5365,7 @@ static void test_settings_pages(void) {
                                      FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                                      FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
                                      FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
+                                     FLOW_SETTINGS_UPDATE_INSTALL_FAILED,
                                      FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE,
                                      FLOW_SETTINGS_ACE_OFF, FLOW_SETTINGS_ACE_TITLE,
                                      FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON};
@@ -5751,6 +5770,20 @@ static void test_settings_pages(void) {
                              NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
         CHECK(settings_op_is(step, PLAYER_UI_SETTINGS_SET_PLAY_MODE) && step.choice_index == 1,
               "Right on a game's Play mode (Library) sets Authentic, the mode after");
+        /* A game's own render scale (#3391), after the Picture tab's parts: either way steps it. */
+        step = enhanced_send(FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE,
+                             NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
+        CHECK(settings_op_is(step, PLAYER_UI_SETTINGS_STEP_RENDER_SCALE) && step.choice_index == 1,
+              "Right on a game's Render scale steps it on");
+        step = enhanced_send(FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE,
+                             NK_UI_EV_NAV, NK_UI_DIR_LEFT);
+        CHECK(settings_op_is(step, PLAYER_UI_SETTINGS_STEP_RENDER_SCALE) && step.choice_index == -1,
+              "Left on a game's Render scale steps it back");
+        g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE;
+        CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE_TITLE, 1280, 720, "Render scale", "Library (2x)",
+                                   NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_EXPLANATION), NULL, true),
+              "focusing a game's Render scale shows its value and what it changes");
+        g_enhanced_focus_id = 0u;
         g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_MOTION;
         CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_PACING,
                                                   FLOW_SETTINGS_ACE),
@@ -7094,6 +7127,18 @@ static void test_settings_pages(void) {
               strstr(dump, "\"OPEN RELEASE PAGE\"") != NULL &&
               strstr(dump, "\"CHECK AGAIN\"") != NULL && strstr(dump, "\"INSTALL\"") == NULL,
           "a download refused for its checksum file offers the release page and Check again");
+    /* #5567: a failed install whose download is still good offers Install again; one whose
+       download is gone does not. */
+    CHECK(flow_case_fits(FLOW_SETTINGS_UPDATE_INSTALL_FAILED, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\"INSTALL\"") != NULL && strstr(dump, "\"CHECK AGAIN\"") != NULL &&
+              strstr(dump, "\"OPEN FOLDER\"") != NULL && strstr(dump, "\"BACK\"") != NULL,
+          "a failed install offers Install, Check again and Open folder");
+    g_update_download_gone = true;
+    CHECK(flow_case_fits(FLOW_SETTINGS_UPDATE_INSTALL_FAILED, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\"INSTALL\"") == NULL && strstr(dump, "\"OPEN FOLDER\"") == NULL &&
+              strstr(dump, "\"CHECK AGAIN\"") != NULL,
+          "a failed install without its download offers only Check again");
+    g_update_download_gone = false;
     for (size_t i = 0u; i < sizeof(k_distrusted) / sizeof(k_distrusted[0]); ++i) {
         static const int sizes[][2] = {{960, 540}, {1280, 720}};
         g_update_distrusted = &k_distrusted[i];
@@ -7295,6 +7340,72 @@ static void test_controller_back_prompt(void) {
                                  strstr(dump, "\"MOVE\"") == NULL),
                   "nothing goes back or moves while a control waits");
         }
+    }
+}
+
+/* A Page key or a pad's trigger pressed before a page is first laid out does nothing there
+   (#6001): the press can come between the frame that opens the page and the page's own first
+   one. A licence document opens at its first line and the developer log at its newest, each
+   for both keys. The next press scrolls as ever.
+
+   Failing before: Page Down opened the document 442 px down, a whole page, and Page Up opened
+   the log a page above its newest line, where it stopped following new ones. */
+static const NkUiDrawList *early_page_frame(NkUi *ui, bool log, const PlayerUiSettingsModel *doc) {
+    nk_ui_begin(ui, 0.0);
+    if (log) (void)draw_flow_case(ui, FLOW_DEVLOG);
+    else (void)player_ui_screen_settings(ui, doc);
+    return end_frame(ui);
+}
+
+static void test_page_key_before_a_document_or_the_log_shows(void) {
+    static char text[400][48];
+    static const char *lines[400];
+    PlayerUiSettingsModel doc;
+    for (size_t i = 0u; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        (void)snprintf(text[i], sizeof(text[i]), "Synthetic document line %zu.", i);
+        lines[i] = text[i];
+    }
+    memset(&doc, 0, sizeof(doc));
+    doc.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+    doc.license_doc_kind = PLAYER_UI_LICENSE_DOC_LICENSE;
+    doc.license_doc_lines = lines;
+    doc.license_doc_line_count = sizeof(lines) / sizeof(lines[0]);
+    doc.logical_width = 1280.0f;
+    doc.logical_height = 800.0f;
+    for (int c = 0; c < 4; ++c) {
+        const bool log = (c & 1) != 0;
+        const bool down = (c & 2) != 0;
+        const NkUiId box = log ? NK_UI_ID(NK_UI_ID_SCREEN_DEVELOPER_LOG, 0x000022u)
+                               : NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x002001u);
+        NkUi *ui = NULL;
+        NkUiScrollState state;
+        NkUiEvent page;
+        float opened;
+        memset(&state, 0, sizeof(state));
+        memset(&page, 0, sizeof(page));
+        page.type = NK_UI_EV_PAGE;
+        page.down = true;
+        page.dir = down ? NK_UI_DIR_RIGHT : NK_UI_DIR_LEFT;
+        (void)flow_case_layout(FLOW_SETTINGS_ONLINE_PLAY, 1280, 800, &ui);
+        CHECK(ui != NULL && !nk_ui_scroll_state(ui, box, &state), "the page is not laid out yet");
+        if (ui == NULL) continue;
+        nk_ui_push_event(ui, &page);
+        for (int frame = 0; frame < 3; ++frame) (void)early_page_frame(ui, log, &doc);
+        CHECK(nk_ui_scroll_state(ui, box, &state) && state.max_offset > 1000.0f,
+              "the page scrolls");
+        opened = log ? state.max_offset : 0.0f;
+        if (fabsf(state.offset - opened) >= 0.5f) {
+            fprintf(stderr, "  %s, Page %s: offset %.1f of %.1f\n", log ? "log" : "document",
+                    down ? "Down" : "Up", (double)state.offset, (double)state.max_offset);
+        }
+        CHECK(fabsf(state.offset - opened) < 0.5f,
+              "a Page key pressed before a page shows leaves it where it opens");
+        page.dir = log ? NK_UI_DIR_LEFT : NK_UI_DIR_RIGHT;
+        nk_ui_push_event(ui, &page);
+        for (int frame = 0; frame < 2; ++frame) (void)early_page_frame(ui, log, &doc);
+        CHECK(nk_ui_scroll_state(ui, box, &state) && fabsf(state.offset - opened) > 300.0f,
+              "the next Page key scrolls it a page");
+        nk_ui_destroy(ui);
     }
 }
 
@@ -9522,6 +9633,8 @@ static void test_enhanced_walk_at_every_text_size(void) {
                 }
                 if (tab == PLAYER_UI_ENHANCED_GROUP_PICTURE &&
                     pages[g] == FLOW_SETTINGS_ACE_TITLE) {
+                    stops[count] = PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE;
+                    names[count++] = "Render scale";
                     stops[count] = PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE;
                     names[count++] = "Texture pack folder (Experimental)";
                 }
@@ -13327,6 +13440,71 @@ static void test_error_card_hint_shows_whole(void) {
     g_flow_text_size_pct = 100;
 }
 
+/* A Page key (or a pad's trigger) pressed before a card's first layout does not scroll it: the
+   card opens at its first line. The press can reach a card's first frame, as the press that
+   opened it and this one can come between the same two frames. Failing before: the press was
+   kept as the place the box opens at, one line down: the error card's Details, the consent
+   cards' text and the Settings > Enhanced panel, with the option it showed last or another. */
+static void test_page_key_before_the_first_layout(void) {
+    static const struct {
+        FlowCase which;
+        NkUiId scroller;
+        NkUiId last;  /* focused on the visit before; 0 for the card's own */
+        NkUiId focus; /* focused as the card opens again; 0 for the card's own */
+        const char *name;
+    } cards[] = {
+        {FLOW_ERROR_REASON_2047, FLOW_ID_DETAILS + 4u, 0u, 0u, "the error card's Details"},
+        {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, 0u, 0u,
+         "the Online play card's text"},
+        {FLOW_SETTINGS_ACE, PLAYER_UI_ID_ENHANCED_DETAIL_BODY,
+         PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING),
+         PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING),
+         "the Settings > Enhanced panel, on the same option"},
+        {FLOW_SETTINGS_ACE, PLAYER_UI_ID_ENHANCED_DETAIL_BODY,
+         PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_TEXSCALE),
+         PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING),
+         "the Settings > Enhanced panel, on another option"}
+    };
+    const int saved_tab = g_enhanced_tab;
+    const NkUiId saved_focus = g_enhanced_focus_id;
+    const int saved_text = g_flow_text_size_pct;
+    g_flow_text_size_pct = 150;
+    enhanced_panel_case_set(3); /* a description taller than the panel in every window */
+    for (size_t c = 0u; c < sizeof(cards) / sizeof(cards[0]); ++c) {
+        NkUi *ui = NULL;
+        NkUiScrollState state;
+        char what[200];
+        memset(&state, 0, sizeof(state));
+        /* The card once, then another screen, so that its box is laid out afresh. */
+        (void)flow_case_layout(cards[c].which, 960, 540, &ui);
+        if (ui != NULL) {
+            if (cards[c].last != 0u) nk_ui_focus(ui, cards[c].last);
+            (void)flow_case_redraw(ui, cards[c].which, 960, 540);
+            (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY, 960, 540);
+            if (cards[c].focus != 0u) nk_ui_focus(ui, cards[c].focus);
+            (void)snprintf(what, sizeof(what), "%s: not laid out before the press", cards[c].name);
+            CHECK(!nk_ui_scroll_state(ui, cards[c].scroller, &state), what);
+            enhanced_push(ui, NK_UI_EV_PAGE, NK_UI_DIR_RIGHT, 0.0f, 0.0f);
+            (void)flow_case_redraw(ui, cards[c].which, 960, 540);
+        }
+        (void)snprintf(what, sizeof(what),
+                       "%s opens at its first line after a Page key pressed before its first "
+                       "layout", cards[c].name);
+        CHECK(ui != NULL && nk_ui_scroll_state(ui, cards[c].scroller, &state) &&
+                  state.max_offset > 0.5f && state.offset < 0.5f,
+              what);
+        if (!(state.max_offset > 0.5f && state.offset < 0.5f)) {
+            fprintf(stderr, "  %s: offset %.1f of %.1f\n", cards[c].name, (double)state.offset,
+                    (double)state.max_offset);
+        }
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    enhanced_panel_case_set(-1);
+    g_enhanced_tab = saved_tab;
+    g_enhanced_focus_id = saved_focus;
+    g_flow_text_size_pct = saved_text;
+}
+
 static void test_screen_actions(void) {
     PlayerUiLibraryModel library;
     PlayerUiTitleModel detail;
@@ -16317,6 +16495,8 @@ static int capture_screens(const char *directory) {
             {FLOW_SETTINGS_UPDATE_NO_KEY, "settings-update-no-key", PLAYER_UI_ID_UPDATE_PAGE},
             {FLOW_SETTINGS_UPDATE_REFUSED, "settings-update-refused", PLAYER_UI_ID_UPDATE_CHECK},
             {FLOW_SETTINGS_UPDATE_DISTRUSTED, "settings-update-distrusted", PLAYER_UI_ID_UPDATE_CHECK},
+            {FLOW_SETTINGS_UPDATE_INSTALL_FAILED, "settings-update-install-failed",
+             PLAYER_UI_ID_UPDATE_INSTALL},
             {FLOW_SETTINGS_ACCESSIBILITY, "settings-accessibility",
              PLAYER_UI_ID_SETTINGS_INTERFACE_SIZE},
             {FLOW_CONTROLLER, "controller", PLAYER_UI_ID_CONTROLLER_BUTTON(0u)},
@@ -22786,6 +22966,7 @@ int main(int argc, char **argv) {
     test_error_card_details_take_the_room();
     test_error_card_focus_ring_settles();
     test_error_card_hint_shows_whole();
+    test_page_key_before_the_first_layout();
     test_every_screen_fits_the_window();
     test_tall_title_page_scrolls();
     test_page_scroll_bar();
@@ -22835,6 +23016,7 @@ int main(int argc, char **argv) {
     test_accessibility_settings_reach_the_design_system();
     test_controller_back_prompt();
     test_controller_and_developer_log_pages();
+    test_page_key_before_a_document_or_the_log_shows();
     test_controller_keyboard_page();
     test_controller_mouse_aim();
     test_build_cache_up_down_reach_every_control();

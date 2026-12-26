@@ -886,11 +886,21 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                     break;
                 case PLAYER_UI_UPDATE_IDLE:
                 case PLAYER_UI_UPDATE_CURRENT:
-                case PLAYER_UI_UPDATE_FAILED:
+                case PLAYER_UI_UPDATE_FAILED: {
+                    /* A failed install leaves the checked ZIP, to install again or to
+                       unpack by hand. */
+                    const bool still_downloaded = step == PLAYER_UI_UPDATE_FAILED &&
+                        model->update_failed_step == PLAYER_UI_UPDATE_INSTALLING &&
+                        model->update_folder && model->update_folder[0];
+                    if (still_downloaded &&
+                        nk_ui_button(ui, PLAYER_UI_ID_UPDATE_INSTALL, NK_UI_STR(SETTINGS_INSTALL),
+                                     NK_UI_BUTTON_PRIMARY)) {
+                        *result = settings_op(PLAYER_UI_SETTINGS_INSTALL_UPDATE);
+                    }
                     if (nk_ui_button(ui, PLAYER_UI_ID_UPDATE_CHECK,
                                      step == PLAYER_UI_UPDATE_IDLE ? NK_UI_STR(SETTINGS_CHECK_FOR_UPDATES)
                                                                    : NK_UI_STR(SETTINGS_CHECK_AGAIN),
-                                     NK_UI_BUTTON_PRIMARY)) {
+                                     still_downloaded ? 0u : NK_UI_BUTTON_PRIMARY)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_CHECK_UPDATES);
                     }
                     /* A refused download still has its release page, where the
@@ -901,14 +911,12 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_PAGE, NK_UI_STR(SETTINGS_OPEN_RELEASE_PAGE), 0u)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_RELEASE_PAGE);
                     }
-                    /* A failed install leaves the checked ZIP to unpack by hand. */
-                    if (step == PLAYER_UI_UPDATE_FAILED &&
-                        model->update_failed_step == PLAYER_UI_UPDATE_INSTALLING &&
-                        model->update_folder && model->update_folder[0] &&
+                    if (still_downloaded &&
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER), 0u)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_OPEN_UPDATE_FOLDER);
                     }
                     break;
+                }
                 default:
                     break;
             }
@@ -1837,8 +1845,9 @@ static bool settings_enhanced_detail_changed(NkUi *ui, const SettingsEnhancedDet
 
 /* Where the panel's column is scrolled this frame. A new option shows from the top. Page Up
    and Page Down (the pad's triggers) move it a column less one line, as on the developer log,
-   so a line carries over; the wheel and a drag scroll it as any scroll container. Focus stays
-   on the row: the panel is read, never focused. */
+   so a line carries over; the wheel and a drag scroll it as any scroll container. A press
+   before the column is first laid out is dropped. Focus stays on the row: the panel is read,
+   never focused. */
 static void settings_enhanced_detail_scroll(NkUi *ui, const SettingsEnhancedDetail *detail,
                                             float line) {
     const bool fresh = settings_enhanced_detail_changed(ui, detail);
@@ -1855,7 +1864,7 @@ static void settings_enhanced_detail_scroll(NkUi *ui, const SettingsEnhancedDeta
         offset += page == NK_UI_DIR_RIGHT ? step : -step;
     }
     if (known && offset > state.max_offset) offset = state.max_offset;
-    if (offset < 0.0f) offset = 0.0f;
+    if (!known || offset < 0.0f) offset = 0.0f;
     if (fresh || fabsf(offset - start) >= 0.5f) {
         nk_ui_scroll_to(ui, SET_ID_ENHANCED_DETAIL_BODY, offset);
     }
@@ -2189,6 +2198,7 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
         first_row = PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE;
     }
     ++tab_rows[PLAYER_UI_ENHANCED_GROUP_MOTION];
+    if (model->render_scale_value != NULL) ++tab_rows[PLAYER_UI_ENHANCED_GROUP_PICTURE];
     if (model->texpack_row) {
         tab_rows[PLAYER_UI_ENHANCED_GROUP_PICTURE] += model->texpack_chosen ? 2 : 1;
     }
@@ -2384,6 +2394,31 @@ static void settings_ace(NkUi *ui, const PlayerUiSettingsModel *model, float inn
                             }
                             if (step != 0 || activated) {
                                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_PACING);
+                            }
+                            settings_enhanced_list_added(&placed, id, focused);
+                        }
+                        if (active_group == PLAYER_UI_ENHANCED_GROUP_PICTURE &&
+                            model->render_scale_value != NULL) {
+                            const NkUiId id = PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE;
+                            int step = 0;
+                            bool activated = false;
+                            bool focused;
+                            settings_enhanced_list_divider(ui, &placed);
+                            focused = settings_enhanced_step_row(
+                                ui, id, NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE), model->render_scale_value,
+                                row_width, box_width, placed.listed == 0 ? active_tab_id : 0u, 0u,
+                                settings_enhanced_row_blank(ui, &window, placed.listed, id),
+                                row_height, &step, &activated);
+                            if (focused) {
+                                settings_enhanced_control_detail(
+                                    &detail, NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE), model->render_scale_value,
+                                    NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_EXPLANATION), NULL,
+                                    NK_UI_STR(SETTINGS_THIS_GAME));
+                                have_detail = true;
+                            }
+                            if (step != 0 || activated) {
+                                *result = settings_op(PLAYER_UI_SETTINGS_STEP_RENDER_SCALE);
+                                result->choice_index = step < 0 ? -1 : 1;
                             }
                             settings_enhanced_list_added(&placed, id, focused);
                         }
@@ -2889,6 +2924,7 @@ static void settings_online_play_keep_focus_in_view(NkUi *ui, const char *const 
    buttons hold the focus, and focus on a control outside the box never moves it (#4756). Page Up
    and Page Down (the pad's triggers) scroll it a view less one line, so all of it can be read by
    keyboard or controller before choosing; the wheel, a drag and touch scroll it as any card does.
+   A press before the box is first laid out is dropped: the card opens at its first line.
    Returns whether it scrolls, so the card can say how. */
 static bool settings_card_scroll(NkUi *ui, NkUiId scroller) {
     NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY_S, 0u);
@@ -2904,7 +2940,7 @@ static bool settings_card_scroll(NkUi *ui, NkUiId scroller) {
     }
     if (known && offset > state.max_offset) offset = state.max_offset;
     if (offset < 0.0f) offset = 0.0f;
-    if (fabsf(offset - start) >= 0.5f) nk_ui_scroll_to(ui, scroller, offset);
+    if (known && fabsf(offset - start) >= 0.5f) nk_ui_scroll_to(ui, scroller, offset);
     return known && state.max_offset > 0.5f;
 }
 
@@ -4229,8 +4265,10 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
         if (cache == NULL) break;
         total_rows = cache->row_count;
         end = cache->total_height > box_h ? cache->total_height - box_h : 0.0f;
-        if (nk_ui_scroll_state(ui, doc_box_id, &scroll)) offset = scroll.offset;
+        const bool known = nk_ui_scroll_state(ui, doc_box_id, &scroll);
+        if (known) offset = scroll.offset;
         while (nk_ui_take_event(ui, NK_UI_EV_PAGE, &page_dir)) {
+            if (!known) continue; /* pressed before the document showed: it opens at its start */
             offset += page_dir == NK_UI_DIR_RIGHT ? box_h - line_h : line_h - box_h;
             if (offset > end) offset = end;
             if (offset < 0.0f) offset = 0.0f;

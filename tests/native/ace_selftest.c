@@ -1147,10 +1147,16 @@ static void cell_switch(void) {
           strstr(json, "\"ssaa_requested\": 4") != NULL, "a lowered factor reports 2 of 4:\n%s", json);
     CHECK(ace_feature_words(json, sizeof(json)) > 0 && strstr(json, "2x supersampling") != NULL,
           "the badge words follow the lowered factor: '%s'", json);
+    ace_set_ssaa_effective(4, "");   /* a lower render scale has room again (#3391) */
+    CHECK(ace_effective()->ssaa == 4 && ace_report_json(json, sizeof(json)) > 0 &&
+          strstr(json, "\"ssaa\": 4") != NULL && strstr(json, "ssaa_requested") == NULL &&
+          strstr(json, "too big: test") == NULL, "the full factor given again reports 4 as asked:\n%s", json);
     ace_set_ssaa_effective(1, "nothing fits: test");
     CHECK(ace_effective()->ssaa == 0 && ace_report_json(json, sizeof(json)) > 0 &&
           strstr(json, "\"ssaa\": 1") != NULL && strstr(json, "nothing fits: test") != NULL,
           "an unavailable ssaa reports 1 and why:\n%s", json);
+    ace_set_ssaa_effective(4, "");
+    CHECK(ace_effective()->ssaa == 0, "an unavailable ssaa stays off for the run");
     CHECK(ace_init_spec(k_good, NULL) == 1, "back to the plain line");
     ace_set_ssaa_effective(1, "not asked: test");
     CHECK(ace_effective()->ssaa == 0 && ace_report_json(json, sizeof(json)) > 0 &&
