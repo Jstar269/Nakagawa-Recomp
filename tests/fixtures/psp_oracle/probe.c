@@ -182,6 +182,8 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_SAS_REV_SET 225
 /* #1296, #5653: one SAS voice, sample by sample, for the mixer; see run_sas_rev. */
 #define PSP_ORACLE_CASE_SAS_VOICE 226
+/* #6094: when the SAS end flags change; see run_sas_end. */
+#define PSP_ORACLE_CASE_SAS_END 235
 /* #286: the Media Engine boundary words (sceVideocodec, sceMpegbase, sceAudiocodec); see run_vcodec_words. */
 #define PSP_ORACLE_CASE_VCODEC_WORDS 160
 
@@ -453,6 +455,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/sas_rev_set_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
 #define PROBE_HOST0_LOG "host0:/sas_voice_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_END
+#define PROBE_HOST0_LOG "host0:/sas_end_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #define PROBE_HOST0_LOG "host0:/vcodec_words_log.txt"
 #endif
@@ -13965,6 +13969,351 @@ static void run_sas_next(int emulated) {
 }
 #endif
 
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_END
+#include <pspsascore.h>
+#include <psputility_avmodules.h>
+/* #6094: when __sceSasGetEndFlag changes. Every record so far reads it after a grain or after an init, never
+   between a key-on and the next grain, where a game that polls it right after starting a sound reads it. The
+   runtime keeps the flags of the last grain there, as pspsascore.h words it; no PSP has been asked. A sound
+   also starts 33 samples late on a PSP (PSP-SAS-003) and not in the runtime, so the grain that reports a
+   short sound's end can differ; the two length cells ask on which side of a grain each length falls.
+   One core, grain 256, initialised fresh for each cell; the envelope is held at the top as in sas-key.
+   Nothing is compared on the console: status PASS means the calls ran and were recorded, SKIP the same
+   shape when SASCORE does not load.
+
+   Records (test_id PSP-SAS-011), the fixed sequence parse_golden registers for sas-end. "flag" is the whole
+   __sceSasGetEndFlag word; a grain is one __sceSasCore call whose answer is dropped unless named.
+   - sas-end-load (4 words: AVCODEC load, SASCORE load, init, grain).
+   - Then 16 words each, unused ones 0:
+     key     init, flag, SetVoice (a looping VAG), flag, KeyOn, flag, KeyOn, grain's answer, flag, KeyOff, flag,
+             KeyOn, flag, height, grain's answer, flag.
+     again   a VAG of 10 blocks: SetVoice, KeyOn, flag after four grains, KeyOn, flag, one grain, flag, three
+             grains, flag, KeyOn, KeyOff, flag, one grain, flag, height, KeyOn, flag.
+     quick   the looping VAG, no grain between: KeyOn, KeyOff, KeyOff, KeyOn, KeyOff, flag, one grain, flag,
+             height, KeyOff, KeyOn, one grain, flag, the first sample that is not 0 of that grain.
+     vag     lengths of 1, 7, 8, 9, 10, 17, 18 and 19 blocks (28 samples each): for each, the grain, counted from 1,
+             after which the flag is set, and the last left sample that is not 0. 0xffffffff: none in four grains.
+     pcm     the same for PCM sounds of 128, 222, 223, 224, 255, 256, 479 and 480 samples.
+     pause   the looping VAG: SetVoice, KeyOn, SetPause, flag, one grain, flag, resume, flag, one grain, flag,
+             SetPause, flag, KeyOff, resume, one grain, flag, height.
+     set     the looping VAG plays two grains, then a PCM sound is set: flag before, SetVoicePCM, flag, one
+             grain, flag, one grain, flag, KeyOn, flag, one grain, flag.
+     mix     __sceSasCoreWithMix: KeyOn, a call with volume 0x1001, its flag, a call with 0x1000, its flag.
+     voices  a core of 16 voices: init, flag, one grain, flag, SetVoice 15, KeyOn 15, flag, one grain, flag,
+             KeyOn 16, KeyOff 16; a core of 1 voice: init, flag, one grain, flag.
+     bare    a voice without a sound: KeyOn, flag, KeyOff with no grain between, KeyOff, KeyOn, one grain, flag,
+             KeyOff, KeyOn, KeyOn. The cell without a sound comes last.
+   - sas-end-done (out0: the record count before it).
+   Synthetic data only. */
+#define SAS_END_GRAIN 256
+#define SAS_END_BLOCKS 64u
+#define SAS_END_WORDS 16u
+#define SAS_END_NONE 0xffffffffu
+#define SAS_END_TEST_ID "PSP-SAS-011"
+#define SAS_END_LINE_MAX 640
+_Static_assert(sizeof("NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_END_TEST_ID " case_id= status=SKIP "
+                      "result=0x00000000") + 40u + SAS_END_WORDS * sizeof(" out15=0x00000000") + 2u
+                   <= SAS_END_LINE_MAX, "a sas-end record fits its line buffer");
+
+static SceSasCore s_sas_end_core __attribute__((aligned(64)));
+static unsigned char s_sas_end_loop[SAS_END_BLOCKS * 16u] __attribute__((aligned(64)));
+static unsigned char s_sas_end_short[SAS_END_BLOCKS * 16u] __attribute__((aligned(64)));
+static short s_sas_end_pcm[1024] __attribute__((aligned(64)));
+static short s_sas_end_out[SAS_END_GRAIN * 2] __attribute__((aligned(64)));
+static uint32_t s_sas_end_records;
+static const uint32_t k_sas_end_blocks[8] = {1u, 7u, 8u, 9u, 10u, 17u, 18u, 19u};
+static const uint32_t k_sas_end_samples[8] = {128u, 222u, 223u, 224u, 255u, 256u, 479u, 480u};
+
+static void sas_end_record(int emulated, const char *cell, int ok, const uint32_t *out, uint32_t count) {
+    char line[SAS_END_LINE_MAX];
+    int used = snprintf(line, sizeof(line),
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_END_TEST_ID " case_id=sas-end-%s "
+                        "status=%s result=0x00000000",
+                        cell, ok ? "PASS" : "SKIP");
+    for (uint32_t i = 0; i < count && used > 0 && used < (int)sizeof(line) - 24; i++) {
+        used += snprintf(line + used, sizeof(line) - (size_t)used, " out%u=0x%08x",
+                         (unsigned int)i, (unsigned int)out[i]);
+    }
+    if (used <= 0 || used >= (int)sizeof(line) - 2) return;
+    line[used++] = '\n';
+    line[used] = '\0';
+    s_sas_end_records++;
+    probe_emit_durable(emulated, line, (size_t)used);
+}
+
+/* A fresh core with one voice at full volume and its envelope held at the top; the init's answer. */
+static uint32_t sas_end_init(int voices, int voice) {
+    const uint32_t rc = (uint32_t)__sceSasInit(&s_sas_end_core, SAS_END_GRAIN, voices, PSP_SAS_OUTPUTMODE_STEREO,
+                                               PSP_SAS_SAMPLE_RATE);
+    (void)__sceSasSetVolume(&s_sas_end_core, voice, 0x1000, 0x1000, 0, 0);
+    (void)__sceSasSetADSRmode(&s_sas_end_core, voice, PSP_SAS_ADSR_EVERYTHING,
+                              PSP_SAS_ADSR_CURVE_MODE_LINEAR_INCREASE, PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
+                              PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE, PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE);
+    (void)__sceSasSetADSR(&s_sas_end_core, voice, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0x00100000, 0, 0x00040000);
+    (void)__sceSasSetSL(&s_sas_end_core, voice, 0x40000000);
+    return rc;
+}
+
+static uint32_t sas_end_vag(int voice, unsigned char *vag, uint32_t blocks, int loop) {
+    return (uint32_t)__sceSasSetVoice(&s_sas_end_core, voice, vag, (int)(blocks * 16u), loop);
+}
+static uint32_t sas_end_on(int voice) { return (uint32_t)__sceSasSetKeyOn(&s_sas_end_core, voice); }
+static uint32_t sas_end_off(int voice) { return (uint32_t)__sceSasSetKeyOff(&s_sas_end_core, voice); }
+static uint32_t sas_end_flag(void) { return (uint32_t)__sceSasGetEndFlag(&s_sas_end_core); }
+static uint32_t sas_end_height(void) { return (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_end_core, 0); }
+static uint32_t sas_end_pause(int on) { return (uint32_t)__sceSasSetPause(&s_sas_end_core, 1, on); }
+
+/* Runs the grains; the last one's answer. */
+static uint32_t sas_end_run(uint32_t grains) {
+    uint32_t rc = 0u;
+    for (uint32_t g = 0; g < grains; g++) rc = (uint32_t)__sceSasCore(&s_sas_end_core, s_sas_end_out);
+    return rc;
+}
+
+/* The keyed voice for four grains: the first grain after which its flag is set, and its last sample. */
+static void sas_end_length(uint32_t *w) {
+    w[0] = w[1] = SAS_END_NONE;
+    for (uint32_t g = 0; g < 4u; g++) {
+        (void)sas_end_run(1u);
+        if (w[0] == SAS_END_NONE && (sas_end_flag() & 1u) != 0u) w[0] = g + 1u;
+        for (uint32_t f = 0; f < (uint32_t)SAS_END_GRAIN; f++)
+            if (s_sas_end_out[2u * f] != 0) w[1] = g * (uint32_t)SAS_END_GRAIN + f;
+    }
+}
+
+static void sas_end_key(uint32_t *w) {
+    w[0] = sas_end_init(32, 0);
+    w[1] = sas_end_flag();
+    w[2] = sas_end_vag(0, s_sas_end_loop, SAS_END_BLOCKS, 1);
+    w[3] = sas_end_flag();
+    w[4] = sas_end_on(0);
+    w[5] = sas_end_flag();
+    w[6] = sas_end_on(0);
+    w[7] = sas_end_run(1u);
+    w[8] = sas_end_flag();
+    w[9] = sas_end_off(0);
+    w[10] = sas_end_flag();
+    w[11] = sas_end_on(0);
+    w[12] = sas_end_flag();
+    w[13] = sas_end_height();
+    w[14] = sas_end_run(1u);
+    w[15] = sas_end_flag();
+}
+
+/* The first `blocks` blocks of the short sound, the last one marked as its end. */
+static uint32_t sas_end_short(uint32_t blocks) {
+    for (uint32_t b = 0; b < SAS_END_BLOCKS; b++) s_sas_end_short[b * 16u + 1u] = b + 1u == blocks ? 0x01 : 0x00;
+    sceKernelDcacheWritebackAll();
+    return sas_end_vag(0, s_sas_end_short, blocks, 0);
+}
+
+static void sas_end_again(uint32_t *w) {
+    (void)sas_end_init(32, 0);
+    w[0] = sas_end_short(10u);
+    w[1] = sas_end_on(0);
+    (void)sas_end_run(4u);
+    w[2] = sas_end_flag();
+    w[3] = sas_end_on(0);
+    w[4] = sas_end_flag();
+    (void)sas_end_run(1u);
+    w[5] = sas_end_flag();
+    (void)sas_end_run(3u);
+    w[6] = sas_end_flag();
+    w[7] = sas_end_on(0);
+    w[8] = sas_end_off(0);
+    w[9] = sas_end_flag();
+    (void)sas_end_run(1u);
+    w[10] = sas_end_flag();
+    w[11] = sas_end_height();
+    w[12] = sas_end_on(0);
+    w[13] = sas_end_flag();
+}
+
+static void sas_end_quick(uint32_t *w) {
+    (void)sas_end_init(32, 0);
+    (void)sas_end_vag(0, s_sas_end_loop, SAS_END_BLOCKS, 1);
+    w[0] = sas_end_on(0);
+    w[1] = sas_end_off(0);
+    w[2] = sas_end_off(0);
+    w[3] = sas_end_on(0);
+    w[4] = sas_end_off(0);
+    w[5] = sas_end_flag();
+    (void)sas_end_run(1u);
+    w[6] = sas_end_flag();
+    w[7] = sas_end_height();
+    w[8] = sas_end_off(0);
+    w[9] = sas_end_on(0);
+    (void)sas_end_run(1u);
+    w[10] = sas_end_flag();
+    w[11] = SAS_END_NONE;
+    for (uint32_t f = 0; f < (uint32_t)SAS_END_GRAIN; f++)
+        if (w[11] == SAS_END_NONE && s_sas_end_out[2u * f] != 0) w[11] = f;
+}
+
+static void sas_end_vag_lengths(uint32_t *w) {
+    for (uint32_t i = 0; i < 8u; i++) {
+        (void)sas_end_init(32, 0);
+        (void)sas_end_short(k_sas_end_blocks[i]);
+        (void)sas_end_on(0);
+        sas_end_length(&w[2u * i]);
+    }
+}
+
+static void sas_end_pcm_lengths(uint32_t *w) {
+    for (uint32_t i = 0; i < 8u; i++) {
+        (void)sas_end_init(32, 0);
+        (void)__sceSasSetVoicePCM(&s_sas_end_core, 0, s_sas_end_pcm, (int)k_sas_end_samples[i], -1);
+        (void)sas_end_on(0);
+        sas_end_length(&w[2u * i]);
+    }
+}
+
+static void sas_end_paused(uint32_t *w) {
+    (void)sas_end_init(32, 0);
+    w[0] = sas_end_vag(0, s_sas_end_loop, SAS_END_BLOCKS, 1);
+    w[1] = sas_end_on(0);
+    w[2] = sas_end_pause(1);
+    w[3] = sas_end_flag();
+    (void)sas_end_run(1u);
+    w[4] = sas_end_flag();
+    w[5] = sas_end_pause(0);
+    w[6] = sas_end_flag();
+    (void)sas_end_run(1u);
+    w[7] = sas_end_flag();
+    w[8] = sas_end_pause(1);
+    w[9] = sas_end_flag();
+    w[10] = sas_end_off(0);
+    w[11] = sas_end_pause(0);
+    (void)sas_end_run(1u);
+    w[12] = sas_end_flag();
+    w[13] = sas_end_height();
+}
+
+static void sas_end_set(uint32_t *w) {
+    (void)sas_end_init(32, 0);
+    (void)sas_end_vag(0, s_sas_end_loop, SAS_END_BLOCKS, 1);
+    (void)sas_end_on(0);
+    (void)sas_end_run(2u);
+    w[0] = sas_end_flag();
+    w[1] = (uint32_t)__sceSasSetVoicePCM(&s_sas_end_core, 0, s_sas_end_pcm, 1024, -1);
+    w[2] = sas_end_flag();
+    (void)sas_end_run(1u);
+    w[3] = sas_end_flag();
+    (void)sas_end_run(1u);
+    w[4] = sas_end_flag();
+    w[5] = sas_end_on(0);
+    w[6] = sas_end_flag();
+    (void)sas_end_run(1u);
+    w[7] = sas_end_flag();
+}
+
+static void sas_end_mix(uint32_t *w) {
+    (void)sas_end_init(32, 0);
+    (void)sas_end_vag(0, s_sas_end_loop, SAS_END_BLOCKS, 1);
+    w[0] = sas_end_on(0);
+    memset(s_sas_end_out, 0, sizeof(s_sas_end_out));
+    w[1] = (uint32_t)__sceSasCoreWithMix(&s_sas_end_core, s_sas_end_out, 0x1001, 0x1000);
+    w[2] = sas_end_flag();
+    w[3] = (uint32_t)__sceSasCoreWithMix(&s_sas_end_core, s_sas_end_out, 0x1000, 0x1000);
+    w[4] = sas_end_flag();
+}
+
+static void sas_end_voices(uint32_t *w) {
+    w[0] = sas_end_init(16, 15);
+    w[1] = sas_end_flag();
+    (void)sas_end_run(1u);
+    w[2] = sas_end_flag();
+    w[3] = sas_end_vag(15, s_sas_end_loop, SAS_END_BLOCKS, 1);
+    w[4] = sas_end_on(15);
+    w[5] = sas_end_flag();
+    (void)sas_end_run(1u);
+    w[6] = sas_end_flag();
+    w[7] = sas_end_on(16);
+    w[8] = sas_end_off(16);
+    w[9] = sas_end_init(1, 0);
+    w[10] = sas_end_flag();
+    (void)sas_end_run(1u);
+    w[11] = sas_end_flag();
+}
+
+static void sas_end_bare(uint32_t *w) {
+    (void)sas_end_init(32, 0);
+    w[0] = sas_end_on(0);
+    w[1] = sas_end_flag();
+    w[2] = sas_end_off(0);
+    w[3] = sas_end_off(0);
+    w[4] = sas_end_on(0);
+    (void)sas_end_run(1u);
+    w[5] = sas_end_flag();
+    w[6] = sas_end_off(0);
+    w[7] = sas_end_on(0);
+    w[8] = sas_end_on(0);
+}
+
+typedef struct {
+    const char *name;
+    void (*run)(uint32_t *w);
+} SasEndCell;
+static const SasEndCell k_sas_end_cells[] = {
+    {"key", sas_end_key},
+    {"again", sas_end_again},
+    {"quick", sas_end_quick},
+    {"vag", sas_end_vag_lengths},
+    {"pcm", sas_end_pcm_lengths},
+    {"pause", sas_end_paused},
+    {"set", sas_end_set},
+    {"mix", sas_end_mix},
+    {"voices", sas_end_voices},
+    {"bare", sas_end_bare},
+};
+
+static void run_sas_end(int emulated) {
+    /* Filter 0, shift 4: every nibble 7 gives 0x0700. One sound loops whole, the other ends where a cell says. */
+    for (uint32_t b = 0; b < SAS_END_BLOCKS; b++) {
+        s_sas_end_loop[b * 16u] = s_sas_end_short[b * 16u] = 0x04;
+        s_sas_end_loop[b * 16u + 1u] = b == 0u ? 0x06 : (b + 1u == SAS_END_BLOCKS ? 0x03 : 0x00);
+        for (uint32_t i = 2; i < 16u; i++) s_sas_end_loop[b * 16u + i] = s_sas_end_short[b * 16u + i] = 0x77;
+    }
+    for (uint32_t i = 0; i < 1024u; i++) s_sas_end_pcm[i] = 0x0700;
+    sceKernelDcacheWritebackAll();
+    uint32_t load[4] = {0u, 0u, 0u, 0u};
+    probe_step(emulated, "sas-end", "load-avcodec");
+    load[0] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(emulated, "sas-end", "load-sascore");
+    load[1] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_SASCORE);
+    const int ok = load[1] == 0u;
+    if (ok) {
+        probe_step(emulated, "sas-end", "init");
+        load[2] = sas_end_init(32, 0);
+        load[3] = (uint32_t)__sceSasGetGrain(&s_sas_end_core);
+    }
+    sas_end_record(emulated, "load", 1, load, 4u);
+    for (uint32_t i = 0; i < sizeof(k_sas_end_cells) / sizeof(k_sas_end_cells[0]); i++) {
+        uint32_t w[SAS_END_WORDS];
+        memset(w, 0, sizeof(w));
+        if (ok) {
+            probe_step(emulated, "sas-end", k_sas_end_cells[i].name);
+            k_sas_end_cells[i].run(w);
+        }
+        sas_end_record(emulated, k_sas_end_cells[i].name, ok, w, SAS_END_WORDS);
+    }
+    const uint32_t done[1] = {s_sas_end_records};
+    /* PASS: the run completed. It is not a correctness verdict. */
+    sas_end_record(emulated, "done", ok, done, 1u);
+    /* Unload what this case loaded, newest first, as sas-key does. No SAS call follows. */
+    if (ok) {
+        probe_step(emulated, "sas-end", "unload-sascore");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_SASCORE);
+    }
+    if (load[0] == 0u) {
+        probe_step(emulated, "sas-end", "unload-avcodec");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    probe_step(emulated, "sas-end", "park");
+    probe_teardown(emulated);
+}
+#endif
+
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_OFF
 #include <pspsascore.h>
 #include <psputility_avmodules.h>
@@ -17937,6 +18286,8 @@ int main(int argc, char *argv[]) {
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV_SET || \
     PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
     run_sas_rev(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_END
+    run_sas_end(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
     run_vcodec_words(emulated); /* ends in probe_teardown, which parks until modstop */
 #else

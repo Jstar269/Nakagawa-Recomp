@@ -4069,7 +4069,8 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {230, 231, 232, 233, 234, 236}
                          | {275, 276, 277, 278, 279, 1275}
                          | {281}
-                         | {218, 219, 220, 221, 222, 223, 224, 225, 226},
+                         | {218, 219, 220, 221, 222, 223, 224, 225, 226}
+                         | {235},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -4391,6 +4392,37 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "sas-off").name, "sas_off_log.txt")
         self.assertEqual(len(spec.semantic_cases), 7)
         self.assertEqual((counts["sas-off-load"], counts["sas-off-never"], counts["sas-off-wait-core"]), (4, 16, 16))
+
+    def test_sas_end_case_reads_the_flags_before_the_next_grain(self) -> None:
+        # #6094: the case links the SAS and utility stubs, and its registered stream is the cell table's.
+        block = re.search(r"(?ms)^ifeq \(\$\(CASE\),sas-end\)\n(.*?)^endif$", self.makefile)
+        if block is None:
+            self.fail("tests/fixtures/psp_oracle/Makefile has no sas-end LIBS block")
+        self.assertIn("-lpspsascore", block.group(1))
+        self.assertIn("-lpsputility", block.group(1))
+        self.assertIn("ifeq ($(CASE),sas-end)\nCASE_ID = 235\n", self.makefile)
+        probe = (self.root / "tests" / "fixtures" / "psp_oracle" / "probe.c").read_text(encoding="utf-8")
+        self.assertIn("#define PSP_ORACLE_CASE_SAS_END 235", probe)
+        self.assertIn('#define PROBE_HOST0_LOG "host0:/sas_end_log.txt"', probe)
+        start = probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_END\n#include <pspsascore.h>")
+        section = probe[start:probe.index("#endif\n", probe.index("static void run_sas_end", start))]
+        cells = re.findall(r'\{"([a-z]+)", (sas_end_[a-z_]+)\}', section)
+        self.assertEqual(tuple(name for name, _run in cells), parse_golden.SAS_END_CELLS)
+        # The question of the case: a flag read straight after the key-on, with no grain between.
+        self.assertIn("    w[4] = sas_end_on(0);\n    w[5] = sas_end_flag();\n", section)
+        for _name, run in cells:   # no cell writes past its record
+            body = section[section.index(f"static void {run}(uint32_t *w) {{"):]
+            words = [int(word) for word in re.findall(r"\bw\[(\d+)\]", body[:body.index("\n}\n")])]
+            self.assertLess(max(words, default=0), 16)
+        for banned in ("while (", "for (;;)", "goto ", "sceKernelDelayThread", "sceIoWrite", "NULL"):
+            self.assertNotIn(banned, section)
+        self._assert_sas_case_unloads_its_av_modules(section, "done")
+        spec, counts = CAMPAIGN_PROBE_CASES["sas-end"]
+        self.assertEqual((spec.test_id, spec.terminal_case), ("PSP-SAS-011", "sas-end-done"))
+        self.assertEqual(_campaign_completeness_contract("sas-end"), "strict-golden-sequence")
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "sas-end").name, "sas_end_log.txt")
+        self.assertEqual(len(spec.semantic_cases), 11)
+        self.assertEqual((counts["sas-end-load"], counts["sas-end-key"], counts["sas-end-bare"]), (4, 16, 16))
 
     def test_vcodec_words_case_imports_exactly_its_calls_and_records_a_fixed_stream(self) -> None:
         # #286 (W-LLE-1): the Media Engine boundary probe carries its own three import blocks in
@@ -24382,6 +24414,7 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-rev", "PSP-SAS-009", "NOT_RUN"),
             ("sas-rev-set", "PSP-SAS-010", "NOT_RUN"),
             ("sas-voice", "PSP-SAS-012", "NOT_RUN"),
+            ("sas-end", "PSP-SAS-011", "NOT_RUN"),
             ("vcodec-words", "PSP-VCODEC-001", "NOT_RUN"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),
