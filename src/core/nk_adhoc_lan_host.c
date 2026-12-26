@@ -1575,6 +1575,7 @@ void nk_lan_host_work_for_test(const NkLanHost *h, NkLanHostWorkForTest *out) {
     out->frames_last_pump = h->frames_last_pump;
     for (unsigned i = 0u; i < NK_LAN_HOST_MAX_DATA; i++)
         if (data_bound(&h->data[i]) && !h->data[i].link.closing) out->data_open++;
+    out->clock_ms = h->clock_ms;
     out->limits = h->lim;
 }
 

@@ -171,6 +171,7 @@ typedef struct NkLanHostWorkForTest {
     uint32_t frames_last_pump;
     unsigned data_open;        /* data connections at work for a player: their opening packet is
                                 * read, so a PDP socket receives and a listener takes connects */
+    uint64_t clock_ms;         /* the host's own clock, which its time limits run on */
     NkLanHostLimits limits;    /* as the host applies them, defaults filled in */
 } NkLanHostWorkForTest;
 void nk_lan_host_work_for_test(const NkLanHost *host, NkLanHostWorkForTest *out);
