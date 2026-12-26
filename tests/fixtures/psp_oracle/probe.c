@@ -164,6 +164,24 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_AT3_SYNTH_SWEEP 177
 /* #2135, #2054: SAS voice and WithMix volumes, pitch over VAG block ends and in PCM; see run_sas_mix. */
 #define PSP_ORACLE_CASE_SAS_MIX 155
+/* #5651: a SAS voice whose sound is set while its key is down; see run_sas_key. */
+#define PSP_ORACLE_CASE_SAS_KEY 218
+/* #5651: what comes after a VAG set over a playing VAG; see run_sas_next. */
+#define PSP_ORACLE_CASE_SAS_NEXT 219
+/* #5651: a key-off on a SAS voice that is off, released, paused or without a sound; see run_sas_off. */
+#define PSP_ORACLE_CASE_SAS_OFF 220
+/* #6094, #5864: SAS noise, pitch limits, pause, effects and argument limits; see run_sas_rest. */
+#define PSP_ORACLE_CASE_SAS_REST 221
+/* #6094: the sceAtrac calls a game streams and loops with; see run_at3_calls. */
+#define PSP_ORACLE_CASE_AT3_CALLS 222
+/* #6094: format, volume and length changes of a regular audio channel; see run_audio_chan. */
+#define PSP_ORACLE_CASE_AUDIO_CHAN 223
+/* #3413, #5864: the samples of the SAS effects, whole; see run_sas_rev. */
+#define PSP_ORACLE_CASE_SAS_REV 224
+/* The same for the effects' settings, and the noise clock; see run_sas_rev. */
+#define PSP_ORACLE_CASE_SAS_REV_SET 225
+/* #1296, #5653: one SAS voice, sample by sample, for the mixer; see run_sas_rev. */
+#define PSP_ORACLE_CASE_SAS_VOICE 226
 /* #286: the Media Engine boundary words (sceVideocodec, sceMpegbase, sceAudiocodec); see run_vcodec_words. */
 #define PSP_ORACLE_CASE_VCODEC_WORDS 160
 
@@ -417,6 +435,24 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/sas_adsr_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_MIX
 #define PROBE_HOST0_LOG "host0:/sas_mix_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_KEY
+#define PROBE_HOST0_LOG "host0:/sas_key_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_NEXT
+#define PROBE_HOST0_LOG "host0:/sas_next_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_OFF
+#define PROBE_HOST0_LOG "host0:/sas_off_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REST
+#define PROBE_HOST0_LOG "host0:/sas_rest_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS
+#define PROBE_HOST0_LOG "host0:/at3_calls_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
+#define PROBE_HOST0_LOG "host0:/audio_chan_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV
+#define PROBE_HOST0_LOG "host0:/sas_rev_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV_SET
+#define PROBE_HOST0_LOG "host0:/sas_rev_set_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
+#define PROBE_HOST0_LOG "host0:/sas_voice_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #define PROBE_HOST0_LOG "host0:/vcodec_words_log.txt"
 #endif
@@ -13521,6 +13557,2294 @@ static void run_sas_mix(int emulated) {
 }
 #endif
 
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_KEY
+#include <pspsascore.h>
+#include <psputility_avmodules.h>
+/* #5651: what a SAS voice does when its sound is set while its key is down. PSPAutotests
+   tests/audio/sascore/keyon.expected records that __sceSasSetKeyOn returns 0 on a voice with no
+   sound and 0x80420016 while the key is down; what is heard after a setter follows is recorded
+   nowhere. One core (grain 256, 32 voices, interleaved stereo) initialised fresh for each cell, voice 0
+   at full volume and pitch 0x1000, its envelope held at the top as in sas-mix. A cell keys the voice on,
+   with a sound or without one, sets another sound with no key-off, runs two grains, keys it on
+   again and runs two more. The samples name their sound and the place in it:
+   - the first sound is a looping VAG whose every sample is 0x0700;
+   - the VAG that is set later loops too; block b holds the one value ((b % 15) - 7) << 8 in all
+     28 samples, so it begins with -0x0700;
+   - the PCM that is set later is a ramp, sample i = 0x1000 + 8 i.
+   Nothing is compared on the console: status PASS means the calls ran and were recorded, SKIP
+   the same shape when SASCORE does not load.
+
+   Records (test_id PSP-SAS-005), the fixed sequence parse_golden registers for sas-key:
+   - sas-key-load (4 words: AVCODEC load, SASCORE load, init, grain).
+   - sas-key-<cell>-calls (16 words): init, the first SetVoice (0x7fffffff: not called),
+     SetVolume, the envelope setters, the first KeyOn, the height before the setter, the setter, the
+     height right after it, the height and the end flag after two grains, the second KeyOn, the height
+     and the end flag after two more grains, the first __sceSasCore answer that is not 0 (0: none),
+     and the first sample that is not 0 in each of the two windows (0xffffffff: none).
+   - sas-key-<cell>-set and -key (16 words each): every 16th left sample of the two grains
+     after the setter and of the two after the second KeyOn, two per word, the earlier one low.
+   - sas-key-done (out0: the record count before it).
+   The cell that runs grains with the key down and no sound (wait-core-vag) comes last: no record
+   says that a PSP takes that, and the other cells are written before it. Synthetic data only. */
+#define SAS_KEY_GRAIN 256
+#define SAS_KEY_VAG_BLOCKS 64u
+#define SAS_KEY_PCM_SAMPLES 2048u
+#define SAS_KEY_GRAINS 2u
+#define SAS_KEY_STRIDE 16u
+#define SAS_KEY_WORDS 16u
+#define SAS_KEY_NOT_CALLED 0x7fffffffu
+#define SAS_KEY_TEST_ID "PSP-SAS-005"
+#define SAS_KEY_LINE_MAX 640
+_Static_assert(sizeof("NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_KEY_TEST_ID " case_id= status=SKIP "
+                      "result=0x00000000") + 40u + SAS_KEY_WORDS * sizeof(" out15=0x00000000") + 2u
+                   <= SAS_KEY_LINE_MAX, "a sas-key record fits its line buffer");
+_Static_assert(SAS_KEY_GRAINS * SAS_KEY_GRAIN == 2u * SAS_KEY_WORDS * SAS_KEY_STRIDE,
+               "one record holds a window's every 16th sample");
+
+static SceSasCore s_sas_key_core __attribute__((aligned(64)));
+static unsigned char s_sas_key_first[SAS_KEY_VAG_BLOCKS * 16u] __attribute__((aligned(64)));
+static unsigned char s_sas_key_steps[SAS_KEY_VAG_BLOCKS * 16u] __attribute__((aligned(64)));
+static short s_sas_key_pcm[SAS_KEY_PCM_SAMPLES] __attribute__((aligned(64)));
+static short s_sas_key_out[SAS_KEY_GRAIN * 2] __attribute__((aligned(64)));
+static uint32_t s_sas_key_records;
+
+/* sound: the voice has the first sound when it is keyed on. before: grains between the key-on and
+   the setter. pcm: the setter is __sceSasSetVoicePCM, else __sceSasSetVoice. */
+typedef struct {
+    const char *name;
+    uint32_t sound, before, pcm;
+} SasKeyCell;
+static const SasKeyCell k_sas_key_cells[] = {
+    {"play-vag", 1u, 2u, 0u},
+    {"play-pcm", 1u, 2u, 1u},
+    {"wait-vag", 0u, 0u, 0u},
+    {"wait-core-vag", 0u, 2u, 0u},
+};
+#define SAS_KEY_CELLS (sizeof(k_sas_key_cells) / sizeof(k_sas_key_cells[0]))
+
+static void sas_key_record(int emulated, const char *case_id, const char *status, const uint32_t *out,
+                           uint32_t count) {
+    char line[SAS_KEY_LINE_MAX];
+    int used = snprintf(line, sizeof(line),
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_KEY_TEST_ID " case_id=%s "
+                        "status=%s result=0x00000000",
+                        case_id, status);
+    for (uint32_t i = 0; i < count && used > 0 && used < (int)sizeof(line) - 24; i++) {
+        used += snprintf(line + used, sizeof(line) - (size_t)used, " out%u=0x%08x",
+                         (unsigned int)i, (unsigned int)out[i]);
+    }
+    if (used <= 0 || used >= (int)sizeof(line) - 2) return;
+    line[used++] = '\n';
+    line[used] = '\0';
+    s_sas_key_records++;
+    probe_emit_durable(emulated, line, (size_t)used);
+}
+
+/* The envelope held at its top, as sas_mix_envelope does. The first failing answer, or 0. */
+static int sas_key_envelope(void) {
+    int rc = __sceSasSetADSRmode(&s_sas_key_core, 0, PSP_SAS_ADSR_EVERYTHING,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_INCREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE);
+    if (rc == 0) {
+        rc = __sceSasSetADSR(&s_sas_key_core, 0, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0x00100000, 0,
+                             0x00040000);
+    }
+    if (rc == 0) rc = __sceSasSetSL(&s_sas_key_core, 0, 0x40000000);
+    return rc;
+}
+
+/* Runs `grains` grains. With a window, keeps every 16th left sample there and returns the index of
+   the first sample that is not 0. *failed keeps the first __sceSasCore answer that is not 0. */
+static uint32_t sas_key_run(uint32_t grains, uint32_t *window, uint32_t *failed) {
+    uint32_t first = 0xffffffffu;
+    for (uint32_t g = 0; g < grains; g++) {
+        const uint32_t rc = (uint32_t)__sceSasCore(&s_sas_key_core, s_sas_key_out);
+        if (rc != 0u && *failed == 0u) *failed = rc;
+        for (uint32_t f = 0; window != NULL && f < (uint32_t)SAS_KEY_GRAIN; f++) {
+            const uint32_t at = g * (uint32_t)SAS_KEY_GRAIN + f;
+            const uint32_t left = (uint32_t)(uint16_t)s_sas_key_out[2u * f];
+            if (left != 0u && first == 0xffffffffu) first = at;
+            if (at % SAS_KEY_STRIDE == 0u) {
+                const uint32_t slot = at / SAS_KEY_STRIDE;
+                window[slot / 2u] |= left << ((slot & 1u) * 16u);
+            }
+        }
+    }
+    return first;
+}
+
+static void sas_key_cell(int emulated, uint32_t idx, int sascore_ok) {
+    const SasKeyCell *c = &k_sas_key_cells[idx];
+    const char *status = sascore_ok ? "PASS" : "SKIP";
+    char case_id[48];
+    uint32_t calls[SAS_KEY_WORDS], set[SAS_KEY_WORDS], key[SAS_KEY_WORDS];
+    for (uint32_t i = 0; i < SAS_KEY_WORDS; i++) calls[i] = set[i] = key[i] = 0u;
+    if (sascore_ok) {
+        probe_step(emulated, "sas-key", c->name);
+        calls[0] = (uint32_t)__sceSasInit(&s_sas_key_core, SAS_KEY_GRAIN, 32, PSP_SAS_OUTPUTMODE_STEREO,
+                                          PSP_SAS_SAMPLE_RATE);
+        calls[1] = c->sound ? (uint32_t)__sceSasSetVoice(&s_sas_key_core, 0, s_sas_key_first,
+                                                         (int)sizeof(s_sas_key_first), 1)
+                            : SAS_KEY_NOT_CALLED;
+        calls[2] = (uint32_t)__sceSasSetVolume(&s_sas_key_core, 0, 0x1000, 0x1000, 0, 0);
+        calls[3] = (uint32_t)sas_key_envelope();
+        calls[4] = (uint32_t)__sceSasSetKeyOn(&s_sas_key_core, 0);
+        (void)sas_key_run(c->before, NULL, &calls[13]);
+        calls[5] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_key_core, 0);
+        calls[6] = c->pcm ? (uint32_t)__sceSasSetVoicePCM(&s_sas_key_core, 0, s_sas_key_pcm,
+                                                          (int)SAS_KEY_PCM_SAMPLES, -1)
+                          : (uint32_t)__sceSasSetVoice(&s_sas_key_core, 0, s_sas_key_steps,
+                                                       (int)sizeof(s_sas_key_steps), 1);
+        calls[7] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_key_core, 0);
+        calls[14] = sas_key_run(SAS_KEY_GRAINS, set, &calls[13]);
+        calls[8] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_key_core, 0);
+        calls[9] = (uint32_t)__sceSasGetEndFlag(&s_sas_key_core);
+        calls[10] = (uint32_t)__sceSasSetKeyOn(&s_sas_key_core, 0);
+        calls[15] = sas_key_run(SAS_KEY_GRAINS, key, &calls[13]);
+        calls[11] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_key_core, 0);
+        calls[12] = (uint32_t)__sceSasGetEndFlag(&s_sas_key_core);
+    }
+    (void)snprintf(case_id, sizeof(case_id), "sas-key-%s-calls", c->name);
+    sas_key_record(emulated, case_id, status, calls, SAS_KEY_WORDS);
+    (void)snprintf(case_id, sizeof(case_id), "sas-key-%s-set", c->name);
+    sas_key_record(emulated, case_id, status, set, SAS_KEY_WORDS);
+    (void)snprintf(case_id, sizeof(case_id), "sas-key-%s-key", c->name);
+    sas_key_record(emulated, case_id, status, key, SAS_KEY_WORDS);
+}
+
+static void run_sas_key(int emulated) {
+    /* Filter 0, shift 4: a nibble n gives the sample n << 8. The first block starts the loop (flag
+       0x06), the last one ends and repeats it (0x03). */
+    for (uint32_t b = 0; b < SAS_KEY_VAG_BLOCKS; b++) {
+        unsigned char *first = s_sas_key_first + b * 16u;
+        unsigned char *step = s_sas_key_steps + b * 16u;
+        const unsigned nibble = (unsigned)(((int)(b % 15u) - 7) & 0xf);
+        first[0] = step[0] = 0x04;
+        first[1] = step[1] = b == 0u ? 0x06 : (b + 1u == SAS_KEY_VAG_BLOCKS ? 0x03 : 0x00);
+        for (int i = 2; i < 16; i++) {
+            first[i] = 0x77;
+            step[i] = (unsigned char)(nibble | (nibble << 4));
+        }
+    }
+    for (uint32_t i = 0; i < SAS_KEY_PCM_SAMPLES; i++) s_sas_key_pcm[i] = (short)(0x1000u + 8u * i);
+    uint32_t load[4] = {0u, 0u, 0u, 0u};
+    probe_step(emulated, "sas-key", "load-avcodec");
+    load[0] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(emulated, "sas-key", "load-sascore");
+    load[1] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_SASCORE);
+    const int sascore_ok = load[1] == 0u;
+    if (sascore_ok) {
+        probe_step(emulated, "sas-key", "init");
+        load[2] = (uint32_t)__sceSasInit(&s_sas_key_core, SAS_KEY_GRAIN, 32, PSP_SAS_OUTPUTMODE_STEREO,
+                                         PSP_SAS_SAMPLE_RATE);
+        load[3] = (uint32_t)__sceSasGetGrain(&s_sas_key_core);
+    }
+    sas_key_record(emulated, "sas-key-load", "PASS", load, 4u);
+    for (uint32_t i = 0; i < SAS_KEY_CELLS; i++) sas_key_cell(emulated, i, sascore_ok);
+    const uint32_t done[1] = {s_sas_key_records};
+    /* PASS: the run completed. It is not a correctness verdict. */
+    sas_key_record(emulated, "sas-key-done", sascore_ok ? "PASS" : "SKIP", done, 1u);
+    /* Unload what this case loaded, newest first, as sas-mix does. No SAS call follows. */
+    if (sascore_ok) {
+        probe_step(emulated, "sas-key", "unload-sascore");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_SASCORE);
+    }
+    if (load[0] == 0u) {
+        probe_step(emulated, "sas-key", "unload-avcodec");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    probe_step(emulated, "sas-key", "park");
+    probe_teardown(emulated);
+}
+#endif
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_NEXT
+#include <pspsascore.h>
+#include <psputility_avmodules.h>
+/* #5651: what PSP-SAS-005 left open. A VAG set over a playing VAG left the first sound's level in the
+   output, but every sample of that sound was the same. Here the level changes from block to block, so
+   the records tell "the first sound plays on" from "its last sample is held", and they reach past its end.
+   Voice 0 of one core (grain 256, 32 voices, interleaved stereo), initialised fresh for each cell, at full
+   volume and pitch 0x1000, its envelope held at the top as in sas-key. A cell keys the voice on with the
+   first sound, runs two grains, sets the second one with no key-off, runs four grains, sends a key-off and
+   a key-on, and runs two more. Both sounds are 32 blocks (896 samples):
+   - block b of the first one holds ((b % 7) + 1) << 8 in all 28 samples: 0x0100 to 0x0700;
+   - block b of the second one holds the same level negated, so the sign names the sound.
+   The first sound's last sample comes 928 samples after its key-on, inside the four grains.
+     loop   the first sound loops (flags 0x06 and 0x03);
+     end    it does not (loop 0, flag 0x01 on its last block).
+   Nothing is compared on the console: status PASS means the calls ran and were recorded, SKIP the same
+   shape when SASCORE does not load.
+
+   Records (test_id PSP-SAS-006), the fixed sequence parse_golden registers for sas-next:
+   - sas-next-load (4 words: AVCODEC load, SASCORE load, init, grain).
+   - sas-next-<cell>-calls (16 words): init, the first SetVoice, SetVolume, the envelope setters,
+     the first KeyOn, the second SetVoice, the height right after it, the height and the end flag after
+     the four grains, KeyOff, the second KeyOn, the height and the end flag after the last two grains, the
+     first __sceSasCore answer that is not 0 (0: none), and the first sample that is not 0 in the
+     four grains and in the last two (0xffffffff: none).
+   - sas-next-<cell>-before, -seta, -setb and -key (16 words each): every 16th left sample of the
+     two grains before the setter, of the first and the second two after it, and of the two after the
+     second KeyOn, two per word, the earlier one low.
+   - sas-next-done (out0: the record count before it).
+   Synthetic data only. */
+#define SAS_NEXT_GRAIN 256
+#define SAS_NEXT_BLOCKS 32u
+#define SAS_NEXT_PAIR 2u
+#define SAS_NEXT_STRIDE 16u
+#define SAS_NEXT_WORDS 16u
+#define SAS_NEXT_TEST_ID "PSP-SAS-006"
+#define SAS_NEXT_LINE_MAX 640
+_Static_assert(sizeof("NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_NEXT_TEST_ID " case_id= status=SKIP "
+                      "result=0x00000000") + 40u + SAS_NEXT_WORDS * sizeof(" out15=0x00000000") + 2u
+                   <= SAS_NEXT_LINE_MAX, "a sas-next record fits its line buffer");
+_Static_assert(SAS_NEXT_PAIR * SAS_NEXT_GRAIN == 2u * SAS_NEXT_WORDS * SAS_NEXT_STRIDE,
+               "one record holds every 16th sample of two grains");
+_Static_assert(SAS_NEXT_BLOCKS * 28u > SAS_NEXT_PAIR * SAS_NEXT_GRAIN &&
+                   SAS_NEXT_BLOCKS * 28u + 33u < 3u * SAS_NEXT_PAIR * SAS_NEXT_GRAIN,
+               "the first sound ends inside the four grains after the setter");
+
+static SceSasCore s_sas_next_core __attribute__((aligned(64)));
+static unsigned char s_sas_next_first[SAS_NEXT_BLOCKS * 16u] __attribute__((aligned(64)));
+static unsigned char s_sas_next_second[SAS_NEXT_BLOCKS * 16u] __attribute__((aligned(64)));
+static short s_sas_next_out[SAS_NEXT_GRAIN * 2] __attribute__((aligned(64)));
+static uint32_t s_sas_next_records;
+
+typedef struct {
+    const char *name;
+    uint32_t loop;
+} SasNextCell;
+static const SasNextCell k_sas_next_cells[] = {
+    {"loop", 1u},
+    {"end", 0u},
+};
+#define SAS_NEXT_CELLS (sizeof(k_sas_next_cells) / sizeof(k_sas_next_cells[0]))
+
+static void sas_next_record(int emulated, const char *case_id, const char *status, const uint32_t *out,
+                            uint32_t count) {
+    char line[SAS_NEXT_LINE_MAX];
+    int used = snprintf(line, sizeof(line),
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_NEXT_TEST_ID " case_id=%s "
+                        "status=%s result=0x00000000",
+                        case_id, status);
+    for (uint32_t i = 0; i < count && used > 0 && used < (int)sizeof(line) - 24; i++) {
+        used += snprintf(line + used, sizeof(line) - (size_t)used, " out%u=0x%08x",
+                         (unsigned int)i, (unsigned int)out[i]);
+    }
+    if (used <= 0 || used >= (int)sizeof(line) - 2) return;
+    line[used++] = '\n';
+    line[used] = '\0';
+    s_sas_next_records++;
+    probe_emit_durable(emulated, line, (size_t)used);
+}
+
+/* The envelope held at its top, as sas-key does. The first failing answer, or 0. */
+static int sas_next_envelope(void) {
+    int rc = __sceSasSetADSRmode(&s_sas_next_core, 0, PSP_SAS_ADSR_EVERYTHING,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_INCREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE);
+    if (rc == 0) {
+        rc = __sceSasSetADSR(&s_sas_next_core, 0, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0x00100000, 0,
+                             0x00040000);
+    }
+    if (rc == 0) rc = __sceSasSetSL(&s_sas_next_core, 0, 0x40000000);
+    return rc;
+}
+
+/* Runs two grains and keeps every 16th left sample. Returns the index of the first sample that is not
+   0. *failed keeps the first __sceSasCore answer that is not 0. */
+static uint32_t sas_next_run(uint32_t *window, uint32_t *failed) {
+    uint32_t first = 0xffffffffu;
+    for (uint32_t g = 0; g < SAS_NEXT_PAIR; g++) {
+        const uint32_t rc = (uint32_t)__sceSasCore(&s_sas_next_core, s_sas_next_out);
+        if (rc != 0u && *failed == 0u) *failed = rc;
+        for (uint32_t f = 0; f < (uint32_t)SAS_NEXT_GRAIN; f++) {
+            const uint32_t at = g * (uint32_t)SAS_NEXT_GRAIN + f;
+            const uint32_t left = (uint32_t)(uint16_t)s_sas_next_out[2u * f];
+            if (left != 0u && first == 0xffffffffu) first = at;
+            if (at % SAS_NEXT_STRIDE == 0u) {
+                const uint32_t slot = at / SAS_NEXT_STRIDE;
+                window[slot / 2u] |= left << ((slot & 1u) * 16u);
+            }
+        }
+    }
+    return first;
+}
+
+static void sas_next_cell(int emulated, uint32_t idx, int sascore_ok) {
+    const SasNextCell *c = &k_sas_next_cells[idx];
+    const char *status = sascore_ok ? "PASS" : "SKIP";
+    static const char *const k_parts[4] = {"before", "seta", "setb", "key"};
+    char case_id[48];
+    uint32_t calls[SAS_NEXT_WORDS], window[4][SAS_NEXT_WORDS];
+    for (uint32_t i = 0; i < SAS_NEXT_WORDS; i++) {
+        calls[i] = 0u;
+        for (uint32_t w = 0; w < 4u; w++) window[w][i] = 0u;
+    }
+    if (sascore_ok) {
+        probe_step(emulated, "sas-next", c->name);
+        s_sas_next_first[1] = c->loop ? 0x06 : 0x00;
+        s_sas_next_first[(SAS_NEXT_BLOCKS - 1u) * 16u + 1u] = c->loop ? 0x03 : 0x01;
+        calls[0] = (uint32_t)__sceSasInit(&s_sas_next_core, SAS_NEXT_GRAIN, 32, PSP_SAS_OUTPUTMODE_STEREO,
+                                          PSP_SAS_SAMPLE_RATE);
+        calls[1] = (uint32_t)__sceSasSetVoice(&s_sas_next_core, 0, s_sas_next_first,
+                                              (int)sizeof(s_sas_next_first), (int)c->loop);
+        calls[2] = (uint32_t)__sceSasSetVolume(&s_sas_next_core, 0, 0x1000, 0x1000, 0, 0);
+        calls[3] = (uint32_t)sas_next_envelope();
+        calls[4] = (uint32_t)__sceSasSetKeyOn(&s_sas_next_core, 0);
+        (void)sas_next_run(window[0], &calls[13]);
+        calls[5] = (uint32_t)__sceSasSetVoice(&s_sas_next_core, 0, s_sas_next_second,
+                                              (int)sizeof(s_sas_next_second), 1);
+        calls[6] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_next_core, 0);
+        calls[14] = sas_next_run(window[1], &calls[13]);
+        const uint32_t later = sas_next_run(window[2], &calls[13]);
+        if (calls[14] == 0xffffffffu && later != 0xffffffffu)
+            calls[14] = SAS_NEXT_PAIR * (uint32_t)SAS_NEXT_GRAIN + later;
+        calls[7] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_next_core, 0);
+        calls[8] = (uint32_t)__sceSasGetEndFlag(&s_sas_next_core);
+        calls[9] = (uint32_t)__sceSasSetKeyOff(&s_sas_next_core, 0);
+        calls[10] = (uint32_t)__sceSasSetKeyOn(&s_sas_next_core, 0);
+        calls[15] = sas_next_run(window[3], &calls[13]);
+        calls[11] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_next_core, 0);
+        calls[12] = (uint32_t)__sceSasGetEndFlag(&s_sas_next_core);
+    }
+    (void)snprintf(case_id, sizeof(case_id), "sas-next-%s-calls", c->name);
+    sas_next_record(emulated, case_id, status, calls, SAS_NEXT_WORDS);
+    for (uint32_t w = 0; w < 4u; w++) {
+        (void)snprintf(case_id, sizeof(case_id), "sas-next-%s-%s", c->name, k_parts[w]);
+        sas_next_record(emulated, case_id, status, window[w], SAS_NEXT_WORDS);
+    }
+}
+
+static void run_sas_next(int emulated) {
+    /* Filter 0, shift 4: a nibble n gives the sample n << 8. The first sound's flags are the cell's. */
+    for (uint32_t b = 0; b < SAS_NEXT_BLOCKS; b++) {
+        unsigned char *first = s_sas_next_first + b * 16u;
+        unsigned char *second = s_sas_next_second + b * 16u;
+        const unsigned level = b % 7u + 1u, negated = (0u - level) & 0xfu;
+        first[0] = second[0] = 0x04;
+        first[1] = 0x00;
+        second[1] = b == 0u ? 0x06 : (b + 1u == SAS_NEXT_BLOCKS ? 0x03 : 0x00);
+        for (int i = 2; i < 16; i++) {
+            first[i] = (unsigned char)(level | (level << 4));
+            second[i] = (unsigned char)(negated | (negated << 4));
+        }
+    }
+    uint32_t load[4] = {0u, 0u, 0u, 0u};
+    probe_step(emulated, "sas-next", "load-avcodec");
+    load[0] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(emulated, "sas-next", "load-sascore");
+    load[1] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_SASCORE);
+    const int sascore_ok = load[1] == 0u;
+    if (sascore_ok) {
+        probe_step(emulated, "sas-next", "init");
+        load[2] = (uint32_t)__sceSasInit(&s_sas_next_core, SAS_NEXT_GRAIN, 32, PSP_SAS_OUTPUTMODE_STEREO,
+                                         PSP_SAS_SAMPLE_RATE);
+        load[3] = (uint32_t)__sceSasGetGrain(&s_sas_next_core);
+    }
+    sas_next_record(emulated, "sas-next-load", "PASS", load, 4u);
+    for (uint32_t i = 0; i < SAS_NEXT_CELLS; i++) sas_next_cell(emulated, i, sascore_ok);
+    const uint32_t done[1] = {s_sas_next_records};
+    /* PASS: the run completed. It is not a correctness verdict. */
+    sas_next_record(emulated, "sas-next-done", sascore_ok ? "PASS" : "SKIP", done, 1u);
+    /* Unload what this case loaded, newest first, as sas-key does. No SAS call follows. */
+    if (sascore_ok) {
+        probe_step(emulated, "sas-next", "unload-sascore");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_SASCORE);
+    }
+    if (load[0] == 0u) {
+        probe_step(emulated, "sas-next", "unload-avcodec");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    probe_step(emulated, "sas-next", "park");
+    probe_teardown(emulated);
+}
+#endif
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_OFF
+#include <pspsascore.h>
+#include <psputility_avmodules.h>
+/* #5651: what __sceSasSetKeyOff answers for the voices PSP-SAS-002 and PSP-SAS-006 have not asked. Those
+   have a voice whose envelope or sound has ended (0x80420016) and one that plays (0). The runtime infers
+   the refusal for "never", "bare" and "pcm" and answers 0 for the other three; none of that is measured.
+   Voice 0 of one core (grain 256, 32 voices, interleaved stereo), initialised fresh for each cell, at full
+   volume, its envelope held at the top as in sas-key. Every cell sends a key-off to a voice that is
+     never      given a sound and never keyed on;
+     pcm        playing a VAG when a PCM sound was set over it, two grains earlier;
+     release    in its release, one grain after a first key-off;
+     paused     playing and paused;
+     bare       never given a sound nor keyed on;
+     wait-core  keyed on without a sound, two grains earlier. The two cells without a sound come last.
+   Nothing is compared on the console: status PASS means the calls ran and were recorded, SKIP the same
+   shape when SASCORE does not load.
+
+   Records (test_id PSP-SAS-007), the fixed sequence parse_golden registers for sas-off:
+   - sas-off-load (4 words: AVCODEC load, SASCORE load, init, grain).
+   - sas-off-<cell> (16 words): init, SetVoice, SetVolume, the envelope setters, KeyOn, the act (SetVoicePCM,
+     the first KeyOff or SetPause), the height and the end flag before the key-off, the key-off, the height
+     right after it, a second key-off, the end flag and the height one grain later (a paused voice is
+     resumed first), a KeyOn, the first sample that is not 0 in the two grains after it (0xffffffff: none),
+     and the first __sceSasCore or resume answer that is not 0 (0: none). A call the cell does not make
+     reads 0xfffffffe.
+   - sas-off-done (out0: the record count before it).
+   Synthetic data only. */
+#define SAS_OFF_GRAIN 256
+#define SAS_OFF_BLOCKS 64u
+#define SAS_OFF_PCM_SAMPLES 1024u
+#define SAS_OFF_WORDS 16u
+#define SAS_OFF_NOT_CALLED 0xfffffffeu
+#define SAS_OFF_TEST_ID "PSP-SAS-007"
+#define SAS_OFF_LINE_MAX 640
+_Static_assert(sizeof("NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_OFF_TEST_ID " case_id= status=SKIP "
+                      "result=0x00000000") + 40u + SAS_OFF_WORDS * sizeof(" out15=0x00000000") + 2u
+                   <= SAS_OFF_LINE_MAX, "a sas-off record fits its line buffer");
+
+static SceSasCore s_sas_off_core __attribute__((aligned(64)));
+static unsigned char s_sas_off_vag[SAS_OFF_BLOCKS * 16u] __attribute__((aligned(64)));
+static short s_sas_off_pcm[SAS_OFF_PCM_SAMPLES] __attribute__((aligned(64)));
+static short s_sas_off_out[SAS_OFF_GRAIN * 2] __attribute__((aligned(64)));
+static uint32_t s_sas_off_records;
+
+enum { SAS_OFF_NOTHING, SAS_OFF_PCM, SAS_OFF_KEY_OFF, SAS_OFF_PAUSE };
+typedef struct {
+    const char *name;
+    uint32_t sound, key, before;   /* a VAG is set; the voice is keyed on; grains after that */
+    int act;
+    uint32_t after;                /* grains between the act and the key-off */
+} SasOffCell;
+static const SasOffCell k_sas_off_cells[] = {
+    {"never", 1u, 0u, 0u, SAS_OFF_NOTHING, 0u},
+    {"pcm", 1u, 1u, 2u, SAS_OFF_PCM, 2u},
+    {"release", 1u, 1u, 2u, SAS_OFF_KEY_OFF, 1u},
+    {"paused", 1u, 1u, 2u, SAS_OFF_PAUSE, 0u},
+    {"bare", 0u, 0u, 0u, SAS_OFF_NOTHING, 0u},
+    {"wait-core", 0u, 1u, 2u, SAS_OFF_NOTHING, 0u},
+};
+#define SAS_OFF_CELLS (sizeof(k_sas_off_cells) / sizeof(k_sas_off_cells[0]))
+
+static void sas_off_record(int emulated, const char *case_id, const char *status, const uint32_t *out,
+                           uint32_t count) {
+    char line[SAS_OFF_LINE_MAX];
+    int used = snprintf(line, sizeof(line),
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_OFF_TEST_ID " case_id=%s "
+                        "status=%s result=0x00000000",
+                        case_id, status);
+    for (uint32_t i = 0; i < count && used > 0 && used < (int)sizeof(line) - 24; i++) {
+        used += snprintf(line + used, sizeof(line) - (size_t)used, " out%u=0x%08x",
+                         (unsigned int)i, (unsigned int)out[i]);
+    }
+    if (used <= 0 || used >= (int)sizeof(line) - 2) return;
+    line[used++] = '\n';
+    line[used] = '\0';
+    s_sas_off_records++;
+    probe_emit_durable(emulated, line, (size_t)used);
+}
+
+/* The envelope held at its top, as sas-key does; the release takes 16 grains. The first failing answer, or 0. */
+static int sas_off_envelope(void) {
+    int rc = __sceSasSetADSRmode(&s_sas_off_core, 0, PSP_SAS_ADSR_EVERYTHING,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_INCREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE);
+    if (rc == 0) {
+        rc = __sceSasSetADSR(&s_sas_off_core, 0, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0x00100000, 0,
+                             0x00040000);
+    }
+    if (rc == 0) rc = __sceSasSetSL(&s_sas_off_core, 0, 0x40000000);
+    return rc;
+}
+
+/* Runs the grains. Returns the index of the first left sample that is not 0. *failed keeps the first
+   __sceSasCore answer that is not 0. */
+static uint32_t sas_off_run(uint32_t grains, uint32_t *failed) {
+    uint32_t first = 0xffffffffu;
+    for (uint32_t g = 0; g < grains; g++) {
+        const uint32_t rc = (uint32_t)__sceSasCore(&s_sas_off_core, s_sas_off_out);
+        if (rc != 0u && *failed == 0u) *failed = rc;
+        for (uint32_t f = 0; f < (uint32_t)SAS_OFF_GRAIN; f++) {
+            if (s_sas_off_out[2u * f] != 0 && first == 0xffffffffu) first = g * (uint32_t)SAS_OFF_GRAIN + f;
+        }
+    }
+    return first;
+}
+
+static void sas_off_cell(int emulated, uint32_t idx, int sascore_ok) {
+    const SasOffCell *c = &k_sas_off_cells[idx];
+    char case_id[48];
+    uint32_t w[SAS_OFF_WORDS];
+    for (uint32_t i = 0; i < SAS_OFF_WORDS; i++) w[i] = 0u;
+    if (sascore_ok) {
+        probe_step(emulated, "sas-off", c->name);
+        w[1] = w[4] = w[5] = SAS_OFF_NOT_CALLED;
+        w[0] = (uint32_t)__sceSasInit(&s_sas_off_core, SAS_OFF_GRAIN, 32, PSP_SAS_OUTPUTMODE_STEREO,
+                                      PSP_SAS_SAMPLE_RATE);
+        if (c->sound)
+            w[1] = (uint32_t)__sceSasSetVoice(&s_sas_off_core, 0, s_sas_off_vag, (int)sizeof(s_sas_off_vag), 1);
+        w[2] = (uint32_t)__sceSasSetVolume(&s_sas_off_core, 0, 0x1000, 0x1000, 0, 0);
+        w[3] = (uint32_t)sas_off_envelope();
+        if (c->key) w[4] = (uint32_t)__sceSasSetKeyOn(&s_sas_off_core, 0);
+        (void)sas_off_run(c->before, &w[15]);
+        if (c->act == SAS_OFF_PCM)
+            w[5] = (uint32_t)__sceSasSetVoicePCM(&s_sas_off_core, 0, s_sas_off_pcm, (int)SAS_OFF_PCM_SAMPLES, -1);
+        if (c->act == SAS_OFF_KEY_OFF) w[5] = (uint32_t)__sceSasSetKeyOff(&s_sas_off_core, 0);
+        if (c->act == SAS_OFF_PAUSE) w[5] = (uint32_t)__sceSasSetPause(&s_sas_off_core, 1, 1);
+        (void)sas_off_run(c->after, &w[15]);
+        w[6] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_off_core, 0);
+        w[7] = (uint32_t)__sceSasGetEndFlag(&s_sas_off_core);
+        w[8] = (uint32_t)__sceSasSetKeyOff(&s_sas_off_core, 0);
+        w[9] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_off_core, 0);
+        w[10] = (uint32_t)__sceSasSetKeyOff(&s_sas_off_core, 0);
+        if (c->act == SAS_OFF_PAUSE) {
+            const uint32_t rc = (uint32_t)__sceSasSetPause(&s_sas_off_core, 1, 0);
+            if (rc != 0u && w[15] == 0u) w[15] = rc;
+        }
+        (void)sas_off_run(1u, &w[15]);
+        w[11] = (uint32_t)__sceSasGetEndFlag(&s_sas_off_core);
+        w[12] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_off_core, 0);
+        w[13] = (uint32_t)__sceSasSetKeyOn(&s_sas_off_core, 0);
+        w[14] = sas_off_run(2u, &w[15]);
+    }
+    (void)snprintf(case_id, sizeof(case_id), "sas-off-%s", c->name);
+    sas_off_record(emulated, case_id, sascore_ok ? "PASS" : "SKIP", w, SAS_OFF_WORDS);
+}
+
+static void run_sas_off(int emulated) {
+    /* Filter 0, shift 4: every nibble 7 gives 0x0700. The whole sound loops. */
+    for (uint32_t b = 0; b < SAS_OFF_BLOCKS; b++) {
+        unsigned char *block = s_sas_off_vag + b * 16u;
+        block[0] = 0x04;
+        block[1] = b == 0u ? 0x06 : (b + 1u == SAS_OFF_BLOCKS ? 0x03 : 0x00);
+        for (int i = 2; i < 16; i++) block[i] = 0x77;
+    }
+    for (uint32_t i = 0; i < SAS_OFF_PCM_SAMPLES; i++) s_sas_off_pcm[i] = (short)(0x1000u + 8u * i);
+    uint32_t load[4] = {0u, 0u, 0u, 0u};
+    probe_step(emulated, "sas-off", "load-avcodec");
+    load[0] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(emulated, "sas-off", "load-sascore");
+    load[1] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_SASCORE);
+    const int sascore_ok = load[1] == 0u;
+    if (sascore_ok) {
+        probe_step(emulated, "sas-off", "init");
+        load[2] = (uint32_t)__sceSasInit(&s_sas_off_core, SAS_OFF_GRAIN, 32, PSP_SAS_OUTPUTMODE_STEREO,
+                                         PSP_SAS_SAMPLE_RATE);
+        load[3] = (uint32_t)__sceSasGetGrain(&s_sas_off_core);
+    }
+    sas_off_record(emulated, "sas-off-load", "PASS", load, 4u);
+    for (uint32_t i = 0; i < SAS_OFF_CELLS; i++) sas_off_cell(emulated, i, sascore_ok);
+    const uint32_t done[1] = {s_sas_off_records};
+    /* PASS: the run completed. It is not a correctness verdict. */
+    sas_off_record(emulated, "sas-off-done", sascore_ok ? "PASS" : "SKIP", done, 1u);
+    /* Unload what this case loaded, newest first, as sas-key does. No SAS call follows. */
+    if (sascore_ok) {
+        probe_step(emulated, "sas-off", "unload-sascore");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_SASCORE);
+    }
+    if (load[0] == 0u) {
+        probe_step(emulated, "sas-off", "unload-avcodec");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    probe_step(emulated, "sas-off", "park");
+    probe_teardown(emulated);
+}
+#endif
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REST
+#include <pspsascore.h>
+#include <psputility_avmodules.h>
+/* #6094, #5864: the SAS calls Hot Shots Tennis makes that no record covers. Voice 0 of one core (grain
+   256, 32 voices, interleaved stereo), initialised fresh for each cell, its envelope held at the top as in
+   sas-key. Nothing is compared on the console: status PASS means the calls ran and were recorded, SKIP the
+   same shape when SASCORE does not load. Synthetic data only.
+
+   Records (test_id PSP-SAS-008), the fixed sequence parse_golden registers for sas-rest; 16 words each but
+   the 4-word load record (AVCODEC load, SASCORE load, init, grain):
+   - sas-rest-args-<group>: the answers of the calls listed at sas_rest_args, in order.
+   - sas-rest-noise-<value>-calls: init, SetVolume, the envelope setters, SetNoise, KeyOn, the height and the
+     end flag after the last grain, the first __sceSasCore answer that is not 0; then over the 64 grains that
+     follow the recorded one the highest and the lowest left sample, the sum of the magnitudes / 256, the
+     sign changes, the samples equal to the one before, the longest run of equal samples, the sum of the
+     steps / 256, and the first left sample of the voice that is not 0.
+   - sas-rest-noise-<value>-s<n>: 256 left samples in a row, from the 256th after the KeyOn, two per word, the
+     earlier one low.
+   - sas-rest-pitch-<cell>-calls and -w<n>: init, SetVoice, SetVolume, the envelope, the first SetPitch, KeyOn,
+     the second SetPitch, the third, height, end flag, the first failing core answer; then every 8th left
+     sample of six grains: two at the first pitch, two at the second, two at the third.
+   - sas-rest-pause-calls and -w<n>: the same shape for a voice that is paused for two grains and resumed; see
+     sas_rest_pause.
+   - sas-rest-rev-<cell>-calls and -p<n>: init, SetVoice, SetVolume, the envelope, RevType, RevParam, RevEVOL,
+     RevVON, KeyOn, the first failing core answer, the first sample that is not 0 on either side; then for
+     each 64 samples of 32 grains the sample of the greatest magnitude, left low and right high, for a
+     single 0x7000 sample sent to the effect alone.
+   - sas-rest-done (out0: the record count before it). */
+#define SAS_REST_GRAIN 256
+#define SAS_REST_BLOCKS 64u
+#define SAS_REST_WORDS 16u
+#define SAS_REST_NOT_CALLED 0xfffffffeu
+#define SAS_REST_TEST_ID "PSP-SAS-008"
+#define SAS_REST_LINE_MAX 640
+_Static_assert(sizeof("NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_REST_TEST_ID " case_id= status=SKIP "
+                      "result=0x00000000") + 40u + SAS_REST_WORDS * sizeof(" out15=0x00000000") + 2u
+                   <= SAS_REST_LINE_MAX, "a sas-rest record fits its line buffer");
+
+static SceSasCore s_sas_rest_core __attribute__((aligned(64)));
+static unsigned char s_sas_rest_vag[SAS_REST_BLOCKS * 16u] __attribute__((aligned(64)));
+static unsigned char s_sas_rest_click[SAS_REST_BLOCKS * 16u] __attribute__((aligned(64)));
+static short s_sas_rest_out[SAS_REST_GRAIN * 2] __attribute__((aligned(64)));
+static uint32_t s_sas_rest_words[128];
+static uint32_t s_sas_rest_records;
+
+static void sas_rest_record(int emulated, const char *case_id, int ok, const uint32_t *out, uint32_t count) {
+    char line[SAS_REST_LINE_MAX];
+    int used = snprintf(line, sizeof(line),
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_REST_TEST_ID " case_id=%s "
+                        "status=%s result=0x00000000", case_id, ok ? "PASS" : "SKIP");
+    for (uint32_t i = 0; i < count && used > 0 && used < (int)sizeof(line) - 24; i++) {
+        used += snprintf(line + used, sizeof(line) - (size_t)used, " out%u=0x%08x",
+                         (unsigned int)i, (unsigned int)out[i]);
+    }
+    if (used <= 0 || used >= (int)sizeof(line) - 2) return;
+    line[used++] = '\n';
+    line[used] = '\0';
+    s_sas_rest_records++;
+    probe_emit_durable(emulated, line, (size_t)used);
+}
+
+/* s_sas_rest_words in records of 16, named <stem>0, <stem>1, ... */
+static void sas_rest_dump(int emulated, const char *stem, int ok, uint32_t words) {
+    char case_id[72];
+    for (uint32_t r = 0; r * SAS_REST_WORDS < words; r++) {
+        (void)snprintf(case_id, sizeof(case_id), "%s%u", stem, (unsigned int)r);
+        sas_rest_record(emulated, case_id, ok, s_sas_rest_words + r * SAS_REST_WORDS, SAS_REST_WORDS);
+    }
+}
+
+static uint32_t sas_rest_init(void) {
+    return (uint32_t)__sceSasInit(&s_sas_rest_core, SAS_REST_GRAIN, 32, PSP_SAS_OUTPUTMODE_STEREO,
+                                  PSP_SAS_SAMPLE_RATE);
+}
+
+/* The envelope held at its top, as sas-key does. The first failing answer, or 0. */
+static uint32_t sas_rest_envelope(void) {
+    int rc = __sceSasSetADSRmode(&s_sas_rest_core, 0, PSP_SAS_ADSR_EVERYTHING,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_INCREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE);
+    if (rc == 0) {
+        rc = __sceSasSetADSR(&s_sas_rest_core, 0, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0x00100000, 0,
+                             0x00040000);
+    }
+    if (rc == 0) rc = __sceSasSetSL(&s_sas_rest_core, 0, 0x40000000);
+    return (uint32_t)rc;
+}
+
+static void sas_rest_core(uint32_t *failed) {
+    const uint32_t rc = (uint32_t)__sceSasCore(&s_sas_rest_core, s_sas_rest_out);
+    if (rc != 0u && *failed == 0u) *failed = rc;
+}
+
+/* The arguments at and past their limits. Each group's calls go to a freshly initialised core with no
+   voice keyed on. */
+static void sas_rest_args(int emulated, int ok) {
+    static const int k_noise[8] = {0, 1, 63, 64, 0x100, -1, 32, 0x7fffffff};
+    static const int k_pitch[12] = {0, 1, 0xfff, 0x1000, 0x3fff, 0x4000, 0x4001, 0x5000, 0x10000, -1, -0x1000, 2};
+    static const int k_type[14] = {-2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x100, -1};
+    static const int k_param[16][2] = {{0, 0}, {127, 0}, {128, 0}, {129, 0}, {-1, 0}, {0, 127}, {0, 128}, {0, 129},
+                                       {0, -1}, {128, 128}, {129, 129}, {-1, -1}, {64, 64}, {256, 0}, {0, 256},
+                                       {1, 1}};
+    static const int k_evol[12][2] = {{0, 0}, {0x1000, 0x1000}, {0x1001, 0}, {0, 0x1001}, {-1, 0}, {0, -1},
+                                      {-0x1000, -0x1000}, {-0x1001, 0}, {0xfff, 1}, {0x2000, 0x2000},
+                                      {0x10000, 0}, {0, 0}};
+    static const int k_von[8][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {2, 0}, {0, 2}, {-1, -1}, {1, 0}};
+    static const uint32_t k_simple[12][2] = {{0u, 0u}, {0xffffu, 0u}, {0u, 0xdfffu}, {0u, 0x2000u}, {0u, 0xffffu},
+                                             {0x10000u, 0u}, {0u, 0x10000u}, {0xffffffffu, 0u}, {0u, 0x12000u},
+                                             {0x8000u, 0x8000u}, {0x00ffu, 0x1fffu}, {0u, 0u}};
+    uint32_t w[SAS_REST_WORDS];
+#define SAS_REST_GROUP(name)                                                                               \
+    for (uint32_t i = 0; i < SAS_REST_WORDS; i++) w[i] = ok ? SAS_REST_NOT_CALLED : 0u;                    \
+    if (ok) { probe_step(emulated, "sas-rest", "args-" name); (void)sas_rest_init(); }
+    SAS_REST_GROUP("mode")
+    if (ok) {
+        w[0] = (uint32_t)__sceSasGetOutputmode(&s_sas_rest_core);
+        w[1] = (uint32_t)__sceSasSetOutputmode(&s_sas_rest_core, (PspSasOutputModes)1);
+        w[2] = (uint32_t)__sceSasGetOutputmode(&s_sas_rest_core);
+        w[3] = (uint32_t)__sceSasSetOutputmode(&s_sas_rest_core, (PspSasOutputModes)2);
+        w[4] = (uint32_t)__sceSasGetOutputmode(&s_sas_rest_core);
+        w[5] = (uint32_t)__sceSasSetOutputmode(&s_sas_rest_core, (PspSasOutputModes)-1);
+        w[6] = (uint32_t)__sceSasGetOutputmode(&s_sas_rest_core);
+        w[7] = (uint32_t)__sceSasSetOutputmode(&s_sas_rest_core, (PspSasOutputModes)0);
+        w[8] = (uint32_t)__sceSasGetOutputmode(&s_sas_rest_core);
+        w[9] = (uint32_t)__sceSasGetPauseFlag(&s_sas_rest_core);
+        w[10] = (uint32_t)__sceSasSetPause(&s_sas_rest_core, 0x80000001u, 1);
+        w[11] = (uint32_t)__sceSasGetPauseFlag(&s_sas_rest_core);
+        w[12] = (uint32_t)__sceSasSetPause(&s_sas_rest_core, 0u, 1);
+        w[13] = (uint32_t)__sceSasSetPause(&s_sas_rest_core, 1u, 2);
+        w[14] = (uint32_t)__sceSasSetPause(&s_sas_rest_core, 0xffffffffu, 0);
+        w[15] = (uint32_t)__sceSasGetPauseFlag(&s_sas_rest_core);
+    }
+    sas_rest_record(emulated, "sas-rest-args-mode", ok, w, SAS_REST_WORDS);
+    SAS_REST_GROUP("noise")   /* 8 values, then voices -1 and 32 */
+    if (ok) {
+        for (uint32_t i = 0; i < 8u; i++) w[i] = (uint32_t)__sceSasSetNoise(&s_sas_rest_core, 0, k_noise[i]);
+        w[8] = (uint32_t)__sceSasSetNoise(&s_sas_rest_core, -1, 0);
+        w[9] = (uint32_t)__sceSasSetNoise(&s_sas_rest_core, 32, 0);
+        w[10] = (uint32_t)__sceSasSetNoise(&s_sas_rest_core, 32, 64);
+    }
+    sas_rest_record(emulated, "sas-rest-args-noise", ok, w, SAS_REST_WORDS);
+    SAS_REST_GROUP("pitch")   /* 12 values, then voices -1 and 32, and a bad voice with a bad pitch */
+    if (ok) {
+        for (uint32_t i = 0; i < 12u; i++) w[i] = (uint32_t)__sceSasSetPitch(&s_sas_rest_core, 0, k_pitch[i]);
+        w[12] = (uint32_t)__sceSasSetPitch(&s_sas_rest_core, -1, 0x1000);
+        w[13] = (uint32_t)__sceSasSetPitch(&s_sas_rest_core, 32, 0x1000);
+        w[14] = (uint32_t)__sceSasSetPitch(&s_sas_rest_core, 32, 0x4001);
+    }
+    sas_rest_record(emulated, "sas-rest-args-pitch", ok, w, SAS_REST_WORDS);
+    SAS_REST_GROUP("simple")   /* 12 pairs, then voices -1 and 32 */
+    if (ok) {
+        for (uint32_t i = 0; i < 12u; i++)
+            w[i] = (uint32_t)__sceSasSetSimpleADSR(&s_sas_rest_core, 0, k_simple[i][0], k_simple[i][1]);
+        w[12] = (uint32_t)__sceSasSetSimpleADSR(&s_sas_rest_core, -1, 0u, 0u);
+        w[13] = (uint32_t)__sceSasSetSimpleADSR(&s_sas_rest_core, 32, 0u, 0u);
+    }
+    sas_rest_record(emulated, "sas-rest-args-simple", ok, w, SAS_REST_WORDS);
+    SAS_REST_GROUP("revvon")   /* 8 pairs of RevVON */
+    if (ok) for (uint32_t i = 0; i < 8u; i++) w[i] = (uint32_t)__sceSasRevVON(&s_sas_rest_core, k_von[i][0], k_von[i][1]);
+    sas_rest_record(emulated, "sas-rest-args-revvon", ok, w, SAS_REST_WORDS);
+    SAS_REST_GROUP("revevol")   /* 12 pairs of RevEVOL */
+    if (ok) for (uint32_t i = 0; i < 12u; i++) w[i] = (uint32_t)__sceSasRevEVOL(&s_sas_rest_core, k_evol[i][0], k_evol[i][1]);
+    sas_rest_record(emulated, "sas-rest-args-revevol", ok, w, SAS_REST_WORDS);
+    SAS_REST_GROUP("revparam")   /* 16 pairs of RevParam, no effect type set */
+    if (ok) for (uint32_t i = 0; i < 16u; i++) w[i] = (uint32_t)__sceSasRevParam(&s_sas_rest_core, k_param[i][0], k_param[i][1]);
+    sas_rest_record(emulated, "sas-rest-args-revparam", ok, w, SAS_REST_WORDS);
+    SAS_REST_GROUP("revtype")   /* 14 values of RevType */
+    if (ok) for (uint32_t i = 0; i < 14u; i++) w[i] = (uint32_t)__sceSasRevType(&s_sas_rest_core, (PspSasEffectTypes)k_type[i]);
+    sas_rest_record(emulated, "sas-rest-args-revtype", ok, w, SAS_REST_WORDS);
+#undef SAS_REST_GROUP
+}
+
+static void sas_rest_noise(int emulated, int ok, int value) {
+    char stem[40], case_id[56];
+    uint32_t w[SAS_REST_WORDS];
+    for (uint32_t i = 0; i < SAS_REST_WORDS; i++) w[i] = 0u;
+    for (uint32_t i = 0; i < 128u; i++) s_sas_rest_words[i] = 0u;
+    (void)snprintf(stem, sizeof(stem), "sas-rest-noise-%02d", value);
+    if (ok) {
+        probe_step(emulated, "sas-rest", stem);
+        w[0] = sas_rest_init();
+        w[1] = (uint32_t)__sceSasSetVolume(&s_sas_rest_core, 0, 0x1000, 0x1000, 0, 0);
+        w[2] = sas_rest_envelope();
+        w[3] = (uint32_t)__sceSasSetNoise(&s_sas_rest_core, 0, value);
+        w[4] = (uint32_t)__sceSasSetKeyOn(&s_sas_rest_core, 0);
+        w[15] = 0xffffffffu;
+        int high = -0x8000, low = 0x7fff, last = 0;
+        uint32_t sum = 0u, steps = 0u, run = 1u;
+        for (uint32_t g = 0; g < 66u; g++) {
+            sas_rest_core(&w[7]);
+            for (uint32_t f = 0; f < (uint32_t)SAS_REST_GRAIN; f++) {
+                const int v = s_sas_rest_out[2u * f];
+                if (v != 0 && w[15] == 0xffffffffu) w[15] = g * (uint32_t)SAS_REST_GRAIN + f;
+                if (g == 1u) s_sas_rest_words[f / 2u] |= (uint32_t)(uint16_t)v << ((f & 1u) * 16u);
+                if (g >= 2u) {
+                    if (v > high) high = v;
+                    if (v < low) low = v;
+                    sum += (uint32_t)(v < 0 ? -v : v);
+                    steps += (uint32_t)(v < last ? last - v : v - last);
+                    if ((v < 0) != (last < 0)) w[11]++;
+                    if (v == last) {
+                        w[12]++;
+                        if (++run > w[13]) w[13] = run;
+                    } else {
+                        run = 1u;
+                    }
+                }
+                last = v;
+            }
+        }
+        w[5] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_rest_core, 0);
+        w[6] = (uint32_t)__sceSasGetEndFlag(&s_sas_rest_core);
+        w[8] = (uint32_t)high;
+        w[9] = (uint32_t)low;
+        w[10] = sum >> 8;
+        w[14] = steps >> 8;
+    }
+    (void)snprintf(case_id, sizeof(case_id), "%s-calls", stem);
+    sas_rest_record(emulated, case_id, ok, w, SAS_REST_WORDS);
+    (void)snprintf(case_id, sizeof(case_id), "%s-s", stem);
+    sas_rest_dump(emulated, case_id, ok, 128u);
+}
+
+/* Two grains into the words: every 8th left sample, two per word. */
+static void sas_rest_window(uint32_t part, uint32_t *failed) {
+    for (uint32_t g = 0; g < 2u; g++) {
+        sas_rest_core(failed);
+        for (uint32_t f = 0; f < (uint32_t)SAS_REST_GRAIN; f += 8u) {
+            const uint32_t slot = part * 64u + g * 32u + f / 8u;
+            s_sas_rest_words[slot / 2u] |= (uint32_t)(uint16_t)s_sas_rest_out[2u * f] << ((slot & 1u) * 16u);
+        }
+    }
+}
+
+typedef struct {
+    const char *name;
+    int first, second, third;
+} SasRestPitch;
+static const SasRestPitch k_sas_rest_pitch[] = {
+    {"max", 0x4000, 0x1000, 0x4000},
+    {"one", 1, 0x1000, 1},
+    {"stop", 0x1000, 0, 0x1000},
+    {"zero", 0, 0x1000, 0},
+};
+
+static void sas_rest_pitch(int emulated, int ok, const SasRestPitch *c) {
+    char case_id[56];
+    uint32_t w[SAS_REST_WORDS];
+    for (uint32_t i = 0; i < SAS_REST_WORDS; i++) w[i] = 0u;
+    for (uint32_t i = 0; i < 128u; i++) s_sas_rest_words[i] = 0u;
+    if (ok) {
+        (void)snprintf(case_id, sizeof(case_id), "pitch-%s", c->name);
+        probe_step(emulated, "sas-rest", case_id);
+        w[0] = sas_rest_init();
+        w[1] = (uint32_t)__sceSasSetVoice(&s_sas_rest_core, 0, s_sas_rest_vag, (int)sizeof(s_sas_rest_vag), 1);
+        w[2] = (uint32_t)__sceSasSetVolume(&s_sas_rest_core, 0, 0x1000, 0x1000, 0, 0);
+        w[3] = sas_rest_envelope();
+        w[4] = (uint32_t)__sceSasSetPitch(&s_sas_rest_core, 0, c->first);
+        w[5] = (uint32_t)__sceSasSetKeyOn(&s_sas_rest_core, 0);
+        sas_rest_window(0u, &w[10]);
+        w[6] = (uint32_t)__sceSasSetPitch(&s_sas_rest_core, 0, c->second);
+        sas_rest_window(1u, &w[10]);
+        w[7] = (uint32_t)__sceSasSetPitch(&s_sas_rest_core, 0, c->third);
+        sas_rest_window(2u, &w[10]);
+        w[8] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_rest_core, 0);
+        w[9] = (uint32_t)__sceSasGetEndFlag(&s_sas_rest_core);
+    }
+    (void)snprintf(case_id, sizeof(case_id), "sas-rest-pitch-%s-calls", c->name);
+    sas_rest_record(emulated, case_id, ok, w, SAS_REST_WORDS);
+    (void)snprintf(case_id, sizeof(case_id), "sas-rest-pitch-%s-w", c->name);
+    sas_rest_dump(emulated, case_id, ok, 96u);
+}
+
+/* Two grains, pause, two grains, resume, two grains. Words: init, SetVoice, SetVolume, the envelope, KeyOn,
+   the pause, the pause flag, the height and the end flag after the paused grains, a KeyOn on the paused
+   voice, the resume, the pause flag, the height and the end flag at the end, the first failing core
+   answer. */
+static void sas_rest_pause(int emulated, int ok) {
+    uint32_t w[SAS_REST_WORDS];
+    for (uint32_t i = 0; i < SAS_REST_WORDS; i++) w[i] = 0u;
+    for (uint32_t i = 0; i < 128u; i++) s_sas_rest_words[i] = 0u;
+    if (ok) {
+        probe_step(emulated, "sas-rest", "pause");
+        w[0] = sas_rest_init();
+        w[1] = (uint32_t)__sceSasSetVoice(&s_sas_rest_core, 0, s_sas_rest_vag, (int)sizeof(s_sas_rest_vag), 1);
+        w[2] = (uint32_t)__sceSasSetVolume(&s_sas_rest_core, 0, 0x1000, 0x1000, 0, 0);
+        w[3] = sas_rest_envelope();
+        w[4] = (uint32_t)__sceSasSetKeyOn(&s_sas_rest_core, 0);
+        sas_rest_window(0u, &w[14]);
+        w[5] = (uint32_t)__sceSasSetPause(&s_sas_rest_core, 1u, 1);
+        w[6] = (uint32_t)__sceSasGetPauseFlag(&s_sas_rest_core);
+        sas_rest_window(1u, &w[14]);
+        w[7] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_rest_core, 0);
+        w[8] = (uint32_t)__sceSasGetEndFlag(&s_sas_rest_core);
+        w[9] = (uint32_t)__sceSasSetKeyOn(&s_sas_rest_core, 0);
+        w[10] = (uint32_t)__sceSasSetPause(&s_sas_rest_core, 1u, 0);
+        w[11] = (uint32_t)__sceSasGetPauseFlag(&s_sas_rest_core);
+        sas_rest_window(2u, &w[14]);
+        w[12] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_rest_core, 0);
+        w[13] = (uint32_t)__sceSasGetEndFlag(&s_sas_rest_core);
+    }
+    sas_rest_record(emulated, "sas-rest-pause-calls", ok, w, SAS_REST_WORDS);
+    sas_rest_dump(emulated, "sas-rest-pause-w", ok, 96u);
+}
+
+typedef struct {
+    const char *name;
+    int type;
+} SasRestRev;
+/* "off" and "again" have no effect: the first is the control, the last shows what an effect leaves behind. */
+static const SasRestRev k_sas_rest_rev[] = {
+    {"off", -1}, {"t0", 0}, {"t1", 1}, {"t2", 2}, {"t3", 3}, {"t4", 4}, {"t5", 5}, {"t6", 6}, {"t7", 7},
+    {"t8", 8}, {"again", -1},
+};
+
+static void sas_rest_rev(int emulated, int ok, const SasRestRev *c) {
+    char case_id[56];
+    uint32_t w[SAS_REST_WORDS];
+    for (uint32_t i = 0; i < SAS_REST_WORDS; i++) w[i] = 0u;
+    for (uint32_t i = 0; i < 128u; i++) s_sas_rest_words[i] = 0u;
+    if (ok) {
+        (void)snprintf(case_id, sizeof(case_id), "rev-%s", c->name);
+        probe_step(emulated, "sas-rest", case_id);
+        w[0] = sas_rest_init();
+        w[1] = (uint32_t)__sceSasSetVoice(&s_sas_rest_core, 0, s_sas_rest_click, (int)sizeof(s_sas_rest_click), 0);
+        w[2] = (uint32_t)__sceSasSetVolume(&s_sas_rest_core, 0, 0x1000, 0x1000, 0x1000, 0x1000);
+        w[3] = sas_rest_envelope();
+        w[4] = (uint32_t)__sceSasRevType(&s_sas_rest_core, (PspSasEffectTypes)c->type);
+        w[5] = (uint32_t)__sceSasRevParam(&s_sas_rest_core, 64, 64);
+        w[6] = (uint32_t)__sceSasRevEVOL(&s_sas_rest_core, 0x1000, 0x1000);
+        w[7] = (uint32_t)__sceSasRevVON(&s_sas_rest_core, 0, 1);
+        w[8] = (uint32_t)__sceSasSetKeyOn(&s_sas_rest_core, 0);
+        w[10] = 0xffffffffu;
+        for (uint32_t g = 0; g < 32u; g++) {
+            sas_rest_core(&w[9]);
+            for (uint32_t part = 0; part < 4u; part++) {
+                int most[2] = {0, 0};
+                for (uint32_t f = part * 64u; f < (part + 1u) * 64u; f++) {
+                    for (uint32_t side = 0; side < 2u; side++) {
+                        const int v = s_sas_rest_out[2u * f + side];
+                        const int m = most[side];
+                        if ((v < 0 ? -v : v) > (m < 0 ? -m : m)) most[side] = v;
+                        if (v != 0 && w[10] == 0xffffffffu) w[10] = g * (uint32_t)SAS_REST_GRAIN + f;
+                    }
+                }
+                s_sas_rest_words[g * 4u + part] = (uint32_t)(uint16_t)most[0] | (uint32_t)(uint16_t)most[1] << 16;
+            }
+        }
+    }
+    (void)snprintf(case_id, sizeof(case_id), "sas-rest-rev-%s-calls", c->name);
+    sas_rest_record(emulated, case_id, ok, w, SAS_REST_WORDS);
+    (void)snprintf(case_id, sizeof(case_id), "sas-rest-rev-%s-p", c->name);
+    sas_rest_dump(emulated, case_id, ok, 128u);
+}
+
+static void run_sas_rest(int emulated) {
+    static const int k_noise[] = {0, 1, 8, 16, 24, 32, 40, 48, 56, 63};
+    /* Filter 0, shift 4: a nibble n gives n << 8. Block b holds ((b % 15) - 7) << 8, as in sas-mix; the whole
+       sound loops. The click is one sample of 0x7000 (shift 0) and silence. */
+    for (uint32_t b = 0; b < SAS_REST_BLOCKS; b++) {
+        unsigned char *block = s_sas_rest_vag + b * 16u;
+        const unsigned nibble = (unsigned)((int)(b % 15u) - 7) & 0xfu;
+        block[0] = 0x04;
+        block[1] = b == 0u ? 0x06 : (b + 1u == SAS_REST_BLOCKS ? 0x03 : 0x00);
+        for (int i = 2; i < 16; i++) block[i] = (unsigned char)(nibble | (nibble << 4));
+    }
+    s_sas_rest_click[2] = 0x07;
+    uint32_t load[4] = {0u, 0u, 0u, 0u};
+    probe_step(emulated, "sas-rest", "load-avcodec");
+    load[0] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(emulated, "sas-rest", "load-sascore");
+    load[1] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_SASCORE);
+    const int sascore_ok = load[1] == 0u;
+    if (sascore_ok) {
+        probe_step(emulated, "sas-rest", "init");
+        load[2] = sas_rest_init();
+        load[3] = (uint32_t)__sceSasGetGrain(&s_sas_rest_core);
+    }
+    sas_rest_record(emulated, "sas-rest-load", 1, load, 4u);
+    sas_rest_args(emulated, sascore_ok);
+    for (uint32_t i = 0; i < sizeof(k_noise) / sizeof(k_noise[0]); i++) sas_rest_noise(emulated, sascore_ok, k_noise[i]);
+    sas_rest_pause(emulated, sascore_ok);
+    for (uint32_t i = 0; i < sizeof(k_sas_rest_pitch) / sizeof(k_sas_rest_pitch[0]); i++)
+        sas_rest_pitch(emulated, sascore_ok, &k_sas_rest_pitch[i]);
+    for (uint32_t i = 0; i < sizeof(k_sas_rest_rev) / sizeof(k_sas_rest_rev[0]); i++)
+        sas_rest_rev(emulated, sascore_ok, &k_sas_rest_rev[i]);
+    const uint32_t done[1] = {s_sas_rest_records};
+    /* PASS: the run completed. It is not a correctness verdict. */
+    sas_rest_record(emulated, "sas-rest-done", sascore_ok, done, 1u);
+    /* Unload what this case loaded, newest first, as sas-key does. No SAS call follows. */
+    if (sascore_ok) {
+        probe_step(emulated, "sas-rest", "unload-sascore");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_SASCORE);
+    }
+    if (load[0] == 0u) {
+        probe_step(emulated, "sas-rest", "unload-avcodec");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    probe_step(emulated, "sas-rest", "park");
+    probe_teardown(emulated);
+}
+#endif
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS
+#include <psputility_avmodules.h>
+/* #6094: the sceAtrac calls Hot Shots Tennis makes, on tracks built in RAM: plain ATRAC3 (format 0x0270, two
+   channels, 44100 Hz, 304-byte frames) with synthetic non-silent sound units, as at3-synth-sweep has them,
+   and an smpl chunk where a cell loops. Nothing is compared on the console: status PASS means the calls ran
+   and were recorded, SKIP the same shape when the library does not load. Every output pointer is a valid
+   one; an output word a call leaves alone keeps 0x5a5a5a5a, and a call a cell does not make reads
+   0xfffffffe. No game data.
+
+   Records (test_id PSP-AT3-004), the fixed sequence parse_golden registers for at3-calls, 16 words each but
+   the 2-word load record (AVCODEC and ATRAC3PLUS load):
+   - at3-calls-ids: sceAtracGetAtracID(0), (0x1002), (-1), five times (0x1001), five times (0x1000); then,
+     after all ids are released, ReleaseAtracID of the first again, of -1 and of 6.
+   - at3-calls-unset: an id without data; see a3c_unset. at3-calls-badid: ids -1 and 6; see a3c_badid.
+   - at3-calls-setdata: sceAtracSetData on a new id each; see a3c_setdata.
+   - at3-calls-<cell>-open: the id, SetData, SetLoopNum, then the state words 3 to 14 of a decode record, and
+     the bytes given to SetData. at3-calls-<cell>-d<nn>: sceAtracDecodeData, the samples, the end flag, the
+     remaining frames; GetStreamDataInfo, the write offset in the buffer, the writable bytes, the read offset
+     in the file; GetNextSample and its value; GetNextDecodePosition and its value; GetLoopStatus, the loops
+     left and the status; an FNV-1a hash of the samples. A cell stops two calls after its end.
+     whole   all of the track in memory, no loop in the file;
+     s-all   a buffer of 8 frames, all writable bytes added after each decode;
+     s-part  the same, one frame added once at most one frame remains;
+     s-dry   the same, nothing added until a decode fails;
+     loop0, loop1, loop2, loopn   all in memory, a loop in the file, SetLoopNum 0, 1, 2 and -1;
+     s-loop  a buffer of 8 frames, a loop in the file, SetLoopNum 1.
+   - at3-calls-over: AddStreamData with other counts than asked for; see a3c_over.
+   - at3-calls-reinit<n>: sceAtracReinit(out0, out1), its answer, the ids 0x1000 and then 0x1001 it leaves room
+     for, the error that ends each, and Reinit with one id in use. These cells come last.
+   - at3-calls-done (out0: the record count before it). */
+#define A3C_FRAME 304u
+#define A3C_MAX_FRAMES 24u
+#define A3C_HEADER_MAX 144u
+#define A3C_BUFFER_FRAMES 8u
+#define A3C_NOT_CALLED 0xfffffffeu
+#define A3C_UNTOUCHED 0x5a5a5a5au
+#define A3C_IDS 8
+
+/* PSPSDK's libpspatrac3.a has no stub for sceAtracReinit, so this case links one complete sceAtrac3plus import
+   block of its own, as run_mpeg_ycbcr does for sceMpeg. Library name and version word match libpspatrac3.a;
+   the NIDs are the ones src/rt/nid_names.h names. */
+#define A3C_STUB(nid, name)                                                   \
+    ".set push\n\t.set noreorder\n\t"                                         \
+    ".section .sceStub.text, \"ax\", @progbits\n\t"                          \
+    ".globl " #name "\n\t.type " #name ", @function\n\t"                     \
+    ".ent " #name ", 0\n" #name ":\n\t"                                      \
+    ".word __stub_module_a3c_sceAtrac3plus\n\t.word " #nid "\n\t"          \
+    ".end " #name "\n\t.size " #name ", .-" #name "\n\t"                     \
+    ".section .rodata.sceNid, \"a\"\n\t"                                     \
+    ".word " #nid "\n\t.set pop\n\t"
+__asm__(
+    ".set push\n\t"
+    ".section .rodata.sceResident, \"a\"\n\t"
+    ".word 0\n"
+    "__stub_modulestr_a3c_sceAtrac3plus:\n\t"
+    ".asciz \"sceAtrac3plus\"\n\t"
+    ".align 2\n\t"
+    ".section .lib.stub, \"a\", @progbits\n\t"
+    ".global __stub_module_a3c_sceAtrac3plus\n"
+    "__stub_module_a3c_sceAtrac3plus:\n\t"
+    ".word __stub_modulestr_a3c_sceAtrac3plus\n\t"
+    ".word 0x00090000\n\t"
+    ".word 0x5\n\t"
+    ".word __executable_start\n\t"
+    ".word __executable_start\n\t"
+    ".set pop\n\t"
+    A3C_STUB(0x0E2A73AB, sceAtracSetData)
+    A3C_STUB(0x132F1ECA, sceAtracReinit)
+    A3C_STUB(0x36FAABFB, sceAtracGetNextSample)
+    A3C_STUB(0x5D268707, sceAtracGetStreamDataInfo)
+    A3C_STUB(0x61EB33F5, sceAtracReleaseAtracID)
+    A3C_STUB(0x6A8C3CD5, sceAtracDecodeData)
+    A3C_STUB(0x780F88D1, sceAtracGetAtracID)
+    A3C_STUB(0x7DB31251, sceAtracAddStreamData)
+    A3C_STUB(0x868120B5, sceAtracSetLoopNum)
+    A3C_STUB(0x9AE849A7, sceAtracGetRemainFrame)
+    A3C_STUB(0xE23E3A35, sceAtracGetNextDecodePosition)
+    A3C_STUB(0xFAA4F89B, sceAtracGetLoopStatus)
+    ".text\n");
+int sceAtracSetData(int id, void *data, uint32_t bytes);
+int sceAtracReinit(int at3, int at3plus);
+int sceAtracGetNextSample(int id, uint32_t *samples);
+int sceAtracGetStreamDataInfo(int id, uint32_t *write, uint32_t *writable, uint32_t *read_offset);
+int sceAtracReleaseAtracID(int id);
+int sceAtracDecodeData(int id, void *pcm, uint32_t *samples, uint32_t *end, uint32_t *remain);
+int sceAtracGetAtracID(uint32_t codec);
+int sceAtracAddStreamData(int id, uint32_t bytes);
+int sceAtracSetLoopNum(int id, int loops);
+int sceAtracGetRemainFrame(int id, uint32_t *remain);
+int sceAtracGetNextDecodePosition(int id, uint32_t *position);
+int sceAtracGetLoopStatus(int id, uint32_t *loops, uint32_t *status);
+
+static unsigned char s_a3c_track[A3C_HEADER_MAX + A3C_MAX_FRAMES * A3C_FRAME] __attribute__((aligned(64)));
+static unsigned char s_a3c_buffer[A3C_HEADER_MAX + A3C_MAX_FRAMES * A3C_FRAME] __attribute__((aligned(64)));
+static short s_a3c_pcm[2 * 2048] __attribute__((aligned(64)));
+
+static uint32_t s_a3c_records;
+/* One record: up to 16 words. */
+static void a3c_record(int emulated, const char *case_id, int ok, const uint32_t *out, uint32_t count) {
+    char line[640];
+    int used = snprintf(line, sizeof(line),
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-AT3-004 case_id=%s status=%s result=0x00000000",
+                        case_id, ok ? "PASS" : "SKIP");
+    for (uint32_t i = 0; i < count && used > 0 && used < (int)sizeof(line) - 24; i++) {
+        used += snprintf(line + used, sizeof(line) - (size_t)used, " out%u=0x%08x",
+                         (unsigned int)i, (unsigned int)out[i]);
+    }
+    if (used <= 0 || used >= (int)sizeof(line) - 2) return;
+    line[used++] = '\n';
+    line[used] = '\0';
+    s_a3c_records++;
+    probe_emit_durable(emulated, line, (size_t)used);
+}
+
+static void a3c_put(unsigned char *p, uint32_t v, uint32_t bytes) {
+    for (uint32_t i = 0; i < bytes; i++) p[i] = (unsigned char)(v >> (8u * i));
+}
+
+static void a3c_bits(unsigned char *unit, uint32_t *bit, uint32_t value, uint32_t width) {
+    for (uint32_t i = 0; i < width; i++, (*bit)++)
+        if ((value >> (width - 1u - i)) & 1u) unit[*bit >> 3] |= (unsigned char)(0x80u >> (*bit & 7u));
+}
+
+/* One channel's sound unit: at3_synth_unit's bits (run_at3_synth_sweep), so the same project-made signal. */
+static void a3c_unit(unsigned char *unit, uint32_t tag) {
+    int m[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int amp = (int)(12u + tag % 19u);
+    uint32_t bit = 0u;
+    m[tag % 8u] = ((tag / 8u) & 1u) ? -amp : amp;
+    m[(tag % 8u) ^ 4u] = 6;
+    a3c_bits(unit, &bit, 0x28u, 6u);
+    a3c_bits(unit, &bit, 0u, 15u);
+    a3c_bits(unit, &bit, 1u, 1u);
+    a3c_bits(unit, &bit, 7u, 3u);
+    a3c_bits(unit, &bit, 51u, 6u);
+    for (uint32_t i = 0; i < 8u; i++) a3c_bits(unit, &bit, (uint32_t)m[i] & 0x3fu, 6u);
+}
+
+/* Builds the track; loop_end 0 leaves the smpl chunk out. Returns its bytes. *header: where the frames start. */
+static uint32_t a3c_build(uint32_t frames, uint32_t samples, uint32_t delay, uint32_t loop_start, uint32_t loop_end,
+                          uint32_t *header) {
+    unsigned char *h = s_a3c_track;
+    memset(s_a3c_track, 0, sizeof(s_a3c_track));
+    memcpy(h, "RIFF", 4);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    a3c_put(h + 16, 32u, 4u);
+    a3c_put(h + 20, 0x0270u, 2u);
+    a3c_put(h + 22, 2u, 2u);
+    a3c_put(h + 24, 44100u, 4u);
+    a3c_put(h + 28, 13230u, 4u);
+    a3c_put(h + 32, A3C_FRAME, 2u);
+    a3c_put(h + 36, 14u, 2u);
+    a3c_put(h + 38, 1u, 2u);
+    a3c_put(h + 40, 4096u, 4u);
+    a3c_put(h + 48, 1u, 2u);
+    memcpy(h + 52, "fact", 4);
+    a3c_put(h + 56, 8u, 4u);
+    a3c_put(h + 60, samples, 4u);
+    a3c_put(h + 64, delay, 4u);
+    uint32_t at = 68u;
+    if (loop_end != 0u) {
+        memcpy(h + at, "smpl", 4);
+        a3c_put(h + at + 4u, 60u, 4u);
+        a3c_put(h + at + 8u + 12u, 60u, 4u);
+        a3c_put(h + at + 8u + 28u, 1u, 4u);
+        a3c_put(h + at + 8u + 44u, loop_start, 4u);
+        a3c_put(h + at + 8u + 48u, loop_end, 4u);
+        at += 68u;
+    }
+    memcpy(h + at, "data", 4);
+    a3c_put(h + at + 4u, frames * A3C_FRAME, 4u);
+    at += 8u;
+    a3c_put(h + 4, at + frames * A3C_FRAME - 8u, 4u);
+    for (uint32_t f = 0; f < frames; f++) {
+        a3c_unit(h + at + f * A3C_FRAME, 3u * f + 1u);
+        a3c_unit(h + at + f * A3C_FRAME + A3C_FRAME / 2u, 3u * f + 2u);
+    }
+    *header = at;
+    return at + frames * A3C_FRAME;
+}
+
+static void a3c_fill(uint32_t *w, uint32_t value) {
+    for (uint32_t i = 0; i < 16u; i++) w[i] = value;
+}
+
+/* Words 3 to 14 of a decode record: the state after the call. */
+static void a3c_state(int id, uint32_t *w) {
+    uint32_t write = A3C_UNTOUCHED;
+    for (uint32_t i = 3; i < 15u; i++) w[i] = A3C_UNTOUCHED;
+    w[4] = (uint32_t)sceAtracGetStreamDataInfo(id, &write, &w[6], &w[7]);
+    w[5] = write == A3C_UNTOUCHED ? write : write - (uint32_t)(uintptr_t)s_a3c_buffer;
+    w[8] = (uint32_t)sceAtracGetNextSample(id, &w[9]);
+    w[10] = (uint32_t)sceAtracGetNextDecodePosition(id, &w[11]);
+    w[12] = (uint32_t)sceAtracGetLoopStatus(id, &w[13], &w[14]);
+}
+
+static void a3c_decode(int id, uint32_t *w) {
+    uint32_t samples = A3C_UNTOUCHED, end = A3C_UNTOUCHED, remain = A3C_UNTOUCHED;
+    memset(s_a3c_pcm, 0, sizeof(s_a3c_pcm));
+    const uint32_t rc = (uint32_t)sceAtracDecodeData(id, s_a3c_pcm, &samples, &end, &remain);
+    a3c_state(id, w);
+    w[0] = rc;
+    w[1] = samples;
+    w[2] = end;
+    w[3] = remain;
+    w[15] = 2166136261u;
+    for (uint32_t i = 0; samples <= 2048u && i < samples * 2u; i++) {
+        const uint32_t v = (uint32_t)(uint16_t)s_a3c_pcm[i];
+        w[15] = (w[15] ^ (v & 0xffu)) * 16777619u;
+        w[15] = (w[15] ^ (v >> 8)) * 16777619u;
+    }
+}
+
+/* Gives the library `bytes` more of the track, from the offset it asks for to the place it names. */
+static uint32_t a3c_add(int id, const uint32_t *w, uint32_t bytes, uint32_t track_bytes) {
+    if (w[7] >= track_bytes || w[5] >= sizeof(s_a3c_buffer)) return A3C_NOT_CALLED;
+    if (bytes > track_bytes - w[7]) bytes = track_bytes - w[7];
+    if (bytes > sizeof(s_a3c_buffer) - w[5]) bytes = sizeof(s_a3c_buffer) - w[5];
+    memcpy(s_a3c_buffer + w[5], s_a3c_track + w[7], bytes);
+    sceKernelDcacheWritebackInvalidateAll();
+    return (uint32_t)sceAtracAddStreamData(id, bytes);
+}
+
+static void a3c_ids(int emulated, int ok) {
+    uint32_t w[16];
+    a3c_fill(w, 0u);
+    if (ok) {
+        probe_step(emulated, "at3-calls", "ids");
+        w[0] = (uint32_t)sceAtracGetAtracID(0u);
+        w[1] = (uint32_t)sceAtracGetAtracID(0x1002u);
+        w[2] = (uint32_t)sceAtracGetAtracID(0xffffffffu);
+        for (uint32_t i = 0; i < 5u; i++) w[3u + i] = (uint32_t)sceAtracGetAtracID(0x1001u);
+        for (uint32_t i = 0; i < 5u; i++) w[8u + i] = (uint32_t)sceAtracGetAtracID(0x1000u);
+        for (uint32_t i = 0; i < 13u; i++)
+            if ((int)w[i] >= 0) (void)sceAtracReleaseAtracID((int)w[i]);
+        w[13] = (int)w[3] >= 0 ? (uint32_t)sceAtracReleaseAtracID((int)w[3]) : A3C_NOT_CALLED;
+        w[14] = (uint32_t)sceAtracReleaseAtracID(-1);
+        w[15] = (uint32_t)sceAtracReleaseAtracID(6);
+    }
+    a3c_record(emulated, "at3-calls-ids", ok, w, 16u);
+}
+
+/* The id; GetRemainFrame and its word, GetNextSample and its word, GetStreamDataInfo and its writable bytes,
+   AddStreamData(0) and (304), SetLoopNum(0) and (1), GetNextDecodePosition, GetLoopStatus, DecodeData and its
+   samples, ReleaseAtracID. */
+static void a3c_unset(int emulated, int ok) {
+    uint32_t w[16], x = 0u, y = 0u;
+    a3c_fill(w, ok ? A3C_UNTOUCHED : 0u);
+    if (ok) {
+        probe_step(emulated, "at3-calls", "unset");
+        const int id = sceAtracGetAtracID(0x1001u);
+        w[0] = (uint32_t)id;
+        if (id >= 0) {
+            w[1] = (uint32_t)sceAtracGetRemainFrame(id, &w[2]);
+            w[3] = (uint32_t)sceAtracGetNextSample(id, &w[4]);
+            w[5] = (uint32_t)sceAtracGetStreamDataInfo(id, &x, &w[6], &y);
+            w[7] = (uint32_t)sceAtracAddStreamData(id, 0u);
+            w[8] = (uint32_t)sceAtracAddStreamData(id, A3C_FRAME);
+            w[9] = (uint32_t)sceAtracSetLoopNum(id, 0);
+            w[10] = (uint32_t)sceAtracSetLoopNum(id, 1);
+            w[11] = (uint32_t)sceAtracGetNextDecodePosition(id, &x);
+            w[12] = (uint32_t)sceAtracGetLoopStatus(id, &x, &y);
+            w[13] = (uint32_t)sceAtracDecodeData(id, s_a3c_pcm, &w[14], &x, &y);
+            w[15] = (uint32_t)sceAtracReleaseAtracID(id);
+        }
+    }
+    a3c_record(emulated, "at3-calls-unset", ok, w, 16u);
+}
+
+/* For id -1 and then 6: GetRemainFrame, GetNextSample, GetStreamDataInfo, AddStreamData(0), SetLoopNum(0),
+   SetData, GetNextDecodePosition, DecodeData. */
+static void a3c_badid(int emulated, int ok) {
+    uint32_t w[16], x = 0u, y = 0u, z = 0u, header = 0u;
+    a3c_fill(w, 0u);
+    if (ok) {
+        const uint32_t bytes = a3c_build(6u, 4096u, 1024u, 0u, 0u, &header);
+        probe_step(emulated, "at3-calls", "badid");
+        for (uint32_t i = 0; i < 2u; i++) {
+            const int id = i ? 6 : -1;
+            w[i * 8u] = (uint32_t)sceAtracGetRemainFrame(id, &x);
+            w[i * 8u + 1u] = (uint32_t)sceAtracGetNextSample(id, &x);
+            w[i * 8u + 2u] = (uint32_t)sceAtracGetStreamDataInfo(id, &x, &y, &z);
+            w[i * 8u + 3u] = (uint32_t)sceAtracAddStreamData(id, 0u);
+            w[i * 8u + 4u] = (uint32_t)sceAtracSetLoopNum(id, 0);
+            w[i * 8u + 5u] = (uint32_t)sceAtracSetData(id, s_a3c_track, bytes);
+            w[i * 8u + 6u] = (uint32_t)sceAtracGetNextDecodePosition(id, &x);
+            w[i * 8u + 7u] = (uint32_t)sceAtracDecodeData(id, s_a3c_pcm, &x, &y, &z);
+        }
+    }
+    a3c_record(emulated, "at3-calls-badid", ok, w, 16u);
+}
+
+/* SetData on a new ATRAC3 id: 0, 16, 76 (the header), 76 + 303, 76 + 304, 76 + 608, 76 + 912 bytes of the
+   track, all of it, and 1024 bytes of zeros; all of it on an ATRAC3plus id; then on one
+   id SetData, a decode, SetData again, GetNextDecodePosition and its word, ReleaseAtracID. */
+static void a3c_setdata(int emulated, int ok) {
+    uint32_t w[16], header = 0u;
+    a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+    if (ok) {
+        const uint32_t bytes = a3c_build(8u, 6000u, 1024u, 0u, 0u, &header);
+        const uint32_t sizes[8] = {0u, 16u, header, header + 303u, header + 304u, header + 608u, header + 912u, bytes};
+        memset(s_a3c_buffer, 0, sizeof(s_a3c_buffer));
+        sceKernelDcacheWritebackInvalidateAll();
+        for (uint32_t i = 0; i < 10u; i++) {
+            char step[24];
+            (void)snprintf(step, sizeof(step), "setdata%u", (unsigned int)i);
+            probe_step(emulated, "at3-calls", step);
+            const int id = sceAtracGetAtracID(i == 9u ? 0x1000u : 0x1001u);
+            if (id < 0) continue;
+            w[i] = (uint32_t)sceAtracSetData(id, i == 8u ? s_a3c_buffer : s_a3c_track,
+                                             i < 8u ? sizes[i] : i == 8u ? 1024u : bytes);
+            (void)sceAtracReleaseAtracID(id);
+        }
+        probe_step(emulated, "at3-calls", "setdata-twice");
+        const int id = sceAtracGetAtracID(0x1001u);
+        if (id >= 0) {
+            uint32_t d[16];
+            w[10] = (uint32_t)sceAtracSetData(id, s_a3c_track, bytes);
+            a3c_decode(id, d);
+            w[11] = d[0];
+            w[12] = (uint32_t)sceAtracSetData(id, s_a3c_track, bytes);
+            w[14] = A3C_UNTOUCHED;
+            w[13] = (uint32_t)sceAtracGetNextDecodePosition(id, &w[14]);
+            w[15] = (uint32_t)sceAtracReleaseAtracID(id);
+        }
+    }
+    a3c_record(emulated, "at3-calls-setdata", ok, w, 16u);
+}
+
+enum { A3C_WHOLE, A3C_ALL, A3C_PART, A3C_DRY };
+typedef struct {
+    const char *name;
+    int feed;
+    uint32_t frames, samples, delay, loop_start, loop_end;
+    int loops;            /* SetLoopNum's argument; not called without a loop in the file */
+    uint32_t decodes;
+} A3cPlay;
+static const A3cPlay k_a3c_plays[] = {
+    {"whole", A3C_WHOLE, 6u, 4096u, 1024u, 0u, 0u, 0, 9u},
+    {"s-all", A3C_ALL, 24u, 22000u, 1024u, 0u, 0u, 0, 28u},
+    {"s-part", A3C_PART, 24u, 22000u, 1024u, 0u, 0u, 0, 28u},
+    {"s-dry", A3C_DRY, 24u, 22000u, 1024u, 0u, 0u, 0, 32u},
+    {"loop0", A3C_WHOLE, 10u, 8000u, 1024u, 3072u, 7167u, 0, 12u},
+    {"loop1", A3C_WHOLE, 10u, 8000u, 1024u, 3072u, 7167u, 1, 16u},
+    {"loop2", A3C_WHOLE, 10u, 8000u, 1024u, 3072u, 7167u, 2, 20u},
+    {"loopn", A3C_WHOLE, 10u, 8000u, 1024u, 3072u, 7167u, -1, 16u},
+    {"s-loop", A3C_ALL, 24u, 22000u, 1024u, 5120u, 20479u, 1, 42u},
+};
+#define A3C_PLAYS (sizeof(k_a3c_plays) / sizeof(k_a3c_plays[0]))
+
+static void a3c_play(int emulated, int ok, const A3cPlay *c) {
+    char case_id[40];
+    uint32_t w[16], header = 0u, bytes = 0u;
+    int id = -1, usable = 0, past = 0;
+    a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+    if (ok) {
+        bytes = a3c_build(c->frames, c->samples, c->delay, c->loop_start, c->loop_end, &header);
+        const uint32_t given = c->feed == A3C_WHOLE ? bytes : header + A3C_BUFFER_FRAMES * A3C_FRAME;
+        memset(s_a3c_buffer, 0, sizeof(s_a3c_buffer));
+        memcpy(s_a3c_buffer, s_a3c_track, given);
+        sceKernelDcacheWritebackInvalidateAll();
+        probe_step(emulated, "at3-calls", c->name);
+        id = sceAtracGetAtracID(0x1001u);
+        if (id >= 0) {
+            const uint32_t rc = (uint32_t)sceAtracSetData(id, s_a3c_buffer, given);
+            const uint32_t loop_rc = c->loop_end != 0u || c->feed == A3C_WHOLE
+                                         ? (uint32_t)sceAtracSetLoopNum(id, c->loops) : A3C_NOT_CALLED;
+            usable = (int)rc >= 0;
+            a3c_state(id, w);
+            (void)sceAtracGetRemainFrame(id, &w[3]);
+            w[1] = rc;
+            w[2] = loop_rc;
+        }
+        w[0] = (uint32_t)id;
+        w[15] = given;
+    }
+    (void)snprintf(case_id, sizeof(case_id), "at3-calls-%s-open", c->name);
+    a3c_record(emulated, case_id, ok, w, 16u);
+    for (uint32_t n = 0; n < c->decodes; n++) {
+        a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+        if (usable && past < 3) {
+            (void)snprintf(case_id, sizeof(case_id), "%s-d%02u", c->name, (unsigned int)n);
+            probe_step(emulated, "at3-calls", case_id);
+            a3c_decode(id, w);
+            const int dry = w[0] != 0u;
+            if (past != 0 || (w[0] == 0u && w[2] == 1u) || (dry && c->feed != A3C_DRY)) past++;
+            if (w[4] == 0u && w[6] != 0u && past == 0) {
+                if (c->feed == A3C_ALL || (c->feed == A3C_DRY && dry)) (void)a3c_add(id, w, w[6], bytes);
+                if (c->feed == A3C_PART && w[3] <= 1u) (void)a3c_add(id, w, w[6] < A3C_FRAME ? w[6] : A3C_FRAME, bytes);
+            }
+        }
+        (void)snprintf(case_id, sizeof(case_id), "at3-calls-%s-d%02u", c->name, (unsigned int)n);
+        a3c_record(emulated, case_id, ok, w, 16u);
+    }
+    if (id >= 0) (void)sceAtracReleaseAtracID(id);
+}
+
+/* A buffer of 8 frames with the whole buffer given; words: SetData, AddStreamData(0) and (304) while it is full,
+   three decodes, the writable bytes; AddStreamData of one byte more, the writable bytes; of 0; of 1 byte, the
+   writable bytes; of the rest, the writable bytes; the next decode, its remaining frames; the release. */
+static void a3c_over(int emulated, int ok) {
+    uint32_t w[16], d[16], header = 0u;
+    a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+    if (ok) {
+        const uint32_t bytes = a3c_build(24u, 22000u, 1024u, 0u, 0u, &header);
+        const uint32_t given = header + A3C_BUFFER_FRAMES * A3C_FRAME;
+        memset(s_a3c_buffer, 0, sizeof(s_a3c_buffer));
+        memcpy(s_a3c_buffer, s_a3c_track, given);
+        sceKernelDcacheWritebackInvalidateAll();
+        probe_step(emulated, "at3-calls", "over");
+        const int id = sceAtracGetAtracID(0x1001u);
+        if (id >= 0) {
+            w[0] = (uint32_t)sceAtracSetData(id, s_a3c_buffer, given);
+            if ((int)w[0] >= 0) {
+                w[1] = (uint32_t)sceAtracAddStreamData(id, 0u);
+                w[2] = (uint32_t)sceAtracAddStreamData(id, A3C_FRAME);
+                w[3] = 0u;
+                for (uint32_t i = 0; i < 3u; i++) {
+                    a3c_decode(id, d);
+                    if (d[0] != 0u && w[3] == 0u) w[3] = d[0];
+                }
+                w[4] = d[6];
+                w[5] = (uint32_t)sceAtracAddStreamData(id, d[6] + 1u);
+                a3c_state(id, d);
+                w[6] = d[6];
+                w[7] = (uint32_t)sceAtracAddStreamData(id, 0u);
+                w[8] = a3c_add(id, d, 1u, bytes);
+                a3c_state(id, d);
+                w[9] = d[6];
+                w[10] = a3c_add(id, d, d[6], bytes);
+                a3c_state(id, d);
+                w[11] = d[6];
+                a3c_decode(id, d);
+                w[12] = d[0];
+                w[13] = d[3];
+                w[14] = d[15];
+            }
+            w[15] = (uint32_t)sceAtracReleaseAtracID(id);
+        }
+    }
+    a3c_record(emulated, "at3-calls-over", ok, w, 16u);
+}
+
+static const int k_a3c_reinit[][2] = {{1, 1}, {6, 0}, {0, 3}, {4, 1}, {8, 0}, {0, 0}, {-1, 1}, {2, 2}};
+#define A3C_REINITS (sizeof(k_a3c_reinit) / sizeof(k_a3c_reinit[0]))
+
+/* The last pair is the library's default. */
+static void a3c_reinit(int emulated, int ok, uint32_t n) {
+    char case_id[32];
+    uint32_t w[16];
+    int ids[2 * A3C_IDS];
+    uint32_t held = 0u;
+    a3c_fill(w, ok ? A3C_NOT_CALLED : 0u);
+    (void)snprintf(case_id, sizeof(case_id), "reinit%u", (unsigned int)n);
+    if (ok) {
+        probe_step(emulated, "at3-calls", case_id);
+        w[0] = (uint32_t)k_a3c_reinit[n][0];
+        w[1] = (uint32_t)k_a3c_reinit[n][1];
+        w[2] = (uint32_t)sceAtracReinit(k_a3c_reinit[n][0], k_a3c_reinit[n][1]);
+        for (uint32_t codec = 0; codec < 2u; codec++) {
+            w[3u + 2u * codec] = 0u;
+            for (uint32_t i = 0; i < (uint32_t)A3C_IDS; i++) {
+                const int id = sceAtracGetAtracID(0x1000u + codec);
+                if (id < 0) {
+                    w[4u + 2u * codec] = (uint32_t)id;
+                    break;
+                }
+                ids[held++] = id;
+                w[3u + 2u * codec]++;
+            }
+        }
+        if (held != 0u) w[7] = (uint32_t)sceAtracReinit(1, 1);
+        w[8] = 0u;
+        for (uint32_t i = 0; i < held; i++) {
+            const uint32_t rc = (uint32_t)sceAtracReleaseAtracID(ids[i]);
+            if (rc != 0u && w[8] == 0u) w[8] = rc;
+        }
+    }
+    (void)snprintf(case_id, sizeof(case_id), "at3-calls-reinit%u", (unsigned int)n);
+    a3c_record(emulated, case_id, ok, w, 16u);
+}
+
+static void run_at3_calls(int emulated) {
+    uint32_t load[2];
+    probe_step(emulated, "at3-calls", "load-avcodec");
+    load[0] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(emulated, "at3-calls", "load-atrac3plus");
+    load[1] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    const int ok = load[1] == 0u;
+    a3c_record(emulated, "at3-calls-load", 1, load, 2u);
+    a3c_ids(emulated, ok);
+    a3c_unset(emulated, ok);
+    a3c_badid(emulated, ok);
+    a3c_setdata(emulated, ok);
+    for (uint32_t i = 0; i < A3C_PLAYS; i++) a3c_play(emulated, ok, &k_a3c_plays[i]);
+    a3c_over(emulated, ok);
+    for (uint32_t i = 0; i < A3C_REINITS; i++) a3c_reinit(emulated, ok, i);
+    const uint32_t done[1] = {s_a3c_records};
+    /* PASS: the run completed. It is not a correctness verdict. */
+    a3c_record(emulated, "at3-calls-done", ok, done, 1u);
+    if (ok) {
+        probe_step(emulated, "at3-calls", "unload-atrac3plus");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_ATRAC3PLUS);
+    }
+    if (load[0] == 0u) {
+        probe_step(emulated, "at3-calls", "unload-avcodec");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    probe_step(emulated, "at3-calls", "park");
+    probe_teardown(emulated);
+}
+#endif
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
+/* #6094: sceAudioChangeChannelConfig, sceAudioChangeChannelVolume and sceAudioSetChannelDataLen on a regular
+   channel: their arguments at and past the limits, on a free channel, on an idle one and on one that plays, and
+   how long four blocks take after a change. Everything played is silence.
+
+   Records (test_id PSP-HLE-AUDIO-CHAN-001), the fixed sequence parse_golden registers for audio-chan, 16 words
+   each; a call that is not made reads 0xfffffffe:
+   - audio-chan-free: channel 5 while nothing is reserved: ChangeChannelConfig(0) and (1), ChangeChannelVolume
+     (0x8000, 0x8000) and (0x10000, 0), SetChannelDataLen(64) and (0), GetChannelRestLen; channel 8:
+     Config(0), Volume(0, 0) and (0x10000, 0), DataLen(64) and (0), RestLen; channel -1: Config(0),
+     Volume(0, 0), DataLen(64).
+   - audio-chan-config: the reservation (-1, 1024, stereo), then Config with 0x10, 0, 1, -1, 0x20, 0x11, 0x100, 0.
+   - audio-chan-volume: 14 pairs, see k_ach_volume. audio-chan-len: 15 lengths, see k_ach_len, then 4096.
+   - audio-chan-busy: see run_audio_chan.
+   - audio-chan-time: for (1024, stereo), (2048, stereo), (1024, mono) and (64, stereo) the answers of
+     SetChannelDataLen and ChangeChannelConfig, the last of six blocking outputs, and the microseconds of the
+     last four.
+   - audio-chan-end: the drain, its polls, the release, a second release.
+   - audio-chan-done (out0: the record count before it). */
+#define ACH_NOT_CALLED 0xfffffffeu
+#define ACH_DRAIN_POLLS 500u
+static short s_ach_silence[4096 * 2] __attribute__((aligned(64)));
+
+static uint32_t s_ach_records;
+/* One record: up to 16 words. */
+static void ach_record(int emulated, const char *case_id, int ok, const uint32_t *out, uint32_t count) {
+    char line[640];
+    int used = snprintf(line, sizeof(line),
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=PSP-HLE-AUDIO-CHAN-001 case_id=%s status=%s result=0x00000000",
+                        case_id, ok ? "PASS" : "SKIP");
+    for (uint32_t i = 0; i < count && used > 0 && used < (int)sizeof(line) - 24; i++) {
+        used += snprintf(line + used, sizeof(line) - (size_t)used, " out%u=0x%08x",
+                         (unsigned int)i, (unsigned int)out[i]);
+    }
+    if (used <= 0 || used >= (int)sizeof(line) - 2) return;
+    line[used++] = '\n';
+    line[used] = '\0';
+    s_ach_records++;
+    probe_emit_durable(emulated, line, (size_t)used);
+}
+
+static void ach_fill(uint32_t *w) {
+    for (uint32_t i = 0; i < 16u; i++) w[i] = ACH_NOT_CALLED;
+}
+
+/* Waits until nothing is left to play, for half a second at most. Returns the polls; the last rest goes to
+   *rest. */
+static uint32_t ach_drain(int channel, uint32_t *rest) {
+    uint32_t polls = 0u;
+    for (; polls < ACH_DRAIN_POLLS; polls++) {
+        *rest = (uint32_t)sceAudioGetChannelRestLen(channel);
+        if ((int)*rest <= 0) break;
+        sceKernelDelayThread(1000);
+    }
+    return polls;
+}
+
+static void run_audio_chan(int emulated) {
+    static const int k_config[8] = {0x10, 0, 1, -1, 0x20, 0x11, 0x100, 0};
+    static const int k_ach_volume[14][2] = {{0x8000, 0x8000}, {0, 0}, {0x8001, 0}, {0, 0x8001}, {0xffff, 0xffff},
+                                            {0x10000, 0}, {0, 0x10000}, {-1, 0}, {0, -1}, {-1, -1}, {-0x8000, 0},
+                                            {0x7fffffff, 0}, {1, 0xffff}, {0x8000, 0x8000}};
+    static const int k_ach_len[15] = {64, 0, 63, 65, 128, 16, 32, 0xffc0, 0xffc1, 0xffff, 0x10000, 0x10040, -1, -64,
+                                      0x8000};
+    uint32_t w[16], rest = 0u;
+    ach_fill(w);
+    probe_step(emulated, "audio-chan", "free");
+    w[0] = (uint32_t)sceAudioChangeChannelConfig(5, 0);
+    w[1] = (uint32_t)sceAudioChangeChannelConfig(5, 1);
+    w[2] = (uint32_t)sceAudioChangeChannelVolume(5, 0x8000, 0x8000);
+    w[3] = (uint32_t)sceAudioChangeChannelVolume(5, 0x10000, 0);
+    w[4] = (uint32_t)sceAudioSetChannelDataLen(5, 64);
+    w[5] = (uint32_t)sceAudioSetChannelDataLen(5, 0);
+    w[6] = (uint32_t)sceAudioGetChannelRestLen(5);
+    w[7] = (uint32_t)sceAudioChangeChannelConfig(8, 0);
+    w[8] = (uint32_t)sceAudioChangeChannelVolume(8, 0, 0);
+    w[9] = (uint32_t)sceAudioChangeChannelVolume(8, 0x10000, 0);
+    w[10] = (uint32_t)sceAudioSetChannelDataLen(8, 64);
+    w[11] = (uint32_t)sceAudioSetChannelDataLen(8, 0);
+    w[12] = (uint32_t)sceAudioGetChannelRestLen(8);
+    w[13] = (uint32_t)sceAudioChangeChannelConfig(-1, 0);
+    w[14] = (uint32_t)sceAudioChangeChannelVolume(-1, 0, 0);
+    w[15] = (uint32_t)sceAudioSetChannelDataLen(-1, 64);
+    ach_record(emulated, "audio-chan-free", 1, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, "audio-chan", "config");
+    const int channel = sceAudioChReserve(PSP_AUDIO_NEXT_CHANNEL, 1024, PSP_AUDIO_FORMAT_STEREO);
+    const int ok = channel >= 0;
+    w[0] = (uint32_t)channel;
+    for (uint32_t i = 0; ok && i < 8u; i++) w[1u + i] = (uint32_t)sceAudioChangeChannelConfig(channel, k_config[i]);
+    ach_record(emulated, "audio-chan-config", ok, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, "audio-chan", "volume");
+    for (uint32_t i = 0; ok && i < 14u; i++)
+        w[i] = (uint32_t)sceAudioChangeChannelVolume(channel, k_ach_volume[i][0], k_ach_volume[i][1]);
+    ach_record(emulated, "audio-chan-volume", ok, w, 16u);
+
+    ach_fill(w);
+    probe_step(emulated, "audio-chan", "len");
+    for (uint32_t i = 0; ok && i < 15u; i++) w[i] = (uint32_t)sceAudioSetChannelDataLen(channel, k_ach_len[i]);
+    if (ok) w[15] = (uint32_t)sceAudioSetChannelDataLen(channel, 4096);
+    ach_record(emulated, "audio-chan-len", ok, w, 16u);
+
+    /* 4096 samples a block, 93 ms: an output, the rest, the three calls (mono, full volume, 1024 samples), the
+       rest; a second output, the rest, the three calls (stereo, full volume, 4096 samples); a third output, the
+       rest; the drain's polls, the rest after it. */
+    ach_fill(w);
+    if (ok) {
+        probe_step(emulated, "audio-chan", "busy");
+        w[0] = (uint32_t)sceAudioOutput(channel, 0x8000, s_ach_silence);
+        w[1] = (uint32_t)sceAudioGetChannelRestLen(channel);
+        w[2] = (uint32_t)sceAudioChangeChannelConfig(channel, PSP_AUDIO_FORMAT_MONO);
+        w[3] = (uint32_t)sceAudioChangeChannelVolume(channel, 0x8000, 0x8000);
+        w[4] = (uint32_t)sceAudioSetChannelDataLen(channel, 1024);
+        w[5] = (uint32_t)sceAudioGetChannelRestLen(channel);
+        w[6] = (uint32_t)sceAudioOutput(channel, 0x8000, s_ach_silence);
+        w[7] = (uint32_t)sceAudioGetChannelRestLen(channel);
+        w[8] = (uint32_t)sceAudioChangeChannelConfig(channel, PSP_AUDIO_FORMAT_STEREO);
+        w[9] = (uint32_t)sceAudioChangeChannelVolume(channel, 0x8000, 0x8000);
+        w[10] = (uint32_t)sceAudioSetChannelDataLen(channel, 4096);
+        w[11] = (uint32_t)sceAudioOutput(channel, 0x8000, s_ach_silence);
+        w[12] = (uint32_t)sceAudioGetChannelRestLen(channel);
+        w[13] = ach_drain(channel, &rest);
+        w[14] = rest;
+    }
+    ach_record(emulated, "audio-chan-busy", ok, w, 16u);
+
+    static const int k_time[4][2] = {{1024, PSP_AUDIO_FORMAT_STEREO}, {2048, PSP_AUDIO_FORMAT_STEREO},
+                                     {1024, PSP_AUDIO_FORMAT_MONO}, {64, PSP_AUDIO_FORMAT_STEREO}};
+    ach_fill(w);
+    for (uint32_t i = 0; ok && i < 4u; i++) {
+        char step[16];
+        (void)snprintf(step, sizeof(step), "time%u", (unsigned int)i);
+        probe_step(emulated, "audio-chan", step);
+        w[4u * i] = (uint32_t)sceAudioSetChannelDataLen(channel, k_time[i][0]);
+        w[4u * i + 1u] = (uint32_t)sceAudioChangeChannelConfig(channel, k_time[i][1]);
+        uint32_t start = 0u;
+        for (uint32_t n = 0; n < 6u; n++) {
+            w[4u * i + 2u] = (uint32_t)sceAudioOutputBlocking(channel, 0x8000, s_ach_silence);
+            if (n == 1u) start = sceKernelGetSystemTimeLow();
+        }
+        w[4u * i + 3u] = sceKernelGetSystemTimeLow() - start;
+        (void)ach_drain(channel, &rest);
+    }
+    ach_record(emulated, "audio-chan-time", ok, w, 16u);
+
+    ach_fill(w);
+    if (ok) {
+        probe_step(emulated, "audio-chan", "end");
+        w[1] = ach_drain(channel, &w[0]);
+        w[2] = (uint32_t)sceAudioChRelease(channel);
+        w[3] = (uint32_t)sceAudioChRelease(channel);
+    }
+    ach_record(emulated, "audio-chan-end", ok, w, 16u);
+    const uint32_t done[1] = {s_ach_records};
+    /* PASS: the run completed. It is not a correctness verdict. */
+    ach_record(emulated, "audio-chan-done", ok, done, 1u);
+    probe_step(emulated, "audio-chan", "park");
+    probe_teardown(emulated);
+}
+#endif
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV_SET || \
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
+#include <pspsascore.h>
+#include <psputility_avmodules.h>
+/* #3413, #5864: what the SAS effects answer to a sound, sample by sample, so that they can be built from it.
+   Made-up sounds only: one sample of 0x7000 (a click), a small one, 252 samples of 0x1000, a level that stays.
+   They go to the effect send. Nothing is compared on the console: status PASS means the calls ran and were
+   recorded, SKIP the same shape when SASCORE does not load.
+
+   sas-rev (224): the click through no effect and through each effect type, once sent left, once sent right.
+   sas-rev-set (225): the delay and the feedback, the effect volume, the dry and wet switches, a click one sample
+   later, a small click, a short level, a loud one, a type set while the effect sounds, and last the noise at all
+   64 clock values.
+
+   sas-voice (226): no effect; a voice at pitches between two samples, volumes that round, envelopes of every curve, and
+   what is heard around a pause, a key-off, a second key-on, a sound's end and a change of pitch, volume or sound.
+
+   The case ends in time: no cell starts more than SAS_REV_TIME_US after the first one (it is then recorded with
+   0xfffffffd in out1), a cell runs at most 640 grains, and there is no wait.
+
+   Records (test_id PSP-SAS-009 for sas-rev, PSP-SAS-010 for sas-rev-set, PSP-SAS-012 for sas-voice), the fixed sequence parse_golden registers:
+   - <case>-load (4 words: AVCODEC load, SASCORE load, init, grain).
+   - <case>-<cell> (16 words): the first set-up answer that is not 0 and which call gave it (1 init, 2 SetVoice,
+     3 SetVolume, 4 the envelope, 5 RevType, 6 RevParam, 7 RevEVOL, 8 RevVON, 9 KeyOn, 10 the change), the first
+     __sceSasCore answer that is not 0, the first and the last frame that is not 0 on either side (0xffffffff:
+     none), the bit of the stream where the cell's samples start, the frames that follow there, the largest
+     magnitude left (low) and right (high), and the FNV-1a hashes of the eight parts of the cell's grains, over the
+     frames as words, left low and right high. A cell runs 256 grains, the loud one 64. For sas-voice the hashes are
+     over the whole cell (out8) and out9 to out15 are the answers of its changes, see k_sas_voice_cells.
+   - sas-voice-<cell>-h (64 words): the envelope height after every grain, or after every k-th for a long cell.
+   - sas-rev-set-noise-<value> (16 words): the same first three words, the changes seen, the frames run, and the
+     frame of each of the first 11 changes of the left sample (0xffffffff: not seen).
+   - <case>-s<nnnn> (64 words each): the stream, 32 bits a word, the first bit highest. It holds the cells' frames in
+     blocks of 32: for the left and then for the right side a width in 5 bits and 32 samples of so many bits, two's
+     complement; width 0 is silence. The width 17 stands for whole blocks of silence on both sides, 8 bits with their
+     number less one follow. Frames that no longer fit the stream are left out, see the frame count of the cell.
+   - <case>-done (out0: the record count before it). */
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV
+#define SAS_REV_CASE "sas-rev"
+#define SAS_REV_TEST_ID "PSP-SAS-009"
+#define SAS_REV_STREAM_RECORDS 1200u
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
+#define SAS_REV_CASE "sas-voice"
+#define SAS_REV_TEST_ID "PSP-SAS-012"
+#define SAS_REV_STREAM_RECORDS 832u
+#else
+#define SAS_REV_CASE "sas-rev-set"
+#define SAS_REV_TEST_ID "PSP-SAS-010"
+#define SAS_REV_STREAM_RECORDS 640u
+#endif
+#define SAS_REV_GRAIN 256u
+#define SAS_REV_WORDS 16u
+#define SAS_REV_STREAM_WORDS 64u
+#define SAS_REV_BLOCK 32u
+#define SAS_REV_BLOCK_BITS (13u + 2u * (5u + 16u * SAS_REV_BLOCK))
+#define SAS_REV_BITS (SAS_REV_STREAM_RECORDS * SAS_REV_STREAM_WORDS * 32u)
+#define SAS_REV_VAG_BLOCKS 64u
+#define SAS_REV_TIME_US 170000000u
+#define SAS_REV_LATE 0xfffffffdu
+#define SAS_REV_NONE 0xffffffffu
+#define SAS_REV_BATCH 4u
+#define SAS_REV_LINE_MAX 1300u
+_Static_assert(sizeof("NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_REV_TEST_ID " case_id= status=SKIP "
+                      "result=0x00000000") + 40u + SAS_REV_STREAM_WORDS * sizeof(" out63=0x00000000") + 2u
+                   <= SAS_REV_LINE_MAX, "a sas-rev record fits its part of the line buffer");
+
+static SceSasCore s_sas_rev_core __attribute__((aligned(64)));
+static unsigned char s_sas_rev_vag[SAS_REV_VAG_BLOCKS * 16u] __attribute__((aligned(64)));
+static short s_sas_rev_out[SAS_REV_GRAIN * 2u] __attribute__((aligned(64)));
+static uint32_t s_sas_rev_stream[SAS_REV_STREAM_RECORDS * SAS_REV_STREAM_WORDS];
+static uint32_t s_sas_rev_bits, s_sas_rev_records, s_sas_rev_start, s_sas_rev_zero_blocks;
+static char s_sas_rev_lines[SAS_REV_BATCH * SAS_REV_LINE_MAX];
+static uint32_t s_sas_rev_used, s_sas_rev_batched;
+
+static void sas_rev_flush(int emulated) {
+    if (s_sas_rev_used != 0u) probe_emit_durable(emulated, s_sas_rev_lines, s_sas_rev_used);
+    s_sas_rev_used = s_sas_rev_batched = 0u;
+}
+
+/* Adds one record to the batch, which goes out when it is full or at the next flush. */
+static void sas_rev_record(int emulated, const char *case_id, int ok, const uint32_t *out, uint32_t count) {
+    char *line = s_sas_rev_lines + s_sas_rev_used;
+    int used = snprintf(line, SAS_REV_LINE_MAX,
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_REV_TEST_ID " case_id=%s "
+                        "status=%s result=0x00000000", case_id, ok ? "PASS" : "SKIP");
+    if (used <= 0) return;
+    for (uint32_t i = 0; i < count && (uint32_t)used < SAS_REV_LINE_MAX - 24u; i++) {
+        memcpy(line + used, " out", 4);
+        used += 4;
+        if (i >= 10u) line[used++] = (char)('0' + i / 10u);
+        line[used++] = (char)('0' + i % 10u);
+        memcpy(line + used, "=0x", 3);
+        used += 3;
+        for (int shift = 28; shift >= 0; shift -= 4) line[used++] = "0123456789abcdef"[(out[i] >> shift) & 15u];
+    }
+    line[used++] = '\n';
+    line[used] = '\0';
+    s_sas_rev_used += (uint32_t)used;
+    s_sas_rev_records++;
+    if (++s_sas_rev_batched == SAS_REV_BATCH) sas_rev_flush(emulated);
+}
+
+static void sas_rev_send_stream(int emulated, int ok) {
+    char case_id[40];
+    for (uint32_t r = 0; r < SAS_REV_STREAM_RECORDS; r++) {
+        (void)snprintf(case_id, sizeof(case_id), SAS_REV_CASE "-s%04u", (unsigned int)r);
+        sas_rev_record(emulated, case_id, ok, s_sas_rev_stream + r * SAS_REV_STREAM_WORDS, SAS_REV_STREAM_WORDS);
+    }
+}
+
+static void sas_rev_put(uint32_t value, uint32_t bits) {
+    for (uint32_t i = bits; i-- > 0u; s_sas_rev_bits++)
+        if ((value >> i) & 1u) s_sas_rev_stream[s_sas_rev_bits / 32u] |= 0x80000000u >> (s_sas_rev_bits % 32u);
+}
+
+static void sas_rev_put_silence(void) {
+    while (s_sas_rev_zero_blocks != 0u) {
+        const uint32_t n = s_sas_rev_zero_blocks > 256u ? 256u : s_sas_rev_zero_blocks;
+        sas_rev_put(17u, 5u);
+        sas_rev_put(n - 1u, 8u);
+        s_sas_rev_zero_blocks -= n;
+    }
+}
+
+/* One block of 32 frames. Returns 0 when the stream has no room for it. */
+static int sas_rev_put_block(const short *frames) {
+    uint32_t width[2] = {0u, 0u};
+    if (SAS_REV_BITS - s_sas_rev_bits < SAS_REV_BLOCK_BITS + 64u) return 0;
+    for (uint32_t side = 0; side < 2u; side++) {
+        for (uint32_t f = 0; f < SAS_REV_BLOCK; f++) {
+            const int v = frames[2u * f + side];
+            uint32_t bits = v != 0 ? 1u : 0u;
+            for (int m = v < 0 ? ~v : v; m != 0; m >>= 1) bits++;
+            if (v == -1) bits = 1u;
+            if (bits > width[side]) width[side] = bits;
+        }
+    }
+    if (width[0] == 0u && width[1] == 0u) {
+        s_sas_rev_zero_blocks++;
+        return 1;
+    }
+    sas_rev_put_silence();
+    for (uint32_t side = 0; side < 2u; side++) {
+        sas_rev_put(width[side], 5u);
+        for (uint32_t f = 0; width[side] != 0u && f < SAS_REV_BLOCK; f++)
+            sas_rev_put((uint32_t)(int)frames[2u * f + side] & ((1u << width[side]) - 1u), width[side]);
+    }
+    return 1;
+}
+
+#if PSP_ORACLE_CASE != PSP_ORACLE_CASE_SAS_VOICE
+enum { SAS_REV_CLICK, SAS_REV_CLICK_LATER, SAS_REV_SMALL, SAS_REV_LEVEL, SAS_REV_LOUD };
+/* Filter 0: with shift 0 a nibble n gives n << 12, with shift 4 n << 8. The low nibble of a byte comes first. */
+static void sas_rev_sound(int sound) {
+    memset(s_sas_rev_vag, 0, sizeof(s_sas_rev_vag));
+    if (sound == SAS_REV_CLICK) s_sas_rev_vag[2] = 0x07;
+    if (sound == SAS_REV_CLICK_LATER) s_sas_rev_vag[2] = 0x70;
+    if (sound == SAS_REV_SMALL) {
+        s_sas_rev_vag[0] = 0x04;
+        s_sas_rev_vag[2] = 0x01;
+    }
+    for (uint32_t b = 0; b < (sound == SAS_REV_LEVEL ? 9u : sound == SAS_REV_LOUD ? SAS_REV_VAG_BLOCKS : 0u); b++) {
+        if (sound == SAS_REV_LOUD)
+            s_sas_rev_vag[b * 16u + 1u] = b == 0u ? 0x06 : (b + 1u == SAS_REV_VAG_BLOCKS ? 0x03 : 0x00);
+        memset(s_sas_rev_vag + b * 16u + 2u, sound == SAS_REV_LOUD ? 0x77 : 0x11, 14u);
+    }
+    sceKernelDcacheWritebackInvalidateAll();
+}
+#endif
+
+/* The first answer that is not 0 goes to w[0], its number to w[1]. */
+static void sas_rev_note(uint32_t *w, uint32_t step, int rc) {
+    if (rc != 0 && w[0] == 0u) {
+        w[0] = (uint32_t)rc;
+        w[1] = step;
+    }
+}
+
+static int sas_rev_init(void) {
+    return __sceSasInit(&s_sas_rev_core, (int)SAS_REV_GRAIN, 32, PSP_SAS_OUTPUTMODE_STEREO, PSP_SAS_SAMPLE_RATE);
+}
+
+#if PSP_ORACLE_CASE != PSP_ORACLE_CASE_SAS_VOICE
+/* The envelope held at its top, as sas-key does. The first failing answer, or 0. */
+static int sas_rev_envelope(void) {
+    int rc = __sceSasSetADSRmode(&s_sas_rev_core, 0, PSP_SAS_ADSR_EVERYTHING,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_INCREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE);
+    if (rc == 0) {
+        rc = __sceSasSetADSR(&s_sas_rev_core, 0, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0x00100000, 0,
+                             0x00040000);
+    }
+    if (rc == 0) rc = __sceSasSetSL(&s_sas_rev_core, 0, 0x40000000);
+    return rc;
+}
+#endif
+
+static int sas_rev_late(void) { return sceKernelGetSystemTimeLow() - s_sas_rev_start > SAS_REV_TIME_US; }
+
+#if PSP_ORACLE_CASE != PSP_ORACLE_CASE_SAS_VOICE
+enum { SAS_REV_KEEP, SAS_REV_SAME_TYPE, SAS_REV_OTHER_TYPE, SAS_REV_DRY_AFTER };   /* after eight grains */
+typedef struct {
+    const char *name;
+    int type, delay, feedback, evol_l, evol_r, dry, wet, vol_l, vol_r, send_l, send_r, sound;
+    uint32_t frames;
+    int change;
+} SasRevCell;
+
+static void sas_rev_cell(int emulated, int ok, const SasRevCell *c) {
+    char case_id[56];
+    uint32_t w[SAS_REV_WORDS];
+    const uint32_t grains = c->sound == SAS_REV_LOUD ? 64u : 256u;
+    int most[2] = {0, 0}, room = 1;
+    memset(w, 0, sizeof(w));
+    if (ok && sas_rev_late()) {
+        w[1] = SAS_REV_LATE;
+    } else if (ok) {
+        sas_rev_flush(emulated);
+        probe_step(emulated, SAS_REV_CASE, c->name);
+        sas_rev_sound(c->sound);
+        sas_rev_note(w, 1u, sas_rev_init());
+        sas_rev_note(w, 2u, __sceSasSetVoice(&s_sas_rev_core, 0, s_sas_rev_vag, (int)sizeof(s_sas_rev_vag),
+                                            c->sound == SAS_REV_LOUD));
+        sas_rev_note(w, 3u, __sceSasSetVolume(&s_sas_rev_core, 0, c->vol_l, c->vol_r, c->send_l, c->send_r));
+        sas_rev_note(w, 4u, sas_rev_envelope());
+        sas_rev_note(w, 5u, __sceSasRevType(&s_sas_rev_core, (PspSasEffectTypes)c->type));
+        sas_rev_note(w, 6u, __sceSasRevParam(&s_sas_rev_core, c->delay, c->feedback));
+        sas_rev_note(w, 7u, __sceSasRevEVOL(&s_sas_rev_core, c->evol_l, c->evol_r));
+        sas_rev_note(w, 8u, __sceSasRevVON(&s_sas_rev_core, c->dry, c->wet));
+        sas_rev_note(w, 9u, __sceSasSetKeyOn(&s_sas_rev_core, 0));
+        w[3] = w[4] = SAS_REV_NONE;
+        w[5] = s_sas_rev_bits;
+        for (uint32_t i = 8u; i < 16u; i++) w[i] = 2166136261u;
+        for (uint32_t g = 0; g < grains; g++) {
+            if (g == 8u && c->change == SAS_REV_SAME_TYPE)
+                sas_rev_note(w, 10u, __sceSasRevType(&s_sas_rev_core, (PspSasEffectTypes)c->type));
+            if (g == 8u && c->change == SAS_REV_OTHER_TYPE)
+                sas_rev_note(w, 10u, __sceSasRevType(&s_sas_rev_core, PSP_SAS_EFFECT_TYPE_ROOM));
+            if (g == 8u && c->change == SAS_REV_DRY_AFTER) sas_rev_note(w, 10u, __sceSasRevVON(&s_sas_rev_core, 1, 0));
+            const int rc = __sceSasCore(&s_sas_rev_core, s_sas_rev_out);
+            if (rc != 0 && w[2] == 0u) w[2] = (uint32_t)rc;
+            for (uint32_t f = 0; f < SAS_REV_GRAIN; f++) {
+                const int l = s_sas_rev_out[2u * f], r = s_sas_rev_out[2u * f + 1u];
+                uint32_t *hash = &w[8u + g * 8u / grains];
+                *hash = (*hash ^ ((uint32_t)(uint16_t)l | (uint32_t)(uint16_t)r << 16)) * 16777619u;
+                if (l == 0 && r == 0) continue;
+                if (w[3] == SAS_REV_NONE) w[3] = g * SAS_REV_GRAIN + f;
+                w[4] = g * SAS_REV_GRAIN + f;
+                if ((l < 0 ? -l : l) > most[0]) most[0] = l < 0 ? -l : l;
+                if ((r < 0 ? -r : r) > most[1]) most[1] = r < 0 ? -r : r;
+            }
+            for (uint32_t b = 0; b < SAS_REV_GRAIN / SAS_REV_BLOCK && w[6] < c->frames; b++) {
+                room = room && sas_rev_put_block(s_sas_rev_out + 2u * SAS_REV_BLOCK * b);
+                if (!room) break;
+                w[6] += SAS_REV_BLOCK;
+            }
+        }
+        sas_rev_put_silence();
+        w[7] = (uint32_t)most[0] | (uint32_t)most[1] << 16;
+    }
+    (void)snprintf(case_id, sizeof(case_id), SAS_REV_CASE "-%s", c->name);
+    sas_rev_record(emulated, case_id, ok, w, SAS_REV_WORDS);
+    sas_rev_flush(emulated);
+}
+
+#endif
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV
+/* Only the effect is heard; the delay and the feedback are 64. */
+#define SAS_REV_AB(name, type, frames)                                                                              \
+    {name "-l", type, 64, 64, 0x1000, 0x1000, 0, 1, 0, 0, 0x1000, 0, SAS_REV_CLICK, frames, SAS_REV_KEEP},           \
+    {name "-r", type, 64, 64, 0x1000, 0x1000, 0, 1, 0, 0, 0, 0x1000, SAS_REV_CLICK, frames, SAS_REV_KEEP}
+static const SasRevCell k_sas_rev_cells[] = {
+    {"off", -1, 64, 64, 0x1000, 0x1000, 0, 1, 0, 0, 0x1000, 0x0800, SAS_REV_CLICK, 1024u, SAS_REV_KEEP},
+    SAS_REV_AB("t0", 0, 6144u), SAS_REV_AB("t1", 1, 6144u), SAS_REV_AB("t2", 2, 6144u), SAS_REV_AB("t6", 6, 32768u),
+    SAS_REV_AB("t7", 7, 32768u), SAS_REV_AB("t8", 8, 8192u), SAS_REV_AB("t4", 4, 12288u), SAS_REV_AB("t3", 3, 12288u),
+    SAS_REV_AB("t5", 5, 12288u),
+};
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
+#define SAS_VOICE_PCM_SAMPLES 512u
+static short s_sas_voice_pcm[SAS_VOICE_PCM_SAMPLES] __attribute__((aligned(64)));
+static unsigned char s_sas_voice_flat[SAS_REV_VAG_BLOCKS * 16u] __attribute__((aligned(64)));
+
+/* The sounds: a VAG of 64 blocks that goes round, its nibbles from a generator, every fifth block with the next of
+   the predictors 0 to 4; the first 10 blocks of it, played once; a level of 0x7000 that goes round; 512 samples of PCM
+   from the same generator, once round from sample 200 and once played once (300 samples). */
+enum { SAS_VOICE_VAG, SAS_VOICE_VAG_ONCE, SAS_VOICE_FLAT, SAS_VOICE_PCM, SAS_VOICE_PCM_ONCE, SAS_VOICE_NOISE };
+static uint32_t s_sas_voice_seed;
+static uint32_t sas_voice_random(void) {
+    s_sas_voice_seed = s_sas_voice_seed * 1103515245u + 12345u;
+    return s_sas_voice_seed >> 16;
+}
+
+static void sas_voice_sounds(void) {
+    s_sas_voice_seed = 5653u;
+    for (uint32_t b = 0; b < SAS_REV_VAG_BLOCKS; b++) {
+        unsigned char *random = s_sas_rev_vag + b * 16u, *flat = s_sas_voice_flat + b * 16u;
+        const unsigned char mark = b == 0u ? 0x06 : (b + 1u == SAS_REV_VAG_BLOCKS ? 0x03 : 0x00);
+        random[0] = (unsigned char)((b / 5u % 5u) << 4 | (b / 5u % 5u != 0u ? 3u : 1u));
+        flat[0] = 0x00;
+        random[1] = flat[1] = mark;
+        for (uint32_t i = 2u; i < 16u; i++) {
+            random[i] = (unsigned char)sas_voice_random();
+            flat[i] = 0x77;
+        }
+    }
+    for (uint32_t i = 0; i < SAS_VOICE_PCM_SAMPLES; i++) s_sas_voice_pcm[i] = (short)sas_voice_random();
+    sceKernelDcacheWritebackInvalidateAll();
+}
+
+static int sas_voice_set(int voice, int sound) {
+    if (sound == SAS_VOICE_VAG)
+        return __sceSasSetVoice(&s_sas_rev_core, voice, s_sas_rev_vag, (int)sizeof(s_sas_rev_vag), 1);
+    if (sound == SAS_VOICE_VAG_ONCE) return __sceSasSetVoice(&s_sas_rev_core, voice, s_sas_rev_vag, 160, 0);
+    if (sound == SAS_VOICE_FLAT)
+        return __sceSasSetVoice(&s_sas_rev_core, voice, s_sas_voice_flat, (int)sizeof(s_sas_voice_flat), 1);
+    if (sound == SAS_VOICE_PCM)
+        return __sceSasSetVoicePCM(&s_sas_rev_core, voice, s_sas_voice_pcm, (int)SAS_VOICE_PCM_SAMPLES, 200);
+    if (sound == SAS_VOICE_PCM_ONCE) return __sceSasSetVoicePCM(&s_sas_rev_core, voice, s_sas_voice_pcm, 300, -1);
+    return __sceSasSetNoise(&s_sas_rev_core, voice, 56);
+}
+
+/* What is done to voice 0 before a grain, or to voice 1 where it says so. */
+enum { SAS_VOICE_END, SAS_VOICE_PAUSE, SAS_VOICE_RESUME, SAS_VOICE_OFF, SAS_VOICE_ON, SAS_VOICE_PITCH, SAS_VOICE_LEVEL,
+       SAS_VOICE_SOUND, SAS_VOICE_SECOND };
+typedef struct {
+    unsigned char grain, what;
+    unsigned short value;
+} SasVoiceStep;
+
+/* The curves and rates of the four phases and the sustain level; attack 9 stands for SetSimpleADSR with the two words. */
+typedef struct {
+    int curve[4], rate[4], level;
+} SasVoiceEnvelope;
+static const SasVoiceEnvelope k_sas_voice_envelopes[] = {
+    {{0, 1, 1, 1}, {0x40000000, 0x00100000, 0, 0x00200000}, 0x40000000},          /* 0: held at the top */
+    {{0, 1, 1, 1}, {0x40000000, 0x01000000, 0, 0x00200000}, 0x12345678},          /* 1: held at an odd height */
+    {{2, 1, 1, 1}, {0x00180000, 0x00100000, 0, 0x00200000}, 0x40000000},          /* 2: a bent attack */
+    {{4, 1, 1, 1}, {0x00800000, 0x00100000, 0, 0x00200000}, 0x40000000},          /* 3: an exponential attack */
+    {{0, 3, 3, 3}, {0x40000000, 0x00800000, 0x00200000, 0x00800000}, 0x20000000}, /* 4: exponential falls */
+    {{0, 1, 0, 3}, {0x40000000, 0x40000000, 0x00080000, 0x00080000}, 0x10000000}, /* 5: rises in the sustain */
+    {{0, 5, 5, 5}, {0x40000000, 0x30000000, 0x18000000, 0x08000000}, 0x20000000}, /* 6: direct heights */
+    {{9, 0, 0, 0}, {0x30fb, 0x102c, 0, 0}, 0},                                    /* 7: pair p1 of sas-adsr */
+};
+
+typedef struct {
+    const char *name;
+    int sound, pitch, left, right, envelope;
+    uint32_t grains, every, frames;   /* `every`: a height after so many grains */
+    SasVoiceStep steps[7];
+} SasVoiceCell;
+#define SAS_VOICE_PLAIN(name, sound, pitch) {name, sound, pitch, 0x1000, 0, 0, 6u, 1u, 1536u, {{0u, 0u, 0u}}}
+#define SAS_VOICE_CURVE(name, envelope, grains, every, ...)                                                         \
+    {name, SAS_VOICE_FLAT, 0x1000, 0x1000, 0, envelope, grains, every, 4096u, {__VA_ARGS__}}
+#define SAS_VOICE_CHANGE(name, sound, ...) {name, sound, 0x1000, 0x1000, 0, 0, 10u, 1u, 2560u, {__VA_ARGS__}}
+static const SasVoiceCell k_sas_voice_cells[] = {
+    SAS_VOICE_PLAIN("vag-p1000", SAS_VOICE_VAG, 0x1000), SAS_VOICE_PLAIN("vag-p0333", SAS_VOICE_VAG, 0x0333),
+    SAS_VOICE_PLAIN("vag-p0800", SAS_VOICE_VAG, 0x0800), SAS_VOICE_PLAIN("vag-p0fff", SAS_VOICE_VAG, 0x0fff),
+    SAS_VOICE_PLAIN("vag-p1001", SAS_VOICE_VAG, 0x1001), SAS_VOICE_PLAIN("vag-p1800", SAS_VOICE_VAG, 0x1800),
+    SAS_VOICE_PLAIN("vag-p2a00", SAS_VOICE_VAG, 0x2a00), SAS_VOICE_PLAIN("vag-p3abc", SAS_VOICE_VAG, 0x3abc),
+    SAS_VOICE_PLAIN("vag-p4000", SAS_VOICE_VAG, 0x4000),
+    SAS_VOICE_PLAIN("pcm-p1000", SAS_VOICE_PCM, 0x1000), SAS_VOICE_PLAIN("pcm-p0555", SAS_VOICE_PCM, 0x0555),
+    SAS_VOICE_PLAIN("pcm-p0c00", SAS_VOICE_PCM, 0x0c00), SAS_VOICE_PLAIN("pcm-p1800", SAS_VOICE_PCM, 0x1800),
+    SAS_VOICE_PLAIN("once-vag-p1000", SAS_VOICE_VAG_ONCE, 0x1000), SAS_VOICE_PLAIN("once-vag-p0555", SAS_VOICE_VAG_ONCE, 0x0555),
+    SAS_VOICE_PLAIN("once-vag-p1800", SAS_VOICE_VAG_ONCE, 0x1800), SAS_VOICE_PLAIN("once-pcm-p1000", SAS_VOICE_PCM_ONCE, 0x1000),
+    SAS_VOICE_PLAIN("once-pcm-p0c00", SAS_VOICE_PCM_ONCE, 0x0c00),
+    {"volume-odd", SAS_VOICE_VAG, 0x1000, 0x0333, -0x0333, 0, 3u, 1u, 768u, {{0u, 0u, 0u}}},
+    {"volume-small", SAS_VOICE_VAG, 0x1000, 1, -1, 0, 3u, 1u, 768u, {{0u, 0u, 0u}}},
+    {"volume-height", SAS_VOICE_VAG, 0x1000, 0x0fff, -0x0abc, 1, 4u, 1u, 1024u, {{0u, 0u, 0u}}},
+    SAS_VOICE_CURVE("curve-bent", 2, 32u, 1u, {24u, SAS_VOICE_OFF, 0u}),
+    SAS_VOICE_CURVE("curve-exp-attack", 3, 32u, 1u, {24u, SAS_VOICE_OFF, 0u}),
+    SAS_VOICE_CURVE("curve-exp-falls", 4, 64u, 1u, {40u, SAS_VOICE_OFF, 0u}),
+    SAS_VOICE_CURVE("curve-rise-exp-release", 5, 512u, 8u, {8u, SAS_VOICE_OFF, 0u}),
+    SAS_VOICE_CURVE("curve-direct", 6, 16u, 1u, {8u, SAS_VOICE_OFF, 0u}),
+    SAS_VOICE_CURVE("curve-p1", 7, 1024u, 16u, {200u, SAS_VOICE_OFF, 0u}),
+    SAS_VOICE_CHANGE("pause", SAS_VOICE_VAG, {2u, SAS_VOICE_PAUSE, 0u}, {4u, SAS_VOICE_RESUME, 0u}, {6u, SAS_VOICE_PAUSE, 0u},
+                     {6u, SAS_VOICE_RESUME, 0u}),
+    SAS_VOICE_CHANGE("pause-flat", SAS_VOICE_FLAT, {2u, SAS_VOICE_PAUSE, 0u}, {4u, SAS_VOICE_RESUME, 0u}),
+    SAS_VOICE_CHANGE("pause-release", SAS_VOICE_FLAT, {2u, SAS_VOICE_OFF, 0u}, {3u, SAS_VOICE_PAUSE, 0u},
+                     {5u, SAS_VOICE_RESUME, 0u}),
+    SAS_VOICE_CHANGE("off", SAS_VOICE_VAG, {2u, SAS_VOICE_OFF, 0u}, {3u, SAS_VOICE_OFF, 0u}),
+    SAS_VOICE_CHANGE("again-in-release", SAS_VOICE_VAG, {2u, SAS_VOICE_OFF, 0u}, {3u, SAS_VOICE_ON, 0u}),
+    SAS_VOICE_CHANGE("again-at-once", SAS_VOICE_VAG, {2u, SAS_VOICE_OFF, 0u}, {2u, SAS_VOICE_ON, 0u}),
+    SAS_VOICE_CHANGE("again-after-end", SAS_VOICE_VAG_ONCE, {4u, SAS_VOICE_ON, 0u}, {5u, SAS_VOICE_OFF, 0u},
+                     {5u, SAS_VOICE_ON, 0u}),
+    SAS_VOICE_CHANGE("pitch", SAS_VOICE_VAG, {2u, SAS_VOICE_PITCH, 0x0900u}, {4u, SAS_VOICE_PITCH, 0u},
+                     {5u, SAS_VOICE_PITCH, 0x1700u}, {7u, SAS_VOICE_PITCH, 0x1000u}),
+    SAS_VOICE_CHANGE("volume", SAS_VOICE_FLAT, {2u, SAS_VOICE_LEVEL, 0x0400u}, {4u, SAS_VOICE_LEVEL, 0u},
+                     {5u, SAS_VOICE_LEVEL, 0x1000u}),
+    SAS_VOICE_CHANGE("sound-vag", SAS_VOICE_VAG, {2u, SAS_VOICE_SOUND, SAS_VOICE_VAG_ONCE}, {4u, SAS_VOICE_OFF, 0u},
+                     {5u, SAS_VOICE_ON, 0u}),
+    SAS_VOICE_CHANGE("sound-pcm", SAS_VOICE_VAG, {2u, SAS_VOICE_SOUND, SAS_VOICE_PCM_ONCE}, {4u, SAS_VOICE_ON, 0u}),
+    SAS_VOICE_CHANGE("sound-over-pcm", SAS_VOICE_PCM, {2u, SAS_VOICE_SOUND, SAS_VOICE_VAG_ONCE}, {4u, SAS_VOICE_ON, 0u}),
+    SAS_VOICE_CHANGE("two-flat", SAS_VOICE_FLAT, {2u, SAS_VOICE_SECOND, SAS_VOICE_FLAT}),
+    SAS_VOICE_CHANGE("two-noise", SAS_VOICE_NOISE, {2u, SAS_VOICE_SECOND, SAS_VOICE_NOISE}, {5u, SAS_VOICE_OFF, 0u},
+                     {5u, SAS_VOICE_ON, 0u}, {7u, SAS_VOICE_PAUSE, 0u}, {8u, SAS_VOICE_RESUME, 0u}),
+};
+
+static int sas_voice_envelope(int voice, const SasVoiceEnvelope *e) {
+    if (e->curve[0] == 9) return __sceSasSetSimpleADSR(&s_sas_rev_core, voice, (uint32_t)e->rate[0], (uint32_t)e->rate[1]);
+    int rc = __sceSasSetADSRmode(&s_sas_rev_core, voice, PSP_SAS_ADSR_EVERYTHING, (PspSasADSRCurveModes)e->curve[0],
+                                 (PspSasADSRCurveModes)e->curve[1], (PspSasADSRCurveModes)e->curve[2],
+                                 (PspSasADSRCurveModes)e->curve[3]);
+    if (rc == 0) {
+        rc = __sceSasSetADSR(&s_sas_rev_core, voice, PSP_SAS_ADSR_EVERYTHING, e->rate[0], e->rate[1], e->rate[2],
+                             e->rate[3]);
+    }
+    if (rc == 0) rc = __sceSasSetSL(&s_sas_rev_core, voice, e->level);
+    return rc;
+}
+
+static int sas_voice_step(const SasVoiceStep *s) {
+    const int value = (int)s->value;
+    switch (s->what) {
+    case SAS_VOICE_PAUSE: return __sceSasSetPause(&s_sas_rev_core, 1, 1);
+    case SAS_VOICE_RESUME: return __sceSasSetPause(&s_sas_rev_core, 1, 0);
+    case SAS_VOICE_OFF: return __sceSasSetKeyOff(&s_sas_rev_core, 0);
+    case SAS_VOICE_ON: return __sceSasSetKeyOn(&s_sas_rev_core, 0);
+    case SAS_VOICE_PITCH: return __sceSasSetPitch(&s_sas_rev_core, 0, value);
+    case SAS_VOICE_LEVEL: return __sceSasSetVolume(&s_sas_rev_core, 0, value, 0, 0, 0);
+    case SAS_VOICE_SOUND: return sas_voice_set(0, value);
+    default: break;
+    }
+    /* A second voice, heard on both sides where it is a level and on the right alone where it is noise. */
+    int rc = sas_voice_set(1, value);
+    if (rc == 0) rc = __sceSasSetVolume(&s_sas_rev_core, 1, value == SAS_VOICE_FLAT ? 0x1000 : 0, 0x1000, 0, 0);
+    if (rc == 0) rc = sas_voice_envelope(1, &k_sas_voice_envelopes[0]);
+    if (rc == 0) rc = __sceSasSetKeyOn(&s_sas_rev_core, 1);
+    return rc;
+}
+
+static void sas_voice_cell(int emulated, int ok, const SasVoiceCell *c) {
+    static uint32_t heights[SAS_REV_STREAM_WORDS];
+    char case_id[56];
+    uint32_t w[SAS_REV_WORDS];
+    int most[2] = {0, 0}, room = 1;
+    memset(w, 0, sizeof(w));
+    memset(heights, 0, sizeof(heights));
+    if (ok && sas_rev_late()) {
+        w[1] = SAS_REV_LATE;
+    } else if (ok) {
+        uint32_t next = 0;
+        sas_rev_flush(emulated);
+        probe_step(emulated, SAS_REV_CASE, c->name);
+        sas_rev_note(w, 1u, sas_rev_init());
+        sas_rev_note(w, 2u, sas_voice_set(0, c->sound));
+        sas_rev_note(w, 3u, __sceSasSetVolume(&s_sas_rev_core, 0, c->left, c->right, 0, 0));
+        sas_rev_note(w, 4u, sas_voice_envelope(0, &k_sas_voice_envelopes[c->envelope]));
+        sas_rev_note(w, 5u, __sceSasSetPitch(&s_sas_rev_core, 0, c->pitch));
+        sas_rev_note(w, 9u, __sceSasSetKeyOn(&s_sas_rev_core, 0));
+        w[3] = w[4] = SAS_REV_NONE;
+        w[5] = s_sas_rev_bits;
+        w[8] = 2166136261u;
+        for (uint32_t g = 0; g < c->grains; g++) {
+            for (; next < 7u && c->steps[next].what != SAS_VOICE_END && c->steps[next].grain == g; next++)
+                w[9u + next] = (uint32_t)sas_voice_step(&c->steps[next]);
+            const int rc = __sceSasCore(&s_sas_rev_core, s_sas_rev_out);
+            if (rc != 0 && w[2] == 0u) w[2] = (uint32_t)rc;
+            if ((g + 1u) % c->every == 0u && g / c->every < SAS_REV_STREAM_WORDS)
+                heights[g / c->every] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_rev_core, 0);
+            for (uint32_t f = 0; f < SAS_REV_GRAIN; f++) {
+                const int l = s_sas_rev_out[2u * f], r = s_sas_rev_out[2u * f + 1u];
+                w[8] = (w[8] ^ ((uint32_t)(uint16_t)l | (uint32_t)(uint16_t)r << 16)) * 16777619u;
+                if (l == 0 && r == 0) continue;
+                if (w[3] == SAS_REV_NONE) w[3] = g * SAS_REV_GRAIN + f;
+                w[4] = g * SAS_REV_GRAIN + f;
+                if ((l < 0 ? -l : l) > most[0]) most[0] = l < 0 ? -l : l;
+                if ((r < 0 ? -r : r) > most[1]) most[1] = r < 0 ? -r : r;
+            }
+            for (uint32_t b = 0; b < SAS_REV_GRAIN / SAS_REV_BLOCK && w[6] < c->frames; b++) {
+                room = room && sas_rev_put_block(s_sas_rev_out + 2u * SAS_REV_BLOCK * b);
+                if (!room) break;
+                w[6] += SAS_REV_BLOCK;
+            }
+        }
+        sas_rev_put_silence();
+        w[7] = (uint32_t)most[0] | (uint32_t)most[1] << 16;
+    }
+    (void)snprintf(case_id, sizeof(case_id), SAS_REV_CASE "-%s", c->name);
+    sas_rev_record(emulated, case_id, ok, w, SAS_REV_WORDS);
+    (void)snprintf(case_id, sizeof(case_id), SAS_REV_CASE "-%s-h", c->name);
+    sas_rev_record(emulated, case_id, ok, heights, SAS_REV_STREAM_WORDS);
+    sas_rev_flush(emulated);
+}
+#else
+#define SAS_REV_PAR(name, type, delay, feedback)                                                                    \
+    {name, type, delay, feedback, 0x1000, 0x1000, 0, 1, 0, 0, 0x1000, 0x0800, SAS_REV_CLICK, 32768u, SAS_REV_KEEP}
+#define SAS_REV_PARS(t, type)                                                                                       \
+    SAS_REV_PAR(t "-d000-f000", type, 0, 0), SAS_REV_PAR(t "-d000-f064", type, 0, 64),                              \
+    SAS_REV_PAR(t "-d000-f127", type, 0, 127), SAS_REV_PAR(t "-d001-f000", type, 1, 0),                             \
+    SAS_REV_PAR(t "-d001-f064", type, 1, 64), SAS_REV_PAR(t "-d001-f127", type, 1, 127),                            \
+    SAS_REV_PAR(t "-d032-f000", type, 32, 0), SAS_REV_PAR(t "-d032-f064", type, 32, 64),                            \
+    SAS_REV_PAR(t "-d032-f127", type, 32, 127), SAS_REV_PAR(t "-d064-f000", type, 64, 0),                           \
+    SAS_REV_PAR(t "-d064-f127", type, 64, 127), SAS_REV_PAR(t "-d127-f000", type, 127, 0),                          \
+    SAS_REV_PAR(t "-d127-f064", type, 127, 64), SAS_REV_PAR(t "-d127-f127", type, 127, 127)
+/* No samples, the hashes tell whether the delay and the feedback matter: compare with <type>-l of sas-rev. */
+#define SAS_REV_ANY(t, type)                                                                                        \
+    {t "-any-low", type, 0, 0, 0x1000, 0x1000, 0, 1, 0, 0, 0x1000, 0, SAS_REV_CLICK, 0u, SAS_REV_KEEP},               \
+    {t "-any-high", type, 127, 127, 0x1000, 0x1000, 0, 1, 0, 0, 0x1000, 0, SAS_REV_CLICK, 0u, SAS_REV_KEEP}
+#define SAS_REV_SWITCH(name, type, dry, wet)                                                                        \
+    {name, type, 64, 64, 0x1000, 0x1000, dry, wet, 0x1000, 0x0800, 0x1000, 0, SAS_REV_CLICK, 1536u, SAS_REV_KEEP}
+#define SAS_REV_LIKE(name, type, evol_l, evol_r, right, sound, frames, change)                                      \
+    {name, type, 64, 64, evol_l, evol_r, 0, 1, 0, 0, 0x1000, right, sound, frames, change}
+static const SasRevCell k_sas_rev_cells[] = {
+    SAS_REV_PARS("t6", 6), SAS_REV_PARS("t7", 7),
+    SAS_REV_ANY("t0", 0), SAS_REV_ANY("t1", 1), SAS_REV_ANY("t2", 2), SAS_REV_ANY("t3", 3), SAS_REV_ANY("t4", 4),
+    SAS_REV_ANY("t5", 5), SAS_REV_ANY("t8", 8),
+    SAS_REV_LIKE("evol-half", 0, 0x0800, 0x0400, 0, SAS_REV_CLICK, 2048u, SAS_REV_KEEP),
+    SAS_REV_LIKE("evol-left", 0, 0x1000, 0, 0, SAS_REV_CLICK, 2048u, SAS_REV_KEEP),
+    SAS_REV_LIKE("evol-one", 0, 1, 1, 0, SAS_REV_CLICK, 2048u, SAS_REV_KEEP),
+    SAS_REV_SWITCH("switch-t0-none", 0, 0, 0), SAS_REV_SWITCH("switch-t0-dry", 0, 1, 0),
+    SAS_REV_SWITCH("switch-t0-wet", 0, 0, 1), SAS_REV_SWITCH("switch-t0-both", 0, 1, 1),
+    SAS_REV_SWITCH("switch-off-none", -1, 0, 0), SAS_REV_SWITCH("switch-off-dry", -1, 1, 0),
+    SAS_REV_SWITCH("switch-off-wet", -1, 0, 1), SAS_REV_SWITCH("switch-off-both", -1, 1, 1),
+    SAS_REV_LIKE("later-t0", 0, 0x1000, 0x1000, 0, SAS_REV_CLICK_LATER, 3072u, SAS_REV_KEEP),
+    SAS_REV_LIKE("later-t4", 4, 0x1000, 0x1000, 0, SAS_REV_CLICK_LATER, 3072u, SAS_REV_KEEP),
+    SAS_REV_LIKE("later-t6", 6, 0x1000, 0x1000, 0, SAS_REV_CLICK_LATER, 8192u, SAS_REV_KEEP),
+    SAS_REV_LIKE("small-t0", 0, 0x1000, 0x1000, 0, SAS_REV_SMALL, 4096u, SAS_REV_KEEP),
+    SAS_REV_LIKE("small-t4", 4, 0x1000, 0x1000, 0, SAS_REV_SMALL, 4096u, SAS_REV_KEEP),
+    SAS_REV_LIKE("level-t0", 0, 0x1000, 0x1000, 0, SAS_REV_LEVEL, 4096u, SAS_REV_KEEP),
+    SAS_REV_LIKE("level-t4", 4, 0x1000, 0x1000, 0, SAS_REV_LEVEL, 4096u, SAS_REV_KEEP),
+    SAS_REV_LIKE("level-t8", 8, 0x1000, 0x1000, 0, SAS_REV_LEVEL, 4096u, SAS_REV_KEEP),
+    SAS_REV_LIKE("again-t4", 4, 0x1000, 0x1000, 0, SAS_REV_CLICK, 4096u, SAS_REV_SAME_TYPE),
+    SAS_REV_LIKE("other-t4", 4, 0x1000, 0x1000, 0, SAS_REV_CLICK, 4096u, SAS_REV_OTHER_TYPE),
+    SAS_REV_LIKE("dry-t4", 4, 0x1000, 0x1000, 0, SAS_REV_CLICK, 4096u, SAS_REV_DRY_AFTER),
+    SAS_REV_LIKE("loud-t0", 0, 0x1000, 0x1000, 0x1000, SAS_REV_LOUD, 4096u, SAS_REV_KEEP),
+};
+
+static void sas_rev_noise(int emulated, int ok, int value) {
+    char case_id[56];
+    uint32_t w[SAS_REV_WORDS];
+    memset(w, 0, sizeof(w));
+    for (uint32_t i = 5u; ok && i < SAS_REV_WORDS; i++) w[i] = SAS_REV_NONE;
+    if (ok && sas_rev_late()) {
+        w[1] = SAS_REV_LATE;
+    } else if (ok) {
+        int last = 0;
+        if (value % 8 == 0) {
+            sas_rev_flush(emulated);
+            (void)snprintf(case_id, sizeof(case_id), "noise-%02d", value);
+            probe_step(emulated, SAS_REV_CASE, case_id);
+        }
+        sas_rev_note(w, 1u, sas_rev_init());
+        sas_rev_note(w, 2u, __sceSasSetNoise(&s_sas_rev_core, 0, value));
+        sas_rev_note(w, 3u, __sceSasSetVolume(&s_sas_rev_core, 0, 0x1000, 0x1000, 0, 0));
+        sas_rev_note(w, 4u, sas_rev_envelope());
+        sas_rev_note(w, 9u, __sceSasSetKeyOn(&s_sas_rev_core, 0));
+        for (uint32_t g = 0; g < 640u && w[3] < 11u; g++) {
+            const int rc = __sceSasCore(&s_sas_rev_core, s_sas_rev_out);
+            if (rc != 0 && w[2] == 0u) w[2] = (uint32_t)rc;
+            for (uint32_t f = 0; f < SAS_REV_GRAIN; f++, w[4]++) {
+                const int v = s_sas_rev_out[2u * f];
+                if (v != last && w[3]++ < 11u) w[4u + w[3]] = w[4];
+                last = v;
+            }
+        }
+    }
+    (void)snprintf(case_id, sizeof(case_id), SAS_REV_CASE "-noise-%02d", value);
+    sas_rev_record(emulated, case_id, ok, w, SAS_REV_WORDS);
+}
+#endif
+
+static void run_sas_rev(int emulated) {
+    uint32_t load[4] = {0u, 0u, 0u, 0u};
+    probe_step(emulated, SAS_REV_CASE, "load-avcodec");
+    load[0] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(emulated, SAS_REV_CASE, "load-sascore");
+    load[1] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_SASCORE);
+    const int sascore_ok = load[1] == 0u;
+    if (sascore_ok) {
+        probe_step(emulated, SAS_REV_CASE, "init");
+        load[2] = (uint32_t)sas_rev_init();
+        load[3] = (uint32_t)__sceSasGetGrain(&s_sas_rev_core);
+    }
+    s_sas_rev_start = sceKernelGetSystemTimeLow();
+    sas_rev_record(emulated, SAS_REV_CASE "-load", 1, load, 4u);
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
+    sas_voice_sounds();
+    for (uint32_t i = 0; i < sizeof(k_sas_voice_cells) / sizeof(k_sas_voice_cells[0]); i++)
+        sas_voice_cell(emulated, sascore_ok, &k_sas_voice_cells[i]);
+#else
+    for (uint32_t i = 0; i < sizeof(k_sas_rev_cells) / sizeof(k_sas_rev_cells[0]); i++)
+        sas_rev_cell(emulated, sascore_ok, &k_sas_rev_cells[i]);
+#endif
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV_SET
+    for (int value = 63; value >= 0; value--) sas_rev_noise(emulated, sascore_ok, value);
+#endif
+    sas_rev_flush(emulated);
+    probe_step(emulated, SAS_REV_CASE, "stream");
+    sas_rev_send_stream(emulated, sascore_ok);
+    const uint32_t done[1] = {s_sas_rev_records};
+    /* PASS: the run completed. It is not a correctness verdict. */
+    sas_rev_record(emulated, SAS_REV_CASE "-done", sascore_ok, done, 1u);
+    sas_rev_flush(emulated);
+    /* Unload what this case loaded, newest first, as sas-key does. No SAS call follows. */
+    if (sascore_ok) {
+        probe_step(emulated, SAS_REV_CASE, "unload-sascore");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_SASCORE);
+    }
+    if (load[0] == 0u) {
+        probe_step(emulated, SAS_REV_CASE, "unload-avcodec");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    probe_step(emulated, SAS_REV_CASE, "park");
+    probe_teardown(emulated);
+}
+#endif
+
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #include <psputility_avmodules.h>
 /* #286 (W-LLE-1): the words the firmware's own Media Engine boundary writes, so hle_videocodec.c can
@@ -15598,6 +17922,21 @@ int main(int argc, char *argv[]) {
     run_sas_adsr(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_MIX
     run_sas_mix(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_KEY
+    run_sas_key(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_NEXT
+    run_sas_next(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_OFF
+    run_sas_off(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REST
+    run_sas_rest(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AT3_CALLS
+    run_at3_calls(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
+    run_audio_chan(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV_SET || \
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
+    run_sas_rev(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
     run_vcodec_words(emulated); /* ends in probe_teardown, which parks until modstop */
 #else

@@ -542,6 +542,33 @@ CASE_ID = 152
 # 155: the #2135/#2054 SAS volume, WithMix and pitch cells (probe.c, run_sas_mix).
 else ifeq ($(CASE),sas-mix)
 CASE_ID = 155
+# 218: #5651, a SAS voice whose sound is set while its key is down (probe.c, run_sas_key).
+else ifeq ($(CASE),sas-key)
+CASE_ID = 218
+# 219: #5651, what comes after a VAG set over a playing VAG (probe.c, run_sas_next).
+else ifeq ($(CASE),sas-next)
+CASE_ID = 219
+# 220: #5651, a key-off on a voice that is off, released, paused or without a sound (probe.c, run_sas_off).
+else ifeq ($(CASE),sas-off)
+CASE_ID = 220
+# 221: #6094, #5864, SAS noise, pitch limits, pause, effects and argument limits (probe.c, run_sas_rest).
+else ifeq ($(CASE),sas-rest)
+CASE_ID = 221
+# 222: #6094, the sceAtrac calls a game streams and loops with (probe.c, run_at3_calls).
+else ifeq ($(CASE),at3-calls)
+CASE_ID = 222
+# 223: #6094, format, volume and length changes of a regular audio channel (probe.c, run_audio_chan).
+else ifeq ($(CASE),audio-chan)
+CASE_ID = 223
+# 224 and 225: #3413, #5864, the samples of the SAS effects and their settings, and the noise clock (probe.c,
+# run_sas_rev).
+else ifeq ($(CASE),sas-rev)
+CASE_ID = 224
+else ifeq ($(CASE),sas-rev-set)
+CASE_ID = 225
+# 226: #1296, #5653, one SAS voice sample by sample (probe.c, run_sas_rev).
+else ifeq ($(CASE),sas-voice)
+CASE_ID = 226
 # 160: the #286 Media Engine boundary words: sceVideocodec, sceMpegbase and sceAudiocodec
 # CheckNeedMem on synthetic input (probe.c, run_vcodec_words).
 else ifeq ($(CASE),vcodec-words)
@@ -1205,6 +1232,33 @@ endif
 # #2135, #2054: the SAS volume and pitch probe links the same stubs.
 ifeq ($(CASE),sas-mix)
 LIBS += -lpspsascore -lpsputility
+endif
+# #5651: the SAS key probe links the same stubs.
+ifeq ($(CASE),sas-key)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-next)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-off)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-rest)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-rev)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-rev-set)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-voice)
+LIBS += -lpspsascore -lpsputility
+endif
+# #6094: at3-calls carries its own sceAtrac3plus import block (probe.c) and links only the utility stubs.
+ifeq ($(CASE),at3-calls)
+LIBS += -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceAtrac3plus=0x0E2A73AB,0x132F1ECA,0x36FAABFB,0x5D268707,0x61EB33F5,0x6A8C3CD5,0x780F88D1,0x7DB31251,0x868120B5,0x9AE849A7,0xE23E3A35,0xFAA4F89B
 endif
 # Fake-success audit: the OSK calls live in libpsputility; the volatile-memory calls are in SuspendForUser.
 ifeq ($(CASE),fake-success)

@@ -4041,6 +4041,155 @@ _register_campaign_probe(
     "sas-mix", "PSP-SAS-003", {case: (4 if case == "sas-mix-load" else 16) for case in SAS_MIX_CASES},
 )
 
+# sas-key (218, probe.c): #5651, a SAS voice whose sound is set while its key is down. The cells are
+# probe.c's k_sas_key_cells table, in order; every record is 16 words but the 4-word load record.
+SAS_KEY_CELLS = ("play-vag", "play-pcm", "wait-vag", "wait-core-vag")
+SAS_KEY_CASES = (
+    "sas-key-load",
+    *(f"sas-key-{cell}-{part}" for cell in SAS_KEY_CELLS for part in ("calls", "set", "key")),
+)
+_register_campaign_probe(
+    "sas-key", "PSP-SAS-005", {case: (4 if case == "sas-key-load" else 16) for case in SAS_KEY_CASES},
+)
+
+# sas-next (219, probe.c): #5651, what comes after a VAG set over a playing VAG. The cells are
+# probe.c's k_sas_next_cells table, in order; every record is 16 words but the 4-word load record.
+SAS_NEXT_CELLS = ("loop", "end")
+SAS_NEXT_CASES = (
+    "sas-next-load",
+    *(f"sas-next-{cell}-{part}" for cell in SAS_NEXT_CELLS
+      for part in ("calls", "before", "seta", "setb", "key")),
+)
+_register_campaign_probe(
+    "sas-next", "PSP-SAS-006",
+    {case: (4 if case == "sas-next-load" else 16) for case in SAS_NEXT_CASES},
+)
+
+# sas-off (220, probe.c): #5651, a key-off on a voice that is off, released, paused or without a sound. The
+# cells are probe.c's k_sas_off_cells table, in order; every record is 16 words but the 4-word load record.
+SAS_OFF_CELLS = ("never", "pcm", "release", "paused", "bare", "wait-core")
+SAS_OFF_CASES = ("sas-off-load", *(f"sas-off-{cell}" for cell in SAS_OFF_CELLS))
+_register_campaign_probe(
+    "sas-off", "PSP-SAS-007", {case: (4 if case == "sas-off-load" else 16) for case in SAS_OFF_CASES},
+)
+
+# sas-rest (221, probe.c): #6094 and #5864, in run_sas_rest's order; every record is 16 words but the 4-word
+# load record.
+SAS_REST_ARGS = ("mode", "noise", "pitch", "simple", "revvon", "revevol", "revparam", "revtype")
+SAS_REST_NOISE = (0, 1, 8, 16, 24, 32, 40, 48, 56, 63)
+SAS_REST_PITCH = ("max", "one", "stop", "zero")
+SAS_REST_REV = ("off", *(f"t{t}" for t in range(9)), "again")
+SAS_REST_CASES = (
+    "sas-rest-load",
+    *(f"sas-rest-args-{group}" for group in SAS_REST_ARGS),
+    *(f"sas-rest-noise-{value:02d}-{part}" for value in SAS_REST_NOISE
+      for part in ("calls", *(f"s{n}" for n in range(8)))),
+    "sas-rest-pause-calls", *(f"sas-rest-pause-w{n}" for n in range(6)),
+    *(f"sas-rest-pitch-{cell}-{part}" for cell in SAS_REST_PITCH
+      for part in ("calls", *(f"w{n}" for n in range(6)))),
+    *(f"sas-rest-rev-{cell}-{part}" for cell in SAS_REST_REV
+      for part in ("calls", *(f"p{n}" for n in range(8)))),
+)
+_register_campaign_probe(
+    "sas-rest", "PSP-SAS-008", {case: (4 if case == "sas-rest-load" else 16) for case in SAS_REST_CASES},
+)
+
+# at3-calls (222, probe.c): #6094, in run_at3_calls' order; the plays are k_a3c_plays' names and decode counts.
+AT3_CALLS_PLAYS = (("whole", 9), ("s-all", 28), ("s-part", 28), ("s-dry", 32), ("loop0", 12), ("loop1", 16),
+                   ("loop2", 20), ("loopn", 16), ("s-loop", 42))
+AT3_CALLS_CASES = (
+    "at3-calls-load",
+    *(f"at3-calls-{cell}" for cell in ("ids", "unset", "badid", "setdata")),
+    *(f"at3-calls-{play}-{part}" for play, decodes in AT3_CALLS_PLAYS
+      for part in ("open", *(f"d{n:02d}" for n in range(decodes)))),
+    "at3-calls-over",
+    *(f"at3-calls-reinit{n}" for n in range(8)),
+)
+_register_campaign_probe(
+    "at3-calls", "PSP-AT3-004", {case: (2 if case == "at3-calls-load" else 16) for case in AT3_CALLS_CASES},
+)
+
+# audio-chan (223, probe.c): #6094, in run_audio_chan's order.
+AUDIO_CHAN_CASES = tuple(f"audio-chan-{cell}" for cell in ("free", "config", "volume", "len", "busy", "time", "end"))
+_register_campaign_probe("audio-chan", "PSP-HLE-AUDIO-CHAN-001", dict.fromkeys(AUDIO_CHAN_CASES, 16))
+
+# sas-rev and sas-rev-set (224 and 225, probe.c): #3413 and #5864, in run_sas_rev's order. A cell has 16 words, a piece
+# of the packed sample stream 64.
+SAS_REV_CELLS = ("off", *(f"t{t}-{side}" for t in (0, 1, 2, 6, 7, 8, 4, 3, 5) for side in "lr"))
+SAS_REV_STREAM_RECORDS = 1200
+SAS_REV_SET_CELLS = (
+    *(f"t{t}-d{delay:03d}-f{feedback:03d}" for t in (6, 7)
+      for delay in (0, 1, 32, 64, 127) for feedback in (0, 64, 127) if (delay, feedback) != (64, 64)),
+    *(f"t{t}-any-{end}" for t in (0, 1, 2, 3, 4, 5, 8) for end in ("low", "high")),
+    "evol-half", "evol-left", "evol-one",
+    *(f"switch-{kind}-{on}" for kind in ("t0", "off") for on in ("none", "dry", "wet", "both")),
+    "later-t0", "later-t4", "later-t6", "small-t0", "small-t4", "level-t0", "level-t4", "level-t8",
+    "again-t4", "other-t4", "dry-t4", "loud-t0",
+    *(f"noise-{value:02d}" for value in range(63, -1, -1)),
+)
+SAS_REV_SET_STREAM_RECORDS = 640
+
+# sas-voice (226): one voice without an effect, in the same form, with a record of heights beside each cell.
+SAS_VOICE_CELLS = (
+    "vag-p1000", "vag-p0333", "vag-p0800", "vag-p0fff", "vag-p1001", "vag-p1800", "vag-p2a00", "vag-p3abc",
+    "vag-p4000", "pcm-p1000", "pcm-p0555", "pcm-p0c00", "pcm-p1800", "once-vag-p1000", "once-vag-p0555",
+    "once-vag-p1800", "once-pcm-p1000", "once-pcm-p0c00", "volume-odd", "volume-small", "volume-height",
+    "curve-bent", "curve-exp-attack", "curve-exp-falls", "curve-rise-exp-release", "curve-direct", "curve-p1",
+    "pause", "pause-flat", "pause-release", "off", "again-in-release", "again-at-once", "again-after-end",
+    "pitch", "volume", "sound-vag", "sound-pcm", "sound-over-pcm", "two-flat", "two-noise",
+)
+SAS_VOICE_STREAM_RECORDS = 832
+
+
+def _sas_rev_counts(case: str, cells: Sequence[str], stream_records: int) -> dict[str, int]:
+    return {f"{case}-load": 4, **{f"{case}-{cell}": 16 for cell in cells},
+            **{f"{case}-s{n:04d}": 64 for n in range(stream_records)}}
+
+
+_register_campaign_probe("sas-rev", "PSP-SAS-009", _sas_rev_counts("sas-rev", SAS_REV_CELLS, SAS_REV_STREAM_RECORDS))
+_register_campaign_probe(
+    "sas-rev-set", "PSP-SAS-010", _sas_rev_counts("sas-rev-set", SAS_REV_SET_CELLS, SAS_REV_SET_STREAM_RECORDS)
+)
+_register_campaign_probe("sas-voice", "PSP-SAS-012", {
+    "sas-voice-load": 4,
+    **{f"sas-voice-{cell}{part}": count for cell in SAS_VOICE_CELLS for part, count in (("", 16), ("-h", 64))},
+    **{f"sas-voice-s{n:04d}": 64 for n in range(SAS_VOICE_STREAM_RECORDS)},
+})
+
+
+def sas_rev_frames(words: Sequence[int], start_bit: int, frames: int) -> list[tuple[int, int]]:
+    """Unpacks ``frames`` stereo frames from the sample stream of sas-rev, sas-rev-set or sas-voice (see run_sas_rev)."""
+    bit = start_bit
+
+    def take(count: int) -> int:
+        nonlocal bit
+        value = 0
+        for _ in range(count):
+            if bit >= len(words) * 32:
+                raise ProtocolError("sas-rev: the sample stream ends inside a cell")
+            value = value << 1 | (words[bit // 32] >> (31 - bit % 32)) & 1
+            bit += 1
+        return value
+
+    out: list[tuple[int, int]] = []
+    while len(out) < frames:
+        width = take(5)
+        if width == 17:
+            out.extend([(0, 0)] * (32 * (take(8) + 1)))
+            continue
+        sides = []
+        for side in range(2):
+            if side:
+                width = take(5)
+            if width > 16:
+                raise ProtocolError(f"sas-rev: a sample cannot have {width} bits")
+            raw = [take(width) for _ in range(32)]
+            sides.append([value - (1 << width) if width and value >> (width - 1) else value for value in raw])
+        out.extend(zip(*sides, strict=True))
+    if len(out) != frames:
+        raise ProtocolError("sas-rev: a run of silence goes past the cell")
+    return out
+
 # sas-adsr (152, probe.c): the #1296 envelope heights. probe.c's k_sas_adsr_pairs (9 SimpleADSR
 # pairs, 1024 grains each), k_sas_adsr_mode_rows (32 SetADSRmode rows, 16 grains each) and
 # k_sas_adsr_runs (name and on + off grains), in order; heights are 16 per record.

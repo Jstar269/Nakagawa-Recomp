@@ -4068,7 +4068,8 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {240, 241, 242, 243, 244, 245}
                          | {230, 231, 232, 233, 234, 236}
                          | {275, 276, 277, 278, 279, 1275}
-                         | {281},
+                         | {281}
+                         | {218, 219, 220, 221, 222, 223, 224, 225, 226},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -4097,6 +4098,38 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("sas-adsr"), "152")
         self.assertEqual(routes.get("sas-mix"), "155")
         self.assertEqual(routes.get("vcodec-words"), "160")
+        self.assertEqual(routes.get("sas-key"), "218")
+        self.assertEqual(routes.get("sas-next"), "219")
+        self.assertEqual(routes.get("sas-off"), "220")
+        self.assertEqual(routes.get("sas-rest"), "221")
+        self.assertEqual((routes.get("at3-calls"), routes.get("audio-chan")), ("222", "223"))
+        self.assertEqual((routes.get("sas-rev"), routes.get("sas-rev-set")), ("224", "225"))
+        self.assertEqual(routes.get("sas-voice"), "226")
+
+    def test_sas_rev_registers_its_cells_and_unpacks_its_samples(self) -> None:
+        # #3413: the cells are the probe's, in its order, and the stream comes back as it was packed.
+        probe = (Path(__file__).parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
+        for records, case in ((parse_golden.SAS_REV_STREAM_RECORDS, "sas-rev"),
+                              (parse_golden.SAS_REV_SET_STREAM_RECORDS, "sas-rev-set"),
+                              (parse_golden.SAS_VOICE_STREAM_RECORDS, "sas-voice")):
+            self.assertIn(f"#define SAS_REV_STREAM_RECORDS {records}u", probe)
+            counts = CAMPAIGN_PROBE_CASES[case][1]
+            self.assertEqual((counts[f"{case}-s0000"], counts[f"{case}-s{records - 1:04d}"]), (64, 64))
+            self.assertNotIn(f"{case}-s{records:04d}", counts)
+        self.assertEqual((len(parse_golden.SAS_REV_CELLS), len(parse_golden.SAS_REV_SET_CELLS)), (19, 129))
+        for name in parse_golden.SAS_VOICE_CELLS:
+            self.assertIn(f'"{name}", ', probe)
+        for name in ("t6-d127-f127", "evol-half", "switch-off-both", "later-t6", "loud-t0"):
+            self.assertIn(name, parse_golden.SAS_REV_SET_CELLS)
+        left = [-3, 2, *([0] * 30)]
+        bits = "101" + "".join(
+            [f"{17:05b}{1:08b}", f"{3:05b}", *(f"{value & 7:03b}" for value in left), f"{0:05b}"])
+        bits += "0" * (-len(bits) % 32)
+        words = [int(bits[at:at + 32], 2) for at in range(0, len(bits), 32)]
+        self.assertEqual(parse_golden.sas_rev_frames(words, 3, 96), [(0, 0)] * 64 + [(value, 0) for value in left])
+        for start, frames in ((3, 32), (3, 4096)):   # a run past the cell, a cell past the stream
+            with self.assertRaises(ProtocolError):
+                parse_golden.sas_rev_frames(words, start, frames)
 
     def test_mpeg_ycbcr_modes_2_and_3_cells_follow_the_mode_1_cells(self) -> None:
         # #302: each mode starts from a fresh ringbuffer, MPEG context and registered stream after
@@ -4260,6 +4293,104 @@ class PspOracleBuildRouteTests(unittest.TestCase):
             self.assertNotIn(f"sas-mix-p-{cell}-g{8 * int(grains):02x}", counts)
         # Raw mode writes four planar grains; the buffer holds twice that, filled with the sentinel.
         self.assertIn("#define SAS_MIX_OUT_SHORTS (SAS_MIX_GRAIN * 8)", section)
+
+    def test_sas_key_case_sets_a_sound_while_the_key_is_down(self) -> None:
+        # #5651: the case links the SAS and utility stubs, and its registered stream is the cell table's.
+        block = re.search(r"(?ms)^ifeq \(\$\(CASE\),sas-key\)\n(.*?)^endif$", self.makefile)
+        if block is None:
+            self.fail("tests/fixtures/psp_oracle/Makefile has no sas-key LIBS block")
+        self.assertIn("-lpspsascore", block.group(1))
+        self.assertIn("-lpsputility", block.group(1))
+        probe = (self.root / "tests" / "fixtures" / "psp_oracle" / "probe.c").read_text(encoding="utf-8")
+        self.assertIn("#define PSP_ORACLE_CASE_SAS_KEY 218", probe)
+        self.assertIn('#define PROBE_HOST0_LOG "host0:/sas_key_log.txt"', probe)
+        start = probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_KEY\n#include <pspsascore.h>")
+        section = probe[start:probe.index("#endif\n", probe.index("static void run_sas_key", start))]
+        cells = re.findall(r'\{"([a-z-]+)", ([01])u, (\d)u, ([01])u\}', section)
+        self.assertEqual(tuple(name for name, *_rest in cells), parse_golden.SAS_KEY_CELLS)
+        # The only cell that mixes a voice whose key is down and that has no sound is the last one.
+        silent = [name for name, sound, before, _pcm in cells if sound == "0" and before != "0"]
+        self.assertEqual(silent, [cells[-1][0]])
+        # Between the first key-on and the second there is no key-off, and one setter.
+        cell = section[section.index("static void sas_key_cell("):section.index("static void run_sas_key(")]
+        self.assertNotIn("SetKeyOff", section)
+        self.assertEqual(cell.count("__sceSasSetKeyOn("), 2)
+        self.assertLess(cell.index("calls[4] = (uint32_t)__sceSasSetKeyOn("), cell.index("calls[6] = c->pcm"))
+        self.assertLess(cell.index("calls[6] = c->pcm"), cell.index("calls[10] = (uint32_t)__sceSasSetKeyOn("))
+        for banned in ("while (", "for (;;)", "goto ", "sceKernelDelayThread", "sceIoWrite"):
+            self.assertNotIn(banned, section)
+        self.assertIn('"sas-key-done", sascore_ok ? "PASS" : "SKIP"', section)
+        self._assert_sas_case_unloads_its_av_modules(section, "sas-key-done")
+        spec, counts = CAMPAIGN_PROBE_CASES["sas-key"]
+        self.assertEqual((spec.test_id, spec.terminal_case), ("PSP-SAS-005", "sas-key-done"))
+        self.assertEqual(_campaign_completeness_contract("sas-key"), "strict-golden-sequence")
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "sas-key").name, "sas_key_log.txt")
+        self.assertEqual(len(spec.semantic_cases), 13)
+        self.assertEqual((counts["sas-key-load"], counts["sas-key-play-pcm-calls"], counts["sas-key-wait-vag-key"]),
+                         (4, 16, 16))
+
+    def test_sas_next_case_runs_past_the_first_sound(self) -> None:
+        # #5651: a VAG over a playing VAG whose level changes, so a held sample and a sound that plays on differ.
+        block = re.search(r"(?ms)^ifeq \(\$\(CASE\),sas-next\)\n(.*?)^endif$", self.makefile)
+        if block is None:
+            self.fail("tests/fixtures/psp_oracle/Makefile has no sas-next LIBS block")
+        self.assertIn("-lpspsascore", block.group(1))
+        self.assertIn("-lpsputility", block.group(1))
+        probe = (self.root / "tests" / "fixtures" / "psp_oracle" / "probe.c").read_text(encoding="utf-8")
+        self.assertIn("#define PSP_ORACLE_CASE_SAS_NEXT 219", probe)
+        self.assertIn('#define PROBE_HOST0_LOG "host0:/sas_next_log.txt"', probe)
+        start = probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_NEXT\n#include <pspsascore.h>")
+        section = probe[start:probe.index("#endif\n", probe.index("static void run_sas_next", start))]
+        self.assertEqual(tuple(re.findall(r'\{"([a-z]+)", [01]u\},', section)), parse_golden.SAS_NEXT_CELLS)
+        # The second sound is set with the key down; the key-off comes four grains later, right before the key-on.
+        cell = section[section.index("static void sas_next_cell("):section.index("static void run_sas_next(")]
+        order = [cell.index(call) for call in (
+            "s_sas_next_first,", "__sceSasSetKeyOn(", "sas_next_run(window[0]", "s_sas_next_second,",
+            "sas_next_run(window[1]", "sas_next_run(window[2]", "__sceSasSetKeyOff(")]
+        order.append(cell.index("__sceSasSetKeyOn(", order[-1]))
+        order.append(cell.index("sas_next_run(window[3]"))
+        self.assertEqual(order, sorted(order))
+        for banned in ("while (", "for (;;)", "goto ", "sceKernelDelayThread", "sceIoWrite"):
+            self.assertNotIn(banned, section)
+        self.assertIn('"sas-next-done", sascore_ok ? "PASS" : "SKIP"', section)
+        self._assert_sas_case_unloads_its_av_modules(section, "sas-next-done")
+        spec, counts = CAMPAIGN_PROBE_CASES["sas-next"]
+        self.assertEqual((spec.test_id, spec.terminal_case), ("PSP-SAS-006", "sas-next-done"))
+        self.assertEqual(_campaign_completeness_contract("sas-next"), "strict-golden-sequence")
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "sas-next").name, "sas_next_log.txt")
+        self.assertEqual(len(spec.semantic_cases), 11)
+        self.assertEqual((counts["sas-next-load"], counts["sas-next-loop-calls"], counts["sas-next-end-key"]), (4, 16, 16))
+
+    def test_sas_off_case_sends_a_key_off_to_voices_no_record_covers(self) -> None:
+        # #5651: the case links the SAS and utility stubs, and its registered stream is the cell table's.
+        block = re.search(r"(?ms)^ifeq \(\$\(CASE\),sas-off\)\n(.*?)^endif$", self.makefile)
+        if block is None:
+            self.fail("tests/fixtures/psp_oracle/Makefile has no sas-off LIBS block")
+        self.assertIn("-lpspsascore", block.group(1))
+        self.assertIn("-lpsputility", block.group(1))
+        probe = (self.root / "tests" / "fixtures" / "psp_oracle" / "probe.c").read_text(encoding="utf-8")
+        self.assertIn("#define PSP_ORACLE_CASE_SAS_OFF 220", probe)
+        self.assertIn('#define PROBE_HOST0_LOG "host0:/sas_off_log.txt"', probe)
+        start = probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_OFF\n#include <pspsascore.h>")
+        section = probe[start:probe.index("#endif\n", probe.index("static void run_sas_off", start))]
+        cells = re.findall(r'\{"([a-z-]+)", ([01])u, ([01])u, (\d)u, (SAS_OFF_[A-Z_]+), (\d)u\}', section)
+        self.assertEqual(tuple(name for name, *_rest in cells), parse_golden.SAS_OFF_CELLS)
+        self.assertEqual([sound for _name, sound, *_rest in cells], ["1", "1", "1", "1", "0", "0"])
+        # The key-off that is asked for comes after the state is read, and before the voice runs again.
+        cell = section[section.index("static void sas_off_cell("):section.index("static void run_sas_off(")]
+        order = [cell.index(f"w[{word}] = ") for word in (6, 7, 8, 9, 10, 11, 12, 13, 14)]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("w[8] = (uint32_t)__sceSasSetKeyOff(", cell)
+        for banned in ("while (", "for (;;)", "goto ", "sceKernelDelayThread", "sceIoWrite"):
+            self.assertNotIn(banned, section)
+        self.assertIn('"sas-off-done", sascore_ok ? "PASS" : "SKIP"', section)
+        self._assert_sas_case_unloads_its_av_modules(section, "sas-off-done")
+        spec, counts = CAMPAIGN_PROBE_CASES["sas-off"]
+        self.assertEqual((spec.test_id, spec.terminal_case), ("PSP-SAS-007", "sas-off-done"))
+        self.assertEqual(_campaign_completeness_contract("sas-off"), "strict-golden-sequence")
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "sas-off").name, "sas_off_log.txt")
+        self.assertEqual(len(spec.semantic_cases), 7)
+        self.assertEqual((counts["sas-off-load"], counts["sas-off-never"], counts["sas-off-wait-core"]), (4, 16, 16))
 
     def test_vcodec_words_case_imports_exactly_its_calls_and_records_a_fixed_stream(self) -> None:
         # #286 (W-LLE-1): the Media Engine boundary probe carries its own three import blocks in
@@ -5198,6 +5329,10 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-IO-OPEN-001", "PSP-CPU-EDGES-001",
                 # The 2026-12-23 (UTC) hle-hprm-keys run of e8f96af26 (#5678, boot 358, XMB context).
                 "PSP-HLE-HPRM-002",
+                # The 2026-12-25 (UTC) sas-key run of 972c8d53f (#5651, boot 374, game context, ARK 5.3.1).
+                "PSP-SAS-005",
+                # The sas-next run of 3cac63e9f (#6062, boot 376, game context) on 2026-12-26 (UTC).
+                "PSP-SAS-006",
             },
         )
         self.assertEqual(
@@ -24238,6 +24373,15 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-savedata-nodata", "PSP-HLE-SAVEDATA-NODATA-001", "CAPTURED"),
             ("sas-adsr", "PSP-SAS-002", "MEASURED"),
             ("sas-mix", "PSP-SAS-003", "MEASURED"),
+            ("sas-key", "PSP-SAS-005", "MEASURED"),
+            ("sas-next", "PSP-SAS-006", "MEASURED"),
+            ("sas-off", "PSP-SAS-007", "NOT_RUN"),
+            ("sas-rest", "PSP-SAS-008", "NOT_RUN"),
+            ("at3-calls", "PSP-AT3-004", "NOT_RUN"),
+            ("audio-chan", "PSP-HLE-AUDIO-CHAN-001", "NOT_RUN"),
+            ("sas-rev", "PSP-SAS-009", "NOT_RUN"),
+            ("sas-rev-set", "PSP-SAS-010", "NOT_RUN"),
+            ("sas-voice", "PSP-SAS-012", "NOT_RUN"),
             ("vcodec-words", "PSP-VCODEC-001", "NOT_RUN"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),
@@ -24395,6 +24539,43 @@ class Record20261015Tests(unittest.TestCase):
         for term in ("0x80420018", "0x80000004", "boot 147", "boot 191", "That rerun ran on 2026-11-12"):
             self.assertIn(term, section)
         self.assertNotIn("no such rerun has been made", section)
+
+    def test_the_sas_key_run_is_measured_and_names_what_it_leaves_open(self) -> None:
+        # #5651: the 2026-12-25 run, its values, and the open reading that sas-next asks for.
+        row = self.rows["PSP-SAS-005"]
+        self.assertEqual(row["hardware_evidence"], "MEASURED")
+        self.assertNotIn("evidence_note", row)
+        self.assertEqual(row["evidence_cases"], ["sas-key-*"])
+        note = row["measurement_note"]
+        for term in ("2026-12-25", "PSP-3000", "boot 374", "game context", "972c8d53f", "ARK 5.3.1",
+                     "13 of 13 records", "acceptance-eligible", "0x06fe", "0x80420016", "PSP-SAS-006: it plays on"):
+            self.assertIn(term, note)
+        self.assertIn("- **PSP-3000 single-case run of `sas-key` (2026-12-25 UTC)**", self.doc)
+        section = self.doc.split("### PSP-SAS-005 capture 2026-12-25", 1)[1].split("\n### ", 1)[0]
+        for term in ("0x06fe", "0x80420016", "0000 0000 0000 107b 10fb 117b 11fb 127b", "f901",
+                     "PSP-SAS-006"):
+            self.assertIn(term, section)
+        cells = [line for line in section.splitlines() if line.startswith("| `")]
+        self.assertEqual([line.split("`")[1] for line in cells], list(parse_golden.SAS_KEY_CELLS) * 2)
+        self.assertIn("| `play-pcm` | `0x3ff00000` | `0x3ff00000` | 0 | `0x3ff00000` | `0xfffffffe` |", cells)
+
+    def test_the_sas_next_run_is_measured_with_every_recorded_sample(self) -> None:
+        # #6062: the 2026-12-26 run and its values.
+        row = self.rows["PSP-SAS-006"]
+        self.assertEqual(row["hardware_evidence"], "MEASURED")
+        self.assertNotIn("evidence_note", row)
+        self.assertEqual(row["evidence_cases"], ["sas-next-*"])
+        for term in ("2026-12-26", "01:11:51 UTC", "PSP-3000", "boot 376", "game context", "3cac63e9f808", "ARK 5.3.1",
+                     "12 of 12 records", "acceptance-eligible", "0x80420016", "plays on"):
+            self.assertIn(term, row["measurement_note"])
+        self.assertIn("- **PSP-3000 single-case run of `sas-next` (2026-12-26 UTC)**", self.doc)
+        section = self.doc.split("### PSP-SAS-006 capture 2026-12-26", 1)[1].split("\n### ", 1)[0]
+        cells = [line.split("`")[1] for line in section.splitlines() if line.startswith("| `") and "0x" in line]
+        self.assertEqual(cells, list(parse_golden.SAS_NEXT_CELLS))
+        runs = [run.split() for run in re.findall(r"`((?:[0-9a-f]{4} ){3,}[0-9a-f]{4})`", section)]
+        self.assertEqual([len(run) for run in runs], [32, 32, 26, 32, 32])
+        self.assertTrue(all(int(word, 16) < 0x8000 for run in runs[:4] for word in run))
+        self.assertTrue(all(int(word, 16) >= 0x8000 for word in runs[4][3:]))
 
     def test_the_owner_reads_of_2026_11_12_keep_their_evidence_classes(self) -> None:
         # hle-std-handles: the game-context launch (boot 200) adds to the XMB measurement (boot 135).
