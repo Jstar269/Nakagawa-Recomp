@@ -191,11 +191,37 @@ env:
 jobs:
   classify:
     name: Classify change
-    runs-on: ubuntu-26.04
+    # ubuntu-26.04, or the nk-wsl pool for one of the landing desk's batch pull requests
+    # while the pool is up (docs/CI.md, "Self-hosted Linux runners"). No job has run yet,
+    # so this cannot ask the classifier: it restates tools/ci_paths.py linux_runner for a
+    # batch/ head, and FirstJobPoolRoutingTests (tools/test_public_ci_wiring.py) fails when
+    # the two differ. The heartbeat is a Unix time, which an expression cannot compare with
+    # an event's time, so the freshness guard here is the lease: the UTC time, written like
+    # the event's own (2026-12-22T01:45:00Z), until which the pool's supervisor vouches for
+    # the pool. Two such strings compare in time order. No lease, or an old one, is hosted.
+    # On a first attempt both date from the run's creation, however long this job waits. A
+    # re-run repeats the first event, whose time any later lease beats, so it is hosted.
+    runs-on: >-
+      ${{ fromJSON(github.event_name == 'pull_request' && github.run_attempt == 1 &&
+          github.repository == 'Jstar269/nakagawa-recomp' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository &&
+          toJSON(github.event.pull_request.head.repo.fork) == 'false' &&
+          startsWith(github.event.pull_request.head.ref, 'batch/') &&
+          github.event.pull_request.user.login == github.repository_owner &&
+          github.event.sender.login == github.repository_owner &&
+          (vars.NK_SELF_HOSTED_LINUX == 'on' || vars.NK_SELF_HOSTED_LINUX == 'landing' ||
+           vars.NK_SELF_HOSTED_LINUX == 'batch') &&
+          startsWith(vars.NK_SELF_HOSTED_LEASE, '20') && contains(vars.NK_SELF_HOSTED_LEASE, 'T') &&
+          endsWith(vars.NK_SELF_HOSTED_LEASE, 'Z') &&
+          vars.NK_SELF_HOSTED_LEASE > github.event.pull_request.updated_at &&
+          '["self-hosted","linux","x64","nk-wsl"]' || '"ubuntu-26.04"') }}
     timeout-minutes: 5
     # pull-requests: read is for one request, the pull request's current labels
-    # (tools/ci_paths.py live_labels). contents: read restates the workflow's own.
+    # (tools/ci_paths.py live_labels), and actions: read for one, this run attempt's
+    # creation time (attempt_started). contents: read restates the workflow's own.
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -239,10 +265,12 @@ jobs:
         env:
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
           # The self-hosted pool's off switch and its supervisor's heartbeat. The
-          # classifier routes a trusted run there only while both say it is up; every
-          # other run gets the hosted image (tools/ci_paths.py linux_runner, docs/CI.md).
+          # classifier routes a trusted run there only when both said it was up as the
+          # attempt was created; every other run gets the hosted image (tools/ci_paths.py
+          # linux_runner, docs/CI.md). The read-only token is for that creation time.
           NK_SELF_HOSTED_LINUX: ${{ vars.NK_SELF_HOSTED_LINUX }}
           NK_SELF_HOSTED_HEARTBEAT: ${{ vars.NK_SELF_HOSTED_HEARTBEAT }}
+          NK_CI_RUN_TOKEN: ${{ github.token }}
           # The tier switch: only `on` lets a pull request that is not a Draft run
           # light. GitHub does not pass repository variables to a fork's run; the
           # classifier gives a fork the full checks by its own rule, not by that.
