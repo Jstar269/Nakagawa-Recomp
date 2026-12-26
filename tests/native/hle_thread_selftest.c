@@ -50568,16 +50568,18 @@ static void ge_tim_set_clock(uint32_t pll, uint32_t cpu_mhz, uint32_t bus) {
 }
 
 /* ---- the length of short waits (SR_WAIT_TIMING=1, #6101) ---------------------------------------
- * What a PSP-3000 took, the middle of 15 readings in microseconds: CASE=thread-costs, commit
- * ba5ee0973e03, boot 400, 2026-12-26 (PSP-THREAD-COSTS-001, #6092). 1 and 2 us are left out: there the
- * PSP sometimes returned at once.
+ * What a PSP-3000 took on 2026-12-26, the middle of 15 readings in microseconds. The lengths: CASE=wait-kinds,
+ * f80526efb170, boot 426 (PSP-WAIT-KINDS-001). The shape, how much longer than the wait of 10: CASE=thread-costs,
+ * ba5ee0973e03, boot 400 (PSP-THREAD-COSTS-001), whose rows of one length differ by up to 8 us. 1 and 2 us are left out: there the PSP sometimes returned at once.
  * MUTANT: leave the 200 us floor out -- the rows up to 200 fail. MUTANT: ignore the CPU clock -- one
  *   clock's rows fail. MUTANT: use the delay's numbers for the timeout -- the timeout rows fail.
  * MUTANT: apply the rule again to what is left of a wait -- the re-wait cell fails. MUTANT: put the rule
  *   into sched_delay_current -- the runtime's own wait fails. MUTANT: count the time left to the longer
  *   end -- the time-left cells fail. */
 extern void sr_hle_test_wait_timing(int on);
-static const struct { uint32_t asked, delay_222, timeout_222, delay_333, timeout_333; } k_short_waits[] = {
+static const struct { uint32_t asked, delay_222, timeout_222, delay_333, timeout_333; }
+k_short_waits[] = {{10u, 231u, 245u, 220u, 230u}, {500u, 525u, 540u, 517u, 525u}},
+k_short_shape[] = {
     {5u, 253u, 273u, 236u, 245u},       {10u, 254u, 276u, 234u, 245u},     {20u, 253u, 276u, 237u, 245u},
     {50u, 258u, 269u, 234u, 247u},      {100u, 258u, 277u, 234u, 245u},    {150u, 253u, 275u, 236u, 245u},
     {200u, 255u, 274u, 235u, 246u},     {210u, 255u, 273u, 238u, 249u},    {250u, 292u, 315u, 278u, 290u},
@@ -50609,6 +50611,19 @@ static void short_wait_own_body(void *arg) {
     selftest_park_on_scheduler();
 }
 
+static uint32_t short_wait_psp(const void *row, int mhz, int timed) {
+    uint32_t v[5];
+    memcpy(v, row, sizeof v);
+    return v[(mhz == 222 ? 1 : 3) + timed];
+}
+
+static uint64_t short_wait_now(uint32_t sema, uint32_t asked, int timed, int on) {
+    sr_hle_test_wait_timing(on);
+    MEM_W32(RV_TIMEOUT_PTR, asked);
+    return timed ? short_wait_length(NID_CNW_WAIT_SEMA, sema, 1u, RV_TIMEOUT_PTR)
+                 : short_wait_length(NID_CNW_DELAY_THREAD, asked, 0u, 0u);
+}
+
 static void test_short_waits_last_as_long_as_on_a_psp(void) {
     char msg[200];
     const uint32_t timeout = RV_TIMEOUT_PTR, clock = RV_TIMEOUT_PTR + 8u;
@@ -50616,23 +50631,27 @@ static void test_short_waits_last_as_long_as_on_a_psp(void) {
     const uint32_t sema = wsv_create(0, 1);
     for (int mhz = 222; mhz <= 333; mhz += 111) {
         ge_tim_set_clock((uint32_t)mhz, (uint32_t)mhz, mhz == 222 ? 111u : 166u);
-        for (size_t i = 0; i < sizeof k_short_waits / sizeof k_short_waits[0]; i++) {
-            const uint32_t asked = k_short_waits[i].asked;
-            for (int timed = 0; timed <= 1; timed++) {
-                const uint32_t psp = mhz == 222 ? (timed ? k_short_waits[i].timeout_222 : k_short_waits[i].delay_222)
-                                                : (timed ? k_short_waits[i].timeout_333 : k_short_waits[i].delay_333);
-                uint64_t got[2];
-                for (int on = 0; on <= 1; on++) {
-                    sr_hle_test_wait_timing(on);
-                    MEM_W32(timeout, asked);
-                    got[on] = timed ? short_wait_length(NID_CNW_WAIT_SEMA, sema, 1u, timeout)
-                                    : short_wait_length(NID_CNW_DELAY_THREAD, asked, 0u, 0u);
-                }
-                snprintf(msg, sizeof msg, "#6101 a %s of %u us at %d MHz takes %llu us, a PSP %u", timed ? "timeout" : "delay",
-                         asked, mhz, (unsigned long long)got[1], psp);
-                expect(got[1] + 4u >= psp && got[1] <= psp + 4u, msg);
-                snprintf(msg, sizeof msg, "#6101 with the switch off it takes %llu", (unsigned long long)got[0]);
-                expect(got[0] == asked, msg);
+        for (int timed = 0; timed <= 1; timed++) {
+            const char *kind = timed ? "timeout" : "delay";
+            uint64_t ten = 0u;
+            for (size_t i = 0; i < sizeof k_short_waits / sizeof k_short_waits[0]; i++) {
+                const uint32_t asked = k_short_waits[i].asked, psp = short_wait_psp(&k_short_waits[i], mhz, timed);
+                const uint64_t got = short_wait_now(sema, asked, timed, 1);
+                if (asked == 10u) ten = got;
+                snprintf(msg, sizeof msg, "#6101 a %s of %u us at %d MHz takes %llu us, a PSP %u", kind, asked, mhz,
+                         (unsigned long long)got, psp);
+                expect(got + 2u >= psp && got <= psp + 2u, msg);
+            }
+            for (size_t i = 0; i < sizeof k_short_shape / sizeof k_short_shape[0]; i++) {
+                const uint32_t asked = k_short_shape[i].asked;
+                const int64_t psp = (int64_t)short_wait_psp(&k_short_shape[i], mhz, timed) -
+                                    short_wait_psp(&k_short_shape[1], mhz, timed);
+                const int64_t got = (int64_t)(short_wait_now(sema, asked, timed, 1) - ten);
+                snprintf(msg, sizeof msg, "#6101 a %s of %u us at %d MHz takes %lld us more than one of 10, a PSP %lld",
+                         kind, asked, mhz, (long long)got, (long long)psp);
+                expect(got - psp <= 10 && psp - got <= 10, msg);
+                snprintf(msg, sizeof msg, "#6101 with the switch off a %s of %u us is as asked", kind, asked);
+                expect(short_wait_now(sema, asked, timed, 0) == asked, msg);
             }
         }
     }
@@ -50649,7 +50668,7 @@ static void test_short_waits_last_as_long_as_on_a_psp(void) {
         MEM_W32(clock + 4u, 0u);
         const uint64_t got = short_wait_length(hle_selftest_nid(others[i].name),
                                                others[i].sema ? sema : i == 0u ? 10u : clock, 1u, timeout);
-        snprintf(msg, sizeof msg, "#6101 %s of 10 us isn't measured and stays %llu us", others[i].name,
+        snprintf(msg, sizeof msg, "#6101 %s of 10 us doesn't follow yet and stays %llu us", others[i].name,
                  (unsigned long long)got);
         expect(got == 10u, msg);
     }
@@ -50670,13 +50689,13 @@ static void test_short_waits_last_as_long_as_on_a_psp(void) {
     short_wait_end(w);
     MEM_W32(timeout, 0u);
     expect(short_wait_length(NID_CNW_WAIT_SEMA, sema, 1u, timeout) == 1u, "#6101 a limit of 0 is as before");
-    expect(short_wait_length(NID_CNW_DELAY_THREAD, 0xffffffffu, 0u, 0u) == 0xffffffffull + 29u,
+    expect(short_wait_length(NID_CNW_DELAY_THREAD, 0xffffffffu, 0u, 0u) == 0xffffffffull + 17u,
            "#6101 the longest delay doesn't wrap");
     MEM_W32(timeout, 0xffffffffu);
     expect(short_wait_length(NID_CNW_WAIT_SEMA, sema, 1u, timeout) == 0xffffffffull,
            "#6101 the longest limit doesn't wrap");
 
-    /* A semaphore wait of 100 us, which now ends after 249: its count can come before 100, or after. */
+    /* A semaphore wait of 100 us, which now ends after 230: its count can come before 100, or after. */
     static const struct { uint32_t after, left; } signals[] = {{30u, 70u}, {99u, 1u}, {100u, 0u}, {200u, 0u}};
     for (size_t i = 0; i < sizeof signals / sizeof signals[0]; i++) {
         MEM_W32(timeout, 100u);
@@ -50688,7 +50707,7 @@ static void test_short_waits_last_as_long_as_on_a_psp(void) {
         s_vtime_us = 5010u;
         (void)sched_wake(sema);
         rv_resume(w);
-        expect(!c.returned && w->state == TH_WAIT_OBJ && w->wake == end && end == 5249u,
+        expect(!c.returned && w->state == TH_WAIT_OBJ && w->wake == end && end == 5230u,
                "#6101 a wait that goes on keeps its end: the 200 us aren't added again");
         s_vtime_us = 5000u + signals[i].after;
         expect(wsv_wait(NID_WSV_SIGNAL_SEMA, sema, 1u, 0u) == 0u, "#6101 the count is signalled");
@@ -50701,7 +50720,7 @@ static void test_short_waits_last_as_long_as_on_a_psp(void) {
     sr_hle_test_power_reset();   /* 222 MHz */
     /* Only "1" turns it on. */
     static const struct { const char *value; uint64_t length; } switches[] = {
-        {NULL, 10u}, {"", 10u}, {"0", 10u}, {"on", 10u}, {"1", 255u}};
+        {NULL, 10u}, {"", 10u}, {"0", 10u}, {"on", 10u}, {"1", 231u}};
     char *saved = hle_test_env_save("SR_WAIT_TIMING");
     for (size_t i = 0; i < sizeof switches / sizeof switches[0]; i++) {
         hle_test_setenv("SR_WAIT_TIMING", switches[i].value);

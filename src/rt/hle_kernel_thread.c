@@ -151,24 +151,27 @@ static uint32_t h_ExitDeleteThread(CpuState *s) {
 }
 /* ---- opt-in length of short waits (SR_WAIT_TIMING=1, #6101) ----
  *
- * By default a delay or a timed wait ends when the time asked for has passed. On a PSP it takes longer:
- * CASE=thread-costs (PSP-THREAD-COSTS-001, #6092) asked a PSP-3000 for 1 to 1000 us at 222 and at
- * 333 MHz, 15 times each. With f the CPU clock in MHz, the middle reading of every request from 5 us up
- * is within 4 us of
+ * By default a delay or a timed wait ends when the time asked for has passed. On a PSP-3000 it takes
+ * longer. With f the CPU clock in MHz, its length is within 2 us of
  *     max(asked, 200 + SETTLE/f) + BACK/f
- * for sceKernelDelayThread and for a sceKernelWaitSema that times out, each with its own two numbers. It
- * is a fit to those readings, not a reading of the system's code: no timer is set closer than 200 us,
- * from some way into the call, and the way back costs a fixed number of cycles.
+ * for sceKernelDelayThread and for a sceKernelWaitSema that times out, each with its own two numbers. The
+ * numbers are a fit to the middle readings of CASE=wait-kinds (PSP-WAIT-KINDS-001, 10 and 500 us at 222 and
+ * at 333 MHz), the shape is that of CASE=thread-costs (PSP-THREAD-COSTS-001, 1 to 1000 us), both #6092. It is
+ * not a reading of the system's code: no timer is set closer than 200 us, from some way into the call, and
+ * the way back costs a fixed number of cycles.
+ * thread-costs read 21 to 31 us more at 222 MHz and 13 to 15 at 333. Its probe entered the kernel through a
+ * bridge just before each reading, which probably left the caches cold. So a wait in a game can take that
+ * much longer, and the rule here is the shorter one.
  * Requests of 1 and 2 us returned at once in some of the readings, a race against the clock that is not
  * modelled: they get the rule's length too. Other clocks than those two are the same formula, unmeasured.
  *
- * Only those two calls follow it. The other delays and timed waits are not measured yet, and the
- * runtime's own waits (sched_delay_current: disc, codecs, movies, ad hoc play) never do. */
+ * Only those two calls follow it so far; wait-kinds says that the other delays and timed waits do on a PSP.
+ * The runtime's own waits (sched_delay_current: disc, codecs, movies, ad hoc play) never do. */
 #define WAIT_TIMING_FLOOR_US 200u
-#define WAIT_TIMING_DELAY_SETTLE 2500u     /* CPU cycles */
-#define WAIT_TIMING_DELAY_BACK 9800u
-#define WAIT_TIMING_TIMEOUT_SETTLE 2600u
-#define WAIT_TIMING_TIMEOUT_BACK 13600u
+#define WAIT_TIMING_DELAY_SETTLE 1200u     /* CPU cycles */
+#define WAIT_TIMING_DELAY_BACK 5600u
+#define WAIT_TIMING_TIMEOUT_SETTLE 1300u
+#define WAIT_TIMING_TIMEOUT_BACK 8700u
 
 static int s_wait_timing = -1;              /* -1 until SR_WAIT_TIMING is read */
 int wait_timing_on(void) {
@@ -177,7 +180,7 @@ int wait_timing_on(void) {
         s_wait_timing = on && strcmp(on, "1") == 0;
         if (s_wait_timing)
             fprintf(stderr, "WAIT_TIMING: on, sceKernelDelayThread and timed sceKernelWaitSema calls last as "
-                            "long as on a PSP-3000 (CASE=thread-costs, #6101), CPU clock %u MHz\n",
+                            "long as on a PSP-3000 (CASE=wait-kinds, #6101), CPU clock %u MHz\n",
                     (unsigned)sr_power_cpu_clock_mhz());
     }
     return s_wait_timing;
