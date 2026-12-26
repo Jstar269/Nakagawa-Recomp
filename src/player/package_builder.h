@@ -475,6 +475,8 @@ extern bool package_builder_test_download_available;
 /* The default MSYS2 UCRT64 install the build and its preflight look in after MSYS_PATH
  * ("C:/msys64/ucrt64"); a test points it at a folder of its own, or at none (NULL). */
 extern const char *package_builder_msys_default_prefix;
+/* What package_builder_system_read_only asks about /usr. */
+extern bool (*package_builder_folder_read_only)(const char *path);
 #endif
 
 /* Bundled build prerequisites (#1285). A release zip carries the pinned tree in
@@ -672,6 +674,12 @@ bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
                                  const PackageHttpOptions *options, const char *url,
                                  const char *allowed_hosts, PackageHttpResponse *response);
 
+/* The same rule for the following GET above: an answer that is neither a redirect nor 200 comes
+   back too, with true, for the caller to read. */
+bool package_http_open_following_any(PackageHttpGetOnce get_once, void *get_context,
+                                     const PackageHttpOptions *options, const char *url,
+                                     const char *allowed_hosts, PackageHttpResponse *response);
+
 /* The same client for the single request of the native entry point above: url
    must be allowed, no redirect is followed, and whatever status answers comes back, with
    true, for the caller to read (final_url is url). */
@@ -761,6 +769,12 @@ typedef struct {
     PackagePrerequisite item;
 } PackageBootstrapSession;
 
+/* Puts the finished tree at staged_dir in final_dir's place. The old tree is moved to
+ * "<final_dir>.old" and removed only once the new one is in place; when that fails it comes
+ * back, so there is always one of the two (#5571). An older one a stop left there is put back
+ * first. False leaves staged_dir where it is. */
+bool package_builder_replace_tree(const char *staged_dir, const char *final_dir);
+
 /* Windows-only install of the pinned embedded CPython ("cpython-embed-amd64") into
  * <data_root>/prerequisites/python on a worker thread: it downloads and verifies the
  * archive, expands it into python.pending, then moves it into place. start returns
@@ -826,14 +840,21 @@ const char *package_builder_make_tool_name(void);
  * and a missing one is reported by package_builder_toolchain_missing. */
 bool package_builder_toolchain_download_available(void);
 
+/* Whether this is a Linux system whose own files are read-only (SteamOS, Fedora
+ * Silverblue, Bazzite), so the usual package install does not work there. False in a
+ * container on such a system, whose own /usr is writable. */
+bool package_builder_system_read_only(void);
+
 /* Pure: report the first missing build tool (python, gcc, then the make
  * package_builder_make_tool_name names). Returns false and clears the outputs
  * when all three are present. On success out_tool holds the tool name and
  * out_message a BUILD_TOOLCHAIN_MISSING card body that names it and how to
  * install it: on Windows through the pinned prerequisite consent card, elsewhere
- * from the system's own packages, since no other platform has a download. */
+ * from the system's own packages, since no other platform has a download. On Linux
+ * with system_read_only (package_builder_system_read_only) the usual package install
+ * does not work, so it names the container route instead (#4057). */
 bool package_builder_toolchain_missing(
-    bool have_python, bool have_gcc, bool have_make,
+    bool have_python, bool have_gcc, bool have_make, bool system_read_only,
     char *out_tool, size_t out_tool_size,
     char *out_message, size_t out_message_size
 );

@@ -34,10 +34,13 @@ caller:
   pickers and their filters, showing a folder in the file manager, the window icon, and every
   message box, which `SR_WINDOW_HIDDEN` sends to standard error instead of the desktop
   (`tools/test_platform_seam.py` refuses a message box opened anywhere else).
+- `src/player/ui/player_ui_access.c` gives the launcher to the host's screen reader
+  ([#2748](https://github.com/Jstar269/nakagawa-recomp/issues/2748)): Windows' UI Automation. On every other host
+  `player_ui_access_create` returns NULL and the launcher runs without it.
 - Feature capabilities are asked, not inferred from the host: `package_builder_toolchain_download_available()`
   and `nk_update_install_supported()`.
 - User-facing text that names a host's own tools or folders takes an `NkHostKind`
-  (`player_data_dir_unavailable_text`, `player_folder_open_failure_hint`,
+  (`player_data_dir_unavailable_text`, `player_folder_open_failure_hint`, `player_build_tool_missing_text`,
   `player_launcher_unavailable_message_for_host`), so every host's words compile and are tested on
   every host.
 
@@ -200,6 +203,9 @@ drives the PSP analog stick. Audio uses the existing null output.
 The build keeps no saves claims record of the shared Memory Stick (#2744): an
 `SR_SAVES_CLAIMS` value set anyway is refused once with `SAVES_CLAIMS_UNSUPPORTED`,
 and nothing is recorded.
+
+While the program runs, the bottom screen names the build, lists which button is which and
+says how to quit. It is drawn once at the start, so it adds nothing to a frame.
 
 The device writes `sdmc:/3ds/nakagawa-lite/log.txt`. It identifies the linked ELF, reports
 available memory and writes frame windows and first-seen HID inputs on exit. Each window
