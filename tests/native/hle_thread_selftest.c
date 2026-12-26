@@ -58547,6 +58547,8 @@ static void test_sas_core_mix_preserves_caller_pcm(void) {
      * voice replays identically and the expected buffer is exact. */
     cpu.r[4] = SAS_CORE; cpu.r[5] = 0;
     (void)sr_syscall(&cpu, NID_SAS_SET_KEY_OFF);
+    cpu.r[4] = SAS_CORE; cpu.r[5] = 0; cpu.r[6] = SAS_VAG; cpu.r[7] = 64u; cpu.r[8] = 0;
+    (void)sr_syscall(&cpu, NID_SAS_SET_VOICE);   /* stops the voice, so that no fade of it is in the next grain */
     cpu.r[4] = SAS_CORE; cpu.r[5] = 0;
     (void)sr_syscall(&cpu, NID_SAS_SET_KEY_ON);
     sas_write_pcm(SAS_OUT, bgm, SAS_TEST_GRAIN);
@@ -59156,6 +59158,30 @@ static void sas_bl_alias_cells(void) {
     }
 }
 
+/* A slow tone starts at the same sample with the item on, and stays within a small part of the authentic one: a start
+ * 32 samples early, or a position one sample off, would differ by the slope of the tone, over 500 a sample. */
+static void sas_bl_position_cells(void) {
+    static const uint32_t pitches[] = { 0x1000u, 0x1800u, 0x0800u };
+    for (size_t p = 0; p < sizeof(pitches) / sizeof(pitches[0]); p++) {
+        char what[128];
+        SasBlVoice v;
+        const double ratio = (double)pitches[p] / 4096.0;
+        const uint32_t blocks = sas_bl_sweep_hz(s_bl_data[0], pitches[p], 300.0 / ratio, 330.0 / ratio);
+        sas_bl_voice(&v, s_bl_data[0], SAS_BL_VAG, blocks, pitches[p]);
+        sas_bl_play(&s_bl_off, 0, &v, 1, 8u, NULL, NULL);
+        sas_bl_play(&s_bl_on, 1, &v, 1, 8u, NULL, NULL);
+        int most = 0, early = 0;
+        for (uint32_t i = 0; i < 8u * SAS_BL_GRAIN; i++) {
+            const int d = abs(s_bl_on.left[i] - s_bl_off.left[i]);
+            if (d > most) most = d;
+            if (i <= 32u && s_bl_on.left[i]) early = 1;
+        }
+        snprintf(what, sizeof(what), "sas=sinc at pitch 0x%04x: a tone starts and stays where the authentic one is", (unsigned)pitches[p]);
+        expect(!early && most < 200, what);
+        if (most >= 200) fprintf(stderr, "  differs by up to %d\n", most);
+    }
+}
+
 /* The golden cell: two voices of integer-only data, one looped at 0x1800 and keyed off at grain 40,
  * one ending at 0x0B00, mixed authentic for 64 grains. SAS_BL_GOLDEN_FNV is this run's checksum. A
  * deliberate change to the authentic mixer updates it, last for #5653. */
@@ -59258,13 +59284,17 @@ static void sas_bl_two_voice_cells(void) {
 }
 
 /* A key-on while the key is down is refused and the voice plays on (#5651; pspautotests keyon.expected, "Key on
- * twice"); after a key-off it restarts the voice, and from that grain on the mix is a fresh run's. */
+ * twice"); after a key-off it restarts the voice, and from that grain on the mix is a fresh run's, after
+ * the 32 samples in which the old sound fades. At pitch 0x0100 a voice that kept the old sound's last sample would
+ * begin with a line from it. */
 static void sas_bl_retrigger_cells(void) {
     SasBlVoice v;
     uint32_t again = 20u;
-    uint32_t blocks = sas_bl_sweep(s_bl_data[0], 0x1800u);
-    sas_bl_voice(&v, s_bl_data[0], SAS_BL_VAG, blocks, 0x1800u);
-    for (int on = 0; on < 2; on++) {
+    static const uint32_t pitches[] = { 0x1800u, 0x0100u };
+    for (int c = 0; c < 4; c++) {
+        const int on = c & 1;
+        const uint32_t pitch = pitches[c >> 1], blocks = sas_bl_sweep(s_bl_data[0], pitch);
+        sas_bl_voice(&v, s_bl_data[0], SAS_BL_VAG, blocks, pitch);
         char what[160];
         sas_bl_play(&s_bl_alt, on, &v, 1, 50u, sas_bl_hook_key_on, &again);
         sas_bl_play(&s_bl_off, on, &v, 1, 50u, NULL, NULL);
@@ -59275,7 +59305,7 @@ static void sas_bl_retrigger_cells(void) {
         snprintf(what, sizeof(what), "sas=%s: a key-off and a key-on restart the voice exactly like a fresh key-on",
                  on ? "sinc" : "off");
         expect(s_bl_on.grains == 50u &&
-                   memcmp(s_bl_on.left + again * SAS_BL_GRAIN, s_bl_off.left, 30u * SAS_BL_GRAIN * sizeof(int16_t)) == 0,
+                   memcmp(s_bl_on.left + again * SAS_BL_GRAIN + 32u, s_bl_off.left + 32u, (30u * SAS_BL_GRAIN - 32u) * sizeof(int16_t)) == 0,
                what);
     }
     /* A release ends the voice mid-sweep: the envelope's timing is the authentic one. */
@@ -59378,6 +59408,7 @@ static void test_sas_band_limited_resampling(void) {
     sas_bl_dc_cells();
     sas_bl_two_voice_cells();
     sas_bl_retrigger_cells();
+    sas_bl_position_cells();
     sas_bl_stream_cells();
 }
 
@@ -59704,6 +59735,8 @@ static void test_sas_core_with_mix_scales_caller_pcm(void) {
     cpu.r[4] = core; cpu.r[5] = out; (void)sr_syscall(&cpu, NID_SAS_CORE);
     sas_read_pcm(out, voice_only, SAS_TEST_GRAIN);
     cpu.r[4] = core; cpu.r[5] = 0; (void)sr_syscall(&cpu, NID_SAS_SET_KEY_OFF);
+    cpu.r[4] = core; cpu.r[5] = 0; cpu.r[6] = vag; cpu.r[7] = 64; cpu.r[8] = 0;
+    (void)sr_syscall(&cpu, NID_SAS_SET_VOICE);   /* no fade of the voice in the next grain */
     cpu.r[4] = core; cpu.r[5] = 0; (void)sr_syscall(&cpu, NID_SAS_SET_KEY_ON);
     sas_write_pcm(out, bgm, SAS_TEST_GRAIN);
     cpu.r[4] = core; cpu.r[5] = out; cpu.r[6] = 0; cpu.r[7] = 0;
@@ -60271,11 +60304,6 @@ static void test_sas_envelope_curve_paths_and_refusals(void) {
  * Both runs use the linear decay, so the record says nothing about the exponential or DIRECT decay at
  * the level; those keep PPSSPP's rule (test_sas_envelope_nonlinear_decay_keeps_ppsspp_rule).
  *
- * Published values this runtime does not reproduce. The cells print each as a named KNOWN DEVIATION line
- * and do not assert it:
- * - Pair p1 (0x30fb/0x102c) reads end flag 0xffffffff after grain 1023 on the PSP and 0xfffffffe here.
- *   PPSSPP's exponential release, code 0x0c, needs about 395 grains from the top, and the PSP's ends
- *   within 384. The record publishes no p1 height, so it does not pin the right curve.
  * The probe makes one call it does not record, __sceSasCore; its result is checked only as a runtime
  * precondition. */
 #define NID_SAS_ADSR_SET_MODE   0x9ec3676au
@@ -60386,19 +60414,18 @@ static uint32_t sas_adsr_end_flag(CpuState *cpu) {
 
 /* The probe's nine __sceSasSetSimpleADSR pairs {env1, env2} (k_sas_adsr_pairs) and, from the README,
  * the end flag each run reads after its last grain and what its KeyOff returns: 0x80420016 where the
- * envelope has already stopped the voice. `deviates` marks the end flag this runtime does not reproduce
- * (p1, see above). */
+ * envelope has already stopped the voice. */
 #define SAS_ADSR_KEY_OFF_REFUSED 0x80420016u
-static const struct { uint32_t env1, env2, end_flag, key_off; int deviates; } k_sas_adsr_simple_pairs[] = {
-    {0x10c7u, 0x500au, SAS_ADSR_ENDED, SAS_ADSR_KEY_OFF_REFUSED, 0},  /* p0 */
-    {0x30fbu, 0x102cu, SAS_ADSR_ENDED, 0u, 1},                        /* p1 */
-    {0xb083u, 0x900eu, SAS_ADSR_ENDED, 0u, 0},                        /* p2 */
-    {0x40cfu, 0xc830u, SAS_ADSR_VOICE0_PLAYING, 0u, 0},               /* p3 */
-    {0xb800u, 0x5fdfu, SAS_ADSR_VOICE0_PLAYING, 0u, 0},               /* p4 */
-    {0x0049u, 0x481eu, SAS_ADSR_ENDED, SAS_ADSR_KEY_OFF_REFUSED, 0},  /* p5 */
-    {0x7f0fu, 0x002cu, SAS_ADSR_ENDED, 0u, 0},                        /* p6: height 0, but still on */
-    {0x20a5u, 0x8c24u, SAS_ADSR_ENDED, 0u, 0},                        /* p7 */
-    {0x100fu, 0x510au, SAS_ADSR_ENDED, SAS_ADSR_KEY_OFF_REFUSED, 0},  /* p8 */
+static const struct { uint32_t env1, env2, end_flag, key_off; } k_sas_adsr_simple_pairs[] = {
+    {0x10c7u, 0x500au, SAS_ADSR_ENDED, SAS_ADSR_KEY_OFF_REFUSED},     /* p0 */
+    {0x30fbu, 0x102cu, SAS_ADSR_ENDED, 0u},                           /* p1 */
+    {0xb083u, 0x900eu, SAS_ADSR_ENDED, 0u},                           /* p2 */
+    {0x40cfu, 0xc830u, SAS_ADSR_VOICE0_PLAYING, 0u},                  /* p3 */
+    {0xb800u, 0x5fdfu, SAS_ADSR_VOICE0_PLAYING, 0u},                  /* p4 */
+    {0x0049u, 0x481eu, SAS_ADSR_ENDED, SAS_ADSR_KEY_OFF_REFUSED},     /* p5 */
+    {0x7f0fu, 0x002cu, SAS_ADSR_ENDED, 0u},                           /* p6: height 0, but still on */
+    {0x20a5u, 0x8c24u, SAS_ADSR_ENDED, 0u},                           /* p7 */
+    {0x100fu, 0x510au, SAS_ADSR_ENDED, SAS_ADSR_KEY_OFF_REFUSED},     /* p8 */
 };
 #define SAS_ADSR_SIMPLE_PAIRS (sizeof(k_sas_adsr_simple_pairs) / sizeof(k_sas_adsr_simple_pairs[0]))
 
@@ -60430,12 +60457,7 @@ static void test_sas_simple_adsr_psp_sas_002_pairs(void) {
         if (r->calls[6] != 0u) key_on = 0;
         if (r->calls[8] != k_sas_adsr_simple_pairs[pair].key_off) key_off = 0;
         if (r->core_failed) core = 0;
-        if (k_sas_adsr_simple_pairs[pair].deviates) {
-            printf("sas-adsr: KNOWN DEVIATION SimpleADSR p%u (0x%04x/0x%04x) end flag after grain 1023 "
-                   "got=0x%08x want=0x%08x (PSP-SAS-002 sas-adsr-p%u-calls out9; exponential release)\n",
-                   (unsigned)pair, (unsigned)r->calls[0], (unsigned)r->calls[1], (unsigned)r->calls[9],
-                   (unsigned)k_sas_adsr_simple_pairs[pair].end_flag, (unsigned)pair);
-        } else {
+        {
             char what[160];
             snprintf(what, sizeof(what),
                      "SimpleADSR p%u (0x%04x/0x%04x): the end flag after grain 1023 is 0x%08x "
@@ -60777,8 +60799,8 @@ static void test_sas_envelope_nonlinear_decay_keeps_ppsspp_rule(void) {
  * - -0x1000 on a side plays 0xf901 (-1791), the floor of -1790.25: the volume first, then the envelope.
  * - The output starts with 33 zero samples after KeyOn.
  * - At pitch 0x1800 an in-between sample plays at some block ends (-1663 between -1791 and -1535): the straight
- *   line between two samples. The cells hold every sample of the five runs to that line, which no published row
- *   does; its rounding is not settled by them. */
+ *   line between two samples. The cells hold every sample of the five runs to that line, rounded up as in
+ *   PSP-SAS-012. */
 #define NID_SAS_MIX_CORE_WITH_MIX 0x50a14dfcu
 #define NID_SAS_MIX_SET_VOLUME    0x440ca7d8u
 #define NID_SAS_MIX_SET_VOICE     0x99944089u
@@ -61331,13 +61353,15 @@ static void test_sas_mix_psp_sas_003_pitch_cells(void) {
         for (uint32_t s = 34u; s < n; s++) {
             const uint32_t step = k_sas_mix_pitch_cells[i].pcm && k_sas_mix_pitch_cells[i].pitch > 0x1000
                                       ? 0x1000u : (uint32_t)k_sas_mix_pitch_cells[i].pitch;
-            const uint32_t at = (s - 32u) * step, whole = at >> 12;
+            const uint32_t at = (s - 32u) * step;
+            /* A PCM voice whose last step reached no new sample draws the next pair's line (PSP-SAS-012). */
+            const uint32_t whole = (at >> 12) + (k_sas_mix_pitch_cells[i].pcm && at >> 12 == (at - step) >> 12);
             const int from = k_sas_mix_pitch_cells[i].pcm ? 8 * (int)whole : sas_mix_step_level(whole - 1u);
             const int to = k_sas_mix_pitch_cells[i].pcm ? 8 * (int)(whole + 1u) : sas_mix_step_level(whole);
-            const int64_t value = from + (to - from) * (int)(at & 0xfffu) / 0x1000;
+            const int64_t value = from - ((-(to - from) * (int)(at & 0xfffu)) >> 12);
             if (left[s] != (int16_t)((value * SAS_MIX_TOP_HEIGHT) >> 30)) on_line = 0;
         }
-        snprintf(what, sizeof(what), "sas-mix-p-%s: each sample is on the straight line between two (inferred)", name);
+        snprintf(what, sizeof(what), "sas-mix-p-%s: each sample is on the straight line between two", name);
         expect(on_line, what);
         if (!k_sas_mix_pitch_cells[i].pcm) {
             /* Runs of one block's level, an in-between sample counted with the block before it, from the second sample
@@ -61384,8 +61408,9 @@ static void test_sas_mix_psp_sas_003_pitch_cells(void) {
 
 /* A PCM voice below pitch 0x1000 (#5633): its position follows the pitch, so at 0x0800 (measured, PSP-SAS-003)
  * 50 samples last 100 output samples and a loop returns to its start after them. 0x0400 is the same scale at a
- * pitch no record measures, and at 0x2000 and 0x1000 the 50 samples last 50. The cells read whole positions, and the
- * sample halfway between two at 0x0800. The voice starts at output sample 32, where its height is still 0. */
+ * pitch no record measures, and at 0x2000 and 0x1000 the 50 samples last 50. The cells read whole positions, and at
+ * 0x0800 the sample after each, which is halfway between the next two (PSP-SAS-012). The last sample of a sound that
+ * plays once is not heard. The voice starts at output sample 32, where its height is still 0. */
 static void test_sas_pcm_voice_follows_a_low_pitch(void) {
     static const struct { int32_t pitch; uint32_t outputs_per_sample; } cells[] = {
         {0x0400, 4u}, {0x0800, 2u}, {0x1000, 1u}, {0x2000, 1u},
@@ -61407,13 +61432,13 @@ static void test_sas_pcm_voice_follows_a_low_pitch(void) {
             int plays = setup;
             for (uint32_t s = 0; 32u + s * per + per / 2u < SAS_MIX_GRAIN; s++) {
                 const uint32_t at = s < SAMPLES ? s : LOOP_START + (s - SAMPLES) % (SAMPLES - LOOP_START);
-                const int32_t source = loop || s < SAMPLES ? (int32_t)(0x1000u + 0x100u * at) : 0;
+                const int32_t source = loop || s + 1u < SAMPLES ? (int32_t)(0x1000u + 0x100u * at) : 0;
                 const int32_t got = sas_mix_short(2u * (32u + s * per)), half = sas_mix_short(2u * (32u + s * per + 1u));
                 /* The envelope steps to the full height once, then holds 0x3ff00000 of 0x40000000. */
                 const int64_t height = s * per > 1u ? SAS_MIX_TOP_HEIGHT : s ? 0x40000000 : 0;
                 if (got != (int32_t)((source * height) >> 30)) plays = 0;
-                if (per == 2u && s && s + 1u < SAMPLES &&
-                    half != (int32_t)(((int64_t)(source + 0x80) * SAS_MIX_TOP_HEIGHT) >> 30)) plays = 0;
+                if (per == 2u && s && s + 2u < SAMPLES &&
+                    half != (int32_t)(((int64_t)(source + 0x180) * SAS_MIX_TOP_HEIGHT) >> 30)) plays = 0;
             }
             snprintf(what, sizeof(what), "a %s PCM voice at pitch 0x%04x plays each source sample for %u output samples",
                      loop ? "looping" : "one-shot", (unsigned)cells[i].pitch, (unsigned)per);
@@ -61565,8 +61590,9 @@ static void test_sas_pause_flags_and_paused_voice(void) {
     expect(sas_voice_call(&cpu, NID_SAS_GET_ENV_HEIGHT, CORE, 0u) == height,
            "sas-pause: the paused voice keeps its envelope height across the grain (Height change: 0)");
     int silent = 1;
-    for (uint32_t i = 0; i < OUT_BYTES; i++) if (g_mem[OUT - 0x08000000u + i] != 0u) { silent = 0; break; }
-    expect(silent, "sas-pause: the paused voice adds nothing to the grain (PPSSPP-derived)");
+    for (uint32_t i = 0; i < OUT_BYTES; i++)
+        if (i / 2u % GRAIN >= 21u && g_mem[OUT - 0x08000000u + i] != 0u) { silent = 0; break; }
+    expect(silent, "sas-pause: the paused voice adds nothing to the grain after its fade of 21 samples");
     expect(sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, CORE, 0u) == SAS_ERROR_VOICE_PAUSED &&
                sas_pause_flag(&cpu, CORE) == 1u,
            "sas-pause: KeyOn on the paused voice returns 0x80420016 (keyon.expected: While paused) and leaves it paused");
@@ -61764,9 +61790,7 @@ static void test_sas_key_psp_sas_005_cells(void) {
 
 /* What comes after a VAG is set over a playing VAG (#5651, #6062): both cells of sas-next (run_sas_next in
  * tests/fixtures/psp_oracle/probe.c) against every word PSP-SAS-006 has of them, PSP-measured on
- * 2026-12-26 (UTC) on one PSP-3000 with custom firmware ARK 5.3.1. One sample differs, and is printed as a
- * KNOWN DEVIATION: at the second key-on of "loop", where the voice still sounds, a PSP plays the first sound's
- * due sample once more, and here the voice is silent at once. */
+ * 2026-12-26 (UTC) on one PSP-3000 with custom firmware ARK 5.3.1. */
 enum { SAS_NEXT_STREAM = 6u * SAS_MIX_GRAIN, SAS_NEXT_BLOCKS = 32u };
 /* The recorded sample `at`: every 16th one, two in a word, the earlier one low. */
 static uint16_t sas_next_word(const uint32_t *part, uint32_t at) {
@@ -61840,19 +61864,14 @@ static void test_sas_next_psp_sas_006_cells(void) {
         got[13] = ok ? 0u : 1u;
         int answers = 1, heard = 1, next = 1;
         for (int i = 0; i < 16; i++)
-            answers = answers && got[i] == (i == 15 ? (uint32_t)SAS_KEY_FIRST : cells[c].calls[i]);
+            answers = answers && got[i] == cells[c].calls[i];
         for (uint32_t at = 0; at < 3u * SAS_KEY_WINDOW; at += SAS_KEY_STRIDE) {
             const uint32_t *part = at < SAS_KEY_WINDOW ? before : at < 2u * SAS_KEY_WINDOW ? cells[c].seta : cells[c].setb;
             heard = heard && sas_next_word(part, at % SAS_KEY_WINDOW) == (uint16_t)stream[at];
         }
         for (uint32_t at = 0; at < SAS_KEY_WINDOW; at += SAS_KEY_STRIDE) {
             const uint16_t want = sas_next_word(cells[c].key, at), here = (uint16_t)s_sas_key_window[at];
-            if (at == 0u && cells[c].loop && here == 0u)
-                printf("sas-next: KNOWN DEVIATION loop-key sample 0 got=0x%04x want=0x%04x (PSP-SAS-006 "
-                       "sas-next-loop-key out0; a voice that sounds ends its sample at a second key-on)\n",
-                       (unsigned)here, (unsigned)want);
-            else
-                next = next && want == here;
+            next = next && want == here;
         }
         snprintf(what, sizeof(what), "PSP-SAS-006 sas-next-%s-calls: the answers, heights and end flags", cells[c].name);
         expect(answers, what);
@@ -61867,7 +61886,7 @@ static void test_sas_next_psp_sas_006_cells(void) {
 /* A key-off on a voice that is off, released, paused or without a sound (#5651): the six cells of sas-off
  * (run_sas_off in tests/fixtures/psp_oracle/probe.c) against every word PSP-SAS-007 has of them, PSP-measured
  * on 2026-12-26 (UTC) on one PSP-3000. out14 is the first sample that is not 0 after the last key-on. In "release"
- * a PSP plays the old sound's due sample there once more, as in sas-next: a KNOWN DEVIATION, printed.
+ * that is the first of the old sound's fade.
  *
  * MUTANT: h_SasSetKeyOff refuses only a voice that is off with its key up -- release and paused answer 0.
  * MUTANT: a grain leaves the key of a voice without a sound down -- wait-core answers 0. */
@@ -61930,11 +61949,6 @@ static void test_sas_off_psp_sas_007_cells(void) {
         got[13] = sas_adsr_key_on(&cpu);
         const uint32_t first = sas_key_window(&cpu, &ok);
         got[14] = first;
-        if (cells[c].act == OFF_KEY_OFF && first == SAS_KEY_FIRST) {
-            printf("sas-off: KNOWN DEVIATION release out14 got=0x%x want=0x%x (PSP-SAS-007 sas-off-release; a voice "
-                   "that sounds ends its sample at a second key-on)\n", (unsigned)first, (unsigned)cells[c].want[14]);
-            got[14] = cells[c].want[14];
-        }
         got[15] = ok ? 0u : 1u;
         int same = 1;
         for (int i = 0; i < 16; i++) {
@@ -62130,7 +62144,7 @@ static void test_sas_rest_args_psp_sas_008(void) {
  * level each.
  *
  * MUTANT: the bit that comes in is a 1 for an odd number of set taps -- the register stays 0 and all is silent.
- * MUTANT: the wait has no 2 added, or the first step comes after a whole wait -- sums and levels differ. */
+ * MUTANT: a tick comes one sample early -- sums and levels differ. */
 static void test_sas_noise_psp_sas_008(void) {
     enum { GRAINS = 66, LEVELS = 33 };
     static const struct { uint32_t value, sums[8]; } sums[] = {
@@ -62199,7 +62213,7 @@ static void test_sas_noise_psp_sas_008(void) {
         snprintf(what, sizeof(what), "PSP-SAS-008 sas-rest-noise-%02u: the noise is a PSP's, sample for sample", (unsigned)value);
         expect(ok, what);
     }
-    /* A second key-on starts the noise from its beginning. Inferred: every record is of a first one.
+    /* A second key-on starts the noise from its beginning, after the fade of the old one (PSP-SAS-012 has it too).
      * MUTANT: sas_voice_restart leaves noise_bits as they are -- the grains differ. */
     static int16_t first[SAS_MIX_GRAIN];
     sas_mix_cell_begin(&cpu);
@@ -62210,8 +62224,8 @@ static void test_sas_noise_psp_sas_008(void) {
     again = again && sas_mix_core(&cpu) == 0u && sas_mix_short(2u * 255u) != first[255] &&
             sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0u && sas_adsr_key_on(&cpu) == 0u &&
             sas_mix_core(&cpu) == 0u;
-    for (uint32_t f = 0; f < SAS_MIX_GRAIN; f++) again = again && sas_mix_short(2u * f) == first[f];
-    expect(again, "sas-noise: a second key-on starts the noise from its beginning (inferred)");
+    for (uint32_t f = 32; f < SAS_MIX_GRAIN; f++) again = again && sas_mix_short(2u * f) == first[f];
+    expect(again, "sas-noise: a second key-on starts the noise from its beginning");
     /* A second noise voice with the same clock doubles the first: each has its own register. A pitch of 0, which
      * silences a sound, does not silence a noise. Both inferred.
      * MUTANT: one register for all voices -- the two take turns. MUTANT: the pitch check has no noise exception. */
@@ -62236,6 +62250,330 @@ static void test_sas_noise_psp_sas_008(void) {
           sas_voice_call(&cpu, NID_SAS_SET_KEY_ON, SAS_MIX_CORE, 0u) == 0u && sas_mix_core(&cpu) == 0u;
     for (uint32_t f = 0; f < SAS_MIX_GRAIN; f++) two = two && both[f] == 2 * sas_mix_short(2u * f);
     expect(two, "sas-noise: two noise voices have a register each (inferred)");
+    sr_hle_test_sas_reset();
+}
+
+/* The noise at all 64 clock values (#5864), PSP-measured on 2026-12-26 (UTC) on one PSP-3000 (case sas-rev-set of
+ * tests/fixtures/psp_oracle on the branch of the reverb probe, boot 430): how often the sample changes in `frames`
+ * frames, and at which frames it does first, up to 11.
+ *
+ * MUTANT: a remainder steps at other ticks of the eight -- its 15 clocks differ. */
+static void test_sas_noise_all_64_clocks(void) {
+    static const struct { uint32_t clock, changes, frames, at[11]; } rows[64] = {
+        { 0u, 0x4, 0x28000, {0xc024, 0x14026, 0x1c028, 0x2402a}},
+        { 1u, 0x5, 0x28000, {0xc024, 0x14026, 0x18027, 0x1c028, 0x2402a}},
+        { 2u, 0x6, 0x28000, {0x8023, 0xc024, 0x14026, 0x18027, 0x1c028, 0x2402a}},
+        { 3u, 0x7, 0x28000, {0x8023, 0xc024, 0x10025, 0x14026, 0x18027, 0x1c028, 0x2402a}},
+        { 4u, 0x9, 0x28000, {0x6024, 0xa026, 0xe028, 0x1202a, 0x1602c, 0x1a02e, 0x1e030, 0x22032, 0x26034}},
+        { 5u, 0xb, 0x26100, {0x6024, 0xa026, 0xc027, 0xe028, 0x1202a, 0x1602c, 0x1a02e, 0x1c02f, 0x1e030, 0x22032, 0x26034}},
+        { 6u, 0xb, 0x1e100, {0x4023, 0x6024, 0xa026, 0xc027, 0xe028, 0x1202a, 0x1402b, 0x1602c, 0x1a02e, 0x1c02f, 0x1e030}},
+        { 7u, 0xb, 0x1a100, {0x4023, 0x6024, 0x8025, 0xa026, 0xc027, 0xe028, 0x1202a, 0x1402b, 0x1602c, 0x1802d, 0x1a02e}},
+        { 8u, 0xb, 0x17100, {0x3024, 0x5026, 0x7028, 0x902a, 0xb02c, 0xd02e, 0xf030, 0x11032, 0x13034, 0x15036, 0x17038}},
+        { 9u, 0xb, 0x13100, {0x3024, 0x5026, 0x6027, 0x7028, 0x902a, 0xb02c, 0xd02e, 0xe02f, 0xf030, 0x11032, 0x13034}},
+        {10u, 0xb, 0xf100, {0x2023, 0x3024, 0x5026, 0x6027, 0x7028, 0x902a, 0xa02b, 0xb02c, 0xd02e, 0xe02f, 0xf030}},
+        {11u, 0xb, 0xd100, {0x2023, 0x3024, 0x4025, 0x5026, 0x6027, 0x7028, 0x902a, 0xa02b, 0xb02c, 0xc02d, 0xd02e}},
+        {12u, 0xb, 0xb900, {0x1824, 0x2826, 0x3828, 0x482a, 0x582c, 0x682e, 0x7830, 0x8832, 0x9834, 0xa836, 0xb838}},
+        {13u, 0xb, 0x9900, {0x1824, 0x2826, 0x3027, 0x3828, 0x482a, 0x582c, 0x682e, 0x702f, 0x7830, 0x8832, 0x9834}},
+        {14u, 0xb, 0x7900, {0x1023, 0x1824, 0x2826, 0x3027, 0x3828, 0x482a, 0x502b, 0x582c, 0x682e, 0x702f, 0x7830}},
+        {15u, 0xb, 0x6900, {0x1023, 0x1824, 0x2025, 0x2826, 0x3027, 0x3828, 0x482a, 0x502b, 0x582c, 0x602d, 0x682e}},
+        {16u, 0xb, 0x5d00, {0xc24, 0x1426, 0x1c28, 0x242a, 0x2c2c, 0x342e, 0x3c30, 0x4432, 0x4c34, 0x5436, 0x5c38}},
+        {17u, 0xb, 0x4d00, {0xc24, 0x1426, 0x1827, 0x1c28, 0x242a, 0x2c2c, 0x342e, 0x382f, 0x3c30, 0x4432, 0x4c34}},
+        {18u, 0xb, 0x3d00, {0x823, 0xc24, 0x1426, 0x1827, 0x1c28, 0x242a, 0x282b, 0x2c2c, 0x342e, 0x382f, 0x3c30}},
+        {19u, 0xb, 0x3500, {0x823, 0xc24, 0x1025, 0x1426, 0x1827, 0x1c28, 0x242a, 0x282b, 0x2c2c, 0x302d, 0x342e}},
+        {20u, 0xb, 0x2f00, {0x624, 0xa26, 0xe28, 0x122a, 0x162c, 0x1a2e, 0x1e30, 0x2232, 0x2634, 0x2a36, 0x2e38}},
+        {21u, 0xb, 0x2700, {0x624, 0xa26, 0xc27, 0xe28, 0x122a, 0x162c, 0x1a2e, 0x1c2f, 0x1e30, 0x2232, 0x2634}},
+        {22u, 0xb, 0x1f00, {0x423, 0x624, 0xa26, 0xc27, 0xe28, 0x122a, 0x142b, 0x162c, 0x1a2e, 0x1c2f, 0x1e30}},
+        {23u, 0xb, 0x1b00, {0x423, 0x624, 0x825, 0xa26, 0xc27, 0xe28, 0x122a, 0x142b, 0x162c, 0x182d, 0x1a2e}},
+        {24u, 0xb, 0x1800, {0x324, 0x526, 0x728, 0x92a, 0xb2c, 0xd2e, 0xf30, 0x1132, 0x1334, 0x1536, 0x1738}},
+        {25u, 0xb, 0x1400, {0x324, 0x526, 0x627, 0x728, 0x92a, 0xb2c, 0xd2e, 0xe2f, 0xf30, 0x1132, 0x1334}},
+        {26u, 0xb, 0x1000, {0x223, 0x324, 0x526, 0x627, 0x728, 0x92a, 0xa2b, 0xb2c, 0xd2e, 0xe2f, 0xf30}},
+        {27u, 0xb, 0xe00, {0x223, 0x324, 0x425, 0x526, 0x627, 0x728, 0x92a, 0xa2b, 0xb2c, 0xc2d, 0xd2e}},
+        {28u, 0xb, 0xc00, {0x1a4, 0x2a6, 0x3a8, 0x4aa, 0x5ac, 0x6ae, 0x7b0, 0x8b2, 0x9b4, 0xab6, 0xbb8}},
+        {29u, 0xb, 0xa00, {0x1a4, 0x2a6, 0x327, 0x3a8, 0x4aa, 0x5ac, 0x6ae, 0x72f, 0x7b0, 0x8b2, 0x9b4}},
+        {30u, 0xb, 0x800, {0x123, 0x1a4, 0x2a6, 0x327, 0x3a8, 0x4aa, 0x52b, 0x5ac, 0x6ae, 0x72f, 0x7b0}},
+        {31u, 0xb, 0x700, {0x123, 0x1a4, 0x225, 0x2a6, 0x327, 0x3a8, 0x4aa, 0x52b, 0x5ac, 0x62d, 0x6ae}},
+        {32u, 0xb, 0x600, {0xe4, 0x166, 0x1e8, 0x26a, 0x2ec, 0x36e, 0x3f0, 0x472, 0x4f4, 0x576, 0x5f8}},
+        {33u, 0xb, 0x500, {0xe4, 0x166, 0x1a7, 0x1e8, 0x26a, 0x2ec, 0x36e, 0x3af, 0x3f0, 0x472, 0x4f4}},
+        {34u, 0xb, 0x400, {0xa3, 0xe4, 0x166, 0x1a7, 0x1e8, 0x26a, 0x2ab, 0x2ec, 0x36e, 0x3af, 0x3f0}},
+        {35u, 0xd, 0x400, {0xa3, 0xe4, 0x125, 0x166, 0x1a7, 0x1e8, 0x26a, 0x2ab, 0x2ec, 0x32d, 0x36e}},
+        {36u, 0xe, 0x400, {0x84, 0xc6, 0x108, 0x14a, 0x18c, 0x1ce, 0x210, 0x252, 0x294, 0x2d6, 0x318}},
+        {37u, 0xd, 0x300, {0x84, 0xc6, 0xe7, 0x108, 0x14a, 0x18c, 0x1ce, 0x1ef, 0x210, 0x252, 0x294}},
+        {38u, 0x10, 0x300, {0x63, 0x84, 0xc6, 0xe7, 0x108, 0x14a, 0x16b, 0x18c, 0x1ce, 0x1ef, 0x210}},
+        {39u, 0xc, 0x200, {0x63, 0x84, 0xa5, 0xc6, 0xe7, 0x108, 0x14a, 0x16b, 0x18c, 0x1ad, 0x1ce}},
+        {40u, 0xd, 0x200, {0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x120, 0x142, 0x164, 0x186, 0x1a8}},
+        {41u, 0x10, 0x200, {0x54, 0x76, 0x87, 0x98, 0xba, 0xdc, 0xfe, 0x10f, 0x120, 0x142, 0x164}},
+        {42u, 0x14, 0x200, {0x43, 0x54, 0x76, 0x87, 0x98, 0xba, 0xcb, 0xdc, 0xfe, 0x10f, 0x120}},
+        {43u, 0xb, 0x100, {0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xba, 0xcb, 0xdc, 0xed, 0xfe}},
+        {44u, 0xb, 0x100, {0x3c, 0x4e, 0x60, 0x72, 0x84, 0x96, 0xa8, 0xba, 0xcc, 0xde, 0xf0}},
+        {45u, 0xe, 0x100, {0x3c, 0x4e, 0x57, 0x60, 0x72, 0x84, 0x96, 0x9f, 0xa8, 0xba, 0xcc}},
+        {46u, 0x11, 0x100, {0x33, 0x3c, 0x4e, 0x57, 0x60, 0x72, 0x7b, 0x84, 0x96, 0x9f, 0xa8}},
+        {47u, 0x14, 0x100, {0x33, 0x3c, 0x45, 0x4e, 0x57, 0x60, 0x72, 0x7b, 0x84, 0x8d, 0x96}},
+        {48u, 0x15, 0x100, {0x30, 0x3a, 0x44, 0x4e, 0x58, 0x62, 0x6c, 0x76, 0x80, 0x8a, 0x94}},
+        {49u, 0x1a, 0x100, {0x30, 0x3a, 0x3f, 0x44, 0x4e, 0x58, 0x62, 0x67, 0x6c, 0x76, 0x80}},
+        {50u, 0x20, 0x100, {0x2b, 0x30, 0x3a, 0x3f, 0x44, 0x4e, 0x53, 0x58, 0x62, 0x67, 0x6c}},
+        {51u, 0x26, 0x100, {0x2b, 0x30, 0x35, 0x3a, 0x3f, 0x44, 0x4e, 0x53, 0x58, 0x5d, 0x62}},
+        {52u, 0x24, 0x100, {0x2a, 0x30, 0x36, 0x3c, 0x42, 0x48, 0x4e, 0x54, 0x5a, 0x60, 0x66}},
+        {53u, 0x2d, 0x100, {0x2a, 0x30, 0x33, 0x36, 0x3c, 0x42, 0x48, 0x4b, 0x4e, 0x54, 0x5a}},
+        {54u, 0x37, 0x100, {0x27, 0x2a, 0x30, 0x33, 0x36, 0x3c, 0x3f, 0x42, 0x48, 0x4b, 0x4e}},
+        {55u, 0x40, 0x100, {0x27, 0x2a, 0x2d, 0x30, 0x33, 0x36, 0x3c, 0x3f, 0x42, 0x45, 0x48}},
+        {56u, 0x37, 0x100, {0x27, 0x2b, 0x2f, 0x33, 0x37, 0x3b, 0x3f, 0x43, 0x47, 0x4b, 0x4f}},
+        {57u, 0x45, 0x100, {0x27, 0x2b, 0x2d, 0x2f, 0x33, 0x37, 0x3b, 0x3d, 0x3f, 0x43, 0x47}},
+        {58u, 0x53, 0x100, {0x25, 0x27, 0x2b, 0x2d, 0x2f, 0x33, 0x35, 0x37, 0x3b, 0x3d, 0x3f}},
+        {59u, 0x61, 0x100, {0x25, 0x27, 0x29, 0x2b, 0x2d, 0x2f, 0x33, 0x35, 0x37, 0x39, 0x3b}},
+        {60u, 0x71, 0x100, {0x21, 0x22, 0x23, 0x25, 0x27, 0x29, 0x2b, 0x2d, 0x2f, 0x31, 0x33}},
+        {61u, 0x71, 0x100, {0x21, 0x22, 0x23, 0x25, 0x27, 0x29, 0x2b, 0x2d, 0x2f, 0x31, 0x33}},
+        {62u, 0x71, 0x100, {0x21, 0x22, 0x23, 0x25, 0x27, 0x29, 0x2b, 0x2d, 0x2f, 0x31, 0x33}},
+        {63u, 0x71, 0x100, {0x21, 0x22, 0x23, 0x25, 0x27, 0x29, 0x2b, 0x2d, 0x2f, 0x31, 0x33}},
+    };
+    CpuState cpu;
+    char what[96];
+    for (size_t c = 0; c < 64u; c++) {
+        sas_mix_cell_begin(&cpu);
+        int ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_volume(&cpu, 0x1000, 0x1000, 0, 0) == 0u &&
+                 sas_mix_envelope(&cpu) == 0u && sas_rest_call(&cpu, 0xb7660a23u, 0u, rows[c].clock, 0u) == 0u &&
+                 sas_adsr_key_on(&cpu) == 0u;
+        uint32_t changes = 0u;
+        int32_t last = 0;
+        for (uint32_t n = 0u; n < rows[c].frames; n++) {
+            const uint32_t f = (n) % SAS_MIX_GRAIN;
+            if (f == 0u) ok = ok && sas_mix_core(&cpu) == 0u;
+            const int32_t now = sas_mix_short(2u * f);
+            if (now != last && changes++ < 11u) ok = ok && rows[c].at[changes - 1u] == n;
+            last = now;
+        }
+        snprintf(what, sizeof(what), "sas-noise: clock %u changes when a PSP's does", (unsigned)rows[c].clock);
+        expect(ok && changes == rows[c].changes, what);
+    }
+    sr_hle_test_sas_reset();
+}
+
+/* One voice through the whole mixer: every cell of sas-voice (run by sas_voice_cell in
+ * tests/fixtures/psp_oracle/probe.c on the branch of that probe, PSP-SAS-012), PSP-measured on 2026-12-26 (UTC) on one
+ * PSP-3000, boot 432. `hash` is over both sides of every sample a cell plays, so a cell passes only if all of them
+ * are the PSP's. `last` is the last sample that is not 0, `most` the largest on each side, and the heights are read
+ * after every `every` grains; those a cell does not list are 0. */
+enum { SV_END, SV_PAUSE, SV_RESUME, SV_OFF, SV_ON, SV_PITCH, SV_LEVEL, SV_SOUND, SV_SECOND };
+enum { SV_VAG, SV_VAG_ONCE, SV_FLAT, SV_PCM, SV_PCM_ONCE, SV_NOISE };
+#define SV_PCM_SAMPLES 512u
+static const struct {
+    const char *name;
+    int sound, pitch, left, right, envelope;
+    uint32_t grains, every, last, most, hash, height, heights;
+    struct { uint32_t grain; int what; uint32_t value; } steps[5];
+} k_sas_voice_cells[] = {
+    {"vag-p1000", SV_VAG, 0x1000, 0x1000, 0x0, 0, 6u, 1u, 0x5fe, 0x7fe0, 0x97695d93, 0u, 6u, {{0, SV_END, 0}}},
+    {"vag-p0333", SV_VAG, 0x333, 0x1000, 0x0, 0, 6u, 1u, 0x5ff, 0x6d54, 0x49ddd850, 6u, 6u, {{0, SV_END, 0}}},
+    {"vag-p0800", SV_VAG, 0x800, 0x1000, 0x0, 0, 6u, 1u, 0x5fe, 0x7fe0, 0xb7638407, 12u, 6u, {{0, SV_END, 0}}},
+    {"vag-p0fff", SV_VAG, 0xfff, 0x1000, 0x0, 0, 6u, 1u, 0x5ff, 0x7fe0, 0xbe0af46d, 18u, 6u, {{0, SV_END, 0}}},
+    {"vag-p1001", SV_VAG, 0x1001, 0x1000, 0x0, 0, 6u, 1u, 0x5ff, 0x7fe0, 0xd94dc68e, 24u, 6u, {{0, SV_END, 0}}},
+    {"vag-p1800", SV_VAG, 0x1800, 0x1000, 0x0, 0, 6u, 1u, 0x5ff, 0x7fe0, 0x960ee415, 30u, 6u, {{0, SV_END, 0}}},
+    {"vag-p2a00", SV_VAG, 0x2a00, 0x1000, 0x0, 0, 6u, 1u, 0x5ff, 0x7fe0, 0xc122ecef, 36u, 6u, {{0, SV_END, 0}}},
+    {"vag-p3abc", SV_VAG, 0x3abc, 0x1000, 0x0, 0, 6u, 1u, 0x5ff, 0x7fe0, 0x8fed5236, 42u, 6u, {{0, SV_END, 0}}},
+    {"vag-p4000", SV_VAG, 0x4000, 0x1000, 0x0, 0, 6u, 1u, 0x5ff, 0x7fe0, 0x8a4c743d, 48u, 6u, {{0, SV_END, 0}}},
+    {"pcm-p1000", SV_PCM, 0x1000, 0x1000, 0x0, 0, 6u, 1u, 0x5ff, 0x7fcc, 0x7152d183, 54u, 6u, {{0, SV_END, 0}}},
+    {"pcm-p0555", SV_PCM, 0x555, 0x1000, 0x0, 0, 6u, 1u, 0x5ff, 0x7d61, 0x27558ed8, 60u, 6u, {{0, SV_END, 0}}},
+    {"pcm-p0c00", SV_PCM, 0xc00, 0x1000, 0x0, 0, 6u, 1u, 0x5ff, 0x7fcc, 0x33ee470c, 66u, 6u, {{0, SV_END, 0}}},
+    {"pcm-p1800", SV_PCM, 0x1800, 0x1000, 0x0, 0, 6u, 1u, 0x5ff, 0x7fcc, 0x7152d183, 72u, 6u, {{0, SV_END, 0}}},
+    {"once-vag-p1000", SV_VAG_ONCE, 0x1000, 0x1000, 0x0, 0, 6u, 1u, 0x137, 0x5431, 0x8d070b5d, 78u, 1u, {{0, SV_END, 0}}},
+    {"once-vag-p0555", SV_VAG_ONCE, 0x555, 0x1000, 0x0, 0, 6u, 1u, 0x368, 0x5393, 0xc0b7538c, 79u, 3u, {{0, SV_END, 0}}},
+    {"once-vag-p1800", SV_VAG_ONCE, 0x1800, 0x1000, 0x0, 0, 6u, 1u, 0xda, 0x5431, 0x8f4ae496, 82u, 0u, {{0, SV_END, 0}}},
+    {"once-pcm-p1000", SV_PCM_ONCE, 0x1000, 0x1000, 0x0, 0, 6u, 1u, 0x14a, 0x7fa6, 0xa6acdeec, 82u, 1u, {{0, SV_END, 0}}},
+    {"once-pcm-p0c00", SV_PCM_ONCE, 0xc00, 0x1000, 0x0, 0, 6u, 1u, 0x1ae, 0x7c3c, 0xfce317cf, 83u, 1u, {{0, SV_END, 0}}},
+    {"volume-odd", SV_VAG, 0x1000, 0x333, -0x333, 0, 3u, 1u, 0x2ff, 0x19921990, 0x4fc39932, 84u, 3u, {{0, SV_END, 0}}},
+    {"volume-small", SV_VAG, 0x1000, 0x1, -0x1, 0, 3u, 1u, 0x2ff, 0x80006, 0x3f0e34c6, 87u, 3u, {{0, SV_END, 0}}},
+    {"volume-height", SV_VAG, 0x1000, 0xfff, -0xabc, 1, 4u, 1u, 0x3ff, 0x27963afc, 0x21646aeb, 90u, 4u, {{0, SV_END, 0}}},
+    {"curve-bent", SV_FLAT, 0x1000, 0x1000, 0x0, 2, 32u, 1u, 0x19ff, 0x7000, 0xc5fe7482, 94u, 25u, {{24, SV_OFF, 0}}},
+    {"curve-exp-attack", SV_FLAT, 0x1000, 0x1000, 0x0, 3, 32u, 1u, 0x19ff, 0x7000, 0x83040270, 119u, 25u, {{24, SV_OFF, 0}}},
+    {"curve-exp-falls", SV_FLAT, 0x1000, 0x1000, 0x0, 4, 64u, 1u, 0x3061, 0x7000, 0x495512ec, 144u, 51u, {{40, SV_OFF, 0}}},
+    {"curve-rise-exp-release", SV_FLAT, 0x1000, 0x1000, 0x0, 5, 512u, 8u, 0x13c04, 0x7000, 0xcf5172bf, 195u, 44u, {{8, SV_OFF, 0}}},
+    {"curve-direct", SV_FLAT, 0x1000, 0x1000, 0x0, 6, 16u, 1u, 0xfff, 0x7000, 0x23c487c5, 239u, 16u, {{8, SV_OFF, 0}}},
+    {"curve-p1", SV_FLAT, 0x1000, 0x1000, 0x0, 7, 1024u, 16u, 0x1f94b, 0x7000, 0x5659ba31, 255u, 34u, {{200, SV_OFF, 0}}},
+    {"pause", SV_VAG, 0x1000, 0x1000, 0x0, 0, 10u, 1u, 0x9ff, 0x7fe0, 0xd2426553, 289u, 10u, {{2, SV_PAUSE, 0}, {4, SV_RESUME, 0}, {6, SV_PAUSE, 0}, {6, SV_RESUME, 0}}},
+    {"pause-flat", SV_FLAT, 0x1000, 0x1000, 0x0, 0, 10u, 1u, 0x9ff, 0x7000, 0x443fb6c7, 299u, 10u, {{2, SV_PAUSE, 0}, {4, SV_RESUME, 0}}},
+    {"pause-release", SV_FLAT, 0x1000, 0x1000, 0x0, 0, 10u, 1u, 0x5ff, 0x7000, 0xaca05eb7, 309u, 5u, {{2, SV_OFF, 0}, {3, SV_PAUSE, 0}, {5, SV_RESUME, 0}}},
+    {"off", SV_VAG, 0x1000, 0x1000, 0x0, 0, 10u, 1u, 0x3ff, 0x7fe0, 0x2a210ac0, 314u, 3u, {{2, SV_OFF, 0}, {3, SV_OFF, 0}}},
+    {"again-in-release", SV_VAG, 0x1000, 0x1000, 0x0, 0, 10u, 1u, 0x9ff, 0x7fe0, 0x40c0941d, 317u, 10u, {{2, SV_OFF, 0}, {3, SV_ON, 0}}},
+    {"again-at-once", SV_VAG, 0x1000, 0x1000, 0x0, 0, 10u, 1u, 0x9ff, 0x7fe0, 0xa3c0532, 327u, 10u, {{2, SV_OFF, 0}, {2, SV_ON, 0}}},
+    {"again-after-end", SV_VAG_ONCE, 0x1000, 0x1000, 0x0, 0, 10u, 1u, 0x637, 0x5431, 0xa1629063, 337u, 6u, {{4, SV_ON, 0}, {5, SV_OFF, 0}, {5, SV_ON, 0}}},
+    {"pitch", SV_VAG, 0x1000, 0x1000, 0x0, 0, 10u, 1u, 0x9ff, 0x7fe0, 0xc8facd0f, 343u, 10u, {{2, SV_PITCH, 0x900u}, {4, SV_PITCH, 0}, {5, SV_PITCH, 0x1700u}, {7, SV_PITCH, 0x1000u}}},
+    {"volume", SV_FLAT, 0x1000, 0x1000, 0x0, 0, 10u, 1u, 0x9ff, 0x7000, 0x2680919d, 353u, 10u, {{2, SV_LEVEL, 0x400u}, {4, SV_LEVEL, 0}, {5, SV_LEVEL, 0x1000u}}},
+    {"sound-vag", SV_VAG, 0x1000, 0x1000, 0x0, 0, 10u, 1u, 0x637, 0x7fe0, 0xa2a94fda, 363u, 6u, {{2, SV_SOUND, SV_VAG_ONCE}, {4, SV_OFF, 0}, {5, SV_ON, 0}}},
+    {"sound-pcm", SV_VAG, 0x1000, 0x1000, 0x0, 0, 10u, 1u, 0x54a, 0x7fe0, 0x645a6145, 369u, 5u, {{2, SV_SOUND, SV_PCM_ONCE}, {4, SV_ON, 0}}},
+    {"sound-over-pcm", SV_PCM, 0x1000, 0x1000, 0x0, 0, 10u, 1u, 0x537, 0x7fcc, 0x6436abae, 374u, 5u, {{2, SV_SOUND, SV_VAG_ONCE}, {4, SV_ON, 0}}},
+    {"two-flat", SV_FLAT, 0x1000, 0x1000, 0x0, 0, 10u, 1u, 0x9ff, 0x70007fff, 0xc79043a6, 379u, 10u, {{2, SV_SECOND, SV_FLAT}}},
+    {"two-noise", SV_NOISE, 0x1000, 0x1000, 0x0, 0, 10u, 1u, 0x9ff, 0x7fc87fc8, 0xbad998bf, 389u, 10u, {{2, SV_SECOND, SV_NOISE}, {5, SV_OFF, 0}, {5, SV_ON, 0}, {7, SV_PAUSE, 0}, {8, SV_RESUME, 0}}},
+};
+static const uint32_t k_sas_voice_heights[] = {
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x12000000, 0x12000000, 0x12000000, 0x12000000, 0x15000000, 0x2d000000, 0x35520000, 0x3b520000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x1ff00000, 0x16df9c29, 0x2743bb05, 0x31338ff5, 0x3739b852, 0x3ae0a0f1, 0x3d176707, 0x3e6f0002,
+    0x3f3f4cf3, 0x3fbd945f, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x1ff00000,
+    0x296278d4, 0x1e17bd55, 0x1a8e5124, 0x176f4eff, 0x14ae352d, 0x123ffa43, 0x101ae0c3, 0xe365066, 0xc8ab37a,
+    0xb11586d, 0x9c4572a, 0x89e793c, 0x79b2511, 0x6b64b81, 0x5ec5777, 0x53a1fce, 0x49cda40, 0x41210b0, 0x39796de,
+    0x32b8213, 0x2cc2134, 0x277f60d, 0x22daf5c, 0x1ec236f, 0x1b24baa, 0x17f403d, 0x15234a1, 0x12a7457, 0x107600d,
+    0xe86b3f, 0xcd19d5, 0xb4fe5c, 0x9fb831, 0x8cf223, 0x7c60f4, 0x6dc237, 0x60db5f, 0x5578b6, 0x4b6c98, 0x428ec8,
+    0x285919, 0x187575, 0xed380, 0x8fc95, 0x5724e, 0x34ce7, 0x1ffd2, 0x135e8, 0xbb7b, 0x7143, 0x4444, 0x3ef00000,
+    0x3103d53d, 0x262c1975, 0x1dba6375, 0x1726df4c, 0x1207c4c7, 0xe0ab213, 0xaef7ece, 0x88433be, 0x6a1e74d,
+    0x52a4b76, 0x405c64f, 0x321f676, 0x2708bc1, 0x1e6602b, 0x17ac523, 0x126f7d7, 0xe5b443, 0xb2e098, 0x8b4b38,
+    0x6c7779, 0x547579, 0x41c305, 0x333360, 0x27dc56, 0x1f077c, 0x1826c4, 0x12cb8d, 0xe9f9d, 0xb5ff1, 0x8d847,
+    0x6dfcf, 0x5570a, 0x42516, 0x336e1, 0x27d40, 0x1ece7, 0x17c3d, 0x1249e, 0xe022, 0xab86, 0x819a, 0x6148, 0x48f6,
+    0x30000000, 0x30000000, 0x30000000, 0x30000000, 0x30000000, 0x30000000, 0x30000000, 0x30000000, 0x8000000,
+    0x8000000, 0x8000000, 0x8000000, 0x8000000, 0x8000000, 0x8000000, 0x8000000, 0x1bc80000, 0x37c80000, 0x3d3c743b,
+    0x3986a0df, 0x360a59a1, 0x32c421fa, 0x302e5298, 0x31ee5298, 0x33ae5298, 0x356e5298, 0x372e5298, 0x38ee5298,
+    0x2d04c170, 0x1b4de125, 0x108f6c18, 0xa0b3c8f, 0x6177635, 0x3b1ced7, 0x23d9e8e, 0x15be1e7, 0xd2f872, 0x7fee75,
+    0x4d9141, 0x2f0565, 0x1c7e87, 0x1141e9, 0xa713f, 0x64f16, 0x3cd54, 0x24813, 0x15bf3, 0xcd12, 0x7666, 0x40cc,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x1ff00000, 0x1ff00000, 0x1ff00000, 0x3ff00000, 0x3ff00000,
+    0x1ff00000, 0x3ff00000, 0x3ff00000, 0x1ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x0, 0x0, 0x0, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x1ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x0, 0x0,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x0, 0x0, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+    0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000, 0x3ff00000,
+};
+static uint32_t s_sas_voice_seed;
+static uint32_t sas_voice_random(void) {
+    s_sas_voice_seed = s_sas_voice_seed * 1103515245u + 12345u;
+    return s_sas_voice_seed >> 16;
+}
+static void sas_voice_sounds(void) {
+    s_sas_voice_seed = 5653u;
+    for (uint32_t b = 0; b < SAS_MIX_VAG_BLOCKS; b++) {
+        const uint8_t mark = b == 0u ? 0x06u : (b + 1u == SAS_MIX_VAG_BLOCKS ? 0x03u : 0x00u);
+        MEM_W8(SAS_MIX_STEPS + b * 16u, (uint8_t)((b / 5u % 5u) << 4 | (b / 5u % 5u != 0u ? 3u : 1u)));
+        MEM_W8(SAS_MIX_FLAT + b * 16u, 0u);
+        MEM_W8(SAS_MIX_STEPS + b * 16u + 1u, mark);
+        MEM_W8(SAS_MIX_FLAT + b * 16u + 1u, mark);
+        for (uint32_t i = 2u; i < 16u; i++) {
+            MEM_W8(SAS_MIX_STEPS + b * 16u + i, (uint8_t)sas_voice_random());
+            MEM_W8(SAS_MIX_FLAT + b * 16u + i, 0x77u);
+        }
+    }
+    for (uint32_t i = 0; i < SV_PCM_SAMPLES; i++) MEM_W16(SAS_MIX_PCM + 2u * i, (uint16_t)sas_voice_random());
+}
+static uint32_t sas_voice_do(uint32_t nid, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint32_t f) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = a; cpu.r[6] = b; cpu.r[7] = c; cpu.r[8] = d; cpu.r[9] = e; cpu.r[10] = f;
+    return sr_syscall(&cpu, nid);
+}
+static uint32_t sas_voice_sound(uint32_t voice, int sound) {
+    const uint32_t bytes = SAS_MIX_VAG_BLOCKS * 16u;
+    switch (sound) {
+    case SV_VAG: return sas_voice_do(NID_SAS_MIX_SET_VOICE, voice, SAS_MIX_STEPS, bytes, 1u, 0, 0);
+    case SV_VAG_ONCE: return sas_voice_do(NID_SAS_MIX_SET_VOICE, voice, SAS_MIX_STEPS, 160u, 0u, 0, 0);
+    case SV_FLAT: return sas_voice_do(NID_SAS_MIX_SET_VOICE, voice, SAS_MIX_FLAT, bytes, 1u, 0, 0);
+    case SV_PCM: return sas_voice_do(NID_SAS_MIX_SET_VOICE_PCM, voice, SAS_MIX_PCM, SV_PCM_SAMPLES, 200u, 0, 0);
+    case SV_PCM_ONCE: return sas_voice_do(NID_SAS_MIX_SET_VOICE_PCM, voice, SAS_MIX_PCM, 300u, 0xffffffffu, 0, 0);
+    default: return sas_voice_do(0xb7660a23u, voice, 56u, 0, 0, 0, 0);
+    }
+}
+/* The three curves, rates and the sustain level of the probe's envelopes; 7 is the pair p1 of sas-adsr. */
+static uint32_t sas_voice_curves(uint32_t voice, int envelope) {
+    static const struct { uint32_t curve[4], rate[4], level; } e[] = {
+        {{0, 1, 1, 1}, {0x40000000, 0x00100000, 0, 0x00200000}, 0x40000000},
+        {{0, 1, 1, 1}, {0x40000000, 0x01000000, 0, 0x00200000}, 0x12345678},
+        {{2, 1, 1, 1}, {0x00180000, 0x00100000, 0, 0x00200000}, 0x40000000},
+        {{4, 1, 1, 1}, {0x00800000, 0x00100000, 0, 0x00200000}, 0x40000000},
+        {{0, 3, 3, 3}, {0x40000000, 0x00800000, 0x00200000, 0x00800000}, 0x20000000},
+        {{0, 1, 0, 3}, {0x40000000, 0x40000000, 0x00080000, 0x00080000}, 0x10000000},
+        {{0, 5, 5, 5}, {0x40000000, 0x30000000, 0x18000000, 0x08000000}, 0x20000000},
+    };
+    if (envelope == 7) return sas_voice_do(NID_SAS_ADSR_SET_SIMPLE, voice, 0x30fbu, 0x102cu, 0, 0, 0);
+    const uint32_t *c = e[envelope].curve, *r = e[envelope].rate;
+    return sas_voice_do(NID_SAS_ADSR_SET_MODE, voice, 0xfu, c[0], c[1], c[2], c[3]) |
+           sas_voice_do(NID_SAS_ADSR_SET_RATES, voice, 0xfu, r[0], r[1], r[2], r[3]) |
+           sas_voice_do(NID_SAS_ADSR_SET_SL, voice, e[envelope].level, 0, 0, 0, 0);
+}
+static uint32_t sas_voice_step(int what, uint32_t value) {
+    switch (what) {
+    case SV_PAUSE: return sas_voice_do(0x787d04d5u, 1u, 1u, 0, 0, 0, 0);
+    case SV_RESUME: return sas_voice_do(0x787d04d5u, 1u, 0u, 0, 0, 0, 0);
+    case SV_OFF: return sas_voice_do(NID_SAS_SET_KEY_OFF, 0u, 0, 0, 0, 0, 0);
+    case SV_ON: return sas_voice_do(NID_SAS_SET_KEY_ON, 0u, 0, 0, 0, 0, 0);
+    case SV_PITCH: return sas_voice_do(NID_SAS_MIX_SET_PITCH, 0u, value, 0, 0, 0, 0);
+    case SV_LEVEL: return sas_voice_do(NID_SAS_MIX_SET_VOLUME, 0u, value, 0, 0, 0, 0);
+    case SV_SOUND: return sas_voice_sound(0u, (int)value);
+    default: break;
+    }
+    return sas_voice_sound(1u, (int)value) |
+           sas_voice_do(NID_SAS_MIX_SET_VOLUME, 1u, value == SV_FLAT ? 0x1000u : 0u, 0x1000u, 0, 0, 0) |
+           sas_voice_curves(1u, 0) | sas_voice_do(NID_SAS_SET_KEY_ON, 1u, 0, 0, 0, 0, 0);
+}
+static void test_sas_voice_psp_sas_012_cells(void) {
+    CpuState cpu;
+    char what[128];
+    for (size_t c = 0; c < sizeof(k_sas_voice_cells) / sizeof(k_sas_voice_cells[0]); c++) {
+        const char *name = k_sas_voice_cells[c].name;
+        sas_mix_cell_begin(&cpu);
+        sas_voice_sounds();
+        int ok = sas_mix_init(&cpu, 0u) == 0u && sas_voice_sound(0u, k_sas_voice_cells[c].sound) == 0u &&
+                 sas_voice_do(NID_SAS_MIX_SET_VOLUME, 0u, (uint32_t)k_sas_voice_cells[c].left,
+                              (uint32_t)k_sas_voice_cells[c].right, 0, 0, 0) == 0u &&
+                 sas_voice_curves(0u, k_sas_voice_cells[c].envelope) == 0u &&
+                 sas_voice_do(NID_SAS_MIX_SET_PITCH, 0u, (uint32_t)k_sas_voice_cells[c].pitch, 0, 0, 0, 0) == 0u &&
+                 sas_voice_do(NID_SAS_SET_KEY_ON, 0u, 0, 0, 0, 0, 0) == 0u;
+        uint32_t next = 0u, hash = 2166136261u, last = 0u, bad = 0u;
+        int most[2] = {0, 0};
+        for (uint32_t g = 0; g < k_sas_voice_cells[c].grains; g++) {
+            for (; next < 5u && k_sas_voice_cells[c].steps[next].what != SV_END && k_sas_voice_cells[c].steps[next].grain == g; next++) {
+                /* The second key-off of "off" is refused, and nothing else is. */
+                const uint32_t want = !strcmp(name, "off") && next == 1u ? 0x80420016u : 0u;
+                ok = ok && sas_voice_step(k_sas_voice_cells[c].steps[next].what, k_sas_voice_cells[c].steps[next].value) == want;
+            }
+            ok = ok && sas_mix_core(&cpu) == 0u;
+            for (uint32_t f = 0; f < SAS_MIX_GRAIN; f++) {
+                const int l = sas_mix_short(2u * f), r = sas_mix_short(2u * f + 1u);
+                hash = (hash ^ ((uint32_t)(uint16_t)l | (uint32_t)(uint16_t)r << 16)) * 16777619u;
+                if (l || r) last = g * SAS_MIX_GRAIN + f;
+                if ((l < 0 ? -l : l) > most[0]) most[0] = l < 0 ? -l : l;
+                if ((r < 0 ? -r : r) > most[1]) most[1] = r < 0 ? -r : r;
+            }
+            if ((g + 1u) % k_sas_voice_cells[c].every == 0u && g / k_sas_voice_cells[c].every < 64u) {
+                const uint32_t at = g / k_sas_voice_cells[c].every;
+                const uint32_t want = at < k_sas_voice_cells[c].heights ? k_sas_voice_heights[k_sas_voice_cells[c].height + at] : 0u;
+                const uint32_t got = sas_adsr_height(&cpu);
+                if (got != want && !bad++) printf("  sas-voice-%s: height %u is 0x%08x, a PSP's 0x%08x\n", name, (unsigned)at, (unsigned)got, (unsigned)want);
+            }
+        }
+        snprintf(what, sizeof(what), "PSP-SAS-012 sas-voice-%s: the calls and the heights are a PSP's", name);
+        expect(ok && !bad, what);
+        const uint32_t loud = (uint32_t)most[0] | (uint32_t)most[1] << 16;
+        const int same = hash == k_sas_voice_cells[c].hash && last == k_sas_voice_cells[c].last && loud == k_sas_voice_cells[c].most;
+        if (!same) printf("  sas-voice-%s: last 0x%x want 0x%x, most 0x%x want 0x%x\n", name, (unsigned)last,
+                          (unsigned)k_sas_voice_cells[c].last, (unsigned)loud, (unsigned)k_sas_voice_cells[c].most);
+        snprintf(what, sizeof(what), "PSP-SAS-012 sas-voice-%s: every sample is a PSP's", name);
+        expect(same, what);
+    }
+    sr_hle_test_sas_reset();
+}
+
+/* A pause does not use up the 32 silent samples of a key-on: the voice's state stands still. Inferred; the records
+ * have pauses of sounding voices only. */
+static void test_sas_pause_in_the_key_on_delay(void) {
+    CpuState cpu;
+    sas_mix_cell_begin(&cpu);
+    int ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0u && sas_mix_envelope(&cpu) == 0u &&
+             sas_adsr_key_on(&cpu) == 0u && sas_set_pause(&cpu, SAS_MIX_CORE, 1u, 1u) == 0u;
+    ok = ok && sas_key_window(&cpu, &ok) == SAS_KEY_NONE && sas_set_pause(&cpu, SAS_MIX_CORE, 1u, 0u) == 0u;
+    const uint32_t first = sas_key_window(&cpu, &ok);
+    expect(ok && first == SAS_KEY_FIRST, "sas-pause: a voice paused in front of its sound starts 33 samples after the pause");
     sr_hle_test_sas_reset();
 }
 
@@ -62328,13 +62666,12 @@ static void test_sas_key_beyond_psp_sas_005(void) {
          sas_adsr_key_on(&cpu) == 0u;
     (void)sas_key_window(&cpu, &ok);
     expect(ok && (uint16_t)s_sas_key_window[48] == SAS_MIX_FULL, "sas-key: the sound set last is the one a key-on plays");
-    /* A VAG over a playing PCM sound is not recorded: the voice stops, as with any other source. */
+    /* A VAG over a playing PCM sound stops the voice, and its height falls with the next grain (PSP-SAS-012). */
     sas_mix_cell_begin(&cpu);
     ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_voice_pcm(&cpu) == 0u && sas_mix_envelope(&cpu) == 0u &&
          sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_STEPS) == 0u;
-    ok = ok && sas_key_window(&cpu, &ok) == SAS_KEY_NONE && sas_adsr_height(&cpu) == SAS_MIX_TOP_HEIGHT &&
-         sas_adsr_key_on(&cpu) == 0u;
-    expect(ok, "sas-key: a VAG set over a playing PCM sound stops the voice, and its height stays");
+    ok = ok && sas_key_window(&cpu, &ok) == SAS_KEY_NONE && sas_adsr_height(&cpu) == 0u && sas_adsr_key_on(&cpu) == 0u;
+    expect(ok, "sas-key: a VAG set over a playing PCM sound stops the voice, and its height falls");
     /* A key-off before the sound is set: the voice waits for a new key-on. */
     sas_mix_cell_begin(&cpu);
     ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_envelope(&cpu) == 0u && sas_adsr_key_on(&cpu) == 0u &&
@@ -90926,6 +91263,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_chan_psp_hle_audio_chan_001();
     test_sas_rest_args_psp_sas_008();
     test_sas_noise_psp_sas_008();
+    test_sas_noise_all_64_clocks();
+    test_sas_voice_psp_sas_012_cells();
+    test_sas_pause_in_the_key_on_delay();
     test_sas_key_beyond_psp_sas_005();
     test_sas_sound_set_while_playing_is_noted_once();
     test_sas_vag_loop_without_a_start_mark();

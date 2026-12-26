@@ -1870,8 +1870,8 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     },
     # The SAS mix group's handlers that PSP-SAS-003 (sas-mix) measures and this runtime reproduces (#2807).
     # The record also calls __sceSasSetVoice, __sceSasSetVoicePCM, __sceSasSetPitch and __sceSasCore; they stay
-    # unreviewed: the document publishes no SetVoice, SetVoicePCM or SetPitch answer, and how the mixer rounds an
-    # in-between sample is not settled by it.
+    # unreviewed: the document publishes no SetVoice, SetVoicePCM or SetPitch answer, and
+    # PSP-SAS-012, which settles the mixer, is registered with the branch of its probe.
     "h_SasCoreWithMix": {
         "status": "partial",
         "evidence": [
@@ -1936,10 +1936,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tools/psp_oracle/manifest.json:PSP-SAS-008",
             "tests/native/hle_thread_selftest.c:test_sas_noise_psp_sas_008",
+            "tests/native/hle_thread_selftest.c:test_sas_noise_all_64_clocks",
             "PSPAutotests tests/audio/sascore/noise.expected (e37443a6, recorded on a PSP): -1 answers 0x80420011, 0 and up 0, voices -1 and 32 0x80420010",
             "tests/native/hle_thread_selftest.c:test_sas_state_contracts",
         ],
-        "limitation": "the noise is a PSP's, sample for sample, for the ten clock values PSP-SAS-008 records; for the others, for a noise voice beside others and for what a second key-on starts with it is inferred",
+        "limitation": "the noise changes when a PSP's does at all 64 clock values, and is a PSP's sample for sample at the ten PSP-SAS-008 records; a noise voice beside another and one keyed on again agree with sas-voice (PSP-SAS-012)",
     },
     "h_SasSetKeyOff": {
         "status": "partial",
@@ -5209,13 +5210,13 @@ UNREVIEWED_REASONS: dict[str, str] = {
     "h_MpegUnRegistStream": "no recording prints its result, and an unknown handle needs a PSP measurement",
     "h_PsmfStart": "#5804 changes it; review against psmfplayer/start.expected once it lands",
     "h_PsmfUpdate": "must be compared with psmfplayer/update.expected as #5793 left it",
-    "h_SasCore": "how it rounds an in-between sample, and how a sound that is cut off fades, wait for the PSP's answer to sas-voice",
+    "h_SasCore": "sas-voice (PSP-SAS-012, boot 432) agrees in every cell, test_sas_voice_psp_sas_012_cells; its record is registered with the branch of that probe",
     "h_SasGetAllEnvelopeHeights": "must be compared with sascore/getheight.expected as #5747 left it",
     "h_SasGetEndFlag": "must be compared with PSP-SAS-001 and PSP-SAS-002 as #5747 left it",
-    "h_SasGetEnvelopeHeight": "only one absolute height of PSP-SAS-002 is published; the others wait for the PSP's answer to sas-voice",
+    "h_SasGetEnvelopeHeight": "sas-voice (PSP-SAS-012, boot 432) agrees in every cell, test_sas_voice_psp_sas_012_cells; its record is registered with the branch of that probe",
     "h_SasSetKeyOn": "must be compared with sascore/keyon.expected as #5747 left it",
-    "h_SasSetPitch": "how the mixer rounds an in-between sample waits for the PSP's answer to sas-voice",
-    "h_SasSetSimpleADSR": "one word pair's end flag differs from PSP-SAS-002, as the self-test prints",
+    "h_SasSetPitch": "sas-voice (PSP-SAS-012, boot 432) agrees in every cell, test_sas_voice_psp_sas_012_cells; its record is registered with the branch of that probe",
+    "h_SasSetSimpleADSR": "sas-voice (PSP-SAS-012, boot 432) agrees in every cell, test_sas_voice_psp_sas_012_cells; its record is registered with the branch of that probe",
     "h_SasSetVoice": "sascore/vag.expected accepts addresses and sizes this handler refuses",
     "h_SasSetVoicePCM": "must be compared with sascore/pcm.expected as #5747 left it",
     "h_TotalFreeMemSize": "#5814 changes it and gives it a status",

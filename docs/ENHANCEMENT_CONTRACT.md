@@ -3226,16 +3226,16 @@ default until item 4 is met.
   alone (section 11.2, item 2), and the launch line carries `sas=sinc` or `sas=off`. It stays off by default until
   the "nothing worse" runs below exist.
 - **The authentic path.** Without the item each output sample is on the straight line between two decoded samples, at
-  the voice's position, as on a PSP: PSP-SAS-003 shows one such value at pitch 0x1800
-  ([#5653](https://github.com/Jstar269/nakagawa-recomp/issues/5653)). A 12-bit fraction advances by the pitch
+  the voice's position and rounded up, as measured on a PSP (sas-voice,
+  [#5653](https://github.com/Jstar269/nakagawa-recomp/issues/5653)). A 12-bit fraction advances by the pitch
   (0x1000 is one source sample per output sample). Above 0x1000 the voice skips samples with no low-pass filter, so
-  it aliases. Below 0x1000 it draws the line out, so weaker images of its source band remain. How a PSP rounds an
-  in-between value is not settled. Until #5653 the mixer held each sample.
+  it aliases. Below 0x1000 it draws the line out, so weaker images of its source band remain. Until #5653 the mixer held each sample.
 - **What changes.** A VAG voice's output samples are a Kaiser-windowed sinc (24 zero crossings, beta 7) evaluated at
   the voice's exact position, with a DC gain of exactly 1. Above a pitch of 0x1000 the cutoff drops by the pitch
   ratio, so the source is low-passed below the output's Nyquist frequency before it is decimated. The code is in
   `src/rt/hle_audio.c`, next to the authentic mixer, and `src/rt/sas_resample.h`. PCM and noise voices are mixed as
-  they are without the item: a PCM voice follows a pitch up to 0x1000, and a noise voice ignores the pitch.
+  they are without the item: a PCM voice follows a pitch up to 0x1000, and a noise voice ignores the pitch. The
+  fade of a voice that is paused or keyed on again is the authentic one.
 - **Guest memory.** VRAM bytes are unchanged. The sample values the SAS core writes into the guest's output buffer
   change: by the measurements below, the energy aliased above the output's Nyquist frequency falls by 23 to 30 dB,
   and the images above the source's Nyquist frequency by 64 to 73 dB. A title that reads that buffer back (a level

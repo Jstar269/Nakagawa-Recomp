@@ -2428,9 +2428,10 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_pause_flags_and_paused_voice
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_envelope_curve_paths_and_refusals
 - **`h_SasSetNoise`** (`sceSas`): `__sceSasSetNoise` (0xb7660a23)
-  - Limitation: the noise is a PSP's, sample for sample, for the ten clock values PSP-SAS-008 records; for the others, for a noise voice beside others and for what a second key-on starts with it is inferred
+  - Limitation: the noise changes when a PSP's does at all 64 clock values, and is a PSP's sample for sample at the ten PSP-SAS-008 records; a noise voice beside another and one keyed on again agree with sas-voice (PSP-SAS-012)
   - Evidence: tools/psp_oracle/manifest.json:PSP-SAS-008
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_noise_psp_sas_008
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_noise_all_64_clocks
   - Evidence: PSPAutotests tests/audio/sascore/noise.expected (e37443a6, recorded on a PSP): -1 answers 0x80420011, 0 and up 0, voices -1 and 32 0x80420010
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_state_contracts
 - **`h_SasSetOutputmode`** (`sceSas`): `__sceSasSetOutputmode` (0xe855bf76)

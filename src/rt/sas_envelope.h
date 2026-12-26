@@ -60,6 +60,9 @@
 #include <stdint.h>
 
 #define SAS_ENVELOPE_HEIGHT_MAX 0x40000000
+/* An exponential release ends below this height, where PPSSPP's goes on to 0. PSP-measured between 0x35fa and
+ * 0x40cc (PSP-SAS-012, three curves); the value itself is inferred. */
+#define SAS_ENVELOPE_RELEASED 0x4000
 
 /* Curve modes, as __sceSasSetADSRmode numbers them. */
 enum {
@@ -241,6 +244,7 @@ static inline void sas_envelope_step(SasEnvelope *e) {
         break;
     case SAS_ENV_RELEASE:
         sas_envelope_walk(e, e->release_type, e->release_rate);
+        if (e->release_type == SAS_CURVE_EXPONENT_DECREASE && e->height < SAS_ENVELOPE_RELEASED) e->height = 0;
         if (e->height <= 0) { e->height = 0; sas_envelope_set_state(e, SAS_ENV_OFF); }
         break;
     default:
