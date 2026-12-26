@@ -1688,6 +1688,7 @@ uint32_t mpeg_avc_decode_detail(uint32_t mpegAddr, uint32_t detailAddr) {
  * sceMpegAvcCsc. */
 #define YCBCR_HEADER_BYTES 128u
 #define YCBCR_ALIGNMENT 16u
+#define YCBCR_MODE2_PLANE 2u    /* what a mode-2 header holds where mode 1 has its plane pointers */
 #define YCBCR_SLOT_COUNT 16
 #define YCBCR_MODE1_MAX_W 480u
 #define YCBCR_MODE1_MAX_H 272u
@@ -1934,18 +1935,19 @@ static uint32_t ycbcr_chroma_at(uint32_t cx, uint32_t cy, uint32_t height, int *
     return (s >> 1) * 4u * height + (cy >> 1) * 16u + (cx & 7u) * 2u;
 }
 
-/* Copy the picture's share of every plane between guest memory and the scratch planes. */
+/* Copy the picture's share of every plane between guest memory and the scratch planes. The value a mode-2
+ * header has for a plane is no address, and guest address 2 would pass for one. */
 static int ycbcr_planes_in(const YcbcrLayout *l, uint32_t width, uint32_t height) {
     for (int i = 0; i < 8; i++) {
         uint32_t n = ycbcr_plane_bytes(i, width, height);
-        if (n && (!l->plane[i] || !sr_guest_copy_in(ycbcr_scratch_plane(i), l->plane[i], n))) return 0;
+        if (n && (l->plane[i] <= YCBCR_MODE2_PLANE || !sr_guest_copy_in(ycbcr_scratch_plane(i), l->plane[i], n))) return 0;
     }
     return 1;
 }
 static int ycbcr_planes_writable(const YcbcrLayout *l, uint32_t width, uint32_t height) {
     for (int i = 0; i < 8; i++) {
         uint32_t n = ycbcr_plane_bytes(i, width, height);
-        if (n && (!l->plane[i] || !sr_guest_span_writable_any_view(l->plane[i], n))) return 0;
+        if (n && (l->plane[i] <= YCBCR_MODE2_PLANE || !sr_guest_span_writable_any_view(l->plane[i], n))) return 0;
     }
     return 1;
 }
@@ -2021,7 +2023,7 @@ static void ycbcr_forget_picture(YcbcrBuf *b) {
  * has its plane pointers. */
 static void ycbcr_mode2_header(uint32_t buf, uint32_t width, uint32_t height) {
     for (uint32_t off = 0; off < YCBCR_HEADER_BYTES; off += 4u)
-        MEM_W32(buf + off, off == 0u ? height / 16u : off == 4u ? width / 16u : (off >= 16u && off < 48u) ? 2u : 0u);
+        MEM_W32(buf + off, off == 0u ? height / 16u : off == 4u ? width / 16u : (off >= 16u && off < 48u) ? YCBCR_MODE2_PLANE : 0u);
 }
 
 /* Mode 1: its header is MEASURED (above); a buffer of Wa x Ha gets the pointers, in memory
@@ -2029,7 +2031,7 @@ static void ycbcr_mode2_header(uint32_t buf, uint32_t width, uint32_t height) {
  * (luma), P7 (chroma).  The PSP's own Init limits are not measured; the query's mode-1 limits are
  * applied.
  * Mode 2 (MEASURED, PSP-MPEG-001 boot 145 and probe case 262 boot 416, 480x272): the call returns 0, writes the
- * queried 128 bytes and leaves every byte past them alone.  Words 0 to 3 and 12 to 15 are 0 and words 4 to 11
+ * queried 128 bytes and leaves every byte past them alone (boot 145).  Words 0 to 3 and 12 to 15 are 0 and words 4 to 11
  * are 2; the words after them were not listed before a decode and are 0 here, as they are after one.
  * Mode 3 (MEASURED, boot 416, 480x272): the call returns 0 and fills the buffer with a black frame, Y 0x10 for
  * w h bytes, then 0x80 for w h / 2.  A decode is refused (mpeg_avc_decode_ycbcr).
@@ -2137,8 +2139,8 @@ static uint32_t ycbcr_store_picture(uint32_t mpegAddr, uint32_t buf, const Ycbcr
     YcbcrBuf *slot = ycbcr_find(mpegAddr, buf);
     if (slot && slot->mode == 2u) {
         /* MEASURED: after the decode the 128 bytes hold word 0 = height / 16, word 1 = width / 16, words
-         * 4..11 = 2 and every other byte 0, and the bytes past them are untouched (PSP-MPEG-001 boot 145, 480x224;
-         * probe case 262 boot 416, 480x272).  So the picture is not in guest memory, and sceMpegAvcCsc still
+         * 4..11 = 2 and every other listed one 0 (PSP-MPEG-001 boot 145, 480x224; probe case 262 boot 416, 480x272),
+         * and the bytes past them are untouched (boot 145).  So the picture is not in guest memory, and sceMpegAvcCsc still
          * converts it (boot 416).  It is kept here per buffer.  UNMEASURED: whether a PSP keeps one picture for each
          * buffer or only the decoder's last one. */
         if (!slot->picture && !(slot->picture = (uint8_t *)malloc(sizeof(s_ycbcr_planes))))
@@ -2370,6 +2372,9 @@ uint32_t mpeg_avc_copy_ycbcr(uint32_t mpegAddr, uint32_t dst, uint32_t src) {
     if (!w || !h || w > YCBCR_MODE1_MAX_W || h > YCBCR_MODE1_MAX_H || ((w / 16u) & 1u))
         return mpeg_contract_error("sceMpegAvcCopyYCbCr", "the source holds no decoded picture", SCE_MPEG_ERROR_INVALID_VALUE);
     if (dst == src) return 0;
+    if (from.plane[0] == YCBCR_MODE2_PLANE || to.plane[0] == YCBCR_MODE2_PLANE)
+        return mpeg_contract_error("sceMpegAvcCopyYCbCr", "a copy from or into a mode-2 buffer is not measured",
+                                   SCE_MPEG_ERROR_INVALID_VALUE);
     const YcbcrBuf *toInit = ycbcr_find(mpegAddr, dst);
     if (toInit && toInit->width && (w / 32u) * h > (toInit->width / 32u) * toInit->height)
         return mpeg_contract_error("sceMpegAvcCopyYCbCr", "the picture is larger than the destination allocation",
@@ -2444,7 +2449,8 @@ uint32_t mpeg_avc_csc(uint32_t mpegAddr, uint32_t buf, uint32_t rangeAddr, uint3
      * boot 416, 8888, {0, 0, 480, 272}: the picture the decode gave, pixel for pixel).  Boot 145 read zero pixels
      * from a private movie, whose picture is not known.  The 16-bit modes were not measured. */
     const YcbcrBuf *csc_slot = ycbcr_find(mpegAddr, buf);
-    const int mode2 = csc_slot && csc_slot->mode == 2u;
+    /* A game can put a mode-1 picture there itself, with its header and planes: then that one counts. */
+    const int mode2 = csc_slot && csc_slot->mode == 2u && l.plane[0] == YCBCR_MODE2_PLANE;
     if (mode2 && ctx->pixelMode != 3)
         return mpeg_contract_error("sceMpegAvcCsc", "a 16-bit CSC of a mode-2 buffer is not measured", MPEG_ERROR_CSC_REFUSED);
     if (mode2) {

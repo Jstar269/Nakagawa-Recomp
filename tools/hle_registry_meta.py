@@ -773,7 +773,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_measured_contract",
             "tests/native/psmf_media_selftest.c:test_mpeg_ycbcr_guest_decode",
         ],
-        "limitation": "copies the decoded share of every plane and words 0 and 1 through both headers; not measured on the PSP, and overlapping planes are refused (#302)",
+        "limitation": "copies the decoded share of every plane and words 0 and 1 through both headers; not measured on the PSP; overlapping planes, and a copy from or into a mode-2 buffer, are refused by name (#302)",
     },
     "h_MpegAvcCsc": {
         "status": "partial",

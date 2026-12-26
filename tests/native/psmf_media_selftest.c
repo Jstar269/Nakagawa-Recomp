@@ -2830,10 +2830,12 @@ static uint32_t rec_hash(uint32_t addr, uint32_t size) {
     for (uint32_t i = 0; i < size; i++) h = (h ^ MEM_R8(addr + i)) * 16777619u;
     return h;
 }
+void sr_hle_test_psmf_av_enable(int on);
 static void test_mpeg_ycbcr_recorded_colours(void) {
     enum {
         RC_DESC = 0x08c00000u, RC_DATA = 0x08c10000u, RC_RANGE = 0x08c50000u, RC_MODE = 0x08c50400u,
         RC_DEST = 0x08c60000u, RC_BUF = 0x08d00000u, RC_OTHER = 0x08d80000u, RC_DEST_BYTES = 512u * 272u * 4u,
+        RC_COPY = 0x08dc0000u, RC_LOOSE = 0x08e00000u,
     };
     static const struct { uint32_t mode, picture, hash, first, second, third, grey; const char *what; } ROWS[] = {
         {2u, 0u, 0xb9d9ca63u, 0x8fu, 0x712a00u, 0x9f590eu, 0x268900u, "ycbcr-rec: mode 2 converts picture 0 as recorded (yc-m2-csc)"},
@@ -2872,6 +2874,57 @@ static void test_mpeg_ycbcr_recorded_colours(void) {
               guest_mpeg_import(NID_CSC, RC_DESC, RC_OTHER, RC_RANGE, 512u, RC_DEST) == 0u &&
               rec_hash(RC_DEST, RC_DEST_BYTES) == 0xb9d9ca63u,
           "ycbcr-rec: two mode-2 buffers keep their own pictures");
+    /* The stored picture counts only while the header names it, and Init drops it. */
+    MEM_W32(RC_OTHER, 0x10u);
+    CHECK(guest_mpeg_import(NID_CSC, RC_DESC, RC_OTHER, RC_RANGE, 512u, RC_DEST) == PSP_CSC_REFUSED,
+          "ycbcr-rec: a range past the size the game wrote is refused");
+    set_range(RC_RANGE, 0, 0, 480, 256);
+    CHECK(guest_mpeg_import(NID_CSC, RC_DESC, RC_OTHER, RC_RANGE, 512u, RC_DEST) == PSP_CSC_REFUSED,
+          "ycbcr-rec: a header with another size than the stored picture's is refused");
+    set_range(RC_RANGE, 0, 0, 480, 272);
+    CHECK(guest_mpeg_import(NID_INIT_YCBCR, RC_DESC, 2u, 480u, 272u, RC_OTHER) == 0u, "ycbcr-rec: Init again");
+    MEM_W32(RC_OTHER, 0x11u);
+    MEM_W32(RC_OTHER + 4u, 0x1eu);
+    CHECK(guest_mpeg_import(NID_CSC, RC_DESC, RC_OTHER, RC_RANGE, 512u, RC_DEST) == PSP_CSC_REFUSED,
+          "ycbcr-rec: Init drops the stored picture");
+    /* A mode-2 header has 2 where a mode-1 header has its addresses, and 2 is an address like any other to
+     * the span checks: every use of it as one is refused.  First a copy, both ways. */
+    CHECK(guest_mpeg_import(NID_INIT_YCBCR, RC_DESC, 1u, 480u, 272u, RC_COPY) == 0u &&
+              ycbcr_header_read(RC_COPY, &layout) &&
+              ycbcr_store_picture(RC_DESC, RC_COPY, &layout, 480, 272, &bytes) == 0u,
+          "ycbcr-rec: a mode-1 buffer holds a picture");
+    CHECK(guest_mpeg_import(NID_COPY_YCBCR, RC_DESC, RC_OTHER, RC_COPY, 0u, 0u) == PSP_MPEG_INVALID &&
+              guest_mpeg_import(NID_COPY_YCBCR, RC_DESC, RC_COPY, RC_BUF, 0u, 0u) == PSP_MPEG_INVALID &&
+              guest_mpeg_import(NID_COPY_YCBCR, RC_DESC, RC_OTHER, RC_BUF, 0u, 0u) == PSP_MPEG_INVALID,
+          "ycbcr-rec: a copy into, from or between mode-2 buffers is refused");
+    /* The game puts a mode-1 picture into the memory of a decoded mode-2 buffer itself. */
+    CHECK(ycbcr_header_read(RC_BUF, &layout) && layout.plane[0] == 2u, "ycbcr-rec: the mode-2 buffer still has its picture");
+    memcpy(SR_HOST(RC_BUF), SR_HOST(RC_COPY), 128u);
+    CHECK(guest_mpeg_import(NID_CSC, RC_DESC, RC_BUF, RC_RANGE, 512u, RC_DEST) == 0u &&
+              rec_hash(RC_DEST, RC_DEST_BYTES) == 0xb9d9ca63u,
+          "ycbcr-rec: a header with addresses wins over the picture stored for the buffer");
+    /* A copy of the 128 bytes alone has no picture. */
+    CHECK(guest_mpeg_import(NID_INIT_YCBCR, RC_DESC, 2u, 480u, 272u, RC_BUF) == 0u &&
+              ycbcr_header_read(RC_BUF, &layout) &&
+              ycbcr_store_picture(RC_DESC, RC_BUF, &layout, 480, 272, &bytes) == 0u,
+          "ycbcr-rec: the mode-2 buffer is decoded into again");
+    memcpy(SR_HOST(RC_LOOSE), SR_HOST(RC_BUF), 128u);
+    CHECK(guest_mpeg_import(NID_CSC, RC_DESC, RC_LOOSE, RC_RANGE, 512u, RC_DEST) == PSP_CSC_REFUSED,
+          "ycbcr-rec: the 128 bytes at another address are refused");
+    /* The time of a picture is found by its bytes (SR_MPEGAV): the store and the conversion name the same. */
+    sr_hle_test_psmf_av_enable(1);
+    CHECK(ycbcr_store_picture(RC_DESC, RC_BUF, &layout, 480, 272, &bytes) == 0u && bytes != 0u &&
+              guest_mpeg_import(NID_CSC, RC_DESC, RC_BUF, RC_RANGE, 512u, RC_DEST) == 0u &&
+              ycbcr_planes_hash(480u, 272u) == bytes,
+          "ycbcr-rec: a mode-2 picture is named by its bytes for the A/V time");
+    sr_hle_test_psmf_av_enable(-1);
+    /* A game keeps its mode-2 buffer for the next movie: the new handle knows no Init for it. */
+    CHECK(mpeg_delete(RC_DESC) == 0u && mpeg_create(RC_DESC, RC_DATA, 0x10000u, 0, 512u, 0, 0) == 0 &&
+              guest_mpeg_import(NID_DECODE_MODE, RC_DESC, RC_MODE, 0u, 0u, 0u) == 0u &&
+              ycbcr_header_read(RC_BUF, &layout) && layout.plane[0] == 2u &&
+              ycbcr_store_picture(RC_DESC, RC_BUF, &layout, 480, 272, &bytes) == PSP_MPEG_INVALID &&
+              guest_mpeg_import(NID_CSC, RC_DESC, RC_BUF, RC_RANGE, 512u, RC_DEST) == PSP_CSC_REFUSED,
+          "ycbcr-rec: with a new handle and no Init a mode-2 buffer is refused");
     CHECK(guest_mpeg_import(NID_INIT_YCBCR, RC_DESC, 3u, 480u, 272u, RC_BUF) == 0u &&
               rec_hash(RC_BUF + 128u, 0x2fd00u - 128u) == 0xd684e7c5u && guest_bytes_are(RC_BUF, 128u, 0x10u),
           "ycbcr-rec: Init in mode 3 leaves the recorded black frame (yc-m3-after-init)");
