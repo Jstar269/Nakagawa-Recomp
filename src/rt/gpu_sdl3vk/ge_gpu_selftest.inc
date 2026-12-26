@@ -18235,13 +18235,14 @@ static int rbr_scaled(const char *name) {
  * drawn over A or B, words the CPU writes, and rows it reads. A read is one or two sprites in M that show 100 x 60 texels of the 512 x 512
  * texture at A, or 40 rows into it, one texel to a pixel, so M must be ge.c's picture. Every operation is on whole pixels.
  * RRR_SEQS (a build flag) runs more of them; a failure names its sequence and that one's operations.
- * The sequences without depth must all be ge.c's. With depth the ones in k_rrr_known are not: whether depth or colour is
- * newer in a place that both were drawn over is judged by the whole image, which is older than this case. They are
- * said, and any other fails it. */
+ * The sequences without depth must all be ge.c's. With depth the ones in k_rrr_known are not. In twelve of them the GPU is
+ * wrong: whether depth or colour is newer in a place that both were drawn over is judged by the whole image. In 92 ge.c is:
+ * it writes back every row of the depth it holds, also rows that colour was drawn over since. Any other sequence that differs
+ * fails the case, and so does a listed one that no longer does: take it off the list. */
 #ifndef RRR_SEQS
 #define RRR_SEQS 160u
 #endif
-static const uint8_t k_rrr_known[] = { 11, 21, 25, 27, 30, 34, 42, 59, 70, 83, 89, 91, 92, 101, 119, 132, 140, 153 };
+static const uint8_t k_rrr_known[] = { 11, 25, 27, 34, 42, 59, 70, 91, 92, 101, 119, 132, 153 };   /* 92: ge.c */
 #define RRR_OPS 16u
 typedef struct { uint8_t what, pic; uint16_t x0, y0, x1, y1; uint32_t value; } RrrOp;
 enum { RRR_DRAW, RRR_READ, RRR_DEPTH, RRR_STORE, RRR_LOAD, RRR_WHATS };
@@ -18293,8 +18294,9 @@ static int rrr_run(const RrrOp *op, int gpu, uint32_t *out) {
         const RrrOp *o = &op[i];
         if (!ge) {                              /* the CPU's rows of A and B */
             const uint32_t at = 0x04000000u | ((o->pic & 1u ? RBR_B : RBR_A) + o->y0 * 1024u), bytes = (uint32_t)(o->y1 - o->y0) * 1024u;
-            if (gpu) ok = o->what == RRR_LOAD ? hook_vram_read(at, bytes) : hook_vram_write_prepare(at, bytes);
-            if (o->what == RRR_LOAD) continue;
+            /* As a guest's load or store does, on both sides: ge.c holds depth of its own too. */
+            if (o->what == RRR_LOAD) { sr_ge_vram_read_prepare(at, bytes); continue; }
+            sr_ge_vram_write_prepare(at, bytes);
             uint16_t *g = (uint16_t *)SR_HOST(at);
             for (uint32_t k = 0; k < bytes / 2u; k++) g[k] = (uint16_t)(0x8000u | wrap_hash(o->value + k / 64u));
             sr_gpu_vram_dirty(at, bytes);
@@ -18369,6 +18371,10 @@ static int coherence_run_rtt_rows_random(void) {
         int known = 0;
         for (uint32_t i = 0; depth && i < sizeof k_rrr_known; i++) known |= k_rrr_known[i] == seq;
         if (wrong && known) known_wrong++;
+        if (ok && known && !wrong) {
+            fprintf(stderr, "gpu coherence selftest [%s]: sequence %u with depth is right now: take it off k_rrr_known\n", name, seq);
+            bad[1]++;
+        }
         if (!wrong || known) continue;
         bad[depth]++;
         fprintf(stderr, "gpu coherence selftest [%s]: sequence %u%s: %u pixels differ, the first in sprite %u at (%u,%u): GPU %06x, "
@@ -18385,7 +18391,7 @@ static int coherence_run_rtt_rows_random(void) {
     *s_ge = saved;
     free(gpu); free(sw); free(vram);
     if (!ok || bad[0] || bad[1] || !bind || direct <= bind || !span) {
-        fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u of %u sequences without and %u more than the %u known with depth differ from ge.c; "
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u of %u sequences without depth differ from ge.c, and %u with depth are not as the %u known ones say; "
                 "%lu direct binds, %lu textures from pictures, %lu decodes\n", name, bad[0], RRR_SEQS, bad[1], known_wrong,
                 direct, bind, span);
         return 0;
