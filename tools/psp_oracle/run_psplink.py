@@ -340,6 +340,14 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "hle-mpeg-lifecycle": 90,
     "hle-psmf-player": 120,
     "hle-mpeg-ycbcr": 120,
+    # #6094's five cases end themselves: their watchdogs allow 80, 40, 40, 20 and 60 s. Stopping one earlier
+    # could leave a net library running, the menu language changed or a dialog reading its block.
+    "hle-net-args": 120,
+    "hle-user-misc": 60,
+    "hle-utility-args": 60,
+    "hle-impose-language": 60,
+    "hle-utility-busy": 120,
+    "hle-libc-pointers": 60,
 }
 
 
