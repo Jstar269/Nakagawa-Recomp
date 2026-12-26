@@ -4574,7 +4574,7 @@ not expected PSP values.
 | `hle-io-seek-edges` | `PSP-HLE-IO-SEEK-002` | `MEASURED` (2026-11-11, PSP-3000, boot 192, `1a5157e37`; 24 records) | #1380: flash0 SEEK_CUR and past-0x100000000 seeks, and Memory Stick open-flag and async-write cells on a probe-owned file. |
 | `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | `MEASURED` (2026-12-22, PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`; 83 records, three runs with the same results) | #2811: `ms0:` and `fatms0:` open flags, seeks past 4 GiB off `flash0:`, `sceIoIoctl` forms, async writes on read-only descriptors, and `flash0:` async seeks and other fonts. |
 | `hle-mpeg-lifecycle` | `PSP-HLE-MPEG-LIFECYCLE-001` | `NOT_RUN` | #6094: `sceMpegInit` and `sceMpegFinish` twice, out of order, with a live handle and before the first Init. |
-| `hle-mpeg-ycbcr` | `PSP-MPEG-YCBCR-001` | `NOT_RUN` | #302: the cells of `mpeg-ycbcr` below with a registered list of rows, one decode in mode 3 and the project's own movie, so that a run can count. |
+| `hle-mpeg-ycbcr` | `PSP-MPEG-YCBCR-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 416, game context, `e6af07f28`; 73 records and the done record, all PASS, acceptance-eligible) | #302: the cells of `mpeg-ycbcr` below with a registered list of rows, one decode in mode 3 and the project's own movie. See [PSP-MPEG-YCBCR-001 capture 2026-12-26](#psp-mpeg-ycbcr-001-capture-2026-12-26). |
 | `hle-psmf-player` | `PSP-HLE-PSMF-PLAYER-001` | `CAPTURED` (2026-12-26 UTC, PSP-3000, boot 410, game context, `e6af07f28`; 85 records, all PASS; not acceptance-eligible, as four threads of the library were left after the unload) | #6094: `scePsmfPlayer` from Create to Delete with the status after each call, on the project's own movie. See [PSP-HLE-PSMF-PLAYER-001 capture 2026-12-26](#psp-hle-psmf-player-001-capture-2026-12-26). |
 | `hle-hprm-keys` | `PSP-HLE-HPRM-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 358, `e8f96af26`; 27 records) | #5678: `sceHprmPeekCurrentKey` and the two `sceHprm` latches with no remote plugged in, `scePowerTick`, the Mt19937 pair and `sceGeGetMtx`. |
 | `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |
@@ -5018,6 +5018,57 @@ file were compared by reading the code. The answers not in this table agree.
 | Two Updates and one GetVideoData a round | a new picture in every round (PSPAutotests) | the same |
 | Calls refused before the first picture | at most 2 | 3 |
 | Time of SetPsmfCB, Stop, Create | 5.5 ms (from `host0:`), 0.7 ms, 26 to 40 ms | 3.1 ms, 3 ms, 20 ms |
+
+### PSP-MPEG-YCBCR-001 capture 2026-12-26
+
+Case 262 (`hle-mpeg-ycbcr`, #302), PSP-3000, firmware 6.61, game context, boot 416, commit `e6af07f28`: 73 records and the done record, all `PASS`,
+acceptance-eligible, no hang. The movie is the probe's own: 480x272, 60 pictures, three 16x16 blocks of known samples in each, whose luma
+goes up by one from picture to picture. So a colour names its picture. An earlier run (boot 404, `4c89c8d0d`) decoded nothing and does not count:
+
+**The table of picture sizes.** That movie had no private stream 2 packet. `sceMpegGetAvcAu` answered `0x80618001` for every call and wrote the first
+picture's time and a size of 0. With the table, and nothing else to find the size from, it answers 0 and the size of the picture (`0x6A6`, `yc-m1-decode-1`).
+The table's layout is in the comment of `mv_group` in `tests/fixtures/psp_oracle/probe_hle_measure.c`. The access unit's time is 90000 for the first
+picture, which has a time stamp, and -1 for the later ones, which have none.
+
+**Sizes and Init** (480x272 in all): mode 1 `0x2FD80` bytes, mode 2 `0x80`, mode 3 `0x2FD00`; modes 0, 4 and -1 `0x806101FE`. Mode 3 answers for wider
+pictures too: 480x288 `0x32A00`, 496x272 and 512x272 `0x33000`, 720x480 `0x7E900`. Init in mode 1 writes the header with the eight plane pointers
+(`yc-m1-after-init`). In mode 2 it writes 2 into words 4 to 11 and 0 into the rest of the 128 bytes (`yc-m2-after-init`). In mode 3 it fills the buffer with a black
+frame, `0x10` for 480x272 bytes and `0x80` for the rest (`yc-m3-after-init`; the checksum of such a frame is the recorded one).
+
+**Decoding.** The decoder gives a picture one call late: the first call after Create answers 0 with no picture, for `sceMpegAvcDecodeYCbCr`
+(`yc-m1-decode-1`, `yc-m2-decode-1`) and, after `sceMpegAvcDecodeStopYCbCr`, for `sceMpegAvcDecode` too (`yc-direct-1`). Each stop gave one more picture
+(`yc-m1-stop`, `yc-m2-stop`, `yc-direct-stop`). `yc-csc-full`, `yc-direct-picture` and `yc-m2-csc` show the pictures 1, 3 and 0 of the movie, exactly.
+
+**Mode 2 holds a picture.** Its 128 bytes have no plane pointer, and `sceMpegAvcCsc` still converts the real picture (`yc-m2-csc`). The capture of boot 145 read
+a black one there. Its movie was private; a movie that starts black gives the same record, so that capture does not show that nothing is converted.
+
+**Mode 3, one decode** (`yc-m3-decode-1`): it answers 0 with no picture and leaves the buffer as Init did, and the handle can be closed after it. The
+second decode, which never returned on boots 145, 152 and 202, was not made.
+
+**`sceMpegAvcCsc`** on a mode 1 buffer:
+
+| Range or change | Answer |
+| --- | --- |
+| whole picture; `{16, y, 64, 64}` for y 0, 16, 32 and 160; `{16, 0, 464, 272}`; frame width 480; `{0, 16, 480, 256}` | 0; x selects the columns, y no rows |
+| x 1; w 63; y 1, 161 and 200; h 63 | `0x806101FE` |
+| w 496; h 288; x -16; y -16; frame width 256; `{0, 16, 480, 272}`; a header of zeros | `0x800001FE` |
+| `{0, 0, 0, 0}` | 0, nothing written |
+| planes filled with `0x80`; the first and third plane pointer exchanged | 0; it reads the game's own memory |
+| 5650, 5551 and 4444, `{0, 0, 64, 64}` | 0; blocks of 32 pixels, 64 pixels apart |
+
+**Compared with this project's runtime** (`src/rt/mpeg.c` at the head of #6059): the same movie went through the same calls in the media self-test. All mode 1 rows and
+all `sceMpegAvcCsc` rows agree bit for bit, checksums included (`yc-m1-picture`, `yc-csc-full` and the rest). These differ:
+
+| Call | PSP | Runtime |
+| --- | --- | --- |
+| `sceMpegAvcCsc` of a mode 2 buffer | the picture | black |
+| Init in mode 2 | words 4 to 11 are 2 | zeros |
+| Init in mode 3 | a black frame | writes nothing |
+| the first decode in mode 3 | 0, no picture | refused by name, `0x806101FE` |
+| mode 3 sizes wider than 480 | as above | refused by name, `0x806101FE` |
+| first `sceMpegAvcDecode` | 0, no picture; the next call gives it | the picture at once |
+| size of an access unit | its bytes | always `0x840` |
+| time of an access unit without a time stamp | -1 | one picture after the last |
 
 ### PSP-MEMEDGE-001 capture 2026-11-02
 
