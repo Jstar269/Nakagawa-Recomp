@@ -20110,6 +20110,9 @@ static void test_msg_dialog_in_window(void) {
         if (msg_ui_frame(&cpu, 0u) != 2u) left_running++;
     expect(left_running == 0 && sr_msgdialog_overlay_active() && msg_ui_pressed() == 0x5a5a5a5au,
            "with no press the dialog waits 300 frames and writes no answer");
+    char why[96] = "";
+    expect(!hle_dialog_state_quiet(why, sizeof why) && strstr(why, "answer in the window"),
+           "direct state: a message dialog the window shows makes a state wait, by name");
     expect(msg_ui_frame(&cpu, NK_PSP_BTN_RIGHT_BIT) == 2u && view->cursor == 1, "Right moves the cursor to No");
     expect(osk_latched_buttons(&cpu) == 0u,
            "while the dialog is open the title's pad reads nothing (the press went to the dialog)");
@@ -20122,6 +20125,7 @@ static void test_msg_dialog_in_window(void) {
     expect(msg_ui_frame(&cpu, 0u) == 3u && MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 0u &&
                MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x23cu) == 0x10u,
            "the answered dialog is FINISHED with result 0 and its options word as written");
+    expect(hle_dialog_state_quiet(why, sizeof why), "direct state: an answered dialog no longer does");
     expect(osk_latched_buttons(&cpu) == 0u,
            "a Cross still held after it answered the dialog does not reach the title (#5246)");
     s_test_gui_buttons = 0u;
@@ -21991,6 +21995,9 @@ static void test_savedata_list_in_window(void) {
         if (sd_ui_frame(&cpu, 0u) != 2u) left_running++;
     expect(left_running == 0 && sr_savelist_overlay_active() && sdt_loaded()[0] == '\0',
            "with no press the list waits 300 frames and loads nothing");
+    char why[96] = "";
+    expect(!hle_dialog_state_quiet(why, sizeof why) && strstr(why, "answer in the window"),
+           "direct state: an open list makes a state wait, by name");
     expect(sd_ui_frame(&cpu, NK_PSP_BTN_DOWN_BIT) == 2u && view->cursor == 1 &&
                osk_latched_buttons(&cpu) == 0u,
            "Down moves the cursor, and the press does not reach the title");

@@ -3259,7 +3259,7 @@ static void mutexes_state_walk(SrStateIo *io) {
         v.waiters = NULL;
         SR_STATE_FIELD(io, v);
         if (io->failed) return;
-        if (v.uid == 0u || v.wait_count < 0 || v.wait_count > v.wait_cap || v.wait_cap > 4 * SR_STATE_MAX_THREADS ||
+        if (v.uid == 0u || v.wait_count < 0 || v.wait_count > v.wait_cap || v.wait_cap > (int)(4u * SR_STATE_MAX_THREADS) ||
             memchr(v.name, 0, sizeof v.name) == NULL) {
             sr_state_fail(io, "a mutex's counts or name are not one's");
             return;

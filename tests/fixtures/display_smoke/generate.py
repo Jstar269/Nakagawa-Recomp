@@ -3131,7 +3131,7 @@ DIRECT_BUILD_STEM = "display-smoke-direct"
 DIRECT_FRAMES = 60
 DIRECT_LOG = 0x08A00000            # per frame, DIRECT_LOG_BYTES: every answer the guest got (_direct_code)
 DIRECT_LOG_BYTES = 256
-DIRECT_DATA_VADDR = 0xB000
+DIRECT_DATA_VADDR = 0xC000
 DIRECT_LISTS = 0x08B00000          # set-up list, frame list, vertices, pad buffers
 DIRECT_FRAMES_DONE = 0x08B00800
 DIRECT_FRAME_LIST = DIRECT_LISTS + 0x200
@@ -3158,6 +3158,7 @@ DIRECT_CHORUS_PCM = DIRECT_CHORUS + 0x8000
 DIRECT_OWN_SONG = DIRECT_CHORUS + 0xA000
 DIRECT_FONT = 0x08B30000           # the writer's font file, what its calls write, and the memory it gives them
 DIRECT_FONT_ROOM = DIRECT_FONT + 0x4000
+DIRECT_DIALOG = 0x08B50000         # a dialog's block, and what a save holds
 DIRECT_SHOWN_STEP = 0x80000        # main shows FRAMEBUFFER and, every other frame, this far behind it
 DIRECT_DEPTH_OFFSET = 0x110000     # the depth surface's offset in VRAM
 DIRECT_MODE_NORMAL, DIRECT_MODE_NOT_HELD, DIRECT_MODE_PAD_WAIT, DIRECT_MODE_STALLED_LIST, DIRECT_MODE_LONG_CALLBACK, \
@@ -3367,7 +3368,19 @@ DIRECT_IMPORTS += (
         ("sceUtilityLoadModule", 0x2A2B3DE0), ("sceUtilityUnloadModule", 0xE49BFE92),
         ("sceUtilityLoadNetModule", 0x1579A159), ("sceUtilityUnloadNetModule", 0x64D50C56),
         ("sceUtilityLoadUsbModule", 0x0D5BC6D2), ("sceUtilityUnloadUsbModule", 0xF64910F0),
-        ("sceUtilityGetSystemParamInt", 0xA5DA2406), ("sceUtilityGetSystemParamString", 0x34B78343))),
+        ("sceUtilityGetSystemParamInt", 0xA5DA2406), ("sceUtilityGetSystemParamString", 0x34B78343),
+        ("sceUtilityOskGetStatus", 0xF3F76017), ("sceUtilitySavedataShutdownStart", 0x9790B33C),
+        ("sceUtilitySavedataGetStatus", 0x8874DBE0), ("sceUtilitySavedataUpdate", 0xD4B95FFB),
+        ("sceUtilityMsgDialogInitStart", 0x2AD8E239), ("sceUtilityMsgDialogUpdate", 0x95FC253B),
+        ("sceUtilityMsgDialogGetStatus", 0x9A1C91D7), ("sceUtilityMsgDialogShutdownStart", 0x67AF3428),
+        ("sceUtilityMsgDialogAbort", 0x4928BD96), ("sceUtilityNetconfInitStart", 0x4DB1E739),
+        ("sceUtilityNetconfUpdate", 0x91E70E35), ("sceUtilityNetconfGetStatus", 0x6332AA39),
+        ("sceUtilityNetconfShutdownStart", 0xF88155F6), ("sceUtilityGamedataInstallInitStart", 0x24AC31EB),
+        ("sceUtilityGamedataInstallUpdate", 0x4AECD179), ("sceUtilityGamedataInstallGetStatus", 0xB57E95D9),
+        ("sceUtilityGamedataInstallShutdownStart", 0x32E32DCB), ("sceUtilityHtmlViewerGetStatus", 0xBDA7D894),
+        ("sceUtilityScreenshotGetStatus", 0xD81957B7), ("sceUtilityGameSharingInitStart", 0xC492F751),
+        ("sceUtilityGameSharingUpdate", 0x7853182D), ("sceUtilityGameSharingGetStatus", 0x946963F3),
+        ("sceUtilityGameSharingShutdownStart", 0xEFC6F80F), ("sceUtilitySavedataInitStart", 0x50C4CD57))),
     ("ModuleMgrForUser", (("sceKernelLoadModule", 0x977DE386), ("sceKernelLoadModuleByID", 0xB7F46618),
         ("sceKernelStartModule", 0x50F0C1EC), ("sceKernelGetModuleId", 0xF0A26395),
         ("sceKernelGetModuleIdList", 0x644395E2), ("sceKernelGetModuleIdByAddress", 0xD8B73127),
@@ -3699,7 +3712,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
     names = bytearray()
     offsets: dict[str, int] = {}
     for text in ("worker", "ticker", "waiter", "sleeper", "joiner", "child", "sender", "receiver", "player", "speaker", "caller",
-                 "reader", "singer", "chorus", "plugins", "writer", *DIRECT_NAMES, *(library for library, _ in imports)):
+                 "reader", "singer", "chorus", "plugins", "writer", "asker", *DIRECT_NAMES, *(library for library, _ in imports)):
         offsets[text] = MODULE_INFO_SIZE + len(names)
         names += text.encode("ascii") + b"\0"
     libstub = (MODULE_INFO_SIZE + len(names) + 3) & ~3
@@ -3719,7 +3732,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
                                   "drive_callback", "timer", "interrupt_sum", "box", "letter", "letter_kind", *(f"lock_{word}" for word in range(8)),
                                   *(f"packet_{word}" for word in range(8)), *(f"feed_{word}" for word in range(11)),
                                   "reader_id", "file", "file_sum",
-                                  "singer_id", "chorus_id", "plugins_id", "plug_one", "plug_two", "plug_sum", "plug_status", "plug_count", "writer_id", "library", "own_font", "disc_font", "system_font", "font_error", "font_next", "font_file", "font_turn", "font_sum", "song_file", "song", "song_samples", "song_end",
+                                  "singer_id", "chorus_id", "plugins_id", "plug_one", "plug_two", "plug_sum", "plug_status", "plug_count", "writer_id", "asker_id", "ask_sum", "library", "own_font", "disc_font", "system_font", "font_error", "font_next", "font_file", "font_turn", "font_sum", "song_file", "song", "song_samples", "song_end",
                                   "song_left", "song_at", "song_room", "song_offset", "song_sum", "chorus_track",
                                   "chorus_samples", "chorus_end", "chorus_left", "chorus_sum",
                                   "clock", "clock_high", "channel", "turn", "player_sum", "speaker_sum",
@@ -3750,7 +3763,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
         _PrxSection(".rodata.sceNid", 1, 2, nids, config - nids, 4),
         _PrxSection(".data", 1, 3, config, end - config, 4),
     )
-    return bytes(data), offsets, sections, relocations, end + 1088
+    return bytes(data), offsets, sections, relocations, end + 1152
 
 
 def _direct_code(at: dict[str, int]) -> _Assembler:
@@ -3874,7 +3887,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     for name, priority in (("worker", 0x30), ("ticker", 0x18), ("waiter", 0x14), ("sleeper", 0x16),
                            ("joiner", 0x17), ("sender", 0x19), ("receiver", 0x15),
                            ("player", 0x11), ("speaker", 0x12), ("caller", 0x1C), ("reader", 0x1A),
-                           ("singer", 0x13), ("chorus", 0x1D), ("plugins", 0x1C), ("writer", 0x1E)):
+                           ("singer", 0x13), ("chorus", 0x1D), ("plugins", 0x1C), ("writer", 0x1E), ("asker", 0x1A)):
         asm.li(A0, BASE + DIRECT_DATA_VADDR + at[name])
         asm.la(A1, name)
         asm.emit(_i(0x09, ZERO, A2, priority), _i(0x09, ZERO, A3, 0x1000))
@@ -3980,7 +3993,8 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
              _i(0x2B, S2, T0, 112), _i(0x2B, S2, T1, 116))   # the two music threads'
     asm.emit(_i(0x23, S1, T0, shared("interrupt_sum")), _i(0x23, S1, T1, shared("plug_sum")),
              _i(0x2B, S2, T0, 120), _i(0x2B, S2, T1, 124))   # the interrupt handlers' and the modules'
-    asm.emit(_i(0x23, S1, T0, shared("font_sum")), _i(0x2B, S2, T0, 128))   # the writer's
+    asm.emit(_i(0x23, S1, T0, shared("font_sum")), _i(0x23, S1, T1, shared("ask_sum")),
+             _i(0x2B, S2, T0, 128), _i(0x2B, S2, T1, 132))   # the writer's and the asker's
     asm.li(A0, FRAMEBUFFER)
     asm.emit(_i(0x0C, S0, T0, 1), _r(ZERO, T0, T0, DIRECT_SHOWN_STEP.bit_length() - 1, 0x00), _r(A0, T0, A0, 0, 0x21))
     asm.emit(_i(0x09, ZERO, A1, STRIDE), _i(0x09, ZERO, A2, PIXEL_FORMAT))
@@ -4670,6 +4684,85 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.label("font_given_back")
     asm.emit(_r(RA, 0, 0, 0, 0x08), _r(ZERO, ZERO, V0, 0, 0x21))
 
+    # asker: one dialog after another, each from its start to its end. Nobody is at the window, so each has the
+    # answer it has then. It writes a save again and again and never reads one: a state does not hold the
+    # Memory Stick.
+    def text_words(offset: int, text: str) -> dict[int, int]:
+        padded = text.encode("ascii") + bytes(4 - len(text) % 4)
+        return {offset + index: struct.unpack_from("<I", padded, index)[0] for index in range(0, len(padded), 4)}
+
+    save = {0x30: 1, **text_words(0x3C, "NKDIRECT1"), **text_words(0x4C, "SAVE"), **text_words(0x64, "DATA.BIN"),
+            0x74: DIRECT_DIALOG + 0x800, 0x78: 0x200, 0x7C: 0x200, **text_words(0x80, "Direct")}
+    asm.label("asker")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.label("asking")
+    for index, (start, update, status, shutdown, abort, size, words) in enumerate((
+            ("sceUtilitySavedataInitStart", "sceUtilitySavedataUpdate", "sceUtilitySavedataGetStatus",
+             "sceUtilitySavedataShutdownStart", None, 0x600, save),
+            ("sceUtilityMsgDialogInitStart", "sceUtilityMsgDialogUpdate", "sceUtilityMsgDialogGetStatus",
+             "sceUtilityMsgDialogShutdownStart", None, 0x244, {0x34: 1, **text_words(0x3C, "Go on?"), 0x23C: 0x110}),
+            ("sceUtilityNetconfInitStart", "sceUtilityNetconfUpdate", "sceUtilityNetconfGetStatus",
+             "sceUtilityNetconfShutdownStart", None, 0x38, {}),
+            ("sceUtilitySavedataInitStart", "sceUtilitySavedataUpdate", "sceUtilitySavedataGetStatus",
+             "sceUtilitySavedataShutdownStart", None, 0x600, {**save, 0x30: 0, **text_words(0x4C, "NONE")}),
+            ("sceUtilityMsgDialogInitStart", "sceUtilityMsgDialogUpdate", "sceUtilityMsgDialogGetStatus",
+             "sceUtilityMsgDialogShutdownStart", "sceUtilityMsgDialogAbort", 0x2C4, {0x34: 1}),
+            ("sceUtilityGamedataInstallInitStart", "sceUtilityGamedataInstallUpdate",
+             "sceUtilityGamedataInstallGetStatus", "sceUtilityGamedataInstallShutdownStart", None, 0x590, {}),
+            ("sceUtilityGameSharingInitStart", "sceUtilityGameSharingUpdate", "sceUtilityGameSharingGetStatus",
+             "sceUtilityGameSharingShutdownStart", None, 0x50, {}))):
+        asm.li(A0, DIRECT_DIALOG)
+        asm.call("font_clears", _i(0x09, A0, A1, 0x600))
+        asm.li(T1, DIRECT_DIALOG)
+        for offset, value in {0: size, **words}.items():
+            asm.li(T0, value)
+            asm.emit(_i(0x2B, T1, T0, offset))
+        asm.li(A0, DIRECT_DIALOG)
+        asm.call(start)
+        add_answer("ask_sum")
+        asm.li(A0, 5200)
+        asm.call("sceKernelDelayThread")
+        if abort:
+            asm.li(A0, 17000)
+            asm.call("sceKernelDelayThread")
+            asm.call(abort)
+            add_answer("ask_sum")
+        # Update until the dialog is at its end (3), then until its shutdown is over (0).
+        for step, call, end in (("runs", update, 3), ("ends", None, 0)):
+            asm.label(f"dialog_{step}_{index}")
+            if call:
+                asm.call(call, _i(0x09, ZERO, A0, 1))
+                add_answer("ask_sum")
+            asm.li(A0, 3300)
+            asm.call("sceKernelDelayThread")
+            asm.call(status)
+            add_answer("ask_sum")
+            asm.emit(_i(0x09, ZERO, T1, end))
+            asm.branch(0x05, V0, T1, f"dialog_{step}_{index}")
+            if call:
+                asm.li(T2, DIRECT_DIALOG)
+                asm.emit(_i(0x23, S1, T0, shared("ask_sum")))
+                for offset in (0x1C, *((0x240,) if size in (0x244, 0x2C4) else ())):
+                    asm.emit(*times_31, _i(0x23, T2, T1, offset), _r(T0, T1, T0, 0, 0x21))
+                asm.emit(_i(0x2B, S1, T0, shared("ask_sum")))
+                asm.call(shutdown)
+                add_answer("ask_sum")
+        # The other dialogs' states: none of them holds the slot.
+        for call in ("sceUtilityOskGetStatus", "sceUtilityHtmlViewerGetStatus", "sceUtilityScreenshotGetStatus"):
+            asm.call(call)
+            add_answer("ask_sum")
+        asm.emit(_i(0x23, S1, T2, shared("stop")))
+        asm.branch(0x04, T2, ZERO, f"next_dialog_{index}")
+        asm.fixups.append((len(asm.words) * 4, "jump", "asked_all"))
+        asm.emit(0, 0)
+        asm.label(f"next_dialog_{index}")
+    asm.fixups.append((len(asm.words) * 4, "jump", "asking"))
+    asm.emit(0, 0)
+    asm.label("asked_all")
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
     # drive: waits for the stopped drive in each of the ways there are.
     asm.label("drive")
     asm.prologue(S1)
@@ -5202,7 +5295,7 @@ DIRECT_HOST_ONLY = {
         "hle_display.c:fbdu hle_display.c:gw hle_display.c:initialized hle_display.c:profile_dump_period "
         "hle_display.c:s_fbsnap_win_parsed hle_input.c:s_inlog_enabled hle_kernel_memory.c:on "
         "hle_kernel_sync.c:s_msglog hle_mpeg.c:v hle_route.c:enabled hle_route.c:s_sample_count "
-        "recomp.c:s_displog sched.c:enabled sched.c:s_t111_on sched.c:s_vblank_q_us sched.c:s_yieldlog"),
+        "recomp.c:s_displog savedata.c:v sched.c:enabled sched.c:s_t111_on sched.c:s_vblank_q_us sched.c:s_yieldlog"),
     "traces and the names of what ran last, for reports": (
         "flight_recorder.c:s_watch_vblank g_dtrace g_dtrace_idx hle.c:s_hle sr_last_nid sr_rt_nid sr_rt_phase "
         "sr_exec_tier"),
@@ -5214,7 +5307,8 @@ DIRECT_HOST_ONLY = {
         "hle_audio_codec.c:s_atrac_last_block_us hle_audio_codec.c:s_atrac_release_count "
         "hle_audio_codec.c:s_atrac_reinit_count gui.c:s_offscreen_frames perf.c:s_exec sched.c:spun"),
     "caches, and buffers filled before each use": (
-        "recomp.c:s_lookup_cache recomp.c:g_dtab ge.c:s_ge_state_serial ge.c:s_vtx_addr hle_audio.c:lr"),
+        "recomp.c:s_lookup_cache recomp.c:g_dtab ge.c:s_ge_state_serial ge.c:s_vtx_addr hle_audio.c:lr "
+        "savedata.c:filelist"),
     "the host's Memory Stick folder, which no state holds: its free space, and whether new files are noted": (
         "hle_io.c:s_ms_running hle_data.c:s_claims_state"),
     "stacks for nested guest calls, all free at a save point, and buffers that grow when needed": (
@@ -5248,7 +5342,7 @@ def _direct_image_symbols(executable: Path) -> list[tuple[int, int, str]]:
             name = re.sub(r"\.\d+$", "", row[3])
             if row[2] in "bd":
                 name = f"{file}:{name}"
-            if name in host_only or name.endswith(("noted", "_ns")) or (row[2] in "bd" and file in host_only):
+            if name in host_only or name.endswith(("noted", "logged", "_ns")) or (row[2] in "bd" and file in host_only):
                 continue   # by their endings: what was said once on stderr, and host clocks (a guest's are in us)
             found.append((int(row[0], 16) - start, int(row[1], 16), name))
     return found

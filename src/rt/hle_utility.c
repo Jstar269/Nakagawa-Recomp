@@ -1775,6 +1775,55 @@ void sr_hle_loadexec_reset_guest_state(void) {
 /* Registration runs of the shared helpers in hle.c (#307). Each holds one run of this file's
  * registrations, in their order, and is called from the helper where the run stood. */
 
+/* ---- direct save states (state_direct.h): the dialogs ----
+ *
+ * A dialog is the one slot, its parameter block in guest memory and how far it is. While one waits for a
+ * person's answer in the window, the question is the host's, so a state waits for the answer. A save in
+ * progress is a thread inside its Update, which no state describes. The keyboard's calls are not held:
+ * with it in the slot there is no state. */
+
+int hle_dialog_state_quiet(char *why, size_t cap) {
+    dialog_lock();
+    const int waiting = s_dlg_list_waiting != 0u ||
+        (s_msg_dialog.status == 2 && s_msg_dialog.work_started && !s_msg_dialog.work_done) ||
+        (s_gamedata_dialog.status == 2 && s_gamedata_dialog.work_started && !s_gamedata_dialog.work_done);
+    const int network = s_net_dialog.adhoc_pending;
+    dialog_unlock();
+    if (waiting) snprintf(why, cap, "a dialog waits for an answer in the window");
+    else if (network) snprintf(why, cap, "a dialog connects to other players");
+    return !waiting && !network;
+}
+
+static void dialog_block_check(SrStateIo *io, int status, uint32_t param, uint32_t size) {
+    if (io->failed) return;
+    if (status < 0 || status > 4 || (status != 0 && (size < 0x20u || !sr_guest_span_writable(param, size))))
+        sr_state_fail(io, "a dialog at step %d with the block 0x%08x of %u bytes", status, param, size);
+}
+
+void hle_dialog_state_walk(SrStateIo *io) {
+    UtilityDialog *const dialogs[] = { &s_msg_dialog, &s_net_dialog, &s_gamedata_dialog, &s_sharing_dialog };
+    SR_STATE_FIELD(io, s_utility_slot);
+    if (!io->failed && (s_utility_slot < UTILITY_SLOT_NONE || s_utility_slot >= UTILITY_SLOT_OSK))
+        sr_state_fail(io, "dialog %d holds the slot", s_utility_slot);
+    SR_STATE_FIELD(io, s_utility_step_vcount);
+    SR_STATE_FIELD(io, s_dlg_status);
+    SR_STATE_FIELD(io, s_dlg_param);
+    SR_STATE_FIELD(io, s_dlg_param_size);
+    SR_STATE_FIELD(io, s_dlg_result);
+    SR_STATE_FIELD(io, s_dlg_generation);
+    SR_STATE_FIELD(io, s_dlg_work_started);
+    SR_STATE_FIELD(io, s_dlg_work_done);
+    dialog_block_check(io, s_dlg_status, s_dlg_param, s_dlg_param_size);
+    for (size_t i = 0; i < sizeof(dialogs) / sizeof(dialogs[0]) && !io->failed; i++) {
+        UtilityDialog v = *dialogs[i];
+        SR_STATE_FIELD(io, v);
+        if (!io->failed && (v.kind != dialogs[i]->kind || v.adhoc_pending))
+            sr_state_fail(io, "a dialog of kind %u that connects or is another's", v.kind);
+        dialog_block_check(io, v.status, v.param, v.param_size);
+        if (io->loading && !io->failed) *dialogs[i] = v;
+    }
+}
+
 /* From hle_register_partition_savedata_handlers(). */
 void hle_register_partition_savedata_utility(void) {
     sr_hle_register(0x50c4cd57, "sceUtilitySavedataInitStart", h_SavedataInitStart);

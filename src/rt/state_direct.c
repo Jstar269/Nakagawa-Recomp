@@ -443,6 +443,30 @@ static const uint32_t k_held_imports[] = {
     0xf8f0752eu, /* sceFontPixelToPointV */
     0x472694cdu, /* sceFontPointToPixelH */
     0x3c4b7e82u, /* sceFontPointToPixelV */
+    0xf3f76017u, /* sceUtilityOskGetStatus */
+    0x9790b33cu, /* sceUtilitySavedataShutdownStart */
+    0x8874dbe0u, /* sceUtilitySavedataGetStatus */
+    0xd4b95ffbu, /* sceUtilitySavedataUpdate */
+    0x2ad8e239u, /* sceUtilityMsgDialogInitStart */
+    0x95fc253bu, /* sceUtilityMsgDialogUpdate */
+    0x9a1c91d7u, /* sceUtilityMsgDialogGetStatus */
+    0x67af3428u, /* sceUtilityMsgDialogShutdownStart */
+    0x4928bd96u, /* sceUtilityMsgDialogAbort */
+    0x4db1e739u, /* sceUtilityNetconfInitStart */
+    0x91e70e35u, /* sceUtilityNetconfUpdate */
+    0x6332aa39u, /* sceUtilityNetconfGetStatus */
+    0xf88155f6u, /* sceUtilityNetconfShutdownStart */
+    0x24ac31ebu, /* sceUtilityGamedataInstallInitStart */
+    0x4aecd179u, /* sceUtilityGamedataInstallUpdate */
+    0xb57e95d9u, /* sceUtilityGamedataInstallGetStatus */
+    0x32e32dcbu, /* sceUtilityGamedataInstallShutdownStart */
+    0xbda7d894u, /* sceUtilityHtmlViewerGetStatus */
+    0xd81957b7u, /* sceUtilityScreenshotGetStatus */
+    0xc492f751u, /* sceUtilityGameSharingInitStart */
+    0x7853182du, /* sceUtilityGameSharingUpdate */
+    0x946963f3u, /* sceUtilityGameSharingGetStatus */
+    0xefc6f80fu, /* sceUtilityGameSharingShutdownStart */
+    0x50c4cd57u, /* sceUtilitySavedataInitStart */
 };
 
 /* The imports called outside the list, in the order of their first call: any of them refuses a state, and a
@@ -823,6 +847,7 @@ static Walk s_sound_walk = {hle_sound_state_walk};
 static Walk s_pool_walk = {hle_pool_state_walk};
 static Walk s_module_walk = {hle_module_state_walk};
 static Walk s_font_walk = {hle_font_state_walk};
+static Walk s_dialog_walk = {hle_dialog_state_walk};
 static Walk s_utility_walk = {hle_utility_module_state_walk};
 static Walk s_vtimer_walk = {hle_vtimer_state_walk};
 static Walk s_interrupt_walk = {hle_interrupt_state_walk};
@@ -850,6 +875,7 @@ static const NkStateExporter k_exporters[] = {
     {"FILE", "files", 1u, walk_save, walk_load, &s_file_walk},
     {"UMD ", "disc drive", 1u, walk_save, walk_load, &s_umd_walk},
     {"FONT", "fonts", 1u, walk_save, walk_load, &s_font_walk},
+    {"DLOG", "dialogs", 1u, walk_save, walk_load, &s_dialog_walk},
     {"UTIL", "system modules", 1u, walk_save, walk_load, &s_utility_walk},
     {"VTIM", "VTimers", 1u, walk_save, walk_load, &s_vtimer_walk},
     {"INTR", "VBLANK handlers", 1u, walk_save, walk_load, &s_interrupt_walk},
@@ -935,7 +961,8 @@ static void save_at_point(void) {
     }
     NkStateStatus status = NKSTATE_OK;
     if (!sched_state_quiet(detail, sizeof detail) || !hle_callback_state_quiet(detail, sizeof detail) ||
-        !hle_ge_state_quiet(detail, sizeof detail) || !hle_io_state_quiet(detail, sizeof detail)) {
+        !hle_ge_state_quiet(detail, sizeof detail) || !hle_io_state_quiet(detail, sizeof detail) ||
+        !hle_dialog_state_quiet(detail, sizeof detail)) {
         status = NKSTATE_NOT_QUIET;
     } else if (!frame_set_open(&s_frames)) {
         status = NKSTATE_NO_MEMORY;

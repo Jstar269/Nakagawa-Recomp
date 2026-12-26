@@ -251,6 +251,10 @@ uint32_t hle_umd_activate_restored(void);
 void hle_module_state_walk(SrStateIo *io);
 /* hle_font.c: font libraries and open fonts, the game's own with their bytes. */
 void hle_font_state_walk(SrStateIo *io);
+/* hle_utility.c: the save data, message, network and other dialogs but for the keyboard. 0 while one waits for
+ * a person's answer in the window. */
+int hle_dialog_state_quiet(char *why, size_t cap);
+void hle_dialog_state_walk(SrStateIo *io);
 /* hle_utility.c: which system modules the program has loaded. */
 void hle_utility_module_state_walk(SrStateIo *io);
 /* hle.c: the VTimers. hle_kernel_interrupt.c: the VBLANK handlers. */

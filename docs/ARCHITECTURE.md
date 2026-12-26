@@ -1130,7 +1130,8 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | ATRAC tracks: stream window, position, loops, and the decoder's whole history | `s_atrac`, `src/rt/hle_audio_codec.c`; `atrac3p_bridge_state` and `atrac3_bridge_state`, `src/rt/atrac3p_bridge.c` | held (`ATRC`) |
 | MP3 decoders, with their history | `s_mp3`, `src/rt/hle_audio_codec.c`; `Mp3Bridge`, `src/rt/mp3_bridge.c` | refused |
 | Video decoders and players | `s_mpeg`, `src/rt/mpeg.c:236`; `s_psmf_players`, `src/rt/hle_mpeg.c:56`; `s_vc`, `src/rt/hle_videocodec.c:295`; `s_ff`, `src/rt/h264_ffmpeg.c:58` | refused |
-| Utility dialogs, savedata, on-screen keyboard | `s_utility_slot`, `src/rt/hle.c:3082`; `s_list_open`, `src/rt/savedata.c:3735`; `s_session`, `src/rt/osk_overlay.c:351` | refused |
+| Dialogs: save data, message, network, game data, Game Sharing | `s_utility_slot` and `s_dlg_status`, `src/rt/hle.c`; `s_msg_dialog` and the three like it, `src/rt/hle_utility.c` | held (`DLOG`); a state waits while one is a question in the window (`s_list_open`, `src/rt/savedata.c`) or a save is being written |
+| On-screen keyboard | `s_session`, `src/rt/osk_overlay.c` | refused |
 | Calendar (RTC); the clocks asked for, power callbacks and locks | `s_rtc_epoch_tick`, `src/rt/hle.c`; `s_pll_freq` and `s_power_cb_slots`, `src/rt/hle_power.c` | held (`RTC`, `POWR`); a load in another time zone is refused |
 | Font libraries and open fonts, the game's own with their bytes | `s_fontlibs` and `s_fonts`, `src/rt/hle_font.c` | held (`FONT`); a load with other system fonts installed is refused |
 | Network, registry, DRM | `s_adhocctl`, `src/rt/hle_network.c:784`; `s_sreg_nodes`, `src/rt/hle.c:1489`; `s_npdrm_licensee_key`, `src/rt/hle_npdrm.c:24` | refused |
@@ -1164,10 +1165,10 @@ can be taken once the row is held: a request waits up to 60 VBLANKs for that mom
 | Vulkan renderer | targets, depth and caches on the graphics card | to do | after a flush, once written back to VRAM |
 | Player movies (PSMF) | demuxer, video and sound decoders | refused | - |
 | Fonts | libraries, open fonts | held | always |
-| Utility dialogs: save data, message, network | the dialog, a running save, the keyboard | refused while one is open | when none is open |
+| Utility dialogs: save data, message, network | the dialog's step and its block | held but for the keyboard | when none waits for the player in the window and no save is being written |
 | Ad hoc play | sockets, and the other players | refused | - |
 
-The last three stay refused by name in the first usable version.
+Player movies, the on-screen keyboard and ad hoc play stay refused by name in the first usable version.
 
 **How a refused row is noticed.** Host state behind the HLE changes only when the guest calls an import (or, for the
 pad, the display and the clock, at a VBLANK, and those are held). So a run with the switch on notes every import from
