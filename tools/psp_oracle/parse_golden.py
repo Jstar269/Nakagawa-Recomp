@@ -3838,6 +3838,14 @@ SAS_VOICE_CELLS = (
 )
 SAS_VOICE_STREAM_RECORDS = 832
 
+# sas-effect (227): the effect after each of its calls, in the form of sas-rev.
+SAS_EFFECT_CELLS = (
+    "fresh-type", "fresh-von", "fresh-evol", "loud", "evol-once", "evol-twice", "evol-von", "evol-type",
+    "evol-param", "evol-init", "evol-grains", "evol-before", "wet-once", "wet-twice", "wet-evol", "wet-type",
+    "wet-grains", "init-echo", "init-dry", "param-later", "evol-later", "raw", "two-loud", "send-odd",
+)
+SAS_EFFECT_STREAM_RECORDS = 480
+
 
 def _sas_rev_counts(case: str, cells: Sequence[str], stream_records: int) -> dict[str, int]:
     return {f"{case}-load": 4, **{f"{case}-{cell}": 16 for cell in cells},
@@ -3847,6 +3855,9 @@ def _sas_rev_counts(case: str, cells: Sequence[str], stream_records: int) -> dic
 _register_campaign_probe("sas-rev", "PSP-SAS-009", _sas_rev_counts("sas-rev", SAS_REV_CELLS, SAS_REV_STREAM_RECORDS))
 _register_campaign_probe(
     "sas-rev-set", "PSP-SAS-010", _sas_rev_counts("sas-rev-set", SAS_REV_SET_CELLS, SAS_REV_SET_STREAM_RECORDS)
+)
+_register_campaign_probe(
+    "sas-effect", "PSP-SAS-013", _sas_rev_counts("sas-effect", SAS_EFFECT_CELLS, SAS_EFFECT_STREAM_RECORDS)
 )
 _register_campaign_probe("sas-voice", "PSP-SAS-012", {
     "sas-voice-load": 4,

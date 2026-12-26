@@ -182,6 +182,8 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_SAS_REV_SET 225
 /* #1296, #5653: one SAS voice, sample by sample, for the mixer; see run_sas_rev. */
 #define PSP_ORACLE_CASE_SAS_VOICE 226
+/* #3413: the SAS effect after each of its calls (run_sas_rev). */
+#define PSP_ORACLE_CASE_SAS_EFFECT 227
 /* #286: the Media Engine boundary words (sceVideocodec, sceMpegbase, sceAudiocodec); see run_vcodec_words. */
 #define PSP_ORACLE_CASE_VCODEC_WORDS 160
 
@@ -453,6 +455,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/sas_rev_set_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
 #define PROBE_HOST0_LOG "host0:/sas_voice_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_EFFECT
+#define PROBE_HOST0_LOG "host0:/sas_effect_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #define PROBE_HOST0_LOG "host0:/vcodec_words_log.txt"
 #endif
@@ -15236,7 +15240,7 @@ static void run_audio_chan(int emulated) {
 #endif
 
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV_SET || \
-    PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_EFFECT
 #include <pspsascore.h>
 #include <psputility_avmodules.h>
 /* #3413, #5864: what the SAS effects answer to a sound, sample by sample, so that they can be built from it.
@@ -15251,6 +15255,10 @@ static void run_audio_chan(int emulated) {
 
    sas-voice (226): no effect; a voice at pitches between two samples, volumes that round, envelopes of every curve, and
    what is heard around a pause, a key-off, a second key-on, a sound's end and a change of pitch, volume or sound.
+
+   sas-effect (227): which call moves the effect volume and the wet switch towards what is set, and by how much; what
+   an effect starts with and what a second init leaves of it; two voices in the send, four-channel output, and an echo
+   time and a volume changed while the effect sounds. The first three cells have to be the first of a launch.
 
    The case ends in time: no cell starts more than SAS_REV_TIME_US after the first one (it is then recorded with
    0xfffffffd in out1), a cell runs at most 640 grains, and there is no wait.
@@ -15276,6 +15284,10 @@ static void run_audio_chan(int emulated) {
 #define SAS_REV_CASE "sas-rev"
 #define SAS_REV_TEST_ID "PSP-SAS-009"
 #define SAS_REV_STREAM_RECORDS 1200u
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_EFFECT
+#define SAS_REV_CASE "sas-effect"
+#define SAS_REV_TEST_ID "PSP-SAS-013"
+#define SAS_REV_STREAM_RECORDS 480u
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
 #define SAS_REV_CASE "sas-voice"
 #define SAS_REV_TEST_ID "PSP-SAS-012"
@@ -15303,7 +15315,7 @@ _Static_assert(sizeof("NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_REV_TEST_ID " ca
 
 static SceSasCore s_sas_rev_core __attribute__((aligned(64)));
 static unsigned char s_sas_rev_vag[SAS_REV_VAG_BLOCKS * 16u] __attribute__((aligned(64)));
-static short s_sas_rev_out[SAS_REV_GRAIN * 2u] __attribute__((aligned(64)));
+static short s_sas_rev_out[SAS_REV_GRAIN * 4u] __attribute__((aligned(64)));   /* four planes in sas-effect-raw */
 static uint32_t s_sas_rev_stream[SAS_REV_STREAM_RECORDS * SAS_REV_STREAM_WORDS];
 static uint32_t s_sas_rev_bits, s_sas_rev_records, s_sas_rev_start, s_sas_rev_zero_blocks;
 static char s_sas_rev_lines[SAS_REV_BATCH * SAS_REV_LINE_MAX];
@@ -15419,24 +15431,24 @@ static int sas_rev_init(void) {
 
 #if PSP_ORACLE_CASE != PSP_ORACLE_CASE_SAS_VOICE
 /* The envelope held at its top, as sas-key does. The first failing answer, or 0. */
-static int sas_rev_envelope(void) {
-    int rc = __sceSasSetADSRmode(&s_sas_rev_core, 0, PSP_SAS_ADSR_EVERYTHING,
+static int sas_rev_envelope(int voice) {
+    int rc = __sceSasSetADSRmode(&s_sas_rev_core, voice, PSP_SAS_ADSR_EVERYTHING,
                                  PSP_SAS_ADSR_CURVE_MODE_LINEAR_INCREASE,
                                  PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
                                  PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
                                  PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE);
     if (rc == 0) {
-        rc = __sceSasSetADSR(&s_sas_rev_core, 0, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0x00100000, 0,
+        rc = __sceSasSetADSR(&s_sas_rev_core, voice, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0x00100000, 0,
                              0x00040000);
     }
-    if (rc == 0) rc = __sceSasSetSL(&s_sas_rev_core, 0, 0x40000000);
+    if (rc == 0) rc = __sceSasSetSL(&s_sas_rev_core, voice, 0x40000000);
     return rc;
 }
 #endif
 
 static int sas_rev_late(void) { return sceKernelGetSystemTimeLow() - s_sas_rev_start > SAS_REV_TIME_US; }
 
-#if PSP_ORACLE_CASE != PSP_ORACLE_CASE_SAS_VOICE
+#if PSP_ORACLE_CASE != PSP_ORACLE_CASE_SAS_VOICE && PSP_ORACLE_CASE != PSP_ORACLE_CASE_SAS_EFFECT
 enum { SAS_REV_KEEP, SAS_REV_SAME_TYPE, SAS_REV_OTHER_TYPE, SAS_REV_DRY_AFTER };   /* after eight grains */
 typedef struct {
     const char *name;
@@ -15461,7 +15473,7 @@ static void sas_rev_cell(int emulated, int ok, const SasRevCell *c) {
         sas_rev_note(w, 2u, __sceSasSetVoice(&s_sas_rev_core, 0, s_sas_rev_vag, (int)sizeof(s_sas_rev_vag),
                                             c->sound == SAS_REV_LOUD));
         sas_rev_note(w, 3u, __sceSasSetVolume(&s_sas_rev_core, 0, c->vol_l, c->vol_r, c->send_l, c->send_r));
-        sas_rev_note(w, 4u, sas_rev_envelope());
+        sas_rev_note(w, 4u, sas_rev_envelope(0));
         sas_rev_note(w, 5u, __sceSasRevType(&s_sas_rev_core, (PspSasEffectTypes)c->type));
         sas_rev_note(w, 6u, __sceSasRevParam(&s_sas_rev_core, c->delay, c->feedback));
         sas_rev_note(w, 7u, __sceSasRevEVOL(&s_sas_rev_core, c->evol_l, c->evol_r));
@@ -15515,6 +15527,117 @@ static const SasRevCell k_sas_rev_cells[] = {
     SAS_REV_AB("t7", 7, 32768u), SAS_REV_AB("t8", 8, 8192u), SAS_REV_AB("t4", 4, 12288u), SAS_REV_AB("t3", 3, 12288u),
     SAS_REV_AB("t5", 5, 12288u),
 };
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_EFFECT
+/* The calls of a cell in their order, before its sound, and one more before grain 4. SETTLE makes both volumes of the
+   effect exact: a set-up without a type does. */
+enum { SAS_EFFECT_END, SAS_EFFECT_INIT, SAS_EFFECT_TYPE, SAS_EFFECT_PARAM, SAS_EFFECT_EVOL, SAS_EFFECT_VON, SAS_EFFECT_GRAINS };
+typedef struct {
+    int what, a, b;
+} SasEffectCall;
+#define SAS_EFFECT_SETTLE                                                                                           \
+    {SAS_EFFECT_INIT, 0, 0}, {SAS_EFFECT_TYPE, -1, 0}, {SAS_EFFECT_EVOL, 0x1000, 0x1000}, {SAS_EFFECT_VON, 0, 1}
+typedef struct {
+    const char *name;
+    int sound, dry, send, raw, two;
+    SasEffectCall calls[8], later;
+} SasEffectCell;
+static const SasEffectCell k_sas_effect_cells[] = {
+    {"fresh-type", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {{SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"fresh-von", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {{SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_VON, 0, 1}}, {SAS_EFFECT_END, 0, 0}},
+    {"fresh-evol", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {{SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x1000, 0x1000}}, {SAS_EFFECT_END, 0, 0}},
+    {"loud", SAS_REV_LOUD, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-once", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-twice", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-von", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}, {SAS_EFFECT_VON, 0, 1}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-type", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}, {SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-param", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}, {SAS_EFFECT_PARAM, 64, 64}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-init", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}, {SAS_EFFECT_INIT, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-grains", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}, {SAS_EFFECT_GRAINS, 8, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"evol-before", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_EVOL, 0x0800, 0x0400}, {SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"wet-once", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_VON, 0, 0}, {SAS_EFFECT_VON, 0, 1}}, {SAS_EFFECT_END, 0, 0}},
+    {"wet-twice", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_VON, 0, 0}, {SAS_EFFECT_VON, 0, 0}, {SAS_EFFECT_VON, 0, 1}}, {SAS_EFFECT_END, 0, 0}},
+    {"wet-evol", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_VON, 0, 0}, {SAS_EFFECT_EVOL, 0x1000, 0x1000}, {SAS_EFFECT_VON, 0, 1}}, {SAS_EFFECT_END, 0, 0}},
+    {"wet-type", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_VON, 0, 0}, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_VON, 0, 1}}, {SAS_EFFECT_END, 0, 0}},
+    {"wet-grains", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_VON, 0, 0}, {SAS_EFFECT_GRAINS, 8, 0}, {SAS_EFFECT_VON, 0, 1}}, {SAS_EFFECT_END, 0, 0}},
+    {"init-echo", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 6, 0}, {SAS_EFFECT_PARAM, 32, 100}, {SAS_EFFECT_INIT, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"init-dry", SAS_REV_CLICK, 0x0400, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}, {SAS_EFFECT_INIT, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"param-later", SAS_REV_CLICK, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 6, 0}, {SAS_EFFECT_PARAM, 64, 64}}, {SAS_EFFECT_PARAM, 32, 100}},
+    {"evol-later", SAS_REV_LOUD, 0x0000, 0x1000, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_EVOL, 0x0800, 0x0400}},
+    {"raw", SAS_REV_CLICK, 0x0400, 0x1000, 1, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"two-loud", SAS_REV_LOUD, 0x0000, 0x1000, 0, 1, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+    {"send-odd", SAS_REV_LEVEL, 0x0000, 0x0333, 0, 0, {SAS_EFFECT_SETTLE, {SAS_EFFECT_TYPE, 0, 0}}, {SAS_EFFECT_END, 0, 0}},
+};
+
+static int sas_effect_call(const SasEffectCall *c) {
+    int rc = 0;
+    switch (c->what) {
+    case SAS_EFFECT_INIT: return sas_rev_init();
+    case SAS_EFFECT_TYPE: return __sceSasRevType(&s_sas_rev_core, (PspSasEffectTypes)c->a);
+    case SAS_EFFECT_PARAM: return __sceSasRevParam(&s_sas_rev_core, c->a, c->b);
+    case SAS_EFFECT_EVOL: return __sceSasRevEVOL(&s_sas_rev_core, c->a, c->b);
+    case SAS_EFFECT_VON: return __sceSasRevVON(&s_sas_rev_core, c->a, c->b);
+    default: break;
+    }
+    for (int g = 0; g < c->a && rc == 0; g++) rc = __sceSasCore(&s_sas_rev_core, s_sas_rev_out);
+    return rc;
+}
+
+/* In four-channel output the frames recorded are the left dry one and the left send. */
+static void sas_effect_cell(int emulated, int ok, const SasEffectCell *c) {
+    static short frames[SAS_REV_GRAIN * 2u];
+    char case_id[56];
+    uint32_t w[SAS_REV_WORDS];
+    int most[2] = {0, 0}, room = 1;
+    memset(w, 0, sizeof(w));
+    if (ok && sas_rev_late()) {
+        w[1] = SAS_REV_LATE;
+    } else if (ok) {
+        sas_rev_flush(emulated);
+        probe_step(emulated, SAS_REV_CASE, c->name);
+        sas_rev_sound(c->sound);
+        for (uint32_t i = 0; i < 8u && c->calls[i].what != SAS_EFFECT_END; i++)
+            sas_rev_note(w, 1u + i, sas_effect_call(&c->calls[i]));
+        for (int v = 0; v <= c->two; v++) {
+            sas_rev_note(w, 9u, __sceSasSetVoice(&s_sas_rev_core, v, s_sas_rev_vag, (int)sizeof(s_sas_rev_vag),
+                                                c->sound == SAS_REV_LOUD));
+            sas_rev_note(w, 10u, __sceSasSetVolume(&s_sas_rev_core, v, c->dry, c->dry, c->send, c->send));
+            sas_rev_note(w, 11u, sas_rev_envelope(v));
+        }
+        if (c->raw != 0) sas_rev_note(w, 12u, __sceSasSetOutputmode(&s_sas_rev_core, 1));
+        for (int v = 0; v <= c->two; v++) sas_rev_note(w, 13u, __sceSasSetKeyOn(&s_sas_rev_core, v));
+        w[3] = w[4] = SAS_REV_NONE;
+        w[5] = s_sas_rev_bits;
+        for (uint32_t i = 8u; i < 16u; i++) w[i] = 2166136261u;
+        for (uint32_t g = 0; g < 64u; g++) {
+            if (g == 4u && c->later.what != SAS_EFFECT_END) sas_rev_note(w, 14u, sas_effect_call(&c->later));
+            const int rc = __sceSasCore(&s_sas_rev_core, s_sas_rev_out);
+            if (rc != 0 && w[2] == 0u) w[2] = (uint32_t)rc;
+            for (uint32_t f = 0; f < SAS_REV_GRAIN; f++) {
+                const int l = c->raw != 0 ? s_sas_rev_out[f] : s_sas_rev_out[2u * f];
+                const int r = c->raw != 0 ? s_sas_rev_out[2u * SAS_REV_GRAIN + f] : s_sas_rev_out[2u * f + 1u];
+                uint32_t *hash = &w[8u + g / 8u];
+                *hash = (*hash ^ ((uint32_t)(uint16_t)l | (uint32_t)(uint16_t)r << 16)) * 16777619u;
+                frames[2u * f] = (short)l;
+                frames[2u * f + 1u] = (short)r;
+                if (l == 0 && r == 0) continue;
+                if (w[3] == SAS_REV_NONE) w[3] = g * SAS_REV_GRAIN + f;
+                w[4] = g * SAS_REV_GRAIN + f;
+                if ((l < 0 ? -l : l) > most[0]) most[0] = l < 0 ? -l : l;
+                if ((r < 0 ? -r : r) > most[1]) most[1] = r < 0 ? -r : r;
+            }
+            for (uint32_t b = 0; b < SAS_REV_GRAIN / SAS_REV_BLOCK && w[6] < 4096u; b++) {
+                room = room && sas_rev_put_block(frames + 2u * SAS_REV_BLOCK * b);
+                if (!room) break;
+                w[6] += SAS_REV_BLOCK;
+            }
+        }
+        sas_rev_put_silence();
+        w[7] = (uint32_t)most[0] | (uint32_t)most[1] << 16;
+    }
+    (void)snprintf(case_id, sizeof(case_id), SAS_REV_CASE "-%s", c->name);
+    sas_rev_record(emulated, case_id, ok, w, SAS_REV_WORDS);
+    sas_rev_flush(emulated);
+}
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
 #define SAS_VOICE_PCM_SAMPLES 512u
 static short s_sas_voice_pcm[SAS_VOICE_PCM_SAMPLES] __attribute__((aligned(64)));
@@ -15782,7 +15905,7 @@ static void sas_rev_noise(int emulated, int ok, int value) {
         sas_rev_note(w, 1u, sas_rev_init());
         sas_rev_note(w, 2u, __sceSasSetNoise(&s_sas_rev_core, 0, value));
         sas_rev_note(w, 3u, __sceSasSetVolume(&s_sas_rev_core, 0, 0x1000, 0x1000, 0, 0));
-        sas_rev_note(w, 4u, sas_rev_envelope());
+        sas_rev_note(w, 4u, sas_rev_envelope(0));
         sas_rev_note(w, 9u, __sceSasSetKeyOn(&s_sas_rev_core, 0));
         for (uint32_t g = 0; g < 640u && w[3] < 11u; g++) {
             const int rc = __sceSasCore(&s_sas_rev_core, s_sas_rev_out);
@@ -15817,6 +15940,9 @@ static void run_sas_rev(int emulated) {
     sas_voice_sounds();
     for (uint32_t i = 0; i < sizeof(k_sas_voice_cells) / sizeof(k_sas_voice_cells[0]); i++)
         sas_voice_cell(emulated, sascore_ok, &k_sas_voice_cells[i]);
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_EFFECT
+    for (uint32_t i = 0; i < sizeof(k_sas_effect_cells) / sizeof(k_sas_effect_cells[0]); i++)
+        sas_effect_cell(emulated, sascore_ok, &k_sas_effect_cells[i]);
 #else
     for (uint32_t i = 0; i < sizeof(k_sas_rev_cells) / sizeof(k_sas_rev_cells[0]); i++)
         sas_rev_cell(emulated, sascore_ok, &k_sas_rev_cells[i]);
@@ -17935,7 +18061,7 @@ int main(int argc, char *argv[]) {
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_AUDIO_CHAN
     run_audio_chan(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_REV_SET || \
-    PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE
+    PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_VOICE || PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_EFFECT
     run_sas_rev(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
     run_vcodec_words(emulated); /* ends in probe_teardown, which parks until modstop */

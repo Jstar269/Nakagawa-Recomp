@@ -488,6 +488,9 @@ CASE_ID = 225
 # 226: #1296, #5653, one SAS voice sample by sample (probe.c, run_sas_rev).
 else ifeq ($(CASE),sas-voice)
 CASE_ID = 226
+# 227: #3413, the SAS effect after each of its calls (probe.c, run_sas_rev).
+else ifeq ($(CASE),sas-effect)
+CASE_ID = 227
 # 160: the #286 Media Engine boundary words: sceVideocodec, sceMpegbase and sceAudiocodec
 # CheckNeedMem on synthetic input (probe.c, run_vcodec_words).
 else ifeq ($(CASE),vcodec-words)
@@ -1089,6 +1092,9 @@ ifeq ($(CASE),sas-rev-set)
 LIBS += -lpspsascore -lpsputility
 endif
 ifeq ($(CASE),sas-voice)
+LIBS += -lpspsascore -lpsputility
+endif
+ifeq ($(CASE),sas-effect)
 LIBS += -lpspsascore -lpsputility
 endif
 # #6094: at3-calls carries its own sceAtrac3plus import block (probe.c) and links only the utility stubs.

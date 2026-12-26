@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213, *range(218, 227)},
+                         | {204, 206, 207, 208, 209, 213, *range(218, 228)},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -4095,20 +4095,21 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("sas-rest"), "221")
         self.assertEqual((routes.get("at3-calls"), routes.get("audio-chan")), ("222", "223"))
         self.assertEqual((routes.get("sas-rev"), routes.get("sas-rev-set")), ("224", "225"))
-        self.assertEqual(routes.get("sas-voice"), "226")
+        self.assertEqual((routes.get("sas-voice"), routes.get("sas-effect")), ("226", "227"))
 
     def test_sas_rev_registers_its_cells_and_unpacks_its_samples(self) -> None:
         # #3413: the cells are the probe's, in its order, and the stream comes back as it was packed.
         probe = (Path(__file__).parents[1] / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
         for records, case in ((parse_golden.SAS_REV_STREAM_RECORDS, "sas-rev"),
                               (parse_golden.SAS_REV_SET_STREAM_RECORDS, "sas-rev-set"),
-                              (parse_golden.SAS_VOICE_STREAM_RECORDS, "sas-voice")):
+                              (parse_golden.SAS_VOICE_STREAM_RECORDS, "sas-voice"),
+                              (parse_golden.SAS_EFFECT_STREAM_RECORDS, "sas-effect")):
             self.assertIn(f"#define SAS_REV_STREAM_RECORDS {records}u", probe)
             counts = CAMPAIGN_PROBE_CASES[case][1]
             self.assertEqual((counts[f"{case}-s0000"], counts[f"{case}-s{records - 1:04d}"]), (64, 64))
             self.assertNotIn(f"{case}-s{records:04d}", counts)
         self.assertEqual((len(parse_golden.SAS_REV_CELLS), len(parse_golden.SAS_REV_SET_CELLS)), (19, 129))
-        for name in parse_golden.SAS_VOICE_CELLS:
+        for name in (*parse_golden.SAS_VOICE_CELLS, *parse_golden.SAS_EFFECT_CELLS):
             self.assertIn(f'"{name}", ', probe)
         for name in ("t6-d127-f127", "evol-half", "switch-off-both", "later-t6", "loud-t0"):
             self.assertIn(name, parse_golden.SAS_REV_SET_CELLS)
@@ -23615,6 +23616,7 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-rev", "PSP-SAS-009", "NOT_RUN"),
             ("sas-rev-set", "PSP-SAS-010", "NOT_RUN"),
             ("sas-voice", "PSP-SAS-012", "NOT_RUN"),
+            ("sas-effect", "PSP-SAS-013", "NOT_RUN"),
             ("vcodec-words", "PSP-VCODEC-001", "NOT_RUN"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),

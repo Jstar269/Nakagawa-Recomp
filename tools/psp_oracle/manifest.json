@@ -8797,6 +8797,22 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-SAS-013",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 227: the SAS effect after each of its calls, in a fresh launch, after a second init, with two voices, in four-channel output and with changes while it sounds. No hardware result is claimed.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": ["__sceSasInit", "__sceSasRevType", "__sceSasRevParam", "__sceSasRevEVOL", "__sceSasRevVON", "__sceSasSetOutputmode", "__sceSasSetVoice", "__sceSasSetVolume", "__sceSasSetKeyOn", "__sceSasCore"],
+      "diagnostic_case_ids": ["sas-effect"],
+      "case_ids": ["sas-effect-*"],
+      "invariant": "Synthetic VAG sounds only; the samples are recorded packed without loss, and none is asserted as a PSP result.",
+      "issues": [3413],
+      "risk": "low; synthetic audio data and probe-owned buffers only; no wait, and no cell starts after 170 seconds",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-VCODEC-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",
