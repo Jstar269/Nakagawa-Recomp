@@ -238,7 +238,11 @@ void main() {
         if (z16 < pc.cfg.z || z16 > pc.cfg.w) discard;
     }
 
-    vec4 v = v_color * 255.0;
+    /* The vertex colour at this pixel, cut to whole steps as ge.c and a PSP cut it (PSP-GE-EXACT-006
+     * gour-*): a colour that varies is never rounded up. Interpolation can land a colour that is whole
+     * at every vertex a hair below it, so 1/8192 of a step is added first: less than the 0.00015 by
+     * which the closest measured colour misses a whole step. */
+    vec4 v = floor(v_color * 255.0 + vec4(1.0 / 8192.0));
     vec4 col = v;
 
     if ((flags & 32) == 0) {

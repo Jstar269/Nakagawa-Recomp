@@ -9913,15 +9913,17 @@ static int wide_picture_check(const char *what, const uint32_t *pic, int cols, c
             const uint32_t got = pic[(size_t)y * (uint32_t)cols + x];
             /* With supersampling (contract 10.21) the frame is the average of its samples: a pixel by
              * an edge mixes the colours on either side, so each channel lies within those of the
-             * guest pixels around it. The wings come from the canvas and stay exact. */
+             * guest pixels around it, across the seam to a wing too. The wings come from the canvas and
+             * stay exact. */
             if (s_ssaa > 1 && x >= d && x < d + 480u && (got & 0x00FFFFFFu) != (want & 0x00FFFFFFu)) {
-                const uint32_t fx = x - d;
                 int inside = 1;
                 for (int sh = 0; sh < 24; sh += 8) {
                     uint32_t lo = 255u, hi = 0u;
                     for (uint32_t ny = y ? y - 1u : 0u; ny <= y + 1u && ny < FB_H; ny++)
-                        for (uint32_t nx = fx ? fx - 1u : 0u; nx <= fx + 1u && nx < 480u; nx++) {
-                            const uint32_t c = (frame[ny * 512u + nx] >> sh) & 0xFFu;
+                        for (uint32_t nx = x - 1u; nx <= x + 1u; nx++) {
+                            const uint32_t at = nx < d ? canvas[ny * 512u + nx] : nx < d + 480u ? frame[ny * 512u + nx - d]
+                                                                                                : canvas[ny * 512u + nx - 480u];
+                            const uint32_t c = (at >> sh) & 0xFFu;
                             if (c < lo) lo = c;
                             if (c > hi) hi = c;
                         }
@@ -15479,6 +15481,167 @@ static int coherence_run_soft_shadow(void) {
 #define RTE_X   200u
 #define RTE_Y   40u
 #define RTE_RED 0xFF0000FFu
+/* vertex-colour (#2808): a smooth colour is cut, not rounded, and runs evenly over the screen, w or not. PSP-GE-EXACT-006's gour-span,
+ * gourw and gour-tri cells: eight spans and lines, a span with w from 1 to 4, and a triangle in both windings. The PSP's colour is
+ * the exact one at the pixel's centre, cut, but one step lower where the exact one is whole or just above it: its own steps are a
+ * little short. k_vtc_low and k_vtc_tri_low list every such value. ge.c and the GPU cut the exact colour: there they may be one
+ * step above the PSP, as an exact whole number lands on either side in floating point, and everywhere else they are the PSP's. */
+static const uint16_t k_vtc_low[] = {        /* span << 12 | channel << 8 | x */
+        0x1219, 0x124C, 0x1259, 0x127F, 0x128C, 0x1299, 0x12B2, 0x12BF, 0x12CC, 0x12D9, 0x12E5, 0x12F2, 0x2122, 0x2136,
+        0x214A, 0x215E, 0x3212, 0x3120, 0x4028, 0x4033, 0x4050, 0x405B, 0x4066, 0x4078, 0x4083, 0x408E, 0x4099, 0x40A0,
+        0x40AB, 0x40B6, 0x40C1, 0x4128, 0x4145, 0x4150, 0x416D, 0x4178, 0x418A, 0x4195, 0x41A0, 0x41B2, 0x41BD, 0x420A,
+        0x4214, 0x421E, 0x4228, 0x4232, 0x423C, 0x4246, 0x4250, 0x425A, 0x4264, 0x426E, 0x4278, 0x4282, 0x428C, 0x4296,
+        0x42A0, 0x42AA, 0x42B4, 0x42BE, 0x5201, 0x602D, 0x6055, 0x6060, 0x606B, 0x607D, 0x6088, 0x6093, 0x609E, 0x60A5,
+        0x60B0, 0x60BB, 0x60C6, 0x6122, 0x614A, 0x6167, 0x6172, 0x618F, 0x619A, 0x61AC, 0x61B7, 0x61C2, 0x6282, 0x628C,
+        0x6296, 0x62A0, 0x62AA, 0x62B4, 0x62BE, 0x7212, 0x7120,
+};
+static const uint16_t k_vtc_tri_low[] = {    /* channel << 12 | y << 6 | x */
+        0x2296, 0x1299, 0x234F, 0x135F, 0x1396, 0x03A0, 0x23DE, 0x03EB, 0x1425, 0x2429, 0x2453, 0x145C, 0x246D, 0x1470,
+        0x048F, 0x1493, 0x2497, 0x14B4, 0x04DA, 0x04E1, 0x24E2, 0x14EB, 0x250C, 0x1522, 0x2526, 0x052C, 0x0533, 0x1536,
+        0x1559, 0x156D, 0x2571, 0x0577, 0x1590, 0x259B, 0x25B5, 0x05D0, 0x061B, 0x0622, 0x262A, 0x1633, 0x2654, 0x0666,
+        0x166A, 0x066D, 0x266E, 0x0674, 0x2675, 0x269F, 0x06B1, 0x26E3, 0x270D, 0x0711, 0x272E, 0x1730, 0x2758, 0x075C,
+        0x0763, 0x1767, 0x2772, 0x279C, 0x179E, 0x07A7, 0x07AE, 0x27E7, 0x2811, 0x282B, 0x182D, 0x0852, 0x285C, 0x1864,
+        0x189B, 0x089D, 0x28A0, 0x08A4, 0x28E4, 0x08E8, 0x28EB, 0x2915, 0x192A, 0x2959, 0x1961, 0x0993, 0x1998, 0x29A4,
+        0x29CE, 0x09DE, 0x09E5, 0x29E8, 0x2A12, 0x2A19, 0x1A27, 0x2A5D, 0x1A5E, 0x1A95, 0x2AA1, 0x2AD2, 0x0AD4, 0x2B16,
+        0x0B1F, 0x2B5A, 0x2B61, 0x0C15, 0x2C1A, 0x2C5E, 0x2CD3, 0x2D17, 0x0D56, 0x0D9A, 0x2DD7, 0x1ED4, 0x2ED4,
+};
+#define VTC_LEFT 0xFF14FF00u
+#define VTC_RIGHT 0xFF2800FFu
+static uint32_t vtc_bits(float f) { uint32_t u; memcpy(&u, &f, 4u); return u; }
+static void vtc_prim(StpList *l, uint32_t *vaddr, uint32_t prim, const ParityGuestVtx *v, uint32_t n) {
+    memcpy(SR_HOST(*vaddr), v, n * sizeof *v);
+    stp_emit(l, 0x01, *vaddr & 0xFFFFFFu);
+    stp_emit(l, 0x04, prim << 16 | n);
+    *vaddr += n * (uint32_t)sizeof *v;
+}
+/* Each picture as the PSP drew it, in a target of its own: the triangles in rows 0 and 64 of `out`, the spans in row 128 and
+ * the span with w in row 144. */
+static void vtc_target(StpList *l, uint32_t row) {
+    stp_emit(l, 0x9C, row * 2048u); stp_emit(l, 0x9D, 512u | (0x04u << 16));
+}
+#define VTC_ROWS 145u
+static int vtc_draw(int gpu, uint32_t *out) {
+    static const float span[6][2] = { { 0, 256 }, { 0, 255 }, { 0, 100 }, { 0, 37 }, { 0.5f, 200.5f }, { 0, 3 } };
+    static const float tx[3] = { 3.25f, 60.75f, 20.0f }, ty[3] = { 2.5f, 20.0f, 62.125f };
+    static const uint32_t tc[3] = { 0xFF0000FFu, 0xFF00FF00u, 0xFFFF0000u };
+    uint32_t vaddr = 0x08060000u;
+    StpList l;
+    coherence_reset_targets();
+    memset(SR_HOST(0x04000000u), 0, 512u * FB_H * 4u);
+    sr_gpu_vram_dirty(0x04000000u, 512u * FB_H * 4u);
+    ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
+    stp_begin(&l, 0x04000000u, 3u, 0);
+    stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x25, 0); stp_emit(&l, 0x27, 0); stp_emit(&l, 0x28, 0); stp_emit(&l, 0x50, 1);
+    vtc_target(&l, 128u);
+    for (uint32_t i = 0; i < 6u; i++) {
+        const float y = (float)(2u * i), a = span[i][0], b = span[i][1];
+        const ParityGuestVtx v[4] = { { VTC_LEFT, a, y, 0 }, { VTC_RIGHT, b, y, 0 }, { VTC_LEFT, a, y + 1.0f, 0 }, { VTC_RIGHT, b, y + 1.0f, 0 } };
+        vtc_prim(&l, &vaddr, 4u, v, 4u);
+    }
+    const ParityGuestVtx line[4] = { { VTC_LEFT, 0, 12.5f, 0 }, { VTC_RIGHT, 200, 12.5f, 0 }, { VTC_LEFT, 0, 13.5f, 0 }, { VTC_RIGHT, 37, 13.5f, 0 } };
+    vtc_prim(&l, &vaddr, 1u, line, 4u);
+    for (uint32_t t = 0; t < 2u; t++) {
+        ParityGuestVtx v[3];
+        for (uint32_t k = 0; k < 3u; k++) {
+            const uint32_t c = t ? 2u - k : k;
+            v[k] = (ParityGuestVtx){ tc[c], tx[c], ty[c], 0 };
+        }
+        vtc_target(&l, 64u * t);
+        vtc_prim(&l, &vaddr, 3u, v, 3u);
+    }
+    /* x and y in -1..1 over 256 x 256 pixels, clip w = view z: the corners at z 4 lie four times as far out. */
+    for (uint32_t m = 0; m < 3u; m++) {
+        stp_emit(&l, 0x3Au + 2u * m, 0);
+        for (uint32_t i = 0; i < (m == 2u ? 16u : 12u); i++) {
+            const float f = m < 2u ? (i % 4u == 0u ? 1.0f : 0.0f) : i == 0u || i == 5u || i == 11u ? 1.0f : 0.0f;
+            stp_emit(&l, 0x3Bu + 2u * m, vtc_bits(f) >> 8);
+        }
+    }
+    static const float view[6] = { 128.0f, 128.0f, 0.0f, 2048.0f, 2048.0f, 32768.0f };
+    for (uint32_t i = 0; i < 6u; i++) stp_emit(&l, 0x42u + i, vtc_bits(view[i]) >> 8);
+    stp_emit(&l, 0x4C, (2048u - 128u) << 4); stp_emit(&l, 0x4D, (2048u - 128u) << 4); stp_emit(&l, 0x1C, 0); stp_emit(&l, 0x1F, 0);
+    stp_emit(&l, 0x12, (7u << 2) | (3u << 7));
+    vtc_target(&l, 144u);
+    const float y0 = -1.0f, y1 = -0.984375f;
+    const ParityGuestVtx w[4] = { { VTC_LEFT, -1, y0, 1 }, { VTC_RIGHT, 4, 4 * y0, 4 }, { VTC_LEFT, -1, y1, 1 }, { VTC_RIGHT, 4, 4 * y1, 4 } };
+    vtc_prim(&l, &vaddr, 4u, w, 4u);
+    stp_end(&l);
+    int ok = ge_run_list(0x08040000u, 0) == 0;
+    ge_set_gpu_hooks(&k_hooks);
+    if (gpu) ok = ok && hook_vram_read(0x04000000u, 512u * VTC_ROWS * 4u);
+    for (uint32_t y = 0; y < VTC_ROWS; y++) memcpy(out + y * 256u, (const uint32_t *)SR_HOST(0x04000000u) + y * 512u, 1024u);
+    return ok;
+}
+/* The PSP's picture, with bit 24 + channel set at each value the lists name. */
+static void vtc_psp(uint32_t *out) {
+    static const double left[9] = { 0, 0, 0, 0, 0.5, 0, 0, 0, 0 }, right[9] = { 256, 255, 100, 37, 200.5, 3, 200, 37, 256 };
+    static const int to[9] = { 256, 255, 100, 37, 200, 3, 200, 37, 256 };
+    static const double x[3] = { 3.25, 60.75, 20.0 }, y[3] = { 2.5, 20.0, 62.125 };
+    static const uint32_t row[9] = { 128, 130, 132, 134, 136, 138, 140, 141, 144 };
+    memset(out, 0, 256u * VTC_ROWS * 4u);
+    for (int i = 0; i < 9; i++)
+        for (int k = 0; k < to[i]; k++) {
+            const double t = ((double)k + 0.5 - left[i]) / (right[i] - left[i]);
+            out[row[i] * 256u + (uint32_t)k] = (uint32_t)(255.0 * t) | (uint32_t)(255.0 - 255.0 * t) << 8 | (uint32_t)(20.0 + 20.0 * t + 1e-9) << 16;
+        }
+    for (size_t i = 0; i < sizeof k_vtc_low / sizeof k_vtc_low[0]; i++)
+        out[row[k_vtc_low[i] >> 12] * 256u + (k_vtc_low[i] & 255u)] += (1u << (24u + (k_vtc_low[i] >> 8 & 15u))) -
+                                                                       (1u << (8u * (k_vtc_low[i] >> 8 & 15u)));
+    const double area = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]);
+    for (int v = 0; v < 64; v++)
+        for (int u = 0; u < 64; u++) {
+            uint32_t c = 0;
+            int in = 1;
+            for (int e = 0; e < 3; e++) {
+                const int a = (e + 1) % 3, b = (e + 2) % 3;
+                const double w = ((x[b] - x[a]) * ((double)v + 0.5 - y[a]) - (y[b] - y[a]) * ((double)u + 0.5 - x[a])) / area;
+                if (w < 0.0) in = 0; else c |= (uint32_t)(255.0 * w) << (8 * e);
+            }
+            if (in) out[v * 256 + u] = c;
+        }
+    for (size_t i = 0; i < sizeof k_vtc_tri_low / sizeof k_vtc_tri_low[0]; i++)
+        out[(k_vtc_tri_low[i] >> 6 & 63u) * 256u + (k_vtc_tri_low[i] & 63u)] += (1u << (24u + (k_vtc_tri_low[i] >> 12))) -
+                                                                                (1u << (8u * (k_vtc_tri_low[i] >> 12)));
+    memcpy(out + 64u * 256u, out, 64u * 256u * 4u);
+}
+static int coherence_run_vertex_colour(void) {
+    const char *name = "vertex-colour";
+    if (s_scale != 1) {      /* the pixels read back lie half a device pixel off a PSP's centres */
+        printf("gpu coherence selftest: PASS %-22s scale=%d: nothing to compare with a PSP above 1x\n", name, s_scale);
+        return 1;
+    }
+    static uint32_t px[2][256u * VTC_ROWS], psp[256u * VTC_ROWS];
+    const unsigned listed = (unsigned)(sizeof k_vtc_low / sizeof k_vtc_low[0] + 2u * (sizeof k_vtc_tri_low / sizeof k_vtc_tri_low[0]));
+    GeState saved = *s_ge;
+    uint8_t *vram = (uint8_t *)malloc(GEGPU_VRAM_BYTES);
+    unsigned above[2] = { 0u, 0u };
+    int ok = vram != NULL;
+    if (vram) memcpy(vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES);
+    vtc_psp(psp);
+    for (int gpu = 0; ok && gpu < 2; gpu++) {
+        unsigned one = 0, wrong = 0;
+        ok = vtc_draw(gpu, px[gpu]);
+        for (uint32_t i = 0; i < 256u * VTC_ROWS; i++)
+            for (uint32_t c = 0; c < 24u; c += 8u) {
+                const int d = (int)(px[gpu][i] >> c & 255u) - (int)(psp[i] >> c & 255u);
+                const int may = (int)(psp[i] >> (24u + c / 8u) & 1u);
+                one += d == 1 && may;
+                wrong += d != 0 && !(d == 1 && may);
+            }
+        if (ok && !wrong) { above[gpu] = one; continue; }
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s: %u values are not the PSP's (and %u of the %u where its step is short)\n",
+                name, gpu ? "the GPU" : "ge.c", wrong, one, listed);
+        ok = 0;
+    }
+    coherence_reset_targets();
+    if (vram) { memcpy(SR_HOST(0x04000000u), vram, GEGPU_VRAM_BYTES); sr_gpu_vram_dirty(0x04000000u, GEGPU_VRAM_BYTES); }
+    *s_ge = saved;
+    free(vram);
+    if (ok) printf("gpu coherence selftest: PASS %-22s nine spans, a line pair among them, and a triangle twice: a PSP's colours, but one step "
+                   "above at %u (ge.c) and %u (GPU) of its %u short steps\n", name, above[0], above[1], listed);
+    return ok;
+}
+
 static int coherence_run_rtt_edge(void) {
     const char *name = "rtt-edge";
     static const uint32_t quad_rgba[4] = { 0xFF00FF00u, 0xFFFF0000u, 0xFFFFFF00u, 0xFF808000u };
@@ -22333,6 +22496,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "rtt-scale") == 0) return coherence_run_rtt_scale_at(0);
         if (strcmp(only, "rtt-scale-offset") == 0) return coherence_run_rtt_scale_at(1);
         if (strcmp(only, "rtt-edge") == 0) return coherence_run_rtt_edge();
+        if (strcmp(only, "vertex-colour") == 0) return coherence_run_vertex_colour();
         if (strcmp(only, "rtt-palette") == 0) return coherence_run_rtt_palette();
         if (strcmp(only, "rtt-depth-alias") == 0) return coherence_run_rtt_depth_alias();
         if (strcmp(only, "rtt-vram-view") == 0) return coherence_run_rtt_vram_view();
@@ -22522,6 +22686,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_rtt_scale_at(0)) ok = 0;
     if (!coherence_run_rtt_scale_at(1)) ok = 0;
     if (!coherence_run_rtt_edge()) ok = 0;
+    if (!coherence_run_vertex_colour()) ok = 0;
     if (!coherence_run_rtt_palette()) ok = 0;
     if (!coherence_run_rtt_depth_alias()) ok = 0;
     if (!coherence_run_rtt_1x_reads()) ok = 0;
