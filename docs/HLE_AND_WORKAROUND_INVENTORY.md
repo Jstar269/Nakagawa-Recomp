@@ -2391,25 +2391,29 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init
 - **`h_SasRevEVOL`** (`sceSas`): `__sceSasRevEVOL` (0xd5a229c9)
-  - Limitation: volumes 0 to 0x1000 are stored and others answer 0x80420023; full volume plays as in sas-rev (boot 428); a PSP takes a new volume in steps, up to 0.3 dB lower than set, which is not reproduced; the volume after the first init is inferred, a later one keeps it
+  - Limitation: volumes 0 to 0x1000 are stored and others answer 0x80420023; full volume plays as in sas-rev (boot 428); a PSP takes a new volume in steps, up to 0.3 dB lower than set, which is not reproduced; the volume after the first init is inferred, a later one of the same core keeps it, and a game that sets a type and never this is named once
   - Evidence: PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the wet volume's effect on the output
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
 - **`h_SasRevParam`** (`sceSas`): `__sceSasRevParam` (0x267a6dd2)
   - Limitation: 0 to 127 and the refusals follow the recordings, 128 among them (PSP-SAS-008); the delay and the feedback set the echo of types 6 and 7 as in sas-rev-set (boot 430); what a change does to an echo that sounds is not measured
   - Evidence: PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP): delay and feedback 0 to 127 answer 0, others 0x80420022 and 0x80420021
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
 - **`h_SasRevType`** (`sceSas`): `__sceSasRevType` (0x33d4ab37)
   - Limitation: the recorded range is reproduced, and all nine types play as in sas-rev (boot 428) in stereo output; what four-channel output does with a type is not measured and is reported by name
   - Evidence: PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP): -1 to 8 answer 0, others 0x80420020
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
 - **`h_SasRevVON`** (`sceSas`): `__sceSasRevVON` (0xf983b186)
-  - Limitation: the dry switch mutes the dry sound and the wet one what goes into the effect, as in sas-rev-set (boot 430); in four-channel output neither is applied, which is not measured; the switches after the first init are inferred; a later one switches the dry sound on and keeps the wet switch
+  - Limitation: the dry switch mutes the dry sound and the wet one what goes into the effect, as in sas-rev-set (boot 430); in four-channel output neither is applied, which is not measured; the switches after the first init are inferred; a later one of the same core switches the dry sound on and keeps the wet switch; a game that sets a type and a volume and never this is named once
   - Evidence: PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the dry and wet switches' effect on the output
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
+  - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_edges
 - **`h_SasSetADSR`** (`sceSas`): `__sceSasSetADSR` (0x019b25eb)
   - Limitation: this status covers the measured cells only: in PSP-SAS-002 (one acceptance-eligible launch on a PSP-3000, system software 6.61, game context, of the probe built from 06a6c942c) __sceSasSetADSR with mask 0xf on voice 0 before KeyOn returns 0 for the table baseline (attack 0x00400000, decay 0x00100000, sustain 0x00004000, release 0x00040000) in all 32 rows of sas-adsr-m00-calls..sas-adsr-m31-calls, and for the rates of the expatk and expatk-g64 runs (0x00020000, 0x00100000, 0, 0x00040000) and of the bound and bound-half runs (0x00400000, 0x00100000, 0, 0x00100000); the selftest replays those calls and asserts those words, and in the bound runs the rates act as linear steps: the attack reaches the top within one grain and the decay holds 0x30000000 from grain 2 to grain 15; the refusals (a mask above 0xf, a negative rate) and other masks are unmeasured, and of the absolute heights after KeyOn only the one the record publishes is claimed (expatk, 0x00a76d9d, 224 steps after the key-on delay); they are not reviewed here (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-002: sas-adsr-*)

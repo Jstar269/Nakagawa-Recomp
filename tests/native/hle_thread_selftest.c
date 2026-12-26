@@ -62569,7 +62569,15 @@ static void test_sas_voice_setter_limits(void) {
     /* The last cell's sound ends once; an empty one is silent and ends with its first grain, at the end of memory too. */
     int ok = sas_mix_envelope(&cpu) == 0u && sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
     expect(ok && (sas_mix_end_flag(&cpu) & 1u), "sas-mix-a: a loop start of -2 does not loop (inferred)");
-    ok = sas_voice_do(NID_SAS_MIX_SET_VOICE, 0u, SR_GUEST_RAM_END - 16u, 0xfffffff0u, 1u, 0, 0) == 0u && sas_adsr_key_on(&cpu) == 0u;
+    FILE *capture = NULL;
+    int saved_fd = -1;
+    char log[1024] = "";
+    sr_hle_test_sas_reset();
+    ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_envelope(&cpu) == 0u && hle_data_stderr_capture_begin(&capture, &saved_fd);
+    for (int i = 0; i < 2; i++) ok = ok && sas_voice_do(NID_SAS_MIX_SET_VOICE, 0u, SR_GUEST_RAM_END - 16u, 0xfffffff0u, 1u, 0, 0) == 0u;
+    if (capture) (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(count_occurrences(log, "took the negative size -16") == 1, "sas-mix-a: a negative size is named once");
+    ok = ok && sas_adsr_key_on(&cpu) == 0u;
     expect(ok && sas_key_window(&cpu, &ok) == SAS_KEY_NONE && (sas_mix_end_flag(&cpu) & 1u),
            "sas-mix-a: a sound of size -16 is empty and ends at once");
     sr_hle_test_sas_reset();
@@ -62775,6 +62783,138 @@ static void test_sas_reverb_over_an_init(void) {
     for (uint32_t i = 34u; i < 24u * SAS_MIX_GRAIN; i++) { same = same && once[0][i] == once[1][i]; heard |= once[0][i] != 0; }
     expect(ok && once[0][33] == 0 && once[1][33] == 28672, "sas-reverb: a later init switches the dry sound back on");
     expect(ok && same && heard, "sas-reverb: a later init keeps the effect as it is set, and its old sound ends (inferred)");
+    sr_hle_test_sas_reset();
+}
+
+/* Calls around a fade and the reverb that no record has, and the log lines of both. */
+static int sas_after_start(CpuState *cpu, uint32_t sound, uint32_t pitch) {   /* one voice, key on, one grain */
+    sas_mix_cell_begin(cpu);
+    return sas_mix_init(cpu, 0u) == 0u && sas_mix_set_voice(cpu, sound) == 0u && sas_mix_set_pitch(cpu, (int32_t)pitch) == 0u &&
+           sas_mix_envelope(cpu) == 0u && sas_adsr_key_on(cpu) == 0u && sas_mix_core(cpu) == 0u;
+}
+static int sas_key_again(CpuState *cpu) {
+    return sas_voice_call(cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0u && sas_adsr_key_on(cpu) == 0u;
+}
+/* MUTANT: sas_mix_fade leaves s_sas_lookahead alone -- the log takes the copy for one of the voices and crashes.
+ * MUTANT: a pause of a paused voice fades again. MUTANT: a second key-on drops the old sound. */
+static void test_sas_fade_edges(void) {
+    extern void sr_hle_test_sas_log(int on);
+    CpuState cpu;
+    static int16_t quiet[SAS_MIX_GRAIN];
+    char log[4096];
+    int same = 1, ok = 1;
+    for (int on = 0; on < 2; on++) {   /* four samples a step, so that the fade reaches new blocks */
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        sr_hle_test_sas_log(on);
+        if (!hle_data_stderr_capture_begin(&capture, &saved_fd)) { ok = 0; break; }
+        ok = ok && sas_after_start(&cpu, SAS_MIX_STEPS, 0x4000u) && sas_key_again(&cpu) && sas_mix_core(&cpu) == 0u;
+        (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        for (uint32_t f = 0; f < SAS_MIX_GRAIN; f++) {
+            if (on) same = same && quiet[f] == sas_mix_short(2u * f);
+            else quiet[f] = sas_mix_short(2u * f);
+        }
+    }
+    sr_hle_test_sas_log(0);
+    expect(ok && same && quiet[0] != 0 && strstr(log, "SAS_MIX:"), "sas-fade: a key-on over a sound plays the same with SR_SASLOG on");
+
+    ok = sas_after_start(&cpu, SAS_MIX_FLAT, 0x1000u) && sas_set_pause(&cpu, SAS_MIX_CORE, 1u, 1u) == 0u && sas_mix_core(&cpu) == 0u;
+    const int faded = (uint16_t)sas_mix_short(0u) == SAS_MIX_FULL;
+    ok = ok && sas_set_pause(&cpu, SAS_MIX_CORE, 1u, 1u) == 0u;
+    expect(sas_key_window(&cpu, &ok) == SAS_KEY_NONE && ok && faded, "sas-fade: a paused voice that is paused again stays silent");
+
+    ok = sas_after_start(&cpu, SAS_MIX_FLAT, 0x1000u) && sas_key_again(&cpu) && sas_key_again(&cpu) && sas_mix_core(&cpu) == 0u;
+    expect(ok && (uint16_t)sas_mix_short(0u) == SAS_MIX_FULL && sas_mix_short(2u * 31u) == 0,
+           "sas-fade: of two key-ons before a grain the old sound's fade stays (inferred)");
+}
+
+/* A VAG whose next block is not there yet when a grain ends in the middle of a step: the game brings it before the next
+ * grain, and the voice goes on inside the line between the two samples.
+ * MUTANT: sas_voice_move returns with the whole fraction -- the first sample lies far beyond both. */
+static void test_sas_block_that_comes_late(void) {
+    CpuState cpu;
+    sas_mix_cell_begin(&cpu);
+    MEM_W8(SAS_MIX_FLAT + 29u * 16u + 1u, 0x07u);   /* 224 steps of 3.640625 end at sample 815.5, in block 29 */
+    int ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0u && sas_mix_set_pitch(&cpu, 0x3a40) == 0u &&
+             sas_mix_envelope(&cpu) == 0u && sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u && (sas_mix_end_flag(&cpu) & 1u) == 0u;
+    MEM_W8(SAS_MIX_FLAT + 29u * 16u + 1u, 0u);
+    for (uint32_t i = 2u; i < 16u; i++) MEM_W8(SAS_MIX_FLAT + 29u * 16u + i, 0x99u);
+    ok = ok && sas_mix_core(&cpu) == 0u;
+    int most = 0;
+    for (uint32_t f = 0; f < SAS_MIX_GRAIN; f++) { const int v = abs(sas_mix_short(2u * f)); if (v > most) most = v; }
+    expect(ok && most == 0x700 - 1, "sas-vag: a block that comes after the grain is joined without a tick");
+}
+
+static int sas_reverb_setup(CpuState *cpu, uint32_t evol_l, uint32_t evol_r) {
+    sas_reverb_sound(SR_LOUD);
+    return sas_mix_init(cpu, 0u) == 0u && sas_voice_do(NID_SAS_REV_TYPE, 0u, 0, 0, 0, 0, 0) == 0u && sas_voice_do(NID_SAS_REV_EVOL, evol_l, evol_r, 0, 0, 0, 0) == 0u &&
+           sas_voice_do(NID_SAS_REV_VON, 0u, 1u, 0, 0, 0, 0) == 0u &&
+           sas_voice_do(NID_SAS_MIX_SET_VOICE, 0u, SAS_MIX_FLAT, SAS_MIX_VAG_BLOCKS * 16u, 1u, 0, 0) == 0u &&
+           sas_voice_do(NID_SAS_MIX_SET_VOLUME, 0u, 0u, 0u, 0x1000u, 0x1000u, 0) == 0u && sas_mix_envelope(cpu) == 0u &&
+           sas_adsr_key_on(cpu) == 0u;
+}
+/* MUTANT: the effect volume's sides are swapped. MUTANT: a voice with sas=sinc on has no reverb.
+ * MUTANT: an init of another core keeps the effect. MUTANT: the reverb that isn't on is not named. */
+static void test_sas_reverb_edges(void) {
+    CpuState cpu;
+    int heard[2][2] = {{0, 0}, {0, 0}}, ok = 1;
+    for (uint32_t side = 0; side < 2u; side++) {
+        sas_mix_cell_begin(&cpu);
+        ok = ok && sas_reverb_setup(&cpu, side ? 0u : 0x1000u, side ? 0x1000u : 0u);
+        for (int g = 0; g < 8; g++) {
+            ok = ok && sas_mix_core(&cpu) == 0u;
+            for (uint32_t i = 0; i < 2u * SAS_MIX_GRAIN; i++) heard[side][i & 1u] |= sas_mix_short(i) != 0;
+        }
+    }
+    expect(ok && heard[0][0] && !heard[0][1] && !heard[1][0] && heard[1][1], "sas-reverb: the effect volume's left and right");
+
+    int16_t steady[2] = {0, 0};
+    for (int sinc = 0; sinc < 2; sinc++) {   /* a level that stays is the same with the item on, and so is its reverb */
+        sas_mix_cell_begin(&cpu);
+        sr_hle_sas_set_band_limited(sinc);
+        ok = ok && sas_reverb_setup(&cpu, 0x1000u, 0x1000u);
+        for (int g = 0; g < 64; g++) ok = ok && sas_mix_core(&cpu) == 0u;
+        steady[sinc] = sas_mix_short(0u);
+    }
+    sr_hle_sas_set_band_limited(0);
+    expect(ok && steady[0] > 1000 && steady[0] == steady[1], "sas-reverb: a voice with sas=sinc on has it too");
+
+    /* An effect set on one core is not on another that is initialised after it. */
+    static const struct { uint32_t nid, a, b; } set[] = {{NID_SAS_REV_TYPE, 0u, 0u}, {NID_SAS_REV_EVOL, 0x1000u, 0x1000u}, {NID_SAS_REV_VON, 1u, 1u}};
+    int other = 0;
+    sas_mix_cell_begin(&cpu);
+    sas_reverb_sound(SR_LOUD);
+    ok = sas_init_call(&cpu, SAS_MIX_CORE + 0x1000u, SAS_MIX_GRAIN, 32u, 0u, 44100u) == 0u;
+    for (size_t i = 0; i < 3u; i++) {
+        cpu.r[4] = SAS_MIX_CORE + 0x1000u; cpu.r[5] = set[i].a; cpu.r[6] = set[i].b;
+        ok = ok && sr_syscall(&cpu, set[i].nid) == 0u;
+    }
+    ok = ok && sas_mix_init(&cpu, 0u) == 0u && sas_voice_do(NID_SAS_MIX_SET_VOICE, 0u, SAS_MIX_FLAT, SAS_MIX_VAG_BLOCKS * 16u, 1u, 0, 0) == 0u &&
+         sas_voice_do(NID_SAS_MIX_SET_VOLUME, 0u, 0u, 0u, 0x1000u, 0x1000u, 0) == 0u && sas_mix_envelope(&cpu) == 0u && sas_adsr_key_on(&cpu) == 0u;
+    for (int g = 0; g < 8; g++) {
+        ok = ok && sas_mix_core(&cpu) == 0u;
+        for (uint32_t i = 0; i < 2u * SAS_MIX_GRAIN; i++) other |= sas_mix_short(i) != 0;
+    }
+    expect(ok && !other, "sas-reverb: an init of another core starts without the effect (inferred)");
+
+    /* A type and only one of the switch and the volume: no reverb, and one line. */
+    static const struct { int volume, wet, lines; const char *text; } said[] = {
+        {1, 0, 1, "set its volume, but never its switch"}, {0, 1, 1, "set its switch, but never its volume"}, {1, 1, 0, ""}, {0, 0, 0, ""},
+    };
+    for (size_t c = 0; c < sizeof(said) / sizeof(said[0]); c++) {
+        FILE *capture = NULL;
+        int saved_fd = -1;
+        char log[2048];
+        sas_mix_cell_begin(&cpu);
+        ok = sas_mix_init(&cpu, 0u) == 0u && sas_voice_do(NID_SAS_REV_TYPE, 2u, 0, 0, 0, 0, 0) == 0u;
+        if (said[c].volume) ok = ok && sas_voice_do(NID_SAS_REV_EVOL, 0u, 0x0800u, 0, 0, 0, 0) == 0u;
+        if (said[c].wet) ok = ok && sas_voice_do(NID_SAS_REV_VON, 1u, 1u, 0, 0, 0, 0) == 0u;
+        if (!hle_data_stderr_capture_begin(&capture, &saved_fd)) { expect(0, "sas-reverb: capture stderr"); break; }
+        ok = ok && sas_mix_core(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
+        (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+        expect(ok && count_occurrences(log, "SAS_REVERB_NOT_ON") == said[c].lines && strstr(log, said[c].text),
+               "sas-reverb: one that is chosen and not switched on is named once");
+    }
     sr_hle_test_sas_reset();
 }
 
@@ -91470,6 +91610,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_voice_setter_limits();
     test_sas_reverb_cells();
     test_sas_reverb_over_an_init();
+    test_sas_reverb_edges();
+    test_sas_fade_edges();
+    test_sas_block_that_comes_late();
     test_sas_key_beyond_psp_sas_005();
     test_sas_sound_set_while_playing_is_noted_once();
     test_sas_vag_loop_without_a_start_mark();

@@ -1377,6 +1377,7 @@ typedef struct {
     int effect_l, effect_r;
     int effect_delay, effect_feedback;
     int effect_dry, effect_wet;
+    int effect_volume_given, effect_switch_given;   /* by __sceSasRevEVOL and __sceSasRevVON (sas_note_silent_reverb) */
     uint32_t end_flags;           /* voice end bits (bit N set = voice N off), per-cycle snapshot */
 } SasCoreState;
 
@@ -1388,6 +1389,7 @@ static int s_sas_max_voices = SAS_VOICES;
  * name (#2807). As with s_audio_output_refusal_noted, a guest reset does not clear the flags: a
  * program started by sceKernelLoadExec in the same process does not repeat a note. */
 static int s_sas_withmix_raw_noted, s_sas_withmix_gain_noted;
+static int s_sas_silent_reverb_noted;
 static int s_sas_reverb_noted;   /* likewise, once per process */
 static int s_sas_loop_start_noted;   /* likewise: a PPSSPP-derived rule */
 static int s_sas_negative_size_noted;
@@ -1476,7 +1478,7 @@ void hle_sas_guest_reset(void) {
 void sr_hle_test_sas_reset(void) {
     hle_sas_guest_reset();
     s_sas_withmix_raw_noted = s_sas_withmix_gain_noted = 0;   /* observe the once-per-process notes */
-    s_sas_reverb_noted = 0;
+    s_sas_reverb_noted = s_sas_silent_reverb_noted = 0;
     s_sas_loop_start_noted = s_sas_negative_size_noted = 0;
     s_sas_key_before_source_noted = s_sas_set_while_playing_noted = 0;
 }
@@ -1486,11 +1488,14 @@ void sr_hle_test_sas_skip_key_on_delay(uint32_t voice) { s_sasv[voice].delay = 0
 
 /* SR_SASLOG: decay-gated trace of KeyOn events and SAS mixer active-voice counts, to determine
  * whether the game ever keys on a SAS voice during the silent-PCM window. */
+static int s_sas_log = -1;
 static int sas_log_on(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("SR_SASLOG") != NULL;
-    return on;
+    if (s_sas_log < 0) s_sas_log = getenv("SR_SASLOG") != NULL;
+    return s_sas_log;
 }
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_sas_log(int on) { s_sas_log = on; }
+#endif
 
 static const int vag_f0[5] = { 0, 60, 115,  98, 122 };
 static const int vag_f1[5] = { 0,  0, -52, -55, -60 };
@@ -1868,7 +1873,10 @@ static void sas_voice_move(SasVoice *v, SasRsGrain *grain) {
         return;
     }
     for (int samp = 0; v->frac >= 0x1000u; v->frac -= 0x1000u) {
-        if (!sas_fetch_sample(v, grain, &samp)) return;
+        if (!sas_fetch_sample(v, grain, &samp)) {
+            v->frac &= 0xfffu;   /* the game may still bring the block: then the voice goes on from its first sample */
+            return;
+        }
         v->prev = samp;
         v->bufi++;
     }
@@ -1889,23 +1897,26 @@ static void sas_mix_fade(SasVoice v, int moves, int32_t *mixl, int32_t *mixr, in
                        sas_gain(v.effect_r, v.env_level)};
     int32_t *const mix[4] = {mixl, mixr, mixsl, mixsr};
     int samp = 0, between = 0;
+    s_sas_lookahead = 1;   /* `v` is not one of s_sasv, whose number the decoder's log works out */
     for (int i = 0; i < SAS_FADE_SAMPLES; i++) {
         if (!i || moves || v.type == SAS_VOICE_NOISE)
-            if (!sas_fetch_sample(&v, NULL, &samp) || !sas_between(&v, samp, &between)) return;
+            if (!sas_fetch_sample(&v, NULL, &samp) || !sas_between(&v, samp, &between)) break;
         for (int side = 0; side < 4; side++) {
             mix[side][i] += sas_side(between, (int)(gain[side] >> (3 * i)));
             gain[side] *= 5;
         }
         if (moves && v.type != SAS_VOICE_NOISE) sas_voice_move(&v, NULL);
     }
+    s_sas_lookahead = 0;
 }
 
 /* ---- the reverb (#3413) ---------------------------------------------------------------------------
  *
  * The effect sends of all voices go through two lines of delay a side, four taps of them summed, and two all-pass
  * filters, one step for two output frames. It is the reverb of the first PlayStation's sound chip with other filters
- * behind it. The preset values below were written from the public description of that chip's registers, and they agree
- * with the table in PPSSPP's Core/HW/SasReverb.cpp at 22ceb12c0afa.
+ * behind it. The preset values below were written from the public description of that chip's registers (the reverb
+ * examples in the sound chapter of Martin Korth's PlayStation specifications, "psx-spx"), and they agree with the table in
+ * PPSSPP's Core/HW/SasReverb.cpp at 22ceb12c0afa but for eight registers of the Room row, which are not heard.
  *
  * PSP-measured on 2026-12-26 on one PSP-3000 (cases sas-rev and sas-rev-set, boots 428 and 430; test_sas_reverb_cells):
  *  - the send of the odd frame goes in, a quarter of it; the even frame gives the result, twice the value under the
@@ -2007,7 +2018,7 @@ static void sas_reverb_taps(int type, int delay, int feedback, uint32_t side, Sa
     t->wall = sas_reverb_volume(reg[REV_vWALL]);
     t->iir = sas_reverb_volume(reg[REV_vIIR]);
     t->apf1 = reg[REV_mLAPF1 + side];
-    t->gapf1 = reg[REV_mLAPF2] - 2;
+    t->gapf1 = reg[REV_mLAPF2] - 2;   /* a gain out of an address register, as the records want it: not vAPF1 */
     t->apf2 = reg[REV_dAPF2];
     t->gapf2 = sas_reverb_volume(reg[REV_vAPF2]);
 }
@@ -2036,12 +2047,25 @@ static int32_t sas_reverb_step(uint32_t side, uint32_t step, const SasReverbTaps
     return sas_reverb_all_pass(s_sas_reverb.apf2[side], SAS_REVERB_APF2 - 1u, step, t->apf2, t->gapf2, v);
 }
 
+/* A game that sets a type and only one of the wet switch and the volume has no reverb here, because both start at 0.
+ * One of them does on a PSP and which isn't measured, so such a game is named, once a run, when a grain plays. */
+static void sas_note_silent_reverb(void) {
+    const SasCoreState *core = &s_sas_core;
+    if (s_sas_silent_reverb_noted || core->effect_type < 0 || core->effect_switch_given == core->effect_volume_given ||
+        (core->effect_switch_given ? !core->effect_wet : !(core->effect_l | core->effect_r))) return;
+    s_sas_silent_reverb_noted = 1;
+    fprintf(stderr, "HLE: SAS_REVERB_NOT_ON: the game chose a sound reverb and set its %s, but never its %s. No reverb is "
+                    "played; what a PSP starts with is not measured.\n",
+            core->effect_switch_given ? "switch" : "volume", core->effect_switch_given ? "volume" : "switch");
+}
+
 /* The sends of one stereo grain (`n` is even) become the effect's part of the output. */
 static void sas_mix_effect(int32_t *left, int32_t *right, int n) {
     const SasCoreState *core = &s_sas_core;
     int32_t *const send[2] = {left, right};
     const int32_t volume[2] = {core->effect_l, core->effect_r};
     const int off = core->effect_type < 0;
+    sas_note_silent_reverb();
     for (uint32_t side = 0; side < 2u; side++) {
         SasReverbTaps t;
         if (!off) sas_reverb_taps(core->effect_type, core->effect_delay, core->effect_feedback, side, &t);
@@ -2245,17 +2269,19 @@ static uint32_t h_SasInit(CpuState *s) {
     /* A later init switches the dry sound back on (the noise cells of sas-rev-set follow one that has it off) and
      * leaves the effect's volume and wet switch as they are (their steps go on from one cell to the next, see the
      * reverb below). That the type, the delay and the feedback stay with them is inferred: with the type alone gone, the
-     * sends would play as loud as the dry sound. */
+     * sends would play as loud as the dry sound. The records have one core only, so this holds for an init of the same
+     * core; with another address the effect starts anew. */
     const SasCoreState before = s_sas_core;
     memset(&s_sas_core, 0, sizeof(s_sas_core));
     s_sas_core.initialized = 1; s_sas_core.core = A0; s_sas_core.grain = grain;
     s_sas_core.output_mode = output_mode;
     s_sas_core.sample_rate = sample_rate; s_sas_core.effect_type = -1;
-    if (before.initialized) {
+    if (before.initialized && before.core == A0) {
         s_sas_core.effect_type = before.effect_type;
         s_sas_core.effect_delay = before.effect_delay; s_sas_core.effect_feedback = before.effect_feedback;
         s_sas_core.effect_l = before.effect_l; s_sas_core.effect_r = before.effect_r;
         s_sas_core.effect_wet = before.effect_wet;
+        s_sas_core.effect_volume_given = before.effect_volume_given; s_sas_core.effect_switch_given = before.effect_switch_given;
     }
     /* The first one: PSP-SAS-003 has a voice with full sends play at 0x06fe, so nothing of the send is added. Whether it
      * is the wet switch or the effect volume that starts at 0 is not measured; here both do. */
@@ -2636,7 +2662,7 @@ static uint32_t h_SasRevEVOL(CpuState *s) {
     int32_t l = (int32_t)A1, r = (int32_t)A2;
     if (e) return e;
     if (l < 0 || l > SAS_VOLUME_MAX || r < 0 || r > SAS_VOLUME_MAX) return SAS_ERROR_FX_VOLUME_VAL;
-    s_sas_core.effect_l = l; s_sas_core.effect_r = r;
+    s_sas_core.effect_l = l; s_sas_core.effect_r = r; s_sas_core.effect_volume_given = 1;
     sas_report_missing_reverb();
     return 0;
 }
@@ -2644,7 +2670,7 @@ static uint32_t h_SasRevEVOL(CpuState *s) {
 static uint32_t h_SasRevVON(CpuState *s) {
     uint32_t e = sas_require_core(A0);
     if (e) return e;
-    s_sas_core.effect_dry = A1 != 0; s_sas_core.effect_wet = A2 != 0;
+    s_sas_core.effect_dry = A1 != 0; s_sas_core.effect_wet = A2 != 0; s_sas_core.effect_switch_given = 1;
     sas_report_missing_reverb();
     return 0;
 }

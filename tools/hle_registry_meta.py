@@ -2010,6 +2010,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP): -1 to 8 answer 0, others 0x80420020",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_cells",
+            "tests/native/hle_thread_selftest.c:test_sas_reverb_edges",
         ],
         "limitation": "the recorded range is reproduced, and all nine types play as in sas-rev (boot 428) in stereo output; what four-channel output does with a type is not measured and is reported by name",
     },
@@ -2019,6 +2020,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP): delay and feedback 0 to 127 answer 0, others 0x80420022 and 0x80420021",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_cells",
+            "tests/native/hle_thread_selftest.c:test_sas_reverb_edges",
         ],
         "limitation": "0 to 127 and the refusals follow the recordings, 128 among them (PSP-SAS-008); the delay and the feedback set the echo of types 6 and 7 as in sas-rev-set (boot 430); what a change does to an echo that sounds is not measured",
     },
@@ -2028,8 +2030,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the wet volume's effect on the output",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_cells",
+            "tests/native/hle_thread_selftest.c:test_sas_reverb_edges",
         ],
-        "limitation": "volumes 0 to 0x1000 are stored and others answer 0x80420023; full volume plays as in sas-rev (boot 428); a PSP takes a new volume in steps, up to 0.3 dB lower than set, which is not reproduced; the volume after the first init is inferred, a later one keeps it",
+        "limitation": "volumes 0 to 0x1000 are stored and others answer 0x80420023; full volume plays as in sas-rev (boot 428); a PSP takes a new volume in steps, up to 0.3 dB lower than set, which is not reproduced; the volume after the first init is inferred, a later one of the same core keeps it, and a game that sets a type and never this is named once",
     },
     "h_SasRevVON": {
         "status": "partial",
@@ -2037,8 +2040,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the dry and wet switches' effect on the output",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_cells",
+            "tests/native/hle_thread_selftest.c:test_sas_reverb_edges",
         ],
-        "limitation": "the dry switch mutes the dry sound and the wet one what goes into the effect, as in sas-rev-set (boot 430); in four-channel output neither is applied, which is not measured; the switches after the first init are inferred; a later one switches the dry sound on and keeps the wet switch",
+        "limitation": "the dry switch mutes the dry sound and the wet one what goes into the effect, as in sas-rev-set (boot 430); in four-channel output neither is applied, which is not measured; the switches after the first init are inferred; a later one of the same core switches the dry sound on and keeps the wet switch; a game that sets a type and a volume and never this is named once",
     },
     # sceDmacMemcpy / sceDmacTryMemcpy. The measured contract is implemented and
     # regression-tested through production dispatch: the illegal-size and

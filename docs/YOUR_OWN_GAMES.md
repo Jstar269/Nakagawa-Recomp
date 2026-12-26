@@ -460,7 +460,8 @@ channels itself and asked for the PSP's reverb on them, which Nakagawa
 doesn't add there yet. You may hear that game without its echo. The game
 keeps running, and the warning appears once per run
 ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)). Games
-with stereo output have their reverb.
+with stereo output have their reverb. If the log says `SAS_REVERB_NOT_ON`, a
+game chose a reverb but never fully switched it on; please report the game.
 
 - **Game not in the built-in list:** a valid PSP disc with no profile yet is
   imported, and its card reads **UNTESTED** (see [Status of retail games](#status-of-retail-games)).
