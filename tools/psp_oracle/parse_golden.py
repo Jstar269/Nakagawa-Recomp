@@ -3701,6 +3701,77 @@ _register_campaign_probe(
     "ge-overlap", "PSP-GE-OVERLAP-001", {case: (9 if case.endswith("-draw") else 16) for case in GE_OVERLAP_CASES},
 )
 
+# ge-family (210, probe_ge_sample.c): the #2808 GE family cells. Per cell of the gf_cells table,
+# in order, one `-draw` record (14 words) and one record per window row y 0..3; then
+# `vram-restore` (2 words).
+GE_FAMILY_CELLS = (
+    "cu-thr-f0", "cu-thr-f1", "cu-xf-f0", "cu-xf-f1", "cu-strip-thr-f0", "cu-strip-thr-f1",
+    "cu-strip-xf-f0", "cu-strip-xf-f1", "cu-fan-xf-f0", "cu-fan-xf-f1", "cu-spr-thr-f0",
+    "cu-spr-thr-f1", "cu-spr-xf-f0", "cu-spr-xf-f1", "sc-sub", "sc-1px", "sc-inv-x", "rg-end",
+    "rg-start", "ix-8", "ix-16", "ix-8-odd", "ix-16-odd", "ix-8-twice", "ix-none-twice",
+    "ix-8-then-none", "vf-c565", "vf-c5551", "vf-c4444", "vf-xf-p8", "vf-xf-p16", "vf-thr-p8",
+    "vf-xf-t8", "vf-xf-t16", "vf-xf-t8-c565-p16", "tx-8888", "tx-sw-8888", "tx-sw-565", "tx-sw-c4",
+    "tx-sw-c8", "tx-sw-c16", "tx-sw-c32", "tx-c16", "tx-c16-s8", "tx-c32", "tx-c32-s8",
+    "tx-c32-s16", "tx-c32-s24", "tx-dxt1-a", "tx-dxt1-b", "tx-dxt3-a", "tx-dxt3-b", "tx-dxt5-a",
+    "tx-dxt5-b", "al-dxt1", "al-dxt3", "al-dxt5-a", "al-dxt5-b", "gb-in", "gb-last", "gb-edge",
+    "gb-over", "gb-under", "nf-near1", "nf-near3", "nf-far1", "nf-far3", "nf-near1-c", "nf-near3-c",
+    "nf-far1-c", "nf-far3-c", "nf-near1-z", "nf-far1-z", "nf-near1-zc",
+    "nf-far1-zc", "ma-ad-lit", "ma-da-lit", "ma-ad-unlit", "ma-da-unlit", "ma-upd-none", "ma-upd-col",
+    "sp-one", "sp-two", "sp-two-replace", "sp-one-notex", "sp-two-notex", "zb-end", "zb-room",
+    "ln-long", "ln-long-back", "ln-long-slope", "eq-dxt1", "eq-dxt3", "eq-dxt5", "al-eq-dxt1",
+)
+GE_FAMILY_CASES = tuple(case for cell in GE_FAMILY_CELLS
+                        for case in (f"{cell}-draw", *(f"{cell}-r{y}" for y in GE_RASTER_ROWS)))
+_register_campaign_probe(
+    "ge-family", "PSP-GE-FAMILY-001",
+    {**{case: (14 if case.endswith("-draw") else 16) for case in GE_FAMILY_CASES}, "vram-restore": 2},
+)
+
+# ge-family-edges (215, probe_ge_sample.c): what the family cells left open. Per cell of the g2_cells
+# table, in order, one `-draw` record (14 words), the 64x32 buffer as four `-mN` records of a nibble
+# per pixel and `-px`, 64 pixels of no vertex colour; then `vram-restore` (2 words).
+GE_FAMILY_EDGE_CELLS = (
+    "ls-3760-up", "ls-3760-up-b", "ls-1860-up", "ls-1860-up-b", "ls-960-up", "ls-960-up-b",
+    "ls-360-up", "ls-360-up-b", "ls-120-up", "ls-120-up-b", "ls-3760-dn", "ls-3760-dn-b",
+    "ls-58-up", "ls-58-up-b", "ls-steep", "ls-steep-b", "ls-steep-long", "ls-steep-long-b", "lg-64",
+    "lg-96", "lg-128", "lg-200", "lg-256", "lg-500", "lg-512", "lg-1000", "lg-1024", "lg-1500",
+    "lg-2000", "lg-2048", "lg-3000", "lg-3600", "lg-3700", "rs-spr-0-0", "rs-spr-1-0", "rs-spr-0-1",
+    "rs-spr-8-0", "rs-spr-0-4", "rs-spr-19-9", "rs-spr-24-0", "rs-spr-0-10", "rs-spr-17-0",
+    "rs-spr-18-0", "rs-spr-19-0", "rs-full-8-0", "rs-full-0-4", "rs-full-16-8", "rs-tri-0-0",
+    "rs-tri-19-9", "cut-n-a", "cut-n-b", "cut-n-c", "cut-n-ab", "cut-n-bc", "cut-n-ca", "cut-f-a",
+    "cut-f-b", "cut-f-c", "cut-f-ab", "cut-f-bc", "cut-f-ca", "nx-plain", "nx-world", "nx-view",
+    "nx-centre", "nx-offset", "nx-shade", "nx-tscale", "nx-format", "nx-twice", "nx-tris", "nx-fan",
+    "nx-lines", "nx-sprite", "nx-sprite-world", "nx-list", "nx-to-through", "nx-to-xf",
+)
+GE_FAMILY_EDGE_CASES = tuple(case for cell in GE_FAMILY_EDGE_CELLS
+                             for case in (f"{cell}-draw", *(f"{cell}-m{i}" for i in range(4)), f"{cell}-px"))
+_register_campaign_probe(
+    "ge-family-edges", "PSP-GE-FAMILY-002",
+    {**{case: (14 if case.endswith("-draw") else 64) for case in GE_FAMILY_EDGE_CASES}, "vram-restore": 2},
+)
+
+# ge-corner-grid (217, probe_ge_sample.c): the corner rounding cells, the g3_cells table, with the records
+# of ge-family-edges.
+GE_CORNER_GRID_CELLS = (
+    "sn-tri-xf-x-lo", "sn-tri-xf-x-hi", "sn-tri-xf-y-lo", "sn-tri-xf-y-hi", "sn-tri-thr-x-lo",
+    "sn-tri-thr-x-hi", "sn-tri-thr-y-lo", "sn-tri-thr-y-hi", "sn-spr-xf-x-lo", "sn-spr-xf-x-hi",
+    "sn-spr-xf-y-lo", "sn-spr-xf-y-hi", "sn-spr-thr-x-lo", "sn-spr-thr-x-hi", "sn-spr-thr-y-lo",
+    "sn-spr-thr-y-hi", "sn-tri-neg-x-lo", "sn-tri-neg-x-hi", "sn-tri-neg-y-lo", "sn-tri-neg-y-hi",
+    "sn-tri-c1000-x-lo", "sn-tri-c1000-x-hi", "sn-tri-c3000-x-lo", "sn-tri-c3000-x-hi",
+    "sn-end-tri-xf-x-lo", "sn-end-tri-xf-x-hi", "sn-end-tri-xf-y-lo", "sn-end-tri-xf-y-hi",
+    "sn-end-tri-thr-x-lo", "sn-end-tri-thr-x-hi", "sn-end-tri-thr-y-lo", "sn-end-tri-thr-y-hi",
+    "sn-end-spr-xf-x-lo", "sn-end-spr-xf-x-hi", "sn-end-spr-xf-y-lo", "sn-end-spr-xf-y-hi",
+    "sn-end-spr-thr-x-lo", "sn-end-spr-thr-x-hi", "sn-end-spr-thr-y-lo", "sn-end-spr-thr-y-hi",
+    "sn-spr-neg-x-lo", "sn-spr-neg-x-hi", "sn-spr-c1000-x-lo", "sn-spr-c1000-x-hi",
+    "sn-end-spr-neg-x-lo", "sn-end-spr-neg-x-hi", "sn-end-spr-c1000-x-lo", "sn-end-spr-c1000-x-hi",
+)
+GE_CORNER_GRID_CASES = tuple(case for cell in GE_CORNER_GRID_CELLS
+                             for case in (f"{cell}-draw", *(f"{cell}-m{i}" for i in range(4)), f"{cell}-px"))
+_register_campaign_probe(
+    "ge-corner-grid", "PSP-GE-FAMILY-003",
+    {**{case: (14 if case.endswith("-draw") else 64) for case in GE_CORNER_GRID_CASES}, "vram-restore": 2},
+)
+
 # ge-clut-mip (154, probe_ge_sample.c): the #2031 GE multi-CLUT mip cells. Per cell of the
 # gc_cells table, in order: one `-draw` record (9 words) and the window's first row (`-r0`).
 GE_CLUT_MIP_FAMILIES = ("t8-off", "t8-on", "t8-on-b40", "t4-off", "t4-on", "t4-on-small",
