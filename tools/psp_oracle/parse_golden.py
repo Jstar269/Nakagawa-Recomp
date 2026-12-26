@@ -3838,6 +3838,14 @@ _register_campaign_probe(
     "sas-rev-set", "PSP-SAS-010", _sas_rev_counts("sas-rev-set", SAS_REV_SET_CELLS, SAS_REV_SET_STREAM_RECORDS)
 )
 
+# sas-end (235, probe.c): #6094, when the SAS end flags change. The cells are probe.c's k_sas_end_cells table, in
+# order; every record is 16 words but the 4-word load record.
+SAS_END_CELLS = ("key", "again", "quick", "vag", "pcm", "pause", "set", "mix", "voices", "bare")
+SAS_END_CASES = ("sas-end-load", *(f"sas-end-{cell}" for cell in SAS_END_CELLS))
+_register_campaign_probe(
+    "sas-end", "PSP-SAS-011", {case: (4 if case == "sas-end-load" else 16) for case in SAS_END_CASES},
+)
+
 
 def sas_rev_frames(words: Sequence[int], start_bit: int, frames: int) -> list[tuple[int, int]]:
     """Unpacks ``frames`` stereo frames from the sample stream of sas-rev or sas-rev-set (see run_sas_rev)."""

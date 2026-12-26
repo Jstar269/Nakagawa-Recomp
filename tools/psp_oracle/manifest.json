@@ -8781,6 +8781,22 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-SAS-011",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 235: ten cells that read the end flags right after a key-on, a key-off, a pause, a new sound and an init, before the next grain, and after short sounds. No hardware run is cited.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": ["__sceSasGetEndFlag", "__sceSasSetKeyOn", "__sceSasSetKeyOff", "__sceSasSetPause", "__sceSasSetVoice", "__sceSasSetVoicePCM", "__sceSasCore", "__sceSasCoreWithMix"],
+      "diagnostic_case_ids": ["sas-end"],
+      "case_ids": ["sas-end-*"],
+      "invariant": "Synthetic VAG and PCM sounds; answers and end flags are recorded in a fixed shape and none is asserted as a PSP result.",
+      "issues": [6094],
+      "risk": "low; synthetic audio data and probe-owned buffers only; no wait; the cell without a sound comes last",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-VCODEC-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",
