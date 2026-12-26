@@ -4281,50 +4281,6 @@ static void switch_to_scheduler(void) {
     sr_coro_switch(s_sched_coro);
 }
 
-static int s_t111_on = -1;
-static int s_t111_max = 256;
-typedef struct { uint32_t pc, ra; uint64_t tick; } T111Rec;
-static T111Rec s_t111[256];
-static int s_t111_n = 0;
-static uint32_t s_t111_last_pc = 0;
-static int s_t111_latched = 0;
-static void t111_trace(CpuState *s) {
-    if (s_t111_on < 0) {
-        const char *e = getenv("SR_T111PC");
-        s_t111_on = e ? 1 : 0;
-        const char *m = getenv("SR_T111PC_MAX");
-        if (m) { int v = atoi(m); if (v > 0 && v <= 256) s_t111_max = v; }
-        fprintf(stderr, "T111: trace init on=%d max=%d\n", s_t111_on, s_t111_max);
-    }
-    if (!s_t111_on || s_cur < 0) return;
-    TCB *t = &s_tcb[s_cur];
-    if (!sched_uid_is_launcher(t->uid)) return;
-    uint32_t pc = s->pc ? s->pc : t->saved.pc;
-    uint32_t ra = s->r[31] ? s->r[31] : t->saved.r[31];
-    if (pc == s_t111_last_pc && s_t111_n > 0) return;
-    s_t111_last_pc = pc;
-    if (s_t111_n >= s_t111_max) return;
-    s_t111[s_t111_n].pc = pc;
-    s_t111[s_t111_n].ra = ra;
-    s_t111[s_t111_n].tick = s_tick;
-    s_t111_n++;
-    if (s_t111_n == s_t111_max && !s_t111_latched) {
-        s_t111_latched = 1;
-        fprintf(stderr, "T111: latch reached (%d entries). Recent PCs:\n", s_t111_max);
-        for (int i = 0; i < s_t111_n; i++)
-            fprintf(stderr, "  tick=%llu pc=0x%08x ra=0x%08x\n",
-                    (unsigned long long)s_t111[i].tick, s_t111[i].pc, s_t111[i].ra);
-        fflush(stderr);
-    }
-}
-void sr_t111_dump(void) {
-    fprintf(stderr, "T111: dump (%d entries)\n", s_t111_n);
-    for (int i = 0; i < s_t111_n; i++)
-        fprintf(stderr, "  tick=%llu pc=0x%08x ra=0x%08x\n",
-                (unsigned long long)s_t111[i].tick, s_t111[i].pc, s_t111[i].ra);
-    fflush(stderr);
-}
-
 /* ---- preemption timer (#1296) --------------------------------------------------------
  * The PSP's thread scheduler is preemptive: when the delay or timed wait of a thread
  * stronger than the running one runs out, the timer interrupt hands it the CPU at once,
@@ -4765,7 +4721,6 @@ void sr_yield(CpuState *s) {
         return;                            /* not in a thread */
     }
     s_tick++;
-    t111_trace(s);
     /* Once Home has arrived, the next poll belongs inside the timed hold. */
     if (!sched_backgrounded()) sched_pump_host_window();
     /* The PSP VBLANK is an interrupt source: time crossing its deadline latches
@@ -7082,7 +7037,6 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                                     "runtime runs can wake one%s; the run stops here (#3382)\n",
                             end.waiting, handler_note);
                 sched_dump_threads();
-                if (s_t111_on && s_t111_n) sr_t111_dump();
                 if (end.kind == SCHED_END_DEADLOCK) {
                     sched_record_deadlock_stop();
                     run_status = SCHED_RUN_GUEST_DEADLOCK;
@@ -7105,7 +7059,6 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                                     "readied no thread; the run stops here (#3382)\n",
                             SCHED_IDLE_NO_PROGRESS_LIMIT);
                     sched_dump_threads();
-                    if (s_t111_on && s_t111_n) sr_t111_dump();
                     sched_record_deadlock_stop();
                     run_status = SCHED_RUN_GUEST_DEADLOCK;
                     break;
