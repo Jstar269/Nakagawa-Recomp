@@ -2685,13 +2685,13 @@ static void relay_test_pattern(uint64_t at, unsigned char *out, size_t length, b
  *   events 1..RELAY_EDGE_BELOW   the long line   events RELAY_EDGE_BELOW+1.. (the tail's first)
  *                                                 ^ RELAY_EDGE_AT
  *
- * The last NK_LAUNCH_RUN_LOG_GAP_EVENTS events before the cut include the tail's, so the cut
- * keeps NK_LAUNCH_RUN_LOG_GAP_EVENTS - RELAY_EDGE_ABOVE of those below the edge after its
- * marker and counts the rest as left out; the tail's events stay in the tail only. */
+ * The tail holds more events than NK_LAUNCH_RUN_LOG_GAP_EVENTS itself. They stay in the tail
+ * only, and the cut still keeps the last NK_LAUNCH_RUN_LOG_GAP_EVENTS of those below the edge
+ * after its marker and counts the rest as left out. */
 #define RELAY_EDGE_AT ((uint64_t)NK_LAUNCH_RUN_LOG_MAX_BYTES - NK_LAUNCH_RUN_LOG_TAIL_BYTES)
 #define RELAY_EDGE_LONG ((uint64_t)NK_LAUNCH_OUTPUT_READ_BYTES)
 #define RELAY_EDGE_BELOW 70u
-#define RELAY_EDGE_ABOVE 3u
+#define RELAY_EDGE_ABOVE 66u
 #define RELAY_EDGE_EVENTS_AT (RELAY_EDGE_AT - RELAY_EDGE_LONG - RELAY_EDGE_BELOW * RELAY_TEST_LINE)
 #define RELAY_EDGE_END (RELAY_EDGE_AT + RELAY_EDGE_ABOVE * RELAY_TEST_LINE)
 /* One cut only: the file reaches the bound again only some MiB later. */
@@ -2699,8 +2699,8 @@ static void relay_test_pattern(uint64_t at, unsigned char *out, size_t length, b
 #define RELAY_EDGE_PREFIX "BOOT_EVENT phase=probe-edge n="
 typedef char relay_edge_layout_holds[
     (NK_LAUNCH_OUTPUT_READ_BYTES <= NK_LAUNCH_RUN_LOG_LINE_SEARCH_BYTES &&
-     RELAY_EDGE_ABOVE < NK_LAUNCH_RUN_LOG_GAP_EVENTS &&
-     RELAY_EDGE_BELOW + RELAY_EDGE_ABOVE > NK_LAUNCH_RUN_LOG_GAP_EVENTS &&
+     RELAY_EDGE_ABOVE > NK_LAUNCH_RUN_LOG_GAP_EVENTS &&
+     RELAY_EDGE_BELOW > NK_LAUNCH_RUN_LOG_GAP_EVENTS &&
      RELAY_EDGE_EVENTS_AT > NK_LAUNCH_RUN_LOG_HEAD_BYTES &&
      RELAY_EDGE_EVENTS_AT % RELAY_TEST_LINE == 0u) ? 1 : -1];
 
@@ -3053,7 +3053,7 @@ static void relay_edge_assert_bytes(FILE *file, uint64_t file_at, uint64_t strea
    and where the tail starts (see relay_edge_fill). */
 static void relay_test_assert_edge(const char *run_path, const RelayTestRun *run) {
     const unsigned total = RELAY_EDGE_BELOW + RELAY_EDGE_ABOVE;
-    const unsigned want_kept = NK_LAUNCH_RUN_LOG_GAP_EVENTS - RELAY_EDGE_ABOVE;
+    const unsigned want_kept = NK_LAUNCH_RUN_LOG_GAP_EVENTS;
     const unsigned first_kept = RELAY_EDGE_BELOW - want_kept + 1u;
     uint64_t gap_end = 0u;
     unsigned kept = 0u;
@@ -3065,8 +3065,8 @@ static void relay_test_assert_edge(const char *run_path, const RelayTestRun *run
 
     uint64_t gap_start = relay_test_assert_cut(run_path, run, false, false, &gap_end, &kept);
     assert(relay_test_file_holds(run_path, "[nakagawa] OUTPUT_CUT: ", &count) && count == 1u);
-    /* The marker: the bytes between the head and the edge were left out; it keeps the events
-       below the edge that the last NK_LAUNCH_RUN_LOG_GAP_EVENTS hold and counts the others;
+    /* The marker: the bytes between the head and the edge were left out; it keeps the last
+       NK_LAUNCH_RUN_LOG_GAP_EVENTS events below the edge and counts the others;
        the tail's own events are neither. */
     assert(run->report.left_out_bytes == RELAY_EDGE_AT - NK_LAUNCH_RUN_LOG_HEAD_BYTES);
     assert(kept == want_kept);
@@ -3448,6 +3448,14 @@ static void test_bounded_game_output(const char *test_executable, const char *ba
     assert(relay_test_file_holds(run_path, RELAY_TEST_STOP_LINE, &count) && count == 1u);
     assert(!relay_test_file_holds(run_path, "BOOT_EVENT phase=probe-flood n=36\n", &count));
     assert(relay_test_file_holds(run_path, "BOOT_EVENT phase=probe-flood n=37\n", &count));
+
+    /* Events on both sides of the read that cuts: the cut leaves none of them out, so its
+       marker keeps none and counts none, not even those still to be written. */
+    relay_test_run(&session, run_path, RELAY_EDGE_BYTES, false,
+                   (int64_t)NK_LAUNCH_RUN_LOG_MAX_BYTES - NK_LAUNCH_OUTPUT_READ_BYTES, 4000u, &run);
+    assert(run.lines.stop_seen && run.lines.probe_events == 3999u);
+    (void)relay_test_assert_cut(run_path, &run, false, false, &gap_end, &kept);
+    assert(kept == 0u && run.report.left_out_events == 0u);
 
     /* The cut hand-off's edge: an event that starts the kept tail stays in the tail only, the
        one after it too, and the ones just below it follow the marker, each once. */

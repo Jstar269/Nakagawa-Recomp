@@ -2596,7 +2596,6 @@ typedef char launch_relay_bound_fits[
 static const char k_launch_event_prefix[] = "BOOT_EVENT ";
 
 typedef struct {
-    uint64_t at;  /* the stream offset of the line's first byte */
     size_t length;
     char text[NK_LAUNCH_OUTPUT_LINE_MAX + 1u];
 } LaunchEventLine;
@@ -2625,11 +2624,11 @@ struct NkOutputRelay {
     uint64_t head_end;
     uint64_t tail_stream;
     uint64_t tail_file;
-    uint64_t events_beyond_head;  /* complete BOOT_EVENT lines that do not end in the head */
-    uint64_t events_dropped;      /* those that were in left-out bytes, every cut together */
-    uint64_t events_left_out;     /* of those, the ones not kept after the marker */
-    LaunchEventRing recent;       /* the last such lines, what a cut keeps from its gap */
-    LaunchEventRing gap;          /* the lines after the marker */
+    bool tail_at_line_start;
+    uint64_t events_dropped;   /* the BOOT_EVENT lines in left-out bytes, every cut together */
+    uint64_t events_left_out;  /* of those, the ones not kept after the marker */
+    LaunchEventRing gap;       /* the last of them, which follow the marker */
+    LaunchEventLine left_out_line;  /* launch_relay_drop_events' line */
     int write_error;
     int read_error;
     bool reached_end;
@@ -2638,8 +2637,6 @@ struct NkOutputRelay {
     char line[NK_LAUNCH_OUTPUT_LINE_MAX + 1u];
     size_t line_length;
     bool line_too_long;
-    bool line_started;
-    uint64_t line_at;
 
     /* The reader's queue, under mutex: records of a two-byte length and the line. */
     unsigned char queue[NK_LAUNCH_OUTPUT_QUEUE_BYTES];
@@ -2663,8 +2660,7 @@ struct NkOutputRelay {
 static NkOutputRelay *s_test_live_relays;
 #endif
 
-static void launch_ring_push(LaunchEventRing *ring, uint64_t at, const char *text,
-                             size_t length) {
+static void launch_ring_push(LaunchEventRing *ring, const char *text, size_t length) {
     unsigned slot;
     if (ring->count < NK_LAUNCH_RUN_LOG_GAP_EVENTS) {
         slot = (ring->first + ring->count) % NK_LAUNCH_RUN_LOG_GAP_EVENTS;
@@ -2674,7 +2670,6 @@ static void launch_ring_push(LaunchEventRing *ring, uint64_t at, const char *tex
         ring->first = (ring->first + 1u) % NK_LAUNCH_RUN_LOG_GAP_EVENTS;
     }
     LaunchEventLine *line = &ring->lines[slot];
-    line->at = at;
     line->length = length;
     memcpy(line->text, text, length);
     line->text[length] = '\0';
@@ -2716,42 +2711,47 @@ static uint64_t launch_relay_file_offset(const NkOutputRelay *relay, uint64_t st
     return relay->cut ? relay->tail_file + (stream_offset - relay->tail_stream) : stream_offset;
 }
 
-/* Count the complete lines starting "BOOT_EVENT " in file bytes [from, to), which start at a
-   line start when at_line_start. */
-static bool launch_relay_count_events(NkOutputRelay *relay, uint64_t from, uint64_t to,
-                                      bool at_line_start, uint64_t *count) {
-    size_t matched = at_line_start ? 0u : (size_t)-1;
-    bool pending = false;
-    *count = 0u;
+/* The BOOT_EVENT lines in file bytes [from, to), which a cut leaves out: each is counted, and the
+   last ones stay in the gap. `at_line_start` says whether `from` starts a line. A line `to` cuts
+   through (no line start in the tail's search) is counted and not kept, as one too long is. */
+static bool launch_relay_drop_events(NkOutputRelay *relay, uint64_t from, uint64_t to,
+                                     bool at_line_start) {
+    LaunchEventLine *line = &relay->left_out_line;
+    const size_t prefix = sizeof(k_launch_event_prefix) - 1u;
+    bool skip = !at_line_start, too_long = false;
+    line->length = 0u;
     while (from < to) {
         size_t piece = to - from > sizeof(relay->copy_buffer)
             ? sizeof(relay->copy_buffer) : (size_t)(to - from);
         if (!launch_relay_read_at(relay, from, relay->copy_buffer, piece)) return false;
         for (size_t i = 0u; i < piece; i++) {
             unsigned char ch = relay->copy_buffer[i];
-            if (ch == '\n') {
-                if (pending) ++*count;
-                pending = false;
-                matched = 0u;
-            } else if (matched != (size_t)-1) {
-                if (ch == (unsigned char)k_launch_event_prefix[matched]) {
-                    if (++matched == sizeof(k_launch_event_prefix) - 1u) {
-                        pending = true;
-                        matched = (size_t)-1;
-                    }
-                } else {
-                    matched = (size_t)-1;
-                }
+            if (ch != '\n') {
+                if (ch != 0u && line->length < NK_LAUNCH_OUTPUT_LINE_MAX)
+                    line->text[line->length++] = (char)ch;
+                else
+                    too_long = true;
+                continue;
             }
+            if (line->length > 0u && line->text[line->length - 1u] == '\r') line->length--;
+            if (!skip && line->length >= prefix &&
+                memcmp(line->text, k_launch_event_prefix, prefix) == 0) {
+                relay->events_dropped++;
+                if (!too_long) launch_ring_push(&relay->gap, line->text, line->length);
+            }
+            line->length = 0u;
+            skip = too_long = false;
         }
         from += piece;
     }
+    if (!skip && line->length >= prefix && memcmp(line->text, k_launch_event_prefix, prefix) == 0)
+        relay->events_dropped++;
     return true;
 }
 
-/* Cut the file so that `incoming` more bytes fit (see the section comment). */
-static bool launch_relay_cut(NkOutputRelay *relay, size_t incoming) {
-    (void)incoming;
+/* Cut the file so that the next write fits (see the section comment). What that write brings is
+   not in the file yet, so no number of the cut counts it. */
+static bool launch_relay_cut(NkOutputRelay *relay) {
     if (!relay->cut) {
         relay->head_end = relay->head_line_end > 0u
             ? relay->head_line_end
@@ -2788,25 +2788,18 @@ static bool launch_relay_cut(NkOutputRelay *relay, size_t incoming) {
     }
     uint64_t tail_from = launch_relay_file_offset(relay, tail_stream);
     uint64_t file_end = launch_relay_file_offset(relay, relay->stream);
-    uint64_t in_tail = 0u;
-    if (!launch_relay_count_events(relay, tail_from, file_end, tail_at_line_start, &in_tail))
-        return false;
+    bool head_ends_line = relay->head_end == 0u || relay->head_end == relay->head_line_end;
 
-    /* The gap: the lines kept before, then the recent ones the cut leaves out. */
-    uint64_t gap_low = relay->cut ? relay->tail_stream : relay->head_end;
-    for (unsigned i = 0u; i < relay->recent.count; i++) {
-        const LaunchEventLine *line = launch_ring_at(&relay->recent, i);
-        if (line->at >= gap_low && line->at < tail_stream)
-            launch_ring_push(&relay->gap, line->at, line->text, line->length);
-    }
-    relay->events_dropped += relay->events_beyond_head > in_tail
-        ? relay->events_beyond_head - in_tail : 0u;
-    relay->events_left_out = relay->events_dropped > relay->gap.count
-        ? relay->events_dropped - relay->gap.count : 0u;
+    /* The gap: the lines kept before, then the ones this cut leaves out, read from the file, so
+       that the events in the tail, however many, take no place from them. */
+    if (tail_stream > lower &&
+        !launch_relay_drop_events(relay, launch_relay_file_offset(relay, lower), tail_from,
+                                  relay->cut ? relay->tail_at_line_start : head_ends_line))
+        return false;
+    relay->events_left_out = relay->events_dropped - relay->gap.count;
 
     uint64_t left_out = tail_stream - relay->head_end;
     char marker[LAUNCH_RELAY_MARKER_MAX];
-    bool head_ends_line = relay->head_end == 0u || relay->head_end == relay->head_line_end;
     int written = snprintf(
         marker, sizeof(marker),
         "%s[nakagawa] OUTPUT_CUT: %llu bytes of this run's output were left out here to keep "
@@ -2854,10 +2847,10 @@ static bool launch_relay_cut(NkOutputRelay *relay, size_t incoming) {
         return false;
     }
     relay->cut = true;
+    if (tail_stream > lower) relay->tail_at_line_start = tail_at_line_start;
     relay->tail_stream = tail_stream;
     relay->tail_file = new_tail_file;
     relay->file_size = at;
-    relay->events_beyond_head = in_tail;
     return true;
 }
 
@@ -2874,7 +2867,7 @@ static void launch_relay_write(NkOutputRelay *relay, const unsigned char *data, 
         }
     }
     if (relay->write_error == 0 && relay->file_size + length > NK_LAUNCH_RUN_LOG_MAX_BYTES)
-        (void)launch_relay_cut(relay, length);
+        (void)launch_relay_cut(relay);
     if (launch_relay_write_at(relay, relay->file_size, data, length))
         relay->file_size += length;
     relay->stream += length;
@@ -2909,17 +2902,9 @@ static void launch_relay_queue_line(NkOutputRelay *relay, const char *line, size
     relay->queue_used += need;
 }
 
-static void launch_relay_line_done(NkOutputRelay *relay, uint64_t newline_at) {
+static void launch_relay_line_done(NkOutputRelay *relay) {
     if (relay->line_length > 0u && relay->line[relay->line_length - 1u] == '\r') relay->line_length--;
     relay->line[relay->line_length] = '\0';
-    bool event = relay->line_length >= sizeof(k_launch_event_prefix) - 1u &&
-                 memcmp(relay->line, k_launch_event_prefix,
-                        sizeof(k_launch_event_prefix) - 1u) == 0;
-    if (event && newline_at >= NK_LAUNCH_RUN_LOG_HEAD_BYTES) {
-        relay->events_beyond_head++;
-        if (!relay->line_too_long)
-            launch_ring_push(&relay->recent, relay->line_at, relay->line, relay->line_length);
-    }
     /* A runtime's refusal before the first frame is a named line of its own, not an event. */
     if (!relay->line_too_long && (strstr(relay->line, "BOOT_EVENT") != NULL ||
                                   strstr(relay->line, "SEMANTIC_BOUNDARY: ") != NULL)) {
@@ -2929,22 +2914,14 @@ static void launch_relay_line_done(NkOutputRelay *relay, uint64_t newline_at) {
     }
     relay->line_length = 0u;
     relay->line_too_long = false;
-    relay->line_started = false;
 }
 
 static void launch_relay_feed(NkOutputRelay *relay, const unsigned char *data, size_t length) {
-    uint64_t base = relay->stream;
     for (size_t i = 0u; i < length; i++) {
         unsigned char ch = data[i];
-        if (!relay->line_started) {
-            relay->line_started = true;
-            relay->line_at = base + i;
-        }
         if (ch == '\n') {
-            launch_relay_line_done(relay, base + i);
+            launch_relay_line_done(relay);
         } else {
-            /* The first bytes stay even in a line too long to hand on: they say whether it
-               starts as a BOOT_EVENT line. */
             if (ch != 0u && relay->line_length < NK_LAUNCH_OUTPUT_LINE_MAX) {
                 relay->line[relay->line_length++] = (char)ch;
             } else {
