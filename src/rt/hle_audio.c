@@ -1903,8 +1903,9 @@ static void sas_mix_fade(SasVoice v, int moves, int32_t *mixl, int32_t *mixr, in
 /* ---- the reverb (#3413) ---------------------------------------------------------------------------
  *
  * The effect sends of all voices go through two lines of delay a side, four taps of them summed, and two all-pass
- * filters, one step for two output frames. It is the reverb of the first PlayStation's sound chip, whose public hardware
- * description names the registers of the presets below, with other filters behind it.
+ * filters, one step for two output frames. It is the reverb of the first PlayStation's sound chip with other filters
+ * behind it. The preset values below were written from the public description of that chip's registers, and they agree
+ * with the table in PPSSPP's Core/HW/SasReverb.cpp at 22ceb12c0afa.
  *
  * PSP-measured on 2026-12-26 on one PSP-3000 (cases sas-rev and sas-rev-set, boots 428 and 430; test_sas_reverb_cells):
  *  - the send of the odd frame goes in, a quarter of it; the even frame gives the result, twice the value under the
@@ -1915,12 +1916,18 @@ static void sas_mix_fade(SasVoice v, int moves, int32_t *mixl, int32_t *mixr, in
  *  - without a type (-1) the send passes at every frame; __sceSasRevVON switches the dry sound and the send into the
  *    effect, each for itself, so an effect that sounds dies away when it is switched off (sas-rev-set-dry-t4);
  *    __sceSasRevType ends an effect that sounds, with the same type too.
- * Every sample of the nine types is a PSP's, a side at a time, over 65536 frames, for a click. The two values of the
- * Room row that are unlike the chip's usual ones (0x0336, 0x01b7) are the only ones that fit.
+ * Every sample of the nine types is a PSP's, a side at a time, over 65536 frames, for a click. In the Room row 0x0336 and
+ * 0x01b7 are the only values that fit. Of a loud held tone the last digit differs for part of its first 6144 frames.
  *
- * Not measured: more than one voice in the send (added, then cut to 16 bits here), a send above 0x7000, what
- * __sceSasRevParam does to an echo that sounds (it goes on with the new times), and a volume while it is changed: in part
- * of one run it was about 31/32 of the one set, which isn't modelled. */
+ * Left out, at most 0.3 dB: a PSP doesn't take a new volume whole. Once for each set-up of the effect both of its volumes
+ * go x += (target - x) * 31 >> 5, that of __sceSasRevEVOL on a scale of 4096 and the wet switch, applied to the send, on one
+ * of 32, so rounding stops them at 4095 and 31. A set-up without a type makes both exact, until the wet switch goes off. That
+ * explains every quieter cell of sas-rev-set. For the wet switch one call of __sceSasRevVON alone makes the step (the loud
+ * cell plays at 31 after such a call in the cell before it). OPEN: which call makes that of the volume. Every cell makes each
+ * call once, so the records don't tell; case sas-effect of the probe asks. Until then both are full.
+ *
+ * Not measured: more than one voice in the send (added, then cut to 16 bits here), a send above 0x7000, and what
+ * __sceSasRevParam does to an echo that sounds (it goes on with the new times). */
 enum {
     REV_dAPF1, REV_dAPF2, REV_vIIR, REV_vCOMB1, REV_vCOMB2, REV_vCOMB3, REV_vCOMB4, REV_vWALL, REV_vAPF1, REV_vAPF2,
     REV_mLSAME, REV_mRSAME, REV_mLCOMB1, REV_mRCOMB1, REV_mLCOMB2, REV_mRCOMB2, REV_dLSAME, REV_dRSAME, REV_mLDIFF,
@@ -2235,13 +2242,23 @@ static uint32_t h_SasInit(CpuState *s) {
     if (max_voices < 1 || max_voices > SAS_VOICES) return SAS_ERROR_INVALID_MAX_VOICES;
     if (output_mode != 0 && output_mode != 1) return SAS_ERROR_INVALID_OUTPUT_MODE;
     if (sample_rate != SAS_SAMPLE_RATE) return SAS_ERROR_INVALID_SAMPLE_RATE;
+    /* A later init switches the dry sound back on (the noise cells of sas-rev-set follow one that has it off) and
+     * leaves the effect's volume and wet switch as they are (their steps go on from one cell to the next, see the
+     * reverb below). That the type, the delay and the feedback stay with them is inferred: with the type alone gone, the
+     * sends would play as loud as the dry sound. */
+    const SasCoreState before = s_sas_core;
     memset(&s_sas_core, 0, sizeof(s_sas_core));
     s_sas_core.initialized = 1; s_sas_core.core = A0; s_sas_core.grain = grain;
     s_sas_core.output_mode = output_mode;
     s_sas_core.sample_rate = sample_rate; s_sas_core.effect_type = -1;
-    /* The dry sound alone: PSP-SAS-003 has a voice with full sends play at 0x06fe after an init, so nothing of the send is
-     * added. Whether it is the wet switch or the effect volume that starts at 0 is not measured; here both do. */
-    s_sas_core.effect_l = s_sas_core.effect_r = s_sas_core.effect_wet = 0;
+    if (before.initialized) {
+        s_sas_core.effect_type = before.effect_type;
+        s_sas_core.effect_delay = before.effect_delay; s_sas_core.effect_feedback = before.effect_feedback;
+        s_sas_core.effect_l = before.effect_l; s_sas_core.effect_r = before.effect_r;
+        s_sas_core.effect_wet = before.effect_wet;
+    }
+    /* The first one: PSP-SAS-003 has a voice with full sends play at 0x06fe, so nothing of the send is added. Whether it
+     * is the wet switch or the effect volume that starts at 0 is not measured; here both do. */
     s_sas_core.effect_dry = 1;
     memset(&s_sas_reverb, 0, sizeof(s_sas_reverb));
     s_sas_max_voices = max_voices;

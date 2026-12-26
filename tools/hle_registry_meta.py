@@ -2029,7 +2029,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_cells",
         ],
-        "limitation": "volumes 0 to 0x1000 are stored and others answer 0x80420023; full volume plays as in sas-rev (boot 428); in part of the second run the PSP played about 31/32 of the volume set, which is not reproduced; the volume after an init is inferred",
+        "limitation": "volumes 0 to 0x1000 are stored and others answer 0x80420023; full volume plays as in sas-rev (boot 428); a PSP takes a new volume in steps, up to 0.3 dB lower than set, which is not reproduced; the volume after the first init is inferred, a later one keeps it",
     },
     "h_SasRevVON": {
         "status": "partial",
@@ -2038,7 +2038,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_cells",
         ],
-        "limitation": "the dry switch mutes the dry sound and the wet one what goes into the effect, as in sas-rev-set (boot 430); in four-channel output neither is applied, which is not measured; the switches after an init are inferred",
+        "limitation": "the dry switch mutes the dry sound and the wet one what goes into the effect, as in sas-rev-set (boot 430); in four-channel output neither is applied, which is not measured; the switches after the first init are inferred; a later one switches the dry sound on and keeps the wet switch",
     },
     # sceDmacMemcpy / sceDmacTryMemcpy. The measured contract is implemented and
     # regression-tested through production dispatch: the illegal-size and

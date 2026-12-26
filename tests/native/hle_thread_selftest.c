@@ -62749,6 +62749,35 @@ static void test_sas_reverb_cells(void) {
     sr_hle_test_sas_reset();
 }
 
+/* A second init keeps the effect as the game set it, and switches the dry sound back on (sas-rev-set; the type and the
+ * echo's two values are inferred). An effect that sounds ends.
+ * MUTANT: the init clears the effect's volume, its switch or its type -- no echo. */
+static void test_sas_reverb_over_an_init(void) {
+    CpuState cpu;
+    static int16_t once[2][24u * SAS_MIX_GRAIN];
+    int ok = 1;
+    sas_mix_cell_begin(&cpu);
+    sas_reverb_sound(SR_CLICK);
+    for (int round = 0; round < 2; round++) {
+        ok = ok && sas_mix_init(&cpu, 0u) == 0u;
+        if (!round)
+            ok = ok && sas_voice_do(NID_SAS_REV_TYPE, 6u, 0, 0, 0, 0, 0) == 0u && sas_voice_do(NID_SAS_REV_PARAM, 32u, 64u, 0, 0, 0, 0) == 0u &&
+                 sas_voice_do(NID_SAS_REV_EVOL, 0x0800u, 0x1000u, 0, 0, 0, 0) == 0u && sas_voice_do(NID_SAS_REV_VON, 0u, 1u, 0, 0, 0, 0) == 0u;
+        ok = ok && sas_voice_do(NID_SAS_MIX_SET_VOICE, 0u, SAS_MIX_FLAT, SAS_MIX_VAG_BLOCKS * 16u, 0u, 0, 0) == 0u &&
+             sas_voice_do(NID_SAS_MIX_SET_VOLUME, 0u, 0x1000u, 0x1000u, 0x1000u, 0x1000u, 0) == 0u && sas_mix_envelope(&cpu) == 0u &&
+             sas_adsr_key_on(&cpu) == 0u;
+        for (uint32_t i = 0; i < 24u * SAS_MIX_GRAIN; i++) {
+            if (i % SAS_MIX_GRAIN == 0u) ok = ok && sas_mix_core(&cpu) == 0u;
+            once[round][i] = sas_mix_short(2u * (i % SAS_MIX_GRAIN));
+        }
+    }
+    int same = 1, heard = 0;
+    for (uint32_t i = 34u; i < 24u * SAS_MIX_GRAIN; i++) { same = same && once[0][i] == once[1][i]; heard |= once[0][i] != 0; }
+    expect(ok && once[0][33] == 0 && once[1][33] == 28672, "sas-reverb: a later init switches the dry sound back on");
+    expect(ok && same && heard, "sas-reverb: a later init keeps the effect as it is set, and its old sound ends (inferred)");
+    sr_hle_test_sas_reset();
+}
+
 /* What PSP-SAS-005, -006 and -007 leave open around those cells is this runtime's own (not PSP-measured). */
 static void test_sas_key_beyond_psp_sas_005(void) {
     CpuState cpu;
@@ -91440,6 +91469,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_pause_in_the_key_on_delay();
     test_sas_voice_setter_limits();
     test_sas_reverb_cells();
+    test_sas_reverb_over_an_init();
     test_sas_key_beyond_psp_sas_005();
     test_sas_sound_set_while_playing_is_noted_once();
     test_sas_vag_loop_without_a_start_mark();

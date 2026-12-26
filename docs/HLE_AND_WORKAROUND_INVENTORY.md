@@ -2391,7 +2391,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_init_codes_and_set_grain
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reinit_is_a_fresh_init
 - **`h_SasRevEVOL`** (`sceSas`): `__sceSasRevEVOL` (0xd5a229c9)
-  - Limitation: volumes 0 to 0x1000 are stored and others answer 0x80420023; full volume plays as in sas-rev (boot 428); in part of the second run the PSP played about 31/32 of the volume set, which is not reproduced; the volume after an init is inferred
+  - Limitation: volumes 0 to 0x1000 are stored and others answer 0x80420023; full volume plays as in sas-rev (boot 428); a PSP takes a new volume in steps, up to 0.3 dB lower than set, which is not reproduced; the volume after the first init is inferred, a later one keeps it
   - Evidence: PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the wet volume's effect on the output
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
@@ -2406,7 +2406,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
 - **`h_SasRevVON`** (`sceSas`): `__sceSasRevVON` (0xf983b186)
-  - Limitation: the dry switch mutes the dry sound and the wet one what goes into the effect, as in sas-rev-set (boot 430); in four-channel output neither is applied, which is not measured; the switches after an init are inferred
+  - Limitation: the dry switch mutes the dry sound and the wet one what goes into the effect, as in sas-rev-set (boot 430); in four-channel output neither is applied, which is not measured; the switches after the first init are inferred; a later one switches the dry sound on and keeps the wet switch
   - Evidence: PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the dry and wet switches' effect on the output
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_reverb_cells
