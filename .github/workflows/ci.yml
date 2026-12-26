@@ -2392,7 +2392,7 @@ jobs:
           export PYTHON="$(command -v python)"
           export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"
           log="$RUNNER_TEMP/linux-package-route.log"
-          PYTHONPATH=tools xvfb-run -a -s "-screen 0 1280x800x24" \
+          PYTHONPATH=tools xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
             python -m unittest -v \
             test_player_package_route.TestPlayerPackageRoute.test_build_validates_and_launches_through_the_player \
             2>&1 | tee "$log"
