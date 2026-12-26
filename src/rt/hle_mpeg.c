@@ -1473,6 +1473,14 @@ static void hle_register_mpeg_ring_handlers(void) {
     sr_hle_register(0xb5f6dc87, "sceMpegRingbufferAvailableSize", h_MpegRingbufferAvailable);
     sr_hle_register(0xfe246728, "sceMpegGetAvcAu", h_MpegGetAvcAu);
 }
+static void hle_register_mpeg_stream_handlers(void) {
+    sr_hle_register(0x42560f23, "sceMpegRegistStream", h_MpegRegistStream);
+    sr_hle_register(0x591a4aa2, "sceMpegUnRegistStream", h_MpegUnRegistStream);
+}
+static void hle_register_mpeg_atrac_handlers(void) {
+    sr_hle_register(0xe1ce83a7, "sceMpegGetAtracAu", h_MpegGetAtracAu);
+    sr_hle_register(0x800c44df, "sceMpegAtracDecode", h_MpegAtracDecode);
+}
 static void hle_register_mpeg_stream_size_handlers(void) {
     sr_hle_register(0x611e9e11, "sceMpegQueryStreamSize", h_MpegQueryStreamSize);
     sr_hle_register(0xd7a29f46, "sceMpegRingbufferQueryMemSize", h_MpegRingbufferQueryMemSize);
@@ -1512,6 +1520,11 @@ void sr_hle_test_register_mpeg_ring_handlers(void) {
     hle_register_mpeg_stream_offset_handler();
     hle_register_mpeg_ring_handlers();
 }
+/* The stream registration and ATRAC imports a whole movie needs beside the ring's (#279, #286). */
+void sr_hle_test_register_mpeg_movie_handlers(void) {
+    hle_register_mpeg_stream_handlers();
+    hle_register_mpeg_atrac_handlers();
+}
 /* The ES-buffer and stream-size queries, so the fixture enters them through sr_syscall with the
  * production argument marshalling. */
 void sr_hle_test_register_mpeg_es_handlers(void) {
@@ -1527,8 +1540,7 @@ void hle_register_init_mpeg(void) {
     hle_register_mpeg_init_finish_handlers();
     sr_hle_register(0xc132e22f, "sceMpegQueryMemSize", h_MpegQueryMemSize);
     hle_register_mpeg_create_delete_handlers();
-    sr_hle_register(0x42560f23, "sceMpegRegistStream", h_MpegRegistStream);
-    sr_hle_register(0x591a4aa2, "sceMpegUnRegistStream", h_MpegUnRegistStream);
+    hle_register_mpeg_stream_handlers();
     hle_register_mpeg_stream_offset_handler();
     hle_register_mpeg_stream_size_handlers();
     hle_register_mpeg_ycbcr_handlers();
@@ -1540,10 +1552,9 @@ void hle_register_init_mpeg(void) {
      * through hle_register_mpeg_shared_handlers(). */
     hle_register_mpeg_shared_handlers();
     hle_register_mpeg_ring_handlers();
-    sr_hle_register(0xe1ce83a7, "sceMpegGetAtracAu", h_MpegGetAtracAu);
+    hle_register_mpeg_atrac_handlers();
     hle_register_mpeg_avc_decode_handler();
     hle_register_mpeg_userdata_handlers();
-    sr_hle_register(0x800c44df, "sceMpegAtracDecode", h_MpegAtracDecode);
     hle_register_mpeg_es_buffer_handlers();
 }
 #endif
