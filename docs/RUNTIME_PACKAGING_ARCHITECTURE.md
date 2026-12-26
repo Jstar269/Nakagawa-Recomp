@@ -188,6 +188,15 @@ required generated-code output, and any line in it other than a comment, a unit 
 unit's level refuses the build before Make reads it. `build-report.json` lists each such unit
 under `optimization.fallback_units`, with the level the rest compiled at. These are the only
 compile flags that differ between units.
+
+Codegen checks every unit before it writes the first one (#4967). At the top level a unit may
+hold only what the unit writer knows: a function definition, its closing brace, an LLVM body's
+declaration and blank lines. Anything else stops the run as `GENERATED_UNIT_UNKNOWN_CONSTRUCT`,
+because a unit cut near it could separate a body from something it needs. Each body the translation
+emitted must be in exactly one unit; `GENERATED_UNIT_BODY_MISSING`, `GENERATED_UNIT_BODY_REPEATED`
+and `GENERATED_UNIT_BODY_UNKNOWN` name the bodies that are not. A refused run replaces no file of
+the run before it. After a good run codegen deletes every higher-numbered chunk that an earlier,
+longer run left, since Make links each `<game>_recomp_<n>.c` it finds.
 Current Make recipes cannot transport whitespace or shell-sensitive characters
 in bound paths. Inputs at such paths are copied byte-for-byte into
 `<output-dir>/staged-inputs/` (hashes are unchanged); staged guest PRX modules are
@@ -564,7 +573,8 @@ What the player does (it suggests a rebuild and never forces one):
   at the next start while outdated games remain.
 * Each outdated card says "Built by an older Nakagawa. Rebuild for the latest
   fixes.", and the title page offers Rebuild beside PLAY. PLAY asks once a
-  session (Rebuild now or Play anyway); Play anyway launches as before.
+  session (Rebuild now or Play anyway); Play anyway launches as before. PLAY pressed
+  before the first scan has ended starts the game without asking.
 * Rebuild all queues the outdated games in the build queue, which builds one
   game at a time, behind whatever the user is doing, through the same package
   builder as BUILD GAME. On Windows, after the tools finish installing, a queued build stays in the background.
