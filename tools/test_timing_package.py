@@ -382,25 +382,28 @@ class TestRefusalsByName(unittest.TestCase):
     def test_a_boundary_takes_no_note(self) -> None:
         pkg = self._pkg()
         pkg["logic"]["intervals"][0]["boundary"]["note"] = "x"
-        self._refused("unknown_key", lambda: tp.check_core_package(pkg))
+        with self.assertRaisesRegex(ep.EnhancementPackageError, "Unknown properties forbidden in boundary"):
+            tp.check_core_package(pkg)
 
     def test_a_site_missing_a_required_key_is_refused(self) -> None:
         pkg = self._pkg()
         del pkg["sites"][0]["stock_digest"]
-        self._refused("unknown_key", lambda: tp.check_core_package(pkg))
+        with self.assertRaisesRegex(ep.EnhancementPackageError, "Missing required property 'stock_digest'"):
+            tp.check_core_package(pkg)
 
     def test_duplicate_site_ids_are_refused(self) -> None:
         first = site("C", "count", function="syn_fn", insn_offset=0, stock_digest="0" * 64, bound="first_at")
-        self._refused("unknown_key", lambda: tp.check_core_package(self._pkg(sites=[first, dict(first)])))
+        with self.assertRaisesRegex(ep.EnhancementPackageError, "duplicate site id 'C'"):
+            tp.check_core_package(self._pkg(sites=[first, dict(first, insn_offset=4)]))
 
     def test_a_field_type_names_an_integer_field(self) -> None:
         pkg = self._pkg()
         pkg["sites"][0]["field_type"] = "u64"
-        self._refused("unknown_key", lambda: tp.check_core_package(pkg))
+        with self.assertRaisesRegex(ep.EnhancementPackageError, "field_type must be one of"):
+            tp.check_core_package(pkg)
 
-    def test_a_probability_site_may_choose_the_one_shot_model(self) -> None:
-        pkg = self._pkg(sites=[site("P", "probability", function="f", insn_offset=0, stock_digest="0" * 64,
-                                   model="one_shot")])
+    def test_a_one_shot_probability_is_a_transform_of_its_own(self) -> None:
+        pkg = self._pkg(sites=[site("P", "probability_once", function="f", insn_offset=0, stock_digest="0" * 64)])
         tp.check_core_package(pkg)
 
     def test_word_count_two_is_accepted(self) -> None:
@@ -410,8 +413,8 @@ class TestRefusalsByName(unittest.TestCase):
 
     def test_target_interval_true_is_not_the_target(self) -> None:
         logic = self._pkg()["logic"]
-        self._refused("target_interval",
-                      lambda: tp.check_core_package(self._pkg(logic=dict(logic, target_interval=True))))
+        with self.assertRaisesRegex(ep.EnhancementPackageError, "target_interval must be 1"):
+            tp.check_core_package(self._pkg(logic=dict(logic, target_interval=True)))
 
 
 class TestEdgesOfTheRules(unittest.TestCase):
@@ -526,12 +529,14 @@ class TestEdgesOfTheRules(unittest.TestCase):
                 tp.check_core_package(pkg)
 
     def test_stock_interval_range_ends_at_eight(self) -> None:
-        top = _package(tp.STOCK_INTERVAL_MAX, [])
+        top = _package(tp.STOCK_INTERVAL_MAX, [_code_site("C", "count", 0, bound="first_at",
+                                                          stock_digest="0" * 64)])
         self.assertEqual(tp.stock_interval(tp.check_core_package(top)), 8)
         self.assertEqual(tp.PhaseCounter(8).rate, 8)
         over = copy.deepcopy(top)
         over["logic"]["intervals"][0]["stock_interval"] = 9
-        self._refused("stock_interval_range", lambda: tp.check_core_package(over))
+        with self.assertRaisesRegex(ep.EnhancementPackageError, r"intervals\[0\]\.stock_interval"):
+            tp.check_core_package(over)
 
     def test_a_note_is_at_most_160_characters(self) -> None:
         pkg = _package(3, [site("C", "count", function="f", insn_offset=0, stock_digest="0" * 64,
@@ -539,14 +544,15 @@ class TestEdgesOfTheRules(unittest.TestCase):
         pkg["sites"][0]["note"] = "n" * 160
         tp.check_core_package(pkg)
         pkg["sites"][0]["note"] = "n" * 161
-        self._refused("note_length", lambda: tp.check_core_package(pkg))
+        with self.assertRaisesRegex(ep.EnhancementPackageError, r"sites\[0\]\.note"):
+            tp.check_core_package(pkg)
 
     def test_wait_interval_takes_an_ori(self) -> None:
         ori_wait = 0x34000000 | 3   # ori v0, $zero, 3
         self.assertEqual(plan("wait_interval", ori_wait, 3), {"kind": "word", "word": 0x34000000 | 1})
 
-    def test_gate_takes_a_jalr(self) -> None:
-        self.assertEqual(plan("gate", 0x0320F809, 2), {"kind": "gate", "period": 2, "phase": 0})  # jalr ra, t9
+    def test_gate_refuses_a_jalr(self) -> None:
+        self._refused("instruction_class", lambda: plan("gate", 0x0320F809, 2))   # jalr ra, t9
 
     def test_gate_takes_an_add_s_whose_sources_are_the_same(self) -> None:
         add_s_f3_f2_f2 = 0x46000000 | (2 << 16) | (3 << 11) | (2 << 6)   # add.s f3, f2, f2
@@ -834,7 +840,7 @@ class TestResolverAndDelegation(unittest.TestCase):
 
     def test_an_integer_split_plans_natively(self) -> None:
         pkg = _v2_form_package(2)
-        pkg["sites"][1] = _code_site("C2", "step", 0x04, integer_split=True)
+        pkg["sites"][1] = _code_site("C2", "step", 0x04, split=True)
         words = dict(V1_FORM_WORDS)
         words[0x2004] = ADDIU_ACC | 6
         self.assertFalse(_resolve(pkg, words, TABLE)["delegated"])
@@ -853,9 +859,12 @@ class TestResolverAndDelegation(unittest.TestCase):
         self.assertTrue(got["delegated"])
 
     def test_two_sites_at_one_address_are_refused(self) -> None:
-        pkg = _package(3, [_code_site("A", "count", 0x00, bound="first_at"), _code_site("B", "step", 0x00)])
+        # The format refuses one function and offset twice; syn_loop + 0x1000 is syn_fn + 0 by another name.
+        pkg = _package(3, [_code_site("A", "count", 0x00, bound="first_at"),
+                           dict(_code_site("B", "count", 0x1000, bound="first_at"), function="syn_loop")])
+        words = {0x2000: SLTI_45, 0x3000: SLTI_45}   # 0x3000: where the helper takes B's digest from
         with self.assertRaisesRegex(ep.EnhancementPackageError, "Duplicate resolved instruction address"):
-            _resolve(pkg, {0x2000: SLTI_45})
+            _resolve(pkg, words)
 
     def test_a_u16_data_site_may_start_at_offset_two(self) -> None:
         element = TABLE[2:6]
