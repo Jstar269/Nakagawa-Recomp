@@ -112,6 +112,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_NET_ARGS 230
 #define HLE_CASE_USER_MISC 231
 #define HLE_CASE_UTILITY_ARGS 232
+#define HLE_CASE_IMPOSE_LANGUAGE 233
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -265,6 +266,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-utility-args"
 #define HLE_TEST_ID "PSP-HLE-UTILITY-ARGS-001"
 #define HLE_LOG "host0:/hle_utility_args_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_IMPOSE_LANGUAGE
+#define HLE_CAMPAIGN_ID "hle-impose-language"
+#define HLE_TEST_ID "PSP-HLE-IMPOSE-LANG-001"
+#define HLE_LOG "host0:/hle_impose_language_log.txt"
 #else
 #error probe_hle_measure.c has no family for this PSP_ORACLE_CASE
 #endif
@@ -8443,9 +8448,9 @@ static int hle_run(void)
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_NET_ARGS || PSP_ORACLE_CASE == HLE_CASE_USER_MISC || \
-    PSP_ORACLE_CASE == HLE_CASE_UTILITY_ARGS
+    PSP_ORACLE_CASE == HLE_CASE_UTILITY_ARGS || PSP_ORACLE_CASE == HLE_CASE_IMPOSE_LANGUAGE
 
-/* #6094: three cases that share one way to run. The calls run on a worker thread, and the main
+/* #6094: four cases that share one way to run. The calls run on a worker thread, and the main
    thread waits for it with a timeout, so a call that never returns ends the case and is named by the
    last step marker. Every row is written as soon as its calls are done. Rows that were not reached are
    written as SKIP by the main thread, so the shape is fixed. Rows hold raw return words. */
@@ -8482,7 +8487,7 @@ __attribute__((unused)) static uintptr_t hle_arg_address(uintptr_t function)
     return address;
 }
 
-static void hle_arg_fill(uint32_t *out, uint32_t words)
+__attribute__((unused)) static void hle_arg_fill(uint32_t *out, uint32_t words)
 {
     for (uint32_t i = 0; i < words; i++) {
         out[i] = HLE_SENTINEL;
@@ -8894,8 +8899,8 @@ static int hle_run(void)
 #if PSP_ORACLE_CASE == HLE_CASE_USER_MISC
 
 /* Small user calls of #6094. No row holds anything of the console or its owner: the console ID is
-   never recorded, only how many bytes the call writes; the date and the menu language only as the
-   answers to yes/no questions.
+   never recorded, only how many bytes the call writes; the date only as the answers to yes/no
+   questions.
 
    Rows:
    - misc-psid (4): sceOpenPSIDGetOpenPSID twice, into buffers of 32 bytes filled with 0x5A and with
@@ -8909,20 +8914,10 @@ static int hle_run(void)
    - misc-rename (9): in ms0:/NKRENAME1, a folder this case makes (SKIP when it is there already) and
      removes: the folder's and the two files' creation; a rename to a free name; to a taken name; of a
      missing file; to a path that names another folder; and whether the file then is in its own folder.
-   - misc-rename-cleanup (4): the removal of both files and the folder, and a stat of the folder after.
-   - misc-impose-same (4): sceImposeGetLanguageMode; sceImposeSetLanguageMode with the values read;
-     Get again; 1 when nothing changed.
-   - misc-impose-other (6): Set with another language and the same button; Get; 1 when the language
-     read back is the one set; 1 when the button is the same; Set with the first values; 1 when Get
-     then gives them.
-   - misc-impose-range (12), last: the same with language 12, language -1, button 2 and button -1:
-     each Set's return, 1 when Get gives back what was set, and 1 when the first values are back.
-   The language and button are those a game sets for the HOME menu while it runs; the console's own
-   settings are not touched, and the first values are put back after every cell. */
+   - misc-rename-cleanup (4): the removal of both files and the folder, and a stat of the folder after. */
 
 #include <pspopenpsid.h>
 #include <psputils.h>
-#include <pspimpose.h>
 #include <sys/time.h>
 #include <time.h>
 
@@ -8931,8 +8926,7 @@ static int hle_run(void)
 
 static const HleArgRow k_misc_rows[] = {
     {"misc-psid", 4u}, {"misc-printf", 3u}, {"misc-time", 9u}, {"misc-rename", 9u},
-    {"misc-rename-cleanup", 4u}, {"misc-impose-same", 4u}, {"misc-impose-other", 6u},
-    {"misc-impose-range", 12u},
+    {"misc-rename-cleanup", 4u},
 };
 #define HLE_MISC_ROWS ((uint32_t)(sizeof(k_misc_rows) / sizeof(k_misc_rows[0])))
 
@@ -9037,71 +9031,6 @@ static void hle_misc_rename(void)
     hle_arg_row(k_misc_rows, w[2], w);
 }
 
-static int s_misc_lang, s_misc_button;
-
-static uint32_t hle_misc_get_is(int lang, int button)
-{
-    int l = (int)HLE_SENTINEL, b = (int)HLE_SENTINEL;
-    const int rc = sceImposeGetLanguageMode(&l, &b);
-    return rc >= 0 && l == lang && b == button ? 1u : 0u;
-}
-
-/* The first values again; 1 when Get gives them. */
-static uint32_t hle_misc_put_back(void)
-{
-    (void)sceImposeSetLanguageMode(s_misc_lang, s_misc_button);
-    return hle_misc_get_is(s_misc_lang, s_misc_button);
-}
-
-static void hle_misc_impose(void)
-{
-    uint32_t w[12];
-    s_misc_lang = s_misc_button = (int)HLE_SENTINEL;
-    hle_step("misc-impose-get");
-    w[0] = (uint32_t)sceImposeGetLanguageMode(&s_misc_lang, &s_misc_button);
-    if ((int)w[0] < 0 || s_misc_lang < 0 || s_misc_lang > 11 || s_misc_button < 0 || s_misc_button > 1) {
-        return;   /* values that could not be put back are not changed; the rows are SKIP */
-    }
-    hle_step("misc-impose-same");
-    w[1] = (uint32_t)sceImposeSetLanguageMode(s_misc_lang, s_misc_button);
-    int l = (int)HLE_SENTINEL, b = (int)HLE_SENTINEL;
-    w[2] = (uint32_t)sceImposeGetLanguageMode(&l, &b);
-    w[3] = l == s_misc_lang && b == s_misc_button ? 1u : 0u;
-    hle_arg_row(k_misc_rows, w[1], w);
-    if (!w[3]) {
-        return;
-    }
-
-    const int other = s_misc_lang == 1 ? 0 : 1;
-    l = b = (int)HLE_SENTINEL;
-    hle_step("misc-impose-other");
-    w[0] = (uint32_t)sceImposeSetLanguageMode(other, s_misc_button);
-    w[1] = (uint32_t)sceImposeGetLanguageMode(&l, &b);
-    w[4] = (uint32_t)sceImposeSetLanguageMode(s_misc_lang, s_misc_button);
-    w[2] = l == other ? 1u : 0u;
-    w[3] = b == s_misc_button ? 1u : 0u;
-    w[5] = hle_misc_get_is(s_misc_lang, s_misc_button);
-    hle_arg_row(k_misc_rows, w[0], w);
-    if (!w[5]) {
-        return;
-    }
-
-    const int cells[4][2] = {
-        {12, s_misc_button}, {-1, s_misc_button}, {s_misc_lang, 2}, {s_misc_lang, -1},
-    };
-    hle_arg_fill(w, 12u);
-    for (uint32_t i = 0; i < 4u; i++) {
-        hle_step("misc-impose-range");
-        w[i * 3u] = (uint32_t)sceImposeSetLanguageMode(cells[i][0], cells[i][1]);
-        w[i * 3u + 1u] = hle_misc_get_is(cells[i][0], cells[i][1]);
-        w[i * 3u + 2u] = hle_misc_put_back();
-        if (!w[i * 3u + 2u]) {
-            break;
-        }
-    }
-    hle_arg_row(k_misc_rows, w[0], w);
-}
-
 static int hle_misc_measure(SceSize args, void *argp)
 {
     (void)args;
@@ -9116,7 +9045,6 @@ static int hle_misc_measure(SceSize args, void *argp)
     hle_arg_row(k_misc_rows, w[0], w);
     hle_misc_time();
     hle_misc_rename();
-    hle_misc_impose();
     return 0;
 }
 
@@ -9131,6 +9059,111 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_USER_MISC */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_IMPOSE_LANGUAGE
+
+/* #6094: sceImposeSetLanguageMode, the language and the confirm button a game sets for the HOME menu
+   while it runs. This is the only call of these cases that sets something, so it is a case of its own.
+   The first values are put back after every cell, before anything is written to the host, and the case
+   goes on only when Get gives them again. The owner's language is not recorded: rows say 1 or 0.
+
+   Rows:
+   - impose-same (4): Get; Set with the values read; Get again; 1 when nothing changed. SKIP, and the rest
+     with it, when the values read could not be put back (a language over 11 or a button over 1).
+   - impose-other (6): Set with another language and the same button; Get; 1 when the language read back
+     is the one set; 1 when the button is the same; Set with the first values; 1 when Get gives them.
+   - impose-range (12), last: the same with language 12, language -1, button 2 and button -1: each Set's
+     return, 1 when Get gives back what was set, and 1 when the first values are back. */
+
+#include <pspimpose.h>
+
+#define HLE_IMPOSE_WAIT_US 20000000u
+
+static const HleArgRow k_impose_rows[] = {
+    {"impose-same", 4u}, {"impose-other", 6u}, {"impose-range", 12u},
+};
+#define HLE_IMPOSE_ROWS ((uint32_t)(sizeof(k_impose_rows) / sizeof(k_impose_rows[0])))
+
+static int s_impose_lang, s_impose_button;
+
+static uint32_t hle_impose_get_is(int lang, int button)
+{
+    int l = (int)HLE_SENTINEL, b = (int)HLE_SENTINEL;
+    const int rc = sceImposeGetLanguageMode(&l, &b);
+    return rc >= 0 && l == lang && b == button ? 1u : 0u;
+}
+
+/* The first values again; 1 when Get gives them. */
+static uint32_t hle_impose_put_back(void)
+{
+    (void)sceImposeSetLanguageMode(s_impose_lang, s_impose_button);
+    return hle_impose_get_is(s_impose_lang, s_impose_button);
+}
+
+static int hle_impose_measure(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    uint32_t w[12];
+    s_impose_lang = s_impose_button = (int)HLE_SENTINEL;
+    hle_step("impose-get");
+    w[0] = (uint32_t)sceImposeGetLanguageMode(&s_impose_lang, &s_impose_button);
+    if ((int)w[0] < 0 || s_impose_lang < 0 || s_impose_lang > 11 || s_impose_button < 0 || s_impose_button > 1) {
+        return 0;   /* values that could not be put back are not changed; the rows are SKIP */
+    }
+    hle_step("impose-same");
+    w[1] = (uint32_t)sceImposeSetLanguageMode(s_impose_lang, s_impose_button);
+    int l = (int)HLE_SENTINEL, b = (int)HLE_SENTINEL;
+    w[2] = (uint32_t)sceImposeGetLanguageMode(&l, &b);
+    w[3] = l == s_impose_lang && b == s_impose_button ? 1u : 0u;
+    hle_arg_row(k_impose_rows, w[1], w);
+    if (!w[3]) {
+        return 0;
+    }
+
+    const int other = s_impose_lang == 1 ? 0 : 1;
+    l = b = (int)HLE_SENTINEL;
+    hle_step("impose-other");
+    w[0] = (uint32_t)sceImposeSetLanguageMode(other, s_impose_button);
+    w[1] = (uint32_t)sceImposeGetLanguageMode(&l, &b);
+    w[4] = (uint32_t)sceImposeSetLanguageMode(s_impose_lang, s_impose_button);
+    w[2] = l == other ? 1u : 0u;
+    w[3] = b == s_impose_button ? 1u : 0u;
+    w[5] = hle_impose_get_is(s_impose_lang, s_impose_button);
+    hle_arg_row(k_impose_rows, w[0], w);
+    if (!w[5]) {
+        return 0;
+    }
+
+    const int cells[4][2] = {
+        {12, s_impose_button}, {-1, s_impose_button}, {s_impose_lang, 2}, {s_impose_lang, -1},
+    };
+    hle_arg_fill(w, 12u);
+    for (uint32_t i = 0; i < 4u; i++) {
+        hle_step("impose-range");
+        w[i * 3u] = (uint32_t)sceImposeSetLanguageMode(cells[i][0], cells[i][1]);
+        w[i * 3u + 1u] = hle_impose_get_is(cells[i][0], cells[i][1]);
+        w[i * 3u + 2u] = hle_impose_put_back();
+        if (!w[i * 3u + 2u]) {
+            break;
+        }
+    }
+    hle_arg_row(k_impose_rows, w[0], w);
+    return 0;
+}
+
+static int hle_run(void)
+{
+    const int measured = hle_arg_worker("nk_impose", hle_impose_measure, HLE_IMPOSE_WAIT_US);
+    hle_arg_skip_to(k_impose_rows, HLE_IMPOSE_ROWS);
+    if (measured < 0) {
+        hle_arg_unsafe("impose-unsafe-worker-still-runs");
+    }
+    return measured == 1;
+}
+
+#endif /* HLE_CASE_IMPOSE_LANGUAGE */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_UTILITY_ARGS

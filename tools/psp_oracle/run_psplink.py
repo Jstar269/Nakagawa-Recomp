@@ -331,11 +331,12 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     # hle-adhoc-pdp ends itself: its watchdogs allow the measuring worker 90 s and the teardown
     # worker 30 s; stopping it earlier would leave its sockets open and the net modules loaded.
     "hle-adhoc-pdp": 240,
-    # #6094's three cases end themselves: their watchdogs allow 80 s, 40 s and 40 s. Stopping one earlier
+    # #6094's four cases end themselves: their watchdogs allow 80, 40, 40 and 20 s. Stopping one earlier
     # could leave a net library running, the menu language changed or a dialog reading its block.
     "hle-net-args": 120,
     "hle-user-misc": 60,
     "hle-utility-args": 60,
+    "hle-impose-language": 60,
 }
 
 

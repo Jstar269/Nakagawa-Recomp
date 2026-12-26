@@ -2087,8 +2087,8 @@ _register_campaign_probe(
     "hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", HLE_ADHOCCTL_SWITCH_ROWS,
 )
 
-# hle-net-args, hle-user-misc and hle-utility-args (230 to 232, probe_hle_measure.c): #6094's user calls. Every
-# row is emitted on every run (SKIP rows keep the shape); the parser checks no PSP value.
+# hle-net-args, hle-user-misc, hle-utility-args and hle-impose-language (230 to 233, probe_hle_measure.c):
+# #6094's user calls. Every row is emitted on every run (SKIP rows keep the shape); the parser checks no PSP value.
 HLE_NET_ARGS_ROWS = (
     ("netarg-switch-begin", 2), ("netarg-load", 2), ("netarg-ether-preinit", 3), ("netarg-init", 2),
     ("netarg-ether-0", 3), ("netarg-ether-1", 3), ("netarg-ether-2", 3), ("netarg-ether-3", 3),
@@ -2101,7 +2101,6 @@ HLE_NET_ARGS_ROWS = (
 _register_campaign_probe("hle-net-args", "PSP-HLE-NET-ARGS-001", HLE_NET_ARGS_ROWS)
 HLE_USER_MISC_ROWS = (
     ("misc-psid", 4), ("misc-printf", 3), ("misc-time", 9), ("misc-rename", 9), ("misc-rename-cleanup", 4),
-    ("misc-impose-same", 4), ("misc-impose-other", 6), ("misc-impose-range", 12),
 )
 _register_campaign_probe("hle-user-misc", "PSP-HLE-USER-MISC-001", HLE_USER_MISC_ROWS)
 HLE_UTILITY_ARGS_ROWS = (
@@ -2111,6 +2110,8 @@ HLE_UTILITY_ARGS_ROWS = (
     ("utilarg-size-sharing", 9), ("utilarg-opened", 2),
 )
 _register_campaign_probe("hle-utility-args", "PSP-HLE-UTILITY-ARGS-001", HLE_UTILITY_ARGS_ROWS)
+HLE_IMPOSE_LANGUAGE_ROWS = (("impose-same", 4), ("impose-other", 6), ("impose-range", 12))
+_register_campaign_probe("hle-impose-language", "PSP-HLE-IMPOSE-LANG-001", HLE_IMPOSE_LANGUAGE_ROWS)
 
 # hle-adhoc-pdp (207, probe_hle_measure.c): #4740's lone-console ad hoc PDP sockets, built on
 # case 204's two workers. The group is created before the address is read: a PSP has no local

@@ -30,9 +30,9 @@
    (hle-utility-attended-gamedata) the gamedata install dialog's four calls.
    Case 204 (hle-adhocctl-switch) declares the net module pair and no dialog call.
    Case 207 (hle-adhoc-pdp) declares the same net module pair and no dialog call.
-   Case 230 (hle-net-args) declares that pair too. Case 231 (hle-user-misc) declares no more sceUtility
-   call, and the language pair of sceImpose, which the PSPSDK has no user stubs for. Case 232
-   (hle-utility-args) declares the four calls of all six dialogs; it passes only sizes no dialog accepts.
+   Case 230 (hle-net-args) declares that pair too. Cases 231 (hle-user-misc) and 233
+   (hle-impose-language) declare no more sceUtility call; 233 has the language pair of sceImpose, which the
+   PSPSDK has no user stubs for. Case 232 (hle-utility-args) declares the four calls of all six dialogs; it passes only sizes no dialog accepts.
    The Makefile pins each build to exactly its sceUtility set (--exact-library). Each NID
    is the first four bytes, little-endian, of SHA-1 of the export name, and each matches
    src/rt/nid_names.h. */
@@ -165,7 +165,7 @@
     IMPORT_FUNC  "sceUtility", 0x7853182D, nkUtilGameSharingUpdate
     IMPORT_FUNC  "sceUtility", 0xEFC6F80F, nkUtilGameSharingShutdownStart
 #endif
-#if PSP_ORACLE_CASE == 231
+#if PSP_ORACLE_CASE == 233
 
     IMPORT_START "sceImpose", 0x40010000
     IMPORT_FUNC  "sceImpose", 0x24FD7BCF, sceImposeGetLanguageMode

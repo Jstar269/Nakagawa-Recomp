@@ -285,12 +285,15 @@ else ifeq ($(CASE),hle-nickname-limit)
 CASE_ID = 164
 # 230-232: #6094's user calls (probe_hle_measure.c): sceNet's address text and the ad hoc control
 # library's Init, handlers and Term with no connection; small user calls; and the dialogs' refusals.
+# 233: the HOME menu's language and button, set and put back.
 else ifeq ($(CASE),hle-net-args)
 CASE_ID = 230
 else ifeq ($(CASE),hle-user-misc)
 CASE_ID = 231
 else ifeq ($(CASE),hle-utility-args)
 CASE_ID = 232
+else ifeq ($(CASE),hle-impose-language)
+CASE_ID = 233
 # 106-108: the HLE issue cells (probe_hle_issues.c). 106 is the #356 model-getter and
 # #326 vrnd carry / vscmp batch; 107 the #325 interrupt and timer delivery cells; 108 the
 # #326 VFPU form words (vh2f, vuc2i, vsocp, vwbn, vrndf1/2).
@@ -797,6 +800,9 @@ TARGET = $(BUILD_DIR)/hle_net_args
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
 else ifeq ($(CASE),hle-user-misc)
 TARGET = $(BUILD_DIR)/hle_user_misc
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
+else ifeq ($(CASE),hle-impose-language)
+TARGET = $(BUILD_DIR)/hle_impose_language
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
 else ifeq ($(CASE),hle-utility-args)
 TARGET = $(BUILD_DIR)/hle_utility_args
@@ -1318,16 +1324,24 @@ USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetApctl --forbid-library sceN
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetResolver --forbid-library sceHttp --forbid-library sceSsl
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser --forbid-library sceOpenPSID
 endif
-# hle-user-misc (231): the language pair of sceImpose, the console ID call (its bytes are never
-# recorded), and the CRT's two sceUtility calls. No net, registry or disc call.
+# hle-user-misc (231): the console ID call (its bytes are never recorded) and the CRT's two sceUtility
+# calls. No net, registry, disc or menu setting call.
 ifeq ($(CASE),hle-user-misc)
 LIBS += -lpspopenpsid
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343
-USER_MODE_IMPORT_GATE_ARGS += --exact-library sceImpose=0x24FD7BCF,0x36AA6E91
-USER_MODE_IMPORT_GATE_ARGS += --exact-library sceOpenPSID=0xC69BEBCE
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceOpenPSID=0xC69BEBCE --forbid-library sceImpose
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNet --forbid-library sceNetApctl --forbid-library sceNetAdhoc
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhocctl --forbid-library sceReg --forbid-library sceUmdUser
+endif
+# hle-impose-language (233): the language pair of sceImpose and the CRT's two sceUtility calls.
+ifeq ($(CASE),hle-impose-language)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceImpose=0x24FD7BCF,0x36AA6E91
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNet --forbid-library sceNetApctl --forbid-library sceNetAdhoc
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhocctl --forbid-library sceReg --forbid-library sceUmdUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceOpenPSID
 endif
 # hle-utility-args (232): the four calls of the six dialogs, which get only sizes they refuse. No net
 # module, disc or registry call.
