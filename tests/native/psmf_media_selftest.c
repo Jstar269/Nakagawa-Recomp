@@ -40,7 +40,12 @@
 #include "perf.h"
 #include "iso.h"
 #include "videorec.h"
+/* The guest time mpeg.c reads, which a case moves on (test_mpeg_slow_reader). */
+static uint64_t s_media_vtime_us;
+static uint64_t media_vtime_us(void) { return s_media_vtime_us; }
+#define sched_vtime_us media_vtime_us
 #include "mpeg.c"
+#undef sched_vtime_us
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -109,6 +114,147 @@ static void flight_media_test_milestone(uint32_t stage, uint32_t arg1,
     (void)stage; (void)arg1; (void)arg2; (void)arg3;
     SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_MEDIA, SR_FLIGHT_KIND_MEDIA_TEST_MILESTONE,
                            stage, arg1, arg2, arg3);
+}
+
+#if defined(SR_H264_FFMPEG)              /* main selects FFmpeg when the build has it */
+extern const SrH264Backend sr_h264_ffmpeg_backend;
+static const SrH264Backend *s_sp_platform = &sr_h264_ffmpeg_backend;
+#elif defined(_WIN32)
+extern const SrH264Backend sr_h264_mf_backend;
+static const SrH264Backend *s_sp_platform = &sr_h264_mf_backend;
+#else
+static const SrH264Backend *s_sp_platform = NULL;
+#endif
+
+/* ---- a decoder that holds a group back (--hold-groups) ----------------------------------------
+ *
+ * Media Foundation, the decoder of Windows, gives none of a group's pictures before the next group's first unit is
+ * there or the decoder is drained, and holds 16 at most (counted on Windows 11 with the 64x64 streams of this
+ * file: of 24 units in groups of 8 the first picture came after 9, 16 before the drain and 8 after it; a group of
+ * 24 gave its first after 17).  This one does the same with the build's own decoder, so the whole selftest runs a second time
+ * with it on any host.  A stream whose SPS names its reorder depth (max_num_reorder_frames) is held back by
+ * that many units only: Media Foundation passes test_player_decoder_reorder_keeps_picture_time, whose stream
+ * names 1, with a player that could not wait for a group. */
+enum { HG_MOST = 16, HG_DECODERS = 16 };
+typedef struct { uint8_t *data; SrH264AccessUnit au; int idr; } HgUnit;
+typedef struct { int failed, drained, named; uint32_t depth, frames, count, cap; HgUnit *unit; } HgQueue;
+static HgQueue s_hg[HG_DECODERS];
+static const SrH264Backend *s_hg_inner;
+
+static HgQueue *hg_get(int id) { return id >= 0 && id < HG_DECODERS ? &s_hg[id] : NULL; }
+static void hg_clear(int id) {
+    HgQueue *q = hg_get(id);
+    if (!q) return;
+    for (uint32_t i = 0; i < q->count; i++) free(q->unit[i].data);
+    free(q->unit);
+    memset(q, 0, sizeof(*q));
+}
+static int hg_create(void) {
+    const int id = s_hg_inner->create();
+    if (id >= HG_DECODERS) { s_hg_inner->destroy(id); return -1; }
+    hg_clear(id);
+    return id;
+}
+static void hg_destroy(int id) { hg_clear(id); s_hg_inner->destroy(id); }
+static int hg_reset(int id) { hg_clear(id); return s_hg_inner->reset(id); }
+/* The bits of an SPS up to its bitstream restriction (7.3.2.1.1 and E.1.1), for the baseline and main profiles. */
+typedef struct { const uint8_t *d; uint32_t size, at; } HgBits;
+static uint32_t hg_u(HgBits *b, int n) {
+    uint32_t v = 0u;
+    for (; n > 0; n--, b->at++)
+        v = v << 1 | (b->at / 8u < b->size ? (uint32_t)(b->d[b->at / 8u] >> (7u - b->at % 8u)) & 1u : 0u);
+    return v;
+}
+static uint32_t hg_ue(HgBits *b) {
+    int zeros = 0;
+    while (zeros < 31 && b->at / 8u < b->size && !hg_u(b, 1)) zeros++;
+    return (1u << zeros) - 1u + hg_u(b, zeros);
+}
+static void hg_named_depth(HgQueue *q, const uint8_t *nal, uint32_t size) {
+    uint8_t rbsp[256];
+    uint32_t n = 0, zeros = 0;
+    for (uint32_t i = 0; i < size && n < sizeof(rbsp); i++) {
+        if (zeros >= 2u && nal[i] == 3u) { zeros = 0; continue; }
+        zeros = nal[i] ? 0u : zeros + 1u;
+        rbsp[n++] = nal[i];
+    }
+    HgBits b = {rbsp, n, 24u};
+    q->named = 0;
+    (void)hg_ue(&b); (void)hg_ue(&b);                       /* id, log2_max_frame_num_minus4 */
+    const uint32_t order = hg_ue(&b);
+    if (order == 1u) return;
+    if (order == 0u) (void)hg_ue(&b);
+    (void)hg_ue(&b); (void)hg_u(&b, 1); (void)hg_ue(&b); (void)hg_ue(&b);
+    if (!hg_u(&b, 1)) (void)hg_u(&b, 1);
+    (void)hg_u(&b, 1);
+    if (hg_u(&b, 1)) for (int i = 0; i < 4; i++) (void)hg_ue(&b);
+    if (!hg_u(&b, 1) || hg_u(&b, 9) != 1u) return;          /* no VUI, or more in it than the test streams have */
+    (void)hg_u(&b, 1);
+    for (int i = 0; i < 4; i++) (void)hg_ue(&b);
+    q->depth = hg_ue(&b);
+    q->frames = hg_ue(&b);
+    q->named = 1;
+}
+static int hg_submit(int id, const SrH264AccessUnit *au) {
+    HgQueue *q = hg_get(id);
+    if (!q || q->failed || q->drained) return -1;
+    if (!au || !au->data || au->size < 4u || au->data[0] || au->data[1] || (au->data[2] != 1u && (au->data[2] || au->data[3] != 1u)) ||
+        (au->has_pts != 0 && au->has_pts != 1) || (au->has_pts && !sr_h264_pts_in_range(au->pts))) {
+        if (au && au->data && au->size && (au->has_pts == 0 || au->has_pts == 1)) q->failed = 1;
+        return -1;
+    }
+    if (q->count == q->cap) {
+        const uint32_t cap = q->cap ? 2u * q->cap : 32u;
+        HgUnit *grown = (HgUnit *)realloc(q->unit, cap * sizeof(*grown));
+        if (!grown) return -1;
+        q->unit = grown;
+        q->cap = cap;
+    }
+    HgUnit *u = &q->unit[q->count];
+    u->data = (uint8_t *)malloc(au->size);
+    if (!u->data) return -1;
+    memcpy(u->data, au->data, au->size);
+    u->au = *au;
+    u->au.data = u->data;
+    u->idr = 0;
+    for (uint32_t i = 0; i + 3u < au->size && !u->idr; i++) {
+        if (au->data[i] || au->data[i + 1u] || au->data[i + 2u] != 1u) continue;
+        const unsigned type = au->data[i + 3u] & 0x1fu;
+        if (type == 7u) hg_named_depth(q, au->data + i + 4u, au->size - i - 4u);
+        if (type >= 1u && type <= 4u) break;
+        u->idr = type == 5u;
+    }
+    q->count++;
+    return 0;
+}
+static int hg_frame(int id, int eos, const SrH264FrameTarget *target, SrH264FrameInfo *info) {
+    HgQueue *q = hg_get(id);
+    if (!q || q->failed) return -1;
+    uint32_t pass = eos ? q->count : q->count > HG_MOST ? q->count - HG_MOST : 0u;
+    for (uint32_t i = q->count; i-- > pass;)
+        if (q->unit[i].idr) { pass = i; break; }
+    if (q->named && !eos && q->count > q->depth && pass < q->count - q->depth) pass = q->count - q->depth;
+    int refused = 0;
+    for (uint32_t i = 0; i < pass; i++) {
+        refused |= s_hg_inner->submit_au(id, &q->unit[i].au) < 0;
+        free(q->unit[i].data);
+    }
+    if (pass) memmove(q->unit, q->unit + pass, (size_t)(q->count - pass) * sizeof(*q->unit));
+    q->count -= pass;
+    q->drained |= eos;
+    if (refused) { q->failed = 1; return -1; }
+    return s_hg_inner->frame(id, eos, target, info);
+}
+static const SrH264Backend s_hg_backend = {"holds-groups", hg_create, hg_destroy, hg_reset, hg_submit, hg_frame};
+
+/* The decoder of this run: the build's own, or that one behind the group holder. */
+static int select_platform_backend(void) {
+    if (s_hg_inner) return sr_h264_select_backend_object(&s_hg_backend);
+#if defined(SR_H264_FFMPEG)
+    return sr_h264_select_backend("ffmpeg");
+#else
+    return 1;
+#endif
 }
 
 /* ---- guest arena ------------------------------------------------------------------------ */
@@ -183,7 +329,8 @@ static const VramDest k_vram_dests[] = {
 #define VRAM_DEST_COUNT (sizeof(k_vram_dests) / sizeof(k_vram_dests[0]))
 
 #define FIX_PICTURES 3
-#define ARENA_BYTES (8u * 1024u * 1024u)
+/* Every guest address of this file must be inside it; the highest cases begin at 0x08e00000. */
+#define ARENA_BYTES (16u * 1024u * 1024u)
 #define GUEST_BUF   (0x08000000u + 0x00400000u)   /* 4 MiB into guest RAM */
 #define GUEST_VRAM_BUF (SR_VRAM_CPU_BASE + 0x00040000u)
 #define GUEST_VRAM_PREFIX_BYTES 0x04000000u
@@ -246,6 +393,12 @@ static void bw_ue(BitW *w, uint32_t v) {
     for (int i = 0; i < n - 1; i++) bw_bit(w, 0);
     bw_u(w, x, n);
 }
+static void bw_se(BitW *w, int32_t v) {
+    bw_ue(w, v > 0 ? 2u * (uint32_t)v - 1u : 2u * (uint32_t)(-v));
+}
+static void bw_reset(BitW *w, uint8_t *d, uint32_t cap) {
+    w->d = d; w->cap = cap; w->n = 0; w->acc = 0; w->bits = 0; w->overflow = 0;
+}
 static void bw_pad(BitW *w) { while (w->bits) bw_bit(w, 0); }
 static void bw_trailing(BitW *w) { bw_bit(w, 1); bw_pad(w); }
 /* Byte run inside a bit stream (I_PCM macroblock payload); pads partial bits with zeros,
@@ -285,14 +438,18 @@ static void emit_nal(ByteOut *o, uint8_t hdr, const BitW *rbsp) {
  * pic_order_cnt_lsb, so its 90 pictures never wrap either, and a VUI bitstream_restriction that
  * fixes the output order a conforming decoder must produce (max_num_reorder_frames 1,
  * max_dec_frame_buffering 2).  Every other stream keeps the 4-bit fields and no VUI. */
-static void write_sps_full(BitW *w, uint32_t w_mbs, uint32_t h_mbs, int reorder) {
-    bw_u(w, 66u, 8);          /* profile_idc: baseline */
-    bw_u(w, 0u, 8);           /* constraint set flags  */
+/* What the bitstream restriction names, or an SPS without one: 0, baseline, picture order type 0; main with that type;
+ * main with type 2, with a clock and buffer sizes (HRD) in its VUI, as a PSP movie has. */
+enum { SPS_NAMES_REORDER = 1, SPS_NAMES_NO_REORDER, SPS_MAIN, SPS_MAIN_ORDER_2, SPS_KINDS };
+static void write_sps_full(BitW *w, uint32_t w_mbs, uint32_t h_mbs, int restriction) {
+    const int reorder = restriction == SPS_NAMES_REORDER, main_profile = restriction >= SPS_MAIN;
+    bw_u(w, main_profile ? 77u : 66u, 8);     /* profile_idc: main or baseline */
+    bw_u(w, main_profile ? 0x40u : 0u, 8);    /* constraint set flags  */
     bw_u(w, 30u, 8);          /* level_idc 3.0         */
     bw_ue(w, 0u);             /* seq_parameter_set_id */
     bw_ue(w, reorder ? 4u : 0u);  /* log2_max_frame_num_minus4 */
-    bw_ue(w, 0u);             /* pic_order_cnt_type */
-    bw_ue(w, reorder ? 4u : 0u);  /* log2_max_pic_order_cnt_lsb_minus4 */
+    bw_ue(w, restriction == SPS_MAIN_ORDER_2 ? 2u : 0u);          /* pic_order_cnt_type */
+    if (restriction != SPS_MAIN_ORDER_2) bw_ue(w, reorder ? 4u : 0u);  /* log2_max_pic_order_cnt_lsb_minus4 */
     bw_ue(w, 1u);             /* max_num_ref_frames */
     bw_bit(w, 0);             /* gaps_in_frame_num_value_allowed_flag */
     bw_ue(w, w_mbs - 1u);     /* pic_width_in_mbs_minus1 */
@@ -300,8 +457,23 @@ static void write_sps_full(BitW *w, uint32_t w_mbs, uint32_t h_mbs, int reorder)
     bw_bit(w, 1);             /* frame_mbs_only_flag */
     bw_bit(w, 1);             /* direct_8x8_inference_flag */
     bw_bit(w, 0);             /* frame_cropping_flag */
-    bw_bit(w, reorder);       /* vui_parameters_present_flag */
-    if (reorder) {
+    bw_bit(w, restriction != 0 && restriction != SPS_MAIN);   /* vui_parameters_present_flag */
+    if (restriction == SPS_MAIN_ORDER_2) {
+        bw_u(w, 0u, 4);       /* aspect ratio, overscan, video signal, chroma location */
+        bw_bit(w, 1);         /* timing_info_present_flag */
+        bw_u(w, 0u, 16); bw_u(w, 1u, 16);    /* num_units_in_tick: its zero bytes need an escape at any bit offset */
+        bw_u(w, 0u, 16); bw_u(w, 60u, 16);   /* time_scale */
+        bw_bit(w, 1);         /* fixed_frame_rate_flag */
+        bw_bit(w, 1);         /* nal_hrd_parameters_present_flag */
+        bw_ue(w, 0u);         /* cpb_cnt_minus1 */
+        bw_u(w, 0x23u, 8);    /* bit_rate_scale, cpb_size_scale */
+        bw_ue(w, 999u); bw_ue(w, 499u); bw_bit(w, 0);   /* the one buffer */
+        for (int i = 0; i < 4; i++) bw_u(w, 23u, 5);
+        bw_bit(w, 0);         /* vcl_hrd_parameters_present_flag */
+        bw_bit(w, 0);         /* low_delay_hrd_flag */
+        bw_bit(w, 0);         /* pic_struct_present_flag */
+        bw_bit(w, 0);         /* bitstream_restriction_flag */
+    } else if (restriction && restriction != SPS_MAIN) {
         for (int i = 0; i < 5; i++)
             bw_bit(w, 0);     /* aspect ratio, overscan, video signal, chroma location, timing */
         bw_bit(w, 0);         /* nal_hrd_parameters_present_flag */
@@ -313,8 +485,8 @@ static void write_sps_full(BitW *w, uint32_t w_mbs, uint32_t h_mbs, int reorder)
         bw_ue(w, 0u);         /* max_bits_per_mb_denom */
         bw_ue(w, 15u);        /* log2_max_mv_length_horizontal */
         bw_ue(w, 15u);        /* log2_max_mv_length_vertical */
-        bw_ue(w, 1u);         /* max_num_reorder_frames */
-        bw_ue(w, 2u);         /* max_dec_frame_buffering */
+        bw_ue(w, reorder ? 1u : 0u);   /* max_num_reorder_frames */
+        bw_ue(w, reorder ? 2u : 1u);   /* max_dec_frame_buffering */
     }
     bw_trailing(w);
 }
@@ -1557,7 +1729,7 @@ static void test_backend_registry_fail_closed(void) {
           "an unavailable backend cannot fabricate a frame");
     CHECK(sr_h264_select_backend("auto"), "automatic backend selection can be restored");
 #if defined(SR_H264_FFMPEG)
-    CHECK(sr_h264_select_backend("ffmpeg"),
+    CHECK(select_platform_backend(),
           "the explicitly enabled FFmpeg backend can be restored after the fail-closed checks");
 #endif
 }
@@ -1613,14 +1785,6 @@ static void test_backend_malformed_input(void) {
 
 #if defined(SR_H264_FFMPEG)
 /* ---- vendored FFmpeg LOCAL DELTAs (src/rt/h264_ffmpeg_sub/PROVENANCE.md) ------------------ */
-
-static void bw_se(BitW *w, int32_t v) {
-    bw_ue(w, v > 0 ? 2u * (uint32_t)v - 1u : 2u * (uint32_t)(-v));
-}
-
-static void bw_reset(BitW *w, uint8_t *d, uint32_t cap) {
-    w->d = d; w->cap = cap; w->n = 0; w->acc = 0; w->bits = 0; w->overflow = 0;
-}
 
 /* A PPS with its own id whose bottom_field_pic_order_in_frame_present_flag is chosen. */
 static void write_pps_poc(BitW *w, uint32_t pps_id, int bottom_poc_present) {
@@ -2703,10 +2867,9 @@ static void test_mpeg_csc_measured_range_and_16bit(void) {
     mpeg_finish();
 }
 
-/* #302, PSP-MPEG-001 boot 145: YCbCr modes 2 and 3 (see mpeg_avc_init_ycbcr).  A mode-2 buffer is a
- * 128-byte handle: Init returns 0 and leaves the bytes past it alone, a decode writes only the header
- * (height / 16, width / 16, words 4..11 = 2), and a CSC of it writes zero pixels, never the decoded
- * picture.  A mode-3 buffer is initialized (rc 0) but a decode on it is refused, since the PSP blocked. */
+/* #302: YCbCr modes 2 and 3 (see mpeg_avc_init_ycbcr).  A mode-2 buffer is a 128-byte handle: Init writes
+ * its words and leaves the bytes past it alone.  Init in mode 3 writes a black frame, and a decode into it is
+ * refused, since the PSP blocked. */
 static void test_mpeg_ycbcr_modes_2_and_3(void) {
     enum {
         M2_DESC = 0x08c00000u, M2_DATA = 0x08c10000u, M2_BUF = 0x08c20000u, M2_M3 = 0x08c30000u,
@@ -2724,10 +2887,13 @@ static void test_mpeg_ycbcr_modes_2_and_3(void) {
     CHECK(guest_mpeg_import(NID_INIT_YCBCR, M2_DESC, 2u, 480u, 272u, M2_BUF) == 0u &&
               guest_bytes_are(M2_BUF + 128u, 128u, 0xa5u),
           "ycbcr-m2: InitYCbCr mode 2 returns 0 and leaves every byte past the 128-byte header alone");
-    CHECK(guest_bytes_are(M2_BUF, 128u, 0u), "ycbcr-m2: the 128 header bytes are zeroed by Init (unmeasured)");
+    CHECK(guest_bytes_are(M2_BUF, 16u, 0u) && guest_bytes_are(M2_BUF + 48u, 80u, 0u) &&
+              MEM_R32(M2_BUF + 16u) == 2u && memcmp(SR_HOST(M2_BUF + 16u), SR_HOST(M2_BUF + 20u), 28u) == 0,
+          "ycbcr-m2: Init writes 2 into words 4 to 11 and 0 into the others");
     CHECK(guest_mpeg_import(NID_INIT_YCBCR, M2_DESC, 3u, 64u, 64u, M2_M3) == 0u &&
-              guest_bytes_are(M2_M3, 64u * 64u * 3u / 2u + 64u, 0xa5u),
-          "ycbcr-m2: InitYCbCr mode 3 returns 0 and writes nothing");
+              guest_bytes_are(M2_M3, 64u * 64u, 0x10u) && guest_bytes_are(M2_M3 + 64u * 64u, 64u * 32u, 0x80u) &&
+              guest_bytes_are(M2_M3 + 64u * 96u, 64u, 0xa5u),
+          "ycbcr-m2: InitYCbCr mode 3 returns 0 and writes a black frame and nothing past it");
     CHECK(guest_mpeg_import(NID_INIT_YCBCR, M2_DESC, 3u, 496u, 272u, M2_M3) == PSP_MPEG_INVALID &&
               guest_mpeg_import(NID_INIT_YCBCR, M2_DESC, 2u, 480u, 272u, M2_BUF + 4u) == PSP_MPEG_INVALID,
           "ycbcr-m2: a mode-3 size wider than 480 (not modeled) and an unaligned buffer are refused");
@@ -2740,28 +2906,19 @@ static void test_mpeg_ycbcr_modes_2_and_3(void) {
     CHECK(guest_mpeg_import(NID_INIT_YCBCR, M2_DESC, 2u, 480u, 272u, M2_BUF) == 0u,
           "ycbcr-m2: the measured 480x272 mode 2 buffer is initialized again");
 
-    /* The header a decode of a 480x224 picture left (measured), placed by hand: the decoder-less
-     * context cannot decode, so the header is the measured bytes. */
-    for (uint32_t off = 0; off < 128u; off += 4u)
-        MEM_W32(M2_BUF + off, off == 0u ? 14u : off == 4u ? 30u : (off >= 16u && off < 48u) ? 2u : 0u);
     MEM_W32(M2_MODE, 0u);
     MEM_W32(M2_MODE + 4u, 3u);
     CHECK(guest_mpeg_import(NID_DECODE_MODE, M2_DESC, M2_MODE, 0u, 0u, 0u) == 0u, "ycbcr-m2: 8888 output");
     set_range(M2_RANGE, 0, 0, 480, 224);
     memset(SR_HOST(M2_DEST), 0x5a, 512u * 272u * 4u);
-    int zero_rows = 1, kept_rows = 1;
-    const uint32_t rc = guest_mpeg_import(NID_CSC, M2_DESC, M2_BUF, M2_RANGE, 512u, M2_DEST);
-    for (uint32_t r = 0; r < 272u; r++)
-        for (uint32_t c = 0; c < 512u; c++) {
-            const uint8_t *px = (const uint8_t *)SR_HOST(M2_DEST + (r * 512u + c) * 4u);
-            const int in_range = r < 224u && c < 480u;
-            const uint8_t want = in_range ? 0u : 0x5au;
-            if (px[0] != want || px[1] != want || px[2] != want || px[3] != want) {
-                if (in_range) zero_rows = 0; else kept_rows = 0;
-            }
-        }
-    CHECK(rc == 0u && zero_rows && kept_rows,
-          "ycbcr-m2: CSC of a mode-2 buffer writes zero pixels over the range and nothing else, as measured");
+    CHECK(guest_mpeg_import(NID_CSC, M2_DESC, M2_BUF, M2_RANGE, 512u, M2_DEST) == PSP_CSC_REFUSED,
+          "ycbcr-m2: before a decode the header has no size, and a CSC is refused");
+    /* The header of a decoded 480x224 picture, written by the game: no picture was decoded into this buffer. */
+    MEM_W32(M2_BUF, 14u);
+    MEM_W32(M2_BUF + 4u, 30u);
+    CHECK(guest_mpeg_import(NID_CSC, M2_DESC, M2_BUF, M2_RANGE, 512u, M2_DEST) == PSP_CSC_REFUSED &&
+              guest_bytes_are(M2_DEST, 512u * 272u * 4u, 0x5au),
+          "ycbcr-m2: a CSC of a picture that was never decoded is refused and writes nothing");
     MEM_W32(M2_MODE + 4u, 0u);
     CHECK(guest_mpeg_import(NID_DECODE_MODE, M2_DESC, M2_MODE, 0u, 0u, 0u) == 0u &&
               guest_mpeg_import(NID_CSC, M2_DESC, M2_BUF, M2_RANGE, 512u, M2_DEST) == PSP_CSC_REFUSED,
@@ -2772,24 +2929,178 @@ static void test_mpeg_ycbcr_modes_2_and_3(void) {
     MEM_W32(M2_INIT, 0xdeadbeefu);
     memset(SR_HOST(M2_AU), 0, 24u);
     CHECK(guest_mpeg_import(NID_DECODE_YCBCR, M2_DESC, M2_AU, M2_PTR, M2_INIT, 0u) == PSP_MPEG_INVALID &&
-              MEM_R32(M2_INIT) == 0u && ctx->ycbcrWant == 0 &&
-              guest_bytes_are(M2_M3, 64u * 64u * 3u / 2u + 64u, 0xa5u),
+              MEM_R32(M2_INIT) == 0u && ctx->ycbcrWant == 0 && guest_bytes_are(M2_M3, 64u * 64u, 0x10u),
           "ycbcr-m3: a decode into a mode-3 buffer is refused, consumes no access unit and writes nothing");
     MEM_W32(M2_INIT, 0xdeadbeefu);
     CHECK(guest_mpeg_import(NID_STOP_YCBCR, M2_DESC, M2_PTR, M2_INIT, 0u, 0u) == PSP_MPEG_INVALID &&
-              guest_bytes_are(M2_M3, 64u * 64u * 3u / 2u + 64u, 0xa5u),
+              guest_bytes_are(M2_M3, 64u * 64u, 0x10u),
           "ycbcr-m3: a stop on a mode-3 buffer is refused as not measured and writes nothing");
     mpeg_finish();
 }
 
+/* #302: the recorded colours of probe case 262 (hle-mpeg-ycbcr, boot 416, PSP-3000).  Each picture of its movie
+ * has three macroblocks of plain samples, whose luma goes up by one from picture to picture; every other one
+ * is predicted from the samples left of it and above it (Intra 16x16 and chroma DC, no residual).  The PSP
+ * decoded picture 0 into a mode-2 buffer and picture 1 into a mode-1 one.  The samples are put where the
+ * decoder leaves them, so the test needs no video decoder. */
+static uint8_t rec_dc(const uint8_t *at, uint32_t stride, uint32_t n, int left, int above) {
+    uint32_t sum = 0u, count = 0u;
+    for (uint32_t i = 0; left && i < n; i++, count++) sum += (at + i * stride)[-1];
+    for (uint32_t i = 0; above && i < n; i++, count++) sum += (at - stride)[i];
+    return count ? (uint8_t)((sum + count / 2u) / count) : 128u;
+}
+static void rec_fill(uint8_t *at, uint32_t stride, uint32_t n, uint8_t value) {
+    for (uint32_t y = 0; y < n; y++) memset(at + y * stride, value, n);
+}
+static void rec_picture(uint32_t number) {
+    static const struct { uint32_t mb; uint8_t cb, cr; } PLAIN[] = {{0u, 90u, 200u}, {1u, 170u, 90u}, {6u, 110u, 60u}};
+    const uint32_t half = YCBCR_SCRATCH_W / 2u;
+    for (uint32_t my = 0; my < 17u; my++)
+        for (uint32_t mx = 0; mx < 30u; mx++) {
+            uint8_t *luma = s_ycbcr_y + my * 16u * YCBCR_SCRATCH_W + mx * 16u;
+            uint8_t *chroma[2] = {s_ycbcr_cb + my * 8u * half + mx * 8u, s_ycbcr_cr + my * 8u * half + mx * 8u};
+            int plain = -1;
+            for (int i = 0; i < 3; i++) if (mx == PLAIN[i].mb && my == mx) plain = i;
+            if (plain >= 0) {
+                for (uint32_t i = 0; i < 256u; i++)
+                    luma[(i >> 4) * YCBCR_SCRATCH_W + (i & 15u)] = (uint8_t)(40u + 4u * (i & 15u) + 6u * (i >> 4) + (number & 7u));
+                rec_fill(chroma[0], half, 8u, PLAIN[plain].cb);
+                rec_fill(chroma[1], half, 8u, PLAIN[plain].cr);
+                continue;
+            }
+            const int left = mx > 0u, above = my > 0u;
+            rec_fill(luma, YCBCR_SCRATCH_W, 16u, rec_dc(luma, YCBCR_SCRATCH_W, 16u, left, above));
+            for (int c = 0; c < 2; c++) {
+                /* The 4x4 block at the top right goes by what is above it, the one at the bottom left by what is
+                 * left of it, the other two by both. */
+                const uint8_t *edge = chroma[c];
+                uint8_t dc[4];
+                for (uint32_t b = 0; b < 4u; b++) {
+                    const uint32_t bx = (b & 1u) * 4u, by = (b >> 1) * 4u;
+                    uint32_t sum = 0u, count = 0u;
+                    if (left && !(b == 1u && above)) for (uint32_t i = 0; i < 4u; i++, count++) sum += (edge + (by + i) * half)[-1];
+                    if (above && !(b == 2u && left)) for (uint32_t i = 0; i < 4u; i++, count++) sum += (edge - half)[bx + i];
+                    dc[b] = count ? (uint8_t)((sum + count / 2u) / count) : 128u;
+                }
+                for (uint32_t b = 0; b < 4u; b++) rec_fill(chroma[c] + (b >> 1) * 4u * half + (b & 1u) * 4u, half, 4u, dc[b]);
+            }
+        }
+}
+static uint32_t rec_hash(uint32_t addr, uint32_t size) {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < size; i++) h = (h ^ MEM_R8(addr + i)) * 16777619u;
+    return h;
+}
+void sr_hle_test_psmf_av_enable(int on);
+static void test_mpeg_ycbcr_recorded_colours(void) {
+    enum {
+        RC_DESC = 0x08c00000u, RC_DATA = 0x08c10000u, RC_RANGE = 0x08c50000u, RC_MODE = 0x08c50400u,
+        RC_DEST = 0x08c60000u, RC_BUF = 0x08d00000u, RC_OTHER = 0x08d80000u, RC_DEST_BYTES = 512u * 272u * 4u,
+        RC_COPY = 0x08dc0000u, RC_LOOSE = 0x08e00000u,
+    };
+    static const struct { uint32_t mode, picture, hash, first, second, third, grey; const char *what; } ROWS[] = {
+        {2u, 0u, 0xb9d9ca63u, 0x8fu, 0x712a00u, 0x9f590eu, 0x268900u, "ycbcr-rec: mode 2 converts picture 0 as recorded (yc-m2-csc)"},
+        {1u, 1u, 0x621fae29u, 0x90u, 0x722c00u, 0xa05a0fu, 0x278a00u, "ycbcr-rec: mode 1 converts picture 1 as recorded (yc-csc-full)"},
+        {2u, 3u, 0x66a07ae2u, 0x92u, 0x742e00u, 0xa35c11u, 0x2a8c00u, "ycbcr-rec: mode 2 converts picture 3 as the direct decode was recorded (yc-direct-picture)"},
+    };
+    MEM_W32(RC_DESC, 0u);
+    CHECK(mpeg_create(RC_DESC, RC_DATA, 0x10000u, 0, 512u, 0, 0) == 0, "ycbcr-rec: a context");
+    MEM_W32(RC_MODE, 0u);
+    MEM_W32(RC_MODE + 4u, 3u);
+    CHECK(guest_mpeg_import(NID_DECODE_MODE, RC_DESC, RC_MODE, 0u, 0u, 0u) == 0u, "ycbcr-rec: 8888 output");
+    set_range(RC_RANGE, 0, 0, 480, 272);
+    YcbcrLayout layout;
+    uint64_t bytes;
+    for (size_t i = 0; i < sizeof(ROWS) / sizeof(ROWS[0]); i++) {
+        CHECK(guest_mpeg_import(NID_INIT_YCBCR, RC_DESC, ROWS[i].mode, 480u, 272u, RC_BUF) == 0u &&
+                  ycbcr_header_read(RC_BUF, &layout), "ycbcr-rec: the buffer initializes");
+        rec_picture(ROWS[i].picture);
+        CHECK(ycbcr_store_picture(RC_DESC, RC_BUF, &layout, 480, 272, &bytes) == 0u &&
+                  MEM_R32(RC_BUF) == 0x11u && MEM_R32(RC_BUF + 4u) == 0x1eu,
+              "ycbcr-rec: the picture is stored and the header names its size");
+        memset(SR_HOST(RC_DEST), 0x5a, RC_DEST_BYTES);
+        const uint32_t rc = guest_mpeg_import(NID_CSC, RC_DESC, RC_BUF, RC_RANGE, 512u, RC_DEST);
+        CHECK(rc == 0u && MEM_R32(RC_DEST) == ROWS[i].first && MEM_R32(RC_DEST + (16u * 512u + 16u) * 4u) == ROWS[i].second &&
+                  MEM_R32(RC_DEST + (20u * 512u + 20u) * 4u) == ROWS[i].third &&
+                  MEM_R32(RC_DEST + (100u * 512u + 100u) * 4u) == ROWS[i].grey &&
+                  rec_hash(RC_DEST, RC_DEST_BYTES) == ROWS[i].hash, ROWS[i].what);
+    }
+    /* Two mode-2 buffers, as a game with a queue of pictures has them: each converts to its own picture. */
+    CHECK(guest_mpeg_import(NID_INIT_YCBCR, RC_DESC, 2u, 480u, 272u, RC_OTHER) == 0u &&
+              ycbcr_header_read(RC_OTHER, &layout), "ycbcr-rec: a second mode-2 buffer initializes");
+    rec_picture(0u);
+    CHECK(ycbcr_store_picture(RC_DESC, RC_OTHER, &layout, 480, 272, &bytes) == 0u &&
+              guest_mpeg_import(NID_CSC, RC_DESC, RC_BUF, RC_RANGE, 512u, RC_DEST) == 0u &&
+              rec_hash(RC_DEST, RC_DEST_BYTES) == 0x66a07ae2u &&
+              guest_mpeg_import(NID_CSC, RC_DESC, RC_OTHER, RC_RANGE, 512u, RC_DEST) == 0u &&
+              rec_hash(RC_DEST, RC_DEST_BYTES) == 0xb9d9ca63u,
+          "ycbcr-rec: two mode-2 buffers keep their own pictures");
+    /* The stored picture counts only while the header names it, and Init drops it. */
+    MEM_W32(RC_OTHER, 0x10u);
+    CHECK(guest_mpeg_import(NID_CSC, RC_DESC, RC_OTHER, RC_RANGE, 512u, RC_DEST) == PSP_CSC_REFUSED,
+          "ycbcr-rec: a range past the size the game wrote is refused");
+    set_range(RC_RANGE, 0, 0, 480, 256);
+    CHECK(guest_mpeg_import(NID_CSC, RC_DESC, RC_OTHER, RC_RANGE, 512u, RC_DEST) == PSP_CSC_REFUSED,
+          "ycbcr-rec: a header with another size than the stored picture's is refused");
+    set_range(RC_RANGE, 0, 0, 480, 272);
+    CHECK(guest_mpeg_import(NID_INIT_YCBCR, RC_DESC, 2u, 480u, 272u, RC_OTHER) == 0u, "ycbcr-rec: Init again");
+    MEM_W32(RC_OTHER, 0x11u);
+    MEM_W32(RC_OTHER + 4u, 0x1eu);
+    CHECK(guest_mpeg_import(NID_CSC, RC_DESC, RC_OTHER, RC_RANGE, 512u, RC_DEST) == PSP_CSC_REFUSED,
+          "ycbcr-rec: Init drops the stored picture");
+    /* A mode-2 header has 2 where a mode-1 header has its addresses, and 2 is an address like any other to
+     * the span checks: every use of it as one is refused.  First a copy, both ways. */
+    CHECK(guest_mpeg_import(NID_INIT_YCBCR, RC_DESC, 1u, 480u, 272u, RC_COPY) == 0u &&
+              ycbcr_header_read(RC_COPY, &layout) &&
+              ycbcr_store_picture(RC_DESC, RC_COPY, &layout, 480, 272, &bytes) == 0u,
+          "ycbcr-rec: a mode-1 buffer holds a picture");
+    CHECK(guest_mpeg_import(NID_COPY_YCBCR, RC_DESC, RC_OTHER, RC_COPY, 0u, 0u) == PSP_MPEG_INVALID &&
+              guest_mpeg_import(NID_COPY_YCBCR, RC_DESC, RC_COPY, RC_BUF, 0u, 0u) == PSP_MPEG_INVALID &&
+              guest_mpeg_import(NID_COPY_YCBCR, RC_DESC, RC_OTHER, RC_BUF, 0u, 0u) == PSP_MPEG_INVALID,
+          "ycbcr-rec: a copy into, from or between mode-2 buffers is refused");
+    /* The game puts a mode-1 picture into the memory of a decoded mode-2 buffer itself. */
+    CHECK(ycbcr_header_read(RC_BUF, &layout) && layout.plane[0] == 2u, "ycbcr-rec: the mode-2 buffer still has its picture");
+    memcpy(SR_HOST(RC_BUF), SR_HOST(RC_COPY), 128u);
+    CHECK(guest_mpeg_import(NID_CSC, RC_DESC, RC_BUF, RC_RANGE, 512u, RC_DEST) == 0u &&
+              rec_hash(RC_DEST, RC_DEST_BYTES) == 0xb9d9ca63u,
+          "ycbcr-rec: a header with addresses wins over the picture stored for the buffer");
+    /* A copy of the 128 bytes alone has no picture. */
+    CHECK(guest_mpeg_import(NID_INIT_YCBCR, RC_DESC, 2u, 480u, 272u, RC_BUF) == 0u &&
+              ycbcr_header_read(RC_BUF, &layout) &&
+              ycbcr_store_picture(RC_DESC, RC_BUF, &layout, 480, 272, &bytes) == 0u,
+          "ycbcr-rec: the mode-2 buffer is decoded into again");
+    memcpy(SR_HOST(RC_LOOSE), SR_HOST(RC_BUF), 128u);
+    CHECK(guest_mpeg_import(NID_CSC, RC_DESC, RC_LOOSE, RC_RANGE, 512u, RC_DEST) == PSP_CSC_REFUSED,
+          "ycbcr-rec: the 128 bytes at another address are refused");
+    /* The time of a picture is found by its bytes (SR_MPEGAV): the store and the conversion name the same. */
+    sr_hle_test_psmf_av_enable(1);
+    CHECK(ycbcr_store_picture(RC_DESC, RC_BUF, &layout, 480, 272, &bytes) == 0u && bytes != 0u &&
+              guest_mpeg_import(NID_CSC, RC_DESC, RC_BUF, RC_RANGE, 512u, RC_DEST) == 0u &&
+              ycbcr_planes_hash(480u, 272u) == bytes,
+          "ycbcr-rec: a mode-2 picture is named by its bytes for the A/V time");
+    sr_hle_test_psmf_av_enable(-1);
+    /* A game keeps its mode-2 buffer for the next movie: the new handle knows no Init for it. */
+    CHECK(mpeg_delete(RC_DESC) == 0u && mpeg_create(RC_DESC, RC_DATA, 0x10000u, 0, 512u, 0, 0) == 0 &&
+              guest_mpeg_import(NID_DECODE_MODE, RC_DESC, RC_MODE, 0u, 0u, 0u) == 0u &&
+              ycbcr_header_read(RC_BUF, &layout) && layout.plane[0] == 2u &&
+              ycbcr_store_picture(RC_DESC, RC_BUF, &layout, 480, 272, &bytes) == PSP_MPEG_INVALID &&
+              guest_mpeg_import(NID_CSC, RC_DESC, RC_BUF, RC_RANGE, 512u, RC_DEST) == PSP_CSC_REFUSED,
+          "ycbcr-rec: with a new handle and no Init a mode-2 buffer is refused");
+    CHECK(guest_mpeg_import(NID_INIT_YCBCR, RC_DESC, 3u, 480u, 272u, RC_BUF) == 0u &&
+              rec_hash(RC_BUF + 128u, 0x2fd00u - 128u) == 0xd684e7c5u && guest_bytes_are(RC_BUF, 128u, 0x10u),
+          "ycbcr-rec: Init in mode 3 leaves the recorded black frame (yc-m3-after-init)");
+    mpeg_finish();
+    CHECK(!s_ycbcr[0].picture && !s_ycbcr[1].picture, "ycbcr-rec: the end of sceMpeg frees the pictures");
+}
+
 /* #302: a real decode into a mode-2 buffer writes only the measured header (word 0 = height / 16,
- * word 1 = width / 16, words 4..11 = 2), keeps the one-unit lag, and no hidden copy of the picture
- * reaches the guest: a CSC of the buffer is zero. */
+ * word 1 = width / 16, words 4..11 = 2) and keeps the one-unit lag; a CSC of the buffer gives the
+ * decoded picture. */
 static void test_mpeg_ycbcr_mode2_decode(void) {
     enum {
         D2_DESC = 0x08d00000u, D2_DATA = 0x08d10000u, D2_BUF = 0x08d20000u, D2_RANGE = 0x08d30000u,
         D2_DEST = 0x08d40000u, D2_PTR = 0x08d50000u, D2_INIT = 0x08d50100u, D2_AU = 0x08d50200u,
-        D2_MODE = 0x08d50300u,
+        D2_MODE = 0x08d50300u, D2_REF = 0x08d60000u,
     };
     uint32_t au_off[FIX_PICTURES], au_len[FIX_PICTURES], es_len = 0;
     static uint8_t es[65536];
@@ -2828,7 +3139,7 @@ static void test_mpeg_ycbcr_mode2_decode(void) {
     memset(SR_HOST(D2_AU), 0, 24u);
     MEM_W32(D2_INIT, 0xdeadbeefu);
     CHECK(guest_mpeg_import(NID_DECODE_YCBCR, D2_DESC, D2_AU, D2_PTR, D2_INIT, 0u) == 0u &&
-              MEM_R32(D2_INIT) == 0u && guest_bytes_are(D2_BUF, 128u, 0u),
+              MEM_R32(D2_INIT) == 0u && MEM_R32(D2_BUF) == 0u && MEM_R32(D2_BUF + 4u) == 0u && MEM_R32(D2_BUF + 16u) == 2u,
           "ycbcr-m2-decode: the first decode returns 0 with init 0 and leaves the header alone");
     MEM_W32(D2_INIT, 0xdeadbeefu);
     CHECK(guest_mpeg_import(NID_DECODE_YCBCR, D2_DESC, D2_AU, D2_PTR, D2_INIT, 0u) == 0u &&
@@ -2843,11 +3154,39 @@ static void test_mpeg_ycbcr_mode2_decode(void) {
                   "everything else 0");
     CHECK(guest_bytes_are(D2_BUF + 128u, 128u, 0xa5u),
           "ycbcr-m2-decode: no byte past the 128-byte header is written (the picture is not in the buffer)");
+    /* The same access unit through a second decoder, laid out by hand in a mode-1 buffer. */
+    static uint8_t ry[64u * 64u], rcb[32u * 32u], rcr[32u * 32u];
+    SrH264FrameTarget target;
+    SrH264FrameInfo info;
+    memset(&target, 0, sizeof(target));
+    target.kind = SR_H264_TARGET_HOST_YUV;
+    target.host_buffer = ry;
+    target.host_width = 64;
+    target.host_height = 64;
+    target.host_stride = 64;
+    target.host_cb = rcb;
+    target.host_cr = rcr;
+    target.host_c_stride = 32;
+    int ref = sr_h264_create(), fed = ref >= 0;
+    for (int i = 0; fed && i < FIX_PICTURES; i++) fed = sr_h264_submit_au(ref, es + au_off[i], au_len[i]) == 0;
+    CHECK(fed && sr_h264_frame_ex(ref, 1, &target, &info) > 0 &&
+              guest_mpeg_import(NID_INIT_YCBCR, D2_DESC, 1u, 64u, 64u, D2_REF) == 0u,
+          "ycbcr-m2-decode: a second decoder gives the first picture's samples");
+    MEM_W32(D2_REF, 4u);
+    MEM_W32(D2_REF + 4u, 4u);
+    for (uint32_t y = 0; y < 64u; y++)
+        for (uint32_t x = 0; x < 64u; x++) MEM_W8(ref_ycbcr_luma(D2_REF, x, y), ry[y * 64u + x]);
+    for (uint32_t y = 0; y < 32u; y++)
+        for (uint32_t x = 0; x < 32u; x++) {
+            MEM_W8(ref_ycbcr_chroma(D2_REF, x, y), rcb[y * 32u + x]);
+            MEM_W8(ref_ycbcr_chroma(D2_REF, x, y) + 1u, rcr[y * 32u + x]);
+        }
+    if (ref >= 0) sr_h264_destroy(ref);
     set_range(D2_RANGE, 0, 0, 64, 64);
     memset(SR_HOST(D2_DEST), 0x5a, 64u * 64u * 4u);
     CHECK(guest_mpeg_import(NID_CSC, D2_DESC, D2_BUF, D2_RANGE, 64u, D2_DEST) == 0u &&
-              guest_bytes_are(D2_DEST, 64u * 64u * 4u, 0u),
-          "ycbcr-m2-decode: a CSC of the decoded mode-2 buffer writes zero pixels");
+              ref_csc_matches(D2_REF, D2_DEST, 64u, 0u, 64u, 64u),
+          "ycbcr-m2-decode: a CSC of the decoded mode-2 buffer gives the decoded picture");
     CHECK(ctx->picDelivered == 1u && ctx->picRejected == 0u,
           "ycbcr-m2-decode: the picture is counted as delivered");
     mpeg_finish();
@@ -3124,14 +3463,12 @@ static void test_mpeg_ycbcr_restart_after_stop(int via_flush) {
     mpeg_finish();
 }
 
-/* A host decoder that falls behind the PSP's one-unit lag (the guest took units whose data had not
- * reached it yet) catches up inside one sceMpegAvcDecodeYCbCr.  newest 0: the decoder then holds a
- * single picture, so the call's second pull finds none; that pull must not clear the size of the
- * picture already in the scratch planes, or the call fails with INVALID_VALUE ("larger than
- * 480x272") instead of handing it over.  newest 1: the decoder holds all three pictures; the call
- * hands over the newest, and the two it overwrote take their units' times with them, so the one
- * time left waiting is the last unit's, as after any call in step. */
-static void test_mpeg_ycbcr_catch_up(int newest) {
+/* A host decoder that falls behind the PSP's one-unit lag hands its pictures over one by one, one for each
+ * sceMpegAvcDecodeYCbCr, in order, and none is overwritten: Media Foundation gives a whole group of pictures late, and
+ * a player that got only the newest of them showed 6 of 24 (#286).  several 0: the decoder then has a single
+ * picture; the call must hand it over with its size.  several 1: it has all three, and the calls after it give
+ * the second and the third, each with its own unit's time. */
+static void test_mpeg_ycbcr_catch_up(int several) {
     enum {
         CU_DESC = 0x08100000u, CU_DATA = 0x08110000u, CU_YCBCR = 0x08130000u, CU_PTR = 0x08160000u,
         CU_INIT = 0x08170000u, CU_AU = 0x08180000u, CU_MODE = 0x08190000u,
@@ -3140,7 +3477,7 @@ static void test_mpeg_ycbcr_catch_up(int newest) {
     uint32_t au_off[FIX_PICTURES], au_len[FIX_PICTURES], es_len = 0;
     static uint8_t es[65536];
     char msg[160];
-#define CU_CHECK(x, text) do { snprintf(msg, sizeof msg, text, tag[newest]); CHECK((x), msg); } while (0)
+#define CU_CHECK(x, text) do { snprintf(msg, sizeof msg, text, tag[several]); CHECK((x), msg); } while (0)
     s_fixture_textured = 1;
     int built = build_stream(es, sizeof(es), au_off, au_len, &es_len);
     s_fixture_textured = 0;
@@ -3162,7 +3499,7 @@ static void test_mpeg_ycbcr_catch_up(int newest) {
         return;
     }
     /* The reference: the picture the call must hand over, decoded on its own. */
-    const int expect = newest ? FIX_PICTURES - 1 : 0;
+    const int last = several ? FIX_PICTURES - 1 : 0;
     static uint8_t ry[64u * 64u], rcb[32u * 32u], rcr[32u * 32u];
     SrH264FrameTarget target;
     SrH264FrameInfo info;
@@ -3176,11 +3513,9 @@ static void test_mpeg_ycbcr_catch_up(int newest) {
     target.host_cr = rcr;
     target.host_c_stride = 32;
     int ref_ok = 1;
-    for (int i = 0; i <= expect; i++)
+    for (int i = 0; i <= last; i++)
         ref_ok = ref_ok && sr_h264_submit_au(ref, es + au_off[i], au_len[i]) == 0;
-    for (int i = 0; i <= expect; i++)
-        ref_ok = ref_ok && sr_h264_frame_ex(ref, 1, &target, &info) > 0;
-    CU_CHECK(ref_ok, "ycbcr-catch-up (%s): the reference decoder gives the expected picture");
+    CU_CHECK(ref_ok, "ycbcr-catch-up (%s): the reference decoder takes the units");
 
     MEM_W32(CU_MODE, 0u);
     MEM_W32(CU_MODE + 4u, 3u);
@@ -3200,42 +3535,41 @@ static void test_mpeg_ycbcr_catch_up(int newest) {
     CU_CHECK(ctx->h264Frames == 0 && ctx->ycbcrWant == 3, "ycbcr-catch-up (%s): the decoder is two pictures behind");
     /* Then the data arrives and the whole movie is in. */
     int fed = 1;
-    for (int i = 0; i <= expect; i++)
+    for (int i = 0; i <= last; i++)
         fed = fed && sr_h264_submit_au(ctx->h264, es + au_off[i], au_len[i]) == 0;
     CU_CHECK(fed, "ycbcr-catch-up (%s): the units reach the decoder");
     ctx->streamEnded = 1;
-    au_write_pts(CU_AU, 0, 90000 + 3003 * 3);
-    MEM_W32(CU_INIT, 0xdeadbeefu);
-    uint32_t r = guest_mpeg_import(NID_DECODE_YCBCR, CU_DESC, CU_AU, CU_PTR, CU_INIT, 0u);
-    CU_CHECK(r == 0u && MEM_R32(CU_INIT) == 1u,
-             "ycbcr-catch-up (%s): the catching-up call returns 0 and hands over a picture");
-    CU_CHECK(MEM_R32(CU_YCBCR) == 4u && MEM_R32(CU_YCBCR + 4u) == 4u,
-             "ycbcr-catch-up (%s): words 0 and 1 are the 64x64 picture's size, not a cleared one");
-    int exact = 1;
-    for (uint32_t y = 0; y < 64u; y++)
-        for (uint32_t x = 0; x < 64u; x++)
-            if (MEM_R8(ref_ycbcr_luma(CU_YCBCR, x, y)) != ry[y * 64u + x]) exact = 0;
-    CU_CHECK(exact, newest ? "ycbcr-catch-up (%s): the newest picture is the one handed over"
-                           : "ycbcr-catch-up (%s): the one picture the decoder held is handed over");
-    if (newest) {
-        const uint32_t cap = (uint32_t)(sizeof(ctx->ycbcrAuPts) / sizeof(ctx->ycbcrAuPts[0]));
-        CU_CHECK(ctx->ycbcrAuCount == 1u &&
-                     ctx->ycbcrAuPts[ctx->ycbcrAuHead % cap] == 90000 + 3003 * 3,
-                 "ycbcr-catch-up (%s): the overwritten pictures took their times; the last unit's waits");
+    const uint32_t cap = (uint32_t)(sizeof(ctx->ycbcrAuPts) / sizeof(ctx->ycbcrAuPts[0]));
+    for (int i = 0; i <= last; i++) {
+        CU_CHECK(sr_h264_frame_ex(ref, 1, &target, &info) > 0, "ycbcr-catch-up (%s): the reference gives the next picture");
+        CU_CHECK(ctx->ycbcrAuPts[ctx->ycbcrAuHead % cap] == 90000 + 3003 * i,
+                 "ycbcr-catch-up (%s): the oldest time waiting is the next picture's");
+        au_write_pts(CU_AU, 0, 90000 + 3003 * (3 + i));
+        memset(SR_HOST(MEM_R32(CU_YCBCR + 16u)), 0xa5, 16u);
+        MEM_W32(CU_INIT, 0xdeadbeefu);
+        const uint32_t r = guest_mpeg_import(NID_DECODE_YCBCR, CU_DESC, CU_AU, CU_PTR, CU_INIT, 0u);
+        CU_CHECK(r == 0u && MEM_R32(CU_INIT) == 1u, "ycbcr-catch-up (%s): each call hands over a picture");
+        CU_CHECK(MEM_R32(CU_YCBCR) == 4u && MEM_R32(CU_YCBCR + 4u) == 4u,
+                 "ycbcr-catch-up (%s): words 0 and 1 are the 64x64 picture's size, not a cleared one");
+        int exact = 1;
+        for (uint32_t y = 0; y < 64u; y++)
+            for (uint32_t x = 0; x < 64u; x++)
+                if (MEM_R8(ref_ycbcr_luma(CU_YCBCR, x, y)) != ry[y * 64u + x]) exact = 0;
+        CU_CHECK(exact, "ycbcr-catch-up (%s): the pictures come in order, none left out");
+        if (r != 0u || MEM_R32(CU_INIT) != 1u)
+            fprintf(stderr, "ycbcr-catch-up (%s): r=0x%08x init=%u frames=%d want=%d times=%u\n", tag[several],
+                    r, MEM_R32(CU_INIT), ctx->h264Frames, ctx->ycbcrWant, ctx->ycbcrAuCount);
     }
-    CU_CHECK(ctx->h264Frames == (newest ? 3 : 1) && ctx->picDelivered == 1u &&
-                 ctx->picSuperseded == (newest ? 2u : 0u) && ctx->picStale == 0u && ctx->picRejected == 0u &&
+    CU_CHECK(ctx->h264Frames == last + 1 && ctx->picDelivered == (uint64_t)last + 1u &&
+                 ctx->picSuperseded == 0u && ctx->picStale == 0u && ctx->picRejected == 0u &&
                  mpeg_pictures_add_up(ctx),
-             "ycbcr-catch-up (%s): the tally has one picture delivered and the overwritten ones superseded");
+             "ycbcr-catch-up (%s): the tally has every picture delivered and none overwritten");
     char line[512];
     int n = mpeg_pictures_line(ctx, "test", line, sizeof(line));
     CU_CHECK(n > 0 && (size_t)n < sizeof(line) &&
-                 strstr(line, newest ? " decoded=3 delivered=1 superseded=2 stale=0 rejected=0 "
-                                     : " decoded=1 delivered=1 superseded=0 stale=0 rejected=0 ") != NULL,
+                 strstr(line, several ? " decoded=3 delivered=3 superseded=0 stale=0 rejected=0 "
+                                      : " decoded=1 delivered=1 superseded=0 stale=0 rejected=0 ") != NULL,
              "ycbcr-catch-up (%s): the MPEG_PICTURES line carries the tally");
-    if (r != 0u || MEM_R32(CU_INIT) != 1u || (newest && ctx->ycbcrAuCount != 1u))
-        fprintf(stderr, "ycbcr-catch-up (%s): r=0x%08x init=%u frames=%d want=%d times=%u\n", tag[newest],
-                r, MEM_R32(CU_INIT), ctx->h264Frames, ctx->ycbcrWant, ctx->ycbcrAuCount);
 #undef CU_CHECK
     sr_h264_destroy(ref);
     mpeg_finish();
@@ -5329,7 +5663,7 @@ static void test_player_reordered_pictures_keep_their_own_time(int report_pts) {
     CHECK(guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0, "psmf-reorder: the player is deleted");
     (void)sr_h264_select_backend_object(NULL);
 #if defined(SR_H264_FFMPEG)
-    CHECK(sr_h264_select_backend("ffmpeg"), "psmf-reorder: the FFmpeg backend is selected again");
+    CHECK(select_platform_backend(), "psmf-reorder: the FFmpeg backend is selected again");
 #endif
     s_ro_report_pts = 0;
     s_player_image = NULL;
@@ -5401,7 +5735,7 @@ static void test_h264_failed_reset_releases_its_backend_slot(void) {
     CHECK(!s_rf_used[0] && !s_rf_used[1], "h264-reset: every backend slot is released at the end");
     (void)sr_h264_select_backend_object(NULL);
 #if defined(SR_H264_FFMPEG)
-    CHECK(sr_h264_select_backend("ffmpeg"), "h264-reset: the FFmpeg backend is selected again");
+    CHECK(select_platform_backend(), "h264-reset: the FFmpeg backend is selected again");
 #endif
 }
 
@@ -6298,7 +6632,7 @@ enum {
     EF_DESC = 0x08600000u, EF_DATA = 0x08610000u, EF_RING = 0x08630000u, EF_HDR = 0x08640000u,
     EF_AU = 0x08641000u, EF_ATTR = 0x08641100u, EF_OFF = 0x08641110u, EF_INIT = 0x08641120u,
     EF_YCPTR = 0x08641310u, EF_YCBCR = 0x08400000u, EF_RING_DATA = 0x086c0000u,
-    EF_CALLBACK = 0x087f0000u,
+    EF_CALLBACK = 0x087f0000u, SL_FRAME = 0x08680000u,
 };
 static const uint8_t *s_ef_source;
 static uint32_t s_ef_packets, s_ef_next, s_ef_short_at;
@@ -6357,30 +6691,42 @@ static int eof_drain(uint32_t avc) {
  * mode 3: a mid-movie short put, then sceMpegFlushAllStream.
  * mode 4: a mid-movie short put, then sceMpegQueryStreamOffset.
  * mode 5: a ring smaller than the movie; a put that meets the ring's end gets an error from the
- *         callback's second call, after the first call's packets went in. */
+ *         callback's second call, after the first call's packets went in.
+ * mode 6: as mode 1, but GetAvcAu finds nothing before the next put, so the feed has ended.
+ * mode 7: as mode 6, but the short put ends inside a program-stream packet, so it has not. */
 /* CHECK with the case's name in its message. */
 #define EF_CHECK(x, text) do { char ef_msg_[192]; snprintf(ef_msg_, sizeof ef_msg_, text, tag[mode]); \
                                 CHECK((x), ef_msg_); } while (0)
+static uint32_t av_split_picture_at(const uint8_t *ps, uint32_t n, int k);
+static void put_padding_packet(uint8_t *at, uint32_t len);
 static void test_mpeg_feed_end_without_stream_size(int mode) {
-    static const char *const tag[6] = {"no size", "short mid-movie", "with size", "flush forgets",
-                                       "new offset forgets", "error after a wrap"};
+    static const char *const tag[8] = {"no size", "short mid-movie", "with size", "flush forgets",
+                                       "new offset forgets", "error after a wrap", "short, then dry",
+                                       "short in a packet"};
     uint32_t size = 0;
     uint8_t *image = build_psmf_av(&size, AV_LAYOUT_SPLIT);
     if (!image) { CHECK(0, "mpeg-eof: the A/V container builds"); return; }
-    const uint32_t ps = size - 2048u;
+    /* Mode 6 runs short where a picture's pack begins: a padding packet fills the packet before it. */
+    const uint32_t movie = size - 2048u;
+    const uint32_t cut = mode == 6 ? av_split_picture_at(image + 2048u, movie, AV_PICTURES / 2) : 0u;
+    const uint32_t gap = cut % MPEG_PACKET_SIZE ? MPEG_PACKET_SIZE - cut % MPEG_PACKET_SIZE : 0u;
+    const uint32_t ps = movie + gap;
     const uint32_t packets = (ps + MPEG_PACKET_SIZE - 1u) / MPEG_PACKET_SIZE;
     const uint32_t pad = packets * MPEG_PACKET_SIZE - ps;
     /* The ring has room past the movie, as a guest's does, so the last put asks for more
      * packets than are left and the callback runs short. */
     const uint32_t ring_packets = mode == 5 ? 45u : packets + 32u;
     uint8_t *source = calloc(packets, MPEG_PACKET_SIZE);
-    if (!source || (pad && pad < 6u) || EF_RING_DATA + ring_packets * MPEG_PACKET_SIZE > EF_CALLBACK) {
+    if (!source || (pad && pad < 6u) || (gap && gap < 6u) || (mode == 6 && !cut) ||
+         EF_RING_DATA + ring_packets * MPEG_PACKET_SIZE > EF_CALLBACK) {
         CHECK(0, "mpeg-eof: the movie and its padding fit the fixture");
         free(source);
         free(image);
         return;
     }
-    memcpy(source, image + 2048u, ps);
+    memcpy(source, image + 2048u, cut);
+    if (gap) put_padding_packet(source + cut, gap);
+    memcpy(source + cut + gap, image + 2048u + cut, movie - cut);
     if (pad) {
         uint8_t *tail = source + ps;
         tail[0] = 0x00; tail[1] = 0x00; tail[2] = 0x01; tail[3] = 0xbe;
@@ -6390,7 +6736,7 @@ static void test_mpeg_feed_end_without_stream_size(int mode) {
     s_ef_source = source;
     s_ef_packets = packets;
     s_ef_next = 0u;
-    s_ef_short_at = mode && mode != 5 ? packets / 2u + 3u : 0u;
+    s_ef_short_at = mode == 6 ? (cut + gap) / MPEG_PACKET_SIZE : mode && mode != 5 ? packets / 2u + 3u : 0u;
     s_ef_error_armed = mode == 5;
     s_ef_error_seen = 0;
     MEM_W32(EF_CALLBACK, 0u);
@@ -6473,6 +6819,25 @@ static void test_mpeg_feed_end_without_stream_size(int mode) {
         free(source);
         free(image);
         return;
+    }
+    if (mode == 7) {
+        pictures += eof_drain(avc);
+        pictures += eof_drain(avc);
+        EF_CHECK(s_ef_next == s_ef_short_at && s_ef_next < packets && !ctx->streamEnded,
+                 "mpeg-eof (%s): a dry GetAvcAu does not end a feed inside a packet");
+        eof_put_until_short();
+    }
+    if (mode == 6) {
+        /* The end at the dry GetAvcAu is not the movie's: the reader was only slow. */
+        pictures += eof_drain(avc);
+        EF_CHECK(s_ef_next == s_ef_short_at && s_ef_next < packets && ctx->streamEnded,
+                 "mpeg-eof (%s): a dry GetAvcAu after a short put ends the feed");
+        s_mpeg_feed_reopen_reported = 0;
+        const uint32_t went_in = eof_put();
+        EF_CHECK(went_in == 8u && !ctx->streamEnded && !ctx->videoEnd && !ctx->h264DemuxFailed &&
+                     s_mpeg_feed_reopen_reported,
+                 "mpeg-eof (%s): packets put after that open the feed again");
+        eof_put_until_short();
     }
     if (mode == 1 || mode == 2) {
         EF_CHECK(s_ef_next == s_ef_short_at && s_ef_next < packets,
@@ -6594,15 +6959,6 @@ static void short_feed_drain(uint32_t desc, uint32_t avc, uint32_t atrac, uint32
 /* The platform's H.264 backend, counted: how many SPS NAL units reach the decoder. A reopen
  * sends the stream's SPS and PPS again exactly once, and a feed that never ends sends
  * nothing extra (#3588). */
-#if defined(SR_H264_FFMPEG)              /* main selects FFmpeg when the build has it */
-extern const SrH264Backend sr_h264_ffmpeg_backend;
-static const SrH264Backend *const s_sp_platform = &sr_h264_ffmpeg_backend;
-#elif defined(_WIN32)
-extern const SrH264Backend sr_h264_mf_backend;
-static const SrH264Backend *const s_sp_platform = &sr_h264_mf_backend;
-#else
-static const SrH264Backend *const s_sp_platform = NULL;
-#endif
 static int s_sp_sps_units;   /* SPS NAL units sent to the decoder */
 static int sp_unit_sps_count(const uint8_t *d, uint32_t n) {
     int count = 0;
@@ -6634,7 +6990,7 @@ static const SrH264Backend s_sp_backend = {"count-sps", sp_create, sp_destroy, s
 static void sp_backend_restore(const char *before) {
     (void)sr_h264_select_backend_object(NULL);
 #if defined(SR_H264_FFMPEG)
-    CHECK(sr_h264_select_backend("ffmpeg"), "mpeg-short: the FFmpeg backend is selected again");
+    CHECK(select_platform_backend(), "mpeg-short: the FFmpeg backend is selected again");
 #endif
     CHECK(strcmp(sr_h264_selected_backend(), before) == 0,
           "mpeg-short: the backend selected before the case is selected again");
@@ -6642,8 +6998,8 @@ static void sp_backend_restore(const char *before) {
 
 /* #3588 at the H.264 layer, through a backend that records what reaches it: sr_h264_reopen
  * after an end. `drained`: the decoder was asked to drain (sr_h264_frame_ex with eos) before the
- * end; it is reset, and the next unit takes every SPS and PPS the stream gave (one SPS, PPS ids 0
- * and 1). Otherwise the decoder goes on as it is: no reset and nothing resent, and the demux takes
+ * end; it is reset, and the next unit that refers to no other takes every SPS and PPS the stream gave
+ * (one SPS, PPS ids 0 and 1); one that does is handed out without the decoder being given it. Otherwise the decoder goes on as it is: no reset and nothing resent, and the demux takes
  * the next packets. */
 static int s_rp_units, s_rp_resets, s_rp_last_sps, s_rp_last_pps;
 static int rp_create(void) { s_rp_units = s_rp_resets = 0; return 0; }
@@ -6676,6 +7032,7 @@ static void test_h264_reopen_after_end(int drained) {
     static const uint8_t pps1[] = {0, 0, 0, 1, 0x68, 0x5c};                     /* pic id 1 */
     static const uint8_t idr[] = {0, 0, 0, 1, 0x65, 0x88, 0x84};
     static const uint8_t p_slice[] = {0, 0, 0, 1, 0x41, 0x9a};
+    static const uint8_t i_slice[] = {0, 0, 0, 1, 0x41, 0x88};
     const char *const what = drained ? "h264-reopen (drained)" : "h264-reopen (not drained)";
     char msg[160];
     const char *before = sr_h264_selected_backend();
@@ -6687,8 +7044,8 @@ static void test_h264_reopen_after_end(int drained) {
     b.at = 0;
     b.overflow = 0;
     if (!b.d) { CHECK(0, "h264-reopen: the stream buffer is allocated"); return; }
-    /* Unit 0 carries the parameter sets; units 1 to 4 are one slice each. Units 0-2 are fed
-     * before the end, units 3 and 4 after it. */
+    /* Unit 0 carries the parameter sets; units 1 to 5 are one slice each, an I slice in unit 4. Units
+     * 0-2 are fed before the end, units 3 to 5 after it. */
     memcpy(es, aud, sizeof(aud)); n = sizeof(aud);
     memcpy(es + n, sps0, sizeof(sps0)); n += sizeof(sps0);
     memcpy(es + n, pps0, sizeof(pps0)); n += sizeof(pps0);
@@ -6697,7 +7054,8 @@ static void test_h264_reopen_after_end(int drained) {
     add_video_pes(&b, 1, 90000, es, n);
     memcpy(es, aud, sizeof(aud));
     memcpy(es + sizeof(aud), p_slice, sizeof(p_slice));
-    for (int i = 1; i <= 4; i++) {
+    for (int i = 1; i <= 5; i++) {
+        memcpy(es + sizeof(aud), i == 4 ? i_slice : p_slice, sizeof(p_slice));
         add_video_pes(&b, 1, 90000 + 3003 * i, es, (uint32_t)(sizeof(aud) + sizeof(p_slice)));
         if (i == 2) n = b.at;   /* the end comes after unit 2 */
     }
@@ -6722,8 +7080,9 @@ static void test_h264_reopen_after_end(int drained) {
     CHECK(sr_h264_reopen(id) == drained && s_rp_resets == drained, msg);
     snprintf(msg, sizeof(msg), "%s: the units after the end go in and come out", what);
     CHECK(sr_h264_feed(id, b.d + n, b.at - n) >= 0 && sr_h264_au_take(id, 0, &consumed, &pts) == 1 &&
-              s_rp_units == 4, msg);
-    snprintf(msg, sizeof(msg), "%s: the first unit after the end takes %s", what,
+              sr_h264_taken_unit_has_picture(id) == !drained && sr_h264_au_take(id, 0, &consumed, &pts) == 1 &&
+              sr_h264_taken_unit_has_picture(id) && s_rp_units == 5 - drained, msg);
+    snprintf(msg, sizeof(msg), "%s: the first unit decoded after the end takes %s", what,
              drained ? "the SPS and both PPS ids again" : "no parameter set");
     CHECK(s_rp_last_sps == drained && s_rp_last_pps == 2 * drained, msg);
     sr_h264_destroy(id);
@@ -6749,6 +7108,845 @@ static uint32_t av_split_picture_at(const uint8_t *ps, uint32_t n, int k) {
         at = pes + 6u + (((uint32_t)ps[pes + 4] << 8) | ps[pes + 5]);
     }
     return 0;
+}
+
+/* ---- a movie whose reader is slow (#286, #3588) ----------------------------------------------
+ *
+ * SL_PICTURES pictures of FIX_W_MBS x FIX_H_MBS macroblocks in groups of s_sl_group. A group's first is
+ * an IDR picture; each later one refers to the one before it: it skips all but its last eight
+ * macroblocks and one of the first eight, which are plain samples. So a picture is right only when
+ * every picture of its group before it was. The packs are laid out as a PSP movie's: one ring packet
+ * each, the pictures run through them without a gap, only a group's last pack is padded, and with
+ * `table` a group begins with a private stream 2 packet that holds the size of each of its pictures. */
+enum { SL_PICTURES = 24, SL_GROUP = 8, SL_MBS = FIX_W_MBS * FIX_H_MBS, SL_CAP = 256u * 1024u };
+static int s_sl_group = SL_GROUP;                /* a case can have longer groups */
+static int s_sl_sps;                             /* the SPS of its groups: 0 or an SPS_ value */
+static uint32_t s_sl_sound;                      /* packs with sound alone after each group */
+static uint8_t s_sl_ps[SL_CAP];
+static uint32_t s_sl_packets;
+static uint8_t s_sl_luma[SL_PICTURES][SL_MBS];   /* what each macroblock of each picture shows */
+static uint32_t s_sl_begin[SL_PICTURES];         /* the ring packet a picture begins in */
+static uint32_t s_sl_end[SL_PICTURES];           /* the ring packets up to its last byte */
+static int s_sl_split;                           /* the pack that ends inside a start code between two
+                                                  * pictures of the first group, or 0 */
+
+static void sl_picture(int k, ByteOut *out) {
+    static const uint8_t aud[6] = { 0, 0, 0, 1, 0x09, 0x10 };
+    static uint8_t scratch[8192];
+    const int g = k % s_sl_group;
+    uint8_t pcm[384];
+    BitW w;
+    if (g) memcpy(s_sl_luma[k], s_sl_luma[k - 1], SL_MBS);
+    for (int mb = 0; mb < SL_MBS; mb++)
+        if (!g || mb >= SL_MBS / 2 || mb == (g - 1) % (SL_MBS / 2)) s_sl_luma[k][mb] = (uint8_t)(30 + 7 * k + mb);
+    bo_raw(out, aud, sizeof(aud));
+    if (!g) {
+        bw_reset(&w, scratch, sizeof(scratch));
+        write_sps_full(&w, FIX_W_MBS, FIX_H_MBS, s_sl_sps);
+        emit_nal(out, 0x67, &w);
+        bw_reset(&w, scratch, sizeof(scratch));
+        write_pps(&w);
+        emit_nal(out, 0x68, &w);
+    }
+    bw_reset(&w, scratch, sizeof(scratch));
+    bw_ue(&w, 0u);                      /* first_mb_in_slice */
+    bw_ue(&w, g ? 0u : 2u);             /* slice_type: P or I */
+    bw_ue(&w, 0u);                      /* pic_parameter_set_id */
+    bw_u(&w, (uint32_t)g % 16u, 4);     /* frame_num */
+    if (!g) bw_ue(&w, (uint32_t)(k / s_sl_group % 2));   /* idr_pic_id */
+    if (s_sl_sps != SPS_MAIN_ORDER_2) bw_u(&w, 2u * (uint32_t)g % 16u, 4);   /* pic_order_cnt_lsb */
+    if (g) {
+        bw_bit(&w, 0);                  /* num_ref_idx_active_override_flag */
+        bw_bit(&w, 0);                  /* ref_pic_list_modification_flag_l0 */
+        bw_bit(&w, 0);                  /* adaptive_ref_pic_marking_mode_flag */
+    } else {
+        bw_bit(&w, 0);                  /* no_output_of_prior_pics_flag */
+        bw_bit(&w, 0);                  /* long_term_reference_flag */
+    }
+    bw_se(&w, 0);                       /* slice_qp_delta */
+    uint32_t skipped = 0u;
+    for (int mb = 0; mb < SL_MBS; mb++) {
+        if (g && mb < SL_MBS / 2 && mb != (g - 1) % (SL_MBS / 2)) { skipped++; continue; }
+        if (g) bw_ue(&w, skipped);      /* mb_skip_run */
+        skipped = 0u;
+        bw_ue(&w, g ? 30u : 25u);       /* mb_type: I_PCM */
+        memset(pcm, s_sl_luma[k][mb], 256u);
+        memset(pcm + 256, 128, 128u);
+        bw_raw(&w, pcm, sizeof(pcm));
+    }
+    bw_trailing(&w);
+    CHECK(!w.overflow, "slow reader: the picture fits its buffer");
+    emit_nal(out, g ? 0x41 : 0x65, &w);
+}
+
+static uint32_t sl_table_size(int table, uint32_t size) { return table == 2 ? size / 2u : table == 3 ? size * 2u : size; }
+
+/* `table`: 0 none, 1 right; 2 and 3: each size half or twice as big; 4: right, in a pack of its own.
+ * `filler`: so many bytes more in each group's first picture, in a filler data unit. */
+static void sl_build(int table, uint32_t filler) {
+    static uint8_t es[SL_PICTURES * 8192];
+    static const uint8_t pack[14] = { 0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xf8 };
+    uint32_t at = 0u;                   /* in s_sl_ps */
+    s_sl_split = 0;
+    for (int first = 0; first < SL_PICTURES; first += s_sl_group) {
+        ByteOut o = { es, sizeof(es), 0u, 0 };
+        uint32_t end[SL_PICTURES], done = 0u;
+        for (int i = 0; i < s_sl_group; i++) {
+            sl_picture(first + i, &o);
+            if (!i && filler) {
+                static const uint8_t head[4] = { 0, 0, 1, 0x0c };
+                bo_raw(&o, head, sizeof(head));
+                for (uint32_t n = 0; n < filler; n++) bo_byte(&o, 0xff);
+                bo_byte(&o, 0x80);
+            }
+            end[i] = o.n;
+        }
+        CHECK(!o.overflow, "slow reader: a group fits its buffer");
+        if (table == -4) table = 4;
+        for (int n = 0; done < o.n; n++) {
+            uint8_t *p = s_sl_ps + at;
+            uint32_t w = sizeof(pack);
+            if (at + MPEG_PACKET_SIZE > SL_CAP) { CHECK(0, "slow reader: the movie fits its buffer"); return; }
+            memset(p, 0, MPEG_PACKET_SIZE);
+            memcpy(p, pack, sizeof(pack));
+            if (!n && table > 0) {
+                uint8_t *t = p + w;
+                be32_at(t, 0x1bfu);
+                t[5] = (uint8_t)(18u + 4u * (uint32_t)s_sl_group);
+                t[6] = 1u;
+                t[7] = 0xe0u;
+                t[21] = (uint8_t)(2u + 4u * (uint32_t)s_sl_group);
+                t[23] = (uint8_t)s_sl_group;
+                for (int i = 0; i < s_sl_group; i++)
+                    be32_at(t + 24 + 4 * i, sl_table_size(table, end[i] - (i ? end[i - 1] : 0u)) | (i + 1 < s_sl_group ? 0x00800000u : 0u));
+                w += 24u + 4u * (uint32_t)s_sl_group;
+            }
+            if (!n && table == 4) {
+                put_padding_packet(p + w, MPEG_PACKET_SIZE - w);
+                at += MPEG_PACKET_SIZE;
+                n = -1;                 /* the pictures begin in the next pack, as the group's first */
+                table = -4;
+                continue;
+            }
+            const uint32_t opt = n ? 0u : 5u;
+            uint32_t len = MPEG_PACKET_SIZE - w - 9u - opt;
+            if (len > o.n - done) len = o.n - done;
+            const uint32_t left = MPEG_PACKET_SIZE - w - 9u - opt - len;
+            const uint32_t stuff = left < 6u ? left : 0u;    /* too small for a padding packet */
+            be32_at(p + w, 0x1e0u);
+            p[w + 4] = (uint8_t)((3u + opt + stuff + len) >> 8);
+            p[w + 5] = (uint8_t)(3u + opt + stuff + len);
+            p[w + 6] = 0x81u;
+            p[w + 7] = n ? 0u : 0x80u;
+            p[w + 8] = (uint8_t)(opt + stuff);
+            if (!n) put_pts(p + w + 9, FIX_BASE + av_video_pts(first));
+            memset(p + w + 9 + opt, 0xff, stuff);
+            memcpy(p + w + 9 + opt + stuff, es + done, len);
+            if (left >= 6u) put_padding_packet(p + MPEG_PACKET_SIZE - left, left);
+            for (int i = 0; i < s_sl_group; i++) {
+                const uint32_t begin = i ? end[i - 1] : 0u;
+                if (begin >= done && begin < done + len) s_sl_begin[first + i] = at / MPEG_PACKET_SIZE;
+                if (end[i] > done && end[i] <= done + len) s_sl_end[first + i] = at / MPEG_PACKET_SIZE + 1u;
+                if (i && begin + 2u == done + len && !first) s_sl_split = (int)(at / MPEG_PACKET_SIZE + 1u);
+            }
+            done += len;
+            at += MPEG_PACKET_SIZE;
+        }
+        for (uint32_t n = 0; n < s_sl_sound; n++, at += MPEG_PACKET_SIZE) {
+            uint8_t *p = s_sl_ps + at;
+            if (at + MPEG_PACKET_SIZE > SL_CAP) { CHECK(0, "slow reader: the movie fits its buffer"); return; }
+            memset(p, 0, MPEG_PACKET_SIZE);
+            memcpy(p, pack, sizeof(pack));
+            be32_at(p + sizeof(pack), 0x1bdu);
+            p[18] = (uint8_t)((MPEG_PACKET_SIZE - 20u) >> 8);
+            p[19] = (uint8_t)(MPEG_PACKET_SIZE - 20u);
+            p[20] = 0x81u;
+        }
+    }
+    s_sl_packets = at / MPEG_PACKET_SIZE;
+}
+
+/* A decoder that gives a picture only once the next unit is there, or when it is drained, as Media
+ * Foundation's can. */
+static int s_sl_in, s_sl_out;
+static int sl_create(void) { s_sl_in = s_sl_out = 0; return s_sp_platform->create(); }
+static int sl_reset(int id) { s_sl_in = s_sl_out = 0; return s_sp_platform->reset(id); }
+static int sl_submit(int id, const SrH264AccessUnit *au) {
+    const int r = s_sp_platform->submit_au(id, au);
+    s_sl_in += r >= 0;
+    return r;
+}
+static int sl_frame(int id, int eos, const SrH264FrameTarget *target, SrH264FrameInfo *info) {
+    if (!eos && s_sl_in - s_sl_out < 2) return 0;
+    const int r = s_sp_platform->frame(id, eos, target, info);
+    s_sl_out += r > 0;
+    return r;
+}
+static const SrH264Backend s_sl_backend = {"holds-one", sl_create, sp_destroy, sl_reset, sl_submit, sl_frame};
+
+/* How a run is played. */
+typedef struct {
+    int table;          /* the stream gives the sizes of its pictures */
+    int sized;          /* the header, with the movie's length, is known (sceMpegQueryStreamOffset) */
+    int rgb;            /* sceMpegAvcDecode instead of sceMpegAvcDecodeYCbCr; needs `sized` */
+    int holds;          /* the decoder holds a picture back */
+    uint32_t cut;       /* the read that comes late begins at this packet */
+    uint32_t then;      /* a second late read begins here, and comes after three seconds; 0: none */
+    uint32_t every;     /* or: one every so many packets */
+    uint32_t stall_ms;  /* and it comes after this long */
+    uint32_t packets;   /* the packets in the file; the header counts them all */
+    int plays;          /* times the movie is put, one after the other */
+    int skip;           /* the game takes every so manieth unit and does not decode it */
+    int once;           /* or only the first of those */
+} SlRun;
+enum { SL_SEEN = 4 * SL_PICTURES };
+static int s_sl_seen[SL_SEEN], s_sl_shown;       /* the picture shown, or -1 when it is none of them */
+static int s_sl_early_end, s_sl_refused;
+static int s_sl_at_once, s_sl_at_stop;           /* units taken when the reader first has nothing, and the
+                                                  * pictures shown up to a stop then */
+static int s_sl_overcounted;                     /* more units decoded than were handed out */
+static int s_sl_taken;                           /* units handed out */
+static uint64_t s_sl_lost_at_stop;               /* pictures that the stop's own one overwrote */
+static int s_sl_stops;                           /* sceMpegAvcDecodeStopYCbCr during a late read */
+static uint32_t s_sl_file, s_sl_short;           /* packets served over all plays; the next cut */
+static const SlRun *s_sl_run;
+
+static void sl_fill_body(CpuState *s) {
+    uint32_t give = s->r[5];
+    const uint32_t all = s_sl_run->packets * (uint32_t)s_sl_run->plays;
+    if (give > all - s_sl_file) give = all - s_sl_file;
+    if (give > s_sl_run->packets - s_sl_file % s_sl_run->packets)      /* a play's last read runs short */
+        give = s_sl_run->packets - s_sl_file % s_sl_run->packets;
+    if (s_sl_short > s_sl_file && give > s_sl_short - s_sl_file) give = s_sl_short - s_sl_file;
+    else if (s_sl_short == s_sl_file) give = 0u;
+    memcpy(SR_HOST(s->r[4]), s_sl_ps + (size_t)(s_sl_file % s_sl_run->packets) * MPEG_PACKET_SIZE,
+           (size_t)give * MPEG_PACKET_SIZE);
+    s_sl_file += give;
+    s->r[2] = give;
+    SR_AOT_RETURN_CAPTURE(s, s->r[31]);
+}
+
+/* Which picture is shown: every macroblock's middle sample has that picture's value. */
+static int sl_which(int rgb) {
+    for (int k = 0; k < SL_PICTURES; k++) {
+        int right = 1;
+        for (int mb = 0; mb < SL_MBS && right; mb++) {
+            const uint32_t x = (uint32_t)(mb % FIX_W_MBS) * 16u + 8u, y = (uint32_t)(mb / FIX_W_MBS) * 16u + 8u;
+            uint8_t px[4];
+            ref_psp_rgba(s_sl_luma[k][mb], 128, 128, px);
+            right = rgb ? guest_bytes_are(SL_FRAME + (y * 512u + x) * 4u, 1u, px[0])
+                        : MEM_R8(ref_ycbcr_luma(EF_YCBCR, x, y)) == s_sl_luma[k][mb];
+        }
+        if (right) return k;
+    }
+    return -1;
+}
+
+static void sl_show(int rgb) {
+    if (s_sl_shown < SL_SEEN) s_sl_seen[s_sl_shown] = sl_which(rgb);
+    s_sl_shown++;
+}
+
+/* Takes and decodes units until there is no data. */
+static void sl_drain(uint32_t avc) {
+    for (int guard = 0; guard < 4 * SL_PICTURES; guard++) {
+        const uint32_t r = guest_mpeg_import(NID_MPEG_GET_AVC_AU, EF_DESC, avc, EF_AU, EF_ATTR, 0u);
+        if (r != 0u) { s_sl_refused |= r != SCE_MPEG_ERROR_NO_DATA; return; }
+        s_sl_taken++;
+        if (s_sl_run->skip && s_sl_taken % s_sl_run->skip == 0 && (!s_sl_run->once || s_sl_taken == s_sl_run->skip)) continue;
+        MEM_W32(EF_INIT, 0u);
+        if (s_sl_run->rgb) {
+            Mpeg *ctx = mpeg_find(EF_DESC);
+            const int before = ctx->h264Frames;
+            const uint32_t d = mpeg_avc_decode(EF_DESC, EF_AU, 512u, EF_YCPTR, EF_INIT);
+            s_sl_refused |= d != 0u && d != SCE_MPEG_ERROR_NO_DATA;
+            if (ctx->h264Frames > before) sl_show(1);
+        } else {
+            const uint32_t d = guest_mpeg_import(NID_DECODE_YCBCR, EF_DESC, EF_AU, EF_YCPTR, EF_INIT, 0u);
+            s_sl_refused |= d != 0u && d != SCE_MPEG_ERROR_NO_DATA;
+            if (MEM_R32(EF_INIT) == 1u) sl_show(0);
+            /* A unit handed out again to decode out the rest owes no picture of its own: counted as one, it would
+             * cost a good picture after a later stop. */
+            const Mpeg *ctx = mpeg_find(EF_DESC);
+            s_sl_overcounted |= ctx && ctx->ycbcrWant > ctx->h264Units;
+        }
+    }
+}
+
+static uint32_t sl_put(void) {
+    const uint32_t room = guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, EF_RING, 0u, 0u, 0u, 0u);
+    return room ? guest_mpeg_import(NID_MPEG_RINGBUFFER_PUT, EF_RING, room < 8u ? room : 8u, room, 0u, 0u) : 0u;
+}
+
+/* The player asks again every 16 ms while its reader has nothing. A player that knows the movie's
+ * length says so by a put of no packets (#3386); another lets its callback come back short. */
+static void sl_poll(uint32_t avc, uint32_t ms) {
+    for (uint32_t t = 0; t <= ms; t += 16u) {
+        if (s_sl_run->sized) (void)guest_mpeg_import(NID_MPEG_RINGBUFFER_PUT, EF_RING, 0u, 32u, 0u, 0u);
+        else (void)sl_put();
+        sl_drain(avc);
+        s_media_vtime_us += 16000u;
+    }
+}
+
+/* Plays `run`; returns the context, or NULL when there is no decoder. The caller ends sceMpeg. */
+static Mpeg *sl_play(const SlRun *run, uint32_t *avc_out) {
+    s_sl_run = run;
+    s_sl_file = s_sl_shown = s_sl_early_end = s_sl_refused = s_sl_overcounted = s_sl_taken = 0;
+    s_sl_at_once = s_sl_at_stop = -1;
+    s_sl_short = run->every ? run->every : run->cut ? run->cut : UINT32_MAX;
+    (void)sr_h264_select_backend_object(run->holds ? &s_sl_backend : s_sp_platform);
+    memset(SR_HOST(EF_HDR), 0, 2048u);
+    memcpy(SR_HOST(EF_HDR), "PSMF0015", 8u);
+    be32_at((uint8_t *)SR_HOST(EF_HDR + 8u), 2048u);
+    be32_at((uint8_t *)SR_HOST(EF_HDR + 12u), s_sl_packets * MPEG_PACKET_SIZE);
+    MEM_W8(EF_HDR + 0x8eu, FIX_W_MBS);
+    MEM_W8(EF_HDR + 0x8fu, FIX_H_MBS);
+    MEM_W32(EF_CALLBACK, 0u);
+    sr_register(EF_CALLBACK, sl_fill_body);
+    MEM_W32(EF_DESC, 0u);
+    CHECK(mpeg_ringbuffer_construct(EF_RING, 32u, EF_RING_DATA, 32u * MPEG_RING_BYTES_PER_PKT, EF_CALLBACK, 0u) == 0u &&
+              mpeg_create(EF_DESC, EF_DATA, 0x10000u, EF_RING, 512u, 0u, 0u) == 0u &&
+              (!run->sized || mpeg_query_stream_offset(EF_DESC, EF_HDR, EF_OFF) == 0u) &&
+              mpeg_avc_init_ycbcr(EF_DESC, 1u, 480u, 272u, EF_YCBCR) == 0u,
+          "slow reader: the ring, the context and the picture buffer are set up");
+    MEM_W32(EF_YCPTR, run->rgb ? SL_FRAME : EF_YCBCR);
+    const uint32_t avc = *avc_out = mpeg_regist_stream(EF_DESC, MPEG_AVC_STREAM, 0u);
+    Mpeg *ctx = mpeg_find(EF_DESC);
+    const uint32_t all = run->packets * (uint32_t)run->plays;
+    uint32_t stall_ms = run->stall_ms;
+    for (int guard = 0; guard < 4096 && s_sl_file < all; guard++) {
+        (void)sl_put();
+        if (!ctx || ctx->h264 < 0) return NULL;
+        sl_drain(avc);
+        if (s_sl_file == s_sl_short) {
+            sl_poll(avc, 16u);          /* asks twice, as a player that knows the length has to */
+            s_sl_at_once = ctx->h264Units;
+            sl_poll(avc, stall_ms);
+            if (s_sl_stops) {
+                MEM_W32(EF_INIT, 0u);
+                s_sl_refused |= guest_mpeg_import(NID_STOP_YCBCR, EF_DESC, EF_YCPTR, EF_INIT, 0u, 0u) != 0u;
+                if (MEM_R32(EF_INIT) == 1u) sl_show(0);
+                s_sl_at_stop = s_sl_shown;
+                s_sl_lost_at_stop = ctx->picSuperseded;
+            }
+            s_sl_early_end |= ctx->streamEnded;
+            if (run->then && s_sl_file < run->then) {
+                s_sl_short = run->then;
+                stall_ms = 3000u;
+                continue;
+            }
+            s_sl_short = run->every ? s_sl_short + run->every : UINT32_MAX;
+        }
+    }
+    return ctx;
+}
+
+/* The movie is over: its end came after the wait, no more than one picture is still in the decoder, which
+ * sceMpegAvcDecodeStopYCbCr hands over, and the ring is empty. */
+static int sl_end(Mpeg *ctx, uint32_t avc) {
+    sl_poll(avc, 2u * MPEG_FEED_WAIT_US / 1000u);
+    const int over = ctx->streamEnded && ctx->videoEnd && !ctx->h264DemuxFailed && !s_sl_refused && !s_sl_overcounted;
+    if (!s_sl_run->rgb) {
+        MEM_W32(EF_INIT, 0u);
+        s_sl_refused |= guest_mpeg_import(NID_STOP_YCBCR, EF_DESC, EF_YCPTR, EF_INIT, 0u, 0u) != 0u;
+        if (MEM_R32(EF_INIT) == 1u) sl_show(0);
+    }
+    const int shown = s_sl_shown;
+    sl_poll(avc, 40u * 16u);            /* and it stays over */
+    return over && !s_sl_refused && ctx->streamEnded && s_sl_shown == shown &&
+           guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, EF_RING, 0u, 0u, 0u, 0u) == 32u;
+}
+
+/* The pictures of the movie that are whole in its first `packets` packets. */
+static int sl_whole_in(uint32_t packets) {
+    int pictures = 0;
+    while (pictures < SL_PICTURES && s_sl_end[pictures] <= packets) pictures++;
+    return pictures;
+}
+/* The pictures shown are the first `n` of the movie's plays, each once, in order and right. */
+static int sl_all_right(int n) {
+    int right = s_sl_shown == n;
+    for (int i = 0; i < n && right; i++) right = s_sl_seen[i] == i % SL_PICTURES;
+    return right;
+}
+/* Whatever a cut damaged, no picture comes out of order, and the last group is right. A damaged picture
+ * can look like the one before it, from which the decoder fills it up. */
+static int sl_goes_on(void) {
+    int last = -1;
+    for (int i = 0; i < s_sl_shown && i < SL_SEEN; i++) {
+        if (s_sl_seen[i] < 0) continue;
+        if (s_sl_seen[i] < last) return 0;
+        last = s_sl_seen[i];
+    }
+    for (int i = 0; i < s_sl_group; i++)
+        if (s_sl_shown < s_sl_group || s_sl_seen[s_sl_shown - 1 - i] != SL_PICTURES - 1 - i) return 0;
+    return 1;
+}
+
+static void sl_report(const char *what, const SlRun *run) {
+    fprintf(stderr, "FAIL: slow reader, %s: table %d, sized %d, rgb %d, holds %d, cut %u, then %u, every %u, %u ms, %u of %u packets, "
+                    "%d plays: shown %d:", what, run->table, run->sized, run->rgb, run->holds, run->cut, run->then, run->every,
+            run->stall_ms, run->packets, s_sl_packets, run->plays, s_sl_shown);
+    for (int i = 0; i < s_sl_shown && i < SL_SEEN; i++) fprintf(stderr, " %d", s_sl_seen[i]);
+    fprintf(stderr, "\n");
+    failures++;
+}
+
+/* A read that comes late costs a movie with a table of sizes nothing, wherever it cuts the stream: every
+ * packet of the movie is tried. Without the table, or when it is later than the wait, the movie goes on
+ * and is right again from the next IDR picture. A file that stops anywhere still ends.
+ * MUTANT: end a feed at the first dry GetAvcAu -- the pictures up to the next IDR are lost.
+ * MUTANT: keep the rest of a cut picture after an end -- the decoder refuses it for good.
+ * MUTANT: never end a feed whose picture is cut -- a file that stops inside one does not end. */
+/* The copy of a unit whose SPS names no reordered picture (sr_h264_name_no_reorder): this file's own reader of the SPS
+ * finds the depth, what is behind the SPS is untouched, and the build's decoder gives the same pictures for both. */
+static void test_h264_name_no_reorder(void) {
+    static uint8_t es[SL_PICTURES * 8192], y[2][64 * 64], cb[32 * 32], cr[32 * 32];
+    const SrH264Backend *platform = s_hg_inner ? s_hg_inner : s_sp_platform;
+    char msg[160];
+#define NR_CHECK(x, text) do { snprintf(msg, sizeof msg, "h264-order (SPS %d): %s", s_sl_sps, text); CHECK((x), msg); } while (0)
+    for (s_sl_sps = 0; s_sl_sps < SPS_KINDS; s_sl_sps++) {
+        ByteOut o = { es, sizeof(es), 0u, 0 };
+        uint32_t at[SL_PICTURES + 1] = {0};
+        SrH264Order order;
+        memset(&order, 0, sizeof(order));
+        for (int k = 0; k < SL_PICTURES; k++) {
+            sl_picture(k, &o);
+            at[k + 1] = o.n;
+            sr_h264_order_note(&order, es + at[k], at[k + 1] - at[k]);
+            const int names = s_sl_sps == SPS_NAMES_REORDER || s_sl_sps == SPS_NAMES_NO_REORDER;
+            const int want = !names && (s_sl_sps != SPS_MAIN || k >= s_sl_group);
+            if (s_sl_sps != SPS_NAMES_REORDER)   /* its SPS has other sizes than these slices */
+                NR_CHECK(sr_h264_order_can_name(&order) == want, "a depth of 0 is named when the stream shows it, and it names none");
+            NR_CHECK(sr_h264_unit_kinds(es + at[k], at[k + 1] - at[k]) ==
+                         (k % s_sl_group ? 0 : SR_H264_UNIT_SPS | SR_H264_UNIT_IDR), "the kinds of a unit");
+        }
+        uint32_t size = 0;
+        uint8_t *named = sr_h264_name_no_reorder(es, at[1], &size);
+        if (s_sl_sps == SPS_NAMES_REORDER || s_sl_sps == SPS_NAMES_NO_REORDER) {
+            NR_CHECK(!named, "an SPS that names its depth is not changed");
+            free(named);
+            continue;
+        }
+        NR_CHECK(named != NULL && size > at[1], "the SPS is changed");
+        if (!named) continue;
+        HgQueue q;
+        memset(&q, 0, sizeof(q));
+        q.depth = 99u;
+        if (s_sl_sps != SPS_MAIN_ORDER_2) {      /* this reader knows no clock in a VUI */
+            hg_named_depth(&q, named + 10, size - 10u);
+            NR_CHECK(q.named && q.depth == 0u && q.frames == 1u, "the changed SPS names a depth of 0 and room for its reference frame");
+        }
+        /* No start code and no three zero bytes inside it: its zero bytes keep their escapes (7.4.1). */
+        uint32_t sps_at = 9u, escapes = 0u, bare = 0u;
+        for (; !(named[sps_at] == 0u && named[sps_at + 1u] == 0u && named[sps_at + 2u] == 1u && (named[sps_at + 3u] & 0x1fu) == 8u); sps_at++) {
+            if (named[sps_at] || named[sps_at + 1u]) continue;
+            escapes += named[sps_at + 2u] == 3u;
+            bare += named[sps_at + 2u] < 3u;
+        }
+        NR_CHECK(!bare && (s_sl_sps != SPS_MAIN_ORDER_2 || escapes), "the zero bytes of the changed SPS are escaped");
+        const uint32_t rest = at[1] - 64u;
+        NR_CHECK(!memcmp(named + size - rest, es + at[1] - rest, rest), "the bytes behind the SPS are the same");
+        SrH264Order again;
+        memset(&again, 0, sizeof(again));
+        sr_h264_order_note(&again, named, size);
+        NR_CHECK(again.sps_seen && !again.unsure && again.named && again.order_type == order.order_type, "the changed SPS reads back");
+        if (platform) {
+            int ok = 1;
+            for (int use = 0; use < 2; use++) {
+                const int id = platform->create();
+                SrH264FrameInfo info;
+                SrH264FrameTarget target;
+                SrH264AccessUnit au;
+                memset(&target, 0, sizeof(target));
+                memset(&au, 0, sizeof(au));
+                memset(y[use], 0, sizeof(y[use]));
+                target.kind = SR_H264_TARGET_HOST_YUV;
+                target.host_buffer = y[use];
+                target.host_width = target.host_height = target.host_stride = 64;
+                target.host_cb = cb;
+                target.host_cr = cr;
+                target.host_c_stride = 32;
+                au.data = use ? named : es;
+                au.size = use ? size : at[1];
+                ok = ok && id >= 0 && platform->submit_au(id, &au) == 0;
+                au.data = es + at[1];
+                au.size = at[2] - at[1];
+                ok = ok && platform->submit_au(id, &au) == 0 && platform->frame(id, 1, &target, &info) > 0 &&
+                     platform->frame(id, 1, &target, &info) > 0 && platform->frame(id, 1, &target, &info) == 0;
+                if (id >= 0) platform->destroy(id);
+            }
+            NR_CHECK(ok && y[0][8] == s_sl_luma[1][0] && !memcmp(y[0], y[1], sizeof(y[0])), "both forms give the same pictures");
+        }
+        free(named);
+    }
+    s_sl_sps = 0;
+#undef NR_CHECK
+}
+
+/* A unit with an SPS (`sps` an SPS_ value, or -1 for none) and one slice whose picture order number ends in `lsb` (4 bits). */
+static void order_unit(SrH264Order *order, int sps, int idr, uint32_t type, uint32_t lsb) {
+    static uint8_t es[512], scratch[256];
+    ByteOut o = { es, sizeof(es), 0u, 0 };
+    BitW w;
+    if (sps >= 0) {
+        bw_reset(&w, scratch, sizeof(scratch));
+        write_sps_full(&w, FIX_W_MBS, FIX_H_MBS, sps);
+        emit_nal(&o, 0x67, &w);
+    }
+    bw_reset(&w, scratch, sizeof(scratch));
+    bw_ue(&w, 0u);
+    bw_ue(&w, type);
+    bw_ue(&w, 0u);
+    bw_u(&w, 0u, 4);
+    if (idr) bw_ue(&w, 0u);
+    bw_u(&w, lsb, 4);
+    bw_trailing(&w);
+    emit_nal(&o, idr ? 0x65 : 0x41, &w);
+    sr_h264_order_note(order, es, o.n);
+}
+
+/* What sr_h264_order_can_name goes by (SrH264Order), rule by rule; slice types: 0 P, 1 B, 2 I. */
+static void test_h264_order_rules(void) {
+    SrH264Order o;
+    memset(&o, 0, sizeof(o));
+    for (int i = 0; i < 4; i++) order_unit(&o, SPS_MAIN, 1, 2u, 0u);
+    CHECK(!sr_h264_order_can_name(&o), "h264-order: groups of one picture say nothing about the order");
+    order_unit(&o, -1, 0, 0u, 2u);
+    order_unit(&o, SPS_MAIN, 1, 2u, 0u);
+    CHECK(!sr_h264_order_can_name(&o), "h264-order: nor do groups of two");
+    order_unit(&o, -1, 0, 0u, 2u);
+    order_unit(&o, -1, 0, 0u, 4u);
+    CHECK(!sr_h264_order_can_name(&o), "h264-order: a group is whole when the next one begins");
+    order_unit(&o, SPS_MAIN, 1, 2u, 0u);
+    CHECK(sr_h264_order_can_name(&o), "h264-order: a whole group of three with no B slice settles it");
+    order_unit(&o, -1, 0, 1u, 2u);
+    CHECK(!sr_h264_order_can_name(&o), "h264-order: a B slice ends it");
+
+    memset(&o, 0, sizeof(o));
+    order_unit(&o, 0, 1, 2u, 0u);
+    order_unit(&o, -1, 0, 0u, 4u);
+    CHECK(sr_h264_order_can_name(&o), "h264-order: a gap in the numbers is no picture out of order");
+    order_unit(&o, -1, 0, 0u, 2u);
+    CHECK(!sr_h264_order_can_name(&o), "h264-order: a P picture that comes before an earlier one ends it too");
+
+    memset(&o, 0, sizeof(o));
+    order_unit(&o, 0, 1, 2u, 0u);
+    for (uint32_t k = 1; k < 100u; k++) order_unit(&o, -1, 0, 0u, 2u * k % 16u);
+    CHECK(sr_h264_order_can_name(&o) && o.highest == 198, "h264-order: numbers that start over at 16 go on counting");
+
+    memset(&o, 0, sizeof(o));
+    order_unit(&o, 0, 1, 2u, 0u);
+    order_unit(&o, SPS_MAIN_ORDER_2, 1, 2u, 0u);
+    CHECK(!sr_h264_order_can_name(&o), "h264-order: a stream with two kinds of SPS is left alone");
+
+    memset(&o, 0, sizeof(o));
+    order_unit(&o, 0, 1, 2u, 0u);
+    o.ref_msb = o.highest = INT32_MAX - 15;      /* as after very many units without an IDR picture */
+    o.ref_lsb = 14;
+    order_unit(&o, -1, 0, 0u, 0u);
+    CHECK(!sr_h264_order_can_name(&o) && o.unsure && !o.reorders, "h264-order: a number too large to count is left alone, not computed");
+}
+
+/* A unit that isn't what it should be: nothing is named for the stream, and nothing is read past its end. */
+static void test_h264_order_refuses(void) {
+    static uint8_t es[8192];
+    static uint8_t sps[512];
+    for (int kind = 0; kind < 3; kind++) {
+        BitW w;
+        ByteOut o = { es, sizeof(es), 0u, 0 };
+        bw_reset(&w, sps, sizeof(sps));
+        bw_u(&w, kind == 0 ? 100u : 77u, 8);
+        bw_u(&w, 0u, 8);
+        bw_u(&w, 30u, 8);
+        bw_ue(&w, 0u);
+        bw_ue(&w, 0u);
+        bw_ue(&w, kind == 1 ? 1u : 0u);                         /* pic_order_cnt_type */
+        if (kind == 1) { bw_bit(&w, 0); bw_ue(&w, 0u); bw_ue(&w, 0u); bw_ue(&w, 0u); }
+        else bw_ue(&w, 0u);
+        bw_ue(&w, 1u); bw_bit(&w, 0); bw_ue(&w, 3u); bw_ue(&w, 1u);
+        bw_bit(&w, kind != 2);                                  /* frame_mbs_only_flag */
+        if (kind == 2) bw_bit(&w, 0);
+        bw_bit(&w, 1); bw_bit(&w, 0); bw_bit(&w, 0);
+        bw_trailing(&w);
+        emit_nal(&o, 0x67, &w);
+        SrH264Order order;
+        memset(&order, 0, sizeof(order));
+        order.whole_group = 1;
+        sr_h264_order_note(&order, es, o.n);
+        CHECK(!sr_h264_order_can_name(&order),
+              kind == 0 ? "h264-order: a profile the PSP does not have is left alone"
+                        : kind == 1 ? "h264-order: picture order type 1 is left alone" : "h264-order: fields are left alone");
+        for (uint32_t n = 0; n <= o.n; n++) {
+            uint8_t *cut = (uint8_t *)malloc(n ? n : 1u);       /* the sanitizer watches its end */
+            uint32_t size = 0;
+            if (!cut) continue;
+            memcpy(cut, es, n);
+            memset(&order, 0, sizeof(order));
+            sr_h264_order_note(&order, cut, n);
+            free(sr_h264_name_no_reorder(cut, n, &size));
+            free(cut);
+        }
+    }
+}
+
+/* Whether the decoder of this run holds pictures back: Media Foundation, or --hold-groups. */
+static int sl_platform_holds(void) {
+    static uint8_t es[SL_PICTURES * 8192], y[64 * 64], cb[32 * 32], cr[32 * 32];
+    ByteOut o = { es, sizeof(es), 0u, 0 };
+    SrH264FrameTarget target;
+    SrH264FrameInfo info;
+    memset(&target, 0, sizeof(target));
+    target.kind = SR_H264_TARGET_HOST_YUV;
+    target.host_buffer = y;
+    target.host_width = target.host_height = target.host_stride = 64;
+    target.host_cb = cb;
+    target.host_cr = cr;
+    target.host_c_stride = 32;
+    const int id = sr_h264_create();
+    int first = 0;
+    for (int k = 0; id >= 0 && k < SL_PICTURES && !first; k++) {
+        const uint32_t from = o.n;
+        sl_picture(k, &o);
+        CHECK(sr_h264_submit_au(id, es + from, o.n - from) == 0, "slow reader: the decoder takes the unit");
+        if (sr_h264_frame_ex(id, 0, &target, &info) > 0) first = k + 1;
+    }
+    if (id >= 0) sr_h264_destroy(id);
+    static const char *const what[SPS_KINDS] = { "baseline", "", "baseline, naming no reordered picture", "main", "main, picture order type 2" };
+    printf("slow reader: the decoder gives its first picture after %d units in groups of %d (SPS: %s)\n", first, s_sl_group, what[s_sl_sps]);
+    /* No picture of these is reordered, and only the main profile with order type 0 leaves that open at the start:
+     * h264_mf.c names it for Media Foundation, which otherwise waits for a group. --hold-groups does not. */
+    CHECK(first == 1 || s_hg_inner || s_sl_sps == SPS_MAIN, "slow reader: a movie that can't reorder is given at once");
+    return first != 1;
+}
+
+static void test_mpeg_slow_reader(void) {
+    if (!s_sp_platform || !sr_h264_backend_available()) {
+        media_skip("a movie whose reader is slow needs a real H.264 backend\n");
+        return;
+    }
+    const char *before = sr_h264_selected_backend();
+    uint32_t avc = 0u;
+    sl_build(0, 0u);
+    const int holding = sl_platform_holds();
+    for (int table = 0; table < 2; table++) {
+        sl_build(table, 0u);
+        CHECK(s_sl_packets > 3u * SL_PICTURES / 2u, "slow reader: the pictures run over several packets");
+        for (int kind = 0; kind < 5; kind++) {
+            SlRun run = {0};
+            run.table = table;
+            run.sized = kind == 1 || kind >= 3;
+            run.rgb = kind >= 3;
+            run.holds = kind == 2 || kind == 4;
+            run.plays = 1;
+            run.packets = s_sl_packets;
+            for (uint32_t cut = 0; cut < s_sl_packets; cut++) {   /* 0: no read is late */
+                for (int late = 0; late < (cut ? 2 : 1); late++) {
+                    run.cut = cut;
+                    run.stall_ms = late ? 3000u : 500u;
+                    Mpeg *ctx = sl_play(&run, &avc);
+                    const int over = ctx && sl_end(ctx, avc);
+                    const int whole = !cut || (table && !late);
+                    checks++;
+                    /* With the table each whole picture comes at once; and a decoder that holds none back
+                     * gives a picture for every unit, whatever was cut off.
+                     * ALLOWED for one that holds pictures back, after a read later than the wait: it was drained for
+                     * them, so what refers to the pictures before is left out up to the next IDR picture. */
+                    if (!over || (cut && table && s_sl_at_once != sl_whole_in(cut)) ||
+                        (table && !run.holds && !holding && s_sl_shown != SL_PICTURES) ||
+                        !(whole ? sl_all_right(SL_PICTURES) && !s_sl_early_end
+                                : cut > s_sl_begin[SL_PICTURES - s_sl_group] || sl_goes_on()))
+                        sl_report(late ? "later than the wait" : "a late read", &run);
+                    mpeg_finish();
+                }
+            }
+            run.stall_ms = 400u;
+            run.cut = 0u;
+            run.every = 7u;
+            Mpeg *ctx = sl_play(&run, &avc);
+            checks++;
+            if (!ctx || !sl_end(ctx, avc) || (table && !sl_all_right(SL_PICTURES))) sl_report("one after the other", &run);
+            mpeg_finish();
+            run.every = 0u;
+            /* The file stops here: the pictures before are right, and the movie ends. */
+            for (uint32_t packets = 1u; packets < s_sl_packets; packets++) {
+                const int pictures = sl_whole_in(packets);
+                run.packets = packets;
+                ctx = sl_play(&run, &avc);
+                const int over = ctx && sl_end(ctx, avc);
+                int right = s_sl_shown >= pictures && s_sl_shown <= pictures + 1;
+                for (int i = 0; i < pictures && right; i++) right = s_sl_seen[i] == i;
+                checks++;
+                if (!over || !right) sl_report("the file stops", &run);
+                mpeg_finish();
+            }
+            run.packets = s_sl_packets;
+        }
+        /* A game stops the decoder while its reader is late, and plays on: the picture the decoder held
+         * comes with the stop, and the movie is right again from the next IDR picture.
+         * ALLOWED for a decoder that holds a group back: the pictures of that group which the stop's own one overwrote.
+         * A PSP would have shown them before; here the decoder gives them with the stop, which has one buffer. */
+        for (int holds = 0; holds < 2; holds++) {
+            SlRun stop = {0};
+            stop.table = table;
+            stop.holds = holds;
+            stop.plays = 1;
+            stop.packets = s_sl_packets;
+            for (stop.cut = 1u; stop.cut <= s_sl_begin[SL_PICTURES - s_sl_group]; stop.cut++) {
+                stop.stall_ms = 32u;
+                s_sl_stops = 1;
+                Mpeg *stopped = sl_play(&stop, &avc);
+                s_sl_stops = 0;
+                checks++;
+                if (!stopped || !sl_end(stopped, avc) || !sl_goes_on() ||
+                    (!holding && s_sl_lost_at_stop) ||
+                    (table && s_sl_at_stop + (int)s_sl_lost_at_stop != sl_whole_in(stop.cut)))
+                    sl_report("a stop while it is late", &stop);
+                mpeg_finish();
+            }
+        }
+        /* A game that takes units and does not decode them, as a slow one can: the decoder still gives their pictures,
+         * later ones at the end, and the movie ends.
+         * MUTANT: count no unit that is handed out again as owed -- the last unit is handed out for ever. */
+        for (int kind = 0; kind < 8; kind++) {
+            SlRun skips = {0};
+            skips.table = table;
+            skips.rgb = skips.sized = kind & 1;
+            skips.holds = kind >> 1 & 1;
+            skips.once = kind >> 2;
+            skips.skip = 5;
+            skips.plays = 1;
+            skips.packets = s_sl_packets;
+            Mpeg *skipped = sl_play(&skips, &avc);
+            checks++;
+            if (!skipped || !sl_end(skipped, avc) || !sl_all_right(SL_PICTURES)) sl_report("units taken and not decoded", &skips);
+            mpeg_finish();
+        }
+        /* The same movie three times over, as a loop puts it. */
+        SlRun loop = {0};
+        loop.table = table;
+        loop.plays = 3;
+        loop.packets = s_sl_packets;
+        Mpeg *ctx = sl_play(&loop, &avc);
+        checks++;
+        if (!ctx || !sl_end(ctx, avc) || !sl_all_right(3 * SL_PICTURES)) sl_report("a loop", &loop);
+        mpeg_finish();
+    }
+    /* The table in a pack of its own, so a read can end after it and before the pictures. */
+    sl_build(4, 0u);
+    for (uint32_t cut = 1u; cut < s_sl_packets; cut++) {
+        SlRun run = {0};
+        run.table = 4;
+        run.plays = 1;
+        run.packets = s_sl_packets;
+        run.cut = cut;
+        run.stall_ms = 500u;
+        Mpeg *ctx = sl_play(&run, &avc);
+        checks++;
+        if (!ctx || !sl_end(ctx, avc) || !sl_all_right(SL_PICTURES) || s_sl_early_end) sl_report("a table alone", &run);
+        mpeg_finish();
+    }
+    /* A pack that ends two bytes into a delimiter's start code: those bytes are no picture, whether the
+     * rest comes in time, too late or never. */
+    for (uint32_t filler = 1u; filler < 4096u; filler++) {
+        sl_build(1, filler);
+        if (s_sl_split) break;
+    }
+    CHECK(s_sl_split, "slow reader: a pack ends inside a start code");
+    for (int late = 0; late < 3 && s_sl_split; late++) {
+        SlRun run = {0};
+        run.table = 1;
+        run.plays = 1;
+        run.packets = late == 2 ? (uint32_t)s_sl_split : s_sl_packets;
+        run.cut = late == 2 ? 0u : (uint32_t)s_sl_split;
+        run.stall_ms = late ? 3000u : 500u;
+        const int n = late == 2 ? sl_whole_in(run.packets) : SL_PICTURES;
+        Mpeg *ctx = sl_play(&run, &avc);
+        checks++;
+        if (!ctx || !sl_end(ctx, avc) || !(late == 1 ? sl_goes_on() : sl_all_right(n))) sl_report("inside a start code", &run);
+        mpeg_finish();
+    }
+    /* A group with more pictures, so its table has more entries. */
+    s_sl_group = SL_PICTURES;
+    sl_build(1, 0u);
+    for (uint32_t cut = 1u; cut < s_sl_packets; cut++) {
+        SlRun run = {0};
+        run.table = 1;
+        run.plays = 1;
+        run.packets = s_sl_packets;
+        run.cut = cut;
+        run.stall_ms = 500u;
+        Mpeg *ctx = sl_play(&run, &avc);
+        checks++;
+        if (!ctx || !sl_end(ctx, avc) || !sl_all_right(SL_PICTURES) || s_sl_early_end) sl_report("a long group", &run);
+        mpeg_finish();
+    }
+    s_sl_group = SL_GROUP;
+    /* Every kind of SPS. With the main profile and order type 0 h264_mf.c names the depth from the second group on, so
+     * the decoder is emptied and changes over in the middle of the movie. */
+    for (int kind = 0; kind < 2 * (SPS_KINDS - SPS_NAMES_NO_REORDER); kind++) {
+        const int rgb = kind % 2;
+        s_sl_sps = SPS_NAMES_NO_REORDER + kind / 2;
+        if (!rgb) (void)sl_platform_holds();
+        sl_build(1, 0u);
+        for (uint32_t cut = 0u; cut < s_sl_packets; cut++) {
+            SlRun run = {0};
+            run.table = run.plays = 1;
+            run.sized = run.rgb = rgb;
+            run.packets = s_sl_packets;
+            run.cut = cut;
+            run.stall_ms = 500u;
+            Mpeg *ctx = sl_play(&run, &avc);
+            checks++;
+            if (!ctx || !sl_end(ctx, avc) || !sl_all_right(SL_PICTURES) || s_sl_early_end) sl_report(s_sl_sps == SPS_MAIN ? "main profile" : s_sl_sps == SPS_MAIN_ORDER_2 ? "order type 2" : "no reordering named", &run);
+            mpeg_finish();
+        }
+    }
+    s_sl_sps = 0;
+    /* Sound alone after a group: a read comes late before it, and the next one after it later than the
+     * wait. The feed ends with no unit open and none in the ring, while the decoder can still hold the
+     * group's last picture: it is decoded out, and the movie goes on or ends with every picture.
+     * MUTANT: work out what the decoder holds before the end is known -- the movie stands still. */
+    for (s_sl_sound = 1u; s_sl_sound < 3u; s_sl_sound++) {
+        sl_build(1, 0u);
+        for (int kind = 0; kind < 4; kind++) {
+            for (int group = s_sl_group; group <= SL_PICTURES; group += s_sl_group) {
+                SlRun run = {0};
+                run.table = run.plays = 1;
+                run.holds = kind & 1;
+                run.sized = run.rgb = kind >> 1;
+                run.packets = s_sl_packets;
+                run.cut = s_sl_end[group - 1];
+                run.then = run.cut + s_sl_sound;
+                run.stall_ms = 100u;
+                Mpeg *ctx = sl_play(&run, &avc);
+                checks++;
+                if (!ctx || !sl_end(ctx, avc) || !sl_all_right(SL_PICTURES)) sl_report("sound after a group", &run);
+                mpeg_finish();
+            }
+        }
+    }
+    s_sl_sound = 0u;
+    /* A table that is wrong spoils pictures at a late read, but the movie goes on and ends. */
+    for (int wrong = 0; wrong < 4; wrong++) {
+        const int table = 2 + wrong % 2;
+        SlRun run = {0};
+        sl_build(table, 0u);
+        run.table = table;
+        run.holds = run.sized = run.rgb = wrong / 2;
+        run.plays = 1;
+        run.packets = s_sl_packets;
+        run.stall_ms = 100u;
+        for (run.cut = 1u; run.cut < s_sl_packets; run.cut++) {
+            Mpeg *ctx = sl_play(&run, &avc);
+            checks++;
+            if (!ctx || !sl_end(ctx, avc) || !(run.cut > s_sl_begin[SL_PICTURES - s_sl_group] || sl_goes_on()))
+                sl_report("a wrong table", &run);
+            mpeg_finish();
+        }
+    }
+    sp_backend_restore(before);
 }
 
 static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
@@ -8862,8 +10060,11 @@ int main(int argc, char **argv) {
      * fuzz request must not pass as a run that never fuzzed. */
     unsigned fuzz_iterations = 0;
     const int videorec_run = argc == 4 && strcmp(argv[1], "--videorec-audio") == 0;
+    int hold_groups = 0;
     for (int i = 1; i < argc && !videorec_run; i++) {
-        if (strcmp(argv[i], "--fuzz-iters") == 0) {
+        if (strcmp(argv[i], "--hold-groups") == 0) {
+            hold_groups = 1;
+        } else if (strcmp(argv[i], "--fuzz-iters") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "psmf_media_selftest: --fuzz-iters needs a count (0-100000)\n");
                 return 2;
@@ -8907,6 +10108,16 @@ int main(int argc, char **argv) {
           "the media fixture reports the FFmpeg backend selection");
     CHECK(sr_h264_backend_available(), "the explicitly selected FFmpeg backend is available");
 #endif
+    if (hold_groups) {
+        if (!s_sp_platform || !sr_h264_backend_available()) {
+            fprintf(stderr, "psmf_media_selftest: --hold-groups SKIPPED: this build has no H.264 decoder\n");
+            return 0;
+        }
+        s_hg_inner = s_sp_platform;
+        s_sp_platform = &s_hg_backend;
+        CHECK(select_platform_backend() && strcmp(sr_h264_selected_backend(), "holds-groups") == 0,
+              "--hold-groups selects the decoder that holds a group back");
+    }
 
     test_unused_player_slot_release_keeps_decoder_zero();   /* first: no slot used yet */
     test_video_only_stream_keeps_audio_track_empty();
@@ -8933,6 +10144,7 @@ int main(int argc, char **argv) {
     test_mpeg_ycbcr_measured_contract();
     test_mpeg_csc_measured_range_and_16bit();
     test_mpeg_ycbcr_modes_2_and_3();
+    test_mpeg_ycbcr_recorded_colours();
     test_mpeg_ycbcr_mode2_decode();
     test_mpeg_ycbcr_picture_time_by_bytes();
     test_mpeg_ycbcr_guest_decode();
@@ -8985,6 +10197,12 @@ int main(int argc, char **argv) {
     test_mpeg_feed_end_without_stream_size(3);
     test_mpeg_feed_end_without_stream_size(4);
     test_mpeg_feed_end_without_stream_size(5);
+    test_mpeg_feed_end_without_stream_size(6);
+    test_mpeg_feed_end_without_stream_size(7);
+    test_h264_name_no_reorder();
+    test_h264_order_refuses();
+    test_h264_order_rules();
+    test_mpeg_slow_reader();
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(0);
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(1);
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(2);
@@ -9031,6 +10249,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "note: %d decode cell(s) reported SKIP in a Media Foundation build\n", media_skips);
     CHECK(media_skips == 0, "a Media Foundation build runs every decode cell (no SKIP)");
 #endif
+
+    if (hold_groups)
+        CHECK(strcmp(sr_h264_selected_backend(), "holds-groups") == 0, "every case of --hold-groups went back to that decoder");
 
     if (failures) {
         fprintf(stderr, "psmf_media_selftest: %d checks, %d FAILURES, %d skipped\n", checks,
