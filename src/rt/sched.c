@@ -106,6 +106,10 @@ void sched_liveness_set_starvation_limit(unsigned limit);
 #include <SDL3/SDL_thread.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
+#if defined(__3DS__)
+#include <3ds/result.h>   /* the preemption timer's thread priority */
+#include <3ds/svc.h>
+#endif
 #else
 #define SCHED_HOST_SDL3 0
 #include <errno.h>
@@ -4202,50 +4206,6 @@ static void switch_to_scheduler(void) {
     sr_coro_switch(s_sched_coro);
 }
 
-static int s_t111_on = -1;
-static int s_t111_max = 256;
-typedef struct { uint32_t pc, ra; uint64_t tick; } T111Rec;
-static T111Rec s_t111[256];
-static int s_t111_n = 0;
-static uint32_t s_t111_last_pc = 0;
-static int s_t111_latched = 0;
-static void t111_trace(CpuState *s) {
-    if (s_t111_on < 0) {
-        const char *e = getenv("SR_T111PC");
-        s_t111_on = e ? 1 : 0;
-        const char *m = getenv("SR_T111PC_MAX");
-        if (m) { int v = atoi(m); if (v > 0 && v <= 256) s_t111_max = v; }
-        fprintf(stderr, "T111: trace init on=%d max=%d\n", s_t111_on, s_t111_max);
-    }
-    if (!s_t111_on || s_cur < 0) return;
-    TCB *t = &s_tcb[s_cur];
-    if (!sched_uid_is_launcher(t->uid)) return;
-    uint32_t pc = s->pc ? s->pc : t->saved.pc;
-    uint32_t ra = s->r[31] ? s->r[31] : t->saved.r[31];
-    if (pc == s_t111_last_pc && s_t111_n > 0) return;
-    s_t111_last_pc = pc;
-    if (s_t111_n >= s_t111_max) return;
-    s_t111[s_t111_n].pc = pc;
-    s_t111[s_t111_n].ra = ra;
-    s_t111[s_t111_n].tick = s_tick;
-    s_t111_n++;
-    if (s_t111_n == s_t111_max && !s_t111_latched) {
-        s_t111_latched = 1;
-        fprintf(stderr, "T111: latch reached (%d entries). Recent PCs:\n", s_t111_max);
-        for (int i = 0; i < s_t111_n; i++)
-            fprintf(stderr, "  tick=%llu pc=0x%08x ra=0x%08x\n",
-                    (unsigned long long)s_t111[i].tick, s_t111[i].pc, s_t111[i].ra);
-        fflush(stderr);
-    }
-}
-void sr_t111_dump(void) {
-    fprintf(stderr, "T111: dump (%d entries)\n", s_t111_n);
-    for (int i = 0; i < s_t111_n; i++)
-        fprintf(stderr, "  tick=%llu pc=0x%08x ra=0x%08x\n",
-                (unsigned long long)s_t111[i].tick, s_t111[i].pc, s_t111[i].ra);
-    fflush(stderr);
-}
-
 /* ---- preemption timer (#1296) --------------------------------------------------------
  * The PSP's thread scheduler is preemptive: when the delay or timed wait of a thread
  * stronger than the running one runs out, the timer interrupt hands it the CPU at once,
@@ -4268,6 +4228,8 @@ static int s_preempt_timer_mode;
 #if SCHED_HOST_SDL3   /* THREAD mode: only a build with SDL3 has the host thread */
 static SDL_Mutex *s_preempt_timer_mutex;
 static SDL_Condition *s_preempt_timer_cond;
+static SDL_Thread *s_preempt_timer_thread;
+static int s_preempt_timer_quit;   /* under the mutex: the thread returns at its next look */
 #endif
 static uint64_t s_preempt_timer_at_ns = UINT64_MAX;   /* host ns; under the mutex in THREAD mode */
 static uint64_t s_preempt_timer_published = UINT64_MAX;   /* the guest thread's last published value */
@@ -4387,11 +4349,29 @@ static void sched_host_thread_raise(const char *which) {
     fflush(stderr);
 }
 
+#if defined(__3DS__)
+/* On the 3DS, SDL gives both threads the same priority, and threads of equal priority on one core
+ * never interrupt each other there: the timer ran only once the scheduler's thread slept, so a
+ * stronger guest thread waited for the running one. The timer therefore gets the priority one
+ * step above the scheduler's (a smaller number is stronger). It sleeps until a deadline, raises
+ * its flags and sleeps again. */
+static int32_t s_sched_thread_priority;
+static void sched_preempt_timer_above_scheduler(void) {
+    const Result set = svcSetThreadPriority(CUR_THREAD_HANDLE, s_sched_thread_priority - 1);
+    if (R_FAILED(set))
+        fprintf(stderr, "sched: the 3DS refused the preemption timer a priority above the scheduler's "
+                        "(0x%08lx); a stronger due thread can wait for the running one\n", (unsigned long)set);
+}
+#endif
+
 static int SDLCALL sched_preempt_timer_main(void *unused) {
     (void)unused;
     sched_host_thread_raise("preemption timer");
+#if defined(__3DS__)
+    sched_preempt_timer_above_scheduler();
+#endif
     SDL_LockMutex(s_preempt_timer_mutex);
-    for (;;) {
+    while (!s_preempt_timer_quit) {
         const uint64_t at = s_preempt_timer_at_ns;
         if (at == UINT64_MAX) {
             SDL_WaitCondition(s_preempt_timer_cond, s_preempt_timer_mutex);
@@ -4417,15 +4397,39 @@ static int SDLCALL sched_preempt_timer_main(void *unused) {
             SDL_LockMutex(s_preempt_timer_mutex);
         }
     }
+    SDL_UnlockMutex(s_preempt_timer_mutex);
     return 0;
 }
 #endif
+
+/* End the timer's thread and wait for it. The driver's teardown calls this before the host window
+ * goes away, and every exit() does (sched_preempt_timer_start registers it). No SDL_Quit may run
+ * before it: after one, SDL_WaitThread returns without waiting. The 3DS needs
+ * it most: there the program gives its memory back before the process ends, and a timer still
+ * running then writes to a stack that is gone. The thread wakes within a millisecond. The mutex and
+ * the condition stay: an exit() from another host thread may find the scheduler publishing. */
+void sched_preempt_timer_stop(void) {
+#if SCHED_HOST_SDL3
+    if (!s_preempt_timer_thread) return;
+    SDL_LockMutex(s_preempt_timer_mutex);
+    s_preempt_timer_quit = 1;
+    SDL_SignalCondition(s_preempt_timer_cond);
+    SDL_UnlockMutex(s_preempt_timer_mutex);
+    SDL_WaitThread(s_preempt_timer_thread, NULL);
+    s_preempt_timer_thread = NULL;
+#endif
+}
 
 void sched_preempt_timer_start(void) {
     pace_setup();
     if (!s_pace_on || s_preempt_timer_mode != SCHED_PREEMPT_TIMER_OFF) return;
 #if SCHED_HOST_SDL3
     sched_host_thread_raise("scheduler");   /* the driver calls this on the scheduler's thread */
+#if defined(__3DS__)
+    s32 own = 0x30;   /* the main thread's usual priority, if the call below fails */
+    (void)svcGetThreadPriority(&own, CUR_THREAD_HANDLE);
+    s_sched_thread_priority = own;
+#endif
     s_preempt_timer_mutex = SDL_CreateMutex();
     s_preempt_timer_cond = SDL_CreateCondition();
     SDL_Thread *thread = s_preempt_timer_mutex && s_preempt_timer_cond
@@ -4435,8 +4439,10 @@ void sched_preempt_timer_start(void) {
                         "waits for the running thread's next scheduler boundary\n");
         return;
     }
-    SDL_DetachThread(thread);
+    s_preempt_timer_thread = thread;
     s_preempt_timer_mode = SCHED_PREEMPT_TIMER_THREAD;
+    if (atexit(sched_preempt_timer_stop) != 0)
+        fprintf(stderr, "sched: no exit handler for the preemption timer; an exit() leaves its thread running\n");
 #else
     fprintf(stderr, "sched: preemption timer unavailable (this build has no SDL3, so no host "
                     "thread); a stronger due thread waits for the running thread's next scheduler "
@@ -4679,7 +4685,6 @@ void sr_yield(CpuState *s) {
         return;                            /* not in a thread */
     }
     s_tick++;
-    t111_trace(s);
     /* Once Home has arrived, the next poll belongs inside the timed hold. */
     if (!sched_backgrounded()) sched_pump_host_window();
     /* The PSP VBLANK is an interrupt source: time crossing its deadline latches
@@ -6985,7 +6990,6 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                                     "runtime runs can wake one; the run stops here (#3382)\n",
                             end.waiting);
                 sched_dump_threads();
-                if (s_t111_on && s_t111_n) sr_t111_dump();
                 if (end.kind == SCHED_END_DEADLOCK) {
                     sched_record_deadlock_stop();
                     run_status = SCHED_RUN_GUEST_DEADLOCK;
@@ -7008,7 +7012,6 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                                     "no thread. Dumping thread states:\n",
                             SCHED_IDLE_NO_PROGRESS_LIMIT);
                     sched_dump_threads();
-                    if (s_t111_on && s_t111_n) sr_t111_dump();
                     break;
                 }
             } else {
