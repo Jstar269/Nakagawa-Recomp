@@ -3553,8 +3553,8 @@ def _select_enhancement_package(
     ambient = package_cache.ambient_enhancement_package(environment)
     if ambient is not None:
         raise PackageBuildError(
-            f"Build refused: the environment names an enhancement package ({ambient}). "
-            "Unset it; build-package applies a package only through --enhancement-package "
+            f"Build refused: {package_cache.ambient_package_refusal(ambient)}. "
+            "build-package applies a package only through --enhancement-package "
             "or --experimental-60hz."
         )
     package_path = enhancement_package
