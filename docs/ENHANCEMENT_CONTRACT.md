@@ -368,7 +368,7 @@ The enhancement subsystem was built in phases, each keeping fidelity intact:
 
 Many PSP titles run a 30 Hz game-logic loop by waiting two VBLANK intervals per update and tune frame-counted durations, steps, decays and per-update probabilities for $\Delta t = 1/30\text{ s}$. A frame-rate rescale package lists the instruction sites that make the loop wait two VBLANKs and the sites whose constants assume $1/30\text{ s}$, so the same logic can run once per VBLANK.
 
-1. **Authentic mode is untouched.** Without `--enhancement-package` (the default), `tools/codegen.py` output and the codegen options in the AOT cache key are byte-identical to a build without this feature. A package build records `enhancement_package_epoch` (`aot-enhancement-package-v1`), the package id and digest in its codegen options, and `nk_cli.py build-package` writes it to its own directory (`packages/<disc_id>-enhanced-<pkg_id>`), never over the authentic package. `build-package` applies a package only when its command names one; it refuses to build while the environment names one on its own (`ENHANCEMENT_PACKAGE`, also through `MAKEFLAGS`, or `--enhancement-package` in `CODEGEN_USER_ARGS`), because the Makefile would apply it.
+1. **Authentic mode is untouched.** Without `--enhancement-package` (the default), `tools/codegen.py` output and the codegen options in the AOT cache key are byte-identical to a build without this feature. A package build records `enhancement_package_epoch` (`aot-enhancement-package-v1`), the package id and digest in its codegen options, and `nk_cli.py build-package` writes it to its own directory (`packages/<disc_id>-enhanced-<pkg_id>`), never over the authentic package. `build-package` applies a package only when its command names one; it refuses to build while the environment names one on its own (`ENHANCEMENT_PACKAGE`, also through `MAKEFLAGS` or `GNUMAKEFLAGS`, or `--enhancement-package` in `CODEGEN_USER_ARGS`), because the Makefile would apply it.
 2. **Off at run time unless opted in.** Every rewritten site is emitted twice: the stock statement and its rewrite. The rewrite runs only when the process starts with `SR_EXPERIMENTAL_60HZ=1`; any other value runs the stock statements, so a package build with the toggle off executes the authentic instruction stream. The player sets it per title through Ace (section 10.5): a title whose mode is `ace` runs its 60 FPS game logic unless its `"title_play"` entry carries `"logic_60": "off"` (section 10.9), and no other mode and no library setting turns it on, so it is off by default. "60 FPS game logic" on the title page, shown for a title that resolves to Ace (or to Enhanced under the session flag below) and has a usable enhancement package or the part saved on, sets the title's mode to `ace` with the part on; turned off, it keeps Ace selected and writes `"logic_60": "off"`. A title that runs it launches its enhanced package with `SR_EXPERIMENTAL_60HZ=1`. A title whose saved part is on while its package is missing or not valid is not launched in its place: its build and launch are refused (`ENHANCEMENT_UNAVAILABLE`) until the player turns the part off on the title's page or puts the package back. Otherwise the player launches it with `SR_EXPERIMENTAL_60HZ=0` and without the enhanced timing build, even when one exists: the authentic `packages/<disc_id>`, or the title's culling package alone when Wider culling asks for one (section 11.3.6). Started with `--experimental-60hz`, the player turns it on for every title that has an enhancement package and does not resolve to Authentic (section 10.5), for that session only; the flag is never written to the settings file. The `enhancement_60hz_discs` list of earlier development builds is only migration input, read when `"enhanced"` is absent (section 10.9).
 3. **No faster guest clock.** System time, RTC and audio sample clocks are untouched. Only the sites the package lists change.
 4. **The target rate.** "60" is the nominal label. The guest VBLANK clock is 60000/1001 Hz (`src/rt/sched.c` carries the rational remainder, so the period does not drift) and a package changes how many VBLANKs one main update waits, from two to one (`vblank_wait_2_to_1`). At normal speed the target is therefore one main update per guest VBLANK: 60000/1001, about 59.94 updates per real second, against 30000/1001, about 29.97, for the stock game. These are arithmetic from the clock ratio, not measurements. The rate achieved depends on the host keeping up (item 4 of section 9.5), and the measured figures of section 9.10 are results, not this target.
@@ -1381,12 +1381,17 @@ the Vulkan picture), `src/rt/gui.c` (the setting, the wing width and the softwar
   triangles, so with that switch set the picture is drawn by CPU T&L as it is without the switch.
 - **What reaches the wings.** A transform-mode triangle or sprite that leaves the screen while it draws into a display
   framebuffer under a scissor as wide as the screen, shifted by whole pixels so it rasterizes as it would on a wider
-  screen: a triangle after the 28.4 snap, a sprite after flooring its corners, so a corner at x = -10.5 lands in column
-  D - 11. Of the through-mode (2D) draws, only clear-mode sprites that reach a screen edge (`sceGuClear`'s strips) and
-  untextured whole-screen sprites (fades) are stretched across the wings; every other 2D draw stays in the centre. CPU
-  writes (movies), block transfers, lines and points do not reach the wings. On Vulkan a primitive whose state the
-  backend draws in software is dropped from the wings, counted, and named once on stderr (`gegpu: Fill dropped a wing
-  primitive`).
+  screen: a triangle and a sprite after the 28.4 snap, so each covers the pixel centres inside its corners. Of the
+  through-mode (2D) draws, only clear-mode sprites that reach a screen edge (`sceGuClear`'s strips) and untextured
+  whole-screen sprites (fades) are stretched across the wings; every other 2D draw stays in the centre. A fade may also
+  come in strips, each with a scissor of its own (#5870): full-height strips drawn one after the other with the same
+  state, each beginning where the last one ended, count as one effect. The wings get it once, when the strips reach from
+  one side of the screen to the other, each wing from the strip next to it. Until then nothing shows whether an edge
+  strip is a fade's or a panel's, so a panel, a split screen's half or strips that stop short reach no wing. A textured
+  whole-screen effect (a blur or a glow) stays in the centre: it samples the picture, which has no pixels beyond its
+  edges. CPU writes (movies), block transfers, lines and points do not reach the wings. On Vulkan a primitive whose
+  state the backend draws in software is dropped from the wings, counted, and named once on stderr (`gegpu: Fill dropped
+  a wing primitive`).
 - **Never a stale wing.** The first triangle or sprite drawn into a framebuffer after it was shown (`ge_wide_shown`)
   begins a new frame there and clears its canvas, so a canvas holds only the wings of the frame in its framebuffer,
   whatever the game clears with, and a frame presented again with no draw in between (a 30 FPS frame on a 60 Hz VBLANK)
@@ -1418,14 +1423,14 @@ the Vulkan picture), `src/rt/gui.c` (the setting, the wing width and the softwar
   pixel must equal, exactly and at every scale, the pixel of the same renderer's frame that a wider screen would show
   there. At render scale 1 the software and Vulkan wings must also agree with each other: byte for byte, except on a
   gouraud shape's rows, where each channel may differ by one step. The tests also check that all of guest VRAM is
-  byte-identical with Fill on and off, that the GE clock is unchanged, that a narrower scissor reaches no wing, that a
-  shown canvas holds only the next frame's wings, that a frame whose every wing primitive the Vulkan backend drops
-  leaves the canvas undrawn and black, and that the wing hooks receive the guest's vertices snapped and shifted. The
-  Vulkan present cells check the composed picture: its wings are the canvas's and its centre is the frame, a frame
-  presented twice keeps its wings, a new frame that draws no wing shows black ones, and Fill off makes no picture.
-  `gpu-capture-selftest` checks that the window fits every 480k x 272k source as before, to the pixel, and a Fill
-  picture by its own shape; `ace-selftest` and the player's tests check the `wide` key from the settings file to the
-  runtime's parser.
+  byte-identical with Fill on and off, that the GE clock is unchanged, that a narrower scissor reaches no wing, that an
+  effect drawn in strips leaves the wings as one whole-screen sprite does, that a shown canvas holds only the next
+  frame's wings, that a frame whose every wing primitive the Vulkan backend drops leaves the canvas undrawn and black,
+  and that the wing hooks receive the guest's vertices snapped and shifted. The Vulkan present cells check the composed
+  picture: its wings are the canvas's and its centre is the frame, a frame presented twice keeps its wings, a new frame
+  that draws no wing shows black ones, and Fill off makes no picture. `gpu-capture-selftest` checks that the window fits
+  every 480k x 272k source as before, to the pixel, and a Fill picture by its own shape; `ace-selftest` and the player's
+  tests check the `wide` key from the settings file to the runtime's parser.
 
 **Next layer.** Layer 2 is per title: a game that skips objects it considers off screen never submits them, so they
 are missing from the wings or pop in at their edges. A declared symbolic `guest_memory_code_hook` (section 2.3) that
@@ -1550,7 +1555,8 @@ The code is `src/rt/gpu_sdl3vk/tex_scale.c` and its hook in `ge_gpu.c`'s texture
 - **Budget.** The copies hold at most `SR_TEX_SCALE_BUDGET_MB` of GPU memory. A copy that would not fit first frees
   copies that no draw has bound for 60 presents (one to two seconds), the longest idle first, until a quarter of the
   budget is spare besides the new copy. Freeing waits for nothing: a freed copy's GPU memory goes once the GPU has
-  finished the work already submitted that may sample it (#2623). A copy bound in those 60
+  finished the work already submitted that may sample it (#2623). A texture that has left the texture cache keeps
+  its share until the GPU has finished that work, and goes first when the budget is short. A copy bound in those 60
   presents is never freed, so when the copies in use fill the budget, the new texture is drawn unscaled. It is
   offered again on a later draw, at most once per present and only when it could fit, and so is a texture whose
   copy was freed.
@@ -2090,12 +2096,12 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   bytes, refused before it is unpacked), and a 1024 x 1024 one unpacking past its size refused within 5 s; a ZIP
   image and a `textures.ini` behind 1 MiB of empty DEFLATE blocks are refused at open. The three shapes of the
   security review's slow decode each have a cell: a 1x1 PNG whose 64 MiB of data is all empty fixed-Huffman
-  blocks, and one all empty dynamic blocks, refused within 2 s by the input bound; 5.6 million empty ancillary
+  blocks, and one all empty dynamic blocks, refused by the input bound before any Huffman table is built; 5.6 million empty ancillary
   chunks before a good 1x1 image, decoded within 2 s (each chunk's CRC-32 from the constant table); 1 MiB of
   empty fixed blocks building the Huffman tables exactly twice, counted in the selftest's build
   (`NK_INFLATE_COUNT_BUILDS`), where tables built per block came to about 1.7 million; the Adler-32 one byte late refused;
   and the largest image the bound lets through, 2048 x 2048 at 16 bits a channel holding 36 MiB of empty dynamic
-  blocks, refused within 2 s by the dynamic-block budget (77 ms measured, 3.1 to 3.4 s before it), and the same image with
+  blocks, refused by the dynamic-block budget after 64 blocks' tables (77 ms measured, 3.1 to 3.4 s before it), and the same image with
   the most empty dynamic blocks the budget allows (64, then one after every 64 bytes it writes) decoded within 5 s
   (722 ms measured, 2.05 s under AddressSanitizer); 64 empty
   dynamic blocks unpack, a 65th is refused after 64 blocks' tables, and 2 KiB written first earns 32 more, not 33;
@@ -3056,10 +3062,12 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   the pixels drawn before it, a blend after a change must not read a snapshot taken before it, Fill's picture must
   keep its wings, and a change made to fail at each of its steps must be refused with the old images in place. It runs
   on both destination-read paths, with supersampling, with the full-colour twin and `depth=32`, and twice under the
-  Vulkan validation layer. `gpu-glyph-selftest` checks the glyphs after each change, `nk-ui-overlay-screens-selftest`
-  the row, `gui-present-selftest` the event a change that took writes and a refused one does not, with the
-  sentence for each refusal, and the player's `test_play_mode_render_scale` what is kept. No title has been run with
-  it, and only lavapipe has run it.
+  Vulkan validation layer. `live-scale-owed` changes the scale between the steps of the depth and overlap scripts
+  (`depth-partial-users`, `depth-partial-order`, `overlap-order`): the depth rows and columns, pictures and stores that
+  only an image holds at that moment must still reach the game as `ge.c` leaves them. `gpu-glyph-selftest` checks the
+  glyphs after each change, `nk-ui-overlay-screens-selftest` the row, `gui-present-selftest` the event a change that
+  took writes and a refused one does not, with the sentence for each refusal, and the player's
+  `test_play_mode_render_scale` what is kept. No title has been run with it, and only lavapipe has run it.
 
 ## 11. Guest-Visible Items
 
@@ -3139,8 +3147,9 @@ Every other read of a render target, including a read in another format, a swizz
 width and a read through the 0x04200000 or 0x04600000 view of VRAM (`rtt-vram-view`; that the GE's texel fetch reorders
 through a view as a CPU access does is inferred, not measured), decodes the target from guest memory at 1x. That is the
 GE's own picture of it, so such an effect shows 1x detail at any render scale; it never shows a picture the PSP would
-not draw. A CPU read of a target a draw sampled returns its top-left device samples in its own format (the readback rule
-above, `rtt-scale`). A render-target read is found by address: depth read as a texture decodes from guest memory at 1x
+not draw. Where such a read takes texels of the pixels the draw itself writes, the software renderer draws it, at 1x
+(`rtt-own-format`). A CPU read of a target a draw sampled returns its top-left device samples in its own format (the
+readback rule above, `rtt-scale`). A render-target read is found by address: depth read as a texture decodes from guest memory at 1x
 when its address lies outside every colour target's span. When it lies inside a colour target's span too, the read takes
 whichever was written last: depth written after the target's image last changed makes it a depth read, decoded from
 guest memory at 1x after the depth is committed there (`rtt-depth-alias`); otherwise the colour target's rules apply.

@@ -40,10 +40,6 @@ static const char *const kProjectLatinIndexFile[NK_FONT_LATIN_INDEX_COUNT] = {
     "nkltn12.pgf",           "nkltn13.pgf", "nkltn14.pgf", "nkltn15.pgf",
 };
 
-const char *nk_font_project_latin_index_file(int index) {
-    return (unsigned)index < NK_FONT_LATIN_INDEX_COUNT ? kProjectLatinIndexFile[index] : NULL;
-}
-
 const char *nk_font_slot_psp_filename(NkFontSlot slot) {
     switch (slot) {
     case NK_FONT_SLOT_JAPANESE: return "jpn0.pgf";
@@ -1892,32 +1888,4 @@ bool nk_font_check_named_file(const char *folder, const char *name, NkFontImport
         return false;
     }
     return font_import(NULL, folder, name, NULL, true, NULL, result, out_error, error_len);
-}
-
-bool nk_font_resolve_directory(const char *user_data_root,
-                               const char *fallback_root,
-                               char *out_dir,
-                               size_t max_len) {
-    char cache_dir[NK_MAX_PATH];
-    char message[NK_FONT_TEXT_MAX] = "";
-    if (!out_dir || max_len == 0) return false;
-    if (nk_font_check_cache(user_data_root, message, sizeof(message)) == NK_FONT_STATUS_OK &&
-        nk_font_get_cache_dir(user_data_root, cache_dir, sizeof(cache_dir))) {
-        snprintf(out_dir, max_len, "%s", cache_dir);
-        return true;
-    }
-    if (fallback_root && *fallback_root) {
-        char fpath[NK_MAX_PATH * 2];
-        snprintf(fpath, sizeof(fpath), "%s%c%s", fallback_root, nk_platform_path_separator(), NK_FONT_PROJECT_SUBDIR);
-        if (nk_platform_dir_exists(fpath)) {
-            char abs_font[NK_MAX_PATH];
-            if (nk_platform_absolute_path(fpath, abs_font, sizeof(abs_font))) {
-                snprintf(out_dir, max_len, "%s", abs_font);
-            } else {
-                snprintf(out_dir, max_len, "%s", fpath);
-            }
-            return true;
-        }
-    }
-    return false;
 }

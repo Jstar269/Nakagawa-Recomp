@@ -4812,8 +4812,14 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             if (ar == VK_ERROR_DEVICE_LOST) s_renderer_terminal = 1;
             why = "swapchain acquire failed"; goto fail;
         }
+        /* Under no-wait the image's last submission may still be pending, and the guest does not
+         * wait for it (#5228). Nothing of that submission is reused here: the command buffer and
+         * staging memory are the slot's, which is free. The image and its present semaphore are
+         * the swapchain image's, and the queue orders both: this submission runs once f->sem_acq
+         * signals, which the presentation engine does only after the image's last present, and so
+         * the submission that present waited for, has finished with them. */
         const VkFence image_fence = present_image_claim(idx, f);
-        if (image_fence) {
+        if (image_fence && !s_present_nowait) {
             uint64_t wait_started = sr_perf_now_ns();
             VkResult iw = PSTEP_VK(PSTEP_IMAGE_WAIT, vkWaitForFences(s_dev, 1, &image_fence,
                                                                      VK_TRUE, UINT64_MAX));
