@@ -260,7 +260,7 @@ struct PlayerUiNk {
     /* Every part named, with the 60 FPS and smooth-motion words (192) and a culling
        package's problem (PlayerTitleEnhancement.cull_problem, 160, after a 41-character
        sentence): the line is never cut. */
-    char ace_line[PLAYER_PART_COUNT * 64 + 192 + 256];
+    char ace_line[PLAYER_PART_COUNT * 64 + 192 + 256 + 64];
     char package_notice[PLAYER_PACKAGE_NOTICE_CAP]; /* the open title's unused package files */
     char enhanced_smooth_sentence[160];  /* the Smooth motion row's words under 60 FPS logic */
     char ace_last_session[200];
@@ -499,7 +499,7 @@ struct PlayerUiNk {
     char enhanced_layout_reported[1024];
     char enhanced_panel_reported[1024]; /* the detail panel's text as last printed */
     char package_notice_reported[PLAYER_PACKAGE_NOTICE_CAP]; /* package_notice as last printed */
-    char ace_line_reported[PLAYER_PART_COUNT * 64 + 192 + 256]; /* ace_line as last printed */
+    char ace_line_reported[PLAYER_PART_COUNT * 64 + 192 + 256 + 64]; /* ace_line as last printed */
     char enhancement_tag_reported[PLAYER_UI_TITLE_CAP][16]; /* the ENHANCEMENTS tag printed */
     /* the global preset's page note: "value=<label>|note=" and the whole note */
     char preset_note_reported[PLAYER_UI_PRESET_NOTE_CAP + 64];
@@ -4721,6 +4721,8 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
            the launch keeps the title's other build, and the line says why by name. */
         const char *cull_problem = player_app_title_cull_problem(app, index);
         snprintf(player->ace_line, sizeof(player->ace_line), NK_UI_STR(ADAPTER_TITLE_ENHANCED_SUMMARY),
+                 ace ? NK_UI_STR(ADAPTER_MODE_ACE_DESCRIPTION)
+                     : NK_UI_STR(ADAPTER_MODE_ENHANCED_DESCRIPTION),
                  ace ? NK_UI_STR(ADAPTER_MODE_ACE) : NK_UI_STR(ADAPTER_MODE_ENHANCED),
                  ace && out->enhancement_on ? NK_UI_STR(ADAPTER_TITLE_LOGIC_60) : "",
                  ace && out->enhancement_on && count ? ", " : "",

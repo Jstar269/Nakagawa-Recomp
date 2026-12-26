@@ -13185,6 +13185,10 @@ class NativePlayerUiTests(unittest.TestCase):
     LIBRARY_ENHANCED = {"enhanced": {"default": "enhanced", "af": "16", "text": "on",
                                      "readout": "off", "notice": "on", "smooth": "off"}}
 
+    # What a mode is, in the approved words; a game's page says it before the parts that are on.
+    ENHANCED_IS = "The same game, looking, sounding and running better. "
+    ACE_IS = "Improvements made for this one game. "
+
     @staticmethod
     def play_badges(run: dict[str, object], disc: str) -> list[tuple[str, str]]:
         """Each (library badge, title's own choice) a run showed for `disc`, in order."""
@@ -13862,7 +13866,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(page({"cheats": True, **own}), ("Play mode: With cheats", why))
         label, line = page({"cheats": True, **enhanced})
         self.assertEqual(label, "Play mode: Enhanced")
-        self.assertTrue(line.startswith("Enhanced for this game:"), line)
+        self.assertTrue(line.startswith(self.ENHANCED_IS + "Enhanced for this game:"), line)
 
     def test_next_ui_a_games_options_page_says_what_its_mode_is(self) -> None:
         """#6091: a game's Enhanced options page says what the mode in effect is, in the approved
@@ -14438,13 +14442,13 @@ class NativePlayerUiTests(unittest.TestCase):
         the parts list (160 bytes) cut "sharper enlarging" to "sharper e", and the Ace line (256 bytes) was
         cut mid-word, with no ellipsis for the page test to see."""
         enhanced = self.every_part_play_line({"mode": "enhanced"})
-        self.assertTrue(enhanced.startswith("Enhanced for this game: "), enhanced)
+        self.assertTrue(enhanced.startswith(self.ENHANCED_IS + "Enhanced for this game: "), enhanced)
         self.assertTrue(enhanced.endswith("smooth motion, clean pitched sound, 2x finer patches, "
                                           "wider culling, sharper enlarging."), enhanced)
         for words in self.EVERY_PART_WORDS:
             self.assertIn(words, enhanced)
         ace = self.every_part_play_line({"mode": "ace"})
-        self.assertTrue(ace.startswith("Ace for this game: 60 FPS game logic, "), ace)
+        self.assertTrue(ace.startswith(self.ACE_IS + "Ace for this game: 60 FPS game logic, "), ace)
         self.assertTrue(ace.endswith("Smooth motion is off while it runs at 60 FPS: this build "
                                      "smooths only 30 FPS games."), ace)
         for words in self.EVERY_PART_WORDS:
@@ -14467,7 +14471,7 @@ class NativePlayerUiTests(unittest.TestCase):
             return str(lines[-1])
 
         off = play_line({}, {"mode": "enhanced"})
-        self.assertTrue(off.startswith("Enhanced for this game: "), off)
+        self.assertTrue(off.startswith(self.ENHANCED_IS + "Enhanced for this game: "), off)
         self.assertNotIn("texture scaling", off)
         self.assertNotIn("smart 2", off)
         library = play_line({"texscale": "4", "smart2d": "on"}, {"mode": "enhanced"})
@@ -14532,7 +14536,7 @@ class NativePlayerUiTests(unittest.TestCase):
                       "the walk reaches Wider culling's row: " + str(run["stdout"]))
         play_lines = re.findall(r"next_ui_title_play_line disc=TEST00006 line=(.+?)\r?$",
                                 str(run["stdout"]), re.M)
-        self.assertTrue(play_lines and play_lines[-1].startswith("Ace for this game: ") and
+        self.assertTrue(play_lines and play_lines[-1].startswith(self.ACE_IS + "Ace for this game: ") and
                         "wider culling" in play_lines[-1], play_lines)
         # The first frame drawn with Wider culling off is the one the switch happened in.
         toggled = None
@@ -14591,15 +14595,15 @@ class NativePlayerUiTests(unittest.TestCase):
         other_game = {"id": "fixture-cull", "target_title_id": "other-title",
                       "category": "guest_memory_code_hook"}
         ace = self.culling_play_line(2, other_game)   # Authentic -> Enhanced -> Ace
-        self.assertTrue(ace.startswith("Ace for this game: "), ace)
+        self.assertTrue(ace.startswith(self.ACE_IS + "Ace for this game: "), ace)
         self.assertTrue(ace.endswith(" Wider culling does nothing in this game. Its culling "
                                      "package is for another game."), ace)
         usable = self.culling_play_line(2, {**other_game,
                                             "target_title_id": "display-smoke-v1"})
-        self.assertTrue(usable.startswith("Ace for this game: "), usable)
+        self.assertTrue(usable.startswith(self.ACE_IS + "Ace for this game: "), usable)
         self.assertNotIn("Wider culling does nothing", usable)
         enhanced = self.culling_play_line(1, other_game)   # Authentic -> Enhanced
-        self.assertTrue(enhanced.startswith("Enhanced for this game: "), enhanced)
+        self.assertTrue(enhanced.startswith(self.ENHANCED_IS + "Enhanced for this game: "), enhanced)
         self.assertNotIn("Wider culling does nothing", enhanced)
 
     def test_focus_disc_import_recognizes_results_without_a_tier(self) -> None:

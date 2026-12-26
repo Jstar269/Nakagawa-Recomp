@@ -1436,6 +1436,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.ace_in_effect = true;
         fixture.ace_enabled = true;
         fixture.ace_line =
+            "Improvements made for this one game. "
             "Ace for this game: 60 FPS game logic, 16x texture filtering, crisp system text.";
         fixture.options_shown = true;
         fixture.options_enabled = true;
@@ -1482,7 +1483,8 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.ace_in_effect = enhanced;
         fixture.ace_enabled = true;
         fixture.ace_line = enhanced
-            ? "Enhanced for this game: 16x texture filtering, crisp system text, speed "
+            ? "The same game, looking, sounding and running better. "
+              "Enhanced for this game: 16x texture filtering, crisp system text, speed "
               "readout, game badge, widescreen, smooth motion, clean pitched sound, sharper "
               "enlarging."
             : "The original game, as close to a real PSP as possible.";
@@ -1556,11 +1558,13 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.ace_enabled = true;
         fixture.ace_line = authentic
             ? "The original game, as close to a real PSP as possible."
-            : ace ? "Ace for this game: 60 FPS game logic, 16x texture filtering, crisp system "
+            : ace ? "Improvements made for this one game. "
+                    "Ace for this game: 60 FPS game logic, 16x texture filtering, crisp system "
                     "text, speed readout, game badge, widescreen, clean pitched sound, 2x finer "
                     "patches, wider culling, sharper enlarging. Smooth motion is off while it "
                     "runs at 60 FPS: this build smooths only 30 FPS games."
-                  : "Enhanced for this game: 16x texture filtering, crisp system text, speed "
+                  : "The same game, looking, sounding and running better. "
+                    "Enhanced for this game: 16x texture filtering, crisp system text, speed "
                     "readout, game badge, widescreen, smooth motion, clean pitched sound, 2x "
                     "finer patches, wider culling, sharper enlarging.";
         fixture.ace_last_session = "Last session: 16x filtering, crisp keyboard; the game ran "
@@ -1801,6 +1805,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.ace_in_effect = true;
         fixture.ace_enabled = true;
         fixture.ace_line =
+            "Improvements made for this one game. "
             "Ace for this game: 60 FPS game logic, 16x texture filtering, crisp system text.";
         fixture.options_shown = true;
         fixture.options_enabled = true;
@@ -14545,7 +14550,8 @@ static const SwitchPagePlace k_switch_page_places[] = {
    news switch (#4897) is a new row above them. Enhanced tab 0's rows 0x4544, 0x454C, 0x454F,
    0x4680-0x4682 and 0x4686-0x4688 sit one row lower too: the Picture shape row (#4966), shown
    while Widescreen Fill is on, is a new row above them. FLOW_SETTINGS_ACE's places at 960x540 and
-   640x480 are those of the page's shorter lead (#6091). Every other place is origin/main's. */
+   640x480 are those of the page's shorter lead, and the ENHANCEMENTS card 0x20000060 is a line taller
+   at 150% text, as it says what the mode is (#6091). Every other place is origin/main's. */
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x00462Fu, 324, 277, 436, 321},
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x004634u, 324, 427, 436, 471},
     {FLOW_CONTROLLER_AIM_ON, -1, 1280, 720, 100, 0x004635u, 324, 477, 436, 521},
@@ -14769,11 +14775,11 @@ static const SwitchPagePlace k_switch_page_places[] = {
     {FLOW_PAGE_TITLE_ACE, -1, 960, 540, 150, 0x00200Au, 453, 404, 616, 437},
     {FLOW_PAGE_TITLE_ACE, -1, 960, 540, 150, 0x00200Bu, 625, 404, 806, 437},
     {FLOW_PAGE_TITLE_ACE, -1, 960, 540, 150, 0x002009u, 453, 446, 693, 479},
-    {FLOW_PAGE_TITLE_ACE, -1, 960, 540, 150, 0x20000060u, 438, 359, 936, 711},
+    {FLOW_PAGE_TITLE_ACE, -1, 960, 540, 150, 0x20000060u, 438, 359, 936, 735},
     {FLOW_PAGE_TITLE_ACE, -1, 640, 480, 150, 0x00200Au, 302, 269, 412, 291},
     {FLOW_PAGE_TITLE_ACE, -1, 640, 480, 150, 0x00200Bu, 418, 269, 541, 291},
     {FLOW_PAGE_TITLE_ACE, -1, 640, 480, 150, 0x002009u, 302, 297, 465, 319},
-    {FLOW_PAGE_TITLE_ACE, -1, 640, 480, 150, 0x20000060u, 292, 239, 624, 474},
+    {FLOW_PAGE_TITLE_ACE, -1, 640, 480, 150, 0x20000060u, 292, 239, 624, 490},
 /* SWITCH_PAGE_PLACES_END */
 };
 

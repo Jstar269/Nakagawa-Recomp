@@ -1491,7 +1491,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_TITLE_MODE_LIBRARY_CHEATS "Play mode: With cheats (library default)"
 #define NK_UI_EN_ADAPTER_TITLE_CHEATS_DESCRIPTION "Cheats are on, so this isn't Authentic. Turn cheats off to play the game as released."
 #define NK_UI_EN_ADAPTER_TITLE_PART_WITH_VALUE "%s %s"
-#define NK_UI_EN_ADAPTER_TITLE_ENHANCED_SUMMARY "%s for this game: %s%s%s.%s%s%s"
+#define NK_UI_EN_ADAPTER_TITLE_ENHANCED_SUMMARY "%s %s for this game: %s%s%s.%s%s%s"
 #define NK_UI_EN_ADAPTER_TITLE_LOGIC_60 "60 FPS game logic"
 #define NK_UI_EN_ADAPTER_TITLE_ALL_PARTS_OFF "every part is off"
 #define NK_UI_EN_ADAPTER_TITLE_SMOOTH_HELD " Smooth motion is off while it runs at 60 FPS: this build " "smooths only 30 FPS games."
