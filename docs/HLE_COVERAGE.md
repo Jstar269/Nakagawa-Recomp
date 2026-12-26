@@ -71,13 +71,11 @@ At run time `sr_syscall` logs one line the first time each `unverified` NID with
 called: `HLE: unverified: <name> (NID 0x<nid>) has no recorded evidence (docs/HLE_COVERAGE.md)`.
 Controlled refusals already log their own line once.
 
-The SAS reverb controls (`__sceSasRevType`, `__sceSasRevParam`, `__sceSasRevEVOL` and
-`__sceSasRevVON`) store settings. Stereo output still plays only the dry mix and ignores
-the dry and wet switches; four-channel output gives the game its effect sends without
-reverb. The first request in either mode with an active effect type, wet output on and a
-positive wet volume on either side logs `SAS_REVERB_UNMODELED` once per process. The
-synthetic warning test exercises `RevType`, `RevEVOL` and `RevVON` in both output modes.
-The mixer does not model reverb
+The SAS reverb (`__sceSasRevType`, `__sceSasRevParam`, `__sceSasRevEVOL` and `__sceSasRevVON`) is played
+in stereo output, for all nine types. `test_sas_reverb_cells` compares 36 measured cells sample for sample and 13 more
+by their first and last frame. In four-channel output the game gets its effect sends as they are, because what a PSP
+does there is not measured. The first request there with an active effect type, wet output on and a positive wet volume
+on either side logs `SAS_REVERB_UNMODELED` once per process
 ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 
 VFPU forms are reported by word pattern, because a census form is not a word range. For each

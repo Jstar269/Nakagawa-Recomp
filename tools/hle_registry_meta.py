@@ -2009,32 +2009,36 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP): -1 to 8 answer 0, others 0x80420020",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
+            "tests/native/hle_thread_selftest.c:test_sas_reverb_cells",
         ],
-        "limitation": "the recorded range is reproduced; no reverb is produced, and the first active request is reported by name",
+        "limitation": "the recorded range is reproduced, and all nine types play as in sas-rev (boot 428) in stereo output; what four-channel output does with a type is not measured and is reported by name",
     },
     "h_SasRevParam": {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP): delay and feedback 0 to 127 answer 0, others 0x80420022 and 0x80420021",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
+            "tests/native/hle_thread_selftest.c:test_sas_reverb_cells",
         ],
-        "limitation": "0 to 127 and the refusals follow the recording, except that 128 is accepted here where the PSP refused it; no reverb is produced",
+        "limitation": "0 to 127 and the refusals follow the recordings, 128 among them (PSP-SAS-008); the delay and the feedback set the echo of types 6 and 7 as in sas-rev-set (boot 430); what a change does to an echo that sounds is not measured",
     },
     "h_SasRevEVOL": {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the wet volume's effect on the output",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
+            "tests/native/hle_thread_selftest.c:test_sas_reverb_cells",
         ],
-        "limitation": "volumes 0 to 0x1000 are stored and others answer 0x80420023; no reverb is produced, so the recorded output is not reproduced, and the first active request is reported by name",
+        "limitation": "volumes 0 to 0x1000 are stored and others answer 0x80420023; full volume plays as in sas-rev (boot 428); in part of the second run the PSP played about 31/32 of the volume set, which is not reproduced; the volume after an init is inferred",
     },
     "h_SasRevVON": {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/audio/reverb/volume.expected (e37443a6, recorded on a PSP): the dry and wet switches' effect on the output",
             "tests/native/hle_thread_selftest.c:test_sas_reverb_first_active_request",
+            "tests/native/hle_thread_selftest.c:test_sas_reverb_cells",
         ],
-        "limitation": "the two switches are stored; no reverb is produced, so the recorded output is not reproduced, and the first active request is reported by name",
+        "limitation": "the dry switch mutes the dry sound and the wet one what goes into the effect, as in sas-rev-set (boot 430); in four-channel output neither is applied, which is not measured; the switches after an init are inferred",
     },
     # sceDmacMemcpy / sceDmacTryMemcpy. The measured contract is implemented and
     # regression-tested through production dispatch: the illegal-size and

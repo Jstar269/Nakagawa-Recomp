@@ -1900,6 +1900,158 @@ static void sas_mix_fade(SasVoice v, int moves, int32_t *mixl, int32_t *mixr, in
     }
 }
 
+/* ---- the reverb (#3413) ---------------------------------------------------------------------------
+ *
+ * The effect sends of all voices go through two lines of delay a side, four taps of them summed, and two all-pass
+ * filters, one step for two output frames. It is the reverb of the first PlayStation's sound chip, whose public hardware
+ * description names the registers of the presets below, with other filters behind it.
+ *
+ * PSP-measured on 2026-12-26 on one PSP-3000 (cases sas-rev and sas-rev-set, boots 428 and 430; test_sas_reverb_cells):
+ *  - the send of the odd frame goes in, a quarter of it; the even frame gives the result, twice the value under the
+ *    effect volume, and the odd one gives nothing. A sound on even frames alone has no reverb;
+ *  - the sides are apart: nothing of the left is heard on the right;
+ *  - types 6 and 7 are one echo, whose time is the delay and whose decay the feedback of __sceSasRevParam. The other
+ *    types don't use them;
+ *  - without a type (-1) the send passes at every frame; __sceSasRevVON switches the dry sound and the send into the
+ *    effect, each for itself, so an effect that sounds dies away when it is switched off (sas-rev-set-dry-t4);
+ *    __sceSasRevType ends an effect that sounds, with the same type too.
+ * Every sample of the nine types is a PSP's, a side at a time, over 65536 frames, for a click. The two values of the
+ * Room row that are unlike the chip's usual ones (0x0336, 0x01b7) are the only ones that fit.
+ *
+ * Not measured: more than one voice in the send (added, then cut to 16 bits here), a send above 0x7000, what
+ * __sceSasRevParam does to an echo that sounds (it goes on with the new times), and a volume while it is changed: in part
+ * of one run it was about 31/32 of the one set, which isn't modelled. */
+enum {
+    REV_dAPF1, REV_dAPF2, REV_vIIR, REV_vCOMB1, REV_vCOMB2, REV_vCOMB3, REV_vCOMB4, REV_vWALL, REV_vAPF1, REV_vAPF2,
+    REV_mLSAME, REV_mRSAME, REV_mLCOMB1, REV_mRCOMB1, REV_mLCOMB2, REV_mRCOMB2, REV_dLSAME, REV_dRSAME, REV_mLDIFF,
+    REV_mRDIFF, REV_mLCOMB3, REV_mRCOMB3, REV_mLCOMB4, REV_mRCOMB4, REV_dLDIFF, REV_dRDIFF, REV_mLAPF1, REV_mRAPF1,
+    REV_mLAPF2, REV_mRAPF2, REV_REGISTERS
+};
+static const uint16_t k_sas_reverb[7][REV_REGISTERS] = {   /* types 0 to 5 and 8 */
+    {0x007d, 0x005b, 0x6d80, 0x54b8, 0xbed0, 0x0000, 0x0000, 0xba80, 0x5800, 0x5300, 0x04d6, 0x0333, 0x03f0, 0x0227,
+     0x0374, 0x01ef, 0x0336, 0x01b7, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x01b4, 0x0136,
+     0x00b8, 0x005c},   /* Room */
+    {0x0033, 0x0025, 0x70f0, 0x4fa8, 0xbce0, 0x4410, 0xc0f0, 0x9c00, 0x5280, 0x4ec0, 0x03e4, 0x031b, 0x03a4, 0x02af,
+     0x0372, 0x0266, 0x031c, 0x025d, 0x025c, 0x018e, 0x022f, 0x0135, 0x01d2, 0x00b7, 0x018f, 0x00b5, 0x00b4, 0x0080,
+     0x004c, 0x0026},   /* Small studio */
+    {0x00b1, 0x007f, 0x70f0, 0x4fa8, 0xbce0, 0x4510, 0xbef0, 0xb4c0, 0x5280, 0x4ec0, 0x0904, 0x076b, 0x0824, 0x065f,
+     0x07a2, 0x0616, 0x076c, 0x05ed, 0x05ec, 0x042e, 0x050f, 0x0305, 0x0462, 0x02b7, 0x042f, 0x0265, 0x0264, 0x01b2,
+     0x0100, 0x0080},   /* Medium studio */
+    {0x00e3, 0x00a9, 0x6f60, 0x4fa8, 0xbce0, 0x4510, 0xbef0, 0xa680, 0x5680, 0x52c0, 0x0dfb, 0x0b58, 0x0d09, 0x0a3c,
+     0x0bd9, 0x0973, 0x0b59, 0x08da, 0x08d9, 0x05e9, 0x07ec, 0x04b0, 0x06ef, 0x03d2, 0x05ea, 0x031d, 0x031c, 0x0238,
+     0x0154, 0x00aa},   /* Large studio */
+    {0x01a5, 0x0139, 0x6000, 0x5000, 0x4c00, 0xb800, 0xbc00, 0xc000, 0x6000, 0x5c00, 0x15ba, 0x11bb, 0x14c2, 0x10bd,
+     0x11bc, 0x0dc1, 0x11c0, 0x0dc3, 0x0dc0, 0x09c1, 0x0bc4, 0x07c1, 0x0a00, 0x06cd, 0x09c2, 0x05c1, 0x05c0, 0x041a,
+     0x0274, 0x013a},   /* Hall */
+    {0x033d, 0x0231, 0x7e00, 0x5000, 0xb400, 0xb000, 0x4c00, 0xb000, 0x6000, 0x5400, 0x1ed6, 0x1a31, 0x1d14, 0x183b,
+     0x1bc2, 0x16b2, 0x1a32, 0x15ef, 0x15ee, 0x1055, 0x1334, 0x0f2d, 0x11f6, 0x0c5d, 0x1056, 0x0ae1, 0x0ae0, 0x07a2,
+     0x0464, 0x0232},   /* Space */
+    {0x0017, 0x0013, 0x70f0, 0x4fa8, 0xbce0, 0x4510, 0xbef0, 0x8500, 0x5f80, 0x54c0, 0x0371, 0x02af, 0x02e5, 0x01df,
+     0x02b0, 0x01d7, 0x0358, 0x026a, 0x01d6, 0x011e, 0x012d, 0x00b1, 0x011f, 0x0059, 0x01a0, 0x00e3, 0x0058, 0x0040,
+     0x0028, 0x0014},   /* Pipe */
+};
+#define SAS_REVERB_RING 8192u    /* more than the largest address, 0x1ed6; each line is a power of two long */
+#define SAS_REVERB_APF1 4096u    /* 0x0ae0 */
+#define SAS_REVERB_APF2 1024u    /* 0x0231 */
+typedef struct {
+    int16_t ring[2][SAS_REVERB_RING], apf1[2][SAS_REVERB_APF1], apf2[2][SAS_REVERB_APF2];
+    uint32_t step;
+} SasReverb;
+static SasReverb s_sas_reverb;
+
+/* One side's addresses and volumes. A volume of 0x7fff counts as 1. */
+typedef struct {
+    uint32_t same, same_from, diff, diff_from, comb[4], before_same, before_diff, apf1, apf2;
+    int32_t wall, iir, vcomb[4], gapf1, gapf2;
+} SasReverbTaps;
+
+static int32_t sas_reverb_volume(uint16_t reg) { return reg == 0x7fffu ? 0x8000 : (int16_t)reg; }
+static int32_t sas_cut16(int32_t v) { return v > 32767 ? 32767 : v < -32768 ? -32768 : v; }
+
+static void sas_reverb_taps(int type, int delay, int feedback, uint32_t side, SasReverbTaps *t) {
+    uint16_t echo[REV_REGISTERS] = {0};
+    const uint16_t *reg = echo;
+    if (type == 6 || type == 7) {
+        const uint16_t time = (uint16_t)((delay + 1) * 16);
+        echo[REV_mLSAME] = (uint16_t)(2 * time - 3);
+        echo[REV_mRSAME] = (uint16_t)(time - 3);
+        echo[REV_mLCOMB1] = echo[REV_dLSAME] = (uint16_t)(time + 9);
+        echo[REV_mRCOMB1] = echo[REV_dRSAME] = 9u;
+        echo[REV_mLAPF1] = (uint16_t)(time + 8);
+        echo[REV_mRAPF1] = (uint16_t)(time + 4);
+        echo[REV_mLAPF2] = 8u;   /* 7 to 11 fit the records alike */
+        echo[REV_dAPF2] = 3u;
+        echo[REV_vIIR] = echo[REV_vCOMB1] = 0x7fffu;
+        echo[REV_vWALL] = (uint16_t)(-feedback * 256);
+    } else {
+        reg = k_sas_reverb[type == 8 ? 6 : type];
+    }
+    memset(t, 0, sizeof(*t));
+    t->same = reg[REV_mLSAME + side]; t->same_from = reg[REV_dLSAME + side];
+    t->diff = reg[REV_mLDIFF + side]; t->diff_from = reg[REV_dLDIFF + side];
+    /* What a line's low-pass takes as the value before: the sample at the smallest address that is read of it. */
+    t->before_same = t->same_from; t->before_diff = t->diff_from;
+    for (uint32_t i = 0; i < 4u; i++) {
+        t->comb[i] = reg[i < 2u ? REV_mLCOMB1 + 2u * i + side : REV_mLCOMB3 + 2u * (i - 2u) + side];
+        t->vcomb[i] = sas_reverb_volume(reg[REV_vCOMB1 + i]);
+        uint32_t *before = i < 2u ? &t->before_same : &t->before_diff;
+        if (t->vcomb[i] && t->comb[i] < *before) *before = t->comb[i];
+    }
+    t->wall = sas_reverb_volume(reg[REV_vWALL]);
+    t->iir = sas_reverb_volume(reg[REV_vIIR]);
+    t->apf1 = reg[REV_mLAPF1 + side];
+    t->gapf1 = reg[REV_mLAPF2] - 2;
+    t->apf2 = reg[REV_dAPF2];
+    t->gapf2 = sas_reverb_volume(reg[REV_vAPF2]);
+}
+
+static int32_t sas_reverb_all_pass(int16_t *line, uint32_t mask, uint32_t step, uint32_t delay, int32_t gain, int32_t v) {
+    const int32_t z = line[(step - delay) & mask], w = sas_cut16(v - (gain * z >> 15));
+    line[step & mask] = (int16_t)w;
+    return sas_cut16(z + (w * gain >> 15));
+}
+
+/* One step of one side: `in` is a quarter of the send. */
+static int32_t sas_reverb_step(uint32_t side, uint32_t step, const SasReverbTaps *t, int32_t in) {
+    int16_t *const ring = s_sas_reverb.ring[side];
+#define RING(address) ring[(step + (address)) & (SAS_REVERB_RING - 1u)]
+#define LINE(from, before) \
+    sas_cut16((int32_t)((int64_t)(in + (RING(from) * t->wall >> 15) - RING(before)) * t->iir >> 15) + RING(before))
+    const int32_t same = LINE(t->same_from, t->before_same), diff = t->diff ? LINE(t->diff_from, t->before_diff) : 0;
+    int64_t sum = 0;
+    for (uint32_t i = 0; i < 4u; i++) sum += (int64_t)t->vcomb[i] * RING(t->comb[i]);
+    RING(t->same) = (int16_t)same;
+    if (t->diff) RING(t->diff) = (int16_t)diff;
+#undef LINE
+#undef RING
+    int32_t v = sas_cut16((int32_t)(sum >> 15));
+    v = sas_reverb_all_pass(s_sas_reverb.apf1[side], SAS_REVERB_APF1 - 1u, step, t->apf1, t->gapf1, v);
+    return sas_reverb_all_pass(s_sas_reverb.apf2[side], SAS_REVERB_APF2 - 1u, step, t->apf2, t->gapf2, v);
+}
+
+/* The sends of one stereo grain (`n` is even) become the effect's part of the output. */
+static void sas_mix_effect(int32_t *left, int32_t *right, int n) {
+    const SasCoreState *core = &s_sas_core;
+    int32_t *const send[2] = {left, right};
+    const int32_t volume[2] = {core->effect_l, core->effect_r};
+    const int off = core->effect_type < 0;
+    for (uint32_t side = 0; side < 2u; side++) {
+        SasReverbTaps t;
+        if (!off) sas_reverb_taps(core->effect_type, core->effect_delay, core->effect_feedback, side, &t);
+        for (int i = 0; i < n; i += 2) {
+            if (off) {
+                for (int k = i; k < i + 2; k++) send[side][k] = core->effect_wet ? sas_cut16(send[side][k]) * volume[side] >> 12 : 0;
+                continue;
+            }
+            const int32_t in = core->effect_wet ? sas_cut16(send[side][i + 1]) >> 2 : 0;
+            const int32_t v = sas_reverb_step(side, s_sas_reverb.step + (uint32_t)i / 2u, &t, in);
+            send[side][i] = 2 * v * volume[side] >> 12;
+            send[side][i + 1] = 0;
+        }
+    }
+    if (!off) s_sas_reverb.step += (uint32_t)n / 2u;
+}
+
 /* voice + in * gain >> 12, saturated to the s16 range the store clamps to anyway. */
 static int sas_add_scaled_input(int voice, int16_t in, int32_t gain) {
     int64_t v = (int64_t)voice + (((int64_t)in * gain) >> 12);
@@ -1989,6 +2141,13 @@ static void sas_mix_stateful(uint32_t out, int add, int32_t in_gain_l, int32_t i
             if (!stopped && v->type != SAS_VOICE_NOISE) sas_voice_move(v, rs ? &grain : NULL);
         }
         if (rs) sas_mix_band_limited(v, &pre, &grain, mixl, mixr, mixsl, mixsr);
+    }
+    if (!s_sas_core.output_mode) {   /* four channels: the game mixes them itself and gets its sends as they are */
+        sas_mix_effect(mixsl, mixsr, n);
+        for (int i = 0; i < n; i++) {
+            mixl[i] = (s_sas_core.effect_dry ? mixl[i] : 0) + mixsl[i];
+            mixr[i] = (s_sas_core.effect_dry ? mixr[i] : 0) + mixsr[i];
+        }
     }
     /* peak=limit: the stereo sum before the store saturates it, for the host only. */
     static int32_t wide_sum[SAS_GRAIN_MAX * 2];
@@ -2080,8 +2239,11 @@ static uint32_t h_SasInit(CpuState *s) {
     s_sas_core.initialized = 1; s_sas_core.core = A0; s_sas_core.grain = grain;
     s_sas_core.output_mode = output_mode;
     s_sas_core.sample_rate = sample_rate; s_sas_core.effect_type = -1;
-    s_sas_core.effect_l = s_sas_core.effect_r = SAS_VOLUME_MAX;
-    s_sas_core.effect_dry = s_sas_core.effect_wet = 1;
+    /* The dry sound alone: PSP-SAS-003 has a voice with full sends play at 0x06fe after an init, so nothing of the send is
+     * added. Whether it is the wet switch or the effect volume that starts at 0 is not measured; here both do. */
+    s_sas_core.effect_l = s_sas_core.effect_r = s_sas_core.effect_wet = 0;
+    s_sas_core.effect_dry = 1;
+    memset(&s_sas_reverb, 0, sizeof(s_sas_reverb));
     s_sas_max_voices = max_voices;
     memset(s_sasv, 0, sizeof(s_sasv));
     /* A voice starts at full dry and effect-send volume, and only __sceSasSetVolume changes it:
@@ -2405,26 +2567,25 @@ static uint32_t h_SasGetGrain(CpuState *s) {
     return e ? e : (uint32_t)s_sas_core.grain;
 }
 
-/* Any of the three effect setters below can complete an effect request (an effect type, the
- * wet switch on and a wet volume above 0), in either output mode (#4575): the mixer models no
- * reverb, and four-channel output hands the game its effect sends unprocessed (#3413). */
+/* Any of the three effect setters below can complete an effect request (an effect type, the wet switch on and a
+ * wet volume above 0). In four-channel output the game gets its effect sends as they are (#4575): whether a PSP
+ * puts its reverb on them is not measured. */
 static void sas_report_missing_reverb(void) {
     const SasCoreState *core = &s_sas_core;
-    if (s_sas_reverb_noted || core->effect_type == -1 || !core->effect_wet ||
+    if (s_sas_reverb_noted || !core->output_mode || core->effect_type == -1 || !core->effect_wet ||
         (core->effect_l == 0 && core->effect_r == 0)) return;
     s_sas_reverb_noted = 1;
-    fputs(core->output_mode == 0
-              ? "HLE: SAS_REVERB_UNMODELED: SAS reverb is not played yet. You hear the original sound.\n"
-              : "HLE: SAS_REVERB_UNMODELED: SAS reverb is not played yet. Four-channel output gives "
-                "the game its effect sends without reverb.\n",
-          stderr);
+    fputs("HLE: SAS_REVERB_UNMODELED: four-channel output gives the game its effect sends without reverb. What a PSP "
+          "does there is not measured.\n", stderr);
 }
 
 static uint32_t h_SasSetOutputmode(CpuState *s) {
     uint32_t e = sas_require_core(A0);
     if (e) return e;
     if (A1 > 1u) return SAS_ERROR_INVALID_OUTPUT_MODE;   /* PSP-measured for 2 and -1 (PSP-SAS-008) */
-    s_sas_core.output_mode = (int)A1; return 0;
+    s_sas_core.output_mode = (int)A1;
+    sas_report_missing_reverb();
+    return 0;
 }
 
 static uint32_t h_SasGetOutputmode(CpuState *s) {
@@ -2438,6 +2599,7 @@ static uint32_t h_SasRevType(CpuState *s) {
     if (e) return e;
     if (type < -1 || type > 8) return SAS_ERROR_FX_TYPE;
     s_sas_core.effect_type = type;
+    memset(&s_sas_reverb, 0, sizeof(s_sas_reverb));   /* an effect that sounds ends, with the same type too */
     sas_report_missing_reverb();
     return 0;
 }

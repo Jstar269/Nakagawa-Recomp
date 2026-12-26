@@ -59775,10 +59775,9 @@ static uint32_t sas_with_mix_note_call(CpuState *cpu, uint32_t core, uint32_t ou
     return sr_syscall(cpu, NID_SAS_CORE_WITH_MIX);
 }
 
-/* Capture each setter separately so a late note cannot pass for the first active request. A
- * note names the missing reverb and what the output mode carries instead (`text`). */
-static void sas_check_reverb_text(CpuState *cpu, uint32_t core, uint32_t nid, uint32_t a1, uint32_t a2,
-                                  uint32_t result, int notes, const char *text, const char *description) {
+/* Capture each setter separately so a late note cannot pass for the first active request. */
+static void sas_check_reverb_call(CpuState *cpu, uint32_t core, uint32_t nid, uint32_t a1, uint32_t a2,
+                                  uint32_t result, int notes, const char *description) {
     FILE *capture = NULL;
     int saved_fd = -1;
     char log[2048];
@@ -59789,84 +59788,57 @@ static void sas_check_reverb_text(CpuState *cpu, uint32_t core, uint32_t nid, ui
     }
     uint32_t rc = sr_syscall(cpu, nid);
     (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
-    expect(rc == result && count_occurrences(log, "SAS_REVERB_UNMODELED") == notes &&
-           (!notes || (strstr(log, "SAS reverb is not played yet") && strstr(log, text))), description);
+    expect(rc == result && count_occurrences(log, "SAS_REVERB_UNMODELED: four-channel output") == notes, description);
 }
 
-static void sas_check_reverb_call(CpuState *cpu, uint32_t core, uint32_t nid, uint32_t a1, uint32_t a2,
-                                  uint32_t result, int notes, const char *description) {
-    sas_check_reverb_text(cpu, core, nid, a1, a2, result, notes, "You hear the original sound.",
-                          description);
-}
-
+/* The setters' limits, and the one case without reverb: four-channel output, where the game gets its effect sends as
+ * they are (#4575). It is named at the first call that completes the request, whichever that is, once a run. */
 static void test_sas_reverb_first_active_request(void) {
     CpuState cpu;
     const uint32_t core = 0x08030000u;
     reset_fixture(); sr_hle_init();
 
     sas_test_init(&cpu, core, 0);
-    /* PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP). It refuses
-     * 128 too, which this handler accepts, so 128 is left out here. */
+    /* PSPAutotests tests/audio/reverb/basic.expected (e37443a6, recorded on a PSP); 128 is PSP-SAS-008's. */
     static const uint32_t rev_param[][3] = {
-        { 0u, 0u, 0u }, { 127u, 0u, 0u }, { 0u, 127u, 0u }, { 0xffffffffu, 0u, 0x80420022u },
+        { 0u, 0u, 0u }, { 127u, 0u, 0u }, { 0u, 127u, 0u }, { 0xffffffffu, 0u, 0x80420022u }, { 128u, 0u, 0x80420022u },
         { 129u, 0u, 0x80420022u }, { 0u, 0xffffffffu, 0x80420021u }, { 0u, 129u, 0x80420021u },
     };
     for (size_t i = 0; i < sizeof(rev_param) / sizeof(rev_param[0]); i++)
         sas_check_reverb_call(&cpu, core, NID_SAS_REV_PARAM, rev_param[i][0], rev_param[i][1], rev_param[i][2], 0,
                               "SAS reverb: RevParam delay and feedback follow the recorded range");
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 1, 0, 0, "SAS reverb: type off stays quiet");
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 9, 0, 0x80420020u, 0, "SAS reverb: invalid type rejected");
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 0, 0, 0, 1, "SAS reverb: RevType activates right only");
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 0, 0, 0, 0, "SAS reverb: repeated type stays quiet");
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 0, 0, 0, "SAS reverb: disable wet output");
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 1, 0, 0, "SAS reverb: reactivation stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 0, 0, 0, 0, "SAS reverb: stereo output has its reverb: a type");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 1, 0, 0, "SAS reverb: stereo output has its reverb: a volume");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 1, 0, 0, "SAS reverb: stereo output has its reverb: the switch");
+    sas_check_reverb_call(&cpu, core, NID_SAS_SET_OUTPUTMODE, 1, 0, 0, 1, "SAS reverb: a change to four channels is named");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 0, 0, 0, 0, "SAS reverb: once is enough");
+    sas_check_reverb_call(&cpu, core, NID_SAS_SET_OUTPUTMODE, 0, 0, 0, 0, "SAS reverb: switching to stereo stays quiet");
 
     /* LoadExec resets the guest's audio state within the same run. Do not use
      * sas_test_init here: its test-only reset starts a new set of notes. */
     sr_hle_loadexec_reset_guest_state();
-    cpu.r[7] = 0; cpu.r[8] = 44100;
+    cpu.r[7] = 1; cpu.r[8] = 44100;
     sas_check_reverb_call(&cpu, core, NID_SAS_INIT, SAS_TEST_GRAIN, 32, 0, 0, "SAS reverb: init after LoadExec");
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0, "SAS reverb: same run after LoadExec stays quiet");
+    cpu.r[4] = core; cpu.r[5] = 1u; (void)sr_syscall(&cpu, NID_SAS_REV_TYPE);
+    cpu.r[4] = core; cpu.r[5] = cpu.r[6] = 1u; (void)sr_syscall(&cpu, NID_SAS_REV_EVOL);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 1, 0, 0, "SAS reverb: same run after LoadExec stays quiet");
 
-    sas_test_init(&cpu, core, 0);
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 0, 0, 0, "SAS reverb: request dry only");
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 8, 0, 0, 0, "SAS reverb: wet disabled stays quiet");
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 0, 1, 0, 1, "SAS reverb: RevVON activates wet only");
-
-    sas_test_init(&cpu, core, 0);
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 0, 0, 0, "SAS reverb: mute both sides");
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0, "SAS reverb: zero wet volumes stay quiet");
+    /* Each of the three can be the last.
+     * MUTANT: h_SasRevType, h_SasRevVON or h_SasRevEVOL does not report -- no note in its round. */
+    static const uint32_t calls[3][3] = {{NID_SAS_REV_TYPE, 2u, 0u}, {NID_SAS_REV_EVOL, 0u, 1u}, {NID_SAS_REV_VON, 0u, 1u}};
+    for (int last = 0; last < 3; last++) {
+        sas_test_init(&cpu, core, 1);
+        for (int k = 1; k <= 3; k++) {
+            const uint32_t *c = calls[(last + k) % 3];
+            sas_check_reverb_call(&cpu, core, c[0], c[1], c[2], 0, k == 3, "SAS reverb: the call that completes a request names it");
+        }
+    }
+    sas_test_init(&cpu, core, 1);
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0, "SAS reverb: a type alone stays quiet");
+    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 1, 0, 0, "SAS reverb: no wet volume stays quiet");
     sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0x1001, 0x80420023u, 0,
                           "SAS reverb: invalid wet volume rejected without a note");
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0, 0, 1, "SAS reverb: RevEVOL activates left only");
-
-    /* Four-channel output asks for the effect too (#4575): the note says the sends come
-     * without reverb, and changing the output mode afterwards does not repeat it. */
-    sas_test_init(&cpu, core, 1);
-    sas_check_reverb_text(&cpu, core, NID_SAS_REV_TYPE, 2, 0, 0, 1,
-                          "Four-channel output gives the game its effect sends without reverb.",
-                          "SAS reverb: four-channel output reports the missing reverb");
-    sas_check_reverb_call(&cpu, core, NID_SAS_SET_OUTPUTMODE, 0, 0, 0, 0, "SAS reverb: switching to stereo stays quiet");
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 3, 0, 0, 0, "SAS reverb: stereo after the note stays quiet");
-
-    /* RevVON and RevEVOL complete the request in four-channel output as they do in stereo
-     * (#4727), with the four-channel text.
-     * MUTANT: h_SasRevVON or h_SasRevEVOL report only in stereo output -- no note here. */
-    static const char four_channel_text[] = "Four-channel output gives the game its effect sends without reverb.";
-    sas_test_init(&cpu, core, 1);
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_VON, 1, 0, 0, 0, "SAS reverb: four-channel dry only");
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 8, 0, 0, 0, "SAS reverb: four-channel wet disabled stays quiet");
-    sas_check_reverb_text(&cpu, core, NID_SAS_REV_VON, 0, 1, 0, 1, four_channel_text,
-                          "SAS reverb: RevVON activates wet only in four-channel output");
-
-    sas_test_init(&cpu, core, 1);
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 0, 0, 0, 0, "SAS reverb: four-channel mute both sides");
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_TYPE, 1, 0, 0, 0,
-                          "SAS reverb: four-channel zero wet volumes stay quiet");
-    sas_check_reverb_call(&cpu, core, NID_SAS_REV_EVOL, 1, 0x1001, 0x80420023u, 0,
-                          "SAS reverb: four-channel invalid wet volume rejected without a note");
-    sas_check_reverb_text(&cpu, core, NID_SAS_REV_EVOL, 0, 1, 0, 1, four_channel_text,
-                          "SAS reverb: RevEVOL activates right only in four-channel output");
     sr_hle_test_sas_reset();
 }
 
@@ -62613,6 +62585,167 @@ static void test_sas_pause_in_the_key_on_delay(void) {
     ok = ok && sas_key_window(&cpu, &ok) == SAS_KEY_NONE && sas_set_pause(&cpu, SAS_MIX_CORE, 1u, 0u) == 0u;
     const uint32_t first = sas_key_window(&cpu, &ok);
     expect(ok && first == SAS_KEY_FIRST, "sas-pause: a voice paused in front of its sound starts 33 samples after the pause");
+    sr_hle_test_sas_reset();
+}
+
+/* The reverb (#3413): cells of sas-rev and sas-rev-set (sas_rev_cell in tests/fixtures/psp_oracle/probe.c on the branch of
+ * those probes, PSP-SAS-009 and -010), PSP-measured on 2026-12-26 (UTC) on one PSP-3000, boots 428 and 430. A cell plays
+ * 256 grains, the loud one 64; `hash` is over both sides of each eighth of them, `first` and `last` are the first and
+ * last frame that is not 0. The cells of the second launch from its start to "switch-t0-both", and "loud", are quieter by
+ * about 1/32, which is not modelled: of those the echo times and "loud" are compared by their first and last frame alone,
+ * and the rest is left out.
+ *
+ * MUTANT: the send of the even frame goes in -- the clicks have no reverb, and "later" has one.
+ * MUTANT: __sceSasRevType keeps the effect -- "again" and "other" go on.
+ * MUTANT: the wet switch mutes the effect and not what goes into it -- "dry" stops at grain 8. */
+enum { SR_CLICK, SR_CLICK_LATER, SR_SMALL, SR_LEVEL, SR_LOUD };
+enum { SR_KEEP, SR_SAME, SR_OTHER, SR_DRY };   /* before grain 8 */
+static const struct {
+    const char *name;
+    int type, delay, feedback, dry, wet, vol_l, vol_r, send_l, send_r, sound, change;
+    uint32_t first, last;
+    int hashed;
+    uint32_t hash[8];
+} k_sas_reverb_cells[] = {
+    {"sas-rev-off", -1, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x21, 0x21, 1,
+     {0x6fae0dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t0-l", 0, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x1ec, 0x2032, 1,
+     {0x6dd63335, 0x7a1457f7, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t0-r", 0, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0x238, 0x1c8e, 1,
+     {0x58251dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t1-l", 1, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x7a, 0x1b9a, 1,
+     {0x499f7b9b, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t1-r", 1, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0xd2, 0x1c8a, 1,
+     {0x56b91dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t2-l", 2, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x1da, 0x2bb2, 1,
+     {0x1097a3b, 0xe959763b, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t2-r", 2, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0x238, 0x2a5a, 1,
+     {0x8a9b1dc5, 0xdeaf1dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t6-l", 6, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x82e, 0x80f6, 1,
+     {0x4c9bae9, 0xe7522cd7, 0x58fa6379, 0xd62fd19, 0x6c6612d7, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t6-r", 6, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0x82e, 0x80e6, 1,
+     {0x70af1dc5, 0x42b91dc5, 0x5f931dc5, 0xc97f1dc5, 0x1a551dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t7-l", 7, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x82e, 0x80f6, 1,
+     {0x4c9bae9, 0xe7522cd7, 0x58fa6379, 0xd62fd19, 0x6c6612d7, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t7-r", 7, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0x82e, 0x80e6, 1,
+     {0x70af1dc5, 0x42b91dc5, 0x5f931dc5, 0xc97f1dc5, 0x1a551dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-t8-l", 8, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x138, 0xfffe, 1,
+     {0xb55d8125, 0x412810f7, 0x2a1b98a1, 0xf355d719, 0x9af9969, 0x1d655305, 0xe37d005, 0x2521e219}},
+    {"sas-rev-t8-r", 8, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0xfa, 0xfffc, 1,
+     {0xb0791dc5, 0x5b4d1dc5, 0x40ed1dc5, 0xa1611dc5, 0x2e291dc5, 0x3d951dc5, 0x67551dc5, 0x2a471dc5}},
+    {"sas-rev-t4-l", 4, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x210, 0xfff4, 1,
+     {0x9a80dc89, 0x8bb55669, 0x4270c71, 0x416ee647, 0xf319e25, 0x4f837927, 0x3158e6a7, 0x48b1927}},
+    {"sas-rev-t4-r", 4, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0x21c, 0xfedc, 1,
+     {0xfcdf1dc5, 0xa4371dc5, 0x12d11dc5, 0x33cb1dc5, 0xad2b1dc5, 0xdc9f1dc5, 0x13f71dc5, 0xe4171dc5}},
+    {"sas-rev-t3-l", 3, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x1fa, 0xfff0, 1,
+     {0x5741dfbb, 0x682f4cd3, 0xe3c5df1f, 0x48009259, 0xe47f0fbb, 0x9304fda5, 0x751234d7, 0x1d673169}},
+    {"sas-rev-t3-r", 3, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0x258, 0xffc6, 1,
+     {0x7e891dc5, 0xc9e11dc5, 0xd5af1dc5, 0xc0c71dc5, 0xfdab1dc5, 0xbded1dc5, 0xf8011dc5, 0x2b371dc5}},
+    {"sas-rev-t5-l", 5, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x3a4, 0xffb6, 1,
+     {0xa1131b0b, 0xbc868b0f, 0x3cd92d9d, 0x3413efa3, 0xfdcc6693, 0xb9a96ca1, 0xb825cbdd, 0xd4c22447}},
+    {"sas-rev-t5-r", 5, 64, 64, 0, 1, 0x0, 0x0, 0x0, 0x1000, SR_CLICK, SR_KEEP, 0x270, 0xff62, 1,
+     {0xfb211dc5, 0xcf851dc5, 0x91bd1dc5, 0x1d1dc5, 0xd2f91dc5, 0xf2191dc5, 0x5851dc5, 0x7c8d1dc5}},
+    {"sas-rev-set-t6-d000-f000", 6, 0, 0, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x2e, 0xbe, 0, {0}},
+    {"sas-rev-set-t6-d000-f064", 6, 0, 64, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x2e, 0xe6, 0, {0}},
+    {"sas-rev-set-t6-d001-f000", 6, 1, 0, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x4e, 0x13e, 0, {0}},
+    {"sas-rev-set-t6-d001-f064", 6, 1, 64, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x4e, 0x2e6, 0, {0}},
+    {"sas-rev-set-t6-d032-f000", 6, 32, 0, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x42e, 0x10be, 0, {0}},
+    {"sas-rev-set-t6-d032-f064", 6, 32, 64, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x42e, 0x40f6, 0, {0}},
+    {"sas-rev-set-t6-d032-f127", 6, 32, 127, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x42e, 0xfe46, 0, {0}},
+    {"sas-rev-set-t6-d064-f000", 6, 64, 0, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x82e, 0x20be, 0, {0}},
+    {"sas-rev-set-t6-d064-f127", 6, 64, 127, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x82e, 0xf96e, 0, {0}},
+    {"sas-rev-set-t6-d127-f000", 6, 127, 0, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x100e, 0x403e, 0, {0}},
+    {"sas-rev-set-t6-d127-f064", 6, 127, 64, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x100e, 0xfef6, 0, {0}},
+    {"sas-rev-set-t6-d127-f127", 6, 127, 127, 0, 1, 0x0, 0x0, 0x1000, 0x800, SR_CLICK, SR_KEEP, 0x100e, 0xff1e, 0, {0}},
+    {"sas-rev-set-switch-t0-none", 0, 64, 64, 0, 0, 0x1000, 0x800, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0xffffffff, 0xffffffff, 1,
+     {0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-switch-t0-dry", 0, 64, 64, 1, 0, 0x1000, 0x800, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x21, 0x21, 1,
+     {0x6fae0dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-switch-off-none", -1, 64, 64, 0, 0, 0x1000, 0x800, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0xffffffff, 0xffffffff, 1,
+     {0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-switch-off-dry", -1, 64, 64, 1, 0, 0x1000, 0x800, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x21, 0x21, 1,
+     {0x6fae0dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-switch-off-wet", -1, 64, 64, 0, 1, 0x1000, 0x800, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x21, 0x21, 1,
+     {0x97ae0dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-switch-off-both", -1, 64, 64, 1, 1, 0x1000, 0x800, 0x1000, 0x0, SR_CLICK, SR_KEEP, 0x21, 0x21, 1,
+     {0x4724720, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-later-t0", 0, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK_LATER, SR_KEEP, 0xffffffff, 0xffffffff, 1,
+     {0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-later-t4", 4, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK_LATER, SR_KEEP, 0xffffffff, 0xffffffff, 1,
+     {0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-later-t6", 6, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK_LATER, SR_KEEP, 0xffffffff, 0xffffffff, 1,
+     {0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-small-t0", 0, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_SMALL, SR_KEEP, 0x2e4, 0x1332, 1,
+     {0x21f0303b, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-small-t4", 4, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_SMALL, SR_KEEP, 0x418, 0xfff4, 1,
+     {0x612f3ca3, 0xb08ec263, 0x5d7e9cf9, 0xba5049c5, 0x4ba349c5, 0x48e49c5, 0x940b49c5, 0xed032a27}},
+    {"sas-rev-set-level-t0", 0, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_LEVEL, SR_KEEP, 0x1ec, 0x1aac, 1,
+     {0x4bad6d25, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-level-t4", 4, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_LEVEL, SR_KEEP, 0x210, 0xfffa, 1,
+     {0xc4b94671, 0x7e6cdb49, 0x972ca211, 0xeccc9437, 0x57c29a37, 0x8f147525, 0xaf8441e7, 0x91c5bf25}},
+    {"sas-rev-set-level-t8", 8, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_LEVEL, SR_KEEP, 0x1ce, 0xfffe, 1,
+     {0x28002d71, 0x4195f839, 0x6cb8e5b9, 0xed8732d9, 0x4779ad95, 0x6eddd3a7, 0xb5892723, 0x3e4c217f}},
+    {"sas-rev-set-again-t4", 4, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_SAME, 0x210, 0x7a0, 1,
+     {0x36146a5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-other-t4", 4, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_OTHER, 0x210, 0x7a0, 1,
+     {0x36146a5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5, 0xbcc31dc5}},
+    {"sas-rev-set-dry-t4", 4, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x0, SR_CLICK, SR_DRY, 0x210, 0xfff4, 1,
+     {0x9a80dc89, 0x8bb55669, 0x4270c71, 0x416ee647, 0xf319e25, 0x4f837927, 0x3158e6a7, 0x48b1927}},
+    {"sas-rev-set-loud-t0", 0, 64, 64, 0, 1, 0x0, 0x0, 0x1000, 0x1000, SR_LOUD, SR_KEEP, 0x1ec, 0x3ffe, 0, {0}},
+};
+static void sas_reverb_sound(int sound) {
+    for (uint32_t i = 0; i < SAS_MIX_VAG_BLOCKS * 16u; i++) MEM_W8(SAS_MIX_FLAT + i, 0u);
+    if (sound == SR_CLICK) MEM_W8(SAS_MIX_FLAT + 2u, 0x07u);
+    if (sound == SR_CLICK_LATER) MEM_W8(SAS_MIX_FLAT + 2u, 0x70u);
+    if (sound == SR_SMALL) { MEM_W8(SAS_MIX_FLAT, 0x04u); MEM_W8(SAS_MIX_FLAT + 2u, 0x01u); }
+    for (uint32_t b = 0; b < (sound == SR_LEVEL ? 9u : sound == SR_LOUD ? SAS_MIX_VAG_BLOCKS : 0u); b++) {
+        if (sound == SR_LOUD) MEM_W8(SAS_MIX_FLAT + b * 16u + 1u, b == 0u ? 0x06u : b + 1u == SAS_MIX_VAG_BLOCKS ? 0x03u : 0u);
+        for (uint32_t i = 2u; i < 16u; i++) MEM_W8(SAS_MIX_FLAT + b * 16u + i, sound == SR_LOUD ? 0x77u : 0x11u);
+    }
+}
+static void test_sas_reverb_cells(void) {
+    CpuState cpu;
+    char what[128];
+    for (size_t c = 0; c < sizeof(k_sas_reverb_cells) / sizeof(k_sas_reverb_cells[0]); c++) {
+        const int type = k_sas_reverb_cells[c].type, change = k_sas_reverb_cells[c].change;
+        const uint32_t grains = k_sas_reverb_cells[c].sound == SR_LOUD ? 64u : 256u;
+        sas_mix_cell_begin(&cpu);
+        sas_reverb_sound(k_sas_reverb_cells[c].sound);
+        int ok = sas_mix_init(&cpu, 0u) == 0u &&
+                 sas_voice_do(NID_SAS_MIX_SET_VOICE, 0u, SAS_MIX_FLAT, SAS_MIX_VAG_BLOCKS * 16u,
+                              k_sas_reverb_cells[c].sound == SR_LOUD, 0, 0) == 0u &&
+                 sas_voice_do(NID_SAS_MIX_SET_VOLUME, 0u, (uint32_t)k_sas_reverb_cells[c].vol_l, (uint32_t)k_sas_reverb_cells[c].vol_r,
+                              (uint32_t)k_sas_reverb_cells[c].send_l, (uint32_t)k_sas_reverb_cells[c].send_r, 0) == 0u &&
+                 sas_mix_envelope(&cpu) == 0u && sas_voice_do(NID_SAS_REV_TYPE, (uint32_t)type, 0, 0, 0, 0, 0) == 0u &&
+                 sas_voice_do(NID_SAS_REV_PARAM, (uint32_t)k_sas_reverb_cells[c].delay, (uint32_t)k_sas_reverb_cells[c].feedback, 0, 0, 0, 0) == 0u &&
+                 sas_voice_do(NID_SAS_REV_EVOL, 0x1000u, 0x1000u, 0, 0, 0, 0) == 0u &&
+                 sas_voice_do(NID_SAS_REV_VON, (uint32_t)k_sas_reverb_cells[c].dry, (uint32_t)k_sas_reverb_cells[c].wet, 0, 0, 0, 0) == 0u &&
+                 sas_adsr_key_on(&cpu) == 0u;
+        uint32_t hash[8], first = 0xffffffffu, last = 0xffffffffu, right = 0u;
+        for (uint32_t i = 0; i < 8u; i++) hash[i] = 2166136261u;
+        for (uint32_t g = 0; g < grains; g++) {
+            if (g == 8u && change == SR_SAME) ok = ok && sas_voice_do(NID_SAS_REV_TYPE, (uint32_t)type, 0, 0, 0, 0, 0) == 0u;
+            if (g == 8u && change == SR_OTHER) ok = ok && sas_voice_do(NID_SAS_REV_TYPE, 0u, 0, 0, 0, 0, 0) == 0u;
+            if (g == 8u && change == SR_DRY) ok = ok && sas_voice_do(NID_SAS_REV_VON, 1u, 0, 0, 0, 0, 0) == 0u;
+            ok = ok && sas_mix_core(&cpu) == 0u;
+            for (uint32_t f = 0; f < SAS_MIX_GRAIN; f++) {
+                const uint32_t l = (uint16_t)sas_mix_short(2u * f), r = (uint16_t)sas_mix_short(2u * f + 1u);
+                uint32_t *h = &hash[g * 8u / grains];
+                *h = (*h ^ (l | r << 16)) * 16777619u;
+                if (!l && !r) continue;
+                last = g * SAS_MIX_GRAIN + f;
+                if (first == 0xffffffffu) first = last;
+            }
+        }
+        for (uint32_t i = 0; i < 8u; i++) right += hash[i] == k_sas_reverb_cells[c].hash[i];
+        const int same = ok && first == k_sas_reverb_cells[c].first && last == k_sas_reverb_cells[c].last &&
+                         (!k_sas_reverb_cells[c].hashed || right == 8u);
+        if (!same) printf("  %s: %u of 8 parts, first 0x%x want 0x%x, last 0x%x want 0x%x\n", k_sas_reverb_cells[c].name, (unsigned)right,
+                          (unsigned)first, (unsigned)k_sas_reverb_cells[c].first, (unsigned)last, (unsigned)k_sas_reverb_cells[c].last);
+        snprintf(what, sizeof(what), "%s: %s", k_sas_reverb_cells[c].name,
+                 k_sas_reverb_cells[c].hashed ? "every sample is a PSP's" : "it starts and ends where a PSP's does");
+        expect(same, what);
+    }
     sr_hle_test_sas_reset();
 }
 
@@ -91306,6 +91439,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_voice_psp_sas_012_cells();
     test_sas_pause_in_the_key_on_delay();
     test_sas_voice_setter_limits();
+    test_sas_reverb_cells();
     test_sas_key_beyond_psp_sas_005();
     test_sas_sound_set_while_playing_is_noted_once();
     test_sas_vag_loop_without_a_start_mark();
