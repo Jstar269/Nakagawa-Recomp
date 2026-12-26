@@ -3763,6 +3763,14 @@ _register_campaign_probe(
     {case: (4 if case == "sas-next-load" else 16) for case in SAS_NEXT_CASES},
 )
 
+# sas-off (220, probe.c): #5651, a key-off on a voice that is off, released, paused or without a sound. The
+# cells are probe.c's k_sas_off_cells table, in order; every record is 16 words but the 4-word load record.
+SAS_OFF_CELLS = ("never", "pcm", "release", "paused", "bare", "wait-core")
+SAS_OFF_CASES = ("sas-off-load", *(f"sas-off-{cell}" for cell in SAS_OFF_CELLS))
+_register_campaign_probe(
+    "sas-off", "PSP-SAS-007", {case: (4 if case == "sas-off-load" else 16) for case in SAS_OFF_CASES},
+)
+
 # sas-adsr (152, probe.c): the #1296 envelope heights. probe.c's k_sas_adsr_pairs (9 SimpleADSR
 # pairs, 1024 grains each), k_sas_adsr_mode_rows (32 SetADSRmode rows, 16 grains each) and
 # k_sas_adsr_runs (name and on + off grains), in order; heights are 16 per record.

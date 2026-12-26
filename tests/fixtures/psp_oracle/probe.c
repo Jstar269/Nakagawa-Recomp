@@ -168,6 +168,8 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_SAS_KEY 218
 /* #5651: what comes after a VAG set over a playing VAG; see run_sas_next. */
 #define PSP_ORACLE_CASE_SAS_NEXT 219
+/* #5651: a key-off on a SAS voice that is off, released, paused or without a sound; see run_sas_off. */
+#define PSP_ORACLE_CASE_SAS_OFF 220
 /* #286: the Media Engine boundary words (sceVideocodec, sceMpegbase, sceAudiocodec); see run_vcodec_words. */
 #define PSP_ORACLE_CASE_VCODEC_WORDS 160
 
@@ -425,6 +427,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/sas_key_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_NEXT
 #define PROBE_HOST0_LOG "host0:/sas_next_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_OFF
+#define PROBE_HOST0_LOG "host0:/sas_off_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #define PROBE_HOST0_LOG "host0:/vcodec_words_log.txt"
 #endif
@@ -13937,6 +13941,194 @@ static void run_sas_next(int emulated) {
 }
 #endif
 
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_OFF
+#include <pspsascore.h>
+#include <psputility_avmodules.h>
+/* #5651: what __sceSasSetKeyOff answers for the voices PSP-SAS-002 and PSP-SAS-006 have not asked. Those
+   have a voice whose envelope or sound has ended (0x80420016) and one that plays (0). The runtime infers
+   the refusal for "never", "bare" and "pcm" and answers 0 for the other three; none of that is measured.
+   Voice 0 of one core (grain 256, 32 voices, interleaved stereo), initialised fresh for each cell, at full
+   volume, its envelope held at the top as in sas-key. Every cell sends a key-off to a voice that is
+     never      given a sound and never keyed on;
+     pcm        playing a VAG when a PCM sound was set over it, two grains earlier;
+     release    in its release, one grain after a first key-off;
+     paused     playing and paused;
+     bare       never given a sound nor keyed on;
+     wait-core  keyed on without a sound, two grains earlier. The two cells without a sound come last.
+   Nothing is compared on the console: status PASS means the calls ran and were recorded, SKIP the same
+   shape when SASCORE does not load.
+
+   Records (test_id PSP-SAS-007), the fixed sequence parse_golden registers for sas-off:
+   - sas-off-load (4 words: AVCODEC load, SASCORE load, init, grain).
+   - sas-off-<cell> (16 words): init, SetVoice, SetVolume, the envelope setters, KeyOn, the act (SetVoicePCM,
+     the first KeyOff or SetPause), the height and the end flag before the key-off, the key-off, the height
+     right after it, a second key-off, the end flag and the height one grain later (a paused voice is
+     resumed first), a KeyOn, the first sample that is not 0 in the two grains after it (0xffffffff: none),
+     and the first __sceSasCore or resume answer that is not 0 (0: none). A call the cell does not make
+     reads 0xfffffffe.
+   - sas-off-done (out0: the record count before it).
+   Synthetic data only. */
+#define SAS_OFF_GRAIN 256
+#define SAS_OFF_BLOCKS 64u
+#define SAS_OFF_PCM_SAMPLES 1024u
+#define SAS_OFF_WORDS 16u
+#define SAS_OFF_NOT_CALLED 0xfffffffeu
+#define SAS_OFF_TEST_ID "PSP-SAS-007"
+#define SAS_OFF_LINE_MAX 640
+_Static_assert(sizeof("NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_OFF_TEST_ID " case_id= status=SKIP "
+                      "result=0x00000000") + 40u + SAS_OFF_WORDS * sizeof(" out15=0x00000000") + 2u
+                   <= SAS_OFF_LINE_MAX, "a sas-off record fits its line buffer");
+
+static SceSasCore s_sas_off_core __attribute__((aligned(64)));
+static unsigned char s_sas_off_vag[SAS_OFF_BLOCKS * 16u] __attribute__((aligned(64)));
+static short s_sas_off_pcm[SAS_OFF_PCM_SAMPLES] __attribute__((aligned(64)));
+static short s_sas_off_out[SAS_OFF_GRAIN * 2] __attribute__((aligned(64)));
+static uint32_t s_sas_off_records;
+
+enum { SAS_OFF_NOTHING, SAS_OFF_PCM, SAS_OFF_KEY_OFF, SAS_OFF_PAUSE };
+typedef struct {
+    const char *name;
+    uint32_t sound, key, before;   /* a VAG is set; the voice is keyed on; grains after that */
+    int act;
+    uint32_t after;                /* grains between the act and the key-off */
+} SasOffCell;
+static const SasOffCell k_sas_off_cells[] = {
+    {"never", 1u, 0u, 0u, SAS_OFF_NOTHING, 0u},
+    {"pcm", 1u, 1u, 2u, SAS_OFF_PCM, 2u},
+    {"release", 1u, 1u, 2u, SAS_OFF_KEY_OFF, 1u},
+    {"paused", 1u, 1u, 2u, SAS_OFF_PAUSE, 0u},
+    {"bare", 0u, 0u, 0u, SAS_OFF_NOTHING, 0u},
+    {"wait-core", 0u, 1u, 2u, SAS_OFF_NOTHING, 0u},
+};
+#define SAS_OFF_CELLS (sizeof(k_sas_off_cells) / sizeof(k_sas_off_cells[0]))
+
+static void sas_off_record(int emulated, const char *case_id, const char *status, const uint32_t *out,
+                           uint32_t count) {
+    char line[SAS_OFF_LINE_MAX];
+    int used = snprintf(line, sizeof(line),
+                        "NAKAGAWA_PSP_TEST schema=1 test_id=" SAS_OFF_TEST_ID " case_id=%s "
+                        "status=%s result=0x00000000",
+                        case_id, status);
+    for (uint32_t i = 0; i < count && used > 0 && used < (int)sizeof(line) - 24; i++) {
+        used += snprintf(line + used, sizeof(line) - (size_t)used, " out%u=0x%08x",
+                         (unsigned int)i, (unsigned int)out[i]);
+    }
+    if (used <= 0 || used >= (int)sizeof(line) - 2) return;
+    line[used++] = '\n';
+    line[used] = '\0';
+    s_sas_off_records++;
+    probe_emit_durable(emulated, line, (size_t)used);
+}
+
+/* The envelope held at its top, as sas-key does; the release takes 16 grains. The first failing answer, or 0. */
+static int sas_off_envelope(void) {
+    int rc = __sceSasSetADSRmode(&s_sas_off_core, 0, PSP_SAS_ADSR_EVERYTHING,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_INCREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE,
+                                 PSP_SAS_ADSR_CURVE_MODE_LINEAR_DECREASE);
+    if (rc == 0) {
+        rc = __sceSasSetADSR(&s_sas_off_core, 0, PSP_SAS_ADSR_EVERYTHING, 0x40000000, 0x00100000, 0,
+                             0x00040000);
+    }
+    if (rc == 0) rc = __sceSasSetSL(&s_sas_off_core, 0, 0x40000000);
+    return rc;
+}
+
+/* Runs the grains. Returns the index of the first left sample that is not 0. *failed keeps the first
+   __sceSasCore answer that is not 0. */
+static uint32_t sas_off_run(uint32_t grains, uint32_t *failed) {
+    uint32_t first = 0xffffffffu;
+    for (uint32_t g = 0; g < grains; g++) {
+        const uint32_t rc = (uint32_t)__sceSasCore(&s_sas_off_core, s_sas_off_out);
+        if (rc != 0u && *failed == 0u) *failed = rc;
+        for (uint32_t f = 0; f < (uint32_t)SAS_OFF_GRAIN; f++) {
+            if (s_sas_off_out[2u * f] != 0 && first == 0xffffffffu) first = g * (uint32_t)SAS_OFF_GRAIN + f;
+        }
+    }
+    return first;
+}
+
+static void sas_off_cell(int emulated, uint32_t idx, int sascore_ok) {
+    const SasOffCell *c = &k_sas_off_cells[idx];
+    char case_id[48];
+    uint32_t w[SAS_OFF_WORDS];
+    for (uint32_t i = 0; i < SAS_OFF_WORDS; i++) w[i] = 0u;
+    if (sascore_ok) {
+        probe_step(emulated, "sas-off", c->name);
+        w[1] = w[4] = w[5] = SAS_OFF_NOT_CALLED;
+        w[0] = (uint32_t)__sceSasInit(&s_sas_off_core, SAS_OFF_GRAIN, 32, PSP_SAS_OUTPUTMODE_STEREO,
+                                      PSP_SAS_SAMPLE_RATE);
+        if (c->sound)
+            w[1] = (uint32_t)__sceSasSetVoice(&s_sas_off_core, 0, s_sas_off_vag, (int)sizeof(s_sas_off_vag), 1);
+        w[2] = (uint32_t)__sceSasSetVolume(&s_sas_off_core, 0, 0x1000, 0x1000, 0, 0);
+        w[3] = (uint32_t)sas_off_envelope();
+        if (c->key) w[4] = (uint32_t)__sceSasSetKeyOn(&s_sas_off_core, 0);
+        (void)sas_off_run(c->before, &w[15]);
+        if (c->act == SAS_OFF_PCM)
+            w[5] = (uint32_t)__sceSasSetVoicePCM(&s_sas_off_core, 0, s_sas_off_pcm, (int)SAS_OFF_PCM_SAMPLES, -1);
+        if (c->act == SAS_OFF_KEY_OFF) w[5] = (uint32_t)__sceSasSetKeyOff(&s_sas_off_core, 0);
+        if (c->act == SAS_OFF_PAUSE) w[5] = (uint32_t)__sceSasSetPause(&s_sas_off_core, 1, 1);
+        (void)sas_off_run(c->after, &w[15]);
+        w[6] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_off_core, 0);
+        w[7] = (uint32_t)__sceSasGetEndFlag(&s_sas_off_core);
+        w[8] = (uint32_t)__sceSasSetKeyOff(&s_sas_off_core, 0);
+        w[9] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_off_core, 0);
+        w[10] = (uint32_t)__sceSasSetKeyOff(&s_sas_off_core, 0);
+        if (c->act == SAS_OFF_PAUSE) {
+            const uint32_t rc = (uint32_t)__sceSasSetPause(&s_sas_off_core, 1, 0);
+            if (rc != 0u && w[15] == 0u) w[15] = rc;
+        }
+        (void)sas_off_run(1u, &w[15]);
+        w[11] = (uint32_t)__sceSasGetEndFlag(&s_sas_off_core);
+        w[12] = (uint32_t)__sceSasGetEnvelopeHeight(&s_sas_off_core, 0);
+        w[13] = (uint32_t)__sceSasSetKeyOn(&s_sas_off_core, 0);
+        w[14] = sas_off_run(2u, &w[15]);
+    }
+    (void)snprintf(case_id, sizeof(case_id), "sas-off-%s", c->name);
+    sas_off_record(emulated, case_id, sascore_ok ? "PASS" : "SKIP", w, SAS_OFF_WORDS);
+}
+
+static void run_sas_off(int emulated) {
+    /* Filter 0, shift 4: every nibble 7 gives 0x0700. The whole sound loops. */
+    for (uint32_t b = 0; b < SAS_OFF_BLOCKS; b++) {
+        unsigned char *block = s_sas_off_vag + b * 16u;
+        block[0] = 0x04;
+        block[1] = b == 0u ? 0x06 : (b + 1u == SAS_OFF_BLOCKS ? 0x03 : 0x00);
+        for (int i = 2; i < 16; i++) block[i] = 0x77;
+    }
+    for (uint32_t i = 0; i < SAS_OFF_PCM_SAMPLES; i++) s_sas_off_pcm[i] = (short)(0x1000u + 8u * i);
+    uint32_t load[4] = {0u, 0u, 0u, 0u};
+    probe_step(emulated, "sas-off", "load-avcodec");
+    load[0] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
+    probe_step(emulated, "sas-off", "load-sascore");
+    load[1] = (uint32_t)sceUtilityLoadAvModule(PSP_AV_MODULE_SASCORE);
+    const int sascore_ok = load[1] == 0u;
+    if (sascore_ok) {
+        probe_step(emulated, "sas-off", "init");
+        load[2] = (uint32_t)__sceSasInit(&s_sas_off_core, SAS_OFF_GRAIN, 32, PSP_SAS_OUTPUTMODE_STEREO,
+                                         PSP_SAS_SAMPLE_RATE);
+        load[3] = (uint32_t)__sceSasGetGrain(&s_sas_off_core);
+    }
+    sas_off_record(emulated, "sas-off-load", "PASS", load, 4u);
+    for (uint32_t i = 0; i < SAS_OFF_CELLS; i++) sas_off_cell(emulated, i, sascore_ok);
+    const uint32_t done[1] = {s_sas_off_records};
+    /* PASS: the run completed. It is not a correctness verdict. */
+    sas_off_record(emulated, "sas-off-done", sascore_ok ? "PASS" : "SKIP", done, 1u);
+    /* Unload what this case loaded, newest first, as sas-key does. No SAS call follows. */
+    if (sascore_ok) {
+        probe_step(emulated, "sas-off", "unload-sascore");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_SASCORE);
+    }
+    if (load[0] == 0u) {
+        probe_step(emulated, "sas-off", "unload-avcodec");
+        (void)sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
+    }
+    probe_step(emulated, "sas-off", "park");
+    probe_teardown(emulated);
+}
+#endif
+
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #include <psputility_avmodules.h>
 /* #286 (W-LLE-1): the words the firmware's own Media Engine boundary writes, so hle_videocodec.c can
@@ -16018,6 +16210,8 @@ int main(int argc, char *argv[]) {
     run_sas_key(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_NEXT
     run_sas_next(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_OFF
+    run_sas_off(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
     run_vcodec_words(emulated); /* ends in probe_teardown, which parks until modstop */
 #else
