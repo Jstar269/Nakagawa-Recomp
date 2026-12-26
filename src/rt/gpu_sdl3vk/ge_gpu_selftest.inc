@@ -17980,7 +17980,8 @@ static int coherence_run_rtt_edge(void) {
 #define RBR_ZM 0x00088000u   /* M's depth buffer: clear of the texture */
 #define RBR_CPU_WORD(i) ((uint16_t)(0x8000u | (wrap_hash(0x3311u + (i) / 512u * 7u + ((i) >> 3 & 63u)) & 0x7FFFu)))
 enum { RBR_GPU, RBR_CPU, RBR_DEPTH, RBR_OFFSET, RBR_INSIDE, RBR_SELF, RBR_5650, RBR_4444, RBR_8888, RBR_PALETTE,
-       RBR_CHANGING, RBR_MIXED, RBR_TOUCHED, RBR_OVER, RBR_DEPTH_OVER, RBR_KINDS };
+       RBR_CHANGING, RBR_MIXED, RBR_TOUCHED, RBR_OVER, RBR_DEPTH_OVER,
+       RBR_MANY, RBR_ONE_PRIM, RBR_MIXED_ONLY, RBR_KINDS };
 /* The format of A and of the texture, B's place, and whether the GPU has every row in a picture of that format. */
 static uint32_t rbr_fmt(int kind) {
     return kind == RBR_5650 ? 0u : kind == RBR_4444 ? 2u : kind == RBR_8888 || kind == RBR_PALETTE ? 3u : 1u;
@@ -17989,7 +17990,7 @@ static uint32_t rbr_fmt(int kind) {
 static uint32_t rbr_above(int kind) { return rbr_fmt(kind) == 3u ? 0x000D0000u : RBR_A; }
 static uint32_t rbr_below(int kind) { return rbr_above(kind) + 512u * FB_H * (rbr_fmt(kind) == 3u ? 4u : 2u); }
 static int rbr_pictures(int kind) {
-    return kind == RBR_GPU || (kind >= RBR_5650 && kind <= RBR_CHANGING) || kind == RBR_TOUCHED;
+    return kind == RBR_GPU || (kind >= RBR_5650 && kind <= RBR_CHANGING) || kind == RBR_TOUCHED || kind == RBR_MANY || kind == RBR_ONE_PRIM;
 }
 
 static void rbr_colour_state(StpList *l, uint32_t base, uint32_t fmt, uint32_t zbase) {
@@ -17999,7 +18000,7 @@ static void rbr_colour_state(StpList *l, uint32_t base, uint32_t fmt, uint32_t z
 
 /* B: 8-row bands of two columns, every colour another one for each `turn`, and a slanted edge across them. */
 static void rbr_draw_below(StpList *l, uint32_t *vaddr, int kind, uint32_t turn) {
-    rbr_colour_state(l, rbr_below(kind), kind == RBR_MIXED ? 2u : rbr_fmt(kind), RBR_ZM);
+    rbr_colour_state(l, rbr_below(kind), kind == RBR_MIXED || kind == RBR_MIXED_ONLY ? 2u : rbr_fmt(kind), RBR_ZM);
     for (uint32_t i = 0; i < 68u; i++)
         stp_sprite(l, vaddr, 0x80000000u * (i & 1u) | 0x20000000u | (wrap_hash(0xB311u + i + turn * 977u) & 0xFFFFFFu),
                    (i & 1u) ? 200.0f : 0.0f, (float)(8u * (i / 2u)), (i & 1u) ? 512.0f : 200.0f,
@@ -18041,7 +18042,7 @@ static uint32_t rbr_list(int kind, int part) {
     stp_emit(&l, 0x27, 0); stp_emit(&l, 0x28, 0); stp_emit(&l, 0xD6, 0); stp_emit(&l, 0xD7, 0xFFFFu);
     rbr_colour_state(&l, rbr_above(kind), rbr_fmt(kind), RBR_ZM);
     for (uint32_t i = 0; part != 2 && i < 17u; i++)         /* A: 16-row bands */
-        stp_sprite(&l, &vaddr, 0xFF000000u | (wrap_hash(0xA311u + i) & 0xFFFFFFu), 0.0f, (float)(16u * i), 512.0f,
+        stp_sprite(&l, &vaddr, 0xFF000000u | (wrap_hash(0xA311u + i + (uint32_t)kind * 64u) & 0xFFFFFFu), 0.0f, (float)(16u * i), 512.0f,
                    (float)(16u * i + 16u), 0.0f);
     if (part != 2 && kind != RBR_CPU && kind != RBR_DEPTH) rbr_draw_below(&l, &vaddr, kind, 0u);
     if (kind == RBR_OVER) {                                 /* over B's rows 100 to 139, a 4444 picture */
@@ -18076,6 +18077,19 @@ static uint32_t rbr_list(int kind, int part) {
         { 0, 0, 240, 136, 0, 272, 0u, 0x101u, 4 },         /* a half-size copy */
         { 10, 10, 200, 262, 1, 271, 0x101u, 0u, 6 },
     };
+    if (kind == RBR_ONE_PRIM || kind == RBR_MIXED_ONLY) {   /* two sprites of one PRIM: the first reads B's rows alone, */
+        const int second = kind == RBR_ONE_PRIM;            /* and in the first kind the second A's last ones too */
+        stp_emit(&l, 0xC7, 0x101u); stp_emit(&l, 0xC6, 0u);
+        RawSpriteVtx *v = (RawSpriteVtx *)SR_HOST(vaddr);
+        v[0] = (RawSpriteVtx){ 0.0f, 280.0f, 0.0f, 0.0f, 0.0f }; v[1] = (RawSpriteVtx){ 200.0f, 480.0f, 200.0f, 200.0f, 0.0f };
+        v[2] = (RawSpriteVtx){ 200.0f, second ? 200.0f : 300.0f, 200.0f, 0.0f, 0.0f };
+        v[3] = (RawSpriteVtx){ 400.0f, second ? 400.0f : 500.0f, 400.0f, 200.0f, 0.0f };
+        stp_emit(&l, 0x01, vaddr & 0x00FFFFFFu);
+        stp_emit(&l, 0x04, (6u << 16) | 4u);
+        stp_emit(&l, 0x1E, 0);
+        stp_end(&l);
+        return 0x08040000u;
+    }
     const int in = kind == RBR_INSIDE;
     const unsigned n = in ? sizeof inside / sizeof inside[0] : sizeof below / sizeof below[0];
     for (unsigned i = 0; i < n; i++) {
@@ -18089,6 +18103,8 @@ static uint32_t rbr_list(int kind, int part) {
             rbr_draw_below(&l, &vaddr, kind, i);
             rbr_draw_state(&l, kind);
         }
+        /* Six textures, each one row further down: more than there are images to put them together in. */
+        if (kind == RBR_MANY) stp_emit(&l, 0xA0, RBR_A + i % 6u * 1024u);
         /* Every other draw below blends by the texture's alpha. */
         stp_emit(&l, 0xDF, 2u | (3u << 4)); stp_emit(&l, 0x21, !in && kind != RBR_SELF && (i & 1u));
         stp_emit(&l, 0xC7, in ? inside[i].wrap : below[i].wrap);
@@ -18222,7 +18238,8 @@ static int coherence_run_rtt_below_rows(void) {
                                                   "GPU target of another format below",
                                                   "GPU target below, written by the CPU in part",
                                                   "GPU target below, a picture of another format over it",
-                                                  "GPU target below, a depth buffer over it" };
+                                                  "GPU target below, a depth buffer over it", "six textures at once",
+                                                  "two sprites of one PRIM", "rows of another format alone" };
     uint32_t *gpu = (uint32_t *)malloc(480u * FB_H * 4u), *sw = (uint32_t *)malloc(480u * FB_H * 4u);
     GeState saved = *s_ge;
     uint8_t *vram = (uint8_t *)malloc(GEGPU_VRAM_BYTES);
@@ -18261,9 +18278,10 @@ static int coherence_run_rtt_below_rows(void) {
                          : kind == RBR_SELF   ? fell > 0u && !span && !bind
                          /* no readback but M's, for the comparison; A and B copied once, and B again each time it was drawn */
                          : rbr_pictures(kind) ? bind > 0u && !span && !fell && !draws && (read == 1u || kind == RBR_TOUCHED) &&
-                                                copy == (kind == RBR_CHANGING ? 11u : 2u)
+                                                (kind == RBR_MANY || copy == (kind == RBR_CHANGING ? 11u : 2u))
                          /* its last rows lie past B, in no picture */
                          : kind == RBR_OFFSET ? bind > 0u && span > 0u && !fell && read <= 3u
+                         : kind == RBR_MIXED_ONLY ? span > 0u && !bind && !fell && draws == 1u   /* B's, and not A's */
                          /* the rows that only B has still come from its image */
                          : kind == RBR_OVER || kind == RBR_DEPTH_OVER ? span > 0u && !fell && draws <= 3u
                                               : span > 0u && !bind && !fell && read <= 3u;

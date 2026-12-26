@@ -9526,6 +9526,10 @@ static int tex_is_target_image(uint32_t stride, uint32_t fmt, uint32_t toff) {
  * target it starts in (tex_bind_span), and the texel rows [s_span_r0, s_span_r1) it reads; build_state
  * widens them to the rows that the bound texture holds. */
 static int s_tex_span, s_span_r0, s_span_r1;
+/* 1 while the whole of such a texture is decoded after only its sampled rows were written back: the decode
+ * asks for no more. What a picture owes in the other rows is old in the decoded texture, which no primitive reads
+ * there: its write-back, which any use of those rows brings, drops the texture from the cache. */
+static int s_span_decoding;
 
 /* ---- a texture put together from the pictures below each other (#3311) ----------------------
  * Texel rows past the 272 of the target a texture starts in are often the next picture's, drawn by the
@@ -10158,7 +10162,8 @@ static void build_state(int persp, int sprite, Batch *b) {
                     /* Only what the sampled rows need. A picture that owes rows beside them writes them back
                      * later, which drops the decoded texture. Above 1x samples lie between pixel centres. */
                     const uint32_t row = g->tex_bufw * bpp_s;
-                    if (as_image && row && s_scale == 1 && !depth_read) {
+                    if (as_image && row && s_scale == 1 && !depth_read && !g_ge_capture_active) {
+                        s_span_decoding = 1;
                         off += (uint32_t)s_span_r0 * row;
                         span = (uint32_t)(s_span_r1 - s_span_r0) * row;
                     } else {
@@ -10167,9 +10172,12 @@ static void build_state(int persp, int sprite, Batch *b) {
                     s_cnt_rtt_span++;
                 }
                 if (depth_read || s_tex_span) {
+                    const int part = s_span_decoding;
+                    s_span_decoding = 0;
                     if (!hook_vram_read(0x04000000u + off, span))
                         fprintf(stderr, "gegpu: a texture read at 0x%06x could not commit the GPU's pixels or depth to "
                                 "guest VRAM: it decodes what guest VRAM holds\n", vram_off(g->tex_addr));
+                    s_span_decoding = part;
                 } else if (view_read) {
                     for (int i = 0; i < MAX_TGT; i++)
                         if (s_tgts[i].used && s_tgts[i].gpu_valid) (void)target_readback_span(&s_tgts[i], off, span);
@@ -10179,6 +10187,7 @@ static void build_state(int persp, int sprite, Batch *b) {
                 s_tex_noscale = 1;
                 b->dset = tex_get();
                 s_tex_noscale = 0;
+                s_span_decoding = 0;
             }
         } else {
             if (is_vram(g->tex_addr) && (g->tex_addr & 0x00200000u)) {
@@ -12471,7 +12480,7 @@ static int depth_readback_access(DepthEnt *d, uint32_t addr, uint32_t bytes, int
 }
 
 static int hook_vram_read(uint32_t addr, uint32_t bytes) {
-    if (!s_ready || !bytes) return 1;
+    if (!s_ready || !bytes || s_span_decoding) return 1;
     uint64_t read0 = SR_PHYS(addr);
     uint64_t read1 = read0 + bytes;
     /* Offsets from the start of VRAM; a read below it wraps to where no target lies. */
