@@ -2275,7 +2275,10 @@ class AndroidAppContractTests(unittest.TestCase):
 # main() are the person, the system picker and a document provider with invented files.
 _SAVE_ROUTE_JAVA = r"""
 class Log { static void w(String tag, String text) { } }
-class NakagawaHost { static final String TAG = ""; }
+class NakagawaHost {
+    static final String TAG = "";
+// REASON
+}
 class CancellationSignal { void cancel() { } }
 
 class Bundle {
@@ -2842,11 +2845,16 @@ class AndroidAddSaveRouteTests(unittest.TestCase):
             self.assertEqual(route.count(mutate[0]), 1)
             route = route.replace(*mutate)
         imports = "\n".join(re.findall(r"^import java\..*?;", launcher, re.MULTILINE))
+        host = (ANDROID / "app/src/main/java/io/github/jstar269/nakagawa/NakagawaHost.java").read_text(encoding="utf-8")
+        address = re.search(r"    private static final Pattern ADDRESS = .*;\n", host)
+        assert address is not None
+        reason = address.group(0) + _java_method(host, "    static String reason(Throwable failure)")
         classes = self.work / name
         classes.mkdir()
         source = classes / "SaveRoute.java"
-        source.write_text(f"{imports}\nimport java.util.ArrayList;\nimport java.util.List;\n"
-                          + _SAVE_ROUTE_JAVA.replace("// ROUTE", route), encoding="utf-8")
+        source.write_text(f"{imports}\nimport java.nio.file.FileSystemException;\nimport java.util.ArrayList;\n"
+                          "import java.util.List;\nimport java.util.regex.Matcher;\nimport java.util.regex.Pattern;\n"
+                          + _SAVE_ROUTE_JAVA.replace("// REASON", reason).replace("// ROUTE", route), encoding="utf-8")
         subprocess.run([self.javac, "-encoding", "UTF-8", str(source)], check=True, timeout=90)
         return classes
 
