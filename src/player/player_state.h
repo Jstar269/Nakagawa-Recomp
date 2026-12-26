@@ -2249,6 +2249,8 @@ void player_saves_test_lose_rename_replies(unsigned nth, bool all_after);
 /* Asked before a new recovery record gets its name. True refuses it, after setting the system's error
    as the refused rename would. */
 extern bool (*g_player_saves_test_refuse_record_name)(void);
+/* The same for making its file (`made` false), and for writing what is in it (`made` true). */
+extern bool (*g_player_saves_test_refuse_record_file)(bool made);
 /* While set, the swap record stays when a swap ends, as a stop before its removal leaves it. */
 void player_saves_test_fail_swap_finish(bool fails);
 /* As if Nakagawa stopped at the nth rename: it and every later one fail, and the record of the

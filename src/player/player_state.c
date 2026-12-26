@@ -13573,6 +13573,7 @@ void player_saves_test_lose_rename_replies(unsigned nth, bool all_after) {
 }
 
 bool (*g_player_saves_test_refuse_record_name)(void);
+bool (*g_player_saves_test_refuse_record_file)(bool made);
 
 static bool s_saves_swap_finish_fails;
 static bool s_saves_stop;       /* a rename that fails is a stop: no record goes after it */
@@ -15442,7 +15443,7 @@ static bool player_swap_part(const char *marker, const char *ext, unsigned n, ch
 typedef enum {
     PLAYER_RECORD_FINE = 0,
     PLAYER_RECORD_HELD,            /* a rename of the record was refused: a program has it open */
-    PLAYER_RECORD_UNCONFIRMED      /* the drive didn't confirm the record, the moves or its end */
+    PLAYER_RECORD_UNCONFIRMED      /* the drive didn't take the record or confirm it, the moves or its end */
 } PlayerRecordTrouble;
 
 static bool player_saves_moved_anyway(const char *from, const char *to);
@@ -15455,20 +15456,52 @@ static int player_swap_name(const char *temp, const char *marker, NkMoveWait *wa
     return nk_rename_locked_within_utf8(temp, marker, wait);
 }
 
+static FILE *player_swap_create(const char *temp) {
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (g_player_saves_test_refuse_record_file && g_player_saves_test_refuse_record_file(false)) return NULL;
+#endif
+    return nk_fopen_utf8(temp, "wbx");
+}
+
+static bool player_swap_fill(FILE *file, const char *text) {
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (g_player_saves_test_refuse_record_file && g_player_saves_test_refuse_record_file(true)) return false;
+#endif
+    return fprintf(file, "%s\n", text) > 0 && nk_platform_sync_file(file);
+}
+
 /* Puts the recovery record on the disk whole, or not at all. The caller holds the stick's lock. In the
    window `wait` and `trouble` are NULL, and the record's name is tried once. For a removal *trouble says
-   when no save may move: the record was refused its name, or the drive didn't confirm it. A drive with
-   no room for a record is no trouble (#5807). A file under its first name that can't go is: the next
-   start would read it, also when its saves are half deleted by then. */
+   when no save may move: the record couldn't be made or written, was refused its name, or the drive
+   didn't confirm it. Only a drive with no room for a record is no trouble (#5807). A file under its
+   first name that can't go is: the next start would read it, also when its saves are half deleted by
+   then. */
 static bool player_swap_write(const char *root, const char *text, const char *marker, NkMoveWait *wait,
                               PlayerRecordTrouble *trouble) {
     NkMoveWait once = {0u, false};
     char temp[NK_MAX_PATH * 2];
-    if (!player_saves_free_path(temp, sizeof(temp), marker, PLAYER_SWAP_NEW, 1u, PLAYER_SWAP_PARTS)) return false;
-    FILE *file = nk_fopen_utf8(temp, "wbx");
+    if (!player_saves_free_path(temp, sizeof(temp), marker, PLAYER_SWAP_NEW, 1u, PLAYER_SWAP_PARTS)) {
+        if (trouble) *trouble = PLAYER_RECORD_UNCONFIRMED;
+        return false;
+    }
+    int why = 0;
+    nk_platform_clear_stream_error();
+    FILE *file = player_swap_create(temp);
+    bool ok = file && player_swap_fill(file, text);
+    if (!ok) {
+        why = nk_platform_last_stream_error();
+        /* On Windows a sync that failed is named only here. */
+        if (file && why == 0) why = nk_platform_last_os_error();
+    }
+    if (file && fclose(file) != 0 && ok) {
+        why = nk_platform_last_stream_error();
+        ok = false;
+    }
+    if (!ok) {
+        fprintf(stderr, "[PLAYER] Save recovery: could not write %s (error %d)\n", temp, why);
+        if (trouble && !nk_platform_os_error_is_disk_full(why)) *trouble = PLAYER_RECORD_UNCONFIRMED;
+    }
     if (!file) return false;
-    bool ok = fprintf(file, "%s\n", text) > 0 && nk_platform_sync_file(file);
-    if (fclose(file) != 0) ok = false;
     if (ok && player_swap_name(temp, marker, wait ? wait : &once) != 0) {
         const bool full = nk_platform_os_error_is_disk_full(nk_platform_last_os_error());
         ok = player_saves_moved_anyway(temp, marker);
@@ -16467,6 +16500,8 @@ static bool player_removal_record(const char *saves, const char *units_aside,
         used = strlen(head);
         memcpy(text, head, used + 1u);
         ok = player_removal_record_disc(head, disc, sizeof(disc));
+    } else if (!check || !text) {
+        *trouble = PLAYER_RECORD_UNCONFIRMED;
     }
     for (size_t i = 0; ok && i < count; ++i) {
         const PlayerSavesAside *item = &items[i];
@@ -16820,8 +16855,8 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
                                "wasn't removed. Some are now in %s.%s%s", left, made_note,
                                backup_note);
         } else if (trouble == PLAYER_RECORD_HELD) {
-            player_saves_error(error, error_size, "\"%s\" couldn't be deleted, %s Close programs "
-                               "that use it and try again.", PLAYER_SWAP_MARKER, stayed);
+            player_saves_error(error, error_size, "Another program is using a file in the saves "
+                               "folder, %s Close other programs, then try again.", stayed);
         } else if (trouble == PLAYER_RECORD_UNCONFIRMED) {
             player_saves_error(error, error_size, "The drive didn't confirm the change, %s Check the "
                                "drive, then try again.", stayed);
