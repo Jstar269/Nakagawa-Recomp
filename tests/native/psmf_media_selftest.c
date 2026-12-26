@@ -437,16 +437,18 @@ static void emit_nal(ByteOut *o, uint8_t hdr, const BitW *rbsp) {
  * pic_order_cnt_lsb, so its 90 pictures never wrap either, and a VUI bitstream_restriction that
  * fixes the output order a conforming decoder must produce (max_num_reorder_frames 1,
  * max_dec_frame_buffering 2).  Every other stream keeps the 4-bit fields and no VUI. */
-enum { SPS_NAMES_REORDER = 1, SPS_NAMES_NO_REORDER = 2 };   /* what the bitstream restriction says, or 0: none */
+/* What the bitstream restriction names, or an SPS without one: 0, baseline, picture order type 0; main with that type;
+ * main with type 2, with a clock and buffer sizes (HRD) in its VUI, as a PSP movie has. */
+enum { SPS_NAMES_REORDER = 1, SPS_NAMES_NO_REORDER, SPS_MAIN, SPS_MAIN_ORDER_2, SPS_KINDS };
 static void write_sps_full(BitW *w, uint32_t w_mbs, uint32_t h_mbs, int restriction) {
-    const int reorder = restriction == SPS_NAMES_REORDER;
-    bw_u(w, 66u, 8);          /* profile_idc: baseline */
-    bw_u(w, 0u, 8);           /* constraint set flags  */
+    const int reorder = restriction == SPS_NAMES_REORDER, main_profile = restriction >= SPS_MAIN;
+    bw_u(w, main_profile ? 77u : 66u, 8);     /* profile_idc: main or baseline */
+    bw_u(w, main_profile ? 0x40u : 0u, 8);    /* constraint set flags  */
     bw_u(w, 30u, 8);          /* level_idc 3.0         */
     bw_ue(w, 0u);             /* seq_parameter_set_id */
     bw_ue(w, reorder ? 4u : 0u);  /* log2_max_frame_num_minus4 */
-    bw_ue(w, 0u);             /* pic_order_cnt_type */
-    bw_ue(w, reorder ? 4u : 0u);  /* log2_max_pic_order_cnt_lsb_minus4 */
+    bw_ue(w, restriction == SPS_MAIN_ORDER_2 ? 2u : 0u);          /* pic_order_cnt_type */
+    if (restriction != SPS_MAIN_ORDER_2) bw_ue(w, reorder ? 4u : 0u);  /* log2_max_pic_order_cnt_lsb_minus4 */
     bw_ue(w, 1u);             /* max_num_ref_frames */
     bw_bit(w, 0);             /* gaps_in_frame_num_value_allowed_flag */
     bw_ue(w, w_mbs - 1u);     /* pic_width_in_mbs_minus1 */
@@ -454,8 +456,23 @@ static void write_sps_full(BitW *w, uint32_t w_mbs, uint32_t h_mbs, int restrict
     bw_bit(w, 1);             /* frame_mbs_only_flag */
     bw_bit(w, 1);             /* direct_8x8_inference_flag */
     bw_bit(w, 0);             /* frame_cropping_flag */
-    bw_bit(w, restriction != 0);   /* vui_parameters_present_flag */
-    if (restriction) {
+    bw_bit(w, restriction != 0 && restriction != SPS_MAIN);   /* vui_parameters_present_flag */
+    if (restriction == SPS_MAIN_ORDER_2) {
+        bw_u(w, 0u, 4);       /* aspect ratio, overscan, video signal, chroma location */
+        bw_bit(w, 1);         /* timing_info_present_flag */
+        bw_u(w, 0u, 16); bw_u(w, 1001u, 16);    /* num_units_in_tick: its zero bytes need an escape */
+        bw_u(w, 0u, 16); bw_u(w, 60000u, 16);   /* time_scale */
+        bw_bit(w, 1);         /* fixed_frame_rate_flag */
+        bw_bit(w, 1);         /* nal_hrd_parameters_present_flag */
+        bw_ue(w, 0u);         /* cpb_cnt_minus1 */
+        bw_u(w, 0x23u, 8);    /* bit_rate_scale, cpb_size_scale */
+        bw_ue(w, 999u); bw_ue(w, 499u); bw_bit(w, 0);   /* the one buffer */
+        for (int i = 0; i < 4; i++) bw_u(w, 23u, 5);
+        bw_bit(w, 0);         /* vcl_hrd_parameters_present_flag */
+        bw_bit(w, 0);         /* low_delay_hrd_flag */
+        bw_bit(w, 0);         /* pic_struct_present_flag */
+        bw_bit(w, 0);         /* bitstream_restriction_flag */
+    } else if (restriction && restriction != SPS_MAIN) {
         for (int i = 0; i < 5; i++)
             bw_bit(w, 0);     /* aspect ratio, overscan, video signal, chroma location, timing */
         bw_bit(w, 0);         /* nal_hrd_parameters_present_flag */
@@ -6838,7 +6855,7 @@ static uint32_t av_split_picture_at(const uint8_t *ps, uint32_t n, int k) {
  * `table` a group begins with a private stream 2 packet that holds the size of each of its pictures. */
 enum { SL_PICTURES = 24, SL_GROUP = 8, SL_MBS = FIX_W_MBS * FIX_H_MBS, SL_CAP = 256u * 1024u };
 static int s_sl_group = SL_GROUP;                /* a case can have longer groups */
-static int s_sl_names_no_reorder;               /* the SPS says that no picture is reordered */
+static int s_sl_sps;                             /* the SPS of its groups: 0 or an SPS_ value */
 static uint32_t s_sl_sound;                      /* packs with sound alone after each group */
 static uint8_t s_sl_ps[SL_CAP];
 static uint32_t s_sl_packets;
@@ -6860,7 +6877,7 @@ static void sl_picture(int k, ByteOut *out) {
     bo_raw(out, aud, sizeof(aud));
     if (!g) {
         bw_reset(&w, scratch, sizeof(scratch));
-        write_sps_full(&w, FIX_W_MBS, FIX_H_MBS, s_sl_names_no_reorder ? SPS_NAMES_NO_REORDER : 0);
+        write_sps_full(&w, FIX_W_MBS, FIX_H_MBS, s_sl_sps);
         emit_nal(out, 0x67, &w);
         bw_reset(&w, scratch, sizeof(scratch));
         write_pps(&w);
@@ -6872,7 +6889,7 @@ static void sl_picture(int k, ByteOut *out) {
     bw_ue(&w, 0u);                      /* pic_parameter_set_id */
     bw_u(&w, (uint32_t)g % 16u, 4);     /* frame_num */
     if (!g) bw_ue(&w, (uint32_t)(k / s_sl_group % 2));   /* idr_pic_id */
-    bw_u(&w, 2u * (uint32_t)g % 16u, 4);   /* pic_order_cnt_lsb */
+    if (s_sl_sps != SPS_MAIN_ORDER_2) bw_u(&w, 2u * (uint32_t)g % 16u, 4);   /* pic_order_cnt_lsb */
     if (g) {
         bw_bit(&w, 0);                  /* num_ref_idx_active_override_flag */
         bw_bit(&w, 0);                  /* ref_pic_list_modification_flag_l0 */
@@ -7212,6 +7229,126 @@ static void sl_report(const char *what, const SlRun *run) {
  * MUTANT: end a feed at the first dry GetAvcAu -- the pictures up to the next IDR are lost.
  * MUTANT: keep the rest of a cut picture after an end -- the decoder refuses it for good.
  * MUTANT: never end a feed whose picture is cut -- a file that stops inside one does not end. */
+/* The copy of a unit whose SPS names no reordered picture (sr_h264_name_no_reorder): this file's own reader of the SPS
+ * finds the depth, what is behind the SPS is untouched, and the build's decoder gives the same pictures for both. */
+static void test_h264_name_no_reorder(void) {
+    static uint8_t es[SL_PICTURES * 8192], y[2][64 * 64], cb[32 * 32], cr[32 * 32];
+    const SrH264Backend *platform = s_hg_inner ? s_hg_inner : s_sp_platform;
+    char msg[160];
+#define NR_CHECK(x, text) do { snprintf(msg, sizeof msg, "h264-order (SPS %d): %s", s_sl_sps, text); CHECK((x), msg); } while (0)
+    for (s_sl_sps = 0; s_sl_sps < SPS_KINDS; s_sl_sps++) {
+        ByteOut o = { es, sizeof(es), 0u, 0 };
+        uint32_t at[SL_PICTURES + 1] = {0};
+        SrH264Order order;
+        memset(&order, 0, sizeof(order));
+        for (int k = 0; k < SL_PICTURES; k++) {
+            sl_picture(k, &o);
+            at[k + 1] = o.n;
+            sr_h264_order_note(&order, es + at[k], at[k + 1] - at[k]);
+            const int names = s_sl_sps == SPS_NAMES_REORDER || s_sl_sps == SPS_NAMES_NO_REORDER;
+            const int want = !names && (s_sl_sps != SPS_MAIN || k >= s_sl_group);
+            if (s_sl_sps != SPS_NAMES_REORDER)   /* its SPS has other sizes than these slices */
+                NR_CHECK(sr_h264_order_can_name(&order) == want, "a depth of 0 is named when the stream shows it, and it names none");
+            NR_CHECK(sr_h264_unit_kinds(es + at[k], at[k + 1] - at[k]) ==
+                         (k % s_sl_group ? 0 : SR_H264_UNIT_SPS | SR_H264_UNIT_IDR), "the kinds of a unit");
+        }
+        uint32_t size = 0;
+        uint8_t *named = sr_h264_name_no_reorder(es, at[1], &size);
+        if (s_sl_sps == SPS_NAMES_REORDER || s_sl_sps == SPS_NAMES_NO_REORDER) {
+            NR_CHECK(!named, "an SPS that names its depth is not changed");
+            free(named);
+            continue;
+        }
+        NR_CHECK(named != NULL && size > at[1], "the SPS is changed");
+        if (!named) continue;
+        HgQueue q;
+        memset(&q, 0, sizeof(q));
+        q.depth = 99u;
+        if (s_sl_sps != SPS_MAIN_ORDER_2) {      /* this reader knows no clock in a VUI */
+            hg_named_depth(&q, named + 10, size - 10u);
+            NR_CHECK(q.named && q.depth == 0u, "the changed SPS names a depth of 0");
+        }
+        const uint32_t rest = at[1] - 64u;
+        NR_CHECK(!memcmp(named + size - rest, es + at[1] - rest, rest), "the bytes behind the SPS are the same");
+        SrH264Order again;
+        memset(&again, 0, sizeof(again));
+        sr_h264_order_note(&again, named, size);
+        NR_CHECK(again.sps_seen && !again.unsure && again.named && again.order_type == order.order_type, "the changed SPS reads back");
+        if (platform) {
+            int ok = 1;
+            for (int use = 0; use < 2; use++) {
+                const int id = platform->create();
+                SrH264FrameInfo info;
+                SrH264FrameTarget target;
+                SrH264AccessUnit au;
+                memset(&target, 0, sizeof(target));
+                memset(&au, 0, sizeof(au));
+                memset(y[use], 0, sizeof(y[use]));
+                target.kind = SR_H264_TARGET_HOST_YUV;
+                target.host_buffer = y[use];
+                target.host_width = target.host_height = target.host_stride = 64;
+                target.host_cb = cb;
+                target.host_cr = cr;
+                target.host_c_stride = 32;
+                au.data = use ? named : es;
+                au.size = use ? size : at[1];
+                ok = ok && id >= 0 && platform->submit_au(id, &au) == 0;
+                au.data = es + at[1];
+                au.size = at[2] - at[1];
+                ok = ok && platform->submit_au(id, &au) == 0 && platform->frame(id, 1, &target, &info) > 0 &&
+                     platform->frame(id, 1, &target, &info) > 0 && platform->frame(id, 1, &target, &info) == 0;
+                if (id >= 0) platform->destroy(id);
+            }
+            NR_CHECK(ok && y[0][8] == s_sl_luma[1][0] && !memcmp(y[0], y[1], sizeof(y[0])), "both forms give the same pictures");
+        }
+        free(named);
+    }
+    s_sl_sps = 0;
+#undef NR_CHECK
+}
+
+/* A unit that isn't what it should be: nothing is named for the stream, and nothing is read past its end. */
+static void test_h264_order_refuses(void) {
+    static uint8_t es[8192];
+    static uint8_t sps[512];
+    for (int kind = 0; kind < 3; kind++) {
+        BitW w;
+        ByteOut o = { es, sizeof(es), 0u, 0 };
+        bw_reset(&w, sps, sizeof(sps));
+        bw_u(&w, kind == 0 ? 100u : 77u, 8);
+        bw_u(&w, 0u, 8);
+        bw_u(&w, 30u, 8);
+        bw_ue(&w, 0u);
+        bw_ue(&w, 0u);
+        bw_ue(&w, kind == 1 ? 1u : 0u);                         /* pic_order_cnt_type */
+        if (kind == 1) { bw_bit(&w, 0); bw_ue(&w, 0u); bw_ue(&w, 0u); bw_ue(&w, 0u); }
+        else bw_ue(&w, 0u);
+        bw_ue(&w, 1u); bw_bit(&w, 0); bw_ue(&w, 3u); bw_ue(&w, 1u);
+        bw_bit(&w, kind != 2);                                  /* frame_mbs_only_flag */
+        if (kind == 2) bw_bit(&w, 0);
+        bw_bit(&w, 1); bw_bit(&w, 0); bw_bit(&w, 0);
+        bw_trailing(&w);
+        emit_nal(&o, 0x67, &w);
+        SrH264Order order;
+        memset(&order, 0, sizeof(order));
+        order.whole_group = 1;
+        sr_h264_order_note(&order, es, o.n);
+        CHECK(!sr_h264_order_can_name(&order),
+              kind == 0 ? "h264-order: a profile the PSP does not have is left alone"
+                        : kind == 1 ? "h264-order: picture order type 1 is left alone" : "h264-order: fields are left alone");
+        for (uint32_t n = 0; n <= o.n; n++) {
+            uint8_t *cut = (uint8_t *)malloc(n ? n : 1u);       /* the sanitizer watches its end */
+            uint32_t size = 0;
+            if (!cut) continue;
+            memcpy(cut, es, n);
+            memset(&order, 0, sizeof(order));
+            sr_h264_order_note(&order, cut, n);
+            free(sr_h264_name_no_reorder(cut, n, &size));
+            free(cut);
+        }
+    }
+}
+
 /* Whether the decoder of this run holds pictures back: Media Foundation, or --hold-groups. */
 static int sl_platform_holds(void) {
     static uint8_t es[SL_PICTURES * 8192], y[64 * 64], cb[32 * 32], cr[32 * 32];
@@ -7234,8 +7371,11 @@ static int sl_platform_holds(void) {
         if (sr_h264_frame_ex(id, 0, &target, &info) > 0) first = k + 1;
     }
     if (id >= 0) sr_h264_destroy(id);
-    printf("slow reader: the decoder gives its first picture after %d units in groups of %d%s\n", first, s_sl_group,
-           s_sl_names_no_reorder ? ", the SPS naming no reordered picture" : "");
+    static const char *const what[SPS_KINDS] = { "baseline", "", "baseline, naming no reordered picture", "main", "main, picture order type 2" };
+    printf("slow reader: the decoder gives its first picture after %d units in groups of %d (SPS: %s)\n", first, s_sl_group, what[s_sl_sps]);
+    /* No picture of these is reordered, and only the main profile with order type 0 leaves that open at the start:
+     * h264_mf.c names it for Media Foundation, which otherwise waits for a group. --hold-groups does not. */
+    CHECK(first == 1 || s_hg_inner || s_sl_sps == SPS_MAIN, "slow reader: a movie that can't reorder is given at once");
     return first != 1;
 }
 
@@ -7384,11 +7524,13 @@ static void test_mpeg_slow_reader(void) {
         mpeg_finish();
     }
     s_sl_group = SL_GROUP;
-    /* An SPS that names no reordered picture: a decoder may then give each at once, or hold them all the same. */
-    s_sl_names_no_reorder = 1;
-    (void)sl_platform_holds();
-    sl_build(1, 0u);
-    for (int rgb = 0; rgb < 2; rgb++) {
+    /* Every kind of SPS. With the main profile and order type 0 h264_mf.c names the depth from the second group on, so
+     * the decoder is emptied and changes over in the middle of the movie. */
+    for (int kind = 0; kind < 2 * (SPS_KINDS - SPS_NAMES_NO_REORDER); kind++) {
+        const int rgb = kind % 2;
+        s_sl_sps = SPS_NAMES_NO_REORDER + kind / 2;
+        if (!rgb) (void)sl_platform_holds();
+        sl_build(1, 0u);
         for (uint32_t cut = 0u; cut < s_sl_packets; cut++) {
             SlRun run = {0};
             run.table = run.plays = 1;
@@ -7398,11 +7540,11 @@ static void test_mpeg_slow_reader(void) {
             run.stall_ms = 500u;
             Mpeg *ctx = sl_play(&run, &avc);
             checks++;
-            if (!ctx || !sl_end(ctx, avc) || !sl_all_right(SL_PICTURES) || s_sl_early_end) sl_report("no reordering named", &run);
+            if (!ctx || !sl_end(ctx, avc) || !sl_all_right(SL_PICTURES) || s_sl_early_end) sl_report(s_sl_sps == SPS_MAIN ? "main profile" : s_sl_sps == SPS_MAIN_ORDER_2 ? "order type 2" : "no reordering named", &run);
             mpeg_finish();
         }
     }
-    s_sl_names_no_reorder = 0;
+    s_sl_sps = 0;
     /* Sound alone after a group: a read comes late before it, and the next one after it later than the
      * wait. The feed ends with no unit open and none in the ring, while the decoder can still hold the
      * group's last picture: it is decoded out, and the movie goes on or ends with every picture.
@@ -9398,6 +9540,8 @@ int main(int argc, char **argv) {
     test_mpeg_feed_end_without_stream_size(5);
     test_mpeg_feed_end_without_stream_size(6);
     test_mpeg_feed_end_without_stream_size(7);
+    test_h264_name_no_reorder();
+    test_h264_order_refuses();
     test_mpeg_slow_reader();
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(0);
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(1);

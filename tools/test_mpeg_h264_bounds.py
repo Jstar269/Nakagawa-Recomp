@@ -1,16 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 the Nakagawa Recomp authors
 
-"""Static contracts for issues #170, #283, and #302.
+"""Contracts for issues #170, #283, #286, and #302.
 
 The common PS demux is portable and the Media Foundation decoder backend is Windows-only.
-These tests pin both production boundaries by source shape only. They do not execute
+TestMpegH264Bounds pins both production boundaries by source shape only. It does not execute
 src/rt/mpeg.c, so the u32_mul_checked/u32_add_checked overflow refusals are not exercised
 here; native compilation and private title acceptance remain separate evidence labels.
+TestMediaFoundationOrder runs src/rt/h264_mf.c off Windows against a stand-in for the decoder. It shows
+what the back end sends and gives back, not what Windows does with it.
 """
 
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -214,6 +219,329 @@ class TestMpegYcbcrContracts(unittest.TestCase):
                       meta.HANDLER_METADATA["h_MpegAvcDecodeYCbCr"]["limitation"])
         self.assertIn("MEASURED PSP matrix",
                       meta.HANDLER_METADATA["h_MpegAvcCsc"]["limitation"])
+
+
+# Enough of the Windows headers for h264_mf.c, with a stand-in decoder that behaves as counted on Windows 11: with an SPS
+# as the stream gives it, a group's pictures come, in display order, when the next group begins or at a drain; with a
+# changed one each comes at once, in decode order. A unit ends in 0xEE, its number and its place in display order, each
+# plus 16. One that lacks them was cut off: its picture is the oldest one again.
+FAKE_WINDOWS = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+typedef struct { uint32_t a; uint16_t b, c; uint8_t d[8]; } GUID;
+typedef int32_t HRESULT; typedef int BOOL; typedef uint32_t DWORD, UINT32; typedef uint64_t UINT64;
+typedef int64_t LONGLONG; typedef uint8_t BYTE;
+#define SUCCEEDED(x) ((x) >= 0)
+#define FAILED(x) ((x) < 0)
+#define RPC_E_CHANGED_MODE ((HRESULT)0x80010106)
+#define MF_E_TRANSFORM_NEED_MORE_INPUT ((HRESULT)0xC00D6D72L)
+#define MF_E_TRANSFORM_STREAM_CHANGE ((HRESULT)0xC00D6D61L)
+#define MF_E_NOTACCEPTING ((HRESULT)0xC00D36B5L)
+enum { COINIT_MULTITHREADED, CLSCTX_INPROC_SERVER, MFSTARTUP_LITE, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+       MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_COMMAND_DRAIN };
+#define IsEqualGUID(x, y) (!memcmp((x), (y), sizeof(GUID)))
+enum { FAKE_W = 64, FAKE_H = 64, FAKE_BYTES = FAKE_W * FAKE_H * 3 / 2 };
+typedef struct { int refs; uint32_t len; BYTE d[FAKE_BYTES + 4096]; } IMFMediaBuffer;
+typedef struct { IMFMediaBuffer *b; LONGLONG t; UINT32 damaged; } IMFSample;
+typedef struct { int unused; } IMFMediaType, IMFAttributes, IUnknown;
+typedef struct { LONGLONG t; int number, place; } FakePicture;
+typedef struct { FakePicture held[64], out[64]; int nheld, nout, holds, draining, fed; } IMFTransform;
+typedef struct { IMFSample *pSample; IUnknown *pEvents; } MFT_OUTPUT_DATA_BUFFER;
+typedef struct { DWORD cbSize; } MFT_OUTPUT_STREAM_INFO;
+extern const uint8_t *g_sps; extern uint32_t g_sps_len; extern int g_wrong, g_drains, g_marks;
+static IMFTransform s_fake;
+static HRESULT CoInitializeEx(void *p, int f) { (void)p; (void)f; return 0; }
+static HRESULT MFStartup(uint32_t v, int f) { (void)v; (void)f; return 0; }
+static HRESULT CoCreateInstance(const GUID *c, void *o, int k, const GUID *i, void **out) {
+    (void)c; (void)o; (void)k; (void)i;
+    memset(&s_fake, 0, sizeof(s_fake));
+    *out = &s_fake;
+    return 0;
+}
+static HRESULT MFCreateMediaType(IMFMediaType **t) { static IMFMediaType one; *t = &one; return 0; }
+#define IMFMediaType_SetGUID(t, k, v) ((void)(t), (void)(k), (void)(v))
+#define IMFMediaType_GetGUID(t, k, v) ((void)(t), (void)(k), *(v) = L_MFVideoFormat_NV12, 0)
+#define IMFMediaType_GetUINT64(t, k, v) ((void)(t), (void)(k), *(v) = (UINT64)FAKE_W << 32 | FAKE_H, 0)
+#define IMFMediaType_GetUINT32(t, k, v) ((void)(t), (void)(k), *(v) = FAKE_W, 0)
+#define IMFMediaType_Release(t) ((void)(t))
+#define IMFAttributes_SetUINT32(a, k, v) ((void)(a), (void)(k), (void)(v))
+#define IMFAttributes_Release(a) ((void)(a))
+#define IUnknown_Release(a) ((void)(a))
+#define IMFTransform_GetAttributes(x, a) ((void)(x), *(a) = NULL, 0)
+#define IMFTransform_GetOutputAvailableType(x, s, i, t) ((void)(x), (i) ? -1 : MFCreateMediaType(t))
+#define IMFTransform_SetOutputType(x, s, t, f) ((void)(x), (void)(t), 0)
+#define IMFTransform_SetInputType(x, s, t, f) ((void)(x), (void)(t), 0)
+#define IMFTransform_Release(x) ((void)(x))
+#define IMFTransform_GetOutputStreamInfo(x, s, i) ((void)(x), (i)->cbSize = FAKE_BYTES, 0)
+static HRESULT MFCreateMemoryBuffer(DWORD n, IMFMediaBuffer **b) {
+    if (n > sizeof((*b)->d)) return -1;
+    *b = (IMFMediaBuffer *)calloc(1, sizeof(**b));
+    (*b)->refs = 1;
+    return 0;
+}
+static HRESULT MFCreateSample(IMFSample **s) { *s = (IMFSample *)calloc(1, sizeof(**s)); return 0; }
+static void IMFMediaBuffer_Release(IMFMediaBuffer *b) { if (!--b->refs) free(b); }
+static void IMFSample_Release(IMFSample *s) { if (s->b) IMFMediaBuffer_Release(s->b); free(s); }
+static void IMFSample_AddBuffer(IMFSample *s, IMFMediaBuffer *b) { s->b = b; b->refs++; }
+#define IMFSample_SetSampleTime(s, v) ((s)->t = (v))
+#define IMFSample_GetSampleTime(s, v) (*(v) = (s)->t, 0)
+#define IMFSample_GetUINT32(s, k, v) ((void)(k), (s)->damaged ? (*(v) = 1u, 0) : -1)
+#define IMFSample_ConvertToContiguousBuffer(s, o) ((s)->b->refs++, *(o) = (s)->b, 0)
+#define IMFMediaBuffer_Lock(b_, p, m, c) fake_lock(b_, p, c)
+static HRESULT fake_lock(IMFMediaBuffer *b, BYTE **p, DWORD *cur) { *p = b->d; if (cur) *cur = b->len; return 0; }
+#define IMFMediaBuffer_Unlock(b) ((void)(b))
+#define IMFMediaBuffer_SetCurrentLength(b_, n) ((b_)->len = (n))
+static void fake_give_held(IMFTransform *x) {
+    while (x->nheld) {
+        int first = 0;
+        for (int i = 1; i < x->nheld; i++) if (x->held[i].place < x->held[first].place) first = i;
+        x->out[x->nout++] = x->held[first];
+        memmove(x->held + first, x->held + first + 1, (size_t)(--x->nheld - first) * sizeof(x->held[0]));
+    }
+}
+static void IMFTransform_ProcessMessage(IMFTransform *x, int m, uint64_t p) {
+    (void)p;
+    if (m == MFT_MESSAGE_NOTIFY_START_OF_STREAM) x->draining = 0;
+    if (m != MFT_MESSAGE_COMMAND_DRAIN) return;
+    fake_give_held(x);
+    x->draining = 1;
+    x->fed = 0;
+    g_drains++;
+}
+static HRESULT IMFTransform_ProcessInput(IMFTransform *x, int s, IMFSample *smp, int f) {
+    const BYTE *d = smp->b->d;
+    const uint32_t n = smp->b->len;
+    int idr = 0;
+    (void)s; (void)f;
+    if (x->draining) g_wrong |= 1;                      /* input while it is being emptied */
+    for (uint32_t i = 0; i + 4u < n; i++) {
+        if (d[i] || d[i + 1] || d[i + 2] != 1u) continue;
+        idr |= (d[i + 3] & 0x1fu) == 5u;
+        if ((d[i + 3] & 0x1fu) != 7u) continue;
+        const int holds = !memcmp(d + i + 3, g_sps, g_sps_len);
+        if (x->fed && holds != x->holds) g_wrong |= 2;  /* another SPS while pictures were held */
+        x->holds = holds;
+    }
+    if (idr) fake_give_held(x);
+    const int whole = n > 3u && d[n - 3u] == 0xeeu;
+    const FakePicture pic = {smp->t, whole ? d[n - 2u] - 16 : -1, whole ? d[n - 1u] - 16 : 99};
+    if (x->holds) x->held[x->nheld++] = pic;
+    else x->out[x->nout++] = pic;
+    x->fed = 1;
+    return 0;
+}
+static HRESULT IMFTransform_ProcessOutput(IMFTransform *x, int f, int n, MFT_OUTPUT_DATA_BUFFER *o, DWORD *st) {
+    (void)f; (void)n; (void)st;
+    if (!x->nout) return MF_E_TRANSFORM_NEED_MORE_INPUT;
+    const FakePicture pic = x->out[0];
+    memmove(x->out, x->out + 1, (size_t)--x->nout * sizeof(x->out[0]));
+    const int cut = pic.number < 0;
+    memset(o->pSample->b->d, cut && g_marks ? 200 : 32 + (cut ? 0 : pic.number), FAKE_BYTES);
+    o->pSample->b->len = FAKE_BYTES;
+    o->pSample->t = pic.t;
+    o->pSample->damaged = cut && g_marks;
+    return 0;
+}
+"""
+
+FAKE_RECOMP = """#include <stdint.h>
+static inline int sr_guest_span_writable_any_view(uint32_t a, uint32_t n) { (void)a; (void)n; return 0; }
+static inline void sr_guest_copy_out(uint32_t a, const void *p, uint32_t n) { (void)a; (void)p; (void)n; }
+"""
+
+# Submits the movie `step` units at a time and takes what comes after each, then the end. `last` 1: the last unit is one
+# that the end closed.
+ORDER_MAIN = r"""
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include "sr_h264.h"
+extern const SrH264Backend sr_h264_mf_backend;
+const uint8_t *g_sps; uint32_t g_sps_len; int g_wrong, g_drains, g_marks;
+static void take(int id, int eos) {
+    static uint8_t y[64 * 64], cb[32 * 32], cr[32 * 32];
+    SrH264FrameTarget t;
+    SrH264FrameInfo info;
+    memset(&t, 0, sizeof(t));
+    t.kind = SR_H264_TARGET_HOST_YUV;
+    t.host_buffer = y; t.host_cb = cb; t.host_cr = cr;
+    t.host_width = t.host_height = t.host_stride = 64;
+    t.host_c_stride = 32;
+    int r;
+    while ((r = sr_h264_mf_backend.frame(id, eos, &t, &info)) > 0) printf(" %d@%d", y[0] - 32, (int)info.pts);
+    if (r < 0) printf(" FAILED");
+}
+int main(int argc, char **argv) {
+    static uint8_t movie[65536];
+    FILE *f = argc == 5 ? fopen(argv[1], "rb") : NULL;
+    if (!f) return 2;
+    const uint32_t size = (uint32_t)fread(movie, 1, sizeof(movie), f);
+    fclose(f);
+    const int step = atoi(argv[2]), last = atoi(argv[3]);
+    g_marks = atoi(argv[4]);
+    g_sps_len = movie[0];
+    g_sps = movie + 1;
+    const int id = sr_h264_mf_backend.create();
+    int k = 0;
+    for (uint32_t at = 1u + g_sps_len; at < size; k++) {
+        const uint32_t n = movie[at];
+        SrH264AccessUnit au = {movie + at + 1u, n, k * 9, 1, last && at + 1u + n == size};
+        if (sr_h264_mf_backend.submit_au(id, &au) < 0) printf(" REFUSED");
+        at += 1u + n;
+        if (k % step == step - 1) { take(id, 0); printf(" |"); }
+    }
+    take(id, 1);
+    printf(" drains %d wrong %d\n", g_drains, g_wrong);
+    sr_h264_mf_backend.destroy(id);
+    return 0;
+}
+"""
+
+
+class Bits:
+    def __init__(self) -> None:
+        self.bits = ""
+
+    def u(self, value: int, size: int) -> "Bits":
+        self.bits += format(value, f"0{size}b")
+        return self
+
+    def ue(self, *values: int) -> "Bits":
+        for value in values:
+            text = format(value + 1, "b")
+            self.bits += "0" * (len(text) - 1) + text
+        return self
+
+    def data(self) -> bytes:
+        bits = self.bits + "1"
+        bits += "0" * (-len(bits) % 8)
+        out = bytearray()
+        for i in range(0, len(bits), 8):
+            byte = int(bits[i : i + 8], 2)
+            if len(out) >= 2 and out[-1] == out[-2] == 0 and byte <= 3:
+                out.append(3)
+            out.append(byte)
+        return bytes(out)
+
+
+def sps(profile: int, order_type: int) -> bytes:
+    bits = Bits().u(profile, 8).u(0x40 if profile == 77 else 0, 8).u(30, 8).ue(0, 0, order_type)
+    if order_type == 0:
+        bits.ue(4)
+    return b"\x67" + bits.ue(1).u(0, 1).ue(3, 3).u(3, 2).u(0, 2).data()
+
+
+def movie(profile: int, order_type: int, groups: list[str], sets: bytes | None = None) -> bytes:
+    """Each letter of a group is a unit in decode order: I, P, or B, which comes before the P ahead of it."""
+    head = sets or sps(profile, order_type)
+    out, number = bytes([len(head)]) + head, 0
+    for group in groups:
+        first, place, gap = number, 0, 0
+        for i, kind in enumerate(group):
+            if kind == "B":
+                shown, gap = gap, gap + 1
+            else:
+                bees = len(group[i + 1 :]) - len(group[i + 1 :].lstrip("B"))
+                shown, gap = place + bees, place
+                place = shown + 1
+            bits = Bits().ue(0, {"P": 0, "B": 1, "I": 2}[kind], 0).u(min(i, 15), 4)
+            if kind == "I":
+                bits.ue(first % 2)
+            if order_type == 0:
+                bits.u(2 * shown, 8)
+            unit = b"\0\0\0\1\x09\x10" + (b"\0\0\0\1" + head + b"\0\0\0\1\x68\xce" if kind == "I" else b"")
+            unit += b"\0\0\1" + (b"\x65" if kind == "I" else b"\x01" if kind == "B" else b"\x41") + bits.data()
+            unit += bytes([0xFF, 0xEE, 16 + first + shown, 16 + shown])
+            out += bytes([len(unit)]) + unit
+            number += 1
+    return out
+
+
+@unittest.skipIf(sys.platform == "win32", "Windows runs the real decoder in psmf-media-selftest")
+class TestMediaFoundationOrder(unittest.TestCase):
+    """The pictures h264_mf.c gives after each unit ("|" ends a step), each as number@time."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if compiler is None:
+            raise unittest.SkipTest("no C compiler")
+        cls.folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.folder.cleanup)
+        work = Path(cls.folder.name)
+        (work / "windows.h").write_text("#pragma once\n" + FAKE_WINDOWS, encoding="utf-8")
+        for name in ("mfapi.h", "mftransform.h", "mferror.h"):
+            (work / name).write_text("", encoding="utf-8")
+        (work / "recomp.h").write_text(FAKE_RECOMP, encoding="utf-8")
+        (work / "h264_mf.c").write_text(H264, encoding="utf-8")
+        (work / "main.c").write_text(ORDER_MAIN, encoding="utf-8")
+        cls.program = work / "order"
+        source = ROOT / "src" / "rt"
+        flags = [compiler, "-std=c11", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                 "-ffunction-sections", "-Wl,--gc-sections", f"-I{work}", f"-I{source}"]
+        subprocess.run([*flags, "-D_WIN32", "-Wall", "-Wextra", "-Werror", "-Wno-unused-value", "-c",
+                        str(work / "h264_mf.c"), "-o", str(work / "mf.o")], check=True)
+        subprocess.run([*flags, "-D_WIN32", "-c", str(source / "h264_null.c"), "-o", str(work / "null.o")], check=True)
+        subprocess.run([*flags, str(work / "main.c"), str(work / "mf.o"), str(work / "null.o"),
+                        str(source / "psmf_producer.c"), "-lm", "-o", str(cls.program)], check=True)
+
+    def play(self, data: bytes, step: int = 1, last: int = 0, marks: int = 0) -> tuple[str, str]:
+        path = Path(self.folder.name) / "movie"
+        path.write_bytes(data)
+        run = subprocess.run([str(self.program), str(path), str(step), str(last), str(marks)],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout.strip(), run.stderr
+
+    def at_once(self, count: int) -> str:
+        return " ".join(f"{i}@{9 * i} |" for i in range(count))
+
+    def test_order_type_2_and_a_profile_without_b_slices_come_at_once(self) -> None:
+        for profile, order_type in ((77, 2), (66, 2), (66, 0)):
+            with self.subTest(profile=profile, order_type=order_type):
+                out, _ = self.play(movie(profile, order_type, ["IPPP", "IPPP"]))
+                self.assertEqual(out, self.at_once(8) + " drains 1 wrong 0")
+
+    def test_a_movie_that_may_have_b_pictures_is_left_as_it_is(self) -> None:
+        # Nothing is known in the first group; a whole group with no B picture then settles it, and the
+        # decoder is emptied before the SPS changes, so the first group's pictures all come.
+        out, _ = self.play(movie(77, 0, ["IPPP", "IPP", "IPP"]))
+        held = "| | | | 0@0 1@9 2@18 3@27 4@36 | "
+        self.assertEqual(out, held + " ".join(f"{i}@{9 * i} |" for i in range(5, 10)) + " drains 2 wrong 0")
+        # Pictures out of order from the start: held for the whole movie, and in display order.
+        out, _ = self.play(movie(77, 0, ["IPB", "IPB"]))
+        self.assertEqual(out, "| | | 0@0 1@18 2@9 | | | 3@27 4@45 5@36 drains 1 wrong 0")
+        # The same when several units are known at once: the B picture is seen before the SPS goes in.
+        out, _ = self.play(movie(77, 0, ["IPPP", "IPB"]), step=7)
+        self.assertEqual(out, "0@0 1@9 2@18 3@27 | 4@36 5@54 6@45 drains 1 wrong 0")
+
+    def test_a_late_b_picture_is_said_and_ends_it(self) -> None:
+        out, err = self.play(movie(77, 0, ["IPP", "IPB", "IPB"]))
+        # The second group comes in decode order, with the right times; the third is held and in order again.
+        self.assertEqual(out, "| | | 0@0 1@9 2@18 3@27 | 5@36 | 4@45 | | | | 6@54 7@72 8@63 drains 3 wrong 0")
+        self.assertEqual(err.count("H264_ORDER: "), 1)
+
+    def test_order_type_1_and_an_sps_that_says_so_itself_stay(self) -> None:
+        self.assertIn("order->order_type == 1u) return 0;", (ROOT / "src/rt/h264_null.c").read_text(encoding="utf-8"))
+        bits = Bits().u(66, 8).u(0, 8).u(30, 8).ue(0, 0, 0, 4, 1).u(0, 1).ue(3, 3).u(3, 2).u(0, 1).u(1, 1).u(0, 8)
+        named = b"\x67" + bits.u(3, 2).ue(0, 0, 15, 15, 1, 2).data()
+        out, _ = self.play(movie(66, 0, ["IPP"], named))
+        self.assertEqual(out, "| | | 0@0 1@9 2@18 drains 1 wrong 0")
+
+    def test_the_picture_of_a_unit_that_was_cut_off_is_the_last_one_again(self) -> None:
+        whole = movie(66, 0, ["IPPP", "I"])
+        size = len(whole) - 5
+        cut = bytearray(whole[:size])
+        cut[len(movie(66, 0, ["IPPP"]))] -= 5        # the last unit's size
+        for marks in (0, 1):                         # an old picture, or one marked as damaged
+            with self.subTest(marks=marks):
+                out, _ = self.play(bytes(cut), last=1, marks=marks)
+                self.assertEqual(out, self.at_once(4) + " 3@36 | drains 1 wrong 0")
+        # A last unit that is whole is shown as it is.
+        out, _ = self.play(whole, last=1)
+        self.assertEqual(out, self.at_once(5) + " drains 1 wrong 0")
 
 
 if __name__ == "__main__":

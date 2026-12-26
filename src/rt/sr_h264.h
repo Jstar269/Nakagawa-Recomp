@@ -96,7 +96,33 @@ typedef struct {
     int64_t pts;       /* 90 kHz time of the unit: a source PTS the producer normalized, or a
                         * time the player extrapolated for a unit whose packet carried none */
     int has_pts;       /* exactly 0 or 1; zero means the unit has no time at all */
+    int closed_by_end; /* 1: the end of the feed closed this unit, so its rest can be missing */
 } SrH264AccessUnit;
+
+/* What a stream's units say about the order of its pictures, for a decoder that holds pictures back until it knows that
+ * none comes before them.  An SPS can name how many can (max_num_reorder_frames); one that names nothing makes Media
+ * Foundation wait for a whole group.  sr_h264_order_note takes every unit as it is submitted, all zero before the first. */
+typedef struct {
+    int sps_seen, unsure;          /* unsure: more than one kind of SPS, or one that is not read here */
+    uint32_t sps_id, order_type;   /* pic_order_cnt_type */
+    uint32_t frame_num_bits, lsb_bits;
+    int named, no_b;               /* the SPS names a depth; its profile has no B slices */
+    int reorders;                  /* a B slice, or a picture that comes before an earlier one */
+    int whole_group;               /* a group of three or more pictures was seen up to the next IDR picture */
+    uint32_t pictures;             /* in the group so far */
+    int32_t highest, ref_msb, ref_lsb;
+} SrH264Order;
+void sr_h264_order_note(SrH264Order *order, const uint8_t *unit, uint32_t size);
+/* 1 when the SPS names no depth and the stream shows that no picture is reordered: its picture order type is 2; or that
+ * type is 0, no unit so far has a B slice or a picture out of order, and the profile has no B slices or a whole group had
+ * none.  In the last case, and only there, a B slice can still turn up. */
+int sr_h264_order_can_name(const SrH264Order *order);
+#define SR_H264_UNIT_SPS 1
+#define SR_H264_UNIT_IDR 2
+int sr_h264_unit_kinds(const uint8_t *unit, uint32_t size);
+/* A copy of the unit whose SPS names no reordered picture (max_num_reorder_frames 0); the caller frees it.  NULL without
+ * memory, or without an SPS that can be changed. */
+uint8_t *sr_h264_name_no_reorder(const uint8_t *unit, uint32_t size, uint32_t *size_out);
 
 typedef struct SrH264Backend {
     const char *name;

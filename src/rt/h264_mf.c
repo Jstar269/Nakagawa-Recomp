@@ -43,6 +43,8 @@ static const GUID L_MF_MT_MAJOR_TYPE    = {0x48eba18e,0xf8c9,0x4687,{0xbf,0x11,0
 static const GUID L_MF_MT_SUBTYPE       = {0xf7e34c9a,0x42e8,0x4714,{0xb7,0x4b,0xcb,0x29,0xd7,0x2c,0x35,0xe5}};
 static const GUID L_MF_MT_FRAME_SIZE    = {0x1652c33d,0xd6b2,0x4012,{0xb8,0x34,0x72,0x03,0x08,0x49,0xa3,0x7d}};
 static const GUID L_MF_MT_DEFAULT_STRIDE= {0x644b4e48,0x1e02,0x4516,{0xb0,0xeb,0xc0,0x1c,0xa9,0xd4,0x9a,0xc6}};
+/* UINT32 on an output sample, 1 when the decoder found the picture damaged (Windows 8 and later). */
+static const GUID L_MFSampleExtension_FrameCorruption = {0xb4dd4a8c,0x0beb,0x44c4,{0x8b,0x75,0xb0,0x2b,0x91,0x3b,0x04,0xf0}};
 static const GUID L_MF_LOW_LATENCY      = {0x9c27891a,0xed7a,0x40e1,{0x88,0xe8,0xb2,0x27,0x27,0xa0,0x24,0xee}};
 
 #ifndef MF_E_TRANSFORM_NEED_MORE_INPUT
@@ -55,14 +57,16 @@ static const GUID L_MF_LOW_LATENCY      = {0x9c27891a,0xed7a,0x40e1,{0x88,0xe8,0
 #define MF_E_NOTACCEPTING ((HRESULT)0xC00D36B5L)
 #endif
 
-typedef struct { uint32_t off, len; int64_t pts; int has_pts; } EsChunk;
+typedef struct { uint32_t off, len; int64_t pts; int has_pts; int closed_by_end; } EsChunk;
 
 /* The sample time one access unit was handed to the MFT with, and the unit's exact 90 kHz time.
  * The MFT returns pictures in display order, each output sample carrying the time of the input
  * sample it came from, so an exact match of the output time names the picture's own unit. */
-typedef struct { LONGLONG time; int64_t pts; int has_pts; } SentTime;
+typedef struct { LONGLONG time; int64_t pts; int has_pts; int closed_by_end; } SentTime;
 /* Far above the 16-frame DPB: pull_frame feeds a unit only when the MFT asks for input. */
 #define H264_MF_SENT_TIMES 64u
+/* Pictures remembered to know an old one again: the 16-frame DPB and the last. */
+#define H264_MF_KNOWN 17u
 
 typedef struct {
     int used;
@@ -79,6 +83,17 @@ typedef struct {
      * drops its oldest entry, whose picture then reports no time. */
     SentTime sent[H264_MF_SENT_TIMES];
     uint32_t nSent;
+    /* The decoder waits for a whole group of pictures when the SPS names no reorder depth, so the SPS it gets names 0
+     * where the stream shows that none is reordered (sr_h264_order_can_name). */
+    SrH264Order order;
+    int fed;                       /* a unit has gone in */
+    int named;                     /* the SPS it works by was changed so */
+    int switching;                 /* it is being drained ahead of an SPS that says something else */
+    int saidReorders;
+    /* The last picture given, and what the ones before it looked like (cut_picture). */
+    uint8_t *last; uint32_t lastLen, lastCap;
+    int lastW, lastH, lastStride;
+    uint64_t known[H264_MF_KNOWN]; uint32_t nKnown;
 } Dec;
 
 #define MAX_DEC 4
@@ -106,7 +121,7 @@ static int buf_reserve(uint8_t **d, uint32_t *cap, uint32_t need, uint32_t max) 
     return 1;
 }
 
-static int ck_push(Dec *d, uint32_t off, uint32_t len, int64_t pts, int has_pts) {
+static int ck_push(Dec *d, uint32_t off, const SrH264AccessUnit *au) {
     if (d->nCk == d->capCk) {
         if (d->nCk >= H264_MAX_ES_CHUNKS) return 0;
         uint32_t c = d->capCk ? d->capCk : 256u;
@@ -119,9 +134,10 @@ static int ck_push(Dec *d, uint32_t off, uint32_t len, int64_t pts, int has_pts)
         d->capCk = c;
     }
     d->ck[d->nCk].off = off;
-    d->ck[d->nCk].len = len;
-    d->ck[d->nCk].pts = pts;
-    d->ck[d->nCk].has_pts = has_pts;
+    d->ck[d->nCk].len = au->size;
+    d->ck[d->nCk].pts = au->pts;
+    d->ck[d->nCk].has_pts = au->has_pts;
+    d->ck[d->nCk].closed_by_end = au->closed_by_end;
     d->nCk++;
     return 1;
 }
@@ -131,10 +147,11 @@ static int es_append_au(Dec *d, const SrH264AccessUnit *au) {
     if (!au || !au->data || !au->size || au->size > H264_MAX_ES_BYTES - d->esLen ||
         !buf_reserve(&d->es, &d->esCap, d->esLen + au->size, H264_MAX_ES_BYTES)) return 0;
     uint32_t off = d->esLen;
-    if (!ck_push(d, off, au->size, au->pts, au->has_pts)) return 0;
+    if (!ck_push(d, off, au)) return 0;
     memcpy(d->es + off, au->data, au->size);
     d->esLen += au->size;
     d->takeCk = d->nCk;
+    sr_h264_order_note(&d->order, au->data, au->size);
     return 1;
 }
 
@@ -165,21 +182,23 @@ static void es_compact(Dec *d) {
 }
 
 /* ---- per-picture times ------------------------------------------------------------------ */
-static void sent_push(Dec *d, LONGLONG time, int64_t pts, int has_pts) {
+static void sent_push(Dec *d, LONGLONG time, const EsChunk *c) {
     if (d->nSent == H264_MF_SENT_TIMES) {
         memmove(d->sent, d->sent + 1, (size_t)(H264_MF_SENT_TIMES - 1u) * sizeof(d->sent[0]));
         d->nSent--;
     }
     d->sent[d->nSent].time = time;
-    d->sent[d->nSent].pts = pts;
-    d->sent[d->nSent].has_pts = has_pts;
+    d->sent[d->nSent].pts = c->pts;
+    d->sent[d->nSent].has_pts = c->has_pts;
+    d->sent[d->nSent].closed_by_end = c->closed_by_end;
     d->nSent++;
 }
 
 /* Consume the oldest unit sent with exactly `time`.  Its 90 kHz time is reported only when the
  * unit had one and no other pending unit shares the sample time with a different 90 kHz time;
- * otherwise *has_pts stays 0 and the caller keeps its own order.  Never rounds 100 ns back. */
-static void sent_take(Dec *d, LONGLONG time, int64_t *pts, int *has_pts) {
+ * otherwise *has_pts stays 0 and the caller keeps its own order.  Never rounds 100 ns back.
+ * Returns whether the end of the feed closed the unit, so its rest can be missing. */
+static int sent_take(Dec *d, LONGLONG time, int64_t *pts, int *has_pts) {
     *pts = -1;
     *has_pts = 0;
     for (uint32_t i = 0; i < d->nSent; i++) {
@@ -192,10 +211,62 @@ static void sent_take(Dec *d, LONGLONG time, int64_t *pts, int *has_pts) {
             *pts = d->sent[i].pts;
             *has_pts = 1;
         }
+        const int closed_by_end = d->sent[i].closed_by_end;
         memmove(d->sent + i, d->sent + i + 1u, (size_t)(d->nSent - i - 1u) * sizeof(d->sent[0]));
         d->nSent--;
+        return closed_by_end;
+    }
+    return 0;
+}
+
+/* ---- the picture of a unit that was cut off ---------------------------------------------- */
+static uint64_t picture_mark(const Dec *d, const uint8_t *src, uint32_t len) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    if (d->outW <= 0 || d->outH <= 0 || d->outStride < d->outW ||
+        (uint64_t)(uint32_t)d->outStride * (uint32_t)d->outH > len) return 0;
+    for (int y = 0; y < d->outH; y++) {
+        const uint8_t *row = src + (size_t)y * (size_t)d->outStride;
+        for (int x = 0; x < d->outW; x++) h = (h ^ row[x]) * UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+/* A unit cut off early can come out as a picture from long before (Windows 11: an IDR picture of which a third was
+ * there came out as the first picture of the group before it).  FFmpeg gives the last picture once more.  So does
+ * this, when the decoder marks the picture as damaged or it is an old one again.  Any other picture is left alone. */
+static const uint8_t *cut_picture(const Dec *d, IMFSample *smp, const uint8_t *src, uint32_t *len) {
+    if (!d->last || d->lastW != d->outW || d->lastH != d->outH || d->lastStride != d->outStride) return src;
+    UINT32 damaged = 0;
+    if (FAILED(IMFSample_GetUINT32(smp, &L_MFSampleExtension_FrameCorruption, &damaged))) damaged = 0;
+    const uint64_t mark = picture_mark(d, src, *len);
+    int old = 0;
+    for (uint32_t i = 0; i + 1u < d->nKnown; i++) old |= d->known[i] == mark;
+    if (mflog()) fprintf(stderr, "h264: the feed ended in this picture's unit: marked damaged %u, an old picture %d\n",
+                         (unsigned)damaged, old);
+    if (damaged != 1u && !old) return src;
+    *len = d->lastLen;
+    return d->last;
+}
+
+/* Without memory the last picture is simply not known. */
+static void keep_picture(Dec *d, const uint8_t *src, uint32_t len) {
+    if (src == d->last) return;
+    if (d->nKnown == H264_MF_KNOWN) {
+        memmove(d->known, d->known + 1, (H264_MF_KNOWN - 1u) * sizeof(d->known[0]));
+        d->nKnown--;
+    }
+    d->known[d->nKnown++] = picture_mark(d, src, len);
+    if (!buf_reserve(&d->last, &d->lastCap, len, H264_MAX_OUTPUT_BYTES)) {
+        free(d->last);
+        d->last = NULL;
+        d->lastCap = 0;
         return;
     }
+    memcpy(d->last, src, len);
+    d->lastLen = len;
+    d->lastW = d->outW;
+    d->lastH = d->outH;
+    d->lastStride = d->outStride;
 }
 
 /* ---- Media Foundation ------------------------------------------------------------------- */
@@ -274,20 +345,59 @@ static int dec_open(Dec *d) {
     return 1;
 }
 
-/* Push the next demuxed ES chunk into the MFT. Returns 1 on progress, 0 when the MFT is not
- * accepting (caller should drain output first), -1 on hard failure. */
+/* The SPS a unit takes along may only change at an IDR picture, and only once the decoder has given everything before
+ * it.  Returns 1 when the unit can go in, with d->named as it is to be, 0 when the decoder is to be emptied first. */
+static int order_ready(Dec *d, const uint8_t *unit, uint32_t size) {
+    int named = d->named;
+    if (sr_h264_unit_kinds(unit, size) == (SR_H264_UNIT_SPS | SR_H264_UNIT_IDR) ||
+        (!d->fed && (sr_h264_unit_kinds(unit, size) & SR_H264_UNIT_SPS)))
+        named = sr_h264_order_can_name(&d->order);
+    if (named != d->named && d->fed && !d->switching) {
+        d->switching = 1;
+        IMFTransform_ProcessMessage(d->xf, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+        IMFTransform_ProcessMessage(d->xf, MFT_MESSAGE_COMMAND_DRAIN, 0);
+        return 0;
+    }
+    if (d->switching) IMFTransform_ProcessMessage(d->xf, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+    d->switching = 0;
+    if (mflog() && (!d->fed || named != d->named))
+        fprintf(stderr, "h264: picture order type %u, the stream %s a reorder depth, B slices or pictures out of order %d: "
+                        "the SPS goes in %s\n", (unsigned)d->order.order_type, d->order.named ? "names" : "names no",
+                d->order.reorders, named ? "naming none reordered" : "as it is");
+    d->named = named;
+    /* A B slice in a movie whose groups had none so far. */
+    if (named && !d->saidReorders && d->order.order_type == 0u && d->order.reorders) {
+        d->saidReorders = 1;
+        fprintf(stderr, "H264_ORDER: a movie that showed no reordered picture has one now: until the next IDR picture with an SPS "
+                        "its pictures can come out of order (#286)\n");
+    }
+    return 1;
+}
+
+/* Push the next demuxed ES chunk into the MFT. Returns 1 on progress (2 when the MFT is to be emptied
+ * before the chunk goes in), 0 when the MFT is not accepting (caller should drain output first), -1 on
+ * hard failure. */
 static int feed_one(Dec *d) {
     if (d->curCk >= d->nCk) return 0;
     EsChunk *c = &d->ck[d->curCk];
     if (c->off > d->esLen || c->len > d->esLen - c->off) return -1;
+    const uint8_t *unit = d->es + c->off;
+    uint32_t size = c->len;
+    if (!order_ready(d, unit, size)) return 2;
+    uint8_t *changed = NULL;
+    if (d->named && (sr_h264_unit_kinds(unit, size) & SR_H264_UNIT_SPS)) {
+        changed = sr_h264_name_no_reorder(unit, size, &size);
+        if (!changed) return -1;
+        unit = changed;
+    }
     IMFSample *smp = NULL; IMFMediaBuffer *mb = NULL;
     BYTE *base = NULL;
     int ret = -1;
-    if (FAILED(MFCreateMemoryBuffer(c->len, &mb))) return -1;
+    if (FAILED(MFCreateMemoryBuffer(size, &mb))) { free(changed); return -1; }
     if (SUCCEEDED(IMFMediaBuffer_Lock(mb, &base, NULL, NULL))) {
-        memcpy(base, d->es + c->off, c->len);
+        memcpy(base, unit, size);
         IMFMediaBuffer_Unlock(mb);
-        IMFMediaBuffer_SetCurrentLength(mb, c->len);
+        IMFMediaBuffer_SetCurrentLength(mb, size);
         if (SUCCEEDED(MFCreateSample(&smp))) {
             IMFSample_AddBuffer(smp, mb);
             /* Convert a producer-normalized 90 kHz PTS to 100 ns (submit_au bounds it by
@@ -298,7 +408,8 @@ static int feed_one(Dec *d) {
             IMFSample_SetSampleTime(smp, t);
             HRESULT hr = IMFTransform_ProcessInput(d->xf, 0, smp, 0);
             if (SUCCEEDED(hr)) {
-                sent_push(d, t, c->pts, c->has_pts);
+                sent_push(d, t, c);
+                d->fed = 1;
                 d->curCk++;
                 es_compact(d);
                 ret = 1;
@@ -309,6 +420,7 @@ static int feed_one(Dec *d) {
         }
     }
     IMFMediaBuffer_Release(mb);
+    free(changed);
     return ret;
 }
 
@@ -495,17 +607,21 @@ static int pump_out(Dec *d, uint32_t buffer, int frameWidth, int pixelMode,
          * either way. */
         LONGLONG outTime = 0;
         int64_t pts = -1;
-        int has_pts = 0;
-        if (SUCCEEDED(IMFSample_GetSampleTime(smp, &outTime))) sent_take(d, outTime, &pts, &has_pts);
+        int has_pts = 0, closed_by_end = 0;
+        if (SUCCEEDED(IMFSample_GetSampleTime(smp, &outTime))) closed_by_end = sent_take(d, outTime, &pts, &has_pts);
         int delivered = 0;
         if (buffer || host || yuv) {
             IMFMediaBuffer *cbuf = NULL;
             if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(smp, &cbuf)) && cbuf) {
                 BYTE *base = NULL; DWORD cur = 0;
                 if (SUCCEEDED(IMFMediaBuffer_Lock(cbuf, &base, NULL, &cur))) {
-                    delivered = yuv ? convert_frame_host_yuv(d, base, cur, yuv)
-                              : host ? convert_frame_host(d, base, cur, host, hostW, hostH, hostStride)
-                                     : convert_frame(d, base, cur, buffer, frameWidth, pixelMode);
+                    uint32_t len = cur;
+                    const uint8_t *picture = closed_by_end ? cut_picture(d, smp, base, &len) : base;
+                    delivered = yuv ? convert_frame_host_yuv(d, picture, len, yuv)
+                              : host ? convert_frame_host(d, picture, len, host, hostW, hostH, hostStride)
+                                     : convert_frame(d, picture, len, buffer, frameWidth, pixelMode);
+                    if (delivered) keep_picture(d, picture, len);
+                    if (closed_by_end) d->nKnown = 0;   /* a movie that starts over may show its pictures again */
                     IMFMediaBuffer_Unlock(cbuf);
                 }
                 IMFMediaBuffer_Release(cbuf);
@@ -538,6 +654,8 @@ static void dec_release(Dec *d) {
     if (d->xf) IMFTransform_Release(d->xf);
     free(d->es);
     free(d->ck);
+    free(d->last);
+    d->last = NULL;
     d->xf = NULL;
     d->es = NULL;
     d->ck = NULL;
@@ -608,8 +726,8 @@ static int pull_frame(int id, int eos, uint32_t buffer, int frameWidth, int pixe
     if (id < 0 || id >= MAX_DEC || !s_dec[id].used) return -1;
     Dec *d = &s_dec[id];
     if (d->failed || !d->xf) return -1;
-    /* No round cap: every round returns, feeds one queued chunk or sends the drain once, so the
-     * loop ends within the queue's length. A cap returned 0 ("no picture yet", or "drained" at
+    /* No round cap: every round returns, feeds one queued chunk or sends a drain, once for each chunk
+     * at most, so the loop ends within twice the queue's length. A cap returned 0 ("no picture yet", or "drained" at
      * EOS) with chunks still queued (audit 2026-11-17). */
     for (;;) {
         int r = pump_out(d, buffer, frameWidth, pixelMode, host, hostW, hostH, hostStride, yuv, info);
@@ -624,6 +742,7 @@ static int pull_frame(int id, int eos, uint32_t buffer, int frameWidth, int pixe
             int f = feed_one(d);
             if (f < 0) { d->failed = 1; return -1; }
             if (f == 0) return 0;           /* MFT full but no output: shouldn't happen */
+            /* f == 2: the pictures before a changed SPS come out first, over as many calls as it takes */
         } else if (eos && !d->drained) {
             d->drained = 1;
             IMFTransform_ProcessMessage(d->xf, MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
