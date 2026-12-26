@@ -14,8 +14,9 @@
 /* The Details box holds the whole reason, broken inside any word wider than the box, and scrolls
    in its own box when the card has no room for all of it, as RetroAchievements' consent card does
    its text: Back to library, Try again and Copy details stay on screen below it, and Page Up and
-   Page Down (the pad's triggers) scroll it a view less one line (#4662). Returns whether it
-   scrolls, so the card can say how. */
+   Page Down (the pad's triggers) scroll it a view less one line (#4662). A press before the box
+   is first laid out is dropped: the card opens at its first line. Returns whether it scrolls,
+   so the card can say how. */
 static bool error_details_scroll(NkUi *ui, NkUiId scroller) {
     NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, 0u);
     const float line = nk_ui_line_height(ui, &data);
@@ -30,7 +31,7 @@ static bool error_details_scroll(NkUi *ui, NkUiId scroller) {
     }
     if (known && offset > state.max_offset) offset = state.max_offset;
     if (offset < 0.0f) offset = 0.0f;
-    if (fabsf(offset - start) >= 0.5f) nk_ui_scroll_to(ui, scroller, offset);
+    if (known && fabsf(offset - start) >= 0.5f) nk_ui_scroll_to(ui, scroller, offset);
     return known && state.max_offset > 0.5f;
 }
 

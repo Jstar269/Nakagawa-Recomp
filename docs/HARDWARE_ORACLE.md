@@ -2638,6 +2638,30 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *Drain:* after the last return the rest length reaches 0 within about one block, and `sceAudioChRelease` then
     returns 0.
 
+- **PSP-3000 single-case run of `hle-audio-rest-short` (night of 2026-12-25 to 26 UTC)**: one PSP-3000, game context,
+  one launch on boot 378. Case 206 (`tests/fixtures/psp_oracle/probe_hle_measure.c`) at `a45e344a5fce`: complete, 171 of
+  171 records, all PASS, acceptance-eligible. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-AUDIO-REST-002` | `audio-short-ch256-*`, `audio-short-ch768-*`, `audio-short-out2-256-*`, `audio-short-out2-768-*`, `audio-short-src768-*`, `hle-audio-rest-short-done` (boot 378) | mono channels, other sizes or frequencies, several channels at once, non-blocking output | MEASURED (`hle-audio-rest-short`) |
+
+  32 back-to-back blocking outputs on each channel, with the rest length read right after each return (#2361, #6095).
+  The first three outputs, the time each call took in microseconds and the frames left:
+
+  | Channel | First output | Second | Third |
+  | --- | --- | --- | --- |
+  | regular, 256 frames | 116, 192 left | 4371, 256 left | 5790, 256 left |
+  | regular, 768 frames | 133, 704 left | 15983, 768 left | 17408, 768 left |
+  | Output2, 256 frames | 48, 256 left | 5834, 256 left | 5800, 256 left |
+  | Output2, 768 frames | 68, 768 left | 17442, 768 left | 17398, 768 left |
+  | SRC, 768 frames at 44100 Hz | 69, 768 left | 17439, 768 left | 17410, 768 left |
+
+  - *One block is left* at each return, on all three kinds of channel, and a call takes one block's time (5805 us for
+    256 frames, 17415 us for 768). Every later output reads as the third.
+  - *A regular channel's first output* leaves 64 frames less, and the second returns when those 192 or 704 frames have
+    played (4354 and 15964 us). So the 64 frames are out of the queue and are not only left out of the count.
+
 - **PSP-3000 single-case run of the `ge-rtt` probe on commit `cb3702cf` (2026-11-06)**: system software 6.61,
   ARK-5.1.0 (owner); `pspver` 6.6.0, the firmware declared to the runner. PSPLink 3.2.1, operator-declared model
   PSP-3000, XMB context. `ge-rtt` (case 158, `tests/fixtures/psp_oracle/probe_ge_sample.c`) on boot 137, after the
@@ -4593,6 +4617,7 @@ not expected PSP values.
 | `ge-rtt` | `PSP-GE-RTT-001` | `MEASURED` (2026-11-06, PSP-3000, boot 137, `cb3702cf`; 126 records) | Render-to-texture CPU reads, flush variants and output pixels. |
 | `hle-std-handles` | `PSP-HLE-STDIO-001` | `MEASURED` (2026-11-06, PSP-3000, boot 135, `d5fed0ba`, XMB context; again 2026-11-12, boot 200, `3872796c`, game context; again 2026-11-17 UTC, boot 222, `3872796c`, XMB context; 4 records each) | Standard-handle write and close results; the probe does not read stdin. The close of Stdout answered `0x800200d1` in the XMB context on boot 135 (ARK-5 5.1.0) and on boot 222 (ARK-5 5.2.0), and `0x80020325` in the game context on boot 200 (ARK-5 5.2.0): for these launches the launch context decides it, not the ARK-5 version. The game context under ARK-5 5.1.0 is not measured. |
 | `hle-audio-rest` | `PSP-HLE-AUDIO-REST-001` | `MEASURED` (2026-11-06, PSP-3000, boot 138, `8db3ec9d`; 102 records) | RestLen and RestLength after 32 blocking-output calls at 1024, 2048 and 4096 frames. |
+| `hle-audio-rest-short` | `PSP-HLE-AUDIO-REST-002` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 378, game context, `a45e344a5fce`; 171 of 171 records, acceptance-eligible) | #2361, #6095: the same for blocks of 256 and 768 frames, on Output2 and the SRC channel too: one block is left at each return. |
 | `sas-adsr` | `PSP-SAS-002` | `MEASURED` (2026-11-13 UTC, PSP-3000, boot 208, game context, `06a6c942c`; 696 records and the done record, all PASS, acceptance-eligible; captured earlier on boot 185 with the same records) | The SAS envelope for #1296; every record repeats the 2026-11-05 values. See [PSP-SAS-002 capture 2026-11-10](#psp-sas-002-capture-2026-11-10). |
 | `sas-mix` | `PSP-SAS-003` | `MEASURED` (2026-11-12, PSP-3000, boot 197, game context, `3872796c`; 205 records, all PASS, acceptance-eligible; captured earlier on boots 146 and 191 with the same records) | Synthetic volume, WithMix and pitch cells for #2135 and #2054. See [PSP-SAS-003 capture 2026-11-07](#psp-sas-003-capture-2026-11-07). |
 | `sas-key` | `PSP-SAS-005` | `MEASURED` (2026-12-25, PSP-3000, boot 374, game context, `972c8d53f`; 13 of 13 records, acceptance-eligible) | #5651: what a SAS voice does when its sound is set while its key is down. See [PSP-SAS-005 capture 2026-12-25](#psp-sas-005-capture-2026-12-25). |

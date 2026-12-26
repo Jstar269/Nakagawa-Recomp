@@ -215,12 +215,14 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: PPSSPP caa91b54b53585811b0fd84405ea04aec72a952b Core/HLE/sceAudio.cpp sceAudioOutputPannedBlocking and `Core/HLE/__sceAudio.cpp` `__AudioEnqueue` (a behaviour reference; derived, not PSP-measured): the two volumes ORed and compared unsigned above 0xFFFF give 0x8026000b first, a channel of 8 or more 0x80260003, a channel not reserved 0x80260001
   - Evidence: PSPAutotests tests/audio/sceaudio/output.expected (ea71108f00933712c4662276261b39cd42249b1e, a third-party expectation file; corroboration only): for this API, equal left and right volumes on a reserved channel with NULL data give 0x8026000b for -256, -2, -1, -2147483648 and 65536 and up and the length for 0 to 65535, and a reserved channel at 0x8000 returns its length (0x1040); the bad-channel (0x80260003, channel -1) and unreserved-channel (0x80260001, channel 5) cells are recorded for sceAudioOutputBlocking only
 - **`h_AudioRestLen`** (`sceAudio`): `sceAudioGetChannelRestLength` (0xb011922f), `sceAudioGetChannelRestLen` (0xe9d97901)
-  - Limitation: serves sceAudioGetChannelRestLength and sceAudioGetChannelRestLen; the PSP-AUDIO-001 cells query both on channel 0 before and after blocking output and just after release, and PSP-HLE-AUDIO-REST-001 finds them equal (F or F - 64) after each blocking output on stereo channels of 1024, 2048 and 4096 frames, which is evidence that the two calls give one answer, not that this handler gives the console's: the runtime's blocking output returns with up to two blocks queued (#67), so both calls can read up to 2F there where the console held one block (#279, open); invalid-channel error behavior and other queue states are unmeasured for both calls (#341, #2361)
+  - Limitation: serves sceAudioGetChannelRestLength and sceAudioGetChannelRestLen; the PSP-AUDIO-001 cells query both on channel 0 before and after blocking output and just after release, and PSP-HLE-AUDIO-REST-001 finds them equal (F or F - 64) after each blocking output on stereo channels of 1024, 2048 and 4096 frames, which is evidence that the two calls give one answer; the runtime's blocking output returns with one block queued too, as PSP-HLE-AUDIO-REST-002 measures for 256 and 768 frames (#6095), F in the guest-time model, while a host device that takes blocks of its own size can leave less at that moment (#279); invalid-channel error behavior and other queue states are unmeasured for both calls (#341, #2361)
   - Evidence: tools/psp_oracle/manifest.json:PSP-AUDIO-001
   - Evidence: tests/fixtures/psp_oracle/probe.c:run_audio_query
   - Evidence: PSP-AUDIO-001 cells: audio-ch-query-before, audio-ch-query-after, audio-ch-query-released
   - Evidence: tools/psp_oracle/manifest.json:PSP-HLE-AUDIO-REST-001
   - Evidence: tests/fixtures/psp_oracle/probe_hle_measure.c:hle_arest_size
+  - Evidence: tools/psp_oracle/manifest.json:PSP-HLE-AUDIO-REST-002
+  - Evidence: tests/fixtures/psp_oracle/probe_hle_measure.c:hle_ashort_measure
 - **`h_AudioSRCChRelease`** (`sceAudio`): `sceAudioSRCChRelease` (0x5c37c0ae)
   - Limitation: release after a blocking output (0) and release with nothing reserved (0x80260008) are measured (PSP-HLE-AUDIO-SRC-001); whether a release succeeds while samples are still queued, as the Output2 busy rule does, and releasing a reservation made through the other API (refused here as not reserved) are unmeasured (#339)
 - **`h_AudioSRCChReserve`** (`sceAudio`): `sceAudioSRCChReserve` (0x38553111)
@@ -1691,7 +1693,7 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-SAS-003: sas-mix-*)
   - Evidence: tests/native/hle_thread_selftest.c:test_sas_mix_psp_sas_003_volume_cells
 - **`h_UmdActivate`** (`sceUmd`): `sceUmdActivate` (0xc6183d47)
-  - Limitation: the callback argument follows PPSSPP (0x22 when no compiled SDK version is set, 0x32 otherwise) and is host-selftested, not hardware measured; the activation result and argument checks are not hardware measured either
+  - Limitation: the callback argument follows PPSSPP with a disc inserted, the only drive modeled (0x22 when no compiled SDK version is set, 0x32 otherwise) and is host-selftested, not hardware measured; the activation result and argument checks are not hardware measured either
   - Evidence: tests/native/hle_thread_selftest.c:test_umd_unregister_callback
   - Evidence: PPSSPP sceUmd.cpp callback-status gate with the compiled SDK version
 - **`h_UmdCancelWaitDriveStat`** (`sceUmd`): `sceUmdCancelWaitDriveStat` (0x6af9b50a)
@@ -1703,7 +1705,7 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-UMDIO-001: umd-state-before, umd-state-after)
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_umd_state_20261024
 - **`h_UmdDeactivate`** (`sceUmd`): `sceUmdDeactivate` (0xe83742ba)
-  - Limitation: moves the modeled drive to the measured deactivated state 0x12 and notifies the callback with that state, as PPSSPP does; the callback argument, the return value (0) and argument checks are not hardware measured
+  - Limitation: moves the modeled drive to the measured deactivated state 0x12 and notifies the callback with that state, as PPSSPP does with a disc inserted, the only drive modeled; the callback argument, the return value (0) and argument checks are not hardware measured
   - Evidence: tests/native/hle_thread_selftest.c:test_psp_measured_umd_state_20261024
   - Evidence: hardware measurement 2026-10-24, PSP-3000 6.61 (drive state 0x32 at entry, 0x12 after sceUmdDeactivate)
 - **`h_UmdDriveStat`** (`sceUmd`): `sceUmdGetDriveStat` (0x6b4a146c)
@@ -1771,10 +1773,11 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_imports_20261102_measured_contracts
   - Evidence: PSPAutotests tests/utility/dialog/status.expected and htmlviewer.expected (1a9e6c31, recorded on a PSP): html=WRONG_TYPE when no HTML viewer was started
 - **`h_MsgDialogAbort`** (`sceUtility`): `sceUtilityMsgDialogAbort` (0x4928bd96)
-  - Limitation: return codes and the RUNNING to FINISHED step are pspautotests-recorded; the result written (2, SCE_UTILITY_DIALOG_RESULT_ABORT) follows PPSSPP as a behaviour reference (derived, not PSP-measured; queued for the next PSP matrix run), and a button answer the model wrote at the first Update stays
+  - Limitation: return codes and the RUNNING to FINISHED step after the 8th Update are pspautotests-recorded; an earlier Abort finishes on the next Update here, not at the 8th (which holds for one Update per vblank only), and the dialog's own result word (+0x30) is not written; the common result written (2, SCE_UTILITY_DIALOG_RESULT_ABORT in PPSSPP's PSPDialog.h) is this model's choice, not PSP-measured and queued for the next PSP matrix run: PPSSPP's message dialog writes no common result on an abort (3bc60270 and v2.0), and a button answer the model wrote at the first Update stays, where a PSP leaves buttonPressed unchanged
   - Evidence: tests/native/hle_thread_selftest.c:test_msg_dialog_abort_sequence
   - Evidence: tests/native/hle_thread_selftest.c:test_msg_dialog_abort_without_update
   - Evidence: PSPAutotests tests/utility/msgdialog/abort.expected (2ed7c9c5, recorded on a PSP): the return codes and status sequence before init, during init, while visible, after the next Update and through shutdown
+  - Evidence: PSPAutotests tests/utility/dialog/abort.expected (5c8d925c): an Abort before the 8th Update finishes at the 8th when Update is called once per vblank (with one every other vblank the test's author saw 6, so it is not a plain count), a later one on the next Update, with the dialog's own result word 0 and buttonPressed unchanged
 - **`h_MsgDialogShutdown`** (`sceUtility`): `sceUtilityMsgDialogShutdownStart` (0x67af3428)
   - Limitation: this message dialog ShutdownStart covers one measured sequence only: with no InitStart of any utility dialog in the process, GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus, ShutdownStart and GetStatus are called in that order and its two calls in the sequence (after the second GetStatus, and again after the third) each return 0x80110005 (WRONG_TYPE); PSP-HLE-UTILITY-NONE-001 recorded that on one PSP-3000 (system software 6.61) in one launch from the XMB context (boot 115), and the selftest reaches the state by a synthetic reset, not a fresh process; the record measures nothing after an InitStart, so every result the handler returns then (in the INIT, RUNNING, FINISHED and SHUTDOWN states and at NONE after use) and their timing are unmeasured by it and not reviewed here; it does not measure the game context either, in which the runtime starts its programs, or the answer once another dialog kind holds the slot, so both are unmeasured for this handler; the sequence's other calls belong to separate handlers, reviewed on the same cell for their own calls only (#2807)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-UTILITY-NONE-001: utility-none-msgdialog)

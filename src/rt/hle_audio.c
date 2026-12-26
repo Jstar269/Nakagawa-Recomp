@@ -208,7 +208,7 @@ extern void sr_audio_replace_silent_queue(int ch, int frames, int hold);
 /* ---- the audio device under the deterministic clock (#2037) --------------------------------
  *
  * The host mixer drains its queue in host time. A guest that paces itself against the queue
- * (sceAudioOutput*Blocking waits out the lead beyond two periods, sceAudioGetChannelRestLength
+ * (sceAudioOutput*Blocking waits out the lead beyond one period, sceAudioGetChannelRestLength
  * and the PSMF player's audio lead report it) then sees guest time depend on how fast the host
  * ran: a run that is faster than real time never sees the queue drain, so each blocking output
  * waits out the same lead again, guest time races ahead of the work, and the title sits in its
@@ -248,33 +248,35 @@ static void audio_vq_drain(uint32_t slot) {
 
 /* ---- what the host mixer holds that the guest does not see ----------------------------------
  *
- * The PSP plays a channel's buffer as it is handed over, so a guest that keeps two periods queued
- * never runs its channel dry. A host output device does not drain like that: it takes a whole
+ * The PSP plays a channel's buffer as it is handed over, so a guest that is released with one period
+ * left (below, #6095) never runs its channel dry. A host output device does not drain like that: it takes a whole
  * block from the mixer at a time (441 frames from WASAPI and 1024 from DirectSound on the
  * reference PC), and the guest thread that refills the queue learns of a pull only when its wait
- * ends, from a host scheduler that can be late. Held to two periods of a 256-frame channel (512
- * frames), the queue is smaller than one 1024-frame pull: every pull came up short, and Warship
+ * ends, from a host scheduler that can be late. When the queue was held to two periods of a 256-frame
+ * channel (512 frames), it was smaller than one 1024-frame pull: every pull came up short, and Warship
  * Gunner 2 Portable's 256-frame channel delivered three periods per pull, 75% of its audio, with
- * the queue empty at 2491 of its pushes in 59 seconds. With 441-frame pulls the two periods cover
- * a pull and nothing more, so each late wake was a dropout.
+ * the queue empty at 2491 of its pushes in 59 seconds. With 441-frame pulls the two periods covered
+ * a pull and nothing more, so each late wake was a dropout (#2361).
  *
- * So the queue holds one device pull and one display period, P + W frames, where the guest's view
- * of it is two periods: P is the block the device was seen to take at once
- * (sr_audio_host_pull_frames) and W one VBLANK period, the longest the scheduler ordinarily runs
+ * So the queue holds one device pull and a margin for late wakes, P + W frames, where the guest's view
+ * of it is one period: P is the block the device was seen to take at once
+ * (sr_audio_host_pull_frames) and W at first one VBLANK period, the longest the scheduler ordinarily runs
  * without reaching a boundary, which is how late a wait can end (#67). That covers the blocking
- * output as it waits now: for as long as the frames it sees above two periods take to play. Say
- * y of them are left when the pull comes that takes its view to two periods or under. That pull
- * leaves 2n + hold - P + y frames, and the guest finds out when its wait ends, at most y + W
+ * output as it waits now: for as long as the frames it sees above one period take to play. Say
+ * y of them are left when the pull comes that takes its view to one period or under. That pull
+ * leaves n + hold - P + y frames, and the guest finds out when its wait ends, at most y + W
  * frames of play time later. floor((y + W) / P) more pulls can come before it refills, each
- * taking P, and 2n + hold - P + y >= floor((y + W) / P) * P for every y when
- * hold >= P + W - 2n. No period is added for the wait: a wait is only as long as the queue is
+ * taking P, and n + hold - P + y >= floor((y + W) / P) * P for every y when
+ * hold >= P + W - n (a regular channel's 64 taken frames count too, audio_taken_frames). No period is added for the wait: a wait is only as long as the queue is
  * deep.
  *
- * The guest's own two periods count towards the sum, and only the frames beyond them are hidden:
- * the guest sees and paces against at most its two periods, as on the PSP, and a channel whose
- * two periods already cover the sum (768 frames and up against 441-frame pulls, 1024 and up
- * against 1024-frame pulls) is paced exactly as before. A channel left at two periods less a
- * display period by a guest that is busy elsewhere still fills a pull.
+ * W grows when a wait ends later than that (audio_note_late_wake), so a host that is slower than one
+ * VBLANK period loses sound once and not at every such wake.
+ *
+ * The guest's own period counts towards the sum, and only the frames beyond it are hidden:
+ * the guest sees and paces against its one period, as on the PSP, and a channel whose
+ * period already covers the sum (about 1177 frames and up against 441-frame pulls, 1760 and up
+ * against 1024-frame pulls) has nothing hidden.
  *
  * A channel the device has played dry (a pull came while its stream could give nothing: at its
  * start, or after it stopped or stalled for longer than its queue) gets the hold as silence ahead
@@ -302,20 +304,48 @@ static uint32_t audio_mixer_period(uint32_t ch) {
     return (uint32_t)(((uint64_t)n * 44100u + s_audio_src_freq - 1u) / s_audio_src_freq);
 }
 
-static uint32_t audio_host_hold_frames(uint32_t n) {
+/* W above: how late a blocking output's wait may end without running the host dry. It starts at one display
+ * period and grows by whole ones, in every channel's hold, when a wait ends later than it covers. A stall
+ * longer than AUDIO_LATE_WAKE_MAX is no late wake but a halt (a file read or a graphics pipeline built on
+ * the scheduler's thread took up to 604 ms, #2361): no reserve worth its delay covers it, so it changes
+ * nothing. The margin never shrinks in a run. */
+#define AUDIO_LATE_WAKE_MAX (3u * AUDIO_LATE_WAKE_FRAMES)
+static uint32_t s_audio_late_frames = AUDIO_LATE_WAKE_FRAMES;
+
+static void audio_note_late_wake(uint64_t late_us) {
+    const uint64_t late = (late_us * 44100u + 999999u) / 1000000u;
+    if (late <= s_audio_late_frames || late > AUDIO_LATE_WAKE_MAX) return;
+    const uint32_t before = s_audio_late_frames;
+    s_audio_late_frames = (uint32_t)((late + AUDIO_LATE_WAKE_FRAMES - 1u) / AUDIO_LATE_WAKE_FRAMES) *
+                          AUDIO_LATE_WAKE_FRAMES;
+    fprintf(stderr, "AUDIO_RESERVE: a sound thread woke %u ms late; the sound now keeps %u ms in reserve for that, "
+                    "up from %u\n", (unsigned)(late_us / 1000u), (unsigned)(s_audio_late_frames * 10u / 441u),
+            (unsigned)(before * 10u / 441u));
+}
+
+/* The frames of a regular channel's queue that its rest length leaves out (#6095): 64, as if the hardware
+ * took them from the block at once. PSP-HLE-AUDIO-REST-002 (PSP-3000, the game context, blocks of 256 and
+ * 768 frames): after the output that starts a silent channel the rest reads 192 and 704, the second output
+ * returns when those have played (4371 and 15983 us) and not after a whole block, and from then on one whole
+ * block is left at each return. Output2 and the SRC channel show the whole block from the first output on.
+ * For other block sizes the rule is inferred. */
+#define AUDIO_TAKEN_FRAMES 64u
+static uint32_t audio_taken_frames(int ch) { return ch < (int)AUDIO_OUTPUT2_CHANNEL ? AUDIO_TAKEN_FRAMES : 0u; }
+
+static uint32_t audio_host_hold_frames(int ch, uint32_t n) {
     if (!n) return 0u;   /* no period reserved: nothing paces against this queue */
     const int pull = sr_audio_host_pull_frames();
     if (pull <= 0) return 0u;   /* no device takes blocks from this queue: there is nothing to cover */
-    const uint64_t need = (uint64_t)(uint32_t)pull + AUDIO_LATE_WAKE_FRAMES;
-    const uint64_t seen = 2u * (uint64_t)n;
-    return need > seen ? (uint32_t)(need - seen) : 0u;
+    const uint64_t need = (uint64_t)(uint32_t)pull + s_audio_late_frames;
+    const uint64_t kept = (uint64_t)n + audio_taken_frames(ch);
+    return need > kept ? (uint32_t)(need - kept) : 0u;
 }
 
 /* Before a push: a channel the device has played dry gets its hold as silence, so the frames about
  * to be pushed are the first the guest sees queued. */
 static void audio_host_hold_prime(int ch, uint32_t n) {
     if (audio_vq_on(ch) || !sr_audio_played_dry(ch)) return;
-    const uint32_t hold = audio_host_hold_frames(n);
+    const uint32_t hold = audio_host_hold_frames(ch, n);
     if (hold) sr_audio_push_silence(ch, (int)hold);
 }
 
@@ -333,12 +363,14 @@ int hle_audio_play_lead(int ch) {
 
 /* The queue depth in frames the guest sees on `ch`. Under the deterministic clock and in fast
  * forward it is the guest-time model's, whatever the host has; otherwise the host mixer's beyond
- * what it holds for its device (above), or -1 when the host has no output for it. */
+ * what it holds for its device (above), or -1 when the host has no output for it. Less the frames
+ * the hardware has taken (audio_taken_frames). */
 int hle_audio_queued(int ch) {
     const int lead = hle_audio_play_lead(ch);
-    if (ch < 0 || ch > 8 || lead <= 0 || audio_vq_on(ch)) return lead;
-    const uint32_t hold = audio_host_hold_frames(audio_mixer_period((uint32_t)ch));
-    return (uint32_t)lead > hold ? (int)((uint32_t)lead - hold) : 0;
+    if (ch < 0 || ch > 8 || lead <= 0) return lead;
+    const uint32_t hold = audio_vq_on(ch) ? 0u : audio_host_hold_frames(ch, audio_mixer_period((uint32_t)ch));
+    const uint64_t hidden = (uint64_t)hold + audio_taken_frames(ch);
+    return (uint32_t)lead > hidden ? (int)((uint32_t)lead - (uint32_t)hidden) : 0;
 }
 
 /* The model answers on `ch` (0 to 8) under the deterministic clock and while fast forward runs.
@@ -354,7 +386,7 @@ static int audio_vq_on(int ch) {
          * of the run waits as it would have. Not through hle_audio_queued(): the epoch is
          * recorded, so that would read this model before it is seeded. */
         const int q = sr_audio_queued(ch);
-        const uint32_t hold = audio_host_hold_frames(audio_mixer_period((uint32_t)ch));
+        const uint32_t hold = audio_host_hold_frames(ch, audio_mixer_period((uint32_t)ch));
         s_vq_frames[ch] = q > 0 && (uint32_t)q > hold ? (uint32_t)q - hold : 0u;
         s_vq_carry[ch] = 0u;
         s_vq_last_us[ch] = now_usec();
@@ -377,7 +409,7 @@ static void audio_auto_load_transition(int active) {
         }
         audio_vq_drain((uint32_t)ch);
         const uint32_t frames = s_vq_frames[ch];
-        const uint32_t hold = frames ? audio_host_hold_frames(audio_mixer_period((uint32_t)ch)) : 0u;
+        const uint32_t hold = frames ? audio_host_hold_frames(ch, audio_mixer_period((uint32_t)ch)) : 0u;
         const uint64_t lead = (uint64_t)frames + hold;
         sr_audio_replace_silent_queue(ch, lead > INT_MAX ? INT_MAX : (int)lead, (int)hold);
     }
@@ -560,20 +592,35 @@ void sr_hle_test_audio_wait_reset(void) { s_audio_wait_total_us = 0u; }
 uint64_t sr_hle_test_audio_wait_total_us(void) { return s_audio_wait_total_us; }
 /* The late wake the host hold covers, for a fixture that ends every wait that late. */
 uint32_t sr_hle_test_audio_late_wake_us(void) { return SR_DISPLAY_PERIOD_US; }
+/* The margin for late wakes in mixer frames, and back to its start. */
+uint32_t sr_hle_test_audio_late_frames(int reset) {
+    if (reset) s_audio_late_frames = AUDIO_LATE_WAKE_FRAMES;
+    return s_audio_late_frames;
+}
+static uint64_t s_audio_wait_late_us;
+/* How late the fixture ended the wait it was just given. */
+void sr_hle_test_audio_wait_was_late(uint64_t us) { s_audio_wait_late_us = us; }
 #endif
 static void audio_wait(uint32_t us) {
+    const uint64_t due = now_usec() + us;
 #ifdef SR_HLE_THREAD_SELFTEST
     s_audio_wait_total_us += us;
     if (s_audio_wait_hook) s_audio_wait_hook(us);
 #endif
     sched_delay_current(us);
+    uint64_t now = now_usec();
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_audio_wait_late_us) now = due + s_audio_wait_late_us;
+    s_audio_wait_late_us = 0u;
+#endif
+    if (now > due && !sched_clock_deterministic() && !sched_fast_forward_on()) audio_note_late_wake(now - due);
 }
 
-/* A blocking output's wait, after its frames were pushed: until the host queue the guest sees is
- * back down to two periods (`period` mixer frames each). With no host queue (-1) or no period it
+/* A blocking output's wait, after its frames were pushed: until the queue the guest sees is
+ * back down to one period (`period` mixer frames). With no host queue (-1) or no period it
  * paces open-loop, waiting out the `pushed` mixer frames it handed over (1 ms when none).
- * audio_block_until_two_periods() below records the caller as the channel's waiting thread. */
-static void audio_wait_for_two_periods(uint32_t ch, uint32_t period, uint32_t pushed) {
+ * audio_block_until_one_period() below records the caller as the channel's waiting thread. */
+static void audio_wait_for_one_period(uint32_t ch, uint32_t period, uint32_t pushed) {
     int q = hle_audio_queued((int)ch);
     if (q < 0 || period == 0) {
         audio_wait(pushed ? audio_frames_to_us(ch, pushed) : 1000u);
@@ -586,26 +633,28 @@ static void audio_wait_for_two_periods(uint32_t ch, uint32_t period, uint32_t pu
      * SetChannelDataLen size contracts, a period cannot exceed INT_MAX, so
      * no production dispatch distinguishes it and it has no failing-before.
      *
-     * Release at a two-period lead, not one (#67). A delayed thread is only woken
-     * at a scheduler boundary, and a busy lower-priority runner can hold the CPU
-     * until the next one -- as much as a VBLANK period. Released with only one
-     * period queued, any wake that late drains the host ring before the next
-     * push, and the write cursor snaps past lost audio. Two periods give that
-     * boundary latency a whole period of headroom while still pacing against the
-     * device's real drain; a period is bounded by the reserve/SetChannelDataLen
-     * contracts (<= 65536 frames), so 2u * period cannot wrap. */
-    while (q >= 0 && (uint32_t)q > 2u * period) {
-        audio_wait(audio_frames_to_us(ch, (uint32_t)q - 2u * period));
+     * Release at one period, as a PSP does (#6095). PSP-HLE-AUDIO-REST-001 and -002: when a blocking
+     * output returns, one block is left to play, on a regular channel, Output2 and SRC alike. The
+     * first output returns at once and later ones a block apart (audio_taken_frames has the
+     * exception).
+     *
+     * This runtime released at two periods from #67 on. A delayed thread is only woken at a
+     * scheduler boundary, and a busy lower-priority runner can hold the CPU until the next one,
+     * as much as a VBLANK period; with one period queued, a wake that late drained the host ring.
+     * The frames that cover such a wake are the host's now, out of the guest's sight
+     * (audio_host_hold_frames). */
+    while (q >= 0 && (uint32_t)q > period) {
+        audio_wait(audio_frames_to_us(ch, (uint32_t)q - period));
         q = hle_audio_queued((int)ch);
     }
     audio_note_lead((int)ch, q);
 }
 
-static void audio_block_until_two_periods(uint32_t ch, uint32_t period, uint32_t pushed) {
+static void audio_block_until_one_period(uint32_t ch, uint32_t period, uint32_t pushed) {
     const uint32_t self = sched_current_uid();
     s_audio_waiter[ch].thread = self;
     s_audio_waiter[ch].active = 1;
-    audio_wait_for_two_periods(ch, period, pushed);
+    audio_wait_for_one_period(ch, period, pushed);
     /* A Vaudio release in between gave the slot away: the record may be a new owner's by now. */
     if (s_audio_waiter[ch].thread == self) s_audio_waiter[ch].active = 0;
 }
@@ -690,7 +739,7 @@ static uint32_t audio_output_mode(CpuState *s, uint32_t ch, uint32_t buf, int vo
         if (out_started) sr_perf_audio_output(out_started, n);
     }
     if (!blocking) return n;
-    audio_block_until_two_periods(ch, n, n);
+    audio_block_until_one_period(ch, n, n);
     return n;
 }
 static uint32_t audio_output(CpuState *s, uint32_t ch, uint32_t buf, int voll, int volr) {
@@ -800,10 +849,10 @@ void hle_register_regular_audio_handlers(void) {
     /* sceAudioGetChannelRestLen (#2361) shares the handler. Measured on a PSP-3000
      * (PSP-HLE-AUDIO-REST-001): with the channel in $a0, read right after each of 32 blocking
      * outputs on stereo channels of F = 1024, 2048 and 4096 frames, the two calls agree and
-     * return F or F - 64, and RestLen alone, polled after the last output, reaches 0. That
-     * run is evidence that the two calls are one answer; the value itself is not reproduced
-     * here: this runtime's blocking output returns with up to two blocks queued (#67), so in
-     * that state both calls can read up to 2F where the console read one block (#279, open).
+     * return F or F - 64, and RestLen alone, polled after the last output, reaches 0. A blocking
+     * output returns with one block queued here too (#6095), F in the guest-time model; a host
+     * device takes its frames in blocks of its own, so without the deterministic clock the read
+     * can be up to one such block lower.
      * The PSP-AUDIO-001 query cells also read both calls on channel 0 (before and after
      * output, just after release). UNMEASURED, for both calls, and taken from RestLength:
      * the invalid-channel code (negative or >= 8) and any other queue state. */
@@ -1015,8 +1064,8 @@ static uint32_t audio_src_output(CpuState *s, int owner, uint32_t vol, uint32_t 
                 sr_perf_audio_output(out_started, (uint32_t)converted_frames);
         }
     }
-    audio_block_until_two_periods(AUDIO_OUTPUT2_CHANNEL, period,
-                                  converted_frames ? (uint32_t)converted_frames : period);
+    audio_block_until_one_period(AUDIO_OUTPUT2_CHANNEL, period,
+                                 converted_frames ? (uint32_t)converted_frames : period);
     return n;
 }
 

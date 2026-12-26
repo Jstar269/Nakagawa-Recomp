@@ -19869,7 +19869,8 @@ static int msg_dialog_run_to_finished(CpuState *cpu, uint32_t param) {
 }
 
 /* sceUtilityMsgDialogAbort against pspautotests tests/utility/msgdialog/abort.expected (2ed7c9c5,
- * recorded on a PSP). Before this handler the NID was unknown and the title stopped on it. */
+ * recorded on a PSP). Before this handler the NID was unknown and the title stopped on it. That
+ * capture aborts at frame 60; finishing on the next Update this early is this model's behaviour. */
 #define NID_MSG_DIALOG_ABORT 0x4928bd96u
 static void test_msg_dialog_abort_sequence(void) {
     CpuState cpu;
@@ -19890,7 +19891,7 @@ static void test_msg_dialog_abort_sequence(void) {
     expect(utility_call(&cpu, NID_MSG_DIALOG_UPDATE, 1u) == 0u, "Update after Abort: 0");
     expect(utility_status(&cpu, NID_MSG_DIALOG_STATUS) == 3u, "GetStatus after that Update: 3");
     expect(MEM_R32(UTILITY_MSG_PARAM_ADDR + 0x1cu) == 2u,
-           "the aborted dialog finishes with result 2 (the PPSSPP reference value)");
+           "the aborted dialog finishes with common result 2 (this model's value, not PSP-measured)");
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0x80110001u, "Third abort: 80110001");
     expect(utility_call(&cpu, NID_MSG_DIALOG_SHUTDOWN, 0u) == 0u, "ShutdownStart: 0");
     expect(utility_call(&cpu, NID_MSG_DIALOG_ABORT, 0u) == 0x80110001u, "During shutdown: 80110001");
@@ -19902,7 +19903,8 @@ static void test_msg_dialog_abort_sequence(void) {
 }
 
 /* From PR #1607 (superseded by this change): the same abort.expected sequence driven without an
- * Update before the first Abort, so the RUNNING check does not depend on a prior Update. */
+ * Update before the first Abort, so the RUNNING check does not depend on a prior Update. With
+ * one Update per vblank a PSP takes 8 Updates to finish then; one is this model's behaviour. */
 static void test_msg_dialog_abort_without_update(void) {
     CpuState cpu;
     sr_hle_test_osk_slot_reset();
@@ -25165,14 +25167,14 @@ static void test_audio_queue_drains_in_guest_time_under_the_deterministic_clock(
     CpuState cpu;
     reset_fixture();
     sr_hle_init();
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 64u, 0u) == 0u,
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 128u, 0u) == 0u,
            "drain fixture reserves the regular channel");
     s_det_clock = 1;
     s_audio_queue_result = 0;
     s_vtime_us = 1000u;
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u,
-                          STEREO_BUF) == 64u, "the 64-frame output returns");
-    expect(hle_audio_queued(0) == 64, "the guest sees the 64 frames it just pushed");
+                          STEREO_BUF) == 128u, "the 128-frame output returns");
+    expect(hle_audio_queued(0) == 64, "of the 128 frames it just pushed the guest sees 64: the hardware has taken the others (#6095)");
     s_vtime_us += 1000u;   /* 1 ms of guest time plays 44.1 frames */
     expect(hle_audio_queued(0) == 20, "a millisecond of guest time drains 44 of them");
     s_vtime_us += 1000u;
@@ -25183,7 +25185,7 @@ static void test_audio_queue_drains_in_guest_time_under_the_deterministic_clock(
     expect(hle_audio_queued(0) == 0, "no host output device is the same empty model (#2160)");
     s_det_clock = 0;
     s_audio_queue_result = 100000;
-    expect(hle_audio_queued(0) == 100000, "without the deterministic clock the host depth is reported");
+    expect(hle_audio_queued(0) == 100000 - 64, "without the deterministic clock the host depth is reported");
     s_audio_queue_result = -1;
     expect(hle_audio_queued(0) == -1, "without the deterministic clock no host output is still -1");
     s_audio_queue_result = 0;
@@ -25289,7 +25291,7 @@ static void test_audio_guest_view_ignores_the_host_mixer_speed(void) {
 }
 
 /* The wait branch itself: a guest that plays faster than its model drains (no guest time passes
- * between outputs) is held to two periods of lead, and the wait it is given is the model's, the same
+ * between outputs) is held to one period of lead, and the wait it is given is the model's, the same
  * whatever the host mixer or device does (#2160, #2163). */
 static void test_audio_model_wait_is_the_same_for_every_host(void) {
     AudioGuestView ref, none, fast, full;
@@ -25320,8 +25322,8 @@ static void test_audio_calls_read_the_guest_queue_under_the_deterministic_clock(
     CpuState cpu;
     reset_fixture();
     sr_hle_init();
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 64u, 0u) == 0u,
-           "the regular channel reserves 64 frames");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 128u, 0u) == 0u,
+           "the regular channel reserves 128 frames");
     s_det_clock = 1;
     s_vtime_us = 1000u;
     s_audio_queue_seq[0] = 100000;
@@ -25330,7 +25332,7 @@ static void test_audio_calls_read_the_guest_queue_under_the_deterministic_clock(
     s_audio_queue_seq[3] = 0;
     s_audio_queue_seq_len = 4;
     s_audio_queue_calls = 0;
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, STEREO_BUF) == 64u,
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, STEREO_BUF) == 128u,
            "the blocking output returns its frame count");
     expect(s_audio_queue_calls <= 2u,
            "the blocking output did not wait out the host mixer's backlog: its lead is the model's 64 frames");
@@ -25419,29 +25421,29 @@ static void test_audio_fast_forward_mutes_the_host_and_reads_the_guest_queue(voi
     sr_hle_init();
     sr_hle_test_audio_reset();
     audio_fixture_reset();
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 64u, 0u) == 0u,
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 128u, 0u) == 0u,
            "fast forward fixture reserves the regular channel");
     s_det_clock = 0;
     s_vtime_us = 1000u;
 
-    /* Fast forward starts while the host still holds 100 frames. */
+    /* Fast forward starts while the host still holds 164 frames, 64 of them taken by the hardware. */
     s_ff_speed = SCHED_FAST_FORWARD_SPEED;
     s_ff_epoch++;
-    s_audio_queue_result = 100;
+    s_audio_queue_result = 164;
     expect(hle_audio_queued(0) == 100, "fast forward starts the guest queue at the host's depth");
     s_audio_queue_result = 100000;   /* the host keeps its backlog: nothing new reaches it */
     expect(hle_audio_queued(0) == 100, "the host depth is read once per fast-forward run");
     s_vtime_us += 1000u;   /* 1 ms of guest time plays 44.1 frames */
     expect(hle_audio_queued(0) == 56, "the seeded queue drains in guest time");
-    s_vtime_us += 2000u;
+    s_vtime_us += 3000u;
     expect(hle_audio_queued(0) == 0, "and is empty once guest time has played it");
 
     s_audio_push_calls = 0;
     s_audio_queue_result = 0;   /* an output that paced against the host would return, not spin */
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, STEREO_BUF) == 64u,
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, STEREO_BUF) == 128u,
            "the blocking output returns during fast forward");
     expect(s_audio_push_calls == 0u, "fast forward gives the host device no audio");
-    expect(hle_audio_queued(0) == 64, "the guest queue holds the 64 frames the output played");
+    expect(hle_audio_queued(0) == 64, "the guest queue holds what the output played");
 
     /* 48000 Hz takes the resampler path, which pushes on its own. */
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 1024u, 48000u, 2u) == 0u,
@@ -25455,17 +25457,17 @@ static void test_audio_fast_forward_mutes_the_host_and_reads_the_guest_queue(voi
     /* Stopped: the host queue answers again, and the host gets audio again. */
     s_ff_speed = 1u;
     s_audio_queue_result = 100000;
-    expect(hle_audio_queued(0) == 100000, "after fast forward the guest reads the host queue again");
+    expect(hle_audio_queued(0) == 100000 - 64, "after fast forward the guest reads the host queue again");
     s_audio_queue_result = 0;
     s_vtime_us += 10000u;
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, STEREO_BUF) == 64u,
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, STEREO_BUF) == 128u,
            "the blocking output returns after fast forward");
     expect(s_audio_push_calls == 1u, "after fast forward the host device gets audio again");
 
     /* A second run seeds again from the host's depth at that time. */
     s_ff_speed = SCHED_FAST_FORWARD_SPEED;
     s_ff_epoch++;
-    s_audio_queue_result = 10;
+    s_audio_queue_result = 74;
     expect(hle_audio_queued(0) == 10, "a second fast-forward run seeds from the host again");
 
     s_ff_speed = 1u;
@@ -25497,7 +25499,7 @@ static void test_auto_load_disc_and_silent_audio(void) {
     static const char spec[] =
         "v1;tier=enhanced;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;"
         "sas=off;tess=off;twin=off;load=auto";
-    extern int hle_audio_queued(int ch);
+    extern int hle_audio_play_lead(int ch);
     extern void sr_hle_test_ctrl_sampling_reset(void);
     extern void sr_hle_test_ctrl_stick(uint8_t lx, uint8_t ly);
     extern int s_ctrl_test_stick;
@@ -25576,7 +25578,7 @@ static void test_auto_load_disc_and_silent_audio(void) {
             expect(sched_auto_load_active() && sched_fast_forward_speed() == SCHED_AUTO_LOAD_SPEED,
                    "automatic load: silent PCM and ongoing reads coexist at 16x");
             expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x8000u, PCM) == 64u &&
-                       hle_audio_queued(0) == 64 && s_audio_push_calls == 0u,
+                       hle_audio_play_lead(0) == 64 && s_audio_push_calls == 0u,
                    "automatic load: accepted zero PCM is kept in the guest-time queue");
             if (i != 2u) {
                 s_load_host_ns += 1100000u;
@@ -25586,12 +25588,12 @@ static void test_auto_load_disc_and_silent_audio(void) {
         ace_ff_hold(1);
         sched_auto_load_vblank();
         expect(!sched_auto_load_active() && sched_fast_forward_speed() == SCHED_FAST_FORWARD_SPEED &&
-                   hle_audio_queued(0) == 64 && s_audio_load_handoff[0] == 64,
+                   hle_audio_play_lead(0) == 64 && s_audio_load_handoff[0] == 64,
                "automatic load: manual handoff seeds the same pending guest silence");
         ace_ff_hold(0);
         sched_auto_load_disc_read();
         sched_auto_load_vblank();
-        expect(sched_auto_load_active() && hle_audio_queued(0) == 64,
+        expect(sched_auto_load_active() && hle_audio_play_lead(0) == 64,
                "automatic load: a later silent load starts with the preserved queue");
         MEM_W16(PCM, 12345u);
         MEM_W16(PCM + 2u, (uint16_t)(int16_t)-23456);
@@ -25601,7 +25603,7 @@ static void test_auto_load_disc_and_silent_audio(void) {
                    s_audio_push_calls == 1u && s_audio_push_first_l == 12345 &&
                    s_audio_push_first_r == -23456,
                "automatic load: the first audible stereo frame reaches the mixer at 1x");
-        expect(s_audio_load_handoff[0] == 64 && hle_audio_queued(0) == 128,
+        expect(s_audio_load_handoff[0] == 64 && hle_audio_play_lead(0) == 128,
                "automatic load: the pending silence remains queued before the incoming PCM");
 
         /* After the last tone the device played dry. A retained tail is
@@ -25640,7 +25642,7 @@ static void test_auto_load_disc_and_silent_audio(void) {
         MEM_W16(PCM, 12345u);
         const unsigned long before_muted = s_audio_push_calls;
         expect(auto_load_panned_audio(&cpu, PCM) == 64u && sched_auto_load_active() &&
-                   hle_audio_queued(0) == 64 && s_audio_push_calls == before_muted,
+                   hle_audio_play_lead(0) == 64 && s_audio_push_calls == before_muted,
                "automatic load: nonzero PCM on a zero-gain side remains silent");
         MEM_W16(PCM + 2u, (uint16_t)(int16_t)-23456);
         const unsigned long before_audible = s_audio_push_calls;
@@ -25858,7 +25860,7 @@ static void test_audio_regular_contract_safety(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 8u, 0u, 0u) ==
                SCE_AUDIO_ERROR_INVALID_CH,
            "AudioGetChannelRestLength rejects out-of-range channel 8");
-    s_audio_queue_result = 512;
+    s_audio_queue_result = 512 + 64;   /* the hardware has taken 64 (#6095) */
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 512u,
            "AudioGetChannelRestLength returns queued frame count from backend");
     s_audio_queue_result = 0;
@@ -25881,7 +25883,7 @@ static void test_audio_regular_contract_safety(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LEN, 8u, 0u, 0u) ==
                SCE_AUDIO_ERROR_INVALID_CH,
            "AudioGetChannelRestLen rejects out-of-range channel 8 with RestLength's code (unmeasured for both)");
-    s_audio_queue_result = 512;
+    s_audio_queue_result = 512 + 64;
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LEN, 0u, 0u, 0u) == 512u,
            "AudioGetChannelRestLen returns the queued frame count RestLength returns");
     s_audio_queue_result = 0;
@@ -25924,11 +25926,11 @@ static void test_audio_regular_contract_safety(void) {
            "whole-span rejection occurs before any host queue query or wait");
 
     /* Drain path. The blocking output re-reads the host queue while the backend
-     * still holds more than TWO channel periods, then returns (#67: releasing at
-     * one period let scheduler-boundary wake latency drain the host ring). The
-     * sequence 192/160/128/64 separates the two contracts: a two-period release
-     * stops at 128 after three reads; the old one-period release waits on to 64
-     * and reads four times. Wait duration is deliberately not asserted here:
+     * still holds more than ONE channel period, then returns, as a PSP does (#6095,
+     * PSP-HLE-AUDIO-REST-002). The sequence 256/224/192/128 separates the two
+     * contracts: 64 of them are the hardware's (audio_taken_frames), so a one-period
+     * release stops at 128 after four reads and a two-period one, as from #67 on, at 192
+     * after three. Wait duration is deliberately not asserted here:
      * sched_delay_current() is inert without a current scheduler thread, so this
      * fixture can only witness loop shape. */
     sr_hle_test_audio_reset();
@@ -25937,18 +25939,18 @@ static void test_audio_regular_contract_safety(void) {
            "queue-drain fixture reserves a 64-frame stereo channel");
     for (uint32_t i = 0; i < 64u * 2u; i++)
         MEM_W16(STEREO_BUF + i * 2u, (uint16_t)(i + 1u));
-    s_audio_queue_seq[0] = 192;
-    s_audio_queue_seq[1] = 160;
-    s_audio_queue_seq[2] = 128;
-    s_audio_queue_seq[3] = 64;
+    s_audio_queue_seq[0] = 256;
+    s_audio_queue_seq[1] = 224;
+    s_audio_queue_seq[2] = 192;
+    s_audio_queue_seq[3] = 128;
     s_audio_queue_seq_len = 4;
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING,
                           0u, 0x8000u, STEREO_BUF) == 64u,
            "AudioOutputBlocking returns the channel frame count after draining");
     expect(s_audio_push_calls == 1u && s_audio_push_frames == 64,
            "the drain path submits the buffer once before waiting");
-    expect(s_audio_queue_calls == 3u,
-           "the drain loop re-reads the host queue until the lead is two periods");
+    expect(s_audio_queue_calls == 4u,
+           "the drain loop re-reads the host queue until the lead is one period");
 
 
     /* The backend reports -1 when it has no queue. That sentinel must end the
@@ -26232,7 +26234,7 @@ static void audio_reown_new_fn(CpuState *cpu) {
 static void audio_reown_main_fn(CpuState *cpu) {
     CpuState call;
     const int priority = sched_current_priority() - 1;
-    s_audio_queue_result = 4096;   /* 2048 frames over the two-period lead: the old owner waits 46 ms */
+    s_audio_queue_result = 4096;   /* 3072 frames over the one-period lead: the old owner waits 70 ms */
     const uint32_t old_owner = sched_create_thread(AUDIO_REOWN_OLD, priority, 0x2000u);
     expect(old_owner != 0u && sched_start_thread(old_owner, 0u, 0u) == 0u, "vaudio reown: the old owner starts");
     sched_delay_current(1000u);
@@ -26412,7 +26414,7 @@ static void test_audio_regular_output_refuses_bad_channels(void) {
      * hands the buffer over and returns at once. */
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 64u, 0u) == 0u,
            "non-blocking fixture reserves a 64-frame stereo channel");
-    s_audio_queue_result = 64;
+    s_audio_queue_result = 128;
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0u; cpu.r[5] = 0x8000u; cpu.r[6] = 0x8000u; cpu.r[7] = STEREO_BUF;
     expect(sr_syscall(&cpu, NID_SCE_AUDIO_OUTPUT_PANNED) == OUTPUT_BUSY,
@@ -26557,7 +26559,7 @@ static void test_audio_channel_volume_and_plain_output(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT, 0u, 0x7000u, STEREO_BUF) == 64u &&
                s_audio_push_calls == 5u && s_audio_push_vol_l == 0x7000 && s_audio_push_vol_r == 0x7000,
            "sceAudioOutput plays one volume on both sides and returns the length");
-    s_audio_queue_result = 64;
+    s_audio_queue_result = 128;
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT, 0u, 0x7000u, STEREO_BUF) == 0x80260002u &&
                s_audio_push_calls == 5u,
            "sceAudioOutput is refused as busy while the last buffer plays, and does not wait");
@@ -27564,7 +27566,9 @@ static void audio_sim_outputs(uint32_t outputs, AudioSimRun *r) {
         const uint32_t rest = audio_sim_rest();
         if (rest > r->max_rest) r->max_rest = rest;
         if (s_audio_sim_q[ch] > r->max_host) r->max_host = s_audio_sim_q[ch];
-        if (rest != (uint32_t)s_audio_sim_q[ch]) r->rest_was_host = 0;
+        /* a regular channel's rest leaves out the 64 frames the hardware has taken (#6095) */
+        const int taken = ch == 0 ? 64 : 0;
+        if (rest != (uint32_t)(s_audio_sim_q[ch] > taken ? s_audio_sim_q[ch] - taken : 0)) r->rest_was_host = 0;
     }
     expect(returns_ok, "every blocking output returned what its call returns");
     r->pulls = s_audio_sim_pulls;
@@ -27589,10 +27593,10 @@ static void audio_sim_run(AudioSimApi api, uint32_t frames, int pull, uint32_t l
 }
 
 /* The host mixer holds what its device takes in one pull (Warship Gunner 2 Portable, 256-frame
- * channel). Held to the guest's two periods (512 frames), the queue is smaller than a 1024-frame
+ * channel). Held to two periods of its own (512 frames), the queue is smaller than a 1024-frame
  * device pull: every pull came up short and the channel delivered three periods per pull, 75% of
- * its audio. With the hold (1024 + 736 - 512 = 1248 frames) no pull is short and the device is
- * given all it asks for, while the guest is still shown at most its two periods.
+ * its audio. With the hold (1024 + 736 - 256 - 64 = 1440 frames) no pull is short and the device is
+ * given all it asks for, while the guest is still shown at most its one period.
  *
  * MUTANT: audio_host_hold_frames returns 0 -- the pulls come up short and fewer frames are
  *   delivered than the device took.
@@ -27603,59 +27607,59 @@ static void test_audio_host_hold_covers_a_device_pull(void) {
     audio_sim_run(AUDIO_SIM_REGULAR, 256u, 1024, 0u, 2000u, &r);
     expect(r.pulls >= 400u, "the device pulled throughout the run");
     expect(r.short_pulls == 0u, "no 1024-frame pull found the 256-frame channel short");
-    expect(r.silence_frames == 1248u, "the hold was queued once, as silence ahead of the first push");
+    expect(r.silence_frames == 1440u, "the hold was queued once, as silence ahead of the first push");
     expect(r.pushed_frames + r.silence_frames >= (uint64_t)r.pulls * 1024u,
            "the channel delivered every frame the device took: it is not slowed");
-    expect(r.max_rest <= 2u * 256u, "the guest is still shown at most its two periods");
-    expect(r.max_host > 2 * 256, "while the host mixer holds more than those");
+    expect(r.max_rest <= 256u, "the guest is still shown at most its one period");
+    expect(r.max_host > 256, "while the host mixer holds more than those");
 }
 
 /* The hold also covers a late wake: every wait of the blocking output ends one display period late
- * and still no pull is short, on periods and pulls where two periods alone do not reach.
+ * and still no pull is short, on periods and pulls where one period alone does not reach.
  *
  * MUTANT: the hold leaves out AUDIO_LATE_WAKE_FRAMES (need is the pull alone) -- pulls come up
  *   short against 441-frame pulls and on the 512-frame channel. */
 static void test_audio_host_hold_covers_a_late_wake(void) {
     static const struct { uint32_t frames; int pull; } cases[] = {
-        { 256u, 441 }, { 256u, 1024 }, { 512u, 441 }, { 512u, 1024 }, { 768u, 941 }, { 1024u, 4096 },
+        { 256u, 441 }, { 256u, 1024 }, { 512u, 441 }, { 512u, 1024 }, { 768u, 441 }, { 768u, 941 }, { 1024u, 441 },
+        { 1024u, 1024 }, { 1024u, 4096 }, { 2048u, 1024 },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         AudioSimRun r;
         audio_sim_run(AUDIO_SIM_REGULAR, cases[i].frames, cases[i].pull, sr_hle_test_audio_late_wake_us(), 2000u, &r);
         expect(r.pulls >= 400u, "the device pulled throughout the late run");
         expect(r.short_pulls == 0u, "a wake one display period late does not run the channel dry");
-        expect(r.max_rest <= 2u * cases[i].frames, "the guest is still shown at most its two periods");
+        expect(r.max_rest <= cases[i].frames, "the guest is still shown at most its one period");
     }
 }
 
 /* A 48000 Hz SRC channel (audit 2026-11-17) converts each block to the 44100 Hz mixer and is
  * paced like every other blocking output: the hold is queued once as silence ahead of its first
  * push, and each output waits, through audio_wait, until the queue the guest sees is back down to
- * two periods counted in mixer frames (256 samples at 48000 Hz are 236 mixer frames, rounded up).
+ * one period counted in mixer frames (256 samples at 48000 Hz are 236 mixer frames, rounded up).
  * With every wait one display period late, the device still never finds the channel short.
  *
  * MUTANT: audio_src_output sleeps n * 1e6 / 48000 through sched_delay_current again -- no wait
  *   reaches audio_wait, the device never pulls, and no hold is queued.
  * MUTANT: audio_mixer_period returns the 48000 Hz sample count -- the guest is shown 512 frames,
- *   more than its two mixer periods. */
+ *   more than its one mixer period. */
 static void test_audio_src_48k_paces_against_the_host_queue(void) {
     AudioSimRun r;
     audio_sim_run(AUDIO_SIM_SRC48, 256u, 1024, sr_hle_test_audio_late_wake_us(), 2000u, &r);
     expect(r.wait_us > 0u, "the 48000 Hz SRC output waits through audio_wait");
     expect(r.pulls >= 400u, "the device pulled throughout the 48000 Hz run");
     expect(r.short_pulls == 0u, "a 48000 Hz SRC channel paced against the host queue never runs dry");
-    expect(r.silence_calls == 1u && r.silence_frames == 1024u + 736u - 2u * 236u,
+    expect(r.silence_calls == 1u && r.silence_frames == 1024u + 736u - 236u,
            "the hold is queued once, as silence ahead of the first push");
-    expect(r.max_rest <= 2u * 236u, "the guest is shown at most its two periods in mixer frames");
-    expect(r.at_once == 2u, "two outputs return at once at the channel's start, and the third waits");
+    expect(r.max_rest <= 236u, "the guest is shown at most its one period in mixer frames");
+    expect(r.at_once == 1u, "one output returns at once at the channel's start, and the second waits");
 }
 
-/* A channel whose two periods already cover a pull and a display period is paced exactly as
- * before: nothing is held back from what the guest sees and no silence is queued, late wakes or
- * not (1024 and 2048 frames against 441- and 1024-frame pulls, 768 against 441). */
+/* A channel whose one period already covers a pull and a display period needs no hold: nothing is held back from what the guest sees and no silence is queued, late wakes or
+ * not (1216 frames and up against 441-frame pulls, 1792 and up against 1024-frame pulls). */
 static void test_audio_host_hold_leaves_long_periods_alone(void) {
     static const struct { uint32_t frames; int pull; } cases[] = {
-        { 2048u, 1024 }, { 2048u, 441 }, { 1024u, 1024 }, { 1024u, 441 }, { 768u, 441 },
+        { 2048u, 1024 }, { 2048u, 441 }, { 4096u, 1024 }, { 1792u, 1024 }, { 1216u, 441 },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         AudioSimRun r;
@@ -27666,21 +27670,20 @@ static void test_audio_host_hold_leaves_long_periods_alone(void) {
     }
 }
 
-/* A channel starts as on the PSP: two outputs return at once and the third waits, whatever the
+/* A channel starts as on the PSP: one output returns at once and the second waits, whatever the
  * hold, because the hold is queued as silence ahead of the first push and not filled by the
- * guest. Where the device takes blocks the two periods do cover without late wakes (256-frame
+ * guest. Where the device takes blocks the one period does cover without late wakes (256-frame
  * pulls), every wait the guest is asked for is the one it is asked for with no hold at all.
  *
- * MUTANT: audio_host_hold_prime does nothing -- four outputs return at once against 441-frame
- *   pulls and six against 1024-frame pulls. */
+ * MUTANT: audio_host_hold_prime does nothing -- more outputs return at once. */
 static void test_audio_host_hold_starts_as_the_psp_does(void) {
     static const struct { uint32_t frames; int pull; uint32_t hold; } cases[] = {
-        { 256u, 441, 665u }, { 256u, 1024, 1248u }, { 512u, 1024, 736u }, { 1024u, 4096, 2784u },
+        { 256u, 441, 857u }, { 256u, 1024, 1440u }, { 512u, 1024, 1184u }, { 1024u, 4096, 3744u },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         AudioSimRun r;
         audio_sim_run(AUDIO_SIM_REGULAR, cases[i].frames, cases[i].pull, 0u, 64u, &r);
-        expect(r.at_once == 2u, "two outputs return at once at a channel's start, and the third waits");
+        expect(r.at_once == 1u, "one output returns at once at a channel's start, and the second waits");
         expect(r.silence_frames == cases[i].hold && r.silence_calls == 1u,
                "the hold is queued once, as silence");
     }
@@ -27690,15 +27693,15 @@ static void test_audio_host_hold_starts_as_the_psp_does(void) {
     audio_sim_begin(AUDIO_SIM_REGULAR, 256u, 256, 0, 0u, &bare);   /* the device says nothing: no hold */
     audio_sim_outputs(400u, &bare);
     audio_sim_end();
-    expect(held.silence_frames == 480u && bare.silence_frames == 0u, "one run holds 480 frames, the other none");
+    expect(held.silence_frames == 672u && bare.silence_frames == 0u, "one run holds 672 frames, the other none");
     expect(held.short_pulls == 0u && bare.short_pulls == 0u, "neither comes up short against 256-frame pulls");
-    expect(held.at_once == 2u && bare.at_once == 2u, "both start with two outputs at once");
+    expect(held.at_once == 1u && bare.at_once == 1u, "both start with one output at once");
     expect(held.wait_us == bare.wait_us && memcmp(held.waits, bare.waits, sizeof(held.waits)) == 0,
            "and the guest is asked to wait exactly as long in both, output by output");
 }
 
 /* A channel that stops and is played dry starts again as it first started: the hold is queued as
- * silence once more and two outputs return at once. One that resumes while held frames are still
+ * silence once more and one output returns at once. One that resumes while held frames are still
  * queued gets no silence, which would cut into audio that is playing: the guest refills the hold
  * itself, its next outputs returning at once.
  *
@@ -27707,15 +27710,15 @@ static void test_audio_host_hold_starts_as_the_psp_does(void) {
  *   zero. */
 static void test_audio_host_hold_restarts_as_the_psp_does(void) {
     static const struct { uint32_t frames; int pull; uint32_t hold; } cases[] = {
-        { 256u, 441, 665u }, { 256u, 1024, 1248u },
+        { 256u, 441, 857u }, { 256u, 1024, 1440u },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         const uint32_t pull_us = (uint32_t)((uint64_t)cases[i].pull * 1000000u / 44100u);
         AudioSimRun first, again;
         audio_sim_begin(AUDIO_SIM_REGULAR, cases[i].frames, cases[i].pull, -1, 0u, &first);
         audio_sim_outputs(300u, &first);
-        expect(first.at_once == 2u && first.short_pulls == 0u && first.silence_frames == cases[i].hold,
-               "the first start: two outputs at once, the hold queued once, no short pull");
+        expect(first.at_once == 1u && first.short_pulls == 0u && first.silence_frames == cases[i].hold,
+               "the first start: one output at once, the hold queued once, no short pull");
 
         /* The guest stops. The device plays what is queued, and takes one pull more from nothing. */
         for (int pulls = 0; pulls < 16 && !s_audio_sim_dry[0]; pulls++) audio_sim_advance(pull_us);
@@ -27726,16 +27729,16 @@ static void test_audio_host_hold_restarts_as_the_psp_does(void) {
         again.rest_was_host = 1;
         s_audio_sim_started_waiting = 0;
         audio_sim_outputs(300u, &again);
-        expect(again.at_once == 2u, "the restart: two outputs return at once, and the third waits");
+        expect(again.at_once == 1u, "the restart: one output returns at once, and the second waits");
         expect(again.silence_frames == 2u * cases[i].hold && again.silence_calls == 2u,
                "the hold is queued as silence a second time");
         expect(again.short_pulls == short_while_stopped, "and no pull is short after the restart");
-        expect(again.max_rest <= 2u * cases[i].frames, "the guest is shown at most its two periods");
+        expect(again.max_rest <= cases[i].frames, "the guest is shown at most its one period");
         audio_sim_end();
     }
 
     /* 256 frames against 441-frame pulls: after one pull with no output, 356 frames are still
-     * queued, all of them part of the 665-frame hold. */
+     * queued, all of them part of the 857-frame hold. */
     AudioSimRun first, again;
     audio_sim_begin(AUDIO_SIM_REGULAR, 256u, 441, -1, 0u, &first);
     audio_sim_outputs(600u, &first);
@@ -27746,11 +27749,11 @@ static void test_audio_host_hold_restarts_as_the_psp_does(void) {
     again.rest_was_host = 1;
     s_audio_sim_started_waiting = 0;
     audio_sim_outputs(300u, &again);
-    expect(again.silence_frames == 665u && again.silence_calls == 1u,
+    expect(again.silence_frames == 857u && again.silence_calls == 1u,
            "a channel that resumes with frames still queued gets no silence");
-    expect(again.at_once > 2u, "its guest refills the hold: more than two outputs return at once");
-    expect(again.short_pulls == 0u && again.max_rest <= 512u,
-           "no pull is short and the guest is shown at most its two periods");
+    expect(again.at_once > 1u, "its guest refills the hold: more than one output returns at once");
+    expect(again.short_pulls == 0u && again.max_rest <= 256u,
+           "no pull is short and the guest is shown at most its one period");
 
     /* A full pull can leave a playing channel's queue at exactly zero: empty, but not played dry. */
     CpuState cpu;
@@ -27774,7 +27777,7 @@ static void test_audio_host_hold_on_output2_and_src(void) {
     AudioSimRun r;
     audio_sim_begin(AUDIO_SIM_OUTPUT2, 256u, 441, -1, 0u, &r);
     audio_sim_outputs(600u, &r);
-    expect(r.at_once == 2u && r.short_pulls == 0u && r.max_rest <= 2u * 256u,
+    expect(r.at_once == 1u && r.short_pulls == 0u && r.max_rest <= 256u,
            "Output2 starts, holds and paces as the regular channel does");
     expect(audio_sim_rest() > 0u, "after the last output the guest still sees samples queued");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0x80268002u,
@@ -27787,9 +27790,9 @@ static void test_audio_host_hold_on_output2_and_src(void) {
     audio_sim_end();
 
     audio_sim_run(AUDIO_SIM_SRC, 256u, 1024, sr_hle_test_audio_late_wake_us(), 600u, &r);
-    expect(r.at_once == 2u && r.short_pulls == 0u && r.max_rest <= 2u * 256u,
+    expect(r.at_once == 1u && r.short_pulls == 0u && r.max_rest <= 256u,
            "the 44100 Hz SRC output starts, holds and paces the same way, late wakes included");
-    expect(r.silence_frames == 1248u, "with the hold a 256-sample period needs against 1024-frame pulls");
+    expect(r.silence_frames == 1504u, "with the hold a 256-sample period needs against 1024-frame pulls");
 }
 
 /* Each channel holds for its own period. Two 256-frame channels fed in turn by one guest thread
@@ -27797,7 +27800,7 @@ static void test_audio_host_hold_on_output2_and_src(void) {
  * same queue show the guest different depths.
  *
  * MUTANT: hle_audio_queued takes the period of channel 0 for every channel -- the 2048-frame
- *   channel reads 752. */
+ *   channel reads 496. */
 static void test_audio_host_hold_is_per_channel(void) {
     CpuState cpu;
     AudioSimRun r;
@@ -27813,8 +27816,8 @@ static void test_audio_host_hold_is_per_channel(void) {
     }
     expect(s_audio_sim_pulls >= 400u, "the device pulled throughout the two-channel run");
     expect(s_audio_sim_short[0] == 0u && s_audio_sim_short[1] == 0u, "neither channel came up short");
-    expect(max_rest[0] <= 512u && max_rest[1] <= 512u, "each is shown at most its own two periods");
-    expect(s_audio_silence_frames == 2u * 1248u && s_audio_silence_calls == 2u,
+    expect(max_rest[0] <= 256u && max_rest[1] <= 256u, "each is shown at most its own period");
+    expect(s_audio_silence_frames == 2u * 1440u && s_audio_silence_calls == 2u,
            "and each got its hold once");
     audio_sim_end();
 
@@ -27822,10 +27825,10 @@ static void test_audio_host_hold_is_per_channel(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 1u, 2048u, 0u) == 1u,
            "a 2048-frame channel is reserved beside the 256-frame one");
     s_audio_sim_q[0] = s_audio_sim_q[1] = 2000;
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 752u,
-           "of 2000 queued frames the 256-frame channel's guest sees 752: 1248 are held");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 1u, 0u, 0u) == 2000u,
-           "and the 2048-frame channel's guest sees all 2000");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 496u,
+           "of 2000 queued frames the 256-frame channel's guest sees 496: 1440 are held and 64 taken");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 1u, 0u, 0u) == 1936u,
+           "and the 2048-frame channel's guest sees all but the 64 taken");
     audio_sim_end();
 }
 
@@ -27833,7 +27836,7 @@ static void test_audio_host_hold_is_per_channel(void) {
  * direction, the channel goes on without a short pull and without a second helping of silence. A
  * larger block is covered by the guest's next outputs returning at once. */
 static void test_audio_host_hold_follows_the_device(void) {
-    static const struct { int from, to; uint32_t hold; } cases[] = { { 441, 1024, 665u }, { 1024, 441, 1248u } };
+    static const struct { int from, to; uint32_t hold; } cases[] = { { 441, 1024, 857u }, { 1024, 441, 1440u } };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         AudioSimRun r;
         audio_sim_begin(AUDIO_SIM_REGULAR, 256u, cases[i].from, -1, sr_hle_test_audio_late_wake_us(), &r);
@@ -27843,7 +27846,7 @@ static void test_audio_host_hold_follows_the_device(void) {
         expect(r.pulls >= 400u, "the device pulled before and after its block size changed");
         expect(r.short_pulls == 0u, "no pull is short across a change of the device's block size");
         expect(r.silence_frames == cases[i].hold, "silence was queued once, at the start");
-        expect(r.max_rest <= 2u * 256u, "the guest is shown at most its two periods throughout");
+        expect(r.max_rest <= 256u, "the guest is shown at most its one period throughout");
         audio_sim_end();
     }
 }
@@ -27853,7 +27856,7 @@ static void test_audio_host_hold_follows_the_device(void) {
  * what is queued for it.
  *
  * MUTANT: hle_audio_queued subtracts the hold under the deterministic clock too -- the guest reads
- *   0 for the 256 frames it pushed.
+ *   0 for the frames it pushed.
  * MUTANT: audio_host_hold_prime primes under the deterministic clock too -- silence is queued. */
 static void test_audio_host_hold_is_off_under_the_deterministic_clock(void) {
     extern int hle_audio_queued(int ch);
@@ -27871,8 +27874,8 @@ static void test_audio_host_hold_is_off_under_the_deterministic_clock(void) {
            "the deterministic fixture reserves a 256-frame channel");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, AUDIO_SIM_BUF) == 256u,
            "one blocking output under the deterministic clock");
-    expect(hle_audio_queued(0) == 256, "the guest reads the 256 frames it pushed: the model's, with no hold");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 256u,
+    expect(hle_audio_queued(0) == 192, "the guest reads the model's 192 of the 256 frames that started the channel, with no hold");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 192u,
            "and so does sceAudioGetChannelRestLength");
     expect(s_audio_silence_calls == 0u, "no silence is queued under the deterministic clock");
     s_det_clock = 0;
@@ -27882,13 +27885,120 @@ static void test_audio_host_hold_is_off_under_the_deterministic_clock(void) {
     reset_fixture();
 }
 
+/* What a PSP shows when a blocking output returns (#6095; PSP-HLE-AUDIO-REST-002, blocks of 256 and 768 frames,
+ * the game context): one block is left to play, on a regular channel, Output2 and the SRC channel alike. The
+ * first output returns at once and later ones a block apart. On a regular channel the first leaves 64 frames
+ * less (192, 704), and the second returns when those have played. Read in the guest-time model, which plays 44100
+ * frames a second as the console does; after a silence the channel starts anew.
+ *
+ * MUTANT: audio_wait_for_one_period releases at two periods -- the second output returns at once and
+ *   leaves two blocks.
+ * MUTANT: AUDIO_TAKEN_FRAMES is 0, or Output2 gets it too -- a first rest and a second wait differ. */
+static uint64_t s_one_block_us;
+static void audio_one_block_wait(uint32_t us) { s_vtime_us += us; s_one_block_us += us; }
+
+static void test_audio_output_returns_with_one_block_left(void) {
+    static const struct { AudioSimApi api; uint32_t frames, first; } cases[] = {
+        { AUDIO_SIM_REGULAR, 256u, 192u }, { AUDIO_SIM_REGULAR, 768u, 704u },
+        { AUDIO_SIM_OUTPUT2, 256u, 256u }, { AUDIO_SIM_OUTPUT2, 768u, 768u }, { AUDIO_SIM_SRC, 768u, 768u },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const uint32_t nid = cases[i].api == AUDIO_SIM_REGULAR ? NID_SCE_AUDIO_OUTPUT_BLOCKING :
+                             cases[i].api == AUDIO_SIM_OUTPUT2 ? NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING
+                                                               : NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING;
+        AudioSimRun r;
+        CpuState cpu;
+        int first_ok = 1, rest_ok = 1, time_ok = 1;
+        audio_sim_begin(cases[i].api, cases[i].frames, 0, -1, 0u, &r);
+        s_det_clock = 1;
+        s_vtime_us = 1000u;
+        sr_hle_test_audio_wait_hook(audio_one_block_wait);
+        for (unsigned start = 0; start < 2u; start++) {
+            for (unsigned block = 0; block < 32u; block++) {
+                s_one_block_us = 0u;
+                if (cases[i].api == AUDIO_SIM_REGULAR)
+                    (void)audio_dispatch(&cpu, nid, 0u, 0x80008000u, AUDIO_SIM_BUF);
+                else
+                    (void)audio_dispatch(&cpu, nid, 0x8000u, AUDIO_SIM_BUF, 0u);
+                const uint32_t rest = audio_sim_rest();
+                if (!block) {
+                    if (rest != cases[i].first || s_one_block_us) first_ok = 0;
+                } else {
+                    if (rest > cases[i].frames || rest + 1u < cases[i].frames) rest_ok = 0;
+                    const uint32_t frames = block == 1u ? cases[i].first : cases[i].frames;
+                    const uint32_t want_us = (uint32_t)((uint64_t)frames * 1000000u / 44100u);
+                    if (s_one_block_us + 40u < want_us || s_one_block_us > want_us + 40u) time_ok = 0;
+                }
+            }
+            s_vtime_us += 500000u;   /* the channel plays out and is silent */
+        }
+        expect(first_ok, "one block: the output that starts a channel returns at once and leaves what the PSP shows");
+        expect(rest_ok, "one block: every later output leaves one block to play");
+        expect(time_ok, "one block: and returns when what the output before it left has played");
+        s_det_clock = 0;
+        audio_sim_end();
+    }
+}
+
+/* The reserve for late wakes grows (#6095, #67). Every wait ends 40 ms late, more than the display period the
+ * reserve starts with: the first such wake can cost sound, the reserve is then three display periods and no
+ * later pull is short, while the guest still sees at most its one block. A stall longer than three display
+ * periods is a halt and grows nothing, and neither does a wake the reserve covers.
+ *
+ * MUTANT: audio_note_late_wake does nothing -- pulls keep coming up short.
+ * MUTANT: it has no upper bound -- a 600 ms halt makes the reserve 600 ms. */
+extern uint32_t sr_hle_test_audio_late_frames(int reset);
+extern void sr_hle_test_audio_wait_was_late(uint64_t us);
+static uint32_t s_reserve_late_us;
+static void audio_reserve_wait(uint32_t us) {
+    audio_sim_advance(us);
+    sr_hle_test_audio_wait_was_late(s_reserve_late_us);
+}
+
+static void test_audio_reserve_grows_with_a_late_wake(void) {
+    static const struct { uint32_t frames; int pull; } cases[] = {
+        { 256u, 441 }, { 256u, 1024 }, { 768u, 441 }, { 1024u, 441 }, { 1024u, 1024 }, { 2048u, 441 },
+    };
+    const uint32_t start = sr_hle_test_audio_late_frames(1);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        AudioSimRun r;
+        (void)sr_hle_test_audio_late_frames(1);
+        audio_sim_begin(AUDIO_SIM_REGULAR, cases[i].frames, cases[i].pull, -1, 40000u, &r);
+        s_reserve_late_us = 40000u;
+        sr_hle_test_audio_wait_hook(audio_reserve_wait);
+        audio_sim_outputs(40u, &r);
+        const unsigned long at_first = r.short_pulls;
+        expect(sr_hle_test_audio_late_frames(0) == 3u * start, "reserve: a 40 ms late wake makes it three display periods");
+        audio_sim_outputs(1500u, &r);
+        expect(r.short_pulls == at_first, "reserve: and no later wake that late costs sound");
+        expect(at_first <= 5u, "reserve: the first ones cost at most a few pulls");
+        expect(r.max_rest <= cases[i].frames, "reserve: the guest is still shown at most its one block");
+        audio_sim_end();
+    }
+    static const struct { uint32_t late_us, periods; } wakes[] = {
+        { 1000u, 1u }, { 16683u, 1u }, { 17000u, 2u }, { 33000u, 2u }, { 50000u, 3u }, { 51000u, 1u }, { 600000u, 1u },
+    };
+    for (size_t i = 0; i < sizeof(wakes) / sizeof(wakes[0]); i++) {
+        AudioSimRun r;
+        (void)sr_hle_test_audio_late_frames(1);
+        audio_sim_begin(AUDIO_SIM_REGULAR, 256u, 441, -1, 0u, &r);
+        s_reserve_late_us = wakes[i].late_us;
+        sr_hle_test_audio_wait_hook(audio_reserve_wait);
+        audio_sim_outputs(8u, &r);
+        expect(sr_hle_test_audio_late_frames(0) == wakes[i].periods * start,
+               "reserve: it grows by whole display periods, up to three, and not for a halt");
+        audio_sim_end();
+    }
+    (void)sr_hle_test_audio_late_frames(1);
+}
+
 /* Fast forward gives the host device nothing and the guest the guest-time model, so the hold has no
  * part in it: the model is seeded with what the guest saw of the host queue (the queue less the
  * hold), no silence is queued for a channel the device has played dry, and the PSMF lead is the
  * model's. Once fast forward stops, the played-dry channel gets its hold as silence again.
  *
  * MUTANT: audio_vq_on seeds the model with the host's whole queue -- the guest reads 2000 where it
- *   read 752 a moment before fast forward.
+ *   read 496 a moment before fast forward.
  * MUTANT: audio_host_hold_prime asks the deterministic clock only -- silence is queued during
  *   fast forward. */
 static void test_audio_host_hold_stays_out_of_fast_forward(void) {
@@ -27905,12 +28015,12 @@ static void test_audio_host_hold_stays_out_of_fast_forward(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 256u, 0u) == 0u,
            "the fast-forward hold fixture reserves a 256-frame channel");
     s_audio_queue_result = 2000;
-    expect(hle_audio_queued(0) == 752, "before fast forward the guest sees 752 of 2000 queued frames");
+    expect(hle_audio_queued(0) == 496, "before fast forward the guest sees 496 of 2000 queued frames");
 
     s_ff_speed = SCHED_FAST_FORWARD_SPEED;
     s_ff_epoch++;
-    expect(hle_audio_queued(0) == 752, "fast forward starts the guest queue at what the guest saw, not at 2000");
-    expect(psmf_av_queue_frames(0) == 752, "and the PSMF lead is the model's while it runs");
+    expect(hle_audio_queued(0) == 496, "fast forward starts the guest queue at what the guest saw, not at 2000");
+    expect(psmf_av_queue_frames(0) == 560, "and the PSMF lead is the model's while it runs, the 64 taken frames included");
     s_vtime_us += 100000u;   /* 100 ms of guest time plays the model out */
     expect(hle_audio_queued(0) == 0, "the model drains in guest time");
 
@@ -27925,7 +28035,7 @@ static void test_audio_host_hold_stays_out_of_fast_forward(void) {
     s_vtime_us += 100000u;
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, AUDIO_SIM_BUF) == 256u,
            "a blocking output after fast forward");
-    expect(s_audio_silence_calls == 1u && s_audio_silence_frames == 1248u && s_audio_push_calls == 1u,
+    expect(s_audio_silence_calls == 1u && s_audio_silence_frames == 1440u && s_audio_push_calls == 1u,
            "after fast forward the played-dry channel gets its hold as silence, then its audio");
 
     s_audio_queue_result = 0;
@@ -27937,7 +28047,7 @@ static void test_audio_host_hold_stays_out_of_fast_forward(void) {
 /* The PSMF player measures when a pushed frame is heard, so its audio lead is the host mixer's
  * whole queue, the hold included, while the guest's own view leaves the hold out.
  *
- * MUTANT: psmf_av_queue_frames returns hle_audio_queued(ch) -- the lead reads 752. */
+ * MUTANT: psmf_av_queue_frames returns hle_audio_queued(ch) -- the lead reads 496. */
 static void test_audio_host_hold_is_in_the_psmf_lead(void) {
     extern int hle_audio_queued(int ch);
     extern int psmf_av_queue_frames(int ch);
@@ -27950,7 +28060,7 @@ static void test_audio_host_hold_is_in_the_psmf_lead(void) {
     s_audio_queue_result = 2000;
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 256u, 0u) == 0u,
            "the lead fixture reserves a 256-frame channel");
-    expect(hle_audio_queued(0) == 752, "the guest sees 752 of 2000 queued frames");
+    expect(hle_audio_queued(0) == 496, "the guest sees 496 of 2000 queued frames");
     expect(psmf_av_queue_frames(0) == 2000, "the PSMF audio lead is all 2000");
     s_audio_queue_result = 0;
     sr_hle_test_audio_reset();
@@ -46909,6 +47019,365 @@ static void test_ge_depth_bounds_and_through_z_match_psp(void) {
            "a NaN z that stores 0 fails exactly the znan cell");
 }
 
+/* GE shape cells: one PRIM on an empty 64x32 8888 target with every fragment unit off, and how many
+ * pixels it lights. The viewport has x scale 32 and y scale 16 around drawing position 2048, which
+ * is the target's middle, so clip x and y of -1..1 cover the target when w is 1. */
+#define GPC_FB 0x04100000u
+#define GPC_VTX 0x08904000u
+#define GPC_IDX 0x08905000u
+#define GPC_TEX 0x08906000u
+#define GPC_VC 0x19cu               /* 8888 colour, float position */
+#define GPC_THROUGH 0x00800000u
+#define GPC_TRI3 0x04030003u
+#define GPC_SPRITE 0x04060002u
+#define GPC_FULL (63u | (31u << 10))
+
+static uint32_t gpc_f24(uint32_t cmd, float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return (cmd << 24) | (u >> 8);
+}
+
+static void gpc_vertex(uint32_t k, uint32_t colour, float x, float y, float z) {
+    const float pos[3] = {x, y, z};
+    MEM_W32(GPC_VTX + k * 16u, colour);
+    memcpy(SR_HOST(GPC_VTX + k * 16u + 4u), pos, sizeof pos);
+}
+
+/* Enqueues the list; 0 when it completed. */
+static uint32_t gpc_run_list(uint32_t list) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = list;
+    const uint32_t id = sr_syscall(&cpu, NID_SCE_GE_LIST_ENQUEUE);
+    memset(&cpu, 0, sizeof cpu);
+    cpu.r[4] = id;
+    return sr_syscall(&cpu, NID_SCE_GE_LIST_SYNC);
+}
+
+/* Runs the base state, the `count` words of `extra` and then `prim`. */
+static uint32_t gpc_draw(const uint32_t *extra, uint32_t count, uint32_t prim) {
+    static const uint8_t off_units[] = {0x17, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23,
+                                        0x24, 0x25, 0x26, 0x27, 0x28, 0x50, 0x9b, 0xd3, 0xe8, 0xe9};
+    uint32_t *w = (uint32_t *)SR_HOST(0x08900000u);
+    uint32_t n = 0;
+    memset(SR_HOST(GPC_FB), 0, 64u * 32u * 4u);
+    for (uint32_t i = 0; i < sizeof off_units; i++) w[n++] = (uint32_t)off_units[i] << 24;
+    w[n++] = 0x13000000u;
+    w[n++] = 0x9c000000u | (GPC_FB & 0x00ffffffu);
+    w[n++] = 0x9d040040u;
+    w[n++] = 0xd2000003u;
+    w[n++] = 0x15000000u;
+    w[n++] = 0x16000000u | GPC_FULL;
+    w[n++] = 0xd4000000u;
+    w[n++] = 0xd5000000u | GPC_FULL;
+    w[n++] = 0xd6000000u;
+    w[n++] = 0xd700ffffu;
+    w[n++] = 0xe7000001u;           /* depth writes off */
+    for (uint32_t m = 0; m < 3u; m++) {     /* identity world, view and projection */
+        const uint32_t columns = m == 2u ? 4u : 3u;
+        w[n++] = (0x3au + 2u * m) << 24;
+        for (uint32_t i = 0; i < 4u * columns; i++)
+            w[n++] = gpc_f24(0x3bu + 2u * m, i % columns == i / columns ? 1.0f : 0.0f);
+    }
+    w[n++] = gpc_f24(0x42u, 32.0f);
+    w[n++] = gpc_f24(0x43u, 16.0f);
+    w[n++] = gpc_f24(0x44u, 32767.5f);
+    w[n++] = gpc_f24(0x45u, 2048.0f);
+    w[n++] = gpc_f24(0x46u, 2048.0f);
+    w[n++] = gpc_f24(0x47u, 32767.5f);
+    w[n++] = 0x4c000000u | (2048u - 32u) << 4;
+    w[n++] = 0x4d000000u | (2048u - 16u) << 4;
+    w[n++] = 0x10080000u;
+    w[n++] = 0x01000000u | (GPC_VTX & 0x00ffffffu);
+    w[n++] = 0x12000000u | GPC_VC;
+    for (uint32_t i = 0; i < count; i++) w[n++] = extra[i];
+    w[n++] = prim;
+    w[n++] = 0x0f000000u;
+    w[n++] = 0x0c000000u;
+    expect(gpc_run_list(0x08900000u) == 0u, "a shape cell's list reaches its END");
+    uint32_t lit = 0;
+    for (uint32_t i = 0; i < 64u * 32u; i++) lit += (MEM_R32(GPC_FB + i * 4u) & 0x00ffffffu) != 0u;
+    return lit;
+}
+#define GPC_DRAW(words, prim) gpc_draw(words, (uint32_t)(sizeof(words) / sizeof((words)[0])), prim)
+
+/* The four differences of #5717 that PSP-GE-FAMILY-001 settles (PSP-3000, docs/HARDWARE_ORACLE.md):
+ * the drawing region's end, 8-bit through positions, and a corner past the near or far plane. */
+static void test_ge_region_end_and_planes_match_psp(void) {
+    char msg[192];
+    reset_fixture();
+    sr_hle_init();
+
+    /* rg-end: REGION2 at (27, 10) under a sprite over x 16..31, y 8..11. */
+    static const struct { const char *what; uint32_t words[4]; uint32_t lit; } region[] = {
+        {"the region's end bounds a sprite", {0x1600281bu, 0, 0, 0}, 12u * 3u},
+        {"a wider scissor sent after it does not lift the bound", {0x1600281bu, 0xd5000000u | GPC_FULL, 0, 0},
+         12u * 3u},
+        {"a nearer scissor still bounds", {0x1600281bu, 0xd5007c14u, 0, 0}, 5u * 3u},
+        {"the scissor bounds alone once the region is wide again",
+         {0x1600281bu, 0xd5007c14u, 0x16000000u | GPC_FULL, 0}, 5u * 4u},
+    };
+    gpc_vertex(0, 0xff00ff00u, 16.0f, 8.0f, 0.0f);
+    gpc_vertex(1, 0xff00ff00u, 32.0f, 12.0f, 0.0f);
+    for (size_t i = 0; i < sizeof region / sizeof region[0]; i++) {
+        uint32_t words[5];
+        words[0] = 0x12000000u | GPC_THROUGH | GPC_VC;
+        memcpy(words + 1, region[i].words, sizeof region[i].words);
+        const uint32_t lit = GPC_DRAW(words, GPC_SPRITE);
+        snprintf(msg, sizeof msg, "%s: %u pixels, want %u", region[i].what, (unsigned)lit,
+                 (unsigned)region[i].lit);
+        expect(lit == region[i].lit, msg);
+    }
+
+    /* vf-thr-p8, beside the same corners as 16-bit positions. */
+    static const uint8_t corner[3][2] = {{16, 8}, {32, 8}, {16, 24}};
+    for (uint32_t k = 0; k < 3u; k++) {
+        MEM_W32(GPC_VTX + k * 8u, 0xff00ff00u);
+        MEM_W32(GPC_VTX + k * 8u + 4u, corner[k][0] | (uint32_t)corner[k][1] << 8);
+        MEM_W32(GPC_VTX + 0x100u + k * 12u, 0xff00ff00u);
+        MEM_W32(GPC_VTX + 0x104u + k * 12u, corner[k][0] | (uint32_t)corner[k][1] << 16);
+        MEM_W32(GPC_VTX + 0x108u + k * 12u, 0u);
+    }
+    const uint32_t p8[] = {0x12000000u | GPC_THROUGH | 0x9cu};
+    const uint32_t p16[] = {0x12000000u | GPC_THROUGH | 0x11cu, 0x01000000u | ((GPC_VTX + 0x100u) & 0x00ffffffu)};
+    static const struct { const char *what; uint32_t prim; } p8_prim[] = {
+        {"triangle", GPC_TRI3}, {"sprite", GPC_SPRITE}, {"line", 0x04010002u}, {"point list", 0x04000003u},
+    };
+    for (size_t i = 0; i < sizeof p8_prim / sizeof p8_prim[0]; i++) {
+        const uint32_t lit = GPC_DRAW(p8, p8_prim[i].prim);
+        snprintf(msg, sizeof msg, "a through %s with 8-bit positions draws nothing: %u pixels", p8_prim[i].what,
+                 (unsigned)lit);
+        expect(lit == 0u, msg);
+    }
+    expect(GPC_DRAW(p16, 0x04000003u) == 3u, "the same three points are drawn with 16-bit positions");
+    expect(GPC_DRAW(p16, GPC_TRI3) > 100u, "the same triangle with 16-bit positions is drawn");
+
+    /* nf-*: `past` corners of the triangle have clip z -2 or 2 (w is 1), the others 0. The counts are
+     * the cells' 64 window pixels and those the PSP counted beside them: 1540, or 832 when clipping
+     * is on and the near plane cuts the triangle (nf-near1-c, whose colour still differs). */
+    static const struct { const char *cell; int past; float z; int map; uint32_t clip, lit; } plane[] = {
+        {"nf-near1", 1, -2.0f, 0, 0u, 1604u}, {"nf-far1", 1, 2.0f, 0, 0u, 1604u},
+        {"nf-near3", 3, -2.0f, 0, 0u, 0}, {"nf-far3", 3, 2.0f, 0, 0u, 0},
+        {"nf-near1-z", 1, -2.0f, 1, 0u, 0}, {"nf-far1-z", 1, 2.0f, 1, 0u, 0},
+        {"nf-far1-c", 1, 2.0f, 0, 1u, 1604u}, {"nf-near3-c", 3, -2.0f, 0, 1u, 0},
+        {"nf-near1-c", 1, -2.0f, 0, 1u, 896u},
+    };
+    for (size_t i = 0; i < sizeof plane / sizeof plane[0]; i++) {
+        const float all = plane[i].past == 3 ? plane[i].z : 0.0f;
+        gpc_vertex(0, 0xff0000ffu, -0.75f, -7.25f, all);
+        gpc_vertex(1, 0xff00ff00u, 1.0f, -7.25f, plane[i].z);
+        gpc_vertex(2, 0xffff0000u, -0.75f, 61.5f, all);
+        const uint32_t words[] = {plane[i].map ? 0x1c000000u | plane[i].clip : gpc_f24(0x44u, 0.0f),
+                                  0x1c000000u | plane[i].clip};
+        const uint32_t lit = GPC_DRAW(words, GPC_TRI3);
+        snprintf(msg, sizeof msg, "%s lights %u pixels, want %u", plane[i].cell, (unsigned)lit,
+                 (unsigned)plane[i].lit);
+        expect(lit == plane[i].lit, msg);
+    }
+
+    /* A patch's triangles follow the same rule: one corner of a flat 4x4 Bezier past the near plane. */
+    const uint32_t patch[] = {gpc_f24(0x44u, 0.0f), 0x36000101u, 0x37000000u};
+    uint32_t lit[2];
+    for (int past = 0; past < 2; past++) {
+        for (uint32_t k = 0; k < 16u; k++)
+            gpc_vertex(k, 0xff00ff00u, -0.5f + (float)(k % 4u) / 3.0f, -0.5f + (float)(k / 4u) / 3.0f,
+                       past && k == 15u ? -2.0f : 0.0f);
+        lit[past] = GPC_DRAW(patch, 0x05000404u);
+    }
+    expect(lit[0] > 200u && lit[1] == lit[0], "a patch with a corner past the near plane is drawn whole");
+
+    /* A corner behind the eye (w < 0) is not measured with clipping off: the triangle stays dropped. */
+    gpc_vertex(0, 0xff0000ffu, -0.75f, -7.25f, 0.0f);
+    gpc_vertex(1, 0xff00ff00u, 1.0f, -7.25f, -2.0f);
+    gpc_vertex(2, 0xffff0000u, -0.75f, 61.5f, 0.0f);
+    uint32_t eye[2 + 16] = {gpc_f24(0x44u, 0.0f), 0x3e000000u};
+    for (uint32_t i = 0; i < 16u; i++)      /* w = z + 1 */
+        eye[2u + i] = gpc_f24(0x3fu, i % 5u == 0u || i == 11u ? 1.0f : 0.0f);
+    expect(GPC_DRAW(eye, GPC_TRI3) == 0u,
+           "with clipping off, a triangle with a corner behind the eye is still not drawn");
+}
+
+/* Where the region's end does not reach (#5717): BOUNDINGBOX tests against the scissor's own end,
+ * the drawing region being unmeasured there, and a replay starts from the bound its capture holds. */
+static void test_ge_region_end_beside_bounding_box_and_replay(void) {
+    static uint16_t blob[GE_CAPTURE_ZBUF_WORDS];
+    const uint32_t end = 0x08907000u, list = 0x08907100u, small = 0x1600281bu;
+    reset_fixture();
+    sr_hle_init();
+
+    MEM_W32(end, 0x0f000000u);
+    MEM_W32(end + 4u, 0x0c000000u);
+    /* A through sprite inside the region, drawn unless BJUMP skips it. */
+    gpc_vertex(4, 0xff00ff00u, 16.0f, 8.0f, 0.0f);
+    gpc_vertex(5, 0xff00ff00u, 20.0f, 10.0f, 0.0f);
+    for (int beyond = 0; beyond < 2; beyond++) {
+        /* A box at pixels x 48..56, y 8..16: right of the region's end, inside the scissor or not. */
+        for (uint32_t k = 0; k < 3u; k++)
+            gpc_vertex(k, 0u, k == 1u ? 0.75f : 0.5f, k == 2u ? 0.0f : -0.5f, 0.0f);
+        const uint32_t words[] = {
+            small, beyond ? 0xd5007c1bu : 0xd5000000u | GPC_FULL, 0x07000003u, 0x09000000u | (end & 0x00ffffffu),
+            0x12000000u | GPC_THROUGH | GPC_VC, 0x01000000u | ((GPC_VTX + 64u) & 0x00ffffffu),
+        };
+        expect(GPC_DRAW(words, GPC_SPRITE) == (beyond ? 0u : 8u),
+               beyond ? "a box beyond the scissor's end is not visible"
+                      : "a box beyond only the region's end is visible");
+    }
+
+    /* The live run's region end is no part of the capture, so it must not reach into the replay. */
+    const uint32_t region[] = {small};
+    (void)GPC_DRAW(region, GPC_SPRITE);
+    const GeState state = *ge_state_ptr();
+    expect(state.scis_x2 == 27 && state.scis_y2 == 10, "the state a capture takes holds the nearer end");
+    memset(blob, 0, sizeof blob);
+    ge_replay_restore(&state, blob);
+    MEM_W32(list, 0x16000000u | GPC_FULL);
+    MEM_W32(list + 4u, 0x0f000000u);
+    MEM_W32(list + 8u, 0x0c000000u);
+    (void)ge_run_list(list, 0);
+    expect(ge_state_ptr()->scis_x2 == 27 && ge_state_ptr()->scis_y2 == 10,
+           "a wide region after a replay's start leaves the captured bound");
+    ge_replay_restore(&state, blob);
+    MEM_W32(list, 0xd5000000u | GPC_FULL);
+    (void)ge_run_list(list, 0);
+    expect(ge_state_ptr()->scis_x2 == 63 && ge_state_ptr()->scis_y2 == 31,
+           "a wide scissor in a replay is not held to the live run's region end");
+}
+
+/* Four rows of #5691, each recorded on a PSP by the pspautotests recording it names. */
+static void test_ge_shape_inputs_match_psp_recordings(void) {
+    char msg[192];
+    reset_fixture();
+    sr_hle_init();
+
+    /* primitives/indices32: the low 16 bits of a 32-bit index count. */
+    gpc_vertex(0, 0xff00ff00u, 16.0f, 8.0f, 0.0f);
+    gpc_vertex(1, 0xff00ff00u, 32.0f, 8.0f, 0.0f);
+    gpc_vertex(2, 0xff00ff00u, 16.0f, 24.0f, 0.0f);
+    const uint32_t direct[] = {0x12000000u | GPC_THROUGH | GPC_VC};
+    const uint32_t indexed[] = {0x12000000u | GPC_THROUGH | GPC_VC | 0x1800u,
+                                0x02000000u | (GPC_IDX & 0x00ffffffu)};
+    const uint32_t want = GPC_DRAW(direct, GPC_TRI3);
+    for (uint32_t k = 0; k < 3u; k++) MEM_W32(GPC_IDX + k * 4u, (k + 1u) << 16 | k);
+    const uint32_t got = GPC_DRAW(indexed, GPC_TRI3);
+    snprintf(msg, sizeof msg, "32-bit indices use their low 16 bits: %u pixels, want %u", (unsigned)got,
+             (unsigned)want);
+    expect(want > 100u && got == want, msg);
+
+    /* vertices/texcoords: 8-bit texture coordinates of a 2D draw count in 1/128 of a texel. 16
+     * pixels over 0..255 show texels 0 and 1; as 16-bit whole texels, 0..16 shows all sixteen. */
+    for (uint32_t i = 0; i < 16u * 8u; i++) MEM_W32(GPC_TEX + i * 4u, 0xff000001u + i % 16u);
+    for (uint32_t bytes = 1; bytes <= 2u; bytes++) {
+        const uint32_t end = bytes == 1u ? 255u : 16u;
+        for (uint32_t k = 0; k < 2u; k++) {
+            const float pos[3] = {k ? 32.0f : 16.0f, k ? 12.0f : 8.0f, 0.0f};
+            MEM_W32(GPC_VTX + k * 20u, k ? end : 0u);
+            MEM_W32(GPC_VTX + k * 20u + 4u, 0xffffffffu);
+            memcpy(SR_HOST(GPC_VTX + k * 20u + 8u), pos, sizeof pos);
+        }
+        const uint32_t words[] = {
+            0x12000000u | GPC_THROUGH | GPC_VC | bytes, 0x1e000001u, 0xc0000000u, 0xc2000000u, 0xc3000003u,
+            0xa0000000u | (GPC_TEX & 0x00ffffffu), 0xa8080010u, 0xb8000304u, 0xc6000000u, 0xc7000101u,
+            0xc8000000u, 0xc9000103u, 0xcb000000u,
+        };
+        (void)GPC_DRAW(words, GPC_SPRITE);
+        uint32_t wrong = 0;
+        for (uint32_t x = 0; x < 16u; x++)
+            wrong += (MEM_R32(GPC_FB + (9u * 64u + 16u + x) * 4u) & 0x00ffffffu) != 1u + (bytes == 1u ? x / 8u : x);
+        snprintf(msg, sizeof msg, "%u-bit texture coordinates of a 2D sprite: %u of 16 pixels show another texel",
+                 (unsigned)bytes * 8u, (unsigned)wrong);
+        expect(wrong == 0u, msg);
+    }
+
+    /* clipping/guardband: with clipping on, a corner exactly on the near plane (z = -w) drops the
+     * triangle when it lies outside the 4096-pixel grid, as one in front of the plane does. The last
+     * row is not from a recording: the near plane cuts such a corner off, and the cut points lie
+     * inside the grid. */
+    static const struct { const char *what; float x, z; int drawn; } band[] = {
+        {"on the near plane, inside the grid", 1.0f, -1.0f, 1},
+        {"on the near plane, outside the grid", 64.5f, -1.0f, 0},
+        {"in front of the near plane, outside the grid", 64.5f, -0.5f, 0},
+        {"behind the near plane, outside the grid", 64.5f, -1.5f, 1},
+    };
+    for (size_t i = 0; i < sizeof band / sizeof band[0]; i++) {
+        gpc_vertex(0, 0xff00ff00u, -0.5f, -0.5f, 0.0f);
+        gpc_vertex(1, 0xff00ff00u, band[i].x, -0.5f, band[i].z);
+        gpc_vertex(2, 0xff00ff00u, -0.5f, 0.5f, 0.0f);
+        const uint32_t words[] = {0x1c000001u};
+        const uint32_t lit = GPC_DRAW(words, GPC_TRI3);
+        snprintf(msg, sizeof msg, "a corner %s: %u pixels", band[i].what, (unsigned)lit);
+        expect((lit != 0u) == band[i].drawn, msg);
+    }
+
+    /* clipping/homogeneous: a corner with a w of 0.001 or less, in front of the near plane, is
+     * drawn where its projection lies. The model z becomes w here and clip z is 0. */
+    static const struct { const char *what; uint32_t prim; } shape[] = {
+        {"a triangle", GPC_TRI3}, {"a sprite", GPC_SPRITE}, {"a line", 0x04010002u}, {"a point", 0x04000001u},
+    };
+    static const float small[] = {0.001f, 0.0001f, 1e-6f};
+    uint32_t words[2 + 16] = {0x1c000001u, 0x3e000000u};
+    for (uint32_t i = 0; i < 16u; i++)
+        words[2u + i] = gpc_f24(0x3fu, i == 0u || i == 5u || i == 11u ? 1.0f : 0.0f);
+    for (size_t s = 0; s < sizeof shape / sizeof shape[0]; s++) {
+        uint32_t base = 0;
+        for (size_t i = 0; i <= sizeof small / sizeof small[0]; i++) {
+            const float w = i == 0 ? 1.0f : small[i - 1];
+            gpc_vertex(0, 0xff00ff00u, -0.5f * w, -0.5f * w, w);
+            gpc_vertex(1, 0xff00ff00u, 0.5f, 0.25f, 1.0f);
+            gpc_vertex(2, 0xff00ff00u, -0.5f, 0.5f, 1.0f);
+            const uint32_t lit = GPC_DRAW(words, shape[s].prim);
+            if (i == 0) base = lit;
+            snprintf(msg, sizeof msg, "%s with a corner of w %g lights %u pixels, with w 1 %u", shape[s].what,
+                     (double)w, (unsigned)lit, (unsigned)base);
+            expect(base != 0u && lit == base, msg);
+        }
+    }
+
+    /* The same recording, triangles with a negative w: drawn whole when a corner has a positive w and
+     * none lies behind the near plane, not drawn when every w is negative. Clip z is 1 here, so a w
+     * of -1 puts a corner on the plane; the last one puts it behind. */
+    static const struct { float w[3]; int textured, drawn; } mixed[] = {
+        {{1.0f, 1.0f, 1.0f}, 0, 1}, {{1.0f, 1.0f, -0.001f}, 0, 1}, {{1.0f, -0.001f, -0.001f}, 0, 1},
+        {{1.0f, 1.0f, -1.0f}, 0, 1}, {{1.0f, -1.0f, -1.0f}, 0, 1}, {{-1.0f, 1.0f, 1.0f}, 0, 1},
+        {{-1.0f, -1.0f, -1.0f}, 0, 0}, {{-0.001f, -0.001f, -0.001f}, 0, 0},
+        {{1.0f, 1.0f, 0.0f}, 0, 0}, {{1.0f, 1.0f, -1.5f}, 0, 0},
+        {{1.0f, 1.0f, 1.0f}, 1, 1}, {{1.0f, 1.0f, -1.0f}, 1, 0},   /* not known with a texture */
+    };
+    static const float at[3][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {-0.5f, 0.5f}};
+    uint32_t neg[sizeof words / sizeof words[0] + 3u];
+    memcpy(neg, words, sizeof words);
+    neg[2u + 14u] = gpc_f24(0x3fu, 1.0f);
+    neg[sizeof words / sizeof words[0] + 1u] = 0xa0000000u | (GPC_TEX & 0x00ffffffu);
+    neg[sizeof words / sizeof words[0] + 2u] = 0xa8080010u;
+    uint32_t full = 0;
+    for (size_t i = 0; i < sizeof mixed / sizeof mixed[0]; i++) {
+        const float *w = mixed[i].w;
+        for (uint32_t k = 0; k < 3u; k++) gpc_vertex(k, 0xff00ff00u, at[k][0] * w[k], at[k][1] * w[k], w[k]);
+        neg[sizeof words / sizeof words[0]] = 0x1e000000u | (uint32_t)mixed[i].textured;
+        const uint32_t lit = GPC_DRAW(neg, GPC_TRI3);
+        if (i == 0) full = lit;
+        snprintf(msg, sizeof msg, "a%s triangle with w %g, %g, %g lights %u pixels, want %u",
+                 mixed[i].textured ? " textured" : "", (double)w[0], (double)w[1], (double)w[2], (unsigned)lit,
+                 mixed[i].drawn ? (unsigned)full : 0u);
+        expect(full > 100u && lit == (mixed[i].drawn ? full : 0u), msg);
+    }
+    /* A patch's triangles take the same rule: one step each way, so only the corners count. */
+    neg[sizeof words / sizeof words[0]] = 0x1e000000u;
+    neg[sizeof words / sizeof words[0] + 1u] = 0x36000101u;
+    neg[sizeof words / sizeof words[0] + 2u] = 0x37000000u;
+    uint32_t quad[2];
+    for (int negative = 0; negative < 2; negative++) {
+        for (uint32_t k = 0; k < 16u; k++) {
+            const float w = negative && k == 15u ? -1.0f : 1.0f;
+            gpc_vertex(k, 0xff00ff00u, (-0.5f + (float)(k % 4u) / 3.0f) * w, (-0.5f + (float)(k / 4u) / 3.0f) * w, w);
+        }
+        quad[negative] = GPC_DRAW(neg, 0x05000404u);
+    }
+    snprintf(msg, sizeof msg, "a patch with a corner of w -1 lights %u pixels, with w 1 %u", (unsigned)quad[1],
+             (unsigned)quad[0]);
+    expect(quad[0] > 200u && quad[1] == quad[0], msg);
+}
+
 /* sceGeUnsetCallback refuses an id outside its 16-entry table with 0x80000100, negative ids
  * included, before it touches the table, and clears an id inside it, registered or not, with
  * 0 (uofw f7b06231 src/kd/ge/ge.c sceGeUnsetCallback, UNMEASURED; PPSSPP's sceGeUnsetCallback
@@ -49490,15 +49959,75 @@ static void test_ge_signal_handler_dispatch(void) {
     sr_test_guest_fn_reset();
 }
 
-/* The list's own CALL and RET, and a run that does not reach its END. A CALL past the call
- * stack's 32 levels and a RET with an empty stack have no modelled result, so each stops the
- * run by name at that command, as a refused SIGNAL does. Before, both were skipped and the
- * list ran on into the words after them. A list that runs 2^20 commands in one run used to
+/* The hardware call stack holds two callers (#5688, recorded on a PSP by pspautotests
+ * tests/gpu/callstack/depth): a CALL made with two open is skipped and the list goes on after it.
+ * A SIGNAL CALL starts the count again and its SIGNAL RET brings the old count back. Every
+ * function writes a register of its own, so a skipped call and a lost return both show. */
+static void gcd_put(uint32_t at, const uint32_t *words, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) MEM_W32(at + i * 4u, words[i]);
+}
+
+static void test_ge_list_call_depth(void) {
+    enum { TOP = 0x946000, F1 = 0x946100, F2 = 0x946200, F3 = 0x946300, S0 = 0x946400,
+           S1 = 0x946500, S2 = 0x946600, CLEAR = 0x946700 };
+    const uint32_t seg = 0x08000000u, call = 0x0a000000u, ret = 0x0b000000u;
+    const uint32_t clear[] = {0xcd000000u, 0xce000000u, 0xcf000000u, 0x54000000u, 0x58000000u,
+                              0x5b000000u, 0x0c000000u};
+    const uint32_t top[] = {0x13000000u, 0x10080000u, call | F1, 0x5b000005u, 0x0f000000u, 0x0c000000u};
+    const uint32_t f1[] = {call | F2, 0xcd000001u, ret};
+    const uint32_t f2[] = {call | F3, 0xce000002u, ret};
+    const uint32_t f3[] = {0xcf000003u, ret};
+    /* The second function, with two CALLs open, makes a SIGNAL CALL and then the CALL again. The
+     * signal's code calls two deep and tries a third. */
+    const uint32_t f2_signal[] = {0x0e110000u | ((seg | S0) >> 16), 0x0c000000u | (S0 & 0xffff),
+                                  call | F3, 0xce000002u, ret};
+    const uint32_t s0[] = {call | S1, 0x0e120000u, 0x0c000000u};
+    const uint32_t s1[] = {call | S2, 0x58000004u, ret};
+    const uint32_t s2[] = {call | F3, 0x54000006u, ret};
+#define GCD_PUT(at, words) gcd_put(seg | (at), words, (uint32_t)(sizeof(words) / sizeof((words)[0])))
+#define GCD_REG(cmd) gsw_call(NID_SCE_GE_GET_CMD, cmd, 0u, 0u, 0u)
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_ge_lists_reset();
+    GCD_PUT(CLEAR, clear);
+    GCD_PUT(TOP, top);
+    GCD_PUT(F1, f1);
+    GCD_PUT(F2, f2);
+    GCD_PUT(F3, f3);
+    GCD_PUT(S0, s0);
+    GCD_PUT(S1, s1);
+    GCD_PUT(S2, s2);
+    const uint32_t stops = sr_hle_test_unmodelled_stops();
+    (void)ge_run_list(seg | CLEAR, 0);
+    uint32_t id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, seg | TOP, 0u, 0xffffffffu, 0u);
+    expect(GCD_REG(0xcfu) == 0u, "a CALL with two CALLs open is skipped");
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) == 0u && GCD_REG(0xceu) == 2u &&
+               GCD_REG(0xcdu) == 1u && GCD_REG(0x5bu) == 5u,
+           "the list goes on after the skipped CALL, returns from both CALLs and reaches its END");
+
+    GCD_PUT(F2, f2_signal);
+    (void)ge_run_list(seg | CLEAR, 0);
+    id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, seg | TOP, 0u, 0xffffffffu, 0u);
+    expect(GCD_REG(0x58u) == 4u && GCD_REG(0x54u) == 6u,
+           "a SIGNAL CALL starts the count again: two more CALLs run");
+    expect(GCD_REG(0xcfu) == 0u,
+           "the third CALL below the SIGNAL CALL is skipped, and so is one after its SIGNAL RET");
+    expect(gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) == 0u && GCD_REG(0xceu) == 2u &&
+               GCD_REG(0xcdu) == 1u && GCD_REG(0x5bu) == 5u && sr_hle_test_unmodelled_stops() == stops,
+           "the list returns through the SIGNAL CALL and both CALLs to its END, with no stop");
+    sr_hle_test_ge_lists_reset();
+#undef GCD_REG
+#undef GCD_PUT
+}
+
+/* A RET with no modelled result, and a run that does not reach its END. A RET with an empty
+ * stack stops the run by name at that command, as a refused SIGNAL does. Before, it was skipped
+ * and the list ran on into the words after it. A list that runs 2^20 commands in one run used to
  * end that run as a stall nobody asked for, with nothing reported: a list without a stall
  * address never reached its END. Now the run stops and resumes there, as at a preemption,
  * and a run that cannot resume stops by name. */
 static void test_ge_list_call_ret_faults_and_long_runs(void) {
-    const uint32_t cl = 0x08946000u, rl = 0x08946100u, fog = 0x08946200u;
+    const uint32_t rl = 0x08946100u, fog = 0x08946200u;
     const uint32_t ll = 0x09000000u, long_nops = (1u << 20) + 8u;
     char fault[160];
     reset_fixture();
@@ -49509,34 +50038,14 @@ static void test_ge_list_call_ret_faults_and_long_runs(void) {
     MEM_W32(fog, 0xcd000000u);                  /* FOG1 0 */
     MEM_W32(fog + 4u, 0x0c000000u);
 
-    /* A CALL to itself: the 33rd CALL finds the stack full. */
-    MEM_W32(cl, 0x13000000u);                   /* OFFSETADDR 0 */
-    MEM_W32(cl + 4u, 0x10080000u);              /* BASE 0x08 */
-    MEM_W32(cl + 8u, 0x0a000000u | ((cl + 8u) & 0x00ffffffu));   /* CALL itself */
-    MEM_W32(cl + 12u, 0xcd0000bbu);             /* FOG1: reached only if the CALL runs on */
-    MEM_W32(cl + 16u, 0x0f000000u);             /* FINISH */
-    MEM_W32(cl + 20u, 0x0c000000u);             /* END */
-    (void)ge_run_list(fog, 0);
-    uint32_t stops = sr_hle_test_unmodelled_stops();
-    uint32_t id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, cl, 0u, 0xffffffffu, 0u);
-    expect(sr_hle_test_unmodelled_stops() == stops + 1u &&
-               gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) != 0u &&
-               gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0u,
-           "a CALL with the GE call stack full stops the run by name, and the list does not run on");
-    sr_hle_test_ge_lists_reset();
-    (void)ge_take_signal_fault(NULL, 0);
-    expect(ge_run_list(cl, 0) == cl + 8u && ge_take_signal_fault(fault, sizeof fault) &&
-               strstr(fault, "CALL with the call stack full") != NULL,
-           "the full-stack CALL is named at its own address");
-
     /* A RET with nothing called. */
     MEM_W32(rl, 0x0b000000u);                   /* RET */
     MEM_W32(rl + 4u, 0xcd0000bbu);              /* FOG1: reached only if the RET runs on */
     MEM_W32(rl + 8u, 0x0f000000u);
     MEM_W32(rl + 12u, 0x0c000000u);
     (void)ge_run_list(fog, 0);
-    stops = sr_hle_test_unmodelled_stops();
-    id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, rl, 0u, 0xffffffffu, 0u);
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    uint32_t id = gsw_call(NID_SCE_GE_LIST_ENQUEUE, rl, 0u, 0xffffffffu, 0u);
     expect(sr_hle_test_unmodelled_stops() == stops + 1u &&
                gsw_call(NID_SCE_GE_LIST_SYNC, id, 1u, 0u, 0u) != 0u &&
                gsw_call(NID_SCE_GE_GET_CMD, 0xcdu, 0u, 0u, 0u) == 0u,
@@ -54048,8 +54557,8 @@ static void td_put_bits(uint8_t *frame, uint32_t *pos, uint32_t value, uint32_t 
  * it (src/rt/atrac3p/libavcodec/atrac3.c, decode_channel_sound_unit): unit id 0x28, one coded QMF
  * band, no gain points, no tonal components, then one coded subband (spectral lines 0-7) in
  * constant-length codes with selector 2 (3-bit signed mantissas), scale factor index 39 and every
- * mantissa 3: a low tone at a level well inside 16 bits. */
-static void td_put_at3_mono_tone(uint8_t *frame) {
+ * mantissa 3: a low tone at a level well inside 16 bits, which `scale` (39 unless noted) sets. */
+static void td_put_at3_mono_tone(uint8_t *frame, uint32_t scale) {
     uint32_t pos = 0u;
     td_put_bits(frame, &pos, 0x28u, 6u);   /* sound unit id */
     td_put_bits(frame, &pos, 0u, 2u);      /* coded QMF bands - 1 */
@@ -54058,7 +54567,7 @@ static void td_put_at3_mono_tone(uint8_t *frame) {
     td_put_bits(frame, &pos, 0u, 5u);      /* coded subbands - 1 */
     td_put_bits(frame, &pos, 1u, 1u);      /* constant-length codes */
     td_put_bits(frame, &pos, 2u, 3u);      /* subband 0's selector */
-    td_put_bits(frame, &pos, 39u, 6u);     /* subband 0's scale factor index */
+    td_put_bits(frame, &pos, scale, 6u);    /* subband 0's scale factor index */
     for (int line = 0; line < 8; line++)
         td_put_bits(frame, &pos, 3u, 3u);  /* mantissa 3 on each of lines 0-7 */
 }
@@ -54080,7 +54589,7 @@ static uint32_t td_build_at3_mono(uint32_t base, uint32_t frames) {
     for (uint32_t f = 0; f < frames; f++) {
         uint32_t frame = base - 0x08000000u + TD1096_HEADER + f * TD_MONO_FRAME;
         memset(&g_mem[frame], 0, TD_MONO_FRAME);
-        td_put_at3_mono_tone(&g_mem[frame]);
+        td_put_at3_mono_tone(&g_mem[frame], 39u);
     }
     return file_size;
 }
@@ -54171,6 +54680,832 @@ static void test_atrac_mono_track_decodes_stereo(void) {
         }
         (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
     }
+}
+
+extern void sr_hle_test_atrac_caps_reset(void);
+/* ---- where an ATRAC track starts, seeks and loops (#5685, #5634, #5686) ----
+ *
+ * The ATRAC3+ rows are what hrydgard/pspautotests 49ed32cd5890d3817d18d253fa7ea95b7faa8279 recorded
+ * on a PSP (tests/audio/atrac: headerfields, resetting, resetpos, stream, getremainframe and second/
+ * getinfo, needed, setbuffer). The track here has that test file's shape (123 frames of 376 bytes,
+ * 247501 samples, the data at 0x60, or 0xa4 with a loop chunk) and silent synthetic frames; no game
+ * data. The plain ATRAC3 legs compare the samples themselves on a synthetic tone that changes from
+ * frame to frame. */
+enum { TK_FILE = 0x08100000u, TK_RING = 0x08180000u, TK_OUT = 0x08004200u, TK_PCM = 0x08190000u,
+       TK_AT3P_FRAME = 376u, TK_AT3P_FRAMES = 123u, TK_AT3P_SAMPLES = 247501u,
+       TK_ADD_STREAM = 0x7db31251u, TK_SET_LOOP = 0x868120b5u, TK_RESET = 0x644e5607u,
+       TK_RESET_INFO = 0x2dd3e298u, TK_HALFWAY = 0x0fae370eu, TK_REMAIN = 0x9ae849a7u,
+       TK_SECOND_SET = 0x83bf7afdu, TK_SECOND_INFO = 0x83e85ea0u };
+static uint32_t tk_call(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    return td24b_dispatch4(nid, a0, a1, a2, a3);
+}
+/* A loop chunk before the data chunk header at `at`; returns the new file size. */
+static uint32_t tk_add_loop(uint32_t size, uint32_t at, uint32_t start, uint32_t end) {
+    uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
+    memmove(f + at + 68u, f + at, size - at);
+    memset(f + at, 0, 68u);
+    memcpy(f + at, "smpl", 4);
+    fixture_wr32(f + at + 4u, 60u);
+    fixture_wr32(f + at + 36u, 1u);       /* one loop */
+    fixture_wr32(f + at + 52u, start);
+    fixture_wr32(f + at + 56u, end);
+    fixture_wr32(f + 4u, size + 68u - 8u);
+    return size + 68u;
+}
+static uint32_t tk_build_at3p(uint32_t offset) {
+    enum { DATA = 0x60u, SIZE = DATA + TK_AT3P_FRAMES * TK_AT3P_FRAME };
+    uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
+    memset(f, 0, SIZE);
+    memcpy(f, "RIFF", 4);
+    fixture_wr32(f + 4, SIZE - 8u);
+    memcpy(f + 8, "WAVEfmt ", 8);
+    fixture_wr32(f + 16, 52u);
+    fixture_wr16(f + 20, 0xFFFEu);
+    fixture_wr16(f + 22, 2u);
+    fixture_wr32(f + 24, 44100u);
+    fixture_wr32(f + 28, 8096u);
+    fixture_wr16(f + 32, TK_AT3P_FRAME);
+    memcpy(f + 72, "fact", 4);
+    fixture_wr32(f + 76, 8u);
+    fixture_wr32(f + 80, TK_AT3P_SAMPLES);
+    fixture_wr32(f + 84, offset);
+    memcpy(f + 88, "data", 4);
+    fixture_wr32(f + 92, SIZE - DATA);
+    for (uint32_t i = 0; i < TK_AT3P_FRAMES; i++) f[DATA + i * TK_AT3P_FRAME] = 0x60u;
+    return SIZE;
+}
+/* Set the file's first `ring` bytes (all of it: a whole track) in the buffer at TK_RING. */
+static uint32_t tk_open(uint32_t ring) {
+    memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u], ring);
+    return tk_call(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TK_RING, ring, 0u, 0u);
+}
+static uint32_t tk_word(uint32_t nid, uint32_t id) {
+    MEM_W32(TK_OUT, 0xdeadbeefu);
+    return tk_call(nid, id, TK_OUT, 0u, 0u) == 0u ? MEM_R32(TK_OUT) : 0xffffffffu;
+}
+/* One decode: the count, after checking that sceAtracGetNextSample announced it. -1 on an error. */
+static int tk_decode(uint32_t id, uint32_t *end) {
+    const uint32_t next = tk_word(NID_SCE_ATRAC_GET_NEXT_SAMPLE, id);
+    if (td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) != 0u) return -1;
+    *end = MEM_R32(TK_OUT + 4u);
+    return MEM_R32(TK_OUT) == next ? (int)next : -1;
+}
+/* Fill the ring as far as sceAtracGetStreamDataInfo asks. */
+static int tk_feed(uint32_t id) {
+    if (tk_call(NID_SCE_ATRAC_GET_STREAM_DATA_INFO, id, TK_OUT + 12u, TK_OUT + 16u, TK_OUT + 20u) != 0u)
+        return 0;
+    const uint32_t to = MEM_R32(TK_OUT + 12u), n = MEM_R32(TK_OUT + 16u), from = MEM_R32(TK_OUT + 20u);
+    if (n == 0u) return 1;
+    memcpy(&g_mem[to - 0x08000000u], &g_mem[TK_FILE - 0x08000000u + from], n);
+    return tk_call(TK_ADD_STREAM, id, n, 0u, 0u) == 0u;
+}
+static void tk_close(uint32_t id) {
+    if (id < 8u) (void)tk_call(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+}
+
+/* The first call and the end (headerfields, stream): whole and streamed alike. */
+static void test_atrac3plus_start_and_end_5685(void) {
+    static const struct { uint32_t offset, first; const char *what; } rows[] = {
+        {0x800u, 1680u, "#5685: ATRAC3+ offset 0x800: 1680 samples, then all 247501, the last call short"},
+        {0u, 1680u, "#5685: ATRAC3+ offset 0 counts as a whole frame"},
+        {0x400u, 656u, "#5685: ATRAC3+ offset 0x400: the sound starts in frame 0, 656 samples"},
+    };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (unsigned r = 0; r < 2u * sizeof(rows) / sizeof(rows[0]); r++) {
+        const int streamed = (int)(r & 1u);
+        const uint32_t size = tk_build_at3p(rows[r / 2u].offset);
+        const uint32_t id = tk_open(streamed ? 0x4500u : size);
+        uint32_t end = 0u, total = 0u;
+        int ok = id < 8u && tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) == 0u;
+        for (unsigned c = 0; ok && !end && c < 130u; c++) {
+            ok = tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) == total;
+            const uint32_t left = TK_AT3P_SAMPLES - total;
+            const uint32_t want = c == 0u ? rows[r / 2u].first : left < 2048u ? left : 2048u;
+            ok = ok && tk_decode(id, &end) == (int)want && end == (want == left ? 1u : 0u);
+            total += want;
+            if (streamed && !end) ok = ok && tk_feed(id);
+        }
+        ok = ok && end == 1u && total == TK_AT3P_SAMPLES &&
+             td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == ATRAC_ERROR_DECODE_DATA_AFTER_END;
+        expect(ok, rows[r / 2u].what);
+        tk_close(id);
+    }
+}
+
+/* The refill a seek asks for and where it lands (resetting, resetpos, getremainframe). */
+static void test_atrac3plus_seek_5685(void) {
+    static const struct { uint32_t sample, file, min, writable; const char *what; } rows[] = {
+        {0u, 0x60u, 0x2f0u, 0x5998u, "#5685: seek to 0: two frames from the first"},
+        {1679u, 0x60u, 0x2f0u, 0x5998u, "#5685: seek to 1679: two frames"},
+        {1680u, 0x60u, 0x468u, 0x5998u, "#5685: seek to 1680: three frames"},
+        {2047u, 0x60u, 0x468u, 0x5998u, "#5685: seek to 2047: three frames"},
+        {0x1000u, 0x350u, 0x2f0u, 0x5998u, "#5685: seek to 0x1000: from frame 2"},
+        {0x47ffu, 0xc20u, 0x468u, 0x5998u, "#5685: seek to 0x47ff: three frames from frame 8"},
+        {0x10000u, 0x2f60u, 0x2f0u, 0x5998u, "#5685: seek to 0x10000: from frame 32"},
+        {196608u, 0x8d60u, 0x2f0u, 0x27a8u, "#5685: seek to 196608: the rest of the file"},
+        {247500u, 0xb0a0u, 0x468u, 0x468u, "#5685: seek to the last sample"},
+    };
+    enum { HALF = 0x5a84u };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    const uint32_t size = tk_build_at3p(0x800u);
+    uint32_t id = tk_open(HALF), end = 0u;
+    expect(id < 8u && tk_word(TK_REMAIN, id) == 60u, "#5685: a new stream counts 60 frames, frame 0 left out");
+    if (id >= 8u) return;
+    for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
+        int ok = tk_call(TK_RESET_INFO, id, rows[r].sample, TK_OUT + 32u, 0u) == 0u &&
+                 MEM_R32(TK_OUT + 32u) == TK_RING && MEM_R32(TK_OUT + 36u) == rows[r].writable &&
+                 MEM_R32(TK_OUT + 40u) == rows[r].min && MEM_R32(TK_OUT + 44u) == rows[r].file;
+        memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u + rows[r].file], rows[r].min);
+        ok = ok && tk_call(TK_RESET, id, rows[r].sample, rows[r].min, 0u) == 0u;
+        /* The warm-up frames are used up; only the frame that holds the sample is left. */
+        if (rows[r].min < rows[r].writable) ok = ok && tk_word(TK_REMAIN, id) == 1u;
+        ok = ok && tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) == rows[r].sample;
+        uint32_t want = 2048u - (rows[r].sample + 2416u) % 2048u;
+        if (want > TK_AT3P_SAMPLES - rows[r].sample) want = TK_AT3P_SAMPLES - rows[r].sample;
+        ok = ok && tk_decode(id, &end) == (int)want;
+        expect(ok, rows[r].what);
+    }
+    expect(tk_call(TK_RESET_INFO, id, TK_AT3P_SAMPLES, TK_OUT + 32u, 0u) == 0x80630015u,
+           "#5685: a seek past the last sample is refused");
+    tk_close(id);
+    /* A halfway buffer is asked for the bytes through the sample's frame. */
+    memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u], size);
+    id = tk_call(TK_HALFWAY, TK_RING, HALF, size, 0u);
+    expect(id < 8u && tk_call(TK_RESET_INFO, id, 65536u, TK_OUT + 32u, 0u) == 0u &&
+               MEM_R32(TK_OUT + 40u) == 0u &&
+               tk_call(TK_RESET_INFO, id, 196608u, TK_OUT + 32u, 0u) == 0u &&
+               MEM_R32(TK_OUT + 32u) == TK_RING + HALF && MEM_R32(TK_OUT + 36u) == HALF &&
+               MEM_R32(TK_OUT + 40u) == 0x35ccu && MEM_R32(TK_OUT + 44u) == HALF &&
+               tk_call(TK_RESET, id, 196608u, 0x35ccu, 0u) == 0u && tk_decode(id, &end) == 1680 &&
+               tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) == 196608u + 1680u,
+           "#5685: a halfway buffer seeks to 196608 with the 0x35cc bytes the PSP asks for");
+    tk_close(id);
+}
+
+/* stream.expected, the two looped streams: a game that keeps its ring topped up below 32 frames. */
+static void test_atrac3plus_stream_loop_5634(void) {
+    static const struct { uint32_t loop_end, loops, calls, first_loop; const char *what; } rows[] = {
+        {249548u, 1u, 234u, 122u, "#5634: a stream that loops at its end plays the recorded calls"},
+        {100000u, 2u, 200u, 49u, "#5634: a stream that loops in the middle plays the recorded calls"},
+    };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
+        (void)tk_add_loop(tk_build_at3p(0x800u), 88u, 22784u, rows[r].loop_end);
+        const uint32_t id = tk_open(0x4000u);
+        uint32_t end = 0u, pos = 0u, calls = 0u, loops = 0u;
+        int refill_ok = 0;
+        int ok = id < 8u && tk_call(TK_SET_LOOP, id, rows[r].loops, 0u, 0u) == 0u;
+        while (ok && !end && calls < 300u) {
+            const uint32_t at = tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id);
+            if (at != pos) {   /* a loop: to the loop start's own sample, not the frame's */
+                ok = at == 20736u && ++loops <= rows[r].loops && (loops > 1u || calls == rows[r].first_loop);
+                pos = at;
+            }
+            const int n = tk_decode(id, &end);
+            const uint32_t left = TK_AT3P_SAMPLES - pos;
+            const uint32_t room = 2048u - (pos + 2416u) % 2048u;
+            ok = ok && n == (int)(left < room ? left : room);
+            pos += (uint32_t)(n > 0 ? n : 0);
+            calls++;
+            if (ok && !end && (int)MEM_R32(TK_OUT + 8u) >= 0 && MEM_R32(TK_OUT + 8u) < 32u) {
+                ok = tk_feed(id);
+                if (MEM_R32(TK_OUT + 20u) == 0xf54u) refill_ok = 1;   /* frame 10, one before the loop */
+            }
+        }
+        expect(ok && end && refill_ok && loops == rows[r].loops && calls == rows[r].calls &&
+                   pos == TK_AT3P_SAMPLES, rows[r].what);
+        tk_close(id);
+    }
+}
+
+/* Plain ATRAC3 on a tone: seeks and loops, whole and streamed, return the very samples that play
+ * there when the track runs through. A frame decoded without the ones before it does not. */
+enum { TK_AT3_FRAMES = 24u, TK_AT3_OFFSET = 1024u,
+       TK_AT3_SAMPLES = TK_AT3_FRAMES * 1024u - TK_AT3_OFFSET - 69u };
+static int16_t s_tk_track[TK_AT3_SAMPLES + 1024u];
+static uint32_t tk_build_at3(uint32_t offset, uint32_t samples) {
+    const uint32_t size = td_build_at3_mono(TK_FILE, TK_AT3_FRAMES);
+    for (uint32_t f = 0; f < TK_AT3_FRAMES; f++) {
+        uint8_t *frame = &g_mem[TK_FILE - 0x08000000u + TD1096_HEADER + f * TD_MONO_FRAME];
+        memset(frame, 0, TD_MONO_FRAME);
+        td_put_at3_mono_tone(frame, 30u + f * 5u % 11u);
+    }
+    td24c_wr32(TK_FILE + 60u, samples);
+    td24c_wr32(TK_FILE + 64u, offset);
+    return size;
+}
+/* The `n` samples just decoded are those of the track from `pos` on. */
+static int tk_same_sound(uint32_t pos, uint32_t n) {
+    for (uint32_t i = 0; i < n && pos + i < TK_AT3_SAMPLES; i++) {
+        const int d = (int16_t)MEM_R16(TK_PCM + i * 4u) - s_tk_track[pos + i];
+        if (d < -8 || d > 8) return 0;
+    }
+    return 1;
+}
+static void test_at3_seek_and_loop_sound_5634(void) {
+    enum { RING = TD1096_HEADER + 68u + 8u * TD_MONO_FRAME + 10u, DATA_CHUNK = 68u };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    /* The track streamed from the start: its first call is the one measured on a PSP (#1096). */
+    uint32_t size = tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES), end = 0u, pos = 0u, id = tk_open(RING);
+    memset(s_tk_track, 0, sizeof(s_tk_track));
+    int ok = id < 8u, loud = 0;
+    while (ok && !end && pos < TK_AT3_SAMPLES) {
+        const int n = td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0u ? (int)MEM_R32(TK_OUT) : -1;
+        end = MEM_R32(TK_OUT + 4u);
+        ok = n > 0 && n == (pos == 0u ? 955 : 1024);
+        for (int i = 0; ok && i < n; i++) {
+            s_tk_track[pos + (uint32_t)i] = (int16_t)MEM_R16(TK_PCM + (uint32_t)i * 4u);
+            if (s_tk_track[pos + (uint32_t)i] > 200) loud = 1;
+        }
+        pos += (uint32_t)n;
+        if (ok && !end) ok = tk_feed(id);
+    }
+    tk_close(id);
+    expect(ok && loud && pos > 8u * 1024u, "#5685: the streamed ATRAC3 tone plays");
+
+    id = tk_open(size);
+    ok = id < 8u;
+    pos = 0u;
+    for (unsigned c = 0; ok && c < 6u; c++) {
+        ok = tk_decode(id, &end) == (c == 0u ? 955 : 1024) && tk_same_sound(pos, MEM_R32(TK_OUT));
+        pos += MEM_R32(TK_OUT);
+    }
+    expect(ok, "#5685: a whole ATRAC3 track starts at its first real sample, as the streamed one does");
+    static const uint32_t seeks[] = {0u, 5000u, 955u, 954u, 12345u};
+    for (unsigned k = 0; k < sizeof(seeks) / sizeof(seeks[0]); k++) {
+        ok = ok && tk_call(TK_RESET, id, seeks[k], 0u, 0u) == 0u;
+        const uint32_t room = 1024u - (seeks[k] + 1093u) % 1024u;
+        ok = ok && tk_decode(id, &end) == (int)room && tk_same_sound(seeks[k], room) &&
+             tk_decode(id, &end) == 1024 && tk_same_sound(seeks[k] + room, 1024u);
+    }
+    expect(ok, "#5685: a seek in a whole ATRAC3 track lands on the sample asked for");
+    tk_close(id);
+
+    /* Loops: whole, streamed to the file's end, streamed with a trailer, and a count set late. */
+    enum { FAR_OFFSET = 1797u, FAR_SAMPLES = 20000u };   /* a first call of 182 samples, and a short last one */
+    static const struct { uint32_t start, end, ring, late; const char *what; } loops[] = {
+        {6000u, FAR_OFFSET + FAR_SAMPLES - 1u, 0u, 2u, "#5634: a whole track's first pass loops after its last sample"},
+        {6000u, FAR_OFFSET + FAR_SAMPLES - 1u, 1u, 2u, "#5634: a stream's first pass loops after its last sample"},
+        {5300u, 12000u, 0u, 0u, "#5634: a whole track loops to the loop start's own sample"},
+        {5300u, TK_AT3_OFFSET + TK_AT3_SAMPLES - 1u, 1u, 0u, "#5634: a stream that loops at its end joins without a repeat"},
+        {5300u, 12000u, 1u, 0u, "#5634: a stream that loops in the middle joins without a repeat"},
+        {1500u, 4000u, 1u, 0u, "#5634: a loop shorter than the ring joins without a repeat"},
+        {1500u, 4000u, 1u, 1u, "#5634: a loop count set with the trailer in the ring still loops"},
+    };
+    for (unsigned r = 0; r < sizeof(loops) / sizeof(loops[0]); r++) {
+        const int far_track = loops[r].late == 2u, late = loops[r].late == 1u;
+        const uint32_t offset = far_track ? FAR_OFFSET : TK_AT3_OFFSET, samples = far_track ? FAR_SAMPLES : TK_AT3_SAMPLES;
+        size = tk_add_loop(tk_build_at3(offset, samples), DATA_CHUNK, loops[r].start, loops[r].end);
+        id = tk_open(loops[r].ring ? RING : size);
+        unsigned rewinds = 0u;
+        ok = id < 8u;
+        if (late) ok = ok && tk_feed(id) && tk_decode(id, &end) == 955;
+        ok = ok && tk_call(TK_SET_LOOP, id, 3u, 0u, 0u) == 0u;
+        pos = late ? 955u : 0u;
+        for (unsigned c = 0; ok && c < 90u; c++) {
+            const uint32_t at = tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id);
+            if (at != pos) {
+                rewinds++;
+                ok = at == loops[r].start - offset;
+                pos = at;
+            }
+            if (loops[r].ring) ok = ok && tk_feed(id);
+            /* The last pass of an ATRAC3 track that is not looped any more is #3776's. */
+            if (far_track && rewinds == 3u) break;
+            uint32_t room = 1024u - (pos + offset + 69u) % 1024u;
+            if (room > samples - pos) room = samples - pos;
+            ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0u &&
+                 MEM_R32(TK_OUT) == room && tk_same_sound(pos + offset - TK_AT3_OFFSET, room);
+            pos += room;
+            if (MEM_R32(TK_OUT + 4u)) break;
+        }
+        expect(ok && rewinds == 3u && (far_track || MEM_R32(TK_OUT + 4u) == 1u), loops[r].what);
+        tk_close(id);
+    }
+}
+
+/* A track whose data ends before its sample count (#5432). The first two rows are UNMEASURED (a PSP
+ * refuses such a track in sceAtracSetData); the last is c0mono.expected, recorded on a PSP: a data
+ * chunk that claims more than the buffer holds keeps answering 0x80630023, with no end flag. */
+static void test_at3_data_runs_out_5432(void) {
+    enum { SIZE = TD1096_HEADER + 5u * TD1096_FRAME };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (int streamed = 0; streamed <= 1; streamed++) {
+        td1096_build_at3_frames(TK_FILE, 0x0270u, 5u, streamed ? 4596u : 5120u, 0u);
+        const uint32_t id = tk_open(streamed ? SIZE - TD1096_FRAME : SIZE);
+        const unsigned calls = streamed ? 4u : 5u;
+        uint32_t end = 0u;
+        int ok = id < 8u;
+        for (unsigned c = 0; ok && c < calls; c++) {
+            ok = tk_decode(id, &end) == (c ? 1024 : 955) && end == (c + 1u == calls ? 1u : 0u);
+            if (streamed && c == 0u) ok = ok && tk_feed(id);
+        }
+        ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
+                       ATRAC_ERROR_DECODE_DATA_AFTER_END;
+        expect(ok, streamed ? "#5432: a stream whose file runs out ends on the call that uses the last frame"
+                            : "#5432: a whole track whose file runs out ends on the call that uses the last frame");
+        tk_close(id);
+    }
+    const uint32_t size = td_build_at3_mono(TK_FILE, 70u);
+    td24c_wr32(TK_FILE + 60u, 204798907u);
+    td24c_wr32(TK_FILE + 64u, 1024u);
+    td24c_wr32(TK_FILE + 72u, 200000u * TD_MONO_FRAME);
+    const uint32_t id = tk_open(size);
+    uint32_t end = 0u, total = 0u, calls = 0u;
+    for (int n; id < 8u && calls < 100u && (n = tk_decode(id, &end)) > 0 && !end; calls++)
+        total += (uint32_t)n;
+    expect(calls == 69u && total == 70587u && !end &&
+               td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == ATRAC_ERROR_BUFFER_IS_EMPTY &&
+               MEM_R32(TK_OUT) == 0u && MEM_R32(TK_OUT + 4u) == 0u,
+           "#5432: a data chunk that claims more than the buffer holds asks for data, as recorded");
+    tk_close(id);
+}
+
+/* A game that changes the loop count while refills for the old count wait in its ring: the next
+ * samples are those of the new count, in every case below (UNMEASURED: a PSP plays what follows the
+ * loop from the second buffer). `by_context` writes the count into the ID's guest context. */
+static void test_at3_loop_count_change_5634(void) {
+    enum { RING = TD1096_HEADER + 68u + 8u * TD_MONO_FRAME + 10u };
+    static const struct { uint32_t start, end; int before, after; uint32_t call, by_context; const char *what; } rows[] = {
+        {5300u, 12000u, -1, 0, 8u, 0u, "#5634: a loop count of 0 in the first pass plays on past the loop end"},
+        {5300u, 12000u, -1, 0, 16u, 0u, "#5634: a loop count of 0 in the second pass plays on past the loop end"},
+        {5300u, 12000u, -1, 0, 8u, 1u, "#5634: a loop count of 0 written to the context does too"},
+        {1500u, 4000u, -1, 0, 1u, 0u, "#5634: a loop count of 0 drops every refill waiting in the ring"},
+        {1500u, 4000u, -1, 1, 1u, 0u, "#5634: a lower loop count keeps the refills it still needs"},
+        {1500u, 4000u, 1, 3, 1u, 0u, "#5634: a higher loop count loops again before what follows the loop"},
+    };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
+        (void)tk_add_loop(tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES), 68u, rows[r].start, rows[r].end);
+        const uint32_t id = tk_open(RING);
+        const uint32_t info = tk_call(0x231fc6b7u /* _sceAtracGetContextAddress */, id, 0u, 0u, 0u) + 0x80u;
+        int loops = rows[r].before;
+        uint32_t end = 0u, pos = 0u;
+        int ok = id < 8u && tk_call(TK_SET_LOOP, id, (uint32_t)loops, 0u, 0u) == 0u;
+        for (unsigned c = 0; ok && !end && c < 90u; c++) {
+            ok = tk_feed(id);
+            if (c == rows[r].call) {
+                loops = rows[r].after;
+                if (rows[r].by_context) MEM_W32(info + 0x28u, (uint32_t)loops);
+                else ok = ok && tk_call(TK_SET_LOOP, id, (uint32_t)loops, 0u, 0u) == 0u;
+                ok = ok && tk_feed(id);
+            }
+            const uint32_t room = 1024u - (pos + 1093u) % 1024u;
+            ok = ok && tk_decode(id, &end) == (int)room && tk_same_sound(pos, room);
+            pos += room;
+            if (loops != 0 && pos > rows[r].end - TK_AT3_OFFSET) {
+                pos = rows[r].start - TK_AT3_OFFSET;
+                if (loops > 0) loops--;
+            }
+        }
+        expect(ok && end == 1u && loops == 0 && pos == TK_AT3_SAMPLES, rows[r].what);
+        tk_close(id);
+    }
+    /* A count set with the bytes after the loop end already in a full ring asks for the loop at once,
+     * so the game has time to read it. */
+    (void)tk_add_loop(tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES), 68u, 1500u, 4000u);
+    const uint32_t id = tk_open(RING);
+    int ok = id < 8u && tk_feed(id) && tk_call(TK_SET_LOOP, id, 0xffffffffu, 0u, 0u) == 0u &&
+             tk_call(NID_SCE_ATRAC_GET_STREAM_DATA_INFO, id, TK_OUT + 12u, TK_OUT + 16u, TK_OUT + 20u) == 0u;
+    expect(ok && MEM_R32(TK_OUT + 16u) >= TD_MONO_FRAME &&
+               MEM_R32(TK_OUT + 20u) == TD1096_HEADER + 68u,
+           "#5634: a loop count set with a full ring asks for the loop refill before the loop end");
+    tk_close(id);
+    /* Loops turned on past the loop end, two refills queued, then off again: at once, or after the
+     * one call that goes back to the loop. */
+    for (unsigned looped = 0; looped < 2u; looped++) {
+        const uint32_t ring = tk_open(RING);
+        uint32_t end = 0u, pos = 0u;
+        ok = ring < 8u;
+        for (unsigned c = 0; ok && !end && c < 60u; c++) {
+            if (c == 6u) ok = tk_call(TK_SET_LOOP, ring, 3u, 0u, 0u) == 0u && tk_feed(ring) && tk_feed(ring);
+            if (c == 6u + looped) ok = ok && tk_call(TK_SET_LOOP, ring, 0u, 0u, 0u) == 0u;
+            if (c >= 6u + looped) ok = ok && tk_feed(ring);
+            const uint32_t room = 1024u - (pos + 1093u) % 1024u;
+            /* Not tk_decode: sceAtracGetNextSample announces the last call short until #3776. */
+            ok = ok && td1096_decode(ring, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0u &&
+                 MEM_R32(TK_OUT) == room && tk_same_sound(pos, room);
+            end = MEM_R32(TK_OUT + 4u);
+            pos = looped && c == 6u ? 1500u - TK_AT3_OFFSET : pos + room;
+        }
+        expect(ok && end == 1u && pos == TK_AT3_SAMPLES,
+               looped ? "#5634: loops turned on past the loop end and off after one loop play on"
+                      : "#5634: loops turned on past the loop end and off at once play on");
+        tk_close(ring);
+    }
+}
+
+/* Loop counts, seeks and short files against a sample-exact model of the track: every call returns the
+ * samples from `pos` on, and the call that passes the loop end (or the last sample) goes back to the
+ * loop start while loops are left. */
+typedef struct { uint32_t start, end, last, pos; int loops, ended; } TkModel;   /* start and end as in smpl */
+static void tk_model_back(TkModel *m) {
+    m->pos = m->start - TK_AT3_OFFSET;
+    if (m->loops > 0) m->loops--;
+    m->ended = 0;
+}
+/* `feed`: 0 only when a decode asks for data, 1 before each call, 2 twice, then an add of 0 bytes. */
+static int tk_play(uint32_t id, TkModel *m, unsigned calls, unsigned feed) {
+    while (calls-- && !(m->ended && m->loops == 0)) {
+        for (unsigned f = 0; f < feed; f++)
+            if (!tk_feed(id)) return 0;
+        if (feed == 2u && tk_call(TK_ADD_STREAM, id, 0u, 0u, 0u) != 0u) return 0;
+        if (m->ended) tk_model_back(m);
+        uint32_t ret = td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u);
+        for (unsigned f = 0; ret == ATRAC_ERROR_BUFFER_IS_EMPTY && f < 2u; f++)
+            ret = tk_feed(id) ? td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) : 1u;
+        uint32_t room = 1024u - (m->pos + 1093u) % 1024u;
+        if (room > m->last - m->pos) room = m->last - m->pos;
+        if (ret != 0u || MEM_R32(TK_OUT) != room || !tk_same_sound(m->pos, room)) return 0;
+        m->pos += room;
+        m->ended = m->pos == m->last;
+        if (m->loops != 0 && (m->ended || m->pos + TK_AT3_OFFSET > m->end)) tk_model_back(m);
+        if (MEM_R32(TK_OUT + 4u) != (uint32_t)m->ended) return 0;
+    }
+    return 1;
+}
+static void test_at3_loop_and_seek_model_5634(void) {
+    enum { RING = TD1096_HEADER + 68u + 8u * TD_MONO_FRAME + 10u, LAST = TK_AT3_OFFSET + TK_AT3_SAMPLES - 1u,
+           NO_SEEK = 0xffffffffu, CUT = 20u, SHORT = 20000u,
+           CUT_RING = TD1096_HEADER + 68u + 7u * TD_MONO_FRAME };   /* a refill ends right before the cut frame */
+    static const struct {
+        uint32_t start, end, cut, seek;
+        unsigned parts;
+        /* Set the count (and seek, in the last part), then play. */
+        struct { int loops; unsigned calls, feed; } part[3];
+        const char *what;
+    } rows[] = {
+        {1500u, 4000u, 0u, NO_SEEK, 2u, {{0, 3u, 1u}, {-1, 30u, 1u}},
+         "#5634: a loop count set right after the loop end's frame plays the next frame, then loops"},
+        {5300u, 12000u, 0u, NO_SEEK, 2u, {{0, 11u, 1u}, {-1, 30u, 1u}},
+         "#5634: the same for a loop longer than the ring"},
+        {1500u, 4000u, 0u, NO_SEEK, 2u, {{0, 3u, 1u}, {-1, 30u, 0u}},
+         "#5634: the same for a ring fed only on request"},
+        {5300u, 12000u, 0u, NO_SEEK, 3u, {{-1, 8u, 1u}, {0, 3u, 0u}, {-1, 30u, 1u}},
+         "#5634: the same with nothing after the loop end in the ring asks for that frame first"},
+        {5300u, 12000u, 0u, 11500u, 1u, {{-1, 30u, 1u}}, "#5634: a seek to 11500, past the loop end, plays from there"},
+        {5300u, 12000u, 0u, 12000u, 1u, {{-1, 30u, 1u}}, "#5634: a seek to 12000, past the loop end, plays from there"},
+        {5300u, 12000u, 0u, 12500u, 1u, {{-1, 30u, 1u}}, "#5634: a seek to 12500, past the loop end, plays from there"},
+        {5300u, 12000u, 0u, 13000u, 1u, {{2, 60u, 1u}}, "#5634: a seek to 13000, past the loop end, plays from there"},
+        {5300u, 12000u, 0u, 12229u, 2u, {{0, 3u, 1u}, {-1, 30u, 1u}},
+         "#5634: a seek past the loop end from a pass without loops plays from there"},
+        {1500u, 4000u, 0u, NO_SEEK, 3u, {{-1, 1u, 2u}, {0, 0u, 0u}, {2, 60u, 1u}},
+         "#5634: a loop count lowered with two refills queued, then raised, plays that many loops"},
+        {21504u, 23407u, 0u, NO_SEEK, 2u, {{1, 21u, 2u}, {0, 60u, 1u}},
+         "#5634: a loop count of 0 with the last pass fed to the file's end plays on"},
+        {21504u, 23407u, 0u, NO_SEEK, 2u, {{1, 21u, 2u}, {3, 60u, 1u}},
+         "#5634: a higher loop count with the last pass fed to the file's end loops again"},
+        {18840u, 12799u, 0u, NO_SEEK, 2u, {{-1, 14u, 2u}, {2, 60u, 1u}},
+         "#5634: a loop start past the loop end plays one frame a loop"},
+        {10100u, 8154u, 0u, NO_SEEK, 1u, {{3, 60u, 2u}},
+         "#5634: a loop start in the frames after the loop end plays its own frame a loop"},
+        {15107u, 11272u, 0u, NO_SEEK, 2u, {{-1, 8u, 2u}, {0, 60u, 1u}},
+         "#5634: a loop count of 0 takes back a refill from past the loop end"},
+        {5300u, LAST, CUT, NO_SEEK, 2u, {{0, 60u, 1u}, {2, 90u, 1u}},
+         "#5634: a track whose last frame is cut short loops after its end flag"},
+        {5300u, LAST, CUT, NO_SEEK, 1u, {{2, 90u, 1u}},
+         "#5634: a track whose last frame is cut short loops with the refill queued behind that frame"},
+        {5300u, LAST, CUT, NO_SEEK, 1u, {{2, 90u, 0u}},
+         "#5634: the same for a ring fed only on request"},
+        {5300u, TK_AT3_OFFSET + SHORT - 1u, 0u, SHORT, 1u, {{-1, 60u, 1u}},
+         "#5634: a seek to the sample count starts with the loop"},
+    };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
+        const uint32_t samples = rows[r].seek == SHORT ? SHORT : TK_AT3_SAMPLES;
+        const uint32_t size = tk_add_loop(tk_build_at3(TK_AT3_OFFSET, samples), 68u, rows[r].start, rows[r].end);
+        TkModel m = {.start = rows[r].start, .end = rows[r].end, .last = samples};
+        if (rows[r].cut) {
+            MEM_W32(TK_FILE + 4u, size - rows[r].cut - 8u);
+            MEM_W32(TK_FILE + 68u + 72u, TK_AT3_FRAMES * TD_MONO_FRAME - rows[r].cut);
+            m.last -= 1024u;
+        }
+        const uint32_t id = tk_open(rows[r].cut ? CUT_RING : RING);
+        int ok = id < 8u, finite = 0;
+        for (unsigned p = 0; ok && p < rows[r].parts; p++) {
+            m.loops = rows[r].part[p].loops;
+            finite = m.loops >= 0;
+            ok = tk_call(TK_SET_LOOP, id, (uint32_t)m.loops, 0u, 0u) == 0u;
+            if (p + 1u == rows[r].parts && rows[r].seek != NO_SEEK) {
+                if (rows[r].end < TK_AT3_OFFSET + samples - 1u)
+                    ok = ok && tk_call(TK_SECOND_SET, id, TK_FILE, size, 0u) == 0u;
+                ok = ok && tk_call(TK_RESET_INFO, id, rows[r].seek, TK_OUT + 32u, 0u) == 0u;
+                const uint32_t n = MEM_R32(TK_OUT + 36u);
+                memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u + MEM_R32(TK_OUT + 44u)], n);
+                ok = ok && tk_call(TK_RESET, id, rows[r].seek, n, 0u) == 0u;
+                m.pos = rows[r].seek;
+                m.ended = m.pos == m.last;
+            }
+            ok = ok && tk_play(id, &m, rows[r].part[p].calls, rows[r].part[p].feed);
+        }
+        expect(ok && m.ended == finite, rows[r].what);
+        tk_close(id);
+    }
+}
+
+/* A loop at the end of a stream whose file goes on: a game that feeds only when a decode asks for
+ * data hears the loop, not the rest of the ring. */
+static void test_at3_loop_fed_late_5634(void) {
+    enum { RING = TD1096_HEADER + 68u + 8u * TD_MONO_FRAME + 10u, SAMPLES = 15000u, START = 6000u };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    (void)tk_add_loop(tk_build_at3(TK_AT3_OFFSET, SAMPLES), 68u, START, TK_AT3_OFFSET + SAMPLES - 1u);
+    const uint32_t id = tk_open(RING);
+    uint32_t pos = 0u, rewinds = 0u;
+    int ok = id < 8u && tk_call(TK_SET_LOOP, id, 0xffffffffu, 0u, 0u) == 0u;
+    for (unsigned c = 0; ok && rewinds < 3u && c < 90u; c++) {
+        uint32_t ret = td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u);
+        if (ret == ATRAC_ERROR_BUFFER_IS_EMPTY)
+            ret = tk_feed(id) ? td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) : 1u;
+        uint32_t room = 1024u - (pos + 1093u) % 1024u;
+        if (room > SAMPLES - pos) room = SAMPLES - pos;
+        ok = ret == 0u && MEM_R32(TK_OUT) == room && tk_same_sound(pos, room);
+        pos += room;
+        if (pos == SAMPLES) {
+            pos = START - TK_AT3_OFFSET;
+            rewinds++;
+        }
+    }
+    expect(ok && rewinds == 3u, "#5634: a loop fed only on request does not play what follows the last sample");
+    tk_close(id);
+}
+
+/* A loop count set after the end flag (UNMEASURED): the next call starts with the loop. */
+static void test_atrac3plus_loop_after_end_5685(void) {
+    enum { FULL = TK_AT3P_FRAMES * 2048u - 2416u };   /* the samples fill the data exactly */
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (unsigned r = 0; r < 3u; r++) {
+        const int streamed = r == 2u;
+        const uint32_t size = tk_build_at3p(0x800u);
+        if (r == 1u) MEM_W32(TK_FILE + 80u, FULL);
+        const uint32_t id = tk_open(streamed ? 0x4500u : size);
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        uint32_t end = 0u;
+        int ok = id < 8u;
+        for (unsigned c = 0; ok && !end && c < 130u; c++) {
+            ok = tk_decode(id, &end) > 0;
+            if (streamed && !end) ok = ok && tk_feed(id);
+        }
+        ok = ok && end == 1u && tk_call(TK_SET_LOOP, id, 0xffffffffu, 0u, 0u) == 0u;
+        if (streamed)
+            ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
+                           ATRAC_ERROR_BUFFER_IS_EMPTY && tk_feed(id);
+        ok = ok && tk_decode(id, &end) == 1680 && end == 0u &&
+             tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) == 1680u && tk_decode(id, &end) == 2048;
+        expect(ok && sr_hle_test_unmodelled_stops() == stops,
+               r == 0u ? "#5685: a loop count set after the end plays the track again at once"
+               : r == 1u ? "#5685: the same where the samples fill the data exactly"
+                         : "#5685: the same for a stream, once it is fed");
+        tk_close(id);
+    }
+    /* A loop start past the last sample names no sample: the loop goes back to the track's start. */
+    const uint32_t id = tk_open(tk_add_loop(tk_build_at3p(0x800u), 88u, 300000u, 4095u));
+    uint32_t end = 0u;
+    expect(id < 8u && tk_call(TK_SET_LOOP, id, 0xffffffffu, 0u, 0u) == 0u && tk_decode(id, &end) == 1680 &&
+               tk_decode(id, &end) == 2048 && tk_word(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id) == 0u &&
+               tk_decode(id, &end) == 1680,
+           "#5634: a loop start past the last sample loops from the start");
+    tk_close(id);
+}
+
+/* ATRAC3+ whose data chunk claims frames the file does not hold: 0x80630023 and no end flag, as
+ * c0mono.expected recorded for ATRAC3 (INFERRED for ATRAC3+). */
+static void test_atrac3plus_data_overrun_5432(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (unsigned r = 0; r < 4u; r++) {
+        const uint32_t missing = 1u + r / 2u, streamed = r & 1u;
+        const uint32_t size = tk_build_at3p(0x800u) - missing * TK_AT3P_FRAME;
+        MEM_W32(TK_FILE + 4u, size - 8u);
+        const uint32_t id = tk_open(streamed ? 0x4500u : size);
+        const uint32_t stops = sr_hle_test_unmodelled_stops();
+        uint32_t end = 0u, calls = 0u;
+        int ok = id < 8u;
+        while (ok && calls < TK_AT3P_FRAMES - 1u - missing) {
+            ok = tk_decode(id, &end) == (calls ? 2048 : 1680) && end == 0u;
+            if (streamed) ok = ok && tk_feed(id);
+            calls++;
+        }
+        for (unsigned again = 0; again < 2u; again++)
+            ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
+                           ATRAC_ERROR_BUFFER_IS_EMPTY &&
+                 MEM_R32(TK_OUT) == 0u && MEM_R32(TK_OUT + 4u) == 0u;
+        expect(ok && sr_hle_test_unmodelled_stops() == stops,
+               streamed ? "#5432: an ATRAC3+ stream with a data chunk past the file's end asks for data"
+                        : "#5432: a whole ATRAC3+ track with a data chunk past the file's end asks for data");
+        tk_close(id);
+    }
+}
+
+/* The largest sample count a header can claim: the track still ends with its last frame (#5432). */
+static void test_at3_largest_sample_count_5432(void) {
+    enum { SIZE = TD1096_HEADER + 5u * TD1096_FRAME };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (int streamed = 0; streamed <= 1; streamed++) {
+        td1096_build_at3_frames(TK_FILE, 0x0270u, 5u, 0x7fffffffu, 1024u);
+        const uint32_t id = tk_open(streamed ? SIZE - TD1096_FRAME : SIZE);
+        const unsigned calls = streamed ? 4u : 5u;
+        uint32_t end = 0u;
+        int ok = id < 8u;
+        for (unsigned c = 0; ok && c < calls; c++) {
+            ok = tk_decode(id, &end) == (c ? 1024 : 955) && end == (c + 1u == calls ? 1u : 0u);
+            if (streamed && c == 0u) ok = ok && tk_feed(id);
+        }
+        for (unsigned again = 0; again < 2u; again++)
+            ok = ok && td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
+                           ATRAC_ERROR_DECODE_DATA_AFTER_END;
+        /* A seek to a sample the data does not reach is past the end too. */
+        if (!streamed)
+            ok = ok && tk_call(TK_RESET, id, 100000u, 0u, 0u) == 0u &&
+                 td1096_decode(id, TK_PCM, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) ==
+                     ATRAC_ERROR_DECODE_DATA_AFTER_END;
+        expect(ok, streamed ? "#5432: a stream that claims 0x7fffffff samples ends with its last frame"
+                            : "#5432: a whole track that claims 0x7fffffff samples ends with its last frame");
+        tk_close(id);
+    }
+}
+
+/* Where the sound starts: a 12-byte fact chunk, a start in frame 2 or later, and an ATRAC3+ stream's
+ * first frame, which is decoded after frame 0. */
+static void test_atrac_start_rules_5685(void) {
+    enum { RING = TD1096_HEADER + 8u * TD_MONO_FRAME + 10u, AT3P_UNIT = 9u, AT3P_UNITS = 8u, AT3P_DATA = 0x60u };
+    /* atrac3p_selftest.c's synthetic mono unit, which is not silent. */
+    static const uint8_t unit[AT3P_UNIT] = { 0x10, 0x5b, 0x7f, 0xcf, 0xf6, 0x7f, 0x67, 0xcb, 0x40 };
+    static int16_t first[1680];
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    uint32_t end = 0u;
+    /* sas.expected: offsets 1024 and 1024 start at sample 1093. Two different ones are not measured
+     * and keep the whole first frame. */
+    for (unsigned r = 0; r < 2u; r++) {
+        uint32_t size = tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES);
+        uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
+        memmove(f + 72u, f + 68u, size - 68u);
+        size += 4u;
+        fixture_wr32(f + 4u, size - 8u);
+        fixture_wr32(f + 56u, 12u);
+        fixture_wr32(f + 68u, r ? 2048u : 1024u);
+        const uint32_t id = tk_open(size);
+        expect(id < 8u && tk_decode(id, &end) == (r ? 1024 : 955) && (r || tk_same_sound(0u, 955u)),
+               r ? "#5685: a 12-byte fact chunk with two different offsets keeps the whole first frame"
+                 : "#5685: a 12-byte fact chunk with equal offsets starts at its first real sample");
+        tk_close(id);
+    }
+    static const uint32_t offsets[] = {1978u, 1979u, 2100u, 3072u};
+    int ok = 1;
+    for (unsigned r = 0; r < 8u; r++) {
+        const uint32_t offset = offsets[r / 2u], skip = (offset + 69u) % 1024u;
+        const uint32_t size = tk_build_at3(offset, 12000u), id = tk_open(r & 1u ? RING : size);
+        uint32_t pos = 0u;
+        ok = ok && id < 8u;
+        for (unsigned c = 0; ok && c < 10u; c++) {
+            const uint32_t want = c ? 1024u : 1024u - skip;
+            ok = tk_decode(id, &end) == (int)want && tk_same_sound(pos + offset - TK_AT3_OFFSET, want);
+            pos += want;
+            if (r & 1u) ok = ok && tk_feed(id);
+        }
+        tk_close(id);
+    }
+    expect(ok, "#5685: ATRAC3 offsets 1978 to 3072 start at their own sample, whole and streamed");
+
+    /* The same first call from a whole track and from a stream whose ring is refilled first. */
+    for (unsigned streamed = 0; streamed < 2u; streamed++) {
+        const uint32_t size = AT3P_DATA + AT3P_UNITS * AT3P_UNIT, ring = AT3P_DATA + 4u * AT3P_UNIT;
+        (void)tk_build_at3p(0x800u);
+        uint8_t *f = &g_mem[TK_FILE - 0x08000000u];
+        fixture_wr32(f + 4u, size - 8u);
+        fixture_wr16(f + 22u, 1u);
+        fixture_wr16(f + 32u, AT3P_UNIT);
+        fixture_wr32(f + 80u, 6u * 2048u);
+        fixture_wr32(f + 92u, AT3P_UNITS * AT3P_UNIT);
+        for (uint32_t i = 0; i < AT3P_UNITS; i++) memcpy(f + AT3P_DATA + i * AT3P_UNIT, unit, AT3P_UNIT);
+        const uint32_t id = tk_open(streamed ? ring : size);
+        ok = id < 8u && (!streamed || tk_feed(id)) && tk_decode(id, &end) == 1680;
+        int loud = 0, same = 1;
+        for (uint32_t i = 0; i < 1680u; i++) {
+            const int16_t v = (int16_t)MEM_R16(TK_PCM + i * 4u);
+            if (v > 200) loud = 1;
+            if (streamed && v != first[i]) same = 0;
+            first[i] = v;
+        }
+        expect(ok && loud && same,
+               streamed ? "#5685: an ATRAC3+ stream decodes frame 0 before its first call, as a whole track does"
+                        : "#5685: the synthetic ATRAC3+ track is not silent");
+        tk_close(id);
+    }
+}
+
+/* getremainframe.expected, a halfway buffer: the frames from the next one to be returned on. And
+ * getsoundsample.expected: loop points count from the first real sample, below 0 included. */
+static void test_atrac3plus_queries_5685(void) {
+    static const struct { uint32_t fed, frames; } half[] = {
+        {472u, 0u}, {473u, 0u}, {847u, 0u}, {848u, 1u}, {1975u, 3u}, {1976u, 4u},
+    };
+    static const struct { uint32_t start, end, want_start, want_end; } loops[] = {
+        {0u, 0x800u, 0xfffff800u, 0u}, {0x800u, 0x2000u, 0u, 0x1800u},
+    };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    uint32_t size = tk_build_at3p(0x800u);
+    int ok = 1;
+    for (unsigned r = 0; r < sizeof(half) / sizeof(half[0]); r++) {
+        memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u], size);
+        const uint32_t id = tk_call(TK_HALFWAY, TK_RING, half[r].fed, size, 0u);
+        ok = ok && id < 8u && tk_word(TK_REMAIN, id) == half[r].frames;
+        tk_close(id);
+    }
+    expect(ok, "#5685: a halfway buffer counts the recorded frames");
+    ok = 1;
+    for (unsigned r = 0; r < sizeof(loops) / sizeof(loops[0]); r++) {
+        size = tk_add_loop(tk_build_at3p(0x800u), 88u, loops[r].start, loops[r].end);
+        const uint32_t id = tk_open(size);
+        ok = ok && id < 8u &&
+             tk_call(NID_SCE_ATRAC_GET_SOUND_SAMPLE, id, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0u &&
+             MEM_R32(TK_OUT + 4u) == loops[r].want_start && MEM_R32(TK_OUT + 8u) == loops[r].want_end;
+        tk_close(id);
+    }
+    const uint32_t id = tk_open(tk_build_at3p(0x800u));
+    ok = ok && id < 8u && tk_call(NID_SCE_ATRAC_GET_SOUND_SAMPLE, id, TK_OUT, TK_OUT + 4u, TK_OUT + 8u) == 0u &&
+         MEM_R32(TK_OUT + 4u) == 0xffffffffu && MEM_R32(TK_OUT + 8u) == 0xffffffffu;
+    expect(ok, "#5686: sceAtracGetSoundSample gives the recorded loop points, -1 only without a loop");
+    tk_close(id);
+}
+
+extern int sr_hle_test_atrac_second_buffer(uint32_t id, uint32_t *addr, uint32_t *size);
+/* The second buffer (second/needed, getinfo and setbuffer): only a stream that goes on after its
+ * loop end needs one. */
+static void test_atrac_second_buffer_5686(void) {
+    enum { NEEDED = NID_SCE_ATRAC_IS_SECOND_BUFFER_NEEDED, SECOND = 0x081a0000u, NOT_NEEDED = 0x80630022u,
+           TOO_SMALL = ATRAC_ERROR_SIZE_TOO_SMALL, NO_TRACK = 0x80630010u };
+    static const struct { uint32_t start, end, whole, needed, pos, bytes, size, set; const char *what; } rows[] = {
+        {0u, 0u, 1u, 0u, 0u, 0u, 0u, TOO_SMALL, "#5686: a whole track needs no second buffer"},
+        {0u, 0u, 0u, 0u, 0u, 0u, 0x1000u, NOT_NEEDED, "#5686: nor a stream without a loop"},
+        {2048u, 249548u, 0u, 0u, 0u, 0u, 0x1000u, NOT_NEEDED, "#5686: nor one that loops at its end"},
+        {200000u, 249548u, 0u, 0u, 0u, 0u, 0x1000u, NOT_NEEDED, "#5686: nor one with a late loop to its end"},
+        {2048u, 200000u, 0u, 1u, 0x9094u, 0x24b8u, 0x1000u, 0u, "#5686: a loop in the middle needs it"},
+        {2048u, 200335u, 0u, 1u, 0x9094u, 0x24b8u, 0x467u, TOO_SMALL, "#5686: loop end 200335, a buffer one byte short of three frames"},
+        {2048u, 200336u, 0u, 1u, 0x920cu, 0x2340u, 0x468u, 0u, "#5686: loop end 200336, a buffer of three frames"},
+        {2048u, 247500u, 0u, 1u, 0xb3d4u, 0x178u, 0x177u, TOO_SMALL, "#5686: one frame after the loop, a buffer one byte short of it"},
+        {2048u, 247500u, 0u, 1u, 0xb3d4u, 0x178u, 0x178u, 0u, "#5686: one frame after the loop, a buffer of one frame"},
+        {2048u, 249540u, 0u, 1u, 0xb54cu, 0u, 0u, 0u, "#5686: no frame after the loop, an empty buffer"},
+    };
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
+        uint32_t size = tk_build_at3p(0x800u);
+        if (rows[r].end) size = tk_add_loop(size, 88u, rows[r].start, rows[r].end);
+        const uint32_t id = tk_open(rows[r].whole ? size : 0x5a84u);
+        MEM_W32(TK_OUT, 0xdeadbeefu);
+        MEM_W32(TK_OUT + 4u, 0xdeadbeefu);
+        const int ok = id < 8u && tk_call(NEEDED, id, 0u, 0u, 0u) == rows[r].needed &&
+                       tk_call(TK_SECOND_INFO, id, TK_OUT, TK_OUT + 4u, 0u) == (rows[r].needed ? 0u : NOT_NEEDED) &&
+                       MEM_R32(TK_OUT) == rows[r].pos && MEM_R32(TK_OUT + 4u) == rows[r].bytes &&
+                       tk_call(TK_SECOND_SET, id, SECOND, rows[r].size, 0u) == rows[r].set &&
+                       tk_call(NEEDED, id, 0u, 0u, 0u) == rows[r].needed;
+        expect(ok, rows[r].what);
+        tk_close(id);
+    }
+    /* An accepted buffer is retained and published in the guest context; a null one is accepted and
+     * leaves none. */
+    (void)tk_add_loop(tk_build_at3p(0x800u), 88u, 2048u, 200000u);
+    uint32_t id = tk_open(0x5a84u), at = 0u, bytes = 0u;
+    const uint32_t info = tk_call(0x231fc6b7u /* _sceAtracGetContextAddress */, id, 0u, 0u, 0u) + 0x80u;
+    expect(id < 8u && tk_call(TK_SECOND_SET, id, SECOND, 0x24b8u, 0u) == 0u &&
+               sr_hle_test_atrac_second_buffer(id, &at, &bytes) == 1 && at == SECOND && bytes == 0x24b8u &&
+               MEM_R32(info + 0x3cu) == SECOND && MEM_R32(info + 0x44u) == 0x24b8u &&
+               tk_call(TK_SECOND_SET, id, 0u, 0x24b8u, 0u) == 0u &&
+               MEM_R32(info + 0x3cu) == 0u && MEM_R32(info + 0x44u) == 0u,
+           "#5686: an accepted second buffer is written to the context, and a null one clears it");
+    tk_close(id);
+    id = tk_call(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3PLUS, 0u, 0u, 0u);
+    expect(id < 8u && tk_call(NEEDED, id, 0u, 0u, 0u) == NO_TRACK &&
+               tk_call(TK_SECOND_INFO, id, TK_OUT, TK_OUT + 4u, 0u) == NO_TRACK &&
+               tk_call(TK_SECOND_SET, id, SECOND, 0u, 0u) == NO_TRACK,
+           "#5686: the second-buffer calls answer 0x80630010 on an ID with no track");
+    tk_close(id);
 }
 
 static void test_at3_synthetic_decode_bookkeeping(void) {
@@ -54504,7 +55839,7 @@ static void test_td24c_atrac_info_batch(void) {
                "prefix fixture releases its ATRAC context");
     }
 
-    /* ---- 3. streamed prefix: second buffer needed until the file is fed ---- */
+    /* ---- 3. streamed prefix ---- */
     {
         atring_build_header();
         /* Pin the declared rate so the bitrate leg reads a known value. */
@@ -54524,16 +55859,15 @@ static void test_td24c_atrac_info_batch(void) {
         expect(td24b_dispatch4(NID_SCE_ATRAC_GET_BITRATE, id, TD24C_OUT, 0u, 0u) == 0u &&
                    MEM_R32(TD24C_OUT) == 128u,
                "sceAtracGetBitrate reports the streamed header rate");
-        expect(td24b_dispatch4(NID_SCE_ATRAC_IS_SECOND_BUFFER_NEEDED, id, 0u, 0u, 0u) == 1u,
-               "a streamed track with unfed file bytes needs its second buffer");
-        /* Feed the remainder of the synthetic file, then reconfigure with the
-         * whole file: nothing remains unfed, so the signal must clear. */
+        expect(td24b_dispatch4(NID_SCE_ATRAC_IS_SECOND_BUFFER_NEEDED, id, 0u, 0u, 0u) == 0u,
+               "a streamed track without a loop needs no second buffer while file bytes are unfed (#5686)");
+        /* Reconfigure with the whole file. */
         for (uint32_t f = AT_BUFSIZE; f < AT_FILESIZE; f++)
             g_mem[AT_RINGBASE - 0x08000000u + f] = atring_file_byte(f);
         expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id, AT_RINGBASE, AT_FILESIZE, 0u) == 0u,
                "streamed fixture re-feeds the complete synthetic file");
         expect(td24b_dispatch4(NID_SCE_ATRAC_IS_SECOND_BUFFER_NEEDED, id, 0u, 0u, 0u) == 0u,
-               "a fully fed track clears the second-buffer signal");
+               "a fully fed track needs no second buffer");
         expect(td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u) == 0u,
                "streamed fixture releases its ATRAC context");
     }
@@ -55158,12 +56492,9 @@ static void test_atrac_guest_context_322(void) {
     MEM_W32(info + 0x28u, 0u);
 
     /* The second buffer. */
-    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_SECOND_BUFFER, id, SECOND, 0x800u, 0u) == 0u &&
-               MEM_R32(info + 0x3cu) == SECOND && MEM_R32(info + 0x44u) == 0x800u,
-           "sceAtracSetSecondBuffer is written to secondBuffer and secondBufferByte");
-    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_SECOND_BUFFER, id, 0u, 0u, 0u) == 0u &&
+    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_SECOND_BUFFER, id, SECOND, 0x800u, 0u) == 0x80630022u &&
                MEM_R32(info + 0x3cu) == 0u && MEM_R32(info + 0x44u) == 0u,
-           "clearing the second buffer clears it in the context");
+           "a second buffer the stream does not need is refused and not written to the context (#5686)");
 
     /* DecodeData publishes too: a field that is not read back is the library's again, and a
      * context the game only wrote such fields into still decodes. */
@@ -55769,25 +57100,18 @@ static void test_td24d_hle_batch(void) {
     expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, atrac_id, TD24D_TRACK, TD24D_TRACK_SZ, 0u) == 0u,
            "sceAtracSetData feeds synthetic track");
 
-    /* SetSecondBuffer: null buffer with non-zero size rejected */
+    /* SetSecondBuffer: the size is checked first, then whether the track needs a second buffer
+     * (#5686). A track that takes one is in test_atrac_second_buffer_5686. */
     expect(td24b_dispatch4(NID_SCE_ATRAC_SET_SECOND_BUFFER, atrac_id, 0u, 0x100u, 0u) ==
                ATRAC_ERROR_SIZE_TOO_SMALL,
-           "sceAtracSetSecondBuffer rejects null buffer with nonzero size");
-
-    /* SetSecondBuffer: valid buffer retained */
-    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_SECOND_BUFFER, atrac_id, TD24D_2ND_BUF, 0x200u, 0u) == 0u,
-           "sceAtracSetSecondBuffer accepts valid buffer");
-    uint32_t ret_buf = 0, ret_sz = 0;
-    expect(sr_hle_test_atrac_second_buffer(atrac_id, &ret_buf, &ret_sz) == 1 &&
-               ret_buf == TD24D_2ND_BUF && ret_sz == 0x200u,
-           "retained second buffer matches set arguments");
-
-    /* Clear second buffer with (0, 0) */
-    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_SECOND_BUFFER, atrac_id, 0u, 0u, 0u) == 0u,
-           "sceAtracSetSecondBuffer clears with (0, 0)");
+           "sceAtracSetSecondBuffer rejects a size below three frames");
+    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_SECOND_BUFFER, atrac_id, TD24D_2ND_BUF, 0x1000u, 0u) ==
+               0x80630022u,
+           "sceAtracSetSecondBuffer refuses a buffer a whole track does not need");
+    uint32_t ret_buf = 1u, ret_sz = 1u;
     expect(sr_hle_test_atrac_second_buffer(atrac_id, &ret_buf, &ret_sz) == 1 &&
                ret_buf == 0u && ret_sz == 0u,
-           "cleared second buffer retained as zero");
+           "a refused second buffer is not retained");
 
     /* GetSecondBufferInfo: non-streamed-loop context reports SECOND_BUFFER_NOT_NEEDED (0x80630022) */
     MEM_W32(TD24D_ATRAC_OUT, 0xdeadbeefu);
@@ -87234,6 +88558,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_enqueue_busy_uses_the_paused_resume_address();
     test_ge_signal_jump_call_ret();
     test_ge_signal_handler_dispatch();
+    test_ge_list_call_depth();
     test_ge_list_call_ret_faults_and_long_runs();
     test_ge_block_transfer_unmeasured_stride_is_named();
     test_ge_stopped_run_keeps_the_list_totals();
@@ -87350,6 +88675,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_host_hold_is_per_channel();
     test_audio_host_hold_follows_the_device();
     test_audio_host_hold_is_off_under_the_deterministic_clock();
+    test_audio_output_returns_with_one_block_left();
+    test_audio_reserve_grows_with_a_late_wake();
     test_audio_host_hold_stays_out_of_fast_forward();
     test_audio_host_hold_is_in_the_psmf_lead();
     test_audio_output_telemetry_counts_guest_frames();
@@ -87387,6 +88714,9 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ge_weight_cells_match_psp();
     test_ge_alpha_only_clear_keeps_colour_under_dither();
     test_ge_depth_bounds_and_through_z_match_psp();
+    test_ge_region_end_and_planes_match_psp();
+    test_ge_region_end_beside_bounding_box_and_replay();
+    test_ge_shape_inputs_match_psp_recordings();
     test_ge_mip_cells_software_contract();
     test_ge_mip_cells_match_psp();
     test_ge_clut_mip_cells_match_psp();
@@ -87583,6 +88913,20 @@ static int hle_selftest_main(int argc, char **argv) {
     test_mp3_low_level();
     test_at3_synthetic_decode_bookkeeping();
     test_atrac_mono_track_decodes_stereo();
+    test_atrac3plus_start_and_end_5685();
+    test_atrac3plus_seek_5685();
+    test_atrac3plus_stream_loop_5634();
+    test_at3_seek_and_loop_sound_5634();
+    test_at3_data_runs_out_5432();
+    test_at3_loop_count_change_5634();
+    test_at3_loop_and_seek_model_5634();
+    test_at3_loop_fed_late_5634();
+    test_atrac3plus_loop_after_end_5685();
+    test_atrac3plus_data_overrun_5432();
+    test_at3_largest_sample_count_5432();
+    test_atrac_start_rules_5685();
+    test_atrac3plus_queries_5685();
+    test_atrac_second_buffer_5686();
     test_at3_set_data_delay_2048_1096();
     test_atrac_set_entry_points_1379();
     test_atrac_aa3_and_reinit_1379();
