@@ -237,13 +237,14 @@ running build's card is the one page that opens elsewhere: it follows its newest
 
 A button whose action can't be undone carries `NK_UI_BUTTON_FINAL` (#4318): it counts only a press that began once it
 had been on the screen for a second (`NK_UI_FINAL_WAIT_S`), from the pointer, a finger, the keyboard and a controller
-alike. A question's answer can lie where the button that opened it was, so the second click of a double click would
-give it. An earlier press does nothing, and one held from before does not count when it is let go. The button looks as
-it always does, and Cancel or Back answers at once. DELETE EVERYTHING, REMOVE (from the library), REMOVE FONTS, REMOVE
-TOOLS, CLEAR SHARED LIBRARY CACHE, STOP GAME, QUIT and the pause menu's quit question have it, and so has RESET AND KEEP A
-BACKUP, which moves all the user's data away. Every other `DANGER` button stands in
-`FinalButtonSourceTests` (`tests/native/test_player_ui.py`) with the reason why it needs none. What keeps a backup of one game's saves, such as REPLACE and
-RESTORE on the Saves card, does not.
+alike, so that nobody gives such an answer before they could read the question. An earlier press does nothing, and one
+held from before does not count when it is let go. The button looks as it always does, and Cancel or Back answers at
+once. A host that draws only when something changes says how late it is with `nk_ui_input_read`. DELETE EVERYTHING,
+REMOVE (from the library), REMOVE FONTS, REMOVE TOOLS, CLEAR SHARED LIBRARY CACHE, STOP GAME, QUIT and the pause
+menu's quit question have it, and so has RESET AND KEEP A BACKUP, which moves all the user's data away. Every other
+`DANGER` button stands in `FinalButtonSourceTests` (`tests/native/test_player_ui.py`) with the reason why it needs
+none.
+
 Page Up and Page Down (the pad's triggers) scroll a card page's card where the page has no other use for them.
 
 The pad's right stick scrolls without moving focus, up to 1200 px a second in proportion to the push
