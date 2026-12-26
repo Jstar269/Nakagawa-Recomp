@@ -113,6 +113,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_USER_MISC 231
 #define HLE_CASE_UTILITY_ARGS 232
 #define HLE_CASE_IMPOSE_LANGUAGE 233
+#define HLE_CASE_UTILITY_BUSY 234
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -270,6 +271,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-impose-language"
 #define HLE_TEST_ID "PSP-HLE-IMPOSE-LANG-001"
 #define HLE_LOG "host0:/hle_impose_language_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY
+#define HLE_CAMPAIGN_ID "hle-utility-busy"
+#define HLE_TEST_ID "PSP-HLE-UTILITY-BUSY-001"
+#define HLE_LOG "host0:/hle_utility_busy_log.txt"
 #else
 #error probe_hle_measure.c has no family for this PSP_ORACLE_CASE
 #endif
@@ -8448,9 +8453,10 @@ static int hle_run(void)
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_NET_ARGS || PSP_ORACLE_CASE == HLE_CASE_USER_MISC || \
-    PSP_ORACLE_CASE == HLE_CASE_UTILITY_ARGS || PSP_ORACLE_CASE == HLE_CASE_IMPOSE_LANGUAGE
+    PSP_ORACLE_CASE == HLE_CASE_UTILITY_ARGS || PSP_ORACLE_CASE == HLE_CASE_IMPOSE_LANGUAGE || \
+    PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY
 
-/* #6094: four cases that share one way to run. The calls run on a worker thread, and the main
+/* #6094: five cases that share one way to run. The calls run on a worker thread, and the main
    thread waits for it with a timeout, so a call that never returns ends the case and is named by the
    last step marker. Every row is written as soon as its calls are done. Rows that were not reached are
    written as SKIP by the main thread, so the shape is fixed. Rows hold raw return words. */
@@ -8472,8 +8478,7 @@ static void hle_arg_row(const HleArgRow *rows, uint32_t result, const uint32_t *
 
 static void hle_arg_skip_to(const HleArgRow *rows, uint32_t end)
 {
-    while (s_arg_next < end) {
-        const uint32_t index = s_arg_next;
+    for (uint32_t index = s_arg_next; index < end; index++) {
         s_arg_next = index + 1u;
         hle_skip(rows[index].case_id, rows[index].words);
     }
@@ -8622,16 +8627,18 @@ static void hle_net_handler_3(int event, int error, void *arg) { (void)event; (v
 static void hle_net_handler_4(int event, int error, void *arg) { (void)event; (void)error; (void)arg; }
 static uint32_t s_net_args[6];
 
-static uint32_t hle_net_add(sceNetAdhocctlHandler handler, uint32_t n)
+static uint32_t hle_net_add(const char *step, sceNetAdhocctlHandler handler, uint32_t n)
 {
+    hle_step(step);
     return (uint32_t)sceNetAdhocctlAddHandler(handler, &s_net_args[n]);
 }
 
-static uint32_t hle_net_ctl_init(int stack, int priority, int type)
+static uint32_t hle_net_ctl_init(const char *step, int stack, int priority, int type)
 {
     memset(&s_net_product, 0, sizeof(s_net_product));
     s_net_product.unknown = type;
     memcpy(s_net_product.product, "NKOR00000", sizeof(s_net_product.product));
+    hle_step(step);
     const uint32_t rc = (uint32_t)sceNetAdhocctlInit(stack, priority, &s_net_product);
     if (rc == 0u) {
         s_net_ctl = 1;
@@ -8639,8 +8646,9 @@ static uint32_t hle_net_ctl_init(int stack, int priority, int type)
     return rc;
 }
 
-static uint32_t hle_net_ctl_term(void)
+static uint32_t hle_net_ctl_term(const char *step)
 {
+    hle_step(step);
     const uint32_t rc = (uint32_t)sceNetAdhocctlTerm();
     if (rc == 0u) {
         s_net_ctl = 0;
@@ -8728,8 +8736,7 @@ static int hle_net_measure(SceSize args, void *argp)
     }
 
     int state = (int)HLE_SENTINEL;
-    hle_step("netarg-add-before-init");
-    w[0] = hle_net_add(hle_net_handler_0, 0u);
+    w[0] = hle_net_add("netarg-add-before-init", hle_net_handler_0, 0u);
     hle_step("netarg-delete-before-init");
     w[1] = (uint32_t)sceNetAdhocctlDelHandler(0);
     hle_step("netarg-state-before-init");
@@ -8741,11 +8748,9 @@ static int hle_net_measure(SceSize args, void *argp)
     for (uint32_t i = 0; i < HLE_NET_INITS; i++) {
         static char step[32];
         snprintf(step, sizeof(step), "netarg-initargs-%u", (unsigned)i);
-        hle_step(step);
-        w[i] = hle_net_ctl_init(k_net_init[i].stack, k_net_init[i].priority, k_net_init[i].type);
+        w[i] = hle_net_ctl_init(step, k_net_init[i].stack, k_net_init[i].priority, k_net_init[i].type);
         if (s_net_ctl) {
-            hle_step("netarg-initargs-term");
-            if (hle_net_ctl_term() != 0u) {
+            if (hle_net_ctl_term("netarg-initargs-term") != 0u) {
                 hle_arg_fill(&w[i + 1u], HLE_NET_INITS - 1u - i);
                 hle_arg_row(k_net_rows, w[0], w);
                 return 0;
@@ -8755,8 +8760,7 @@ static int hle_net_measure(SceSize args, void *argp)
     hle_arg_row(k_net_rows, w[0], w);
 
     hle_arg_fill(w, 2u);
-    hle_step("netarg-ctl-init");
-    w[0] = hle_net_ctl_init(HLE_NET_STACK, HLE_NET_PRIORITY, 0);
+    w[0] = hle_net_ctl_init("netarg-ctl-init", HLE_NET_STACK, HLE_NET_PRIORITY, 0);
     if (s_net_ctl) {
         hle_step("netarg-ctl-init-again");
         w[1] = (uint32_t)sceNetAdhocctlInit(HLE_NET_STACK, HLE_NET_PRIORITY, &s_net_product);
@@ -8766,14 +8770,12 @@ static int hle_net_measure(SceSize args, void *argp)
         return 0;
     }
 
-    hle_step("netarg-handlers");
-    w[0] = hle_net_add(hle_net_handler_0, 0u);
-    w[1] = hle_net_add(hle_net_handler_1, 1u);
-    w[2] = hle_net_add(hle_net_handler_2, 2u);
-    w[3] = hle_net_add(hle_net_handler_3, 3u);
-    w[4] = hle_net_add(hle_net_handler_4, 4u);
-    hle_step("netarg-handler-null");
-    w[5] = hle_net_add(NULL, 5u);
+    w[0] = hle_net_add("netarg-handler-0", hle_net_handler_0, 0u);
+    w[1] = hle_net_add("netarg-handler-1", hle_net_handler_1, 1u);
+    w[2] = hle_net_add("netarg-handler-2", hle_net_handler_2, 2u);
+    w[3] = hle_net_add("netarg-handler-3", hle_net_handler_3, 3u);
+    w[4] = hle_net_add("netarg-handler-4", hle_net_handler_4, 4u);
+    w[5] = hle_net_add("netarg-handler-null", NULL, 5u);
     hle_arg_row(k_net_rows, w[0], w);
 
     hle_step("netarg-delete-unknown");
@@ -8784,18 +8786,15 @@ static int hle_net_measure(SceSize args, void *argp)
     w[3] = (uint32_t)sceNetAdhocctlDelHandler(1);
     hle_step("netarg-delete-1-again");
     w[4] = (uint32_t)sceNetAdhocctlDelHandler(1);
-    hle_step("netarg-add-after-delete");
-    w[5] = hle_net_add(hle_net_handler_4, 4u);
+    w[5] = hle_net_add("netarg-add-after-delete", hle_net_handler_4, 4u);
     hle_step("netarg-delete-0-2");
     w[6] = (uint32_t)sceNetAdhocctlDelHandler(0);
     w[7] = (uint32_t)sceNetAdhocctlDelHandler(2);
-    hle_step("netarg-add-after-two");
-    w[8] = hle_net_add(hle_net_handler_0, 0u);
+    w[8] = hle_net_add("netarg-add-after-two", hle_net_handler_0, 0u);
     hle_arg_row(k_net_rows, w[3], w);
 
     state = (int)HLE_SENTINEL;
-    hle_step("netarg-term-held");
-    w[0] = hle_net_ctl_term();
+    w[0] = hle_net_ctl_term("netarg-term-held");
     if (w[0] != 0u) {
         hle_arg_fill(&w[1], 5u);
         hle_arg_row(k_net_rows, w[0], w);
@@ -8803,8 +8802,7 @@ static int hle_net_measure(SceSize args, void *argp)
     }
     hle_step("netarg-term-again");
     w[1] = (uint32_t)sceNetAdhocctlTerm();
-    hle_step("netarg-add-after-term");
-    w[2] = hle_net_add(hle_net_handler_0, 0u);
+    w[2] = hle_net_add("netarg-add-after-term", hle_net_handler_0, 0u);
     hle_step("netarg-delete-after-term");
     w[3] = (uint32_t)sceNetAdhocctlDelHandler(0);
     hle_step("netarg-state-after-term");
@@ -8813,19 +8811,16 @@ static int hle_net_measure(SceSize args, void *argp)
     hle_arg_row(k_net_rows, w[0], w);
 
     hle_arg_fill(w, 5u);
-    hle_step("netarg-reinit");
-    w[0] = hle_net_ctl_init(HLE_NET_STACK, HLE_NET_PRIORITY, 0);
+    w[0] = hle_net_ctl_init("netarg-reinit", HLE_NET_STACK, HLE_NET_PRIORITY, 0);
     if (s_net_ctl) {
         hle_step("netarg-reinit-delete-0");
         w[1] = (uint32_t)sceNetAdhocctlDelHandler(0);
-        hle_step("netarg-reinit-add");
-        w[2] = hle_net_add(hle_net_handler_0, 0u);
+        w[2] = hle_net_add("netarg-reinit-add", hle_net_handler_0, 0u);
         if ((int)w[2] >= 0) {
             hle_step("netarg-reinit-delete");
             w[3] = (uint32_t)sceNetAdhocctlDelHandler((int)w[2]);
         }
-        hle_step("netarg-reinit-term");
-        w[4] = hle_net_ctl_term();
+        w[4] = hle_net_ctl_term("netarg-reinit-term");
     }
     hle_arg_row(k_net_rows, w[0], w);
     if (s_net_ctl) {
@@ -8836,11 +8831,9 @@ static int hle_net_measure(SceSize args, void *argp)
     static const char *const type_steps[3] = {"netarg-type-1", "netarg-type-2", "netarg-type-m1"};
     hle_arg_fill(w, 6u);
     for (uint32_t i = 0; i < 3u && !s_net_ctl; i++) {
-        hle_step(type_steps[i]);
-        w[i * 2u] = hle_net_ctl_init(HLE_NET_STACK, HLE_NET_PRIORITY, types[i]);
+        w[i * 2u] = hle_net_ctl_init(type_steps[i], HLE_NET_STACK, HLE_NET_PRIORITY, types[i]);
         if (s_net_ctl) {
-            hle_step("netarg-type-term");
-            w[i * 2u + 1u] = hle_net_ctl_term();
+            w[i * 2u + 1u] = hle_net_ctl_term("netarg-type-term");
         }
     }
     hle_arg_row(k_net_rows, w[0], w);
@@ -8854,8 +8847,7 @@ static int hle_net_teardown(SceSize args, void *argp)
     uint32_t w[4];
     hle_arg_fill(w, 4u);
     if (s_net_ctl) {
-        hle_step("netarg-teardown-ctl");
-        (void)hle_net_ctl_term();
+        (void)hle_net_ctl_term("netarg-teardown-ctl");
     }
     if (!s_net_ctl) {
         if (s_net_adhoc_inited) {
@@ -8923,6 +8915,10 @@ static int hle_run(void)
 
 #define HLE_MISC_WAIT_US 40000000u
 #define HLE_MISC_DIR "ms0:/NKRENAME1"
+#define HLE_MISC_A HLE_MISC_DIR "/A.BIN"
+#define HLE_MISC_B HLE_MISC_DIR "/B.BIN"
+#define HLE_MISC_C HLE_MISC_DIR "/C.BIN"
+#define HLE_MISC_D HLE_MISC_DIR "/D.BIN"
 
 static const HleArgRow k_misc_rows[] = {
     {"misc-psid", 4u}, {"misc-printf", 3u}, {"misc-time", 9u}, {"misc-rename", 9u},
@@ -8974,6 +8970,7 @@ static void hle_misc_time(void)
     w[2] = (uint32_t)tv.tv_sec - (uint32_t)now <= 1u ? 1u : 0u;
     w[3] = (uint32_t)tv.tv_usec < 1000000u ? 1u : 0u;
     w[4] = (tz.words[0] != HLE_SENTINEL || tz.words[1] != HLE_SENTINEL) ? 1u : 0u;
+    hle_step("misc-clock");
     const uint32_t clock0 = (uint32_t)sceKernelLibcClock(), sys0 = sceKernelGetSystemTimeLow();
     (void)sceKernelDelayThread(HLE_DELAY_US);
     const uint32_t clock1 = (uint32_t)sceKernelLibcClock(), sys1 = sceKernelGetSystemTimeLow();
@@ -8993,10 +8990,11 @@ static uint32_t hle_misc_make(const char *path)
     return (uint32_t)sceIoClose(fd);
 }
 
-static uint32_t hle_misc_stat(const char *path)
+static uint32_t hle_misc_stat(const char *step, const char *path)
 {
     SceIoStat st;
     memset(&st, 0, sizeof(st));
+    hle_step(step);
     return (uint32_t)sceIoGetstat(path, &st);
 }
 
@@ -9010,24 +9008,29 @@ static void hle_misc_rename(void)
         return;
     }
     hle_step("misc-rename-files");
-    w[1] = hle_misc_make(HLE_MISC_DIR "/A.BIN");
-    w[2] = hle_misc_make(HLE_MISC_DIR "/B.BIN");
+    w[1] = hle_misc_make(HLE_MISC_A);
+    w[2] = hle_misc_make(HLE_MISC_B);
     hle_step("misc-rename-free");
-    w[3] = (uint32_t)sceIoRename(HLE_MISC_DIR "/A.BIN", HLE_MISC_DIR "/C.BIN");
+    w[3] = (uint32_t)sceIoRename(HLE_MISC_A, HLE_MISC_C);
     hle_step("misc-rename-taken");
-    w[4] = (uint32_t)sceIoRename(HLE_MISC_DIR "/C.BIN", HLE_MISC_DIR "/B.BIN");
+    w[4] = (uint32_t)sceIoRename(HLE_MISC_C, HLE_MISC_B);
     hle_step("misc-rename-missing");
     w[5] = (uint32_t)sceIoRename(HLE_MISC_DIR "/NONE.BIN", HLE_MISC_DIR "/E.BIN");
     hle_step("misc-rename-elsewhere");
-    w[6] = (uint32_t)sceIoRename(HLE_MISC_DIR "/C.BIN", "ms0:/NKRENAME2/D.BIN");
-    w[7] = hle_misc_stat(HLE_MISC_DIR "/D.BIN");
-    w[8] = hle_misc_stat(HLE_MISC_DIR "/C.BIN");
+    w[6] = (uint32_t)sceIoRename(HLE_MISC_C, "ms0:/NKRENAME2/D.BIN");
+    w[7] = hle_misc_stat("misc-rename-stat-new", HLE_MISC_D);
+    w[8] = hle_misc_stat("misc-rename-stat-old", HLE_MISC_C);
     hle_arg_row(k_misc_rows, w[3], w);
     hle_step("misc-rename-cleanup");
-    w[0] = (uint32_t)sceIoRemove((int)w[7] >= 0 ? HLE_MISC_DIR "/D.BIN" : HLE_MISC_DIR "/C.BIN");
-    w[1] = (uint32_t)sceIoRemove(HLE_MISC_DIR "/B.BIN");
+    if ((int)w[7] >= 0) {
+        w[0] = (uint32_t)sceIoRemove(HLE_MISC_D);
+    } else {
+        w[0] = (uint32_t)sceIoRemove(HLE_MISC_C);
+    }
+    w[1] = (uint32_t)sceIoRemove(HLE_MISC_B);
+    hle_step("misc-rename-rmdir");
     w[2] = (uint32_t)sceIoRmdir(HLE_MISC_DIR);
-    w[3] = hle_misc_stat(HLE_MISC_DIR);
+    w[3] = hle_misc_stat("misc-rename-stat-folder", HLE_MISC_DIR);
     hle_arg_row(k_misc_rows, w[2], w);
 }
 
@@ -9329,6 +9332,232 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_UTILITY_ARGS */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY
+
+/* #6094: what the other five dialogs answer while a savedata dialog is active, and after it. The
+   runtime refuses them all as PSPAutotests recorded for the message and game sharing dialogs; for the
+   keyboard, netconf and gamedata install that is an assumption. The active dialog is the one that
+   hle-savedata-getsize (104) measured: mode GETSIZE for a save that does not exist, which shows
+   nothing, waits for nobody and writes nothing (statuses 1, 2, 3, 0).
+
+   The other dialogs get only an InitStart with the size 0x10, which none accepts, so none can open
+   whichever is checked first: the size or the active dialog. An InitStart that returns 0 all the same
+   ends the measuring, as in hle-utility-args.
+
+   Rows, for the states init, running, finished and after, each the first time it is seen:
+   - utilbusy-<state>-<dialog> (6), for msg, osk, netconf, gamedata and sharing: savedata's GetStatus;
+     the dialog's InitStart, GetStatus, Update(1) and ShutdownStart (the last two only in finished and
+     after, HLE_SENTINEL before); savedata's GetStatus again.
+   - utilbusy-<state>-savedata (3): savedata's GetStatus, a second InitStart with the size 0x10, and
+     GetStatus.
+   A state that was not seen, or was over before its rows, is SKIP.
+   - utilbusy-dialog (8), last: a stat of the save's folder before; InitStart; the statuses seen, one
+     digit each; the polls; ShutdownStart; the common result word; the last status; a stat after. */
+
+#define HLE_UB_WAIT_US 60000000u
+#define HLE_UB_POLL_VBLANKS 1200u
+#define HLE_UB_BLOCK_BYTES 0x600u
+#define HLE_UB_SAVE_DIR "ms0:/PSP/SAVEDATA/NKPROBE01GETSIZE"
+#define HLE_UB_ABSENT 0x80010002u
+
+typedef struct HleUbDialog {
+    int (*init)(void *params);
+    int (*get_status)(void);
+    int (*update)(int);
+    int (*shutdown)(void);
+} HleUbDialog;
+
+int nkUtilSavedataInitStart(void *);
+int nkUtilSavedataGetStatus(void);
+int nkUtilSavedataUpdate(int);
+int nkUtilSavedataShutdownStart(void);
+int nkUtilMsgDialogInitStart(void *);
+int nkUtilMsgDialogGetStatus(void);
+int nkUtilMsgDialogUpdate(int);
+int nkUtilMsgDialogShutdownStart(void);
+int nkUtilOskInitStart(void *);
+int nkUtilOskGetStatus(void);
+int nkUtilOskUpdate(int);
+int nkUtilOskShutdownStart(void);
+int nkUtilNetconfInitStart(void *);
+int nkUtilNetconfGetStatus(void);
+int nkUtilNetconfUpdate(int);
+int nkUtilNetconfShutdownStart(void);
+int nkUtilGamedataInstallInitStart(void *);
+int nkUtilGamedataInstallGetStatus(void);
+int nkUtilGamedataInstallUpdate(int);
+int nkUtilGamedataInstallShutdownStart(void);
+int nkUtilGameSharingInitStart(void *);
+int nkUtilGameSharingGetStatus(void);
+int nkUtilGameSharingUpdate(int);
+int nkUtilGameSharingShutdownStart(void);
+
+#define HLE_UB_OTHERS 5u
+static const HleUbDialog k_ub_others[HLE_UB_OTHERS] = {
+    {nkUtilMsgDialogInitStart, nkUtilMsgDialogGetStatus, nkUtilMsgDialogUpdate,
+     nkUtilMsgDialogShutdownStart},
+    {nkUtilOskInitStart, nkUtilOskGetStatus, nkUtilOskUpdate, nkUtilOskShutdownStart},
+    {nkUtilNetconfInitStart, nkUtilNetconfGetStatus, nkUtilNetconfUpdate, nkUtilNetconfShutdownStart},
+    {nkUtilGamedataInstallInitStart, nkUtilGamedataInstallGetStatus, nkUtilGamedataInstallUpdate,
+     nkUtilGamedataInstallShutdownStart},
+    {nkUtilGameSharingInitStart, nkUtilGameSharingGetStatus, nkUtilGameSharingUpdate,
+     nkUtilGameSharingShutdownStart},
+};
+
+/* Per state: the five others, then savedata itself. */
+static const HleArgRow k_ub_rows[] = {
+    {"utilbusy-init-msg", 6u}, {"utilbusy-init-osk", 6u}, {"utilbusy-init-netconf", 6u},
+    {"utilbusy-init-gamedata", 6u}, {"utilbusy-init-sharing", 6u}, {"utilbusy-init-savedata", 3u},
+    {"utilbusy-running-msg", 6u}, {"utilbusy-running-osk", 6u}, {"utilbusy-running-netconf", 6u},
+    {"utilbusy-running-gamedata", 6u}, {"utilbusy-running-sharing", 6u}, {"utilbusy-running-savedata", 3u},
+    {"utilbusy-finished-msg", 6u}, {"utilbusy-finished-osk", 6u}, {"utilbusy-finished-netconf", 6u},
+    {"utilbusy-finished-gamedata", 6u}, {"utilbusy-finished-sharing", 6u},
+    {"utilbusy-finished-savedata", 3u},
+    {"utilbusy-after-msg", 6u}, {"utilbusy-after-osk", 6u}, {"utilbusy-after-netconf", 6u},
+    {"utilbusy-after-gamedata", 6u}, {"utilbusy-after-sharing", 6u}, {"utilbusy-after-savedata", 3u},
+    {"utilbusy-dialog", 8u},
+};
+#define HLE_UB_ROWS ((uint32_t)(sizeof(k_ub_rows) / sizeof(k_ub_rows[0])))
+#define HLE_UB_STATE_ROWS (HLE_UB_OTHERS + 1u)
+
+static uint32_t s_ub_block[HLE_UB_BLOCK_BYTES / 4u] __attribute__((aligned(64)));
+static uint32_t s_ub_size_info[16] __attribute__((aligned(64)));
+static uint32_t s_ub_refused[16] __attribute__((aligned(64)));
+static volatile int s_ub_active;     /* savedata's dialog was started and has not reached NONE */
+static volatile int s_ub_opened;     /* an InitStart that had to be refused returned 0 */
+static uint32_t s_ub_dialog[8];
+
+/* The rows of state `n` (0 init, 1 running, 2 finished, 3 after). */
+static void hle_ub_state(uint32_t n)
+{
+    const uint32_t first = n * HLE_UB_STATE_ROWS;
+    hle_arg_skip_to(k_ub_rows, first);
+    for (uint32_t i = 0; i < HLE_UB_OTHERS && !s_ub_opened; i++) {
+        const HleUbDialog *d = &k_ub_others[i];
+        uint32_t w[6];
+        hle_arg_fill(w, 6u);
+        hle_step(k_ub_rows[first + i].case_id);
+        w[0] = (uint32_t)nkUtilSavedataGetStatus();
+        w[1] = (uint32_t)d->init(s_ub_refused);
+        if (w[1] == 0u) {
+            s_ub_opened = 1;
+        } else {
+            w[2] = (uint32_t)d->get_status();
+            if (n >= 2u) {
+                w[3] = (uint32_t)d->update(1);
+                w[4] = (uint32_t)d->shutdown();
+            }
+        }
+        w[5] = (uint32_t)nkUtilSavedataGetStatus();
+        hle_arg_row(k_ub_rows, w[1], w);
+    }
+    if (!s_ub_opened) {
+        uint32_t w[3];
+        hle_step(k_ub_rows[first + HLE_UB_OTHERS].case_id);
+        w[0] = (uint32_t)nkUtilSavedataGetStatus();
+        w[1] = (uint32_t)nkUtilSavedataInitStart(s_ub_refused);
+        w[2] = (uint32_t)nkUtilSavedataGetStatus();
+        s_ub_opened = w[1] == 0u;
+        hle_arg_row(k_ub_rows, w[1], w);
+    }
+}
+
+static uint32_t hle_ub_absent(const char *step)
+{
+    SceIoStat st;
+    memset(&st, 0, sizeof(st));
+    hle_step(step);
+    return (uint32_t)sceIoGetstat(HLE_UB_SAVE_DIR, &st);
+}
+
+/* The block of getsize-missing-empty in hle-savedata-getsize: mode GETSIZE, no file listed. */
+static void hle_ub_block(void)
+{
+    uint8_t *bytes = (uint8_t *)s_ub_block;
+    memset(s_ub_block, 0, sizeof(s_ub_block));
+    memset(s_ub_size_info, 0, sizeof(s_ub_size_info));
+    memset(s_ub_refused, 0, sizeof(s_ub_refused));
+    s_ub_refused[0] = 0x10u;
+    s_ub_block[0x00u / 4u] = HLE_UB_BLOCK_BYTES;
+    s_ub_block[0x04u / 4u] = 1u;               /* language: English */
+    s_ub_block[0x08u / 4u] = 1u;               /* cross accepts */
+    s_ub_block[0x0cu / 4u] = 17u;              /* the four thread priorities */
+    s_ub_block[0x10u / 4u] = 19u;
+    s_ub_block[0x14u / 4u] = 18u;
+    s_ub_block[0x18u / 4u] = 16u;
+    s_ub_block[0x1cu / 4u] = HLE_SENTINEL;     /* common result */
+    s_ub_block[0x30u / 4u] = 22u;              /* GETSIZE */
+    memcpy(bytes + 0x3cu, "NKPROBE01", sizeof("NKPROBE01"));
+    memcpy(bytes + 0x4cu, "GETSIZE", sizeof("GETSIZE"));
+    s_ub_block[0x5fcu / 4u] = (uint32_t)(uintptr_t)s_ub_size_info;
+    sceKernelDcacheWritebackAll();
+}
+
+static int hle_ub_measure(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    uint32_t *const w = s_ub_dialog;
+    w[0] = hle_ub_absent("utilbusy-save-before");
+    if (w[0] != HLE_UB_ABSENT) {
+        return 0;   /* somebody has a save of this name: nothing is asked about it */
+    }
+    hle_ub_block();
+    hle_step("utilbusy-initstart");
+    w[1] = (uint32_t)nkUtilSavedataInitStart(s_ub_block);
+    if (w[1] != 0u) {
+        return 0;
+    }
+    s_ub_active = 1;
+    uint32_t seen = 0u;
+    int ending = 0, last = -1;
+    for (uint32_t i = 0; i < HLE_UB_POLL_VBLANKS && s_ub_active; i++) {
+        const int status = nkUtilSavedataGetStatus();
+        w[3] = i + 1u;
+        w[6] = (uint32_t)status;
+        if (status != last) {
+            w[2] = (w[2] << 4) | (status >= 0 && status <= 4 ? (uint32_t)status : 0xEu);
+            last = status;
+        }
+        if (status >= 1 && status <= 3 && !s_ub_opened && !(seen & (1u << status))) {
+            seen |= 1u << status;
+            hle_ub_state((uint32_t)status - 1u);
+        }
+        if (status == 2) {
+            (void)nkUtilSavedataUpdate(1);
+        } else if (status == 3 && !ending) {
+            w[4] = (uint32_t)nkUtilSavedataShutdownStart();
+            ending = (int)w[4] >= 0;
+        } else if (status == 0 && ending) {
+            s_ub_active = 0;
+        }
+        (void)sceDisplayWaitVblankStart();
+    }
+    if (!s_ub_active && !s_ub_opened) {
+        hle_ub_state(3u);
+    }
+    w[5] = s_ub_block[0x1cu / 4u];
+    w[7] = hle_ub_absent("utilbusy-save-after");
+    return 0;
+}
+
+static int hle_run(void)
+{
+    hle_arg_fill(s_ub_dialog, 8u);
+    s_ub_dialog[2] = 0u;
+    const int measured = hle_arg_worker("nk_ub_measure", hle_ub_measure, HLE_UB_WAIT_US);
+    hle_arg_skip_to(k_ub_rows, HLE_UB_ROWS - 1u);
+    hle_arg_row(k_ub_rows, s_ub_dialog[1], s_ub_dialog);
+    if (measured < 0 || s_ub_active || s_ub_opened) {
+        /* A dialog may still read one of the blocks. */
+        hle_arg_unsafe("utilbusy-unsafe-dialog-still-open");
+    }
+    return measured == 1 && s_ub_dialog[1] == 0u;
+}
+
+#endif /* HLE_CASE_UTILITY_BUSY */
 
 /* ------------------------------------------------------------------------- */
 

@@ -32,7 +32,8 @@
    Case 207 (hle-adhoc-pdp) declares the same net module pair and no dialog call.
    Case 230 (hle-net-args) declares that pair too. Cases 231 (hle-user-misc) and 233
    (hle-impose-language) declare no more sceUtility call; 233 has the language pair of sceImpose, which the
-   PSPSDK has no user stubs for. Case 232 (hle-utility-args) declares the four calls of all six dialogs; it passes only sizes no dialog accepts.
+   PSPSDK has no user stubs for. Case 232 (hle-utility-args) declares the four calls of all six dialogs; it passes only sizes no dialog accepts. Case 234
+   (hle-utility-busy) declares the same, and starts only savedata, in a mode that shows nothing.
    The Makefile pins each build to exactly its sceUtility set (--exact-library). Each NID
    is the first four bytes, little-endian, of SHA-1 of the export name, and each matches
    src/rt/nid_names.h. */
@@ -140,6 +141,32 @@
     IMPORT_FUNC  "sceUtility", 0x64D50C56, sceUtilityUnloadNetModule
 #endif
 #if PSP_ORACLE_CASE == 232
+    IMPORT_FUNC  "sceUtility", 0x50C4CD57, nkUtilSavedataInitStart
+    IMPORT_FUNC  "sceUtility", 0x8874DBE0, nkUtilSavedataGetStatus
+    IMPORT_FUNC  "sceUtility", 0xD4B95FFB, nkUtilSavedataUpdate
+    IMPORT_FUNC  "sceUtility", 0x9790B33C, nkUtilSavedataShutdownStart
+    IMPORT_FUNC  "sceUtility", 0x2AD8E239, nkUtilMsgDialogInitStart
+    IMPORT_FUNC  "sceUtility", 0x9A1C91D7, nkUtilMsgDialogGetStatus
+    IMPORT_FUNC  "sceUtility", 0x95FC253B, nkUtilMsgDialogUpdate
+    IMPORT_FUNC  "sceUtility", 0x67AF3428, nkUtilMsgDialogShutdownStart
+    IMPORT_FUNC  "sceUtility", 0xF6269B82, nkUtilOskInitStart
+    IMPORT_FUNC  "sceUtility", 0xF3F76017, nkUtilOskGetStatus
+    IMPORT_FUNC  "sceUtility", 0x4B85C861, nkUtilOskUpdate
+    IMPORT_FUNC  "sceUtility", 0x3DFAEBA9, nkUtilOskShutdownStart
+    IMPORT_FUNC  "sceUtility", 0x4DB1E739, nkUtilNetconfInitStart
+    IMPORT_FUNC  "sceUtility", 0x6332AA39, nkUtilNetconfGetStatus
+    IMPORT_FUNC  "sceUtility", 0x91E70E35, nkUtilNetconfUpdate
+    IMPORT_FUNC  "sceUtility", 0xF88155F6, nkUtilNetconfShutdownStart
+    IMPORT_FUNC  "sceUtility", 0x24AC31EB, nkUtilGamedataInstallInitStart
+    IMPORT_FUNC  "sceUtility", 0xB57E95D9, nkUtilGamedataInstallGetStatus
+    IMPORT_FUNC  "sceUtility", 0x4AECD179, nkUtilGamedataInstallUpdate
+    IMPORT_FUNC  "sceUtility", 0x32E32DCB, nkUtilGamedataInstallShutdownStart
+    IMPORT_FUNC  "sceUtility", 0xC492F751, nkUtilGameSharingInitStart
+    IMPORT_FUNC  "sceUtility", 0x946963F3, nkUtilGameSharingGetStatus
+    IMPORT_FUNC  "sceUtility", 0x7853182D, nkUtilGameSharingUpdate
+    IMPORT_FUNC  "sceUtility", 0xEFC6F80F, nkUtilGameSharingShutdownStart
+#endif
+#if PSP_ORACLE_CASE == 234
     IMPORT_FUNC  "sceUtility", 0x50C4CD57, nkUtilSavedataInitStart
     IMPORT_FUNC  "sceUtility", 0x8874DBE0, nkUtilSavedataGetStatus
     IMPORT_FUNC  "sceUtility", 0xD4B95FFB, nkUtilSavedataUpdate

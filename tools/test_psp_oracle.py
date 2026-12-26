@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213},
+                         | {204, 206, 207, 208, 209, 213, 230, 231, 232, 233, 234},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -7400,6 +7400,17 @@ class HleMeasureProbeTests(unittest.TestCase):
         # #5678: rows written by one helper per call; HleHprmKeysProbeTests checks them.
         ("hle-hprm-keys", 213, "hle_hprm_keys", "hle_hprm_imports.S",
          "HLE_CASE_HPRM_KEYS", "PSP-HLE-HPRM-002"),
+        # #6094: rows written through hle_arg_row; HleArgProbeTests checks them.
+        ("hle-net-args", 230, "hle_net_args", "hle_utility_imports.S",
+         "HLE_CASE_NET_ARGS", "PSP-HLE-NET-ARGS-001"),
+        ("hle-user-misc", 231, "hle_user_misc", "hle_utility_imports.S",
+         "HLE_CASE_USER_MISC", "PSP-HLE-USER-MISC-001"),
+        ("hle-utility-args", 232, "hle_utility_args", "hle_utility_imports.S",
+         "HLE_CASE_UTILITY_ARGS", "PSP-HLE-UTILITY-ARGS-001"),
+        ("hle-impose-language", 233, "hle_impose_language", "hle_utility_imports.S",
+         "HLE_CASE_IMPOSE_LANGUAGE", "PSP-HLE-IMPOSE-LANG-001"),
+        ("hle-utility-busy", 234, "hle_utility_busy", "hle_utility_imports.S",
+         "HLE_CASE_UTILITY_BUSY", "PSP-HLE-UTILITY-BUSY-001"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -7591,6 +7602,70 @@ class HleMeasureProbeTests(unittest.TestCase):
             "sceUtilityLoadNetModule": 0x1579A159,
             "sceUtilityUnloadNetModule": 0x64D50C56,
         },
+        # hle-net-args: the net module pair; hle-utility-args: the four calls of all six dialogs.
+        ("hle_utility_imports.S", 230): {
+            "sceUtilityLoadNetModule": 0x1579A159,
+            "sceUtilityUnloadNetModule": 0x64D50C56,
+        },
+        ("hle_utility_imports.S", 232): {
+            "nkUtilSavedataInitStart": 0x50C4CD57,
+            "nkUtilSavedataGetStatus": 0x8874DBE0,
+            "nkUtilSavedataUpdate": 0xD4B95FFB,
+            "nkUtilSavedataShutdownStart": 0x9790B33C,
+            "nkUtilMsgDialogInitStart": 0x2AD8E239,
+            "nkUtilMsgDialogGetStatus": 0x9A1C91D7,
+            "nkUtilMsgDialogUpdate": 0x95FC253B,
+            "nkUtilMsgDialogShutdownStart": 0x67AF3428,
+            "nkUtilOskInitStart": 0xF6269B82,
+            "nkUtilOskGetStatus": 0xF3F76017,
+            "nkUtilOskUpdate": 0x4B85C861,
+            "nkUtilOskShutdownStart": 0x3DFAEBA9,
+            "nkUtilNetconfInitStart": 0x4DB1E739,
+            "nkUtilNetconfGetStatus": 0x6332AA39,
+            "nkUtilNetconfUpdate": 0x91E70E35,
+            "nkUtilNetconfShutdownStart": 0xF88155F6,
+            "nkUtilGamedataInstallInitStart": 0x24AC31EB,
+            "nkUtilGamedataInstallGetStatus": 0xB57E95D9,
+            "nkUtilGamedataInstallUpdate": 0x4AECD179,
+            "nkUtilGamedataInstallShutdownStart": 0x32E32DCB,
+            "nkUtilGameSharingInitStart": 0xC492F751,
+            "nkUtilGameSharingGetStatus": 0x946963F3,
+            "nkUtilGameSharingUpdate": 0x7853182D,
+            "nkUtilGameSharingShutdownStart": 0xEFC6F80F,
+        },
+        # hle-utility-busy: the same calls.
+        ("hle_utility_imports.S", 234): {
+            "nkUtilSavedataInitStart": 0x50C4CD57,
+            "nkUtilSavedataGetStatus": 0x8874DBE0,
+            "nkUtilSavedataUpdate": 0xD4B95FFB,
+            "nkUtilSavedataShutdownStart": 0x9790B33C,
+            "nkUtilMsgDialogInitStart": 0x2AD8E239,
+            "nkUtilMsgDialogGetStatus": 0x9A1C91D7,
+            "nkUtilMsgDialogUpdate": 0x95FC253B,
+            "nkUtilMsgDialogShutdownStart": 0x67AF3428,
+            "nkUtilOskInitStart": 0xF6269B82,
+            "nkUtilOskGetStatus": 0xF3F76017,
+            "nkUtilOskUpdate": 0x4B85C861,
+            "nkUtilOskShutdownStart": 0x3DFAEBA9,
+            "nkUtilNetconfInitStart": 0x4DB1E739,
+            "nkUtilNetconfGetStatus": 0x6332AA39,
+            "nkUtilNetconfUpdate": 0x91E70E35,
+            "nkUtilNetconfShutdownStart": 0xF88155F6,
+            "nkUtilGamedataInstallInitStart": 0x24AC31EB,
+            "nkUtilGamedataInstallGetStatus": 0xB57E95D9,
+            "nkUtilGamedataInstallUpdate": 0x4AECD179,
+            "nkUtilGamedataInstallShutdownStart": 0x32E32DCB,
+            "nkUtilGameSharingInitStart": 0xC492F751,
+            "nkUtilGameSharingGetStatus": 0x946963F3,
+            "nkUtilGameSharingUpdate": 0x7853182D,
+            "nkUtilGameSharingShutdownStart": 0xEFC6F80F,
+        },
+    }
+    # A second library one build of a block declares, which the PSPSDK has no user stubs for.
+    SECOND_LIBRARY_PINS = {
+        ("hle_utility_imports.S", 233): ("sceImpose", 0x40010000, {
+            "sceImposeGetLanguageMode": 0x24FD7BCF, "sceImposeSetLanguageMode": 0x36AA6E91,
+        }),
     }
     # Calls supplied by the SDK's default IO/audio libraries, not by the hand-written
     # ThreadMan import block. Libc and CRT helpers are not sce-prefixed.
@@ -7638,6 +7713,14 @@ class HleMeasureProbeTests(unittest.TestCase):
         # -lpspnet_adhoc and pinned by the Makefile's --exact-library gates.
         "sceNetGetLocalEtherAddr", "sceNetAdhocPdpCreate", "sceNetAdhocPdpDelete",
         "sceNetAdhocPdpSend", "sceNetAdhocPdpRecv", "sceNetAdhocGetPdpStat",
+        # hle-net-args: sceNet's address text pair, pinned by the Makefile's --exact-library sceNet gate.
+        "sceNetEtherStrton", "sceNetEtherNtostr",
+        # hle-user-misc: the console ID call (no byte of it is recorded), the libc clocks, the kernel's
+        # printf and a rename in the probe's own folder.
+        "sceOpenPSIDGetOpenPSID", "sceKernelPrintf", "sceKernelLibcTime", "sceKernelLibcClock",
+        "sceKernelLibcGettimeofday", "sceIoRename",
+        # hle-utility-args: the parameter block leaves the data cache before InitStart reads it.
+        "sceKernelDcacheWritebackAll",
     })
     MEASURED_CALL_RE = re.compile(
         r"\b(sceKernel(?:ReferSystemStatus|ReferFplStatus|CreateFpl|TryAllocateFpl|FreeFpl|"
@@ -7845,11 +7928,17 @@ class HleMeasureProbeTests(unittest.TestCase):
             linked.add((block, case_id))
             with self.subTest(case=case, block=block):
                 library, flags, _pins = self.PINNED_BLOCKS[block]
+                second = [self.SECOND_LIBRARY_PINS[key] for key in [(block, case_id)] if key in self.SECOND_LIBRARY_PINS]
                 text = self._block_text(block, case_id)
                 self.assertEqual(
                     re.findall(r'IMPORT_START\s+"([^"]+)",\s*0x([0-9A-Fa-f]+)', text),
-                    [(library, f"{flags:08X}")])
+                    [(library, f"{flags:08X}")] + [(lib, f"{word:08X}") for lib, word, _pins2 in second])
                 declared = self._imports(text)
+                for lib, _word, more in second:
+                    self.assertEqual({name: nid for other, nid, name in declared if other == lib}, more)
+                    for name, nid in more.items():
+                        self.assertEqual(nid, self._nid(name), name)
+                    declared = [row for row in declared if row[0] != lib]
                 self.assertEqual(len(declared), len({name for _lib, _nid, name in declared}))
                 self.assertEqual({name: nid for _lib, nid, name in declared},
                                  self._pins(block, case_id))
@@ -7866,14 +7955,18 @@ class HleMeasureProbeTests(unittest.TestCase):
         hle-sysparam can import no savedata call."""
         block = "hle_utility_imports.S"
         self.assertEqual(re.findall(r"^#if PSP_ORACLE_CASE == (\d+)$", self._block_text(block),
-                                    re.MULTILINE), ["104", "180", "140", "161", "166", "189", "190", "191", "204", "207"])
+                                    re.MULTILINE), ["104", "180", "140", "161", "166", "189", "190", "191", "204", "207",
+                                                    "230", "232", "234", "233"])
         self.assertIn("#define HLE_CASE_SAVEDATA_GETSIZE 104\n", self.probe)
         self.assertIn("else ifeq ($(CASE),hle-savedata-getsize)\nCASE_ID = 104\n", self.makefile)
         users = [(case, case_id) for case, case_id, _stem, linked, _macro, _test
                  in self.ALL_FAMILIES if linked == block]
         self.assertEqual(users, [("hle-sysparam", 95), ("hle-savedata-getsize", 104),
                                  ("hle-utility-none", 140), ("hle-adhocctl-switch", 204),
-                                 ("hle-adhoc-pdp", 207), ("hle-savedata-nodata", 180),
+                                 ("hle-adhoc-pdp", 207), ("hle-net-args", 230),
+                                 ("hle-user-misc", 231), ("hle-utility-args", 232),
+                                 ("hle-impose-language", 233), ("hle-utility-busy", 234),
+                                 ("hle-savedata-nodata", 180),
                                  ("hle-utility-dialogs", 161),
                                  ("hle-utility-netconf-sharing", 166),
                                  ("hle-utility-attended-netconf", 189),
@@ -7954,7 +8047,11 @@ class HleMeasureProbeTests(unittest.TestCase):
         # it changes no console state.
         self.assertEqual({name for name in names if forbidden.fullmatch(name)},
                          {"sceGeEdramSetAddrTranslation", "sceKernelSetAlarm",
-                          "sceKernelSetVTimerHandler", "sceIoRemove"})
+                          "sceKernelSetVTimerHandler", "sceIoRemove", "sceImposeSetLanguageMode"})
+        # The language call is hle-impose-language's (233) alone: a case of its own, which runs only with
+        # the console owner's yes and puts the first values back (HleArgProbeTests).
+        self.assertNotIn("sceImposeSetLanguageMode", self.probe.replace(
+            self._section("HLE_CASE_IMPOSE_LANGUAGE"), ""))
         pin_sets = [pins for _library, _flags, pins in self.PINNED_BLOCKS.values()]
         pin_sets += list(self.CASE_EXTRA_PINS.values())
         for pins in pin_sets:
@@ -8196,7 +8293,10 @@ class HleMeasureProbeTests(unittest.TestCase):
                           # failure and in the cleanup, then its own host0: file.
                           "HLE_IOC_FILE", "HLE_IOC_FILE", "HLE_IOC_FILE", "HLE_IOC_HOST_FILE",
                           # hle-io-trunc: its ms0: file, then the same file again (the cell).
-                          "HLE_IT_PATH", "HLE_IT_PATH"])
+                          "HLE_IT_PATH", "HLE_IT_PATH",
+                          # hle-user-misc: the two files it made in its own ms0:/NKRENAME1, one of them under
+                          # the name the last rename left it.
+                          "HLE_MISC_D", "HLE_MISC_C", "HLE_MISC_B"])
         issues = probe_source(self.fixture / "probe_hle_issues.c")
         self.assertNotRegex(issues, r"\bsceIoRemove\s*\(")
 
@@ -18724,6 +18824,126 @@ static int sceNetAdhocGetPdpStat(int *size, pdpStatStruct *stat)
 """
 
 
+class HleArgProbeTests(unittest.TestCase):
+    """#6094's five cases in probe_hle_measure.c (230-234): ad hoc control calls in the wrong and the right
+    order, small user calls, what the dialogs refuse, the HOME menu's language, and the other dialogs while
+    one is active. These hold what makes them harmless: what each build can call, that no dialog but the one
+    that shows nothing gets a size it accepts, that nothing of the console or its owner is recorded, and that
+    a value that is set is put back first of all."""
+
+    CASES = (
+        ("hle-net-args", 230, "HLE_CASE_NET_ARGS", "k_net_rows", "HLE_NET_ARGS_ROWS"),
+        ("hle-user-misc", 231, "HLE_CASE_USER_MISC", "k_misc_rows", "HLE_USER_MISC_ROWS"),
+        ("hle-utility-args", 232, "HLE_CASE_UTILITY_ARGS", "k_ua_rows", "HLE_UTILITY_ARGS_ROWS"),
+        ("hle-impose-language", 233, "HLE_CASE_IMPOSE_LANGUAGE", "k_impose_rows", "HLE_IMPOSE_LANGUAGE_ROWS"),
+        ("hle-utility-busy", 234, "HLE_CASE_UTILITY_BUSY", "k_ub_rows", "HLE_UTILITY_BUSY_ROWS"),
+    )
+    # PSPAutotests' tests/utility/dialog/sizes.expected (recorded on a PSP): the sizes InitStart accepts.
+    ACCEPTED_SIZES = (0x5C8, 0x5DC, 0x600, 0x23C, 0x244, 0x2C4, 0x40, 0x44, 0x38, 0x590, 0x598, 0x50, 0x54, 0x64)
+
+    probe: str
+    makefile: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.probe = _c_comments_blanked(probe_source(fixture / "probe_hle_measure.c"))
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+
+    def _section(self, macro: str) -> str:
+        # The comments are blanked, so the section ends where the next one's #if begins.
+        start = self.probe.rindex(f"#if PSP_ORACLE_CASE == {macro}\n")
+        end = self.probe.find("\n#if PSP_ORACLE_CASE == ", start + 1)
+        return self.probe[start:end if end >= 0 else None]
+
+    def _gate(self, case: str) -> str:
+        return re.split(r"\nendif\n", self.makefile.rsplit(f"\nifeq ($(CASE),{case})\n", 1)[1], maxsplit=1)[0]
+
+    def test_the_row_tables_are_the_shapes_the_parser_expects(self) -> None:
+        for case, case_id, macro, table, rows in self.CASES:
+            with self.subTest(case=case):
+                self.assertIn(f"else ifeq ($(CASE),{case})\nCASE_ID = {case_id}\n", self.makefile)
+                section = self._section(macro)
+                inits = re.search(r"#define HLE_NET_INITS (\d+)u", section)
+                body = section.split(f"static const HleArgRow {table}[] = {{", 1)[1].split("};", 1)[0]
+                if inits:
+                    body = body.replace("HLE_NET_INITS", inits.group(1) + "u")
+                found = tuple((name, int(words)) for name, words in re.findall(r'\{"([a-z0-9-]+)", (\d+)u\}', body))
+                self.assertEqual(found, getattr(parse_golden, rows))
+                spec, counts = CAMPAIGN_PROBE_CASES[case]
+                self.assertEqual(tuple(spec.semantic_cases), tuple(name for name, _ in found))
+                self.assertLessEqual(max(counts.values()), 24)  # HLE_MAX_WORDS, what a SKIP row can hold
+
+    def test_a_full_stream_of_each_case_parses(self) -> None:
+        for case, *_rest in self.CASES:
+            with self.subTest(case=case):
+                spec, counts = CAMPAIGN_PROBE_CASES[case]
+                lines = [META.format(source="psp", model="PSP-3000", firmware="6.61-ARK", binary=MEASURED_SHA,
+                                     commit=MEASURED_COMMIT)]
+                for name in spec.semantic_cases:
+                    outs = " ".join(f"out{i}=0x00000000" for i in range(counts[name]))
+                    lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id={spec.test_id} case_id={name} "
+                                 f"status=PASS result=0x00000000 {outs}\n")
+                lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id={spec.test_id} case_id={case}-done status=PASS "
+                             f"result=0x00000000 out0=0x{len(spec.semantic_cases):08x}\n")
+                self.assertTrue(parse_golden.parse_campaign_probe_output("".join(lines), case).complete)
+
+    def test_no_case_can_connect_or_read_the_consoles_address(self) -> None:
+        gate = self._gate("hle-net-args")
+        self.assertIn("--exact-library sceNetAdhocctl=0xE26F226E,0x9D689E13,0x20B317A0,0x6402490B,0x75ECD386\n", gate)
+        self.assertIn("--exact-library sceNet=0x39AF39A6,0x281928A9,0xD27961C9,0x89360950\n", gate)
+        self.assertIn("--exact-library sceNetAdhoc=0xE1D621D7,0xA62C6F57\n", gate)
+        for case, *_rest in self.CASES:
+            with self.subTest(case=case):
+                gate = self._gate(case)
+                self.assertIn("--forbid-library sceReg", gate)
+                self.assertIn("--forbid-library sceUmdUser", gate)
+                self.assertIn("--exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411\n", gate)
+                if case != "hle-net-args":
+                    self.assertIn("--forbid-library sceNet --forbid-library sceNetApctl", gate)
+
+    def test_no_byte_of_the_console_id_reaches_a_row(self) -> None:
+        body = self._section("HLE_CASE_USER_MISC").split("static void hle_misc_psid(void)", 1)[1].split("\n}\n", 1)[0]
+        self.assertEqual(re.findall(r"^    +w\[\d\] = (.*);$", body, re.MULTILINE), [
+            "(uint32_t)sceOpenPSIDGetOpenPSID(&a.id)", "(uint32_t)sceOpenPSIDGetOpenPSID(&b.id)", "0u", "i + 1u",
+            "memcmp(a.bytes, b.bytes, w[2]) == 0 ? 1u : 0u"])
+        # Both copies are gone before the row is written.
+        self.assertLess(body.index("memset(b.bytes, 0, sizeof(b.bytes));"), body.index("hle_arg_row("))
+        self.assertEqual(self.probe.count("sceOpenPSIDGetOpenPSID("), 2)
+
+    def test_no_dialog_that_could_show_gets_a_size_it_accepts(self) -> None:
+        section = self._section("HLE_CASE_UTILITY_ARGS")
+        block = int(re.search(r"#define HLE_UA_BLOCK_BYTES (0x[0-9A-F]+)u", section).group(1), 16)  # type: ignore[union-attr]
+        listed = section.split("k_ua_sizes[6] = {", 1)[1].split("};", 1)[0].replace("HLE_UA_BLOCK_BYTES", hex(block))
+        sizes = [int(size.rstrip("u"), 0) for size in listed.split(", ")]
+        self.assertEqual(len(sizes), 6)
+        self.assertFalse(set(sizes) & set(self.ACCEPTED_SIZES))
+        self.assertLessEqual(max(sizes), block)  # the whole size it names is the probe's own memory
+        self.assertEqual(re.findall(r"init\((\w+)\)", section), ["s_ua_block"])
+        busy = self._section("HLE_CASE_UTILITY_BUSY")
+        self.assertIn("s_ub_refused[0] = 0x10u;", busy)
+        self.assertNotIn(0x10, self.ACCEPTED_SIZES)
+        # Savedata alone gets a real block, once, in the mode hle-savedata-getsize measured.
+        self.assertEqual(re.findall(r"(\w*[iI]nit(?:Start)?)\((s_ub_\w+)\)", busy),
+                         [("init", "s_ub_refused"), ("nkUtilSavedataInitStart", "s_ub_refused"),
+                          ("nkUtilSavedataInitStart", "s_ub_block")])
+        self.assertIn("s_ub_block[0x30u / 4u] = 22u;", busy)
+
+    def test_the_first_language_is_back_before_anything_is_written(self) -> None:
+        section = self._section("HLE_CASE_IMPOSE_LANGUAGE")
+        measure = section.split("static int hle_impose_measure(", 1)[1].split("\n}\n", 1)[0]
+        for part in re.split(r"hle_step\([^)]*\);", measure)[2:]:
+            called = [call for call in re.findall(
+                r"sceImposeSetLanguageMode\([^;]*\);|hle_impose_put_back\(\)|hle_arg_row\(", part)]
+            if not called:
+                continue
+            with self.subTest(calls=called):
+                written = called.index("hle_arg_row(")
+                self.assertIn(called[written - 1], ("sceImposeSetLanguageMode(s_impose_lang, s_impose_button);",
+                                                    "hle_impose_put_back()"))
+        self.assertIn("s_impose_lang > 11 || s_impose_button < 0 || s_impose_button > 1", measure)
+
+
 class HleAdhocPdpProbeTests(unittest.TestCase):
     """CASE=hle-adhoc-pdp (207, PSP-HLE-ADHOC-PDP-001): #4740's lone-console PDP sockets. It
     runs with nobody at the console, so every wait is bounded, the calls run on a worker the
@@ -23479,6 +23699,11 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-utility-attended-sharing", "PSP-HLE-UTILITY-DIALOG-004", "NOT_RUN"),
             ("hle-utility-attended-gamedata", "PSP-HLE-UTILITY-DIALOG-005", "NOT_RUN"),
             ("hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", "MEASURED"),
+            ("hle-net-args", "PSP-HLE-NET-ARGS-001", "NOT_RUN"),
+            ("hle-user-misc", "PSP-HLE-USER-MISC-001", "NOT_RUN"),
+            ("hle-utility-args", "PSP-HLE-UTILITY-ARGS-001", "NOT_RUN"),
+            ("hle-impose-language", "PSP-HLE-IMPOSE-LANG-001", "NOT_RUN"),
+            ("hle-utility-busy", "PSP-HLE-UTILITY-BUSY-001", "NOT_RUN"),
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
             ("hle-io-open-cells", "PSP-HLE-IO-OPEN-001", "MEASURED"),
             ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),

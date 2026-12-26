@@ -2087,7 +2087,7 @@ _register_campaign_probe(
     "hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", HLE_ADHOCCTL_SWITCH_ROWS,
 )
 
-# hle-net-args, hle-user-misc, hle-utility-args and hle-impose-language (230 to 233, probe_hle_measure.c):
+# hle-net-args, hle-user-misc, hle-utility-args, hle-impose-language and hle-utility-busy (230 to 234):
 # #6094's user calls. Every row is emitted on every run (SKIP rows keep the shape); the parser checks no PSP value.
 HLE_NET_ARGS_ROWS = (
     ("netarg-switch-begin", 2), ("netarg-load", 2), ("netarg-ether-preinit", 3), ("netarg-init", 2),
@@ -2112,6 +2112,17 @@ HLE_UTILITY_ARGS_ROWS = (
 _register_campaign_probe("hle-utility-args", "PSP-HLE-UTILITY-ARGS-001", HLE_UTILITY_ARGS_ROWS)
 HLE_IMPOSE_LANGUAGE_ROWS = (("impose-same", 4), ("impose-other", 6), ("impose-range", 12))
 _register_campaign_probe("hle-impose-language", "PSP-HLE-IMPOSE-LANG-001", HLE_IMPOSE_LANGUAGE_ROWS)
+HLE_UTILITY_BUSY_ROWS = (
+    ("utilbusy-init-msg", 6), ("utilbusy-init-osk", 6), ("utilbusy-init-netconf", 6), ("utilbusy-init-gamedata", 6),
+    ("utilbusy-init-sharing", 6), ("utilbusy-init-savedata", 3), ("utilbusy-running-msg", 6),
+    ("utilbusy-running-osk", 6), ("utilbusy-running-netconf", 6), ("utilbusy-running-gamedata", 6),
+    ("utilbusy-running-sharing", 6), ("utilbusy-running-savedata", 3), ("utilbusy-finished-msg", 6),
+    ("utilbusy-finished-osk", 6), ("utilbusy-finished-netconf", 6), ("utilbusy-finished-gamedata", 6),
+    ("utilbusy-finished-sharing", 6), ("utilbusy-finished-savedata", 3), ("utilbusy-after-msg", 6),
+    ("utilbusy-after-osk", 6), ("utilbusy-after-netconf", 6), ("utilbusy-after-gamedata", 6),
+    ("utilbusy-after-sharing", 6), ("utilbusy-after-savedata", 3), ("utilbusy-dialog", 8),
+)
+_register_campaign_probe("hle-utility-busy", "PSP-HLE-UTILITY-BUSY-001", HLE_UTILITY_BUSY_ROWS)
 
 # hle-adhoc-pdp (207, probe_hle_measure.c): #4740's lone-console ad hoc PDP sockets, built on
 # case 204's two workers. The group is created before the address is read: a PSP has no local

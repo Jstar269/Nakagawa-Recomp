@@ -294,6 +294,9 @@ else ifeq ($(CASE),hle-utility-args)
 CASE_ID = 232
 else ifeq ($(CASE),hle-impose-language)
 CASE_ID = 233
+# 234: what the other dialogs answer while a savedata dialog that shows nothing is active.
+else ifeq ($(CASE),hle-utility-busy)
+CASE_ID = 234
 # 106-108: the HLE issue cells (probe_hle_issues.c). 106 is the #356 model-getter and
 # #326 vrnd carry / vscmp batch; 107 the #325 interrupt and timer delivery cells; 108 the
 # #326 VFPU form words (vh2f, vuc2i, vsocp, vwbn, vrndf1/2).
@@ -803,6 +806,9 @@ TARGET = $(BUILD_DIR)/hle_user_misc
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
 else ifeq ($(CASE),hle-impose-language)
 TARGET = $(BUILD_DIR)/hle_impose_language
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
+else ifeq ($(CASE),hle-utility-busy)
+TARGET = $(BUILD_DIR)/hle_utility_busy
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
 else ifeq ($(CASE),hle-utility-args)
 TARGET = $(BUILD_DIR)/hle_utility_args
@@ -1346,6 +1352,15 @@ endif
 # hle-utility-args (232): the four calls of the six dialogs, which get only sizes they refuse. No net
 # module, disc or registry call.
 ifeq ($(CASE),hle-utility-args)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x50C4CD57,0x8874DBE0,0xD4B95FFB,0x9790B33C,0x2AD8E239,0x9A1C91D7,0x95FC253B,0x67AF3428,0xF6269B82,0xF3F76017,0x4B85C861,0x3DFAEBA9,0x4DB1E739,0x6332AA39,0x91E70E35,0xF88155F6,0x24AC31EB,0xB57E95D9,0x4AECD179,0x32E32DCB,0xC492F751,0x946963F3,0x7853182D,0xEFC6F80F
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNet --forbid-library sceNetApctl --forbid-library sceNetAdhoc
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhocctl --forbid-library sceReg --forbid-library sceUmdUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceOpenPSID
+endif
+# hle-utility-busy (234): the same calls; only savedata is started, in a mode that shows nothing. No net
+# module, disc or registry call.
+ifeq ($(CASE),hle-utility-busy)
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343,0x50C4CD57,0x8874DBE0,0xD4B95FFB,0x9790B33C,0x2AD8E239,0x9A1C91D7,0x95FC253B,0x67AF3428,0xF6269B82,0xF3F76017,0x4B85C861,0x3DFAEBA9,0x4DB1E739,0x6332AA39,0x91E70E35,0xF88155F6,0x24AC31EB,0xB57E95D9,0x4AECD179,0x32E32DCB,0xC492F751,0x946963F3,0x7853182D,0xEFC6F80F
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNet --forbid-library sceNetApctl --forbid-library sceNetAdhoc
