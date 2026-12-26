@@ -295,6 +295,13 @@ CASE_ID = 186
 # flash0: async seeks and other fonts, ioctl forms (probe_hle_measure.c, PSP-HLE-IO-OPEN-001).
 else ifeq ($(CASE),hle-io-open-cells)
 CASE_ID = 208
+# 250 and 251: #6094's sceLibFont calls against the resident font library: the ordinary calls, limits
+# and refusals, then in a launch of their own the handles and buffers that may fault
+# (probe_hle_measure.c, PSP-HLE-FONT-CALLS-001 and -002).
+else ifeq ($(CASE),hle-font-calls)
+CASE_ID = 250
+else ifeq ($(CASE),hle-font-faults)
+CASE_ID = 251
 # 164: W-NET-1's nickname limit: owner_name key info and the system-parameter string length
 # refusals, read-only (probe_hle_measure.c, PSP-HLE-NICKNAME-001).
 else ifeq ($(CASE),hle-nickname-limit)
@@ -974,6 +981,9 @@ TARGET = $(BUILD_DIR)/hle_io_seek_edges
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-io-open-cells)
 TARGET = $(BUILD_DIR)/hle_io_open_cells
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifneq ($(filter hle-font-calls hle-font-faults,$(CASE)),)
+TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-nickname-limit)
 TARGET = $(BUILD_DIR)/hle_nickname_limit
@@ -1692,6 +1702,12 @@ endif
 # draws glyphs. libfont_imports.S gains its eight extra imports only under -DLIBFONT_USERPGF, so
 # the font-list pin above is unchanged; this case is pinned to exactly the thirteen NIDs it calls.
 ifeq ($(CASE),font-userpgf)
+OBJS += $(BUILD_DIR)/libfont_imports.o
+LIBFONT_ASFLAGS = -DLIBFONT_USERPGF
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceLibFont=0x67F17ED7,0x574B6FBC,0x27F6E642,0xBC75D85B,0x5333322D,0xA834319D,0x57FCB733,0xBB8E7FE6,0x3AEA8CB6,0x0DA7535E,0xDCC80C2F,0x980F4895,0xAA3DE7B5 --forbid-library sceReg
+endif
+# The #6094 font cases link the same thirteen imports and call eight of them.
+ifneq ($(filter hle-font-calls hle-font-faults,$(CASE)),)
 OBJS += $(BUILD_DIR)/libfont_imports.o
 LIBFONT_ASFLAGS = -DLIBFONT_USERPGF
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceLibFont=0x67F17ED7,0x574B6FBC,0x27F6E642,0xBC75D85B,0x5333322D,0xA834319D,0x57FCB733,0xBB8E7FE6,0x3AEA8CB6,0x0DA7535E,0xDCC80C2F,0x980F4895,0xAA3DE7B5 --forbid-library sceReg

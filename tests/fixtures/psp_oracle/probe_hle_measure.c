@@ -118,6 +118,8 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_IMPOSE_LANGUAGE 233
 #define HLE_CASE_UTILITY_BUSY 234
 #define HLE_CASE_LIBC_POINTERS 236
+#define HLE_CASE_FONT_CALLS 250
+#define HLE_CASE_FONT_FAULTS 251
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -255,6 +257,14 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-io-open-cells"
 #define HLE_TEST_ID "PSP-HLE-IO-OPEN-001"
 #define HLE_LOG "host0:/hle_io_open_cells_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_FONT_CALLS
+#define HLE_CAMPAIGN_ID "hle-font-calls"
+#define HLE_TEST_ID "PSP-HLE-FONT-CALLS-001"
+#define HLE_LOG "host0:/hle_font_calls_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_FONT_FAULTS
+#define HLE_CAMPAIGN_ID "hle-font-faults"
+#define HLE_TEST_ID "PSP-HLE-FONT-CALLS-002"
+#define HLE_LOG "host0:/hle_font_faults_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_NICKNAME_LIMIT
 #define HLE_CAMPAIGN_ID "hle-nickname-limit"
 #define HLE_TEST_ID "PSP-HLE-NICKNAME-001"
@@ -7961,6 +7971,891 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_IO_OPEN_CELLS */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_FONT_CALLS || PSP_ORACLE_CASE == HLE_CASE_FONT_FAULTS
+
+/* PSP-HLE-FONT-CALLS-001 and -002 (#6094): the eight sceLibFont calls Hot Shots Tennis makes, asked of
+   the font library that is resident on the console (ldstart host0:/libfont.prx before the launch, a
+   private input). hle-font-calls (250) asks for return values, error codes, what the library
+   allocates and frees, which bytes the outputs change, the characters a font lacks and images whose
+   buffer is too small. hle-font-faults (251) passes handles and buffers the library may use unchecked,
+   the riskiest last, in a launch of its own.
+
+   Every group of rows runs in a thread of its own with a fresh arena. A group that makes no progress
+   for FNT_STALL_US (a fault under PSPLink parks its thread) is recorded: the row it was in as HANG, or
+   as TIMEOUT when it stopped in the calls that prepare the row, the group's other rows as SKIP, and the
+   thread is terminated. After FNT_HANGS_MAX of them, or when the
+   library is not resident, the remaining groups are skipped, so the launch always ends.
+
+   The records hold return codes, sizes, counts, metric numbers and FNV-1a checksums. No byte of a
+   console font, no glyph picture and no name of a font is recorded; pointers are given as offsets into
+   the probe's arena. flash0:/font/ltn0.pgf is read once, read-only, into RAM for
+   sceFontOpenUserMemory. Nothing is written but the host0 log. */
+
+typedef struct FntLibParams {       /* SceFontNewLibParams: eleven words */
+    void *user_data;
+    uint32_t num_fonts;
+    void *cache_data;
+    void *(*alloc_func)(void *data, uint32_t size);
+    void (*free_func)(void *data, void *block);
+    void *open_func;
+    void *close_func;
+    void *read_func;
+    void *seek_func;
+    void *error_func;
+    void *io_finish_func;
+} FntLibParams;
+_Static_assert(sizeof(FntLibParams) == 44u, "SceFontNewLibParams is eleven words");
+
+typedef struct FntImage {           /* the glyph image: 24 bytes */
+    uint32_t format;
+    int32_t x64;
+    int32_t y64;
+    uint16_t width;
+    uint16_t height;
+    uint16_t bytes_per_line;
+    uint16_t pad;
+    uint8_t *buffer;
+} FntImage;
+_Static_assert(sizeof(FntImage) == 24u, "the glyph image is six words");
+
+uint32_t sceFontNewLib(FntLibParams *params, uint32_t *error);
+int sceFontDoneLib(uint32_t lib);
+uint32_t sceFontOpen(uint32_t lib, int index, uint32_t mode, uint32_t *error);
+uint32_t sceFontOpenUserMemory(uint32_t lib, const void *memory, uint32_t size, uint32_t *error);
+int sceFontClose(uint32_t font);
+int sceFontGetFontInfo(uint32_t font, void *info);
+int sceFontGetCharInfo(uint32_t font, uint32_t code, void *info);
+int sceFontGetCharGlyphImage(uint32_t font, uint32_t code, FntImage *image);
+
+#define FNT_FILE "flash0:/font/ltn0.pgf"
+#define FNT_FILE_CAP (128u * 1024u)
+#define FNT_ARENA_BYTES (2u * 1024u * 1024u)
+#define FNT_SIZES 6u                    /* allocation sizes a row can report */
+#define FNT_UNTOUCHED 0xa5a5a5a5u
+#define FNT_NEVER 0xffffffffu
+#define FNT_NOT_RESIDENT 0x8002013au    /* the import has no library behind it */
+#define FNT_STALL_US 3000000u
+#define FNT_POLL_US 50000u
+#define FNT_HANGS_MAX 14u
+#define FNT_WAIT_TIMEOUT 0x800201a8u
+#define FNT_CANVAS 32768u               /* the image buffer lies in the middle of this */
+#define FNT_CANVAS_AT 12288u
+#define FNT_WORDS_MAX 12u
+
+static uint8_t s_fnt_arena[FNT_ARENA_BYTES] __attribute__((aligned(64)));
+static uint8_t s_fnt_file[FNT_FILE_CAP] __attribute__((aligned(64)));
+static uint8_t s_fnt_canvas[FNT_CANVAS] __attribute__((aligned(64)));
+static uint8_t s_fnt_out[512] __attribute__((aligned(64)));
+static uint32_t s_fnt_file_size;
+static uint32_t s_fnt_top;              /* bytes of the arena in use */
+static uint32_t s_fnt_allocs;           /* allocator calls */
+static uint32_t s_fnt_refuse_at;        /* the allocator call to refuse */
+static uint32_t s_fnt_sizes[FNT_SIZES];
+static uint32_t s_fnt_frees;
+static uint32_t s_fnt_freed[FNT_SIZES]; /* arena offsets, in the order they were freed */
+static volatile uint32_t s_fnt_progress;
+static volatile int s_fnt_finished;
+static int s_fnt_no_library;
+
+static void *fnt_alloc(void *data, uint32_t size)
+{
+    (void)data;
+    const uint32_t call = s_fnt_allocs++;
+    if (call < FNT_SIZES) s_fnt_sizes[call] = size;
+    if (call == s_fnt_refuse_at || size > FNT_ARENA_BYTES || FNT_ARENA_BYTES - s_fnt_top < size + 64u) return NULL;
+    void *block = s_fnt_arena + s_fnt_top;
+    s_fnt_top += (size + 63u) & ~63u;
+    return block;
+}
+
+static uint32_t fnt_offset(uint32_t address)
+{
+    const uint32_t base = (uint32_t)(uintptr_t)s_fnt_arena;
+    if (address == 0u) return FNT_NEVER;
+    return address >= base && address - base < FNT_ARENA_BYTES ? address - base : address;
+}
+
+/* The block stays as it is, so a closed handle still points at the bytes it had. */
+static void fnt_free(void *data, void *block)
+{
+    (void)data;
+    if (s_fnt_frees < FNT_SIZES) s_fnt_freed[s_fnt_frees] = fnt_offset((uint32_t)(uintptr_t)block);
+    s_fnt_frees++;
+}
+
+static void fnt_reset(void)
+{
+    memset(s_fnt_arena, 0, sizeof(s_fnt_arena));
+    s_fnt_top = 0u;
+    s_fnt_allocs = 0u;
+    s_fnt_frees = 0u;
+    s_fnt_refuse_at = FNT_NEVER;
+    for (unsigned i = 0; i < FNT_SIZES; i++) s_fnt_sizes[i] = s_fnt_freed[i] = FNT_NEVER;
+}
+
+/* Counting starts again, the arena stays. */
+static void fnt_recount(void)
+{
+    s_fnt_allocs = 0u;
+    s_fnt_frees = 0u;
+    s_fnt_refuse_at = FNT_NEVER;
+    for (unsigned i = 0; i < FNT_SIZES; i++) s_fnt_sizes[i] = s_fnt_freed[i] = FNT_NEVER;
+}
+
+static uint32_t fnt_newlib(uint32_t fonts, uint32_t *error)
+{
+    static FntLibParams params;
+    memset(&params, 0, sizeof(params));
+    params.num_fonts = fonts;
+    params.alloc_func = fnt_alloc;
+    params.free_func = fnt_free;
+    *error = FNT_UNTOUCHED;
+    const uint32_t lib = sceFontNewLib(&params, error);
+    if (lib == FNT_NOT_RESIDENT) s_fnt_no_library = 1;
+    return s_fnt_no_library ? 0u : lib;
+}
+
+static uint32_t fnt_open(uint32_t lib, int index, uint32_t mode, uint32_t *error)
+{
+    *error = FNT_UNTOUCHED;
+    return sceFontOpen(lib, index, mode, error);
+}
+
+static uint32_t fnt_open_memory(uint32_t lib, uint32_t *error)
+{
+    *error = FNT_UNTOUCHED;
+    return sceFontOpenUserMemory(lib, s_fnt_file, s_fnt_file_size, error);
+}
+
+static uint32_t fnt_hash(const uint8_t *bytes, uint32_t count)
+{
+    uint32_t hash = 0x811c9dc5u;
+    for (uint32_t i = 0; i < count; i++) hash = (hash ^ bytes[i]) * 0x01000193u;
+    return hash;
+}
+
+/* One past the last byte of s_fnt_out that is no longer the 0xa5 it was filled with. */
+static uint32_t fnt_touched(void)
+{
+    uint32_t end = sizeof(s_fnt_out);
+    while (end > 0u && s_fnt_out[end - 1u] == 0xa5u) end--;
+    return end;
+}
+
+static uint32_t fnt_out_word(uint32_t offset)
+{
+    uint32_t word;
+    memcpy(&word, s_fnt_out + offset, sizeof(word));
+    return word;
+}
+
+/* ---- the rows ---- */
+
+typedef struct FntRow {
+    const char *name;
+    uint32_t words;
+} FntRow;
+
+typedef struct FntGroup {
+    void (*run)(void);
+    const FntRow *rows;
+    uint32_t count;
+} FntGroup;
+
+static const FntRow *s_fnt_rows;    /* the running group's */
+static uint32_t s_fnt_row_count;
+static volatile uint32_t s_fnt_row; /* the row the next record is for */
+static volatile int s_fnt_begun;    /* its call has started */
+
+/* Names the row that is about to run, durably. */
+static void fnt_begin(void)
+{
+    if (s_fnt_row < s_fnt_row_count) hle_step(s_fnt_rows[s_fnt_row].name);
+    s_fnt_begun = 1;
+    s_fnt_progress++;
+}
+
+static void fnt_end_as(const char *status, uint32_t result, const uint32_t *words)
+{
+    if (s_fnt_row >= s_fnt_row_count) return;
+    hle_record(s_fnt_rows[s_fnt_row].name, status, result, words, s_fnt_rows[s_fnt_row].words);
+    s_fnt_row++;
+    s_fnt_begun = 0;
+    s_fnt_progress++;
+}
+
+static void fnt_end(uint32_t result, const uint32_t *words)
+{
+    fnt_end_as("PASS", result, words);
+}
+
+/* What an open says, 9 words: the handle's offset, the error word, the allocator calls, then the first
+   five sizes, and the calls that freed something. */
+#define FNT_OPEN_WORDS 9u
+static void fnt_end_open(uint32_t handle, uint32_t error)
+{
+    uint32_t w[FNT_OPEN_WORDS];
+    w[0] = fnt_offset(handle);
+    w[1] = error;
+    w[2] = s_fnt_allocs;
+    for (unsigned i = 0; i < 5u; i++) w[3u + i] = s_fnt_sizes[i];
+    w[8] = s_fnt_frees;
+    fnt_end(handle != 0u, w);
+}
+
+/* What a call that only returns a code says, 1 + 5 words: the code, the calls that freed something and
+   the first four offsets. */
+#define FNT_CODE_WORDS 6u
+static void fnt_end_code(int code)
+{
+    uint32_t w[FNT_CODE_WORDS];
+    w[0] = (uint32_t)code;
+    w[1] = s_fnt_frees;
+    for (unsigned i = 0; i < 4u; i++) w[2u + i] = s_fnt_freed[i];
+    fnt_end((uint32_t)code, w);
+}
+
+/* sceFontGetFontInfo, 9 words: the code, one past the last changed byte, a checksum of the bytes up to
+   there, then the largest width and height (one word), the character map's length, the shadow map's
+   length, the style's first number, and the words at 0 and 4. */
+#define FNT_INFO_WORDS 9u
+static void fnt_info_row(uint32_t font)
+{
+    uint32_t w[FNT_INFO_WORDS];
+    memset(s_fnt_out, 0xa5, sizeof(s_fnt_out));
+    fnt_begin();
+    w[0] = (uint32_t)sceFontGetFontInfo(font, s_fnt_out);
+    w[1] = fnt_touched();
+    w[2] = fnt_hash(s_fnt_out, w[1]);
+    w[3] = fnt_out_word(0x58u);
+    w[4] = fnt_out_word(0x5cu);
+    w[5] = fnt_out_word(0x60u);
+    w[6] = fnt_out_word(0x64u);
+    w[7] = fnt_out_word(0u);
+    w[8] = fnt_out_word(4u);
+    fnt_end(w[0], w);
+}
+
+/* sceFontGetCharInfo, 9 words: the code, one past the last changed byte, a checksum, the bitmap's width,
+   height, left and top, and the 26.6 words at 0x10 and 0x30. */
+#define FNT_CHAR_WORDS 9u
+static void fnt_char_row(uint32_t font, uint32_t character)
+{
+    uint32_t w[FNT_CHAR_WORDS];
+    memset(s_fnt_out, 0xa5, sizeof(s_fnt_out));
+    fnt_begin();
+    w[0] = (uint32_t)sceFontGetCharInfo(font, character, s_fnt_out);
+    w[1] = fnt_touched();
+    w[2] = fnt_hash(s_fnt_out, w[1]);
+    for (unsigned i = 0; i < 5u; i++) w[3u + i] = fnt_out_word(i * 4u);
+    w[8] = fnt_out_word(0x30u);
+    fnt_end(w[0], w);
+}
+
+typedef struct FntDraw {
+    uint32_t character;
+    uint32_t format;
+    int32_t x64;
+    int32_t y64;
+    uint16_t width;
+    uint16_t height;
+    uint16_t bytes_per_line;
+    uint8_t fill;
+} FntDraw;
+
+/* sceFontGetCharGlyphImage into the middle of the canvas, 10 words: the code; how many bytes changed
+   inside the rows the image names and how many outside them; the first and the last changed offset from
+   the buffer (signed); the sum of the changed bytes and a checksum of the named rows; whether the image
+   structure itself changed; and the allocator calls and the frees it made. */
+#define FNT_IMAGE_WORDS 10u
+static void fnt_image_row(uint32_t font, const FntDraw *d)
+{
+    uint32_t w[FNT_IMAGE_WORDS];
+    FntImage image, before;
+    memset(&image, 0, sizeof(image));
+    memset(s_fnt_canvas, d->fill, sizeof(s_fnt_canvas));
+    image.format = d->format;
+    image.x64 = d->x64;
+    image.y64 = d->y64;
+    image.width = d->width;
+    image.height = d->height;
+    image.bytes_per_line = d->bytes_per_line;
+    image.buffer = s_fnt_canvas + FNT_CANVAS_AT;
+    before = image;
+    fnt_recount();
+    fnt_begin();
+    w[0] = (uint32_t)sceFontGetCharGlyphImage(font, d->character, &image);
+    w[1] = w[2] = w[5] = 0u;
+    w[3] = w[4] = FNT_NEVER;
+    const uint32_t named = (uint32_t)d->height * d->bytes_per_line;
+    for (uint32_t i = 0; i < FNT_CANVAS; i++) {
+        if (s_fnt_canvas[i] == d->fill) continue;
+        const uint32_t at = i - FNT_CANVAS_AT;
+        if (i >= FNT_CANVAS_AT && at < named) w[1]++;
+        else w[2]++;
+        if (w[3] == FNT_NEVER) w[3] = at;
+        w[4] = at;
+        w[5] += s_fnt_canvas[i];
+    }
+    w[6] = fnt_hash(s_fnt_canvas + FNT_CANVAS_AT, named);
+    w[7] = memcmp(&image, &before, sizeof(image)) != 0;
+    w[8] = s_fnt_allocs;
+    w[9] = s_fnt_frees;
+    fnt_end(w[0], w);
+}
+
+/* A library for four fonts with the font from memory open: the fixture most groups start with. */
+static uint32_t s_fnt_lib, s_fnt_font;
+static int fnt_fixture(void)
+{
+    uint32_t error;
+    fnt_reset();
+    s_fnt_lib = fnt_newlib(4u, &error);
+    s_fnt_font = s_fnt_lib && s_fnt_file_size ? fnt_open_memory(s_fnt_lib, &error) : 0u;
+    fnt_recount();
+    return s_fnt_font != 0u;
+}
+
+#if PSP_ORACLE_CASE == HLE_CASE_FONT_CALLS
+
+/* sceFontNewLib for a number of fonts, then sceFontDoneLib on it. */
+static const FntRow k_fnt_newlib_rows[] = {
+    {"font-newlib-1", FNT_OPEN_WORDS}, {"font-donelib-1", FNT_CODE_WORDS},
+    {"font-newlib-4", FNT_OPEN_WORDS}, {"font-donelib-4", FNT_CODE_WORDS},
+    {"font-newlib-9", FNT_OPEN_WORDS}, {"font-donelib-9", FNT_CODE_WORDS},
+    {"font-newlib-10", FNT_OPEN_WORDS}, {"font-donelib-10", FNT_CODE_WORDS},
+    {"font-newlib-0", FNT_OPEN_WORDS}, {"font-donelib-0", FNT_CODE_WORDS},
+    {"font-newlib-refused", FNT_OPEN_WORDS},
+};
+static void fnt_newlib_group(void)
+{
+    static const uint32_t counts[5] = {1u, 4u, 9u, 10u, 0u};
+    uint32_t error;
+    for (unsigned i = 0; i < 5u; i++) {
+        fnt_reset();
+        fnt_begin();
+        const uint32_t lib = fnt_newlib(counts[i], &error);
+        fnt_end_open(lib, error);
+        if (!lib) {
+            const uint32_t none[FNT_CODE_WORDS] = {0u};
+            fnt_end_as("SKIP", 0u, none);
+            if (s_fnt_no_library) return;
+            continue;
+        }
+        fnt_recount();
+        fnt_begin();
+        fnt_end_code(sceFontDoneLib(lib));
+    }
+    fnt_reset();
+    s_fnt_refuse_at = 0u;
+    fnt_begin();
+    const uint32_t lib = fnt_newlib(4u, &error);
+    fnt_end_open(lib, error);
+}
+
+/* sceFontOpen by index: modes, the same font again, limits. */
+static const FntRow k_fnt_open_rows[] = {
+    {"font-open-index1-mode1", FNT_OPEN_WORDS}, {"font-open-index1-again", FNT_OPEN_WORDS},
+    {"font-open-index1-mode0", FNT_OPEN_WORDS}, {"font-open-index2", FNT_OPEN_WORDS},
+    {"font-open-index18", FNT_OPEN_WORDS}, {"font-open-index-minus1", FNT_OPEN_WORDS},
+    {"font-close-index1", FNT_CODE_WORDS}, {"font-close-index1-again", FNT_CODE_WORDS},
+    {"font-info-after-closes", FNT_INFO_WORDS}, {"font-info-index2", FNT_INFO_WORDS},
+    {"font-donelib-open-fonts", FNT_CODE_WORDS},
+};
+static void fnt_open_row(uint32_t lib, int index, uint32_t mode, uint32_t *font)
+{
+    uint32_t error;
+    fnt_recount();
+    fnt_begin();
+    *font = fnt_open(lib, index, mode, &error);
+    fnt_end_open(*font, error);
+}
+static void fnt_open_group(void)
+{
+    uint32_t error, first, again, second, none;
+    fnt_reset();
+    const uint32_t lib = fnt_newlib(4u, &error);
+    if (!lib) return;
+    fnt_open_row(lib, 1, 1u, &first);
+    fnt_open_row(lib, 1, 1u, &again);
+    fnt_open_row(lib, 1, 0u, &none);
+    fnt_open_row(lib, 2, 1u, &second);
+    fnt_open_row(lib, 18, 1u, &none);
+    fnt_open_row(lib, -1, 1u, &none);
+    if (!first || !again) return;
+    fnt_recount();
+    fnt_begin();
+    fnt_end_code(sceFontClose(first));
+    fnt_recount();
+    fnt_begin();
+    fnt_end_code(sceFontClose(again));
+    /* One open of index 1 is left when mode 0 answered the same handle, none when it did not. */
+    fnt_info_row(first);
+    if (!second) return;
+    fnt_info_row(second);
+    fnt_recount();
+    fnt_begin();
+    fnt_end_code(sceFontDoneLib(lib));
+}
+
+/* The library's number of fonts: how many opens one library answers. */
+static const FntRow k_fnt_limit_rows[] = {
+    {"font-limit1-open1", FNT_OPEN_WORDS}, {"font-limit1-open2", FNT_OPEN_WORDS},
+    {"font-limit1-memory", FNT_OPEN_WORDS}, {"font-limit1-after-close", FNT_OPEN_WORDS},
+    {"font-limit2-memory1", FNT_OPEN_WORDS}, {"font-limit2-memory2", FNT_OPEN_WORDS},
+    {"font-limit2-memory3", FNT_OPEN_WORDS}, {"font-limit9-same1", 10u},
+};
+static void fnt_limit_group(void)
+{
+    uint32_t error, font, other, w[10];
+    fnt_reset();
+    uint32_t lib = fnt_newlib(1u, &error);
+    if (!lib) return;
+    fnt_open_row(lib, 1, 1u, &font);
+    fnt_open_row(lib, 2, 1u, &other);
+    fnt_recount();
+    fnt_begin();
+    other = fnt_open_memory(lib, &error);
+    fnt_end_open(other, error);
+    if (font) (void)sceFontClose(font);
+    fnt_open_row(lib, 2, 1u, &other);
+    fnt_reset();
+    lib = fnt_newlib(2u, &error);
+    if (!lib) return;
+    for (unsigned i = 0; i < 3u; i++) {
+        fnt_recount();
+        fnt_begin();
+        font = fnt_open_memory(lib, &error);
+        fnt_end_open(font, error);
+    }
+    /* One font of a nine-font library opened ten times: each open's error, or 1 when it answered the
+       first handle and 2 when it answered another one. */
+    fnt_reset();
+    lib = fnt_newlib(9u, &error);
+    if (!lib) return;
+    fnt_begin();
+    font = 0u;
+    for (unsigned i = 0; i < 10u; i++) {
+        other = fnt_open(lib, 1, 1u, &error);
+        if (i == 0u) font = other;
+        w[i] = other == 0u ? error : other == font ? 1u : 2u;
+        s_fnt_progress++;
+    }
+    fnt_end(w[9], w);
+}
+
+/* An allocator that refuses the first, second and third request of an open. */
+static const FntRow k_fnt_refused_rows[] = {
+    {"font-open-refused-0", FNT_OPEN_WORDS}, {"font-open-refused-1", FNT_OPEN_WORDS},
+    {"font-open-after-refusal", FNT_OPEN_WORDS}, {"font-memory-refused-0", FNT_OPEN_WORDS},
+};
+static void fnt_refused_group(void)
+{
+    uint32_t error, font;
+    fnt_reset();
+    const uint32_t lib = fnt_newlib(4u, &error);
+    if (!lib) return;
+    for (unsigned i = 0; i < 2u; i++) {
+        fnt_recount();
+        s_fnt_refuse_at = i;
+        fnt_begin();
+        font = fnt_open(lib, 1, 1u, &error);
+        fnt_end_open(font, error);
+    }
+    fnt_open_row(lib, 1, 1u, &font);
+    fnt_recount();
+    s_fnt_refuse_at = 0u;
+    fnt_begin();
+    font = fnt_open_memory(lib, &error);
+    fnt_end_open(font, error);
+}
+
+/* The font from memory: info, characters it has and lacks. */
+static const FntRow k_fnt_char_rows[] = {
+    {"font-memory-open", FNT_OPEN_WORDS}, {"font-memory-info", FNT_INFO_WORDS},
+    {"font-char-0041", FNT_CHAR_WORDS}, {"font-char-0067", FNT_CHAR_WORDS},
+    {"font-char-0020", FNT_CHAR_WORDS}, {"font-char-005f", FNT_CHAR_WORDS},
+    {"font-char-0000", FNT_CHAR_WORDS}, {"font-char-0001", FNT_CHAR_WORDS},
+    {"font-char-000a", FNT_CHAR_WORDS}, {"font-char-3042", FNT_CHAR_WORDS},
+    {"font-char-ffff", FNT_CHAR_WORDS}, {"font-char-10041", FNT_CHAR_WORDS},
+    {"font-char-ffff0041", FNT_CHAR_WORDS},
+};
+static void fnt_char_group(void)
+{
+    static const uint32_t characters[11] = {0x41u, 0x67u, 0x20u, 0x5fu, 0u, 1u, 0xau, 0x3042u, 0xffffu,
+                                            0x10041u, 0xffff0041u};
+    uint32_t error;
+    fnt_reset();
+    const uint32_t lib = fnt_newlib(4u, &error);
+    if (!lib || !s_fnt_file_size) return;
+    fnt_recount();
+    fnt_begin();
+    const uint32_t font = fnt_open_memory(lib, &error);
+    fnt_end_open(font, error);
+    if (!font) return;
+    fnt_info_row(font);
+    for (unsigned i = 0; i < 11u; i++) fnt_char_row(font, characters[i]);
+    (void)sceFontClose(font);
+    (void)sceFontDoneLib(lib);
+}
+
+/* Glyph images: the five formats, then buffers that are too small, places partly or wholly outside,
+   missing characters, and what happens to bytes that were not 0. */
+static const FntRow k_fnt_image_rows[] = {
+    {"font-image-4", FNT_IMAGE_WORDS}, {"font-image-4-reversed", FNT_IMAGE_WORDS},
+    {"font-image-8", FNT_IMAGE_WORDS}, {"font-image-24", FNT_IMAGE_WORDS},
+    {"font-image-32", FNT_IMAGE_WORDS}, {"font-image-again", FNT_IMAGE_WORDS},
+    {"font-image-filled", FNT_IMAGE_WORDS}, {"font-image-half-x", FNT_IMAGE_WORDS},
+    {"font-image-half-y", FNT_IMAGE_WORDS}, {"font-image-narrow", FNT_IMAGE_WORDS},
+    {"font-image-low", FNT_IMAGE_WORDS}, {"font-image-one-pixel", FNT_IMAGE_WORDS},
+    {"font-image-short-line", FNT_IMAGE_WORDS}, {"font-image-width-0", FNT_IMAGE_WORDS},
+    {"font-image-height-0", FNT_IMAGE_WORDS}, {"font-image-line-0", FNT_IMAGE_WORDS},
+    {"font-image-right-edge", FNT_IMAGE_WORDS}, {"font-image-bottom-edge", FNT_IMAGE_WORDS},
+    {"font-image-left-of", FNT_IMAGE_WORDS}, {"font-image-above", FNT_IMAGE_WORDS},
+    {"font-image-outside-right", FNT_IMAGE_WORDS}, {"font-image-outside-left", FNT_IMAGE_WORDS},
+    {"font-image-space", FNT_IMAGE_WORDS}, {"font-image-005f", FNT_IMAGE_WORDS},
+    {"font-image-ffff", FNT_IMAGE_WORDS}, {"font-image-3042", FNT_IMAGE_WORDS},
+    {"font-image-10041", FNT_IMAGE_WORDS},
+};
+static void fnt_image_group(void)
+{
+    static const FntDraw draws[27] = {
+        {0x41u, 0u, 8 * 64, 8 * 64, 48, 48, 24, 0},
+        {0x41u, 1u, 8 * 64, 8 * 64, 48, 48, 24, 0},
+        {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x41u, 3u, 8 * 64, 8 * 64, 48, 48, 144, 0},
+        {0x41u, 4u, 8 * 64, 8 * 64, 48, 48, 192, 0},
+        {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0x5a},
+        {0x41u, 2u, 8 * 64 + 32, 8 * 64, 48, 48, 48, 0},
+        {0x41u, 2u, 8 * 64, 8 * 64 + 32, 48, 48, 48, 0},
+        {0x41u, 2u, 0, 0, 4, 48, 48, 0},
+        {0x41u, 2u, 0, 0, 48, 4, 48, 0},
+        {0x41u, 2u, 0, 0, 1, 1, 48, 0},
+        {0x41u, 2u, 0, 0, 48, 48, 4, 0},
+        {0x41u, 2u, 0, 0, 0, 48, 48, 0},
+        {0x41u, 2u, 0, 0, 48, 0, 48, 0},
+        {0x41u, 2u, 0, 0, 48, 48, 0, 0},
+        {0x41u, 2u, 44 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x41u, 2u, 8 * 64, 44 * 64, 48, 48, 48, 0},
+        {0x41u, 2u, -4 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x41u, 2u, 8 * 64, -4 * 64, 48, 48, 48, 0},
+        {0x41u, 2u, 60 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x41u, 2u, -40 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x20u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x5fu, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0},
+        {0xffffu, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x3042u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x10041u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0},
+    };
+    if (!fnt_fixture()) return;
+    for (unsigned i = 0; i < 27u; i++) fnt_image_row(s_fnt_font, &draws[i]);
+    (void)sceFontClose(s_fnt_font);
+    (void)sceFontDoneLib(s_fnt_lib);
+}
+
+/* NULL handles, each in a thread of its own: the ordinary wrong argument. */
+static const FntRow k_fnt_null_close_rows[] = {{"font-null-close", FNT_CODE_WORDS}};
+static void fnt_null_close_group(void)
+{
+    if (!fnt_fixture()) return;
+    fnt_begin();
+    fnt_end_code(sceFontClose(0u));
+}
+static const FntRow k_fnt_null_info_rows[] = {{"font-null-info", FNT_INFO_WORDS}};
+static void fnt_null_info_group(void)
+{
+    if (fnt_fixture()) fnt_info_row(0u);
+}
+static const FntRow k_fnt_null_char_rows[] = {{"font-null-char", FNT_CHAR_WORDS}};
+static void fnt_null_char_group(void)
+{
+    if (fnt_fixture()) fnt_char_row(0u, 0x41u);
+}
+static const FntRow k_fnt_null_image_rows[] = {{"font-null-image", FNT_IMAGE_WORDS}};
+static void fnt_null_image_group(void)
+{
+    static const FntDraw draw = {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0};
+    if (fnt_fixture()) fnt_image_row(0u, &draw);
+}
+/* A closed font whose memory still holds what it held. */
+static const FntRow k_fnt_closed_rows[] = {
+    {"font-closed-close", FNT_CODE_WORDS}, {"font-closed-info", FNT_INFO_WORDS},
+    {"font-closed-char", FNT_CHAR_WORDS}, {"font-closed-image", FNT_IMAGE_WORDS},
+    {"font-closed-close-again", FNT_CODE_WORDS},
+};
+static void fnt_closed_group(void)
+{
+    static const FntDraw draw = {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0};
+    if (!fnt_fixture()) return;
+    fnt_begin();
+    fnt_end_code(sceFontClose(s_fnt_font));
+    fnt_info_row(s_fnt_font);
+    fnt_char_row(s_fnt_font, 0x41u);
+    fnt_image_row(s_fnt_font, &draw);
+    fnt_recount();
+    fnt_begin();
+    fnt_end_code(sceFontClose(s_fnt_font));
+}
+/* A library finished with a font open. No call is made on a library that is NULL, finished or not a
+   library: sceFontOpenUserMemory with a font as the library stopped every user thread of a PSP-3000, the
+   stronger guard thread included, until a power cycle (hle-font-faults, 2026-12-26, boot 408). */
+static const FntRow k_fnt_done_rows[] = {{"font-done-with-font", FNT_CODE_WORDS}};
+static void fnt_done_group(void)
+{
+    if (!fnt_fixture()) return;
+    fnt_begin();
+    fnt_end_code(sceFontDoneLib(s_fnt_lib));
+}
+
+#define FNT_GROUP(name) {fnt_##name##_group, k_fnt_##name##_rows, sizeof(k_fnt_##name##_rows) / sizeof(k_fnt_##name##_rows[0])}
+static const FntGroup k_fnt_groups[] = {
+    FNT_GROUP(newlib), FNT_GROUP(char), FNT_GROUP(image), FNT_GROUP(open), FNT_GROUP(limit),
+    FNT_GROUP(refused), FNT_GROUP(done), FNT_GROUP(null_close), FNT_GROUP(null_info),
+    FNT_GROUP(null_char), FNT_GROUP(null_image), FNT_GROUP(closed),
+};
+
+#else /* HLE_CASE_FONT_FAULTS */
+
+/* One cell a group, so a fault costs only its own row. sceLibFont is a user-mode library, so a bad pointer
+   here faults the cell's own user thread; no kernel call is given one. That was not enough for a wrong library:
+   the cell after the last one below stopped the whole program (see fnt_done_group in hle-font-calls), so it
+   and the four of its kind behind it are gone. */
+
+enum { FNT_DO_CLOSE, FNT_DO_INFO, FNT_DO_CHAR, FNT_DO_IMAGE, FNT_DO_OPEN,
+       FNT_DO_MEMORY_SIZE, FNT_DO_IMAGE_BAD, FNT_DO_NULL_OUT, FNT_DO_NEWLIB };
+enum { FNT_THE_LIB, FNT_THE_FONT, FNT_ZEROS, FNT_CLEARED_FONT };
+enum { FNT_FORMAT_5, FNT_FORMAT_BIG, FNT_NO_BUFFER };
+
+typedef struct FntCell {
+    FntRow row;
+    int call;
+    int what;
+} FntCell;
+
+static const FntCell k_fnt_cells[] = {
+    {{"font-newlib-no-free", FNT_OPEN_WORDS}, FNT_DO_NEWLIB, 0},
+    {{"font-image-format-5", FNT_IMAGE_WORDS}, FNT_DO_IMAGE_BAD, FNT_FORMAT_5},
+    {{"font-image-format-ff", FNT_IMAGE_WORDS}, FNT_DO_IMAGE_BAD, FNT_FORMAT_BIG},
+    {{"font-memory-size-0", FNT_OPEN_WORDS}, FNT_DO_MEMORY_SIZE, 0},
+    {{"font-memory-size-16", FNT_OPEN_WORDS}, FNT_DO_MEMORY_SIZE, 16},
+    {{"font-memory-half", FNT_OPEN_WORDS}, FNT_DO_MEMORY_SIZE, -2},
+    {{"font-memory-null", FNT_OPEN_WORDS}, FNT_DO_MEMORY_SIZE, -1},
+    {{"font-memory-zeros", FNT_OPEN_WORDS}, FNT_DO_MEMORY_SIZE, -3},
+    {{"font-char-null-out", FNT_CODE_WORDS}, FNT_DO_NULL_OUT, FNT_DO_CHAR},
+    {{"font-info-null-out", FNT_CODE_WORDS}, FNT_DO_NULL_OUT, FNT_DO_INFO},
+    {{"font-image-null", FNT_CODE_WORDS}, FNT_DO_NULL_OUT, FNT_DO_IMAGE},
+    {{"font-image-no-buffer", FNT_IMAGE_WORDS}, FNT_DO_IMAGE_BAD, FNT_NO_BUFFER},
+    {{"font-cleared-info", FNT_INFO_WORDS}, FNT_DO_INFO, FNT_CLEARED_FONT},
+    {{"font-cleared-char", FNT_CHAR_WORDS}, FNT_DO_CHAR, FNT_CLEARED_FONT},
+    {{"font-cleared-image", FNT_IMAGE_WORDS}, FNT_DO_IMAGE, FNT_CLEARED_FONT},
+    {{"font-cleared-close", FNT_CODE_WORDS}, FNT_DO_CLOSE, FNT_CLEARED_FONT},
+    {{"font-zeros-info", FNT_INFO_WORDS}, FNT_DO_INFO, FNT_ZEROS},
+    {{"font-zeros-char", FNT_CHAR_WORDS}, FNT_DO_CHAR, FNT_ZEROS},
+    {{"font-zeros-close", FNT_CODE_WORDS}, FNT_DO_CLOSE, FNT_ZEROS},
+    {{"font-lib-as-font-info", FNT_INFO_WORDS}, FNT_DO_INFO, FNT_THE_LIB},
+    {{"font-lib-as-font-char", FNT_CHAR_WORDS}, FNT_DO_CHAR, FNT_THE_LIB},
+    {{"font-lib-as-font-image", FNT_IMAGE_WORDS}, FNT_DO_IMAGE, FNT_THE_LIB},
+    {{"font-lib-as-font-close", FNT_CODE_WORDS}, FNT_DO_CLOSE, FNT_THE_LIB},
+    {{"font-font-as-lib-open", FNT_OPEN_WORDS}, FNT_DO_OPEN, FNT_THE_FONT},
+};
+#define FNT_CELLS (sizeof(k_fnt_cells) / sizeof(k_fnt_cells[0]))
+static const FntCell *s_fnt_cell;
+static uint8_t s_fnt_zero[4096] __attribute__((aligned(64)));
+
+/* A library whose user gives no function to free with. */
+static void fnt_cell_newlib(void)
+{
+    static FntLibParams params;
+    uint32_t error = FNT_UNTOUCHED;
+    fnt_reset();
+    memset(&params, 0, sizeof(params));
+    params.num_fonts = 4u;
+    params.alloc_func = fnt_alloc;
+    fnt_begin();
+    const uint32_t lib = sceFontNewLib(&params, &error);
+    if (lib == FNT_NOT_RESIDENT) s_fnt_no_library = 1;
+    fnt_end_open(lib, error);
+}
+
+/* Bytes of a size: the whole font's first `size`, half of it (-2), none at a NULL address (-1), or
+   4 KB of zeros (-3). */
+static void fnt_cell_memory(int size)
+{
+    uint32_t error = FNT_UNTOUCHED;
+    const void *memory = size == -1 ? NULL : size == -3 ? s_fnt_zero : s_fnt_file;
+    const uint32_t bytes = size == -1 ? 0u : size == -2 ? s_fnt_file_size / 2u
+                         : size == -3 ? sizeof(s_fnt_zero) : (uint32_t)size;
+    fnt_recount();
+    fnt_begin();
+    const uint32_t font = sceFontOpenUserMemory(s_fnt_lib, memory, bytes, &error);
+    fnt_end_open(font, error);
+}
+
+static void fnt_cell_null_out(int call)
+{
+    fnt_recount();
+    fnt_begin();
+    fnt_end_code(call == FNT_DO_CHAR ? sceFontGetCharInfo(s_fnt_font, 0x41u, NULL)
+               : call == FNT_DO_INFO ? sceFontGetFontInfo(s_fnt_font, NULL)
+                                     : sceFontGetCharGlyphImage(s_fnt_font, 0x41u, NULL));
+}
+
+/* The image row with a format the library does not list, or with no buffer at all: 10 words as
+   fnt_image_row's, the canvas counted the same way. */
+static void fnt_cell_image(int bad)
+{
+    uint32_t w[FNT_IMAGE_WORDS];
+    FntImage image;
+    memset(w, 0, sizeof(w));
+    memset(&image, 0, sizeof(image));
+    memset(s_fnt_canvas, 0, sizeof(s_fnt_canvas));
+    image.format = bad == FNT_FORMAT_5 ? 5u : bad == FNT_FORMAT_BIG ? 0xffu : 2u;
+    image.x64 = image.y64 = 8 * 64;
+    image.width = image.height = image.bytes_per_line = 48;
+    image.buffer = bad == FNT_NO_BUFFER ? NULL : s_fnt_canvas + FNT_CANVAS_AT;
+    fnt_recount();
+    fnt_begin();
+    w[0] = (uint32_t)sceFontGetCharGlyphImage(s_fnt_font, 0x41u, &image);
+    for (uint32_t i = 0; i < FNT_CANVAS; i++) w[1] += s_fnt_canvas[i] != 0u;
+    w[6] = fnt_hash(s_fnt_canvas, FNT_CANVAS);
+    w[8] = s_fnt_allocs;
+    w[9] = s_fnt_frees;
+    fnt_end(w[0], w);
+}
+
+static void fnt_cell_group(void)
+{
+    static const FntDraw draw = {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0};
+    const FntCell *cell = s_fnt_cell;
+    uint32_t error, font, handle;
+    if (cell->call == FNT_DO_NEWLIB) {
+        fnt_cell_newlib();
+        return;
+    }
+    if (!fnt_fixture()) return;
+    memset(s_fnt_zero, 0, sizeof(s_fnt_zero));
+    handle = cell->what == FNT_THE_LIB ? s_fnt_lib : cell->what == FNT_ZEROS
+           ? (uint32_t)(uintptr_t)s_fnt_zero : s_fnt_font;
+    if (cell->what == FNT_CLEARED_FONT && cell->call <= FNT_DO_IMAGE) {
+        /* Closed, and every block the library was given for the font cleared, as a reused heap can be. */
+        const uint32_t from = fnt_offset(s_fnt_font);
+        (void)sceFontClose(s_fnt_font);
+        if (from < s_fnt_top) memset(s_fnt_arena + from, 0, s_fnt_top - from);
+        fnt_recount();
+    }
+    switch (cell->call) {
+        case FNT_DO_CLOSE: fnt_begin(); fnt_end_code(sceFontClose(handle)); break;
+        case FNT_DO_INFO: fnt_info_row(handle); break;
+        case FNT_DO_CHAR: fnt_char_row(handle, 0x41u); break;
+        case FNT_DO_IMAGE: fnt_image_row(handle, &draw); break;
+        case FNT_DO_OPEN:
+            fnt_begin();
+            font = fnt_open(handle, 1, 1u, &error);
+            fnt_end_open(font, error);
+            break;
+        case FNT_DO_MEMORY_SIZE: fnt_cell_memory(cell->what); break;
+        case FNT_DO_IMAGE_BAD: fnt_cell_image(cell->what); break;
+        case FNT_DO_NULL_OUT: fnt_cell_null_out(cell->what); break;
+        default: break;
+    }
+}
+#endif
+
+/* ---- the groups in their threads ---- */
+
+static int fnt_worker(SceSize args, void *argp)
+{
+    (void)args;
+    (*(const FntGroup *const *)argp)->run();
+    s_fnt_finished = 1;
+    return 0;
+}
+
+/* The rows a group did not reach. */
+static void fnt_fill(const char *first, const char *rest)
+{
+    uint32_t w[FNT_WORDS_MAX];
+    for (unsigned i = 0; i < FNT_WORDS_MAX; i++) w[i] = HLE_SENTINEL;
+    const char *status = first;
+    while (s_fnt_row < s_fnt_row_count) {
+        fnt_end_as(status, HLE_SENTINEL, w);
+        status = rest;
+    }
+}
+
+/* Runs one group; 1 when it hung. */
+static int fnt_run_group(const FntGroup *group, int allowed)
+{
+    s_fnt_rows = group->rows;
+    s_fnt_row_count = group->count;
+    s_fnt_row = 0u;
+    s_fnt_begun = 0;
+    s_fnt_finished = 0;
+    if (!allowed) {
+        fnt_fill("SKIP", "SKIP");
+        return 0;
+    }
+    const SceUID thread = sceKernelCreateThread("nk_font_cells", fnt_worker, 0x30, 0x10000,
+                                                PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU, NULL);
+    if (thread < 0 || sceKernelStartThread(thread, sizeof(group), &group) < 0) {
+        if (thread >= 0) (void)sceKernelDeleteThread(thread);
+        fnt_fill("FAIL", "SKIP");
+        return 0;
+    }
+    uint32_t progress = s_fnt_progress, still = 0u;
+    int waited;
+    for (;;) {
+        SceUInt timeout = FNT_POLL_US;
+        waited = sceKernelWaitThreadEnd(thread, &timeout);
+        if ((uint32_t)waited != FNT_WAIT_TIMEOUT) break;
+        still = progress == s_fnt_progress ? still + FNT_POLL_US : 0u;
+        progress = s_fnt_progress;
+        if (still >= FNT_STALL_US) break;
+    }
+    const int hung = !s_fnt_finished;
+    if (hung) (void)sceKernelTerminateDeleteThread(thread);
+    else (void)sceKernelDeleteThread(thread);
+    fnt_fill(!hung ? "SKIP" : s_fnt_begun ? "HANG" : "TIMEOUT", "SKIP");
+    return hung;
+}
+
+static int hle_run(void)
+{
+    uint32_t hangs = 0u, w[2];
+    hle_step("font-file");
+    const SceUID fd = sceIoOpen(FNT_FILE, PSP_O_RDONLY, 0);
+    w[0] = fd >= 0 ? 1u : (uint32_t)fd;
+    if (fd >= 0) {
+        int got;
+        while (s_fnt_file_size < FNT_FILE_CAP &&
+               (got = sceIoRead(fd, s_fnt_file + s_fnt_file_size, FNT_FILE_CAP - s_fnt_file_size)) > 0) {
+            s_fnt_file_size += (uint32_t)got;
+        }
+        (void)sceIoClose(fd);
+    }
+    w[1] = s_fnt_file_size;
+    hle_record("font-file", s_fnt_file_size && s_fnt_file_size < FNT_FILE_CAP ? "PASS" : "FAIL", w[0], w, 2u);
+#if PSP_ORACLE_CASE == HLE_CASE_FONT_CALLS
+    for (uint32_t i = 0; i < sizeof(k_fnt_groups) / sizeof(k_fnt_groups[0]); i++) {
+        hangs += (uint32_t)fnt_run_group(&k_fnt_groups[i], hangs < FNT_HANGS_MAX && !s_fnt_no_library);
+    }
+#else
+    for (uint32_t i = 0; i < FNT_CELLS; i++) {
+        s_fnt_cell = &k_fnt_cells[i];
+        const FntGroup group = {fnt_cell_group, &s_fnt_cell->row, 1u};
+        hangs += (uint32_t)fnt_run_group(&group, hangs < FNT_HANGS_MAX && !s_fnt_no_library);
+    }
+#endif
+    w[0] = hangs;
+    w[1] = (uint32_t)s_fnt_no_library;
+    hle_record("font-hangs", s_fnt_no_library ? "FAIL" : "PASS", hangs, w, 2u);
+    return !s_fnt_no_library;
+}
+
+#endif /* HLE_CASE_FONT_CALLS || HLE_CASE_FONT_FAULTS */
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_NICKNAME_LIMIT
