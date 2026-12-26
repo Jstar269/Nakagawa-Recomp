@@ -57,6 +57,7 @@ from psp_oracle.protocol import (
     DMAC_SIZE_MATRIX_TRIALS,
 )
 from psp_oracle.run_psplink import (
+    CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS,
     CAMPAIGN_QUEUE_CASES,
     PsplinkCampaignRunner,
     PsplinkSnapshot,
@@ -4060,7 +4061,8 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213},
+                         | {204, 206, 207, 208, 209, 213}
+                         | {275, 276, 277, 278, 279},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -15491,10 +15493,11 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         self.assertLess(read.index("if (!fits) {"), read.index("grb_pixel("))
         self.assertIn("#include <pspdisplay.h>", self.section)
         # Before this section the display header is included only for the four #3343 scanout-refusal
-        # cases, under their own guard; no other case's PRX imports sceDisplay.
+        # cases and the ge-time cases, under their own guard; no other case's PRX imports sceDisplay.
         before = self.probe[:self.probe.index("#if PSP_ORACLE_CASE == GE_CASE_RASTER_BOUNDS\n")]
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND\n\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
+                 "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC)\n\n"
                  "#include <pspdisplay.h>\n")
         self.assertEqual(before.count("#include <pspdisplay.h>"), 1)
         self.assertIn(guard, before)
@@ -16410,6 +16413,28 @@ def _campaign_stream(case: str, *, status: str = "PASS", result: int = 0,
     return "".join(lines)
 
 
+class GeTimeProbeTests(unittest.TestCase):
+    """CASE=ge-time-* (275 to 279, PSP-GE-TIME-001 to -005): the registered cells are the section's."""
+
+    def test_registered_cells_and_timeouts(self) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        probe = probe_source(fixture / "probe_ge_sample.c")
+        section = probe[probe.index("/* ==== GE time of the classes ge-timing did not cover"):]
+        section = section[:section.index("#endif /* GE_CASE_TIME_* */")]
+        for case, macro in (("ge-time-vertex", "VERTEX"), ("ge-time-texture", "TEXTURE")):
+            start = section.rindex(f"#if PSP_ORACLE_CASE == GE_CASE_TIME_{macro}\n")
+            table = section[section.index("static int gt2_run(void)", start):]
+            table = table[:table.index("int ok = 1;")]
+            self.assertEqual(re.findall(r'\{"([^"]+)", \{', table), parse_golden.GE_TIME_CELLS[case].split())
+        for case in parse_golden.GE_TIME_CELLS:
+            with self.subTest(case=case):
+                spec, counts = parse_golden.CAMPAIGN_PROBE_CASES[case]
+                self.assertEqual(spec.semantic_cases[0], "setup")
+                self.assertEqual(spec.semantic_cases[-1], "clocks-back")
+                self.assertEqual({counts[cell] for cell in spec.semantic_cases[1:-1]}, {15})
+                self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[case], 180)
+
+
 class XmbVramRefusalTests(unittest.TestCase):
     """#3343: the XMB keeps live data in VRAM 0x110000..0x13ffff, so every probe case that writes
     there draws only when no framebuffer is scanned out (the game context). ge-raster-bounds and
@@ -16445,9 +16470,10 @@ class XmbVramRefusalTests(unittest.TestCase):
                          ("dma-timing", "ge-raster", "ge-through-z", "ge-rtt", "ge-depth-round"))
         self.assertEqual(set(parse_golden.GE_DISPLAY_RULE_CASES),
                          {"ge-raster-bounds", "ge-depth-bounds", "ge-aa-line"})
-        # The shared helper is compiled only into the four ge cases that use it.
+        # The shared helper is compiled only into the ge cases that use it.
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND\n")
+                 "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
+                 "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC)\n")
         self.assertIn(guard, self.ge)
         helper = self.ge[self.ge.index(guard):]
         helper = helper[:helper.index("#endif")]

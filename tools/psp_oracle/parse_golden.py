@@ -3099,6 +3099,75 @@ _register_campaign_probe(
     "ge-depth-bounds", "PSP-GE-RASTER-004", GE_DEPTH_BOUNDS_ROWS,
 )
 
+# ge-time-* (275 to 279, probe_ge_sample.c, PSP-GE-TIME-001 to -005): the GE time of the classes ge-timing did
+# not cover. `setup` (5 words), one 15-word record per cell in order, and `clocks-back`. Shape and order
+# only: the stream measures time, so no word is asserted.
+GE_TIME_CELLS: dict[str, str] = {
+    "ge-time-vertex": """
+        c-pos32 c-pos16 c-pos8 c-strip fan i16 i16-255 i16-same i8-255 i8-same i32 i16-pos16 i16-pos8 i8-pos16
+        i8-pos8 i16-strip c-col8888 col565 col5551 col4444 c-uv32 uv16 uv8 c-nrm32 nrm16 nrm8 p16-c565 p16-uv16
+        p16-n8 p8-uv8 p16-uv16-c565 p16-uv16-n8 p16-uv8-n8 pf-uvf-c8888 pf-uvf-nf p16-all16-i16 c-w32-1 w16-1 w8-1
+        w32-2 w32-3 c-w32-4 w16-4 w8-4 w16-8 w8-8 w8-4-p16-n8 w8-8-p16-n8-uv16 c-lights0 c-lights1 lights2 lights3
+        c-lights4 dir-spec1 dir-spec4 dir-pow4 point1 point4 spot1 spot4 spot-spec4 lights4-p16-n8 morph2 morph4
+        morph8 morph2-p16 morph2-nf bez-4x4-1 bez-4x4-2 bez-4x4-4 bez-4x4-8 bez-4x4-16 bez-7x7-4 bez-4x4-4-p16
+        bez-4x4-4-uvc spl-4x4-4 spl-4x4-8 spl-7x7-4
+    """,
+    "ge-time-through": """
+        c-tri-p16-c8888 tri-p16 tri-pf tri-p16-c565 tri-p16-c4444 tri-p16-uv16 tri-pf-uvf tri-p16-uv16-c8888
+        tri-pf-uvf-c8888 strip fan sprite sprite-uv16 sprite-pf-uvf point point-pf spr-2x16 tris-2x16 spr-4x16
+        tris-4x16 spr-8x16 tris-8x16 spr-16x16 tris-16x16 spr-32x16 tris-32x16 spr-40x16 tris-40x16 spr-48x16
+        tris-48x16 spr-60x16 tris-60x16 spr-80x16 tris-80x16 spr-160x16 tris-160x16 spr-480x16 tris-480x16 spr-8x128
+        tris-8x128 spr-32x128 tris-32x128 spr-480x128 tris-480x128 spr-480x4 tris-480x4 spr-32x2 tris-32x2 line-1x0
+        line-8x0 line-32x0 line-128x0 line-400x0 line-0x8 line-0x32 line-0x128 line-8x8 line-32x32 line-128x128
+        line-128x32 line-32x128 lines-8x0 lines-32x32 lines-128x0
+    """,
+    "ge-time-texture": """
+        c-565-64 c-565-512 c-8888-64 c-8888-512 c-t8-512 c-8888s-512 5551-64 5551-512 5551s-512 4444-64 4444-512
+        4444s-512 t16-64 t16-512 t32-64 t32-512 t4-128 t4-256 t4s-128 t4s-256 t8s-64 t8s-128 t8s-256 565s-128
+        565s-256 8888s-32 8888-8 8888-16 8888-32 565-16 565-32 t8-32 8888-64x32 8888-32x64 8888-512x64 8888-64x512
+        8888-256x128 8888-128x256 565-512x64 565-64x512 565-128x64 t8-512x64 t8-64x512 t8-128x64 t8s-512x256
+        t4-512x256 8888-512-mag 8888-512-min 8888-512-lin t8s-256-lin 4444s-256-lin 565-64-lin 8888s-64-lin
+        8888-512-half 8888-512-halflin 8888-512-x2 8888-512-x4 t8s-512-half t8s-512-x2 t8s-512-x4 8888s-512-half
+        8888s-512-x2 8888s-512-x2lin v-8888-64 v-8888-512 v-8888s-512 v-565-512 v-565s-512 v-t8-512 v-t8s-512
+        v-t4s-512 v-8888-512-lin c-dxt1-512 dxt3-64 dxt3-512 dxt5-64 dxt5-512 dxt5-512-lin
+    """,
+    "ge-time-fill": """
+        w4-565 w8-565 w16-565 w24-565 w32-565 w33-565 w34-565 w36-565 w40-565 w47-565 w48-565 w56-565 w60-565
+        w63-565 w64-565 w96-565 w4-5551 w32-5551 w40-5551 w60-5551 w4-4444 w32-4444 w40-4444 w60-4444 w4-8888
+        w8-8888 w16-8888 w24-8888 w32-8888 w33-8888 w34-8888 w36-8888 w40-8888 w47-8888 w48-8888 w56-8888 w60-8888
+        w63-8888 w64-8888 w96-8888 base-8888 base-565 blend-8888 blend-565 blend-add-8888 blend-add-565
+        blend-min-8888 blend-min-565 atest-8888 atest-565 atest-fail-8888 atest-fail-565 dither-8888 dither-565
+        fog-8888 fog-565 sten-keep-8888 sten-keep-565 sten-repl-8888 sten-repl-565 sten-incr-8888 sten-incr-565
+        sten-fail-8888 sten-fail-565 ctest-8888 ctest-565 ctest-fail-8888 ctest-fail-565 logic-xor-8888
+        logic-xor-565 logic-copy-8888 logic-copy-565 mask-rgb-8888 mask-rgb-565 mask-all-8888 mask-all-565
+        mask-a-8888 mask-a-565 z-test-8888 z-test-565 z-write-8888 z-write-565 z-fail-8888 z-fail-565 blend-z-8888
+        blend-z-565 blend-dith-8888 blend-dith-565 aa-8888 aa-565 clr-c-8888 clr-c-565 clr-a-8888 clr-a-565
+        clr-ca-8888 clr-ca-565 clr-z-8888 clr-z-565 clr-cz-8888 clr-cz-565 clr-caz-8888 clr-caz-565 z-w4-8888
+        z-w4-565 z-w8-8888 z-w8-565 z-w16-8888 z-w16-565 z-w32-8888 z-w32-565 z-w48-8888 z-w48-565 z-w64-8888
+        z-w64-565 clr-w4-8888 clr-w4-565 clr-w8-8888 clr-w8-565 clr-w16-8888 clr-w16-565 clr-w32-8888 clr-w32-565
+        clr-w48-8888 clr-w48-565 clr-w64-8888 clr-w64-565
+    """,
+    "ge-time-misc": """
+        clut32-1 clut32-2 clut32-4 clut32-8 clut32-16 clut32-32 clut16-1 clut16-2 clut16-4 clut16-8 clut16-16
+        clut16-32 sw-none-8888 sw-none-t8 sw-flush-8888 sw-flush-t8 sw-tex-8888 sw-tex-t8 sw-tex-clut-8888
+        sw-tex-clut-t8 sw-sync-8888 sw-sync-t8 sw-blend-8888 sw-blend-t8 tri-1 tri-2 tri-4 tri-8 tri-16 tri-32
+        tri-64 tri-128 tri-tex-1 tri-tex-2 tri-tex-4 tri-tex-8 tri-tex-16 tri-tex-32 tri-tex-64 tri-tex-128
+        tri-tex-bz-1 tri-tex-bz-2 tri-tex-bz-4 tri-tex-bz-8 tri-tex-bz-16 tri-tex-bz-32 tri-tex-bz-64 tri-tex-bz-128
+        xvv-16-4x128 xvv-32-4x128 xvv-16-16x128 xvv-32-16x128 xvv-16-64x128 xvv-32-64x128 xvv-16-256x128
+        xvv-32-256x128 xvv-16-512x128 xvv-32-512x128 xvv-16-512x16 xvv-32-512x16 xrv-16-4x128 xrv-32-4x128
+        xrv-16-16x128 xrv-32-16x128 xrv-16-64x128 xrv-32-64x128 xrv-16-256x128 xrv-32-256x128 xrv-16-512x128
+        xrv-32-512x128 xrv-16-512x16 xrv-32-512x16 xvr-16-4x128 xvr-32-4x128 xvr-16-16x128 xvr-32-16x128
+        xvr-16-64x128 xvr-32-64x128 xvr-16-256x128 xvr-32-256x128 xvr-16-512x128 xvr-32-512x128 xvr-16-512x16
+        xvr-32-512x16 xrr-16-4x128 xrr-32-4x128 xrr-16-16x128 xrr-32-16x128 xrr-16-64x128 xrr-32-64x128
+        xrr-16-256x128 xrr-32-256x128 xrr-16-512x128 xrr-32-512x128 xrr-16-512x16 xrr-32-512x16
+    """,
+}
+for _number, (_case, _cells) in enumerate(GE_TIME_CELLS.items(), 1):
+    _register_campaign_probe(
+        _case, f"PSP-GE-TIME-00{_number}",
+        {"setup": 5, **{cell: 15 for cell in _cells.split()}, "clocks-back": 0},
+    )
+
 # ge-aa-line (194, probe_ge_aa_line.c): #3325's antialiased-line cells. First `display-check`
 # (9 words, as ge-depth-bounds') and `edram` (2 words); when either is SKIP every later record
 # is SKIP with the same word count. Then per draw of GE_AA_LINE_DRAWS (family, then geometry,
