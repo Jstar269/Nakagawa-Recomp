@@ -192,6 +192,10 @@ static uint64_t move_clock_ms(void) {
 }
 
 /* An open file stops no move here. */
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static void move_refused_as_held(void) { errno = EACCES; }
+#endif
+
 static int move_try(const char *from, const char *to, int (*move)(const char *, const char *), bool *held) {
     *held = false;
     return move(from, to);
@@ -3120,6 +3124,15 @@ bool nk_platform_os_error_is_disk_full(int os_error) {
 
 bool nk_platform_os_error_is_path_too_long(int os_error) {
     return os_error == ENAMETOOLONG;
+}
+
+bool nk_platform_os_error_is_held(int os_error) {
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    /* move_wait's own error for a file that a test holds. */
+    if (g_nk_platform_test_move_held) return os_error == EACCES;
+#endif
+    (void)os_error;
+    return false;
 }
 
 bool nk_platform_find_system_ui_font(char *out_path, size_t out_len) {

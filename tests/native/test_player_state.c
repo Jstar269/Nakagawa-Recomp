@@ -16779,10 +16779,14 @@ static void test_saves_removal_stops_when_the_backup_finds_nothing(void) {
 #define SAVES_TEST_FULL ERROR_DISK_FULL
 #define SAVES_TEST_HELD ERROR_ACCESS_DENIED
 #define SAVES_TEST_LONG ERROR_FILENAME_EXCED_RANGE
+#define SAVES_TEST_QUOTA ERROR_DISK_QUOTA_EXCEEDED
+#define SAVES_TEST_BROKEN ERROR_IO_DEVICE
 #else
 #define SAVES_TEST_FULL ENOSPC
 #define SAVES_TEST_HELD EACCES
 #define SAVES_TEST_LONG ENAMETOOLONG
+#define SAVES_TEST_QUOTA EDQUOT
+#define SAVES_TEST_BROKEN EIO
 #endif
 typedef struct {
     int folder;
@@ -19465,6 +19469,24 @@ static void test_saves_a_record_without_its_name_brings_them_back(void) {
     printf("PASS: saves: a whole record without its name brings hidden saves back\n");
 }
 
+/* The card for a record that `os_error` stopped. Another program is named only when the system says that
+   the file is open somewhere, which only Windows does: elsewhere that stops no move and no delete. */
+static const char *saves_test_record_card(int os_error, bool made_gone) {
+#if defined(_WIN32) || defined(_WIN64)
+    const bool held = os_error == ERROR_ACCESS_DENIED;
+#else
+    const bool held = false;
+    (void)os_error;
+#endif
+    static char card[PLAYER_ERROR_DETAILS_MAX];
+    snprintf(card, sizeof(card), held ? "Another program is using a file in the saves folder, %s Close other "
+                                        "programs, then try again."
+                                      : "The drive didn't confirm the change, %s Check the drive, then try again.",
+             made_gone ? "so the saves and the game stayed. What Nakagawa made for the game was already deleted."
+                       : "so nothing was removed.");
+    return card;
+}
+
 /* The new record's file can't go: it would be read at the next start, when its saves may be half
    deleted. So no save moves, on a full drive neither. A folder in its place stands for it here. */
 static char s_record_stays[NK_MAX_PATH * 2 + 16];
@@ -19491,8 +19513,7 @@ static void test_saves_removal_needs_its_unnamed_record_gone(void) {
         g_player_saves_test_refuse_aside = NULL;
         g_player_saves_test_refuse_record_name = NULL;
         assert(s_recorded_moves.moves == 0u && saves_test_removal_whole(&r) == 2u);
-        assert(strcmp(error, "Another program is using a file in the saves folder, so nothing was removed. "
-                             "Close other programs, then try again.") == 0);
+        assert(strcmp(error, saves_test_record_card(SAVES_TEST_HELD, false)) == 0);
         assert(nk_platform_remove_tree(s_record_stays, NULL));
         saves_test_removal_free(&r);
     }
@@ -19509,9 +19530,10 @@ static bool saves_test_refuse_record_name(void) {
    counts, as for a save: the removal goes on with its record. Failing before: a record whose end was
    lost was taken for still there, and the saves went back without one.
    A record refused its name for any other reason than a full drive stops the removal too; a full
-   drive's removal goes on without a record, or no game could be removed from it (#5807). */
+   drive's removal goes on without a record, or no game could be removed from it (#5807). The card names
+   another program only for a file that is open somewhere. Failing before: for a broken drive too. */
 static void test_saves_removal_record_name_and_place(void) {
-    for (unsigned mode = 0u; mode < 6u; ++mode) {
+    for (unsigned mode = 0u; mode < 8u; ++mode) {
         SavesTestRemoval r;
         char error[PLAYER_ERROR_DETAILS_MAX] = "";
         const unsigned kind = mode / 2u;
@@ -19523,18 +19545,19 @@ static void test_saves_removal_record_name_and_place(void) {
         g_player_saves_test_refuse_aside = saves_test_moves_are_recorded;
         if (kind == 0u) g_nk_platform_test_move_held = held_record_seam;
         else g_player_saves_test_refuse_record_name = saves_test_refuse_record_name;
-        s_record_name_error = kind == 1u ? SAVES_TEST_HELD : SAVES_TEST_FULL;
+        s_record_name_error = kind == 1u ? SAVES_TEST_HELD : kind == 2u ? SAVES_TEST_FULL : SAVES_TEST_BROKEN;
         const bool removed = player_app_remove_game_and_data(
             r.s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error, sizeof(error));
         g_nk_platform_test_move_held = NULL;
         g_player_saves_test_refuse_aside = NULL;
         g_player_saves_test_refuse_record_name = NULL;
-        assert(removed == (kind != 1u) && saves_test_removal_whole(&r) == (removed ? 0u : 2u));
-        assert((s_recorded_moves.moves != 0u) == (kind != 1u));
+        assert(removed == (kind == 0u || kind == 2u) && saves_test_removal_whole(&r) == (removed ? 0u : 2u));
+        assert(removed || strcmp(error, saves_test_record_card(s_record_name_error, false)) == 0);
+        assert((s_recorded_moves.moves != 0u) == removed);
         assert(s_recorded_moves.unrecorded == (kind == 2u ? s_recorded_moves.moves : 0u));
         /* The try and the removal each say that they had none. */
-        assert(dev_log_count(r.s.app, "SVN04947: the saves are moved without a recovery record") ==
-               (kind == 2u ? 2u : 0u));
+        assert(dev_log_count(r.s.app, "SVN04947: the saves are moved without a recovery record: the drive is "
+                                      "full") == (kind == 2u ? 2u : 0u));
         assert(kind != 0u || (s_held_record.asked[RECORD_NAME] == 2u && s_held_record.asked[RECORD_END] == 2u));
         assert(saves_test_removal_hidden(&r, NULL, 0u) == 0u);
         assert(saves_test_entries_named(r.s.f.saves_root, ".nakagawa-save-swap") == 0u);
@@ -19543,32 +19566,80 @@ static void test_saves_removal_record_name_and_place(void) {
     printf("PASS: saves: no save moves without a record, and a record counts by where it is\n");
 }
 
-/* The nth making of a record's file, or writing of what is in it, is refused for `error`. */
-static struct { bool made; unsigned nth, calls; int error; } s_record_file;
-static bool saves_test_refuse_record_file(bool made) {
-    if (made != s_record_file.made || ++s_record_file.calls != s_record_file.nth) return false;
+/* The end of a record that is refused though no program has it open: its file is gone. */
+static unsigned s_record_ends;
+static void saves_test_lose_the_record(const char *step, const char *path) {
+    if (strcmp(step, "end") != 0) return;
+    ++s_record_ends;
+    (void)nk_remove_utf8(path);
+}
+
+/* #5900: the end of a record that fails for another reason than an open file is the drive's fault. */
+static void test_saves_removal_end_of_its_record_fails(void) {
+    for (int shared = 0; shared < 2; ++shared) {
+        SavesTestRemoval r;
+        char error[PLAYER_ERROR_DETAILS_MAX] = "";
+        saves_test_removal_make(&r, shared != 0);
+        s_record_ends = 0u;
+        g_player_saves_test_watch_disk = saves_test_lose_the_record;
+        assert(!player_app_remove_game_and_data(
+            r.s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error, sizeof(error)));
+        g_player_saves_test_watch_disk = NULL;
+        assert(s_record_ends != 0u && strcmp(error, saves_test_record_card(SAVES_TEST_BROKEN, false)) == 0);
+        assert(saves_test_removal_whole(&r) == 2u && saves_test_removal_hidden(&r, NULL, 0u) == 0u);
+        assert(saves_test_entries_named(r.s.f.saves_root, ".nakagawa-save-swap") == 0u);
+        saves_test_removal_free(&r);
+    }
+    printf("PASS: saves: a record that can't end isn't blamed on another program\n");
+}
+
+/* The nth time of one step of a record's file is refused for `error`, or for none that is named. */
+static struct { PlayerRecordStep step; unsigned nth, calls; int error; bool unnamed; } s_record_file;
+static void saves_test_set_stream_error(int os_error) {
 #if defined(_WIN32) || defined(_WIN64)
-    /* A sync tells its error like a system call, a C stream call by its own. */
-    if (!made) (void)_set_doserrno((unsigned long)s_record_file.error);
+    errno = os_error == ERROR_DISK_FULL ? ENOSPC : 0;
+    (void)_set_doserrno((unsigned long)os_error);
+#else
+    errno = os_error;
+#endif
+}
+
+static bool saves_test_refuse_record_file(PlayerRecordStep step) {
+    if (step == PLAYER_RECORD_STEP_START && s_record_file.unnamed) saves_test_set_stream_error(SAVES_TEST_FULL);
+    if (step != s_record_file.step || ++s_record_file.calls != s_record_file.nth) return false;
+    if (s_record_file.unnamed) return true;
+    /* Windows tells a sync's error like a system call's, and those of the C library's calls apart. */
+#if defined(_WIN32) || defined(_WIN64)
+    if (step != PLAYER_RECORD_STEP_WRITE) {
+        SetLastError(ERROR_SUCCESS);
+        saves_test_set_stream_error(s_record_file.error);
+        return true;
+    }
 #endif
     saves_test_set_os_error(s_record_file.error);
     return true;
 }
 
-/* #4947: a record that can't be made or written, in the try or in the removal after it. Only a full
-   drive's removal goes on without one (#5807). Any other failure stops it with every save in its place,
-   as nothing would bring the saves back after a stop. Failing before: every failure was taken for a
-   full drive. */
+/* #4947: a record that can't be made, written or closed, in the try or in the removal after it. Only a
+   full drive's removal goes on without one (#5807), or one whose user has no share of it left. Any other
+   failure stops it with every save in its place, as nothing would bring the saves back after a stop.
+   Failing before: every failure was taken for a full drive. */
 static void test_saves_removal_stops_when_its_record_cannot_be_written(void) {
-    for (unsigned mode = 0u; mode < 16u; ++mode) {
+    static const int k_errors[] = {SAVES_TEST_FULL, SAVES_TEST_QUOTA, SAVES_TEST_HELD, SAVES_TEST_BROKEN};
+    static const PlayerRecordStep k_steps[] = {PLAYER_RECORD_STEP_MAKE, PLAYER_RECORD_STEP_WRITE,
+                                               PLAYER_RECORD_STEP_CLOSE};
+    for (unsigned mode = 0u; mode < 48u + 2u; ++mode) {
         SavesTestRemoval r;
-        char error[PLAYER_ERROR_DETAILS_MAX] = "", expected[PLAYER_ERROR_DETAILS_MAX];
-        const bool full = (mode & 2u) != 0u;
-        saves_test_removal_make(&r, (mode & 1u) != 0u);
+        char error[PLAYER_ERROR_DETAILS_MAX] = "";
+        /* The last two: the failure isn't named, and an older one of a full drive is still there. */
+        const bool unnamed = mode >= 48u;
+        const bool full = !unnamed && mode / 2u % 4u < 2u;
+        saves_test_removal_make(&r, mode % 2u != 0u);
         memset(&s_record_file, 0, sizeof(s_record_file));
-        s_record_file.made = (mode & 4u) != 0u;
-        s_record_file.nth = (mode & 8u) != 0u ? 2u : 1u;
-        s_record_file.error = full ? SAVES_TEST_FULL : SAVES_TEST_HELD;
+        s_record_file.unnamed = unnamed;
+        s_record_file.step = unnamed ? PLAYER_RECORD_STEP_MAKE : k_steps[mode / 8u % 3u];
+        s_record_file.nth = !unnamed && mode >= 24u ? 2u : 1u;
+        s_record_file.error = k_errors[mode / 2u % 4u];
         memset(&s_recorded_moves, 0, sizeof(s_recorded_moves));
         s_recorded_moves.marker = r.marker;
         g_player_saves_test_refuse_aside = saves_test_moves_are_recorded;
@@ -19580,21 +19651,108 @@ static void test_saves_removal_stops_when_its_record_cannot_be_written(void) {
         assert(s_record_file.calls >= s_record_file.nth);
         assert(removed == full && saves_test_removal_whole(&r) == (full ? 0u : 2u));
         assert((s_recorded_moves.unrecorded != 0u) == full);
-        assert(dev_log_count(r.s.app, "SVN04947: the saves are moved without a recovery record") ==
-               (full ? 1u : 0u));
-        if (!full) {
-            snprintf(expected, sizeof(expected), "The drive didn't confirm the change, %s Check the drive, then "
-                                                 "try again.",
-                     s_record_file.nth == 1u ? "so nothing was removed."
-                                             : "so the saves and the game stayed. What Nakagawa made for the "
-                                               "game was already deleted.");
-            assert(strcmp(error, expected) == 0);
-        }
+        assert(dev_log_count(r.s.app, "SVN04947: the saves are moved without a recovery record: the drive is "
+                                      "full") == (full ? 1u : 0u));
+        assert(dev_log_count(r.s.app, "removal stopped at .nakagawa-save-swap") == (full ? 0u : 1u));
+        assert(full || strcmp(error, saves_test_record_card(SAVES_TEST_BROKEN, s_record_file.nth == 2u)) == 0);
         assert(saves_test_removal_hidden(&r, NULL, 0u) == 0u);
         assert(saves_test_entries_named(r.s.f.saves_root, ".nakagawa-save-swap") == 0u);
         saves_test_removal_free(&r);
     }
     printf("PASS: saves: a removal stops when its record can't be written, except on a full drive\n");
+}
+
+/* No free name for a record, no memory for one, and more saves than it can name: no save moves. */
+static void test_saves_removal_stops_without_room_for_its_record(void) {
+    for (unsigned mode = 0u; mode < 6u; ++mode) {
+        SavesTestRemoval r;
+        char error[PLAYER_ERROR_DETAILS_MAX] = "", path[NK_MAX_PATH * 2 + 32];
+        const unsigned kind = mode / 2u;
+        saves_test_removal_make(&r, mode % 2u != 0u);
+        /* Folders, which no clearing of old records deletes. */
+        for (unsigned n = 1u; kind == 0u && n <= 99u; ++n) {
+            if (n == 1u) snprintf(path, sizeof(path), "%s.part", r.marker);
+            else snprintf(path, sizeof(path), "%s-%u.part", r.marker, n);
+            assert(nk_platform_mkdir_p(path));
+        }
+        player_saves_test_record_room(kind == 1u ? 1u : kind == 2u ? 48u : 0u);
+        memset(&s_recorded_moves, 0, sizeof(s_recorded_moves));
+        s_recorded_moves.marker = r.marker;
+        g_player_saves_test_refuse_aside = saves_test_moves_are_recorded;
+        assert(!player_app_remove_game_and_data(
+            r.s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error, sizeof(error)));
+        g_player_saves_test_refuse_aside = NULL;
+        player_saves_test_record_room(0u);
+        assert(s_recorded_moves.moves == 0u && saves_test_removal_whole(&r) == 2u);
+        assert(strcmp(error, kind == 0u ? saves_test_record_card(SAVES_TEST_BROKEN, false)
+                                        : "There was not enough memory to remove the game.") == 0);
+        for (unsigned n = 1u; kind == 0u && n <= 99u; ++n) {
+            if (n == 1u) snprintf(path, sizeof(path), "%s.part", r.marker);
+            else snprintf(path, sizeof(path), "%s-%u.part", r.marker, n);
+            assert(nk_platform_remove_tree(path, NULL));
+        }
+        saves_test_removal_free(&r);
+    }
+    printf("PASS: saves: a removal stops without a name or room for its record\n");
+}
+
+/* A game with very many saves: the record names them all, and brings all of them back after a stop.
+   Failing before: past 256 KiB the removal went on without one. */
+static void test_saves_removal_records_very_many_saves(void) {
+    enum { MANY = 6600 };
+    SavesTestRemoval r;
+    char error[PLAYER_ERROR_DETAILS_MAX] = "", save[NK_MAX_PATH * 2], name[64];
+    saves_test_removal_make(&r, true);
+    for (unsigned i = 0u; i < MANY; ++i) {
+        snprintf(name, sizeof(name), "PSP/SAVEDATA/SVN04947MANYSA%05u", i);
+        stick_test_path(save, sizeof(save), r.s.paths.stick, name);
+        assert(nk_platform_mkdir_p(save));
+    }
+    memset(&s_recorded_moves, 0, sizeof(s_recorded_moves));
+    s_recorded_moves.marker = r.marker;
+    g_player_saves_test_refuse_aside = saves_test_moves_are_recorded;
+    player_saves_test_stop_at_rename(MANY / 2u);
+    assert(!player_app_remove_game_and_data(
+        r.s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error, sizeof(error)));
+    player_saves_test_stop_at_rename(0u);
+    g_player_saves_test_refuse_aside = NULL;
+    assert(s_recorded_moves.moves != 0u && s_recorded_moves.unrecorded == 0u);
+    assert(dev_log_count(r.s.app, "without a recovery record") == 0u);
+    assert(saves_test_removal_hidden(&r, NULL, 0u) != 0u && nk_platform_file_exists(r.marker));
+    saves_test_next_start();
+    assert(saves_test_removal_whole(&r) == 2u && saves_test_removal_hidden(&r, NULL, 0u) == 0u);
+    for (unsigned i = 0u; i < MANY; ++i) {
+        snprintf(name, sizeof(name), "PSP/SAVEDATA/SVN04947MANYSA%05u", i);
+        stick_test_path(save, sizeof(save), r.s.paths.stick, name);
+        assert(nk_platform_dir_exists(save));
+    }
+    saves_test_removal_free(&r);
+    printf("PASS: saves: a record has room for very many saves\n");
+}
+
+/* A game's own folder while the stick's lock can't be had: the removal goes on without a record, as a
+   running game would block it else. The log says why there is none. */
+static void test_saves_removal_says_why_it_has_no_record(void) {
+    for (int io = 0; io < 2; ++io) {
+        SavesTestRemoval r;
+        NkMemstickPaths paths;
+        NkFileLock lock;
+        char error[PLAYER_ERROR_DETAILS_MAX] = "";
+        saves_test_removal_make(&r, false);
+        assert(nk_memstick_layout_paths(r.s.f.saves_root, &paths));
+        if (!nk_platform_path_missing(paths.lock)) assert(nk_remove_utf8(paths.lock) == 0);
+        if (io) assert(nk_platform_mkdir_p(paths.lock));
+        else assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+        assert(player_app_remove_game_and_data(
+            r.s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error, sizeof(error)));
+        assert(dev_log_count(r.s.app, io ? "without a recovery record: the shared Memory Stick can't be locked"
+                                         : "without a recovery record: a game or another Nakagawa uses the "
+                                           "shared Memory Stick") == 2u);
+        if (io) assert(nk_platform_remove_tree(paths.lock, NULL));
+        else nk_platform_file_lock_release(&lock);
+        saves_test_removal_free(&r);
+    }
+    printf("PASS: saves: the log says why a removal has no record\n");
 }
 
 /* #5900: Restore runs in the window, so there the new record is tried once, and nothing is changed. */
@@ -39540,6 +39698,10 @@ int main(int argc, char **argv) {
         test_saves_removal_record_waits_for_an_open_file();
         test_saves_removal_record_name_and_place();
         test_saves_removal_stops_when_its_record_cannot_be_written();
+        test_saves_removal_end_of_its_record_fails();
+        test_saves_removal_stops_without_room_for_its_record();
+        test_saves_removal_records_very_many_saves();
+        test_saves_removal_says_why_it_has_no_record();
         test_restore_tries_its_record_once();
         test_saves_a_record_without_its_name_brings_them_back();
         test_saves_removal_needs_its_unnamed_record_gone();
@@ -39825,6 +39987,10 @@ int main(int argc, char **argv) {
     test_saves_removal_record_waits_for_an_open_file();
     test_saves_removal_record_name_and_place();
     test_saves_removal_stops_when_its_record_cannot_be_written();
+    test_saves_removal_end_of_its_record_fails();
+    test_saves_removal_stops_without_room_for_its_record();
+    test_saves_removal_records_very_many_saves();
+    test_saves_removal_says_why_it_has_no_record();
     test_restore_tries_its_record_once();
     test_saves_a_record_without_its_name_brings_them_back();
     test_saves_removal_needs_its_unnamed_record_gone();

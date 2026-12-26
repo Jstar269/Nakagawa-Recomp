@@ -132,12 +132,17 @@ static uint64_t move_clock_ms(void) {
     return GetTickCount64();
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static void move_refused_as_held(void) {
+    errno = EACCES;
+    SetLastError(ERROR_SHARING_VIOLATION);
+}
+#endif
+
 static int move_try(const char *from, const char *to, int (*move)(const char *, const char *), bool *held) {
     SetLastError(ERROR_SUCCESS);
     const int moved = move(from, to);
-    const DWORD error = GetLastError();
-    *held = moved == -1 && (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION ||
-                            error == ERROR_LOCK_VIOLATION);
+    *held = moved == -1 && nk_platform_os_error_is_held((int)GetLastError());
     return moved;
 }
 
@@ -3077,11 +3082,18 @@ int nk_platform_last_stream_error(void) {
 }
 
 bool nk_platform_os_error_is_disk_full(int os_error) {
-    return os_error == ERROR_DISK_FULL || os_error == ERROR_HANDLE_DISK_FULL;
+    /* The last is a network drive's, for a share with a limit for each user. */
+    return os_error == ERROR_DISK_FULL || os_error == ERROR_HANDLE_DISK_FULL ||
+           os_error == ERROR_DISK_QUOTA_EXCEEDED;
 }
 
 bool nk_platform_os_error_is_path_too_long(int os_error) {
     return os_error == ERROR_FILENAME_EXCED_RANGE;
+}
+
+bool nk_platform_os_error_is_held(int os_error) {
+    return os_error == ERROR_ACCESS_DENIED || os_error == ERROR_SHARING_VIOLATION ||
+           os_error == ERROR_LOCK_VIOLATION;
 }
 
 static bool system_font_file_exists(const char *path) {

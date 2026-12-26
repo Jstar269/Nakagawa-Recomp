@@ -13573,7 +13573,10 @@ void player_saves_test_lose_rename_replies(unsigned nth, bool all_after) {
 }
 
 bool (*g_player_saves_test_refuse_record_name)(void);
-bool (*g_player_saves_test_refuse_record_file)(bool made);
+bool (*g_player_saves_test_refuse_record_file)(PlayerRecordStep step);
+static size_t s_saves_record_room;
+
+void player_saves_test_record_room(size_t bytes) { s_saves_record_room = bytes; }
 
 static bool s_saves_swap_finish_fails;
 static bool s_saves_stop;       /* a rename that fails is a stop: no record goes after it */
@@ -15354,8 +15357,9 @@ static bool player_stick_resolve(const char *stick, const char *relative, char *
    (before the first rename or after the second). Otherwise put the old save back.
    Recovery never removes either copy or assumes that staging finished. */
 #define PLAYER_SWAP_MARKER ".nakagawa-save-swap"
-/* Room for the names of every save one removal moves. */
-#define PLAYER_SWAP_RECORD_MAX (256u * 1024u)
+/* Room for the names of every save one removal moves: over 7,000 of the longest, and about 190,000 as
+   long as a PSP's. The system gives only the part that is used. */
+#define PLAYER_SWAP_RECORD_MAX (8u * 1024u * 1024u)
 static void player_saves_drop_empty(const char *saves, char *folder);
 /* Between the disc ID and the stamp of a folder that holds a save set aside (#4850). */
 #define PLAYER_SET_ASIDE "-aside-"
@@ -15442,7 +15446,8 @@ static bool player_swap_part(const char *marker, const char *ext, unsigned n, ch
 /* What keeps a removal's saves where they are, though none of them is held itself. */
 typedef enum {
     PLAYER_RECORD_FINE = 0,
-    PLAYER_RECORD_HELD,            /* a rename of the record was refused: a program has it open */
+    PLAYER_RECORD_HELD,            /* a program has the record's file open */
+    PLAYER_RECORD_NO_ROOM,         /* no memory for it, or more saves than it can name */
     PLAYER_RECORD_UNCONFIRMED      /* the drive didn't take the record or confirm it, the moves or its end */
 } PlayerRecordTrouble;
 
@@ -15456,18 +15461,42 @@ static int player_swap_name(const char *temp, const char *marker, NkMoveWait *wa
     return nk_rename_locked_within_utf8(temp, marker, wait);
 }
 
-static FILE *player_swap_create(const char *temp) {
-#if defined(NK_SAVES_TEST_SEAMS)
-    if (g_player_saves_test_refuse_record_file && g_player_saves_test_refuse_record_file(false)) return NULL;
-#endif
-    return nk_fopen_utf8(temp, "wbx");
+/* Why a step of the record failed, from the error read straight after it. */
+static PlayerRecordTrouble player_record_trouble(int os_error) {
+    return nk_platform_os_error_is_held(os_error) ? PLAYER_RECORD_HELD : PLAYER_RECORD_UNCONFIRMED;
 }
 
-static bool player_swap_fill(FILE *file, const char *text) {
+static bool player_swap_step_refused(PlayerRecordStep step) {
 #if defined(NK_SAVES_TEST_SEAMS)
-    if (g_player_saves_test_refuse_record_file && g_player_saves_test_refuse_record_file(true)) return false;
+    return g_player_saves_test_refuse_record_file && g_player_saves_test_refuse_record_file(step);
+#else
+    (void)step;
+    return false;
 #endif
-    return fprintf(file, "%s\n", text) > 0 && nk_platform_sync_file(file);
+}
+
+/* The record's text into the new file `temp`. False: *os_error is why, or 0 when the system didn't say. */
+static bool player_swap_fill(const char *temp, const char *text, int *os_error) {
+    *os_error = 0;
+    (void)player_swap_step_refused(PLAYER_RECORD_STEP_START);
+    nk_platform_clear_stream_error();
+    FILE *file = player_swap_step_refused(PLAYER_RECORD_STEP_MAKE) ? NULL : nk_fopen_utf8(temp, "wbx");
+    bool ok = file && !player_swap_step_refused(PLAYER_RECORD_STEP_WRITE) &&
+              fprintf(file, "%s\n", text) > 0 && nk_platform_sync_file(file);
+    if (!ok) {
+        *os_error = nk_platform_last_stream_error();
+        /* On Windows a sync that failed is named only here. */
+        if (file && *os_error == 0) *os_error = nk_platform_last_os_error();
+    }
+    if (!file) return false;
+    bool closed = fclose(file) == 0;
+    if (player_swap_step_refused(PLAYER_RECORD_STEP_CLOSE)) closed = false;
+    if (ok && !closed) *os_error = nk_platform_last_stream_error();
+    return ok && closed;
+}
+
+static bool player_swap_delete(const char *path) {
+    return !player_swap_step_refused(PLAYER_RECORD_STEP_DELETE) && nk_remove_utf8(path) == 0;
 }
 
 /* Puts the recovery record on the disk whole, or not at all. The caller holds the stick's lock. In the
@@ -15480,35 +15509,29 @@ static bool player_swap_write(const char *root, const char *text, const char *ma
                               PlayerRecordTrouble *trouble) {
     NkMoveWait once = {0u, false};
     char temp[NK_MAX_PATH * 2];
+    int why;
     if (!player_saves_free_path(temp, sizeof(temp), marker, PLAYER_SWAP_NEW, 1u, PLAYER_SWAP_PARTS)) {
         if (trouble) *trouble = PLAYER_RECORD_UNCONFIRMED;
         return false;
     }
-    int why = 0;
-    nk_platform_clear_stream_error();
-    FILE *file = player_swap_create(temp);
-    bool ok = file && player_swap_fill(file, text);
-    if (!ok) {
-        why = nk_platform_last_stream_error();
-        /* On Windows a sync that failed is named only here. */
-        if (file && why == 0) why = nk_platform_last_os_error();
-    }
-    if (file && fclose(file) != 0 && ok) {
-        why = nk_platform_last_stream_error();
-        ok = false;
-    }
+    bool ok = player_swap_fill(temp, text, &why);
     if (!ok) {
         fprintf(stderr, "[PLAYER] Save recovery: could not write %s (error %d)\n", temp, why);
         if (trouble && !nk_platform_os_error_is_disk_full(why)) *trouble = PLAYER_RECORD_UNCONFIRMED;
-    }
-    if (!file) return false;
-    if (ok && player_swap_name(temp, marker, wait ? wait : &once) != 0) {
-        const bool full = nk_platform_os_error_is_disk_full(nk_platform_last_os_error());
+    } else if (player_swap_name(temp, marker, wait ? wait : &once) != 0) {
+        why = nk_platform_last_os_error();
         ok = player_saves_moved_anyway(temp, marker);
-        if (!ok && !full && trouble) *trouble = PLAYER_RECORD_HELD;
+        if (!ok) {
+            fprintf(stderr, "[PLAYER] Save recovery: could not name %s (error %d)\n", marker, why);
+            if (trouble && !nk_platform_os_error_is_disk_full(why)) *trouble = player_record_trouble(why);
+        }
     }
-    const bool gone = nk_platform_path_missing(temp) || nk_remove_utf8(temp) == 0;
-    if (!gone && trouble) *trouble = PLAYER_RECORD_HELD;
+    const bool gone = nk_platform_path_missing(temp) || player_swap_delete(temp);
+    if (!gone) {
+        why = nk_platform_last_os_error();
+        fprintf(stderr, "[PLAYER] Save recovery: could not clear %s (error %d)\n", temp, why);
+        if (trouble) *trouble = player_record_trouble(why);
+    }
     if (!ok) return false;
     if (!gone && trouble) {
         player_swap_finish(marker);
@@ -16482,14 +16505,19 @@ static void player_saves_drop_units(const char *saves, const char *units_aside,
 
 /* Records every save a removal is about to move, so that one that stops with a save out of its
    place has it put back at the next start. A record a full drive has no room for stops nothing: that
-   is why the removal goes on without a backup (#5807). `wait` and *trouble as in player_swap_write. */
+   is why the removal goes on without a backup (#5807). `wait` and *trouble as in player_swap_write.
+   False without trouble: *unrecorded is why there is none, for the log. */
 static bool player_removal_record(const char *saves, const char *units_aside,
                                   const PlayerSavesAside *items, size_t count, char *marker,
                                   size_t marker_size, NkMoveWait *wait,
-                                  PlayerRecordTrouble *trouble) {
+                                  PlayerRecordTrouble *trouble, const char **unrecorded) {
     const char sep = nk_platform_path_separator();
     PlayerRemovedSave *check = (PlayerRemovedSave *)malloc(sizeof(*check));
-    char *text = (char *)malloc(PLAYER_SWAP_RECORD_MAX);
+    size_t room = PLAYER_SWAP_RECORD_MAX;
+#if defined(NK_SAVES_TEST_SEAMS)
+    if (s_saves_record_room) room = s_saves_record_room;
+#endif
+    char *text = room > 1u ? (char *)malloc(PLAYER_SWAP_RECORD_MAX) : NULL;
     char head[NK_MAX_PATH], line[NK_MAX_PATH * 2 + 32], disc[NK_MAX_PATH];
     const char *leaf = strrchr(units_aside, sep);
     size_t used = 0u;
@@ -16501,7 +16529,7 @@ static bool player_removal_record(const char *saves, const char *units_aside,
         memcpy(text, head, used + 1u);
         ok = player_removal_record_disc(head, disc, sizeof(disc));
     } else if (!check || !text) {
-        *trouble = PLAYER_RECORD_UNCONFIRMED;
+        *trouble = PLAYER_RECORD_NO_ROOM;
     }
     for (size_t i = 0; ok && i < count; ++i) {
         const PlayerSavesAside *item = &items[i];
@@ -16512,8 +16540,11 @@ static bool player_removal_record(const char *saves, const char *units_aside,
         else n = snprintf(line, sizeof(line), "%s %s",
                           player_path_within(item->live, saves) ? "folder" : "disc",
                           leaf ? leaf + 1 : "");
-        ok = n > 0 && (size_t)n < sizeof(line) &&
-             used + (size_t)n + 3u < PLAYER_SWAP_RECORD_MAX;
+        ok = n > 0 && (size_t)n < sizeof(line);
+        if (ok && used + (size_t)n + 3u >= room) {
+            *trouble = PLAYER_RECORD_NO_ROOM;
+            ok = false;
+        }
         if (!ok) break;
         text[used++] = '\n';
         memcpy(text + used, line, (size_t)n + 1u);
@@ -16523,7 +16554,13 @@ static bool player_removal_record(const char *saves, const char *units_aside,
              strcmp(check->live, item->live) == 0 && strcmp(check->aside, item->aside) == 0 &&
              player_removal_save_at(check, check->live);
     }
-    ok = ok && strchr(text, '\n') != NULL && player_swap_write(saves, text, marker, wait, trouble);
+    *unrecorded = ok ? "none is there" : "it can't name them";
+    if (ok && strchr(text, '\n') != NULL) {
+        *unrecorded = "the drive is full";
+        ok = player_swap_write(saves, text, marker, wait, trouble);
+    } else {
+        ok = false;
+    }
     free(text);
     free(check);
     return ok;
@@ -16557,9 +16594,14 @@ static PlayerRecordTrouble player_removal_record_end(const char *saves, const ch
     if (g_player_saves_test_watch_disk) g_player_saves_test_watch_disk("end", marker);
 #endif
     if (!player_saves_free_path(ended, sizeof(ended), marker, PLAYER_SWAP_ENDED, 1u,
-                                PLAYER_SWAP_PARTS) ||
-        (nk_replace_within_utf8(marker, ended, wait) != 0 &&
-         !player_saves_moved_anyway(marker, ended))) return PLAYER_RECORD_HELD;
+                                PLAYER_SWAP_PARTS)) return PLAYER_RECORD_UNCONFIRMED;
+    if (nk_replace_within_utf8(marker, ended, wait) != 0) {
+        const int why = nk_platform_last_os_error();
+        if (!player_saves_moved_anyway(marker, ended)) {
+            fprintf(stderr, "[PLAYER] Save recovery: could not end %s (error %d)\n", marker, why);
+            return player_record_trouble(why);
+        }
+    }
     if (!player_saves_sync_dir(saves)) {
         /* Also while the launcher closes: saves that are aside need it. */
         NkMoveWait back = {wait->left_ms, true};
@@ -16804,12 +16846,17 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
        of Nakagawa or of the PC leaves this record, and the next start puts the saves back. The
        stick's lock keeps another window from doing that meanwhile. */
     const bool locked = placed && !stick && player_stick_take_lock(&paths, &lock, &lock_io);
+    const char *unrecorded = "there is no free name";
+    if (!stick && !locked)
+        unrecorded = lock_io ? "the shared Memory Stick can't be locked"
+                             : "a game or another Nakagawa uses the shared Memory Stick";
     const bool recorded = (stick || locked) && units_aside[0] &&
                           player_removal_record(paths.saves, units_aside, items, count, marker,
-                                                sizeof(marker), &record_wait, &trouble);
-    if (!recorded && trouble == PLAYER_RECORD_FINE && count > 0u)
-        player_dev_log_add(app, "saves", "%s: the saves are moved without a recovery record",
-                           plan->disc_id);
+                                                sizeof(marker), &record_wait, &trouble, &unrecorded);
+    const bool record_stopped = trouble != PLAYER_RECORD_FINE;
+    if (!recorded && !record_stopped && count > 0u)
+        player_dev_log_add(app, "saves", "%s: the saves are moved without a recovery record: %s",
+                           plan->disc_id, unrecorded);
     if (trouble != PLAYER_RECORD_FINE) {
         /* No save moves without its record: after a stop nothing would bring it back. A drive that
            doesn't confirm the record wouldn't confirm the moves either. */
@@ -16857,6 +16904,8 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
         } else if (trouble == PLAYER_RECORD_HELD) {
             player_saves_error(error, error_size, "Another program is using a file in the saves "
                                "folder, %s Close other programs, then try again.", stayed);
+        } else if (trouble == PLAYER_RECORD_NO_ROOM) {
+            player_saves_error(error, error_size, "There was not enough memory to remove the game.");
         } else if (trouble == PLAYER_RECORD_UNCONFIRMED) {
             player_saves_error(error, error_size, "The drive didn't confirm the change, %s Check the "
                                "drive, then try again.", stayed);
@@ -16876,7 +16925,8 @@ static bool player_saves_remove_all(PlayerApp *app, const struct PlayerStick *st
                                player_saves_aside_name(&items[refused]), stayed);
         }
         player_dev_log_add(app, "saves", "removal stopped at %s",
-                           trouble == PLAYER_RECORD_HELD ? marker : items[refused].live);
+                           record_stopped || trouble == PLAYER_RECORD_HELD ? PLAYER_SWAP_MARKER
+                                                                           : items[refused].live);
         goto done;
     }
     if (try_only) {
