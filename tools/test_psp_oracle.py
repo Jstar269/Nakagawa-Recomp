@@ -38,7 +38,7 @@ from import_fixtures import (
 )
 from psp_import_table import UNATTRIBUTED_LIBRARY
 from psp_oracle import user_mode_imports
-from psp_oracle import parse_golden, protocol
+from psp_oracle import parse_golden, protocol, run_psplink
 from psp_oracle.protocol import (
     ProtocolError,
     STATUSES,
@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213},
+                         | {204, 206, 207, 208, 209, 213, 295},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -4089,6 +4089,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("sas-adsr"), "152")
         self.assertEqual(routes.get("sas-mix"), "155")
         self.assertEqual(routes.get("vcodec-words"), "160")
+        self.assertEqual(routes.get("vcodec-shapes"), "295")
 
     def test_mpeg_ycbcr_modes_2_and_3_cells_follow_the_mode_1_cells(self) -> None:
         # #302: each mode starts from a fresh ringbuffer, MPEG context and registered stream after
@@ -4256,15 +4257,14 @@ class PspOracleBuildRouteTests(unittest.TestCase):
     def test_vcodec_words_case_imports_exactly_its_calls_and_records_a_fixed_stream(self) -> None:
         # #286 (W-LLE-1): the Media Engine boundary probe carries its own three import blocks in
         # probe.c, pinned at link time to exactly the calls it makes.
-        block = re.search(r"(?ms)^ifeq \(\$\(CASE\),vcodec-words\)\n(.*?)^endif$", self.makefile)
+        block = re.search(r"(?ms)^ifneq \(\$\(filter vcodec-words vcodec-shapes,\$\(CASE\)\),\)\n(.*?)^endif$", self.makefile)
         if block is None:
             self.fail("tests/fixtures/psp_oracle/Makefile has no vcodec-words block")
         self.assertIn("-lpsputility", block.group(1))
         probe = (self.root / "tests" / "fixtures" / "psp_oracle" / "probe.c").read_text(encoding="utf-8")
         self.assertIn("#define PSP_ORACLE_CASE_VCODEC_WORDS 160", probe)
         self.assertIn('#define PROBE_HOST0_LOG "host0:/vcodec_words_log.txt"', probe)
-        start = probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS\n#include")
-        section = probe[start:probe.index("#endif\n", probe.index("static void run_vcodec_words", start))]
+        section = self._vcodec_section(probe)
         blocks = re.findall(r"VCW_LIB\((\w+), (0x[0-9A-Fa-f]+)\)", section)
         self.assertEqual(blocks, [("sceVideocodec", "0x40090000"), ("sceMpegbase", "0x00090000"),
                                   ("sceAudiocodec", "0x40090000")])
@@ -4296,27 +4296,28 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         run = section[section.index("static int vcw_run("):section.index("/* The teardown of one context")]
         self.assertLess(run.index("probe_step("), run.index("sceKernelCreateThread("))
         self.assertIn("sceKernelWaitSema(s_vcw_sema, 1, &wait_us)", run)
+        self.assertNotIn("Terminate", section)   # a stuck call is left alone
         self.assertIn("sceKernelWaitThreadEnd(thid, &end_us)", run)
         for call in ("sceVideocodecOpen(", "sceVideocodecGetEDRAM(", "sceVideocodecInit(",
                      "sceVideocodecSetMemory(", "sceVideocodecDecode(", "sceVideocodecStop(",
                      "sceVideocodecReleaseEDRAM(", "sceVideocodecDelete(", "sceMpegBaseCscInit(",
-                     "sceMpegBaseCscAvc(", "sceMpegbase_0530BE4E(", "sceAudiocodecCheckNeedMem("):
+                     "sceMpegBaseCscAvc(", "sceMpegbase_0530BE4E(", "sceAudiocodecCheckNeedMem(",
+                     "sceUtilityLoadAvModule(", "sceUtilityUnloadAvModule("):
             self.assertEqual(len(re.findall(r"return " + re.escape(call), section)), 1, call)
         # The modules load and unload around everything; the stream ends in the done record.
-        self.assertIn("sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC)", section)
-        self.assertIn("sceUtilityLoadAvModule(PSP_AV_MODULE_MPEGBASE)", section)
-        self.assertIn("sceUtilityUnloadAvModule(PSP_AV_MODULE_MPEGBASE)", section)
-        self.assertIn("sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC)", section)
-        self.assertIn('vcw_record(emulated, "vcodec-words-done", 1, 0, done, 1u);', section)
-        # The registered stream: strict, 982 records before the done record.
+        for module in ("AVCODEC", "MPEGBASE"):
+            for op in ("LOAD", "UNLOAD"):
+                self.assertRegex(section, rf"VCW_OP_{op}, NULL, PSP_AV_MODULE_{module},")
+        self.assertIn('vcw_record(emulated, VCW_STEP "-done", VCW_RETURNED, 0, done, 1u);', section)
+        # The registered stream: strict, 978 records before the done record.
         spec, counts = CAMPAIGN_PROBE_CASES["vcodec-words"]
         self.assertEqual(spec.test_id, "PSP-VCODEC-001")
         self.assertEqual(spec.terminal_case, "vcodec-words-done")
         self.assertEqual(_campaign_completeness_contract("vcodec-words"), "strict-golden-sequence")
         self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "vcodec-words").name,
                          "vcodec_words_log.txt")
-        self.assertEqual(len(spec.semantic_cases), 982)
-        self.assertEqual(len(set(spec.semantic_cases)), 982)
+        self.assertEqual(len(spec.semantic_cases), 978)
+        self.assertEqual(len(set(spec.semantic_cases)), 978)
         self.assertEqual(spec.semantic_cases[0], "vc-load")
         self.assertEqual(spec.semantic_cases[-1], "vc-unload")
         # The step records are 34 words, the band chunks 120, the converted rows 128; the three
@@ -4328,10 +4329,10 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(counts["vc-t0-open-c2"], 34)
         self.assertEqual(counts["vc-t1-delete"], 34)
         self.assertEqual(counts["vc-d480-a0-yuv"], 48)
-        self.assertEqual(counts["vc-d480-a0-b3-c67"], 120)
-        self.assertNotIn("vc-d480-a0-b3-c68", counts)
-        self.assertEqual(counts["vc-d464-a0-b7-c33"], 120)
-        self.assertNotIn("vc-d464-a0-b7-c34", counts)
+        self.assertEqual(counts["vc-d480-b3-c67"], 120)
+        self.assertNotIn("vc-d480-b3-c68", counts)
+        self.assertEqual(counts["vc-d464-b7-c33"], 120)
+        self.assertNotIn("vc-d464-b7-c34", counts)
         self.assertEqual(counts["vc-csc-m3-d15"], 128)
         self.assertEqual(counts["vc-csc-struct"], 15)
         self.assertNotIn("vc-csc-m0", [case for case in spec.semantic_cases if "d464" in case])
@@ -4353,13 +4354,10 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertLess(cases.index("vc-t0-delete"), cases.index("vc-d480-input"))
         self.assertLess(cases.index("vc-d464-delete"), cases.index("vc-t1-open-c0"))
         self.assertLess(cases.index("vc-t1-delete"), cases.index("vc-ac-1000"))
-        # One decode for each shape of the stream, last: one of them can stay in the firmware.
+        # The other launch: one decode for each shape of the stream.
         shapes = re.findall(r'\{"([a-z0-9]+)", \d+u, ', section)
-        self.assertEqual(cases[-7:], [*(f"vc-v-{shape}" for shape in shapes), "vc-unload"])
-        self.assertEqual({counts[f"vc-v-{shape}"] for shape in shapes}, {12})
-        self.assertIn("vcw_record(emulated, id, ran, decode_rc, out, 12u);", section)
-        # A band the program cannot read is no missing record; a refused decode is.
-        self.assertIn("vcw_record(emulated, id, ran && rc == 0, rc, out, VCW_BAND_CHUNK_WORDS);", section)
+        self.assertEqual(CAMPAIGN_PROBE_CASES["vcodec-shapes"][0].ordered_cases,
+                         ("vc-load", *(f"vc-v-{shape}" for shape in shapes), "vc-unload", "vcodec-shapes-done"))
         teardown = section[section.index("static void vcw_teardown("):section.index("/* ---- item 1:")]
         self.assertIn("const int wanted[3] = {stop_ok, edram_ok, delete_ok};", teardown)
         self.assertEqual(section.count("ok[0] || ok[2] || ok[3]);"), 2)
@@ -4397,6 +4395,88 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertNotEqual(ordered[2], units[2])
         self.assertEqual(plain.split(b"\x00\x00\x00\x01")[:4], units[:4])
         self.assertGreater(len(plain), 30 * 17 * 384)
+
+    @staticmethod
+    def _vcodec_section(probe: str) -> str:
+        start = probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS || PSP_ORACLE_CASE == ")
+        return probe[start:probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_FAKE_SUCCESS\n", start)]
+
+    def _build_vcodec(self, program: Path, number: int) -> Path:
+        section = self._vcodec_section((self.root / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8"))
+        begin, end = section.index("#define VCW_LIB(lib, flags)"), section.index("int sceVideocodecOpen(")
+        section = (section[:begin] + section[end:]).replace("#include <psputility_avmodules.h>\n", "")
+        source = program.with_suffix(".c")
+        source.write_text(VCODEC_STAND_INS[0] + section + VCODEC_STAND_INS[1], encoding="utf-8")
+        subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-pointer-to-int-cast",
+                        f"-DPSP_ORACLE_CASE={number}", "-o", str(program), str(source)], check=True)
+        return program
+
+    def _run_vcodec(self, program: Path, case: str, *args: str) -> tuple[Any, list[str], bool]:
+        """The parsed records, the PSP calls made and what the runner makes of the stream."""
+        done = subprocess.run([str(program), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=60)
+        text = META.format(source="psp", model="PSP-3000", firmware="6.61-ARK", binary=MEASURED_SHA,
+                           commit=MEASURED_COMMIT) + done.stdout.decode()
+        now = time.time_ns()
+        succeeded = run_psplink.PsplinkCampaignRunner._probe_case_succeeded(
+            run_psplink.CampaignCase(case, program, 1.0), (0, "", "", "PROCESS_EXITED"), "0x04280001",
+            run_started_ns=now, host0_log_cleared=True, captured_host0_text=text, captured_host0_mtime_ns=now,
+            host0_capture_problem=None)
+        records = text[:text.index("NAKAGAWA_PSP_COMPLETE")]
+        self.assertTrue(run_psplink._campaign_stream_complete(text, case))
+        return parse_campaign_probe_output(records, case).results, done.stderr.decode().split(), succeeded
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_decoder_call_that_never_returns_ends_the_run_visibly(self) -> None:
+        """The case itself, with stand-ins for the PSP's calls, one of which does not return: its record is
+        TIMEOUT, nothing is called after it, vc-unload is FAIL, and the runner does not take the case as
+        succeeded, which is what lets it reset the PSP."""
+        with tempfile.TemporaryDirectory(prefix="nk-vcodec-") as tmp:
+            for case, number in (("vcodec-words", 160), ("vcodec-shapes", 295)):
+                program = self._build_vcodec(Path(tmp, case), number)
+                with self.subTest(case=case, hang=None):
+                    results, calls, succeeded = self._run_vcodec(program, case, "none", "1")
+                    self.assertEqual({row.status for row in results.values()}, {"PASS"})
+                    self.assertTrue(succeeded)
+                    self.assertEqual(calls[-2:], ["unload-mpegbase", "unload-avcodec"])
+                steps = [call for call in calls if not call.startswith("unload")]
+                if case == "vcodec-words":     # each kind of call, not all of them
+                    steps = [step for step in steps if step.startswith(("load", "t1", "ac", "d464", "csc-"))]
+                for hang in [*steps, "unload-mpegbase", "unload-avcodec"]:
+                    with self.subTest(case=case, hang=hang):
+                        results, calls, succeeded = self._run_vcodec(program, case, hang, "1")
+                        self.assertEqual(calls[-1], hang)
+                        self.assertFalse(succeeded)
+                        self.assertEqual(results["vc-unload"].status, "FAIL")
+                        self.assertEqual(dict(results["vc-unload"].values)["out2"], "0x00000001")
+                        stuck = [name for name, row in results.items() if row.status == "TIMEOUT"]
+                        self.assertEqual(bool(stuck), not hang.startswith("unload"))
+                        if stuck:
+                            names = list(results)
+                            after = names[names.index(stuck[-1]) + 1:-2]
+                            # Only what needs no call can follow: the input, and a picture kept before.
+                            self.assertEqual([name for name in after if results[name].status != "SKIP" and not re.fullmatch(
+                                r"vc-csc-struct|vc-d\d+-(?:input|pic|b\d-c\d\d)", name)], [])
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_the_vcodec_bytes_are_the_first_pictures(self) -> None:
+        """sceMpeg gave each picture one call late (boot 416): the bytes are those of the first decode that left
+        eight band addresses, and there are none when no decode did or when it was refused."""
+        with tempfile.TemporaryDirectory(prefix="nk-vcodec-") as tmp:
+            program = self._build_vcodec(Path(tmp, "words"), 160)
+            for first in (0, 1, 2):
+                with self.subTest(first=first):
+                    results, _calls, _ = self._run_vcodec(program, "vcodec-words", "none", str(first))
+                    self.assertEqual(dict(results["vc-d480-pic"].values),
+                                     {"result": "0x00000000", "out0": "0x00000001", "out1": f"0x{first:08x}",
+                                      "out2": "0x000000ff"})
+                    # The stand-in fills band b of decode n with 16 n + b + 1; `result` is 0.
+                    word = f"0x{(16 * first + 8) * 0x01010101:08x}"
+                    self.assertEqual(set(dict(results["vc-d480-b7-c33"].values).values()), {"0x00000000", word})
+            for first in (3, -1):   # none, or refused
+                results, _calls, succeeded = self._run_vcodec(program, "vcodec-words", "none", str(first))
+                self.assertEqual(results["vc-d480-a0-ctx"].status, "PASS")
+                self.assertEqual({results[row].status for row in ("vc-d480-pic", "vc-d480-b0-c00", "vc-d464-b7-c33")}, {"SKIP"})
+                self.assertTrue(succeeded)
 
     def test_vcodec_csc_geometry_fail_record_keeps_raw_dimensions_without_a_return_value(self) -> None:
         meta = META.format(source="psp", model="synthetic", firmware="test",
@@ -4634,6 +4714,77 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                                         check=True, capture_output=True, text=True).stdout
             self.assertEqual(decoy_refs, "")
             self.assertFalse(decoy_index.exists())
+
+
+# Stand-ins for the PSP's calls around the vcodec cases of probe.c (PspDmacProbeTests). argv[1] is the step whose
+# call does not return, argv[2] the decode of a context that gives the first picture (-1: every one is refused).
+VCODEC_STAND_INS = (r"""
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#define PSP_ORACLE_CASE_VCODEC_WORDS 160
+#define PSP_ORACLE_CASE_VCODEC_SHAPES 295
+#define PSP_THREAD_ATTR_USER 0
+#define PSP_AV_MODULE_AVCODEC 0
+#define PSP_AV_MODULE_MPEGBASE 3
+typedef int SceUID;
+typedef unsigned SceSize, SceUInt;
+static const char *s_hang, *s_step = "";
+static int s_first, s_decodes, s_signals;
+static int (*s_entry)(SceSize, void *);
+static void probe_step(int e, const char *c, const char *step) { (void)e; (void)c; s_step = strdup(step); }
+static void probe_emit_durable(int e, const char *line, size_t n) { (void)e; fwrite(line, 1, n, stdout); }
+static void probe_teardown(int e) { (void)e; puts("NAKAGAWA_PSP_COMPLETE schema=1 status=PASS"); }
+static void sceKernelDcacheWritebackInvalidateAll(void) {}
+static unsigned sceKernelGetSystemTimeLow(void) { return 7u; }
+static int sceKernelGetThreadCurrentPriority(void) { return 32; }
+static SceUID sceKernelCreateSema(const char *n, unsigned a, int i, int m, void *o) { (void)n; (void)a; (void)i; (void)m; (void)o; return 1; }
+static int sceKernelSignalSema(SceUID s, int n) { (void)s; s_signals += n; return 0; }
+static SceUID sceKernelCreateThread(const char *n, int (*f)(SceSize, void *), int p, int s, unsigned a, void *o) { (void)n; (void)p; (void)s; (void)a; (void)o; s_entry = f; return 2; }
+static int sceKernelStartThread(SceUID t, SceSize n, void *a) { (void)t; fprintf(stderr, "%s\n", s_step); if (strcmp(s_step, s_hang) != 0) s_entry(n, a); return 0; }
+static int sceKernelWaitSema(SceUID s, int n, SceUInt *us) { (void)s; (void)us; if (s_signals < n) return -1; s_signals -= n; return 0; }
+static int sceKernelWaitThreadEnd(SceUID t, SceUInt *us) { (void)t; (void)us; return 0; }
+static int sceKernelDeleteThread(SceUID t) { (void)t; return 0; }
+static int sceUtilityLoadAvModule(int m) { (void)m; return 0; }
+static int sceUtilityUnloadAvModule(int m) { (void)m; return 0; }
+""", r"""
+int sceVideocodecOpen(uint32_t *c, int t) { (void)c; (void)t; s_decodes = 0; return 0; }
+int sceVideocodecGetEDRAM(uint32_t *c, int t) { (void)c; (void)t; return 0; }
+int sceVideocodecInit(uint32_t *c, int t) { (void)c; (void)t; return 0; }
+int sceVideocodecSetMemory(uint32_t *c, int t) { (void)c; (void)t; return 0; }
+int sceVideocodecStop(uint32_t *c, int t) { (void)c; (void)t; return 0; }
+int sceVideocodecReleaseEDRAM(uint32_t *c) { (void)c; return 0; }
+int sceVideocodecDelete(uint32_t *c, int t) { (void)c; (void)t; return 0; }
+int sceMpegBaseCscInit(int w) { (void)w; return 0; }
+int sceMpegBaseCscAvc(void *o, void *u, int w, void *c) { (void)u; (void)w; (void)c; memset(o, 1, 64); return 0; }
+int sceMpegbase_0530BE4E(int m) { (void)m; return 0; }
+int sceAudiocodecCheckNeedMem(uint32_t *c, int t) { (void)c; (void)t; return 0; }
+int sceVideocodecDecode(uint32_t *c, int t) {
+    (void)c; (void)t;
+    const int n = s_decodes++;
+    if (s_first < 0) return (int)0x80628001;
+    for (unsigned b = 0; n >= s_first && b < 8u; b++) {
+        s_vcw_yuv[b] = 0x08a00000u + b * 0x10000u;
+        memset((void *)(uintptr_t)(0x40000000u | s_vcw_yuv[b]), 16 * n + (int)b + 1, 32640u);
+    }
+    return 0;
+}
+int main(int argc, char **argv) {
+    if (argc != 3 || mmap((void *)0x48a00000, 0x100000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+                          -1, 0) != (void *)0x48a00000) return 1;
+    s_hang = argv[1];
+    s_first = atoi(argv[2]);
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
+    run_vcodec_words(0);
+#else
+    run_vcodec_shapes(0);
+#endif
+    return 0;
+}
+""")
 
 
 class PspDmacProbeTests(unittest.TestCase):
@@ -23513,6 +23664,7 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-adsr", "PSP-SAS-002", "MEASURED"),
             ("sas-mix", "PSP-SAS-003", "MEASURED"),
             ("vcodec-words", "PSP-VCODEC-001", "NOT_RUN"),
+            ("vcodec-shapes", "PSP-VCODEC-002", "NOT_RUN"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),
             ("hle-utility-attended-netconf", "PSP-HLE-UTILITY-DIALOG-003", "NOT_RUN"),

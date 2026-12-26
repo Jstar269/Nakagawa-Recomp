@@ -166,6 +166,8 @@ PSP_MODULE_INFO("NAKAGAWA_PSP_ORACLE", 0, 1, 0);
 #define PSP_ORACLE_CASE_SAS_MIX 155
 /* #286: the Media Engine boundary words (sceVideocodec, sceMpegbase, sceAudiocodec); see run_vcodec_words. */
 #define PSP_ORACLE_CASE_VCODEC_WORDS 160
+/* #286: which property of an H.264 stream sceVideocodecDecode refuses; see run_vcodec_shapes. */
+#define PSP_ORACLE_CASE_VCODEC_SHAPES 295
 
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_MODEL_PROFILE
 #include <kubridge.h>
@@ -419,6 +421,8 @@ static void emit(int emulated, const char *text) {
 #define PROBE_HOST0_LOG "host0:/sas_mix_log.txt"
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #define PROBE_HOST0_LOG "host0:/vcodec_words_log.txt"
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_SHAPES
+#define PROBE_HOST0_LOG "host0:/vcodec_shapes_log.txt"
 #endif
 
 /* Durable line writer: every record, step marker and the metadata line goes
@@ -13521,7 +13525,7 @@ static void run_sas_mix(int emulated) {
 }
 #endif
 
-#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS || PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_SHAPES
 #include <psputility_avmodules.h>
 /* #286 (W-LLE-1): the words the firmware's own Media Engine boundary writes, so hle_videocodec.c can
    turn JPCSP's values into measured ones. A disc mpeg.prx calls sceVideocodec, sceMpegbase and
@@ -13530,21 +13534,25 @@ static void run_sas_mix(int emulated) {
    memory: a Main profile H.264 stream of three IDR access units in the form of the project's PSP movie, which
    a PSP decodes through sceMpeg (hle-mpeg-ycbcr, boot 416): one grey with three macroblocks of textured
    plain samples. The first stream was refused (0x80628001, boot 414): baseline, 3-byte start codes, every
-   macroblock plain, about 190 KB a picture. The vc-v-* rows change one of its properties back at a time. Nothing is written but the case's host0 log; no PSMF, no Memory Stick file.
+   macroblock plain, about 190 KB a picture. Nothing is written but the case's host0 log; no PSMF, no Memory Stick file.
 
    The context is the one sceMpegCreate hands the library: a zeroed block whose word at +16 points at
    a zeroed output struct (Open writes through it), plus at +44, +48 and +80 the zeroed structs the
    decode fills (+60 holds 4). A wholly zero context, +16 included, would be a null write in the
    firmware, so the zero-fill cells point +16 at a zeroed struct and nothing else.
 
-   One bounded wait per call: each firmware call runs on a helper thread and the main thread waits at
-   most VCW_CALL_TIMEOUT_US for it. A call that does not return wedges the case: the helper is
-   terminated, every later call is skipped (its records keep their shape, status SKIP) and the modules
-   stay loaded, which the vc-unload record states. That is the only path that does not release what
-   it acquired. A step marker is written before every call.
+   One bounded wait per call, the module loads and unloads included: each runs on a helper thread and the main
+   thread waits at most VCW_CALL_TIMEOUT_US for it. The wait can be bounded, the call cannot be taken back: one that
+   does not return is recorded as TIMEOUT, and nothing more is called. Its helper thread, the context and both modules
+   stay as they are, because unloading a library with a call inside it is not safe; vc-unload is FAIL then, the runner
+   makes no reset, and the PSP has to be switched off and on. (On boot 202 the console powered off during the reset
+   after such a call.) When every call returns, refused or not, both modules are unloaded. A step marker is written
+   before every call. Without a helper thread a call is not made, except a teardown call, which then runs on the main
+   thread without a bound.
 
    Records (test_id PSP-VCODEC-001; status PASS: the call ran and was recorded, whatever it returned;
-   SKIP: it was not made and every word is zero; result= is the call's return value). A step record
+   TIMEOUT: it did not return; SKIP: it was not made and every word is zero; result= is the call's
+   return value). A step record
    is 34 words: out0 the return, out1 the call-to-return time in microseconds
    (sceKernelGetSystemTimeLow, taken around the call on the helper thread), out2..out33 32 context
    words. The stream is the fixed sequence parse_golden registers for vcodec-words.
@@ -13562,8 +13570,12 @@ static void run_sas_mix(int emulated) {
      at ctx+16), -yuv (48 words at ctx+44), -b3 (32 words at ctx+48), -sei (48 words at ctx+80) and
      -bands (the 8 band addresses, then per band: readable, FNV-1a of its bytes, non-zero byte
      count) follow. A band is read through the uncached mirror and only when it lies in user RAM or
-     VRAM (the band rows of a picture elsewhere are PASS with zero words, and -bands says why); luma bands 0..3 are 32640 bytes and chroma bands 4..7 16320 bytes, the 480x272 geometry
-     (JPCSP's rule), and for AU a0 the bytes follow as vc-dW-a0-bB-cNN records of 120 words each.
+     VRAM; luma bands 0..3 are 32640 bytes and chroma bands 4..7 16320 bytes, the 480x272 geometry
+     (JPCSP's rule).
+   - vc-dW-pic (3 words: whether a decode that returned 0 left all 8 band addresses, the first AU that did,
+     a bit for each of its bands that could be read) and that picture's bytes as vc-dW-bB-cNN records of
+     120 words each. It need not be a0: sceMpeg gives each picture one call late (boot 416). Without such a
+     picture these rows are SKIP; a band that could not be read is zero words.
    - Between the d480 AUs and its teardown (item 4): vc-csc-init (CscInit(512): the return and time;
      the coefficient registers are not readable from user mode, so their effect is read from the
      output instead), vc-csc-struct (the 12-word SceMp4AvcCscStruct handed to CscAvc, then which AU
@@ -13580,17 +13592,28 @@ static void run_sas_mix(int emulated) {
      zeroed 65-word context for codec 0x1000, 0x1001 and 0x1002, then for 0x1000 with the 16-bit
      value 0x5c5c or 0x5c28 at byte 40 as sceMpegCreate leaves it: 67 words, out0 the return, out1
      the time, out2..out66 the 65 context words.
-   - vc-v-<shape> (12 words, last because one of them can stay in the firmware): one access unit on a fresh d480
-     context, for the stream above (same) and for it with 3-byte start codes (start3), the baseline
-     profile (baseline), level 3.0 (level30), picture order type 0 (order0) or every macroblock plain
-     (plain): out0 a bit for each of Open, GetEDRAM, Init and SetMemory that returned 0, out1 whether Decode
-     ran, out2 its return, out3 its time, out4 the context word at +8, out5 the access unit's size, out6..out8 the
-     output struct's words at +0, +8 and +12, out9 the first band address, out10 the return of Stop and
-     out11 that of Delete.
-   - vc-unload (5 words: the two unload returns, wedged, helper-thread failures, loaded), vcodec-words-done
-     (out0: the number of records before it). */
+   - vc-unload (6 words: the two unload returns, whether a call is stuck, helper-thread failures, whether both
+     were loaded, the VCW_OP number of the stuck call), FAIL when a call is stuck or an unload was refused;
+     vcodec-words-done (out0: the number of records before it).
+
+   CASE=vcodec-shapes (test_id PSP-VCODEC-002) is a launch of its own, so that a stuck call in it costs no other
+   record: which property of the first stream the decoder refuses. After vc-load, one access unit on a fresh
+   d480 context for each shape: the stream above (same), and it with 3-byte start codes (start3), the baseline
+   profile (baseline), level 3.0 (level30), picture order type 0 (order0) or every macroblock plain (plain, about
+   190 KB). Each vc-v-<shape> has 16 words: out0 a bit for each call that was made, from Open (bit 0) over GetEDRAM,
+   Init, SetMemory, Decode, Stop and ReleaseEDRAM to Delete (bit 7); out1..out4 the returns of the first four; out5
+   and out6 the return and time of Decode; out7 the context word at +8; out8 the access unit's size; out9..out11 the
+   output struct's words at +0, +8 and +12; out12 the first band address; out13..out15 the returns of Stop,
+   ReleaseEDRAM and Delete. The answer of a row is Decode's return: the picture words are read before Stop, and a
+   decode that is not refused can still leave none (one call late). If "same" is refused here too, the stream is not
+   the reason. Then vc-unload and vcodec-shapes-done, as above. */
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
 #define VCW_TEST_ID "PSP-VCODEC-001"
 #define VCW_STEP "vcodec-words"
+#else
+#define VCW_TEST_ID "PSP-VCODEC-002"
+#define VCW_STEP "vcodec-shapes"
+#endif
 #define VCW_CTX_WORDS 96u
 #define VCW_CTX_ALLOC 128u
 #define VCW_CHUNK 32u
@@ -13603,6 +13626,7 @@ static void run_sas_mix(int emulated) {
 #define VCW_TIMEOUT_RC 0x80ff0001
 #define VCW_Y_BAND_BYTES 32640u
 #define VCW_C_BAND_BYTES 16320u
+#define VCW_BANDS_BYTES (4u * VCW_Y_BAND_BYTES + 4u * VCW_C_BAND_BYTES)
 #define VCW_BAND_CHUNK_WORDS 120u
 #define VCW_RGB_STRIDE 512u
 #define VCW_RGB_BYTES (VCW_RGB_STRIDE * 272u * 4u)
@@ -13680,18 +13704,22 @@ static uint32_t s_vcw_b2[64] __attribute__((aligned(64)));
 static uint32_t s_vcw_yuv[64] __attribute__((aligned(64)));
 static uint32_t s_vcw_b3[64] __attribute__((aligned(64)));
 static uint32_t s_vcw_sei[64] __attribute__((aligned(64)));
-static uint32_t s_vcw_csc[16] __attribute__((aligned(64)));
-static uint32_t s_vcw_ac[80] __attribute__((aligned(64)));
 static unsigned char s_vcw_au[VCW_AUS][VCW_AU_CAP] __attribute__((aligned(64)));
 static unsigned char s_vcw_rbsp[VCW_AU_CAP] __attribute__((aligned(64)));
 static unsigned char s_vcw_es[VCW_ES_CAP] __attribute__((aligned(64)));
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
+static uint32_t s_vcw_csc[16] __attribute__((aligned(64)));
+static uint32_t s_vcw_ac[80] __attribute__((aligned(64)));
 static unsigned char s_vcw_rgb[VCW_RGB_BYTES] __attribute__((aligned(64)));
+static unsigned char s_vcw_bands[VCW_BANDS_BYTES] __attribute__((aligned(64)));
 static uint32_t s_vcw_au_size[VCW_AUS];
 static uint32_t s_vcw_au_fnv[VCW_AUS];
+#endif
 static char s_vcw_line[VCW_LINE_MAX];
 static uint32_t s_vcw_records;
 static int s_vcw_enabled;
-static int s_vcw_wedged;
+static int s_vcw_wedged;     /* the VCW_OP_* of a call that did not return, or of one whose helper did not end */
+static int s_vcw_loaded[2];  /* AVCODEC, MPEGBASE */
 static int s_vcw_thread_failures;
 static SceUID s_vcw_sema = -1;
 
@@ -13878,12 +13906,6 @@ static uint32_t vcw_build_au(unsigned char *dst, uint32_t cap, int picture, uint
 }
 /* VCW_STREAM_END */
 
-static uint32_t vcw_fnv(const volatile unsigned char *p, uint32_t n) {
-    uint32_t hash = 2166136261u;
-    for (uint32_t i = 0; i < n; i++) hash = (hash ^ p[i]) * 16777619u;
-    return hash;
-}
-
 /* ---- records -------------------------------------------------------------------------------- */
 
 static void vcw_record_status(int emulated, const char *case_id, const char *status, int has_result,
@@ -13906,26 +13928,20 @@ static void vcw_record_status(int emulated, const char *case_id, const char *sta
     probe_emit_durable(emulated, s_vcw_line, (size_t)used);
 }
 
-static void vcw_record(int emulated, const char *case_id, int ran, int rc, const uint32_t *out, uint32_t n) {
-    vcw_record_status(emulated, case_id, ran ? "PASS" : "SKIP", 1, (uint32_t)(ran ? rc : 0),
-                      ran ? out : NULL, n);
-}
+/* What became of a call. */
+enum { VCW_NOT_MADE = 0, VCW_RETURNED = 1, VCW_STUCK = 2 };
 
-/* A step record: the return, the time, and 32 words of a block. */
-static void vcw_step_record(int emulated, const char *case_id, int ran, int rc, uint32_t us,
-                            const uint32_t *words) {
-    uint32_t out[2u + VCW_CHUNK];
-    out[0] = (uint32_t)rc;
-    out[1] = us;
-    for (uint32_t i = 0; i < VCW_CHUNK; i++) out[2u + i] = words ? words[i] : 0u;
-    vcw_record(emulated, case_id, ran, rc, out, 2u + VCW_CHUNK);
+static void vcw_record(int emulated, const char *case_id, int ran, int rc, const uint32_t *out, uint32_t n) {
+    vcw_record_status(emulated, case_id, ran == VCW_STUCK ? "TIMEOUT" : ran ? "PASS" : "SKIP", 1,
+                      (uint32_t)(ran ? rc : 0), ran ? out : NULL, n);
 }
 
 /* ---- the bounded call ------------------------------------------------------------------------ */
 
 enum {
     VCW_OP_OPEN = 1, VCW_OP_EDRAM, VCW_OP_INIT, VCW_OP_SETMEM, VCW_OP_DECODE, VCW_OP_STOP, VCW_OP_RELEASE,
-    VCW_OP_DELETE, VCW_OP_CSCINIT, VCW_OP_CSCAVC, VCW_OP_PIXMODE, VCW_OP_NEEDMEM
+    VCW_OP_DELETE, VCW_OP_CSCINIT, VCW_OP_CSCAVC, VCW_OP_PIXMODE, VCW_OP_NEEDMEM,
+    VCW_OP_LOAD, VCW_OP_UNLOAD
 };
 
 typedef struct {
@@ -13953,6 +13969,8 @@ static int vcw_do(void) {
     case VCW_OP_CSCAVC: return sceMpegBaseCscAvc(s_vcw_call.dest, NULL, s_vcw_call.arg, s_vcw_call.csc);
     case VCW_OP_PIXMODE: return sceMpegbase_0530BE4E(s_vcw_call.arg);
     case VCW_OP_NEEDMEM: return sceAudiocodecCheckNeedMem(s_vcw_call.ctx, s_vcw_call.arg);
+    case VCW_OP_LOAD: return sceUtilityLoadAvModule(s_vcw_call.arg);
+    case VCW_OP_UNLOAD: return sceUtilityUnloadAvModule(s_vcw_call.arg);
     default: return -1;
     }
 }
@@ -13967,13 +13985,13 @@ static int vcw_thread(SceSize args, void *argp) {
     return 0;
 }
 
-/* Run one firmware call under a step marker with a bounded wait. Returns 1 when the call was made (its
-   return and time are stored), 0 when it was skipped. */
+/* Run one firmware call under a step marker with a bounded wait. VCW_RETURNED: its return and time are stored.
+   VCW_STUCK: it did not return, and no further call is made. VCW_NOT_MADE: it was skipped. */
 static int vcw_run(int emulated, const char *step, int op, uint32_t *ctx, int arg, void *dest, void *csc,
                    int *rc, uint32_t *us) {
     *rc = 0;
     *us = 0;
-    if (!s_vcw_enabled || s_vcw_wedged) return 0;
+    if (!s_vcw_enabled || s_vcw_wedged) return VCW_NOT_MADE;
     s_vcw_call.op = op;
     s_vcw_call.ctx = ctx;
     s_vcw_call.arg = arg;
@@ -13982,42 +14000,131 @@ static int vcw_run(int emulated, const char *step, int op, uint32_t *ctx, int ar
     s_vcw_call.rc = VCW_TIMEOUT_RC;
     s_vcw_call.t0 = 0;
     s_vcw_call.t1 = 0;
-    const int teardown = op == VCW_OP_STOP || op == VCW_OP_RELEASE || op == VCW_OP_DELETE;
+    const int teardown = op == VCW_OP_STOP || op == VCW_OP_RELEASE || op == VCW_OP_DELETE || op == VCW_OP_UNLOAD;
     probe_step(emulated, VCW_STEP, step);
     sceKernelDcacheWritebackInvalidateAll();
-    const SceUID thid = sceKernelCreateThread("vcw-call", vcw_thread, sceKernelGetThreadCurrentPriority(),
-                                              0x8000, PSP_THREAD_ATTR_USER, NULL);
+    SceUID thid = sceKernelCreateThread("vcw-call", vcw_thread, sceKernelGetThreadCurrentPriority(),
+                                        0x8000, PSP_THREAD_ATTR_USER, NULL);
+    if (thid >= 0 && sceKernelStartThread(thid, 0, NULL) != 0) {
+        (void)sceKernelDeleteThread(thid);
+        thid = -1;
+    }
     if (thid < 0) {
         s_vcw_thread_failures++;
-        if (!teardown) return 0;
+        if (!teardown) return VCW_NOT_MADE;
         /* A release must still happen: with no helper, make it on this thread. */
         s_vcw_call.t0 = sceKernelGetSystemTimeLow();
         s_vcw_call.rc = vcw_do();
         s_vcw_call.t1 = sceKernelGetSystemTimeLow();
     } else {
         SceUInt wait_us = VCW_CALL_TIMEOUT_US;
-        int w = sceKernelStartThread(thid, 0, NULL);
-        if (w == 0) w = sceKernelWaitSema(s_vcw_sema, 1, &wait_us);
-        if (w != 0) {
-            /* The call did not return in time (or the helper never started): wedge. */
-            (void)sceKernelTerminateDeleteThread(thid);
-            s_vcw_wedged = 1;
-            *rc = VCW_TIMEOUT_RC;
+        if (sceKernelWaitSema(s_vcw_sema, 1, &wait_us) != 0) {
+            /* The thread is left alone: it is inside the firmware and may hold the decoder's lock. */
+            s_vcw_wedged = op;
+            *rc = (int)VCW_TIMEOUT_RC;
             *us = VCW_CALL_TIMEOUT_US;
-            return 1;
+            return VCW_STUCK;
         }
         SceUInt end_us = VCW_END_TIMEOUT_US;
-        if (sceKernelWaitThreadEnd(thid, &end_us) != 0) {
-            (void)sceKernelTerminateDeleteThread(thid);
-            s_vcw_wedged = 1;
-        } else {
-            (void)sceKernelDeleteThread(thid);
-        }
+        if (sceKernelWaitThreadEnd(thid, &end_us) != 0) s_vcw_wedged = op;
+        else (void)sceKernelDeleteThread(thid);
     }
     sceKernelDcacheWritebackInvalidateAll();
     *rc = s_vcw_call.rc;
     *us = s_vcw_call.t1 - s_vcw_call.t0;
-    return 1;
+    return VCW_RETURNED;
+}
+
+/* vc-load: both modules, each under the same bounded wait. */
+static void vcw_load(int emulated) {
+    int rc[2] = {0, 0}, ran[2] = {0, 0};
+    uint32_t us = 0;
+    s_vcw_sema = sceKernelCreateSema("vcw-done", 0, 0, 1, NULL);
+    s_vcw_enabled = s_vcw_sema >= 0;
+    ran[0] = vcw_run(emulated, "load-avcodec", VCW_OP_LOAD, NULL, PSP_AV_MODULE_AVCODEC, NULL, NULL, &rc[0], &us);
+    s_vcw_loaded[0] = ran[0] == VCW_RETURNED && rc[0] == 0;
+    if (s_vcw_loaded[0]) {
+        ran[1] = vcw_run(emulated, "load-mpegbase", VCW_OP_LOAD, NULL, PSP_AV_MODULE_MPEGBASE, NULL, NULL, &rc[1], &us);
+        s_vcw_loaded[1] = ran[1] == VCW_RETURNED && rc[1] == 0;
+    }
+    const uint32_t out[5] = {(uint32_t)rc[0], (uint32_t)rc[1], (uint32_t)s_vcw_loaded[0], (uint32_t)s_vcw_loaded[1],
+                             s_vcw_sema >= 0};
+    vcw_record(emulated, "vc-load", ran[1] == VCW_STUCK ? VCW_STUCK : ran[0], rc[0], out, 5u);
+    s_vcw_enabled = s_vcw_loaded[1];
+}
+
+/* vc-unload, the done record and the park. With a call stuck in the firmware nothing is unloaded. */
+static void vcw_finish(int emulated) {
+    int rc[2] = {0, 0};
+    uint32_t us = 0;
+    const int both = s_vcw_loaded[1];
+    s_vcw_enabled = 1;
+    if (s_vcw_loaded[1] && vcw_run(emulated, "unload-mpegbase", VCW_OP_UNLOAD, NULL, PSP_AV_MODULE_MPEGBASE, NULL, NULL,
+                                   &rc[0], &us) == VCW_RETURNED && rc[0] == 0)
+        s_vcw_loaded[1] = 0;
+    if (s_vcw_loaded[0] && !s_vcw_loaded[1] &&
+        vcw_run(emulated, "unload-avcodec", VCW_OP_UNLOAD, NULL, PSP_AV_MODULE_AVCODEC, NULL, NULL, &rc[1], &us) ==
+            VCW_RETURNED && rc[1] == 0)
+        s_vcw_loaded[0] = 0;
+    const int clean = !s_vcw_wedged && !s_vcw_loaded[0] && !s_vcw_loaded[1];
+    const uint32_t out[6] = {(uint32_t)rc[0], (uint32_t)rc[1], s_vcw_wedged != 0, (uint32_t)s_vcw_thread_failures,
+                             (uint32_t)both, (uint32_t)s_vcw_wedged};
+    vcw_record_status(emulated, "vc-unload", clean ? "PASS" : "FAIL", 1, (uint32_t)rc[1], out, 6u);
+
+    const uint32_t done[1] = {s_vcw_records};
+    /* PASS: the stream of records is complete. Nothing here is compared; the values are the measurement. */
+    vcw_record(emulated, VCW_STEP "-done", VCW_RETURNED, 0, done, 1u);
+    probe_step(emulated, VCW_STEP, "park");
+    /* Normal teardown: parks until PSPLink modstop. Returning from main would drop PSPLink to the XMB. */
+    probe_teardown(emulated);
+}
+
+/* A zeroed context and output structs; with `decode` the pointers sceMpegCreate puts there as well. */
+static void vcw_ctx_reset(int decode) {
+    memset(s_vcw_ctx, 0, sizeof(s_vcw_ctx));
+    memset(s_vcw_b2, 0, sizeof(s_vcw_b2));
+    memset(s_vcw_yuv, 0, sizeof(s_vcw_yuv));
+    memset(s_vcw_b3, 0, sizeof(s_vcw_b3));
+    memset(s_vcw_sei, 0, sizeof(s_vcw_sei));
+    s_vcw_ctx[VCW_W(16)] = (uint32_t)(uintptr_t)s_vcw_b2;
+    if (!decode) return;
+    s_vcw_ctx[VCW_W(44)] = (uint32_t)(uintptr_t)s_vcw_yuv;
+    s_vcw_ctx[VCW_W(48)] = (uint32_t)(uintptr_t)s_vcw_b3;
+    s_vcw_ctx[VCW_W(60)] = 4u;
+    s_vcw_ctx[VCW_W(80)] = (uint32_t)(uintptr_t)s_vcw_sei;
+}
+
+/* What sceMpeg sets before SetMemory: the picture's size, 2 and 0. */
+static void vcw_ctx_size(uint32_t w_mbs) {
+    s_vcw_ctx[VCW_W(64)] = w_mbs * 16u;
+    s_vcw_ctx[VCW_W(68)] = VCW_H_MBS * 16u;
+    s_vcw_ctx[VCW_W(72)] = 2u;
+    s_vcw_ctx[VCW_W(76)] = 0u;
+}
+
+/* The next Decode's input: the access unit in the elementary stream buffer, by its physical address. */
+static void vcw_ctx_input(const unsigned char *au, uint32_t size) {
+    memset(s_vcw_es, 0, sizeof(s_vcw_es));
+    memcpy(s_vcw_es, au, size);
+    s_vcw_ctx[VCW_W(36)] = (uint32_t)(uintptr_t)s_vcw_es & 0x0fffffffu;
+    s_vcw_ctx[VCW_W(40)] = size;
+}
+
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
+static uint32_t vcw_fnv(const volatile unsigned char *p, uint32_t n) {
+    uint32_t hash = 2166136261u;
+    for (uint32_t i = 0; i < n; i++) hash = (hash ^ p[i]) * 16777619u;
+    return hash;
+}
+
+/* A step record: the return, the time, and 32 words of a block. */
+static void vcw_step_record(int emulated, const char *case_id, int ran, int rc, uint32_t us,
+                            const uint32_t *words) {
+    uint32_t out[2u + VCW_CHUNK];
+    out[0] = (uint32_t)rc;
+    out[1] = us;
+    for (uint32_t i = 0; i < VCW_CHUNK; i++) out[2u + i] = words ? words[i] : 0u;
+    vcw_record(emulated, case_id, ran, rc, out, 2u + VCW_CHUNK);
 }
 
 /* The teardown of one context: Stop when Init succeeded (and, for a decode context, a decode ran),
@@ -14044,20 +14151,11 @@ static void vcw_teardown(int emulated, const char *prefix, int type, int stop_ok
 
 /* ---- item 1: a zeroed context through Open, GetEDRAM, Init and SetMemory ------------------------ */
 
-static void vcw_ctx_reset(void) {
-    memset(s_vcw_ctx, 0, sizeof(s_vcw_ctx));
-    memset(s_vcw_b2, 0, sizeof(s_vcw_b2));
-    memset(s_vcw_yuv, 0, sizeof(s_vcw_yuv));
-    memset(s_vcw_b3, 0, sizeof(s_vcw_b3));
-    memset(s_vcw_sei, 0, sizeof(s_vcw_sei));
-    s_vcw_ctx[VCW_W(16)] = (uint32_t)(uintptr_t)s_vcw_b2;
-}
-
 static void vcw_type_cells(int emulated, int type) {
     static const char *const names[4] = {"open", "edram", "init", "setmem"};
     static const int ops[4] = {VCW_OP_OPEN, VCW_OP_EDRAM, VCW_OP_INIT, VCW_OP_SETMEM};
     int ok[4] = {0, 0, 0, 0};
-    vcw_ctx_reset();
+    vcw_ctx_reset(0);
     for (unsigned s = 0; s < 4u; s++) {
         char step[64];
         int rc = 0;
@@ -14114,7 +14212,7 @@ static void vcw_au_records(int emulated, const char *tag, unsigned k, int ran, i
         const uint32_t addr = s_vcw_yuv[b];
         const uint32_t len = vcw_band_bytes(b);
         out[b] = addr;
-        if (ran && vcw_readable(addr, len)) {
+        if (ran == VCW_RETURNED && vcw_readable(addr, len)) {
             const volatile unsigned char *p = vcw_band_ptr(addr);
             uint32_t nonzero = 0;
             for (uint32_t i = 0; i < len; i++)
@@ -14128,28 +14226,35 @@ static void vcw_au_records(int emulated, const char *tag, unsigned k, int ran, i
     vcw_record(emulated, id, ran, rc, out, 32u);
 }
 
-/* The bytes of the 8 bands of AU a0 in 120-word records. SKIP when the decode did not run or was refused; zero
-   words when a band is not readable from user mode (its -bands word). */
-static void vcw_band_dump(int emulated, const char *tag, int ran, int rc) {
-    for (unsigned b = 0; b < 8u; b++) {
+/* Keep the 8 bands of the picture the last decode reported; returns a bit for each that could be read. */
+static uint32_t vcw_keep_bands(void) {
+    unsigned char *to = s_vcw_bands;
+    uint32_t mask = 0;
+    memset(s_vcw_bands, 0, sizeof(s_vcw_bands));
+    for (unsigned b = 0; b < 8u; to += vcw_band_bytes(b), b++) {
         const uint32_t len = vcw_band_bytes(b);
-        const uint32_t addr = s_vcw_yuv[b];
-        const int readable = ran && vcw_readable(addr, len);
-        const uint32_t words = len / 4u;
+        if (!vcw_readable(s_vcw_yuv[b], len)) continue;
+        const volatile unsigned char *p = vcw_band_ptr(s_vcw_yuv[b]);
+        for (uint32_t i = 0; i < len; i++) to[i] = p[i];
+        mask |= 1u << b;
+    }
+    return mask;
+}
+
+/* vc-dW-pic and the kept bytes in 120-word records. */
+static void vcw_band_dump(int emulated, const char *tag, int have, unsigned from, uint32_t mask) {
+    const unsigned char *bytes = s_vcw_bands;
+    const uint32_t pic[3] = {(uint32_t)have, from, mask};
+    char id[96];
+    (void)snprintf(id, sizeof(id), "vc-%s-pic", tag);
+    vcw_record(emulated, id, have, 0, pic, 3u);
+    for (unsigned b = 0; b < 8u; bytes += vcw_band_bytes(b), b++) {
+        const uint32_t words = vcw_band_bytes(b) / 4u;
         for (uint32_t base = 0, c = 0; base < words; base += VCW_BAND_CHUNK_WORDS, c++) {
             uint32_t out[VCW_BAND_CHUNK_WORDS];
-            char id[96];
-            memset(out, 0, sizeof(out));
-            if (readable) {
-                const volatile unsigned char *p = vcw_band_ptr(addr);
-                for (uint32_t i = 0; i < VCW_BAND_CHUNK_WORDS && base + i < words; i++) {
-                    const uint32_t o = (base + i) * 4u;
-                    out[i] = (uint32_t)p[o] | ((uint32_t)p[o + 1u] << 8) | ((uint32_t)p[o + 2u] << 16) |
-                             ((uint32_t)p[o + 3u] << 24);
-                }
-            }
-            (void)snprintf(id, sizeof(id), "vc-%s-a0-b%u-c%02u", tag, b, (unsigned int)c);
-            vcw_record(emulated, id, ran && rc == 0, rc, out, VCW_BAND_CHUNK_WORDS);
+            memcpy(out, bytes + base * 4u, sizeof(out));
+            (void)snprintf(id, sizeof(id), "vc-%s-b%u-c%02u", tag, b, (unsigned int)c);
+            vcw_record(emulated, id, have, 0, out, VCW_BAND_CHUNK_WORDS);
         }
     }
 }
@@ -14201,7 +14306,7 @@ static void vcw_csc_cells(int emulated, int have, const uint32_t *bands, unsigne
             (void)snprintf(step, sizeof(step), "csc-m%d-avc", mode);
             csc_ran = vcw_run(emulated, step, VCW_OP_CSCAVC, NULL, (int)VCW_RGB_STRIDE, s_vcw_rgb, s_vcw_csc,
                               &csc_rc, &csc_us);
-            if (csc_ran) {
+            if (csc_ran == VCW_RETURNED) {
                 for (uint32_t i = 0; i < VCW_RGB_BYTES; i++) {
                     if (s_vcw_rgb[i] != 0x5a) {
                         written++;
@@ -14220,7 +14325,7 @@ static void vcw_csc_cells(int emulated, int have, const uint32_t *bands, unsigne
         out[5] = extent;
         for (unsigned s = 0; s < 4u; s++) out[6u + s] = spans[s];
         (void)snprintf(id, sizeof(id), "vc-csc-m%d", mode);
-        vcw_record(emulated, id, set_ran, set_rc, out, 10u);
+        vcw_record(emulated, id, csc_ran == VCW_STUCK ? VCW_STUCK : set_ran, set_rc, out, 10u);
         for (unsigned c = 0; c < VCW_RGB_DUMP_BYTES / (VCW_RGB_CHUNK_WORDS * 4u); c++) {
             (void)snprintf(id, sizeof(id), "vc-csc-m%d-d%02u", mode, c);
             uint32_t chunk[VCW_RGB_CHUNK_WORDS];
@@ -14236,7 +14341,7 @@ static void vcw_csc_cells(int emulated, int have, const uint32_t *bands, unsigne
     memset(out, 0, sizeof(out));
     out[0] = (uint32_t)rc4;
     out[1] = (uint32_t)rc3;
-    vcw_record(emulated, "vc-csc-modes", ran4 && ran3, rc4, out, 2u);
+    vcw_record(emulated, "vc-csc-modes", ran3 == VCW_STUCK ? VCW_STUCK : ran4, rc4, out, 2u);
 }
 
 /* The sceMpegCreate context for one picture size, three decodes, the conversion (d480 only) and the
@@ -14249,7 +14354,8 @@ static void vcw_decode_cells(int emulated, uint32_t w_mbs, const char *tag, int 
     int ok[4] = {0, 0, 0, 0};
     uint32_t last_bands[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     int have = 0;
-    unsigned from = 0;
+    unsigned from = 0, first = 0;
+    uint32_t readable = 0;
 
     /* The input: three IDR access units, each one picture of its own sample seed. */
     memset(out, 0, sizeof(out));
@@ -14269,20 +14375,11 @@ static void vcw_decode_cells(int emulated, uint32_t w_mbs, const char *tag, int 
     (void)snprintf(id, sizeof(id), "vc-%s-input", tag);
     vcw_record(emulated, id, 1, built ? 0 : -1, out, 9u);
 
-    vcw_ctx_reset();
-    s_vcw_ctx[VCW_W(44)] = (uint32_t)(uintptr_t)s_vcw_yuv;
-    s_vcw_ctx[VCW_W(48)] = (uint32_t)(uintptr_t)s_vcw_b3;
-    s_vcw_ctx[VCW_W(60)] = 4u;
-    s_vcw_ctx[VCW_W(80)] = (uint32_t)(uintptr_t)s_vcw_sei;
+    vcw_ctx_reset(1);
     for (unsigned s = 0; s < 4u; s++) {
         int rc = 0;
         uint32_t us = 0;
-        if (s == 3u) {
-            s_vcw_ctx[VCW_W(64)] = w_mbs * 16u;
-            s_vcw_ctx[VCW_W(68)] = VCW_H_MBS * 16u;
-            s_vcw_ctx[VCW_W(72)] = 2u;
-            s_vcw_ctx[VCW_W(76)] = 0u;
-        }
+        if (s == 3u) vcw_ctx_size(w_mbs);
         (void)snprintf(step, sizeof(step), "%s-%s", tag, names[s]);
         const int ran = vcw_run(emulated, step, ops[s], s_vcw_ctx, 0, NULL, NULL, &rc, &us);
         ok[s] = ran && rc == 0;
@@ -14296,27 +14393,29 @@ static void vcw_decode_cells(int emulated, uint32_t w_mbs, const char *tag, int 
         int rc = 0, ran = 0;
         uint32_t us = 0;
         if (ready) {
-            memset(s_vcw_es, 0, sizeof(s_vcw_es));
-            memcpy(s_vcw_es, s_vcw_au[k], s_vcw_au_size[k]);
-            s_vcw_ctx[VCW_W(36)] = (uint32_t)(uintptr_t)s_vcw_es & 0x0fffffffu;
-            s_vcw_ctx[VCW_W(40)] = s_vcw_au_size[k];
+            vcw_ctx_input(s_vcw_au[k], s_vcw_au_size[k]);
             (void)snprintf(step, sizeof(step), "%s-a%u-decode", tag, k);
             ran = vcw_run(emulated, step, VCW_OP_DECODE, s_vcw_ctx, 0, NULL, NULL, &rc, &us);
             if (ran) decoded = 1;
         }
         vcw_au_records(emulated, tag, k, ran, rc, us);
-        if (k == 0u) vcw_band_dump(emulated, tag, ran, rc);
-        if (ran) {
+        if (ran == VCW_RETURNED && rc == 0) {
             int all = 1;
             for (unsigned b = 0; b < 8u; b++)
                 if (s_vcw_yuv[b] == 0u) all = 0;
             if (all) {
+                if (!have) {
+                    first = k;
+                    readable = vcw_keep_bands();
+                }
                 for (unsigned b = 0; b < 8u; b++) last_bands[b] = s_vcw_yuv[b];
                 have = 1;
                 from = k;
             }
         }
     }
+
+    vcw_band_dump(emulated, tag, have, first, readable);
 
     if (with_csc) {
         /* The picture size the decode reports at ctx+16 (+8 width, +12 height), else the stream's. */
@@ -14330,65 +14429,6 @@ static void vcw_decode_cells(int emulated, uint32_t w_mbs, const char *tag, int 
 
     (void)snprintf(prefix, sizeof(prefix), "vc-%s", tag);
     vcw_teardown(emulated, prefix, 0, decoded && ok[2], ok[1], ok[0] || ok[2] || ok[3]);
-}
-
-/* ---- which property of a stream the decoder needs ------------------------------------------------- */
-
-static void vcw_shape_cells(int emulated) {
-    static const int ops[4] = {VCW_OP_OPEN, VCW_OP_EDRAM, VCW_OP_INIT, VCW_OP_SETMEM};
-    for (unsigned n = 0; n < VCW_SHAPES; n++) {
-        char id[96], step[64];
-        uint32_t out[12], us = 0;
-        int rc = 0, ran = 0, ok = 0;
-        memset(out, 0, sizeof(out));
-        const uint32_t size = vcw_build_au(s_vcw_au[0], VCW_AU_CAP, 0, 30u, VCW_H_MBS, 200u, &s_vcw_shapes[n]);
-        vcw_ctx_reset();
-        s_vcw_ctx[VCW_W(44)] = (uint32_t)(uintptr_t)s_vcw_yuv;
-        s_vcw_ctx[VCW_W(48)] = (uint32_t)(uintptr_t)s_vcw_b3;
-        s_vcw_ctx[VCW_W(60)] = 4u;
-        s_vcw_ctx[VCW_W(80)] = (uint32_t)(uintptr_t)s_vcw_sei;
-        for (unsigned s = 0; s < 4u; s++) {
-            if (s == 3u) {
-                s_vcw_ctx[VCW_W(64)] = 480u;
-                s_vcw_ctx[VCW_W(68)] = VCW_H_MBS * 16u;
-                s_vcw_ctx[VCW_W(72)] = 2u;
-            }
-            (void)snprintf(step, sizeof(step), "v-%s-%u", s_vcw_shapes[n].name, s);
-            if (vcw_run(emulated, step, ops[s], s_vcw_ctx, 0, NULL, NULL, &rc, &us) && rc == 0) ok |= 1 << s;
-        }
-        rc = 0;
-        us = 0;
-        if (ok == 15 && size != 0u) {
-            memset(s_vcw_es, 0, sizeof(s_vcw_es));
-            memcpy(s_vcw_es, s_vcw_au[0], size);
-            s_vcw_ctx[VCW_W(36)] = (uint32_t)(uintptr_t)s_vcw_es & 0x0fffffffu;
-            s_vcw_ctx[VCW_W(40)] = size;
-            (void)snprintf(step, sizeof(step), "v-%s-decode", s_vcw_shapes[n].name);
-            ran = vcw_run(emulated, step, VCW_OP_DECODE, s_vcw_ctx, 0, NULL, NULL, &rc, &us);
-        }
-        out[0] = (uint32_t)ok;
-        out[1] = (uint32_t)ran;
-        out[2] = (uint32_t)rc;
-        out[3] = us;
-        out[4] = s_vcw_ctx[VCW_W(8)];
-        out[5] = size;
-        out[6] = s_vcw_b2[0];
-        out[7] = s_vcw_b2[2];
-        out[8] = s_vcw_b2[3];
-        out[9] = s_vcw_yuv[0];
-        const int decode_rc = rc;
-        int stop_rc = 0, delete_rc = 0;
-        (void)snprintf(step, sizeof(step), "v-%s-stop", s_vcw_shapes[n].name);
-        if (ran) (void)vcw_run(emulated, step, VCW_OP_STOP, s_vcw_ctx, 0, NULL, NULL, &stop_rc, &us);
-        (void)snprintf(step, sizeof(step), "v-%s-release", s_vcw_shapes[n].name);
-        if (ok & 2) (void)vcw_run(emulated, step, VCW_OP_RELEASE, s_vcw_ctx, 0, NULL, NULL, &rc, &us);
-        (void)snprintf(step, sizeof(step), "v-%s-delete", s_vcw_shapes[n].name);
-        if (ok & 13) (void)vcw_run(emulated, step, VCW_OP_DELETE, s_vcw_ctx, 0, NULL, NULL, &delete_rc, &us);
-        out[10] = (uint32_t)stop_rc;
-        out[11] = (uint32_t)delete_rc;
-        (void)snprintf(id, sizeof(id), "vc-v-%s", s_vcw_shapes[n].name);
-        vcw_record(emulated, id, ran, decode_rc, out, 12u);
-    }
 }
 
 /* ---- item 5: sceAudiocodecCheckNeedMem -------------------------------------------------------------- */
@@ -14422,24 +14462,7 @@ static void vcw_audio_cells(int emulated) {
 }
 
 static void run_vcodec_words(int emulated) {
-    uint32_t load[5] = {0, 0, 0, 0, 0};
-    int rc_unload_mb = 0, rc_unload_av = 0;
-    s_vcw_sema = sceKernelCreateSema("vcw-done", 0, 0, 1, NULL);
-    probe_step(emulated, VCW_STEP, "load-avcodec");
-    const int rc_av = sceUtilityLoadAvModule(PSP_AV_MODULE_AVCODEC);
-    int rc_mb = 0;
-    if (rc_av == 0) {
-        probe_step(emulated, VCW_STEP, "load-mpegbase");
-        rc_mb = sceUtilityLoadAvModule(PSP_AV_MODULE_MPEGBASE);
-    }
-    load[0] = (uint32_t)rc_av;
-    load[1] = (uint32_t)rc_mb;
-    load[2] = rc_av == 0;
-    load[3] = rc_av == 0 && rc_mb == 0;
-    load[4] = s_vcw_sema >= 0;
-    vcw_record(emulated, "vc-load", 1, rc_av, load, 5u);
-    s_vcw_enabled = load[3] && load[4];
-
+    vcw_load(emulated);
     /* Type 1 runs after both decode contexts: its Open is refused on a PSP-3000 (boot 149), so the
        decode cells do not depend on how the firmware takes down a context whose Open failed. */
     vcw_type_cells(emulated, 0);
@@ -14447,34 +14470,65 @@ static void run_vcodec_words(int emulated) {
     vcw_decode_cells(emulated, 29u, "d464", 0);
     vcw_type_cells(emulated, 1);
     vcw_audio_cells(emulated);
-    vcw_shape_cells(emulated);
-
-    /* A wedged call leaves its helper terminated mid-call: the modules stay loaded then. */
-    if (!s_vcw_wedged) {
-        if (rc_av == 0 && rc_mb == 0) {
-            probe_step(emulated, VCW_STEP, "unload-mpegbase");
-            rc_unload_mb = sceUtilityUnloadAvModule(PSP_AV_MODULE_MPEGBASE);
-        }
-        if (rc_av == 0) {
-            probe_step(emulated, VCW_STEP, "unload-avcodec");
-            rc_unload_av = sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
-        }
-    }
-    uint32_t unload[5];
-    unload[0] = (uint32_t)rc_unload_mb;
-    unload[1] = (uint32_t)rc_unload_av;
-    unload[2] = (uint32_t)s_vcw_wedged;
-    unload[3] = (uint32_t)s_vcw_thread_failures;
-    unload[4] = load[3];
-    vcw_record(emulated, "vc-unload", 1, rc_unload_av, unload, 5u);
-
-    const uint32_t done[1] = {s_vcw_records};
-    /* PASS: the run completed. Nothing here is compared; the values are the measurement. */
-    vcw_record(emulated, "vcodec-words-done", 1, 0, done, 1u);
-    probe_step(emulated, VCW_STEP, "park");
-    /* Normal teardown: parks until PSPLink modstop. Returning from main would drop PSPLink to the XMB. */
-    probe_teardown(emulated);
+    vcw_finish(emulated);
 }
+#else
+/* One access unit of one shape on a fresh context, from Open to Delete. */
+static void vcw_shape_cell(int emulated, const VcwShape *shape) {
+    static const struct {
+        const char *name;
+        int op;
+        uint32_t needs;     /* one of these calls returned 0 (bits as in out0) */
+    } CALLS[8] = {
+        {"open", VCW_OP_OPEN, 0u},        {"edram", VCW_OP_EDRAM, 0u},     {"init", VCW_OP_INIT, 0u},
+        {"setmem", VCW_OP_SETMEM, 0u},    {"decode", VCW_OP_DECODE, 0u},   {"stop", VCW_OP_STOP, 0u},
+        {"release", VCW_OP_RELEASE, 2u},  {"delete", VCW_OP_DELETE, 13u},
+    };
+    char id[96], step[64];
+    uint32_t out[16], made = 0, good = 0, us[8];
+    int rc[8], status = VCW_NOT_MADE;
+    memset(out, 0, sizeof(out));
+    const uint32_t size = vcw_build_au(s_vcw_au[0], VCW_AU_CAP, 0, 30u, VCW_H_MBS, 200u, shape);
+    vcw_ctx_reset(1);
+    for (unsigned c = 0; c < 8u; c++) {
+        rc[c] = 0;
+        us[c] = 0;
+        if (c == 3u) vcw_ctx_size(30u);
+        if (c == 4u) {
+            if (good != 15u || size == 0u) continue;
+            vcw_ctx_input(s_vcw_au[0], size);
+        }
+        if (c == 5u) {
+            out[7] = s_vcw_ctx[VCW_W(8)];
+            out[9] = s_vcw_b2[0];
+            out[10] = s_vcw_b2[2];
+            out[11] = s_vcw_b2[3];
+            out[12] = s_vcw_yuv[0];
+            if (!(made & 16u)) continue;
+        }
+        if (CALLS[c].needs && !(good & CALLS[c].needs)) continue;
+        (void)snprintf(step, sizeof(step), "%s-%s", shape->name, CALLS[c].name);
+        const int ran = vcw_run(emulated, step, CALLS[c].op, s_vcw_ctx, 0, NULL, NULL, &rc[c], &us[c]);
+        if (ran) made |= 1u << c;
+        if (ran == VCW_RETURNED && rc[c] == 0) good |= 1u << c;
+        if (ran == VCW_STUCK) status = VCW_STUCK;
+        else if (ran && c == 4u) status = VCW_RETURNED;
+    }
+    out[0] = made;
+    for (unsigned c = 0; c < 5u; c++) out[1u + c] = (uint32_t)rc[c];
+    out[6] = us[4];
+    out[8] = size;
+    for (unsigned c = 5; c < 8u; c++) out[8u + c] = (uint32_t)rc[c];
+    (void)snprintf(id, sizeof(id), "vc-v-%s", shape->name);
+    vcw_record(emulated, id, status, status == VCW_STUCK ? (int)VCW_TIMEOUT_RC : rc[4], out, 16u);
+}
+
+static void run_vcodec_shapes(int emulated) {
+    vcw_load(emulated);
+    for (unsigned n = 0; n < VCW_SHAPES; n++) vcw_shape_cell(emulated, &s_vcw_shapes[n]);
+    vcw_finish(emulated);
+}
+#endif
 #endif
 
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_FAKE_SUCCESS
@@ -15704,6 +15758,8 @@ int main(int argc, char *argv[]) {
     run_sas_mix(emulated); /* ends in probe_teardown, which parks until modstop */
 #elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
     run_vcodec_words(emulated); /* ends in probe_teardown, which parks until modstop */
+#elif PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_SHAPES
+    run_vcodec_shapes(emulated); /* ends in probe_teardown, which parks until modstop */
 #else
     const uint32_t sum = nakagawa_psp_oracle_sum_u32(100);
     snprintf(line, sizeof(line),

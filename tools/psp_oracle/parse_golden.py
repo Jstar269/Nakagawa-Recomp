@@ -3768,10 +3768,11 @@ _register_campaign_probe(
 # SKIP): the load record; for codec type 0 the zero-filled context through Open, GetEDRAM, Init
 # and SetMemory (three 32-word chunks of the 96-word context each) and its teardown; per picture
 # width 480 (d480) and 464 (d464) the sceMpegCreate context, three decoded access units with their
-# output structs and band summaries, AU a0's eight band buffers in 120-word chunks, for d480 the
+# output structs and band summaries, the eight band buffers of the first picture in 120-word chunks, for d480 the
 # CscInit and CscAvc cells (four pixel modes, the first 8192 bytes of each in 128-word chunks) and
 # the teardown; the type 1 cells, after the decode contexts because type 1's Open is refused on a
-# PSP-3000 (boot 149); the five CheckNeedMem cells; one decode for each shape of the stream; the unload record. Every step record is 34
+# PSP-3000 (boot 149); the five CheckNeedMem cells; the unload record. A call that did not return is TIMEOUT, and the
+# unload record is FAIL then, so the runner makes no reset. Every step record is 34
 # words (return, microseconds, 32 context words).
 VCODEC_STEP_WORDS = 34
 VCODEC_CHUNK_WORDS = 120
@@ -3799,10 +3800,9 @@ def _vcodec_decode_rows(tag: str, with_csc: bool) -> tuple[tuple[str, int], ...]
     rows.extend((f"vc-{tag}-{step}", VCODEC_STEP_WORDS) for step in ("open", "edram", "init", "setmem"))
     for au in range(VCODEC_AUS):
         rows.extend((f"vc-{tag}-a{au}-{name}", words) for name, words in VCODEC_AU_ROWS)
-        if au == 0:
-            for band, chunks in enumerate(VCODEC_BAND_CHUNKS):
-                rows.extend((f"vc-{tag}-a0-b{band}-c{chunk:02d}", VCODEC_CHUNK_WORDS)
-                            for chunk in range(chunks))
+    rows.append((f"vc-{tag}-pic", 3))
+    for band, chunks in enumerate(VCODEC_BAND_CHUNKS):
+        rows.extend((f"vc-{tag}-b{band}-c{chunk:02d}", VCODEC_CHUNK_WORDS) for chunk in range(chunks))
     if with_csc:
         rows.extend((("vc-csc-init", 2), ("vc-csc-struct", 15)))
         for mode in range(4):
@@ -3821,12 +3821,16 @@ VCODEC_WORDS_ROWS = (
     *_vcodec_decode_rows("d464", False),
     *_vcodec_type_rows(1),
     *((f"vc-ac-{cell}", 67) for cell in VCODEC_AC_CELLS),
-    *((f"vc-v-{shape}", 12) for shape in VCODEC_SHAPES),
-    ("vc-unload", 5),
+    ("vc-unload", 6),
 )
 _register_campaign_probe(
     "vcodec-words", "PSP-VCODEC-001", VCODEC_WORDS_ROWS,
     fail_optional_fields={"vc-csc-struct": {"result"}},
+)
+# vcodec-shapes (295, probe.c): one decode for each shape of the stream, in a launch of its own.
+_register_campaign_probe(
+    "vcodec-shapes", "PSP-VCODEC-002",
+    (("vc-load", 5), *((f"vc-v-{shape}", 16) for shape in VCODEC_SHAPES), ("vc-unload", 6)),
 )
 
 # ge-weight (157, probe_ge_sample.c): the #343 weighted-vertex cells. Per cell of the gw_cells

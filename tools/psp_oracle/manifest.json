@@ -8661,8 +8661,24 @@
       "case_ids": ["vc-*", "vcodec-words-done"],
       "invariant": "Synthetic AVC input and zero-filled contexts produce a fixed-shape record stream; raw Media Engine values are observations and remain unmeasured.",
       "issues": [286],
-      "risk": "low; synthetic AVC access units and probe-owned buffers only",
-      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      "risk": "POWER RISK after a stuck call; a decoder call that does not return stays in the firmware with both modules loaded (a call of mpeg-ycbcr did on boots 145, 152 and 202, and the console powered off during the reset after boot 202). The record says TIMEOUT and vc-unload FAIL; run only with the owner present",
+      "reset": "one PRX launch as the last of the session; after a TIMEOUT record or a vc-unload FAIL no reset and no further launch: switch the PSP off and on. Otherwise PSPLink soft reset before the next launch"
+    },
+    {
+      "id": "PSP-VCODEC-002",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 295: one decode of each of six streams, in a launch of its own. No hardware run is cited.",
+      "group": "media",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": ["sceVideocodecDecode"],
+      "diagnostic_case_ids": ["vcodec-shapes"],
+      "case_ids": ["vc-v-*", "vcodec-shapes-done"],
+      "invariant": "Six streams, five of which differ from the first in one property each, show which property sceVideocodecDecode refuses; its return is the answer, and no value is asserted.",
+      "issues": [286],
+      "risk": "POWER RISK after a stuck call; a decoder call that does not return stays in the firmware with both modules loaded (a call of mpeg-ycbcr did on boots 145, 152 and 202, and the console powered off during the reset after boot 202). The record says TIMEOUT and vc-unload FAIL; run only with the owner present",
+      "reset": "one PRX launch as the last of the session; after a TIMEOUT record or a vc-unload FAIL no reset and no further launch: switch the PSP off and on. Otherwise PSPLink soft reset before the next launch"
     },
     {
       "id": "PSP-HLE-SELFSTOP-001",

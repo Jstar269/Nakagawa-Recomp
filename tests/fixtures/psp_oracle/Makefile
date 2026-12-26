@@ -465,6 +465,9 @@ CASE_ID = 155
 # CheckNeedMem on synthetic input (probe.c, run_vcodec_words).
 else ifeq ($(CASE),vcodec-words)
 CASE_ID = 160
+# 295: which property of a stream sceVideocodecDecode refuses, #286 (probe.c, run_vcodec_shapes).
+else ifeq ($(CASE),vcodec-shapes)
+CASE_ID = 295
 # 118: the #303 DMAC transfer-time and busy-channel cells (probe_dmac_timing.c).
 else ifeq ($(CASE),dma-timing)
 CASE_ID = 118
@@ -1024,7 +1027,7 @@ endif
 # import blocks (probe.c; the PSPSDK libraries are not linked) and links only the utility stubs. The
 # gate pins each library to exactly the calls the case makes: eight videocodec, three mpegbase (no
 # PESpacketCopy, no YCrCb copy) and CheckNeedMem from the audio codec.
-ifeq ($(CASE),vcodec-words)
+ifneq ($(filter vcodec-words vcodec-shapes,$(CASE)),)
 LIBS += -lpsputility
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceVideocodec=0xC01EC829,0x2D31F5B1,0x17099F0A,0x745A7B7A,0xDBA273FA,0xA2F0564E,0x4F160BF4,0x307E6E1C
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpegbase=0x492B5E4B,0x91929A21,0x0530BE4E

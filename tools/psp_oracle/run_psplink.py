@@ -331,6 +331,10 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     # hle-adhoc-pdp ends itself: its watchdogs allow the measuring worker 90 s and the teardown
     # worker 30 s; stopping it earlier would leave its sockets open and the net modules loaded.
     "hle-adhoc-pdp": 240,
+    # The vcodec cases bound every decoder call at 8 s and write up to 978 records. Stopping one mid-stream
+    # would leave the decoder's modules loaded.
+    "vcodec-words": 120,
+    "vcodec-shapes": 60,
 }
 
 
