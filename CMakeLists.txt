@@ -353,6 +353,7 @@ add_executable(test_player_state
     tests/native/test_player_state.c
     tests/native/native_test_isolation.c
     src/player/player_state.c
+    src/player/cheat_db.c
     src/player/discord_presence.c
     src/player/cover_art.c
     src/player/input_settings.c
