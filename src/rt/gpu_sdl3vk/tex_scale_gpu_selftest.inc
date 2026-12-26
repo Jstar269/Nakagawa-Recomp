@@ -17,6 +17,8 @@
  *                    in use; once they are idle it frees them, without waiting for a recording
  *                    still in flight, and they are destroyed once the GPU is past it (#2623); its
  *                    copy lands, and a freed texture's copy comes back on a later draw;
+ *   budget-evicted   scaled textures evicted from the cache make room as soon as the GPU is done with
+ *                    them, without a wait or a present in between (#5937);
  *   rtt              a render target sampled as a texture, bound directly or read back through
  *                    the cache, is never scaled, and its draws are byte-identical with
  *                    scaling on and off;
@@ -843,6 +845,123 @@ static int xst_cell_budget(int f) {
            "freed copy rescaled\n",
            "budget", (unsigned long long)reclaimed2);
     return 1;
+}
+
+/* Two scaled textures fill the budget and leave the texture cache (#5937). While the GPU can still use
+ * them they count, and nothing waits for it; once it is done, the next new texture's first draw gets the
+ * room and its second draw shows its copy, in the same present. Before, it stayed small until a present
+ * had destroyed the evicted textures. `retry`: the new texture was first drawn while the GPU could still
+ * use them, stayed small, and gets the room on its first draw of a later present. */
+static int xst_budget_evicted(int f, int retry) {
+    uint32_t t[3][XST_W * XST_H];
+    const uint32_t addr[3] = { XST_TEX, XST_TEX_B, XST_TEX_C };
+    xst_reset();
+    nk_tex_scale_set_sync(1);
+    const NkTexScaleConfig saved = *nk_tex_scale_config();
+    NkTexScaleConfig two = saved;
+    const uint64_t copy = (uint64_t)XST_W * XST_H * (uint64_t)f * (uint64_t)f * 4u;
+    two.budget_bytes = 2u * copy;
+    nk_tex_scale_configure(&two);
+    for (int i = 0; i < 3; i++) {
+        xst_pattern(t[i], 61u + 6u * (uint32_t)i);
+        memcpy(SR_HOST(addr[i]), t[i], sizeof(t[i]));
+        xst_wrote(addr[i], sizeof(t[i]));
+    }
+    int ok = xst_budget_draw(addr[0], t[0], 20.0f, 0, "A's first draw is not the texture") &&
+             xst_budget_draw(addr[0], t[0], 20.0f, f, "A's copy is not drawn") &&
+             xst_budget_draw(addr[1], t[1], 60.0f, 0, "B's first draw is not the texture") &&
+             xst_budget_draw(addr[1], t[1], 60.0f, f, "B's copy is not drawn") &&
+             submit_pending() && tex_evict_lru() && s_tex_n == 0 && s_tex_retired_n == 2;
+    const uint64_t full = nk_tex_scale_budget_used();
+    /* A recording that has not finished may sample them: they stay, they count, and nothing waits. */
+    ok = ok && cmd_drain(GEGPU_BOUNDARY_LIFETIME);
+    const uint64_t lifetime0 = s_replay_stats.boundary[GEGPU_BOUNDARY_LIFETIME].waits;
+    uint64_t after[2] = { 0u, 0u };
+    for (int i = 0; ok && i < 2; i++) { after[i] = s_tex_retired[i].after; s_tex_retired[i].after = UINT64_MAX; }
+    const int early = ok && tex_xs_reclaim(NULL, copy);
+    if (retry) ok = ok && xst_budget_draw(addr[2], t[2], 180.0f, 0, "C got room that evicted textures in use hold");
+    const int kept = s_tex_retired_n;
+    /* More than all of them hold: none is destroyed for a copy that cannot fit anyway. */
+    const int freed0 = (int)s_selftest_tex_freed;
+    for (int i = 0; ok && i < 2; i++) s_tex_retired[i].after = after[i];
+    two.budget_bytes = copy;
+    nk_tex_scale_configure(&two);
+    const int vain = ok && (tex_xs_fits(copy + 1u, 0u) || (int)s_selftest_tex_freed != freed0);
+    two.budget_bytes = 2u * copy;
+    nk_tex_scale_configure(&two);
+    if (retry) s_cnt_present_cpu++;
+    /* The GPU is done with them. C's copy lands without a present in between. */
+    const uint64_t present0 = xs_now();
+    ok = ok && xst_budget_draw(addr[2], t[2], 100.0f, 0, "C is not drawn unscaled while its copy is made") &&
+         xst_budget_draw(addr[2], t[2], 140.0f, f, "C stays small behind evicted textures the GPU is done with");
+    const uint64_t waits = s_replay_stats.boundary[GEGPU_BOUNDARY_LIFETIME].waits - lifetime0;
+    const uint64_t held = nk_tex_scale_budget_used();
+    nk_tex_scale_configure(&saved);
+    if (!ok) {
+        fprintf(stderr, "gpu texscale selftest: FAIL budget-evicted: %d textures evicted, %llu bytes held\n",
+                s_tex_retired_n, (unsigned long long)held);
+        return 0;
+    }
+    if (full != 2u * copy || early || vain || kept != 2 || waits != 0u || held != copy || xs_now() != present0) {
+        fprintf(stderr, "gpu texscale selftest: FAIL budget-evicted: evicted copies hold %llu bytes (want %llu); in "
+                        "use, the room came %d (want 0) and %d stayed (want 2); destroyed in vain %d (want 0); %llu GE drains (want 0); %llu bytes at "
+                        "the end (want %llu)\n", (unsigned long long)full, (unsigned long long)(2u * copy), early,
+                kept, vain, (unsigned long long)waits, (unsigned long long)held, (unsigned long long)copy);
+        return 0;
+    }
+    printf("gpu texscale selftest: PASS %-12s evicted textures the GPU is done with make room at once, without a "
+           "GPU wait%s\n", "budget-evicted", retry ? ", for a texture that waits for room too" : "");
+    return 1;
+}
+
+/* The same with more evicted textures than one step (TEX_EVICT_STEP), the copy on the last: one draw
+ * destroys one step at most, so the room comes with the second. */
+static int xst_budget_evicted_steps(int f) {
+    enum { N = TEX_EVICT_STEP + 1 };
+    xst_reset();
+    nk_tex_scale_set_sync(1);
+    const NkTexScaleConfig saved = *nk_tex_scale_config();
+    NkTexScaleConfig one = saved;
+    const uint64_t copy = (uint64_t)XST_W * XST_H * (uint64_t)f * (uint64_t)f * 4u;
+    one.budget_bytes = copy;
+    nk_tex_scale_configure(&one);
+    int ok = 1, fits[2] = { 0, 0 };
+    unsigned long freed[2] = { 0, 0 };
+    for (int i = 0; ok && i < N; i++) {
+        uint32_t t[XST_W * XST_H];
+        const uint32_t addr = XST_TEX + (uint32_t)i * 0x1000u;
+        if (i == N - 1) ok = submit_pending() && tex_evict_lru();   /* the first step, without a copy */
+        xst_pattern(t, 100u + (uint32_t)i);
+        memcpy(SR_HOST(addr), t, sizeof(t));
+        xst_wrote(addr, sizeof(t));
+        const int factor = s_xs_factor;
+        if (i < N - 1) s_xs_factor = 0;
+        ok = ok && xst_budget_draw(addr, t, 20.0f, 0, "a texture is not drawn small first") &&
+             (i < N - 1 || xst_budget_draw(addr, t, 20.0f, f, "the last texture's copy is not drawn"));
+        s_xs_factor = factor;
+    }
+    /* The second eviction would destroy the first step: hold it back as if the GPU still used it. */
+    for (int i = 0; i < s_tex_retired_n; i++) s_tex_retired[i].after = UINT64_MAX;
+    ok = ok && submit_pending() && tex_evict_lru() && s_tex_retired_n == N && cmd_drain(GEGPU_BOUNDARY_LIFETIME);
+    for (int i = 0; i < s_tex_retired_n; i++) s_tex_retired[i].after = s_submit_done;
+    for (int i = 0; ok && i < 2; i++) {
+        const unsigned long freed0 = s_selftest_tex_freed;
+        fits[i] = tex_xs_fits(copy, 0u);
+        freed[i] = s_selftest_tex_freed - freed0;
+    }
+    nk_tex_scale_configure(&saved);
+    if (!ok || fits[0] || !fits[1] || freed[0] != TEX_EVICT_STEP || freed[1] != 1u) {
+        fprintf(stderr, "gpu texscale selftest: FAIL budget-evicted: drawn=%d, %d retired; two tries destroyed %lu and %lu "
+                        "textures (want %d and 1) and got room %d and %d (want 0 and 1)\n", ok, s_tex_retired_n, freed[0],
+                freed[1], TEX_EVICT_STEP, fits[0], fits[1]);
+        return 0;
+    }
+    printf("gpu texscale selftest: PASS %-12s one draw destroys one step of evicted textures at most\n", "budget-evicted");
+    return 1;
+}
+
+static int xst_cell_budget_evicted(int f) {
+    return xst_budget_evicted(f, 0) && xst_budget_evicted(f, 1) && xst_budget_evicted_steps(f);
 }
 
 static int xst_cell_rtt(int f) {
@@ -2757,12 +2876,13 @@ int gegpu_texscale_selftest(void) {
                                          xst_cell_dump_palette, xst_cell_dump_mip, xst_cell_dump_redump,
                                          xst_cell_dump_async, xst_cell_dump_exit, xst_cell_dump_stuck,
                                          xst_cell_dump_thread, xst_cell_dump_thread_busy, xst_cell_budget,
+                                         xst_cell_budget_evicted,
                                          xst_cell_rtt, xst_cell_color_test, xst_cell_onetoone };
     static const char *const names[] = { "scaled-draw", "large", "upload-cap", "not-ready", "rewrite", "clut",
                                          "replace", "replace-pal", "dump", "dump-xxh",
                                          "dump-pal", "dump-mip", "dump-redump", "dump-async", "dump-exit",
-                                         "dump-stuck", "dump-thread", "dump-thread-busy", "budget", "rtt", "color-test",
-                                         "onetoone" };
+                                         "dump-stuck", "dump-thread", "dump-thread-busy", "budget", "budget-evicted", "rtt",
+                                         "color-test", "onetoone" };
     /* The cells before onetoone check copies through 1:1 sprites, so they run with the 1:1 rule
      * off; onetoone turns it back on. */
     s_xs_onetoone_plain = 0;

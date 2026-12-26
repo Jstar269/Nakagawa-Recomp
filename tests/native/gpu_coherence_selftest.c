@@ -435,7 +435,8 @@ int main(int argc, char **argv) {
                  twin_key && twin_key_on ? "on" : "off", depth_arg ? ";depth=32" : "",
                  ssaa_arg == 4 ? ";ssaa=4" : ssaa_arg == 2 ? ";ssaa=2" : "", tex_scale_key);
         const char *only = getenv("SR_GPU_COHERENCE_CASE");
-        const int live_scale = only && strcmp(only, "live-scale") == 0;   /* an Enhanced run's own row */
+        const int live_scale = only && (strcmp(only, "live-scale") == 0 ||   /* an Enhanced run's own row */
+                                        strcmp(only, "live-scale-owed") == 0);
         if ((twin_arg || twin_key || depth_arg || ssaa_arg || live_scale) && !authentic && !ace_init_spec(spec, NULL)) {
             fprintf(stderr, "gpu coherence selftest: FAIL the Ace line for the host twin, depth=32, "
                     "supersampling or live-scale was refused\n");
