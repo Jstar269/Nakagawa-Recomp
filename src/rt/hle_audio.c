@@ -1817,10 +1817,10 @@ static void sas_voice_start(SasVoice *v) {
  *     height is still at the top right after the setter and 0 after the next grains (h_SasSetVoicePCM);
  *   a VAG on a voice keyed on without a sound: with no grain in between it starts by itself and the key
  *     stays down (h_SasSetVoice); after two grains it is silent and the key is up (sas_voice_clear_source).
+ * PSP-SAS-006 (sas-next), the same console in the night after, goes past the first VAG's end: it plays on,
+ * and goes round if it loops. One that does not loop ends as any other: silence, height 0, the end flag set
+ * and the key up. The next accepted key-on plays the new VAG from its start.
  * NOT measured:
- *   - Whether the first VAG plays on or its last sample is held: every sample of that test's first sound is
- *     the same. It plays on here. What comes at its end or loop end, and that the next accepted key-on
- *     starts the new sound, are this runtime's too. sas-next (PSP-SAS-006, not run yet) asks a PSP.
  *   - A sound set over a PCM or noise voice, on a paused voice or in the release, and a PCM or noise sound
  *     for a voice that waits for one: the voice stops, as before the record, and its height stays.
  *     The one grain after which the height falls is ours too: the record has it after two. */
@@ -1855,8 +1855,8 @@ static uint32_t h_SasSetVoice(CpuState *s) {
         if (!s_sas_set_while_playing_noted) {
             s_sas_set_while_playing_noted = 1;
             fputs("HLE: SAS_SOUND_SET_WHILE_PLAYING: a sound was set on a SAS voice that still plays another "
-                  "one. The voice stays on without the new one, as on a PSP; it waits for the next key-on "
-                  "that is accepted. What a PSP does when the first sound ends is not measured.\n", stderr);
+                  "one. The first one plays on, and the new one starts with the next key-on that is "
+                  "accepted, as on a PSP.\n", stderr);
         }
         return 0;
     }
@@ -2013,9 +2013,14 @@ static uint32_t h_SasSetKeyOn(CpuState *s) {
     return 0;
 }
 
+/* __sceSasSetKeyOff lifts the voice's key; a voice that sounds goes into its release. A voice that is off
+ * with its key up refuses it with 0x80420016. PSP-SAS-006 measured that for a voice whose sound had ended.
+ * For one never keyed on, or stopped by a new sound or its envelope, it is inferred: the end flag reads the
+ * same. A key-off in the release or on a paused voice returns 0, not measured. */
 static uint32_t h_SasSetKeyOff(CpuState *s) {
     SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
     if (e) return e;
+    if (!v->on && !v->keyed) return SAS_ERROR_INVALID_STATE;
     v->keyed = v->waits = 0;
     if (v->on) sas_envelope_key_off(&v->envelope);
     return 0;
