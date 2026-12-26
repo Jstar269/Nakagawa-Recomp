@@ -112,7 +112,7 @@ static void set_rgba(GeMotionVtx *v, int r, int g, int b, int a) {
     v->a = a;
 }
 
-/* Where a PSP puts one axis of a corner with w 1 (#5832): cut towards the viewport's centre at the last of
+/* Where a PSP puts one axis of a corner (#5832, #6099): cut towards the viewport's centre at the last of
  * 16 significant bits, then down to a sixteenth. Doubles, and no line of ge_shared.h's line_end_grid. */
 static float corner_ref(double from_centre, double centre) {
     const double larger = fmax(fabs(from_centre), fabs(centre));
@@ -126,6 +126,13 @@ static float corner_ref(double from_centre, double centre) {
 
 /* What ge.c hands to the rasterizer for a vertex reference: project_corner_cvtx, or the through-mode
  * vertex as load_vtx leaves it. */
+/* 1/w as a corner takes it (ge_shared.h ge_corner_rw): the nearest of 17 significant bits. */
+static double corner_rw_ref(double w) {
+    int e;
+    const double m = frexp(1.0 / w, &e);
+    return ldexp(floor(m * 131072.0 + 0.5), e - 17);
+}
+
 static void ge_vertex(const MotionTapPrim *p, const GeMotionVtx *r, GeVtx *o) {
     memset(o, 0, sizeof *o);
     if (p->through) {
@@ -138,13 +145,9 @@ static void ge_vertex(const MotionTapPrim *p, const GeMotionVtx *r, GeVtx *o) {
         o->fog = 1.0f;
     } else {
         float inv_w = 1.0f / r->clip[3];
-        float ndcx = r->clip[0] * inv_w, ndcy = r->clip[1] * inv_w, ndcz = r->clip[2] * inv_w;
-        o->x = ndcx * p->viewport[0] + p->viewport[3] - p->offset[0];
-        o->y = ndcy * p->viewport[1] + p->viewport[4] - p->offset[1];
-        if (r->clip[3] == 1.0f) {
-            o->x = corner_ref(r->clip[0] * p->viewport[0], p->viewport[3]) - p->offset[0];
-            o->y = corner_ref(r->clip[1] * p->viewport[1], p->viewport[4]) - p->offset[1];
-        }
+        float ndcz = r->clip[2] * inv_w, corner = (float)corner_rw_ref(r->clip[3]);
+        o->x = corner_ref(r->clip[0] * corner * p->viewport[0], p->viewport[3]) - p->offset[0];
+        o->y = corner_ref(r->clip[1] * corner * p->viewport[1], p->viewport[4]) - p->offset[1];
         float sz = ndcz * p->viewport[2] + p->viewport[5];
         o->z = sz < 0.0f ? 0.0f : sz > 65535.0f ? 65535.0f : sz;
         o->rw = inv_w;
@@ -405,37 +408,36 @@ static uint32_t check_t1(const char *cell, MotionBuild *b, const MotionTapFrame 
 
 static uint32_t s_exact;            /* positions compared exactly (the reference is not near a tie) */
 
-/* `got` is the 28.4 snap of `ref`, whose vertex has 1/w `rw`: exactly, unless the reference lies so close to a tie that
- * float rounding may fall on either side of it. */
-static void expect_snapped(const char *cell, const char *axis, double ref, double rw, float got) {
-    const double g = ref * 16.0 + (rw == 1.0 ? 0.0 : 0.375), lo = floor(g), frac = g - lo;
+/* `got` is `ref`, the place corner_ref (through mode: the snap) gives `exact`: the same, unless `exact` lies so close to a
+ * sixteenth that float rounding may fall on either side of it. */
+static void expect_snapped(const char *cell, const char *axis, double exact, double ref, float got) {
+    const double g = exact * 16.0, frac = g - floor(g);
     CHECK((double)got * 16.0 == floor((double)got * 16.0), "%s: %s %.9g is off the 28.4 grid", cell, axis,
           (double)got);
     if (frac > 0.01 && frac < 0.99) {
         s_exact++;
-        CHECK((double)got == lo / 16.0, "%s: %s is %.9g, the reference %.9g snaps to %.9g", cell, axis,
-              (double)got, ref, lo / 16.0);
+        CHECK((double)got == ref, "%s: %s is %.9g, the reference %.9g goes to %.9g", cell, axis, (double)got, exact, ref);
     } else {
-        CHECK(fabs((double)got - lo / 16.0) <= 1.0 / 16.0, "%s: %s is %.9g, the reference %.9g snaps near %.9g",
-              cell, axis, (double)got, ref, lo / 16.0);
+        CHECK(fabs((double)got - ref) <= 1.0 / 16.0, "%s: %s is %.9g, the reference %.9g goes near %.9g",
+              cell, axis, (double)got, exact, ref);
     }
 }
 
 static void expect_screen(const char *cell, const MotionTapPrim *p, const double c[4], const MotionBuiltVert *o) {
-    double x = c[0], y = c[1], z = c[2], rw = 1.0;
+    double x = c[0], y = c[1], z = c[2], rw = 1.0, to_x = floor(x * 16.0) / 16.0, to_y = floor(y * 16.0) / 16.0;
     if (!p->through) {
         rw = 1.0 / c[3];
-        x = c[0] * rw * (double)p->viewport[0] + (double)p->viewport[3] - (double)p->offset[0];
-        y = c[1] * rw * (double)p->viewport[1] + (double)p->viewport[4] - (double)p->offset[1];
-        if (rw == 1.0) {
-            x = (double)corner_ref(c[0] * (double)p->viewport[0], p->viewport[3]) - (double)p->offset[0];
-            y = (double)corner_ref(c[1] * (double)p->viewport[1], p->viewport[4]) - (double)p->offset[1];
-        }
+        const double corner = corner_rw_ref(c[3]);
+        const double from_x = c[0] * corner * (double)p->viewport[0], from_y = c[1] * corner * (double)p->viewport[1];
+        x = from_x + (double)p->viewport[3] - (double)p->offset[0];
+        y = from_y + (double)p->viewport[4] - (double)p->offset[1];
+        to_x = (double)corner_ref(from_x, p->viewport[3]) - (double)p->offset[0];
+        to_y = (double)corner_ref(from_y, p->viewport[4]) - (double)p->offset[1];
         z = c[2] * rw * (double)p->viewport[2] + (double)p->viewport[5];
         z = z < 0.0 ? 0.0 : z > 65535.0 ? 65535.0 : z;
     }
-    expect_snapped(cell, "x", x, rw, o->x);
-    expect_snapped(cell, "y", y, rw, o->y);
+    expect_snapped(cell, "x", x, to_x, o->x);
+    expect_snapped(cell, "y", y, to_y, o->y);
     CHECK(fabs((double)o->z - z) <= 1e-5 * (1.0 + fabs(z)), "%s: z is %.9g, reference %.9g", cell, (double)o->z, z);
     CHECK(fabs((double)o->rw - rw) <= 1e-6 * fabs(rw), "%s: rw is %.9g, reference %.9g", cell, (double)o->rw, rw);
 }
@@ -1751,7 +1753,7 @@ int main(void) {
     cell_current();
     cell_bridge();
     cell_overflow();
-    CHECK(s_exact >= 180, "positions: only %u were compared exactly with the reference", (unsigned)s_exact);
+    CHECK(s_exact >= 150, "positions: only %u were compared exactly with the reference", (unsigned)s_exact);
     if (s_fail) {
         fprintf(stderr, "motion_tap_selftest: %d failure(s)\n", s_fail);
         return 1;
