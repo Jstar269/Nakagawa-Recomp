@@ -4359,6 +4359,20 @@ GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
 }
 
 
+# ge-exact-steps (289, the same file, PSP-GE-EXACT-007): raw cells only, so its stream has one shape.
+GE_EXACT_STEPS: tuple[tuple[str, int], ...] = (
+    *((cell, 64) for cell in (
+        "pw-16", "pw-64", "pw-1000", "pw-floor", "pw-near", "pu-neg", "pu-8", "pu-100", "pu-narrow",
+        "pa-1", "pa-3", "pa-thru", "pa-thru-neg", "gt-0", "gt-1", "gt-2")),
+    ("gl-left", 24), ("gl-down", 64), ("pc", 64),
+)
+_register_campaign_probe(
+    "ge-exact-steps", "PSP-GE-EXACT-007",
+    {name: count for cell, records in GE_EXACT_STEPS
+     for name, count in ((cell, 8), *((f"{cell}-{n}", 64) for n in range(records)))},
+)
+
+
 def parse_ge_exact_output(text: str, *, require_complete: bool = True) -> SequenceReport:
     """Parse one ge-exact-* stream: every cell in order, with the difference records it carries."""
 

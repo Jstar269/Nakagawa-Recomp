@@ -3518,6 +3518,44 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-EXACT-007",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "Built as case 289: 19 raw pictures on how a colour and a texture in perspective step over a triangle and a line. No hardware run is cited.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_exact_steps.prx",
+        "apis": [
+          "sceGeEdramGetAddr",
+          "sceGeListEnQueue",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceKernelDcacheWritebackAll",
+          "sceKernelDelayThread",
+          "sceKernelGetSystemTimeLow",
+          "sceDisplayGetFrameBuf"
+        ],
+        "diagnostic_case_ids": [
+          "ge-exact-steps"
+        ],
+        "case_ids": [
+          "pw-*",
+          "pu-*",
+          "pa-*",
+          "gt-*",
+          "gl-*",
+          "pc*",
+          "ge-exact-steps-done"
+        ],
+        "invariant": "#6099: project-written textures, triangles and lines; every cell is the raw pixels of one picture, 64 a record. They show which texel and which colour a PSP reaches at each pixel when w differs by 16 to 1000 times, coordinates lie below 0 or far above 1, the leftmost corner is not the upper one, and a line runs left, up or sloped; and for 64 values of w whether a corner at a pixel's centre lights that pixel.",
+        "issues": [
+          6099
+        ],
+        "risk": "low; game context only: any scanout or a failed query records one SKIP before the GE or VRAM is touched; VRAM is written at 0x100000 to 0x17ffff only; no list is held at a stall, every wait is bounded, and after a list that does not end nothing more is queued",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-XFER-MIRROR-001",
         "status": "implemented",
         "hardware_evidence": "MEASURED",
