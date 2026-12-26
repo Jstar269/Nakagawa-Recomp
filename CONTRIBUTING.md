@@ -206,7 +206,7 @@ tiers in [Quick and full checks](docs/CI.md#quick-and-full-checks).
 | Check | What it verifies | If it fails |
 | --- | --- | --- |
 | Classify change | Which areas your change touches, so only relevant jobs run | Rarely fails; ask a maintainer |
-| Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; the tracked-tree reference ratchet (`tools/tree_lint.py --check`), the core runtime purity gate (`tools/purity_gate.py`), a Betterleaks scan of the commits the pull request adds, and the Betterleaks canaries; then, as later steps of the same job, markdownlint when Markdown changed and, on pushes to `main`, manual runs and merge-queue groups, the main smoke | Run `python -m pre_commit run --files <your files>` locally; for the ratchet or purity step, `python tools/tree_lint.py --check` or `python tools/purity_gate.py`; for the Markdown step, `npx --yes markdownlint-cli2@0.25.0 <file>` |
+| Hygiene and security | pre-commit hooks: Ruff, whitespace and encoding, publication safety, secret scanning; the tracked-tree reference ratchet (`tools/tree_lint.py --check`), the core runtime purity gate (`tools/purity_gate.py`), a Betterleaks scan of the commits the pull request adds, and the Betterleaks canaries; then, as later steps of the same job, markdownlint when Markdown changed and, on pushes to `main`, manual runs and merge-queue groups, the main smoke | Run `python -m pre_commit run --files <your files>` locally; for the ratchet or purity step, `python tools/tree_lint.py --check` or `python tools/purity_gate.py`; for the Markdown step, `make contrib-check`, or the [documentation check](#the-full-gates) with `--no-globs <file>` |
 | Python tooling gates (0–5) | The `tools/` unit tests, split into six shards (five for a recipe-only `Makefile` edit) | Run the failing test module with `python -m unittest tools.<module>` |
 | Native and translation gates | Strict C builds (`-std=c99`/`c11 -Werror`) and runtime selftests on Linux | Compile the changed C file with the flags shown in the log |
 | Linux GCC 16 canary, Linux arm64 canary | When the native gates run: the native core suite and the display smoke built with GCC 16 in a pinned Fedora container, and the native core suite, the FPU conversion and media selftests and the display smoke on an arm64 runner. Neither is required, so a red canary does not block a merge | Read the failing step; [GCC 16 canary](docs/CI.md#gcc-16-canary) and [Linux arm64 canary](docs/CI.md#linux-arm64-canary) say what each runs |
@@ -356,9 +356,9 @@ line. It finishes in minutes, and a documentation
 change usually takes seconds. It is a *subset*: `make check` and `make readiness` remain the
 authoritative gates, and CI still runs the hosted matrix.
 
-For Markdown, `contrib-check` runs the version of `markdownlint-cli2` pinned in the hosted workflow.
-It uses `npx` offline and installs nothing. If npm reports `ENOTCACHED`, run the
-[documentation check](#the-full-gates) once with network access to cache that version, then retry.
+For Markdown, `contrib-check` runs the version of `markdownlint-cli2` that hosted CI runs. It installs
+nothing: without that version it fails and names the `npm ci` line of the
+[documentation check](#the-full-gates). Run that line once with network access, then retry.
 
 Each Python test module runs in a `unittest` process of its own, in parallel lanes (two by default;
 see below). Its time limit is six times its measured seconds in `tools/ci_test_weights.json`, never
@@ -536,8 +536,14 @@ changes first) but silently skips anything you have edited and not staged.
 For documentation changes:
 
 ```powershell
-npx --yes markdownlint-cli2@0.25.0
+npm ci --prefix .github/markdownlint --ignore-scripts
+node .github/markdownlint/node_modules/markdownlint-cli2/markdownlint-cli2-bin.mjs
 ```
+
+The first line installs markdownlint and is needed once, and again when its version changes. The version is
+in `.github/markdownlint/package.json` only. The lock file beside it holds the hash of every package, and npm
+refuses one that differs. After changing the version, run
+`npm install --package-lock-only --ignore-scripts --prefix .github/markdownlint` and commit both files.
 
 The repository also provides shared pre-commit hooks:
 
@@ -619,7 +625,8 @@ is no longer used.
 - **Obtaining.** Python packages come from the hash-pinned
   [`tools/requirements-lock.txt`](tools/requirements-lock.txt) (`pip install --require-hashes`); the PSP
   toolchain from the release and SHA-256 pinned in
-  [`assets/upstream/pspdev.lock.json`](assets/upstream/pspdev.lock.json); GitHub Actions by full commit SHA.
+  [`assets/upstream/pspdev.lock.json`](assets/upstream/pspdev.lock.json); the Markdown linter from the hashes in
+  [`package-lock.json`](.github/markdownlint/package-lock.json) (`npm ci`); GitHub Actions by full commit SHA.
 - **Tracking.** Dependabot, GitHub dependency review and OSV-Scanner flag outdated or vulnerable
   dependencies on every change, and `tools/generate_sbom.py` produces the software bill of materials.
 
