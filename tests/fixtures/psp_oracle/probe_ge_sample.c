@@ -129,6 +129,7 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_EXACT_FILTER 272
 #define GE_CASE_EXACT_TARGET 273
 #define GE_CASE_EXACT_RASTER 274
+#define GE_CASE_EXACT_REST 1272
 
 #if PSP_ORACLE_CASE == GE_CASE_SAMPLE
 #define HLE_CAMPAIGN_ID "ge-sample"
@@ -188,6 +189,10 @@ static volatile int s_solid_restore_pending;
 #define HLE_TEST_ID "PSP-GE-XFER-MIRROR-001"
 #define HLE_LOG "host0:/ge_transfer_mirror_log.txt"
 static volatile int s_gx_pending;
+#elif PSP_ORACLE_CASE == GE_CASE_EXACT_REST
+#define HLE_CAMPAIGN_ID "ge-exact-rest"
+#define HLE_TEST_ID "PSP-GE-EXACT-006"
+#define HLE_LOG "host0:/ge_exact_rest_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND
 #define HLE_CAMPAIGN_ID "ge-exact-blend"
 #define HLE_TEST_ID "PSP-GE-EXACT-001"
@@ -255,7 +260,8 @@ int module_stop(SceSize args, void *argp)
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \
     PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \
-    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER)
+    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
+    PSP_ORACLE_CASE == GE_CASE_EXACT_REST
 
 #include <pspdisplay.h>
 
@@ -6144,7 +6150,7 @@ static int hle_run(void)
 #endif /* GE_CASE_TRANSFER_MIRROR */
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER
+#if (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || PSP_ORACLE_CASE == GE_CASE_EXACT_REST
 
 /* ==== Exact pixel arithmetic (PSP-GE-EXACT-001 to -005, #2808, #6092) ====
  * PSP-GE-RASTER-001 samples each rounding rule with 64 pixels. These cases take every input of a rule: a
@@ -6171,6 +6177,7 @@ static int hle_run(void)
  *   ge-exact-raster (274)   fog of every colour by every fog value (`fog-*`) and, raw, for interpolation no rule is claimed for:
  *                           fog values close to a step (`fogs-*`), smooth shading along spans, a triangle and a line
  *                           (`gour-*`), with a w that changes (`gourw`) and a texture in perspective (`persp`).
+ *   ge-exact-rest (1272)    -target, -filter and -raster in one launch, with the same records.
  *
  * Records of a compared cell, `<cell>`: 20 words: qid, the list's last state, sceGeDrawSync(1) after the wait, elapsed us,
  * how the wait ended (GQ_WAIT_*), list words, differing pixels in R, G, B and alpha, digest low and high, then up to
@@ -6181,9 +6188,11 @@ static int hle_run(void)
  *
  * Every list is queued with a GE context, its step line is written before it, the wait polls the list's own state for
  * at most half a second, and after a list that did not end the GE is reset once and every later cell is skipped
- * (one record `skipped`, result: why). The case draws only when no framebuffer is scanned out (gs_scanout_refusal,
+ * (one record `skipped`, result: why; also after four minutes, 0xfffffffe). The case draws only when no framebuffer is scanned out (gs_scanout_refusal,
  * the game context) and writes only VRAM 0x100000 to 0x17ffff and its own RAM. No SIGNAL, no flash, no stored settings. */
 
+#define GQ_PART(c) (PSP_ORACLE_CASE == (c) || PSP_ORACLE_CASE == GE_CASE_EXACT_REST)
+#define GQ_RUN_US 240000000u       /* no new cell after this long */
 #define GQ_FB 0x00100000u
 #define GQ_STRIDE 512u
 #define GQ_N 256u
@@ -6246,6 +6255,15 @@ static const uint8_t gq_edge[64] = {
     112, 120, 124, 126, 127, 128, 129, 130, 136, 143, 144, 159, 160, 175, 176, 191, 192, 193, 207, 208, 223, 224, 239, 240,
     247, 248, 250, 251, 252, 253, 254, 255,
 };
+
+/* Whether the case has run so long that no further cell may start. */
+static uint32_t s_gq_started, s_gq_stop = 0xffffffffu;
+static int gq_late(void)
+{
+    if (sceKernelGetSystemTimeLow() - s_gq_started < GQ_RUN_US) return 0;
+    s_gq_stop = 0xfffffffeu;
+    return 1;
+}
 
 static uint32_t gq_hash(uint32_t i)
 {
@@ -6558,6 +6576,7 @@ static const char *gq_status(void)
 static int gq_cell(const struct gq_cell *c)
 {
     static char row[40];
+    if (gq_late()) return 0;
     const uint32_t wide = c->pat == GQ_LINEAR || c->pat == GQ_QUAD ? 512u : 256u;
     for (uint32_t y = 0; y < GQ_N; y++) {
         for (uint32_t x = 0; x < wide; x++) {
@@ -6671,11 +6690,12 @@ static int gq_cell(const struct gq_cell *c)
     return go_on;
 }
 
-#if PSP_ORACLE_CASE == GE_CASE_EXACT_FILTER || PSP_ORACLE_CASE == GE_CASE_EXACT_RASTER
+#if GQ_PART(GE_CASE_EXACT_FILTER) || GQ_PART(GE_CASE_EXACT_RASTER)
 /* A raw cell's records after its list: `rows` rows of `cols` pixels from (0, y0), 64 pixels a record. */
 static int gq_raw(const char *name, uint32_t psm, uint32_t cols, uint32_t y0, uint32_t rows)
 {
     static char row[40];
+    if (gq_late()) return 0;
     const int go_on = gq_submit(name);
     hle_record(name, gq_status(), cols | rows << 16, s_gq_out, 8);
     uint32_t n = 0, r = 0;
@@ -6710,7 +6730,7 @@ static struct gq_cell gq_plain(uint32_t pat)
 }
 
 #if PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND
-static int gq_run(void)
+static int gq_run_blend(void)
 {
     static const uint8_t alpha[5] = {1u, 64u, 127u, 128u, 254u};
     int ok = 1;
@@ -6748,7 +6768,7 @@ static int gq_run(void)
 #endif
 
 #if PSP_ORACLE_CASE == GE_CASE_EXACT_TEXFUNC
-static int gq_run(void)
+static int gq_run_texfunc(void)
 {
     static const uint32_t env[4] = {0x7f0100u, 0xfffe80u, 0x21c040u, 0x5533aau};
     static const uint8_t decal[4][2] = {{0u, 1u}, {127u, 128u}, {64u, 254u}, {33u, 192u}};
@@ -6796,12 +6816,13 @@ static int gq_run(void)
 }
 #endif
 
-#if PSP_ORACLE_CASE == GE_CASE_EXACT_FILTER
-static int gq_run(void)
+#if GQ_PART(GE_CASE_EXACT_FILTER)
+static int gq_run_filter(void)
 {
     static const float at[6] = {0.5f, 100.5f, 254.5f, 510.5f, 0.0f, 37.25f};
     char name[20];
     int ok = 1;
+    s_gq_raw_left = GQ_RAW_BUDGET;
     for (uint32_t i = 0; i < 16u && ok; i++) {
         struct gq_cell c = gq_plain(GQ_LINEAR);
         c.k = (uint8_t)i;
@@ -6848,12 +6869,13 @@ static int gq_run(void)
 }
 #endif
 
-#if PSP_ORACLE_CASE == GE_CASE_EXACT_TARGET
-static int gq_run(void)
+#if GQ_PART(GE_CASE_EXACT_TARGET)
+static int gq_run_target(void)
 {
     static const char *const format[4] = {"565", "5551", "4444", "8888"};
     static const uint8_t alpha[6] = {0u, 1u, 64u, 127u, 128u, 254u};
     int ok = 1;
+    s_gq_raw_left = GQ_RAW_BUDGET;
     for (uint32_t i = 0; i < 16u && ok; i++) {      /* no dither, then three matrices, on each format */
         struct gq_cell c = gq_plain(GQ_VALUE);
         c.psm = (uint8_t)(i % 4u); c.dith = (uint8_t)(i / 4u);
@@ -6886,7 +6908,7 @@ static int gq_run(void)
 }
 #endif
 
-#if PSP_ORACLE_CASE == GE_CASE_EXACT_RASTER
+#if GQ_PART(GE_CASE_EXACT_RASTER)
 /* A quad from (x0, y0) to (x1, y1) as a strip, colour a on the left and b on the right. */
 static void gq_ramp(uint32_t a, uint32_t b, float x0, float y0, float x1, float y1, float za, float zb)
 {
@@ -6896,13 +6918,14 @@ static void gq_ramp(uint32_t a, uint32_t b, float x0, float y0, float x1, float 
     gq_prim(4u, first);
 }
 
-static int gq_run(void)
+static int gq_run_raster(void)
 {
     static const uint32_t fog[4] = {0xffff00u, 0x804001u, 0x7ffe80u, 0x000000u};
     static const float step[4] = {0.0f, 100.0f, 254.0f, 255.0f};
     static const float width[6] = {256.0f, 255.0f, 100.0f, 37.0f, 200.5f, 3.0f};
     char name[20];
     int ok = 1;
+    s_gq_raw_left = GQ_RAW_BUDGET;
     for (uint32_t i = 0; i < 4u && ok; i++) {
         struct gq_cell c = gq_plain(GQ_FOG);
         c.fog = fog[i];
@@ -6985,6 +7008,23 @@ static int gq_run(void)
 }
 #endif
 
+static int gq_run(void)
+{
+#if PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND
+    return gq_run_blend();
+#elif PSP_ORACLE_CASE == GE_CASE_EXACT_TEXFUNC
+    return gq_run_texfunc();
+#elif PSP_ORACLE_CASE == GE_CASE_EXACT_TARGET
+    return gq_run_target();
+#elif PSP_ORACLE_CASE == GE_CASE_EXACT_FILTER
+    return gq_run_filter();
+#elif PSP_ORACLE_CASE == GE_CASE_EXACT_RASTER
+    return gq_run_raster();
+#else
+    return gq_run_target() && gq_run_filter() && gq_run_raster();
+#endif
+}
+
 static int hle_run(void)
 {
     const uint32_t refusal = gs_scanout_refusal();
@@ -6992,7 +7032,8 @@ static int hle_run(void)
         hle_record("skipped", "SKIP", refusal, NULL, 0);
         return 1;
     }
-    if (!gq_run()) hle_record("skipped", "SKIP", 0xffffffffu, NULL, 0);    /* the GE did not end a list */
+    s_gq_started = sceKernelGetSystemTimeLow();
+    if (!gq_run()) hle_record("skipped", "SKIP", s_gq_stop, NULL, 0);    /* a list did not end, or the time is up */
     return 1;
 }
 

@@ -324,6 +324,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "ge-timing": 180,
     # ge-exact-*: 24 to 68 lists each, with 64K pixels compared by the CPU after every one.
     **{case: 180 for case in _parse_golden.GE_EXACT_COMPARED},
+    "ge-exact-rest": 300,               # starts no cell after 240 s
     # hle-savedata-getsize runs four savedata dialogs, each bounded at 1200 vblanks (about 20 s).
     # Stopping it mid-dialog would leave the utility using the probe's parameter block.
     "hle-savedata-getsize": 120,
@@ -1082,7 +1083,7 @@ _COMPLETE_CAMPAIGN_PARSERS = {
     "io-matrix": parse_io_matrix_output,
     "mbx-delete-wait": parse_mbx_delete_wait_output,
     "ge-nan": parse_ge_nan_output,
-    **{case: parse_ge_exact_output for case in _parse_golden.GE_EXACT_COMPARED},
+    **{case: parse_ge_exact_output for case in _parse_golden.GE_EXACT_PARTS},
     "vram-mirror": parse_vram_mirror_output,
     "dma-cells": parse_dmac_cells_output,
     "delay-zero": parse_delay_zero_output,

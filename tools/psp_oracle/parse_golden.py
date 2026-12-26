@@ -4352,29 +4352,37 @@ GE_EXACT_RAW: dict[str, tuple[tuple[str, int], ...]] = {
 }
 
 
+# The launches: a case's own, or ge-exact-rest's (1272), which runs three of them in a row.
+GE_EXACT_PARTS: dict[str, tuple[str, ...]] = {
+    **{case: (case,) for case in GE_EXACT_COMPARED},
+    "ge-exact-rest": ("ge-exact-target", "ge-exact-filter", "ge-exact-raster"),
+}
+
+
 def parse_ge_exact_output(text: str, *, require_complete: bool = True) -> SequenceReport:
     """Parse one ge-exact-* stream: every cell in order, with the difference records it carries."""
 
     results = parse_output(text).results
-    tests = {f"PSP-GE-EXACT-00{n}": case for n, case in enumerate(GE_EXACT_COMPARED, 1)}
+    tests = {f"PSP-GE-EXACT-00{n}": case for n, case in enumerate(GE_EXACT_PARTS, 1)}
     campaign_case = tests.get(results[0].test_id if results else "")
     if campaign_case is None:
         raise ProtocolError("not a ge-exact stream")
     present = {record.case_id: len([key for key, _value in record.values if key != "result"]) for record in results}
     counts: dict[str, int] = {}
-    for cell in GE_EXACT_COMPARED[campaign_case]:
-        counts[cell] = 20
-        bad = present.get(f"{cell}-bad")
-        if bad is not None:
-            if bad == 0 or bad % 3 or bad > 72:
-                raise ProtocolError(f"{cell}-bad carries {bad} words, not up to 24 differences of three")
-            counts[f"{cell}-bad"] = bad
-        for channel in "rgb":
-            if f"{cell}-{channel}0" in present:
-                counts.update({f"{cell}-{channel}{n}": 64 for n in range(16)})
-    for cell, records in GE_EXACT_RAW.get(campaign_case, ()):
-        counts[cell] = 8
-        counts.update({f"{cell}-{n}": 64 for n in range(records)})
+    for part in GE_EXACT_PARTS[campaign_case]:
+        for cell in GE_EXACT_COMPARED[part]:
+            counts[cell] = 20
+            bad = present.get(f"{cell}-bad")
+            if bad is not None:
+                if bad == 0 or bad % 3 or bad > 72:
+                    raise ProtocolError(f"{cell}-bad carries {bad} words, not up to 24 differences of three")
+                counts[f"{cell}-bad"] = bad
+            for channel in "rgb":
+                if f"{cell}-{channel}0" in present:
+                    counts.update({f"{cell}-{channel}{n}": 64 for n in range(16)})
+        for cell, records in GE_EXACT_RAW.get(part, ()):
+            counts[cell] = 8
+            counts.update({f"{cell}-{n}": 64 for n in range(records)})
     spec = StreamSpec(results[0].test_id, tuple(counts), f"{campaign_case}-done")
     counts[spec.terminal_case] = 1
     sequence = parse_sequence(text, spec, require_complete=require_complete)

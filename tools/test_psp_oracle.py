@@ -4062,7 +4062,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
                          | {204, 206, 207, 208, 209, 213}
-                         | {270, 271, 272, 273, 274},
+                         | {270, 271, 272, 273, 274, 1272},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -15497,7 +15497,8 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         before = self.probe[:self.probe.index("#if PSP_ORACLE_CASE == GE_CASE_RASTER_BOUNDS\n")]
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
-                 "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER)\n\n"
+                 "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST\n\n"
                  "#include <pspdisplay.h>\n")
         self.assertEqual(before.count("#include <pspdisplay.h>"), 1)
         self.assertIn(guard, before)
@@ -16419,12 +16420,13 @@ class GeExactProbeTests(unittest.TestCase):
 
     @staticmethod
     def _stream(case: str, extra: dict[str, list[tuple[str, int]]] | None = None, drop: str = "") -> str:
-        number = tuple(parse_golden.GE_EXACT_COMPARED).index(case) + 1
+        number = tuple(parse_golden.GE_EXACT_PARTS).index(case) + 1
         rows: list[tuple[str, int]] = []
-        for cell in parse_golden.GE_EXACT_COMPARED[case]:
-            rows += [(cell, 20), *(extra or {}).get(cell, [])]
-        for cell, records in parse_golden.GE_EXACT_RAW.get(case, ()):
-            rows += [(cell, 8), *((f"{cell}-{n}", 64) for n in range(records))]
+        for part in parse_golden.GE_EXACT_PARTS[case]:
+            for cell in parse_golden.GE_EXACT_COMPARED[part]:
+                rows += [(cell, 20), *(extra or {}).get(cell, [])]
+            for cell, records in parse_golden.GE_EXACT_RAW.get(part, ()):
+                rows += [(cell, 8), *((f"{cell}-{n}", 64) for n in range(records))]
         rows = [row for row in rows if row[0] != drop]
         lines = ["NAKAGAWA_PSP_META schema=1 source=psp model=unknown firmware=unknown "
                  f"binary_sha256={'1' * 64} source_commit={'2' * 40} fixture=hle-measure"]
@@ -16438,7 +16440,8 @@ class GeExactProbeTests(unittest.TestCase):
 
     def test_streams_with_and_without_differences_are_complete(self) -> None:
         grid = [(f"CELL-{channel}{n}", 64) for channel in "rb" for n in range(16)]
-        for case, cells in parse_golden.GE_EXACT_COMPARED.items():
+        for case, parts in parse_golden.GE_EXACT_PARTS.items():
+            cells = parse_golden.GE_EXACT_COMPARED[parts[-1]]
             with self.subTest(case=case):
                 self.assertTrue(parse_golden.parse_ge_exact_output(self._stream(case)).complete)
                 cell = cells[len(cells) // 2]
@@ -16448,7 +16451,8 @@ class GeExactProbeTests(unittest.TestCase):
                 self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[case], 180)
 
     def test_a_missing_cell_or_a_torn_difference_record_is_refused(self) -> None:
-        for case, cells in parse_golden.GE_EXACT_COMPARED.items():
+        for case, parts in parse_golden.GE_EXACT_PARTS.items():
+            cells = parse_golden.GE_EXACT_COMPARED[parts[-1]]
             with self.subTest(case=case), self.assertRaises(ProtocolError):
                 parse_golden.parse_ge_exact_output(self._stream(case, drop=cells[1]))
         for torn in ([("s-f1-bad", 4)], [("s-f1-r0", 64)], [("s-f1-bad", 75)]):
@@ -16494,7 +16498,8 @@ class XmbVramRefusalTests(unittest.TestCase):
         # The shared helper is compiled only into the ge cases that use it.
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
-                 "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER)\n")
+                 "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST\n")
         self.assertIn(guard, self.ge)
         helper = self.ge[self.ge.index(guard):]
         helper = helper[:helper.index("#endif")]
