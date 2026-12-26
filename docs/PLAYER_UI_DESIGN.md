@@ -240,8 +240,9 @@ had been on the screen for a second (`NK_UI_FINAL_WAIT_S`), from the pointer, a 
 alike. A question's answer can lie where the button that opened it was, so the second click of a double click would
 give it. An earlier press does nothing, and one held from before does not count when it is let go. The button looks as
 it always does, and Cancel or Back answers at once. DELETE EVERYTHING, REMOVE (from the library), REMOVE FONTS, REMOVE
-TOOLS, CLEAR SHARED LIBRARY CACHE, the launcher's STOP GAME and the pause menu's quit question have it. What keeps a
-backup, such as REPLACE and RESTORE on the Saves card, does not.
+TOOLS, CLEAR SHARED LIBRARY CACHE, the launcher's STOP GAME and the pause menu's quit question have it, and so has RESET
+AND KEEP A BACKUP, which moves all the user's data away. What keeps a backup of one game's saves, such as REPLACE and
+RESTORE on the Saves card, does not.
 Page Up and Page Down (the pad's triggers) scroll a card page's card where the page has no other use for them.
 
 The pad's right stick scrolls without moving focus, up to 1200 px a second in proportion to the push

@@ -398,7 +398,7 @@ enum {
        choices): it can be hovered and clicked, and no directional move, Tab or first
        focus lands on it. The screen moves focus back to the owning control. */
     NK_UI_BUTTON_POINTER_ONLY = 1u << 9,
-    /* What it does can't be undone. A press counts only when it began once the button had been
+    /* What it does can't be undone, or moves all the user's data away. A press counts only when it began once the button had been
        on the screen for NK_UI_FINAL_WAIT_S, whatever it came from: the second click of a
        double click on the button that opened the question can land here. An earlier press does
        nothing, and neither does one held from before. Each button has its own second, also one

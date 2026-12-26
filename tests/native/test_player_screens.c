@@ -5859,9 +5859,11 @@ static void test_settings_pages(void) {
     for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         static const NkUiId waits[] = {PLAYER_UI_ID_SETTINGS_CONFIRM_DELETE,
                                        PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE,
-                                       PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES};
+                                       PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
+                                       PLAYER_UI_ID_SETTINGS_CONFIRM_RESET};
         const PlayerUiAction early = activate_flow_button(cases[i].id, cases[i].which);
-        if (cases[i].id == waits[0] || cases[i].id == waits[1] || cases[i].id == waits[2]) {
+        if (cases[i].id == waits[0] || cases[i].id == waits[1] || cases[i].id == waits[2] ||
+            cases[i].id == waits[3]) {
             CHECK(early.kind == PLAYER_UI_ACTION_NONE, "a final answer takes no press as its page opens");
             ++final_answers;
         } else {
@@ -5870,7 +5872,7 @@ static void test_settings_pages(void) {
     }
     CHECK(activate_flow_button(PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE, FLOW_SETTINGS_REMOVE_FONTS).kind == PLAYER_UI_ACTION_NONE,
           "nor does Remove fonts");
-    CHECK(final_answers == 3u, "the reset, the build tools and the cache were tried");
+    CHECK(final_answers == 4u, "both resets, the build tools and the cache were tried");
     g_press_early = false;
     /* The second question says what is lost, that it is final and what it frees; the box says
        what stays while it is off (#4318). */

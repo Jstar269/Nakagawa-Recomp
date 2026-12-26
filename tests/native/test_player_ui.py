@@ -4743,7 +4743,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("ach_credential delete", escape["stdout"])
 
         reset = self.run_player("factory-reset",
-                                ("WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=50", "KEY_RETURN",
+                                ("WAIT_MS=100", "KEY_RIGHT", self.FINAL_WAIT, "KEY_RETURN",
                                  "WAIT_MS=300"))
         stdout = str(reset["stdout"])
         self.assertIn(str(0x452A), self.focus_trail(reset), "Right reaches Reset")
@@ -4828,6 +4828,27 @@ class NativePlayerUiTests(unittest.TestCase):
                                                         *press("MOUSE"), self.FINAL_WAIT, *late,
                                                         "WAIT_MS=400"), **view)
                 self.assertIn("[PLAYER] Factory reset: deleted ", str(run["stdout"]))
+
+    def test_factory_reset_backup_waits_a_moment_too(self) -> None:
+        """#4318: "Reset and keep a backup" takes no press that begins in its question's first
+        second, from the mouse, a finger, the keyboard or a controller. A later one resets."""
+        reset = str(0x452A)
+        def press(kind: str, control: int) -> tuple[str, ...]:
+            return (f"MOUSE_ON={control}", "WAIT_MS=30", f"{kind}_DOWN", "WAIT_MS=30", f"{kind}_UP")
+        right = ("WAIT_MS=50", "KEY_RIGHT", "WAIT_MS=50")
+        answers = {"mouse": press("MOUSE", 0x452A), "touch": press("TOUCH", 0x452A),
+                   "keyboard": (*right, "KEY_RETURN"), "controller": (*right, "PAD_SOUTH")}
+        for when, wait in (("early", "WAIT_MS=150"), ("late", self.FINAL_WAIT)):
+            for name, answer in answers.items():
+                with self.subTest(name, when=when):
+                    run = self.run_player(
+                        "settings", ("WAIT_LAID_OUT=5000", *press("MOUSE", 0x4529), wait, *answer,
+                                     "WAIT_MS=400"), width=1920, height=1080)
+                    self.assertIn(reset, self.focus_trail(run), "the press is on the button")
+                    moved = "[PLAYER] Factory reset: moved " in str(run["stdout"])
+                    self.assertEqual(moved, when == "late")
+                    if when == "early":
+                        self.assertEqual(self.screens(run)[-1][0], "confirm_factory_reset")
 
     def test_factory_reset_view_refuses_an_explicit_data_root(self) -> None:
         refused = self.run_player("factory-reset", dedicated_data_root=True)
