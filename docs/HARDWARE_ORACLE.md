@@ -1860,6 +1860,25 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *`sceRegCloseRegistry`* returns `0x80082715` for a handle already closed and for the forged handle `0xffffffff`.
     That is not the `0x8008272E` that `sceRegGetKeysNum` gives a forged handle.
 
+- **PSP-3000 run of `hle-font-faults` (2026-12-26), captured; it hung the console and is never run again**: one
+  PSP-3000, game context, one launch on boot 408 of `a5d6c0abb94c` (case 251,
+  `tests/fixtures/psp_oracle/probe_hle_measure.c`, #6094), with a game's font library resident. 25 records came, then
+  `sceFontOpenUserMemory` with a font's handle as the library never returned. No thread of the program ran again, the
+  guard thread of better priority included, while the kernel's heartbeat went on; the console needed a power cycle.
+  There is no completion record, so nothing here is a measurement.
+
+  | Call | What came back |
+  | --- | --- |
+  | `sceFontNewLib` without a function to free with | 0, error `0x80460003` |
+  | `sceFontOpenUserMemory` at NULL, or with a size of 0 | 0, error `0x80460003` |
+  | `sceFontOpenUserMemory` with 16 bytes, or half of the font | a handle, error 0 |
+  | `sceFontGetCharInfo`, `sceFontGetFontInfo`, `sceFontGetCharGlyphImage` with a NULL output | `0x80460003` |
+  | `sceFontGetCharGlyphImage` with the pixel format 5 or 255 | 0, and no byte is drawn |
+  | `sceFontGetFontInfo` on a closed font whose memory was cleared, or on zeros | `0x8046000b` |
+  | `sceFontClose` on such a font, on zeros, or on the library | 0 |
+  | `sceFontOpen` with a font as the library | 0, error `0x80460003` |
+  | `sceFontOpenUserMemory` with 4 KiB of zeros; an image without a buffer; a character of a cleared font, of zeros or of the library; an image of a cleared font or of the library; the library's info | the thread faulted and was ended |
+
 - **PSP-3000 single-case run of `hle-io-seek-edges` (2026-11-11 UTC)**: one PSP-3000, XMB context, one launch on
   its own boot (boot 192) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware
   identity: console PSP-3000; system software 6.61 (operator-declared; `flash0:/vsh/etc/version.txt` read
@@ -4575,6 +4594,8 @@ not expected PSP values.
 | `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | `MEASURED` (2026-12-22, PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`; 83 records, three runs with the same results) | #2811: `ms0:` and `fatms0:` open flags, seeks past 4 GiB off `flash0:`, `sceIoIoctl` forms, async writes on read-only descriptors, and `flash0:` async seeks and other fonts. |
 | `hle-hprm-keys` | `PSP-HLE-HPRM-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 358, `e8f96af26`; 27 records) | #5678: `sceHprmPeekCurrentKey` and the two `sceHprm` latches with no remote plugged in, `scePowerTick`, the Mt19937 pair and `sceGeGetMtx`. |
 | `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |
+| `hle-font-calls` | `PSP-HLE-FONT-CALLS-001` | `NOT_RUN` | #6094: the eight `sceLibFont` calls Hot Shots Tennis makes, asked of the console's own font library: limits, missing characters, small image buffers, NULL and closed fonts. |
+| `hle-font-faults` | `PSP-HLE-FONT-CALLS-002` | `CAPTURED` (2026-12-26, PSP-3000, boot 408, `a5d6c0abb94c`; 25 records, then the console hung). **NEVER RUN IT AGAIN** | #6094: the same calls with handles and buffers a library may use unchecked. A font passed as the library hung the PSP until a power cycle. |
 | `hle-nickname-limit` | `PSP-HLE-NICKNAME-001` | `MEASURED` (2026-11-08, PSP-3000, boot 155, `07e58170`; 16 records) | W-NET-1 (#2197): the owner_name key type and the nickname string call at eight buffer lengths; no value bytes. |
 | `vfpu-unmodeled` | `PSP-VFPU-UNMODELED-001` | `MEASURED` (2026-11-08, PSP-3000, boot 157, `d1d8558a`; 115 records; the PSP needed its watchdog afterwards) | #326: VFPU forms the runtime refuses (vcrs, vcmov imm3 7, control 255, VFPU9 widths). POWER RISK. |
 | `vfpu-quad-wb` | `PSP-VFPU-QUADWB-001` | `MEASURED` (2026-11-08, PSP-3000, boot 159, `ecc203af`; 19 records) | #326: lv.q and sv.q with the write-back flag; the base register is unchanged and the access is base plus offset. |

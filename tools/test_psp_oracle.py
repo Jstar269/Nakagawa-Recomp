@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213},
+                         | {204, 206, 207, 208, 209, 213, 250, 251},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -5216,6 +5216,9 @@ class PspDmacProbeTests(unittest.TestCase):
                 # context): the game sharing dialog stayed RUNNING to the poll cap, netconf did
                 # not run, and the console needed a power cycle.
                 "PSP-HLE-UTILITY-DIALOG-002",
+                # 2026-12-26: hle-font-faults (a5d6c0abb, boot 408, game context): 25 records, then the
+                # console hung and needed a power cycle. Never run again.
+                "PSP-HLE-FONT-CALLS-002",
             },
         )
 
@@ -7323,6 +7326,13 @@ def _out_count_mismatches(probe: str, campaign: str, macro: str) -> list[str]:
     return problems
 
 
+def fonts_section(probe: str) -> str:
+    """The section of hle-font-calls and hle-font-faults in probe_hle_measure.c."""
+    start = probe.index("#if PSP_ORACLE_CASE == HLE_CASE_FONT_CALLS || PSP_ORACLE_CASE == HLE_CASE_FONT_FAULTS\n")
+    mark = "#endif /* HLE_CASE_FONT_CALLS || HLE_CASE_FONT_FAULTS */"
+    return probe[start:probe.index(mark, start) + len(mark)]
+
+
 class HleMeasureProbeTests(unittest.TestCase):
     """H-oracle-hle-measure-1009: seven one-launch HLE measurement families.
 
@@ -7683,7 +7693,9 @@ class HleMeasureProbeTests(unittest.TestCase):
         cls.root = Path(__file__).resolve().parents[1]
         cls.fixture = cls.root / "tests" / "fixtures" / "psp_oracle"
         cls.makefile = (cls.fixture / "Makefile").read_text(encoding="utf-8")
-        cls.probe = probe_source(cls.fixture / "probe_hle_measure.c")
+        probe = probe_source(cls.fixture / "probe_hle_measure.c")
+        # The font cases (250, 251) have a test class of their own, FontCallsProbeTests.
+        cls.probe = probe.replace(fonts_section(probe), "")
         cls.threadman = (cls.fixture / "threadman_user_imports.S").read_text(encoding="utf-8")
         cls.manifest = json.loads((cls.root / "tools" / "psp_oracle" / "manifest.json")
                                   .read_text(encoding="utf-8"))
@@ -7793,7 +7805,7 @@ class HleMeasureProbeTests(unittest.TestCase):
         # are built from their own sources, not families.
         registered = (*self.ALL_FAMILIES, *HleIssuesProbeTests.CASES, ("hle-self-stop-helper", 172),
                       ("hle-nostart-helper", 197), ("hle-stoponly-helper", 198),
-                      ("hle-nostart-lib-helper", 199))
+                      ("hle-nostart-lib-helper", 199), *FontCallsProbeTests.CASES)
         self.assertEqual(sorted(pairs),
                          sorted((case, str(case_id)) for case, case_id, *_ in registered))
         all_ids = re.findall(r"^CASE_ID = (\d+)$", self.makefile, re.MULTILINE)
@@ -8210,7 +8222,7 @@ class HleMeasureProbeTests(unittest.TestCase):
                 r'#define HLE_CAMPAIGN_ID "(hle-[a-z0-9-]+)"\n#define HLE_TEST_ID "([A-Z0-9-]+)"\n'
                 r'#define HLE_LOG "host0:/([a-z0-9_]+\.txt)"', self.probe)
         }
-        self.assertEqual(len(registrations), len(self.ALL_FAMILIES))
+        self.assertEqual(len(registrations), len(self.ALL_FAMILIES) + len(FontCallsProbeTests.CASES))
         for case, _cid, _stem, _block, _macro, test_id in self.ALL_FAMILIES:
             with self.subTest(case=case):
                 self.assertEqual(registrations[case][0], test_id)
@@ -18040,6 +18052,78 @@ class CpuEdgesProbeTests(unittest.TestCase):
                          [row for row in rows if row.startswith("llsc-")])
 
 
+class FontCallsProbeTests(unittest.TestCase):
+    """CASE=hle-font-calls (250) and hle-font-faults (251) in probe_hle_measure.c (#6094). 251 hung a
+    PSP-3000 and is never run again."""
+
+    CASES = (("hle-font-calls", 250), ("hle-font-faults", 251))
+    makefile: ClassVar[str]
+    probe: ClassVar[str]
+    section: ClassVar[str]
+    readme: ClassVar[str]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.probe = probe_source(fixture / "probe_hle_measure.c")
+        cls.section = _c_code(fonts_section(cls.probe))
+        cls.readme = (fixture / "README.md").read_text(encoding="utf-8")
+
+    def test_route_registration_and_log(self) -> None:
+        for (case, case_id), macro, test_id in zip(
+                self.CASES, ("HLE_CASE_FONT_CALLS", "HLE_CASE_FONT_FAULTS"),
+                ("PSP-HLE-FONT-CALLS-001", "PSP-HLE-FONT-CALLS-002"), strict=True):
+            with self.subTest(case=case):
+                stem = case.replace("-", "_")
+                self.assertIn(f"else ifeq ($(CASE),{case})\nCASE_ID = {case_id}\n", self.makefile)
+                self.assertIn(f"#define {macro} {case_id}\n", self.probe)
+                self.assertIn(f'#define HLE_CAMPAIGN_ID "{case}"\n#define HLE_TEST_ID "{test_id}"\n'
+                              f'#define HLE_LOG "host0:/{stem}_log.txt"', self.probe)
+                self.assertEqual(_campaign_host0_log_path(Path("/scratch"), case).name, f"{stem}_log.txt")
+                self.assertEqual(CAMPAIGN_PROBE_CASES[case][0].test_id, test_id)
+                self.assertNotIn(case, CAMPAIGN_QUEUE_CASES)
+        self.assertIn("hle-font-calls", parse_golden.HLE_OBSERVATION_CASES)
+
+    def test_rows_match_the_probes_tables(self) -> None:
+        words = {name: int(count) for name, count in re.findall(r"#define (FNT_\w+_WORDS) (\d+)u", self.section)}
+
+        def rows(table: str) -> tuple[tuple[str, int], ...]:
+            body = self.section.split(table + "[] = {")[1].split("};")[0]
+            return tuple((name, words[count] if count in words else int(count.rstrip("u")))
+                         for name, count in re.findall(r'\{"([a-z0-9-]+)", (\w+)\}', body))
+        groups = re.findall(r"FNT_GROUP\((\w+)\)", self.section.split("k_fnt_groups[] = {")[1].split("};")[0])
+        both = (("font-file", 2),), (("font-hangs", 2),)
+        self.assertEqual(parse_golden.HLE_FONT_CALLS_ROWS,
+                         (*both[0], *(row for group in groups for row in rows(f"k_fnt_{group}_rows")), *both[1]))
+        self.assertEqual(parse_golden.HLE_FONT_FAULTS_ROWS, (*both[0], *rows("k_fnt_cells"), *both[1]))
+
+    def test_no_call_is_made_on_a_library_that_is_not_one(self) -> None:
+        """sceFontOpenUserMemory with a font as the library hung the console (boot 408)."""
+        for call in ("sceFontDoneLib(0u)", "fnt_open_memory(0u", "FNT_DO_MEMORY,", "FNT_DO_DONE", "font-as-lib-memory",
+                     "font-done-open", "font-null-lib"):
+            self.assertNotIn(call, self.section)
+        self.assertEqual(set(re.findall(r"sceFontDoneLib\((\w+)\)", self.section.split("int sceFontGetCharGlyphImage")[1])),
+                         {"lib", "s_fnt_lib"})
+
+    def test_the_case_that_hung_the_console_says_so_everywhere(self) -> None:
+        row = next(line for line in self.readme.splitlines() if line.startswith("| `hle-font-faults` |"))
+        self.assertIn("HANGS THE PSP. NEVER RUN IT AGAIN.", row)
+        root = Path(__file__).resolve().parents[1]
+        doc = (root / "docs" / "HARDWARE_ORACLE.md").read_text(encoding="utf-8")
+        self.assertIn("NEVER RUN IT AGAIN", next(line for line in doc.splitlines()
+                                                 if line.startswith("| `hle-font-faults` |")))
+        rows = json.loads((root / "tools" / "psp_oracle" / "manifest.json").read_text(encoding="utf-8"))["tests"]
+        entry = next(test for test in rows if test["id"] == "PSP-HLE-FONT-CALLS-002")
+        self.assertIn("never run it again", entry["evidence_note"])
+        self.assertIn("never run it again", entry["risk"])
+
+    def test_no_font_byte_is_recorded(self) -> None:
+        self.assertEqual(self.section.count("sceIoOpen("), 1)
+        self.assertIn("sceIoOpen(FNT_FILE, PSP_O_RDONLY, 0)", self.section)
+        self.assertNotRegex(self.section, r"sceIo(?:Write|Remove|Mkdir)\(|hle_write\(")
+
+
 class HleUtilityNoneProbeTests(unittest.TestCase):
     """CASE=hle-utility-none (140, PSP-HLE-UTILITY-NONE-001) in probe_hle_measure.c: #1386's
     utility dialog calls at NONE. The build imports no InitStart, so no dialog can open."""
@@ -23482,6 +23566,8 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
             ("hle-io-open-cells", "PSP-HLE-IO-OPEN-001", "MEASURED"),
             ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),
+            ("hle-font-calls", "PSP-HLE-FONT-CALLS-001", "NOT_RUN"),
+            ("hle-font-faults", "PSP-HLE-FONT-CALLS-002", "CAPTURED"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),

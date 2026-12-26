@@ -2902,6 +2902,72 @@ CPU_EDGES_ROWS = (
     ("registry-close", 2), ("registry-close-forged", 1),
 )
 _register_campaign_probe("cpu-edges", "PSP-CPU-EDGES-001", CPU_EDGES_ROWS)
+
+# hle-font-calls (250) and hle-font-faults (251), probe_hle_measure.c: the eight sceLibFont calls of #6094,
+# asked of the console's own font library. A row has as many words as its kind: an open 9, a code 6, a font's
+# or a character's info 9, an image 10. font-hangs counts the groups that never came back.
+# hle-font-faults is registered for the record only and is never run again: a cell that is gone from it, a font
+# passed as the library, hung a PSP-3000 until a power cycle.
+HLE_FONT_CALLS_ROWS = (
+    ("font-file", 2),
+    # newlib
+    ("font-newlib-1", 9), ("font-donelib-1", 6), ("font-newlib-4", 9), ("font-donelib-4", 6),
+    ("font-newlib-9", 9), ("font-donelib-9", 6), ("font-newlib-10", 9), ("font-donelib-10", 6),
+    ("font-newlib-0", 9), ("font-donelib-0", 6), ("font-newlib-refused", 9),
+    # char
+    ("font-memory-open", 9), ("font-memory-info", 9), ("font-char-0041", 9), ("font-char-0067", 9),
+    ("font-char-0020", 9), ("font-char-005f", 9), ("font-char-0000", 9), ("font-char-0001", 9),
+    ("font-char-000a", 9), ("font-char-3042", 9), ("font-char-ffff", 9), ("font-char-10041", 9),
+    ("font-char-ffff0041", 9),
+    # image
+    ("font-image-4", 10), ("font-image-4-reversed", 10), ("font-image-8", 10), ("font-image-24", 10),
+    ("font-image-32", 10), ("font-image-again", 10), ("font-image-filled", 10), ("font-image-half-x", 10),
+    ("font-image-half-y", 10), ("font-image-narrow", 10), ("font-image-low", 10), ("font-image-one-pixel", 10),
+    ("font-image-short-line", 10), ("font-image-width-0", 10), ("font-image-height-0", 10),
+    ("font-image-line-0", 10), ("font-image-right-edge", 10), ("font-image-bottom-edge", 10),
+    ("font-image-left-of", 10), ("font-image-above", 10), ("font-image-outside-right", 10),
+    ("font-image-outside-left", 10), ("font-image-space", 10), ("font-image-005f", 10),
+    ("font-image-ffff", 10), ("font-image-3042", 10), ("font-image-10041", 10),
+    # open
+    ("font-open-index1-mode1", 9), ("font-open-index1-again", 9), ("font-open-index1-mode0", 9),
+    ("font-open-index2", 9), ("font-open-index18", 9), ("font-open-index-minus1", 9), ("font-close-index1", 6),
+    ("font-close-index1-again", 6), ("font-info-after-closes", 9), ("font-info-index2", 9),
+    ("font-donelib-open-fonts", 6),
+    # limit
+    ("font-limit1-open1", 9), ("font-limit1-open2", 9), ("font-limit1-memory", 9),
+    ("font-limit1-after-close", 9), ("font-limit2-memory1", 9), ("font-limit2-memory2", 9),
+    ("font-limit2-memory3", 9), ("font-limit9-same1", 10),
+    # refused
+    ("font-open-refused-0", 9), ("font-open-refused-1", 9), ("font-open-after-refusal", 9),
+    ("font-memory-refused-0", 9),
+    # done
+    ("font-done-with-font", 6),
+    # null_close
+    ("font-null-close", 6),
+    # null_info
+    ("font-null-info", 9),
+    # null_char
+    ("font-null-char", 9),
+    # null_image
+    ("font-null-image", 10),
+    # closed
+    ("font-closed-close", 6), ("font-closed-info", 9), ("font-closed-char", 9), ("font-closed-image", 10),
+    ("font-closed-close-again", 6),
+    ("font-hangs", 2),
+)
+HLE_FONT_FAULTS_ROWS = (
+    ("font-file", 2),
+    ("font-newlib-no-free", 9), ("font-image-format-5", 10), ("font-image-format-ff", 10),
+    ("font-memory-size-0", 9), ("font-memory-size-16", 9), ("font-memory-half", 9), ("font-memory-null", 9),
+    ("font-memory-zeros", 9), ("font-char-null-out", 6), ("font-info-null-out", 6), ("font-image-null", 6),
+    ("font-image-no-buffer", 10), ("font-cleared-info", 9), ("font-cleared-char", 9),
+    ("font-cleared-image", 10), ("font-cleared-close", 6), ("font-zeros-info", 9), ("font-zeros-char", 9),
+    ("font-zeros-close", 6), ("font-lib-as-font-info", 9), ("font-lib-as-font-char", 9),
+    ("font-lib-as-font-image", 10), ("font-lib-as-font-close", 6), ("font-font-as-lib-open", 9),
+    ("font-hangs", 2),
+)
+_register_campaign_probe("hle-font-calls", "PSP-HLE-FONT-CALLS-001", HLE_FONT_CALLS_ROWS)
+_register_campaign_probe("hle-font-faults", "PSP-HLE-FONT-CALLS-002", HLE_FONT_FAULTS_ROWS)
 # intr-cause (120, probe_hle_issues.c): the #325 COP0 interrupt state. Every row is emitted
 # on every run, so the stream is fixed-shape: four snapshots with interrupts enabled, then per
 # pass 25 snapshots 1 ms apart inside a sceKernelCpuSuspendIntr window, one snapshot 200 us
@@ -4267,7 +4333,7 @@ VFPU_RAW_WORD_CASES = frozenset({"vfpu-transcendental-corpus"})
 HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause", "vfpu-forms2",
                                    "vfpu-funnel", "vfpu-sort", "vfpu-unmodeled", "vfpu-quad-wb", "vfpu-convert", "vfpu-cc-cmov", "vfpu-vus2i", "vfpu-basic-arith",
                                    "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload",
-                                   "hle-io-open-cells", "cpu-edges",
+                                   "hle-io-open-cells", "cpu-edges", "hle-font-calls",
                                    "hle-module-nostart", "vfpu-wide-dot-matrix",
                                    "vfpu-mfv-mtv", "vfpu-constants", "vfpu-round-sep",
                                    "vfpu-prefix-state",
