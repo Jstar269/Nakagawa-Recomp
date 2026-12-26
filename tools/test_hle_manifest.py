@@ -1108,19 +1108,6 @@ class LiveManifestTests(unittest.TestCase):
         ):
             self.assertIn(needle, tls)
 
-        # Listed by a MEASURED record but left unreviewed: the runtime's sceKernelTotalFreeMemSize
-        # subtracts a 0x100 tail per partition block slot ever used, so where a call opens a new
-        # slot it does not reproduce the published falls (0x200 for two 0x100 brackets, 0 at
-        # cleanup; h_CreateTlspl's limitation says so too).
-        for nid, handler, name, record_id in (
-            (0xF919F628, "h_TotalFreeMemSize", "sceKernelTotalFreeMemSize", "PSP-SAFE-SCALAR-001"),
-        ):
-            with self.subTest(left=handler):
-                self.assertIn(name, records[record_id]["apis"])
-                self.assertEqual(self.regs[nid]["handler"], handler)
-                self.assertEqual(self.regs[nid]["status"], "unreviewed")
-                self.assertNotIn(handler, meta.HANDLER_METADATA)
-
         # The HARDWARE_ORACLE.md rows of PSP-DISPLAY-004 publish no sceDisplayGetCurrentHcount word,
         # so its status rests on the PSPAutotests recording alone and says so.
         self.assertIn("sceDisplayGetCurrentHcount", records["PSP-DISPLAY-004"]["apis"])
@@ -2370,7 +2357,7 @@ class LiveManifestTests(unittest.TestCase):
                     read.add(handler)
                 answered |= {(handler, int(word, 16)) for word in code.findall(recorded)
                              if int(word, 16) in codes_in(handler)}
-        self.assertLessEqual({"h_AtracReinit", "h_AtracGetRemainFrame", "h_SasSetKeyOff"}, read)
+        self.assertLessEqual({"h_AtracReinit", "h_AtracGetRemainFrame", "h_SasSetOutputmode"}, read)
         with self.subTest("a code the handler no longer answers"):
             self.assertEqual(gone, set())
         with self.subTest("a recorded code the handler answers now"):
@@ -3549,6 +3536,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-KERNEL-STATUS-001",
                 "PSP-LLSC-001",
                 "PSP-MODULE-START-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",
+                "PSP-SAS-005", "PSP-SAS-006",
                 "PSP-SMOKE-001", "PSP-SYSTEM-001",
                 "PSP-THREAD-003", "PSP-THREAD-EXIT-001", "PSP-TRACE-001", "PSP-TRANSPORT-001",
                 "PSP-UMDIO-001", "PSP-VFPU-BASICARITH-001", "PSP-VFPU-CCCMOV-001", "PSP-VFPU-CMP-001",

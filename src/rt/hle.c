@@ -513,6 +513,15 @@ static int sr_user_partition_overlaps(uint32_t base, uint32_t end) {
 FreeBlock s_free_blocks[HLE_MAX_FREE_BLOCKS];
 int s_nfree_blocks = 0;
 
+/* Every path that needs one more free range than the host table holds stops the run by name here.
+ * Dropping a freed range would lose its memory for the rest of the run, and refusing an allocation
+ * that a free range holds would report this runtime's limit to the guest as a PSP result (#4638). */
+static void partition_free_ranges_exhausted(void) {
+    (void)hle_unmodelled_stop(hle_import_name(sr_last_nid),
+                              "with %d free ranges in the user partition, the most this runtime "
+                              "records", HLE_MAX_FREE_BLOCKS);
+}
+
 static void free_list_insert_sorted(uint32_t addr, uint32_t size) {
     /* Insert [addr, addr+size) into s_free_blocks sorted by addr and coalesce
      * with touching neighbours. No bump-pointer rollback: the caller owns the
@@ -546,7 +555,7 @@ static void free_list_insert_sorted(uint32_t addr, uint32_t size) {
             s_free_blocks[idx].size = size;
             s_nfree_blocks++;
         } else {
-            fprintf(stderr, "partition_free_block: free block table exhausted\n");
+            partition_free_ranges_exhausted();
         }
     }
 }
@@ -710,8 +719,10 @@ uint32_t alloc_block(uint32_t size) {
         const uint32_t lead = a - f_addr;
         if (f_size < lead || f_size - lead < needed_slot) continue;
         /* Keeping both the head and the tail free needs one more free-list entry. */
-        if (lead != 0u && f_size - lead != needed_slot && s_nfree_blocks >= HLE_MAX_FREE_BLOCKS)
-            continue;
+        if (lead != 0u && f_size - lead != needed_slot && s_nfree_blocks >= HLE_MAX_FREE_BLOCKS) {
+            partition_free_ranges_exhausted();
+            return 0xFFFFFFFFu;
+        }
         found_fb = i;
         addr = a;
         break;
@@ -858,8 +869,7 @@ static int partition_hole_alloc_high_aligned(uint32_t size, uint32_t align, uint
         const int head = base > f_addr, tail = end < f_end;
         if (head && tail) {
             if (s_nfree_blocks >= HLE_MAX_FREE_BLOCKS) {
-                fprintf(stderr, "partition: High request [0x%08x,0x%08x) would split a freed block "
-                        "and the free-block table is full -- refused\n", base, end);
+                partition_free_ranges_exhausted();
                 return 0;
             }
             for (int j = s_nfree_blocks; j > i + 1; j--) s_free_blocks[j] = s_free_blocks[j - 1];
@@ -1070,7 +1080,10 @@ uint32_t sr_alloc_block_at(uint32_t addr, uint32_t size, const char *name) {
     static uint32_t gap_pieces[HLE_MAX_FREE_BLOCKS][2];   /* off the guest coroutine's stack */
     int ngap = have_gap ? skipped_gap_pieces(gap_start, addr, gap_pieces, HLE_MAX_FREE_BLOCKS) : 0;
     need_slots += ngap;
-    if (s_nfree_blocks + need_slots > HLE_MAX_FREE_BLOCKS) return 0xFFFFFFFFu;
+    if (s_nfree_blocks + need_slots > HLE_MAX_FREE_BLOCKS) {
+        partition_free_ranges_exhausted();
+        return 0xFFFFFFFFu;
+    }
 
     int slot = -1;
     for (int i = 0; i < s_nblocks; i++) {
@@ -3297,7 +3310,7 @@ void sr_hle_release_thread_resources(uint32_t thread_uid) {
             if (fpl_slot(i)->used) fpl_remove_waiter(fpl_slot(i), thread_uid);
         }
         for (int i = 0; i < TLSPL_MAX; i++) {
-            if (s_tlspls[i].used) tlspl_release_thread(&s_tlspls[i], thread_uid);
+            if (s_tlspls[i].used) (void)tlspl_release_thread(&s_tlspls[i], thread_uid);
         }
     }
 }
@@ -4586,6 +4599,13 @@ static int hle_describe_wait_object(uint32_t thread_uid, uint32_t obj, char *out
         snprintf(out, cap, "variable pool 0x%x", obj);
         return 1;
     }
+    for (int i = 0; i < TLSPL_MAX; i++) {
+        const TlsplPool *tls = &s_tlspls[i];
+        if (!tls->used || tls->uid != obj) continue;
+        snprintf(out, cap, "thread-local pool 0x%x '%s' free=%u/%u", obj, tls->name,
+                 tls->free_blocks, tls->num_blocks);
+        return 1;
+    }
     return 0;
 }
 
@@ -4856,6 +4876,28 @@ static void hle_nidlog_note(uint32_t nid) {
     if ((++nc & 0x3f) == 0) fflush(nf);
 }
 
+/* One import's service records (#5330): its own call and the one around it. The call keeps the
+ * caller's uid from the entry, because a callback or a handler can leave another thread current
+ * by the time the import returns. */
+typedef struct {
+    int open;
+    SrServiceCall call, outer;
+} HleServiceScope;
+
+static void hle_service_open(HleServiceScope *scope, uint32_t nid, uint32_t pc) {
+    scope->open = 1;
+    scope->outer = sr_service_call;
+    scope->call = sr_flight_service_enter(nid, sched_current_uid(), pc);
+    /* An unrecorded call keeps the one around it too: that one ends with the thread. */
+    scope->call.outer = scope->outer.id != 0u || scope->outer.outer ? &scope->outer : NULL;
+    sr_service_call = scope->call;
+}
+
+static void hle_service_close(const HleServiceScope *scope, uint32_t ret) {
+    sr_flight_service_return(&scope->call, ret);
+    sr_service_call = scope->outer;
+}
+
 uint32_t sr_syscall(CpuState *s, uint32_t nid) {
 #ifdef SR_VERIFY
     sr_verify_at_stop(s, SR_VERIFY_STOP_IMPORT, nid, 0u);
@@ -4888,16 +4930,26 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
     /* One store per import, and only while a route is waiting on one: this is what lets a
      * route gate on a guest-visible event instead of on a screen signature. */
     if (s_route_watch_nid) route_note_nid(nid);
-    uint64_t flight_sequence = sr_flight_hle_import(
-        nid, sched_current_uid(), s ? s->r[4] : 0u, s ? s->pc : 0u, s ? s->r[31] : 0u);
-    if (flight_sequence != 0u && s) {
-        sr_flight_hle_arguments(flight_sequence, s->r[4], s->r[5], s->r[6], s->r[7]);
+    /* Guarded here, not only inside the recorder: every import pays for this line (#5331). */
+    uint64_t flight_sequence = 0u;
+    HleServiceScope service;
+    service.open = 0;   /* the rest is set and read only while it is open */
+    if (sr_flight_armed()) {
+        flight_sequence = sr_flight_hle_import(
+            nid, sched_current_uid(), s ? s->r[4] : 0u, s ? s->pc : 0u, s ? s->r[31] : 0u);
+        if (flight_sequence != 0u && s) {
+            sr_flight_hle_arguments(flight_sequence, s->r[4], s->r[5], s->r[6], s->r[7]);
+        }
+        if (sr_flight_class_enabled(SR_FLIGHT_CLASS_SERVICE)) {
+            hle_service_open(&service, nid, s ? s->pc : 0u);
+        }
     }
     sr_last_nid = nid;
     if (hle_nidlog_on()) hle_nidlog_note(nid);
     if (link_started_export(s, nid)) {
         uint32_t ret = s->r[2];
         if (flight_sequence != 0u) sr_flight_hle_return(flight_sequence, ret);
+        if (service.open) hle_service_close(&service, ret);
         sched_note_import_return(nid, ret);
         sr_rt_phase = rt_phase_saved;
         sr_import_active = import_active_saved;
@@ -4969,6 +5021,7 @@ uint32_t sr_syscall(CpuState *s, uint32_t nid) {
     s->hi = 0xDEADBEEFu; s->lo = 0xDEADBEEFu;
     s->r[2] = ret;
     if (flight_sequence != 0u) sr_flight_hle_return(flight_sequence, ret);
+    if (service.open) hle_service_close(&service, ret);
     if (e->unsupported_error) {
         sr_flight_unsupported(e->nid, e->unsupported_error, sched_current_uid(), s->pc);
     }
