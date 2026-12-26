@@ -184,10 +184,17 @@ static const VramDest k_vram_dests[] = {
 #define VRAM_DEST_COUNT (sizeof(k_vram_dests) / sizeof(k_vram_dests[0]))
 
 #define FIX_PICTURES 3
-#define ARENA_BYTES (10u * 1024u * 1024u)   /* past the user partition's start, for a module image */
+/* The guest RAM the tests use, from 0x08000000: past the user partition's start, for a module image, and past
+ * the mode-2 YCbCr cells, which reach 0x08d50300 (#6093). */
+#define ARENA_BYTES (16u * 1024u * 1024u)
 #define GUEST_BUF   (0x08000000u + 0x00400000u)   /* 4 MiB into guest RAM */
 #define GUEST_VRAM_BUF (SR_VRAM_CPU_BASE + 0x00040000u)
 #define GUEST_VRAM_PREFIX_BYTES 0x04000000u
+/* The runtime takes every guest address below 0x0c000000. What lies between the arena and that limit is guard:
+ * filled at the start and compared at the end, so a test that writes behind its memory fails by name and
+ * does not hit what the linker put there (#6093: it was this file's failure counter). */
+#define ARENA_GUARD_BYTES (0x0c000000u - 0x08000000u - ARENA_BYTES)
+#define ARENA_GUARD_FILL  0xA6u
 
 typedef struct {
     int kind;
@@ -9387,6 +9394,23 @@ static int videorec_audio_hooks(const char *dir, const char *which) {
     return failures ? 1 : 0;
 }
 
+/* Whether the guard behind the arena is untouched; names the first and the last guest address that is not. */
+static int arena_guard_untouched(void) {
+    const uint8_t *guard = g_mem + ARENA_BYTES;
+    uint32_t first = ARENA_GUARD_BYTES, last = 0u;
+    for (uint32_t i = 0; i < ARENA_GUARD_BYTES; i++) {
+        if (guard[i] == ARENA_GUARD_FILL) continue;
+        if (first == ARENA_GUARD_BYTES) first = i;
+        last = i;
+    }
+    if (first == ARENA_GUARD_BYTES) return 1;
+    fprintf(stderr, "psmf_media_selftest: a test wrote behind the guest memory of this file: the first byte is at "
+                    "0x%08x, the last at 0x%08x, and the memory ends at 0x%08x (ARENA_BYTES)\n",
+            (unsigned)(0x08000000u + ARENA_BYTES + first), (unsigned)(0x08000000u + ARENA_BYTES + last),
+            (unsigned)(0x08000000u + ARENA_BYTES));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     sr_perf_init();
     sr_flight_init();
@@ -9416,10 +9440,10 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    static uint8_t arena[GUEST_VRAM_PREFIX_BYTES + ARENA_BYTES];
+    static uint8_t arena[GUEST_VRAM_PREFIX_BYTES + ARENA_BYTES + ARENA_GUARD_BYTES];
     /* SR_HOST maps VRAM at g_mem - 0x04000000, so reserve that prefix in the fixture arena. */
     g_mem = arena + GUEST_VRAM_PREFIX_BYTES;
-    memset(arena, 0, sizeof(arena));
+    memset(g_mem + ARENA_BYTES, ARENA_GUARD_FILL, ARENA_GUARD_BYTES);
     /* A named stop leaves through g_hle_jmp (hle_unmodelled_stop, #308), the driver's run
      * boundary. A test that reaches one on purpose sets its own boundary (atrac_fuzz_call); a
      * stop anywhere else ends the selftest here as a failure, not as a jump through an unset
@@ -9570,6 +9594,7 @@ int main(int argc, char **argv) {
     if (fuzz_iterations) test_legacy_demux_mutations(fuzz_iterations);
     test_atrac_channel_count_refusal();
     test_atrac_riff_mutations(fuzz_iterations ? fuzz_iterations : 100u);
+    CHECK(arena_guard_untouched(), "every address the tests use lies inside the file's guest memory");
 
 #if defined(SR_H264_FFMPEG)
     if (media_skips)
