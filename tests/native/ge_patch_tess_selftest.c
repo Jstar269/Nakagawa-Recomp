@@ -17,6 +17,8 @@
 //               for the guest division d*F (Bezier and spline, varied vertex colours), and not
 //               what it draws for d: the finer surface is the PSP's own surface, finer.
 //   quads       each factor draws F*F times the PSP's quads.
+//   one-patch   a 4x4 spline with open edges both ways draws, byte for byte, the Bezier patch of
+//               the same points, as on a PSP (#5689); with one edge closed it does not.
 //   off         factor 1 is the PSP's path: the same bytes as a run that never set it.
 //   seam        two neighbouring Bezier patches (two draws sharing a curved edge) and one
 //               two-patch spline leave no background pixel between their outer edges, at
@@ -377,6 +379,29 @@ int main(void) {
     const Patch dome_p = { dome, 0x0404u, 0 };
     const Patch ribbon_p = { ribbon, 0x0407u | (3u << 16) | (3u << 18), 1 };   /* nu 7, nv 4, open knots both ways */
     const Patch seam_p[2] = { { seam_l, 0x0404u, 0 }, { seam_r, 0x0404u, 0 } };
+
+    /* one-patch: divisions that differ in U and V, so neither direction can hide the other. */
+    {
+        static const int div[][2] = { { 1, 1 }, { 2, 1 }, { 3, 5 }, { 8, 8 }, { 16, 7 } };
+        const Patch open_p = { dome, 0x0404u | (3u << 16) | (3u << 18), 1 };
+        const Patch closed_p[4] = {
+            { dome, 0x0404u | (1u << 16) | (3u << 18), 1 }, { dome, 0x0404u | (2u << 16) | (3u << 18), 1 },
+            { dome, 0x0404u | (3u << 16) | (1u << 18), 1 }, { dome, 0x0404u | (3u << 16) | (2u << 18), 1 },
+        };
+        int same = 1, differ = 1;
+        for (size_t i = 0; i < sizeof div / sizeof div[0]; i++) {
+            run_patches(&dome_p, 1, div[i][0], div[i][1], 0);
+            const uint64_t bezier = fb_hash();
+            run_patches(&open_p, 1, div[i][0], div[i][1], 0);
+            if (fb_hash() != bezier) same = 0;
+            for (int k = 0; k < 4; k++) {
+                run_patches(&closed_p[k], 1, div[i][0], div[i][1], 0);
+                if (fb_hash() == bezier) differ = 0;
+            }
+        }
+        check(same, "one-patch", "a 4x4 spline with open edges draws the Bezier patch's bytes at 5 divisions");
+        check(differ, "one-patch", "with one of the four edges closed it draws another surface");
+    }
 
     /* off: factor 1 is a run that never set it. */
     {

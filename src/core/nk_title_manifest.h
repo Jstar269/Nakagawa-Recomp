@@ -558,6 +558,9 @@ void nk_title_manifest_test_set_android_inbox_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
 /* How many files package_hash_file has hashed in this process. */
 size_t nk_title_manifest_test_hashed_files(void);
+/* The opens ahead of the source digest (#4820): the threads to open on (0: as many as it chooses,
+   1: no opens ahead), and what runs just before and after each open, on the opening thread. */
+void nk_title_manifest_test_source_opens(size_t threads, void (*hook)(bool entering));
 bool nk_title_manifest_test_package_cache_entry(uint64_t *out_catalog_epoch,
                                                 char out_status_identity[65]);
 bool nk_title_manifest_test_source_iso_path_valid(const char *path);
