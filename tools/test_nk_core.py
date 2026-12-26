@@ -2569,8 +2569,34 @@ class BoundedLibraryJsonTests(unittest.TestCase):
         self.assertEqual(entry["boot_executable"], "BOOT.BIN")
         self.assertEqual(entry["title_id"], "synthetic_one")
 
-    def test_v002_and_v003_player_libraries_round_trip(self) -> None:
-        for release in ("v0.0.2", "v0.0.3"):
+    def test_every_listed_release_has_a_user_data_set_the_tests_load(self) -> None:
+        # The table in tests/fixtures/user_data/README.md lists the releases (docs/PREVIEW_RELEASE.md
+        # adds a row for each). A release listed there without its files, files without a row, and a
+        # set the native tests never load all fail here, by name.
+        root = REPO_ROOT / "tests" / "fixtures" / "user_data"
+        names = ("input_profile.json", "library.json", "settings.json")
+        rows = re.findall(r"^\| `(v\d+\.\d+\.\d+)/([a-z_]+\.json)` \|", (root / "README.md").read_text(encoding="utf-8"),
+                          re.MULTILINE)
+        listed = sorted({release for release, _name in rows})
+        self.assertIn("v0.0.4", listed)
+        self.assertEqual(sorted(rows), [(release, name) for release in listed for name in names])
+        on_disk = [(path.parent.name, path.name) for path in root.glob("v*/*")]
+        self.assertEqual(sorted(on_disk), sorted(rows))
+        profile_test = (REPO_ROOT / "tests" / "native" / "test_input_profile.c").read_text(encoding="utf-8")
+        state_test = (REPO_ROOT / "tests" / "native" / "test_player_state.c").read_text(encoding="utf-8")
+        for release in listed:
+            with self.subTest(release=release):
+                self.assertIn(f'versioned_profile_case("tests/fixtures/user_data/{release}/input_profile.json"', profile_test)
+                if release == "v0.0.1":
+                    continue  # its settings and library cases have checks of their own
+                self.assertIn(f'test_preview_settings(app, "{release}"', state_test)
+                self.assertIn(f'test_preview_library(&library, &reloaded, "{release}"', state_test)
+
+    def test_player_libraries_since_v002_round_trip(self) -> None:
+        releases = sorted(path.name for path in (REPO_ROOT / "tests" / "fixtures" / "user_data").glob("v*"))
+        releases.remove("v0.0.1")  # other games: test_v001_player_library_reads_through_the_cli_route
+        self.assertIn("v0.0.4", releases)
+        for release in releases:
             with self.subTest(release=release):
                 fixture = REPO_ROOT / "tests" / "fixtures" / "user_data" / release / "library.json"
                 original = fixture.read_bytes()
