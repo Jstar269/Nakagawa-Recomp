@@ -106,6 +106,10 @@ void sched_liveness_set_starvation_limit(unsigned limit);
 #include <SDL3/SDL_thread.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
+#if defined(__3DS__)
+#include <3ds/result.h>   /* the preemption timer's thread priority */
+#include <3ds/svc.h>
+#endif
 #else
 #define SCHED_HOST_SDL3 0
 #include <errno.h>
@@ -328,8 +332,9 @@ static void sched_away_clear(void) {
     s_pump_away = NULL;
     s_pump_away_n = s_pump_away_cap = 0u;
 }
-/* Host time before this has already been excluded or reported: the end of the last held pump
- * and of the last away period taken. A period never counts anything before it again. */
+/* Host time before this has already been excluded, reported or seen by the guest: the end of the
+ * last held pump and of the last away period taken, and the last guest clock read
+ * (vtime_take_host_sample). A period never counts anything before it again. */
 static uint64_t s_away_floor_ns;
 /* A host event pump the window system held (#4335, sched_host_pump_leave): how deep the pump
  * calls are nested, and the holds counted so far. */
@@ -893,9 +898,9 @@ int sched_partition_alloc_high(uint32_t size, uint32_t ceiling, uint32_t *base_o
 
 /* The same with the block's low address rounded down to `align` (a power of two; 1 for none), the
  * HighAligned (4) rule measured by PSP-KERNEL-PARTITION-001: (top - size) rounded down. A range
- * that holds the block only unaligned is passed over for the next lower one: inferred, not measured
- * (the measurement had one free range). The block never starts below its range, which would put it
- * over memory in use. */
+ * that holds the block only unaligned is passed over for the next lower one, and of several ranges
+ * that hold it the highest is taken, not the best fit (PSP-KERNEL-PARTITION-003, measured). The
+ * block never starts below its range, which would put it over memory in use. */
 int sched_partition_alloc_high_aligned(uint32_t size, uint32_t align, uint32_t ceiling,
                                        uint32_t *base_out) {
     if (!s_stack_allocator_ready) stack_ranges_reset();
@@ -2127,10 +2132,19 @@ static uint64_t host_us(void) {
     return (pace_ns() - s_clock_epoch_ns) / 1000u;
 }
 
-/* A paced run's guest clock follows the host clock and never steps back. */
+/* A paced run's guest clock follows the host clock and never steps back. The guest has then seen
+ * the host clock up to this reading, so an away period reported after it is cut there (#4719): it
+ * takes out no host time from before the reading, as no period takes out again what a hold already
+ * did (s_away_floor_ns). The presenter starts a period at the background event, and the game ran on
+ * from there until the poll that reports it; without the cut, the next reading would come back
+ * earlier by as long as the game ran, and guest time and alarms would wait for the host clock to
+ * catch up. A reading inside a host pump or the pause is not the guest's and leaves the floor. */
 static void vtime_take_host_sample(void) {
-    uint64_t t = host_us();
+    const uint64_t raw = host_raw_ns();
+    sched_away_take();
+    const uint64_t t = (pace_ns_at(host_adjusted_ns(raw)) - s_clock_epoch_ns) / 1000u;
     if (t > s_vtime_us) s_vtime_us = t;
+    if (!s_host_pump_depth && !s_pause_active && raw > s_away_floor_ns) s_away_floor_ns = raw;
 }
 
 /* Observe host time without manufacturing guest time in deterministic mode.  All
@@ -4192,50 +4206,6 @@ static void switch_to_scheduler(void) {
     sr_coro_switch(s_sched_coro);
 }
 
-static int s_t111_on = -1;
-static int s_t111_max = 256;
-typedef struct { uint32_t pc, ra; uint64_t tick; } T111Rec;
-static T111Rec s_t111[256];
-static int s_t111_n = 0;
-static uint32_t s_t111_last_pc = 0;
-static int s_t111_latched = 0;
-static void t111_trace(CpuState *s) {
-    if (s_t111_on < 0) {
-        const char *e = getenv("SR_T111PC");
-        s_t111_on = e ? 1 : 0;
-        const char *m = getenv("SR_T111PC_MAX");
-        if (m) { int v = atoi(m); if (v > 0 && v <= 256) s_t111_max = v; }
-        fprintf(stderr, "T111: trace init on=%d max=%d\n", s_t111_on, s_t111_max);
-    }
-    if (!s_t111_on || s_cur < 0) return;
-    TCB *t = &s_tcb[s_cur];
-    if (!sched_uid_is_launcher(t->uid)) return;
-    uint32_t pc = s->pc ? s->pc : t->saved.pc;
-    uint32_t ra = s->r[31] ? s->r[31] : t->saved.r[31];
-    if (pc == s_t111_last_pc && s_t111_n > 0) return;
-    s_t111_last_pc = pc;
-    if (s_t111_n >= s_t111_max) return;
-    s_t111[s_t111_n].pc = pc;
-    s_t111[s_t111_n].ra = ra;
-    s_t111[s_t111_n].tick = s_tick;
-    s_t111_n++;
-    if (s_t111_n == s_t111_max && !s_t111_latched) {
-        s_t111_latched = 1;
-        fprintf(stderr, "T111: latch reached (%d entries). Recent PCs:\n", s_t111_max);
-        for (int i = 0; i < s_t111_n; i++)
-            fprintf(stderr, "  tick=%llu pc=0x%08x ra=0x%08x\n",
-                    (unsigned long long)s_t111[i].tick, s_t111[i].pc, s_t111[i].ra);
-        fflush(stderr);
-    }
-}
-void sr_t111_dump(void) {
-    fprintf(stderr, "T111: dump (%d entries)\n", s_t111_n);
-    for (int i = 0; i < s_t111_n; i++)
-        fprintf(stderr, "  tick=%llu pc=0x%08x ra=0x%08x\n",
-                (unsigned long long)s_t111[i].tick, s_t111[i].pc, s_t111[i].ra);
-    fflush(stderr);
-}
-
 /* ---- preemption timer (#1296) --------------------------------------------------------
  * The PSP's thread scheduler is preemptive: when the delay or timed wait of a thread
  * stronger than the running one runs out, the timer interrupt hands it the CPU at once,
@@ -4258,6 +4228,8 @@ static int s_preempt_timer_mode;
 #if SCHED_HOST_SDL3   /* THREAD mode: only a build with SDL3 has the host thread */
 static SDL_Mutex *s_preempt_timer_mutex;
 static SDL_Condition *s_preempt_timer_cond;
+static SDL_Thread *s_preempt_timer_thread;
+static int s_preempt_timer_quit;   /* under the mutex: the thread returns at its next look */
 #endif
 static uint64_t s_preempt_timer_at_ns = UINT64_MAX;   /* host ns; under the mutex in THREAD mode */
 static uint64_t s_preempt_timer_published = UINT64_MAX;   /* the guest thread's last published value */
@@ -4377,11 +4349,29 @@ static void sched_host_thread_raise(const char *which) {
     fflush(stderr);
 }
 
+#if defined(__3DS__)
+/* On the 3DS, SDL gives both threads the same priority, and threads of equal priority on one core
+ * never interrupt each other there: the timer ran only once the scheduler's thread slept, so a
+ * stronger guest thread waited for the running one. The timer therefore gets the priority one
+ * step above the scheduler's (a smaller number is stronger). It sleeps until a deadline, raises
+ * its flags and sleeps again. */
+static int32_t s_sched_thread_priority;
+static void sched_preempt_timer_above_scheduler(void) {
+    const Result set = svcSetThreadPriority(CUR_THREAD_HANDLE, s_sched_thread_priority - 1);
+    if (R_FAILED(set))
+        fprintf(stderr, "sched: the 3DS refused the preemption timer a priority above the scheduler's "
+                        "(0x%08lx); a stronger due thread can wait for the running one\n", (unsigned long)set);
+}
+#endif
+
 static int SDLCALL sched_preempt_timer_main(void *unused) {
     (void)unused;
     sched_host_thread_raise("preemption timer");
+#if defined(__3DS__)
+    sched_preempt_timer_above_scheduler();
+#endif
     SDL_LockMutex(s_preempt_timer_mutex);
-    for (;;) {
+    while (!s_preempt_timer_quit) {
         const uint64_t at = s_preempt_timer_at_ns;
         if (at == UINT64_MAX) {
             SDL_WaitCondition(s_preempt_timer_cond, s_preempt_timer_mutex);
@@ -4407,15 +4397,39 @@ static int SDLCALL sched_preempt_timer_main(void *unused) {
             SDL_LockMutex(s_preempt_timer_mutex);
         }
     }
+    SDL_UnlockMutex(s_preempt_timer_mutex);
     return 0;
 }
 #endif
+
+/* End the timer's thread and wait for it. The driver's teardown calls this before the host window
+ * goes away, and every exit() does (sched_preempt_timer_start registers it). No SDL_Quit may run
+ * before it: after one, SDL_WaitThread returns without waiting. The 3DS needs
+ * it most: there the program gives its memory back before the process ends, and a timer still
+ * running then writes to a stack that is gone. The thread wakes within a millisecond. The mutex and
+ * the condition stay: an exit() from another host thread may find the scheduler publishing. */
+void sched_preempt_timer_stop(void) {
+#if SCHED_HOST_SDL3
+    if (!s_preempt_timer_thread) return;
+    SDL_LockMutex(s_preempt_timer_mutex);
+    s_preempt_timer_quit = 1;
+    SDL_SignalCondition(s_preempt_timer_cond);
+    SDL_UnlockMutex(s_preempt_timer_mutex);
+    SDL_WaitThread(s_preempt_timer_thread, NULL);
+    s_preempt_timer_thread = NULL;
+#endif
+}
 
 void sched_preempt_timer_start(void) {
     pace_setup();
     if (!s_pace_on || s_preempt_timer_mode != SCHED_PREEMPT_TIMER_OFF) return;
 #if SCHED_HOST_SDL3
     sched_host_thread_raise("scheduler");   /* the driver calls this on the scheduler's thread */
+#if defined(__3DS__)
+    s32 own = 0x30;   /* the main thread's usual priority, if the call below fails */
+    (void)svcGetThreadPriority(&own, CUR_THREAD_HANDLE);
+    s_sched_thread_priority = own;
+#endif
     s_preempt_timer_mutex = SDL_CreateMutex();
     s_preempt_timer_cond = SDL_CreateCondition();
     SDL_Thread *thread = s_preempt_timer_mutex && s_preempt_timer_cond
@@ -4425,8 +4439,10 @@ void sched_preempt_timer_start(void) {
                         "waits for the running thread's next scheduler boundary\n");
         return;
     }
-    SDL_DetachThread(thread);
+    s_preempt_timer_thread = thread;
     s_preempt_timer_mode = SCHED_PREEMPT_TIMER_THREAD;
+    if (atexit(sched_preempt_timer_stop) != 0)
+        fprintf(stderr, "sched: no exit handler for the preemption timer; an exit() leaves its thread running\n");
 #else
     fprintf(stderr, "sched: preemption timer unavailable (this build has no SDL3, so no host "
                     "thread); a stronger due thread waits for the running thread's next scheduler "
@@ -4669,7 +4685,6 @@ void sr_yield(CpuState *s) {
         return;                            /* not in a thread */
     }
     s_tick++;
-    t111_trace(s);
     /* Once Home has arrived, the next poll belongs inside the timed hold. */
     if (!sched_backgrounded()) sched_pump_host_window();
     /* The PSP VBLANK is an interrupt source: time crossing its deadline latches
@@ -5295,9 +5310,11 @@ int sched_reset_for_loadexec(void) {
     s_pause_script_timed = 0;
     s_pause_total_ns = 0u;
     s_pause_count = 0u;
-    s_away_pending_ns = 0u;
     sched_away_clear();
-    s_away_floor_ns = 0u;
+    /* The guest clock (s_vtime_us, s_clock_epoch_ns) goes on in the next program, so s_away_floor_ns
+     * does too: a period reported after the reset takes back no clock read before it (#4719).
+     * s_away_pending_ns stays as well: the next program's first pause boundary takes out the time
+     * still owed, which the next clock read would otherwise count as guest time (#5426). */
     s_pause_exit_reason = SR_PAUSE_EXIT_NONE;
     memset(s_pause_refusal_reported, 0, sizeof(s_pause_refusal_reported));
     s_pause_clock_regression_reported = 0;
@@ -6973,7 +6990,6 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                                     "runtime runs can wake one; the run stops here (#3382)\n",
                             end.waiting);
                 sched_dump_threads();
-                if (s_t111_on && s_t111_n) sr_t111_dump();
                 if (end.kind == SCHED_END_DEADLOCK) {
                     sched_record_deadlock_stop();
                     run_status = SCHED_RUN_GUEST_DEADLOCK;
@@ -6996,7 +7012,6 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                                     "no thread. Dumping thread states:\n",
                             SCHED_IDLE_NO_PROGRESS_LIMIT);
                     sched_dump_threads();
-                    if (s_t111_on && s_t111_n) sr_t111_dump();
                     break;
                 }
             } else {

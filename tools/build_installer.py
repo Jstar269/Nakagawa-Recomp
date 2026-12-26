@@ -242,6 +242,7 @@ def identity_defines() -> dict[str, str]:
     return {
         "AppName": identity.name,
         "AppUserModelID": identity.user_model_id,
+        "AppCompactId": identity.compact_id,
         "AppIdGuid": identity.installer_guid,
         "DataFolder": identity.data_folder,
         # What the messages call the program: "Nakagawa" in a default build, as they always did.

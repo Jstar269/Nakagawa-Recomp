@@ -686,7 +686,7 @@ static void cell_parse(void) {
 
     /* format and parse agree */
     char line[ACE_SPEC_MAX];
-    AceConfig a = { 1, 4, 0, 1, 0, 0, 0, ACE_TIER_ENHANCED, ACE_SAS_OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, b;
+    AceConfig a = { 1, 4, 0, 1, 0, 0, 0, ACE_TIER_ENHANCED, ACE_SAS_OFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, b;
     CHECK(ace_format(&a, line, sizeof(line)) && ace_parse(line, &b, NULL, 0) &&
           memcmp(&a, &b, sizeof(a)) == 0, "format round trip (%s)", line);
     CHECK(ace_format(&a, line, 8) == 0 && line[0] == '\0', "format refuses a short buffer");
@@ -737,6 +737,7 @@ static void cell_parse(void) {
      * smooth=match in a build without it, so the config is not parsed from the line.) */
     {
         const AceConfig l = { .on = 1, .af = 16, .wide = ACE_WIDE_FILL,
+                              .wide_shape = ACE_WIDE_SHAPE_21_9,
                               .smooth = ACE_SMOOTH_MATCH, .tier = ACE_TIER_ENHANCED,
                               .sas = ACE_SAS_SINC, .cull = 1, .stick = ACE_STICK_COUNTS_MAX,
                               .load = 1, .depth = 32, .ssaa = 4, .peak = 1, .glyphs = 1, .mips = 1,
@@ -801,6 +802,8 @@ static void cell_parse(void) {
         ACE_WIDEST(readout, 0, 1);
         ACE_WIDEST(notice, 0, 1);
         ACE_WIDEST(wide, ACE_WIDE_OFF, ACE_WIDE_FILL);
+        ACE_WIDEST(wide_shape, ACE_WIDE_SHAPE_ADAPTIVE, ACE_WIDE_SHAPE_16_9,
+                   ACE_WIDE_SHAPE_21_9, ACE_WIDE_SHAPE_32_9);
         ACE_WIDEST(smooth, ACE_SMOOTH_OFF, ACE_SMOOTH_MATCH, ACE_SMOOTH_X2);
         ACE_WIDEST(sas, ACE_SAS_OFF, ACE_SAS_SINC);
         ACE_WIDEST(tess, 0, 2, 3, 4);
@@ -822,6 +825,43 @@ static void cell_parse(void) {
                   memcmp(&w, &back, sizeof(w)) == 0,
               "the longest line (%zu characters: %s) fits ACE_SPEC_MAX %u and parses back (%s)",
               formatted ? strlen(big) : (size_t)0, big, (unsigned)ACE_SPEC_MAX, why);
+    }
+    /* Picture shape (#4966): wideshape=adaptive|16:9|21:9|32:9, strict refusal on unknown values. */
+    {
+        AceConfig sc;
+        char sline[ACE_SPEC_MAX], swhy[64];
+        const char *base = "v1;tier=enhanced;af=16;text=on;readout=off;notice=on;wide=fill;"
+                           "smooth=off;sas=off;tess=off;twin=off";
+        CHECK(ace_parse(base, &sc, swhy, sizeof(swhy)) == 1 &&
+              sc.wide_shape == ACE_WIDE_SHAPE_ADAPTIVE,
+              "missing wideshape reads as Adaptive");
+        CHECK(ace_format(&sc, sline, sizeof(sline)) && strcmp(sline, base) == 0,
+              "Adaptive wideshape keeps default launch line byte-identical");
+        static const struct { const char *word; int val; } shapes[] = {
+            { "adaptive", ACE_WIDE_SHAPE_ADAPTIVE },
+            { "16:9", ACE_WIDE_SHAPE_16_9 },
+            { "21:9", ACE_WIDE_SHAPE_21_9 },
+            { "32:9", ACE_WIDE_SHAPE_32_9 }
+        };
+        for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+            char spec[ACE_SPEC_MAX];
+            int n = snprintf(spec, sizeof(spec), "%s;wideshape=%s", base, shapes[i].word);
+            CHECK(n > 0 && (size_t)n < sizeof(spec) &&
+                  ace_parse(spec, &sc, swhy, sizeof(swhy)) == 1 &&
+                  sc.wide_shape == shapes[i].val,
+                  "wideshape=%s parses to %d (%s)", shapes[i].word, shapes[i].val, swhy);
+            CHECK(ace_format(&sc, sline, sizeof(sline)) == 1, "wideshape formats");
+            if (shapes[i].val == ACE_WIDE_SHAPE_ADAPTIVE) {
+                CHECK(strstr(sline, "wideshape=") == NULL, "Adaptive omits wideshape on format");
+            } else {
+                CHECK(strstr(sline, shapes[i].word) != NULL, "fixed wideshape formats its word");
+            }
+        }
+        char bad[ACE_SPEC_MAX];
+        int bn = snprintf(bad, sizeof(bad), "%s;wideshape=4:3", base);
+        CHECK(bn > 0 && (size_t)bn < sizeof(bad) &&
+              ace_parse(bad, &sc, swhy, sizeof(swhy)) == 0 && strcmp(swhy, "bad value") == 0,
+              "unknown wideshape=4:3 is refused (%s)", swhy);
     }
 }
 
@@ -1107,10 +1147,16 @@ static void cell_switch(void) {
           strstr(json, "\"ssaa_requested\": 4") != NULL, "a lowered factor reports 2 of 4:\n%s", json);
     CHECK(ace_feature_words(json, sizeof(json)) > 0 && strstr(json, "2x supersampling") != NULL,
           "the badge words follow the lowered factor: '%s'", json);
+    ace_set_ssaa_effective(4, "");   /* a lower render scale has room again (#3391) */
+    CHECK(ace_effective()->ssaa == 4 && ace_report_json(json, sizeof(json)) > 0 &&
+          strstr(json, "\"ssaa\": 4") != NULL && strstr(json, "ssaa_requested") == NULL &&
+          strstr(json, "too big: test") == NULL, "the full factor given again reports 4 as asked:\n%s", json);
     ace_set_ssaa_effective(1, "nothing fits: test");
     CHECK(ace_effective()->ssaa == 0 && ace_report_json(json, sizeof(json)) > 0 &&
           strstr(json, "\"ssaa\": 1") != NULL && strstr(json, "nothing fits: test") != NULL,
           "an unavailable ssaa reports 1 and why:\n%s", json);
+    ace_set_ssaa_effective(4, "");
+    CHECK(ace_effective()->ssaa == 0, "an unavailable ssaa stays off for the run");
     CHECK(ace_init_spec(k_good, NULL) == 1, "back to the plain line");
     ace_set_ssaa_effective(1, "not asked: test");
     CHECK(ace_effective()->ssaa == 0 && ace_report_json(json, sizeof(json)) > 0 &&
@@ -1165,6 +1211,9 @@ static void cell_switch(void) {
           "load feature words: '%s'", words);
     CHECK(load_fast() == 1 && load_fast() == 1 && load_fast() == 1 &&
           ace_load_waits_skipped() == 3, "each call skips one wait and is counted");
+    ace_online_room(1);
+    CHECK(load_fast() == 0 && ace_load_waits_skipped() == 3u, "in an online room every load wait runs (#5841)");
+    ace_online_room(0);
     CHECK(ace_report_json(json, sizeof(json)) > 0 && strstr(json, "\"load\": true") != NULL &&
           strstr(json, "\"load_waits_skipped\": 3") != NULL, "the report counts skipped waits:\n%s", json);
     ace_finish();   /* reached: confirmed, stays on */
@@ -1730,10 +1779,16 @@ static void cell_display_rate(void) {
     CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K3, 1), clock / 3.0) &&
               rate_near(ace_display_rate_hz(ACE_RATE_K1, 1), clock),
           "smooth motion changes no class but 30 Hz");
+    /* #5089: smooth motion makes in-betweens for 30 Hz only, so a 15 Hz class still shows 14.985
+     * pictures a second with it on. */
+    CHECK(rate_near(ace_display_rate_hz(ACE_RATE_K4, 1), clock / 4.0),
+          "15 Hz with smooth motion asks 14.985: %f", (double)ace_display_rate_hz(ACE_RATE_K4, 1));
     const AceRate none[] = { ACE_RATE_NONE, ACE_RATE_STATIC, ACE_RATE_VARIABLE };
     for (unsigned i = 0; i < sizeof none / sizeof none[0]; i++)
-        CHECK(rate_near(ace_display_rate_hz(none[i], 0), clock), "%s asks the clock's 59.94: %f",
-              ace_rate_name(none[i]), (double)ace_display_rate_hz(none[i], 0));
+        for (int smooth = 0; smooth <= 1; smooth++)
+            CHECK(rate_near(ace_display_rate_hz(none[i], smooth), clock),
+                  "%s (smooth motion %s) asks the clock's 59.94: %f", ace_rate_name(none[i]),
+                  smooth ? "on" : "off", (double)ace_display_rate_hz(none[i], smooth));
 }
 
 static void cell_detector(void) {

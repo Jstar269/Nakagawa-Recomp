@@ -286,6 +286,24 @@ NkEntryKind (*package_builder_inspect_entry)(const char *, uint64_t *) = nk_plat
 #define package_builder_inspect_entry nk_platform_inspect_entry
 #endif
 
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+bool (*package_builder_folder_read_only)(const char *path) = nk_platform_folder_is_read_only;
+#else
+#define package_builder_folder_read_only nk_platform_folder_is_read_only
+#endif
+
+/* The default MSYS2 UCRT64 install (docs/SETUP.md, "PATH order"): on Windows the build
+   and its preflight look in it after MSYS_PATH. Only their Windows branches read it. A test's
+   own build of the player may define it, as NULL for none; no released build does (#5505). */
+#ifndef PACKAGE_MSYS_DEFAULT_PREFIX
+#define PACKAGE_MSYS_DEFAULT_PREFIX "C:/msys64/ucrt64"
+#endif
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+const char *package_builder_msys_default_prefix = PACKAGE_MSYS_DEFAULT_PREFIX;
+#else
+#define package_builder_msys_default_prefix PACKAGE_MSYS_DEFAULT_PREFIX
+#endif
+
 /* Keep the worst finding, and the first one at that status. */
 #if defined(__GNUC__)
 static PackageToolsStatus tools_note(PackagePrerequisiteList *list, PackageToolsStatus status,
@@ -299,7 +317,18 @@ static PackageToolsStatus tools_note(PackagePrerequisiteList *list, PackageTools
         vsnprintf(list->problem, sizeof(list->problem), format, args);
         va_end(args);
         list->status = status;
+        list->cause = PACKAGE_TOOLS_CAUSE_NONE;
     }
+    return status;
+}
+
+/* tools_note for a finding whose likely cause is known (#4562). */
+static PackageToolsStatus tools_note_cause(PackagePrerequisiteList *list,
+                                           PackageToolsStatus status, PackageToolsCause cause,
+                                           const char *problem) {
+    bool recorded = status > list->status;
+    tools_note(list, status, "%s", problem);
+    if (recorded) list->cause = cause;
     return status;
 }
 
@@ -399,9 +428,9 @@ static bool prerequisite_inventory_valid(const NkJsonNode *installed,
         size_t entries = count + (nk_json_is_object(dlls) ? dlls->u.obj.count : 0);
         total += entries;
         if (entries > 64 || total > 256) {
-            tools_note(list, PACKAGE_TOOLS_UNCHECKED,
-                       "installed.json lists more files than the player checks (64 a tool, 256 "
-                       "in all)");
+            tools_note_cause(list, PACKAGE_TOOLS_UNCHECKED, PACKAGE_TOOLS_CAUSE_RECORD_UNCHECKABLE,
+                             "installed.json lists more files than the player checks (64 a "
+                             "tool, 256 in all)");
             return false;
         }
         if (notices && !nk_json_is_array(notices)) {
@@ -491,10 +520,14 @@ static PackageToolsStatus prerequisite_files(PackagePrerequisiteList *list, cons
         char folder[sizeof(item->version)];
         /* The pinned version always reads (test_package_builder ties the two), so one
            that does not is no reason to download the same version again. */
-        if (!package_builder_gcc_version_folder(version, folder, sizeof(folder)))
-            return tools_note(list, PACKAGE_TOOLS_UNCHECKED,
-                              "installed.json gives GCC version %.47s, which the player cannot "
-                              "read", version);
+        if (!package_builder_gcc_version_folder(version, folder, sizeof(folder))) {
+            char problem[128];
+            snprintf(problem, sizeof(problem),
+                     "installed.json gives GCC version %.47s, which the player cannot read",
+                     version);
+            return tools_note_cause(list, PACKAGE_TOOLS_UNCHECKED,
+                                    PACKAGE_TOOLS_CAUSE_RECORD_UNCHECKABLE, problem);
+        }
         char cc1[160], collect[160];
         const char *dir = "msys64/ucrt64/lib/gcc/x86_64-w64-mingw32";
         snprintf(cc1, sizeof(cc1), "%s/%s/cc1.exe", dir, folder);
@@ -536,6 +569,7 @@ static void mark_prerequisites(PackagePrerequisiteList *list, const char *root_p
                                bool downloaded) {
     list->status = PACKAGE_TOOLS_OK;
     list->problem[0] = '\0';
+    list->cause = PACKAGE_TOOLS_CAUSE_NONE;
     for (size_t i = 0; i < list->count; i++) list->items[i].installed = false;
     char path[NK_MAX_PATH];
     uint64_t size = 0;
@@ -547,8 +581,9 @@ static void mark_prerequisites(PackagePrerequisiteList *list, const char *root_p
            the check passes is inside that folder. */
         kind = nk_platform_inspect_target(root_path, &size);
         if (kind == NK_ENTRY_MISSING) {
-            tools_note(list, PACKAGE_TOOLS_BLOCKED, "the build tools folder is a link or junction "
-                       "to a folder that cannot be found; is its drive connected?");
+            tools_note_cause(list, PACKAGE_TOOLS_BLOCKED, PACKAGE_TOOLS_CAUSE_LINK_TARGET_MISSING,
+                             "the build tools folder is a link or junction to a folder that "
+                             "cannot be found; is its drive connected?");
             return;
         }
         if (kind == NK_ENTRY_FILE) kind = NK_ENTRY_OTHER;
@@ -665,13 +700,16 @@ void package_builder_mark_prerequisites_installed(PackagePrerequisiteList *list,
 }
 
 PackageToolsStatus package_builder_per_user_tools_status(const char *cli_path, const char *data_root,
-                                                         char *problem, size_t problem_size) {
+                                                         char *problem, size_t problem_size,
+                                                         PackageToolsCause *cause) {
     PackagePrerequisiteList list;
     if (problem && problem_size) problem[0] = '\0';
+    if (cause) *cause = PACKAGE_TOOLS_CAUSE_NONE;
     if (!cli_path || !*cli_path || !data_root || !*data_root ||
         !package_builder_load_prerequisites(cli_path, &list, NULL, 0)) return PACKAGE_TOOLS_OK;
     package_builder_mark_prerequisites_installed(&list, data_root);
     if (problem && problem_size) snprintf(problem, problem_size, "%s", list.problem);
+    if (cause) *cause = list.cause;
     return list.status;
 }
 
@@ -989,11 +1027,12 @@ static bool followed_response(PackageHttpFollowed *followed, PackageHttpResponse
     return true;
 }
 
-/* The rule of package_http_open_following (follow) and of package_http_open_once. */
+/* The rule of package_http_open_following (follow, and 200 required), of
+   package_http_open_following_any (follow) and of package_http_open_once. */
 static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
                            const PackageHttpOptions *options, const char *url,
                            const char *allowed_hosts, PackageHttpResponse *response,
-                           bool follow) {
+                           bool follow, bool require_success) {
     static const char k_default_user_agent[] = "NakagawaRecomp/PrerequisiteBootstrap";
     const char *user_agent = options && options->user_agent ? options->user_agent
                                                             : k_default_user_agent;
@@ -1045,7 +1084,7 @@ static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
             hop_close(hop);
             continue;
         }
-        if (status != 200) {
+        if (status != 200 && require_success) {
             hop_close(hop);
             break;
         }
@@ -1061,13 +1100,22 @@ static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
 bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
                                  const PackageHttpOptions *options, const char *url,
                                  const char *allowed_hosts, PackageHttpResponse *response) {
-    return http_open_hops(get_once, get_context, options, url, allowed_hosts, response, true);
+    return http_open_hops(get_once, get_context, options, url, allowed_hosts, response, true,
+                          true);
+}
+
+bool package_http_open_following_any(PackageHttpGetOnce get_once, void *get_context,
+                                     const PackageHttpOptions *options, const char *url,
+                                     const char *allowed_hosts, PackageHttpResponse *response) {
+    return http_open_hops(get_once, get_context, options, url, allowed_hosts, response, true,
+                          false);
 }
 
 bool package_http_open_once(PackageHttpGetOnce get_once, void *get_context,
                             const PackageHttpOptions *options, const char *url,
                             const char *allowed_hosts, PackageHttpResponse *response) {
-    return http_open_hops(get_once, get_context, options, url, allowed_hosts, response, false);
+    return http_open_hops(get_once, get_context, options, url, allowed_hosts, response, false,
+                          false);
 }
 
 static const char k_request_cancelled[] = "refused: the request was canceled";
@@ -2075,7 +2123,7 @@ static const PackageHttpOpen k_native_open = winhttp_open;
 static const PackageNativeRequest k_native_request = winhttp_open_request;
 #elif PACKAGE_HTTP_SYSTEM_CURL
 static bool curl_native(void *context, const char *url, const char *allowed_hosts,
-                        PackageHttpResponse *response, bool follow) {
+                        PackageHttpResponse *response, bool follow, bool require_success) {
     const PackageHttpOptions *options = (const PackageHttpOptions *)context;
     PackageCurlClient client;
     bool sidecar;
@@ -2087,19 +2135,18 @@ static bool curl_native(void *context, const char *url, const char *allowed_host
         response->refused = PACKAGE_HTTP_REFUSED_LOCAL_CURL;
         return false;
     }
-    return follow ? package_http_open_following(package_http_curl_get_once, &client, options,
-                                                url, allowed_hosts, response)
-                  : package_http_open_once(package_http_curl_get_once, &client, options, url,
-                                           allowed_hosts, response);
+    return http_open_hops(package_http_curl_get_once, &client, options, url, allowed_hosts,
+                          response, follow, require_success);
 }
 
 static bool curl_open(void *context, const char *url, const char *allowed_hosts,
                       PackageHttpResponse *response) {
-    return curl_native(context, url, allowed_hosts, response, true);
+    return curl_native(context, url, allowed_hosts, response, true, true);
 }
 
-/* GET only, in the two shapes its callers use: followed and 200 (the download transport), or
-   one request whose answer comes back whatever its status. Anything else sends nothing. */
+/* GET only, in the shapes its callers use: redirects followed, or one request, and the answer
+   comes back whatever its status. One request that must answer 200 has no caller, and sends
+   nothing, like any other method. */
 static bool curl_open_request(void *context, const char *url, const char *allowed_hosts,
                               PackageHttpResponse *response, const char *method,
                               const char *content_type, const void *body, size_t body_size,
@@ -2109,10 +2156,10 @@ static bool curl_open_request(void *context, const char *url, const char *allowe
     if (!response) return false;
     memset(response, 0, sizeof(*response));
     if (!method || strcmp(method, "GET") != 0 || body_size != 0u ||
-        follow_redirects != require_success) {
+        (require_success && !follow_redirects)) {
         return false;
     }
-    return curl_native(context, url, allowed_hosts, response, follow_redirects);
+    return curl_native(context, url, allowed_hosts, response, follow_redirects, require_success);
 }
 
 static const PackageHttpOpen k_native_open = curl_open;
@@ -2137,6 +2184,74 @@ bool package_builder_native_transport_request(
     return k_native_request(options, url, allowed_hosts, response, method, content_type,
                             body, body_size, false, false);
 }
+
+bool package_builder_native_transport_get_following(
+    void *options, const char *url, const char *allowed_hosts, PackageHttpResponse *response) {
+    if (!k_native_request) {
+        if (response) memset(response, 0, sizeof(*response));
+        return false;
+    }
+    return k_native_request(options, url, allowed_hosts, response, "GET", NULL, NULL, 0u,
+                            true, false);
+}
+
+static void prereq_path_too_long(char *code, size_t code_size, char *message,
+                                 size_t message_size) {
+    if (code && code_size) snprintf(code, code_size, "PATH_TOO_LONG");
+    if (message && message_size) snprintf(message, message_size,
+        "The path to Nakagawa's data folder is too long for the build tools. Use a shorter data folder location, then try again.");
+}
+
+/* A folder or file the build tools install could not make or write (#5411). The card says the
+   disk is full, or the path too long, only when the OS said so; any other cause is `other_code`
+   with the OS's own reason. `action` completes "Nakagawa couldn't". */
+static void prereq_storage_failure(int os_error, const char *action, const char *other_code,
+                                   char *code, size_t code_size, char *message,
+                                   size_t message_size) {
+    if (nk_platform_os_error_is_path_too_long(os_error)) {
+        prereq_path_too_long(code, code_size, message, message_size);
+        return;
+    }
+    if (nk_platform_os_error_is_disk_full(os_error)) {
+        if (code && code_size) snprintf(code, code_size, "DISK_FULL");
+        if (message && message_size) snprintf(message, message_size,
+            "The disk is full, so Nakagawa couldn't %s. Free some disk space, then try again.",
+            action);
+        return;
+    }
+    char reason[160] = "";
+    (void)nk_platform_describe_os_error(os_error, reason, sizeof(reason));
+    /* Windows ends its reasons with a full stop; the sentence has its own. */
+    size_t len = strlen(reason);
+    if (len > 0u && reason[len - 1u] == '.') reason[len - 1u] = '\0';
+    if (code && code_size) snprintf(code, code_size, "%s", other_code);
+    if (message && message_size) snprintf(message, message_size,
+        "Nakagawa couldn't %s%s%s. Check that Nakagawa can write to its data folder, then try again.",
+        action, reason[0] ? ": " : "", reason);
+}
+
+/* Makes <parent>/<name>, or `parent` itself when name is NULL, and writes its path to `out`. */
+static bool prereq_make_folder(char *out, size_t out_size, const char *parent, const char *name,
+                               const char *action, char *code, size_t code_size, char *message,
+                               size_t message_size) {
+    int n = name ? snprintf(out, out_size, "%s%c%s", parent, nk_platform_path_separator(), name)
+                 : snprintf(out, out_size, "%s", parent);
+    if (n < 0 || (size_t)n >= out_size) {
+        prereq_path_too_long(code, code_size, message, message_size);
+        return false;
+    }
+    if (nk_platform_mkdir_p(out)) return true;
+    int os_error = nk_platform_last_os_error();
+    if (nk_platform_path_exceeds_limit(out, true)) {
+        prereq_path_too_long(code, code_size, message, message_size);
+    } else {
+        prereq_storage_failure(os_error, action, "DISK_WRITE_FAILED", code, code_size, message,
+                               message_size);
+    }
+    return false;
+}
+
+static const char k_save_tools_action[] = "save the downloaded tools";
 
 bool package_builder_download_verified(
     const PackagePrerequisite *item, const char *destination,
@@ -2178,7 +2293,7 @@ bool package_builder_download_verified(
 #endif
     int partial_len = snprintf(partial_path, sizeof(partial_path), "%s.part", destination);
     if (partial_len < 0 || (size_t)partial_len >= sizeof(partial_path)) {
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "PATH_TOO_LONG");
+        prereq_path_too_long(error_code, error_code_size, error_message, error_message_size);
         return false;
     }
     if (!open_transport(transport_context, item->url, item->allowed_hosts, &response)) {
@@ -2200,11 +2315,16 @@ bool package_builder_download_verified(
             "The server reported the wrong size for %s. Retry the download.", item->name);
         goto done;
     }
+    nk_platform_clear_stream_error();
     partial_file = nk_fopen_utf8(partial_path, "wb");
     if (!partial_file) {
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "DISK_FULL");
-        if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Nakagawa couldn't save the downloaded tools. Free some disk space and try again.");
+        int os_error = nk_platform_last_stream_error();
+        if (nk_platform_path_exceeds_limit(partial_path, false)) {
+            prereq_path_too_long(error_code, error_code_size, error_message, error_message_size);
+        } else {
+            prereq_storage_failure(os_error, k_save_tools_action, "DISK_WRITE_FAILED", error_code,
+                                   error_code_size, error_message, error_message_size);
+        }
         goto done;
     }
     nk_sha256_init(&hash);
@@ -2223,10 +2343,11 @@ bool package_builder_download_verified(
                 "The download for %s is larger than expected, so it was discarded.", item->name);
             goto done;
         }
+        nk_platform_clear_stream_error();
         if (fwrite(buffer, 1, count, partial_file) != count) {
-            if (error_code && error_code_size) snprintf(error_code, error_code_size, "DISK_FULL");
-            if (error_message && error_message_size) snprintf(error_message, error_message_size,
-                "App data ran out of writable space while saving %s. Free disk space and retry.", item->name);
+            prereq_storage_failure(nk_platform_last_stream_error(), k_save_tools_action,
+                                   "DISK_WRITE_FAILED", error_code, error_code_size, error_message,
+                                   error_message_size);
             goto done;
         }
         nk_sha256_update(&hash, buffer, count);
@@ -2262,24 +2383,26 @@ bool package_builder_download_verified(
             goto done;
         }
     }
+    nk_platform_clear_stream_error();
     if (fflush(partial_file) != 0) {
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "DISK_FULL");
-        if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Could not flush the verified download to disk. Free disk space and retry.");
+        prereq_storage_failure(nk_platform_last_stream_error(), k_save_tools_action,
+                               "DISK_WRITE_FAILED", error_code, error_code_size, error_message,
+                               error_message_size);
         goto done;
     }
+    nk_platform_clear_stream_error();
     if (fclose(partial_file) != 0) {
         partial_file = NULL;
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "DISK_FULL");
-        if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Could not close the verified download. Free disk space and retry.");
+        prereq_storage_failure(nk_platform_last_stream_error(), k_save_tools_action,
+                               "DISK_WRITE_FAILED", error_code, error_code_size, error_message,
+                               error_message_size);
         goto done;
     }
     partial_file = NULL;
     if (nk_rename_utf8(partial_path, destination) != 0) {
-        if (error_code && error_code_size) snprintf(error_code, error_code_size, "DESTINATION_WRITE_FAILED");
-        if (error_message && error_message_size) snprintf(error_message, error_message_size,
-            "Nakagawa couldn't save the downloaded tools. Free some disk space and try again.");
+        prereq_storage_failure(nk_platform_last_os_error(), k_save_tools_action,
+                               "DESTINATION_WRITE_FAILED", error_code, error_code_size,
+                               error_message, error_message_size);
         goto done;
     }
     ok = true;
@@ -2395,8 +2518,6 @@ static DWORD WINAPI bootstrap_python_thread(void *context) {
     char item_dir[NK_MAX_PATH];
     char final_python_dir[NK_MAX_PATH];
     char staged_python[NK_MAX_PATH];
-    WCHAR wstaging[NK_MAX_PATH];
-    WCHAR wfinal[NK_MAX_PATH];
     char code[48] = "";
     char message[512] = "";
     int n;
@@ -2408,21 +2529,16 @@ static DWORD WINAPI bootstrap_python_thread(void *context) {
         snprintf(message, sizeof(message), "The download was canceled before it started.");
         goto finished;
     }
-    if (!nk_platform_mkdir_p(session->prerequisites_root)) {
-        snprintf(code, sizeof(code), "DISK_FULL");
-        snprintf(message, sizeof(message), "Nakagawa couldn't create a folder for the build tools. Free some disk space and try again.");
-        goto finished;
-    }
-    n = snprintf(download_dir, sizeof(download_dir), "%s\\downloads", session->prerequisites_root);
-    if (n < 0 || (size_t)n >= sizeof(download_dir) || !nk_platform_mkdir_p(download_dir)) {
-        snprintf(code, sizeof(code), "DISK_FULL");
-        snprintf(message, sizeof(message), "Nakagawa couldn't create a folder for the download. Free some disk space and try again.");
-        goto finished;
-    }
-    n = snprintf(item_dir, sizeof(item_dir), "%s\\%s", download_dir, session->item.id);
-    if (n < 0 || (size_t)n >= sizeof(item_dir) || !nk_platform_mkdir_p(item_dir)) {
-        snprintf(code, sizeof(code), "DISK_FULL");
-        snprintf(message, sizeof(message), "Cannot create the CPython download folder. Free disk space and retry.");
+    /* The root first, so a failure names it and not the folder for the download inside it. */
+    if (!prereq_make_folder(download_dir, sizeof(download_dir), session->prerequisites_root, NULL,
+                            "make a folder for the build tools", code, sizeof(code), message,
+                            sizeof(message)) ||
+        !prereq_make_folder(download_dir, sizeof(download_dir), session->prerequisites_root,
+                            "downloads", "make a folder for the download", code, sizeof(code),
+                            message, sizeof(message)) ||
+        !prereq_make_folder(item_dir, sizeof(item_dir), download_dir, session->item.id,
+                            "make a folder for the download", code, sizeof(code), message,
+                            sizeof(message))) {
         goto finished;
     }
     n = snprintf(session->archive_path, sizeof(session->archive_path), "%s\\%s",
@@ -2482,10 +2598,7 @@ static DWORD WINAPI bootstrap_python_thread(void *context) {
         snprintf(message, sizeof(message), "The downloaded Python is incomplete. Download the build tools again.");
         goto finished;
     }
-    if (!bootstrap_remove_tree(final_python_dir) ||
-        !bootstrap_utf8_to_wide(session->staging_path, wstaging, NK_MAX_PATH) ||
-        !bootstrap_utf8_to_wide(final_python_dir, wfinal, NK_MAX_PATH) ||
-        !MoveFileExW(wstaging, wfinal, MOVEFILE_WRITE_THROUGH)) {
+    if (!package_builder_replace_tree(session->staging_path, final_python_dir)) {
         snprintf(code, sizeof(code), "DISK_WRITE_FAILED");
         snprintf(message, sizeof(message), "Nakagawa couldn't install the downloaded Python. Check that it can write to its data folder, then try again.");
         goto finished;
@@ -2537,6 +2650,27 @@ static bool bootstrap_remove_tree(const char *path) {
     return rmdir(path) == 0 || errno == ENOENT;
 }
 #endif
+
+bool package_builder_replace_tree(const char *staged_dir, const char *final_dir) {
+    char old_dir[NK_MAX_PATH + 8];
+    if (!staged_dir || !staged_dir[0] || !final_dir || !final_dir[0]) return false;
+    int written = snprintf(old_dir, sizeof(old_dir), "%s.old", final_dir);
+    if (written < 0 || (size_t)written >= sizeof(old_dir)) return false;
+    if (nk_platform_path_missing(final_dir) && !nk_platform_path_missing(old_dir)) {
+        /* The only whole tree there is: when it can't go back, it stays where it is. */
+        if (nk_rename_wait_utf8(old_dir, final_dir) != 0) return false;
+    }
+    if (!bootstrap_remove_tree(old_dir)) return false;
+    const bool replaces = !nk_platform_path_missing(final_dir);
+    if (replaces && nk_rename_wait_utf8(final_dir, old_dir) != 0) return false;
+    if (nk_rename_wait_utf8(staged_dir, final_dir) != 0) {
+        if (replaces) (void)nk_rename_wait_utf8(old_dir, final_dir);
+        return false;
+    }
+    /* What can't be removed now goes with the next replacement. */
+    (void)bootstrap_remove_tree(old_dir);
+    return true;
+}
 
 /* A build in another process (#4456): nk_cli.py build-package holds
    <data>/locks/build-package-<DISC>.lock while it builds (flock on POSIX, a lock on
@@ -2604,32 +2738,30 @@ static void package_build_lock_problem(PackageBuildLockScan *scan,
 static void package_build_lock_card(const PackageBuildLockScan *scan, char *out, size_t size) {
     const char *file_text;
     const char *folder_text;
+    /* One step each (#5056), one that works for every cause of its case. */
     if (scan->problem == PACKAGE_LOCK_SCAN_LIST_FAILED) {
         file_text = folder_text =
-            "Nakagawa could not read the list of build locks, so it cannot tell whether a "
-            "package build is running. No files were removed. Check that your account can "
-            "open this folder, then try again: ";
-    } else if (scan->problem == PACKAGE_LOCK_SCAN_OPEN_FAILED) {
+            "Nakagawa couldn't read the list of build locks, so no files were removed. Check "
+            "that you can open this folder, then try again: ";
+    } else if (scan->problem == PACKAGE_LOCK_SCAN_NOT_EXAMINED) {
+        /* A link, or a locks folder that can be listed but not searched: the scan cannot
+           tell which. Deleting the lock clears a link, but no file can be deleted from a
+           folder the account cannot search, so the folder check comes first. */
         file_text =
-            "Nakagawa could not test a build lock, so it cannot tell whether a package build "
-            "is running. No files were removed. If no build is running, delete this lock "
-            "file, then try again: ";
+            "Nakagawa couldn't check a build lock, so no files were removed. Check that you "
+            "can open its folder. Then, if no build is running, delete this lock file and try "
+            "again: ";
         folder_text =
-            "Nakagawa could not test a lock file in this folder, so it cannot tell whether a "
-            "package build is running. No files were removed. If no build is running, delete "
-            "the build-package lock files in it, then try again: ";
+            "Nakagawa couldn't check a build lock in this folder, so no files were removed. "
+            "Check that you can open this folder. Then, if no build is running, delete the "
+            "build-package lock files in it and try again: ";
     } else {
         file_text =
-            "Nakagawa could not look at a build lock, so it cannot tell whether a package "
-            "build is running. No files were removed. It may be a link, which Nakagawa does "
-            "not follow, or its folder may not let your account open it. When no build is "
-            "running, delete this lock file or fix its folder's permissions, then try again: ";
+            "Nakagawa couldn't check a build lock, so no files were removed. If no build is "
+            "running, delete this lock file, then try again: ";
         folder_text =
-            "Nakagawa could not look at a lock file in this folder, so it cannot tell whether "
-            "a package build is running. No files were removed. It may be a link, which "
-            "Nakagawa does not follow, or the folder may not let your account open it. When "
-            "no build is running, delete its build-package lock files or fix its "
-            "permissions, then try again: ";
+            "Nakagawa couldn't check a build lock in this folder, so no files were removed. If "
+            "no build is running, delete the build-package lock files in it, then try again: ";
     }
     bool name_file = scan->problem_is_file &&
                      strlen(file_text) + strlen(scan->problem_path) < size;
@@ -2717,7 +2849,17 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
         if (error_message && error_message_size) snprintf(error_message, error_message_size,
             "The downloaded build-tools path is too long. No files were removed.");
         return false;
-    } else if (error_message && error_message_size && bootstrap_path_is_link(path)) {
+    }
+    /* No download folder: nothing to remove, and the player is told so rather than that
+       tools were removed (#4798). A link of that name, even one whose folder is gone, is
+       not missing here. */
+    uint64_t entry_size = 0;
+    if (nk_platform_inspect_entry(path, &entry_size) == NK_ENTRY_MISSING) {
+        if (error_code && error_code_size)
+            snprintf(error_code, error_code_size, "TOOLS_NOT_DOWNLOADED");
+        return true;
+    }
+    if (error_message && error_message_size && bootstrap_path_is_link(path)) {
         /* Resolve only the top-level link, for display before its name disappears.
            Never pass the resolved folder to the remover. */
         char folder[NK_MAX_PATH];
@@ -2940,12 +3082,10 @@ NkResult package_builder_start_prerequisite_fetch(
     int n = snprintf(manifest_path, sizeof(manifest_path), "%s%cassets%cprereq_manifest.json",
                      source_root, nk_platform_path_separator(), nk_platform_path_separator());
     if (n < 0 || (size_t)n >= sizeof(manifest_path)) return NK_ERROR_GENERIC;
-    n = snprintf(prereq_root, sizeof(prereq_root), "%s%cprerequisites",
-                 data_root, nk_platform_path_separator());
-    if (n < 0 || (size_t)n >= sizeof(prereq_root) || !nk_platform_mkdir_p(prereq_root)) {
-        safe_str_copy(session->failure_code, sizeof(session->failure_code), "DISK_FULL");
-        safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary),
-                      "Nakagawa couldn't create a folder for the build tools. Free some disk space and try again.");
+    if (!prereq_make_folder(prereq_root, sizeof(prereq_root), data_root, "prerequisites",
+                            "make a folder for the build tools", session->failure_code,
+                            sizeof(session->failure_code), session->failure_boundary,
+                            sizeof(session->failure_boundary))) {
         return NK_ERROR_IO;
     }
     n = snprintf(session->progress_file_path, sizeof(session->progress_file_path),
@@ -3514,6 +3654,23 @@ void package_builder_apply_event(
     }
 }
 
+/* The most bytes an environment value takes as UTF-8: Windows allows 32767 UTF-16 units. */
+#define BUILDER_ENV_UTF8_MAX (32767u * 3u + 1u)
+
+/* Environment variable `name` as UTF-8, for the caller to free; NULL when it is unset, empty or
+ * not text. The narrow getenv gives code-page bytes on Windows, which every file and process
+ * function here refuses, so a PATH folder named after an account called José stopped every
+ * build (#5558). */
+static char *builder_env(const char *name) {
+    char *value = (char *)malloc(BUILDER_ENV_UTF8_MAX);
+    if (!value) return NULL;
+    if (nk_platform_env_utf8(name, value, BUILDER_ENV_UTF8_MAX) != 1 || !value[0]) {
+        free(value);
+        return NULL;
+    }
+    return value;
+}
+
 /* Called with each "<PATH entry>/<name>" candidate; true ends the walk. */
 typedef bool (*PathCandidateFn)(const char *candidate, void *context);
 
@@ -3525,31 +3682,27 @@ typedef bool (*PathCandidateFn)(const char *candidate, void *context);
  * working directory is never searched for tools/nk_cli.py either. */
 static bool walk_path_candidates(const char *const *names, size_t name_count,
                                  PathCandidateFn accept, void *context) {
-    const char *path_env = getenv("PATH");
-    if (!path_env || !path_env[0]) return false;
-
-    char path_copy[32768];
-    safe_str_copy(path_copy, sizeof(path_copy), path_env);
+    char *path_env = builder_env("PATH");
     const char sep = nk_platform_path_list_separator();
-    char *dir = path_copy;
-    while (dir) {
+    char *dir = path_env;
+    bool accepted = false;
+    while (dir && !accepted) {
         char *next = strchr(dir, sep);
         if (next) *next++ = '\0';
         if (nk_platform_path_is_absolute(dir) && strlen(dir) < NK_MAX_PATH) {
-            for (size_t i = 0; i < name_count; i++) {
+            for (size_t i = 0; i < name_count && !accepted; i++) {
                 char candidate[NK_MAX_PATH * 2];
                 int written = snprintf(candidate, sizeof(candidate), "%.*s%c%s",
                                        NK_MAX_PATH - 1, dir,
                                        nk_platform_path_separator(), names[i]);
-                if (written > 0 && (size_t)written < sizeof(candidate) &&
-                    accept(candidate, context)) {
-                    return true;
-                }
+                accepted = written > 0 && (size_t)written < sizeof(candidate) &&
+                           accept(candidate, context);
             }
         }
         dir = next;
     }
-    return false;
+    free(path_env);
+    return accepted;
 }
 
 typedef struct {
@@ -3603,7 +3756,12 @@ static bool python_candidate_runs_required_version(const char *executable_path,
     const char *probe = only_315 ? probe_315 : probe_314_or_315;
     NkProcessHandle process;
     char log_path[NK_MAX_PATH];
-    const char *argv[] = { executable_path, "-c", probe, NULL };
+    /* -I: -c alone looks for modules in the current folder first, so a sysconfig.py there would run.
+     * Not on Android, where the app's own Python finds its library through PYTHONHOME, which -I
+     * ignores. */
+    const char *isolated[] = { executable_path, "-I", "-c", probe, NULL };
+    const char *plain[] = { executable_path, "-c", probe, NULL };
+    const char *const *argv = nk_platform_host_kind() == NK_HOST_ANDROID ? plain : isolated;
     if (!executable_path || !executable_path[0] ||
         !package_builder_developer_log_path(log_path, sizeof(log_path)) ||
         !nk_platform_spawn_tool(executable_path, argv, NULL, NULL,
@@ -3688,9 +3846,10 @@ static bool find_python_pass(bool only_315, char *out_path, size_t out_size) {
 
     /* 1. Check PYTHON environment variable. An explicit choice wins over the
      * 3.15-first search, so it accepts 3.14 as well. */
-    const char *env_py = ignore_external_python ? NULL : getenv("PYTHON");
-    if (env_py && env_py[0] &&
-        accept_python_env_value(env_py, out_path, out_size)) return true;
+    char *env_py = ignore_external_python ? NULL : builder_env("PYTHON");
+    const bool env_py_accepted = env_py && accept_python_env_value(env_py, out_path, out_size);
+    free(env_py);
+    if (env_py_accepted) return true;
 
 #if defined(_WIN32) || defined(_WIN64)
     /* 2. Check standard MSYS2 UCRT64 toolchain locations */
@@ -3768,14 +3927,14 @@ bool package_builder_find_python(char *out_path, size_t out_size) {
     return find_python_pass(false, out_path, out_size);
 }
 
-/* Append "<root>/<rel>" unless root is empty or the slots are full. */
+/* Append "<root>/<rel>" unless root is empty, the slots are full or the path does not fit. */
 static void cli_add_rooted(char out[][NK_MAX_PATH], int *count, int max_out,
                            const char *root, const char *rel) {
     if (!root || !root[0] || *count >= max_out) return;
     size_t len = strlen(root);
     bool has_sep = root[len - 1] == '/' || root[len - 1] == '\\';
-    snprintf(out[*count], NK_MAX_PATH, "%s%s%s", root, has_sep ? "" : "/", rel);
-    (*count)++;
+    int written = snprintf(out[*count], NK_MAX_PATH, "%s%s%s", root, has_sep ? "" : "/", rel);
+    if (written > 0 && written < NK_MAX_PATH) (*count)++;
 }
 
 int package_builder_cli_candidate_paths(
@@ -3808,10 +3967,11 @@ bool package_builder_find_cli(const char *install_root, char *out_path, size_t o
     if (!out_path || out_size == 0) return false;
     out_path[0] = '\0';
 
-    const char *override_root = getenv("NK_INSTALL_ROOT");
+    char *override_root = builder_env("NK_INSTALL_ROOT");
     char candidates[PACKAGE_BUILDER_CLI_MAX_CANDIDATES][NK_MAX_PATH];
     int count = package_builder_cli_candidate_paths(
         install_root, override_root, candidates, PACKAGE_BUILDER_CLI_MAX_CANDIDATES);
+    free(override_root);
     for (int i = 0; i < count; i++) {
         if (nk_platform_file_exists(candidates[i])) {
             if (nk_platform_absolute_path(candidates[i], out_path, out_size)) return true;
@@ -3870,6 +4030,14 @@ bool package_builder_find_tool(const char *name, char *out_path, size_t out_size
     return scan_path_for_names(names, name_count, out_path, out_size);
 }
 
+static bool builder_resolve_toolchain_bin(const char *prerequisites_root,
+                                          const char *data_root,
+                                          const char *path_env,
+                                          const char *msys_hint,
+                                          const char *msys_default_prefix,
+                                          char *out, size_t out_size, bool *downloaded,
+                                          bool *download_path_not_one_entry);
+
 bool package_builder_find_tool_in_root(const char *name, const char *data_root,
                                        char *out_path, size_t out_size) {
     if (out_path && out_size) out_path[0] = '\0';
@@ -3884,12 +4052,36 @@ bool package_builder_find_tool_in_root(const char *name, const char *data_root,
         /* #4205: a data folder whose path has the PATH list separator (';') cannot
            be one PATH entry, so the build resolver never selects its download and
            the child cannot run it. Do not count its tools as available here; the
-           PATH lookup below still finds a developer toolchain to fall back on. */
+           lookups below still find a developer toolchain to fall back on. */
         if (n > 0 && (size_t)n < sizeof(executable) && nk_platform_file_exists(executable) &&
             strchr(executable, nk_platform_path_list_separator()) == NULL) {
             if (nk_platform_absolute_path(executable, out_path, out_size)) return true;
             safe_str_copy(out_path, out_size, executable);
             return true;
+        }
+    }
+    /* #4714: with no usable download, the build puts a system MSYS2 UCRT64 bin first on
+       PATH, found on PATH, through MSYS_PATH or at the default install, so a tool there is
+       one the build runs. The same lookup the build makes, so the two agree. */
+    if (name && name[0] && out_path && out_size) {
+        char bin[NK_MAX_PATH];
+        char executable[NK_MAX_PATH];
+        bool downloaded = false;
+        char *path_env = builder_env("PATH");
+        char *msys_hint = builder_env("MSYS_PATH");
+        const bool resolved = builder_resolve_toolchain_bin(
+            NULL, data_root, path_env, msys_hint, package_builder_msys_default_prefix, bin,
+            sizeof(bin), &downloaded, NULL);
+        free(path_env);
+        free(msys_hint);
+        if (resolved && !downloaded) {
+            int n = snprintf(executable, sizeof(executable), "%s%c%s.exe", bin,
+                             nk_platform_path_separator(), name);
+            if (n > 0 && (size_t)n < sizeof(executable) && nk_platform_file_exists(executable)) {
+                if (nk_platform_absolute_path(executable, out_path, out_size)) return true;
+                safe_str_copy(out_path, out_size, executable);
+                return true;
+            }
         }
     }
 #else
@@ -3910,12 +4102,22 @@ const char *package_builder_make_tool_name(void) {
 #endif
 }
 
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+bool package_builder_test_download_available;
+#endif
+
 bool package_builder_toolchain_download_available(void) {
 #if defined(_WIN32) || defined(_WIN64)
     return true;
+#elif defined(NK_PLAYER_STATE_TEST_SEAMS)
+    return package_builder_test_download_available;
 #else
     return false;
 #endif
+}
+
+bool package_builder_system_read_only(void) {
+    return nk_platform_host_kind() == NK_HOST_LINUX && package_builder_folder_read_only("/usr");
 }
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -4050,7 +4252,7 @@ PackageBundleStatus package_builder_resolve_bundled_tools(const char *install_ro
 }
 
 bool package_builder_toolchain_missing(
-    bool have_python, bool have_gcc, bool have_make,
+    bool have_python, bool have_gcc, bool have_make, bool system_read_only,
     char *out_tool, size_t out_tool_size,
     char *out_message, size_t out_message_size
 ) {
@@ -4088,6 +4290,17 @@ bool package_builder_toolchain_missing(
         "Nakagawa downloads build tools only on Windows; here it uses the ones your system "
         "provides.";
 #endif
+    if (system_read_only && nk_platform_host_kind() == NK_HOST_LINUX) {
+        /* Ubuntu 24.04 is the oldest system the Linux archive supports, so what is built
+           there needs no newer glibc than the system outside the container has. */
+        python_fix = gcc_fix = make_fix =
+            "This system's own files are read-only, so the usual package install does not work "
+            "here. Build in a "
+            "container instead: distrobox create --name nakagawa --image "
+            "docker.io/library/ubuntu:24.04, then distrobox enter nakagawa.";
+        source =
+            "The other steps are in docs/SETUP.md, \"Build games on a read-only system\".";
+    }
     /* Android text is chosen at run time (nk_platform_host_kind), so it compiles on every host. */
     const char *python_where = python_path_where;
     if (nk_platform_host_kind() == NK_HOST_ANDROID) {
@@ -4293,11 +4506,11 @@ bool package_builder_resolve_toolchain_bin(const char *prerequisites_root,
                                          msys_default_prefix, out, out_size, NULL, NULL);
 }
 
-/* Whether the per-user download has a gcc under data_root but the resolver must reject
-   that toolchain because its bin folder contains the PATH list separator (';') and so
-   cannot be one PATH entry (#4205). The player's preflight refuses before the build
-   starts when that download is the only toolchain and no developer one is on PATH. */
-bool package_builder_downloaded_tools_in_separator_path(const char *data_root) {
+/* Whether the per-user download's bin folder contains the PATH list separator (';'), so the
+   resolver rejects a toolchain there as not one PATH entry (#4205). Downloaded or not: the
+   player's preflight refuses before the build starts, and before it offers a download the
+   build could not use (#4713), when no other toolchain is where the build looks. */
+bool package_builder_download_path_not_one_entry(const char *data_root) {
     /* Only a host with the per-user download (Windows) can have downloaded tools. */
     if (!package_builder_toolchain_download_available()) return false;
     if (!data_root || !data_root[0]) return false;
@@ -4306,8 +4519,7 @@ bool package_builder_downloaded_tools_in_separator_path(const char *data_root) {
     int n = snprintf(bin, sizeof(bin), "%s%cprerequisites%cmsys64%cucrt64%cbin",
                      data_root, sep, sep, sep, sep);
     return n > 0 && (size_t)n < sizeof(bin) &&
-           strchr(bin, nk_platform_path_list_separator()) != NULL &&
-           builder_root_bin_has_gcc(bin);
+           strchr(bin, nk_platform_path_list_separator()) != NULL;
 }
 
 bool package_builder_compose_build_path(const char *toolchain_bin, const char *path_env,
@@ -4435,8 +4647,7 @@ NkResult package_builder_start(
     }
     argv[argc] = NULL;
 
-    char path_override[32768];
-    char path_environment[32784];
+    char *path_environment = NULL; /* "PATH=" and the child's PATH */
     /* "VULKAN_SDK=" + the bundle root (shorter than NK_MAX_PATH) + the UCRT64 prefix. */
     char vulkan_environment[NK_MAX_PATH + 64];
     /* PATH, two Vulkan entries, and with a renamed build (#3395) its two
@@ -4445,16 +4656,16 @@ NkResult package_builder_start(
     const char *envp[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
     int envc = 0;
     char toolchain_bin[NK_MAX_PATH];
-    const char *msys_hint = NULL;
+    char *msys_hint = NULL;
     const char *msys_default = NULL;
 #if defined(_WIN32) || defined(_WIN64)
     /* The system MSYS2 UCRT64 candidates, in the order the resolver tries them:
        a UCRT64 bin already on PATH, then an explicit MSYS_PATH, then the default
        install (docs/SETUP.md, "PATH order"). */
-    msys_hint = getenv("MSYS_PATH");
-    msys_default = "C:/msys64/ucrt64";
+    msys_hint = builder_env("MSYS_PATH");
+    msys_default = package_builder_msys_default_prefix;
 #endif
-    const char *old_path = getenv("PATH");
+    char *old_path = builder_env("PATH");
     bool downloaded;
     bool download_path_not_one_entry = false;
     bool toolchain_selected = false;
@@ -4462,12 +4673,16 @@ NkResult package_builder_start(
     if (builder_resolve_toolchain_bin(session->prerequisites_root, user_data_root,
                                       old_path, msys_hint, msys_default,
                                       toolchain_bin, sizeof(toolchain_bin), &downloaded,
-                                      &download_path_not_one_entry) &&
-        package_builder_compose_build_path(toolchain_bin, old_path, path_override,
-                                           sizeof(path_override))) {
-        int written = snprintf(path_environment, sizeof(path_environment), "PATH=%s",
-                               path_override);
-        if (written > 0 && (size_t)written < sizeof(path_environment)) {
+                                      &download_path_not_one_entry)) {
+        static const char prefix[] = "PATH=";
+        const size_t skip = sizeof(prefix) - 1u;
+        /* The prefix, the separator between the two and the terminator. */
+        const size_t size = skip + strlen(toolchain_bin) + (old_path ? strlen(old_path) : 0u) + 2u;
+        path_environment = (char *)malloc(size);
+        if (path_environment) memcpy(path_environment, prefix, skip);
+        if (path_environment &&
+            package_builder_compose_build_path(toolchain_bin, old_path, path_environment + skip,
+                                               size - skip)) {
             envp[envc++] = path_environment;
             toolchain_selected = true;
             if (downloaded && package_builder_toolchain_download_available()) {
@@ -4476,6 +4691,8 @@ NkResult package_builder_start(
             }
         }
     }
+    free(old_path);
+    free(msys_hint);
     /* The fallback note only when another toolchain was selected: with nothing to fall
        back on there is no developer toolchain in use, and the note must not say so.
        It also says how to make the downloaded tools usable again (#4205). */
@@ -4498,6 +4715,7 @@ NkResult package_builder_start(
             : snprintf(vulkan_environment, sizeof(vulkan_environment),
                        "VULKAN_SDK=%s%cmsys64%cucrt64", session->prerequisites_root, sep, sep);
         if (written <= 0 || (size_t)written >= sizeof(vulkan_environment)) {
+            free(path_environment);
             session->is_failed = true;
             session->current_stage = PACKAGE_BUILD_STAGE_FAILED;
             safe_str_copy(session->failure_boundary, sizeof(session->failure_boundary),
@@ -4525,6 +4743,7 @@ NkResult package_builder_start(
         package_build_speed_priority(session->build_speed),
         &session->process
     );
+    free(path_environment);
 
     if (!spawned) {
         session->is_building = false;

@@ -266,6 +266,10 @@ These tools run on the development host before the native compiler.
 `codegen.py` is the translation core.
 
 - **Function discovery:** consumes `analyze.py` results.
+- **Code after padding:** code that nothing names but that follows a return is an entry at the word
+  after the return's delay slot. When that word is `nop` padding, the first instruction after the
+  padding is an entry too (#5708), because a computed jump to it names that instruction. A bare
+  `jr $ra` there is not one, nor is a word that known code already owns.
 - **Non-code in an image without relocation evidence:** when the analyzer has no relocation
   evidence for an image (`relocated_words` is `None`), it cannot tell a word that holds a code
   address from any other. That is an overlay or an `ET_EXEC` executable loaded at a fixed address,
@@ -279,7 +283,9 @@ These tools run on the development host before the native compiler.
   every withdrawn address a boundary), and withdraws it when that body holds a word
   `reserved_encoding` judges no instruction (a reserved opcode, SPECIAL function or REGIMM `rt`,
   or a `blez`/`bgtz` form with `rt` set). The emitter and the interpreter refuse every such word,
-  so codegen could not have translated that body: a withdrawal takes no translation away. The body
+  so codegen could not have translated that body: a withdrawal takes no translation away. The
+  padding after a return is judged by the code it pads, since an entry there ends the padding's own
+  body: it is withdrawn, and void, when that code is. The body
   judged is the split walk's (no edge enters another entry), which every form of the generated
   walk owns. A seed that a body which stays may own (the unsplit walk's reach of a kept entry or
   of a clean candidate, which follows a conditional edge into another entry) is never withdrawn,
@@ -403,7 +409,7 @@ The runtime executes generated guest functions and implements the host side of P
 | `hle_thread_selftest.c` | Game-input-free Windows and Linux harness that executes selected production HLE handlers through registered NIDs against a synthetic scheduler world |
 | `audio_sdl3.c` | Public-safe SDL3 host audio backend linked under `PUBLIC_SAFE=1`; fails closed with a diagnostic when no device is available. It was named `audio_unavailable.c` until 2026-11-01 but is a working backend, not a refusing stub; the lineage-sensitive `audio.c` backend was retired on 2026-10-25 and no build compiles it |
 | `iso_public.c` / `iso_dir_walk.c` / `iso_internal.h` / `iso.h` | Public-tree UMD/ISO backend linked under `PUBLIC_SAFE=1` using `nk_iso` (`iso_dir_walk.c` holds the PPSSPP-derived directory walk and physical starting-sector lookup); `iso_unavailable.c` is kept as a stub alternative; the private `iso.c` backend was retired on 2026-10-25 |
-| `pgd.c` / `pgd_api.h` | Disc PGD reader, part of every runtime build and always on: decrypts PGD-protected files of the user's own disc image in memory, on the user's device, with the per-file key the game supplies at run time. Adapted from PPSSPP ([origin](../src/core/PROVENANCE.md)). A PGD it cannot open reaches the guest as error `0x80510204` with one named line, `SEMANTIC_BOUNDARY: PGD_<cause>` (`PGD_HEADER_INVALID`, `PGD_MAC_MISMATCH`, `PGD_KEY_WRONG`, `PGD_TRUNCATED`, `PGD_CONTEXT_REQUIRED`, `PGD_SETUP_UNAVAILABLE`, `PGD_DISC_REQUIRED`, `PGD_KEY_INVALID`); no build leaves the reader out. A private backend had this file name until it was retired on 2026-10-25; the reader is a different file, and `tools/test_public_ci_wiring.py` holds the path to it |
+| `pgd.c` / `pgd_api.h` | Disc PGD reader, part of every runtime build and always on: decrypts PGD-protected files of the user's own disc image in memory, on the user's device, with the per-file key the game supplies at run time. Adapted from PPSSPP ([origin](../src/core/PROVENANCE.md)). A PGD it cannot open reaches the guest as error `0x80510204` with one named line, `SEMANTIC_BOUNDARY: PGD_<cause>` (`PGD_HEADER_INVALID`, `PGD_MAC_MISMATCH`, `PGD_KEY_WRONG`, `PGD_TRUNCATED`, `PGD_CONTEXT_REQUIRED`, `PGD_SETUP_UNAVAILABLE`, `PGD_DISC_REQUIRED`, `PGD_KEY_INVALID`). A setup that fails on a file already open as protected also drops the earlier view, so the file reads as its plain bytes from offset 0 (PPSSPP-derived), and says so once, `SEMANTIC_BOUNDARY: PGD_RESETUP_FAILED`; a block that cannot be read fails the whole read with `0x80010005`, the position unchanged, `SEMANTIC_BOUNDARY: PGD_BLOCK_READ_FAILED` once. Both are also said once on screen as a short in-game message (`gui_toast`, [#4939](https://github.com/Jstar269/nakagawa-recomp/issues/4939)). No build leaves the reader out. A private backend had this file name until it was retired on 2026-10-25; the reader is a different file, and `tools/test_public_ci_wiring.py` holds the path to it |
 | `mpeg.c` | MPEG/SAS/Atrac-related behavior derived in part from PPSSPP lineage |
 | `savedata.c` | Utility savedata mapped to host storage |
 | `pgf_public.c` | Project-authored public PGF reader linked under `PUBLIC_SAFE=1`, written from `docs/cleanroom/PGF_SPEC.md` (#349); the lineage-sensitive private backend `pgf.c` was retired on 2026-10-25 |
@@ -501,7 +507,9 @@ it (`PSP-LLSC-001`, [hardware oracle index](HARDWARE_ORACLE.md#measured-to-date-
 a second `sc` after a successful one, with no new `ll`, stores and writes 1, and an `sc` to an
 address other than the one `ll` loaded also stores and writes 1, so `sc` keeps the link and
 compares no address. `tests/native/cpu_lle_selftest.c` and `src/ref/selftest.cpp` run the probe's
-three windows against those words.
+three windows against those words. `PSP-CPU-EDGES-001` measured the events: an `sc` stores and
+writes 1 after a store to the linked word or to its neighbor since the `ll`, and stores nothing and
+writes 0 after a syscall (`sceKernelGetThreadId`) or a thread switch, 8 of 8 trials each.
 
 The MIPS32 contract clears LLbit on an exception return (ERET). On the PSP every event that can
 run other code between a thread's `ll` and its `sc` -- a thread switch, an interrupt, a callback,
@@ -522,7 +530,8 @@ link set, and exception entry does not clear it (the handler's `eret` does).
 
 Forward progress. Interrupts are delivered and threads switched only from `sr_yield()` or from
 inside an HLE call, and `sr_yield()` is reached only from `SR_YIELD`, which the generated code
-places at function entry and on backward branches. An `ll .. sc` window that contains no call, no
+places at function entry and on backward branches, and from the same yield point in the dispatcher
+and at the interpreter's taken backward transfers. An `ll .. sc` window that contains no call, no
 backward branch and no syscall -- the shape of every retry loop `L: ll; ...; sc; beqz L` -- has
 no clearing point inside it, so its `sc` succeeds on the first pass after any earlier failure.
 The retry branch's own `SR_YIELD` runs after the failed `sc` and before the next `ll`, outside
@@ -696,6 +705,7 @@ generated chunk policy.
 the areas it names. Re-check live source before changing these; PR numbers are navigation, not evidence.
 
 - **PR #118:** the interpreter is a fail-closed floor: only analyzer-owned spans run, unsupported forms fail closed; not an all-Allegrex interpreter.
+- **Issue #5640:** a taken backward transfer in the interpreter is a yield point, after its delay slot, as a loop edge of generated code is; it adds no instruction form and names no resume point.
 - **PR #126:** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
 - **PR #127:** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.
 - **PR #128:** cosimulation compares AOT/interpreter state, CALL/TAIL cells included; its negative corpus fails closed; a build-only mutant is not a valid semantic kill.
@@ -907,7 +917,8 @@ two tiers differ in state a save state and a replay checkpoint both hold:
   instruction, and a checkpoint hashes the whole `CpuState` (`nk_ckpt_add_cpu`).
 - yield points: every `SR_YIELD` counts down the slice and, under `SR_DETERMINISTIC_CLOCK=1`, each
   `sr_yield` charges guest time. Where they sit (a body's entry, a taken backward branch, the
-  dispatcher) is decided by `tools/codegen.py`; the interpreter has none.
+  dispatcher) is decided by `tools/codegen.py`; the interpreter's are its taken backward transfers
+  (#5640), a returning `jr $ra` among them, and it has none at a function's entry.
 - `$sp` at a return: a callable body ends with `s->r[29] = _sp_entry`, where an interpreted
   `jr $ra` leaves `$sp` as the instructions set it (the `spleak` cell).
 - coverage: the interpreter decodes only the forms a cosimulation cell executes. This one decides
@@ -1128,10 +1139,12 @@ does not establish speculative callback timeout policy or Message Pipe argument-
 
 ### Package-local program replacement (`sceKernelLoadExec`)
 
-`sceKernelLoadExec` accepts only a `ms0:/` guest path that exactly matches a required,
-runtime-placed guest program in the running package's validated module manifest. The package's
-module directory supplies the corresponding project-built image; the loader does not resolve an
-arbitrary host path. The parameter block's argument bytes are copied before the current guest
+`sceKernelLoadExec` accepts only a `ms0:/`, `disc0:/` or `umd0:/` guest path that matches a
+required, runtime-placed guest program in the running package's validated module manifest, without
+regard to letter case. `disc0:` and `umd0:` name the same disc. The build declares a game's own
+relocatable user-mode programs under their disc paths.
+The package's module directory supplies the corresponding project-built image; the loader does not
+resolve an arbitrary host path. The parameter block's argument bytes are copied before the current guest
 thread exits. The driver then resets guest RAM, executable-span ownership, scheduler threads and
 waits, module/export records, callback and kernel-object tables, partition allocations, file
 descriptors, utility-dialog state, and guest audio/SAS/media-player state. Package configuration,
@@ -1140,7 +1153,10 @@ new module starts at its `module_start` with its own `$gp` and the copied `argle
 new root stack.
 
 This is a synthetic program-replacement contract. Unsupported target classes and arguments fail
-closed with a named refusal; no network route participates in loading or validation.
+closed with a named refusal, which gives a disc program's whole path. The build declares no copy of
+the main executable and no fixed-address program linked over it, so a LoadExec of either, a return
+to the main program included, is still refused ([#3519](https://github.com/Jstar269/nakagawa-recomp/issues/3519));
+no network route participates in loading or validation.
 
 ### Clocks
 
@@ -1232,6 +1248,8 @@ Clock ownership:
   A second controller does not displace the first. Both callers scan at startup and
   after the selected device disconnects. Each owns its SDL handles. Switching from
   a remote to a controller releases held launcher input and does not pause the game.
+  The pause menu's prompts follow the selected device from the first frame, and a pad
+  the game left closed never leads them or counts as connected (#4981).
 
   In the SDL3/Vulkan window, `Esc`, `F1` or the controller's Guide button asks for the pause,
   and so does losing the open controller (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). On

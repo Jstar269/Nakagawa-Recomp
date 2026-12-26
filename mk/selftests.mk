@@ -730,8 +730,9 @@ ge-specular-skip-mutants: $(RT_GE_O)
 # route (#318): the production ge.o with SR_GPU_TNL's switch on and a backend stand-in, one
 # source-owned list per reason (clear, flat, texgen, matrix, viewport, texcoord, fog, specular,
 # light, vertex, clip, backend), each counted under its own reason only; the counts sum to
-# ge_tnl_counts' cpu, an eligible PRIM is taken, and nothing is counted with the switch off. No
-# game input, no GPU.
+# ge_tnl_counts' cpu, an eligible PRIM is taken, and nothing is counted with the switch off. Random
+# PRIMs under large translations that cancel lie in the box they are offered with (#5437). No game
+# input, no GPU.
 GE_TNL_CENSUS_SELFTEST := $(BUILD_DIR)/ge_tnl_census_selftest$(EXE_EXT)
 
 ge-tnl-census-selftest: $(RT_GE_O)
@@ -1476,7 +1477,13 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # destination-read path at 1 and 4. The 32-bit host depth buffer (#2051) runs
 # host-depth with the key off and then on (`--depth 32`) at scales 1 and 4, the key-off run
 # writing the depth readback's hash that the key-on run must match (`--depth-ref`), then the
-# whole suite with the key on, and host-depth once more with the native twin. soft-shadow (Ace's
+# whole suite with the key on, and host-depth once more with the native twin. live-scale (#3391)
+# changes the render scale while one run draws, against live-scale-ref's fixed runs at 1x to 4x: an
+# Authentic run's references for a plain Enhanced run on each destination-read path, supersampling's
+# (4x at 1x and 2x, lowered to 2x at 3x and 4x; from starts at 1x and at 2x, which has no vertices of the
+# twin's own until it changes to 1x) and the full-colour twin's with depth=32; two of them
+# under the validation layer, which finds what a change leaks, and one with a supersampling budget
+# that 4x does not fit, where the change must be refused. soft-shadow (Ace's
 # shadow=soft) runs alone at scales 1 and 4, three times at each: without the key (`--soft-shadow
 # off`, which writes its stock and part-off frames' hashes to a reference file), with two synthetic
 # discs declared, CLUT4 and 4444 (`on`: soft edges, stock interiors, an undeclared disc as with the
@@ -1529,13 +1536,18 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # over damaged, foreign and other-driver files and with the switch off or refused. target-image-fail
 # (#3783) then runs once more under the validation layer (`--validation`): the case finds a Vulkan
 # object left in a slot, but only the layer's count of objects left at device destroy finds an
-# image a failed allocation did not free. Two cells then
-# run alone, each in its own process: tex-evict-fail fills the texture cache and injects a failed
-# eviction drain, and submit-fail injects a failed queue submit, after which the backend records
+# image a failed allocation did not free. Five cells then
+# run alone, each in its own process: tex-evict-bound fills the texture cache and bounds how many
+# textures one lookup destroys, tex-evict-draw draws with textures that are then evicted (under the
+# validation layer, which also finds any left at device destroy), tex-evict-submit-fail fails the
+# submit an eviction waits for (the same), tex-evict-fail injects a failed eviction wait, and submit-fail injects a failed queue submit, after which the backend records
 # nothing more. Last, init-fail runs gegpu_init with depth=32 and a failure injected after every
 # part is set up: the Ace report must find no part confirmed by the failed init.
 # Selected legs run under the Khronos validation layer with synchronization validation on
-# (`--validation`, #3479), where an error the layer reports fails the leg: rtt-vram-view (a target
+# (`--validation`, #3479), where an error the layer reports fails the leg: tile-chain-evict-depths and
+# target-evict-source with the native twin (#3752: a target's slot is reused after its write-back),
+# fb-retire-full with and without it (#3752: a target's framebuffers are replaced while the open
+# recording and those on the GPU still use them, until their list is full), rtt-vram-view (a target
 # read back while draws that bind its image are queued), and the dst-read and logic-op cells on
 # the snapshot path with the native twin (the selftest reads the twin's depth there), sampling a
 # finished target in rtt-depth-alias (scales 1 and 4) and snapshot rtt-palette (the colour pass's
@@ -1623,6 +1635,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@: > "$(GPU_COHERENCE_SKIPS)"
 	$(GPU_COHERENCE_RUN)
+	@export SR_GPU_STATS=1; $(GPU_COHERENCE_LEG) --case shutdown-diagnostics
+	@export SR_GPU_STATS=0 SR_GPU_LOG=1; $(GPU_COHERENCE_LEG) --case shutdown-diagnostics
+	$(GPU_COHERENCE_RUN) --case image-failure-restart
 	@d=$$(mktemp -d "$(BUILD_DIR)/ngef-ram.XXXXXX") || exit $$?; \
 	unset SR_GE_CAPTURE_EXIT SR_GE_CAPTURE_MIN_PRIMS SR_GPU_TEX_SHADOW_DISABLE; \
 	for cell in ngef-cold ngef-warm ngef-resident ngef-no-capture ngef-clut8 ngef-clut8-masked \
@@ -1639,6 +1654,10 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --case target-rekey
 	$(GPU_COHERENCE_RUN) --scale 4 --case target-rekey
 	$(GPU_COHERENCE_RUN) --twin native --scale 2 --case target-rekey
+	$(GPU_COHERENCE_RUN) --validation --twin native --scale 2 --case tile-chain-evict-depths
+	$(GPU_COHERENCE_RUN) --validation --twin native --scale 2 --case target-evict-source
+	$(GPU_COHERENCE_RUN) --validation --case fb-retire-full
+	$(GPU_COHERENCE_RUN) --validation --twin native --case fb-retire-full
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-clut
@@ -1699,6 +1718,24 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --depth 32 --scale 4 --case host-depth --depth-ref $(BUILD_DIR)/depth_ref_s4.txt
 	$(GPU_COHERENCE_RUN) --depth 32
 	$(GPU_COHERENCE_RUN) --twin native --depth 32 --case host-depth
+	$(GPU_COHERENCE_RUN) --scale 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 3 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --validation --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
+	$(GPU_COHERENCE_RUN) --scale 3 --dst-read snapshot --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
+	$(GPU_COHERENCE_RUN) --scale 1 --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 2 --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 3 --ssaa 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 4 --ssaa 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --validation --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale
+	$(GPU_COHERENCE_RUN) --scale 2 --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale
+	$(GPU_COHERENCE_RUN) --ssaa 4 --ssaa-budget-mb 48 --case live-scale
+	$(GPU_COHERENCE_RUN) --scale 1 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 2 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 3 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --scale 4 --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale-ref
+	$(GPU_COHERENCE_RUN) --depth 32 --twin 1 --live-scale-ref $(BUILD_DIR)/live_scale_ref_d32 --case live-scale
 	$(GPU_COHERENCE_RUN) --scale 1 --soft-shadow off --soft-ref $(BUILD_DIR)/soft_shadow_ref_s1.txt --case soft-shadow
 	$(GPU_COHERENCE_RUN) --scale 1 --soft-shadow on --soft-ref $(BUILD_DIR)/soft_shadow_ref_s1.txt --case soft-shadow
 	$(GPU_COHERENCE_RUN) --scale 1 --soft-shadow undeclared --soft-ref $(BUILD_DIR)/soft_shadow_ref_s1.txt --case soft-shadow
@@ -1822,6 +1859,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --pipeline-cache $(BUILD_DIR)/pipeline_cache_test/prewarm --case pipeline-clear-prewarm-warm
 	$(GPU_COHERENCE_RUN) --case pipeline-clear-prewarm-retry
 	$(GPU_COHERENCE_RUN) --validation --case target-image-fail
+	$(GPU_COHERENCE_RUN) --case tex-evict-bound
+	$(GPU_COHERENCE_RUN) --validation --case tex-evict-draw
+	$(GPU_COHERENCE_RUN) --validation --case tex-evict-submit-fail
 	$(GPU_COHERENCE_RUN) --case tex-evict-fail
 	$(GPU_COHERENCE_RUN) --case submit-fail
 	$(GPU_COHERENCE_RUN) --depth 32 --init-fail

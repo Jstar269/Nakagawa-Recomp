@@ -8,14 +8,14 @@
 
 # Nakagawa Recomp
 
-**A new, recompiled life for your PSP games. Natively higher frame rates, faster loading times, and unlocked visuals beyond emulation. Play Hot Shots Tennis: Get a Grip today; LittleBigPlanet is Experimental.**
+**A new, recompiled life for your PSP games. Hot Shots Tennis: Get a Grip plays today, with 60 FPS in Ace mode. LittleBigPlanet is Experimental.**
 
-**[Download](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.4) · [Your first game](docs/FIRST_GAME.md) · [How it works](#how-it-works) · [Which games work](docs/COMPATIBILITY.md) · [Website](https://jstar269.github.io/Nakagawa-Recomp/) · [Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions)**
+**[Download](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.1.0) · [Your first game](docs/FIRST_GAME.md) · [How it works](#how-it-works) · [Which games work](docs/COMPATIBILITY.md) · [Website](https://jstar269.github.io/Nakagawa-Recomp/) · [Discussions](https://github.com/Jstar269/Nakagawa-Recomp/discussions)**
 
 [![Latest release](https://img.shields.io/github/v/release/Jstar269/Nakagawa-Recomp?include_prereleases&label=release&color=2F6FD0)](https://github.com/Jstar269/Nakagawa-Recomp/releases)
 [![CI](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Jstar269/Nakagawa-Recomp/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-2F6FD0.svg)](LICENSE)
-[![Platform: Windows 11 x64](https://img.shields.io/badge/platform-Windows%2011%20x64-2F6FD0.svg)](docs/SETUP.md)
+[![Platform: Windows 11 · Linux and Android (Experimental)](https://img.shields.io/badge/platform-Windows%2011%20%C2%B7%20Linux%20and%20Android%20%28Experimental%29-2F6FD0.svg)](docs/SETUP.md)
 
 <img src="docs/media/readme-four-games-960.png" width="100%" alt="Four PSP games running in Nakagawa Recomp: Hot Shots Tennis, God of War: Chains of Olympus, LittleBigPlanet and Guilty Gear XX Accent Core Plus">
 
@@ -30,9 +30,10 @@
 - **60 FPS.** Ace mode plays a Hot Shots Tennis match at 60 FPS instead of 30 on a Windows PC
   ([measured at 60](https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-7799761393);
   [at 30](https://github.com/Jstar269/Nakagawa-Recomp/issues/1296#issuecomment-7799760928)).
-- **Higher resolution and widescreen.** Enhanced mode draws a game sharper, takes texture packs (Experimental), and
-  can show more of a 3D scene on an ultrawide screen ([options and limits](docs/YOUR_OWN_GAMES.md#graphics-presets)).
-- **Faster loading.** Games are compiled before you play, and an optional setting fast-forwards silent disc loads.
+- **Higher resolution and widescreen.** Any mode can draw a game at a higher resolution. Enhanced mode draws it
+  sharper, takes texture packs (Experimental), and can show more of a 3D scene on an ultrawide screen
+  ([options and limits](docs/YOUR_OWN_GAMES.md#graphics-presets)).
+- **Loading speed.** Games are compiled before you play, and an optional setting fast-forwards silent disc loads.
   Experimental, and not measured yet ([the setting](docs/YOUR_OWN_GAMES.md#graphics-presets)).
 
 Games start in Authentic mode, as released, until you choose Enhanced or Ace
@@ -42,10 +43,10 @@ Games start in Authentic mode, as released, until you choose Enhanced or Ace
 
 Nakagawa is a work in progress, and you bring your own game.
 
-- **Games.** One retail game is fully playable so far: Hot Shots Tennis: Get a Grip, tested on its North American
+- **Games.** One retail game is playable so far: Hot Shots Tennis: Get a Grip, tested on its North American
   disc (UCUS-98701). Most others are untested or stop early ([which games work](docs/COMPATIBILITY.md)).
-- **Platforms.** Windows 11 (64-bit) is the one released platform. Linux and Android are Experimental and build
-  from source ([platforms](docs/PLATFORMS.md)).
+- **Platforms.** Nakagawa runs on Windows 11 (64-bit). Linux and Android are Experimental
+  ([platforms](docs/PLATFORMS.md)).
 - **Privacy.** Offline by default, with no telemetry; every connection is opt-in
   ([network use](docs/SETUP.md#network-use)).
 - **Where PPSSPP is the better choice.** For general PSP play on a PC, phone or handheld, especially if you want
@@ -54,22 +55,27 @@ Nakagawa is a work in progress, and you bring your own game.
 
 ## Download
 
-**[Download the latest release](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.0.4)**: one ZIP for
+**[Download the latest release](https://github.com/Jstar269/Nakagawa-Recomp/releases/tag/v0.1.0)**: one ZIP for
 Windows 11 (64-bit) with a Vulkan graphics card, build tools included
-([system requirements](docs/SETUP.md#system-requirements)).
+([system requirements](docs/SETUP.md#system-requirements)). The release page also has an installer.
 
 1. Extract the ZIP and start `bin\nakagawa_player.exe`.
 2. Drag in a disc image of a game you own: an `.iso`, `.cso`, `.zso` or `.chd`, or the `EBOOT.PBP` of a PSN release
    of a UMD game.
-3. Choose **Build package**, then **Play**.
+3. On **Game found**, choose **Add to library**. If the player copies the game's files, wait until the library
+   opens.
+4. Open the game's card and choose **Build game**, then **Play**.
 
 [Your first game on Windows](docs/FIRST_GAME.md) covers every step, updating and your saves. The ZIP isn't
 code-signed, so Windows may warn you the first time
-([how to check the download](docs/RELEASE_NOTES_v0.0.4.md#checking-your-download)).
+([how to check the download](docs/RELEASE_NOTES_v0.1.0.md#checking-your-download)).
 
-On Android, when a release carries its APK, [Obtainium](https://github.com/ImranR98/Obtainium) can install it and
-keep it up to date: on the device, open `obtainium://add/https://github.com/Jstar269/Nakagawa-Recomp`
-([where Nakagawa is published](docs/PUBLISHING.md)).
+On Android, [Obtainium](https://github.com/ImranR98/Obtainium) can install the app and
+keep it up to date. The address `obtainium://add/https://github.com/Jstar269/Nakagawa-Recomp` is text, not a button.
+Opened on a device that has Obtainium, it shows the Add App page with this project's address filled in, the same as
+typing `https://github.com/Jstar269/Nakagawa-Recomp` there yourself, and you add the app from that page
+([where Nakagawa is published](docs/PUBLISHING.md)). The app's signing certificate has this SHA-256 fingerprint:
+`F1:C6:F0:FA:A5:4A:F8:A3:6B:35:4E:C9:33:11:21:AD:6D:E0:3C:4D:7B:5F:84:03:DA:47:E3:18:15:AB:F3:8C`.
 
 No game at hand? The library's **Test this PC** row has two demos that need no game files:
 

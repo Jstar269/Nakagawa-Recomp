@@ -17,7 +17,9 @@ import shutil
 import struct
 import subprocess
 import tempfile
-from typing import Any, Iterable, Iterator, Mapping, TypedDict
+from typing import Any, Iterable, Iterator, Mapping, NamedTuple, TypedDict
+
+from . import plain_names
 
 
 class _CacheKeyComponents(TypedDict):
@@ -1066,6 +1068,7 @@ def _compiler_query(executable: str, argument: str, env: Mapping[str, str]) -> s
             env=dict(env),
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=60,
             check=False,
         )
@@ -1304,7 +1307,7 @@ def nan_trap_enabled(environment: Mapping[str, str] | None = None) -> bool:
     for it by name: a trapped and an untrapped build must never share a cache entry.
     """
     env = os.environ if environment is None else environment
-    return env.get("NAN_TRAP", "").strip() == "1"
+    return _package_make_variable(env, "NAN_TRAP").strip() == "1"
 
 
 AOT_ENHANCEMENT_PACKAGE_EPOCH = "aot-enhancement-package-v1"
@@ -1318,18 +1321,108 @@ LLVM_BACKEND_SOURCES = ("tools/codegen_llvm.py", "tools/llvm_ir.py", "tools/lowe
                         "src/rt/llvm_abi.c", "src/rt/llvm_abi.h")
 
 
+#: One word of Make's flags: Make splits at blanks, and a backslash hides the character after it.
+_MAKE_FLAG_WORD = re.compile(r"(?:\\.|[^ \t\\]|\\\Z)+", re.DOTALL)
+#: A setting among them: NAME, then =, :=, ::=, :::=, +=, ?= or !=, then the value.
+_MAKE_FLAG_SETTING = re.compile(r"\s*([^\s:#=+?!]+)\s*(:{1,3}|[+?!])?=\s*(.*)", re.DOTALL)
+#: --eval, shortened or not, and -E, also behind other short options. Group 1 is what stands in the
+#: same word, None when the text is the next one.
+_MAKE_FLAG_EVAL = re.compile(r"(?:--e(?:v(?:al?)?)?(?:=(.*))?|-(?!-)[^CEfIjlOoW]*E(.*))", re.DOTALL)
+#: The options whose argument can be the next word: a setting there is the argument.
+_MAKE_FLAG_TAKES_NEXT = re.compile(r"-(?!-)[^CEfIjlOoW]*[CfIoW]|--(?:as|di|f|inc|m|ne|ol|wh)[a-z-]*")
+
+
+class _MakeSetting(NamedTuple):
+    value: str
+    source: str | None   #: the variable that sets it: `name` itself, MAKEFLAGS or GNUMAKEFLAGS
+    computed: bool       #: only Make can work the value out
+
+
+def _without_dollars(text: str) -> tuple[str, bool]:
+    """`text` as Make expands it, and whether it holds a reference, which only Make can follow."""
+    parts = text.split("$$")
+    return "$".join(parts), any("$" in part for part in parts)
+
+
+def _make_setting(environment: Mapping[str, str], name: str) -> _MakeSetting:
+    """What GNU make reads for `name` with this environment, or that only Make can say.
+
+    Make takes the settings of GNUMAKEFLAGS and then those of MAKEFLAGS as its command line, so they
+    win over a variable of the environment and the last one wins; `+=` adds to what is there and `?=`
+    sets only what is not. `--eval=NAME=value` sets it too, before the command line does.
+
+    This follows no more of Make than that. Where the flags hold anything that could set a variable in
+    another way, a `$` reference or an --eval that is not one plain setting, every variable counts as
+    computed: what isn't understood is never taken for "not set". Every question about a variable of
+    the build goes through here, so no spelling is seen by one of them and missed by another.
+    """
+    value, computed = _without_dollars(environment.get(name, ""))
+    setting = _MakeSetting(value, name if name in environment else None, computed)
+    evaluated: list[tuple[str, str]] = []
+    command_line: list[tuple[str, str]] = []
+    for source in ("GNUMAKEFLAGS", "MAKEFLAGS"):
+        flags, unknown = _without_dollars(environment.get(source, ""))
+        words = [re.sub(r"\\(.)", r"\1", word, flags=re.DOTALL)
+                 for word in _MAKE_FLAG_WORD.findall(flags.lstrip(" \t\n\v\f\r"))]
+        if words and words[0][0] != "-" and "=" not in words[0]:
+            words[0] = f"-{words[0]}"
+        ended = False   # after "--" nothing is an option
+        while words:
+            word = words.pop(0)
+            option = _MAKE_FLAG_EVAL.fullmatch(word)
+            if option is not None:
+                text = option[1] if option[1] is not None else (option[2] or (words.pop(0) if words else ""))
+                plain = _MAKE_FLAG_SETTING.fullmatch(text)
+                unknown |= (ended or plain is None or plain[2] in ("+", "?", "!") or
+                            re.search(r"[#$\\\n]", text) is not None)
+                evaluated.append((source, text))
+            elif _MAKE_FLAG_TAKES_NEXT.fullmatch(word):
+                unknown |= bool(words) and "=" in words[0]
+            elif word == "--":
+                ended = True
+            else:
+                command_line.append((source, word))
+                unknown |= "$" in word.partition("=")[0]
+        if unknown:
+            return _MakeSetting(setting.value, source, True)
+    evaluated_name = any(re.match(rf"\s*{re.escape(name)}\s*:*=", text) for _, text in evaluated)
+    for source, text in evaluated + command_line:
+        found = _MAKE_FLAG_SETTING.fullmatch(text)
+        if found is None or found[1] != name:
+            continue
+        if evaluated_name and setting.source is not None:
+            # -e, += and ?= decide which one counts when an --eval and something else set it.
+            return _MakeSetting(setting.value, source, True)
+        if found[2] == "?" and setting.source is not None:
+            continue
+        value, computed = _without_dollars(found[3])
+        computed |= found[2] == "!"
+        if found[2] == "+" and setting.source is not None:
+            value, computed = f"{setting.value} {value}", computed or setting.computed
+        setting = _MakeSetting(value, source, computed)
+    return setting
+
+
+def _package_make_variable(environment: Mapping[str, str], name: str) -> str:
+    """The value Make gives `name` (`_make_setting`); refused when only Make can work it out."""
+    setting = _make_setting(environment, name)
+    if setting.computed:
+        fix = f"set {name} to the plain value" if setting.source == name else f"take it out of {setting.source}"
+        raise PackageCacheError(
+            f"{setting.source} holds something only Make can work out (!=, a $ reference or --eval), so "
+            f"the value of {name} isn't known here; {fix}")
+    return setting.value
+
+
 def llvm_backend_enabled(environment: Mapping[str, str] | None = None) -> bool:
     """Whether a Make build in this environment uses the opt-in LLVM IR backend (#330).
 
-    The Makefile reads `CODEGEN_BACKEND` from the environment or from a command line that
-    `MAKEFLAGS` carries, and codegen also accepts `--backend=llvm` in `CODEGEN_USER_ARGS`.
+    The Makefile reads `CODEGEN_BACKEND`, and codegen also accepts `--backend=llvm` in
+    `CODEGEN_USER_ARGS`; either comes from the environment or from Make's flags.
     """
     env = os.environ if environment is None else environment
-    if env.get("CODEGEN_BACKEND", "").strip() == "llvm":
-        return True
-    if "CODEGEN_BACKEND=llvm" in env.get("MAKEFLAGS", "").split():
-        return True
-    return "--backend=llvm" in env.get("CODEGEN_USER_ARGS", "").split()
+    return (_package_make_variable(env, "CODEGEN_BACKEND").strip() == "llvm" or
+            "--backend=llvm" in package_codegen_user_args(env).split())
 
 
 def _llvm_tool_identity(tool: str, env: Mapping[str, str], version_flag: str) -> str:
@@ -1338,7 +1431,7 @@ def _llvm_tool_identity(tool: str, env: Mapping[str, str], version_flag: str) ->
         raise PackageCacheError(f"the LLVM backend needs {tool}, which is not on PATH")
     try:
         completed = subprocess.run([executable, version_flag], env=dict(env), capture_output=True,
-                                   text=True, timeout=60, check=False)
+                                   text=True, errors="replace", timeout=60, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise PackageCacheError(f"{tool} {version_flag} could not run: {exc}") from exc
     if completed.returncode != 0:
@@ -1385,23 +1478,38 @@ def _package_option_value(arguments: str, option: str) -> str | None:
 def _locate_make_codegen_input(
     environment: Mapping[str, str], variable: str, option: str
 ) -> tuple[str, str] | None:
+    named = _package_make_variable(environment, variable).strip()
+    if named:
+        source = _make_setting(environment, variable).source
+        return variable if source == variable else f"{source} {variable}", named
+    # Make's flags can empty a variable of the environment. It still names one, so it still counts.
     value = environment.get(variable, "").strip()
     if value:
         return variable, value
-    for token in environment.get("MAKEFLAGS", "").split():
-        name, separator, value = token.partition("=")
-        if separator and name == variable and value.strip():
-            return f"MAKEFLAGS {variable}", value.strip()
-    option_value = _package_option_value(environment.get("CODEGEN_USER_ARGS", ""), option)
+    option_value = _package_option_value(package_codegen_user_args(environment), option)
     if option_value:
-        return f"CODEGEN_USER_ARGS {option}", option_value
+        source = _make_setting(environment, "CODEGEN_USER_ARGS").source
+        origin = "" if source == "CODEGEN_USER_ARGS" else f"{source} "
+        return f"{origin}CODEGEN_USER_ARGS {option}", option_value
     return None
+
+
+#: Ends a place from ambient_enhancement_package that may name a package: only Make can tell.
+_ONLY_MAKE = ", which only Make can work out"
+
+
+def ambient_package_refusal(place: str) -> str:
+    """What a refusal says about a place `ambient_enhancement_package` found, and what to do."""
+    verb = "may name" if place.endswith(_ONLY_MAKE) else "names"
+    variable = re.split(r"[ ,]", place, maxsplit=1)[0]
+    fix = f"take it out of {variable}" if variable in ("MAKEFLAGS", "GNUMAKEFLAGS") else "unset it"
+    return f"the environment {verb} an enhancement package ({place}); {fix}"
 
 
 def ambient_enhancement_package(environment: Mapping[str, str] | None = None) -> str | None:
     """Where an environment names an enhancement package on its own, or None.
 
-    `ENHANCEMENT_PACKAGE` (read by the Makefile, also through `MAKEFLAGS`) and an
+    `ENHANCEMENT_PACKAGE` (read by the Makefile, also through Make's flags) and an
     `--enhancement-package` codegen option in `CODEGEN_USER_ARGS` apply a package to every
     Make build that inherits them. A package build names its package explicitly, so
     `nk_cli.py build-package` and `title_codegen_plan.py --package` refuse an environment
@@ -1410,6 +1518,10 @@ def ambient_enhancement_package(environment: Mapping[str, str] | None = None) ->
     env = os.environ if environment is None else environment
     for variable, option in (("ENHANCEMENT_PACKAGE", "--enhancement-package"),
                              ("ENHANCEMENT_CODE_HOOK_PACKAGE", "--code-hook-package")):
+        for name in (variable, "CODEGEN_USER_ARGS"):
+            setting = _make_setting(env, name)
+            if setting.computed:
+                return f"{setting.source}{_ONLY_MAKE}"
         location = _locate_make_codegen_input(env, variable, option)
         if location is not None:
             return location[0]
@@ -1459,16 +1571,6 @@ def enhancement_declaration_fingerprint(declaration: Mapping[str, Any]) -> str:
 
     add(declaration)
     return digest.hexdigest()
-
-
-def _package_make_variable(environment: Mapping[str, str], name: str) -> str:
-    """A command-line Make assignment overrides the inherited environment."""
-    prefix = f"{name}="
-    assignments = re.findall(r"(?:\\\s|[^\s])+", environment.get("MAKEFLAGS", ""))
-    for token in reversed(assignments):
-        if token.startswith(prefix):
-            return re.sub(r"\\(\s)", r"\1", token[len(prefix):])
-    return environment.get(name, "")
 
 
 def package_codegen_user_args(environment: Mapping[str, str]) -> str:
@@ -1782,8 +1884,8 @@ def _key_from_document(value: Mapping[str, Any] | None) -> Mapping[str, Any] | N
         returned: Mapping[str, Any] | None = cache["key"]
         return returned
     if isinstance(value.get("key"), Mapping) and "aot" not in value:
-        returned = value["key"]
-        return returned
+        key: Mapping[str, Any] | None = value["key"]
+        return key
     if "aot" in value and "native" in value:
         return value
     return None
@@ -2507,7 +2609,8 @@ def object_compiler_identity(
         return None
     try:
         completed = subprocess.run(
-            [executable, "-v"], env=env, capture_output=True, text=True, timeout=60, check=False
+            [executable, "-v"], env=env, capture_output=True, text=True, errors="replace",
+            timeout=60, check=False
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -2519,7 +2622,8 @@ def object_compiler_identity(
         if identity is None:
             return None
         parts.append(identity)
-    return "\n".join(parts)
+    # ``-v`` names the compiler's own folder, which a build can reach through a junction.
+    return plain_names.real_names("\n".join(parts))
 
 
 def object_cache_key(
@@ -2533,6 +2637,7 @@ def object_cache_key(
     normalized = command.line
     if build_dir:
         normalized = normalized.replace(build_dir, _BUILD_DIR_PLACEHOLDER)
+    normalized = plain_names.real_names(normalized)
     digest = hashlib.sha256()
     for part in (OBJECT_CACHE_KEY_EPOCH, compiler_identity_text, normalized):
         digest.update(part.encode("utf-8"))

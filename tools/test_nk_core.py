@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import ast
 import dataclasses
 import json
@@ -1008,6 +1009,41 @@ class NkCoreTests(unittest.TestCase):
         self.assertEqual(plan.call_args.kwargs["user_data_root"], custom_root.resolve())
         self.assertIn(f"SR_USER_DATA_ROOT: {custom_root}", out.getvalue())
         self.assertIn(f"SR_FONTDIR: {project_font}", out.getvalue())
+
+    def test_every_cli_option_says_what_it_does(self) -> None:
+        """#5078: each option of each nk_cli.py command, nested ones included, has a help sentence
+        (or is hidden on purpose with argparse.SUPPRESS), and `launch --profile` says what each
+        profile changes. Failing before: `launch --profile` listed its four profiles and said
+        nothing about them."""
+
+        class Built(Exception):
+            pass
+
+        def stop(parser: argparse.ArgumentParser, *_args: object, **_kwargs: object) -> None:
+            raise Built(parser)
+
+        with patch.object(sys, "argv", ["nk_cli.py"]), \
+                patch.object(argparse.ArgumentParser, "parse_args", stop), \
+                self.assertRaises(Built) as built:
+            nk_cli.main()
+        pending = [("nk_cli.py", built.exception.args[0])]
+        options: dict[str, argparse.Action] = {}
+        while pending:
+            command, parser = pending.pop()
+            for action in parser._actions:
+                if isinstance(action, argparse._SubParsersAction):
+                    pending.extend((f"{command} {name}", sub) for name, sub in action.choices.items())
+                elif not isinstance(action, argparse._HelpAction):
+                    options[f"{command} {action.dest}"] = action
+        self.assertIn("nk_cli.py fonts import folder", options)
+        for name, action in options.items():
+            with self.subTest(option=name):
+                self.assertTrue(action.help, "no help sentence")
+        profile = options["nk_cli.py launch profile"]
+        assert profile.choices is not None and profile.help is not None
+        self.assertEqual(len(list(profile.choices)), 4)
+        for choice in profile.choices:
+            self.assertIn(str(choice), profile.help)
 
     def test_bringup_child_environment_names_its_own_user_data_root(self) -> None:
         """The bring-up's own runtime launch names the root it built under, not an inherited
@@ -2092,6 +2128,7 @@ int main(int argc, char **argv) {
                 if sys.platform == "win32"
                 else REPO_ROOT / "src" / "core" / "nk_platform_posix.c"
             )
+            assert self.gcc is not None  # setUp skips the test without gcc
             cc = [
                 self.gcc, "-std=c99", "-Wall", "-Wextra",
                 "-I", str(src_dir),
@@ -2532,8 +2569,34 @@ class BoundedLibraryJsonTests(unittest.TestCase):
         self.assertEqual(entry["boot_executable"], "BOOT.BIN")
         self.assertEqual(entry["title_id"], "synthetic_one")
 
-    def test_v002_and_v003_player_libraries_round_trip(self) -> None:
-        for release in ("v0.0.2", "v0.0.3"):
+    def test_every_listed_release_has_a_user_data_set_the_tests_load(self) -> None:
+        # The table in tests/fixtures/user_data/README.md lists the releases (docs/PREVIEW_RELEASE.md
+        # adds a row for each). A release listed there without its files, files without a row, and a
+        # set the native tests never load all fail here, by name.
+        root = REPO_ROOT / "tests" / "fixtures" / "user_data"
+        names = ("input_profile.json", "library.json", "settings.json")
+        rows = re.findall(r"^\| `(v\d+\.\d+\.\d+)/([a-z_]+\.json)` \|", (root / "README.md").read_text(encoding="utf-8"),
+                          re.MULTILINE)
+        listed = sorted({release for release, _name in rows})
+        self.assertIn("v0.0.4", listed)
+        self.assertEqual(sorted(rows), [(release, name) for release in listed for name in names])
+        on_disk = [(path.parent.name, path.name) for path in root.glob("v*/*")]
+        self.assertEqual(sorted(on_disk), sorted(rows))
+        profile_test = (REPO_ROOT / "tests" / "native" / "test_input_profile.c").read_text(encoding="utf-8")
+        state_test = (REPO_ROOT / "tests" / "native" / "test_player_state.c").read_text(encoding="utf-8")
+        for release in listed:
+            with self.subTest(release=release):
+                self.assertIn(f'versioned_profile_case("tests/fixtures/user_data/{release}/input_profile.json"', profile_test)
+                if release == "v0.0.1":
+                    continue  # its settings and library cases have checks of their own
+                self.assertIn(f'test_preview_settings(app, "{release}"', state_test)
+                self.assertIn(f'test_preview_library(&library, &reloaded, "{release}"', state_test)
+
+    def test_player_libraries_since_v002_round_trip(self) -> None:
+        releases = sorted(path.name for path in (REPO_ROOT / "tests" / "fixtures" / "user_data").glob("v*"))
+        releases.remove("v0.0.1")  # other games: test_v001_player_library_reads_through_the_cli_route
+        self.assertIn("v0.0.4", releases)
+        for release in releases:
             with self.subTest(release=release):
                 fixture = REPO_ROOT / "tests" / "fixtures" / "user_data" / release / "library.json"
                 original = fixture.read_bytes()

@@ -868,7 +868,7 @@ class SiteBrowserTests(unittest.TestCase):
             """,
             SITE_URL,
         )
-        self.assertIn(self.origin + "/images/brand/og-card-2.png", statuses, "the share card is not checked")
+        self.assertIn(self.origin + "/images/brand/og-card-3.png", statuses, "the share card is not checked")
         self.assertEqual({url: code for url, code in statuses.items() if code != 200}, {})
         for url in statuses:
             path = unquote(urlsplit(url).path).lstrip("/")
@@ -916,11 +916,15 @@ class SiteBrowserTests(unittest.TestCase):
                 poster = page.locator("a.video")
                 self.assertEqual(poster.count(), 1)
                 self.assertEqual(poster.get_attribute("href"), VIDEO_LINK)
-                if trigger == "click":
-                    poster.click()
-                else:
-                    poster.focus()
-                    page.keyboard.press("Space")
+                # The player's request can arrive after the click returns on a loaded runner: wait
+                # for it before the request list is read (#5034).
+                with page.expect_request(lambda request: request.url == VIDEO_EMBED_AUTOPLAY) as player:
+                    if trigger == "click":
+                        poster.click()
+                    else:
+                        poster.focus()
+                        page.keyboard.press("Space")
+                self.assertEqual(player.value.url, VIDEO_EMBED_AUTOPLAY)
                 frame = page.locator("iframe.video")
                 self.assertEqual(frame.count(), 1)
                 self.assertEqual(page.locator("a.video").count(), 0)

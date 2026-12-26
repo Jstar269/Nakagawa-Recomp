@@ -14,8 +14,9 @@
 /* The Details box holds the whole reason, broken inside any word wider than the box, and scrolls
    in its own box when the card has no room for all of it, as RetroAchievements' consent card does
    its text: Back to library, Try again and Copy details stay on screen below it, and Page Up and
-   Page Down (the pad's triggers) scroll it a view less one line (#4662). Returns whether it
-   scrolls, so the card can say how. */
+   Page Down (the pad's triggers) scroll it a view less one line (#4662). A press before the box
+   is first laid out is dropped: the card opens at its first line. Returns whether it scrolls,
+   so the card can say how. */
 static bool error_details_scroll(NkUi *ui, NkUiId scroller) {
     NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, 0u);
     const float line = nk_ui_line_height(ui, &data);
@@ -30,7 +31,7 @@ static bool error_details_scroll(NkUi *ui, NkUiId scroller) {
     }
     if (known && offset > state.max_offset) offset = state.max_offset;
     if (offset < 0.0f) offset = 0.0f;
-    if (fabsf(offset - start) >= 0.5f) nk_ui_scroll_to(ui, scroller, offset);
+    if (known && fabsf(offset - start) >= 0.5f) nk_ui_scroll_to(ui, scroller, offset);
     return known && state.max_offset > 0.5f;
 }
 
@@ -79,7 +80,10 @@ PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model)
         nk_ui_status_pill(ui, FLOW_ID_STAGES, FLOW_MARK_TRIANGLE, stage, theme->warning);
     }
     if (model->message != NULL && model->message[0] != '\0') {
-        nk_ui_text_role(ui, FLOW_ID_MESSAGE, model->message, NK_UI_TYPE_BODY, theme->muted);
+        /* The sentence can end with a path, such as the lock file to delete: one wider than the
+           card is broken across lines, as in Details below (#5404). */
+        const NkUiTextStyle body = nk_ui_type(NK_UI_TYPE_BODY, theme->muted);
+        nk_ui_text(ui, FLOW_ID_MESSAGE, nk_ui_text_break(ui, model->message, &body, inner), &body);
     }
     if ((model->details != NULL && model->details[0] != '\0') ||
         (model->log_path != NULL && model->log_path[0] != '\0')) {

@@ -4,20 +4,20 @@
 ; Per-user Windows installer for Nakagawa Recomp (#2208). Built by tools/build_installer.py with the
 ; Inno Setup version pinned in assets/upstream/innosetup.lock.json, from the folder a release ZIP unpacks to.
 ; The compiler is passed: PackageDir, AppVersion, IconFile, TouchDate, TouchTime, and the build's identity
-; (AppName, AppUserModelID, AppIdGuid, DataFolder: build_installer.identity_defines, from src/core/nk_platform.h).
+; (AppName, AppUserModelID, AppCompactId, AppIdGuid, DataFolder: build_installer.identity_defines, from src/core/nk_platform.h).
 ;
 ; What this installer does and does not do (the rules are pinned by tools/test_installer.py):
 ;   - Per user, no administrator: nothing is written under Program Files, HKLM or any all-users folder.
 ;   - Writes the program files, a Start-menu shortcut (and an optional desktop shortcut) with the player's
 ;     taskbar identity, and Inno's own per-user uninstall entry. No other registry value, no file
 ;     association, no PATH entry, no service, no scheduled task.
-;   - Uses no network: no download, no plugin, no web request. The one DLL function it calls is kernel32's
-;     GetLongPathNameW, a local file-system lookup.
+;   - Uses no network: no download, no plugin, no web request. DLL calls are local file-system
+;     and credential-store operations.
 ;   - An upgrade in place also deletes the files the previous install's own SHA256SUMS.txt lists, the new one does
 ;     not, and that are unchanged since Setup installed them; nothing else in the folder is touched.
 ;   - The uninstaller removes what Setup installed. It never touches %LOCALAPPDATA%\Nakagawa (settings,
 ;     games, saves, per-title folders) unless the person ticks the box on the uninstall page; a silent
-;     uninstall never deletes it.
+;     uninstall never deletes it. That opt-in also removes the RetroAchievements token.
 
 #ifndef PackageDir
   #error PackageDir is required: the folder a release ZIP unpacks to
@@ -42,6 +42,9 @@
 #endif
 #ifndef AppUserModelID
   #error AppUserModelID is required (the player's taskbar identity, NK_APP_USER_MODEL_ID)
+#endif
+#ifndef AppCompactId
+  #error AppCompactId is required (the credential namespace, NK_APP_COMPACT_ID)
 #endif
 #ifndef AppIdGuid
   #error AppIdGuid is required (this installer's AppId, without braces)
@@ -104,14 +107,14 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
 
 [Files]
-Source: "{#PackageDir}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion touch
+; SHA256SUMS.txt is copied last (Setup copies in this order): an upgrade that is stopped halfway leaves the previous
+; install's list in place, so the next run still knows which files to clean up (CurStepChanged).
+Source: "{#PackageDir}\*"; DestDir: "{app}"; Excludes: "\SHA256SUMS.txt"; Flags: recursesubdirs createallsubdirs ignoreversion touch
+Source: "{#PackageDir}\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion touch
 
 [Icons]
 Name: "{userprograms}\{#ShortcutName}"; Filename: "{app}\bin\{#AppExe}"; WorkingDir: "{app}\bin"; AppUserModelID: "{#AppUserModelID}"
 Name: "{userdesktop}\{#ShortcutName}"; Filename: "{app}\bin\{#AppExe}"; WorkingDir: "{app}\bin"; AppUserModelID: "{#AppUserModelID}"; Tasks: desktopicon
-
-[Run]
-Filename: "{app}\bin\{#AppExe}"; Description: "Start {#AppName}"; Flags: postinstall nowait skipifsilent runasoriginaluser
 
 [Code]
 const
@@ -119,12 +122,18 @@ const
   { The uninstall entry Inno writes for this AppId (tools/verify_installer.py, UNINSTALL_KEY). }
   UNINSTALL_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{{#AppIdGuid}}_is1';
   MANIFEST_NAME = 'SHA256SUMS.txt';
+  NK_CRED_TYPE_GENERIC = 1;
+  NK_CRED_ERROR_NOT_FOUND = 1168;
 
 var
   DeleteUserData: Boolean;
   { The previous install's own manifest, read just before the new files are copied over it. }
   PreviousPaths, PreviousDigests: TArrayOfString;
   HavePreviousManifest: Boolean;
+#ifdef TestProbe
+  ProbeCredentialOutput: String;
+  ProbeCredentialError: Longint;
+#endif
 
 { The five folders of the per-user data layout: the only folders the uninstall opt-in may delete. They are the
   folders the player resolves under %LOCALAPPDATA%\Nakagawa (nk_platform_win32.c, resolve_windows_path), and
@@ -179,9 +188,12 @@ begin
   end;
 end;
 
-{ Windows' own GetLongPathNameW (kernel32, a local file-system call; the only DLL function the script uses). }
+{ Windows' own GetLongPathNameW (kernel32, a local file-system call). }
 function GetLongPathName(ShortPath: String; LongPath: String; Size: Cardinal): Cardinal;
   external 'GetLongPathNameW@kernel32.dll stdcall';
+
+function CredDelete(Target: String; CredentialType, Flags: Cardinal): Boolean;
+  external 'CredDeleteW@advapi32.dll stdcall';
 
 { Path with every 8.3 short part spelt in full (a hosted runners "RUNNER~1" is "runneradmin"), or Path itself when
   it does not exist or cannot be read. }
@@ -550,9 +562,39 @@ begin
   end;
 end;
 
-function RemoveUserData: String;
+{ Read Inno's saved error immediately after the external call fails. }
+function DeleteCredential(const Target: String; CredentialType, Flags: Cardinal): Longint;
 begin
-  Result := RemoveUserDataIn(UserDataRoot);
+#ifdef TestProbe
+  SaveStringToFile(ProbeCredentialOutput,
+    Target + ' ' + IntToStr(CredentialType) + ' ' + IntToStr(Flags) + #13#10, True);
+  Result := ProbeCredentialError;
+#else
+  if CredDelete(Target, CredentialType, Flags) then
+    Result := 0
+  else
+    Result := DLLGetLastError;
+#endif
+end;
+
+procedure RemoveAchievementsCredential;
+var
+  ErrorCode: Longint;
+  Message: String;
+begin
+  ErrorCode := DeleteCredential('{#AppCompactId}/RetroAchievements', NK_CRED_TYPE_GENERIC, 0);
+  if ErrorCode = 0 then
+    Exit;
+  if ErrorCode <> NK_CRED_ERROR_NOT_FOUND then
+  begin
+    Message := 'Could not remove the RetroAchievements credential (Windows error ' + IntToStr(ErrorCode) + ').';
+    Log(Message);
+#ifdef TestProbe
+    SaveStringToFile(ProbeCredentialOutput, Message + #13#10, True);
+#else
+    MsgBox(Message, mbError, MB_OK);
+#endif
+  end;
 end;
 
 { True while the player is running from this install. Only the player's own program file is probed: a running
@@ -566,9 +608,23 @@ begin
   Result := FileExists(Exe) and (not SaveStringToFile(Exe, '', True));
 end;
 
+{ What the uninstall page says stays. The uninstaller always keeps bin\data, the data folder of a copy that uses
+  portable.txt (docs/SETUP.md, Portable mode), and the box deletes only the folders under DataRoot. }
+function UninstallHeading(const AppDir, DataRoot: String): String;
+var
+  PortableData: String;
+begin
+  PortableData := AppDir + '\bin\data';
+  if DirExists(PortableData) then
+    Result := 'This removes the program. Your games, saves and settings in ' + PortableData + ' stay. The box below is only about those in ' + DataRoot + '.'
+  else
+    Result := 'This removes the program. Your imported games, saves and settings stay in ' + DataRoot + ' unless you tick the box below.';
+end;
+
 { The uninstall page: one box, unchecked. A silent uninstall skips it and keeps the data. }
 function InitializeUninstall(): Boolean;
 var
+  Extra: Integer;
   Form: TSetupForm;
   Heading, Detail: TNewStaticText;
   Box: TNewCheckBox;
@@ -603,11 +659,17 @@ begin
     Heading.AutoSize := False;
     Heading.WordWrap := True;
     Heading.Height := ScaleY(48);
-    Heading.Caption := 'This removes the program. Your imported games, saves and settings stay in ' + UserDataRoot + ' unless you tick the box below.';
+    Heading.ShowAccelChar := False; { an & in a folder name is shown, not taken as a shortcut key }
+    Heading.Caption := UninstallHeading(ExpandConstant('{app}'), UserDataRoot);
+    { Two folder names can need more lines than the page has room for: it grows by what is missing. }
+    Extra := Heading.AdjustHeight;
+    if Extra < 0 then
+      Extra := 0;
+    Form.ClientHeight := Form.ClientHeight + Extra;
     Box := TNewCheckBox.Create(Form);
     Box.Parent := Form;
     Box.Left := ScaleX(16);
-    Box.Top := ScaleY(72);
+    Box.Top := ScaleY(72) + Extra;
     Box.Width := Form.ClientWidth - ScaleX(32);
     Box.Height := ScaleY(20);
     Box.Caption := 'Also delete my games, saves and settings';
@@ -615,12 +677,12 @@ begin
     Detail := TNewStaticText.Create(Form);
     Detail.Parent := Form;
     Detail.Left := ScaleX(36);
-    Detail.Top := ScaleY(98);
+    Detail.Top := ScaleY(98) + Extra;
     Detail.Width := Form.ClientWidth - ScaleX(52);
     Detail.AutoSize := False;
     Detail.WordWrap := True;
-    Detail.Height := ScaleY(48);
-    Detail.Caption := 'Deletes the config, data, cache, logs and saves folders. Saves cannot be recovered. Your disc images elsewhere are never touched.';
+    Detail.Height := ScaleY(64);
+    Detail.Caption := 'Deletes the config, data, cache, logs and saves folders and your RetroAchievements sign-in token. Saves cannot be recovered. Your disc images elsewhere are never touched.';
     Ok := TNewButton.Create(Form);
     Ok.Parent := Form;
     Ok.Caption := 'Uninstall';
@@ -653,18 +715,25 @@ begin
   end;
 end;
 
+function FinishUninstall(Step: TUninstallStep; Confirmed, Silent: Boolean; const Root: String): String;
+begin
+  Result := '';
+  if (Step = usPostUninstall) and Confirmed and (not Silent) then
+  begin
+    Result := RemoveUserDataIn(Root);
+    RemoveAchievementsCredential;
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Message: String;
 begin
-  if (CurUninstallStep = usPostUninstall) and DeleteUserData and (not UninstallSilent) then
+  Message := FinishUninstall(CurUninstallStep, DeleteUserData, UninstallSilent, UserDataRoot);
+  if Message <> '' then
   begin
-    Message := RemoveUserData;
-    if Message <> '' then
-    begin
-      Log(Message);
-      MsgBox(Message, mbInformation, MB_OK);
-    end;
+    Log(Message);
+    MsgBox(Message, mbInformation, MB_OK);
   end;
 end;
 
@@ -672,13 +741,15 @@ end;
 { Tests only (tools/test_installer.py, RealProbeTests); a release build never defines TestProbe. /PROBE=userdata
   runs RemoveUserDataIn on /ROOT= and writes its warning (if any) to /OUT= when supplied.
   /PROBE=upgrade runs RemoveDroppedFiles on /ROOT= with /OLDSUMS= as the previous
-  install's manifest; /PROBE=samepath writes same or different to /OUT= for SamePath(/A=, /B=). It then writes the
+  install's manifest; /PROBE=samepath writes same or different to /OUT= for SamePath(/A=, /B=); /PROBE=heading
+  writes UninstallHeading(/APP=, /ROOT=) to /OUT=. It then writes the
   probe's name to /DONE= and exits before the wizard, so nothing is installed, and nothing at all happens without a
-  known /PROBE=. }
+  known /PROBE=. /PROBE=credential drives FinishUninstall with synthetic inputs and a fake credential store. }
 function InitializeSetup(): Boolean;
 var
   Probe, Message, OutFile: String;
   Paths, Digests: TArrayOfString;
+  Step: TUninstallStep;
 begin
   Result := False;
   Probe := ExpandConstant('{param:PROBE|}');
@@ -694,6 +765,20 @@ begin
     if ReadManifest(ExpandConstant('{param:OLDSUMS|}'), Paths, Digests) then
       RemoveDroppedFiles(ExpandConstant('{param:ROOT|}'), Paths, Digests);
   end
+  else if Probe = 'credential' then
+  begin
+    ProbeCredentialOutput := ExpandConstant('{param:OUT|}');
+    ProbeCredentialError := StrToInt(ExpandConstant('{param:CODE|0}'));
+    if ExpandConstant('{param:POST|1}') = '1' then
+      Step := usPostUninstall
+    else
+      Step := usUninstall;
+    Message := FinishUninstall(Step, ExpandConstant('{param:CONFIRMED|1}') = '1',
+      ExpandConstant('{param:SILENTCASE|0}') = '1', ExpandConstant('{param:ROOT|}'));
+  end
+  else if Probe = 'heading' then
+    SaveStringToFile(ExpandConstant('{param:OUT|}'),
+      UninstallHeading(ExpandConstant('{param:APP|}'), ExpandConstant('{param:ROOT|}')), False)
   else if Probe = 'samepath' then
   begin
     if SamePath(ExpandConstant('{param:A|}'), ExpandConstant('{param:B|}')) then

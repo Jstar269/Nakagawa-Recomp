@@ -5,12 +5,9 @@ sets the version to package. This document does not create a Git tag, GitHub Rel
 
 ## Release version
 
-`v0.0.4` is the fourth experimental release, an interim release of the fixes landed on `main` since `v0.0.3`. Like
-`v0.0.1`, published on 2026-10-28, `v0.0.2`, published on 2026-11-08, and `v0.0.3`, published on 2026-11-15, it is
-built from an exact, reproducible, publication-clean commit on `main`, whose release manifest and player version
-read `0.0.4`. Like `v0.0.3`, `v0.0.4` is published as the portable Windows ZIP only: the Windows installer this
-guide describes is not built or attached for it.
-After it, `main` builds `0.1.0-dev` again, and the next release, [v0.1.0](RELEASE_NOTES_v0.1.0.md), follows the same procedure.
+[v0.1.0](RELEASE_NOTES_v0.1.0.md) is the first full release. It is built from an exact, reproducible,
+publication-clean commit on `main`, whose release manifest and player version read `0.1.0`. After it, `main`
+builds `0.1.1-dev`, toward v0.1.1, which follows the same procedure.
 Each release follows the procedure below and updates the supported-versions table in
 [`SECURITY.md`](../SECURITY.md#supported-versions). An older proposal for a `0.1.0-preview.1` version is withdrawn.
 
@@ -130,16 +127,30 @@ In the release commit, update every page that names the latest release (keep dow
 - `ACCESSIBILITY.md`: update the current-release and next-release sentences near the top.
 - `docs/README.md`: point the current-release and latest-notes entries to the new release, update the status table (`DRAFT` to `CURRENT`, previous release to `HISTORICAL`), and change the example tag in the "Which version is this?" banner.
 - `docs/SETUP.md` and `docs/YOUR_OWN_GAMES.md`: change the example tag in the "Which version is this?" banner.
-- `docs/index.html`: update the meta descriptions, hero status and download button; add the new release as the first row of the download table, with the `Latest` badge (version, date, size, tag link); keep the previous release's row and remove its `Latest` badge (the page fills the first row's button and outlines the rest by position, so no button is edited by hand); then update the ZIP/installer and update notes, "What's new" section, release-notes links, and next-release line.
 - `SECURITY.md`: add the new supported release row with its release-notes link, and mark the previous release superseded with no fixes.
 - `.github/ISSUE_TEMPLATE/bug_report.yml`: update the example version and placeholder in the `Version` field.
 - `.github/ISSUE_TEMPLATE/smoke_test_report.yml`: update the example version and placeholder in the `Version` field.
 - `docs/STATUS.md`: update the latest release name and its release-notes link.
-- `docs/RELEASE_NOTES_v0.0.4.md`: change `Status: CURRENT` to `Status: HISTORICAL` and link the new release notes.
-- `docs/RELEASE_NOTES_v0.0.1.md`, `docs/RELEASE_NOTES_v0.0.2.md`, `docs/RELEASE_NOTES_v0.0.3.md`: update the header's "The current release is ..." line and notes link.
+- `docs/RELEASE_NOTES_v0.1.0.md`: change `Status: CURRENT` to `Status: HISTORICAL` and link the new release notes.
+- `docs/RELEASE_NOTES_v0.0.1.md`, `docs/RELEASE_NOTES_v0.0.2.md`, `docs/RELEASE_NOTES_v0.0.3.md`, `docs/RELEASE_NOTES_v0.0.4.md`: update the header's "The current release is ..." line and notes link.
 
-After the release is published, follow the release-day steps in [`PUBLISHING.md`](PUBLISHING.md#release-day) for
-every listing outside GitHub.
+Once the release commit is frozen, give the release its own set of saved files, so later versions are tested against
+what its players have (v0.1.0 is the next to need one). In a pull request to `main`, before the release after it is cut:
+
+- Add `tests/fixtures/user_data/v<version>/` with `library.json`, `settings.json` and `input_profile.json`, written by
+  that commit's own code as [the folder's README](../tests/fixtures/user_data/README.md) describes, with every new
+  setting at a value that is not its default. Add the three rows to its table.
+- Load the set in `tests/native/test_player_state.c`, `tests/native/test_input_profile.c` and `tools/test_nk_core.py`.
+  The last one fails when a release in the table has no set or the native tests do not load it.
+
+After the release is published:
+
+- `docs/index.html`, in its own pull request that lands right after publishing, because its download links lead to the published files: update the meta descriptions, hero status and download button; add the new release as the first row of the download table, with the `Latest` badge (version, date, size, tag link); keep the previous release's row and remove its `Latest` badge (the page fills the first row's button and outlines the rest by position, so no button is edited by hand); then update the ZIP/installer and update notes, "What's new" section, release-notes links, and next-release line.
+- Move `main` to the next development version in its own pull request, before any other code lands, so that a
+  build from `main` can't be mistaken for the release. Set `NK_PLAYER_VERSION` in `src/player/ui/player_ui_nk.h`
+  and `version` in `assets/release_manifest.json` to `X.Y.Z-dev`, where `X.Y.Z` is the next release, and update
+  `tests/fixtures/nk_ui/title.golden` and the development version in `docs/STATUS.md`, `docs/SETUP.md` and this page.
+- Follow the release-day steps in [`PUBLISHING.md`](PUBLISHING.md#release-day) for every listing outside GitHub.
 
 ### Download and verify the Build L2 bundle
 
@@ -395,9 +406,11 @@ python3 tools/stage_install.py --portable-tar "$OUT/nakagawa-recomp-$VERSION-lin
   --artifact-reference "$REFERENCE" --approved-bundle "$BUNDLE"
 ```
 
+Sign its checksum file, `nakagawa-recomp-<version>-linux-x64.tar.gz.sha256`, twice as for the ZIP ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#sign-a-release)) and attach `nakagawa-recomp-<version>-linux-x64.tar.gz.sha256.minisig` and `nakagawa-recomp-<version>-linux-x64.tar.gz.sha256.minisig2` beside it: the Linux player downloads and installs an update only under both signatures, as the Windows player does ([#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)).
+
 `--archive-stage` and `--zip-stage` are the same option. The checks are the ZIP's: `SHA256SUMS.txt` is rewritten, the runtime manifest in `bin/` is verified, links, special files and `.git` are refused, and the closed archive is audited against the reference before it gets its final name. Every entry sits under one folder named after the archive (`nakagawa-recomp-<version>-linux-x64/`), so unpacking it never spreads files into the current folder; each folder has its own entry. Entries are PAX, in ordinal path order, owned by user and group 0 with no names, dated `SOURCE_DATE_EPOCH`, with mode 0755 for folders and for files that have an execute bit in the stage and 0644 for the rest; the gzip stream carries no file name and time 0. The audit holds the archive to that form: it reads the gzip stream through its CRC-32 and length trailer and refuses anything after it, and it refuses a folder that is not 0755, a file that is neither 0644 nor 0755, and a `bin/nakagawa_player` that is not 0755. An output name that is a link to another file name is refused (`PORTABLE_TAR_ALIAS`), because the top-level folder is named after the file the archive lands in. Write it on a Linux file system: on Windows the tool refuses (`PORTABLE_TAR_MODE_UNKNOWN`), because the stage's execute bits are not known there. `python tools/publish_audit.py --artifact <archive> --artifact-reference <pins>` repeats the audit on a downloaded copy.
 
-What is not there yet: the two Linux jobs have not run on a candidate, because they run only on a dispatch from `main` for a frozen candidate; the first such run is their first test, and a failure there is a defect in the job, not a reason to skip it. Without `--approved-bundle` the reference must be a separately approved pin map (the `nakagawa-release-artifact-reference` JSON above). The Linux archive has no `production_smoke` binary.
+The two Linux jobs run only on a dispatch from `main` for a frozen candidate. Both passed on the dispatch at `dcb62d987` on 2026-12-21 ([run 50882838657](https://github.com/Jstar269/nakagawa-recomp/actions/runs/50882838657)). The start check runs the staged folder with offscreen and dummy drivers, so it shows no window, sound or controller; the packed archive has its own check [below](#start-the-finished-linux-archive). A failure in a later run is a defect in the job, not a reason to skip it. Without `--approved-bundle` the reference must be a separately approved pin map (the `nakagawa-release-artifact-reference` JSON above). The Linux archive has no `production_smoke` binary.
 
 #### Start the finished Linux archive
 
@@ -515,9 +528,13 @@ silent run never shows):
    `%LOCALAPPDATA%\Nakagawa`.
 4. Delete prompts (throwaway account, Windows Sandbox or virtual machine only: this deletes `%LOCALAPPDATA%\Nakagawa`):
    tick the box and choose Uninstall; a second prompt asks again with No as the default. Answer Yes and confirm the
-   five data folders are gone.
+   five data folders (`config`, `data`, `cache`, `logs` and `saves`) are gone. Anything else in
+   `%LOCALAPPDATA%\Nakagawa` stays, such as a factory-reset backup (`<folder>-backup-<time>`), and so does that folder
+   while it holds anything. One of the five that is a junction or symbolic link stays too: nothing is deleted through
+   a link. Data outside that folder stays as well; [the setup guide](SETUP.md#install-update-and-uninstall-windows)
+   lists where it can be.
 5. Uninstall while the player runs: Retry/Cancel appears and nothing is removed until the player is closed.
-6. The SmartScreen text on first run matches the release notes.
+6. The SmartScreen text on first run matches [the first-game guide](FIRST_GAME.md#3-extract-and-start).
 
 The installer is not Authenticode-signed, so Windows SmartScreen may warn on first run; say so in the release
 notes. Attach the installer and its `.sha256`; signing the `.sha256` is optional, because the player never
@@ -626,27 +643,39 @@ if ($LASTEXITCODE -ne 0) { throw 'Publication audit (self-consistency) failed.' 
 
 The policy agreed on [#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285), implemented by the package script above:
 
-- **Corresponding source ships with the release, not as a written offer.** The prerequisite source archive holds, for every bundled prerequisite, the source it was built from: the MSYS2 source package (`*.src.tar.zst`, with the PKGBUILD, the MSYS2 patches and the upstream source tarballs) of each MSYS2 package's pkgbase at the pinned version, the python.org source release of CPython, and the upstream source release of each third-party library built into the CPython runtime (below). It is published next to the ZIP in the same release.
+- **Corresponding source ships with the release, not as a written offer.** The prerequisite source archive holds, for every bundled prerequisite, the source it was built from: the MSYS2 source package (`*.src.tar.zst`, with the PKGBUILD, the MSYS2 patches and the upstream source tarballs) of each MSYS2 package's pkgbase at the pinned version, the python.org source release of CPython, and the exact source inputs for CPython's Windows runtime libraries (below). It is published next to the ZIP in the same release.
 - **Every bundled package is covered**, not only the copyleft ones, so no licence classification decides what ships.
 - **Pins.** Each source is pinned by URL, size and SHA-256 in the `sources` list of `assets/prereq_manifest.json`, and each artifact names its entry in `source`. The MSYS2 source pins come from files whose detached package signatures (`.sig`) verified with `gpgv` against the official MSYS2 keyring; `signing_key_fingerprint` records the key. The CPython pin is python.org's release-file SHA-256, the method used for the embeddable runtime; each runtime library's `sha256_source` records how its pin was checked. Staging refuses an artifact without a pinned source (`SOURCE_UNPINNED`) and a source whose version differs from its artifact's (`SOURCE_VERSION_MISMATCH`), so a prerequisite update changes the artifact pin and its source pin together in one pull request.
 - **Documentation.** The GFDL-licensed manuals in `share/doc`, `share/info` and `share/man` are not needed to build, so the staged tree does not carry them; the source archive holds the full upstream documentation. Every package's licence and copying files stay in `prereqs/notices`, including the ones a package keeps only under `share/doc`, such as MPFR's `COPYING.LESSER`. Five MSYS2 packages carry no licence file in their binary package (`cc-libs`, `gmp`, `isl`, `mpc`, `windows-default-manifest`): staging copies the licence files named in their `source_notices`, each pinned by member path, size and SHA-256, out of their pinned source packages into `prereqs/notices/<artifact>/sources/`. `windows-default-manifest` has no licence file at all; its PKGBUILD, which declares `license=('custom:Public Domain')`, is copied instead. `prereqs/notices/SOURCES.txt`, the same text as the archive's `SOURCES.txt`, names each artifact's source file with its size and SHA-256.
-- **Network.** Only these maintainer staging commands download: the binaries and MSYS2 sources from the hosts of the per-user download (`www.python.org`, `repo.msys2.org`), and the runtime libraries' sources from their official hosts (`github.com`, `www.sqlite.org`, `sourceware.org`, `www.bytereef.org`). The player never passes them, and a release with `prereqs/` makes no connection ([`SETUP.md`](SETUP.md#network-use)).
+- **Network.** The maintainer staging commands use `www.python.org` and `repo.msys2.org` for the pinned
+  artifacts and their primary source archives. The CPython Windows library sources come from `github.com`,
+  which redirects tag archive downloads to `codeload.github.com`. A release with `prereqs/` makes no
+  connection ([`SETUP.md`](SETUP.md#network-use)).
 
-The CPython 3.15.2 embeddable runtime contains third-party libraries besides CPython itself. Their versions come from CPython's `PCbuild/get_externals.bat` and were checked against the shipped binaries' version resources and strings:
+The CPython 3.15.3 AMD64 embeddable package uses the source tags listed in
+[CPython's Windows build script](https://github.com/python/cpython/blob/v3.15.3/PCbuild/get_externals.bat).
+Each source archive matches the SHA-256 in both the
+[embeddable package SBOM](https://www.python.org/ftp/python/3.15.3/python-3.15.3-embed-amd64.zip.spdx.json)
+and CPython's `Misc/externals.spdx.json`.
 
-| Library | Version | In the runtime | Source pinned from | Checked by |
-| --- | --- | --- | --- | --- |
-| OpenSSL | 3.5.9 | `libcrypto-3.dll`, `libssl-3.dll` | `github.com/openssl/openssl` release | upstream `.sha256` file and GitHub asset digest |
-| libffi | 3.4.4 | `libffi-8.dll` | `github.com/libffi/libffi` release | none published; SHA-256 at retrieval |
-| SQLite | 3.53.4 | `sqlite3.dll` | `www.sqlite.org` amalgamation | `sqlite3.c` SHA3-256 and source ID from the release log, source ID in the DLL |
-| bzip2 | 1.0.8 | `_bz2.pyd` | `sourceware.org` | identical to the tarball in the signature-verified MSYS2 `mingw-w64-bzip2` source package |
-| XZ Utils | 5.8.1 | `_lzma.pyd` | `github.com/tukaani-project/xz` release | maintainer's detached signature (`gpgv`) |
-| zlib-ng | 2.2.4 | `python315.dll` | `github.com/zlib-ng/zlib-ng` tag archive | none published (no release tarball); SHA-256 at retrieval |
-| Zstandard | 1.5.7 | `_zstd.pyd` | `github.com/facebook/zstd` release | upstream `.sha256` file; identical to the MSYS2 `mingw-w64-zstd` source package's tarball |
-| mpdecimal | 4.0.0 | `_decimal.pyd` | `www.bytereef.org` | SHA-256 on the upstream download page |
-| libtommath (Tcl 9.0.4) | 1.3.0 as carried in Tcl | `libtommath.dll` | `github.com/tcltk/tcl` release | GitHub asset digest; the DLL is Tcl's prebuilt `libtommath/win64/libtommath.dll`, byte-identical once the PSF signature is removed |
+| Library | CPython source tag | In the runtime |
+| --- | --- | --- |
+| OpenSSL | `openssl-3.5.10` | `libcrypto-3.dll`, `libssl-3.dll` |
+| libffi | `libffi-3.4.4` | `libffi-8.dll` |
+| SQLite | `sqlite-3.53.4.0` | `sqlite3.dll` |
+| bzip2 | `bzip2-1.0.8` | `_bz2.pyd` |
+| XZ Utils | `xz-5.8.1.1` | `_lzma.pyd` |
+| zlib-ng | `zlib-ng-2.2.5` | `python315.dll` |
+| Zstandard | `zstd-1.6.0` | `_zstd.pyd` |
+| mpdecimal | `mpdecimal-4.0.0` | `_decimal.pyd` |
+| LibTomMath | `tcl-9.0.5.0` | `libtommath.dll` |
 
-Libraries that CPython's own source tree carries (Expat, HACL*, mimalloc) are in the CPython source release. Each library's licence file is copied into `prereqs/notices/cpython-embed-amd64/sources/`; SQLite's source carries a public-domain blessing instead of a licence file. Staging refuses a runtime library that no pinned source accounts for (`BUNDLE_SOURCE_UNACCOUNTED`), a pinned library the runtime no longer ships (`BUNDLE_SOURCE_DRIFT`), and a library pin not re-checked against the current CPython version (`SOURCE_VERSION_MISMATCH`).
+The CPython source release covers libraries CPython carries in its own tree, including Expat 2.11.0, HACL*
+and mimalloc. The pinned licence files, including Expat's `COPYING` and the LibTomMath licence from the Tcl
+archive, go into `prereqs/notices/cpython-embed-amd64/sources/`. The SQLite amalgamation carries a public-domain
+blessing. Staging refuses a runtime library that no pinned source accounts for (`BUNDLE_SOURCE_UNACCOUNTED`),
+a pinned library absent from the runtime (`BUNDLE_SOURCE_DRIFT`), and a library pin tied to a different CPython
+version (`SOURCE_VERSION_MISMATCH`).
 
 The Microsoft Visual C++ runtime (`vcruntime140.dll`, `vcruntime140_1.dll`) has no public source. It is redistributed under the terms python.org ships with the runtime, the section "Additional Conditions for this Windows binary build" of `prereqs/notices/cpython-embed-amd64/LICENSE.txt`; staging refuses a runtime whose notice lacks that section (`BUNDLE_NOTICE_MISSING`), and `SOURCES.txt` names both files under "No public source".
 
@@ -699,7 +728,8 @@ the Linux archive, add its `.tar.gz` and `.tar.gz.sha256` files as well (see
 
 For Android, add `$Apk` and `"$Apk.sha256"`, where `$Apk` names the signed Android package.
 Check the list before signing the checksums. Check it again with `"$Zip.sha256.minisig"` and
-`"$Zip.sha256.minisig2"` and, for Android, `"$Apk.sha256.minisig"` and `"$Apk.sha256.minisig2"`.
+`"$Zip.sha256.minisig2"`, for the Linux archive its `.tar.gz.sha256.minisig` and `.tar.gz.sha256.minisig2`,
+and, for Android, `"$Apk.sha256.minisig"` and `"$Apk.sha256.minisig2"`.
 Do both checks before attaching files to a release. The check validates names only.
 `tools/test_stage_install.py` keeps the rule from drifting.
 
@@ -716,6 +746,18 @@ recording's executable and uses the unpaced deterministic clock. For frame-deliv
 repeat the qualified inputs from the same starting state with normal real-time pacing. Verify
 both landmarks each time, in Authentic and in Ace where the title has a timing package. Use the
 [guarded benchmark runs from #2574, stage 4](https://github.com/Jstar269/Nakagawa-Recomp/issues/2574).
+
+One command does the paced runs. Prepare its
+[private plan](DEBUGGING.md#the-release-baseline-in-one-command-2750) before release day, and check it
+against the candidate without `--baseline-out`. Then leave the PC idle and start:
+
+```powershell
+python tools/perf_attribution.py --release-baseline <private plan.json> --candidate <full candidate commit> `
+    --baseline-out <private folder>
+```
+
+It refuses an invalid run by name, repeats it where that can help, and prints the table rows for the compatibility
+document and the lines for the release notes. Each row says how many runs were refused. The replay check of both landmarks above stays a separate step.
 
 For each title and mode, match the flip observations and wall-clock intervals from the same
 paced run to both guarded edges. Preserve the order of events that share a VBlank. The ordered

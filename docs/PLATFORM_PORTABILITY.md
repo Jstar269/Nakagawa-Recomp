@@ -34,10 +34,13 @@ caller:
   pickers and their filters, showing a folder in the file manager, the window icon, and every
   message box, which `SR_WINDOW_HIDDEN` sends to standard error instead of the desktop
   (`tools/test_platform_seam.py` refuses a message box opened anywhere else).
+- `src/player/ui/player_ui_access.c` gives the launcher to the host's screen reader
+  ([#2748](https://github.com/Jstar269/nakagawa-recomp/issues/2748)): Windows' UI Automation. On every other host
+  `player_ui_access_create` returns NULL and the launcher runs without it.
 - Feature capabilities are asked, not inferred from the host: `package_builder_toolchain_download_available()`
   and `nk_update_install_supported()`.
 - User-facing text that names a host's own tools or folders takes an `NkHostKind`
-  (`player_data_dir_unavailable_text`, `player_folder_open_failure_hint`,
+  (`player_data_dir_unavailable_text`, `player_folder_open_failure_hint`, `player_build_tool_missing_text`,
   `player_launcher_unavailable_message_for_host`), so every host's words compile and are tested on
   every host.
 
@@ -55,6 +58,25 @@ input-profile and title-manifest writers do the same), and the file-local UTF-8 
 primitives that `nk_platform.h` lists for units built without the platform layer. The
 `settings.json` writer is on the seam: it uses `nk_platform_sync_file` and `nk_rename_utf8`.
 The `ALLOWLIST` in `tools/test_platform_seam.py` holds the complete list, with each reason.
+
+### Device form (#5109)
+
+Beside the host kind, `nk_platform_device_form()` says what kind of device the player runs on: desktop, handheld,
+phone or tablet, TV, or unknown. A Steam Deck is a Linux PC to the host kind, and a phone and a TV box are both
+Android. The answer is decided once, from what the system reports locally: on Linux the DMI board vendor and
+product name in `/sys/devices/virtual/dmi/id/` (Valve's `Jupiter` and `Galileo` are the Steam Deck), and Steam's
+own `SteamDeck=1` on any desktop system; on Android `NK_ANDROID_DEVICE_FORM` from the launcher (`tv`), else a phone
+or tablet. Nothing is sent anywhere. The rule is `nk_device_form_from`, inline in `nk_platform.h`, so it compiles and
+is tested on every host (`shared-helpers-selftest`). Unknown keeps today's behaviour.
+
+Today it names a handheld or TV beside the system in a compatibility report (`player_platform_name`). The plan,
+one small change at a time:
+
+1. the Android launcher sets `NK_ANDROID_DEVICE_FORM=tv` from `UiModeManager` (leanback devices);
+2. Windows handhelds from their SMBIOS strings, read by the Windows backend;
+3. defaults by form: UI scale, whether touch controls show, and whether controller or keyboard hints lead;
+4. wording: "this PC" on a desktop and "this device" elsewhere, from the form instead of one string pair per system;
+5. the updater's choice of release file, where a form needs its own.
 
 ## Port steps and status
 
@@ -157,8 +179,8 @@ POSIX shell with devkitARM, 3dstools and the pinned PSPDEV installed. The Make v
 `LITE_CTRU` and `LITE_SDL_PREFIX` select the target SDK libraries; `DEVKITPRO` locates devkitARM
 and the 3dstools. `mk/lite_3ds.mk` defaults them to the libctru 2.7.1 prefix and the 3DS build of
 SDL 3.4.22 (the `sdk/libctru-2.7.1-prefix` and `sdk/sdl3-3ds-3.4.22-ctru2.7.1` folders under
-`build/lite-3ds`). The SDL pins differ by host: the Windows MSYS2 package is 3.4.20-1
-(`assets/prereq_manifest.json`), and the Linux source builds and the 3DS prefix are 3.4.22.
+`build/lite-3ds`). The Windows MSYS2 package is SDL 3.4.22-1 (`assets/prereq_manifest.json`). The Linux source builds and
+3DS prefix use SDL 3.4.22.
 The SDL prefix needs its `include` and `lib` directories, and the libctru prefix supplies the
 SMDH icon (`default_icon.png`).
 
@@ -523,8 +545,8 @@ ICD and run the GPU capture, coherence and texture scaling selftests).
 The Windows and Linux SDK probes, run on SDL 3.4.20 (the pin on both hosts when they ran),
 established hidden Vulkan, desktop GL and GLES context creation on the development hosts. They
 establish context feasibility. The Linux pin has since moved to SDL 3.4.22
-([#3531](https://github.com/Jstar269/nakagawa-recomp/pull/3531)) and the Windows MSYS2 pin is
-still 3.4.20-1; this page records no repeat of the probes on 3.4.22.
+([#3531](https://github.com/Jstar269/nakagawa-recomp/pull/3531)) and the Windows MSYS2 pin
+has moved to 3.4.22-1. The recorded probe results apply to 3.4.20.
 The local Vulkan control is revision-bound. Compare each seam candidate with its own unchanged base.
 A context, host-suite pass or emulator frame does not establish another backend's raster
 correctness, physical performance, or hosted acceptance.
@@ -604,7 +626,7 @@ The executable links no `libavcodec` shared library.
    - Targets `nakagawa_core` (STATIC), `test_core_catalog` (EXECUTABLE), and `nakagawa_player` (EXECUTABLE).
    - Validated on Windows 11 with MinGW GCC 16.1.0 (`-Wall -Wextra -Werror` zero warnings) when
      this was added ([#168](https://github.com/Jstar269/nakagawa-recomp/pull/168)). The pinned
-     toolchain is now GCC 16.2.0-6 (`assets/prereq_manifest.json`); this line is a record of that
+     toolchain is now GCC 16.2.0-7 (`assets/prereq_manifest.json`); this line is a record of that
      run, not of the current pin.
    - Validated on Ubuntu 24.04 via WSL (`gcc 13.3.0`, CTest 100% pass).
 
