@@ -7515,6 +7515,8 @@ static int coherence_run_points(void) {
     uint16_t *gpu_z = (uint16_t *)malloc(FB_W * FB_H * 2u);
     if (!gpu_out || !sw_out || !gpu_z) { free(gpu_out); free(sw_out); free(gpu_z); return 0; }
     GeState saved = *s_ge;
+    const int ace = g_ace_on;
+    g_ace_on = 0;                /* every point is compared with ge.c: a PSP's texels, in a run with the twin too (psp_exact) */
     int ok = 1, max_linear = 0, max_modulated = 0;
     unsigned differing = 0, min_drawn = UINT32_MAX, clear_writes = 0;
     for (int kind = 0; kind < PTP_KINDS && ok; kind++) {
@@ -7652,6 +7654,8 @@ static int coherence_run_points(void) {
         coherence_reset_targets();
     }
     if (ok) ok = ptp_identity(base);
+    g_ace_on = ace;
+    s_tmpl_ok = 0;
     coherence_reset_targets();
     free(gpu_out); free(sw_out); free(gpu_z);
     *s_ge = saved;
