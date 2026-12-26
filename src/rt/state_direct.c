@@ -288,6 +288,35 @@ static const uint32_t k_held_imports[] = {
     0xeca32a99u, /* sceAtracIsSecondBufferNeeded */
     0xe88f759bu, /* sceAtracGetInternalErrorInfo */
     0x231fc6b7u, /* _sceAtracGetContextAddress */
+    0x8125221du, /* sceKernelCreateMbx */
+    0x86255adau, /* sceKernelDeleteMbx */
+    0xe9b3061eu, /* sceKernelSendMbx */
+    0x18260574u, /* sceKernelReceiveMbx */
+    0xf3986382u, /* sceKernelReceiveMbxCB */
+    0x0d81716au, /* sceKernelPollMbx */
+    0x87d4dd36u, /* sceKernelCancelReceiveMbx */
+    0xa8e8c846u, /* sceKernelReferMbxStatus */
+    0x60107536u, /* sceKernelDeleteLwMutex */
+    0x7cff8cf3u, /* _sceKernelLockLwMutex */
+    0x31327f19u, /* _sceKernelLockLwMutexCB */
+    0xdc692ee3u, /* sceKernelTryLockLwMutex */
+    0x37431849u, /* sceKernelTryLockLwMutex_600 */
+    0x71040d5cu, /* _sceKernelTryLockLwMutex */
+    0x15b6446bu, /* sceKernelUnlockLwMutex */
+    0xbeed3a47u, /* _sceKernelUnlockLwMutex */
+    0xb7d098c6u, /* sceKernelCreateMutex */
+    0xf8170fbeu, /* sceKernelDeleteMutex */
+    0xb011b11fu, /* sceKernelLockMutex */
+    0x5bf4dd27u, /* sceKernelLockMutexCB */
+    0x0ddcd2c9u, /* sceKernelTryLockMutex */
+    0x6b30100fu, /* sceKernelUnlockMutex */
+    0x87d9223cu, /* sceKernelCancelMutex */
+    0xa9c2cb9au, /* sceKernelReferMutexStatus */
+    0x19cff145u, /* sceKernelCreateLwMutex */
+    0xbea46419u, /* sceKernelLockLwMutex */
+    0x1fc64e09u, /* sceKernelLockLwMutexCB */
+    0xc1734599u, /* sceKernelReferLwMutexStatus */
+    0x4c145944u, /* sceKernelReferLwMutexStatusByID */
 };
 
 static uint32_t s_other_nid;      /* the first import called outside the list */
@@ -354,6 +383,14 @@ static const struct {
     {0x4a9e5e29u, SR_PARK_UMD_CB}, /* sceUmdWaitDriveStatCB */
     {0xc6183d47u, SR_PARK_UMD_ACTIVATE}, /* sceUmdActivate */
     {0x6a8c3cd5u, SR_PARK_ATRAC}, /* sceAtracDecodeData */
+    {0x18260574u, SR_PARK_MBX}, /* sceKernelReceiveMbx */
+    {0xf3986382u, SR_PARK_MBX}, /* sceKernelReceiveMbxCB */
+    {0xb011b11fu, SR_PARK_MUTEX}, /* sceKernelLockMutex */
+    {0x5bf4dd27u, SR_PARK_MUTEX}, /* sceKernelLockMutexCB */
+    {0xbea46419u, SR_PARK_LWMUTEX}, /* sceKernelLockLwMutex */
+    {0x1fc64e09u, SR_PARK_LWMUTEX}, /* sceKernelLockLwMutexCB */
+    {0x7cff8cf3u, SR_PARK_LWMUTEX}, /* _sceKernelLockLwMutex */
+    {0x31327f19u, SR_PARK_LWMUTEX}, /* _sceKernelLockLwMutexCB */
 };
 
 static int import_continues(uint32_t nid, SrParkWait wait) {
@@ -393,6 +430,15 @@ static void finish_import(CpuState *s, uint32_t nid) {
     case SR_PARK_VPL:
     case SR_PARK_VPL_GRANTED:
         result = hle_vpl_wait_restored(s, nid == 0xec0a693fu);
+        break;
+    case SR_PARK_MBX:
+        result = hle_mbx_wait_restored(s, nid == 0xf3986382u);
+        break;
+    case SR_PARK_MUTEX:
+        result = hle_mutex_wait_restored(s, nid == 0x5bf4dd27u);
+        break;
+    case SR_PARK_LWMUTEX:
+        result = hle_lwmutex_wait_restored(s, nid == 0x1fc64e09u || nid == 0x31327f19u);
         break;
     case SR_PARK_ATRAC:
         result = hle_atrac_decode_restored();
@@ -662,7 +708,7 @@ static const NkStateExporter k_exporters[] = {
     {"CPU ", "registers", 1u, cpu_save, cpu_load, NULL},
     {NKSTATE_PAGES_TAG, "guest memory", NKSTATE_PAGES_VERSION, pages_save, pages_load, NULL},
     {"KERN", "kernel object ids and the user partition", 1u, walk_save, walk_load, &s_kernel_walk},
-    {"SYNC", "semaphores, event flags and message pipes", 1u, walk_save, walk_load, &s_sync_walk},
+    {"SYNC", "semaphores, event flags, message pipes, mutexes and mailboxes", 1u, walk_save, walk_load, &s_sync_walk},
     {"POOL", "memory pools", 1u, walk_save, walk_load, &s_pool_walk},
     {"CALB", "callbacks", 1u, walk_save, walk_load, &s_callback_walk},
     {"FILE", "files", 1u, walk_save, walk_load, &s_file_walk},
@@ -845,7 +891,7 @@ void sr_direct_state_install(void) {
     sr_hle_init();   /* before a load: the first import must find nothing left to set up */
     sr_resume_import = finish_import;
     sr_sched_resume_thread = resume_thread;
-    static const SrWaitDetach policies[] = {hle_msg_pipe_detach, hle_vpl_detach, hle_volatile_detach, NULL};
+    static const SrWaitDetach policies[] = {hle_msg_pipe_detach, hle_vpl_detach, hle_volatile_detach, hle_mutex_detach, NULL};
     sr_sched_state_detach = policies;
     if (s_config.save_path) {
         const char *skip = getenv("SR_DIRECT_STATE_SKIP");

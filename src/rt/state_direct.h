@@ -22,7 +22,7 @@
  *   - Host state the exporters do not hold is changed only by imports. So the mode notes every
  *     import from the first instruction on, and a program that has called one outside the list in
  *     state_direct.c, whose handlers touch nothing but exported state, is refused by that import's
- *     name. A movie, a mutex, an open Memory Stick file: each refuses until it has an exporter.
+ *     name. A movie, a VTimer, an open Memory Stick file: each refuses until it has an exporter.
  *   - A setting that decides what a held import does (SR_GE_TIMING, the software GE's bisecting
  *     switches, the clock's slice) is held too, and a load under another one is refused by name.
  *   - A load checks the whole file first, then each segment, then that each segment saves back to
@@ -123,6 +123,9 @@ typedef enum SrParkWait {
     SR_PARK_VPL,      /* sceKernelAllocateVpl[CB]: hle_vpl_wait_restored */
     SR_PARK_VPL_GRANTED, /* that call's memory went to others, who run; words[1] is its wait record */
     SR_PARK_VOLATILE, /* sceKernelVolatileMemLock: hle_volatile_wait_restored */
+    SR_PARK_MBX,      /* sceKernelReceiveMbx[CB]: hle_mbx_wait_restored */
+    SR_PARK_MUTEX,    /* sceKernelLockMutex[CB]: hle_mutex_wait_restored */
+    SR_PARK_LWMUTEX,  /* sceKernelLockLwMutex[CB]; words[1] is its id: hle_lwmutex_wait_restored */
     SR_PARK_IO_READ,  /* sceIoRead, the drive's time; words: the answer, when it began: hle_io_read_restored */
     SR_PARK_UMD,      /* sceUmdWaitDriveStat[WithTimer]: hle_umd_wait_restored */
     SR_PARK_UMD_CB,   /* sceUmdWaitDriveStatCB: hle_umd_wait_cb_restored */
@@ -220,6 +223,12 @@ uint32_t hle_msg_pipe_restored(CpuState *s, int is_send, int is_cb);
 int hle_msg_pipe_detach(SrWaitHandle invocation, uint32_t object);
 /* hle_kernel_thread.c: the rest of sceKernelDelayThreadCB and sceKernelDelaySysClockThreadCB. */
 uint32_t hle_delay_cb_restored(void);
+/* `count` items of a host array for a walk: saved, or put into a new array with room for `room`. */
+void *hle_state_array(SrStateIo *io, void *items, uint64_t count, uint64_t room, size_t item_size);
+uint32_t hle_mbx_wait_restored(CpuState *s, int is_cb);
+uint32_t hle_mutex_wait_restored(CpuState *s, int is_cb);
+uint32_t hle_lwmutex_wait_restored(CpuState *s, int is_cb);
+int hle_mutex_detach(SrWaitHandle invocation, uint32_t uid);
 /* hle_kernel_memory.c: the pools, the memory blocks and the volatile region's lock, and their waits. */
 void hle_pool_state_walk(SrStateIo *io);
 uint32_t hle_fpl_wait_restored(CpuState *s, int is_cb);

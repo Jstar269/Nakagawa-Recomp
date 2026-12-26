@@ -3180,7 +3180,7 @@ DIRECT_IMPORTS = (
                           ("sceKernelSendMsgPipe", 0x876DBFAD), ("sceKernelSendMsgPipeCB", 0x7C41F2C2),
                           ("sceKernelReceiveMsgPipe", 0x74829B76), ("sceKernelReceiveMsgPipeCB", 0xFBFA697D),
                           ("sceKernelTrySendMsgPipe", 0x884C9F90), ("sceKernelTryReceiveMsgPipe", 0xDF52098F),
-                          ("sceKernelCreateVpl", 0x56C039B5), ("sceKernelCreateMutex", 0xB7D098C6))),
+                          ("sceKernelCreateVpl", 0x56C039B5), ("sceKernelCreateVTimer", 0x20FFF560))),
     ("sceAudio", (("sceAudioChReserve", 0x5EC81C55), ("sceAudioOutputBlocking", 0x136CAF51),
                   ("sceAudioOutputPannedBlocking", 0x13F592BC), ("sceAudioGetChannelRestLength", 0xB011922F),
                   ("sceAudioOutput2Reserve", 0x01562BA3), ("sceAudioOutput2OutputBlocking", 0x2D53F36E),
@@ -3297,6 +3297,21 @@ DIRECT_IMPORTS += (
         ("sceAtracGetSecondBufferInfo", 0x83E85EA0), ("sceAtracEndEntry", 0xD5C28CC0),
         ("sceAtracIsSecondBufferNeeded", 0xECA32A99), ("sceAtracGetInternalErrorInfo", 0xE88F759B),
         ("_sceAtracGetContextAddress", 0x231FC6B7))),
+    ("ThreadManForUser", (("sceKernelCreateMbx", 0x8125221D), ("sceKernelDeleteMbx", 0x86255ADA),
+        ("sceKernelSendMbx", 0xE9B3061E), ("sceKernelReceiveMbx", 0x18260574),
+        ("sceKernelReceiveMbxCB", 0xF3986382), ("sceKernelPollMbx", 0x0D81716A),
+        ("sceKernelCancelReceiveMbx", 0x87D4DD36), ("sceKernelReferMbxStatus", 0xA8E8C846),
+        ("sceKernelDeleteLwMutex", 0x60107536), ("sceKernelCreateMutex", 0xB7D098C6),
+        ("sceKernelDeleteMutex", 0xF8170FBE), ("sceKernelLockMutex", 0xB011B11F),
+        ("sceKernelLockMutexCB", 0x5BF4DD27), ("sceKernelTryLockMutex", 0x0DDCD2C9),
+        ("sceKernelUnlockMutex", 0x6B30100F), ("sceKernelCancelMutex", 0x87D9223C),
+        ("sceKernelReferMutexStatus", 0xA9C2CB9A), ("sceKernelCreateLwMutex", 0x19CFF145),
+        ("sceKernelReferLwMutexStatus", 0xC1734599), ("sceKernelReferLwMutexStatusByID", 0x4C145944))),
+    ("Kernel_Library", (("_sceKernelLockLwMutex", 0x7CFF8CF3), ("_sceKernelLockLwMutexCB", 0x31327F19),
+        ("sceKernelTryLockLwMutex", 0xDC692EE3), ("sceKernelTryLockLwMutex_600", 0x37431849),
+        ("_sceKernelTryLockLwMutex", 0x71040D5C), ("sceKernelUnlockLwMutex", 0x15B6446B),
+        ("_sceKernelUnlockLwMutex", 0xBEED3A47), ("sceKernelLockLwMutex", 0xBEA46419),
+        ("sceKernelLockLwMutexCB", 0x1FC64E09))),
 )
 V0, S2 = 2, 18
 
@@ -3457,7 +3472,9 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
                                   "send_moved", "send_timeout", "receive_sum", "receive_moved", "receive_timeout",
                                   "player_id", "speaker_id", "caller_id", "call_sum", "own", "own_thread",
                                   "feed_sum", "feed_moved", "give_timeout",
-                                  "pool_a", "pool_b", "pool_c", "pool_d", "pool_timeout", "pool_sum", *(f"feed_{word}" for word in range(11)),
+                                  "pool_a", "pool_b", "pool_c", "pool_d", "pool_timeout", "pool_sum",
+                                  "drive_callback", *(f"lock_{word}" for word in range(8)),
+                                  *(f"packet_{word}" for word in range(8)), *(f"feed_{word}" for word in range(11)),
                                   "reader_id", "file", "file_sum",
                                   "singer_id", "chorus_id", "song_file", "song", "song_samples", "song_end",
                                   "song_left", "song_at", "song_room", "song_offset", "song_sum", "chorus_track",
@@ -3490,7 +3507,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
         _PrxSection(".rodata.sceNid", 1, 2, nids, config - nids, 4),
         _PrxSection(".data", 1, 3, config, end - config, 4),
     )
-    return bytes(data), offsets, sections, relocations, end + 768
+    return bytes(data), offsets, sections, relocations, end + 896
 
 
 def _direct_code(at: dict[str, int]) -> _Assembler:
@@ -3519,9 +3536,9 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         asm.emit(_i(0x2B, S1, T0, shared(name)))
 
     def own_callback(owner: str) -> None:
-        asm.li(A0, BASE + DIRECT_DATA_VADDR + at[owner])
+        asm.li(A0, BASE + DIRECT_DATA_VADDR + at[owner if owner in DIRECT_CALLBACK_OWNERS else "caller"])
         asm.la(A1, "callback")
-        asm.call("sceKernelCreateCallback", _i(0x09, ZERO, A2, 1 + DIRECT_CALLBACK_OWNERS.index(owner)))
+        asm.call("sceKernelCreateCallback", _i(0x09, ZERO, A2, 1 + (*DIRECT_CALLBACK_OWNERS, "drive").index(owner)))
         asm.emit(_i(0x2B, S1, V0, shared(f"{owner}_callback")))
 
     def pipe_call(call: str, pipe: str, buffer: str, size: int, mode: int, moved: str, timeout: str | None) -> None:
@@ -3580,8 +3597,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.branch(0x05, T0, T1, "threads")
     asm.li(A0, BASE + DIRECT_DATA_VADDR + at["worker"])
     asm.move(A1, ZERO)
-    asm.move(A2, ZERO)
-    asm.call("sceKernelCreateMutex", _r(ZERO, ZERO, A3, 0, 0x21))
+    asm.call("sceKernelCreateVTimer")
     asm.label("threads")
     asm.emit(_i(0x23, S1, T0, shared("mode")), _i(0x09, ZERO, T1, DIRECT_MODE_OPEN_FILE))
     asm.branch(0x05, T0, T1, "started")
@@ -4026,6 +4042,30 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         asm.epilogue(S1)
 
     pool_waiter("fixed", ("sceKernelAllocateFpl", 0, 40000, "pool_c"), ("sceKernelAllocateFplCB", 0, 0, "pool_d"))
+    pool_waiter("mailman", ("sceKernelReceiveMbx", 0, 40000, "pool_c"), ("sceKernelReceiveMbxCB", 0, 0, "pool_d"),
+                ("sceKernelReceiveMbx", 0, 0, "pool_c"))
+
+    def locker(label: str, lightweight: bool, first: str, second: str, unlock: str) -> None:
+        """A thread that takes the caller's mutex twice, first with a limit, and keeps it for a while."""
+        asm.label(label)
+        asm.prologue(S1)
+        shared_base(S1)
+        for call, limit in ((first, 40000), (second, 0)):
+            for name, count in ((call, True), ("sceKernelDelayThread", False), (unlock, True)):
+                if not count:
+                    asm.call(name, _i(0x09, ZERO, A0, 400))
+                    continue
+                asm.li(T0, limit)
+                asm.emit(_i(0x2B, S1, T0, shared("pool_timeout")),
+                         _i(0x09, S1, A0, shared("lock_0")) if lightweight else _i(0x23, S1, A0, shared("own")),
+                         _i(0x09, ZERO, A1, 1))
+                asm.call(name, _i(0x09, S1, A2, shared("pool_timeout")) if limit else _r(ZERO, ZERO, A2, 0, 0x21))
+                add_answer("pool_sum", "pool_timeout")
+        asm.move(V0, ZERO)
+        asm.epilogue(S1)
+
+    locker("mutex_locker", False, "sceKernelLockMutex", "sceKernelLockMutexCB", "sceKernelUnlockMutex")
+    locker("light_locker", True, "sceKernelLockLwMutex", "sceKernelLockLwMutexCB", "sceKernelUnlockLwMutex")
     pool_waiter("variable", ("sceKernelAllocateVpl", 0x200, 40000, "pool_c"),
                 ("sceKernelAllocateVplCB", 0x180, 0, "pool_d"))
 
@@ -4162,11 +4202,13 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.label("drive")
     asm.prologue(S1)
     shared_base(S1)
-    for call, limit in (("sceUmdWaitDriveStatWithTimer", 600), ("sceUmdWaitDriveStatCB", 500),
+    own_callback("drive")
+    for call, limit in (("sceUmdWaitDriveStatWithTimer", 600), ("sceUmdWaitDriveStatCB", 9000),
                         ("sceUmdWaitDriveStatCB", 0), ("sceUmdWaitDriveStat", 0)):
         asm.emit(_i(0x09, ZERO, A0, 0x20))
         asm.call(call, _i(0x09, ZERO, A1, limit))
         add_answer("file_sum")
+    asm.call("sceKernelDeleteCallback", _i(0x23, S1, A0, shared("drive_callback")))
     asm.move(V0, ZERO)
     asm.epilogue(S1)
 
@@ -4284,6 +4326,35 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
             (("__sceSasSetPause", 8, 0), ("__sceSasSetKeyOff", 3), ("__sceSasSetSteepWave", 4, 1),
              ("__sceSasSetTrianglarWave", 4, 1), ("__sceSasSetVoiceATRAC3", 4, 0),
              ("__sceSasConcatenateATRAC3", 4, info, 0), ("__sceSasUnsetATRAC3", 4)))),
+        # The other thread is stronger: it runs whenever the caller gives up the mutex.
+        (("own = sceKernelCreateMutex", "'caller", 0x300, 0, 0), ("sceKernelLockMutex", "own", 1, 0),
+         ("sceKernelTryLockMutex", "own", 1),
+         ("own_thread = sceKernelCreateThread", "'caller", "code:mutex_locker", 0x1B, 0x1000, 0, 0),
+         ("sceKernelStartThread", "own_thread", 0, 0), ("sceKernelDelayThread", 900),
+         ("sceKernelReferMutexStatus", "own", info, "size 60"), ("sceKernelUnlockMutex", "own", 2),
+         ("sceKernelLockMutexCB", "own", 1, 0), ("sceKernelDelayThread", 900), ("sceKernelUnlockMutex", "own", 1),
+         ("sceKernelLockMutex", "own", 1, 0), ("sceKernelCancelMutex", "own", 0, info), ("sceKernelDeleteMutex", "own"),
+         ("sceKernelTerminateDeleteThread", "own_thread")),
+        (("sceKernelCreateLwMutex", "&lock_0", "'caller", 0x300, 0, 0), ("_sceKernelLockLwMutex", "&lock_0", 1, 0),
+         ("sceKernelTryLockLwMutex", "&lock_0", 1), ("sceKernelTryLockLwMutex_600", "&lock_0", 1),
+         ("_sceKernelTryLockLwMutex", "&lock_0", 1),
+         ("own_thread = sceKernelCreateThread", "'caller", "code:light_locker", 0x1B, 0x1000, 0, 0),
+         ("sceKernelStartThread", "own_thread", 0, 0), ("sceKernelDelayThread", 900),
+         ("sceKernelReferLwMutexStatus", "&lock_0", info, "size 64"),
+         ("sceKernelReferLwMutexStatusByID", "lock_4", info, "size 64"), ("sceKernelUnlockLwMutex", "&lock_0", 4),
+         ("_sceKernelLockLwMutexCB", "&lock_0", 1, 0), ("sceKernelDelayThread", 900),
+         ("_sceKernelUnlockLwMutex", "&lock_0", 1), ("sceKernelLockLwMutex", "&lock_0", 1, 0),
+         ("sceKernelDeleteLwMutex", "&lock_0"), ("sceKernelTerminateDeleteThread", "own_thread")),
+        (("own = sceKernelCreateMbx", "'caller", 0, 0), ("sceKernelPollMbx", "own", "&pool_a"),
+         ("sceKernelSendMbx", "own", "&packet_6"),
+         ("own_thread = sceKernelCreateThread", "'caller", "code:mailman", 0x1B, 0x1000, 0, 0),
+         ("sceKernelSendMbx", "own", "&packet_4"), ("sceKernelDelayThread", 900), ("sceKernelPollMbx", "own", "&pool_a"),
+         ("sceKernelPollMbx", "own", "&pool_a"), ("sceKernelStartThread", "own_thread", 0, 0),
+         ("sceKernelDelayThread", 900), ("sceKernelSendMbx", "own", "&packet_0"),
+         ("sceKernelReferMbxStatus", "own", info, "size 52"), ("sceKernelDelayThread", 900),
+         ("sceKernelSendMbx", "own", "&packet_2"), ("sceKernelDelayThread", 900),
+         ("sceKernelCancelReceiveMbx", "own", info), ("sceKernelDeleteMbx", "own"),
+         ("sceKernelTerminateDeleteThread", "own_thread")),
         (("own = sceIoOpenAsync", "'disc0:/PSP_GAME/SMALL.BIN", 1, 0), ("sceIoGetAsyncStat", "own", 0, info),
          ("sceIoChangeAsyncPriority", "own", 0x10), ("sceIoSetAsyncCallback", "own", "ticker_callback", 5),
          ("sceIoReadAsync", "own", own_read, 0x900), ("sceKernelDelayThread", 900), ("sceIoWaitAsync", "own", info),
@@ -4336,6 +4407,8 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
          ("sceUmdDeactivate", 1, "'disc0:"),
          ("own_thread = sceKernelCreateThread", "'caller", "code:drive", 0x1B, 0x1000, 0, 0),
          ("sceKernelStartThread", "own_thread", 0, 0), ("sceUmdGetDriveStat",), ("sceKernelDelayThread", 3000),
+         # The drive's thread runs its callback inside a wait with a limit, and waits for the rest of it.
+         ("sceKernelNotifyCallback", "drive_callback", 9), ("sceKernelDelayThread", 12000),
          # Two finished requests, a read and a close, and a Memory Stick callback are there while the drive starts:
          # the full tier always takes a state then.
          *((f"pool_{name} = sceIoOpen", "'disc0:/PSP_GAME/SMALL.BIN", 1, 0) for name in "ab"),
@@ -4545,14 +4618,16 @@ DIRECT_WAITS = (
     "sceAudioSRCOutputBlocking", "sceDisplayWaitVblank", "sceDisplayWaitVblankStart", "sceIoRead",
     "sceKernelAllocateFpl", "sceKernelAllocateFplCB", "sceKernelAllocateVpl", "sceKernelAllocateVplCB",
     "sceKernelDelaySysClockThread", "sceKernelDelaySysClockThreadCB", "sceKernelDelayThread",
-    "sceKernelDelayThreadCB", "sceKernelFreeFpl", "sceKernelFreeVpl", "sceKernelReceiveMsgPipe",
-    "sceKernelReceiveMsgPipeCB", "sceKernelReleaseWaitThread", "sceKernelSendMsgPipe", "sceKernelSendMsgPipeCB",
-    "sceKernelSetEventFlag", "sceKernelSignalSema", "sceKernelSleepThread", "sceKernelSleepThreadCB",
-    "sceKernelStartThread", "sceKernelTryReceiveMsgPipe", "sceKernelTrySendMsgPipe", "sceKernelVolatileMemLock",
-    "sceKernelVolatileMemUnlock", "sceKernelWaitEventFlag", "sceKernelWaitEventFlagCB", "sceKernelWaitSema",
-    "sceKernelWaitSemaCB", "sceKernelWaitThreadEnd", "sceKernelWaitThreadEndCB", "sceKernelWakeupThread",
-    "scePowerVolatileMemLock", "sceUmdActivate", "sceUmdWaitDriveStat", "sceUmdWaitDriveStatCB",
-    "sceUmdWaitDriveStatWithTimer", "sceVaudioOutputBlocking")
+    "sceKernelDelayThreadCB", "sceKernelFreeFpl", "sceKernelFreeVpl", "sceKernelLockLwMutex",
+    "sceKernelLockLwMutexCB", "sceKernelLockMutex", "sceKernelLockMutexCB", "sceKernelReceiveMbx",
+    "sceKernelReceiveMbxCB", "sceKernelReceiveMsgPipe", "sceKernelReceiveMsgPipeCB", "sceKernelReleaseWaitThread",
+    "sceKernelSendMbx", "sceKernelSendMsgPipe", "sceKernelSendMsgPipeCB", "sceKernelSetEventFlag",
+    "sceKernelSignalSema", "sceKernelSleepThread", "sceKernelSleepThreadCB", "sceKernelStartThread",
+    "sceKernelTryReceiveMsgPipe", "sceKernelTrySendMsgPipe", "sceKernelUnlockLwMutex", "sceKernelUnlockMutex",
+    "sceKernelVolatileMemLock", "sceKernelVolatileMemUnlock", "sceKernelWaitEventFlag", "sceKernelWaitEventFlagCB",
+    "sceKernelWaitSema", "sceKernelWaitSemaCB", "sceKernelWaitThreadEnd", "sceKernelWaitThreadEndCB",
+    "sceKernelWakeupThread", "scePowerVolatileMemLock", "sceUmdActivate", "sceUmdWaitDriveStat",
+    "sceUmdWaitDriveStatCB", "sceUmdWaitDriveStatWithTimer", "sceVaudioOutputBlocking")
 # Where the gate asks for a state: a frame, a call some thread has to be in ("" for any) and how many such
 # points are passed over. Three in every run, the last in a wait on a pipe without a buffer that ends
 # before its time is up; in the full tier (_direct_full_tier) each call of the list, and a grid.
@@ -4602,7 +4677,7 @@ DIRECT_HOST_ONLY = {
         "g_frame_prims g_ge_list_commands g_ge_list_sig g_ge_list_through_cmds g_ge_list_through_sprites "
         "g_ge_list_through_vertices g_ge_pixels g_ge_prim_count g_list_nonblack g_list_writes "
         "ge.c:s_fb_direct_accesses ge.c:s_ge_ms_acc ge.c:s_ge_run_tail_words ge.c:s_primitive_profile_through "
-        "ge.c:s_stat ge_gpu.c:s_hm_flips hle_audio_codec.c:s_atrac_prime_decodes "
+        "ge.c:s_stat ge_gpu.c:s_hm_flips hle_kernel_sync.c:blocks hle_audio_codec.c:s_atrac_prime_decodes "
         "hle_audio_codec.c:s_atrac_last_block_us hle_audio_codec.c:s_atrac_release_count "
         "hle_audio_codec.c:s_atrac_reinit_count gui.c:s_offscreen_frames perf.c:s_exec sched.c:spun"),
     "caches, and buffers filled before each use": (
@@ -4946,7 +5021,7 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
         ]
         # Programs and moments a state cannot hold: (what, settings, the refusal's reason and text).
         holds = [
-            ("a mutex", {"mode": DIRECT_MODE_NOT_HELD}, "missing-exporter", "sceKernelCreateMutex"),
+            ("a VTimer", {"mode": DIRECT_MODE_NOT_HELD}, "missing-exporter", "sceKernelCreateVTimer"),
             ("a wait in sceCtrlReadBufferPositive", {"mode": DIRECT_MODE_PAD_WAIT}, "not-quiet", "0x1f803938"),
             ("a callback that does not end", {"mode": DIRECT_MODE_LONG_CALLBACK}, "not-quiet", "a callback is running"),
             ("a file open on the Memory Stick", {"mode": DIRECT_MODE_OPEN_FILE}, "not-quiet", "ms0:/OPEN.BIN"),

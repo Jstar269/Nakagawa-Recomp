@@ -5046,7 +5046,7 @@ int sched_state_quiet(char *why, size_t cap) {
     else if (s_guest_reset_requested) what = "the program is being replaced (sceKernelLoadExec)";
     else if (s_alarm_live) what = "a kernel alarm is set";
     else if (s_xfer_obj != 0u || s_xfer_queued) what = "a DMA transfer is pending";
-    else if (sched_wait_object_policy()) what = "a mutex wait is open";
+    else if (sched_wait_object_policy()) what = "a wait on an object that no state holds is open";
     else if (sr_nested_frame_live()) what = "a nested guest call is live";
     else if (sr_guest_lane_hold.held) what = "the comparison lane holds the scheduler";
     for (int i = 0; what == NULL && i < s_ntcb; i++)

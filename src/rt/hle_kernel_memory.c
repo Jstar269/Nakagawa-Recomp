@@ -1593,7 +1593,7 @@ uint32_t h_VolatileMemUnlock(CpuState *s) {
 /* ---- direct save states (state_direct.h) ---- */
 
 /* `count` items of a host array: saved, or put into a new array with room for `room`. */
-static void *pool_state_array(SrStateIo *io, void *items, uint64_t count, uint64_t room, size_t item_size) {
+void *hle_state_array(SrStateIo *io, void *items, uint64_t count, uint64_t room, size_t item_size) {
     if (io->failed) return io->loading ? NULL : items;
     if (io->loading) {
         items = NULL;
@@ -1631,9 +1631,9 @@ static void fpl_state_walk(SrStateIo *io, FplPool *p) {
     }
     if (io->loading) *p = v;
     if (!v.used) return;
-    p->free_blocks = (uint32_t *)pool_state_array(io, p->free_blocks, (uint32_t)v.nblocks, (uint32_t)v.nblocks,
+    p->free_blocks = (uint32_t *)hle_state_array(io, p->free_blocks, (uint32_t)v.nblocks, (uint32_t)v.nblocks,
                                                   sizeof(*p->free_blocks));
-    p->allocated = (uint8_t *)pool_state_array(io, p->allocated, (uint32_t)v.nblocks, (uint32_t)v.nblocks,
+    p->allocated = (uint8_t *)hle_state_array(io, p->allocated, (uint32_t)v.nblocks, (uint32_t)v.nblocks,
                                                sizeof(*p->allocated));
 }
 
@@ -1656,8 +1656,8 @@ static void vpl_state_walk(SrStateIo *io, VplPool *p) {
     }
     if (io->loading) *p = v;
     if (!v.used) return;
-    p->free = (VplSpan *)pool_state_array(io, p->free, (uint32_t)v.nfree, (uint32_t)v.free_cap, sizeof(*p->free));
-    p->allocs = (VplAlloc *)pool_state_array(io, p->allocs, (uint32_t)v.nallocs, (uint32_t)v.allocs_cap,
+    p->free = (VplSpan *)hle_state_array(io, p->free, (uint32_t)v.nfree, (uint32_t)v.free_cap, sizeof(*p->free));
+    p->allocs = (VplAlloc *)hle_state_array(io, p->allocs, (uint32_t)v.nallocs, (uint32_t)v.allocs_cap,
                                              sizeof(*p->allocs));
 }
 
@@ -1700,7 +1700,7 @@ void hle_pool_state_walk(SrStateIo *io) {
             s_tlspls[i] = v;
         }
         if (v.used)
-            s_tlspls[i].thread_uids = (uint32_t *)pool_state_array(io, s_tlspls[i].thread_uids, v.num_blocks,
+            s_tlspls[i].thread_uids = (uint32_t *)hle_state_array(io, s_tlspls[i].thread_uids, v.num_blocks,
                                                                    v.num_blocks, sizeof(*v.thread_uids));
     }
     SR_STATE_FIELD(io, s_volatile_locked);
@@ -1709,7 +1709,7 @@ void hle_pool_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, room);
     if (!io->failed && (waiting > room || room > 4u * SR_STATE_MAX_THREADS))
         sr_state_fail(io, "%llu threads wait for the volatile region", (unsigned long long)waiting);
-    VolatileMemWaiter *list = (VolatileMemWaiter *)pool_state_array(io, s_volatile_waiters, waiting, room, sizeof(*list));
+    VolatileMemWaiter *list = (VolatileMemWaiter *)hle_state_array(io, s_volatile_waiters, waiting, room, sizeof(*list));
     if (io->loading) {
         free(s_volatile_waiters);
         s_volatile_waiters = list;

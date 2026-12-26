@@ -61649,6 +61649,27 @@ static void test_direct_state_goes_on_with_a_queued_vpl_call(void) {
     }
 }
 
+/* #2146: a direct save state held a thread in the time a decode takes. The call then still writes the track's
+ * new state to its context in guest memory, which a game may read (#322). */
+static void test_direct_state_goes_on_with_an_atrac_decode(void) {
+    reset_fixture();
+    sr_hle_init();
+    TCB *owner = fixture_thread(0x33996u, TH_RUNNING, 10);
+    owner->started = 1;
+    s_cur = (int)(owner - s_tcb);
+    const uint32_t id = tk_open(tk_build_at3p(0x800u));
+    const uint32_t context = id < 8u ? tk_call(0x231fc6b7u, id, 0u, 0u, 0u) : 0u;   /* _sceAtracGetContextAddress */
+    expect(context != 0u && !(context & 0x80000000u), "the fixture track has a context in guest memory");
+    if (!context || (context & 0x80000000u)) return;
+    const uint32_t loop_num = context + 0x80u + 0x28u, held = MEM_R32(loop_num);
+    MEM_W32(loop_num, held + 9u);   /* as a decode that has not been published yet leaves it */
+    owner->park_wait = SR_PARK_ATRAC;
+    owner->park_words[0] = id;
+    expect(hle_atrac_decode_restored() == 0u, "a decode that a state held answers 0 after its time");
+    expect(MEM_R32(loop_num) == held, "a decode that a state held still publishes the track's context");
+    (void)tk_call(0x61eb33f5u, id, 0u, 0u, 0u);   /* sceAtracReleaseAtracID */
+}
+
 static SrWaitHandle s_msgpipe_lifetime_parent, s_msgpipe_lifetime_child;
 static int s_msgpipe_lifetime_departure, s_msgpipe_lifetime_observed;
 static SelftestMsgPipeWaiterCtx *s_msgpipe_lifetime_outer;
@@ -88677,6 +88698,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_msgpipe_departure_reconsiders_successor();
     test_direct_state_goes_on_with_a_moved_pipe_call();
     test_direct_state_goes_on_with_a_queued_vpl_call();
+    test_direct_state_goes_on_with_an_atrac_decode();
     test_msgpipe_invocation_lifetime();
     test_msgpipe_waiter_order();
     test_msgpipe_send_queues_behind_waiting_senders();
