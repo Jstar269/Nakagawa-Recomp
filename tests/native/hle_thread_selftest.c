@@ -35468,7 +35468,7 @@ static void test_can_not_wait_semantics(void) {
         cnw_end(0, token);
     }
 
-    /* ---- 7. thread join: ILLEGAL_THID and the immediate cases both win ------- */
+    /* ---- 7. thread join: ILLEGAL_THID wins, then the context ------------------ */
     for (int i = 0; i < 2; i++) {
         const uint32_t nid = i ? NID_CNW_WAIT_THREAD_END_CB : NID_CNW_WAIT_THREAD_END;
         const char *who = i ? "sceKernelWaitThreadEndCB" : "sceKernelWaitThreadEnd";
@@ -35488,13 +35488,22 @@ static void test_can_not_wait_semantics(void) {
                  "%s(0) returns ILLEGAL_THID ahead of the context error", who);
         expect(sr_syscall(&cpu, nid) == 0x80020197u, msg);
 
-        /* A target that is not running resolves immediately, so it is not a wait
-         * and its current answer is preserved. */
+        /* A target that was never started is no wait, and the PSP refuses the call all the same
+         * (waits.expected L207/L215). */
         memset(&cpu, 0, sizeof cpu);
         cpu.r[4] = dormant->uid; cpu.r[5] = 0u;
         snprintf(msg, sizeof msg,
-                 "%s on a never-started target still resolves immediately", who);
-        expect(sr_syscall(&cpu, nid) == 0x800201a2u, msg);
+                 "%s on a never-started target returns CAN_NOT_WAIT", who);
+        expect(sr_syscall(&cpu, nid) == CNW_ERR, msg);
+
+        /* One that has ended still answers its exit status; the PSP's answer is not recorded. */
+        TCB *ended = fixture_thread(0x1d4u, TH_DORMANT, 40);
+        ended->started = 1;
+        ended->exit_status = 0x42;
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = ended->uid; cpu.r[5] = 0u;
+        snprintf(msg, sizeof msg, "%s on an ended target answers its exit status", who);
+        expect(sr_syscall(&cpu, nid) == 0x42u, msg);
 
         /* A running target is a genuine wait. */
         memset(&cpu, 0, sizeof cpu);
@@ -35506,6 +35515,12 @@ static void test_can_not_wait_semantics(void) {
         expect(self->state == TH_RUNNING && self->join_target == 0 &&
                self->join_waiting == 0, msg);
         cnw_end(0, token);
+
+        /* Control: where waiting is allowed, the never-started target answers DORMANT. */
+        memset(&cpu, 0, sizeof cpu);
+        cpu.r[4] = dormant->uid; cpu.r[5] = 0u;
+        snprintf(msg, sizeof msg, "%s on a never-started target answers DORMANT", who);
+        expect(sr_syscall(&cpu, nid) == 0x800201a2u, msg);
     }
 
     /* ---- 8. control: with both states enabled nothing is rejected ------------- */

@@ -2751,8 +2751,10 @@ uint32_t h_WaitThreadEnd_impl(CpuState *s, int is_cb) {
     uint32_t self = sched_current_uid();
     if (uid == 0 || uid == self) return 0x80020197u;
     uint32_t status = sched_thread_exit_status(uid);
-    /* ILLEGAL_THID wins; reject a genuine wait before guest callbacks (L208/L217). */
-    if (status == 0x800201A4u) {
+    /* ILLEGAL_THID wins. Where a thread may not wait, a running target (L208/L217) and one that was
+     * never started (L206/L207, L214/L215, handler L384/L387) are refused, before guest callbacks.
+     * What one that has ended answers there is not recorded: its exit status, as elsewhere. */
+    if (status == 0x800201A4u || status == 0x800201A2u) {
         const uint32_t refused = hle_wait_refused();
         if (refused) return refused;
     }

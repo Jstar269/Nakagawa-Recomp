@@ -3877,12 +3877,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_WaitThreadEndCB": {
         "status": "partial",
         "evidence": [
-            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad thread answers 0x80020197 in every context, a running one 0x800201A7 with interrupts or dispatch disabled",
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a bad thread answers 0x80020197 in every context, a running and a never started one 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler",
             "PSPAutotests tests/threads/scheduling/waittimeouts.expected (e37443a6, recorded on a PSP): WaitThreadEndCB timeouts answer 0x800201A8",
             "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
             "tests/native/hle_thread_selftest.c:test_wait_thread_end_cb_execution",
         ],
-        "limitation": "with interrupts or dispatch disabled a thread that is not running answers 0x800201A7 in the recording and 0x800201A2 here; the callback-aware join and the target's exit status are pinned, a callback during the join and the timeouts are not",
+        "limitation": "what a thread that has ended answers with interrupts or dispatch disabled is not recorded; the callback-aware join and the target's exit status are pinned, a callback during the join and the timeouts are not",
     },
     "h_UmdCheckMedium": {
         "status": "partial",

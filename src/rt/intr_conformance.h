@@ -395,11 +395,11 @@ static const IcProbe kIcMatrix[] = {
 { "sceKernelWaitThreadEnd", 0x278c0df5u, "Bad thread", ICG_THREAD, 0,
   {0, 204, 383, 205}, {ICU, IC_RET(0x80020197u), IC_RET(0x80020197u), IC_RET(0x80020197u)}, {IC_RET(0x80020197u), IC_RET(0x80020197u), IC_RET(0x80020197u), IC_RET(0x80020197u)},
   {IC_PREC_NA, IC_PREC_OBJECT, IC_PREC_OBJECT, IC_PREC_OBJECT}, IC_HW_IMMEDIATE},
-/* "Not running" does not block on current main: h_wait_thread_status() reports
- * DORMANT (0x800201a2) for a created-but-never-started thread and the handler
- * returns it, so the interrupt-context leg is measurable here. */
+/* "Not running" does not block: a created-but-never-started thread is answered with
+ * DORMANT (0x800201a2). Where a thread may not wait the PSP answers the context first
+ * (L206/L207, L384, L214/L215, L387), as for a thread that runs. */
 { "sceKernelWaitThreadEnd", 0x278c0df5u, "Not running", ICG_THREAD, 1,
-  {0, 206, 384, 207}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x800201a2u), IC_RET(0x800201a2u), IC_RET(0x800201a2u), IC_RET(0x800201a2u)},
+  {0, 206, 384, 207}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x800201a2u), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_WOULD_BLOCK},
 { "sceKernelWaitThreadEnd", 0x278c0df5u, "Running", ICG_THREAD, 2,
   {0, 208, 385, 209}, {ICU, CNW, ILCTX, CNW}, {ICB, CNW, ILCTX, CNW},
@@ -408,7 +408,7 @@ static const IcProbe kIcMatrix[] = {
   {0, 212, 386, 213}, {ICU, IC_RET(0x80020197u), IC_RET(0x80020197u), IC_RET(0x80020197u)}, {IC_RET(0x80020197u), IC_RET(0x80020197u), IC_RET(0x80020197u), IC_RET(0x80020197u)},
   {IC_PREC_NA, IC_PREC_OBJECT, IC_PREC_OBJECT, IC_PREC_OBJECT}, IC_HW_IMMEDIATE},
 { "sceKernelWaitThreadEndCB", 0x840e8133u, "Not running", ICG_THREAD, 1,
-  {0, 214, 387, 215}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x800201a2u), IC_RET(0x800201a2u), IC_RET(0x800201a2u), IC_RET(0x800201a2u)},
+  {0, 214, 387, 215}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x800201a2u), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_WOULD_BLOCK},
 { "sceKernelWaitThreadEndCB", 0x840e8133u, "Running", ICG_THREAD, 2,
   {0, 216, 388, 217}, {ICU, CNW, ILCTX, CNW}, {ICB, CNW, ILCTX, CNW},
