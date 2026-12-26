@@ -12,6 +12,7 @@
 
 #include "hle_internal.h"
 #include "state_direct.h" /* direct save states: files and the disc (#2146) */
+#include "vfpu_tables.h" /* sr_vfpu_sha256: the runtime's SHA-256 */
 #include "replay_checkpoint.h" /* sr_savestate_user_write (#2146) */
 #include "../core/nk_shared_helpers.h"
 #include <stddef.h> /* offsetof (FILE_RENAME_INFO, #3743) */
@@ -3474,20 +3475,22 @@ int hle_io_state_quiet(char *why, size_t cap) {
     return 1;
 }
 
-/* What tells one disc image from another without reading it whole: its length, its volume descriptor and
- * 64 more sectors spread over it. */
-static uint64_t io_disc_mark(void) {
+/* What tells one disc image from another without reading it whole: SHA-256 over its length, its volume
+ * descriptor and 64 more sectors spread over it. All zero without a disc. */
+static void io_disc_mark(uint8_t mark[32]) {
     enum { MARK_SECTORS = 64, VOLUME_SECTOR = 16 };
-    uint8_t sector[IO_UMD_SECTOR_BYTES];
     uint32_t sectors = 0u;
-    if (iso_sector_count(&sectors) != 0 || sectors == 0u) return 0u;
-    uint64_t mark = 0xcbf29ce484222325ull ^ sectors;   /* FNV-1a */
+    memset(mark, 0, 32u);
+    if (iso_sector_count(&sectors) != 0 || sectors == 0u) return;
+    uint8_t *bytes = (uint8_t *)calloc(MARK_SECTORS + 2u, IO_UMD_SECTOR_BYTES);
+    if (!bytes) return;
+    memcpy(bytes, &sectors, sizeof sectors);
     for (uint32_t i = 0; i <= MARK_SECTORS; i++) {
         const uint32_t lba = i ? (uint32_t)((uint64_t)(sectors - 1u) * i / MARK_SECTORS) : VOLUME_SECTOR;
-        const int got = iso_read(lba, 0u, sector, sizeof sector);
-        for (int k = 0; k < got; k++) mark = (mark ^ sector[k]) * 0x100000001b3ull;
+        (void)iso_read(lba, 0u, bytes + (i + 1u) * IO_UMD_SECTOR_BYTES, IO_UMD_SECTOR_BYTES);
     }
-    return mark ? mark : 1u;
+    sr_vfpu_sha256(bytes, (MARK_SECTORS + 2u) * IO_UMD_SECTOR_BYTES, mark);
+    free(bytes);
 }
 
 /* A descriptor of a disc file. Where the file lies is looked up again on the disc of this process. */
@@ -3515,11 +3518,13 @@ static void io_fd_state_walk(SrStateIo *io, size_t fd) {
 }
 
 void hle_io_state_walk(SrStateIo *io) {
-    const uint64_t disc = io_disc_mark();
-    uint64_t mark = disc;
+    static const uint8_t none[32];
+    uint8_t disc[32], mark[32];
+    io_disc_mark(disc);
+    memcpy(mark, disc, sizeof mark);
     SR_STATE_FIELD(io, mark);
-    if (!io->failed && mark != disc) {
-        sr_state_fail(io, disc ? "the disc image is not the one the state was taken with" :
+    if (!io->failed && memcmp(mark, disc, sizeof mark) != 0) {
+        sr_state_fail(io, memcmp(disc, none, sizeof disc) != 0 ? "the disc image is not the one the state was taken with" :
                                  "the disc image the state was taken with is not open");
         return;
     }

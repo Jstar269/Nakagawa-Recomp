@@ -3554,6 +3554,14 @@ static void vtimer_service_one(void) {
     else t->schedule = scheduled + (delay < VTIMER_MIN_DELAY_US ? VTIMER_MIN_DELAY_US : delay);
 }
 
+/* Direct save states (state_direct.h). No handler runs at a save point (sched_state_quiet). */
+void hle_vtimer_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_vtimers);
+    for (int i = 0; i < VTIMER_MAX && !io->failed; i++)
+        if (memchr(s_vtimers[i].name, 0, sizeof s_vtimers[i].name) == NULL)
+            sr_state_fail(io, "a VTimer's name does not end");
+}
+
 /* The console's time zone and daylight-saving setting (#1382). It is a console setting, never the
  * host process timezone, and it lives in the one retained system profile: the virtual system
  * registry keys /CONFIG/DATE/time_zone_offset and /CONFIG/DATE/summer_time, which

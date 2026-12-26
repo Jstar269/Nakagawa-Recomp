@@ -1106,14 +1106,15 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Guest clock, VBLANK deadline and owed episodes, dispatch count | `src/rt/sched.c:446`, `:664`, `:1545` to `:1556`, `:1692` to `:1705`, `:2181` | held (`SCHD`) |
 | Interrupt and dispatch masks, rotation cursor, stack arena | `src/rt/sched.c:431`, `:438`, `:460` to `:463` | held (`SCHD`) |
 | Wait records of thread end, message pipe, variable pool, volatile region and mutex waits | `s_wait_invocations`, `src/rt/sched.c` | held (`SCHD`) |
-| Alarms, DMA channel | `s_alarms`, `src/rt/sched.c:2817`; `s_xfer_obj`, `:3854` | refused |
+| Alarms | `s_alarms`, `src/rt/sched.c` | held (`SCHD`) |
+| DMA channel | `s_xfer_obj`, `src/rt/sched.c:3854` | refused |
 | Nested host-to-guest calls | `s_frames`, `src/rt/nested_frames.c:52` | refused |
 | Object identifiers, the user partition with its blocks and gaps, the program's SDK version | `s_uid`, `s_heap`, `s_blocks`, `s_free_blocks` and `g_sdk_version`, `src/rt/hle.c` | held (`KERN`); a load under another `SR_ALLOC_MAX` is refused |
 | Semaphores, event flags and message pipes, with their waiters | `s_sync_chunks`, `s_evf_waiters` and `s_msg_pipes`, `src/rt/hle.c`; `s_sema_waiters`, `src/rt/hle_kernel_sync.c` | held (`SYNC`) |
 | Mutexes, lightweight mutexes, mailboxes, with their waiters and queued messages | `s_mutexes` and `s_mbx_table`, `src/rt/hle.c`; `s_lwwait`, `src/rt/hle_kernel_sync.c` | held (`SYNC`) |
 | Fixed, variable and thread-local pools, memory blocks, the volatile region's lock, with their waiters | `s_fpl_table` and `s_vpl_table`, `src/rt/hle.c`; `s_memory_blocks`, `s_tlspls` and `s_volatile_locked`, `src/rt/hle_kernel_memory.c` | held (`POOL`) |
 | Callbacks, and the one named for the program's exit | `s_callbacks`, `src/rt/hle.c`; `s_exit_cb_uid`, `src/rt/hle_kernel_module.c` | held (`CALB`); refused while one is running |
-| VTimers, interrupt handlers | `s_vtimers`, `src/rt/hle.c:3395`; `g_vbl`, `src/rt/hle_kernel_interrupt.c:109` | refused |
+| VTimers, VBLANK handlers | `s_vtimers`, `src/rt/hle.c`; `g_vbl`, `src/rt/hle_kernel_interrupt.c` | held (`VTIM`, `INTR`) |
 | Loaded modules, their images and export links | `s_loaded_modules`, `src/rt/hle.c:2622`; `s_late_imports`, `:156` | refused |
 | Open files of the disc with position and asynchronous request, working folders, assigned names, Memory Stick callbacks, the disc drive's state and callback | `s_fds`, `s_io_cwds` and `s_memstick_callbacks`, `src/rt/hle.c`; `s_io_aliases`, `src/rt/hle_io.c`; `s_umd_drive_stat`, `src/rt/hle_umd.c` | held (`FILE`, `UMD`); each open file is looked up again on the disc |
 | An open Memory Stick, font, archive or encrypted (PGD) file, an open folder listing, a disc read on the host worker | `Fd.host` and `Fd.pgd`, `src/rt/hle_internal.h`; `s_dirfds`, `src/rt/hle.c`; `s_io_disc_fetches`, `src/rt/hle_io.c` | refused by the file's name while it is open |
@@ -1169,7 +1170,7 @@ name. The list claims, for each import on it, that its handler changes nothing o
 not on it needs an exporter first. Rows that no import guards (the Vulkan renderer, Ace Mode, stale-code records, an
 input script) are asked directly.
 
-**Which disc.** A state is refused on another disc image: it holds a mark over the image's length, its volume descriptor
+**Which disc.** A state is refused on another disc image: it holds a SHA-256 over the image's length, its volume descriptor
 and 64 more sectors spread over it, and every open file has to lie where it lay, with the same size. An image of the same
 length and layout that differs only between those sectors is not noticed; reading a whole disc at each save would be.
 

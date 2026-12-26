@@ -3130,7 +3130,7 @@ DIRECT_BUILD_STEM = "display-smoke-direct"
 DIRECT_FRAMES = 60
 DIRECT_LOG = 0x08A00000            # per frame, DIRECT_LOG_BYTES: every answer the guest got (_direct_code)
 DIRECT_LOG_BYTES = 128
-DIRECT_DATA_VADDR = 0x8000
+DIRECT_DATA_VADDR = 0xA000
 DIRECT_LISTS = 0x08B00000          # set-up list, frame list, vertices, pad buffers
 DIRECT_FRAMES_DONE = 0x08B00800
 DIRECT_FRAME_LIST = DIRECT_LISTS + 0x200
@@ -3180,7 +3180,7 @@ DIRECT_IMPORTS = (
                           ("sceKernelSendMsgPipe", 0x876DBFAD), ("sceKernelSendMsgPipeCB", 0x7C41F2C2),
                           ("sceKernelReceiveMsgPipe", 0x74829B76), ("sceKernelReceiveMsgPipeCB", 0xFBFA697D),
                           ("sceKernelTrySendMsgPipe", 0x884C9F90), ("sceKernelTryReceiveMsgPipe", 0xDF52098F),
-                          ("sceKernelCreateVpl", 0x56C039B5), ("sceKernelCreateVTimer", 0x20FFF560))),
+                          ("sceKernelCreateVpl", 0x56C039B5), ("sceMp3InitResource", 0x35750070))),
     ("sceAudio", (("sceAudioChReserve", 0x5EC81C55), ("sceAudioOutputBlocking", 0x136CAF51),
                   ("sceAudioOutputPannedBlocking", 0x13F592BC), ("sceAudioGetChannelRestLength", 0xB011922F),
                   ("sceAudioOutput2Reserve", 0x01562BA3), ("sceAudioOutput2OutputBlocking", 0x2D53F36E),
@@ -3341,6 +3341,19 @@ DIRECT_IMPORTS += (
         ("scePowerCheckWlanCoexistenceClock", 0xA85880D0))),
     ("sceSuspendForUser", (("sceKernelPowerLock", 0xEADB1BD7), ("sceKernelPowerUnlock", 0x3AEE7261),
         ("sceKernelPowerTick", 0x090CCB3F))),
+    ("ThreadManForUser", (("sceKernelSetAlarm", 0x6652B8CA), ("sceKernelCancelAlarm", 0x7E65B999),
+        ("sceKernelGetVTimerTime", 0x034A921F), ("sceKernelCreateVTimer", 0x20FFF560),
+        ("sceKernelStartVTimer", 0xC68D9437), ("sceKernelStopVTimer", 0xD0AEEE87),
+        ("sceKernelDeleteVTimer", 0x328F9E52), ("sceKernelGetVTimerBase", 0xB3A59970),
+        ("sceKernelReferVTimerStatus", 0x5F32BEAA), ("sceKernelGetVTimerTimeWide", 0xC0B3FFD2),
+        ("sceKernelSetVTimerTime", 0x542AD630), ("sceKernelSetVTimerTimeWide", 0xFB6425C3),
+        ("sceKernelSetVTimerHandler", 0xD8B299AE), ("sceKernelSetVTimerHandlerWide", 0x53B00E9A),
+        ("sceKernelCancelVTimerHandler", 0xD2D615EF))),
+    ("Kernel_Library", (("sceKernelCpuSuspendIntr", 0x092968F4), ("sceKernelCpuResumeIntr", 0x5F10D406),
+        ("sceKernelCpuResumeIntrWithSync", 0x3B84732D), ("sceKernelIsCpuIntrSuspended", 0x47A0B729),
+        ("sceKernelIsCpuIntrEnable", 0xB55249D2))),
+    ("InterruptManager", (("sceKernelRegisterSubIntrHandler", 0xCA04A2B9), ("sceKernelEnableSubIntr", 0xFB8E22EC),
+        ("sceKernelReleaseSubIntrHandler", 0xD61E6961), ("sceKernelDisableSubIntr", 0x8A389411))),
 )
 V0, S2 = 2, 18
 
@@ -3502,7 +3515,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
                                   "player_id", "speaker_id", "caller_id", "call_sum", "own", "own_thread",
                                   "feed_sum", "feed_moved", "give_timeout",
                                   "pool_a", "pool_b", "pool_c", "pool_d", "pool_timeout", "pool_sum",
-                                  "drive_callback", *(f"lock_{word}" for word in range(8)),
+                                  "drive_callback", "timer", "interrupt_sum", "box", "letter", "letter_kind", *(f"lock_{word}" for word in range(8)),
                                   *(f"packet_{word}" for word in range(8)), *(f"feed_{word}" for word in range(11)),
                                   "reader_id", "file", "file_sum",
                                   "singer_id", "chorus_id", "song_file", "song", "song_samples", "song_end",
@@ -3536,7 +3549,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
         _PrxSection(".rodata.sceNid", 1, 2, nids, config - nids, 4),
         _PrxSection(".data", 1, 3, config, end - config, 4),
     )
-    return bytes(data), offsets, sections, relocations, end + 896
+    return bytes(data), offsets, sections, relocations, end + 960
 
 
 def _direct_code(at: dict[str, int]) -> _Assembler:
@@ -3624,10 +3637,30 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         asm.emit(_i(0x2B, S1, V0, shared(name)))
     asm.emit(_i(0x23, S1, T0, shared("mode")), _i(0x09, ZERO, T1, DIRECT_MODE_NOT_HELD))
     asm.branch(0x05, T0, T1, "threads")
+    asm.call("sceMp3InitResource")
+    asm.label("threads")
+    # A mailbox with a message that is there at every save point; the caller takes it and sends it again.
     asm.li(A0, BASE + DIRECT_DATA_VADDR + at["worker"])
     asm.move(A1, ZERO)
-    asm.call("sceKernelCreateVTimer")
-    asm.label("threads")
+    asm.call("sceKernelCreateMbx", _r(ZERO, ZERO, A2, 0, 0x21))
+    asm.emit(_i(0x2B, S1, V0, shared("box")), _r(V0, ZERO, A0, 0, 0x21))
+    asm.call("sceKernelSendMbx", _i(0x09, S1, A1, shared("letter")))
+    # Three interrupts all through the run: an alarm, a timer's handler and one at each VBLANK.
+    asm.emit(_i(0x09, ZERO, A0, 2300))
+    asm.la(A1, "alarm")
+    asm.call("sceKernelSetAlarm", _i(0x09, ZERO, A2, 3))
+    asm.li(A0, BASE + DIRECT_DATA_VADDR + at["worker"])
+    asm.call("sceKernelCreateVTimer", _r(ZERO, ZERO, A1, 0, 0x21))
+    asm.emit(_i(0x2B, S1, V0, shared("timer")), _r(V0, ZERO, A0, 0, 0x21), _i(0x09, ZERO, A2, 1700),
+             _r(ZERO, ZERO, A3, 0, 0x21))
+    asm.la(T0, "vtimer")
+    asm.call("sceKernelSetVTimerHandlerWide", _i(0x09, ZERO, T1, 5))
+    asm.call("sceKernelStartVTimer", _i(0x23, S1, A0, shared("timer")))
+    asm.emit(_i(0x09, ZERO, A0, 30), _i(0x09, ZERO, A1, 2))
+    asm.la(A2, "vblank")
+    asm.call("sceKernelRegisterSubIntrHandler", _i(0x09, ZERO, A3, 9))
+    asm.emit(_i(0x09, ZERO, A0, 30))
+    asm.call("sceKernelEnableSubIntr", _i(0x09, ZERO, A1, 2))
     asm.emit(_i(0x23, S1, T0, shared("mode")), _i(0x09, ZERO, T1, DIRECT_MODE_OPEN_FILE))
     asm.branch(0x05, T0, T1, "started")
     asm.li(A0, BASE + DIRECT_DATA_VADDR + at["ms0:/OPEN.BIN"])
@@ -3740,6 +3773,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
              _i(0x2B, S2, T0, 104), _i(0x2B, S2, T1, 108))   # the pools' waiters' and the reader's
     asm.emit(_i(0x23, S1, T0, shared("song_sum")), _i(0x23, S1, T1, shared("chorus_sum")),
              _i(0x2B, S2, T0, 112), _i(0x2B, S2, T1, 116))   # the two music threads'
+    asm.emit(_i(0x23, S1, T0, shared("interrupt_sum")), _i(0x2B, S2, T0, 120))   # the interrupt handlers'
     asm.li(A0, FRAMEBUFFER)
     asm.emit(_i(0x0C, S0, T0, 1), _r(ZERO, T0, T0, DIRECT_SHOWN_STEP.bit_length() - 1, 0x00), _r(A0, T0, A0, 0, 0x21))
     asm.emit(_i(0x09, ZERO, A1, STRIDE), _i(0x09, ZERO, A2, PIXEL_FORMAT))
@@ -3804,6 +3838,20 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     for shift, function in ((13, 0x00), (17, 0x02), (5, 0x00)):
         asm.emit(_r(ZERO, A0, T0, shift, function), _r(A0, T0, A0, 0, 0x26))
     asm.emit(_r(RA, 0, 0, 0, 0x08), _r(A0, A1, V0, 0, 0x21))
+
+    # alarm(common), vtimer(id, when, now, common) and vblank(number, argument): interrupt handlers. The
+    # first two come again after the time they return, until the run ends.
+    for name, register, again in (("alarm", A0, 2900), ("vtimer", A3, 3700), ("vblank", A1, 0)):
+        asm.label(name)
+        asm.prologue(S1)
+        shared_base(S1)
+        if name == "vtimer":
+            asm.emit(_i(0x23, A1, T0, 0), _r(A3, T0, A3, 0, 0x21))   # when it was due
+        asm.move(V0, register)
+        add_answer("interrupt_sum")
+        # movn: 0 once the run ends
+        asm.emit(_i(0x23, S1, T0, shared("stop")), _i(0x09, ZERO, V0, again), _r(ZERO, T0, V0, 0, 0x0B))
+        asm.epilogue(S1)
 
     # callback(count, argument, common): it stays as long as it returns 0.
     asm.label("callback")
@@ -4383,6 +4431,18 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
          ("scePowerRegisterCallback", 5, "ticker_callback"), ("scePowerRegisterCallback", 6, "sleeper_callback"),
          ("sceKernelPowerLock", 0), ("sceKernelPowerLock", 0), ("sceKernelPowerTick", 0),
          ("sceKernelDelayThread", 900), ("sceKernelPowerUnlock", 0), ("scePowerUnregisterCallback", 6)),
+        (("own = sceKernelCreateVTimer", "'caller", 0), ("sceKernelSetVTimerHandler", "own", "&clock", "code:vtimer", 7),
+         ("sceKernelStartVTimer", "own"), ("sceKernelDelayThread", 900), ("sceKernelGetVTimerTime", "own", info),
+         ("sceKernelGetVTimerTimeWide", "own"), ("sceKernelGetVTimerBase", "own", info),
+         ("sceKernelSetVTimerTime", "own", info), ("sceKernelSetVTimerTimeWide", "own", 0, 500, 0),
+         ("sceKernelReferVTimerStatus", "own", info, "size 72"), ("sceKernelCancelVTimerHandler", "own"),
+         ("sceKernelStopVTimer", "own"), ("sceKernelDeleteVTimer", "own"),
+         ("own = sceKernelSetAlarm", 5000, "code:alarm", 1), ("sceKernelDelayThread", 900), ("sceKernelCancelAlarm", "own"),
+         ("sceKernelRegisterSubIntrHandler", 30, 3, "code:vblank", 4), ("sceKernelEnableSubIntr", 30, 3),
+         ("sceKernelDelayThread", 900), ("sceKernelDisableSubIntr", 30, 3), ("sceKernelReleaseSubIntrHandler", 30, 3),
+         ("own = sceKernelCpuSuspendIntr",), ("sceKernelIsCpuIntrEnable",), ("sceKernelIsCpuIntrSuspended", "own"),
+         ("sceKernelCpuResumeIntr", "own"), ("own = sceKernelCpuSuspendIntr",),
+         ("sceKernelCpuResumeIntrWithSync", "own")),
         # The other thread is stronger: it runs whenever the caller gives up the mutex.
         (("own = sceKernelCreateMutex", "'caller", 0x300, 0, 0), ("sceKernelLockMutex", "own", 1, 0),
          ("sceKernelTryLockMutex", "own", 1),
@@ -4402,7 +4462,8 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
          ("_sceKernelLockLwMutexCB", "&lock_0", 1, 0), ("sceKernelDelayThread", 900),
          ("_sceKernelUnlockLwMutex", "&lock_0", 1), ("sceKernelLockLwMutex", "&lock_0", 1, 0),
          ("sceKernelDeleteLwMutex", "&lock_0"), ("sceKernelTerminateDeleteThread", "own_thread")),
-        (("own = sceKernelCreateMbx", "'caller", 0, 0), ("sceKernelPollMbx", "own", "&pool_a"),
+        (("sceKernelReferMbxStatus", "box", info, "size 52"), ("sceKernelPollMbx", "box", "&pool_a"),
+         ("sceKernelSendMbx", "box", "&letter"), ("own = sceKernelCreateMbx", "'caller", 0, 0), ("sceKernelPollMbx", "own", "&pool_a"),
          ("sceKernelSendMbx", "own", "&packet_6"),
          ("own_thread = sceKernelCreateThread", "'caller", "code:mailman", 0x1B, 0x1000, 0, 0),
          ("sceKernelSendMbx", "own", "&packet_4"), ("sceKernelDelayThread", 900), ("sceKernelPollMbx", "own", "&pool_a"),
@@ -4721,7 +4782,7 @@ DIRECT_HOST_ONLY = {
         "ge.c:s_gelog ge.c:s_gewatch ge.c:s_gewatch_after ge.c:s_gewatch_limit ge.c:s_primitive_profile "
         "ge.c:s_cpu_profile ge.c:s_scene_fn ge.c:s_stat_on ge.c:s_tr_enabled ge.c:s_who_x ge.c:s_who_y ge.c:snap "
         "gui.c:s_present_cap gui.c:s_present_trace hle.c:enabled hle.c:on hle.c:s_ge_log_enabled "
-        "hle.c:s_alloc_guard hle_audio.c:on hle_data.c:enabled hle_io.c:s_io_statlog_enabled "
+        "hle.c:s_alloc_guard hle_audio.c:on hle_kernel_interrupt.c:enabled hle_data.c:enabled hle_io.c:s_io_statlog_enabled "
         "hle_io.c:s_io_iolog_enabled hle_display.c:enabled hle_display.c:exit_init hle_display.c:fbd "
         "hle_display.c:fbdu hle_display.c:gw hle_display.c:initialized hle_display.c:profile_dump_period "
         "hle_display.c:s_fbsnap_win_parsed hle_input.c:s_inlog_enabled hle_kernel_memory.c:on "
@@ -4741,6 +4802,9 @@ DIRECT_HOST_ONLY = {
         "recomp.c:s_lookup_cache recomp.c:g_dtab ge.c:s_ge_state_serial ge.c:s_vtx_addr hle_audio.c:lr"),
     "the host's Memory Stick folder, which no state holds: its free space, and whether new files are noted": (
         "hle_io.c:s_ms_running hle_data.c:s_claims_state"),
+    "stacks for nested guest calls, all free at a save point, and buffers that grow when needed": (
+        "nested_frames.c:s_frames nested_frames.c:s_region_checked nested_frames.c:s_region_ok "
+        "recomp.c:sr_aot_return_boundaries recomp.c:sr_aot_return_boundary_capacity"),
     "a completion run that has ended: only one that is active counts, and with one a state is refused": (
         "hle_route.c:s_ge_finish_runs"),
     "the picture the host showed last": (
@@ -5078,7 +5142,7 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
         ]
         # Programs and moments a state cannot hold: (what, settings, the refusal's reason and text).
         holds = [
-            ("a VTimer", {"mode": DIRECT_MODE_NOT_HELD}, "missing-exporter", "sceKernelCreateVTimer"),
+            ("an MP3 decoder", {"mode": DIRECT_MODE_NOT_HELD}, "missing-exporter", "sceMp3InitResource"),
             ("a wait in sceCtrlReadBufferPositive", {"mode": DIRECT_MODE_PAD_WAIT}, "not-quiet", "0x1f803938"),
             ("a callback that does not end", {"mode": DIRECT_MODE_LONG_CALLBACK}, "not-quiet", "a callback is running"),
             ("a file open on the Memory Stick", {"mode": DIRECT_MODE_OPEN_FILE}, "not-quiet", "ms0:/OPEN.BIN"),

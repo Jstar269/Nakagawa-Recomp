@@ -372,6 +372,30 @@ static const uint32_t k_held_imports[] = {
     0xb4432bc8u, /* scePowerGetBatteryChargingStatus */
     0x8efb3fa2u, /* scePowerGetBatteryLifeTime */
     0xa85880d0u, /* scePowerCheckWlanCoexistenceClock */
+    0x6652b8cau, /* sceKernelSetAlarm */
+    0x7e65b999u, /* sceKernelCancelAlarm */
+    0x034a921fu, /* sceKernelGetVTimerTime */
+    0x20fff560u, /* sceKernelCreateVTimer */
+    0xc68d9437u, /* sceKernelStartVTimer */
+    0xd0aeee87u, /* sceKernelStopVTimer */
+    0x328f9e52u, /* sceKernelDeleteVTimer */
+    0xb3a59970u, /* sceKernelGetVTimerBase */
+    0x5f32beaau, /* sceKernelReferVTimerStatus */
+    0xc0b3ffd2u, /* sceKernelGetVTimerTimeWide */
+    0x542ad630u, /* sceKernelSetVTimerTime */
+    0xfb6425c3u, /* sceKernelSetVTimerTimeWide */
+    0xd8b299aeu, /* sceKernelSetVTimerHandler */
+    0x53b00e9au, /* sceKernelSetVTimerHandlerWide */
+    0xd2d615efu, /* sceKernelCancelVTimerHandler */
+    0x092968f4u, /* sceKernelCpuSuspendIntr */
+    0x5f10d406u, /* sceKernelCpuResumeIntr */
+    0x3b84732du, /* sceKernelCpuResumeIntrWithSync */
+    0x47a0b729u, /* sceKernelIsCpuIntrSuspended */
+    0xb55249d2u, /* sceKernelIsCpuIntrEnable */
+    0xca04a2b9u, /* sceKernelRegisterSubIntrHandler */
+    0xfb8e22ecu, /* sceKernelEnableSubIntr */
+    0xd61e6961u, /* sceKernelReleaseSubIntrHandler */
+    0x8a389411u, /* sceKernelDisableSubIntr */
 };
 
 static uint32_t s_other_nid;      /* the first import called outside the list */
@@ -748,6 +772,8 @@ static Walk s_sync_walk = {hle_sync_state_walk};
 static Walk s_callback_walk = {hle_callback_state_walk};
 static Walk s_sound_walk = {hle_sound_state_walk};
 static Walk s_pool_walk = {hle_pool_state_walk};
+static Walk s_vtimer_walk = {hle_vtimer_state_walk};
+static Walk s_interrupt_walk = {hle_interrupt_state_walk};
 static Walk s_rtc_walk = {hle_rtc_state_walk};
 static Walk s_power_walk = {hle_power_state_walk};
 static Walk s_atrac_walk = {hle_atrac_state_walk};
@@ -770,6 +796,8 @@ static const NkStateExporter k_exporters[] = {
     {"CALB", "callbacks", 1u, walk_save, walk_load, &s_callback_walk},
     {"FILE", "files", 1u, walk_save, walk_load, &s_file_walk},
     {"UMD ", "disc drive", 1u, walk_save, walk_load, &s_umd_walk},
+    {"VTIM", "VTimers", 1u, walk_save, walk_load, &s_vtimer_walk},
+    {"INTR", "VBLANK handlers", 1u, walk_save, walk_load, &s_interrupt_walk},
     {"RTC ", "calendar", 1u, walk_save, walk_load, &s_rtc_walk},
     {"POWR", "power and clocks", 1u, walk_save, walk_load, &s_power_walk},
     {"ATRC", "ATRAC tracks and decoders", 1u, walk_save, walk_load, &s_atrac_walk},

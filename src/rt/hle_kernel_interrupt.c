@@ -11,6 +11,7 @@
  * from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the VBLANK handlers (#2146) */
 
 static int hle_debug_thread_log_on(void) {
     static int enabled = -1;
@@ -241,6 +242,9 @@ int sr_vblank_subintr(uint32_t no, uint32_t *handler, uint32_t *arg) {
     *arg = g_vbl[no].arg;
     return 1;
 }
+
+/* Direct save states (state_direct.h): the VBLANK handlers. What is pending is the scheduler's. */
+void hle_interrupt_state_walk(SrStateIo *io) { SR_STATE_FIELD(io, g_vbl); }
 
 /* Registration runs of the shared helpers in hle.c (#307). Each holds one run of this file's
  * registrations, in their order, and is called from the helper where the run stood. */

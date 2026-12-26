@@ -22,7 +22,7 @@
  *   - Host state the exporters do not hold is changed only by imports. So the mode notes every
  *     import from the first instruction on, and a program that has called one outside the list in
  *     state_direct.c, whose handlers touch nothing but exported state, is refused by that import's
- *     name. A movie, a VTimer, an open Memory Stick file: each refuses until it has an exporter.
+ *     name. A movie, an MP3 decoder, an open Memory Stick file: each refuses until it has an exporter.
  *   - A setting that decides what a held import does (SR_GE_TIMING, the software GE's bisecting
  *     switches, the clock's slice) is held too, and a load under another one is refused by name.
  *   - A load checks the whole file first, then each segment, then that each segment saves back to
@@ -247,6 +247,9 @@ void hle_umd_state_walk(SrStateIo *io);
 uint32_t hle_umd_wait_restored(CpuState *s, int with_timer);
 uint32_t hle_umd_wait_cb_restored(CpuState *s);
 uint32_t hle_umd_activate_restored(void);
+/* hle.c: the VTimers. hle_kernel_interrupt.c: the VBLANK handlers. */
+void hle_vtimer_state_walk(SrStateIo *io);
+void hle_interrupt_state_walk(SrStateIo *io);
 /* hle.c: the calendar. hle_power.c: the clocks asked for, the callbacks, the locks. */
 void hle_rtc_state_walk(SrStateIo *io);
 void hle_power_state_walk(SrStateIo *io);

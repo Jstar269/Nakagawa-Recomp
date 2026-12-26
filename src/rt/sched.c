@@ -5044,7 +5044,6 @@ int sched_state_quiet(char *why, size_t cap) {
     if (s_cur >= 0) what = "a guest thread is running";
     else if (s_servicing_interrupts) what = "an interrupt is being served";
     else if (s_guest_reset_requested) what = "the program is being replaced (sceKernelLoadExec)";
-    else if (s_alarm_live) what = "a kernel alarm is set";
     else if (s_xfer_obj != 0u || s_xfer_queued) what = "a DMA transfer is pending";
     else if (sched_wait_object_policy()) what = "a wait on an object that no state holds is open";
     else if (sr_nested_frame_live()) what = "a nested guest call is live";
@@ -5220,7 +5219,10 @@ void sched_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_vbl_next_us);
     SR_STATE_FIELD(io, s_vbl_event_period_rem);
     SR_STATE_FIELD(io, s_dispatches_since_time);
+    SR_STATE_FIELD(io, s_alarms);
+    SR_STATE_FIELD(io, s_alarm_live);
     SR_STATE_FIELD(io, s_alarm_seq);
+    if (!io->failed && s_alarm_live > SCHED_ALARM_MAX) sr_state_fail(io, "%u kernel alarms", s_alarm_live);
     SR_STATE_FIELD(io, s_wait_sequence);
     SR_STATE_FIELD(io, s_pause_switch_from_yield);
     if (!io->failed && (s_stack_free_count < 0 || s_stack_free_count > SR_STACK_RANGE_MAX ||
