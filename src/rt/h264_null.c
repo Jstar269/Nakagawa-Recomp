@@ -16,6 +16,7 @@ typedef struct {
     uint64_t ps_offset;
     int64_t pts;
     int has_pts;
+    int pictureless;   /* the decoder can give no picture for it, so it was not given the unit */
 } SrH264AuMetadata;
 
 #define SR_H264_PARAM_SET_MAX 1024u   /* the largest SPS or PPS kept for sr_h264_reopen */
@@ -40,6 +41,7 @@ typedef struct {
      * parameter sets after a reopen. */
     SrH264ParamSet sps[SR_H264_SPS_IDS], pps[SR_H264_PPS_IDS];
     int drain_requested, resend_param_sets;
+    int taken_pictureless;   /* the unit sr_h264_au_take gave last (sr_h264_taken_unit_has_picture) */
 } SrH264Instance;
 
 static SrH264Instance s_instances[SR_H264_MAX_INSTANCES];
@@ -215,10 +217,10 @@ static void nal_span(const uint8_t *d, uint32_t len, uint32_t sc, uint32_t *from
     *to = *next < len && d[*next - 1u] == 0 ? *next - 1u : *next;
 }
 
-/* The id a parameter set NAL unit names: its first Exp-Golomb value (ue(v)) after `skip` bytes
- * of its payload (the byte after the NAL header), read past emulation prevention bytes
- * (00 00 03). -1 when the bytes end first or the value does not fit. */
-static int param_set_id(const uint8_t *nal, uint32_t len, uint32_t skip) {
+/* The Exp-Golomb value (ue(v)) that comes after `skip` bytes and `before` other such values in a NAL
+ * unit's payload (the byte after the NAL header on), read past emulation prevention bytes (00 00 03).
+ * -1 when the bytes end first or the value does not fit. */
+static int nal_ue(const uint8_t *nal, uint32_t len, uint32_t skip, int before) {
     uint8_t rbsp[16];
     uint32_t n = 0, zeros = 0;
     for (uint32_t i = 1; i < len && n < sizeof(rbsp); i++) {
@@ -226,14 +228,31 @@ static int param_set_id(const uint8_t *nal, uint32_t len, uint32_t skip) {
         zeros = nal[i] == 0 ? zeros + 1u : 0u;
         rbsp[n++] = nal[i];
     }
-    uint32_t bit = skip * 8u, lead = 0;
-    while (bit < n * 8u && !(rbsp[bit / 8u] & (0x80u >> (bit % 8u)))) { lead++; bit++; }
-    if (bit >= n * 8u || lead > 8u || bit + 1u + lead > n * 8u) return -1;
-    bit++;
-    uint32_t value = 0;
-    for (uint32_t i = 0; i < lead; i++, bit++)
-        value = (value << 1) | ((rbsp[bit / 8u] >> (7u - bit % 8u)) & 1u);
-    return (int)((1u << lead) - 1u + value);
+    uint32_t bit = skip * 8u, value = 0;
+    for (; before >= 0; before--) {
+        uint32_t lead = 0;
+        while (bit < n * 8u && !(rbsp[bit / 8u] & (0x80u >> (bit % 8u)))) { lead++; bit++; }
+        if (bit >= n * 8u || lead > 16u || bit + 1u + lead > n * 8u) return -1;
+        bit++;
+        value = 0;
+        for (uint32_t i = 0; i < lead; i++, bit++)
+            value = (value << 1) | ((rbsp[bit / 8u] >> (7u - bit % 8u)) & 1u);
+        value += (1u << lead) - 1u;
+    }
+    return (int)value;
+}
+
+/* Whether an access unit's picture needs no other: every slice of it is an IDR or an I slice. */
+static int unit_stands_alone(const uint8_t *d, uint32_t len) {
+    int slices = 0;
+    for (uint32_t sc = next_start_code(d, len, 0); sc + 3u < len; sc = next_start_code(d, len, sc + 3u)) {
+        const unsigned type = d[sc + 3u] & 0x1fu;
+        if (type < 1u || type > 5u) continue;
+        slices++;
+        /* slice_type follows first_mb_in_slice; I is 2 and 7 */
+        if (type != 5u && (type != 1u || nal_ue(d + sc + 3u, len - (sc + 3u), 0u, 1) % 5 != 2)) return 0;
+    }
+    return slices != 0;
 }
 
 /* Keep the access unit's SPS and PPS (NAL types 7 and 8) for sr_h264_reopen, the last of each
@@ -249,10 +268,10 @@ static void keep_param_sets(SrH264Instance *instance, const uint8_t *d, uint32_t
         nal_span(d, len, sc, &from, &to, &next);
         SrH264ParamSet *set = NULL;
         if (type == 7u) {   /* seq_parameter_set_id follows profile, flags and level */
-            const int id = param_set_id(d + sc + 3u, to - (sc + 3u), 3u);
+            const int id = nal_ue(d + sc + 3u, to - (sc + 3u), 3u, 0);
             if (id >= 0 && (uint32_t)id < SR_H264_SPS_IDS) set = &instance->sps[id];
         } else if (type == 8u) {
-            const int id = param_set_id(d + sc + 3u, to - (sc + 3u), 0u);
+            const int id = nal_ue(d + sc + 3u, to - (sc + 3u), 0u, 0);
             if (id >= 0 && (uint32_t)id < SR_H264_PPS_IDS) set = &instance->pps[id];
         }
         if (set && to - from <= SR_H264_PARAM_SET_MAX) {
@@ -331,12 +350,26 @@ static int pump_program_stream(SrH264Instance *instance) {
                 instance->ps_failed = 1;
                 return -1;
             }
+            const uint32_t at = instance->au_metadata_head + instance->au_metadata_count;
+            instance->au_metadata[at].ps_offset = au.ps_offset;
+            instance->au_metadata[at].pts = au.pts;
+            instance->au_metadata[at].has_pts = au.has_pts != 0;
+            /* A decoder that started over has none of the pictures a unit refers to, so it gives no
+             * picture for one: such units are handed out without being decoded. */
+            instance->au_metadata[at].pictureless =
+                instance->resend_param_sets && !unit_stands_alone(au.data, au.size);
+            instance->au_metadata_count++;
+            if (instance->au_metadata[at].pictureless) {
+                keep_param_sets(instance, au.data, au.size);
+                sr_psmf_au_release(&au);
+                continue;
+            }
             SrH264AccessUnit backend_au;
             backend_au.data = au.data;
             backend_au.size = au.size;
             backend_au.pts = au.pts;
             backend_au.has_pts = au.has_pts != 0;
-            /* The first unit after sr_h264_reopen takes the stream's SPS and PPS of every id. */
+            /* The first unit decoded after sr_h264_reopen takes the stream's SPS and PPS of every id. */
             uint8_t *with_sets = NULL;
             if (instance->resend_param_sets) {
                 uint32_t size = 0;
@@ -358,10 +391,6 @@ static int pump_program_stream(SrH264Instance *instance) {
             }
             instance->resend_param_sets = 0;
             keep_param_sets(instance, au.data, au.size);
-            uint32_t at = instance->au_metadata_head + instance->au_metadata_count++;
-            instance->au_metadata[at].ps_offset = au.ps_offset;
-            instance->au_metadata[at].pts = au.pts;
-            instance->au_metadata[at].has_pts = au.has_pts != 0;
             sr_psmf_au_release(&au);
         }
         uint64_t cursor_after = sr_psmf_producer_stream_cursor(instance->ps_demux);
@@ -458,10 +487,11 @@ int sr_h264_reopen(int id) {
     if (!sr_h264_can_reopen(id)) return -1;
     if (instance->drain_requested) {
         if (sr_h264_reset(id) < 0) return -1;
+        sr_psmf_producer_restart(instance->ps_demux);
         instance->resend_param_sets = 1;
         return 1;
     }
-    sr_psmf_producer_reset(instance->ps_demux);
+    sr_psmf_producer_restart(instance->ps_demux);
     instance->au_metadata_head = 0;
     instance->au_metadata_count = 0;
     instance->ps_eos = 0;
@@ -550,7 +580,26 @@ int sr_h264_au_take(int id, int eos, uint64_t *psConsumed, int64_t *pts) {
             sr_psmf_producer_unit_offset(instance->ps_demux, SR_PSMF_AU_VIDEO);
     }
     if (pts) *pts = current.has_pts ? current.pts : -1;
+    instance->taken_pictureless = current.pictureless;
     return 1;
+}
+
+int sr_h264_taken_unit_has_picture(int id) {
+    const SrH264Instance *instance = instance_for(id);
+    return instance && !instance->taken_pictureless;
+}
+
+SrPsmfOpenUnit sr_h264_open_unit(int id) {
+    SrH264Instance *instance = instance_for(id);
+    if (!instance || !instance->ps_demux || instance->ps_failed || instance->ps_eos) return SR_PSMF_UNIT_UNKNOWN;
+    return sr_psmf_producer_open_unit(instance->ps_demux);
+}
+
+int sr_h264_au_take_whole(int id, uint64_t *psConsumed, int64_t *pts) {
+    SrH264Instance *instance = instance_for(id);
+    if (!instance || !instance->ps_demux || instance->ps_failed || instance->ps_eos) return -1;
+    if (sr_psmf_producer_close_whole_unit(instance->ps_demux) && pump_program_stream(instance) < 0) return -1;
+    return sr_h264_au_take(id, 0, psConsumed, pts);
 }
 
 int sr_h264_au_peek_pts(int id, int64_t *pts) {

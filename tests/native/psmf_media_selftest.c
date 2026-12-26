@@ -40,7 +40,12 @@
 #include "perf.h"
 #include "iso.h"
 #include "videorec.h"
+/* The guest time mpeg.c reads, which a case moves on (test_mpeg_slow_reader). */
+static uint64_t s_media_vtime_us;
+static uint64_t media_vtime_us(void) { return s_media_vtime_us; }
+#define sched_vtime_us media_vtime_us
 #include "mpeg.c"
+#undef sched_vtime_us
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -6034,7 +6039,7 @@ enum {
     EF_DESC = 0x08600000u, EF_DATA = 0x08610000u, EF_RING = 0x08630000u, EF_HDR = 0x08640000u,
     EF_AU = 0x08641000u, EF_ATTR = 0x08641100u, EF_OFF = 0x08641110u, EF_INIT = 0x08641120u,
     EF_YCPTR = 0x08641310u, EF_YCBCR = 0x08400000u, EF_RING_DATA = 0x086c0000u,
-    EF_CALLBACK = 0x087f0000u,
+    EF_CALLBACK = 0x087f0000u, SL_FRAME = 0x08680000u,
 };
 static const uint8_t *s_ef_source;
 static uint32_t s_ef_packets, s_ef_next, s_ef_short_at;
@@ -6409,8 +6414,8 @@ static void sp_backend_restore(const char *before) {
 
 /* #3588 at the H.264 layer, through a backend that records what reaches it: sr_h264_reopen
  * after an end. `drained`: the decoder was asked to drain (sr_h264_frame_ex with eos) before the
- * end; it is reset, and the next unit takes every SPS and PPS the stream gave (one SPS, PPS ids 0
- * and 1). Otherwise the decoder goes on as it is: no reset and nothing resent, and the demux takes
+ * end; it is reset, and the next unit that refers to no other takes every SPS and PPS the stream gave
+ * (one SPS, PPS ids 0 and 1); one that does is handed out without the decoder being given it. Otherwise the decoder goes on as it is: no reset and nothing resent, and the demux takes
  * the next packets. */
 static int s_rp_units, s_rp_resets, s_rp_last_sps, s_rp_last_pps;
 static int rp_create(void) { s_rp_units = s_rp_resets = 0; return 0; }
@@ -6443,6 +6448,7 @@ static void test_h264_reopen_after_end(int drained) {
     static const uint8_t pps1[] = {0, 0, 0, 1, 0x68, 0x5c};                     /* pic id 1 */
     static const uint8_t idr[] = {0, 0, 0, 1, 0x65, 0x88, 0x84};
     static const uint8_t p_slice[] = {0, 0, 0, 1, 0x41, 0x9a};
+    static const uint8_t i_slice[] = {0, 0, 0, 1, 0x41, 0x88};
     const char *const what = drained ? "h264-reopen (drained)" : "h264-reopen (not drained)";
     char msg[160];
     const char *before = sr_h264_selected_backend();
@@ -6454,8 +6460,8 @@ static void test_h264_reopen_after_end(int drained) {
     b.at = 0;
     b.overflow = 0;
     if (!b.d) { CHECK(0, "h264-reopen: the stream buffer is allocated"); return; }
-    /* Unit 0 carries the parameter sets; units 1 to 4 are one slice each. Units 0-2 are fed
-     * before the end, units 3 and 4 after it. */
+    /* Unit 0 carries the parameter sets; units 1 to 5 are one slice each, an I slice in unit 4. Units
+     * 0-2 are fed before the end, units 3 to 5 after it. */
     memcpy(es, aud, sizeof(aud)); n = sizeof(aud);
     memcpy(es + n, sps0, sizeof(sps0)); n += sizeof(sps0);
     memcpy(es + n, pps0, sizeof(pps0)); n += sizeof(pps0);
@@ -6464,7 +6470,8 @@ static void test_h264_reopen_after_end(int drained) {
     add_video_pes(&b, 1, 90000, es, n);
     memcpy(es, aud, sizeof(aud));
     memcpy(es + sizeof(aud), p_slice, sizeof(p_slice));
-    for (int i = 1; i <= 4; i++) {
+    for (int i = 1; i <= 5; i++) {
+        memcpy(es + sizeof(aud), i == 4 ? i_slice : p_slice, sizeof(p_slice));
         add_video_pes(&b, 1, 90000 + 3003 * i, es, (uint32_t)(sizeof(aud) + sizeof(p_slice)));
         if (i == 2) n = b.at;   /* the end comes after unit 2 */
     }
@@ -6489,8 +6496,9 @@ static void test_h264_reopen_after_end(int drained) {
     CHECK(sr_h264_reopen(id) == drained && s_rp_resets == drained, msg);
     snprintf(msg, sizeof(msg), "%s: the units after the end go in and come out", what);
     CHECK(sr_h264_feed(id, b.d + n, b.at - n) >= 0 && sr_h264_au_take(id, 0, &consumed, &pts) == 1 &&
-              s_rp_units == 4, msg);
-    snprintf(msg, sizeof(msg), "%s: the first unit after the end takes %s", what,
+              sr_h264_taken_unit_has_picture(id) == !drained && sr_h264_au_take(id, 0, &consumed, &pts) == 1 &&
+              sr_h264_taken_unit_has_picture(id) && s_rp_units == 5 - drained, msg);
+    snprintf(msg, sizeof(msg), "%s: the first unit decoded after the end takes %s", what,
              drained ? "the SPS and both PPS ids again" : "no parameter set");
     CHECK(s_rp_last_sps == drained && s_rp_last_pps == 2 * drained, msg);
     sr_h264_destroy(id);
@@ -6516,6 +6524,436 @@ static uint32_t av_split_picture_at(const uint8_t *ps, uint32_t n, int k) {
         at = pes + 6u + (((uint32_t)ps[pes + 4] << 8) | ps[pes + 5]);
     }
     return 0;
+}
+
+/* ---- a movie whose reader is slow (#286, #3588) ----------------------------------------------
+ *
+ * SL_PICTURES pictures of FIX_W_MBS x FIX_H_MBS macroblocks in groups of SL_GROUP. A group's first is
+ * an IDR picture; each later one refers to the one before it: it skips all but its last eight
+ * macroblocks and one of the first eight, which are plain samples. So a picture is right only when
+ * every picture of its group before it was. The packs are laid out as a PSP movie's: one ring packet
+ * each, the pictures run through them without a gap, only a group's last pack is padded, and with
+ * `table` a group begins with a private stream 2 packet that holds the size of each of its pictures. */
+enum { SL_PICTURES = 24, SL_GROUP = 8, SL_MBS = FIX_W_MBS * FIX_H_MBS, SL_CAP = 256u * 1024u };
+static uint8_t s_sl_ps[SL_CAP];
+static uint32_t s_sl_packets;
+static uint8_t s_sl_luma[SL_PICTURES][SL_MBS];   /* what each macroblock of each picture shows */
+static uint32_t s_sl_begin[SL_PICTURES];         /* the ring packet a picture begins in */
+static uint32_t s_sl_end[SL_PICTURES];           /* the ring packets up to its last byte */
+static int s_sl_ends_pack[SL_PICTURES];          /* its last byte ends a pack or the pack's pictures */
+
+static void sl_picture(int k, ByteOut *out) {
+    static const uint8_t aud[6] = { 0, 0, 0, 1, 0x09, 0x10 };
+    static uint8_t scratch[8192];
+    const int g = k % SL_GROUP;
+    uint8_t pcm[384];
+    BitW w;
+    if (g) memcpy(s_sl_luma[k], s_sl_luma[k - 1], SL_MBS);
+    for (int mb = 0; mb < SL_MBS; mb++)
+        if (!g || mb >= SL_MBS / 2 || mb == g - 1) s_sl_luma[k][mb] = (uint8_t)(30 + 7 * k + mb);
+    bo_raw(out, aud, sizeof(aud));
+    if (!g) {
+        bw_reset(&w, scratch, sizeof(scratch));
+        write_sps_ex(&w, FIX_W_MBS, FIX_H_MBS);
+        emit_nal(out, 0x67, &w);
+        bw_reset(&w, scratch, sizeof(scratch));
+        write_pps(&w);
+        emit_nal(out, 0x68, &w);
+    }
+    bw_reset(&w, scratch, sizeof(scratch));
+    bw_ue(&w, 0u);                      /* first_mb_in_slice */
+    bw_ue(&w, g ? 0u : 2u);             /* slice_type: P or I */
+    bw_ue(&w, 0u);                      /* pic_parameter_set_id */
+    bw_u(&w, (uint32_t)g, 4);           /* frame_num */
+    if (!g) bw_ue(&w, (uint32_t)(k / SL_GROUP % 2));   /* idr_pic_id */
+    bw_u(&w, 2u * (uint32_t)g % 16u, 4);   /* pic_order_cnt_lsb */
+    if (g) {
+        bw_bit(&w, 0);                  /* num_ref_idx_active_override_flag */
+        bw_bit(&w, 0);                  /* ref_pic_list_modification_flag_l0 */
+        bw_bit(&w, 0);                  /* adaptive_ref_pic_marking_mode_flag */
+    } else {
+        bw_bit(&w, 0);                  /* no_output_of_prior_pics_flag */
+        bw_bit(&w, 0);                  /* long_term_reference_flag */
+    }
+    bw_se(&w, 0);                       /* slice_qp_delta */
+    uint32_t skipped = 0u;
+    for (int mb = 0; mb < SL_MBS; mb++) {
+        if (g && mb < SL_MBS / 2 && mb != g - 1) { skipped++; continue; }
+        if (g) bw_ue(&w, skipped);      /* mb_skip_run */
+        skipped = 0u;
+        bw_ue(&w, g ? 30u : 25u);       /* mb_type: I_PCM */
+        memset(pcm, s_sl_luma[k][mb], 256u);
+        memset(pcm + 256, 128, 128u);
+        bw_raw(&w, pcm, sizeof(pcm));
+    }
+    bw_trailing(&w);
+    CHECK(!w.overflow, "slow reader: the picture fits its buffer");
+    emit_nal(out, g ? 0x41 : 0x65, &w);
+}
+
+/* `table`: 0 none, 1 right; 2 and 3: each size a hundred bytes too small or too big. */
+static void sl_build(int table) {
+    static uint8_t es[SL_GROUP * 8192];
+    static const uint8_t pack[14] = { 0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xf8 };
+    uint32_t at = 0u;                   /* in s_sl_ps */
+    for (int first = 0; first < SL_PICTURES; first += SL_GROUP) {
+        ByteOut o = { es, sizeof(es), 0u, 0 };
+        uint32_t end[SL_GROUP], done = 0u;
+        for (int i = 0; i < SL_GROUP; i++) {
+            sl_picture(first + i, &o);
+            end[i] = o.n;
+        }
+        CHECK(!o.overflow, "slow reader: a group fits its buffer");
+        for (int n = 0; done < o.n; n++) {
+            uint8_t *p = s_sl_ps + at;
+            uint32_t w = sizeof(pack);
+            if (at + MPEG_PACKET_SIZE > SL_CAP) { CHECK(0, "slow reader: the movie fits its buffer"); return; }
+            memset(p, 0, MPEG_PACKET_SIZE);
+            memcpy(p, pack, sizeof(pack));
+            if (!n && table) {
+                uint8_t *t = p + w;
+                be32_at(t, 0x1bfu);
+                t[5] = (uint8_t)(18u + 4u * SL_GROUP);
+                t[6] = 1u;
+                t[7] = 0xe0u;
+                t[21] = (uint8_t)(2u + 4u * SL_GROUP);
+                t[23] = SL_GROUP;
+                for (int i = 0; i < SL_GROUP; i++)
+                    be32_at(t + 24 + 4 * i, (end[i] - (i ? end[i - 1] : 0u) + (table == 2 ? 0u - 100u : table == 3 ? 100u : 0u)) | (i + 1 < SL_GROUP ? 0x00800000u : 0u));
+                w += 24u + 4u * SL_GROUP;
+            }
+            const uint32_t opt = n ? 0u : 5u;
+            uint32_t len = MPEG_PACKET_SIZE - w - 9u - opt;
+            if (len > o.n - done) len = o.n - done;
+            const uint32_t left = MPEG_PACKET_SIZE - w - 9u - opt - len;
+            const uint32_t stuff = left < 6u ? left : 0u;    /* too small for a padding packet */
+            be32_at(p + w, 0x1e0u);
+            p[w + 4] = (uint8_t)((3u + opt + stuff + len) >> 8);
+            p[w + 5] = (uint8_t)(3u + opt + stuff + len);
+            p[w + 6] = 0x81u;
+            p[w + 7] = n ? 0u : 0x80u;
+            p[w + 8] = (uint8_t)(opt + stuff);
+            if (!n) put_pts(p + w + 9, FIX_BASE + av_video_pts(first));
+            memset(p + w + 9 + opt, 0xff, stuff);
+            memcpy(p + w + 9 + opt + stuff, es + done, len);
+            if (left >= 6u) put_padding_packet(p + MPEG_PACKET_SIZE - left, left);
+            for (int i = 0; i < SL_GROUP; i++) {
+                const uint32_t begin = i ? end[i - 1] : 0u;
+                if (begin >= done && begin < done + len) s_sl_begin[first + i] = at / MPEG_PACKET_SIZE;
+                if (end[i] > done && end[i] <= done + len) {
+                    s_sl_end[first + i] = at / MPEG_PACKET_SIZE + 1u;
+                    s_sl_ends_pack[first + i] = end[i] == done + len;
+                }
+            }
+            done += len;
+            at += MPEG_PACKET_SIZE;
+        }
+    }
+    s_sl_packets = at / MPEG_PACKET_SIZE;
+}
+
+/* A decoder that gives a picture only once the next unit is there, or when it is drained, as Media
+ * Foundation's can. */
+static int s_sl_in, s_sl_out;
+static int sl_create(void) { s_sl_in = s_sl_out = 0; return s_sp_platform->create(); }
+static int sl_reset(int id) { s_sl_in = s_sl_out = 0; return s_sp_platform->reset(id); }
+static int sl_submit(int id, const SrH264AccessUnit *au) {
+    const int r = s_sp_platform->submit_au(id, au);
+    s_sl_in += r >= 0;
+    return r;
+}
+static int sl_frame(int id, int eos, const SrH264FrameTarget *target, SrH264FrameInfo *info) {
+    if (!eos && s_sl_in - s_sl_out < 2) return 0;
+    const int r = s_sp_platform->frame(id, eos, target, info);
+    s_sl_out += r > 0;
+    return r;
+}
+static const SrH264Backend s_sl_backend = {"holds-one", sl_create, sp_destroy, sl_reset, sl_submit, sl_frame};
+
+/* How a run is played. */
+typedef struct {
+    int table;          /* the stream gives the sizes of its pictures */
+    int sized;          /* the header, with the movie's length, is known (sceMpegQueryStreamOffset) */
+    int rgb;            /* sceMpegAvcDecode instead of sceMpegAvcDecodeYCbCr; needs `sized` */
+    int holds;          /* the decoder holds a picture back */
+    uint32_t cut;       /* the read that comes late begins at this packet */
+    uint32_t every;     /* or: one every so many packets */
+    uint32_t stall_ms;  /* and it comes after this long */
+    uint32_t packets;   /* the packets in the file; the header counts them all */
+    int plays;          /* times the movie is put, one after the other */
+} SlRun;
+enum { SL_SEEN = 4 * SL_PICTURES };
+static int s_sl_seen[SL_SEEN], s_sl_shown;       /* the picture shown, or -1 when it is none of them */
+static int s_sl_early_end, s_sl_refused;
+static int s_sl_stops;                           /* sceMpegAvcDecodeStopYCbCr during a late read */
+static uint32_t s_sl_file, s_sl_short;           /* packets served over all plays; the next cut */
+static const SlRun *s_sl_run;
+
+static void sl_fill_body(CpuState *s) {
+    uint32_t give = s->r[5];
+    const uint32_t all = s_sl_run->packets * (uint32_t)s_sl_run->plays;
+    if (give > all - s_sl_file) give = all - s_sl_file;
+    if (give > s_sl_run->packets - s_sl_file % s_sl_run->packets)      /* a play's last read runs short */
+        give = s_sl_run->packets - s_sl_file % s_sl_run->packets;
+    if (s_sl_short > s_sl_file && give > s_sl_short - s_sl_file) give = s_sl_short - s_sl_file;
+    else if (s_sl_short == s_sl_file) give = 0u;
+    memcpy(SR_HOST(s->r[4]), s_sl_ps + (size_t)(s_sl_file % s_sl_run->packets) * MPEG_PACKET_SIZE,
+           (size_t)give * MPEG_PACKET_SIZE);
+    s_sl_file += give;
+    s->r[2] = give;
+    SR_AOT_RETURN_CAPTURE(s, s->r[31]);
+}
+
+/* Which picture is shown: every macroblock's middle sample has that picture's value. */
+static int sl_which(int rgb) {
+    for (int k = 0; k < SL_PICTURES; k++) {
+        int right = 1;
+        for (int mb = 0; mb < SL_MBS && right; mb++) {
+            const uint32_t x = (uint32_t)(mb % FIX_W_MBS) * 16u + 8u, y = (uint32_t)(mb / FIX_W_MBS) * 16u + 8u;
+            uint8_t px[4];
+            ref_psp_rgba(s_sl_luma[k][mb], 128, 128, px);
+            right = rgb ? guest_bytes_are(SL_FRAME + (y * 512u + x) * 4u, 1u, px[0])
+                        : MEM_R8(ref_ycbcr_luma(EF_YCBCR, x, y)) == s_sl_luma[k][mb];
+        }
+        if (right) return k;
+    }
+    return -1;
+}
+
+static void sl_show(int rgb) {
+    if (s_sl_shown < SL_SEEN) s_sl_seen[s_sl_shown] = sl_which(rgb);
+    s_sl_shown++;
+}
+
+/* Takes and decodes units until there is no data. */
+static void sl_drain(uint32_t avc) {
+    for (int guard = 0; guard < 4 * SL_PICTURES; guard++) {
+        const uint32_t r = guest_mpeg_import(NID_MPEG_GET_AVC_AU, EF_DESC, avc, EF_AU, EF_ATTR, 0u);
+        if (r != 0u) { s_sl_refused |= r != SCE_MPEG_ERROR_NO_DATA; return; }
+        MEM_W32(EF_INIT, 0u);
+        if (s_sl_run->rgb) {
+            Mpeg *ctx = mpeg_find(EF_DESC);
+            const int before = ctx->h264Frames;
+            const uint32_t d = mpeg_avc_decode(EF_DESC, EF_AU, 512u, EF_YCPTR, EF_INIT);
+            s_sl_refused |= d != 0u && d != SCE_MPEG_ERROR_NO_DATA;
+            if (ctx->h264Frames > before) sl_show(1);
+        } else {
+            const uint32_t d = guest_mpeg_import(NID_DECODE_YCBCR, EF_DESC, EF_AU, EF_YCPTR, EF_INIT, 0u);
+            s_sl_refused |= d != 0u && d != SCE_MPEG_ERROR_NO_DATA;
+            if (MEM_R32(EF_INIT) == 1u) sl_show(0);
+        }
+    }
+}
+
+static uint32_t sl_put(void) {
+    const uint32_t room = guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, EF_RING, 0u, 0u, 0u, 0u);
+    return room ? guest_mpeg_import(NID_MPEG_RINGBUFFER_PUT, EF_RING, room < 8u ? room : 8u, room, 0u, 0u) : 0u;
+}
+
+/* The player asks again every 16 ms while its reader has nothing. A player that knows the movie's
+ * length says so by a put of no packets (#3386); another lets its callback come back short. */
+static void sl_poll(uint32_t avc, uint32_t ms) {
+    for (uint32_t t = 0; t <= ms; t += 16u) {
+        if (s_sl_run->sized) (void)guest_mpeg_import(NID_MPEG_RINGBUFFER_PUT, EF_RING, 0u, 32u, 0u, 0u);
+        else (void)sl_put();
+        sl_drain(avc);
+        s_media_vtime_us += 16000u;
+    }
+}
+
+/* Plays `run`; returns the context, or NULL when there is no decoder. The caller ends sceMpeg. */
+static Mpeg *sl_play(const SlRun *run, uint32_t *avc_out) {
+    s_sl_run = run;
+    s_sl_file = s_sl_shown = s_sl_early_end = s_sl_refused = 0;
+    s_sl_short = run->every ? run->every : run->cut ? run->cut : UINT32_MAX;
+    (void)sr_h264_select_backend_object(run->holds ? &s_sl_backend : s_sp_platform);
+    memset(SR_HOST(EF_HDR), 0, 2048u);
+    memcpy(SR_HOST(EF_HDR), "PSMF0015", 8u);
+    be32_at((uint8_t *)SR_HOST(EF_HDR + 8u), 2048u);
+    be32_at((uint8_t *)SR_HOST(EF_HDR + 12u), s_sl_packets * MPEG_PACKET_SIZE);
+    MEM_W8(EF_HDR + 0x8eu, FIX_W_MBS);
+    MEM_W8(EF_HDR + 0x8fu, FIX_H_MBS);
+    MEM_W32(EF_CALLBACK, 0u);
+    sr_register(EF_CALLBACK, sl_fill_body);
+    MEM_W32(EF_DESC, 0u);
+    CHECK(mpeg_ringbuffer_construct(EF_RING, 32u, EF_RING_DATA, 32u * MPEG_RING_BYTES_PER_PKT, EF_CALLBACK, 0u) == 0u &&
+              mpeg_create(EF_DESC, EF_DATA, 0x10000u, EF_RING, 512u, 0u, 0u) == 0u &&
+              (!run->sized || mpeg_query_stream_offset(EF_DESC, EF_HDR, EF_OFF) == 0u) &&
+              mpeg_avc_init_ycbcr(EF_DESC, 1u, 480u, 272u, EF_YCBCR) == 0u,
+          "slow reader: the ring, the context and the picture buffer are set up");
+    MEM_W32(EF_YCPTR, run->rgb ? SL_FRAME : EF_YCBCR);
+    const uint32_t avc = *avc_out = mpeg_regist_stream(EF_DESC, MPEG_AVC_STREAM, 0u);
+    Mpeg *ctx = mpeg_find(EF_DESC);
+    const uint32_t all = run->packets * (uint32_t)run->plays;
+    for (int guard = 0; guard < 4096 && s_sl_file < all; guard++) {
+        (void)sl_put();
+        if (!ctx || ctx->h264 < 0) return NULL;
+        sl_drain(avc);
+        if (s_sl_file == s_sl_short) {
+            sl_poll(avc, run->stall_ms);
+            if (s_sl_stops) {
+                MEM_W32(EF_INIT, 0u);
+                s_sl_refused |= guest_mpeg_import(NID_STOP_YCBCR, EF_DESC, EF_YCPTR, EF_INIT, 0u, 0u) != 0u;
+                if (MEM_R32(EF_INIT) == 1u) sl_show(0);
+            }
+            s_sl_early_end |= ctx->streamEnded;
+            s_sl_short = run->every ? s_sl_short + run->every : UINT32_MAX;
+        }
+    }
+    return ctx;
+}
+
+/* The movie is over: its end came after the wait, no more than one picture is still in the decoder, which
+ * sceMpegAvcDecodeStopYCbCr hands over, and the ring is empty. */
+static int sl_end(Mpeg *ctx, uint32_t avc) {
+    sl_poll(avc, 2u * MPEG_FEED_WAIT_US / 1000u);
+    const int over = ctx->streamEnded && ctx->videoEnd && !ctx->h264DemuxFailed && !s_sl_refused;
+    if (!s_sl_run->rgb) {
+        MEM_W32(EF_INIT, 0u);
+        s_sl_refused |= guest_mpeg_import(NID_STOP_YCBCR, EF_DESC, EF_YCPTR, EF_INIT, 0u, 0u) != 0u;
+        if (MEM_R32(EF_INIT) == 1u) sl_show(0);
+    }
+    const int shown = s_sl_shown;
+    sl_poll(avc, 40u * 16u);            /* and it stays over */
+    return over && !s_sl_refused && ctx->streamEnded && s_sl_shown == shown &&
+           guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, EF_RING, 0u, 0u, 0u, 0u) == 32u;
+}
+
+/* The pictures shown are the first `n` of the movie's plays, each once, in order and right. */
+static int sl_all_right(int n) {
+    int right = s_sl_shown == n;
+    for (int i = 0; i < n && right; i++) right = s_sl_seen[i] == i % SL_PICTURES;
+    return right;
+}
+/* Whatever a cut damaged, no picture comes out of order, and the last group is right. A damaged picture
+ * can look like the one before it, from which the decoder fills it up. */
+static int sl_goes_on(void) {
+    int last = -1;
+    for (int i = 0; i < s_sl_shown && i < SL_SEEN; i++) {
+        if (s_sl_seen[i] < 0) continue;
+        if (s_sl_seen[i] < last) return 0;
+        last = s_sl_seen[i];
+    }
+    for (int i = 0; i < SL_GROUP; i++)
+        if (s_sl_shown < SL_GROUP || s_sl_seen[s_sl_shown - 1 - i] != SL_PICTURES - 1 - i) return 0;
+    return 1;
+}
+
+static void sl_report(const char *what, const SlRun *run) {
+    fprintf(stderr, "FAIL: slow reader, %s: table %d, sized %d, rgb %d, holds %d, cut %u, every %u, %u ms, %u of %u packets, "
+                    "%d plays: shown %d:", what, run->table, run->sized, run->rgb, run->holds, run->cut, run->every,
+            run->stall_ms, run->packets, s_sl_packets, run->plays, s_sl_shown);
+    for (int i = 0; i < s_sl_shown && i < SL_SEEN; i++) fprintf(stderr, " %d", s_sl_seen[i]);
+    fprintf(stderr, "\n");
+    failures++;
+}
+
+/* A read that comes late costs a movie with a table of sizes nothing, wherever it cuts the stream: every
+ * packet of the movie is tried. Without the table, or when it is later than the wait, the movie goes on
+ * and is right again from the next IDR picture. A file that stops anywhere still ends.
+ * MUTANT: end a feed at the first dry GetAvcAu -- the pictures up to the next IDR are lost.
+ * MUTANT: keep the rest of a cut picture after an end -- the decoder refuses it for good.
+ * MUTANT: never end a feed whose picture is cut -- a file that stops inside one does not end. */
+static void test_mpeg_slow_reader(void) {
+    if (!s_sp_platform || !sr_h264_backend_available()) {
+        media_skip("a movie whose reader is slow needs a real H.264 backend\n");
+        return;
+    }
+    const char *before = sr_h264_selected_backend();
+    uint32_t avc = 0u;
+    for (int table = 0; table < 2; table++) {
+        sl_build(table);
+        CHECK(s_sl_packets > 3u * SL_PICTURES / 2u, "slow reader: the pictures run over several packets");
+        for (int kind = 0; kind < 5; kind++) {
+            SlRun run = {0};
+            run.table = table;
+            run.sized = kind == 1 || kind >= 3;
+            run.rgb = kind >= 3;
+            run.holds = kind == 2 || kind == 4;
+            run.plays = 1;
+            run.packets = s_sl_packets;
+            for (uint32_t cut = 0; cut < s_sl_packets; cut++) {   /* 0: no read is late */
+                for (int late = 0; late < (cut ? 2 : 1); late++) {
+                    run.cut = cut;
+                    run.stall_ms = late ? 3000u : 500u;
+                    Mpeg *ctx = sl_play(&run, &avc);
+                    const int over = ctx && sl_end(ctx, avc);
+                    const int whole = !cut || (table && !late);
+                    checks++;
+                    if (!over || !(whole ? sl_all_right(SL_PICTURES) && !s_sl_early_end
+                                         : cut > s_sl_begin[SL_PICTURES - SL_GROUP] || sl_goes_on()))
+                        sl_report(late ? "later than the wait" : "a late read", &run);
+                    mpeg_finish();
+                }
+            }
+            run.stall_ms = 100u;
+            run.cut = 0u;
+            run.every = 7u;
+            Mpeg *ctx = sl_play(&run, &avc);
+            checks++;
+            if (!ctx || !sl_end(ctx, avc) || (table && !sl_all_right(SL_PICTURES))) sl_report("one after the other", &run);
+            mpeg_finish();
+            run.every = 0u;
+            /* The file stops here: the pictures before are right, and the movie ends. */
+            for (uint32_t packets = 1u; packets < s_sl_packets; packets++) {
+                int pictures = 0;
+                while (pictures < SL_PICTURES && s_sl_end[pictures] <= packets) pictures++;
+                run.packets = packets;
+                ctx = sl_play(&run, &avc);
+                const int over = ctx && sl_end(ctx, avc);
+                int right = s_sl_shown >= pictures && s_sl_shown <= pictures + 1;
+                for (int i = 0; i < pictures && right; i++) right = s_sl_seen[i] == i;
+                checks++;
+                if (!over || !right) sl_report("the file stops", &run);
+                mpeg_finish();
+            }
+            run.packets = s_sl_packets;
+        }
+        /* A game stops the decoder while its reader is late, and plays on: the picture the decoder held
+         * comes with the stop, and the movie is right again from the next IDR picture. */
+        for (int holds = 0; holds < 2; holds++) {
+            SlRun stop = {0};
+            stop.table = table;
+            stop.holds = holds;
+            stop.plays = 1;
+            stop.packets = s_sl_packets;
+            for (stop.cut = 1u; stop.cut <= s_sl_begin[SL_PICTURES - SL_GROUP]; stop.cut++) {
+                stop.stall_ms = 32u;
+                s_sl_stops = 1;
+                Mpeg *stopped = sl_play(&stop, &avc);
+                s_sl_stops = 0;
+                checks++;
+                if (!stopped || !sl_end(stopped, avc) || !sl_goes_on()) sl_report("a stop while it is late", &stop);
+                mpeg_finish();
+            }
+        }
+        /* The same movie three times over, as a loop puts it. */
+        SlRun loop = {0};
+        loop.table = table;
+        loop.plays = 3;
+        loop.packets = s_sl_packets;
+        Mpeg *ctx = sl_play(&loop, &avc);
+        checks++;
+        if (!ctx || !sl_end(ctx, avc) || !sl_all_right(3 * SL_PICTURES)) sl_report("a loop", &loop);
+        mpeg_finish();
+    }
+    /* A table that is wrong spoils pictures at a late read, but the movie goes on and ends. */
+    for (int table = 2; table < 4; table++) {
+        SlRun run = {0};
+        sl_build(table);
+        run.table = table;
+        run.plays = 1;
+        run.packets = s_sl_packets;
+        run.stall_ms = 100u;
+        for (run.cut = 1u; run.cut < s_sl_packets; run.cut++) {
+            Mpeg *ctx = sl_play(&run, &avc);
+            checks++;
+            if (!ctx || !sl_end(ctx, avc) || !(run.cut > s_sl_begin[SL_PICTURES - SL_GROUP] || sl_goes_on()))
+                sl_report("a wrong table", &run);
+            mpeg_finish();
+        }
+    }
+    sp_backend_restore(before);
 }
 
 static void test_mpeg_empty_put_closes_a_feed_short_of_the_header(int mode) {
@@ -8454,6 +8892,7 @@ int main(int argc, char **argv) {
     test_mpeg_feed_end_without_stream_size(5);
     test_mpeg_feed_end_without_stream_size(6);
     test_mpeg_feed_end_without_stream_size(7);
+    test_mpeg_slow_reader();
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(0);
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(1);
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(2);

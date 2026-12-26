@@ -182,10 +182,17 @@ typedef struct {
      * known, that and no put since closes the feed short of the header's count (#3386). */
     int feedEmptyPut;
     uint32_t feedEmptyPutAt;
+    /* The feed ran short at or in an access unit whose size the stream gives: since when, in guest
+     * time, it waits for more (mpeg_feed_waits). */
+    int feedWaits;
+    uint64_t feedWaitsFrom;
     uint32_t videoDryAt, audioDryAt; /* fedPackets when a getter last found nothing to hand out */
     int h264;                    /* host H.264 backend id (-1 = none) */
     int h264Init, h264Frames;
     int h264Units;               /* access units handed out for decoding */
+    int h264Pictureless;         /* units handed out, not in h264Units, that no picture comes of
+                                  * (sr_h264_taken_unit_has_picture) and no decode call has had yet */
+    int feedDrains;              /* the stream has ended and the decoder is asked for what it holds */
     int avcFrameStatus;         /* 1 when the last AVC decode call produced a picture */
     int defaultFrameWidth, pixelMode;
     uint32_t streamWidth, streamHeight;
@@ -457,6 +464,31 @@ static int mpeg_feed_ran_short(const Mpeg *ctx) {
            !mpeg_feed_inside_packet(ctx);
 }
 
+/* How long a movie waits for the rest of its data before it is over, in guest time. Not measured:
+ * it is longer than a read that is only slow, and a file that stops inside a picture holds its last
+ * whole one that long. */
+#define MPEG_FEED_WAIT_US 1000000u
+
+/* UNMEASURED MODEL. The PSP takes the size of every access unit from the stream (psmf_producer.c),
+ * so it can tell a picture that is not all there yet, and a decoder is not asked for what it holds
+ * back while more may come. Here a feed that has run short waits MPEG_FEED_WAIT_US for more before it
+ * is over, when the stream gives those sizes. 1 while it waits. */
+static int s_mpeg_feed_waits_reported;   /* named once per run */
+static int mpeg_feed_waits(Mpeg *ctx) {
+    const uint64_t now = sched_vtime_us();
+    if (!ctx->feedWaits) {
+        if (!s_mpeg_feed_waits_reported) {
+            s_mpeg_feed_waits_reported = 1;
+            fprintf(stderr, "MPEG_FEED: a movie ran short at %" PRIu32 " packets and waits for more: the "
+                            "sizes its stream gives tell whether its last picture is whole (unmeasured model)\n",
+                    ctx->fedPackets);
+        }
+        ctx->feedWaits = 1;
+        ctx->feedWaitsFrom = now;
+    }
+    return now - ctx->feedWaitsFrom < MPEG_FEED_WAIT_US;
+}
+
 /* The last unit of a stream stays open in the demux, since only the next one would end it. Every
  * packet the header counts being in says nothing yet: a title that loops a movie keeps putting
  * packets past that count, from the start of the file, as slowly as it likes. The stream has ended
@@ -473,10 +505,7 @@ static int mpeg_feed_stopped(const Mpeg *ctx, uint32_t *dryAt) {
      * of the last-unit behaviour needs a game-context AV load on the PSP. */
     if (!ctx->totalPackets) return mpeg_feed_ran_short(ctx);
     if (ctx->fedPackets < ctx->totalPackets && !mpeg_feed_closed_short(ctx)) return 0;
-    if (*dryAt == ctx->fedPackets) {
-        if (mpeg_feed_closed_short(ctx)) mpeg_report_feed_closed_short(ctx);
-        return 1;
-    }
+    if (*dryAt == ctx->fedPackets) return 1;
     *dryAt = ctx->fedPackets;
     return 0;
 }
@@ -491,6 +520,7 @@ static void mpeg_audio_close_stream(Mpeg *ctx) {
         (ctx->audioFedPackets < ctx->totalPackets && !mpeg_feed_closed_short(ctx))) return;
     if (ctx->h264Init && ctx->h264 >= 0 ? !ctx->streamEnded : !mpeg_feed_stopped(ctx, &ctx->audioDryAt))
         return;
+    if (mpeg_feed_closed_short(ctx)) mpeg_report_feed_closed_short(ctx);
     ctx->audioDemuxEos = 1;
     if (sr_psmf_producer_feed_stream(ctx->audioDemux, NULL, 0, 1) < 0) {
         ctx->audioDemuxFailed = 1;
@@ -666,6 +696,7 @@ static void analyze(uint32_t buffer, Mpeg *ctx) {
     ctx->streamEnded = 0;
     ctx->feedShort = 0;
     ctx->feedEmptyPut = 0;
+    ctx->feedWaits = 0;
     ctx->videoDryAt = ctx->audioDryAt = 0;
 }
 
@@ -1003,7 +1034,8 @@ uint32_t mpeg_ringbuffer_available_size(uint32_t ring) {
  * A movie whose size is unknown ends at the first dry sceMpegGetAvcAu after its reader ran short
  * (mpeg_feed_ran_short). A reader that was only slow puts more, so that feed opens again the same
  * way; without this the rest of the movie was refused and its picture stood still. The unit that lay
- * open at that end was closed there, so what comes of it later is lost with it. */
+ * open at that end was closed there, so what comes of it later is dropped (sr_h264_reopen). A stream
+ * that gives the sizes of its units ends only after mpeg_feed_waits, so a slow read costs it nothing. */
 static int mpeg_feed_reopens(const Mpeg *ctx) {
     return (mpeg_feed_closed_short(ctx) || mpeg_feed_ran_short(ctx)) &&
            (ctx->streamEnded || ctx->audioDemuxEos);
@@ -1269,7 +1301,10 @@ uint32_t mpeg_ringbuffer_put(CpuState *s, uint32_t ring, uint32_t numPackets, ui
         rb_set(ring, RB_packetsAvail, now.avail + got);
         rb_set(ring, RB_packetsRead, nowRead);
         rb_set(ring, RB_packetsWritePos, writePos);
-        if (ctx) ctx->fedPackets = nowFed;
+        if (ctx) {
+            ctx->fedPackets = nowFed;
+            ctx->feedWaits = 0;
+        }
         if (got < chunk) break;
     }
     if (ctx && callbackShort) {
@@ -1325,6 +1360,15 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
      * holding some. Their access units have left the ring: each is handed out again to be
      * decoded out. The one picture the PSP's own YCbCr decoder holds back is not among them:
      * sceMpegAvcDecodeStopYCbCr hands it over, as on the PSP. */
+#if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
+    /* A feed that ran short after its last whole unit went out has an empty ring: it is over once it
+     * has waited. */
+    if (ctx->feedWaits && !ctx->streamEnded && ctx->h264Init && ctx->h264 >= 0 &&
+        rb_get(ring, RB_packetsAvail) == 0 && mpeg_feed_stopped(ctx, &ctx->videoDryAt) && !mpeg_feed_waits(ctx)) {
+        if (mpeg_feed_closed_short(ctx)) mpeg_report_feed_closed_short(ctx);
+        ctx->streamEnded = 1;
+    }
+#endif
     int held = ctx->streamEnded && ctx->h264Frames + ctx->ycbcrLag < ctx->h264Units;
     /* With no stream size known, or a feed closed short of it, the feed's end is the one
      * mpeg_feed_stopped found (#286, #3386). */
@@ -1353,13 +1397,36 @@ uint32_t mpeg_get_avc_au(uint32_t mpegAddr, uint32_t sid, uint32_t auAddr, uint3
         int64_t auPts = -1;
         int r = sr_h264_au_take(ctx->h264, 0, &psConsumed, &auPts);
         if (r == 0 && !ctx->streamEnded && mpeg_feed_stopped(ctx, &ctx->videoDryAt)) {
-            ctx->streamEnded = 1;
-            r = sr_h264_au_take(ctx->h264, 1, &psConsumed, &auPts);
+            /* A movie put whole ends here. One that ran short does too when nothing says whether its
+             * open unit is whole. */
+            const SrPsmfOpenUnit open = mpeg_feed_closed_short(ctx) || mpeg_feed_ran_short(ctx)
+                ? sr_h264_open_unit(ctx->h264) : SR_PSMF_UNIT_UNKNOWN;
+            const int waits = open != SR_PSMF_UNIT_UNKNOWN && mpeg_feed_waits(ctx);
+            if (open == SR_PSMF_UNIT_WHOLE) {
+                r = sr_h264_au_take_whole(ctx->h264, &psConsumed, &auPts);
+            } else if (!waits) {
+                if (mpeg_feed_closed_short(ctx)) mpeg_report_feed_closed_short(ctx);
+                ctx->streamEnded = 1;
+                /* What refers to the pictures before a drain is lost after it. So where the stream says
+                 * that a unit was cut off, the decoder is drained only if it holds pictures back. */
+                ctx->feedDrains = open == SR_PSMF_UNIT_UNKNOWN;
+                r = sr_h264_au_take(ctx->h264, 1, &psConsumed, &auPts);
+            }
         }
-        if (r > 0) ctx->h264Units++;
-        else if (r == 0 && held) r = 1;
+        if (r > 0) {
+            if (sr_h264_taken_unit_has_picture(ctx->h264)) ctx->h264Units++;
+            else ctx->h264Pictureless++;
+        } else if (r == 0 && held) {
+            ctx->feedDrains = 1;
+            r = 1;
+        }
         if (r == 0) {
-            if (ctx->streamEnded) ctx->videoEnd = 1;
+            if (ctx->streamEnded) {
+                ctx->videoEnd = 1;
+                /* What the ring still holds then is no unit: the rest of one that an earlier end cut
+                 * off. A player waits for the ring to read empty. */
+                rb_set(ring, RB_packetsAvail, 0u);
+            }
             g_mpeg_nodata++;
             au_write_pts(auAddr, 0, -1); au_write_pts(auAddr, 8, -1);
             return SCE_MPEG_ERROR_NO_DATA;
@@ -1533,7 +1600,7 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
     int gotFrame = 0;
 #ifdef SR_SDL3VK
     {
-        int eos = ctx->streamEnded;
+        int eos = ctx->streamEnded && ctx->feedDrains;
         SrH264FrameTarget target;
         SrH264FrameInfo info;
         memset(&target, 0, sizeof(target));
@@ -1541,7 +1608,9 @@ uint32_t mpeg_avc_decode(uint32_t mpegAddr, uint32_t auAddr, uint32_t frameWidth
         target.guest_buffer = buffer;
         target.frame_width = (int)width;
         target.pixel_mode = ctx->pixelMode;
-        gotFrame = sr_h264_frame_ex(ctx->h264, eos, &target, &info);
+        memset(&info, 0, sizeof(info));
+        if (ctx->h264Pictureless) ctx->h264Pictureless--;
+        else gotFrame = sr_h264_frame_ex(ctx->h264, eos, &target, &info);
         if (gotFrame > 0) { ctx->h264Frames++; ctx->picDelivered++; }
         else if (eos) ctx->h264Units = ctx->h264Frames;
         /* Movie provenance (#2111, ge_shared.h): the picture now in the buffer, for the movie
@@ -2109,15 +2178,19 @@ uint32_t mpeg_avc_decode_ycbcr(uint32_t mpegAddr, uint32_t auAddr, uint32_t bufP
         return h264_backend_error("sceMpegAvcDecodeYCbCr");
     }
     ctx->videoPts += videoTimestampStep;
-    ctx->ycbcrWant++;
     ctx->ycbcrLag = MPEG_YCBCR_DECODE_LAG;
-    ycbcr_au_push(ctx, au_read_pts(auAddr));
+    if (ctx->h264Pictureless) {
+        ctx->h264Pictureless--;
+    } else {
+        ctx->ycbcrWant++;
+        ycbcr_au_push(ctx, au_read_pts(auAddr));
+    }
     /* The picture of the access unit before this one (MPEG_YCBCR_DECODE_LAG). */
     const int want = ctx->ycbcrWant - ctx->ycbcrLag;
     const int owed = ctx->h264Frames + ctx->ycbcrStale < want;
     int got = 0;
     SrH264FrameInfo info = {0};
-    int eos = ctx->streamEnded;
+    int eos = ctx->streamEnded && ctx->feedDrains;
     if (ctx->ycbcrCarry) {   /* the picture a reopen took out of the decoder (ycbcr_carry_held) */
         ycbcr_carry_restore(ctx, &info);
         got = 1;
@@ -2219,6 +2292,9 @@ uint32_t mpeg_avc_decode_stop_ycbcr(uint32_t mpegAddr, uint32_t bufPtr, uint32_t
     if (!got && ctx->h264Init && ctx->h264 >= 0) {
         SrH264FrameTarget target;
         ycbcr_scratch_target(&target);
+        /* A feed that ran short and waits (mpeg_feed_waits) after its last whole unit went out is over
+         * for a game that stops here: the decoder is drained, and a later put opens the feed again. */
+        if (ctx->feedWaits && sr_h264_open_unit(ctx->h264) == SR_PSMF_UNIT_NONE) ctx->streamEnded = 1;
         while (sr_h264_frame_ex(ctx->h264, ctx->streamEnded, &target, &info) > 0) {
             ctx->h264Frames++;
             if (ctx->ycbcrStale > 0) {   /* a unit taken before an earlier stop or flush */
@@ -2578,6 +2654,7 @@ uint32_t mpeg_flush_all_stream(uint32_t mpegAddr) {
     if (!ctx) return (uint32_t)-1;
     ctx->feedShort = 0;   /* the game refills from a new position */
     ctx->feedEmptyPut = 0;
+    ctx->feedWaits = 0;
     if (ctx->ringAddr && sr_guest_span_writable(ctx->ringAddr, RB_BYTES)) {
         rb_set(ctx->ringAddr, RB_packetsRead, 0);
         rb_set(ctx->ringAddr, RB_packetsWritePos, 0);
@@ -2603,7 +2680,7 @@ uint32_t mpeg_flush_all_stream(uint32_t mpegAddr) {
     ctx->videoDryAt = ctx->audioDryAt = 0;
     ctx->auPacketsDone = 0;
     ctx->lastAuPts = -1;
-    ctx->h264Units = ctx->h264Frames = 0;
+    ctx->h264Units = ctx->h264Frames = ctx->h264Pictureless = 0;
     ctx->ycbcrWant = ctx->ycbcrStale = 0;
     ctx->ycbcrAuHead = ctx->ycbcrAuCount = 0u;
     ctx->picDelivered = ctx->picSuperseded = ctx->picStale = ctx->picRejected = 0;

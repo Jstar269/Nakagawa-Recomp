@@ -6,6 +6,7 @@
 #define SR_H264_H
 
 #include <stdint.h>
+#include "psmf_producer.h"   /* SrPsmfOpenUnit */
 
 #define SR_H264_UNAVAILABLE_BOUNDARY "H.264 backend unavailable; in the works (#283)"
 
@@ -130,6 +131,14 @@ int sr_h264_drain(int id, const SrH264FrameTarget *target,
                   SrH264FrameInfo *info);
 int sr_h264_frame(int id, int eos, uint32_t buffer, int frameWidth, int pixelMode);
 int sr_h264_au_take(int id, int eos, uint64_t *psConsumed, int64_t *pts);
+/* The access unit still open in the demux, judged by the sizes the stream gives for its units
+ * (SrPsmfOpenUnit); UNKNOWN also after the stream was told it ended. */
+SrPsmfOpenUnit sr_h264_open_unit(int id);
+/* sr_h264_au_take, after closing the open unit when it is whole. The stream has not ended there. */
+int sr_h264_au_take_whole(int id, uint64_t *psConsumed, int64_t *pts);
+/* 0 when the unit taken last came after sr_h264_reopen reset the decoder and refers to a picture from
+ * before it: the decoder is not given such a unit and gives no picture for it. Else 1. */
+int sr_h264_taken_unit_has_picture(int id);
 /* The presentation time of the access unit sr_h264_au_take would hand out next: 1 with *pts
  * (-1 when the unit carries none), 0 when no complete unit is queued. */
 int sr_h264_au_peek_pts(int id, int64_t *pts);
@@ -138,9 +147,10 @@ int sr_h264_au_peek_pts(int id, int64_t *pts);
  * says the fed bytes end at a packet boundary. 0 for an unknown or failed instance. Reads only. */
 uint64_t sr_h264_ps_partial_packet_bytes(int id);
 /* Start a stream that was told it ended over at the bytes fed next, for a movie whose feed goes
- * on after its end (mpeg.c, #3588). The demux starts over. A decoder asked to drain since it was
+ * on after its end (mpeg.c, #3588). The demux starts over, and drops the rest of an access unit the
+ * end cut off (sr_psmf_producer_restart). A decoder asked to drain since it was
  * created or reset is reset too, and the stream's last SPS and PPS of each id, byte for byte as
- * the stream gave them, go to it once, ahead of the next unit (after its access unit delimiter);
+ * the stream gave them, go to it once, ahead of the next unit that refers to no other (after its access unit delimiter);
  * a decoder never asked to drain goes on as it is. Returns 1 when the parameter sets will be
  * sent, 0 when the decoder goes on as it is, -1 when sr_h264_can_reopen is 0 or the reset fails.
  * The caller must have taken every queued unit first (sr_h264_au_peek_pts is 0). */

@@ -35,7 +35,13 @@
  * packet can carry two small pictures -- has no timestamp of its own.  An AU
  * whose packet carried no PTS for it is reported with has_pts = 0 so the
  * consumer extrapolates from the codec frame step instead of being handed a
- * fabricated (or another unit's) time. */
+ * fabricated (or another unit's) time.
+ *
+ * A private stream 2 packet (0xBF) at the start of each group of pictures holds
+ * the size of every access unit in the group.  A PSP takes the sizes from there:
+ * sceMpegGetAvcAu found no picture in a movie without the table (hle-mpeg-ycbcr
+ * boot 404).  Units are still cut at their delimiters here; the table answers
+ * whether the unit that is still open is whole (sr_psmf_producer_open_unit). */
 
 #include "psmf_producer.h"
 #include <limits.h>
@@ -51,6 +57,17 @@
 
 /* Access-unit delimiter NAL unit type inside the H.264 elementary stream. */
 #define H264_NAL_AUD 9u
+#define H264_NAL_SEI 6u
+/* A private stream 2 packet's table of access unit sizes: its first byte, the bytes before the
+ * entries, and an entry's size (0x00800000 is set on every entry but a group's last). The layout is
+ * the one of PSPAutotests' public tests/video/mpeg/test.pmf: 01, the video stream id, the packs in
+ * which the first four units end, four zero bytes, the length of what follows (16 bits), the number
+ * of entries (16 bits) and the entries (32 bits each). */
+#define PSMF_SIZE_TABLE_KIND 0x01u
+#define PSMF_SIZE_TABLE_HEAD 18u
+#define PSMF_SIZE_TABLE_LENGTH_AT 14u
+#define PSMF_SIZE_TABLE_COUNT_AT 16u
+#define PSMF_SIZE_ENTRY_BYTES 0x007fffffu
 /* PSP audio frame header signature and its size field encoding.  A frame is
  * (((code1 & 3) << 8 | code2) * 8) + PSMF_AUDIO_SIZE_BASE bytes in total
  * (sr_psmf_audio_frame_bytes), PSMF_AUDIO_HDR_BYTES of which are the header.
@@ -90,6 +107,7 @@ typedef struct {
 typedef struct {
     uint8_t *buf;                    /* allocation; live bytes are [head, tail) */
     uint32_t cap, head, tail;
+    uint64_t consumed;               /* elementary bytes before the head since the last reset */
     uint32_t video_scan_pos;         /* next absolute candidate in buf */
     int video_have_aud;              /* a first AUD is buffered, awaiting the next */
     PtsMark mark[SR_PSMF_MAX_MARKS];
@@ -131,6 +149,16 @@ struct SrPsmfProducer {
     uint8_t audio_substream;
     int streaming;
     int stream_eos;
+    /* The size table of the group of pictures being read: the sizes, how many of them the buffer
+     * has room for, the entry of the oldest unit not passed yet and the elementary offset it begins
+     * at, and the offset at which the group began. */
+    uint32_t *unit_size;
+    uint32_t unit_size_cap, unit_size_count, unit_size_next;
+    uint64_t unit_size_at, unit_table_at;
+    int have_unit_table;
+    /* The video has had a delimiter; and its bytes up to the next unit's first belong to a unit that
+     * is already out, cut off by an end (sr_psmf_producer_restart) or closed by its size. */
+    int video_seen_aud, video_skip_rest;
     uint8_t *ps_input;
     uint32_t ps_input_len, ps_input_cap;
     uint64_t ps_input_base, ps_total;
@@ -291,6 +319,7 @@ static void track_compact(Track *t) {
 static void track_consume(Track *t, uint32_t n) {
     if (n > track_len(t)) n = track_len(t);
     t->head += n;
+    t->consumed += n;
     if (t->video_scan_pos < t->head) t->video_scan_pos = t->head;
     if (t->head == t->tail) t->video_have_aud = 0;
     track_drop_marks(t);
@@ -492,6 +521,31 @@ static int emit_au(SrPsmfProducer *p, SrPsmfAuKind kind, uint32_t len) {
     return 1;
 }
 
+/* The offset in `b` of the start code prefix (00 00 01) of the first NAL unit from `from` on whose
+ * type is `lo` to `hi`, or `len` when there is none. */
+static uint32_t find_nal(const uint8_t *b, uint32_t len, uint32_t from, unsigned lo, unsigned hi) {
+    for (uint32_t i = from; i < len && len - i > 3u; i++)
+        if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 && (b[i + 3] & 0x1Fu) >= lo &&
+            (b[i + 3] & 0x1Fu) <= hi) return i;
+    return len;
+}
+
+/* After a unit was closed without a delimiter, drop what may be left of it: every byte before the first NAL unit
+ * that can only stand ahead of a picture's slices (SEI, SPS, PPS, delimiter). Until one is there,
+ * the last bytes stay, which can be the start of its start code. */
+static void skip_cut_unit_rest(SrPsmfProducer *p, Track *t) {
+    const uint32_t len = track_len(t);
+    const uint32_t at = len ? find_nal(track_ptr(t), len, 0u, H264_NAL_SEI, H264_NAL_AUD) : 0u;
+    uint32_t drop = len > 4u ? len - 4u : 0u;
+    if (at < len) {
+        drop = at && track_ptr(t)[at - 1u] == 0 ? at - 1u : at;
+        p->video_skip_rest = 0;
+    }
+    p->stats.video_cut_bytes += drop;
+    track_consume(t, drop);
+    t->video_scan_pos = t->head;
+}
+
 /* Emit every complete access unit the queue has room for.  Bytes that belong to
  * an incomplete AU stay buffered, so backpressure never drops data. */
 static int extract_track(SrPsmfProducer *p, SrPsmfAuKind kind) {
@@ -502,9 +556,14 @@ static int extract_track(SrPsmfProducer *p, SrPsmfAuKind kind) {
         if (q->count >= SR_PSMF_QUEUE_DEPTH) return emitted;
         uint32_t au_len = 0;
         if (kind == SR_PSMF_AU_VIDEO) {
+            if (p->video_skip_rest) {
+                skip_cut_unit_rest(p, t);
+                if (p->video_skip_rest) return emitted;
+            }
             if (!t->video_have_aud) {
                 if (find_next_video_aud(p, t) < 0) return emitted;
                 t->video_have_aud = 1;
+                p->video_seen_aud = 1;
             }
             int a1 = find_next_video_aud(p, t);
             if (a1 < 0) return emitted;             /* picture still open */
@@ -539,6 +598,13 @@ static int drain_track(SrPsmfProducer *p, SrPsmfAuKind kind) {
     Track *t = &p->track[kind];
     AuQueue *q = &p->queue[kind];
     if (kind != SR_PSMF_AU_VIDEO || track_len(t) == 0 || q->count >= SR_PSMF_QUEUE_DEPTH) return 0;
+    /* The rest of a unit an earlier end cut off, or a few bytes cut off inside a start code, are no
+     * unit: a decoder refuses one without a start code for good. */
+    if (p->video_skip_rest || (p->video_seen_aud && find_nal(track_ptr(t), track_len(t), 0u, 0u, 31u) == track_len(t))) {
+        p->stats.video_cut_bytes += track_len(t);
+        track_consume(t, track_len(t));
+        return 0;
+    }
     return emit_au(p, kind, track_len(t)) > 0 ? 1 : 0;
 }
 
@@ -596,6 +662,56 @@ static int is_selected_audio_stream(const SrPsmfProducer *p, uint8_t sub_id) {
 static int incomplete_input(SrPsmfProducer *p, const char *reason) {
     if (p && p->streaming && !p->stream_eos) return 0;
     return reject(p, reason);
+}
+
+/* Keep the size table of the group of pictures that begins here (`d` is the payload of a private
+ * stream 2 packet). Its first unit begins at the next video byte. A packet that is no such table for
+ * the selected video stream changes nothing. */
+static void keep_unit_sizes(SrPsmfProducer *p, const uint8_t *d, uint32_t len) {
+    if (len < PSMF_SIZE_TABLE_HEAD || d[0] != PSMF_SIZE_TABLE_KIND || !is_selected_video_stream(p, d[1])) return;
+    const uint32_t count = be16(d + PSMF_SIZE_TABLE_COUNT_AT);
+    if (!count || count > (len - PSMF_SIZE_TABLE_HEAD) / 4u ||
+        be16(d + PSMF_SIZE_TABLE_LENGTH_AT) != 2u + 4u * count) return;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t entry = be32(d + PSMF_SIZE_TABLE_HEAD + 4u * i);
+        if (entry >> 24 || !(entry & PSMF_SIZE_ENTRY_BYTES)) return;
+    }
+    if (count > p->unit_size_cap) {
+        uint32_t *grown = (uint32_t *)realloc(p->unit_size, (size_t)count * sizeof(*grown));
+        if (!grown) { p->have_unit_table = 0; return; }   /* as in a movie without the table */
+        p->unit_size = grown;
+        p->unit_size_cap = count;
+    }
+    for (uint32_t i = 0; i < count; i++)
+        p->unit_size[i] = be32(d + PSMF_SIZE_TABLE_HEAD + 4u * i) & PSMF_SIZE_ENTRY_BYTES;
+    const Track *t = &p->track[SR_PSMF_AU_VIDEO];
+    p->unit_size_count = count;
+    p->unit_size_next = 0;
+    p->unit_size_at = p->unit_table_at = t->consumed + track_len(t);
+    p->have_unit_table = 1;
+}
+
+/* The state of the oldest video unit still open, and with SR_PSMF_UNIT_WHOLE its bytes in *size.
+ * The table has to agree with the delimiters so far: the open unit begins where an entry does. A unit
+ * open from before the table is the last of the group before it, so it is whole. */
+static SrPsmfOpenUnit open_unit(SrPsmfProducer *p, uint32_t *size) {
+    const Track *t = &p->track[SR_PSMF_AU_VIDEO];
+    const uint32_t len = track_len(t);
+    uint64_t end;
+    if (!len) return SR_PSMF_UNIT_NONE;
+    if (!p->have_unit_table) return SR_PSMF_UNIT_UNKNOWN;
+    if (t->consumed < p->unit_table_at) {
+        end = p->unit_table_at;
+    } else {
+        while (p->unit_size_next < p->unit_size_count && p->unit_size_at < t->consumed)
+            p->unit_size_at += p->unit_size[p->unit_size_next++];
+        if (p->unit_size_next >= p->unit_size_count || p->unit_size_at != t->consumed)
+            return SR_PSMF_UNIT_UNKNOWN;
+        end = p->unit_size_at + p->unit_size[p->unit_size_next];
+    }
+    if (end - t->consumed > len) return SR_PSMF_UNIT_CUT;
+    *size = (uint32_t)(end - t->consumed);
+    return SR_PSMF_UNIT_WHOLE;
 }
 
 static int parse_one(SrPsmfProducer *p) {
@@ -656,6 +772,11 @@ static int parse_one(SrPsmfProducer *p) {
         uint64_t total;
         if (!add_u64(6u, len, &total)) return reject(p, "system-header-past-stream-end");
         if (total > left) return incomplete_input(p, "system-header-past-stream-end");
+        if (sid == 0xBFu && p->streaming && len >= PSMF_SIZE_TABLE_HEAD) {
+            uint8_t *table = (uint8_t *)malloc(len);
+            if (table && read_exact(p, p->cursor + 6u, table, len) == 1) keep_unit_sizes(p, table, len);
+            free(table);
+        }
         p->cursor += total;
         if (sid == 0xBBu) p->stats.packs++;
         return 1;
@@ -917,6 +1038,7 @@ void sr_psmf_producer_close(SrPsmfProducer *p) {
     queue_clear(&p->queue[SR_PSMF_AU_VIDEO]);
     queue_clear(&p->queue[SR_PSMF_AU_AUDIO]);
     for (int i = 0; i < 2; i++) free(p->track[i].buf);
+    free(p->unit_size);
     free(p->ps_input);
     free(p);
 }
@@ -930,7 +1052,9 @@ void sr_psmf_producer_reset(SrPsmfProducer *p) {
         p->track[i].nmarks = 0;
         p->track[i].video_scan_pos = 0;
         p->track[i].video_have_aud = 0;
+        p->track[i].consumed = 0;
     }
+    p->have_unit_table = p->video_skip_rest = 0;
     p->cursor = p->streaming ? 0 : p->stream_start;
     p->eof = p->failed = 0;
     p->fail_reason = NULL;
@@ -942,6 +1066,30 @@ void sr_psmf_producer_reset(SrPsmfProducer *p) {
         p->stream_eos = 0;
     }
     memset(&p->stats, 0, sizeof(p->stats));
+}
+
+void sr_psmf_producer_restart(SrPsmfProducer *p) {
+    if (!p) return;
+    sr_psmf_producer_reset(p);
+    p->video_skip_rest = p->video_seen_aud;
+}
+
+SrPsmfOpenUnit sr_psmf_producer_open_unit(SrPsmfProducer *p) {
+    uint32_t size = 0;
+    return p && !p->failed ? open_unit(p, &size) : SR_PSMF_UNIT_UNKNOWN;
+}
+
+int sr_psmf_producer_close_whole_unit(SrPsmfProducer *p) {
+    uint32_t size = 0;
+    if (!p || p->failed || p->queue[SR_PSMF_AU_VIDEO].count >= SR_PSMF_QUEUE_DEPTH ||
+        open_unit(p, &size) != SR_PSMF_UNIT_WHOLE || emit_au(p, SR_PSMF_AU_VIDEO, size) <= 0) return 0;
+    /* What is left can be the first bytes of the next unit's delimiter. Were the table wrong and it the
+     * rest of this unit, it must not become the head of the next. */
+    Track *t = &p->track[SR_PSMF_AU_VIDEO];
+    p->video_skip_rest = 1;
+    t->video_have_aud = 0;
+    t->video_scan_pos = t->head;
+    return 1;
 }
 
 int sr_psmf_producer_pump(SrPsmfProducer *p, uint32_t max_packets) {
