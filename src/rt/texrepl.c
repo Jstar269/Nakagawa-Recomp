@@ -1246,6 +1246,15 @@ void nk_texrepl_test_dxt1_skip_counts(const NkTexRepl *p, int *blocks_128x64, in
     *blocks_128x64 = p->skip_dxt1_128x64;
     *blocks_128x128 = p->skip_dxt1_128x128;
 }
+
+/* What the selftest bounds in place of time (#3607): the PNG bytes read outside the inflater, and the
+ * held images looked at to make room. */
+unsigned long long nk_texrepl_test_png_bytes, nk_texrepl_test_evict_looks;
+#define COUNT_PNG_BYTES(n) ((void)(nk_texrepl_test_png_bytes += (n)))
+#define COUNT_EVICT_LOOK() ((void)nk_texrepl_test_evict_looks++)
+#else
+#define COUNT_PNG_BYTES(n) ((void)0)
+#define COUNT_EVICT_LOOK() ((void)0)
 #endif
 
 /* A folder pack's file is read only when the handle it opens is a regular file on a disk, no larger
@@ -1902,12 +1911,19 @@ static void lru_push_front(NkTexRepl *p, Image *im) {
     p->lru_head = row;
 }
 
+/* A held image, by its row in the list: every look eviction takes at one goes through here, so that the
+ * selftest can count them. */
+static Image *evict_look(NkTexRepl *p, uint32_t row) {
+    COUNT_EVICT_LOOK();
+    return &p->images[row - 1u];
+}
+
 /* Drops the least recently used images nobody holds a pin on until `need` more bytes fit, or none
  * is left to drop. Each step looks at one held image. */
 static void evict_for(NkTexRepl *p, uint64_t need) {
     uint32_t at = p->lru_tail;
     while (at && p->used + need > p->budget) {
-        Image *v = &p->images[at - 1u];
+        Image *v = evict_look(p, at);
         at = v->lru_prev;
         if (v->pins) continue;
         lru_unlink(p, v);
@@ -1919,8 +1935,15 @@ static void evict_for(NkTexRepl *p, uint64_t need) {
     }
 }
 
+/* The two ways the PNG code reads a file's own bytes outside the inflater, each counted for the selftest. */
 static uint32_t png_be32(const unsigned char *b) {
+    COUNT_PNG_BYTES(4u);
     return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | (uint32_t)b[3];
+}
+
+static uint32_t png_crc32(const unsigned char *b, size_t n) {
+    COUNT_PNG_BYTES(n);
+    return nk_zip_crc32(0, b, n);
 }
 
 /* What png_check found: the header, where PLTE and tRNS are, and the image data's chunks. */
@@ -1982,7 +2005,7 @@ static int png_check(const unsigned char *d, size_t n, PngInfo *g, char *why, si
                 return 0;
             }
         }
-        if (nk_zip_crc32(0, type, (size_t)len + 4u) != png_be32(type + 4 + len)) {
+        if (png_crc32(type, (size_t)len + 4u) != png_be32(type + 4 + len)) {
             snprintf(why, why_cap, "chunk %.4s has a wrong CRC", (const char *)type);
             return 0;
         }
