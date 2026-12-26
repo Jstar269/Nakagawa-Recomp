@@ -465,9 +465,6 @@ typedef struct {
        refuses the copy and not the installed build (#5423). Never a copy of the build that is
        installed now. */
     bool inbox_imported;
-    /* SAME, or `inbox_imported`, with an installed package that plays: the space the inbox copy
-       takes, which nothing needs (#4577). 0 otherwise, or when it could not be read. */
-    uint64_t inbox_bytes;
     bool just_added; /* the player's: this answers the file the user just chose (#5532) */
     bool stamp_ok;
     char stamp[65];       /* file metadata of both trees and the disc image */

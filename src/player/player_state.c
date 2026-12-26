@@ -9294,12 +9294,9 @@ bool player_android_inbox_library_path(const PlayerApp *app, char *out, size_t o
 }
 
 bool player_android_inbox_pending(NkAndroidInboxReport *report) {
-    /* What the copy took, and that it can be deleted, may no longer hold either. */
-    const bool space = report->inbox_bytes != 0u;
-    report->inbox_bytes = 0u;
     if (!report->inbox_imported && !player_android_inbox_offers(report) &&
         report->result != NK_ANDROID_INBOX_BLOCKED &&
-        report->result != NK_ANDROID_INBOX_UNUSABLE) return space;
+        report->result != NK_ANDROID_INBOX_UNUSABLE) return false;
     report->result = NK_ANDROID_INBOX_UNKNOWN;
     report->doubt = NK_ANDROID_INBOX_DOUBT_READ;
     report->installed_plays = false;
@@ -9330,11 +9327,6 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
     /* A folder that can't be read shows no build, so the page claims none (#5902). The log
        names it (player_ui_nk_update_inbox). */
     if (report->result == NK_ANDROID_INBOX_UNREADABLE) return false;
-    if (report->inbox_bytes && report->installed_plays) {
-        char size[32];
-        nk_shared_format_size(size, sizeof(size), report->inbox_bytes);
-        snprintf(out->space, sizeof(out->space), NK_UI_STR(TITLE_INBOX_SPACE), size);
-    }
     /* The inbox copy is the build Import or Replace installed before, and the installed build
        that plays has replaced it (#4942): it is older and not needed. One line, and no offer of
        Replace and play, which would switch back to it. The comparison sets this for a DIFFERENT
@@ -9343,11 +9335,11 @@ bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *sh
         out->state = NK_UI_STR(TITLE_INBOX_IMPORTED);
         return true;
     }
-    /* The installed build itself: nothing to offer, only what its copy takes and, right after the
-       user chose its file, that it is installed (#5532). */
+    /* The installed build itself: nothing to offer, only, right after the user chose its file, that
+       it is installed (#5532). */
     if (report->result == NK_ANDROID_INBOX_SAME && !player_android_inbox_offers(report)) {
         if (report->just_added) out->state = NK_UI_STR(TITLE_INBOX_INSTALLED);
-        return out->state || out->space[0];
+        return out->state != NULL;
     }
     switch (report->result) {
     case NK_ANDROID_INBOX_SAME:

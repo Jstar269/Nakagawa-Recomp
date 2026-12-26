@@ -7083,21 +7083,6 @@ static bool android_record_names(const char *root, const char *records, const ch
     return names;
 }
 
-/* The space the disc's two folders take in the inbox; 0 when it could not be read. */
-static uint64_t android_inbox_copy_bytes(const char *inbox, const char *disc) {
-    static const char *const kinds[2] = {"packages", "title-input-identities"};
-    uint64_t total = 0u;
-    for (size_t i = 0u; i < 2u; i++) {
-        char relative[48], folder[NK_MAX_PATH * 2];
-        uint64_t bytes = 0u;
-        snprintf(relative, sizeof(relative), "%s/%s", kinds[i], disc);
-        if (!package_join_path(folder, sizeof(folder), inbox, relative) ||
-            !nk_platform_tree_size(folder, NULL, &bytes)) return 0u;
-        total += bytes;
-    }
-    return total;
-}
-
 NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     const char *inbox, const char *root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -7223,8 +7208,6 @@ NkAndroidInboxComparison nk_title_manifest_compare_android_package(
     out->inbox_imported = out->installed_plays && inbox_completion[0] &&
                           strcmp(inbox_completion, packages[0].completion_digest) != 0 &&
                           android_record_names(root, ANDROID_IMPORT_RECORDS, disc, inbox_completion);
-    if (out->installed_plays && (result == NK_ANDROID_INBOX_SAME || out->inbox_imported))
-        out->inbox_bytes = android_inbox_copy_bytes(inbox, disc);
     goto done;
 cancelled:
 done:

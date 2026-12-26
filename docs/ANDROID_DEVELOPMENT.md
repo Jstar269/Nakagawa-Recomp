@@ -755,9 +755,10 @@ not confirm" notice, which offers nothing.
 - **The build is already installed.** Only right after a file was chosen that holds the installed build
   ([#5532](https://github.com/Jstar269/nakagawa-recomp/issues/5532)). The line goes with the next action or when
   the page changes; a copy of the installed build found in the inbox at any other time does not bring it up.
-- **The space a copy takes.** For an older build as above, and for a copy of the installed build itself, the page
-  says how much space the copy takes and that it can be deleted. The app does not delete it: a person put it there,
-  or it came from a file chosen again after it was installed.
+- **A copy nothing needs stays.** An older build as above, and a copy of the installed build itself, take space in
+  the inbox. The app does not delete it: a person put it there, or it came from a file chosen again after it was
+  installed. The page does not ask the player to delete it, because Android's own file picker does not open the
+  folder; a computer connected over USB does.
 - **A build is waiting, but it cannot replace the installed one from here.** Either its record of your disc
   does not match the one the app keeps, even only in formatting (Import keeps the record already in the app),
   or another library entry uses the same disc ID, in this app's library or in the library file the check
@@ -1100,8 +1101,10 @@ needs route B.
   demo keeps running at its place through each change (#5573). No device has run this yet.
 - **External display**, on a device that can show an app on one: move the running demo to it and
   back. The demo keeps running at its place. No device has run this yet.
-- The same rotate, fold, background, and font and display size steps on the launcher. After each
-  size change its text and buttons take the new size.
+- The same rotate, fold, background, and font and display size steps on the launcher. It stays on its
+  page. Android's font size does not change its text: Nakagawa has a text size of its own in
+  Settings. The display size changes text and buttons only where the screen has room for more than
+  the launcher's 1280 x 720 layout; on a smaller one they are already as large as that layout lets them be.
 - **Name entry.** In a game's text entry (the PSP's own keyboard, such as a new game's name), the
   system keyboard opens. Type a name, then press the system keyboard's Enter or Done: the entry
   should finish with that name, as OK does. A keyboard plugged in keeps Enter for typing the

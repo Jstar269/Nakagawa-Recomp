@@ -6794,7 +6794,6 @@ static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidI
         if (report->inbox_imported && report->installed_plays) {
             assert(shown && strcmp(notice.state, NK_UI_EN_TITLE_INBOX_IMPORTED) == 0);
             assert(!notice.plays && !notice.reason && !notice.replace);
-            assert(report->inbox_bytes != 0u && strstr(notice.space, "You can delete it"));
             continue;
         }
         /* The same build with files missing is its own case (android_inbox_after_a_stopped_removal). */
@@ -6809,13 +6808,12 @@ static void assert_android_inbox_notice(const GameRecord *game, const NkAndroidI
         }
         if (result == NK_ANDROID_INBOX_SAME || result == NK_ANDROID_INBOX_NONE ||
             result == NK_ANDROID_INBOX_CANCELLED) {
-            /* The installed build's own copy: only the space it takes, and that it can go. */
-            const bool twice = result == NK_ANDROID_INBOX_SAME && report->installed_plays;
-            assert(shown == twice && !notice.state && !notice.replace);
-            assert((report->inbox_bytes != 0u) == twice && (notice.space[0] != '\0') == twice);
+            /* The installed build's own copy too: Android's file picker does not open its folder, so
+               the page does not ask the player to delete it. */
+            assert(!shown && !notice.state && !notice.replace);
             continue;
         }
-        assert(shown && notice.state && !notice.space[0] && report->inbox_bytes == 0u);
+        assert(shown && notice.state);
         assert((notice.plays != NULL) == report->installed_plays);
         bool kept = shared || report->library_shared; /* another entry uses the package */
         bool offer = result == NK_ANDROID_INBOX_DIFFERENT && !kept;
@@ -8213,7 +8211,6 @@ static void test_android_package_import_validates_before_publish(void) {
     /* Nothing changed since the last finished check: it is reused, nothing is hashed. */
     NkAndroidInboxReport marked = same;
     marked.result = NK_ANDROID_INBOX_UNUSABLE;
-    marked.inbox_bytes = 0u; /* as a check gives it with that result */
     (void)assert_android_inbox_probe_with(inbox, destination, &game, save, NULL, &marked,
                                           NK_ANDROID_INBOX_UNUSABLE);
 
@@ -9833,11 +9830,11 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
 
     (void)assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_NONE);
 
-    /* The installed build's own file chosen once more: nothing to replace, only the space it takes. */
+    /* The installed build's own file chosen once more: nothing to replace, and nothing to say later. */
     android_exported_file_put(pc, disc, file, inbox);
     report = assert_android_inbox_probe(inbox, destination, &game, save, NK_ANDROID_INBOX_SAME);
-    assert(player_android_inbox_notice(&game, &game, &report, false, &notice));
-    assert(!notice.state && !notice.plays && !notice.reason && !notice.replace && notice.space[0]);
+    assert(!player_android_inbox_notice(&game, &game, &report, false, &notice));
+    assert(!notice.state && !notice.plays && !notice.reason && !notice.replace);
     /* Right after the user chose that file the page says it is installed already, and it changes no
        other notice (#5532): an installed build that lost files is repaired (#5924). Failing before:
        no line. */
@@ -9845,22 +9842,20 @@ static void test_android_exported_file_replaces_an_installed_build(void) {
     chosen.just_added = true;
     assert(player_android_inbox_notice(&game, &game, &chosen, false, &notice));
     assert(strcmp(notice.state, NK_UI_EN_TITLE_INBOX_INSTALLED) == 0 && !notice.plays &&
-           !notice.reason && !notice.replace && notice.space[0]);
+           !notice.reason && !notice.replace);
     chosen.installed_plays = false;
     assert(player_android_inbox_notice(&game, &game, &chosen, false, &notice) && notice.replace &&
-           strcmp(notice.state, NK_UI_EN_TITLE_INBOX_REPAIR) == 0 && !notice.space[0]);
-    /* A folder that can't be read claims nothing, not even the space a copy took (#5902). */
+           strcmp(notice.state, NK_UI_EN_TITLE_INBOX_REPAIR) == 0);
+    /* A folder that can't be read claims nothing (#5902). */
     chosen.installed_plays = true;
     chosen.result = NK_ANDROID_INBOX_UNREADABLE;
-    assert(chosen.inbox_bytes != 0u);
-    assert(!player_android_inbox_notice(&game, &game, &chosen, false, &notice) && !notice.space[0]);
-    chosen.inbox_bytes = 0u;
+    assert(!player_android_inbox_notice(&game, &game, &chosen, false, &notice));
     chosen.result = NK_ANDROID_INBOX_DIFFERENT;
     assert(player_android_inbox_notice(&game, &game, &chosen, false, &notice) && notice.replace &&
            strcmp(notice.state, NK_UI_EN_TITLE_INBOX_DIFFERENT) == 0);
-    /* A check that found a change drops that line until it finishes. */
+    /* A check that found a change has no line to drop. */
     NkAndroidInboxReport changing = report;
-    assert(player_android_inbox_pending(&changing) && !player_android_inbox_pending(&changing));
+    assert(!player_android_inbox_pending(&changing));
     assert(!player_android_inbox_notice(&game, &game, &changing, false, &notice));
     /* That copy with a damaged file under its intact completion record: the import record names it,
        but it is the installed build and not an older one (#5423). Failing before: "an older one". */

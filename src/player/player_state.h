@@ -3367,15 +3367,13 @@ bool player_android_inbox_same_game(const GameRecord *checked, const GameRecord 
    in the library file (the report's `library_shared`): they share the package. An inbox
    copy Import or Replace installed before, which the installed build has since replaced
    (the report's `inbox_imported`), gets its state line alone (#4942), also when this version
-   of the app refuses the copy (#5423). `space` follows for that copy and for one of the
-   installed build itself, which has a state line only right after the user chose its file
-   (the report's `just_added`, #5532). */
+   of the app refuses the copy (#5423). A copy of the installed build itself has one only
+   right after the user chose its file (the report's `just_added`, #5532). */
 typedef struct {
     const char *state;
     const char *plays;
     const char *reason;
     const char *replace;
-    char space[160]; /* what a copy nothing needs takes, and that it can go; "" for none (#4577) */
 } PlayerAndroidInboxNotice;
 bool player_android_inbox_notice(const GameRecord *checked, const GameRecord *shown,
                                  const NkAndroidInboxReport *report, bool disc_id_shared,
