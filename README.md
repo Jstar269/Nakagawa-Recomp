@@ -36,8 +36,12 @@
 - **Loading speed.** Games are compiled before you play, and an optional setting fast-forwards silent disc loads.
   Experimental, and not measured yet ([the setting](docs/YOUR_OWN_GAMES.md#graphics-presets)).
 
-Games start in Authentic mode, the original game at the PSP's own 480x272, until you choose Enhanced or Ace
-([play modes](docs/ENHANCEMENT_CONTRACT.md#10-play-modes-authentic-enhanced-and-ace)).
+You choose how a game plays. Every game starts in Authentic
+([play modes](docs/ENHANCEMENT_CONTRACT.md#10-play-modes-authentic-enhanced-and-ace)):
+
+- **Authentic:** The original game, as close to a real PSP as possible.
+- **Enhanced:** The same game, looking, sounding and running better.
+- **Ace:** Improvements made for this one game.
 
 ## What to expect today
 

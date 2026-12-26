@@ -13855,7 +13855,7 @@ class NativePlayerUiTests(unittest.TestCase):
         own = {"title_play": {"TEST00005": {"mode": "authentic"}}}
         enhanced = {"title_play": {"TEST00005": {"mode": "enhanced"}}}
         why = "Cheats are on, so this isn't Authentic. Turn cheats off to play the game as released."
-        plain = "Authentic: plays exactly as released, with nothing added."
+        plain = "The original game, as close to a real PSP as possible."
         self.assertEqual(page({"cheats": False}), ("Play mode: Authentic (library default)", plain))
         self.assertEqual(page({"cheats": True}), ("Play mode: With cheats (library default)", why))
         self.assertEqual(page({"cheats": False, **own}), ("Play mode: Authentic", plain))
@@ -13863,6 +13863,29 @@ class NativePlayerUiTests(unittest.TestCase):
         label, line = page({"cheats": True, **enhanced})
         self.assertEqual(label, "Play mode: Enhanced")
         self.assertTrue(line.startswith("Enhanced for this game:"), line)
+
+    def test_next_ui_a_games_options_page_says_what_its_mode_is(self) -> None:
+        """#6091: a game's Enhanced options page says what the mode in effect is, in the approved
+        words. Failing before: it described Enhanced in every mode, or Ace for a game with a package."""
+        ace_needs = " Ace needs a build made for this game."
+        said = {
+            "library": "The original game, as close to a real PSP as possible." + ace_needs,
+            "authentic": "The original game, as close to a real PSP as possible." + ace_needs,
+            "enhanced": "The same game, looking, sounding and running better." + ace_needs,
+            "cheats": "Cheats are on, so this isn't Authentic. Turn cheats off to play the game as released.",
+        }
+        for mode, sentence in said.items():
+            with self.subTest(mode=mode):
+                # The page of a game in Authentic has the font note above Play mode.
+                down = self.DOWN_TO_PLAY_MODE if mode == "enhanced" else self.DOWN_PAST_FONTS
+                settings: dict[str, object] = {"cheats": True} if mode == "cheats" else {
+                    "title_play": {"TEST00005": {"mode": mode}}}
+                run = self.next_ui_run(
+                    "library", (*self.OPEN_FIRST, *down, *self.TO_PLAY_OPTIONS, "KEY_RETURN", "WAIT_MS=200"),
+                    wait_background=True, settings=settings)
+                pages = [page for page in self.enhanced_pages(run) if page.get("title") == "TEST00005"]
+                self.assertTrue(pages, run["stdout"])
+                self.assertEqual(pages[-1]["sentence"], sentence)
 
     def test_next_ui_title_play_mode_button_steps_its_modes(self) -> None:
         """#2055: the title page's Play mode button steps Library default, Authentic, Enhanced

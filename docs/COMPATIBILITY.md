@@ -13,9 +13,14 @@ for that run ([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).
 ## What works today
 
 Nakagawa is a work in progress. *Hot Shots Tennis: Get a Grip* is playable, with full matches and Story Mode.
-It runs in **Authentic** mode, as released, or in **Enhanced** mode, which adds options such as texture filtering,
-Smooth motion and Widescreen. **Ace** mode adds a package with a game logic target of one update per guest VBLANK to
-Enhanced (nominally 60 updates per second, about 59.94, against about 29.97 stock). It ships for Hot Shots
+It runs in all three modes:
+
+- **Authentic:** The original game, as close to a real PSP as possible.
+- **Enhanced:** The same game, looking, sounding and running better.
+- **Ace:** Improvements made for this one game.
+
+Enhanced has options such as texture filtering, Smooth motion and Widescreen. For this game, Ace adds a package with a
+game logic target of one update per guest VBLANK (nominally 60 updates per second, about 59.94, against about 29.97 stock). It ships for Hot Shots
 Tennis and as an Experimental package for *LittleBigPlanet* (disc version 2.00 only). Ace is off until you choose it. On tested development builds, *PAC-MAN Championship Edition* played a game in
 each of its six modes and *Super Stardust Portable* reached gameplay on its first planet.
 [Title compatibility](#title-compatibility) lists other titles and their test results. In an automated test

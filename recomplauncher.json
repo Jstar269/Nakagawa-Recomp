@@ -97,7 +97,7 @@
       "id": "play_mode",
       "label": "Play mode",
       "group": "Play mode",
-      "help": "Authentic is the game as released. Enhanced adds the options below. Ace is Enhanced at 60 FPS; it has its own build, so press Set Up again after choosing it.",
+      "help": "Authentic: The original game, as close to a real PSP as possible. Enhanced: The same game, looking, sounding and running better. Ace: Improvements made for this one game. It has its own build, so press Set Up again after choosing it.",
       "choices": [
         { "label": "Authentic", "set": { "title_play/UCUS98701/mode": "\"authentic\"" } },
         { "label": "Enhanced", "set": { "title_play/UCUS98701/mode": "\"enhanced\"" } },

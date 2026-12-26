@@ -1389,9 +1389,17 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
         model->enhanced_mode_index = chosen >= PLAYER_PLAY_LIBRARY &&
             (int)chosen < model->enhanced_mode_count
             ? (int)chosen : -1;
-        model->enhanced_mode_sentence = app->title_enhancements[title].available
-            ? NK_UI_STR(ADAPTER_MODE_ACE_DESCRIPTION)
-            : NK_UI_STR(ADAPTER_MODE_ENHANCED_DESCRIPTION);
+        /* What the mode in effect is, and, without a package, what Ace would need. */
+        const bool ace_offered = app->title_enhancements[title].available;
+        model->enhanced_mode_sentence =
+            play.mode == PLAYER_PLAY_ACE ? NK_UI_STR(ADAPTER_MODE_ACE_DESCRIPTION)
+            : play.mode == PLAYER_PLAY_ENHANCED
+                ? (ace_offered ? NK_UI_STR(ADAPTER_MODE_ENHANCED_DESCRIPTION)
+                               : NK_UI_STR(ADAPTER_MODE_ENHANCED_NO_ACE_DESCRIPTION))
+            : !player_run_is_authentic(play.mode, player_app_run_changes(app))
+                ? NK_UI_STR(ADAPTER_TITLE_CHEATS_DESCRIPTION)
+            : ace_offered ? NK_UI_STR(ADAPTER_TITLE_AUTHENTIC_DESCRIPTION)
+                          : NK_UI_STR(ADAPTER_MODE_AUTHENTIC_NO_ACE_DESCRIPTION);
         /* The title's texture pack (contract 10.12): its folder's name and what it lists, as
            read when the page opened or the pack changed. */
         const char *pack = player_settings_title_pack(settings, game->disc_id);

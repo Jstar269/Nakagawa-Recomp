@@ -990,17 +990,47 @@ it.
 
 The player offers three play modes per game (#2055):
 
-- **Authentic** is the standard: the original game only, as close to a PSP as the project can make it. It is the
-  default for a new library.
-- **Enhanced** turns on the project-authored improvements that work for any game: texture filtering, crisp system
-  text, the speed readout, the game badge, widescreen, smooth motion, clean pitched sound, finer patches, smooth
-  far textures, sharper enlarging and full 32-bit colour (section 10.11). A new library starts with texture
-  filtering, crisp system text and the game badge on and the rest off, and a graphics preset sets crisp system text
-  and sharper enlarging, and Ultra also full 32-bit colour (section 10.1); finer patches and smooth far textures are
-  in no preset. Each one is a *part* that can be turned off for the library or for a single game.
-- **Ace** is Enhanced plus the improvements made for that game alone. Today that is the title's 60 FPS game logic
-  package (section 9). The player offers Ace only for a title with a usable package; its own parts can be turned off
-  for that game too.
+- **Authentic:** "The original game, as close to a real PSP as possible." It is the default for a new library.
+- **Enhanced:** "The same game, looking, sounding and running better." It turns on the project-authored improvements
+  that work for any game: texture filtering, crisp system text, the speed readout, the game badge, widescreen, smooth
+  motion, clean pitched sound, finer patches, smooth far textures, sharper enlarging and full 32-bit colour (section
+  10.11). A new library starts with texture filtering, crisp system text and the game badge on and the rest off, and a
+  graphics preset sets crisp system text and sharper enlarging, and Ultra also full 32-bit colour (section 10.1); finer
+  patches and smooth far textures are in no preset. Each one is a *part* that can be turned off for the library or for
+  a single game.
+- **Ace:** "Improvements made for this one game." It is Enhanced plus the improvements made for that game alone. Today
+  that is the title's 60 FPS game logic package (section 9). The player offers Ace only for a title with a usable
+  package; its own parts can be turned off for that game too.
+
+The three sentences in quotes are the owner's words of 26 December 2026. A page that says what a mode is uses them as
+they are. The owner also approved ", by us or by the community" before the full stop of the Ace sentence, for when
+community packs work. Until then no page shows that.
+
+The owner's rules for the modes, of the same day. "Today" says where the code does not keep one yet:
+
+1. **Authentic covers everything:** performance, loading, picture, sound and controls. Nothing with cheats or mods has
+   that name.
+2. **Enhanced works for every game, and the game itself plays the same.** A part that changes the game's own speed or
+   logic is not an Enhanced part. 60 FPS game logic is Ace. *Today* two things in Enhanced change the speed: the
+   fast-forward keys (section 10.15), and Loading speed on Automatic, which lets the game's clock run faster during
+   silent disc loads (section 10.15.1).
+3. **Ace has everything of Enhanced, plus parts for one game.** They may change how it plays, its camera, controls and
+   options included, and each such part is labelled as one. *Today* the Ace parts have the tag "Ace only", but no label
+   that says that one changes how the game plays, and Smooth motion is off while 60 FPS game logic runs (section 10.5).
+4. **All modes use the same saves.** One made with cheats, or with a part that changes the game, is marked. *Today*
+   nothing marks one.
+5. **In an online room everybody plays by the same rules.** 60 FPS game logic and cheats are refused there; fast
+   forward, Automatic loading and Short waits do nothing (#5841). *Today* two other Ace parts that change what the game
+   gets or does, Stick dead zone and Wider culling, are neither refused nor held off.
+6. **Every improvement has its own switch, and the running mode is always visible.** *Today* the picture shows the mode
+   only in Enhanced and Ace, for 3 seconds at the start, and that badge can be turned off; the pause menu names Enhanced
+   and Ace. Authentic shows nothing.
+
+**The goal for Ace packs made by the community** (#4965, and #3522 for Ace without 60 FPS game logic). None of this
+is built. A pack holds data and artwork only, never a program, and no file of the game. It is made for an exact version
+of the game and refused by name for any other. Nakagawa shows its author and marks it as made by the community. A part
+that changes how the game plays is labelled, and an online room refuses it. A template and a check make one possible for
+somebody who does not program.
 
 What each mode may change (#6091):
 
@@ -1013,7 +1043,7 @@ What each mode may change (#6091):
 | The game's own program | No | No | Its 60 FPS game logic and Wider culling, from its package |
 | Cheats | Allowed, but the run isn't called Authentic | Allowed | Allowed |
 | Mods (not built yet) | As cheats | Allowed | Allowed |
-| Saves | The same saves in every mode | The same | The same |
+| Saves (rule 4) | The same saves in every mode | The same | The same |
 
 A game can notice a part when it can read back a changed picture or sound, or measure a changed time (section 11.1).
 These are all of them:
@@ -1030,9 +1060,6 @@ the mode out, the launcher's log says "with cheats, so not Authentic", and `tool
 Cheats switch decides it, before the start and without looking for a cheat that fits the game. The game starts as
 before. `player_run_changes` and `player_app_run_changes` in `src/player/player_state.c` are the one place that knows
 what takes the name away; mods get their bit there.
-
-**Saves.** Every mode uses the same saves, and a save made with cheats, mods or an Ace part that changes gameplay is
-written down as such. The first half is how it works today. Nothing writes the second half down yet.
 
 The parts are project-authored code in the player and the runtime (section 7), not a package: no loader, no AOT change,
 no guest hook. Ace's per-title package is the one exception, and section 9 governs it. The runtime keeps the
