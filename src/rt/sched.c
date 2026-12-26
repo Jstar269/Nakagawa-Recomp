@@ -1216,7 +1216,7 @@ void sched_resume_interrupts(uint32_t state) {
         scheduler_progress_time();
     scheduler_latch_due_events();
     scheduler_service_pending();
-    sched_preempt();
+    (void)sched_preempt_answer(0u);   /* the call's last act, and its answer */
 }
 
 int sched_interrupts_enabled(void) {
@@ -1243,10 +1243,7 @@ uint32_t sched_suspend_dispatch(void) {
 uint32_t sched_resume_dispatch(uint32_t state) {
     if (!s_interrupts_enabled) return 0x80020066u; /* SCE_KERNEL_ERROR_CPUDI */
     s_dispatch_enabled = state ? 1 : 0;
-    if (s_dispatch_enabled) {
-        sched_preempt();
-    }
-    return 0u;
+    return s_dispatch_enabled ? sched_preempt_answer(0u) : 0u;
 }
 
 int sched_dispatch_enabled(void) {
@@ -6507,10 +6504,7 @@ uint32_t sched_set_priority(uint32_t uid, int priority) {
     if (s_cur >= 0 && t == &s_tcb[s_cur]) {
         sched_promote_expired_waits();
         sched_rotation_mark(s_cur);
-        t->park_wait = SR_PARK_ANSWER;   /* as sched_preempt_answer: 0 is all that is left */
-        t->park_words[0] = 0u;
         sched_yield_current_behind_peers();
-        t->park_wait = SR_PARK_NONE;
         sched_preempt_timer_arm();   /* which waiters are stronger than it has changed */
     } else {
         t->rot_head = 0;
@@ -6713,10 +6707,7 @@ uint32_t sched_rotate_thread_ready_queue(int priority) {
     }
     if (head < 0) return 0;
     sched_rotation_mark(head);
-    if (head != s_cur) {
-        sched_preempt();   /* a rotated stronger queue may now owe the CPU */
-        return 0;
-    }
+    if (head != s_cur) return sched_preempt_answer(0u);   /* a rotated stronger queue may now owe the CPU */
     sched_yield_current_behind_peers();
     return 0;
 }
@@ -6736,7 +6727,10 @@ static void sched_yield_current_behind_peers(void) {
     TCB *cur = &s_tcb[s_cur];
     memcpy(&cur->saved, s_cpu, sizeof(CpuState));
     cur->state = TH_READY;
+    cur->park_wait = SR_PARK_ANSWER;   /* as sched_preempt_answer: both callers have only to answer 0 */
+    cur->park_words[0] = 0u;
     switch_to_scheduler();
+    cur->park_wait = SR_PARK_NONE;
 }
 
 int sched_is_dormant(uint32_t uid) {

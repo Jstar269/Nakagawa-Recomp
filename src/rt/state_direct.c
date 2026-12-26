@@ -485,6 +485,9 @@ static const uint32_t k_held_imports[] = {
     0x37fb5c42u, /* sceKernelGetGPI */
     0xa4fc06a4u, /* sceGeSetCallback */
     0x05db22ceu, /* sceGeUnsetCallback */
+    0x3ad58b8cu, /* sceKernelSuspendDispatchThread */
+    0x27e22ec2u, /* sceKernelResumeDispatchThread */
+    0x912354a7u, /* sceKernelRotateThreadReadyQueue */
 };
 
 /* The imports called outside the list, in the order of their first call: any of them refuses a state, and a
@@ -704,11 +707,14 @@ typedef struct {
 static NkStateStatus walk_save(void *ctx, NkStateBuf *out, char *detail, size_t detail_cap) {
     SrStateIo io = {0};
     ((const Walk *)ctx)->walk(&io);
-    if (!io.failed && !nkstate_buf_put(out, io.out, io.out_len)) sr_state_fail(&io, "out of memory");
+    if (!io.failed && !nkstate_buf_put(out, io.out, io.out_len)) {
+        io.no_memory = 1;
+        sr_state_fail(&io, "out of memory for %zu bytes", io.out_len);
+    }
     free(io.out);
     if (!io.failed) return NKSTATE_OK;
     snprintf(detail, detail_cap, "%s", io.why);
-    return NKSTATE_NO_MEMORY;
+    return io.no_memory ? NKSTATE_NO_MEMORY : NKSTATE_NOT_HELD;
 }
 
 static NkStateStatus walk_load(void *ctx, const uint8_t *payload, size_t len, char *detail, size_t detail_cap) {

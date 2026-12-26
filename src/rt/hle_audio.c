@@ -1316,12 +1316,15 @@ void hle_sound_state_walk(SrStateIo *io) {
     int good = s_sas_max_voices >= 1 && s_sas_max_voices <= SAS_VOICES &&
                (!s_sas_core.initialized || sas_grain_valid(s_sas_core.grain)) &&
                (s_audio_src_freq == 0u || s_audio_src_freq == 44100u);
+    if (!good) sr_state_fail(io, "a sound channel or the mixer holds a value none has");
+    /* A voice above 0x1000 may step past its block's last sample; the next one is then the next block's
+     * first. At most: from sample 27, by the largest pitch and the whole rest of a step. */
+    const int past = 27 + (SAS_PITCH_MAX + 0xFFF) / 0x1000;
     for (int i = 0; i < SAS_VOICES; i++) {
         const SasVoice *v = &s_sasv[i];
-        if ((uint32_t)v->type > SAS_VOICE_ATRAC3 || v->bufn < 0 || v->bufn > 28 || v->bufi < 0 || v->bufi > 28)
-            good = 0;
+        if ((uint32_t)v->type > SAS_VOICE_ATRAC3 || v->bufn < 0 || v->bufn > 28 || v->bufi < 0 || v->bufi > past)
+            sr_state_fail(io, "mixer voice %d: type %d, sample %d of %d", i, (int)v->type, v->bufi, v->bufn);
     }
-    if (!good) sr_state_fail(io, "a sound channel or a mixer voice holds a value none has");
 }
 
 void hle_sas_guest_reset(void) {

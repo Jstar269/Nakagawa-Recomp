@@ -3403,6 +3403,8 @@ DIRECT_IMPORTS += (
     ("SysclibForKernel", (("sceKernelMemset", 0xA089ECA4), ("sceKernelMemcpy", 0x1839852A))),
     ("LoadCoreForUser", (("sceKernelGetGPI", 0x37FB5C42),)),
     ("sceGe_user", (("sceGeSetCallback", 0xA4FC06A4), ("sceGeUnsetCallback", 0x05DB22CE))),
+    ("ThreadManForUser", (("sceKernelSuspendDispatchThread", 0x3AD58B8C), ("sceKernelResumeDispatchThread", 0x27E22EC2),
+        ("sceKernelRotateThreadReadyQueue", 0x912354A7))),
 )
 V0, S2 = 2, 18
 
@@ -4247,7 +4249,12 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     mixer("__sceSasSetVolume", 1, 0x400, 0x300, 0, 0)
     mixer("__sceSasSetVoice", 2, DIRECT_VAG, 128, 1)
     mixer("__sceSasSetPitch", 2, 0xD35)
-    for voice in (1, 2):
+    # Three high voices: a step of theirs may end past the last sample of a block, up to sample 31.
+    for voice, pitch in ((5, 0x3FFF), (6, 0x3D55), (7, 0x2F11)):
+        mixer("__sceSasSetVoice", voice, DIRECT_VAG, 128, 1)
+        mixer("__sceSasSetPitch", voice, pitch)
+        mixer("__sceSasSetVolume", voice, 0x100, 0x180, 0, 0)
+    for voice in (1, 2, 5, 6, 7):
         mixer("__sceSasSetKeyOn", voice)
     asm.label("play")
     asm.emit(_i(0x23, S1, T0, shared("turn")), _i(0x09, T0, T0, 1), _i(0x2B, S1, T0, shared("turn")),
@@ -4965,6 +4972,13 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
          ("own = sceKernelCpuSuspendIntr",), ("sceKernelIsCpuIntrEnable",), ("sceKernelIsCpuIntrSuspended", "own"),
          ("sceKernelCpuResumeIntr", "own"), ("own = sceKernelCpuSuspendIntr",),
          ("sceKernelCpuResumeIntrWithSync", "own")),
+        # A stronger thread is due at once when the interrupts, or the switches, come back.
+        (("own = sceKernelCpuSuspendIntr",), ("sceKernelWakeupThread", "sleeper_id"), ("sceKernelCpuResumeIntr", "own"),
+         ("sceKernelDelayThread", 900), ("own = sceKernelCpuSuspendIntr",), ("sceKernelWakeupThread", "sleeper_id"),
+         ("sceKernelCpuResumeIntrWithSync", "own"), ("sceKernelDelayThread", 900),
+         ("own = sceKernelSuspendDispatchThread",), ("sceKernelWakeupThread", "sleeper_id"),
+         ("sceKernelResumeDispatchThread", "own"), ("sceKernelRotateThreadReadyQueue", 0),
+         ("sceKernelRotateThreadReadyQueue", 0x19)),
         (("sceKernelDcacheWritebackAll",), ("sceKernelDcacheWritebackInvalidateAll",),
          *((name, own_read, 0x400) for name in (
              "sceKernelDcacheWritebackRange", "sceKernelDcacheInvalidateRange", "sceKernelDcacheWritebackInvalidateRange",
@@ -5270,6 +5284,7 @@ def _direct_stream(path: Path) -> dict[int, str]:
 DIRECT_WAITS = (
     "sceAtracDecodeData", "sceAudioOutput2OutputBlocking", "sceAudioOutputBlocking", "sceAudioOutputPannedBlocking",
     "sceAudioSRCOutputBlocking", "sceDisplayWaitVblank", "sceDisplayWaitVblankStart", "sceIoRead",
+    "sceKernelCpuResumeIntr", "sceKernelCpuResumeIntrWithSync", "sceKernelResumeDispatchThread",
     "sceKernelAllocateFpl", "sceKernelAllocateFplCB", "sceKernelAllocateVpl", "sceKernelAllocateVplCB",
     "sceKernelDelaySysClockThread", "sceKernelDelaySysClockThreadCB", "sceKernelDelayThread",
     "sceKernelDelayThreadCB", "sceKernelFreeFpl", "sceKernelFreeVpl", "sceKernelLockLwMutex",

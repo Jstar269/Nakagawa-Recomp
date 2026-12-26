@@ -94,6 +94,7 @@ typedef enum {
     NKSTATE_NO_RUNTIME_IDENTITY,     /* "no-runtime-identity": an ad-hoc build writes nothing */
     NKSTATE_MISSING_EXPORTER,        /* "missing-exporter": a required subsystem cannot save */
     NKSTATE_NOT_QUIET,               /* "not-quiet": a subsystem is mid-operation */
+    NKSTATE_NOT_HELD,                /* "not-held": a subsystem is in a state its segment cannot hold */
     NKSTATE_IO_ERROR,                /* "io-error" */
     NKSTATE_NO_MEMORY,               /* "out-of-memory" */
 } NkStateStatus;

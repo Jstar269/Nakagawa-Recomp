@@ -48,6 +48,7 @@ static const char *const s_status_names[] = {
     [NKSTATE_NO_RUNTIME_IDENTITY] = "no-runtime-identity",
     [NKSTATE_MISSING_EXPORTER] = "missing-exporter",
     [NKSTATE_NOT_QUIET] = "not-quiet",
+    [NKSTATE_NOT_HELD] = "not-held",
     [NKSTATE_IO_ERROR] = "io-error",
     [NKSTATE_NO_MEMORY] = "out-of-memory",
 };

@@ -64,6 +64,7 @@ typedef struct SrStateIo {
     size_t in_len, in_pos;
     uint8_t *out;          /* saving: malloc'd; the caller frees it */
     size_t out_len, out_cap;
+    int no_memory;         /* it failed for want of memory */
 } SrStateIo;
 
 static inline void sr_state_fail(SrStateIo *io, const char *format, ...) {
@@ -89,11 +90,15 @@ static inline void sr_state_bytes(SrStateIo *io, void *bytes, size_t len) {
     if (len > io->out_cap - io->out_len) {
         size_t cap = io->out_cap ? io->out_cap : 1024u;
         while (cap - io->out_len < len) {
-            if (cap > SIZE_MAX / 2u) { sr_state_fail(io, "out of memory"); return; }
+            if (cap > SIZE_MAX / 2u) { cap = 0u; break; }
             cap *= 2u;
         }
-        uint8_t *grown = (uint8_t *)realloc(io->out, cap);
-        if (!grown) { sr_state_fail(io, "out of memory"); return; }
+        uint8_t *grown = cap ? (uint8_t *)realloc(io->out, cap) : NULL;
+        if (!grown) {
+            io->no_memory = 1;
+            sr_state_fail(io, "out of memory for %zu bytes", len);
+            return;
+        }
         io->out = grown;
         io->out_cap = cap;
     }
