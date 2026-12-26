@@ -1284,11 +1284,13 @@ static int test_click_needs_press_and_release_on_one_control(void) {
     return 1;
 }
 
+static NkUiId g_question_id = 20u;
+
 /* One frame of a question at now_s, or of the page before it: a plain button at the same place.
    Returns the button activated. */
 static NkUiId draw_question(NkUi *ui, bool question, double now_s) {
     NkUiViewport viewport = {1280, 800, 1.0f, 100, 100, 0.0f, 0.0f};
-    NkUiId id = question ? 20u : 10u;
+    NkUiId id = question ? g_question_id : 10u;
     bool pressed;
     nk_ui_set_viewport(ui, &viewport);
     nk_ui_begin(ui, now_s);
@@ -1409,17 +1411,32 @@ static int test_final_button_waits(void) {
     for (pointer = 0; pointer < 20; ++pointer) {
         CHECK(draw_question(ui, true, 18.1 + pointer / 10.0) == 0u, "an early press is spent");
     }
+    /* A second question takes the first one's place on the same page, with a button of its own. */
+    nk_ui_focus(ui, 20u);
+    push_press(ui, true, true);
+    push_press(ui, true, false);
+    g_question_id = 30u;
+    CHECK(draw_question(ui, true, 20.1) == 0u && draw_question(ui, true, 20.2) == 0u,
+          "a click on the first question's button is not the next one's");
+    push_press(ui, true, true);
+    push_press(ui, true, false);
+    CHECK(draw_question(ui, true, 20.3) == 0u, "nor is the second click of a double click");
+    (void)draw_question(ui, true, 21.4);
+    push_press(ui, true, true);
+    push_press(ui, true, false);
+    CHECK(draw_question(ui, true, 21.5) == 30u, "after its own second it counts");
+    g_question_id = 20u;
     /* The held look says that a press counts, so an early one does not have it. */
     nk_ui_open_page(ui);
-    (void)draw_question(ui, true, 21.0);
-    (void)draw_question(ui, true, 21.1);
+    (void)draw_question(ui, true, 31.0);
+    (void)draw_question(ui, true, 31.1);
     push_press(ui, true, true);
-    (void)draw_question(ui, true, 21.2);
+    (void)draw_question(ui, true, 31.2);
     CHECK(!nk_ui_pressed(ui, 20u), "an early press does not look like one that counts");
     push_press(ui, true, false);
-    (void)draw_question(ui, true, 22.2);
+    (void)draw_question(ui, true, 32.4);
     push_press(ui, true, true);
-    (void)draw_question(ui, true, 22.3);
+    (void)draw_question(ui, true, 32.5);
     CHECK(nk_ui_pressed(ui, 20u), "a later one does");
     nk_ui_destroy(ui);
     return 1;

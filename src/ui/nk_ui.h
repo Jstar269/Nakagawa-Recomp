@@ -401,8 +401,9 @@ enum {
     /* What it does can't be undone. A press counts only when it began once the button had been
        on the screen for NK_UI_FINAL_WAIT_S, whatever it came from: the second click of a
        double click on the button that opened the question can land here. An earlier press does
-       nothing, and neither does one held from before. */
-    NK_UI_BUTTON_FINAL = 1u << 10
+       nothing, and neither does one held from before. Each button has its own second, also one
+       that takes another's place on the same page. */
+    NK_UI_BUTTON_FINAL = 1u << 12
 };
 #define NK_UI_FINAL_WAIT_S 1.0
 

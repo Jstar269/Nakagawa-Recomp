@@ -144,6 +144,9 @@ enum {
    reported. */
 typedef char nk_ui_error_bits_fit_check[(NK_UI_ERROR_END <= 29) ? 1 : -1];
 
+/* The buttons on one page whose action can't be undone. */
+#define NK_UI_FINALS 8u
+
 struct NkUi {
     NkUiHostKind host;
     NkUiTheme theme;
@@ -171,12 +174,16 @@ struct NkUi {
     bool pointer_down;
     NkUiId pointer_press_id;
     double pointer_press_after_s;   /* that press's NkUiEvent.after_s */
-    /* NK_UI_BUTTON_FINAL: whether this frame drew one, the one registered last in it, and
-       since when they are on the screen: the second frame in a row that has one, as the first
-       is shown only when it ends. INFINITY before that. */
-    bool final_drawn;
+    /* NK_UI_BUTTON_FINAL: the buttons this frame and the last drew, and since when each is on the
+       screen: the second frame in a row that has it, as the first is shown only when it ends.
+       INFINITY before that. final_id is the control registered last when it is one of them. */
+    struct {
+        NkUiId id;
+        double since_s;
+        bool drawn;
+    } finals[NK_UI_FINALS];
+    size_t final_count;
     NkUiId final_id;
-    double final_since_s;
     /* Where the pointer is, in logical px, and whether it is over the window.
        Hover shows only while the pointer was the last input: a key or a pad
        button hides it until the pointer moves again. hover_id is the control
@@ -335,13 +342,41 @@ static void nk_ui_fail(NkUi *ui, unsigned bit, const char *kind, const char *tex
    action can't be undone. `id` is the control registered last, as whoever draws a control
    registers it first. */
 static bool nk_ui_final_early(const NkUi *ui, NkUiId id, double after_s) {
-    return id != 0u && id == ui->final_id && !(after_s >= ui->final_since_s + NK_UI_FINAL_WAIT_S);
+    size_t i;
+    if (id == 0u || id != ui->final_id) return false;
+    for (i = 0u; i < ui->final_count; ++i) {
+        if (ui->finals[i].id == id) return !(after_s >= ui->finals[i].since_s + NK_UI_FINAL_WAIT_S);
+    }
+    return true;   /* more than NK_UI_FINALS on one page: it takes no press at all */
 }
 
-/* Another page: its final buttons are not on the screen yet. */
-static void nk_ui_final_restart(NkUi *ui) {
-    ui->final_drawn = false;
-    ui->final_since_s = INFINITY;
+static void nk_ui_final_register(NkUi *ui, NkUiId id, uint32_t flags) {
+    size_t i;
+    ui->final_id = (flags & NK_UI_BUTTON_FINAL) != 0u ? id : 0u;
+    if (ui->final_id == 0u) return;
+    for (i = 0u; i < ui->final_count && ui->finals[i].id != id; ++i) {}
+    if (i == NK_UI_FINALS) return;
+    if (i == ui->final_count) {
+        ui->finals[i].id = id;
+        ui->finals[i].since_s = INFINITY;
+        ++ui->final_count;
+    }
+    ui->finals[i].drawn = true;
+}
+
+/* A new frame: a button that the last one did not draw starts afresh when it comes back. */
+static void nk_ui_final_frame(NkUi *ui, double now_s) {
+    size_t i;
+    size_t kept = 0u;
+    for (i = 0u; i < ui->final_count; ++i) {
+        if (!ui->finals[i].drawn) continue;
+        ui->finals[kept] = ui->finals[i];
+        ui->finals[kept].drawn = false;
+        if (!isfinite(ui->finals[kept].since_s)) ui->finals[kept].since_s = now_s;
+        ++kept;
+    }
+    ui->final_count = kept;
+    ui->final_id = 0u;
 }
 
 static void nk_ui_consume_event(NkUi *ui, size_t index) {
@@ -628,7 +663,6 @@ NkUi *nk_ui_create(const NkUiConfig *config) {
         ui->text = fixed;
     }
     ui->display_text = config != NULL ? config->display_text : NULL;
-    ui->final_since_s = INFINITY;
     ui->viewport.pixel_w = 1;
     ui->viewport.pixel_h = 1;
     ui->viewport.display_scale = 1.0f;
@@ -708,7 +742,7 @@ void nk_ui_cancel_press(NkUi *ui) {
 void nk_ui_open_page(NkUi *ui) {
     size_t i;
     if (ui == NULL) return;
-    nk_ui_final_restart(ui);
+    ui->final_count = 0u;   /* the new page's are not on the screen yet */
     /* Pages share container ids (every card page is one card), so the old page's scroll would
        carry over. A page that keeps a scroll of its own asks for it when it is drawn. */
     for (i = 0u; i < ui->laid_count; ++i) {
@@ -901,10 +935,7 @@ void nk_ui_begin(NkUi *ui, double now_s) {
     ui->frame_delta_s = ui->frame_clock_started && now_s > ui->now_s ? now_s - ui->now_s : 0.0;
     ui->frame_clock_started = true;
     ui->now_s = now_s;
-    if (!ui->final_drawn) ui->final_since_s = INFINITY;
-    else if (!isfinite(ui->final_since_s)) ui->final_since_s = now_s;
-    ui->final_drawn = false;
-    ui->final_id = 0u;
+    nk_ui_final_frame(ui, now_s);
     /* Once a frame, as Clay's lifecycle asks: the layout under a still pointer
        may have moved. A frame whose events told Clay already keeps that state,
        so Clay sees a press or release as this frame's. Then Clay's scrolling,
@@ -2741,7 +2772,7 @@ const NkUiDrawList *nk_ui_end(NkUi *ui) {
     }
     ui->transitioning = nk_ui_clay_transitioning(ui->clay) || ui->art_fading ||
                         ui->toggle_sliding;
-    if (!ui->frame_ok) nk_ui_final_restart(ui);   /* the player never sees this frame */
+    if (!ui->frame_ok) ui->final_count = 0u;   /* the player never sees this frame */
     /* A picture not drawn this frame starts afresh when it comes back. */
     {
         size_t kept = 0u;
@@ -2887,8 +2918,7 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
     if (ui == NULL || id == 0u || ui->focus_graph == NULL) {
         return;
     }
-    ui->final_id = (flags & NK_UI_BUTTON_FINAL) != 0u ? id : 0u;
-    if (ui->final_id != 0u) ui->final_drawn = true;
+    nk_ui_final_register(ui, id, flags);
     if (!nk_ui_clay_element_rect(ui->clay, id, &rect)) {
         ui->layout_pending = true;
     }
