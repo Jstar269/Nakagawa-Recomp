@@ -62,6 +62,7 @@ static inline int dialog_ui_wanted(const char *setting, int interactive, int win
 #define SAVELIST_NAME_MAX  24    /* a saveName is at most 20 bytes */
 #define SAVELIST_TITLE_MAX 128   /* PARAM.SFO SAVEDATA_TITLE: UTF-8, NUL-terminated */
 #define SAVELIST_WHEN_MAX  20    /* "2026-11-30 21:05" */
+#define SAVELIST_PAGE_ROWS 6     /* the window shows at most this many rows at once */
 
 typedef enum {
     SAVELIST_MODE_LOAD,     /* LISTLOAD: Cross loads the row */
@@ -89,6 +90,9 @@ typedef struct {
     SaveListMode   mode;
     int            count;                      /* rows in use */
     int            cursor;                     /* the highlighted row */
+    int            scrolled;                   /* a finger put `first` on top (savelist_overlay_scroll) */
+    int            first;                      /* the top row while scrolled */
+    int            page;                       /* rows the last frame showed at once; 0 before it */
     SaveListEntry  rows[SAVELIST_ROWS_MAX];
     MsgDialogOverlay confirm;                  /* open while status is CONFIRM */
     uint32_t       pad_prev;                   /* scripted pad bits seen by the last feed */
@@ -107,12 +111,63 @@ void savelist_overlay_open(SaveListOverlay *l, SaveListMode mode, const SaveList
  * question, which returns to the rows. */
 int savelist_overlay_press(SaveListOverlay *l, MsgDialogKey key);
 
+/* The top row of a frame that shows `rows` rows at once: the one a finger scrolled to, else the
+ * one that keeps the cursor in the middle, always within the list and with the cursor in view.
+ * Inline, as dialog_ui_wanted is. */
+static inline int savelist_first_row_of(const SaveListOverlay *l, int rows) {
+    int first = l->scrolled ? l->first : l->cursor - rows / 2;
+    if (first > l->cursor) first = l->cursor;
+    if (first <= l->cursor - rows) first = l->cursor - rows + 1;
+    if (first > l->count - rows) first = l->count - rows;
+    return first < 0 ? 0 : first;
+}
+
+/* The rows shown at once: fewer than SAVELIST_PAGE_ROWS in a small window. */
+static inline int savelist_page_rows(const SaveListOverlay *l) {
+    return l->page > 0 ? l->page : SAVELIST_PAGE_ROWS;
+}
+
+/* The top row of the last frame. */
+static inline int savelist_first_row(const SaveListOverlay *l) {
+    return savelist_first_row_of(l, savelist_page_rows(l));
+}
+
+/* Put row `first` on top (clamped to the list), as a finger drags it. The cursor moves only as far
+ * as it must to stay among the rows shown, so Cross never takes a row nobody sees. Up and Down
+ * let the rows follow the cursor again. */
+void savelist_overlay_scroll(SaveListOverlay *l, int first);
+
 /* Feed the pad every vblank, as msgdialog_overlay_pad: every rising edge applies one key. */
 void savelist_overlay_pad(SaveListOverlay *l, uint32_t scripted, uint32_t pulses);
 
 /* 0 while the request is not settled; 1 when a row was chosen (its index in *row when row is
  * not NULL); 2 when the person cancelled. */
 int savelist_overlay_result(const SaveListOverlay *l, int *row);
+
+/* ---- touch: what a finger can tap ---------------------------------------------------------- */
+
+/* A tap's target: a button of a question or message, or DIALOG_TAP_ROW + the row in the list. */
+enum { DIALOG_TAP_NONE = -1, DIALOG_TAP_YES = 0 /* or OK */, DIALOG_TAP_NO = 1, DIALOG_TAP_ROW = 2 };
+
+/* Where a drawn frame put them, in the pixels of the image it was drawn on (ace_ui_dialog_hits):
+ * left, top, exclusive right, exclusive bottom. A zero rectangle is empty. */
+typedef struct DialogHitMap {
+    uint64_t question;                 /* sr_dialog_ui_question of the frame; 0 for no dialog */
+    int rows;                          /* rows in the whole list; 0 when no list is shown */
+    int first;                         /* the row row[0] shows */
+    int shown;                         /* rows shown at once */
+    int button[2][4];                  /* Yes or OK, No */
+    int row[SAVELIST_PAGE_ROWS][4];
+} DialogHitMap;
+
+static inline int dialog_hit_target(const DialogHitMap *h, double x, double y) {
+    for (int i = 0; i < 2 + SAVELIST_PAGE_ROWS; i++) {
+        const int *r = i < 2 ? h->button[i] : h->row[i - 2];
+        if (x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+            return i < 2 ? i : DIALOG_TAP_ROW + h->first + i - 2;
+    }
+    return DIALOG_TAP_NONE;
+}
 
 /* ---- session API: the process-wide dialogs ----------------------------------------------- */
 
@@ -146,10 +201,63 @@ int sr_dialog_ui_active(void);
 /* A Yes/No message is awaiting its first complete presentation. It takes no answer yet. */
 int sr_dialog_ui_msg_awaiting_draw(void);
 
+/* A message longer than its panel scrolls (#5931). The presenter wraps it, so it says after a
+ * present which of its lines were shown; the session keeps the first line to show next. */
+typedef struct {
+    int first;                   /* the first line shown, from 0 */
+    int shown;                   /* lines shown at once */
+    int total;                   /* lines the message wraps to; more than `shown` when it scrolls */
+} DialogUiLines;
+
+/* What a present did with the open message dialog or save list. FAILED is the display's: the
+ * device, the pass, a framebuffer or the fonts did not work, so no later dialog can be shown
+ * either. NO_ROOM and NO_GLYPH are this one question's: the display drew, and the next dialog can
+ * be shown (#5931). */
+typedef enum {
+    DIALOG_UI_FAILED = 0,
+    DIALOG_UI_DRAWN,
+    DIALOG_UI_NO_ROOM,               /* the window is too small for the dialog */
+    DIALOG_UI_NO_GLYPH               /* the UI fonts have no picture for one of its characters */
+} DialogUiResult;
+typedef struct {
+    DialogUiResult result;
+    DialogUiLines lines;                 /* the message's lines, or the list's rows: which of how
+                                          * many were shown */
+} DialogUiReport;
+
+/* The open message's lines as the frame about to be acknowledged by sr_dialog_ui_drawn(1) showed
+ * them. While it scrolls, Up and Down move the text and Left and Right the cursor; and Yes is
+ * taken only once the message's end was shown: until then Cross on Yes moves on to the next
+ * lines, one panel for each frame that showed one, so nobody confirms a question whose end they
+ * have not seen. No and Circle always answer. For the save list it is the rows shown, which a
+ * finger scrolls by. */
+void sr_dialog_ui_msg_lines(const DialogUiLines *lines);
+/* The message's first line to show. */
+int sr_dialog_ui_msg_top(void);
+/* 1 while the open message scrolls. */
+int sr_dialog_ui_msg_scrolls(void);
+/* Feed the held buttons and the left stick's vertical byte (128 is the middle) every vblank: a
+ * long message moves with the stick, and keeps moving while the stick, Up or Down is held. What
+ * was held when the message opened does nothing until it is let go. */
+void sr_dialog_ui_scroll_held(uint32_t held, uint8_t stick_y);
+
 /* Pad and keyboard input for whichever dialog is open. The pad is fed every vblank, open or
  * not, so both sessions keep their held state current. */
 void sr_dialog_ui_pad(uint32_t scripted, uint32_t pulses);
 void sr_dialog_ui_key(MsgDialogKey key);
+
+/* Which question the person is looking at: a number that changes with every dialog, and each time
+ * the save list asks about a row or goes back to its rows. 0 while nothing waits. A touch carries
+ * the number of the frame it was made on, so one meant for an earlier picture does nothing. */
+uint64_t sr_dialog_ui_question(void);
+
+/* A finger tapped `target` (DIALOG_TAP_*) on `question`: a button gives that answer, a row is
+ * chosen as Cross chooses it, so a save that would be overwritten or deleted is still asked about.
+ * Like a key, it answers nothing before the question was presented. */
+void sr_dialog_ui_tap(uint64_t question, int target);
+
+/* A finger dragged the save list of `question` until row `first` is on top. */
+void sr_dialog_ui_scroll(uint64_t question, int first);
 
 /* Report whether a present drew and presented the open dialog (f.dialog or f.save_list in gui.c,
  * ace_ui_record + sdl3vk present; #3507). On a failed draw (drawn == 0): abandons any open message
@@ -158,12 +266,12 @@ void sr_dialog_ui_key(MsgDialogKey key);
  * logs the failure once by name. On a successful presentation (drawn != 0), marks the current
  * Yes/No message or save-list confirmation prompt as presented so Yes may be accepted. */
 void sr_dialog_ui_drawn(int drawn);
-/* The present drew, but not the whole of the open dialog (a message longer than the panel, an
- * empty one, or buttons outside a small window). Closes that dialog as a failed draw does, since
- * nothing is confirmed unseen, and leaves the later dialogs to be shown. */
-void sr_dialog_ui_not_whole(void);
 /* Latch the reason the host cannot show dialogs and abandon any open dialog. */
 void sr_dialog_ui_abandon(const char *why);
+
+/* The display works but cannot show the open question whole (`why`): close this one alone, with
+ * the answer an abandoned dialog gets, and say so once. The next dialog opens as usual (#5931). */
+void sr_dialog_ui_unshown(const char *why);
 
 /* 1 once a present failed to draw an open dialog in this run. */
 int sr_dialog_ui_draw_failed(void);

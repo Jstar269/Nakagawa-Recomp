@@ -151,7 +151,7 @@ static int backspace(OskOverlay *o) {
 
 /* ---- navigation ------------------------------------------------------------------------------ */
 
-/* Both moves return 1 when the cursor moved, 0 when the grid edge stopped it. */
+/* Every move returns 1 when the cursor moved, 0 when the grid edge stopped it. */
 static int move_horizontal(OskOverlay *o, int dir) {
     int first, last;
     row_bounds(o->cursor, &first, &last);
@@ -162,6 +162,12 @@ static int move_horizontal(OskOverlay *o, int dir) {
         }
     }
     return 0;
+}
+
+static int move_to_row_end(OskOverlay *o, int dir) {
+    int any = 0;
+    while (move_horizontal(o, dir)) any = 1;
+    return any;
 }
 
 static int move_vertical(OskOverlay *o, int dir) {
@@ -189,6 +195,12 @@ static int move_vertical(OskOverlay *o, int dir) {
         }
     }
     return 0;
+}
+
+/* Remember that the highlight moved: Enter then types the highlighted key. */
+static int moved(OskOverlay *o, int did) {
+    if (did) o->moved = 1;
+    return did;
 }
 
 /* ---- keys ------------------------------------------------------------------------------------ */
@@ -263,10 +275,14 @@ void osk_overlay_open(OskOverlay *o, const uint16_t *desc, const uint16_t *initi
 int osk_overlay_press(OskOverlay *o, OskKey key) {
     if (o->status != OSK_OVERLAY_OPEN) return 0;
     switch (key) {
-    case OSK_KEY_UP:       return move_vertical(o, -1);
-    case OSK_KEY_DOWN:     return move_vertical(o, +1);
-    case OSK_KEY_LEFT:     return move_horizontal(o, -1);
-    case OSK_KEY_RIGHT:    return move_horizontal(o, +1);
+    case OSK_KEY_UP:       return moved(o, move_vertical(o, -1));
+    case OSK_KEY_DOWN:     return moved(o, move_vertical(o, +1));
+    case OSK_KEY_LEFT:     return moved(o, move_horizontal(o, -1));
+    case OSK_KEY_RIGHT:    return moved(o, move_horizontal(o, +1));
+    case OSK_KEY_HOME:     return moved(o, move_to_row_end(o, -1));
+    case OSK_KEY_END:      return moved(o, move_to_row_end(o, +1));
+    case OSK_KEY_ENTER:
+        return osk_overlay_press(o, o->moved ? OSK_KEY_SELECT : OSK_KEY_CONFIRM);
     case OSK_KEY_SELECT:   return act_on_cursor(o);
     case OSK_KEY_CANCEL:   o->status = OSK_OVERLAY_CANCELLED; return 1;
     case OSK_KEY_CONFIRM:  o->status = OSK_OVERLAY_CONFIRMED; return 1;
@@ -293,6 +309,7 @@ int osk_overlay_allows(const OskOverlay *o, uint32_t cp) {
 
 int osk_overlay_type(OskOverlay *o, uint32_t cp) {
     if (o->status != OSK_OVERLAY_OPEN) return 0;
+    o->moved = 0;       /* even a refused character: the person is typing, not choosing keys */
     if (!osk_overlay_allows(o, cp)) return 0;
     uint32_t bits = latin_bits(o->input_type);
     /* Where both cases are allowed a typed letter keeps its case; where only one is, it is
@@ -421,6 +438,7 @@ void sr_osk_overlay_tap(uint64_t field, int index) {
         index < 0 || index >= OSK_OVERLAY_CELLS ||
         !cell_enabled(&s_session, index)) return;
     s_session.cursor = index;
+    s_session.moved = 0;
     sr_osk_overlay_key(OSK_KEY_SELECT);
 }
 

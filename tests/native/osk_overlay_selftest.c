@@ -143,6 +143,62 @@ static void test_navigation(void) {
           "up from SPACE lands on the nearest row-5 key ('\\'')");
 }
 
+/* A keyboard's Enter: it finishes a typed name, and types the highlighted key once the highlight
+ * was moved after the last typed character (#5932). Home and End are the ends of a row. */
+static void test_keyboard_enter(void) {
+    OskOverlay o;
+    osk_overlay_reset(&o);
+    osk_overlay_open(&o, NULL, NULL, 16, 0);
+    for (const char *p = "Zax was"; *p; p++) osk_overlay_type(&o, (uint32_t)(unsigned char)*p);
+    CHECK(text_is(&o, "Zax was"), "a typed name reaches the field as spelled");
+    CHECK(osk_overlay_press(&o, OSK_KEY_ENTER) && o.status == OSK_OVERLAY_CONFIRMED && text_is(&o, "Zax was"),
+          "Enter with nothing moved finishes and adds nothing");
+
+    osk_overlay_open(&o, NULL, NULL, 16, 0);
+    osk_overlay_press(&o, OSK_KEY_LEFT);
+    CHECK(o.moved == 0, "an arrow stopped by the grid's edge moves nothing");
+    osk_overlay_press(&o, OSK_KEY_RIGHT);
+    CHECK(osk_overlay_press(&o, OSK_KEY_ENTER) && osk_overlay_press(&o, OSK_KEY_ENTER) &&
+              o.status == OSK_OVERLAY_OPEN && text_is(&o, "BB"),
+          "Enter after an arrow types the highlighted key, each time");
+    osk_overlay_type(&o, 'c');
+    CHECK(osk_overlay_press(&o, OSK_KEY_ENTER) && o.status == OSK_OVERLAY_CONFIRMED && text_is(&o, "BBc"),
+          "Enter after a typed character finishes");
+
+    osk_overlay_open(&o, NULL, NULL, 16, 0);
+    CHECK(osk_overlay_press(&o, OSK_KEY_END) && o.cursor == 19, "End highlights the row's last key");
+    CHECK(osk_overlay_press(&o, OSK_KEY_HOME) && o.cursor == CELL_A, "Home highlights the row's first key");
+    CHECK(osk_overlay_press(&o, OSK_KEY_HOME) == 0, "Home on the first key moves nothing");
+    CHECK(osk_overlay_press(&o, OSK_KEY_ENTER) && text_is(&o, "A"), "Enter after End and Home types A");
+    for (int i = 0; i < 5; i++) osk_overlay_press(&o, OSK_KEY_DOWN);
+    osk_overlay_press(&o, OSK_KEY_END);
+    CHECK(o.cursor == CELL_OK && osk_overlay_press(&o, OSK_KEY_ENTER) && o.status == OSK_OVERLAY_CONFIRMED &&
+              text_is(&o, "A"), "Enter on OK finishes");
+    osk_overlay_open(&o, NULL, NULL, 16, 0);
+    CHECK(o.moved == 0, "a new field starts with nothing moved");
+
+    /* Each key that moves the highlight counts by itself. S (row 2, column 8) has a key on every
+     * side, so all six move from it. */
+    static const struct { OskKey key; const char *text; } moves[] = {
+        { OSK_KEY_UP, "I" },   { OSK_KEY_DOWN, "." }, { OSK_KEY_LEFT, "R" },
+        { OSK_KEY_RIGHT, "T" }, { OSK_KEY_HOME, "K" }, { OSK_KEY_END, "T" },
+    };
+    for (size_t i = 0; i < sizeof moves / sizeof moves[0]; i++) {
+        osk_overlay_open(&o, NULL, NULL, 16, 0);
+        o.cursor = CELL_K + 8;
+        CHECK(osk_overlay_press(&o, moves[i].key) && osk_overlay_press(&o, OSK_KEY_ENTER) &&
+                  o.status == OSK_OVERLAY_OPEN && text_is(&o, moves[i].text),
+              "Enter after one move, by any of the six keys, types the highlighted key");
+    }
+
+    /* A character the field refuses is still typing, not choosing a key. */
+    osk_overlay_open(&o, NULL, NULL, 16, OSK_INPUT_LATIN_DIGIT);
+    CHECK(osk_overlay_type(&o, '7') && osk_overlay_press(&o, OSK_KEY_RIGHT) && osk_overlay_type(&o, 'x') == 0,
+          "a digit-only field refuses a letter after an arrow");
+    CHECK(osk_overlay_press(&o, OSK_KEY_ENTER) && o.status == OSK_OVERLAY_CONFIRMED && text_is(&o, "7"),
+          "Enter after a refused character finishes");
+}
+
 static void test_typing_and_case(void) {
     OskOverlay o;
     osk_overlay_reset(&o);
@@ -377,6 +433,16 @@ static void test_session(void) {
           "session: digit-only typing keeps the letter out");
     sr_osk_overlay_abandon();
 
+    /* A tapped key counts as typed: Enter after it finishes, whatever was moved before. */
+    CHECK(sr_osk_overlay_poll(desc, L"", out, 8, 0) == SR_OSK_TEXT_PENDING,
+          "session: a request opens for the tap test");
+    sr_osk_overlay_key(OSK_KEY_RIGHT);
+    sr_osk_overlay_tap(sr_osk_overlay_view()->field, CELL_K);
+    sr_osk_overlay_key(OSK_KEY_ENTER);
+    CHECK(sr_osk_overlay_poll(desc, L"", out, 8, 0) == 1 && wcscmp(out, L"K") == 0,
+          "session: Enter after a tap finishes with the tapped key once");
+    sr_osk_overlay_abandon();
+
     /* A Start still held after an answer does not answer the next field. */
     sr_osk_overlay_pad(0, 0);
     CHECK(sr_osk_overlay_poll(desc, initial, out, 8, 0) == SR_OSK_TEXT_PENDING,
@@ -399,6 +465,7 @@ static void test_session(void) {
 int main(void) {
     test_open_and_cells();
     test_navigation();
+    test_keyboard_enter();
     test_typing_and_case();
     test_length_limit_and_unicode();
     test_cancel_confirm_and_answer();

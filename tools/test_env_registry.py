@@ -309,6 +309,16 @@ class EnvRegistryTests(unittest.TestCase):
         self.assertEqual(missing, [], "read in the runtime but missing from src/rt/env_registry.h: %s"
                          % ", ".join(missing))
 
+    def test_the_game_title_is_never_read_in_the_code_page(self):
+        """The launcher hands SR_GAME_TITLE over as Unicode; on Windows the narrow getenv gives the
+        PC's code page, and the title loses its accented and Japanese letters (#5636)."""
+        narrow = re.compile(r'(?<!\w)(?:secure_)?getenv\s*\(\s*"SR_GAME_TITLE"')
+        for path in source_files():
+            if path.parent == NATIVE_TESTS:
+                continue
+            with self.subTest(file=reader_name(path)):
+                self.assertIsNone(narrow.search(path.read_text(encoding="utf-8", errors="replace")))
+
     def test_runtime_linked_core_files_are_scanned(self):
         """The input profile's switches are read in src/core, which the runtime links."""
         core = {rel for rel in self.texts if rel.startswith("core/")}

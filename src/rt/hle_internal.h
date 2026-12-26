@@ -1224,7 +1224,6 @@ uint32_t sreg_ordered(int parent, int *out);
 int sreg_find_path(const char *path);
 void flash0_font_sources(Flash0Sources *out);
 void sreg_build_font_registry(void);
-int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out);
 /* Record a savedata gameName in the saves claims record SR_SAVES_CLAIMS names (hle_data.c). */
 void sr_saves_claims_game_name(const char *game_name);
 char *sreg_overlay_path(void);

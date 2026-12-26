@@ -1109,12 +1109,17 @@ first reads each scripted state.
 
 On the SDL3/Vulkan presenter (the default window) the keyboard a title opens is drawn in the
 game window (`src/rt/osk_overlay.c` for the state, `src/rt/osk_overlay_paint.c` for the
-drawing), and a person answers it with the pad or the keyboard: the d-pad or arrow keys move,
-Cross types the highlighted key, Circle or Esc cancels, Start or Tab confirms, and L/R switch
-letter case. On a physical keyboard a key bound in the input profile acts as its PSP button and
-does not type its letter: by default X is Cross, Z is Circle, Enter is Start, Q and W are L and
-R, and A and S do nothing here. The other keys type directly, and Backspace deletes. The
-field's maximum length and its inputtype (`SceUtilityOskData` at +0x10, PSPSDK layout) limit
+drawing), and a person answers it with the pad or the keyboard. On the pad the d-pad moves, Cross
+types the highlighted key, Circle cancels, Start confirms, and L/R switch letter case. A physical
+keyboard types every letter, digit and sign directly, whatever PSP button the controls profile gives
+the key. The arrow keys move the highlight, Home and End take it to the ends of its row, Backspace
+and Delete delete, Tab confirms and Esc cancels. Enter types the highlighted key when the highlight
+was moved after the last typed character; otherwise it confirms. While an input method composes,
+Enter, Tab and Esc do not end the entry. A key that types nothing, such as F5, presses the PSP
+button it is set to. Two groups are limited, so that typing does not end the entry: Shift, Caps Lock
+and Num Lock never press Cross, Circle or Start, and a keypad digit without Num Lock never presses
+Circle or Start. A key held since before the keyboard opened does nothing until it is pressed again.
+The field's maximum length and its inputtype (`SceUtilityOskData` at +0x10, PSPSDK layout) limit
 what it accepts. While it is open the title's pad reads nothing, including the sample whose
 press confirms or cancels it, and guest time keeps running. A button still held when the
 keyboard closes stays out of the title's pad until it is released, so the press that closed it
@@ -1160,14 +1165,30 @@ for the drawing), and a person answers them:
   with the game's code. On a 708-byte parameter block, option bit `0x80` takes Circle away, so
   the person must choose a button (from PPSSPP's behaviour, not measured on a PSP). A Yes/No
   question only takes input after a frame records its message and both labels and presents
-  successfully. The text check rejects missing glyphs and truncated messages. A partially
-  clipped draw can still count as recorded. Input from before presentation is discarded.
-- **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. Saving
+  successfully, and input from before that is discarded. A message too long for the window is
+  drawn smaller, down to the size of the controls line, and then scrolls with Up, Down and the
+  left stick; "More below" says that more follows, and Yes and No stay in view. Yes is taken only
+  once the end was shown: until then Cross on Yes moves on. No and Circle always answer. A question
+  without text shows its two buttons. In a small window the readout, the notices and, last, the
+  cheats marker give way to the question.
+- **A dialog that cannot be shown.** When the display works but the window is too small for the
+  dialog, or the UI fonts cannot draw one of a question's characters, that dialog alone is closed:
+  a question that Circle can cancel is answered No, a save list is cancelled, and an OK-only or
+  no-cancel dialog gets its default button, which can be Yes. `DIALOG_UI:` on stderr gives the reason, and the next
+  dialog opens as usual.
+- **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. It shows up
+  to six rows, fewer in a small window or under the notes at the top. Saving
   onto a row that already holds a save asks "Overwrite this save data?" first, and a delete
   chosen on the list asks "Delete this save data?"; both questions start on No. A list dialog
   whose game gave no save list shows the one save it would act on as its only row, so that
   delete or overwrite is asked about too. The modes that are not list dialogs (`SAVE`,
   `DELETE` and the rest) show nothing and ask nothing, as before.
+- **Touch.** On any touch screen, a tap on Yes, No or OK gives that answer, and one tap on a save
+  chooses it, as a tap opens a game in the launcher; an overwrite or a delete is still asked about.
+  A tap acts as the finger lifts from the thing it went down on, on the picture in the window: a
+  finger that slid off, or was down before that picture, does nothing, and nor does a tap beside. A
+  drag scrolls a list longer than the rows shown, and the cursor stays among the rows shown. A mouse
+  click answers nothing.
 - **A choice acts on the list as it was shown.** If the game rewrites its parameter block or
   its save list while the list is open, the dialog finishes cancelled and nothing is loaded,
   saved or deleted; stderr names it. A cancel is always a cancel.
@@ -1187,7 +1208,7 @@ save only when `SR_SAVEDATA_LIST_SELECT` names it
 ([#3473](https://github.com/Jstar269/nakagawa-recomp/issues/3473)). `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
 with ordinary `PRESS` steps; `SR_DIALOG_UI=0` never shows them. A window that cannot make the
 in-game UI (its fonts or its Vulkan pass) says so once on stderr and answers at once as well.
-If creating or drawing the UI fails, the current and later cancellable Yes/No questions answer
+If creating or drawing the UI fails (the device, the pass or the fonts), the current and later cancellable Yes/No questions answer
 No, like Circle. That host fallback is unmeasured on PSP. OK-only and no-cancel dialogs keep
 their default answer.
 

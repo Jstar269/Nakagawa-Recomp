@@ -580,6 +580,8 @@ def _gpu_lines() -> list[str]:
         env: dict[str, str] | None = None
         if sys.platform == "win32":
             command = [powershell_exe(), "-NoProfile", "-NonInteractive", "-Command",
+                       # Without this the names come in the console's code page (#5714).
+                       "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
                        "Get-CimInstance Win32_VideoController | ForEach-Object "
                        "{ $_.Name + ' | driver ' + $_.DriverVersion }"]
             env = powershell_env()
@@ -587,10 +589,14 @@ def _gpu_lines() -> list[str]:
             command = ["lspci"]
         else:
             return []
-        done = subprocess.run(command, capture_output=True, text=True, timeout=20, env=env, check=False)
+        done = subprocess.run(command, capture_output=True, timeout=20, env=env, check=False)
     except (OSError, subprocess.SubprocessError):
         return []
-    lines = [ln.strip() for ln in done.stdout.splitlines() if ln.strip()]
+    # Decoded here: with text=True a byte that is not UTF-8 leaves stdout None on Windows.
+    text = (done.stdout or b"").decode("utf-8", errors="replace")
+    # A control character in a name becomes a space, never part of the report.
+    shown = ("".join(ch if ch.isprintable() else " " for ch in ln) for ln in text.split("\n"))
+    lines = [ln.strip() for ln in shown if ln.strip()]
     if sys.platform.startswith("linux"):
         lines = [ln for ln in lines if re.search(r"VGA|3D|Display", ln)]
     return lines[:4]
