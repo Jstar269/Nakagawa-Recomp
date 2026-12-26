@@ -353,14 +353,7 @@ static void stream_vblank(uint32_t vcount) {
     fflush(s_stream_fp);
 }
 
-/* ---- SR_REPLAY_CHECKPOINT_IMAGE: the process's own variables, for a test ---------------------- */
-
-/* "<frame>:<file>": at that frame's VBLANK, this executable's .data and .bss as they stand. A direct
- * save state's gate compares a loaded run's with an uninterrupted run's, symbol by symbol, which shows
- * a field that a walk forgot (display_smoke/generate.py). Read once; -1 not yet, 0 off, 1 on. */
-static int s_image_on = -1;
-static uint32_t s_image_frame;
-static const char *s_image_path;
+/* ---- SR_DIRECT_STATE_IMAGE: the process's own variables, for a test --------------------------- */
 
 #if defined(__linux__) && !defined(__ANDROID__)
 extern char __data_start[], _end[];   /* the linker's */
@@ -372,23 +365,23 @@ static int image_write(FILE *fp) {
 static int image_write(FILE *fp) { (void)fp; return 0; }
 #endif
 
-static void image_vblank(uint32_t vcount) {
-    if (s_image_on < 0) {
-        const char *value = getenv("SR_REPLAY_CHECKPOINT_IMAGE");
-        char *end = NULL;
-        const unsigned long frame = value ? strtoul(value, &end, 10) : 0ul;
-        s_image_on = value != NULL && end != value && *end == ':' && end[1] != '\0';
-        s_image_frame = (uint32_t)frame;
-        s_image_path = s_image_on ? end + 1 : NULL;
-    }
-    if (!s_image_on || vcount != s_image_frame) return;
-    FILE *fp = fopen(s_image_path, "wb");
+/* "<file>": this executable's .data and .bss as they stand when a direct state was just taken, or was
+ * just loaded and no guest instruction has run since. "stop:<file>" also ends the run there. The gate of
+ * direct states compares the two, variable by variable (display_smoke/generate.py): a field a walk forgot
+ * has not been set again yet. */
+void sr_direct_state_image(void) {
+    const char *path = getenv("SR_DIRECT_STATE_IMAGE");
+    if (!path || !path[0]) return;
+    const int stop = strncmp(path, "stop:", 5u) == 0;
+    if (stop) path += 5;
+    FILE *fp = fopen(path, "wb");
     const int written = fp != NULL && image_write(fp);
     if ((fp && fclose(fp) != 0) || !written) {
-        fprintf(stderr, "SR_REPLAY_CHECKPOINT_IMAGE: cannot write '%s' on this system\n", s_image_path);
+        fprintf(stderr, "SR_DIRECT_STATE_IMAGE: cannot write '%s' on this system\n", path);
         fflush(stderr);
         exit(1);
     }
+    if (stop) exit(0);
 }
 
 /* ---- SR_RECORD / SR_REPLAY ------------------------------------------------------------- */
@@ -1388,7 +1381,6 @@ int sr_savestate_mode(void) {
 void sr_replay_checkpoint_vblank(uint32_t vcount) {
     s_ckpt_taken = 0; /* the guest ran since the last call */
     if (s_stream_on != 0) stream_vblank(vcount);
-    if (s_image_on != 0) image_vblank(vcount);
     if (s_rr == RR_UNREAD) rr_setup();
     if (s_rr != RR_OFF || s_ss_on) rr_vblank(vcount);
     if (s_ss_on) ss_vblank(vcount);

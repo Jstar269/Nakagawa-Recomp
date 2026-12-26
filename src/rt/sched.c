@@ -210,10 +210,7 @@ typedef struct {
     uint32_t sp_init, k0_init;   /* initial sp/k0 (to re-seed registers on a restart) */
     uint32_t gp_init;            /* initial $gp; module entry threads override the creator's */
     CpuState saved;              /* register file while not running */
-    jmp_buf  unwind_jmp;         /* unwind point for clean fiber exit */
-    int      has_unwind_jmp;     /* 1 when jump buffer is valid */
     int      hle_depth;          /* HLE execution depth when suspended */
-    SrAotReturnBoundaryStack aot_return_boundary_stack; /* native return frames owned by this fiber */
     int      is_cb_wait;         /* 1 when thread is in callback-aware wait */
     int      guest_delay;        /* 1 while blocked in sceKernelDelayThread[CB]'s own delay
                                   * (sched_delay_thread_current); 0 for a runtime-internal delay */
@@ -274,6 +271,10 @@ typedef struct {
     int      park_next;           /* SrParkWait: what the next block is (sched_park_next_block) */
     uint64_t park_words[SR_PARK_WORDS]; /* the handler's locals, or sched_preempt_answer's answer */
     uint64_t park_deadline;       /* the deadline of a timed block */
+    /* From here on the host's own, which no save state holds. */
+    jmp_buf  unwind_jmp;         /* unwind point for clean fiber exit */
+    int      has_unwind_jmp;     /* 1 when jump buffer is valid */
+    SrAotReturnBoundaryStack aot_return_boundary_stack; /* native return frames owned by this fiber */
     /* A thread a direct state restored (state_direct.h): where its host frames start again. */
     SrResumeFrame *resume_frames; /* owned; freed with the coroutine */
     uint32_t resume_count;
@@ -284,10 +285,10 @@ typedef struct {
                                   * would be blamed for the code that ran next */
     int      exec_tier;          /* execution-share tier (perf.h SrExecTier) when suspended */
 } TCB;
-/* The comparison of a loaded process with an uninterrupted one leaves out these last fields, the
- * host's, by their place (DIRECT_THREAD_HOST_BYTES, display_smoke/generate.py). */
-_Static_assert(sizeof(void *) != 8u || offsetof(TCB, resume_frames) == sizeof(TCB) - 24u,
-               "the resume frames and the performance counters' fields are the thread record's last");
+/* How many bytes that is: the comparison of a loaded process with the one that saved reads it from here
+ * (display_smoke/generate.py). */
+extern uint32_t sched_state_thread_host_bytes;
+uint32_t sched_state_thread_host_bytes = (uint32_t)(sizeof(TCB) - offsetof(TCB, unwind_jmp));
 
 static TCB      s_tcb[MAXTHREADS];
 

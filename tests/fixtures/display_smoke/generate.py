@@ -3316,7 +3316,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
                                   "sender_id", "receiver_id", "flag", "pipe", "direct_pipe", "sent", "send_sum",
                                   "send_moved", "send_timeout", "receive_sum", "receive_moved", "receive_timeout",
                                   "player_id", "speaker_id", "caller_id", "call_sum", "own", "own_thread",
-                                  "feed_sum", "feed_moved", *(f"feed_{word}" for word in range(11)),
+                                  "feed_sum", "feed_moved", "give_timeout", *(f"feed_{word}" for word in range(11)),
                                   "clock", "clock_high", "channel", "turn", "player_sum", "speaker_sum",
                                   "main_moved", "main_word", *(f"main_word_{word}" for word in range(1, 15)),
                                   *(f"send_{word}" for word in range(12)),
@@ -3834,6 +3834,18 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.move(V0, ZERO)
     asm.epilogue(S1)
 
+    # giver: 16 bytes for the caller's pipe without a buffer. The caller takes them after a while, so the
+    # word of the time limit ends as the time that was left.
+    asm.label("giver")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.li(T0, 60000)
+    asm.emit(_i(0x2B, S1, T0, shared("give_timeout")))
+    pipe_call("sceKernelSendMsgPipe", "own", "send_0", 16, 0, "feed_moved", "give_timeout")
+    add_answer("feed_sum", "feed_moved", "give_timeout")
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
     # caller: a table of calls. An argument is a number, "name" (that shared word), "&name" (its
     # address), "'name" (a string) or "code:name"; "own = call" keeps the answer, and "size" says how
     # long the record is that the call is to write at DIRECT_INFO.
@@ -3866,7 +3878,8 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
          ("sceKernelRegisterExitCallback", "own"), ("sceKernelNotifyCallback", "own", 2),
          ("sceKernelReferCallbackStatus", "own", info, "size 56"), ("sceKernelDelayThread", 900),
          ("sceKernelCancelCallback", "own"), ("sceKernelGetCallbackCount", "own"),
-         ("sceKernelNotifyCallback", "own", 3), ("sceKernelCheckCallback",), ("sceKernelDeleteCallback", "own")),
+         ("sceKernelNotifyCallback", "own", 3), ("sceKernelCheckCallback",), ("sceKernelDeleteCallback", "own"),
+         ("sceKernelRegisterExitCallback", "sleeper_callback")),
         (("own = sceKernelCreateEventFlag", "'caller", 0, 0x35, 0), ("sceKernelClearEventFlag", "own", 0x31),
          ("sceKernelPollEventFlag", "own", 0x11, 0x20, info), ("sceKernelDelayThread", 900),
          ("sceKernelReferEventFlagStatus", "own", info, "size 52"),
@@ -3882,6 +3895,11 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
          ("sceKernelTrySendMsgPipe", "own", "&send_0", 4, 0, info),
          ("sceKernelTerminateDeleteThread", "own_thread"), ("sceKernelDeleteMsgPipe", "own"),
          ("sceKernelReferMsgPipeStatus", "own", info, "size 56")),
+        (("own = sceKernelCreateMsgPipe", "'caller", 2, 0, 0, 0),
+         ("own_thread = sceKernelCreateThread", "'caller", "code:giver", 0x1B, 0x1000, 0, 0),
+         ("sceKernelStartThread", "own_thread", 0, 0), ("sceKernelDelayThread", 900),
+         ("sceKernelTryReceiveMsgPipe", "own", mixed, 16, 0, info), ("sceKernelDelayThread", 200),
+         ("sceKernelTerminateDeleteThread", "own_thread"), ("sceKernelDeleteMsgPipe", "own")),
         # The first call is on the player's channel, which is busy while the player waits.
         (("sceAudioSetChannelDataLen", "channel", DIRECT_GRAIN),
          ("sceAudioChReserve", 2, 256, 0), ("sceAudioChangeChannelConfig", 2, 0x10),
@@ -4076,7 +4094,7 @@ def _direct_run(build_dir: Path, *, frames: int = DIRECT_FRAMES, mode: int = DIR
         return _offscreen_run(
             [str(executable), "--image", str(image_path), f"0x{BASE:08x}", f"0x{ENTRY:08x}", "none", "none",
              "--sched", "--gui", f"--expect-u32=0x{DIRECT_FRAMES_DONE:08x}:0x{frames:08x}"],
-            _savestate_env(**{"SR_DETERMINISTIC_SLICE_US": DIRECT_SLICE_US, "SR_REPLAY_CHECKPOINT_EVERY": "16",
+            _savestate_env(**{"SR_DETERMINISTIC_SLICE_US": DIRECT_SLICE_US, "SR_REPLAY_CHECKPOINT_EVERY": "56",
                               # Presses all through the run, so the pad's history differs from the boot's.
                               "SR_PADPERIOD": "9", "SR_PADWIDTH": "4",
                               **values}))
@@ -4088,19 +4106,23 @@ def _direct_stream(path: Path) -> dict[int, str]:
     return {int(line.split()[2].removeprefix("frame=")): line for line in lines if line.startswith("NKCKPT v=1 ")}
 
 
-# Where a state is asked for, as a frame and how many possible points after it are passed over, and the
-# calls a thread must have been saved in at one of them.
-DIRECT_POINTS = ((9, 2), (9, 5), (9, 15), (9, 24), (9, 47), (12, 45), (15, 3), (19, 16), (19, 41), (20, 9),
-                 (22, 14), (26, 2))
+# Where a state is asked for, as a frame and how many possible points after it are passed over: three in
+# every run of the gate, and in the full tier (_direct_full_tier) a grid of them, which together must have
+# met a thread inside each of the calls below. 15-65 is where a word taken from a pipe lets its sender run,
+# 15-76 a wait on a pipe without a buffer that ends before its time is up.
+DIRECT_POINTS = ((9, 4), (15, 65), (15, 76))
+DIRECT_FULL_POINTS = tuple(sorted({*DIRECT_POINTS, (12, 60), (18, 45), (15, 2), (15, 13), (15, 20), (24, 66),
+                                   *((frame, skip) for frame in (2, 9, 21, 33, 45) for skip in range(1, 72, 10))}))
 DIRECT_WAITS = frozenset((
     "sceAudioOutput2OutputBlocking", "sceAudioOutputBlocking", "sceAudioOutputPannedBlocking",
     "sceAudioSRCOutputBlocking", "sceDisplayWaitVblank", "sceDisplayWaitVblankStart",
     "sceKernelDelaySysClockThread", "sceKernelDelaySysClockThreadCB", "sceKernelDelayThread",
     "sceKernelDelayThreadCB", "sceKernelReceiveMsgPipe", "sceKernelReceiveMsgPipeCB", "sceKernelReleaseWaitThread",
     "sceKernelSendMsgPipe", "sceKernelSendMsgPipeCB", "sceKernelSetEventFlag", "sceKernelSignalSema",
-    "sceKernelSleepThread", "sceKernelSleepThreadCB", "sceKernelStartThread", "sceKernelTrySendMsgPipe",
-    "sceKernelWaitEventFlag", "sceKernelWaitEventFlagCB", "sceKernelWaitSema", "sceKernelWaitSemaCB",
-    "sceKernelWaitThreadEnd", "sceKernelWaitThreadEndCB", "sceKernelWakeupThread", "sceVaudioOutputBlocking"))
+    "sceKernelSleepThread", "sceKernelSleepThreadCB", "sceKernelStartThread", "sceKernelTryReceiveMsgPipe",
+    "sceKernelTrySendMsgPipe", "sceKernelWaitEventFlag", "sceKernelWaitEventFlagCB", "sceKernelWaitSema",
+    "sceKernelWaitSemaCB", "sceKernelWaitThreadEnd", "sceKernelWaitThreadEndCB", "sceKernelWakeupThread",
+    "sceVaudioOutputBlocking"))
 
 
 def _direct_waits(payload: bytes) -> set[str]:
@@ -4115,33 +4137,46 @@ def _direct_waits(payload: bytes) -> set[str]:
     return found - {""}
 
 
-# The process's own variables, a loaded run's against an uninterrupted one's (SR_REPLAY_CHECKPOINT_IMAGE):
-# the one check that sees a field a walk forgot and the guest cannot show. Two identical runs give the
-# words that differ anyway, addresses and host clocks. What differs beyond them is one of these, each
-# the host's: it decides nothing the guest can observe. A new name here needs its reason.
-DIRECT_IMAGE_AFTER = 4         # frames after the request: a loaded process has read its switches again by then
-DIRECT_THREAD_HOST_BYTES = 24  # sched.c: the resume frames a load gave a thread, and what it is timed as
+# The process's own variables, at the moment of a save and right after its load (SR_DIRECT_STATE_IMAGE):
+# the check that sees a field a walk forgot, also one that the running guest would soon set again. Two
+# identical runs give the words that differ anyway, addresses and host clocks. What differs beyond them is
+# one of these, each the host's: it decides nothing the guest can observe. A static variable is named with
+# its file. A new name here needs its reason.
 DIRECT_HOST_ONLY = {
-    "counters of performance and drawing work": (
-        "g_ge_pixels", "s_fb_direct_accesses", "s_ge_ms_acc", "s_stat", "s_exec", "s_stats", "s_offscreen_frames",
-        "s_hm_flips", "spun", "sr_rt_phase", "sr_exec_tier"),
-    "Ace Mode's switch, decided at its first use; a state refuses Ace Mode": ("s_twin_mode",),
-    "traces for a developer": ("g_dtrace", "g_dtrace_idx"),
-    "caches, filled again as they are asked": ("s_lookup_cache", "s_ge_state_serial"),
-    "host clocks and pacing": (
-        "s_vbl_latch_ns", "s_vbl_next_ns", "s_last_vblank_ns", "s_clock_epoch_ns", "s_host_pump_ns",
-        "s_host_pump_entry_host_ns", "s_host_pump_entry_pace_ns", "s_host_pump_entry_raw_ns", "s_det_pace_next_ns",
-        "s_det_pace_rem", "s_present_next_ns", "s_last_ns"),
-    "the host's sound device and its queue, which starts empty (the whole file)": ("audio_sdl3.c",),
-    "the picture the host showed last": ("s_shown_scanout",),
-    "the checkpoint stream, which counts from the run's start": (
-        "s_ckpt", "s_ckpt_taken_vcount", "s_ckpt_line", "visit"),
-    "whether the depth surface is written back, as a loaded run's extra first checkpoint makes it": (
-        "s_zbuf_guest_dirty", "g_sr_vram_read_pending"),
-    "the save and the load themselves": (
-        "s_config", "s_direct_path", "s_direct_load", "s_ss_at", "s_ss_at_count", "s_ss_at_next", "s_asked_vcount",
-        "s_ran", "s_skip", "refs", "s_frames", "s_resume", "sr_import_note", "sr_sched_state_point",
-        "sr_sched_state_restore", "s_image_path"),
+    "the host's sound device and its queue, which starts empty (the whole file)": (
+        "audio_sdl3.c"),
+    "what the save, the load and the checkpoints keep of themselves (two whole files, and their hooks)": (
+        "replay_checkpoint.c state_direct.c recomp.c:s_resume sr_sched_state_restore sr_sched_state_point "
+        "sr_import_note"),
+    "switches of the developer's tools, read or set up when first asked: the loaded process has not asked yet": (
+        "flight_recorder.c:s_tw_configured ge.c:no2dz ge.c:on ge.c:s_capture_configured ge.c:s_ge_arm_rect "
+        "ge.c:s_gelog ge.c:s_gewatch ge.c:s_gewatch_after ge.c:s_gewatch_limit ge.c:s_primitive_profile "
+        "ge.c:s_cpu_profile ge.c:s_scene_fn ge.c:s_stat_on ge.c:s_tr_enabled ge.c:s_who_x ge.c:s_who_y ge.c:snap "
+        "gui.c:s_present_cap gui.c:s_present_trace hle.c:enabled hle.c:on hle.c:s_ge_log_enabled hle_audio.c:on "
+        "hle_display.c:enabled hle_display.c:exit_init hle_display.c:fbd hle_display.c:fbdu hle_display.c:gw "
+        "hle_display.c:initialized hle_display.c:profile_dump_period hle_display.c:s_fbsnap_win_parsed "
+        "hle_input.c:s_inlog_enabled hle_kernel_sync.c:s_msglog hle_mpeg.c:v hle_route.c:enabled "
+        "hle_route.c:s_sample_count recomp.c:s_displog sched.c:enabled sched.c:s_t111_on sched.c:s_vblank_q_us "
+        "sched.c:s_yieldlog"),
+    "traces and the names of what ran last, for reports": (
+        "flight_recorder.c:s_watch_vblank g_dtrace g_dtrace_idx hle.c:s_hle sr_last_nid sr_rt_nid sr_rt_phase "
+        "sr_exec_tier"),
+    "counts of drawing and other work, and figures of the last list": (
+        "g_frame_prims g_ge_list_commands g_ge_list_sig g_ge_list_through_cmds g_ge_list_through_sprites "
+        "g_ge_list_through_vertices g_ge_pixels g_ge_prim_count g_list_nonblack g_list_writes "
+        "ge.c:s_fb_direct_accesses ge.c:s_ge_ms_acc ge.c:s_ge_run_tail_words ge.c:s_primitive_profile_through "
+        "ge.c:s_stat ge_gpu.c:s_hm_flips gui.c:s_offscreen_frames perf.c:s_exec sched.c:spun"),
+    "caches, and buffers filled before each use": (
+        "recomp.c:s_lookup_cache ge.c:s_ge_state_serial ge.c:s_vtx_addr hle_audio.c:lr"),
+    "a completion run that has ended: only one that is active counts, and with one a state is refused": (
+        "hle_route.c:s_ge_finish_runs"),
+    "the picture the host showed last": (
+        "gui.c:s_first_frame hle_display.c:first_present hle_display.c:s_shown_scanout videorec.c:s_state"),
+    "host clocks and pacing; a thread gets a new slice and the host's stack bounds each time it runs": (
+        "sched.c:s_det_pace_next_ns sched.c:s_det_pace_rem sched.c:s_det_pace_vcount sched.c:s_host_pump_valid "
+        "sched.c:s_preempt_timer_spent sr_timeslice sr_host_stack_window"),
+    "Ace Mode's switch, decided at its first use; a state refuses Ace Mode": (
+        "ge.c:s_twin_mode"),
 }
 
 
@@ -4150,7 +4185,7 @@ def _direct_image_symbols(executable: Path) -> list[tuple[int, int, str]]:
     (DIRECT_HOST_ONLY). In the table's order a file's name comes before its own symbols."""
     listing = subprocess.run(["nm", "-a", "-p", "-S", str(executable)], check=True, capture_output=True,
                              text=True).stdout
-    host_only = {name for names in DIRECT_HOST_ONLY.values() for name in names}
+    host_only = {name for names in DIRECT_HOST_ONLY.values() for name in names.split()}
     rows = [line.split() for line in listing.splitlines()]
     start = next(int(row[0], 16) for row in rows if row[-1] == "__data_start")
     found, file = [], ""
@@ -4159,10 +4194,11 @@ def _direct_image_symbols(executable: Path) -> list[tuple[int, int, str]]:
             file = row[-1]
         elif len(row) == 4 and row[2] in "bBdD" and int(row[0], 16) >= start:
             name = re.sub(r"\.\d+$", "", row[3])
-            if name in host_only or name.endswith("noted"):   # said once on stderr
-                continue
-            if row[2] in "BD" or file not in host_only:
-                found.append((int(row[0], 16) - start, int(row[1], 16), name))
+            if row[2] in "bd":
+                name = f"{file}:{name}"
+            if name in host_only or name.endswith(("noted", "_ns")) or (row[2] in "bd" and file in host_only):
+                continue   # by their endings: what was said once on stderr, and host clocks (a guest's are in us)
+            found.append((int(row[0], 16) - start, int(row[1], 16), name))
     return found
 
 
@@ -4171,20 +4207,28 @@ def direct_image_differences(symbols: list[tuple[int, int, str]], plain: bytes, 
     """The variables that differ in the loaded run and not between the two identical runs (``plain``,
     ``same``). ``gone`` says of a thread's id whether the thread was deleted before the save: its record
     keeps old registers until it is cleared for the next thread."""
+    host_bytes = next(struct.unpack_from("<I", plain, offset)[0] for offset, _, name in symbols
+                      if name == "sched_state_thread_host_bytes")
     found = []
     for offset, size, name in symbols:
         ours, theirs, again = (image[offset:offset + size] for image in (plain, loaded, same))
         if ours == theirs:
             continue
-        record = size // 128 if name == "s_tcb" else 0
+        record = size // 128 if name == "sched.c:s_tcb" else 0
         for at in range(0, size, 8):
-            if record and (at % record >= record - DIRECT_THREAD_HOST_BYTES
+            if record and (at % record >= record - host_bytes
                            or gone(struct.unpack_from("<I", ours, at - at % record)[0])):
                 continue
             if ours[at:at + 8] != theirs[at:at + 8] and ours[at:at + 8] == again[at:at + 8]:
                 found.append(f"{name}+{at}")
                 break
     return found
+
+
+def _direct_full_tier() -> bool:
+    """NK_TEST_TIER=full, as for the Python suite's slow cases; without it, a nightly or manual hosted run."""
+    tier = os.environ.get("NK_TEST_TIER")
+    return tier == "full" if tier else os.environ.get("GITHUB_EVENT_NAME") in ("schedule", "workflow_dispatch")
 
 
 def _direct_gone(segments: dict[str, bytes]) -> Callable[[int], bool]:
@@ -4306,19 +4350,21 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             folder.mkdir()
             images = [folder / name for name in ("plain", "same", "loaded")]
 
-            def run(path: Path, **values: str) -> tuple[int, str]:
-                image = {"SR_REPLAY_CHECKPOINT_IMAGE": f"{frame + DIRECT_IMAGE_AFTER}:{path}"} if symbols else {}
-                return _direct_run(build_dir, SR_REPLAY_CHECKPOINTS=f"{path}.ckpt", **image, **values, **on)
+            def save(path: Path) -> tuple[int, str]:
+                """Up to the save, whose moment is what the image shows."""
+                image = {"SR_DIRECT_STATE_IMAGE": f"stop:{path}"} if symbols else {}
+                return _direct_run(build_dir, SR_SAVESTATE_DIR=str(folder), SR_SAVESTATE_AT=str(frame),
+                                   SR_DIRECT_STATE_SKIP=str(skip), **image, **on)
 
-            asked = {"SR_SAVESTATE_DIR": str(folder), "SR_SAVESTATE_AT": str(frame), "SR_DIRECT_STATE_SKIP": str(skip)}
-            code, out = run(images[0], **asked)
+            code, out = save(images[0])
             saved = re.search(r"^DIRECTSTATE_SAVED frame=(\d+) ", out, re.MULTILINE)
             if code or not saved:
                 return set(), f"the run asked at {point} saved nothing (exit {code})", out
-            if symbols:
-                run(images[1], **asked)
             path = folder / DIRECT_FILE
-            code, out = run(images[2], SR_LOADSTATE=str(path))
+            if symbols:
+                save(images[1])
+            code, out = _direct_run(build_dir, SR_REPLAY_CHECKPOINTS=str(folder / "loaded.ckpt"), SR_LOADSTATE=str(path),
+                                    **({"SR_DIRECT_STATE_IMAGE": str(images[2])} if symbols else {}), **on)
             if code or not same_after(int(saved[1]), folder / "loaded.ckpt", plain):
                 return set(), f"the state saved at {point} does not continue (exit {code})", out
             segments = {segment.tag: segment.payload for segment in nkstate.parse(path.read_bytes()).segments}
@@ -4332,10 +4378,12 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             return _direct_waits(segments["FRMS"]), "", out
 
         met: set[str] = set()
-        for waits, wrong, out in pool.map(from_point, DIRECT_POINTS):
+        full = _direct_full_tier()
+        points = DIRECT_FULL_POINTS if full else DIRECT_POINTS
+        for waits, wrong, out in pool.map(from_point, points):
             need(not wrong, wrong, out)
             met |= waits
-        need(met >= DIRECT_WAITS, f"no state was saved inside {', '.join(sorted(DIRECT_WAITS - met))}", "")
+        need(not full or met >= DIRECT_WAITS, f"no state was saved inside {', '.join(sorted(DIRECT_WAITS - met))}", "")
 
         # Loads this build must refuse, each before a guest instruction runs.
         def load(name: str, data: bytes) -> str:
@@ -4441,7 +4489,8 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
                  "a program with no resume points was taken", out)
     print(f"DISPLAY_SMOKE_DIRECT_STATE status=PASS saved={first},{second} checkpoints={len(plain)} "
           f"load_refusals={len(refusals) + 1} save_refusals={len(holds) + (plain_build_dir is not None)} "
-          f"images={len(DIRECT_POINTS) if symbols else 'NOT_RUN(linux_only)'}")
+          f"points={len(points)} images={len(points) if symbols else 'NOT_RUN(linux_only)'} "
+          f"tier={'full' if full else 'short(NK_TEST_TIER=full runs all)'}")
     return 0
 
 

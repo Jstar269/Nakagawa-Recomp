@@ -84,6 +84,7 @@
     X("SR_DEVELOPER_MODE", "flag-nonzero", "off", "gpu_sdl3vk/sdl3vk.c", "Marks a hand-started run as a developer run in the SDL3 Vulkan presenter.") \
     X("SR_DIALOG_UI", "string", "unset: shown only to a person at a visible window", "gui.c", "Whether the message dialog and the savedata list are shown in the game window and wait for an answer: 0 never, any other value also in a hidden or scripted run.") \
     X("SR_DIRECT_STATE", "string", "empty (off)", "replay_checkpoint.c", "Developer switch (#2146): 1 makes the save-state variables save and load the running guest itself; needs codegen.py --state-resume (state_direct.h).") \
+    X("SR_DIRECT_STATE_IMAGE", "path", "unset", "replay_checkpoint.c", "Test-only (#2146), Linux: [stop:]<file> writes .data and .bss as a direct state is taken or loaded. Private: it can hold game bytes.") \
     X("SR_DIRECT_STATE_SKIP", "number", "0", "state_direct.c", "Test-only (#2146): the first n points at which a direct state could be taken after the request are passed over, so a test reaches other places of the program.") \
     X("SR_DISC_ID", "string", "unset", "cheats.c,gui.c,hle_display.c,replay_checkpoint.c,gpu_sdl3vk/ge_gpu.c", "Disc ID set by the launcher: pause overlay, screenshot names, texture pack and dump [games] checks, and the cheat file's _S sections.") \
     X("SR_DISPLOG", "flag-presence", "off", "guest_interp.c,recomp.c", "Logs each guest dispatch with target, source pc and return address to stderr.") \
@@ -245,7 +246,6 @@
     X("SR_REPLAY", "path", "unset (no replay)", "cheats.c,replay_checkpoint.c", "Replays an SR_RECORD file in a fresh run, checking each checkpoint; prints one REPLAY_ verdict and goes live when used up.") \
     X("SR_REPLAY_CHECKPOINTS", "path", "unset (no checkpoints)", "replay_checkpoint.c", "Writes digests of the threads, scheduler, VRAM and RAM every N vblanks to this file; tools/nkstate.py ckpt-diff names where two runs split.") \
     X("SR_REPLAY_CHECKPOINT_EVERY", "number", "60", "replay_checkpoint.c", "Vblanks between checkpoints for SR_REPLAY_CHECKPOINTS and SR_RECORD, 1..100000; another value stops the run.") \
-    X("SR_REPLAY_CHECKPOINT_IMAGE", "string", "unset", "replay_checkpoint.c", "Test-only (#2146), Linux: <frame>:<file> writes this executable's own .data and .bss at that frame. Private: it can hold game bytes.") \
     X("SR_RESOLUTION_SCALE", "number", "1", "gpu_sdl3vk/ge_gpu.c", "Internal render scale for the Vulkan GE backend; SR_GPU_SCALE is read first as the other spelling.") \
     X("SR_ROUTE_LEARN", "flag-presence", "off", "hle_route.c", "When set, enables route learning mode in the input route code.") \
     X("SR_ROUTE_NO_EXIT", "flag-presence", "off (route failure exits the process)", "hle_route.c", "Keeps the process running instead of exiting after a route failure report.") \

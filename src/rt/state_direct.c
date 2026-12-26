@@ -584,6 +584,7 @@ static void save_at_point(void) {
                 " path=%s\n", sr_display_vcount(), s_asked_vcount, image.len, sched_state_threads(refs),
                 s_config.save_path);
         fflush(stderr);
+        sr_direct_state_image();
     }
     nkstate_buf_free(&image);
 }
@@ -637,6 +638,7 @@ static int state_restore(void) {
             file.len, sched_state_threads(refs));
     fflush(stderr);
     nkstate_buf_free(&file);
+    sr_direct_state_image();
     hle_display_state_present();
     return 1;
 }

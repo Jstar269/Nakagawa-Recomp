@@ -61561,6 +61561,56 @@ static void test_msgpipe_departure_reconsiders_successor(void) {
     }
 }
 
+/* #2146: what is left of a pipe call whose bytes have moved, continued from a direct save state's words
+ * (msg_pipe_moved). In a program each of these steps finds its work already done by the thread it let run,
+ * so no guest can show that a load goes on with the right one: here the work is still there. */
+static void test_direct_state_goes_on_with_a_moved_pipe_call(void) {
+    enum { WAKE_RECEIVER = 1, WAKE_DONE = 2, THEN_PREEMPT = 1 << 8 };   /* hle_kernel_sync.c, words[0] */
+    const uint32_t buf = 0x08010000u, out = 0x08020000u, name = 0x08030000u, res = 0x08040000u;
+    for (int step = WAKE_RECEIVER; step <= WAKE_DONE; ++step) {
+        for (int preempt = 0; preempt < 2; ++preempt) {
+            reset_fixture();
+            sr_hle_init();
+            MEM_W8(name, 'm'); MEM_W8(name + 1u, 0u);
+            TCB *owner = fixture_thread(0x33990u, TH_RUNNING, 10);
+            owner->started = 1;
+            const int owner_index = (int)(owner - s_tcb);
+            s_cur = owner_index;
+            const uint32_t pipe = selftest_msgpipe_create(name, 0u, 8u);
+            expect(pipe && pipe < 0x80000000u, "moved pipe fixture creates its pipe");
+            SelftestMsgPipeWaiterCtx receiver = {0};
+            selftest_msgpipe_waiter_start(&receiver, 0x33991u, 45, pipe, out, res, 0);
+            WaitInvocation *w = sched_wait_find(receiver.tcb->active_wait);
+            expect(w && w->state == SR_WAIT_BLOCKED, "moved pipe fixture parks a receiver");
+            if (!w) return;
+            /* Two bytes arrive while the receiver cannot be woken for them. */
+            w->state = SR_WAIT_CALLBACK;
+            s_cur = owner_index;
+            CpuState cpu = {0};
+            msgpipe_setup(&cpu, pipe, buf, 2u, 0u, res + 8u);
+            expect(sr_syscall(&cpu, NID_SCE_KERNEL_TRY_SEND_MSG_PIPE) == 0u && receiver.tcb->state == TH_WAIT_OBJ,
+                   "moved pipe fixture leaves two bytes behind");
+            w->state = SR_WAIT_BLOCKED;
+            /* A weaker thread's delay has run out: a preemption point readies it. */
+            TCB *late = fixture_thread(0x33992u, TH_WAIT_DELAY, 50);
+            late->wake = s_vtime_us;
+            owner->park_wait = SR_PARK_PIPE_MOVED;
+            owner->park_words[0] = (uint64_t)step | (preempt ? THEN_PREEMPT : 0);
+            owner->park_words[1] = 0u;   /* the first pipe of the table */
+            expect(hle_msg_pipe_restored(&cpu, 1, 0) == 0u && owner->park_wait == SR_PARK_NONE,
+                   "a moved pipe call answers 0 after a load");
+            expect((receiver.tcb->state == TH_READY) == (step == WAKE_RECEIVER),
+                   "a moved pipe call wakes a receiver after a load only if that was still to do");
+            expect((late->state == TH_READY) == (preempt || step == WAKE_RECEIVER),
+                   "a moved pipe call ends in a preemption point after a load only if it would have");
+            cpu = (CpuState){0}; cpu.r[4] = pipe;
+            expect(sr_syscall(&cpu, NID_SCE_KERNEL_DELETE_MSG_PIPE) == 0u, "moved pipe fixture deletes its pipe");
+            if (!receiver.returned) selftest_msgpipe_waiter_resume(&receiver);
+            if (receiver.tcb->coro) { sr_coro_destroy(receiver.tcb->coro); receiver.tcb->coro = NULL; }
+        }
+    }
+}
+
 static SrWaitHandle s_msgpipe_lifetime_parent, s_msgpipe_lifetime_child;
 static int s_msgpipe_lifetime_departure, s_msgpipe_lifetime_observed;
 static SelftestMsgPipeWaiterCtx *s_msgpipe_lifetime_outer;
@@ -88587,6 +88637,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_guest_module_fixture_path_needs_its_directory();
     test_msgpipe_cancel_and_refer();
     test_msgpipe_departure_reconsiders_successor();
+    test_direct_state_goes_on_with_a_moved_pipe_call();
     test_msgpipe_invocation_lifetime();
     test_msgpipe_waiter_order();
     test_msgpipe_send_queues_behind_waiting_senders();

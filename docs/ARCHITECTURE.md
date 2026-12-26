@@ -1174,11 +1174,16 @@ GE holds is written back to VRAM first, as before any CPU read.
 runtime would use as an index and could not have saved, because the hashes find damage and not a file somebody made.
 Neither notices a field the walk leaves out. Two comparisons with an uninterrupted run are for that, both in
 `display-smoke-direct-state`. Its guest calls every import on the list (a test compares the two) and logs in RAM what
-each answers, and every later checkpoint has to be the same. On Linux the gate also compares the two processes' own
-`.data` and `.bss` at the same VBLANK, variable by variable (`SR_REPLAY_CHECKPOINT_IMAGE`): only addresses, host clocks
-and the variables that `DIRECT_HOST_ONLY` in the generator lists with a reason may differ. What it cannot see is state
-on the host's heap, such as a message pipe's bytes; only the guest shows that. A new row's walk therefore needs guest
-code that makes its state matter.
+each answers, and the checkpoint near the end has to be the same. On Linux the gate also compares the two processes' own
+`.data` and `.bss`, variable by variable, at the moment of the save and right after the load, before the guest runs and
+sets anything again (`SR_DIRECT_STATE_IMAGE`): only addresses, host clocks and the variables that `DIRECT_HOST_ONLY` in
+the generator lists with a reason may differ. What it cannot see is state on the host's heap, such as a message pipe's
+bytes; only the guest shows that. A new row's walk therefore needs guest code that makes its state matter. Where no
+guest can, a native test enters the restored half of the handler itself
+(`test_direct_state_goes_on_with_a_moved_pipe_call`).
+
+The gate saves at three points in every run and at about fifty in the full tier: `NK_TEST_TIER=full`, or without that
+variable a nightly or manual hosted run. The full tier also requires a thread saved inside each blocking call.
 
 ### HLE boundary
 

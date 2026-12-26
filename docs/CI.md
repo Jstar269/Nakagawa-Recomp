@@ -1619,6 +1619,10 @@ one-line summary of skips by `NIGHTLY_TIER`, `WINDOWS_ONLY`, `PRIVATE_INPUT` and
 A test that needs a tool the runners do not install, such as the `unicorn` package or a MIPS cross
 compiler, says `NOT_RUN:` instead, and hosted CI does not run it.
 
+The display smoke's save-state gate (`display-smoke-direct-state-run`) has the same two tiers. It saves at three points
+in every run; a nightly or manual run, which it knows by `GITHUB_EVENT_NAME`, and `NK_TEST_TIER=full` save at about
+fifty. A merge-queue group runs the short form.
+
 The nightly `schedule`, manual `workflow_dispatch` and a merge-queue group all force the full CI
 matrix and set `NK_TEST_TIER=full`, so every nightly case runs. The normal local
 command uses the PR tier; set the environment variable to run the full tier:

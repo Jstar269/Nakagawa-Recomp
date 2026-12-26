@@ -1948,6 +1948,7 @@ program must be translated with resume points:
 
 ```bash
 make CC=gcc display-smoke-direct-state    # the project's own guest: save, load, compare, every refusal
+NK_TEST_TIER=full make CC=gcc display-smoke-direct-state-run    # the same at some fifty save points
 ```
 
 For a program of your own, add `CODEGEN_USER_ARGS=--state-resume` to its `make all` command, then:

@@ -3175,15 +3175,18 @@ static void msg_pipe_state_walk(SrStateIo *io, MsgPipe *p) {
     SR_STATE_FIELD(io, p->name);
     int waiters = p->nwaiters;
     SR_STATE_FIELD(io, waiters);
+    SR_STATE_FIELD(io, p->wait_cap);
     if (io->failed) return;
     if (p->capacity > MSG_PIPE_MAX_CAPACITY || p->count > p->capacity || p->reserved > p->capacity - p->count ||
         p->read_pos > p->capacity || p->write_pos > p->capacity ||
         (p->capacity && (p->read_pos == p->capacity || p->write_pos == p->capacity)) ||
-        waiters < 0 || waiters > (int)SR_STATE_MAX_THREADS || memchr(p->name, 0, sizeof p->name) == NULL) {
+        waiters < 0 || p->wait_cap > 4 * (int)SR_STATE_MAX_THREADS || waiters > p->wait_cap ||
+        memchr(p->name, 0, sizeof p->name) == NULL) {
         sr_state_fail(io, "a message pipe's sizes or name are not one's");
         return;
     }
-    if (io->loading && p->capacity && !(p->data = (uint8_t *)malloc(p->capacity))) {
+    if (io->loading && ((p->capacity && !(p->data = (uint8_t *)malloc(p->capacity))) ||
+                        (p->wait_cap && !(p->waiters = (MsgPipeWaiter *)malloc((size_t)p->wait_cap * sizeof(*p->waiters)))))) {
         sr_state_fail(io, "out of memory");
         return;
     }
