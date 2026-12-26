@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213},
+                         | {204, 206, 207, 208, 209, 213, 260, 261},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -7630,6 +7630,10 @@ class HleMeasureProbeTests(unittest.TestCase):
         "sceIoLseekAsync", "sceIoLseek32Async",
         # hle-hprm-keys: the random-number pair, the matrix read and the power tick.
         "sceKernelUtilsMt19937Init", "sceKernelUtilsMt19937UInt", "sceGeGetMtx", "scePowerTick",
+        # hle-mpeg-lifecycle and hle-psmf-player: the media module loads and the cache flush before
+        # a stub is read.
+        "sceUtilityLoadAvModule", "sceUtilityUnloadAvModule", "sceUtilityLoadModule",
+        "sceUtilityUnloadModule", "sceKernelDcacheWritebackInvalidateAll",
         "sceNetInit", "sceNetTerm", "sceNetInetInit", "sceNetInetTerm",
         "sceNetApctlInit", "sceNetApctlTerm", "sceNetAdhocInit", "sceNetAdhocTerm",
         "sceNetAdhocctlInit", "sceNetAdhocctlTerm",
@@ -8201,7 +8205,9 @@ class HleMeasureProbeTests(unittest.TestCase):
                           # failure and in the cleanup, then its own host0: file.
                           "HLE_IOC_FILE", "HLE_IOC_FILE", "HLE_IOC_FILE", "HLE_IOC_HOST_FILE",
                           # hle-io-trunc: its ms0: file, then the same file again (the cell).
-                          "HLE_IT_PATH", "HLE_IT_PATH"])
+                          "HLE_IT_PATH", "HLE_IT_PATH",
+                          # hle-psmf-player: the movie it wrote to host0.
+                          "PP_MOVIE_PATH"])
         issues = probe_source(self.fixture / "probe_hle_issues.c")
         self.assertNotRegex(issues, r"\bsceIoRemove\s*\(")
 

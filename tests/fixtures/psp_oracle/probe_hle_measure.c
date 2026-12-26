@@ -8825,8 +8825,8 @@ static void mv_byte(MvBits *b, uint8_t value)
 
 static void mv_bits(MvBits *b, uint32_t value, uint32_t count)
 {
-    while (count-- > 0u) {
-        b->held = (b->held << 1) | ((value >> count) & 1u);
+    for (; count > 0u; count--) {
+        b->held = (b->held << 1) | ((value >> (count - 1u)) & 1u);
         if (++b->count == 8u) {
             mv_byte(b, (uint8_t)b->held);
             b->held = b->count = 0u;
@@ -8837,8 +8837,7 @@ static void mv_bits(MvBits *b, uint32_t value, uint32_t count)
 static void mv_ue(MvBits *b, uint32_t value)
 {
     uint32_t length = 0u;
-    while (((value + 1u) >> (length + 1u)) != 0u) {
-        length++;
+    for (; ((value + 1u) >> (length + 1u)) != 0u; length++) {
     }
     mv_bits(b, 0u, length);
     mv_bits(b, value + 1u, length + 1u);
@@ -8856,7 +8855,7 @@ static void mv_unit(MvBits *b, uint8_t header)
 static void mv_end_unit(MvBits *b)
 {
     mv_bits(b, 1u, 1u);
-    while (b->count != 0u) {
+    for (; b->count != 0u;) {
         mv_bits(b, 0u, 1u);
     }
 }
@@ -9158,6 +9157,9 @@ static void pp_play(void)
                 out[4] = picture;
             }
             out[5] = mv_call(NULL, pp_one, (uint32_t)nkPlayerGetCurrentStatus, 0, 0, 0, 0, 0, 0);
+            if (out[0] % 30u == 0u) {
+                hle_step("pp-play-frames");
+            }
             (void)sceKernelDelayThread(16683);
         }
     }
