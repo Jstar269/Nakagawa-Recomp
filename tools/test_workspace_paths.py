@@ -538,6 +538,8 @@ class TrackedMachinePathTests(unittest.TestCase):
         "c:\\windows": "Windows system directory, the WINDIR fallback (docs/SETUP.md)",
         "c:/programdata": "folder of the short-lived build names, the ProgramData fallback (docs/SETUP.md)",
         "c:\\programdata": "folder of the short-lived build names, the ProgramData fallback (docs/SETUP.md)",
+        "c:/devkitpro": "where the devkitPro installer puts its folder (docs/PLATFORM_PORTABILITY.md)",
+        "c:\\devkitpro": "where the devkitPro installer puts its folder (docs/PLATFORM_PORTABILITY.md)",
         "c:/path/": "placeholder root in usage examples",
         "c:\\path\\": "placeholder root in usage examples",
     }

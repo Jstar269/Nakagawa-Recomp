@@ -731,7 +731,8 @@ class SdFolderTests(TemporaryFolderCase):
         self.assertTrue((self.work / "moved" / "scanned").is_file())
 
 
-@unittest.skipUnless(CC and MAKE, "TOOLCHAIN_MISSING: gcc and make are needed")
+@unittest.skipUnless(CC, "TOOLCHAIN_MISSING: gcc is needed")
+@unittest.skipUnless(MAKE, "TOOLCHAIN_MISSING: make is needed")
 class ExportRouteTests(TemporaryFolderCase):
     """build-package --target n3ds on a disc made here, through the real makefile."""
 
@@ -756,7 +757,7 @@ class ExportRouteTests(TemporaryFolderCase):
 
             usr = next((path for path in MSYS2_USR if (path / "bin" / "sh.exe").is_file()), None)
             if usr is None:
-                self.skipTest("TOOLCHAIN_MISSING: no MSYS2 shell")
+                self.skipTest("no MSYS2 shell")
             (self.devkitpro / "msys2").mkdir()
             link = self.devkitpro / "msys2" / "usr"
             _winapi.CreateJunction(str(usr), str(link))  # type: ignore[attr-defined,unused-ignore]
