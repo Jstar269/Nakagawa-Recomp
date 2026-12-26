@@ -399,10 +399,14 @@ static uint32_t h_LibcTime(CpuState *s) {
  * sceKernelGetSystemTime; it is an elapsed guest CPU-time value, not Unix time. */
 static uint32_t h_LibcClock(CpuState *s) { (void)s; return (uint32_t)now_usec(); }
 /* Fill a struct timeval {sec, usec} and struct timezone {minuteswest,dsttime}.
- * Both spans are preflighted before any write. The timezone record carries the
- * system profile's settings in the BSD shape (minutes west of UTC, standard
- * offset only, and the daylight flag); what the PSP itself writes there is
- * unmeasured. */
+ * Both spans are preflighted before any write. The seconds are those since midnight
+ * UTC, not since 1970: PSP-measured on two boots (#6094, row tt-libc-time of the probe
+ * case hle-thread-time-calls: 0x544f beside sceKernelLibcTime's 0x6b2f57cf, 0x55d6
+ * beside 0x6b2f5956), and they change together with sceKernelLibcTime's. The timezone
+ * record carries the system profile's settings in the BSD shape (minutes west of UTC,
+ * standard offset only, and the daylight flag). Both runs read two words of 0 there;
+ * whether that console had a time zone set is not recorded, so what a PSP writes for
+ * one is not measured. */
 static uint32_t h_LibcGettimeofday(CpuState *s) {
     (void)s;
     if (A0 && !sr_guest_span_writable(A0, 8u)) return RTC_ILLEGAL_ADDR;
@@ -410,7 +414,7 @@ static uint32_t h_LibcGettimeofday(CpuState *s) {
     uint64_t tick = rtc_now_tick();
     uint64_t unix_usec = tick >= RTC_UNIX_EPOCH_TICK ? tick - RTC_UNIX_EPOCH_TICK : 0u;
     if (A0) {
-        MEM_W32(A0, (uint32_t)(unix_usec / 1000000u));
+        MEM_W32(A0, (uint32_t)(unix_usec / 1000000u % 86400u));
         MEM_W32(A0 + 4u, (uint32_t)(unix_usec % 1000000u));
     }
     if (A1) {

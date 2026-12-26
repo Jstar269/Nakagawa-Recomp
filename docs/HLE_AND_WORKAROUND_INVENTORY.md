@@ -1191,8 +1191,9 @@ Semantic handler census: **667** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
   - Evidence: tests/native/hle_thread_selftest.c:test_delay_advances_unified_timeline
 - **`h_LibcGettimeofday`** (`sceKernel`): `sceKernelLibcGettimeofday` (0x71ec4271)
-  - Limitation: the values are not measured, only that a PSP answers 0 and writes the timezone record (probe case hle-user-misc, row misc-time): the seconds and microseconds come from the RTC clock, the timezone record's shape and the refusal of an unwritable span are the runtime's own
+  - Limitation: the timezone record a PSP writes for a console with a time zone set is not measured, only two words of 0 on one console whose setting is not recorded; its shape here and the refusal of an unwritable span are the runtime's own
   - Evidence: public ABI (PSPSDK psputils.h: sceKernelLibcGettimeofday)
+  - Evidence: probe case hle-thread-time-calls, row tt-libc-time (one PSP-3000, 2026-12-26, boots 438 and 442; its record comes with the PSP probes of #6094): 0, with the seconds since midnight UTC, which change together with sceKernelLibcTime's
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
   - Evidence: tests/native/hle_thread_selftest.c:test_bulk_clock_reads_are_side_effect_free
 - **`h_LibcTime`** (`sceKernel`): `sceKernelLibcTime` (0x27cc57f0)

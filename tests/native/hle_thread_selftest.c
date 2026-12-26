@@ -28241,12 +28241,17 @@ static void test_time_domains_are_coherent(void) {
     uint32_t libc_time_out = TV_OUT + 0x20u;
     cpu.r[4] = libc_time_out;
     uint32_t libc_time = sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_TIME);
-    expect(libc_time == MEM_R32(libc_time_out) && libc_time == tv_sec,
-           "libc time and gettimeofday share the RTC/Unix epoch");
+    expect(libc_time == MEM_R32(libc_time_out) &&
+               libc_time == (uint32_t)((rtc2 - 62135596800000000ull) / 1000000u),   /* RTC tick of 1970 */
+           "libc time counts from the Unix epoch");
+    /* Failing before: gettimeofday counted from 1970 too. */
+    expect(libc_time >= 86400u && tv_sec == libc_time % 86400u,
+           "gettimeofday's seconds are libc time's since midnight UTC, as two PSP boots recorded");
     /* PSPAutotests misc/libc.expected (e37443a6): NULL returns the time, a pointer that cannot be
      * written returns 0. Failing before: the second answered 0x80000103. */
     cpu.r[4] = 0u;
-    expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_TIME) == tv_sec, "libc time returns the time for a NULL pointer");
+    expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_TIME) == libc_time,
+           "libc time returns the time for a NULL pointer");
     static const uint32_t unwritable[] = {0xdeadbeefu, SR_GUEST_RAM_END - 2u};
     for (size_t i = 0; i < 2u; i++) {
         cpu.r[4] = unwritable[i];
@@ -30848,7 +30853,7 @@ static void test_bulk_clock_reads_are_side_effect_free(void) {
         cpu.r[5] = TZ_OUT;
         (void)sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_GETTIMEOFDAY);
         expect(MEM_R32(TV_OUT) == tv_sec0 && MEM_R32(TV_OUT + 4u) == tv_usec0,
-               "10000 gettimeofday reads return the identical Unix time");
+               "10000 gettimeofday reads return the identical time of day");
     }
     expect(s_vtime_us == before,
            "10000 reads of every clock leave the scheduler timeline untouched");
@@ -30865,6 +30870,16 @@ static void test_bulk_clock_reads_are_side_effect_free(void) {
            "system time advances by the identical delta");
     expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_CLOCK) == (uint32_t)(before + 5000u),
            "libc clock advances by the identical delta");
+
+    /* The last second of the day, and the first of the next. */
+    s_vtime_us = before + (uint64_t)(86399u - tv_sec0) * 1000000u;
+    cpu.r[4] = TV_OUT; cpu.r[5] = TZ_OUT;
+    (void)sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_GETTIMEOFDAY);
+    expect(MEM_R32(TV_OUT) == 86399u && MEM_R32(TV_OUT + 4u) == tv_usec0, "gettimeofday reaches 86399 seconds");
+    s_vtime_us += 1000000u;
+    cpu.r[4] = TV_OUT; cpu.r[5] = TZ_OUT;
+    (void)sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_GETTIMEOFDAY);
+    expect(MEM_R32(TV_OUT) == 0u && MEM_R32(TV_OUT + 4u) == tv_usec0, "and starts again at 0 at midnight UTC");
 }
 
 /* #80 display-domain independence: display progression is owned by display

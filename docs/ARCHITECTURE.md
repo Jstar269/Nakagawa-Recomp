@@ -1263,8 +1263,8 @@ Clock ownership:
   library) with nk_ui (`src/rt/overlay/`,
   [#1159](https://github.com/Jstar269/nakagawa-recomp/issues/1159)); v0.0.1 had no pages, and `Esc`, `F1`,
   Guide or the controller's back button (East) only resumed.
-- **libc time/gettimeofday** — seconds/usec since the standard Unix epoch, converted from the RTC
-  tick. The PSP timezone is a console setting, not the host process timezone. It lives in the
+- **libc time/gettimeofday** — converted from the RTC tick: `sceKernelLibcTime` counts seconds since
+  the standard Unix epoch, `sceKernelLibcGettimeofday` seconds and usec since midnight UTC, as a PSP does. The PSP timezone is a console setting, not the host process timezone. It lives in the
   virtual system registry (`/CONFIG/DATE/time_zone_offset` and `summer_time`), the same keys
   `sceUtilityGetSystemParamInt` reports as TIMEZONE and DAYLIGHTSAVINGS, so
   `sceRtcGetCurrentClockLocalTime`, the UTC/local conversions and the `gettimeofday` timezone
