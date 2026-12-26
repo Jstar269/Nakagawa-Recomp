@@ -6648,13 +6648,15 @@ static uint32_t av_split_picture_at(const uint8_t *ps, uint32_t n, int k) {
 
 /* ---- a movie whose reader is slow (#286, #3588) ----------------------------------------------
  *
- * SL_PICTURES pictures of FIX_W_MBS x FIX_H_MBS macroblocks in groups of SL_GROUP. A group's first is
+ * SL_PICTURES pictures of FIX_W_MBS x FIX_H_MBS macroblocks in groups of s_sl_group. A group's first is
  * an IDR picture; each later one refers to the one before it: it skips all but its last eight
  * macroblocks and one of the first eight, which are plain samples. So a picture is right only when
  * every picture of its group before it was. The packs are laid out as a PSP movie's: one ring packet
  * each, the pictures run through them without a gap, only a group's last pack is padded, and with
  * `table` a group begins with a private stream 2 packet that holds the size of each of its pictures. */
 enum { SL_PICTURES = 24, SL_GROUP = 8, SL_MBS = FIX_W_MBS * FIX_H_MBS, SL_CAP = 256u * 1024u };
+static int s_sl_group = SL_GROUP;                /* a case can have longer groups */
+static uint32_t s_sl_sound;                      /* packs with sound alone after each group */
 static uint8_t s_sl_ps[SL_CAP];
 static uint32_t s_sl_packets;
 static uint8_t s_sl_luma[SL_PICTURES][SL_MBS];   /* what each macroblock of each picture shows */
@@ -6666,12 +6668,12 @@ static int s_sl_split;                           /* the pack that ends inside a 
 static void sl_picture(int k, ByteOut *out) {
     static const uint8_t aud[6] = { 0, 0, 0, 1, 0x09, 0x10 };
     static uint8_t scratch[8192];
-    const int g = k % SL_GROUP;
+    const int g = k % s_sl_group;
     uint8_t pcm[384];
     BitW w;
     if (g) memcpy(s_sl_luma[k], s_sl_luma[k - 1], SL_MBS);
     for (int mb = 0; mb < SL_MBS; mb++)
-        if (!g || mb >= SL_MBS / 2 || mb == g - 1) s_sl_luma[k][mb] = (uint8_t)(30 + 7 * k + mb);
+        if (!g || mb >= SL_MBS / 2 || mb == (g - 1) % (SL_MBS / 2)) s_sl_luma[k][mb] = (uint8_t)(30 + 7 * k + mb);
     bo_raw(out, aud, sizeof(aud));
     if (!g) {
         bw_reset(&w, scratch, sizeof(scratch));
@@ -6685,8 +6687,8 @@ static void sl_picture(int k, ByteOut *out) {
     bw_ue(&w, 0u);                      /* first_mb_in_slice */
     bw_ue(&w, g ? 0u : 2u);             /* slice_type: P or I */
     bw_ue(&w, 0u);                      /* pic_parameter_set_id */
-    bw_u(&w, (uint32_t)g, 4);           /* frame_num */
-    if (!g) bw_ue(&w, (uint32_t)(k / SL_GROUP % 2));   /* idr_pic_id */
+    bw_u(&w, (uint32_t)g % 16u, 4);     /* frame_num */
+    if (!g) bw_ue(&w, (uint32_t)(k / s_sl_group % 2));   /* idr_pic_id */
     bw_u(&w, 2u * (uint32_t)g % 16u, 4);   /* pic_order_cnt_lsb */
     if (g) {
         bw_bit(&w, 0);                  /* num_ref_idx_active_override_flag */
@@ -6699,7 +6701,7 @@ static void sl_picture(int k, ByteOut *out) {
     bw_se(&w, 0);                       /* slice_qp_delta */
     uint32_t skipped = 0u;
     for (int mb = 0; mb < SL_MBS; mb++) {
-        if (g && mb < SL_MBS / 2 && mb != g - 1) { skipped++; continue; }
+        if (g && mb < SL_MBS / 2 && mb != (g - 1) % (SL_MBS / 2)) { skipped++; continue; }
         if (g) bw_ue(&w, skipped);      /* mb_skip_run */
         skipped = 0u;
         bw_ue(&w, g ? 30u : 25u);       /* mb_type: I_PCM */
@@ -6717,14 +6719,14 @@ static uint32_t sl_table_size(int table, uint32_t size) { return table == 2 ? si
 /* `table`: 0 none, 1 right; 2 and 3: each size half or twice as big; 4: right, in a pack of its own.
  * `filler`: so many bytes more in each group's first picture, in a filler data unit. */
 static void sl_build(int table, uint32_t filler) {
-    static uint8_t es[SL_GROUP * 8192];
+    static uint8_t es[SL_PICTURES * 8192];
     static const uint8_t pack[14] = { 0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xf8 };
     uint32_t at = 0u;                   /* in s_sl_ps */
     s_sl_split = 0;
-    for (int first = 0; first < SL_PICTURES; first += SL_GROUP) {
+    for (int first = 0; first < SL_PICTURES; first += s_sl_group) {
         ByteOut o = { es, sizeof(es), 0u, 0 };
-        uint32_t end[SL_GROUP], done = 0u;
-        for (int i = 0; i < SL_GROUP; i++) {
+        uint32_t end[SL_PICTURES], done = 0u;
+        for (int i = 0; i < s_sl_group; i++) {
             sl_picture(first + i, &o);
             if (!i && filler) {
                 static const uint8_t head[4] = { 0, 0, 1, 0x0c };
@@ -6745,14 +6747,14 @@ static void sl_build(int table, uint32_t filler) {
             if (!n && table > 0) {
                 uint8_t *t = p + w;
                 be32_at(t, 0x1bfu);
-                t[5] = (uint8_t)(18u + 4u * SL_GROUP);
+                t[5] = (uint8_t)(18u + 4u * (uint32_t)s_sl_group);
                 t[6] = 1u;
                 t[7] = 0xe0u;
-                t[21] = (uint8_t)(2u + 4u * SL_GROUP);
-                t[23] = SL_GROUP;
-                for (int i = 0; i < SL_GROUP; i++)
-                    be32_at(t + 24 + 4 * i, sl_table_size(table, end[i] - (i ? end[i - 1] : 0u)) | (i + 1 < SL_GROUP ? 0x00800000u : 0u));
-                w += 24u + 4u * SL_GROUP;
+                t[21] = (uint8_t)(2u + 4u * (uint32_t)s_sl_group);
+                t[23] = (uint8_t)s_sl_group;
+                for (int i = 0; i < s_sl_group; i++)
+                    be32_at(t + 24 + 4 * i, sl_table_size(table, end[i] - (i ? end[i - 1] : 0u)) | (i + 1 < s_sl_group ? 0x00800000u : 0u));
+                w += 24u + 4u * (uint32_t)s_sl_group;
             }
             if (!n && table == 4) {
                 put_padding_packet(p + w, MPEG_PACKET_SIZE - w);
@@ -6776,7 +6778,7 @@ static void sl_build(int table, uint32_t filler) {
             memset(p + w + 9 + opt, 0xff, stuff);
             memcpy(p + w + 9 + opt + stuff, es + done, len);
             if (left >= 6u) put_padding_packet(p + MPEG_PACKET_SIZE - left, left);
-            for (int i = 0; i < SL_GROUP; i++) {
+            for (int i = 0; i < s_sl_group; i++) {
                 const uint32_t begin = i ? end[i - 1] : 0u;
                 if (begin >= done && begin < done + len) s_sl_begin[first + i] = at / MPEG_PACKET_SIZE;
                 if (end[i] > done && end[i] <= done + len) s_sl_end[first + i] = at / MPEG_PACKET_SIZE + 1u;
@@ -6784,6 +6786,16 @@ static void sl_build(int table, uint32_t filler) {
             }
             done += len;
             at += MPEG_PACKET_SIZE;
+        }
+        for (uint32_t n = 0; n < s_sl_sound; n++, at += MPEG_PACKET_SIZE) {
+            uint8_t *p = s_sl_ps + at;
+            if (at + MPEG_PACKET_SIZE > SL_CAP) { CHECK(0, "slow reader: the movie fits its buffer"); return; }
+            memset(p, 0, MPEG_PACKET_SIZE);
+            memcpy(p, pack, sizeof(pack));
+            be32_at(p + sizeof(pack), 0x1bdu);
+            p[18] = (uint8_t)((MPEG_PACKET_SIZE - 20u) >> 8);
+            p[19] = (uint8_t)(MPEG_PACKET_SIZE - 20u);
+            p[20] = 0x81u;
         }
     }
     s_sl_packets = at / MPEG_PACKET_SIZE;
@@ -6814,6 +6826,7 @@ typedef struct {
     int rgb;            /* sceMpegAvcDecode instead of sceMpegAvcDecodeYCbCr; needs `sized` */
     int holds;          /* the decoder holds a picture back */
     uint32_t cut;       /* the read that comes late begins at this packet */
+    uint32_t then;      /* a second late read begins here, and comes after three seconds; 0: none */
     uint32_t every;     /* or: one every so many packets */
     uint32_t stall_ms;  /* and it comes after this long */
     uint32_t packets;   /* the packets in the file; the header counts them all */
@@ -6925,6 +6938,7 @@ static Mpeg *sl_play(const SlRun *run, uint32_t *avc_out) {
     const uint32_t avc = *avc_out = mpeg_regist_stream(EF_DESC, MPEG_AVC_STREAM, 0u);
     Mpeg *ctx = mpeg_find(EF_DESC);
     const uint32_t all = run->packets * (uint32_t)run->plays;
+    uint32_t stall_ms = run->stall_ms;
     for (int guard = 0; guard < 4096 && s_sl_file < all; guard++) {
         (void)sl_put();
         if (!ctx || ctx->h264 < 0) return NULL;
@@ -6932,7 +6946,7 @@ static Mpeg *sl_play(const SlRun *run, uint32_t *avc_out) {
         if (s_sl_file == s_sl_short) {
             sl_poll(avc, 16u);          /* asks twice, as a player that knows the length has to */
             s_sl_at_once = ctx->h264Units;
-            sl_poll(avc, run->stall_ms);
+            sl_poll(avc, stall_ms);
             if (s_sl_stops) {
                 MEM_W32(EF_INIT, 0u);
                 s_sl_refused |= guest_mpeg_import(NID_STOP_YCBCR, EF_DESC, EF_YCPTR, EF_INIT, 0u, 0u) != 0u;
@@ -6940,6 +6954,11 @@ static Mpeg *sl_play(const SlRun *run, uint32_t *avc_out) {
                 s_sl_at_stop = s_sl_shown;
             }
             s_sl_early_end |= ctx->streamEnded;
+            if (run->then && s_sl_file < run->then) {
+                s_sl_short = run->then;
+                stall_ms = 3000u;
+                continue;
+            }
             s_sl_short = run->every ? s_sl_short + run->every : UINT32_MAX;
         }
     }
@@ -6983,14 +7002,14 @@ static int sl_goes_on(void) {
         if (s_sl_seen[i] < last) return 0;
         last = s_sl_seen[i];
     }
-    for (int i = 0; i < SL_GROUP; i++)
-        if (s_sl_shown < SL_GROUP || s_sl_seen[s_sl_shown - 1 - i] != SL_PICTURES - 1 - i) return 0;
+    for (int i = 0; i < s_sl_group; i++)
+        if (s_sl_shown < s_sl_group || s_sl_seen[s_sl_shown - 1 - i] != SL_PICTURES - 1 - i) return 0;
     return 1;
 }
 
 static void sl_report(const char *what, const SlRun *run) {
-    fprintf(stderr, "FAIL: slow reader, %s: table %d, sized %d, rgb %d, holds %d, cut %u, every %u, %u ms, %u of %u packets, "
-                    "%d plays: shown %d:", what, run->table, run->sized, run->rgb, run->holds, run->cut, run->every,
+    fprintf(stderr, "FAIL: slow reader, %s: table %d, sized %d, rgb %d, holds %d, cut %u, then %u, every %u, %u ms, %u of %u packets, "
+                    "%d plays: shown %d:", what, run->table, run->sized, run->rgb, run->holds, run->cut, run->then, run->every,
             run->stall_ms, run->packets, s_sl_packets, run->plays, s_sl_shown);
     for (int i = 0; i < s_sl_shown && i < SL_SEEN; i++) fprintf(stderr, " %d", s_sl_seen[i]);
     fprintf(stderr, "\n");
@@ -7034,7 +7053,7 @@ static void test_mpeg_slow_reader(void) {
                     if (!over || (cut && table && s_sl_at_once != sl_whole_in(cut)) ||
                         (table && !run.holds && s_sl_shown != SL_PICTURES) ||
                         !(whole ? sl_all_right(SL_PICTURES) && !s_sl_early_end
-                                : cut > s_sl_begin[SL_PICTURES - SL_GROUP] || sl_goes_on()))
+                                : cut > s_sl_begin[SL_PICTURES - s_sl_group] || sl_goes_on()))
                         sl_report(late ? "later than the wait" : "a late read", &run);
                     mpeg_finish();
                 }
@@ -7069,7 +7088,7 @@ static void test_mpeg_slow_reader(void) {
             stop.holds = holds;
             stop.plays = 1;
             stop.packets = s_sl_packets;
-            for (stop.cut = 1u; stop.cut <= s_sl_begin[SL_PICTURES - SL_GROUP]; stop.cut++) {
+            for (stop.cut = 1u; stop.cut <= s_sl_begin[SL_PICTURES - s_sl_group]; stop.cut++) {
                 stop.stall_ms = 32u;
                 s_sl_stops = 1;
                 Mpeg *stopped = sl_play(&stop, &avc);
@@ -7124,18 +7143,60 @@ static void test_mpeg_slow_reader(void) {
         if (!ctx || !sl_end(ctx, avc) || !(late == 1 ? sl_goes_on() : sl_all_right(n))) sl_report("inside a start code", &run);
         mpeg_finish();
     }
+    /* A group with more pictures, so its table has more entries. */
+    s_sl_group = SL_PICTURES;
+    sl_build(1, 0u);
+    for (uint32_t cut = 1u; cut < s_sl_packets; cut++) {
+        SlRun run = {0};
+        run.table = 1;
+        run.plays = 1;
+        run.packets = s_sl_packets;
+        run.cut = cut;
+        run.stall_ms = 500u;
+        Mpeg *ctx = sl_play(&run, &avc);
+        checks++;
+        if (!ctx || !sl_end(ctx, avc) || !sl_all_right(SL_PICTURES) || s_sl_early_end) sl_report("a long group", &run);
+        mpeg_finish();
+    }
+    s_sl_group = SL_GROUP;
+    /* Sound alone after a group: a read comes late before it, and the next one after it later than the
+     * wait. The feed ends with no unit open and none in the ring, while the decoder can still hold the
+     * group's last picture: it is decoded out, and the movie goes on or ends with every picture.
+     * MUTANT: work out what the decoder holds before the end is known -- the movie stands still. */
+    for (s_sl_sound = 1u; s_sl_sound < 3u; s_sl_sound++) {
+        sl_build(1, 0u);
+        for (int kind = 0; kind < 4; kind++) {
+            for (int group = s_sl_group; group <= SL_PICTURES; group += s_sl_group) {
+                SlRun run = {0};
+                run.table = run.plays = 1;
+                run.holds = kind & 1;
+                run.sized = run.rgb = kind >> 1;
+                run.packets = s_sl_packets;
+                run.cut = s_sl_end[group - 1];
+                run.then = run.cut + s_sl_sound;
+                run.stall_ms = 100u;
+                Mpeg *ctx = sl_play(&run, &avc);
+                checks++;
+                if (!ctx || !sl_end(ctx, avc) || !sl_all_right(SL_PICTURES)) sl_report("sound after a group", &run);
+                mpeg_finish();
+            }
+        }
+    }
+    s_sl_sound = 0u;
     /* A table that is wrong spoils pictures at a late read, but the movie goes on and ends. */
-    for (int table = 2; table < 4; table++) {
+    for (int wrong = 0; wrong < 4; wrong++) {
+        const int table = 2 + wrong % 2;
         SlRun run = {0};
         sl_build(table, 0u);
         run.table = table;
+        run.holds = run.sized = run.rgb = wrong / 2;
         run.plays = 1;
         run.packets = s_sl_packets;
         run.stall_ms = 100u;
         for (run.cut = 1u; run.cut < s_sl_packets; run.cut++) {
             Mpeg *ctx = sl_play(&run, &avc);
             checks++;
-            if (!ctx || !sl_end(ctx, avc) || !(run.cut > s_sl_begin[SL_PICTURES - SL_GROUP] || sl_goes_on()))
+            if (!ctx || !sl_end(ctx, avc) || !(run.cut > s_sl_begin[SL_PICTURES - s_sl_group] || sl_goes_on()))
                 sl_report("a wrong table", &run);
             mpeg_finish();
         }
