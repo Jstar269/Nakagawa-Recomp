@@ -2261,7 +2261,7 @@ runtime can make is listed below, and each is opt-in and off by default.
 | Check for updates | `api.github.com` (HTTPS) | When you select **CHECK FOR UPDATES** (Settings > Updates), or once at start if you turn on **Check at start** (off by default). **Yes** to "Tell me when a newer version is out?", which the player asks once, turns it on and checks right away; no answer means off, and Android doesn't ask | That button, that switch, and that question |
 | Update download | `github.com`, which redirects to `release-assets.githubusercontent.com` (HTTPS) | Only after a check finds a newer version and you select **DOWNLOAD** | That button, per download |
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
-| Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached | That switch, and **Refresh cover art** (Settings > Build tools and cache) |
+| Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached, and once for each verified disc when you select **Refresh cover art** | That switch, and **Refresh cover art** (Settings > Build tools and cache), which asks for nothing while the switch is off |
 | Show news | `raw.githubusercontent.com` (HTTPS) | The first time you open About after turning **Show news** on or starting with it on, and when you select **Refresh** in the News card | **Settings > Online and developer > Show news**, off by default |
 | Online play (ad hoc relay) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
 | Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
@@ -2492,6 +2492,13 @@ cancellation between libcurl calls, so a synchronous lookup can also delay cance
 The same
 transport carries **Download cover art**, the Online play server list and player count, **Download cheat database** and
 **Show news** on Linux, each under the control the table names; it sends no POST, so RetroAchievements stays on Windows.
+
+Covers are kept in `cache/cover-art` in the data folder, each as `<SHA-1 of the disc>.png`. **Refresh cover art**
+downloads every cover again and replaces an old one only when a whole, undamaged picture has arrived, so a refresh
+without a connection loses nothing. To use a picture of your own, save it as a PNG under that name: while the
+switch is on the player shows it, and it never replaces or deletes it. The `.png.sha256` file beside a downloaded cover is how the player tells the two
+apart. A cover from v0.0.4 has no such file, so it is treated as your own unless the download is still the same picture.
+The developer log says what each cover's download gave.
 
 There is no telemetry or crash upload. The `network_mode` entry in
 `settings.json` is reserved and always reads `"offline"`; a build treats any other value as

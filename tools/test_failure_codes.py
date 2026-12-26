@@ -13,10 +13,12 @@ without its entry fails here.
 from __future__ import annotations
 
 import ast
+import functools
 import json
 import re
 import sys
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -184,17 +186,17 @@ PLAYER_NOT_CODES = {
     "ASSERT_GAME_RUNNING", "DROP_BEGIN", "DROP_COMPLETE", "FOCUS_GAINED", "FOCUS_LOST",
     "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET", "WINDOW_EXPOSED", "WINDOW_MINIMIZED",
     "WINDOW_RESTORED", "MODAL_EXPOSE", "FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN",
-    "QUEUE_BEHIND_BUILD_CHECK", "SYNC_DURING_BUILD_CHECK",
+    "QUEUE_BEHIND_BUILD_CHECK", "SYNC_DURING_BUILD_CHECK", "SETTINGS_WRITABLE",
     "DISPLAY_SCALE_CHANGED", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
     "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_F", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD",
     "END_OTHER_PACKAGE_BUILD",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
     # one it removes from a release-bundle build's environment (#4199)
     "MSYS_PATH", "VK_SDK_PATH",
-    # cover art: fetch status names (nk_cover_art_status_name, used by tests only) and the cache-clear
-    # error code, which the Refresh notice replaces with its own text; neither reaches the problem report
-    "COVER_ART_CLEAR_FAILED", "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "REDIRECT_REFUSED",
-    "TOO_LARGE",
+    # cover art: fetch status names (nk_cover_art_status_name), which the developer log carries
+    # and the problem report does not
+    "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "OWN_PICTURE", "REDIRECT_REFUSED",
+    "TOO_LARGE", "UNCHANGED", "UNREACHABLE",
     # Remove build tools with no download folder: a success the Settings notice words itself
     # (#4798); it never reaches the problem report
     "TOOLS_NOT_DOWNLOADED",
@@ -904,6 +906,233 @@ def _player_route_evidence(legacy: set[str], dedicated: set[str]) -> set[str]:
     return (legacy - _PLAYER_ROUTE_REQUIRED) | dedicated
 
 
+#: A clause that tells the player what to do: a verb in the imperative at the start of a sentence
+#: or after a comma, a semicolon or "then". "Use Copy details" and "report it" count:
+#: Copy details is a button of every card.
+_CARD_STEP = re.compile(
+    r"(?:^|[.;:,)]\s+|%s\s+(?-i:(?=[A-Z]))|\bthen\s+|\band\s+(?=use Copy details))"
+    r"(?:add|build|check|choose|close|connect|copy|download|drop|extract|free|install|locate|make|"
+    r"move|open|pick|play|press|put|reinstall|remove|reset|restart|review|select|set|start|stop|try|"
+    r"turn|update|use|wait)\b", re.IGNORECASE)
+#: The calls that open an error card: where each has its code, sentence and main button.
+_CARD_CALLS = {
+    "player_app_set_error": (1, 3, 4),
+    "player_app_set_error_with_details": (1, 3, 5),
+    "player_app_set_pick_again_error": (1, 3, None),  # its button opens the file picker
+    "player_app_prereq_fail": (1, 2, None),           # its button is Retry download
+}
+_C_NAME = re.compile(r"[A-Za-z_]\w*")
+
+
+def _ui_text() -> dict[str, str]:
+    """Each English launcher text by its NK_UI_STR name."""
+    header = (ROOT / "src/ui/nk_ui_text.h").read_text(encoding="utf-8")
+    return {name: "".join(re.findall(r'"((?:\\.|[^"\\])*)"', value))
+            for name, value in re.findall(r"^#define NK_UI_EN_(\w+) (.*)$", header, re.M)}
+
+
+def _c_functions(tokens: list[str]) -> dict[str, tuple[int, int]]:
+    """Each function definition's name and where its body starts and ends."""
+    found: dict[str, tuple[int, int]] = {}
+    pos = 0
+    while pos < len(tokens):
+        if tokens[pos] != "{":
+            pos += 1
+            continue
+        end = _c_statement_end(tokens, pos) or len(tokens)
+        if tokens[pos - 1:pos] == [")"]:
+            depth, head = 1, pos - 2
+            while depth:
+                depth += {")": 1, "(": -1}.get(tokens[head], 0)
+                head -= 1
+            found[tokens[head]] = (pos, end)
+        pos = end
+    return found
+
+
+def _c_arms(expr: list[str]) -> list[list[str]]:
+    """The values a C expression can have: each arm of its conditional operators."""
+    depth = 0
+    question = None
+    nested = 0
+    for pos, part in enumerate(expr):
+        depth += {"(": 1, "[": 1, ")": -1, "]": -1}.get(part, 0)
+        if depth:
+            continue
+        if part == "?":
+            question = pos if question is None else question
+            nested += 1
+        elif part == ":" and question is not None:
+            nested -= 1
+            if nested == 0:
+                return _c_arms(expr[question + 1:pos]) + _c_arms(expr[pos + 1:])
+    return [expr]
+
+
+def _c_flow_after(body: list[str], start: int) -> list[str]:
+    """The tokens that can run after ``start``: up to a return, without the other branches."""
+    after: list[str] = []
+    pos, depth = start, 0
+    while pos < len(body):
+        part = body[pos]
+        if part == "return" and depth == 0:
+            break
+        if part == "}" and depth == 0:
+            pos += 1
+            while body[pos:pos + 1] == ["else"]:
+                pos = _c_statement_end(body, pos + 1) or len(body)
+            continue
+        depth += {"{": 1, "}": -1}.get(part, 0)
+        after.append(part)
+        pos += 1
+    return after
+
+
+class _CardSource:
+    """One player source file: the error cards it opens and the sentences they can show."""
+
+    def __init__(self, text: str, ui_text: dict[str, str]) -> None:
+        self.tokens = _c_tokens(text)
+        self.ui_text = ui_text
+        self.functions = _c_functions(self.tokens)
+        inside = [False] * len(self.tokens)
+        for start, end in self.functions.values():
+            inside[start:end] = [True] * (end - start)
+        self.file_scope = [part for part, skip in zip(self.tokens, inside, strict=True) if not skip]
+
+    def _stored(self, name: str, body: list[str]) -> list[list[str]]:
+        """What ``body`` writes to the text variable ``name``: assignments and formats."""
+        values = []
+        for pos, part in enumerate(body):
+            if part != name:
+                continue
+            after = pos + 1
+            if body[after:after + 1] == ["["]:
+                after = body.index("]", after) + 1
+            if body[after:after + 1] == ["="] and body[after + 1:after + 2] != ["="]:
+                values.append(body[after + 1:body.index(";", after)])
+        for args in _c_calls(body, "snprintf"):
+            if len(args) > 2 and args[0] == [name]:
+                values.append(args[3] if args[2] == ['"%s"'] and len(args) > 3 else args[2])
+        return values
+
+    def sentences(self, expr: list[str], body: list[str], depth: int = 0) -> set[str | None]:
+        """The texts ``expr`` can be; None stands for one that this scan cannot read."""
+        found: set[str | None] = set()
+        for arm in _c_arms(expr):
+            if arm and all(part.startswith('"') or part in self.ui_text or
+                           part in {"NK_UI_STR", "(", ")"} for part in arm):
+                text = "".join(self.ui_text.get(part, part[1:-1]) for part in arm
+                               if part.startswith('"') or part in self.ui_text)
+                if text:
+                    found.add(text)
+            elif depth < 3 and len(arm) == 1 and _C_NAME.fullmatch(arm[0]):
+                stored = self._stored(arm[0], body) or self._stored(arm[0], self.file_scope)
+                written = any(arm[0] in "".join(body[at:at + 1]) and body[at + 1:at + 4] ==
+                              [",", "sizeof", "("] and body[at - 1:at] == [","]
+                              for at in range(1, len(body)))
+                for value in stored:
+                    if value not in (['""'], ["NULL"], ["{", "0", "}"]):
+                        found |= self.sentences(value, body, depth + 1)
+                if written or not stored:
+                    found.add(None)
+            else:
+                found.add(None)
+        return found or {None}
+
+    def cards(self) -> Iterator[tuple[str, str, bool, set[str | None]]]:
+        """Each card: its function, its code, whether it has a button beside Back, its texts."""
+        for function, (start, end) in self.functions.items():
+            if function in _CARD_CALLS:
+                continue
+            body = self.tokens[start:end]
+            sites = sorted((at, stop, name, args) for name in _CARD_CALLS
+                           for at, stop, args in _c_call_sites(body, name))
+            for _, stop, name, args in sites:
+                code_at, text_at, label_at = _CARD_CALLS[name]
+                code = ("/".join(part[1:-1] for part in args[code_at] if part.startswith('"')) or
+                        "".join(args[code_at]))
+                rest = _c_flow_after(body, stop)
+                labels = [] if label_at is None else [
+                    text or "" for text in self.sentences(args[label_at], body)]
+                button = (label_at is None or
+                          bool(labels) and not any(re.match("Back|$", text) for text in labels) or
+                          any(part.startswith("PLAYER_ERROR_RETRY_") and
+                              part != "PLAYER_ERROR_RETRY_NONE" for part in rest) or
+                          code in _reported_codes())
+                yield function, code, button, self.sentences(args[text_at], body)
+
+
+@functools.cache
+def _reported_codes() -> frozenset[str]:
+    """The codes whose cards have Report this game."""
+    return frozenset(C_CODE.findall(
+        _c_function("src/player/player_state.c", "player_error_offers_report")))
+
+
+def _cards_without_a_step(text: str, ui_text: dict[str, str]) -> dict[tuple[str, str], str]:
+    """The cards of one source with no button beside Back and a text that names no next step."""
+    found: dict[tuple[str, str], str] = {}
+    for function, code, button, sentences in _CardSource(text, ui_text).cards():
+        if button:
+            continue
+        for sentence in sentences:
+            if sentence is None:
+                found.setdefault((function, code), "<text made elsewhere>")
+            elif not _CARD_STEP.search(sentence):
+                found[function, code] = sentence
+    return found
+
+
+#: Cards whose text this scan cannot read whole, checked by hand: every text names a step.
+_CARD_STEP_ELSEWHERE = {
+    ("player_app_launch_finish", "block.code"):
+        "nk_launch_describe_spawn_block says what to check, whom to ask and where to report",
+    ("player_app_start_package_build_view", "block.code"):
+        "nk_launch_describe_spawn_block, as above",
+    ("player_app_start_package_build_view", "BUILD_TOOLCHAIN_MISSING"):
+        "package_builder_toolchain_missing names what to install",
+    ("player_app_start_package_build_view", "DATA_DIR_UNAVAILABLE"):
+        "player_data_dir_unavailable_text says what to set or how to start Nakagawa",
+    ("player_app_open_prerequisite_about", "DATA_DIR_UNAVAILABLE"):
+        "player_data_dir_unavailable_text, as above",
+    ("player_app_request_user_folder", "DATA_DIR_UNAVAILABLE"):
+        "player_data_dir_unavailable_text, as above",
+}
+#: Cards that can still stop without a next step, and why each is not mended here. Take a card
+#: off when it gets its step; add one only with the reason.
+_CARD_WITHOUT_STEP = {
+    ("player_ui_open_save_folder", "FOLDER_OPEN_FAILED"): "its fallback sentence is #4886's",
+    ("player_ui_saves_add", "SAVES_ADD_FAILED"): "#4886's sentence",
+    ("player_ui_saves_op", "SAVES_BACKUP_FAILED"): "#4886's sentence",
+    ("player_ui_saves_op", "SAVES_RESTORE_FAILED"): "its fallback sentence, beside #4886's",
+    ("player_app_launch_begin", "SAVES_LAYOUT_IO"):
+        "the save recovery's own reason; a lock file that can't be opened has no step",
+    ("player_take_picked_disc_from", "EXPERIMENTAL_PROFILE_FAILED"):
+        "the profile writer's reason or a fallback; the step depends on the cause",
+    ("player_take_texpack_folder_pick", "TEXTURE_PACK_PICKER_FAILED"):
+        "the folder picker did not open; the other pickers' cards say to try again",
+    ("android_file_refused", "ANDROID_FILE_FAILED"):
+        "some refusals only say what the file is, such as one for a different game",
+    ("player_ui_nk_apply_action", "REMOVE_FAILED"):
+        "the removal's reason; a library file that could not be read has no step",
+    ("player_ui_nk_render", "REMOVE_PLAN_FAILED"):
+        "a folder path that is too long, or a game that can't be removed",
+    ("player_load_library", "GAME_FILES_NOT_READY"):
+        "the setup's own reason or a fallback; the step depends on the cause",
+    ("player_app_title_play_store", "TITLE_SETTINGS_FULL"):
+        "the list of game settings is full; what to clear is not decided",
+    ("player_app_launch_finish", "RUNTIME_PACKAGE_NOT_READY"):
+        "Replace and play points at the details only",
+    ("player_app_rebuild_package", "PACKAGE_REBUILD_NOT_INCOMPATIBLE"):
+        "the package check's reason or a fallback",
+    ("player_app_remove_prerequisites", "TOOLS_REMOVE_FAILED"):
+        "some of the package builder's refusals, such as a path that is too long",
+    ("player_app_delete_kept_from_error", "HOMEBREW_KEPT_COPY_NOT_DELETED"):
+        "the reason why a file could not be deleted",
+}
+
+
 class PlayerTests(unittest.TestCase):
     def test_discarded_c_buffer_is_not_a_diagnostic(self) -> None:
         self.assertEqual(_c_details(
@@ -1092,6 +1321,54 @@ def _c_block_at(text: str, start: int) -> str:
 
 def _registered_literals(text: str) -> set[str]:
     return set(C_CODE.findall(text)) & set(REGISTRY["codes"])
+
+
+class CardStepTests(unittest.TestCase):
+    """#5056: every error card has a button beside Back or a sentence with a next step."""
+
+    def test_every_card_names_a_next_step(self) -> None:
+        ui_text = _ui_text()
+        found: dict[tuple[str, str], str] = {}
+        cards = 0
+        for path in sorted((ROOT / "src" / "player").rglob("*.c")):
+            if path.name == "player_ui_test.c":  # the UI test's synthetic cards
+                continue
+            text = path.read_text(encoding="utf-8")
+            cards += sum(1 for _ in _CardSource(text, ui_text).cards())
+            found |= _cards_without_a_step(text, ui_text)
+        self.assertGreater(cards, 80, "the scan no longer finds the player's cards")
+        listed = _CARD_STEP_ELSEWHERE.keys() | _CARD_WITHOUT_STEP.keys()
+        self.assertEqual({}, {card: text for card, text in found.items() if card not in listed},
+                         "end the sentence with what to do, or give the card a button")
+        self.assertEqual(set(), listed - found.keys(), "these name a step now: unlist them")
+
+    def _without(self, body: str) -> dict[tuple[str, str], str]:
+        return _cards_without_a_step("static void card(PlayerApp *app) {" + body + "}",
+                                     {"PLAIN": "The game stopped.", "STEP": "Free some space."})
+
+    def test_a_card_that_only_says_what_failed_is_found(self) -> None:
+        call = 'player_app_set_error(app, "SYNTHETIC_CODE", "Title", %s, "%s", VIEW_LIBRARY);'
+        key = ("card", "SYNTHETIC_CODE")
+        for text in ('"The build stopped. Nothing was changed."', "NK_UI_STR(PLAIN)",
+                     'full ? NK_UI_STR(STEP) : "It failed."', "unknown_text(app)"):
+            with self.subTest(text=text):
+                self.assertIn(key, self._without(call % (text, "Back to library")))
+                self.assertEqual({}, self._without(call % (text, "Retry download")))
+        message = 'char message[64]; snprintf(message, sizeof(message), "%s", 3);'
+        self.assertIn(key, self._without(message % "%d files failed." + call % ("message", "Back")))
+        self.assertEqual({}, self._without(
+            message % "%d files failed. Close them, then try again." + call % ("message", "Back")))
+
+    def test_a_retry_counts_only_for_the_card_it_is_set_on(self) -> None:
+        call = 'player_app_set_error(app, "%s", "Title", "It failed.", "Back", VIEW_LIBRARY);'
+        retry = "app->last_error.retry = PLAYER_ERROR_RETRY_BUILD;"
+        self.assertEqual({}, self._without(call % "FIRST_CODE" + "if (game) { " + retry + " }"))
+        self.assertEqual({("card", "FIRST_CODE")}, self._without(
+            "if (early) { " + call % "FIRST_CODE" + " return; } "
+            + call % "OTHER_CODE" + retry).keys())
+        self.assertEqual({("card", "FIRST_CODE")}, self._without(
+            "if (early) { " + call % "FIRST_CODE" + " } else { "
+            + call % "OTHER_CODE" + retry + " }").keys())
 
 
 class EstablishedCauseTests(unittest.TestCase):

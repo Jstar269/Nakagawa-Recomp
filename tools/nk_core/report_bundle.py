@@ -131,6 +131,14 @@ class Identity:
                 homes.append(os.environ[var])
         if os.environ.get("HOMEDRIVE") and os.environ.get("HOMEPATH"):
             homes.append(os.environ["HOMEDRIVE"] + os.environ["HOMEPATH"])
+        # A home behind a link (/home is one on some Linux systems), or one given by a short 8.3
+        # name on Windows: a resolved path in a log starts with the other spelling.
+        for home in tuple(homes):
+            try:
+                if os.path.isabs(home):
+                    homes.append(os.path.realpath(home, strict=True))
+            except OSError:
+                pass  # it does not exist, so no path in a log was resolved through it
         try:
             names.append(getpass.getuser())
         except (KeyError, OSError, ImportError):

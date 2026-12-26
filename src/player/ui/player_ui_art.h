@@ -74,11 +74,11 @@ void player_ui_art_get_title(PlayerUiArt *art, const char *iso_path, const char 
                              const NkUiImage **picture, const NkUiImage **cover);
 
 /* Clear all decoded cover art thumbnails so subsequent requests reload from
-   the cache folder (used when Refresh cover art clears the cache). */
+   the cache folder (used when a refresh put a new picture in an old one's place). */
 void player_ui_art_invalidate_covers(PlayerUiArt *art);
 
-/* True while the worker may still have a cached cover file open: a cache delete
-   waits for it to finish (Windows refuses to delete an open file). */
+/* True while the worker may still have a cached cover file open: a refresh
+   waits for it to finish (Windows refuses to replace an open file). */
 bool player_ui_art_reading_cover(const PlayerUiArt *art);
 
 /* True while a read runs or one is waiting to start (tests wait on it). */

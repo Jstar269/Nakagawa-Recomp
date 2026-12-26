@@ -459,8 +459,11 @@ void nk_ui_text(NkUi *ui, NkUiId id, const char *text, const NkUiTextStyle *styl
 const char *nk_ui_frame_text(NkUi *ui, const char *text);
 /* Word-wraps text in `style` at max_width logical px and keeps at most
    max_lines lines, ending the last kept line with an ellipsis when text was cut.
-   Returns frame storage (or text itself when it already fits). Clay clips at
-   most ten containers per layout, so long names are shortened, not clipped. */
+   A word wider than max_width (a Japanese name has no spaces) is broken between
+   letters, as nk_ui_text_break breaks it, so no line is wider than max_width.
+   With more than one line, `style` has to wrap. Returns frame storage (or text
+   itself when it already fits). Clay clips at most ten containers per layout, so
+   long names are shortened, not clipped. */
 const char *nk_ui_text_clamp(NkUi *ui, const char *text, const NkUiTextStyle *style,
                              float max_width, int max_lines);
 /* Text for a wrapping box `max_width` logical px wide that shows it whole: a word (a run
@@ -485,6 +488,10 @@ const char *nk_ui_text_break(NkUi *ui, const char *text, const NkUiTextStyle *st
    its text storage is full (as nk_ui_frame_text). */
 const char *nk_ui_text_break_path(NkUi *ui, const char *text, const NkUiTextStyle *style,
                                   float max_width);
+/* The same path in at most max_lines lines: one that needs more keeps its start and as much of
+   its end as fits, the file name last, with an ellipsis for what is left out between them. */
+const char *nk_ui_text_clamp_path(NkUi *ui, const char *text, const NkUiTextStyle *style,
+                                  float max_width, int max_lines);
 /* One line of a list from *rest: text whose items are joined by " \xC2\xB7 "
    ("16x filtering \xC2\xB7 crisp keyboard"). The line is the whole items that
    fit max_width, each space a no-break space, so it is one run that is measured

@@ -127,7 +127,10 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
   run, as the error card does for its `DATA` details box.
 - **Long text that can be read elsewhere** (a value with its own editor or detail page, a game card's name, a log
   line) is shortened with `nk_ui_text_clamp`: it keeps as many whole lines as the call allows and ends the last in
-  an ellipsis. A game card's name keeps two lines.
+  an ellipsis. A word wider than the line, such as a Japanese name without spaces, is cut between letters. A game
+  card's name keeps two lines, and the game's page and dialogs show it whole.
+- **A path** wraps whole after its separators (`nk_ui_text_break_path`), or, where it has only so many lines, loses
+  its middle and keeps its end, the file's name (`nk_ui_text_clamp_path`).
 - **Text with nowhere else to be read** wraps whole, and the page or card it sits in scrolls when it is taller than
   the room between the bars (see [Layout grid](#layout-grid) for the cases at larger text sizes).
 - Wrapped text stays inside its box and keeps its wrapped height when a column is overfull (see
@@ -532,8 +535,10 @@ since its file may hold other bytes now.
 Aside: the hero, then a GAME BUILD card (eyebrow, status pill, the status detail in `BODY_S` `muted`, and any input
 note in an inset `info` box). The detail follows the package state (ready, checking, building, check failed,
 missing, starting, running), never the primary action: while its game runs, a ready package says "Running now.
-Stop the game to rebuild or change settings." The input note about decrypted files shows only while the package
-still needs them. Main column: eyebrow LIBRARY › TITLE, the name in `TITLE_XL`, the disc ID in `DATA`, the status
+Stop the game to rebuild or change settings." Only the card whose disc image was started is starting or running;
+the page of another image with the same disc ID, which shares the package and the saves, says "Another version of
+this game is running. Stop it to rebuild, remove or change this one." The input note about decrypted files shows
+only while the package still needs them. Main column: eyebrow LIBRARY › TITLE, the name in `TITLE_XL`, the disc ID in `DATA`, the status
 pill and tag (YOUR DISC, BETA / UNOFFICIAL or the disc check's word, as on the card), then for a checked disc
 one `BODY_S` `muted` sentence on what the check found (for UNKNOWN DUMP: not in the disc list, which doesn't
 mean bad, only not shown to be retail, and its disc ID isn't one the list names), then a PICTURE card when the last run of this game fell back to a
@@ -965,13 +970,18 @@ tab scrolls inside the list, with a thin thumb at the list's right edge, and the
 larger text size the panel narrows so that the six tabs stay whole, and a page taller than the window scrolls as a
 whole, as every page does. On the title page, PLAY MODE cycles through LIBRARY DEFAULT, AUTHENTIC, ENHANCED
 and, for games with a usable package, ACE. It sits beside PLAY when Ace is available and in the ENHANCEMENTS
-card otherwise. It uses `PRIMARY` while Enhanced or Ace is in effect and never takes the default focus.
+card otherwise. Its button always names the mode. Where the longest label has no room beside PLAY, the button has a row of its own in
+every mode, so it stays under the pointer as its mode changes; a label wider than the row leaves out "(library
+default)", then "Play mode".
+It uses `PRIMARY` while Enhanced or Ace is in effect and never takes the default focus.
 The card also holds ENHANCED OPTIONS, which opens the same tabs for that game alone, and, while Ace is in effect,
 Ace's 60 FPS switch in the same row (it wraps to the next line when the row is too narrow, and Left and Right still
 pair it with Enhanced options). Under the buttons come what is
 on and, as its own `BODY_S` `muted` paragraph, the last session. Both sentences wrap whole, however many parts are
 on: the page body scrolls, so the card grows instead of ending either one in an ellipsis. A library card where
-Enhanced or Ace is in effect carries an `ENHANCED` or `ACE` badge at the art's top right. In game, the pause menu's
+Enhanced or Ace is in effect carries an `ENHANCED` or `ACE` badge at the art's top right. A card too narrow for all
+its badges drops that one first, because the player chose the mode and the game's page names it, and keeps
+`GRAPHICS NOTE`, which is news; then it drops the disc's own badge. In game, the pause menu's
 caption names the mode and its parts and its Settings page has a live SPEED READOUT row; the launch notice (ENHANCED
 or ACE, top right, 3 s, a cut with Reduce motion) and the readout (top left) are chips on the 16 px safe area. When
 60 FPS logic falls behind with the HUD off, its red `60 FPS logic: <n>/s - SLOWED` warning is a chip under the readout,

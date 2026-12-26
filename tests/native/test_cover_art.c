@@ -52,6 +52,7 @@ typedef struct {
     bool fail_read;
     const char *final_url;   /* NULL: the request URL (no redirect) */
     bool no_final_url;       /* a transport that reports no final URL */
+    const char *refused;     /* the transport's own refusal, with nothing sent */
 } FakeAnswer;
 
 typedef struct {
@@ -94,7 +95,8 @@ static bool fake_open(void *context, const char *url, const char *allowed_hosts,
     for (size_t i = 0u; i < net->answer_count; i++) {
         const FakeAnswer *answer = &net->answers[i];
         if (strcmp(answer->url, url) != 0) continue;
-        if (!answer->reachable) return false;
+        if (answer->refused) response->refused = answer->refused;
+        if (answer->refused || !answer->reachable) return false;
         net->open = answer;
         net->offset = 0u;
         memset(response, 0, sizeof(*response));
@@ -107,6 +109,7 @@ static bool fake_open(void *context, const char *url, const char *allowed_hosts,
         response->close = fake_close;
         return true;
     }
+    response->http_status = 404; /* a server that has no such picture */
     return false;
 }
 
@@ -152,8 +155,67 @@ static bool fake_ra_fallback(void *context,
     return true;
 }
 
+static void put_be32(unsigned char *out, uint32_t value) {
+    out[0] = (unsigned char)(value >> 24);
+    out[1] = (unsigned char)(value >> 16);
+    out[2] = (unsigned char)(value >> 8);
+    out[3] = (unsigned char)value;
+}
+
+/* PNG's CRC-32 (polynomial 0xEDB88320, reflected), over a chunk's type and data. */
+static uint32_t png_crc32(const unsigned char *bytes, size_t size) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < size; i++) {
+        crc ^= bytes[i];
+        for (int bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+/* One chunk at out: its length, type, data and CRC. Returns the bytes written. */
+static size_t png_chunk(unsigned char *out, const char *type, const unsigned char *data,
+                        uint32_t size) {
+    put_be32(out, size);
+    memcpy(out + 4, type, 4u);
+    if (size) memcpy(out + 8, data, size);
+    put_be32(out + 8 + size, png_crc32(out + 4, 4u + (size_t)size));
+    return 12u + (size_t)size;
+}
+
+/* A whole PNG of width x height, as the cache takes it: every chunk with its CRC. The image data
+   is one byte, which no decoder draws: these tests check what the cache takes, not the picture. */
+#define SMALL_PNG_SIZE (8u + (12u + 13u) + (12u + 1u) + 12u)
+
+static void small_png(unsigned char out[SMALL_PNG_SIZE], uint32_t width, uint32_t height,
+                      unsigned char data) {
+    static const unsigned char kSignature[8] = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+    unsigned char ihdr[13] = {0};
+    size_t at = sizeof(kSignature);
+    put_be32(ihdr, width);
+    put_be32(ihdr + 4, height);
+    ihdr[8] = 8u;   /* bits a channel */
+    ihdr[9] = 6u;   /* RGBA */
+    memcpy(out, kSignature, sizeof(kSignature));
+    at += png_chunk(out + at, "IHDR", ihdr, (uint32_t)sizeof(ihdr));
+    at += png_chunk(out + at, "IDAT", &data, 1u);
+    at += png_chunk(out + at, "IEND", NULL, 0u);
+    assert(at == SMALL_PNG_SIZE);
+}
+
 static bool file_exists(const char *path) {
     return nk_platform_file_exists(path);
+}
+
+static void record_path_of(const char *picture, char *out, size_t size) {
+    const int n = snprintf(out, size, "%s.sha256", picture);
+    assert(n > 0 && (size_t)n < size);
+}
+
+static void remove_picture(const char *picture) {
+    char record[NK_MAX_PATH + 8];
+    record_path_of(picture, record, sizeof(record));
+    assert(nk_remove_utf8(picture) == 0);
+    (void)nk_remove_utf8(record);
 }
 
 static void test_sanitization_and_urls(void) {
@@ -197,27 +259,17 @@ static void test_sanitization_and_urls(void) {
 
 static void test_png_validation_and_fetch(void) {
     /* 512 x 885 PNG header (typical libretro PSP boxart dimensions exceed 512 px height). */
-    static const uint8_t kValidPng[33] = {
-        0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au,
-        0u, 0u, 0u, 13u, 'I', 'H', 'D', 'R',
-        0u, 0u, 0x02u, 0x00u, /* width = 512 */
-        0u, 0u, 0x03u, 0x75u, /* height = 885 */
-        8u, 6u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
-    };
-    static const uint8_t kHugePng[33] = {
-        0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au,
-        0u, 0u, 0u, 13u, 'I', 'H', 'D', 'R',
-        0u, 0u, 0x08u, 0x01u, /* width = 2049 (> NK_COVER_ART_MAX_SIDE) */
-        0u, 0u, 0x01u, 0x00u,
-        8u, 6u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
-    };
+    uint8_t valid_png[SMALL_PNG_SIZE];
+    uint8_t huge_png[SMALL_PNG_SIZE]; /* 2049 px wide (> NK_COVER_ART_MAX_SIDE) */
     static const uint8_t kNotPng[] = "<html>404 Not Found</html>";
 
     uint32_t w = 0u, h = 0u;
-    assert(nk_cover_art_validate_png_header(kValidPng, sizeof(kValidPng),
+    small_png(valid_png, 512u, 885u, 0u);
+    small_png(huge_png, NK_COVER_ART_MAX_SIDE + 1u, 256u, 0u);
+    assert(nk_cover_art_validate_png_header(valid_png, sizeof(valid_png),
                                             NK_COVER_ART_MAX_SIDE, &w, &h));
     assert(w == 512u && h == 885u);
-    assert(!nk_cover_art_validate_png_header(kHugePng, sizeof(kHugePng),
+    assert(!nk_cover_art_validate_png_header(huge_png, sizeof(huge_png),
                                              NK_COVER_ART_MAX_SIDE, &w, &h));
     assert(!nk_cover_art_validate_png_header(kNotPng, sizeof(kNotPng),
                                              NK_COVER_ART_MAX_SIDE, &w, &h));
@@ -257,7 +309,7 @@ static void test_png_validation_and_fetch(void) {
     char expected_url[NK_COVER_ART_URL_MAX];
     assert(nk_cover_art_boxart_url("Daxter & Friends 'Test': Edition (USA)",
                                    expected_url, sizeof(expected_url)));
-    add_answer(&net, expected_url, kValidPng, sizeof(kValidPng));
+    add_answer(&net, expected_url, valid_png, sizeof(valid_png));
 
     NkCoverArtSource source = NK_COVER_ART_SOURCE_NONE;
     /* Unmatched disc makes zero HTTP calls. */
@@ -283,7 +335,8 @@ static void test_png_validation_and_fetch(void) {
                                    cache_file, sizeof(cache_file)));
     assert(strstr(cache_file, "0123456789abcdef0123456789abcdef01234567.png") != NULL);
     assert(file_exists(cache_file));
-    assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == sizeof(kValidPng));
+    /* The picture, and beside it the SHA-256 that says the player downloaded it. */
+    assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == sizeof(valid_png) + 64u);
 
     /* Missing (404), non-PNG, oversize PNG/content-length, and cancellation never write a cache file. */
     char bad_file[NK_MAX_PATH];
@@ -304,14 +357,14 @@ static void test_png_validation_and_fetch(void) {
 
     memset(&net, 0, sizeof(net));
     add_answer(&net, "https://thumbnails.libretro.com/Sony%20-%20PlayStation%20Portable/Named_Boxarts/Huge.png",
-               kHugePng, sizeof(kHugePng));
+               huge_png, sizeof(huge_png));
     assert(nk_cover_art_fetch_url(fake_open, &net, net.answers[0].url, "thumbnails.libretro.com",
                                   bad_file, NULL, NULL, NULL) == NK_COVER_ART_INVALID_PNG);
     assert(!file_exists(bad_file));
 
     memset(&net, 0, sizeof(net));
     add_answer(&net, "https://thumbnails.libretro.com/Sony%20-%20PlayStation%20Portable/Named_Boxarts/Big.png",
-               kValidPng, sizeof(kValidPng));
+               valid_png, sizeof(valid_png));
     net.answers[0].declared_length = NK_COVER_ART_MAX_BYTES + 1u;
     assert(nk_cover_art_fetch_url(fake_open, &net, net.answers[0].url, "thumbnails.libretro.com",
                                   bad_file, NULL, NULL, NULL) == NK_COVER_ART_TOO_LARGE);
@@ -322,18 +375,27 @@ static void test_png_validation_and_fetch(void) {
        the header check and became the permanent cache entry. */
     memset(&net, 0, sizeof(net));
     add_answer(&net, "https://thumbnails.libretro.com/Sony%20-%20PlayStation%20Portable/Named_Boxarts/Short.png",
-               kValidPng, sizeof(kValidPng));
-    net.answers[0].declared_length = sizeof(kValidPng) + 4096u;
+               valid_png, sizeof(valid_png));
+    net.answers[0].declared_length = sizeof(valid_png) + 4096u;
     assert(nk_cover_art_fetch_url(fake_open, &net, net.answers[0].url, "thumbnails.libretro.com",
-                                  bad_file, NULL, NULL, NULL) == NK_COVER_ART_NOT_FOUND);
+                                  bad_file, NULL, NULL, NULL) == NK_COVER_ART_UNREACHABLE);
     assert(!file_exists(bad_file));
     assert(net.closes == 1);
 
     memset(&net, 0, sizeof(net));
-    add_answer(&net, expected_url, kValidPng, sizeof(kValidPng));
+    add_answer(&net, expected_url, valid_png, sizeof(valid_png));
     net.cancel_after_reads = 1;
     assert(nk_cover_art_fetch_url(fake_open, &net, expected_url, "thumbnails.libretro.com",
                                   bad_file, cancel_after_first_read, &net, NULL) == NK_COVER_ART_CANCELLED);
+    assert(!file_exists(bad_file));
+
+    /* #5663: a device with no HTTPS client to use says so. It is neither a missing cover nor a
+       server that can't be reached. */
+    memset(&net, 0, sizeof(net));
+    add_answer(&net, expected_url, valid_png, sizeof(valid_png));
+    net.answers[0].refused = PACKAGE_HTTP_REFUSED_NO_CLIENT;
+    assert(nk_cover_art_fetch_url(fake_open, &net, expected_url, "thumbnails.libretro.com",
+                                  bad_file, NULL, NULL, NULL) == NK_COVER_ART_UNSUPPORTED);
     assert(!file_exists(bad_file));
 
     /* RetroAchievements fallback seam: invoked when primary libretro has no match. */
@@ -355,7 +417,7 @@ static void test_png_validation_and_fetch(void) {
     ra.called = false;
     ra.url = "https://media.retroachievements.org/Images/099999.png";
     ra.hosts = "media.retroachievements.org";
-    add_answer(&net, ra.url, kValidPng, sizeof(kValidPng));
+    add_answer(&net, ra.url, valid_png, sizeof(valid_png));
     assert(nk_cover_art_fetch_for_disc(
                fake_open, &net, &dat, data_root, "ULUS99998",
                "1111111111111111111111111111111111111111", "11223344",
@@ -363,12 +425,8 @@ static void test_png_validation_and_fetch(void) {
     assert(source == NK_COVER_ART_SOURCE_RETROACHIEVEMENTS);
     assert(file_exists(bad_file));
 
-    /* Clear cache removes both cached PNG files and brings cache size back to 0. */
-    char err_code[48];
-    char err_msg[256];
-    assert(nk_cover_art_clear_cache(data_root, err_code, sizeof(err_code), err_msg, sizeof(err_msg)));
-    assert(!file_exists(cache_file));
-    assert(!file_exists(bad_file));
+    remove_picture(cache_file);
+    remove_picture(bad_file);
     assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == 0u);
 
     nk_disc_dat_free(&dat);
@@ -407,13 +465,6 @@ static bool fake_lock_cancelled(void *context) {
     return lock->cancelled;
 }
 
-static const uint8_t kTinyPng[33] = {
-    0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au,
-    0u, 0u, 0u, 13u, 'I', 'H', 'D', 'R',
-    0u, 0u, 0u, 2u, 0u, 0u, 0u, 2u,
-    8u, 6u, 0u, 0u, 0u, 0u, 0u, 0u, 0u
-};
-
 #define TEST_BOXART_URL \
     "https://thumbnails.libretro.com/Sony%20-%20PlayStation%20Portable/Named_Boxarts/Tiny.png"
 
@@ -421,13 +472,15 @@ static const uint8_t kTinyPng[33] = {
 static void test_redirect_refused(void) {
     char data_root[NK_MAX_PATH];
     char dest[NK_MAX_PATH];
+    uint8_t tiny_png[SMALL_PNG_SIZE];
     FakeNet net;
+    small_png(tiny_png, 2u, 2u, 0u);
     assert(nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root)));
     assert(nk_cover_art_cache_path(data_root, "2222222222222222222222222222222222222222",
                                    dest, sizeof(dest)));
 
     memset(&net, 0, sizeof(net));
-    add_answer(&net, TEST_BOXART_URL, kTinyPng, sizeof(kTinyPng));
+    add_answer(&net, TEST_BOXART_URL, tiny_png, sizeof(tiny_png));
     net.answers[0].final_url = "https://evil.example.com/Tiny.png";
     assert(nk_cover_art_fetch_url(fake_open, &net, TEST_BOXART_URL, NK_COVER_ART_HOST,
                                   dest, NULL, NULL, NULL) == NK_COVER_ART_REDIRECT_REFUSED);
@@ -436,7 +489,7 @@ static void test_redirect_refused(void) {
 
     /* A look-alike host and an http:// final URL are refused the same way. */
     memset(&net, 0, sizeof(net));
-    add_answer(&net, TEST_BOXART_URL, kTinyPng, sizeof(kTinyPng));
+    add_answer(&net, TEST_BOXART_URL, tiny_png, sizeof(tiny_png));
     net.answers[0].final_url = "https://thumbnails.libretro.com.example.com/Tiny.png";
     assert(nk_cover_art_fetch_url(fake_open, &net, TEST_BOXART_URL, NK_COVER_ART_HOST,
                                   dest, NULL, NULL, NULL) == NK_COVER_ART_REDIRECT_REFUSED);
@@ -447,7 +500,7 @@ static void test_redirect_refused(void) {
 
     /* No final URL at all is refused, not assumed to be the request URL. */
     memset(&net, 0, sizeof(net));
-    add_answer(&net, TEST_BOXART_URL, kTinyPng, sizeof(kTinyPng));
+    add_answer(&net, TEST_BOXART_URL, tiny_png, sizeof(tiny_png));
     net.answers[0].no_final_url = true;
     assert(nk_cover_art_fetch_url(fake_open, &net, TEST_BOXART_URL, NK_COVER_ART_HOST,
                                   dest, NULL, NULL, NULL) == NK_COVER_ART_REDIRECT_REFUSED);
@@ -456,14 +509,14 @@ static void test_redirect_refused(void) {
 
     /* A redirect that stays on the allowed host (any case) is accepted. */
     memset(&net, 0, sizeof(net));
-    add_answer(&net, TEST_BOXART_URL, kTinyPng, sizeof(kTinyPng));
+    add_answer(&net, TEST_BOXART_URL, tiny_png, sizeof(tiny_png));
     net.answers[0].final_url = "https://THUMBNAILS.libretro.com/mirror/Tiny.png";
     assert(nk_cover_art_fetch_url(fake_open, &net, TEST_BOXART_URL, NK_COVER_ART_HOST,
                                   dest, NULL, NULL, NULL) == NK_COVER_ART_OK);
     assert(file_exists(dest));
     assert(strcmp(nk_cover_art_status_name(NK_COVER_ART_REDIRECT_REFUSED),
                   "REDIRECT_REFUSED") == 0);
-    assert(nk_remove_utf8(dest) == 0);
+    remove_picture(dest);
     printf("[COVER_ART_TEST] redirect_refused: PASS\n");
 }
 
@@ -473,9 +526,11 @@ static void test_redirect_refused(void) {
 static void test_cache_lock_and_late_cancel(void) {
     char data_root[NK_MAX_PATH];
     char dest[NK_MAX_PATH];
+    uint8_t tiny_png[SMALL_PNG_SIZE];
     FakeNet net;
     FakeCacheLock state;
     NkCoverArtCacheLock lock = {fake_cache_lock, fake_cache_unlock, &state};
+    small_png(tiny_png, 2u, 2u, 0u);
     assert(nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root)));
     assert(nk_cover_art_cache_path(data_root, "3333333333333333333333333333333333333333",
                                    dest, sizeof(dest)));
@@ -484,7 +539,7 @@ static void test_cache_lock_and_late_cancel(void) {
     memset(&net, 0, sizeof(net));
     memset(&state, 0, sizeof(state));
     state.cancel_on_lock = true;
-    add_answer(&net, TEST_BOXART_URL, kTinyPng, sizeof(kTinyPng));
+    add_answer(&net, TEST_BOXART_URL, tiny_png, sizeof(tiny_png));
     assert(nk_cover_art_fetch_url(fake_open, &net, TEST_BOXART_URL, NK_COVER_ART_HOST, dest,
                                   fake_lock_cancelled, &state, &lock) == NK_COVER_ART_CANCELLED);
     assert(state.locks == 1 && state.unlocks == 1 && !state.held);
@@ -494,7 +549,7 @@ static void test_cache_lock_and_late_cancel(void) {
     /* Not cancelled: written under the lock, which is released afterwards. */
     memset(&net, 0, sizeof(net));
     memset(&state, 0, sizeof(state));
-    add_answer(&net, TEST_BOXART_URL, kTinyPng, sizeof(kTinyPng));
+    add_answer(&net, TEST_BOXART_URL, tiny_png, sizeof(tiny_png));
     assert(nk_cover_art_fetch_url(fake_open, &net, TEST_BOXART_URL, NK_COVER_ART_HOST, dest,
                                   fake_lock_cancelled, &state, &lock) == NK_COVER_ART_OK);
     assert(state.locks == 1 && state.unlocks == 1 && !state.held);
@@ -509,12 +564,104 @@ static void test_cache_lock_and_late_cancel(void) {
                                   fake_lock_cancelled, &state, &lock) == NK_COVER_ART_INVALID_PNG);
     assert(state.locks == 0 && state.unlocks == 0);
 
-    char err_code[48];
-    char err_msg[256];
-    assert(nk_cover_art_clear_cache(data_root, err_code, sizeof(err_code),
-                                    err_msg, sizeof(err_msg)));
-    assert(!file_exists(dest));
+    remove_picture(dest);
     printf("[COVER_ART_TEST] cache_lock_and_late_cancel: PASS\n");
+}
+
+static void write_picture(const char *path, const void *bytes, size_t size) {
+    FILE *file = nk_platform_fopen_private(path, "wb");
+    assert(file && fwrite(bytes, 1u, size, file) == size);
+    assert(fclose(file) == 0);
+}
+
+static bool holds(const char *path, const void *bytes, size_t size) {
+    unsigned char got[256];
+    FILE *file = nk_fopen_utf8(path, "rb");
+    if (!file) return false;
+    const size_t count = fread(got, 1u, sizeof(got), file);
+    fclose(file);
+    return count == size && memcmp(got, bytes, size) == 0;
+}
+
+/* The old picture stays until a whole new one has arrived, and one a person put there stays
+   for good. Failing before: the refresh deleted every picture first, a picture with a good
+   header took the place of the old one whatever followed it, and so did any picture of the
+   person's. */
+static void test_a_fetch_never_loses_a_picture(void) {
+    uint8_t first[SMALL_PNG_SIZE], second[SMALL_PNG_SIZE], damaged[SMALL_PNG_SIZE];
+    static const char kPage[] = "<html>Too many requests</html>";
+    char data_root[NK_MAX_PATH], dest[NK_MAX_PATH], record[NK_MAX_PATH + 8];
+    FakeNet net;
+    small_png(first, 2u, 2u, 1u);
+    small_png(second, 2u, 2u, 2u);
+    small_png(damaged, 2u, 2u, 3u);
+    damaged[8u + 25u + 8u] ^= 0x10u; /* the image data no longer matches its CRC */
+    assert(nk_cover_art_validate_png(first, sizeof(first), NK_COVER_ART_MAX_SIDE));
+    assert(!nk_cover_art_validate_png(damaged, sizeof(damaged), NK_COVER_ART_MAX_SIDE));
+    for (size_t cut = 0u; cut < sizeof(first); cut++) {
+        assert(!nk_cover_art_validate_png(first, cut, NK_COVER_ART_MAX_SIDE));
+    }
+    assert(nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root)));
+    assert(nk_cover_art_cache_path(data_root, "6666666666666666666666666666666666666666", dest,
+                                   sizeof(dest)));
+    record_path_of(dest, record, sizeof(record));
+#define FETCH() nk_cover_art_fetch_url(fake_open, &net, TEST_BOXART_URL, NK_COVER_ART_HOST, dest, \
+                                       NULL, NULL, NULL)
+#define ANSWER(body, size) (memset(&net, 0, sizeof(net)), \
+                            add_answer(&net, TEST_BOXART_URL, (body), (size)))
+    ANSWER(first, sizeof(first));
+    assert(FETCH() == NK_COVER_ART_OK && holds(dest, first, sizeof(first)));
+
+    /* Each failure keeps the old picture, and it can still be replaced afterwards. */
+    ANSWER(second, sizeof(second));
+    net.answers[0].reachable = false;
+    assert(FETCH() == NK_COVER_ART_UNREACHABLE && holds(dest, first, sizeof(first)));
+    ANSWER(second, sizeof(second));
+    net.answers[0].fail_read = true;
+    assert(FETCH() == NK_COVER_ART_UNREACHABLE && holds(dest, first, sizeof(first)));
+    memset(&net, 0, sizeof(net));
+    assert(FETCH() == NK_COVER_ART_NOT_FOUND && holds(dest, first, sizeof(first)));
+    ANSWER(kPage, sizeof(kPage) - 1u);
+    assert(FETCH() == NK_COVER_ART_INVALID_PNG && holds(dest, first, sizeof(first)));
+    ANSWER(damaged, sizeof(damaged));
+    assert(FETCH() == NK_COVER_ART_INVALID_PNG && holds(dest, first, sizeof(first)));
+    /* Cut short by a server that names no length: its header alone is good. */
+    ANSWER(second, 40u);
+    net.answers[0].has_content_length = false;
+    assert(FETCH() == NK_COVER_ART_INVALID_PNG && holds(dest, first, sizeof(first)));
+
+    ANSWER(first, sizeof(first));
+    assert(FETCH() == NK_COVER_ART_UNCHANGED && holds(dest, first, sizeof(first)));
+    ANSWER(second, sizeof(second));
+    assert(FETCH() == NK_COVER_ART_OK && holds(dest, second, sizeof(second)));
+
+    /* A picture a person put over the downloaded one, and one put where there was none. */
+    write_picture(dest, first, sizeof(first));
+    ANSWER(second, sizeof(second));
+    assert(FETCH() == NK_COVER_ART_OWN_PICTURE && holds(dest, first, sizeof(first)));
+    assert(nk_remove_utf8(record) == 0);
+    ANSWER(second, sizeof(second));
+    assert(FETCH() == NK_COVER_ART_OWN_PICTURE && holds(dest, first, sizeof(first)));
+    write_picture(dest, "my drawing", 10u);
+    ANSWER(second, sizeof(second));
+    assert(FETCH() == NK_COVER_ART_OWN_PICTURE && holds(dest, "my drawing", 10u));
+
+    /* A cover from a version that kept no record: the source still has it, so it is a
+       download, and a later one replaces it. */
+    write_picture(dest, first, sizeof(first));
+    ANSWER(first, sizeof(first));
+    assert(FETCH() == NK_COVER_ART_UNCHANGED && file_exists(record));
+    ANSWER(second, sizeof(second));
+    assert(FETCH() == NK_COVER_ART_OK && holds(dest, second, sizeof(second)));
+
+    /* An empty file is no picture. */
+    write_picture(dest, "", 0u);
+    ANSWER(first, sizeof(first));
+    assert(FETCH() == NK_COVER_ART_OK && holds(dest, first, sizeof(first)));
+#undef ANSWER
+#undef FETCH
+    remove_picture(dest);
+    printf("[COVER_ART_TEST] a_fetch_never_loses_a_picture: PASS\n");
 }
 
 /* The socket calls the loopback route test needs, the same on Windows and Linux. */
@@ -857,7 +1004,7 @@ static bool lb_open(void *context, const char *url, const char *allowed_hosts,
    it, and a label that does not match the bytes changes nothing: the player's transport does not
    read the header, so the bytes decide (a page labelled image/png is refused, a picture labelled
    text/html is installed). Each failure runs with a cover already installed for the disc, which
-   must stay byte for byte as it was. A failure shows no message: the library page keeps drawing
+   must stay byte for byte as it was. Outside a refresh a failure shows no message: the library page keeps drawing
    that cover, or its placeholder when there is none, and the disc is not asked for again this
    session (player_cover_art_tick). The switch that keeps the player from asking at all is the
    player's (test_next_ui_cover_art_opt_in_and_refresh in test_player_ui.py checks it with the real
@@ -904,33 +1051,6 @@ static void route_png_pixel(uint32_t x, uint32_t y, unsigned char rgb[3]) {
     rgb[0] = (unsigned char)(x * 2u);
     rgb[1] = (unsigned char)(y + 40u);
     rgb[2] = (unsigned char)((x * 7u) ^ (y * 3u));
-}
-
-static void put_be32(unsigned char *out, uint32_t value) {
-    out[0] = (unsigned char)(value >> 24);
-    out[1] = (unsigned char)(value >> 16);
-    out[2] = (unsigned char)(value >> 8);
-    out[3] = (unsigned char)value;
-}
-
-/* PNG's CRC-32 (polynomial 0xEDB88320, reflected), over a chunk's type and data. */
-static uint32_t png_crc32(const unsigned char *bytes, size_t size) {
-    uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0u; i < size; i++) {
-        crc ^= bytes[i];
-        for (int bit = 0; bit < 8; bit++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
-    }
-    return ~crc;
-}
-
-/* One chunk at out: its length, type, data and CRC. Returns the bytes written. */
-static size_t png_chunk(unsigned char *out, const char *type, const unsigned char *data,
-                        uint32_t size) {
-    put_be32(out, size);
-    memcpy(out + 4, type, 4u);
-    if (size) memcpy(out + 8, data, size);
-    put_be32(out + 8 + size, png_crc32(out + 4, 4u + (size_t)size));
-    return 12u + (size_t)size;
 }
 
 static size_t route_png(unsigned char *out) {
@@ -1105,8 +1225,8 @@ static void test_route_over_loopback(void) {
             NkCoverArtStatus status;
             size_t requests;
         } cases[] = {
-            {"host unreachable", truncated, 1u, false, NK_COVER_ART_NOT_FOUND, 0u},
-            {"answer cut short", truncated, 1u, true, NK_COVER_ART_NOT_FOUND, 1u},
+            {"host unreachable", truncated, 1u, false, NK_COVER_ART_UNREACHABLE, 0u},
+            {"answer cut short", truncated, 1u, true, NK_COVER_ART_UNREACHABLE, 1u},
             {"answer over the limit", oversized, 1u, true, NK_COVER_ART_TOO_LARGE, 1u},
             {"redirect to another host", elsewhere, 2u, true, NK_COVER_ART_REDIRECT_REFUSED, 1u},
             {"no such cover", missing, 1u, true, NK_COVER_ART_NOT_FOUND, 1u},
@@ -1147,8 +1267,8 @@ static void test_route_over_loopback(void) {
         assert(srv.served == 1u && srv.requests[1][0] == '\0' && srv.responses_closed == 1);
         lb_finish(&srv);
 
-        /* A real picture labelled as a page is installed in place of the old cover: the bytes are
-           what is checked. */
+        /* A real picture labelled as a page is installed: the bytes are what is checked. */
+        assert(nk_remove_utf8(cache_path) == 0);
         {
             const LbReply png_as_page[1] = {{200, NULL, "text/html", png, png_size, -1}};
             lb_start(&srv, png_as_page, 1u);
@@ -1214,6 +1334,7 @@ int main(void) {
     test_png_validation_and_fetch();
     test_redirect_refused();
     test_cache_lock_and_late_cancel();
+    test_a_fetch_never_loses_a_picture();
     test_route_over_loopback();
     test_session_misses();
 

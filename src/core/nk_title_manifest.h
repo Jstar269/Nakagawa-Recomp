@@ -529,6 +529,14 @@ bool nk_title_manifest_aot_package_build_identity(const char *user_data_root,
                                                   const char *enhancement_package_id,
                                                   NkPackageBuildIdentity *out);
 
+/* Whether one package of a game (as above) was built from the disc image at iso_path: *matches
+ * is true when the image holds the executable and modules the package records. False when there
+ * is no package or it records no source media. The digests may come from the memo
+ * (NK_SOURCE_MEDIA_DISPLAY): this picks a disc to build from, and approves nothing. */
+bool nk_title_manifest_aot_package_source_disc(const char *user_data_root, const char *disc_id,
+                                               const char *enhancement_package_id,
+                                               const char *iso_path, bool *matches);
+
 bool nk_package_build_identity_equal(const NkPackageBuildIdentity *a,
                                      const NkPackageBuildIdentity *b);
 
@@ -552,6 +560,10 @@ extern bool (*nk_title_manifest_test_folder_usable)(const char *path);
    installed package's move aside, 2 the new one's move into place, 4 the old one's move back
    after that fails, 8 the packages folder's sync after both moves (0 turns it off). */
 void nk_title_manifest_test_fail_android_replace_steps(unsigned steps);
+/* Stands in for the free space Import reads before it copies (NULL: the real one). */
+extern bool (*nk_title_manifest_test_available_bytes)(const char *path, uint64_t *available);
+/* Fail the writes of Import's staging copy with this errno (0 turns it off). */
+extern int nk_title_manifest_test_import_write_error;
 /* Runs where the inbox comparison has its result and is about to read every input's
    stamp again before giving it. */
 void nk_title_manifest_test_set_android_inbox_checkpoint(

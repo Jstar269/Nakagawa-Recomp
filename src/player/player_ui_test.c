@@ -702,6 +702,13 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->user.code = PLAYER_UI_TEST_ACTION_PICK_FILE;
         return 1;
     }
+    /* SETTINGS_WRITABLE: the folder a test put in the place of settings.json's temporary file
+       goes at this step, so the next save of the settings works (#5585). */
+    if (strcmp(token, "SETTINGS_WRITABLE") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_SETTINGS_WRITABLE;
+        return 1;
+    }
     /* ENHANCEMENT_ARRIVES=<disc ID>: the title's own Ace declaration appears in the user's
        enhancements folder at this step, as one copied in while the player runs. The player
        reads it at its next library synchronization, not here. */
@@ -1726,6 +1733,8 @@ void player_ui_test_prepare_app(PlayerUiTest *t, PlayerApp *app) {
                 snprintf(app->launch_session.game_title,
                          sizeof(app->launch_session.game_title), "%s",
                          app->games[running_index].title_name);
+                snprintf(app->running_iso_path, sizeof(app->running_iso_path), "%s",
+                         app->games[running_index].iso_path);
             }
             app->child_window_ready = !starting;
             app->child_first_frame = !starting;
@@ -2598,6 +2607,18 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED) {
             t->window_minimized = scripted_event.user.windowID != 0u;
             printf("[PLAYER_UI_TEST] window minimized=%d\n", t->window_minimized ? 1 : 0);
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_SETTINGS_WRITABLE) {
+            char blocker[NK_MAX_PATH + 8];
+            snprintf(blocker, sizeof(blocker), "%s.tmp", app->settings_path);
+            bool cleared = nk_platform_dir_exists(blocker) &&
+                           nk_platform_remove_tree(blocker, NULL);
+            printf("[PLAYER_UI_TEST] settings_writable result=%s\n", cleared ? "PASS" : "FAIL");
+            if (!cleared) {
+                t->failed = true;
+                t->quit_queued = true;
+                *running = false;
+            }
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES) {
             bool wrote = player_ui_test_write_enhancement(app, s_ui_test_arrival_disc);
@@ -3482,6 +3503,10 @@ static bool player_cover_art_test_open(void *context, const char *url, const cha
     (void)context;
     if (!url || strncmp(url, kPrefix, sizeof(kPrefix) - 1u) != 0) return false;
     if (!allowed_hosts || strcmp(allowed_hosts, NK_COVER_ART_HOST) != 0) return false;
+    if (player_ui_test_cover_art_no_client()) {
+        out->refused = PACKAGE_HTTP_REFUSED_NO_CLIENT;
+        return false;
+    }
     printf("[PLAYER_UI_TEST] cover_art_request=%s\n", url);
     fflush(stdout);
     if (!dir || !dir[0]) return false;
@@ -3493,11 +3518,31 @@ static bool player_cover_art_test_open(void *context, const char *url, const cha
                  decoded_name) >= (int)sizeof(path)) {
         return false;
     }
+    /* A folder is a server that answers: a name it does not have is a 404. No folder is no
+       connection, and so is a picture named "<name>.down" there. */
+    if (nk_platform_dir_exists(dir) && !nk_platform_file_exists(path)) {
+        char down[NK_MAX_PATH + 8];
+        snprintf(down, sizeof(down), "%s.down", path);
+        if (!nk_platform_file_exists(down)) out->http_status = 404;
+        return false;
+    }
     return player_ui_test_file_response(path, url, out);
 }
 
 PackageHttpOpen player_ui_test_cover_art_transport(void) {
     return player_cover_art_test_open;
+}
+
+/* NK_UI_TEST_COVER_ART_NO_CLIENT: a Linux device with no libcurl the player can use (#5663). The
+   build has its transport, which refuses every request with nothing sent. */
+bool player_ui_test_cover_art_no_client(void) {
+    return getenv("NK_UI_TEST_COVER_ART_NO_CLIENT") != NULL;
+}
+
+/* NK_UI_TEST_COVER_ART_NO_TRANSPORT: the player starts as a build with no HTTPS transport does
+   (#5663), on any host. A request it still made would print cover_art_request above. */
+bool player_ui_test_cover_art_no_transport(void) {
+    return getenv("NK_UI_TEST_COVER_ART_NO_TRANSPORT") != NULL;
 }
 
 /* The Online play list (#1139): NK_UI_TEST_ADHOC_LIST names the file served for PPSSPP's list

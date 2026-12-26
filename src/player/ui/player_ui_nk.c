@@ -1918,6 +1918,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         player_ui_local_play_fill(player, app, &model);
     }
     model.download_cover_art = app->settings.download_cover_art;
+    model.cover_art_available = app->cover_art_available;
     /* RetroAchievements (#1316) is on the Online and developer page. */
     model.achievements_enabled = app->settings.achievements_enabled;
     model.achievements_available = app->achievements_store_available;
@@ -1985,14 +1986,17 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                                      ? app->cover_art_cache_size_label
                                      : NK_UI_STR(SETTINGS_MEASURING);
     model.share_system_libraries = app->settings.share_system_libraries;
-    /* A warning about the settings file or the launcher window shows on every Settings page,
-       since none of them saves while it stands (#4763). What Clear, Remove or Refresh just did
-       comes first, on the page that has those buttons, and goes when the player leaves it. */
-    if (app->settings_notice[0] != '\0') model.notice = app->settings_notice;
+    /* A warning about the settings file or the launcher window shows on every Settings page
+       (#4763), and so do settings that could not be saved (#5585). What Clear, Remove or
+       Refresh just did comes first, on the page that has those buttons, and goes when the
+       player leaves it. */
+    static char warnings[PLAYER_SETTINGS_NOTICES_MAX];
+    player_app_settings_notices_join(app, warnings, sizeof(warnings));
+    if (warnings[0] != '\0') model.notice = warnings;
     if (model.page == PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE && app->settings_result[0] != '\0') {
-        static char shown[sizeof(app->settings_result) + sizeof(app->settings_notice) + 2];
+        static char shown[sizeof(app->settings_result) + sizeof(warnings) + 2];
         snprintf(shown, sizeof(shown), "%s%s%s", app->settings_result,
-                 app->settings_notice[0] != '\0' ? " " : "", app->settings_notice);
+                 warnings[0] != '\0' ? " " : "", warnings);
         model.notice = shown;
     }
     /* The graphics preset's note (#2150) says where it applies, on the page that has its row:
@@ -2032,7 +2036,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     }
     if (model.page == PLAYER_UI_SETTINGS_PAGE_MAIN) {
         /* The main page's notice (a settings-file warning, #4763), printed when it changes. */
-        static char reported[sizeof(app->settings_notice)];
+        static char reported[sizeof(warnings)];
         const char *line = model.notice != NULL ? model.notice : "";
         if (strcmp(reported, line) != 0) {
             snprintf(reported, sizeof(reported), "%s", line);
@@ -4820,8 +4824,12 @@ static NkInboxCopy player_ui_inbox_copy(const PlayerUiNk *player, const GameReco
                                         bool import_ready) {
     if (import_ready) return NK_INBOX_READY;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-    /* The regression run's Android page: its stand-in import folder is empty. */
-    if (getenv("NK_UI_TEST_ANDROID_TITLE")) return NK_INBOX_EMPTY;
+    /* The regression run's Android page: its import folder is the one NK_UI_TEST_ANDROID_INBOX
+       names, read as the worker reads the app's, or an empty stand-in. */
+    if (getenv("NK_UI_TEST_ANDROID_TITLE")) {
+        const char *inbox = getenv("NK_UI_TEST_ANDROID_INBOX");
+        return inbox ? nk_title_manifest_inspect_inbox(inbox, game->disc_id) : NK_INBOX_EMPTY;
+    }
 #endif
     if (!nk_platform_android_package_inbox()) return NK_INBOX_UNAVAILABLE;
     if (!player->inbox_check.checked_this_visit ||
@@ -4866,13 +4874,8 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     reason = player_app_runtime_package_reason(app, game);
     /* This title is the game being started or the one that runs now. A game
        whose window is not up yet is still starting. */
-    starting = game->disc_id[0] != '\0' &&
-        ((app->launch_pending &&
-          strcmp(app->launch_pending_disc_id, game->disc_id) == 0) ||
-         (app->is_game_running && !app->child_window_ready &&
-          strcmp(app->launch_session.disc_id, game->disc_id) == 0));
-    running = !starting && game->disc_id[0] != '\0' && app->is_game_running &&
-              strcmp(app->launch_session.disc_id, game->disc_id) == 0;
+    starting = player_app_game_is_starting(app, index);
+    running = player_app_game_is_running(app, index);
     player_library_status_text(package_ready, checking, check_failed,
                                game->assets_staged,
                                game->extracted_asset_count, reason,
@@ -5014,6 +5017,11 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         out->library_status_detail = n > 0 && (size_t)n < sizeof(player->status_text[index])
             ? player->status_text[index] : game->last_startup_stop;
     }
+    /* The other card's game uses this one's package and saves, which is why the buttons that
+       change them are off here too. */
+    if (on_title_page && player_app_other_image_is_live(app, index)) {
+        out->library_status_detail = NK_UI_STR(ADAPTER_TITLE_OTHER_RUNNING);
+    }
     out->art_kind = player_ui_art_kind(game);
     /* The showcase packages beside the player are the demos under TEST THIS
        PC. The --demo fixtures are the project's test programs, not a disc the
@@ -5042,6 +5050,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
        (player_ui_title_art), not for every title in the library. */
     out->icon = NULL;
     out->picture = NULL;
+    out->cover = NULL;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     if (strcmp(player->status_reported[index], out->library_status) != 0) {
         snprintf(player->status_reported[index], sizeof(player->status_reported[index]), "%s",
@@ -6267,11 +6276,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                      NK_UI_STR(ADAPTER_LIBRARY_UPDATE_NOTICE), app->update.check.newest.version);
             model.update_notice = player->update_notice;
         }
-        /* The content import notice first, then a failed automatic save backup (#3405), the
-           data folder notice (#324), the library file's notice, the one summary of files
-           dropped together (#2007), what the command line had that was ignored, the first move's
-           kept copies (#2744), the saves the last run's recovery refused (#4584) and the last
-           cancel (#4884), in that order (player_state.c). */
+        /* The content import notice first, then a failed automatic save backup (#3405), settings
+           that could not be saved (#5585), the data folder notice (#324), the library file's
+           notice, the one summary of files dropped together (#2007), what the command line had
+           that was ignored, the first move's kept copies (#2744), the saves the last run's
+           recovery refused (#4584) and the last cancel (#4884), in that order (player_state.c). */
         player_app_library_notices_join(app, player->library_notice, sizeof(player->library_notice));
         if (player->library_notice[0] != '\0') model.library_notice = player->library_notice;
         if (player_app_rebuild_banner_visible(app)) {
@@ -6279,7 +6288,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                                                  sizeof(player->rebuild_notice),
                                                  &model.rebuild_notice_offers_all);
             model.rebuild_notice = player->rebuild_notice;
-            model.rebuild_notice_offers_queue = player_app_build_queue_has_waiting(app);
+            model.rebuild_notice_offers_queue = player_app_build_queue_offers_screen(app);
         }
         if (player_app_disc_check_line(app, player->verify_notice, sizeof(player->verify_notice),
                                        &model.verify_offers_cancel)) {
@@ -6381,6 +6390,20 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 player_app_can_build_for_android(app, index);
             player_ui_title_art(player, app, (size_t)index, true);
             model.title = &player->titles[index];
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+            {
+                /* Whether this page shows box art, and its package card's own line. */
+                static char reported[512];
+                char now[sizeof(reported)];
+                snprintf(now, sizeof(now), "%s cover=%d index=%d detail=%s", game->disc_id,
+                         model.title->cover != NULL ? 1 : 0, index,
+                         model.title->library_status_detail);
+                if (strcmp(now, reported) != 0) {
+                    snprintf(reported, sizeof(reported), "%s", now);
+                    printf("[PLAYER_UI_TEST] next_ui_title_page disc=%s\n", now);
+                }
+            }
+#endif
             {
                 const PlayerUiCompatibilityRecord *record = player_ui_compatibility_record(game);
                 model.recorded_no_start =

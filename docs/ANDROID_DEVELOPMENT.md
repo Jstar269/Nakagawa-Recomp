@@ -687,6 +687,9 @@ the game through the normal Play path. A different existing identity record is n
 disc before importing. Import installs the package without adding the disc or staging its game data; if required
 data is missing, the subsequent launch can still stop.
 
+A refused import says what stopped it. It names free space only when the listed files need more than the
+device reports, or when a write fails because the device is full. A missing or unreadable file is named.
+
 While a game has an installed package, its title page checks the inbox copy for that game, without changing
 anything. **Play** always starts the installed build. The page says one of these:
 

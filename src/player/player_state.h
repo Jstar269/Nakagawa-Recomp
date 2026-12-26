@@ -849,9 +849,11 @@ typedef enum {
                                          library (player_app_delete_kept_homebrew) */
     PLAYER_ERROR_RETRY_WITHOUT_PACK,  /* "Play without the pack": launch subject_disc_id once with
                                          its texture pack left out; the stored choice is kept */
-    PLAYER_ERROR_RETRY_WITHOUT_SAVES  /* "Start without these saves" (#2744): launch
+    PLAYER_ERROR_RETRY_WITHOUT_SAVES, /* "Start without these saves" (#2744): launch
                                          subject_disc_id again, leaving the old save folders the
                                          card names (leave_out_saves) out of the first move */
+    PLAYER_ERROR_RETRY_OPEN_DATA_FOLDER /* "Open data folder" (#5056): show the data folder in
+                                         use in a file manager; the card stays, and needs no game */
 } PlayerErrorRetry;
 
 typedef struct {
@@ -895,6 +897,7 @@ typedef struct {
     bool about_launch;
     char launch_package[96];  /* the report's Package line: "ready, identity <12 hex>" */
     char launch_runtime_source[192];  /* as PlayerRuntimePackageCacheEntry.runtime_source */
+    char launch_renderer[32];  /* PlayerApp.child_renderer when the run stopped */
     /* The old save folders a SAVES_NOT_MOVED card names, one per line, for its "Start without
        these saves"; "" for any other card. Folder names only, never a path. */
     char leave_out_saves[NK_LAUNCH_STICK_FOLDERS_CAPACITY];
@@ -1148,6 +1151,8 @@ typedef struct {
     int other_count;
     char others[3][NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool disc_missing;      /* its source disc image is not where the library says */
+    uint64_t image;         /* the card's image, as PlayerRebuildEntry.image: two cards can
+                               share the disc ID and the package */
 } PlayerOutdatedTitle;
 
 typedef struct {
@@ -1210,6 +1215,10 @@ typedef struct {
        would add 2 MB to a queue of NK_MAX_GAMES entries. 0, for Rebuild all and old
        entries without an image, is the first card with the disc ID. */
     uint64_t image;
+    /* This session's library.json did not load, and the game is not in the one that took its
+       place: it waits here until it is added again, or until the next start, instead of being
+       dropped as gone (#5584). Memory only. */
+    bool awaits_game;
 } PlayerRebuildEntry;
 
 /* The build queue: one queue for Add to queue and Rebuild all, one build at a
@@ -1297,6 +1306,19 @@ typedef enum {
     PLAYER_COVER_UNAVAILABLE
 } PlayerCoverArtState;
 
+/* One press of Refresh cover art, from the press until every verified disc has its answer. */
+typedef struct {
+    bool active;
+    NkCoverArtMisses done;  /* the discs answered so far; a library sync does not lose them */
+    int updated;            /* a new picture is in place */
+    int unchanged;          /* the source has the same picture */
+    int kept;               /* the person's own picture stays */
+    int missing;            /* the source has no picture, or no list names the disc */
+    int unreachable;        /* no whole answer */
+    int failed;             /* a damaged or refused answer, or one that couldn't be saved */
+    char result[160];       /* how it went, while the page that says so is closed */
+} PlayerCoverArtRefresh;
+
 struct PlayerApp {
     PlayerView active_view;
     struct {
@@ -1369,6 +1391,10 @@ struct PlayerApp {
        UI regression run's file-backed one. Elsewhere Show news is offered only while stored On, so
        it can be turned off. */
     bool news_available;
+    /* The same for cover art (#5663), and false too once Linux has no libcurl the player can use
+       (player_cover_art_ask_client). Without it no cover is requested; covers already in the cache
+       still show while the setting is on. */
+    bool cover_art_available;
     NkNewsState news_state;
     NkNewsFeed news_feed;
     char news_error[128];
@@ -1579,10 +1605,12 @@ struct PlayerApp {
        anything and starts a fresh copy of itself, which opens on a first run. */
     bool factory_reset_done;
     /* A launch is checking the package or starting the process on that
-       worker; `launch_pending_disc_id` names the game. The UI keeps drawing
+       worker; `launch_pending_disc_id` and its card's image, `launch_pending_iso_path`,
+       name the game. The UI keeps drawing
        and shows the game as starting until the worker hands back. */
     bool launch_pending;
     char launch_pending_disc_id[NK_MAX_DISC_ID_LEN];
+    char launch_pending_iso_path[NK_MAX_PATH];
 
     /* Controller settings and live input monitor (#357) */
     InputSettingsState input_settings;
@@ -1623,14 +1651,15 @@ struct PlayerApp {
        Settings > Build tools and cache alone (#4762, #4763). Another action or leaving the
        page clears it (player_app_set_view). Includes the folder of moved build tools. */
     char settings_result[NK_MAX_PATH + 128];
-    /* Cover art cache state (#2632): generation bumps on cache refresh/clear so UI
-       thumbnails invalidate and missing covers re-check once; size_label backs
+    /* Cover art cache state (#2632): a refresh bumps the generation, so a batch started
+       before it no longer counts, and missing covers are asked for once more; size_label backs
        Settings > Build tools and cache without stat'ing every frame. */
     uint8_t cover_art_state[MAX_LIBRARY_GAMES];
     uint64_t cover_art_generation;
     /* Discs with no cover art found this session: a library sync resets
        cover_art_state, so these are not requested again until Refresh. */
     NkCoverArtMisses cover_art_misses;
+    PlayerCoverArtRefresh cover_art_refresh;
     /* A request also invalidates an older result still on the worker. Empty
        labels mean the size is unknown, never zero. */
     bool measure_build_storage;
@@ -1647,15 +1676,21 @@ struct PlayerApp {
        last read them: what an AUTO accessibility choice follows. */
     bool system_reduced_motion;
     bool system_high_contrast;
-    /* settings.json was written by a newer player: it is kept as it is, this
-     * session runs on the defaults, and settings_notice says so on every
-     * Settings page (player_app_load_settings). */
+    /* settings.json was written by a newer player: it is kept as it is, and
+     * settings_notice says so on every Settings page. Found at start, this session
+     * runs on the defaults (player_app_load_settings); found by a later save, it
+     * keeps the settings it has (player_app_persist_settings). */
     bool settings_newer_schema;
     /* settings.json is there but could not be opened or read in full (another
      * program holding it, an I/O error): it is kept as it is, this session runs
      * on the defaults, and player_app_save_settings does not replace it, so a
      * passing failure never costs the user their settings (audit 2026-11-17). */
     bool settings_unreadable;
+    /* The last save of the settings failed, or no settings file could be named at start, so
+     * what changed since is in memory only: every Settings page and the library say so until
+     * a save works (#5585). Not set for a file this session never saves over (the two flags
+     * above), which settings_notice names. */
+    bool settings_save_failed;
     /* This run keeps the first-launch nickname prompt down (#2197): a --screenshot, --view
        or scripted run shows the page it names. Memory only: nickname_asked and settings.json
        are left as they are. */
@@ -1664,8 +1699,14 @@ struct PlayerApp {
        check for updates. */
     bool update_question_held;
     /* Why the library shows no saved games although library.json exists (a newer
-     * player wrote it), or an empty string. Shown on the Library screen. */
+     * player wrote it, or it could not be read), or an empty string. Shown on the
+     * Library screen. */
     char library_notice[192];
+    /* library.json did not load at start, so the games it holds are unknown: the build
+     * queue waits instead of dropping them as gone (#5584). A saved add ends it, since
+     * that reads the file again; a waiting game still not in it then keeps its place
+     * (PlayerRebuildEntry.awaits_game). */
+    bool library_not_loaded;
     bool save_backup_failed;   /* one library notice for the latest launch */
     /* The earlier data folders of a Linux or macOS install are in use and the new one exists too
      * (#324, nk_data_layout_notice): both named, for the whole run, or an empty string. Shown on
@@ -1731,6 +1772,9 @@ struct PlayerApp {
        running launch. Decides whether a short clean exit ran the game (#306);
        child_window_ready, set earlier by window_ready, drives the start watch. */
     bool child_first_frame;
+    /* The renderer the latest launch named in its window_ready event, "" until then. The kept
+       run log can have lost that line (#4179). Cleared by each launch. */
+    char child_renderer[32];
     /* The running launch's Local play room is open: the runtime wrote
        NK_LOCAL_PLAY_ROOM_OPEN_EVENT and not yet the closed line (#4747). */
     bool local_play_room_open;
@@ -1810,8 +1854,9 @@ struct PlayerApp {
 
 /* State management API */
 void player_app_init(PlayerApp *app);
-/* Sets library_notice from what nk_library_load returned into app->library:
- * a newer player's library.json is named and kept, never read as empty. */
+/* Sets library_notice and library_not_loaded from what nk_library_load returned into
+ * app->library: a newer player's library.json is named and kept, and one that could not
+ * be read is said, never read as empty. */
 void player_app_note_library_load(PlayerApp *app, NkResult load_result);
 bool player_app_add_game(PlayerApp *app, const GameRecord *game);
 /* Re-adding a disc that is already in the library re-inspects it, which yields a
@@ -1855,7 +1900,8 @@ const char *player_disc_tier_note(uint32_t tier);
  * ignores case and accepts either separator, and the rewrite never grows the text.
  * player_display_text_with_home takes the profile folder explicitly;
  * player_display_text uses the current user's profile (USERPROFILE on Windows,
- * HOME elsewhere). Stored paths never change. */
+ * HOME elsewhere). The folder is found as given and as it resolves, so one behind a
+ * link is hidden in both spellings. Stored paths never change. */
 size_t player_display_text_with_home(const char *in, const char *home,
                                      char *out, size_t out_size);
 size_t player_display_text(const char *in, char *out, size_t out_size);
@@ -2255,15 +2301,16 @@ void player_app_drop_show_refusal(PlayerApp *app);
    a new disc image while a worker owns the current game's files). */
 void player_app_drop_discard(PlayerApp *app, const char *reason);
 /* The Library screen's one notice line into out: the content import notice, a failed automatic
-   save backup before the latest Play (save_backup_failed, #3405), the data folder notice, the
-   library file's notice, the drop summary, what the command line had that was ignored
-   (cli_notice), the first move's kept copies (#2744), the saves the last run's recovery
+   save backup before the latest Play (save_backup_failed, #3405), settings that could not be
+   saved (settings_save_failed, #5585), the data folder notice, the library file's notice, the
+   drop summary, what the command line had that was ignored (cli_notice), the first move's kept copies (#2744), the saves the last run's recovery
    refused (#4584), the last cancel (#4884) and the games an older Nakagawa saved after the move
    (#4585), in that order, each one that is set, joined by a space.
    Empty when none is set; a notice that does not fit whole is cut at the end of out, which
    PLAYER_LIBRARY_NOTICES_MAX bytes never does. */
 #define PLAYER_LIBRARY_NOTICES_MAX \
     (sizeof(NK_UI_STR(ADAPTER_SAVE_BACKUP_FAILED)) + \
+     sizeof(NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED)) + \
      sizeof(((PlayerApp *)0)->content_import_notice) + \
      sizeof(((PlayerApp *)0)->data_folder_notice) + sizeof(((PlayerApp *)0)->library_notice) + \
      sizeof(((PlayerApp *)0)->drop_notice) + sizeof(((PlayerApp *)0)->cli_notice) + \
@@ -2271,6 +2318,11 @@ void player_app_drop_discard(PlayerApp *app, const char *reason);
      sizeof(((PlayerApp *)0)->save_refused_notice) + sizeof(((PlayerApp *)0)->cancel_notice) + \
      sizeof(((PlayerApp *)0)->older_saves_notice))
 void player_app_library_notices_join(const PlayerApp *app, char *out, size_t out_size);
+/* The notice every Settings page shows into out: settings_notice, then settings that could not
+   be saved (settings_save_failed), joined by a space. Empty when neither is set. */
+#define PLAYER_SETTINGS_NOTICES_MAX \
+    (sizeof(((PlayerApp *)0)->settings_notice) + sizeof(NK_UI_STR(ADAPTER_SETTINGS_NOT_SAVED)))
+void player_app_settings_notices_join(const PlayerApp *app, char *out, size_t out_size);
 /* Copies the first `length` bytes of text (to its NUL) into out[0..size) for a notice or a log
    line (#3781): a control character (C0, DEL, C1, a line or paragraph separator), a
    bidirectional control (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069), an invisible
@@ -2317,12 +2369,15 @@ bool player_error_leads_with_message(const ErrorState *error);
    when the card leads with its sentence, else nothing. A card that keeps its code and steps
    in Copy details only (card_without_details) shows nothing there. */
 const char *player_error_card_details(const ErrorState *error);
-/* "Restart game", "Try again", or NULL when the card has no retry action. */
+/* "Restart game", "Try again", "Open data folder", or NULL when the card has no such button. */
 const char *player_error_retry_label(const ErrorState *error);
 /* Run the card's retry action. False when it has none or its game is gone.
    Restart game asks for the launch (player_app_request_launch); Try again
    starts the build. */
 bool player_app_retry_from_error(PlayerApp *app);
+/* The card's Open data folder, which is about no game and so no retry: asks for the data folder
+   its details name and leaves the card up. False when the card has no such button. */
+bool player_app_open_error_folder(PlayerApp *app);
 /* The report Copy details puts on the clipboard: version, problem, code, game,
    disc ID and version, stage, details, log file, the system, the renderer,
    the package check and the last runtime boot events. The user's profile
@@ -2542,6 +2597,10 @@ uint64_t player_app_ui_test_validation_calls(void);
 void player_app_settings_init_default(PlayerSettings *settings);
 NkResult player_app_load_settings(PlayerApp *app, const char *file_path);
 NkResult player_app_save_settings(const PlayerApp *app, const char *file_path);
+/* player_app_save_settings to the file in use, for a change the person made: a failure is
+ * kept in settings_save_failed for the notices, and the next save that works clears it. A
+ * file a newer player wrote since the start is noted as one found at start is. */
+NkResult player_app_persist_settings(PlayerApp *app);
 
 /* The file pickers (Add disc, PSP fonts) open in the folder the user last
  * picked from (settings.picker_folder). With none kept, or when it is gone,
@@ -2973,6 +3032,13 @@ int player_app_find_added_game(const PlayerApp *app, const GameRecord *game);
    when two images share the disc ID and neither names the file. */
 int player_app_find_built_game(const PlayerApp *app, const char *disc_id,
                                const char *iso_path);
+/* This card is the game being started, or the one that runs with its window up. It is its own
+   image that counts: another card can share the disc ID (#5911). */
+bool player_app_game_is_starting(const PlayerApp *app, int index);
+bool player_app_game_is_running(const PlayerApp *app, int index);
+/* Another card with this one's disc ID starts or runs. The two share the package and the saves,
+   so this card's are in use too. */
+bool player_app_other_image_is_live(const PlayerApp *app, int index);
 /* The card an error card is about (subject_disc_id, and subject_iso_path when
    the card set it), by player_app_find_built_game's rule; -1 for none, or when
    two images share the disc ID and the card does not name its image. */
@@ -3175,7 +3241,9 @@ typedef struct {
 } PlayerLaunchWork;
 
 bool player_app_launch_begin(PlayerApp *app, int game_index, PlayerLaunchWork *work);
-const char *player_package_not_ready_text(NkHostKind host);
+/* The card's sentence for a launch that stopped at its package. Only a launch the user answered Add
+   for has a file to choose again, and only a full device is told to free up space (#4932). */
+const char *player_package_not_ready_text(NkHostKind host, const PlayerLaunchWork *work);
 bool player_app_android_package_available(const PlayerApp *app, const GameRecord *game);
 /* Whether Replace and play can start for the game at `index` now: this host has an inbox, no
    game runs or is starting, and no build of this game runs. The page offers it only then. */
@@ -3654,8 +3722,10 @@ void player_app_rebuild_prompt_answer(PlayerApp *app, bool rebuild_all);
 /* The library banner: after Later, while outdated games remain and it was not
    hidden this session, or while the queue runs ("Rebuilding 2 of 5": the
    second game of the five this run builds; a game the queue dropped because
-   it needed no build is in neither number). Its text, and whether it offers
-   Rebuild all (not while the queue runs). */
+   it needed no build is in neither number). A queue that waits for a library that
+   did not load reads as paused, and one whose waiting games must all be added again
+   says so. Its text, and whether it offers Rebuild all (not
+   while the queue runs). */
 bool player_app_rebuild_banner_visible(const PlayerApp *app);
 size_t player_app_rebuild_banner_text(const PlayerApp *app, char *out, size_t out_size,
                                       bool *offers_rebuild_all);
@@ -3703,7 +3773,10 @@ void player_app_rebuild_reminder_rebuild_now(PlayerApp *app);
 bool player_app_rebuild_all(PlayerApp *app);
 /* NULL disc_id means the games in Rebuild all. */
 bool player_app_rebuild_has_others(const PlayerApp *app, const char *disc_id);
-bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id);
+/* Queues every old package of one game, built from the disc image at iso_path: the page's own
+   card, since another card can share the disc ID (#5911). NULL for both: every game in Rebuild
+   all, each package once and from the image it was built from when the package says which. */
+bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id, const char *iso_path);
 /* Edit one visible package by queue index. Zero removes it, -1/+1 moves it. */
 bool player_app_build_queue_edit(PlayerApp *app, int index, int direction);
 bool player_app_rebuild_enqueue(PlayerApp *app, const char *disc_id);
@@ -3734,10 +3807,14 @@ bool player_app_rebuild_queue_paused_path(const PlayerApp *app, char *out, size_
 int player_app_build_queue_place(const PlayerApp *app, const char *disc_id, int *out_total);
 /* The library's queue line has something to show: games wait or build. */
 bool player_app_build_queue_has_waiting(const PlayerApp *app);
+/* The library's queue line offers Queue: games wait or build, and the queue screen has one
+   to list. It has none while the library is not loaded, or while only games to be added
+   again wait. */
+bool player_app_build_queue_offers_screen(const PlayerApp *app);
 /* The library index of the game of queue entry `entry` while the queue still builds it: the
    one building or one that waits, whose game is in the library; else -1. The queue screen
    lists these games and no others (a waiting game that left the library is dropped at the
-   queue's next step). */
+   queue's next step, unless it is one to add again: awaits_game). */
 int player_app_build_queue_entry_game(const PlayerApp *app, int entry);
 /* The queue screen offers Pause: it lists a game, and the queue is neither paused nor held
    (scr_build.c draws Pause then, and Resume when paused or held). */
@@ -3997,8 +4074,18 @@ void player_app_clear_shared_library_cache(PlayerApp *app);
    downloaded tools, covers for the cover art cache. Their labels read
    "Measuring…" until the result lands. */
 void player_app_request_storage_sizes(PlayerApp *app, bool build, bool covers);
-/* Clear cached box art so covers can download again when viewed (#2632). */
-void player_app_refresh_cover_art_cache(PlayerApp *app);
+/* Refresh cover art: every verified disc's cover is downloaded again, and each old one stays
+   until its new one has arrived. Where nothing can download, it says so and starts nothing. */
+void player_app_refresh_cover_art(PlayerApp *app);
+/* Whether the running refresh has still to ask for this disc's cover. */
+bool player_app_cover_art_refresh_due(const PlayerApp *app, const char *sha1);
+/* Takes one disc's answer: what the library shows, the developer log and the refresh's count.
+   had_picture: a cover was there when it was asked for. */
+void player_app_cover_art_result(PlayerApp *app, const char *sha1, NkCoverArtStatus status,
+                                 bool had_picture);
+/* Every disc has its answer: the refresh ends and Build tools and cache says how it went, or
+   says it when the page opens next. */
+void player_app_finish_cover_art_refresh(PlayerApp *app);
 void player_app_toggle_download_cover_art(PlayerApp *app);
 /* Settings > Online and developer options: the Cheats switch (#2639), stored. */
 void player_app_toggle_cheats(PlayerApp *app);
@@ -4129,11 +4216,11 @@ void player_dev_log_add(PlayerApp *app, const char *source, const char *fmt, ...
     ;
 size_t player_dev_log_count(const PlayerApp *app);
 const char *player_dev_log_line(const PlayerApp *app, size_t index); /* 0 = oldest */
-/* Replaces the profile path (both slash styles, case-insensitive) with
-   %USERPROFILE%, the user name, as a whole word, with <user>, and the sound
-   device names quoted on an "audio:" line with <device>. profile or
-   user may be NULL or empty. Returns false when out was too small (out is
-   still terminated). */
+/* Replaces the profile path (as given and as it resolves; on Windows in both
+   slash styles and any case) with %USERPROFILE%, the user name, as a whole
+   word, with <user>, and the sound device names quoted on an "audio:" line
+   with <device>. profile or user may be NULL or empty. Returns false when out
+   was too small (out is still terminated). */
 bool player_dev_log_redact(const char *in, const char *profile, const char *user,
                            char *out, size_t out_size);
 /* The whole log as text, oldest first, one line per entry. */
