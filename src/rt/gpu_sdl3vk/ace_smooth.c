@@ -128,6 +128,11 @@ struct AceBetween {
     VkBuffer motion;
     VkDeviceMemory motion_memory;
     const volatile uint32_t *motion_map;
+    /* Two timestamps for each record of the ring, around the in-between's own passes; NULL when the
+     * queue has no timestamps. */
+    VkQueryPool times;
+    double time_unit_ns;
+    uint64_t time_mask;
     uint64_t serial;               /* the newest in-between's, 0 before the first */
     uint32_t epoch;                /* counts sized_free: the sized images were freed (or remade) */
     AceUndo undo;
@@ -155,6 +160,8 @@ struct AceBetween {
     ACE_FN(CmdBindDescriptorSets); ACE_FN(CmdPushConstants); ACE_FN(CmdDispatch);
     ACE_FN(CmdFillBuffer); ACE_FN(CmdUpdateBuffer); ACE_FN(CmdCopyImageToBuffer);
     ACE_FN(CmdCopyBufferToImage); ACE_FN(MapMemory);
+    ACE_FN(CreateQueryPool); ACE_FN(DestroyQueryPool); ACE_FN(CmdResetQueryPool);
+    ACE_FN(CmdWriteTimestamp); ACE_FN(GetQueryPoolResults);
 #undef ACE_FN
 };
 
@@ -609,6 +616,13 @@ VkImage ace_smooth_record_aux(AceBetween *s, VkCommandBuffer cmd, VkImage src, i
     s->have[cur] = 1;
     if (!between || !have_old) return VK_NULL_HANDLE;
 
+    /* The start time is written once everything before it has finished: the game's drawing, and the
+     * copy above, which waits for the swapchain image. So neither is counted. */
+    const uint32_t slot = (uint32_t)((s->serial + 1u) % ACE_SMOOTH_MOTION_RING);
+    if (s->times) {
+        s->CmdResetQueryPool(cmd, s->times, slot * 2u, 2u);
+        s->CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->times, slot * 2u);
+    }
     for (int i = 0; i < 2; i++)
         img_barrier(s, cmd, &s->frame[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
@@ -672,7 +686,6 @@ VkImage ace_smooth_record_aux(AceBetween *s, VkCommandBuffer cmd, VkImage src, i
 
     /* The measure: its record zeroed, the pass, then the serial written, for the host. */
     s->serial++;
-    uint32_t slot = (uint32_t)(s->serial % ACE_SMOOTH_MOTION_RING);
     VkDeviceSize at = (VkDeviceSize)slot * MOTION_BYTES;
     field_written(s, cmd, &s->out);
     /* The slot was last written by the measure and the serial fill ACE_SMOOTH_MOTION_RING
@@ -700,6 +713,8 @@ VkImage ace_smooth_record_aux(AceBetween *s, VkCommandBuffer cmd, VkImage src, i
 
     img_barrier(s, cmd, &s->out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0);
+    if (s->times)
+        s->CmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->times, slot * 2u + 1u);
     return s->out.image;
 }
 
@@ -792,6 +807,13 @@ int ace_smooth_motion(const AceBetween *s, uint64_t serial, AceSmoothMotion *out
     out->sum_new = r[4];
     out->novel = r[5];
     out->sampled = r[6];
+    /* Never waited for: the record above says this command buffer ran. */
+    out->gpu_ns = 0;
+    uint64_t t[2];
+    if (s->times && s->GetQueryPoolResults(s->dev, s->times, (uint32_t)(serial % ACE_SMOOTH_MOTION_RING) * 2u, 2u,
+                                           sizeof(t), t, sizeof(t[0]), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+        out->gpu_ns = (uint64_t)((double)(((t[1] & s->time_mask) - (t[0] & s->time_mask)) & s->time_mask) *
+                                 s->time_unit_ns);
     return 1;
 }
 
@@ -918,6 +940,21 @@ static int fixed_make(AceBetween *s) {
     return s->match && s->compose && s->measure;
 }
 
+/* The timestamps are for the report and the rule that steps aside (ace.h, AceStep): without them
+ * the in-betweens are made all the same. */
+static void times_make(AceBetween *s, uint32_t valid_bits) {
+    if (!valid_bits || !(s->time_unit_ns > 0.0)) return;
+    VkQueryPoolCreateInfo qi;
+    memset(&qi, 0, sizeof(qi));
+    qi.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qi.queryCount = ACE_SMOOTH_MOTION_RING * 2u;
+    VkQueryPool pool = VK_NULL_HANDLE;
+    if (s->CreateQueryPool(s->dev, &qi, NULL, &pool) != VK_SUCCESS) return;
+    s->times = pool;
+    s->time_mask = valid_bits >= 64u ? ~0ull : (1ull << valid_bits) - 1u;
+}
+
 AceBetween *ace_smooth_create(const AceSmoothInit *init, char *error, size_t error_size) {
     if (!init || !init->get_instance_proc_addr || !init->device) {
         set_error(error, error_size, "no Vulkan device");
@@ -954,6 +991,7 @@ AceBetween *ace_smooth_create(const AceSmoothInit *init, char *error, size_t err
         VkPhysicalDeviceProperties props;
         props_fn(init->physical_device, &props);
         s->max_dim = props.limits.maxImageDimension2D;
+        s->time_unit_ns = (double)props.limits.timestampPeriod;
     }
     if (!s->max_dim) s->max_dim = 4096u;  /* Vulkan's required minimum */
 #define DEV(name) s->name = (PFN_vk##name)dev_addr(s->dev, "vk" #name)
@@ -968,12 +1006,15 @@ AceBetween *ace_smooth_create(const AceSmoothInit *init, char *error, size_t err
     DEV(CmdPipelineBarrier); DEV(CmdBlitImage); DEV(CmdBindPipeline); DEV(CmdBindDescriptorSets);
     DEV(CmdPushConstants); DEV(CmdDispatch); DEV(CmdFillBuffer); DEV(CmdUpdateBuffer);
     DEV(CmdCopyImageToBuffer); DEV(CmdCopyBufferToImage); DEV(MapMemory);
+    DEV(CreateQueryPool); DEV(DestroyQueryPool); DEV(CmdResetQueryPool); DEV(CmdWriteTimestamp);
+    DEV(GetQueryPoolResults);
 #undef DEV
     if (!fixed_make(s)) {
         set_error(error, error_size, "a Vulkan object could not be made");
         ace_smooth_destroy(s);
         return NULL;
     }
+    times_make(s, qf[init->queue_family].timestampValidBits);
     return s;
 }
 
@@ -991,6 +1032,7 @@ void ace_smooth_destroy(AceBetween *s) {
     if (s->pool) s->DestroyDescriptorPool(s->dev, s->pool, NULL);
     if (s->dsl) s->DestroyDescriptorSetLayout(s->dev, s->dsl, NULL);
     buf_free(s, &s->stats, &s->stats_memory);
+    if (s->times) s->DestroyQueryPool(s->dev, s->times, NULL);
     buf_free(s, &s->motion, &s->motion_memory);   /* freeing the memory unmaps it */
     for (int i = 0; i < 2; i++) buf_free(s, &s->mask[i], &s->mask_memory[i]);
     if (s->linear) s->DestroySampler(s->dev, s->linear, NULL);

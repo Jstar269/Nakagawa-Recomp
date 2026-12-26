@@ -1196,6 +1196,39 @@ section 11.1 lists, in which case it is a section 11 item. Until that item lands
 section 11.2, item 4 for the 60 FPS package together with its interpolator, a timing package and smooth motion are
 never on in one launch. This replaces the earlier text that let the pair be on together (#1272).
 
+**In-betweens at the display's own rate: what exists (#5196).** Nothing of it is offered or runs: `smooth=match` is still
+refused (`ACE_HAS_SMOOTH_MATCH` is 0). The first stage is two pure rules in `src/rt/ace.c`, checked by `ace-selftest`
+with a fake clock.
+
+- *Which picture each refresh shows* (`AceMatch`). For any refresh rate it names a real frame, or a pair of real frames
+  that have both arrived and a position between them. Each real frame has one refresh of its own, in the game's order,
+  and the positions between never repeat or run backward. A display within 1% of a multiple of the game's rate counts as
+  that multiple: such a display is a little too fast or too slow, so now and then a refresh has no new picture, or an
+  in-between is left out. A late frame leaves the real frame before it on the screen. A title that holds no steady
+  rate gets its real frames as they come. The tests cover 30 and 60 FPS on 59.94, 60, 90, 120, 144, 165, 240 and 360
+  Hz.
+- *Fewer in-betweens on a slow device.* The rule that steps aside (section 10.6) halves the number between two real
+  frames at each step, 11, 5, 2, 1, then none, and goes back up the same way.
+
+The delay it adds to a real frame is the time between two of the game's frames less one refresh, because an in-between
+needs the frame after it. A late frame or uneven arrivals add up to a refresh or so for a time. With fewer
+in-betweens the refresh here is the time each picture stays, so the delay falls with them.
+
+| Display | 30 FPS game | 60 FPS game |
+| --- | --- | --- |
+| 60 Hz | 16.7 ms, one VBLANK, as with `smooth=x2` | none, no in-between fits |
+| 90 Hz | 22.3 ms | 5.6 ms |
+| 120 Hz | 25.0 ms | 8.3 ms |
+| 144 Hz | 26.4 ms | 9.7 ms |
+| 165 Hz | 27.3 ms | 10.6 ms |
+| 240 Hz | 29.2 ms | 12.5 ms |
+| 360 Hz | 30.6 ms | 13.9 ms |
+
+Not done: an in-between anywhere but in the middle (the compose pass takes no position yet), several in-betweens from
+one motion search, a third kept frame for a pair that is not the newest, presents at the display's refreshes instead of
+the guest's VBLANKs, reading the display's real refresh rate, the detector's 60 FPS class, the launch line and the
+player's setting, and a run on a real display.
+
 What stays refused is a second interpolator: one interpolation mode runs at a time, so `smooth=match` and `smooth=x2`
 are never both on, and a launch line that names a mode this build does not carry is refused whole (section 10.1).
 
@@ -1280,6 +1313,30 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
   window closes, or when the renderer can present nothing any more. `presents.busy` counts the held presents the
   display could not take or that failed and were tried again, and `presents.superseded` every held frame that never
   reached the screen.
+- **An extra picture never queues behind a busy graphics chip** (#5721). While the guest is paced to real time, the
+  show pass asks how many earlier presents the GPU has not finished (`sdl3vk_present_backlog`, a fence status read
+  that never waits). One is usual. With two, the flip shows its real frame at once, with no in-between and nothing
+  held, counted in `smooth_motion.dropped`. A held frame's own VBLANK then makes no present, and the frame stays owed
+  as above. This matters for the sound too: every present runs on the thread that runs the game, and a
+  `vkQueuePresentKHR` that blocks there keeps the game from handing over its next block of sound. What is left is the
+  flip's own present, which a run without smooth motion makes as well.
+- **It steps aside when the device can't keep up** (#5721; `AceStep` in `src/rt/ace.c`). The rule is arithmetic on
+  what it is told, in slices of a quarter second, and judges only steady 30 FPS stretches of a run paced to real time.
+  A slice is *slow* when an eighth or more of its real frames never reached the screen, reached it more than one and a
+  half VBLANKs after their in-between, or had their in-between dropped as above. A slice *costs* too much when its
+  in-betweens took the graphics chip more than 8.3 ms each on average: half of a refresh, since the game's own drawing
+  needs the rest. Three such slices of the newest four, for the same reason, and no in-betweens are made. So a steady
+  shortage is answered in about a second, and one hitch of up to a quarter second never is.
+  - A window that can show nothing (minimized, without a surface, or the app in the background;
+    `sdl3vk_present_unseen`) says nothing about the device. Its frames are not judged, the slices before it are
+    dropped, and no try is made until it shows again.
+  - While aside, each frame is shown at its flip and the pass copies nothing, as with the feature off. A frame held or
+    owed at that moment is still shown first. On a display that takes no present but the flips', each flip then goes on
+    showing the frame before its own.
+  - It tries again after 10 seconds. Each further pause is twice as long, up to 640 seconds, and starts over at 10 once
+    a try has lasted a minute and as long as the pause before it. The first frame of a try has no partner, so it is shown
+    as it is and counted in `presents.unpaired`.
+  - The player is told once a run, in the toast. The log has an `ACE_SMOOTH:` line for each step and each try.
 - **Only consecutive frames.** An in-between is made of a frame and the one flipped just before it. When that one
   never reached a present (the presenter's slot rule dropped its flip on a busy PC, or the present failed; one
   that failed before its submission has the pass's record of that frame undone, since its commands never ran), the
@@ -1303,7 +1360,7 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
   frames where not holding it would give up one.
 - **Never off without saying so, and never more than it moved.** The setting's description says it smooths
   steady 30 FPS scenes only where it can follow the motion. With the speed readout on, its text ends with
-  `SMOOTH n`, or with `SMOOTH OFF` for a second in which no in-between was shown: another frame rate, a PC that
+  `SMOOTH n`, or with `SMOOTH OFF` for a second in which no in-between was shown: another frame rate, a device that
   cannot keep up, or no Vulkan device for it. `n` counts what moved, not what was presented: the real pictures
   that reached the screen in that second (the held frames and any new frame shown as it is; a present the
   presenter dropped is not counted), plus each in-between by its measured weight (next item). A scene whose
@@ -1324,6 +1381,13 @@ below). The code is `src/rt/gpu_sdl3vk/ace_smooth.c`, its shaders and the pure p
   few of a run are not read. A device that cannot build the measure pass has no smooth motion for the run, and the
   report says it is unavailable. The report's `smooth_motion` block holds the run's totals (`measured`,
   `unread`, `moving_px`, `old_px`, `new_px`, `novel_px`), the pooled `phase` and the mean `weight`.
+- **What an in-between costs.** Two timestamps around the search, the compose and the measure give each in-between's
+  graphics time, read with its measurement and never waited for. The copy of the frame before them is not counted. The
+  `smooth_motion` block holds `gpu_ms` (`count`, `mean`, `max`; absent on a queue without timestamps) and `present_ms`:
+  the host time of the in-between and held presents, from the show pass to the present's end, `vkQueuePresentKHR`
+  included. It also holds `dropped` and `stepped_aside`: the steps by reason (`slow`, `cost`), the `seconds` without
+  in-betweens, and for the `first` eight steps when they came (`at_s`), why, how many in-betweens between two frames
+  were `left`, and the pause (`pause_s`).
 - **Recording.** A run recording (`SR_VIDEOREC_DIR`) holds what the window shows, in-betweens included: the recorder
   keeps each in-between for its own VBLANK and writes the held real frame at the next one. Its `frames.csv` and
   `logic.srt` still count only the game's own flips.

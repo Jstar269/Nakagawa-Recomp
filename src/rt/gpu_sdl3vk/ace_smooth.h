@@ -106,6 +106,9 @@ typedef struct {
     uint32_t sum_new;  /* the same to the new frame */
     uint32_t novel;    /* pixels the real frames agree on (<= 40/255) that the in-between shows > 64/255 from both */
     uint32_t sampled;  /* grid pixels looked at: 480 * 272 */
+    uint64_t gpu_ns;   /* the graphics time of the search, the compose and the measure, from two
+                        * timestamps; 0 when the queue has none. The frame's own copy, which every
+                        * kept frame needs, is before it. */
 } AceSmoothMotion;
 /* The serial of the newest in-between made, counting from 1; 0 before the first. Every pair
  * ace_smooth_record_aux makes an in-between for takes the next serial, when it is recorded. */
