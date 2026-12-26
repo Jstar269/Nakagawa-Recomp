@@ -8242,8 +8242,12 @@ enum {
     TNLC_MORPH2, TNLC_SKIN1, TNLC_SKIN2_U8, TNLC_SKIN4_U16, TNLC_SKIN8_F, TNLC_LIGHT_DIR,
     TNLC_LIGHT_POINT, TNLC_LIGHT4_MATUPD, TNLC_LIGHT_SKIN, TNLC_OFFSET_VIEWPORT,
     TNLC_NEAR_CROSS, TNLC_SPECULAR, TNLC_FLAT, TNLC_TEXGEN, TNLC_LIGHT_SUBNORMAL,
-    TNLC_SPECULAR_EXACT, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN,
+    TNLC_SPECULAR_EXACT, TNLC_LIGHT4_POW, TNLC_STENCIL_FAN, TNLC_FAR_WORLD,
 };
+
+/* The colour a cell draws over. The far-world cell has no clear: a full-screen clear would put
+ * every pixel in the target's write-back, and the cell is about the mesh's own box (#5437). */
+static uint32_t tnlc_background(int kind) { return kind == TNLC_FAR_WORLD ? 0u : 0xff302010u; }
 
 /* The cells whose specular and powered-diffuse power is ge_powf on both routes. */
 static int tnlc_pow_exact(int kind) { return kind == TNLC_SPECULAR_EXACT || kind == TNLC_LIGHT4_POW; }
@@ -8385,9 +8389,9 @@ static uint32_t tnlp_build(const TnlCell *c) {
 
     /* Clear colour and depth with a through-mode clear sprite. */
     const uint32_t clear_vtx = TNLP_VTX + 0x60000u;
-    {
+    if (c->kind != TNLC_FAR_WORLD) {
         uint8_t *d = (uint8_t *)SR_HOST(clear_vtx);
-        const uint32_t bg = 0xff302010u;
+        const uint32_t bg = tnlc_background(c->kind);
         const float cz = c->kind == TNLC_DEPTH ? 65535.0f : 0.0f;
         float p0[3] = { 0.0f, 0.0f, cz }, p1[3] = { 480.0f, 272.0f, cz };
         memcpy(d, &bg, 4); memcpy(d + 4, p0, 12);
@@ -8413,6 +8417,13 @@ static uint32_t tnlp_build(const TnlCell *c) {
         proj[14] = 2.0f * zf * zn / (zn - zf);
     }
     if (c->kind == TNLC_NEAR_CROSS) view[11] = -1.2f;   /* the mesh reaches through the near plane */
+    if (c->kind == TNLC_FAR_WORLD) {
+        /* WORLD moves the mesh 2^23 units and VIEW moves it back. Float holds the position in
+         * between to a whole unit on the right of the mesh, so its right edge, x = 1.6, is drawn
+         * at x = 2 on both routes, some 16 pixels past where exact arithmetic puts it. */
+        tnlp_rot(world, 0.0f, 0.0f, 1.0f, 0.0f, 0x1p23f, -0x1p23f, 0.0f);
+        tnlp_rot(view, 0.0f, 0.0f, 1.0f, 0.0f, -0x1p23f, 0x1p23f, -6.0f);
+    }
     if (c->kind == TNLC_LIGHT_SUBNORMAL) {
         /* World 3x3 scaled by 2^-30 and view 3x3 by 2^30: the same screen positions (powers of
          * two scale exactly), but world-space normals near 2^-66, whose squared length is
@@ -8745,6 +8756,7 @@ static int coherence_run_tnl_parity(void) {
         { "light-4-matupdate", TNLC_LIGHT4_MATUPD, 1 },
         { "light-skinned", TNLC_LIGHT_SKIN, 1 },
         { "offset-viewport", TNLC_OFFSET_VIEWPORT, 1 },
+        { "far-world", TNLC_FAR_WORLD, 1 },
         { "near-crossing", TNLC_NEAR_CROSS, 0 },
         { "specular", TNLC_SPECULAR, 0 },
         { "flat", TNLC_FLAT, 0 },
@@ -8778,7 +8790,7 @@ static int coherence_run_tnl_parity(void) {
         size_t swdiff = 0, drawn = 0;
         int swmax = 0;
         for (size_t i = 0; i < px; i++) {
-            if (cpu.color[i] != 0xff302010u) drawn++;
+            if (cpu.color[i] != tnlc_background(c->kind)) drawn++;
             if (sw.color[i] == cpu.color[i]) continue;
             swdiff++;
             for (int ch = 0; ch < 32; ch += 8) {
@@ -17248,6 +17260,12 @@ static int coherence_run_psp_dxt(void) {
  *     a second strip with LEQUAL, covers every pixel it spans with the key on and off.
  *   - stencil decal: the same decal in a stencil state drawn as stencil passes (#3282) covers every
  *     pixel and stores its depth-pass stencil there, the key on and off.
+ *   - 3D (hd_3d): the z-fight, the decal and the depth-equal pass on planes a perspective camera sees,
+ *     flat and tilted, near and far, in both depth directions and on both vertex paths. A decal's
+ *     corners there are other vertices than its base's, transformed and snapped to 1/16 pixel on their
+ *     own, so its depth differs from the base's by more than the through-mode decal's does. With the key
+ *     on, many decals a plane (hd_3d_decals), and the depth a later draw stores after a decal
+ *     (hd_3d_lean_ends, the key on and off).
  *   - depth-equal: the first quad's own vertices again with EQUAL and depth writes off cover every
  *     pixel; the same quad one step nearer covers none.
  *   - upload: depth written by the CPU (guest memory, depth_from_cpu) for every 16-bit value reads
@@ -17360,6 +17378,215 @@ static DepthEnt *hd_depth(void) {
     return NULL;
 }
 
+/* The camera of hd_3d: the eye at the origin looking down -z, a 60 degree field, near 1 and far 10000
+ * units. `rev`: the PSP's usual direction, the near plane at 65535 and the far one at 0. */
+static void hd_camera(TnlpList *L, int rev) {
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    const float zn = 1.0f, zf = 10000.0f, f = 1.7320508f;
+    float proj[16] = {0};
+    proj[0] = f * 272.0f / 480.0f; proj[5] = f;
+    proj[10] = (zf + zn) / (zn - zf); proj[11] = -1.0f; proj[14] = 2.0f * zf * zn / (zn - zf);
+    tnlp_matrix(L, 0x3A, ident43, 12);
+    tnlp_matrix(L, 0x3C, ident43, 12);
+    tnlp_matrix(L, 0x3E, proj, 16);
+    TNLP_W(L, 0x42, tnlp_f24(240.0f)); TNLP_W(L, 0x43, tnlp_f24(-136.0f));
+    TNLP_W(L, 0x44, tnlp_f24(rev ? -32767.5f : 32767.5f));
+    TNLP_W(L, 0x45, tnlp_f24(2048.0f)); TNLP_W(L, 0x46, tnlp_f24(2048.0f)); TNLP_W(L, 0x47, tnlp_f24(32767.5f));
+    TNLP_W(L, 0x4C, (2048u - 240u) << 4); TNLP_W(L, 0x4D, (2048u - 136u) << 4);
+}
+
+/* A quad over x0..x1, y0..y1 on the plane at the distance at + tilt * x + tilty * y + back, in units. */
+typedef struct { uint32_t c; float x0, x1, y0, y1, at, tilt, tilty, back; uint32_t zfunc, zwrite; } Hd3Quad;
+
+static ThroughFloatVtx hd3_vert(const Hd3Quad *p, float x, float y) {
+    return (ThroughFloatVtx){ p->c, x, y, -(p->at + p->tilt * x + p->tilty * y + p->back) };
+}
+
+/* Draws the base and then the `n` quads of `q`, in one list, on a fresh target and depth surface,
+ * transformed by ge.c or (tnl) by the GPU, and gives the pixels that show q[0]'s colour; -1 when a draw
+ * or the sync failed. */
+static int hd3_draw(const Hd3Quad *base, const Hd3Quad *q, int n, int rev, int tnl) {
+    TnlpList L = { (uint32_t *)SR_HOST(HD_LIST), 0 };
+    ThroughFloatVtx *v = (ThroughFloatVtx *)SR_HOST(HD_VTX);
+    if (!hd_reset(rev ? 0u : 65535u)) return -1;
+    TNLP_W(&L, 0x10, 0);
+    TNLP_W(&L, 0x9C, HD_BASE & 0x00FFFFFFu);
+    TNLP_W(&L, 0x9D, 512u | ((HD_BASE & 0xFF000000u) >> 8));
+    TNLP_W(&L, 0x9E, HD_ZBA);
+    TNLP_W(&L, 0x9F, 512u | (0x04000000u >> 8));
+    TNLP_W(&L, 0xD2, 3);
+    TNLP_W(&L, 0xD3, 0);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) TNLP_W(&L, cmd, 0);
+    TNLP_W(&L, 0x1C, 1);                                /* clip planes, as games run */
+    TNLP_W(&L, 0x23, 1);                                /* depth test */
+    TNLP_W(&L, 0x15, 0); TNLP_W(&L, 0x16, ((FB_H - 1) << 10) | 479);
+    TNLP_W(&L, 0xD4, 0); TNLP_W(&L, 0xD5, ((FB_H - 1) << 10) | 479);
+    TNLP_W(&L, 0xD6, 0); TNLP_W(&L, 0xD7, 0xFFFF);
+    TNLP_W(&L, 0x50, 1); TNLP_W(&L, 0xE8, 0); TNLP_W(&L, 0xE9, 0);
+    hd_camera(&L, rev);
+    TNLP_W(&L, 0x12, (7u << 2) | (3u << 7));            /* 8888 colour, float position */
+    for (int i = 0; i < n + 1; i++) {
+        const Hd3Quad *p = i ? &q[i - 1] : base;
+        const uint32_t at = HD_VTX + (uint32_t)(i * 6) * (uint32_t)sizeof *v;
+        ThroughFloatVtx *t = v + 6 * i;
+        t[0] = hd3_vert(p, p->x0, p->y1); t[1] = hd3_vert(p, p->x1, p->y1);
+        t[2] = hd3_vert(p, p->x0, p->y0); t[3] = t[1];
+        t[4] = hd3_vert(p, p->x1, p->y0); t[5] = t[2];
+        TNLP_W(&L, 0xDE, p->zfunc);
+        TNLP_W(&L, 0xE7, p->zwrite ? 0 : 1);
+        TNLP_W(&L, 0x10, (at >> 8) & 0x000F0000u);
+        TNLP_W(&L, 0x01, at & 0x00FFFFFFu);
+        TNLP_W(&L, 0x04, (3u << 16) | 6u);
+    }
+    TNLP_W(&L, 0x0F, 0);
+    TNLP_W(&L, 0x0C, 0);
+    const unsigned long long fallback0 = s_replay_stats.fallback_prims;
+    ge_set_gpu_hooks(&k_hooks);
+    ge_tnl_set_enabled(tnl);
+    ge_run_list(HD_LIST, 0);
+    ge_tnl_set_enabled(0);
+    GeGpuFbDescriptor desc = { .addr = HD_BASE, .format = 3, .stride = 512u, .width = 480, .height = 272 };
+    if (gegpu_sync_guest_fb(&desc) != GEGPU_SYNC_OK || s_replay_stats.fallback_prims != fallback0) return -1;
+    return (int)hd_count(q->c, 0, 480, 0, 272);
+}
+
+/* The base is a square 0.4 of its distance wide, about 94 guest pixels, on a plane at 60 to 6000
+ * units whose distance changes by `tilt` units a unit of x. One 16-bit step there is step units deep. */
+static int hd_3d(const char *name, const char *mode) {
+    static const float dist[] = { 60.0f, 500.0f, 2000.0f, 6000.0f }, tilts[] = { 0.0f, 0.5f, 1.0f, 2.0f };
+    static const char *const path[3] = { "ge.c, near at 65535", "GPU, near at 65535", "ge.c, near at 0" };
+    int far_off = 0, cells = 0;
+    for (int m = 0; m < 3; m++)
+        for (unsigned d = 0; d < sizeof dist / sizeof dist[0]; d++)
+            for (unsigned i = 0; i < sizeof tilts / sizeof tilts[0]; i++) {
+                const int rev = m != 2, tnl = m == 1;
+                const uint32_t toward = rev ? 7u : 5u;           /* GEQUAL, LEQUAL */
+                const float D = dist[d], w = D * 0.2f, step = D * D / 65535.0f;
+                const Hd3Quad base = { HD_NEAR, -w, w, -w, w, D, tilts[i], 0.0f, 0.0f, 1u, 1u };
+                Hd3Quad q = base;
+                q.c = HD_FAR; q.zfunc = 1u;
+                const int px = hd3_draw(&base, &q, 1, rev, tnl);
+                /* Where the plane is flat, or so far that an eighth of a pixel of its tilt is little
+                 * depth: elsewhere the 1/16 pixel its corners snap to moves a surface by whole steps. */
+                const int clear = i == 0u || (D >= 2000.0f && tilts[i] <= 1.0f);
+                /* a second surface 0.3 of a step behind, with depth writes */
+                q.zfunc = toward; q.back = step * 0.3f;
+                const int far_px = hd3_draw(&base, &q, 1, rev, tnl);
+                /* the same without depth writes, past the lean: 0.6 of a step behind, and where the snap
+                 * counts also what the plane's depth changes over at least half a guest pixel (the snap and
+                 * the lean take an eighth each). One guest pixel is D / 235.6 units there. */
+                q.zwrite = 0u; q.back = step * 0.6f + (clear ? 0.0f : 0.7f * tilts[i] * D / 235.6f);
+                const int behind = hd3_draw(&base, &q, 1, rev, tnl);
+                q = base; q.c = HD_EQUAL; q.zfunc = 2u; q.zwrite = 0u;
+                const int eq = hd3_draw(&base, &q, 1, rev, tnl);
+                /* a decal on the plane, its corners away from the base's */
+                q = (Hd3Quad){ HD_DECAL, -w * 0.37f, w * 0.41f, -w * 0.33f, w * 0.47f, D, tilts[i], 0.0f, 0.0f, 1u, 0u };
+                const int decal_px = hd3_draw(&base, &q, 1, rev, tnl);
+                q.zfunc = toward;
+                const int decal = hd3_draw(&base, &q, 1, rev, tnl);
+                const int drawn = px > 1000 && decal_px > 200 && far_px >= 0 && behind >= 0 && eq >= 0 && decal >= 0;
+                const int kept = (!clear || far_px == 0) && behind == 0;
+                if (!drawn || eq != px || (s_depth32 && (!kept || decal != decal_px))) {
+                    fprintf(stderr, "gpu coherence selftest [%s]: 3D (%s, %s) at %.0f units, tilt %.1f: a surface "
+                            "0.3 of a step behind shows at %d of %d pixels, one past the lean without depth writes at %d, "
+                            "EQUAL passes at %d, a decal on it shows at %d of %d%s\n", name, mode, path[m], (double)D,
+                            (double)tilts[i], far_px, px, behind, eq, decal, decal_px, drawn ? "" : " (a draw failed)");
+                    return 0;
+                }
+                if (clear) far_off += far_px;
+                cells++;
+            }
+    if (!s_depth32 && far_off == 0) {
+        fprintf(stderr, "gpu coherence selftest [%s]: 3D (%s): no surface z-fights at 16 bits\n", name, mode);
+        return 0;
+    }
+    printf("gpu coherence selftest: %s 3D (%s): %d planes, a far surface shows at %d pixels\n", name, mode, cells,
+           far_off);
+    return 1;
+}
+
+/* Many decals on each plane (depth=32). Where a decal's corners fall in the 1/16 pixel grid decides how far
+ * its depth lies from the base's, so one decal a plane can miss the error: here 16 a plane, one in each
+ * cell of a 4 x 4 grid over the base, at pseudo-random places. Every pixel they span must show them, on
+ * planes from 3 units away, where a guest pixel of a tilted plane is many steps deep, to 3000. */
+static int hd_3d_decals(const char *name) {
+    static const float dist[] = { 3.0f, 10.0f, 60.0f, 500.0f, 3000.0f };
+    static const float tilts[][2] = { { 0.02f, 0.0f }, { 0.5f, 0.0f }, { 2.0f, 0.0f }, { 1.0f, 1.0f }, { -0.5f, 1.5f } };
+    enum { SIDE = 4, DECALS = SIDE * SIDE };
+    uint32_t rnd = 2051u;
+    int planes = 0, bad = 0;
+    for (int m = 0; m < 3; m++)
+        for (unsigned d = 0; d < sizeof dist / sizeof dist[0]; d++)
+            for (unsigned i = 0; i < sizeof tilts / sizeof tilts[0]; i++) {
+                const int rev = m != 2, tnl = m == 1;
+                const float D = dist[d], w = D * 0.2f, cell = 2.0f * w / (float)SIDE;
+                const Hd3Quad base = { HD_NEAR, -w, w, -w, w, D, tilts[i][0], tilts[i][1], 0.0f, 1u, 1u };
+                Hd3Quad q[DECALS];
+                for (int k = 0; k < DECALS; k++) {
+                    float at[4];                                 /* each 0 to 0.4 of a cell */
+                    for (int c = 0; c < 4; c++) {
+                        rnd = rnd * 1664525u + 1013904223u;
+                        at[c] = (float)(rnd >> 16) / 65536.0f * 0.4f * cell;
+                    }
+                    const float x = -w + (float)(k % SIDE) * cell, y = -w + (float)(k / SIDE) * cell;
+                    q[k] = (Hd3Quad){ HD_DECAL, x + at[0], x + cell - at[1], y + at[2], y + cell - at[3], D,
+                                      tilts[i][0], tilts[i][1], 0.0f, 1u, 0u };
+                }
+                const int px = hd3_draw(&base, q, DECALS, rev, tnl);
+                for (int k = 0; k < DECALS; k++) q[k].zfunc = rev ? 7u : 5u;
+                const int shown = hd3_draw(&base, q, DECALS, rev, tnl);
+                planes++;
+                if (px > 1000 && shown == px) continue;
+                if (bad++ < 8)
+                    fprintf(stderr, "gpu coherence selftest [%s]: 3D decals (%s, near at %s) at %.0f units, tilt %.2f "
+                            "and %.2f: %d of %d pixels show the decals\n", name, tnl ? "GPU" : "ge.c",
+                            rev ? "65535" : "0", (double)D, (double)tilts[i][0], (double)tilts[i][1], shown, px);
+            }
+    if (bad) fprintf(stderr, "gpu coherence selftest [%s]: 3D decals: %d of %d planes lose pixels\n", name, bad, planes);
+    else printf("gpu coherence selftest: %s 3D decals: %d on %d planes, every pixel shows\n", name, planes * DECALS,
+                planes);
+    return !bad;
+}
+
+/* The lean ends with its draw: a quad with depth writes, a decal, and a tilted quad with depth writes in
+ * one list store the depth they store without the decal, in both depth directions. */
+static int hd_3d_lean_ends(const char *name, const char *mode) {
+    const Hd3Quad base = { HD_NEAR, -12.0f, 12.0f, -12.0f, 12.0f, 60.0f, 0.0f, 0.0f, 0.0f, 1u, 1u };
+    int ok = 1;
+    for (int rev = 1; ok && rev >= 0; rev--) {
+        const Hd3Quad q[2] = {
+            { HD_DECAL, -5.0f, 5.0f, -5.0f, 5.0f, 60.0f, 0.0f, 0.0f, 0.0f, rev ? 7u : 5u, 0u },
+            { HD_EQUAL, -12.0f, 12.0f, -12.0f, 12.0f, 60.0f, 0.5f, 0.0f, 0.0f, 1u, 1u },
+        };
+        uint16_t *without = NULL;
+        uint32_t diffs = 0, stored = 0;
+        for (int decal = 0; ok && decal < 2; decal++) {
+            uint32_t first = 0, end = 0;
+            ok = hd3_draw(&base, decal ? q : q + 1, decal ? 2 : 1, rev, 0) >= 0;
+            DepthEnt *d = ok ? hd_depth() : NULL;
+            if (d) d->guest_dirty = 1;
+            ok = d && depth_readback_to_guest(d) && ge_zbuf_guest_span_bounds(0x04000000u + HD_ZBA, 512u, &first, &end);
+            const uint16_t *z = ok ? (const uint16_t *)SR_HOST_LINEAR(first) : NULL;
+            if (ok && !decal) {
+                without = (uint16_t *)malloc(end - first);
+                ok = without != NULL;
+                if (ok) memcpy(without, z, end - first);
+            }
+            for (uint32_t i = 0; ok && decal && i < (end - first) / 2u; i++) {
+                diffs += z[i] != without[i];
+                stored += z[i] != (rev ? 0u : 65535u);
+            }
+        }
+        free(without);
+        if (ok && diffs == 0 && stored > 1000u) continue;
+        fprintf(stderr, "gpu coherence selftest [%s]: 3D (%s, near at %s): %s%u of %u stored depth values change with a "
+                "decal drawn before the surface that stores them\n", name, mode, rev ? "65535" : "0",
+                ok ? "" : "the draw or its readback failed; ", diffs, stored);
+        ok = 0;
+    }
+    return ok;
+}
+
 static int coherence_run_host_depth(void) {
     const char *name = "host-depth";
     const char *mode = s_depth32 ? "depth=32" : "16-bit";
@@ -17456,6 +17683,8 @@ static int coherence_run_host_depth(void) {
             ok = 0;
         }
     }
+
+    ok = ok && hd_3d(name, mode) && (!s_depth32 || hd_3d_decals(name)) && hd_3d_lean_ends(name, mode);
 
     /* upload: every 16-bit value through depth_from_cpu and back; then EQUAL against a CPU step. */
     if (ok) {
@@ -17589,6 +17818,485 @@ static int coherence_run_host_depth(void) {
                "bits, every 16-bit value uploads and reads back unchanged, readback hash %016llx%s\n", name, mode,
                s_scale, s_depth32 ? "gone" : "present", (unsigned long long)hash,
                ref_path && *ref_path ? (s_depth32 ? " (equals the key-off run)" : " (reference written)") : "");
+    return ok;
+}
+
+/* ---- live-scale: the render scale changed while the game runs (#3391) --------------------------
+ *
+ * One scene of LS_FRAMES frames on four surfaces: T (5650), a texture drawn in the first frame
+ * only; Z, a depth buffer written in the first frame only; B (5551), drawn again each frame with a
+ * shader blend (a destination snapshot, or an ordered read on the interlock path) and dither; and A
+ * (8888), which each frame draws Gouraud triangles with sloped edges against Z and samples T and B.
+ * Before frame 3 the CPU writes four pixels of T, which T holds until the GE next uses it.
+ *
+ * live-scale-ref (`--scale N`, one process a scale) draws the scene at one fixed scale and writes
+ * SR_GPU_LIVE_SCALE_REF.sN: for each frame the hashes of A's and B's guest memory and of the whole
+ * picture the presenter would show, at full size; at the end T's and Z's guest memory.
+ *
+ * live-scale draws the same frames in one run and changes the scale before each (k_ls_scale). Every
+ * frame must equal the fixed run's at the scale in force: what the game reads, and every device
+ * pixel shown. T and Z are only in the GPU's images until the end, so they show that a change
+ * carries what guest memory does not have. Each change must leave guest VRAM as it was, byte for
+ * byte. Then, at 2x, a change to 4x is made to fail at each step that can fail (s_selftest_rescale_fail):
+ * each is refused with a reason, keeps the old scale and its objects, and the next frame still
+ * equals the fixed run's. The harness's object and validation checks find what a change leaks.
+ * Pixels drawn at 4x and read by the game only after a change must be the fixed 4x run's (ls_carry), a
+ * draw with unchanged GE state must not keep the old scale (ls_same_state), a blend that could read the
+ * snapshot taken before a change must take a new one (ls_snapshot), and Widescreen Fill's picture, wings included, must hold the same guest pixels after each change
+ * (ls_wings). With a forced supersampling budget (`--ssaa-budget-mb`) that no factor fits at 4x, the
+ * run checks only that the change to 4x is refused and supersampling stays on (ls_ssaa_limit). */
+#define LS_FRAMES 8
+#define LS_A 0x00100000u
+#define LS_B 0x00060000u
+#define LS_T 0x00010000u
+#define LS_Z 0x000B0000u
+#define LS_LIST 0x00101000u
+#define LS_VTX 0x00102000u
+static const int k_ls_scale[LS_FRAMES] = { 1, 2, 4, 3, 1, 4, 2, 1 };
+
+typedef struct { uint64_t a[LS_FRAMES], b[LS_FRAMES], shown[LS_FRAMES], t, z; } LsRef;
+
+typedef struct { uint32_t *dl; int p; uint32_t vtx; } LsList;
+static void ls_cmd(LsList *l, uint32_t cmd, uint32_t val) { l->dl[l->p++] = (cmd << 24) | (val & 0x00FFFFFFu); }
+
+/* `n` untextured vertices as primitive `prim` (3 triangles, 6 sprites). */
+static void ls_flat(LsList *l, const TwinCVtx *v, uint32_t n, uint32_t prim) {
+    memcpy(SR_HOST(l->vtx), v, n * sizeof *v);
+    ls_cmd(l, 0x1E, 0);
+    ls_cmd(l, 0x12, (7u << 2) | (3u << 7) | (1u << 23));      /* 8888 colour, float position, through */
+    ls_cmd(l, 0x01, l->vtx);
+    ls_cmd(l, 0x04, (prim << 16) | n);
+    l->vtx += n * (uint32_t)sizeof *v;
+}
+
+/* A sprite over (x0, y0)-(x1, y1) sampling (u0, v0)-(u1, v1) of a 512-wide target, nearest. */
+static void ls_tex(LsList *l, uint32_t addr, uint32_t fmt, float x0, float y0, float x1, float y1, float u0, float v0,
+                   float u1, float v1) {
+    const TwinTVtx v[2] = { { u0, v0, 0xFFFFFFFFu, x0, y0, 0.0f }, { u1, v1, 0xFFFFFFFFu, x1, y1, 0.0f } };
+    memcpy(SR_HOST(l->vtx), v, sizeof v);
+    ls_cmd(l, 0x1E, 1);
+    ls_cmd(l, 0xA0, addr);
+    ls_cmd(l, 0xA8, 512u | (0x04u << 16));
+    ls_cmd(l, 0xB8, 9u | (9u << 8));
+    ls_cmd(l, 0xC0, 0); ls_cmd(l, 0xC8, 0); ls_cmd(l, 0xC2, 0); ls_cmd(l, 0xC3, fmt);
+    ls_cmd(l, 0xC6, 0); ls_cmd(l, 0xC7, 0x101u); ls_cmd(l, 0xC9, 3u | 0x100u); ls_cmd(l, 0xCB, 0);
+    ls_cmd(l, 0x12, 3u | (7u << 2) | (3u << 7) | (1u << 23));
+    ls_cmd(l, 0x01, l->vtx);
+    ls_cmd(l, 0x04, (6u << 16) | 2u);
+    l->vtx += (uint32_t)sizeof v;
+}
+
+static void ls_target(LsList *l, uint32_t addr, uint32_t fmt) {
+    ls_cmd(l, 0x9C, addr);
+    ls_cmd(l, 0x9D, 512u | (0x04u << 16));
+    ls_cmd(l, 0xD2, fmt);
+}
+
+static uint32_t ls_frame_list(int f, int first) {
+    LsList l = { (uint32_t *)SR_HOST(LS_LIST), 0, LS_VTX };
+    ls_cmd(&l, 0x10, 0);
+    ls_cmd(&l, 0x9E, LS_Z);
+    ls_cmd(&l, 0x9F, 512u | (0x04u << 16));
+    ls_cmd(&l, 0xD3, 0);
+    for (uint32_t cmd = 0x1Du; cmd <= 0x28u; cmd++) ls_cmd(&l, cmd, 0);   /* every test and effect off */
+    ls_cmd(&l, 0xE7, 1); ls_cmd(&l, 0xE8, 0); ls_cmd(&l, 0xE9, 0);
+    ls_cmd(&l, 0x4C, 0); ls_cmd(&l, 0x4D, 0); ls_cmd(&l, 0xD6, 0); ls_cmd(&l, 0xD7, 0xFFFFu);
+    ls_cmd(&l, 0x15, 0); ls_cmd(&l, 0x16, ((FB_H - 1) << 10) | (FB_W - 1));
+    ls_cmd(&l, 0xD4, 0); ls_cmd(&l, 0xD5, ((FB_H - 1) << 10) | (FB_W - 1));
+    ls_cmd(&l, 0x50, 1);
+    ls_cmd(&l, 0xE2, 0x1D0Cu); ls_cmd(&l, 0xE3, 0xF3E2u); ls_cmd(&l, 0xE4, 0x0C1Du); ls_cmd(&l, 0xE5, 0xE2F3u);
+    if (first) {
+        /* T: 12 x 8 cells of colours on the 5650 lattice, so its full-colour twin holds them too */
+        TwinCVtx c[2 * 96];
+        for (int i = 0; i < 96; i++) {
+            const uint32_t raw = (uint32_t)(i * 677 + 1234) & 0xFFFFu, col = fb_unpack(raw, 0u);
+            const float x = (float)(i % 12 * 40), y = (float)(i / 12 * 34);
+            c[2 * i] = (TwinCVtx){ col, x, y, 0.0f };
+            c[2 * i + 1] = (TwinCVtx){ col, x + 40.0f, y + 34.0f, 0.0f };
+        }
+        ls_target(&l, LS_T, 0);
+        ls_flat(&l, c, 2 * 96, 6u);
+        /* Z: four bands of depth, which no later frame writes */
+        for (int i = 0; i < 4; i++) {
+            const float z = (float)(12000 * (i + 1)), x = (float)(120 * i);
+            c[2 * i] = (TwinCVtx){ 0xFF000000u, x, 0.0f, z };
+            c[2 * i + 1] = (TwinCVtx){ 0xFF000000u, x + 120.0f, (float)FB_H, z };
+        }
+        ls_target(&l, LS_A, 3);
+        ls_cmd(&l, 0x23, 1); ls_cmd(&l, 0xDE, 1); ls_cmd(&l, 0xE7, 0);
+        ls_flat(&l, c, 8, 6u);
+        ls_cmd(&l, 0x23, 0); ls_cmd(&l, 0xE7, 1);
+    }
+    /* B: a dithered gradient, then a translucent triangle over it */
+    const float s = (float)(f * 9);
+    const TwinCVtx b[9] = {
+        { 0xFF302010u, 0.0f, 0.0f, 0.0f }, { 0xFFC0D0E0u, 480.0f, 0.0f, 0.0f }, { 0xFFC0D0E0u, 480.0f, 272.0f, 0.0f },
+        { 0xFF302010u, 0.0f, 0.0f, 0.0f }, { 0xFFC0D0E0u, 480.0f, 272.0f, 0.0f }, { 0xFF302010u, 0.0f, 272.0f, 0.0f },
+        { 0x60FF4020u, 20.0f + s, 10.0f, 0.0f }, { 0xA020FF40u, 400.0f, 90.0f + s, 0.0f }, { 0x802040FFu, 90.0f, 250.0f, 0.0f },
+    };
+    ls_target(&l, LS_B, 1);
+    ls_cmd(&l, 0x20, 1);
+    ls_flat(&l, b, 6, 3u);
+    ls_cmd(&l, 0x21, 1); ls_cmd(&l, 0xDF, 2u | (3u << 4));   /* SRC_ALPHA, ONE_MINUS_SRC_ALPHA, add */
+    ls_flat(&l, b + 6, 3, 3u);
+    ls_cmd(&l, 0x20, 0); ls_cmd(&l, 0x21, 0);
+    /* A: a background, a triangle whose depth crosses Z's bands, T and B as textures */
+    const TwinCVtx a[5] = {
+        { 0xFF104050u + (uint32_t)f, 0.0f, 0.0f, 0.0f }, { 0xFF104050u + (uint32_t)f, 480.0f, 272.0f, 0.0f },
+        { 0xFFFF2020u, 11.0f + s, 7.0f, 5000.0f }, { 0xFF20FF20u, 471.0f, 60.0f + s, 60000.0f },
+        { 0xFF2020FFu, 33.0f, 199.0f, 30000.0f },
+    };
+    ls_target(&l, LS_A, 3);
+    ls_flat(&l, a, 2, 6u);
+    ls_cmd(&l, 0x23, 1); ls_cmd(&l, 0xDE, 7);                /* GEQUAL, no depth write */
+    ls_flat(&l, a + 2, 3, 3u);
+    ls_cmd(&l, 0x23, 0);
+    ls_tex(&l, LS_T, 0u, 10.0f, 200.0f, 230.0f, 268.0f, 20.0f, 30.0f, 240.0f, 98.0f);
+    /* T enlarged, from a tenth of a texel outside one of its cells: a sample nearer the sprite's edge than its
+     * first pixel centre must not take the next cell's colour. Supersampled at 1x, only the twin's own
+     * vertices (s_tvcpu) keep it from that. */
+    ls_tex(&l, LS_T, 0u, 300.0f, 100.0f, 401.0f, 171.0f, 39.9f, 33.9f, 80.1f, 68.1f);
+    ls_tex(&l, LS_B, 1u, 250.0f, 180.0f, 470.0f, 268.0f, 30.0f, 20.0f, 250.0f, 108.0f);
+    ls_cmd(&l, 0x0F, 0);
+    ls_cmd(&l, 0x0C, 0);
+    return LS_LIST;
+}
+
+static int ls_sync_hash(uint32_t fba, uint32_t fmt, uint64_t *hash) {
+    const GeGpuFbDescriptor d = { .addr = 0x04000000u | fba, .format = fmt, .stride = 512u, .width = 480u, .height = FB_H };
+    if (gegpu_sync_guest_fb(&d) != GEGPU_SYNC_OK) return 0;
+    *hash = twin_hash(SR_HOST(0x04000000u | fba), 512u * FB_H * (fmt == 3u ? 4u : 2u), 0xcbf29ce484222325ull);
+    return 1;
+}
+
+/* Every device pixel of the visible part of what gegpu_present would hand the presenter for A. */
+static int ls_shown_hash(uint64_t *hash) {
+    Target *t = target_find_by_fba(LS_A);
+    if (!t || !t->gpu_valid) return 0;
+    t->tshow = s_twin && t->timg && t->tgen == t->wgen;
+    if (s_twin && !t->tshow) return 0;
+    if (t->tshow && s_ssaa > 1) {
+        if (!cmd_begin()) return 0;
+        ssaa_resolve(t);
+        if (!cmd_submit_wait(SR_PERF_GE_TARGET_READBACK_TRANSITION)) return 0;
+    }
+    const int sc = present_scale(t);
+    const uint32_t w = (uint32_t)(FB_W * sc), h = (uint32_t)(FB_H * sc);
+    uint32_t *px = (uint32_t *)malloc((size_t)w * h * 4u);
+    const int ok = px && twin_read_image(present_image(t), VK_IMAGE_ASPECT_COLOR_BIT, present_layout(t),
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, w, h, px);
+    if (ok) *hash = twin_hash_visible(px, sc);
+    free(px);
+    t->tshow = 0;
+    return ok;
+}
+
+static void ls_cpu_write(void) {
+    uint16_t *px = (uint16_t *)SR_HOST(0x04000000u | LS_T) + 40u * 512u + 50u;
+    for (int i = 0; i < 4; i++) px[i] = (uint16_t)(0xF81Fu - (unsigned)i * 0x0821u);
+    sr_gpu_vram_dirty((0x04000000u | LS_T) + (40u * 512u + 50u) * 2u, 8u);
+}
+
+static int ls_begin(void) {
+    coherence_reset_targets();
+    coherence_reset_depths();
+    static const uint32_t k_fba[4] = { LS_A, LS_B, LS_T, LS_Z };
+    for (int i = 0; i < 4; i++) {
+        const uint32_t bytes = 512u * FB_H * (i ? 2u : 4u);
+        memset(SR_HOST(0x04000000u | k_fba[i]), 0, bytes);
+        sr_gpu_vram_dirty(0x04000000u | k_fba[i], bytes);
+    }
+    ge_set_gpu_hooks(&k_hooks);
+    return 1;
+}
+
+static int ls_frame(int f, int first, uint64_t *a, uint64_t *b, uint64_t *shown) {
+    const unsigned long long fell = s_replay_stats.fallback_prims;
+    if (ge_run_list(ls_frame_list(f, first), 0) != 0 || (s_nbatch && !submit_pending())) return 0;
+    if (s_replay_stats.fallback_prims != fell) {
+        fprintf(stderr, "gpu coherence selftest [live-scale]: frame %d drew in software\n", f);
+        return 0;
+    }
+    return ls_shown_hash(shown) && ls_sync_hash(LS_A, 3u, a) && ls_sync_hash(LS_B, 1u, b);
+}
+
+/* T's and Z's guest memory, which nothing read until now. */
+static int ls_end(uint64_t *t, uint64_t *z) {
+    DepthEnt *d = NULL;
+    for (int i = 0; i < MAX_DEP; i++) if (s_deps[i].used && s_deps[i].zba == LS_Z) d = &s_deps[i];
+    uint32_t first = 0, end = 0;
+    if (!d || !d->guest_dirty || !depth_readback_to_guest(d) ||
+        !ge_zbuf_guest_span_bounds(0x04000000u | LS_Z, 512u, &first, &end)) return 0;
+    *z = twin_hash(SR_HOST_LINEAR(first), end - first, 0xcbf29ce484222325ull);
+    return ls_sync_hash(LS_T, 0u, t);
+}
+
+static int ls_ref_path(char *out, size_t cap, int scale) {
+    const char *path = getenv("SR_GPU_LIVE_SCALE_REF");
+    if (path && *path && snprintf(out, cap, "%s.s%d", path, scale) < (int)cap) return 1;
+    fprintf(stderr, "gpu coherence selftest [live-scale]: needs --live-scale-ref PATH\n");
+    return 0;
+}
+
+static int coherence_run_live_scale_ref(void) {
+    const char *name = "live-scale-ref";
+    char path[600], err[160];
+    LsRef r;
+    if (!ls_ref_path(path, sizeof path, s_scale) || !ls_begin()) return 0;
+    for (int f = 0; f < LS_FRAMES; f++) {
+        if (f == 3) ls_cpu_write();
+        if (!ls_frame(f, f == 0, &r.a[f], &r.b[f], &r.shown[f])) {
+            fprintf(stderr, "gpu coherence selftest [%s]: frame %d did not draw\n", name, f);
+            return 0;
+        }
+    }
+    if (!ls_end(&r.t, &r.z)) { fprintf(stderr, "gpu coherence selftest [%s]: T or Z was not read\n", name); return 0; }
+    /* An authentic run has no row, and refuses a change. */
+    const int was = s_scale;
+    if (!g_ace_on && (gegpu_render_scale_row() != 0 || gegpu_set_render_scale(was == 2 ? 1 : 2, err, sizeof err) ||
+                      s_scale != was || !err[0])) {
+        fprintf(stderr, "gpu coherence selftest [%s]: an authentic run took a change of render scale\n", name);
+        return 0;
+    }
+    FILE *o = fopen(path, "wb");
+    int ok = o && fwrite(&r, sizeof r, 1, o) == 1;
+    if (o && fclose(o) != 0) ok = 0;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (ok) printf("gpu coherence selftest: PASS %-22s %d frames at %dx written (%s)\n", name, LS_FRAMES, s_scale,
+                   g_ace_on ? "Enhanced" : "Authentic");
+    else fprintf(stderr, "gpu coherence selftest [%s]: cannot write %s\n", name, path);
+    return ok;
+}
+
+static int ls_check(const LsRef *want, int f, int first, const char *when) {
+    uint64_t a = 0, b = 0, shown = 0;
+    if (!ls_frame(f, first, &a, &b, &shown)) {
+        fprintf(stderr, "gpu coherence selftest [live-scale]: %s: frame %d did not draw at %dx\n", when, f, s_scale);
+        return 0;
+    }
+    if (a == want->a[f] && b == want->b[f] && shown == want->shown[f]) return 1;
+    fprintf(stderr, "gpu coherence selftest [live-scale]: %s: frame %d at %dx is not the fixed run's: A's guest memory "
+            "%s, B's %s, the shown picture %s\n", when, f, s_scale, a == want->a[f] ? "equal" : "DIFFERS",
+            b == want->b[f] ? "equal" : "DIFFERS", shown == want->shown[f] ? "equal" : "DIFFERS");
+    return 0;
+}
+
+/* Pixels drawn at 4x and read by the game only after a change to another scale: guest memory gets the
+ * bytes the fixed 4x run gives it, sloped edges included, so the change kept the pixel of each guest
+ * pixel's cell that guest memory takes. */
+static int ls_carry(const LsRef *at4) {
+    char err[160] = "";
+    for (int s = 1; s < 4; s++) {
+        uint64_t a = 0, b = 0;
+        if (!gegpu_set_render_scale(4, err, sizeof err) || ge_run_list(ls_frame_list(5, 0), 0) != 0 ||
+            !gegpu_set_render_scale(s, err, sizeof err) || !ls_sync_hash(LS_A, 3u, &a) || !ls_sync_hash(LS_B, 1u, &b) ||
+            a != at4->a[5] || b != at4->b[5]) {
+            fprintf(stderr, "gpu coherence selftest [live-scale]: pixels drawn at 4x and read at %dx: A's guest memory %s, "
+                    "B's %s (%s)\n", s, a == at4->a[5] ? "equal" : "DIFFERS", b == at4->b[5] ? "equal" : "DIFFERS", err);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* One dithered gradient on B, drawn with the same GE state before and after a change to 4x. The
+ * renderer may reuse the state it built for the first; the dither is keyed to guest pixels, so with
+ * the old scale in it the second would dither device pixels. The reference is the same draw with
+ * the state built anew. */
+static int ls_same_state(void) {
+    const TwinCVtx v[6] = {
+        { 0xFF302010u, 0.0f, 0.0f, 0.0f }, { 0xFFC0D0E0u, 480.0f, 0.0f, 0.0f }, { 0xFFC0D0E0u, 480.0f, 272.0f, 0.0f },
+        { 0xFF302010u, 0.0f, 0.0f, 0.0f }, { 0xFFC0D0E0u, 480.0f, 272.0f, 0.0f }, { 0xFF302010u, 0.0f, 272.0f, 0.0f },
+    };
+    char err[160] = "";
+    uint64_t hash[2] = { 0, 0 };
+    int ok = gegpu_set_render_scale(1, err, sizeof err) && ge_run_list(ls_frame_list(0, 0), 0) == 0;
+    for (int i = 0; ok && i < 3; i++) {
+        LsList l = { (uint32_t *)SR_HOST(LS_LIST), 0, LS_VTX };
+        if (i == 0) { ls_target(&l, LS_B, 1); ls_cmd(&l, 0x20, 1); }
+        ls_flat(&l, v, 6, 3u);
+        ls_cmd(&l, 0x0F, 0);
+        ls_cmd(&l, 0x0C, 0);
+        if (i == 1) ok = gegpu_set_render_scale(4, err, sizeof err);
+        if (i == 2) s_tmpl_ok = 0;
+        ok = ok && ge_run_list(LS_LIST, 0) == 0 && submit_pending();
+        Target *t = ok && i ? target_find_by_fba(LS_B) : NULL;
+        uint32_t *px = t ? (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u) : NULL;
+        if (i) ok = px && coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
+                                                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, px);
+        if (i && ok) hash[i - 1] = twin_hash_visible(px, s_scale);
+        free(px);
+    }
+    if (ok && hash[0] == hash[1]) return 1;
+    fprintf(stderr, "gpu coherence selftest [live-scale]: a draw whose state did not change %s after a change to 4x (%s)\n",
+            ok ? "kept the old scale" : "did not run", err);
+    return 0;
+}
+
+/* A shader blend on the left of B takes the destination snapshot; after a change to 4x another on the right,
+ * where nothing was drawn since, would read that snapshot without a new copy. The images are new, so it must
+ * copy: the picture equals the one drawn with the snapshot forgotten. The interlock path takes none, and
+ * draws the same picture twice. */
+static int ls_snapshot(void) {
+    char err[160] = "";
+    uint64_t hash[2] = { 0, 0 };
+    int ok = 1;
+    for (int i = 0; ok && i < 2; i++) {
+        ok = gegpu_set_render_scale(1, err, sizeof err) && ge_run_list(ls_frame_list(0, 0), 0) == 0;
+        for (int right = 0; ok && right < 2; right++) {
+            const float x = right ? 300.0f : 20.0f;
+            const TwinCVtx v[2] = { { 0x80FF4020u, x, 40.0f, 0.0f }, { 0x80FF4020u, x + 100.0f, 200.0f, 0.0f } };
+            LsList l = { (uint32_t *)SR_HOST(LS_LIST), 0, LS_VTX };
+            ls_target(&l, LS_B, 1);
+            ls_cmd(&l, 0x20, 1);                                 /* dither: B is 5551, so the shader blends */
+            ls_cmd(&l, 0x21, 1); ls_cmd(&l, 0xDF, 2u | (3u << 4));
+            ls_flat(&l, v, 2, 6u);
+            ls_cmd(&l, 0x20, 0); ls_cmd(&l, 0x21, 0);
+            ls_cmd(&l, 0x0F, 0);
+            ls_cmd(&l, 0x0C, 0);
+            if (right) ok = gegpu_set_render_scale(4, err, sizeof err);
+            if (right && i) { s_snap_src = NULL; s_tsnap_src = NULL; }
+            ok = ok && ge_run_list(LS_LIST, 0) == 0 && submit_pending();
+        }
+        Target *t = ok ? target_find_by_fba(LS_B) : NULL;
+        uint32_t *px = t ? (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u) : NULL;
+        ok = px && coherence_read_device(t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 4u, px);
+        if (ok) hash[i] = twin_hash_visible(px, s_scale);
+        free(px);
+    }
+    if (ok && hash[0] == hash[1]) return 1;
+    fprintf(stderr, "gpu coherence selftest [live-scale]: a blend after a change to 4x %s (%s)\n",
+            ok ? "read the old scale's snapshot" : "did not run", err);
+    return 0;
+}
+
+/* Fill's picture of one frame (the wing canvases, their depth and the frame between them) read again
+ * after each change of scale, with no draw in between; then a frame drawn into the changed canvases. */
+static int ls_wings(void) {
+    static const int k_scale[4] = { 2, 4, 3, 1 };
+    const size_t vw = WIDE_VRAM_SIZE / 4u, px = (size_t)512 * FB_H;
+    uint32_t *frame = (uint32_t *)malloc((vw + px) * 4u), *wing = frame ? frame + vw : NULL;
+    uint32_t *pic = (uint32_t *)malloc((size_t)(480 + 2 * GE_WIDE_MAX_WING) * FB_H * 4u);
+    char err[160] = "";
+    int ok = frame && pic, cols = 0;
+    coherence_reset_targets();
+    ge_wide_set_wing(WIDE_D);
+    for (int i = 0; ok && i < 2; i++) {
+        ok = wide_frame(1, 0, frame, wing) && ge_wide_drawn(WIDE_FB);
+        for (int k = 0; ok && k < (i ? 1 : 4); k++)
+            ok = (i || gegpu_set_render_scale(k_scale[k], err, sizeof err)) &&
+                 gegpu_wide_present_read(WIDE_FB, 3, 512, pic, &cols) &&
+                 wide_picture_check("after a change of scale", pic, cols, frame, wing, 1);
+        ge_wide_shown(WIDE_FB);
+    }
+    if (!ok) fprintf(stderr, "gpu coherence selftest [live-scale]: Fill's picture did not survive a change to %dx (%s)\n",
+                     s_scale, err);
+    ge_wide_set_wing(0);
+    free(frame); free(pic);
+    coherence_reset_targets();
+    return ok;
+}
+
+static int ls_ssaa_limit(void) {
+    char err[160] = "";
+    const int was = s_scale, ssaa = s_ssaa;
+    uint64_t a, b, shown;
+    int ok = ssaa > 1 && ls_begin() && ls_frame(0, 1, &a, &b, &shown) &&
+             !gegpu_set_render_scale(4, err, sizeof err) && err[0] && s_scale == was && s_ssaa == ssaa &&
+             s_tscale == was * ssaa && ace_effective()->ssaa == ssaa && ls_frame(1, 0, &a, &b, &shown);
+    if (ok) printf("gpu coherence selftest: PASS %-22s a change supersampling does not fit is refused (%s)\n", "live-scale", err);
+    else fprintf(stderr, "gpu coherence selftest [live-scale]: with a small supersampling budget the change to 4x left "
+                 "scale %d (was %d), ssaa %d (was %d), reason '%s'\n", s_scale, was, s_ssaa, ssaa, err);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    return ok;
+}
+
+static int coherence_run_live_scale(void) {
+    const char *name = "live-scale";
+    if (s_ssaa_test_budget) return ls_ssaa_limit();
+    static LsRef ref[GEGPU_RENDER_SCALE_MAX + 1];
+    char path[600], err[160];
+    for (int s = 1; s <= GEGPU_RENDER_SCALE_MAX; s++) {
+        FILE *i = ls_ref_path(path, sizeof path, s) ? fopen(path, "rb") : NULL;
+        const int got = i && fread(&ref[s], sizeof ref[s], 1, i) == 1;
+        if (i) fclose(i);
+        if (!got) { fprintf(stderr, "gpu coherence selftest [%s]: no fixed run at %dx\n", name, s); return 0; }
+    }
+    uint8_t *vram = (uint8_t *)malloc(GEGPU_VRAM_BYTES);
+    int ok = vram && ls_begin(), changes = 0, refusals = 0;
+    const int depth_float = s_depth32, twin = s_twin, want_ssaa = s_ssaa;
+    for (int f = 0; ok && f < LS_FRAMES; f++) {
+        if (f == 3) ls_cpu_write();          /* held by T across the change to 3x */
+        memcpy(vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES);
+        changes += k_ls_scale[f] != s_scale;
+        if (!gegpu_set_render_scale(k_ls_scale[f], err, sizeof err) || s_scale != k_ls_scale[f] ||
+            gegpu_render_scale_row() != k_ls_scale[f]) {
+            fprintf(stderr, "gpu coherence selftest [%s]: frame %d: the change to %dx was refused (%s)\n", name, f,
+                    k_ls_scale[f], err);
+            ok = 0;
+        } else if (memcmp(vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES) != 0) {
+            fprintf(stderr, "gpu coherence selftest [%s]: frame %d: the change to %dx wrote guest VRAM\n", name, f,
+                    k_ls_scale[f]);
+            ok = 0;
+        } else {
+            ok = ls_check(&ref[s_scale], f, f == 0, "after a change");
+        }
+    }
+    /* Refusals: a value there is no scale for, and a change that fails at each step it has. */
+    ok = ok && gegpu_set_render_scale(2, err, sizeof err);
+    if (ok && (gegpu_set_render_scale(0, err, sizeof err) || !err[0] || s_scale != 2 ||
+               gegpu_set_render_scale(GEGPU_RENDER_SCALE_MAX + 1, err, sizeof err) || !err[0] || s_scale != 2)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: a scale outside 1x to 4x was taken\n", name);
+        ok = 0;
+    }
+    for (int step = 1; ok; step++) {
+        const Target *a = target_find_by_fba(LS_A);
+        const VkImage img = a ? a->img : VK_NULL_HANDLE;
+        s_selftest_rescale_fail = step;
+        const int took = gegpu_set_render_scale(4, err, sizeof err);
+        const int steps = s_selftest_rescale_steps;
+        s_selftest_rescale_fail = 0;
+        if (took) {                          /* past the last step: this one went through */
+            if (steps >= step || steps < 10) {
+                fprintf(stderr, "gpu coherence selftest [%s]: a change took although step %d of %d failed\n", name,
+                        step, steps);
+                ok = 0;
+            }
+            break;
+        }
+        refusals++;
+        if (s_scale != 2 || !err[0] || !img || a->img != img || s_twin != twin) {
+            fprintf(stderr, "gpu coherence selftest [%s]: a change that failed at step %d left scale %d, reason '%s', "
+                    "A's image %s\n", name, step, s_scale, err, a && a->img == img ? "kept" : "replaced");
+            ok = 0;
+        }
+        /* The clear of T's frame-3 bytes is long applied: any later frame draws as its fixed run's. */
+        ok = ok && ls_check(&ref[2], 3 + step % (LS_FRAMES - 3), 0, "after a refused change");
+    }
+    ok = ok && ls_check(&ref[4], 5, 0, "after the refusals") && gegpu_set_render_scale(1, err, sizeof err);
+    uint64_t t = 0, z = 0;
+    if (ok && (!ls_end(&t, &z) || t != ref[1].t || z != ref[1].z)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: T's guest memory %s, Z's %s, after %d changes\n", name,
+                t == ref[1].t ? "is equal" : "DIFFERS", z == ref[1].z ? "is equal" : "DIFFERS", changes);
+        ok = 0;
+    }
+    ok = ok && ls_carry(&ref[4]) && ls_same_state() && ls_snapshot() && ls_wings();
+    if (ok && (s_depth32 != depth_float || s_ssaa != want_ssaa || s_cnt_twin_reseed ||
+               (s_ssaa > 1 && ace_effective()->ssaa != s_ssaa))) {
+        fprintf(stderr, "gpu coherence selftest [%s]: the run's parts changed: depth32 %d, ssaa %d (was %d), %lu twin "
+                "re-seeds\n", name, s_depth32, s_ssaa, want_ssaa, s_cnt_twin_reseed);
+        ok = 0;
+    }
+    free(vram);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (ok)
+        printf("gpu coherence selftest: PASS %-22s %d changes over %d frames, guest memory and every shown pixel equal "
+               "the fixed runs' at 1x to 4x, Fill's wings kept; %d failed changes refused, the old scale kept\n", name, changes,
+               LS_FRAMES, refusals);
     return ok;
 }
 
@@ -19198,7 +19906,7 @@ static int coherence_run_batch_state_elision(void) {
  * Failing before: tex_get filled s_tex[MAX_TEX], past the array, and counted MAX_TEX + 1.
  *
  * target-evict-pending: queued batches that sample a render target directly (its image and
- * descriptor set) are recorded before that target is freed: when it is the LRU target taken for a
+ * descriptor set) are recorded before that target's slot is replaced: when it is the LRU target taken for a
  * new framebuffer (target_slot_acquire, as a present of a buffer the renderer does not hold), and
  * when it is re-made at another stride (target_color_acquire). Failing before: the batches stayed
  * queued naming the freed set, to be recorded with it later.
@@ -20382,6 +21090,64 @@ static int tif_slots_empty(void) {
     return 1;
 }
 
+/* One real pipeline creation reported as taking `ns`; 1 when it was made. */
+static int pcs_create(uint64_t ns) {
+    const PipeKey key = { .cmask = 0xfu };
+    s_selftest_pipeline_create_ns = ns;
+    VkPipeline p = pipe_create(&key, 0);
+    if (p) vkDestroyPipeline(s_dev, p, NULL);
+    return p != VK_NULL_HANDLE;
+}
+
+/* pipeline-create-slow (#4076): a pipeline creation longer than a display period is said by name, once,
+ * and counted for the exit line; one of exactly a display period is not, nor one gegpu_init makes. After
+ * PIPE_SLOW_LINES lines the rest are only counted, and the last line says so. The time is injected, the
+ * creation is real. Failing before: none was said. */
+static int coherence_run_pipeline_create_slow(void) {
+    const char *name = "pipeline-create-slow";
+    static char log[4096];
+    const uint64_t period = (uint64_t)SR_DISPLAY_PERIOD_US * 1000u, slow_ns = 416000000u;
+    const unsigned long slow0 = s_pcache_slow;
+    const uint64_t slowest0 = s_pcache_slowest_ns;
+    TifCapture cap;
+    s_pcache_slow = 0;
+    int capturing = tif_capture_begin(&cap);
+    int made = pcs_create(period);
+    const unsigned long in_time = s_pcache_slow;
+    s_ready = 0;   /* as during gegpu_init */
+    made = pcs_create(slow_ns) && made;
+    s_ready = 1;
+    const unsigned long at_init = s_pcache_slow;
+    made = pcs_create(slow_ns) && made;
+    const unsigned long in_play = s_pcache_slow;
+    const int longest = s_pcache_slowest_ns >= slow_ns;
+    tif_capture_end(&cap, log, sizeof log);
+    const unsigned said = tif_count(log, "gegpu: creating a pipeline took ");
+    const unsigned named = tif_count(log, "took 416.0 ms, longer than a display period (16.7 ms)");
+    s_pcache_slow = PIPE_SLOW_LINES - 1u;
+    capturing = tif_capture_begin(&cap) && capturing;
+    made = pcs_create(slow_ns) && made;
+    made = pcs_create(slow_ns) && made;
+    tif_capture_end(&cap, log, sizeof log);
+    const unsigned long counted = s_pcache_slow;
+    const unsigned last = tif_count(log, "gegpu: creating a pipeline took ");
+    const unsigned ends = tif_count(log, "; later ones are only counted");
+    s_pcache_slow = slow0;
+    s_pcache_slowest_ns = slowest0;
+    if (!capturing || !made || in_time || at_init || in_play != 1u || !longest || said != 1u || named != 1u ||
+        counted != PIPE_SLOW_LINES + 1u || last != 1u || ends != 1u) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL log captured=%d, made=%d, counted slow: one period %lu, "
+                "during init %lu, then 416 ms in play %lu (want 0, 0, 1), longest kept=%d, lines %u, naming the time "
+                "%u (want 1, 1); at the limit of %u: counted %lu, lines %u, saying so %u (want %u, 1, 1)\n", name,
+                capturing, made, in_time, at_init, in_play, longest, said, named, PIPE_SLOW_LINES, counted, last, ends,
+                PIPE_SLOW_LINES + 1u);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s a creation in play longer than a display period was said once and "
+           "counted, and past %u lines only counted\n", name, PIPE_SLOW_LINES);
+    return 1;
+}
+
 /* target-image-fail (#3783): a render target, then a depth surface, whose image's memory cannot be
  * allocated (injected) for three primitives each, then two textures the same. Each primitive goes
  * to ge.c, and the next one tries again; no Vulkan object is left in a slot; a primitive with
@@ -20869,6 +21635,8 @@ static int coherence_run_near_end_texture_rows(void) {
  * 0x198000-0x198600 (near the end of VRAM: 208 rows), each tile textured from the one before.
  * Every target shares one depth surface (0x110000, as the title's). */
 #define TCH_ZBP 0x04110000u
+#define TCH_ZBP2 0x04154000u
+static uint32_t s_tch_zbp = TCH_ZBP;
 
 /* A clear-mode box at (x, y)-(x + 8, y + 8) of colour `raw` (8888) into the 512-stride target at
  * VRAM offset `fba`, scissored to (1, 1)-(x2, y2); then, when `tex_fba` is not ~0, a sprite at
@@ -20880,7 +21648,7 @@ static int tch_draw(uint32_t fba, int x2, int y2, int x, int y, uint32_t raw, ui
     s_ge->fbp = 0x04000000u | fba;
     s_ge->fbw = 512u;
     s_ge->fbfmt = 3u;
-    s_ge->zbp = TCH_ZBP;
+    s_ge->zbp = s_tch_zbp;
     s_ge->zbw = 512u;
     s_ge->scis_x1 = 1;
     s_ge->scis_y1 = 1;
@@ -21003,26 +21771,35 @@ static int coherence_run_tile_chain_cached(void) {
  * three frames. Every switch then evicts one: slower, but each evicted target's pixels reach guest
  * VRAM first and the next use seeds from them, so every frame's boxes stay, and a guest read sees
  * each target's last box. Targets 0x10000 apart (32 rows of a 512-pixel 8888 stride) overlap as
- * LittleBigPlanet's do, and their boxes do not. */
-static int coherence_run_tile_chain_evict(void) {
-    const char *name = "tile-chain-evict";
+ * LittleBigPlanet's do, and their boxes do not. An eviction reuses the slot (#3752): no target is made
+ * once the cache is full, none waits for the GPU to retire an object, and only the
+ * evicted targets are written back, once each. With `two_depths` neighbouring targets draw with different depth surfaces, so
+ * each eviction also moves its slot to the other one and makes its framebuffer again. Failing before:
+ * each eviction drained the GPU and made a target, image and all. */
+static int coherence_run_tile_chain_evict(int two_depths) {
+    const char *name = two_depths ? "tile-chain-evict-depths" : "tile-chain-evict";
     const uint32_t n = (uint32_t)MAX_TGT + 1u, frames = 3u;
     coherence_reset_targets();
     coherence_reset_depths();
     memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
     GeState saved = *s_ge;
-    const unsigned long made0 = s_cnt_target_made, rb0 = s_cnt_readback;
+    const unsigned long made0 = s_cnt_target_made, rb0 = s_cnt_readback, evicted0 = s_cnt_target_evicted;
+    const uint64_t waits0 = s_replay_stats.boundary[GEGPU_BOUNDARY_LIFETIME].waits;
     int ok = 1;
     uint32_t bad_k = 0, bad_f = 0, got = 0, want = 0, at = 0;
     for (uint32_t f = 0; ok && f < frames; f++) {
         /* each frame draws its box beside the earlier frames' (x = 10 + 12 f), so a lost one shows */
         for (uint32_t k = 0; ok && k < n; k++) {
+            s_tch_zbp = two_depths && (k & 1u) ? TCH_ZBP2 : TCH_ZBP;
             ok = tch_draw(k * 0x10000u, 479, 271, 10 + 12 * (int)f, 10, tch_colour(k, f), ~0u);
             if (!ok) { bad_k = k; bad_f = f; }
         }
         ok = ok && submit_pending();
     }
     const unsigned long made = s_cnt_target_made - made0, readbacks = s_cnt_readback - rb0;
+    const unsigned long evicted = s_cnt_target_evicted - evicted0, want_evicted = n * frames - (uint32_t)MAX_TGT;
+    const uint64_t waits = s_replay_stats.boundary[GEGPU_BOUNDARY_LIFETIME].waits - waits0;
+    s_tch_zbp = TCH_ZBP;
     for (uint32_t k = 0; ok && k < n; k++) {
         for (uint32_t f = 0; ok && f < frames; f++) {
             at = 0x04000000u | (k * 0x10000u + (14u * 512u + 14u + 12u * f) * 4u);
@@ -21034,7 +21811,8 @@ static int coherence_run_tile_chain_evict(void) {
     *s_ge = saved;
     coherence_reset_targets();
     coherence_reset_depths();
-    if (!ok || made <= n || !readbacks) {
+    if (!ok || made != (unsigned long)MAX_TGT || evicted != want_evicted || waits ||
+        readbacks != evicted) {
         if (!ok && bad_f < frames)
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL frame %u target %u: the GPU did not draw it\n",
                     name, bad_f, bad_k);
@@ -21043,12 +21821,106 @@ static int coherence_run_tile_chain_evict(void) {
                     "0x%08x, want 0x%08x -- an evicted target's pixels were lost\n", name, bad_k,
                     bad_f - frames, at, got, want);
         else
-            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u targets over %u frames: made %lu, write-backs "
-                    "%lu (want more than %u, and some: the cache must evict)\n", name, n, frames, made, readbacks, n);
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u targets over %u frames: made %lu, evicted in "
+                    "place %lu, waits to retire objects %llu, write-backs %lu (want %d, %lu, 0, %lu)%s\n", name,
+                    n, frames, made, evicted, (unsigned long long)waits, readbacks, MAX_TGT, want_evicted, want_evicted,
+                    made > (unsigned long)MAX_TGT ? " -- an eviction frees its target and makes another" : "");
         return 0;
     }
-    printf("gpu coherence selftest: PASS %s %u targets over %u frames evicted (made %lu, write-backs %lu) and "
-           "every frame's box reached guest VRAM\n", name, n, frames, made, readbacks);
+    printf("gpu coherence selftest: PASS %s %u targets over %u frames took %lu slots in place (made %lu, "
+           "write-backs %lu, no wait to retire an object) and every frame's box reached guest VRAM\n", name, n,
+           frames, evicted, made, readbacks);
+    return 1;
+}
+
+/* fb-retire-full (#3752): one target moves between two depth surfaces at every draw, and nothing reads it,
+ * so its framebuffers are given up while the recording that uses them is open or on the GPU. The retired
+ * list fills before that recording is full (SUBMIT_BATCH_MAX ops), and then waits: only then, not at each
+ * move, and every box is drawn. Under the validation layer a framebuffer destroyed too early, by a list
+ * that does not wait or does not count the open recording, fails the leg. */
+static int coherence_run_fb_retire_full(void) {
+    const char *name = "fb-retire-full";
+    const uint32_t moves = 200u, per_row = 40u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    const uint64_t waits0 = s_replay_stats.boundary[GEGPU_BOUNDARY_LIFETIME].waits;
+    int ok = 1, held = 0;
+    uint32_t bad = 0, got = 0;
+    for (uint32_t i = 0; ok && i < moves; i++) {
+        s_tch_zbp = i & 1u ? TCH_ZBP2 : TCH_ZBP;
+        ok = tch_draw(0u, 479, 271, 10 + 11 * (int)(i % per_row), 10 + 11 * (int)(i / per_row), tch_colour(i, i), ~0u);
+        bad = i;
+        if (s_fb_retired_n > held) held = s_fb_retired_n;
+    }
+    ok = ok && submit_pending();
+    s_tch_zbp = TCH_ZBP;
+    const uint64_t waits = s_replay_stats.boundary[GEGPU_BOUNDARY_LIFETIME].waits - waits0;
+    const int drawn = ok;
+    for (uint32_t i = 0; ok && i < moves; i++) {
+        got = MEM_R32(0x04000000u + ((14u + 11u * (i / per_row)) * 512u + 14u + 11u * (i % per_row)) * 4u);
+        bad = i;
+        ok = got == tch_colour(i, i);
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || held <= FB_RETIRE_MAX - 4 || held > FB_RETIRE_MAX || !waits || waits > moves / 8u) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s box %u (pixel 0x%08x, want 0x%08x); at most %d of %d "
+                "framebuffers retired at once (want more than %d), %llu waits (want 1 to %u)\n", name,
+                !drawn ? "not drawn:" : !ok ? "wrong:" : "last", bad, got, tch_colour(bad, bad), held, FB_RETIRE_MAX,
+                FB_RETIRE_MAX - 4, (unsigned long long)waits, moves / 8u);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s %u moves between depth surfaces held up to %d framebuffers, waited %llu "
+           "times and drew every box\n", name, moves, held, (unsigned long long)waits);
+    return 1;
+}
+
+/* target-evict-source (#3752): the draw that evicts a target may sample it. The cache is full, X its
+ * least recently used target, and the last draw sampled X's image into another target. The same draw
+ * state, sent to a framebuffer the renderer does not hold, takes X's slot: X's pixels must come from
+ * guest VRAM, where the eviction wrote them, and not from the slot's image, which is now the draw's
+ * own destination. Failing before: the state template did not hold the framebuffer address, so the
+ * draw kept the binding to X's image. */
+static int coherence_run_target_evict_source(void) {
+    const char *name = "target-evict-source";
+    const uint32_t x_raw = tch_colour(1, 1), last = (uint32_t)MAX_TGT - 1u, fresh = (uint32_t)MAX_TGT * 0x10000u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    int ok = 1;
+    for (uint32_t k = 0; ok && k <= last; k++)
+        ok = tch_draw(k * 0x10000u, 126, 126, 10, 10, k ? tch_colour(k, 0) : x_raw, k == last ? 0u : ~0u);
+    const Target *x = target_find_by_fba(0u);
+    int bound = 0;
+    for (uint32_t i = 0; ok && i < s_nbatch; i++) if (s_batch[i].tsrc && s_batch[i].tsrc == x) bound = 1;
+    /* the state is still the textured sprite's: send it to a new framebuffer */
+    s_ge->fbp = 0x04000000u | fresh;
+    ge_state_note_external_write();
+    GeVtx t0 = { 40.0f, 40.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 255, 255, 255, 255 };
+    GeVtx t1 = t0;
+    t1.x = 56.0f; t1.y = 56.0f; t1.u = 16.0f; t1.v = 16.0f;
+    ok = ok && bound && hook_sprite(&t0, &t1, 0) == 1;
+    const Target *evicted = target_find_by_fba(0u);
+    int self = 0;
+    for (uint32_t i = 0; ok && i < s_nbatch; i++) if (s_batch[i].tsrc && s_batch[i].tsrc == s_cur) self = 1;
+    if (self) batches_reset();   /* never record a pass that samples its own attachment */
+    /* X's box is at 10..17, drawn by the sprite's texel (12, 12) at pixel (52, 52); RGB only */
+    const uint32_t got = ok && !self ? MEM_R32(0x04000000u | (fresh + (52u * 512u + 52u) * 4u)) & 0x00FFFFFFu : 0u;
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || evicted || self || got != (x_raw & 0x00FFFFFFu)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL drawn=%d, X bound before=%d, X evicted=%d, pixel 0x%06x "
+                "(want 0x%06x)%s\n", name, ok, bound, !evicted, got, x_raw & 0x00FFFFFFu,
+                self ? " -- the draw samples the slot it draws into" : "");
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s the draw that took its texture's slot read the texture from guest "
+           "VRAM\n", name);
     return 1;
 }
 
@@ -21402,6 +22274,79 @@ static int coherence_run_tex_make_fail(void) {
     return 1;
 }
 
+static int coherence_run_shutdown_diagnostics(void) {
+    const char *stats = getenv("SR_GPU_STATS");
+    const int enabled = stats && strcmp(stats, "1") == 0;
+    TifCapture capture;
+    char log[4096];
+    if (!tif_capture_begin(&capture)) return 0;
+    s_fallback_sw_prims[GEGPU_FALLBACK_STENCIL] = 90;
+    s_fallback_sw_prims[GEGPU_FALLBACK_COLOR_TEST] = 2;
+    s_replay_stats.fallback_readbacks[GEGPU_FALLBACK_COLOR_TEST] = 1;
+    s_ctest_sw_prims[GEGPU_CTEST_GOURAUD] = 1;
+    s_ctest_sw_prims[GEGPU_CTEST_FOG] = 1;
+    s_replay_stats.color_test_readbacks[GEGPU_CTEST_FOG] = 1;
+    s_cnt_fallback_refused = 5;
+    s_cnt_target_failed = 6;
+    s_cnt_past_vram_end = 7;
+    gegpu_shutdown();
+    tif_capture_end(&capture, log, sizeof log);
+    if (!enabled) {
+        if (strstr(log, "GEGPU_FALLBACK_SUMMARY ")) {
+            fprintf(stderr, "gpu coherence selftest: FAIL fallback summary with stats disabled\n");
+            return 0;
+        }
+        puts("gpu coherence selftest: PASS fallback summary stays off with only GPU logging");
+        return 1;
+    }
+    const char *color = strstr(log, "reason=color_test sw_prims=2 readbacks=1 estimated_us=3248");
+    const char *stencil = strstr(log, "reason=stencil sw_prims=90 readbacks=0 estimated_us=2160");
+    const char *fog = strstr(log, "color_test_cause=fog sw_prims=1 readbacks=1 estimated_us=3224");
+    const char *gouraud = strstr(log, "color_test_cause=gouraud sw_prims=1 readbacks=0 estimated_us=24");
+    if (tif_count(log, "GEGPU_FALLBACK_SUMMARY ") != 5u || !color || !stencil || color >= stencil ||
+        !fog || !gouraud || fog >= gouraud ||
+        !strstr(log, "GEGPU_FALLBACK_SUMMARY refused=5 target_failed=6 past_vram_end=7\n")) {
+        fprintf(stderr, "gpu coherence selftest: FAIL shutdown fallback summary or cost order\n");
+        return 0;
+    }
+    puts("gpu coherence selftest: PASS shutdown fallback summary in descending cost order");
+    return 1;
+}
+
+static int coherence_run_image_failure_restart(void) {
+    for (int run = 0; run < 2; run++) {
+        TifCapture capture;
+        char log[4096];
+        if (!tif_capture_begin(&capture)) return 0;
+        int failed = 1;
+        for (int try = 0; try < 2; try++) {
+            VkImage img = VK_NULL_HANDLE;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            s_selftest_alloc_fail = 1;
+            if (make_image_levels(8, 8, 1, VK_FORMAT_R8G8B8A8_UNORM,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT, &img, &mem)) {
+                vkDestroyImage(s_dev, img, NULL);
+                vkFreeMemory(s_dev, mem, NULL);
+                failed = 0;
+            }
+            const ImageFail fail = { "vkAllocateMemory", VK_ERROR_OUT_OF_DEVICE_MEMORY };
+            target_image_failed(0, AUD_X, &fail);
+        }
+        s_selftest_alloc_fail = 0;
+        gegpu_shutdown();
+        tif_capture_end(&capture, log, sizeof log);
+        if (!failed || tif_count(log, "an image could not be made") != 1u ||
+            tif_count(log, "gegpu: the render target at VRAM offset") != 1u ||
+            !strstr(log, "past-vram-end=0 image-failed=4\n")) {
+            fprintf(stderr, "gpu coherence selftest: FAIL image-only warning/count on run %d\n", run + 1);
+            return 0;
+        }
+        if (run == 0 && !gegpu_init()) return 0;
+    }
+    puts("gpu coherence selftest: PASS image-only warning and count restart");
+    return 1;
+}
+
 static int coherence_selftest_cases(void) {
     /* SR_GPU_COHERENCE_CASE=scaled-upload (the harness's --case) runs that case alone, as the
      * recipe does at render scales 2 and 4: the other fixtures expect 1x pixels (a filtered sample
@@ -21471,6 +22416,8 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "fallback-counts") == 0) return coherence_run_fallback_counts();
         if (strcmp(only, "fallback-notice") == 0) return coherence_run_fallback_notice();
         if (strcmp(only, "host-depth") == 0) return coherence_run_host_depth();
+        if (strcmp(only, "live-scale") == 0) return coherence_run_live_scale();
+        if (strcmp(only, "live-scale-ref") == 0) return coherence_run_live_scale_ref();
         if (strcmp(only, "wide-raster") == 0) return coherence_run_wide_raster();
         if (strncmp(only, "ngef-", 5) == 0) return coherence_run_ngef_ram(only);
         if (strcmp(only, "movie-texture") == 0) return coherence_run_movie_texture();
@@ -21504,14 +22451,20 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "near-end-containment") == 0) return coherence_run_near_end_containment();
         if (strcmp(only, "near-end-texture-rows") == 0) return coherence_run_near_end_texture_rows();
         if (strcmp(only, "tile-chain-cached") == 0) return coherence_run_tile_chain_cached();
-        if (strcmp(only, "tile-chain-evict") == 0) return coherence_run_tile_chain_evict();
+        if (strcmp(only, "tile-chain-evict") == 0) return coherence_run_tile_chain_evict(0);
+        if (strcmp(only, "tile-chain-evict-depths") == 0) return coherence_run_tile_chain_evict(1);
+        if (strcmp(only, "fb-retire-full") == 0) return coherence_run_fb_retire_full();
+        if (strcmp(only, "target-evict-source") == 0) return coherence_run_target_evict_source();
         if (strcmp(only, "tile-box-margin") == 0) return coherence_run_tile_box_margin();
         if (strcmp(only, "tile-present-commit") == 0) return coherence_run_tile_present_commit();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
         if (strcmp(only, "write-back-order") == 0) return coherence_run_write_back_order();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
+        if (strcmp(only, "shutdown-diagnostics") == 0) return coherence_run_shutdown_diagnostics();
+        if (strcmp(only, "image-failure-restart") == 0) return coherence_run_image_failure_restart();
         if (strcmp(only, "pcache-shader-set") == 0) return coherence_run_pcache_shader_set();
+        if (strcmp(only, "pipeline-create-slow") == 0) return coherence_run_pipeline_create_slow();
         if (strcmp(only, "pipe-index") == 0) return coherence_run_pipe_index();
         fprintf(stderr, "gpu coherence selftest: unknown SR_GPU_COHERENCE_CASE '%s'\n", only);
         return 0;
@@ -21582,6 +22535,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_fallback_zbp_moved()) ok = 0;
     if (!coherence_run_target_fail_handover()) ok = 0;
     if (!coherence_run_target_image_fail()) ok = 0;
+    if (!coherence_run_pipeline_create_slow()) ok = 0;
     if (!coherence_run_target_near_vram_end()) ok = 0;
     if (!coherence_run_near_end_upload_clip()) ok = 0;
     if (!coherence_run_near_end_readback_clamp()) ok = 0;
@@ -21590,7 +22544,10 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_near_end_containment()) ok = 0;
     if (!coherence_run_near_end_texture_rows()) ok = 0;
     if (!coherence_run_tile_chain_cached()) ok = 0;
-    if (!coherence_run_tile_chain_evict()) ok = 0;
+    if (!coherence_run_tile_chain_evict(0)) ok = 0;
+    if (!coherence_run_tile_chain_evict(1)) ok = 0;
+    if (!coherence_run_fb_retire_full()) ok = 0;
+    if (!coherence_run_target_evict_source()) ok = 0;
     if (!coherence_run_tile_box_margin()) ok = 0;
     if (!coherence_run_tile_present_commit()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;
@@ -21946,6 +22903,65 @@ static int coherence_run_ace_hud(void) {
     return ok;
 }
 
+/* An evicted target's slot keeps the depth surface it drew with (#3752), and Ace smooth motion must not
+ * take it as the depth of the next target there. The cache is full of targets drawn with depth writes; a
+ * picture only the CPU wrote is presented, which takes a slot without a GE draw: no depth is handed on.
+ * The frame the depth belongs to is presented next and gets it, and so does the slot's new target once a
+ * draw at its address writes depth. Failing before: the CPU's picture took the depth, and that frame
+ * then had none. */
+static int coherence_run_ace_hud_evicted(void) {
+    const uint32_t zbp = 0x041A0000u, cpu = 0x04000000u | (uint32_t)MAX_TGT * 0x10000u;
+    const uint32_t last = cpu - 0x10000u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    sr_gpu_vram_dirty(0x04000000u, GEGPU_VRAM_BYTES);
+    ace_hud_enable(1);
+    sdl3vk_set_show_pass(ace_hud_cell_show);
+    int ok = g_ace_hud_on;
+    for (uint32_t k = 0; ok && k < (uint32_t)MAX_TGT; k++) {
+        ahc_state(0x04000000u | k * 0x10000u, zbp, 1);
+        s_ge->clear = 1;
+        s_ge->clear_mode = 0x501u;              /* colour and depth */
+        ok = ahc_sprite(10.0f, 10.0f, 20.0f, 20.0f, 0xFF332211u) && submit_pending();
+    }
+    const Target *t = target_find_by_fba(last & 0x00FFFFFFu);
+    const VkImage depth = t && t->dep ? t->dep->img : VK_NULL_HANDLE;
+    ok = ok && depth;
+    coherence_fill_raw(SR_HOST(cpu), 512u * FB_H, 4u, coherence_g1(3u));
+    sr_gpu_vram_dirty(cpu, 512u * FB_H * 4u);
+    const unsigned long evicted0 = s_cnt_target_evicted;
+    int pr = ok ? gegpu_present(cpu, 3, 512u) : -1;   /* ahc_present needs the target held before */
+    ok = ok && pr == GEGPU_PRESENT_SHOWN && s_cnt_target_evicted == evicted0 + 1u;
+    const int taken = s_ahc.depth != VK_NULL_HANDLE;
+    AceSmoothAuxStats st;
+    memset(&st, 0, sizeof(st));
+    ace_hud_stats(&st);
+    ok = ok && ahc_present(last, "the last frame drawn");
+    const int kept = s_ahc.depth == depth;
+    ahc_state(cpu, zbp, 1);
+    s_ge->clear = 1;
+    s_ge->clear_mode = 0x501u;
+    ok = ok && ahc_sprite(10.0f, 10.0f, 20.0f, 20.0f, 0xFF332211u) && submit_pending();
+    s_ge->clear = 0;
+    s_ge->clear_mode = 0;
+    ok = ok && ahc_present(cpu, "the evicted slot, drawn");
+    const int drawn = s_ahc.depth == depth;
+    if (!ok || taken || st.frames_depth || st.frames_depth_none != 1u || !kept || !drawn) {
+        fprintf(stderr, "gpu snapshot sync selftest [ace-hud-evicted]: ran=%d present %d; a picture the CPU wrote "
+                        "took a depth=%d (frames with depth %llu, with none %llu; want 0, 0, 1); its own frame "
+                        "got it=%d, a frame drawn in the slot got it=%d (want 1, 1)\n", ok, pr, taken,
+                (unsigned long long)st.frames_depth, (unsigned long long)st.frames_depth_none, kept, drawn);
+        ok = 0;
+    }
+    sdl3vk_set_show_pass(NULL);
+    ace_hud_enable(0);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (ok) printf("gpu snapshot sync selftest: ace_hud_no_depth_from_an_evicted_target\n");
+    return ok;
+}
+
 int gegpu_snapshot_sync_selftest(void) {
     const uint32_t fba = 0x00140000u;
     const uint32_t base = 0x04000000u | fba;
@@ -22126,7 +23142,7 @@ int gegpu_snapshot_sync_selftest(void) {
     }
     printf("gpu snapshot sync selftest: present_shown_stays_1\n");
     coherence_reset_targets();
-    return coherence_run_ace_hud();
+    return coherence_run_ace_hud() && coherence_run_ace_hud_evicted();
 }
 
 /* With the host twin on (#2050), every case above also checks it: no twin may have been found

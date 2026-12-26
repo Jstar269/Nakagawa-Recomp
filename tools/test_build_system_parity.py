@@ -699,6 +699,14 @@ class BuildSystemParityTests(unittest.TestCase):
         self.assertIn("target_compile_definitions(test_disc_expand PRIVATE NK_TEST_WRAP_LOCK_RELEASE)",
                       guarded.group(1))
         self.assertNotIn("--wrap=nk_platform_file_lock_release", outside)
+        # So do the flush wraps (a flush that fails fails the import).
+        self.assertIn("-DNK_TEST_WRAP_SYNC -Wl,--wrap=nk_platform_sync_file -Wl,--wrap=nk_platform_sync_dir",
+                      choice.group(2))
+        self.assertNotIn("nk_platform_sync", choice.group(1))
+        self.assertIn("target_compile_definitions(test_disc_expand PRIVATE NK_TEST_WRAP_SYNC)", guarded.group(1))
+        for name in ("nk_platform_sync_file", "nk_platform_sync_dir"):
+            self.assertIn(f'"-Wl,--wrap={name}"', guarded.group(1))
+            self.assertNotIn(f"--wrap={name}", outside)
 
     def test_nk_zip_fread_wrap_is_conditional_in_both(self) -> None:
         """test_nk_zip counts the reads of its nested-header archive by wrapping fread, which
