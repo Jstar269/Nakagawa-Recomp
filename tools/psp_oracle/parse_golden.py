@@ -2903,9 +2903,10 @@ CPU_EDGES_ROWS = (
 )
 _register_campaign_probe("cpu-edges", "PSP-CPU-EDGES-001", CPU_EDGES_ROWS)
 
-# cpu-costs (285), thread-costs (286) and scratch-costs (287), probe_hle_issues.c: #6092's costs, each
+# cpu-costs (285), thread-costs (286), scratch-costs (287) and wait-kinds (288), probe_hle_issues.c: #6092's costs, each
 # cell at 222 and at 333 MHz. A cost row has the smallest, middle and largest of 15 readings, the units
-# in one reading and one more word; in delay-* and timeout-* rows the readings are microseconds.
+# in one reading and one more word; in the rows of delays, timeouts, alarms and VTimers the readings are
+# microseconds.
 CPU_COSTS_CELLS = (
     "empty", "empty-cold", "empty-dirty", "empty-cold-code", "nop", "addu-chain", "mult", "mult-mflo-chain",
     "mult-4nop-mflo", "madd", "div-small-mflo", "divu-large-mflo", "div-32nop-mflo", "div-40nop-mflo", "clz",
@@ -2936,6 +2937,14 @@ THREAD_COSTS_CELLS = (
     *(f"{kind}-{us}" for kind in ("delay", "timeout") for us in COSTS_DELAYS_US),
 )
 
+WAIT_KINDS_CELLS = (
+    "empty",
+    *(f"{kind}-{us}" for kind in (
+        "delay", "delay-cb", "delay-clock", "delay-clock-cb", "timeout-sema", "timeout-event", "timeout-mbx",
+        "timeout-thread", "alarm", "vtimer") for us in (10, 500)),
+    "switch-sema", "switch-sema-no-limit",
+)
+
 
 def _costs_rows(cells: tuple[str, ...], thread: str = "") -> tuple[tuple[str, int], ...]:
     """The rows of one cost case; `thread` names the row that ends each clock's scratchpad thread."""
@@ -2951,9 +2960,11 @@ def _costs_rows(cells: tuple[str, ...], thread: str = "") -> tuple[tuple[str, in
 CPU_COSTS_ROWS = _costs_rows(CPU_COSTS_CELLS)
 THREAD_COSTS_ROWS = _costs_rows(THREAD_COSTS_CELLS)
 SCRATCH_COSTS_ROWS = _costs_rows(SCRATCH_COSTS_CELLS, "scratch-thread")
+WAIT_KINDS_ROWS = _costs_rows(WAIT_KINDS_CELLS)
 _register_campaign_probe("cpu-costs", "PSP-CPU-COSTS-001", CPU_COSTS_ROWS)
 _register_campaign_probe("thread-costs", "PSP-THREAD-COSTS-001", THREAD_COSTS_ROWS)
 _register_campaign_probe("scratch-costs", "PSP-CPU-COSTS-002", SCRATCH_COSTS_ROWS)
+_register_campaign_probe("wait-kinds", "PSP-WAIT-KINDS-001", WAIT_KINDS_ROWS)
 # intr-cause (120, probe_hle_issues.c): the #325 COP0 interrupt state. Every row is emitted
 # on every run, so the stream is fixed-shape: four snapshots with interrupts enabled, then per
 # pass 25 snapshots 1 ms apart inside a sceKernelCpuSuspendIntr window, one snapshot 200 us
@@ -4320,7 +4331,7 @@ HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause
                                    "vfpu-funnel", "vfpu-sort", "vfpu-unmodeled", "vfpu-quad-wb", "vfpu-convert", "vfpu-cc-cmov", "vfpu-vus2i", "vfpu-basic-arith",
                                    "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload",
                                    "hle-io-open-cells", "cpu-edges", "cpu-costs", "thread-costs",
-                                   "scratch-costs",
+                                   "scratch-costs", "wait-kinds",
                                    "hle-module-nostart", "vfpu-wide-dot-matrix",
                                    "vfpu-mfv-mtv", "vfpu-constants", "vfpu-round-sep",
                                    "vfpu-prefix-state",

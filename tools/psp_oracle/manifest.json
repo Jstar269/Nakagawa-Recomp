@@ -9061,6 +9061,22 @@
       "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
     },
     {
+      "id": "PSP-WAIT-KINDS-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 288. How long delays with callbacks or a system clock, timed waits for an event flag, a message box and a thread's end, alarms and VTimer handlers take for 10 and 500 microseconds, and a semaphore round trip with and without a limit, at 222 and 333 MHz. No run is recorded.",
+      "group": "cpu",
+      "source": "tests/fixtures/psp_oracle/probe_hle_issues.c",
+      "prx": "wait_kinds.prx",
+      "apis": ["kuKernelCall", "sceKernelDelayThread", "sceKernelDelayThreadCB", "sceKernelDelaySysClockThread", "sceKernelDelaySysClockThreadCB", "sceKernelCreateSema", "sceKernelDeleteSema", "sceKernelSignalSema", "sceKernelWaitSema", "sceKernelCreateEventFlag", "sceKernelDeleteEventFlag", "sceKernelWaitEventFlag", "sceKernelCreateMbx", "sceKernelDeleteMbx", "sceKernelReceiveMbx", "sceKernelSetAlarm", "sceKernelCancelAlarm", "sceKernelCreateVTimer", "sceKernelStartVTimer", "sceKernelGetVTimerTime", "sceKernelSetVTimerHandler", "sceKernelStopVTimer", "sceKernelDeleteVTimer", "sceKernelCreateThread", "sceKernelStartThread", "sceKernelSleepThread", "sceKernelWakeupThread", "sceKernelWaitThreadEnd", "sceKernelDeleteThread", "sceKernelTerminateDeleteThread", "sceKernelGetSystemTimeLow", "scePowerGetCpuClockFrequencyInt", "scePowerGetBusClockFrequencyInt", "scePowerSetClockFrequency"],
+      "diagnostic_case_ids": ["wait-kinds"],
+      "case_ids": ["clock-*", "cost-222-*", "cost-333-*"],
+      "invariant": "Fixed-shape records of numbers; kernel mode only reads COP0 Count; the main thread waits for nothing without a limit, and the objects are the probe's own and deleted; the CPU clock is restored.",
+      "issues": [6092],
+      "risk": "low; the probe's own threads and objects only, two handlers that read the time and end; no interrupt is suspended",
+      "reset": "one PRX launch; a Nakagawa Link restart before the next launch"
+    },
+    {
       "id": "PSP-HLE-NICKNAME-001",
       "status": "implemented",
       "hardware_evidence": "MEASURED",

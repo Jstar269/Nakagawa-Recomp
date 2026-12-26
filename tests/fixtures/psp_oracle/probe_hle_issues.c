@@ -119,6 +119,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_CPU_COSTS 285
 #define HLE_CASE_THREAD_COSTS 286
 #define HLE_CASE_SCRATCH_COSTS 287
+#define HLE_CASE_WAIT_KINDS 288
 #define HLE_CASE_NULL_CODE_REGISTRATION 128
 #define HLE_CASE_NULL_THREAD_INVOCATION 129
 #define HLE_CASE_NULL_CALLBACK_INVOCATION 130
@@ -219,6 +220,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "scratch-costs"
 #define HLE_TEST_ID "PSP-CPU-COSTS-002"
 #define HLE_LOG "host0:/scratch_costs_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_WAIT_KINDS
+#define HLE_CAMPAIGN_ID "wait-kinds"
+#define HLE_TEST_ID "PSP-WAIT-KINDS-001"
+#define HLE_LOG "host0:/wait_kinds_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_NULL_CODE_REGISTRATION
 #define HLE_CAMPAIGN_ID "null-code-registration"
 #define HLE_TEST_ID "PSP-NULLCODE-001"
@@ -6237,9 +6242,9 @@ static int hle_run(void)
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS || PSP_ORACLE_CASE == HLE_CASE_THREAD_COSTS || \
-    PSP_ORACLE_CASE == HLE_CASE_SCRATCH_COSTS
+    PSP_ORACLE_CASE == HLE_CASE_SCRATCH_COSTS || PSP_ORACLE_CASE == HLE_CASE_WAIT_KINDS
 
-/* PSP-CPU-COSTS-001, PSP-CPU-COSTS-002 and PSP-THREAD-COSTS-001 (#6092): what things cost on the console, in CPU cycles
+/* PSP-CPU-COSTS-001, PSP-CPU-COSTS-002, PSP-THREAD-COSTS-001 and PSP-WAIT-KINDS-001 (#6092): what things cost on the console, in CPU cycles
    from COP0 Count (one a cycle, PSP-CPU-EDGES-001), at 222/111 and at 333/166 MHz. PSP-CPU-TIMING-001
    has the independent integer, FPU and VFPU instructions, the cache hits, the streamed misses and six
    API calls at 333 MHz; nothing of that is repeated but two rows that tie the two methods together.
@@ -6334,7 +6339,7 @@ static int hle_run(void)
     return restored;
 }
 
-#if PSP_ORACLE_CASE != HLE_CASE_THREAD_COSTS
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS || PSP_ORACLE_CASE == HLE_CASE_SCRATCH_COSTS
 
 #define CC_LINE 64u
 #define CC_LINES 128u           /* lines a cold walk visits: 8 KiB, half of the data cache */
@@ -6812,7 +6817,7 @@ static void cc_measure_all(void)
 
 #endif /* HLE_CASE_CPU_COSTS */
 
-#else /* HLE_CASE_THREAD_COSTS */
+#elif PSP_ORACLE_CASE == HLE_CASE_THREAD_COSTS
 
 /* Two threads that hand the CPU to each other, a thread's whole life, and how long a delay and a
    timed-out wait really take. Every wait has a limit; the partner is asked to end and, when it does
@@ -6977,9 +6982,228 @@ static void cc_measure_all(void)
     ct_delays();
 }
 
+#else /* HLE_CASE_WAIT_KINDS */
+
+/* PSP-WAIT-KINDS-001: do the other ways to wait follow the rule thread-costs found for sceKernelDelayThread
+   and a timed semaphore wait? Each is asked for 10 and for 500 microseconds, with those two again beside
+   them; an alarm and a VTimer handler are set as far ahead. Then a semaphore round trip between two threads
+   whose waits have a limit, and one whose waits have none.
+   The main thread waits for nothing without a limit. The waits without one are made by two threads of the
+   probe's own, a fixed number of times, and the main thread ends them when they take longer than two
+   seconds. The two handlers read the system time and return 0, which ends the alarm and the VTimer's
+   series. No interrupt is suspended. */
+#define WK_ROUNDS 32u
+#define WK_LIMIT_US 200000u
+#define WK_HANDLER_US 3000u     /* how long a reading waits for its handler, by delay */
+#define WK_WAIT_TIMEOUT 0x800201a8u
+
+enum { WK_DELAY, WK_DELAY_CB, WK_DELAY_CLOCK, WK_DELAY_CLOCK_CB, WK_SEMA, WK_EVENT, WK_MBX, WK_THREAD,
+       WK_ALARM, WK_VTIMER, WK_KINDS };
+static const char *const k_wk_names[WK_KINDS] = {
+    "delay", "delay-cb", "delay-clock", "delay-clock-cb", "timeout-sema", "timeout-event", "timeout-mbx",
+    "timeout-thread", "alarm", "vtimer",
+};
+
+static SceUID s_wk_sema = -1, s_wk_event = -1, s_wk_mbx = -1, s_wk_sleeper = -1, s_wk_vtimer = -1;
+static volatile uint32_t s_wk_fired, s_wk_fired_at;
+
+static SceUInt wk_alarm(void *common)
+{
+    (void)common;
+    s_wk_fired_at = sceKernelGetSystemTimeLow();
+    s_wk_fired++;
+    return 0u;
+}
+
+static SceUInt wk_vtimer(SceUID uid, SceKernelSysClock *due, SceKernelSysClock *now, void *common)
+{
+    (void)uid;
+    (void)due;
+    (void)now;
+    return wk_alarm(common);
+}
+
+/* Sleeps until it is woken, then ends. */
+static int wk_sleeper(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    (void)sceKernelSleepThread();
+    return 0;
+}
+
+/* One wait of `us`: microseconds from before the call to after it, or to the handler. `code` is what the
+   call returned, or for a handler how often it ran. */
+static uint32_t wk_reading(int kind, uint32_t us, uint32_t *code)
+{
+    SceUInt timeout = us;
+    SceKernelSysClock clock = {us, 0u};
+    u32 bits = 0u;
+    void *message = NULL;
+    int rc = -1;
+    s_wk_fired = 0u;
+    if (kind == WK_ALARM || kind == WK_VTIMER) {
+        SceUID alarm = -1;
+        const uint32_t start = sceKernelGetSystemTimeLow();
+        if (kind == WK_ALARM) {
+            alarm = sceKernelSetAlarm(us, wk_alarm, NULL);
+        } else if (sceKernelGetVTimerTime(s_wk_vtimer, &clock) >= 0) {
+            /* The probe's VTimer started less than a minute ago: the low word does not wrap. */
+            clock.low += us;
+            (void)sceKernelSetVTimerHandler(s_wk_vtimer, &clock, wk_vtimer, NULL);
+        }
+        (void)sceKernelDelayThread(WK_HANDLER_US);
+        if (alarm >= 0 && !s_wk_fired) (void)sceKernelCancelAlarm(alarm);
+        *code = s_wk_fired;
+        return s_wk_fired ? s_wk_fired_at - start : HLE_SENTINEL;
+    }
+    const uint32_t start = sceKernelGetSystemTimeLow();
+    switch (kind) {
+        case WK_DELAY: rc = sceKernelDelayThread(us); break;
+        case WK_DELAY_CB: rc = sceKernelDelayThreadCB(us); break;
+        case WK_DELAY_CLOCK: rc = sceKernelDelaySysClockThread(&clock); break;
+        case WK_DELAY_CLOCK_CB: rc = sceKernelDelaySysClockThreadCB(&clock); break;
+        case WK_SEMA: rc = sceKernelWaitSema(s_wk_sema, 1, &timeout); break;
+        case WK_EVENT: rc = sceKernelWaitEventFlag(s_wk_event, 1u, PSP_EVENT_WAITOR, &bits, &timeout); break;
+        case WK_MBX: rc = sceKernelReceiveMbx(s_wk_mbx, &message, &timeout); break;
+        default: rc = sceKernelWaitThreadEnd(s_wk_sleeper, &timeout); break;
+    }
+    const uint32_t end = sceKernelGetSystemTimeLow();
+    *code = (uint32_t)rc;
+    return end - start;
+}
+
+/* Rows <name>-10 and <name>-500: microseconds, the number asked for, and the last reading's code. */
+static void wk_kind(int kind, uint32_t us)
+{
+    static uint32_t v[CC_REPEATS];
+    static char name[32];
+    const uint32_t wanted = kind >= WK_ALARM ? 1u : kind >= WK_SEMA ? WK_WAIT_TIMEOUT : 0u;
+    uint32_t code = 0u, wrong = 0u;
+    snprintf(name, sizeof(name), "%s-%u", k_wk_names[kind], (unsigned int)us);
+    hle_step(name);
+    for (uint32_t k = 0; k < CC_REPEATS; k++) {
+        /* Not in step with the last one: a different part of a millisecond each time. */
+        (void)sceKernelDelayThread(1000u + 137u * k);
+        v[k] = wk_reading(kind, us, &code);
+        wrong |= code != wanted;
+    }
+    cc_row(name, wrong ? "FAIL" : "PASS", v, us, code);
+}
+
+/* The round trips: 0 when a wait has a limit, else 1. */
+static int s_wk_no_limit;
+static SceUID s_wk_go = -1, s_wk_back = -1;
+static uint32_t s_wk_trips[CC_REPEATS];
+static volatile uint32_t s_wk_failed;
+
+static void wk_take(SceUID sema)
+{
+    SceUInt timeout = WK_LIMIT_US;
+    s_wk_failed |= sceKernelWaitSema(sema, 1, s_wk_no_limit ? NULL : &timeout) < 0;
+}
+
+static int wk_partner(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    for (uint32_t i = 0; i < (CC_WARM + CC_REPEATS) * WK_ROUNDS && !s_wk_failed; i++) {
+        wk_take(s_wk_go);
+        (void)sceKernelSignalSema(s_wk_back, 1);
+    }
+    return 0;
+}
+
+static int wk_player(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    for (uint32_t k = 0; k < CC_WARM + CC_REPEATS && !s_wk_failed; k++) {
+        const uint32_t before = cc_count();
+        for (uint32_t i = 0; i < WK_ROUNDS && !s_wk_failed; i++) {
+            (void)sceKernelSignalSema(s_wk_go, 1);
+            wk_take(s_wk_back);
+        }
+        const uint32_t after = cc_count();
+        if (k >= CC_WARM) s_wk_trips[k - CC_WARM] = after - before;
+    }
+    return 0;
+}
+
+/* Ends a thread of the probe's own: 1 when it ended by itself within `limit` microseconds. */
+static int wk_end(SceUID thread, int started, uint32_t limit)
+{
+    SceUInt timeout = limit;
+    if (thread < 0) return 0;
+    const int ended = started && sceKernelWaitThreadEnd(thread, &timeout) >= 0;
+    if (ended || !started) (void)sceKernelDeleteThread(thread);
+    else (void)sceKernelTerminateDeleteThread(thread);
+    return ended;
+}
+
+/* Both threads are weaker than the main thread, which waits for them, and the partner is the stronger of
+   the two: each trip is a switch to it and one back, as in thread-costs. */
+static void wk_trip(const char *name, int no_limit)
+{
+    hle_step(name);
+    for (uint32_t k = 0; k < CC_REPEATS; k++) s_wk_trips[k] = HLE_SENTINEL;
+    s_wk_failed = 0u;
+    s_wk_no_limit = no_limit;
+    s_wk_go = sceKernelCreateSema("nk_wait_go", 0, 0, 1, NULL);
+    s_wk_back = sceKernelCreateSema("nk_wait_back", 0, 0, 1, NULL);
+    const SceUID partner = sceKernelCreateThread("nk_wait_partner", wk_partner, 0x28, 0x2000,
+                                                 PSP_THREAD_ATTR_USER, NULL);
+    const SceUID player = sceKernelCreateThread("nk_wait_player", wk_player, 0x30, 0x2000,
+                                                PSP_THREAD_ATTR_USER, NULL);
+    const int ready = s_wk_go >= 0 && s_wk_back >= 0 && partner >= 0 && player >= 0;
+    const int partner_runs = ready && sceKernelStartThread(partner, 0, NULL) >= 0;
+    const int player_runs = partner_runs && sceKernelStartThread(player, 0, NULL) >= 0;
+    const int player_ended = wk_end(player, player_runs, 2000000u);
+    const int partner_ended = wk_end(partner, partner_runs, player_ended ? 1000000u : 1000u);
+    if (s_wk_go >= 0) (void)sceKernelDeleteSema(s_wk_go);
+    if (s_wk_back >= 0) (void)sceKernelDeleteSema(s_wk_back);
+    cc_row(name, player_ended && partner_ended && !s_wk_failed ? "PASS" : "FAIL", s_wk_trips, WK_ROUNDS,
+           s_wk_failed);
+}
+
+static void cc_measure_all(void)
+{
+    static const uint32_t us[] = {10u, 500u};
+    static uint32_t v[CC_REPEATS];
+    hle_step("empty");
+    for (uint32_t k = 0; k < CC_REPEATS; k++) {
+        const uint32_t before = cc_count();
+        v[k] = cc_count() - before;
+    }
+    cc_row("empty", "PASS", v, 1u, 0u);
+    hle_step("wait-objects");
+    s_wk_sema = sceKernelCreateSema("nk_wait_sema", 0, 0, 1, NULL);
+    s_wk_event = sceKernelCreateEventFlag("nk_wait_event", 0, 0, NULL);
+    s_wk_mbx = sceKernelCreateMbx("nk_wait_mbx", 0, NULL);
+    s_wk_sleeper = sceKernelCreateThread("nk_wait_sleeper", wk_sleeper, 0x18, 0x1000, PSP_THREAD_ATTR_USER, NULL);
+    const int sleeps = s_wk_sleeper >= 0 && sceKernelStartThread(s_wk_sleeper, 0, NULL) >= 0;
+    s_wk_vtimer = sceKernelCreateVTimer("nk_wait_vtimer", NULL);
+    if (s_wk_vtimer >= 0) (void)sceKernelStartVTimer(s_wk_vtimer);
+    for (int kind = 0; kind < WK_KINDS; kind++) {
+        for (uint32_t i = 0; i < sizeof(us) / sizeof(us[0]); i++) wk_kind(kind, us[i]);
+    }
+    hle_step("wait-objects-end");
+    if (s_wk_vtimer >= 0) {
+        (void)sceKernelStopVTimer(s_wk_vtimer);
+        (void)sceKernelDeleteVTimer(s_wk_vtimer);
+    }
+    if (sleeps) (void)sceKernelWakeupThread(s_wk_sleeper);
+    (void)wk_end(s_wk_sleeper, sleeps, 1000000u);
+    if (s_wk_mbx >= 0) (void)sceKernelDeleteMbx(s_wk_mbx);
+    if (s_wk_event >= 0) (void)sceKernelDeleteEventFlag(s_wk_event);
+    if (s_wk_sema >= 0) (void)sceKernelDeleteSema(s_wk_sema);
+    wk_trip("switch-sema", 0);
+    wk_trip("switch-sema-no-limit", 1);
+}
+
 #endif
 
-#endif /* HLE_CASE_CPU_COSTS || HLE_CASE_THREAD_COSTS || HLE_CASE_SCRATCH_COSTS */
+#endif /* HLE_CASE_CPU_COSTS || HLE_CASE_THREAD_COSTS || HLE_CASE_SCRATCH_COSTS || HLE_CASE_WAIT_KINDS */
 
 /* ------------------------------------------------------------------------- */
 

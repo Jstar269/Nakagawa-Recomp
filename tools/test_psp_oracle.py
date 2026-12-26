@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213, 285, 286, 287},
+                         | {204, 206, 207, 208, 209, 213, 285, 286, 287, 288},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -9443,9 +9443,9 @@ class KernelEntryNullcodeProbeTests(unittest.TestCase):
 
 
 def costs_section(probe: str) -> str:
-    """The section of cpu-costs, thread-costs and scratch-costs in probe_hle_issues.c."""
+    """The section of cpu-costs, thread-costs, scratch-costs and wait-kinds in probe_hle_issues.c."""
     start = probe.index("#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS || PSP_ORACLE_CASE == HLE_CASE_THREAD_COSTS")
-    mark = "#endif /* HLE_CASE_CPU_COSTS || HLE_CASE_THREAD_COSTS || HLE_CASE_SCRATCH_COSTS */"
+    mark = "#endif /* HLE_CASE_CPU_COSTS || HLE_CASE_THREAD_COSTS || HLE_CASE_SCRATCH_COSTS || HLE_CASE_WAIT_KINDS */"
     return probe[start:probe.index(mark, start) + len(mark)]
 
 
@@ -9542,7 +9542,7 @@ class HleIssuesProbeTests(unittest.TestCase):
         cls.threadman = (cls.fixture / "threadman_user_imports.S").read_text(encoding="utf-8")
         cls.manifest = json.loads((cls.root / "tools" / "psp_oracle" / "manifest.json")
                                   .read_text(encoding="utf-8"))
-        # The cost cases (285 to 287) have a test class of their own, with their own loops and waits.
+        # The cost cases (285 to 288) have a test class of their own, with their own loops and waits.
         cls.code = _c_code(cls.probe.replace(costs_section(cls.probe), ""))
 
     def _section(self, macro: str) -> str:
@@ -10085,7 +10085,7 @@ class HleIssuesProbeTests(unittest.TestCase):
     def test_pass_only_cases_reject_fail_and_skip_rows(self) -> None:
         helper = HleMeasureProbeTests("test_case_ids_are_registered_once_and_match_the_families")
         for case in ("hle-io-seek", "hle-io-seek-edges", "hle-io-open-cells", "cpu-edges", "cpu-costs",
-                     "thread-costs", "scratch-costs", "hle-nickname-limit", "hle-self-stop-unload", "vfpu-quad-wb"):
+                     "thread-costs", "scratch-costs", "wait-kinds", "hle-nickname-limit", "hle-self-stop-unload", "vfpu-quad-wb"):
             spec, counts = CAMPAIGN_PROBE_CASES[case]
             clean = helper._stream(case)
             self.assertTrue(parse_campaign_probe_output(helper._body(clean), case).complete)
@@ -18053,7 +18053,8 @@ class CpuEdgesProbeTests(unittest.TestCase):
 
 
 class CostsProbeTests(unittest.TestCase):
-    """CASE=cpu-costs (285), thread-costs (286) and scratch-costs (287) in probe_hle_issues.c (#6092)."""
+    """CASE=cpu-costs (285), thread-costs (286), scratch-costs (287) and wait-kinds (288) in
+    probe_hle_issues.c (#6092)."""
 
     makefile: ClassVar[str]
     probe: ClassVar[str]
@@ -18061,7 +18062,8 @@ class CostsProbeTests(unittest.TestCase):
 
     CASES = (("cpu-costs", 285, "HLE_CASE_CPU_COSTS", "PSP-CPU-COSTS-001"),
              ("thread-costs", 286, "HLE_CASE_THREAD_COSTS", "PSP-THREAD-COSTS-001"),
-             ("scratch-costs", 287, "HLE_CASE_SCRATCH_COSTS", "PSP-CPU-COSTS-002"))
+             ("scratch-costs", 287, "HLE_CASE_SCRATCH_COSTS", "PSP-CPU-COSTS-002"),
+             ("wait-kinds", 288, "HLE_CASE_WAIT_KINDS", "PSP-WAIT-KINDS-001"))
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -18088,7 +18090,7 @@ class CostsProbeTests(unittest.TestCase):
             start = self.makefile.index("\n" + condition + "\n")
             block = self.makefile[start:self.makefile.index("\nendif\n", start)]
             return dict(re.findall(r"--exact-library (\w+)=([0-9A-Fx,]+)", block))
-        start = self.makefile.index("ifneq ($(filter cpu-costs thread-costs scratch-costs,$(CASE)),)\nLIBS")
+        start = self.makefile.index("ifneq ($(filter cpu-costs thread-costs scratch-costs wait-kinds,$(CASE)),)\nLIBS")
         shared = self.makefile[start:self.makefile.index("\nendif\n", start)]
         self.assertEqual(dict(re.findall(r"--exact-library (\w+)=([0-9A-Fx,]+)", shared)), {
             "KUBridge": "0x9060F69D", "scePower": "0x737486F2,0xFDB5BFE9,0xBD681969"})
@@ -18096,7 +18098,7 @@ class CostsProbeTests(unittest.TestCase):
                          ["InterruptManager", "SystemCtrlForUser", "sceReg"])
         self.assertEqual(pins("ifneq ($(filter cpu-costs scratch-costs,$(CASE)),)"),
                          {"Kernel_Library": "0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B"})
-        self.assertEqual(pins("ifeq ($(CASE),thread-costs)"),
+        self.assertEqual(pins("ifneq ($(filter thread-costs wait-kinds,$(CASE)),)"),
                          {"Kernel_Library": "0xBEA46419,0x15B6446B"})
 
     def test_rows_match_the_probes_tables(self) -> None:
@@ -18106,11 +18108,17 @@ class CostsProbeTests(unittest.TestCase):
         self.assertEqual(cells, parse_golden.CPU_COSTS_CELLS)
         delays = _matched(re.search(r"us\[\] = \{([^}]*)\}", self.section)).group(1)
         self.assertEqual(tuple(int(us) for us in re.findall(r"(\d+)u", delays)), parse_golden.COSTS_DELAYS_US)
-        calls = re.findall(r'cc_row\("([a-z-]+)"|ct_switches\("([a-z-]+)"', self.section)
+        threads, waits = self.section.split("#define WK_ROUNDS")
+        calls = re.findall(r'cc_row\("([a-z-]+)"|ct_switches\("([a-z-]+)"', threads)
         self.assertEqual(tuple(a or b for a, b in calls), parse_golden.THREAD_COSTS_CELLS[:6])
         self.assertIn('"%s-%u", wait ? "timeout" : "delay"', self.section)
         self.assertEqual([len(CAMPAIGN_PROBE_CASES[case][0].semantic_cases) for case, *_rest in self.CASES],
-                         [4 + 2 * len(cells), 80, 4 + 2 * (len(scratch) + 1)])
+                         [4 + 2 * len(cells), 80, 4 + 2 * (len(scratch) + 1), 50])
+        kinds = re.findall(r'"([a-z-]+)"', waits.split("k_wk_names[WK_KINDS] = {")[1].split("};")[0])
+        self.assertIn("us[] = {10u, 500u};", waits)
+        self.assertEqual(parse_golden.WAIT_KINDS_CELLS,
+                         ("empty", *(f"{kind}-{us}" for kind in kinds for us in (10, 500)),
+                          *re.findall(r'wk_trip\("([a-z-]+)"', waits)))
 
     def test_kernel_mode_only_reads_the_count_register(self) -> None:
         self.assertEqual(re.findall(r"kuKernelCall\((?:\(void \*\))?(\w+)", self.section), ["cc_count_read"])
@@ -18118,11 +18126,21 @@ class CostsProbeTests(unittest.TestCase):
 
     def test_every_loop_and_wait_ends(self) -> None:
         self.assertEqual(re.findall(r"\bwhile \((.*)\) \{", self.section), ["!s_ct_stop"])
+        # Only wait-kinds' two threads wait without a limit, a fixed number of times; the main thread ends them.
+        bodies = _c_function_bodies(self.section)
+        waits_forever = [name for name, body in bodies.items() if re.search(r"Wait\w+\([^;]*NULL", body)]
+        self.assertEqual(waits_forever, ["wk_take"])
+        self.assertEqual([name for name, body in bodies.items() if "wk_take(" in body], ["wk_partner", "wk_player"])
+        self.assertIn("sceKernelTerminateDeleteThread(thread)", bodies["wk_end"])
+        self.assertNotIn("sceKernelCpuSuspendIntr", self.section[self.section.index("#define WK_ROUNDS"):])
+        for handler in ("wk_alarm", "wk_vtimer"):
+            self.assertEqual(re.findall(r"\b(sce\w+)\(", bodies[handler]),
+                             ["sceKernelGetSystemTimeLow"] if handler == "wk_alarm" else [])
         for banned in ("for (;;)", "do {", "goto ", "malloc(", ", NULL) < 0) break"):
             self.assertNotIn(banned, self.section)
         for call in ("sceKernelWaitSema", "sceKernelWaitThreadEnd"):
             for args in re.findall(rf"\b{call}\(([^()]*)\)", self.section):
-                self.assertTrue(args.endswith("&timeout"), f"{call}({args})")
+                self.assertTrue(args.endswith("&timeout") or "s_wk_no_limit" in args, f"{call}({args})")
         # The partner that sleeps without a limit is asked to stop, woken, and terminated when it doesn't end.
         switches = _c_function_bodies(self.section)["ct_switches"]
         self.assertIn("sceKernelWakeupThread(partner)", switches[switches.index("s_ct_stop = 1;"):])
@@ -23581,6 +23599,7 @@ class Record20261015Tests(unittest.TestCase):
             ("cpu-costs", "PSP-CPU-COSTS-001", "NOT_RUN"),
             ("thread-costs", "PSP-THREAD-COSTS-001", "CAPTURED"),
             ("scratch-costs", "PSP-CPU-COSTS-002", "NOT_RUN"),
+            ("wait-kinds", "PSP-WAIT-KINDS-001", "NOT_RUN"),
             ("hle-hprm-keys", "PSP-HLE-HPRM-002", "MEASURED"),
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
