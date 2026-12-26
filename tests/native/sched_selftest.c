@@ -92,7 +92,9 @@ static bool sched_selftest_set_priority(SDL_ThreadPriority priority) {
     const int n = SDL_AddAtomicInt(&g_prio_high_calls, 1);
     if (n == 0) g_prio_first_thread = SDL_GetCurrentThreadID();
     else if (n == 1) g_prio_second_thread = SDL_GetCurrentThreadID();
-    if (!SDL_IsMainThread()) (void)SDL_SetTLS(&g_prio_thread_tls, &g_prio_threads_ended, prio_thread_ended);
+    /* Only the first timer thread is watched: in the one the taking-turns case starts, the
+     * SDL_Delay of prio_thread_ended crashed inside SDL (seen on Windows). */
+    if (n < 2 && !SDL_IsMainThread()) (void)SDL_SetTLS(&g_prio_thread_tls, &g_prio_threads_ended, prio_thread_ended);
     SDL_AddAtomicInt(&g_prio_recorded, 1);   /* after the ID: a reader that sees it sees the ID */
     return true;
 }

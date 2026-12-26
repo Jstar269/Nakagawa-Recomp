@@ -2231,7 +2231,6 @@ class LiveManifestTests(unittest.TestCase):
             "h_StopModule_Trace": "0x80020136",
             "h_UnloadModule_Trace": "where the PSP measured the module's UID",
             "h_SasSetOutputmode": "where the PSP recorded 0x80420003",
-            "h_SasSetKeyOff": "where the PSP recorded 0x80420016",
             "h_MpegRingbufferDestruct": "where the PSP recorded them unchanged",
             "h_DcacheWritebackInvalidateRange": "where the PSP recorded 0x80000104",
             "h_AtracReinit": "0x80020190 here where the PSP recorded 0x80000022",
