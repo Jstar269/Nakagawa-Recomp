@@ -6178,7 +6178,9 @@ static int hle_run(void)
  * 5 CLUT entry). `setup` holds the clocks.
  *
  * Every list is queued with a GE context and waited for at most GT2_DEADLINE_US; its cell's step line is written first. After
- * one that did not end the GE is reset once and every later cell is skipped (one record `skipped`; also after four minutes, result 0xfffffffe). The case draws only when no
+ * one that did not end the GE is reset once, and every later cell writes its record as SKIP without a list, so that the stream keeps
+ * its shape and the cells before it count (result: 0xffffffff; after four minutes 0xfffffffe; with a framebuffer scanned out
+ * its address, and then for every record). The slowest cell known, 8888-512-x2, needs 0.13 s for its large list. The case draws only when no
  * framebuffer is scanned out (gs_scanout_refusal, the game context), writes only VRAM 0x100000 to 0x1fffff and its own
  * RAM, and puts the clocks back at the end. No SIGNAL, no flash, no stored settings. */
 
@@ -6189,7 +6191,7 @@ static int hle_run(void)
 #define GT2_FB 0x00100000u
 #define GT2_ZB 0x00180000u
 #define GT2_REPS 5u
-#define GT2_DEADLINE_US 200000u
+#define GT2_DEADLINE_US 1000000u
 #define GT2_LIST_WORDS 8192u
 #define GT2_VTX_BYTES (192u * 1024u)
 #define GT2_BATCH 768u              /* vertices a PRIM; the same ones are drawn again for more work */
@@ -6212,13 +6214,12 @@ static uint32_t s_gt2_n, s_gt2_bus;
 #define GT2_PHYS(p) ((uint32_t)(uintptr_t)(p) & 0x0fffffffu)
 #endif
 
-/* Whether the case has run so long that no further cell may start. */
-static uint32_t s_gt2_started, s_gt2_stop = 0xffffffffu;
-static int gt2_late(void)
+/* Why no further cell may start: 0 while one may. Set once, by a refused launch, a list that did not end, or the time. */
+static uint32_t s_gt2_started, s_gt2_stop;
+static int gt2_stopped(void)
 {
-    if (sceKernelGetSystemTimeLow() - s_gt2_started < GT2_RUN_US) return 0;
-    s_gt2_stop = 0xfffffffeu;
-    return 1;
+    if (s_gt2_stop == 0u && sceKernelGetSystemTimeLow() - s_gt2_started >= GT2_RUN_US) s_gt2_stop = 0xfffffffeu;
+    return s_gt2_stop != 0u;
 }
 
 static void gt2_w(uint32_t cmd, uint32_t data)
@@ -6284,13 +6285,16 @@ static uint32_t gt2_median(uint32_t *v, uint32_t n)
 /* Adds `passes` passes of a cell's work to the list, after its state, and returns their units. */
 typedef uint32_t (*gt2_build)(const uint32_t *a, uint32_t passes);
 
-/* One cell. Returns 0 when nothing more may be queued. */
+/* One cell. Returns 1: a cell that may not run any more still writes its record. */
 static int gt2_cell(const char *name, uint32_t unit, gt2_build build, const uint32_t *a, uint32_t passes)
 {
     uint32_t out[15];
     int idle = 1;
-    if (gt2_late()) return 0;
     memset(out, 0, sizeof(out));
+    if (gt2_stopped()) {
+        hle_record(name, "SKIP", s_gt2_stop, out, 15);
+        return 1;
+    }
     hle_step(name);
     for (uint32_t s = 0; s < 2u && idle; s++) {
         uint32_t done[GT2_REPS], enq[GT2_REPS], n = 0;
@@ -6335,13 +6339,14 @@ static int gt2_cell(const char *name, uint32_t unit, gt2_build build, const uint
         memset(&param, 0, sizeof(param));
         (void)sceGeBreak(1, &param);
         for (uint32_t i = 0; i < 5000u && sceGeDrawSync(1) != PSP_GE_LIST_DONE; i++) sceKernelDelayThread(100);
+        s_gt2_stop = 0xffffffffu;
     }
     out[14] = unit;
     const uint32_t us = out[8] - out[5], units = out[1] - out[0];
     const int ok = out[11] == 2u * GT2_REPS;
     hle_record(name, ok ? "PASS" : idle ? "FAIL" : "TIMEOUT",
                ok && units ? (uint32_t)((uint64_t)us * s_gt2_bus * 1000u / units) : 0xffffffffu, out, 15);
-    return idle;
+    return 1;
 }
 
 static uint32_t gt2_size(uint32_t fmt)
@@ -6902,8 +6907,12 @@ static int gt2_run(void)
 static int hle_run(void)
 {
     const uint32_t refusal = gs_scanout_refusal();
-    if (refusal != 0u) {
-        hle_record("skipped", "SKIP", refusal, NULL, 0);
+    if (refusal != 0u) {            /* nothing is touched: every record is SKIP */
+        static const uint32_t none[5];
+        s_gt2_stop = refusal;
+        hle_record("setup", "SKIP", refusal, none, 5);
+        (void)gt2_run();
+        hle_record("clocks-back", "SKIP", refusal, NULL, 0);
         return 1;
     }
     const int cpu = scePowerGetCpuClockFrequencyInt(), bus = scePowerGetBusClockFrequencyInt();
@@ -6915,7 +6924,7 @@ static int hle_run(void)
     for (uint32_t i = 0; i < 512u * 512u; i++) s_gt2.tex[i] = i * 2654435761u;
     for (uint32_t i = 0; i < 1024u; i++) s_gt2.clut[i] = 0xff000000u | i * 0x010203u;
     s_gt2_started = sceKernelGetSystemTimeLow();
-    if (!gt2_run()) hle_record("skipped", "SKIP", s_gt2_stop, NULL, 0);     /* a list did not end, or the time is up */
+    (void)gt2_run();
     const int back = scePowerSetClockFrequency(cpu, cpu, bus);
     hle_record("clocks-back", back >= 0 ? "PASS" : "FAIL", (uint32_t)back, NULL, 0);
     return 1;
