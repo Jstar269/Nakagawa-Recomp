@@ -1210,7 +1210,7 @@ void hle_register_output2_audio_handlers(void) {
  * and the initialized core identity before touching a voice.  This prevents the old
  * ``A1 & 31`` aliases from turning malformed calls into writes to another voice.
  *
- * The mixer is intentionally modest (VAG ADPCM, mono PCM, deterministic noise and a
+ * The mixer is intentionally modest (VAG ADPCM, mono PCM, the measured noise and a
  * simple ADSR), but all successful setters retain the state consumed by later queries or
  * mixing.  Unsupported waveform/ATRAC3 operations return a controlled SAS error instead
  * of fabricating success. */
@@ -1297,6 +1297,8 @@ typedef struct {
     SasEnvelope envelope;
     int env_level;
     int noise;                    /* 0..63 (noise clock) */
+    int32_t noise_wait;           /* sas_noise_sample: counts down to the next step, */
+    uint16_t noise_bits;          /* and the register whose value is heard */
     /* Ace Mode's sas=sinc only (host-side, never read otherwise): the decoded samples before
      * the next grain's first one, oldest first (sas_mix_band_limited). */
     int16_t rs_hist[SAS_RS_REACH];
@@ -1325,10 +1327,6 @@ static int s_sas_withmix_raw_noted, s_sas_withmix_gain_noted;
 static int s_sas_reverb_noted;   /* likewise, once per process */
 static int s_sas_loop_start_noted;   /* likewise: a PPSSPP-derived rule */
 static int s_sas_key_before_source_noted, s_sas_set_while_playing_noted;   /* likewise */
-/* The noise voices' shared generator. A guest reset starts it again, so a program's noise does not
- * depend on how much noise the program before it mixed (audit 2026-11-17). */
-#define SAS_NOISE_SEED 0x12345678u
-static uint32_t s_sas_noise_seed = SAS_NOISE_SEED;
 /* Ace Mode's sas=sinc for the run (sr_hle_sas_set_band_limited); 0 is authentic. */
 static int s_sas_band_limited;
 /* Nonzero while sas=sinc decodes ahead on a copy of a voice: no SR_SASLOG dumps. */
@@ -1401,7 +1399,6 @@ void hle_sas_guest_reset(void) {
     memset(&s_sas_core, 0, sizeof(s_sas_core));
     memset(s_sasv, 0, sizeof(s_sasv));
     s_sas_max_voices = SAS_VOICES;
-    s_sas_noise_seed = SAS_NOISE_SEED;
     for (int i = 0; i < SAS_WIDE_RING; i++) s_sas_wide[i].frames = 0;
     s_sas_wide_next = 0;
 }
@@ -1582,10 +1579,32 @@ static void sas_voice_data_ended(SasVoice *v) {
     v->on = v->keyed = 0;
 }
 
+/* Noise (#5864). A 16-bit register is heard as a signed sample. At each step it moves up one bit, and a 1 comes
+ * in where an even number of the bits 0x4e00 is set. The clock value of __sceSasSetNoise sets the samples from
+ * one step to the next: with R = 0x20000 >> (value / 4), it is R / (4 + value % 4), rounded down, plus 2. The
+ * first step comes after half of R.
+ *
+ * PSP-measured (PSP-SAS-008, sas-rest-noise-*): the values 0, 1, 8, 16, 24, 32, 40, 48, 56 and 63 give every
+ * sample and every sum recorded over 66 grains (test_sas_noise_psp_sas_008); the runtime starts the voice 33
+ * samples earlier (#1296). Inferred: the values in between, and that each voice has a register of its own, which
+ * a key-on starts anew; every record is of one voice after __sceSasInit. */
+static int32_t sas_noise_period(const SasVoice *v) { return 0x20000 >> (v->noise >> 2); }
+
+static int sas_noise_sample(SasVoice *v) {
+    if (v->noise_wait < 0) {
+        const uint32_t taps = v->noise_bits & 0x4e00u;
+        const uint32_t odd = (taps >> 14 ^ taps >> 11 ^ taps >> 10 ^ taps >> 9) & 1u;
+        v->noise_bits = (uint16_t)(v->noise_bits << 1 | (odd ^ 1u));
+        v->noise_wait = sas_noise_period(v);
+    } else {
+        v->noise_wait -= 4 + (v->noise & 3);
+    }
+    return (int16_t)v->noise_bits;
+}
+
 static int sas_next_sample(SasVoice *v, int *sample) {
     if (v->type == SAS_VOICE_NOISE) {
-        s_sas_noise_seed = s_sas_noise_seed * 1103515245u + 12345u;
-        *sample = (int)(int16_t)(s_sas_noise_seed >> 16);
+        *sample = sas_noise_sample(v);
         return 1;
     }
     if (v->type == SAS_VOICE_PCM) {
@@ -1924,6 +1943,7 @@ static uint32_t h_SasInit(CpuState *s) {
 
 /* A voice's playback position and decoder state, back to the start of its source. */
 static void sas_voice_restart(SasVoice *v) {
+    v->noise_bits = 0u; v->noise_wait = sas_noise_period(v) / 2 - (v->noise & 3);
     v->pos = 0; v->pcm_pos = 0; v->hist1 = v->hist2 = 0; v->bufn = v->bufi = 0; v->frac = 0;
     memset(v->rs_hist, 0, sizeof(v->rs_hist));
 }

@@ -5067,8 +5067,11 @@ the same. The hashes of the samples are not compared with the runtime's.
   straight line from 0 to the first one (`fffd fff6 ffef`, every 8th sample).
 - *Pause:* a paused voice is silent after a few samples (`fb01`, 8 samples later `ffe2`, then `ffff`, then 0) and goes on
   where it was after the resume; a key-on while it is paused answers `0x80420016`.
-- *Noise:* the values 0 and 1 are silent over the 68 grains recorded. The longest run of equal samples is 514, 130, 34, 10,
-  4 and 2 for the values 24, 32, 40, 48, 56 and 63. The runtime does not follow this yet (#5864).
+- *Noise (#5864):* the values 0 and 1 are silent over the 66 grains recorded. The longest run of equal samples is 514,
+  130, 34, 10, 4 and 2 for the values 24, 32, 40, 48, 56 and 63. What is heard is a 16-bit register that starts at 0 and
+  moves up one bit at a step; a 1 comes in where an even number of the bits `0x4e00` is set. With R = `0x20000` >>
+  (value / 4), a step comes every R / (4 + value % 4) + 2 samples, rounded down, the first after half of R. This gives
+  every sample and every sum of the ten values recorded; for the 54 others it is inferred.
 - *Effects:* a click of 64 samples sent to the effect alone comes back first after 492, 122, 474, 506, 528, 624, 2094, 2094
   and 250 samples for the types 0 to 8, on both sides, and dies away over 8192 samples or more except for the types 6 and
   7, which are single echoes. The runtime plays no effect yet (#3413).

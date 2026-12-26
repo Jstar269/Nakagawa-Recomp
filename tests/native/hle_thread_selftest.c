@@ -59351,7 +59351,7 @@ static void test_sas_state_contracts(void) {
 
     /* SetNoise is independent of VAG/PCM source state and can be keyed on. */
     reset_fixture(); sr_hle_init(); sas_test_init(&cpu, CORE, 0);
-    cpu.r[4] = CORE; cpu.r[5] = 2; cpu.r[6] = 17;
+    cpu.r[4] = CORE; cpu.r[5] = 2; cpu.r[6] = 63;
     expect(sr_syscall(&cpu, NID_SAS_SET_NOISE) == 0,
            "__sceSasSetNoise accepts a noise-only voice");
     cpu.r[4] = CORE; cpu.r[5] = 2; cpu.r[6] = 0x1000; cpu.r[7] = 0x1000;
@@ -59542,10 +59542,10 @@ static void test_sas_voice_volume_defaults(void) {
 
 /* A guest reset (LoadExec, hle_sas_guest_reset) starts the noise generator again (audit
  * 2026-11-17): the same program mixes the same noise whatever the program before it mixed.
- * HOST_TESTED; the generator itself is this model's, not PSP-measured.
+ * HOST_TESTED; the noise itself is test_sas_noise_psp_sas_008's.
  *
- * MUTANT: keep the seed out of hle_sas_guest_reset -- the second run continues the first run's
- *   sequence and its grain differs. */
+ * MUTANT: a key-on leaves the voice's register as it is, and hle_sas_guest_reset too -- the second run goes on
+ *   where the first one stopped and its grain differs. */
 static void sas_noise_grain(CpuState *cpu, uint32_t core, uint32_t out, int16_t *grain) {
     extern void hle_sas_guest_reset(void);
     hle_sas_guest_reset();
@@ -59553,7 +59553,7 @@ static void sas_noise_grain(CpuState *cpu, uint32_t core, uint32_t out, int16_t 
     cpu->r[29] = 0x09012000u;
     cpu->r[4] = core; cpu->r[5] = SAS_TEST_GRAIN; cpu->r[6] = 32; cpu->r[7] = 0; cpu->r[8] = 44100;
     expect(sr_syscall(cpu, NID_SAS_INIT) == 0, "noise-seed fixture initialises the core");
-    cpu->r[4] = core; cpu->r[5] = 2; cpu->r[6] = 17;
+    cpu->r[4] = core; cpu->r[5] = 2; cpu->r[6] = 61;
     expect(sr_syscall(cpu, NID_SAS_SET_NOISE) == 0, "noise-seed fixture sets a noise voice");
     cpu->r[4] = core; cpu->r[5] = 2;
     expect(sr_syscall(cpu, NID_SAS_SET_KEY_ON) == 0, "noise-seed fixture keys the noise voice on");
@@ -62045,6 +62045,87 @@ static void test_sas_rest_args_psp_sas_008(void) {
         small_check(rows[r].name, w, rows[r].want, 0u);
     }
     expect(s_small_wrong == 0u, "PSP-SAS-008 sas-rest-args: every setter's limits are a PSP's");
+}
+
+/* The SAS noise (#5864) against a PSP's: the ten sas-rest-noise records (sas_rest_noise in
+ * tests/fixtures/psp_oracle/probe.c), PSP-SAS-008, PSP-measured on 2026-12-26 (UTC) on one PSP-3000. `sums` are the
+ * highest and the lowest sample, the sum of the magnitudes over 256, the changes of sign, the samples equal to the
+ * one before, the longest run of equal ones, the sum of the differences over 256, all over the grains 2 to 65, and
+ * the first sample that is not 0. `levels` are the samples of grain 1 for five of the values, as a length and a
+ * level each. The PSP starts a voice 33 samples after its key-on (#1296), so its sample n is the runtime's n - 33.
+ *
+ * MUTANT: the bit that comes in is a 1 for an odd number of set taps -- the register stays 0 and all is silent.
+ * MUTANT: the wait has no 2 added, or the first step comes after a whole wait -- sums and levels differ. */
+static void test_sas_noise_psp_sas_008(void) {
+    enum { DELAY = 33, GRAINS = 66, LEVELS = 33 };
+    static const struct { uint32_t value, sums[8]; } sums[] = {
+        {0u, {0, 0, 0, 0, 0x4000u, 0x4001u, 0, 0xffffffffu}},
+        {1u, {0, 0, 0, 0, 0x4000u, 0x4001u, 0, 0xffffffffu}},
+        {8u, {2, 0, 0x23u, 0, 0x3fffu, 0x2e25u, 0, 0x3024u}},
+        {16u, {0xfeu, 0, 0xd46u, 0, 0x3ff9u, 0xa25u, 0, 0xc24u}},
+        {24u, {0x7fc8u, 0xffff8fb4u, 0x6d0aeu, 5, 0x3fe0u, 0x202u, 0x43au, 0x324u}},
+        {32u, {0x7fc8u, 0xffff80e3u, 0xe0445u, 0x32u, 0x3f82u, 0x82u, 0x26cdu, 0xe4u}},
+        {40u, {0x7fc8u, 0xffff80e3u, 0xfc20cu, 0xe3u, 0x3e1eu, 0x22u, 0xacafu, 0x54u}},
+        {48u, {0x7fbau, 0xffff8057u, 0x1032fdu, 0x349u, 0x399au, 0xau, 0x27353u, 0x30u}},
+        {56u, {0x7fdeu, 0xffff8033u, 0x100977u, 0x801u, 0x3000u, 4, 0x600bbu, 0x27u}},
+        {63u, {0x7fdeu, 0xffff8025u, 0x102f07u, 0x1045u, 0x2000u, 2, 0xc2c51u, 0x21u}},
+    };
+    static const struct { uint32_t value; struct { int length, level; } levels[LEVELS]; } levels[] = {
+        {63u, {{1, 0x4949}, {2, 0x92d4}, {2, 0x2568}, {2, 0x4ad1}, {2, 0x95e2}, {2, 0x2b85}, {2, 0x570b}, {2, 0xae56}, {2, 0x5c6c}, {2, 0xb919}, {2, 0x71f3}, {2, 0xe427}, {2, 0xc850}, {2, 0x90a2}, {2, 0x2106}, {2, 0x420e}, {2, 0x845d}, {2, 0x87b}, {2, 0x10f7}, {2, 0x21f0}, {2, 0x43e2}, {2, 0x8805}, {2, 0xfcb}, {2, 0x1f96}, {2, 0x3f2c}, {2, 0x7e58}, {2, 0xfcf1}, {2, 0xf9e3}, {2, 0xf3c8}, {2, 0xe791}, {2, 0xcf22}, {2, 0x9e45}, {1, 0x3c4a}}},
+        {56u, {{3, 0xb73e}, {4, 0x6e3d}, {4, 0xdcbb}, {4, 0xb977}, {4, 0x72af}, {4, 0xe59f}, {4, 0xcb40}, {4, 0x9680}, {4, 0x2cc1}, {4, 0x5984}, {4, 0xb34a}, {4, 0x6654}, {4, 0xcce8}, {4, 0x99d1}, {4, 0x3363}, {4, 0x66c6}, {1, 0xcdcc}}},
+        {48u, {{2, 0xf47e}, {10, 0xe8fe}, {10, 0xd1fe}, {10, 0xa3fd}, {10, 0x47ba}, {10, 0x8fb4}, {10, 0x1f28}, {10, 0x3e50}, {10, 0x7ca0}, {10, 0xf981}, {10, 0xf304}, {10, 0xe609}, {10, 0xcc12}, {10, 0x9825}, {10, 0x300b}, {10, 0x6018}, {10, 0xc071}, {10, 0x80e3}, {10, 0x188}, {10, 0x312}, {10, 0x624}, {10, 0xc49}, {10, 0x1894}, {10, 0x3129}, {10, 0x6254}, {10, 0xc4e9}, {4, 0x89d4}}},
+        {40u, {{32, 0x7e}, {34, 0xfe}, {34, 0x1fe}, {34, 0x3fe}, {34, 0x7fc}, {34, 0xff9}, {34, 0x1ff2}, {20, 0x3fe4}}},
+        {32u, {{102, 0x2}, {130, 0x6}, {24, 0xe}}},
+    };
+    static int16_t psp[GRAINS * SAS_MIX_GRAIN];
+    CpuState cpu;
+    char what[120];
+    for (size_t c = 0; c < sizeof(sums) / sizeof(sums[0]); c++) {
+        const uint32_t value = sums[c].value;
+        sas_mix_cell_begin(&cpu);
+        int ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_volume(&cpu, 0x1000, 0x1000, 0, 0) == 0u &&
+                 sas_mix_envelope(&cpu) == 0u && sas_rest_call(&cpu, 0xb7660a23u, 0u, value, 0u) == 0u &&
+                 sas_adsr_key_on(&cpu) == 0u;
+        memset(psp, 0, sizeof(psp));
+        for (uint32_t g = 0; g < GRAINS; g++) {
+            ok = ok && sas_mix_core(&cpu) == 0u;
+            for (uint32_t f = 0; f < SAS_MIX_GRAIN; f++)
+                if (g * SAS_MIX_GRAIN + f + DELAY < GRAINS * SAS_MIX_GRAIN)
+                    psp[g * SAS_MIX_GRAIN + f + DELAY] = sas_mix_short(2u * f);
+        }
+        int32_t got[8] = {-0x8000, 0x7fff, 0, 0, 0, 0, 0, -1};
+        uint32_t total = 0u, moved = 0u, run = 1u;
+        for (uint32_t i = 0; i < GRAINS * SAS_MIX_GRAIN; i++) {
+            if (psp[i] != 0 && got[7] < 0) got[7] = (int32_t)i;
+            if (i < 2u * SAS_MIX_GRAIN) continue;
+            const int v = psp[i], last = psp[i - 1u];
+            if (v > got[0]) got[0] = v;
+            if (v < got[1]) got[1] = v;
+            total += (uint32_t)(v < 0 ? -v : v);
+            moved += (uint32_t)(v < last ? last - v : v - last);
+            got[3] += (v < 0) != (last < 0);
+            got[4] += v == last;
+            run = v == last ? run + 1u : 1u;
+            if (run > 1u && (int32_t)run > got[5]) got[5] = (int32_t)run;
+        }
+        got[2] = (int32_t)(total >> 8);
+        got[6] = (int32_t)(moved >> 8);
+        for (int i = 0; i < 8; i++) {
+            if ((uint32_t)got[i] == sums[c].sums[i]) continue;
+            ok = 0;
+            fprintf(stderr, "sas-rest-noise-%02u sum %d: 0x%x, a PSP has 0x%x\n", (unsigned)value, i, (unsigned)got[i],
+                    (unsigned)sums[c].sums[i]);
+        }
+        for (size_t r = 0; r < sizeof(levels) / sizeof(levels[0]); r++) {
+            uint32_t at = SAS_MIX_GRAIN;
+            if (levels[r].value != value) continue;
+            for (int l = 0; l < LEVELS; l++)
+                for (int n = 0; n < levels[r].levels[l].length; n++) ok = ok && (uint16_t)psp[at++] == levels[r].levels[l].level;
+        }
+        snprintf(what, sizeof(what), "PSP-SAS-008 sas-rest-noise-%02u: the noise is a PSP's, sample for sample", (unsigned)value);
+        expect(ok, what);
+    }
+    sr_hle_test_sas_reset();
 }
 
 /* What PSP-SAS-005, -006 and -007 leave open around those cells is this runtime's own (not PSP-measured). */
@@ -90733,6 +90814,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_off_psp_sas_007_cells();
     test_audio_chan_psp_hle_audio_chan_001();
     test_sas_rest_args_psp_sas_008();
+    test_sas_noise_psp_sas_008();
     test_sas_key_beyond_psp_sas_005();
     test_sas_sound_set_while_playing_is_noted_once();
     test_sas_vag_loop_without_a_start_mark();
