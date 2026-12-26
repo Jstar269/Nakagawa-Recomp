@@ -1936,10 +1936,11 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "tools/psp_oracle/manifest.json:PSP-SAS-008",
             "tests/native/hle_thread_selftest.c:test_sas_noise_psp_sas_008",
+            "tests/native/hle_thread_selftest.c:test_sas_noise_all_64_clocks",
             "PSPAutotests tests/audio/sascore/noise.expected (e37443a6, recorded on a PSP): -1 answers 0x80420011, 0 and up 0, voices -1 and 32 0x80420010",
             "tests/native/hle_thread_selftest.c:test_sas_state_contracts",
         ],
-        "limitation": "the noise is a PSP's, sample for sample, for the ten clock values PSP-SAS-008 records; for the others, for a noise voice beside others and for what a second key-on starts with it is inferred",
+        "limitation": "the noise changes when a PSP's does at all 64 clock values, and is a PSP's sample for sample at the ten PSP-SAS-008 records; for a noise voice beside others and for what a second key-on starts with it is inferred",
     },
     "h_SasSetKeyOff": {
         "status": "partial",

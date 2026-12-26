@@ -1353,7 +1353,8 @@ typedef struct {
     SasEnvelope envelope;
     int env_level;
     int noise;                    /* 0..63 (noise clock) */
-    int32_t noise_wait;           /* sas_noise_sample: counts down to the next step, */
+    int32_t noise_wait;           /* sas_noise_sample: counts down to the next tick, */
+    uint32_t noise_tick;          /* the ticks so far, */
     uint16_t noise_bits;          /* and the register whose value is heard */
     /* Ace Mode's sas=sinc only (host-side, never read otherwise): the decoded samples before
      * the next grain's first one, oldest first (sas_mix_band_limited). */
@@ -1636,24 +1637,27 @@ static void sas_voice_data_ended(SasVoice *v) {
 }
 
 /* Noise (#5864). A 16-bit register is heard as a signed sample. At each step it moves up one bit, and a 1 comes
- * in where an even number of the bits 0x4e00 is set. The clock value of __sceSasSetNoise sets the samples from
- * one step to the next: with R = 0x20000 >> (value / 4), it is R / (4 + value % 4), rounded down, plus 2. The
- * first step comes after half of R.
+ * in where an even number of the bits 0x4e00 is set. The clock value of __sceSasSetNoise is 4 * a + r: a tick comes
+ * every (0x4000 >> a) + 1 samples, and of eight ticks 4 + r step the register, always the same ones
+ * (k_sas_noise_steps, bit n for tick n of the eight). With a = 15 every second sample is a step, whatever r is.
  *
- * PSP-measured (PSP-SAS-008, sas-rest-noise-*): the values 0, 1, 8, 16, 24, 32, 40, 48, 56 and 63 give every
- * sample and every sum recorded over 66 grains (test_sas_noise_psp_sas_008); the runtime starts the voice 33
- * samples earlier (#1296). Inferred: the values in between, and that each voice has a register of its own, which
- * a key-on starts anew; every record is of one voice after __sceSasInit. */
-static int32_t sas_noise_period(const SasVoice *v) { return 0x20000 >> (v->noise >> 2); }
+ * PSP-measured on 2026-12-26 on one PSP-3000: every change of the first 11 and the number of them over up to 163840
+ * samples, at all 64 clock values (case sas-rev-set, boot 430; test_sas_noise_all_64_clocks), and every sample and
+ * sum over 66 grains at ten (PSP-SAS-008, sas-rest-noise-*; test_sas_noise_psp_sas_008). The runtime starts the voice 33
+ * samples earlier (#1296). Inferred: that each voice has a register of its own, which a key-on starts anew; every record is of one voice
+ * after __sceSasInit. */
+static const uint8_t k_sas_noise_steps[5] = {0xaa, 0xea, 0xee, 0xfe, 0x55};
 
 static int sas_noise_sample(SasVoice *v) {
-    if (v->noise_wait < 0) {
-        const uint32_t taps = v->noise_bits & 0x4e00u;
-        const uint32_t odd = (taps >> 14 ^ taps >> 11 ^ taps >> 10 ^ taps >> 9) & 1u;
-        v->noise_bits = (uint16_t)(v->noise_bits << 1 | (odd ^ 1u));
-        v->noise_wait = sas_noise_period(v);
-    } else {
-        v->noise_wait -= 4 + (v->noise & 3);
+    const uint32_t a = (uint32_t)v->noise >> 2;
+    if (!v->noise_wait--) {
+        if (k_sas_noise_steps[a == 15u ? 4u : (uint32_t)v->noise & 3u] >> (v->noise_tick & 7u) & 1u) {
+            const uint32_t taps = v->noise_bits & 0x4e00u;
+            const uint32_t odd = (taps >> 14 ^ taps >> 11 ^ taps >> 10 ^ taps >> 9) & 1u;
+            v->noise_bits = (uint16_t)(v->noise_bits << 1 | (odd ^ 1u));
+        }
+        v->noise_tick++;
+        v->noise_wait = 0x4000 >> a;
     }
     return (int16_t)v->noise_bits;
 }
@@ -1999,7 +2003,7 @@ static uint32_t h_SasInit(CpuState *s) {
 
 /* A voice's playback position and decoder state, back to the start of its source. */
 static void sas_voice_restart(SasVoice *v) {
-    v->noise_bits = 0u; v->noise_wait = sas_noise_period(v) / 2 - (v->noise & 3);
+    v->noise_bits = 0u; v->noise_tick = 0u; v->noise_wait = 0;
     v->pos = 0; v->pcm_pos = 0; v->hist1 = v->hist2 = 0; v->bufn = v->bufi = 0; v->frac = 0;
     memset(v->rs_hist, 0, sizeof(v->rs_hist));
 }
