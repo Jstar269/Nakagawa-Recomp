@@ -838,7 +838,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-KERNEL-STATUS-001 FPL create, exhaustion, status, free and delete cells)
 - **`h_AllocateFplCB`** (`sceKernel`): `sceKernelAllocateFplCB` (0xe7282cb6)
   - Limitation: the test pins the context refusal ahead of the pool lookup and an immediate allocation; the callback cells of the recording, timeouts and several waiters have no test through this NID
-  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled, for a bad and a valid pool
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler, for a bad and a valid pool
   - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): fpl block: release, delete, cancel and timeout around a callback
   - Evidence: tests/native/hle_thread_selftest.c:test_allocate_fpl_context_precedence
 - **`h_AllocateVpl`** (`sceKernel`): `sceKernelAllocateVpl` (0xbed27435)
@@ -1210,14 +1210,16 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: uOFW src/kd/modulemgr/loadModule.c (the path is opened in the caller's context, then the device is asked whether a module may load)
   - Evidence: tests/native/hle_thread_selftest.c:test_guest_module_load_binding
 - **`h_LockLwMutex`** (`sceKernel`): `_sceKernelLockLwMutex` (0x7cff8cf3), `sceKernelLockLwMutex` (0xbea46419)
-  - Limitation: uncontended and recursive acquisition, blocking until the owner's hand-off, the self-held non-recursive refusal and the timeout code follow the recorded cells; invalid workareas, a count of 0 or below, an unwritable timeout pointer, callback delivery during the wait, interrupt context and several-waiter ordering are not measured (#341)
+  - Limitation: uncontended and recursive acquisition, blocking until the owner's hand-off, the self-held non-recursive refusal and the timeout code follow the recorded cells; invalid workareas, a count of 0 or below, an unwritable timeout pointer, callback delivery during the wait and several-waiter ordering are not measured (#341)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 LwMutex cells: an owner's unlock hands ownership directly to the waiter; a self-held non-recursive timed Lock fails immediately with 0x800201CF)
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler, for a bad count and a free mutex
   - Evidence: tests/native/hle_thread_selftest.c:test_lwmutex_hardware_codes
   - Evidence: tests/native/hle_thread_selftest.c:test_b23_second_round
 - **`h_LockLwMutexCB`** (`sceKernel`): `sceKernelLockLwMutexCB` (0x1fc64e09), `_sceKernelLockLwMutexCB` (0x31327f19)
   - Limitation: the tests pin the callback before the block, the hand-off after an unlock and the recursion refusal after a callback took a level; the recorded uncontended lock leaves a pending callback pending, and that cell, a delete from the callback and the timeout durations have no test here; both NIDs share this handler and only sceKernelLockLwMutexCB is recorded
   - Evidence: PSPAutotests tests/threads/lwmutex/callbacks.expected (e37443a6, recorded on a PSP): a pending callback runs before the lock blocks; the lock then answers 0 after a release, 0x800201B5 after a delete and 0x800201A8 with 0 left after a timeout
   - Evidence: PSPAutotests tests/threads/scheduling/waittimeouts.expected (e37443a6, recorded on a PSP): LockLwMutexCB timeouts of 0 to 1000 us answer 0x800201A8
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): as sceKernelLockLwMutex
   - Evidence: tests/native/hle_thread_selftest.c:test_lock_lwmutex_cb_runs_callbacks
   - Evidence: tests/native/hle_thread_selftest.c:test_lock_lwmutex_cb_overflow_after_callback
 - **`h_LockMutex`** (`sceKernel`): `sceKernelLockMutex` (0xb011b11f)
@@ -1542,9 +1544,9 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-WAIT-001: event signal/cancel before deadline and late dispatch)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01: event flag poll/wait modes and outputs)
 - **`h_WaitEventFlagCB`** (`sceKernel`): `sceKernelWaitEventFlagCB` (0x328c546a)
-  - Limitation: with interrupts or dispatch disabled the recording answers 0x800201A7 for a bad flag and for an already-set pattern too, while this handler answers 0x8002019A and 0 there; timeout durations and several waiters are not pinned
+  - Limitation: an already set flag in an interrupt handler answers 0x80020064 as a bad one does, inferred and not recorded; timeout durations and several waiters are not pinned
   - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): event flag block: release, delete (0x800201B5), cancel (0x800201A9) and timeout (0x800201A8, 0 left) around a callback
-  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): an invalid mode answers 0x80020195 and an unmatched valid flag 0x800201A7 with interrupts or dispatch disabled
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): with interrupts or dispatch disabled an invalid mode answers 0x80020195, and a bad, an unmatched and an already set flag 0x800201A7; in an interrupt handler an invalid mode, a bad and an unmatched flag answer 0x80020064
   - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
   - Evidence: tests/native/hle_thread_selftest.c:test_evf_cb_immediate
   - Evidence: tests/native/hle_thread_selftest.c:test_evf_typed_uids_and_delete
@@ -1554,7 +1556,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01: semaphore count and wait results)
 - **`h_WaitSemaCB`** (`sceKernel`): `sceKernelWaitSemaCB` (0x6d212bac)
   - Limitation: the tests pin the context refusals, one callback before a block, a delete from and after the callback, and a signalled wake; the time left after a satisfied timed wait is PPSSPP-derived, and timeout durations, several waiters and a callback that waits itself are not pinned
-  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled, for a bad semaphore, a bad count and a valid wait
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler, for a bad semaphore, a bad count and a valid wait
   - Evidence: PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): sema block: release, delete (0x800201B5), cancel (0x800201A9) and timeout (0x800201A8, 0 left) around a callback
   - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
   - Evidence: tests/native/hle_thread_selftest.c:test_wait_sema_count_validation
@@ -2497,6 +2499,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
 - **`h_UmdWaitDriveStat`** (`sceUmd`): `sceUmdWaitDriveStat` (0x8ef08fce)
   - Limitation: the recorded codes and waits are reproduced; the drive states a disc swap passes through are not modelled (#341)
   - Evidence: PSPAutotests tests/umd/api/api.expected (a stat with no valid bit 0x80010016, checked first; dispatch or interrupts disabled 0x800201A7; an already satisfied wait 0; a cancel 0x800201A9)
+  - Evidence: PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a valid stat 0x80020064 in an interrupt handler, for all three waits
   - Evidence: PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat
   - Evidence: tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state

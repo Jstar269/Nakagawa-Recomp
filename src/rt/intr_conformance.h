@@ -268,26 +268,23 @@ static const IcProbe kIcMatrix[] = {
  *   - normal "Bad sema" is now UNKNOWN_SEMID rather than the 0x80020000 seam,
  *     which is hardware-measured, but by wait.expected L21/L23 -- waits.expected
  *     has no normal column, so this stays a CONTROL here;
- *   - intr-ctx "Bad sema" is UNKNOWN_SEMID for the same reason and remains a
- *     known deviation from ILLEGAL_CONTEXT, which is PR-D's cell to fix;
- *   - normal "Invalid count" was IC_BLOCKED and is now ILLEGAL_COUNT (control);
- *   - intr-ctx "Invalid count" was NOT RUN under the spin-unbounded gate. The
- *     gate reads the normal-context leg, that leg now RETURNS, so the cell is
- *     executed for the first time. It is a known deviation, not a regression. */
+ *   - intr-ctx "Bad sema" and "Invalid count" are ILLEGAL_CONTEXT, as recorded
+ *     (L331/L332, L334/L335): the same entry check answers there (#6094);
+ *   - normal "Invalid count" was IC_BLOCKED and is now ILLEGAL_COUNT (control). */
 { "sceKernelWaitSema", 0x4e3a1105u, "Bad sema", ICG_SEMA, 0,
-  {0, 54, 331, 55}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x80020199u), CNW, IC_RET(0x80020199u), CNW},
+  {0, 54, 331, 55}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x80020199u), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 { "sceKernelWaitSema", 0x4e3a1105u, "Invalid count", ICG_SEMA, 1,
-  {0, 56, 332, 57}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x800201bdu), CNW, IC_RET(0x800201bdu), CNW},
+  {0, 56, 332, 57}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x800201bdu), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 { "sceKernelWaitSema", 0x4e3a1105u, "Valid sema", ICG_SEMA, 2,
   {0, 58, 333, 59}, {ICU, CNW, ILCTX, CNW}, {ICB, CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_WOULD_BLOCK},
 { "sceKernelWaitSemaCB", 0x6d212bacu, "Bad sema", ICG_SEMA, 0,
-  {0, 62, 334, 63}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x80020199u), CNW, IC_RET(0x80020199u), CNW},
+  {0, 62, 334, 63}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x80020199u), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 { "sceKernelWaitSemaCB", 0x6d212bacu, "Invalid count", ICG_SEMA, 1,
-  {0, 64, 335, 65}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x800201bdu), CNW, IC_RET(0x800201bdu), CNW},
+  {0, 64, 335, 65}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x800201bdu), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 { "sceKernelWaitSemaCB", 0x6d212bacu, "Valid sema", ICG_SEMA, 2,
   {0, 66, 336, 67}, {ICU, CNW, ILCTX, CNW}, {ICB, CNW, ILCTX, CNW},
@@ -298,58 +295,55 @@ static const IcProbe kIcMatrix[] = {
  * restriction with interrupts disabled (L72) but LOSES to it inside an interrupt
  * (L338). This single pair is why a universal pre-handler gate is wrong.
  *
- * Issue #1389 moved the "Bad flag" base[] cells from the 0x80020000 seam to
+ * Issue #1389 moved the "Bad flag" normal cells from the 0x80020000 seam to
  * UNKNOWN_EVFID (0x8002019A), the code PSP-B1-01 measures for an unknown or
  * deleted flag and PSPAutotests tests/threads/events/wait.expected L35 shows in
  * normal context. Normal stays a CONTROL here (waits.expected has no normal
- * column); the other three stay known deviations, because L70/L71 and L80/L81
- * put CAN_NOT_WAIT ahead of the lookup and L337/L340 ILLEGAL_CONTEXT. */
+ * column). L70/L71 and L80/L81 put CAN_NOT_WAIT ahead of the lookup, L337/L340
+ * ILLEGAL_CONTEXT (#6094). "Already set" in an interrupt handler has no recording;
+ * ILLEGAL_CONTEXT follows from "Bad flag" there: a call that is refused before the
+ * flag is looked up can't depend on its pattern. */
 { "sceKernelWaitEventFlag", 0x402fcf22u, "Bad flag", ICG_EVF, 0,
-  {0, 70, 337, 71}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x8002019au), IC_RET(0x8002019au), IC_RET(0x8002019au), IC_RET(0x8002019au)},
+  {0, 70, 337, 71}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x8002019au), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 { "sceKernelWaitEventFlag", 0x402fcf22u, "Invalid mode", ICG_EVF, 1,
-  {0, 72, 338, 73}, {ICU, IC_RET(0x80020195u), ILCTX, IC_RET(0x80020195u)}, {IC_RET(0x80020195u), IC_RET(0x80020195u), IC_RET(0x80020195u), IC_RET(0x80020195u)},
+  {0, 72, 338, 73}, {ICU, IC_RET(0x80020195u), ILCTX, IC_RET(0x80020195u)}, {IC_RET(0x80020195u), IC_RET(0x80020195u), ILCTX, IC_RET(0x80020195u)},
   {IC_PREC_NA, IC_PREC_PARAM, IC_PREC_CONTEXT, IC_PREC_PARAM}, IC_HW_IMMEDIATE},
 { "sceKernelWaitEventFlag", 0x402fcf22u, "Valid flag", ICG_EVF, 2,
   {0, 74, 339, 75}, {ICU, CNW, ILCTX, CNW}, {ICB, CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_WOULD_BLOCK},
 { "sceKernelWaitEventFlag", 0x402fcf22u, "Already set", ICG_EVF, 3,
-  {0, 76, 0, 77}, {ICU, CNW, ICU, CNW}, {IC_RET(0), IC_RET(0), IC_RET(0), IC_RET(0)},
+  {0, 76, 0, 77}, {ICU, CNW, ICU, CNW}, {IC_RET(0), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_UNKNOWN, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 { "sceKernelWaitEventFlagCB", 0x328c546au, "Bad flag", ICG_EVF, 0,
-  {0, 80, 340, 81}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x8002019au), IC_RET(0x8002019au), IC_RET(0x8002019au), IC_RET(0x8002019au)},
+  {0, 80, 340, 81}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x8002019au), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 { "sceKernelWaitEventFlagCB", 0x328c546au, "Invalid mode", ICG_EVF, 1,
-  {0, 82, 341, 83}, {ICU, IC_RET(0x80020195u), ILCTX, IC_RET(0x80020195u)}, {IC_RET(0x80020195u), IC_RET(0x80020195u), IC_RET(0x80020195u), IC_RET(0x80020195u)},
+  {0, 82, 341, 83}, {ICU, IC_RET(0x80020195u), ILCTX, IC_RET(0x80020195u)}, {IC_RET(0x80020195u), IC_RET(0x80020195u), ILCTX, IC_RET(0x80020195u)},
   {IC_PREC_NA, IC_PREC_PARAM, IC_PREC_CONTEXT, IC_PREC_PARAM}, IC_HW_IMMEDIATE},
 { "sceKernelWaitEventFlagCB", 0x328c546au, "Valid flag", ICG_EVF, 2,
   {0, 84, 342, 85}, {ICU, CNW, ILCTX, CNW}, {ICB, CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_WOULD_BLOCK},
 { "sceKernelWaitEventFlagCB", 0x328c546au, "Already set", ICG_EVF, 3,
-  {0, 86, 0, 87}, {ICU, CNW, ICU, CNW}, {IC_RET(0), IC_RET(0), IC_RET(0), IC_RET(0)},
+  {0, 86, 0, 87}, {ICU, CNW, ICU, CNW}, {IC_RET(0), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_UNKNOWN, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 
 /* ---- group D: fixed-size pool ------------------------------------------- */
-/* PR-C1 promoted the intr-off and disp-off cells of all four rows: the blocking
- * Allocate forms now answer CAN_NOT_WAIT ahead of the FPL object lookup. The
- * normal cells keep their control values and the intr-ctx cells stay pinned to
- * the pre-existing deviation -- sched_wait_permitted() is true inside a handler,
- * so the new check cannot fire there. Those belong to PR-D.
- * Bad-fpl base moved to 0x8002019d: PSP-measured 2026-10-15 (SCE_KERNEL_ERROR_
- * UNKNOWN_FPLID). The normal cell is a control and follows that measurement; the
- * interrupt-context hardware cell is still ILLEGAL_CONTEXT, so that cell remains a
- * known deviation (base != hw) until PR-D adds the interrupt-context gate. */
+/* The blocking Allocate forms answer the context ahead of the FPL object lookup:
+ * CAN_NOT_WAIT with interrupts or dispatch off (PR-C1), ILLEGAL_CONTEXT in an interrupt
+ * handler (#6094). The normal cells are controls; "Bad fpl" there is 0x8002019d,
+ * PSP-measured 2026-10-15 (SCE_KERNEL_ERROR_UNKNOWN_FPLID). */
 { "sceKernelAllocateFpl", 0xd979e9bfu, "Bad fpl", ICG_FPL, 0,
-  {0, 102, 347, 103}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x8002019du), CNW, IC_RET(0x8002019du), CNW},
+  {0, 102, 347, 103}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x8002019du), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 { "sceKernelAllocateFpl", 0xd979e9bfu, "Valid fpl", ICG_FPL, 1,
-  {0, 104, 348, 105}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0), CNW, IC_RET(0), CNW},
+  {0, 104, 348, 105}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 { "sceKernelAllocateFplCB", 0xe7282cb6u, "Bad fpl", ICG_FPL, 0,
-  {0, 108, 349, 109}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x8002019du), CNW, IC_RET(0x8002019du), CNW},
+  {0, 108, 349, 109}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x8002019du), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 { "sceKernelAllocateFplCB", 0xe7282cb6u, "Valid fpl", ICG_FPL, 1,
-  {0, 110, 350, 111}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0), CNW, IC_RET(0), CNW},
+  {0, 110, 350, 111}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 
 /* ---- group E: mutex ----------------------------------------------------- */
@@ -374,19 +368,19 @@ static const IcProbe kIcMatrix[] = {
 
 /* ---- group F: lightweight mutex ----------------------------------------- */
 /* "Bad count" is count 9 on a non-recursive LwMutex: the handler answers ILLEGAL_COUNT
- * (pspautotests tests/threads/lwmutex/lock.expected "Lock 0 => 2", 800201BD) in every
- * context, ahead of the context checks it does not yet make. */
+ * (pspautotests tests/threads/lwmutex/lock.expected "Lock 0 => 2", 800201BD) where a
+ * thread may wait; elsewhere the context is answered first, for a free mutex too. */
 { "sceKernelLockLwMutex", 0xbea46419u, "Bad count", ICG_LWMUTEX, 0,
-  {0, 184, 377, 185}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x800201bdu), IC_RET(0x800201bdu), IC_RET(0x800201bdu), IC_RET(0x800201bdu)},
+  {0, 184, 377, 185}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x800201bdu), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 { "sceKernelLockLwMutex", 0xbea46419u, "Valid mutex", ICG_LWMUTEX, 1,
-  {0, 186, 378, 187}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0), IC_RET(0), IC_RET(0), IC_RET(0)},
+  {0, 186, 378, 187}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 { "sceKernelLockLwMutexCB", 0x1fc64e09u, "Bad count", ICG_LWMUTEX, 0,
-  {0, 190, 379, 191}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x800201bdu), IC_RET(0x800201bdu), IC_RET(0x800201bdu), IC_RET(0x800201bdu)},
+  {0, 190, 379, 191}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0x800201bdu), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 { "sceKernelLockLwMutexCB", 0x1fc64e09u, "Valid mutex", ICG_LWMUTEX, 1,
-  {0, 192, 380, 193}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0), IC_RET(0), IC_RET(0), IC_RET(0)},
+  {0, 192, 380, 193}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_IMMEDIATE},
 
 /* ---- group G: thread join ----------------------------------------------- */
@@ -429,19 +423,19 @@ static const IcProbe kIcMatrix[] = {
   {0, 296, 413, 297}, {ICU, IC_RET(0x80010016u), IC_RET(0x80010016u), IC_RET(0x80010016u)}, {IC_RET(0x80010016u), IC_RET(0x80010016u), IC_RET(0x80010016u), IC_RET(0x80010016u)},
   {IC_PREC_NA, IC_PREC_PARAM, IC_PREC_PARAM, IC_PREC_PARAM}, IC_HW_IMMEDIATE},
 { "sceUmdWaitDriveStat", 0x8ef08fceu, "Valid type", ICG_UMD, 1,
-  {0, 298, 414, 299}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0), CNW, IC_RET(0), CNW},
+  {0, 298, 414, 299}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_WOULD_BLOCK},
 { "sceUmdWaitDriveStatWithTimer", 0x56202973u, "Invalid type", ICG_UMD, 0,
   {0, 302, 415, 303}, {ICU, IC_RET(0x80010016u), IC_RET(0x80010016u), IC_RET(0x80010016u)}, {IC_RET(0x80010016u), IC_RET(0x80010016u), IC_RET(0x80010016u), IC_RET(0x80010016u)},
   {IC_PREC_NA, IC_PREC_PARAM, IC_PREC_PARAM, IC_PREC_PARAM}, IC_HW_IMMEDIATE},
 { "sceUmdWaitDriveStatWithTimer", 0x56202973u, "Valid type", ICG_UMD, 1,
-  {0, 304, 416, 305}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0), CNW, IC_RET(0), CNW},
+  {0, 304, 416, 305}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_WOULD_BLOCK},
 { "sceUmdWaitDriveStatCB", 0x4a9e5e29u, "Invalid type", ICG_UMD, 0,
   {0, 308, 417, 309}, {ICU, IC_RET(0x80010016u), IC_RET(0x80010016u), IC_RET(0x80010016u)}, {IC_RET(0x80010016u), IC_RET(0x80010016u), IC_RET(0x80010016u), IC_RET(0x80010016u)},
   {IC_PREC_NA, IC_PREC_PARAM, IC_PREC_PARAM, IC_PREC_PARAM}, IC_HW_IMMEDIATE},
 { "sceUmdWaitDriveStatCB", 0x4a9e5e29u, "Valid type", ICG_UMD, 1,
-  {0, 310, 418, 311}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0), CNW, IC_RET(0), CNW},
+  {0, 310, 418, 311}, {ICU, CNW, ILCTX, CNW}, {IC_RET(0), CNW, ILCTX, CNW},
   {IC_PREC_NA, IC_PREC_CONTEXT, IC_PREC_CONTEXT, IC_PREC_CONTEXT}, IC_HW_WOULD_BLOCK},
 
 /* ---- group J: controller ------------------------------------------------ */

@@ -1477,7 +1477,8 @@ static uint32_t sema_wait_left(uint32_t sema, uint32_t result) {
  *  1. CONTEXT.  tests/intr/waits.expected probes this API with a bad id and with
  *     an invalid count, and gets CAN_NOT_WAIT for BOTH with interrupts disabled
  *     (L54, L56 / CB L62, L64) and with dispatch disabled (L55, L57 / CB L63,
- *     L65).  In normal context those same two calls answer 80020199 and
+ *     L65), and ILLEGAL_CONTEXT for both in an interrupt handler (L331, L332 /
+ *     CB L334, L335).  In normal context those same two calls answer 80020199 and
  *     800201BD (wait.expected L21/L23, L3/L13), so the context decision must
  *     come ahead of the object lookup AND ahead of count validation.  Being
  *     ahead of the lookup necessarily also puts it ahead of the availability
@@ -1518,8 +1519,8 @@ static uint32_t sema_wait_left(uint32_t sema, uint32_t result) {
 static uint32_t sema_wait_entry(const char *who, uint32_t uid, int need, Sync **out) {
     uint32_t err = 0;
     Sync *m = NULL;
-    if (!sched_wait_permitted()) {
-        err = SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    if ((err = hle_wait_refused()) != 0u) {
+        /* refused where a thread may not wait, whatever the semaphore holds */
     } else if ((m = sync_find(uid, SYNC_KIND_SEMA)) == NULL) {
         err = SCE_KERNEL_ERROR_UNKNOWN_SEMID;
     } else if (need <= 0 || need > m->maxc) {
@@ -1583,7 +1584,6 @@ static uint32_t h_WaitSema(CpuState *s) {
     if (toptr && !sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (hle_log_on())
         fprintf(stderr, "HLE: WaitSema uid=0x%x count=%d need=%d (from 0x%x)\n", uid, m->count, need, sched_current_uid());
-    if (m->count < need && (err = hle_wait_refused()) != 0u) return err;
     /* The deadline is fixed by the first block; a wake that finds the count taken
      * by another thread re-waits only for what is left, and a released waiter that
      * resumes after the deadline times out instead of starting a fresh full wait. */
@@ -1652,7 +1652,6 @@ static uint32_t h_WaitSemaCB(CpuState *s) {
     if (toptr && !sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (hle_log_on())
         fprintf(stderr, "HLE: WaitSemaCB uid=0x%x count=%d need=%d (from 0x%x)\n", uid, m->count, need, sched_current_uid());
-    if (m->count < need && (err = hle_wait_refused()) != 0u) return err;
 
     sched_vtime_refresh();
     uint64_t start = sched_vtime_us();
@@ -2150,10 +2149,6 @@ static int lwmutex_acquire_timeout(uint32_t wa, int count, int blocking, uint32_
             return LWMUTEX_TAKEN;
         }
         if (!blocking) return LWMUTEX_BUSY;
-        if (sched_servicing_interrupts()) {   /* no thread to park (hle_wait_refused) */
-            if (wake_out) *wake_out = SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
-            return LWMUTEX_WAKE_RESULT;
-        }
         if (is_cb && sr_thread_has_pending_callbacks(cur)) {
             sr_thread_dispatch_callbacks();
             continue;   /* the mutex may have changed while the callbacks ran */
@@ -2224,6 +2219,10 @@ static uint32_t h_lwmutex_lock_common(CpuState *s, int is_cb) {
     /* a0=workarea, a1=lockCount, a2=timeout ptr. */
     uint32_t wa = A0;
     if (!lwmutex_workarea_ok(wa)) return 0x80000103u;
+    /* Where a thread may not wait the lock is refused, a free mutex and a wrong count included
+     * (waits.expected L184-L187, L190-L193; in an interrupt handler L377-L380). */
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
     /* pspautotests tests/threads/lwmutex/lock.expected "Lock 0 => 0" and "Lock 0 => -1":
      * a count <= 0 is ILLEGAL_COUNT, recursive or not, and takes nothing. */
     int count = (int)A1; if (count <= 0) return 0x800201bdu;  /* ILLEGAL_COUNT */
@@ -2997,22 +2996,25 @@ static uint32_t h_ClearEventFlag(CpuState *s) {
     Sync *m = evf_find(A0); if (!m) return SCE_KERNEL_ERROR_UNKNOWN_EVFID;
     m->pattern = sr_evf_clear_pattern(m->pattern, A1); return 0;
 }
+/* What both waits check before they look the flag up (waits.expected). In an interrupt handler the
+ * context comes first, ahead of a wrong mode (L337/L338, L340/L341). With interrupts or dispatch
+ * off a wrong mode wins (L72/L73, L82/L83), then the context, whether or not there is such a flag
+ * (L70/L71, L80/L81) and whether or not its pattern matches already (L76/L77, L86/L87). A refused
+ * call writes no outBits and no timeout, consumes no pattern and runs no callback. */
+static uint32_t evf_wait_entry(uint32_t bits, uint32_t mode) {
+    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
+    const uint32_t rc = sr_evf_check_wait_args(bits, mode);
+    return rc ? rc : hle_wait_refused();
+}
+
 static uint32_t h_WaitEventFlag(CpuState *s) {
     /* a0=uid, a1=bits, a2=mode, a3=outBits, [sp+16]=timeout. */
     uint32_t uid = A0, bits = A1, mode = A2, outp = A3, toptr = stack_arg(s, 0);
-    uint32_t rc = sr_evf_check_wait_args(bits, mode);
+    const uint32_t rc = evf_wait_entry(bits, mode);
     if (rc) return rc;
     Sync *m = evf_find(uid); if (!m) return SCE_KERNEL_ERROR_UNKNOWN_EVFID;
     if (hle_log_on())
         fprintf(stderr, "HLE: WaitEventFlag uid=0x%x bits=0x%x pattern=0x%x (from 0x%x)\n", uid, bits, m->pattern, sched_current_uid());
-    /* Third in line, and the ordering is the whole point. sr_evf_check_wait_args()
-     * above already returned ILLEGAL_MODE for mode 0xFF, which hardware confirms beats
-     * the context error (L72/L73) -- that cell must keep returning 0x80020195. The
-     * object lookup keeps its precedence too, and an already-satisfied pattern is
-     * consumed normally. Only a pattern that does not match yet is a genuine wait.
-     * A rejected call writes no outBits and consumes no pattern. (L74/L75) */
-    if (!sr_evf_matches(m->pattern, bits, mode) && (rc = hle_wait_refused()) != 0u)
-        return rc;
     /* Measured (PSP-B2-01): a second waiter on a single-wait flag
      * (attr without 0x200) is rejected at once with 0x800201B0, leaving its
      * timeout and outBits untouched. */
@@ -3081,16 +3083,12 @@ static uint32_t h_WaitEventFlag(CpuState *s) {
 static uint32_t h_WaitEventFlagCB(CpuState *s) {
     /* a0=uid, a1=bits, a2=mode, a3=outBits, [sp+16]=timeout. */
     uint32_t uid = A0, bits = A1, mode = A2, outp = A3, toptr = stack_arg(s, 0);
-    uint32_t rc = sr_evf_check_wait_args(bits, mode);
+    /* Ahead of the clock sample and the callback loop, so a refused call leaves both alone. */
+    const uint32_t rc = evf_wait_entry(bits, mode);
     if (rc) return rc;
     Sync *m = evf_find(uid); if (!m) return SCE_KERNEL_ERROR_UNKNOWN_EVFID;
     if (hle_log_on())
         fprintf(stderr, "HLE: WaitEventFlagCB uid=0x%x bits=0x%x pattern=0x%x (from 0x%x)\n", uid, bits, m->pattern, sched_current_uid());
-    /* Same ordering as the non-CB form, and ahead of the clock sample and callback
-     * loop so a rejected call leaves both untouched. ILLEGAL_MODE still wins (L82/L83);
-     * an already-set pattern still returns 0. (L84/L85) */
-    if (!sr_evf_matches(m->pattern, bits, mode) && (rc = hle_wait_refused()) != 0u)
-        return rc;
     /* Measured (PSP-B2-01): same single-wait rejection as the non-CB
      * form; a rejected call touches neither the timeout nor outBits. */
     if (!sr_evf_matches(m->pattern, bits, mode) && !(m->attr & 0x200u) &&

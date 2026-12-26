@@ -568,10 +568,12 @@ static uint32_t h_TryAllocateFpl(CpuState *s) {
  * sceKernelTryAllocateFpl they are subject to the interrupt/dispatch context rule.
  * waits.expected puts the context decision ahead of the FPL object lookup: a bad
  * fpl id answers CAN_NOT_WAIT rather than the bad-id error, and so does a valid
- * pool that could have satisfied the request immediately. One leading check
- * covers both cases before any lookup or mutation. */
+ * pool that could have satisfied the request immediately; in an interrupt handler
+ * both answer ILLEGAL_CONTEXT (L347-L350). One leading check covers all of them
+ * before any lookup or mutation. */
 static uint32_t allocate_fpl_common(CpuState *s, int is_cb) {
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
+    const uint32_t refused = hle_wait_refused();
+    if (refused) return refused;
 
     uint32_t uid = A0, out = A1, toptr = A2;
     FplPool *p = fpl_lookup(uid);
@@ -604,7 +606,6 @@ static uint32_t allocate_fpl_common(CpuState *s, int is_cb) {
     }
 
     uint32_t cur_thid = sched_current_uid();
-    if (sched_servicing_interrupts()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
     if (cur_thid == 0) {
         /* Direct invocation outside scheduler thread fiber cannot block */
         return FPL_UNMEASURED_NO_SPACE;

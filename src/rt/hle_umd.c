@@ -121,11 +121,11 @@ static void sr_umd_signal_ready(void) {
  * 0xffffffc4) answers 0x80010016, checked first; other bits beside a waitable one are ignored
  * (0xFF returns 0 in tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected). With
  * dispatch (or interrupts) disabled the answer is 0x800201a7 whether or not the wait is
- * satisfied. Returns 0 to go on. */
+ * satisfied, and in an interrupt handler 0x80020064 (waits.expected L414, L416, L418).
+ * Returns 0 to go on. */
 static uint32_t umd_wait_precheck(uint32_t want) {
     if ((want & UMD_STAT_WAITABLE) == 0u) return 0x80010016u;
-    if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
-    return 0u;
+    return hle_wait_refused();
 }
 
 /* PSP rounds small UMD wait timeouts upward (api.expected "Timeouts": 5, 20, 100, 200 -> ~250 us). */
@@ -149,7 +149,6 @@ static uint32_t umd_wait_drive_stat(uint32_t want, uint32_t timeout_us) {
     uint32_t refused = umd_wait_precheck(want);
     if (refused) return refused;
     if (umd_wait_satisfied(want)) return 0;
-    if ((refused = hle_wait_refused()) != 0u) return refused;
     /* api.expected "Zero timeout": timeout 0 waits until cancelled. Without a current thread
      * nothing can wait, so that case keeps the timeout answer. */
     if (sched_current_uid() == 0u) return 0x800201A8u;

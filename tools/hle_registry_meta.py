@@ -3216,7 +3216,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_AllocateFplCB": {
         "status": "partial",
         "evidence": [
-            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled, for a bad and a valid pool",
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler, for a bad and a valid pool",
             "PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): fpl block: release, delete, cancel and timeout around a callback",
             "tests/native/hle_thread_selftest.c:test_allocate_fpl_context_precedence",
         ],
@@ -3592,12 +3592,12 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): event flag block: release, delete (0x800201B5), cancel (0x800201A9) and timeout (0x800201A8, 0 left) around a callback",
-            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): an invalid mode answers 0x80020195 and an unmatched valid flag 0x800201A7 with interrupts or dispatch disabled",
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): with interrupts or dispatch disabled an invalid mode answers 0x80020195, and a bad, an unmatched and an already set flag 0x800201A7; in an interrupt handler an invalid mode, a bad and an unmatched flag answer 0x80020064",
             "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
             "tests/native/hle_thread_selftest.c:test_evf_cb_immediate",
             "tests/native/hle_thread_selftest.c:test_evf_typed_uids_and_delete",
         ],
-        "limitation": "with interrupts or dispatch disabled the recording answers 0x800201A7 for a bad flag and for an already-set pattern too, while this handler answers 0x8002019A and 0 there; timeout durations and several waiters are not pinned",
+        "limitation": "an already set flag in an interrupt handler answers 0x80020064 as a bad one does, inferred and not recorded; timeout durations and several waiters are not pinned",
     },
     "h_WaitSema": {
         "status": "partial",
@@ -3610,7 +3610,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_WaitSemaCB": {
         "status": "partial",
         "evidence": [
-            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled, for a bad semaphore, a bad count and a valid wait",
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler, for a bad semaphore, a bad count and a valid wait",
             "PSPAutotests tests/threads/callbacks/waittypes.expected (e37443a6, recorded on a PSP): sema block: release, delete (0x800201B5), cancel (0x800201A9) and timeout (0x800201A8, 0 left) around a callback",
             "tests/native/hle_thread_selftest.c:test_can_not_wait_semantics",
             "tests/native/hle_thread_selftest.c:test_wait_sema_count_validation",
@@ -3983,16 +3983,18 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 LwMutex cells: an owner's unlock hands ownership directly to the waiter; a self-held non-recursive timed Lock fails immediately with 0x800201CF)",
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): 0x800201A7 with interrupts or dispatch disabled and 0x80020064 in an interrupt handler, for a bad count and a free mutex",
             "tests/native/hle_thread_selftest.c:test_lwmutex_hardware_codes",
             "tests/native/hle_thread_selftest.c:test_b23_second_round",
         ],
-        "limitation": "uncontended and recursive acquisition, blocking until the owner's hand-off, the self-held non-recursive refusal and the timeout code follow the recorded cells; invalid workareas, a count of 0 or below, an unwritable timeout pointer, callback delivery during the wait, interrupt context and several-waiter ordering are not measured (#341)",
+        "limitation": "uncontended and recursive acquisition, blocking until the owner's hand-off, the self-held non-recursive refusal and the timeout code follow the recorded cells; invalid workareas, a count of 0 or below, an unwritable timeout pointer, callback delivery during the wait and several-waiter ordering are not measured (#341)",
     },
     "h_LockLwMutexCB": {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/threads/lwmutex/callbacks.expected (e37443a6, recorded on a PSP): a pending callback runs before the lock blocks; the lock then answers 0 after a release, 0x800201B5 after a delete and 0x800201A8 with 0 left after a timeout",
             "PSPAutotests tests/threads/scheduling/waittimeouts.expected (e37443a6, recorded on a PSP): LockLwMutexCB timeouts of 0 to 1000 us answer 0x800201A8",
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): as sceKernelLockLwMutex",
             "tests/native/hle_thread_selftest.c:test_lock_lwmutex_cb_runs_callbacks",
             "tests/native/hle_thread_selftest.c:test_lock_lwmutex_cb_overflow_after_callback",
         ],
@@ -4661,6 +4663,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/umd/api/api.expected (a stat with no valid bit 0x80010016, checked first; dispatch or interrupts disabled 0x800201A7; an already satisfied wait 0; a cancel 0x800201A9)",
+            "PSPAutotests tests/intr/waits.expected (e37443a6, recorded on a PSP): a valid stat 0x80020064 in an interrupt handler, for all three waits",
             "PSPAutotests tests/umd/wait/wait.expected and tests/umd/callbacks/umd.expected (a wait ends when any of its states is true; 0xFF returns 0 on the deactivated drive; recorded through sceUmdWaitDriveStatCB)",
             "tests/native/hle_thread_selftest.c:test_wc_umd_wait_drive_stat",
             "tests/native/hle_thread_selftest.c:test_wc_umd_wait_any_state",

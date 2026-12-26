@@ -282,7 +282,8 @@ value in the snapshot column below is the pinned `base[]` entry in
 > **Snapshot boundary.** This table predates the dedicated Mutex handlers
 > (`h_LockMutex`/`h_LockMutexCB` in `src/rt/hle.c`): the 18 Mutex cells it
 > counts as `h_ok` deviations have since moved. The tables are preserved
-> unchanged as historical evidence — do not cite their totals as current.
+> unchanged as historical evidence — do not cite their totals as current. Since
+> 26 December 2026 no cell of the live table is a known deviation (#6094).
 > Current counts live in `src/rt/intr_conformance.h` and are enforced by
 > `tools/test_intr_waits_matrix.py`; regenerate the table from there instead
 > of hand-editing the numbers below.
@@ -503,9 +504,9 @@ route hardware uses rather than by an unsatisfiable-wait accident.
 | `sceKernelWaitThreadEnd` | Bad thread | intr-ctx | L383 | 0x80020197 | 0x80020197 | **CONFORMS** | object |
 | `sceKernelWaitThreadEnd` | Bad thread | disp-off | L205 | 0x80020197 | 0x80020197 | CONFORMS | object |
 | `sceKernelWaitThreadEnd` | Not running | normal | - | unknown | 0x800201a2 | control | n/a |
-| `sceKernelWaitThreadEnd` | Not running | intr-off | L206 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
-| `sceKernelWaitThreadEnd` | Not running | intr-ctx | L384 | 0x80020064 | 0x80020064 | **CONFORMS** | context |
-| `sceKernelWaitThreadEnd` | Not running | disp-off | L207 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
+| `sceKernelWaitThreadEnd` | Not running | intr-off | L206 | 0x800201a7 | 0x800201a2 | known deviation | context |
+| `sceKernelWaitThreadEnd` | Not running | intr-ctx | L384 | 0x80020064 | 0x800201a2 | known deviation | context |
+| `sceKernelWaitThreadEnd` | Not running | disp-off | L207 | 0x800201a7 | 0x800201a2 | known deviation | context |
 | `sceKernelWaitThreadEnd` | Running | normal | - | unknown | WOULD_BLOCK | control | n/a |
 | `sceKernelWaitThreadEnd` | Running | intr-off | L208 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceKernelWaitThreadEnd` | Running | intr-ctx | L385 | 0x80020064 | 0x80020064 | **CONFORMS** | context |
@@ -515,9 +516,9 @@ route hardware uses rather than by an unsatisfiable-wait accident.
 | `sceKernelWaitThreadEndCB` | Bad thread | intr-ctx | L386 | 0x80020197 | 0x80020197 | **CONFORMS** | object |
 | `sceKernelWaitThreadEndCB` | Bad thread | disp-off | L213 | 0x80020197 | 0x80020197 | CONFORMS | object |
 | `sceKernelWaitThreadEndCB` | Not running | normal | - | unknown | 0x800201a2 | control | n/a |
-| `sceKernelWaitThreadEndCB` | Not running | intr-off | L214 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
-| `sceKernelWaitThreadEndCB` | Not running | intr-ctx | L387 | 0x80020064 | 0x80020064 | **CONFORMS** | context |
-| `sceKernelWaitThreadEndCB` | Not running | disp-off | L215 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
+| `sceKernelWaitThreadEndCB` | Not running | intr-off | L214 | 0x800201a7 | 0x800201a2 | known deviation | context |
+| `sceKernelWaitThreadEndCB` | Not running | intr-ctx | L387 | 0x80020064 | 0x800201a2 | known deviation | context |
+| `sceKernelWaitThreadEndCB` | Not running | disp-off | L215 | 0x800201a7 | 0x800201a2 | known deviation | context |
 | `sceKernelWaitThreadEndCB` | Running | normal | - | unknown | WOULD_BLOCK | control | n/a |
 | `sceKernelWaitThreadEndCB` | Running | intr-off | L216 | 0x800201a7 | 0x800201a7 | **CONFORMS** | context |
 | `sceKernelWaitThreadEndCB` | Running | intr-ctx | L388 | 0x80020064 | 0x80020064 | **CONFORMS** | context |

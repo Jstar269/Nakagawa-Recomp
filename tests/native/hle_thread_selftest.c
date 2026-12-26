@@ -35447,25 +35447,33 @@ static void test_can_not_wait_semantics(void) {
                  "%s invalid mode returns ILLEGAL_MODE ahead of the context error", who);
         expect(sr_syscall(&cpu, nid) == 0x80020195u, msg);
 
-        /* Bad object still answers in the object error space: UNKNOWN_EVFID
-         * (issue #1389; PSPAutotests tests/threads/events/wait.expected L35). */
+        /* The context comes ahead of the flag: there is no such flag, and the answer is the
+         * same (waits.expected L70/L71, L80/L81). */
         memset(&cpu, 0, sizeof cpu);
         cpu.r[4] = 0u; cpu.r[5] = 1u; cpu.r[6] = 0u; cpu.r[7] = 0u; cpu.r[8] = 0u;
-        snprintf(msg, sizeof msg, "%s bad flag still returns its object error", who);
-        expect(sr_syscall(&cpu, nid) == 0x8002019au, msg);
+        snprintf(msg, sizeof msg, "%s bad flag returns CAN_NOT_WAIT ahead of its object error", who);
+        expect(sr_syscall(&cpu, nid) == CNW_ERR, msg);
         cnw_end(0, token);
 
-        /* An already-satisfied pattern is not a wait: it succeeds and is consumed. */
+        /* A pattern that matches already is no wait, and the PSP refuses the call all the same
+         * (L76/L77, L86/L87): nothing is written and nothing consumed. */
         self = cnw_begin(0, &token);
         memset(&cpu, 0, sizeof cpu);
         cpu.r[4] = CNW_NAMEBUF; cpu.r[5] = 0; cpu.r[6] = 1u; cpu.r[7] = 0;  /* pattern 1 */
         evf = sr_syscall(&cpu, NID_CNW_CREATE_EVF);
         memset(&cpu, 0, sizeof cpu);
-        cpu.r[4] = evf; cpu.r[5] = 1u; cpu.r[6] = 0u; cpu.r[7] = 0u; cpu.r[8] = 0u;
+        cpu.r[4] = evf; cpu.r[5] = 1u; cpu.r[6] = 0x20u; cpu.r[7] = CNW_NAMEBUF + 0x20u; cpu.r[8] = 0u;
+        MEM_W32(CNW_NAMEBUF + 0x20u, 0xA5A5A5A5u);
         snprintf(msg, sizeof msg,
-                 "%s on an already-set pattern still succeeds with dispatch disabled", who);
-        expect(sr_syscall(&cpu, nid) == 0u, msg);
+                 "%s on an already-set pattern returns CAN_NOT_WAIT with dispatch disabled", who);
+        expect(sr_syscall(&cpu, nid) == CNW_ERR && MEM_R32(CNW_NAMEBUF + 0x20u) == 0xA5A5A5A5u, msg);
         cnw_end(0, token);
+        /* The same call where waiting is allowed finds the pattern whole, and clears it. */
+        s_cur = (int)(self - s_tcb);
+        cpu.r[4] = evf; cpu.r[5] = 1u; cpu.r[6] = 0x20u; cpu.r[7] = CNW_NAMEBUF + 0x20u; cpu.r[8] = 0u;
+        snprintf(msg, sizeof msg, "%s then takes the pattern the refused call left", who);
+        expect(sr_syscall(&cpu, nid) == 0u && MEM_R32(CNW_NAMEBUF + 0x20u) == 1u, msg);
+        s_cur = -1;
     }
 
     /* ---- 7. thread join: ILLEGAL_THID wins, then the context ------------------ */
