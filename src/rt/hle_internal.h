@@ -1609,6 +1609,12 @@ void ge_list_completed(int slot);
 extern uint64_t s_ge_busy_until_ns;
 extern unsigned s_ge_timing_drawing;
 int ge_timing_on(void);
+/* Opt-in length of short waits (hle_kernel_thread.c, SR_WAIT_TIMING=1, #6101): the microseconds a PSP
+ * takes for a delay, or for a wait that times out, of `usec`. The number itself while the switch is
+ * off, and 0 for 0. */
+int wait_timing_on(void);
+uint64_t wait_timing_delay_us(uint64_t usec);
+uint64_t wait_timing_timeout_us(uint64_t usec);
 void hle_sas_guest_reset(void);
 extern MsgPipe s_msg_pipes[MSG_PIPE_MAX];
 MsgPipe *msg_pipe_find(uint32_t uid);

@@ -1513,8 +1513,10 @@ static uint32_t h_WaitSema(CpuState *s) {
         fprintf(stderr, "HLE: WaitSema uid=0x%x count=%d need=%d (from 0x%x)\n", uid, m->count, need, sched_current_uid());
     /* The deadline is fixed by the first block; a wake that finds the count taken
      * by another thread re-waits only for what is left, and a released waiter that
-     * resumes after the deadline times out instead of starting a fresh full wait. */
-    uint64_t wait_end = 0;
+     * resumes after the deadline times out instead of starting a fresh full wait.
+     * The deadline is where a PSP ends the wait under SR_WAIT_TIMING=1 (wait_timing_timeout_us, once,
+     * not for what is left); the time written back counts to the end the guest asked for. */
+    uint64_t wait_end = 0, asked_end = 0;
     int wait_end_set = 0;
     while (m->count < need) {
         /* Measured (PSP-B3-01): ReferThreadStatus reports sema waits as
@@ -1524,6 +1526,9 @@ static uint32_t h_WaitSema(CpuState *s) {
             uint32_t usec = MEM_R32(toptr);
             if (!wait_end_set) {
                 sched_vtime_refresh();
+                asked_end = sched_vtime_deadline_after((uint64_t)usec);
+                const uint64_t length = wait_timing_timeout_us(usec);
+                usec = length > UINT32_MAX ? UINT32_MAX : (uint32_t)length;
                 wait_end = sched_vtime_deadline_after((uint64_t)usec);
                 wait_end_set = 1;
             } else {
@@ -1557,7 +1562,7 @@ static uint32_t h_WaitSema(CpuState *s) {
         {
             uint32_t woken = 0;
             if (sched_take_wake_result(&woken)) {
-                if (woken == 0u) sema_write_timeout_left(toptr, wait_end_set, wait_end);
+                if (woken == 0u) sema_write_timeout_left(toptr, wait_end_set, asked_end);
                 return woken;
             }
         }
@@ -1565,7 +1570,7 @@ static uint32_t h_WaitSema(CpuState *s) {
         m = sync_find(uid, SYNC_KIND_SEMA); if (!m) return sema_wait_gone(uid, "sceKernelWaitSema");
     }
     m->count -= need;
-    sema_write_timeout_left(toptr, wait_end_set, wait_end);
+    sema_write_timeout_left(toptr, wait_end_set, asked_end);
     return 0;
 }
 static uint32_t h_WaitSemaCB(CpuState *s) {

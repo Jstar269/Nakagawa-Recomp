@@ -748,7 +748,7 @@ Semantic handler census: **661** handlers across **30** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-CACHE-001: cache-wball)
   - Evidence: tests/native/hle_thread_selftest.c:test_dcache_writeback_all_cached_store_reaches_the_uncached_alias
 - **`h_DelayThread`** (`sceKernel`): `sceKernelDelayThread` (0xceadeb47)
-  - Limitation: a zero delay returning 0 without yielding to an equal-priority ready thread or dispatching a pending callback is measured; nonzero delays block for the modeled microsecond duration, whose rounding and wake latency are not measured (#325)
+  - Limitation: a zero delay returning 0 without yielding to an equal-priority ready thread or dispatching a pending callback is measured; nonzero delays block for the time asked for, shorter than on a PSP; the measured length is opt-in (SR_WAIT_TIMING=1, #6101), and the wake order is not measured (#325)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-KERNEL-002: delay-thread-zero)
   - Evidence: tests/native/hle_thread_selftest.c:test_delay_zero_probe_semantics
 - **`h_DelayThreadCB`** (`sceKernel`): `sceKernelDelayThreadCB` (0x68da9e36)

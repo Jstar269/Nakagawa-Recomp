@@ -4740,6 +4740,7 @@ void sr_hle_init(void) {
     sched_set_ge_timing_hooks(ge_timing_next_deadline_us, ge_timing_service_due);
     sched_set_ge_waiting_hook(ge_finish_deliver_waiting);
     (void)ge_timing_on();
+    (void)wait_timing_on();
     sched_set_vtimer_hooks(vtimer_next_deadline_us, vtimer_service_one);
 #endif
     if (s_hle_registry_full) {

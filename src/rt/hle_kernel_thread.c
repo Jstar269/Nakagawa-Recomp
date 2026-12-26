@@ -149,6 +149,63 @@ static uint32_t h_ExitDeleteThread(CpuState *s) {
     s_exit_delete_request = 1;
     return h_ExitThread(s);
 }
+/* ---- opt-in length of short waits (SR_WAIT_TIMING=1, #6101) ----
+ *
+ * By default a delay or a timed wait ends when the time asked for has passed. On a PSP it takes longer:
+ * CASE=thread-costs (PSP-THREAD-COSTS-001, #6092) asked a PSP-3000 for 1 to 1000 us at 222 and at
+ * 333 MHz, 15 times each. With f the CPU clock in MHz, the middle reading of every request from 5 us up
+ * is within 4 us of
+ *     max(asked, 200 + SETTLE/f) + BACK/f
+ * for sceKernelDelayThread and for a sceKernelWaitSema that times out, each with its own two numbers. It
+ * is a fit to those readings, not a reading of the system's code: no timer is set closer than 200 us,
+ * from some way into the call, and the way back costs a fixed number of cycles.
+ * Requests of 1 and 2 us returned at once in some of the readings, a race against the clock that is not
+ * modelled: they get the rule's length too. Other clocks than those two are the same formula, unmeasured.
+ *
+ * Only those two calls follow it. The other delays and timed waits are not measured yet, and the
+ * runtime's own waits (sched_delay_current: disc, codecs, movies, ad hoc play) never do. */
+#define WAIT_TIMING_FLOOR_US 200u
+#define WAIT_TIMING_DELAY_SETTLE 2500u     /* CPU cycles */
+#define WAIT_TIMING_DELAY_BACK 9800u
+#define WAIT_TIMING_TIMEOUT_SETTLE 2600u
+#define WAIT_TIMING_TIMEOUT_BACK 13600u
+
+static int s_wait_timing = -1;              /* -1 until SR_WAIT_TIMING is read */
+int wait_timing_on(void) {
+    if (s_wait_timing < 0) {
+        const char *on = getenv("SR_WAIT_TIMING");
+        s_wait_timing = on && strcmp(on, "1") == 0;
+        if (s_wait_timing)
+            fprintf(stderr, "WAIT_TIMING: on, sceKernelDelayThread and timed sceKernelWaitSema calls last as "
+                            "long as on a PSP-3000 (CASE=thread-costs, #6101), CPU clock %u MHz\n",
+                    (unsigned)sr_power_cpu_clock_mhz());
+    }
+    return s_wait_timing;
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+/* 1 or 0, or -1 to read SR_WAIT_TIMING again. */
+void sr_hle_test_wait_timing(int on) { s_wait_timing = on; }
+#endif
+
+static uint64_t wait_timing_us(uint64_t usec, uint32_t settle, uint32_t back) {
+    if (usec == 0u || !wait_timing_on()) return usec;
+    uint32_t mhz = sr_power_cpu_clock_mhz();
+    if (mhz == 0u) mhz = SR_POWER_BOOT_CPU_MHZ;
+    /* In cycles, so that the two fractions are rounded once, together. */
+    const uint64_t floor_cycles = (uint64_t)WAIT_TIMING_FLOOR_US * mhz + settle;
+    if (usec > floor_cycles / mhz) {
+        const uint64_t way_back = ((uint64_t)back + mhz / 2u) / mhz;
+        return usec > UINT64_MAX - way_back ? UINT64_MAX : usec + way_back;
+    }
+    return (floor_cycles + back + mhz / 2u) / mhz;
+}
+uint64_t wait_timing_delay_us(uint64_t usec) {
+    return wait_timing_us(usec, WAIT_TIMING_DELAY_SETTLE, WAIT_TIMING_DELAY_BACK);
+}
+uint64_t wait_timing_timeout_us(uint64_t usec) {
+    return wait_timing_us(usec, WAIT_TIMING_TIMEOUT_SETTLE, WAIT_TIMING_TIMEOUT_BACK);
+}
+
 /* The delay of DelayThread and DelaySysClockThread: 0 when it runs its course, or the result a
  * sceKernelReleaseWaitThread ended it with (sched_release_thread_delay). */
 static uint32_t delay_thread_for_usec(uint64_t usec) {
@@ -162,7 +219,7 @@ static uint32_t delay_thread_for_usec(uint64_t usec) {
 static uint32_t h_DelayThread(CpuState *s) {
     if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
     if (A0 == 0) return 0;
-    return delay_thread_for_usec(A0);
+    return delay_thread_for_usec(wait_timing_delay_us(A0));
 }
 /* sceKernelDelayThreadCB: delays the calling thread while servicing callbacks.
  * PSP-3001 6.6.1 hardware measurement (#340): sceKernelDelayThreadCB(0) returns 0

@@ -2392,7 +2392,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-KERNEL-002: delay-thread-zero)",
             "tests/native/hle_thread_selftest.c:test_delay_zero_probe_semantics",
         ],
-        "limitation": "a zero delay returning 0 without yielding to an equal-priority ready thread or dispatching a pending callback is measured; nonzero delays block for the modeled microsecond duration, whose rounding and wake latency are not measured (#325)",
+        "limitation": "a zero delay returning 0 without yielding to an equal-priority ready thread or dispatching a pending callback is measured; nonzero delays block for the time asked for, shorter than on a PSP; the measured length is opt-in (SR_WAIT_TIMING=1, #6101), and the wake order is not measured (#325)",
     },
     "h_DelayThreadCB": {
         "status": "partial",

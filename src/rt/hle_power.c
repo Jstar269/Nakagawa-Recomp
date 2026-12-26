@@ -67,6 +67,7 @@ static uint32_t s_pll_freq = SR_POWER_BOOT_PLL_MHZ, s_cpu_freq = SR_POWER_BOOT_C
                 s_bus_freq = SR_POWER_BOOT_BUS_MHZ;
 
 uint32_t sr_power_bus_clock_mhz(void) { return s_bus_freq; }
+uint32_t sr_power_cpu_clock_mhz(void) { return s_cpu_freq; }
 
 uint32_t h_PowerGetPllClockFrequencyInt(CpuState *s) { (void)s; return s_pll_freq; }
 uint32_t h_PowerGetCpuClockFrequencyInt(CpuState *s) { (void)s; return s_cpu_freq; }
