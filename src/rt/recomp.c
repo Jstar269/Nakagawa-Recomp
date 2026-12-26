@@ -2513,7 +2513,6 @@ static int dispatch_run_interp(
     return (int)interp_result;
 }
 
-SrAotReturnBoundary *sr_aot_return_boundary_top;
 static SrAotReturnBoundary *sr_aot_return_boundaries;
 static size_t sr_aot_return_boundary_depth;
 static size_t sr_aot_return_boundary_capacity;
@@ -2971,10 +2970,13 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
      * callee while the body itself runs. A frame the interpreter handed on, or a dispatch for flow
      * the call raised, has more on the host stack than the record says. */
     SrAotReturnBoundary *site = !owns_return_boundary ? sr_aot_return_boundary_top : NULL;
-    if (site != NULL && !resuming && (site->flags & SR_BOUNDARY_SITE) && call_boundary != NULL &&
-        !call_boundary->continuation && !call_boundary->redispatch) {
-        site->callee = target;
-        site->flags |= SR_BOUNDARY_CALLEE;
+    if (site != NULL && !resuming && (site->flags & SR_BOUNDARY_SITE) && call_boundary != NULL) {
+        if (!call_boundary->continuation && !call_boundary->redispatch) {
+            site->callee = target;
+            site->flags |= SR_BOUNDARY_CALLEE;
+        } else {
+            site->flags &= ~(SR_BOUNDARY_SITE | SR_BOUNDARY_CALLEE);
+        }
     }
     if (owns_return_boundary && !resuming) {
         const uint32_t call_pc = call_boundary != NULL
@@ -3605,6 +3607,27 @@ static SrResumeStatus resume_refuse(SrResumeStatus status, char *detail, size_t 
     return status;
 }
 
+/* The entry $sp of the body a call record names: the call's own, or that of a body its tail chain
+ * reached. */
+static uint32_t boundary_body_sp(const SrAotReturnBoundary *record) {
+    return record->flags & SR_BOUNDARY_TAIL ? record->tail_sp : record->call_sp;
+}
+
+static void boundary_frame(SrResumeFrame *frame, const SrAotReturnBoundary *record, uint32_t pc,
+                           uint32_t kind) {
+    memset(frame, 0, sizeof *frame);
+    frame->body = record->callee;
+    frame->pc = pc;
+    frame->kind = kind;
+    frame->sp = boundary_body_sp(record);
+    if (record->flags & SR_BOUNDARY_TAIL) {
+        frame->tail = record->tail_chain;
+        frame->call_sp = record->call_sp;
+        frame->restore_sp = record->tail_restore_sp;
+        frame->release_sp = record->tail_release_sp;
+    }
+}
+
 /* `import_nid` names the import the thread waits in, or is NULL for a thread sr_yield parked. */
 static SrResumeStatus resume_describe(const SrAotReturnBoundaryStack *stack, const CpuState *s,
                                       const uint32_t *import_nid, SrResumeFrame *frames,
@@ -3662,15 +3685,12 @@ static SrResumeStatus resume_describe(const SrAotReturnBoundaryStack *stack, con
                                      "frame %zu: called from body 0x%08" PRIx32
                                      ", the call below entered 0x%08" PRIx32,
                                      k, record->caller_body, below->callee);
-            if (record->caller_sp != below->call_sp)
+            if (record->caller_sp != boundary_body_sp(below))
                 return resume_refuse(SR_RESUME_FRAME_SP, detail, detail_cap,
                                      "frame %zu: body 0x%08" PRIx32 " entered at $sp 0x%08" PRIx32
                                      ", its call at 0x%08" PRIx32,
-                                     k - 1u, below->callee, record->caller_sp, below->call_sp);
-            frames[k - 1u].body = below->callee;
-            frames[k - 1u].pc = record->resume_pc;
-            frames[k - 1u].kind = SR_RESUME_POINT_CALL;
-            frames[k - 1u].sp = below->call_sp;
+                                     k - 1u, below->callee, record->caller_sp, boundary_body_sp(below));
+            boundary_frame(&frames[k - 1u], below, record->resume_pc, SR_RESUME_POINT_CALL);
         }
     }
     const SrAotReturnBoundary *top = &records[depth - 1u];
@@ -3680,25 +3700,19 @@ static SrResumeStatus resume_describe(const SrAotReturnBoundaryStack *stack, con
             return resume_refuse(SR_RESUME_NOT_PARKED, detail, detail_cap,
                                  "import 0x%08" PRIx32 " was not called through its stub: body 0x%08"
                                  PRIx32 " of frame %zu", *import_nid, top->callee, depth - 1u);
-        frames[depth - 1u].body = top->callee;
-        frames[depth - 1u].pc = *import_nid;
-        frames[depth - 1u].kind = SR_RESUME_POINT_IMPORT;
-        frames[depth - 1u].sp = top->call_sp;
+        boundary_frame(&frames[depth - 1u], top, *import_nid, SR_RESUME_POINT_IMPORT);
         if (count != NULL) *count = (uint32_t)depth;
         return SR_RESUME_OK;
     }
     if (!(top->flags & SR_BOUNDARY_PARKED) || top->park_body != top->callee)
         return resume_refuse(SR_RESUME_NOT_PARKED, detail, detail_cap,
                              "body 0x%08" PRIx32 " of frame %zu", top->callee, depth - 1u);
-    if (top->park_sp != top->call_sp)
+    if (top->park_sp != boundary_body_sp(top))
         return resume_refuse(SR_RESUME_FRAME_SP, detail, detail_cap,
                              "frame %zu: body 0x%08" PRIx32 " entered at $sp 0x%08" PRIx32
                              ", its call at 0x%08" PRIx32,
-                             depth - 1u, top->callee, top->park_sp, top->call_sp);
-    frames[depth - 1u].body = top->callee;
-    frames[depth - 1u].pc = top->park_pc;
-    frames[depth - 1u].kind = top->park_kind;
-    frames[depth - 1u].sp = top->call_sp;
+                             depth - 1u, top->callee, top->park_sp, boundary_body_sp(top));
+    boundary_frame(&frames[depth - 1u], top, top->park_pc, top->park_kind);
     if (count != NULL) *count = (uint32_t)depth;
     return SR_RESUME_OK;
 }
@@ -3748,9 +3762,7 @@ SrResumeEntry sr_resume_take(CpuState *s, uint32_t body) {
     return entry;
 }
 
-void sr_resume_inner(CpuState *s) {
-    if (s_resume.frames == NULL || s_resume.next >= s_resume.count)
-        resume_fatal(s, "resume-frames-exhausted", 0u, 0u);
+static void resume_enter(CpuState *s) {
     const SrResumeFrame *frame = &s_resume.frames[s_resume.next++];
     if (frame->kind == SR_RESUME_POINT_IMPORT) {
         s_resume.frames = NULL;   /* always the innermost frame (sr_resume_validate) */
@@ -3764,13 +3776,24 @@ void sr_resume_inner(CpuState *s) {
     fn(s);
 }
 
+void sr_resume_inner(CpuState *s) {
+    if (s_resume.frames == NULL || s_resume.next >= s_resume.count)
+        resume_fatal(s, "resume-frames-exhausted", 0u, 0u);
+    const SrResumeFrame *frame = &s_resume.frames[s_resume.next];
+    if (frame->tail)
+        sr_tail_drain_resumed(s, frame->tail, frame->restore_sp, frame->release_sp, resume_enter);
+    else
+        resume_enter(s);
+}
+
 int dispatch_call_resumed(CpuState *s, uint32_t resume_pc) {
     if (s_resume.frames == NULL || s_resume.next >= s_resume.count)
         resume_fatal(s, "resume-frames-exhausted", 0u, resume_pc);
     const SrResumeFrame *callee = &s_resume.frames[s_resume.next];
     const uint32_t target = callee->body;
     const SrGuestInterpCallBoundary boundary = {
-        .resume_pc = resume_pc, .entry_sp = callee->sp, .owes_entry_sp = 1u, .site_boundary = 1u };
+        .resume_pc = resume_pc, .entry_sp = callee->tail ? callee->call_sp : callee->sp,
+        .owes_entry_sp = 1u, .site_boundary = 1u };
     dispatch_call_aot(NULL, s, target, &boundary, SR_DRAIN_CHAIN);
     if (dispatch_after_aot(s, &boundary, SR_DRAIN_CHAIN) < 0) {
         sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, resume_pc, 0u);
@@ -3809,6 +3832,12 @@ SrResumeStatus sr_resume_validate(CpuState *s, const SrResumeFrame *frames, uint
             frame->kind != SR_RESUME_POINT_CALL && frame->kind != SR_RESUME_POINT_IMPORT)
             return resume_refuse(SR_RESUME_BAD_FRAMES, detail, detail_cap,
                                  "frame %" PRIu32 ": kind %" PRIu32, k, frame->kind);
+        if (frame->tail ? (frame->tail & ~(SR_TAIL_OWES | SR_TAIL_RELEASES)) != SR_RESUME_TAIL ||
+                              (!(frame->tail & SR_TAIL_OWES) && frame->restore_sp) ||
+                              (!(frame->tail & SR_TAIL_RELEASES) && frame->release_sp)
+                        : frame->call_sp || frame->restore_sp || frame->release_sp)
+            return resume_refuse(SR_RESUME_BAD_FRAMES, detail, detail_cap,
+                                 "frame %" PRIu32 ": tail chain %" PRIu32, k, frame->tail);
         if ((frame->kind == SR_RESUME_POINT_CALL) == innermost)
             return resume_refuse(SR_RESUME_POINT_KIND, detail, detail_cap,
                                  "frame %" PRIu32 " of %" PRIu32 ": kind %" PRIu32,
@@ -3843,7 +3872,7 @@ SrResumeStatus sr_resume_validate(CpuState *s, const SrResumeFrame *frames, uint
             return resume_refuse(SR_RESUME_NO_RESUME_POINT, detail, detail_cap,
                                  "frame %" PRIu32 ": body 0x%08" PRIx32 " has no point of kind %"
                                  PRIu32 " at 0x%08" PRIx32, k, frame->body, frame->kind, frame->pc);
-        if (!innermost && s_resume.probe_callee != SR_RESUME_ANY_CALLEE &&
+        if (!innermost && s_resume.probe_callee != SR_RESUME_ANY_CALLEE && !frames[k + 1u].tail &&
             s_resume.probe_callee != frames[k + 1u].body)
             return resume_refuse(SR_RESUME_FRAME_CHAIN, detail, detail_cap,
                                  "frame %" PRIu32 ": the call returning to 0x%08" PRIx32
@@ -3887,9 +3916,16 @@ SrResumeStatus dispatch_resume_from_host(CpuState *s, const SrResumeFrame *frame
             exit(1);
         }
         SrAotReturnBoundary *record = sr_aot_return_boundary_top;
-        record->call_sp = frames[k].sp;
+        record->call_sp = frames[k].tail ? frames[k].call_sp : frames[k].sp;
         record->callee = frames[k].body;
         record->flags = SR_BOUNDARY_CALLEE;
+        if (frames[k].tail) {
+            record->flags |= SR_BOUNDARY_TAIL;
+            record->tail_sp = frames[k].sp;
+            record->tail_chain = frames[k].tail;
+            record->tail_restore_sp = frames[k].restore_sp;
+            record->tail_release_sp = frames[k].release_sp;
+        }
         if (k == 0u) {
             record->dispatch_owned = 1u;
             record->flags |= SR_BOUNDARY_HOST_ENTRY;
@@ -3905,7 +3941,8 @@ SrResumeStatus dispatch_resume_from_host(CpuState *s, const SrResumeFrame *frame
     /* The rest of the host entry's dispatch_call: the outermost body's chain, its record's
      * end check and any flow it left, exactly as after an uninterrupted body. */
     const SrGuestInterpCallBoundary boundary = {
-        .resume_pc = SR_HOST_RETURN_PC, .entry_sp = frames[0].sp, .owes_entry_sp = 1u };
+        .resume_pc = SR_HOST_RETURN_PC, .entry_sp = frames[0].tail ? frames[0].call_sp : frames[0].sp,
+        .owes_entry_sp = 1u };
     const uint32_t entry = frames[0].body;
     dispatch_call_aot(NULL, s, entry, &boundary, SR_DRAIN_CHAIN);
     if (dispatch_after_aot(s, &boundary, SR_DRAIN_CHAIN) < 0) {

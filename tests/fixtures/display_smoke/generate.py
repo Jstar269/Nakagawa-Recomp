@@ -5298,9 +5298,9 @@ def _direct_waits(payload: bytes) -> set[str]:
     found, at = set(), 4
     for _ in range(struct.unpack_from("<I", payload)[0]):
         count = struct.unpack_from("<I", payload, at + 4)[0]
-        at += 8 + 16 * count
+        at += 8 + 32 * count
         if count:
-            found.add(names.get(struct.unpack_from("<I", payload, at - 12)[0], ""))
+            found.add(names.get(struct.unpack_from("<I", payload, at - 28)[0], ""))
     return found - {""}
 
 
@@ -5682,8 +5682,8 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             payload = bytearray(segment.payload)
             at = 4
             for _ in range(thread):
-                at += 8 + 16 * struct.unpack_from("<I", payload, at + 4)[0]
-            innermost = at + 8 + 16 * (struct.unpack_from("<I", payload, at + 4)[0] - 1)
+                at += 8 + 32 * struct.unpack_from("<I", payload, at + 4)[0]
+            innermost = at + 8 + 32 * (struct.unpack_from("<I", payload, at + 4)[0] - 1)
             struct.pack_into("<I", payload, innermost + 4, 0x12345678)
             return nkstate.Segment(segment.tag, segment.version, bytes(payload))
 

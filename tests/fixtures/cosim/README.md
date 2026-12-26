@@ -194,10 +194,15 @@ reference parks twice too, because a park writes `s->pc`.
 | `rs` | `rs` calls `rs_mid` in a loop, `rs_mid` calls `rs_inner` from two call sites, `rs_inner` calls leaf A in a loop: parks at an entry four frames deep, at a loop edge three deep, and at a loop edge in the outermost frame. `rs + 0x14` is a call's return PC and that loop's target, so both kinds of point exist at one PC |
 | `link` | a direct call in a conventional frame |
 | `zlink` | a direct call behind a taken linked branch: the point's label sits inside the branch's block |
-| `rs_tail` | its own entry resumes; `rs_inner` then runs under a tail drain and every park there must be refused as `tail-chain-live` |
+| `rs_tail` | a body that leaves by a tail transfer: `rs_inner`, and the leaf below it, run in the call's own drain, and every park there resumes in that drain |
 | `linkr` | a `jalr` through the dispatcher: the park at the dispatcher's own yield point must be refused as `frame-not-described`, because the callee is not entered yet, and the park in the callee resumes under the call |
 | `xtailmid` | entered by the host with no translation of its own (lane `MIXED`): the interpreter runs it and hands the frame to `xread`, whose park must be refused as `root-not-host-entry` in every build |
 | `flow-again` | the host enters the harness's trampoline, which leaves exception flow to `rs`; the dispatcher dispatches `rs` under the same call, and every park in it and under it must be refused as `root-not-host-entry` in every build |
+
+Then every other cell is parked at each of its yield points once: what can be described has to go on
+exactly as the uninterrupted run, and at least one thread per cell has to. A call or a tail step that no
+record describes, or a body with no points, may be refused. `rarewrite` is left out: it ends its process
+by a named stop in every tier.
 
 The first yield point of every case is the dispatcher's own, before any call record exists, and
 must be refused as `no-frames`; `xtailmid` and `flow-again` meet two of them.
@@ -243,7 +248,7 @@ first two with the real scheduler (`test_resume_describe_from_the_scheduler` in
 `tests/native/hle_thread_selftest.c`): a thread whose yield services an alarm and then switches to
 a peer is refused from the alarm handler and described from the peer, on call records the test
 begins by hand, since that harness has no generated bodies. A thread parked in a blocking import
-or under a tail drain is refused, not resumed.
+is refused, not resumed; the direct-state gate (`display-smoke-direct-state`) has those.
 
 ## Fail-closed negative corpus
 

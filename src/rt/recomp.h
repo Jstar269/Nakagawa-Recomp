@@ -2007,6 +2007,10 @@ typedef struct SrAotReturnBoundary {
     uint32_t park_pc;          /*   the PC it continues at, */
     uint32_t park_sp;          /*   its entry $sp, */
     uint32_t park_kind;        /*   and which resume point that PC names (SR_RESUME_POINT_*) */
+    uint32_t tail_sp;          /* SR_BOUNDARY_TAIL: the callee's entry $sp (the call's is call_sp), */
+    uint32_t tail_chain;       /*   and the chain so far, as in SrResumeFrame */
+    uint32_t tail_restore_sp;
+    uint32_t tail_release_sp;
 } SrAotReturnBoundary;
 
 #define SR_BOUNDARY_CALLEE 0x1u /* the dispatcher or a generated call site named the callee */
@@ -2020,6 +2024,9 @@ typedef struct SrAotReturnBoundary {
  * and handed the call's frame on (dispatch_call_continue), nor when the call was dispatched
  * again for flow its code raised: the frames below then hold what the call still owes. */
 #define SR_BOUNDARY_HOST_ENTRY 0x8u
+/* The callee is not the body the call entered but one its tail chain reached, which the call's own
+ * drain is running (sr_tail_drain_run). The four tail fields are what that drain holds. */
+#define SR_BOUNDARY_TAIL 0x10u
 
 /* The active AOT return stack follows the running guest fiber. Each TCB owns
  * one descriptor; sched_run swaps it with the active descriptor around every
@@ -2031,7 +2038,7 @@ typedef struct {
     size_t capacity;
     size_t floor;
     SrAotReturnBoundary *top;
-    size_t drains_live;        /* tail drains running a body on this fiber (sr_tail_drain_run) */
+    size_t drains_live;        /* tail drains running a body no record describes (sr_tail_drain_run) */
     size_t scopes_live;        /* callback or interrupt scopes open on this fiber */
 } SrAotReturnBoundaryStack;
 
@@ -2129,7 +2136,14 @@ typedef struct SrResumeFrame {
                     * the NID of the import the frame waits in */
     uint32_t kind; /* SR_RESUME_POINT_*; one PC can be two kinds of point with two continuations */
     uint32_t sp;   /* the body's entry $sp: the $sp of the call that entered it */
+    /* Not 0: the body was not entered by the call itself but by a tail transfer of the body before it,
+     * and the call's drain runs it. Then these hold too, else they are 0. */
+    uint32_t tail;       /* SR_RESUME_TAIL, with SR_TAIL_OWES and SR_TAIL_RELEASES of the chain so far */
+    uint32_t call_sp;    /* the $sp of the call */
+    uint32_t restore_sp; /* what the chain owes: its first restore, and the bound of its release */
+    uint32_t release_sp;
 } SrResumeFrame;
+#define SR_RESUME_TAIL 4u
 
 #define SR_RESUME_MAX_FRAMES 4096u
 
@@ -2339,6 +2353,10 @@ extern SrTailTransfer sr_tail_transfer;    /* defined in guest_interp.c */
 void sr_tail_fatal(const char *what, uint32_t target);
 /* Run every pending transfer to completion, then apply the chain's SP restore. */
 void sr_tail_drain(CpuState *s);
+/* The same for a restored thread, from the middle of one body (sr_resume_inner): `enter` goes on in it,
+ * and `chain`, `restore_sp` and `release_sp` are what the chain owed when it was entered. */
+void sr_tail_drain_resumed(CpuState *s, uint32_t chain, uint32_t restore_sp, uint32_t release_sp,
+                           void (*enter)(CpuState *s));
 /* Inside a computed step's dispatch: run the pending direct transfers, stopping at exception
  * flow or at the next computed transfer, which is left for the enclosing drain. */
 void sr_tail_drain_segment(CpuState *s);

@@ -1044,7 +1044,7 @@ frame list is exact. No refusal is a guess in either direction:
 | --- | --- |
 | `no-frames` | it is not inside a host entry |
 | `callback-or-interrupt-live` | a callback or interrupt scope is open on its fiber: a nested host-to-guest entry is on its stack, above its call records or, when its own code has begun none yet, in their place |
-| `tail-chain-live` | a tail drain is running a body: the chain's owed restore and release are on the host stack |
+| `tail-chain-live` | a tail drain is running a body no call record describes: a computed jump (`jr` to a register that holds no return address), or a chain below a call of the interpreter or the runtime. A body a direct tail transfer reached, under a call of a state-resumable body or the host entry's own, is described: the call's record then names that body, its entry `$sp` and what the chain owes, and a resumed thread enters the drain in the middle of it (`sr_tail_drain_resumed`) |
 | `foreign-cpu-state` | a call record belongs to another `CpuState`. Under the scheduler every thread's records name the one shared `CpuState`, so this separates threads only where each has its own, as in the cosimulation harness |
 | `root-not-host-entry` | its outermost call is not a host entry's first dispatch of a body: it does not return to `SR_HOST_RETURN_PC`, or the interpreter ran first and handed the frame on, or the call was dispatched again for exception or ERET flow its code raised. In the last two the host frames below still hold what the call owes |
 | `return-in-flight` | a call record holds a captured return target or an unwind |
@@ -1089,8 +1089,7 @@ every thread to be refused. The cells, the mutants and the limits of the evidenc
 Not built yet, each a separate change under #2172:
 
 - a thread parked anywhere else: in a blocking import whose continuation is not data yet, at the
-  dispatcher's own yield point, under a tail drain (the chain's state has
-  to become data on the call record), or in a body with a checked `$sp` load;
+  dispatcher's own yield point, below a computed tail transfer, or in a body with a checked `$sp` load;
 - the segment of every subsystem marked **refused** in the table below;
 - a load into a running process. A state is loaded once, before the first guest thread exists, in a
   fresh run that has done what the saved run had done by then.

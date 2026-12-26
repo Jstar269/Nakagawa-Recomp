@@ -81,10 +81,14 @@ SrHostStackWindow sr_host_stack_window;
 /* The TAIL transfer slot and its drain (#855; see recomp.h). They live here because every
  * build that links generated code or the dispatcher links this file. */
 SrTailTransfer sr_tail_transfer;
-/* Tail drains running a body on the running fiber. A drain keeps its chain's restore and
- * release on the host stack, which a direct save state cannot hold, so a thread inside one is
- * not described (sr_resume_describe, #2172). Swapped with the fiber's return-boundary stack. */
+/* Tail drains on the running fiber that run a body no call record describes. A drain keeps its
+ * chain's restore and release on the host stack. For a body run right under a call of a
+ * state-resumable body or under the host entry's own, the call's record names both (#2172). For any
+ * other, a computed step or a call of the runtime or the interpreter, a thread inside is not
+ * described (sr_resume_describe). Swapped with the fiber's return-boundary stack. */
 size_t sr_tail_drains_live;
+/* The innermost call record of the running fiber (recomp.c keeps it): the drain writes to it. */
+SrAotReturnBoundary *sr_aot_return_boundary_top;
 
 void sr_tail_fatal(const char *what, uint32_t target) {
     fprintf(stderr, "TAIL_TRANSFER_FAULT: %s target=0x%08" PRIx32 "\n", what, target);
@@ -114,10 +118,54 @@ static inline __attribute__((always_inline)) void sr_tail_chain_release(SrTailCh
     chain->released = 1;
 }
 
+/* The record of the call this drain completes names the body about to run and the chain. 0 when that
+ * record's caller is not generated code that a restored thread can enter again. */
+static inline __attribute__((always_inline)) int sr_tail_describe(CpuState *s, uint32_t target,
+                                                                  const SrTailChain *chain) {
+    SrAotReturnBoundary *call = sr_aot_return_boundary_top;
+    if (call == NULL || call->state != s ||
+        (call->flags & (SR_BOUNDARY_SITE | SR_BOUNDARY_HOST_ENTRY)) == 0u) return 0;
+    call->callee = target;
+    call->tail_sp = s->r[29];
+    call->tail_chain = SR_RESUME_TAIL | (chain->restores ? SR_TAIL_OWES : 0u) |
+                       (chain->released ? SR_TAIL_RELEASES : 0u);
+    call->tail_restore_sp = chain->restores ? chain->restore_sp : 0u;
+    call->tail_release_sp = chain->released ? chain->release_sp : 0u;
+    call->flags |= SR_BOUNDARY_CALLEE | SR_BOUNDARY_TAIL;
+    return 1;
+}
+
+static inline __attribute__((always_inline)) void sr_tail_undescribe(CpuState *s) {
+    SrAotReturnBoundary *call = sr_aot_return_boundary_top;
+    if (call != NULL && call->state == s) call->flags &= ~(SR_BOUNDARY_CALLEE | SR_BOUNDARY_TAIL);
+}
+
+static inline __attribute__((always_inline)) void sr_tail_after_body(CpuState *s, SrTailChain *chain) {
+    /* A body leaves either through a transfer or through exception flow, never both. */
+    if (s->flow_kind != SR_FLOW_NONE && sr_tail_transfer.pending)
+        sr_tail_fatal("tail-transfer-with-pending-flow", sr_tail_transfer.target);
+    /* The body returned out of its frame, or the computed step's segment ended so. */
+    if (sr_tail_transfer.released) {
+        sr_tail_transfer.released = 0u;
+        sr_tail_chain_release(chain, sr_tail_transfer.release_sp);
+    }
+}
+
 /* Inlined into both drains so a drain is one native frame at every CALL site (#855). */
-static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s, int segment) {
-    SrTailChain chain = { 0u, 0u, 0, 0 };
-    while (sr_tail_transfer.pending) {
+static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s, int segment,
+                                                                    SrTailChain chain,
+                                                                    void (*enter)(CpuState *s)) {
+    while (enter != NULL || sr_tail_transfer.pending) {
+        if (enter != NULL) {
+            /* A restored thread: the body is entered at its resume point, and the call's record,
+             * rebuilt before, names it. What follows the body is as after any other. */
+            void (*const resume)(CpuState *) = enter;
+            enter = NULL;
+            resume(s);
+            sr_tail_undescribe(s);
+            sr_tail_after_body(s, &chain);
+            continue;
+        }
         if (segment && !sr_tail_transfer.fn) {
             /* The next computed transfer belongs to the enclosing drain. Its target runs at
              * the live SP, as it did nested; the segment's part of the chain, the record's own
@@ -147,21 +195,16 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
             chain.restore_sp = next.restore_sp;
             chain.restores = 1;
         }
-        sr_tail_drains_live++;
+        const int described = !segment && next.fn && sr_tail_describe(s, next.target, &chain);
+        if (!described) sr_tail_drains_live++;
         if (next.fn) {
             next.fn(s);
         } else {
             dispatch_tail_step(s, next.target);
         }
-        sr_tail_drains_live--;
-        /* A body leaves either through a transfer or through exception flow, never both. */
-        if (s->flow_kind != SR_FLOW_NONE && sr_tail_transfer.pending)
-            sr_tail_fatal("tail-transfer-with-pending-flow", sr_tail_transfer.target);
-        /* The body returned out of its frame, or the computed step's segment ended so. */
-        if (sr_tail_transfer.released) {
-            sr_tail_transfer.released = 0u;
-            sr_tail_chain_release(&chain, sr_tail_transfer.release_sp);
-        }
+        if (described) sr_tail_undescribe(s);
+        else sr_tail_drains_live--;
+        sr_tail_after_body(s, &chain);
     }
     /* The native pieces of a frame handed on live were entered below the outermost body's
      * entry SP and returned there; the restore gives that frame back. A chain that ends
@@ -180,11 +223,18 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
 }
 
 void sr_tail_drain(CpuState *s) {
-    sr_tail_drain_run(s, 0);
+    sr_tail_drain_run(s, 0, (SrTailChain){ 0u, 0u, 0, 0 }, NULL);
+}
+
+void sr_tail_drain_resumed(CpuState *s, uint32_t chain, uint32_t restore_sp, uint32_t release_sp,
+                           void (*enter)(CpuState *s)) {
+    const SrTailChain owed = { restore_sp, release_sp, (chain & SR_TAIL_OWES) != 0u,
+                               (chain & SR_TAIL_RELEASES) != 0u };
+    sr_tail_drain_run(s, 0, owed, enter);
 }
 
 void sr_tail_drain_segment(CpuState *s) {
-    sr_tail_drain_run(s, 1);
+    sr_tail_drain_run(s, 1, (SrTailChain){ 0u, 0u, 0, 0 }, NULL);
 }
 
 /* recomp.h: advanced by every change sr_lookup's answer depends on (#3986). Starts at 1, so

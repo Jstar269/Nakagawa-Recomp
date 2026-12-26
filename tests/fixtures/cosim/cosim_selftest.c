@@ -2772,6 +2772,9 @@ typedef struct {
     /* The dispatcher's own yield point inside a body's call: it has not entered the callee yet, so
      * the call is refused as `refusal` there and nowhere else. */
     unsigned dispatcher_point;
+    /* Any point may also be refused: a call or a tail step no record describes, or a body with no
+     * resume points. */
+    unsigned may_refuse;
 } CosimResumeCase;
 
 /* Shapes the `rs` sweep must have met, so the cell cannot stop exercising one unnoticed. */
@@ -2822,6 +2825,9 @@ static unsigned run_resume_case(const CosimResumeCase *test, const char *ref_pat
                    (test->dispatcher_point != 0u && ordinal == test->dispatcher_point)) {
             expected = test->refusal;
         }
+        if (test->may_refuse && (g_park.status == SR_RESUME_FRAME_NOT_DESCRIBED ||
+                                 g_park.status == SR_RESUME_NOT_PARKED ||
+                                 g_park.status == SR_RESUME_TAIL_CHAIN_LIVE)) continue;
         if (g_park.status != expected) {
             snprintf(detail, sizeof detail, "describe: expected %s, got %s (%s)",
                      sr_resume_status_name(expected), sr_resume_status_name(g_park.status),
@@ -3280,24 +3286,25 @@ static int run_resume_cases(const char *trace_dir) {
     }
     const CosimResumeCase cases[] = {
         /* Three frames and a leaf: every yield point in a body resumes. */
-        { "rs", COSIM_RS, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u },
+        { "rs", COSIM_RS, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u, 0u },
         /* A direct call in a conventional frame, and one behind a taken linked branch. */
-        { "link", link, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u },
-        { "zlink", zlink, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u },
-        /* rs_tail's own entry resumes (point 2); rs_inner then runs under a tail drain. */
-        { "rs_tail", COSIM_RS_TAIL, 3u, SR_RESUME_TAIL_CHAIN_LIVE, 2u, 0u, 0u, 0u },
+        { "link", link, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u, 0u },
+        { "zlink", zlink, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u, 0u },
+        /* rs_tail leaves by a tail transfer: rs_inner, and the leaf below it, run in the host
+         * entry's own drain, which the entry's record describes. */
+        { "rs_tail", COSIM_RS_TAIL, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u, 0u },
         /* linkr's `jalr` goes through the dispatcher. At the dispatcher's own yield point (3) the
          * callee is not known yet; in the callee (4) the thread resumes under the call. */
-        { "linkr", linkr, 0u, SR_RESUME_FRAME_NOT_DESCRIBED, 2u, 0u, 0u, 3u },
+        { "linkr", linkr, 0u, SR_RESUME_FRAME_NOT_DESCRIBED, 2u, 0u, 0u, 3u, 0u },
         /* The host entry lands on a body with no translation. The interpreter runs it and
          * hands the frame to xread by `j` (points 1 and 2 are the two dispatches); xread's
          * call record returns to the host, but the interpreter's run under it still holds
          * what the call owes, so it is not a host entry's own. */
-        { "xtailmid", COSIM_XTAILMID, 3u, SR_RESUME_ROOT_NOT_HOST_ENTRY, 3u, COSIM_XTAILMID, 0u, 0u },
+        { "xtailmid", COSIM_XTAILMID, 3u, SR_RESUME_ROOT_NOT_HOST_ENTRY, 3u, COSIM_XTAILMID, 0u, 0u, 0u },
         /* The host entry's body leaves exception flow to rs, and the dispatcher dispatches rs
          * under the same call (points 1 and 2 are the two dispatches). The frames below rs
          * keep the call's own entry $sp, so every park in rs and under it is refused. */
-        { "flow-again", COSIM_RETURN, 3u, SR_RESUME_ROOT_NOT_HOST_ENTRY, 3u, 0u, COSIM_RS, 0u },
+        { "flow-again", COSIM_RETURN, 3u, SR_RESUME_ROOT_NOT_HOST_ENTRY, 3u, 0u, COSIM_RS, 0u, 0u },
     };
     fprintf(stderr, NEWLINE "cosim: resume at a PC (build: %s)" NEWLINE,
             resumable_build ? "state-resumable" : "ordinary; every thread must be refused");
@@ -3307,9 +3314,21 @@ static int run_resume_cases(const char *trace_dir) {
         resumed += run_resume_case(&cases[i], ref_path, res_path, resumable_build);
     }
     g_resume_stage_refusals = 0;
+    /* Every cell once more: whatever can be described goes on exactly as the uninterrupted run. The
+     * `rarewrite` cell ends its process in every tier, by a named stop. */
+    unsigned swept = 0u;
+    for (unsigned i = 0; resumable_build && i < g_case_count; i++) {
+        if (strcmp(g_cases[i].name, "rarewrite") == 0) continue;
+        const CosimResumeCase cell = { g_cases[i].name, g_cases[i].address, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u, 1u };
+        swept += run_resume_case(&cell, ref_path, res_path, resumable_build);
+    }
+    if (resumable_build) {
+        fprintf(stderr, "cosim: %u more parked threads of all cells resumed and compared" NEWLINE, swept);
+        if (swept < g_case_count) resume_fail("all cells", 0u, "fewer threads than cells were resumed");
+    }
     run_resume_nested_entry(ref_path);
 
-    SrResumeFrame entry_only = { COSIM_RS, COSIM_RS, SR_RESUME_POINT_ENTRY, COSIM_STACK };
+    SrResumeFrame entry_only = { COSIM_RS, COSIM_RS, SR_RESUME_POINT_ENTRY, COSIM_STACK, 0u, 0u, 0u, 0u };
     CpuState probe_state;
     memset(&probe_state, 0, sizeof probe_state);
     install_lane(COSIM_LANE_AOT);

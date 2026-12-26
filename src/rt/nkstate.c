@@ -657,6 +657,9 @@ NkStateStatus nkstate_pages_load(uint8_t *arena, size_t size, const uint8_t *pay
     return NKSTATE_OK;
 }
 
+enum { FRAME_WORDS = 8 };
+_Static_assert(sizeof(SrResumeFrame) == 4u * FRAME_WORDS, "a resume frame is serialized as eight 32-bit words");
+
 NkStateStatus nkstate_frames_save(const NkStateThreadFrames *threads, uint32_t count,
                                   NkStateBuf *out, char *detail, size_t detail_cap) {
     if (!nkstate_buf_put_u32(out, count)) return refuse(NKSTATE_NO_MEMORY, detail, detail_cap, "FRMS segment");
@@ -665,15 +668,15 @@ NkStateStatus nkstate_frames_save(const NkStateThreadFrames *threads, uint32_t c
             return refuse(NKSTATE_NO_MEMORY, detail, detail_cap, "FRMS segment");
         for (uint32_t f = 0; f < threads[i].count; f++) {
             const SrResumeFrame *frame = &threads[i].frames[f];
-            if (!nkstate_buf_put_u32(out, frame->body) || !nkstate_buf_put_u32(out, frame->pc) ||
-                !nkstate_buf_put_u32(out, frame->kind) || !nkstate_buf_put_u32(out, frame->sp))
-                return refuse(NKSTATE_NO_MEMORY, detail, detail_cap, "FRMS segment");
+            const uint32_t words[FRAME_WORDS] = {frame->body, frame->pc, frame->kind, frame->sp,
+                                                 frame->tail, frame->call_sp, frame->restore_sp, frame->release_sp};
+            for (uint32_t w = 0; w < FRAME_WORDS; w++)
+                if (!nkstate_buf_put_u32(out, words[w]))
+                    return refuse(NKSTATE_NO_MEMORY, detail, detail_cap, "FRMS segment");
         }
     }
     return NKSTATE_OK;
 }
-
-_Static_assert(sizeof(SrResumeFrame) == 16u, "a resume frame is serialized as four 32-bit words");
 
 NkStateStatus nkstate_frames_load(NkStateThreadFrames *threads, uint32_t count,
                                   const uint8_t *payload, size_t len, char *detail, size_t detail_cap) {
@@ -693,9 +696,9 @@ NkStateStatus nkstate_frames_load(NkStateThreadFrames *threads, uint32_t count,
         if (frames > threads[i].capacity)
             return refuse(NKSTATE_SEGMENT_PAYLOAD, detail, detail_cap, "thread 0x%x has %u frames, room for %u",
                           uid, frames, threads[i].capacity);
-        if ((len - off) / 16u < frames)
+        if ((len - off) / (4u * FRAME_WORDS) < frames)
             return refuse(NKSTATE_TRUNCATED, detail, detail_cap, "thread 0x%x: %u frames", uid, frames);
-        off += (size_t)frames * 16u;
+        off += (size_t)frames * 4u * FRAME_WORDS;
     }
     if (off != len)
         return refuse(NKSTATE_TRUNCATED, detail, detail_cap, "%zu payload bytes, %zu used", len, off);
@@ -703,11 +706,12 @@ NkStateStatus nkstate_frames_load(NkStateThreadFrames *threads, uint32_t count,
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t frames = rd32(payload + off + 4u);
         off += 8u;
-        for (uint32_t f = 0; f < frames; f++, off += 16u) {
-            threads[i].frames[f].body = rd32(payload + off);
-            threads[i].frames[f].pc = rd32(payload + off + 4u);
-            threads[i].frames[f].kind = rd32(payload + off + 8u);
-            threads[i].frames[f].sp = rd32(payload + off + 12u);
+        for (uint32_t f = 0; f < frames; f++, off += 4u * FRAME_WORDS) {
+            const uint8_t *at = payload + off;
+            threads[i].frames[f] = (SrResumeFrame){
+                .body = rd32(at), .pc = rd32(at + 4u), .kind = rd32(at + 8u), .sp = rd32(at + 12u),
+                .tail = rd32(at + 16u), .call_sp = rd32(at + 20u), .restore_sp = rd32(at + 24u),
+                .release_sp = rd32(at + 28u)};
         }
         threads[i].count = frames;
     }
