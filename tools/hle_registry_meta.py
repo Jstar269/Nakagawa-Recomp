@@ -1514,7 +1514,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/video/psmfplayer/setpsmf.expected (e37443a6, recorded on a PSP): 0 and STANDBY; 0x80616001 when deleted or already set, 0x80616008 for a NULL name, 0x800200D2 for a file that is missing or no movie",
             "tests/native/hle_thread_selftest.c:test_psmf_set_psmf_and_change_play_mode",
         ],
-        "limitation": "a movie on the disc is opened; a missing file and one that is no movie answer 0x80616008 here where the PSP recorded 0x800200D2",
+        "limitation": "only a movie on the disc is opened; a file too short for a header, one that cannot be read and any file on another device than the disc get the code recorded for a missing file, which no recording covers",
     },
     "h_PsmfSetPsmfCB": {
         "status": "partial",
@@ -1523,7 +1523,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/psmf_media_selftest.c:test_player_handle_word",
             "tests/native/hle_thread_selftest.c:test_psmf_rejected_stream_names_the_boundary",
         ],
-        "limitation": "a movie on the disc is opened; callbacks are not run during the open, and a missing file and one that is no movie answer 0x80616008 here where the PSP recorded 0x800200D2",
+        "limitation": "only a movie on the disc is opened, and callbacks are not run during the open; a file too short for a header, one that cannot be read and any file on another device than the disc get the code recorded for a missing file, which no recording covers",
     },
     "h_PsmfChangePlayMode": {
         "status": "partial",
