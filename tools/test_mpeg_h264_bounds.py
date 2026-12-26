@@ -351,8 +351,8 @@ static inline int sr_guest_span_writable_any_view(uint32_t a, uint32_t n) { (voi
 static inline void sr_guest_copy_out(uint32_t a, const void *p, uint32_t n) { (void)a; (void)p; (void)n; }
 """
 
-# Submits the movie `step` units at a time and takes what comes after each, then the end. `last` 1: the last unit is one
-# that the end closed.
+# Submits the movie `step` units at a time and takes what comes after each, then the end. `last`: every so manieth unit is
+# one that the end of the feed closed; 0: none.
 ORDER_MAIN = r"""
 #include <stdio.h>
 #include <string.h>
@@ -387,7 +387,7 @@ int main(int argc, char **argv) {
     int k = 0;
     for (uint32_t at = 1u + g_sps_len; at < size; k++) {
         const uint32_t n = movie[at];
-        SrH264AccessUnit au = {movie + at + 1u, n, k * 9, 1, last && at + 1u + n == size};
+        SrH264AccessUnit au = {movie + at + 1u, n, k * 9, 1, last && k % last == last - 1};
         if (sr_h264_mf_backend.submit_au(id, &au) < 0) printf(" REFUSED");
         at += 1u + n;
         if (k % step == step - 1) { take(id, 0); printf(" |"); }
@@ -537,11 +537,38 @@ class TestMediaFoundationOrder(unittest.TestCase):
         cut[len(movie(66, 0, ["IPPP"]))] -= 5        # the last unit's size
         for marks in (0, 1):                         # an old picture, or one marked as damaged
             with self.subTest(marks=marks):
-                out, _ = self.play(bytes(cut), last=1, marks=marks)
+                out, _ = self.play(bytes(cut), last=5, marks=marks)
                 self.assertEqual(out, self.at_once(4) + " 3@36 | drains 1 wrong 0")
         # A last unit that is whole is shown as it is.
-        out, _ = self.play(whole, last=1)
+        out, _ = self.play(whole, last=5)
         self.assertEqual(out, self.at_once(5) + " drains 1 wrong 0")
+
+    def test_a_short_movie_that_starts_over_shows_its_last_picture_each_time(self) -> None:
+        once = movie(66, 0, ["IPP"])
+        out, _ = self.play(once + once[1 + once[0] :], last=3)
+        self.assertEqual(out, "0@0 | 1@9 | 2@18 | 0@27 | 1@36 | 2@45 | drains 1 wrong 0")
+
+    def test_an_sps_that_cannot_be_changed_goes_in_as_it_is(self) -> None:
+        def unit(data: bytes) -> bytes:
+            return bytes([len(data)]) + data
+
+        high = b"\x67" + Bits().u(100, 8).u(0, 8).u(30, 8).ue(1, 1, 0, 0, 0).u(0, 2).ue(0, 0, 0, 1).data()
+        for profile, order_type in ((77, 2), (66, 0), (77, 0)):
+            head = sps(profile, order_type)
+            first = movie(profile, order_type, ["IPP", "IPP"])
+            units = first[1 + len(head) :]
+            # The feed ends inside an SPS, and goes on with the next group: the unit that was cut off gives the last
+            # picture again, and the rest is held back, since a broken SPS leaves the order open.
+            cut = unit(b"\0\0\0\1\x09\x10\0\0\0\1" + head[:5])
+            # A unit without an IDR picture brings another SPS along.
+            other = unit(b"\0\0\0\1" + high + b"\0\0\1\x41" + Bits().ue(0, 0, 0).u(3, 4).u(6, 8).data() + bytes([0xFF, 0xEE, 22, 19]))
+            for name, odd, number in (("cut", cut, 5), ("other", other, 6)):
+                with self.subTest(profile=profile, order_type=order_type, unit=name):
+                    out, _ = self.play(first + odd + units, last=7)
+                    held = profile == 77 and order_type == 0      # as the first group of a main profile movie is
+                    start = "| | | 0@0 1@9 2@18 3@27 | 4@36 | 5@45 |" if held else self.at_once(6)
+                    self.assertEqual(out, f"{start} {number}@54 | | | | 0@63 1@72 2@81 | | | 3@90 4@99 5@108 "
+                                          f"drains {3 if held else 2} wrong 0")
 
 
 if __name__ == "__main__":

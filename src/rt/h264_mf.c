@@ -386,9 +386,11 @@ static int feed_one(Dec *d) {
     if (!order_ready(d, unit, size)) return 2;
     uint8_t *changed = NULL;
     if (d->named && (sr_h264_unit_kinds(unit, size) & SR_H264_UNIT_SPS)) {
-        changed = sr_h264_name_no_reorder(unit, size, &size);
-        if (!changed) return -1;
-        unit = changed;
+        /* An SPS that can't be changed goes in as it is: one that the end of a feed cut off, or another one that a unit
+         * brings along. At worst the pictures are held back; refusing the unit would end the video. */
+        uint32_t changed_size = 0;
+        changed = sr_h264_name_no_reorder(unit, size, &changed_size);
+        if (changed) { unit = changed; size = changed_size; }
     }
     IMFSample *smp = NULL; IMFMediaBuffer *mb = NULL;
     BYTE *base = NULL;

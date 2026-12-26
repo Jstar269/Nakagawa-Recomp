@@ -2216,9 +2216,12 @@ uint32_t mpeg_avc_decode_ycbcr(uint32_t mpegAddr, uint32_t auAddr, uint32_t bufP
     ctx->ycbcrLag = MPEG_YCBCR_DECODE_LAG;
     if (ctx->h264Pictureless) {
         ctx->h264Pictureless--;
-    } else if (ctx->h264Again) {
+    } else if (ctx->h264Again && ctx->ycbcrWant >= ctx->h264Units) {
         ctx->h264Again--;   /* no new unit, so no further picture is owed */
     } else {
+        /* A new unit, or one that is handed out again in place of one the game took and never decoded: that one's
+         * picture is still owed, or the movie would not end. */
+        if (ctx->h264Again) ctx->h264Again--;
         ctx->ycbcrWant++;
         ycbcr_au_push(ctx, au_read_pts(auAddr));
     }

@@ -137,7 +137,7 @@ static const SrH264Backend *s_sp_platform = NULL;
  * names 1, with a player that could not wait for a group. */
 enum { HG_MOST = 16, HG_DECODERS = 16 };
 typedef struct { uint8_t *data; SrH264AccessUnit au; int idr; } HgUnit;
-typedef struct { int failed, drained, named; uint32_t depth, count, cap; HgUnit *unit; } HgQueue;
+typedef struct { int failed, drained, named; uint32_t depth, frames, count, cap; HgUnit *unit; } HgQueue;
 static HgQueue s_hg[HG_DECODERS];
 static const SrH264Backend *s_hg_inner;
 
@@ -192,6 +192,7 @@ static void hg_named_depth(HgQueue *q, const uint8_t *nal, uint32_t size) {
     (void)hg_u(&b, 1);
     for (int i = 0; i < 4; i++) (void)hg_ue(&b);
     q->depth = hg_ue(&b);
+    q->frames = hg_ue(&b);
     q->named = 1;
 }
 static int hg_submit(int id, const SrH264AccessUnit *au) {
@@ -460,8 +461,8 @@ static void write_sps_full(BitW *w, uint32_t w_mbs, uint32_t h_mbs, int restrict
     if (restriction == SPS_MAIN_ORDER_2) {
         bw_u(w, 0u, 4);       /* aspect ratio, overscan, video signal, chroma location */
         bw_bit(w, 1);         /* timing_info_present_flag */
-        bw_u(w, 0u, 16); bw_u(w, 1001u, 16);    /* num_units_in_tick: its zero bytes need an escape */
-        bw_u(w, 0u, 16); bw_u(w, 60000u, 16);   /* time_scale */
+        bw_u(w, 0u, 16); bw_u(w, 1u, 16);    /* num_units_in_tick: its zero bytes need an escape at any bit offset */
+        bw_u(w, 0u, 16); bw_u(w, 60u, 16);   /* time_scale */
         bw_bit(w, 1);         /* fixed_frame_rate_flag */
         bw_bit(w, 1);         /* nal_hrd_parameters_present_flag */
         bw_ue(w, 0u);         /* cpb_cnt_minus1 */
@@ -7031,6 +7032,8 @@ typedef struct {
     uint32_t stall_ms;  /* and it comes after this long */
     uint32_t packets;   /* the packets in the file; the header counts them all */
     int plays;          /* times the movie is put, one after the other */
+    int skip;           /* the game takes every so manieth unit and does not decode it */
+    int once;           /* or only the first of those */
 } SlRun;
 enum { SL_SEEN = 4 * SL_PICTURES };
 static int s_sl_seen[SL_SEEN], s_sl_shown;       /* the picture shown, or -1 when it is none of them */
@@ -7038,6 +7041,7 @@ static int s_sl_early_end, s_sl_refused;
 static int s_sl_at_once, s_sl_at_stop;           /* units taken when the reader first has nothing, and the
                                                   * pictures shown up to a stop then */
 static int s_sl_overcounted;                     /* more units decoded than were handed out */
+static int s_sl_taken;                           /* units handed out */
 static uint64_t s_sl_lost_at_stop;               /* pictures that the stop's own one overwrote */
 static int s_sl_stops;                           /* sceMpegAvcDecodeStopYCbCr during a late read */
 static uint32_t s_sl_file, s_sl_short;           /* packets served over all plays; the next cut */
@@ -7084,6 +7088,8 @@ static void sl_drain(uint32_t avc) {
     for (int guard = 0; guard < 4 * SL_PICTURES; guard++) {
         const uint32_t r = guest_mpeg_import(NID_MPEG_GET_AVC_AU, EF_DESC, avc, EF_AU, EF_ATTR, 0u);
         if (r != 0u) { s_sl_refused |= r != SCE_MPEG_ERROR_NO_DATA; return; }
+        s_sl_taken++;
+        if (s_sl_run->skip && s_sl_taken % s_sl_run->skip == 0 && (!s_sl_run->once || s_sl_taken == s_sl_run->skip)) continue;
         MEM_W32(EF_INIT, 0u);
         if (s_sl_run->rgb) {
             Mpeg *ctx = mpeg_find(EF_DESC);
@@ -7122,7 +7128,7 @@ static void sl_poll(uint32_t avc, uint32_t ms) {
 /* Plays `run`; returns the context, or NULL when there is no decoder. The caller ends sceMpeg. */
 static Mpeg *sl_play(const SlRun *run, uint32_t *avc_out) {
     s_sl_run = run;
-    s_sl_file = s_sl_shown = s_sl_early_end = s_sl_refused = s_sl_overcounted = 0;
+    s_sl_file = s_sl_shown = s_sl_early_end = s_sl_refused = s_sl_overcounted = s_sl_taken = 0;
     s_sl_at_once = s_sl_at_stop = -1;
     s_sl_short = run->every ? run->every : run->cut ? run->cut : UINT32_MAX;
     (void)sr_h264_select_backend_object(run->holds ? &s_sl_backend : s_sp_platform);
@@ -7266,8 +7272,16 @@ static void test_h264_name_no_reorder(void) {
         q.depth = 99u;
         if (s_sl_sps != SPS_MAIN_ORDER_2) {      /* this reader knows no clock in a VUI */
             hg_named_depth(&q, named + 10, size - 10u);
-            NR_CHECK(q.named && q.depth == 0u, "the changed SPS names a depth of 0");
+            NR_CHECK(q.named && q.depth == 0u && q.frames == 1u, "the changed SPS names a depth of 0 and room for its reference frame");
         }
+        /* No start code and no three zero bytes inside it: its zero bytes keep their escapes (7.4.1). */
+        uint32_t sps_at = 9u, escapes = 0u, bare = 0u;
+        for (; !(named[sps_at] == 0u && named[sps_at + 1u] == 0u && named[sps_at + 2u] == 1u && (named[sps_at + 3u] & 0x1fu) == 8u); sps_at++) {
+            if (named[sps_at] || named[sps_at + 1u]) continue;
+            escapes += named[sps_at + 2u] == 3u;
+            bare += named[sps_at + 2u] < 3u;
+        }
+        NR_CHECK(!bare && (s_sl_sps != SPS_MAIN_ORDER_2 || escapes), "the zero bytes of the changed SPS are escaped");
         const uint32_t rest = at[1] - 64u;
         NR_CHECK(!memcmp(named + size - rest, es + at[1] - rest, rest), "the bytes behind the SPS are the same");
         SrH264Order again;
@@ -7305,6 +7319,70 @@ static void test_h264_name_no_reorder(void) {
     }
     s_sl_sps = 0;
 #undef NR_CHECK
+}
+
+/* A unit with an SPS (`sps` an SPS_ value, or -1 for none) and one slice whose picture order number ends in `lsb` (4 bits). */
+static void order_unit(SrH264Order *order, int sps, int idr, uint32_t type, uint32_t lsb) {
+    static uint8_t es[512], scratch[256];
+    ByteOut o = { es, sizeof(es), 0u, 0 };
+    BitW w;
+    if (sps >= 0) {
+        bw_reset(&w, scratch, sizeof(scratch));
+        write_sps_full(&w, FIX_W_MBS, FIX_H_MBS, sps);
+        emit_nal(&o, 0x67, &w);
+    }
+    bw_reset(&w, scratch, sizeof(scratch));
+    bw_ue(&w, 0u);
+    bw_ue(&w, type);
+    bw_ue(&w, 0u);
+    bw_u(&w, 0u, 4);
+    if (idr) bw_ue(&w, 0u);
+    bw_u(&w, lsb, 4);
+    bw_trailing(&w);
+    emit_nal(&o, idr ? 0x65 : 0x41, &w);
+    sr_h264_order_note(order, es, o.n);
+}
+
+/* What sr_h264_order_can_name goes by (SrH264Order), rule by rule; slice types: 0 P, 1 B, 2 I. */
+static void test_h264_order_rules(void) {
+    SrH264Order o;
+    memset(&o, 0, sizeof(o));
+    for (int i = 0; i < 4; i++) order_unit(&o, SPS_MAIN, 1, 2u, 0u);
+    CHECK(!sr_h264_order_can_name(&o), "h264-order: groups of one picture say nothing about the order");
+    order_unit(&o, -1, 0, 0u, 2u);
+    order_unit(&o, SPS_MAIN, 1, 2u, 0u);
+    CHECK(!sr_h264_order_can_name(&o), "h264-order: nor do groups of two");
+    order_unit(&o, -1, 0, 0u, 2u);
+    order_unit(&o, -1, 0, 0u, 4u);
+    CHECK(!sr_h264_order_can_name(&o), "h264-order: a group is whole when the next one begins");
+    order_unit(&o, SPS_MAIN, 1, 2u, 0u);
+    CHECK(sr_h264_order_can_name(&o), "h264-order: a whole group of three with no B slice settles it");
+    order_unit(&o, -1, 0, 1u, 2u);
+    CHECK(!sr_h264_order_can_name(&o), "h264-order: a B slice ends it");
+
+    memset(&o, 0, sizeof(o));
+    order_unit(&o, 0, 1, 2u, 0u);
+    order_unit(&o, -1, 0, 0u, 4u);
+    CHECK(sr_h264_order_can_name(&o), "h264-order: a gap in the numbers is no picture out of order");
+    order_unit(&o, -1, 0, 0u, 2u);
+    CHECK(!sr_h264_order_can_name(&o), "h264-order: a P picture that comes before an earlier one ends it too");
+
+    memset(&o, 0, sizeof(o));
+    order_unit(&o, 0, 1, 2u, 0u);
+    for (uint32_t k = 1; k < 100u; k++) order_unit(&o, -1, 0, 0u, 2u * k % 16u);
+    CHECK(sr_h264_order_can_name(&o) && o.highest == 198, "h264-order: numbers that start over at 16 go on counting");
+
+    memset(&o, 0, sizeof(o));
+    order_unit(&o, 0, 1, 2u, 0u);
+    order_unit(&o, SPS_MAIN_ORDER_2, 1, 2u, 0u);
+    CHECK(!sr_h264_order_can_name(&o), "h264-order: a stream with two kinds of SPS is left alone");
+
+    memset(&o, 0, sizeof(o));
+    order_unit(&o, 0, 1, 2u, 0u);
+    o.ref_msb = o.highest = INT32_MAX - 15;      /* as after very many units without an IDR picture */
+    o.ref_lsb = 14;
+    order_unit(&o, -1, 0, 0u, 0u);
+    CHECK(!sr_h264_order_can_name(&o) && o.unsure && !o.reorders, "h264-order: a number too large to count is left alone, not computed");
 }
 
 /* A unit that isn't what it should be: nothing is named for the stream, and nothing is read past its end. */
@@ -7463,6 +7541,23 @@ static void test_mpeg_slow_reader(void) {
                     sl_report("a stop while it is late", &stop);
                 mpeg_finish();
             }
+        }
+        /* A game that takes units and does not decode them, as a slow one can: the decoder still gives their pictures,
+         * later ones at the end, and the movie ends.
+         * MUTANT: count no unit that is handed out again as owed -- the last unit is handed out for ever. */
+        for (int kind = 0; kind < 8; kind++) {
+            SlRun skips = {0};
+            skips.table = table;
+            skips.rgb = skips.sized = kind & 1;
+            skips.holds = kind >> 1 & 1;
+            skips.once = kind >> 2;
+            skips.skip = 5;
+            skips.plays = 1;
+            skips.packets = s_sl_packets;
+            Mpeg *skipped = sl_play(&skips, &avc);
+            checks++;
+            if (!skipped || !sl_end(skipped, avc) || !sl_all_right(SL_PICTURES)) sl_report("units taken and not decoded", &skips);
+            mpeg_finish();
         }
         /* The same movie three times over, as a loop puts it. */
         SlRun loop = {0};
@@ -9542,6 +9637,7 @@ int main(int argc, char **argv) {
     test_mpeg_feed_end_without_stream_size(7);
     test_h264_name_no_reorder();
     test_h264_order_refuses();
+    test_h264_order_rules();
     test_mpeg_slow_reader();
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(0);
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(1);

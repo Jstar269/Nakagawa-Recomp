@@ -369,6 +369,7 @@ static void order_note_slice(SrH264Order *o, const uint8_t *nal, uint32_t len) {
     int32_t msb = o->ref_msb;              /* 8.2.1.1 */
     if (lsb < o->ref_lsb && o->ref_lsb - lsb >= range / 2) msb += range;
     else if (lsb > o->ref_lsb && lsb - o->ref_lsb > range / 2) msb -= range;
+    if (msb > INT32_MAX / 2 || msb < INT32_MIN / 2) { o->unsure = 1; return; }   /* no real movie gets there */
     if (msb + lsb < o->highest) o->reorders = 1;
     else o->highest = msb + lsb;
     if (nal[0] & 0x60u) { o->ref_msb = msb; o->ref_lsb = lsb; }
