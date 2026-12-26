@@ -2706,10 +2706,9 @@ static void test_mpeg_csc_measured_range_and_16bit(void) {
     mpeg_finish();
 }
 
-/* #302, PSP-MPEG-001 boot 145: YCbCr modes 2 and 3 (see mpeg_avc_init_ycbcr).  A mode-2 buffer is a
- * 128-byte handle: Init returns 0 and leaves the bytes past it alone, a decode writes only the header
- * (height / 16, width / 16, words 4..11 = 2), and a CSC of it writes zero pixels, never the decoded
- * picture.  A mode-3 buffer is initialized (rc 0) but a decode on it is refused, since the PSP blocked. */
+/* #302: YCbCr modes 2 and 3 (see mpeg_avc_init_ycbcr).  A mode-2 buffer is a 128-byte handle: Init writes
+ * its words and leaves the bytes past it alone.  Init in mode 3 writes a black frame, and a decode into it is
+ * refused, since the PSP blocked. */
 static void test_mpeg_ycbcr_modes_2_and_3(void) {
     enum {
         M2_DESC = 0x08c00000u, M2_DATA = 0x08c10000u, M2_BUF = 0x08c20000u, M2_M3 = 0x08c30000u,
@@ -2727,10 +2726,13 @@ static void test_mpeg_ycbcr_modes_2_and_3(void) {
     CHECK(guest_mpeg_import(NID_INIT_YCBCR, M2_DESC, 2u, 480u, 272u, M2_BUF) == 0u &&
               guest_bytes_are(M2_BUF + 128u, 128u, 0xa5u),
           "ycbcr-m2: InitYCbCr mode 2 returns 0 and leaves every byte past the 128-byte header alone");
-    CHECK(guest_bytes_are(M2_BUF, 128u, 0u), "ycbcr-m2: the 128 header bytes are zeroed by Init (unmeasured)");
+    CHECK(guest_bytes_are(M2_BUF, 16u, 0u) && guest_bytes_are(M2_BUF + 48u, 80u, 0u) &&
+              MEM_R32(M2_BUF + 16u) == 2u && memcmp(SR_HOST(M2_BUF + 16u), SR_HOST(M2_BUF + 20u), 28u) == 0,
+          "ycbcr-m2: Init writes 2 into words 4 to 11 and 0 into the others");
     CHECK(guest_mpeg_import(NID_INIT_YCBCR, M2_DESC, 3u, 64u, 64u, M2_M3) == 0u &&
-              guest_bytes_are(M2_M3, 64u * 64u * 3u / 2u + 64u, 0xa5u),
-          "ycbcr-m2: InitYCbCr mode 3 returns 0 and writes nothing");
+              guest_bytes_are(M2_M3, 64u * 64u, 0x10u) && guest_bytes_are(M2_M3 + 64u * 64u, 64u * 32u, 0x80u) &&
+              guest_bytes_are(M2_M3 + 64u * 96u, 64u, 0xa5u),
+          "ycbcr-m2: InitYCbCr mode 3 returns 0 and writes a black frame and nothing past it");
     CHECK(guest_mpeg_import(NID_INIT_YCBCR, M2_DESC, 3u, 496u, 272u, M2_M3) == PSP_MPEG_INVALID &&
               guest_mpeg_import(NID_INIT_YCBCR, M2_DESC, 2u, 480u, 272u, M2_BUF + 4u) == PSP_MPEG_INVALID,
           "ycbcr-m2: a mode-3 size wider than 480 (not modeled) and an unaligned buffer are refused");
@@ -2743,28 +2745,19 @@ static void test_mpeg_ycbcr_modes_2_and_3(void) {
     CHECK(guest_mpeg_import(NID_INIT_YCBCR, M2_DESC, 2u, 480u, 272u, M2_BUF) == 0u,
           "ycbcr-m2: the measured 480x272 mode 2 buffer is initialized again");
 
-    /* The header a decode of a 480x224 picture left (measured), placed by hand: the decoder-less
-     * context cannot decode, so the header is the measured bytes. */
-    for (uint32_t off = 0; off < 128u; off += 4u)
-        MEM_W32(M2_BUF + off, off == 0u ? 14u : off == 4u ? 30u : (off >= 16u && off < 48u) ? 2u : 0u);
     MEM_W32(M2_MODE, 0u);
     MEM_W32(M2_MODE + 4u, 3u);
     CHECK(guest_mpeg_import(NID_DECODE_MODE, M2_DESC, M2_MODE, 0u, 0u, 0u) == 0u, "ycbcr-m2: 8888 output");
     set_range(M2_RANGE, 0, 0, 480, 224);
     memset(SR_HOST(M2_DEST), 0x5a, 512u * 272u * 4u);
-    int zero_rows = 1, kept_rows = 1;
-    const uint32_t rc = guest_mpeg_import(NID_CSC, M2_DESC, M2_BUF, M2_RANGE, 512u, M2_DEST);
-    for (uint32_t r = 0; r < 272u; r++)
-        for (uint32_t c = 0; c < 512u; c++) {
-            const uint8_t *px = (const uint8_t *)SR_HOST(M2_DEST + (r * 512u + c) * 4u);
-            const int in_range = r < 224u && c < 480u;
-            const uint8_t want = in_range ? 0u : 0x5au;
-            if (px[0] != want || px[1] != want || px[2] != want || px[3] != want) {
-                if (in_range) zero_rows = 0; else kept_rows = 0;
-            }
-        }
-    CHECK(rc == 0u && zero_rows && kept_rows,
-          "ycbcr-m2: CSC of a mode-2 buffer writes zero pixels over the range and nothing else, as measured");
+    CHECK(guest_mpeg_import(NID_CSC, M2_DESC, M2_BUF, M2_RANGE, 512u, M2_DEST) == PSP_CSC_REFUSED,
+          "ycbcr-m2: before a decode the header has no size, and a CSC is refused");
+    /* The header of a decoded 480x224 picture, written by the game: no picture was decoded into this buffer. */
+    MEM_W32(M2_BUF, 14u);
+    MEM_W32(M2_BUF + 4u, 30u);
+    CHECK(guest_mpeg_import(NID_CSC, M2_DESC, M2_BUF, M2_RANGE, 512u, M2_DEST) == PSP_CSC_REFUSED &&
+              guest_bytes_are(M2_DEST, 512u * 272u * 4u, 0x5au),
+          "ycbcr-m2: a CSC of a picture that was never decoded is refused and writes nothing");
     MEM_W32(M2_MODE + 4u, 0u);
     CHECK(guest_mpeg_import(NID_DECODE_MODE, M2_DESC, M2_MODE, 0u, 0u, 0u) == 0u &&
               guest_mpeg_import(NID_CSC, M2_DESC, M2_BUF, M2_RANGE, 512u, M2_DEST) == PSP_CSC_REFUSED,
@@ -2775,24 +2768,125 @@ static void test_mpeg_ycbcr_modes_2_and_3(void) {
     MEM_W32(M2_INIT, 0xdeadbeefu);
     memset(SR_HOST(M2_AU), 0, 24u);
     CHECK(guest_mpeg_import(NID_DECODE_YCBCR, M2_DESC, M2_AU, M2_PTR, M2_INIT, 0u) == PSP_MPEG_INVALID &&
-              MEM_R32(M2_INIT) == 0u && ctx->ycbcrWant == 0 &&
-              guest_bytes_are(M2_M3, 64u * 64u * 3u / 2u + 64u, 0xa5u),
+              MEM_R32(M2_INIT) == 0u && ctx->ycbcrWant == 0 && guest_bytes_are(M2_M3, 64u * 64u, 0x10u),
           "ycbcr-m3: a decode into a mode-3 buffer is refused, consumes no access unit and writes nothing");
     MEM_W32(M2_INIT, 0xdeadbeefu);
     CHECK(guest_mpeg_import(NID_STOP_YCBCR, M2_DESC, M2_PTR, M2_INIT, 0u, 0u) == PSP_MPEG_INVALID &&
-              guest_bytes_are(M2_M3, 64u * 64u * 3u / 2u + 64u, 0xa5u),
+              guest_bytes_are(M2_M3, 64u * 64u, 0x10u),
           "ycbcr-m3: a stop on a mode-3 buffer is refused as not measured and writes nothing");
     mpeg_finish();
 }
 
+/* #302: the recorded colours of probe case 262 (hle-mpeg-ycbcr, boot 416, PSP-3000).  Each picture of its movie
+ * has three macroblocks of plain samples, whose luma goes up by one from picture to picture; every other one
+ * is predicted from the samples left of it and above it (Intra 16x16 and chroma DC, no residual).  The PSP
+ * decoded picture 0 into a mode-2 buffer and picture 1 into a mode-1 one.  The samples are put where the
+ * decoder leaves them, so the test needs no video decoder. */
+static uint8_t rec_dc(const uint8_t *at, uint32_t stride, uint32_t n, int left, int above) {
+    uint32_t sum = 0u, count = 0u;
+    for (uint32_t i = 0; left && i < n; i++, count++) sum += (at + i * stride)[-1];
+    for (uint32_t i = 0; above && i < n; i++, count++) sum += (at - stride)[i];
+    return count ? (uint8_t)((sum + count / 2u) / count) : 128u;
+}
+static void rec_fill(uint8_t *at, uint32_t stride, uint32_t n, uint8_t value) {
+    for (uint32_t y = 0; y < n; y++) memset(at + y * stride, value, n);
+}
+static void rec_picture(uint32_t number) {
+    static const struct { uint32_t mb; uint8_t cb, cr; } PLAIN[] = {{0u, 90u, 200u}, {1u, 170u, 90u}, {6u, 110u, 60u}};
+    const uint32_t half = YCBCR_SCRATCH_W / 2u;
+    for (uint32_t my = 0; my < 17u; my++)
+        for (uint32_t mx = 0; mx < 30u; mx++) {
+            uint8_t *luma = s_ycbcr_y + my * 16u * YCBCR_SCRATCH_W + mx * 16u;
+            uint8_t *chroma[2] = {s_ycbcr_cb + my * 8u * half + mx * 8u, s_ycbcr_cr + my * 8u * half + mx * 8u};
+            int plain = -1;
+            for (int i = 0; i < 3; i++) if (mx == PLAIN[i].mb && my == mx) plain = i;
+            if (plain >= 0) {
+                for (uint32_t i = 0; i < 256u; i++)
+                    luma[(i >> 4) * YCBCR_SCRATCH_W + (i & 15u)] = (uint8_t)(40u + 4u * (i & 15u) + 6u * (i >> 4) + (number & 7u));
+                rec_fill(chroma[0], half, 8u, PLAIN[plain].cb);
+                rec_fill(chroma[1], half, 8u, PLAIN[plain].cr);
+                continue;
+            }
+            const int left = mx > 0u, above = my > 0u;
+            rec_fill(luma, YCBCR_SCRATCH_W, 16u, rec_dc(luma, YCBCR_SCRATCH_W, 16u, left, above));
+            for (int c = 0; c < 2; c++) {
+                /* The 4x4 block at the top right goes by what is above it, the one at the bottom left by what is
+                 * left of it, the other two by both. */
+                const uint8_t *edge = chroma[c];
+                uint8_t dc[4];
+                for (uint32_t b = 0; b < 4u; b++) {
+                    const uint32_t bx = (b & 1u) * 4u, by = (b >> 1) * 4u;
+                    uint32_t sum = 0u, count = 0u;
+                    if (left && !(b == 1u && above)) for (uint32_t i = 0; i < 4u; i++, count++) sum += (edge + (by + i) * half)[-1];
+                    if (above && !(b == 2u && left)) for (uint32_t i = 0; i < 4u; i++, count++) sum += (edge - half)[bx + i];
+                    dc[b] = count ? (uint8_t)((sum + count / 2u) / count) : 128u;
+                }
+                for (uint32_t b = 0; b < 4u; b++) rec_fill(chroma[c] + (b >> 1) * 4u * half + (b & 1u) * 4u, half, 4u, dc[b]);
+            }
+        }
+}
+static uint32_t rec_hash(uint32_t addr, uint32_t size) {
+    uint32_t h = 2166136261u;
+    for (uint32_t i = 0; i < size; i++) h = (h ^ MEM_R8(addr + i)) * 16777619u;
+    return h;
+}
+static void test_mpeg_ycbcr_recorded_colours(void) {
+    enum {
+        RC_DESC = 0x08c00000u, RC_DATA = 0x08c10000u, RC_RANGE = 0x08c50000u, RC_MODE = 0x08c50400u,
+        RC_DEST = 0x08c60000u, RC_BUF = 0x08d00000u, RC_OTHER = 0x08d80000u, RC_DEST_BYTES = 512u * 272u * 4u,
+    };
+    static const struct { uint32_t mode, picture, hash, first, second, third, grey; const char *what; } ROWS[] = {
+        {2u, 0u, 0xb9d9ca63u, 0x8fu, 0x712a00u, 0x9f590eu, 0x268900u, "ycbcr-rec: mode 2 converts picture 0 as recorded (yc-m2-csc)"},
+        {1u, 1u, 0x621fae29u, 0x90u, 0x722c00u, 0xa05a0fu, 0x278a00u, "ycbcr-rec: mode 1 converts picture 1 as recorded (yc-csc-full)"},
+        {2u, 3u, 0x66a07ae2u, 0x92u, 0x742e00u, 0xa35c11u, 0x2a8c00u, "ycbcr-rec: mode 2 converts picture 3 as the direct decode was recorded (yc-direct-picture)"},
+    };
+    MEM_W32(RC_DESC, 0u);
+    CHECK(mpeg_create(RC_DESC, RC_DATA, 0x10000u, 0, 512u, 0, 0) == 0, "ycbcr-rec: a context");
+    MEM_W32(RC_MODE, 0u);
+    MEM_W32(RC_MODE + 4u, 3u);
+    CHECK(guest_mpeg_import(NID_DECODE_MODE, RC_DESC, RC_MODE, 0u, 0u, 0u) == 0u, "ycbcr-rec: 8888 output");
+    set_range(RC_RANGE, 0, 0, 480, 272);
+    YcbcrLayout layout;
+    uint64_t bytes;
+    for (size_t i = 0; i < sizeof(ROWS) / sizeof(ROWS[0]); i++) {
+        CHECK(guest_mpeg_import(NID_INIT_YCBCR, RC_DESC, ROWS[i].mode, 480u, 272u, RC_BUF) == 0u &&
+                  ycbcr_header_read(RC_BUF, &layout), "ycbcr-rec: the buffer initializes");
+        rec_picture(ROWS[i].picture);
+        CHECK(ycbcr_store_picture(RC_DESC, RC_BUF, &layout, 480, 272, &bytes) == 0u &&
+                  MEM_R32(RC_BUF) == 0x11u && MEM_R32(RC_BUF + 4u) == 0x1eu,
+              "ycbcr-rec: the picture is stored and the header names its size");
+        memset(SR_HOST(RC_DEST), 0x5a, RC_DEST_BYTES);
+        const uint32_t rc = guest_mpeg_import(NID_CSC, RC_DESC, RC_BUF, RC_RANGE, 512u, RC_DEST);
+        CHECK(rc == 0u && MEM_R32(RC_DEST) == ROWS[i].first && MEM_R32(RC_DEST + (16u * 512u + 16u) * 4u) == ROWS[i].second &&
+                  MEM_R32(RC_DEST + (20u * 512u + 20u) * 4u) == ROWS[i].third &&
+                  MEM_R32(RC_DEST + (100u * 512u + 100u) * 4u) == ROWS[i].grey &&
+                  rec_hash(RC_DEST, RC_DEST_BYTES) == ROWS[i].hash, ROWS[i].what);
+    }
+    /* Two mode-2 buffers, as a game with a queue of pictures has them: each converts to its own picture. */
+    CHECK(guest_mpeg_import(NID_INIT_YCBCR, RC_DESC, 2u, 480u, 272u, RC_OTHER) == 0u &&
+              ycbcr_header_read(RC_OTHER, &layout), "ycbcr-rec: a second mode-2 buffer initializes");
+    rec_picture(0u);
+    CHECK(ycbcr_store_picture(RC_DESC, RC_OTHER, &layout, 480, 272, &bytes) == 0u &&
+              guest_mpeg_import(NID_CSC, RC_DESC, RC_BUF, RC_RANGE, 512u, RC_DEST) == 0u &&
+              rec_hash(RC_DEST, RC_DEST_BYTES) == 0x66a07ae2u &&
+              guest_mpeg_import(NID_CSC, RC_DESC, RC_OTHER, RC_RANGE, 512u, RC_DEST) == 0u &&
+              rec_hash(RC_DEST, RC_DEST_BYTES) == 0xb9d9ca63u,
+          "ycbcr-rec: two mode-2 buffers keep their own pictures");
+    CHECK(guest_mpeg_import(NID_INIT_YCBCR, RC_DESC, 3u, 480u, 272u, RC_BUF) == 0u &&
+              rec_hash(RC_BUF + 128u, 0x2fd00u - 128u) == 0xd684e7c5u && guest_bytes_are(RC_BUF, 128u, 0x10u),
+          "ycbcr-rec: Init in mode 3 leaves the recorded black frame (yc-m3-after-init)");
+    mpeg_finish();
+    CHECK(!s_ycbcr[0].picture && !s_ycbcr[1].picture, "ycbcr-rec: the end of sceMpeg frees the pictures");
+}
+
 /* #302: a real decode into a mode-2 buffer writes only the measured header (word 0 = height / 16,
- * word 1 = width / 16, words 4..11 = 2), keeps the one-unit lag, and no hidden copy of the picture
- * reaches the guest: a CSC of the buffer is zero. */
+ * word 1 = width / 16, words 4..11 = 2) and keeps the one-unit lag; a CSC of the buffer gives the
+ * decoded picture. */
 static void test_mpeg_ycbcr_mode2_decode(void) {
     enum {
         D2_DESC = 0x08d00000u, D2_DATA = 0x08d10000u, D2_BUF = 0x08d20000u, D2_RANGE = 0x08d30000u,
         D2_DEST = 0x08d40000u, D2_PTR = 0x08d50000u, D2_INIT = 0x08d50100u, D2_AU = 0x08d50200u,
-        D2_MODE = 0x08d50300u,
+        D2_MODE = 0x08d50300u, D2_REF = 0x08d60000u,
     };
     uint32_t au_off[FIX_PICTURES], au_len[FIX_PICTURES], es_len = 0;
     static uint8_t es[65536];
@@ -2831,7 +2925,7 @@ static void test_mpeg_ycbcr_mode2_decode(void) {
     memset(SR_HOST(D2_AU), 0, 24u);
     MEM_W32(D2_INIT, 0xdeadbeefu);
     CHECK(guest_mpeg_import(NID_DECODE_YCBCR, D2_DESC, D2_AU, D2_PTR, D2_INIT, 0u) == 0u &&
-              MEM_R32(D2_INIT) == 0u && guest_bytes_are(D2_BUF, 128u, 0u),
+              MEM_R32(D2_INIT) == 0u && MEM_R32(D2_BUF) == 0u && MEM_R32(D2_BUF + 4u) == 0u && MEM_R32(D2_BUF + 16u) == 2u,
           "ycbcr-m2-decode: the first decode returns 0 with init 0 and leaves the header alone");
     MEM_W32(D2_INIT, 0xdeadbeefu);
     CHECK(guest_mpeg_import(NID_DECODE_YCBCR, D2_DESC, D2_AU, D2_PTR, D2_INIT, 0u) == 0u &&
@@ -2846,11 +2940,39 @@ static void test_mpeg_ycbcr_mode2_decode(void) {
                   "everything else 0");
     CHECK(guest_bytes_are(D2_BUF + 128u, 128u, 0xa5u),
           "ycbcr-m2-decode: no byte past the 128-byte header is written (the picture is not in the buffer)");
+    /* The same access unit through a second decoder, laid out by hand in a mode-1 buffer. */
+    static uint8_t ry[64u * 64u], rcb[32u * 32u], rcr[32u * 32u];
+    SrH264FrameTarget target;
+    SrH264FrameInfo info;
+    memset(&target, 0, sizeof(target));
+    target.kind = SR_H264_TARGET_HOST_YUV;
+    target.host_buffer = ry;
+    target.host_width = 64;
+    target.host_height = 64;
+    target.host_stride = 64;
+    target.host_cb = rcb;
+    target.host_cr = rcr;
+    target.host_c_stride = 32;
+    int ref = sr_h264_create(), fed = ref >= 0;
+    for (int i = 0; fed && i < FIX_PICTURES; i++) fed = sr_h264_submit_au(ref, es + au_off[i], au_len[i]) == 0;
+    CHECK(fed && sr_h264_frame_ex(ref, 1, &target, &info) > 0 &&
+              guest_mpeg_import(NID_INIT_YCBCR, D2_DESC, 1u, 64u, 64u, D2_REF) == 0u,
+          "ycbcr-m2-decode: a second decoder gives the first picture's samples");
+    MEM_W32(D2_REF, 4u);
+    MEM_W32(D2_REF + 4u, 4u);
+    for (uint32_t y = 0; y < 64u; y++)
+        for (uint32_t x = 0; x < 64u; x++) MEM_W8(ref_ycbcr_luma(D2_REF, x, y), ry[y * 64u + x]);
+    for (uint32_t y = 0; y < 32u; y++)
+        for (uint32_t x = 0; x < 32u; x++) {
+            MEM_W8(ref_ycbcr_chroma(D2_REF, x, y), rcb[y * 32u + x]);
+            MEM_W8(ref_ycbcr_chroma(D2_REF, x, y) + 1u, rcr[y * 32u + x]);
+        }
+    if (ref >= 0) sr_h264_destroy(ref);
     set_range(D2_RANGE, 0, 0, 64, 64);
     memset(SR_HOST(D2_DEST), 0x5a, 64u * 64u * 4u);
     CHECK(guest_mpeg_import(NID_CSC, D2_DESC, D2_BUF, D2_RANGE, 64u, D2_DEST) == 0u &&
-              guest_bytes_are(D2_DEST, 64u * 64u * 4u, 0u),
-          "ycbcr-m2-decode: a CSC of the decoded mode-2 buffer writes zero pixels");
+              ref_csc_matches(D2_REF, D2_DEST, 64u, 0u, 64u, 64u),
+          "ycbcr-m2-decode: a CSC of the decoded mode-2 buffer gives the decoded picture");
     CHECK(ctx->picDelivered == 1u && ctx->picRejected == 0u,
           "ycbcr-m2-decode: the picture is counted as delivered");
     mpeg_finish();
@@ -8908,6 +9030,7 @@ int main(int argc, char **argv) {
     test_mpeg_ycbcr_measured_contract();
     test_mpeg_csc_measured_range_and_16bit();
     test_mpeg_ycbcr_modes_2_and_3();
+    test_mpeg_ycbcr_recorded_colours();
     test_mpeg_ycbcr_mode2_decode();
     test_mpeg_ycbcr_picture_time_by_bytes();
     test_mpeg_ycbcr_guest_decode();
