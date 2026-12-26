@@ -48969,6 +48969,7 @@ static int s_urw_bytes_ok, s_urw_gated;
 static uint32_t s_urw_read_calls;   /* disc reads the long read made */
 static uint32_t s_urw_file, s_urw_file_us, s_urw_doomed_fd, s_urw_after_doomed;
 static int s_urw_file_ok, s_urw_doomed_returned, s_urw_in_flight_parked, s_urw_in_flight_ended;
+static int s_urw_state_refused_parked;   /* #2146: a direct save state waits for the host's read */
 static int s_urw_after_doomed_ok;
 static uint32_t s_urw_gate_weak;   /* the weaker thread's count when the gated read began */
 
@@ -49059,6 +49060,8 @@ static void urw_main_fn(CpuState *cpu) {
         const uint32_t doomed = gsw_call(NID_SCE_KERNEL_CREATE_THREAD, URW_NAME, URW_DOOMED_ENTRY, 24u, 0x1000u);
         (void)gsw_call(NID_SCE_KERNEL_START_THREAD, doomed, 0u, 0u, 0u);   /* it runs and parks in its read */
         s_urw_in_flight_parked = sr_hle_test_io_disc_fetches_in_flight();
+        char why[160] = "";
+        s_urw_state_refused_parked = !hle_io_state_quiet(why, sizeof why) && strstr(why, "disc read of the host");
         (void)gsw_call(NID_SCE_KERNEL_TERMINATE_DELETE_THREAD, doomed, 0u, 0u, 0u);
         s_urw_in_flight_ended = sr_hle_test_io_disc_fetches_in_flight();
         atomic_store(&s_umd_synthetic_gate, 2);   /* the host read returns to nobody */
@@ -49229,6 +49232,7 @@ static void test_umd_read_parks_its_thread_for_the_drives_time(void) {
            "a disc file read from the middle is fetched from the right place on the worker");
     expect(s_urw_in_flight_parked == 1 && !s_urw_doomed_returned,
            "a reader parks while the host reads for it, with its fetch in flight");
+    expect(s_urw_state_refused_parked, "a direct save state waits while the host reads for a thread");
     expect(s_urw_in_flight_ended == 0,
            "ending that reader abandons its fetch: none is left in flight");
     expect(s_urw_after_doomed == 4u && s_urw_after_doomed_ok && sr_hle_test_io_disc_fetches_in_flight() == 0,

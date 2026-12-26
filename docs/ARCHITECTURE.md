@@ -955,7 +955,7 @@ three forms (`TCB.park_wait`, `SrParkWait` in `src/rt/state_direct.h`):
   `sched_park_next_block`, and its code from after the block on is a function that a restored thread
   enters too (`hle_sema_wait_restored`, `hle_delay_cb_restored`, `hle_thread_end_wait_restored`,
   `hle_event_flag_wait_restored`, `hle_msg_pipe_restored`, `hle_sound_wait_restored`, `hle_fpl_wait_restored`,
-  `hle_vpl_wait_restored`, `hle_volatile_wait_restored`).
+  `hle_vpl_wait_restored`, `hle_volatile_wait_restored`, `hle_io_read_restored`, `hle_umd_wait_restored`).
 
 `k_import_waits` in `src/rt/state_direct.c` lists the imports of the first and third form; the second is
 open to every held import. A thread in any other wait is refused by name. The innermost call record must have entered the import's own
@@ -1114,7 +1114,8 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Callbacks, and the one named for the program's exit | `s_callbacks`, `src/rt/hle.c`; `s_exit_cb_uid`, `src/rt/hle_kernel_module.c` | held (`CALB`); refused while one is running |
 | VTimers, interrupt handlers | `s_vtimers`, `src/rt/hle.c:3395`; `g_vbl`, `src/rt/hle_kernel_interrupt.c:109` | refused |
 | Loaded modules, their images and export links | `s_loaded_modules`, `src/rt/hle.c:2622`; `s_late_imports`, `:156` | refused |
-| Open files, folders, asynchronous operations, the disc drive's timing, the running figure of the Memory Stick's free space | `s_fds`, `src/rt/hle.c:3722`; `s_dirfds`, `:3723`; `s_io_disc_fetches`, `src/rt/hle_io.c:721`; `s_ms_running`, `src/rt/hle_io.c` | refused |
+| Open files of the disc with position and asynchronous request, working folders, assigned names, Memory Stick callbacks, the disc drive's state and callback | `s_fds`, `s_io_cwds` and `s_memstick_callbacks`, `src/rt/hle.c`; `s_io_aliases`, `src/rt/hle_io.c`; `s_umd_drive_stat`, `src/rt/hle_umd.c` | held (`FILE`, `UMD`); each open file is looked up again on the disc |
+| An open Memory Stick, font, archive or encrypted (PGD) file, an open folder listing, a disc read on the host worker | `Fd.host` and `Fd.pgd`, `src/rt/hle_internal.h`; `s_dirfds`, `src/rt/hle.c`; `s_io_disc_fetches`, `src/rt/hle_io.c` | refused by the file's name while it is open |
 | Display: scanout, pending latch, VCOUNT | `s_display_active`, `src/rt/hle_display.c:60`; `s_vcount`, `src/rt/hle_route.c:1751` | held (`DISP`) |
 | GE registers, matrices, palette memory, the ends of the scissor and the drawing region as written, immediate-mode window, depth surface | `ge`, `src/rt/ge.c:211`; `s_ge_command`, `:220`; `s_scissor_end` and `s_region_end`, `src/rt/ge.c`; `s_zbuf`, `:1140`; `s_imm_win`, `:8508` | held (`GE`), software renderer only |
 | GE list queue and callbacks | `s_ge_lists`, `src/rt/hle_route.c:2758`; `s_ge_cb`, `:2247` | held (`GELQ`) with no list in flight; a live list is refused |
@@ -1123,11 +1124,11 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | ATRAC and MP3 decoders, with their history | `s_atrac`, `src/rt/hle_audio_codec.c:57`; `s_mp3`, `:1939`; `Atrac3pBridge`, `src/rt/atrac3p_bridge.c:24`; `Mp3Bridge`, `src/rt/mp3_bridge.c:29` | refused |
 | Video decoders and players | `s_mpeg`, `src/rt/mpeg.c:236`; `s_psmf_players`, `src/rt/hle_mpeg.c:56`; `s_vc`, `src/rt/hle_videocodec.c:295`; `s_ff`, `src/rt/h264_ffmpeg.c:58` | refused |
 | Utility dialogs, savedata, on-screen keyboard | `s_utility_slot`, `src/rt/hle.c:3082`; `s_list_open`, `src/rt/savedata.c:3735`; `s_session`, `src/rt/osk_overlay.c:351` | refused |
-| Fonts, network, power, clock (RTC), UMD, registry, DRM | `s_fontlibs`, `src/rt/hle_font.c:213`; `s_adhocctl`, `src/rt/hle_network.c:784`; `s_pll_freq`, `src/rt/hle_power.c:66`; `s_rtc_epoch_tick`, `src/rt/hle.c:3517`; `s_umd_drive_stat`, `src/rt/hle_umd.c:34`; `s_sreg_nodes`, `src/rt/hle.c:1489`; `s_npdrm_licensee_key`, `src/rt/hle_npdrm.c:24` | refused |
+| Fonts, network, power, clock (RTC), registry, DRM | `s_fontlibs`, `src/rt/hle_font.c:213`; `s_adhocctl`, `src/rt/hle_network.c:784`; `s_pll_freq`, `src/rt/hle_power.c:66`; `s_rtc_epoch_tick`, `src/rt/hle.c:3517`; `s_sreg_nodes`, `src/rt/hle.c:1489`; `s_npdrm_licensee_key`, `src/rt/hle_npdrm.c:24` | refused |
 | Vulkan GE renderer: targets, depth and caches the GPU owns | `s_gpu`, `src/rt/ge.c:799`; `src/rt/gpu_sdl3vk/ge_gpu.c` | refused |
 | Ace Mode's canvases, twin and statistics; a timing package's update count and the update of the last new button press | `s_wide_slot`, `src/rt/ge.c:826`; `s_twin_slot`, `:3581`; `s_enh_updates` and `s_enh_press_update`, `src/rt/hle_route.c` | refused |
 | Settings that decide what a held import does: the clock slice, the GE time model, the software GE's bisecting switches | `s_det_slice_us`, `src/rt/sched.c`; `SR_GE_TIMING`, `src/rt/hle.c`; `SR_NO2DZ`, `SR_NOATEST`, `SR_NOBILINEAR`, `SR_NOCULL`, `SR_NOFOG`, `SR_NOLIGHT`, `src/rt/ge.c` | held (`SCHD`, `SETT`); a load under another value is refused by the setting's name |
-| Memory Stick contents and settings, and the pad after a load (`SR_NOINPUT`, `SR_PAD` and its cadence) | host | host input, not in a state |
+| Memory Stick contents (a load does not take them back) and settings, and the pad after a load (`SR_NOINPUT`, `SR_PAD` and its cadence) | host | host input, not in a state |
 | Presenter, texture replacement, audio device queue, performance counters, logs | host | host only |
 
 **What a match of a real game needs.** The rows above, in the order such a game uses them. *Quiet* says when a state
@@ -1143,9 +1144,9 @@ can be taken once the row is held: a request waits up to 60 VBLANKs for that mom
 | Event flags | the object table and the waiters' records | held | always |
 | Mutexes, lightweight mutexes, mailboxes | their tables and waiter lists | to do | always |
 | Memory blocks and pools | block records; the pools' maps and waiters | held | always |
-| Open files, seeks, polls | descriptor kind, path, position; a host file, archive member or decrypting reader to open again | to do | when no disc read is on the host worker |
-| Asynchronous reads | the request: operation, order, result, callback | to do | the same |
-| UMD state | drive state, callback, change permission | to do | always |
+| Open files, seeks, polls | descriptor kind, path, position | held for files of the disc | when no Memory Stick, font, archive or encrypted file and no folder is open |
+| Asynchronous reads | the request: operation, order, result, callback | held | the same, and no disc read on the host worker |
+| UMD state | drive state, callback, change permission | held | always |
 | Modules loaded while running | module records, export links, the code bound to an address | to do | when no module start or stop is running |
 | Sound channels | reservation, format, volume, frames still queued | held at 44100 Hz | always; the host's own queue starts empty |
 | The guest's mixer (SAS) | voices, envelopes, sample history, noise seed | held | always: a mixer call never waits |
@@ -1164,6 +1165,10 @@ the first instruction, and one outside `k_held_imports` in `src/rt/state_direct.
 name. The list claims, for each import on it, that its handler changes nothing outside the held rows; an import that is
 not on it needs an exporter first. Rows that no import guards (the Vulkan renderer, Ace Mode, stale-code records, an
 input script) are asked directly.
+
+**Which disc.** A state is refused on another disc image: it holds a mark over the image's length, its volume descriptor
+and 64 more sectors spread over it, and every open file has to lie where it lay, with the same size. An image of the same
+length and layout that differs only between those sectors is not noticed; reading a whole disc at each save would be.
 
 **When a state is taken.** At the top of `sched_run`'s loop, where no guest thread runs: every thread is described, or
 the request waits for a later pass, up to 60 VBLANKs, and is then refused as `not-quiet` with the last reason. Nothing

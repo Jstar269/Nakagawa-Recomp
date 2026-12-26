@@ -10,6 +10,7 @@
 /* The UMD drive: sceUmd. Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the drive and its waits (#2146) */
 
 /* Boot-path setup calls. These return success (or the value the reference run returns) so the boot
  * proceeds down the same branch. They do not yet model the subsystem behind them; the import
@@ -126,25 +127,36 @@ static uint32_t umd_round_timeout(uint32_t timeout) {
     return timeout;
 }
 
+static uint32_t umd_wait(uint32_t want, uint32_t timeout_us, int restored) {
+    for (;;) {
+        if (restored) {
+            uint64_t words[SR_PARK_WORDS];
+            (void)sched_finish_parked_block(timeout_us != 0u, words);
+            restored = 0;
+        } else {
+            sched_park_next_block(SR_PARK_UMD, 0u, 0u);
+            if (timeout_us == 0u) sched_block_on(0x554D44u);
+            else (void)sched_block_on_timeout(0x554D44u, umd_round_timeout(timeout_us));
+        }
+        uint32_t result = 0u;
+        if (sched_take_wake_result(&result)) return result;
+        if ((s_umd_drive_stat & want) == want) return 0u;
+        if (timeout_us != 0u) return 0x800201A8u;
+    }
+}
+
 static uint32_t umd_wait_drive_stat(uint32_t want, uint32_t timeout_us) {
     uint32_t refused = umd_wait_precheck(want);
     if (refused) return refused;
     if ((s_umd_drive_stat & want) == want) return 0;
-    if (timeout_us == 0u) {
-        /* api.expected "Zero timeout": timeout 0 waits until cancelled. Without a current thread
-         * nothing can wait, so that case keeps the old timeout answer. */
-        if (sched_current_uid() == 0u) return 0x800201A8u;
-        for (;;) {
-            sched_block_on(0x554D44u);
-            uint32_t result = 0u;
-            if (sched_take_wake_result(&result)) return result;
-            if ((s_umd_drive_stat & want) == want) return 0u;
-        }
-    }
-    (void)sched_block_on_timeout(0x554D44u, umd_round_timeout(timeout_us));
-    uint32_t result = 0u;
-    if (sched_take_wake_result(&result)) return result;
-    return (s_umd_drive_stat & want) == want ? 0u : 0x800201A8u;
+    /* api.expected "Zero timeout": timeout 0 waits until cancelled. Without a current thread
+     * nothing can wait, so that case keeps the old timeout answer. */
+    if (timeout_us == 0u && sched_current_uid() == 0u) return 0x800201A8u;
+    return umd_wait(want, timeout_us, 0);
+}
+/* A direct save state put the thread back inside the block, which has just ended. */
+uint32_t hle_umd_wait_restored(CpuState *s, int with_timer) {
+    return umd_wait(A0, with_timer ? A1 : 0u, 1);
 }
 
 static uint32_t h_UmdWaitDriveStat(CpuState *s) {
@@ -163,28 +175,27 @@ static uint32_t h_UmdWaitDriveStatWithTimer(CpuState *s) {
 /* A callback notify wakes the waiter with no result; once its callbacks have run, the drive
  * state is read again, as umd_wait_drive_stat does, and a wait it does not satisfy blocks again
  * for the time left (or untimed for timeout 0). */
-static uint32_t h_UmdWaitDriveStatCB(CpuState *s) {
+static uint32_t umd_wait_cb(CpuState *s, uint64_t deadline, uint32_t wait_us, int restored) {
     const uint32_t self = sched_current_uid();
     const uint32_t want = A0;
-    uint32_t refused = umd_wait_precheck(want);
-    if (refused) return refused;
-    if (sr_thread_has_pending_callbacks(self))
-        sr_thread_dispatch_callbacks();
-
-    if ((s_umd_drive_stat & want) == want) return 0;
-
     const uint32_t timeout = A1 ? umd_round_timeout(A1) : 0u;
-    const uint64_t deadline = timeout ? sched_vtime_deadline_after(timeout) : 0u;
-    uint32_t wait_us = timeout;
     for (;;) {
-        sched_set_current_cb_wait(1);
         int timed_out = 0;
-        if (timeout == 0u) {
-            /* api.expected "Zero timeout": 0 waits until cancelled or the drive is ready. */
-            if (self == 0u) timed_out = 1;
-            else sched_block_on(0x554D44u);
+        if (restored) {
+            uint64_t words[SR_PARK_WORDS];
+            timed_out = sched_finish_parked_block(timeout != 0u, words);
+            deadline = words[0];
+            restored = 0;
         } else {
-            timed_out = sched_block_on_timeout(0x554D44u, wait_us);
+            sched_set_current_cb_wait(1);
+            sched_park_next_block(SR_PARK_UMD_CB, deadline, 0u);
+            if (timeout == 0u) {
+                /* api.expected "Zero timeout": 0 waits until cancelled or the drive is ready. */
+                if (self == 0u) timed_out = 1;
+                else sched_block_on(0x554D44u);
+            } else {
+                timed_out = sched_block_on_timeout(0x554D44u, wait_us);
+            }
         }
         sched_set_current_cb_wait(0);
 
@@ -202,6 +213,20 @@ static uint32_t h_UmdWaitDriveStatCB(CpuState *s) {
         if (timeout) wait_us = (uint32_t)(deadline - now);
     }
 }
+uint32_t hle_umd_wait_cb_restored(CpuState *s) { return umd_wait_cb(s, 0u, 0u, 1); }
+
+static uint32_t h_UmdWaitDriveStatCB(CpuState *s) {
+    const uint32_t want = A0;
+    uint32_t refused = umd_wait_precheck(want);
+    if (refused) return refused;
+    if (sr_thread_has_pending_callbacks(sched_current_uid()))
+        sr_thread_dispatch_callbacks();
+
+    if ((s_umd_drive_stat & want) == want) return 0;
+
+    const uint32_t timeout = A1 ? umd_round_timeout(A1) : 0u;
+    return umd_wait_cb(s, timeout ? sched_vtime_deadline_after(timeout) : 0u, timeout, 0);
+}
 
 /* sceUmdCancelWaitDriveStat(): resume every thread waiting on the drive with
  * SCE_KERNEL_ERROR_WAIT_CANCEL and return 0, as PPSSPP Core/HLE/sceUmd.cpp (c9e2afb6) does. PPSSPP
@@ -211,7 +236,7 @@ static uint32_t h_UmdCancelWaitDriveStat(CpuState *s) {
     (void)s;
     if (sched_count_waiters(0x554D44u)) {
         sched_wake_with_result(0x554D44u, SCE_KERNEL_ERROR_WAIT_CANCEL);
-        sched_preempt();
+        return sched_preempt_answer(0u);
     }
     return 0;
 }
@@ -222,9 +247,22 @@ static uint32_t h_UmdCancelWaitDriveStat(CpuState *s) {
 static uint32_t h_UmdActivate(CpuState *s) {
     (void)s;
     /* 30 ms virtual delay keeps the loader's stat-read interleaving realistic. */
-    sched_delay_current(30000);
+    sched_delay_parked(30000, SR_PARK_UMD_ACTIVATE, 0u, 0u);
     sr_umd_signal_ready();
     return 0;
+}
+uint32_t hle_umd_activate_restored(void) {
+    uint64_t word;
+    uint32_t released;
+    (void)sched_finish_parked_delay(&word, &released);
+    sr_umd_signal_ready();
+    return 0;
+}
+
+void hle_umd_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_umd_cb_uid);
+    SR_STATE_FIELD(io, s_umd_drive_stat);
+    SR_STATE_FIELD(io, s_umd_replace_permitted);
 }
 
 /* sceUmdDeactivate(unit, drive): stop the drive. The measured state afterwards is 0x12 (see

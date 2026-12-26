@@ -3146,10 +3146,12 @@ DIRECT_VAG = DIRECT_LISTS + 0x3400
 DIRECT_GRAIN = 512
 DIRECT_INFO = DIRECT_LISTS + 0x3800    # what the caller's queries write
 DIRECT_CALLER_GRAIN = DIRECT_LISTS + 0x4000
+DIRECT_READ = DIRECT_LISTS + 0x5000    # what the reader reads, and behind it what the caller does
+DIRECT_READ_BYTES = 0x5000
 DIRECT_SHOWN_STEP = 0x80000        # main shows FRAMEBUFFER and, every other frame, this far behind it
 DIRECT_DEPTH_OFFSET = 0x110000     # the depth surface's offset in VRAM
-DIRECT_MODE_NORMAL, DIRECT_MODE_NOT_HELD, DIRECT_MODE_PAD_WAIT, DIRECT_MODE_STALLED_LIST, DIRECT_MODE_LONG_CALLBACK = \
-    range(5)
+DIRECT_MODE_NORMAL, DIRECT_MODE_NOT_HELD, DIRECT_MODE_PAD_WAIT, DIRECT_MODE_STALLED_LIST, DIRECT_MODE_LONG_CALLBACK, \
+    DIRECT_MODE_OPEN_FILE = range(6)
 
 DIRECT_IMPORTS = (
     ("sceDisplay", (("sceDisplaySetMode", 0x0E20F177), ("sceDisplaySetFrameBuf", 0x289D82FE),
@@ -3252,6 +3254,25 @@ DIRECT_IMPORTS += (
         ("sceKernelVolatileMemUnlock", 0xA569E425))),
     ("scePower", (("scePowerVolatileMemLock", 0x23C31FFE), ("scePowerVolatileMemTryLock", 0xFA97A599),
         ("scePowerVolatileMemUnlock", 0xB3EDD801))),
+    ("IoFileMgrForUser", (("sceIoOpen", 0x109F50BC), ("sceIoRename", 0x779103A0), ("sceIoLseek32", 0x68963324),
+        ("sceIoLseek", 0x27EB27B8), ("sceIoIoctl", 0x63632449), ("sceIoClose", 0x810C4BC3),
+        ("sceIoGetstat", 0xACE946E8), ("sceIoDopen", 0xB29DDF9C), ("sceIoDread", 0xE3EB004C),
+        ("sceIoDclose", 0xEB092469), ("sceIoOpenAsync", 0x89AA9906), ("sceIoReadAsync", 0xA0B5A7C2),
+        ("sceIoLseekAsync", 0x71B19E77), ("sceIoPollAsync", 0x3251EA56), ("sceIoCloseAsync", 0xFF5940B6),
+        ("sceIoWriteAsync", 0x0FACAB19), ("sceIoRmdir", 0x1117C65F), ("sceIoChdir", 0x55F4717D),
+        ("sceIoChangeAsyncPriority", 0xB293727F), ("sceIoLseek32Async", 0x1B385D8F), ("sceIoSync", 0xAB96437F),
+        ("sceIoChstat", 0xB8A740F4), ("sceIoIoctlAsync", 0xE95A012B), ("sceIoGetAsyncStat", 0xCB05F8D6),
+        ("sceIoSetAsyncCallback", 0xA12A0514), ("sceIoDevctl", 0x54F5FB11), ("sceIoMkdir", 0x06A70004),
+        ("sceIoRemove", 0xF27A9C51), ("sceIoAssign", 0xB2A628C1), ("sceIoUnassign", 0x6D08A871),
+        ("sceIoRead", 0x6A638D83), ("sceIoWrite", 0x42EC03AC), ("sceIoWaitAsync", 0xE23EEC33),
+        ("sceIoWaitAsyncCB", 0x35DBD746))),
+    ("sceUmdUser", (("sceUmdActivate", 0xC6183D47), ("sceUmdDeactivate", 0xE83742BA),
+        ("sceUmdGetDriveStat", 0x6B4A146C), ("sceUmdRegisterUMDCallBack", 0xAEE7404D),
+        ("sceUmdUnRegisterUMDCallBack", 0xBD2BDE07), ("sceUmdReplaceProhibit", 0x87533940),
+        ("sceUmdReplacePermit", 0xCBE9F02A), ("sceUmdGetDiscInfo", 0x340B7686), ("sceUmdCheckMedium", 0x46EBB729),
+        ("sceUmdGetErrorStat", 0x20628E6F), ("sceUmdWaitDriveStat", 0x8EF08FCE),
+        ("sceUmdWaitDriveStatWithTimer", 0x56202973), ("sceUmdWaitDriveStatCB", 0x4A9E5E29),
+        ("sceUmdCancelWaitDriveStat", 0x6AF9B50A))),
 )
 V0, S2 = 2, 18
 
@@ -3319,12 +3340,41 @@ class _Assembler:
 DIRECT_CALLBACK_OWNERS = ("ticker", "waiter", "sleeper", "joiner", "receiver")
 
 
+#: The guest's disc and Memory Stick names, which its data segment holds as strings.
+DIRECT_NAMES = ("disc0:/PSP_GAME/DATA.BIN", "disc0:/PSP_GAME/SMALL.BIN", "SMALL.BIN", "disc0:/PSP_GAME", "disc0:",
+                "umd0:", "ms0:", "ms0:/DIR", "ms0:/DIR/A.BIN", "ms0:/DIR/B.BIN", "ms0:/OPEN.BIN", "fatms0:", "msstor0p1:")
+
+
+def _direct_disc(change: int | None = None) -> bytes:
+    """The guest's disc image: a file it reads in long pieces and a small one, of bytes made here. ``change``:
+    a sector to alter, which gives another disc."""
+    root_lba, game_lba, small_lba, data_lba, sectors = 17, 18, 19, 21, 80
+    contents = {small_lba: bytes(index * 7 & 0xFF for index in range(3000)),
+                data_lba: b"".join(struct.pack("<I", index * 0x9E3779B1 & 0xFFFFFFFF) for index in range(28741))}
+    image = bytearray(sectors * 2048)
+    root, up = (_iso_dir_record(name, root_lba, 2048, True) for name in (b"\0", b"\1"))
+    image[16 * 2048:16 * 2048 + 7] = b"\1CD001\1"
+    image[16 * 2048 + 156:16 * 2048 + 190] = root
+    for lba, records in ((root_lba, (root, up, _iso_dir_record(b"PSP_GAME", game_lba, 2048, True))),
+                         (game_lba, (_iso_dir_record(b"\0", game_lba, 2048, True), up,
+                                     _iso_dir_record(b"DATA.BIN;1", data_lba, len(contents[data_lba]), False),
+                                     _iso_dir_record(b"SMALL.BIN;1", small_lba, len(contents[small_lba]), False)))):
+        data = b"".join(records)
+        image[lba * 2048:lba * 2048 + len(data)] = data
+    for lba, data in contents.items():
+        image[lba * 2048:lba * 2048 + len(data)] = data
+    if change is not None:
+        image[change * 2048] ^= 0xFF
+    return bytes(image)
+
+
 def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list[tuple[int, int]], int]:
     """The data segment, the offsets of its named words, its sections, its relocations (the stub
     table's text words are relocated by the caller's stub offset) and its size in memory."""
     names = bytearray()
     offsets: dict[str, int] = {}
-    for text in ("worker", "ticker", "waiter", "sleeper", "joiner", "child", "sender", "receiver", "player", "speaker", "caller", *(library for library, _ in DIRECT_IMPORTS)):
+    for text in ("worker", "ticker", "waiter", "sleeper", "joiner", "child", "sender", "receiver", "player", "speaker", "caller",
+                 "reader", *DIRECT_NAMES, *(library for library, _ in DIRECT_IMPORTS)):
         offsets[text] = MODULE_INFO_SIZE + len(names)
         names += text.encode("ascii") + b"\0"
     libstub = (MODULE_INFO_SIZE + len(names) + 3) & ~3
@@ -3341,6 +3391,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
                                   "player_id", "speaker_id", "caller_id", "call_sum", "own", "own_thread",
                                   "feed_sum", "feed_moved", "give_timeout",
                                   "pool_a", "pool_b", "pool_c", "pool_d", "pool_timeout", "pool_sum", *(f"feed_{word}" for word in range(11)),
+                                  "reader_id", "file", "file_sum",
                                   "clock", "clock_high", "channel", "turn", "player_sum", "speaker_sum",
                                   "main_moved", "main_word", *(f"main_word_{word}" for word in range(1, 15)),
                                   *(f"send_{word}" for word in range(12)),
@@ -3369,7 +3420,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
         _PrxSection(".rodata.sceNid", 1, 2, nids, config - nids, 4),
         _PrxSection(".data", 1, 3, config, end - config, 4),
     )
-    return bytes(data), offsets, sections, relocations, end + 640
+    return bytes(data), offsets, sections, relocations, end + 704
 
 
 def _direct_code(at: dict[str, int]) -> _Assembler:
@@ -3462,9 +3513,14 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.move(A2, ZERO)
     asm.call("sceKernelCreateMutex", _r(ZERO, ZERO, A3, 0, 0x21))
     asm.label("threads")
+    asm.emit(_i(0x23, S1, T0, shared("mode")), _i(0x09, ZERO, T1, DIRECT_MODE_OPEN_FILE))
+    asm.branch(0x05, T0, T1, "started")
+    asm.li(A0, BASE + DIRECT_DATA_VADDR + at["ms0:/OPEN.BIN"])
+    asm.call("sceIoOpen", _i(0x09, ZERO, A1, 0x202))   # write, create: it stays open
+    asm.label("started")
     for name, priority in (("worker", 0x30), ("ticker", 0x18), ("waiter", 0x14), ("sleeper", 0x16),
                            ("joiner", 0x17), ("sender", 0x19), ("receiver", 0x15),
-                           ("player", 0x11), ("speaker", 0x12), ("caller", 0x1C)):
+                           ("player", 0x11), ("speaker", 0x12), ("caller", 0x1C), ("reader", 0x1A)):
         asm.li(A0, BASE + DIRECT_DATA_VADDR + at[name])
         asm.la(A1, name)
         asm.emit(_i(0x09, ZERO, A2, priority), _i(0x09, ZERO, A3, 0x1000))
@@ -3564,7 +3620,8 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
              _i(0x2B, S2, T0, 88), _i(0x2B, S2, T1, 92))
     asm.emit(_i(0x23, S1, T0, shared("call_sum")), _i(0x23, S1, T1, shared("feed_sum")),
              _i(0x2B, S2, T0, 96), _i(0x2B, S2, T1, 100))   # the caller's and the feeder's
-    asm.emit(_i(0x23, S1, T0, shared("pool_sum")), _i(0x2B, S2, T0, 104))   # and the pools' waiters'
+    asm.emit(_i(0x23, S1, T0, shared("pool_sum")), _i(0x23, S1, T1, shared("file_sum")),
+             _i(0x2B, S2, T0, 104), _i(0x2B, S2, T1, 108))   # the pools' waiters' and the reader's
     asm.li(A0, FRAMEBUFFER)
     asm.emit(_i(0x0C, S0, T0, 1), _r(ZERO, T0, T0, DIRECT_SHOWN_STEP.bit_length() - 1, 0x00), _r(A0, T0, A0, 0, 0x21))
     asm.emit(_i(0x09, ZERO, A1, STRIDE), _i(0x09, ZERO, A2, PIXEL_FORMAT))
@@ -3913,10 +3970,51 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.move(V0, ZERO)
     asm.epilogue(S1)
 
+    # reader: one file of the disc, open all through the run and read in pieces from its start to its end.
+    asm.label("reader")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.li(A0, BASE + DIRECT_DATA_VADDR + at["disc0:/PSP_GAME/DATA.BIN"])
+    asm.emit(_i(0x09, ZERO, A1, 1))
+    asm.call("sceIoOpen", _r(ZERO, ZERO, A2, 0, 0x21))
+    asm.emit(_i(0x2B, S1, V0, shared("file")))
+    asm.label("reads")
+    asm.li(A1, DIRECT_READ)
+    asm.li(A2, DIRECT_READ_BYTES)
+    asm.call("sceIoRead", _i(0x23, S1, A0, shared("file")))
+    asm.move(T2, V0)
+    asm.li(T3, DIRECT_READ)
+    asm.emit(_i(0x23, T3, T3, 0), _r(V0, T3, V0, 0, 0x21))
+    add_answer("file_sum")
+    asm.li(T3, DIRECT_READ_BYTES)
+    asm.branch(0x04, T2, T3, "more_reads")
+    asm.emit(_i(0x23, S1, A0, shared("file")), _i(0x09, ZERO, A1, 12))
+    asm.call("sceIoLseek32", _r(ZERO, ZERO, A2, 0, 0x21))
+    add_answer("file_sum")
+    asm.label("more_reads")
+    asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 1700))
+    asm.emit(_i(0x23, S1, T2, shared("stop")))
+    asm.branch(0x04, T2, ZERO, "reads")
+    asm.call("sceIoClose", _i(0x23, S1, A0, shared("file")))
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
+    # drive: waits for the stopped drive in each of the ways there are.
+    asm.label("drive")
+    asm.prologue(S1)
+    shared_base(S1)
+    for call, limit in (("sceUmdWaitDriveStatWithTimer", 600), ("sceUmdWaitDriveStatCB", 500),
+                        ("sceUmdWaitDriveStatCB", 0), ("sceUmdWaitDriveStat", 0)):
+        asm.emit(_i(0x09, ZERO, A0, 0x20))
+        asm.call(call, _i(0x09, ZERO, A1, limit))
+        add_answer("file_sum")
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
     # caller: a table of calls. An argument is a number, "name" (that shared word), "&name" (its
     # address), "'name" (a string) or "code:name"; "own = call" keeps the answer, and "size" says how
     # long the record is that the call is to write at DIRECT_INFO.
-    info, mixed = DIRECT_INFO, DIRECT_CALLER_GRAIN
+    info, mixed, own_read = DIRECT_INFO, DIRECT_CALLER_GRAIN, DIRECT_READ + DIRECT_READ_BYTES
     thread_calls = (("own_thread = sceKernelCreateThread", "'caller", "code:helper", 0x1A, 0x1000, 0, 0),
                     ("sceKernelStartThread", "own_thread", 0, 0))
     groups = (
@@ -4027,6 +4125,38 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
             (("__sceSasSetPause", 8, 0), ("__sceSasSetKeyOff", 3), ("__sceSasSetSteepWave", 4, 1),
              ("__sceSasSetTrianglarWave", 4, 1), ("__sceSasSetVoiceATRAC3", 4, 0),
              ("__sceSasConcatenateATRAC3", 4, info, 0), ("__sceSasUnsetATRAC3", 4)))),
+        (("own = sceIoOpenAsync", "'disc0:/PSP_GAME/SMALL.BIN", 1, 0), ("sceIoGetAsyncStat", "own", 0, info),
+         ("sceIoChangeAsyncPriority", "own", 0x10), ("sceIoSetAsyncCallback", "own", "ticker_callback", 5),
+         ("sceIoReadAsync", "own", own_read, 0x900), ("sceKernelDelayThread", 900), ("sceIoWaitAsync", "own", info),
+         ("sceIoLseek32Async", "own", 0x40, 0), ("sceIoWaitAsyncCB", "own", info),
+         ("sceIoLseekAsync", "own", 0, 0x80, 0, 0), ("sceIoPollAsync", "own", info), ("sceIoWaitAsync", "own", info),
+         ("sceIoIoctlAsync", "own", 0x01020004, 0, 0, info, 4), ("sceKernelDelayThread", 900),
+         ("sceIoPollAsync", "own", info), ("sceIoCloseAsync", "own"), ("sceKernelDelayThread", 900),
+         ("sceIoWaitAsync", "own", info)),
+        (("own = sceIoOpen", "'disc0:/PSP_GAME/SMALL.BIN", 1, 0), ("sceIoLseek", "own", 0, 0x100, 0, 0),
+         ("sceIoIoctl", "own", 0x01020004, 0, 0, info, 4), ("sceIoRead", "own", own_read, 64),
+         ("sceIoClose", "own"), ("sceIoChdir", "'disc0:/PSP_GAME"), ("sceKernelDelayThread", 900),
+         ("sceIoGetstat", "'disc0:/PSP_GAME/SMALL.BIN", info), ("own = sceIoOpen", "'SMALL.BIN", 1, 0),
+         ("sceIoRead", "own", own_read, 0x700), ("sceIoClose", "own"), ("own = sceIoDopen", "'disc0:/PSP_GAME"),
+         ("sceIoDread", "own", own_read), ("sceIoDread", "own", own_read), ("sceIoDclose", "own"),
+         ("sceIoDevctl", "'umd0:", 0x01F20001, 0, 0, info, 8),
+         ("sceIoDevctl", "'ms0:", 0x02415821, "&ticker_callback", 4, 0, 0),
+         ("sceIoAssign", "'fatms0:", "'msstor0p1:", "'fatms0:", 0, 0, 0), ("sceKernelDelayThread", 900),
+         ("sceIoUnassign", "'fatms0:"), ("sceIoDevctl", "'ms0:", 0x02415822, "&ticker_callback", 4, 0, 0)),
+        # The Memory Stick, without a wait in between: it is no part of a state.
+        (("sceIoMkdir", "'ms0:/DIR", 0x1FF), ("own = sceIoOpen", "'ms0:/DIR/A.BIN", 0x602, 0x1FF),
+         ("sceIoWrite", "own", mixed, 32), ("sceIoWriteAsync", "own", mixed, 16), ("sceIoWaitAsync", "own", info),
+         ("sceIoSync", "'ms0:", 0), ("sceIoClose", "own"), ("sceIoChstat", "'ms0:/DIR/A.BIN", info, 0),
+         ("sceIoRename", "'ms0:/DIR/A.BIN", "'ms0:/DIR/B.BIN"), ("sceIoRemove", "'ms0:/DIR/B.BIN"),
+         ("sceIoRmdir", "'ms0:/DIR")),
+        (("sceUmdCheckMedium",), ("sceUmdGetDiscInfo", info, "size 8"), ("sceUmdGetErrorStat",),
+         ("sceUmdRegisterUMDCallBack", "sleeper_callback"), ("sceUmdReplacePermit",),
+         ("sceUmdDeactivate", 1, "'disc0:"),
+         ("own_thread = sceKernelCreateThread", "'caller", "code:drive", 0x1B, 0x1000, 0, 0),
+         ("sceKernelStartThread", "own_thread", 0, 0), ("sceUmdGetDriveStat",), ("sceKernelDelayThread", 3000),
+         ("sceUmdCancelWaitDriveStat",), ("sceUmdActivate", 1, "'disc0:"), ("sceKernelDelayThread", 900),
+         ("sceUmdReplaceProhibit",),
+         ("sceUmdUnRegisterUMDCallBack", "sleeper_callback"), ("sceKernelTerminateDeleteThread", "own_thread")),
     )
     asm.label("caller")
     asm.prologue(S1)
@@ -4175,6 +4305,7 @@ def generate_direct(out_dir: Path) -> int:
     manifest = {"schema": 1, "kind": "source-owned-psp-direct-state", "base": f"0x{BASE:08x}", "settings": settings,
                 "prx_sha256": sha256(prx)}
     outputs = {out_dir / "guest.prx": prx, out_dir / "guest.psp": psp_header,
+               out_dir / "disc.iso": _direct_disc(),
                out_dir / "manifest.json": (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("ascii")}
     changed = [path for path, contents in outputs.items() if write_if_changed(path, contents)]
     print(f"DISPLAY_SMOKE_DIRECT_FIXTURE state={'updated' if changed else 'unchanged'} prx_sha256={sha256(prx)}")
@@ -4200,12 +4331,15 @@ def _direct_run(build_dir: Path, *, frames: int = DIRECT_FRAMES, mode: int = DIR
     with tempfile.TemporaryDirectory(prefix="display-smoke-direct-image-") as temp_dir:
         image_path = Path(temp_dir) / "image.bin"
         image_path.write_bytes(bytes(image))
+        memory_stick = Path(temp_dir) / "memstick"
+        memory_stick.mkdir()
         return _offscreen_run(
             [str(executable), "--image", str(image_path), f"0x{BASE:08x}", f"0x{ENTRY:08x}", "none", "none",
              "--sched", "--gui", f"--expect-u32=0x{DIRECT_FRAMES_DONE:08x}:0x{frames:08x}"],
             _savestate_env(**{"SR_DETERMINISTIC_SLICE_US": DIRECT_SLICE_US, "SR_REPLAY_CHECKPOINT_EVERY": "56",
                               # Presses all through the run, so the pad's history differs from the boot's.
                               "SR_PADPERIOD": "9", "SR_PADWIDTH": "4",
+                              "PSP_ISO": str(build_dir / "fixture" / "disc.iso"), "SR_MEMSTICK": str(memory_stick),
                               **values}))
 
 
@@ -4218,15 +4352,17 @@ def _direct_stream(path: Path) -> dict[int, str]:
 # The calls in which a thread can be when a state is taken.
 DIRECT_WAITS = (
     "sceAudioOutput2OutputBlocking", "sceAudioOutputBlocking", "sceAudioOutputPannedBlocking",
-    "sceAudioSRCOutputBlocking", "sceDisplayWaitVblank", "sceDisplayWaitVblankStart", "sceKernelAllocateFpl",
-    "sceKernelAllocateFplCB", "sceKernelAllocateVpl", "sceKernelAllocateVplCB", "sceKernelDelaySysClockThread",
-    "sceKernelDelaySysClockThreadCB", "sceKernelDelayThread", "sceKernelDelayThreadCB", "sceKernelFreeFpl",
-    "sceKernelFreeVpl", "sceKernelReceiveMsgPipe", "sceKernelReceiveMsgPipeCB", "sceKernelReleaseWaitThread",
-    "sceKernelSendMsgPipe", "sceKernelSendMsgPipeCB", "sceKernelSetEventFlag", "sceKernelSignalSema",
-    "sceKernelSleepThread", "sceKernelSleepThreadCB", "sceKernelStartThread", "sceKernelTryReceiveMsgPipe",
-    "sceKernelTrySendMsgPipe", "sceKernelVolatileMemLock", "sceKernelVolatileMemUnlock", "sceKernelWaitEventFlag",
-    "sceKernelWaitEventFlagCB", "sceKernelWaitSema", "sceKernelWaitSemaCB", "sceKernelWaitThreadEnd",
-    "sceKernelWaitThreadEndCB", "sceKernelWakeupThread", "scePowerVolatileMemLock", "sceVaudioOutputBlocking")
+    "sceAudioSRCOutputBlocking", "sceDisplayWaitVblank", "sceDisplayWaitVblankStart", "sceIoRead",
+    "sceKernelAllocateFpl", "sceKernelAllocateFplCB", "sceKernelAllocateVpl", "sceKernelAllocateVplCB",
+    "sceKernelDelaySysClockThread", "sceKernelDelaySysClockThreadCB", "sceKernelDelayThread",
+    "sceKernelDelayThreadCB", "sceKernelFreeFpl", "sceKernelFreeVpl", "sceKernelReceiveMsgPipe",
+    "sceKernelReceiveMsgPipeCB", "sceKernelReleaseWaitThread", "sceKernelSendMsgPipe", "sceKernelSendMsgPipeCB",
+    "sceKernelSetEventFlag", "sceKernelSignalSema", "sceKernelSleepThread", "sceKernelSleepThreadCB",
+    "sceKernelStartThread", "sceKernelTryReceiveMsgPipe", "sceKernelTrySendMsgPipe", "sceKernelVolatileMemLock",
+    "sceKernelVolatileMemUnlock", "sceKernelWaitEventFlag", "sceKernelWaitEventFlagCB", "sceKernelWaitSema",
+    "sceKernelWaitSemaCB", "sceKernelWaitThreadEnd", "sceKernelWaitThreadEndCB", "sceKernelWakeupThread",
+    "scePowerVolatileMemLock", "sceUmdActivate", "sceUmdWaitDriveStat", "sceUmdWaitDriveStatCB",
+    "sceUmdWaitDriveStatWithTimer", "sceVaudioOutputBlocking")
 # Where the gate asks for a state: a frame, a call some thread has to be in ("" for any) and how many such
 # points are passed over. Three in every run, the last in a wait on a pipe without a buffer that ends
 # before its time is up; in the full tier (_direct_full_tier) each call of the list, and a grid.
@@ -4263,7 +4399,8 @@ DIRECT_HOST_ONLY = {
         "ge.c:s_gelog ge.c:s_gewatch ge.c:s_gewatch_after ge.c:s_gewatch_limit ge.c:s_primitive_profile "
         "ge.c:s_cpu_profile ge.c:s_scene_fn ge.c:s_stat_on ge.c:s_tr_enabled ge.c:s_who_x ge.c:s_who_y ge.c:snap "
         "gui.c:s_present_cap gui.c:s_present_trace hle.c:enabled hle.c:on hle.c:s_ge_log_enabled "
-        "hle.c:s_alloc_guard hle_audio.c:on hle_display.c:enabled hle_display.c:exit_init hle_display.c:fbd "
+        "hle.c:s_alloc_guard hle_audio.c:on hle_data.c:enabled hle_io.c:s_io_statlog_enabled "
+        "hle_io.c:s_io_iolog_enabled hle_display.c:enabled hle_display.c:exit_init hle_display.c:fbd "
         "hle_display.c:fbdu hle_display.c:gw hle_display.c:initialized hle_display.c:profile_dump_period "
         "hle_display.c:s_fbsnap_win_parsed hle_input.c:s_inlog_enabled hle_kernel_memory.c:on "
         "hle_kernel_sync.c:s_msglog hle_mpeg.c:v hle_route.c:enabled hle_route.c:s_sample_count "
@@ -4278,6 +4415,8 @@ DIRECT_HOST_ONLY = {
         "ge.c:s_stat ge_gpu.c:s_hm_flips gui.c:s_offscreen_frames perf.c:s_exec sched.c:spun"),
     "caches, and buffers filled before each use": (
         "recomp.c:s_lookup_cache recomp.c:g_dtab ge.c:s_ge_state_serial ge.c:s_vtx_addr hle_audio.c:lr"),
+    "the host's Memory Stick folder, which no state holds: its free space, and whether new files are noted": (
+        "hle_io.c:s_ms_running hle_data.c:s_claims_state"),
     "a completion run that has ended: only one that is active counts, and with one a state is refused": (
         "hle_route.c:s_ge_finish_runs"),
     "the picture the host showed last": (
@@ -4531,6 +4670,20 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
                 segments.append(nkstate.Segment(entry.tag, entry.version, payload))
             return rebuilt(segments)
 
+        def load_disc(name: str, data: bytes) -> str:
+            path = temp / f"{name}.iso"
+            path.write_bytes(data)
+            return str(path)
+
+        def with_other_file(segment: nkstate.Segment) -> nkstate.Segment:
+            """The reader's open file under the name of the small one."""
+            if segment.tag != "FILE":
+                return segment
+            name = b"disc0:/PSP_GAME/DATA.BIN\0\0"
+            assert segment.payload.count(name) == 1
+            return nkstate.Segment(segment.tag, segment.version,
+                                   segment.payload.replace(name, b"disc0:/PSP_GAME/SMALL.BIN\0"))
+
         # GELQ is 64 lists of 80 bytes, a word of 64 bits, then the 64 free slots (hle_ge.c). The GE
         # segment opens with GeState, whose world matrix cursor is at byte 248 (ge_shared.h).
         slots = with_bytes("GELQ", 64 * 80 + 8, b"\xff" * 64)
@@ -4558,6 +4711,11 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
              {"SR_LOADSTATE": str(state), "SR_DETERMINISTIC_SLICE_US": "500"}),
             ("another GE time model", "segment-payload", "SR_GE_TIMING",
              {"SR_LOADSTATE": str(state), "SR_GE_TIMING": "1"}),
+            ("another disc", "segment-payload", "the disc image is not the one",
+             {"SR_LOADSTATE": str(state), "PSP_ISO": load_disc("other", _direct_disc(change=40))}),
+            ("no disc", "segment-payload", "is not open", {"SR_LOADSTATE": str(state), "PSP_ISO": None}),
+            ("another file behind an open name", "segment-payload", "is not where it was",
+             {"SR_LOADSTATE": load("file", rebuilt([with_other_file(entry) for entry in parsed.segments]))}),
             ("another limit of an allocation", "segment-payload", "SR_ALLOC_MAX",
              {"SR_LOADSTATE": str(state), "SR_ALLOC_MAX": "200000"}),
             ("another drawing switch", "segment-payload", "SR_NO2DZ", {"SR_LOADSTATE": str(state), "SR_NO2DZ": "1"}),
@@ -4571,6 +4729,7 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             ("a mutex", {"mode": DIRECT_MODE_NOT_HELD}, "missing-exporter", "sceKernelCreateMutex"),
             ("a wait in sceCtrlReadBufferPositive", {"mode": DIRECT_MODE_PAD_WAIT}, "not-quiet", "0x1f803938"),
             ("a callback that does not end", {"mode": DIRECT_MODE_LONG_CALLBACK}, "not-quiet", "a callback is running"),
+            ("a file open on the Memory Stick", {"mode": DIRECT_MODE_OPEN_FILE}, "not-quiet", "ms0:/OPEN.BIN"),
             ("a stalled display list", {"mode": DIRECT_MODE_STALLED_LIST}, "not-quiet", "display list"),
             ("an input script", {"SR_PADSCRIPT": load("pad", b"5 0008 4\n")}, "missing-exporter", "input script"),
             ("an enhanced run", {"SR_ACE": TIMING_ACE_LINE}, "missing-exporter", "Ace Mode"),

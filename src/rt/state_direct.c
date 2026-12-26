@@ -205,6 +205,54 @@ static const uint32_t k_held_imports[] = {
     0x23c31ffeu, /* scePowerVolatileMemLock */
     0xfa97a599u, /* scePowerVolatileMemTryLock */
     0xb3edd801u, /* scePowerVolatileMemUnlock */
+    0x109f50bcu, /* sceIoOpen */
+    0x779103a0u, /* sceIoRename */
+    0x68963324u, /* sceIoLseek32 */
+    0x27eb27b8u, /* sceIoLseek */
+    0x63632449u, /* sceIoIoctl */
+    0x810c4bc3u, /* sceIoClose */
+    0xace946e8u, /* sceIoGetstat */
+    0xb29ddf9cu, /* sceIoDopen */
+    0xe3eb004cu, /* sceIoDread */
+    0xeb092469u, /* sceIoDclose */
+    0x89aa9906u, /* sceIoOpenAsync */
+    0xa0b5a7c2u, /* sceIoReadAsync */
+    0x71b19e77u, /* sceIoLseekAsync */
+    0x3251ea56u, /* sceIoPollAsync */
+    0xff5940b6u, /* sceIoCloseAsync */
+    0x0facab19u, /* sceIoWriteAsync */
+    0x1117c65fu, /* sceIoRmdir */
+    0x55f4717du, /* sceIoChdir */
+    0xb293727fu, /* sceIoChangeAsyncPriority */
+    0x1b385d8fu, /* sceIoLseek32Async */
+    0xab96437fu, /* sceIoSync */
+    0xb8a740f4u, /* sceIoChstat */
+    0xe95a012bu, /* sceIoIoctlAsync */
+    0xcb05f8d6u, /* sceIoGetAsyncStat */
+    0xa12a0514u, /* sceIoSetAsyncCallback */
+    0x54f5fb11u, /* sceIoDevctl */
+    0x06a70004u, /* sceIoMkdir */
+    0xf27a9c51u, /* sceIoRemove */
+    0xb2a628c1u, /* sceIoAssign */
+    0x6d08a871u, /* sceIoUnassign */
+    0x6a638d83u, /* sceIoRead */
+    0x42ec03acu, /* sceIoWrite */
+    0xe23eec33u, /* sceIoWaitAsync */
+    0x35dbd746u, /* sceIoWaitAsyncCB */
+    0xc6183d47u, /* sceUmdActivate */
+    0xe83742bau, /* sceUmdDeactivate */
+    0x6b4a146cu, /* sceUmdGetDriveStat */
+    0xaee7404du, /* sceUmdRegisterUMDCallBack */
+    0xbd2bde07u, /* sceUmdUnRegisterUMDCallBack */
+    0x87533940u, /* sceUmdReplaceProhibit */
+    0xcbe9f02au, /* sceUmdReplacePermit */
+    0x340b7686u, /* sceUmdGetDiscInfo */
+    0x46ebb729u, /* sceUmdCheckMedium */
+    0x20628e6fu, /* sceUmdGetErrorStat */
+    0x8ef08fceu, /* sceUmdWaitDriveStat */
+    0x56202973u, /* sceUmdWaitDriveStatWithTimer */
+    0x4a9e5e29u, /* sceUmdWaitDriveStatCB */
+    0x6af9b50au, /* sceUmdCancelWaitDriveStat */
 };
 
 static uint32_t s_other_nid;      /* the first import called outside the list */
@@ -265,6 +313,11 @@ static const struct {
     {0xec0a693fu, SR_PARK_VPL_GRANTED}, /* sceKernelAllocateVplCB */
     {0x3e0271d3u, SR_PARK_VOLATILE}, /* sceKernelVolatileMemLock */
     {0x23c31ffeu, SR_PARK_VOLATILE}, /* scePowerVolatileMemLock */
+    {0x6a638d83u, SR_PARK_IO_READ}, /* sceIoRead */
+    {0x8ef08fceu, SR_PARK_UMD}, /* sceUmdWaitDriveStat */
+    {0x56202973u, SR_PARK_UMD}, /* sceUmdWaitDriveStatWithTimer */
+    {0x4a9e5e29u, SR_PARK_UMD_CB}, /* sceUmdWaitDriveStatCB */
+    {0xc6183d47u, SR_PARK_UMD_ACTIVATE}, /* sceUmdActivate */
 };
 
 static int import_continues(uint32_t nid, SrParkWait wait) {
@@ -304,6 +357,18 @@ static void finish_import(CpuState *s, uint32_t nid) {
     case SR_PARK_VPL:
     case SR_PARK_VPL_GRANTED:
         result = hle_vpl_wait_restored(s, nid == 0xec0a693fu);
+        break;
+    case SR_PARK_IO_READ:
+        result = hle_io_read_restored();
+        break;
+    case SR_PARK_UMD:
+        result = hle_umd_wait_restored(s, nid == 0x56202973u);
+        break;
+    case SR_PARK_UMD_CB:
+        result = hle_umd_wait_cb_restored(s);
+        break;
+    case SR_PARK_UMD_ACTIVATE:
+        result = hle_umd_activate_restored();
         break;
     case SR_PARK_VOLATILE:
         result = hle_volatile_wait_restored();
@@ -543,6 +608,8 @@ static Walk s_sync_walk = {hle_sync_state_walk};
 static Walk s_callback_walk = {hle_callback_state_walk};
 static Walk s_sound_walk = {hle_sound_state_walk};
 static Walk s_pool_walk = {hle_pool_state_walk};
+static Walk s_file_walk = {hle_io_state_walk};
+static Walk s_umd_walk = {hle_umd_state_walk};
 static Walk s_ctrl_walk = {hle_ctrl_state_walk};
 static Walk s_display_walk = {hle_display_state_walk};
 static Walk s_ge_walk = {ge_state_walk};
@@ -558,6 +625,8 @@ static const NkStateExporter k_exporters[] = {
     {"SYNC", "semaphores, event flags and message pipes", 1u, walk_save, walk_load, &s_sync_walk},
     {"POOL", "memory pools", 1u, walk_save, walk_load, &s_pool_walk},
     {"CALB", "callbacks", 1u, walk_save, walk_load, &s_callback_walk},
+    {"FILE", "files", 1u, walk_save, walk_load, &s_file_walk},
+    {"UMD ", "disc drive", 1u, walk_save, walk_load, &s_umd_walk},
     {"SOND", "sound channels and the mixer", 1u, walk_save, walk_load, &s_sound_walk},
     {"CTRL", "pad", 1u, walk_save, walk_load, &s_ctrl_walk},
     {"DISP", "display", 1u, walk_save, walk_load, &s_display_walk},
@@ -627,7 +696,7 @@ static void save_at_point(void) {
     }
     NkStateStatus status = NKSTATE_OK;
     if (!sched_state_quiet(detail, sizeof detail) || !hle_callback_state_quiet(detail, sizeof detail) ||
-        !hle_ge_state_quiet(detail, sizeof detail)) {
+        !hle_ge_state_quiet(detail, sizeof detail) || !hle_io_state_quiet(detail, sizeof detail)) {
         status = NKSTATE_NOT_QUIET;
     } else if (!frame_set_open(&s_frames)) {
         status = NKSTATE_NO_MEMORY;
