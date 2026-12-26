@@ -323,7 +323,7 @@ static inline int ge_vtx_finite(const GeVtx *v) {
  *     one, except that the left edge of a sprite still lights a pixel whose centre it is one sixteenth past
  *     (ge_sprite_columns).
  * Not measured:
- *   - a corner with a w other than 1, but for the eight of PSP-GE-EXACT-005's persp0 and persp1 (ge_corner_rw), of
+ *   - a corner with a w other than 1, but for the eight of PSP-GE-EXACT-006's persp0 and persp1 (ge_corner_rw), of
  *     which one lands beside its pixel. Before them it took floor(16 x + 0.375) from PPSSPP;
  *   - the corners of a curved patch, drawn here as triangles with this rule;
  *   - 2D drawn as transform-mode triangles through an orthographic projection. A PSP's matrix product and the
@@ -360,13 +360,13 @@ static inline float line_end_grid(float from_centre, float centre) {
 }
 
 /* 1/w as the corner of a triangle takes it: to the nearest of 17 significant bits. Measured with w 3 (a corner lands a
- * sixteenth nearer to the centre, as 1/3 is a little less in 17 bits), 2.5, 1.25 and 4 (no shift): PSP-GE-EXACT-005, persp0
+ * sixteenth nearer to the centre, as 1/3 is a little less in 17 bits), 2.5, 1.25 and 4 (no shift): PSP-GE-EXACT-006, persp0
  * and persp1. How many bits it is beyond that is not measured: 13, 21 and 25 say the same of these four. */
 static inline float ge_corner_rw(float w) {
     return ge_bits_float((ge_float_bits(1.0f / w) + 0x40u) & ~0x7Fu);
 }
 
-/* ---- What a PSP interpolates over a triangle, in whole numbers (PSP-GE-EXACT-005, #6099) ----
+/* ---- What a PSP interpolates over a triangle, in whole numbers (PSP-GE-EXACT-006, #6099) ----
  * Positions are in sixteenths of a pixel. Each attribute starts at the leftmost corner (of two, the upper one) and takes
  * one step per pixel across and one down. A step is not exact, so a pixel far from that corner can be one lower.
  *   - A colour's steps are rounded down to 1/1024. All 1,567 pixels of the measured triangle, wound both ways, and the six

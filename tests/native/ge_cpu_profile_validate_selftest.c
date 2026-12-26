@@ -2730,7 +2730,7 @@ static void test_ge_sprite_transform_corners(void) {
     expect(bad == 0, "sprite_transform_corners", "a sprite from -0.5 to 20 samples each pixel at its centre");
 }
 
-/* What a PSP interpolates over a triangle and along a line (#6099): the raw pictures of PSP-GE-EXACT-005, drawn from the
+/* What a PSP interpolates over a triangle and along a line (#6099): the raw pictures of PSP-GE-EXACT-006, drawn from the
  * probe's own vertices. A picture's FNV-1a 64 digest, a pixel's red, green and blue a step, must be the PSP's. In persp1
  * twelve of the 8,192 texel numbers are known to be one off; a listed one that comes right fails the test. */
 #define IP_TEX 0x08600000u
