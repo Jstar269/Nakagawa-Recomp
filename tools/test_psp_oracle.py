@@ -5180,6 +5180,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-KERNEL-PARTITION-002", "PSP-KERNEL-PARTITION-003",
                 # The 2026-12-09 (UTC) ge-transfer-mirror (#3578, boot 314, game context) run of beabf427d.
                 "PSP-GE-XFER-MIRROR-001",
+                # The 2026-12-26 (UTC) ge-tex-cache (#5676, boot 392, game context) run of acad7c488.
+                "PSP-GE-TEXCACHE-001",
                 # The 2026-12-22 (UTC) hle-io-open-cells (#2811) and cpu-edges (#3915) runs of
                 # f9cb9ff68 and cd8d0a20f, XMB context, three launches each on a boot of its own.
                 "PSP-HLE-IO-OPEN-001", "PSP-CPU-EDGES-001",
@@ -23510,7 +23512,7 @@ class Record20261015Tests(unittest.TestCase):
             ("partition-place", "PSP-KERNEL-PARTITION-001", "MEASURED"),
             ("partition-frag", "PSP-KERNEL-PARTITION-002", "MEASURED"),
             ("partition-high-frag", "PSP-KERNEL-PARTITION-003", "MEASURED"),
-            ("ge-tex-cache", "PSP-GE-TEXCACHE-001", "NOT_RUN"),
+            ("ge-tex-cache", "PSP-GE-TEXCACHE-001", "MEASURED"),
             ("ge-transfer-mirror", "PSP-GE-XFER-MIRROR-001", "MEASURED"),
         )
         docs = {row[0]: row for row in self._table_rows(self.doc) if len(row) == 4}

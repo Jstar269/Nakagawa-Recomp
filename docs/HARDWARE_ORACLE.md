@@ -2604,6 +2604,52 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *Drain:* after the last return the rest length reaches 0 within about one block, and `sceAudioChRelease` then
     returns 0.
 
+- **PSP-3000 single-case run of `ge-tex-cache` (2026-12-26 UTC)**: game context, one launch on boot 392, commit
+  `acad7c488d90`, case 280 of `tests/fixtures/psp_oracle/probe_ge_sample.c`. 309 records and the done record, all PASS
+  and acceptance-eligible; no list timed out and the console was clean afterwards. One console, one launch. The raw
+  records stay in the private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26, `acad7c488d90`) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TEXCACHE-001` | `ram-*`, `vram-*`, `big-*`, `clut-*`, `t8-*`, `rtt-*`, `over-*`, `xfer-*`, `line-*`, `k1-*` (103 cells, by the old, new, third and other texels of their second picture) and `ge-tex-cache-done` (boot 392) | other formats than 8888 texels and T8 with an 8888 palette, mip levels, bilinear reads, a palette in another format, a page read under another format or size, a break of 50 ms for VRAM, a new frame on the display between two draws, the XMB context, another console, the wait timings | MEASURED (`ge-tex-cache`) |
+
+  Each cell draws a texture, rewrites it, does one thing or nothing and draws it again (#5676, #3311). "Old" is a
+  texel as it was at the first draw. Memory held every new texel before the second draw, except in the `cn` cells; it
+  was not counted where the GE itself made the change. No texel was ever anything but old, new or, in the `over`
+  cells, the second picture's.
+  - *A page that was read stays old* (1024 of 1024 texels of a 4 KiB page): in the same list and in the next one, in
+    main memory and in VRAM, whether the CPU stored it past its cache or through it with a write-back. In main memory
+    also 50 ms later.
+  - *TEXFLUSH ends that*: every texel of a rewritten page was new, in all cells whose data had reached memory. One
+    cell is an exception, the block transfer below.
+  - *What does not end it*: TEXSYNC, the same texture address set again, and another address set and then the first
+    again without a draw in between.
+  - *Other textures push it out, somewhere above 8 KiB and by 16 KiB at the latest.* After a draw of another texture
+    of 1, 2, 4 or 8 KiB the page was all old, after one of 16 KiB all new; the same for a page of 1 KiB. No size in
+    between was asked. A page of 32 KiB was all new at its second draw, with and without a TEXFLUSH.
+  - *The size that fits is 16 KiB.* If what was read longest ago goes first, as the 32 KiB page suggests (none of its
+    8192 texels stayed, in the four cells without a TEXFLUSH), a page of 4 KiB that outlasts another 8 KiB needs 12
+    KiB, and 16 KiB of others that leave nothing of a page need a cache of at most 16. That is an inference: whether
+    the oldest *read* or the oldest *loaded* goes first, how many places an address can go to, and any size from 12 to
+    16 KiB are open. A cache that gives each address one place of its own is out: in main memory the other texture lay
+    exactly 16 KiB before the page. The pixels of the other texture were not read back.
+  - *One texel brings in 4 x 8 texels* (8888: 128 bytes), those of columns 4 to 7 and rows 0 to 7 for texel (5, 3):
+    eight rows of a linear page, 16 bytes of each, and the same 4 x 8 texels of a swizzled one. One row brought in its
+    eight rows, one column its four columns.
+  - *A palette is read by CLUTLOAD alone.* A rewritten palette showed after a CLUTLOAD, with and without a TEXFLUSH,
+    and not after a TEXFLUSH alone or its address set again. A T8 page that was read keeps its *indices*: the new
+    palette showed on it without a TEXFLUSH, new indices only after one.
+  - *What the GE draws* is as old to a texture that was read as what the CPU stores (`rtt`, `over-warm`), also in the
+    next list, until a TEXFLUSH. A region that was not read before shows what was drawn last without one: also the
+    rows that a second frame buffer over the same bytes drew (`over-cold`, `PSP-GE-RTT-001`'s cold fetch).
+  - *A block transfer does not hold up the draw behind it.* With a TEXFLUSH right behind the transfer in the same
+    list, 140 of 512 texels were old, all in texel rows 24 to 31; with the draw in a list of its own, none. The
+    transfer was most likely still running. A race: the number is this one run's. TEXSYNC behind a transfer was not
+    asked.
+  - *Stores that stay in the CPU's cache* are not seen, with a TEXFLUSH or without. In the `cn-flush` cells 52 to 128
+    of 1024 texels were new, mostly in runs of 16 texels (64 bytes): most likely lines that the CPU's cache wrote back
+    in the meantime.
+
 - **PSP-3000 single-case run of the `ge-rtt` probe on commit `cb3702cf` (2026-11-06)**: system software 6.61,
   ARK-5.1.0 (owner); `pspver` 6.6.0, the firmware declared to the runner. PSPLink 3.2.1, operator-declared model
   PSP-3000, XMB context. `ge-rtt` (case 158, `tests/fixtures/psp_oracle/probe_ge_sample.c`) on boot 137, after the
@@ -4540,7 +4586,7 @@ not expected PSP values.
 | `partition-place` | `PSP-KERNEL-PARTITION-001` | `MEASURED` (2026-12-08, PSP-3000, firmware 6.61, boot 303, XMB context, `d40719a76`; 20 records, all PASS; built as case 200; single launch, not in the campaign queue) | #3908: where `sceKernelAllocPartitionMemory` places Low, High, LowAligned and HighAligned blocks in the user partition (2), whether Low and High ignore the fifth argument, where an aligned block lies for alignments `0x10` to `0x10000`, and which alignments the aligned types refuse; every block freed before the next row |
 | `partition-frag` | `PSP-KERNEL-PARTITION-002` | `MEASURED` (2026-12-22, PSP-3000, system software 6.61, boots 341, 343 and 345, XMB context, `e51849dfe`; 7 records, all PASS, acceptance-eligible, three runs; built as case 202; not in the campaign queue) | #4050: which free range Low and LowAligned blocks take when a larger lower and a smaller higher range both hold them, and when the lower holds one only unaligned; the High rows made no request |
 | `partition-high-frag` | `PSP-KERNEL-PARTITION-003` | `MEASURED` (2026-12-22, PSP-3000, system software 6.61, boots 342, 344 and 346, XMB context, `e51849dfe`; 6 records, all PASS, acceptance-eligible, three runs; built as case 203; not in the campaign queue) | #4050: the free layout above the largest range, found by bounded search, then which range High and HighAligned blocks take when two or more hold them, and when the higher holds one only unaligned |
-| `ge-tex-cache` | `PSP-GE-TEXCACHE-001` | `NOT_RUN` | #5676, #3311: when a texture, a palette or a picture that was rewritten shows, in main memory and VRAM, in the same list and the next, with and without a TEXFLUSH, a TEXSYNC, the address again or other textures in between, and which texels stay old; no hardware result is claimed. |
+| `ge-tex-cache` | `PSP-GE-TEXCACHE-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 392, game context, `acad7c488d90`; 310 records, all PASS; built as case 280; single launch) | #5676, #3311: when a texture, a palette or a picture that was rewritten shows, in main memory and VRAM, in the same list and the next, with and without a TEXFLUSH, a TEXSYNC, the address again or other textures in between, and which texels stay old. |
 | `ge-transfer-mirror` | `PSP-GE-XFER-MIRROR-001` | `MEASURED` (2026-12-09 UTC, PSP-3000, system software 6.61, boot 314, game context, `beabf427d`; 14 records, all PASS; built as case 201; single launch, not in the campaign queue) | #3578: where a GE block transfer reads and writes when its rectangle lies in or crosses the `0x04200000` and `0x04600000` VRAM views, RAM to VRAM and VRAM to RAM, after two controls that touch no VRAM |
 | `hle-utility-none` | `PSP-HLE-UTILITY-NONE-001` | `MEASURED` (2026-11-04, `999f3ce3`, boot 115, XMB context; single launch, not in the campaign queue) | #1386: `GetStatus`, `Update(1)` and `ShutdownStart` of savedata, the message dialog, netconf, gamedata install and game sharing with no `InitStart`; no dialog is started |
 | `ge-sample` | `PSP-GE-SAMPLE-001` | `MEASURED` (2026-10-28, `86e55611`; single launch, not in the campaign queue) | #282: the raw 8888 pixels of a 16x16 window after 48 through-mode draws (triangle pair and sprite, nearest and bilinear, two parity textures) over 1:1, +0.5-texel, 2x-magnified and 20-to-12 mappings with float and 16-bit vertex words. 816 result records. |
