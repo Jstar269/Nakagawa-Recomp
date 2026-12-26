@@ -144,6 +144,14 @@ static uint8_t  s_lx = 128, s_ly = 128;   /* live left-stick (0..255, 128=centre
 static int      s_stick_dead_zone = 0;     /* the input profile's stick dead zone in centred counts,
                                               latched with the stick; 0 without an SDL3 presenter */
 static int      s_pad_present = 0;         /* a controller is currently connected */
+/* What a picture of the title's counts towards (gui_present_flip): the acceptance checkpoint's
+ * frames, and the fallback frame-pacing deadline. */
+static int      s_headless_accept_requested;
+static int      s_headless_accept_ready;
+static int      s_headless_accept_complete;
+static uint32_t s_headless_accept_target;
+static uint32_t s_headless_accept_presented;
+static uint64_t s_last_ns;
 #endif /* SR_GUI_INPUT_PATH */
 #ifndef SR_GUI_PRESENT_SELFTEST
 #if defined(SR_SDL3VK) || defined(_WIN32)
@@ -151,20 +159,14 @@ static bool     s_foreground_request_issued;
 #endif
 static uint64_t s_offscreen_frames;
 static int      s_headless_accept_parsed;
-static int      s_headless_accept_requested;
 static int      s_headless_accept_invalid;
 static int      s_headless_accept_ace;   /* refused: an Ace Mode run (ace.h) */
 static int      s_headless_accept_timing;   /* refused: a timing package is active (ace.h) */
-static int      s_headless_accept_ready;
-static int      s_headless_accept_complete;
-static uint32_t s_headless_accept_target;
-static uint32_t s_headless_accept_presented;
 #ifdef _WIN32
 static HWND     s_hwnd;
 static BITMAPINFO s_bmi;
 #endif
 static uint32_t *s_px;                 /* PSP_W*PSP_H BGRA for every presenter, including offscreen */
-static uint64_t s_last_ns;             /* fallback frame-pacing deadline */
 /* The framebuffer the guest last had displayed: a pause freezes its current contents. */
 static struct { uint32_t addr; int fmt; uint32_t stride; int valid; } s_shown_fb;
 #endif /* !SR_GUI_PRESENT_SELFTEST */
@@ -352,15 +354,6 @@ uint32_t gui_headless_acceptance_presented_frames(void) {
     return s_headless_accept_presented;
 }
 
-static void gui_headless_acceptance_record_present(int accepted) {
-    if (!accepted || !s_headless_accept_requested ||
-        !s_headless_accept_ready || s_offscreen ||
-        s_headless_accept_complete) return;
-    s_headless_accept_presented++;
-    if (s_headless_accept_presented >= s_headless_accept_target) {
-        s_headless_accept_complete = 1;
-    }
-}
 #endif /* !SR_GUI_PRESENT_SELFTEST */
 
 /* A guest may call sceDisplaySetFrameBuf several times during one scanout interval;
@@ -3150,6 +3143,34 @@ static void gui_present_end(int accepted, int display_busy) {
 #endif
 
 #if defined(SR_GUI_INPUT_PATH) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+static void gui_headless_acceptance_record_present(int accepted) {
+    if (!accepted || !s_headless_accept_requested ||
+        !s_headless_accept_ready || s_offscreen ||
+        s_headless_accept_complete) return;
+    s_headless_accept_presented++;
+    if (s_headless_accept_presented >= s_headless_accept_target) {
+        s_headless_accept_complete = 1;
+    }
+}
+
+/* The last step of every gui_present, for a picture of the title's: it counts towards the
+ * acceptance checkpoint and keeps the pace. One repeated for a dialog is no frame and does
+ * neither. A step of its own, so the selftest runs the code every flip ends with. */
+static void gui_present_flip(int accepted) {
+    if (s_present_again) return;
+    gui_headless_acceptance_record_present(accepted);
+    /* Pace to ~60 Hz so the intro/menus play at a watchable speed. Skipped when the scheduler
+     * already paces vblanks to real time (the default): pacing twice on unaligned grids makes
+     * frames miss their vblank and costs a whole extra period (30/20 fps quantization). */
+    if (!gui_host_paced()) {
+        const uint64_t now_ns = SDL_GetTicksNS();
+        const uint64_t period_ns = 1000000000u / 60u;
+        if (now_ns - s_last_ns < period_ns)
+            SDL_DelayPrecise(period_ns - (now_ns - s_last_ns));
+    }
+    s_last_ns = SDL_GetTicksNS();
+}
+
 /* The VBLANK after an in-between: its held frame goes to the screen. Nothing of the guest runs
  * and no capture can be armed here, and the VBLANK's timing is the host's present cost, like any
  * other. The present reads the window's events, so, as after every present, they go to the
@@ -3415,17 +3436,7 @@ pace:
         s_shown_fb.stride = stride;
         s_shown_fb.valid = 1;
     }
-    if (s_present_again) return accepted;
-    gui_headless_acceptance_record_present(accepted);
-    /* Pace to ~60 Hz so the intro/menus play at a watchable speed. Skipped when the scheduler
-     * already paces vblanks to real time (the default): pacing twice on unaligned grids makes
-     * frames miss their vblank and costs a whole extra period (30/20 fps quantization). */
-    if (gui_host_paced()) { s_last_ns = SDL_GetTicksNS(); return accepted; }
-    uint64_t now_ns = SDL_GetTicksNS();
-    const uint64_t period_ns = 1000000000u / 60u;
-    if (now_ns - s_last_ns < period_ns)
-        SDL_DelayPrecise(period_ns - (now_ns - s_last_ns));
-    s_last_ns = SDL_GetTicksNS();
+    gui_present_flip(accepted);
     return accepted;
 }
 
@@ -5107,6 +5118,7 @@ int gui_present(uint32_t address, int format, uint32_t row) {
     assert(s_present_again && s_stub_again && !s_stub_show_pass);
     s_stub_gui_presents++;
     gui_present_end(s_stub_gui_present_result, !s_stub_gui_present_result);
+    gui_present_flip(s_stub_gui_present_result);
     return s_stub_gui_present_result;
 }
 
@@ -5117,6 +5129,9 @@ static void selftest_present_again(void) {
     s_sdl3 = 1;
     s_quit_requested = 0;
     g_ace_on = 1;
+    s_headless_accept_requested = s_headless_accept_ready = 1;
+    s_headless_accept_target = 2u;
+    s_last_ns = 7u;
     for (int c = 0; c < 4; c++) {            /* smooth motion off and on, refused and taken */
         s_ace_smooth = c & 2 ? (AceBetween *)&s_stub_held : NULL;
         s_stub_show_pass = c & 2 ? gui_ace_show_pass : NULL;
@@ -5130,7 +5145,20 @@ static void selftest_present_again(void) {
         assert(!s_present_again && !s_stub_again && s_stub_show_pass == pass);
         ace_pace_stats(&after);              /* a flip's present would be counted here */
         assert(!memcmp(before.kind, after.kind, sizeof before.kind));
+        /* Nor is it a frame of the acceptance checkpoint's, and it keeps no pace. */
+        assert(s_headless_accept_presented == 0u && !s_headless_accept_complete && s_last_ns == 7u);
     }
+    /* The title's own pictures are, taken ones only. */
+    s_stub_paced_by[0] = 1;
+    gui_present_flip(0);
+    assert(s_headless_accept_presented == 0u && s_last_ns != 7u);
+    gui_present_flip(1);
+    assert(s_headless_accept_presented == 1u && !s_headless_accept_complete);
+    gui_present_flip(1);
+    assert(s_headless_accept_presented == 2u && s_headless_accept_complete);
+    s_stub_paced_by[0] = 0;
+    s_headless_accept_requested = s_headless_accept_ready = s_headless_accept_complete = 0;
+    s_headless_accept_target = s_headless_accept_presented = 0u;
 
     /* It would answer an armed capture with a picture that is no frame of the title's. After a
      * quit, or without the window that draws dialogs, nothing is presented either. */

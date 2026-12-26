@@ -1748,12 +1748,64 @@ static void test_record_replay(void) {
                   "%s: exit %d: %.300s", edits[i].what, st, log);
             free(log);
         }
-        /* The last line without its newline: truncated, never read as complete. */
-        CHECK(spit(RR_EDIT, rec, rec_len - 1u), "write truncated %s", RR_EDIT);
-        rr_env("", RR_EDIT);
-        log = rr_run(&st);
-        CHECK(st == 1 && strstr(log, "REPLAY_REFUSED reason=truncated") != NULL, "truncated: exit %d: %.300s", st, log);
-        free(log);
+        /* A power cut leaves the last line cut off, or zeros after it. That line is never read, and
+         * the recording replays to its last checkpoint, frame 20. A cut first line, zeros in the
+         * middle and something after the end line are still refused. */
+        {
+            static const char zeros[40] = "";
+            const char *const end_line = strstr(rec, "\nNKREC_END") + 1;
+            const char *checkpoint = NULL;
+            for (const char *at = rec; (at = strstr(at, "\nNKCKPT ")) != NULL; at++) checkpoint = at + 1;
+            const size_t end = (size_t)(end_line - rec);
+            CHECK(checkpoint != NULL && checkpoint < end_line, "no checkpoint before the end line");
+            const size_t cut = checkpoint ? (size_t)(checkpoint - rec) + 40u : 0u;
+            const struct {
+                const char *what;
+                size_t len, tail;
+                const char *want;
+            } cuts[] = {
+                {"the end line without its newline", rec_len - 1u, 0u, "REPLAY_COMPLETE frame=20 checkpoints=6 "},
+                {"the end line cut in its name", end + 5u, 0u, "REPLAY_COMPLETE frame=20 checkpoints=6 "},
+                {"zeros in place of the end line", end, sizeof zeros, "REPLAY_COMPLETE frame=20 checkpoints=6 "},
+                {"a cut line and zeros", end + 5u, sizeof zeros, "REPLAY_COMPLETE frame=20 checkpoints=6 "},
+                {"the last checkpoint cut", cut, 0u, "REPLAY_COMPLETE frame=16 checkpoints=5 "},
+                {"the first line cut", 20u, 0u, "REPLAY_REFUSED reason=truncated line=1\n"},
+                {"zeros after the end line", rec_len, sizeof zeros, "REPLAY_REFUSED reason=malformed line=0\n"},
+            };
+            char *ed = (char *)malloc(rec_len + sizeof zeros + 1u);
+            for (size_t i = 0; ed && i < sizeof cuts / sizeof cuts[0]; i++) {
+                memcpy(ed, rec, cuts[i].len);
+                memcpy(ed + cuts[i].len, zeros, cuts[i].tail);
+                CHECK(spit(RR_EDIT, ed, cuts[i].len + cuts[i].tail), "write %s", RR_EDIT);
+                rr_env("", RR_EDIT);
+                log = rr_run(&st);
+                const int replays = strncmp(cuts[i].want, "REPLAY_COMPLETE", 15) == 0;
+                CHECK(st == !replays && strstr(log, cuts[i].want) != NULL &&
+                          (strstr(log, "that line is left out\n") != NULL) == replays &&
+                          (strstr(log, "CHILD_FINAL") != NULL) == replays,
+                      "%s: exit %d: %.400s", cuts[i].what, st, strstr(log, "REPLAY_") ? strstr(log, "REPLAY_") : log);
+                free(log);
+            }
+            if (ed) {
+                memcpy(ed, rec, rec_len);
+                memcpy(ed + rec_len, "NKPAD", 5u);
+                CHECK(spit(RR_EDIT, ed, rec_len + 5u), "write %s", RR_EDIT);
+                rr_env("", RR_EDIT);
+                log = rr_run(&st);
+                CHECK(st == 1 && strstr(log, "REPLAY_REFUSED reason=truncated") != NULL,
+                      "a cut line after the end line: exit %d: %.300s", st, log);
+                free(log);
+                memcpy(ed, rec, end);
+                ed[end / 2u] = '\0';
+                CHECK(spit(RR_EDIT, ed, end), "write %s", RR_EDIT);
+                rr_env("", RR_EDIT);
+                log = rr_run(&st);
+                CHECK(st == 1 && strstr(log, "REPLAY_REFUSED reason=malformed line=0\n") != NULL,
+                      "a zero in the middle: exit %d: %.300s", st, log);
+                free(log);
+            }
+            free(ed);
+        }
     }
 
     /* The deterministic clock is required on both sides. */
