@@ -851,6 +851,14 @@ NkMemstickOwnershipResult nk_memstick_read_game_units(const char *saves_root,
                                                       size_t game_count, size_t game,
                                                       NkMemstickGameUnits *out, char *err,
                                                       size_t err_size);
+/* The same, asking `look` (NULL for none; its slot is not used) before each game's record, each receipt
+   and each entry it lists. Once it says true the reading ends with a refusal that is no answer. */
+NkMemstickOwnershipResult nk_memstick_look_game_units(const char *saves_root,
+                                                      const NkMemstickOwnerGame *games,
+                                                      size_t game_count, size_t game,
+                                                      const NkMemstickChangedLook *look,
+                                                      NkMemstickGameUnits *out, char *err,
+                                                      size_t err_size);
 void nk_memstick_game_units_free(NkMemstickGameUnits *units);
 
 #ifdef __cplusplus

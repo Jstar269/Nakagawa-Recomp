@@ -2555,12 +2555,13 @@ typedef struct {
     PlayerSaveBackup backups[PLAYER_SAVES_PAGE_BACKUPS];
     size_t backup_count, backup_total;
 } PlayerSavesPage;
-/* False without the memory for the copy. */
+/* False while a game starts, and without the memory for the copy. */
 bool player_app_saves_page_begin(PlayerApp *app, int game_index, PlayerSavesPage *page);
 void player_saves_page_run(PlayerSavesPage *page);
-/* Frees the copy and, for one that wasn't stopped, takes a refused save that is gone off the app's list,
- * unless a run changed that meanwhile. With a NULL app it only frees. */
-void player_app_saves_page_finish(PlayerApp *app, PlayerSavesPage *page);
+/* Frees the copy. True when the page of `disc_id` (NULL: none is open) may show what was read: it was
+ * not stopped, and it is that game's. One that wasn't stopped takes a refused save that is gone off the
+ * app's list, unless a run changed that meanwhile. With a NULL app it only frees. */
+bool player_app_saves_page_finish(PlayerApp *app, PlayerSavesPage *page, const char *disc_id);
 
 void player_app_set_view(PlayerApp *app, PlayerView view);
 void player_app_set_error(PlayerApp *app, const char *code, const char *title, const char *msg, const char *recovery_label, PlayerView return_view);

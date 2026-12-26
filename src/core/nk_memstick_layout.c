@@ -1517,10 +1517,13 @@ static bool unit_add_entry(UnitEntries *entries, const char *name, bool is_dir, 
     return true;
 }
 
+static bool look_stopped(const NkMemstickChangedLook *look) {
+    return look && look->stop && look->stop(look->context);
+}
+
 static bool unit_collect_entry(const char *name, bool is_dir, void *opaque) {
     UnitEntries *entries = opaque;
-    const NkMemstickChangedLook *look = entries->look;
-    if (!component_valid(name) || (look && look->stop && look->stop(look->context))) {
+    if (!component_valid(name) || look_stopped(entries->look)) {
         entries->failed = true;
         return false;
     }
@@ -5093,6 +5096,11 @@ static bool owner_append(OwnerUnits *units, const NkMemstickOwnedUnit *unit) {
 }
 
 static bool owner_collect_entry(const char *name, bool is_dir, void *opaque) {
+    UnitEntries *entries = opaque;
+    if (look_stopped(entries->look)) {
+        entries->failed = true;
+        return false;
+    }
     return unit_add_entry(opaque, name, is_dir, !component_valid(name));
 }
 
@@ -5140,9 +5148,10 @@ static void owner_printable(char *path) {
    one of them does not hide every other save. The walk stops only where units could be missing
    without a word: a folder it cannot list, or an odd PSP, PSP/SAVEDATA or PSP/GAME. */
 static NkMemstickOwnershipResult owner_walk(const char *folder, const char *relative,
-                                            OwnerUnits *units, OwnerUnits *odd, char *err,
+                                            OwnerUnits *units, OwnerUnits *odd,
+                                            const NkMemstickChangedLook *look, char *err,
                                             size_t err_size) {
-    UnitEntries entries = {0};
+    UnitEntries entries = {.look = look};
     if (!owner_read_entries(folder, &entries)) {
         unit_free_entries(&entries);
         layout_error(err, err_size, "SAVES_STICK_UNREADABLE: %s cannot be listed",
@@ -5166,7 +5175,7 @@ static NkMemstickOwnershipResult owner_walk(const char *folder, const char *rela
                          unit.path);
             result = NK_MEMSTICK_OWNERSHIP_STICK_UNREADABLE;
         } else if (!left_out && entry->is_dir && !savedata && !game) {
-            result = owner_walk(from, unit.path, units, odd, err, err_size);
+            result = owner_walk(from, unit.path, units, odd, look, err, err_size);
         } else if (list->count >= NK_MEMSTICK_LAYOUT_MAX_BYTES / 70u) {
             /* The first move's own bound on a plan's units. */
             layout_error(err, err_size, "SAVES_STICK_UNREADABLE: too many files");
@@ -5362,8 +5371,10 @@ static bool owner_add_name(NkMemstickGameUnits *out, const char *name) {
    that is not a plain folder, is a refusal: it could hide an owner. */
 static NkMemstickOwnershipResult owner_read_claims(const NkMemstickPaths *paths,
                                                    const NkMemstickOwnerGame *games,
-                                                   size_t game_count, NkMemstickClaims *claims,
-                                                   bool *present, char *err, size_t err_size) {
+                                                   size_t game_count,
+                                                   const NkMemstickChangedLook *look,
+                                                   NkMemstickClaims *claims, bool *present,
+                                                   char *err, size_t err_size) {
     const bool folder_missing = nk_platform_path_missing(paths->claims);
     if (!folder_missing && !unit_plain_directory(paths->claims)) {
         layout_error(err, err_size, "SAVES_CLAIMS_DAMAGED: %s is not a plain folder",
@@ -5372,6 +5383,7 @@ static NkMemstickOwnershipResult owner_read_claims(const NkMemstickPaths *paths,
     }
     for (size_t i = 0; !folder_missing && i < game_count; ++i) {
         const char *id = games[i].claims_id;
+        if (look_stopped(look)) return NK_MEMSTICK_OWNERSHIP_IO;
         if (!id || !id[0]) continue;
         char file[NK_MAX_PATH];
         if (!nk_memstick_claims_file(paths->saves, id, file)) {
@@ -5433,22 +5445,28 @@ static bool owner_receipt_name(const char *name) {
    reading: it could hide an owner. Other entries (intent.json, a scratch folder) are skipped. */
 static NkMemstickOwnershipResult owner_read_brought(const NkMemstickPaths *paths,
                                                     const NkMemstickOwnerGame *game,
+                                                    const NkMemstickChangedLook *look,
                                                     OwnerBrought *out, char *err,
                                                     size_t err_size) {
     for (size_t s = 0; s < game->slot_count; ++s) {
         const char *slot = game->slots[s];
         char directory[NK_MAX_PATH];
+        if (look_stopped(look)) return NK_MEMSTICK_OWNERSHIP_IO;
         if (!bring_directory(paths, slot, false, directory)) {
             layout_error(err, err_size, "MIGRATION_PLAN_UNREADABLE: the Bring In journal of %s",
                          slot);
             return NK_MEMSTICK_OWNERSHIP_PLAN_UNREADABLE;
         }
         if (nk_platform_path_missing(directory)) continue;
-        UnitEntries entries = {0};
+        UnitEntries entries = {.look = look};
         NkMemstickOwnershipResult result = NK_MEMSTICK_OWNERSHIP_OK;
         if (!unit_read_entries(directory, &entries)) result = NK_MEMSTICK_OWNERSHIP_PLAN_UNREADABLE;
         for (size_t i = 0; result == NK_MEMSTICK_OWNERSHIP_OK && i < entries.count; ++i) {
             if (entries.items[i].is_dir || !owner_receipt_name(entries.items[i].name)) continue;
+            if (look_stopped(look)) {
+                result = NK_MEMSTICK_OWNERSHIP_IO;
+                break;
+            }
             char path[NK_MAX_PATH], expected[NK_MAX_PATH];
             NkMemstickPlanUnit receipt;
             if (!layout_join(directory, entries.items[i].name, path) ||
@@ -5545,6 +5563,15 @@ NkMemstickOwnershipResult nk_memstick_read_game_units(const char *saves_root,
                                                       size_t game_count, size_t game,
                                                       NkMemstickGameUnits *out, char *err,
                                                       size_t err_size) {
+    return nk_memstick_look_game_units(saves_root, games, game_count, game, NULL, out, err, err_size);
+}
+
+NkMemstickOwnershipResult nk_memstick_look_game_units(const char *saves_root,
+                                                      const NkMemstickOwnerGame *games,
+                                                      size_t game_count, size_t game,
+                                                      const NkMemstickChangedLook *look,
+                                                      NkMemstickGameUnits *out, char *err,
+                                                      size_t err_size) {
     if (err && err_size) err[0] = '\0';
     if (out) memset(out, 0, sizeof(*out));
     if (!out || !saves_root || !games || game >= game_count ||
@@ -5594,11 +5621,11 @@ NkMemstickOwnershipResult nk_memstick_read_game_units(const char *saves_root,
     NkMemstickOwnershipResult result = claims && present && brought ? NK_MEMSTICK_OWNERSHIP_OK
                                                                     : NK_MEMSTICK_OWNERSHIP_IO;
     if (result == NK_MEMSTICK_OWNERSHIP_OK)
-        result = owner_read_claims(&paths, games, game_count, claims, present, err, err_size);
+        result = owner_read_claims(&paths, games, game_count, look, claims, present, err, err_size);
     for (size_t i = 0; result == NK_MEMSTICK_OWNERSHIP_OK && i < game_count; ++i)
-        result = owner_read_brought(&paths, &games[i], &brought[i], err, err_size);
+        result = owner_read_brought(&paths, &games[i], look, &brought[i], err, err_size);
     if (result == NK_MEMSTICK_OWNERSHIP_OK)
-        result = owner_walk(paths.stick, "", &units, &odd, err, err_size);
+        result = owner_walk(paths.stick, "", &units, &odd, look, err, err_size);
     if (result == NK_MEMSTICK_OWNERSHIP_OK) {
         result = owner_classify(&plan, games, game_count, game, claims, present, brought,
                                 &units, &odd, out);

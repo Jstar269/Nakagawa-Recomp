@@ -13753,6 +13753,7 @@ static void player_saves_measured_file(uint64_t bytes, uint32_t walks, bool ever
 }
 
 static bool player_saves_tally_stop(void *ctx);
+static bool player_saves_go_on(const PlayerApp *app, uint64_t bytes);
 
 /* player_app_measure_saves that asks the watch of `app` (NULL for none) at each file. */
 static bool player_saves_measure(const PlayerApp *app, const char *folder, uint64_t *bytes) {
@@ -14039,12 +14040,14 @@ typedef struct {
     size_t count;
     size_t total;
     bool automatic_only;
+    const PlayerApp *app;   /* whose watch is asked for each backup, or NULL */
 } PlayerSavesListing;
 
 static bool player_saves_list_one(const char *name, void *ctx) {
     PlayerSavesListing *list = (PlayerSavesListing *)ctx;
     PlayerSaveBackup found;
     size_t at;
+    if (!player_saves_go_on(list->app, 0u)) return false;
     memset(&found, 0, sizeof(found));
     if (!player_saves_parse_backup(list->disc_id, name, &found) ||
         (list->automatic_only && found.kind != PLAYER_SAVE_BACKUP_BEFORE_LAUNCH)) return true;
@@ -14085,6 +14088,7 @@ size_t player_app_list_save_backups(const PlayerApp *app, int game_index, Player
     }
     memset(&list, 0, sizeof(list));
     list.disc_id = app->games[game_index].disc_id;
+    list.app = app;
     list.folder = folder;
     list.out = out;
     list.cap = out ? cap : 0;
@@ -15271,6 +15275,7 @@ static void player_stick_lock_refusal(PlayerApp *log_app, bool io, const char *t
    versions of one program, picked from the same place, share it. */
 static NkMemstickOwnershipResult player_stick_read_units(const PlayerStickLibraryGame *library,
                                                          size_t library_count, size_t game_index,
+                                                         PlayerSavesWatch *watch,
                                                          PlayerStick *stick, char *detail,
                                                          size_t detail_size) {
     size_t count = library_count > 0u ? library_count : 1u;
@@ -15288,6 +15293,7 @@ static NkMemstickOwnershipResult player_stick_read_units(const PlayerStickLibrar
     for (size_t i = 0; i < library_count; ++i) {
         const PlayerStickLibraryGame *game = &library[i];
         size_t at = used;
+        if (!player_saves_watch_goes_on(watch, 0u)) break; /* the reading below says so */
         for (size_t j = 0; game->disc_id[0] && j < used; ++j) {
             if (nk_ascii_casecmp(owners[j].record->disc_id, game->disc_id) == 0) {
                 at = j;
@@ -15345,8 +15351,11 @@ static NkMemstickOwnershipResult player_stick_read_units(const PlayerStickLibrar
         games[i].homebrew_folders = owners[i].homebrew_folders;
         games[i].homebrew_folder_count = 1u;
     }
-    result = nk_memstick_read_game_units(stick->paths.saves, games, used, queried, &stick->units,
-                                         detail, detail_size);
+    const NkMemstickChangedLook look = {NULL, player_saves_tally_stop, watch};
+    result = watch && watch->stopped
+                 ? NK_MEMSTICK_OWNERSHIP_IO
+                 : nk_memstick_look_game_units(stick->paths.saves, games, used, queried, &look,
+                                               &stick->units, detail, detail_size);
     free(games);
     free(owners);
     return result;
@@ -15406,7 +15415,7 @@ static void player_stick_log_left_out(PlayerApp *app, const NkMemstickGameUnits 
    refusal's code in *code_out when given. log_app, when given, gets the reader's detail. */
 static bool player_stick_open_library(PlayerApp *log_app, const PlayerStickLibraryGame *library,
                                       size_t library_count, size_t game_index, bool lock,
-                                      PlayerStick *stick, const char *tail,
+                                      PlayerSavesWatch *watch, PlayerStick *stick, const char *tail,
                                       const char **code_out, char *error, size_t error_size) {
     char saves[NK_MAX_PATH];
     char real[NK_MAX_PATH];
@@ -15442,7 +15451,7 @@ static bool player_stick_open_library(PlayerApp *log_app, const PlayerStickLibra
         }
     }
     detail[0] = '\0';
-    read = player_stick_read_units(library, library_count, game_index, stick, detail,
+    read = player_stick_read_units(library, library_count, game_index, watch, stick, detail,
                                    sizeof(detail));
     if (read != NK_MEMSTICK_OWNERSHIP_OK) {
         if (log_app) {
@@ -15479,8 +15488,8 @@ static bool player_stick_open(PlayerApp *log_app, const PlayerApp *app, int game
         return false;
     }
     opened = player_stick_open_library(log_app, library, count,
-                                       game_index >= 0 ? (size_t)game_index : count, lock, stick,
-                                       tail, code_out, error, error_size);
+                                       game_index >= 0 ? (size_t)game_index : count, lock,
+                                       app->saves_watch, stick, tail, code_out, error, error_size);
     free(library);
     return opened;
 }
@@ -15984,13 +15993,23 @@ static bool player_removal_recover(const char *root, char *record, const char *d
     return ok;
 }
 
+static char *player_swap_read_or(const char *path, bool *unread);
+
 /* The text of a whole record without its last line's end, or NULL. The caller frees it. */
 static char *player_swap_read(const char *path) {
+    bool unread;
+    return player_swap_read_or(path, &unread);
+}
+
+/* The same; *unread when it could not be read now, which says nothing of what is in it. */
+static char *player_swap_read_or(const char *path, bool *unread) {
     FILE *file = nk_platform_open_regular_file(path);
+    *unread = true;
     if (!file) return NULL;
     char *record = (char *)malloc(PLAYER_SWAP_RECORD_MAX);
     const size_t n = record ? fread(record, 1, PLAYER_SWAP_RECORD_MAX, file) : 0u;
     const bool whole = feof(file) && !ferror(file);
+    *unread = !record || ferror(file);
     fclose(file);
     if (!whole || n < 2u || record[n - 1u] != '\n' || memchr(record, '\0', n)) {
         free(record);
@@ -16220,7 +16239,13 @@ static void player_work_recover_locked(const char *root) {
     if (!player_work_path(root, "", record, sizeof(record)) ||
         !player_work_path(root, PLAYER_WORK_ASIDE, aside, sizeof(aside)) ||
         nk_platform_path_missing(record)) return;
-    char *text = player_swap_read(record);
+    /* What can't be looked at now, the record, the copy or a save, may be fine later: the next start
+       tries again. Only what was read and is wrong is put aside. */
+    uint64_t bytes;
+    NkEntryKind kind = nk_platform_inspect_entry(record, &bytes);
+    bool unread = false;
+    char *text = kind == NK_ENTRY_FILE ? player_swap_read_or(record, &unread) : NULL;
+    if (kind == NK_ENTRY_UNKNOWN || unread) return;
     const size_t length = text ? strlen(text) : 0u;
     bool file = false;
     bool ok = length > 4u && strcmp(text + length - 4u, "\nend") == 0;
@@ -16235,14 +16260,16 @@ static void player_work_recover_locked(const char *root) {
             next = strchr(line, '\n');
             if (next) *next++ = '\0';
             ok = strncmp(line, "live ", 5u) == 0 && player_removal_record_path_ok(line + 5u) &&
-                 player_stick_join(root, line + 5u, live, sizeof(live)) &&
-                 !nk_platform_path_missing(live);
+                 player_stick_join(root, line + 5u, live, sizeof(live));
+            kind = ok ? nk_platform_inspect_entry(live, &bytes) : NK_ENTRY_OTHER;
+            unread = unread || kind == NK_ENTRY_UNKNOWN;
+            ok = ok && kind != NK_ENTRY_MISSING;
         }
     }
     free(text);
-    if (ok && !nk_platform_path_missing(path)) {
-        uint64_t bytes;
-        const NkEntryKind kind = nk_platform_inspect_entry(path, &bytes);
+    kind = ok ? nk_platform_inspect_entry(path, &bytes) : NK_ENTRY_MISSING;
+    if (ok && (unread || kind == NK_ENTRY_UNKNOWN)) return;
+    if (ok && kind != NK_ENTRY_MISSING) {
         ok = kind == (file ? NK_ENTRY_FILE : NK_ENTRY_DIRECTORY);
         if (ok) {
             const bool gone = file ? nk_remove_utf8(path) == 0 : nk_platform_remove_tree(path, NULL);
@@ -16724,7 +16751,7 @@ static void player_save_backup_before_launch_stick(PlayerLaunchWork *work) {
                                    work->save_backup_library_count,
                                    work->game_index >= 0 ? (size_t)work->game_index
                                                          : work->save_backup_library_count,
-                                   true, &stick, "Nothing was backed up.", NULL, error,
+                                   true, NULL, &stick, "Nothing was backed up.", NULL, error,
                                    error_size)) {
         return;
     }
@@ -17519,6 +17546,7 @@ static bool player_kept_copy_is_games(const NkMemstickKeptCopy *kept, const Game
 typedef struct {
     const char *disc_id;
     const char *saves;       /* the saves folder on the host */
+    const PlayerApp *app;    /* whose watch is asked for each folder */
     const char *store;       /* "Kept copies/" or "": where the folders are, from there */
     char folder[NK_MAX_PATH]; /* the folder being read, from the saves folder */
     char (*items)[NK_MAX_PATH];
@@ -17545,6 +17573,7 @@ static bool player_aside_save_entry(const char *name, bool is_dir, void *ctx) {
 static bool player_aside_folder_entry(const char *name, bool is_dir, void *ctx) {
     PlayerAsideList *list = (PlayerAsideList *)ctx;
     char disc[NK_MAX_PATH], host[NK_MAX_PATH * 2];
+    if (!player_saves_go_on(list->app, 0u)) return false;
     if (!is_dir || strlen(name) >= sizeof(disc)) return true;
     memcpy(disc, name, strlen(name) + 1u);
     if (!player_swap_strip(disc, PLAYER_SET_ASIDE) || nk_ascii_casecmp(disc, list->disc_id) != 0)
@@ -17585,6 +17614,7 @@ size_t player_app_list_kept_copies(const PlayerApp *app, int game_index,
         PlayerAsideList list = {0};
         list.disc_id = game->disc_id;
         list.saves = saves;
+        list.app = app;
         list.store = "";
         (void)nk_platform_list_dir(saves, player_aside_folder_entry, &list);
         list.store = NK_MEMSTICK_KEPT_COPIES_NAME "/";
@@ -17599,7 +17629,7 @@ size_t player_app_list_kept_copies(const PlayerApp *app, int game_index,
     if (player_app_saves_place(NULL) == PLAYER_SAVES_SHARED_STICK &&
         nk_memstick_first_move_kept(saves, &kept, &count) != NK_MEMSTICK_COLLISION_COPIED)
         count = 0u;
-    for (size_t i = 0; i < count; ++i) {
+    for (size_t i = 0; i < count && player_saves_go_on(app, 0u); ++i) {
         if (!player_kept_copy_is_games(&kept[i], game)) continue;
         /* Both old folders of the game can share one kept copy: it is listed once. */
         bool listed = false;
@@ -17744,7 +17774,7 @@ static bool player_restore_claim(PlayerApp *app, int game_index, const PlayerSti
     /* Who has the units now that they are on the stick. */
     now.paths = stick->paths;
     if (library) {
-        read = player_stick_read_units(library, library_count, (size_t)game_index, &now, detail,
+        read = player_stick_read_units(library, library_count, (size_t)game_index, NULL, &now, detail,
                                        sizeof(detail));
     }
     free(library);
@@ -17969,6 +17999,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
                            "Nothing was restored.");
         goto done;
     }
+    const size_t kept_fresh = player_saves_missing_from(kept_dir);
     for (size_t i = 0; i < count; ++i) {
         PlayerRestoreUnit *unit = &units[i];
         char from[NK_MAX_PATH * 2];
@@ -18039,6 +18070,14 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
             sync_failed = true;
         }
         if (unit->replace) player_swap_finish(marker);
+    }
+    /* The folders made in Kept copies for a save that did not go there. */
+    for (size_t i = 0; i < count; ++i) {
+        char aside[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
+        if (units[i].replace && !units[i].kept &&
+            player_stick_join(kept_dir, units[i].stick_path, aside, sizeof(aside)) &&
+            player_path_parent_folder(aside, parent, sizeof(parent)))
+            player_saves_remove_fresh(parent, kept_fresh);
     }
     bool touched = written > 0u || keep_staging || moved_away;
     for (size_t i = 0u; !touched && i < count; ++i) touched = units[i].kept;
@@ -18207,12 +18246,16 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
     if (exists) {
         snprintf(base, sizeof(base), "%s%c%s-add-%s", stick.paths.kept_copies, sep, game->disc_id,
                  stamp);
+        size_t kept_fresh = 0u;
         if (!player_saves_free_path(kept_dir, sizeof(kept_dir), base, "", 1u, 99u) ||
+            (kept_fresh = player_saves_missing_from(kept_dir)) == 0u ||
             !player_stick_join(kept_dir, stick_relative, aside, sizeof(aside)) ||
             !player_path_parent_folder(aside, parent, sizeof(parent)) ||
             !nk_platform_mkdir_p(parent) ||
             !player_swap_begin(stick.paths.saves, true, target, aside, marker, sizeof(marker))) {
             player_saves_os_reason(reason, sizeof(reason));
+            if (kept_fresh != 0u && aside[0] && player_path_parent_folder(aside, parent, sizeof(parent)))
+                player_saves_remove_fresh(parent, kept_fresh);
             player_saves_refused(app, temp, exists ? target : NULL, safety);
             player_saves_error(error, error_size,
                                "The save \"%s\" already there could not be moved to Kept "
@@ -18619,6 +18662,8 @@ void player_saves_work_run(PlayerSavesWork *work) {
         break;
     }
     app->saves_watch = NULL;
+    /* Stopped while the stick was opened, which has no answer of its own for that. */
+    if (work->watch.stopped && work->result == PLAYER_SAVES_FAILED) work->result = PLAYER_SAVES_STOPPED;
     if (work->result == PLAYER_SAVES_STOPPED) work->error[0] = '\0';
 }
 
@@ -18640,7 +18685,8 @@ PlayerSavesResult player_app_saves_work_finish(PlayerApp *app, PlayerSavesWork *
 bool player_app_saves_page_begin(PlayerApp *app, int game_index, PlayerSavesPage *page) {
     if (!page) return false;
     memset(page, 0, sizeof(*page));
-    if (!app || game_index < 0 || game_index >= app->game_count) return false;
+    /* A game's start takes the stick's lock, which the list can hold for its recovery. */
+    if (!app || app->launch_pending || game_index < 0 || game_index >= app->game_count) return false;
     page->app = player_app_saves_copy(app);
     if (!page->app) return false;
     page->game_index = game_index;
@@ -18680,14 +18726,16 @@ void player_saves_page_run(PlayerSavesPage *page) {
     app->saves_watch = NULL;
 }
 
-void player_app_saves_page_finish(PlayerApp *app, PlayerSavesPage *page) {
-    if (!page || !page->app) return;
+bool player_app_saves_page_finish(PlayerApp *app, PlayerSavesPage *page, const char *disc_id) {
+    if (!page || !page->app) return false;
+    const bool read = app && !page->watch.stopped;
     /* A run that ended meanwhile has its own list, and what it wrote the page did not see. */
-    if (app && !page->watch.stopped && app->refused_save_count == page->refused_before_count &&
+    if (read && app->refused_save_count == page->refused_before_count &&
         memcmp(app->refused_saves, page->refused_before, sizeof(page->refused_before)) == 0)
         player_app_saves_fold(app, page->app);
     player_app_saves_copy_free(page->app);
     page->app = NULL;
+    return read && disc_id && strcmp(page->disc_id, disc_id) == 0;
 }
 
 /* ---- Set this save aside (#4850; player_state.h) ---- */

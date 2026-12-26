@@ -456,6 +456,7 @@ struct PlayerUiNk {
     char saves_bring_in_problem[160];
     char saves_status[NK_MAX_PATH + 200];
     PlayerUiNoteKind saves_status_kind;
+    bool saves_status_waits;            /* it speaks of the list, so it waits for the new one */
     /* Cheats (#2639): the title the panel is for, its list (cheat_db.h), the page shown and
        why the last change was refused. The title page's button counts the cheats a launch
        applies; that count is read when the page shows another game or the panel was opened,
@@ -3568,6 +3569,7 @@ static size_t player_ui_saves_page_rows(const PlayerUiNk *player) {
 static void player_ui_saves_status(PlayerUiNk *player, PlayerUiNoteKind kind, const char *text) {
     (void)snprintf(player->saves_status, sizeof(player->saves_status), "%s", text);
     player->saves_status_kind = kind;
+    player->saves_status_waits = false;
 }
 
 /* The page knows nothing of the saves until its list is read. */
@@ -3783,9 +3785,8 @@ static void player_ui_saves_list_take(PlayerUiNk *player, PlayerApp *app) {
     const bool page = index >= 0 && strcmp(app->games[index].disc_id, job->page.disc_id) == 0;
     if (page && !SDL_GetAtomicInt(&job->cancel) && player->saves_ask != PLAYER_UI_SAVES_ASK_NONE) return;
     job->taken = true;
-    const bool stopped = job->page.watch.stopped;
-    player_app_saves_page_finish(app, &job->page);
-    if (stopped || !page) return;
+    if (!player_app_saves_page_finish(app, &job->page, index >= 0 ? app->games[index].disc_id : NULL))
+        return;
     const NkUiId first = player_ui_saves_initial_focus(player);
     const bool opened = !player->saves_listed;
     player->saves_list_due = false;
@@ -3803,7 +3804,7 @@ static void player_ui_saves_read_start(PlayerUiNk *player, PlayerApp *app) {
     const int index = player_ui_saves_page_game(player, app);
     if (player->saves_read_job || player->saves_job || player->saves_closing || index < 0) return;
     const bool blocked = player_app_saves_blocker(app, index) != NULL;
-    const bool list = player->saves_list_due && !app->launch_pending; /* a start takes the lock */
+    const bool list = player->saves_list_due && !app->launch_pending;
     bool look = !player->saves_look_known && !blocked;
     if (!list && !look) return;
     PlayerUiSavesReadJob *job = (PlayerUiSavesReadJob *)calloc(1, sizeof(*job));
@@ -3841,20 +3842,22 @@ static void player_ui_saves_read_start(PlayerUiNk *player, PlayerApp *app) {
 static void player_ui_saves_list_read(PlayerUiNk *player, PlayerApp *app) {
     player->saves_list_due = true;
     player_ui_saves_read_start(player, app);
+    uint64_t wait = PLAYER_UI_SAVES_LIST_WAIT_MS;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    const char *longer = getenv("NK_UI_TEST_SAVES_LIST_WAIT_MS");
+    if (longer != NULL) wait = strtoul(longer, NULL, 10);
+#endif
     const uint64_t start = SDL_GetTicks();
     while (player->saves_read_job && player->saves_read_job->list &&
            !SDL_GetAtomicInt(&player->saves_read_job->listed) &&
-           SDL_GetTicks() - start < PLAYER_UI_SAVES_LIST_WAIT_MS) SDL_Delay(1u);
+           SDL_GetTicks() - start < wait) SDL_Delay(1u);
     player_ui_saves_list_take(player, app);
 }
 
-static void player_ui_saves_read_free(PlayerUiNk *player, PlayerApp *app) {
+static void player_ui_saves_read_free(PlayerUiNk *player) {
     PlayerUiSavesReadJob *job = player->saves_read_job;
     if (job->thread) SDL_WaitThread(job->thread, NULL);
-    if (job->list && !job->taken) {
-        job->page.watch.stopped = true; /* no answer to keep */
-        player_app_saves_page_finish(app, &job->page);
-    }
+    if (job->list && !job->taken) (void)player_app_saves_page_finish(NULL, &job->page, NULL);
     free(job);
     player->saves_read_job = NULL;
 }
@@ -3866,7 +3869,7 @@ static void player_ui_saves_read_stop(PlayerUiNk *player) {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     printf("[PLAYER_UI_TEST] saves_look stopped\n");
 #endif
-    player_ui_saves_read_free(player, NULL);
+    player_ui_saves_read_free(player);
 }
 
 void player_ui_nk_update_saves_look(PlayerUiNk *player, PlayerApp *app) {
@@ -3898,7 +3901,7 @@ void player_ui_nk_update_saves_look(PlayerUiNk *player, PlayerApp *app) {
             if (player->saves_look.offer.name[0]) player_ui_saves_refocus(player, first);
             player_ui_nk_request_present(player);
         }
-        player_ui_saves_read_free(player, app);
+        player_ui_saves_read_free(player);
     }
     player_ui_saves_read_start(player, app);
 }
@@ -4248,9 +4251,15 @@ static void player_ui_saves_work_show(PlayerUiNk *player, PlayerApp *app,
         const size_t used = strlen(text);
         (void)snprintf(text + used, sizeof(text) - used, "%s", error);
     }
-    if (page >= 0) player_ui_saves_status(player, kind, text);
-    else (void)snprintf(app->library_notice, sizeof(app->library_notice), "%.*s",
-                        (int)sizeof(app->library_notice) - 1, text);
+    if (page >= 0) {
+        player_ui_saves_status(player, kind, text);
+        /* "The newest backup in the list", "Check Backups": said once the list has it. */
+        player->saves_status_waits = result == PLAYER_SAVES_DONE &&
+                                     (work->job != PLAYER_SAVES_JOB_ADD || work->replace);
+    } else {
+        (void)snprintf(app->library_notice, sizeof(app->library_notice), "%.*s",
+                       (int)sizeof(app->library_notice) - 1, text);
+    }
 }
 
 /* On the worker, before each entry and each block of a file. */
@@ -7758,7 +7767,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.kept_more = player->saves_kept_more;
             model.units_problem = player->saves_units_problem;
             model.unusable = player->saves_record_missing;
-            model.status = player->saves_status;
+            model.status = player->saves_status_waits && player->saves_list_due ? "" : player->saves_status;
             model.status_kind = player->saves_status_kind;
             model.blocked = blocked;
             if (!player->saves_listed && !player_ui_saves_working(player, app)) {

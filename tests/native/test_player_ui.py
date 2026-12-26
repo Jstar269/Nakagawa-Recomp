@@ -5417,7 +5417,8 @@ class NativePlayerUiTests(unittest.TestCase):
 
     READING_SAVES = "Reading the save folder. Choose Back to cancel."
 
-    def saves_list_run(self, hold_ms: int, *events: str) -> tuple[str, list[str], dict[str, object]]:
+    def saves_list_run(self, hold_ms: int, *events: str,
+                       list_wait_ms: int | None = None) -> tuple[str, list[str], dict[str, object]]:
         """The Saves page of a game with a save and a backup, on a drive that takes hold_ms to list them."""
         unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
         backup = io.BytesIO()
@@ -5428,7 +5429,9 @@ class NativePlayerUiTests(unittest.TestCase):
             save_fixture={f"{unit}/DATA.BIN": b"working save",
                           "../titles/TEST00005/save-backups/TEST00005-saves-20261224-101112.zip":
                           backup.getvalue()},
-            env_extra={"NK_UI_TEST_SAVES_LIST_HOLD_MS": str(hold_ms), "NK_UI_TEST_PAGE_TEXT": "1"})
+            env_extra={"NK_UI_TEST_SAVES_LIST_HOLD_MS": str(hold_ms), "NK_UI_TEST_PAGE_TEXT": "1",
+                       **({} if list_wait_ms is None
+                          else {"NK_UI_TEST_SAVES_LIST_WAIT_MS": str(list_wait_ms)})})
         return str(run["stdout"]), self.page_texts(run, "8"), run
 
     def test_the_saves_page_is_there_while_its_list_is_read(self) -> None:
@@ -5452,8 +5455,29 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(focus[-1], 0x4421, "then the page gives it to Back up saves")
 
     def test_a_fast_drive_shows_no_reading_line(self) -> None:
-        _, texts, _ = self.saves_list_run(0, "WAIT_MS=400")
+        """The page waits a moment for its list. With a long wait and a list that takes 0.3 s the first
+        frame has it, however busy the machine is."""
+        _, texts, _ = self.saves_list_run(300, "WAIT_MS=700", list_wait_ms=20000)
         self.assertNotIn(self.READING_SAVES, " ".join(texts))
+        page = [text for text in texts if "BACK UP SAVES" in text]
+        self.assertIn("2026-12-24 10:11:12", page[0])
+
+    def test_nothing_says_that_the_list_has_a_backup_before_it_does(self) -> None:
+        """After Back up, on a slow drive, the page still shows the old list for a moment."""
+        stdout, texts, _ = self.saves_list_run(700, "WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500",
+                                               "WAIT_MS=1000")
+        self.assertEqual(stdout.count("saves_list read"), 2)
+        said = [text for text in texts if "It is the newest backup in the list." in text]
+        self.assertTrue(said)
+        for text in said:
+            self.assertIn("BACKUPS 1-2 OF 2", text)
+
+    def test_a_second_backup_stops_the_reading_of_the_list(self) -> None:
+        stdout, texts, _ = self.saves_list_run(700, "WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300",
+                                               "KEY_RETURN", "WAIT_MS=1500")
+        self.assertIn("[PLAYER_UI_TEST] saves_look stopped", stdout)
+        self.assertEqual(stdout.count("saves_list read"), 2, "the first list, and the last")
+        self.assertIn("BACKUPS 1-3 OF 3", texts[-1])
 
     def test_leaving_the_saves_page_or_closing_ends_the_reading_of_its_list(self) -> None:
         for events in (("WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=400"), ("WAIT_MS=300",)):

@@ -697,7 +697,7 @@ A worker reads what the card says: the saves with their sizes, Kept copies and t
 0.05 seconds for it, which is enough on an ordinary drive. On a slower one the card opens without it: BACK has the focus, the buttons
 that change saves are off, and a `warning` line says "Reading the save folder. Choose Back to cancel." Nothing is
 said about saves or backups before it is known. After each action the list is read again the same way, with the old one shown
-until then. A list that is ready while a question is up waits for the answer, so a row never changes under it.
+until then; a line that speaks of the new backup waits for it. A list that is ready while a question is up waits for the answer, so a row never changes under it.
 
 RESTORE asks first, in the same card: "Restore the backup from *date*?" in `BODY` `paper`, "Your current saves
 are backed up first and kept, so you can go back to them." in `muted`, then CANCEL (first focus) and RESTORE
@@ -725,7 +725,7 @@ goes to its place the work can no longer be stopped. Work that is refused, or fi
 still in its place takes back the backup it made first too; one the player asked for always stays. A record in the saves folder
 (`.nakagawa-save-work`) names the unfinished copy while there is one, so the next start removes what a kill or a
 power cut left, and only that. A record that is damaged or names anything else removes nothing and is put
-aside. Without the Memory Stick's lock a backup still works, but has no record. The page stays until the work ends: a dropped disc waits for the
+aside; one that can't be read at that moment waits for the next start. Without the Memory Stick's lock a backup still works, but has no record. The page stays until the work ends: a dropped disc waits for the
 library, and no game starts.
 
 A failure shows the error card ("Your saves were not backed up", "Your saves were not restored" or "The

@@ -17957,6 +17957,8 @@ static void saves_work_refused_moves(PlayerApp *app, PlayerSavesJob job, const c
                                      const char *live, const char *root, const SavesTree *saves) {
     size_t before = 0u, after = 0u;
     unsigned refused = 0u;
+    static SavesTree whole;
+    saves_tree_read(&root, 1u, &whole);
     for (int carried_out = 0; carried_out < 2; ++carried_out) {
         for (unsigned nth = 1u; nth < 12u; ++nth) {
             (void)player_app_list_save_backups(app, 0, NULL, 0u, &before);
@@ -17969,7 +17971,11 @@ static void saves_work_refused_moves(PlayerApp *app, PlayerSavesJob job, const c
             assert(result == PLAYER_SAVES_FAILED && s_saves_work.error[0]);
             ++refused;
             const bool same = saves_tree_same(&live, 1u, saves);
-            if (!carried_out) assert(same && after == before);
+            if (!carried_out) {
+                /* Nothing new anywhere, not even an empty folder in Kept copies. */
+                assert(same && after == before);
+                if (nth <= 2u) saves_tree_unchanged(&root, 1u, &whole);
+            }
             /* A save that is out of its place is in the backup. */
             if (!same) {
                 assert(after > before);
@@ -17980,6 +17986,7 @@ static void saves_work_refused_moves(PlayerApp *app, PlayerSavesJob job, const c
         }
     }
     assert(refused > 2u);
+    saves_tree_free(&whole);
     /* Where the new save could not get its place and the old one not back, the copy is kept. */
     char folder[NK_MAX_PATH];
     snprintf(folder, sizeof(folder), "%s", root);
@@ -18031,6 +18038,7 @@ static void saves_work_every_move(PlayerApp *app, PlayerSavesJob job, const char
 /* #6100: the Saves page's list, read on a worker over a copy of the app. It says what the single
    functions say, a stop is no answer, and a refused save that is gone leaves the app's own list. */
 static void test_saves_page_list(void) {
+    enum { PAGE_MANY = 30 };
     for (int on_stick = 0; on_stick < 2; ++on_stick) {
         StickFixture s;
         PlayerSavesPage *page = (PlayerSavesPage *)calloc(1, sizeof(*page));
@@ -18044,13 +18052,24 @@ static void test_saves_page_list(void) {
         }
         PlayerApp *app = s.app;
         assert(saves_work_now(app, PLAYER_SAVES_JOB_BACK_UP, NULL, false, NULL) == PLAYER_SAVES_DONE);
+        char folder[NK_MAX_PATH], name[96];
+        assert(player_app_save_backup_folder(&app->games[0], folder, sizeof(folder)));
+        for (unsigned i = 0u; i < PAGE_MANY; ++i) {
+            snprintf(name, sizeof(name), "SVO06100-saves-20251226-1200%02u.zip", i);
+            stick_test_file(folder, name, "a backup");
+            snprintf(name, sizeof(name), "PSP/SAVEDATA/SVO06100DATA00/PART%02u.BIN", i);
+            stick_test_file(on_stick ? s.paths.stick : s.f.saves, name, "a part");
+            snprintf(name, sizeof(name), "PSP/SAVEDATA/OTHERS%02u/DATA.BIN", i);
+            if (on_stick) stick_test_file(s.paths.stick, name, "another game's");
+        }
         PlayerSaveUnit units[PLAYER_SAVES_PAGE_LINES];
         PlayerSaveUnitSummary summary;
         PlayerSaveBackup backup;
         size_t backups = 0u;
         uint64_t bytes = 0u;
         const size_t listed = player_app_list_save_units(app, 0, units, PLAYER_SAVES_PAGE_LINES, &summary);
-        assert(player_app_list_save_backups(app, 0, &backup, 1u, &backups) == 1u && backups == 1u);
+        assert(player_app_list_save_backups(app, 0, &backup, 1u, &backups) == 1u &&
+               backups == PAGE_MANY + 1u);
 
         SavesWorkProbe probe = {0u, 0u, false};
         do {
@@ -18061,15 +18080,17 @@ static void test_saves_page_list(void) {
             page->watch.context = &probe;
             player_saves_page_run(page);
             assert(page->watch.stopped == (probe.calls == probe.at));
-            if (page->watch.stopped) player_app_saves_page_finish(app, page);
+            if (page->watch.stopped) assert(!player_app_saves_page_finish(app, page, "SVO06100"));
         } while (page->watch.stopped);
-        assert(probe.at > 5u);
-        player_app_saves_page_finish(app, page);
+        /* Asked at least once for each file, each save and each backup, so that a stop never waits for
+           all of them. */
+        assert(probe.calls > (on_stick ? 3u : 2u) * PAGE_MANY);
+        assert(player_app_saves_page_finish(app, page, "SVO06100"));
         assert(!page->app && !strcmp(page->disc_id, "SVO06100"));
         assert(page->unit_count == listed && !memcmp(&page->summary, &summary, sizeof(summary)));
         for (size_t i = 0u; i < listed; ++i)
             assert(!strcmp(page->units[i].path, units[i].path) && page->units[i].bytes == units[i].bytes);
-        assert(page->backup_count == 1u && page->backup_total == 1u &&
+        assert(page->backup_count == PAGE_MANY + 1u && page->backup_total == PAGE_MANY + 1u &&
                !strcmp(page->backups[0].path, backup.path));
         if (on_stick) assert(page->summary.place == PLAYER_SAVES_SHARED_STICK && listed > 0u);
         else assert(player_app_measure_saves(s.f.saves, &bytes) && bytes > 0u &&
@@ -18086,13 +18107,31 @@ static void test_saves_page_list(void) {
             assert(player_app_saves_page_begin(app, 0, page));
             player_saves_page_run(page);
             if (run) snprintf(refused->name, sizeof(refused->name), "SVO06100NEW");
-            player_app_saves_page_finish(app, page);
+            assert(player_app_saves_page_finish(app, page, "SVO06100"));
             assert(page->refused_count == 0u && app->refused_save_count == (run ? 1u : 0u));
         }
+        /* A reading that was stopped is no answer: it changes nothing in the app either. */
+        app->refused_save_count = 1u;
+        snprintf(app->refused_saves[0].disc_id, sizeof(app->refused_saves[0].disc_id), "SVO06100");
+        snprintf(app->refused_saves[0].name, sizeof(app->refused_saves[0].name), "SVO06100GONE");
+        app->refused_saves[0].on_stick = on_stick != 0;
+        assert(player_app_saves_page_begin(app, 0, page));
+        player_saves_page_run(page);
+        assert(page->app->refused_save_count == 0u);
+        page->watch.stopped = true;
+        assert(!player_app_saves_page_finish(app, page, "SVO06100") && app->refused_save_count == 1u);
+        /* Another game's page, or none, does not show this list. */
+        assert(player_app_saves_page_begin(app, 0, page));
+        assert(!player_app_saves_page_finish(app, page, "RMV01305"));
+        assert(player_app_saves_page_begin(app, 0, page));
+        assert(!player_app_saves_page_finish(app, page, NULL));
         /* The page was left: the copy is freed and nothing else happens. */
         assert(player_app_saves_page_begin(app, 0, page));
-        player_app_saves_page_finish(NULL, page);
-        assert(!page->app);
+        assert(!player_app_saves_page_finish(NULL, page, "SVO06100") && !page->app);
+        /* No list is read while a game starts: that takes the stick's lock. */
+        app->launch_pending = true;
+        assert(!player_app_saves_page_begin(app, 0, page) && !page->app);
+        app->launch_pending = false;
         free(page);
         char titles[NK_MAX_PATH * 2];
         stick_test_path(titles, sizeof(titles), s.f.data_root, "titles");
@@ -18106,6 +18145,29 @@ static void test_saves_page_list(void) {
         }
     }
     puts("[PLAYER_STATE_TEST] THE SAVES PAGE'S LIST ON A WORKER PASSED");
+}
+
+/* The record is on the disk, whole, before the folder it names is made. */
+static char s_work_order_root[NK_MAX_PATH];
+static unsigned s_work_order_seen;
+
+static bool work_order_find(const char *name, bool is_dir, void *context) {
+    if (is_dir && name[0] == '.' && strstr(name, "-restore-")) *(bool *)context = true;
+    return true;
+}
+
+static void work_order_sync(const char *step, const char *path) {
+    char record[NK_MAX_PATH * 2];
+    bool made = false;
+    if (strcmp(step, "sync") || strcmp(path, s_work_order_root)) return;
+    stick_test_path(record, sizeof(record), path, ".nakagawa-save-work");
+    if (nk_platform_path_missing(record)) return;
+    FILE *file = nk_fopen_utf8(record, "rb");
+    char text[512] = "";
+    assert(file && fread(text, 1u, sizeof(text) - 1u, file) > 0u && fclose(file) == 0);
+    if (strncmp(text, "folder ", 7u) != 0 || s_work_order_seen++ != 0u) return; /* the first one */
+    assert(strstr(text, "\nend\n") && nk_platform_list_dir(path, work_order_find, &made));
+    assert(!made);
 }
 
 /* The record that names an unfinished copy for the next start: only what it names goes, and a record
@@ -18271,6 +18333,41 @@ static void test_saves_work_record(void) {
     assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     assert(nk_platform_path_missing(record) && saves_test_entries_containing(backups, ".zip.part") == 0u);
     for (int i = 0; i < 2; ++i) assert(close(ready[i]) == 0 && close(go[i]) == 0);
+#endif
+
+    /* A restore, in the game's old folder. */
+    PlayerSaveBackup newest;
+    assert(nk_remove_utf8(whole) == 0); /* the made-up one from above */
+    assert(player_app_list_save_backups(app, 0, &newest, 1u, NULL) == 1u);
+    snprintf(s_work_order_root, sizeof(s_work_order_root), "%s", f.saves_root);
+    s_work_order_seen = 0u;
+    g_player_saves_test_watch_disk = work_order_sync;
+    assert(saves_work_now(app, PLAYER_SAVES_JOB_RESTORE, newest.path, false, NULL) == PLAYER_SAVES_DONE);
+    g_player_saves_test_watch_disk = NULL;
+    assert(s_work_order_seen > 0u);
+
+#ifndef _WIN32
+    /* A record, a copy or a save that can't be looked at for a moment is no damage: all stays, and the
+       next start does it. As root nothing is refused, so then this part has nothing to see. */
+    if (geteuid() != 0) {
+        stick_test_file(left, "DATA.BIN", "a copy");
+        write_text_file(record, "folder .SVO06087-restore-20261226-120000\nend\n");
+        assert(chmod(record, 0) == 0);
+        saves_work_open_page(app);
+        assert(!nk_platform_path_missing(record) && nk_platform_dir_exists(left));
+        assert(chmod(record, 0600) == 0);
+        write_text_file(record, "folder .SVO06087-restore-20261226-120000\nlive SVO06087/IN/SAVE\nend\n");
+        stick_test_file(f.saves, "IN/SAVE/DATA.BIN", "a save");
+        char inner[NK_MAX_PATH * 2];
+        stick_test_path(inner, sizeof(inner), f.saves, "IN");
+        assert(chmod(inner, 0) == 0);
+        saves_work_open_page(app);
+        assert(!nk_platform_path_missing(record) && nk_platform_dir_exists(left));
+        assert(chmod(inner, 0700) == 0);
+        saves_work_open_page(app);
+        assert(nk_platform_path_missing(record) && nk_platform_path_missing(left));
+        assert(nk_platform_remove_tree(inner, NULL));
+    }
 #endif
 
     /* The launch's own automatic backup failed; one made here by hand settles that. */
