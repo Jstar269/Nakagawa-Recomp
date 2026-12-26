@@ -433,9 +433,10 @@ bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event) {
            event->type == SDL_EVENT_GAMEPAD_REMOVED;
 }
 
-bool nk_overlay_host_due(const NkOverlayHost *host, double now_s) {
+bool nk_overlay_host_due(NkOverlayHost *host, double now_s) {
     double at = 0.0;
     if (host == NULL || !host->state.open) return false;
+    nk_ui_input_read(host->ui, now_s);
     if (host->page_frames < 2 || nk_ui_in_motion(host->ui)) return true;
     return nk_ui_input_next_wake(&host->input.input, &at) && now_s >= at;
 }

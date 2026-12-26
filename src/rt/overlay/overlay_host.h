@@ -47,8 +47,9 @@ bool nk_overlay_host_is_open(const NkOverlayHost *host);
 bool nk_overlay_host_event(NkOverlayHost *host, const union SDL_Event *event);
 /* True when time alone needs a new frame: a held direction repeating, the frame
    after a page change, which navigates by the page's own layout, or a transition
-   still easing. */
-bool nk_overlay_host_due(const NkOverlayHost *host, double now_s);
+   still easing. The presenter asks on every pass, once it has read the window's events, so
+   this also tells the pages how late it is: they are drawn only when something changed. */
+bool nk_overlay_host_due(NkOverlayHost *host, double now_s);
 
 /* The launcher exports Reduce motion and High contrast as "on", "off" or
    "system" for Automatic. An unset or unknown choice also follows the system

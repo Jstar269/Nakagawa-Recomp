@@ -377,7 +377,8 @@ typedef struct {
        of its frame moved focus. 0 means the control focused when it is taken. */
     NkUiId target;
     /* Set by nk_ui, never by a host: the press began no earlier than this, on nk_ui_begin's
-       clock. A click began when the button went down, not when it came up. */
+       clock: when the last frame began, or nk_ui_input_read said that nothing waited. A click
+       began when the button went down, not when it came up. */
     double after_s;
 } NkUiEvent;
 
@@ -423,6 +424,10 @@ void nk_ui_destroy(NkUi *ui);
 void nk_ui_set_viewport(NkUi *ui, const NkUiViewport *viewport);
 void nk_ui_set_prefs(NkUi *ui, const NkUiPrefs *prefs);
 void nk_ui_push_event(NkUi *ui, const NkUiEvent *event);
+/* The host has read all the input there was at now_s, on nk_ui_begin's clock: what it pushes from
+   here on began later. A host that draws only when something changed calls it whenever it has
+   looked for input, or NK_UI_BUTTON_FINAL would date a press by a frame long past. */
+void nk_ui_input_read(NkUi *ui, double now_s);
 /* Drops every queued event, the input a screen's first frame held for its laid-out graph
    included (nk_ui_end puts that back in the queue), and a push of the right stick: a host
    that stops passing events on never hears it let go. Called between frames. */

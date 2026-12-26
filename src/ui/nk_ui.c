@@ -244,6 +244,7 @@ struct NkUi {
         bool scrim_ok;
     } backdrop;
     double now_s;
+    double input_read_s;        /* nk_ui_input_read's last */
     double frame_delta_s;       /* seconds since the previous frame; 0 on the first */
     bool frame_clock_started;
     unsigned container_depth;
@@ -759,6 +760,10 @@ void nk_ui_drop_input(NkUi *ui) {
     ui->stick_push = 0.0f;
 }
 
+void nk_ui_input_read(NkUi *ui, double now_s) {
+    if (ui != NULL && isfinite(now_s)) ui->input_read_s = now_s;
+}
+
 void nk_ui_push_event(NkUi *ui, const NkUiEvent *event) {
     bool down;
     size_t i;
@@ -803,9 +808,9 @@ void nk_ui_push_event(NkUi *ui, const NkUiEvent *event) {
     }
     ui->events[ui->event_count] = *event;
     ui->events[ui->event_count].target = 0u;   /* nk_ui's to set */
-    /* It came after the last frame began, and can have waited since: a frame that took long
-       does not make a press late. */
-    ui->events[ui->event_count].after_s = ui->now_s;
+    /* It came after the last frame began, or the host last found nothing waiting, and can have
+       waited since: a frame that took long does not make a press late. */
+    ui->events[ui->event_count].after_s = fmax(ui->now_s, ui->input_read_s);
     ++ui->event_count;
 }
 

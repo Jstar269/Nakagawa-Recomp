@@ -1426,6 +1426,17 @@ static int test_final_button_waits(void) {
     push_press(ui, true, false);
     CHECK(draw_question(ui, true, 21.5) == 30u, "after its own second it counts");
     g_question_id = 20u;
+    /* A host that draws only when something changed says how late it is without a frame. */
+    nk_ui_open_page(ui);
+    (void)draw_question(ui, true, 21.6);
+    (void)draw_question(ui, true, 21.7);
+    nk_ui_focus(ui, 20u);
+    nk_ui_input_read(ui, 22.6);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 25.0) == 0u, "no frame and no input for less than a second");
+    nk_ui_input_read(ui, 28.0);
+    push_press(ui, false, true);
+    CHECK(draw_question(ui, true, 28.1) == 20u, "after the second the first press counts");
     /* The held look says that a press counts, so an early one does not have it. */
     nk_ui_open_page(ui);
     (void)draw_question(ui, true, 31.0);

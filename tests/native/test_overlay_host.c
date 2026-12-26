@@ -556,6 +556,136 @@ static bool pad_button(SDL_JoystickID id, SDL_GamepadButton button, bool down) {
     return nk_overlay_host_event(g_host, &event);
 }
 
+static bool mouse_button(float x, float y, bool touch, bool down) {
+    SDL_Event event;
+    memset(&event, 0, sizeof(event));
+    event.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+    event.button.which = touch ? SDL_TOUCH_MOUSEID : 0;
+    event.button.button = SDL_BUTTON_LEFT;
+    event.button.down = down;
+    event.button.clicks = 1;
+    event.button.x = x;
+    event.button.y = y;
+    return nk_overlay_host_event(g_host, &event);
+}
+
+/* The presenter's passes for `ms` (gui_pause_frame): 60 a second, and the page is drawn only when
+   it is due or `input` came. Returns the frames drawn, and stops at an action. */
+static unsigned presenter_passes(unsigned ms, bool input) {
+    const Uint64 end = SDL_GetTicksNS() + (Uint64)ms * 1000000u;
+    unsigned drawn = 0u;
+    g_last.kind = NK_OVERLAY_ACT_NONE;
+    do {
+        if (nk_overlay_host_due(g_host, (double)SDL_GetTicksNS() / 1e9) || input) {
+            input = false;
+            if (draw()) ++drawn;
+            if (g_last.kind != NK_OVERLAY_ACT_NONE) break;
+        }
+        SDL_DelayNS(16000000u);
+    } while (SDL_GetTicksNS() < end);
+    return drawn;
+}
+
+/* Opens the menu and its last row, the quit question. */
+static void open_quit_question(void) {
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
+    (void)settle();
+    for (int i = 0; i < 12; ++i) {
+        (void)key(SDLK_DOWN);
+        (void)settle();
+    }
+    (void)key(SDLK_RETURN);
+    (void)presenter_passes(100u, true);
+}
+
+/* The quit question's buttons, as the pixels that change when the focus goes from one to the
+   other: a point in the right one, which quits. */
+static bool quit_button_point(float *x, float *y) {
+    int left = g_canvas.surface->w, right = -1, top = g_canvas.surface->h, bottom = -1;
+    const size_t bytes = (size_t)g_canvas.surface->w * (size_t)g_canvas.surface->h * sizeof(uint32_t);
+    uint32_t *before = (uint32_t *)malloc(bytes);
+    if (before == NULL) return false;
+    (void)settle();
+    for (int row = 0; row < g_canvas.surface->h; ++row)
+        for (int col = 0; col < g_canvas.surface->w; ++col)
+            before[row * g_canvas.surface->w + col] = pixel(&g_canvas, col, row);
+    (void)key(SDLK_RIGHT);
+    (void)settle();
+    for (int row = 0; row < g_canvas.surface->h; ++row) {
+        for (int col = 0; col < g_canvas.surface->w; ++col) {
+            if (before[row * g_canvas.surface->w + col] == pixel(&g_canvas, col, row)) continue;
+            if (col < left) left = col;
+            if (col > right) right = col;
+            if (row < top) top = row;
+            if (row > bottom) bottom = row;
+        }
+    }
+    free(before);
+    *x = (float)(right - 24);
+    *y = (float)(top + bottom) / 2.0f;
+    return right - left > 100 && bottom - top < 120;
+}
+
+/* The question's first second is a second of the clock. The page is not drawn while nothing
+   happens, and the first press after that second counts, whatever it comes from. */
+static void test_the_quit_question_waits_by_the_clock(void) {
+    enum { TOUCH, CLICK, KEYBOARD, CONTROLLER, KINDS };
+    static const char *const names[KINDS] = {"touch", "a click", "keyboard", "controller"};
+    SDL_JoystickID id = 0;
+    SDL_Gamepad *pad = NULL;
+    float x = 0.0f, y = 0.0f;
+    char what[160];
+    CHECK(canvas_make(&g_canvas, 1280, 800), "quit: a canvas");
+    open_quit_question();
+    CHECK(quit_button_point(&x, &y), "quit: the question's buttons are found");
+    nk_overlay_host_close(g_host);
+    if (SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        id = attach_pad("Overlay Pad", 0x045e, 0x028e);
+        pad = id ? SDL_OpenGamepad(id) : NULL;
+    }
+    for (int kind = 0; kind < KINDS; ++kind) {
+        if (kind == CONTROLLER && pad == NULL) {
+            printf("SKIP quit question by controller: no virtual pad here\n");
+            continue;
+        }
+        for (int late = 0; late <= 1; ++late) {
+            const bool pointer = kind == TOUCH || kind == CLICK;
+            unsigned idle;
+            open_quit_question();
+            if (!pointer) {
+                /* The focus goes there at once, and the press comes when it is time. */
+                if (kind == KEYBOARD) (void)key(SDLK_RIGHT);
+                else (void)(pad_button(id, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, true) |
+                            pad_button(id, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, false));
+                (void)presenter_passes(60u, true);
+            }
+            if (late) {
+                (void)presenter_passes(1200u, false);
+                idle = presenter_passes(kind == TOUCH ? 4000u : 1500u, false);
+                snprintf(what, sizeof what, "quit: nothing is drawn while nobody does anything (%s)", names[kind]);
+                CHECK(idle == 0u, what);
+            }
+            if (pointer) {
+                (void)mouse_button(x, y, kind == TOUCH, true);
+                (void)presenter_passes(40u, true);
+                (void)mouse_button(x, y, kind == TOUCH, false);
+            } else if (kind == KEYBOARD) {
+                (void)key(SDLK_RETURN);
+            } else {
+                (void)pad_button(id, SDL_GAMEPAD_BUTTON_SOUTH, true);
+                (void)pad_button(id, SDL_GAMEPAD_BUTTON_SOUTH, false);
+            }
+            (void)presenter_passes(150u, true);
+            snprintf(what, sizeof what, late ? "quit: the first press after the second quits (%s)"
+                                             : "quit: a press in the first second does not (%s)", names[kind]);
+            CHECK((g_last.kind == NK_OVERLAY_ACT_QUIT) == (late != 0), what);
+            nk_overlay_host_close(g_host);
+        }
+    }
+    if (pad != NULL) SDL_CloseGamepad(pad);
+    if (id != 0) SDL_DetachVirtualJoystick(id);
+}
+
 /* Whether the open page comes to rest and nothing makes it due again for longer than the 400 ms
    before a held direction repeats. */
 static bool stays_at_rest(void) {
@@ -1219,6 +1349,7 @@ int main(int argc, char **argv) {
     test_a_replaced_remote_is_not_heard();
     test_reduce_motion_follows_the_player();
     test_canvas_composes_fewer_pixels();
+    test_the_quit_question_waits_by_the_clock();
     {
         /* #4027: the pages above, for a Latin title, never needed the Japanese face, so it was
            never read: the host holds every other face's bytes and not its. */
