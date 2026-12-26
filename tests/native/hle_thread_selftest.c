@@ -114,6 +114,7 @@ instrumentation is this test's protection against the historical RAM runaway."
 #include <process.h>
 #include <windows.h>          /* the Win32-only fixtures: CreateProcessW respawn, the FindFirstFileW
                                  error classifier, the junction, GetModuleFileNameA */
+#include <winioctl.h>         /* FSCTL_SET_SPARSE: sched.c's lean windows.h leaves it out */
 #else
 #include <arpa/inet.h>
 #include <errno.h>
@@ -327,7 +328,7 @@ extern unsigned long sr_hle_test_data_walk_calls(void);
 extern unsigned long long sr_hle_test_data_scan_names(void);
 extern unsigned long long sr_hle_test_data_scan_probes(void);
 extern int sr_hle_test_data_loose_refusal(void);
-extern void sr_hle_test_data_fail_final_path(int fail);
+extern void sr_hle_test_data_fail_final_path(int whose);
 extern int sr_hle_test_data_final_path_inside(const wchar_t *root, const wchar_t *final);
 extern unsigned long long nk_xb_test_lazy_path_calls(void);
 extern void nk_xb_test_reset_lazy_path_calls(void);
@@ -10191,6 +10192,8 @@ static void test_ms0_unified_namespace(void) {
  * A host that cannot make a junction reports the link cases as a named SKIP. */
 extern void sr_hle_test_set_rename_after_check(void (*hook)(void *), void *ctx);
 extern int sr_hle_test_rename_leaf_ok(const wchar_t *leaf);
+extern void sr_hle_test_rename_faults(int wait_fails, int grow_check, int leaf_alloc_fails);
+extern unsigned sr_hle_test_renames_kept(int reset);
 
 typedef struct {
     char real[512], moved[512], outside[512];
@@ -10631,6 +10634,56 @@ static void test_ms0_rename_long_source(void) {
         *sep = L'\0';
     }
     RemoveDirectoryW(root);
+    hle_test_setenv("SR_MEMSTICK", save_ms);
+    free(save_ms);
+}
+
+/* #4487: host faults inside the rename. Each is refused with 0x80010005 and leaves both files as
+ * they were: a final path (the source's, then the destination folder's) that grows between its two
+ * queries, and a leaf check without its scratch buffer. A rename whose end cannot be awaited keeps
+ * its buffers, counted; after four no further rename is started, so the kept memory is bounded. */
+static void test_ms0_rename_host_faults(void) {
+    static const char ms_root[] = HLE_BUILD_ROOT "/hle_ms0_rename_faults";
+    static const struct { int grow_check, leaf_alloc_fails; const char *what; } faults[] = {
+        { 1, 0, "#4487 a source path that grows between its queries is refused, both files intact" },
+        { 2, 0, "#4487 a folder path that grows between its queries is refused, both files intact" },
+        { 0, 1, "#4487 a leaf check without memory is refused, both files intact" },
+    };
+    const char *old_ms = getenv("SR_MEMSTICK");
+    char *save_ms = old_ms ? (char *)malloc(strlen(old_ms) + 1u) : NULL;
+    if (save_ms) memcpy(save_ms, old_ms, strlen(old_ms) + 1u);
+    ms0rn_rmtree(ms_root);
+    nk_platform_mkdir_p(ms_root);
+    hle_test_setenv("SR_MEMSTICK", ms_root);
+    sr_hle_init();
+    ms0rn_put_guest("ms0:/FROM.BIN", "from");
+    ms0rn_put_guest("ms0:/TO.BIN", "to");
+    for (size_t i = 0; i < sizeof(faults) / sizeof(faults[0]); i++) {
+        sr_hle_test_rename_faults(0, faults[i].grow_check, faults[i].leaf_alloc_fails);
+        uint32_t rc = ms0rn_rename("ms0:/FROM.BIN", "ms0:/TO.BIN");
+        sr_hle_test_rename_faults(0, 0, 0);
+        expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/FROM.BIN", "from") &&
+                   ms0rn_has_guest("ms0:/TO.BIN", "to"), faults[i].what);
+    }
+    expect(sr_hle_test_renames_kept(1) == 0u, "#4487 a rename that ends keeps no buffer");
+    for (unsigned i = 1; i <= 6u; i++) {
+        sr_hle_test_rename_faults(1, 0, 0);
+        uint32_t rc = ms0rn_rename("ms0:/FROM.BIN", "ms0:/TO.BIN");
+        sr_hle_test_rename_faults(0, 0, 0);
+        expect(rc == 0x80010005u && ms0rn_has_guest("ms0:/FROM.BIN", "from") &&
+                   ms0rn_has_guest("ms0:/TO.BIN", "to"),
+               "#4487 a rename whose end cannot be awaited is a host error, both files intact");
+        expect(sr_hle_test_renames_kept(0) == (i < 4u ? i : 4u),
+               "#4487 the kept buffers are counted and stop at the bound");
+    }
+    expect(ms0rn_rename("ms0:/FROM.BIN", "ms0:/TO.BIN") == 0x80010005u &&
+               ms0rn_has_guest("ms0:/FROM.BIN", "from"),
+           "#4487 at the bound no further rename is started");
+    (void)sr_hle_test_renames_kept(1);
+    expect(ms0rn_rename("ms0:/FROM.BIN", "ms0:/TO.BIN") == 0u && ms0rn_gone_guest("ms0:/FROM.BIN") &&
+               ms0rn_has_guest("ms0:/TO.BIN", "from"),
+           "#4487 the same rename succeeds without a fault");
+    ms0rn_rmtree(ms_root);
     hle_test_setenv("SR_MEMSTICK", save_ms);
     free(save_ms);
 }
@@ -31488,18 +31541,27 @@ static int hle_scratch_root(char *out, size_t capacity) {
     return 1;
 }
 
+static int hle_loose_fits(int written, size_t capacity) {
+    return written >= 0 && (size_t)written < capacity;
+}
+
+/* `tail` under a fixture's root; 0 when it does not fit, so no fixture step runs on a cut path. */
+static int hle_fixture_path(char *out, size_t capacity, const char *root, const char *tail) {
+    return hle_loose_fits(snprintf(out, capacity, "%s%s", root, tail), capacity);
+}
+
 static int hle_archive_fixture_make(char *root, size_t root_capacity) {
     char scratch[MAX_PATH];
     if (!hle_scratch_root(scratch, sizeof(scratch))) return 0;
     hle_make_directory(HLE_BUILD_ROOT);
-    snprintf(root, root_capacity, "%s/archive_vfs_%lu", scratch,
-              (unsigned long)getpid());
-    if (!hle_make_directory(root)) return 0;
-    char dir[3][MAX_PATH];
-    snprintf(dir[0], sizeof(dir[0]), "%s/data", root);
-    snprintf(dir[1], sizeof(dir[1]), "%s/data/menu", root);
-    snprintf(dir[2], sizeof(dir[2]), "%s/data/sound", root);
-    for (size_t i = 0; i < 3; i++) if (!hle_make_directory(dir[i])) return 0;
+    if (!hle_loose_fits(snprintf(root, root_capacity, "%s/archive_vfs_%lu", scratch,
+                                 (unsigned long)getpid()), root_capacity) ||
+        !hle_make_directory(root)) return 0;
+    static const char *const dirs[] = { "/data", "/data/menu", "/data/sound" };
+    for (size_t i = 0; i < 3; i++) {
+        char dir[MAX_PATH];
+        if (!hle_fixture_path(dir, sizeof(dir), root, dirs[i]) || !hle_make_directory(dir)) return 0;
+    }
     static const uint8_t archived[] = "archive-only";
     static const uint8_t overridden[] = "archive-override";
     static const uint8_t sound[] = "archive-sound";
@@ -31511,10 +31573,10 @@ static int hle_archive_fixture_make(char *root, size_t root_capacity) {
         { "data/menu/nested/child.bin", child, sizeof(child) - 1u }
     };
     char archive_path[MAX_PATH];
-    snprintf(archive_path, sizeof(archive_path), "%s/assets.xb", root);
-    if (!hle_xb_write(archive_path, entries, sizeof(entries) / sizeof(entries[0]))) return 0;
     char loose_path[MAX_PATH];
-    snprintf(loose_path, sizeof(loose_path), "%s/data/menu/overridden.to", root);
+    if (!hle_fixture_path(archive_path, sizeof(archive_path), root, "/assets.xb") ||
+        !hle_fixture_path(loose_path, sizeof(loose_path), root, "/data/menu/overridden.to") ||
+        !hle_xb_write(archive_path, entries, sizeof(entries) / sizeof(entries[0]))) return 0;
     FILE *loose = fopen(loose_path, "wb");
     if (!loose) return 0;
     fputs("loose-override", loose);
@@ -31523,13 +31585,13 @@ static int hle_archive_fixture_make(char *root, size_t root_capacity) {
 }
 
 static void hle_archive_fixture_remove(const char *root) {
+    static const char *const files[] = { "/assets.xb", "/data/menu/overridden.to" };
+    static const char *const dirs[] = { "/data/menu", "/data/sound", "/data", "" };
     char path[MAX_PATH];
-    snprintf(path, sizeof(path), "%s/assets.xb", root); nk_remove_utf8(path);
-    snprintf(path, sizeof(path), "%s/data/menu/overridden.to", root); nk_remove_utf8(path);
-    snprintf(path, sizeof(path), "%s/data/menu", root); rmdir(path);
-    snprintf(path, sizeof(path), "%s/data/sound", root); rmdir(path);
-    snprintf(path, sizeof(path), "%s/data", root); rmdir(path);
-    rmdir(root);
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
+        if (hle_fixture_path(path, sizeof(path), root, files[i])) nk_remove_utf8(path);
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+        if (hle_fixture_path(path, sizeof(path), root, dirs[i])) rmdir(path);
 }
 
 static uint32_t hle_archive_set_path(CpuState *cpu, uint32_t address, const char *path) {
@@ -31614,6 +31676,32 @@ static void test_direct_xb_read_precedence_and_listing(void) {
     expect(sr_hle_test_io_close(&cpu) == 0u, "the loose override descriptor closes");
 
     static const uint32_t stat_addr = 0x09107000u;
+    /* A "." part names the folder it stands in, on every host: it neither hides a loose file nor
+     * turns a missing one into an I/O error. */
+    static const struct { const char *path; int found; const char *what; } dotted[] = {
+        { "disc0:/PSP_GAME/USRDIR/./data/menu/overridden.to", 1,
+          "a loose file opens and stats with a leading . part" },
+        { "disc0:/PSP_GAME/USRDIR/data/./menu/overridden.to", 1,
+          "a loose file opens and stats with a . part in the middle" },
+        { "disc0:/PSP_GAME/USRDIR/data/menu/./overridden.to", 1,
+          "a loose file opens and stats with a . part before its name" },
+        { "disc0:/PSP_GAME/USRDIR/./data/menu/absent.to", 0,
+          "a missing file with a . part is not found" },
+    };
+    for (size_t i = 0; i < sizeof(dotted) / sizeof(dotted[0]); i++) {
+        fd = disc_route_open(&cpu, dotted[i].path);
+        const int opened = fd >= 3u && fd < 64u;
+        if (opened) {
+            memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = fd;
+            sr_hle_test_io_close(&cpu);
+        }
+        hle_archive_set_path(&cpu, 0x09105000u, dotted[i].path); cpu.r[5] = stat_addr;
+        const uint32_t stat_result = sr_hle_test_io_getstat(&cpu);
+        expect(dotted[i].found
+                   ? opened && stat_result == 0u && MEM_R32(stat_addr + 8u) == 14u
+                   : fd == 0x80010002u && stat_result == 0x80010002u, dotted[i].what);
+    }
+
     hle_archive_set_path(&cpu, 0x09105000u, archive_path); cpu.r[5] = stat_addr;
     expect(sr_hle_test_io_getstat(&cpu) == 0u &&
                MEM_R32(stat_addr + 8u) == 12u,
@@ -31638,24 +31726,24 @@ static void test_direct_xb_read_precedence_and_listing(void) {
     hle_archive_fixture_remove(root);
 }
 
-/* #3744: a loose read on Windows judges the opened handle's final path, not only the last part of
- * the name. A junction planted in a middle folder of the loose data root after the index is built
- * leads to a file outside the root; the read is refused on the loose-override error path
+/* #3744, #4465: a loose read judges the opened file, not only the last part of its name: Windows by
+ * the handle's final path, POSIX by opening the path one part at a time without following a link.
+ * A link (a junction on Windows) planted in a middle folder of the loose data root after the index
+ * is built leads to a file outside the root; the read is refused on the loose-override error path
  * (0x80010005) and the outside bytes never reach the guest, while an ordinary nested loose file
  * still reads. The outside folder is a sibling whose name starts with the root's name (<root>2), so
  * only the separator after the root's last part tells them apart. A data root given in another
  * case, and one reached through a junction, keep working. A final path that cannot be read is
- * refused as unverified, not as outside. The POSIX leg is unchanged by this fix, so the case is
- * Windows-only and reports a named skip elsewhere. */
+ * refused as unverified, not as outside (Windows: POSIX asks for none). A regular file that stands
+ * where the path needs a folder is a missing loose file, so the archive member still opens. */
+#define SR_DATA_TEST_LOOSE_REFUSED_NOT_REGULAR 1
 #define SR_DATA_TEST_LOOSE_REFUSED_UNVERIFIED 2
 #define SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE    3
-#ifdef _WIN32
-static int hle_loose_fits(int written, size_t capacity) {
-    return written >= 0 && (size_t)written < capacity;
-}
-
-/* 1 made, 0 when mklink /J fails (a host capability), -1 when the command does not fit. */
+#define SR_DATA_TEST_LOOSE_REFUSED_ROOT_UNVERIFIED 4
+/* 1 made, 0 when mklink /J fails (a host capability), -1 when the command does not fit or left
+ * no link although it succeeded, which is a failure of the case and never a skip. */
 static int hle_loose_junction(const char *link, const char *target) {
+#ifdef _WIN32
     char l[MAX_PATH], t[MAX_PATH], cmd[3 * MAX_PATH];
     if (!hle_loose_fits(snprintf(l, sizeof(l), "%s", link), sizeof(l)) ||
         !hle_loose_fits(snprintf(t, sizeof(t), "%s", target), sizeof(t))) return -1;
@@ -31663,7 +31751,21 @@ static int hle_loose_junction(const char *link, const char *target) {
     for (char *p = t; *p; p++) if (*p == '/') *p = '\\';
     if (!hle_loose_fits(snprintf(cmd, sizeof(cmd), "cmd /c mklink /J \"%s\" \"%s\" >nul 2>&1", l, t),
                         sizeof(cmd))) return -1;
-    return system(cmd) == 0 && !nk_platform_path_missing(link);
+    if (system(cmd) != 0) return 0;
+    return nk_platform_path_missing(link) ? -1 : 1;
+#else
+    return symlink(target, link) == 0;
+#endif
+}
+
+/* Removes the link itself, never its target. */
+static void hle_loose_unlink(const char *link) {
+#ifdef _WIN32
+    rmdir(link);
+#else
+    struct stat st;
+    if (lstat(link, &st) == 0 && S_ISLNK(st.st_mode)) unlink(link);
+#endif
 }
 
 static int hle_loose_write(const char *path, const char *text) {
@@ -31687,16 +31789,47 @@ static uint32_t hle_loose_read(CpuState *cpu, const char *guest, char *out, size
     sr_hle_test_io_close(cpu);
     return fd;
 }
+
+static uint32_t hle_archive_route_stat_result(const char *path, uint32_t *size_out);
+static int hle_data_stderr_capture_begin(FILE **capture, int *saved_fd);
+static size_t hle_data_stderr_capture_end(FILE *capture, int saved_fd, char *output,
+                                          size_t output_size);
+
+/* One read, or one stat when `out` is NULL, with what it wrote to stderr. */
+static uint32_t hle_loose_logged(CpuState *cpu, const char *guest, char *out, size_t capacity,
+                                 char *log, size_t log_size) {
+    FILE *capture = NULL;
+    int saved_stderr = -1;
+    uint32_t size = 0;
+    log[0] = '\0';
+    const int capturing = hle_data_stderr_capture_begin(&capture, &saved_stderr);
+    uint32_t result = out ? hle_loose_read(cpu, guest, out, capacity)
+                          : hle_archive_route_stat_result(guest, &size);
+    if (capturing) (void)hle_data_stderr_capture_end(capture, saved_stderr, log, log_size);
+    expect(capturing, "the refusal's log lines can be captured");
+    fputs(log, stderr);
+    return result;
+}
+
+/* A link in the place of a file itself, not of a folder on the way: to `file` on POSIX; on Windows
+ * a junction to `folder`, because a link to a file needs a privilege there. */
+static int hle_loose_link_in_file_place(const char *link, const char *file, const char *folder) {
+#ifdef _WIN32
+    (void)file;
+    return hle_loose_junction(link, folder);
+#else
+    (void)folder;
+    return hle_loose_junction(link, file);
 #endif
+}
 
 static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
-#ifdef _WIN32
     static const char *const nested_guest = "disc0:/PSP_GAME/USRDIR/data/sound/theme.bin";
     static const char *const planted_guest = "disc0:/PSP_GAME/USRDIR/data/menu/nested/child.bin";
     CpuState cpu;
     char root[MAX_PATH] = "", scratch[MAX_PATH] = "", sibling[MAX_PATH] = "", alias[MAX_PATH] = "";
     char other_case[MAX_PATH] = "", link[MAX_PATH] = "", sound[MAX_PATH] = "";
-    char sibling_file[MAX_PATH] = "", got[80];
+    char sibling_file[MAX_PATH] = "", got[80], log[1024];
     char *last = NULL;
     const unsigned long pid = (unsigned long)getpid();
     reset_fixture();
@@ -31732,6 +31865,9 @@ static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
         "a nested loose file reads under a data root reached through a junction"
     };
     for (int pass = 0; pass < 3; pass++) {
+#ifndef _WIN32
+        if (pass == 1) continue; /* another case names another folder here */
+#endif
         const char *data_root = pass == 0 ? root : pass == 1 ? other_case : alias;
         if (pass == 2 && hle_loose_junction(alias, root) != 1) {
             expect(0, "the root junction was made (the host made the mid-root one)");
@@ -31744,10 +31880,25 @@ static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
         uint32_t fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
         expect(fd >= 3u && fd < 64u && strcmp(got, "loose-sound") == 0, roots_used[pass]);
         expect(sr_hle_test_data_loose_refusal() == 0, "a checked loose read records no refusal");
+#ifdef _WIN32
+        /* A final path that cannot be read is a refusal of its own, with the same guest result,
+         * whether the data root's query fails or only the file's does (#4483). */
+        for (int whose = 1; whose <= 2; whose++) {
+            sr_hle_test_data_fail_final_path(whose);
+            fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
+            sr_hle_test_data_fail_final_path(0);
+            expect(fd == 0x80010005u && got[0] == '\0',
+                   "a loose read whose final path cannot be read is refused");
+            expect(sr_hle_test_data_loose_refusal() ==
+                       (whose == 1 ? SR_DATA_TEST_LOOSE_REFUSED_ROOT_UNVERIFIED
+                                   : SR_DATA_TEST_LOOSE_REFUSED_UNVERIFIED),
+                   "an unread final path is refused as unverified, and names whose it was");
+        }
+#endif
         /* Planted after READY: the walk refuses a reparse point, the read must as well. */
         int planted = hle_loose_junction(link, sibling);
         if (planted < 0) {
-            expect(0, "the mid-root junction command fits");
+            expect(0, "the mid-root junction command fits and leaves a link");
             break;
         }
         if (planted == 0) {
@@ -31763,15 +31914,37 @@ static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
         expect(got[0] == '\0', "no byte of the <root>2 file reaches the guest");
         expect(sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE,
                "the <root>2 file is refused as outside the root");
-        rmdir(link);
-        /* A final path that cannot be read is a refusal of its own, with the same guest result. */
-        sr_hle_test_data_fail_final_path(1);
+        hle_loose_unlink(link);
+        expect(hle_loose_write(link, "file"), "a file stands where the member's folder would");
+        fd = hle_loose_read(&cpu, planted_guest, got, sizeof(got));
+        expect(fd >= 3u && fd < 64u && strcmp(got, "archive-child") == 0,
+               "a file in a folder's place is no loose override; the archive member opens");
+        nk_remove_utf8(link);
+        /* docs/ARCHIVE_VFS.md: a folder in a loose file's place is refused, and stderr says so. */
+        fd = hle_loose_logged(&cpu, "disc0:/PSP_GAME/USRDIR/data/sound", NULL, 0u, log, sizeof(log));
+        expect(fd == 0x80010005u && strstr(log, "LOOSE_DATA_NOT_REGULAR") != NULL &&
+                   sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_NOT_REGULAR,
+               "a loose folder is refused as not a regular file, by name in the log");
+        expect(nk_remove_utf8(sound) == 0 &&
+                   hle_loose_link_in_file_place(sound, sibling_file, sibling) == 1,
+               "a link took the nested loose file's own place");
+        fd = hle_loose_logged(&cpu, nested_guest, got, sizeof(got), log, sizeof(log));
+        expect(fd == 0x80010005u && got[0] == '\0' &&
+                   strstr(log, "LOOSE_DATA_OUTSIDE_ROOT") != NULL &&
+                   sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE,
+               "a link in a loose file's own place is refused and gives no outside byte");
+        hle_loose_unlink(sound);
+        expect(hle_loose_write(sound, "loose-sound"), "the nested loose file replaced the link");
+#ifndef _WIN32
+        /* A FIFO in the file's place is refused at once; the open does not wait for a writer. */
+        expect(nk_remove_utf8(sound) == 0 && mkfifo(sound, 0600) == 0, "the planted FIFO was made");
         fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
-        sr_hle_test_data_fail_final_path(0);
-        expect(fd == 0x80010005u && got[0] == '\0',
-               "a loose read whose final path cannot be read is refused");
-        expect(sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_UNVERIFIED,
-               "a final path that cannot be read is refused as unverified, not as outside");
+        expect(fd == 0x80010005u &&
+                   sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_NOT_REGULAR,
+               "a FIFO in a loose file's place is refused as not a regular file");
+        expect(unlink(sound) == 0 && hle_loose_write(sound, "loose-sound"),
+               "the nested loose file was put back");
+#endif
         expect(!nk_platform_path_missing(sibling_file), "the <root>2 file is left in place");
         fd = hle_loose_read(&cpu, nested_guest, got, sizeof(got));
         expect(fd >= 3u && fd < 64u && strcmp(got, "loose-sound") == 0,
@@ -31782,15 +31955,169 @@ static void test_direct_xb_loose_read_refuses_mid_root_junction(void) {
 cleanup:
     hle_test_setenv("SR_DATAROOT", NULL);
     sr_hle_test_data_reset(0);
-    if (link[0]) rmdir(link);
-    if (alias[0]) rmdir(alias);
+    if (link[0]) hle_loose_unlink(link);
+    if (alias[0]) hle_loose_unlink(alias);
     if (sibling_file[0]) nk_remove_utf8(sibling_file);
     if (sibling[0]) rmdir(sibling);
     if (sound[0]) nk_remove_utf8(sound);
     if (made_root) hle_archive_fixture_remove(root);
+}
+
+static char *hle_archive_route_env_copy(const char *value);
+static void hle_archive_route_set_env(const char *name, const char *value);
+
+/* Grow a file past what a guest size can say, without writing its bytes. */
+static int hle_loose_grow_past_guest_limit(const char *path) {
+#ifdef _WIN32
+    LARGE_INTEGER end;
+    DWORD unused = 0;
+    end.QuadPart = 0x100000000ll;
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    /* A file system without sparse files only takes the space instead. */
+    (void)DeviceIoControl(h, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &unused, NULL);
+    int ok = SetFilePointerEx(h, end, NULL, FILE_BEGIN) && SetEndOfFile(h);
+    return CloseHandle(h) && ok;
 #else
-    fprintf(stderr, "SKIP: LOOSE_DATA_MID_JUNCTION: Windows final-path check (#3744); POSIX leg unchanged\n");
+    return truncate(path, (off_t)0x100000000ll) == 0;
 #endif
+}
+
+/* #4465: a file served from the index is opened by the same rule. The index is built over an
+ * extracted tree (a primary root and a loose-content root above it); then a folder of each is moved
+ * away and a link to a folder outside, with a file of the same name, takes its place. Neither the
+ * open nor the stat may reach the outside file, and the real folder works again once it is back.
+ * The same holds for a link in the file's own place. An indexed file that has grown past the guest
+ * size limit is refused with a log line that says so. */
+static void test_indexed_read_refuses_link_planted_after_index(void) {
+    static const struct { const char *folder, *guest, *text, *what; } cases[2] = {
+        { "primary/data/sound", "disc0:/PSP_GAME/USRDIR/data/sound/theme.bin", "primary-sound",
+          "an indexed file of the primary root" },
+        { "data/music", "disc0:/PSP_GAME/USRDIR/data/music/theme.bin", "content-music",
+          "an indexed file of a loose-content root" },
+    };
+    CpuState cpu;
+    char scratch[MAX_PATH] = "", base[MAX_PATH] = "", root[MAX_PATH] = "", outside[MAX_PATH] = "";
+    char primary[MAX_PATH] = "", binding[MAX_PATH + 16] = "", outside_file[MAX_PATH] = "", got[80];
+    char log[1024], cause[32];
+    char folder[2][MAX_PATH] = { "", "" }, moved[2][MAX_PATH] = { "", "" }, file[2][MAX_PATH] = { "", "" };
+    const char *old_value = getenv("SR_LOOSE_CONTENT_ROOTS");
+    char *old_loose = hle_archive_route_env_copy(old_value);
+    reset_fixture();
+    sr_hle_init();
+    int ok = hle_scratch_root(scratch, sizeof(scratch)) &&
+        hle_loose_fits(snprintf(base, sizeof(base), "%s/indexed_link_%lu", scratch,
+                                (unsigned long)getpid()), sizeof(base)) &&
+        hle_loose_fits(snprintf(root, sizeof(root), "%s/USRDIR", base), sizeof(root)) &&
+        hle_loose_fits(snprintf(primary, sizeof(primary), "%s/primary", root), sizeof(primary)) &&
+        hle_loose_fits(snprintf(outside, sizeof(outside), "%s/outside", base), sizeof(outside)) &&
+        hle_loose_fits(snprintf(outside_file, sizeof(outside_file), "%s/theme.bin", outside),
+                       sizeof(outside_file)) &&
+        hle_loose_fits(snprintf(binding, sizeof(binding), "%s\t\t10\n", root), sizeof(binding)) &&
+        hle_make_directory(outside) && hle_loose_write(outside_file, "outside-bytes");
+    for (int i = 0; ok && i < 2; i++) {
+        ok = hle_loose_fits(snprintf(folder[i], sizeof(folder[i]), "%s/%s", root, cases[i].folder),
+                            sizeof(folder[i])) &&
+             hle_loose_fits(snprintf(moved[i], sizeof(moved[i]), "%s/moved%d", base, i),
+                            sizeof(moved[i])) &&
+             hle_loose_fits(snprintf(file[i], sizeof(file[i]), "%s/theme.bin", folder[i]),
+                            sizeof(file[i])) &&
+             hle_make_directory(folder[i]) && hle_loose_write(file[i], cases[i].text);
+    }
+    expect(ok, "the indexed-link fixture paths fit and were created");
+    if (ok) {
+        hle_test_setenv("SR_DATAROOT", primary);
+        hle_test_setenv("SR_LOOSE_CONTENT_ROOTS", binding);
+        sr_hle_test_data_reset(0);
+        expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY,
+               "the extracted tree and its loose-content root reach READY");
+    }
+    for (int i = 0; ok && i < 2; i++) {
+        uint32_t size = 0;
+        uint32_t fd = hle_loose_read(&cpu, cases[i].guest, got, sizeof(got));
+        expect(fd >= 3u && fd < 64u && strcmp(got, cases[i].text) == 0, cases[i].what);
+        expect(hle_archive_route_stat_result(cases[i].guest, &size) == 0u &&
+                   size == strlen(cases[i].text), "an indexed file's stat gives its size");
+        expect(nk_rename_utf8(folder[i], moved[i]) == 0, "the indexed folder was moved away");
+        int planted = hle_loose_junction(folder[i], outside);
+        if (planted == 0 && i == 0) {
+            fprintf(stderr, "SKIP: INDEXED_DATA_MID_JUNCTION: this host cannot make a junction (mklink /J)\n");
+            expect(nk_rename_utf8(moved[i], folder[i]) == 0, "the indexed folder was moved back");
+            break;
+        }
+        expect(planted == 1, "the link took the indexed folder's place");
+        fd = hle_loose_read(&cpu, cases[i].guest, got, sizeof(got));
+        expect(fd == 0x80010005u && got[0] == '\0',
+               "an indexed read through a planted link is refused and gives no outside byte");
+        expect(sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE,
+               "the indexed read is refused as outside the root");
+        fd = hle_loose_logged(&cpu, cases[i].guest, NULL, 0u, log, sizeof(log));
+        expect(fd == 0x80010005u && strstr(log, "indexed asset is refused for disc0:"),
+               "an indexed stat through a planted link is refused, by name in the log");
+        hle_loose_unlink(folder[i]);
+        fd = hle_loose_logged(&cpu, cases[i].guest, got, sizeof(got), log, sizeof(log));
+        snprintf(cause, sizeof(cause), "(errno=%d)", ENOENT);
+        expect(fd == 0x80010002u && strstr(log, cause),
+               "an indexed file whose folder is gone is still a missing file, and the log says why");
+        expect(nk_rename_utf8(moved[i], folder[i]) == 0, "the indexed folder was moved back");
+        fd = hle_loose_read(&cpu, cases[i].guest, got, sizeof(got));
+        expect(fd >= 3u && fd < 64u && strcmp(got, cases[i].text) == 0,
+               "the indexed file reads again once its folder is back");
+        expect(nk_remove_utf8(file[i]) == 0 &&
+                   hle_loose_link_in_file_place(file[i], outside_file, outside) == 1,
+               "a link took the indexed file's own place");
+        fd = hle_loose_read(&cpu, cases[i].guest, got, sizeof(got));
+        expect(fd == 0x80010005u && got[0] == '\0' &&
+                   sr_hle_test_data_loose_refusal() == SR_DATA_TEST_LOOSE_REFUSED_OUTSIDE,
+               "a link in an indexed file's own place is refused and gives no outside byte");
+        expect(hle_archive_route_stat_result(cases[i].guest, &size) == 0x80010005u,
+               "an indexed stat of a link in the file's own place is refused");
+        hle_loose_unlink(file[i]);
+#ifdef _WIN32
+        /* Another program holds the file without sharing it: the log carries that failure's
+         * errno, not one an earlier call left. */
+        expect(hle_loose_write(file[i], cases[i].text), "the indexed file replaced the link");
+        HANDLE held = CreateFileA(file[i], GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+        expect(held != INVALID_HANDLE_VALUE, "the indexed file is held without sharing");
+        snprintf(cause, sizeof(cause), "(errno=%d)", EACCES);
+        fd = hle_loose_logged(&cpu, cases[i].guest, got, sizeof(got), log, sizeof(log));
+        expect(fd == 0x80010002u && strstr(log, cause),
+               "an open of an indexed file another program holds logs its own errno");
+        fd = hle_loose_logged(&cpu, cases[i].guest, NULL, 0u, log, sizeof(log));
+        expect(fd == 0x80010002u && strstr(log, cause),
+               "a stat of an indexed file another program holds logs its own errno");
+        if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+#endif
+        expect(hle_loose_write(file[i], cases[i].text) && hle_loose_grow_past_guest_limit(file[i]),
+               "the indexed file grew past the guest size limit");
+        fd = hle_loose_logged(&cpu, cases[i].guest, got, sizeof(got), log, sizeof(log));
+        expect(fd == 0x80010005u && got[0] == '\0' &&
+                   strstr(log, "indexed asset size is unavailable or exceeds guest limit for disc0:"),
+               "an indexed file above the guest size limit is refused and named as such in the log");
+        fd = hle_loose_logged(&cpu, cases[i].guest, NULL, 0u, log, sizeof(log));
+        expect(fd == 0x80010005u &&
+                   strstr(log, "indexed asset size is unavailable or exceeds guest limit for disc0:"),
+               "a stat of an indexed file above the guest size limit names it the same way");
+        expect(hle_loose_write(file[i], cases[i].text), "the indexed file was put back");
+    }
+    hle_test_setenv("SR_DATAROOT", NULL);
+    hle_archive_route_set_env("SR_LOOSE_CONTENT_ROOTS", old_loose);
+    free(old_loose);
+    sr_hle_test_data_reset(0);
+    for (int i = 0; i < 2; i++) {
+        if (file[i][0]) nk_remove_utf8(file[i]);
+        if (folder[i][0]) rmdir(folder[i]);
+    }
+    static const char *const left[] = { "/USRDIR/primary/data", "/USRDIR/primary", "/USRDIR/data",
+                                        "/USRDIR" };
+    if (outside_file[0]) nk_remove_utf8(outside_file);
+    if (outside[0]) rmdir(outside);
+    for (size_t i = 0; base[0] && i < sizeof(left) / sizeof(left[0]); i++) {
+        char path[MAX_PATH + 32];
+        snprintf(path, sizeof(path), "%s%s", base, left[i]);
+        rmdir(path);
+    }
+    if (base[0]) rmdir(base);
 }
 
 /* #3744: the containment rule on two final paths, as GetFinalPathNameByHandleW gives them (both
@@ -31816,7 +32143,7 @@ static void test_loose_final_path_containment_rule(void) {
         expect(sr_hle_test_data_final_path_inside(cases[i].root, cases[i].final) == cases[i].inside,
                cases[i].what);
 #else
-    fprintf(stderr, "SKIP: LOOSE_DATA_CONTAINMENT_RULE: Windows final-path check (#3744); POSIX leg unchanged\n");
+    fprintf(stderr, "SKIP: LOOSE_DATA_CONTAINMENT_RULE: Windows final-path check (#3744); POSIX compares no path\n");
 #endif
 }
 
@@ -33377,6 +33704,75 @@ static void test_archive_discovery_parallel_open_keeps_order(void) {
     rmdir(good);
     rmdir(bad);
     rmdir(base);
+}
+
+/* 2c-ter. #4820: the walk of an extracted tree checks that each file can be opened before it
+ * publishes the index. Windows does those opens side by side after the walk, for the same reason as
+ * 2c-bis. Every file is still opened once, and one that cannot be opened still refuses the index. */
+static void test_loose_walk_checks_files_side_by_side(void) {
+    enum { LOOSE_FILES = 64 };
+    char scratch[MAX_PATH] = "", base[MAX_PATH] = "", path[MAX_PATH];
+    int made = hle_scratch_root(scratch, sizeof scratch) &&
+        hle_loose_fits(snprintf(base, sizeof base, "%s/loose_parallel_%lu", scratch,
+                                (unsigned long)getpid()), sizeof base);
+    for (unsigned i = 0; made && i < LOOSE_FILES; i++) {
+        char tail[40], body[32];
+        snprintf(tail, sizeof tail, "/data/p%u", i % 4u);
+        made = hle_fixture_path(path, sizeof path, base, tail) && hle_make_directory(path);
+        snprintf(tail, sizeof tail, "/data/p%u/f%03u.to", i % 4u, i);
+        snprintf(body, sizeof body, "loose-%03u", i);
+        made = made && hle_fixture_path(path, sizeof path, base, tail) && hle_loose_write(path, body);
+    }
+    expect(made, "the many-file loose tree was created");
+    static const struct { int threads, no_helpers; const char *name; } modes[] = {
+        { 4, 0, "4 threads" }, { 1, 0, "one at a time" }, { 4, 1, "4 threads, no helper started" },
+    };
+    for (size_t m = 0; made && m < sizeof modes / sizeof modes[0]; m++) {
+        char what[160];
+        prewarm_env_restore();
+        hle_test_setenv("SR_DATAROOT", base);
+        sr_hle_test_data_reset(0);
+        sr_hle_test_data_archive_open_pace(3);
+        sr_hle_test_data_archive_open_threads(modes[m].threads, 0);
+        sr_hle_test_data_archive_open_faults(modes[m].no_helpers);
+        snprintf(what, sizeof what, "%s: a loose tree of 64 files reaches READY", modes[m].name);
+        expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_READY &&
+                   sr_hle_test_data_entry_count() == LOOSE_FILES, what);
+        snprintf(what, sizeof what, "%s: each loose file is opened once", modes[m].name);
+        expect(sr_hle_test_data_scan_probes() == LOOSE_FILES, what);
+#ifdef _WIN32
+        bool parallel = modes[m].threads > 1 && !modes[m].no_helpers;
+        snprintf(what, sizeof what, "%s: the walk's opens overlap only with helpers", modes[m].name);
+        expect(parallel ? sr_hle_test_data_archive_opens_peak() >= 2
+                        : sr_hle_test_data_archive_opens_peak() == 1, what);
+#endif
+        snprintf(what, sizeof what, "%s: the first and last loose files are served", modes[m].name);
+        expect(hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p0/f000.to", "loose-000") &&
+                   hle_archive_route_file_matches("disc0:/PSP_GAME/USRDIR/data/p3/f063.to",
+                                                  "loose-063"), what);
+    }
+#ifdef _WIN32
+    /* A file another program holds without sharing cannot be opened. */
+    if (made && hle_fixture_path(path, sizeof path, base, "/data/p1/f033.to")) {
+        HANDLE held = CreateFileA(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+        expect(held != INVALID_HANDLE_VALUE, "one loose file is held without sharing");
+        sr_hle_test_data_reset(0);
+        sr_hle_test_data_archive_open_threads(4, 0);
+        expect(sr_host_data_prepare() == SR_DATA_TEST_STATE_FAILED,
+               "one loose file among 64 that cannot be opened refuses the whole index");
+        if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+    }
+#endif
+    prewarm_env_restore();
+    sr_hle_test_data_reset(0);
+    for (unsigned i = 0; base[0] && i < LOOSE_FILES; i++) {
+        char tail[40];
+        snprintf(tail, sizeof tail, "/data/p%u/f%03u.to", i % 4u, i);
+        if (hle_fixture_path(path, sizeof path, base, tail)) nk_remove_utf8(path);
+    }
+    static const char *const dirs[] = { "/data/p0", "/data/p1", "/data/p2", "/data/p3", "/data", "" };
+    for (size_t i = 0; base[0] && i < sizeof dirs / sizeof dirs[0]; i++)
+        if (hle_fixture_path(path, sizeof path, base, dirs[i])) rmdir(path);
 }
 
 /* 2d. A directory that vanishes between archive discovery pushing it and opening it (a
@@ -88187,6 +88583,7 @@ static int hle_selftest_main(int argc, char **argv) {
 
     if (argc > 1 && strcmp(argv[1], "--parallel-archive-discovery") == 0) {
         test_archive_discovery_parallel_open_keeps_order();
+        test_loose_walk_checks_files_side_by_side();
         fprintf(stderr, "parallel-archive-discovery: %d checks, %d failures\n", s_checks, s_failures);
         free(g_mem_base);
         return s_failures ? 1 : 0;
@@ -88521,6 +88918,7 @@ static int hle_selftest_main(int argc, char **argv) {
 #ifdef _WIN32
     test_ms0_rename_open_handle();
     test_ms0_rename_long_source();
+    test_ms0_rename_host_faults();
 #endif
 #ifndef _WIN32
     test_posix_host_path_components();
@@ -88860,10 +89258,12 @@ static int hle_selftest_main(int argc, char **argv) {
     test_disc_route_serves_archive_and_loose_content_in_one_namespace();
     test_archive_discovery_skips_unpack_folders_only();
     test_archive_discovery_parallel_open_keeps_order();
+    test_loose_walk_checks_files_side_by_side();
     test_archive_discovery_walks_past_a_vanished_directory();
     test_primary_extracted_archive_duplicates_match_main();
     test_direct_xb_read_precedence_and_listing();
     test_direct_xb_loose_read_refuses_mid_root_junction();
+    test_indexed_read_refuses_link_planted_after_index();
     test_loose_final_path_containment_rule();
     test_direct_xb_malformed_archive_fails_closed();
     test_direct_xb_many_members_skip_loose_walk();

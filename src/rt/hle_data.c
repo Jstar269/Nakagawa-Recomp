@@ -259,18 +259,19 @@ static unsigned long s_data_test_builds_after_guest; /* attempts after guest sta
  * host filesystem and the machine's load, so a load-sensitive scaling bound is a
  * flaky correctness gate rather than a scaling proof. */
 static unsigned long long s_data_test_scan_names;    /* directory entries read */
-static unsigned long long s_data_test_scan_probes;   /* per-file metadata opens */
+static atomic_ullong s_data_test_scan_probes;        /* per-file readability opens, on any thread */
 static int s_data_test_guest_started;
 static int s_data_test_pace_ms;                      /* per-directory pacing hook */
 /* Archive discovery calls this with each directory it is about to open, so a test can
  * remove one between the walk pushing it and opening it, as a concurrent delete would. */
 static void (*s_data_test_archive_walk_hook)(const wchar_t *dir);
-/* The Windows loose read's last refusal (#3744), so a test can tell a file proven outside the
- * root from one whose final path could not be read; and a switch that makes that query fail. */
+/* The loose read's last refusal (#3744), so a test can tell a file proven outside the root
+ * from one whose final path could not be read; and the Windows queries of that path to fail
+ * (SR_DATA_FINAL_PATH_*, #4483). */
 static int s_data_test_loose_refusal;
 static int s_data_test_fail_final_path;
-/* Windows archive discovery's opens (#4813): a pause inside each open, so a test can see
- * opens overlap, and the most opens seen in flight at once. */
+/* The Windows opens of archive discovery (#4813) and of the walk's readability check (#4820): a
+ * pause inside each open, so a test can see opens overlap, and the most seen in flight at once. */
 #ifdef _WIN32
 static int s_data_test_open_pace_ms;
 static volatile LONG s_data_test_opens_active;
@@ -609,6 +610,106 @@ static int data_walk_push(DataWalkDir **stack, size_t *count, size_t *capacity,
     return 1;
 }
 
+#ifdef _WIN32
+#define DATA_OPEN_THREADS_MAX 16u
+
+/* The threads to open `count` files on (nk_platform_file_open_threads). */
+static size_t data_open_threads(size_t count) {
+    size_t threads = nk_platform_file_open_threads(count, DATA_OPEN_THREADS_MAX);
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_data_test_open_threads > 0) threads = (size_t)s_data_test_open_threads;
+#endif
+    return threads;
+}
+
+static void data_open_all(size_t count, size_t threads, void (*open_one)(void *ctx, size_t slot),
+                          void *ctx) {
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (s_data_test_fail_helper_start) threads = 1u;
+#endif
+    size_t started = nk_platform_run_slots(count, threads, open_one, ctx);
+#ifdef SR_HLE_THREAD_SELFTEST
+    s_data_test_helpers_started = (long)started;
+#else
+    (void)started;
+#endif
+}
+
+#ifdef SR_HLE_THREAD_SELFTEST
+static void data_test_open_enter(void) {
+    LONG active = InterlockedIncrement(&s_data_test_opens_active);
+    for (LONG peak = InterlockedCompareExchange(&s_data_test_opens_peak, 0, 0); active > peak;
+         peak = InterlockedCompareExchange(&s_data_test_opens_peak, 0, 0)) {
+        if (InterlockedCompareExchange(&s_data_test_opens_peak, active, peak) == peak) break;
+    }
+    if (s_data_test_open_pace_ms > 0) sr_host_sleep_ms(s_data_test_open_pace_ms);
+}
+static void data_test_open_leave(void) { InterlockedDecrement(&s_data_test_opens_active); }
+#endif
+
+/* The regular files a walk found, opened once each before the index is published so that one the
+ * guest could not open refuses the whole index. They are opened together after the walk: one at a
+ * time, a tree of thousands of files Defender has no verdict for costs about 10 ms each (#4820). */
+typedef struct {
+    wchar_t **paths;
+    DWORD *errors;
+    size_t count, capacity;
+} DataProbeList;
+
+static int data_probe_push(DataProbeList *list, wchar_t *path) {
+    if (list->count == list->capacity) {
+        size_t next = list->capacity ? list->capacity * 2u : 64u;
+        if (next > SIZE_MAX / sizeof(*list->paths) || next < list->capacity) return 0;
+        wchar_t **grown = (wchar_t **)realloc(list->paths, next * sizeof(*grown));
+        if (!grown) return 0;
+        list->paths = grown;
+        list->capacity = next;
+    }
+    list->paths[list->count++] = path;
+    return 1;
+}
+
+static void data_probe_one(void *ctx, size_t slot) {
+    DataProbeList *list = (DataProbeList *)ctx;
+#ifdef SR_HLE_THREAD_SELFTEST
+    data_test_open_enter();
+    atomic_fetch_add_explicit(&s_data_test_scan_probes, 1u, memory_order_relaxed);
+#endif
+    HANDLE probe = CreateFileW(list->paths[slot], GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    list->errors[slot] = probe == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+    if (probe != INVALID_HANDLE_VALUE) CloseHandle(probe);
+#ifdef SR_HLE_THREAD_SELFTEST
+    data_test_open_leave();
+#endif
+}
+
+/* 1 when every listed file opened. */
+static int data_probe_all(DataProbeList *list) {
+    if (list->count == 0u) return 1;
+    list->errors = (DWORD *)calloc(list->count, sizeof(*list->errors));
+    if (!list->errors) {
+        fprintf(stderr, "host_data: readability-check allocation failed\n");
+        return 0;
+    }
+    data_open_all(list->count, data_open_threads(list->count), data_probe_one, list);
+    for (size_t i = 0; i < list->count; i++) {
+        if (list->errors[i] == ERROR_SUCCESS) continue;
+        fprintf(stderr, "host_data: indexed file readability check failed (entry=%zu error=%lu)\n",
+                i, list->errors[i]);
+        return 0;
+    }
+    return 1;
+}
+
+static void data_probe_free(DataProbeList *list) {
+    for (size_t i = 0; i < list->count; i++) free(list->paths[i]);
+    free(list->paths);
+    free(list->errors);
+}
+#endif
+
 static int data_loose_path_excluded(const char *relative,
                                    const char exclude_paths[][241],
                                    size_t exclude_count) {
@@ -654,6 +755,7 @@ static int data_walk(const wchar_t *root, const char *mount,
     }
 
     int ok = 1;
+    DataProbeList probes = {0};
     while (ok && stack_count != 0u) {
         DataWalkDir current = stack[--stack_count];
 #ifdef SR_HLE_THREAD_SELFTEST
@@ -723,23 +825,14 @@ static int data_walk(const wchar_t *root, const char *mount,
                 } else if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
                     fprintf(stderr, "host_data: refusing reparse-point file\n");
                     ok = 0;
+                } else if (!sr_wide_to_utf8_alloc(child_host, &host_utf8)) {
+                    fprintf(stderr, "host_data: host-path conversion failed during enumeration\n");
+                    ok = 0;
+                } else if (!data_probe_push(&probes, child_host)) {
+                    fprintf(stderr, "host_data: readability-check allocation failed\n");
+                    ok = 0;
                 } else {
-#ifdef SR_HLE_THREAD_SELFTEST
-                    s_data_test_scan_probes++;
-#endif
-                    HANDLE probe = CreateFileW(child_host, GENERIC_READ,
-                                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-                    DWORD probe_error = probe == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-                    if (probe != INVALID_HANDLE_VALUE) CloseHandle(probe);
-                    if (probe == INVALID_HANDLE_VALUE) {
-                        fprintf(stderr, "host_data: indexed file readability check failed (entry=%zu error=%lu)\n",
-                                index->count, probe_error);
-                        ok = 0;
-                    } else if (!sr_wide_to_utf8_alloc(child_host, &host_utf8)) {
-                        fprintf(stderr, "host_data: host-path conversion failed during enumeration\n");
-                        ok = 0;
-                    }
+                    child_host = NULL;
                 }
                 if (ok && host_utf8) {
                     int variant = -1;
@@ -790,6 +883,8 @@ static int data_walk(const wchar_t *root, const char *mount,
         free(pending.rel);
     }
     free(stack);
+    if (ok) ok = data_probe_all(&probes);
+    data_probe_free(&probes);
     return ok;
 }
 #elif defined(SR_CD_BACKEND_3DS)
@@ -1062,60 +1157,33 @@ static int archive_unpack_folder_skipped(const wchar_t *child) {
  * discovery opens the archives on several threads (8 threads: 2.4 ms each, 16: 1.5 ms)
  * and then mounts them on this thread in the sorted order, one by one, exactly as the
  * single-threaded loop did: the index, its precedence and the refusal on a bad archive
- * are the same (#4813). Below ARCHIVE_OPEN_PARALLEL_MIN archives a thread costs more than
- * it saves. From the first archive in sorted order whose parallel open failed, every
+ * are the same (#4813). From the first archive in sorted order whose parallel open failed, every
  * archive opened ahead of it is closed and the rest are mounted one at a time as the loop
  * before #4813 did, holding only the earlier mounts. If instead adding an opened archive
  * to the index failed, the index may have grown before the failure, so it is emptied and
  * every archive is mounted again by that loop from the first. Either way a failure that
  * came only from several parses holding memory at once does not refuse an archive set
  * that loop accepted, and a bad archive fails again and is refused with the same message. */
-#define ARCHIVE_OPEN_PARALLEL_MIN 32u
-#define ARCHIVE_OPEN_THREADS_MAX 16u
-
 typedef struct {
     const ArchiveCandidate *candidates;
-    size_t count;
     NkXbArchive *archives;
     NkResult *results;
-    volatile LONG next;
 } ArchiveOpenJob;
 
-static NkResult archive_open_one(const char *path, NkXbArchive *archive) {
+static void archive_open_one(void *ctx, size_t slot) {
+    ArchiveOpenJob *job = (ArchiveOpenJob *)ctx;
 #ifdef SR_HLE_THREAD_SELFTEST
-    LONG active = InterlockedIncrement(&s_data_test_opens_active);
-    for (LONG peak = InterlockedCompareExchange(&s_data_test_opens_peak, 0, 0); active > peak;
-         peak = InterlockedCompareExchange(&s_data_test_opens_peak, 0, 0)) {
-        if (InterlockedCompareExchange(&s_data_test_opens_peak, active, peak) == peak) break;
+    if (s_data_test_fail_parallel_open > 0 && slot + 1u == (size_t)s_data_test_fail_parallel_open) {
+        job->results[slot] = NK_ERROR_OUT_OF_MEMORY;
+        return;
     }
-    if (s_data_test_open_pace_ms > 0) sr_host_sleep_ms(s_data_test_open_pace_ms);
+    data_test_open_enter();
 #endif
-    NkResult result = nk_xb_open_file_lazy(path, false, NULL, archive, NULL, 0);
+    job->results[slot] = nk_xb_open_file_lazy(job->candidates[slot].path, false, NULL,
+                                              &job->archives[slot], NULL, 0);
 #ifdef SR_HLE_THREAD_SELFTEST
-    InterlockedDecrement(&s_data_test_opens_active);
+    data_test_open_leave();
 #endif
-    return result;
-}
-
-static void archive_open_drain(ArchiveOpenJob *job) {
-    for (;;) {
-        LONG claimed = InterlockedIncrement(&job->next) - 1;
-        if (claimed < 0 || (size_t)claimed >= job->count) return;
-#ifdef SR_HLE_THREAD_SELFTEST
-        if (s_data_test_fail_parallel_open == claimed + 1) {
-            job->results[claimed] = NK_ERROR_OUT_OF_MEMORY;
-            continue;
-        }
-#endif
-        job->results[claimed] =
-            archive_open_one(job->candidates[claimed].path, &job->archives[claimed]);
-    }
-}
-
-/* _beginthreadex, not CreateThread: the opens run C runtime file and allocation code. */
-static unsigned __stdcall archive_open_worker(void *arg) {
-    archive_open_drain((ArchiveOpenJob *)arg);
-    return 0u;
 }
 
 #ifdef SR_HLE_THREAD_SELFTEST
@@ -1135,42 +1203,18 @@ static void archive_test_note_takeover(const SrArchiveVfs *vfs, const NkXbArchiv
  * mount). Every archive opened and not mounted is closed. */
 static int archive_mount_parallel(SrArchiveVfs *vfs, const ArchiveCandidate *candidates,
                                   size_t count) {
-    if (count < ARCHIVE_OPEN_PARALLEL_MIN || count > (size_t)LONG_MAX) return -1;
     if (vfs->mount_count != 0u || vfs->index_count != 0u) return -1;
-    DWORD processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    size_t threads = processors > 1u ? (size_t)processors : 1u;
-    if (threads > ARCHIVE_OPEN_THREADS_MAX) threads = ARCHIVE_OPEN_THREADS_MAX;
-    if (threads > count / 4u) threads = count / 4u;
-#ifdef SR_HLE_THREAD_SELFTEST
-    if (s_data_test_open_threads > 0) threads = (size_t)s_data_test_open_threads;
-    if (threads > ARCHIVE_OPEN_THREADS_MAX) threads = ARCHIVE_OPEN_THREADS_MAX;
-#endif
+    size_t threads = data_open_threads(count);
     if (threads < 2u) return -1;
     NkXbArchive *archives = (NkXbArchive *)calloc(count, sizeof(*archives));
     NkResult *results = (NkResult *)calloc(count, sizeof(*results));
-    HANDLE handles[ARCHIVE_OPEN_THREADS_MAX];
     if (!archives || !results) {
         free(archives);
         free(results);
         return -1;
     }
-    ArchiveOpenJob job = { candidates, count, archives, results, 0 };
-    size_t started = 0;
-    for (size_t i = 0; i + 1u < threads; i++) {
-        uintptr_t handle = 0;
-#ifdef SR_HLE_THREAD_SELFTEST
-        if (!s_data_test_fail_helper_start)
-#endif
-            handle = _beginthreadex(NULL, 0u, archive_open_worker, &job, 0u, NULL);
-        if (!handle) break;   /* fewer helpers: this thread drains the rest */
-        handles[started++] = (HANDLE)handle;
-    }
-    archive_open_drain(&job);
-    if (started) WaitForMultipleObjects((DWORD)started, handles, TRUE, INFINITE);
-    for (size_t i = 0; i < started; i++) CloseHandle(handles[i]);
-#ifdef SR_HLE_THREAD_SELFTEST
-    s_data_test_helpers_started = (long)started;
-#endif
+    ArchiveOpenJob job = { candidates, archives, results };
+    data_open_all(count, threads, archive_open_one, &job);
     size_t first_failed = 0;
     int mount_failed = 0;
     for (; first_failed < count; first_failed++) {
@@ -1796,20 +1840,42 @@ char *data_loose_path_alloc(const char *root_utf8, const char *key) {
     return path;
 }
 
-#ifdef _WIN32
-/* Why the Windows loose read refused an opened file; each has its own named stderr line. */
+/* What opening one file of a data root gave. The two failures are apart because an indexed
+ * file the host merely could not open may still come from the disc; a refused one may not. */
+enum {
+    SR_DATA_OPEN_NO_SIZE = -3, /* its size could not be read or is above the guest limit; refused */
+    SR_DATA_OPEN_FAILED = -2,  /* the host could not open it */
+    SR_DATA_OPEN_REFUSED = -1, /* not a file of the root that the guest may read */
+    SR_DATA_OPEN_MISSING = 0,
+    SR_DATA_OPEN_OK = 1
+};
+
+#ifndef SR_CD_BACKEND_3DS
+/* Why a read refused a file of a data root; each has its own named stderr line. */
 enum {
     SR_DATA_LOOSE_REFUSED_NONE = 0,
     SR_DATA_LOOSE_REFUSED_NOT_REGULAR = 1,
-    SR_DATA_LOOSE_REFUSED_UNVERIFIED = 2,
-    SR_DATA_LOOSE_REFUSED_OUTSIDE = 3
+    SR_DATA_LOOSE_REFUSED_UNVERIFIED = 2,      /* the file's final path could not be read */
+    SR_DATA_LOOSE_REFUSED_OUTSIDE = 3,
+    SR_DATA_LOOSE_REFUSED_ROOT_UNVERIFIED = 4  /* the data root's could not */
 };
+#endif
 
-/* The handle's final path, links and junctions resolved (malloc'd), or NULL. The size is asked
- * first, so a long path is read whole, never judged on a truncated prefix. */
-static wchar_t *data_handle_final_path_alloc(HANDLE h) {
+#ifdef _WIN32
+/* Whose final path is asked for. */
+enum { SR_DATA_FINAL_PATH_ROOT = 1, SR_DATA_FINAL_PATH_FILE = 2 };
+
+/* The handle's final path, links and junctions resolved (malloc'd), or NULL with the thread's
+ * last error set. The size is asked first, so a long path is read whole, never judged on a
+ * truncated prefix. */
+static wchar_t *data_handle_final_path_alloc(HANDLE h, int whose) {
 #ifdef SR_HLE_THREAD_SELFTEST
-    if (s_data_test_fail_final_path) return NULL;
+    if (s_data_test_fail_final_path & whose) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return NULL;
+    }
+#else
+    (void)whose;
 #endif
     const DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
     DWORD need = GetFinalPathNameByHandleW(h, NULL, 0, flags);
@@ -1833,9 +1899,13 @@ static wchar_t *data_root_final_path_alloc(const char *root_utf8) {
                            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
     free(wide);
     if (h == INVALID_HANDLE_VALUE) return NULL;
-    wchar_t *root = data_handle_final_path_alloc(h);
+    wchar_t *root = data_handle_final_path_alloc(h, SR_DATA_FINAL_PATH_ROOT);
+    DWORD error = GetLastError();
     CloseHandle(h);
-    if (!root) return NULL;
+    if (!root) {
+        SetLastError(error);
+        return NULL;
+    }
     size_t n = wcslen(root);
     while (n > 0 && root[n - 1u] == L'\\') root[--n] = L'\0';
     return root;
@@ -1853,28 +1923,64 @@ static int data_final_path_inside(const wchar_t *root, const wchar_t *final) {
     return wmemcmp(final, root, n) == 0 && final[n] == L'\\';
 }
 
-static int data_loose_file_open_at(const char *root_utf8, const char *key,
-                                   FILE **file_out, uint32_t *size_out) {
-    if (file_out) *file_out = NULL;
-    if (size_out) *size_out = 0;
-    if (!root_utf8 || !key || !key[0]) return 0;
-    char *path = data_loose_path_alloc(root_utf8, key);
-    if (!path) return -1;
-    wchar_t *wide = NULL;
-    if (!sr_wide_path_alloc(path, &wide)) {
-        free(path);
-        return -1;
+/* What the refusal lines say of the volume an open file is on: its file system's name, and that
+ * it is a network share. The final paths themselves can hold a person's name, so they are not
+ * logged. */
+static const char *data_handle_volume(HANDLE h, char out[96]) {
+    wchar_t wide[MAX_PATH + 1] = L"";
+    char name[64] = "unknown";
+    FILE_REMOTE_PROTOCOL_INFO remote;
+    if (GetVolumeInformationByHandleW(h, NULL, 0, NULL, NULL, NULL, wide, MAX_PATH + 1) && wide[0]) {
+        size_t n = 0;
+        for (; wide[n] && n + 1u < sizeof(name); n++)
+            name[n] = wide[n] >= 0x20 && wide[n] < 0x7f ? (char)wide[n] : '?';
+        name[n] = '\0';
     }
-    free(path);
+    int is_remote = GetFileInformationByHandleEx(h, FileRemoteProtocolInfo, &remote, sizeof(remote));
+    snprintf(out, 96, "file system %s%s", name, is_remote ? ", network share" : "");
+    return out;
+}
+
+/* The Win32 calls below leave errno alone, and the callers' failure lines print it. */
+static int data_errno_from_win32(DWORD error) {
+    switch (error) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND: return ENOENT;
+    case ERROR_ACCESS_DENIED:
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION: return EACCES;
+    case ERROR_TOO_MANY_OPEN_FILES: return EMFILE;
+    default: return EIO;
+    }
+}
+
+/* Open `path`, a name under `root_utf8`, for reading: the file the opened handle names must lie
+ * in the root. */
+static int data_file_open_below(const char *root_utf8, const char *path,
+                                FILE **file_out, uint32_t *size_out) {
+    wchar_t *wide = NULL;
+    if (!sr_wide_path_alloc(path, &wide)) return SR_DATA_OPEN_FAILED;
     WIN32_FILE_ATTRIBUTE_DATA attributes;
     if (!GetFileAttributesExW(wide, GetFileExInfoStandard, &attributes)) {
+        const DWORD error = GetLastError();
         free(wide);
-        return 0;
+        errno = data_errno_from_win32(error);
+        return SR_DATA_OPEN_MISSING;
     }
-    if ((attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-        (attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    if (attributes.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        const int is_link = (attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
         free(wide);
-        return -1;
+#ifdef SR_HLE_THREAD_SELFTEST
+        s_data_test_loose_refusal = is_link ? SR_DATA_LOOSE_REFUSED_OUTSIDE
+                                            : SR_DATA_LOOSE_REFUSED_NOT_REGULAR;
+#endif
+        fputs(is_link
+                  ? "host_data: LOOSE_DATA_OUTSIDE_ROOT: a link or other reparse point stands in a "
+                    "loose file's place; refused\n"
+                  : "host_data: LOOSE_DATA_NOT_REGULAR: a loose file is not a regular disk file; "
+                    "refused\n",
+              stderr);
+        return SR_DATA_OPEN_REFUSED;
     }
     /* The name check above sees only the last part. A link in a middle folder is judged on the
      * opened handle: its final path must lie inside the root's final path (#3744). */
@@ -1882,10 +1988,15 @@ static int data_loose_file_open_at(const char *root_utf8, const char *key,
                            OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                            NULL);
+    const DWORD open_error = h == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
     free(wide);
-    if (h == INVALID_HANDLE_VALUE) return -1;
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = data_errno_from_win32(open_error);
+        return SR_DATA_OPEN_FAILED;
+    }
     BY_HANDLE_FILE_INFORMATION info;
     wchar_t *root = NULL, *final = NULL;
+    char volume[96];
     int refusal = SR_DATA_LOOSE_REFUSED_NONE;
     if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) ||
         (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -1893,15 +2004,20 @@ static int data_loose_file_open_at(const char *root_utf8, const char *key,
         fputs("host_data: LOOSE_DATA_NOT_REGULAR: a loose file is not a regular disk file; refused\n",
               stderr);
     } else if (!(root = data_root_final_path_alloc(root_utf8)) ||
-               !(final = data_handle_final_path_alloc(h))) {
-        /* Could not check is not proof of outside: its own line, the same fail-closed result. */
-        refusal = SR_DATA_LOOSE_REFUSED_UNVERIFIED;
-        fputs("host_data: LOOSE_DATA_PATH_UNVERIFIED: the final path of a loose file or of its data "
-              "root could not be read; refused\n", stderr);
+               !(final = data_handle_final_path_alloc(h, SR_DATA_FINAL_PATH_FILE))) {
+        /* Could not check is not proof of outside: its own line, the same fail-closed result. On a
+         * share this is an account that may read the file but not ask a folder above it for its
+         * name (GetFinalPathNameByHandleW asks for each one over SMB). */
+        DWORD error = GetLastError();
+        refusal = root ? SR_DATA_LOOSE_REFUSED_UNVERIFIED : SR_DATA_LOOSE_REFUSED_ROOT_UNVERIFIED;
+        fprintf(stderr, "host_data: LOOSE_DATA_PATH_UNVERIFIED: the final path of %s could not be "
+                        "read (error=%lu, %s); refused\n",
+                root ? "a loose file" : "a loose file's data root", error,
+                data_handle_volume(h, volume));
     } else if (!data_final_path_inside(root, final)) {
         refusal = SR_DATA_LOOSE_REFUSED_OUTSIDE;
-        fputs("host_data: LOOSE_DATA_OUTSIDE_ROOT: a loose file's final path is not inside its data "
-              "root; refused\n", stderr);
+        fprintf(stderr, "host_data: LOOSE_DATA_OUTSIDE_ROOT: a loose file's final path is not inside "
+                        "its data root (%s); refused\n", data_handle_volume(h, volume));
     }
     free(root);
     free(final);
@@ -1910,72 +2026,160 @@ static int data_loose_file_open_at(const char *root_utf8, const char *key,
 #endif
     if (refusal != SR_DATA_LOOSE_REFUSED_NONE) {
         CloseHandle(h);
-        return -1;
+        return SR_DATA_OPEN_REFUSED;
     }
     /* The handle checked is the one read: no second open by name. */
     int fd = _open_osfhandle((intptr_t)h, _O_RDONLY | _O_BINARY);
     if (fd < 0) {
         CloseHandle(h);
-        return -1;
+        return SR_DATA_OPEN_FAILED;
     }
     FILE *file = _fdopen(fd, "rb");
     if (!file) {
         _close(fd);
-        return -1;
+        return SR_DATA_OPEN_FAILED;
     }
     uint32_t size = 0;
     if (!sr_stream_size_u32(file, &size)) {
         fclose(file);
-        return -1;
+        return SR_DATA_OPEN_NO_SIZE;
     }
     if (file_out) *file_out = file;
     else fclose(file);
     if (size_out) *size_out = size;
-    return 1;
+    return SR_DATA_OPEN_OK;
 }
 #elif defined(SR_CD_BACKEND_3DS)
-static int data_loose_file_open_at(const char *root_utf8, const char *key,
-                                   FILE **file_out, uint32_t *size_out) {
-    (void)root_utf8; (void)key;
-    if (file_out) *file_out = NULL;
-    if (size_out) *size_out = 0;
+static int data_file_open_below(const char *root_utf8, const char *path,
+                                FILE **file_out, uint32_t *size_out) {
+    (void)root_utf8; (void)path; (void)file_out; (void)size_out;
     fputs("LITE_LOOSE_DATA_OPEN_UNAVAILABLE: contained host open unavailable\n", stderr);
-    return -1;
+    return SR_DATA_OPEN_REFUSED;
 }
-#else /* !_WIN32: the same open, refusing directories and symlinks ------------- */
-static int data_loose_file_open_at(const char *root_utf8, const char *key,
-                                   FILE **file_out, uint32_t *size_out) {
-    if (file_out) *file_out = NULL;
-    if (size_out) *size_out = 0;
-    if (!root_utf8 || !key || !key[0]) return 0;
-    char *path = data_loose_path_alloc(root_utf8, key);
-    if (!path) return -1;
-    /* Open first and judge the opened file: O_NOFOLLOW refuses a symlink (ELOOP), fstat
-     * refuses a directory or special file, so no check can be raced by a path swap. */
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    int open_errno = errno;
-    free(path);
-    if (fd < 0) return (open_errno == ENOENT || open_errno == ENOTDIR) ? 0 : -1;
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        close(fd);
-        return -1;
+#else /* !_WIN32: the same rule, kept by opening one part of the path at a time ------------- */
+static int data_loose_refuse(int refusal) {
+#ifdef SR_HLE_THREAD_SELFTEST
+    s_data_test_loose_refusal = refusal;
+#endif
+    fputs(refusal == SR_DATA_LOOSE_REFUSED_OUTSIDE
+              ? "host_data: LOOSE_DATA_OUTSIDE_ROOT: a symbolic link stands in a loose file's path "
+                "below its data root; refused\n"
+              : "host_data: LOOSE_DATA_NOT_REGULAR: a loose file is not a regular disk file; refused\n",
+          stderr);
+    return SR_DATA_OPEN_REFUSED;
+}
+
+/* Open `path`, a name under `root_utf8`, for reading. Every part below the root is opened from
+ * the folder before it without following a link, and the last one is judged on the descriptor
+ * that is read, so no part is resolved a second time (#4465). The root may itself be reached
+ * through a link: the operator chose it. */
+static int data_file_open_below(const char *root_utf8, const char *path,
+                                FILE **file_out, uint32_t *size_out) {
+    size_t root_len = strlen(root_utf8);
+    if (strncmp(path, root_utf8, root_len) != 0) return SR_DATA_OPEN_REFUSED;
+    char *parts = sr_asset_index_strdup(path + root_len);
+    if (!parts) return SR_DATA_OPEN_FAILED;
+    int fd = open(root_utf8, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int result = SR_DATA_OPEN_OK;
+    if (fd < 0) result = errno == ENOENT ? SR_DATA_OPEN_MISSING : SR_DATA_OPEN_FAILED;
+    char *part = parts + strspn(parts, "/");
+    if (result == SR_DATA_OPEN_OK && !*part) result = SR_DATA_OPEN_MISSING;
+    while (result == SR_DATA_OPEN_OK && *part) {
+        char *end = part + strcspn(part, "/");
+        char *next = end + strspn(end, "/");
+        *end = '\0';
+        /* "." names the folder already open, as Windows reads it; it is no link. */
+        if (!strcmp(part, ".")) {
+            part = next;
+            continue;
+        }
+        if (!strcmp(part, "..")) {
+            result = data_loose_refuse(SR_DATA_LOOSE_REFUSED_OUTSIDE);
+            break;
+        }
+        /* O_NONBLOCK: a planted FIFO is refused below instead of holding the open. */
+        int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (*next ? O_DIRECTORY : O_NONBLOCK);
+        int child = openat(fd, part, flags);
+        if (child < 0) {
+            int open_errno = errno;
+            struct stat st;
+            result = SR_DATA_OPEN_FAILED;
+            if (open_errno == ENOENT) {
+                result = SR_DATA_OPEN_MISSING;
+            } else if (open_errno == ELOOP || open_errno == ENOTDIR) {
+                /* Nothing was opened; this only tells a link from a file that stands where the
+                 * path needs a folder, which is a missing file. */
+                result = fstatat(fd, part, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode)
+                    ? data_loose_refuse(SR_DATA_LOOSE_REFUSED_OUTSIDE) : SR_DATA_OPEN_MISSING;
+            }
+        } else {
+            close(fd);
+            fd = child;
+        }
+        part = next;
     }
+    free(parts);
+    struct stat st;
+    if (result == SR_DATA_OPEN_OK && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)))
+        result = data_loose_refuse(SR_DATA_LOOSE_REFUSED_NOT_REGULAR);
+    if (result != SR_DATA_OPEN_OK) {
+        if (fd >= 0) close(fd);
+        return result;
+    }
+#ifdef SR_HLE_THREAD_SELFTEST
+    s_data_test_loose_refusal = SR_DATA_LOOSE_REFUSED_NONE;
+#endif
     FILE *file = fdopen(fd, "rb");
     if (!file) {
         close(fd);
-        return -1;
+        return SR_DATA_OPEN_FAILED;
     }
-    if (!sr_stream_size_u32(file, size_out)) {
+    uint32_t size = 0;
+    if (!sr_stream_size_u32(file, &size)) {
         fclose(file);
-        if (size_out) *size_out = 0;
-        return -1;
+        return SR_DATA_OPEN_NO_SIZE;
     }
     if (file_out) *file_out = file;
     else fclose(file);
-    return 1;
+    if (size_out) *size_out = size;
+    return SR_DATA_OPEN_OK;
 }
 #endif /* _WIN32 */
+
+static int data_loose_file_open_at(const char *root_utf8, const char *key,
+                                   FILE **file_out, uint32_t *size_out) {
+    if (!root_utf8 || !key || !key[0]) return SR_DATA_OPEN_MISSING;
+    char *path = data_loose_path_alloc(root_utf8, key);
+    if (!path) return SR_DATA_OPEN_FAILED;
+    int result = data_file_open_below(root_utf8, path, file_out, size_out);
+    free(path);
+    return result;
+}
+
+/* The indexed file opened under the root it was found in, by the same rule: a link planted after
+ * the index was built is refused, not followed (#4465). */
+int data_indexed_file_open(const SrAssetIndexEntry *entry, FILE **file_out,
+                           uint32_t *size_out, int *refused_out) {
+    if (file_out) *file_out = NULL;
+    if (size_out) *size_out = 0;
+    if (refused_out) *refused_out = 0;
+    const char *root = entry
+        ? data_index_root_for_precedence(entry->precedence, s_data_root_utf8) : NULL;
+    if (!root || !entry->host) return 0;
+    int result = data_file_open_below(root, entry->host, file_out, size_out);
+    if (refused_out)
+        *refused_out = result == SR_DATA_OPEN_REFUSED ? SR_DATA_REFUSED_FILE
+                     : result == SR_DATA_OPEN_NO_SIZE ? SR_DATA_REFUSED_SIZE : 0;
+    return result == SR_DATA_OPEN_OK;
+}
+
+/* The guest log line for a refused indexed file, one for open and stat. No errno: a refusal is a
+ * decision, not a failed call. */
+void data_indexed_refusal_log(const char *path, int refused) {
+    nk_guest_log(refused == SR_DATA_REFUSED_SIZE
+                     ? "host_data: indexed asset size is unavailable or exceeds guest limit for %s\n"
+                     : "host_data: indexed asset is refused for %s\n", path);
+}
 
 static const char *data_loose_key_for_mount(const char *key, const char *mount) {
     if (!key || !mount) return NULL;
@@ -2108,7 +2312,9 @@ int sr_host_data_prepare(void) {
         sr_archive_vfs_destroy(&s_archive_vfs);
         sr_archive_vfs_init(&s_archive_vfs);
         SR_DATA_TEST_PHASE_START(phase_started);
-        walk_ok = data_walk(root_wide, "", NULL, NULL, 0u, &temporary, 0u);
+        /* The root the indexed reads are checked against. */
+        walk_ok = sr_wide_to_utf8_alloc(root_wide, &s_data_root_utf8) &&
+                  data_walk(root_wide, "", NULL, NULL, 0u, &temporary, 0u);
         SR_DATA_TEST_PHASE_STOP(SR_DATA_TEST_PHASE_PRIMARY_WALK, phase_started);
         if (walk_ok) {
             primary_count = temporary.count;
@@ -2171,6 +2377,8 @@ int sr_host_data_prepare(void) {
         fprintf(stderr, "host_data: failed to publish finalized index\n");
         sr_asset_index_destroy(&temporary);
         sr_archive_vfs_destroy(&s_archive_vfs);
+        free(s_data_root_utf8);
+        s_data_root_utf8 = NULL;
         data_loose_roots_clear();
         atomic_store_explicit(&s_data_state, SR_DATA_STATE_FAILED, memory_order_release);
         return SR_DATA_STATE_FAILED;
@@ -2236,8 +2444,9 @@ int sr_hle_test_data_key_seen(const char *key_prefix) {
     return 0;
 }
 
-/* Windows archive discovery's opens (#4813): pace each open by `ms`, and the most opens
- * seen in flight at once since the last reset (-1 on POSIX, which opens them in turn). */
+/* The Windows opens of archive discovery (#4813) and of the walk's readability check (#4820):
+ * pace each open by `ms`, and the most opens seen in flight at once since the last reset (-1 on
+ * POSIX, which opens them in turn). */
 void sr_hle_test_data_archive_open_pace(int ms) {
 #ifdef _WIN32
     s_data_test_open_pace_ms = ms;
@@ -2245,7 +2454,7 @@ void sr_hle_test_data_archive_open_pace(int ms) {
     (void)ms;
 #endif
 }
-/* Force the number of threads Windows discovery opens archives on (0: automatic, 1: one at a
+/* Force the number of threads Windows opens those files on (0: automatic, 1: one at a
  * time), and make the parallel open of the 1-based `slot` report out of memory (0: none). */
 void sr_hle_test_data_archive_open_threads(int threads, int fail_slot) {
 #ifdef _WIN32
@@ -2325,17 +2534,11 @@ void sr_hle_test_data_reset(int pace_ms) {
     memset(s_data_test_phase_ms, 0, sizeof(s_data_test_phase_ms));
 }
 
-/* The Windows loose read's last refusal (SR_DATA_LOOSE_REFUSED_*; 0 after a checked read), a
- * switch that makes its final-path query fail, and its containment rule on two given final
- * paths. POSIX has no such check: -1 and 0. */
-int sr_hle_test_data_loose_refusal(void) {
-#ifdef _WIN32
-    return s_data_test_loose_refusal;
-#else
-    return -1;
-#endif
-}
-void sr_hle_test_data_fail_final_path(int fail) { s_data_test_fail_final_path = fail; }
+/* The loose read's last refusal (SR_DATA_LOOSE_REFUSED_*; 0 after a checked read), the Windows
+ * final-path queries to fail (1 the data root's, 2 the file's, 3 both), and its containment rule on two given final
+ * paths. POSIX needs no final path: the switch does nothing there and the rule is 0. */
+int sr_hle_test_data_loose_refusal(void) { return s_data_test_loose_refusal; }
+void sr_hle_test_data_fail_final_path(int whose) { s_data_test_fail_final_path = whose; }
 int sr_hle_test_data_final_path_inside(const wchar_t *root, const wchar_t *final) {
 #ifdef _WIN32
     return data_final_path_inside(root, final);
@@ -3059,15 +3262,10 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
              * extracts them under SR_DATAROOT/<sub>/<arc>.xb.d/<relpath>). */
             const SrAssetIndexEntry *entry = !writing && !creating ? host_data_lookup(path) : NULL;
             if (entry) {
-                FILE *dfp = sr_fopen_utf8(entry->host, L"rb");
-                if (dfp) {
-                    uint32_t actual_size = 0;
-                    if (!sr_stream_size_u32(dfp, &actual_size)) {
-                        nk_guest_log("host_data: indexed asset size is unavailable or exceeds guest limit for %s\n",
-                                path);
-                        fclose(dfp);
-                        return 0x80010005;
-                    }
+                FILE *dfp = NULL;
+                uint32_t actual_size = 0;
+                int refused = 0;
+                if (data_indexed_file_open(entry, &dfp, &actual_size, &refused)) {
                     if (data_io_log_on()) nk_guest_log("Open(%s) -> data-root %s size=%u\n",
                                                     path, entry->host, (unsigned)actual_size);
                     s_fds[slot].used = 1; s_fds[slot].host = dfp; s_fds[slot].lba = 0;
@@ -3076,6 +3274,10 @@ static uint32_t h_io_open_path_stock(const char *path, uint32_t flags, int force
                     s_fds[slot].writable = writing || creating;
                     s_fds[slot].on_umd = 1;
                     return (uint32_t)slot;
+                }
+                if (refused) {
+                    data_indexed_refusal_log(path, refused);
+                    return 0x80010005;
                 }
                 /* An indexed extracted asset must not silently fall through to an
                  * unrelated ISO or synthetic host path.  Enumeration was complete;
