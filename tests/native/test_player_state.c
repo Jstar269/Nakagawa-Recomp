@@ -16628,8 +16628,8 @@ static void test_saves_removal_is_all_or_nothing(void) {
                                             sizeof(error)));
     player_saves_test_fail_rename(0u);
     snprintf(expected, sizeof(expected), "\"%s\" couldn't be deleted, so the saves and the game "
-             "stayed. What Nakagawa made for it was already deleted. Close programs that use it "
-             "and try again.", f.saves);
+             "stayed. What Nakagawa made for the game was already deleted. Close programs that use "
+             "it and try again.", f.saves);
     assert(strcmp(error, expected) == 0);
     assert(app->game_count == 2 && !nk_platform_dir_exists(f.package));
     assert(saves_test_has_text(data_bin, "kept bytes") && nk_platform_file_exists(stick_bin));
@@ -17514,6 +17514,8 @@ static void test_saves_on_a_ready_shared_stick(void) {
         snprintf(stayed, sizeof(stayed), " %s %s", NK_UI_STR(REMOVE_SAVES_STICK_SHARED_ONE),
                  NK_UI_STR(REMOVE_SAVES_STICK_UNCLAIMED_ONE));
         assert(strstr(app->removed_notice, stayed) != NULL);
+        /* A homebrew program whose folder isn't known may use one too, so it isn't said for sure (#5918). */
+        assert(strstr(stayed, "1 save stayed on the shared Memory Stick because another game may use it.") != NULL);
     }
     /* The stick's before-remove backup holds the four units the title had there. */
     {
@@ -18094,6 +18096,8 @@ static void test_saves_two_games_use_and_unrecorded_ones(void) {
     /* Removing the second game with its saves leaves the one the first game uses. */
     assert(player_app_remove_game_and_data(s.app, 1, PLAYER_REMOVE_ALSO_SAVES, error,
                                            sizeof(error)));
+    assert(strstr(s.app->removed_notice,
+                  "2 saves stayed on the shared Memory Stick because other games may use them.") != NULL);
     assert(s.app->game_count == 1);
     assert(stick_test_has_text(s.paths.stick, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
     stick_test_back_up(s.app, 0, "20261223-100100", backup, sizeof(backup));
@@ -19819,26 +19823,30 @@ static void test_saves_removal_moves_are_on_the_disk_first(void) {
     s_saves_test_disk = NULL;
 }
 
-/* A stop while the record was written leaves its unfinished file. It is never read as a record, and
-   the next look at the saves clears every one of them, and nothing else, when no other window holds
-   the stick. Failing before: they stayed for good. */
+/* A stop while the record was written leaves its unfinished file, and one while it ended leaves a whole
+   file with a name of its own. Neither is read as a record, as the saves of the second are being
+   deleted, and the next look at the saves clears every one of them, and nothing else, when no other
+   window holds the stick. Failing before: they stayed for good. */
 static void test_saves_unfinished_records_are_cleared(void) {
     static const char *const kept[] = {".nakagawa-save-swap-1.part", ".nakagawa-save-swap-x.part",
                                        ".nakagawa-save-swap.part2"};
     StickFixture s = {0};
     NkFileLock lock;
-    char path[NK_MAX_PATH * 2], name[64], text[128];
+    char path[NK_MAX_PATH * 2], name[64], text[128], unfinished[128];
     removal_fixture_make(&s.f, "SVL04947");
     s.app = removal_test_app(&s.f, "SVL04947");
     assert(nk_memstick_layout_paths(s.f.saves_root, &s.paths));
-    /* What it holds would move a save, were it read. */
+    /* What the second kind holds would move a save, were it read; the first has no end. */
     snprintf(text, sizeof(text), "SVL04947-remove-20261225-120000\nfolder .SVL04947-remove-20261225-120000\n");
+    snprintf(unfinished, sizeof(unfinished), "%.*s", (int)strlen(text) - 1, text);
     stick_test_file(s.f.saves_root, ".SVL04947-remove-20261225-120000/DATA.BIN", "left aside");
     stick_test_path(path, sizeof(path), s.f.saves_root, "SVL04947");
     assert(nk_platform_remove_tree(path, NULL));
     for (unsigned with_record = 0u; with_record < 2u; ++with_record) {
         for (unsigned n = 1u; n <= 12u; ++n) {
             snprintf(name, sizeof(name), n == 1u ? ".nakagawa-save-swap.part" : ".nakagawa-save-swap-%u.part", n);
+            stick_test_file(s.f.saves_root, name, unfinished);
+            snprintf(name, sizeof(name), n == 1u ? ".nakagawa-save-swap.ended" : ".nakagawa-save-swap-%u.ended", n);
             stick_test_file(s.f.saves_root, name, text);
         }
         for (size_t i = 0u; i < sizeof(kept) / sizeof(kept[0]); ++i)
@@ -19859,6 +19867,9 @@ static void test_saves_unfinished_records_are_cleared(void) {
         saves_test_next_start();
         for (unsigned n = 1u; n <= 12u; ++n) {
             snprintf(name, sizeof(name), n == 1u ? ".nakagawa-save-swap.part" : ".nakagawa-save-swap-%u.part", n);
+            stick_test_path(path, sizeof(path), s.f.saves_root, name);
+            assert(nk_platform_path_missing(path));
+            snprintf(name, sizeof(name), n == 1u ? ".nakagawa-save-swap.ended" : ".nakagawa-save-swap-%u.ended", n);
             stick_test_path(path, sizeof(path), s.f.saves_root, name);
             assert(nk_platform_path_missing(path));
         }
@@ -20168,12 +20179,14 @@ static void test_saves_removal_goes_back_under_a_record(void) {
     printf("PASS: saves: saves that go back after a removal have a record, and one that can't is named\n");
 }
 
-/* #5900: a program that has the record of a removal open: its end for `end_ms` from the `from`th record
-   on, and its way back for `back_ms`. */
+/* #5900: a program that has the record of a removal open. Each of its renames is held for its own time:
+   the new record's name, its end, and the way back of an end the drive didn't confirm, for the `from`th
+   record and later ones. With `lost` each is carried out instead, and answered as if it were held. */
+typedef enum { RECORD_NAME, RECORD_END, RECORD_BACK } RecordRename;
 static struct {
-    uint64_t end_ms, back_ms, until;
-    unsigned from, ended;
-    bool open;
+    uint64_t ms[3], until;
+    unsigned from, records, asked[3];
+    bool refused, open, lost;      /* refused: the second record's end is one the drive doesn't confirm */
 } s_held_record;
 
 static bool held_record_seam(const char *from, const char *to, uint64_t now_ms) {
@@ -20182,52 +20195,79 @@ static bool held_record_seam(const char *from, const char *to, uint64_t now_ms) 
     const char *new_name = strrchr(to, nk_platform_path_separator());
     const bool ends = old && strcmp(old + 1, record) == 0;
     if (!ends && !(new_name && strcmp(new_name + 1, record) == 0)) return false;
-    if (ends && s_held_record.ended + 1u < s_held_record.from) {
-        ++s_held_record.ended;
-        return false;
+    const RecordRename which = ends ? RECORD_END
+        : s_held_record.refused && s_held_record.asked[RECORD_END] >= 2u ? RECORD_BACK : RECORD_NAME;
+    if (!s_held_record.open) {
+        ++s_held_record.asked[which];
+        if (which == RECORD_NAME) ++s_held_record.records;
+        if (s_held_record.lost) {
+            s_held_record.open = true;
+            return nk_rename_noreplace_utf8(from, to) == 0;
+        }
+        const uint64_t ms = s_held_record.records < s_held_record.from ? 0u : s_held_record.ms[which];
+        s_held_record.until = ms == UINT64_MAX ? UINT64_MAX : now_ms + ms;
     }
-    const uint64_t ms = ends ? s_held_record.end_ms : s_held_record.back_ms;
-    if (!s_held_record.open) s_held_record.until = ms == UINT64_MAX ? UINT64_MAX : now_ms + ms;
-    s_held_record.open = now_ms < s_held_record.until;
-    if (!s_held_record.open && ends) ++s_held_record.ended;
+    s_held_record.open = !s_held_record.lost && now_ms < s_held_record.until;
     return s_held_record.open;
 }
 
-/* #5900: a virus scanner opens the fresh record of a removal. Both of its renames wait for that, two
-   seconds in all for each record; after that the removal is called off, with every save in its place.
-   The one that brings the record back waits also while the launcher closes: with a stop after it, the
-   next start needs the record to put the saves back.
-   Failing before: each was tried once, so a file held for a moment called the removal off, or left the
-   saves in a hidden folder without a record. */
+/* No save leaves its place without a record on the disk. */
+static struct { const char *marker; unsigned moves, unrecorded; } s_recorded_moves;
+
+static bool saves_test_moves_are_recorded(const char *path, bool folder) {
+    (void)path;
+    if (folder) return false;
+    ++s_recorded_moves.moves;
+    if (!nk_platform_file_exists(s_recorded_moves.marker)) ++s_recorded_moves.unrecorded;
+    return false;
+}
+
+/* #5900: a virus scanner opens the fresh record of a removal. Its renames wait for that, two seconds in
+   all for each record; after that nothing is removed, every save is in its place, and the card says that
+   a program has the record open, not that the drive is at fault. The rename that brings a record back
+   waits also while the launcher closes: with a stop after it, the next start needs the record.
+   Failing before: a record that was refused its name was left out, and a stop then left the saves in a
+   hidden folder; and a held record was blamed on the drive. */
 static void test_saves_removal_record_waits_for_an_open_file(void) {
     static const struct {
-        uint64_t end_ms, back_ms, took;
+        uint64_t ms[3], took;
         unsigned from;
-        bool refused, stops, closing, removed;
+        bool moves, refused, stops, closing, removed;
     } k_cases[] = {
         /* For a moment, in the try and in the removal: it goes. */
-        {1500u, 0u, 3000u, 1u, false, false, false, true},
-        /* For good: in the try, and in the removal after it. While closing it ends at once. */
-        {UINT64_MAX, 0u, 2000u, 1u, false, false, false, false},
-        {UINT64_MAX, 0u, 2000u, 2u, false, false, false, false},
-        {UINT64_MAX, 0u, 0u, 1u, false, false, true, false},
+        {{1500u, 0u, 0u}, 3000u, 1u, true, false, false, false, true},
+        {{0u, 1500u, 0u}, 3000u, 1u, true, false, false, false, true},
+        {{1000u, 900u, 0u}, 3800u, 1u, true, false, false, false, true},
+        /* The name for good, in the try, in the removal after it, and while closing: no save moves. */
+        {{UINT64_MAX, 0u, 0u}, 2000u, 1u, false, false, false, false, false},
+        {{UINT64_MAX, 0u, 0u}, 2000u, 2u, true, false, false, false, false},
+        {{UINT64_MAX, 0u, 0u}, 0u, 1u, false, false, false, true, false},
+        /* The end for good: in the try, and in the removal after it. */
+        {{0u, UINT64_MAX, 0u}, 2000u, 1u, true, false, false, false, false},
+        {{0u, UINT64_MAX, 0u}, 2000u, 2u, true, false, false, false, false},
+        {{0u, UINT64_MAX, 0u}, 0u, 1u, true, false, false, true, false},
+        /* The name and the end share the time. */
+        {{1200u, 1200u, 0u}, 2000u, 1u, true, false, false, false, false},
         /* The drive doesn't confirm the end. The record comes back, and is there after a stop. */
-        {0u, 1500u, 1500u, 1u, true, true, false, false},
-        {0u, 1500u, 1500u, 1u, true, true, true, false},
-        /* The two renames share the time: one second, and one of the second and a half. */
-        {1000u, 1500u, 2000u, 2u, true, false, false, false},
+        {{0u, 0u, 1500u}, 1500u, 1u, true, true, true, false, false},
+        {{0u, 0u, 1500u}, 1500u, 1u, true, true, true, true, false},
+        /* All three share the time: half a second, half a second, and one of the second and a half. */
+        {{500u, 500u, 1500u}, 2000u, 2u, true, true, false, false, false},
     };
     for (size_t c = 0u; c < 2u * sizeof(k_cases) / sizeof(k_cases[0]); ++c) {
         SavesTestRemoval r;
-        char error[PLAYER_ERROR_DETAILS_MAX] = "";
+        char error[PLAYER_ERROR_DETAILS_MAX] = "", expected[PLAYER_ERROR_DETAILS_MAX];
         const size_t i = c / 2u;
         saves_test_removal_make(&r, c % 2u != 0u);
         memset(&s_held_record, 0, sizeof(s_held_record));
-        s_held_record.end_ms = k_cases[i].end_ms;
-        s_held_record.back_ms = k_cases[i].back_ms;
+        memcpy(s_held_record.ms, k_cases[i].ms, sizeof(s_held_record.ms));
         s_held_record.from = k_cases[i].from;
+        s_held_record.refused = k_cases[i].refused;
         memset(&s_saves_test_back, 0, sizeof(s_saves_test_back));
         s_saves_test_back.back = k_cases[i].stops ? SAVES_TEST_BACK_STOP : SAVES_TEST_BACK_NO_REPLY;
+        memset(&s_recorded_moves, 0, sizeof(s_recorded_moves));
+        s_recorded_moves.marker = r.marker;
+        g_player_saves_test_refuse_aside = saves_test_moves_are_recorded;
         if (k_cases[i].refused) g_player_saves_test_watch_disk = saves_test_refuse_the_end;
         nk_platform_end_move_waits(k_cases[i].closing);
         g_nk_platform_test_move_clock_ms = 0u;
@@ -20236,15 +20276,24 @@ static void test_saves_removal_record_waits_for_an_open_file(void) {
             r.s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error, sizeof(error));
         g_nk_platform_test_move_held = NULL;
         g_player_saves_test_watch_disk = NULL;
+        g_player_saves_test_refuse_aside = NULL;
         nk_platform_end_move_waits(false);
         player_saves_test_stop_at_rename(0u);
         player_saves_test_fail_sync_dir(0u);
+        assert(s_recorded_moves.unrecorded == 0u && (s_recorded_moves.moves != 0u) == k_cases[i].moves);
         assert(removed == k_cases[i].removed && g_nk_platform_test_move_clock_ms == k_cases[i].took);
         if (k_cases[i].stops) {
             assert(saves_test_removal_whole(&r) == 0u && nk_platform_file_exists(r.marker));
             saves_test_next_start();
         } else if (!removed) {
-            assert(strstr(error, "The drive didn't confirm the change, ") == error);
+            snprintf(expected, sizeof(expected), k_cases[i].refused
+                         ? "The drive didn't confirm the change, %s Check the drive, then try again."
+                         : "\".nakagawa-save-swap\" couldn't be deleted, %s Close programs that use it and "
+                           "try again.",
+                     k_cases[i].from == 1u ? "so nothing was removed."
+                                           : "so the saves and the game stayed. What Nakagawa made for the "
+                                             "game was already deleted.");
+            assert(strcmp(error, expected) == 0);
             assert(saves_test_removal_whole(&r) == 2u && nk_platform_path_missing(r.marker));
             /* Also a record that couldn't come back is gone: under its second name (#6038) it would
                have the next start delete the saves. */
@@ -20258,6 +20307,154 @@ static void test_saves_removal_record_waits_for_an_open_file(void) {
         saves_test_removal_free(&r);
     }
     printf("PASS: saves: the record of a removal waits for a program that has it open\n");
+}
+
+/* #4947: the state a held record left on Windows: a removal went on without its record, as the new file
+   couldn't get its name, and stopped with both saves aside. Only the file under its first name is there.
+   The next start reads it, as every save is hidden, and brings them back; so does one more file beside
+   it that says nothing, or the record itself. The file of a record that ended is not read: its saves
+   are being deleted. Failing before: the file was thrown away, and the saves stayed hidden. */
+static void test_saves_a_record_without_its_name_brings_them_back(void) {
+    for (unsigned mode = 0u; mode < 10u; ++mode) {
+        const unsigned kind = mode / 2u;
+        SavesTestRemoval r;
+        NkMemstickPaths paths;
+        NkFileLock lock;
+        PlayerSaveUnitSummary summary;
+        char error[PLAYER_ERROR_DETAILS_MAX], file[NK_MAX_PATH * 2 + 16], hidden[NK_MAX_PATH * 2] = "";
+        saves_test_removal_make(&r, mode % 2u != 0u);
+        memset(&s_saves_test_back, 0, sizeof(s_saves_test_back));
+        g_player_saves_test_watch_disk = saves_test_refuse_the_end;
+        assert(!player_app_remove_game_and_data(
+            r.s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error, sizeof(error)));
+        g_player_saves_test_watch_disk = NULL;
+        player_saves_test_stop_at_rename(0u);
+        player_saves_test_fail_sync_dir(0u);
+        assert(saves_test_removal_whole(&r) == 0u && saves_test_removal_hidden(&r, hidden, sizeof(hidden)) != 0u);
+        const char *ext = kind == 1u ? "-2.part" : kind == 2u ? ".ended" : ".part";
+        snprintf(file, sizeof(file), "%s%s", r.marker, ext);
+        char *text = read_text_file(r.marker);
+        assert(text && nk_rename_utf8(r.marker, file) == 0);
+        if (kind == 1u) stick_test_file(r.s.f.saves_root, ".nakagawa-save-swap.part", "SVN04947-rem");
+        if (kind == 3u) saves_test_write_record(r.marker, text);
+        if (kind == 4u) {
+            /* Another window has the stick: the saves are missed, so it isn't as if nothing were wrong. */
+            assert(nk_memstick_layout_paths(r.s.f.saves_root, &paths) &&
+                   nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+            (void)player_app_list_save_units(r.s.app, 0, NULL, 0u, &summary);
+            assert(summary.problem[0] && nk_platform_file_exists(file));
+            nk_platform_file_lock_release(&lock);
+        }
+        free(text);
+        saves_test_next_start();
+        assert(saves_test_removal_whole(&r) == (kind == 2u ? 0u : 2u));
+        assert((saves_test_removal_hidden(&r, NULL, 0u) != 0u) == (kind == 2u));
+        assert(saves_test_entries_named(r.s.f.saves_root, ".nakagawa-save-swap") == 0u);
+        while (kind == 2u && saves_test_removal_hidden(&r, hidden, sizeof(hidden)) != 0u)
+            assert(nk_platform_remove_tree(hidden, NULL));
+        saves_test_removal_free(&r);
+    }
+    printf("PASS: saves: a whole record without its name brings hidden saves back\n");
+}
+
+/* The new record's file can't go: it would be read at the next start, when its saves may be half
+   deleted. So no save moves, on a full drive neither. A folder in its place stands for it here. */
+static char s_record_stays[NK_MAX_PATH * 2 + 16];
+static bool saves_test_record_stays(void) {
+    if (nk_platform_file_exists(s_record_stays)) {
+        assert(nk_remove_utf8(s_record_stays) == 0 && nk_platform_mkdir_p(s_record_stays));
+    }
+    saves_test_set_os_error(SAVES_TEST_FULL);
+    return true;
+}
+
+static void test_saves_removal_needs_its_unnamed_record_gone(void) {
+    for (int shared = 0; shared < 2; ++shared) {
+        SavesTestRemoval r;
+        char error[PLAYER_ERROR_DETAILS_MAX] = "";
+        saves_test_removal_make(&r, shared != 0);
+        snprintf(s_record_stays, sizeof(s_record_stays), "%s.part", r.marker);
+        memset(&s_recorded_moves, 0, sizeof(s_recorded_moves));
+        s_recorded_moves.marker = r.marker;
+        g_player_saves_test_refuse_aside = saves_test_moves_are_recorded;
+        g_player_saves_test_refuse_record_name = saves_test_record_stays;
+        assert(!player_app_remove_game_and_data(
+            r.s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error, sizeof(error)));
+        g_player_saves_test_refuse_aside = NULL;
+        g_player_saves_test_refuse_record_name = NULL;
+        assert(s_recorded_moves.moves == 0u && saves_test_removal_whole(&r) == 2u);
+        assert(strcmp(error, "\".nakagawa-save-swap\" couldn't be deleted, so nothing was removed. Close "
+                             "programs that use it and try again.") == 0);
+        assert(nk_platform_remove_tree(s_record_stays, NULL));
+        saves_test_removal_free(&r);
+    }
+    printf("PASS: saves: a removal moves nothing while its unnamed record can't go\n");
+}
+
+static int s_record_name_error;
+static bool saves_test_refuse_record_name(void) {
+    saves_test_set_os_error(s_record_name_error);
+    return true;
+}
+
+/* #4947: a network drive carries a rename of the record out and answers that it failed. Where the file is
+   counts, as for a save: the removal goes on with its record. Failing before: a record whose end was
+   lost was taken for still there, and the saves went back without one.
+   A record refused its name for any other reason than a full drive stops the removal too; a full
+   drive's removal goes on without a record, or no game could be removed from it (#5807). */
+static void test_saves_removal_record_name_and_place(void) {
+    for (unsigned mode = 0u; mode < 6u; ++mode) {
+        SavesTestRemoval r;
+        char error[PLAYER_ERROR_DETAILS_MAX] = "";
+        const unsigned kind = mode / 2u;
+        saves_test_removal_make(&r, mode % 2u != 0u);
+        memset(&s_held_record, 0, sizeof(s_held_record));
+        s_held_record.lost = true;
+        memset(&s_recorded_moves, 0, sizeof(s_recorded_moves));
+        s_recorded_moves.marker = r.marker;
+        g_player_saves_test_refuse_aside = saves_test_moves_are_recorded;
+        if (kind == 0u) g_nk_platform_test_move_held = held_record_seam;
+        else g_player_saves_test_refuse_record_name = saves_test_refuse_record_name;
+        s_record_name_error = kind == 1u ? SAVES_TEST_HELD : SAVES_TEST_FULL;
+        const bool removed = player_app_remove_game_and_data(
+            r.s.app, 0, PLAYER_REMOVE_ALSO_SAVES | PLAYER_REMOVE_WITHOUT_BACKUP, error, sizeof(error));
+        g_nk_platform_test_move_held = NULL;
+        g_player_saves_test_refuse_aside = NULL;
+        g_player_saves_test_refuse_record_name = NULL;
+        assert(removed == (kind != 1u) && saves_test_removal_whole(&r) == (removed ? 0u : 2u));
+        assert((s_recorded_moves.moves != 0u) == (kind != 1u));
+        assert(s_recorded_moves.unrecorded == (kind == 2u ? s_recorded_moves.moves : 0u));
+        /* The try and the removal each say that they had none. */
+        assert(dev_log_count(r.s.app, "SVN04947: the saves are moved without a recovery record") ==
+               (kind == 2u ? 2u : 0u));
+        assert(kind != 0u || (s_held_record.asked[RECORD_NAME] == 2u && s_held_record.asked[RECORD_END] == 2u));
+        assert(saves_test_removal_hidden(&r, NULL, 0u) == 0u);
+        assert(saves_test_entries_named(r.s.f.saves_root, ".nakagawa-save-swap") == 0u);
+        saves_test_removal_free(&r);
+    }
+    printf("PASS: saves: no save moves without a record, and a record counts by where it is\n");
+}
+
+/* #5900: Restore runs in the window, so there the new record is tried once, and nothing is changed. */
+static void test_restore_tries_its_record_once(void) {
+    StickFixture s;
+    char backup[NK_MAX_PATH], kept[NK_MAX_PATH], error[NK_MAX_PATH * 2 + 512] = "", data[96];
+    stick_fixture_make(&s, "SVH05909");
+    snprintf(data, sizeof(data), "%s/DATA.BIN", s.own);
+    stick_test_back_up(s.app, 0, "20261223-100000", backup, sizeof(backup));
+    stick_test_file(s.paths.stick, data, "played on");
+    memset(&s_held_record, 0, sizeof(s_held_record));
+    s_held_record.ms[RECORD_NAME] = UINT64_MAX;
+    g_nk_platform_test_move_clock_ms = 0u;
+    g_nk_platform_test_move_held = held_record_seam;
+    assert(player_app_restore_saves(s.app, 0, backup, "20261223-100200", kept, sizeof(kept), error,
+                                    sizeof(error)) != PLAYER_SAVES_DONE);
+    g_nk_platform_test_move_held = NULL;
+    assert(s_held_record.asked[RECORD_NAME] > 0u && g_nk_platform_test_move_clock_ms == 0u);
+    assert(stick_test_has_text(s.paths.stick, data, "played on"));
+    assert(saves_test_entries_named(s.f.saves_root, ".nakagawa-save-swap") == 0u);
+    stick_fixture_free(&s);
+    printf("PASS: saves: a restore in the window doesn't wait for its record\n");
 }
 
 static void test_saves_removal_record_rules(void) {
@@ -20346,8 +20543,8 @@ static void test_saves_removal_record_rules(void) {
                       ? "The drive didn't confirm the change, so nothing was removed. Check the "
                         "drive, then try again."
                       : "The drive didn't confirm the change, so the saves and the game stayed. What "
-                        "Nakagawa made for it was already deleted. Check the drive, then try "
-                        "again.") == 0);
+                        "Nakagawa made for the game was already deleted. Check the drive, then "
+                        "try again.") == 0);
         assert(stick_test_has_text(own, "DATA.BIN", "first"));
         assert(stick_test_has_text(s.f.memstick, "DATA.BIN", "copied disc"));
         assert(nk_platform_path_missing(marker) && s.app->game_count == 2);
@@ -20853,8 +21050,8 @@ static void test_saves_ready_stick_removal_is_all_or_nothing(void) {
         player_saves_test_fail_rename(0u);
         assert(strncmp(error, "\"SVD02744DATA0", 14) == 0 &&
                strcmp(error + 15, "\" couldn't be deleted, so the saves and the game stayed. What "
-                                  "Nakagawa made for it was already deleted. Close programs that "
-                                  "use it and try again.") == 0);
+                                  "Nakagawa made for the game was already deleted. Close programs "
+                                  "that use it and try again.") == 0);
         assert(stick_test_has_text(s.paths.stick, own_data, "own old"));
         assert(stick_test_has_text(s.paths.stick, new_data, "own new"));
         assert(nk_platform_dir_exists(s.f.memstick) && s.app->game_count == 2);
@@ -20988,7 +21185,7 @@ static void test_saves_ready_stick_removal_counts_the_saves_it_does_not_name(voi
         const char *const end = deleting ? " more couldn't be deleted. Delete it yourself, "
                                            "then remove the game again. A full backup was made "
                                            "first."
-                                         : " more. What Nakagawa made for it was already "
+                                         : " more. What Nakagawa made for the game was already "
                                            "deleted. A full backup was made first.";
         /* "<deep>/saves" has that many characters, in names no longer than a file system takes. */
         size_t used = (size_t)snprintf(deep, sizeof(deep), "%s%c", native_test_get_root(),
@@ -40187,6 +40384,10 @@ int main(int argc, char **argv) {
         test_saves_removal_counts_a_move_done_in_the_wait();
         test_saves_removal_never_replaces_on_its_way_back();
         test_saves_removal_record_waits_for_an_open_file();
+        test_saves_removal_record_name_and_place();
+        test_restore_tries_its_record_once();
+        test_saves_a_record_without_its_name_brings_them_back();
+        test_saves_removal_needs_its_unnamed_record_gone();
 #endif
         return 0;
     }
@@ -40471,6 +40672,10 @@ int main(int argc, char **argv) {
     test_saves_removal_deletes_only_empty_folders();
     test_saves_removal_goes_back_under_a_record();
     test_saves_removal_record_waits_for_an_open_file();
+    test_saves_removal_record_name_and_place();
+    test_restore_tries_its_record_once();
+    test_saves_a_record_without_its_name_brings_them_back();
+    test_saves_removal_needs_its_unnamed_record_gone();
     test_saves_removal_moves_are_on_the_disk_first();
 #if !defined(_WIN32) && !defined(_WIN64)
     test_sync_of_a_folder_a_drive_does_not_know();
