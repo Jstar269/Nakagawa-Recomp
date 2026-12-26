@@ -2543,7 +2543,8 @@ typedef struct {
 
 /* Where the route goes on a PC or in a scripted UI run: never here. */
 #define player_ui_test_active(test) false
-#define trigger_save_folder_picker(window, app) abort()
+#define trigger_save_folder_picker(window, app, serial) abort()
+#define player_begin_save_pick(app, ui) (abort(), 0u)
 #define player_ui_test_answer_picker(callback, pick) (abort(), false)
 #define player_take_save_folder_pick(ui, app) ((void)0)
 
@@ -2675,14 +2676,16 @@ class AndroidAddSaveRouteTests(unittest.TestCase):
         ui = (ROOT / "src/player/ui/player_ui_nk.c").read_text(encoding="utf-8")
         router = (ROOT / "src/player/ui/ui_router.c").read_text(encoding="utf-8")
         launcher = "\n".join((
-            _between(router, "#define PLAYER_UI_ROUTE_DEPTH_MAX", "\nbool nk_ui_router_push("),
+            _between(router, "#define PLAYER_UI_ROUTE_DEPTH_MAX", "\nbool nk_ui_router_handle_event("),
             function(router, "PlayerUiRoute nk_ui_router_current("),
             function(host, "PlayerSaveSelection player_host_save_folder("),
             function(ui, "static bool player_ui_disc_view("),
             function(ui, "static bool player_ui_settings_view("),
             function(ui, "static bool player_ui_nk_flow_view("),
             function(ui, "static void player_ui_saves_status("),
+            function(ui, "static bool player_ui_saves_page_has_pick("),
             function(ui, "bool player_ui_nk_holds_save_pick("),
+            function(ui, "bool player_ui_nk_save_pick_waits("),
             function(ui, "void player_ui_nk_cancel_save_pick("),
             function(ui, "static void player_ui_saves_add("),
             _between(main, "static uint64_t s_save_sequence;", "/* A title's Enhanced page"),
@@ -2693,9 +2696,9 @@ class AndroidAddSaveRouteTests(unittest.TestCase):
         for marker, text in {
             "// TYPES": _between(header, "typedef enum {\n    PLAYER_SAVE_POLL", "\n\n"),
             "// LAUNCHER": launcher,
-            "// REQUESTS": _between(main, "    if (!run->running || app->should_quit ||\n"
-                                    "        ((app->request_save_folder_picker", "\n    if (app->android_export"),
-            "// COMPLETION": _between(ui, "if (app->saves_pick_ready) {", "\n#ifdef"),
+            "// REQUESTS": _between(main, "    static unsigned s_test_save_serial;\n", "\n    if (app->android_export"),
+            "// COMPLETION": _between(
+                ui, "if (app->saves_pick_ready && !player_ui_nk_save_pick_waits(player, app)) {", "\n#ifdef"),
             "// ADD": _between(ui, "op == PLAYER_UI_SAVES_ADD) {\n", "    } else if").split("\n", 1)[1],
         }.items():
             code = code.replace(marker, text)
