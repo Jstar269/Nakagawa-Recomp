@@ -4187,6 +4187,34 @@ static void player_ui_saves_say_in_library(PlayerApp *app, const char *text) {
                    (int)sizeof(app->library_notice) - 1, text);
 }
 
+/* What was done and every warning; with `list` also what is true of the page's list once that is new. */
+static void player_ui_saves_done_line(const PlayerSavesWork *work, const char *name, bool on_stick,
+                                      bool list, char *out, size_t size) {
+    const char *more = work->error[0] != '\0' ? " " : "";
+    size_t used;
+    if (work->job == PLAYER_SAVES_JOB_BACK_UP) {
+        (void)snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS),
+                       list ? NK_UI_STR(ADAPTER_SAVES_BACKUP_IN_LIST) : "");
+        return;
+    }
+    if (work->job == PLAYER_SAVES_JOB_RESTORE) {
+        (void)snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_RESTORE_RESULT), name,
+                       work->kept[0] == '\0' ? ""
+                       : on_stick            ? NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)
+                       : list                ? NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER)
+                                             : "", more);
+    } else {
+        (void)snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_ADD_RESULT),
+                       work->replace ? NK_UI_STR(ADAPTER_SAVES_REPLACED)
+                                     : NK_UI_STR(ADAPTER_SAVES_ADDED), work->added,
+                       !work->replace || !list ? ""
+                       : on_stick              ? NK_UI_STR(ADAPTER_SAVES_REPLACE_KEPT_COPIES)
+                                               : NK_UI_STR(ADAPTER_SAVES_REPLACE_BACKUP), more);
+    }
+    used = strlen(out);
+    (void)snprintf(out + used, size - used, "%s", work->error);
+}
+
 /* What became of a Back up, a Restore or an Add a save (`name`: the backup's date, for a Restore). */
 static void player_ui_saves_work_show(PlayerUiNk *player, PlayerApp *app,
                                       const PlayerSavesWork *work, const char *name,
@@ -4194,7 +4222,6 @@ static void player_ui_saves_work_show(PlayerUiNk *player, PlayerApp *app,
     const char *error = work->error;
     const int page = player_ui_saves_page_of(player, app, work->disc_id);
     const bool on_stick = player->saves_place == PLAYER_SAVES_SHARED_STICK;
-    const char *more = error[0] != '\0' ? " " : "";
     PlayerUiNoteKind kind = error[0] != '\0' ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_DONE;
     char text[sizeof(player->saves_status)] = "";
     char now[sizeof(player->saves_status_now)] = ""; /* the same without what it says of the list */
@@ -4247,38 +4274,15 @@ static void player_ui_saves_work_show(PlayerUiNk *player, PlayerApp *app,
                                        back, VIEW_LIBRARY);
         }
         return;
-    } else if (work->job == PLAYER_SAVES_JOB_BACK_UP) {
-        kind = PLAYER_UI_NOTE_DONE;
-        (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS),
-                       NK_UI_STR(ADAPTER_SAVES_BACKUP_IN_LIST));
-        (void)snprintf(now, sizeof(now), NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS), "");
-    } else if (work->job == PLAYER_SAVES_JOB_RESTORE) {
-        const char *format = NK_UI_STR(ADAPTER_SAVES_RESTORE_RESULT);
-        const bool in_list = work->kept[0] != '\0' && !on_stick;
-        (void)snprintf(text, sizeof(text), format, name,
-                       in_list                 ? NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER)
-                       : work->kept[0] != '\0' ? NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)
-                                               : "", more);
-        if (in_list) (void)snprintf(now, sizeof(now), format, name, "", more);
     } else {
-        const char *format = NK_UI_STR(ADAPTER_SAVES_ADD_RESULT);
-        const char *added = work->replace ? NK_UI_STR(ADAPTER_SAVES_REPLACED)
-                                          : NK_UI_STR(ADAPTER_SAVES_ADDED);
-        (void)snprintf(text, sizeof(text), format, added, work->added,
-                       !work->replace ? ""
-                       : on_stick     ? NK_UI_STR(ADAPTER_SAVES_REPLACE_KEPT_COPIES)
-                                      : NK_UI_STR(ADAPTER_SAVES_REPLACE_BACKUP), more);
-        if (work->replace) (void)snprintf(now, sizeof(now), format, added, work->added, "", more);
-    }
-    if (result == PLAYER_SAVES_DONE && work->job != PLAYER_SAVES_JOB_BACK_UP && error[0] != '\0') {
-        size_t used = strlen(text);
-        (void)snprintf(text + used, sizeof(text) - used, "%s", error);
-        used = strlen(now);
-        if (used != 0u) (void)snprintf(now + used, sizeof(now) - used, "%s", error);
+        if (work->job == PLAYER_SAVES_JOB_BACK_UP) kind = PLAYER_UI_NOTE_DONE;
+        player_ui_saves_done_line(work, name, on_stick, true, text, sizeof(text));
+        player_ui_saves_done_line(work, name, on_stick, false, now, sizeof(now));
     }
     if (page >= 0) {
         player_ui_saves_status(player, kind, text);
-        if (player->saves_list_due) memcpy(player->saves_status_now, now, sizeof(now));
+        if (player->saves_list_due && strcmp(now, text) != 0)
+            memcpy(player->saves_status_now, now, sizeof(now));
     } else {
         player_ui_saves_say_in_library(app, text);
     }
