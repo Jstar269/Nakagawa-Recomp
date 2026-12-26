@@ -4066,7 +4066,8 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {285, 286, 287, 288}
                          | {260, 261, 262}
                          | {240, 241, 242, 243, 244, 245}
-                         | {230, 231, 232, 233, 234, 236},
+                         | {230, 231, 232, 233, 234, 236}
+                         | {275, 276, 277, 278, 279, 1275},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -15653,12 +15654,14 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         self.assertLess(read.index("if (!fits) {"), read.index("grb_pixel("))
         self.assertIn("#include <pspdisplay.h>", self.section)
         # Before this section the display header is included only for the four #3343 scanout-refusal
-        # cases and the ge-exact cases, under their own guard; no other case's PRX imports sceDisplay.
+        # cases, the ge-exact and the ge-time cases, under their own guard; no other case's PRX imports sceDisplay.
         before = self.probe[:self.probe.index("#if PSP_ORACLE_CASE == GE_CASE_RASTER_BOUNDS\n")]
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST\n\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || \\\n"
+                 "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n\n"
                  "#include <pspdisplay.h>\n")
         self.assertEqual(before.count("#include <pspdisplay.h>"), 1)
         self.assertIn(guard, before)
@@ -16620,6 +16623,27 @@ class GeExactProbeTests(unittest.TestCase):
                 parse_golden.parse_ge_exact_output(self._stream("ge-exact-blend", {"s-f1": torn}))
 
 
+class GeTimeProbeTests(unittest.TestCase):
+    """CASE=ge-time-* (275 to 279, PSP-GE-TIME-001 to -005): the registered cells are the section's."""
+
+    def test_registered_cells_and_timeouts(self) -> None:
+        fixture = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "psp_oracle"
+        probe = probe_source(fixture / "probe_ge_sample.c")
+        section = probe[probe.index("/* ==== GE time of the classes ge-timing did not cover"):]
+        section = section[:section.index("#endif /* GE_CASE_TIME_* */")]
+        for case, macro in (("ge-time-vertex", "VERTEX"), ("ge-time-texture", "TEXTURE")):
+            table = section[section.index(f"static int gt2_run_{macro.lower()}(void)"):]
+            table = table[:table.index("int ok = 1;")]
+            self.assertEqual(re.findall(r'\{"([^"]+)", \{', table), parse_golden.GE_TIME_CELLS[case].split())
+        for case in parse_golden.GE_TIME_CELLS:
+            with self.subTest(case=case):
+                spec, counts = parse_golden.CAMPAIGN_PROBE_CASES[case]
+                self.assertEqual(spec.semantic_cases[0], "setup")
+                self.assertEqual(spec.semantic_cases[-1], "clocks-back")
+                self.assertEqual({counts[cell] for cell in spec.semantic_cases[1:-1]}, {15})
+                self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[case], 180)
+
+
 class XmbVramRefusalTests(unittest.TestCase):
     """#3343: the XMB keeps live data in VRAM 0x110000..0x13ffff, so every probe case that writes
     there draws only when no framebuffer is scanned out (the game context). ge-raster-bounds and
@@ -16659,7 +16683,9 @@ class XmbVramRefusalTests(unittest.TestCase):
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
                  "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST\n")
+                 "    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || \\\n"
+                 "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n")
         self.assertIn(guard, self.ge)
         helper = self.ge[self.ge.index(guard):]
         helper = helper[:helper.index("#endif")]

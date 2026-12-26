@@ -48,6 +48,9 @@
 //     (PSP-GE-EXACT-001 to -005, #2808): the rounding of blending, texture functions, bilinear
 //     filtering, 16-bit targets with dithering, and fog and interpolation, every pair of 8-bit inputs of
 //     a rule in one 256x256 cell. Game context only. Their own section; see there.
+//   CASE=ge-time-vertex, ge-time-through, ge-time-texture, ge-time-fill and ge-time-misc
+//     (PSP-GE-TIME-001 to -005, #6092): the GE time of the classes src/rt/ge.c's time model marks
+//     UNMEASURED_NEAREST. Game context only. Their own section; see there.
 //
 // ge-sample: each draw is one raw display list (no libpspgu) into a 64x32 8888 framebuffer
 // at VRAM offset 0x100000, cleared by the CPU through the uncached VRAM mirror before the list is
@@ -133,6 +136,12 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_EXACT_TARGET 273
 #define GE_CASE_EXACT_RASTER 274
 #define GE_CASE_EXACT_REST 1272
+#define GE_CASE_TIME_VERTEX 275
+#define GE_CASE_TIME_THROUGH 276
+#define GE_CASE_TIME_TEXTURE 277
+#define GE_CASE_TIME_FILL 278
+#define GE_CASE_TIME_MISC 279
+#define GE_CASE_TIME_ALL 1275
 
 #if PSP_ORACLE_CASE == GE_CASE_SAMPLE
 #define HLE_CAMPAIGN_ID "ge-sample"
@@ -221,6 +230,30 @@ static volatile int s_tc_pending;
 #define HLE_CAMPAIGN_ID "ge-exact-raster"
 #define HLE_TEST_ID "PSP-GE-EXACT-005"
 #define HLE_LOG "host0:/ge_exact_raster_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_TIME_ALL
+#define HLE_CAMPAIGN_ID "ge-time-all"
+#define HLE_TEST_ID "PSP-GE-TIME-006"
+#define HLE_LOG "host0:/ge_time_all_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_TIME_VERTEX
+#define HLE_CAMPAIGN_ID "ge-time-vertex"
+#define HLE_TEST_ID "PSP-GE-TIME-001"
+#define HLE_LOG "host0:/ge_time_vertex_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_TIME_THROUGH
+#define HLE_CAMPAIGN_ID "ge-time-through"
+#define HLE_TEST_ID "PSP-GE-TIME-002"
+#define HLE_LOG "host0:/ge_time_through_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_TIME_TEXTURE
+#define HLE_CAMPAIGN_ID "ge-time-texture"
+#define HLE_TEST_ID "PSP-GE-TIME-003"
+#define HLE_LOG "host0:/ge_time_texture_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_TIME_FILL
+#define HLE_CAMPAIGN_ID "ge-time-fill"
+#define HLE_TEST_ID "PSP-GE-TIME-004"
+#define HLE_LOG "host0:/ge_time_fill_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_TIME_MISC
+#define HLE_CAMPAIGN_ID "ge-time-misc"
+#define HLE_TEST_ID "PSP-GE-TIME-005"
+#define HLE_LOG "host0:/ge_time_misc_log.txt"
 #else
 #error probe_ge_sample.c has no case for this PSP_ORACLE_CASE
 #endif
@@ -275,7 +308,9 @@ int module_stop(SceSize args, void *argp)
 #if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \
     PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \
     (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || \
-    PSP_ORACLE_CASE == GE_CASE_EXACT_REST
+    PSP_ORACLE_CASE == GE_CASE_EXACT_REST || \
+    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \
+    PSP_ORACLE_CASE == GE_CASE_TIME_ALL
 
 #include <pspdisplay.h>
 
@@ -7779,6 +7814,781 @@ static int hle_run(void)
 }
 
 #endif /* GE_CASE_EXACT_* */
+
+/* ------------------------------------------------------------------------- */
+#if (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || PSP_ORACLE_CASE == GE_CASE_TIME_ALL
+
+/* ==== GE time of the classes ge-timing did not cover (PSP-GE-TIME-001 to -005, #6092) ====
+ * src/rt/ge.c's GE time model charges a class PSP-GE-TIMING-001 did not measure as the nearest measured one, marked
+ * UNMEASURED_NEAREST. These cases time those classes, each case with a few classes already measured as controls.
+ *
+ *   ge-time-vertex (275)   transformed vertices: index sizes and indexed 16- and 8-bit positions, 16-bit colours, 8- and 16-bit
+ *                          texture coordinates, normals and weights, 0 to 4 lights and light kinds, morphing, formats games
+ *                          use, and last Bezier and spline patches.
+ *   ge-time-through (276)  through mode: attribute formats, strips, fans, sprites, points, lines by length and
+ *                          direction, and triangle against sprite spans by width.
+ *   ge-time-texture (277)  texture formats, sides from 8 to 512, not square, swizzled, in eDRAM, one linear filter, and
+ *                          texels skipped or repeated; last DXT3 and DXT5.
+ *   ge-time-fill (278)     fill by span width and pixel format, depth on narrow spans, clears, and every per-pixel state on 8888
+ *                          and 5650.
+ *   ge-time-misc (279)     CLUT loads by size, texture switches, transformed triangles by size with their pixels, and
+ *                          last block transfers by direction, texel size and row length.
+ *   ge-time-all (1275)     -fill, -through, -texture, -vertex and -misc in one launch, with the same records.
+ *
+ * Method: microseconds from just before sceGeListEnQueue to the first sceGeDrawSync(1) poll that reads done, at
+ * 222/111 MHz, buffers in cached RAM written back first. No GE callback is registered, so none can outlive the probe.
+ * A cell runs one list with a little work and one with four times as much, GT2_REPS times each; both lists set up the
+ * same state and end the same way, so the difference of their medians holds only the extra work. result: thousandths
+ * of a bus clock per unit, from that difference. Words: units of the small and the large list, their command words,
+ * min, median and max us of the small list, the same of the large one, median us until the enqueue returned (large
+ * list), completed runs, timeouts, the last enqueue error, the unit (0 vertex, 1 primitive, 2 pixel, 3 patch, 4 byte,
+ * 5 CLUT entry). `setup` holds the clocks.
+ *
+ * Every list is queued with a GE context and waited for at most GT2_DEADLINE_US; its cell's step line is written first. After
+ * one that did not end the GE is reset once and every later cell is skipped (one record `skipped`; also after four minutes, result 0xfffffffe). The case draws only when no
+ * framebuffer is scanned out (gs_scanout_refusal, the game context), writes only VRAM 0x100000 to 0x1fffff and its own
+ * RAM, and puts the clocks back at the end. No SIGNAL, no flash, no stored settings. */
+
+#include <psppower.h>
+
+#define GT2_PART(c) (PSP_ORACLE_CASE == (c) || PSP_ORACLE_CASE == GE_CASE_TIME_ALL)
+#define GT2_RUN_US 240000000u       /* no new cell after this long */
+#define GT2_FB 0x00100000u
+#define GT2_ZB 0x00180000u
+#define GT2_REPS 5u
+#define GT2_DEADLINE_US 200000u
+#define GT2_LIST_WORDS 8192u
+#define GT2_VTX_BYTES (192u * 1024u)
+#define GT2_BATCH 768u              /* vertices a PRIM; the same ones are drawn again for more work */
+#define GT2_W 480u
+#define GT2_H 256u
+
+enum { GT2_VERTEX, GT2_PRIM, GT2_PIXEL, GT2_PATCH, GT2_BYTE, GT2_ENTRY };
+
+static struct {
+    uint32_t tex[512u * 512u];
+    uint32_t clut[1024];
+    uint8_t vtx[GT2_VTX_BYTES];
+    uint32_t idx[GT2_BATCH];
+    uint32_t list[GT2_LIST_WORDS];
+} s_gt2 __attribute__((aligned(64)));
+static PspGeContext s_gt2_ctx __attribute__((aligned(64)));
+static uint32_t s_gt2_n, s_gt2_bus;
+
+#ifndef GT2_PHYS                    /* a host check of the lists may map them elsewhere */
+#define GT2_PHYS(p) ((uint32_t)(uintptr_t)(p) & 0x0fffffffu)
+#endif
+
+/* Whether the case has run so long that no further cell may start. */
+static uint32_t s_gt2_started, s_gt2_stop = 0xffffffffu;
+static int gt2_late(void)
+{
+    if (sceKernelGetSystemTimeLow() - s_gt2_started < GT2_RUN_US) return 0;
+    s_gt2_stop = 0xfffffffeu;
+    return 1;
+}
+
+static void gt2_w(uint32_t cmd, uint32_t data)
+{
+    if (s_gt2_n < GT2_LIST_WORDS) s_gt2.list[s_gt2_n++] = cmd << 24 | (data & 0x00ffffffu);
+}
+
+static uint32_t gt2_bits(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static void gt2_wf(uint32_t cmd, float f)
+{
+    gt2_w(cmd, gt2_bits(f) >> 8);
+}
+
+#if GT2_PART(GE_CASE_TIME_TEXTURE) || GT2_PART(GE_CASE_TIME_MISC)
+/* A guest address in two registers: low 24 bits, then bits 24 to 27 above `low` (a buffer width). */
+static void gt2_addr(uint32_t cmd, uint32_t cmd_high, uint32_t at, uint32_t low)
+{
+    gt2_w(cmd, at);
+    gt2_w(cmd_high, (at >> 8 & 0x000f0000u) | low);
+}
+#endif
+
+/* Full base state: 8888 target, everything per pixel off, identity transform with x, y in -1..1 over 480x256. */
+static void gt2_begin(void)
+{
+    static const uint8_t zero[] = {0x13, 0x15, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23,
+                                   0x24, 0x25, 0x27, 0x28, 0x4a, 0x4b, 0x51, 0x53, 0x54, 0x5e, 0xc0, 0xc2, 0xc6, 0xc7, 0xc8, 0xca, 0xcd,
+                                   0xcf, 0xd3, 0xd4, 0xd6, 0xd9, 0xda, 0xdd, 0xe0, 0xe1, 0xe8, 0xe9, 0x44};
+    s_gt2_n = 0;
+    for (uint32_t i = 0; i < sizeof(zero); i++) gt2_w(zero[i], 0);
+    gt2_w(0x9cu, GT2_FB); gt2_w(0x9du, 512u); gt2_w(0xd2u, 3u);
+    gt2_w(0x9eu, GT2_ZB); gt2_w(0x9fu, 512u);
+    gt2_w(0x16u, (GT2_W - 1u) | (GT2_H - 1u) << 10); gt2_w(0xd5u, (GT2_W - 1u) | (GT2_H - 1u) << 10);
+    gt2_w(0xd7u, 0xffffu); gt2_w(0x50u, 1u); gt2_w(0xe7u, 1u); gt2_w(0xdbu, 0x00ff0001u); gt2_w(0xd8u, 1u);
+    gt2_w(0xdcu, 0x00ff0001u); gt2_w(0xdeu, 1u); gt2_w(0xe6u, 3u); gt2_w(0xdfu, 0x32u); gt2_wf(0xceu, 1.0f);
+    gt2_w(0x55u, 0xffffffu); gt2_w(0x56u, 0xffffffu); gt2_w(0x57u, 0xffffffu); gt2_w(0x58u, 0xffu); gt2_wf(0x5bu, 4.0f);
+    gt2_w(0x5cu, 0x202020u); gt2_w(0x5du, 0xffu); gt2_w(0xc9u, 3u); gt2_wf(0x48u, 1.0f); gt2_wf(0x49u, 1.0f);
+    for (uint32_t m = 0; m < 3u; m++) {
+        gt2_w(0x3au + 2u * m, 0);
+        for (uint32_t i = 0; i < (m == 2u ? 16u : 12u); i++) gt2_wf(0x3bu + 2u * m, i % (m == 2u ? 5u : 4u) == 0u ? 1.0f : 0.0f);
+    }
+    gt2_wf(0x42u, (float)GT2_W / 2.0f); gt2_wf(0x43u, -(float)GT2_H / 2.0f);
+    gt2_wf(0x45u, 2048.0f); gt2_wf(0x46u, 2048.0f); gt2_wf(0x47u, 32768.0f);
+    gt2_w(0x4cu, (2048u - GT2_W / 2u) << 4); gt2_w(0x4du, (2048u - GT2_H / 2u) << 4);
+}
+
+static uint32_t gt2_median(uint32_t *v, uint32_t n)
+{
+    for (uint32_t i = 1; i < n; i++) {
+        for (uint32_t j = i; j > 0u && v[j - 1u] > v[j]; j--) {
+            const uint32_t t = v[j]; v[j] = v[j - 1u]; v[j - 1u] = t;
+        }
+    }
+    return n ? v[n / 2u] : 0xffffffffu;
+}
+
+/* Adds `passes` passes of a cell's work to the list, after its state, and returns their units. */
+typedef uint32_t (*gt2_build)(const uint32_t *a, uint32_t passes);
+
+/* One cell. Returns 0 when nothing more may be queued. */
+static int gt2_cell(const char *name, uint32_t unit, gt2_build build, const uint32_t *a, uint32_t passes)
+{
+    uint32_t out[15];
+    int idle = 1;
+    if (gt2_late()) return 0;
+    memset(out, 0, sizeof(out));
+    hle_step(name);
+    for (uint32_t s = 0; s < 2u && idle; s++) {
+        uint32_t done[GT2_REPS], enq[GT2_REPS], n = 0;
+        PspGeListArgs args;
+        gt2_begin();
+        out[s] = build(a, s ? 4u * passes : passes);
+        gt2_w(0x0fu, 0);
+        gt2_w(0x0cu, 0);
+        out[2u + s] = s_gt2_n;
+        memset(&args, 0, sizeof(args));
+        args.size = sizeof(args);
+        args.context = &s_gt2_ctx;
+        sceKernelDcacheWritebackAll();
+        for (uint32_t r = 0; r < GT2_REPS && idle; r++) {
+            uint32_t t = 0;
+            const uint32_t t0 = sceKernelGetSystemTimeLow();
+            const int qid = sceGeListEnQueue(s_gt2.list, NULL, -1, &args);
+            const uint32_t t1 = sceKernelGetSystemTimeLow();
+            if (qid < 0) {
+                out[13] = (uint32_t)qid;
+                continue;
+            }
+            for (;;) {
+                const int state = sceGeDrawSync(1);
+                t = sceKernelGetSystemTimeLow();
+                if (state == PSP_GE_LIST_DONE) break;
+                if (t - t0 >= GT2_DEADLINE_US) {
+                    out[12]++;
+                    idle = 0;
+                    break;
+                }
+            }
+            if (!idle) break;
+            done[n] = t - t0; enq[n++] = t1 - t0;
+        }
+        const uint32_t med = gt2_median(done, n);
+        out[4u + 3u * s] = n ? done[0] : 0xffffffffu; out[5u + 3u * s] = med; out[6u + 3u * s] = n ? done[n - 1u] : 0xffffffffu;
+        out[10] = gt2_median(enq, n); out[11] += n;
+    }
+    if (!idle) {                    /* reset the queue once, wait at most half a second for an idle GE, then stop */
+        PspGeBreakParam param;
+        memset(&param, 0, sizeof(param));
+        (void)sceGeBreak(1, &param);
+        for (uint32_t i = 0; i < 5000u && sceGeDrawSync(1) != PSP_GE_LIST_DONE; i++) sceKernelDelayThread(100);
+    }
+    out[14] = unit;
+    const uint32_t us = out[8] - out[5], units = out[1] - out[0];
+    const int ok = out[11] == 2u * GT2_REPS;
+    hle_record(name, ok ? "PASS" : idle ? "FAIL" : "TIMEOUT",
+               ok && units ? (uint32_t)((uint64_t)us * s_gt2_bus * 1000u / units) : 0xffffffffu, out, 15);
+    return idle;
+}
+
+static uint32_t gt2_size(uint32_t fmt)
+{
+    return fmt == 3u ? 4u : fmt;
+}
+
+/* One vertex attribute: a float, or a signed 16- or 8-bit fraction. */
+static void gt2_put(uint8_t *p, uint32_t fmt, float v)
+{
+    if (fmt == 3u) {
+        memcpy(p, &v, 4);
+    } else if (fmt == 2u) {
+        const int16_t q = (int16_t)(v * 32767.0f);
+        memcpy(p, &q, 2);
+    } else if (fmt == 1u) {
+        *(int8_t *)p = (int8_t)(v * 127.0f);
+    }
+}
+
+/* Lay out `vtype` and write GT2_BATCH vertices; (x, y)(i) gives a position, in pixels in through mode. Returns the stride. */
+static uint32_t gt2_pack(uint32_t vtype, void (*at)(const uint32_t *a, uint32_t i, float *xyuv), const uint32_t *a, uint32_t count)
+{
+    const uint32_t tf = vtype & 3u, cf = vtype >> 2 & 7u, nf = vtype >> 5 & 3u, pf = vtype >> 7 & 3u, wf = vtype >> 9 & 3u;
+    const uint32_t nw = wf ? (vtype >> 14 & 7u) + 1u : 0u, morph = (vtype >> 18 & 7u) + 1u, through = vtype >> 23 & 1u;
+    const uint32_t size[5] = {gt2_size(wf), gt2_size(tf), cf == 7u ? 4u : cf ? 2u : 0u, gt2_size(nf), gt2_size(pf)};
+    const uint32_t num[5] = {nw, 2u, 1u, 3u, 3u};
+    uint32_t off[5], end = 0, align = 1;
+    for (uint32_t i = 0; i < 5u; i++) {
+        if (size[i]) end = (end + size[i] - 1u) & ~(size[i] - 1u);
+        off[i] = end;
+        end += size[i] * num[i];
+        if (size[i] > align) align = size[i];
+    }
+    const uint32_t one = (end + align - 1u) & ~(align - 1u);
+    if (one * morph * count > GT2_VTX_BYTES) return 0;
+    memset(s_gt2.vtx, 0, one * morph * count);
+    for (uint32_t i = 0; i < count * morph; i++) {
+        uint8_t *v = s_gt2.vtx + i * one;
+        float p[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        at(a, i / morph, p);
+        for (uint32_t w = 0; w < nw; w++) gt2_put(v + off[0] + w * size[0], wf, 1.0f / (float)nw);
+        if (cf) memset(v + off[2], 0xff, size[2]);
+        if (nf) gt2_put(v + off[3] + 2u * size[3], nf, 1.0f);
+        for (uint32_t k = 0; k < 2u; k++) {
+            if (through && pf == 2u) {
+                const int16_t q = (int16_t)p[k];
+                memcpy(v + off[4] + k * 2u, &q, 2);
+            } else {
+                gt2_put(v + off[4] + k * size[4], pf, p[k]);
+            }
+            if (through && tf == 2u) {
+                const int16_t q = (int16_t)p[2u + k];
+                memcpy(v + off[1] + k * 2u, &q, 2);
+            } else {
+                gt2_put(v + off[1] + k * size[1], tf, p[2u + k]);
+            }
+        }
+    }
+    return one * morph;
+}
+
+/* `passes` PRIMs over the same `count` vertices. */
+static void gt2_prims(uint32_t type, uint32_t vtype, uint32_t count, uint32_t passes)
+{
+    const uint32_t at = GT2_PHYS(s_gt2.vtx), idx = GT2_PHYS(s_gt2.idx);
+    gt2_w(0x12u, vtype);
+    for (uint32_t i = 0; i < passes; i++) {
+        gt2_w(0x10u, at >> 8 & 0x000f0000u);
+        gt2_w(0x01u, at);
+        if (vtype >> 11 & 3u) gt2_w(0x02u, idx);
+        gt2_w(0x04u, type << 16 | count);
+    }
+}
+
+#define GT2_COUNT(t) ((uint32_t)(sizeof(t) / sizeof((t)[0])))
+#define GT2_THROUGH 0x00800000u
+#define GT2_P8 0x080u
+#define GT2_P16 0x100u
+#define GT2_PF 0x180u
+#define GT2_C565 0x010u
+#define GT2_C5551 0x014u
+#define GT2_C4444 0x018u
+#define GT2_C8888 0x01cu
+#define GT2_T8 0x001u
+#define GT2_T16 0x002u
+#define GT2_TF 0x003u
+#define GT2_N8 0x020u
+#define GT2_N16 0x040u
+#define GT2_NF 0x060u
+#define GT2_WT(fmt, n) ((uint32_t)(fmt) << 9 | ((uint32_t)(n) - 1u) << 14)
+#define GT2_I(fmt) ((uint32_t)(fmt) << 11)
+#define GT2_MORPH(n) (((uint32_t)(n) - 1u) << 18)
+
+#if PSP_ORACLE_CASE != GE_CASE_TIME_VERTEX     /* so the joined case has it too */
+/* Sprites of w x h that tile the target; two vertices each. a[0], a[1]: w, h; a[2]: texels a pixel, times 16. */
+static void gt2_at_tile(const uint32_t *a, uint32_t i, float *p)
+{
+    const uint32_t cols = GT2_W / a[0], k = i / 2u, x = (k % cols + (i & 1u)) * a[0], y = (k / cols + (i & 1u)) * a[1];
+    p[0] = (float)x; p[1] = (float)y;
+    p[2] = (float)(x * a[2] / 16u); p[3] = (float)(y * a[2] / 16u);
+}
+
+#if PSP_ORACLE_CASE != GE_CASE_TIME_MISC
+static uint32_t gt2_tiles(const uint32_t *a)
+{
+    const uint32_t n = 2u * (GT2_W / a[0]) * (GT2_H / a[1]);
+    return n < GT2_BATCH ? n : GT2_BATCH;
+}
+#endif
+#endif
+
+#if GT2_PART(GE_CASE_TIME_VERTEX) || GT2_PART(GE_CASE_TIME_THROUGH)
+/* Three consecutive vertices always span a triangle of about two pixels, in a list or a strip. a[1]: 1 in through mode. */
+static void gt2_at_tiny(const uint32_t *a, uint32_t i, float *p)
+{
+    const float d = a[1] ? 2.0f : 2.0f / 127.0f;
+    p[0] = (i & 1u) ? d : 0.0f;
+    p[1] = (i >> 1 & 1u) ? d : 0.0f;
+    if (a[1]) { p[0] += 240.0f; p[1] += 128.0f; }
+}
+#endif
+
+#if GT2_PART(GE_CASE_TIME_VERTEX)
+/* a[0]: vertex type; a[1]: 0; a[2]: lights; a[3]: the lights' type register; a[4]: index pattern, 0 rising, 1 every
+ * vertex once in 255, 2 four vertices over and over; a[5]: primitive */
+static uint32_t gt2_vertices(const uint32_t *a, uint32_t passes)
+{
+    const uint32_t vtype = a[0], idx = vtype >> 11 & 3u;
+    if (!gt2_pack(vtype, gt2_at_tiny, a, GT2_BATCH)) return 0;
+    for (uint32_t i = 0; i < GT2_BATCH && idx; i++) {
+        const uint32_t v = a[4] == 0u ? i : a[4] == 1u ? i % 255u : i % 3u;
+        if (idx == 1u) ((uint8_t *)s_gt2.idx)[i] = (uint8_t)v;
+        else if (idx == 2u) ((uint16_t *)s_gt2.idx)[i] = (uint16_t)v;
+        else s_gt2.idx[i] = v;
+    }
+    if (vtype >> 9 & 3u) {
+        gt2_w(0x2au, 0);
+        for (uint32_t i = 0; i < 96u; i++) gt2_wf(0x2bu, i % 12u % 4u == 0u ? 1.0f : 0.0f);
+    }
+    for (uint32_t i = 0; i < 8u; i++) gt2_wf(0x2cu + i, 1.0f / (float)((vtype >> 18 & 7u) + 1u));
+    if (a[2] != 0xffu) {
+        gt2_w(0x17u, 1);
+        for (uint32_t l = 0; l < 4u; l++) {
+            gt2_w(0x18u + l, l < a[2]);
+            gt2_w(0x5fu + l, a[3]);
+            for (uint32_t i = 0; i < 3u; i++) {
+                gt2_wf(0x63u + 3u * l + i, i == 2u ? 1.0f : 0.25f);
+                gt2_wf(0x6fu + 3u * l + i, i == 2u ? -1.0f : 0.0f);
+                gt2_wf(0x7bu + 3u * l + i, i == 0u ? 1.0f : 0.1f);
+                gt2_w(0x8fu + 3u * l + i, 0x404040u);
+            }
+            gt2_wf(0x87u + l, 2.0f); gt2_wf(0x8bu + l, 0.5f);
+        }
+    }
+    gt2_prims(a[5], vtype, GT2_BATCH, passes);
+    return GT2_BATCH * passes;
+}
+
+/* a[0]: spline, a[1], a[2]: control points in u and v, a[3]: division; a[4]: vertex type */
+static void gt2_at_patch(const uint32_t *a, uint32_t i, float *p)
+{
+    p[0] = (float)(i % a[1]) / (float)(a[1] - 1u) * 0.125f;     /* 30 x 16 pixels */
+    p[1] = (float)(i / a[1]) / (float)(a[2] - 1u) * 0.125f;
+}
+
+static uint32_t gt2_patches(const uint32_t *a, uint32_t passes)
+{
+    const uint32_t at = GT2_PHYS(s_gt2.vtx);
+    if (!gt2_pack(a[4], gt2_at_patch, a, a[1] * a[2])) return 0;
+    gt2_w(0x36u, a[3] | a[3] << 8); gt2_w(0x37u, 0); gt2_w(0x38u, 0);
+    gt2_w(0x12u, a[4]);
+    for (uint32_t i = 0; i < passes; i++) {
+        gt2_w(0x10u, at >> 8 & 0x000f0000u);
+        gt2_w(0x01u, at);
+        gt2_w(a[0] ? 0x06u : 0x05u, a[1] | a[2] << 8 | (a[0] ? 0x0f0000u : 0u));
+    }
+    return passes;
+}
+
+static int gt2_run_vertex(void)
+{
+    static const struct { const char *name; uint32_t a[6]; } cell[] = {
+        {"c-pos32", {GT2_PF, 0, 0xff, 0, 0, 3}}, {"c-pos16", {GT2_P16, 0, 0xff, 0, 0, 3}},
+        {"c-pos8", {GT2_P8, 0, 0xff, 0, 0, 3}}, {"c-strip", {GT2_PF, 0, 0xff, 0, 0, 4}},
+        {"fan", {GT2_PF, 0, 0xff, 0, 0, 5}},
+        {"i16", {GT2_PF | GT2_I(2), 0, 0xff, 0, 0, 3}}, {"i16-255", {GT2_PF | GT2_I(2), 0, 0xff, 0, 1, 3}},
+        {"i16-same", {GT2_PF | GT2_I(2), 0, 0xff, 0, 2, 3}}, {"i8-255", {GT2_PF | GT2_I(1), 0, 0xff, 0, 1, 3}},
+        {"i8-same", {GT2_PF | GT2_I(1), 0, 0xff, 0, 2, 3}}, {"i32", {GT2_PF | GT2_I(3), 0, 0xff, 0, 0, 3}},
+        {"i16-pos16", {GT2_P16 | GT2_I(2), 0, 0xff, 0, 0, 3}}, {"i16-pos8", {GT2_P8 | GT2_I(2), 0, 0xff, 0, 0, 3}},
+        {"i8-pos16", {GT2_P16 | GT2_I(1), 0, 0xff, 0, 1, 3}}, {"i8-pos8", {GT2_P8 | GT2_I(1), 0, 0xff, 0, 1, 3}},
+        {"i16-strip", {GT2_PF | GT2_I(2), 0, 0xff, 0, 0, 4}},
+        {"c-col8888", {GT2_PF | GT2_C8888, 0, 0xff, 0, 0, 3}}, {"col565", {GT2_PF | GT2_C565, 0, 0xff, 0, 0, 3}},
+        {"col5551", {GT2_PF | GT2_C5551, 0, 0xff, 0, 0, 3}}, {"col4444", {GT2_PF | GT2_C4444, 0, 0xff, 0, 0, 3}},
+        {"c-uv32", {GT2_PF | GT2_TF, 0, 0xff, 0, 0, 3}}, {"uv16", {GT2_PF | GT2_T16, 0, 0xff, 0, 0, 3}},
+        {"uv8", {GT2_PF | GT2_T8, 0, 0xff, 0, 0, 3}}, {"c-nrm32", {GT2_PF | GT2_NF, 0, 0xff, 0, 0, 3}},
+        {"nrm16", {GT2_PF | GT2_N16, 0, 0xff, 0, 0, 3}}, {"nrm8", {GT2_PF | GT2_N8, 0, 0xff, 0, 0, 3}},
+        {"p16-c565", {GT2_P16 | GT2_C565, 0, 0xff, 0, 0, 3}}, {"p16-uv16", {GT2_P16 | GT2_T16, 0, 0xff, 0, 0, 3}},
+        {"p16-n8", {GT2_P16 | GT2_N8, 0, 0xff, 0, 0, 3}}, {"p8-uv8", {GT2_P8 | GT2_T8, 0, 0xff, 0, 0, 3}},
+        {"p16-uv16-c565", {GT2_P16 | GT2_T16 | GT2_C565, 0, 0xff, 0, 0, 3}},
+        {"p16-uv16-n8", {GT2_P16 | GT2_T16 | GT2_N8, 0, 0xff, 0, 0, 3}},
+        {"p16-uv8-n8", {GT2_P16 | GT2_T8 | GT2_N8, 0, 0xff, 0, 0, 3}},
+        {"pf-uvf-c8888", {GT2_PF | GT2_TF | GT2_C8888, 0, 0xff, 0, 0, 3}},
+        {"pf-uvf-nf", {GT2_PF | GT2_TF | GT2_NF, 0, 0xff, 0, 0, 3}},
+        {"p16-all16-i16", {GT2_P16 | GT2_T16 | GT2_C565 | GT2_N8 | GT2_I(2), 0, 0xff, 0, 0, 3}},
+        {"c-w32-1", {GT2_PF | GT2_WT(3, 1), 0, 0xff, 0, 0, 3}}, {"w16-1", {GT2_PF | GT2_WT(2, 1), 0, 0xff, 0, 0, 3}},
+        {"w8-1", {GT2_PF | GT2_WT(1, 1), 0, 0xff, 0, 0, 3}}, {"w32-2", {GT2_PF | GT2_WT(3, 2), 0, 0xff, 0, 0, 3}},
+        {"w32-3", {GT2_PF | GT2_WT(3, 3), 0, 0xff, 0, 0, 3}}, {"c-w32-4", {GT2_PF | GT2_WT(3, 4), 0, 0xff, 0, 0, 3}},
+        {"w16-4", {GT2_PF | GT2_WT(2, 4), 0, 0xff, 0, 0, 3}}, {"w8-4", {GT2_PF | GT2_WT(1, 4), 0, 0xff, 0, 0, 3}},
+        {"w16-8", {GT2_PF | GT2_WT(2, 8), 0, 0xff, 0, 0, 3}}, {"w8-8", {GT2_PF | GT2_WT(1, 8), 0, 0xff, 0, 0, 3}},
+        {"w8-4-p16-n8", {GT2_P16 | GT2_N8 | GT2_WT(1, 4), 0, 0xff, 0, 0, 3}},
+        {"w8-8-p16-n8-uv16", {GT2_P16 | GT2_N8 | GT2_T16 | GT2_WT(1, 8), 0, 0xff, 0, 0, 3}},
+        {"c-lights0", {GT2_PF | GT2_NF, 0, 0, 0, 0, 3}}, {"c-lights1", {GT2_PF | GT2_NF, 0, 1, 0, 0, 3}},
+        {"lights2", {GT2_PF | GT2_NF, 0, 2, 0, 0, 3}}, {"lights3", {GT2_PF | GT2_NF, 0, 3, 0, 0, 3}},
+        {"c-lights4", {GT2_PF | GT2_NF, 0, 4, 0, 0, 3}}, {"dir-spec1", {GT2_PF | GT2_NF, 0, 1, 1, 0, 3}},
+        {"dir-spec4", {GT2_PF | GT2_NF, 0, 4, 1, 0, 3}}, {"dir-pow4", {GT2_PF | GT2_NF, 0, 4, 2, 0, 3}},
+        {"point1", {GT2_PF | GT2_NF, 0, 1, 0x100, 0, 3}}, {"point4", {GT2_PF | GT2_NF, 0, 4, 0x100, 0, 3}},
+        {"spot1", {GT2_PF | GT2_NF, 0, 1, 0x200, 0, 3}}, {"spot4", {GT2_PF | GT2_NF, 0, 4, 0x200, 0, 3}},
+        {"spot-spec4", {GT2_PF | GT2_NF, 0, 4, 0x201, 0, 3}}, {"lights4-p16-n8", {GT2_P16 | GT2_N8, 0, 4, 0, 0, 3}},
+        {"morph2", {GT2_PF | GT2_MORPH(2), 0, 0xff, 0, 0, 3}}, {"morph4", {GT2_PF | GT2_MORPH(4), 0, 0xff, 0, 0, 3}},
+        {"morph8", {GT2_PF | GT2_MORPH(8), 0, 0xff, 0, 0, 3}}, {"morph2-p16", {GT2_P16 | GT2_MORPH(2), 0, 0xff, 0, 0, 3}},
+        {"morph2-nf", {GT2_PF | GT2_NF | GT2_MORPH(2), 0, 0xff, 0, 0, 3}},
+    };
+    static const struct { const char *name; uint32_t a[5]; } patch[] = {
+        {"bez-4x4-1", {0, 4, 4, 1, GT2_PF}}, {"bez-4x4-2", {0, 4, 4, 2, GT2_PF}}, {"bez-4x4-4", {0, 4, 4, 4, GT2_PF}},
+        {"bez-4x4-8", {0, 4, 4, 8, GT2_PF}}, {"bez-4x4-16", {0, 4, 4, 16, GT2_PF}}, {"bez-7x7-4", {0, 7, 7, 4, GT2_PF}},
+        {"bez-4x4-4-p16", {0, 4, 4, 4, GT2_P16}}, {"bez-4x4-4-uvc", {0, 4, 4, 4, GT2_PF | GT2_TF | GT2_C8888}},
+        {"spl-4x4-4", {1, 4, 4, 4, GT2_PF}}, {"spl-4x4-8", {1, 4, 4, 8, GT2_PF}}, {"spl-7x7-4", {1, 7, 7, 4, GT2_PF}},
+    };
+    int ok = 1;
+    for (uint32_t i = 0; i < GT2_COUNT(cell) && ok; i++) ok = gt2_cell(cell[i].name, GT2_VERTEX, gt2_vertices, cell[i].a, 6u);
+    for (uint32_t i = 0; i < GT2_COUNT(patch) && ok; i++) ok = gt2_cell(patch[i].name, GT2_PATCH, gt2_patches, patch[i].a, 64u);
+    return ok;
+}
+#endif
+
+#if GT2_PART(GE_CASE_TIME_THROUGH)
+/* a[0]: vertex type, a[1]: 1, a[2]: primitive type, a[3]: vertices a primitive (0: a strip or fan) */
+static uint32_t gt2_tinies(const uint32_t *a, uint32_t passes)
+{
+    if (!gt2_pack(a[0], gt2_at_tiny, a, GT2_BATCH)) return 0;
+    gt2_prims(a[2], a[0], GT2_BATCH, passes);
+    return passes * (a[3] ? GT2_BATCH / a[3] : GT2_BATCH - 2u);
+}
+
+/* a[0], a[1]: a line's dx, dy; a[2]: 1 for a strip that goes there and back */
+static void gt2_at_line(const uint32_t *a, uint32_t i, float *p)
+{
+    const uint32_t k = a[2] ? 0u : i / 2u;
+    p[0] = (float)(k % 8u * 4u + (i & 1u ? a[0] : 0u));
+    p[1] = (float)(k / 8u % 32u * 2u + (i & 1u ? a[1] : 0u));
+}
+
+static uint32_t gt2_lines(const uint32_t *a, uint32_t passes)
+{
+    const uint32_t vtype = GT2_THROUGH | GT2_P16 | GT2_C8888;
+    if (!gt2_pack(vtype, gt2_at_line, a, 128u)) return 0;
+    gt2_prims(a[2] ? 2u : 1u, vtype, 128u, passes);
+    return passes * (a[2] ? 127u : 64u);
+}
+
+/* The tiles of gt2_at_tile as two triangles each. */
+static void gt2_at_quad(const uint32_t *a, uint32_t i, float *p)
+{
+    static const uint8_t corner[6] = {0, 1, 2, 2, 1, 3};
+    const uint32_t cols = GT2_W / a[0], k = i / 6u, c = corner[i % 6u];
+    p[0] = (float)((k % cols + (c & 1u)) * a[0]); p[1] = (float)((k / cols + (c >> 1)) * a[1]);
+}
+
+/* a[0], a[1]: w, h; a[2]: 0; a[3]: 1 for triangles, 0 for sprites */
+static uint32_t gt2_spans(const uint32_t *a, uint32_t passes)
+{
+    const uint32_t vtype = GT2_THROUGH | GT2_P16 | GT2_C8888, tiles = gt2_tiles(a) / 2u;
+    const uint32_t use = a[3] && tiles > GT2_BATCH / 6u ? GT2_BATCH / 6u : tiles, count = use * (a[3] ? 6u : 2u);
+    if (!gt2_pack(vtype, a[3] ? gt2_at_quad : gt2_at_tile, a, count)) return 0;
+    gt2_prims(a[3] ? 3u : 6u, vtype, count, passes);
+    return passes * use * a[0] * a[1];
+}
+
+static int gt2_run_through(void)
+{
+    static const struct { const char *name; uint32_t a[4]; } tiny[] = {
+        {"c-tri-p16-c8888", {GT2_THROUGH | GT2_P16 | GT2_C8888, 1, 3, 3}}, {"tri-p16", {GT2_THROUGH | GT2_P16, 1, 3, 3}},
+        {"tri-pf", {GT2_THROUGH | GT2_PF, 1, 3, 3}}, {"tri-p16-c565", {GT2_THROUGH | GT2_P16 | GT2_C565, 1, 3, 3}},
+        {"tri-p16-c4444", {GT2_THROUGH | GT2_P16 | GT2_C4444, 1, 3, 3}}, {"tri-p16-uv16", {GT2_THROUGH | GT2_P16 | GT2_T16, 1, 3, 3}},
+        {"tri-pf-uvf", {GT2_THROUGH | GT2_PF | GT2_TF, 1, 3, 3}},
+        {"tri-p16-uv16-c8888", {GT2_THROUGH | GT2_P16 | GT2_T16 | GT2_C8888, 1, 3, 3}},
+        {"tri-pf-uvf-c8888", {GT2_THROUGH | GT2_PF | GT2_TF | GT2_C8888, 1, 3, 3}},
+        {"strip", {GT2_THROUGH | GT2_P16 | GT2_C8888, 1, 4, 0}}, {"thru-fan", {GT2_THROUGH | GT2_P16 | GT2_C8888, 1, 5, 0}},
+        {"sprite", {GT2_THROUGH | GT2_P16 | GT2_C8888, 1, 6, 2}}, {"sprite-uv16", {GT2_THROUGH | GT2_P16 | GT2_T16, 1, 6, 2}},
+        {"sprite-pf-uvf", {GT2_THROUGH | GT2_PF | GT2_TF, 1, 6, 2}}, {"point", {GT2_THROUGH | GT2_P16 | GT2_C8888, 1, 0, 1}},
+        {"point-pf", {GT2_THROUGH | GT2_PF | GT2_C8888, 1, 0, 1}},
+    };
+    static const uint16_t line[][3] = {{1, 0, 0}, {8, 0, 0}, {32, 0, 0}, {128, 0, 0}, {400, 0, 0}, {0, 8, 0}, {0, 32, 0},
+                                       {0, 128, 0}, {8, 8, 0}, {32, 32, 0}, {128, 128, 0}, {128, 32, 0}, {32, 128, 0},
+                                       {8, 0, 1}, {32, 32, 1}, {128, 0, 1}};
+    static const uint16_t span[][2] = {{2, 16}, {4, 16}, {8, 16}, {16, 16}, {32, 16}, {40, 16}, {48, 16}, {60, 16}, {80, 16},
+                                       {160, 16}, {480, 16}, {8, 128}, {32, 128}, {480, 128}, {480, 4}, {32, 2}};
+    char name[28];
+    int ok = 1;
+    for (uint32_t i = 0; i < GT2_COUNT(tiny) && ok; i++) ok = gt2_cell(tiny[i].name, GT2_PRIM, gt2_tinies, tiny[i].a, 6u);
+    for (uint32_t i = 0; i < 2u * GT2_COUNT(span) && ok; i++) {
+        const uint32_t w = span[i / 2u][0], h = span[i / 2u][1], a[4] = {w, h, 0u, i & 1u};
+        snprintf(name, sizeof(name), "%s-%ux%u", i & 1u ? "tris" : "spr", (unsigned int)w, (unsigned int)h);
+        ok = gt2_cell(name, GT2_PIXEL, gt2_spans, a, w * h < 512u ? 8u : 2u);
+    }
+    for (uint32_t i = 0; i < GT2_COUNT(line) && ok; i++) {
+        const uint32_t a[3] = {line[i][0], line[i][1], line[i][2]};
+        snprintf(name, sizeof(name), "line%s-%ux%u", a[2] ? "s" : "", (unsigned int)a[0], (unsigned int)a[1]);
+        ok = gt2_cell(name, GT2_PRIM, gt2_lines, a, a[0] + a[1] < 40u ? 32u : 6u);
+    }
+    return ok;
+}
+#endif
+
+#if GT2_PART(GE_CASE_TIME_TEXTURE) || GT2_PART(GE_CASE_TIME_MISC)
+/* Bind a texture: format, log2 sides, swizzle, filter word, 1 for eDRAM. */
+static void gt2_texture(uint32_t fmt, uint32_t lw, uint32_t lh, uint32_t swizzle, uint32_t filter, uint32_t vram)
+{
+    const uint32_t at = vram ? 0x04000000u : GT2_PHYS(s_gt2.tex), clut = GT2_PHYS(s_gt2.clut), w = 1u << lw;
+    gt2_w(0x1eu, 1); gt2_w(0xc2u, swizzle); gt2_w(0xc3u, fmt);
+    gt2_addr(0xa0u, 0xa8u, at, w < 32u ? 32u : w);
+    gt2_w(0xb8u, lh << 8 | lw); gt2_w(0xc6u, filter);
+    if (fmt >= 4u && fmt <= 7u) {
+        gt2_addr(0xb0u, 0xb1u, clut, 0u);
+        gt2_w(0xc5u, 0x00ff03u); gt2_w(0xc4u, fmt == 4u ? 2u : 32u);
+    }
+    gt2_w(0xcbu, 0);
+}
+#endif
+
+#if GT2_PART(GE_CASE_TIME_TEXTURE)
+/* a[0], a[1], a[2]: the tiles, a[3] format, a[4] log2 w | log2 h << 4, a[5] swizzle, a[6] filter, a[7] eDRAM */
+static uint32_t gt2_textured(const uint32_t *a, uint32_t passes)
+{
+    const uint32_t vtype = GT2_THROUGH | GT2_P16 | GT2_T16, count = gt2_tiles(a);
+    if (!gt2_pack(vtype, gt2_at_tile, a, count)) return 0;
+    gt2_texture(a[3], a[4] & 15u, a[4] >> 4, a[5], a[6], a[7]);
+    gt2_prims(6u, vtype, count, passes);
+    return passes * count / 2u * a[0] * a[1];
+}
+
+static int gt2_run_texture(void)
+{
+    /* format, log2 w, log2 h, swizzle, filter, eDRAM, texels a pixel x 16 */
+    static const struct { const char *name; uint16_t v[7]; } cell[] = {
+        {"c-565-64", {0, 6, 6, 0, 0, 0, 16}}, {"c-565-512", {0, 9, 9, 0, 0, 0, 16}}, {"c-8888-64", {3, 6, 6, 0, 0, 0, 16}},
+        {"c-8888-512", {3, 9, 9, 0, 0, 0, 16}}, {"c-t8-512", {5, 9, 9, 0, 0, 0, 16}}, {"c-8888s-512", {3, 9, 9, 1, 0, 0, 16}},
+        {"5551-64", {1, 6, 6, 0, 0, 0, 16}}, {"5551-512", {1, 9, 9, 0, 0, 0, 16}}, {"5551s-512", {1, 9, 9, 1, 0, 0, 16}},
+        {"4444-64", {2, 6, 6, 0, 0, 0, 16}}, {"4444-512", {2, 9, 9, 0, 0, 0, 16}}, {"4444s-512", {2, 9, 9, 1, 0, 0, 16}},
+        {"t16-64", {6, 6, 6, 0, 0, 0, 16}}, {"t16-512", {6, 9, 9, 0, 0, 0, 16}}, {"t32-64", {7, 6, 6, 0, 0, 0, 16}},
+        {"t32-512", {7, 9, 9, 0, 0, 0, 16}}, {"t4-128", {4, 7, 7, 0, 0, 0, 16}}, {"t4-256", {4, 8, 8, 0, 0, 0, 16}},
+        {"t4s-128", {4, 7, 7, 1, 0, 0, 16}}, {"t4s-256", {4, 8, 8, 1, 0, 0, 16}}, {"t8s-64", {5, 6, 6, 1, 0, 0, 16}},
+        {"t8s-128", {5, 7, 7, 1, 0, 0, 16}}, {"t8s-256", {5, 8, 8, 1, 0, 0, 16}}, {"565s-128", {0, 7, 7, 1, 0, 0, 16}},
+        {"565s-256", {0, 8, 8, 1, 0, 0, 16}}, {"8888s-32", {3, 5, 5, 1, 0, 0, 16}}, {"8888-8", {3, 3, 3, 0, 0, 0, 16}},
+        {"8888-16", {3, 4, 4, 0, 0, 0, 16}}, {"8888-32", {3, 5, 5, 0, 0, 0, 16}}, {"565-16", {0, 4, 4, 0, 0, 0, 16}},
+        {"565-32", {0, 5, 5, 0, 0, 0, 16}}, {"t8-32", {5, 5, 5, 0, 0, 0, 16}}, {"8888-64x32", {3, 6, 5, 0, 0, 0, 16}},
+        {"8888-32x64", {3, 5, 6, 0, 0, 0, 16}}, {"8888-512x64", {3, 9, 6, 0, 0, 0, 16}}, {"8888-64x512", {3, 6, 9, 0, 0, 0, 16}},
+        {"8888-256x128", {3, 8, 7, 0, 0, 0, 16}}, {"8888-128x256", {3, 7, 8, 0, 0, 0, 16}}, {"565-512x64", {0, 9, 6, 0, 0, 0, 16}},
+        {"565-64x512", {0, 6, 9, 0, 0, 0, 16}}, {"565-128x64", {0, 7, 6, 0, 0, 0, 16}}, {"t8-512x64", {5, 9, 6, 0, 0, 0, 16}},
+        {"t8-64x512", {5, 6, 9, 0, 0, 0, 16}}, {"t8-128x64", {5, 7, 6, 0, 0, 0, 16}}, {"t8s-512x256", {5, 9, 8, 1, 0, 0, 16}},
+        {"t4-512x256", {4, 9, 8, 0, 0, 0, 16}},
+        {"8888-512-mag", {3, 9, 9, 0, 0x100, 0, 16}}, {"8888-512-min", {3, 9, 9, 0, 0x001, 0, 16}},
+        {"8888-512-lin", {3, 9, 9, 0, 0x101, 0, 16}}, {"t8s-256-lin", {5, 8, 8, 1, 0x101, 0, 16}},
+        {"4444s-256-lin", {2, 8, 8, 1, 0x101, 0, 16}}, {"565-64-lin", {0, 6, 6, 0, 0x101, 0, 16}},
+        {"8888s-64-lin", {3, 6, 6, 1, 0x101, 0, 16}},
+        {"8888-512-half", {3, 9, 9, 0, 0, 0, 8}}, {"8888-512-halflin", {3, 9, 9, 0, 0x101, 0, 8}},
+        {"8888-512-x2", {3, 9, 9, 0, 0, 0, 32}}, {"8888-512-x4", {3, 9, 9, 0, 0, 0, 64}}, {"t8s-512-half", {5, 9, 9, 1, 0, 0, 8}},
+        {"t8s-512-x2", {5, 9, 9, 1, 0, 0, 32}}, {"t8s-512-x4", {5, 9, 9, 1, 0, 0, 64}}, {"8888s-512-half", {3, 9, 9, 1, 0, 0, 8}},
+        {"8888s-512-x2", {3, 9, 9, 1, 0, 0, 32}}, {"8888s-512-x2lin", {3, 9, 9, 1, 0x101, 0, 32}},
+        {"v-8888-64", {3, 6, 6, 0, 0, 1, 16}}, {"v-8888-512", {3, 9, 9, 0, 0, 1, 16}}, {"v-8888s-512", {3, 9, 9, 1, 0, 1, 16}},
+        {"v-565-512", {0, 9, 9, 0, 0, 1, 16}}, {"v-565s-512", {0, 9, 9, 1, 0, 1, 16}}, {"v-t8-512", {5, 9, 9, 0, 0, 1, 16}},
+        {"v-t8s-512", {5, 9, 9, 1, 0, 1, 16}}, {"v-t4s-512", {4, 9, 9, 1, 0, 1, 16}}, {"v-8888-512-lin", {3, 9, 9, 0, 0x101, 1, 16}},
+        {"c-dxt1-512", {8, 9, 9, 0, 0, 0, 16}}, {"dxt3-64", {9, 6, 6, 0, 0, 0, 16}}, {"dxt3-512", {9, 9, 9, 0, 0, 0, 16}},
+        {"dxt5-64", {10, 6, 6, 0, 0, 0, 16}}, {"dxt5-512", {10, 9, 9, 0, 0, 0, 16}}, {"dxt5-512-lin", {10, 9, 9, 0, 0x101, 0, 16}},
+    };
+    int ok = 1;
+    for (uint32_t i = 0; i < GT2_COUNT(cell) && ok; i++) {
+        const uint16_t *v = cell[i].v;
+        const uint32_t a[8] = {60u, 256u, v[6], v[0], (uint32_t)v[1] | (uint32_t)v[2] << 4, v[3], v[4], v[5]};
+        ok = gt2_cell(cell[i].name, GT2_PIXEL, gt2_textured, a, 1u);
+    }
+    return ok;
+}
+#endif
+
+#if GT2_PART(GE_CASE_TIME_FILL)
+/* a[0], a[1]: the tiles; a[2]: 0; a[3]: pixel format; a[4] to a[7]: state words */
+static uint32_t gt2_filled(const uint32_t *a, uint32_t passes)
+{
+    const uint32_t vtype = GT2_THROUGH | GT2_P16 | GT2_C8888, count = gt2_tiles(a);
+    if (!gt2_pack(vtype, gt2_at_tile, a, count)) return 0;
+    gt2_w(0xd2u, a[3]);
+    for (uint32_t i = 4; i < 8u; i++) {
+        if (a[i]) gt2_w(a[i] >> 24, a[i]);
+    }
+    gt2_prims(6u, vtype, count, passes);
+    return passes * count / 2u * a[0] * a[1];
+}
+
+static int gt2_run_fill(void)
+{
+    static const char *const format[4] = {"565", "5551", "4444", "8888"};
+    static const uint8_t width[16] = {4, 8, 16, 24, 32, 33, 34, 36, 40, 47, 48, 56, 60, 63, 64, 96};
+    static const uint8_t narrow[6] = {4, 8, 16, 32, 48, 64};
+    static const struct { const char *name; uint32_t w[4]; } state[] = {
+        {"base", {0, 0, 0, 0}}, {"blend", {0x21000001u, 0xdf000032u, 0, 0}}, {"blend-add", {0x21000001u, 0xdf0000a2u, 0xe1ffffffu, 0}},
+        {"blend-min", {0x21000001u, 0xdf000332u, 0, 0}}, {"atest", {0x22000001u, 0xdbff1006u, 0, 0}},
+        {"atest-fail", {0x22000001u, 0xdbff0000u, 0, 0}}, {"dither", {0x20000001u, 0, 0, 0}}, {"fog", {0x1f000001u, 0, 0, 0}},
+        {"sten-keep", {0x24000001u, 0, 0, 0}}, {"sten-repl", {0x24000001u, 0xdcff5a01u, 0xdd020202u, 0}},
+        {"sten-incr", {0x24000001u, 0xdd040404u, 0, 0}}, {"sten-fail", {0x24000001u, 0xdcff0000u, 0, 0}},
+        {"ctest", {0x27000001u, 0xd8000003u, 0xda00ffffu, 0}}, {"ctest-fail", {0x27000001u, 0xd8000000u, 0, 0}},
+        {"logic-xor", {0x28000001u, 0xe6000006u, 0, 0}}, {"logic-copy", {0x28000001u, 0, 0, 0}},
+        {"mask-rgb", {0xe80f0f0fu, 0, 0, 0}}, {"mask-all", {0xe8ffffffu, 0xe90000ffu, 0, 0}}, {"mask-a", {0xe90000ffu, 0, 0, 0}},
+        {"z-test", {0x23000001u, 0, 0, 0}}, {"z-write", {0x23000001u, 0xe7000000u, 0, 0}}, {"z-fail", {0x23000001u, 0xde000000u, 0, 0}},
+        {"blend-z", {0x21000001u, 0x23000001u, 0xe7000000u, 0}}, {"blend-dith", {0x21000001u, 0x20000001u, 0, 0}},
+        {"aa", {0x25000001u, 0, 0, 0}},
+        {"clr-c", {0xd3000101u, 0, 0, 0}}, {"clr-a", {0xd3000201u, 0, 0, 0}}, {"clr-ca", {0xd3000301u, 0, 0, 0}},
+        {"clr-z", {0xd3000401u, 0, 0, 0}}, {"clr-cz", {0xd3000501u, 0, 0, 0}}, {"clr-caz", {0xd3000701u, 0, 0, 0}},
+    };
+    char name[28];
+    int ok = 1;
+    for (uint32_t f = 0; f < 4u; f++) {
+        for (uint32_t i = 0; i < sizeof(width) && ok; i++) {
+            if ((f == 1u || f == 2u) && i % 4u) continue;       /* 5551 and 4444: 4, 32, 40 and 60 wide */
+            const uint32_t a[8] = {width[i], 16u, 0u, f, 0u, 0u, 0u, 0u};
+            snprintf(name, sizeof(name), "w%u-%s", (unsigned int)width[i], format[f]);
+            ok = gt2_cell(name, GT2_PIXEL, gt2_filled, a, 2u);
+        }
+    }
+    for (uint32_t i = 0; i < 2u * GT2_COUNT(state) && ok; i++) {
+        const uint32_t f = i & 1u ? 0u : 3u, *w = state[i / 2u].w, a[8] = {60u, 256u, 0u, f, w[0], w[1], w[2], w[3]};
+        snprintf(name, sizeof(name), "%s-%s", state[i / 2u].name, format[f]);
+        ok = gt2_cell(name, GT2_PIXEL, gt2_filled, a, 2u);
+    }
+    for (uint32_t i = 0; i < 24u && ok; i++) {       /* depth test and write, and a colour clear, on narrow spans */
+        const uint32_t f = i & 1u ? 0u : 3u, clear = i / 12u, w = narrow[i / 2u % 6u];
+        const uint32_t a[8] = {w, 16u, 0u, f, clear ? 0xd3000101u : 0x23000001u, 0xe7000000u, 0u, 0u};
+        snprintf(name, sizeof(name), "%s-w%u-%s", clear ? "clr" : "z", (unsigned int)w, format[f]);
+        ok = gt2_cell(name, GT2_PIXEL, gt2_filled, a, 2u);
+    }
+    return ok;
+}
+#endif
+
+#if GT2_PART(GE_CASE_TIME_MISC)
+/* a[0]: CLUT format, a[1]: 32-byte blocks */
+static uint32_t gt2_cluts(const uint32_t *a, uint32_t passes)
+{
+    gt2_addr(0xb0u, 0xb1u, GT2_PHYS(s_gt2.clut), 0u);
+    gt2_w(0xc5u, 0xff00u | a[0]);
+    for (uint32_t i = 0; i < 64u * passes; i++) gt2_w(0xc4u, a[1]);
+    return 64u * passes * a[1] * (a[0] == 3u ? 8u : 16u);
+}
+
+/* A 16x16 sprite each, with before it: 0 nothing, 1 TEXFLUSH, 2 another texture address and TEXFLUSH, 3 that and a CLUT load,
+ * 4 TEXSYNC, 5 a blend state change; a[1]: format */
+static uint32_t gt2_switches(const uint32_t *a, uint32_t passes)
+{
+    static const uint32_t tile[3] = {16u, 16u, 16u};
+    const uint32_t vtype = GT2_THROUGH | GT2_P16 | GT2_T16, at = GT2_PHYS(s_gt2.vtx), tex = GT2_PHYS(s_gt2.tex);
+    if (!gt2_pack(vtype, gt2_at_tile, tile, 256u)) return 0;
+    gt2_texture(a[1], 6u, 6u, 0u, 0u, 0u);
+    gt2_w(0x12u, vtype); gt2_w(0x10u, at >> 8 & 0x000f0000u); gt2_w(0x01u, at);
+    for (uint32_t i = 0; i < 128u * passes; i++) {
+        if (i % 128u == 0u) gt2_w(0x01u, at);
+        if (a[0] == 2u || a[0] == 3u) gt2_w(0xa0u, tex + (i & 15u) * 0x4000u);
+        if (a[0] == 3u) gt2_w(0xc4u, 32u);
+        if (a[0] >= 1u && a[0] <= 3u) gt2_w(0xcbu, 0);
+        if (a[0] == 4u) gt2_w(0xccu, 0);
+        if (a[0] == 5u) { gt2_w(0x21u, i & 1u); gt2_w(0xdfu, i & 1u ? 0x32u : 0xa2u); }
+        gt2_w(0x04u, 6u << 16 | 2u);
+    }
+    return 128u * passes;
+}
+
+/* Right triangles of a[0] x a[0] pixels in a grid, transformed. */
+static void gt2_at_right(const uint32_t *a, uint32_t i, float *p)
+{
+    const uint32_t cols = 480u / a[0], k = i / 3u;
+    const float x = (float)((k % cols + (i % 3u == 1u)) * a[0]), y = (float)((k / cols % (256u / a[0]) + (i % 3u == 2u)) * a[0]);
+    p[0] = x / 240.0f - 1.0f; p[1] = 1.0f - y / 128.0f;
+    p[2] = x / 512.0f; p[3] = y / 512.0f;
+}
+
+/* a[0]: size, a[1]: textured, a[2]: more state (1 blend and depth) */
+static uint32_t gt2_triangles(const uint32_t *a, uint32_t passes)
+{
+    const uint32_t vtype = GT2_PF | GT2_C8888 | (a[1] ? GT2_TF : 0u);
+    if (!gt2_pack(vtype, gt2_at_right, a, 384u)) return 0;
+    if (a[1]) gt2_texture(5u, 9u, 9u, 1u, 0x101u, 0u);
+    if (a[2]) { gt2_w(0x21u, 1); gt2_w(0x23u, 1); gt2_w(0xe7u, 0); }
+    gt2_prims(3u, vtype, 384u, passes);
+    return passes * 128u;
+}
+
+/* a[0], a[1]: source and target, 1 eDRAM; a[2]: 1 for 32-bit texels; a[3], a[4]: columns and rows */
+static uint32_t gt2_transfers(const uint32_t *a, uint32_t passes)
+{
+    const uint32_t ram = GT2_PHYS(s_gt2.tex), src = a[0] ? 0x04000000u : ram, dst = a[1] ? 0x04100000u : ram + 0x80000u;
+    gt2_w(0xb2u, src & 0x00fffff0u); gt2_w(0xb3u, (src >> 8 & 0x00ff0000u) | 512u);
+    gt2_w(0xb4u, dst & 0x00fffff0u); gt2_w(0xb5u, (dst >> 8 & 0x00ff0000u) | 512u);
+    gt2_w(0xebu, 0); gt2_w(0xecu, 0); gt2_w(0xeeu, (a[3] - 1u) | (a[4] - 1u) << 10);
+    for (uint32_t i = 0; i < passes; i++) gt2_w(0xeau, a[2]);
+    return passes * a[3] * a[4] * (a[2] ? 4u : 2u);
+}
+
+static int gt2_run_misc(void)
+{
+    static const char *const sw[6] = {"none", "flush", "tex", "tex-clut", "sync", "blend"};
+    static const uint8_t block[6] = {1, 2, 4, 8, 16, 32}, size[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+    static const uint16_t rect[6][2] = {{4, 128}, {16, 128}, {64, 128}, {256, 128}, {512, 128}, {512, 16}};
+    char name[28];
+    int ok = 1;
+    for (uint32_t i = 0; i < 12u && ok; i++) {
+        const uint32_t a[2] = {i < 6u ? 3u : 0u, block[i % 6u]};
+        snprintf(name, sizeof(name), "clut%s-%u", i < 6u ? "32" : "16", (unsigned int)a[1]);
+        ok = gt2_cell(name, GT2_ENTRY, gt2_cluts, a, 16u);
+    }
+    for (uint32_t i = 0; i < 12u && ok; i++) {
+        const uint32_t a[2] = {i / 2u, i & 1u ? 5u : 3u};
+        snprintf(name, sizeof(name), "sw-%s-%s", sw[i / 2u], i & 1u ? "t8" : "8888");
+        ok = gt2_cell(name, GT2_PRIM, gt2_switches, a, 2u);
+    }
+    for (uint32_t i = 0; i < 24u && ok; i++) {
+        const uint32_t a[3] = {size[i % 8u], i / 8u >= 1u, i / 8u == 2u};
+        snprintf(name, sizeof(name), "tri%s-%u", i < 8u ? "" : i < 16u ? "-tex" : "-tex-bz", (unsigned int)a[0]);
+        ok = gt2_cell(name, GT2_PRIM, gt2_triangles, a, a[0] >= 64u ? 1u : 4u);
+    }
+    for (uint32_t i = 0; i < 48u && ok; i++) {      /* eDRAM to eDRAM, RAM to eDRAM, eDRAM to RAM, RAM to RAM */
+        const uint32_t d = i / 12u, r = i % 12u / 2u;
+        const uint32_t a[5] = {d == 0u || d == 2u, d < 2u, i & 1u, rect[r][0], rect[r][1]};
+        snprintf(name, sizeof(name), "x%c%c-%u-%ux%u", a[0] ? 'v' : 'r', a[1] ? 'v' : 'r', i & 1u ? 32u : 16u, (unsigned int)a[3],
+                 (unsigned int)a[4]);
+        ok = gt2_cell(name, GT2_BYTE, gt2_transfers, a, a[3] * a[4] <= 8192u ? 24u : 2u);
+    }
+    return ok;
+}
+#endif
+
+static int gt2_run(void)
+{
+#if PSP_ORACLE_CASE == GE_CASE_TIME_FILL
+    return gt2_run_fill();
+#elif PSP_ORACLE_CASE == GE_CASE_TIME_THROUGH
+    return gt2_run_through();
+#elif PSP_ORACLE_CASE == GE_CASE_TIME_TEXTURE
+    return gt2_run_texture();
+#elif PSP_ORACLE_CASE == GE_CASE_TIME_VERTEX
+    return gt2_run_vertex();
+#elif PSP_ORACLE_CASE == GE_CASE_TIME_MISC
+    return gt2_run_misc();
+#else
+    return gt2_run_fill() && gt2_run_through() && gt2_run_texture() && gt2_run_vertex() && gt2_run_misc();
+#endif
+}
+
+static int hle_run(void)
+{
+    const uint32_t refusal = gs_scanout_refusal();
+    if (refusal != 0u) {
+        hle_record("skipped", "SKIP", refusal, NULL, 0);
+        return 1;
+    }
+    const int cpu = scePowerGetCpuClockFrequencyInt(), bus = scePowerGetBusClockFrequencyInt();
+    hle_step("setup");
+    const int set = scePowerSetClockFrequency(222, 222, 111);
+    s_gt2_bus = (uint32_t)scePowerGetBusClockFrequencyInt();
+    const uint32_t out[5] = {(uint32_t)cpu, (uint32_t)bus, (uint32_t)set, (uint32_t)scePowerGetCpuClockFrequencyInt(), s_gt2_bus};
+    hle_record("setup", set >= 0 && s_gt2_bus == 111u ? "PASS" : "FAIL", 0u, out, 5);
+    for (uint32_t i = 0; i < 512u * 512u; i++) s_gt2.tex[i] = i * 2654435761u;
+    for (uint32_t i = 0; i < 1024u; i++) s_gt2.clut[i] = 0xff000000u | i * 0x010203u;
+    s_gt2_started = sceKernelGetSystemTimeLow();
+    if (!gt2_run()) hle_record("skipped", "SKIP", s_gt2_stop, NULL, 0);     /* a list did not end, or the time is up */
+    const int back = scePowerSetClockFrequency(cpu, cpu, bus);
+    hle_record("clocks-back", back >= 0 ? "PASS" : "FAIL", (uint32_t)back, NULL, 0);
+    return 1;
+}
+
+#endif /* GE_CASE_TIME_* */
 
 /* ------------------------------------------------------------------------- */
 
