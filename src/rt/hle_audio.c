@@ -820,12 +820,13 @@ static uint32_t h_AudioOutput(CpuState *s) {
 }
 /* sceAudioChangeChannelConfig(ch, format). 0x80260008 on a channel that is not reserved is what
  * PSPAutotests tests/audio/blocking/errors.expected records (49ed32cd, recorded on a PSP;
- * corroborative); PPSSPP refuses the change while a buffer plays too, which has no recording. */
+ * corroborative). A change is refused with 0x80260002 while a buffer plays, whether a thread waits or not;
+ * a new length and a new volume are taken then (PSP-measured, PSP-HLE-AUDIO-CHAN-001). */
 static uint32_t h_AudioChangeChannelConfig(CpuState *s) {
     (void)s;
     if (A0 >= 8u) return SCE_AUDIO_ERROR_INVALID_CH;
     if (!s_audio_ch[A0]) return SCE_AUDIO_ERROR_NOT_RESERVED;
-    if (audio_waiting(A0)) return SCE_AUDIO_ERROR_OUTPUT_BUSY;
+    if (audio_waiting(A0) || hle_audio_queued((int)A0) > 0) return SCE_AUDIO_ERROR_OUTPUT_BUSY;
     if (A1 != PSP_AUDIO_FORMAT_STEREO && A1 != PSP_AUDIO_FORMAT_MONO)
         return SCE_AUDIO_ERROR_INVALID_FORMAT;
     s_audio_fmt[A0] = (int)A1;
@@ -846,9 +847,8 @@ static uint32_t h_AudioRestLen(CpuState *s) {
  * plays and for a NULL buffer. The channel stays unreserved, so its reserved length,
  * format and volumes are not touched and audio_output_mode(), which plays a reservation, is not used.
  *
- * DEVIATION: the recording reads a rest length of 0x3c0 (960) right after 1024 samples; here it is
- * 1024, the whole buffer. PSP-HLE-AUDIO-REST-001 saw both F and F - 64 after a blocking output, so the
- * 64 samples depend on when the call is made, and no rule for them is measured.
+ * The recording reads a rest length of 0x3c0 (960) right after 1024 samples, 64 less, as a regular channel's
+ * first output leaves it (audio_taken_frames, #6095). It is the same here.
  *
  * UNMEASURED: which code a call with two faults gets, an unreadable buffer (refused as in the other
  * outputs), whether a second buffer follows the first (it does here) or replaces it, the automatic
@@ -1323,7 +1323,7 @@ static int s_sas_max_voices = SAS_VOICES;
  * program started by sceKernelLoadExec in the same process does not repeat a note. */
 static int s_sas_withmix_raw_noted, s_sas_withmix_gain_noted;
 static int s_sas_reverb_noted;   /* likewise, once per process */
-static int s_sas_loop_start_noted, s_sas_pitch_zero_noted;   /* likewise: the two PPSSPP-derived rules */
+static int s_sas_loop_start_noted;   /* likewise: a PPSSPP-derived rule */
 static int s_sas_key_before_source_noted, s_sas_set_while_playing_noted;   /* likewise */
 /* The noise voices' shared generator. A guest reset starts it again, so a program's noise does not
  * depend on how much noise the program before it mixed (audit 2026-11-17). */
@@ -1415,7 +1415,7 @@ void sr_hle_test_sas_reset(void) {
     hle_sas_guest_reset();
     s_sas_withmix_raw_noted = s_sas_withmix_gain_noted = 0;   /* observe the once-per-process notes */
     s_sas_reverb_noted = 0;
-    s_sas_loop_start_noted = s_sas_pitch_zero_noted = 0;
+    s_sas_loop_start_noted = 0;
     s_sas_key_before_source_noted = s_sas_set_while_playing_noted = 0;
 }
 #endif
@@ -1608,7 +1608,7 @@ static int sas_next_sample(SasVoice *v, int *sample) {
  * software 6.61; docs/HARDWARE_ORACLE.md) measures both sides: a PCM ramp of 8 per sample rises 4
  * per output sample on average at pitch 0x0800 and 8 at 0x2000. The other pitches below 0x1000
  * follow the same scale, which that record also shows for VAG voices; none is measured for PCM.
- * At pitch 0 the voice stays on its sample (h_SasSetPitch). */
+ * At pitch 0 the voice stays on its sample and is silent (h_SasSetPitch). */
 static uint32_t sas_voice_step(const SasVoice *v) {
     uint32_t step = (uint32_t)v->pitch;
     return v->type == SAS_VOICE_PCM && step > 0x1000u ? 0x1000u : step;
@@ -1780,7 +1780,8 @@ static void sas_mix_stateful(uint32_t out, int add, int32_t in_gain_l, int32_t i
             sas_voice_data_ended(v);
         }
         if (!v->on || v->paused) continue;
-        int rs = s_sas_band_limited && v->type == SAS_VOICE_VAG;
+        const int stopped = v->pitch == 0 && v->type != SAS_VOICE_NOISE;   /* h_SasSetPitch */
+        int rs = s_sas_band_limited && v->type == SAS_VOICE_VAG && !stopped;
         SasVoice pre;
         SasRsGrain grain;
         if (rs) { pre = *v; sas_rs_begin(v, &grain); }
@@ -1789,6 +1790,7 @@ static void sas_mix_stateful(uint32_t out, int add, int32_t in_gain_l, int32_t i
             int decoded = v->bufi >= v->bufn;
             if (!sas_next_sample(v, &samp)) { sas_voice_data_ended(v); break; }
             sas_advance_envelope(v);
+            if (stopped) continue;
             if (rs) {
                 sas_rs_note(v, &grain, i, decoded);
             } else {
@@ -2009,18 +2011,14 @@ static uint32_t h_SasSetVoicePCM(CpuState *s) {
 /* A pitch is 0 to 0x4000. pspautotests tests/audio/sascore/pitch.expected (recorded on a PSP, rev
  * ea71108f00933712c4662276261b39cd42249b1e; corroborative, not measured by this project) accepts
  * 0 to 8, 0x100, 0x800, 0x3fff and 0x4000 and refuses -1, 0x4001, 0x8000 and 0x80000001 with
- * 0x80420012. It records no sound. That a voice at pitch 0 stays on its sample is PPSSPP-derived,
- * not PSP-measured: hrydgard/ppsspp caa91b54b53585811b0fd84405ea04aec72a952b,
- * Core/HW/SasAudio.cpp, SasInstance::MixVoice, which moves the position by the pitch. */
+ * 0x80420012. A VAG voice at pitch 0 is silent from the next sample on, stays on, and goes on where it was when
+ * a pitch is set again: PSP-measured (PSP-SAS-008, sas-rest-pitch-stop and -zero). For a PCM voice that is
+ * inferred. */
 static uint32_t h_SasSetPitch(CpuState *s) {
     SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
     int32_t pitch = (int32_t)A2;
     if (e) return e;
     if (pitch < SAS_PITCH_MIN || pitch > SAS_PITCH_MAX) return SAS_ERROR_PITCH_VAL;
-    if (pitch == 0 && !s_sas_pitch_zero_noted) {
-        s_sas_pitch_zero_noted = 1;
-        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: a SAS voice at pitch 0 stays on its sample\n");
-    }
     v->pitch = pitch; return 0;
 }
 
@@ -2222,7 +2220,7 @@ static void sas_report_missing_reverb(void) {
 static uint32_t h_SasSetOutputmode(CpuState *s) {
     uint32_t e = sas_require_core(A0);
     if (e) return e;
-    if (A1 > 1u) return SAS_ERROR_INVALID_STATE;
+    if (A1 > 1u) return SAS_ERROR_INVALID_OUTPUT_MODE;   /* PSP-measured for 2 and -1 (PSP-SAS-008) */
     s_sas_core.output_mode = (int)A1; return 0;
 }
 
@@ -2241,12 +2239,13 @@ static uint32_t h_SasRevType(CpuState *s) {
     return 0;
 }
 
+/* Delay and feedback are 0 to 127: PSP-measured (PSP-SAS-008), 128, 129 and -1 are refused, the delay first. */
 static uint32_t h_SasRevParam(CpuState *s) {
     uint32_t e = sas_require_core(A0);
     int32_t delay = (int32_t)A1, feedback = (int32_t)A2;
     if (e) return e;
-    if (delay < 0 || delay > 128) return SAS_ERROR_FX_DELAY;
-    if (feedback < 0 || feedback > 128) return SAS_ERROR_FX_FEEDBACK;
+    if (delay < 0 || delay > 127) return SAS_ERROR_FX_DELAY;
+    if (feedback < 0 || feedback > 127) return SAS_ERROR_FX_FEEDBACK;
     s_sas_core.effect_delay = delay; s_sas_core.effect_feedback = feedback; return 0;
 }
 

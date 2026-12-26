@@ -26551,8 +26551,8 @@ static void test_audio_oneshot_output(void) {
                s_audio_push_vol_r == 0x4000 && s_audio_push_first_l == 0x1000 && s_audio_push_first_r == 0x2000 &&
                s_audio_push_last_l == 0x13ff && s_audio_push_last_r == 0x23ff,
            "the whole stereo buffer reaches the mixer once, at its two volumes");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 1024u,
-           "the rest length right after counts the whole buffer (the recording has 960)");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 960u,
+           "the rest length right after leaves out the 64 frames the hardware has taken, as in the recording");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RELEASE, 0u, 0u, 0u) == NOT_RESERVED,
            "a release right after a oneshot finds nothing reserved");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 1024u, 0u) == 0u,
@@ -26615,7 +26615,7 @@ static void test_audio_oneshot_output(void) {
                s_audio_push_frames == 100 && s_audio_push_first_l == 0x3333 && s_audio_push_first_r == 0x5555 &&
                s_audio_push_last_l == 0x4444 && s_audio_push_last_r == 0x6666,
            "a stereo count above 65536 goes on with the second block's own samples (UNMEASURED)");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 2u, 0u, 0u) == 65636u,
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 2u, 0u, 0u) == 65636u - 64u,
            "both blocks of a count above 65536 count as queued");
     s_vtime_us += 2000000u;
     MEM_W16(BUF + 2u * 65536u, 0x1357u);
@@ -26669,8 +26669,8 @@ static void test_audio_oneshot_output(void) {
     s_audio_sim_pull = 1024;
     s_audio_sim_dry[2] = 1;
     expect(audio_oneshot(2u, 1u, 0u, VOL, VOL, BUF) == 2u && s_audio_silence_calls == 0u && s_audio_sim_q[2] == 1 &&
-               audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 2u, 0u, 0u) == 1u,
-           "a one-sample buffer is queued as one sample, with no silence around it");
+               audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 2u, 0u, 0u) == 0u,
+           "a one-sample buffer is queued as one sample, with no silence around it, and the hardware has it at once");
     reset_fixture();
 }
 
@@ -61875,7 +61875,179 @@ static void test_sas_off_psp_sas_007_cells(void) {
     }
 }
 
-/* What PSP-SAS-005, PSP-SAS-006 and PSP-SAS-007 leave open around those cells is this runtime's own (not PSP-measured). */
+/* The regular channel's three setters against a PSP's (#6094): the records of audio-chan (run_audio_chan in
+ * tests/fixtures/psp_oracle/probe.c), PSP-HLE-AUDIO-CHAN-001, PSP-measured on 2026-12-26 (UTC) on one PSP-3000 in
+ * the game context. In "busy" a block of 4096 frames plays and no thread waits: a new format is refused with
+ * 0x80260002, and so is a second output, while a new length and a new volume are taken. Its rest lengths are not
+ * compared here (#6095).
+ *
+ * MUTANT: h_AudioChangeChannelConfig asks only whether a thread waits -- the busy row's format calls answer 0. */
+static uint32_t s_small_wrong;
+static void small_check(const char *name, const uint32_t *got, const uint32_t *want, uint32_t skip) {
+    for (uint32_t i = 0; i < 16u; i++) {
+        if (((skip >> i) & 1u) || got[i] == want[i]) continue;
+        s_small_wrong++;
+        fprintf(stderr, "%s out%u: 0x%x, a PSP has 0x%x\n", name, (unsigned)i, (unsigned)got[i], (unsigned)want[i]);
+    }
+}
+static void small_fill(uint32_t *w) { for (uint32_t i = 0; i < 16u; i++) w[i] = 0xfffffffeu; }
+
+static void test_audio_chan_psp_hle_audio_chan_001(void) {
+    enum { SILENCE = 0x08a00000u, OUTPUT = 0x8c1009b2u, CONFIG = NID_SCE_AUDIO_CHANGE_CHANNEL_CONFIG,
+           VOLUME = NID_SCE_AUDIO_CHANGE_VOLUME, LEN = NID_SCE_AUDIO_SET_DATA_LEN,
+           REST = NID_SCE_AUDIO_GET_CHANNEL_REST_LEN, NEVER = 0xffffffffu };
+    static const uint32_t free_row[16] = {0x80260008u, 0x80260008u, 0, 0x8026000bu, 0x80260001u, 0x80260006u, 0, 0x80260003u, 0x80260003u, 0x8026000bu, 0x80260003u, 0x80260003u, 0x80260003u, 0x80260003u, 0x80260003u, 0x80260003u};
+    static const uint32_t config_row[16] = {7, 0, 0, 0x80260007u, 0x80260007u, 0x80260007u, 0x80260007u, 0x80260007u, 0, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu};
+    static const uint32_t volume_row[16] = {0, 0, 0, 0, 0, 0x8026000bu, 0x8026000bu, 0, 0, 0, 0, 0x8026000bu, 0, 0, 0xfffffffeu, 0xfffffffeu};
+    static const uint32_t len_row[16] = {0, 0x80260006u, 0x80260006u, 0x80260006u, 0, 0x80260006u, 0x80260006u, 0, 0x80260006u, 0x80260006u, 0x80260006u, 0x80260006u, 0x80260006u, 0x80260006u, 0, 0};
+    static const uint32_t busy_row[16] = {0x1000u, 0xfc0u, 0x80260002u, 0, 0, 0xfc0u, 0x80260002u, 0xfc0u, 0x80260002u, 0, 0, 0x80260002u, 0xfc0u, 0x59u, 0, 0xfffffffeu};
+    static const uint32_t end_row[16] = {0, 0, 0, 0x80260008u, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu};
+    static const uint32_t formats[8] = {0x10u, 0u, 1u, NEVER, 0x20u, 0x11u, 0x100u, 0u};
+    static const uint32_t volumes[14][2] = {{0x8000u, 0x8000u}, {0u, 0u}, {0x8001u, 0u}, {0u, 0x8001u}, {0xffffu, 0xffffu},
+                                            {0x10000u, 0u}, {0u, 0x10000u}, {NEVER, 0u}, {0u, NEVER}, {NEVER, NEVER},
+                                            {0xffff8000u, 0u}, {0x7fffffffu, 0u}, {1u, 0xffffu}, {0x8000u, 0x8000u}};
+    static const uint32_t lengths[16] = {64u, 0u, 63u, 65u, 128u, 16u, 32u, 0xffc0u, 0xffc1u, 0xffffu, 0x10000u, 0x10040u,
+                                         NEVER, 0xffffffc0u, 0x8000u, 4096u};
+    CpuState cpu;
+    uint32_t w[16];
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    s_small_wrong = 0u;
+#define ACH(nid, a, b, c) audio_dispatch(&cpu, (nid), (a), (b), (c))
+    w[0] = ACH(CONFIG, 5u, 0u, 0u); w[1] = ACH(CONFIG, 5u, 1u, 0u);
+    w[2] = ACH(VOLUME, 5u, 0x8000u, 0x8000u); w[3] = ACH(VOLUME, 5u, 0x10000u, 0u);
+    w[4] = ACH(LEN, 5u, 64u, 0u); w[5] = ACH(LEN, 5u, 0u, 0u); w[6] = ACH(REST, 5u, 0u, 0u);
+    w[7] = ACH(CONFIG, 8u, 0u, 0u); w[8] = ACH(VOLUME, 8u, 0u, 0u); w[9] = ACH(VOLUME, 8u, 0x10000u, 0u);
+    w[10] = ACH(LEN, 8u, 64u, 0u); w[11] = ACH(LEN, 8u, 0u, 0u); w[12] = ACH(REST, 8u, 0u, 0u);
+    w[13] = ACH(CONFIG, NEVER, 0u, 0u); w[14] = ACH(VOLUME, NEVER, 0u, 0u); w[15] = ACH(LEN, NEVER, 64u, 0u);
+    small_check("audio-chan-free", w, free_row, 0u);
+
+    small_fill(w);
+    const uint32_t ch = w[0] = ACH(NID_SCE_AUDIO_CH_RESERVE, NEVER, 1024u, 0u);
+    for (uint32_t i = 0; i < 8u; i++) w[1u + i] = ACH(CONFIG, ch, formats[i], 0u);
+    small_check("audio-chan-config", w, config_row, 0u);
+    small_fill(w);
+    for (uint32_t i = 0; i < 14u; i++) w[i] = ACH(VOLUME, ch, volumes[i][0], volumes[i][1]);
+    small_check("audio-chan-volume", w, volume_row, 0u);
+    for (uint32_t i = 0; i < 16u; i++) w[i] = ACH(LEN, ch, lengths[i], 0u);
+    small_check("audio-chan-len", w, len_row, 0u);
+
+    small_fill(w);
+    w[0] = ACH(OUTPUT, ch, 0x8000u, SILENCE);
+    s_audio_queue_result = 4096;   /* the block plays */
+    w[2] = ACH(CONFIG, ch, 0x10u, 0u); w[3] = ACH(VOLUME, ch, 0x8000u, 0x8000u); w[4] = ACH(LEN, ch, 1024u, 0u);
+    w[6] = ACH(OUTPUT, ch, 0x8000u, SILENCE);
+    w[8] = ACH(CONFIG, ch, 0u, 0u); w[9] = ACH(VOLUME, ch, 0x8000u, 0x8000u); w[10] = ACH(LEN, ch, 4096u, 0u);
+    w[11] = ACH(OUTPUT, ch, 0x8000u, SILENCE);
+    s_audio_queue_result = 0;
+    w[14] = ACH(REST, ch, 0u, 0u);
+    small_check("audio-chan-busy", w, busy_row, 1u << 1 | 1u << 5 | 1u << 7 | 1u << 12 | 1u << 13);
+    int format = -1;
+    expect(sr_hle_test_audio_state(ch, NULL, NULL, &format) && format == 0 && ACH(CONFIG, ch, 0x10u, 0u) == 0u &&
+               ACH(CONFIG, ch, 0u, 0u) == 0u,
+           "audio-chan: the refused format changes nothing, and once the block has played it is taken");
+
+    small_fill(w);
+    w[0] = ACH(REST, ch, 0u, 0u); w[1] = 0u;
+    w[2] = ACH(NID_SCE_AUDIO_CH_RELEASE, ch, 0u, 0u); w[3] = ACH(NID_SCE_AUDIO_CH_RELEASE, ch, 0u, 0u);
+    small_check("audio-chan-end", w, end_row, 0u);
+#undef ACH
+    expect(s_small_wrong == 0u, "PSP-HLE-AUDIO-CHAN-001 audio-chan: format, volume and length answer as a PSP's");
+    sr_hle_test_audio_reset();
+    audio_fixture_reset();
+    reset_fixture();
+}
+
+static uint32_t sas_rest_call(CpuState *cpu, uint32_t nid, uint32_t a, uint32_t b, uint32_t c) {
+    memset(cpu, 0, sizeof(*cpu));
+    cpu->r[4] = SAS_MIX_CORE; cpu->r[5] = a; cpu->r[6] = b; cpu->r[7] = c;
+    return sr_syscall(cpu, nid);
+}
+/* The arguments of the SAS setters against a PSP's (#6094): the eight sas-rest-args records (sas_rest_args in
+ * tests/fixtures/psp_oracle/probe.c), PSP-SAS-008, PSP-measured on 2026-12-26 (UTC) on one PSP-3000 in the game
+ * context. __sceSasRevParam takes 127 at most for the delay and the feedback.
+ *
+ * MUTANT: h_SasRevParam takes 128 for either -- its row differs. */
+static void test_sas_rest_args_psp_sas_008(void) {
+    enum { GET_MODE = 0xe175ef66u, SET_MODE = 0xe855bf76u, SET_PAUSE = 0x787d04d5u, GET_PAUSE = 0x2c8e6ab3u,
+           NOISE = 0xb7660a23u, PITCH = 0xad84d37fu, SIMPLE = 0xcbcd4f79u, REV_TYPE = 0x33d4ab37u, REV_VON = 0xf983b186u,
+           REV_EVOL = 0xd5a229c9u, REV_PARAM = 0x267a6dd2u, NEVER = 0xffffffffu };
+    static const int k_noise[8] = {0, 1, 63, 64, 0x100, -1, 32, 0x7fffffff};
+    static const int k_pitch[12] = {0, 1, 0xfff, 0x1000, 0x3fff, 0x4000, 0x4001, 0x5000, 0x10000, -1, -0x1000, 2};
+    static const int k_type[14] = {-2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x100, -1};
+    static const int k_param[16][2] = {{0, 0}, {127, 0}, {128, 0}, {129, 0}, {-1, 0}, {0, 127}, {0, 128}, {0, 129},
+                                       {0, -1}, {128, 128}, {129, 129}, {-1, -1}, {64, 64}, {256, 0}, {0, 256},
+                                       {1, 1}};
+    static const int k_evol[12][2] = {{0, 0}, {0x1000, 0x1000}, {0x1001, 0}, {0, 0x1001}, {-1, 0}, {0, -1},
+                                      {-0x1000, -0x1000}, {-0x1001, 0}, {0xfff, 1}, {0x2000, 0x2000},
+                                      {0x10000, 0}, {0, 0}};
+    static const int k_von[8][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {2, 0}, {0, 2}, {-1, -1}, {1, 0}};
+    static const uint32_t k_simple[12][2] = {{0u, 0u}, {0xffffu, 0u}, {0u, 0xdfffu}, {0u, 0x2000u}, {0u, 0xffffu},
+                                             {0x10000u, 0u}, {0u, 0x10000u}, {0xffffffffu, 0u}, {0u, 0x12000u},
+                                             {0x8000u, 0x8000u}, {0x00ffu, 0x1fffu}, {0u, 0u}};
+    static const struct { const char *name; uint32_t want[16]; } rows[] = {
+        {"sas-rest-args-mode", {0, 0, 1, 0x80420003u, 1, 0x80420003u, 1, 0, 0, 0, 0, 0x80000001u, 0, 0, 0, 0}},
+        {"sas-rest-args-noise", {0, 0, 0, 0x80420011u, 0x80420011u, 0x80420011u, 0, 0x80420011u, 0x80420010u, 0x80420010u, 0x80420010u, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu}},
+        {"sas-rest-args-pitch", {0, 0, 0, 0, 0, 0, 0x80420012u, 0x80420012u, 0x80420012u, 0x80420012u, 0x80420012u, 0, 0x80420010u, 0x80420010u, 0x80420010u, 0xfffffffeu}},
+        {"sas-rest-args-simple", {0, 0, 0, 0x80420013u, 0x80420013u, 0, 0, 0, 0x80420013u, 0, 0, 0, 0x80420010u, 0x80420010u, 0xfffffffeu, 0xfffffffeu}},
+        {"sas-rest-args-revvon", {0, 0, 0, 0, 0, 0, 0, 0, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu}},
+        {"sas-rest-args-revevol", {0, 0, 0x80420023u, 0x80420023u, 0x80420023u, 0x80420023u, 0x80420023u, 0x80420023u, 0, 0x80420023u, 0x80420023u, 0, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu}},
+        {"sas-rest-args-revparam", {0, 0, 0x80420022u, 0x80420022u, 0x80420022u, 0, 0x80420021u, 0x80420021u, 0x80420021u, 0x80420022u, 0x80420022u, 0x80420022u, 0, 0x80420022u, 0x80420021u, 0}},
+        {"sas-rest-args-revtype", {0x80420020u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80420020u, 0x80420020u, 0, 0xfffffffeu, 0xfffffffeu}},
+    };
+    CpuState cpu;
+    s_small_wrong = 0u;
+    for (uint32_t r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
+        uint32_t w[16];
+        small_fill(w);
+        sas_mix_cell_begin(&cpu);
+        expect(sas_mix_init(&cpu, 0u) == 0u, "sas-rest-args: the core is set up");
+#define ARG(nid, a, b, c) sas_rest_call(&cpu, (nid), (uint32_t)(a), (uint32_t)(b), (uint32_t)(c))
+        switch (r) {
+        case 0:
+            w[0] = ARG(GET_MODE, 0, 0, 0);
+            w[1] = ARG(SET_MODE, 1, 0, 0); w[2] = ARG(GET_MODE, 0, 0, 0);
+            w[3] = ARG(SET_MODE, 2, 0, 0); w[4] = ARG(GET_MODE, 0, 0, 0);
+            w[5] = ARG(SET_MODE, NEVER, 0, 0); w[6] = ARG(GET_MODE, 0, 0, 0);
+            w[7] = ARG(SET_MODE, 0, 0, 0); w[8] = ARG(GET_MODE, 0, 0, 0);
+            w[9] = ARG(GET_PAUSE, 0, 0, 0); w[10] = ARG(SET_PAUSE, 0x80000001u, 1, 0); w[11] = ARG(GET_PAUSE, 0, 0, 0);
+            w[12] = ARG(SET_PAUSE, 0, 1, 0); w[13] = ARG(SET_PAUSE, 1, 2, 0); w[14] = ARG(SET_PAUSE, NEVER, 0, 0);
+            w[15] = ARG(GET_PAUSE, 0, 0, 0);
+            break;
+        case 1:
+            for (uint32_t i = 0; i < 8u; i++) w[i] = ARG(NOISE, 0, k_noise[i], 0);
+            w[8] = ARG(NOISE, NEVER, 0, 0); w[9] = ARG(NOISE, 32, 0, 0); w[10] = ARG(NOISE, 32, 64, 0);
+            break;
+        case 2:
+            for (uint32_t i = 0; i < 12u; i++) w[i] = ARG(PITCH, 0, k_pitch[i], 0);
+            w[12] = ARG(PITCH, NEVER, 0x1000, 0); w[13] = ARG(PITCH, 32, 0x1000, 0); w[14] = ARG(PITCH, 32, 0x4001, 0);
+            break;
+        case 3:
+            for (uint32_t i = 0; i < 12u; i++) w[i] = ARG(SIMPLE, 0, k_simple[i][0], k_simple[i][1]);
+            w[12] = ARG(SIMPLE, NEVER, 0, 0); w[13] = ARG(SIMPLE, 32, 0, 0);
+            break;
+        case 4:
+            for (uint32_t i = 0; i < 8u; i++) w[i] = ARG(REV_VON, k_von[i][0], k_von[i][1], 0);
+            break;
+        case 5:
+            for (uint32_t i = 0; i < 12u; i++) w[i] = ARG(REV_EVOL, k_evol[i][0], k_evol[i][1], 0);
+            break;
+        case 6:
+            for (uint32_t i = 0; i < 16u; i++) w[i] = ARG(REV_PARAM, k_param[i][0], k_param[i][1], 0);
+            break;
+        default:
+            for (uint32_t i = 0; i < 14u; i++) w[i] = ARG(REV_TYPE, k_type[i], 0, 0);
+            break;
+        }
+#undef ARG
+        small_check(rows[r].name, w, rows[r].want, 0u);
+    }
+    expect(s_small_wrong == 0u, "PSP-SAS-008 sas-rest-args: every setter's limits are a PSP's");
+}
+
+/* What PSP-SAS-005, -006 and -007 leave open around those cells is this runtime's own (not PSP-measured). */
 static void test_sas_key_beyond_psp_sas_005(void) {
     CpuState cpu;
     int ok = 1;
@@ -62063,8 +62235,10 @@ static void test_sas_vag_loop_without_a_start_mark(void) {
 }
 
 /* __sceSasSetPitch's range (#5651) replays the "Pitches" cells of pspautotests tests/audio/sascore/pitch.expected
- * (same revision, recorded on a PSP). It records no sound: that a voice at pitch 0 stays on its sample, and plays
- * on from there, is PPSSPP-derived. */
+ * (same revision, recorded on a PSP). A voice at pitch 0 is silent and goes on where it was when a pitch is set:
+ * PSP-measured for a VAG (PSP-SAS-008, the zero windows of sas-rest-pitch-stop and -zero), inferred for PCM.
+ *
+ * MUTANT: the mixer keeps adding the sample a voice stands on -- the grain at pitch 0 is not silent. */
 static void test_sas_pitch_range_and_pitch_zero(void) {
     static const uint32_t good[] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 0x100u, 0x800u, 0x3fffu, 0x4000u};
     static const uint32_t bad[] = {0xffffffffu, 0x4001u, 0x8000u, 0x80000001u};
@@ -62085,11 +62259,10 @@ static void test_sas_pitch_range_and_pitch_zero(void) {
                     (pcm ? sas_mix_set_voice_pcm(&cpu) : sas_mix_set_voice(&cpu, SAS_MIX_STEPS)) == 0u &&
                     sas_mix_envelope(&cpu) == 0u && sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
         holds = holds && sas_mix_set_pitch(&cpu, 0) == 0u && sas_mix_core(&cpu) == 0u;
-        const int16_t held = sas_mix_short(0u);
         /* Sample 256: block 9 of the stepped VAG holds 2 << 8, the ramp 8 * 256. */
-        if (held != (int16_t)(((pcm ? 2048 : 512) * (int64_t)SAS_MIX_TOP_HEIGHT) >> 30)) holds = 0;
-        for (uint32_t s = 0; s < SAS_MIX_GRAIN; s++) if (sas_mix_short(2u * s) != held) holds = 0;
-        snprintf(what, sizeof(what), "sas-pitch: a %s voice at pitch 0 stays on its sample (PPSSPP-derived)",
+        const int16_t held = (int16_t)(((pcm ? 2048 : 512) * (int64_t)SAS_MIX_TOP_HEIGHT) >> 30);
+        for (uint32_t s = 0; s < SAS_MIX_GRAIN; s++) if (sas_mix_short(2u * s) != 0) holds = 0;
+        snprintf(what, sizeof(what), "sas-pitch: a %s voice at pitch 0 is silent and stays on",
                  pcm ? "PCM" : "VAG");
         expect(holds && sas_mix_end_flag(&cpu) == 0xfffffffeu, what);
         const int plays_on = sas_mix_set_pitch(&cpu, 0x1000) == 0u && sas_mix_core(&cpu) == 0u &&
@@ -90558,6 +90731,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_key_psp_sas_005_cells();
     test_sas_next_psp_sas_006_cells();
     test_sas_off_psp_sas_007_cells();
+    test_audio_chan_psp_hle_audio_chan_001();
+    test_sas_rest_args_psp_sas_008();
     test_sas_key_beyond_psp_sas_005();
     test_sas_sound_set_while_playing_is_noted_once();
     test_sas_vag_loop_without_a_start_mark();

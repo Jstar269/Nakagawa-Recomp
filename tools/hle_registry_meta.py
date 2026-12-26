@@ -2703,8 +2703,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "channel, no reservation, and the channel, sample count, format and volume codes",
             "tests/native/hle_thread_selftest.c:test_audio_oneshot_output",
         ],
-        "limitation": "the rest length right after 1024 samples reads 1024, where the recording has 960 (PSP-HLE-AUDIO-REST-001 "
-                      "saw both F and F - 64 after a blocking output); which code a call with two faults gets, an unreadable "
+        "limitation": "which code a call with two faults gets, an unreadable "
                       "buffer, whether a second buffer follows the first or replaces it, the automatic channel while some are "
                       "taken, and a count above 65536 are not measured: such a count is taken, and what does not fit the host "
                       "mixer's queue of 262144 frames is dropped with a log line",
