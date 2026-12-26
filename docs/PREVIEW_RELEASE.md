@@ -232,7 +232,15 @@ $Bin = Join-Path $Stage 'bin'
 $Source = Join-Path $Stage 'source'
 $Zip = Join-Path $ArtifactRoot "nakagawa-recomp-$Version-windows-x64.zip"
 $ZipRecord = Join-Path $ArtifactRoot 'portable-zip-record.json'
+# Your own games' files to compare the finished ZIP with ("Scan for original game bytes" below), for example
+# @('--original-bytes', '<disc image>', '--original-bytes', '<folder of decrypted modules>').
+$OriginalInputs = @()
+# Set this to $true only to package without that scan, and say so in the release evidence.
+$SkipOriginalBytesScan = $false
 
+if ($OriginalInputs.Count -eq 0 -and -not $SkipOriginalBytesScan) {
+    throw 'Fill in $OriginalInputs, or set $SkipOriginalBytesScan to package without the scan for original game bytes.'
+}
 if (Test-Path -LiteralPath $ArtifactRoot) {
     throw "Candidate output already exists; choose a new artifact directory: $ArtifactRoot"
 }
@@ -358,7 +366,7 @@ if ($ApprovedBundle -ne $AttestedBundle) {
     $SigningEvidence = @('--attested-bundle', $AttestedBundle)
 }
 python tools/stage_install.py --portable-zip $Zip --zip-stage $Stage --revision $CandidateSha --record $ZipRecord `
-    --artifact-reference $ReferenceLayout --approved-bundle $ApprovedBundle --approved-prereqs $ApprovedPrereqs @SigningEvidence
+    --artifact-reference $ReferenceLayout --approved-bundle $ApprovedBundle --approved-prereqs $ApprovedPrereqs @SigningEvidence @OriginalInputs
 if ($LASTEXITCODE -ne 0) { throw 'Writing the portable ZIP failed.' }
 # The ZIP itself is a container, not an attested subject: publish its SHA-256 next to it so a
 # download can be checked before it is extracted. The source archive gets the same.
@@ -383,6 +391,70 @@ The artifact auditor binds all finished ZIP members to their paths, expected rol
 
 Repeating the same layout and ZIP proves reproducibility. The workflow attestation, frozen source export and pinned prerequisite reconstruction establish the origin of the inputs. A matching copy of the candidate supplies no such evidence.
 
+### Scan for original game bytes
+
+`--original-bytes <path>` makes `--portable-zip` and `--portable-tar` compare every file of the finished archive
+with a game's own files ([#3907](https://github.com/Jstar269/nakagawa-recomp/issues/3907)). A file that shares a
+run of 64 or more bytes with one stops the packaging (`ORIGINAL_BYTES_FOUND`), and no archive is written. The bytes
+that do not count, and the rule for long runs of simple data, are below. Give the option once for each input: the
+uncompressed disc image, and the title's folder of decrypted modules, which the disc image holds only in encrypted
+form. This project's own JSON records in the folder are left out.
+
+An input that shares no run with what it holds is refused: a compressed disc image, and an encrypted module
+(`~PSP`, or `~SCE` in front of it) without its decrypted one. In a folder, every encrypted module needs a decrypted
+file beside it that has the size its header gives and holds its module name. The refusal counts the modules that
+lack one and gives their places among the folder's encrypted files, sorted by path.
+
+The recipes for the ZIP and the Linux archive stop when no input is given, unless you set the skip they name. The
+tool itself runs without the option, and the printed event then says `"original_bytes_scan": "NOT_RUN"`. The
+archive's record never mentions the scan. To scan a package that already exists, such as an APK or a staged folder:
+
+```text
+python tools/stage_install.py --scan-package <package> --original-bytes <disc image> --original-bytes <module folder>
+```
+
+The inputs are private, so this runs only on the maintainer's PC and only the pass or fail result is reported. A
+refusal lists every run by package file, offset and length, with the number of the input, never an input's name or
+bytes. The list ends early, and says so, when the package shares megabytes with an input.
+The tool reads every input once for each 256 MB of package. In measurements a 1.3 GB disc took one minute against
+a package of a few files and 13 minutes against 450 MB, so allow up to an hour for a full package.
+Inputs with much uncompressed simple data take longer: 64 MB of masks against 64 MB of masks took two minutes.
+
+These bytes do not count, because unrelated files share them. A run is reported when 64 bytes in a row are left
+outside them, or when one of the two rules for simple data below reports it:
+
+- a 32-byte stretch of filler: fewer than 8 different byte values, 24 or more zeros, a pattern that repeats every 16
+  bytes or less, or bytes or whole 16-, 32- or 64-bit numbers with one constant step;
+- the public tables that `_public_tables` in `tools/stage_install.py` lists with their sources, such as the CRC-32
+  table and the powers of ten. Add one there only when a public source defines every byte of it.
+
+Simple data, such as a picture with a few palette entries, a mask or a table of small numbers, can be filler in every
+32-byte stretch. The second rule judges a long shared run as a whole. It leaves out only the patterns of 16 bytes or
+less, the constant steps and the public tables, and compresses the rest with deflate. A run of 1,024 bytes or more is
+always reported when that rest needs 200 bytes or more and no left-out part is longer than 448 bytes. A run under
+512 bytes, or one whose rest needs less than 128 bytes, is not reported by this rule. A run between those limits may
+be.
+
+The third rule is for pictures and maps of flat areas, in which nearly everything is left out. It takes all runs of
+512 bytes or more in one package file that the other rules do not report, and judges them together. Each is written
+as an outline: the rest, and the first 16 bytes and the length of every left-out part. Runs with the same outline
+count once. The runs are reported when they have 4,096 bytes or more and their outlines need 400 bytes or more after
+deflate. A left-out part of up to 4,000 bytes stays inside a run of 8 KiB or more, and one of up to 32,000 bytes
+inside a run of 64 KiB or more. A longer one may divide the run.
+
+The bytes of a ZIP or APK outside its entries' data are scanned too: anything before the first entry or between two,
+the headers, a signing block and the comment. They are listed as `(archive bytes outside the entries, from <offset>)`.
+
+What the scan does not show:
+
+- A shorter or simpler run than the three rules report is missed, also beside or between such stretches. Examples are
+  a small icon of flat colours, however many files hold one each, and a large picture that holds only a rectangle.
+- A module that is still encrypted inside a disc image or an `EBOOT.PBP` is compared as it is stored, and nothing says
+  so. Give its decrypted module as well.
+- The bytes of a `.tar.gz` outside its files, such as the headers and the padding, are not scanned.
+- A compressed or encrypted file inside the package is compared as it is stored. What it holds is not seen.
+- Other public code and tables that the game carries too are reported like any other run. Check every listed run.
+
 ### Linux archive
 
 The optional `nakagawa-recomp-<version>-linux-x64.tar.gz` ([asset names](#release-asset-names)) is written the same way, on Linux ([#306](https://github.com/Jstar269/nakagawa-recomp/issues/306)).
@@ -400,10 +472,18 @@ find "$BUNDLE/bin" -type f -exec sh -c 'for f; do if [ "$(head -c 4 "$f" | od -A
 
 Assemble the stage and its independent reference layout as for the ZIP, without `prereqs/` (the Linux package build uses the system's compiler, Make and CPython): `bin/` and `toolchain.json` from the bundle, `source/` from the frozen export, and the root release files. Then write the archive, with the downloaded bundle as `--approved-bundle`:
 
-```sh
-python3 tools/stage_install.py --portable-tar "$OUT/nakagawa-recomp-$VERSION-linux-x64.tar.gz" \
-  --archive-stage "$STAGE" --revision "$CANDIDATE_SHA" --record "$OUT/portable-tar-record.json" \
-  --artifact-reference "$REFERENCE" --approved-bundle "$BUNDLE"
+```bash
+# Your own games' files, as for the ZIP: (--original-bytes '<disc image>' --original-bytes '<module folder>').
+ORIGINAL_INPUTS=()
+# Set this to 1 only to package without the scan for original game bytes, and say so in the release evidence.
+SKIP_ORIGINAL_BYTES_SCAN=0
+if [ "${#ORIGINAL_INPUTS[@]}" -eq 0 ] && [ "$SKIP_ORIGINAL_BYTES_SCAN" != 1 ]; then
+  echo 'Fill in ORIGINAL_INPUTS, or set SKIP_ORIGINAL_BYTES_SCAN=1 to package without the scan.' >&2
+else
+  python3 tools/stage_install.py --portable-tar "$OUT/nakagawa-recomp-$VERSION-linux-x64.tar.gz" \
+    --archive-stage "$STAGE" --revision "$CANDIDATE_SHA" --record "$OUT/portable-tar-record.json" \
+    --artifact-reference "$REFERENCE" --approved-bundle "$BUNDLE" "${ORIGINAL_INPUTS[@]}"
+fi
 ```
 
 Sign its checksum file, `nakagawa-recomp-<version>-linux-x64.tar.gz.sha256`, twice as for the ZIP ([`RELEASE_SIGNING.md`](RELEASE_SIGNING.md#sign-a-release)) and attach `nakagawa-recomp-<version>-linux-x64.tar.gz.sha256.minisig` and `nakagawa-recomp-<version>-linux-x64.tar.gz.sha256.minisig2` beside it: the Linux player downloads and installs an update only under both signatures, as the Windows player does ([#5102](https://github.com/Jstar269/Nakagawa-Recomp/issues/5102)).
@@ -694,6 +774,7 @@ name, and refuses a file whose checksum changed after it first recorded it. The 
 - **One Android APK when shipping Android.** Use `nakagawa-recomp-<version>-android-arm64.apk`
   and its `.sha256`. Obtainium selects the APK separately from the desktop archives. Leave debug and
   showcase APKs out of the release. Follow the [Android signing steps](RELEASE_SIGNING.md) before publishing.
+  Run `--scan-package` on the signed APK too ([how](#scan-for-original-game-bytes)): its build does not scan.
 - **The installer, optional, beside the ZIP and never alone**:
   `nakagawa-recomp-<version>-windows-x64-setup.exe` with its `.sha256` (and optional `.minisig`). It is not a name
   a filter drops, so the contract relies on how a launcher ranks files: Quiver Launcher ranks a ZIP ahead of an

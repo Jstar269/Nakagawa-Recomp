@@ -143,6 +143,14 @@ provenance-record-gap-check:
 #
 # Reports PASS, FAIL, SKIP (tool not installed) or NOT_RUN (surface untouched)
 # per gate. A skipped gate is never reported as a pass.
+#
+# contrib-refresh (below) passes a base only when the caller set one, so this is read before the
+# default: the default names the tip of main, which is not an ancestor of a branch behind it (#4536).
+ifeq ($(origin CONTRIB_BASE),undefined)
+CONTRIB_REFRESH_BASE :=
+else
+CONTRIB_REFRESH_BASE = --base "$(CONTRIB_BASE)"
+endif
 CONTRIB_BASE ?= origin/main
 
 # The sub-gates run in the same interpreter as this script by default. Set
@@ -176,14 +184,17 @@ contrib-check:
 #
 #   mingw32-make contrib-refresh              # Windows
 #   make contrib-refresh                      # Linux
-#   CONTRIB_BASE=origin/main contrib-refresh  # explicit base
+#   CONTRIB_BASE=<commit> make contrib-refresh  # explicit base, which must be an ancestor of HEAD
 #   make contrib-refresh CONTRIB_REFRESH_CHECK=--check   # report, write nothing
+#
+# Without CONTRIB_BASE the tool measures from the merge base of HEAD and origin/main, so a branch
+# behind origin/main refreshes as it is.
 #
 # Nothing is written when --check is passed, and nothing is written when the tool
 # refuses. A refusal prints its code and exits non-zero.
 CONTRIB_REFRESH_CHECK ?=
 contrib-refresh:
-	"$(PYTHON)" tools/contrib_refresh.py --base "$(CONTRIB_BASE)" $(CONTRIB_REFRESH_CHECK)
+	"$(PYTHON)" tools/contrib_refresh.py $(CONTRIB_REFRESH_BASE) $(CONTRIB_REFRESH_CHECK)
 
 public-safe-verify:
 	$(MAKE) PUBLIC_SAFE=1 portable-core-objects
