@@ -4523,20 +4523,22 @@ static void ge_time_transfer(uint32_t src, uint64_t bytes) {
  * draws where the two could differ; no picture depends on them. The model: 128 lines of 16 bytes by 8 rows, the one read
  * longest ago leaves first. The probe's cells allow 12 to 16 KiB of lines; this takes 16, the most.
  * Each primitive counts as reading the whole box of its texture coordinates, scissored parts included, so the
- * counts are upper bounds: a title with no old texel here shows none on a PSP. Not in it: mip levels
+ * counts are upper bounds: a title with no old texel here shows none on a PSP. A triangle reads less than its box,
+ * so old texels that only triangles brought in are counted apart (`unsure`). Not in it: mip levels
  * other than the first, depth written over a texture, and the same bytes read with another width or format. */
 #define TEXCACHE_LINES 128
 typedef struct {
     uint32_t at, step;                     /* the line's first byte, and from one of its 8 rows to the next */
     uint64_t used;                         /* 0: empty */
     int vram, old;                         /* `old`: VRAM was written over since the line was read */
+    int sure;                              /* a sprite read it: a triangle's box holds lines it may not have read */
     uint8_t bytes[128];                    /* main RAM's as they were read */
 } TexcacheLine;
 static TexcacheLine s_texcache[TEXCACHE_LINES];
 static uint64_t s_texcache_clock;
 static int s_texcache_on;                  /* s_texcache_vram, above: lines of VRAM held */
 static GeTexcacheCounts s_texcache_n;
-static int s_texcache_prim_held, s_texcache_prim_ram, s_texcache_prim_vram;
+static int s_texcache_prim_held, s_texcache_prim_ram, s_texcache_prim_vram, s_texcache_prim_sure;
 
 static void texcache_flush(void) {
     for (int i = 0; i < TEXCACHE_LINES; i++) s_texcache[i].used = 0;
@@ -4548,14 +4550,15 @@ static void texcache_prim(int textured) {
     s_texcache_n.held += s_texcache_prim_held != 0;
     s_texcache_n.old_ram += s_texcache_prim_ram != 0;
     s_texcache_n.old_vram += s_texcache_prim_vram != 0;
-    s_texcache_prim_held = s_texcache_prim_ram = s_texcache_prim_vram = 0;
+    s_texcache_n.unsure += (s_texcache_prim_ram || s_texcache_prim_vram) && !s_texcache_prim_sure;
+    s_texcache_prim_held = s_texcache_prim_ram = s_texcache_prim_vram = s_texcache_prim_sure = 0;
     s_texcache_n.prims += textured != 0;
 }
 
 void ge_texcache_count_enable(int on) {
     s_texcache_on = on != 0;
     texcache_flush();
-    s_texcache_prim_held = s_texcache_prim_ram = s_texcache_prim_vram = 0;
+    s_texcache_prim_held = s_texcache_prim_ram = s_texcache_prim_vram = s_texcache_prim_sure = 0;
     memset(&s_texcache_n, 0, sizeof s_texcache_n);
 }
 
@@ -4593,7 +4596,7 @@ static void texcache_written(uint32_t base, uint32_t row, uint32_t bpp, uint32_t
 }
 
 /* The primitive reads the line at `at`. */
-static void texcache_read(uint32_t at, uint32_t step, int vram) {
+static void texcache_read(uint32_t at, uint32_t step, int vram, int sure) {
     TexcacheLine *l = NULL, *oldest = &s_texcache[0];
     const uint8_t *now = vram ? NULL : ge_ram_span(at, 7u * step + 16u);
     for (int i = 0; i < TEXCACHE_LINES && !l; i++) {
@@ -4607,18 +4610,20 @@ static void texcache_read(uint32_t at, uint32_t step, int vram) {
         s_texcache_prim_held = 1;
         if (old) {
             if (vram) s_texcache_prim_vram = 1; else s_texcache_prim_ram = 1;
+            s_texcache_prim_sure |= l->sure;
             texcache_name(vram);
         }
     } else {
         l = oldest;
         if (l->used) s_texcache_vram -= l->vram;
-        l->at = at; l->step = step; l->vram = vram; l->old = 0;
+        l->at = at; l->step = step; l->vram = vram; l->old = 0; l->sure = 0;
         s_texcache_vram += vram;
         for (uint32_t y = 0; y < 8u; y++) {
             if (now) memcpy(l->bytes + y * 16u, now + y * step, 16u);
             else memset(l->bytes + y * 16u, 0, 16u);
         }
     }
+    l->sure |= sure;
     l->used = ++s_texcache_clock;
 }
 
@@ -4667,7 +4672,7 @@ static void texcache_draw(const Vtx *const *v, int n, int persp) {
         else
             for (uint32_t r = r0; r <= r1; r++)
                 for (uint32_t c = c0; c <= c1; c++)
-                    texcache_read(phys + r * pitch * 8u + c * (ge.tex_swizzle ? 128u : 16u), ge.tex_swizzle ? 16u : pitch, (int)vram);
+                    texcache_read(phys + r * pitch * 8u + c * (ge.tex_swizzle ? 128u : 16u), ge.tex_swizzle ? 16u : pitch, (int)vram, n == 2);
     }
     if (!s_texcache_vram) return;
     /* The pixels of its box, which lie in VRAM. */

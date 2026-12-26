@@ -4224,6 +4224,9 @@ static int depth_readbacks_line(char *buf, size_t cap) {
     return 1;
 }
 
+static unsigned long long s_cnt_tex_compared;
+static uint64_t xs_now(void);
+
 static void stats_emit(int final) {
     static unsigned long last_ms = 0;
     if (!s_stats) return;
@@ -4253,8 +4256,9 @@ static void stats_emit(int final) {
     if (s_stats_texcache) {
         GeTexcacheCounts n;
         ge_texcache_counts(&n);
-        fprintf(stderr, "GEGPU texcache: prims=%llu held=%llu old_ram=%llu old_vram=%llu texflush=%llu final=%d\n", n.prims, n.held,
-                n.old_ram, n.old_vram, n.flushes, final);
+        fprintf(stderr, "GEGPU texcache: frames=%llu prims=%llu held=%llu old_ram=%llu old_vram=%llu unsure=%llu texflush=%llu "
+                "compared_bytes=%llu final=%d\n", (unsigned long long)xs_now(), n.prims, n.held, n.old_ram, n.old_vram, n.unsure,
+                n.flushes, s_cnt_tex_compared, final);
     }
 }
 
@@ -6198,6 +6202,8 @@ static int tex_shadow_matches(TexEnt *e) {
     return match;
 }
 
+static unsigned long long s_cnt_tex_compared;   /* source bytes compared by tex_source_rewritten */
+
 /* Whether the guest rewrote the source of a valid entry in main RAM with no notice (#5676): a store
  * through the uncached address needs no cache call on a PSP, and tex_hash sees only the bytes it
  * samples. The whole source is compared whenever that is due (tex_check_due), with no bound on the bytes: a bound
@@ -6209,7 +6215,9 @@ static int tex_source_rewritten(TexEnt *e) {
     const int shadowed = s_tex_shadow_enabled && e->shadow && e->shadow_gen == e->gen;
     if (!shadowed && !e->full_hash_valid) return 0;
     const uint8_t *src[8];
-    if (!tex_shadow_sources(e, src)) return 0;
+    const uint32_t bytes = tex_shadow_sources(e, src);
+    if (!bytes) return 0;
+    s_cnt_tex_compared += bytes;
     tex_note_checked(e);
     if (shadowed) return !tex_shadow_matches(e);
     const uint64_t started = cpu_profile_now();

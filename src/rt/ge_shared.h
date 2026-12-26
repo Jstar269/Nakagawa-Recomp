@@ -1213,6 +1213,7 @@ typedef struct {
     unsigned long long held;         /* of them, with a texel that the cache still held */
     unsigned long long old_ram;      /* of the held ones, with such a texel that main RAM no longer holds */
     unsigned long long old_vram;     /* the same in VRAM: drawn or copied over, or written by the CPU */
+    unsigned long long unsure;       /* PRIMs whose old texels only a triangle's box brought in: it may not have read them */
     unsigned long long flushes;      /* TEXFLUSH commands */
 } GeTexcacheCounts;
 void      ge_texcache_count_enable(int on);
