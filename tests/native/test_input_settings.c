@@ -1253,6 +1253,27 @@ static void test_per_title_scope_and_atomic_save(void) {
     assert(!input_settings_has_title_mapping(&state, "UCUS98701"));
     assert(state.file.title_count == 0);
 
+    /* The page opens for the selected game (#5587). It used to stay on the game edited before,
+     * whose mapping the next edit changed and the toggle deleted. */
+    assert(input_settings_toggle_scope(&state, "UCUS98701"));
+    input_settings_set_deadzone(&state, NK_PSP_AXIS_ANALOG_X, 5000);
+    input_settings_open_for_disc(&state, "TEST80001");
+    assert(!input_settings_is_title_scope(&state) && state.file.title_count == 1);
+    assert(state.profile.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == NK_INPUT_DEFAULT_DEADZONE_INNER);
+    input_settings_open_for_disc(&state, "UCUS98701");
+    assert(strcmp(state.editing_disc_id, "UCUS98701") == 0);
+    assert(state.profile.axes[NK_PSP_AXIS_ANALOG_X].deadzone_inner == 5000);
+    assert(input_settings_toggle_scope(&state, "TEST80001"));
+    assert(strcmp(state.editing_disc_id, "TEST80001") == 0);
+    assert(input_settings_has_title_mapping(&state, "UCUS98701"));
+    input_settings_open_for_disc(&state, NULL);
+    assert(!input_settings_is_title_scope(&state));
+    input_settings_open_for_disc(&state, "UCUS98701");
+    assert(input_settings_toggle_scope(&state, "UCUS98701"));
+    input_settings_open_for_disc(&state, "TEST80001");
+    assert(input_settings_toggle_scope(&state, "TEST80001"));
+    assert(!input_settings_is_title_scope(&state) && state.file.title_count == 0);
+
     /* A disc ID that cannot name a file is refused and the scope is kept. */
     assert(!input_settings_set_scope(&state, "../escape"));
     assert(!input_settings_is_title_scope(&state));

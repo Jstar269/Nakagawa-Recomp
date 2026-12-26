@@ -16,6 +16,16 @@
       "samples_root": "psp/sdk/samples"
     }
   },
+  "git_sources": {
+    "pspsdk-git": {
+      "project": "PSPSDK",
+      "repository": "https://github.com/pspdev/pspsdk",
+      "commit": "687501d09733390ad75d855f73d69a0672b93a12",
+      "license_expression": "BSD-3-Clause",
+      "license_file": "LICENSE",
+      "license_blob_sha1": "6a7c199bb9063529bbb70c1387122adf88c96c42"
+    }
+  },
   "check_vocabulary": [
     "first_frame",
     "nonblank_frame",
@@ -71,8 +81,18 @@
         "nonblank_frame"
       ],
       "expected": {
-        "status": "UNMEASURED",
+        "status": "PASS",
         "issue": null,
+        "evidence": {
+          "commit": "7edfd673cc98b04fae106b01f5d90918a1d57e29",
+          "environment": "GitHub-hosted ubuntu-24.04, software Vulkan (lavapipe), Xvfb",
+          "gate": "Run the pinned gu-cube player smoke",
+          "checks": [
+            "first_frame",
+            "nonblank_frame"
+          ],
+          "run": "https://github.com/Jstar269/Nakagawa-Recomp/actions/runs/51032626811/job/157560599655"
+        },
         "note": "3D triangles through sceGu; the generality proof for the GE path with no title patches."
       }
     },
@@ -104,6 +124,12 @@
         "first_frame",
         "scripted_input"
       ],
+      "smoke": {
+        "pad": [
+          "DELAY 40",
+          "PRESS CROSS 20"
+        ]
+      },
       "expected": {
         "status": "UNMEASURED",
         "issue": null,
@@ -139,6 +165,92 @@
         "status": "UNMEASURED",
         "issue": null,
         "note": "pspaudiolib mixer; audio output must be non-silent."
+      }
+    },
+    {
+      "id": "savedata-utility",
+      "title": "PSPSDK Savedata Sample",
+      "source": "pspsdk-git",
+      "sample_dir": "savedata/utility",
+      "target": "savedata",
+      "files": [
+        {
+          "path": "savedata/utility/Makefile",
+          "upstream_path": "src/samples/savedata/utility/Makefile.sample",
+          "git_blob_sha1": "93404bbf20a07761ba0b69ad9b8dc807f72c1eae"
+        },
+        {
+          "path": "savedata/utility/data.h",
+          "upstream_path": "src/samples/savedata/utility/data.h",
+          "git_blob_sha1": "1e627adcec724e1f88365345049686dd5dd5aa13"
+        },
+        {
+          "path": "savedata/utility/main.c",
+          "upstream_path": "src/samples/savedata/utility/main.c",
+          "git_blob_sha1": "bd90e36f96cdb9b9007055e79a30ccfe1ecaab16"
+        }
+      ],
+      "shared_files": [],
+      "copyright": [
+        "2005 weltall",
+        "2007 InsertWittyName"
+      ],
+      "smoke_checks": [
+        "first_frame",
+        "scripted_input",
+        "save_round_trip"
+      ],
+      "smoke": {
+        "vblanks": 360,
+        "pad": [
+          "DELAY 40",
+          "PRESS CROSS 6",
+          "DELAY 60",
+          "PRESS CIRCLE 6"
+        ],
+        "save_file": "DEMO111110000/DATA.BIN"
+      },
+      "expected": {
+        "status": "UNMEASURED",
+        "issue": null,
+        "note": "sceUtilitySavedata list save, then list load, of one short record."
+      }
+    },
+    {
+      "id": "utility-osk",
+      "title": "PSP OSK Sample",
+      "source": "pspsdk-git",
+      "sample_dir": "utility/osk",
+      "target": "osk",
+      "prx": true,
+      "files": [
+        {
+          "path": "utility/osk/Makefile",
+          "upstream_path": "src/samples/utility/osk/Makefile.sample",
+          "git_blob_sha1": "f9a7095a4fecc50571b465e711bb7a9baea01306"
+        },
+        {
+          "path": "utility/osk/main.c",
+          "upstream_path": "src/samples/utility/osk/main.c",
+          "git_blob_sha1": "8b417ff76eda50ccfa12cd1fef0678afe4a3bbcb"
+        }
+      ],
+      "shared_files": [],
+      "copyright": [
+        "2005 adresd",
+        "2005 Marcus R. Brown",
+        "2005 James Forshaw",
+        "2005 John Kelley",
+        "2005 Jesper Svennevid"
+      ],
+      "smoke_checks": [
+        "first_frame",
+        "nonblank_frame"
+      ],
+      "expected": {
+        "status": "UNMEASURED",
+        "issue": null,
+        "note": "The on-screen keyboard, answered at once in an unattended run, from a relocatable PRX."
       }
     }
   ]

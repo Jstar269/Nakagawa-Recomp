@@ -135,45 +135,28 @@ static int input_read_budget_from_env(uint32_t *out) {
  * stays title-neutral.
  *
  * sr_syscall() is the single point every guest import passes through, so the observation is
- * one store there and one compare here. The ring holds the most recent dispatches; a step
- * matches only an entry newer than the moment the step began, so an event that already
- * happened cannot satisfy a later step. Set when the running step is a WAIT_NID, so a build
- * with no route pays one predictable branch per import. PRESS_UNTIL_NID does not read the ring
- * (see s_route_until_seen). */
-#define ROUTE_NID_RING 64
-static uint32_t s_route_nid_ring[ROUTE_NID_RING];
+ * one compare there. Set while the running step is a WAIT_NID or a PRESS_UNTIL_NID, so a build
+ * with no route pays one predictable branch per import. */
 static unsigned long s_route_nid_pos;      /* total dispatches observed, ever */
-int      s_route_watch_nid;         /* a running WAIT_NID step wants the ring */
+int      s_route_watch_nid;         /* a running step waits for an import */
 static unsigned long s_route_nid_start;    /* dispatch count when that step began */
 
-/* PRESS_UNTIL_NID: the import a running step presses until, and whether the guest has called it
- * since that step was armed. The ring is WAIT_NID's window, and a burst of more than ROUTE_NID_RING
- * imports between two route ticks would push an awaited call out of it, so this step keeps its own
- * flag. route_note_nid sets it; that runs only while the NID watch is on, and a PRESS_UNTIL_NID step
- * turns the watch on when it arms, so the two agree. Guest threads are coroutines on the scheduler's
- * host thread (sr_coro.h), so the import hook and the route tick never run at once and the flag needs
- * no lock, as the ring does not. */
-static int      s_route_until_armed;       /* a running PRESS_UNTIL_NID step is waiting */
-static uint32_t s_route_until_nid;         /* the import that step presses until */
-static int      s_route_until_seen;        /* that import was called since the step was armed */
+/* The import a running WAIT_NID or PRESS_UNTIL_NID step waits for, and whether the guest has called
+ * it since that step was armed. A flag of its own, set at the call, so it does not matter how many
+ * imports the guest makes before the next route tick: Hot Shots Tennis makes about 62 per VBLANK,
+ * and a look back over the last 64 at each tick missed some of the calls it waited for.
+ * route_note_nid sets it; that runs only while the NID watch is on, and both steps turn the watch
+ * on when they arm. Guest threads are coroutines on the scheduler's host thread (sr_coro.h), so the
+ * import hook and the route tick never run at once and the flag needs no lock. */
+static int      s_route_await_armed;       /* a running step is waiting */
+static uint32_t s_route_await_nid;         /* the import it waits for */
+static int      s_route_await_seen;        /* that import was called since the step was armed */
 
-/* The one place the ring is written, so the dispatcher's gate and the selftest's feed are
- * the same code. The PRESS_UNTIL_NID flag is set here for the same reason. */
+/* The one place the flag is set, so the dispatcher's gate and the selftest's feed are the same
+ * code. */
 void route_note_nid(uint32_t nid) {
-    s_route_nid_ring[s_route_nid_pos % ROUTE_NID_RING] = nid;
     s_route_nid_pos++;
-    if (s_route_until_armed && nid == s_route_until_nid) s_route_until_seen = 1;
-}
-
-/* Has the guest called `nid` since the running step began? */
-static int route_nid_since(uint32_t nid) {
-    unsigned long seen = s_route_nid_pos - s_route_nid_start;
-    if (seen > ROUTE_NID_RING) seen = ROUTE_NID_RING;
-    for (unsigned long i = 0; i < seen; i++) {
-        unsigned long idx = s_route_nid_pos - 1 - i;
-        if (s_route_nid_ring[idx % ROUTE_NID_RING] == nid) return 1;
-    }
-    return 0;
+    if (s_route_await_armed && nid == s_route_await_nid) s_route_await_seen = 1;
 }
 
 static void route_nid_watch(int on) {
@@ -181,13 +164,13 @@ static void route_nid_watch(int on) {
     s_route_nid_start = s_route_nid_pos;
 }
 
-/* Arm the PRESS_UNTIL_NID flag for the step that is starting (`on` set, `nid` its import), or
- * clear it when a step begins or ends without one. Arming resets the flag, so a call made before
- * the step began, or during an earlier step, never counts. */
-static void route_until_nid_arm(int on, uint32_t nid) {
-    s_route_until_armed = on;
-    s_route_until_nid = nid;
-    s_route_until_seen = 0;
+/* Arm the flag for the WAIT_NID or PRESS_UNTIL_NID step that is starting (`on` set, `nid` its
+ * import), or clear it when a step begins or ends without one. Arming resets the flag, so a call
+ * made before the step began, or during an earlier step, never counts. */
+static void route_await_nid_arm(int on, uint32_t nid) {
+    s_route_await_armed = on;
+    s_route_await_nid = nid;
+    s_route_await_seen = 0;
 }
 
 /* The SR_AUDIOSTAT statistics that both _Exit paths print before they finalise the SR_AUDIODUMP
@@ -279,7 +262,7 @@ static void route_fail(const char *fmt, ...) {
     va_list ap;
     s_route_state = ROUTE_FAILED;
     route_nid_watch(0);
-    route_until_nid_arm(0, 0u);
+    route_await_nid_arm(0, 0u);
     fputs("ROUTE_FAIL: ", stderr);
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
@@ -977,7 +960,7 @@ void sr_route_reset(void) {
     s_route_while_seen = 0;
     s_route_last_attempt = 0;
     s_route_have_attempt = 0;
-    route_until_nid_arm(0, 0u);
+    route_await_nid_arm(0, 0u);
     s_route_loaded = 0;
     sr_input_reset(&s_input);
     s_route_legacy_nseg = s_route_legacy_pos = s_route_legacy_reported = 0;
@@ -997,7 +980,7 @@ int sr_route_load(const char *path) {
     s_route_pc = 0;
     s_route_step_started = 0;
     route_file_settings_reset();
-    route_until_nid_arm(0, 0u);
+    route_await_nid_arm(0, 0u);
     s_route_keys = 0;
     s_route_stick_digital_noted = 0;
     s_route_while_seen = 0;
@@ -1233,7 +1216,7 @@ static void route_advance(uint32_t v) {
                             paced, sched_fast_forward_epoch());
     }
     s_route_step_started = 0;
-    route_until_nid_arm(0, 0u);
+    route_await_nid_arm(0, 0u);
 }
 
 /* The repeated press of PRESS_UNTIL / PRESS_WHILE in guest time: `width` samples pressed
@@ -1271,7 +1254,7 @@ uint32_t sr_route_step(uint32_t v, const uint8_t *sig) {
         if (s_route_pc >= s_route_nsteps) {
             s_route_state = ROUTE_DONE;
             route_nid_watch(0);
-            route_until_nid_arm(0, 0u);
+            route_await_nid_arm(0, 0u);
             if (sr_perf_windows_enabled) sr_perf_window_route_done();
             fprintf(stderr, "ROUTE_OK: %d steps completed by vblank %u\n", s_route_nsteps, v);
             return keys;
@@ -1283,7 +1266,8 @@ uint32_t sr_route_step(uint32_t v, const uint8_t *sig) {
             /* The NID watch is armed by the step that wants it, so "called since this step
              * began" is measured from this vblank and not from the start of the route. */
             route_nid_watch(st->op == ROUTE_OP_NID || st->op == ROUTE_OP_UNTIL_NID);
-            route_until_nid_arm(st->op == ROUTE_OP_UNTIL_NID, st->nid);
+            route_await_nid_arm(st->op == ROUTE_OP_NID || st->op == ROUTE_OP_UNTIL_NID,
+                                st->op == ROUTE_OP_NID ? st->b : st->nid);
             /* Input belongs to the step that makes it: a pressing step starts its first
              * segment here, every other step leaves the pad released. */
             if (st->op == ROUTE_OP_PRESS || st->op == ROUTE_OP_UNTIL || st->op == ROUTE_OP_WHILE ||
@@ -1338,7 +1322,7 @@ uint32_t sr_route_step(uint32_t v, const uint8_t *sig) {
              * step began; an import that happened before then does not count (the flag is armed
              * with the step, and route_note_nid sets it only for a call made after that). */
             const char *nm = sr_nid_name(st->nid);
-            if (s_route_until_seen) {
+            if (s_route_await_seen) {
                 fprintf(stderr, "ROUTE: guest called %s (0x%08x) at vblank %u (step %d, after %u "
                                 "vblanks; the press repeated until then)\n",
                         nm ? nm : "an unnamed import", st->nid, v, s_route_pc, el);
@@ -1430,7 +1414,7 @@ uint32_t sr_route_step(uint32_t v, const uint8_t *sig) {
         }
         case ROUTE_OP_NID: {
             const char *nm = sr_nid_name(st->b);
-            if (route_nid_since(st->b)) {
+            if (s_route_await_seen) {
                 fprintf(stderr, "ROUTE: guest called %s (0x%08x) at vblank %u (step %d, after "
                                 "%u vblanks)\n",
                         nm ? nm : "an unnamed import", st->b, v, s_route_pc, el);
@@ -1450,7 +1434,7 @@ uint32_t sr_route_step(uint32_t v, const uint8_t *sig) {
         case ROUTE_OP_END:
             s_route_state = ROUTE_DONE;
             route_nid_watch(0);
-            route_until_nid_arm(0, 0u);
+            route_await_nid_arm(0, 0u);
             if (sr_perf_windows_enabled) sr_perf_window_route_done();
             fprintf(stderr, "ROUTE_OK: %d steps completed by vblank %u\n", s_route_pc + 1, v);
             return keys;
@@ -1910,8 +1894,8 @@ uint32_t sr_display_vcount(void) { return s_vcount; }
  * `<label> <type> <address> [<offset>...]`: start at <address>, and for each <offset> read the
  * guest word there as a pointer and add <offset>. <type> is u8, s8, u16, s16, u32, s32 or f32.
  * At the end of every serviced vblank one CSV row `vblank,<value>...` is appended to
- * SR_SAMPLE_OUT (default samples.csv); a value whose pointer chain leaves readable guest
- * memory is left empty. A spec the reader cannot use stops the run before it starts. Unset,
+ * SR_SAMPLE_OUT (default samples.csv); a value is left empty when any of its reads leaves
+ * readable guest memory or touches VRAM, which could make the renderer read the GPU back. A spec the reader cannot use stops the run before it starts. Unset,
  * nothing is read or written. */
 enum { HLE_SAMPLE_MAX = 32, HLE_SAMPLE_MAX_OFFSETS = 6 };
 typedef struct {
@@ -1997,11 +1981,14 @@ void hle_state_sample_vblank(uint32_t vcount) {
         uint32_t addr = sample->base;
         int ok = 1;
         for (int k = 0; ok && k < sample->offset_count; k++) {
-            ok = sr_guest_span_readable(addr, 4u);
+            ok = sr_guest_span_readable(addr, 4u) && !sr_vram_cpu_span_touches(addr, 4u);
             if (ok) addr = MEM_R32(addr) + sample->offsets[k];
         }
         uint32_t width = sample->type[1] == '8' ? 1u : sample->type[1] == '1' ? 2u : 4u;
-        if (!ok || !sr_guest_span_readable(addr, width)) { fputc(',', s_sample_out); continue; }
+        if (!ok || !sr_guest_span_readable(addr, width) || sr_vram_cpu_span_touches(addr, width)) {
+            fputc(',', s_sample_out);
+            continue;
+        }
         if (strcmp(sample->type, "u8") == 0) fprintf(s_sample_out, ",%u", (unsigned)MEM_R8(addr));
         else if (strcmp(sample->type, "s8") == 0) fprintf(s_sample_out, ",%d", (int)(int8_t)MEM_R8(addr));
         else if (strcmp(sample->type, "u16") == 0) fprintf(s_sample_out, ",%u", (unsigned)MEM_R16(addr));
@@ -2172,7 +2159,23 @@ void sr_enhancement_update_waits(void) {
     (void)ace_pad_plan_wait(ace_pad_plan(), sched_host_now_ns());
 }
 
+/* The logic update in which a guest call was last handed a new button press (contract section
+ * 9.2, runs_on_press). Host state only: nothing the guest reads changes. */
+static uint32_t s_enh_press_update;
+static int s_enh_press_seen;
+
+void sr_enhancement_pad_press_handed(void) {
+    if (!s_enh_updates) return;
+    s_enh_press_update = *s_enh_updates;
+    s_enh_press_seen = 1;
+}
+
+int sr_enhancement_pad_press(void) {
+    return s_enh_press_seen && s_enh_updates && s_enh_press_update == *s_enh_updates;
+}
+
 void sr_enhancement_register_updates(const volatile uint32_t *counter) {
+    s_enh_press_seen = 0;
 #ifdef SR_SDL3VK
     /* Re-registering the same observed counter can legitimately expose a reset to zero. */
     if (counter != s_enh_updates || !g_timing_package_on) s_enh_boundary_seen = 0;
