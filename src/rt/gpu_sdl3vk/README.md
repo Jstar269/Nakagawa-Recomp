@@ -85,6 +85,15 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   Freeing it and making another drained the device and made those objects again each time. The
   `target-rekey` cell of `gpu-coherence-selftest` checks guest VRAM and every device pixel on both
   sides of each change, at render scales 1, 2 and 4 and with the twin, and that no target is made.
+- The renderer holds 16 targets (`MAX_TGT`). A title that draws to more evicts the least recently used
+  one the same way (#3752): it is written back when its pixels are newer than guest VRAM, and its slot,
+  with its image and Vulkan objects, takes the new address and is seeded from guest VRAM. Nothing drains
+  the GPU, because the seed is recorded on the queue after all earlier work that uses the image. The
+  write-back itself still waits for its copy. A framebuffer a target gives up for another depth surface
+  is destroyed once the GPU has finished with it. The `tile-chain-evict`, `tile-chain-evict-depths` and
+  `target-evict-source` cells check the pixels, and that no target is made and no wait retires an object;
+  `fb-retire-full` replaces framebuffers until their list is full. The slot keeps its last depth surface
+  for its framebuffers, but Ace smooth motion gets no depth for the new address until a draw there.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function
@@ -190,7 +199,11 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   transform-mode triangle draw prints that window's counts as
   `GESTAT-TNL f=N taken=N cpu=N: clear=N flat=N ... backend=N`, every reason in that order.
   `ge-tnl-census-selftest` drives one draw per reason through ge.c and checks the line over two
-  windows. Left:
+  windows. The bound counts the T&L's float rounding (`tnl_row_err`), which is pixels wide where a
+  large translation is added and taken away again (#5437): the box a draw is offered with, and so
+  its write-back, holds every vertex, and a draw whose rounding could cross a clip or grid limit
+  keeps ge.c's T&L. The same selftest checks both on random draws, and the `far-world` parity cell
+  compares guest VRAM. Left:
   texgen, flat shading, specular light by default, sprites, lines, points, clipped draws, and
   devices that flush fp32 subnormals.
 - `ge_powf`, the specular and powered-diffuse power, is one text in ge.c and `psp_tnl.vert`
@@ -297,7 +310,9 @@ UNDEFINED-layout image and published a PPM under a `.png` name. It is gone. In i
   present never waits for the presentation engine (`sdl3vk_set_present_nowait`, set by
   `gui_present`). The present polls its frame slot's fence and acquires with timeout 0; when a
   FIFO (VSync) display still holds every image, or the frame slot's earlier submission is still
-  pending (under MAILBOX, a GPU frames behind), it returns `SDL3VK_PRESENT_DISPLAY_BUSY`. The
+  pending (under MAILBOX, a GPU frames behind), it returns `SDL3VK_PRESENT_DISPLAY_BUSY`. It does
+  not wait for the last submission that drew to the image it acquired either: the acquire
+  semaphore orders the new submission after it on the GPU (#5228). The
   window keeps the frame it has, and the guest's VBLANK clock goes on. These frames count as
   `vblanks.present_busy` in the perf JSON (apart from the output cap's `present_skips`), and
   shutdown prints how many there were, by cause. A frame not shown is not recorded either, so a
@@ -758,7 +773,8 @@ its causes in a token of their own, `color_test_cause=<cause>:<software primitiv
 (`GEGPU_CTEST_*` in `ge_gpu.h`, `gegpu_color_test_counts`, #3283: `gouraud`, `fog`, `mip_levels`,
 `filter`, `line_func`, `run`; a primitive with more than one counts under the first). A present that
 did not hand anything over prints nothing. Count the presents (the perf CSV or the run's frame count), sum the lines over windows of
-presents and compare with the rule.
+presents and compare with the rule. At shutdown the `GEGPU_FALLBACK_SUMMARY` lines give the whole run's
+totals by reason and cause.
 
 ## Environment variables
 
@@ -787,7 +803,10 @@ presents and compare with the rule.
 - `SR_GPU_PIPELINE_CACHE=0` — run without the pipeline cache in `<data root>/cache/gegpu`
   (on by default; `on` or `1` keep it, any other value is refused). One start line says
   whether the file was loaded, absent or discarded and why; one exit line says whether it was
-  saved and how long pipeline creation took.
+  saved and how long pipeline creation took, in all and at the longest. The guest waits for a
+  pipeline the cache does not hold, so in play one creation longer than a display period (16.7 ms) prints
+  its own line when it happens, with the pipeline's key (#4076). After 32 such lines the rest are only
+  counted in the exit line.
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
   if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer

@@ -61,6 +61,14 @@ captures under `build/showcase/screenshots/`. The Breakout smoke also checks the
 temporary Memory Stick folder. These are results from the host runtime with synthetic programs, not evidence from PSP
 hardware or proof that any retail game works.
 
+The smoke also checks that a save survives a restart
+([#5737](https://github.com/Jstar269/nakagawa-recomp/issues/5737)). The launcher (`make player`, which the
+smoke targets build) starts Breakout from an install folder of its own. The first start plays until the lives are gone
+and saves the score. The second start must show that score as the best one in its first captured frame, while its own
+score is still lower. The save folder is then laid out as v0.0.4 left it, with one Memory Stick per game, and the third
+start must show the same score after the launcher moved the save to the shared Memory Stick. The check fails when a
+start finds no save or another score.
+
 The smoke also tests pausing, through the scheduler pause path and `SR_PAUSE_SCRIPT`. Breakout pauses at VCOUNT 120
 while Cross is scheduled for 121. The log checks that VCOUNT, VBLANK and the game's clock stop, that no controller
 latch or GE window happens during the pause, and that the pause starts within two display periods. The cube scene

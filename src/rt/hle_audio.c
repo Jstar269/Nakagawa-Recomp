@@ -1166,12 +1166,16 @@ typedef enum {
 typedef struct {
     int on;                       /* sounding: keyed on, a release included, and source not exhausted */
     int keyed;                    /* the key is down: from KeyOn to KeyOff, a new source or the voice's end */
+    int waits;                    /* keyed on without a source, and no grain has run since */
+    int falls;                    /* stopped by a PCM sound: the next grain ends its envelope */
     int paused;                   /* playback pause bit */
     SasVoiceType type;            /* explicit source kind; never inferred from vag */
     uint32_t vag, vag_size;       /* VAG stream base and byte size */
     uint32_t pos;                 /* byte offset of the next 16-byte block */
     int loop_requested;           /* guest loop policy; data markers cannot override 0 */
     int loop_start;               /* marked block offset to loop to (-1 = none) */
+    uint32_t next_vag, next_size; /* a VAG set while this one plays, for the next key-on (size 0 = none) */
+    int next_loop;
     int hist1, hist2;             /* ADPCM filter state */
     int pitch;                    /* 0x1000 = native 44.1 kHz */
     int voll, volr;               /* dry L/R, -0x1000..0x1000; 0x1000 from __sceSasInit */
@@ -1213,7 +1217,7 @@ static int s_sas_max_voices = SAS_VOICES;
 static int s_sas_withmix_raw_noted, s_sas_withmix_gain_noted;
 static int s_sas_reverb_noted;   /* likewise, once per process */
 static int s_sas_loop_start_noted, s_sas_pitch_zero_noted;   /* likewise: the two PPSSPP-derived rules */
-static int s_sas_key_before_source_noted;   /* likewise */
+static int s_sas_key_before_source_noted, s_sas_set_while_playing_noted;   /* likewise */
 /* The noise voices' shared generator. A guest reset starts it again, so a program's noise does not
  * depend on how much noise the program before it mixed (audit 2026-11-17). */
 #define SAS_NOISE_SEED 0x12345678u
@@ -1346,7 +1350,7 @@ void sr_hle_test_sas_reset(void) {
     s_sas_withmix_raw_noted = s_sas_withmix_gain_noted = 0;   /* observe the once-per-process notes */
     s_sas_reverb_noted = 0;
     s_sas_loop_start_noted = s_sas_pitch_zero_noted = 0;
-    s_sas_key_before_source_noted = 0;
+    s_sas_key_before_source_noted = s_sas_set_while_playing_noted = 0;
 }
 #endif
 
@@ -1704,6 +1708,11 @@ static void sas_mix_stateful(uint32_t out, int add, int32_t in_gain_l, int32_t i
     }
     for (int vi = 0; vi < s_sas_max_voices; vi++) {
         SasVoice *v = &s_sasv[vi];
+        v->waits = 0;
+        if (v->falls) {
+            v->falls = 0;
+            sas_voice_data_ended(v);
+        }
         if (!v->on || v->paused) continue;
         int rs = s_sas_band_limited && v->type == SAS_VOICE_VAG;
         SasVoice pre;
@@ -1851,16 +1860,40 @@ static void sas_voice_restart(SasVoice *v) {
     memset(v->rs_hist, 0, sizeof(v->rs_hist));
 }
 
-/* Before a setter gives a voice its new source: the voice stops, and no VAG, PCM or noise source,
- * loop setting or decoder state is left from the one before. That also drops a key-on the voice
- * took while it had no source, which is noted because the game was told it succeeded (#5651). */
+/* The voice's source plays from its start, its envelope with it. */
+static void sas_voice_start(SasVoice *v) {
+    sas_voice_restart(v);
+    sas_envelope_key_on(&v->envelope); v->env_level = v->falls = 0; v->on = 1;
+}
+
+/* What a voice does whose sound is set while its key is down (#5651). PSP-SAS-005 (sas-key), PSP-measured
+ * on one PSP-3000 with custom firmware ARK 5.3.1, 2026-12-25:
+ *   a VAG over a playing VAG: the output stays at the first sound's level for the four grains recorded, the
+ *     key stays down and the voice stays on; nothing of the new sound is heard (h_SasSetVoice);
+ *   a PCM sound over a playing VAG: the voice stops and its key is up (sas_voice_clear_source). Its
+ *     height is still at the top right after the setter and 0 after the next grains (h_SasSetVoicePCM);
+ *   a VAG on a voice keyed on without a sound: with no grain in between it starts by itself and the key
+ *     stays down (h_SasSetVoice); after two grains it is silent and the key is up (sas_voice_clear_source).
+ * PSP-SAS-006 (sas-next), the same console in the night after, goes past the first VAG's end: it plays on,
+ * and goes round if it loops. One that does not loop ends as any other: silence, height 0, the end flag set
+ * and the key up. The next accepted key-on plays the new VAG from its start.
+ * NOT measured:
+ *   - A sound set over a PCM or noise voice, on a paused voice or in the release, and a PCM or noise sound
+ *     for a voice that waits for one: the voice stops, as before the record, and its height stays.
+ *     The one grain after which the height falls is ours too: the record has it after two. */
+
+/* Before a setter gives a voice its new source: the voice stops, and no VAG, PCM or noise source, loop
+ * setting or decoder state is left from the one before, and the key is up. That drops a key-on the voice
+ * took while it had no source. Where no record shows that a PSP does so, it is noted, because the game was
+ * told the key-on succeeded. */
 static void sas_voice_clear_source(SasVoice *v) {
-    if (v->keyed && v->type == SAS_VOICE_OFF && !s_sas_key_before_source_noted) {
+    if (v->waits && !s_sas_key_before_source_noted) {
         s_sas_key_before_source_noted = 1;
         fputs("HLE: SAS_KEY_ON_BEFORE_SOURCE: a SAS voice was keyed on before its sound was set. It stays "
               "silent until the next key-on.\n", stderr);
     }
-    v->on = v->keyed = 0; v->type = SAS_VOICE_OFF;
+    v->on = v->keyed = v->waits = 0; v->type = SAS_VOICE_OFF;
+    v->next_vag = v->next_size = 0; v->next_loop = 0;
     v->vag = v->vag_size = 0; v->loop_requested = 0; v->loop_start = -1;
     v->pcm = v->pcm_samples = 0; v->pcm_loop_start = -1;
     v->noise = 0;
@@ -1874,8 +1907,21 @@ static uint32_t h_SasSetVoice(CpuState *s) {
     if (size <= 0 || (((uint32_t)size & 15u) != 0)) return SAS_ERROR_ADPCM_SIZE;
     if (loop != 0 && loop != 1) return SAS_ERROR_LOOP_MODE;
     if (!A2 || !sr_guest_span_readable(A2, (uint32_t)size)) return SAS_ERROR_ADDRESS;
+    if (v->type == SAS_VOICE_VAG && v->on && v->keyed && !v->paused) {
+        v->next_vag = A2; v->next_size = (uint32_t)size; v->next_loop = loop;
+        if (!s_sas_set_while_playing_noted) {
+            s_sas_set_while_playing_noted = 1;
+            fputs("HLE: SAS_SOUND_SET_WHILE_PLAYING: a sound was set on a SAS voice that still plays another "
+                  "one. The first one plays on, and the new one starts with the next key-on that is "
+                  "accepted, as on a PSP.\n", stderr);
+        }
+        return 0;
+    }
+    const int starts = v->waits && !v->paused;
+    if (starts) v->waits = 0;
     sas_voice_clear_source(v);
     v->type = SAS_VOICE_VAG; v->vag = A2; v->vag_size = (uint32_t)size; v->loop_requested = loop;
+    if (starts) { v->keyed = 1; sas_voice_start(v); }
     return 0;
 }
 
@@ -1887,6 +1933,7 @@ static uint32_t h_SasSetVoicePCM(CpuState *s) {
     if (samples <= 0 || !sr_size_mul_ok((uint32_t)samples, 2u, &bytes)) return SAS_ERROR_ADPCM_SIZE;
     if (loop_start < -1 || loop_start >= samples) return SAS_ERROR_LOOP_MODE;
     if (!A2 || !sr_guest_span_readable(A2, bytes)) return SAS_ERROR_ADDRESS;
+    v->falls |= v->type == SAS_VOICE_VAG && v->on && v->keyed && !v->paused;
     sas_voice_clear_source(v);
     v->type = SAS_VOICE_PCM; v->pcm = A2; v->pcm_samples = (uint32_t)samples;
     v->pcm_loop_start = loop_start; v->loop_requested = loop_start >= 0;
@@ -2002,17 +2049,19 @@ static uint32_t h_SasGetEndFlag(CpuState *s) {
  * this project) refuses it with 0x80420016 while the key is down and while the voice is paused, and
  * accepts it after a key-off and on a voice with no source, where a second one is refused too. A
  * refused call changes nothing, so a voice that plays plays on.
- * What a keyed voice does when the game then sets its source is not recorded: here a setter stops
- * the voice and lifts its key (sas_voice_clear_source), so a key-on after it starts the new source
- * (#5651). */
+ * What a voice whose key is down does when the game then sets its sound: the note above
+ * sas_voice_clear_source. */
 static uint32_t h_SasSetKeyOn(CpuState *s) {
     SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
     if (e) return e;
     if (v->paused || v->keyed) return SAS_ERROR_INVALID_STATE;
     v->keyed = 1;
-    if (v->type == SAS_VOICE_OFF) return 0;   /* nothing to play */
-    sas_voice_restart(v);
-    sas_envelope_key_on(&v->envelope); v->env_level = 0; v->on = 1;
+    if (v->type == SAS_VOICE_OFF) { v->waits = 1; return 0; }   /* nothing to play yet */
+    if (v->next_size) {   /* a VAG set while the last one played */
+        v->vag = v->next_vag; v->vag_size = v->next_size; v->loop_requested = v->next_loop;
+        v->loop_start = -1; v->next_vag = v->next_size = 0; v->next_loop = 0;
+    }
+    sas_voice_start(v);
     if (sas_log_on()) {
         static uint32_t calls; calls++;
         fprintf(stderr, "SAS_KEYON: call=%u vbl=%u voice=%u type=%d vag=0x%08x size=%u voll=%d volr=%d on=%d\n",
@@ -2021,10 +2070,17 @@ static uint32_t h_SasSetKeyOn(CpuState *s) {
     return 0;
 }
 
+/* __sceSasSetKeyOff lifts the voice's key; a voice that sounds goes into its release. A voice that is off
+ * with its key up refuses it with 0x80420016. Measured for a voice whose sound had ended (PSP-SAS-006) and
+ * for one its envelope had stopped (PSP-SAS-002: 4 of 47 cells; a voice at height 0 that is still on takes
+ * it). Inferred for one never keyed on or stopped by a new sound: the end flag reads the same.
+ * Not measured, and 0 here: a key-off in the release, on a paused voice, and on a voice that was keyed on
+ * without a sound and has run a grain. The last has its end flag set too, but its key still counts as down. */
 static uint32_t h_SasSetKeyOff(CpuState *s) {
     SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
     if (e) return e;
-    v->keyed = 0;
+    if (!v->on && !v->keyed) return SAS_ERROR_INVALID_STATE;
+    v->keyed = v->waits = 0;
     if (v->on) sas_envelope_key_off(&v->envelope);
     return 0;
 }
