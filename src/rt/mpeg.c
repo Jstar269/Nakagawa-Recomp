@@ -697,6 +697,7 @@ static uint32_t h264_demux_error(Mpeg *ctx, uint32_t auAddr) {
 /* Each returns the v0 value; out-params are written to guest memory directly. */
 
 uint32_t mpeg_init(void) { s_mpegInit = 1; return 0; }
+int mpeg_is_init(void) { return s_mpegInit; }
 uint32_t mpeg_finish(void) {
 #if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)   /* the guard of the create in Put */
     for (int i = 0; i < 8; i++) if (s_mpeg[i].used && s_mpeg[i].h264 >= 0) {

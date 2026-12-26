@@ -27,14 +27,22 @@
 #define PSMF_ERR_INVALID_VALUE 0x800001feu
 #define PSMF_ERR_PRIV_REQUIRED 0x80000023u
 /* scePsmfPlayerStart playMode values (PSMF_PLAYER_MODE_*). */
+#define PSMF_PLAY_MODE_PLAY 0u
 #define PSMF_PLAY_MODE_SLOW 1u
 #define PSMF_PLAY_MODE_STEP 2u
 #define PSMF_PLAY_MODE_PAUSE 3u
 #define PSMF_PLAY_MODE_FORWARD 4
 #define PSMF_PLAY_MODE_REWIND 5
 /* Pictures the reference player always reports as "not yet" before the first frame.  Guest
- * middleware is written against this: several titles depend on the first calls failing. */
+ * middleware is written against this: several titles depend on the first calls failing.  Of a movie
+ * without sound a PSP refuses two: PSMF_ERR_NO_DATA twice, then the picture at 0, in pspautotests
+ * tests/video/psmfplayer/basic.expected (49ed32cd, recorded on a PSP), and two of 123 calls on boot 410
+ * (docs/HARDWARE_ORACLE.md, PSP-HLE-PSMF-PLAYER-001; that run does not count as evidence by itself).
+ * With sound it is not recorded, and stays 3. */
 #define PSMF_WARMUP_FRAMES 3
+#define PSMF_WARMUP_FRAMES_SILENT 2
+/* A movie without sound goes on by one picture for every two scePsmfPlayerUpdate calls. */
+#define PSMF_UPDATES_PER_PICTURE 2u
 /* PsmfPlayerData (scePsmfPlayerStart's second argument): six words. */
 #define PSMF_PLAYER_DATA_BYTES 24u
 /* scePsmfPlayerSetTempBuf refuses a buffer smaller than this. */
@@ -55,20 +63,23 @@
 #define PSMF_PLAYER_BUFFER_MIN_BYTES 0x00285800u
 #define PSMF_PLAYER_PRIORITY_MIN 0x10u
 #define PSMF_PLAYER_PRIORITY_LIMIT 0x6eu
+/* A movie file that is missing, or is no movie. */
+#define PSMF_ERR_NO_FILE 0x800200d2u
 SrPsmfPlayer s_psmf_players[4];
 /* scePsmfPlayer activity counters. The no-frame watchdog reports the sceMpeg counters,
  * which are a different library; without these there is no evidence for or against the
  * player path being involved in a no-new-frame stretch. File-local: no other translation
  * unit consumes them (the watchdog that prints them lives in this file). */
 unsigned long s_psmf_calls = 0, s_psmf_getvideo = 0, s_psmf_getaudio = 0;
-#ifdef SR_HLE_THREAD_SELFTEST
-/* hle_thread_selftest (#286): how many host player slots are in use, whatever key holds them. */
-unsigned sr_hle_test_psmf_players_used(void) {
+/* How many host player slots are in use, whatever key holds them. */
+static unsigned psmf_live_players(void) {
     unsigned n = 0;
     for (size_t i = 0; i < sizeof(s_psmf_players) / sizeof(s_psmf_players[0]); i++)
         n += s_psmf_players[i].used != 0;
     return n;
 }
+#ifdef SR_HLE_THREAD_SELFTEST
+unsigned sr_hle_test_psmf_players_used(void) { return psmf_live_players(); }   /* hle_thread_selftest (#286) */
 #endif
 static SrPsmfPlayer *psmf_slot(uint32_t guest, int create) {
     SrPsmfPlayer *freeSlot = NULL;
@@ -428,6 +439,7 @@ static void psmf_media_reset(SrPsmfPlayer *p) {
     p->videoClockValid = p->audioClockValid = 0;
     p->auPtsHead = p->auPtsCount = 0; p->auPtsLost = 0;
     p->displayPts = 0; p->displayPtsValid = 0; p->videoDrained = 0;
+    p->pictureUpdates = 0;
     free(p->heldPicture);
     p->heldPicture = NULL;
     p->heldCapacity = 0; p->heldValid = 0;
@@ -590,6 +602,19 @@ static void psmf_mode_picture_advanced(SrPsmfPlayer *p, uint32_t displaybuf, int
     p->againHeight = height;
     p->againBpp = bpp;
     p->againPixelMode = pixelMode;
+}
+
+/* Whether this player's movie runs by the count of its updates.  A PSP goes on by one picture for every two
+ * scePsmfPlayerUpdate calls in the normal play mode, however often the picture is asked for:
+ *  - pspautotests tests/video/psmfplayer (49ed32cd, recorded on a PSP; corroborative, not measured by this
+ *    project): basic.expected calls Update twice for each GetVideoData and gets a new picture each time,
+ *    and playmode.expected, "Play mode 0", calls each once, 100 times, and the time changes 49 times;
+ *  - boot 410 (PSP-HLE-PSMF-PLAYER-001; does not count as evidence by itself): with one of each, 60 pictures
+ *    take 123 rounds to FINISHED, and 121 of the 123 calls for a picture answer 0.
+ * A call in between gives the last picture and its time again.  Both movies have no sound.  With sound a
+ * PSP is not recorded, so such a movie gives a new picture for every call, as before. */
+static int psmf_counts_updates(const SrPsmfPlayer *p) {
+    return !p->audioStreams && p->playMode == PSMF_PLAY_MODE_PLAY;
 }
 
 /* The last new picture and its time once more.  1 = written, 0 = the copy does not fit this call:
@@ -863,6 +888,17 @@ static int psmf_audio_fill(SrPsmfPlayer *p) {
     return p->audioPcmValid;
 }
 
+/* A movie that runs by its updates has ended when its next picture is due and the decoder has given one for
+ * every access unit: the second update after the last picture, as pspautotests update.expected and
+ * getvideodata.expected ("Video sync better priority") record. */
+static void psmf_note_last_picture(SrPsmfPlayer *p) {
+    if (!psmf_counts_updates(p) || p->h264 < 0 || !p->displayPtsValid || p->videoDrained ||
+        p->pictureUpdates < PSMF_UPDATES_PER_PICTURE || !psmf_video_eos_ready(p)) return;
+    SrPsmfProducerStats st;
+    sr_psmf_producer_stats(p->producer, &st);
+    if ((uint64_t)p->videoFramesOut + p->videoErrors >= st.video_aus) p->videoDrained = 1;
+}
+
 /* The stream has given everything it has and nothing decoded is left pending. */
 static int psmf_reached_end(SrPsmfPlayer *p) {
     if (!p || !p->producer || !sr_psmf_producer_eof(p->producer)) return 0;
@@ -918,11 +954,22 @@ static int psmf_parse_header(SrPsmfPlayer *p, const uint8_t *h, uint32_t n) {
     p->currentPts = 0;
     return 1;
 }
+int mpeg_is_init(void);   /* mpeg.c */
+#define NID_SCE_MPEG_INIT 0x682a619bu
+#define PSMF_ERR_NOT_YET_INIT 0x80618009u
+#define PSMF_ERR_ALREADY_INIT 0x80618005u
 static uint32_t h_PsmfCreate(CpuState *s) {
-    /* Parameters are checked before a slot is claimed, so a refused create keeps nothing;
-     * creating over a live control block gives the old player's decoder and producer back
-     * and starts a fresh player (issue #279).  A refusal over a live control block clears its
-     * handle word, so the old player goes too: nothing could reach it to delete it. */
+    /* Parameters are checked before a slot is claimed, so a refused create keeps nothing.  A refusal
+     * of the parameters over a live control block clears its handle word and gives the old player's
+     * decoder and producer back (issue #279).
+     *
+     * Then, as a PSP does: without sceMpegInit it answers 0x80618009, after the size and the priority
+     * (boot 406, PSP-HLE-PSMF-PLAYER-001).  A title whose own sceMpeg module runs as guest code has
+     * initialised that one, which the host does not see, so it is not refused.  And there is one player
+     * at a time: a second create, over the same control block or another one, answers 0x80618005, and
+     * the first player lives on (pspautotests tests/video/psmfplayer/create.expected, e37443a6, recorded on
+     * a PSP: "Same duplicate" and "Different second").  Every refusal clears the caller's word (boot 410), so
+     * a caller that kept no copy of it can't reach the first player any more. */
     s_psmf_calls++;
     SrPsmfPlayer *p = psmf_slot(A0, 0);
     if (!A0 || !A1 || !sr_guest_span_readable(A1, 12u)) return PSMF_ERR_PARAM;
@@ -937,7 +984,14 @@ static uint32_t h_PsmfCreate(CpuState *s) {
         MEM_W32(A0, 0);
         return PSMF_ERR_PARAM;
     }
-    psmf_player_release(p);
+    if (!mpeg_is_init() && !hle_import_is_guest_code(NID_SCE_MPEG_INIT)) {
+        MEM_W32(A0, 0);
+        return PSMF_ERR_NOT_YET_INIT;
+    }
+    if (psmf_live_players() != 0) {
+        MEM_W32(A0, 0);
+        return PSMF_ERR_ALREADY_INIT;
+    }
     p = psmf_slot(A0, 1);
     if (!p) return PSMF_ERR_PARAM;
     p->buffer = b;
@@ -985,12 +1039,14 @@ static uint32_t psmf_set_psmf(CpuState *s) {
     if (!A1) return PSMF_ERR_PARAM;
     char path[512];
     if (!guest_cstr(A1, path, sizeof(path))) return PSMF_ERR_PARAM;
+    /* A file that is missing, a folder and a file that is no movie: PSMF_ERR_NO_FILE, and the player stays
+     * INIT (pspautotests tests/video/psmfplayer/setpsmf.expected, e37443a6; the missing file on boot 410 too). */
     uint32_t lba = 0, sz = 0;
     uint8_t h[2048];
     if (iso_lookup(path, &lba, &sz) != 0 || sz < sizeof(h) ||
         iso_read(lba, 0, h, sizeof(h)) != (int)sizeof(h) ||
         !psmf_parse_header(p, h, sizeof(h)))
-        return PSMF_ERR_PARAM;
+        return PSMF_ERR_NO_FILE;
     if (p->producer) sr_psmf_producer_close(p->producer);
     p->producer = NULL;
     p->source.lba = lba;
@@ -1041,13 +1097,17 @@ static uint32_t h_PsmfStart(CpuState *s) {
     if (!A1 || !sr_guest_span_readable(A1, PSMF_PLAYER_DATA_BYTES)) return PSMF_ERR_PARAM;
     uint32_t d = A1, vc = MEM_R32(d), vs = MEM_R32(d + 4), ac = MEM_R32(d + 8), as = MEM_R32(d + 12);
     int32_t mode = (int32_t)MEM_R32(d + 16), speed = (int32_t)MEM_R32(d + 20), pts = (int32_t)A2;
-    if (mode < 0 || mode > PSMF_PLAY_MODE_REWIND || vs >= p->videoStreams ||
-        (p->audioStreams ? (as >= p->audioStreams) : (as > 0 && as != (uint32_t)-1)))
-        return PSMF_ERR_CONFIG;
+    /* pspautotests tests/video/psmfplayer/start.expected (e37443a6, recorded on a PSP): a play mode outside 0..5
+     * answers 0x80616008 (9 on boot 410 too), and so do FORWARD and REWIND for a movie without entry points;
+     * a movie without sound takes every audio codec and stream number, and with sound the codec has to be
+     * 1 or 0xf.  Which of two wrong values a PSP names is not recorded. */
+    if (mode < 0 || mode > PSMF_PLAY_MODE_REWIND ||
+        (mode >= PSMF_PLAY_MODE_FORWARD && p->playerVersion == PSMF_PLAYER_VERSION_BASIC))
+        return PSMF_ERR_PARAM;
+    if (vs >= p->videoStreams || (p->audioStreams && as >= p->audioStreams)) return PSMF_ERR_CONFIG;
     if (vc && vc != PSMF_VIDEO_CODEC_AVC) return PSMF_ERR_STREAM;
     /* An audio codec of 1 is the other value the reference player accepts. */
     if (p->audioStreams && ac != 1 && ac != PSMF_AUDIO_CODEC_ATRAC3PLUS) return PSMF_ERR_STREAM;
-    if (!p->audioStreams && ac != 0) return PSMF_ERR_STREAM;
     if (p->playerVersion == PSMF_PLAYER_VERSION_BASIC && pts != 0) return PSMF_ERR_PARAM;
     p->videoCodec = vc;
     p->videoStreamNum = vs;
@@ -1186,8 +1246,10 @@ static uint32_t h_PsmfUpdate(CpuState *s) {
     SrPsmfPlayer *p = psmf_find(A0, 0);
     if (!p || p->status < PSMF_STATUS_PLAYING) return PSMF_ERR_STATUS;
     p->modeUpdates++;
+    p->pictureUpdates++;
     psmf_produce(p);
     psmf_video_pump(p);
+    psmf_note_last_picture(p);
     if (p->status == PSMF_STATUS_PLAYING && psmf_reached_end(p)) {
         if (p->loopStatus == 0u) {  /* loop: start the stream again */
             psmf_flush(p);
@@ -1222,7 +1284,7 @@ static uint32_t h_PsmfGetVideo(CpuState *s) {
     uint32_t displaybuf = MEM_R32(A1 + 4);
     if (bufw < 0) return PSMF_ERR_PRIV_REQUIRED;
     if (bufw != 0 && (uint32_t)bufw < p->videoWidth) return PSMF_ERR_INVALID_VALUE;
-    if (p->warmup < PSMF_WARMUP_FRAMES) {
+    if (p->warmup < (p->audioStreams ? PSMF_WARMUP_FRAMES : PSMF_WARMUP_FRAMES_SILENT)) {
         p->warmup++;
         return PSMF_ERR_NO_DATA;
     }
@@ -1231,13 +1293,23 @@ static uint32_t h_PsmfGetVideo(CpuState *s) {
         return PSMF_ERR_INVALID_POINTER;
     const uint32_t stride = bufw == 0 ? 512u : (uint32_t)bufw & ~1u;
     int64_t pts = 0;
-    if (p->playMode == PSMF_PLAY_MODE_PAUSE && p->displayPtsValid) {
+    const int counts = psmf_counts_updates(p) && p->displayPtsValid;
+    if (counts && (p->status == PSMF_STATUS_FINISHED || p->pictureUpdates < PSMF_UPDATES_PER_PICTURE) &&
+        psmf_picture_again(p, displaybuf, stride, (int)p->pixelMode)) {
+        pts = p->displayPts;
+    } else if (p->playMode == PSMF_PLAY_MODE_PAUSE && p->displayPtsValid) {
         if (!psmf_picture_again(p, displaybuf, stride, (int)p->pixelMode)) return PSMF_ERR_NO_DATA;
         pts = p->displayPts;
     } else {
         psmf_produce(p);
         psmf_video_pump(p);
-        if (psmf_video_take(p, displaybuf, (int)stride, (int)p->pixelMode, &pts) <= 0) return PSMF_ERR_NO_DATA;
+        if (psmf_video_take(p, displaybuf, (int)stride, (int)p->pixelMode, &pts) > 0) {
+            p->pictureUpdates = 0;
+        } else {
+            /* Nothing new yet, or no more: a movie that runs by its updates gives the last one again. */
+            if (!counts || !psmf_picture_again(p, displaybuf, stride, (int)p->pixelMode)) return PSMF_ERR_NO_DATA;
+            pts = p->displayPts;
+        }
     }
     sched_delay_current(PSMF_VIDEO_DATA_DELAY_US);
     MEM_W32(A1 + 4, displaybuf);
@@ -1657,7 +1729,6 @@ void sr_hle_test_set_psmfplayer_lib_version(uint32_t version) { s_psmfplayer_lib
  * player does the same), and a missing decoder leaves the movie visibly short rather than
  * fabricating frames. */
 #define PSMF_STATUS_NONE 0u
-#define PSMF_ERR_ALREADY_INIT 0x80618005u
 #define PSMF_AV_WINDOW_US 5000000ll          /* about 300 vblanks, like AUDIOSTAT_LEAD */
 #define PSMF_AV_TIME_LIMIT_US (1ll << 40)    /* keeps every x9 sum far inside int64 */
 #define PSMF_AV_PTS_LIMIT ((int64_t)1 << 48)

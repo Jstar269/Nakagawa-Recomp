@@ -983,6 +983,10 @@ unsigned long g_mpeg_nodata;
  * record only whether a context was asked for and how many are live. */
 static unsigned s_mpi_create_calls, s_mpi_live;
 uint32_t mpeg_init(void) { return 0; }
+/* As after sceMpegInit, which scePsmfPlayerCreate needs; psmf_media_selftest covers the refusal. */
+static int s_mpi_init = 1;
+int mpeg_is_init(void) { return s_mpi_init; }
+int hle_import_is_guest_code(uint32_t nid);   /* hle_internal.h */
 uint32_t mpeg_finish(void) { s_mpi_live = 0; return 0; }
 uint32_t mpeg_create(uint32_t mpegAddr, uint32_t dataPtr, uint32_t size, uint32_t ringAddr,
                      uint32_t frameWidth, uint32_t mode, uint32_t ddrTop) {
@@ -3041,6 +3045,29 @@ static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *
                sr_hle_test_started_export(RT_HLE_SHADOW_NID) == base + RT_QUERY &&
                rt_shadow_import() == RT_START_MARK,
            "runtime placement: after module start the shadowed import runs the guest body");
+    /* A title whose own sceMpeg module runs as guest code calls that module's sceMpegInit, which the host
+     * does not see: scePsmfPlayerCreate asks for it only while the host serves sceMpeg. */
+    CpuState cpu;
+    const uint32_t player = 0x08906100u, params = 0x08906110u, mpeg_init_nid = 0x682a619bu;
+    MEM_W32(params + 0u, 0x08a00000u);
+    MEM_W32(params + 4u, 0x00285800u);
+    MEM_W32(params + 8u, 0x20u);
+    s_mpi_init = 0;
+    for (int guest = 0; guest < 2; guest++) {
+        if (guest)
+            expect(sr_hle_register_late_import(mpeg_init_nid, base + RT_QUERY),
+                   "psmf create: the started module exports sceMpegInit");
+        expect(hle_import_is_guest_code(mpeg_init_nid) == guest, "psmf create: who serves sceMpegInit is known");
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = player;
+        cpu.r[5] = params;
+        expect(sr_syscall(&cpu, 0x235d8787u) == (guest ? 0u : 0x80618009u),
+               "psmf create: sceMpegInit is asked for only while the host serves it");
+    }
+    s_mpi_init = 1;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = player;
+    expect(sr_syscall(&cpu, 0x9b71a274u) == 0u, "psmf create: the player is deleted");
     expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                s_rt_stop_calls == 1u &&
                rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&

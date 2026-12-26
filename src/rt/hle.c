@@ -2736,6 +2736,9 @@ static uint32_t started_module_export(uint32_t nid) {
     return t && started_image_holds(t) ? t : 0u;
 }
 
+/* Whether calls of `nid` run a started module's own guest code, so its host handler sees none of them. */
+int hle_import_is_guest_code(uint32_t nid) { return started_module_export(nid) != 0u; }
+
 SrVarExport s_var_exports[SR_VAR_EXPORT_MAX];
 unsigned s_var_export_count;
 SrVarLink s_var_links[SR_VAR_LINK_MAX];

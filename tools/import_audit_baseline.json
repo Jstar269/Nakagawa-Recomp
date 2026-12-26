@@ -2661,7 +2661,7 @@
     "classification": "dedicated",
     "handler": "h_PsmfStart",
     "name": "scePsmfPlayerStart",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x95fc253b": {
     "classification": "dedicated",
@@ -2855,7 +2855,7 @@
     "classification": "dedicated",
     "handler": "h_PsmfUpdate",
     "name": "scePsmfPlayerUpdate",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xa0cf2fa4": {
     "classification": "dedicated",

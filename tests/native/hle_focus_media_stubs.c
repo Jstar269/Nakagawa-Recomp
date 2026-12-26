@@ -80,6 +80,9 @@ static void focus_init(void) {
     hle_register_media_selftest_handlers();
 }
 
+/* No guest module is loaded here, so none serves an import. */
+int hle_import_is_guest_code(uint32_t nid) { (void)nid; return 0; }
+
 uint32_t sr_syscall(CpuState *s, uint32_t nid) {
     focus_init();
     for (int i = 0; i < s_focus_n; i++) {

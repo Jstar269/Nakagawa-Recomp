@@ -1339,7 +1339,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     # boundary through sceMpeg.
     "h_PsmfGetVideo": {
         "status": "partial",
-        "limitation": "host HLE player; requires host codec backend; no hardware comparison tier measured (#341); a paused player gives its last picture again, as pspautotests video/psmfplayer getvideodata.expected and playmode.expected (49ed32cd, corroboration only) record, without the one further picture they show after the pause (#5639)",
+        "limitation": "host HLE player; requires host codec backend; a movie without sound goes on by one picture for every two updates, as recorded; with sound, where a PSP is not recorded, by one for every call; a paused player gives its last picture again, as pspautotests video/psmfplayer getvideodata.expected and playmode.expected (49ed32cd, corroboration only) record, without the one further picture they show after the pause (#5639)",
     },
     "h_PsmfGetAudio": {
         "status": "partial",
@@ -1452,11 +1452,30 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
     "h_PsmfCreate": {
         "status": "partial",
         "evidence": [
-            "PSPAutotests tests/video/psmfplayer/create.expected (e37443a6, recorded on a PSP): 0x80616005 for a buffer under 0x285800 bytes, 0x80616008 for a priority outside 16 to 109",
+            "PSPAutotests tests/video/psmfplayer/create.expected (e37443a6, recorded on a PSP): 0x80616005 for a buffer under 0x285800 bytes, 0x80616008 for a priority outside 16 to 109, 0x80618005 for a second player while the first lives on",
+            "probe case 261 (hle-psmf-player, #6094) on a PSP-3000, boot 406: 0x80618009 without sceMpegInit, after the size and the priority; boot 410, not evidence by itself: a refused create clears the player word",
+            "tests/native/psmf_media_selftest.c:test_player_recorded_refusals",
             "tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells",
             "tests/native/psmf_media_selftest.c:test_player_handle_word",
         ],
-        "limitation": "the recorded limits are the ones checked, though no test pins their ends; a second player answers 0x80618005 on the PSP, while here a create over a live player replaces it and another one is allowed",
+        "limitation": "a create refused for its size or priority over a living player ends that player here, which is not recorded; a title whose own sceMpeg module runs as guest code is not asked for sceMpegInit",
+    },
+    "h_PsmfStart": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/psmfplayer/start.expected (e37443a6, recorded on a PSP): play modes 0 to 3, 0x80616008 for any other and for 4 and 5 without entry points, 0x80616003 for a codec, 0x80616006 for a stream; a movie without sound takes every audio codec and stream",
+            "tests/native/psmf_media_selftest.c:test_player_recorded_refusals",
+        ],
+        "limitation": "which of two wrong values is named is not recorded; the start times other than 0 of a movie with entry points are not compared",
+    },
+    "h_PsmfUpdate": {
+        "status": "partial",
+        "evidence": [
+            "PSPAutotests tests/video/psmfplayer/update.expected, basic.expected and playmode.expected (49ed32cd, recorded on a PSP): the last picture, the time of each round and 49 changes of the time in 100 updates",
+            "probe case 261 (hle-psmf-player, #6094) on a PSP-3000, boot 410, not evidence by itself: 60 pictures in 123 rounds with one update each",
+            "tests/native/psmf_media_selftest.c:test_silent_player_counts_updates",
+        ],
+        "limitation": "the count of updates drives a movie without sound in play mode 0; a movie with sound is not recorded and ends as before",
     },
     "h_PsmfDelete": {
         "status": "partial",
@@ -1506,7 +1525,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/video/psmfplayer/setpsmf.expected (e37443a6, recorded on a PSP): 0 and STANDBY; 0x80616001 when deleted or already set, 0x80616008 for a NULL name, 0x800200D2 for a file that is missing or no movie",
             "tests/native/hle_thread_selftest.c:test_psmf_set_psmf_and_change_play_mode",
         ],
-        "limitation": "a movie on the disc is opened; a missing file and one that is no movie answer 0x80616008 here where the PSP recorded 0x800200D2",
+        "limitation": "a movie on the disc is opened",
     },
     "h_PsmfSetPsmfCB": {
         "status": "partial",
@@ -1514,8 +1533,9 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "PSPAutotests tests/video/psmfplayer/setpsmf.expected (e37443a6, recorded on a PSP): the CB block, the same results as scePsmfPlayerSetPsmf",
             "tests/native/psmf_media_selftest.c:test_player_handle_word",
             "tests/native/hle_thread_selftest.c:test_psmf_rejected_stream_names_the_boundary",
+            "tests/native/psmf_media_selftest.c:test_player_recorded_refusals",
         ],
-        "limitation": "a movie on the disc is opened; callbacks are not run during the open, and a missing file and one that is no movie answer 0x80616008 here where the PSP recorded 0x800200D2",
+        "limitation": "a movie on the disc is opened; callbacks are not run during the open",
     },
     "h_PsmfChangePlayMode": {
         "status": "partial",
@@ -5190,8 +5210,6 @@ UNREVIEWED_REASONS: dict[str, str] = {
     "h_MpegFlushAllStream": "only its 0 is recorded; what happens to the ring and the open unit needs a PSP measurement",
     "h_MpegFlushStream": "answers 0 and flushes nothing; what the PSP drops needs a PSP measurement",
     "h_MpegUnRegistStream": "no recording prints its result, and an unknown handle needs a PSP measurement",
-    "h_PsmfStart": "#5804 changes it; review against psmfplayer/start.expected once it lands",
-    "h_PsmfUpdate": "must be compared with psmfplayer/update.expected as #5793 left it",
     "h_SasCore": "its mix and envelope differ from PSP-SAS-002 and PSP-SAS-003 where the self-test prints KNOWN DEVIATION",
     "h_SasGetAllEnvelopeHeights": "must be compared with sascore/getheight.expected as #5747 left it",
     "h_SasGetEndFlag": "must be compared with PSP-SAS-001 and PSP-SAS-002 as #5747 left it",

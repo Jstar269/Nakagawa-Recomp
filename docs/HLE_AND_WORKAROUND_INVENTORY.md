@@ -52,10 +52,10 @@ Semantic handler census: **666** handlers across **30** API families, covering *
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
 | `complete` | 14 | 23 |
-| `partial` | 611 | 628 |
+| `partial` | 613 | 630 |
 | `compatibility` | 1 | 1 |
 | `controlled_unsupported` | 3 | 7 |
-| `unreviewed` | 37 | 39 |
+| `unreviewed` | 35 | 37 |
 
 | API Family | Complete | Partial | Compatibility | Controlled Unsupported | Unreviewed | Total Handlers | NID Registrations |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -80,7 +80,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
 | `sceNp` | 0 | 4 | 0 | 0 | 0 | 4 | 4 |
 | `sceOpen` | 0 | 1 | 0 | 0 | 0 | 1 | 1 |
 | `scePower` | 0 | 19 | 0 | 0 | 0 | 19 | 24 |
-| `scePsmf` | 0 | 16 | 0 | 0 | 2 | 18 | 18 |
+| `scePsmf` | 0 | 18 | 0 | 0 | 0 | 18 | 18 |
 | `sceReg` | 0 | 15 | 0 | 0 | 0 | 15 | 15 |
 | `sceRtc` | 5 | 16 | 0 | 0 | 0 | 21 | 21 |
 | `sceSas` | 0 | 18 | 0 | 1 | 9 | 28 | 32 |
@@ -89,7 +89,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **14** | **611** | **1** | **3** | **37** | **666** | **698** |
+| **Total** | **14** | **613** | **1** | **3** | **35** | **666** | **698** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -2211,8 +2211,10 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells
   - Evidence: tests/native/psmf_media_selftest.c:test_player_config_and_break_while_playing
 - **`h_PsmfCreate`** (`scePsmf`): `scePsmfPlayerCreate` (0x235d8787)
-  - Limitation: the recorded limits are the ones checked, though no test pins their ends; a second player answers 0x80618005 on the PSP, while here a create over a live player replaces it and another one is allowed
-  - Evidence: PSPAutotests tests/video/psmfplayer/create.expected (e37443a6, recorded on a PSP): 0x80616005 for a buffer under 0x285800 bytes, 0x80616008 for a priority outside 16 to 109
+  - Limitation: a create refused for its size or priority over a living player ends that player here, which is not recorded; a title whose own sceMpeg module runs as guest code is not asked for sceMpegInit
+  - Evidence: PSPAutotests tests/video/psmfplayer/create.expected (e37443a6, recorded on a PSP): 0x80616005 for a buffer under 0x285800 bytes, 0x80616008 for a priority outside 16 to 109, 0x80618005 for a second player while the first lives on
+  - Evidence: probe case 261 (hle-psmf-player, #6094) on a PSP-3000, boot 406: 0x80618009 without sceMpegInit, after the size and the priority; boot 410, not evidence by itself: a refused create clears the player word
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_recorded_refusals
   - Evidence: tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells
   - Evidence: tests/native/psmf_media_selftest.c:test_player_handle_word
 - **`h_PsmfDelete`** (`scePsmf`): `scePsmfPlayerDelete` (0x9b71a274)
@@ -2230,25 +2232,30 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/psmf_media_selftest.c:test_player_get_psmf_info
   - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_modules
 - **`h_PsmfGetVideo`** (`scePsmf`): `scePsmfPlayerGetVideoData` (0x46f61f8b)
-  - Limitation: host HLE player; requires host codec backend; no hardware comparison tier measured (#341); a paused player gives its last picture again, as pspautotests video/psmfplayer getvideodata.expected and playmode.expected (49ed32cd, corroboration only) record, without the one further picture they show after the pause (#5639)
+  - Limitation: host HLE player; requires host codec backend; a movie without sound goes on by one picture for every two updates, as recorded; with sound, where a PSP is not recorded, by one for every call; a paused player gives its last picture again, as pspautotests video/psmfplayer getvideodata.expected and playmode.expected (49ed32cd, corroboration only) record, without the one further picture they show after the pause (#5639)
 - **`h_PsmfRelease`** (`scePsmf`): `scePsmfPlayerReleasePsmf` (0xe792cd94)
   - Limitation: the recorded states are the ones checked; the refusals have no test through this NID
   - Evidence: PSPAutotests tests/video/psmfplayer/releasepsmf.expected (e37443a6, recorded on a PSP): 0 from STANDBY on, then INIT; 0x80616001 in INIT and for a deleted player
   - Evidence: tests/native/hle_thread_selftest.c:test_psmf_get_current_pts_after_stop_stops_by_name
   - Evidence: tests/native/psmf_media_selftest.c:test_player_get_psmf_info
 - **`h_PsmfSetPsmf`** (`scePsmf`): `scePsmfPlayerSetPsmf` (0x3d6d25a9)
-  - Limitation: a movie on the disc is opened; a missing file and one that is no movie answer 0x80616008 here where the PSP recorded 0x800200D2
+  - Limitation: a movie on the disc is opened
   - Evidence: PSPAutotests tests/video/psmfplayer/setpsmf.expected (e37443a6, recorded on a PSP): 0 and STANDBY; 0x80616001 when deleted or already set, 0x80616008 for a NULL name, 0x800200D2 for a file that is missing or no movie
   - Evidence: tests/native/hle_thread_selftest.c:test_psmf_set_psmf_and_change_play_mode
 - **`h_PsmfSetPsmfCB`** (`scePsmf`): `scePsmfPlayerSetPsmfCB` (0x58b83577)
-  - Limitation: a movie on the disc is opened; callbacks are not run during the open, and a missing file and one that is no movie answer 0x80616008 here where the PSP recorded 0x800200D2
+  - Limitation: a movie on the disc is opened; callbacks are not run during the open
   - Evidence: PSPAutotests tests/video/psmfplayer/setpsmf.expected (e37443a6, recorded on a PSP): the CB block, the same results as scePsmfPlayerSetPsmf
   - Evidence: tests/native/psmf_media_selftest.c:test_player_handle_word
   - Evidence: tests/native/hle_thread_selftest.c:test_psmf_rejected_stream_names_the_boundary
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_recorded_refusals
 - **`h_PsmfSetTempBuf`** (`scePsmf`): `scePsmfPlayerSetTempBuf` (0x2d0e4e0a)
   - Limitation: every recorded cell is reproduced; the player never uses the buffer here
   - Evidence: PSPAutotests tests/video/psmfplayer/settempbuf.expected (e37443a6, recorded on a PSP): 0 in INIT for any pointer, 0x80616008 below 0x10000 bytes, 0x80616001 for a deleted player or a set movie
   - Evidence: tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells
+- **`h_PsmfStart`** (`scePsmf`): `scePsmfPlayerStart` (0x95a84ee5)
+  - Limitation: which of two wrong values is named is not recorded; the start times other than 0 of a movie with entry points are not compared
+  - Evidence: PSPAutotests tests/video/psmfplayer/start.expected (e37443a6, recorded on a PSP): play modes 0 to 3, 0x80616008 for any other and for 4 and 5 without entry points, 0x80616003 for a codec, 0x80616006 for a stream; a movie without sound takes every audio codec and stream
+  - Evidence: tests/native/psmf_media_selftest.c:test_player_recorded_refusals
 - **`h_PsmfStatus`** (`scePsmf`): `scePsmfPlayerGetCurrentStatus` (0xf8ef08a6)
   - Limitation: the recorded states are reproduced; how long each lasts is not measured here
   - Evidence: PSPAutotests tests/video/psmfplayer/getcurrentstatus.expected (e37443a6, recorded on a PSP): 1 in INIT, 2 in STANDBY, 4 while playing, 0x200 when finished, 0x80616001 for a deleted player
@@ -2258,6 +2265,11 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Limitation: the recorded states are the ones checked; the finished cell has no test, and the caller's wait is the runtime's
   - Evidence: PSPAutotests tests/video/psmfplayer/stop.expected (e37443a6, recorded on a PSP): 0 while playing or finished, then STANDBY; 0x80616001 in every other state
   - Evidence: tests/native/hle_thread_selftest.c:test_psmf_get_current_pts_after_stop_stops_by_name
+- **`h_PsmfUpdate`** (`scePsmf`): `scePsmfPlayerUpdate` (0xa0b8ca55)
+  - Limitation: the count of updates drives a movie without sound in play mode 0; a movie with sound is not recorded and ends as before
+  - Evidence: PSPAutotests tests/video/psmfplayer/update.expected, basic.expected and playmode.expected (49ed32cd, recorded on a PSP): the last picture, the time of each round and 49 changes of the time in 100 updates
+  - Evidence: probe case 261 (hle-psmf-player, #6094) on a PSP-3000, boot 410, not evidence by itself: 60 pictures in 123 rounds with one update each
+  - Evidence: tests/native/psmf_media_selftest.c:test_silent_player_counts_updates
 - **`h_RegCloseCategory`** (`sceReg`): `sceRegCloseCategory` (0x0cae832b)
   - Limitation: frees a category handle slot, including one made stale by sceRegRemoveCategory; closed handles get the bad-handle code 0x8008272E (measured on sceRegGetKeysNum, applied by analogy)
 - **`h_RegCloseRegistry`** (`sceReg`): `sceRegCloseRegistry` (0xfa8a5739)

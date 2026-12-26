@@ -401,6 +401,7 @@ typedef struct {
     /* Since the play mode was set: updates, pictures handed out, and how many of those were new
      * (psmf_mode_picture_due).  againPixels is the last new one, rows packed, to hand out again. */
     uint64_t modeUpdates, modePictures, modeAdvances;
+    uint32_t pictureUpdates;                   /* updates since the last new picture (psmf_counts_updates) */
     uint8_t *againPixels; uint32_t againWidth, againHeight, againBpp; int againPixelMode;
     uint32_t pixelMode, loopStatus, warmup, breakRequested, stoppedAfterStart; int64_t currentPts, durationPts, presentationBase;
     SrPsmfProducer *producer;
@@ -1253,6 +1254,7 @@ extern uint32_t s_ctrl_sampling_mode;
 extern uint32_t s_ctrl_sampling_cycle;
 __attribute__((format(printf, 2, 3))) uint32_t hle_unmodelled_stop(const char *import_name, const char *fmt, ...);
 const char *hle_import_name(uint32_t nid);
+int hle_import_is_guest_code(uint32_t nid);
 unsigned hle_import_stop_issue(const char *import_name);
 int guest_cstr(uint32_t addr, char *out, int max);
 uint32_t free_block(uint32_t uid);
