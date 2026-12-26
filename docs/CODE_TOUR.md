@@ -150,7 +150,7 @@ PSP games run several threads at once. The scheduler runs each guest thread on i
 highest-priority ready thread runs, and threads of equal priority run in the order they became
 ready, as recorded on a PSP. Translated code calls
 `SR_YIELD` at function entries and loop back-edges, which uses up the running thread's time slice
-and lets the scheduler switch. Threads that wait on a semaphore, an event flag or a delay block
+and lets the scheduler switch; the interpreter does the same at a taken backward jump. Threads that wait on a semaphore, an event flag or a delay block
 until the scheduler wakes them.
 
 ## 10. System calls: `src/rt/hle.c` and the subsystem files
