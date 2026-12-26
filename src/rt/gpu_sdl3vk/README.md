@@ -178,7 +178,10 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   uncached address, with no cache call (#5676), so `tex_source_rewritten` compares the whole
   source with the kept copy (or its full hash when there is no copy): at a texture's first use in
   a frame, and again in each later run of the GE until the frame has compared
-  `TEX_RECHECK_FRAME_BYTES` again. Past that, such a rewrite shows at the next frame.
+  `TEX_RECHECK_FRAME_BYTES` again. Past that, such a rewrite shows at the next frame. The first
+  comparisons are bounded too: once a frame has compared `TEX_FIRST_CHECK_FRAME_BYTES`, a texture that
+  has stayed the same for 16 of them is compared an eighth a frame, so such a rewrite shows within
+  eight frames there.
 
 - The automatic and slope modes' mip level is picked in `psp.frag`. A triangle takes one level for
   each span of 4 pixels in a row, from the span's reference pixel, as `ge.c` does
@@ -604,7 +607,7 @@ the effect shows 1x detail at any render scale. Those reads include:
 - a swizzled read;
 - a read with mipmapping active;
 - a read with another buffer width;
-- a draw that samples rows below the target's 272 (below);
+- a draw that samples rows below the target's 272, unless pictures of the same format hold them (below);
 - a read through the 0x04200000 or 0x04600000 view of VRAM (below);
 - a read of a target whose CPU writes could not be copied into its image.
 
@@ -620,9 +623,15 @@ A texture may declare more rows than the target's image holds: a 512 x 512 textu
 buffer has another frame buffer, a depth buffer or other data in rows 272 to 511, and `ge.c` reads
 those bytes (#3311). Many titles declare 512 rows and read only the 272 they drew, so `ge_gpu.c`
 judges each primitive by the texel rows its pixel centres sample (`tex_reads_below`). One that stays on
-the target's rows keeps the direct bind. One that reaches below them gets the whole texture decoded
-from guest VRAM at 1x, after the pixels and depth the GPU holds there are written back
-(`tex_bind_span`; `rtt_span` in the `SR_GPU_STATS` line counts them). It goes to `ge.c` instead, for
+the target's rows keeps the direct bind. One that reaches below them gets the texture put together on the
+GPU (`span_texture`), when every row it samples is in the image of a target of the texture's format and
+stride: those rows are copied from the targets' images into an image of 512 rows, at the render scale, and
+nothing is read back. An image remembers which write of which target each row shows, so an unchanged
+picture is copied once. `span_image` in the `SR_GPU_STATS` line counts such binds and the copies. Where a
+row is in no such picture, or another target's pixels or depth lie over it, the whole texture is decoded
+from guest VRAM at 1x, after the pixels and depth the GPU holds in the sampled rows are written back
+(`tex_bind_span`; `rtt_span` counts these). Above 1x every row of the texture counts as sampled, as samples
+lie between the pixel centres. The primitive goes to `ge.c` instead, for
 the `texture` reason, when the texture overlaps the draw's own colour target or a depth buffer it
 writes, or runs past the end of VRAM. `rtt-below-rows` in `gpu-coherence-selftest` compares all of
 these with `ge.c`; no PSP measurement is involved.

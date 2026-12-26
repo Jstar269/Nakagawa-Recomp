@@ -4327,8 +4327,71 @@ static int coherence_texture_ram_uncached_cell(const char *what, int keep, int m
     return 1;
 }
 
+/* The bound on the first comparisons of a frame (TEX_FIRST_CHECK_FRAME_BYTES), with a 64x64 RGBA8888 texture drawn
+ * once a frame. In frames that other textures have used up, one that stayed the same for TEX_STILL_FRAMES frames is
+ * looked at in parts: a rewrite between tex_hash's samples shows within TEX_CHECK_PARTS frames, wherever it is. It
+ * shows at once in a frame with bytes left, and in a texture that changed not long ago. */
+static int coherence_texture_ram_bound_cell(const char *what, int keep, uint32_t tex_base) {
+    enum { SIDE = 64 };
+    const uint32_t base = 0x04140000u, list = 0x08560000u, verts = 0x08561000u, bytes = SIDE * SIDE * 4u;
+    const int shadow_enabled = s_tex_shadow_enabled;
+    int ok = 1;
+    coherence_reset_targets();
+    memset(SR_HOST(base), 0, 512u * FB_H * 4u);
+    sr_gpu_vram_dirty(base, 512u * FB_H * 4u);
+    coherence_fill_raw((uint8_t *)SR_HOST(tex_base), bytes / 4u, 4u, 0xFF0000FFu);
+    wrap_state(base, 512u);
+    s_ge->base = 0;
+    s_ge->tex_enable = 1; s_ge->tex_addr = tex_base; s_ge->tex_bufw = SIDE; s_ge->tex_fmt = 3;
+    s_ge->tex_w = s_ge->tex_h = SIDE; s_ge->tex_func = 3; s_ge->tex_filter = 0;
+    ge_set_gpu_hooks(&k_hooks);
+    s_tex_shadow_enabled = keep;
+    const int16_t v[2][6] = { { 0, 0, 0, 10, 0, 0 }, { SIDE, SIDE, SIDE, 10 + SIDE, 0, 0 } };
+    for (uint32_t k = 0; k < 2u; k++) memcpy(SR_HOST(verts + k * 10u), v[k], 10u);
+    const uint32_t words[] = { 0xCB000000u, 0x12000000u | (1u << 23) | (2u << 7) | 2u, 0x10000000u | ((verts >> 24) << 16),
+                               0x01000000u | (verts & 0x00FFFFFFu), 0x04000000u | (6u << 16) | 2u, 0x0F000000u, 0x0C000000u };
+    memcpy(SR_HOST(list), words, sizeof words);
+    /* Rows a rewrite is in, each in another part, and how the frames after it are: used up or not. */
+    static const struct { uint32_t row; int still, spent, most; } step[] = {
+        { 5u, 1, 1, TEX_CHECK_PARTS }, { 6u, 0, 1, 1 }, { 60u, 1, 1, TEX_CHECK_PARTS }, { 33u, 1, 0, 1 },
+    };
+    uint32_t shown[4] = { 0 }, extra = 0;
+    for (unsigned i = 0; i < sizeof step / sizeof step[0]; i++) {
+        const uint32_t rest = step[i].still ? TEX_STILL_FRAMES + TEX_CHECK_PARTS + i : 1u;
+        for (uint32_t f = 0; f < rest + TEX_CHECK_PARTS + 1u; f++) {
+            if (f == rest)
+                for (uint32_t k = 0; k < 16u; k++)
+                    MEM_W32((tex_base | 0x40000000u) + (step[i].row * SIDE + 20u + k) * 4u, 0xFF00FF00u + i);
+            s_cnt_present_cpu++;
+            s_tex_first_frame = xs_now();
+            s_tex_first_bytes = f >= rest && !step[i].spent ? 0u : TEX_FIRST_CHECK_FRAME_BYTES;
+            const uint64_t before = s_cnt_texup;
+            ge_run_list(list, 0);
+            if (s_cnt_texup == before) continue;
+            if (f < rest) { extra += i || f; continue; }
+            shown[i] = f - rest + 1u;
+            break;
+        }
+        if (!shown[i] || shown[i] > (uint32_t)step[i].most) ok = 0;
+    }
+    ok = ok && !extra && s_cur && target_readback(s_cur) &&
+         (((uint32_t *)SR_HOST(base))[(10u + 33u) * 512u + 20u] & 0xFFFFFFu) == 0x00FF03u;
+    s_tex_shadow_enabled = shadow_enabled;
+    coherence_reset_targets();
+    if (!ok)
+        fprintf(stderr, "gpu coherence selftest [texture-ram-uncached]: FAIL the bound, %s: rewrites shown after %u, %u, %u "
+                "and %u frames (at most 8, 1, 8 and 1), %u decodes without one\n", what, shown[0], shown[1], shown[2],
+                shown[3], extra);
+    else
+        printf("gpu coherence selftest: PASS %-22s the bound, %s: rewrites shown after %u, %u, %u and %u frames\n",
+               "texture-ram-uncached", what, shown[0], shown[1], shown[2], shown[3]);
+    return ok;
+}
+
 static int coherence_run_texture_ram_uncached(void) {
     int ok = coherence_texture_ram_uncached_cell("with a copy", UNCACHED_COPY, 0, 0x08538000u);
+    ok = coherence_texture_ram_bound_cell("with a copy", 1, 0x08530000u) && ok;
+    ok = coherence_texture_ram_bound_cell("with a hash", 0, 0x08534000u) && ok;
     ok = coherence_texture_ram_uncached_cell("with a hash", UNCACHED_HASH, 0, 0x08540000u) && ok;
     ok = coherence_texture_ram_uncached_cell("past the copies' bound", UNCACHED_COPY_BOUND, 0, 0x08548000u) && ok;
     return coherence_texture_ram_uncached_cell("mip level 1, with a hash", UNCACHED_HASH, 1, 0x08550000u) && ok;
@@ -17902,57 +17965,99 @@ static int coherence_run_rtt_edge(void) {
 }
 
 /* rtt-below-rows (#3311): a 512 x 512 texture that starts in a 272-row render target. A and B are
- * two 5551 buffers of stride 512, B's first row where A's 272 rows end, and M (8888) is drawn with
+ * two buffers of stride 512 (5551, and once each other format), B's first row where A's 272 rows end, and M (8888) is drawn with
  * triangles, sprites, lines and points that sample the texture at A below row 272: from B drawn by
  * the GPU, from B only the CPU wrote, from a depth buffer another target drew there, and from a
  * texture that starts 100 rows into A. ge.c reads guest VRAM there, and M must equal its picture;
  * before, every such read took A's last row. A draw that stays on A's rows, its last row and a
  * linear filter included, must keep the direct bind with no readback. A draw whose own target the
- * texture overlaps goes to ge.c. */
+ * texture overlaps goes to ge.c. Where A and B are both pictures of the texture's format, the texture is put together
+ * on the GPU: no readback at all, not even with B drawn anew before each read. Where B is another format's, B
+ * alone is read back by the draws that sample its rows alone. Above 1x M's device pixels must be B's. */
 #define RBR_A 0x00100000u
 #define RBR_B 0x00144000u
 #define RBR_M 0x00000000u
 #define RBR_ZM 0x00088000u   /* M's depth buffer: clear of the texture */
 #define RBR_CPU_WORD(i) ((uint16_t)(0x8000u | (wrap_hash(0x3311u + (i) / 512u * 7u + ((i) >> 3 & 63u)) & 0x7FFFu)))
-enum { RBR_GPU, RBR_CPU, RBR_DEPTH, RBR_OFFSET, RBR_INSIDE, RBR_SELF, RBR_KINDS };
+enum { RBR_GPU, RBR_CPU, RBR_DEPTH, RBR_OFFSET, RBR_INSIDE, RBR_SELF, RBR_5650, RBR_4444, RBR_8888, RBR_PALETTE,
+       RBR_CHANGING, RBR_MIXED, RBR_TOUCHED, RBR_OVER, RBR_DEPTH_OVER, RBR_KINDS };
+/* The format of A and of the texture, B's place, and whether the GPU has every row in a picture of that format. */
+static uint32_t rbr_fmt(int kind) {
+    return kind == RBR_5650 ? 0u : kind == RBR_4444 ? 2u : kind == RBR_8888 || kind == RBR_PALETTE ? 3u : 1u;
+}
+/* Two 8888 pictures fit between M's depth buffer and the end of VRAM. */
+static uint32_t rbr_above(int kind) { return rbr_fmt(kind) == 3u ? 0x000D0000u : RBR_A; }
+static uint32_t rbr_below(int kind) { return rbr_above(kind) + 512u * FB_H * (rbr_fmt(kind) == 3u ? 4u : 2u); }
+static int rbr_pictures(int kind) {
+    return kind == RBR_GPU || (kind >= RBR_5650 && kind <= RBR_CHANGING) || kind == RBR_TOUCHED;
+}
 
 static void rbr_colour_state(StpList *l, uint32_t base, uint32_t fmt, uint32_t zbase) {
     stp_emit(l, 0x9C, base); stp_emit(l, 0x9D, 512u | (0x04u << 16)); stp_emit(l, 0xD2, fmt);
     stp_emit(l, 0x9E, zbase); stp_emit(l, 0x9F, 512u | (0x04u << 16));
 }
 
-static uint32_t rbr_list(int kind) {
+/* B: 8-row bands of two columns, every colour another one for each `turn`, and a slanted edge across them. */
+static void rbr_draw_below(StpList *l, uint32_t *vaddr, int kind, uint32_t turn) {
+    rbr_colour_state(l, rbr_below(kind), kind == RBR_MIXED ? 2u : rbr_fmt(kind), RBR_ZM);
+    for (uint32_t i = 0; i < 68u; i++)
+        stp_sprite(l, vaddr, 0x80000000u * (i & 1u) | 0x20000000u | (wrap_hash(0xB311u + i + turn * 977u) & 0xFFFFFFu),
+                   (i & 1u) ? 200.0f : 0.0f, (float)(8u * (i / 2u)), (i & 1u) ? 512.0f : 200.0f,
+                   (float)(8u * (i / 2u) + 8u), 0.0f);
+    ParityGuestVtx *v = (ParityGuestVtx *)SR_HOST(*vaddr);
+    const uint32_t c = 0xFF000000u | (wrap_hash(0xB411u + turn) & 0xFFFFFFu);
+    v[0] = (ParityGuestVtx){ c, 3.0f, 4.0f, 0.0f }; v[1] = (ParityGuestVtx){ c, 97.0f, 31.0f, 0.0f };
+    v[2] = (ParityGuestVtx){ c, 20.0f, 93.0f, 0.0f };
+    stp_emit(l, 0x01, *vaddr & 0x00FFFFFFu);
+    stp_emit(l, 0x04, (3u << 16) | 3u);
+    *vaddr += 3u * (uint32_t)sizeof(ParityGuestVtx);
+}
+
+static void rbr_draw_state(StpList *l, int kind) {
+    const uint32_t fmt = rbr_fmt(kind);
+    if (kind == RBR_SELF) rbr_colour_state(l, RBR_B, 1u, RBR_ZM);
+    else rbr_colour_state(l, RBR_M, 3u, RBR_ZM);
+    stp_emit(l, 0x1E, 1);
+    const uint32_t tex = rbr_above(kind) + (kind == RBR_OFFSET ? 100u * 1024u : 0u);
+    stp_emit(l, 0xA0, tex); stp_emit(l, 0xA8, 512u | (0x04u << 16));
+    stp_emit(l, 0xB8, 9u | (9u << 8));
+    stp_emit(l, 0xC0, 0); stp_emit(l, 0xC8, 0); stp_emit(l, 0xC2, 0);
+    stp_emit(l, 0xC3, kind == RBR_PALETTE ? 7u : fmt);
+    stp_emit(l, 0xB0, 0x300000u); stp_emit(l, 0xB1, 0x08u << 16);
+    stp_emit(l, 0xC5, 3u | (0xFFu << 8)); stp_emit(l, 0xC4, 32u);
+    stp_emit(l, 0xC9, 3u | 0x100u); stp_emit(l, 0xCB, 0);
+    stp_emit(l, 0x12, 3u | (3u << 7) | (1u << 23));
+}
+
+/* `part` 1 draws A and what lies below it, 2 the rest, 0 both. */
+static uint32_t rbr_list(int kind, int part) {
     StpList l;
     uint32_t vaddr = 0x08060000u;
+    uint32_t *clut = (uint32_t *)SR_HOST(0x08300000u);
+    for (uint32_t i = 0; i < 256u; i++) clut[i] = 0xFF000000u | (wrap_hash(0xC3u + i) & 0xFFFFFFu);
+    sr_gpu_vram_dirty(0x08300000u, 1024u);
     stp_begin(&l, 0x04000000u | RBR_A, 1u, 0);
     stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x25, 0); stp_emit(&l, 0x50, 1);
     stp_emit(&l, 0x27, 0); stp_emit(&l, 0x28, 0); stp_emit(&l, 0xD6, 0); stp_emit(&l, 0xD7, 0xFFFFu);
-    rbr_colour_state(&l, RBR_A, 1u, RBR_ZM);
-    for (uint32_t i = 0; i < 17u; i++)                      /* A: 16-row bands */
+    rbr_colour_state(&l, rbr_above(kind), rbr_fmt(kind), RBR_ZM);
+    for (uint32_t i = 0; part != 2 && i < 17u; i++)         /* A: 16-row bands */
         stp_sprite(&l, &vaddr, 0xFF000000u | (wrap_hash(0xA311u + i) & 0xFFFFFFu), 0.0f, (float)(16u * i), 512.0f,
                    (float)(16u * i + 16u), 0.0f);
-    if (kind == RBR_DEPTH) {                                /* a depth buffer at B, written by a draw to M */
+    if (part != 2 && kind != RBR_CPU && kind != RBR_DEPTH) rbr_draw_below(&l, &vaddr, kind, 0u);
+    if (kind == RBR_OVER) {                                 /* over B's rows 100 to 139, a 4444 picture */
+        rbr_colour_state(&l, RBR_B + 100u * 1024u, 2u, RBR_ZM);
+        stp_sprite(&l, &vaddr, 0x8040C0F0u, 0.0f, 0.0f, 480.0f, 40.0f, 0.0f);
+    }
+    if (kind == RBR_DEPTH || kind == RBR_DEPTH_OVER) {      /* a depth buffer at B, written by a draw to M */
         rbr_colour_state(&l, RBR_M, 3u, RBR_B);
         stp_emit(&l, 0xD3, 1u | 0x400u);
         for (uint32_t i = 0; i < 17u; i++)
             stp_sprite(&l, &vaddr, 0xFF000000u, 0.0f, (float)(16u * i), 512.0f, (float)(16u * i + 16u),
                        (float)(wrap_hash(0xD311u + i) & 0xFFFFu));
         stp_emit(&l, 0xD3, 0);
-    } else if (kind != RBR_CPU) {                           /* B: 8-row bands of two columns */
-        rbr_colour_state(&l, RBR_B, 1u, RBR_ZM);
-        for (uint32_t i = 0; i < 68u; i++)
-            stp_sprite(&l, &vaddr, 0xFF000000u | (wrap_hash(0xB311u + i) & 0xFFFFFFu), (i & 1u) ? 200.0f : 0.0f,
-                       (float)(8u * (i / 2u)), (i & 1u) ? 512.0f : 200.0f, (float)(8u * (i / 2u) + 8u), 0.0f);
     }
-    if (kind == RBR_SELF) rbr_colour_state(&l, RBR_B, 1u, RBR_ZM);
-    else rbr_colour_state(&l, RBR_M, 3u, RBR_ZM);
-    stp_emit(&l, 0x1E, 1);
-    const uint32_t tex = RBR_A + (kind == RBR_OFFSET ? 100u * 1024u : 0u);
-    stp_emit(&l, 0xA0, tex); stp_emit(&l, 0xA8, 512u | (0x04u << 16));
-    stp_emit(&l, 0xB8, 9u | (9u << 8));
-    stp_emit(&l, 0xC0, 0); stp_emit(&l, 0xC8, 0); stp_emit(&l, 0xC2, 0); stp_emit(&l, 0xC3, 1);
-    stp_emit(&l, 0xC9, 3u | 0x100u); stp_emit(&l, 0xCB, 0);
-    stp_emit(&l, 0x12, 3u | (3u << 7) | (1u << 23));
+    if (part == 1) { stp_end(&l); return 0x08040000u; }
+    rbr_draw_state(&l, kind);
     /* Each draw's screen box, v range, wrap, filter and primitive (u is the screen x). */
     static const struct { float x0, y0, x1, y1, v0, v1; uint32_t wrap, filter, prim; } below[] = {
         { 0, 0, 100, 100, 272, 372, 0x101u, 0u, 4 },       /* B's rows alone, 1:1 */
@@ -17978,8 +18083,16 @@ static uint32_t rbr_list(int kind) {
         const float x1 = in ? inside[i].x1 : below[i].x1, y1 = in ? inside[i].y1 : below[i].y1;
         const float v0 = in ? inside[i].v0 : below[i].v0, v1 = in ? inside[i].v1 : below[i].v1;
         const uint32_t prim = in ? inside[i].prim : below[i].prim, count = prim == 4u ? 4u : prim == 0u ? 1u : 2u;
+        if (kind == RBR_CHANGING && i) {
+            stp_emit(&l, 0x1E, 0); stp_emit(&l, 0x21, 0);
+            stp_emit(&l, 0x12, 0x80019Cu);                  /* stp_begin's: colour 8888, position float, through */
+            rbr_draw_below(&l, &vaddr, kind, i);
+            rbr_draw_state(&l, kind);
+        }
+        /* Every other draw below blends by the texture's alpha. */
+        stp_emit(&l, 0xDF, 2u | (3u << 4)); stp_emit(&l, 0x21, !in && kind != RBR_SELF && (i & 1u));
         stp_emit(&l, 0xC7, in ? inside[i].wrap : below[i].wrap);
-        stp_emit(&l, 0xC6, in ? inside[i].filter : below[i].filter);
+        stp_emit(&l, 0xC6, kind == RBR_PALETTE ? 0u : in ? inside[i].filter : below[i].filter);
         RawSpriteVtx *v = (RawSpriteVtx *)SR_HOST(vaddr);
         for (uint32_t k = 0; k < count; k++) {
             const int right = prim == 4u ? (int)(k & 1u) : k == 1u, low = prim == 4u ? k >= 2u : k == 1u;
@@ -17989,13 +18102,14 @@ static uint32_t rbr_list(int kind) {
         stp_emit(&l, 0x04, (prim << 16) | count);
         vaddr += count * (uint32_t)sizeof(RawSpriteVtx);
     }
-    stp_emit(&l, 0x1E, 0);
+    stp_emit(&l, 0x1E, 0); stp_emit(&l, 0x21, 0);
     stp_end(&l);
     return 0x08040000u;
 }
 
 /* One run of a kind's list from cleared buffers: M's 480 x 272 pixels (B's, as 16-bit words, for
  * RBR_SELF) into `out`. */
+static unsigned long s_rbr_read;           /* the readbacks of the last run's drawing */
 static int rbr_run(int kind, int gpu, uint32_t *out) {
     const uint32_t from = kind == RBR_SELF ? RBR_B : RBR_M, bpp = kind == RBR_SELF ? 2u : 4u;
     coherence_reset_targets();
@@ -18005,7 +18119,16 @@ static int rbr_run(int kind, int gpu, uint32_t *out) {
     for (uint32_t i = 0; kind == RBR_CPU && i < 512u * 240u; i++) b[i] = RBR_CPU_WORD(i);
     sr_gpu_vram_dirty(0x04000000u, GEGPU_VRAM_BYTES);
     ge_set_gpu_hooks(gpu ? &k_hooks : NULL);
-    int ok = ge_run_list(rbr_list(kind), 0) == 0;
+    int ok = 1;
+    if (kind == RBR_TOUCHED) {              /* the CPU writes some of B's rows between two lists */
+        ok = ge_run_list(rbr_list(kind, 1), 0) == 0;
+        if (gpu) ok = ok && hook_vram_write_prepare(0x04000000u | RBR_B, 30u * 1024u);
+        for (uint32_t i = 0; i < 512u * 30u; i++) b[i] = RBR_CPU_WORD(i);
+        sr_gpu_vram_dirty(0x04000000u | RBR_B, 30u * 1024u);
+    }
+    const unsigned long read0 = s_cnt_readback;
+    ok = ok && ge_run_list(rbr_list(kind, kind == RBR_TOUCHED ? 2 : 0), 0) == 0;
+    s_rbr_read = s_cnt_readback - read0;
     ge_set_gpu_hooks(&k_hooks);
     if (gpu) ok = ok && hook_vram_read(0x04000000u | from, 512u * FB_H * bpp);
     for (uint32_t y = 0; ok && y < FB_H; y++)
@@ -18054,11 +18177,52 @@ static int rbr_range_holds(void) {
     return checked > 100000u;
 }
 
+/* Above 1x: the first draw shows B's rows 0 to 99 one texel to a pixel, nearest, so each of M's device pixels is the
+ * device pixel in the middle of B's guest pixel, the triangle's slanted edges included, and nothing is read back. */
+static int rbr_scaled(const char *name) {
+    const uint32_t s = (uint32_t)s_scale;
+    uint32_t *m = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u), *b = (uint32_t *)malloc((size_t)SCL_W * SCL_H * 4u);
+    int ok = m && b;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    sr_gpu_vram_dirty(0x04000000u, GEGPU_VRAM_BYTES);
+    ge_set_gpu_hooks(&k_hooks);
+    const unsigned long read0 = s_cnt_readback, span0 = s_cnt_rtt_span, bind0 = s_cnt_span_bind;
+    ok = ok && ge_run_list(rbr_list(RBR_8888, 0), 0) == 0 && submit_pending();
+    const unsigned long read = s_cnt_readback - read0, span = s_cnt_rtt_span - span0, bind = s_cnt_span_bind - bind0;
+    Target *tm = target_find_by_fba(RBR_M), *tb = target_find_by_fba(rbr_below(RBR_8888));
+    ok = ok && tm && tb &&
+         coherence_read_device(tm->img, VK_IMAGE_ASPECT_COLOR_BIT, &tm->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 4u, m) &&
+         coherence_read_device(tb->img, VK_IMAGE_ASPECT_COLOR_BIT, &tb->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 4u, b);
+    unsigned wrong = 0, fine = 0;
+    for (uint32_t y = 0; ok && y < 100u * s; y++)
+        for (uint32_t x = 0; x < 100u * s; x++) {
+            const uint32_t cx = x / s * s, cy = y / s * s, want = b[(size_t)(cy + s / 2u) * SCL_W + cx + s / 2u];
+            if ((m[(size_t)y * SCL_W + x] ^ want) & 0xFFFFFFu) wrong++;
+            if ((want ^ b[(size_t)cy * SCL_W + cx]) & 0xFFFFFFu) fine++;   /* a pixel that no 1x copy has */
+        }
+    free(m); free(b);
+    if (!ok || wrong || !fine || read || span || !bind) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL scale=%u: %u device pixels are not the picture's, %u finer than "
+                "1x; %lu readbacks, %lu decodes, %lu textures from pictures\n", name, s, wrong, fine, read, span, bind);
+        ok = 0;
+    }
+    if (ok) printf("gpu coherence selftest: PASS %-22s scale=%u: the picture below at its own detail (%u device pixels finer "
+                   "than 1x), no readback\n", name, s, fine);
+    return ok;
+}
+
 static int coherence_run_rtt_below_rows(void) {
     const char *name = "rtt-below-rows";
     static const char *const kinds[RBR_KINDS] = { "GPU target below", "CPU-written VRAM below", "depth buffer below",
                                                   "texture 100 rows into the target", "reads inside the target",
-                                                  "texture overlaps the draw's own target" };
+                                                  "texture overlaps the draw's own target", "5650", "4444", "8888",
+                                                  "8888 read as CLUT32", "GPU target below, drawn anew before each read",
+                                                  "GPU target of another format below",
+                                                  "GPU target below, written by the CPU in part",
+                                                  "GPU target below, a picture of another format over it",
+                                                  "GPU target below, a depth buffer over it" };
     uint32_t *gpu = (uint32_t *)malloc(480u * FB_H * 4u), *sw = (uint32_t *)malloc(480u * FB_H * 4u);
     GeState saved = *s_ge;
     uint8_t *vram = (uint8_t *)malloc(GEGPU_VRAM_BYTES);
@@ -18069,15 +18233,18 @@ static int coherence_run_rtt_below_rows(void) {
     }
     if (vram) memcpy(vram, SR_HOST(0x04000000u), GEGPU_VRAM_BYTES);
     unsigned spans = 0;
-    for (int kind = 0; ok && kind < RBR_KINDS; kind++) {
+    if (ok && s_scale > 1) ok = rbr_scaled(name);
+    for (int kind = 0; ok && s_scale == 1 && kind < RBR_KINDS; kind++) {
         const unsigned long direct0 = s_cnt_rtt_direct, span0 = s_cnt_rtt_span, read0 = s_cnt_readback;
+        const unsigned long bind0 = s_cnt_span_bind, copy0 = s_cnt_span_copy;
         const unsigned long long sw0 = s_fallback_sw_prims[GEGPU_FALLBACK_TEXTURE];
         unsigned long long other = 0;
         for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++) if (r != GEGPU_FALLBACK_TEXTURE) other -= s_fallback_sw_prims[r];
         ok = rbr_run(kind, 1, gpu);
         for (int r = 0; r < GEGPU_FALLBACK_REASONS; r++) if (r != GEGPU_FALLBACK_TEXTURE) other += s_fallback_sw_prims[r];
         const unsigned long direct = s_cnt_rtt_direct - direct0, span = s_cnt_rtt_span - span0;
-        const unsigned long read = s_cnt_readback - read0;
+        const unsigned long read = s_cnt_readback - read0, draws = s_rbr_read;
+        const unsigned long bind = s_cnt_span_bind - bind0, copy = s_cnt_span_copy - copy0;
         const unsigned long long fell = s_fallback_sw_prims[GEGPU_FALLBACK_TEXTURE] - sw0;
         ok = ok && rbr_run(kind, 0, sw);
         unsigned wrong = 0, drawn = 0;
@@ -18091,13 +18258,20 @@ static int coherence_run_rtt_below_rows(void) {
                         i % 480u, i / 480u, gpu[i], sw[i]);
         }
         const int counts = kind == RBR_INSIDE ? direct > 0u && !span && !fell && read == 1u   /* M, for the comparison */
-                         : kind == RBR_SELF   ? fell > 0u && !span
-                                              : span > 0u && !fell;
+                         : kind == RBR_SELF   ? fell > 0u && !span && !bind
+                         /* no readback but M's, for the comparison; A and B copied once, and B again each time it was drawn */
+                         : rbr_pictures(kind) ? bind > 0u && !span && !fell && !draws && (read == 1u || kind == RBR_TOUCHED) &&
+                                                copy == (kind == RBR_CHANGING ? 11u : 2u)
+                         /* its last rows lie past B, in no picture */
+                         : kind == RBR_OFFSET ? bind > 0u && span > 0u && !fell && read <= 3u
+                         /* the rows that only B has still come from its image */
+                         : kind == RBR_OVER || kind == RBR_DEPTH_OVER ? span > 0u && !fell && draws <= 3u
+                                              : span > 0u && !bind && !fell && read <= 3u;
         /* The line textured from its own frame buffer goes to ge.c for the line reason. */
         if (!ok || wrong || drawn < 20000u || !counts || other != (kind == RBR_SELF ? 1u : 0u)) {
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s: %u of %u drawn pixels differ; %lu direct binds, %lu "
-                    "span decodes, %lu readbacks, %llu primitives on ge.c (%llu for other reasons)\n", name, kinds[kind],
-                    wrong, drawn, direct, span, read, fell, other);
+                    "span decodes, %lu textures from pictures in %lu copies, %lu readbacks, %llu primitives on ge.c (%llu for "
+                    "other reasons)\n", name, kinds[kind], wrong, drawn, direct, span, bind, copy, read, fell, other);
             ok = 0;
         }
         spans += (unsigned)span;
@@ -18110,7 +18284,7 @@ static int coherence_run_rtt_below_rows(void) {
     }
     *s_ge = saved;
     free(gpu); free(sw); free(vram);
-    if (ok)
+    if (ok && s_scale == 1)
         printf("gpu coherence selftest: PASS %-22s kinds=%d: texels below a render target's 272 rows are guest VRAM's, "
                "as in ge.c (%u decodes); reads that stay on its rows bind it directly\n", name, RBR_KINDS, spans);
     return ok;
@@ -22654,6 +22828,20 @@ static int rof_ask_modes(const char *name) {
         ok = sprite_own_forced(&a, &b, 0) == GEGPU_FALLBACK_TEXTURE;
         if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: FAIL a turned sprite is kept on the GPU, though it reads "
                          "its own pixels\n", name);
+    }
+    /* A projected coordinate (#5673) is divided by its q, not by w: with q 1/4 over a 1/w of 1/2 these read the pixels
+     * they draw, and divided by w a texel half as far along, beside them. */
+    if (ok) {
+        const GeVtx a = { .x = 38.25f, .y = 10.0f, .u = 37.25f * 0.25f, .v = 5.0f * 0.25f, .rw = 0.5f, .proj = 1, .rq = 0.25f };
+        const GeVtx b = { .x = 41.25f, .y = 60.0f, .u = 61.25f * 0.25f, .v = 55.0f * 0.25f, .rw = 0.5f, .proj = 1, .rq = 0.25f };
+        const GeVtx p = { .x = 38.0f, .y = 10.0f, .u = 38.5f * 0.25f, .v = 10.5f * 0.25f, .rw = 0.5f, .proj = 1, .rq = 0.25f };
+        s_own_fba = UINT32_MAX;
+        const int sprite = sprite_own_forced(&a, &b, 1) == GEGPU_FALLBACK_TEXTURE;
+        s_own_fba = UINT32_MAX;
+        const int point = point_own_forced(&p, 1) == GEGPU_FALLBACK_TEXTURE;
+        ok = sprite && point;
+        if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: FAIL a projected %s is kept on the GPU, though it reads its "
+                         "own pixels\n", name, sprite ? "point" : "sprite");
     }
     s_own_fba = UINT32_MAX;
     return ok;

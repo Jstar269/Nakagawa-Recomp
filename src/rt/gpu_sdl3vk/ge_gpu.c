@@ -228,6 +228,11 @@ _Static_assert(MAX_TGT <= ACE_HUD_SLOTS, "every target slot has its Ace HUD list
 #define TEX_SHADOW_MAX_BYTES (64u << 20)
 /* Source bytes a frame may compare again for textures it has already compared once (#5676). */
 #define TEX_RECHECK_FRAME_BYTES (4u << 20)
+/* Source bytes a frame compares whole at the textures' first uses in it. Past them, a texture that has
+ * stayed the same for TEX_STILL_FRAMES compares in a row is compared a TEX_CHECK_PARTS-th at a time. */
+#define TEX_FIRST_CHECK_FRAME_BYTES (4u << 20)
+#define TEX_STILL_FRAMES 16u
+#define TEX_CHECK_PARTS 8u
 /* A slot can retain more than one recorded render before submission. Each render gets
  * a disjoint range; exhaustion submits early rather than overwriting vertices that an
  * earlier vkCmdDraw in the same command buffer still references. */
@@ -377,6 +382,7 @@ typedef struct {
     int full_hash_valid;
     uint32_t checked_run;                  /* ge_run_serial() */
     uint64_t checked_frame;                /* xs_now() */
+    uint8_t still, check_part;             /* compares in a row that found it unchanged, and the part next in turn */
     uint64_t lru;
     /* Texture scaling (tex_scale.h): a scaled copy of this entry's content beside the guest-
      * resolution image, never instead of it. `serial` names the content now in `img`; the
@@ -557,6 +563,7 @@ typedef struct Target {
     VkDescriptorSet trmw_set;
     VkFramebuffer tfb_rmw;                 /* depth-only, for (dep->timg) */
     uint64_t wgen, tgen;
+    uint64_t born;                         /* one number per target ever made: a slot's next target counts wgen anew */
     uint32_t tseed;
     int tshow;                             /* the coming present shows the twin */
     /* Supersampling (s_ssaa > 1): the twin's box-filtered average at the render scale, which the
@@ -1244,6 +1251,8 @@ unsigned long s_cnt_present_gpu = 0;
 unsigned long sr_submit_count(void) { return s_cnt_submit; }
 static unsigned long s_cnt_present_cpu = 0, s_cnt_rtt = 0, s_cnt_rtt_direct = 0;
 static unsigned long s_cnt_rtt_span = 0;     /* textures decoded for texels below a target's rows (#3311) */
+static unsigned long s_cnt_span_bind = 0;    /* the same, put together from the targets' images on the GPU, */
+static unsigned long s_cnt_span_copy = 0;    /* and the copies that took */
 /* One count over every target image change and depth write, so a texture read whose address lies
  * in both a colour target and a depth buffer can tell which was written last (depth_containing). */
 static uint64_t s_write_seq = 0;
@@ -4230,7 +4239,7 @@ static void stats_emit(int final) {
     if (!final && now - last_ms < 5000) return;
     last_ms = now;
     fprintf(stderr, "GEGPU stats: submits=%lu batches=%llu verts=%llu avg_batches=%.2f "
-            "tris=%lu spr=%lu lines=%lu points=%lu point_splits=%llu nonfinite=%lu tnl[prims=%lu tris=%lu] rtt=%lu rtt_span=%lu snap=%lu "
+            "tris=%lu spr=%lu lines=%lu points=%lu point_splits=%llu nonfinite=%lu tnl[prims=%lu tris=%lu] rtt=%lu rtt_span=%lu span_image=%lu/%lu snap=%lu "
             "present[gpu=%lu cpu=%lu] upload=%lu readback=%lu texup=%lu dirty=%lu xferblit=%lu "
             "targets[made=%lu rekeyed=%lu] pipes=%d texs=%d "
             "shadow[invalidations=%llu checks=%llu hits=%llu misses=%llu bytes=%llu avoided=%llu required=%llu] "
@@ -4238,7 +4247,7 @@ static void stats_emit(int final) {
             s_cnt_submit, (unsigned long long)s_cnt_batches, (unsigned long long)s_cnt_verts,
             s_cnt_submit ? (double)s_cnt_batches / (double)s_cnt_submit : 0.0,
             s_cnt_tri, s_cnt_spr, s_cnt_line, s_cnt_point, s_cnt_point_splits, s_cnt_nonfinite, s_cnt_tnl_prims, s_cnt_tnl_tris,
-            s_cnt_rtt, s_cnt_rtt_span, s_cnt_snap,
+            s_cnt_rtt, s_cnt_rtt_span, s_cnt_span_bind, s_cnt_span_copy, s_cnt_snap,
             s_cnt_present_gpu, s_cnt_present_cpu, s_cnt_upload, s_cnt_readback, s_cnt_texup,
             s_cnt_dirty, s_cnt_xferblit, s_cnt_target_made, s_cnt_target_rekeyed, s_pipe_n, s_tex_n,
             (unsigned long long)s_cnt_tex_invalidations,
@@ -5365,7 +5374,7 @@ static Target *target_color_acquire(uint32_t fba, uint32_t stride, uint32_t fmt,
         t = target_slot_acquire();
         if (!t) return NULL;
         memset(t, 0, sizeof(*t));
-        s_cnt_target_made++;
+        t->born = ++s_cnt_target_made;
         t->fba = fba; t->stride = stride; t->fmt = fmt; t->used = 1;
         vram_pages_update();
         t->layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -6190,6 +6199,18 @@ static int tex_shadow_matches(TexEnt *e) {
 
 static uint32_t s_tex_recheck_bytes;       /* repeated comparisons in frame s_tex_recheck_frame */
 static uint64_t s_tex_recheck_frame;
+static uint32_t s_tex_first_bytes;         /* first comparisons in frame s_tex_first_frame */
+static uint64_t s_tex_first_frame;
+
+/* Whether part `part` of TEX_CHECK_PARTS of the source still is what the shadow holds. */
+static int tex_shadow_part_matches(const TexEnt *e, const uint8_t *const *src, uint32_t part) {
+    for (uint32_t l = 0, off = 0; l <= e->mip.max_level; off += tex_level_bytes(e, l++)) {
+        const uint64_t n = tex_level_bytes(e, l);
+        const size_t a = (size_t)(n * part / TEX_CHECK_PARTS), b = (size_t)(n * (part + 1u) / TEX_CHECK_PARTS);
+        if (memcmp(e->shadow + off + a, src[l] + a, b - a) != 0) return 0;
+    }
+    return 1;
+}
 
 /* Whether the guest rewrote the source of a valid entry in main RAM with no notice (#5676): a store
  * through the uncached address needs no cache call on a PSP, and tex_hash sees only the bytes it
@@ -6197,7 +6218,11 @@ static uint64_t s_tex_recheck_frame;
  * later run of the GE, before which the guest may have written it, until the frame has spent
  * TEX_RECHECK_FRAME_BYTES on such repeats: a title that feeds one list through hundreds of stall
  * updates would otherwise compare its textures at each. Past that a rewrite shows at the next
- * frame. A source with no host pointer has nothing to compare and is left as it is. */
+ * frame. The first uses have a bound too: a frame compares TEX_FIRST_CHECK_FRAME_BYTES whole, and past
+ * them a texture that did not change in its last TEX_STILL_FRAMES compares is looked at a part a frame,
+ * so a rewrite of it that tex_hash does not see shows within TEX_CHECK_PARTS frames. One that has no
+ * shadow is hashed whole every TEX_CHECK_PARTS frames then. A source with no host pointer has nothing to
+ * compare and is left as it is. */
 static int tex_source_rewritten(TexEnt *e) {
     if (e->checked_run == ge_run_serial() || tex_ent_in_vram(e)) return 0;
     const int shadowed = s_tex_shadow_enabled && e->shadow && e->shadow_gen == e->gen;
@@ -6209,12 +6234,32 @@ static int tex_source_rewritten(TexEnt *e) {
         if (s_tex_recheck_frame != now) { s_tex_recheck_frame = now; s_tex_recheck_bytes = 0u; }
         if (s_tex_recheck_bytes >= TEX_RECHECK_FRAME_BYTES) return 0;
         s_tex_recheck_bytes += bytes;
+    } else {
+        if (s_tex_first_frame != now) { s_tex_first_frame = now; s_tex_first_bytes = 0u; }
+        if (e->still >= TEX_STILL_FRAMES && (uint64_t)s_tex_first_bytes + bytes > TEX_FIRST_CHECK_FRAME_BYTES) {
+            const uint32_t part = e->check_part;
+            e->check_part = (uint8_t)((part + 1u) % TEX_CHECK_PARTS);
+            tex_note_checked(e);
+            if (!shadowed && part) return 0;
+            const uint64_t from = cpu_profile_now();
+            const int as_was = shadowed ? tex_shadow_part_matches(e, src, part) : tex_full_hash(e, src) == e->full_hash;
+            cpu_profile_add(GEGPU_CPU_TEXTURE_SHADOW, from);
+            if (!as_was) e->still = 0;
+            return !as_was;
+        }
+        s_tex_first_bytes += bytes;
     }
     tex_note_checked(e);
-    if (shadowed) return !tex_shadow_matches(e);
-    const uint64_t started = cpu_profile_now();
-    const int same = tex_full_hash(e, src) == e->full_hash;
-    cpu_profile_add(GEGPU_CPU_TEXTURE_SHADOW, started);
+    int same;
+    if (shadowed) {
+        same = tex_shadow_matches(e);
+    } else {
+        const uint64_t started = cpu_profile_now();
+        same = tex_full_hash(e, src) == e->full_hash;
+        cpu_profile_add(GEGPU_CPU_TEXTURE_SHADOW, started);
+    }
+    if (!same) e->still = 0;
+    else if (e->still < TEX_STILL_FRAMES) e->still++;
     return !same;
 }
 
@@ -9478,8 +9523,203 @@ static int tex_is_target_image(uint32_t stride, uint32_t fmt, uint32_t toff) {
 }
 
 /* 1 while build_state binds a texture whose texels the primitive reads below the rows of the render
- * target it starts in (tex_bind_span): the whole texture is decoded from guest VRAM. */
-static int s_tex_span;
+ * target it starts in (tex_bind_span), and the texel rows [s_span_r0, s_span_r1) it reads; build_state
+ * widens them to the rows that the bound texture holds. */
+static int s_tex_span, s_span_r0, s_span_r1;
+
+/* ---- a texture put together from the pictures below each other (#3311) ----------------------
+ * Texel rows past the 272 of the target a texture starts in are often the next picture's, drawn by the
+ * GPU too. Such a texture is copied together on the GPU, each row from the image of the target that
+ * holds it, instead of reading the pictures back to guest VRAM and decoding them. Every target has the
+ * same render scale, so the copy is exact at every scale, and the texture is then bound as a target's
+ * own image is. An image here holds the rows from VRAM offset `base` on, one per `stride` pixels, and
+ * knows for each row which write of which target it shows, so an unchanged picture is copied once. */
+#define SPAN_IMAGES 4
+typedef struct {
+    uint32_t base, stride, fmt;
+    VkImage img; VkDeviceMemory mem; VkImageView view; VkImageLayout layout;
+    VkDescriptorSet set[TEX_FILTER_VARIANTS];
+    uint64_t lru;
+    struct { uint64_t born, wgen; } row[GE_TEX_FETCH_MAX];
+} SpanImage;
+static SpanImage s_span[SPAN_IMAGES];
+static uint64_t s_span_lru;
+static int s_span_failed;                  /* an image could not be made: read back until the scale changes */
+
+static int vram_read_meets_drawn(const Target *t, uint64_t off0, uint64_t off1);
+static int vram_read_meets_queued(uint64_t off0, uint64_t off1, uint32_t addr, uint32_t bytes);
+static int depth_owes_span(const DepthEnt *d, uint32_t first, uint32_t bytes);
+static int target_sync_cpu_writes(Target *t);
+
+static void span_image_free(SpanImage *p) {
+    for (unsigned v = 0; v < TEX_FILTER_VARIANTS; v++)
+        if (p->set[v]) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &p->set[v]);
+    if (p->view) vkDestroyImageView(s_dev, p->view, NULL);
+    if (p->img) vkDestroyImage(s_dev, p->img, NULL);
+    if (p->mem) vkFreeMemory(s_dev, p->mem, NULL);
+    memset(p, 0, sizeof *p);
+}
+
+/* The GPU is idle: the scale changes, or the renderer ends. */
+static void span_images_release(void) {
+    for (int i = 0; i < SPAN_IMAGES; i++) span_image_free(&s_span[i]);
+    s_span_failed = 0;
+    s_flushgen++;                          /* no kept state binds one any more */
+}
+
+/* The image for rows from `base` on, with nothing in it that is known if it is new; NULL when none can be
+ * made. An image taken over may still be read by batches that wait: the copy submits them first. */
+static SpanImage *span_image_for(uint32_t base, uint32_t stride, uint32_t fmt) {
+    const int most = s_scale <= 2 ? SPAN_IMAGES : s_scale <= 4 ? 2 : 1;   /* 16 MiB each at 4x */
+    SpanImage *p = &s_span[0];
+    for (int i = 0; i < most; i++) {
+        SpanImage *e = &s_span[i];
+        if (e->img && e->base == base && e->stride == stride && e->fmt == fmt) { e->lru = ++s_span_lru; return e; }
+        if (e->lru < p->lru) p = e;
+    }
+    if (!p->img) {
+        ImageFail fail;
+        if (s_span_failed) return NULL;
+        p->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        int ok = make_image_quiet((uint32_t)SCL_W, (uint32_t)(GE_TEX_FETCH_MAX * s_scale), 1u, VK_FORMAT_R8G8B8A8_UNORM,
+                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &p->img, &p->mem, &fail) &&
+                 make_view(p->img, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, &p->view);
+        for (unsigned v = 0; ok && v < TEX_FILTER_VARIANTS; v++)
+            ok = (p->set[v] = make_descriptor(p->view, s_smp[v], s_dpool_fix)) != VK_NULL_HANDLE;
+        if (!ok) {
+            span_image_free(p);
+            s_span_failed = 1;
+            fprintf(stderr, "gegpu: no image for a texture that spans pictures: they are read back instead\n");
+            return NULL;
+        }
+    }
+    memset(p->row, 0, sizeof p->row);
+    p->base = base; p->stride = stride; p->fmt = fmt;
+    p->lru = ++s_span_lru;
+    return p;
+}
+
+/* The rows [*y0, *y1) of a texture from `base` on that target `t`'s image holds as they are: its stride and
+ * format, and its rows on the texture's. Empty for any other target. */
+static void span_target_rows(const Target *t, uint32_t base, uint32_t stride, uint32_t fmt, int h, int *y0, int *y1) {
+    const int row = (int)(stride * (fmt == 3u ? 4u : 2u)), at = (int)t->fba - (int)base;
+    *y0 = *y1 = 0;
+    if (!t->used || !t->gpu_valid || t->stride != stride || t->fmt != fmt || at % row) return;
+    const int first = at / row, end = first + (int)tgt_rows(t);
+    *y0 = first > 0 ? first : 0;
+    *y1 = end < h ? end : h;
+    if (*y1 < *y0) *y1 = *y0;
+}
+
+/* Which target's image holds each of the rows [r0, r1), into `own`. Returns 0 when one is held by none, or
+ * when something newer than an image lies there: another target's pixels that wait to be written to guest VRAM, or
+ * depth, waiting or written. */
+static int span_owners(uint32_t base, uint32_t stride, uint32_t fmt, int h, int r0, int r1, int8_t *own) {
+    const uint32_t row = stride * (fmt == 3u ? 4u : 2u);
+    memset(own + r0, -1, (size_t)(r1 - r0));
+    for (int i = 0; i < MAX_TGT; i++) {
+        int y0, y1;
+        span_target_rows(&s_tgts[i], base, stride, fmt, h, &y0, &y1);
+        if (y0 < r0) y0 = r0;
+        if (y1 > r1) y1 = r1;
+        /* Of two images with a row, the one that drew there since guest VRAM last had it. */
+        for (int y = y0; y < y1; y++)
+            if (own[y] < 0 || vram_read_meets_drawn(&s_tgts[i], base + (uint64_t)y * row, base + (uint64_t)(y + 1) * row))
+                own[y] = (int8_t)i;
+    }
+    for (int y = r0, end; y < r1; y = end) {
+        if (own[y] < 0) return 0;
+        for (end = y + 1; end < r1 && own[end] == own[y]; end++) {}
+        const uint64_t o0 = base + (uint64_t)y * row, o1 = base + (uint64_t)end * row;
+        for (int i = 0; i < MAX_TGT; i++)
+            if (i != own[y] && vram_read_meets_drawn(&s_tgts[i], o0, o1)) return 0;
+        for (int i = 0; i < MAX_DEP; i++) {
+            const DepthEnt *d = &s_deps[i];
+            uint64_t z0, z1;
+            if (!d->used) continue;
+            if (d->guest_dirty && depth_owes_span(d, 0x04000000u + (uint32_t)o0, (uint32_t)(o1 - o0))) return 0;
+            depth_guest_span(d, &d->drew, &z0, &z1);
+            if (o0 < z1 && z0 < o1 && d->zseq > s_tgts[own[y]].cseq) return 0;   /* no image takes depth (#5936) */
+        }
+    }
+    return 1;
+}
+
+/* Copy the rows [r0, r1) whose image row is not what `own`'s target holds now. */
+static int span_copy(SpanImage *p, int r0, int r1, const int8_t *own) {
+    const uint32_t row = p->stride * (p->fmt == 3u ? 4u : 2u);
+#define SPAN_CURRENT(y) (p->row[y].born == s_tgts[own[y]].born && p->row[y].wgen == s_tgts[own[y]].wgen)
+    int y = r0;
+    while (y < r1 && SPAN_CURRENT(y)) y++;
+    if (y == r1) return 1;
+    if (s_nbatch && !submit_pending()) return 0;   /* they read the image as it is */
+    if (!cmd_batch_begin(0)) return 0;
+    to_layout(s_cmd, p->img, VK_IMAGE_ASPECT_COLOR_BIT, &p->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    for (int end; y < r1; y = end) {
+        end = y + 1;
+        if (SPAN_CURRENT(y)) continue;
+        Target *t = &s_tgts[own[y]];
+        while (end < r1 && own[end] == own[y] && !SPAN_CURRENT(end)) end++;
+        to_layout(s_cmd, t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkImageCopy ic = {0};
+        ic.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ic.srcSubresource.layerCount = 1;
+        ic.dstSubresource = ic.srcSubresource;
+        ic.srcOffset.y = (y - ((int)t->fba - (int)p->base) / (int)row) * s_scale;
+        ic.dstOffset.y = y * s_scale;
+        ic.extent.width = (uint32_t)((p->stride < FB_W ? (int)p->stride : FB_W) * s_scale);
+        ic.extent.height = (uint32_t)((end - y) * s_scale);
+        ic.extent.depth = 1;
+        vkCmdCopyImage(s_cmd, t->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       p->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+        to_layout(s_cmd, t->img, VK_IMAGE_ASPECT_COLOR_BIT, &t->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        for (int k = y; k < end; k++) { p->row[k].born = t->born; p->row[k].wgen = t->wgen; }
+        s_cnt_span_copy++;
+    }
+#undef SPAN_CURRENT
+    to_layout(s_cmd, p->img, VK_IMAGE_ASPECT_COLOR_BIT, &p->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (cmd_batch_record(SR_PERF_GE_SNAPSHOT_COPY)) return 1;
+    memset(p->row, 0, sizeof p->row);
+    return 0;
+}
+
+/* The current texture, whose texel rows [s_span_r0, s_span_r1) a primitive reads and which starts in
+ * target `src`, put together from the targets' images; its first column goes to `*col`. NULL when a row is
+ * in no image of the texture's stride and format, or newer elsewhere: the caller decodes guest VRAM. The
+ * rows widen to all that the pictures read hold, so the triangles of a list copy each picture once. */
+static SpanImage *span_texture(const Target *src, uint32_t *col) {
+    const uint32_t bpp = src->fmt == 3u ? 4u : 2u, row = src->stride * bpp;
+    const uint32_t toff = vram_off(s_ge->tex_addr) - src->fba, base = src->fba + toff / row * row;
+    const int h = ge_tex_fetch_size(s_ge->tex_h);
+    *col = toff % row / bpp;
+    if (s_ge->tex_bufw != src->stride || g_ge_capture_active ||
+        *col + (uint32_t)ge_tex_fetch_size(s_ge->tex_w) > (src->stride < FB_W ? src->stride : (uint32_t)FB_W)) return NULL;
+    int r0 = s_scale > 1 ? 0 : s_span_r0, r1 = s_scale > 1 ? h : s_span_r1;   /* above 1x samples lie between centres */
+    const uint64_t o0 = base + (uint64_t)r0 * row, o1 = base + (uint64_t)r1 * row;
+    if (vram_read_meets_queued(o0, o1, 0x04000000u + (uint32_t)o0, (uint32_t)(o1 - o0)) && !submit_pending()) return NULL;
+    for (int i = 0; i < MAX_TGT; i++) {
+        int y0, y1;
+        span_target_rows(&s_tgts[i], base, src->stride, src->fmt, h, &y0, &y1);
+        if (y0 < y1 && !target_sync_cpu_writes(&s_tgts[i])) return NULL;
+    }
+    int8_t own[GE_TEX_FETCH_MAX];
+    if (!span_owners(base, src->stride, src->fmt, h, r0, r1, own)) return NULL;
+    int w0 = r0, w1 = r1;
+    for (int y = r0; y < r1; y++) {
+        int y0, y1;
+        if (y > r0 && own[y] == own[y - 1]) continue;
+        span_target_rows(&s_tgts[own[y]], base, src->stride, src->fmt, h, &y0, &y1);
+        if (y0 < w0) w0 = y0;
+        if (y1 > w1) w1 = y1;
+    }
+    if ((w0 < r0 || w1 > r1) && span_owners(base, src->stride, src->fmt, h, w0, w1, own)) { r0 = w0; r1 = w1; }
+    else if (!span_owners(base, src->stride, src->fmt, h, r0, r1, own)) return NULL;
+    SpanImage *p = span_image_for(base, src->stride, src->fmt);
+    if (!p || !span_copy(p, r0, r1, own)) return NULL;
+    s_span_r0 = r0; s_span_r1 = r1;
+    s_cnt_span_bind++;
+    return p;
+}
 
 /* Build pipeline key + push constants for the current GE state. Always succeeds. */
 /* ---- palettes of render targets read as CLUT32 (#3216) -----------------------------------
@@ -9839,14 +10079,17 @@ static void build_state(int persp, int sprite, Batch *b) {
              * It decodes guest VRAM through the view, as ge.c does, once every target's pixels the
              * view can reach are there. */
             const int view_read = (g->tex_addr & 0x00200000u) != 0u;
-            const int plain_read = src->gpu_valid && !depth_read && !nortt && !s_tex_span &&
+            const int as_image = src->gpu_valid && !depth_read && !nortt &&
                 tex_is_target_image(src->stride, src->fmt, toff);
+            uint32_t span_col = 0u;
+            SpanImage *const span_img = s_tex_span && as_image ? span_texture(src, &span_col) : NULL;
+            const int plain_read = as_image && (!s_tex_span || span_img);
             /* An 8888 target read as CLUT32 with nearest filtering both ways (#3216): the same
              * direct bind, with the palette as set 3 (pal_get). A filtered read would blend
              * palette entries, which the shader does not do: it decodes from VRAM. */
             VkDescriptorSet pset = plain_read && g->tex_fmt == 7u ? pal_get(g) : VK_NULL_HANDLE;
             if (plain_read && (g->tex_fmt == src->fmt || pset)) {
-                uint32_t pix = toff / bpp_s;
+                uint32_t pix = span_img ? span_col : toff / bpp_s;
                 /* The texture's own size and clamp bits (#2052): psp.frag clamps or wraps each texel
                  * index at them, as ge.c does, not at the image's edge. A direct bind never has mip
                  * levels, so these per-fragment LOD lanes are free (F_LODFRAG is off). */
@@ -9860,7 +10103,9 @@ static void build_state(int persp, int sprite, Batch *b) {
                     b->pc.cfg[1] |= (int32_t)(1u << 28);
                     pal_shift = (g->clut_fmt >> 2) & 0x1Fu;
                 }
-                if (src == s_cur) {
+                if (span_img) {
+                    b->dset = span_img->set[filter_variant];
+                } else if (src == s_cur) {
                     /* feedback loop: sample a snapshot copy; reuse the previous snapshot
                      * while nothing new has rendered into the target */
                     snapshot_refresh(src);
@@ -9898,7 +10143,7 @@ static void build_state(int persp, int sprite, Batch *b) {
                 }
                 /* texel coords map 1:1 onto the 512x272 image, shifted by the sub-rect */
                 b->pc.texsize[0] = (float)FB_W;
-                b->pc.texsize[1] = (float)FB_H;
+                b->pc.texsize[1] = (float)(span_img ? GE_TEX_FETCH_MAX : FB_H);
                 b->pc.texsize[2] = (float)(pix % src->stride);
                 b->pc.texsize[3] = (float)(pix / src->stride);
             } else {
@@ -9909,6 +10154,18 @@ static void build_state(int persp, int sprite, Batch *b) {
                  * targets' pixels, then the depth). */
                 uint32_t off = vram_off(g->tex_addr), span = tex_span_size(g->tex_bufw, g->tex_w, g->tex_h);
                 if (view_read) vram_view_envelope(off, span, &off, &span);
+                if (s_tex_span) {
+                    /* Only what the sampled rows need. A picture that owes rows beside them writes them back
+                     * later, which drops the decoded texture. Above 1x samples lie between pixel centres. */
+                    const uint32_t row = g->tex_bufw * bpp_s;
+                    if (as_image && row && s_scale == 1 && !depth_read) {
+                        off += (uint32_t)s_span_r0 * row;
+                        span = (uint32_t)(s_span_r1 - s_span_r0) * row;
+                    } else {
+                        s_span_r0 = 0; s_span_r1 = ge_tex_fetch_size(g->tex_h);
+                    }
+                    s_cnt_rtt_span++;
+                }
                 if (depth_read || s_tex_span) {
                     if (!hook_vram_read(0x04000000u + off, span))
                         fprintf(stderr, "gegpu: a texture read at 0x%06x could not commit the GPU's pixels or depth to "
@@ -11074,14 +11331,14 @@ static int wing_state(int persp, int sprite, int forced, Batch *b) {
  * frame buffer, whose rows 272 to 511 are the other's first. ge.c reads guest VRAM there; the image
  * bound directly clamps to its last row. Many titles declare 512 rows and read only the 272 they
  * drew, so each primitive is judged by the coordinates its pixel centres sample: one that stays on
- * the target's rows keeps the direct bind, and one that reads below them gets the whole texture
- * decoded from guest VRAM (at 1x), after the pixels and depth the GPU holds there are written
- * back. */
+ * the target's rows keeps the direct bind, and one that reads below them gets the texture put together
+ * from the pictures there (span_texture), or, where they are no such pictures, decoded from guest VRAM
+ * (at 1x) after the pixels and depth the GPU holds in the sampled rows are written back. */
 
 /* Whether batch `b` binds a render target directly and texel rows `lo` to `hi` (the coordinates at a
  * primitive's first and last pixel centres) reach a row the target does not hold, once clamped or
- * repeated at the texture's height as ge.c does. */
-static int tex_reads_below(const Batch *b, double lo, double hi) {
+ * repeated at the texture's height as ge.c does. Those rows go to [*r0, *r1). */
+static int tex_reads_below(const Batch *b, double lo, double hi, int *r0, int *r1) {
     if (!b->tsrc && !b->tsnap) return 0;
     const int h = ge_tex_fetch_size(s_ge->tex_h), rows = (int)FB_H - (int)b->pc.texsize[3];
     if (h <= rows || !isfinite(lo) || !isfinite(hi) || !(lo <= hi)) return 0;
@@ -11091,8 +11348,15 @@ static int tex_reads_below(const Batch *b, double lo, double hi) {
         last = floor(hi - 0.5);
         if (hi - 0.5 - last >= 1.0 / 16.0) last += 1.0;
     }
-    if ((s_ge->tex_wrap >> 8) & 1u) return last >= (double)rows;
-    return first - (double)h * floor(first / (double)h) + (last - first) >= (double)rows;
+    if ((s_ge->tex_wrap >> 8) & 1u) {
+        *r0 = (int)fmin(fmax(first, 0.0), h - 1.0);
+        *r1 = (int)fmin(fmax(last, 0.0), h - 1.0) + 1;
+        return last >= (double)rows;
+    }
+    const double from = first - (double)h * floor(first / (double)h), to = from + (last - first);
+    *r0 = to < (double)h ? (int)from : 0;  /* past the seam: every row */
+    *r1 = to < (double)h ? (int)to + 1 : h;
+    return to >= (double)rows;
 }
 
 /* The v coordinates a triangle's covered pixel centres can sample: v / rw is monotone along every
@@ -11128,14 +11392,14 @@ static void tri_v_range(const GeVtx *A, const GeVtx *B, const GeVtx *C, const Ba
 
 static int line_tex_reads_own_fb(void);
 
-/* Bind the whole texture, rows below the render target included, to `b`, the state of a primitive
- * that reads them (tex_reads_below): the scissor and culling of `b` stay. The primitives of one PRIM
+/* Bind the texture, rows below the render target included, to `b`, the state of a primitive that reads
+ * the rows [r0, r1) (tex_reads_below): the scissor and culling of `b` stay. The primitives of one PRIM
  * share the bind, as they share s_tri_state. Returns -1, or GEGPU_FALLBACK_TEXTURE when ge.c has to
  * draw the primitive: the texture overlaps the colour target or the depth buffer it writes, whose
  * bytes its own PRIM may change between two reads, or it runs past the end of VRAM. */
-static int tex_bind_span(int persp, int sprite, Batch *b) {
+static int tex_bind_span(int persp, int sprite, int r0, int r1, Batch *b) {
     static struct {
-        int valid, persp, sprite;
+        int valid, persp, sprite, r0, r1;   /* the texel rows the bound texture holds */
         uint32_t serial, flushgen;
         const Target *target;
         Batch batch;
@@ -11151,19 +11415,20 @@ static int tex_bind_span(int persp, int sprite, Batch *b) {
     }
     const Batch was = *b;
     if (last.valid && last.persp == persp && last.sprite == sprite && s_cur && last.target == s_cur &&
-        last.serial == ge_state_serial() && last.flushgen == s_flushgen) {
+        last.serial == ge_state_serial() && last.flushgen == s_flushgen && last.r0 <= r0 && last.r1 >= r1) {
         *b = last.batch;
     } else {
         last.valid = 0;
-        s_tri_state.valid = 0;   /* the readback may move the target its batch samples to another layout */
+        s_tri_state.valid = 0;   /* a copy or a readback may move the target its batch samples to another layout */
         s_tex_span = 1;
+        s_span_r0 = r0; s_span_r1 = r1;
         s_tmpl_ok = 0;
         state_get(persp, sprite, b);
         s_tmpl_ok = 0;
         s_tex_span = 0;
         if (!begin_target()) return GEGPU_FALLBACK_TEXTURE;
-        s_cnt_rtt_span++;
         last.valid = 1;
+        last.r0 = s_span_r0; last.r1 = s_span_r1;
         last.persp = persp;
         last.sprite = sprite;
         last.serial = ge_state_serial();
@@ -11181,8 +11446,9 @@ static int tex_bind_span(int persp, int sprite, Batch *b) {
  * the target's rows. Returns the hook's result when the GPU does not draw it (ge.c does, or a wing
  * canvas drops it), else -1. */
 static int tex_span_hook(int persp, int sprite, double lo, double hi, Batch *b) {
-    if (!tex_reads_below(b, lo, hi)) return -1;
-    const int reason = tex_bind_span(persp, sprite, b);
+    int r0, r1;
+    if (!tex_reads_below(b, lo, hi, &r0, &r1)) return -1;
+    const int reason = tex_bind_span(persp, sprite, r0, r1, b);
     if (reason < 0) return -1;
     if (s_wing_dst) { wing_drop(reason); return 1; }
     s_tri_state.valid = 0;
@@ -13212,6 +13478,7 @@ static int scale_set_copy(ScaleSet *n) {
  * eviction (depth_slot_free). */
 static void scale_set_exchange(ScaleSet *n) {
     VkImageView no_view = VK_NULL_HANDLE;   /* resolve and halving images have none */
+    span_images_release();                 /* made again at the new scale by the next read */
     SCALE_SWAP(int, s_scale, n->scale);
     SCALE_SWAP(int, s_tscale, n->tscale);
     SCALE_SWAP(int, s_ssaa, n->ssaa);
@@ -13783,8 +14050,8 @@ static int gegpu_init_parts(void) {
     VKC(vkCreateDescriptorPool(s_dev, &dpc, NULL, &s_dpool_tex));
     /* the targets' and snapshot's sets, the white set, s_dst_set, and the palettes' sets */
     VkDescriptorPoolSize dpsf = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                  FIXED_FILTER_DESCRIPTOR_SETS + 1u + PAL_SLOTS };
-    dpc.maxSets = FIXED_FILTER_DESCRIPTOR_SETS + 1u + PAL_SLOTS; dpc.pPoolSizes = &dpsf;
+                                  FIXED_FILTER_DESCRIPTOR_SETS + 1u + PAL_SLOTS + SPAN_IMAGES * TEX_FILTER_VARIANTS };
+    dpc.maxSets = dpsf.descriptorCount; dpc.pPoolSizes = &dpsf;
     dpc.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     VKC(vkCreateDescriptorPool(s_dev, &dpc, NULL, &s_dpool_fix));
 
@@ -14106,6 +14373,7 @@ static void gegpu_release(void) {
     if (s_dst_set) vkFreeDescriptorSets(s_dev, s_dpool_fix, 1, &s_dst_set);
     s_dst_set = VK_NULL_HANDLE;
     pal_release();
+    span_images_release();
     if (s_dpool_tex) vkDestroyDescriptorPool(s_dev, s_dpool_tex, NULL);
     if (s_dpool_fix) vkDestroyDescriptorPool(s_dev, s_dpool_fix, NULL);
     if (s_twin || s_cnt_twin_alloc_fail)
