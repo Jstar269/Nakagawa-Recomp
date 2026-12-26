@@ -340,7 +340,8 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
 
 # Cases whose firmware calls can stay in the firmware, with the record that says they did not: PASS only when every
 # call returned and both decoder modules were unloaded. Until a complete log has it, a call may still use the probe's
-# memory, so nothing more is sent to the PSP, `modstun` included.
+# memory, so nothing more is sent to the PSP, `modstun` included. What still happens is the end of every run: the host's
+# usbhostfs_pc is told to exit and lets go of the USB device, which is no PSPLink command.
 CAMPAIGN_CASE_RELEASE_RECORDS = {
     "vcodec-words": "vc-unload",
     "vcodec-shapes": "vc-unload",

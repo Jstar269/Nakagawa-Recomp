@@ -4343,7 +4343,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertIn("w_mbs > 0u && w_mbs <= VCW_RGB_STRIDE / 16u", csc)
         self.assertIn("h_mbs > 0u && h_mbs <= VCW_H_MBS", csc)
         self.assertIn('vcw_record_status(emulated, "vc-csc-struct", "FAIL", 0, 0u, out, 15u)', csc)
-        self.assertIn("if (!geometry_ok)", csc)
+        self.assertIn("if (!geometry_ok && !s_vcw_wedged)", csc)
         self.assertIn("out[13] = reported_w;", csc)
         self.assertIn("out[14] = reported_h;", csc)
         self.assertLess(csc.index("geometry_ok"), csc.index("VCW_OP_CSCAVC"))
@@ -4451,11 +4451,11 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                     self.assertEqual(calls[-4:], ["unload-mpegbase", "unload-avcodec", "DELETE-SEMA", "PARK"])
                 steps = calls[:-4]
                 if case == "vcodec-words":     # each kind of call, not all of them
-                    steps = [step for step in steps if step.startswith(("load", "t1", "ac", "d464", "csc-"))]
+                    steps = [step for step in steps if step.startswith(("load", "t0-init", "t1", "ac", "d480-a", "d464", "csc-"))]
                 for hang in [*steps, "unload-mpegbase", "unload-avcodec"]:
                     with self.subTest(case=case, hang=hang):
                         results, calls, succeeded = self._run_vcodec(program, case, hang, "1")
-                        # Neither the thread nor its semaphore is touched: the probe only parks.
+                        # Neither the thread, its semaphore nor the memory of the call is touched: the probe only parks.
                         self.assertEqual(calls[-2:], [hang, "PARK"])
                         self.assertNotIn("TERMINATE", calls)
                         self.assertNotIn("DELETE-SEMA", calls)
@@ -4467,9 +4467,9 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                         if stuck:
                             names = list(results)
                             after = names[names.index(stuck[-1]) + 1:-2]
-                            # Only what needs no call can follow: the input, and a picture kept before.
+                            # Only a picture kept before can follow.
                             self.assertEqual([name for name in after if results[name].status != "SKIP" and not re.fullmatch(
-                                r"vc-csc-struct|vc-d\d+-(?:input|pic|b\d-c\d\d)", name)], [])
+                                r"vc-d\d+-(?:pic|b\d-c\d\d)", name)], [])
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
     def test_the_vcodec_bytes_are_the_first_pictures(self) -> None:
@@ -4795,7 +4795,10 @@ static int sceKernelReferThreadStatus(SceUID t, SceKernelThreadInfo *i) { (void)
 static int sceKernelTerminateDeleteThread(SceUID t) { (void)t; note("TERMINATE"); s_alive = 0; return 0; }
 static int sceKernelDeleteSema(SceUID s) { (void)s; note("DELETE-SEMA"); return 0; }
 static int sceKernelWakeupThread(SceUID t) { (void)t; return 0; }
-static void sceKernelSleepThread(void) { note("PARK"); exit(0); }
+/* The memory a call can use, copied when one hangs and compared when the probe parks. */
+static void keep_memory(void);
+static int memory_changed(void);
+static void sceKernelSleepThread(void) { if (memory_changed()) note("MEMORY-CHANGED"); note("PARK"); exit(0); }
 static void sceKernelExitThread(int s) { exit(s); }
 static void sceKernelDcacheWritebackAll(void) {}
 static void sceKernelDcacheWritebackInvalidateAll(void) {}
@@ -4804,7 +4807,7 @@ static int sceKernelGetThreadCurrentPriority(void) { return 32; }
 static SceUID sceKernelCreateSema(const char *n, unsigned a, int i, int m, void *o) { (void)n; (void)a; (void)i; (void)m; (void)o; return 1; }
 static int sceKernelSignalSema(SceUID s, int n) { (void)s; s_signals += n; return 0; }
 static SceUID sceKernelCreateThread(const char *n, int (*f)(SceSize, void *), int p, int s, unsigned a, void *o) { (void)n; (void)p; (void)s; (void)a; (void)o; s_entry = f; s_alive = 1; return 2; }
-static int sceKernelStartThread(SceUID t, SceSize n, void *a) { (void)t; fprintf(stderr, "%s\n", s_step); if (strcmp(s_step, s_hang) != 0) s_entry(n, a); return 0; }
+static int sceKernelStartThread(SceUID t, SceSize n, void *a) { (void)t; fprintf(stderr, "%s\n", s_step); if (strcmp(s_step, s_hang) != 0) s_entry(n, a); else keep_memory(); return 0; }
 static int sceKernelWaitSema(SceUID s, int n, SceUInt *us) { (void)s; (void)us; if (s_signals < n) return -1; s_signals -= n; return 0; }
 static int sceKernelWaitThreadEnd(SceUID t, SceUInt *us) { (void)t; (void)us; return 0; }
 static int sceKernelDeleteThread(SceUID t) { (void)t; s_alive = 0; return 0; }
@@ -4812,6 +4815,23 @@ static int sceUtilityLoadAvModule(int m) { (void)m; return 0; }
 static int sceUtilityUnloadAvModule(int m) { (void)m; return 0; }
 """, r"""
 void __libcglue_deinit(void) {}
+static const struct { void *at; size_t size; } BLOCKS[] = {
+    {s_vcw_ctx, sizeof(s_vcw_ctx)}, {s_vcw_b2, sizeof(s_vcw_b2)}, {s_vcw_yuv, sizeof(s_vcw_yuv)},
+    {s_vcw_b3, sizeof(s_vcw_b3)}, {s_vcw_sei, sizeof(s_vcw_sei)}, {s_vcw_es, sizeof(s_vcw_es)},
+#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
+    {s_vcw_csc, sizeof(s_vcw_csc)}, {s_vcw_ac, sizeof(s_vcw_ac)}, {s_vcw_rgb, sizeof(s_vcw_rgb)},
+#endif
+};
+static unsigned char *s_kept[sizeof(BLOCKS) / sizeof(BLOCKS[0])];
+static void keep_memory(void) {
+    for (size_t i = 0; i < sizeof(BLOCKS) / sizeof(BLOCKS[0]); i++)
+        s_kept[i] = memcpy(malloc(BLOCKS[i].size), BLOCKS[i].at, BLOCKS[i].size);
+}
+static int memory_changed(void) {
+    for (size_t i = 0; i < sizeof(BLOCKS) / sizeof(BLOCKS[0]); i++)
+        if (s_kept[i] && memcmp(s_kept[i], BLOCKS[i].at, BLOCKS[i].size) != 0) return 1;
+    return 0;
+}
 int sceVideocodecOpen(uint32_t *c, int t) { (void)c; (void)t; s_decodes = 0; return s_first == -2 ? (int)0x80628002 : 0; }
 int sceVideocodecGetEDRAM(uint32_t *c, int t) { (void)c; (void)t; return 0; }
 int sceVideocodecInit(uint32_t *c, int t) { (void)c; (void)t; return 0; }

@@ -13543,7 +13543,8 @@ static void run_sas_mix(int emulated) {
 
    One bounded wait per call, the module loads and unloads included: each runs on a helper thread and the main
    thread waits at most VCW_CALL_TIMEOUT_US for it. The wait can be bounded, the call cannot be taken back: one that
-   does not return is recorded as TIMEOUT, and nothing more is called. Its helper thread, the semaphore, the context and
+   does not return is recorded as TIMEOUT, and nothing more is called or prepared: the later rows are written down as
+   SKIP, and no block a call can use is written again. Its helper thread, the semaphore, the context and
    both modules stay as they are, because the call may still use them: vc-unload is FAIL then, the probe ends its log
    with FAIL without its usual teardown and parks, the runner sends nothing more, and the PSP has to be switched off
    and on. (On boot 202 the console powered off during the reset
@@ -14088,8 +14089,10 @@ static void vcw_finish(int emulated) {
     probe_teardown(emulated);
 }
 
-/* A zeroed context and output structs; with `decode` the pointers sceMpegCreate puts there as well. */
+/* These three prepare the next call. A stuck call may still use the same memory, so they do nothing then.
+   A zeroed context and output structs; with `decode` the pointers sceMpegCreate puts there as well. */
 static void vcw_ctx_reset(int decode) {
+    if (s_vcw_wedged) return;
     memset(s_vcw_ctx, 0, sizeof(s_vcw_ctx));
     memset(s_vcw_b2, 0, sizeof(s_vcw_b2));
     memset(s_vcw_yuv, 0, sizeof(s_vcw_yuv));
@@ -14105,6 +14108,7 @@ static void vcw_ctx_reset(int decode) {
 
 /* What sceMpeg sets before SetMemory: the picture's size, 2 and 0. */
 static void vcw_ctx_size(uint32_t w_mbs) {
+    if (s_vcw_wedged) return;
     s_vcw_ctx[VCW_W(64)] = w_mbs * 16u;
     s_vcw_ctx[VCW_W(68)] = VCW_H_MBS * 16u;
     s_vcw_ctx[VCW_W(72)] = 2u;
@@ -14113,6 +14117,7 @@ static void vcw_ctx_size(uint32_t w_mbs) {
 
 /* The next Decode's input: the access unit in the elementary stream buffer, by its physical address. */
 static void vcw_ctx_input(const unsigned char *au, uint32_t size) {
+    if (s_vcw_wedged) return;
     memset(s_vcw_es, 0, sizeof(s_vcw_es));
     memcpy(s_vcw_es, au, size);
     s_vcw_ctx[VCW_W(36)] = (uint32_t)(uintptr_t)s_vcw_es & 0x0fffffffu;
@@ -14275,7 +14280,6 @@ static void vcw_csc_cells(int emulated, int have, const uint32_t *bands, unsigne
                           uint32_t h_mbs, uint32_t reported_w, uint32_t reported_h) {
     const int geometry_ok = w_mbs > 0u && w_mbs <= VCW_RGB_STRIDE / 16u &&
                             h_mbs > 0u && h_mbs <= VCW_H_MBS;
-    const int csc_ready = have && geometry_ok;
     int rc = 0;
     uint32_t us = 0;
     int ran = vcw_run(emulated, "csc-init", VCW_OP_CSCINIT, NULL, 512, NULL, NULL, &rc, &us);
@@ -14285,7 +14289,8 @@ static void vcw_csc_cells(int emulated, int have, const uint32_t *bands, unsigne
     out[1] = us;
     vcw_record(emulated, "vc-csc-init", ran, rc, out, 2u);
 
-    memset(s_vcw_csc, 0, sizeof(s_vcw_csc));
+    have = have && !s_vcw_wedged;
+    if (!s_vcw_wedged) memset(s_vcw_csc, 0, sizeof(s_vcw_csc));
     memset(out, 0, sizeof(out));
     if (have) {
         s_vcw_csc[0] = h_mbs;
@@ -14296,7 +14301,7 @@ static void vcw_csc_cells(int emulated, int have, const uint32_t *bands, unsigne
     out[12] = from;
     out[13] = reported_w;
     out[14] = reported_h;
-    if (!geometry_ok)
+    if (!geometry_ok && !s_vcw_wedged)
         vcw_record_status(emulated, "vc-csc-struct", "FAIL", 0, 0u, out, 15u);
     else
         vcw_record(emulated, "vc-csc-struct", have, 0, out, 15u);
@@ -14309,7 +14314,7 @@ static void vcw_csc_cells(int emulated, int have, const uint32_t *bands, unsigne
         const int set_ran = vcw_run(emulated, step, VCW_OP_PIXMODE, NULL, mode, NULL, NULL, &set_rc, &set_us);
         int csc_ran = 0;
         uint32_t written = 0, extent = 0, spans[4] = {0, 0, 0, 0};
-        if (set_ran && csc_ready) {
+        if (set_ran == VCW_RETURNED && have && geometry_ok) {
             memset(s_vcw_rgb, 0x5a, sizeof(s_vcw_rgb));
             sceKernelDcacheWritebackInvalidateAll();
             (void)snprintf(step, sizeof(step), "csc-m%d-avc", mode);
@@ -14368,7 +14373,7 @@ static void vcw_decode_cells(int emulated, uint32_t w_mbs, const char *tag, int 
 
     /* The input: three IDR access units, each one picture of its own sample seed. */
     memset(out, 0, sizeof(out));
-    for (unsigned k = 0; k < VCW_AUS; k++) {
+    for (unsigned k = 0; !s_vcw_wedged && k < VCW_AUS; k++) {
         s_vcw_au_size[k] = vcw_build_au(s_vcw_au[k], VCW_AU_CAP, (int)k, w_mbs, VCW_H_MBS, 200u - 80u * k,
                                         &s_vcw_shapes[0]);
         s_vcw_au_fnv[k] = s_vcw_au_size[k] ? vcw_fnv(s_vcw_au[k], s_vcw_au_size[k]) : 0u;
@@ -14382,7 +14387,7 @@ static void vcw_decode_cells(int emulated, uint32_t w_mbs, const char *tag, int 
     }
     out[8] = (uint32_t)(uintptr_t)s_vcw_es & 0x0fffffffu;
     (void)snprintf(id, sizeof(id), "vc-%s-input", tag);
-    vcw_record(emulated, id, 1, built ? 0 : -1, out, 9u);
+    vcw_record(emulated, id, !s_vcw_wedged, built ? 0 : -1, out, 9u);
 
     vcw_ctx_reset(1);
     for (unsigned s = 0; s < 4u; s++) {
@@ -14455,8 +14460,8 @@ static void vcw_audio_cells(int emulated) {
         char id[96], step[64];
         int rc = 0;
         uint32_t us = 0, out[VCW_MAX_OUT];
-        memset(s_vcw_ac, 0, sizeof(s_vcw_ac));
-        if (cells[i].fill) {
+        if (!s_vcw_wedged) memset(s_vcw_ac, 0, sizeof(s_vcw_ac));
+        if (cells[i].fill && !s_vcw_wedged) {
             const uint16_t fill = (uint16_t)cells[i].fill;
             memcpy((unsigned char *)s_vcw_ac + 40, &fill, sizeof(fill)); /* byte offset 40 */
         }
