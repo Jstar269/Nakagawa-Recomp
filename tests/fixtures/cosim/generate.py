@@ -1938,6 +1938,37 @@ def _cell_rs_tail() -> list[int]:
     ]
 
 
+def _cell_rs_frame() -> list[int]:
+    """Resume at a PC (#2172): a TAIL transfer that hands on a live frame.
+
+    `rs_unframe` frees the frame this body allocated. A generated body leaves with its own entry $sp,
+    which for `rs_unframe` is below the frame, and the drain's owed restore gives the frame back. A
+    thread resumed in `rs_unframe` whose drain forgot it returns 16 bytes too low.
+    """
+    return [
+        _i(0x09, SP, SP, -16),              # 0x00 addiu sp, sp, -16
+        _i(0x2B, SP, RA, 12),               # 0x04 sw    ra, 12(sp)
+        _j(0x02, 0x00),                     # 0x08 j     rs_unframe (patched + relocated)
+        _i(0x09, ZERO, V0, 7),              # 0x0c addiu v0, zero, 7  (slot)
+    ]
+
+
+def _cell_rs_unframe() -> list[int]:
+    """The rest of `rs_frame`: a loop that parks, then its frame's end."""
+    return [
+        _i(0x09, ZERO, T0, 3),              # 0x00 addiu t0, zero, 3
+        _i(0x09, V0, V0, 1),                # 0x04 addiu v0, v0, 1
+        _i(0x2B, A0, V0, 0x2C),             # 0x08 sw    v0, 0x2c(a0)
+        _i(0x09, T0, T0, -1),               # 0x0c addiu t0, t0, -1
+        _i(0x05, T0, ZERO, -4),             # 0x10 bne   t0, zero, 0x04
+        NOP,                                # 0x14 (slot)
+        _i(0x23, SP, RA, 12),               # 0x18 lw    ra, 12(sp)
+        _i(0x09, SP, SP, 16),               # 0x1c addiu sp, sp, 16 (not in the return slot)
+        JR_RA,                              # 0x20
+        NOP,                                # 0x24 (return slot)
+    ]
+
+
 def _cell_negpad() -> list[int]:
     """Scratch canvas for the fail-closed negative corpus.
 
@@ -2058,6 +2089,8 @@ CELLS: tuple[tuple[str, str, object], ...] = (
     ("rs_mid", "resume at a PC: the middle frame, two call sites of one callee", _cell_rs_mid),
     ("rs", "resume at a PC: three frames, a return PC that is also a loop head", _cell_rs),
     ("rs_tail", "resume at a PC: a TAIL transfer into a body that parks", _cell_rs_tail),
+    ("rs_frame", "resume at a PC: a TAIL transfer that hands on a live frame", _cell_rs_frame),
+    ("rs_unframe", "resume at a PC: the body that frees that frame", _cell_rs_unframe),
     ("negpad", "fail-closed negative corpus scratch", _cell_negpad),
     ("ret", "cosim return trampoline", _cell_ret),
     ("jal_pc_read", "jal to its own link", _cell_jal_pc_read),
@@ -2067,7 +2100,7 @@ CELLS: tuple[tuple[str, str, object], ...] = (
 # under test; the AOT/reference oracle enters its generated body directly.
 NON_ENTRY_CELLS = frozenset(
     {"link_leaf", "link_leaf_b", "ret", "negpad", "xstore", "xtailmid", "xread", "fpu_aot",
-     "rs_inner", "rs_mid",
+     "rs_inner", "rs_mid", "rs_unframe",
      "xsibmid", "xsibpiece", "xnestmid", "xnestleaf", "rarewrite_callee", "rarewrite_target", "nonlocal_mid",
      "nonlocal_exit", "lj_f", "lj_g", "lj_set", "lj_jmp", "jrlow_leaf"}
 )
@@ -2197,6 +2230,7 @@ def build_text_segment() -> bytes:
         ("rs_mid", 0x18, 0x03, "rs_inner"),
         ("rs_inner", 0x10, 0x03, "link_leaf"),
         ("rs_tail", 0x04, 0x02, "rs_inner"),
+        ("rs_frame", 0x08, 0x02, "rs_unframe"),
     ):
         struct.pack_into("<I", text, layout[cell][0] + slot, _j(opcode, layout[target][0]))
 
