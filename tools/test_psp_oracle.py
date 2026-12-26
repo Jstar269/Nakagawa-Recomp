@@ -4062,7 +4062,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
                          | {204, 206, 207, 208, 209, 213}
-                         | {275, 276, 277, 278, 279},
+                         | {275, 276, 277, 278, 279, 1275},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -15497,7 +15497,8 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         before = self.probe[:self.probe.index("#if PSP_ORACLE_CASE == GE_CASE_RASTER_BOUNDS\n")]
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
-                 "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC)\n\n"
+                 "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n\n"
                  "#include <pspdisplay.h>\n")
         self.assertEqual(before.count("#include <pspdisplay.h>"), 1)
         self.assertIn(guard, before)
@@ -16422,8 +16423,7 @@ class GeTimeProbeTests(unittest.TestCase):
         section = probe[probe.index("/* ==== GE time of the classes ge-timing did not cover"):]
         section = section[:section.index("#endif /* GE_CASE_TIME_* */")]
         for case, macro in (("ge-time-vertex", "VERTEX"), ("ge-time-texture", "TEXTURE")):
-            start = section.rindex(f"#if PSP_ORACLE_CASE == GE_CASE_TIME_{macro}\n")
-            table = section[section.index("static int gt2_run(void)", start):]
+            table = section[section.index(f"static int gt2_run_{macro.lower()}(void)"):]
             table = table[:table.index("int ok = 1;")]
             self.assertEqual(re.findall(r'\{"([^"]+)", \{', table), parse_golden.GE_TIME_CELLS[case].split())
         for case in parse_golden.GE_TIME_CELLS:
@@ -16473,7 +16473,8 @@ class XmbVramRefusalTests(unittest.TestCase):
         # The shared helper is compiled only into the ge cases that use it.
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
                  "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
-                 "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC)\n")
+                 "    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \\\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_TIME_ALL\n")
         self.assertIn(guard, self.ge)
         helper = self.ge[self.ge.index(guard):]
         helper = helper[:helper.index("#endif")]

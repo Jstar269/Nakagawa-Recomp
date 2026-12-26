@@ -3114,7 +3114,7 @@ GE_TIME_CELLS: dict[str, str] = {
     """,
     "ge-time-through": """
         c-tri-p16-c8888 tri-p16 tri-pf tri-p16-c565 tri-p16-c4444 tri-p16-uv16 tri-pf-uvf tri-p16-uv16-c8888
-        tri-pf-uvf-c8888 strip fan sprite sprite-uv16 sprite-pf-uvf point point-pf spr-2x16 tris-2x16 spr-4x16
+        tri-pf-uvf-c8888 strip thru-fan sprite sprite-uv16 sprite-pf-uvf point point-pf spr-2x16 tris-2x16 spr-4x16
         tris-4x16 spr-8x16 tris-8x16 spr-16x16 tris-16x16 spr-32x16 tris-32x16 spr-40x16 tris-40x16 spr-48x16
         tris-48x16 spr-60x16 tris-60x16 spr-80x16 tris-80x16 spr-160x16 tris-160x16 spr-480x16 tris-480x16 spr-8x128
         tris-8x128 spr-32x128 tris-32x128 spr-480x128 tris-480x128 spr-480x4 tris-480x4 spr-32x2 tris-32x2 line-1x0
@@ -3162,6 +3162,9 @@ GE_TIME_CELLS: dict[str, str] = {
         xrr-16-256x128 xrr-32-256x128 xrr-16-512x128 xrr-32-512x128 xrr-16-512x16 xrr-32-512x16
     """,
 }
+# ge-time-all (1275) runs the five in one launch, the block transfers last.
+GE_TIME_CELLS["ge-time-all"] = " ".join(
+    GE_TIME_CELLS[f"ge-time-{_part}"] for _part in ("fill", "through", "texture", "vertex", "misc"))
 for _number, (_case, _cells) in enumerate(GE_TIME_CELLS.items(), 1):
     _register_campaign_probe(
         _case, f"PSP-GE-TIME-00{_number}",

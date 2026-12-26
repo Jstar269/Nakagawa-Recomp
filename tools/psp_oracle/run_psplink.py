@@ -323,6 +323,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "ge-timing": 180,
     # ge-time-*: up to 127 cells of ten lists each, with the same risk when stopped mid-list.
     **{case: 180 for case in _parse_golden.GE_TIME_CELLS},
+    "ge-time-all": 300,                 # starts no cell after 240 s
     # hle-savedata-getsize runs four savedata dialogs, each bounded at 1200 vblanks (about 20 s).
     # Stopping it mid-dialog would leave the utility using the probe's parameter block.
     "hle-savedata-getsize": 120,

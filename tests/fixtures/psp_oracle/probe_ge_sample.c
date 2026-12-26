@@ -128,6 +128,7 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_TIME_TEXTURE 277
 #define GE_CASE_TIME_FILL 278
 #define GE_CASE_TIME_MISC 279
+#define GE_CASE_TIME_ALL 1275
 
 #if PSP_ORACLE_CASE == GE_CASE_SAMPLE
 #define HLE_CAMPAIGN_ID "ge-sample"
@@ -187,6 +188,10 @@ static volatile int s_solid_restore_pending;
 #define HLE_TEST_ID "PSP-GE-XFER-MIRROR-001"
 #define HLE_LOG "host0:/ge_transfer_mirror_log.txt"
 static volatile int s_gx_pending;
+#elif PSP_ORACLE_CASE == GE_CASE_TIME_ALL
+#define HLE_CAMPAIGN_ID "ge-time-all"
+#define HLE_TEST_ID "PSP-GE-TIME-006"
+#define HLE_LOG "host0:/ge_time_all_log.txt"
 #elif PSP_ORACLE_CASE == GE_CASE_TIME_VERTEX
 #define HLE_CAMPAIGN_ID "ge-time-vertex"
 #define HLE_TEST_ID "PSP-GE-TIME-001"
@@ -254,7 +259,8 @@ int module_stop(SceSize args, void *argp)
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \
     PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \
-    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC)
+    (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || \
+    PSP_ORACLE_CASE == GE_CASE_TIME_ALL
 
 #include <pspdisplay.h>
 
@@ -6143,7 +6149,7 @@ static int hle_run(void)
 #endif /* GE_CASE_TRANSFER_MIRROR */
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC
+#if (PSP_ORACLE_CASE >= GE_CASE_TIME_VERTEX && PSP_ORACLE_CASE <= GE_CASE_TIME_MISC) || PSP_ORACLE_CASE == GE_CASE_TIME_ALL
 
 /* ==== GE time of the classes ge-timing did not cover (PSP-GE-TIME-001 to -005, #6092) ====
  * src/rt/ge.c's GE time model charges a class PSP-GE-TIMING-001 did not measure as the nearest measured one, marked
@@ -6160,6 +6166,7 @@ static int hle_run(void)
  *                          and 5650.
  *   ge-time-misc (279)     CLUT loads by size, texture switches, transformed triangles by size with their pixels, and
  *                          last block transfers by direction, texel size and row length.
+ *   ge-time-all (1275)     -fill, -through, -texture, -vertex and -misc in one launch, with the same records.
  *
  * Method: microseconds from just before sceGeListEnQueue to the first sceGeDrawSync(1) poll that reads done, at
  * 222/111 MHz, buffers in cached RAM written back first. No GE callback is registered, so none can outlive the probe.
@@ -6171,12 +6178,14 @@ static int hle_run(void)
  * 5 CLUT entry). `setup` holds the clocks.
  *
  * Every list is queued with a GE context and waited for at most GT2_DEADLINE_US; its cell's step line is written first. After
- * one that did not end the GE is reset once and every later cell is skipped (one record `skipped`). The case draws only when no
+ * one that did not end the GE is reset once and every later cell is skipped (one record `skipped`; also after four minutes, result 0xfffffffe). The case draws only when no
  * framebuffer is scanned out (gs_scanout_refusal, the game context), writes only VRAM 0x100000 to 0x1fffff and its own
  * RAM, and puts the clocks back at the end. No SIGNAL, no flash, no stored settings. */
 
 #include <psppower.h>
 
+#define GT2_PART(c) (PSP_ORACLE_CASE == (c) || PSP_ORACLE_CASE == GE_CASE_TIME_ALL)
+#define GT2_RUN_US 240000000u       /* no new cell after this long */
 #define GT2_FB 0x00100000u
 #define GT2_ZB 0x00180000u
 #define GT2_REPS 5u
@@ -6203,6 +6212,15 @@ static uint32_t s_gt2_n, s_gt2_bus;
 #define GT2_PHYS(p) ((uint32_t)(uintptr_t)(p) & 0x0fffffffu)
 #endif
 
+/* Whether the case has run so long that no further cell may start. */
+static uint32_t s_gt2_started, s_gt2_stop = 0xffffffffu;
+static int gt2_late(void)
+{
+    if (sceKernelGetSystemTimeLow() - s_gt2_started < GT2_RUN_US) return 0;
+    s_gt2_stop = 0xfffffffeu;
+    return 1;
+}
+
 static void gt2_w(uint32_t cmd, uint32_t data)
 {
     if (s_gt2_n < GT2_LIST_WORDS) s_gt2.list[s_gt2_n++] = cmd << 24 | (data & 0x00ffffffu);
@@ -6220,7 +6238,7 @@ static void gt2_wf(uint32_t cmd, float f)
     gt2_w(cmd, gt2_bits(f) >> 8);
 }
 
-#if PSP_ORACLE_CASE == GE_CASE_TIME_TEXTURE || PSP_ORACLE_CASE == GE_CASE_TIME_MISC
+#if GT2_PART(GE_CASE_TIME_TEXTURE) || GT2_PART(GE_CASE_TIME_MISC)
 /* A guest address in two registers: low 24 bits, then bits 24 to 27 above `low` (a buffer width). */
 static void gt2_addr(uint32_t cmd, uint32_t cmd_high, uint32_t at, uint32_t low)
 {
@@ -6271,6 +6289,7 @@ static int gt2_cell(const char *name, uint32_t unit, gt2_build build, const uint
 {
     uint32_t out[15];
     int idle = 1;
+    if (gt2_late()) return 0;
     memset(out, 0, sizeof(out));
     hle_step(name);
     for (uint32_t s = 0; s < 2u && idle; s++) {
@@ -6417,7 +6436,7 @@ static void gt2_prims(uint32_t type, uint32_t vtype, uint32_t count, uint32_t pa
 #define GT2_I(fmt) ((uint32_t)(fmt) << 11)
 #define GT2_MORPH(n) (((uint32_t)(n) - 1u) << 18)
 
-#if PSP_ORACLE_CASE != GE_CASE_TIME_VERTEX
+#if PSP_ORACLE_CASE != GE_CASE_TIME_VERTEX     /* so the joined case has it too */
 /* Sprites of w x h that tile the target; two vertices each. a[0], a[1]: w, h; a[2]: texels a pixel, times 16. */
 static void gt2_at_tile(const uint32_t *a, uint32_t i, float *p)
 {
@@ -6435,7 +6454,7 @@ static uint32_t gt2_tiles(const uint32_t *a)
 #endif
 #endif
 
-#if PSP_ORACLE_CASE == GE_CASE_TIME_VERTEX || PSP_ORACLE_CASE == GE_CASE_TIME_THROUGH
+#if GT2_PART(GE_CASE_TIME_VERTEX) || GT2_PART(GE_CASE_TIME_THROUGH)
 /* Three consecutive vertices always span a triangle of about two pixels, in a list or a strip. a[1]: 1 in through mode. */
 static void gt2_at_tiny(const uint32_t *a, uint32_t i, float *p)
 {
@@ -6446,7 +6465,7 @@ static void gt2_at_tiny(const uint32_t *a, uint32_t i, float *p)
 }
 #endif
 
-#if PSP_ORACLE_CASE == GE_CASE_TIME_VERTEX
+#if GT2_PART(GE_CASE_TIME_VERTEX)
 /* a[0]: vertex type; a[1]: 0; a[2]: lights; a[3]: the lights' type register; a[4]: index pattern, 0 rising, 1 every
  * vertex once in 255, 2 four vertices over and over; a[5]: primitive */
 static uint32_t gt2_vertices(const uint32_t *a, uint32_t passes)
@@ -6503,7 +6522,7 @@ static uint32_t gt2_patches(const uint32_t *a, uint32_t passes)
     return passes;
 }
 
-static int gt2_run(void)
+static int gt2_run_vertex(void)
 {
     static const struct { const char *name; uint32_t a[6]; } cell[] = {
         {"c-pos32", {GT2_PF, 0, 0xff, 0, 0, 3}}, {"c-pos16", {GT2_P16, 0, 0xff, 0, 0, 3}},
@@ -6559,7 +6578,7 @@ static int gt2_run(void)
 }
 #endif
 
-#if PSP_ORACLE_CASE == GE_CASE_TIME_THROUGH
+#if GT2_PART(GE_CASE_TIME_THROUGH)
 /* a[0]: vertex type, a[1]: 1, a[2]: primitive type, a[3]: vertices a primitive (0: a strip or fan) */
 static uint32_t gt2_tinies(const uint32_t *a, uint32_t passes)
 {
@@ -6602,7 +6621,7 @@ static uint32_t gt2_spans(const uint32_t *a, uint32_t passes)
     return passes * use * a[0] * a[1];
 }
 
-static int gt2_run(void)
+static int gt2_run_through(void)
 {
     static const struct { const char *name; uint32_t a[4]; } tiny[] = {
         {"c-tri-p16-c8888", {GT2_THROUGH | GT2_P16 | GT2_C8888, 1, 3, 3}}, {"tri-p16", {GT2_THROUGH | GT2_P16, 1, 3, 3}},
@@ -6611,7 +6630,7 @@ static int gt2_run(void)
         {"tri-pf-uvf", {GT2_THROUGH | GT2_PF | GT2_TF, 1, 3, 3}},
         {"tri-p16-uv16-c8888", {GT2_THROUGH | GT2_P16 | GT2_T16 | GT2_C8888, 1, 3, 3}},
         {"tri-pf-uvf-c8888", {GT2_THROUGH | GT2_PF | GT2_TF | GT2_C8888, 1, 3, 3}},
-        {"strip", {GT2_THROUGH | GT2_P16 | GT2_C8888, 1, 4, 0}}, {"fan", {GT2_THROUGH | GT2_P16 | GT2_C8888, 1, 5, 0}},
+        {"strip", {GT2_THROUGH | GT2_P16 | GT2_C8888, 1, 4, 0}}, {"thru-fan", {GT2_THROUGH | GT2_P16 | GT2_C8888, 1, 5, 0}},
         {"sprite", {GT2_THROUGH | GT2_P16 | GT2_C8888, 1, 6, 2}}, {"sprite-uv16", {GT2_THROUGH | GT2_P16 | GT2_T16, 1, 6, 2}},
         {"sprite-pf-uvf", {GT2_THROUGH | GT2_PF | GT2_TF, 1, 6, 2}}, {"point", {GT2_THROUGH | GT2_P16 | GT2_C8888, 1, 0, 1}},
         {"point-pf", {GT2_THROUGH | GT2_PF | GT2_C8888, 1, 0, 1}},
@@ -6638,7 +6657,7 @@ static int gt2_run(void)
 }
 #endif
 
-#if PSP_ORACLE_CASE == GE_CASE_TIME_TEXTURE || PSP_ORACLE_CASE == GE_CASE_TIME_MISC
+#if GT2_PART(GE_CASE_TIME_TEXTURE) || GT2_PART(GE_CASE_TIME_MISC)
 /* Bind a texture: format, log2 sides, swizzle, filter word, 1 for eDRAM. */
 static void gt2_texture(uint32_t fmt, uint32_t lw, uint32_t lh, uint32_t swizzle, uint32_t filter, uint32_t vram)
 {
@@ -6654,7 +6673,7 @@ static void gt2_texture(uint32_t fmt, uint32_t lw, uint32_t lh, uint32_t swizzle
 }
 #endif
 
-#if PSP_ORACLE_CASE == GE_CASE_TIME_TEXTURE
+#if GT2_PART(GE_CASE_TIME_TEXTURE)
 /* a[0], a[1], a[2]: the tiles, a[3] format, a[4] log2 w | log2 h << 4, a[5] swizzle, a[6] filter, a[7] eDRAM */
 static uint32_t gt2_textured(const uint32_t *a, uint32_t passes)
 {
@@ -6665,7 +6684,7 @@ static uint32_t gt2_textured(const uint32_t *a, uint32_t passes)
     return passes * count / 2u * a[0] * a[1];
 }
 
-static int gt2_run(void)
+static int gt2_run_texture(void)
 {
     /* format, log2 w, log2 h, swizzle, filter, eDRAM, texels a pixel x 16 */
     static const struct { const char *name; uint16_t v[7]; } cell[] = {
@@ -6709,7 +6728,7 @@ static int gt2_run(void)
 }
 #endif
 
-#if PSP_ORACLE_CASE == GE_CASE_TIME_FILL
+#if GT2_PART(GE_CASE_TIME_FILL)
 /* a[0], a[1]: the tiles; a[2]: 0; a[3]: pixel format; a[4] to a[7]: state words */
 static uint32_t gt2_filled(const uint32_t *a, uint32_t passes)
 {
@@ -6723,7 +6742,7 @@ static uint32_t gt2_filled(const uint32_t *a, uint32_t passes)
     return passes * count / 2u * a[0] * a[1];
 }
 
-static int gt2_run(void)
+static int gt2_run_fill(void)
 {
     static const char *const format[4] = {"565", "5551", "4444", "8888"};
     static const uint8_t width[16] = {4, 8, 16, 24, 32, 33, 34, 36, 40, 47, 48, 56, 60, 63, 64, 96};
@@ -6768,7 +6787,7 @@ static int gt2_run(void)
 }
 #endif
 
-#if PSP_ORACLE_CASE == GE_CASE_TIME_MISC
+#if GT2_PART(GE_CASE_TIME_MISC)
 /* a[0]: CLUT format, a[1]: 32-byte blocks */
 static uint32_t gt2_cluts(const uint32_t *a, uint32_t passes)
 {
@@ -6830,7 +6849,7 @@ static uint32_t gt2_transfers(const uint32_t *a, uint32_t passes)
     return passes * a[3] * a[4] * (a[2] ? 4u : 2u);
 }
 
-static int gt2_run(void)
+static int gt2_run_misc(void)
 {
     static const char *const sw[6] = {"none", "flush", "tex", "tex-clut", "sync", "blend"};
     static const uint8_t block[6] = {1, 2, 4, 8, 16, 32}, size[8] = {1, 2, 4, 8, 16, 32, 64, 128};
@@ -6863,6 +6882,23 @@ static int gt2_run(void)
 }
 #endif
 
+static int gt2_run(void)
+{
+#if PSP_ORACLE_CASE == GE_CASE_TIME_FILL
+    return gt2_run_fill();
+#elif PSP_ORACLE_CASE == GE_CASE_TIME_THROUGH
+    return gt2_run_through();
+#elif PSP_ORACLE_CASE == GE_CASE_TIME_TEXTURE
+    return gt2_run_texture();
+#elif PSP_ORACLE_CASE == GE_CASE_TIME_VERTEX
+    return gt2_run_vertex();
+#elif PSP_ORACLE_CASE == GE_CASE_TIME_MISC
+    return gt2_run_misc();
+#else
+    return gt2_run_fill() && gt2_run_through() && gt2_run_texture() && gt2_run_vertex() && gt2_run_misc();
+#endif
+}
+
 static int hle_run(void)
 {
     const uint32_t refusal = gs_scanout_refusal();
@@ -6878,7 +6914,8 @@ static int hle_run(void)
     hle_record("setup", set >= 0 && s_gt2_bus == 111u ? "PASS" : "FAIL", 0u, out, 5);
     for (uint32_t i = 0; i < 512u * 512u; i++) s_gt2.tex[i] = i * 2654435761u;
     for (uint32_t i = 0; i < 1024u; i++) s_gt2.clut[i] = 0xff000000u | i * 0x010203u;
-    if (!gt2_run()) hle_record("skipped", "SKIP", 0xffffffffu, NULL, 0);     /* a list did not end */
+    s_gt2_started = sceKernelGetSystemTimeLow();
+    if (!gt2_run()) hle_record("skipped", "SKIP", s_gt2_stop, NULL, 0);     /* a list did not end, or the time is up */
     const int back = scePowerSetClockFrequency(cpu, cpu, bus);
     hle_record("clocks-back", back >= 0 ? "PASS" : "FAIL", (uint32_t)back, NULL, 0);
     return 1;
