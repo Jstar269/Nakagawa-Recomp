@@ -343,6 +343,34 @@ class TestProductionSmoke(unittest.TestCase):
         self.assertEqual(psp_header[:4], b"~PSP")
         self.assertEqual(sorted(settings), ["frames", "mode"])
 
+    def test_the_comparison_of_two_processes_reports_a_forgotten_variable(self):
+        """What the direct-state gate reads the two images for, on images made here: 128 thread records of 32
+        bytes whose last 8 are the host's, that number, a counter and an address."""
+        symbols = [(0, 128 * 32, "sched.c:s_tcb"), (4096, 4, "sched_state_thread_host_bytes"),
+                   (4104, 8, "hle.c:counter"), (4112, 8, "hle.c:pointer")]
+
+        def image(counter=7, pointer=0x7F0000001000, thread=(1, 5, 9)):
+            uid, register, host = thread
+            data = bytearray(4120)
+            struct.pack_into("<I4xQ8xQ", data, 32, uid, register, host)
+            struct.pack_into("<I", data, 4096, 8)
+            struct.pack_into("<2Q", data, 4104, counter, pointer)
+            return bytes(data)
+
+        def found(loaded, same=None, gone=()):
+            same = image(pointer=0x7F0000002000) if same is None else same
+            return display_generator.direct_image_differences(symbols, image(), same, loaded, lambda uid: uid in gone)
+
+        self.assertEqual(found(image(pointer=0x7F0000003000, thread=(1, 5, 0))), [])
+        self.assertEqual(found(image(counter=8, pointer=0x7F0000003000)), ["hle.c:counter+0"])
+        self.assertEqual(found(image(counter=8), same=image(counter=6)), [])    # a clock
+        self.assertEqual(found(image(pointer=0)), ["hle.c:pointer+0"])          # an address that is not there
+        self.assertEqual(found(image(thread=(1, 6, 9))), ["sched.c:s_tcb+40"])
+        self.assertEqual(found(image(thread=(1, 6, 9)), gone=(1,)), [])
+        for reason, names in display_generator.DIRECT_HOST_ONLY.items():
+            with self.subTest(reason=reason):
+                self.assertTrue(reason and names.split())
+
     def test_plain_elf_without_section_names_keeps_imports_as_hle_stubs(self):
         image = bytearray(build_synthetic_original_elf())
         entry = 0x08804000

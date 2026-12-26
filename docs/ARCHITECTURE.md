@@ -954,7 +954,8 @@ three forms (`TCB.park_wait`, `SrParkWait` in `src/rt/state_direct.h`):
 - the handler still has work: it wrote what its locals hold beside the thread's registers with
   `sched_park_next_block`, and its code from after the block on is a function that a restored thread
   enters too (`hle_sema_wait_restored`, `hle_delay_cb_restored`, `hle_thread_end_wait_restored`,
-  `hle_event_flag_wait_restored`, `hle_msg_pipe_restored`, `hle_sound_wait_restored`).
+  `hle_event_flag_wait_restored`, `hle_msg_pipe_restored`, `hle_sound_wait_restored`, `hle_fpl_wait_restored`,
+  `hle_vpl_wait_restored`, `hle_volatile_wait_restored`).
 
 `k_import_waits` in `src/rt/state_direct.c` lists the imports of the first and third form; the second is
 open to every held import. A thread in any other wait is refused by name. The innermost call record must have entered the import's own
@@ -1103,13 +1104,13 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Threads: states, waits, deadlines, wake results, joins, stacks | `s_tcb`, `src/rt/sched.c:278` | held (`SCHD`) |
 | Guest clock, VBLANK deadline and owed episodes, dispatch count | `src/rt/sched.c:446`, `:664`, `:1545` to `:1556`, `:1692` to `:1705`, `:2181` | held (`SCHD`) |
 | Interrupt and dispatch masks, rotation cursor, stack arena | `src/rt/sched.c:431`, `:438`, `:460` to `:463` | held (`SCHD`) |
-| Wait records of thread end and message pipe waits | `s_wait_invocations`, `src/rt/sched.c` | held (`SCHD`) |
-| Alarms, DMA channel, wait records of pools and mutexes | `s_alarms`, `src/rt/sched.c:2817`; `s_xfer_obj`, `:3854`; `s_wait_invocations` | refused |
+| Wait records of thread end, message pipe, variable pool and volatile region waits | `s_wait_invocations`, `src/rt/sched.c` | held (`SCHD`) |
+| Alarms, DMA channel, wait records of mutexes | `s_alarms`, `src/rt/sched.c:2817`; `s_xfer_obj`, `:3854`; `s_wait_invocations` | refused |
 | Nested host-to-guest calls | `s_frames`, `src/rt/nested_frames.c:52` | refused |
-| Object identifiers and the user partition | `s_uid`, `src/rt/hle.c:335`; `s_heap`, `:353`; `s_blocks`, `:424`; `s_free_blocks`, `:467` | held (`KERN`) |
+| Object identifiers, the user partition with its blocks and gaps, the program's SDK version | `s_uid`, `s_heap`, `s_blocks`, `s_free_blocks` and `g_sdk_version`, `src/rt/hle.c` | held (`KERN`); a load under another `SR_ALLOC_MAX` is refused |
 | Semaphores, event flags and message pipes, with their waiters | `s_sync_chunks`, `s_evf_waiters` and `s_msg_pipes`, `src/rt/hle.c`; `s_sema_waiters`, `src/rt/hle_kernel_sync.c` | held (`SYNC`) |
 | Mutexes, lightweight mutexes, mailboxes | `s_mbx_table`, `src/rt/hle.c:4181`; `s_mutexes`, `:4309`; waiters, `src/rt/hle_kernel_sync.c:1329`, `:1799` | refused |
-| Memory pools and blocks, thread-local pools, the volatile lock | `s_fpl_table`, `src/rt/hle.c:2476`; `s_memory_blocks`, `src/rt/hle_kernel_memory.c:15`; `s_tlspls`, `:1172`; `s_volatile_locked`, `:1448` | refused |
+| Fixed, variable and thread-local pools, memory blocks, the volatile region's lock, with their waiters | `s_fpl_table` and `s_vpl_table`, `src/rt/hle.c`; `s_memory_blocks`, `s_tlspls` and `s_volatile_locked`, `src/rt/hle_kernel_memory.c` | held (`POOL`) |
 | Callbacks, and the one named for the program's exit | `s_callbacks`, `src/rt/hle.c`; `s_exit_cb_uid`, `src/rt/hle_kernel_module.c` | held (`CALB`); refused while one is running |
 | VTimers, interrupt handlers | `s_vtimers`, `src/rt/hle.c:3395`; `g_vbl`, `src/rt/hle_kernel_interrupt.c:109` | refused |
 | Loaded modules, their images and export links | `s_loaded_modules`, `src/rt/hle.c:2622`; `s_late_imports`, `:156` | refused |
@@ -1141,7 +1142,7 @@ can be taken once the row is held: a request waits up to 60 VBLANKs for that mom
 | Message pipes | the ring of each pipe, its waiters and a reserved hand-over | held | always |
 | Event flags | the object table and the waiters' records | held | always |
 | Mutexes, lightweight mutexes, mailboxes | their tables and waiter lists | to do | always |
-| Memory blocks and pools | block records; the pools' maps and waiters | to do | always |
+| Memory blocks and pools | block records; the pools' maps and waiters | held | always |
 | Open files, seeks, polls | descriptor kind, path, position; a host file, archive member or decrypting reader to open again | to do | when no disc read is on the host worker |
 | Asynchronous reads | the request: operation, order, result, callback | to do | the same |
 | UMD state | drive state, callback, change permission | to do | always |
@@ -1180,10 +1181,11 @@ sets anything again (`SR_DIRECT_STATE_IMAGE`): only addresses, host clocks and t
 the generator lists with a reason may differ. What it cannot see is state on the host's heap, such as a message pipe's
 bytes; only the guest shows that. A new row's walk therefore needs guest code that makes its state matter. Where no
 guest can, a native test enters the restored half of the handler itself
-(`test_direct_state_goes_on_with_a_moved_pipe_call`).
+(`test_direct_state_goes_on_with_a_moved_pipe_call` and `..._a_queued_vpl_call`).
 
-The gate saves at three points in every run and at about fifty in the full tier: `NK_TEST_TIER=full`, or without that
-variable a nightly or manual hosted run. The full tier also requires a thread saved inside each blocking call.
+The gate saves at three points in every run and at about seventy in the full tier: `NK_TEST_TIER=full`, or without that
+variable a nightly or manual hosted run. The full tier takes a state inside each call a thread can be interrupted in
+(`SR_DIRECT_STATE_INSIDE`).
 
 ### HLE boundary
 

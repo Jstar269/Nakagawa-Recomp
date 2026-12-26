@@ -22,7 +22,7 @@
  *   - Host state the exporters do not hold is changed only by imports. So the mode notes every
  *     import from the first instruction on, and a program that has called one outside the list in
  *     state_direct.c, whose handlers touch nothing but exported state, is refused by that import's
- *     name. A decoder, an open file, a memory pool: each refuses until it has an exporter.
+ *     name. A decoder, an open file, a mutex: each refuses until it has an exporter.
  *   - A setting that decides what a held import does (SR_GE_TIMING, the software GE's bisecting
  *     switches, the clock's slice) is held too, and a load under another one is refused by name.
  *   - A load checks the whole file first, then each segment, then that each segment saves back to
@@ -119,6 +119,10 @@ typedef enum SrParkWait {
     SR_PARK_JOIN,     /* sceKernelWaitThreadEnd[CB]: hle_thread_end_wait_restored */
     SR_PARK_EVF,      /* sceKernelWaitEventFlag[CB]: hle_event_flag_wait_restored */
     SR_PARK_PIPE,     /* sceKernelSendMsgPipe[CB], sceKernelReceiveMsgPipe[CB]: hle_msg_pipe_restored */
+    SR_PARK_FPL,      /* sceKernelAllocateFpl[CB]: hle_fpl_wait_restored */
+    SR_PARK_VPL,      /* sceKernelAllocateVpl[CB]: hle_vpl_wait_restored */
+    SR_PARK_VPL_GRANTED, /* that call's memory went to others, who run; words[1] is its wait record */
+    SR_PARK_VOLATILE, /* sceKernelVolatileMemLock: hle_volatile_wait_restored */
     SR_PARK_SOUND,    /* a blocking sound output: hle_sound_wait_restored */
     SR_PARK_PIPE_MOVED, /* a pipe's bytes have moved and a thread that woke runs: the same */
 } SrParkWait;
@@ -186,14 +190,13 @@ uint32_t sched_preempt_answer(uint32_t answer);
 void sched_preempt_parked(SrParkWait kind, uint64_t word0, uint64_t word1);
 /* sched_delay_current as `kind`'s block. */
 void sched_delay_parked(uint64_t usec, SrParkWait kind, uint64_t word0, uint64_t word1);
-/* The one object policy (SrWaitDetach) whose table a segment holds: a wait record with another is
- * refused. Set before the first save or load. */
-extern SrWaitDetach sr_sched_state_detach;
+/* The object policies (SrWaitDetach) whose tables a segment holds, NULL at the end: a wait record with
+ * another is refused, and one is saved as its place here. Set before the first save or load. */
+extern const SrWaitDetach *sr_sched_state_detach;
 
 /* ---- the other subsystems ------------------------------------------------------------------- */
 
-/* hle.c: object identifiers. Quiet while the program has taken nothing from the user partition. */
-int hle_kernel_state_quiet(char *why, size_t cap);
+/* hle.c: object identifiers and the user partition. */
 void hle_kernel_state_walk(SrStateIo *io);
 /* hle.c: set the HLE up now, not at the first import; an import's name, or NULL. */
 void sr_hle_init(void);
@@ -212,6 +215,13 @@ uint32_t hle_msg_pipe_restored(CpuState *s, int is_send, int is_cb);
 int hle_msg_pipe_detach(SrWaitHandle invocation, uint32_t object);
 /* hle_kernel_thread.c: the rest of sceKernelDelayThreadCB and sceKernelDelaySysClockThreadCB. */
 uint32_t hle_delay_cb_restored(void);
+/* hle_kernel_memory.c: the pools, the memory blocks and the volatile region's lock, and their waits. */
+void hle_pool_state_walk(SrStateIo *io);
+uint32_t hle_fpl_wait_restored(CpuState *s, int is_cb);
+uint32_t hle_vpl_wait_restored(CpuState *s, int is_cb);
+uint32_t hle_volatile_wait_restored(void);
+int hle_vpl_detach(SrWaitHandle invocation, uint32_t uid);
+int hle_volatile_detach(SrWaitHandle invocation, uint32_t object);
 /* hle_audio.c: the sound channels and the guest's mixer (SAS); possible: 0 and the name of what is on
  * that no segment holds. And the rest of a blocking output. */
 void hle_sound_state_walk(SrStateIo *io);

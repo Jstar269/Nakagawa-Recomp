@@ -358,12 +358,6 @@ uint32_t sr_alloc_uid(void) {
     return uid;
 }
 
-/* Direct save states (state_direct.h). Every kernel object takes its id here. Those the program may
- * use before a state is taken are the scheduler's threads; the others' imports refuse the state. */
-void hle_kernel_state_walk(SrStateIo *io) {
-    SR_STATE_FIELD(io, s_uid);
-    SR_STATE_FIELD(io, s_io_dispatch_epoch);   /* every import counts; asynchronous I/O reads it */
-}
 
 /* User-partition bump allocator. The kernel hands the game one user partition; the first
  * sceKernelAllocPartitionMemory Low block sits immediately after the loaded module (like
@@ -448,11 +442,6 @@ void user_partition_init(void) {
 }
 Block s_blocks[HLE_MAX_PARTITION_BLOCKS];
 
-int hle_kernel_state_quiet(char *why, size_t cap) {
-    if (!s_heap) return 1;
-    snprintf(why, cap, "user partition: memory was allocated, and its block table has no exporter");
-    return 0;
-}
 
 /* Guest thread stacks are carved by the scheduler from a descending arena that ends at
  * 0x0a000000, the top of the PSP user-RAM span this partition also covers (the runtime's
@@ -497,6 +486,37 @@ static int sr_user_partition_overlaps(uint32_t base, uint32_t end) {
 }
 FreeBlock s_free_blocks[HLE_MAX_FREE_BLOCKS];
 int s_nfree_blocks = 0;
+
+/* Direct save states (state_direct.h): the object ids, and the user partition with its blocks. The
+ * tables are held whole: what an entry past the end still says is part of the comparison of a loaded
+ * process with the one that saved. */
+static uint32_t alloc_max_request(void);
+void hle_kernel_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_uid);   /* first: the gate reads it there */
+    SR_STATE_FIELD(io, s_io_dispatch_epoch);   /* every import counts; asynchronous I/O reads it */
+    SR_STATE_FIELD(io, g_sdk_version);
+    uint32_t most = alloc_max_request();   /* a setting that decides what an allocation answers */
+    SR_STATE_FIELD(io, most);
+    if (!io->failed && most != alloc_max_request())
+        sr_state_fail(io, "SR_ALLOC_MAX is 0x%x, the state's is 0x%x", alloc_max_request(), most);
+    uint8_t begun = s_heap != 0u;
+    SR_STATE_FIELD(io, begun);
+    if (io->failed) return;
+    if (io->loading && begun) user_partition_init();   /* its hooks in the scheduler */
+    if (!begun) return;
+    SR_STATE_FIELD(io, s_heap);
+    SR_STATE_FIELD(io, s_part_top);
+    SR_STATE_FIELD(io, s_heap_base);
+    SR_STATE_FIELD(io, s_heap_last_bump);
+    SR_STATE_FIELD(io, sr_last_alloc_addr);
+    SR_STATE_FIELD(io, s_nblocks);
+    SR_STATE_FIELD(io, s_blocks);
+    SR_STATE_FIELD(io, s_nfree_blocks);
+    SR_STATE_FIELD(io, s_free_blocks);
+    if (!io->failed && (s_heap == 0u || s_heap_base > s_heap || s_nblocks < 0 || s_nblocks > HLE_MAX_PARTITION_BLOCKS ||
+                        s_nfree_blocks < 0 || s_nfree_blocks > HLE_MAX_FREE_BLOCKS))
+        sr_state_fail(io, "the user partition's bounds or counts are not one's");
+}
 
 static void free_list_insert_sorted(uint32_t addr, uint32_t size) {
     /* Insert [addr, addr+size) into s_free_blocks sorted by addr and coalesce
@@ -629,18 +649,21 @@ static uint32_t s_alloc_max_req = 0;
 #ifdef SR_HLE_THREAD_SELFTEST
 void sr_hle_test_alloc_env_reset(void) { s_alloc_guard = -1; s_alloc_max_req = 0; }
 #endif
-
-uint32_t alloc_block(uint32_t size) {
-    if (s_alloc_guard < 0)
-        s_alloc_guard = getenv("SR_ALLOC_GUARD") ? (getenv("SR_ALLOC_GUARD")[0] != '0' ? 1 : 0) : 1;
-    const int guard = s_alloc_guard;
+static uint32_t alloc_max_request(void) {
     if (!s_alloc_max_req) {
         const char *em = getenv("SR_ALLOC_MAX");
         /* Retail requests 0x01340000 bytes for UserSbrk. Partition bounds are
          * the default authority; SR_ALLOC_MAX is only an optional stricter cap. */
         s_alloc_max_req = em ? (uint32_t)strtoul(em, NULL, 16) : 0xFFFFFFFFu;
     }
-    const uint32_t max_req = s_alloc_max_req;
+    return s_alloc_max_req;
+}
+
+uint32_t alloc_block(uint32_t size) {
+    if (s_alloc_guard < 0)
+        s_alloc_guard = getenv("SR_ALLOC_GUARD") ? (getenv("SR_ALLOC_GUARD")[0] != '0' ? 1 : 0) : 1;
+    const int guard = s_alloc_guard;
+    const uint32_t max_req = alloc_max_request();
     user_partition_init();
 
     if (size == 0 || size > max_req) {

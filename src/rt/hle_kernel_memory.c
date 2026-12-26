@@ -11,6 +11,7 @@
  * Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the pools and their waits (#2146) */
 
 HleMemoryBlock s_memory_blocks[HLE_MAX_MEMORY_BLOCKS];
 
@@ -541,6 +542,91 @@ static uint32_t h_TryAllocateFpl(CpuState *s) {
     return 0;
 }
 
+/* The wait of sceKernelAllocateFpl[CB] once the thread is queued. `restored`: a direct save state put
+ * the thread back inside the block, which has just ended. */
+static uint32_t fpl_wait(CpuState *s, uint64_t end_time, int is_cb, int restored) {
+    const uint32_t uid = A0, out = A1, toptr = A2;
+    const uint32_t cur_thid = sched_current_uid();
+    FplPool *p = fpl_lookup(uid);
+    uint32_t addr = 0;
+    for (;;) {
+        int timed_out = 0;
+        if (restored) {
+            uint64_t words[SR_PARK_WORDS];
+            timed_out = sched_finish_parked_block(toptr != 0u, words);
+            end_time = words[0];
+            restored = 0;
+        } else {
+            if (is_cb && sr_thread_has_pending_callbacks(cur_thid)) {
+                sr_thread_dispatch_callbacks();
+                p = fpl_lookup(uid);
+                if (!p) return SCE_KERNEL_ERROR_WAIT_DELETE;
+                sched_vtime_refresh();
+                /* A FreeFpl made while the callbacks ran picked this thread and dequeued it, but its
+                 * wake found the thread running, not parked: take the freed block now, or go back to
+                 * the head of the queue, rather than park with no entry for any FreeFpl to wake. */
+                if (!fpl_waiter_queued(p, cur_thid)) {
+                    if (fpl_try_allocate_internal(p, &addr) == 0) {
+                        if (out) MEM_W32(out, addr);
+                        if (toptr) {
+                            uint64_t now = sched_vtime_us();
+                            MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
+                        }
+                        return 0;
+                    }
+                    fpl_requeue_waiter_head(p, cur_thid);
+                }
+                continue;
+            }
+
+            /* PSP-B3-01: FPL waits report waitType 7 */
+            sched_set_current_wait_kind(7);
+
+            uint32_t remaining = 0u;
+            if (toptr) {
+                sched_vtime_refresh();
+                uint64_t now = sched_vtime_us();
+                if (now >= end_time) {
+                    p = fpl_lookup(uid);
+                    if (p) fpl_remove_waiter(p, cur_thid);
+                    MEM_W32(toptr, 0u);
+                    return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+                }
+                remaining = (uint32_t)(end_time - now);
+            }
+            if (is_cb) sched_set_current_cb_wait(1);
+            sched_park_next_block(SR_PARK_FPL, end_time, 0u);
+            if (toptr) timed_out = sched_block_on_timeout(uid, remaining);
+            else sched_block_on(uid);
+        }
+        if (is_cb) sched_set_current_cb_wait(0);
+
+        uint32_t woken = 0;
+        if (sched_take_wake_result(&woken)) return fpl_wait_ended(uid, cur_thid, woken);
+
+        p = fpl_lookup(uid);
+        if (!p) return SCE_KERNEL_ERROR_WAIT_DELETE;
+
+        if (fpl_try_allocate_internal(p, &addr) == 0) {
+            if (out) MEM_W32(out, addr);
+            if (toptr) {
+                sched_vtime_refresh();
+                uint64_t now = sched_vtime_us();
+                MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
+            }
+            return 0;
+        }
+
+        if (timed_out) {
+            fpl_remove_waiter(p, cur_thid);
+            MEM_W32(toptr, 0u);
+            return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+        }
+        fpl_requeue_waiter_head(p, cur_thid);
+    }
+}
+uint32_t hle_fpl_wait_restored(CpuState *s, int is_cb) { return fpl_wait(s, 0u, is_cb, 1); }
+
 /* sceKernelAllocateFpl / ...CB are the BLOCKING allocate forms, so unlike
  * sceKernelTryAllocateFpl they are subject to the interrupt/dispatch context rule.
  * waits.expected puts the context decision ahead of the FPL object lookup: a bad
@@ -557,7 +643,6 @@ static uint32_t allocate_fpl_common(CpuState *s, int is_cb) {
     if (out && !sr_guest_span_writable(out, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
 
     uint64_t end_time = 0;
-    int has_timeout = 0;
     if (toptr) {
         if (!sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
         uint32_t usec = MEM_R32(toptr);
@@ -571,7 +656,6 @@ static uint32_t allocate_fpl_common(CpuState *s, int is_cb) {
         }
         sched_vtime_refresh();
         end_time = sched_vtime_deadline_after((uint64_t)usec);
-        has_timeout = 1;
     }
 
     uint32_t addr = 0;
@@ -588,85 +672,7 @@ static uint32_t allocate_fpl_common(CpuState *s, int is_cb) {
 
     if (!fpl_enqueue_waiter(p, cur_thid)) return 0x80020190u; /* SCE_KERNEL_ERROR_NO_MEMORY */
 
-    for (;;) {
-        if (is_cb && sr_thread_has_pending_callbacks(cur_thid)) {
-            sr_thread_dispatch_callbacks();
-            p = fpl_lookup(uid);
-            if (!p) return SCE_KERNEL_ERROR_WAIT_DELETE;
-            sched_vtime_refresh();
-            /* A FreeFpl made while the callbacks ran picked this thread and dequeued it, but its
-             * wake found the thread running, not parked: take the freed block now, or go back to
-             * the head of the queue, rather than park with no entry for any FreeFpl to wake. */
-            if (!fpl_waiter_queued(p, cur_thid)) {
-                if (fpl_try_allocate_internal(p, &addr) == 0) {
-                    if (out) MEM_W32(out, addr);
-                    if (has_timeout) {
-                        uint64_t now = sched_vtime_us();
-                        MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
-                    }
-                    return 0;
-                }
-                fpl_requeue_waiter_head(p, cur_thid);
-            }
-            continue;
-        }
-
-        /* PSP-B3-01: FPL waits report waitType 7 */
-        sched_set_current_wait_kind(7);
-
-        if (has_timeout) {
-            sched_vtime_refresh();
-            uint64_t now = sched_vtime_us();
-            if (now >= end_time) {
-                p = fpl_lookup(uid);
-                if (p) fpl_remove_waiter(p, cur_thid);
-                MEM_W32(toptr, 0u);
-                return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
-            }
-            uint32_t remaining = (uint32_t)(end_time - now);
-            if (is_cb) sched_set_current_cb_wait(1);
-            int timed_out = sched_block_on_timeout(uid, remaining);
-            if (is_cb) sched_set_current_cb_wait(0);
-
-            uint32_t woken = 0;
-            if (sched_take_wake_result(&woken)) return fpl_wait_ended(uid, cur_thid, woken);
-
-            p = fpl_lookup(uid);
-            if (!p) return SCE_KERNEL_ERROR_WAIT_DELETE;
-
-            if (fpl_try_allocate_internal(p, &addr) == 0) {
-                if (out) MEM_W32(out, addr);
-                sched_vtime_refresh();
-                now = sched_vtime_us();
-                uint32_t rem = (now < end_time) ? (uint32_t)(end_time - now) : 0u;
-                MEM_W32(toptr, rem);
-                return 0;
-            }
-
-            if (timed_out) {
-                fpl_remove_waiter(p, cur_thid);
-                MEM_W32(toptr, 0u);
-                return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
-            }
-            fpl_requeue_waiter_head(p, cur_thid);
-        } else {
-            if (is_cb) sched_set_current_cb_wait(1);
-            sched_block_on(uid);
-            if (is_cb) sched_set_current_cb_wait(0);
-
-            uint32_t woken = 0;
-            if (sched_take_wake_result(&woken)) return fpl_wait_ended(uid, cur_thid, woken);
-
-            p = fpl_lookup(uid);
-            if (!p) return SCE_KERNEL_ERROR_WAIT_DELETE;
-
-            if (fpl_try_allocate_internal(p, &addr) == 0) {
-                if (out) MEM_W32(out, addr);
-                return 0;
-            }
-            fpl_requeue_waiter_head(p, cur_thid);
-        }
-    }
+    return fpl_wait(s, end_time, is_cb, 0);
 }
 
 static uint32_t h_AllocateFpl(CpuState *s) {
@@ -694,7 +700,7 @@ static uint32_t h_DeleteFpl(CpuState *s) {
     }
     if (sched_count_waiters(uid)) {
         sched_wake_with_result(uid, SCE_KERNEL_ERROR_WAIT_DELETE);
-        sched_preempt();
+        return sched_preempt_answer(0u);
     }
     return 0;
 }
@@ -730,7 +736,7 @@ static uint32_t h_FreeFpl(CpuState *s) {
         }
         p->nwaiters--;
         sched_wake_one_object_waiter(uid, next_thread);
-        sched_preempt();
+        return sched_preempt_answer(0u);
     }
     return 0;
 }
@@ -966,7 +972,7 @@ static int vpl_grant_waiters(VplPool *p, SrWaitHandle executing) {
 /* The wait can leave the queue without receiving a block. If it already owns
  * a reservation but its syscall never consumes it, return that block too.
  * Detach can run during thread teardown, so only its caller may preempt. */
-static int vpl_detach_wait(SrWaitHandle invocation, uint32_t uid) {
+int hle_vpl_detach(SrWaitHandle invocation, uint32_t uid) {
     VplPool *p = vpl_lookup(uid);
     if (!p) return 0;
     for (int i = 0; i < p->nwaiters; ++i) {
@@ -994,6 +1000,82 @@ static uint32_t h_TryAllocateVpl(CpuState *s) {
     return 0;
 }
 
+/* The wait of sceKernelAllocateVpl[CB] once its record stands. `restored`: a direct save state put the
+ * thread back inside the block, which has just ended, or before it, where others had been given memory. */
+static uint32_t vpl_wait(CpuState *s, SrWaitHandle invocation, uint64_t end_time, int is_cb, int restored) {
+    const uint32_t uid = A0, out = A2, toptr = A3;
+    const uint32_t cur_thid = sched_current_uid();
+    VplPool *p;
+    uint32_t result;
+    int timed_out = 0;
+    if (restored) {
+        uint64_t words[SR_PARK_WORDS];
+        if (sched_parked_wait() == SR_PARK_VPL_GRANTED) {
+            (void)sched_finish_parked_block(0, words);
+            invocation = words[1];
+        } else {
+            timed_out = sched_finish_parked_wait_block(toptr != 0u, words, &invocation);
+        }
+        end_time = words[0];
+    }
+    for (;;) {
+        if (sched_wait_take_result(invocation, &result)) break;
+        if (timed_out) {
+            result = SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+            break;
+        }
+        if (is_cb && sr_thread_has_pending_callbacks(cur_thid)) {
+            sched_wait_callback(invocation, 1);
+            sr_thread_dispatch_callbacks();
+            sched_wait_callback(invocation, 0);
+            p = vpl_lookup(uid);
+            sched_vtime_refresh();
+            if (p && (!toptr || sched_vtime_us() < end_time) &&
+                vpl_grant_waiters(p, invocation)) sched_preempt_parked(SR_PARK_VPL_GRANTED, end_time, invocation);
+            continue;
+        }
+
+        uint32_t remaining = 0u;
+        if (toptr) {
+            sched_vtime_refresh();
+            uint64_t now = sched_vtime_us();
+            if (now >= end_time) {
+                result = SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+                break;
+            }
+            remaining = (uint32_t)(end_time - now);
+        }
+        sched_set_current_wait_kind(6); /* PSP waitType 6 = VPL. */
+        sched_park_next_block(SR_PARK_VPL, end_time, 0u);
+        timed_out = sched_wait_block(invocation, remaining, toptr != 0u);
+    }
+
+    if (result == 0u) {
+        p = vpl_lookup(uid);
+        int index = p ? vpl_reservation_index(p, invocation) : -1;
+        if (index < 0) {
+            result = SCE_KERNEL_ERROR_WAIT_DELETE;
+        } else if ((out && !sr_guest_span_writable(out, 4u)) ||
+                   (toptr && !sr_guest_span_writable(toptr, 4u))) {
+            result = SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+        } else {
+            const uint32_t addr = p->allocs[index].addr;
+            p->allocs[index].reservation = 0u;
+            if (out) MEM_W32(out, addr);
+            if (toptr) {
+                sched_vtime_refresh();
+                uint64_t now = sched_vtime_us();
+                MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
+            }
+        }
+    } else if (result == SCE_KERNEL_ERROR_WAIT_TIMEOUT && toptr) {
+        if (sr_guest_span_writable(toptr, 4u)) MEM_W32(toptr, 0u);
+        else result = SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+    }
+    return sched_wait_finish(invocation) ? sched_preempt_answer(result) : result;
+}
+uint32_t hle_vpl_wait_restored(CpuState *s, int is_cb) { return vpl_wait(s, 0u, 0u, is_cb, 1); }
+
 static uint32_t allocate_vpl_common(CpuState *s, int is_cb) {
     if (!sched_wait_permitted()) return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
 
@@ -1004,7 +1086,6 @@ static uint32_t allocate_vpl_common(CpuState *s, int is_cb) {
     if (out && !sr_guest_span_writable(out, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
 
     uint64_t end_time = 0;
-    int has_timeout = 0;
     if (toptr) {
         if (!sr_guest_span_writable(toptr, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
         uint32_t usec = MEM_R32(toptr);
@@ -1018,7 +1099,6 @@ static uint32_t allocate_vpl_common(CpuState *s, int is_cb) {
         }
         sched_vtime_refresh();
         end_time = sched_vtime_deadline_after((uint64_t)usec);
-        has_timeout = 1;
     }
 
     uint32_t addr = 0;
@@ -1030,72 +1110,16 @@ static uint32_t allocate_vpl_common(CpuState *s, int is_cb) {
     uint32_t cur_thid = sched_current_uid();
     if (cur_thid == 0) return VPL_EXHAUSTED;
     if (p->nwaiters >= VPL_MAX_WAITERS) return HLE_KERNEL_ERROR_NO_MEMORY;
-    SrWaitHandle invocation = sched_wait_begin(uid, end_time, is_cb, vpl_detach_wait);
+    SrWaitHandle invocation = sched_wait_begin(uid, end_time, is_cb, hle_vpl_detach);
     if (!invocation) return HLE_KERNEL_ERROR_NO_MEMORY;
     p->waiters[p->nwaiters++] = (VplWaiter){invocation, request};
     /* A stronger arrival can already be eligible with free bytes beside a
      * non-fitting lower-priority wait (PSPAutotests PRIORITY / whole).
      * Keep the callback-first path when there is a callback to dispatch. */
     if ((!is_cb || !sr_thread_has_pending_callbacks(cur_thid)) &&
-        vpl_grant_waiters(p, invocation)) sched_preempt();
+        vpl_grant_waiters(p, invocation)) sched_preempt_parked(SR_PARK_VPL_GRANTED, end_time, invocation);
 
-    uint32_t result;
-    int timed_out = 0;
-    for (;;) {
-        if (sched_wait_take_result(invocation, &result)) break;
-        if (timed_out) {
-            result = SCE_KERNEL_ERROR_WAIT_TIMEOUT;
-            break;
-        }
-        if (is_cb && sr_thread_has_pending_callbacks(cur_thid)) {
-            sched_wait_callback(invocation, 1);
-            sr_thread_dispatch_callbacks();
-            sched_wait_callback(invocation, 0);
-            p = vpl_lookup(uid);
-            sched_vtime_refresh();
-            if (p && (!has_timeout || sched_vtime_us() < end_time) &&
-                vpl_grant_waiters(p, invocation)) sched_preempt();
-            continue;
-        }
-
-        uint32_t remaining = 0u;
-        if (has_timeout) {
-            sched_vtime_refresh();
-            uint64_t now = sched_vtime_us();
-            if (now >= end_time) {
-                result = SCE_KERNEL_ERROR_WAIT_TIMEOUT;
-                break;
-            }
-            remaining = (uint32_t)(end_time - now);
-        }
-        sched_set_current_wait_kind(6); /* PSP waitType 6 = VPL. */
-        timed_out = sched_wait_block(invocation, remaining, has_timeout);
-    }
-
-    if (result == 0u) {
-        p = vpl_lookup(uid);
-        int index = p ? vpl_reservation_index(p, invocation) : -1;
-        if (index < 0) {
-            result = SCE_KERNEL_ERROR_WAIT_DELETE;
-        } else if ((out && !sr_guest_span_writable(out, 4u)) ||
-                   (toptr && !sr_guest_span_writable(toptr, 4u))) {
-            result = SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-        } else {
-            addr = p->allocs[index].addr;
-            p->allocs[index].reservation = 0u;
-            if (out) MEM_W32(out, addr);
-            if (has_timeout) {
-                sched_vtime_refresh();
-                uint64_t now = sched_vtime_us();
-                MEM_W32(toptr, now < end_time ? (uint32_t)(end_time - now) : 0u);
-            }
-        }
-    } else if (result == SCE_KERNEL_ERROR_WAIT_TIMEOUT && has_timeout) {
-        if (sr_guest_span_writable(toptr, 4u)) MEM_W32(toptr, 0u);
-        else result = SCE_KERNEL_ERROR_ILLEGAL_ADDR;
-    }
-    if (sched_wait_finish(invocation)) sched_preempt();
-    return result;
+    return vpl_wait(s, invocation, end_time, is_cb, 0);
 }
 
 static uint32_t h_AllocateVpl(CpuState *s) {
@@ -1113,8 +1137,7 @@ static uint32_t h_FreeVpl(CpuState *s) {
     for (int i = 0; i < p->nallocs; ++i) {
         if (p->allocs[i].addr != addr || p->allocs[i].reservation) continue;
         vpl_free_allocation(p, i);
-        if (vpl_grant_waiters(p, 0u)) sched_preempt();
-        return 0;
+        return vpl_grant_waiters(p, 0u) ? sched_preempt_answer(0u) : 0u;
     }
     return SCE_KERNEL_ERROR_UNKNOWN_VPLID;
 }
@@ -1129,8 +1152,7 @@ static uint32_t h_DeleteVpl(CpuState *s) {
     const uint32_t rc = free_block(block_uid); /* exactly once; unknown/double delete frees nothing */
     int parked = sched_count_waiters(uid);
     sched_wait_cancel_object(uid, SCE_KERNEL_ERROR_WAIT_DELETE);
-    if (parked) sched_preempt();
-    return rc;
+    return parked ? sched_preempt_answer(rc) : rc;
 }
 
 static uint32_t h_ReferVplStatus(CpuState *s) {
@@ -1488,7 +1510,7 @@ static int volatile_mem_enqueue(SrWaitHandle invocation, uint32_t addr_out, uint
 
 /* Wait-invocation detach hook: a waiter that finished, or whose thread was terminated, deleted
  * or released, leaves the queue. The lock state does not change, so nobody is notified. */
-static int volatile_mem_detach(SrWaitHandle invocation, uint32_t object) {
+int hle_volatile_detach(SrWaitHandle invocation, uint32_t object) {
     (void)object;
     for (size_t i = 0; i < s_volatile_wait_count; i++) {
         if (s_volatile_waiters[i].invocation == invocation) {
@@ -1517,6 +1539,23 @@ static int volatile_mem_grant_next(void) {
     return 0;
 }
 
+/* Only Unlock's grant (0), a span refusal or a release, termination or deletion completes
+ * this invocation; any other wake finds no result and waits again. */
+static uint32_t volatile_mem_wait(SrWaitHandle invocation) {
+    uint32_t result;
+    while (!sched_wait_take_result(invocation, &result)) {
+        sched_park_next_block(SR_PARK_VOLATILE, 0u, 0u);
+        (void)sched_wait_block(invocation, 0u, 0);
+    }
+    return sched_wait_finish(invocation) ? sched_preempt_answer(result) : result;
+}
+uint32_t hle_volatile_wait_restored(void) {
+    uint64_t words[SR_PARK_WORDS];
+    SrWaitHandle invocation;
+    (void)sched_finish_parked_wait_block(0, words, &invocation);
+    return volatile_mem_wait(invocation);
+}
+
 uint32_t h_VolatileMemLock(CpuState *s) {
     if (A0 != 0u) return VOLATILE_MEM_INVALID_MODE;
     if (sched_is_intr_context()) return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;   /* L412 */
@@ -1527,19 +1566,13 @@ uint32_t h_VolatileMemLock(CpuState *s) {
         return 0;
     }
 
-    SrWaitHandle invocation = sched_wait_begin(VOLATILE_MEM_WAIT_OBJ, 0u, 0, volatile_mem_detach);
+    SrWaitHandle invocation = sched_wait_begin(VOLATILE_MEM_WAIT_OBJ, 0u, 0, hle_volatile_detach);
     if (!invocation) return HLE_KERNEL_ERROR_NO_MEMORY;
     if (!volatile_mem_enqueue(invocation, A1, A2)) {
         (void)sched_wait_finish(invocation);
         return HLE_KERNEL_ERROR_NO_MEMORY;
     }
-    /* Only Unlock's grant (0), a span refusal or a release, termination or deletion completes
-     * this invocation; any other wake finds no result and waits again. */
-    uint32_t result;
-    while (!sched_wait_take_result(invocation, &result))
-        (void)sched_wait_block(invocation, 0u, 0);
-    if (sched_wait_finish(invocation)) sched_preempt();
-    return result;
+    return volatile_mem_wait(invocation);
 }
 
 uint32_t h_VolatileMemTryLock(CpuState *s) {
@@ -1554,8 +1587,138 @@ uint32_t h_VolatileMemUnlock(CpuState *s) {
     if (A0 != 0u) return VOLATILE_MEM_INVALID_MODE;   /* unlock.expected "Modes" */
     if (!s_volatile_locked) return VOLATILE_MEM_NOT_HELD;
     s_volatile_locked = 0;
-    if (volatile_mem_grant_next()) sched_preempt();   /* a stronger new holder runs now */
-    return 0;
+    return volatile_mem_grant_next() ? sched_preempt_answer(0u) : 0u;   /* a stronger new holder runs now */
+}
+
+/* ---- direct save states (state_direct.h) ---- */
+
+/* `count` items of a host array: saved, or put into a new array with room for `room`. */
+static void *pool_state_array(SrStateIo *io, void *items, uint64_t count, uint64_t room, size_t item_size) {
+    if (io->failed) return io->loading ? NULL : items;
+    if (io->loading) {
+        items = NULL;
+        if (count > (io->in_len - io->in_pos) / item_size || room > SIZE_MAX / 2u / item_size) {
+            sr_state_fail(io, "a pool's table does not fit the segment");
+            return NULL;
+        }
+        if (room && !(items = calloc((size_t)room, item_size))) {
+            sr_state_fail(io, "out of memory");
+            return NULL;
+        }
+    }
+    if (count) sr_state_bytes(io, items, (size_t)count * item_size);
+    return items;
+}
+
+static int pool_state_waits(SrWaitHandle invocation) {
+    SrWaitState state;
+    uint32_t owner;
+    return sched_wait_state(invocation, &state, &owner);
+}
+
+/* A record without its host arrays, which follow it. The slot is one a load has just made. */
+static void fpl_state_walk(SrStateIo *io, FplPool *p) {
+    FplPool v = *p;
+    v.free_blocks = NULL;
+    v.allocated = NULL;
+    SR_STATE_FIELD(io, v);
+    if (io->failed) return;
+    if (v.used && (v.nblocks <= 0 || v.nfree < 0 || v.nfree > v.nblocks || v.nwaiters < 0 ||
+                   v.nwaiters > FPL_MAX_WAITERS || v.stride == 0u || v.base > v.cur || v.cur > v.end ||
+                   memchr(v.name, 0, sizeof v.name) == NULL)) {
+        sr_state_fail(io, "a fixed pool's counts, bounds or name are not one's");
+        return;
+    }
+    if (io->loading) *p = v;
+    if (!v.used) return;
+    p->free_blocks = (uint32_t *)pool_state_array(io, p->free_blocks, (uint32_t)v.nblocks, (uint32_t)v.nblocks,
+                                                  sizeof(*p->free_blocks));
+    p->allocated = (uint8_t *)pool_state_array(io, p->allocated, (uint32_t)v.nblocks, (uint32_t)v.nblocks,
+                                               sizeof(*p->allocated));
+}
+
+static void vpl_state_walk(SrStateIo *io, VplPool *p) {
+    VplPool v = *p;
+    v.free = NULL;
+    v.allocs = NULL;
+    SR_STATE_FIELD(io, v);
+    if (io->failed) return;
+    if (v.used) {
+        const uint32_t most = 2u * (v.size / 16u + 16u);   /* what the arrays grow to (vpl_reserve) */
+        int good = v.nfree >= 0 && v.nfree <= v.free_cap && (uint32_t)v.free_cap <= most && v.nallocs >= 0 &&
+                   v.nallocs <= v.allocs_cap && (uint32_t)v.allocs_cap <= most && v.nwaiters >= 0 &&
+                   v.nwaiters <= VPL_MAX_WAITERS && memchr(v.name, 0, sizeof v.name) != NULL;
+        for (int i = 0; good && i < v.nwaiters; i++) good = pool_state_waits(v.waiters[i].invocation);
+        if (!good) {
+            sr_state_fail(io, "a variable pool's counts, waiters or name are not one's");
+            return;
+        }
+    }
+    if (io->loading) *p = v;
+    if (!v.used) return;
+    p->free = (VplSpan *)pool_state_array(io, p->free, (uint32_t)v.nfree, (uint32_t)v.free_cap, sizeof(*p->free));
+    p->allocs = (VplAlloc *)pool_state_array(io, p->allocs, (uint32_t)v.nallocs, (uint32_t)v.allocs_cap,
+                                             sizeof(*p->allocs));
+}
+
+void hle_pool_state_walk(SrStateIo *io) {
+    SR_STATE_FIELD(io, s_memory_blocks);
+    uint64_t fpls = fpl_slot_count(), vpls = vpl_slot_count();
+    SR_STATE_FIELD(io, fpls);
+    SR_STATE_FIELD(io, vpls);
+    if (io->failed) return;
+    if (io->loading) {
+        const size_t left = io->in_len - io->in_pos;
+        if (fpls > left / sizeof(FplPool) || vpls > left / sizeof(VplPool)) {
+            sr_state_fail(io, "%llu and %llu pools do not fit the segment", (unsigned long long)fpls,
+                          (unsigned long long)vpls);
+            return;
+        }
+        fpl_table_reset();
+        vpl_table_reset();
+        /* A table grows once none of its slots is free. */
+        while (fpl_slot_count() < fpls) fpl_new_slot()->used = 1;
+        while (vpl_slot_count() < vpls) vpl_new_slot()->used = 1;
+        if (fpl_slot_count() != fpls || vpl_slot_count() != vpls) {
+            sr_state_fail(io, "a pool table of that size is not one");
+            return;
+        }
+    }
+    for (size_t i = 0; i < fpls && !io->failed; i++) fpl_state_walk(io, fpl_slot(i));
+    for (size_t i = 0; i < vpls && !io->failed; i++) vpl_state_walk(io, vpl_slot(i));
+    for (int i = 0; i < TLSPL_MAX && !io->failed; i++) {
+        TlsplPool v = s_tlspls[i];
+        v.thread_uids = NULL;
+        SR_STATE_FIELD(io, v);
+        if (io->failed) return;
+        if (v.used && (v.num_blocks == 0u || v.free_blocks > v.num_blocks || memchr(v.name, 0, sizeof v.name) == NULL)) {
+            sr_state_fail(io, "a thread-local pool's counts or name are not one's");
+            return;
+        }
+        if (io->loading) {
+            free(s_tlspls[i].thread_uids);
+            s_tlspls[i] = v;
+        }
+        if (v.used)
+            s_tlspls[i].thread_uids = (uint32_t *)pool_state_array(io, s_tlspls[i].thread_uids, v.num_blocks,
+                                                                   v.num_blocks, sizeof(*v.thread_uids));
+    }
+    SR_STATE_FIELD(io, s_volatile_locked);
+    uint64_t waiting = s_volatile_wait_count, room = s_volatile_wait_cap;
+    SR_STATE_FIELD(io, waiting);
+    SR_STATE_FIELD(io, room);
+    if (!io->failed && (waiting > room || room > 4u * SR_STATE_MAX_THREADS))
+        sr_state_fail(io, "%llu threads wait for the volatile region", (unsigned long long)waiting);
+    VolatileMemWaiter *list = (VolatileMemWaiter *)pool_state_array(io, s_volatile_waiters, waiting, room, sizeof(*list));
+    if (io->loading) {
+        free(s_volatile_waiters);
+        s_volatile_waiters = list;
+        s_volatile_wait_count = io->failed ? 0u : (size_t)waiting;
+        s_volatile_wait_cap = io->failed ? 0u : (size_t)room;
+    }
+    for (size_t i = 0; i < s_volatile_wait_count && !io->failed; i++)
+        if (!pool_state_waits(s_volatile_waiters[i].invocation))
+            sr_state_fail(io, "a thread queued for the volatile region does not wait");
 }
 
 /* Test-only: forget the lock and its queue. Waits still parked on it belong to fixture threads

@@ -162,6 +162,49 @@ static const uint32_t k_held_imports[] = {
     0x7497ea85u, /* __sceSasConcatenateATRAC3 */
     0xf6107f00u, /* __sceSasUnsetATRAC3 */
     0x07f58c24u, /* __sceSasGetAllEnvelopeHeights */
+    0x3fc9ae6au, /* sceKernelDevkitVersion */
+    0x50f61d8au, /* sceKernelFreeMemoryBlock */
+    0xdb83a952u, /* sceKernelGetMemoryBlockAddr */
+    0xfe707fdfu, /* sceKernelAllocMemoryBlock */
+    0x342061e5u, /* sceKernelSetCompiledSdkVersion370 */
+    0x315ad3a0u, /* sceKernelSetCompiledSdkVersion380_390 */
+    0x237dbd4fu, /* sceKernelAllocPartitionMemory */
+    0x9d9a5ba1u, /* sceKernelGetBlockHeadAddr */
+    0xb6d61d02u, /* sceKernelFreePartitionMemory */
+    0xf919f628u, /* sceKernelTotalFreeMemSize */
+    0xa291f107u, /* sceKernelMaxFreeMemSize */
+    0x8daff657u, /* sceKernelCreateTlspl */
+    0x32bf938eu, /* sceKernelDeleteTlspl */
+    0x4a719fb2u, /* sceKernelFreeTlspl */
+    0x721067f3u, /* sceKernelReferTlsplStatus */
+    0xfa835cdeu, /* sceKernelGetTlsAddr */
+    0xc07bb470u, /* sceKernelCreateFpl */
+    0xd979e9bfu, /* sceKernelAllocateFpl */
+    0xe7282cb6u, /* sceKernelAllocateFplCB */
+    0xf6414a71u, /* sceKernelFreeFpl */
+    0x623ae665u, /* sceKernelTryAllocateFpl */
+    0xed1410e0u, /* sceKernelDeleteFpl */
+    0xd8199e4cu, /* sceKernelReferFplStatus */
+    0x56c039b5u, /* sceKernelCreateVpl */
+    0x89b3d48cu, /* sceKernelDeleteVpl */
+    0xaf36d708u, /* sceKernelTryAllocateVpl */
+    0xbed27435u, /* sceKernelAllocateVpl */
+    0xec0a693fu, /* sceKernelAllocateVplCB */
+    0xb736e9ffu, /* sceKernelFreeVpl */
+    0x39810265u, /* sceKernelReferVplStatus */
+    0x3e0271d3u, /* sceKernelVolatileMemLock */
+    0xa14f40b2u, /* sceKernelVolatileMemTryLock */
+    0xa569e425u, /* sceKernelVolatileMemUnlock */
+    0x7591c7dbu, /* sceKernelSetCompiledSdkVersion */
+    0x35669d4cu, /* sceKernelSetCompiledSdkVersion600_602 */
+    0x91de343cu, /* sceKernelSetCompiledSdkVersion500_505 */
+    0xebd5c3e6u, /* sceKernelSetCompiledSdkVersion395 */
+    0x358ca1bbu, /* sceKernelSetCompiledSdkVersion606 */
+    0xf77d77cbu, /* sceKernelSetCompilerVersion */
+    0x1b4217bcu, /* sceKernelSetCompiledSdkVersion603_605 */
+    0x23c31ffeu, /* scePowerVolatileMemLock */
+    0xfa97a599u, /* scePowerVolatileMemTryLock */
+    0xb3edd801u, /* scePowerVolatileMemUnlock */
 };
 
 static uint32_t s_other_nid;      /* the first import called outside the list */
@@ -214,6 +257,14 @@ static const struct {
     {0xe0727056u, SR_PARK_SOUND},    /* sceAudioSRCOutputBlocking */
     {0x8986295eu, SR_PARK_SOUND},    /* sceVaudioOutputBlocking */
     {0x2d53f36eu, SR_PARK_SOUND},    /* sceAudioOutput2OutputBlocking */
+    {0xd979e9bfu, SR_PARK_FPL}, /* sceKernelAllocateFpl */
+    {0xe7282cb6u, SR_PARK_FPL}, /* sceKernelAllocateFplCB */
+    {0xbed27435u, SR_PARK_VPL}, /* sceKernelAllocateVpl */
+    {0xec0a693fu, SR_PARK_VPL}, /* sceKernelAllocateVplCB */
+    {0xbed27435u, SR_PARK_VPL_GRANTED}, /* sceKernelAllocateVpl */
+    {0xec0a693fu, SR_PARK_VPL_GRANTED}, /* sceKernelAllocateVplCB */
+    {0x3e0271d3u, SR_PARK_VOLATILE}, /* sceKernelVolatileMemLock */
+    {0x23c31ffeu, SR_PARK_VOLATILE}, /* scePowerVolatileMemLock */
 };
 
 static int import_continues(uint32_t nid, SrParkWait wait) {
@@ -246,6 +297,16 @@ static void finish_import(CpuState *s, uint32_t nid) {
         break;
     case SR_PARK_SOUND:
         result = hle_sound_wait_restored();
+        break;
+    case SR_PARK_FPL:
+        result = hle_fpl_wait_restored(s, nid == 0xe7282cb6u);
+        break;
+    case SR_PARK_VPL:
+    case SR_PARK_VPL_GRANTED:
+        result = hle_vpl_wait_restored(s, nid == 0xec0a693fu);
+        break;
+    case SR_PARK_VOLATILE:
+        result = hle_volatile_wait_restored();
         break;
     case SR_PARK_DELAY_CB:
         result = hle_delay_cb_restored();
@@ -481,6 +542,7 @@ static Walk s_kernel_walk = {hle_kernel_state_walk};
 static Walk s_sync_walk = {hle_sync_state_walk};
 static Walk s_callback_walk = {hle_callback_state_walk};
 static Walk s_sound_walk = {hle_sound_state_walk};
+static Walk s_pool_walk = {hle_pool_state_walk};
 static Walk s_ctrl_walk = {hle_ctrl_state_walk};
 static Walk s_display_walk = {hle_display_state_walk};
 static Walk s_ge_walk = {ge_state_walk};
@@ -492,8 +554,9 @@ static const NkStateExporter k_exporters[] = {
     {"SCHD", "scheduler", 1u, walk_save, walk_load, &s_sched_walk},
     {"CPU ", "registers", 1u, cpu_save, cpu_load, NULL},
     {NKSTATE_PAGES_TAG, "guest memory", NKSTATE_PAGES_VERSION, pages_save, pages_load, NULL},
-    {"KERN", "kernel object ids", 1u, walk_save, walk_load, &s_kernel_walk},
+    {"KERN", "kernel object ids and the user partition", 1u, walk_save, walk_load, &s_kernel_walk},
     {"SYNC", "semaphores, event flags and message pipes", 1u, walk_save, walk_load, &s_sync_walk},
+    {"POOL", "memory pools", 1u, walk_save, walk_load, &s_pool_walk},
     {"CALB", "callbacks", 1u, walk_save, walk_load, &s_callback_walk},
     {"SOND", "sound channels and the mixer", 1u, walk_save, walk_load, &s_sound_walk},
     {"CTRL", "pad", 1u, walk_save, walk_load, &s_ctrl_walk},
@@ -508,6 +571,7 @@ static const NkStateExporter k_exporters[] = {
 
 static int s_pending;              /* a state was asked for and not taken yet */
 static unsigned long s_skip;       /* SR_DIRECT_STATE_SKIP: the points still to pass over */
+static uint32_t s_inside;          /* SR_DIRECT_STATE_INSIDE: only points with a thread in this import count */
 static uint32_t s_asked_vcount;
 static int s_ran;                  /* the scheduler has made a pass: the guest was started */
 
@@ -535,8 +599,22 @@ static int save_possible(char *detail, size_t cap) {
                  name ? name : "an import", s_other_nid, s_other_vcount);
         return 0;
     }
-    return hle_kernel_state_quiet(detail, cap) && hle_ctrl_state_quiet(detail, cap) && ge_state_quiet(detail, cap) &&
+    return hle_ctrl_state_quiet(detail, cap) && ge_state_quiet(detail, cap) &&
            hle_sound_state_possible(detail, cap);
+}
+
+/* For a test: 0 to pass this point over (SR_DIRECT_STATE_INSIDE, SR_DIRECT_STATE_SKIP). */
+static int point_wanted(void) {
+    if (s_inside) {
+        static SrStateThreadRef refs[SR_STATE_MAX_THREADS];
+        const uint32_t n = sched_state_threads(refs);
+        uint32_t i = 0;
+        while (i < n && !(refs[i].has_frames && refs[i].in_import && refs[i].nid == s_inside)) i++;
+        if (i == n) return 0;
+    }
+    if (!s_skip) return 1;
+    s_skip--;
+    return 0;
 }
 
 static void save_at_point(void) {
@@ -559,10 +637,7 @@ static void save_at_point(void) {
     }
     if (status == NKSTATE_NOT_QUIET && sr_display_vcount() - s_asked_vcount < DIRECT_STATE_WAIT_VBLANKS)
         return;   /* the next pass may be the point */
-    if (status == NKSTATE_OK && s_skip) {
-        s_skip--;
-        return;
-    }
+    if (status == NKSTATE_OK && !point_wanted()) return;
     if (status == NKSTATE_OK) {
         /* The depth surface the GE holds goes back to VRAM first, as before any CPU read. */
         if (g_sr_vram_read_pending)
@@ -660,10 +735,13 @@ void sr_direct_state_install(void) {
     sr_hle_init();   /* before a load: the first import must find nothing left to set up */
     sr_resume_import = finish_import;
     sr_sched_resume_thread = resume_thread;
-    sr_sched_state_detach = hle_msg_pipe_detach;
+    static const SrWaitDetach policies[] = {hle_msg_pipe_detach, hle_vpl_detach, hle_volatile_detach, NULL};
+    sr_sched_state_detach = policies;
     if (s_config.save_path) {
         const char *skip = getenv("SR_DIRECT_STATE_SKIP");
+        const char *inside = getenv("SR_DIRECT_STATE_INSIDE");
         s_skip = skip ? strtoul(skip, NULL, 10) : 0u;
+        s_inside = inside ? (uint32_t)strtoul(inside, NULL, 16) : 0u;
         sr_import_note = note_import;
         sr_sched_state_point = state_point;
         (void)atexit(state_exit);

@@ -3172,7 +3172,7 @@ DIRECT_IMPORTS = (
                           ("sceKernelSendMsgPipe", 0x876DBFAD), ("sceKernelSendMsgPipeCB", 0x7C41F2C2),
                           ("sceKernelReceiveMsgPipe", 0x74829B76), ("sceKernelReceiveMsgPipeCB", 0xFBFA697D),
                           ("sceKernelTrySendMsgPipe", 0x884C9F90), ("sceKernelTryReceiveMsgPipe", 0xDF52098F),
-                          ("sceKernelCreateVpl", 0x56C039B5))),
+                          ("sceKernelCreateVpl", 0x56C039B5), ("sceKernelCreateMutex", 0xB7D098C6))),
     ("sceAudio", (("sceAudioChReserve", 0x5EC81C55), ("sceAudioOutputBlocking", 0x136CAF51),
                   ("sceAudioOutputPannedBlocking", 0x13F592BC), ("sceAudioGetChannelRestLength", 0xB011922F),
                   ("sceAudioOutput2Reserve", 0x01562BA3), ("sceAudioOutput2OutputBlocking", 0x2D53F36E),
@@ -3229,6 +3229,29 @@ DIRECT_IMPORTS += (
         ("__sceSasSetSteepWave", 0xD5EBBBCD), ("__sceSasSetTrianglarWave", 0xA232CBE6),
         ("__sceSasSetVoiceATRAC3", 0x4AA9EAD6), ("__sceSasConcatenateATRAC3", 0x7497EA85),
         ("__sceSasUnsetATRAC3", 0xF6107F00), ("__sceSasGetAllEnvelopeHeights", 0x07F58C24))),
+    ("SysMemUserForUser", (("sceKernelDevkitVersion", 0x3FC9AE6A), ("sceKernelFreeMemoryBlock", 0x50F61D8A),
+        ("sceKernelGetMemoryBlockAddr", 0xDB83A952), ("sceKernelAllocMemoryBlock", 0xFE707FDF),
+        ("sceKernelSetCompiledSdkVersion370", 0x342061E5), ("sceKernelSetCompiledSdkVersion380_390", 0x315AD3A0),
+        ("sceKernelAllocPartitionMemory", 0x237DBD4F), ("sceKernelGetBlockHeadAddr", 0x9D9A5BA1),
+        ("sceKernelFreePartitionMemory", 0xB6D61D02), ("sceKernelTotalFreeMemSize", 0xF919F628),
+        ("sceKernelMaxFreeMemSize", 0xA291F107), ("sceKernelSetCompiledSdkVersion", 0x7591C7DB),
+        ("sceKernelSetCompiledSdkVersion600_602", 0x35669D4C),
+        ("sceKernelSetCompiledSdkVersion500_505", 0x91DE343C), ("sceKernelSetCompiledSdkVersion395", 0xEBD5C3E6),
+        ("sceKernelSetCompiledSdkVersion606", 0x358CA1BB), ("sceKernelSetCompilerVersion", 0xF77D77CB),
+        ("sceKernelSetCompiledSdkVersion603_605", 0x1B4217BC))),
+    ("ThreadManForUser", (("sceKernelCreateTlspl", 0x8DAFF657), ("sceKernelDeleteTlspl", 0x32BF938E),
+        ("sceKernelFreeTlspl", 0x4A719FB2), ("sceKernelReferTlsplStatus", 0x721067F3),
+        ("sceKernelGetTlsAddr", 0xFA835CDE), ("sceKernelCreateFpl", 0xC07BB470),
+        ("sceKernelAllocateFpl", 0xD979E9BF), ("sceKernelAllocateFplCB", 0xE7282CB6),
+        ("sceKernelFreeFpl", 0xF6414A71), ("sceKernelTryAllocateFpl", 0x623AE665),
+        ("sceKernelDeleteFpl", 0xED1410E0), ("sceKernelReferFplStatus", 0xD8199E4C),
+        ("sceKernelDeleteVpl", 0x89B3D48C), ("sceKernelTryAllocateVpl", 0xAF36D708),
+        ("sceKernelAllocateVpl", 0xBED27435), ("sceKernelAllocateVplCB", 0xEC0A693F),
+        ("sceKernelFreeVpl", 0xB736E9FF), ("sceKernelReferVplStatus", 0x39810265))),
+    ("sceSuspendForUser", (("sceKernelVolatileMemLock", 0x3E0271D3), ("sceKernelVolatileMemTryLock", 0xA14F40B2),
+        ("sceKernelVolatileMemUnlock", 0xA569E425))),
+    ("scePower", (("scePowerVolatileMemLock", 0x23C31FFE), ("scePowerVolatileMemTryLock", 0xFA97A599),
+        ("scePowerVolatileMemUnlock", 0xB3EDD801))),
 )
 V0, S2 = 2, 18
 
@@ -3316,7 +3339,8 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
                                   "sender_id", "receiver_id", "flag", "pipe", "direct_pipe", "sent", "send_sum",
                                   "send_moved", "send_timeout", "receive_sum", "receive_moved", "receive_timeout",
                                   "player_id", "speaker_id", "caller_id", "call_sum", "own", "own_thread",
-                                  "feed_sum", "feed_moved", "give_timeout", *(f"feed_{word}" for word in range(11)),
+                                  "feed_sum", "feed_moved", "give_timeout",
+                                  "pool_a", "pool_b", "pool_c", "pool_d", "pool_timeout", "pool_sum", *(f"feed_{word}" for word in range(11)),
                                   "clock", "clock_high", "channel", "turn", "player_sum", "speaker_sum",
                                   "main_moved", "main_word", *(f"main_word_{word}" for word in range(1, 15)),
                                   *(f"send_{word}" for word in range(12)),
@@ -3345,7 +3369,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
         _PrxSection(".rodata.sceNid", 1, 2, nids, config - nids, 4),
         _PrxSection(".data", 1, 3, config, end - config, 4),
     )
-    return bytes(data), offsets, sections, relocations, end + 512
+    return bytes(data), offsets, sections, relocations, end + 640
 
 
 def _direct_code(at: dict[str, int]) -> _Assembler:
@@ -3417,6 +3441,10 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.emit(_i(0x09, ZERO, A2, 0), _i(0x09, ZERO, A3, 10))
     asm.call("sceKernelCreateSema", _r(ZERO, ZERO, T0, 0, 0x21))
     asm.emit(_i(0x2B, S1, V0, shared("sema")))
+    # A block of the user partition that stays: from here on the partition has begun.
+    asm.li(A1, BASE + DIRECT_DATA_VADDR + at["sender"])
+    asm.emit(_i(0x09, ZERO, A0, 2), _i(0x09, ZERO, A2, 0), _i(0x09, ZERO, A3, 0x1300))
+    asm.call("sceKernelAllocPartitionMemory", _r(ZERO, ZERO, T0, 0, 0x21))
     asm.li(A0, BASE + DIRECT_DATA_VADDR + at["sender"])
     asm.move(A1, ZERO)
     asm.move(A2, ZERO)
@@ -3430,8 +3458,9 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.emit(_i(0x23, S1, T0, shared("mode")), _i(0x09, ZERO, T1, DIRECT_MODE_NOT_HELD))
     asm.branch(0x05, T0, T1, "threads")
     asm.li(A0, BASE + DIRECT_DATA_VADDR + at["worker"])
-    asm.emit(_i(0x09, ZERO, A1, 2), _i(0x09, ZERO, A2, 0))
-    asm.call("sceKernelCreateVpl", _i(0x09, ZERO, A3, 0x1000))
+    asm.move(A1, ZERO)
+    asm.move(A2, ZERO)
+    asm.call("sceKernelCreateMutex", _r(ZERO, ZERO, A3, 0, 0x21))
     asm.label("threads")
     for name, priority in (("worker", 0x30), ("ticker", 0x18), ("waiter", 0x14), ("sleeper", 0x16),
                            ("joiner", 0x17), ("sender", 0x19), ("receiver", 0x15),
@@ -3535,6 +3564,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
              _i(0x2B, S2, T0, 88), _i(0x2B, S2, T1, 92))
     asm.emit(_i(0x23, S1, T0, shared("call_sum")), _i(0x23, S1, T1, shared("feed_sum")),
              _i(0x2B, S2, T0, 96), _i(0x2B, S2, T1, 100))   # the caller's and the feeder's
+    asm.emit(_i(0x23, S1, T0, shared("pool_sum")), _i(0x2B, S2, T0, 104))   # and the pools' waiters'
     asm.li(A0, FRAMEBUFFER)
     asm.emit(_i(0x0C, S0, T0, 1), _r(ZERO, T0, T0, DIRECT_SHOWN_STEP.bit_length() - 1, 0x00), _r(A0, T0, A0, 0, 0x21))
     asm.emit(_i(0x09, ZERO, A1, STRIDE), _i(0x09, ZERO, A2, PIXEL_FORMAT))
@@ -3846,6 +3876,43 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.move(V0, ZERO)
     asm.epilogue(S1)
 
+    def pool_waiter(label: str, *calls: tuple[str, tuple[int, ...] | str, int, str]) -> None:
+        """A thread that asks the caller's pool twice: a call, the size where it takes one, a limit in
+        microseconds (0: none) and where the block goes. What it is given and the time left are summed."""
+        asm.label(label)
+        asm.prologue(S1)
+        shared_base(S1)
+        for call, size, limit, block in calls:
+            asm.li(T0, limit)
+            asm.emit(_i(0x2B, S1, T0, shared("pool_timeout")), _i(0x23, S1, A0, shared("own")))
+            registers = [A1, A2, A3]
+            if size:
+                asm.li(registers.pop(0), size)
+            asm.emit(_i(0x09, S1, registers[0], shared(block)))
+            asm.call(call, _i(0x09, S1, registers[1], shared("pool_timeout")) if limit
+                     else _r(ZERO, ZERO, registers[1], 0, 0x21))
+            add_answer("pool_sum", block, "pool_timeout")
+        asm.move(V0, ZERO)
+        asm.epilogue(S1)
+
+    pool_waiter("fixed", ("sceKernelAllocateFpl", 0, 40000, "pool_c"), ("sceKernelAllocateFplCB", 0, 0, "pool_d"))
+    pool_waiter("variable", ("sceKernelAllocateVpl", 0x200, 40000, "pool_c"),
+                ("sceKernelAllocateVplCB", 0x180, 0, "pool_d"))
+
+    # locker: the volatile region, once the caller gives it up, and back.
+    asm.label("locker")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.move(A0, ZERO)
+    asm.emit(_i(0x09, S1, A1, shared("pool_c")))
+    asm.call("sceKernelVolatileMemLock", _i(0x09, S1, A2, shared("pool_d")))
+    add_answer("pool_sum", "pool_c", "pool_d")
+    asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 300))
+    asm.call("sceKernelVolatileMemUnlock", _r(ZERO, ZERO, A0, 0, 0x21))
+    add_answer("pool_sum")
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
     # caller: a table of calls. An argument is a number, "name" (that shared word), "&name" (its
     # address), "'name" (a string) or "code:name"; "own = call" keeps the answer, and "size" says how
     # long the record is that the call is to write at DIRECT_INFO.
@@ -3859,7 +3926,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
          ("sceGeEdramGetSize",), ("sceKernelGetThreadId",), ("sceKernelGetThreadCurrentPriority",),
          ("sceKernelGetSystemTimeWide",), ("sceCtrlSetSamplingCycle", 0), ("sceKernelCheckThreadStack",),
          ("sceKernelGetThreadStackFreeSize", 0), ("sceKernelCancelWakeupThread", 0),
-         ("sceKernelChangeCurrentThreadAttr", 0, 0), ("sceKernelDelaySysClockThread", "&clock"),
+         ("sceKernelChangeCurrentThreadAttr", 0, 0),
          ("sceKernelDelaySysClockThreadCB", "&clock")),
         (*thread_calls, ("sceKernelReferThreadStatus", "own_thread", info, "size 104"),
          ("sceKernelReferThreadRunStatus", "own_thread", info, "size 44"),
@@ -3897,9 +3964,51 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
          ("sceKernelReferMsgPipeStatus", "own", info, "size 56")),
         (("own = sceKernelCreateMsgPipe", "'caller", 2, 0, 0, 0),
          ("own_thread = sceKernelCreateThread", "'caller", "code:giver", 0x1B, 0x1000, 0, 0),
-         ("sceKernelStartThread", "own_thread", 0, 0), ("sceKernelDelayThread", 900),
+         # The only call of its kind: a thread inside it means that the giver waits (DIRECT_POINTS).
+         ("sceKernelStartThread", "own_thread", 0, 0), ("sceKernelDelaySysClockThread", "&clock"),
          ("sceKernelTryReceiveMsgPipe", "own", mixed, 16, 0, info), ("sceKernelDelayThread", 200),
          ("sceKernelTerminateDeleteThread", "own_thread"), ("sceKernelDeleteMsgPipe", "own")),
+        (("own = sceKernelAllocPartitionMemory", 2, "'caller", 0, 0x1000, 0), ("sceKernelGetBlockHeadAddr", "own"),
+         ("own_thread = sceKernelAllocPartitionMemory", 2, "'caller", 1, 0x700, 0), ("sceKernelTotalFreeMemSize",),
+         ("sceKernelMaxFreeMemSize",), ("sceKernelDelayThread", 900),
+         # A hole: the first block goes while the one behind it stays, and a smaller one takes its start.
+         ("pool_a = sceKernelAllocPartitionMemory", 2, "'caller", 0, 0x800, 0), ("sceKernelFreePartitionMemory", "own"),
+         ("sceKernelMaxFreeMemSize",), ("sceKernelDelayThread", 900),
+         ("own = sceKernelAllocPartitionMemory", 2, "'caller", 0, 0x400, 0), ("sceKernelGetBlockHeadAddr", "own"),
+         ("sceKernelFreePartitionMemory", "pool_a"), ("sceKernelFreePartitionMemory", "own"),
+         ("own = sceKernelAllocMemoryBlock", "'caller", 0, 0x2300, 0), ("sceKernelGetMemoryBlockAddr", "own", info),
+         ("sceKernelDelayThread", 900), ("sceKernelFreePartitionMemory", "own_thread"),
+         ("sceKernelFreeMemoryBlock", "own"), ("sceKernelTotalFreeMemSize",), ("sceKernelDevkitVersion",),
+         ("sceKernelSetCompiledSdkVersion", 0x02070110), ("sceKernelSetCompiledSdkVersion370", 0x03070010),
+         ("sceKernelSetCompiledSdkVersion380_390", 0x03080010), ("sceKernelSetCompiledSdkVersion395", 0x03090500),
+         ("sceKernelSetCompiledSdkVersion500_505", 0x05000010), ("sceKernelSetCompiledSdkVersion600_602", 0x06000010),
+         ("sceKernelSetCompiledSdkVersion603_605", 0x06030010), ("sceKernelSetCompiledSdkVersion606", 0x06060010),
+         ("sceKernelSetCompilerVersion", 0x00030306)),
+        # The pools' waiters are stronger: each block that comes back goes on to them at once.
+        (("own = sceKernelCreateFpl", "'caller", 2, 0, 0x40, 2, 0), ("sceKernelAllocateFpl", "own", "&pool_a", 0),
+         ("sceKernelTryAllocateFpl", "own", "&pool_b"), ("sceKernelTryAllocateFpl", "own", "&pool_d"),
+         ("own_thread = sceKernelCreateThread", "'caller", "code:fixed", 0x1B, 0x1000, 0, 0),
+         ("sceKernelStartThread", "own_thread", 0, 0), ("sceKernelDelayThread", 900),
+         ("sceKernelFreeFpl", "own", "pool_a"), ("sceKernelReferFplStatus", "own", info, "size 56"),
+         ("sceKernelDelayThread", 900), ("sceKernelFreeFpl", "own", "pool_b"), ("sceKernelDeleteFpl", "own"),
+         ("sceKernelTerminateDeleteThread", "own_thread")),
+        (("own = sceKernelCreateVpl", "'caller", 2, 0, 0x400, 0), ("sceKernelTryAllocateVpl", "own", 0x100, "&pool_a"),
+         ("sceKernelAllocateVpl", "own", 0x200, "&pool_b", 0),
+         ("own_thread = sceKernelCreateThread", "'caller", "code:variable", 0x1B, 0x1000, 0, 0),
+         ("sceKernelStartThread", "own_thread", 0, 0), ("sceKernelDelayThread", 900),
+         ("sceKernelFreeVpl", "own", "pool_b"), ("sceKernelReferVplStatus", "own", info, "size 52"),
+         ("sceKernelDelayThread", 900), ("sceKernelFreeVpl", "own", "pool_a"), ("sceKernelFreeVpl", "own", "pool_c"),
+         ("sceKernelDeleteVpl", "own"), ("sceKernelTerminateDeleteThread", "own_thread")),
+        (("own = sceKernelCreateTlspl", "'caller", 2, 0, 0x40, 3, 0), ("sceKernelGetTlsAddr", "own"),
+         ("sceKernelDelayThread", 900), ("sceKernelReferTlsplStatus", "own", info, "size 60"),
+         ("sceKernelGetTlsAddr", "own"), ("sceKernelFreeTlspl", "own"), ("sceKernelDeleteTlspl", "own")),
+        (("sceKernelVolatileMemTryLock", 0, "&pool_a", "&pool_b"),
+         ("own_thread = sceKernelCreateThread", "'caller", "code:locker", 0x1B, 0x1000, 0, 0),
+         ("sceKernelStartThread", "own_thread", 0, 0), ("scePowerVolatileMemTryLock", 0, "&pool_a", "&pool_b"),
+         ("sceKernelDelayThread", 900), ("sceKernelVolatileMemUnlock", 0),
+         ("scePowerVolatileMemLock", 0, "&pool_a", "&pool_b"), ("scePowerVolatileMemUnlock", 0),
+         ("sceKernelVolatileMemLock", 0, "&pool_a", "&pool_b"), ("sceKernelVolatileMemUnlock", 0),
+         ("sceKernelTerminateDeleteThread", "own_thread")),
         # The first call is on the player's channel, which is busy while the player waits.
         (("sceAudioSetChannelDataLen", "channel", DIRECT_GRAIN),
          ("sceAudioChReserve", 2, 256, 0), ("sceAudioChangeChannelConfig", 2, 0x10),
@@ -4106,23 +4215,24 @@ def _direct_stream(path: Path) -> dict[int, str]:
     return {int(line.split()[2].removeprefix("frame=")): line for line in lines if line.startswith("NKCKPT v=1 ")}
 
 
-# Where a state is asked for, as a frame and how many possible points after it are passed over: three in
-# every run of the gate, and in the full tier (_direct_full_tier) a grid of them, which together must have
-# met a thread inside each of the calls below. 15-65 is where a word taken from a pipe lets its sender run,
-# 15-76 a wait on a pipe without a buffer that ends before its time is up.
-DIRECT_POINTS = ((9, 4), (15, 65), (15, 76))
-DIRECT_FULL_POINTS = tuple(sorted({*DIRECT_POINTS, (12, 60), (18, 45), (15, 2), (15, 13), (15, 20), (24, 66),
-                                   *((frame, skip) for frame in (2, 9, 21, 33, 45) for skip in range(1, 72, 10))}))
-DIRECT_WAITS = frozenset((
+# The calls in which a thread can be when a state is taken.
+DIRECT_WAITS = (
     "sceAudioOutput2OutputBlocking", "sceAudioOutputBlocking", "sceAudioOutputPannedBlocking",
-    "sceAudioSRCOutputBlocking", "sceDisplayWaitVblank", "sceDisplayWaitVblankStart",
-    "sceKernelDelaySysClockThread", "sceKernelDelaySysClockThreadCB", "sceKernelDelayThread",
-    "sceKernelDelayThreadCB", "sceKernelReceiveMsgPipe", "sceKernelReceiveMsgPipeCB", "sceKernelReleaseWaitThread",
+    "sceAudioSRCOutputBlocking", "sceDisplayWaitVblank", "sceDisplayWaitVblankStart", "sceKernelAllocateFpl",
+    "sceKernelAllocateFplCB", "sceKernelAllocateVpl", "sceKernelAllocateVplCB", "sceKernelDelaySysClockThread",
+    "sceKernelDelaySysClockThreadCB", "sceKernelDelayThread", "sceKernelDelayThreadCB", "sceKernelFreeFpl",
+    "sceKernelFreeVpl", "sceKernelReceiveMsgPipe", "sceKernelReceiveMsgPipeCB", "sceKernelReleaseWaitThread",
     "sceKernelSendMsgPipe", "sceKernelSendMsgPipeCB", "sceKernelSetEventFlag", "sceKernelSignalSema",
     "sceKernelSleepThread", "sceKernelSleepThreadCB", "sceKernelStartThread", "sceKernelTryReceiveMsgPipe",
-    "sceKernelTrySendMsgPipe", "sceKernelWaitEventFlag", "sceKernelWaitEventFlagCB", "sceKernelWaitSema",
-    "sceKernelWaitSemaCB", "sceKernelWaitThreadEnd", "sceKernelWaitThreadEndCB", "sceKernelWakeupThread",
-    "sceVaudioOutputBlocking"))
+    "sceKernelTrySendMsgPipe", "sceKernelVolatileMemLock", "sceKernelVolatileMemUnlock", "sceKernelWaitEventFlag",
+    "sceKernelWaitEventFlagCB", "sceKernelWaitSema", "sceKernelWaitSemaCB", "sceKernelWaitThreadEnd",
+    "sceKernelWaitThreadEndCB", "sceKernelWakeupThread", "scePowerVolatileMemLock", "sceVaudioOutputBlocking")
+# Where the gate asks for a state: a frame, a call some thread has to be in ("" for any) and how many such
+# points are passed over. Three in every run, the last in a wait on a pipe without a buffer that ends
+# before its time is up; in the full tier (_direct_full_tier) each call of the list, and a grid.
+DIRECT_POINTS = ((9, "", 4), (12, "sceKernelTryReceiveMsgPipe", 0), (12, "sceKernelDelaySysClockThread", 0))
+DIRECT_FULL_POINTS = (*DIRECT_POINTS, *((9, call, 0) for call in DIRECT_WAITS),
+                      *((frame, "", skip) for frame in (2, 11, 24, 37) for skip in range(1, 72, 10)))
 
 
 def _direct_waits(payload: bytes) -> set[str]:
@@ -4152,12 +4262,12 @@ DIRECT_HOST_ONLY = {
         "flight_recorder.c:s_tw_configured ge.c:no2dz ge.c:on ge.c:s_capture_configured ge.c:s_ge_arm_rect "
         "ge.c:s_gelog ge.c:s_gewatch ge.c:s_gewatch_after ge.c:s_gewatch_limit ge.c:s_primitive_profile "
         "ge.c:s_cpu_profile ge.c:s_scene_fn ge.c:s_stat_on ge.c:s_tr_enabled ge.c:s_who_x ge.c:s_who_y ge.c:snap "
-        "gui.c:s_present_cap gui.c:s_present_trace hle.c:enabled hle.c:on hle.c:s_ge_log_enabled hle_audio.c:on "
-        "hle_display.c:enabled hle_display.c:exit_init hle_display.c:fbd hle_display.c:fbdu hle_display.c:gw "
-        "hle_display.c:initialized hle_display.c:profile_dump_period hle_display.c:s_fbsnap_win_parsed "
-        "hle_input.c:s_inlog_enabled hle_kernel_sync.c:s_msglog hle_mpeg.c:v hle_route.c:enabled "
-        "hle_route.c:s_sample_count recomp.c:s_displog sched.c:enabled sched.c:s_t111_on sched.c:s_vblank_q_us "
-        "sched.c:s_yieldlog"),
+        "gui.c:s_present_cap gui.c:s_present_trace hle.c:enabled hle.c:on hle.c:s_ge_log_enabled "
+        "hle.c:s_alloc_guard hle_audio.c:on hle_display.c:enabled hle_display.c:exit_init hle_display.c:fbd "
+        "hle_display.c:fbdu hle_display.c:gw hle_display.c:initialized hle_display.c:profile_dump_period "
+        "hle_display.c:s_fbsnap_win_parsed hle_input.c:s_inlog_enabled hle_kernel_memory.c:on "
+        "hle_kernel_sync.c:s_msglog hle_mpeg.c:v hle_route.c:enabled hle_route.c:s_sample_count "
+        "recomp.c:s_displog sched.c:enabled sched.c:s_t111_on sched.c:s_vblank_q_us sched.c:s_yieldlog"),
     "traces and the names of what ran last, for reports": (
         "flight_recorder.c:s_watch_vblank g_dtrace g_dtrace_idx hle.c:s_hle sr_last_nid sr_rt_nid sr_rt_phase "
         "sr_exec_tier"),
@@ -4167,7 +4277,7 @@ DIRECT_HOST_ONLY = {
         "ge.c:s_fb_direct_accesses ge.c:s_ge_ms_acc ge.c:s_ge_run_tail_words ge.c:s_primitive_profile_through "
         "ge.c:s_stat ge_gpu.c:s_hm_flips gui.c:s_offscreen_frames perf.c:s_exec sched.c:spun"),
     "caches, and buffers filled before each use": (
-        "recomp.c:s_lookup_cache ge.c:s_ge_state_serial ge.c:s_vtx_addr hle_audio.c:lr"),
+        "recomp.c:s_lookup_cache recomp.c:g_dtab ge.c:s_ge_state_serial ge.c:s_vtx_addr hle_audio.c:lr"),
     "a completion run that has ended: only one that is active counts, and with one a state is refused": (
         "hle_route.c:s_ge_finish_runs"),
     "the picture the host showed last": (
@@ -4205,8 +4315,8 @@ def _direct_image_symbols(executable: Path) -> list[tuple[int, int, str]]:
 def direct_image_differences(symbols: list[tuple[int, int, str]], plain: bytes, same: bytes, loaded: bytes,
                              gone: Callable[[int], bool]) -> list[str]:
     """The variables that differ in the loaded run and not between the two identical runs (``plain``,
-    ``same``). ``gone`` says of a thread's id whether the thread was deleted before the save: its record
-    keeps old registers until it is cleared for the next thread."""
+    ``same``), or are zero in one of them alone. ``gone`` says of a thread's id whether the thread was
+    deleted before the save: its record keeps old registers until it is cleared for the next thread."""
     host_bytes = next(struct.unpack_from("<I", plain, offset)[0] for offset, _, name in symbols
                       if name == "sched_state_thread_host_bytes")
     found = []
@@ -4219,7 +4329,9 @@ def direct_image_differences(symbols: list[tuple[int, int, str]], plain: bytes, 
             if record and (at % record >= record - host_bytes
                            or gone(struct.unpack_from("<I", ours, at - at % record)[0])):
                 continue
-            if ours[at:at + 8] != theirs[at:at + 8] and ours[at:at + 8] == again[at:at + 8]:
+            word, other = ours[at:at + 8], theirs[at:at + 8]
+            # An address differs between any two runs; one that is there in only one of them does not.
+            if word != other and (word == again[at:at + 8] or any(word) != any(other)):
                 found.append(f"{name}+{at}")
                 break
     return found
@@ -4344,9 +4456,11 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
         # On Linux each also compares the two processes' own variables.
         symbols = _direct_image_symbols(executable) if sys.platform == "linux" else None
 
-        def from_point(point: tuple[int, int]) -> tuple[set[str], str, str]:
-            frame, skip = point
-            folder = temp / f"point{frame}-{skip}"
+        nids = {name: nid for _, functions in DIRECT_IMPORTS for name, nid in functions}
+
+        def from_point(point: tuple[int, str, int]) -> tuple[str, str]:
+            frame, call, skip = point
+            folder = temp / f"point{frame}-{call}-{skip}"
             folder.mkdir()
             images = [folder / name for name in ("plain", "same", "loaded")]
 
@@ -4354,19 +4468,20 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
                 """Up to the save, whose moment is what the image shows."""
                 image = {"SR_DIRECT_STATE_IMAGE": f"stop:{path}"} if symbols else {}
                 return _direct_run(build_dir, SR_SAVESTATE_DIR=str(folder), SR_SAVESTATE_AT=str(frame),
+                                   SR_DIRECT_STATE_INSIDE=f"{nids[call]:x}" if call else None,
                                    SR_DIRECT_STATE_SKIP=str(skip), **image, **on)
 
             code, out = save(images[0])
             saved = re.search(r"^DIRECTSTATE_SAVED frame=(\d+) ", out, re.MULTILINE)
             if code or not saved:
-                return set(), f"the run asked at {point} saved nothing (exit {code})", out
+                return f"the run asked at {point} saved nothing (exit {code})", out
             path = folder / DIRECT_FILE
             if symbols:
                 save(images[1])
             code, out = _direct_run(build_dir, SR_REPLAY_CHECKPOINTS=str(folder / "loaded.ckpt"), SR_LOADSTATE=str(path),
                                     **({"SR_DIRECT_STATE_IMAGE": str(images[2])} if symbols else {}), **on)
             if code or not same_after(int(saved[1]), folder / "loaded.ckpt", plain):
-                return set(), f"the state saved at {point} does not continue (exit {code})", out
+                return f"the state saved at {point} does not continue (exit {code})", out
             segments = {segment.tag: segment.payload for segment in nkstate.parse(path.read_bytes()).segments}
             if symbols:
                 differing = direct_image_differences(symbols, *(name.read_bytes() for name in images),
@@ -4374,16 +4489,15 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
                 for name in images:
                     name.unlink()
                 if differing:
-                    return set(), f"a load from {point} leaves other values in {', '.join(differing[:12])}", out
-            return _direct_waits(segments["FRMS"]), "", out
+                    return f"a load from {point} leaves other values in {', '.join(differing[:12])}", out
+            if call and call not in _direct_waits(segments["FRMS"]):
+                return f"the state asked for at {point} holds no thread inside that call", out
+            return "", out
 
-        met: set[str] = set()
         full = _direct_full_tier()
         points = DIRECT_FULL_POINTS if full else DIRECT_POINTS
-        for waits, wrong, out in pool.map(from_point, points):
+        for wrong, out in pool.map(from_point, points):
             need(not wrong, wrong, out)
-            met |= waits
-        need(not full or met >= DIRECT_WAITS, f"no state was saved inside {', '.join(sorted(DIRECT_WAITS - met))}", "")
 
         # Loads this build must refuse, each before a guest instruction runs.
         def load(name: str, data: bytes) -> str:
@@ -4444,6 +4558,8 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
              {"SR_LOADSTATE": str(state), "SR_DETERMINISTIC_SLICE_US": "500"}),
             ("another GE time model", "segment-payload", "SR_GE_TIMING",
              {"SR_LOADSTATE": str(state), "SR_GE_TIMING": "1"}),
+            ("another limit of an allocation", "segment-payload", "SR_ALLOC_MAX",
+             {"SR_LOADSTATE": str(state), "SR_ALLOC_MAX": "200000"}),
             ("another drawing switch", "segment-payload", "SR_NO2DZ", {"SR_LOADSTATE": str(state), "SR_NO2DZ": "1"}),
             ("a free slot past the list table", "segment-payload", "free-list index",
              {"SR_LOADSTATE": load("slots", slots)}),
@@ -4452,7 +4568,7 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
         ]
         # Programs and moments a state cannot hold: (what, settings, the refusal's reason and text).
         holds = [
-            ("a memory pool", {"mode": DIRECT_MODE_NOT_HELD}, "missing-exporter", "sceKernelCreateVpl"),
+            ("a mutex", {"mode": DIRECT_MODE_NOT_HELD}, "missing-exporter", "sceKernelCreateMutex"),
             ("a wait in sceCtrlReadBufferPositive", {"mode": DIRECT_MODE_PAD_WAIT}, "not-quiet", "0x1f803938"),
             ("a callback that does not end", {"mode": DIRECT_MODE_LONG_CALLBACK}, "not-quiet", "a callback is running"),
             ("a stalled display list", {"mode": DIRECT_MODE_STALLED_LIST}, "not-quiet", "display list"),

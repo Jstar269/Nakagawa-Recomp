@@ -61611,6 +61611,40 @@ static void test_direct_state_goes_on_with_a_moved_pipe_call(void) {
     }
 }
 
+/* #2146: sceKernelAllocateVpl let others run between queueing itself and blocking, and a direct save state
+ * held it there. It goes on with its wait record and its deadline: here the record has its outcome. */
+static void test_direct_state_goes_on_with_a_queued_vpl_call(void) {
+    const uint32_t timeout = 0x08050000u;
+    for (int timed = 0; timed < 2; ++timed) {
+        reset_fixture();
+        sr_hle_init();
+        TCB *owner = fixture_thread(0x33995u, TH_RUNNING, 10);
+        owner->started = 1;
+        s_cur = (int)(owner - s_tcb);
+        const SrWaitHandle handle = sched_wait_begin(0x7777u, 0u, 0, NULL);
+        WaitInvocation *w = sched_wait_find(handle);
+        expect(w != NULL, "queued VPL fixture opens a wait record");
+        if (!w) return;
+        if (!timed) {
+            w->result = 0x800201b5u;   /* WAIT_DELETE */
+            w->result_valid = 1;
+        }
+        MEM_W32(timeout, 1234u);
+        CpuState cpu = {0};
+        cpu.r[4] = 0x7777u; cpu.r[5] = 16u; cpu.r[7] = timed ? timeout : 0u;
+        owner->park_wait = SR_PARK_VPL_GRANTED;
+        owner->park_words[0] = s_vtime_us;   /* its time is up */
+        owner->park_words[1] = handle;
+        const uint32_t result = hle_vpl_wait_restored(&cpu, 0);
+        expect(result == (timed ? 0x800201a8u : 0x800201b5u),
+               timed ? "a queued VPL call keeps its deadline over a load" :
+                       "a queued VPL call finds its own wait record after a load");
+        expect(!timed || MEM_R32(timeout) == 0u, "a queued VPL call that times out writes the time left");
+        expect(sched_wait_find(handle) == NULL && owner->park_wait == SR_PARK_NONE,
+               "a queued VPL call closes its wait record after a load");
+    }
+}
+
 static SrWaitHandle s_msgpipe_lifetime_parent, s_msgpipe_lifetime_child;
 static int s_msgpipe_lifetime_departure, s_msgpipe_lifetime_observed;
 static SelftestMsgPipeWaiterCtx *s_msgpipe_lifetime_outer;
@@ -88638,6 +88672,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_msgpipe_cancel_and_refer();
     test_msgpipe_departure_reconsiders_successor();
     test_direct_state_goes_on_with_a_moved_pipe_call();
+    test_direct_state_goes_on_with_a_queued_vpl_call();
     test_msgpipe_invocation_lifetime();
     test_msgpipe_waiter_order();
     test_msgpipe_send_queues_behind_waiting_senders();

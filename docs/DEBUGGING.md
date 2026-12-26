@@ -1941,14 +1941,14 @@ What stage 1 does not do, by design or not yet:
 
 `SR_DIRECT_STATE=1` makes the same variables save and load the running guest itself: loading replays
 nothing. It is a developer switch for programs that stay inside what a direct state holds today, which
-is threads, semaphores, event flags, message pipes, callbacks, sound at 44100 Hz, the display, the GE's
-software renderer and the pad. The player does not offer it, and a program that opens a file, decodes music
-or allocates memory is refused by name. The
+is threads, semaphores, event flags, message pipes, callbacks, memory and its pools, sound at 44100 Hz, the
+display, the GE's software renderer and the pad. The player does not offer it, and a program that opens a
+file, decodes music or creates a mutex is refused by name. The
 program must be translated with resume points:
 
 ```bash
 make CC=gcc display-smoke-direct-state    # the project's own guest: save, load, compare, every refusal
-NK_TEST_TIER=full make CC=gcc display-smoke-direct-state-run    # the same at some fifty save points
+NK_TEST_TIER=full make CC=gcc display-smoke-direct-state-run    # the same at some seventy save points
 ```
 
 For a program of your own, add `CODEGEN_USER_ARGS=--state-resume` to its `make all` command, then:

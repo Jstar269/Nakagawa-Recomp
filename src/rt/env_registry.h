@@ -85,6 +85,7 @@
     X("SR_DIALOG_UI", "string", "unset: shown only to a person at a visible window", "gui.c", "Whether the message dialog and the savedata list are shown in the game window and wait for an answer: 0 never, any other value also in a hidden or scripted run.") \
     X("SR_DIRECT_STATE", "string", "empty (off)", "replay_checkpoint.c", "Developer switch (#2146): 1 makes the save-state variables save and load the running guest itself; needs codegen.py --state-resume (state_direct.h).") \
     X("SR_DIRECT_STATE_IMAGE", "path", "unset", "replay_checkpoint.c", "Test-only (#2146), Linux: [stop:]<file> writes .data and .bss as a direct state is taken or loaded. Private: it can hold game bytes.") \
+    X("SR_DIRECT_STATE_INSIDE", "number", "unset", "state_direct.c", "Test-only (#2146): a hexadecimal NID; only points at which a thread waits inside that import count for a direct state.") \
     X("SR_DIRECT_STATE_SKIP", "number", "0", "state_direct.c", "Test-only (#2146): the first n points at which a direct state could be taken after the request are passed over, so a test reaches other places of the program.") \
     X("SR_DISC_ID", "string", "unset", "cheats.c,gui.c,hle_display.c,replay_checkpoint.c,gpu_sdl3vk/ge_gpu.c", "Disc ID set by the launcher: pause overlay, screenshot names, texture pack and dump [games] checks, and the cheat file's _S sections.") \
     X("SR_DISPLOG", "flag-presence", "off", "guest_interp.c,recomp.c", "Logs each guest dispatch with target, source pc and return address to stderr.") \
