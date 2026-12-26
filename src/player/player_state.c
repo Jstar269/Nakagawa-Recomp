@@ -10671,7 +10671,7 @@ bool player_render_notice_text(NkRenderFallback fallback, const char **heading,
 static const char *const player_render_effect_words[NK_RENDER_EFFECT_COUNT] = {
     "stencil effects", "color-test effects", "logic operations", "partial color writes",
     "pictures drawn in main memory", "wide frame buffers", "mipmapped textures", "lines",
-    "points"
+    "points", "texture effects"
 };
 
 bool player_render_effects_text(uint16_t effects, char *out, size_t out_capacity) {
@@ -21730,11 +21730,21 @@ void player_outdated_scan_run(PlayerOutdatedScan *scan) {
     }
 }
 
-bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game) {
+/* The same question on the launcher's own thread (PLAY, the build queue), which never waits for
+   this player's identity: hashing the source tree can take seconds, so only the scan's worker does
+   it (#4820). Until the first scan has ended the answer is false. */
+static bool player_selected_package_known_outdated(const PlayerApp *app, const GameRecord *game) {
     char root[NK_MAX_PATH];
+    return app && game && app->outdated.identity_known &&
+           title_page_can_build_here(nk_platform_host_kind()) && player_outdated_scan_game(game) &&
+           player_outdated_package_root(app, root, sizeof(root)) &&
+           player_package_built_by_older_version(root, game->disc_id, game->enhancement_package_id,
+                                                 &app->outdated.identity);
+}
+
+bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game) {
     if (!app || !game || !title_page_can_build_here(nk_platform_host_kind()) ||
-        !player_outdated_scan_game(game) ||
-        !player_outdated_package_root(app, root, sizeof(root))) return false;
+        !player_outdated_scan_game(game)) return false;
     if (!app->outdated.identity_known) {
         char source_root[NK_MAX_PATH];
         if (!player_app_build_source_root(app, source_root, sizeof(source_root)) ||
@@ -21743,9 +21753,7 @@ bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game
         }
         app->outdated.identity_known = true;
     }
-    return player_package_built_by_older_version(root, game->disc_id,
-                                                  game->enhancement_package_id,
-                                                  &app->outdated.identity);
+    return player_selected_package_known_outdated(app, game);
 }
 
 void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *scan,
@@ -22017,9 +22025,10 @@ bool player_app_request_play(PlayerApp *app, int game_index) {
                   (entry->state == PLAYER_REBUILD_PENDING ||
                    entry->state == PLAYER_REBUILD_ACTIVE);
     /* Ask only when a rebuild can follow: its disc is there and it is not
-       already waiting its turn. */
+       already waiting its turn. A PLAY pressed before the first scan has ended
+       starts the game without asking: an older package still runs. */
     if (!queued && !player_played_anyway(app, game->disc_id) && game->iso_path[0] &&
-        nk_platform_file_exists(game->iso_path) && player_app_selected_package_outdated(app, game)) {
+        nk_platform_file_exists(game->iso_path) && player_selected_package_known_outdated(app, game)) {
         player_app_discard_launch_request(app);
         app->outdated.reminder_visible = true;
         app->outdated.reminder_game = player_game_identity(game);
@@ -22620,7 +22629,7 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id) {
             const char *variant = j ? title->others[j - 1] : title->variant;
             GameRecord target;
             if (!player_rebuild_target(app, index, variant, &target) ||
-                !player_app_selected_package_outdated(app, &target)) continue;
+                !player_selected_package_known_outdated(app, &target)) continue;
             int at = player_rebuild_find_count(next, next->count, title->disc_id, variant);
             if (at >= 0) {
                 PlayerRebuildEntry *waiting = &next->entries[at];
@@ -22858,7 +22867,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         bool rebuilt_since = !entry->pinned && entry->kind == PLAYER_QUEUE_REBUILD &&
             app->outdated.scanned && app->outdated.identity_known &&
             index >= 0 && !player_app_game_is_outdated(app, &app->games[index]) &&
-            !player_app_selected_package_outdated(app, &app->games[index]);
+            !player_selected_package_known_outdated(app, &app->games[index]);
         bool built_since = index >= 0 && entry->kind == PLAYER_QUEUE_BUILD &&
             player_app_cached_game_has_runtime(app, &app->games[index]);
         if (index < 0 || rebuilt_since || built_since) {
@@ -22892,7 +22901,11 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                                    entry->disc_id);
                 continue;
             }
-            if (!player_app_selected_package_outdated(app, &target)) {
+            /* A queue the last session left starts beside the first scan; its worker says
+               whether this package is still outdated. */
+            if (!app->outdated.identity_known &&
+                (app->outdated.scan_running || app->outdated.scan_requested)) return;
+            if (!player_selected_package_known_outdated(app, &target)) {
                 player_dev_log_add(app, "rebuild", "%s: package no longer outdated", entry->disc_id);
                 player_rebuild_queue_drop(queue, i--);
                 continue;
