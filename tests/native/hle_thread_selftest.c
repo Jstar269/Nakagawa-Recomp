@@ -38186,13 +38186,14 @@ static void test_atrac_context_abi(void) {
     expect(sr_syscall(&cpu, NID_SCE_ATRAC_GET_ID) == ATRAC_ERROR_INVALID_CODECTYPE,
            "sceAtracGetAtracID rejects an unsupported codec type");
 
-    uint32_t ids[8];
-    for (unsigned i = 0; i < 8; i++) {
+    enum { IDS = 2 };   /* ATRAC3+ has two IDs without a Reinit, 0 and 1 (PSP-AT3-004) */
+    uint32_t ids[IDS];
+    for (unsigned i = 0; i < IDS; i++) {
         cpu.r[4] = ATRAC_CODEC_AT3PLUS;
         ids[i] = sr_syscall(&cpu, NID_SCE_ATRAC_GET_ID);
         expect(ids[i] == i, "sceAtracGetAtracID allocates the next tracked context");
     }
-    cpu.r[4] = ATRAC_CODEC_AT3;
+    cpu.r[4] = ATRAC_CODEC_AT3PLUS;
     expect(sr_syscall(&cpu, NID_SCE_ATRAC_GET_ID) == ATRAC_ERROR_NO_ATRACID,
            "sceAtracGetAtracID reports exhaustion instead of fabricating an ID");
 
@@ -38317,9 +38318,9 @@ static void test_atrac_context_abi(void) {
 
     /* SetDataAndGetID with a malformed track must not hand out a
      * half-configured context: the slot stays available for reuse. */
-    cpu.r[4] = ids[7];
+    cpu.r[4] = ids[1];
     expect(sr_syscall(&cpu, NID_SCE_ATRAC_RELEASE_ID) == 0,
-           "sceAtracReleaseAtracID frees id 7 for the malformed-track check");
+           "sceAtracReleaseAtracID frees id 1 for the malformed-track check");
     g_mem[0x200] = 'R'; g_mem[0x201] = 'I'; g_mem[0x202] = 'F'; g_mem[0x203] = 'F';
     g_mem[0x204] = 0; g_mem[0x205] = 0; g_mem[0x206] = 0; g_mem[0x207] = 0;
     g_mem[0x208] = 'W'; g_mem[0x209] = 'A'; g_mem[0x20a] = 'V'; g_mem[0x20b] = 'E';
@@ -38330,15 +38331,15 @@ static void test_atrac_context_abi(void) {
     expect(sr_syscall(&cpu, NID_SCE_ATRAC_SET_DATA_AND_GET_ID) == ATRAC_ERROR_UNKNOWN_FORMAT,
            "sceAtracSetDataAndGetID rejects a malformed track");
     cpu.r[4] = ATRAC_CODEC_AT3PLUS;
-    expect(sr_syscall(&cpu, NID_SCE_ATRAC_GET_ID) == 7,
+    expect(sr_syscall(&cpu, NID_SCE_ATRAC_GET_ID) == 1,
            "the rejected SetDataAndGetID slot is reusable, not half-configured");
 
     /* A chunk whose declared payload runs past the fed bytes must be rejected
      * too: the parser may not read beyond the validated guest span. The file goes on, so the
      * piece is too short (#5930). */
-    cpu.r[4] = ids[7];
+    cpu.r[4] = ids[1];
     expect(sr_syscall(&cpu, NID_SCE_ATRAC_RELEASE_ID) == 0,
-           "sceAtracReleaseAtracID frees id 7 for the truncated-payload check");
+           "sceAtracReleaseAtracID frees id 1 for the truncated-payload check");
     g_mem[0x300] = 'R'; g_mem[0x301] = 'I'; g_mem[0x302] = 'F'; g_mem[0x303] = 'F';
     g_mem[0x304] = 0; g_mem[0x305] = 0; g_mem[0x306] = 1; g_mem[0x307] = 0;   /* RIFF size 0x100 */
     g_mem[0x308] = 'W'; g_mem[0x309] = 'A'; g_mem[0x30a] = 'V'; g_mem[0x30b] = 'E';
@@ -38357,10 +38358,10 @@ static void test_atrac_context_abi(void) {
     expect(sr_syscall(&cpu, NID_SCE_ATRAC_SET_DATA_AND_GET_ID) == ATRAC_ERROR_SIZE_TOO_SMALL,
            "sceAtracSetDataAndGetID rejects a chunk payload past the fed bytes");
     cpu.r[4] = ATRAC_CODEC_AT3PLUS;
-    expect(sr_syscall(&cpu, NID_SCE_ATRAC_GET_ID) == 7,
+    expect(sr_syscall(&cpu, NID_SCE_ATRAC_GET_ID) == 1,
            "the truncated-payload rejection also leaves the slot reusable");
 
-    for (unsigned i = 0; i < 8; i++) {
+    for (unsigned i = 0; i < IDS; i++) {
         cpu.r[4] = ids[i];
         expect(sr_syscall(&cpu, NID_SCE_ATRAC_RELEASE_ID) == 0,
                "sceAtracReleaseAtracID releases a tracked context");
@@ -55115,6 +55116,14 @@ static uint32_t tk_open(uint32_t ring) {
     memcpy(&g_mem[TK_RING - 0x08000000u], &g_mem[TK_FILE - 0x08000000u], ring);
     return tk_call(NID_SCE_ATRAC_SET_DATA_AND_GET_ID, TK_RING, ring, 0u, 0u);
 }
+/* The same for a game that gives a stream the second buffer it needs: one that loops in the middle of its file
+ * plays with nothing less (PSP-AT3-004, s-loop). */
+static uint32_t tk_open_loop(uint32_t ring) {
+    const uint32_t id = tk_open(ring);
+    if (id < 8u && tk_call(NID_SCE_ATRAC_IS_SECOND_BUFFER_NEEDED, id, 0u, 0u, 0u) == 1u)
+        (void)tk_call(TK_SECOND_SET, id, TK_FILE, 0x1000u, 0u);
+    return id;
+}
 static uint32_t tk_word(uint32_t nid, uint32_t id) {
     MEM_W32(TK_OUT, 0xdeadbeefu);
     return tk_call(nid, id, TK_OUT, 0u, 0u) == 0u ? MEM_R32(TK_OUT) : 0xffffffffu;
@@ -55233,7 +55242,7 @@ static void test_atrac3plus_stream_loop_5634(void) {
     sr_hle_test_atrac_caps_reset();
     for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
         (void)tk_add_loop(tk_build_at3p(0x800u), 88u, 22784u, rows[r].loop_end);
-        const uint32_t id = tk_open(0x4000u);
+        const uint32_t id = tk_open_loop(0x4000u);
         uint32_t end = 0u, pos = 0u, calls = 0u, loops = 0u;
         int refill_ok = 0;
         int ok = id < 8u && tk_call(TK_SET_LOOP, id, rows[r].loops, 0u, 0u) == 0u;
@@ -55290,7 +55299,7 @@ static void test_at3_seek_and_loop_sound_5634(void) {
     sr_hle_init();
     sr_hle_test_atrac_caps_reset();
     /* The track streamed from the start: its first call is the one measured on a PSP (#1096). */
-    uint32_t size = tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES), end = 0u, pos = 0u, id = tk_open(RING);
+    uint32_t size = tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES), end = 0u, pos = 0u, id = tk_open_loop(RING);
     memset(s_tk_track, 0, sizeof(s_tk_track));
     int ok = id < 8u, loud = 0;
     while (ok && !end && pos < TK_AT3_SAMPLES) {
@@ -55307,7 +55316,7 @@ static void test_at3_seek_and_loop_sound_5634(void) {
     tk_close(id);
     expect(ok && loud && pos > 8u * 1024u, "#5685: the streamed ATRAC3 tone plays");
 
-    id = tk_open(size);
+    id = tk_open_loop(size);
     ok = id < 8u;
     pos = 0u;
     for (unsigned c = 0; ok && c < 6u; c++) {
@@ -55340,7 +55349,7 @@ static void test_at3_seek_and_loop_sound_5634(void) {
         const int far_track = loops[r].late == 2u, late = loops[r].late == 1u;
         const uint32_t offset = far_track ? FAR_OFFSET : TK_AT3_OFFSET, samples = far_track ? FAR_SAMPLES : TK_AT3_SAMPLES;
         size = tk_add_loop(tk_build_at3(offset, samples), DATA_CHUNK, loops[r].start, loops[r].end);
-        id = tk_open(loops[r].ring ? RING : size);
+        id = tk_open_loop(loops[r].ring ? RING : size);
         unsigned rewinds = 0u;
         ok = id < 8u;
         if (late) ok = ok && tk_feed(id) && tk_decode(id, &end) == 955;
@@ -55439,7 +55448,7 @@ static void test_at3_loop_count_change_5634(void) {
     sr_hle_test_atrac_caps_reset();
     for (unsigned r = 0; r < sizeof(rows) / sizeof(rows[0]); r++) {
         (void)tk_add_loop(tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES), 68u, rows[r].start, rows[r].end);
-        const uint32_t id = tk_open(RING);
+        const uint32_t id = tk_open_loop(RING);
         const uint32_t info = tk_call(0x231fc6b7u /* _sceAtracGetContextAddress */, id, 0u, 0u, 0u) + 0x80u;
         int loops = rows[r].before;
         uint32_t end = 0u, pos = 0u;
@@ -55466,7 +55475,7 @@ static void test_at3_loop_count_change_5634(void) {
     /* A count set with the bytes after the loop end already in a full ring asks for the loop at once,
      * so the game has time to read it. */
     (void)tk_add_loop(tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES), 68u, 1500u, 4000u);
-    const uint32_t id = tk_open(RING);
+    const uint32_t id = tk_open_loop(RING);
     int ok = id < 8u && tk_feed(id) && tk_call(TK_SET_LOOP, id, 0xffffffffu, 0u, 0u) == 0u &&
              tk_call(NID_SCE_ATRAC_GET_STREAM_DATA_INFO, id, TK_OUT + 12u, TK_OUT + 16u, TK_OUT + 20u) == 0u;
     expect(ok && MEM_R32(TK_OUT + 16u) >= TD_MONO_FRAME &&
@@ -55476,7 +55485,7 @@ static void test_at3_loop_count_change_5634(void) {
     /* Loops turned on past the loop end, two refills queued, then off again: at once, or after the
      * one call that goes back to the loop. */
     for (unsigned looped = 0; looped < 2u; looped++) {
-        const uint32_t ring = tk_open(RING);
+        const uint32_t ring = tk_open_loop(RING);
         uint32_t end = 0u, pos = 0u;
         ok = ring < 8u;
         for (unsigned c = 0; ok && !end && c < 60u; c++) {
@@ -55581,7 +55590,7 @@ static void test_at3_loop_and_seek_model_5634(void) {
             MEM_W32(TK_FILE + 68u + 72u, TK_AT3_FRAMES * TD_MONO_FRAME - rows[r].cut);
             m.last -= 1024u;
         }
-        const uint32_t id = tk_open(rows[r].cut ? CUT_RING : RING);
+        const uint32_t id = tk_open_loop(rows[r].cut ? CUT_RING : RING);
         int ok = id < 8u, finite = 0;
         for (unsigned p = 0; ok && p < rows[r].parts; p++) {
             m.loops = rows[r].part[p].loops;
@@ -56257,9 +56266,10 @@ static void test_at3_synthetic_decode_bookkeeping(void) {
     MEM_W32(OUT_REMAIN, 0xdeadbeefu);
     uint32_t end_ret = sr_syscall(&cpu, NID_SCE_ATRAC_DECODE_DATA);
     expect(end_ret == ATRAC_ERROR_DECODE_DATA_AFTER_END &&
-               MEM_R32(OUT_N) == 0u && MEM_R32(OUT_END) == 0u &&
-               MEM_R32(OUT_REMAIN) == 0xffffffffu,
-           "AT3 DecodeData after the final frame returns 0x80630024 with outN=0");
+               MEM_R32(OUT_N) == 0u && MEM_R32(OUT_END) == 1u &&
+               MEM_R32(OUT_REMAIN) == 0xdeadbeefu,
+           "AT3 DecodeData after the final frame returns 0x80630024 with 0 samples and the end flag, and leaves "
+           "the remaining frames alone (PSP-AT3-004)");
     expect(td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u) == 0u,
            "AT3 fixture releases its decoder context");
 
@@ -56706,7 +56716,7 @@ static void test_at3_set_data_delay_2048_1096(void) {
                    AT1096_BAD_CODEC_PARAMS,
                "#5930: one sample more than the claimed data chunk holds is refused");
         id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
-        expect(id == 0u, "#1096: the refused overrun tracks left every ID free");
+        expect(id == 2u, "#1096: the refused overrun tracks left every ID free");
         if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
     }
 
@@ -56717,7 +56727,7 @@ static void test_at3_set_data_delay_2048_1096(void) {
                AT1096_BAD_CODEC_PARAMS,
            "#1096: sceAtracSetDataAndGetID refuses the delay-2048 track the same way");
     id = td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u);
-    expect(id == 0u, "#1096: the refused sceAtracSetDataAndGetID left every ID free");
+    expect(id == 2u, "#1096: the refused sceAtracSetDataAndGetID left every ID free");
     if (id < 8u) (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
 }
 
@@ -57230,15 +57240,14 @@ static void test_atrac_first_piece_too_short_5930(void) {
  * check the OMA/AA3 header and fail closed for a well-formed one (the AA3
  * container is not modelled). sceAtracReinit(at3Count, at3plusCount) ignored
  * its counts; it now reserves ID slots per codec. Error codes and the Reinit
- * budget come from the public PPSSPP reference. The NO_MEMORY pinned here is this
- * runtime's answer: PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded
- * on a PSP) has 0x80000022 beyond the budget (#2807). */
+ * budget come from the public PPSSPP reference; the grants and 0x80000022 beyond the
+ * budget are PSP-measured (PSP-AT3-004). */
 #define NID_SCE_ATRAC_SET_AA3_DATA_AND_GET_ID             0x5622b7c1u
 #define NID_SCE_ATRAC_SET_AA3_HALFWAY_BUFFER_AND_GET_ID   0x5dd66588u
 #define AT1379_NID_REINIT          0x132f1ecau
 #define AT1379_AA3_INVALID_DATA    0x80631003u
 #define AT1379_AA3_SIZE_TOO_SMALL  0x80631004u
-#define AT1379_NO_MEMORY           0x80020190u
+#define AT1379_OVER_BUDGET         0x80000022u
 /* "ea3" tag (syncsafe size 0), then an "EA3" header whose codec byte is at +32. */
 static void at1379_build_aa3(uint32_t base, uint8_t codecByte) {
     for (uint32_t i = 0; i < 128u; i++) MEM_W8(base + i, 0u);
@@ -57364,14 +57373,14 @@ static void test_atrac_aa3_and_reinit_1379(void) {
     for (uint32_t id = 0u; id < 3u; id++)
         (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
 
-    /* Over budget: grant what fits, report no-memory. Budget 6, ATRAC3+ costs 2. */
+    /* Over budget: grant what fits, then 0x80000022. Budget 6, ATRAC3+ costs 2. */
     expect(at1379_reinit(0u, 3u) == 0u,
            "#1379: three ATRAC3+ contexts fit the budget exactly");
     expect(td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u) ==
                ATRAC_ERROR_NO_ATRACID,
            "#1379: no ATRAC3 slot is left after three ATRAC3+ contexts");
-    expect(at1379_reinit(0u, 4u) == AT1379_NO_MEMORY,
-           "#1379: four ATRAC3+ contexts exceed the budget (NO_MEMORY)");
+    expect(at1379_reinit(0u, 4u) == AT1379_OVER_BUDGET,
+           "#1379: four ATRAC3+ contexts exceed the budget (0x80000022)");
     {
         uint32_t n = 0u;
         while (n < 9u && td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3PLUS, 0u, 0u, 0u) < 8u) n++;
@@ -57392,7 +57401,7 @@ static void test_atrac_aa3_and_reinit_1379(void) {
                td24b_dispatch4(NID_SCE_ATRAC_GET_ID, ATRAC_CODEC_AT3, 0u, 0u, 0u) ==
                    ATRAC_ERROR_NO_ATRACID,
            "#1379: negative counts reserve nothing");
-    expect(at1379_reinit(0x7fffffffu, 0x7fffffffu) == AT1379_NO_MEMORY,
+    expect(at1379_reinit(0x7fffffffu, 0x7fffffffu) == AT1379_OVER_BUDGET,
            "#1379: huge counts are bounded by the budget");
     sr_hle_test_atrac_caps_reset();   /* later tests start from the default pool */
 }
@@ -57508,9 +57517,9 @@ static void test_atrac_guest_context_322(void) {
            "offset, file size, buffer and buffer size");
 
     /* loopNum follows SetLoopNum, and a game's own write is what the library reads. */
-    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_LOOP_NUM_322, id, 2u, 0u, 0u) == 0u &&
-               MEM_R32(info + 0x28u) == 2u,
-           "sceAtracSetLoopNum is written to the context's loopNum");
+    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_LOOP_NUM_322, id, 2u, 0u, 0u) == 0x80630021u &&
+               MEM_R32(info + 0x28u) == 0u,
+           "sceAtracSetLoopNum is refused for a track without a loop, and the context's loopNum stays (PSP-AT3-004)");
     MEM_W32(info + 0x28u, 7u);
     expect(td24b_dispatch4(NID_SCE_ATRAC_GET_LOOP_STATUS_322, id, LOOP_OUT, LOOP_FLAG, 0u) == 0u &&
                MEM_R32(LOOP_OUT) == 7u,
@@ -57627,9 +57636,11 @@ static void test_atrac_context_ids_loadexec_322(void) {
     }
     uint8_t before[0x100];
     for (uint32_t b = 0; b < 0x100u; b++) before[b] = (uint8_t)MEM_R8(ctx0 + b);
-    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_LOOP_NUM_322, id1, 3u, 0u, 0u) == 0u &&
+    const uint32_t looped = tk_add_loop(tk_build_at3(TK_AT3_OFFSET, TK_AT3_SAMPLES), 68u, 1500u, 4000u);
+    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_DATA, id1, TK_FILE, looped, 0u) == 0u &&
+               td24b_dispatch4(NID_SCE_ATRAC_SET_LOOP_NUM_322, id1, 3u, 0u, 0u) == 0u &&
                MEM_R32(ctx1 + 0x80u + 0x28u) == 3u,
-           "context fixture: SetLoopNum on the second ID");
+           "context fixture: a looped track and its SetLoopNum on the second ID");
     int same = 1;
     for (uint32_t b = 0; b < 0x100u; b++) if (MEM_R8(ctx0 + b) != before[b]) same = 0;
     expect(same, "a call on one ID leaves another ID's context untouched");
@@ -88115,6 +88126,8 @@ static void test_atrac3plus_refill_after_loop_rewind(void) {
     if (id >= 8u) return;
     expect(td24b_dispatch4(NID_SCE_ATRAC_SET_LOOP_NUM_AU03, id, 0xffffffffu, 0u, 0u) == 0u,
            "ATRAC3+ loop refill: the track is set to loop");
+    expect(td24b_dispatch4(NID_SCE_ATRAC_SET_SECOND_BUFFER, id, AU03_TRACK, size, 0u) == 0u,
+           "ATRAC3+ loop refill: the second buffer the track needs is given");
     for (unsigned i = 0; i < 2u; ++i) {
         uint32_t ret = td1096_decode(id, AU03_PCM, AU03_OUT_N, AU03_OUT_END, AU03_OUT_REMAIN);
         expect(ret == 0u && MEM_R32(AU03_OUT_N) == SAMPLES && MEM_R32(AU03_OUT_END) == 0u,
@@ -88168,6 +88181,335 @@ static void test_atrac3plus_missing_frame_without_refill(void) {
                MEM_R32(AU03_OUT_REMAIN) == 0xdeadbeefu,
            "ATRAC3+ missing frame without refill leaves guest outputs untouched");
     (void)td24b_dispatch4(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+}
+
+/* The sceAtrac calls of a plain ATRAC3 track against a PSP's (#6094): the case at3-calls (run_at3_calls in
+ * tests/fixtures/psp_oracle/probe.c), step by step, against every word of the records of PSP-AT3-004 listed here,
+ * PSP-measured on 2026-12-26 (UTC) on one PSP-3000 in the game context. The track is the case's own: two channels,
+ * 304-byte frames of synthetic sound, no game data. The samples' hash (the last word) is not compared: the PSP's
+ * decoder and the host's may round differently. */
+enum { A3R_TRACK = 0x08100000u, A3R_BUFFER = 0x08180000u, A3R_OUT = 0x08004200u, A3R_PCM = 0x08190000u,
+       A3R_FRAME = 304u, A3R_RING_FRAMES = 8u, A3R_NOT_CALLED = 0xfffffffeu, A3R_UNTOUCHED = 0x5a5a5a5au };
+static const struct { const char *name; uint32_t want[16]; } k_a3r_rows[] = {
+        {"ids", {0x80630004u, 0x80630004u, 0x80630004u, 2, 3, 0x80630003u, 0x80630003u, 0x80630003u, 0, 1, 0x80630003u, 0x80630003u, 0x80630003u, 0x80630005u, 0x80630005u, 0x80630005u}},
+        {"unset", {2, 0x80630010u, 0x5a5a5a5au, 0x80630010u, 0x5a5a5a5au, 0x80630010u, 0x5a5a5a5au, 0x80630010u, 0x80630010u, 0x80630010u, 0x80630010u, 0x80630010u, 0x80630010u, 0x80630010u, 0x5a5a5a5au, 0}},
+        {"badid", {0x80630005u, 0x80630005u, 0x80630005u, 0x80630005u, 0x80630005u, 0x80630005u, 0x80630005u, 0x80630005u, 0x80630005u, 0x80630005u, 0x80630005u, 0x80630005u, 0x80630005u, 0x80630005u, 0x80630005u, 0x80630005u}},
+        {"setdata", {0x80630011u, 0x80630011u, 0x80630011u, 0x80630011u, 0x80630011u, 0x80630011u, 0, 0, 0x80630006u, 0x80630007u, 0, 0, 0, 0, 0, 0}},
+        {"over", {0, 0, 0, 0, 0x3dcu, 0x80630018u, 0x3dcu, 0, 0, 0x3dbu, 0, 0, 0, 7, 0xa826b6bau, 0}},
+        {"reinit0", {1, 1, 0, 1, 0x80630003u, 1, 0x80630003u, 0x80000021u, 0, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu}},
+        {"reinit1", {6, 0, 0, 0, 0x80630003u, 6, 0x80630003u, 0x80000021u, 0, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu}},
+        {"reinit2", {0, 3, 0, 3, 0x80630003u, 0, 0x80630003u, 0x80000021u, 0, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu}},
+        {"reinit3", {4, 1, 0, 1, 0x80630003u, 4, 0x80630003u, 0x80000021u, 0, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu}},
+        {"reinit4", {8, 0, 0x80000022u, 0, 0x80630003u, 6, 0x80630003u, 0x80000021u, 0, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu}},
+        {"reinit5", {0, 0, 0, 0, 0x80630003u, 0, 0x80630003u, 0xfffffffeu, 0, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu}},
+        {"reinit6", {0xffffffffu, 1, 0, 0, 0x80630003u, 0, 0x80630003u, 0xfffffffeu, 0, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu}},
+        {"reinit7", {2, 2, 0, 2, 0x80630003u, 2, 0x80630003u, 0x80000021u, 0, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu, 0xfffffffeu}},
+        {"whole-open", {2, 0, 0x80630021u, 0xffffffffu, 0, 0, 0, 0, 0, 0x3bbu, 0, 0, 0, 0, 0, 0x76cu}},
+        {"whole-d00", {0, 0x3bbu, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0x400u, 0, 0x3bbu, 0, 0, 0, 0xe11ea1eau}},
+        {"whole-d01", {0, 0x400u, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0x400u, 0, 0x7bbu, 0, 0, 0, 0x607f46f8u}},
+        {"whole-d02", {0, 0x400u, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0x400u, 0, 0xbbbu, 0, 0, 0, 0x9de0fa10u}},
+        {"whole-d03", {0, 0x400u, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0x45u, 0, 0xfbbu, 0, 0, 0, 0xa826b6bau}},
+        {"whole-d04", {0, 0x45u, 1, 0xffffffffu, 0, 0, 0, 0, 0, 0, 0x80630024u, 0x5a5a5a5au, 0, 0, 0, 0x9d923ad6u}},
+        {"whole-d05", {0x80630024u, 0, 1, 0x5a5a5a5au, 0, 0, 0, 0, 0, 0, 0x80630024u, 0x5a5a5a5au, 0, 0, 0, 0x811c9dc5u}},
+        {"whole-d06", {0x80630024u, 0, 1, 0x5a5a5a5au, 0, 0, 0, 0, 0, 0, 0x80630024u, 0x5a5a5a5au, 0, 0, 0, 0x811c9dc5u}},
+        {"s-all-open", {2, 0, 0xfffffffeu, 7, 0, 0, 0x17cu, 0x9ccu, 0, 0x3bbu, 0, 0, 0, 0, 0, 0x9ccu}},
+        {"s-all-d00", {0, 0x3bbu, 0, 6, 0, 0, 0x2acu, 0x9ccu, 0, 0x400u, 0, 0x3bbu, 0, 0, 0, 0xe11ea1eau}},
+        {"s-all-d01", {0, 0x400u, 0, 7, 0, 0x2acu, 0x130u, 0xc78u, 0, 0x400u, 0, 0x7bbu, 0, 0, 0, 0x607f46f8u}},
+        {"s-all-d02", {0, 0x400u, 0, 7, 0, 0x3dcu, 0x130u, 0xda8u, 0, 0x400u, 0, 0xbbbu, 0, 0, 0, 0x9de0fa10u}},
+        {"s-all-d06", {0, 0x400u, 0, 7, 0, 0x89cu, 0xe4u, 0x1268u, 0, 0x400u, 0, 0x1bbbu, 0, 0, 0, 0xba0c7dabu}},
+        {"s-all-d07", {0, 0x400u, 0, 7, 0, 0, 0x130u, 0x134cu, 0, 0x400u, 0, 0x1fbbu, 0, 0, 0, 0x1eb0ccccu}},
+        {"s-all-d14", {0, 0x400u, 0, 7, 0, 0x850u, 0x130u, 0x1b9cu, 0, 0x400u, 0, 0x3bbbu, 0, 0, 0, 0xfc377f64u}},
+        {"s-all-d15", {0, 0x400u, 0, 0xfffffffeu, 0, 0, 0, 0, 0, 0x400u, 0, 0x3fbbu, 0, 0, 0, 0x278d6a83u}},
+        {"s-all-d20", {0, 0x400u, 0, 0xfffffffeu, 0, 0, 0, 0, 0, 0x235u, 0, 0x53bbu, 0, 0, 0, 0x4f78adafu}},
+        {"s-all-d21", {0, 0x235u, 1, 0xfffffffeu, 0, 0, 0, 0, 0, 0, 0x80630024u, 0x5a5a5a5au, 0, 0, 0, 0x275d0f05u}},
+        {"s-all-d22", {0x80630024u, 0, 1, 0x5a5a5a5au, 0, 0, 0, 0, 0, 0, 0x80630024u, 0x5a5a5a5au, 0, 0, 0, 0x811c9dc5u}},
+        {"s-all-d23", {0x80630024u, 0, 1, 0x5a5a5a5au, 0, 0, 0, 0, 0, 0, 0x80630024u, 0x5a5a5a5au, 0, 0, 0, 0x811c9dc5u}},
+        {"s-part-d05", {0, 0x400u, 0, 1, 0, 0, 0x89cu, 0x9ccu, 0, 0x400u, 0, 0x17bbu, 0, 0, 0, 0xc8b66e21u}},
+        {"s-part-d06", {0, 0x400u, 0, 1, 0, 0x130u, 0x850u, 0xafcu, 0, 0x400u, 0, 0x1bbbu, 0, 0, 0, 0xba0c7dabu}},
+        {"s-part-d12", {0, 0x400u, 0, 1, 0, 0x850u, 0x130u, 0x121cu, 0, 0x400u, 0, 0x33bbu, 0, 0, 0, 0x436f8f2eu}},
+        {"s-part-d13", {0, 0x400u, 0, 1, 0, 0, 0x850u, 0x134cu, 0, 0x400u, 0, 0x37bbu, 0, 0, 0, 0x9626a941u}},
+        {"s-part-d20", {0, 0x400u, 0, 1, 0, 0x850u, 0x130u, 0x1b9cu, 0, 0x235u, 0, 0x53bbu, 0, 0, 0, 0x4f78adafu}},
+        {"s-part-d21", {0, 0x235u, 1, 0xfffffffeu, 0, 0, 0, 0, 0, 0, 0x80630024u, 0x5a5a5a5au, 0, 0, 0, 0x275d0f05u}},
+        {"s-dry-d06", {0, 0x400u, 0, 0, 0, 0, 0x980u, 0x9ccu, 0, 0x400u, 0, 0x1bbbu, 0, 0, 0, 0xba0c7dabu}},
+        {"s-dry-d07", {0x80630023u, 0, 0, 0x5a5a5a5au, 0, 0, 0x980u, 0x9ccu, 0, 0x400u, 0, 0x1bbbu, 0, 0, 0, 0x811c9dc5u}},
+        {"s-dry-d08", {0, 0x400u, 0, 7, 0, 0, 0x130u, 0x134cu, 0, 0x400u, 0, 0x1fbbu, 0, 0, 0, 0x1eb0ccccu}},
+        {"s-dry-d15", {0, 0x400u, 0, 0, 0, 0, 0x980u, 0x134cu, 0, 0x400u, 0, 0x3bbbu, 0, 0, 0, 0xfc377f64u}},
+        {"s-dry-d16", {0x80630023u, 0, 0, 0x5a5a5a5au, 0, 0, 0x980u, 0x134cu, 0, 0x400u, 0, 0x3bbbu, 0, 0, 0, 0x811c9dc5u}},
+        {"s-dry-d17", {0, 0x400u, 0, 0xfffffffeu, 0, 0, 0, 0, 0, 0x400u, 0, 0x3fbbu, 0, 0, 0, 0x278d6a83u}},
+        {"s-dry-d23", {0, 0x235u, 1, 0xfffffffeu, 0, 0, 0, 0, 0, 0, 0x80630024u, 0x5a5a5a5au, 0, 0, 0, 0x275d0f05u}},
+        {"loop0-open", {2, 0, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0x3bbu, 0, 0, 0, 0, 1, 0xc70u}},
+        {"loop0-d05", {0, 0x400u, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0x400u, 0, 0x17bbu, 0, 0, 1, 0xc8b66e21u}},
+        {"loop0-d06", {0, 0x400u, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0x385u, 0, 0x1bbbu, 0, 0, 0, 0xba0c7dabu}},
+        {"loop0-d07", {0, 0x385u, 1, 0xffffffffu, 0, 0, 0, 0, 0, 0, 0x80630024u, 0x5a5a5a5au, 0, 0, 0, 0xd25fd879u}},
+        {"loop1-open", {2, 0, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0x3bbu, 0, 0, 0, 1, 1, 0xc70u}},
+        {"loop1-d00", {0, 0x3bbu, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0x400u, 0, 0x3bbu, 0, 1, 1, 0xe11ea1eau}},
+        {"loop1-d05", {0, 0x400u, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0x400u, 0, 0x17bbu, 0, 1, 1, 0xc8b66e21u}},
+        {"loop1-d06", {0, 0x400u, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0x3bbu, 0, 0x800u, 0, 0, 1, 0xba0c7dabu}},
+        {"loop1-d07", {0, 0x3bbu, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0x400u, 0, 0xbbbu, 0, 0, 1, 0x59ecdb47u}},
+        {"loop1-d08", {0, 0x400u, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0x400u, 0, 0xfbbu, 0, 0, 1, 0xa826b6bau}},
+        {"loop1-d10", {0, 0x400u, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0x400u, 0, 0x17bbu, 0, 0, 1, 0xc8b66e21u}},
+        {"loop1-d11", {0, 0x400u, 0, 0xffffffffu, 0, 0, 0, 0, 0, 0x385u, 0, 0x1bbbu, 0, 0, 0, 0xba0c7dabu}},
+        {"loop1-d12", {0, 0x385u, 1, 0xffffffffu, 0, 0, 0, 0, 0, 0, 0x80630024u, 0x5a5a5a5au, 0, 0, 0, 0xd25fd879u}},
+        {"s-loop-open", {2, 0, 0, 7, 0, 0, 0x1c0u, 0xa10u, 0, 0x3bbu, 0, 0, 0, 1, 1, 0xa10u}},
+        {"s-loop-d00", {0x80630012u, 0x5a5a5a5au, 0x5a5a5a5au, 0x5a5a5a5au, 0, 0, 0x1c0u, 0xa10u, 0, 0x3bbu, 0, 0, 0, 1, 1, 0x811c9dc5u}},
+        {"s-loop-d01", {0x80630012u, 0x5a5a5a5au, 0x5a5a5a5au, 0x5a5a5a5au, 0, 0, 0x1c0u, 0xa10u, 0, 0x3bbu, 0, 0, 0, 1, 1, 0x811c9dc5u}},
+        {"s-loop-d02", {0x80630012u, 0x5a5a5a5au, 0x5a5a5a5au, 0x5a5a5a5au, 0, 0, 0x1c0u, 0xa10u, 0, 0x3bbu, 0, 0, 0, 1, 1, 0x811c9dc5u}},
+        {"s-part-open", {2, 0, 0xfffffffeu, 7, 0, 0, 0x17cu, 0x9ccu, 0, 0x3bbu, 0, 0, 0, 0, 0, 0x9ccu}},
+        {"s-dry-open", {2, 0, 0xfffffffeu, 7, 0, 0, 0x17cu, 0x9ccu, 0, 0x3bbu, 0, 0, 0, 0, 0, 0x9ccu}},
+};
+static uint32_t s_a3r_seen, s_a3r_wrong;
+static void a3r_check(const char *name, const uint32_t *got, uint32_t words) {
+    for (size_t r = 0; r < sizeof(k_a3r_rows) / sizeof(k_a3r_rows[0]); r++) {
+        if (strcmp(name, k_a3r_rows[r].name) != 0) continue;
+        s_a3r_seen++;
+        for (uint32_t i = 0; i < words; i++) {
+            if (got[i] == k_a3r_rows[r].want[i]) continue;
+            s_a3r_wrong++;
+            fprintf(stderr, "at3-calls-%s out%u: 0x%x, a PSP has 0x%x\n", name, (unsigned)i, (unsigned)got[i],
+                    (unsigned)k_a3r_rows[r].want[i]);
+        }
+    }
+}
+static uint32_t a3r_call(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
+    return td24b_dispatch4(nid, a0, a1, a2, a3);
+}
+static uint32_t a3r_out(uint32_t i) { return MEM_R32(A3R_OUT + 4u * i); }
+static void a3r_untouched(void) { for (uint32_t i = 0; i < 8u; i++) MEM_W32(A3R_OUT + 4u * i, A3R_UNTOUCHED); }
+
+static void a3r_bits(uint8_t *unit, uint32_t *bit, uint32_t value, uint32_t width) {
+    for (uint32_t i = 0; i < width; i++, (*bit)++)
+        if ((value >> (width - 1u - i)) & 1u) unit[*bit >> 3] |= (uint8_t)(0x80u >> (*bit & 7u));
+}
+static void a3r_unit(uint8_t *unit, uint32_t tag) {
+    int m[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int amp = (int)(12u + tag % 19u);
+    uint32_t bit = 0u;
+    m[tag % 8u] = ((tag / 8u) & 1u) ? -amp : amp;
+    m[(tag % 8u) ^ 4u] = 6;
+    a3r_bits(unit, &bit, 0x28u, 6u);
+    a3r_bits(unit, &bit, 0u, 15u);
+    a3r_bits(unit, &bit, 1u, 1u);
+    a3r_bits(unit, &bit, 7u, 3u);
+    a3r_bits(unit, &bit, 51u, 6u);
+    for (uint32_t i = 0; i < 8u; i++) a3r_bits(unit, &bit, (uint32_t)m[i] & 0x3fu, 6u);
+}
+static uint32_t a3r_build(uint32_t frames, uint32_t samples, uint32_t loop_start, uint32_t loop_end, uint32_t *header) {
+    const uint32_t t = A3R_TRACK;
+    memset(&g_mem[t - 0x08000000u], 0, 0x3000u);
+    memcpy(&g_mem[t - 0x08000000u], "RIFF", 4);
+    memcpy(&g_mem[t - 0x08000000u + 8u], "WAVEfmt ", 8);
+    MEM_W32(t + 16u, 32u);
+    MEM_W16(t + 20u, 0x0270u); MEM_W16(t + 22u, 2u);
+    MEM_W32(t + 24u, 44100u); MEM_W32(t + 28u, 13230u);
+    MEM_W16(t + 32u, A3R_FRAME); MEM_W16(t + 36u, 14u); MEM_W16(t + 38u, 1u);
+    MEM_W32(t + 40u, 4096u); MEM_W16(t + 48u, 1u);
+    memcpy(&g_mem[t - 0x08000000u + 52u], "fact", 4);
+    MEM_W32(t + 56u, 8u); MEM_W32(t + 60u, samples); MEM_W32(t + 64u, 1024u);
+    uint32_t at = 68u;
+    if (loop_end != 0u) {
+        memcpy(&g_mem[t - 0x08000000u + at], "smpl", 4);
+        MEM_W32(t + at + 4u, 60u); MEM_W32(t + at + 20u, 60u); MEM_W32(t + at + 36u, 1u);
+        MEM_W32(t + at + 52u, loop_start); MEM_W32(t + at + 56u, loop_end);
+        at += 68u;
+    }
+    memcpy(&g_mem[t - 0x08000000u + at], "data", 4);
+    MEM_W32(t + at + 4u, frames * A3R_FRAME);
+    at += 8u;
+    MEM_W32(t + 4u, at + frames * A3R_FRAME - 8u);
+    for (uint32_t f = 0; f < frames; f++) {
+        a3r_unit(&g_mem[t - 0x08000000u + at + f * A3R_FRAME], 3u * f + 1u);
+        a3r_unit(&g_mem[t - 0x08000000u + at + f * A3R_FRAME + A3R_FRAME / 2u], 3u * f + 2u);
+    }
+    *header = at;
+    return at + frames * A3R_FRAME;
+}
+static void a3r_state(uint32_t id, uint32_t *w) {
+    a3r_untouched();
+    w[3] = A3R_UNTOUCHED;
+    w[4] = a3r_call(NID_SCE_ATRAC_GET_STREAM_DATA_INFO, id, A3R_OUT, A3R_OUT + 4u, A3R_OUT + 8u);
+    w[5] = a3r_out(0u) == A3R_UNTOUCHED ? a3r_out(0u) : a3r_out(0u) - A3R_BUFFER;
+    w[6] = a3r_out(1u); w[7] = a3r_out(2u);
+    w[8] = a3r_call(NID_SCE_ATRAC_GET_NEXT_SAMPLE, id, A3R_OUT + 12u, 0u, 0u); w[9] = a3r_out(3u);
+    w[10] = a3r_call(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id, A3R_OUT + 16u, 0u, 0u); w[11] = a3r_out(4u);
+    w[12] = a3r_call(NID_SCE_ATRAC_GET_LOOP_STATUS_322, id, A3R_OUT + 20u, A3R_OUT + 24u, 0u);
+    w[13] = a3r_out(5u); w[14] = a3r_out(6u);
+}
+static void a3r_decode(uint32_t id, uint32_t *w) {
+    CpuState cpu;
+    a3r_untouched();
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.r[4] = id; cpu.r[5] = A3R_PCM; cpu.r[6] = A3R_OUT; cpu.r[7] = A3R_OUT + 4u; cpu.r[8] = A3R_OUT + 8u;
+    const uint32_t rc = sr_syscall(&cpu, NID_SCE_ATRAC_DECODE_DATA);
+    const uint32_t samples = a3r_out(0u), end = a3r_out(1u), remain = a3r_out(2u);
+    a3r_state(id, w);
+    w[0] = rc; w[1] = samples; w[2] = end; w[3] = remain; w[15] = 0u;
+}
+static uint32_t a3r_add(uint32_t id, const uint32_t *w, uint32_t bytes, uint32_t track) {
+    if (w[7] >= track || w[5] >= 0x3000u) return A3R_NOT_CALLED;
+    if (bytes > track - w[7]) bytes = track - w[7];
+    memcpy(&g_mem[A3R_BUFFER - 0x08000000u + w[5]], &g_mem[A3R_TRACK - 0x08000000u + w[7]], bytes);
+    return a3r_call(TK_ADD_STREAM, id, bytes, 0u, 0u);
+}
+
+static void test_at3_calls_psp_at3_004(void) {
+    enum { WHOLE, ALL, PART, DRY };
+    static const struct { const char *name; int feed; uint32_t frames, samples, start, end; int loops; uint32_t decodes; }
+    plays[] = {
+        {"whole", WHOLE, 6u, 4096u, 0u, 0u, 0, 9u},
+        {"s-all", ALL, 24u, 22000u, 0u, 0u, 0, 28u},
+        {"s-part", PART, 24u, 22000u, 0u, 0u, 0, 28u},
+        {"s-dry", DRY, 24u, 22000u, 0u, 0u, 0, 32u},
+        {"loop0", WHOLE, 10u, 8000u, 3072u, 7167u, 0, 12u},
+        {"loop1", WHOLE, 10u, 8000u, 3072u, 7167u, 1, 16u},
+        {"s-loop", ALL, 24u, 22000u, 5120u, 20479u, 1, 42u},
+    };
+    static const int reinits[][2] = {{1, 1}, {6, 0}, {0, 3}, {4, 1}, {8, 0}, {0, 0}, {-1, 1}, {2, 2}};
+    char name[40];
+    uint32_t w[16], d[16], header = 0u, id;
+    reset_fixture();
+    sr_hle_init();
+    sr_hle_test_atrac_caps_reset();
+    s_a3r_seen = s_a3r_wrong = 0u;
+
+    w[0] = a3r_call(NID_SCE_ATRAC_GET_ID, 0u, 0u, 0u, 0u);
+    w[1] = a3r_call(NID_SCE_ATRAC_GET_ID, 0x1002u, 0u, 0u, 0u);
+    w[2] = a3r_call(NID_SCE_ATRAC_GET_ID, 0xffffffffu, 0u, 0u, 0u);
+    for (uint32_t i = 0; i < 10u; i++) w[3u + i] = a3r_call(NID_SCE_ATRAC_GET_ID, i < 5u ? 0x1001u : 0x1000u, 0u, 0u, 0u);
+    for (uint32_t i = 0; i < 13u; i++) if (w[i] < 8u) (void)a3r_call(NID_SCE_ATRAC_RELEASE_ID, w[i], 0u, 0u, 0u);
+    w[13] = a3r_call(NID_SCE_ATRAC_RELEASE_ID, w[3], 0u, 0u, 0u);
+    w[14] = a3r_call(NID_SCE_ATRAC_RELEASE_ID, 0xffffffffu, 0u, 0u, 0u);
+    w[15] = a3r_call(NID_SCE_ATRAC_RELEASE_ID, 6u, 0u, 0u, 0u);
+    a3r_check("ids", w, 16u);
+
+    a3r_untouched();
+    id = w[0] = a3r_call(NID_SCE_ATRAC_GET_ID, 0x1001u, 0u, 0u, 0u);
+    w[1] = a3r_call(NID_SCE_ATRAC_GET_REMAIN_FRAME, id, A3R_OUT, 0u, 0u); w[2] = a3r_out(0u);
+    w[3] = a3r_call(NID_SCE_ATRAC_GET_NEXT_SAMPLE, id, A3R_OUT + 4u, 0u, 0u); w[4] = a3r_out(1u);
+    w[5] = a3r_call(NID_SCE_ATRAC_GET_STREAM_DATA_INFO, id, A3R_OUT + 12u, A3R_OUT + 8u, A3R_OUT + 16u); w[6] = a3r_out(2u);
+    w[7] = a3r_call(TK_ADD_STREAM, id, 0u, 0u, 0u);
+    w[8] = a3r_call(TK_ADD_STREAM, id, A3R_FRAME, 0u, 0u);
+    w[9] = a3r_call(TK_SET_LOOP, id, 0u, 0u, 0u);
+    w[10] = a3r_call(TK_SET_LOOP, id, 1u, 0u, 0u);
+    w[11] = a3r_call(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id, A3R_OUT + 12u, 0u, 0u);
+    w[12] = a3r_call(NID_SCE_ATRAC_GET_LOOP_STATUS_322, id, A3R_OUT + 12u, A3R_OUT + 16u, 0u);
+    a3r_decode(id, d);
+    w[13] = d[0]; w[14] = d[1];
+    w[15] = a3r_call(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    a3r_check("unset", w, 16u);
+
+    uint32_t bytes = a3r_build(6u, 4096u, 0u, 0u, &header);
+    for (uint32_t i = 0; i < 2u; i++) {
+        const uint32_t bad = i ? 6u : 0xffffffffu;
+        w[i * 8u] = a3r_call(NID_SCE_ATRAC_GET_REMAIN_FRAME, bad, A3R_OUT, 0u, 0u);
+        w[i * 8u + 1u] = a3r_call(NID_SCE_ATRAC_GET_NEXT_SAMPLE, bad, A3R_OUT, 0u, 0u);
+        w[i * 8u + 2u] = a3r_call(NID_SCE_ATRAC_GET_STREAM_DATA_INFO, bad, A3R_OUT, A3R_OUT + 4u, A3R_OUT + 8u);
+        w[i * 8u + 3u] = a3r_call(TK_ADD_STREAM, bad, 0u, 0u, 0u);
+        w[i * 8u + 4u] = a3r_call(TK_SET_LOOP, bad, 0u, 0u, 0u);
+        w[i * 8u + 5u] = a3r_call(NID_SCE_ATRAC_SET_DATA, bad, A3R_TRACK, bytes, 0u);
+        w[i * 8u + 6u] = a3r_call(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, bad, A3R_OUT, 0u, 0u);
+        w[i * 8u + 7u] = td1096_decode(bad, A3R_PCM, A3R_OUT, A3R_OUT + 4u, A3R_OUT + 8u);
+    }
+    a3r_check("badid", w, 16u);
+
+    bytes = a3r_build(8u, 6000u, 0u, 0u, &header);
+    memset(&g_mem[A3R_BUFFER - 0x08000000u], 0, 0x3000u);
+    const uint32_t sizes[9] = {0u, 16u, header, header + 303u, header + 304u, header + 608u, header + 912u, bytes, 1024u};
+    for (uint32_t i = 0; i < 10u; i++) {
+        id = a3r_call(NID_SCE_ATRAC_GET_ID, i == 9u ? 0x1000u : 0x1001u, 0u, 0u, 0u);
+        w[i] = a3r_call(NID_SCE_ATRAC_SET_DATA, id, i == 8u ? A3R_BUFFER : A3R_TRACK, i < 9u ? sizes[i] : bytes, 0u);
+        (void)a3r_call(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    }
+    id = a3r_call(NID_SCE_ATRAC_GET_ID, 0x1001u, 0u, 0u, 0u);
+    w[10] = a3r_call(NID_SCE_ATRAC_SET_DATA, id, A3R_TRACK, bytes, 0u);
+    a3r_decode(id, d);
+    w[11] = d[0];
+    w[12] = a3r_call(NID_SCE_ATRAC_SET_DATA, id, A3R_TRACK, bytes, 0u);
+    a3r_untouched();
+    w[13] = a3r_call(NID_SCE_ATRAC_GET_NEXT_DECODE_POSITION, id, A3R_OUT, 0u, 0u); w[14] = a3r_out(0u);
+    w[15] = a3r_call(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    a3r_check("setdata", w, 16u);
+
+    for (size_t p = 0; p < sizeof(plays) / sizeof(plays[0]); p++) {
+        bytes = a3r_build(plays[p].frames, plays[p].samples, plays[p].start, plays[p].end, &header);
+        const uint32_t given = plays[p].feed == WHOLE ? bytes : header + A3R_RING_FRAMES * A3R_FRAME;
+        memset(&g_mem[A3R_BUFFER - 0x08000000u], 0, 0x3000u);
+        memcpy(&g_mem[A3R_BUFFER - 0x08000000u], &g_mem[A3R_TRACK - 0x08000000u], given);
+        id = a3r_call(NID_SCE_ATRAC_GET_ID, 0x1001u, 0u, 0u, 0u);
+        const uint32_t rc = a3r_call(NID_SCE_ATRAC_SET_DATA, id, A3R_BUFFER, given, 0u);
+        const uint32_t loop_rc = plays[p].end != 0u || plays[p].feed == WHOLE
+                                     ? a3r_call(TK_SET_LOOP, id, (uint32_t)plays[p].loops, 0u, 0u) : A3R_NOT_CALLED;
+        a3r_state(id, w);
+        a3r_untouched();
+        (void)a3r_call(NID_SCE_ATRAC_GET_REMAIN_FRAME, id, A3R_OUT, 0u, 0u);
+        w[0] = id; w[1] = rc; w[2] = loop_rc; w[3] = a3r_out(0u); w[15] = given;
+        snprintf(name, sizeof(name), "%s-open", plays[p].name);
+        a3r_check(name, w, 16u);
+        int past = 0;
+        for (uint32_t n = 0; n < plays[p].decodes && past < 3; n++) {
+            a3r_decode(id, w);
+            const int dry = w[0] != 0u;
+            if (past != 0 || (w[0] == 0u && w[2] == 1u) || (dry && plays[p].feed != DRY)) past++;
+            if (w[4] == 0u && w[6] != 0u && past == 0) {
+                if (plays[p].feed == ALL || (plays[p].feed == DRY && dry)) (void)a3r_add(id, w, w[6], bytes);
+                if (plays[p].feed == PART && w[3] <= 1u) (void)a3r_add(id, w, w[6] < A3R_FRAME ? w[6] : A3R_FRAME, bytes);
+            }
+            snprintf(name, sizeof(name), "%s-d%02u", plays[p].name, (unsigned)n);
+            a3r_check(name, w, 15u);
+        }
+        (void)a3r_call(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+    }
+
+    bytes = a3r_build(24u, 22000u, 0u, 0u, &header);
+    memcpy(&g_mem[A3R_BUFFER - 0x08000000u], &g_mem[A3R_TRACK - 0x08000000u], header + A3R_RING_FRAMES * A3R_FRAME);
+    id = a3r_call(NID_SCE_ATRAC_GET_ID, 0x1001u, 0u, 0u, 0u);
+    w[0] = a3r_call(NID_SCE_ATRAC_SET_DATA, id, A3R_BUFFER, header + A3R_RING_FRAMES * A3R_FRAME, 0u);
+    w[1] = a3r_call(TK_ADD_STREAM, id, 0u, 0u, 0u);
+    w[2] = a3r_call(TK_ADD_STREAM, id, A3R_FRAME, 0u, 0u);
+    w[3] = 0u;
+    for (uint32_t i = 0; i < 3u; i++) {
+        a3r_decode(id, d);
+        if (d[0] != 0u && w[3] == 0u) w[3] = d[0];
+    }
+    w[4] = d[6];
+    w[5] = a3r_call(TK_ADD_STREAM, id, d[6] + 1u, 0u, 0u);
+    a3r_state(id, d);
+    w[6] = d[6];
+    w[7] = a3r_call(TK_ADD_STREAM, id, 0u, 0u, 0u);
+    w[8] = a3r_add(id, d, 1u, bytes);
+    a3r_state(id, d);
+    w[9] = d[6];
+    w[10] = a3r_add(id, d, d[6], bytes);
+    a3r_state(id, d);
+    w[11] = d[6];
+    a3r_decode(id, d);
+    w[12] = d[0]; w[13] = d[3];
+    a3r_check("over", w, 14u);
+    (void)a3r_call(NID_SCE_ATRAC_RELEASE_ID, id, 0u, 0u, 0u);
+
+    for (uint32_t n = 0; n < sizeof(reinits) / sizeof(reinits[0]); n++) {
+        uint32_t ids[16], held = 0u;
+        for (uint32_t i = 0; i < 16u; i++) w[i] = A3R_NOT_CALLED;
+        w[0] = (uint32_t)reinits[n][0]; w[1] = (uint32_t)reinits[n][1];
+        w[2] = a3r_call(AT1379_NID_REINIT, w[0], w[1], 0u, 0u);
+        for (uint32_t codec = 0; codec < 2u; codec++) {
+            w[3u + 2u * codec] = 0u;
+            for (uint32_t i = 0; i < 8u; i++) {
+                const uint32_t got = a3r_call(NID_SCE_ATRAC_GET_ID, 0x1000u + codec, 0u, 0u, 0u);
+                if (got >= 8u) { w[4u + 2u * codec] = got; break; }
+                ids[held++] = got;
+                w[3u + 2u * codec]++;
+            }
+        }
+        if (held != 0u) w[7] = a3r_call(AT1379_NID_REINIT, 1u, 1u, 0u, 0u);
+        w[8] = 0u;
+        for (uint32_t i = 0; i < held; i++) w[8] |= a3r_call(NID_SCE_ATRAC_RELEASE_ID, ids[i], 0u, 0u, 0u);
+        snprintf(name, sizeof(name), "reinit%u", (unsigned)n);
+        a3r_check(name, w, 16u);
+    }
+    sr_hle_test_atrac_caps_reset();
+    fprintf(stderr, "at3-calls: %u rows, %u words differ\n", (unsigned)s_a3r_seen, (unsigned)s_a3r_wrong);
+    expect(s_a3r_seen == sizeof(k_a3r_rows) / sizeof(k_a3r_rows[0]) && s_a3r_wrong == 0u,
+           "PSP-AT3-004 at3-calls: every recorded word of the ATRAC3 calls is ours too");
 }
 
 /* The loop end rewinds only while loops remain, in every buffer state: a streamed play-once
@@ -89989,6 +90331,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac_context_data_end_5930();
     test_atrac_context_zero_frame_322();
     test_atrac_zero_frame_routes_322(argc > 0 ? argv[0] : NULL);
+    test_at3_calls_psp_at3_004();
     test_atrac_decode_without_frame_grid();
     test_atrac3plus_decode_after_end();
     test_atrac3plus_refill_after_empty(1);

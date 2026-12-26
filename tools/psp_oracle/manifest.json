@@ -8719,8 +8719,10 @@
     {
       "id": "PSP-AT3-004",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 222: the sceAtrac calls a game streams and loops with, on tracks built in RAM. No hardware run is cited.",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["at3-calls-*"],
+      "measurement_note": "Measured by one PSP-3000 launch in the night of 2026-12-25 to 26 UTC (boot 386, game context) of commit b375f7430bfb, case at3-calls: 227 of 227 records, all PASS. One console. Without a sceAtracReinit there are two ATRAC3plus ids (0, 1) and two ATRAC3 ids (2, 3); one more of either answers 0x80630003. An id without data answers 0x80630010 to every call but the release. sceAtracSetData refuses fewer than three frames of a longer track with 0x80630011 and a track of the other codec with 0x80630007; sceAtracSetLoopNum on a track without a loop answers 0x80630021. After the end DecodeData answers 0x80630024 with 0 samples and end flag 1. A stream that loops before its file's end is refused with 0x80630012 without its second buffer. sceAtracReinit beyond a budget of six answers 0x80000022 and grants what fits. The values are in docs/HARDWARE_ORACLE.md under PSP-AT3-004.",
       "group": "audio",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",

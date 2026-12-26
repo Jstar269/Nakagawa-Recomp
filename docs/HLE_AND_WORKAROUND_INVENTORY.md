@@ -168,7 +168,9 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: uofw/uofw f7b0623168842f02cddbdbf9437ac0c2380c51c8 src/kd/sysmem/sysclib.c prnt/snprintf
   - Evidence: hrydgard/ppsspp cdf563b85c42c275ec2835a0883f48d63a9c9406 Core/HLE/sceKernelInterrupt.cpp sysclib_snprintf
 - **`h_AtracGetAtracID`** (`sceAtrac`): `sceAtracGetAtracID` (0x780f88d1)
-  - Limitation: after a sceAtracReinit the ids follow the recording; before one, all eight slots take either kind here where the PSP starts with two for ATRAC3+ and two for ATRAC3
+  - Limitation: after a sceAtracReinit the ids follow the recording; before one there are two for ATRAC3+ and two for ATRAC3, as measured
+  - Evidence: tools/psp_oracle/manifest.json:PSP-AT3-004
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
   - Evidence: PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP): after sceAtracReinit(n, m) that many ids of each kind, lowest first
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379
@@ -227,7 +229,9 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_td24c_atrac_info_batch
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
 - **`h_AtracReinit`** (`sceAtrac`): `sceAtracReinit` (0x132f1eca)
-  - Limitation: the recorded budget, grants and busy code are reproduced; a request beyond the budget answers 0x80020190 here where the PSP recorded 0x80000022, and the memory the library takes for its contexts is not modeled
+  - Limitation: the recorded budget, grants and busy code are reproduced, a request beyond the budget and a negative count too; the memory the library takes for its contexts is not modeled
+  - Evidence: tools/psp_oracle/manifest.json:PSP-AT3-004
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
   - Evidence: PSPAutotests tests/audio/atrac/ids.expected (e37443a6, recorded on a PSP): 0 inside the budget, 0x80000022 beyond it with the ids that fit, 0x80000021 while an id is in use
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379
 - **`h_AtracReleaseAtracID`** (`sceAtrac`): `sceAtracReleaseAtracID` (0x61eb33f5)
@@ -243,7 +247,9 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: public ABI (PSPSDK pspatrac3.h)
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_aa3_and_reinit_1379
 - **`h_AtracSetData`** (`sceAtrac`): `sceAtracSetData` (0x0e2a73ab)
-  - Limitation: the recorded refusals are reproduced for RIFF tracks; 0x80630011 for a first piece that ends before the data chunk, 0x80630006 for a file without one, and playing the data behind a RIFF size that is too small are inferred, not measured (#5930); a track of the other kind than the id (0x80630007) has no test here
+  - Limitation: the recorded refusals are reproduced for RIFF tracks; 0x80630011 for a first piece that ends before the data chunk, 0x80630006 for a file without one, and playing the data behind a RIFF size that is too small are inferred, not measured (#5930); a buffer of fewer than three frames of a longer track is refused for ATRAC3 as measured, and not for ATRAC3+, which no record covers
+  - Evidence: tools/psp_oracle/manifest.json:PSP-AT3-004
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
   - Evidence: PSPAutotests tests/audio/atrac/setdata.expected (e37443a6, recorded on a PSP): 0x80630005 for an id not in use, 0x80630011 for no bytes, 0x80630006 for zeroed data
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_context_abi
   - Evidence: tests/native/hle_thread_selftest.c:test_at3_set_data_delay_2048_1096
@@ -263,7 +269,9 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/audio/atrac/getremainframe.expected (e37443a6, recorded on a PSP): the frames left for each halfway size
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_entry_points_1379
 - **`h_AtracSetLoopNum`** (`sceAtrac`): `sceAtracSetLoopNum` (0x868120b5)
-  - Limitation: the count drives the loop, an unused id answers 0x80630005 and an ATRAC3+ track with no loop 0x80630021, as recorded; a plain ATRAC3 track with no loop takes the count, and no recording covers it
+  - Limitation: the count drives the loop, an unused id answers 0x80630005 and a track with no loop 0x80630021, as recorded and measured
+  - Evidence: tools/psp_oracle/manifest.json:PSP-AT3-004
+  - Evidence: tests/native/hle_thread_selftest.c:test_at3_calls_psp_at3_004
   - Evidence: PSPAutotests tests/audio/atrac/replay.expected (e37443a6, recorded on a PSP): 0x80630021 for a track with no loop
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_loop_end_follows_loop_num
   - Evidence: tests/native/hle_thread_selftest.c:test_atrac_set_loop_num_bad_id
