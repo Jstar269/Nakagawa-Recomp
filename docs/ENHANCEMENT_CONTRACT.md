@@ -3125,6 +3125,12 @@ top-left device pixel of each guest pixel, so the guest reads what the device dr
   - A sprite that samples a render target at device resolution (a screen copy) is clamped the same way, so the copy's
     one-pixel border shows the guest-pixel sample instead of the upscaled detail.
 
+Enhanced does not cut a smooth vertex colour above 1x, with no key of its own. A PSP, and Authentic at every render scale, cuts it to
+whole steps of 255; so does Enhanced at 1x. Above 1x Enhanced keeps the fraction, because a texture function that doubles the
+colour would show every other step alone (`colour-modes` in `gpu-coherence-selftest`; `psp_exact` in `ge_gpu.c`). This is an
+exception to the rule above: a channel can end up to two steps above the cut one, and a readback returns it. Its off
+switches are 1x and Authentic.
+
 Render targets keep the render scale when a later draw reads them as textures, when the read is one the renderer can
 bind directly: the same pixel format as the target, not swizzled, mipmapping not active, the target's own buffer width
 (or a buffer width of 0) and a pixel-aligned address. Then the draw samples the target's image at the render scale, on
