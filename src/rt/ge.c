@@ -5883,6 +5883,34 @@ static void project_cvtx(const CVtx *c, Vtx *o) {
     o->r = c->r; o->g = c->g; o->b = c->b; o->a = c->a;
 }
 
+/* Where a PSP puts the end of a transform-mode line on one axis: `from_centre`, the position times the
+ * viewport's scale, is added to the viewport's centre with 16 significant bits, which cuts it off (towards the
+ * centre) at the last bit of the larger of the two, and the sum is rounded down to a sixteenth of a pixel.
+ * With a centre from 2048 to 4095 that bit is a sixteenth itself.
+ * Measured for lines (PSP-GE-FAMILY-002, #5777) with centres 2048 and 3832 only: 33 lines of 58 to 3760
+ * pixels, 18 of them with ends off the grid, half of those drawn from the other end; rounding to the nearest
+ * or the lower sixteenth misses up to six pixels of a line. For a centre below 2048 the rule is carried over
+ * from triangles and sprites (PSP-GE-FAMILY-003, centres 1000, 2048 and 3000); no line was measured there.
+ * Both records arrive with #5718. */
+static float line_end_grid(float from_centre, float centre) {
+    const float larger = fmaxf(fabsf(from_centre), fabsf(centre));
+    int e = 0;
+    (void)frexpf(larger, &e);                       /* larger is in [2^(e-1), 2^e) */
+    const float bit = ldexpf(1.0f, e - 16);
+    return floorf((truncf(from_centre / bit) * bit + centre) * 16.0f) / 16.0f;
+}
+
+/* The position is multiplied by the scale before the divide by w, as in transform_model_vtx_clip's range check:
+ * times 1/w, or divided first, an end exactly on a pixel row can come out one float step short, and the cut
+ * makes a whole sixteenth of it. What a PSP does with w other than 1 is not measured. */
+static void project_line_cvtx(const CVtx *c, Vtx *o) {
+    project_cvtx(c, o);
+    o->x = line_end_grid(c->cx * decode_float24(ge.viewport_raw[0]) / c->cw, decode_float24(ge.viewport_raw[3])) -
+           (float)(ge.offsetx & 0xFFFF) / 16.0f;
+    o->y = line_end_grid(c->cy * decode_float24(ge.viewport_raw[1]) / c->cw, decode_float24(ge.viewport_raw[4])) -
+           (float)(ge.offsety & 0xFFFF) / 16.0f;
+}
+
 /* ---- render-state motion tap (#2081): what the sites hand to the listener -----------------
  * Each helper runs only behind a test of s_motion_tap and only copies values out. */
 
@@ -6903,7 +6931,7 @@ static void submit_model_line(const ModelVtx *a,const ModelVtx *b,int through){
     if(dx<0){CVtx t;clip_lerp_cvtx(&x,&y,dx/(dx-dy),&t);x=t;}
     else if(dy<0){CVtx t;clip_lerp_cvtx(&y,&x,dy/(dy-dx),&t);y=t;}
     if(x.cw<=NEAR_W||y.cw<=NEAR_W||clip_vtx_out_of_range(&x)||clip_vtx_out_of_range(&y))return;
-    Vtx vx,vy;project_cvtx(&x,&vx);project_cvtx(&y,&vy);draw_line_vtx(&vx,&vy,1);
+    Vtx vx,vy;project_line_cvtx(&x,&vx);project_line_cvtx(&y,&vy);draw_line_vtx(&vx,&vy,1);
 }
 
 static void submit_model_point(const ModelVtx *a,int through){
@@ -8222,7 +8250,7 @@ static void draw_prim_xform_lines(const DrawPrimCtx *c) {
         /* PPSSPP ProcessLine: clip-created endpoints outside the screen grid kill the line. */
         if (clip_vtx_out_of_range(&ca) || clip_vtx_out_of_range(&cb)) { s_stat.nearclip++; continue; }
         Vtx a, b;
-        project_cvtx(&ca,&a); project_cvtx(&cb,&b);
+        project_line_cvtx(&ca,&a); project_line_cvtx(&cb,&b);
         draw_line_vtx(&a,&b,1);
     }
 }
