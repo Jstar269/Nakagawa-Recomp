@@ -1781,10 +1781,17 @@ One console is one data point; see §11. Nothing here closes issue #70
   | `edge-*`, `edge-rep-*` | nearest changes texel exactly on the edge: the centres 1/8192 of a texel on either side of it already differ | equal in all 12 |
   | `fogs-*` | the fog value is cut, not rounded | equal in all 4 |
   | `gour-span` | a smooth colour is the exact value at the pixel's centre, cut; where that value is a whole number or just above one the PSP can be 1 lower: 91 channel values in 83 pixels of the eight spans, none in the 256 pixels wide one | the exact value: those 91 are 1 higher |
-  | `gour-tri0`, `gour-tri1` | the 1,567 pixels whose centre lies inside; the exact value, cut, but 1 lower in 111 channel values that lie less than 0.042 above a whole number; the order of the corners changes nothing | the same pixels; those 111 are 1 higher |
+  | `gour-tri0`, `gour-tri1` | the 1,567 pixels whose centre lies inside; the exact value, cut, but 1 lower in 111 channel values, the same 111 in both pictures. All of them lie less than 0.042 above a whole number; 83 other values lie that close and are not lower. The order of the corners changes nothing | the same pixels; those 111 are 1 higher |
   | `gourw` | with w from 1 to 4 along the span a colour runs evenly over the screen: no perspective | equal |
   | `persp0` | the texel at the exact perspective place, all 4,096 pixels | equal |
   | `persp1` (four different w) | the same, but one texel less in u at 501 pixels and in v at 526, 904 pixels in all | the exact place: 1 higher there |
+
+  *The steps behind `gour-*` and `persp1`,* worked out afterwards from the raw pixels alone. A colour starts at the triangle's leftmost
+  corner and takes one step per pixel across and down, each rounded down to 1/1024, and the sum is cut: that gives every pixel of
+  `gour-span` and `gour-tri*`. In perspective u/w, v/w and 1/w are held in 15 bits, counted from the top bit of the largest corner, with
+  steps 11 bits finer, and the corner with w 3 lies a sixteenth of a pixel nearer to the viewport's centre in x and y. That gives all of
+  `persp0` and `persp1` but for 12 of its 8,192 texel numbers, one texel off, for which no rule is known. Three corners, or eight in
+  `persp*`, don't show where the rule ends: the leftmost corner of `gour-tri*` is its upper one too, and w differs by at most 4 times.
 
   *What this does not say.*
 
