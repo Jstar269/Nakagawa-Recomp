@@ -103,9 +103,6 @@ size_t nk_glyph_admission_line(const NkGlyphConfig *cfg, char *out, size_t cap);
 /* The lines the last nk_glyph_init printed, each ending in a newline ("" for none), for
  * the self-test. */
 const char *nk_glyph_start_lines(void);
-/* Tests: set the configuration directly (no launch line, no start line). */
-void nk_glyph_configure(const NkGlyphConfig *cfg);
-const NkGlyphConfig *nk_glyph_config(void);
 
 /* ---- what a draw's source may be ------------------------------------------------------------- */
 
