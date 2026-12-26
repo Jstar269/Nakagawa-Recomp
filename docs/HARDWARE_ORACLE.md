@@ -81,7 +81,7 @@ gives every `ge-raster` cell (`test_ge_raster_cells_match_psp`); no test yet run
 `ge-raster` entry below), 166 `ge-raster` cells drawn on the GPU equal the PSP, 20 stay within 2 per
 colour field of it (most differ by 1 or 2, depending on the driver), and 3 are drawn by the software fallback. Other pixel evidence measured on a
 PSP but not in `ge_corpus.json`: PSP-GE-SAMPLE-001, PSP-GE-THROUGHZ-001, PSP-GE-MIP-001, PSP-GE-MIP-002,
-PSP-GE-LIGHT-001, PSP-GE-OVERLAP-001, the colour cells of PSP-GE-RASTER-002 and the cells of PSP-GE-RASTER-003
+PSP-GE-LIGHT-001, PSP-GE-OVERLAP-001, PSP-GE-EXACT-001, -002 and -006, the colour cells of PSP-GE-RASTER-002 and the cells of PSP-GE-RASTER-003
 and PSP-GE-RASTER-004 (their entries below). Not measured at all:
 
 - the command-word case above (`NOT_RUN`);
@@ -1741,6 +1741,63 @@ One console is one data point; see §11. Nothing here closes issue #70
   The runtime already placed blocks this way; `test_psp_measured_partition_frag` in
   `tests/native/hle_thread_selftest.c` replays the rows in the runtime's own partition, and the cells of
   `test_partition_place_inferred_rules` that these rows cover now cite them.
+- **PSP-3000 single-case runs of `ge-exact-blend`, `ge-exact-texfunc` and `ge-exact-rest` (2026-12-26 UTC)**: one PSP-3000,
+  through PSPLink, game context, one launch each on boots 394, 396 and 398, commit `11784b9a4a3b` (cases 270, 271 and 1272,
+  `tests/fixtures/psp_oracle/probe_ge_sample.c`). 68, 69 and 1110 records with the done record, all PASS, all three
+  acceptance-eligible, and the console clean after each. #2808: the exact pixel arithmetic of the GE. The raw logs stay in the
+  private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-EXACT-001` | `s-*`, `d-*`, `eq-*`, `mix-*`, `ge-exact-blend-done` (boot 394) | the times of the lists; every factor pair together | MEASURED: 67 of 67 rules, no pixel differs |
+  | `PSP-GE-EXACT-002` | `tf-*`, `ta-*`, `dec-*`, `env-*`, `tx-*`, `vc-*`, `ge-exact-texfunc-done` (boot 396) | the times of the lists | MEASURED: 68 of 68 rules, no pixel differs |
+  | `PSP-GE-EXACT-006` | `conv-*`, `dith-*`, `dbl-*`, `t565-*`, `t5551-*`, `t4444-*`, `lin-*`, `quad-*`, `sweep*`, `edge*`, `fog-*`, `fogs-*`, `gour*`, `persp*`, `ge-exact-rest-done` (boot 398) | the times of the lists | MEASURED: 87 of 95 rules without a different pixel; the 8 `quad-*` rules differ (#6099); the raw cells as below |
+
+  *What was compared.* A compared cell is one 256x256 picture that holds every pair of two 8-bit inputs of a rule, 65,536 pixels.
+  The PSP itself compares each pixel with the rule that `src/rt/ge.c`, the software renderer, used at that commit, written again in
+  the probe, and records the number of different pixels and a digest. 230 rules were compared, 222 are equal in every pixel:
+
+  | Family | Rules | Exactly this |
+  | --- | --- | --- |
+  | Blend factors | 34 | 8888 target. Each of the 16 source and 16 destination factors with the other term times FIX 0, every source value or alpha against every destination value or alpha; a FIX of 0 to 255 on either side. The probe feeds DST_COLOR, SRC_ALPHA and DST_ALPHA the same value, so it does not tell a wrong input from the right one; PSP-GE-RASTER-001's `b-*` does |
+  | Blend equations | 33 | 8888 target. Equations 0 to 7 with both FIX 255, and add, subtract, reverse subtract with SRC_ALPHA and 1 - SRC_ALPHA, add with the doubled source alphas and with the destination alphas, each at alphas 1, 64, 127, 128 and 254 |
+  | Texture functions | 60 | 8888 texture and target. Functions 0 to 7, RGB and RGBA, colour doubling on and off, at one texel alpha and one vertex alpha; the alpha result of functions 0 to 4; decal at every texel alpha for four texel colours; blend with four more environment colours |
+  | 16-bit texels and vertex colours | 8 | Every 5650, 5551 and 4444 texel, nearest, on an 8888 target, and the alpha of the last two; 256 vertex colours of each of the three formats |
+  | 16-bit targets | 67 | Every 8-bit value stored as 5650, 5551, 4444 and 8888 without dither and under three dither matrices, one with every entry from -8 to 7; 45 blends over every 5650, 5551 or 4444 channel value (five equations, source, destination and doubled destination alphas, colours, FIX); six blends followed by a dither |
+  | Fog | 4 | Every colour at every fog value, for four fog colours, 8888 |
+  | Bilinear, one direction | 16 | 8888: every pair of texels at each of the 16 weights |
+  | Bilinear, both directions | 8 | All 256 weight pairs over random texels, two pictures each in 8888, 4444, 5551 and 5650. **Differ**: 42,556 to 42,958 of 65,536 pixels, each channel by at most 1, and the PSP is never the brighter one |
+
+  *Bilinear in both directions* (`quad-*`). A PSP cuts twice: `top = (a (16 - fx) + b fx) >> 4` for the upper pair of texels, `bottom` for
+  the lower pair alike, then `(top (16 - fy) + bottom fy) >> 4`. `ge.c` cut once, after the sum of all four. With the PSP's rule the eight
+  digests are the PSP's, so every pixel is explained: `664cca5f61f375c6`, `628390c4267ae92b` (8888), `b59c228d569836f7`, `14abe07fe83d34d2`
+  (4444), `4797ff069fc79864`, `1aacdc325101d2cd` (5551), `5e1158ca4bb0e3a1`, `c3a2ed0db8093ae3` (5650).
+
+  *Raw cells.* No rule was claimed for these; the pixels were compared afterwards.
+
+  | Cells | PSP result | `ge.c` at the commit |
+  | --- | --- | --- |
+  | `sweep-*`, `sweep-rep-*` | the bilinear weight is the fraction at the pixel's centre in 1/16, cut; a sprite equals a strip, and backwards is the mirror image | equal in all 12 cells |
+  | `edge-*`, `edge-rep-*` | nearest changes texel exactly on the edge: the centres 1/8192 of a texel on either side of it already differ | equal in all 12 |
+  | `fogs-*` | the fog value is cut, not rounded | equal in all 4 |
+  | `gour-span` | a smooth colour is the exact value at the pixel's centre, cut; where that value is a whole number or just above one the PSP can be 1 lower: 91 channel values in 83 pixels of the eight spans, none in the 256 pixels wide one | the exact value: those 91 are 1 higher |
+  | `gour-tri0`, `gour-tri1` | the 1,567 pixels whose centre lies inside; the exact value, cut, but 1 lower in 111 channel values that lie less than 0.042 above a whole number; the order of the corners changes nothing | the same pixels; those 111 are 1 higher |
+  | `gourw` | with w from 1 to 4 along the span a colour runs evenly over the screen: no perspective | equal |
+  | `persp0` | the texel at the exact perspective place, all 4,096 pixels | equal |
+  | `persp1` (four different w) | the same, but one texel less in u at 501 pixels and in v at 526, 904 pixels in all | the exact place: 1 higher there |
+
+  *What this does not say.*
+
+  - **The Vulkan renderer was not part of the comparison.** What ties it to `ge.c` or to a PSP is in `gpu-coherence-selftest` (render scale 1):
+    `blend-parity-shader` holds 582 combinations of the blend that runs in the shader (every 16-bit target, dithered blends, factors that
+    fixed-function blending lacks) equal to `ge.c`; `blend-parity-ff` holds the 386 fixed-function ones only within 2 per channel; `psp-raster` compares
+    PSP-GE-RASTER-001's cells with the PSP directly, 20 of them within 2. The texture functions of an ordinary draw run in floating point there and
+    are not held exact by any case; under the color test they are whole numbers and exact (`color-test`).
+  - No test in this tree draws these cells through `ge.c`. That it gives the digests was checked by running the probe's own lists on it at the
+    commit of the run. The probe's expected values keep the single cut for `quad-*`, so a run after #6099 reports the same 8 differences.
+  - One console, one launch each. Clear mode, alpha, colour, depth and stencil tests, logic operations, write masks and antialiasing were off.
+    Not covered: blending with both factors free at once, texture alphas other than the ones named in `tf-*`, CLUT, DXT and swizzled
+    textures, bilinear between mip levels, a secondary colour, lit colours, fog in a 16-bit target, fog across a primitive, and depth.
 - **PSP-3000 single-case run of `ge-transfer-mirror` (2026-12-09 UTC)**: one PSP-3000, system software 6.61,
   through PSPLink, game context (`pspver` `0x06060110`, "6.6.1", as that context prints it), one launch on boot 314.
   `ge-transfer-mirror` (case 201, `tests/fixtures/psp_oracle/probe_ge_sample.c`) at `beabf427d`: 14 records (13
@@ -4540,6 +4597,12 @@ not expected PSP values.
 | `partition-place` | `PSP-KERNEL-PARTITION-001` | `MEASURED` (2026-12-08, PSP-3000, firmware 6.61, boot 303, XMB context, `d40719a76`; 20 records, all PASS; built as case 200; single launch, not in the campaign queue) | #3908: where `sceKernelAllocPartitionMemory` places Low, High, LowAligned and HighAligned blocks in the user partition (2), whether Low and High ignore the fifth argument, where an aligned block lies for alignments `0x10` to `0x10000`, and which alignments the aligned types refuse; every block freed before the next row |
 | `partition-frag` | `PSP-KERNEL-PARTITION-002` | `MEASURED` (2026-12-22, PSP-3000, system software 6.61, boots 341, 343 and 345, XMB context, `e51849dfe`; 7 records, all PASS, acceptance-eligible, three runs; built as case 202; not in the campaign queue) | #4050: which free range Low and LowAligned blocks take when a larger lower and a smaller higher range both hold them, and when the lower holds one only unaligned; the High rows made no request |
 | `partition-high-frag` | `PSP-KERNEL-PARTITION-003` | `MEASURED` (2026-12-22, PSP-3000, system software 6.61, boots 342, 344 and 346, XMB context, `e51849dfe`; 6 records, all PASS, acceptance-eligible, three runs; built as case 203; not in the campaign queue) | #4050: the free layout above the largest range, found by bounded search, then which range High and HighAligned blocks take when two or more hold them, and when the higher holds one only unaligned |
+| `ge-exact-blend` | `PSP-GE-EXACT-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 394, game context, `11784b9a4a3b`; 68 records, all PASS, acceptance-eligible; single launch, not in the campaign queue) | #2808: every blend factor, FIX value and equation in an 8888 target, 67 rules of 65,536 input pairs each: `ge.c` equals the PSP in every pixel |
+| `ge-exact-texfunc` | `PSP-GE-EXACT-002` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 396, game context, `11784b9a4a3b`; 69 records, all PASS, acceptance-eligible; single launch, not in the campaign queue) | #2808: texture functions, colour doubling, decal over every alpha, 16-bit texels and vertex colours, 68 rules: `ge.c` equals the PSP in every pixel |
+| `ge-exact-rest` | `PSP-GE-EXACT-006` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 398, game context, `11784b9a4a3b`; 1110 records, all PASS, acceptance-eligible; single launch, not in the campaign queue) | #2808: 16-bit targets, dither, fog, bilinear filtering, and raw interpolation. 87 of 95 rules equal; bilinear in both directions is cut twice on a PSP (#6099) |
+| `ge-exact-filter` | `PSP-GE-EXACT-003` | `NOT_RUN` | #2808: its cells were measured by the `ge-exact-rest` launch (`PSP-GE-EXACT-006`), which runs them in one program; this case alone was not launched |
+| `ge-exact-target` | `PSP-GE-EXACT-004` | `NOT_RUN` | #2808: its cells were measured by the `ge-exact-rest` launch (`PSP-GE-EXACT-006`), which runs them in one program; this case alone was not launched |
+| `ge-exact-raster` | `PSP-GE-EXACT-005` | `NOT_RUN` | #2808: its cells were measured by the `ge-exact-rest` launch (`PSP-GE-EXACT-006`), which runs them in one program; this case alone was not launched |
 | `ge-transfer-mirror` | `PSP-GE-XFER-MIRROR-001` | `MEASURED` (2026-12-09 UTC, PSP-3000, system software 6.61, boot 314, game context, `beabf427d`; 14 records, all PASS; built as case 201; single launch, not in the campaign queue) | #3578: where a GE block transfer reads and writes when its rectangle lies in or crosses the `0x04200000` and `0x04600000` VRAM views, RAM to VRAM and VRAM to RAM, after two controls that touch no VRAM |
 | `hle-utility-none` | `PSP-HLE-UTILITY-NONE-001` | `MEASURED` (2026-11-04, `999f3ce3`, boot 115, XMB context; single launch, not in the campaign queue) | #1386: `GetStatus`, `Update(1)` and `ShutdownStart` of savedata, the message dialog, netconf, gamedata install and game sharing with no `InitStart`; no dialog is started |
 | `ge-sample` | `PSP-GE-SAMPLE-001` | `MEASURED` (2026-10-28, `86e55611`; single launch, not in the campaign queue) | #282: the raw 8888 pixels of a 16x16 window after 48 through-mode draws (triangle pair and sprite, nearest and bilinear, two parity textures) over 1:1, +0.5-texel, 2x-magnified and 20-to-12 mappings with float and 16-bit vertex words. 816 result records. |
