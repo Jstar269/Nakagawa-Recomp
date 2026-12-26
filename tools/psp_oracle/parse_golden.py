@@ -2056,6 +2056,11 @@ HLE_MODULE_CALLS_EDGE_ROWS = (
     ("me-self-stop-args", 23), ("me-self-stop-refused", 23),
 )
 _register_campaign_probe("hle-module-calls-edge", "PSP-HLE-MODULE-CALLS-002", HLE_MODULE_CALLS_EDGE_ROWS)
+# 244 and 245: the rows of 240 and 241, by a program that declares SDK 6.06 first.
+_register_campaign_probe("hle-thread-time-calls-sdk6", "PSP-HLE-THREAD-TIME-002",
+                         (("sdk6-declare", 2), *HLE_THREAD_TIME_ROWS))
+_register_campaign_probe("hle-module-calls-sdk6", "PSP-HLE-MODULE-CALLS-003",
+                         (("sdk6-declare", 2), *HLE_MODULE_CALLS_ROWS))
 
 # hle-audio-rest (159, probe_hle_measure.c): #279's rest length after each of 32 blocking
 # outputs on a 1024-, 2048- and 4096-frame stereo channel, then the drain and the release.
@@ -4307,6 +4312,7 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     "hle-null-out-pointers", "hle-audio-src", "hle-timer-order", "hle-savedata-getsize",
     "hle-savedata-nodata",
     "hle-io-trunc", "hle-thread-time-calls", "hle-module-calls", "hle-module-calls-edge",
+    "hle-thread-time-calls-sdk6", "hle-module-calls-sdk6",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,
     # a pool or the second thread was not obtained.
     "safe-scalar",

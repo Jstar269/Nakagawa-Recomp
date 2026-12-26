@@ -253,6 +253,11 @@ else ifeq ($(CASE),hle-module-calls-helper)
 CASE_ID = 242
 else ifeq ($(CASE),hle-module-calls-edge)
 CASE_ID = 243
+# 244 and 245: 240 and 241 by a program that declares SDK 6.06 first, as a late game does.
+else ifeq ($(CASE),hle-thread-time-calls-sdk6)
+CASE_ID = 244
+else ifeq ($(CASE),hle-module-calls-sdk6)
+CASE_ID = 245
 # 159: #279's audio channel rest length at each blocking-output return (1024, 2048, 4096).
 else ifeq ($(CASE),hle-audio-rest)
 CASE_ID = 159
@@ -549,8 +554,8 @@ CFLAGS += -DNK_HELPER_LIBRARY=1
 else ifeq ($(CASE),hle-module-calls-helper)
 CFLAGS += -DNK_HELPER_MODULE_CALLS=1
 endif
-# These three carry their import block in probe_hle_harness.h, which includes the SDK's pspimport.s.
-ifneq ($(filter hle-module-calls hle-module-calls-edge hle-module-calls-helper,$(CASE)),)
+# These carry an import block in their C source or in probe_hle_harness.h, which includes the SDK's pspimport.s.
+ifneq ($(filter hle-module-calls hle-module-calls-edge hle-module-calls-helper hle-module-calls-sdk6 hle-thread-time-calls-sdk6,$(CASE)),)
 CFLAGS += -Wa,-I$(shell psp-config --pspsdk-path)/include
 endif
 ifeq ($(CASE),dma-size-matrix-cell)
@@ -785,6 +790,12 @@ TARGET = $(BUILD_DIR)/hle_thread_time_calls
 OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
 else ifeq ($(CASE),hle-module-calls)
 TARGET = $(BUILD_DIR)/hle_module_calls
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
+else ifeq ($(CASE),hle-thread-time-calls-sdk6)
+TARGET = $(BUILD_DIR)/hle_thread_time_calls_sdk6
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
+else ifeq ($(CASE),hle-module-calls-sdk6)
+TARGET = $(BUILD_DIR)/hle_module_calls_sdk6
 OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
 else ifeq ($(CASE),hle-module-calls-edge)
 TARGET = $(BUILD_DIR)/hle_module_calls_edge
@@ -1161,7 +1172,7 @@ endif
 # Kernel_Library, sceKernelGetTlsAddr beside the two LwMutex calls the PSPSDK libc glue
 # imports; none of kernel-semantics' interrupt, controller, suspend or WLAN imports, no
 # registry, GE, display, audio, power or UMD library, nothing from the bridge.
-ifeq ($(CASE),hle-thread-time-calls)
+ifneq ($(filter hle-thread-time-calls hle-thread-time-calls-sdk6,$(CASE)),)
 LIBS += -lpsprtc
 endif
 ifeq ($(CASE),safe-scalar)

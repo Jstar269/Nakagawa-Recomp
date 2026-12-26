@@ -37,7 +37,8 @@
 //     (PSP-HLE-MODULE-CALLS-001, 241) and hle-module-calls-edge (PSP-HLE-MODULE-CALLS-002, 243):
 //     #6094's calls a tennis game makes and no PSP had answered for: thread priority, the wait for a
 //     thread's end with callbacks, the exit callback, the data cache, the libc clocks, and the module
-//     manager on a module of our own (case 242, probe_hle_nostart_helper.c).
+//     manager on a module of our own (case 242, probe_hle_nostart_helper.c). The cases 244 and 245
+//     (hle-thread-time-calls-sdk6, hle-module-calls-sdk6) are 240 and 241 after declaring SDK 6.06.
 //
 // These cells live apart from probe_hle_issues.c because they do what that file may not:
 // they write and remove a Memory Stick file and directory, allocate partition memory, and
@@ -64,7 +65,7 @@
 #if PSP_ORACLE_CASE == 141
 #include <psprtc.h>
 #endif
-#if PSP_ORACLE_CASE == 240
+#if PSP_ORACLE_CASE == 240 || PSP_ORACLE_CASE == 244
 #include <psprtc.h>
 #include <psputils.h>
 #endif
@@ -90,6 +91,12 @@ PSP_HEAP_SIZE_KB(64);
 #define KS_CASE_THREAD_TIME 240
 #define KS_CASE_MODULE_CALLS 241   /* its helper module is case 242 */
 #define KS_CASE_MODULE_CALLS_EDGE 243
+/* 240 and 241 again, by a program that declares SDK 6.06 first: several answers depend on it. */
+#define KS_CASE_THREAD_TIME_SDK6 244
+#define KS_CASE_MODULE_CALLS_SDK6 245
+#define KS_THREAD_TIME (PSP_ORACLE_CASE == KS_CASE_THREAD_TIME || PSP_ORACLE_CASE == KS_CASE_THREAD_TIME_SDK6)
+#define KS_MODULE_CALLS (PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_SDK6)
+#define KS_SDK6 (PSP_ORACLE_CASE == KS_CASE_THREAD_TIME_SDK6 || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_SDK6)
 #if PSP_ORACLE_CASE == KS_CASE_KERNEL_SEM
 #define HLE_CAMPAIGN_ID "kernel-semantics"
 #define HLE_TEST_ID "PSP-KERNEL-SEM-001"
@@ -130,11 +137,19 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-module-calls-edge"
 #define HLE_TEST_ID "PSP-HLE-MODULE-CALLS-002"
 #define HLE_LOG "host0:/hle_module_calls_edge_log.txt"
+#elif PSP_ORACLE_CASE == KS_CASE_THREAD_TIME_SDK6
+#define HLE_CAMPAIGN_ID "hle-thread-time-calls-sdk6"
+#define HLE_TEST_ID "PSP-HLE-THREAD-TIME-002"
+#define HLE_LOG "host0:/hle_thread_time_calls_sdk6_log.txt"
+#elif PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_SDK6
+#define HLE_CAMPAIGN_ID "hle-module-calls-sdk6"
+#define HLE_TEST_ID "PSP-HLE-MODULE-CALLS-003"
+#define HLE_LOG "host0:/hle_module_calls_sdk6_log.txt"
 #else
 #error probe_kernel_semantics.c has no case for this PSP_ORACLE_CASE
 #endif
 #define HLE_DONE_ID HLE_CAMPAIGN_ID "-done"
-#if PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE
+#if KS_MODULE_CALLS || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE
 #define NK_PROBE_MODULE_CALLS
 #endif
 
@@ -2271,8 +2286,7 @@ static void pf3_run(void)
 #endif /* KS_CASE_PARTITION_HIGH_FRAG */
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE == KS_CASE_THREAD_TIME || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS || \
-    PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE
+#if KS_THREAD_TIME || KS_MODULE_CALLS || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE
 
 /* #6094: calls a tennis game makes and no PSP has answered for. The three cases collect a record's
    words one by one. Every record is PASS with raw words, or SKIP when the thread, callback or module
@@ -2319,9 +2333,36 @@ static uint32_t now_us(void)
     return (uint32_t)sceKernelGetSystemTimeLow();
 }
 
+#if KS_SDK6
+/* What a late game does first. The version belongs to the running program and ends with it. PSPSDK has
+   no stub for the 6.06 call, so the whole SysMemUserForUser block stands here (see the harness's). */
+__asm__(
+#ifndef NK_PROBE_MODULE_CALLS   /* there the harness's block has defined the macros */
+    ".include \"pspimport.s\"\n"
+#endif
+    "IMPORT_START \"SysMemUserForUser\", 0x40000000\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x237DBD4F, sceKernelAllocPartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xB6D61D02, sceKernelFreePartitionMemory\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x9D9A5BA1, sceKernelGetBlockHeadAddr\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xA291F107, sceKernelMaxFreeMemSize\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0xFC114573, sceKernelGetCompiledSdkVersion\n"
+    "IMPORT_FUNC \"SysMemUserForUser\", 0x358CA1BB, sceKernelSetCompiledSdkVersion606\n"
+    ".text\n");
+extern int sceKernelSetCompiledSdkVersion606(int version);
+
+static void sdk6_declare(void)
+{
+    hle_step("sdk6-declare");
+    put((uint32_t)sceKernelGetCompiledSdkVersion());
+    const int rc = sceKernelSetCompiledSdkVersion606(0x06060010);
+    put((uint32_t)sceKernelGetCompiledSdkVersion());
+    emit("sdk6-declare", 2, (uint32_t)rc);
+}
+#endif /* KS_SDK6 */
+
 #endif /* #6094 */
 
-#if PSP_ORACLE_CASE == KS_CASE_THREAD_TIME
+#if KS_THREAD_TIME
 
 /* #6094, hle-thread-time-calls (240): sceKernelGetThreadCurrentPriority; sceKernelWaitThreadEndCB (who
    is woken, with what, what is left of the timeout, when callbacks run);
@@ -3124,7 +3165,7 @@ static int tt_run(void)
 #endif /* KS_CASE_THREAD_TIME */
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE
+#if KS_MODULE_CALLS || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE
 
 /* #6094: the module manager calls a game makes, on a small module of our own with a module_start and
    a module_stop (probe_hle_nostart_helper.c, case 242, host0:/hle_module_calls_helper.prx). Modules
@@ -3212,7 +3253,7 @@ static void put_words(unsigned first, unsigned count)
 }
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS
+#if KS_MODULE_CALLS
 
 #define MC_GARBAGE "host0:/nk_mc_garbage.prx"
 #define MC_EMPTY "host0:/nk_mc_empty.prx"
@@ -3914,9 +3955,12 @@ static int me_run(void)
 
 static int hle_run(void)
 {
-#if PSP_ORACLE_CASE == KS_CASE_THREAD_TIME
+#if KS_SDK6
+    sdk6_declare();
+#endif
+#if KS_THREAD_TIME
     return tt_run();
-#elif PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS
+#elif KS_MODULE_CALLS
     return mc_run();
 #elif PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE
     return me_run();

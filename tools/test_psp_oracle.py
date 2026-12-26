@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213, 240, 241, 242, 243},
+                         | {204, 206, 207, 208, 209, 213, 240, 241, 242, 243, 244, 245},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -16895,6 +16895,8 @@ class KernelSemanticsProbeTests(unittest.TestCase):
                                     "host0:/hle_thread_time_calls_log.txt",
                                     "host0:/hle_module_calls_log.txt",
                                     "host0:/hle_module_calls_edge_log.txt",
+                                    "host0:/hle_thread_time_calls_sdk6_log.txt",
+                                    "host0:/hle_module_calls_sdk6_log.txt",
                                     "disc0:/UMD_DATA.BIN",
                                     "disc0:/PSP_GAME/PARAM.SFO", "umd0:",
                                     "host0:/nakagawa_transport_write.bin"})
@@ -17347,8 +17349,10 @@ class ModuleThreadCallsProbeTests(unittest.TestCase):
         ("hle-thread-time-calls", 240, "KS_CASE_THREAD_TIME", "PSP-HLE-THREAD-TIME-001"),
         ("hle-module-calls", 241, "KS_CASE_MODULE_CALLS", "PSP-HLE-MODULE-CALLS-001"),
         ("hle-module-calls-edge", 243, "KS_CASE_MODULE_CALLS_EDGE", "PSP-HLE-MODULE-CALLS-002"),
+        ("hle-thread-time-calls-sdk6", 244, "KS_CASE_THREAD_TIME_SDK6", "PSP-HLE-THREAD-TIME-002"),
+        ("hle-module-calls-sdk6", 245, "KS_CASE_MODULE_CALLS_SDK6", "PSP-HLE-MODULE-CALLS-003"),
     )
-    START = ("#if PSP_ORACLE_CASE == KS_CASE_THREAD_TIME || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS || \\\n")
+    START = "#if KS_THREAD_TIME || KS_MODULE_CALLS || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS_EDGE\n"
     END = "#endif /* KS_CASE_MODULE_CALLS, KS_CASE_MODULE_CALLS_EDGE */\n"
     # Every firmware call the sections may make.
     CALLS = frozenset({
@@ -17370,6 +17374,7 @@ class ModuleThreadCallsProbeTests(unittest.TestCase):
         "sceKernelDcacheWritebackAll", "sceKernelDcacheWritebackInvalidateAll",
         "sceKernelGetGPI", "sceKernelLibcClock", "sceKernelGetSystemTimeLow",
         "sceRtcGetCurrentTick", "sceRtcGetCurrentClockLocalTime", "sceRtcGetTick",
+        "sceKernelGetCompiledSdkVersion", "sceKernelSetCompiledSdkVersion606",
     })
     HELPER_CALLS = frozenset({
         "sceKernelGetThreadId", "sceKernelGetThreadCurrentPriority", "sceKernelReferThreadStatus",
@@ -17415,14 +17420,14 @@ class ModuleThreadCallsProbeTests(unittest.TestCase):
                 self.assertEqual(_campaign_host0_log_path(Path("/scratch"), case).name, f"{stem}_log.txt")
                 self.assertEqual(_campaign_completeness_contract(case), "strict-golden-sequence")
                 self.assertIn(case, parse_golden.HLE_MACHINERY_STATUS_CASES)
-        for case in ("hle-module-calls", "hle-module-calls-edge"):
+        for case in ("hle-module-calls", "hle-module-calls-edge", "hle-module-calls-sdk6"):
             self.assertEqual(oracle_matrix.COMPANION_CASES[case], ("hle-module-calls-helper",))
         self.assertIn("TARGET = $(BUILD_DIR)/hle_module_calls_helper\n"
                       "OBJS = $(BUILD_DIR)/probe_hle_nostart_helper.o\nLDFLAGS += -nostartfiles\n",
                       self.makefile)
 
     def test_every_row_is_named_in_the_probe_and_every_named_row_is_registered(self) -> None:
-        named = set(re.findall(r'"((?:tt|mc|me)-[a-z0-9-]+)"', self.code))
+        named = set(re.findall(r'"((?:tt|mc|me|sdk6)-[a-z0-9-]+)"', self.code))
         rows = {row for case, *_ in self.CASES for row in CAMPAIGN_PROBE_CASES[case][0].semantic_cases}
         self.assertEqual(sorted(rows - named), [])
         # What is named and is no row is a step name of its own or a thread's name.
@@ -17438,6 +17443,14 @@ class ModuleThreadCallsProbeTests(unittest.TestCase):
         self.assertEqual(last, ("me-self-stop", "me-self-stop-args", "me-self-stop-refused"))
         last = CAMPAIGN_PROBE_CASES["hle-thread-time-calls"][0].semantic_cases[-3:]
         self.assertEqual(last, ("tt-dispatch-off", "tt-alarm-handler", "tt-interrupts-off"))
+
+    def test_the_sdk6_cases_repeat_the_rows_after_declaring_the_version(self) -> None:
+        for case in ("hle-thread-time-calls", "hle-module-calls"):
+            self.assertEqual(CAMPAIGN_PROBE_CASES[f"{case}-sdk6"][0].semantic_cases,
+                             ("sdk6-declare", *CAMPAIGN_PROBE_CASES[case][0].semantic_cases))
+        self.assertEqual(self.code.count("sceKernelSetCompiledSdkVersion606(0x06060010)"), 1)
+        self.assertIn("{0x358ca1bbu, \"sceKernelSetCompiledSdkVersion606\"}",
+                      (self.root / "src" / "rt" / "nid_names.h").read_text(encoding="utf-8"))
 
     def test_files_are_the_probes_own_on_host0(self) -> None:
         paths = set(re.findall(r'"([a-z0-9_]+:/[^"]*)"', self.code))
@@ -23643,6 +23656,8 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-thread-time-calls", "PSP-HLE-THREAD-TIME-001", "NOT_RUN"),
             ("hle-module-calls", "PSP-HLE-MODULE-CALLS-001", "NOT_RUN"),
             ("hle-module-calls-edge", "PSP-HLE-MODULE-CALLS-002", "NOT_RUN"),
+            ("hle-thread-time-calls-sdk6", "PSP-HLE-THREAD-TIME-002", "NOT_RUN"),
+            ("hle-module-calls-sdk6", "PSP-HLE-MODULE-CALLS-003", "NOT_RUN"),
         )
         docs = {row[0]: row for row in self._table_rows(self.doc) if len(row) == 4}
         readme = {row[0]: row for row in self._table_rows(self.readme) if len(row) == 3}
