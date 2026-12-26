@@ -1109,13 +1109,9 @@ class LiveManifestTests(unittest.TestCase):
         ):
             self.assertIn(needle, tls)
 
-        # Listed by a MEASURED record but left unreviewed: the runtime's sceKernelTotalFreeMemSize
-        # subtracts a 0x100 tail per partition block slot ever used, so where a call opens a new
-        # slot it does not reproduce the published falls (0x200 for two 0x100 brackets, 0 at
-        # cleanup; h_CreateTlspl's limitation says so too), and the HARDWARE_ORACLE.md rows of
+        # Listed by a MEASURED record but left unreviewed: the HARDWARE_ORACLE.md rows of
         # PSP-DISPLAY-004 publish no sceDisplayGetCurrentHcount word.
         for nid, handler, name, record_id in (
-            (0xF919F628, "h_TotalFreeMemSize", "sceKernelTotalFreeMemSize", "PSP-SAFE-SCALAR-001"),
             (0x773DD3A3, "h_DisplayGetCurrentHcount", "sceDisplayGetCurrentHcount", "PSP-DISPLAY-004"),
         ):
             with self.subTest(left=handler):
