@@ -3850,6 +3850,35 @@ _register_campaign_probe(
     "ge-rtt", "PSP-GE-RTT-001", {case: (10 if case.endswith("-draw") else 16) for case in GE_RTT_CASES},
 )
 
+# ge-tex-cache (280, probe_ge_sample.c): s_tc_cells in order; each cell's lists and stores, what its second
+# picture shows, and the map of its old texels.
+GE_TEX_CACHE_CELLS = (
+    "ram-next-bare", "ram-next-addr", "ram-next-swap", "ram-next-flush", "ram-next-sync", "ram-next-o1",
+    "ram-next-o2", "ram-next-o4", "ram-next-o8", "ram-next-o16", "ram-next-wait", "vram-next-bare",
+    "vram-next-addr", "vram-next-swap", "vram-next-flush", "vram-next-sync", "vram-next-o1", "vram-next-o2",
+    "vram-next-o4", "vram-next-o8", "vram-next-o16", "ram-next-cw-bare", "ram-next-cw-flush",
+    "ram-next-cn-bare", "ram-next-cn-flush", "vram-next-cw-bare", "vram-next-cw-flush", "vram-next-cn-bare",
+    "vram-next-cn-flush", "big-ram-next-bare", "big-ram-next-flush", "big-vram-next-bare",
+    "big-vram-next-flush", "clut-next-bare", "clut-next-load", "clut-next-flush", "clut-next-both",
+    "clut-next-addr", "clut-next-cw-load", "clut-next-cn-load", "clut-vram-next-bare",
+    "clut-vram-next-load", "t8-next-bare", "t8-next-flush", "rtt-next-bare", "rtt-next-addr",
+    "rtt-next-flush", "over-cold-next-bare", "over-cold-next-flush", "over-warm-next-bare",
+    "over-warm-next-flush", "xfer-next-bare", "xfer-next-flush", "rtt-same-bare", "rtt-same-flush",
+    "over-cold-same-bare", "over-cold-same-flush", "over-warm-same-bare", "over-warm-same-flush",
+    "xfer-same-bare", "xfer-same-flush", "ram-same-bare", "ram-same-addr", "ram-same-swap",
+    "ram-same-flush", "ram-same-sync", "ram-same-o1", "ram-same-o2", "ram-same-o4", "ram-same-o8",
+    "ram-same-o16", "vram-same-bare", "vram-same-addr", "vram-same-swap", "vram-same-flush",
+    "vram-same-sync", "vram-same-o1", "vram-same-o2", "vram-same-o4", "vram-same-o8", "vram-same-o16",
+    "ram-same-cw-bare", "ram-same-cn-flush", "big-ram-same-bare", "big-ram-same-flush",
+    "big-vram-same-bare", "line-one", "line-row", "line-col", "line-swz", "line-vram", "k1-o1", "k1-o2",
+    "k1-o4", "k1-o8", "k1-o16", "clut-same-bare", "clut-same-load", "clut-same-flush", "clut-same-both",
+    "clut-same-addr", "t8-same-bare", "t8-same-flush",
+)
+_register_campaign_probe(
+    "ge-tex-cache", "PSP-GE-TEXCACHE-001",
+    {f"{cell}-{part}": count for cell in GE_TEX_CACHE_CELLS for part, count in (("draw", 16), ("tex", 8), ("old", 64))},
+)
+
 _register_campaign_probe(
     GE_SOLID_TRIANGLE_CASE, GE_SOLID_TRIANGLE_TEST,
     ((f"{GE_SOLID_TRIANGLE_CASE}-guard", 16), (f"{GE_SOLID_TRIANGLE_CASE}-input", 16),

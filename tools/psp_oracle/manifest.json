@@ -3252,6 +3252,51 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-TEXCACHE-001",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "Built as case 280: 103 cells that draw a texture, rewrite it and draw it again. No hardware run is cited.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_tex_cache.prx",
+        "apis": [
+          "sceGeListEnQueue",
+          "sceGeListUpdateStallAddr",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceGeEdramGetAddr",
+          "sceKernelDcacheWritebackInvalidateAll",
+          "sceKernelDcacheWritebackRange",
+          "sceKernelDelayThread",
+          "sceDisplayGetFrameBuf",
+          "PSP GE texture cache (TEXFLUSH, TEXSYNC, CLUTLOAD)"
+        ],
+        "diagnostic_case_ids": [
+          "ge-tex-cache"
+        ],
+        "case_ids": [
+          "ram-*",
+          "vram-*",
+          "big-*",
+          "clut-*",
+          "t8-*",
+          "rtt-*",
+          "over-*",
+          "xfer-*",
+          "line-*",
+          "k1-*",
+          "ge-tex-cache-done"
+        ],
+        "invariant": "#5676 and #3311: synthetic texels that tell their generation and place. Each cell draws a texture, rewrites it (the CPU through the uncached address or the cache, or the GE), does one thing or nothing and draws it again; the records hold how many texels of the second picture are old, new or neither, and a map of the old ones. None is asserted as a PSP result.",
+        "issues": [
+          5676,
+          3311
+        ],
+        "risk": "low; game context only: any scanout or a failed query makes every record SKIP before the GE or VRAM is touched; VRAM is written at 0x100000 to 0x13ffff only; every wait is bounded, and after a list that does not end every later record is SKIP; the cells that hold a list at a stall address come last; the module refuses to stop while a list may still be queued",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-XFER-MIRROR-001",
         "status": "implemented",
         "hardware_evidence": "MEASURED",

@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213},
+                         | {204, 206, 207, 208, 209, 213, 280},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -13796,6 +13796,14 @@ class GeSampleProbeTests(unittest.TestCase):
         self.assertEqual(_campaign_completeness_contract("ge-sample"), "strict-golden-sequence")
         self.assertNotIn("ge-sample", CAMPAIGN_QUEUE_CASES)
 
+    def test_tex_cache_cells_are_the_parsers_in_order(self) -> None:
+        # #5676: a cell added on one side only would make every record after it an unexpected one.
+        source = self.probe
+        table = source[source.index("s_tc_cells[TC_CELL_COUNT] = {"):source.index("_Static_assert(sizeof(s_tc_cells)")]
+        self.assertEqual(re.findall(r'\{"([a-z0-9-]+)", TC_', table), list(parse_golden.GE_TEX_CACHE_CELLS))
+        same = [name for name in parse_golden.GE_TEX_CACHE_CELLS if "-next" not in name]
+        self.assertEqual(list(parse_golden.GE_TEX_CACHE_CELLS[-len(same):]), same, "the lists held at a stall come last")
+
     def test_writer_round_trip_and_lifecycle_are_the_hle_issues_copies(self) -> None:
         shared = self.issues[self.issues.index("static int s_log_failed;\n"):
                              self.issues.index("/* ---", self.issues.index("int module_stop("))]
@@ -13827,6 +13835,16 @@ class GeSampleProbeTests(unittest.TestCase):
             "    if (s_gx_pending) return 1;\n"
             "#endif\n",
         )
+        # ge-tex-cache (#5676) too, right after that one.
+        cache_only = (
+            "#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE\n"
+            "    if (s_tc_pending) return 1;   /* the same for its lists */\n"
+            "#endif\n",
+            "#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE\n"
+            "    if (s_tc_pending) return 1;\n"
+            "#endif\n",
+        )
+        mirror_only = (mirror_only[0] + cache_only[0], mirror_only[1] + cache_only[1])
         solid_only = (solid_only[0] + mirror_only[0], solid_only[1] + mirror_only[1])
         after = (
             "    (void)argp;\n",
@@ -23492,6 +23510,7 @@ class Record20261015Tests(unittest.TestCase):
             ("partition-place", "PSP-KERNEL-PARTITION-001", "MEASURED"),
             ("partition-frag", "PSP-KERNEL-PARTITION-002", "MEASURED"),
             ("partition-high-frag", "PSP-KERNEL-PARTITION-003", "MEASURED"),
+            ("ge-tex-cache", "PSP-GE-TEXCACHE-001", "NOT_RUN"),
             ("ge-transfer-mirror", "PSP-GE-XFER-MIRROR-001", "MEASURED"),
         )
         docs = {row[0]: row for row in self._table_rows(self.doc) if len(row) == 4}
