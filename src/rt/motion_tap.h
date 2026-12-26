@@ -27,14 +27,14 @@
  * triangle or sprite B handed to the rasterizer, the vertices of the frame between them:
  *
  *   clip(t) = clip_A (1 - t) + clip_B t          per PRIM position, a value equal in A and B kept as it is
- *   x, y    = snap16(project(clip(t)))           ge.c's project_cvtx with B's viewport and offset,
- *                                                then the backend's 28.4 snap
+ *   x, y    = snap(project(clip(t)))             ge.c's project_corner_cvtx with B's viewport and
+ *                                                offset, then ge_corner_snap (ge_shared.h)
  *   z, rw   = of that projection                 u, v = B's raw texel coordinate times rw
  *   fog     = clamp01(arg_A (1 - t) + arg_B t)   the unclamped arguments, so fog starts where it should
  *   colour  = the lit colours mixed the same way, clamped to 0..255 and packed
  *
  * Through mode mixes the screen positions with rw = 1. A sprite's two corners are placed that
- * way and then floored to whole pixels as the backend floors them.
+ * way and then give the whole pixels the backend covers between them.
  *
  * Every draw of B is carried in B's order. A draw the matcher paired gets values; one it did
  * not pair, or whose pair the gates here refuse (different index bytes; a different type, mode,
@@ -50,9 +50,10 @@
  * reasons:
  *
  *   - the matcher's cut, no previous frame, or a failure;
- *   - a moving triangle or sprite ge.c did not draw whole in both frames (MOTION_WHY_NOT_PLAIN),
- *     or one the near plane cut in either (MOTION_WHY_NEAR_CLIP): whether and how it is drawn
- *     at t needs ge.c's acceptance and clip at clip(t), which this builder does not run;
+ *   - a moving triangle or sprite ge.c did not draw whole in both frames, or with a corner whose w
+ *     changes sign between them (MOTION_WHY_NOT_PLAIN), or one the near plane cut in either
+ *     (MOTION_WHY_NEAR_CLIP): whether and how it is drawn at t needs ge.c's
+ *     acceptance and clip at clip(t), which this builder does not run;
  *   - a moving one whose viewport, offset or depth-clip switch differs between the frames
  *     (MOTION_WHY_STATE): being inside the screen grid in both frames says nothing about t then;
  *   - a point or line PRIM, any point or line raster call, a patch's or an immediate-mode
@@ -295,7 +296,7 @@ int motion_build_check(MotionBuild *b, uint32_t tri, const MotionBuiltVert *subm
 
 /* The backend's vertex rule (ge_gpu.c's put_vert) for what ge.c handed one raster call, in
  * motion_build_prim's layout: n = 3, a triangle (flat: every vertex takes the last one's
- * colour); n = 2, a sprite's floored rectangle with the second corner's depth, fog and colour.
+ * colour); n = 2, the whole pixels a sprite covers with the second corner's depth, fog and colour.
  * This is what motion_build_check expects as `submitted`. Other n write nothing. */
 void motion_backend_vertices(int flat, const GeVtx *g, int n, MotionBuiltVert *out);
 

@@ -47,6 +47,8 @@ PlayerUiAction player_ui_news_card(NkUi *ui, const PlayerUiAboutModel *model, fl
                                 (PlayerUiPrimaryAction)PLAYER_UI_SETTINGS_OPEN_NEWS_LINK);
                 result.choice_index = (int)i;
             }
+            access_row(ui, PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE + (NkUiId)i, item->title, NULL,
+                       NK_UI_STR(ABOUT_NEWS_READ_MORE));
             nk_ui_end_container(ui);
         }
     }

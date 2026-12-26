@@ -1617,7 +1617,8 @@ class TrustedAdmissionTests(unittest.TestCase):
     def _entry(self, fixture: _RefreshFixture, path: str) -> dict:
         document = json.loads(
             (fixture.repo / "assets/public_provenance_ledger.json").read_text(encoding="utf-8"))
-        return next(entry for entry in document["entries"] if entry["path"] == path)
+        entry: dict = next(item for item in document["entries"] if item["path"] == path)
+        return entry
 
     # -- positive: deterministic documentation ------------------------------
     def test_new_documentation_path_is_admitted_from_authority_alone(self) -> None:
@@ -2638,7 +2639,8 @@ class PolicyDeltaRefreshTests(unittest.TestCase):
     def _entry(self, fixture: _RefreshFixture, path: str) -> dict:
         document = json.loads(
             (fixture.repo / "assets/public_provenance_ledger.json").read_text(encoding="utf-8"))
-        return next(entry for entry in document["entries"] if entry["path"] == path)
+        entry: dict = next(item for item in document["entries"] if item["path"] == path)
+        return entry
 
     def _allow(self, **lists: list[Any]) -> dict[str, list[Any]]:
         allowed: dict[str, list[Any]] = {

@@ -28,6 +28,9 @@ static inline int sr_parse_render_scale(const char *gpu_scale,
     return (int)parsed;
 }
 
+/* The largest render scale; the smallest is 1, the PSP's own 480x272. */
+#define GEGPU_RENDER_SCALE_MAX 4
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -202,14 +205,15 @@ typedef struct GeGpuCpuProfileStats {
 enum {
     GEGPU_FALLBACK_STENCIL, GEGPU_FALLBACK_COLOR_TEST, GEGPU_FALLBACK_LOGIC_OP,
     GEGPU_FALLBACK_WRITE_MASK, GEGPU_FALLBACK_RAM_FB, GEGPU_FALLBACK_WIDE_STRIDE,
-    GEGPU_FALLBACK_MIPS, GEGPU_FALLBACK_LINE, GEGPU_FALLBACK_POINT, GEGPU_FALLBACK_REASONS
+    GEGPU_FALLBACK_MIPS, GEGPU_FALLBACK_LINE, GEGPU_FALLBACK_POINT,
+    GEGPU_FALLBACK_TEXTURE, GEGPU_FALLBACK_REASONS
 };
 
 /* Each reason's token in the render_fallback boot event and the player (#2151); NULL out of range. */
 static inline const char *gegpu_fallback_token(int reason) {
     static const char *const tokens[GEGPU_FALLBACK_REASONS] = {
         "stencil", "color_test", "logic_op", "write_mask", "ram_fb", "wide_stride", "mips",
-        "line", "point",
+        "line", "point", "texture",
     };
     return reason >= 0 && reason < GEGPU_FALLBACK_REASONS ? tokens[reason] : NULL;
 }
@@ -226,7 +230,8 @@ _Static_assert(GEGPU_FALLBACK_REASONS == (int)NK_RENDER_EFFECT_COUNT &&
                GEGPU_FALLBACK_WIDE_STRIDE == (int)NK_RENDER_EFFECT_WIDE_STRIDE &&
                GEGPU_FALLBACK_MIPS == (int)NK_RENDER_EFFECT_MIPS &&
                GEGPU_FALLBACK_LINE == (int)NK_RENDER_EFFECT_LINE &&
-               GEGPU_FALLBACK_POINT == (int)NK_RENDER_EFFECT_POINT,
+               GEGPU_FALLBACK_POINT == (int)NK_RENDER_EFFECT_POINT &&
+               GEGPU_FALLBACK_TEXTURE == (int)NK_RENDER_EFFECT_TEXTURE,
                "the render_fallback event names the GE's fallback reasons in their order");
 
 /* Why a color-test primitive went to ge.c: GEGPU_FALLBACK_COLOR_TEST split by cause (#3283). The
@@ -315,6 +320,10 @@ void gegpu_fallback_counts(GeGpuFallbackCounts *out);
 /* Its color_test share by cause (GeGpuColorTestCounts above), read with it: SR_GPU_STATS's
  * GEGPU_FALLBACK line prints it. All zero while the GPU GE is not running. */
 void gegpu_color_test_counts(GeGpuColorTestCounts *out);
+/* 1 once a render target's or depth surface's image could not be made for want of GPU or host
+ * memory since gegpu_init (#3783; its primitives then go to ge.c, said and counted as before):
+ * the window says so once (gui.c, the memory notice). 0 while the GPU GE is not running. */
+int gegpu_target_memory_failed(void);
 
 /* Selftest entry points: defined only in selftest builds (see ge_gpu.c), but
  * declared unconditionally so no translation unit ever sees an implicit
@@ -336,12 +345,13 @@ void gegpu_selftest_init_fail(int on);
  * production boot file after init. */
 void gegpu_selftest_twin_refusal_prepare(int mode);
 int gegpu_selftest_twin_refusal_check(int mode, const char *event_path);
-/* After the init-fail run's gegpu_init: how many of the objects its steps made are still held
- * (0: the failed init released them all). */
+/* After gegpu_shutdown, or the init-fail run's gegpu_init: how many of the objects the init's steps
+ * made, and of the cached and retired textures, are still held (0: all were released). */
 int gegpu_selftest_init_left(void);
 /* Ace Mode's texture filtering (src/rt/ace.h): the anisotropy level the renderer uses (0 in an
  * authentic run), the anisotropic samplers it has made, and its texture descriptor pool's
- * size. Invariant A2: an authentic run makes none and keeps MAX_TEX sets. mips_entries: the
+ * size. Invariant A2: an authentic run makes none and keeps one set per cache entry, the
+ * evicted ones not yet destroyed included. mips_entries: the
  * cache entries given a host mip chain (tex_mips.h, mips=on); none in an authentic run. */
 typedef struct {
     int af;
@@ -358,6 +368,17 @@ int  gegpu_wide_read(uint32_t fb, uint32_t *rgba);
 /* Wing primitives recorded, and wing primitives dropped (a state this backend draws in
  * software, or no canvas). */
 void gegpu_wide_counts(unsigned long *drawn, unsigned long *dropped);
+/* The render scale, changed while the game runs (#3391; the pause menu's Settings > Render scale).
+ * gegpu_render_scale_row is the menu's row: 0 none (an authentic run, or the renderer is not
+ * running), else the scale in force, 1 to GEGPU_RENDER_SCALE_MAX. gegpu_set_render_scale makes
+ * every object of that size again and keeps the picture; call it on the guest's thread while the
+ * guest is stopped. Returns 1 (also when `scale` is already in force), or 0 with `err` filled (a
+ * phrase, also logged): the old scale is then in force and nothing of it changed. Guest memory never
+ * changes. The menu has a sentence of its own for the two named phrases (gui.c). */
+#define GEGPU_RESCALE_NOT_RUNNING "the Vulkan renderer is not running"
+#define GEGPU_RESCALE_AUTHENTIC "only Enhanced and Ace runs can change it"
+int gegpu_render_scale_row(void);
+int gegpu_set_render_scale(int scale, char *err, size_t err_cap);
 /* The texture dump (#1880; ge_gpu.c, "Texture dump"): the pause menu's Settings > Dump textures.
  * gegpu_texdump_start writes every texture drawn from then on, each level once, as a PNG named the
  * way a pack names it into `dir` (made when missing; a textures.ini is written when it has none),

@@ -27,6 +27,7 @@ LauncherSecretKey launcher_secret_key_for_event(const NkUiEvent *event) {
         case NK_UI_EV_POINTER:
         case NK_UI_EV_POINTER_LEAVE:
         case NK_UI_EV_WHEEL:
+        case NK_UI_EV_SCROLL:
         case NK_UI_EV_DEVICE:
         case NK_UI_EV_TEXT:
             return LAUNCHER_SECRET_KEY_NONE;

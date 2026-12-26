@@ -98,6 +98,9 @@ static int driver_stop_requested(void) {
  * Every return from main after the window or the trace opened comes through here.
  * Returning from main flushes stdio and runs every atexit handler (#1377). */
 static void driver_run_teardown(void) {
+    /* Before the window goes. gui_shutdown quits only SDL's subsystems. No SDL_Quit may ever run
+     * before this call: after one, SDL_WaitThread returns at once and the thread would live on. */
+    sched_preempt_timer_stop();
     sr_perf_shutdown();
     gui_shutdown();
     sr_trace_close();
@@ -987,6 +990,12 @@ have_image:;
     if (gui_requested && gui_display_refused()) {
         driver_run_teardown();
         return driver_run_end(2, "the display offers no picture mode the game window can use");
+    }
+    /* No presenter could open the game window and the launch needs one (SR_WINDOW_REQUIRED,
+     * #5083): gui_init named the stop, so the run ends here too, before the game starts. */
+    if (gui_requested && gui_window_refused()) {
+        driver_run_teardown();
+        return driver_run_end(2, "no presenter could open the game window");
     }
     /* An acceptance launch ends the scheduler once its requested frames were presented; a
      * quit or a finished GE capture ends it the same way, at a scheduler boundary. */

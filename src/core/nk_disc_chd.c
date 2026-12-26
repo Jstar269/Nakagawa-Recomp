@@ -89,14 +89,17 @@ static bool chd_open_failed(NkDiscExpandStatus *status, chd_error err) {
     case CHDERR_REQUIRES_PARENT:
         return chd_status(status, NK_DISC_CHD_UNSUPPORTED,
                           "This CHD disc image only stores its differences from a parent "
-                          "image. Nakagawa reads complete CHD images only.", NULL);
+                          "image. Nakagawa reads complete CHD images only. Add a complete "
+                          "CHD image or the game's .iso instead.", NULL);
     case CHDERR_UNSUPPORTED_VERSION:
         return chd_status(status, NK_DISC_CHD_UNSUPPORTED,
-                          "This CHD disc image is a format version Nakagawa can't read.",
+                          "This CHD disc image is a format version Nakagawa can't read. "
+                          "Add the game's .iso instead.",
                           chd_error_string(err));
     case CHDERR_UNSUPPORTED_FORMAT:
         return chd_status(status, NK_DISC_CHD_UNSUPPORTED,
-                          "This CHD disc image uses a compression Nakagawa can't read.",
+                          "This CHD disc image uses a compression Nakagawa can't read. "
+                          "Add the game's .iso instead.",
                           chd_error_string(err));
     case CHDERR_OUT_OF_MEMORY:
         return chd_status(status, NK_DISC_INTERNAL,
@@ -158,7 +161,8 @@ static bool chd_backend_open(const char *path, void **handle, uint64_t *logical_
         chd_close(chd);
         return chd_status(status, NK_DISC_CHD_UNSUPPORTED,
                           "This CHD disc image only stores its differences from a parent "
-                          "image. Nakagawa reads complete CHD images only.", NULL);
+                          "image. Nakagawa reads complete CHD images only. Add a complete "
+                          "CHD image or the game's .iso instead.", NULL);
     }
     err = chd_find_metadata(chd, DVD_METADATA_TAG);
     if (err != CHDERR_NONE && err != CHDERR_METADATA_NOT_FOUND) {

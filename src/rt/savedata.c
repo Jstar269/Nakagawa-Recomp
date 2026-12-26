@@ -198,7 +198,7 @@ enum { SD_AUTOLOAD=0, SD_AUTOSAVE=1, SD_LOAD=2, SD_SAVE=3, SD_LISTLOAD=4, SD_LIS
 #define SAVEDATA_DIALOG_RESULT_CANCEL     1u
 
 /* src/rt/hle_data.c: free bytes of the Memory Stick card, as the capacity devctl reports them
- * (never above UINT32_MAX). 0 = query failed. */
+ * (always below 2^31). 0 = query failed. */
 int sr_hle_memstick_free_bytes(uint64_t *free_bytes);
 /* src/rt/hle_io.c: whether a file growing from old_end to new_end bytes fits the card (#3745):
  * 1 it fits, 0 it does not, -1 the Memory Stick folder could not be read. */
@@ -1113,8 +1113,8 @@ static int sd_write_new(SavedataDir *d, const char *name, const uint8_t *data, u
     const int fault = sd_fault();
     if (fault == 1) return 0;
     if ((n > 0 && !data) || !path_sanitize(name)) return 0;
-    /* The new file must fit the card the size calls report (#3745), as a full host volume
-     * would refuse it: nothing is created. */
+    /* The new file must fit the card (#3745), as a full host volume would refuse it: nothing is
+     * created. */
     uint64_t need = 0, avail = 0;
     const int fits = io_memstick_card_admits(0u, n, &need, &avail);
     if (fits < 0) return 0;
@@ -1729,14 +1729,53 @@ static void sd_boot_event(const char *format, ...) {
     va_end(args);
 }
 
-static void sd_note_verdict(const SavedataDir *d, int refused, int unfinished) {
-    /* save_dir's last component: the save's folder, <gameName><saveName>, which save_leaf
-     * bounds to fewer than NK_SAVEDATA_EVENT_NAME_MAX bytes. A longer name is no save a game
-     * can ask for (save_dir refuses it), only a folder a listing came across, so its SAVE and
-     * LOAD cannot fail; its stderr line is the record. */
-    const char *leaf = d->dir;
-    for (const char *p = d->dir; *p; p++)
+/* save_dir's last component: the save's folder, <gameName><saveName>. */
+static const char *sd_leaf(const char *dir) {
+    const char *leaf = dir;
+    for (const char *p = dir; *p; p++)
         if (*p == '/' || *p == '\\') leaf = p + 1;
+    return leaf;
+}
+
+/* ---- a refused save, said in the game (#4850, #4948) ----------------------------------------
+ * The game only gets an error, which it may show as a broken save. So the person is also told,
+ * in a short toast (gui_toast), by the save's folder name as the boot event names it: when
+ * recovery first refuses a folder (sd_note_verdict), and the first time in the run a folder is
+ * refused as an encrypted save or one whose PARAM.SFO cannot be read (savedata_encrypted). The
+ * stderr lines keep the details. */
+#define SD_TOAST_HEAD "Save refused"
+static char (*s_sd_toasted_encrypted)[NK_SAVEDATA_EVENT_NAME_MAX];
+static size_t s_sd_toasted_encrypted_count, s_sd_toasted_encrypted_cap;
+
+static void sd_toast_encrypted(const char *dir) {
+    const char *leaf = sd_leaf(dir);
+    const size_t leaf_len = strlen(leaf);
+    if (leaf_len >= NK_SAVEDATA_EVENT_NAME_MAX) return;   /* no save a game can ask for */
+    for (size_t i = 0; i < s_sd_toasted_encrypted_count; i++)
+        if (strcmp(s_sd_toasted_encrypted[i], leaf) == 0) return;
+    if (s_sd_toasted_encrypted_count == s_sd_toasted_encrypted_cap) {
+        const size_t cap = s_sd_toasted_encrypted_cap ? s_sd_toasted_encrypted_cap * 2u : 8u;
+        void *grown = cap > SIZE_MAX / sizeof(*s_sd_toasted_encrypted)
+            ? NULL : realloc(s_sd_toasted_encrypted, cap * sizeof(*s_sd_toasted_encrypted));
+        if (grown) {
+            s_sd_toasted_encrypted = (char (*)[NK_SAVEDATA_EVENT_NAME_MAX])grown;
+            s_sd_toasted_encrypted_cap = cap;
+        }
+    }
+    /* With no memory left to remember it, the folder is said again at its next refusal. */
+    if (s_sd_toasted_encrypted_count < s_sd_toasted_encrypted_cap)
+        memcpy(s_sd_toasted_encrypted[s_sd_toasted_encrypted_count++], leaf, leaf_len + 1u);
+    char text[NK_SAVEDATA_EVENT_NAME_MAX + 96u];
+    snprintf(text, sizeof text, "%s is a PSP save Nakagawa can't read yet. It was left unchanged.",
+             leaf);
+    gui_toast(SD_TOAST_HEAD, text);
+}
+
+static void sd_note_verdict(const SavedataDir *d, int refused, int unfinished) {
+    /* The save's folder, which save_leaf bounds to fewer than NK_SAVEDATA_EVENT_NAME_MAX bytes.
+     * A longer name is no save a game can ask for (save_dir refuses it), only a folder a listing
+     * came across, so its SAVE and LOAD cannot fail; its stderr line is the record. */
+    const char *leaf = sd_leaf(d->dir);
     const size_t leaf_len = strlen(leaf);
     if (leaf_len >= NK_SAVEDATA_EVENT_NAME_MAX) return;
     size_t i = 0;
@@ -1767,6 +1806,12 @@ static void sd_note_verdict(const SavedataDir *d, int refused, int unfinished) {
                                  leaf, (unsigned long)s_sd_refused_count + s_sd_refused_lost,
                                  line, sizeof(line)))
         sd_boot_event("%s", line);
+    if (refused) {
+        char text[NK_SAVEDATA_EVENT_NAME_MAX + 96u];
+        snprintf(text, sizeof text, "The game couldn't load or save %s. Nakagawa kept every "
+                 "file. Details after you quit.", leaf);
+        gui_toast(SD_TOAST_HEAD, text);
+    }
 }
 
 static int sd_recover(SavedataDir *d, int require_empty) {
@@ -2239,12 +2284,14 @@ static int savedata_encrypted(const char *dir, const char *what) {
     if (!known) {
         fprintf(stderr, "savedata: %s refused: %s has a PARAM.SFO that cannot be read, so the save "
                 "may be encrypted; it is left exactly as it is\n", what, dir);
+        sd_toast_encrypted(dir);
         return SD_CRYPT_REFUSED;
     }
     if (!mode) return SD_CRYPT_PLAIN;
     fprintf(stderr, "savedata: %s refused: %s is an encrypted save (SAVEDATA_PARAMS mode 0x%02x); "
             "this project does not implement save encryption, so the save is "
             "left unchanged\n", what, dir, (unsigned)mode);
+    sd_toast_encrypted(dir);
     return SD_CRYPT_REFUSED;
 }
 
@@ -2428,7 +2475,12 @@ static uint32_t do_save(uint32_t param, const char *game, const char *save, int 
     }
 
     const int existed = dir_exists(dir);
-    if (!s_storage.prepare(dir)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+    if (!s_storage.prepare(dir)) {
+        /* A full volume can refuse even the save's folder: the game is told it is full (#5615). */
+        if (io_memstick_card_admits(0u, 1u, NULL, NULL) != 0) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
+        fprintf(stderr, "savedata: MEMSTICK_FULL: the card has no room for the save folder %s\n", dir);
+        return ERR_SAVE_NOSPACE_UNMEASURED;
+    }
     SavedataDir d;
     if (!sd_dir_open(&d, dir)) return ERR_SAVE_ACCESS_ERROR_UNMEASURED;
     if (sd_recover(&d, 1) == SD_RECOVER_FAILED) {
@@ -3577,6 +3629,15 @@ static uint32_t savedata_access_error(uint32_t mode) {
     }
 }
 
+/* The save area could not be prepared for `mode`. A volume with no room can refuse even the save
+ * folders, and a game that writes a save is then told that it is full (#5615). */
+static uint32_t savedata_lock_error(uint32_t mode, int writes) {
+    if (!writes || io_memstick_card_admits(0u, 1u, NULL, NULL) != 0) return savedata_access_error(mode);
+    fprintf(stderr, "savedata: MEMSTICK_FULL: the card has no room for a save\n");
+    return mode == SD_AUTOSAVE || mode == SD_SAVE || mode == SD_LISTSAVE ? ERR_SAVE_NOSPACE_UNMEASURED
+                                                                         : ERR_RW_MS_FULL;
+}
+
 static uint32_t savedata_dispatch(uint32_t param, uint32_t size, uint32_t mode, const char *game,
                                   const char *save, const SaveChoice *choice) {
     switch (mode) {
@@ -3799,7 +3860,7 @@ static uint32_t savedata_run(uint32_t param, uint32_t size, uint32_t mode, const
         return savedata_access_error(mode);
     }
     const int lock = savedata_lock(writes);
-    if (lock == SD_LOCK_BUSY) return savedata_access_error(mode);
+    if (lock == SD_LOCK_BUSY) return savedata_lock_error(mode, writes);
     s_sd_flight.active = 1;
     s_sd_flight.owner = sched_current_uid();
     s_sd_flight.mode = mode;
