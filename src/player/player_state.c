@@ -15012,6 +15012,27 @@ static void player_save_copy_folder(const GameRecord *game, const char *stamp, c
                    stamp + 11, stamp + 13);
 }
 
+/* The one private ZIP of a copy to a folder. */
+static bool player_save_copy_zip_path(char *out, size_t out_size) {
+    char cache[NK_MAX_PATH];
+    if (!nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache))) return false;
+    int written = snprintf(out, out_size, "%s%csave-copy.zip", cache, nk_platform_path_separator());
+    return written > 0 && (size_t)written < out_size;
+}
+
+void player_app_clear_save_copy(void) {
+    char zip[NK_MAX_PATH];
+    if (player_save_copy_zip_path(zip, sizeof(zip))) (void)nk_remove_utf8(zip);
+}
+
+/* Saves that a ZIP can't hold: known before any of them is read. The writer counts too, for a save
+   that grows meanwhile. */
+static bool player_save_copy_too_big(uint64_t bytes, char *error, size_t error_size) {
+    if (bytes <= NK_ZIP_MAX_TOTAL_BYTES) return false;
+    player_saves_error(error, error_size, "%s", NK_UI_STR(ADAPTER_SAVES_COPY_TOO_BIG));
+    return true;
+}
+
 PlayerSavesResult player_app_prepare_save_copy(PlayerApp *app, int game_index, const char *stamp,
                                                const NkZipWatch *watch, PlayerSaveCopy *copy,
                                                char *error, size_t error_size) {
@@ -15037,13 +15058,9 @@ PlayerSavesResult player_app_prepare_save_copy(PlayerApp *app, int game_index, c
     }
     if (!player_saves_recover(error, error_size)) return PLAYER_SAVES_FAILED;
     const GameRecord *game = &app->games[game_index];
-    int written = nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)) &&
-                          nk_platform_mkdir_p_private(cache)
-                      ? snprintf(copy->zip, sizeof(copy->zip), "%s%csave-copy.zip", cache,
-                                 nk_platform_path_separator())
-                      : -1;
-    if (!player_saves_stamp_ok(stamp) || written <= 0 || (size_t)written >= sizeof(copy->zip) ||
-        !player_app_save_folder(game, folder, sizeof(folder))) {
+    if (!player_saves_stamp_ok(stamp) || !nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)) ||
+        !nk_platform_mkdir_p_private(cache) ||
+        !player_save_copy_zip_path(copy->zip, sizeof(copy->zip)) || !player_app_save_folder(game, folder, sizeof(folder))) {
         player_saves_error(error, error_size, "The copy could not be prepared. %s", tail);
         return PLAYER_SAVES_FAILED;
     }
@@ -15063,7 +15080,16 @@ PlayerSavesResult player_app_prepare_save_copy(PlayerApp *app, int game_index, c
         }
         count = stick.units.unit_count;
         paths = count > 0u ? (const char **)calloc(count, sizeof(*paths)) : NULL;
-        for (size_t i = 0; paths && i < count; ++i) paths[i] = stick.units.units[i].path;
+        uint64_t total = 0u;
+        for (size_t i = 0; paths && i < count; ++i) {
+            paths[i] = stick.units.units[i].path;
+            total += player_stick_unit_bytes(stick.paths.stick, &stick.units.units[i]);
+        }
+        if (paths && player_save_copy_too_big(total, error, error_size)) {
+            player_stick_close(&stick);
+            free(paths);
+            return PLAYER_SAVES_FAILED;
+        }
         if (paths) {
             status = nk_zip_write_watched(stick.paths.stick, paths, count, copy->zip, dos_date,
                                           dos_time, &entries, &bytes, watch, &zerr);
@@ -15079,6 +15105,9 @@ PlayerSavesResult player_app_prepare_save_copy(PlayerApp *app, int game_index, c
         if (!nk_platform_dir_exists(folder) || !player_saves_folder_has_entries(folder)) {
             return PLAYER_SAVES_NOTHING;
         }
+        uint64_t total = 0u;
+        if (nk_platform_tree_size(folder, NULL, &total) &&
+            player_save_copy_too_big(total, error, error_size)) return PLAYER_SAVES_FAILED;
         status = nk_zip_write_watched(folder, NULL, 0u, copy->zip, dos_date, dos_time, &entries,
                                       &bytes, watch, &zerr);
     }

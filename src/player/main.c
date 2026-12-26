@@ -8966,8 +8966,9 @@ static int player_claim_single_instance(PlayerRun *run, const PlayerCli *cli) {
     case NK_INSTANCE_ACQUIRED:
         /* No other launcher uses this folder and this one has started nothing yet, so a staging
            folder in it is an interrupted import's (#5414), and one in the inbox an interrupted
-           unpack's (#5085). */
+           unpack's (#5085). The same holds for the private ZIP of a copy of saves. */
         nk_title_manifest_settle_android_imports(data_root);
+        player_app_clear_save_copy();
         nk_title_manifest_clear_android_unpack(nk_platform_android_package_inbox());
         return PLAYER_RUN_CONTINUE;
     case NK_INSTANCE_UNAVAILABLE:

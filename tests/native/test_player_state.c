@@ -17771,11 +17771,23 @@ static void test_saves_prepare_a_copy_out(void) {
 typedef struct {
     unsigned calls, stop_at; /* stop_at 0: never */
     uint64_t bytes;
+    const char *grow;        /* a save that grows past the limit at the first question, or NULL */
 } SaveCopyWatch;
+
+#ifndef _WIN32 /* a sparse file there */
+static void save_copy_test_grow(const char *path) {
+    FILE *file = nk_fopen_utf8(path, "wb");
+    assert(file && fseek(file, 513l * 1024l * 1024l, SEEK_SET) == 0 && fputc('x', file) != EOF &&
+           fclose(file) == 0);
+}
+#endif
 
 static bool save_copy_watch_step(void *ctx, uint64_t bytes) {
     SaveCopyWatch *watch = (SaveCopyWatch *)ctx;
     watch->bytes += bytes;
+#ifndef _WIN32
+    if (watch->grow && watch->calls == 0u) save_copy_test_grow(watch->grow);
+#endif
     return ++watch->calls != watch->stop_at;
 }
 
@@ -17837,17 +17849,53 @@ static void test_saves_copy_out_on_a_worker(void) {
     app->is_game_running = false;
 
 #ifndef _WIN32 /* a sparse file there */
-    /* Over the 512 MiB a ZIP of saves holds: the player's own words, not an archive's. */
+    /* Over the 512 MiB a ZIP of saves holds: the player's own words, not an archive's, and before
+       any save is read. Failing before: they came after up to 512 MiB were written. */
     char big[NK_MAX_PATH * 3];
     stick_test_path(big, sizeof(big), f.saves, "PSP/SAVEDATA/SVB01883DATA00/BIG.BIN");
-    FILE *file = nk_fopen_utf8(big, "wb");
-    assert(file && fseek(file, 513l * 1024l * 1024l, SEEK_SET) == 0 && fputc('x', file) != EOF &&
-           fclose(file) == 0);
-    assert(player_app_prepare_save_copy(app, 0, "20261223-140509", NULL, &copy, error,
+    for (int grows = 0; grows < 2; ++grows) {
+        /* The second time the save passes the limit while the saves are read: the writer counts too. */
+        SaveCopyWatch asked = {.grow = grows ? big : NULL};
+        const NkZipWatch ask = {save_copy_watch_step, &asked};
+        if (grows) assert(nk_remove_utf8(big) == 0);
+        else save_copy_test_grow(big);
+        if (grows) write_text_file(big, "small yet");
+        assert(player_app_prepare_save_copy(app, 0, "20261223-140509", &ask, &copy, error,
+                                            sizeof(error)) == PLAYER_SAVES_FAILED);
+        assert((asked.calls == 0u) == !grows);
+        assert(strcmp(error, NK_UI_STR(ADAPTER_SAVES_COPY_TOO_BIG)) == 0);
+        assert(copy.state == PLAYER_SAVE_COPY_IDLE && nk_platform_path_missing(zip));
+    }
+    assert(nk_remove_utf8(big) == 0);
+    /* The same on the shared stick, and its lock is given back. */
+    StickFixture s;
+    NkFileLock lock;
+    SaveCopyWatch stick = {0};
+    const NkZipWatch ask_stick = {save_copy_watch_step, &stick};
+    char relative[96];
+    stick_fixture_make(&s, "SVF04495");
+    snprintf(relative, sizeof(relative), "%s/BIG.BIN", s.own);
+    stick_test_path(big, sizeof(big), s.paths.stick, relative);
+    save_copy_test_grow(big);
+    assert(player_app_prepare_save_copy(s.app, 0, "20261223-140509", &ask_stick, &copy, error,
                                         sizeof(error)) == PLAYER_SAVES_FAILED);
-    assert(strcmp(error, NK_UI_STR(ADAPTER_SAVES_COPY_TOO_BIG)) == 0 && strstr(error, "archive") == NULL);
-    assert(copy.state == PLAYER_SAVE_COPY_IDLE && nk_platform_path_missing(zip));
+    assert(stick.calls == 0u && strcmp(error, NK_UI_STR(ADAPTER_SAVES_COPY_TOO_BIG)) == 0);
+    assert(nk_platform_file_lock_acquire(&lock, s.paths.lock, 0u));
+    nk_platform_file_lock_release(&lock);
+    stick_fixture_free(&s);
 #endif
+
+    /* The Retroid run: an app killed during a copy left its ZIP, up to 512 MiB, until the next one.
+       The start deletes it and nothing else there. Failing before: it stayed. */
+    char cache[NK_MAX_PATH], beside[NK_MAX_PATH];
+    assert(nk_platform_get_path(NK_PATH_CACHE, cache, sizeof(cache)));
+    stick_test_path(beside, sizeof(beside), cache, "save-copy.txt");
+    write_text_file(beside, "not a copy's");
+    write_text_file(zip, "part of a ZIP");
+    player_app_clear_save_copy();
+    assert(nk_platform_path_missing(zip) && nk_platform_file_exists(beside));
+    player_app_clear_save_copy(); /* nothing to do */
+    assert(nk_remove_utf8(beside) == 0);
     remove(app->library.library_path);
     free(app);
     free(work);

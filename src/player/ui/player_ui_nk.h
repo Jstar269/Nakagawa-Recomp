@@ -2344,7 +2344,8 @@ void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app);
 bool player_ui_nk_holds_save_copy(const PlayerUiNk *player, const PlayerApp *app);
 void player_ui_nk_save_copy_over(PlayerUiNk *player, const char *text, bool done);
 /* Each frame: takes the end of the worker that makes the copy's ZIP. Its card gone, or `running`
-   false (the launcher closes): stops it, and when closing also waits, for one block of a file. */
+   false (the launcher closes): stops it, and when closing also waits: for one block of a file, or, once all is written,
+   until the ZIP is on the storage. */
 void player_ui_nk_update_save_copy(PlayerUiNk *player, PlayerApp *app, bool running);
 /* Where the player is in its screens, for a file picker's request to remember (0 with no
    launcher): it moves on every change of route. See player_app_pick_begin. */

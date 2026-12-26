@@ -2259,6 +2259,9 @@ void player_save_copy_work_run(PlayerSaveCopyWork *work);
 /* DONE leaves app->save_copy ASKED, for the host to open its picker; anything else IDLE, with no
  * ZIP. `keep` false: nobody waits for it any more, so a finished ZIP goes too (STOPPED). */
 PlayerSavesResult player_app_save_copy_finish(PlayerApp *app, PlayerSaveCopyWork *work, bool keep);
+/* Deletes the ZIP that a copy left when the app was killed. Call it only while no launcher can make
+ * one on this data folder: at the start, once this one holds the folder's single-instance lock. */
+void player_app_clear_save_copy(void);
 /* The Saves page's sentence for the end of a copy; empty for CANCELLED. True for DONE. */
 bool player_app_save_copy_text(const PlayerSaveCopyResult *result, char *out, size_t out_size);
 /* The title's backups, newest first: up to `cap` in out, and the number found in *out_total.
