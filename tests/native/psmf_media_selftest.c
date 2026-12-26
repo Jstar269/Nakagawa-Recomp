@@ -251,6 +251,12 @@ static void bw_ue(BitW *w, uint32_t v) {
     for (int i = 0; i < n - 1; i++) bw_bit(w, 0);
     bw_u(w, x, n);
 }
+static void bw_se(BitW *w, int32_t v) {
+    bw_ue(w, v > 0 ? 2u * (uint32_t)v - 1u : 2u * (uint32_t)(-v));
+}
+static void bw_reset(BitW *w, uint8_t *d, uint32_t cap) {
+    w->d = d; w->cap = cap; w->n = 0; w->acc = 0; w->bits = 0; w->overflow = 0;
+}
 static void bw_pad(BitW *w) { while (w->bits) bw_bit(w, 0); }
 static void bw_trailing(BitW *w) { bw_bit(w, 1); bw_pad(w); }
 /* Byte run inside a bit stream (I_PCM macroblock payload); pads partial bits with zeros,
@@ -1618,14 +1624,6 @@ static void test_backend_malformed_input(void) {
 
 #if defined(SR_H264_FFMPEG)
 /* ---- vendored FFmpeg LOCAL DELTAs (src/rt/h264_ffmpeg_sub/PROVENANCE.md) ------------------ */
-
-static void bw_se(BitW *w, int32_t v) {
-    bw_ue(w, v > 0 ? 2u * (uint32_t)v - 1u : 2u * (uint32_t)(-v));
-}
-
-static void bw_reset(BitW *w, uint8_t *d, uint32_t cap) {
-    w->d = d; w->cap = cap; w->n = 0; w->acc = 0; w->bits = 0; w->overflow = 0;
-}
 
 /* A PPS with its own id whose bottom_field_pic_order_in_frame_present_flag is chosen. */
 static void write_pps_poc(BitW *w, uint32_t pps_id, int bottom_poc_present) {
