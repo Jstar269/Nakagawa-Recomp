@@ -3220,6 +3220,43 @@ class TestPsarFonts(unittest.TestCase):
             self.assert_result(self.run_fonts(declaring(start)), "PSAR_FONT_FORMAT")
             self.assertFalse(self.data.exists())
 
+    def test_an_empty_last_record_may_run_past_the_declared_records(self):
+        # Updater 6.20 as read from a disc: its last entry is empty, and its description ends 16
+        # bytes behind the declared length, with the file.
+        fonts = {"ltn0.pgf": psar_pgfs()["ltn0.pgf"], "kr0.pgf": psar_pgfs()["kr0.pgf"]}
+        for seal, record in ((None, 0x110), (psar_sealer(type1=False), 0x260)):
+            for form, version, entries in (
+                    ("list", b"6.20", [*psar_named_entries(fonts, b"6.20", grouped=False), (b"00400", b"", 0)]),
+                    ("paths", b"2.98", [*psar_font_entries(fonts), (b"flash0:/data", b"", 0)])):
+                archive, _ = synthetic_psar(entries, version=version, seal=seal)
+                end = len(archive)
+
+                def declaring(length: int, archive: bytes = archive) -> bytes:
+                    return archive[:8] + struct.pack("<I", length) + archive[12:]
+
+                for disc in (False, True):
+                    for past in (1, 16, record - 1):
+                        with self.subTest(encrypted=seal is not None, form=form, disc=disc, past=past):
+                            self.data = self.folder / f"{form}{record}{disc}{past}"
+                            self.assert_result(self.run_fonts(declaring(end - past), disc=disc),
+                                               "PSAR_FONT_PARTIAL", ok=True)
+                            self.assert_fonts(fonts, version=version)
+                    with self.subTest(encrypted=seal is not None, form=form, disc=disc):
+                        # A record that starts at the declared end, or behind it, is none: what is
+                        # there isn't read, so it may be anything.
+                        self.data = self.folder / f"{form}{record}{disc}behind"
+                        behind = declaring(end - record)[:-record] + b"\xff" * record
+                        self.assert_result(self.run_fonts(behind, disc=disc), "PSAR_FONT_PARTIAL", ok=True)
+                        self.assert_fonts(fonts, version=version)
+                        self.data = self.folder / f"{form}{record}{disc}refused"
+                        # Never past the file, and no declared length that is.
+                        self.assert_result(self.run_fonts(declaring(end - 16)[:-1], disc=disc), "PSAR_FONT_FORMAT")
+                        self.assert_result(self.run_fonts(declaring(end - record + 1)[:1 - record], disc=disc),
+                                           "PSAR_FONT_FORMAT")
+                        self.assert_result(self.run_fonts(declaring(end + 1), disc=disc), "PSAR_FONT_FORMAT")
+                        self.assert_result(self.run_fonts(declaring(0xFFFFFFFF), disc=disc), "PSAR_FONT_FORMAT")
+                        self.assertFalse(self.data.exists())
+
     def test_the_second_record_may_state_its_unpadded_size(self):
         fonts = {"kr0.pgf": psar_pgfs()["kr0.pgf"]}
         seal: Callable[[bytes], bytes] = psar_sealer(type1=False)

@@ -524,12 +524,17 @@ static bool walk(Archive *a, FontData fonts[NK_FONT_PSP_FONT_COUNT]) {
     while (a->pos < a->end) {
         uint8_t desc[DESCRIPTION];
         int index, group, list;
+        /* The declared length can leave out the archive's own 16 header bytes. The last record then
+         * runs past the declared end by that much: its payload or, when it is an empty entry, its
+         * description. A record that starts before that end is read whole, never past the file. */
+        const uint32_t record = DESCRIPTION + (a->encrypted ? OVERHEAD : 0);
+        if (record > a->end - a->pos && record <= a->limit - a->pos) a->end = a->pos + record;
         if (!description(a, desc)) return false;
         if (nk_read_le32(desc + 0x100)) return malformed(a);
         uint32_t extent = nk_read_le32(desc + 0x104);
         uint32_t expanded = nk_read_le32(desc + 0x108);
         if (!identify(a, desc, expanded, &index, &group, &list)) return false;
-        /* The last payload of some updaters runs past the declared end, but not past the file. */
+        /* So with a payload that starts before the end. */
         if (a->pos < a->end && extent > a->end - a->pos && extent <= a->limit - a->pos) a->end = a->pos + extent;
         if (index < 0 && list < 0) {
             if (!take(a, NULL, extent)) return false;
