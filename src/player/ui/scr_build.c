@@ -471,6 +471,13 @@ PlayerUiAction player_ui_screen_queue(NkUi *ui, const PlayerUiQueueModel *model)
                         result = action(PLAYER_UI_ACTION_QUEUE, row->title_index,
                                         (PlayerUiPrimaryAction)PLAYER_UI_QUEUE_REMOVE);
                     }
+                    const char *game = safe_text(row->title, NK_UI_STR(BUILD_QUEUE_GAME_FALLBACK));
+                    access_row(ui, (NkUiId)(PLAYER_UI_ID_QUEUE_UP_BASE + (NkUiId)i), game, NULL,
+                               NK_UI_STR(BUILD_QUEUE_MOVE_UP));
+                    access_row(ui, (NkUiId)(PLAYER_UI_ID_QUEUE_DOWN_BASE + (NkUiId)i), game, NULL,
+                               NK_UI_STR(BUILD_QUEUE_MOVE_DOWN));
+                    access_row(ui, (NkUiId)(PLAYER_UI_ID_QUEUE_REMOVE_BASE + (NkUiId)i), game, NULL,
+                               NK_UI_STR(BUILD_QUEUE_REMOVE));
                 }
                 nk_ui_end_container(ui);
             }

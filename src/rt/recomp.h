@@ -2442,8 +2442,8 @@ extern uint32_t g_ge_stall_addr;
 /* SIGNAL list control (ge.c): how many SIGNAL CALLs the running list may nest (the numStacks
  * its sceGeListEnQueue took), the signal function of the running list's callback (0 when it
  * has none: a callback id of -1, or one registered with a NULL signal function), and the
- * fault the last run met, if any: a SIGNAL JUMP, CALL or RET, a CALL with the call stack full
- * or a RET with it empty, or a SIGNAL behaviour that is not modelled. A fault stops the list
+ * fault the last run met, if any: a SIGNAL JUMP, CALL or RET, a RET with the call stack
+ * empty, or a SIGNAL behaviour that is not modelled. A fault stops the list
  * at that command; ge_take_signal_fault names it once. */
 extern uint32_t g_ge_signal_stack_limit;
 extern uint32_t g_ge_signal_handler;
@@ -2656,6 +2656,10 @@ int      gui_dialog_host(void);
  * a run that cannot show it (hidden, headless, the GDI or offscreen presenter, no UI) says so in
  * one TOAST: line per message. Four messages wait at most; a fifth passes over the oldest. */
 void     gui_toast(const char *head, const char *text);
+/* 1 while this game's ad hoc session is connected to Online play or Local play: `what`, something
+ * that would change the game, must not be switched on then (#5841). The refusal is logged by that
+ * name and the player is told. 0, with nothing said, otherwise (hle_network.c). */
+int      sr_net_refuses_during_session(const char *what);
 uint32_t gui_buttons(void);
 uint32_t gui_consume_button_pulses(void);          /* after one PSP VBLANK sample: the pulses it cleared */
 uint64_t gui_input_poll_ns(void);                  /* host clock of the last input poll (ace.h) */
@@ -2917,9 +2921,10 @@ int sched_clock_deterministic(void);
 /* Fast forward (docs/ENHANCEMENT_CONTRACT.md section 10.15). While the game window's keys ask
  * for it (ace_ff_requested(), ace.h) in an Enhanced or Ace run on the paced clock, guest time,
  * VBLANKs and timed waits run SCHED_FAST_FORWARD_SPEED times as fast as the host clock, and the
- * host audio device is given no audio. It is off during the pause, and it never runs in an
- * Authentic run or under the deterministic or turbo clocks: there the keys change nothing and
- * pacing is as before. The scheduler applies a change at its next VBLANK. */
+ * host audio device is given no audio. It is off during the pause and in an online room
+ * (ace_online_room, ace.h), and it never runs in an Authentic run or under the deterministic or
+ * turbo clocks: there the keys change nothing and pacing is as before. The scheduler applies a
+ * change at its next VBLANK. */
 #define SCHED_FAST_FORWARD_SPEED 3u
 /* 1 while guest time runs fast. */
 int sched_fast_forward_on(void);
@@ -2961,7 +2966,8 @@ uint64_t sr_profile_test_lookup_drops(void);
 
 /* The preemption point alone, with no SR_PROFILE block count: for a site whose pc is not a
  * block entry, such as the dispatch core, where s->pc is the last return or yield point and
- * the entered body's own entry SR_YIELD counts the block. */
+ * the entered body's own entry SR_YIELD counts the block, and for the interpreter's loop edges,
+ * which run no generated block. */
 #define SR_YIELD_UNPROFILED(s, target_pc) do { \
     if (__builtin_expect(sr_sched_on, 1)) { \
         if (sr_slice_tick()) { \
@@ -3028,6 +3034,7 @@ size_t sr_host_data_entry_count(void);      /* valid after READY */
 
 void     sched_init(CpuState *cpu);                 /* CpuState the running thread reads/writes */
 void     sched_preempt_timer_start(void);          /* paced runs: a stronger due thread preempts at once; asks for high host priority (#1296) */
+void     sched_preempt_timer_stop(void);           /* ends and joins its host thread; harmless without one. A start after a stop brings no timer back. */
 int      sched_reset_for_loadexec(void);            /* retire the old guest threads after scheduler return */
 void     sched_set_guest_process_gp(uint32_t gp);    /* seed the replacement program's initial $gp */
 /* The module-start thread sched_run creates: priority, stack size (0 = the 256 KiB default),

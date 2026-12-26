@@ -57,7 +57,7 @@ typedef struct GeSceneRecord {
     uint32_t vertex_addr;      /* guest address of vertex 0 (BASE applied) */
     uint32_t vertex_stride;    /* bytes per vertex, morph targets included */
     uint32_t vertex_span;      /* vertices from vertex_addr the PRIM reads: count, or the largest
-                                * index + 1 (0xFFFFFFFF for index 0xFFFFFFFF, which saturates) */
+                                * index + 1 */
     uint32_t index_addr;       /* guest address of the first index; 0 without indices */
     uint32_t index_bytes;      /* bytes of indices the PRIM reads; 0 without indices */
     const GeState *ge;         /* the state the PRIM draws with; valid only during the callback */

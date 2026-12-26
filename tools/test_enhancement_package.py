@@ -4243,11 +4243,26 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
             {"ENHANCEMENT_PACKAGE": str(path)},
             {"CODEGEN_USER_ARGS": f"--static-verify --enhancement-package={path}"},
             {"MAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"ENHANCEMENT_PACKAGE:={path}"},
+            {"MAKEFLAGS": f"--eval=ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"-EENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"\\ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"ENHANCEMENT_PACKAGE\\ =\\ {path}"},
+            {"MAKEFLAGS": "$(HIDDEN)", "HIDDEN": f"ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": "--eval=include\\ hidden.mk"},
+            {"CODEGEN_USER_ARGS": "$(HIDDEN)"},
+            {"MAKEFLAGS": "ENHANCEMENT_PACKAGE!=type\\ package.txt"},
+            {"MAKEFLAGS": f"CODEGEN_USER_ARGS+=--enhancement-package={path}"},
+            {"GNUMAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={path}"},
+            {"ENHANCEMENT_PACKAGE": str(path), "MAKEFLAGS": "ENHANCEMENT_PACKAGE="},
         ):
             for explicit in (None, path):
                 with self.subTest(environment=environment, explicit=explicit):
                     with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "environment"):
                         self._select(explicit, environment=environment)
+        # Make's own flags as a build hands them on name none.
+        self.assertEqual(self._select(environment={"MAKEFLAGS": " -j4 --jobserver-auth=3,4 -- CC=gcc A=b$$$$c"}),
+                         (None, self.root / "packages" / self.DISC))
         # Empty values name no package.
         self.assertEqual(
             self._select(environment={"ENHANCEMENT_PACKAGE": " ", "CODEGEN_USER_ARGS": "--static-verify"}),
@@ -4664,6 +4679,8 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         for env, named in (({"ENHANCEMENT_CODE_HOOK_PACKAGE": "x.json"}, "ENHANCEMENT_CODE_HOOK_PACKAGE"),
                            ({"MAKEFLAGS": "-j4 ENHANCEMENT_CODE_HOOK_PACKAGE=x.json"},
                             "MAKEFLAGS ENHANCEMENT_CODE_HOOK_PACKAGE"),
+                           ({"GNUMAKEFLAGS": "ENHANCEMENT_CODE_HOOK_PACKAGE:=x.json", "MAKEFLAGS": "-j4"},
+                            "GNUMAKEFLAGS ENHANCEMENT_CODE_HOOK_PACKAGE"),
                            ({"CODEGEN_USER_ARGS": "--code-hook-package=x.json"},
                             "CODEGEN_USER_ARGS --code-hook-package")):
             with self.subTest(named):
