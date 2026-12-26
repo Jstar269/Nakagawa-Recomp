@@ -9067,7 +9067,9 @@ static uint32_t txc_list(const TxcCell *c) {
 }
 
 /* The largest channel difference of a cell: one texel's step where the two paths round a
- * coordinate on a texel's edge apart (at most 1 pixel in 100), or a linear blend's last units. */
+ * coordinate on a texel's edge apart (at most 1 pixel in 100), or a linear blend's last units. Where w
+ * changes over the draw ge.c holds u/w, v/w and 1/w in a PSP's 15 bits (ge_shared.h, ge_uvq) and the GPU
+ * does not: up to 4 pixels in 100 of a texture 1024 texels wide. */
 static int txc_cell(const char *name, const TxcCell *c, uint8_t *gpu, uint8_t *sw) {
     const uint32_t bytes = FB_W * FB_H * 4u;
     unsigned long long fell[GEGPU_FALLBACK_REASONS], other = 0, mine = 0;
@@ -9098,7 +9100,8 @@ static int txc_cell(const char *name, const TxcCell *c, uint8_t *gpu, uint8_t *s
                     i % FB_W, i / FB_W, g[i], s[i]);
     }
     const unsigned least = c->prim == 0u ? 32u : c->prim == 1u ? 150u : 15000u;
-    if (wrong || edge * 100u > drawn || drawn < least || mine != c->fell || other) {
+    const unsigned share = !c->through && c->w1 != 0.0f ? 4u : 1u;
+    if (wrong || edge * 100u > drawn * share || drawn < least || mine != c->fell || other) {
         fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s: %u pixels differ, %u by one texel's step, of %u "
                 "drawn (at least %u); %llu primitives on ge.c for this reason (want %u) and %llu for others\n",
                 name, c->name, wrong, edge, drawn, least, mine, c->fell, other);

@@ -12161,8 +12161,9 @@ static int hook_line(const GeVtx *A, const GeVtx *B, int persp) {
         const int q = ge_line_row(A->x, A->y, B->x, B->y, d.xmajor, p);
         t = line_clamp01(t);
         px->x = d.xmajor ? p : q; px->y = d.xmajor ? q : p;
-        px->r = (int)(A->r + (B->r - A->r) * t); px->g = (int)(A->g + (B->g - A->g) * t);
-        px->b = (int)(A->b + (B->b - A->b) * t); px->a = (int)(A->a + (B->a - A->a) * t);
+        const long long along = d.dir * (p * 16ll + 8 - g_amaj);
+        px->r = ge_line_colour(A->r, B->r, along, llabs(g_dmaj)); px->g = ge_line_colour(A->g, B->g, along, llabs(g_dmaj));
+        px->b = ge_line_colour(A->b, B->b, along, llabs(g_dmaj)); px->a = ge_line_colour(A->a, B->a, along, llabs(g_dmaj));
         if (flat) { px->r = B->r; px->g = B->g; px->b = B->b; px->a = B->a; }
         const float aa_dist = aa ? ge_line_aa_dist(g_amaj, g_amin, g_dmaj, g_dmin, p, q) : 0.0f;
 #if SR_GPU_LINE_MUTANT != 13

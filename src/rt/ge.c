@@ -4634,7 +4634,20 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
     const int proj = persp && VC->proj;
     const float div_c = proj ? VC->rq : VC->rw;
     const float div_ac = proj ? VA->rq - VC->rq : irw_ac, div_bc = proj ? VB->rq - VC->rq : irw_bc;
-    AT_SETUP(ir, r); AT_SETUP(ig, g); AT_SETUP(ib, b); AT_SETUP(ia, a);
+    /* Colours, and in perspective u and v, step in whole numbers as a PSP's do (ge_shared.h, ge_plane). */
+    const GeTriGrid grid = ge_tri_grid(ax, ay, bx, by, cxx, cyy, area2);
+    GePlane colour[4] = { { 0, 0, 0 } };
+    if (gouraud && !ge.clear) {
+        const int cr[3] = { VA->r, VB->r, VC->r }, cg[3] = { VA->g, VB->g, VC->g };
+        const int cb[3] = { VA->b, VB->b, VC->b }, ca[3] = { VA->a, VB->a, VC->a };
+        colour[0] = ge_plane(&grid, cr, GE_COLOUR_STEP_BITS, 1);
+        colour[1] = ge_plane(&grid, cg, GE_COLOUR_STEP_BITS, 1);
+        colour[2] = ge_plane(&grid, cb, GE_COLOUR_STEP_BITS, 1);
+        colour[3] = ge_plane(&grid, ca, GE_COLOUR_STEP_BITS, 1);
+    }
+    const int uvq_on = textured && persp && ge_uvq_measured(VA, VB, VC, (float)ge.tex_w, (float)ge.tex_h);
+    GeUvq uvq;
+    if (uvq_on) uvq = ge_uvq(&grid, VA, VB, VC);
 
     /* Edge functions at pixel centres: e0 along VA->VB (weights VC), e1 along VB->VC
      * (weights VA), e2 along VC->VA (weights VB). Bias 0 keeps E==0 pixels only on
@@ -4734,12 +4747,15 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
                     iu_dy = (iu_dy - u * irw_dy) * inv_rw;
                     iv_dy = (iv_dy - fv * irw_dy) * inv_rw;
                 } else { u = iu; fv = iv; }
+                if (uvq_on) ge_uvq_at(&uvq, x * 16ll + 8, y * 16ll + 8, &u, &fv);
                 rho2 = tex_footprint_rho2(iu_dx, iv_dx, iu_dy, iv_dy);
             }
             int r, g, b, a;
             if (gouraud) {
-                AT_PIX(ir, r); AT_PIX(ig, g); AT_PIX(ib, b); AT_PIX(ia, a);
-                r=(int)ir; g=(int)ig; b=(int)ib; a=(int)ia;
+                r = ge_colour_at(&colour[0], x * 16ll + 8, y * 16ll + 8);
+                g = ge_colour_at(&colour[1], x * 16ll + 8, y * 16ll + 8);
+                b = ge_colour_at(&colour[2], x * 16ll + 8, y * 16ll + 8);
+                a = ge_colour_at(&colour[3], x * 16ll + 8, y * 16ll + 8);
             }
             else         { r=C->r; g=C->g; b=C->b; a=C->a; }
             int fog = use_fog ? (int)(clampf01(ifog) * 256.0f) : 256;
@@ -4942,8 +4958,9 @@ static void draw_line_vtx(const Vtx *A, const Vtx *B, int persp) {
             float inv_len = 1.0f / (len > 0.0f ? len : 1.0f);
             rho2 = tex_footprint_rho2(du_dt * inv_len, dv_dt * inv_len, 0.0f, 0.0f);
         }
-        int r=(int)(A->r+(B->r-A->r)*t), g=(int)(A->g+(B->g-A->g)*t);
-        int b=(int)(A->b+(B->b-A->b)*t), a=(int)(A->a+(B->a-A->a)*t);
+        const long long along = dir * (p * 16ll + 8 - g_amaj);
+        int r = ge_line_colour(A->r, B->r, along, llabs(g_dmaj)), g = ge_line_colour(A->g, B->g, along, llabs(g_dmaj));
+        int b = ge_line_colour(A->b, B->b, along, llabs(g_dmaj)), a = ge_line_colour(A->a, B->a, along, llabs(g_dmaj));
 #if SR_GE_AA_LINE_MUTANT == 13
         if (aa) a = ge_line_aa_alpha(aa_dist);         /* before flat shading picks the alpha */
 #endif
@@ -5940,14 +5957,14 @@ static void project_cvtx(const CVtx *c, Vtx *o) {
     o->r = c->r; o->g = c->g; o->b = c->b; o->a = c->a;
 }
 
-/* project_cvtx for the corner of a triangle or sprite: with w 1 it goes where a PSP puts it (ge_shared.h,
+/* project_cvtx for the corner of a triangle or sprite: it goes where a PSP puts it (ge_shared.h, ge_corner_rw and
  * line_end_grid). Points keep project_cvtx; the ends of a line have project_line_cvtx. */
 static void project_corner_cvtx(const CVtx *c, Vtx *o) {
     project_cvtx(c, o);
-    if (o->rw != 1.0f) return;
-    o->x = line_end_grid(c->cx * decode_float24(ge.viewport_raw[0]), decode_float24(ge.viewport_raw[3])) -
+    const float rw = ge_corner_rw(c->cw);
+    o->x = line_end_grid(c->cx * rw * decode_float24(ge.viewport_raw[0]), decode_float24(ge.viewport_raw[3])) -
            (float)(ge.offsetx & 0xFFFF) / 16.0f;
-    o->y = line_end_grid(c->cy * decode_float24(ge.viewport_raw[1]), decode_float24(ge.viewport_raw[4])) -
+    o->y = line_end_grid(c->cy * rw * decode_float24(ge.viewport_raw[1]), decode_float24(ge.viewport_raw[4])) -
            (float)(ge.offsety & 0xFFFF) / 16.0f;
 }
 

@@ -128,6 +128,10 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   texture function over a flat colour and a nearest-filtered texture. A linear-filtered or mipmapped
   texel, an interpolated vertex colour and a fog factor can still be a step away, and the mask can
   then show that as a larger difference.
+- What varies over a triangle can be one step away from `ge.c`, which takes a PSP's own steps (`ge_plane` and `ge_uvq` in
+  `ge_shared.h`, #6099): a smooth colour, whose steps a PSP rounds down to 1/1024, by one; and where w changes, the texel,
+  because a PSP holds u/w, v/w and 1/w in 15 bits, for up to 3.3 % of the pixels of a texture 1024 texels wide. Here both
+  are interpolated in floating point. Corners and the colours along a line are the same in both.
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function

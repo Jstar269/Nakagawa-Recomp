@@ -18,6 +18,7 @@
 #define GE_SHARED_H
 
 #include <math.h>
+#include <string.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -317,13 +318,13 @@ static inline int ge_vtx_finite(const GeVtx *v) {
  * and bottom edges, triangles and sprites, through mode and transform mode with w 1, viewport centres 1000,
  * 2048 and 3000 and a negative scale.
  *   - Through mode: a corner is rounded down to a sixteenth (ge_corner_snap).
- *   - Transform mode: line_end_grid, once for x and once for y.
+ *   - Transform mode: line_end_grid, once for x and once for y, with 1/w from ge_corner_rw.
  *   - A pixel is lit when its centre is not before the left or top edge and lies before the right or bottom
  *     one, except that the left edge of a sprite still lights a pixel whose centre it is one sixteenth past
  *     (ge_sprite_columns).
  * Not measured:
- *   - a corner with a w other than 1. It keeps floor(16 x + 0.375), taken from PPSSPP, and such a sprite keeps
- *     its whole-pixel corners;
+ *   - a corner with a w other than 1, but for the eight of PSP-GE-EXACT-005's persp0 and persp1 (ge_corner_rw), of
+ *     which one lands beside its pixel. Before them it took floor(16 x + 0.375) from PPSSPP;
  *   - the corners of a curved patch, drawn here as triangles with this rule;
  *   - 2D drawn as transform-mode triangles through an orthographic projection. A PSP's matrix product and the
  *     texel it samples there are not in the record. Here about half of the whole-pixel corners fall a hair
@@ -340,19 +341,132 @@ static inline int ge_sprite_turned(const GeVtx *p0, const GeVtx *p1) {
     return (p0->x < p1->x && p0->y > p1->y) || (p0->x > p1->x && p0->y < p1->y);
 }
 
+static inline uint32_t ge_float_bits(float f) { uint32_t b; memcpy(&b, &f, sizeof b); return b; }
+static inline float ge_bits_float(uint32_t b) { float f; memcpy(&f, &b, sizeof f); return f; }
+/* frexpf's exponent e of f >= 0, which lies in [2^(e-1), 2^e), kept from -100 to 100; and 2^e. Cheaper than libm's. */
+static inline int ge_exponent(float f) {
+    const int e = (int)(ge_float_bits(f) >> 23) - 126;
+    return e < -100 ? -100 : e > 100 ? 100 : e;
+}
+static inline float ge_pow2(int e) { return ge_bits_float((uint32_t)(e + 127) << 23); }
+
 /* `from_centre`, the position times the viewport's scale, is added to the viewport's centre with 16
  * significant bits, which cuts it off (towards the centre) at the last bit of the larger of the two, and the
  * sum is rounded down to a sixteenth. With a centre from 2048 to 4095 that bit is a sixteenth itself. */
 static inline float line_end_grid(float from_centre, float centre) {
     const float larger = fmaxf(fabsf(from_centre), fabsf(centre));
-    int e = 0;
-    (void)frexpf(larger, &e);                       /* larger is in [2^(e-1), 2^e) */
-    const float bit = ldexpf(1.0f, e - 16);
+    const float bit = ge_pow2(ge_exponent(larger) - 16);
     return floorf((truncf(from_centre / bit) * bit + centre) * 16.0f) / 16.0f;
 }
 
+/* 1/w as the corner of a triangle takes it: to the nearest of 17 significant bits. Measured with w 3 (a corner lands a
+ * sixteenth nearer to the centre, as 1/3 is a little less in 17 bits), 2.5, 1.25 and 4 (no shift): PSP-GE-EXACT-005, persp0
+ * and persp1. How many bits it is beyond that is not measured: 13, 21 and 25 say the same of these four. */
+static inline float ge_corner_rw(float w) {
+    return ge_bits_float((ge_float_bits(1.0f / w) + 0x40u) & ~0x7Fu);
+}
+
+/* ---- What a PSP interpolates over a triangle, in whole numbers (PSP-GE-EXACT-005, #6099) ----
+ * Positions are in sixteenths of a pixel. Each attribute starts at the leftmost corner (of two, the upper one) and takes
+ * one step per pixel across and one down. A step is not exact, so a pixel far from that corner can be one lower.
+ *   - A colour's steps are rounded down to 1/1024. All 1,567 pixels of the measured triangle, wound both ways, and the six
+ *     ramps agree. A value below 0 is 0.
+ *   - u/w, v/w and 1/w are held in 15 bits, counted from the top bit of the largest of the three corners, and cut off; their
+ *     steps have 11 bits more, cut towards 0. The value at a pixel is cut to the 15 bits again, and 1/w is inverted before
+ *     it multiplies. That gives 8,180 of the 8,192 texel numbers of persp1 and all 8,192 of persp0; exact arithmetic misses
+ *     1,027 of persp1. The other 12 are one texel off, and why is not known.
+ * Which corner is the start: both triangles of persp1 want the leftmost one, and one of them has another as its upper one.
+ * Not measured: w that differ by more than a factor of 4, and texture coordinates below 0 or past the texture's size.
+ * There ge_uvq_measured says no, and the exact arithmetic stays. */
+typedef struct GePlane { uint64_t at, dx, dy; } GePlane;   /* two's complement: a product may wrap, the sum does not */
+typedef struct GeTriGrid { long long x[3], y[3], area2; double inv; int first; } GeTriGrid;   /* area2 > 0 */
+
+static inline GeTriGrid ge_tri_grid(long long ax, long long ay, long long bx, long long by, long long cx, long long cy, long long area2) {
+    GeTriGrid g = { { ax, bx, cx }, { ay, by, cy }, area2, 1.0 / (double)area2, 0 };
+    for (int i = 1; i < 3; i++)
+        if (g.x[i] < g.x[g.first] || (g.x[i] == g.x[g.first] && g.y[i] < g.y[g.first])) g.first = i;
+    return g;
+}
+
+/* n / area2 in whole numbers, rounded down or towards 0. The product can miss the quotient by one at a whole number, and
+ * the remainder settles it: this is exact, and faster than a division for each step. */
+static inline long long ge_plane_step(const GeTriGrid *g, long long n, int down) {
+    long long d = (long long)((double)n * g->inv);
+    const long long left = n - d * g->area2;
+    d += (left >= g->area2) - (left < 0);
+    return d + (!down && n < 0 && d * g->area2 != n);
+}
+
+/* The plane through v[0..2] at the grid's corners. A step has `bits` bits below the value's last, the plane's numbers four
+ * more (sixteenths). `down`: a step is rounded down, else towards 0. */
+static inline GePlane ge_plane(const GeTriGrid *g, const int v[3], int bits, int down) {
+    const long long b = v[1] - v[0], c = v[2] - v[0], one = 16ll << bits;
+    GePlane p = { (uint64_t)((long long)v[g->first] * one), 0u, 0u };
+    if (!(b | c)) return p;
+    p.dx = (uint64_t)ge_plane_step(g, (b * (g->y[2] - g->y[0]) - c * (g->y[1] - g->y[0])) * one, down);
+    p.dy = (uint64_t)ge_plane_step(g, (c * (g->x[1] - g->x[0]) - b * (g->x[2] - g->x[0])) * one, down);
+    p.at -= p.dx * (uint64_t)g->x[g->first] + p.dy * (uint64_t)g->y[g->first];
+    return p;
+}
+static inline long long ge_plane_at(const GePlane *p, long long x16, long long y16, int bits) {
+    return (long long)(p->at + p->dx * (uint64_t)x16 + p->dy * (uint64_t)y16) >> (bits + 4);
+}
+#define GE_COLOUR_STEP_BITS 10
+static inline int ge_colour_at(const GePlane *p, long long x16, long long y16) {
+    const long long c = ge_plane_at(p, x16, y16, GE_COLOUR_STEP_BITS);
+    return c < 0 ? 0 : c > 255 ? 255 : (int)c;
+}
+
+/* A colour `along` sixteenths of a pixel from the first end of a line `length` sixteenths long, both on its longer axis:
+ * the same step. Measured with two level lines that run right; other directions are taken to be alike. */
+static inline int ge_line_colour(int from, int to, long long along, long long length) {
+    if (length <= 0 || along <= 0) return from;
+    if (along >= length) return to;
+    const long long n = (to - from) * (16ll << GE_COLOUR_STEP_BITS);
+    long long step = n / length;
+    step -= step * length > n;
+    const long long c = (from * (16ll << GE_COLOUR_STEP_BITS) + step * along) >> (GE_COLOUR_STEP_BITS + 4);
+    return c < 0 ? 0 : (int)c;
+}
+
+/* u/w, v/w and 1/w of a triangle, and the texel coordinates u and v they give at a pixel's centre. */
+#define GE_UVQ_STEP_BITS 11
+typedef struct GeUvq { GePlane u, v, q; double su, sv; } GeUvq;
+static inline GePlane ge_uvq_plane(const GeTriGrid *g, float a, float b, float c, int *e) {
+    *e = ge_exponent(fmaxf(a, fmaxf(b, c)));                     /* none is negative (ge_uvq_measured) */
+    const float scale = ge_pow2(15 - *e);
+    const int v[3] = { (int)(a * scale), (int)(b * scale), (int)(c * scale) };
+    return ge_plane(g, v, GE_UVQ_STEP_BITS, 0);
+}
+static inline int ge_uvq_measured(const GeVtx *a, const GeVtx *b, const GeVtx *c, float tex_w, float tex_h) {
+    const GeVtx *v[3] = { a, b, c };
+    const float lo = fminf(a->rw, fminf(b->rw, c->rw)), hi = fmaxf(a->rw, fmaxf(b->rw, c->rw));
+    if (!(lo > 0.0f) || lo == hi || hi > 4.0f * lo) return 0;
+    for (int i = 0; i < 3; i++)
+        if (v[i]->proj || !(v[i]->u >= 0.0f) || !(v[i]->v >= 0.0f) || !(v[i]->u <= tex_w * v[i]->rw) || !(v[i]->v <= tex_h * v[i]->rw)) return 0;
+    return 1;
+}
+static inline GeUvq ge_uvq(const GeTriGrid *g, const GeVtx *a, const GeVtx *b, const GeVtx *c) {
+    GeUvq r;
+    int eu, ev, eq;
+    r.u = ge_uvq_plane(g, a->u, b->u, c->u, &eu);
+    r.v = ge_uvq_plane(g, a->v, b->v, c->v, &ev);
+    r.q = ge_uvq_plane(g, a->rw, b->rw, c->rw, &eq);
+    r.su = ldexp(1.0, eu - eq - 24);
+    r.sv = ldexp(1.0, ev - eq - 24);
+    return r;
+}
+/* The quotient is cut, never rounded up to the next texel: 12 bits below the texel's are kept. */
+static inline void ge_uvq_at(const GeUvq *p, long long x16, long long y16, float *u, float *v) {
+    const long long q = ge_plane_at(&p->q, x16, y16, GE_UVQ_STEP_BITS);
+    /* The quotient of whole numbers this small never rounds up to a whole number in a double. */
+    const double inv = (double)(long long)((double)(1ll << 36) / (double)(q < 1 ? 1 : q));
+    *u = (float)(long long)((double)ge_plane_at(&p->u, x16, y16, GE_UVQ_STEP_BITS) * inv * p->su) * (1.0f / 4096.0f);
+    *v = (float)(long long)((double)ge_plane_at(&p->v, x16, y16, GE_UVQ_STEP_BITS) * inv * p->sv) * (1.0f / 4096.0f);
+}
+
 /* A corner's screen position, in whole sixteenths and in pixels. `rw` is the vertex's 1/w: through mode has
- * 1, and a transform-mode corner with 1 is on the grid already (line_end_grid). */
+ * 1, and a transform-mode corner is on the grid already (line_end_grid), where 0.375 changes nothing. */
 static inline float ge_corner16(float v, float rw) { return floorf(v * 16.0f + (rw == 1.0f ? 0.0f : 0.375f)); }
 static inline float ge_corner_snap(float v, float rw) { return ge_corner16(v, rw) * (1.0f / 16.0f); }
 

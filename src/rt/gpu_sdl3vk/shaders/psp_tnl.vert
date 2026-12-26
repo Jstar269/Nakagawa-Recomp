@@ -539,14 +539,12 @@ void main() {
 
     /* project_corner_cvtx */
     float inv_w = div_rn(1.0, clip.w);
-    precise float ndcx = clip.x * inv_w, ndcy = clip.y * inv_w, ndcz = clip.z * inv_w;
-    precise float sx = ndcx * pf(P_VP + 0) + pf(P_VP + 3) - pf(P_OFF + 0);
-    precise float sy = ndcy * pf(P_VP + 1) + pf(P_VP + 4) - pf(P_OFF + 1);
-    if (inv_w == 1.0) {
-        precise float fx = clip.x * pf(P_VP + 0), fy = clip.y * pf(P_VP + 1);
-        sx = line_end_grid(fx, pf(P_VP + 3)) - pf(P_OFF + 0);
-        sy = line_end_grid(fy, pf(P_VP + 4)) - pf(P_OFF + 1);
-    }
+    precise float ndcz = clip.z * inv_w;
+    float corner = uintBitsToFloat((floatBitsToUint(inv_w) + 0x40u) & 0xFFFFFF80u);   /* ge_corner_rw */
+    precise float ndcx = clip.x * corner, ndcy = clip.y * corner;
+    precise float fx = ndcx * pf(P_VP + 0), fy = ndcy * pf(P_VP + 1);
+    precise float sx = line_end_grid(fx, pf(P_VP + 3)) - pf(P_OFF + 0);
+    precise float sy = line_end_grid(fy, pf(P_VP + 4)) - pf(P_OFF + 1);
     precise float szr = ndcz * pf(P_VP + 2) + pf(P_VP + 5);
     float sz = szr < 0.0 ? 0.0 : szr > 65535.0 ? 65535.0 : szr;
     precise float uw = u * inv_w, vw = tv * inv_w;
