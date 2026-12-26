@@ -258,6 +258,7 @@ typedef struct {
      * the import the thread itself is inside, never another thread's. */
     int      import_active;
     uint32_t import_nid;
+    SrServiceCall service_call;   /* sr_service_call, saved the same way (#5330) */
     int      pc_stale;            /* switched out inside a call: saved.pc is its last yield */
     int      yield_switched;      /* switched out by sr_yield's own switch and not resumed since:
                                    * the one state in which the thread is parked (#2172) */
@@ -285,6 +286,7 @@ static TCB      s_tcb[MAXTHREADS];
  * its handler and restores the outer pair on return; sched_run swaps it per thread. */
 uint32_t sr_import_nid;
 int      sr_import_active;
+SrServiceCall sr_service_call;
 
 static int sched_flight_thread_source(uint32_t index, SrFlightThread *out);
 
@@ -3334,6 +3336,15 @@ extern void sr_hle_release_thread_resources(uint32_t thread_uid);
 static TCB *tcb_by_uid(uint32_t uid);
 static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority, uint32_t stack_size);
 
+/* The recorded service calls `t` is inside end now, because it ends or its frames are discarded:
+ * none of them returns (#5330). Those frames hold the outer calls, so this comes before the
+ * thread's coroutine is destroyed or unwound. */
+static void sched_end_service_calls(TCB *t) {
+    SrServiceCall *call = s_cur >= 0 && t == &s_tcb[s_cur] ? &sr_service_call : &t->service_call;
+    sr_flight_service_thread_end(call, sched_current_uid());
+    *call = (SrServiceCall){0u, 0u, 0u, NULL};
+}
+
 /* Thread-owned host resources have one owner and one release point.  Exit and
  * termination release the callback and wait state, while DeleteThread also
  * returns the guest stack range.  The flags live on the TCB so a repeated
@@ -3343,6 +3354,7 @@ static void sched_transfer_forget(uint32_t uid);
 static void sched_release_thread_resources(TCB *t) {
     unsigned stranded;
     if (!t || t->resources_released) return;
+    sched_end_service_calls(t);
     sr_callback_unregister_owner(t->uid);
     sched_wait_abandon_owner(t);
     sched_transfer_forget(t->uid);
@@ -4984,12 +4996,28 @@ static int sched_blocklog_on(void) {
 
 /* Every path that parks a thread in TH_WAIT_DELAY or TH_WAIT_OBJ notes the block here, for
  * the flight recorder's thread snapshot: the import the thread is inside (none when it
- * blocks outside any import, never a stale NID) and the virtual time its wait began. */
-static void sched_note_block(TCB *t) {
+ * blocks outside any import, never a stale NID) and the virtual time its wait began. A wait
+ * inside a recorded service call (#5330) is a record of that call; obj is what it waits on, 0
+ * for a delay. */
+static void sched_note_block(TCB *t, uint32_t obj) {
     t->has_block_nid = sr_import_active != 0;
     t->block_nid = sr_import_active ? sr_import_nid : 0u;
     t->block_start_us = s_vtime_us;
     t->block_start_valid = 1;
+    t->wake_cause = SCHED_WAKE_NONE;   /* the cause of an earlier wait is not this one's */
+    if (sr_service_call.id != 0u) sr_flight_service_wait(&sr_service_call, obj);
+}
+
+/* The other end of sched_note_block, on the thread itself once it runs again: its wait inside a
+ * recorded service call is over. With no coroutine to switch to (a white-box fixture) the
+ * thread is still parked here, and nothing has ended. */
+static void sched_note_unblock(TCB *t) {
+    if (sr_service_call.id == 0u || t->state != TH_RUNNING) return;
+    sr_flight_service_wait_end(&sr_service_call,
+                               t->wake_cause == SCHED_WAKE_SIGNAL    ? SR_FLIGHT_SERVICE_SIGNALLED
+                               : t->wake_cause == SCHED_WAKE_TIMEOUT ? SR_FLIGHT_SERVICE_DEADLINE
+                                                                     : SR_FLIGHT_SERVICE_RESUMED,
+                               s_vtime_us - t->block_start_us);
 }
 
 void sched_delay_current(uint64_t usec) {
@@ -5008,11 +5036,12 @@ void sched_delay_current(uint64_t usec) {
     memcpy(&t->saved, s_cpu, sizeof(CpuState));
     SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_BLOCK, s_cur, 0u);
     SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_BLOCK, t->uid, t->uid, 0u, 0u);
-    sched_note_block(t);
+    sched_note_block(t, 0u);
     t->state = TH_WAIT_DELAY;
     /* Real microseconds of virtual time; any positive delay yields at least once. */
     t->wake = wake;
     switch_to_scheduler();
+    sched_note_unblock(t);
 }
 
 /* A delay wait whose block always hands the CPU to another ready thread, of any priority, before
@@ -5071,7 +5100,7 @@ void sched_block_on(uint32_t obj) {
     memcpy(&t->saved, s_cpu, sizeof(CpuState));
     SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_BLOCK, s_cur, obj);
     SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_BLOCK, t->uid, t->uid, obj, 0u);
-    sched_note_block(t);
+    sched_note_block(t, obj);
     t->state = TH_WAIT_OBJ;
     t->wait_obj = obj;
     t->wait_kind = t->pending_wait_kind;
@@ -5079,6 +5108,7 @@ void sched_block_on(uint32_t obj) {
     t->wake_result_valid = 0;
     t->wake = SCHED_WAIT_FOREVER;     /* infinite: only sched_wake releases it */
     switch_to_scheduler();
+    sched_note_unblock(t);
 }
 
 /* Block on obj, but also wake after usec of virtual time (a timed sema/event wait). Returns 1
@@ -5091,7 +5121,7 @@ int sched_block_on_timeout(uint32_t obj, uint32_t usec) {
     memcpy(&t->saved, s_cpu, sizeof(CpuState));
     SCHED_LIVENESS_NOTE(SR_SCHED_LIVENESS_BLOCK, s_cur, obj);
     SR_FLIGHT_RECORD_CLASS(SR_FLIGHT_CLASS_SCHED, SR_FLIGHT_KIND_SCHED_BLOCK, t->uid, t->uid, obj, 0u);
-    sched_note_block(t);
+    sched_note_block(t, obj);
     t->state = TH_WAIT_OBJ;
     t->wait_obj = obj;
     t->wait_kind = t->pending_wait_kind;
@@ -5101,6 +5131,7 @@ int sched_block_on_timeout(uint32_t obj, uint32_t usec) {
     t->wake_cause = SCHED_WAKE_NONE;
     switch_to_scheduler();
     vtime_refresh();
+    sched_note_unblock(t);
     /* The outcome was recorded when the wait was released: a deadline promotion is a
      * timeout, a signal/cancel/delete/release is not, however late this thread resumes
      * (it may sit READY behind a stronger thread, or suspended).  A release the scheduler
@@ -5660,12 +5691,13 @@ uint32_t sched_thread_sleep(void) {
     if (t->wakeups > 0) { t->wakeups--; return 0u; }   /* pending wakeup: don't block */
     t->sleeping = 1;
     memcpy(&t->saved, s_cpu, sizeof(CpuState));
-    sched_note_block(t);
+    sched_note_block(t, t->uid);
     t->state = TH_WAIT_OBJ;
     t->wait_obj = t->uid;       /* sleep marker: woken by sched_thread_wakeup(uid) or a release */
     t->wake = SCHED_WAIT_FOREVER;
     t->wake_result_valid = 0;
     switch_to_scheduler();
+    sched_note_unblock(t);
     return sched_thread_sleep_result();
 }
 
@@ -5698,12 +5730,13 @@ uint32_t sched_thread_sleep_cb(void) {
             continue;
         }
         memcpy(&t->saved, s_cpu, sizeof(CpuState));
-        sched_note_block(t);
+        sched_note_block(t, t->uid);
         t->state = TH_WAIT_OBJ;
         t->wait_obj = t->uid;
         t->wake = SCHED_WAIT_FOREVER;
         t->is_cb_wait = 1;
         switch_to_scheduler();
+        sched_note_unblock(t);
         t->is_cb_wait = 0;
     }
     return sched_thread_sleep_result();
@@ -5728,6 +5761,7 @@ uint32_t sched_thread_wakeup(uint32_t uid) {
 #endif
         if (t->sleeping && t->state == TH_WAIT_OBJ && t->wait_obj == uid) {
             t->sleeping = 0;
+            t->wake_cause = SCHED_WAKE_SIGNAL;
             t->state = TH_READY;
             t->wait_obj = 0;
             t->wake = 0;
@@ -6030,6 +6064,7 @@ void sched_unwind_current(void) {
     if (s_cur >= 0) {
         TCB *t = &s_tcb[s_cur];
         if (t->has_unwind_jmp) {
+            sched_end_service_calls(t);
             longjmp(t->unwind_jmp, 1);
         }
     }
@@ -7095,6 +7130,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         sr_rt_phase = t->rt_phase;
         sr_import_active = t->import_active;
         sr_import_nid = t->import_nid;
+        sr_service_call = t->service_call;
         if (sr_perf_enabled) {
             sr_perf_sched_state(SR_PERF_SCHED_RUNNING, t->uid);
             sr_perf_sched_switch(previous_uid, t->uid);
@@ -7111,8 +7147,10 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         t->rt_phase = sr_rt_phase;
         t->import_active = sr_import_active;
         t->import_nid = sr_import_nid;
+        t->service_call = sr_service_call;
         sr_import_active = 0;
         sr_import_nid = 0;
+        sr_service_call = (SrServiceCall){0u, 0u, 0u, NULL};
         g_hle_depth = 0;
         /* A coroutine cannot destroy itself from inside sched_exit_current;
          * reap it as soon as control is back on the scheduler coroutine. This

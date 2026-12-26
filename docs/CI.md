@@ -715,7 +715,10 @@ exact 45-degree lines to the on-the-line texel, and pins one unmeasured choice: 
 the coverage alpha. It checks which pixels lines and line strips draw against the
 diamond-exit rule fitted to the same measurements (#3340): a line that ends on a pixel's diamond
 leaves that pixel out, zero-length and sub-pixel lines can draw nothing, and a pixel two strip
-segments both leave is drawn twice. `ge-aa-line-mutants` compiles `src/rt/ge.c`
+segments both leave is drawn twice. A 40-pixel line that runs exactly between two pixels must be drawn,
+1000 strips with their corners on halves of a pixel must have no gap, and the pixel of a line shorter
+than a tenth of a pixel must lie where the line is (#5935; `line-ties` of `gpu_coherence_selftest` holds
+the Vulkan renderer to the same pixels). `ge-aa-line-mutants` compiles `src/rt/ge.c`
 fifteen more times with `SR_GE_AA_LINE_MUTANT` (1: the enable ignored, 2: the vertex alpha kept,
 3: the texel moved the other way, 4: a centre on the line moved +1, 5: bilinear forced, 6: the
 pixel's centre sampled, 7: no size / 512 scale, 8: the texel moved along the line, 9: the coverage
@@ -1033,6 +1036,8 @@ The interlock dst-read, stencil-once and stencil-order cells would SKIP on a dev
 hosted lavapipe check before this step requires `VK_EXT_fragment_shader_interlock` and fails without it. Its scaled-upload case then runs alone at render scales 2 and 4, where
 every device pixel of an uploaded target must hold its guest pixel, and so does its mip-lod case,
 where the shader's per-fragment mip level must not change with the render scale, and so does its
+mip-span case, where a triangle's level must be the software renderer's one value for each 4-pixel
+span of a row (at 1x it also draws random meshes), and so does its
 readback-rows case, where guest memory must get the top-left device pixel of each cell while the
 rows it does not keep stay out of the staging buffer, then once more on the `SR_GPU_READBACK_FULL`
 reference path, and so does its sprite-scaled case (also at scale 3), where a nearest 1:1
@@ -2071,6 +2076,29 @@ working directory only: in the same run it read the checkout's 11 workflows and 
 `codeql-source/`. On a pull request it therefore analyses the default branch's workflows, not
 the candidate's. That is not changed here.
 
+### Files the scan reads
+
+GitHub's CodeQL status page compares the files CodeQL read with a count of its own, and that count
+leaves out every file of 1,000,000 bytes or more and every file of 40,000 lines or more (the
+defaults of the `scc` counter in the CodeQL bundle). Such a file is missing from the page, but it is
+analysed. With CodeQL 2.27.7, a bug planted in C and Python files from under 1 KB up to 5 MiB, and in
+copies of `src/player/player_state.c` and `tools/test_psp_oracle.py`, was found every time
+([#5827](https://github.com/Jstar269/Nakagawa-Recomp/issues/5827)). No CodeQL option changes the count,
+and no file needs splitting for the scan.
+
+So the page can't show whether a file was skipped. The step "Require one complete SARIF result for
+this language" compares the candidate's copy with the list of read files in the SARIF result:
+
+- A C, C++, Python or Java source that was not read fails the leg by name.
+- A header or `.inc` fragment is read only through a source that includes it. One that was not read is
+  a warning by name, unless the step lists it as known, with the reason. Add a line there only when
+  nothing the scan should see is lost.
+
+"Read" does not mean that every line was analysed. The C/C++ scan runs on Linux with no build
+settings, so it skips code behind another platform's `#if` or a test build's define. The body of
+`src/core/nk_platform_win32.c` is one example, the GPU self-test fragments are another.
+`tools/test_public_ci_wiring.py` (`CodeqlReadSourcesTests`) runs the step's script on sample results.
+
 ### The Java analysis
 
 The `java-kotlin` leg analyses the Java sources of the Android app (`android/`) and of the
@@ -2091,6 +2119,22 @@ no build tool runs, and the extractor infers the libraries from the package name
 import. The step fails the leg if anything else is still in the working directory, or if no
 source is left to analyse. `tools/test_public_ci_wiring.py` (`CodeqlJavaLegTests`) runs the
 step's script on a sample checkout.
+
+Before that step the leg sets up a JDK (`actions/setup-java`, Temurin) of the Java version that
+`android/app/build.gradle.kts` compiles for; `CodeqlJavaLegTests` keeps the two equal. The self-hosted
+runners have no JDK of their own, and without one CodeQL reads the sources with a small JDK from its
+bundle, which lacks some modules and is another version. The extractor uses the `java` on the `PATH`
+and ignores a lone `JAVA_HOME_17_X64`. A hosted runner already has this JDK; a self-hosted one
+downloads it in each job.
+
+CodeQL's status page can still show "Fetching a dependency jar failed" for
+`org.robolectric:android-all-instrumented`. The app does not use Robolectric. With no build definition,
+the extractor looks up each imported package in an index of Maven Central that ships with CodeQL, and
+that index gives this jar as one source of the `android.*` packages. The jar is 162 MB and is
+downloaded from Maven Central. The fetch failed in five of five runs on the self-hosted pool and in
+none of four hosted ones. The public log does not give the reason. The note needs no action: in a
+local comparison with the pinned CodeQL, a run with the jar and a run where its fetch failed put the
+same four other jars on the class path and found the same alerts (none).
 
 What this costs: the analysis sees no generated code and resolves the Android and library
 types less exactly than a real Gradle build would, so a query that needs a precise type can
