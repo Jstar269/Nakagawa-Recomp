@@ -358,6 +358,7 @@ int main(void) {
 # hosted CI runs it in the native gpu job, which an edit to another test module does not start
 # (tools/test_ci_paths.py holds that). SDL_GetTicksNS is SDL3's own here.
 GE_SHADER_PRELUDE = r'''
+#include <float.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -450,6 +451,7 @@ GE_SHADER_HARNESS = r'''/* ---- the GL side: the GE's own shader on a 512 x 272 
 #define GE_GL_TEXTURE_2D 0x0DE1u
 #define GE_GL_UNSIGNED_BYTE 0x1401u
 #define GE_GL_UNSIGNED_SHORT 0x1403u
+#define GE_GL_UNSIGNED_INT 0x1405u
 #define GE_GL_FLOAT 0x1406u
 #define GE_GL_DEPTH_COMPONENT 0x1902u
 #define GE_GL_RGBA 0x1908u
@@ -457,6 +459,7 @@ GE_SHADER_HARNESS = r'''/* ---- the GL side: the GE's own shader on a 512 x 272 
 #define GE_GL_VERSION 0x1F02u
 #define GE_GL_NEAREST 0x2600u
 #define GE_GL_LINEAR 0x2601u
+#define GE_GL_NEAREST_MIPMAP_NEAREST 0x2700u
 #define GE_GL_TEXTURE_MAG_FILTER 0x2800u
 #define GE_GL_TEXTURE_MIN_FILTER 0x2801u
 #define GE_GL_TEXTURE_WRAP_S 0x2802u
@@ -464,6 +467,7 @@ GE_SHADER_HARNESS = r'''/* ---- the GL side: the GE's own shader on a 512 x 272 
 #define GE_GL_REPEAT 0x2901u
 #define GE_GL_RGBA8 0x8058u
 #define GE_GL_CLAMP_TO_EDGE 0x812Fu
+#define GE_GL_TEXTURE_MAX_LEVEL 0x813Du
 #define GE_GL_DEPTH_COMPONENT16 0x81A5u
 #define GE_GL_TEXTURE0 0x84C0u
 #define GE_GL_TEXTURE2 0x84C2u
@@ -502,6 +506,7 @@ GE_SHADER_HARNESS = r'''/* ---- the GL side: the GE's own shader on a 512 x 272 
     X(void, glGenVertexArrays, (int, unsigned *)) X(void, glBindVertexArray, (unsigned)) \
     X(void, glEnableVertexAttribArray, (unsigned)) \
     X(void, glVertexAttribPointer, (unsigned, int, unsigned, unsigned char, int, const void *)) \
+    X(void, glVertexAttribIPointer, (unsigned, int, unsigned, int, const void *)) \
     X(void, glGenFramebuffers, (int, unsigned *)) X(void, glBindFramebuffer, (unsigned, unsigned)) \
     X(void, glFramebufferTexture2D, (unsigned, unsigned, unsigned, unsigned, int)) \
     X(unsigned, glCheckFramebufferStatus, (unsigned)) X(void, glDrawArrays, (unsigned, int, int)) \
@@ -564,12 +569,14 @@ static int gl_setup(const char *vs, const char *fs, const char *pvs, const char 
     glGenVertexArrays(1, &s_vao);
     glBindVertexArray(s_vao);
     glBindBuffer(GE_GL_ARRAY_BUFFER, s_vbo);
-    static const struct { int n; unsigned type; int norm, off; } at[5] = {
-        { 4, GE_GL_FLOAT, 0, 0 }, { 2, GE_GL_FLOAT, 0, 16 }, { 1, GE_GL_FLOAT, 0, 24 }, { 4, GE_GL_UNSIGNED_BYTE, 1, 28 }, { 4, GE_GL_FLOAT, 0, 32 } };
-    for (unsigned i = 0; i < 5; i++) {
+    static const struct { int n; unsigned type; int norm, off; } at[4] = {
+        { 4, GE_GL_FLOAT, 0, 0 }, { 2, GE_GL_FLOAT, 0, 16 }, { 1, GE_GL_FLOAT, 0, 24 }, { 4, GE_GL_UNSIGNED_BYTE, 1, 28 } };
+    for (unsigned i = 0; i < 4; i++) {
         glEnableVertexAttribArray(i);
         glVertexAttribPointer(i, at[i].n, at[i].type, (unsigned char)at[i].norm, 48, (const void *)(uintptr_t)at[i].off);
     }
+    glEnableVertexAttribArray(4);       /* in_box: raw bits */
+    glVertexAttribIPointer(4, 4, GE_GL_UNSIGNED_INT, 48, (const void *)(uintptr_t)32);
     glActiveTexture(GE_GL_TEXTURE0);
     s_col = texture(GE_GL_RGBA8, FB_W, FB_H, GE_GL_RGBA, GE_GL_UNSIGNED_BYTE);
     s_dep = texture(GE_GL_DEPTH_COMPONENT16, FB_W, FB_H, GE_GL_DEPTH_COMPONENT, GE_GL_UNSIGNED_SHORT);
@@ -594,27 +601,37 @@ static int gl_setup(const char *vs, const char *fs, const char *pvs, const char 
 typedef struct { float x, y, z, rw, u, v, fog; uint32_t rgba; float box[4]; } GlVert;
 typedef struct { int32_t cfg[4]; float texenv[4], fogcol[4], texsize[4]; int32_t dith[4], bl[4]; float fixa[4], fixb[4]; } GlPC;
 
-static float snap16(float v) { return floorf(v * 16.0f + 0.375f) * (1.0f / 16.0f); }
+/* The box the next vertices take, and ge_gpu.c's own packing of a triangle's level of detail into it. */
+static const float k_uv_box_free[4] = { 1, 1, 0, 0 };
+static float s_uv_box[4] = { 1, 1, 0, 0 };
+@TRI_LOD_BOX@
+/* ge_gpu.c build_state's F_LODFRAG: an automatic or slope level of detail, chosen per fragment. */
+static int lod_per_fragment(const GeState *g) {
+    return g->tex_enable && !g->clear && ge_tex_mip_active(g) && (g->tex_level_mode == 0u || g->tex_level_mode == 2u);
+}
 static GlVert vert(const GeVtx *p, const GeVtx *c) {
     const uint32_t rgba = (uint32_t)c->r | (uint32_t)c->g << 8 | (uint32_t)c->b << 16 | (uint32_t)c->a << 24;
-    return (GlVert){ snap16(p->x), snap16(p->y), p->z, p->rw, p->u, p->v, p->fog, rgba, { 1, 1, 0, 0 } };
+    GlVert o = { ge_corner_snap(p->x, p->rw), ge_corner_snap(p->y, p->rw), p->z, p->rw, p->u, p->v, p->fog, rgba, { 0 } };
+    memcpy(o.box, s_uv_box, sizeof o.box);
+    return o;
 }
 static void rgb01(float o[4], uint32_t c) { for (int i = 0; i < 3; i++) o[i] = (float)((c >> (8 * i)) & 0xFFu) / 255.0f; }
 
 /* One primitive with the state ge.c holds now, every destination read through a snapshot. The
- * state is ge_gpu.c build_state's for the cells below: whole-channel write masks, level 0. */
+ * state is ge_gpu.c build_state's for the cells below: whole-channel write masks, and mip levels
+ * only with a level of detail per fragment. */
 static void draw(const GlVert *v, int n, int persp, int sprite) {
     const GeState *g = ge_state_ptr();
     const int clear = g->clear, tex = g->tex_enable && !clear, stencil = !clear && g->stencil_enable;
     const int blend = !clear && g->blend_enable, logic = !clear && g->logic_op_enable;
     const int ctest = !clear && g->color_test_enable && (g->color_test & 3u) != 1u;
-    const int nearest = !(g->tex_filter & 0x100u);
+    const int nearest = !(g->tex_filter & 0x100u), lod = lod_per_fragment(g);
     GlPC pc;
     memset(&pc, 0, sizeof pc);
     uint32_t flags = (clear ? 32u : 0u) | (persp && !(clear && sprite) ? 16u : 0u) | (persp && g->fog_enable && !clear ? 8u : 0u) |
         (tex ? 1u : 0u) | (tex && (g->tex_func & 0x100u) ? 2u : 0u) | (tex && (g->tex_func & 0x10000u) ? 4u : 0u) |
         (tex && nearest ? 64u : 0u) | (g->dither_enable ? 512u : 0u) | (g->fbfmt & 3u) << 10 | (blend ? 4096u : 0u) |
-        (stencil ? 8192u : 0u) | (ctest ? 1u << 20 | (g->color_test & 3u) << 21 : 0u);
+        (stencil ? 8192u : 0u) | (ctest ? 1u << 20 | (g->color_test & 3u) << 21 : 0u) | (lod ? 16384u : 0u);
     pc.cfg[0] = (int32_t)((g->tex_func & 7u) | flags << 8);
     pc.cfg[1] = (int32_t)(!clear && g->atest_enable ? g->atest & 0xFFFFFFu : 1u);
     if (ctest && tex) pc.cfg[1] |= (int32_t)(((g->tex_wrap & 1u) | ((g->tex_wrap >> 8) & 1u) << 1) << 24);
@@ -625,6 +642,11 @@ static void draw(const GlVert *v, int n, int persp, int sprite) {
     rgb01(pc.fixa, g->blend_fixa);
     rgb01(pc.fixb, g->blend_fixb);
     if (ctest) { pc.fixa[3] = (float)(g->color_ref & g->color_test_mask); pc.fixb[3] = (float)g->color_test_mask; }
+    if (lod) {
+        pc.cfg[1] |= (int32_t)(((g->tex_level_mode == 2u ? 1u : 0u) | (g->tex_filter & 2u) | (g->tex_max_level & 7u) << 2) << 24);
+        pc.texenv[3] = g->tex_lod_slope;
+        pc.fogcol[3] = (float)(int)(g->tex_lod_bias * 16.0f);
+    }
     pc.texsize[0] = tex ? (float)g->tex_w : 1.0f;
     pc.texsize[1] = tex ? (float)g->tex_h : 1.0f;
     for (int r = 0; r < 4; r++) memcpy(&pc.dith[r], g->dith[r], 4);
@@ -656,8 +678,16 @@ static void draw(const GlVert *v, int n, int persp, int sprite) {
         uint32_t *px = (uint32_t *)malloc((size_t)g->tex_w * (size_t)g->tex_h * 4u);
         ge_decode_tex_rgba(px);
         glTexImage2D(GE_GL_TEXTURE_2D, 0, GE_GL_RGBA8, g->tex_w, g->tex_h, 0, GE_GL_RGBA, GE_GL_UNSIGNED_BYTE, px);
+        for (uint32_t l = 1; lod && l <= g->tex_max_level; l++) {       /* the cells halve every level */
+            ge_decode_tex_level_rgba(l, px);
+            glTexImage2D(GE_GL_TEXTURE_2D, (int)l, GE_GL_RGBA8, g->tex_w >> l, g->tex_h >> l, 0, GE_GL_RGBA, GE_GL_UNSIGNED_BYTE, px);
+        }
         free(px);
         glTexParameteri(GE_GL_TEXTURE_2D, GE_GL_TEXTURE_MIN_FILTER, nearest ? GE_GL_NEAREST : GE_GL_LINEAR);
+        if (lod) {                      /* TEXFILTER's mipmap filters are in GL's order */
+            glTexParameteri(GE_GL_TEXTURE_2D, GE_GL_TEXTURE_MAX_LEVEL, (int)g->tex_max_level);
+            glTexParameteri(GE_GL_TEXTURE_2D, GE_GL_TEXTURE_MIN_FILTER, (int)(GE_GL_NEAREST_MIPMAP_NEAREST + (g->tex_filter & 3u)));
+        }
         glTexParameteri(GE_GL_TEXTURE_2D, GE_GL_TEXTURE_MAG_FILTER, nearest ? GE_GL_NEAREST : GE_GL_LINEAR);
         glTexParameteri(GE_GL_TEXTURE_2D, GE_GL_TEXTURE_WRAP_S, (g->tex_wrap & 1u) ? GE_GL_CLAMP_TO_EDGE : GE_GL_REPEAT);
         glTexParameteri(GE_GL_TEXTURE_2D, GE_GL_TEXTURE_WRAP_T, ((g->tex_wrap >> 8) & 1u) ? GE_GL_CLAMP_TO_EDGE : GE_GL_REPEAT);
@@ -681,7 +711,10 @@ static void draw(const GlVert *v, int n, int persp, int sprite) {
 
 static int hook_tri(const GeVtx *a, const GeVtx *b, const GeVtx *c, int persp) {
     const int flat = !ge_state_ptr()->shade_gouraud || ge_state_ptr()->clear;
-    const GlVert v[3] = { vert(a, flat ? c : a), vert(b, flat ? c : b), vert(c, c) };
+    if (lod_per_fragment(ge_state_ptr())) tri_lod_box(a, b, c, persp, ge_state_ptr()->scis_x1);
+    /* A last: a flat varying is the last vertex's on GL, the first's on Vulkan, and v_vtxa is A. */
+    const GlVert v[3] = { vert(b, flat ? c : b), vert(c, c), vert(a, flat ? c : a) };
+    memcpy(s_uv_box, k_uv_box_free, sizeof s_uv_box);
     draw(v, 3, persp, 0);
     return 1;
 }
@@ -869,6 +902,35 @@ static void model_tris(int n) {
     }
 }
 
+/* Triangles whose 1/w differs from corner to corner, on a texture of four levels, each one grey:
+ * every pixel shows the level of detail its span took. The widest are drawn first, the narrow ones,
+ * whose spans begin at a left edge, on top. The corners' sixteenths are odd and even, even and odd,
+ * and both odd: then no edge passes through a pixel's centre. With `outside` a quarter reach left of
+ * the target and a quarter above it, so the box holds negative positions. */
+static void lod_tris(uint32_t mode, uint32_t filter, uint32_t left, int outside) {
+    begin(3); transform_mode(); W(0x1E, 1); W(0xC9, 0x103); W(0xC7, 0); W(0x50, 0); W(0xD4, left);
+    for (uint32_t l = 0; l < 4u; l++) {
+        const uint32_t at = TEXEL + l * 0x4000u, grey = 0xFF000000u | (0x3C3C3Cu * l + 0x101010u);
+        for (uint32_t i = 0; i < 4096u >> 2u * l; i++) memcpy(SR_HOST(at + i * 4u), &grey, 4);
+        W(0xA0 + l, at & 0xFFFFFFu); W(0xA8 + l, (at >> 24) << 16 | 64u >> l); W(0xB8 + l, (6u - l) << 8 | (6u - l));
+    }
+    W(0xC2, 3u << 16); W(0xC6, filter); W(0xC8, mode); W(0xD0, f24(0.75f));
+    s_rng = 28u;
+    for (int i = 0; i < 240; i++) {
+        const uint32_t wide = i < 40 ? 300u : i < 100 ? 40u : 7u, at = rnd(), up = rnd();
+        const float cx = outside && i % 4 == 0 ? -(float)(at % wide) : (float)(at % (480u - wide));
+        const float cy = outside && i % 4 == 1 ? -(float)(up % 100u) : (float)(up % 152u);
+        for (int k = 0; k < 3; k++) {
+            const uint32_t h = rnd() % (wide * 8u) * 2u + (k != 1), v16 = rnd() % 960u * 2u + (k != 0);
+            const float x = cx + (float)h / 16.0f, y = cy + (float)v16 / 16.0f;
+            const float w = 1.4f + (float)(rnd() % 2401u) / 1000.0f;
+            const float u = (float)(rnd() & 255u) / 32.0f, v = (float)(rnd() & 255u) / 32.0f;
+            V(u, v, ~0u, (x - 240.0f) / 240.0f * w, (136.0f - y) / (136.0f * 1.7f) * w, -w);
+        }
+        prim(3, 3);
+    }
+}
+
 /* Every 16-bit depth, one pixel each, through the vertex shader, the clip space and the D16 image. */
 static void every_depth(const char *api) {
     begin(3); W(0x23, 1); W(0xDE, 1); W(0x0C, 0);
@@ -1014,6 +1076,10 @@ static void all_cells(const char *api) {
     cell(api, "transform-fog-8888", 27u);
     begin(3); s_rng = 18u; put_texels(); transform_mode(); W(0x1E, 1); W(0xC9, 0x103); W(0xC7, 0); model_tris(24);
     cell(api, "transform-perspective-texture-8888", 27u);
+    lod_tris(0, 4, 0, 1);               /* automatic, nearest level */
+    cell(api, "transform-lod-auto-8888", 28u);
+    lod_tris(2, 6, 203, 0);             /* slope, between levels; the scissor cuts spans at column 203 */
+    cell(api, "transform-lod-slope-8888", 28u);
 }
 
 static char *slurp(const char *p) {
@@ -1175,6 +1241,11 @@ GE_CELL_BOUNDS: dict[str, tuple[int, int, int | None]] = {
     "transform-depth-range-8888": (0, 1, None),
     # a coordinate a few ulps from a texel's edge takes the texel beside it
     "transform-perspective-texture-8888": (255, 0, 40),
+    # a driver may clip a triangle that leaves the target, and the moved edge takes or misses a pixel:
+    # as many as ge_gpu_selftest.inc's mip-span cells allow on Vulkan
+    "transform-lod-auto-8888": (255, 0, 8),
+    # the sampler blends two levels in its own weight steps, ge.c in truncated sixteenths
+    "transform-lod-slope-8888": (1, 0, None),
 }
 GE_CELLS = frozenset(
     [f"{name}-{fmt}" for fmt in ("5650", "5551", "4444", "8888")
@@ -1183,6 +1254,15 @@ GE_CELLS = frozenset(
     + ["edge-ties-8888", "colour-test-8888", "depth-test-8888", "texfunc3-8888", "texfunc4-8888",
        "transform-fog-8888"]
     + list(GE_CELL_BOUNDS))
+
+
+def ge_harness_source() -> str:
+    """The GE harness with ge_gpu.c's own tri_lod_box, so the box under test is the renderer's."""
+    gpu = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "ge_gpu.c").read_text(encoding="utf-8")
+    found = re.findall(r"^static void tri_lod_box\(.*?^\}\n", gpu, re.MULTILINE | re.DOTALL)
+    if len(found) != 1:
+        raise AssertionError(f"ge_gpu.c has {len(found)} definitions of tri_lod_box, not 1")
+    return GE_SHADER_PRELUDE + GE_SHADER_HARNESS.replace("@TRI_LOD_BOX@\n", found[0])
 
 
 def ge_harness_env(environ: Mapping[str, str], windows: bool) -> dict[str, str]:
@@ -1214,8 +1294,9 @@ class GeShaderOnGlTests(unittest.TestCase):
     software rasterizer, and through the renderer hooks (GeGpuHooks) into OpenGL with psp.vert and
     psp.frag as tools/shader_embed.py rewrites them. A primitive that reads its destination reads a
     snapshot taken just before it. The colour and depth images are then compared pixel by pixel.
-    It is a proof of the route, not a renderer: the harness covers level-0 textures from RAM,
-    whole-channel write masks, one target and render scale 1, and always blends in the shader.
+    It is a proof of the route, not a renderer: the harness covers textures from RAM, mip levels only
+    with a level of detail per fragment, whole-channel write masks, one target and render scale 1,
+    and always blends in the shader.
     Hosted CI runs it on llvmpipe; docs/PLATFORM_PORTABILITY.md names the graphics card that ran it.
     """
 
@@ -1230,7 +1311,7 @@ class GeShaderOnGlTests(unittest.TestCase):
         rt = ROOT / "src" / "rt"
         with tempfile.TemporaryDirectory(prefix="nk-ge-on-gl-") as tmp:
             harness = Path(tmp) / "ge_on_gl_harness.c"
-            harness.write_text(GE_SHADER_PRELUDE + GE_SHADER_HARNESS, encoding="utf-8")
+            harness.write_text(ge_harness_source(), encoding="utf-8")
             exe = Path(tmp) / "ge_on_gl_harness.exe"
             build = subprocess.run(
                 [CC, "-std=c11", "-O1", f"-I{rt}", "-DSR_SDL3VK", "-o", str(exe), str(harness),

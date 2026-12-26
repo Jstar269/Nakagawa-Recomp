@@ -167,7 +167,7 @@ class ShaderEmbedTests(unittest.TestCase):
                     active = "\n".join(kept)
                     self.assertIn("void main()", active)
                     for word in ("noperspective", "push_constant", "set =", "constant_id", "precise",
-                                 "Interlock", "image2D", "#extension", "Fine("):
+                                 "Interlock", "image2D", "#extension", "Fine(", "bitfieldExtract"):
                         self.assertNotIn(word, active)
 
     def test_gl_source_refuses_a_shader_its_rewrites_no_longer_fit(self) -> None:
@@ -177,6 +177,7 @@ class ShaderEmbedTests(unittest.TestCase):
             ("frag", frag.replace("void main()", "layout(set = 4, binding = 0) uniform sampler2D u_more;\n"
                                   "void main()", 1), "sampler2D"),
             ("frag", frag + "\nfloat more(float v) { return dFdxFine(v); }\n", "Fine"),
+            ("frag", frag + "\nint more(int v) { return bitfieldExtract(v, 0, 3); }\n", "bitfieldExtract"),
             ("vert", vert.replace("in_pos.z * (1.0 / 65535.0)", "in_pos.z / 65535.0", 1), "65535"),
         )
         for stage, text, named in edits:

@@ -518,26 +518,33 @@ first proof. A later asynchronous transfer must preserve the same generations. S
 
 **Measured: the GE shader needs no OpenGL version of its own.** `gl_shader_source` in
 `tools/shader_embed.py` rewrites the declarations of the Vulkan renderer's `psp.vert` and `psp.frag`
-into GLSL 3.30 core and GLSL ES 3.00; no line of the GE's arithmetic changes. `GeShaderOnGlTests` in
-`tools/test_gl_present.py` runs 55 display-list cells on each API, through the software GE and
-through `GeGpuHooks` into OpenGL, and compares every colour and depth pixel. On Mesa llvmpipe:
+into GLSL 3.30 core and GLSL ES 3.00, and gives both a `bitfieldExtract`, which they lack; no line of
+the GE's arithmetic changes. `GeShaderOnGlTests` in `tools/test_gl_present.py` runs 57 display-list cells
+on each API, through the software GE and through `GeGpuHooks` into OpenGL, and compares every colour and
+depth pixel. On Mesa llvmpipe:
 
-- 46 cells match exactly: coverage on the 1/16 grid, culling, all 968 factor and
+- 47 cells match exactly: coverage on the 1/16 grid, culling, all 968 factor and
   equation states, ordered overlap, the sixteen logic operations, the stencil tests and operations,
   dither, alpha test, nearest textures and clear mode, in all four pixel formats. In 8888 only: a
-  cell of exact edge ties, the color test, the depth test, fog, and the replace and add texture functions.
-- The other 9 cells are 8888 too. Interpolated colours and depths and linearly filtered textures differ
-  by up to one code, a modulate, decal or blend texture function by up to two, and a perspective-correct
-  nearest texture takes the neighbouring texel at 12 of 41,169 pixels.
+  cell of exact edge ties, the color test, the depth test, fog, and the replace and add texture functions,
+  and the automatic level of detail that a transformed triangle picks per span of 4 pixels.
+- The other 10 cells are 8888 too. Interpolated colours and depths and linearly filtered textures differ
+  by up to one code, as does the slope mode's blend of two mip levels, a modulate, decal or blend texture
+  function by up to two, and a perspective-correct nearest texture takes the neighbouring texel at 12 of 41,169 pixels.
 - All 65,536 depth values pass OpenGL's -1 to 1 clip space into a D16 image and back, and OpenGL ES 3.0
   reads them through a pass that packs them into RGBA8. `EXT_clip_control` is not needed for them.
 
 A triangle that leaves the target may be clipped by the driver, and the moved edge can then miss or
-take a pixel centre that lies exactly on it. The cells leave that case out. They also leave out
-fixed-function blending, mip levels, render targets as textures, partial write masks, lines, points
-and render scales above 1.
+take a pixel centre that lies on or beside it. The coverage cells leave that case out; the automatic
+level-of-detail cell has such triangles on purpose and may differ at 8 pixels (on llvmpipe none does).
+The cells also leave out fixed-function blending, constant mip levels, a level of detail in through mode,
+render targets as textures, partial write masks, lines, points and render scales above 1.
 
-One graphics card has run them: on Windows, an NVIDIA RTX 3080 with driver 621.47 passes the 55 cells
+On OpenGL a `flat` varying comes from a triangle's last vertex, on Vulkan from its first. The shader reads
+the position of vertex A from one, so an OpenGL renderer submits a triangle as B, C, A.
+
+One graphics card has run them, before the two level-of-detail cells were added and the shader took that
+level per span: on Windows, an NVIDIA RTX 3080 with driver 621.47 passed the other 55 cells
 within the same bounds and all 65,536 depths on each API, with the perspective texture off at 11 pixels.
 No AMD, Intel or mobile driver has. No hosted job runs OpenGL on Windows, so that half is a run on a
 Windows PC: `python -m unittest tools.test_gl_present.GeShaderOnGlTests`, with a C compiler and a
