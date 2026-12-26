@@ -2074,7 +2074,11 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
         unload_prx_image(mod->image_base);
     }
     retire_loaded_module(mod);
-    return 0;
+    /* The unloaded module's UID, not 0: measured after a stop and for a module that never
+     * started, both with no module_start (PSP-HLE-MODULE-NOSTART-001, PSP-3000 6.61). A module
+     * that has a module_start gets the same answer by inference; that case is
+     * hardware-unmeasured. */
+    return modid;
 }
 
 static LoadedModule *module_for_guest_pc(const CpuState *s) {
