@@ -8685,6 +8685,22 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-SAS-007",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 220: six cells that send a key-off to a voice that is off, released, paused or without a sound. No hardware run is cited.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": ["__sceSasSetKeyOff", "__sceSasSetKeyOn", "__sceSasSetVoice", "__sceSasSetVoicePCM", "__sceSasSetPause", "__sceSasGetEnvelopeHeight", "__sceSasGetEndFlag", "__sceSasCore"],
+      "diagnostic_case_ids": ["sas-off"],
+      "case_ids": ["sas-off-*"],
+      "invariant": "Synthetic VAG and PCM sounds; answers, heights and end flags are recorded in a fixed shape and none is asserted as a PSP result.",
+      "issues": [5651],
+      "risk": "low; synthetic audio data and probe-owned buffers only; the two cells without a sound come last",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-VCODEC-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",

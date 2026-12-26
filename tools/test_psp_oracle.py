@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213, 218, 219},
+                         | {204, 206, 207, 208, 209, 213, 218, 219, 220},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -4091,6 +4091,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("vcodec-words"), "160")
         self.assertEqual(routes.get("sas-key"), "218")
         self.assertEqual(routes.get("sas-next"), "219")
+        self.assertEqual(routes.get("sas-off"), "220")
 
     def test_mpeg_ycbcr_modes_2_and_3_cells_follow_the_mode_1_cells(self) -> None:
         # #302: each mode starts from a fresh ringbuffer, MPEG context and registered stream after
@@ -4321,6 +4322,37 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "sas-next").name, "sas_next_log.txt")
         self.assertEqual(len(spec.semantic_cases), 11)
         self.assertEqual((counts["sas-next-load"], counts["sas-next-loop-calls"], counts["sas-next-end-key"]), (4, 16, 16))
+
+    def test_sas_off_case_sends_a_key_off_to_voices_no_record_covers(self) -> None:
+        # #5651: the case links the SAS and utility stubs, and its registered stream is the cell table's.
+        block = re.search(r"(?ms)^ifeq \(\$\(CASE\),sas-off\)\n(.*?)^endif$", self.makefile)
+        if block is None:
+            self.fail("tests/fixtures/psp_oracle/Makefile has no sas-off LIBS block")
+        self.assertIn("-lpspsascore", block.group(1))
+        self.assertIn("-lpsputility", block.group(1))
+        probe = (self.root / "tests" / "fixtures" / "psp_oracle" / "probe.c").read_text(encoding="utf-8")
+        self.assertIn("#define PSP_ORACLE_CASE_SAS_OFF 220", probe)
+        self.assertIn('#define PROBE_HOST0_LOG "host0:/sas_off_log.txt"', probe)
+        start = probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_SAS_OFF\n#include <pspsascore.h>")
+        section = probe[start:probe.index("#endif\n", probe.index("static void run_sas_off", start))]
+        cells = re.findall(r'\{"([a-z-]+)", ([01])u, ([01])u, (\d)u, (SAS_OFF_[A-Z_]+), (\d)u\}', section)
+        self.assertEqual(tuple(name for name, *_rest in cells), parse_golden.SAS_OFF_CELLS)
+        self.assertEqual([sound for _name, sound, *_rest in cells], ["1", "1", "1", "1", "0", "0"])
+        # The key-off that is asked for comes after the state is read, and before the voice runs again.
+        cell = section[section.index("static void sas_off_cell("):section.index("static void run_sas_off(")]
+        order = [cell.index(f"w[{word}] = ") for word in (6, 7, 8, 9, 10, 11, 12, 13, 14)]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("w[8] = (uint32_t)__sceSasSetKeyOff(", cell)
+        for banned in ("while (", "for (;;)", "goto ", "sceKernelDelayThread", "sceIoWrite"):
+            self.assertNotIn(banned, section)
+        self.assertIn('"sas-off-done", sascore_ok ? "PASS" : "SKIP"', section)
+        self._assert_sas_case_unloads_its_av_modules(section, "sas-off-done")
+        spec, counts = CAMPAIGN_PROBE_CASES["sas-off"]
+        self.assertEqual((spec.test_id, spec.terminal_case), ("PSP-SAS-007", "sas-off-done"))
+        self.assertEqual(_campaign_completeness_contract("sas-off"), "strict-golden-sequence")
+        self.assertEqual(_campaign_host0_log_path(Path("/scratch"), "sas-off").name, "sas_off_log.txt")
+        self.assertEqual(len(spec.semantic_cases), 7)
+        self.assertEqual((counts["sas-off-load"], counts["sas-off-never"], counts["sas-off-wait-core"]), (4, 16, 16))
 
     def test_vcodec_words_case_imports_exactly_its_calls_and_records_a_fixed_stream(self) -> None:
         # #286 (W-LLE-1): the Media Engine boundary probe carries its own three import blocks in
@@ -23547,6 +23579,7 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-mix", "PSP-SAS-003", "MEASURED"),
             ("sas-key", "PSP-SAS-005", "MEASURED"),
             ("sas-next", "PSP-SAS-006", "MEASURED"),
+            ("sas-off", "PSP-SAS-007", "NOT_RUN"),
             ("vcodec-words", "PSP-VCODEC-001", "NOT_RUN"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),
