@@ -3311,6 +3311,45 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-TEXCACHE-002",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "Built as case 281: 35 cells for what case 280 leaves open. No hardware run is cited.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_tex_cache_2.prx",
+        "apis": [
+          "sceGeListEnQueue",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceGeEdramGetAddr",
+          "sceKernelDcacheWritebackInvalidateAll",
+          "sceKernelDelayThread",
+          "sceDisplayGetFrameBuf",
+          "PSP GE texture cache (TEXFLUSH, TEXSYNC)"
+        ],
+        "diagnostic_case_ids": [
+          "ge-tex-cache-2"
+        ],
+        "case_ids": [
+          "cap-*",
+          "order-*",
+          "way-*",
+          "self-*",
+          "line-*",
+          "alias-*",
+          "xfer-*",
+          "ge-tex-cache-2-done"
+        ],
+        "invariant": "#5676: synthetic texels that tell their generation. A page is read, rewritten and read again after other reads; the records hold how many of its texels are old, new or neither, a map of the old ones, and how many texels the reads in between showed right. None is asserted as a PSP result.",
+        "issues": [
+          5676
+        ],
+        "risk": "low; game context only: any scanout or a failed query makes every record SKIP before the GE or VRAM is touched; VRAM is written at 0x100000 to 0x193fff only; every wait is bounded, and after a list that does not end every later record is SKIP; no stall address and no SIGNAL; the module refuses to stop while a list may still be queued",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-XFER-MIRROR-001",
         "status": "implemented",
         "hardware_evidence": "MEASURED",

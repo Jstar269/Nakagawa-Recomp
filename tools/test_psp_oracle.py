@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213, 280},
+                         | {204, 206, 207, 208, 209, 213, 280, 281},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -13803,6 +13803,8 @@ class GeSampleProbeTests(unittest.TestCase):
         source = self.probe
         table = source[source.index("s_tc_cells[TC_CELL_COUNT] = {"):source.index("_Static_assert(sizeof(s_tc_cells)")]
         self.assertEqual(re.findall(r'\{"([a-z0-9-]+)", TC_', table), list(parse_golden.GE_TEX_CACHE_CELLS))
+        table = source[source.index("s_td_cells[TD_CELL_COUNT] = {"):source.index("_Static_assert(sizeof(s_td_cells)")]
+        self.assertEqual(re.findall(r'\{"([a-z0-9-]+)", TD_', table), list(parse_golden.GE_TEX_CACHE_2_CELLS))
         same = [name for name in parse_golden.GE_TEX_CACHE_CELLS if "-next" not in name]
         self.assertEqual(list(parse_golden.GE_TEX_CACHE_CELLS[-len(same):]), same, "the lists held at a stall come last")
 
@@ -13841,9 +13843,15 @@ class GeSampleProbeTests(unittest.TestCase):
         cache_only = (
             "#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE\n"
             "    if (s_tc_pending) return 1;   /* the same for its lists */\n"
+            "#endif\n"
+            "#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE_2\n"
+            "    if (s_td_pending) return 1;   /* and for these */\n"
             "#endif\n",
             "#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE\n"
             "    if (s_tc_pending) return 1;\n"
+            "#endif\n"
+            "#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE_2\n"
+            "    if (s_td_pending) return 1;\n"
             "#endif\n",
         )
         mirror_only = (mirror_only[0] + cache_only[0], mirror_only[1] + cache_only[1])
@@ -23513,6 +23521,7 @@ class Record20261015Tests(unittest.TestCase):
             ("partition-frag", "PSP-KERNEL-PARTITION-002", "MEASURED"),
             ("partition-high-frag", "PSP-KERNEL-PARTITION-003", "MEASURED"),
             ("ge-tex-cache", "PSP-GE-TEXCACHE-001", "MEASURED"),
+            ("ge-tex-cache-2", "PSP-GE-TEXCACHE-002", "NOT_RUN"),
             ("ge-transfer-mirror", "PSP-GE-XFER-MIRROR-001", "MEASURED"),
         )
         docs = {row[0]: row for row in self._table_rows(self.doc) if len(row) == 4}

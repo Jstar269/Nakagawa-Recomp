@@ -3879,6 +3879,19 @@ _register_campaign_probe(
     {f"{cell}-{part}": count for cell in GE_TEX_CACHE_CELLS for part, count in (("draw", 16), ("tex", 8), ("old", 64))},
 )
 
+# ge-tex-cache-2 (281, probe_ge_sample.c): s_td_cells in order.
+GE_TEX_CACHE_2_CELLS = (
+    "cap-09", "cap-10", "cap-11", "cap-12", "cap-13", "cap-14", "cap-15", "cap-16", "order-none",
+    "order-touch", "order-half", "way-1", "way-2", "way-3", "way-4", "way-6", "way-8", "way-12", "way-15",
+    "self-12k", "self-16k", "self-20k", "self-565-16k", "self-t8-16k", "line-565", "line-t8", "line-t4",
+    "alias-565", "alias-off", "xfer-flush-a", "xfer-flush-b", "xfer-flush-c", "xfer-sync",
+    "xfer-sync-flush", "xfer-flush-sync",
+)
+_register_campaign_probe(
+    "ge-tex-cache-2", "PSP-GE-TEXCACHE-002",
+    {f"{cell}-{part}": count for cell in GE_TEX_CACHE_2_CELLS for part, count in (("draw", 12), ("tex", 8), ("old", 64))},
+)
+
 _register_campaign_probe(
     GE_SOLID_TRIANGLE_CASE, GE_SOLID_TRIANGLE_TEST,
     ((f"{GE_SOLID_TRIANGLE_CASE}-guard", 16), (f"{GE_SOLID_TRIANGLE_CASE}-input", 16),
