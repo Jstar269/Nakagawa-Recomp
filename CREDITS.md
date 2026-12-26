@@ -7,12 +7,20 @@ Nakagawa has since substantially extended and modified that codebase. This repos
 ## Primary upstreams
 
 - **PSP Recompilation Project — sal063 / psp-recomp authors** — GPL-2.0-or-later. Immediate upstream and original basis of this repository. The upstream attribution document is preserved at [`third_party/licenses/SAL063_CREDITS.txt`](third_party/licenses/SAL063_CREDITS.txt).
+  The idea of comparing two traces at function entries is also sal063's; no code was taken for it.
 - **PPSSPP — Henrik Rydgård and contributors** — GPL-2.0-or-later plus its own third-party notices. A significant part of the immediate upstream itself derives from, ports, or models PPSSPP subsystems; Nakagawa also retains and extends some of that downstream lineage. The per-file lineage is in [`src/rt/PROVENANCE.md`](src/rt/PROVENANCE.md).
 
 ## Other upstreams
 
 - **Yakumo — TeamGDB** — MIT. Yakumo's automatic fast loading and presentation pacing inspired Nakagawa's
-  project-written detector for silent disc loads. [Upstream revision `0a506b81`](https://github.com/TeamGDB/Yakumo/tree/0a506b81af44f4c70a3a197e81795891f5567968).
+  project-written detector for silent disc loads. Its caller-naming write watches, its per-entry count of interpreted
+  instructions and its live debug commands inspired Nakagawa's own; no code was taken.
+  [Upstream revision `0a506b81`](https://github.com/TeamGDB/Yakumo/tree/0a506b81af44f4c70a3a197e81795891f5567968).
+- **psprecomp — sp00nznet** — MIT. Its write-watch context inspired Nakagawa's; no code was taken.
+  [Upstream revision `5ca18fac`](https://github.com/sp00nznet/psprecomp/tree/5ca18fac1691a4a7b40ae683dabdf72a5703d2b8).
+- **Ridge Racer PSP Static Recomp — SpeedyJustice2** — idea only, no code taken: the power state and refresh rate
+  in a problem report.
+  [Upstream revision `42f4de75`](https://github.com/SpeedyJustice2/Ridge-Racer-PSP-Static-Recomp/tree/42f4de75b3955465309557dc7007753dee1a2090).
 - **FFmpeg n4.4 — the FFmpeg developers** — LGPL-2.1-or-later. The ATRAC3 and ATRAC3+ decoder subsets in [`src/rt/atrac3p/`](src/rt/atrac3p/) and the H.264 video decoder subset in [`src/rt/h264_ffmpeg_sub/`](src/rt/h264_ffmpeg_sub/); two imported ATRAC files also carry a MIPS Technologies, Inc. BSD-3-Clause notice.
 - **pspdecrypt — John Kelley (John-K) and contributors** — GNU GPL version 3, pinned at
   `c156627db7634d395c380c0a9589130f603307fc`. The ported `~PSP` container, KIRK, AES, SHA-1 and KL4E/KL3E code of the

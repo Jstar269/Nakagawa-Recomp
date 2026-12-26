@@ -217,7 +217,7 @@ typedef struct {
                                   * must follow the RUNNING context, not the last one
                                   * to touch the global, or a blocking syscall's tag
                                   * would be blamed for the code that ran next */
-    int      exec_tier;          /* execution-share tier (perf.h SrExecTier) when suspended */
+    int      exec_tier;          /* execution-share state (perf.h sr_exec_slice_end) when suspended */
     int      is_cb_wait;         /* 1 when thread is in callback-aware wait */
     int      guest_delay;        /* 1 while blocked in sceKernelDelayThread[CB]'s own delay
                                   * (sched_delay_thread_current); 0 for a runtime-internal delay */

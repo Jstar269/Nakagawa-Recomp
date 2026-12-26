@@ -77,6 +77,7 @@ from psp_oracle.run_psplink import (
     parse_psplink_module_threads,
     parse_psplink_thread_snapshot,
 )
+from psp_oracle import protocol as protocol_module
 from psp_oracle import run_psplink as run_psplink_module
 from psp_oracle.parse_golden import (
     DMAC_INVALID_CASES,
@@ -118,6 +119,19 @@ FAULT_TRANSPORT = "transport"
 FAULT_IDENTITY = "identity"
 FAULT_SEMANTIC = "semantic"
 FAULT_EVIDENCE = "evidence"
+
+
+_real_inspection = run_psplink_module._inspect_campaign_binaries
+
+
+def setUpModule() -> None:
+    """These tests drive the runner's scheduling with placeholder files in place of PRXs, which the
+    static inspection before a load (#3914) refuses. It has its own tests in
+    tools/test_psp_oracle.py, and the plan's dry run below runs the real one."""
+    inspection = patch.object(run_psplink_module, "_inspect_campaign_binaries",
+                              lambda cases, _commit: ({case.case_id: "NOT_RUN" for case in cases}, None))
+    inspection.start()
+    unittest.addModuleCleanup(inspection.stop)
 
 
 class ProtocolError(ValueError):
@@ -638,7 +652,7 @@ class SimulatedPsplinkTransport:
                     if self.device_source_commit is not None
                     else ""
                 )
-                + "\n"
+                + " fixture=nakagawa-psp-oracle-v1\n"   # every probe ends the line with it
             )
             if case_id == "transport-write":
                 result_record = (
@@ -3657,6 +3671,20 @@ class HardwareRunnerProtocolTests(unittest.TestCase):
                 sum(row["estimated_seconds"] for row in report["queue"]),
             )
             self.assertFalse((output_root / "checkpoint.json").exists())
+            self.assertEqual(set(report["probe_inspections"]), set(CAMPAIGN_QUEUE_CASES))
+
+            # #3914: the plan's own binaries are inspected first, and these are no PSP modules.
+            with patch.object(run_psplink_module, "_inspect_campaign_binaries", _real_inspection):
+                code, report = run_campaign_plan(
+                    plan_path,
+                    dry_run=False,
+                    pspsh_argv=["pspsh", "-e", "{remote_command}"],
+                    usbhostfs_argv=["usbhostfs_pc", "{host0_root}"],
+                    transport_factory=lambda **_kwargs: self.fail("the PSP was contacted"),
+                )
+            self.assertEqual((code, report["status"]), (2, "REFUSED"))
+            self.assertIn("probe inspection: transport-write: not a little-endian ELF32 module",
+                          str(report["reason"]))
 
     def test_campaign_resets_between_cases_and_reuses_preflight_qualification(self):
         with tempfile.TemporaryDirectory(
@@ -5070,6 +5098,53 @@ class ConsoleCaptureRegressionTests(unittest.TestCase):
         # The capture was built from another commit: bound and reported, never hidden.
         self.assertEqual(alarm["SOURCE_COMMIT_BINDING"], "MISMATCH")
         self.assertFalse(alarm["ACCEPTANCE_ELIGIBLE"])
+
+    def _complete_capture_envelope(self, name, case_id):
+        """The envelope of one real capture, run through the campaign as its own build's."""
+        text = _console_capture(name)
+        commit = text.split("source_commit=", 1)[1].split()[0]
+        with (tempfile.TemporaryDirectory(prefix="capture-", dir=SCRATCH_ROOT) as scratch_name,
+              patch.object(run_psplink_module, "_check_source_tree", return_value=None)):
+            runner, _transport, cases = self._campaign(
+                Path(scratch_name), dict.fromkeys(("transport-write", case_id)),
+                host0_log_contents={case_id: text}, stdout_record_cases={case_id},
+                device_source_commit=commit,
+            )
+            runner.source_commit = commit
+            report = runner.run(cases, reset_between_cases=True, stop_on_incomplete=True)
+        return report["envelopes"][-1]
+
+    def test_the_second_reader_agrees_with_every_complete_capture(self):
+        """#3914: a probe's META line ends in ``fixture=``, which the canonical line leaves out."""
+        for name, case_id in COMPLETE_CONSOLE_CAPTURES.items():
+            with self.subTest(capture=name):
+                envelope = self._complete_capture_envelope(name, case_id)
+                self.assertEqual(envelope["CASE_ID"], case_id)
+                self.assertEqual(envelope["QUALIFICATION_BLOCKERS"], [])
+                self.assertTrue(envelope["ACCEPTANCE_ELIGIBLE"], envelope["ACCEPTANCE_BLOCKERS"])
+
+    def test_a_fault_in_the_first_reader_disqualifies_the_case(self):
+        """#3914: the campaign asks the second reader, about the records and the META line."""
+        real = protocol_module._fields
+        name = "kernel_alarm.20261008-run3.txt"
+        for field, wrong in (("out1", "0x00000000"), ("fixture", "other")):
+            def fields(tokens, *, line_number, field=field, wrong=wrong):
+                values = real(tokens, line_number=line_number)
+                if field in values:
+                    values[field] = wrong
+                return values
+
+            # The first reader keeps its last results, so none may cross into or out of this test.
+            _parse_campaign_records.cache_clear()
+            self.addCleanup(_parse_campaign_records.cache_clear)
+            with self.subTest(field=field), patch.object(protocol_module, "_fields", fields):
+                envelope = self._complete_capture_envelope(name, "kernel-alarm")
+                self.assertFalse(envelope["ACCEPTANCE_ELIGIBLE"])
+                self.assertEqual(envelope["QUALIFICATION_STATUS"], "UNQUALIFIED")
+                self.assertTrue(any(blocker.startswith("the second reader of the raw record disagrees: ")
+                                    and wrong in blocker
+                                    for blocker in envelope["QUALIFICATION_BLOCKERS"]),
+                                envelope["QUALIFICATION_BLOCKERS"])
 
     def test_campaign_partial_console_capture_stops_as_an_incomplete_case(self):
         for name, case_id in PARTIAL_CONSOLE_CAPTURES.items():

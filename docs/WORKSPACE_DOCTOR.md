@@ -275,6 +275,8 @@ need a presenter, stop while `SR_FBDUMP` is nonzero, and stay off when `SR_FBSNA
 | `vram_first.bin` | `SR_FIRST_FRAME_DUMP` | written | The first presented frame's VRAM, raw. Gitignored (`*.bin`). |
 | `frame_first.ppm` | `SR_FIRST_FRAME_DUMP` | written | The first presented frame as an image. Gitignored (`*.ppm`). |
 | `logs/ge_capture.ngef` | on: `SR_GE_CAPTURE_FRAME`; moved by `SR_GE_CAPTURE_PATH` | written | A GE command capture; under the run folder's `logs/`, gitignored. |
+| `logs/debug_commands.txt` | on: `SR_DEBUG_COMMANDS` | written | What the debug commands found; it can hold guest memory. Under `logs/`, gitignored. |
+| `logs/debug-%s.bin` | on: `SR_DEBUG_COMMANDS` | written | Guest memory a `dump` command wrote; under `logs/`, gitignored. |
 | `logs/trace_window.txt` | on: `SR_TRACE_PC`; moved by `SR_TRACE` | written | The PC trace window; under `logs/`, gitignored. |
 | `logs/ge_transition_trace.jsonl` | `SR_GE_TRANSITION_TRACE` | written | The GE transition trace when the switch is `1`; under `logs/`, gitignored. |
 | `ge_replay.ppm` | none | written | The `ge_replay` tool's image when no output is named on its command line. Gitignored (`*.ppm`). |

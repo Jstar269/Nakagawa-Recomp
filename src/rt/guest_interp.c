@@ -2278,12 +2278,12 @@ SrGuestInterpResult sr_guest_interp_run(
     uint32_t entry,
     SrGuestInterpFault *fault) {
     int exec_previous = sr_exec_enter(SR_EXEC_TIER_INTERP);
-    sr_exec_interp_entry(entry);
+    unsigned previous_run = sr_exec_interp_entry(entry);
     if (sr_perf_enabled) sr_perf_interp_begin(entry);
     SrGuestInterpResult result = sr_guest_interp_run_internal(s, entry, NULL, 0, fault);
     if (sr_perf_enabled) sr_perf_interp_end(s->pc, (int)result);
     sr_exec_interp_exit(result == SR_GUEST_INTERP_AOT_HANDOFF || result == SR_GUEST_INTERP_CALL_RETURN,
-                        result == SR_GUEST_INTERP_CALL_RETURN);
+                        result == SR_GUEST_INTERP_CALL_RETURN, previous_run);
     sr_exec_leave(exec_previous);
     return result;
 }
@@ -2293,12 +2293,12 @@ SrGuestInterpResult sr_guest_interp_run_tail_step(
     uint32_t entry,
     SrGuestInterpFault *fault) {
     int exec_previous = sr_exec_enter(SR_EXEC_TIER_INTERP);
-    sr_exec_interp_entry(entry);
+    unsigned previous_run = sr_exec_interp_entry(entry);
     if (sr_perf_enabled) sr_perf_interp_begin(entry);
     SrGuestInterpResult result = sr_guest_interp_run_internal(s, entry, NULL, 1, fault);
     if (sr_perf_enabled) sr_perf_interp_end(s->pc, (int)result);
     sr_exec_interp_exit(result == SR_GUEST_INTERP_AOT_HANDOFF || result == SR_GUEST_INTERP_CALL_RETURN,
-                        result == SR_GUEST_INTERP_CALL_RETURN);
+                        result == SR_GUEST_INTERP_CALL_RETURN, previous_run);
     sr_exec_leave(exec_previous);
     return result;
 }
@@ -2309,12 +2309,12 @@ SrGuestInterpResult sr_guest_interp_run_with_boundary(
     const SrGuestInterpCallBoundary *boundary,
     SrGuestInterpFault *fault) {
     int exec_previous = sr_exec_enter(SR_EXEC_TIER_INTERP);
-    sr_exec_interp_entry(entry);
+    unsigned previous_run = sr_exec_interp_entry(entry);
     if (sr_perf_enabled) sr_perf_interp_begin(entry);
     SrGuestInterpResult result = sr_guest_interp_run_internal(s, entry, boundary, 0, fault);
     if (sr_perf_enabled) sr_perf_interp_end(s->pc, (int)result);
     sr_exec_interp_exit(result == SR_GUEST_INTERP_AOT_HANDOFF || result == SR_GUEST_INTERP_CALL_RETURN,
-                        result == SR_GUEST_INTERP_CALL_RETURN);
+                        result == SR_GUEST_INTERP_CALL_RETURN, previous_run);
     sr_exec_leave(exec_previous);
     return result;
 }

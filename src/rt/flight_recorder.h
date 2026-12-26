@@ -329,6 +329,11 @@ int sr_watch_last_hit(SrWatchHit *out);
 /* The scheduler registers its current-thread uid query here (sched_init). */
 typedef uint32_t (*SrWatchThreadSource)(void);
 void sr_watch_set_thread_source(SrWatchThreadSource source);
+/* Moves an armed SR_WATCH to another range (SR_DEBUG_COMMANDS, #2809). Returns 1, 0 when no
+ * watch is armed, -1 when the range is empty or leaves the 32-bit address space, or -2 when the
+ * SR_FLIGHT watch class records it, because a bundle names one range for all its events. The
+ * watch stays where it was unless the result is 1. */
+int sr_watch_repoint(uint32_t addr, uint32_t length);
 
 void sr_flight_init(void);
 /* The runtime build identity this binary was compiled with (SR_BUILD_ID, the source commit),
@@ -438,6 +443,10 @@ static inline int sr_watch_covers(uint32_t addr, uint32_t width) {
     return 0;
 }
 static inline uint64_t sr_watch_match_count(void) { return 0u; }
+static inline int sr_watch_repoint(uint32_t addr, uint32_t length) {
+    (void)addr; (void)length;
+    return 0;
+}
 static inline int sr_watch_last_hit(SrWatchHit *out) { (void)out; return 0; }
 typedef uint32_t (*SrWatchThreadSource)(void);
 static inline void sr_watch_set_thread_source(SrWatchThreadSource source) { (void)source; }

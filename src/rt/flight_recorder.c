@@ -815,6 +815,16 @@ int sr_flight_replay_divergence(SrFlightMark *at) {
     return SR_FLIGHT_DIVERGENCE_FROZE;
 }
 
+int sr_watch_repoint(uint32_t addr, uint32_t length) {
+    if (!g_sr_watch_enabled) return 0;
+    if (length == 0u || (uint64_t)addr + length > UINT32_MAX + 1ULL) return -1;
+    if (s_flight_classes & SR_FLIGHT_CLASS_WATCH) return -2;
+    s_watch_start = addr;
+    s_watch_end = s_watch_start + length;
+    fprintf(stderr, "SR_WATCH: armed addr=0x%08" PRIx32 " len=0x%" PRIx32 "\n", addr, length);
+    return 1;
+}
+
 /* Watch class (schema 7): a store inside the SR_WATCH range becomes a watch-change event when
  * it changes a byte the shadow knows, or covers a byte it has not seen yet. Bytes past the
  * 32-bit value of a wider store are unknown, so they count as changed. */

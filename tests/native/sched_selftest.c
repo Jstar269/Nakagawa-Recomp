@@ -295,8 +295,10 @@ void sr_perf_guest_idle_wait(uint64_t started_ns) { (void)started_ns; }
 int sr_exec_tier;
 uint64_t sr_exec_interp_instructions;
 void sr_exec_tier_switch(int tier) { sr_exec_tier = tier; }
-void sr_exec_interp_entry(uint32_t entry_pc) { (void)entry_pc; }
-void sr_exec_interp_exit(int returned_to_aot, int call_return) { (void)returned_to_aot; (void)call_return; }
+unsigned sr_exec_interp_entry(uint32_t entry_pc) { (void)entry_pc; return 0u; }
+void sr_exec_interp_exit(int returned_to_aot, int call_return, unsigned previous_run) {
+    (void)returned_to_aot; (void)call_return; (void)previous_run;
+}
 void sr_exec_slice_begin(int tier) { sr_exec_tier = tier; }
 int sr_exec_slice_end(void) { int tier = sr_exec_tier; sr_exec_tier = 0; return tier; }
 uint64_t sr_exec_now_ns(void) { return 0; }
