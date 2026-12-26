@@ -2311,7 +2311,7 @@ still applies, and the option never changes vertex data or rendering.
 
 `SR_FLIGHT=<classes>;<limit>` retains the last `<limit>` (at most 4096) structured events of the
 named classes (`hle`, `unsupported`, `sched`, `prx`, `fault`, `fatal`, `media`, `ge`, `present`,
-`watch`) and writes a bundle to `SR_FLIGHT_OUTPUT` (default `flight-recorder.json`). The schema is
+`watch`, `service`) and writes a bundle to `SR_FLIGHT_OUTPUT` (default `flight-recorder.json`). The schema is
 `assets/flight_recorder_schema.json`; `tools/flight_diff.py` validates and compares bundles. A build
 with `NAN_TRAP=1` also records each `SR_NAN_TRAP` origin into the `fault` class (see the NaN section).
 
@@ -2372,7 +2372,7 @@ no handler), because those keep their own trigger.
 
 | Spec | Fires at |
 | --- | --- |
-| `pc:ADDR` | The first event whose guest pc is `ADDR`: an HLE import call site (not its return address), a named refusal, a GE list dequeue call site, an LLE exception entry, a NaN origin or a watch change. |
+| `pc:ADDR` | The first event whose guest pc is `ADDR`: an HLE import call site (not its return address), a named refusal, a GE list dequeue call site, an LLE exception entry, a NaN origin, a watch change or a service entry. |
 | `ge-draw:N` | The `N`th GE draw (class `ge`, kind 25). Needs the `ge` class. |
 | `watch` | The first watch change (below). Needs the `watch` class. |
 | `checkpoint:KIND:N:AFTER` | The `N`th event of kind `KIND`, then `AFTER` more events. `AFTER` must be below the limit, so the ring keeps `limit - 1 - AFTER` events before the checkpoint. Fatal kinds (11 to 17) are refused because they end the record on their own. |
@@ -2408,6 +2408,51 @@ the freeze. With `SR_FLIGHT_TRIGGER` unset no mode is armed.
 $env:SR_FLIGHT = 'hle,sched,ge;1024'; $env:SR_FLIGHT_TRIGGER = 'pc:0x08804010'
 $env:SR_FLIGHT = 'sched;256'; $env:SR_FLIGHT_TRIGGER = 'checkpoint:3:500:64'   # 500th pick, 64 after
 $env:SR_WATCH = '0x08a00000:4'; $env:SR_FLIGHT = 'watch,hle;256'; $env:SR_FLIGHT_TRIGGER = 'watch'
+```
+
+### Service records (`service` class, #5330)
+
+The `hle` class keeps one record for an import and fills in its return value there. The `service`
+class records the life of each import as separate events, in the order they happened, so a run that
+stalls shows which call its thread is in and what that call waits for. It covers the imports that the
+runtime's `sr_syscall` serves.
+
+| Kind | Name | `arg3` |
+| --- | --- | --- |
+| 32 | `service-entry` | The pc of the call site. |
+| 33 | `service-wait` | The object the calling thread now waits on. 0 for a delay. |
+| 34 | `service-wait-end` | Bits 30-31: 1 another thread or a handler ended the wait, 2 its time ran out, 0 neither (a callback was due, for example). Bits 0-29: the guest microseconds waited. |
+| 35 | `service-return` | The returned value. |
+| 36 | `service-thread-end` | The thread that ended the caller inside the call: the caller itself when it exited, another thread when that one terminated it, 0 for none. The call never returns. |
+
+In each, `arg0` is the NID, `arg1` the calling thread and `arg2` the call's number. The caller is taken
+once, at the entry. A callback that runs inside the call has calls of its own, and a thread that runs
+while the call waits never changes the call's label. A return with no wait before it answered at once:
+for an asynchronous call such as `sceIoReadAsync` it does not say that the operation is finished. No
+event of this class records when such an operation finishes; the entry and waits of the call that
+collects it (`sceIoWaitAsync`) do.
+
+`SR_FLIGHT_SERVICE=0x6d212bac,0x4e3a1105` limits the class to the imports it names, 16 at most. A wait inside an import
+the list leaves out belongs to no call. A malformed list, or one without the `service` class,
+disables the recorder and says why.
+
+The `services` block counts `calls` (entries), `open` (calls that neither returned nor ended with their
+thread) and `dropped` (service events the ring overwrote). `recorder.service_filter` holds the list. A
+bundle with this class has schema version 8; every other bundle stays version 7 with the bytes it had.
+The events are numbers only: no argument register, no guest text and no path.
+
+`--services` prints one bundle, then its open calls and its gaps (calls whose entry was dropped):
+
+```powershell
+$env:SR_FLIGHT = 'service;1024'; $env:SR_FLIGHT_SERVICE = '0x6d212bac'
+python tools/flight_diff.py --services flight-recorder.json
+```
+
+```text
+       1 service-entry    sceKernelWaitSemaCB nid=0x6d212bac call=1 uid=0x113 pc=0x08804010
+       2 service-wait     sceKernelWaitSemaCB nid=0x6d212bac call=1 uid=0x113 object=0x115
+services: calls=1 open=1 dropped=0
+open: call=1 sceKernelWaitSemaCB uid=0x113: waiting on object 0x115 since event 2
 ```
 
 ### Disabled-recorder overhead (#320)
@@ -2495,6 +2540,45 @@ the `prims` interval bounds the whole list, 1024 draws included, at +4.0 us (und
 under 4 ns a draw. The measurement bounds the cost on the draw path; it does not measure the Vulkan
 backend, which has no recorder site. Timings from a shared desktop host move between runs, so repeat
 the target rather than reading one run as a figure.
+
+#### The import boundary and generated code (#5331)
+
+Release generated code makes no call for a diagnostic that is off. The per-instruction trace hooks
+compile to nothing, a yield point tests the profiler's flag in place, and a store tests one armed
+word in place. The C and LLVM backends expand the same macros.
+
+`sr_syscall` did make such calls. For every import it called the recorder, and the thread query for
+its arguments, only for the recorder to find itself disarmed. It now tests `sr_flight_armed()` first,
+one load of the armed classes. The test stands where the call stood, so a class that is armed or
+disarmed inside a handler counts from the next import on.
+
+Measured on Linux with gcc 13 at `-O2`: `sceKernelGetThreadId` 6 million times through `sr_syscall`,
+recorder disarmed. The instruction counts (callgrind) repeat exactly:
+
+| `sr_syscall` | Instructions for each import |
+| --- | --- |
+| Recorder called unguarded | 826 |
+| Guarded by `sr_flight_armed()` | 779 |
+| The same with the service class (#5330) built in | 783 |
+| No recorder call at all | 771 |
+
+In time this is about 3 ns of a 65 to 75 ns import (20 interleaved runs, hot functions aligned to 64
+bytes), less than the spread between runs. With the compiler's own alignment the guarded build even
+timed slower, so a wall-clock reading alone shows only code layout here. No visible change in a game
+is expected or claimed.
+
+Matched runs with the recorder on, ring full (limit 256), one binary, the runtime at `-O2`, gcc 13. The
+binary is the thread selftest's, whose import runs more instructions than a player's (2396 with the
+recorder off), so read only the difference:
+
+| Armed classes | Instructions added to each import |
+| --- | --- |
+| `hle` | 241 |
+| `service` | 377 |
+| `hle,service` | 556 |
+
+Nine interleaved runs of 3 million imports did not separate these from the recorder off: the spread
+within one setting was wider than the difference between settings.
 
 ## Fatal host-invariant stops (`abort()`)
 
@@ -3074,6 +3158,10 @@ retail title is private: keep it out of the repository and every upload.
    Limits: the probe runs only while the GUI is on and its first probe is at
    vblank 300, so a run shorter than that whose first frame was black has no `first_content` event and still
    fails as `frame-content-unvalidated`. A game that stays dark for the whole capture fails the same way.
+7. The shared event writer (`nk_shared_boot_event_vwrite`) writes each `BOOT_EVENT` line, its
+   `t_ns=` field and its line end in one write, so another thread's or process's output cannot land inside it. An event
+   longer than 1023 bytes is not cut: the line is then
+   `BOOT_EVENT phase=event_not_written reason=too_long bytes=<n> limit=1023 event=<its first 96 bytes>`.
 
 ### Crash on startup
 
