@@ -1229,6 +1229,7 @@ static unsigned long s_cnt_wing = 0, s_cnt_wing_drop = 0;
 
 static int s_log = 0;
 static int s_stats = 0;
+static int s_stats_texcache = 0;           /* SR_GPU_STATS=2: ge.c counts what the PSP's texture cache would hold */
 static int s_tex_shadow_enabled = 1;
 static size_t s_tex_shadow_bytes;
 static unsigned long s_cnt_submit = 0, s_cnt_tri = 0, s_cnt_spr = 0, s_cnt_line = 0, s_cnt_point = 0;
@@ -4249,6 +4250,12 @@ static void stats_emit(int final) {
             (unsigned long long)sr_movie_dropped(), final);
     char depth[512];
     if (depth_readbacks_line(depth, sizeof depth)) fprintf(stderr, "%s final=%d\n", depth, final);
+    if (s_stats_texcache) {
+        GeTexcacheCounts n;
+        ge_texcache_counts(&n);
+        fprintf(stderr, "GEGPU texcache: prims=%llu held=%llu old_ram=%llu old_vram=%llu texflush=%llu final=%d\n", n.prims, n.held,
+                n.old_ram, n.old_vram, n.flushes, final);
+    }
 }
 
 static void stats_tick(void) { stats_emit(0); }
@@ -13756,6 +13763,8 @@ static int gegpu_init_parts(void) {
         s_log = (lg && lg[0] && strcmp(lg, "0") != 0) ? 1 : 0;
         const char *st = getenv("SR_GPU_STATS");
         s_stats = s_log || (st && st[0] && strcmp(st, "0") != 0);
+        s_stats_texcache = st && strcmp(st, "2") == 0;
+        if (s_stats_texcache) ge_texcache_count_enable(1);
         const char *cpu_profile = getenv("SR_GPU_CPU_PROFILE");
         s_cpu_profile = cpu_profile && cpu_profile[0] && strcmp(cpu_profile, "0") != 0;
         const char *shadow_disable = getenv("SR_GPU_TEX_SHADOW_DISABLE");

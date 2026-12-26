@@ -2735,6 +2735,106 @@ static void test_ge_sprite_transform_corners(void) {
  * high, is written in place on the frame, and its wing pass draws only the left wing: canvas
  * columns 0 to WIDE_D - 1 take its colour and keep their alpha, and guest VRAM must equal what
  * Fill off leaves, beyond the sprite's 32 columns too. */
+/* The counted texture cache (SR_GPU_STATS=2; ge.c's texcache_*) against PSP-GE-TEXCACHE-001's cells, a PSP-3000's answers:
+ * a page is read, its texels are written anew, one thing or nothing is done, and it is read again in another list. A cell
+ * whose second read showed an old texel on the PSP must count one, and any other none. */
+#define TXC_TEX 0x08700000u
+#define TXC_OTHER 0x08740000u
+#define TXC_VTEX 0x04124000u
+static void txc_sprite(uint32_t u, uint32_t v, uint32_t w, uint32_t h, uint32_t y) {
+    const float f[10] = { (float)u, (float)v, 0.0f, (float)y, 0.0f, (float)(u + w), (float)(v + h), (float)w, (float)(y + h), 0.0f };
+    memcpy(SR_HOST(s_wide_vc), f, sizeof f);
+    W(0x1E, 1u); W(0x12, 0x00800183u); W(0x10, (s_wide_vc >> 8) & 0x000F0000u);
+    W(0x01, s_wide_vc & 0x00FFFFFFu); W(0x04, (6u << 16) | 2u);
+    s_wide_vc += (uint32_t)sizeof f;
+}
+static void txc_flat(uint32_t w, uint32_t h) {
+    const uint32_t at = s_wide_vc;
+    wide_vtx(0xFF00C000u, 0.0f, 0.0f);
+    wide_vtx(0xFF00C000u, (float)w, (float)h);
+    W(0x1E, 0u); W(0x12, (7u << 2) | (3u << 7) | (1u << 23)); W(0x10, (at >> 8) & 0x000F0000u);
+    W(0x01, at & 0x00FFFFFFu); W(0x04, (6u << 16) | 2u);
+}
+static void txc_bind(uint32_t at, uint32_t w, uint32_t h, uint32_t bufw, uint32_t fmt) {
+    uint32_t lw = 0, lh = 0;
+    while ((1u << lw) < w) lw++;
+    while ((1u << lh) < h) lh++;
+    W(0xA0, at & 0x00FFFFFFu); W(0xA8, ((at >> 8) & 0x000F0000u) | bufw); W(0xB8, lh << 8 | lw); W(0xC3, fmt);
+}
+static void txc_target(uint32_t at, uint32_t stride) {
+    W(0x9C, at & 0x00FFFFFFu); W(0x9D, stride); W(0xD2, 3u);
+}
+static void txc_run(void) {
+    W(0x0F, 0u); W(0x0C, 0u);
+    expect(ge_run_list(LIST_WIDE, 0) == 0, "texcache_counts", "a list did not reach END");
+    s_pc = LIST_WIDE;
+    s_wide_vc = WIDE_VERTS;
+}
+static void test_ge_texcache_counts(void) {
+    enum { BARE, FLUSH, SYNC, ADDR, OTHERS };
+    enum { STORE, DRAWN, COPIED };
+    static const struct { const char *name; uint8_t vram, how, x, kib, t8, one, cold; uint16_t w, h; uint8_t old; } cell[] = {
+        { "ram-next-bare", 0, STORE, BARE, 0, 0, 0, 0, 32, 32, 1 }, { "ram-next-flush", 0, STORE, FLUSH, 0, 0, 0, 0, 32, 32, 0 },
+        { "ram-next-sync", 0, STORE, SYNC, 0, 0, 0, 0, 32, 32, 1 }, { "ram-next-addr", 0, STORE, ADDR, 0, 0, 0, 0, 32, 32, 1 },
+        { "ram-next-o1", 0, STORE, OTHERS, 1, 0, 0, 0, 32, 32, 1 }, { "ram-next-o8", 0, STORE, OTHERS, 8, 0, 0, 0, 32, 32, 1 },
+        { "ram-next-o16", 0, STORE, OTHERS, 16, 0, 0, 0, 32, 32, 0 }, { "k1-o8", 0, STORE, OTHERS, 8, 0, 0, 0, 16, 16, 1 },
+        { "k1-o16", 0, STORE, OTHERS, 16, 0, 0, 0, 16, 16, 0 }, { "big-ram-next-bare", 0, STORE, BARE, 0, 0, 0, 0, 128, 64, 0 },
+        { "line-one", 0, STORE, BARE, 0, 0, 1, 0, 32, 32, 1 }, { "t8-next-bare", 0, STORE, BARE, 0, 1, 0, 0, 32, 32, 1 },
+        { "t8-next-flush", 0, STORE, FLUSH, 0, 1, 0, 0, 32, 32, 0 },
+        { "vram-next-bare", 1, STORE, BARE, 0, 0, 0, 0, 32, 32, 1 }, { "vram-next-flush", 1, STORE, FLUSH, 0, 0, 0, 0, 32, 32, 0 },
+        { "vram-next-o16", 1, STORE, OTHERS, 16, 0, 0, 0, 32, 32, 0 },
+        { "rtt-next-bare", 1, DRAWN, BARE, 0, 0, 0, 0, 32, 16, 1 }, { "rtt-next-flush", 1, DRAWN, FLUSH, 0, 0, 0, 0, 32, 16, 0 },
+        { "over-cold-next-bare", 1, DRAWN, BARE, 0, 0, 0, 1, 32, 16, 0 },
+        { "xfer-next-bare", 1, COPIED, BARE, 0, 0, 0, 0, 32, 16, 1 }, { "xfer-next-flush", 1, COPIED, FLUSH, 0, 0, 0, 0, 32, 16, 0 },
+    };
+    s_pc = LIST_WIDE;
+    s_wide_vc = WIDE_VERTS;
+    for (size_t i = 0; i < sizeof cell / sizeof cell[0]; i++) {
+        const uint32_t at = cell[i].vram ? TXC_VTEX : TXC_TEX, bufw = cell[i].w < 64u && cell[i].vram ? 64u : cell[i].w;
+        const uint32_t fmt = cell[i].t8 ? 5u : 3u, bytes = bufw * 64u * 4u;
+        GeTexcacheCounts a, b;
+        memset(SR_HOST(at), 0x31, bytes);
+        ge_texcache_count_enable(1);
+        W(0x13, 0u);
+        for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);
+        W(0xD3, 0u); W(0xD4, 0u); W(0xD5, (255u << 10) | 127u); W(0xC0, 0u); W(0xC2, 0u); W(0xC6, 0u); W(0xC7, 0x101u); W(0xC8, 0u);
+        W(0xC9, 0x103u); W(0xE8, 0u); W(0xE9, 0u); W(0xE7, 1u);
+        txc_target(0x04100000u, 128u);
+        txc_bind(at, cell[i].w, cell[i].h, bufw, fmt);
+        W(0xCB, 0u);
+        if (!cell[i].cold) txc_sprite(cell[i].one ? 5u : 0u, cell[i].one ? 3u : 0u, cell[i].one ? 1u : cell[i].w, cell[i].one ? 1u : cell[i].h, 0u);
+        txc_run();
+        if (cell[i].how == STORE) {
+            memset(SR_HOST(at), 0x62, bytes);
+            if (cell[i].vram) sr_gpu_vram_dirty(at, bytes);
+        } else if (cell[i].how == DRAWN) {
+            txc_target(at, 64u);
+            txc_flat(64u, 64u);
+            txc_target(0x04100000u, 128u);
+        } else {
+            W(0xB2, TXC_OTHER & 0x00FFFFF0u); W(0xB3, ((TXC_OTHER >> 8) & 0x00FF0000u) | 64u);
+            W(0xB4, at & 0x00FFFFF0u); W(0xB5, ((at >> 8) & 0x00FF0000u) | 64u);
+            W(0xEB, 0u); W(0xEC, 0u); W(0xEE, 63u | (63u << 10)); W(0xEA, 1u);
+        }
+        if (cell[i].x == FLUSH) W(0xCB, 0u);
+        if (cell[i].x == SYNC) W(0xCC, 0u);
+        if (cell[i].x == OTHERS) {
+            txc_bind(TXC_OTHER, 32u, 8u * cell[i].kib, 32u, 3u);
+            txc_sprite(0u, 0u, 32u, 8u * cell[i].kib, 128u);
+        }
+        if (cell[i].x == OTHERS || cell[i].x == ADDR) txc_bind(at, cell[i].w, cell[i].h, bufw, fmt);
+        ge_texcache_counts(&a);
+        txc_sprite(0u, 0u, cell[i].w, cell[i].h, 64u);
+        txc_run();
+        ge_texcache_counts(&b);
+        char what[96];
+        const unsigned long long old = (b.old_ram - a.old_ram) + (b.old_vram - a.old_vram);
+        snprintf(what, sizeof what, "%s: %llu PRIMs with old texels, a PSP shows %s", cell[i].name, old, cell[i].old ? "some" : "none");
+        expect(old == cell[i].old && (cell[i].vram ? b.old_ram == a.old_ram : b.old_vram == a.old_vram), "texcache_counts", what);
+    }
+    ge_texcache_count_enable(0);
+}
+
 static void test_ge_wide_rgb_clear(void) {
     const char *scenario = "wide_rgb_clear";
     const uint32_t through = (7u << 2) | (3u << 7) | (1u << 23);
@@ -8055,6 +8155,7 @@ int main(int argc, char **argv) {
     test_ge_wide_strips();
     test_ge_sprite_transform_corners();
     test_ge_wide_rgb_clear();
+    test_ge_texcache_counts();
     test_ge_wide_raster_timing();
     test_ge_raster_stride_bounds();
     test_ge_corner_cells();

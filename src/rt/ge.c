@@ -897,7 +897,10 @@ uint32_t ge_state_serial(void) { return s_ge_state_serial; }
 void ge_state_note_external_write(void) { s_ge_state_serial++; }
 static uint32_t s_ge_run_serial;
 uint32_t ge_run_serial(void) { return s_ge_run_serial; }
+static int s_texcache_vram;
+static void texcache_written(uint32_t base, uint32_t row, uint32_t bpp, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1);
 void sr_gpu_vram_dirty(uint32_t addr, uint32_t bytes) {
+    if (s_texcache_vram && bytes) texcache_written(SR_PHYS(addr), bytes, 1u, 0u, 0u, bytes, 1u);
     if (s_gpu && s_gpu->vram_dirty) s_gpu->vram_dirty(addr, bytes);
 }
 
@@ -4514,6 +4517,167 @@ static void ge_time_transfer(uint32_t src, uint64_t bytes) {
     s_ge_run_clk += (edram ? GE_T_XFER_EDRAM_CLK : GE_T_XFER_RAM_CLK) * (double)bytes;
 }
 
+/* ---- the PSP's texture cache, counted (SR_GPU_STATS=2, #5676, #3311) ------------------------
+ * Neither renderer has the PSP's texture cache: a draw reads what memory holds. A PSP-3000 shows the texels it read
+ * before until a TEXFLUSH, or until it read enough others (PSP-GE-TEXCACHE-001). These counts say how often a title
+ * draws where the two could differ; no picture depends on them. The model: 128 lines of 16 bytes by 8 rows, the one read
+ * longest ago leaves first. The probe's cells allow 12 to 16 KiB of lines; this takes 16, the most.
+ * Each primitive counts as reading the whole box of its texture coordinates, scissored parts included, so the
+ * counts are upper bounds: a title with no old texel here shows none on a PSP. Not in it: mip levels
+ * other than the first, depth written over a texture, and the same bytes read with another width or format. */
+#define TEXCACHE_LINES 128
+typedef struct {
+    uint32_t at, step;                     /* the line's first byte, and from one of its 8 rows to the next */
+    uint64_t used;                         /* 0: empty */
+    int vram, old;                         /* `old`: VRAM was written over since the line was read */
+    uint8_t bytes[128];                    /* main RAM's as they were read */
+} TexcacheLine;
+static TexcacheLine s_texcache[TEXCACHE_LINES];
+static uint64_t s_texcache_clock;
+static int s_texcache_on;                  /* s_texcache_vram, above: lines of VRAM held */
+static GeTexcacheCounts s_texcache_n;
+static int s_texcache_prim_held, s_texcache_prim_ram, s_texcache_prim_vram;
+
+static void texcache_flush(void) {
+    for (int i = 0; i < TEXCACHE_LINES; i++) s_texcache[i].used = 0;
+    s_texcache_vram = 0;
+}
+
+/* Add the flags of the PRIM that ended, and start the next. */
+static void texcache_prim(int textured) {
+    s_texcache_n.held += s_texcache_prim_held != 0;
+    s_texcache_n.old_ram += s_texcache_prim_ram != 0;
+    s_texcache_n.old_vram += s_texcache_prim_vram != 0;
+    s_texcache_prim_held = s_texcache_prim_ram = s_texcache_prim_vram = 0;
+    s_texcache_n.prims += textured != 0;
+}
+
+void ge_texcache_count_enable(int on) {
+    s_texcache_on = on != 0;
+    texcache_flush();
+    s_texcache_prim_held = s_texcache_prim_ram = s_texcache_prim_vram = 0;
+    memset(&s_texcache_n, 0, sizeof s_texcache_n);
+}
+
+void ge_texcache_counts(GeTexcacheCounts *out) {
+    texcache_prim(0);
+    *out = s_texcache_n;
+}
+
+/* Name the first few textures that a PSP would show old. */
+static void texcache_name(int vram) {
+    static uint32_t named[16];
+    static unsigned n;
+    for (unsigned i = 0; i < n; i++) if (named[i] == ge.tex_addr) return;
+    if (n == sizeof named / sizeof named[0]) return;
+    named[n++] = ge.tex_addr;
+    fprintf(stderr, "GE texcache: the texture at 0x%08" PRIx32 " (%dx%d, format %" PRIu32 ") was %s and drawn with no TEXFLUSH: "
+            "a PSP can show its old texels\n", ge.tex_addr, ge.tex_w, ge.tex_h, ge.tex_fmt,
+            vram ? "drawn, copied or written over in VRAM" : "rewritten in main RAM");
+}
+
+/* The GE or the CPU wrote the box [x0, x1) x [y0, y1) of a picture at `base`: lines of VRAM in it are old from now on. */
+static void texcache_written(uint32_t base, uint32_t row, uint32_t bpp, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    const uint64_t lo = base + (uint64_t)y0 * row + (uint64_t)x0 * bpp, hi = base + (uint64_t)(y1 - 1u) * row + (uint64_t)x1 * bpp;
+    for (int i = 0; s_texcache_vram && row && i < TEXCACHE_LINES; i++) {
+        TexcacheLine *l = &s_texcache[i];
+        if (!l->used || !l->vram || l->old || l->at >= hi || l->at + 7ull * l->step + 16u <= lo) continue;
+        for (uint32_t y = 0; y < 8u && !l->old; y++) {
+            const uint64_t a = l->at + (uint64_t)y * l->step, b = a + 16u;
+            if (a >= hi || b <= lo) continue;
+            const uint64_t first = a > base ? (a - base) / row : 0u, last = (b - 1u - base) / row;
+            for (uint64_t r = first < y0 ? y0 : first; r <= last && r < y1; r++)
+                if (a < base + r * row + (uint64_t)x1 * bpp && b > base + r * row + (uint64_t)x0 * bpp) l->old = 1;
+        }
+    }
+}
+
+/* The primitive reads the line at `at`. */
+static void texcache_read(uint32_t at, uint32_t step, int vram) {
+    TexcacheLine *l = NULL, *oldest = &s_texcache[0];
+    const uint8_t *now = vram ? NULL : ge_ram_span(at, 7u * step + 16u);
+    for (int i = 0; i < TEXCACHE_LINES && !l; i++) {
+        TexcacheLine *e = &s_texcache[i];
+        if (e->used && e->at == at && e->step == step) l = e;
+        else if (e->used < oldest->used) oldest = e;
+    }
+    if (l) {
+        int old = l->old;
+        for (uint32_t y = 0; now && !old && y < 8u; y++) old = memcmp(l->bytes + y * 16u, now + y * step, 16u) != 0;
+        s_texcache_prim_held = 1;
+        if (old) {
+            if (vram) s_texcache_prim_vram = 1; else s_texcache_prim_ram = 1;
+            texcache_name(vram);
+        }
+    } else {
+        l = oldest;
+        if (l->used) s_texcache_vram -= l->vram;
+        l->at = at; l->step = step; l->vram = vram; l->old = 0;
+        s_texcache_vram += vram;
+        for (uint32_t y = 0; y < 8u; y++) {
+            if (now) memcpy(l->bytes + y * 16u, now + y * step, 16u);
+            else memset(l->bytes + y * 16u, 0, 16u);
+        }
+    }
+    l->used = ++s_texcache_clock;
+}
+
+/* The texel range [lo, hi] of one axis, of `size` texels: wrapped or clamped into it. */
+static void texcache_axis(float lo, float hi, int size, int clamp, int *a, int *b) {
+    const float top = (float)(size - 1);
+    if (!clamp && (lo < 0.0f || hi > top)) { lo = 0.0f; hi = top; }
+    *a = (int)(lo < 0.0f ? 0.0f : lo > top ? top : lo);
+    *b = (int)(hi < 0.0f ? 0.0f : hi > top ? top : hi);
+}
+
+/* A primitive of `n` corners is about to be drawn: it reads its texture's lines, and then writes over lines in VRAM. */
+static void texcache_draw(const Vtx *const *v, int n, int persp) {
+    static const uint8_t bits_of[16] = { 16, 16, 16, 32, 4, 8, 16, 32, 4, 8, 8, 8, 8, 8, 8, 8 };
+    float u0 = 0, u1 = 0, v0 = 0, v1 = 0, x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+    for (int i = 0; i < n; i++) {
+        const float rw = persp && v[i]->rw != 0.0f ? v[i]->rw : 1.0f, u = floorf(v[i]->u / rw), t = floorf(v[i]->v / rw);
+        if (!i || u < u0) u0 = u;
+        if (!i || u > u1) u1 = u;
+        if (!i || t < v0) v0 = t;
+        if (!i || t > v1) v1 = t;
+        if (!i || v[i]->x < x0) x0 = v[i]->x;
+        if (!i || v[i]->x > x1) x1 = v[i]->x;
+        if (!i || v[i]->y < y0) y0 = v[i]->y;
+        if (!i || v[i]->y > y1) y1 = v[i]->y;
+    }
+    int cx0, cy0, cx1, cy1;
+    ge_time_scissor(&cx0, &cy0, &cx1, &cy1);
+    if (!(x1 >= (float)cx0 && x0 <= (float)cx1 && y1 >= (float)cy0 && y0 <= (float)cy1)) return;   /* draws nothing */
+    if (n == 3 && ge.cull_enable && !ge.clear &&
+        (v[1]->x - v[0]->x) * (v[2]->y - v[0]->y) - (v[2]->x - v[0]->x) * (v[1]->y - v[0]->y) < 0.0f) return;
+    if (ge.tex_enable && !ge.clear && ge.tex_w > 0 && ge.tex_h > 0) {
+        const uint32_t fmt = ge.tex_fmt & 15u, bits = bits_of[fmt], dxt = fmt >= 8u;
+        const uint32_t pitch = ge_tex_row_bytes(ge.tex_bufw ? ge.tex_bufw : (uint32_t)ge.tex_w, bits) * (dxt ? 4u : 1u);
+        const uint32_t phys = SR_PHYS(ge.tex_addr), vram = phys >= 0x04000000u && phys < 0x04800000u;
+        /* The far corner's texel is not read by a sprite or triangle that ends on it; linear filtering reads one more each way. */
+        const float more = (ge.tex_filter & 0x101u) ? 1.0f : 0.0f;
+        int ua, ub, va, vb;
+        texcache_axis(u0 - more, (u1 > u0 ? u1 - 1.0f : u1) + more, ge.tex_w, (int)(ge.tex_wrap & 1u), &ua, &ub);
+        texcache_axis(v0 - more, (v1 > v0 ? v1 - 1.0f : v1) + more, ge.tex_h, (int)(ge.tex_wrap >> 8 & 1u), &va, &vb);
+        /* 16-byte columns and 8-row groups; a row of blocks for a compressed texture. */
+        const uint32_t c0 = (dxt ? (uint32_t)ua / 4u * (bits * 2u) : (uint32_t)ua * bits / 8u) / 16u;
+        const uint32_t c1 = (dxt ? (uint32_t)ub / 4u * (bits * 2u) : (uint32_t)ub * bits / 8u) / 16u;
+        const uint32_t r0 = (uint32_t)va / (dxt ? 32u : 8u), r1 = (uint32_t)vb / (dxt ? 32u : 8u);
+        if ((uint64_t)(c1 - c0 + 1u) * (r1 - r0 + 1u) > TEXCACHE_LINES) texcache_flush();   /* it drops itself */
+        else
+            for (uint32_t r = r0; r <= r1; r++)
+                for (uint32_t c = c0; c <= c1; c++)
+                    texcache_read(phys + r * pitch * 8u + c * (ge.tex_swizzle ? 128u : 16u), ge.tex_swizzle ? 16u : pitch, (int)vram);
+    }
+    if (!s_texcache_vram) return;
+    /* The pixels of its box, which lie in VRAM. */
+    const int32_t px0 = x0 > (float)cx0 ? (int32_t)x0 : cx0, px1 = x1 < (float)cx1 ? (int32_t)ceilf(x1) - 1 : cx1;
+    const int32_t py0 = y0 > (float)cy0 ? (int32_t)y0 : cy0, py1 = y1 < (float)cy1 ? (int32_t)ceilf(y1) - 1 : cy1;
+    if (px1 >= px0 && py1 >= py0)
+        texcache_written(SR_PHYS(ge_fb_addr()), (ge.fbw ? ge.fbw : 512u) * ((ge.fbfmt & 3u) == 3u ? 4u : 2u),
+                         (ge.fbfmt & 3u) == 3u ? 4u : 2u, (uint32_t)px0, (uint32_t)py0, (uint32_t)px1 + 1u, (uint32_t)py1 + 1u);
+}
+
 static long long tri_corner16(float v, float rw) {
     if (s_raster_mutant == GE_RASTER_MUTANT_SNAP_HALF) return (long long)floorf(v * 16.0f + 0.5f);
     return (long long)ge_corner16(v, rw);
@@ -4525,6 +4689,7 @@ static void raster_tri(const Vtx *A, const Vtx *B, const Vtx *C, int persp) {
     if (vtx_nonfinite(A, B, C)) return;
     const int wing = s_wing != NULL;
     if (s_ge_timing_model && !wing) ge_time_tri(A, B, C);   /* before the GPU hook: both backends charge alike */
+    if (__builtin_expect(s_texcache_on, 0) && !wing) texcache_draw((const Vtx *const[]){ A, B, C }, 3, persp);
     if (!wing && (ge.ztest_enable || (ge.clear && (ge.clear_mode & 0x400u))) &&
         !ge_zbuf_prepare_current()) return;
     /* GPU capture seam: a registered backend takes the triangle (and reproduces culling,
@@ -6485,6 +6650,7 @@ static void fill_sprite(const Vtx *p0, const Vtx *p1, int persp) {
     if (vtx_nonfinite(p0, p1, NULL)) return;
     const int wing = s_wing != NULL;
     if (s_ge_timing_model && !wing) ge_time_sprite(p0, p1);
+    if (__builtin_expect(s_texcache_on, 0) && !wing) texcache_draw((const Vtx *const[]){ p0, p1 }, 2, persp);
     if (!wing && (ge.ztest_enable || (ge.clear && (ge.clear_mode & 0x400u))) &&
         !ge_zbuf_prepare_current()) return;
     /* Once per run, the first through-mode sprite whose corners lie off the pixel grid names the
@@ -7446,7 +7612,7 @@ static int tnl_nums_ok(const float *f, int n) {
 static int tnl_state_why(int type, const VFmt *vf) {
     if (type < 3 || type > 5 || vf->through || ge.clear) return GE_TNL_WHY_CLEAR;
     if (!ge.shade_gouraud) return GE_TNL_WHY_FLAT;
-    if (s_ge_timing_model || s_rtrace > 0 || s_primitive_profile > 0) return GE_TNL_WHY_DIAGNOSTIC;
+    if (s_ge_timing_model || s_texcache_on || s_rtrace > 0 || s_primitive_profile > 0) return GE_TNL_WHY_DIAGNOSTIC;
     if (ge.tex_enable && (ge.tex_map_mode & 3u) != 0u) return GE_TNL_WHY_TEXGEN;
     if (!tnl_nums_ok(ge.world, 12) || !tnl_nums_ok(ge.view, 12) || !tnl_nums_ok(ge.proj, 16))
         return GE_TNL_WHY_MATRIX_RANGE;
@@ -9629,6 +9795,7 @@ static void ge_block_transfer(uint32_t startdata) {
     ge_note_scanout_cpu_write(dst.first, dst.total_bytes);
     if (sr_perf_enabled) sr_perf_note_render(dst.first, dst.total_bytes);
     if (s_ge_timing_model) ge_time_transfer(srcBase, (uint64_t)w * h * bpp);
+    if (s_texcache_vram) texcache_written(SR_PHYS(dstBase), dst.row_pitch, bpp, dstX, dstY, dstX + w, dstY + h);
     /* The GPU-side blit addresses its images by the offset within the 2 MiB of VRAM, which is not
      * where a swizzled view puts the bytes: a transfer that touches one, even inside one swizzle
      * block, takes the copy below. */
@@ -9941,7 +10108,10 @@ static int ge_cmd_texture(uint32_t cmd, uint32_t data) {
             ge.tex_lod_bias = (float)(int8_t)(uint8_t)(data >> 16) / 16.0f;
             break;
         case GE_TEXLODSLOPE: ge.tex_lod_slope = decode_float24(data); break;
-        case GE_TEXFLUSH: case GE_TEXSYNC: break;         /* no texture cache to flush */
+        case GE_TEXFLUSH:                                 /* no texture cache to flush, but the counted one */
+            if (s_texcache_on) { texcache_flush(); s_texcache_n.flushes++; }
+            break;
+        case GE_TEXSYNC: break;
         case GE_LOADCLUT: {
             uint64_t profile_started = ge_cpu_profile_begin();
             /* Copy (data&0x3F) 32-byte blocks from clut_addr into internal CLUT RAM, like
@@ -10034,6 +10204,7 @@ static void ge_cmd_prim(uint32_t op, uint32_t prim_cmd, uint32_t list_addr, int 
             sr_flight_record(SR_FLIGHT_CLASS_GE, SR_FLIGHT_KIND_GE_DRAW,
                              list_addr, prim_cmd, (op >> 16) & 7u, op & 0xffffu);
         if (s_ge_timing_model) ge_time_prim_begin(op, 0);
+        if (s_texcache_on) texcache_prim(ge.tex_enable && !ge.clear);
         draw_prim(op, prim_index, list_addr, prim_cmd);
         s_ge_prim_vtx_share = 0.0;
         if (s_cpu_profile) {
@@ -10053,6 +10224,7 @@ static void ge_cmd_patch(uint32_t op, uint32_t cmd) {
                 (uint64_t)(op & 0xFFu) * (uint64_t)((op >> 8) & 0xFFu);
         }
         if (s_ge_timing_model) ge_time_prim_begin(op, 1);
+        if (s_texcache_on) texcache_prim(ge.tex_enable && !ge.clear);
         draw_patch(op, cmd == GE_SPLINE);
         s_ge_prim_vtx_share = 0.0;
         if (s_cpu_profile) s_cpu_profile_stats.primitive_commands++;

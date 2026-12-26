@@ -1206,6 +1206,17 @@ void      ge_state_note_external_write(void);
 /* Changes at each ge_run_list call, a resumed list's included. Guest code runs only between two
  * calls, so main RAM a consumer has read in this run has not been rewritten by the guest since. */
 uint32_t  ge_run_serial(void);
+
+/* What the PSP's texture cache would hold, counted and never used (SR_GPU_STATS=2; ge.c's texcache_*). */
+typedef struct {
+    unsigned long long prims;        /* textured PRIMs and patches */
+    unsigned long long held;         /* of them, with a texel that the cache still held */
+    unsigned long long old_ram;      /* of the held ones, with such a texel that main RAM no longer holds */
+    unsigned long long old_vram;     /* the same in VRAM: drawn or copied over, or written by the CPU */
+    unsigned long long flushes;      /* TEXFLUSH commands */
+} GeTexcacheCounts;
+void      ge_texcache_count_enable(int on);
+void      ge_texcache_counts(GeTexcacheCounts *out);
 uint16_t *ge_zbuf_ptr(void);        /* 272*512 entries, row stride = ge_zbuf_stride() */
 uint32_t  ge_zbuf_stride(void);
 /* Colour-target pixel accesses the GE made in place and through the guest accessors. */
