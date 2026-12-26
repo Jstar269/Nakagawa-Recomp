@@ -3827,6 +3827,17 @@ SAS_REV_SET_CELLS = (
 )
 SAS_REV_SET_STREAM_RECORDS = 640
 
+# sas-voice (226): one voice without an effect, in the same form, with a record of heights beside each cell.
+SAS_VOICE_CELLS = (
+    "vag-p1000", "vag-p0333", "vag-p0800", "vag-p0fff", "vag-p1001", "vag-p1800", "vag-p2a00", "vag-p3abc",
+    "vag-p4000", "pcm-p1000", "pcm-p0555", "pcm-p0c00", "pcm-p1800", "once-vag-p1000", "once-vag-p0555",
+    "once-vag-p1800", "once-pcm-p1000", "once-pcm-p0c00", "volume-odd", "volume-small", "volume-height",
+    "curve-bent", "curve-exp-attack", "curve-exp-falls", "curve-rise-exp-release", "curve-direct", "curve-p1",
+    "pause", "pause-flat", "pause-release", "off", "again-in-release", "again-at-once", "again-after-end",
+    "pitch", "volume", "sound-vag", "sound-pcm", "sound-over-pcm", "two-flat", "two-noise",
+)
+SAS_VOICE_STREAM_RECORDS = 832
+
 
 def _sas_rev_counts(case: str, cells: Sequence[str], stream_records: int) -> dict[str, int]:
     return {f"{case}-load": 4, **{f"{case}-{cell}": 16 for cell in cells},
@@ -3837,10 +3848,15 @@ _register_campaign_probe("sas-rev", "PSP-SAS-009", _sas_rev_counts("sas-rev", SA
 _register_campaign_probe(
     "sas-rev-set", "PSP-SAS-010", _sas_rev_counts("sas-rev-set", SAS_REV_SET_CELLS, SAS_REV_SET_STREAM_RECORDS)
 )
+_register_campaign_probe("sas-voice", "PSP-SAS-012", {
+    "sas-voice-load": 4,
+    **{f"sas-voice-{cell}{part}": count for cell in SAS_VOICE_CELLS for part, count in (("", 16), ("-h", 64))},
+    **{f"sas-voice-s{n:04d}": 64 for n in range(SAS_VOICE_STREAM_RECORDS)},
+})
 
 
 def sas_rev_frames(words: Sequence[int], start_bit: int, frames: int) -> list[tuple[int, int]]:
-    """Unpacks ``frames`` stereo frames from the sample stream of sas-rev or sas-rev-set (see run_sas_rev)."""
+    """Unpacks ``frames`` stereo frames from the sample stream of sas-rev, sas-rev-set or sas-voice (see run_sas_rev)."""
     bit = start_bit
 
     def take(count: int) -> int:

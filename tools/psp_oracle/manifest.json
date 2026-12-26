@@ -8781,6 +8781,22 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-SAS-012",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 226: one SAS voice sample by sample, at pitches between two samples, with volumes that round, with every envelope curve, and around a pause, a key-off, a second key-on, an end and a change of pitch, volume or sound. No hardware run is cited.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": ["__sceSasSetVoice", "__sceSasSetVoicePCM", "__sceSasSetNoise", "__sceSasSetVolume", "__sceSasSetPitch", "__sceSasSetPause", "__sceSasSetADSR", "__sceSasSetADSRmode", "__sceSasSetSL", "__sceSasSetSimpleADSR", "__sceSasSetKeyOn", "__sceSasSetKeyOff", "__sceSasGetEnvelopeHeight", "__sceSasCore"],
+      "diagnostic_case_ids": ["sas-voice"],
+      "case_ids": ["sas-voice-*"],
+      "invariant": "Synthetic VAG and PCM sounds and the library's own noise; the samples are recorded whole, packed without loss, and none is asserted as a PSP result.",
+      "issues": [1296, 5653],
+      "risk": "low; synthetic audio data and probe-owned buffers only; no wait, and no cell starts after 170 seconds",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-VCODEC-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",
