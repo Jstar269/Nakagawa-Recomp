@@ -8710,7 +8710,7 @@
       "hardware_evidence": "MEASURED",
       "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
       "evidence_cases": ["sas-rest-*"],
-      "measurement_note": "Measured by one PSP-3000 launch in the night of 2026-12-25 to 26 UTC (boot 382, game context) of commit 8b0da842ec60, case sas-rest: 234 of 234 records, all PASS. One console. __sceSasRevParam takes 0 to 127 for the delay (else 0x80420022) and the feedback (else 0x80420021); __sceSasSetOutputmode refuses 2 and -1 with 0x80420003. A VAG voice at pitch 0 is silent and goes on where it was when a pitch is set. Noise at the clock values 0 and 1 is silent for the 68 grains recorded and steps faster the higher the value; each of the effect types 0 to 8 gives echoes of its own. The values the runtime follows are in docs/HARDWARE_ORACLE.md under PSP-SAS-008.",
+      "measurement_note": "Measured by one PSP-3000 launch in the night of 2026-12-25 to 26 UTC (boot 382, game context) of commit 8b0da842ec60, case sas-rest: 234 of 234 records, all PASS. One console. __sceSasRevParam takes 0 to 127 for the delay (else 0x80420022) and the feedback (else 0x80420021); __sceSasSetOutputmode refuses 2 and -1 with 0x80420003. A VAG voice at pitch 0 is silent and goes on where it was when a pitch is set. Noise at the clock values 0 and 1 is silent for the 66 grains recorded and steps faster the higher the value; each of the effect types 0 to 8 gives echoes of its own. The values the runtime follows are in docs/HARDWARE_ORACLE.md under PSP-SAS-008.",
       "group": "audio",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
