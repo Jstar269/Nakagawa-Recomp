@@ -142,6 +142,19 @@ typedef struct PlayerUiInboxJob {
     unsigned file_serial;      /* the exported files unpacked before this check started */
 } PlayerUiInboxJob;
 
+/* Copy to a folder: the private ZIP, made and read back on a worker. */
+typedef struct {
+    SDL_Thread *thread;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancel;
+    SDL_AtomicInt percent;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    SDL_AtomicInt held;           /* the test's hold has begun */
+#endif
+    uint64_t done_bytes, total_bytes; /* the worker's */
+    PlayerSaveCopyWork work;
+} PlayerUiSaveCopyJob;
+
 struct PlayerUiNk {
     SDL_Window *window;     /* the launcher window: Settings reads its display's refresh rate */
     bool clock_held;        /* frames are drawn at held_clock_s, not the time of day (#2124) */
@@ -165,6 +178,7 @@ struct PlayerUiNk {
         uint64_t next_ms;             /* when to look at the inbox again */
         bool unreadable_logged;       /* the log has said that the inbox can't be read */
     } inbox_check;
+    PlayerUiSaveCopyJob *save_copy_job; /* the worker making a copy's ZIP, or NULL */
     NkUiViewport viewport;
     size_t library_page;
     int enhanced_tab;       /* session UI state; never serialized with player settings */
@@ -3800,23 +3814,80 @@ void player_ui_nk_save_copy_over(PlayerUiNk *player, const char *text, bool done
                                  : text[0] ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_NEUTRAL, text);
 }
 
+static bool player_ui_save_copy_step(void *context, uint64_t bytes) {
+    PlayerUiSaveCopyJob *job = (PlayerUiSaveCopyJob *)context;
+    job->done_bytes += bytes;
+    /* Each byte is read twice: into the ZIP, and out of it again. */
+    if (job->total_bytes > 0u && bytes > 0u)
+        SDL_SetAtomicInt(&job->percent, job->done_bytes >= job->total_bytes
+                                            ? 100 : (int)(job->done_bytes * 100u / job->total_bytes));
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    const char *hold = getenv("NK_UI_TEST_SAVES_HOLD_MS");
+    if (hold != NULL && bytes > 0u && !SDL_SetAtomicInt(&job->held, 1)) {
+        /* A slow drive, once the first block is read. */
+        const uint64_t end = SDL_GetTicks() + strtoul(hold, NULL, 10);
+        while (SDL_GetTicks() < end && !SDL_GetAtomicInt(&job->cancel)) SDL_Delay(1u);
+    }
+#endif
+    return SDL_GetAtomicInt(&job->cancel) == 0;
+}
+
+static int SDLCALL player_ui_save_copy_worker(void *userdata) {
+    PlayerUiSaveCopyJob *job = (PlayerUiSaveCopyJob *)userdata;
+    player_save_copy_work_run(&job->work);
+    SDL_SetAtomicInt(&job->done, 1);
+    return 0;
+}
+
+void player_ui_nk_update_save_copy(PlayerUiNk *player, PlayerApp *app, bool running) {
+    PlayerUiSaveCopyJob *job = player ? player->save_copy_job : NULL;
+    if (!job) return;
+    const bool held = running && player_ui_nk_holds_save_copy(player, app);
+    if (!held) SDL_SetAtomicInt(&job->cancel, 1);
+    if (!SDL_GetAtomicInt(&job->done) && running) return;
+    if (job->thread) SDL_WaitThread(job->thread, NULL);
+    player->save_copy_job = NULL;
+    const PlayerSavesResult result =
+        player_app_save_copy_finish(app, &job->work, SDL_GetAtomicInt(&job->cancel) == 0);
+    /* DONE: the card stays, and main.c asks the host for the folder. */
+    if (held && result != PLAYER_SAVES_DONE) {
+        const char *error = job->work.error;
+        player_ui_nk_save_copy_over(player, result == PLAYER_SAVES_STOPPED ? ""
+                                    : result == PLAYER_SAVES_NOTHING ? NK_UI_STR(ADAPTER_SAVES_NONE_TO_COPY)
+                                    : error[0] ? error : NK_UI_STR(ADAPTER_SAVES_COPY_ERROR), false);
+        if (result == PLAYER_SAVES_NOTHING) player->saves_status_kind = PLAYER_UI_NOTE_NEUTRAL;
+    }
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    printf("[PLAYER_UI_TEST] save_copy prepared result=%d held=%d zip=%d\n", (int)result, held,
+           job->work.copy.zip[0] && nk_platform_file_exists(job->work.copy.zip));
+#endif
+    free(job);
+}
+
+/* Copy to a folder: a worker makes the ZIP (whole saves are read, twice), and the card shows it. */
 static void player_ui_saves_copy_out(PlayerUiNk *player, PlayerApp *app, int index) {
-    char stamp[24];
-    char error[NK_MAX_PATH + 160];
-    PlayerSavesResult result;
     /* The copy before this one is over for this page, but main.c has not taken its end yet. */
-    if (app->save_copy.state != PLAYER_SAVE_COPY_IDLE) return;
-    player_app_save_stamp_now(stamp, sizeof(stamp));
-    result = player_app_prepare_save_copy(app, index, stamp, &app->save_copy, error, sizeof(error));
-    if (result == PLAYER_SAVES_DONE) {
-        player->saves_ask = PLAYER_UI_SAVES_ASK_COPYING;
-        player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
-        player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-    } else if (result == PLAYER_SAVES_NOTHING) {
-        player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, NK_UI_STR(ADAPTER_SAVES_NONE_TO_COPY));
-    } else {
+    if (app->save_copy.state != PLAYER_SAVE_COPY_IDLE || player->save_copy_job) return;
+    PlayerUiSaveCopyJob *job = (PlayerUiSaveCopyJob *)calloc(1, sizeof(*job));
+    if (!job || !player_app_save_copy_begin(app, index, &job->work)) {
         player_ui_saves_status(player, PLAYER_UI_NOTE_WARNING,
-                               error[0] ? error : NK_UI_STR(ADAPTER_SAVES_COPY_ERROR));
+                               job && job->work.error[0] ? job->work.error
+                                                         : NK_UI_STR(ADAPTER_SAVES_COPY_ERROR));
+        free(job);
+        return;
+    }
+    job->total_bytes = player->saves_bytes * 2u;
+    job->work.watch.step = player_ui_save_copy_step;
+    job->work.watch.ctx = job;
+    player->save_copy_job = job;
+    player->saves_ask = PLAYER_UI_SAVES_ASK_COPYING;
+    player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
+    player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
+    job->thread = SDL_CreateThread(player_ui_save_copy_worker, "save-copy", job);
+    if (!job->thread) {
+        fprintf(stderr, "[PLAYER] The copy of the saves has no worker (%s); reading them now.\n",
+                SDL_GetError());
+        (void)player_ui_save_copy_worker(job);
     }
 }
 
@@ -3851,7 +3922,8 @@ static void player_ui_saves_op(PlayerUiNk *player, PlayerApp *app, int index, un
                                                        : PLAYER_UI_ID_SAVES_OLDER;
     } else if (player->saves_ask == PLAYER_UI_SAVES_ASK_COPYING) {
         /* Stop: main.c ends the copy and gives the card its result. */
-        app->save_copy.state = PLAYER_SAVE_COPY_STOPPING;
+        if (player->save_copy_job) SDL_SetAtomicInt(&player->save_copy_job->cancel, 1);
+        else app->save_copy.state = PLAYER_SAVE_COPY_STOPPING;
     } else if (blocked) {
         player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     } else if (op == PLAYER_UI_SAVES_COPY_OUT) {
@@ -7042,7 +7114,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             memset(&model, 0, sizeof(model));
             model.title = app->games[index].title_name;
             model.title_index = (size_t)index;
-            model.host = nk_platform_host_kind();
+            model.host = player_ui_nk_host();
             model.has_saves = player->saves_has;
             model.saves_bytes = player->saves_bytes;
             model.rows = player->saves_rows;
@@ -7053,6 +7125,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.ask = player->saves_ask;
             model.ask_row = player->saves_ask_row;
             model.ask_name = player->saves_ask_name;
+            if (player->save_copy_job) {
+                model.copy_preparing = true;
+                model.copy_percent = SDL_GetAtomicInt(&player->save_copy_job->percent);
+                model.now_s = player_app_reduce_motion(app) ? 0.0 : now_s;
+            }
             if (player->saves_bring_in.name[0]) {
                 model.bring_in_name = player->saves_bring_in.name;
                 model.bring_in_question = player->saves_bring_in_question;

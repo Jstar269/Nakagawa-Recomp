@@ -1502,6 +1502,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 #define NK_UI_EN_ADAPTER_SAVES_BACKUP_ERROR "Nakagawa could not write the backup."
 #define NK_UI_EN_ADAPTER_SAVES_NONE_TO_COPY "There are no saves to copy yet."
 #define NK_UI_EN_ADAPTER_SAVES_COPY_ERROR "Your saves were not copied."
+#define NK_UI_EN_ADAPTER_SAVES_COPY_TOO_BIG "The saves are too big to copy: together they are more than 512 MB."
 #define NK_UI_EN_ADAPTER_SAVES_COPY_DONE_FORMAT "Copied and checked. Your saves are a ZIP file in the new folder \"%s\", in the place you picked."
 #define NK_UI_EN_ADAPTER_SAVES_COPY_STOPPED_FORMAT "The copy was stopped. The folder \"%s\" is not complete. You can delete it."
 #define NK_UI_EN_ADAPTER_SAVES_COPY_UNAVAILABLE "The folder picker didn't open, so nothing was copied. Try again."

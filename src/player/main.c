@@ -1494,7 +1494,8 @@ static void player_poll_save_copy(PlayerUiNk *ui, PlayerApp *app, bool running) 
     PlayerSaveCopy *copy = &app->save_copy;
     PlayerSaveCopyResult result;
     char text[NK_MAX_PATH + 200];
-    if (copy->state == PLAYER_SAVE_COPY_IDLE) return;
+    player_ui_nk_update_save_copy(ui, app, running);
+    if (copy->state == PLAYER_SAVE_COPY_IDLE || copy->state == PLAYER_SAVE_COPY_PREPARING) return;
     const bool held = running && player_ui_nk_holds_save_copy(ui, app);
     const PlayerSaveOperation operation =
         !held || copy->state == PLAYER_SAVE_COPY_STOPPING ? PLAYER_SAVE_RELEASE
@@ -10969,6 +10970,7 @@ static void player_frame_render(PlayerRun *run) {
         if (!cover_art_writing) player_cover_art_unlock_cache(&run->cover_art);
         /* A finished staging or PSN job stays allocated until the next one. */
         if (cover_art_writing ||
+            app->save_copy.state == PLAYER_SAVE_COPY_PREPARING ||
             run->launch_job || run->package_status_job || s_update_job || run->disc_check_job ||
             run->outdated_scan_job || s_report_job || s_cheat_db_job || s_content_import ||
             (run->staging_job && !run->staging_job->completion_handled) ||

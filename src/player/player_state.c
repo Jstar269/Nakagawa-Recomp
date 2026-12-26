@@ -6093,19 +6093,38 @@ static void player_dev_log_identity(PlayerUserIdentity *identity, const char **p
     if (host) *host = identity->host[0] ? identity->host : NULL;
 }
 
+/* One finished line into the ring, the oldest out when it is full. */
+static void player_dev_log_put(PlayerApp *app, const char *text) {
+    size_t slot;
+    if (app->dev_log.head >= PLAYER_DEV_LOG_LINES || app->dev_log.count > PLAYER_DEV_LOG_LINES) {
+        app->dev_log.head = 0;
+        app->dev_log.count = 0;
+    }
+    if (app->dev_log.count < PLAYER_DEV_LOG_LINES) {
+        slot = (app->dev_log.head + app->dev_log.count) % PLAYER_DEV_LOG_LINES;
+        ++app->dev_log.count;
+    } else {
+        slot = app->dev_log.head;
+        app->dev_log.head = (app->dev_log.head + 1u) % PLAYER_DEV_LOG_LINES;
+    }
+    /* Truncate on a character boundary, never inside a UTF-8 sequence. */
+    size_t len = strlen(text);
+    if (len >= PLAYER_DEV_LOG_LINE_MAX) {
+        len = PLAYER_DEV_LOG_LINE_MAX - 1u;
+        while (len > 0 && ((unsigned char)text[len] & 0xC0u) == 0x80u) --len;
+    }
+    memcpy(app->dev_log.lines[slot], text, len);
+    app->dev_log.lines[slot][len] = 0;
+}
+
 void player_dev_log_add(PlayerApp *app, const char *source, const char *fmt, ...) {
     char raw[PLAYER_DEV_LOG_LINE_MAX * 2];
     char text[PLAYER_DEV_LOG_LINE_MAX * 2];
     const char *profile = NULL;
     const char *user = NULL;
-    size_t slot;
     int written;
     va_list args;
     if (!app || !fmt) return;
-    if (app->dev_log.head >= PLAYER_DEV_LOG_LINES || app->dev_log.count > PLAYER_DEV_LOG_LINES) {
-        app->dev_log.head = 0;
-        app->dev_log.count = 0;
-    }
     written = snprintf(raw, sizeof(raw), "[%s] ", source && source[0] ? source : "player");
     if (written < 0 || (size_t)written >= sizeof(raw)) return;
     va_start(args, fmt);
@@ -6117,23 +6136,7 @@ void player_dev_log_add(PlayerApp *app, const char *source, const char *fmt, ...
     PlayerUserIdentity identity;
     player_dev_log_identity(&identity, &profile, &user, NULL);
     (void)player_dev_log_redact(raw, profile, user, text, sizeof(text));
-    if (app->dev_log.count < PLAYER_DEV_LOG_LINES) {
-        slot = (app->dev_log.head + app->dev_log.count) % PLAYER_DEV_LOG_LINES;
-        ++app->dev_log.count;
-    } else {
-        slot = app->dev_log.head;
-        app->dev_log.head = (app->dev_log.head + 1u) % PLAYER_DEV_LOG_LINES;
-    }
-    {
-        /* Truncate on a character boundary, never inside a UTF-8 sequence. */
-        size_t len = strlen(text);
-        if (len >= PLAYER_DEV_LOG_LINE_MAX) {
-            len = PLAYER_DEV_LOG_LINE_MAX - 1u;
-            while (len > 0 && ((unsigned char)text[len] & 0xC0u) == 0x80u) --len;
-        }
-        memcpy(app->dev_log.lines[slot], text, len);
-        app->dev_log.lines[slot][len] = 0;
-    }
+    player_dev_log_put(app, text);
 }
 
 size_t player_dev_log_count(const PlayerApp *app) {
@@ -10109,7 +10112,7 @@ int player_app_take_launch_request(PlayerApp *app, bool launch_job_outstanding) 
     int index = app->request_launch_index;
     app->request_launch = false;
     if (launch_job_outstanding || app->launch_pending || app->is_game_running ||
-        index < 0 || index >= app->game_count) {
+        app->save_copy.state == PLAYER_SAVE_COPY_PREPARING || index < 0 || index >= app->game_count) {
         player_app_discard_launch_request(app);
         return -1;
     }
@@ -15018,8 +15021,8 @@ static void player_save_copy_folder(const GameRecord *game, const char *stamp, c
 }
 
 PlayerSavesResult player_app_prepare_save_copy(PlayerApp *app, int game_index, const char *stamp,
-                                               PlayerSaveCopy *copy, char *error,
-                                               size_t error_size) {
+                                               const NkZipWatch *watch, PlayerSaveCopy *copy,
+                                               char *error, size_t error_size) {
     static const char tail[] = "Nothing was copied.";
     char cache[NK_MAX_PATH];
     char folder[NK_MAX_PATH];
@@ -15070,8 +15073,8 @@ PlayerSavesResult player_app_prepare_save_copy(PlayerApp *app, int game_index, c
         paths = count > 0u ? (const char **)calloc(count, sizeof(*paths)) : NULL;
         for (size_t i = 0; paths && i < count; ++i) paths[i] = stick.units.units[i].path;
         if (paths) {
-            status = nk_zip_write_paths(stick.paths.stick, paths, count, copy->zip, dos_date,
-                                        dos_time, &entries, &bytes, &zerr);
+            status = nk_zip_write_watched(stick.paths.stick, paths, count, copy->zip, dos_date,
+                                          dos_time, &entries, &bytes, watch, &zerr);
         }
         player_stick_close(&stick);
         if (count == 0u) return PLAYER_SAVES_NOTHING;
@@ -15084,23 +15087,69 @@ PlayerSavesResult player_app_prepare_save_copy(PlayerApp *app, int game_index, c
         if (!nk_platform_dir_exists(folder) || !player_saves_folder_has_entries(folder)) {
             return PLAYER_SAVES_NOTHING;
         }
-        status = nk_zip_write_folder(folder, copy->zip, dos_date, dos_time, &entries, &bytes, &zerr);
+        status = nk_zip_write_watched(folder, NULL, 0u, copy->zip, dos_date, dos_time, &entries,
+                                      &bytes, watch, &zerr);
     }
 #if defined(NK_SAVES_TEST_SEAMS)
     if (g_player_saves_test_copy_written) g_player_saves_test_copy_written(copy->zip);
 #endif
+    const bool written_whole = status == NK_ZIP_OK;
     if (status == NK_ZIP_OK) status = nk_zip_reader_open_file(&check, copy->zip, &zerr);
     if (status == NK_ZIP_OK) {
+        nk_zip_reader_watch(check, watch);
         status = nk_zip_reader_verify(check, &zerr);
         nk_zip_reader_close(check);
     }
     if (status != NK_ZIP_OK) {
         (void)nk_remove_utf8(copy->zip);
+        if (status == NK_ZIP_ERR_STOPPED) return PLAYER_SAVES_STOPPED;
+        if (status == NK_ZIP_ERR_TOO_LARGE && !written_whole) {
+            player_saves_error(error, error_size, "%s", NK_UI_STR(ADAPTER_SAVES_COPY_TOO_BIG));
+            return PLAYER_SAVES_FAILED;
+        }
         player_saves_zip_error(error, error_size, "The saves could not be read.", &zerr);
         return PLAYER_SAVES_FAILED;
     }
     copy->state = PLAYER_SAVE_COPY_ASKED;
     return PLAYER_SAVES_DONE;
+}
+
+bool player_app_save_copy_begin(PlayerApp *app, int game_index, PlayerSaveCopyWork *work) {
+    memset(work, 0, sizeof(*work));
+    work->result = PLAYER_SAVES_FAILED;
+    if (app->save_copy.state != PLAYER_SAVE_COPY_IDLE) return false;
+    const char *blocker = player_app_saves_blocker(app, game_index);
+    if (blocker || !(work->app = (PlayerApp *)malloc(sizeof(*work->app)))) {
+        snprintf(work->error, sizeof(work->error), "%s",
+                 blocker ? blocker : "There was not enough memory to copy the saves.");
+        return false;
+    }
+    memcpy(work->app, app, sizeof(*work->app));
+    /* The copy's log holds only what the work adds; finish moves it. */
+    memset(&work->app->dev_log, 0, sizeof(work->app->dev_log));
+    work->game_index = game_index;
+    player_app_save_stamp_now(work->stamp, sizeof(work->stamp));
+    app->save_copy.state = PLAYER_SAVE_COPY_PREPARING;
+    return true;
+}
+
+void player_save_copy_work_run(PlayerSaveCopyWork *work) {
+    work->result = player_app_prepare_save_copy(work->app, work->game_index, work->stamp, &work->watch,
+                                                &work->copy, work->error, sizeof(work->error));
+}
+
+PlayerSavesResult player_app_save_copy_finish(PlayerApp *app, PlayerSaveCopyWork *work, bool keep) {
+    for (size_t i = 0u; i < player_dev_log_count(work->app); ++i)
+        player_dev_log_put(app, player_dev_log_line(work->app, i));
+    free(work->app);
+    work->app = NULL;
+    if (work->result == PLAYER_SAVES_DONE && !keep) {
+        (void)nk_remove_utf8(work->copy.zip);
+        work->result = PLAYER_SAVES_STOPPED;
+    }
+    if (work->result == PLAYER_SAVES_DONE) app->save_copy = work->copy;
+    else app->save_copy.state = PLAYER_SAVE_COPY_IDLE;
+    return work->result;
 }
 
 bool player_app_save_copy_text(const PlayerSaveCopyResult *result, char *out, size_t out_size) {

@@ -101,13 +101,23 @@ typedef enum {
     NK_ZIP_ERR_EXISTS,            /* extraction: the file is in the folder already */
     NK_ZIP_ERR_LEFT_OUT,          /* writing a folder: an entry in it could not be archived */
     NK_ZIP_ERR_INFLATE,           /* a DEFLATE entry's data is damaged (NkZipReadOptions only) */
+    NK_ZIP_ERR_STOPPED,           /* the caller's NkZipWatch said to stop */
     NK_ZIP_STATUS_COUNT
 } NkZipStatus;
+
+/* Whether a NK_ZIP_ERR_IO was the writer's own file: ZIP_IO is also a file that
+   goes into the archive and cannot be read, such as one another program holds. */
+typedef enum {
+    NK_ZIP_OUTPUT_OK = 0,         /* not the archive being written */
+    NK_ZIP_OUTPUT_FAILED,
+    NK_ZIP_OUTPUT_FULL            /* the disk or the user's share of it is full */
+} NkZipOutput;
 
 /* What went wrong and, when an entry did, its name (printable bytes only,
    cut to fit), so a message can say which file was refused. */
 typedef struct {
     NkZipStatus status;
+    NkZipOutput output;
     char entry[160];
 } NkZipError;
 
@@ -203,6 +213,17 @@ NkZipStatus nk_zip_reader_open_stream_with(NkZipReader **out, FILE *file,
    caller extracts into a fresh folder and deletes it on failure. */
 NkZipStatus nk_zip_reader_extract(NkZipReader *reader, const char *folder, NkZipError *err);
 
+/* Work on a slow drive that can be watched and stopped: asked before every entry with 0, and after
+   every block of an entry's contents with the bytes just read. False stops the work with
+   NK_ZIP_ERR_STOPPED, which is a failure like any other: no archive stays, and a folder that was
+   being extracted into is the caller's to delete. */
+typedef struct {
+    bool (*step)(void *ctx, uint64_t bytes);
+    void *ctx;
+} NkZipWatch;
+/* From here on the reader's verify and extract ask `watch`, which must outlive the reader. */
+void nk_zip_reader_watch(NkZipReader *reader, const NkZipWatch *watch);
+
 /* ---- Writer ---- */
 
 typedef struct NkZipWriter NkZipWriter;
@@ -232,8 +253,8 @@ void nk_zip_writer_discard(NkZipWriter *writer);
    cannot archive fails the whole archive, never leaves a gap: a link, a
    junction or other reparse point (a cloud placeholder among them), a file a
    cloud service keeps off this computer, an entry that cannot be read, and a
-   folder that cannot be listed whole (NK_ZIP_ERR_LEFT_OUT or NK_ZIP_ERR_IO,
-   with the folder it was in). On failure no file is left at zip_path. When
+   folder that cannot be listed whole (NK_ZIP_ERR_LEFT_OUT with the entry, or
+   NK_ZIP_ERR_IO with the folder). On failure no file is left at zip_path. When
    given, *out_entries and *out_bytes say what went in. */
 NkZipStatus nk_zip_write_folder(const char *folder, const char *zip_path, uint16_t dos_date,
                                 uint16_t dos_time, size_t *out_entries, uint64_t *out_bytes,
@@ -250,6 +271,12 @@ NkZipStatus nk_zip_write_folder(const char *folder, const char *zip_path, uint16
 NkZipStatus nk_zip_write_paths(const char *folder, const char *const *paths, size_t count,
                                const char *zip_path, uint16_t dos_date, uint16_t dos_time,
                                size_t *out_entries, uint64_t *out_bytes, NkZipError *err);
+
+/* nk_zip_write_paths, or nk_zip_write_folder with NULL `paths`, that asks `watch` (NULL for none). */
+NkZipStatus nk_zip_write_watched(const char *folder, const char *const *paths, size_t count,
+                                 const char *zip_path, uint16_t dos_date, uint16_t dos_time,
+                                 size_t *out_entries, uint64_t *out_bytes,
+                                 const NkZipWatch *watch, NkZipError *err);
 
 /* SHA-256 over the relative paths and contents in writer order, with archive
  * CRC verification. A folder and its archive from nk_zip_write_folder match,
@@ -279,7 +306,7 @@ NkZipFolderState nk_zip_folder_state(const char *folder);
 typedef enum {
     NK_ZIP_SEAM_LIST_FAIL = 0,  /* a folder listing fails */
     NK_ZIP_SEAM_LIST_SKIP,      /* a folder listing leaves one entry out */
-    NK_ZIP_SEAM_SYNC_FAIL,      /* putting a written file on the disk fails */
+    NK_ZIP_SEAM_SYNC_FAIL,      /* putting a written file on the disk fails, as on a full disk */
     NK_ZIP_SEAM_EXTRACT_FAIL,   /* writing an extracted file fails */
     NK_ZIP_SEAM_COUNT
 } NkZipSeam;

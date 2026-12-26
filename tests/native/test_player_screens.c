@@ -17983,6 +17983,19 @@ static void test_saves_dialog(void) {
         CHECK(saves_op(action) == PLAYER_UI_SAVES_CANCEL, "Stop ends the copy");
         action = activate_saves_button(PLAYER_UI_ID_SAVES_CONFIRM, &saves);
         CHECK(action.kind == PLAYER_UI_ACTION_NONE, "a copy under way has nothing to confirm");
+        /* While the saves are read: how far that is. Not once the folder is asked for. */
+        CHECK(strchr(dump, '%') == NULL, "a copy without a number shows none");
+        saves.copy_preparing = true;
+        saves.copy_percent = 42;
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_saves(ui, &saves);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(dump_says(dump, NK_UI_EN_REMOVE_SAVES_COPYING) && strstr(dump, "42%") != NULL &&
+                  strstr(dump, "\"STOP\"") != NULL,
+              "saves being read show the percent, and Stop");
+        saves.copy_preparing = false;
+        saves.copy_percent = 0;
     }
     saves.ask = PLAYER_UI_SAVES_ASK_NONE;
     saves.host = NK_HOST_ANDROID;

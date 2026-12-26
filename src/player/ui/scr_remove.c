@@ -288,6 +288,17 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
         nk_ui_text_role(ui, FLOW_ID_MESSAGE, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY,
                         theme->paper);
         nk_ui_text_role(ui, FLOW_ID_DETAILS, note, NK_UI_TYPE_BODY_S, theme->muted);
+        if (copying && model->copy_preparing) {
+            if (model->copy_percent > 0) {
+                (void)snprintf(text, sizeof(text), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT),
+                               model->copy_percent);
+                nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_frame_text(ui, text), NK_UI_TYPE_DATA,
+                                theme->paper);
+            }
+            nk_ui_progress_bar(ui, FLOW_ID_BAR, inner,
+                               model->copy_percent > 0 ? (float)model->copy_percent / 100.0f : -1.0f,
+                               model->now_s);
+        }
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
             if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_CANCEL,
                              copying ? NK_UI_STR(REMOVE_SAVES_COPY_STOP) : NK_UI_STR(REMOVE_CANCEL), 0u)) {

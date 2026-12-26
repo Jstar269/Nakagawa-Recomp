@@ -5074,6 +5074,45 @@ class NativePlayerUiTests(unittest.TestCase):
         assert isinstance(frames, list)
         self.assertEqual(frames[-1]["news_count"], "0")
 
+    def save_copy_run(self, hold_ms: int, *events: str) -> tuple[str, list[dict[str, str]], dict[str, object]]:
+        """Saves > Copy to a folder, as on Android, on a drive that holds the first block."""
+        unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
+        run = self.next_ui_run(
+            "library", ("WAIT_MS=500", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300",
+                        "KEY_RIGHT", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", *events),
+            dedicated_data_root=True,
+            save_fixture={f"{unit}/PARAM.SFO": b"x" * 64, f"{unit}/DATA.BIN": b"working save"},
+            env_extra={"NK_UI_TEST_ANDROID_HOST": "1", "NK_UI_TEST_PAGE_TEXT": "1",
+                       "NK_UI_TEST_SAVES_HOLD_MS": str(hold_ms)})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        return str(run["stdout"]), frames, run
+
+    def test_the_window_answers_while_a_copy_of_the_saves_is_made(self) -> None:
+        """The Retroid run: a 500 MiB save held the window for about 8 seconds before the folder
+        picker opened, without a word. Failing before: the page showed nothing meanwhile."""
+        stdout, frames, _ = self.save_copy_run(900, "WAIT_MS=600", "WAIT_MS=900")
+        during, _, after = stdout.partition("[PLAYER_UI_TEST] save_copy prepared result=0 held=1 zip=1")
+        self.assertTrue(after, stdout)
+        self.assertIn("Copying your saves", during)
+        self.assertGreaterEqual(
+            sum(int(f["next_focus"]) == 0x4426 for f in frames), 3, "frames are drawn, with Stop in focus")
+        # There is no picker on a desktop: the host answers that, as Android does when none opens.
+        self.assertIn("SAVE_COPY: The folder picker didn't open", after)
+
+    def test_stop_ends_a_copy_while_the_saves_are_read(self) -> None:
+        for name, events in (("Stop", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=500")),
+                             ("Back", ("WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=500")),
+                             ("the window closes", ("WAIT_MS=300",))):
+            with self.subTest(name):
+                started = time.monotonic()
+                stdout, frames, _ = self.save_copy_run(60000, *events)
+                self.assertLess(time.monotonic() - started, 40.0)
+                held = int(name != "the window closes")
+                self.assertIn(f"[PLAYER_UI_TEST] save_copy prepared result=5 held={held} zip=0", stdout)
+                self.assertNotIn("SAVE_COPY:", stdout, "no folder was asked for")
+                self.assertEqual(int(frames[-1]["next_route"]), 8, "the Saves page stays")
+
     def test_next_ui_saves_back_answers_the_question_first(self) -> None:
         """Audit 2026-11-17: B or Esc while the Saves card asks Restore answers it with Cancel
         and keeps the card (docs/PLAYER_UI_DESIGN.md); the next Back closes it. Failing-before:

@@ -17693,7 +17693,7 @@ static void test_saves_prepare_a_copy_out(void) {
     snprintf(app->games[0].title_name, sizeof(app->games[0].title_name), "%s",
              "../Pok\xC3\xA9: \"Test\" / Two?");
     assert(player_app_save_backup_folder(&app->games[0], backups, sizeof(backups)));
-    assert(player_app_prepare_save_copy(app, 0, "20261223-140509", &copy, error, sizeof(error)) ==
+    assert(player_app_prepare_save_copy(app, 0, "20261223-140509", NULL, &copy, error, sizeof(error)) ==
            PLAYER_SAVES_DONE);
     assert(copy.state == PLAYER_SAVE_COPY_ASKED && error[0] == '\0');
     assert(strcmp(copy.folder, "Pok Test Two SVC04495 2026-12-23 14-05-09") == 0);
@@ -17713,14 +17713,14 @@ static void test_saves_prepare_a_copy_out(void) {
     /* A name with nothing a provider keeps, or a long one, still names the game by its disc ID. */
     snprintf(app->games[0].title_name, sizeof(app->games[0].title_name), "%s", "\xE3\x81\xBF");
     write_text_file(data_bin, "later bytes");
-    assert(player_app_prepare_save_copy(app, 0, "20261223-140510", &next, error, sizeof(error)) ==
+    assert(player_app_prepare_save_copy(app, 0, "20261223-140510", NULL, &next, error, sizeof(error)) ==
            PLAYER_SAVES_DONE);
     assert(strcmp(next.folder, "SVC04495 2026-12-23 14-05-10") == 0);
     assert(strcmp(next.zip, copy.zip) == 0); /* one private ZIP, whatever a stopped run left */
     assert(stick_test_zip_text(next.zip, "PSP/SAVEDATA/SVB01883DATA00/DATA.BIN", "later bytes"));
     memset(app->games[0].title_name, 'W', sizeof(app->games[0].title_name) - 1u);
     app->games[0].title_name[sizeof(app->games[0].title_name) - 1u] = '\0';
-    assert(player_app_prepare_save_copy(app, 0, "20261223-140511", &next, error, sizeof(error)) ==
+    assert(player_app_prepare_save_copy(app, 0, "20261223-140511", NULL, &next, error, sizeof(error)) ==
            PLAYER_SAVES_DONE);
     assert(strlen(next.folder) == 40u + strlen(" SVC04495 2026-12-23 14-05-11"));
     assert(nk_remove_utf8(next.zip) == 0);
@@ -17728,7 +17728,7 @@ static void test_saves_prepare_a_copy_out(void) {
 #if defined(NK_SAVES_TEST_SEAMS)
     /* A ZIP that does not hold what was written is not offered: it is read back whole first. */
     g_player_saves_test_copy_written = saves_test_damage_zip;
-    assert(player_app_prepare_save_copy(app, 0, "20261223-140516", &copy, error, sizeof(error)) ==
+    assert(player_app_prepare_save_copy(app, 0, "20261223-140516", NULL, &copy, error, sizeof(error)) ==
            PLAYER_SAVES_FAILED);
     g_player_saves_test_copy_written = NULL;
     assert(strstr(error, "The saves could not be read.") == error);
@@ -17737,13 +17737,13 @@ static void test_saves_prepare_a_copy_out(void) {
 
     /* A game that runs: the page's own sentence, and no ZIP. */
     app->is_game_running = true;
-    assert(player_app_prepare_save_copy(app, 0, "20261223-140512", &copy, error, sizeof(error)) ==
+    assert(player_app_prepare_save_copy(app, 0, "20261223-140512", NULL, &copy, error, sizeof(error)) ==
            PLAYER_SAVES_FAILED);
     assert(strcmp(error, player_app_saves_blocker(app, 0)) == 0);
     assert(copy.state == PLAYER_SAVE_COPY_IDLE && nk_platform_path_missing(next.zip));
     app->is_game_running = false;
     assert(nk_platform_remove_tree(f.saves, NULL));
-    assert(player_app_prepare_save_copy(app, 0, "20261223-140513", &copy, error, sizeof(error)) ==
+    assert(player_app_prepare_save_copy(app, 0, "20261223-140513", NULL, &copy, error, sizeof(error)) ==
            PLAYER_SAVES_NOTHING);
     assert(copy.state == PLAYER_SAVE_COPY_IDLE && nk_platform_path_missing(next.zip));
     remove(app->library.library_path);
@@ -17752,12 +17752,12 @@ static void test_saves_prepare_a_copy_out(void) {
     /* The shared stick: the title's units only, read under the stick lock. */
     stick_fixture_make(&s, "SVD04495");
     assert(nk_platform_file_lock_acquire(&lock, s.paths.lock, 0u));
-    assert(player_app_prepare_save_copy(s.app, 0, "20261223-140514", &copy, error, sizeof(error)) ==
+    assert(player_app_prepare_save_copy(s.app, 0, "20261223-140514", NULL, &copy, error, sizeof(error)) ==
            PLAYER_SAVES_FAILED);
     assert(strstr(error, "STICK_IN_USE") != NULL && strstr(error, "Nothing was copied.") != NULL);
     assert(copy.state == PLAYER_SAVE_COPY_IDLE && nk_platform_path_missing(copy.zip));
     nk_platform_file_lock_release(&lock);
-    assert(player_app_prepare_save_copy(s.app, 0, "20261223-140515", &copy, error, sizeof(error)) ==
+    assert(player_app_prepare_save_copy(s.app, 0, "20261223-140515", NULL, &copy, error, sizeof(error)) ==
            PLAYER_SAVES_DONE);
     snprintf(relative, sizeof(relative), "%s/DATA.BIN", s.own);
     assert(stick_test_zip_text(copy.zip, relative, "own old"));
@@ -17771,6 +17771,92 @@ static void test_saves_prepare_a_copy_out(void) {
     assert(nk_platform_file_lock_acquire(&lock, s.paths.lock, 0u));
     nk_platform_file_lock_release(&lock);
     stick_fixture_free(&s);
+}
+
+typedef struct {
+    unsigned calls, stop_at; /* stop_at 0: never */
+    uint64_t bytes;
+} SaveCopyWatch;
+
+static bool save_copy_watch_step(void *ctx, uint64_t bytes) {
+    SaveCopyWatch *watch = (SaveCopyWatch *)ctx;
+    watch->bytes += bytes;
+    return ++watch->calls != watch->stop_at;
+}
+
+/* The ZIP of a copy is made on a worker, on its own copy of the app: it can be stopped at every
+   step, no game starts meanwhile, and only a finished one that somebody waits for goes on to the
+   host. */
+static void test_saves_copy_out_on_a_worker(void) {
+    RemovalFixture f;
+    PlayerApp *app;
+    PlayerSaveCopyWork *work = (PlayerSaveCopyWork *)malloc(sizeof(*work));
+    PlayerSaveCopyWork *second = (PlayerSaveCopyWork *)malloc(sizeof(*second));
+    PlayerSaveCopy copy;
+    SaveCopyWatch seen = {0};
+    char error[NK_MAX_PATH + 160], zip[NK_MAX_PATH];
+    assert(work && second);
+    removal_fixture_make(&f, "SVE04495");
+    app = removal_test_app(&f, "SVE04495");
+    saves_test_make_save(f.saves, "copied bytes");
+
+    assert(player_app_save_copy_begin(app, 0, work));
+    assert(app->save_copy.state == PLAYER_SAVE_COPY_PREPARING && work->app != app);
+    assert(!player_app_save_copy_begin(app, 0, second) && second->error[0] == '\0');
+    app->request_launch = true;
+    app->request_launch_index = 0;
+    assert(player_app_take_launch_request(app, false) == -1 && !app->request_launch);
+    work->watch.step = save_copy_watch_step;
+    work->watch.ctx = &seen;
+    player_save_copy_work_run(work);
+    assert(app->save_copy.state == PLAYER_SAVE_COPY_PREPARING && app->save_copy.zip[0] == '\0');
+    assert(player_app_save_copy_finish(app, work, true) == PLAYER_SAVES_DONE && work->app == NULL);
+    assert(app->save_copy.state == PLAYER_SAVE_COPY_ASKED && nk_platform_file_exists(app->save_copy.zip));
+    assert(seen.bytes > 0u && seen.bytes % 2u == 0u); /* written, and read back */
+    snprintf(zip, sizeof(zip), "%s", app->save_copy.zip);
+    assert(nk_remove_utf8(zip) == 0);
+    app->save_copy.state = PLAYER_SAVE_COPY_IDLE;
+
+    const uint64_t whole = seen.bytes;
+    const unsigned steps = seen.calls;
+    for (unsigned stop = 1u; stop <= steps; ++stop) {
+        SaveCopyWatch watch = {.stop_at = stop};
+        const NkZipWatch ask = {save_copy_watch_step, &watch};
+        assert(player_app_prepare_save_copy(app, 0, "20261223-140509", &ask, &copy, error,
+                                            sizeof(error)) == PLAYER_SAVES_STOPPED);
+        assert(watch.calls == stop && watch.bytes <= whole);
+        assert(copy.state == PLAYER_SAVE_COPY_IDLE && error[0] == '\0' && nk_platform_path_missing(zip));
+    }
+
+    /* Finished, but the card is gone: the ZIP goes too. */
+    assert(player_app_save_copy_begin(app, 0, work));
+    player_save_copy_work_run(work);
+    assert(work->result == PLAYER_SAVES_DONE && nk_platform_file_exists(zip));
+    assert(player_app_save_copy_finish(app, work, false) == PLAYER_SAVES_STOPPED);
+    assert(app->save_copy.state == PLAYER_SAVE_COPY_IDLE && nk_platform_path_missing(zip));
+
+    app->is_game_running = true;
+    assert(!player_app_save_copy_begin(app, 0, work) &&
+           strcmp(work->error, player_app_saves_blocker(app, 0)) == 0);
+    assert(app->save_copy.state == PLAYER_SAVE_COPY_IDLE);
+    app->is_game_running = false;
+
+#ifndef _WIN32 /* a sparse file there */
+    /* Over the 512 MiB a ZIP of saves holds: the player's own words, not an archive's. */
+    char big[NK_MAX_PATH * 3];
+    stick_test_path(big, sizeof(big), f.saves, "PSP/SAVEDATA/SVB01883DATA00/BIG.BIN");
+    FILE *file = nk_fopen_utf8(big, "wb");
+    assert(file && fseek(file, 513l * 1024l * 1024l, SEEK_SET) == 0 && fputc('x', file) != EOF &&
+           fclose(file) == 0);
+    assert(player_app_prepare_save_copy(app, 0, "20261223-140509", NULL, &copy, error,
+                                        sizeof(error)) == PLAYER_SAVES_FAILED);
+    assert(strcmp(error, NK_UI_STR(ADAPTER_SAVES_COPY_TOO_BIG)) == 0 && strstr(error, "archive") == NULL);
+    assert(copy.state == PLAYER_SAVE_COPY_IDLE && nk_platform_path_missing(zip));
+#endif
+    remove(app->library.library_path);
+    free(app);
+    free(work);
+    free(second);
 }
 
 /* Every end but a cancelled picker has a sentence; each that leaves a folder names it, and only
@@ -36881,6 +36967,7 @@ int main(int argc, char **argv) {
 #endif
     test_saves_on_a_ready_shared_stick();
     test_saves_prepare_a_copy_out();
+    test_saves_copy_out_on_a_worker();
     test_save_copy_ends_name_the_folder();
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);

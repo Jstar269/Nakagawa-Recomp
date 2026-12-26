@@ -28,6 +28,7 @@
 #include "news.h"
 #include "setup_staging.h"
 #include "nk_title_manifest.h"
+#include "nk_zip.h"
 #include "generated/nk_title_catalog.h"
 
 #include <stdbool.h>
@@ -58,6 +59,7 @@ typedef struct {
 /* Saves > Copy to a folder on Android (#4495): one private ZIP on its way into one new folder. */
 typedef enum {
     PLAYER_SAVE_COPY_IDLE = 0,
+    PLAYER_SAVE_COPY_PREPARING, /* a worker makes the private ZIP; the host was not asked yet */
     PLAYER_SAVE_COPY_ASKED,     /* prepared; the host is to open its folder picker */
     PLAYER_SAVE_COPY_RUNNING,
     PLAYER_SAVE_COPY_STOPPING   /* the user chose Stop */
@@ -2064,7 +2066,8 @@ typedef enum {
     PLAYER_SAVES_FAILED,    /* error says what, in plain words */
     /* Add a save on the shared stick: the save's name begins with none of the game's names, so
        it may be another game's save; ask before adding it */
-    PLAYER_SAVES_ASK_NAME
+    PLAYER_SAVES_ASK_NAME,
+    PLAYER_SAVES_STOPPED    /* the work's step said to stop: everything is as it was */
 } PlayerSavesResult;
 
 /* Where the Saves page works (#2744), by the layout record of the saves folder
@@ -2232,10 +2235,30 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
                                            size_t error_size);
 /* Copy to a folder (#4495): puts the ZIP Back up saves would make, read and locked as Back up
  * reads and locks the saves, into the private cache as copy->zip, and names the folder and the
- * file the host is to make. The title's backups are not touched. NOTHING as for Back up. */
+ * file the host is to make. The title's backups are not touched. NOTHING as for Back up. `watch`
+ * (NULL for none) is asked before each entry and after each block, first while the ZIP is written
+ * and then while it is read back; when it says no the ZIP goes: STOPPED. */
 PlayerSavesResult player_app_prepare_save_copy(PlayerApp *app, int game_index, const char *stamp,
-                                               PlayerSaveCopy *copy, char *error,
-                                               size_t error_size);
+                                               const NkZipWatch *watch, PlayerSaveCopy *copy,
+                                               char *error, size_t error_size);
+/* The same in three parts, so the launcher keeps drawing while whole saves are read. begin and
+ * finish run on the thread that owns the app; run is for a worker, and touches only the work and
+ * its own copy of the app. From begin to finish app->save_copy is PREPARING, and no game starts. */
+typedef struct {
+    PlayerApp *app;               /* the worker's copy */
+    int game_index;
+    char stamp[24];
+    NkZipWatch watch;             /* the caller's, set after begin */
+    PlayerSaveCopy copy;
+    PlayerSavesResult result;
+    char error[NK_MAX_PATH + 160];
+} PlayerSaveCopyWork;
+/* False: nothing to run, and work->error says why (empty when another copy is not over yet). */
+bool player_app_save_copy_begin(PlayerApp *app, int game_index, PlayerSaveCopyWork *work);
+void player_save_copy_work_run(PlayerSaveCopyWork *work);
+/* DONE leaves app->save_copy ASKED, for the host to open its picker; anything else IDLE, with no
+ * ZIP. `keep` false: nobody waits for it any more, so a finished ZIP goes too (STOPPED). */
+PlayerSavesResult player_app_save_copy_finish(PlayerApp *app, PlayerSaveCopyWork *work, bool keep);
 /* The Saves page's sentence for the end of a copy; empty for CANCELLED. True for DONE. */
 bool player_app_save_copy_text(const PlayerSaveCopyResult *result, char *out, size_t out_size);
 /* The title's backups, newest first: up to `cap` in out, and the number found in *out_total.

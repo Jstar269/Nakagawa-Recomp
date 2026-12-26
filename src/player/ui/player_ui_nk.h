@@ -2035,6 +2035,9 @@ typedef struct {
     PlayerUiSavesAsk ask;
     size_t ask_row;             /* the row Restore asks about, on this page */
     const char *ask_name;       /* the save Add a save would replace */
+    bool copy_preparing;        /* COPYING: the saves are being read, before the folder is asked for */
+    int copy_percent;           /* of that; 0 until it is known */
+    double now_s;               /* the clock of its moving bar */
     const char *bring_in_name;  /* the next legacy save offered, or NULL */
     const char *bring_in_question; /* the question with the save's date (#4585), or NULL */
     const char *bring_in_note;  /* where the offered save will go */
@@ -2342,6 +2345,9 @@ void player_ui_nk_cancel_save_pick(PlayerUiNk *player, PlayerApp *app);
    its result. */
 bool player_ui_nk_holds_save_copy(const PlayerUiNk *player, const PlayerApp *app);
 void player_ui_nk_save_copy_over(PlayerUiNk *player, const char *text, bool done);
+/* Each frame: takes the end of the worker that makes the copy's ZIP. Its card gone, or `running`
+   false (the launcher closes): stops it, and when closing also waits, for one block of a file. */
+void player_ui_nk_update_save_copy(PlayerUiNk *player, PlayerApp *app, bool running);
 /* Where the player is in its screens, for a file picker's request to remember (0 with no
    launcher): it moves on every change of route. See player_app_pick_begin. */
 unsigned player_ui_nk_nav_serial(const PlayerUiNk *player);
