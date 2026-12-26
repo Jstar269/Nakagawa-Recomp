@@ -326,6 +326,9 @@ typedef struct {
     uint32_t image_end;
     int start_entry_ran;
     LoadedModuleState state;
+    /* The thread that runs module_start or module_stop while the caller of the start or stop waits
+     * for it, else 0. sceKernelUnloadModule waits for it too (module_wait_for_entry). */
+    uint32_t entry_thread;
     int in_use;
     /* A guest-placed module: laid out by the guest allocator when the game loaded it
      * and bound to its position-independent translation (`code`, NULL when the module

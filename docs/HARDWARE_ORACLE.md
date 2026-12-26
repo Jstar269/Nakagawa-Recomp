@@ -2418,6 +2418,32 @@ One console is one data point; see §11. Nothing here closes issue #70
   - In all four the other 12 words of M200 kept the sentinel and C000 was unchanged: at `.t` and `.q` both forms
     read two source lanes and write four, as at `.p`.
 
+- **PSP run of `hle-module-calls-edge` (2026-12-26 UTC)**: the project's PSP, boot 412, game context, one launch of
+  case 243 built from `4c5ed6e2e9b9` (branch `claude/psp-modules-threads-20261225`), 13 records and the done record,
+  all PASS, no hang. The helper module of case 242 has a `module_start` and a `module_stop` of its own. The probe
+  declares no SDK version. The raw records stay in the private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-MODULE-CALLS-002` | `me-busy-start`, `me-busy-stop`, `me-args-kernel`, `me-start-own`, `me-unload-own`, `me-live-thread`, `me-self-stop`, `me-self-stop-args`, `me-self-stop-refused` | `me-load-cut-52` and `me-load-cut-512` (`0x80020148`) wait for the load cells of case 241; `me-path-kernel` (`0x80010002`) and `me-option-kernel` (`0x80020132`) depend on what the kernel's memory held; start and stop during a running entry; another SDK version | MEASURED (one run) |
+
+  | Situation | PSP result |
+  | --- | --- |
+  | `sceKernelUnloadModule` 10 ms into a `module_start` of 60 ms on another thread | came back after 63 ms with `0x80020138`: it waited, and the module was started by then; the start answered the UID and wrote 0 |
+  | the same during a `module_stop` of 60 ms | came back after 62 ms with the UID: it waited, and the stopped module went; the stop answered 0 |
+  | `sceKernelStartModule` of a stopped module | `0x80020001`, status not written |
+  | start, stop and `sceKernelGetModuleIdByAddress` after the unload | `0x8002012e`, status not written |
+  | start with an argument block at `0x88000000` | `0x800200d3`, status not written; the module stays loaded (stop `0x80020134`, unload the UID) |
+  | the probe starts its own, started module | `0x80020001`, status not written |
+  | the probe unloads its own module | `0x80020138` |
+  | stop and unload of a module whose own thread sleeps | stop 0, unload the UID; the thread is still there, waiting, and can be terminated |
+  | the module's own thread calls `sceKernelStopUnloadSelfModuleWithStatus(0x11, 0, NULL, &status, NULL)` | the call does not return; `module_stop` ran once with (0, NULL) and its 0 went to `status`; the module is gone, and the thread that waited for the caller got `0x11` |
+  | the same with 8 argument bytes, `module_stop` returning `0x44` | answers `0x80020138`, `status` is `0x44`, `module_stop` got a copy of the 8 bytes; the module stays started and stops and unloads normally afterwards |
+  | the same, `module_stop` returning 1 | answers `0x80020136`, `status` is 1; the module stays started |
+
+  Each `module_stop` ran on a thread of its own with priority `0x20`, stack `0x40000` and attribute `0x800000ff`, and
+  `sceKernelGetModuleId` there and on the module's own thread answered the module's UID.
+
 - **PSP-3000 run of a module-result test program (2026-12-25)**: PSP-3000 on custom firmware 6.61, operator-declared
   model, XMB context, one run, no hang. The program is not one of this harness's cases: it loads a helper module whose
   `module_start` and `module_stop` return the value it asks for, and keeps a weak import (attribute `0x0009`) of an

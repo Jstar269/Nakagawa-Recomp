@@ -2241,9 +2241,7 @@ class LiveManifestTests(unittest.TestCase):
     def test_recorded_differences_stay_named(self) -> None:
         """#2807: where a PSP recording and the handler differ, the limitation gives both answers."""
         differences = {
-            "h_StartModule": "0x800200D2",
             "h_StopModule_Trace": "0x80020136",
-            "h_UnloadModule_Trace": "where the PSP measured the module's UID",
             "h_SasSetOutputmode": "where the PSP recorded 0x80420003",
             "h_SasSetKeyOff": "where the PSP recorded 0x80420016",
             "h_MpegRingbufferDestruct": "where the PSP recorded them unchanged",

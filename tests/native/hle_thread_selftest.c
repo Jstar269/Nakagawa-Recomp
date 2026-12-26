@@ -2270,7 +2270,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
     }
 
     /* Phase 2: a repeated StartModule must not run the entry a second time. */
-    expect(libfont_start_call(&cpu, uid) == SCE_KERNEL_ERROR_ALREADY_STARTED &&
+    expect(libfont_start_call(&cpu, uid) == SCE_KERNEL_ERROR_ERROR &&
                s_synth_libfont_start_calls == 1u,
            "a second libfont StartModule is refused and does not re-enter module_start");
 
@@ -2302,7 +2302,7 @@ static void test_synthetic_libfont_startup(const char *name, const char *guest_p
                "libfont UnloadModule unlinks its export, so a stale import no longer resolves");
         expect(sr_hle_test_image_count() == 0u && sr_hle_test_module_count() == 0u,
                "libfont UnloadModule retires its image and module record");
-        expect(libfont_start_call(&cpu, uid) == SCE_ERROR_MODULE_BAD_ID &&
+        expect(libfont_start_call(&cpu, uid) == SCE_KERNEL_ERROR_UNKNOWN_MODULE &&
                    s_synth_libfont_start_calls == 1u,
                "the unloaded libfont handle is refused and runs no guest code");
         expect(MEM_R32(SYNTH_LIBFONT_READY_WORD) == 0x5Au,
@@ -3170,6 +3170,8 @@ static void rt_self_unload_main(CpuState *main_cpu) {
         {SELF_STOP, 0xFFFFFFFFu, 0u, 0x800200d2u, 0u, 0xFFFFFFFFu, 1, "SelfStopUnloadModule, status -1"},
         {SELF_STATUS, 0x1234u, 0u, 0x1234u, 0u, 0u, 1, "StopUnloadSelfModuleWithStatus, stop 0"},
         {SELF_STATUS, 0x1234u, 2u, 0x777u, 0x80020138u, 2u, 0, "StopUnloadSelfModuleWithStatus, stop 2"},
+        /* PSP-HLE-MODULE-CALLS-002 me-self-stop-refused. */
+        {SELF_STATUS, 0x11u, 1u, 0x777u, 0x80020136u, 1u, 0, "StopUnloadSelfModuleWithStatus, stop 1"},
     };
     char msg[160];
     CpuState call;
@@ -78141,7 +78143,7 @@ static void test_real_module_start_lifecycle(void) {
 
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0x9999u;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == SCE_ERROR_MODULE_BAD_ID,
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
            "gate off: start of an unknown module id fails closed");
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0x9999u;
@@ -78189,8 +78191,8 @@ static void test_real_module_start_lifecycle(void) {
     /* Unknown / invalid UID error checks */
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0x9999u;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == SCE_ERROR_MODULE_BAD_ID,
-           "gate on: start unknown module returns SCE_ERROR_MODULE_BAD_ID");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
+           "gate on: start unknown module returns SCE_KERNEL_ERROR_UNKNOWN_MODULE");
     expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
            "gate on: stop unknown module returns SCE_KERNEL_ERROR_UNKNOWN_MODULE");
     expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
@@ -78253,8 +78255,8 @@ static void test_real_module_start_lifecycle(void) {
 
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = uid_on;
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == SCE_KERNEL_ERROR_ALREADY_STARTED,
-           "gate on: double start returns SCE_KERNEL_ERROR_ALREADY_STARTED");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == SCE_KERNEL_ERROR_ERROR,
+           "gate on: a second start returns SCE_KERNEL_ERROR_ERROR (PSP-HLE-MODULE-CALLS-002 me-start-own)");
     expect(s_synth_start_calls == 1u,
            "gate on: double start does not execute module_start again");
 
@@ -78303,8 +78305,8 @@ static void test_real_module_start_lifecycle(void) {
      * MUTANT: answer the utility error 0x80111101 from either call -- its check fails. */
     expect(sr_syscall(&cpu, 0x2e0911aau) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
            "gate on: unload already-unloaded module returns SCE_KERNEL_ERROR_UNKNOWN_MODULE");
-    expect(sr_syscall(&cpu, 0x50f0c1ecu) == SCE_ERROR_MODULE_BAD_ID,
-           "gate on: start unloaded module returns SCE_ERROR_MODULE_BAD_ID");
+    expect(sr_syscall(&cpu, 0x50f0c1ecu) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
+           "gate on: start unloaded module returns SCE_KERNEL_ERROR_UNKNOWN_MODULE");
     expect(sr_syscall(&cpu, 0xd1ff982au) == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
            "gate on: stop unloaded module returns SCE_KERNEL_ERROR_UNKNOWN_MODULE");
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0x12345678u);
@@ -78703,6 +78705,105 @@ static void test_module_stop_join_failure_keeps_stop_single(void) {
     reset_fixture();
 }
 
+/* UnloadModule while another thread is inside the module's module_start or module_stop
+ * (PSP-HLE-MODULE-CALLS-002 me-busy-start and me-busy-stop, PSP-3000 6.61, case 243): the call waits
+ * until the entry has ended and answers for the state the module is in then. A started module is
+ * NOT_REMOVABLE, a stopped one goes and its UID is the answer; start and stop of what is gone are
+ * UNKNOWN_MODULE and leave the status alone. An entry that unloads its own module can't wait for
+ * itself: it is refused as before (not measured).
+ * MUTANT: refuse at once again -- the first unload answers MODULE_MGR_BUSY, the second
+ *   ALREADY_STOPPING. MUTANT: let the entry's own thread wait too -- the run never ends. */
+#define BUSYMOD_MAIN_ENTRY 0x089a0580u
+#define BUSYMOD_OTHER_ENTRY 0x089a05c0u
+#define BUSYMOD_SLOW_START 0x089a0200u
+#define BUSYMOD_SLOW_STOP 0x089a0240u
+static uint32_t s_busymod_uid, s_busymod_self_rc, s_busymod_rc[4], s_busymod_other[2];
+static uint32_t s_busymod_inside, s_busymod_inside_at_return;
+static int s_busymod_stop;
+
+static uint32_t busymod_call(CpuState *s, uint32_t nid) {
+    s->r[4] = s_busymod_uid;
+    s->r[5] = 0u;
+    s->r[6] = 0u;
+    s->r[7] = SYNTH_MOD_STATUS_ADDR;
+    s->r[8] = 0u;
+    return sr_syscall(s, nid);
+}
+
+static void busymod_slow_entry(CpuState *s) {
+    s_busymod_inside = 1u;
+    s_busymod_self_rc = busymod_call(s, 0x2e0911aau);
+    sched_delay_current(20000u);
+    s_busymod_inside = 0u;
+    s->r[2] = 0u;
+}
+
+static void busymod_other_body(CpuState *s) {
+    MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xa5a5a5a5u);
+    s_busymod_other[0] = busymod_call(s, s_busymod_stop ? 0xd1ff982au : 0x50f0c1ecu);
+    s_busymod_other[1] = MEM_R32(SYNTH_MOD_STATUS_ADDR);
+}
+
+static void busymod_main_body(CpuState *s) {
+    if (s_busymod_stop) (void)busymod_call(s, 0x50f0c1ecu);
+    const uint32_t other = sched_create_thread_ex(BUSYMOD_OTHER_ENTRY, 0x18, 0x1000u, 0u, "busy");
+    (void)sched_start_thread(other, 0u, 0u);
+    sched_delay_current(5000u);
+    expect(s_busymod_inside == 1u, "busy module: the other thread is inside the entry");
+    s_busymod_rc[0] = busymod_call(s, 0x2e0911aau);
+    s_busymod_inside_at_return = s_busymod_inside;
+    MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xa5a5a5a5u);
+    s_busymod_rc[1] = busymod_call(s, 0xd1ff982au);
+    s_busymod_rc[2] = busymod_call(s, 0x50f0c1ecu);
+    s_busymod_rc[3] = MEM_R32(SYNTH_MOD_STATUS_ADDR);
+    sched_delay_current(50000u);
+}
+
+static void test_module_unload_waits_for_a_running_entry(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+    hle_test_setenv("SR_REAL_MODULE_START", "1");
+    sr_test_register_guest_fn(SYNTH_MOD_START, synth_module_start_fn);
+    sr_test_register_guest_fn(SYNTH_MOD_STOP, synth_module_stop_fn);
+    sr_test_register_guest_fn(BUSYMOD_SLOW_START, busymod_slow_entry);
+    sr_test_register_guest_fn(BUSYMOD_SLOW_STOP, busymod_slow_entry);
+    sr_test_register_guest_fn(BUSYMOD_MAIN_ENTRY, busymod_main_body);
+    sr_test_register_guest_fn(BUSYMOD_OTHER_ENTRY, busymod_other_body);
+
+    s_busymod_stop = 0;
+    s_busymod_uid = sr_hle_test_register_module("busy_start.prx", BUSYMOD_SLOW_START, SYNTH_MOD_STOP);
+    sched_run(BUSYMOD_MAIN_ENTRY, 0u, 0u);
+    expect(s_busymod_rc[0] == SCE_KERNEL_ERROR_NOT_REMOVABLE && s_busymod_inside_at_return == 0u,
+           "busy module: UnloadModule waits for module_start and finds the module started");
+    expect(s_busymod_other[0] == s_busymod_uid && s_busymod_other[1] == 0u,
+           "busy module: the start itself ends as usual");
+    expect(s_busymod_rc[2] == SCE_KERNEL_ERROR_ERROR,
+           "busy module: a start after the stop is refused");
+    expect(s_busymod_self_rc == SCE_KERNEL_ERROR_MODULE_MGR_BUSY,
+           "busy module: module_start that unloads its own module is refused, and doesn't wait for itself");
+
+    s_busymod_stop = 1;
+    s_busymod_uid = sr_hle_test_register_module("busy_stop.prx", SYNTH_MOD_START, BUSYMOD_SLOW_STOP);
+    const uint32_t uid = s_busymod_uid;
+    sched_run(BUSYMOD_MAIN_ENTRY, 0u, 0u);
+    expect(s_busymod_rc[0] == uid && s_busymod_inside_at_return == 0u,
+           "busy module: UnloadModule waits for module_stop and unloads the stopped module");
+    expect(s_busymod_other[0] == 0u && s_busymod_other[1] == 0u,
+           "busy module: the stop itself ends as usual");
+    expect(s_busymod_rc[1] == SCE_KERNEL_ERROR_UNKNOWN_MODULE &&
+               s_busymod_rc[2] == SCE_KERNEL_ERROR_UNKNOWN_MODULE && s_busymod_rc[3] == 0xa5a5a5a5u,
+           "busy module: stop and start of the unloaded module are UNKNOWN_MODULE and write no status");
+    expect(s_busymod_self_rc == SCE_KERNEL_ERROR_ALREADY_STOPPING,
+           "busy module: module_stop that unloads its own module is refused, and doesn't wait for itself");
+
+    hle_test_setenv("SR_REAL_MODULE_START", "0");
+    sr_test_guest_fn_reset();
+    sr_hle_test_module_reset();
+    reset_fixture();
+}
+
 /* module_start on a thread of its own (#3359), seen from a caller thread. With dispatch
  * suspended the caller cannot join the start thread, so the start is refused before
  * module_start runs and the module stays loaded. When the caller's join is released while
@@ -78831,7 +78932,7 @@ static void test_module_start_thread_join_boundaries(void) {
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
     sched_run(STARTJOIN_CALLER_ENTRY, 0u, 0u);
     expect(s_startjoin_caller_done == 1 && s_startjoin_exit_calls == 1u &&
-               s_startjoin_rc[0] == 0x55u && s_startjoin_rc[1] == SCE_ERROR_MODULE_BAD_ID,
+               s_startjoin_rc[0] == 0x55u && s_startjoin_rc[1] == SCE_KERNEL_ERROR_UNKNOWN_MODULE,
            "start join: a module_start that calls sceKernelExitThread ends its own thread, "
            "not the caller's");
     expect(MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x55u,
@@ -78845,7 +78946,7 @@ static void test_module_start_thread_join_boundaries(void) {
     MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xdeadbeefu);
     sched_run(STARTJOIN_CALLER_ENTRY, 0u, 0u);
     expect(s_startjoin_caller_done == 1 && s_startjoin_exit_calls == 1u &&
-               s_startjoin_rc[0] == 0x77u && s_startjoin_rc[1] == SCE_ERROR_MODULE_BAD_ID &&
+               s_startjoin_rc[0] == 0x77u && s_startjoin_rc[1] == SCE_KERNEL_ERROR_UNKNOWN_MODULE &&
                MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0x77u,
            "start join: a module_start that calls sceKernelExitDeleteThread runs once, and its "
            "exit status is the start's result (uOFW)");
@@ -93460,6 +93561,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_module_start_stop_results();
     test_prx_stop_entry_boundaries();
     test_module_stop_join_failure_keeps_stop_single();
+    test_module_unload_waits_for_a_running_entry();
     test_module_start_thread_join_boundaries();
     test_late_prx_unload_reload_lifecycle();
     test_self_stop_unload_measured_forms();

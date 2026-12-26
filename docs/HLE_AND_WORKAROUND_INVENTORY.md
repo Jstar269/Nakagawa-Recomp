@@ -1434,8 +1434,9 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/threads/callbacks/releasewait.expected (e37443a6, recorded on a PSP): a thread asleep here with no callback returns 0x800201AA when released, and 0 when the release comes while its callback waits
   - Evidence: tests/native/hle_thread_selftest.c:test_can_not_wait_semantics
 - **`h_StartModule`** (`sceKernel`): `sceKernelStartModule` (0x50f0c1ec)
-  - Limitation: a start answers the module UID, and a start-less module refuses a second start; where module_start returns 1, 2 or a negative value the PSP recorded 0, 2 or 0x800200D2 as the result and the module gone, while this handler still answers the UID and keeps it loaded; the option block's recorded refusals and a second start of a module that has a module_start are not pinned or measured
+  - Limitation: a start answers the module UID, a second one 0x80020001 and one of an unloaded module 0x8002012E; where module_start returns something other than 0 the module goes, as recorded; a start while another thread is inside the module's module_start or module_stop is refused with 0x80020143 or 0x8002013F, which is not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-start, nostart-start-twice)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-start-own, me-busy-stop, me-args-kernel)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)
   - Evidence: PSPAutotests tests/modules/startresult/startresult.expected (e37443a6, recorded on a PSP): module_start returning 0 answers the module id and writes status 0
   - Evidence: tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle
@@ -1449,14 +1450,15 @@ Semantic handler census: **666** handlers across **30** API families, covering *
 - **`h_StartVTimer`** (`sceKernel`): `sceKernelStartVTimer` (0xc68d9437)
   - Limitation: deleted-UID code 0x800201BE measured (PSP-HLE-VTIMER-003); already-running return 1 is repo-documented, not measured by PSP-HLE-VTIMER-001, -002 or -003; base = system time at Start and the microsecond unit are consistent with PSP-HLE-VTIMER-002, not measured exactly (#325)
 - **`h_StopModule_Trace`** (`sceKernel`): `sceKernelStopModule` (0xd1ff982a)
-  - Limitation: a stop answers 0, writes the status only when module_stop ran, and answers 0x80020134 before a start; where module_stop returns 1, 2 or a negative value the PSP recorded 0x80020136, 2 or 0x800200D2 with the module still started, while the test here pins 0 for a nonzero status; an unknown module's code is not measured
+  - Limitation: a stop answers 0, writes the status only when module_stop ran, and answers 0x80020134 before a start; where module_stop returns 1, another value or a negative one it answers 0x80020136, that value or 0x800200D2 and the module stays started, as recorded; a stop while another thread is inside the module's module_start or module_stop is refused with 0x80020143 or 0x8002013F, which is not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-stop-unload, nostart-stop-loaded, stoponly-stop-unload)
   - Evidence: PSPAutotests tests/modules/startresult/startresult.expected (e37443a6, recorded on a PSP): module_stop returning 0 answers 0 with status 0
   - Evidence: tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle
   - Evidence: tests/native/hle_thread_selftest.c:test_prx_stop_entry_boundaries
 - **`h_StopUnloadSelfModuleWithStatus`** (`sceKernel`): `sceKernelStopUnloadSelfModuleWithStatus` (0x8f2df740)
-  - Limitation: only the calling thread ends, with the status passed; module_stop does not run, the module's other threads keep running and its memory stays, where the PSP recorded one module_stop call and the module gone; the recorded refusal when module_stop returns 2 is not modeled
+  - Limitation: called by a module's own thread, module_stop runs once with the caller's argument block, its result goes to the status word, and the module goes with the calling thread, whose waiter gets the status passed; a module_stop that returns 1 answers 0x80020136 and one that returns another value 0x80020138, with the module still started, as recorded; the main program's own exit and a module with other threads still running are not measured
   - Evidence: PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): the caller's exit status is the status passed, the call does not return and the module is gone
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-self-stop, me-self-stop-args, me-self-stop-refused)
   - Evidence: tests/native/hle_thread_selftest.c:test_module_stop_join_failure_keeps_stop_single
 - **`h_StopVTimer`** (`sceKernel`): `sceKernelStopVTimer` (0xd0aeee87)
   - Limitation: deleted-UID code 0x800201BE measured (PSP-HLE-VTIMER-003); the microsecond unit of the held time is consistent with PSP-HLE-VTIMER-002, not a precise rate measurement (#325)
@@ -1520,8 +1522,10 @@ Semantic handler census: **666** handlers across **30** API families, covering *
 - **`h_USec2SysClockWide`** (`sceKernel`): `sceKernelUSec2SysClockWide` (0xc8cd158c)
   - Limitation: returns the unsigned microsecond duration in $v0 with a zero $v1 high word under the runtime's microsecond SceKernelSysClock representation; hardware conversion is not measured
 - **`h_UnloadModule_Trace`** (`sceKernel`): `sceKernelUnloadModule` (0x2e0911aa)
-  - Limitation: a started module is refused with 0x80020138 and stays loaded, as measured; a successful unload answers 0 here where the PSP measured the module's UID; an unknown module's code and an unload with a thread still running are not measured
+  - Limitation: a started module is refused with 0x80020138 and stays loaded, a successful unload answers the module's UID, and an unload waits for a module_start or module_stop that another thread is running, as measured; a sleeping thread of the module stays behind, as measured, while one that is ready to run stops the unload by name, which is not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-unload-started, nostart-stop-unload, nostart-lib-unload-started, stoponly-unload-started, stoponly-stop-unload)
+  - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-busy-start, me-busy-stop, me-unload-own, me-live-thread)
+  - Evidence: tests/native/hle_thread_selftest.c:test_module_unload_waits_for_a_running_entry
   - Evidence: tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle
   - Evidence: tests/native/hle_thread_selftest.c:test_late_prx_unload_reload_lifecycle
 - **`h_UnlockLwMutex`** (`sceKernel`): `sceKernelUnlockLwMutex` (0x15b6446b), `_sceKernelUnlockLwMutex` (0xbeed3a47)

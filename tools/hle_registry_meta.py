@@ -2982,12 +2982,13 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-start, nostart-start-twice)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-start-own, me-busy-stop, me-args-kernel)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)",
             "PSPAutotests tests/modules/startresult/startresult.expected (e37443a6, recorded on a PSP): module_start returning 0 answers the module id and writes status 0",
             "tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle",
             "tests/native/hle_thread_selftest.c:test_prx_stop_entry_boundaries",
         ],
-        "limitation": "a start answers the module UID, and a start-less module refuses a second start; where module_start returns 1, 2 or a negative value the PSP recorded 0, 2 or 0x800200D2 as the result and the module gone, while this handler still answers the UID and keeps it loaded; the option block's recorded refusals and a second start of a module that has a module_start are not pinned or measured",
+        "limitation": "a start answers the module UID, a second one 0x80020001 and one of an unloaded module 0x8002012E; where module_start returns something other than 0 the module goes, as recorded; a start while another thread is inside the module's module_start or module_stop is refused with 0x80020143 or 0x8002013F, which is not measured",
     },
     "h_StopModule_Trace": {
         "status": "partial",
@@ -2997,16 +2998,18 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle",
             "tests/native/hle_thread_selftest.c:test_prx_stop_entry_boundaries",
         ],
-        "limitation": "a stop answers 0, writes the status only when module_stop ran, and answers 0x80020134 before a start; where module_stop returns 1, 2 or a negative value the PSP recorded 0x80020136, 2 or 0x800200D2 with the module still started, while the test here pins 0 for a nonzero status; an unknown module's code is not measured",
+        "limitation": "a stop answers 0, writes the status only when module_stop ran, and answers 0x80020134 before a start; where module_stop returns 1, another value or a negative one it answers 0x80020136, that value or 0x800200D2 and the module stays started, as recorded; a stop while another thread is inside the module's module_start or module_stop is refused with 0x80020143 or 0x8002013F, which is not measured",
     },
     "h_UnloadModule_Trace": {
         "status": "partial",
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-unload-started, nostart-stop-unload, nostart-lib-unload-started, stoponly-unload-started, stoponly-stop-unload)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-busy-start, me-busy-stop, me-unload-own, me-live-thread)",
+            "tests/native/hle_thread_selftest.c:test_module_unload_waits_for_a_running_entry",
             "tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle",
             "tests/native/hle_thread_selftest.c:test_late_prx_unload_reload_lifecycle",
         ],
-        "limitation": "a started module is refused with 0x80020138 and stays loaded, as measured; a successful unload answers 0 here where the PSP measured the module's UID; an unknown module's code and an unload with a thread still running are not measured",
+        "limitation": "a started module is refused with 0x80020138 and stays loaded, a successful unload answers the module's UID, and an unload waits for a module_start or module_stop that another thread is running, as measured; a sleeping thread of the module stays behind, as measured, while one that is ready to run stops the unload by name, which is not measured",
     },
     "h_QueryModuleInfo": {
         "status": "partial",
@@ -3047,9 +3050,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): the caller's exit status is the status passed, the call does not return and the module is gone",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-self-stop, me-self-stop-args, me-self-stop-refused)",
             "tests/native/hle_thread_selftest.c:test_module_stop_join_failure_keeps_stop_single",
         ],
-        "limitation": "only the calling thread ends, with the status passed; module_stop does not run, the module's other threads keep running and its memory stays, where the PSP recorded one module_stop call and the module gone; the recorded refusal when module_stop returns 2 is not modeled",
+        "limitation": "called by a module's own thread, module_stop runs once with the caller's argument block, its result goes to the status word, and the module goes with the calling thread, whose waiter gets the status passed; a module_stop that returns 1 answers 0x80020136 and one that returns another value 0x80020138, with the module still started, as recorded; the main program's own exit and a module with other threads still running are not measured",
     },
     "h_LoadExecForUser_362A956B": {
         "status": "partial",

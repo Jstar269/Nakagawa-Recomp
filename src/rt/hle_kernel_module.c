@@ -455,7 +455,14 @@ static uint32_t module_entry_thread_invoke(CpuState *caller, const LoadedModule 
 
     caller->r[4] = thread_uid;
     caller->r[5] = 0u;
+    const uint32_t module_uid = mod->uid;
+    LoadedModule *running = find_loaded_module(module_uid);
+    if (running) running->entry_thread = thread_uid;
     uint32_t join_rc = h_WaitThreadEnd_impl(caller, 0);
+    /* No thread runs between here and the caller's new state for the module. */
+    running = find_loaded_module(module_uid);
+    if (running) running->entry_thread = 0u;
+    sched_wake(module_uid);
     /* The module's status is the entry thread's exit status, not the join's result: a join
      * another thread released (ReleaseWaitThread) ends without the entry thread ending. Whether
      * the entry thread still runs is read from its state, never from that status: the entry
@@ -2100,10 +2107,30 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
     return module_stop_answer(rv);
 }
 
+/* sceKernelUnloadModule while another thread is inside the module's module_start or module_stop waits
+ * until that has ended (PSP-HLE-MODULE-CALLS-002 me-busy-start and me-busy-stop, PSP-3000 6.61: an
+ * unload 10 ms into an entry of 60 ms came back after 62 ms). The entry's own thread can't wait for
+ * itself, and an entry whose caller stopped waiting (a released join) has nobody to end the state: both
+ * keep the refusals below, which are not measured. Returns 0, or why the caller may not wait. */
+static uint32_t module_wait_for_entry(uint32_t uid) {
+    for (;;) {
+        const LoadedModule *mod = find_loaded_module(uid);
+        if (!mod || mod->entry_thread == 0u || mod->entry_thread == sched_current_uid()) return 0u;
+        const uint32_t refused = hle_wait_refused();
+        if (refused) return refused;
+        if (sched_current_uid() == 0u) return 0u;
+        sched_block_on(uid);
+        uint32_t woken = 0u;
+        if (sched_take_wake_result(&woken) && woken != 0u) return woken; /* ReleaseWaitThread */
+    }
+}
+
 static uint32_t h_UnloadModule_Trace(CpuState *s) {
     uint32_t modid = A0;
-    LoadedModule *mod = find_loaded_module(modid);
     fprintf(stderr, "sceKernelUnloadModule(modid=0x%x)\n", modid);
+    const uint32_t refused = module_wait_for_entry(modid);
+    if (refused) return refused;
+    LoadedModule *mod = find_loaded_module(modid);
 
     /* pspautotests tests/modules/startresult/startresult.expected (recorded on a PSP): a stop
      * and an unload of a module that is gone both answer 0x8002012e. */
@@ -2114,8 +2141,8 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
      * refused with NOT_REMOVABLE and stays loaded, with or without a module_stop, which the
      * refusal does not run. Measured for modules with no module_start
      * (PSP-HLE-MODULE-NOSTART-001 nostart-unload-started, nostart-lib-unload-started and
-     * stoponly-unload-started, PSP-3000 6.61). A started module that has a module_start gets
-     * the same answer by inference from those cells; that case is hardware-unmeasured. */
+     * stoponly-unload-started, PSP-3000 6.61), and for one that has a module_start
+     * (PSP-HLE-MODULE-CALLS-002 me-unload-own and me-busy-start). */
     switch (mod->state) {
     case MODULE_STATE_LOADED:
     case MODULE_STATE_STOPPED:
@@ -2155,7 +2182,8 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
     }
     retire_loaded_module(mod);
     /* The UID, not 0 (PSP-HLE-MODULE-NOSTART-001, PSP-3000 6.61: modules with no module_start, after a
-     * stop and never started; the same by inference for one that has a module_start). */
+     * stop and never started; PSP-HLE-MODULE-CALLS-002 me-live-thread and me-busy-stop: one that has a
+     * module_start and a module_stop, with a sleeping thread of its own left behind). */
     return modid;
 }
 
@@ -2620,7 +2648,8 @@ static uint32_t h_StartModule(CpuState *s) {
     LoadedModule *mod = find_loaded_module(uid);
     if (!mod) {
         fprintf(stderr, "sceKernelStartModule(uid=0x%x) -> unknown or unloaded module\n", uid);
-        return SCE_ERROR_MODULE_BAD_ID; /* unmeasured */
+        /* PSP-HLE-MODULE-CALLS-002 me-busy-stop: a start of an unloaded module, status unwritten. */
+        return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
     }
     const char *path = mod->path;
     switch (mod->state) {
@@ -2636,20 +2665,14 @@ static uint32_t h_StartModule(CpuState *s) {
          * ran no guest code, and titles retry an unavailable startup: take the same
          * nonfatal host-skip path again rather than refusing it. */
         if (!mod->start_entry_ran) break;
-        /* A module that declares no start routine answers a second start with
-         * SCE_KERNEL_ERROR_ERROR and leaves its status word unwritten (PSP-HLE-MODULE-NOSTART-001
-         * nostart-start-twice, PSP-3000 6.61). A second start of a module that has a
-         * module_start stays the unmeasured ALREADY_STARTED below. */
-        if (mod->module_start == 0) {
-            return reject_module_transition("sceKernelStartModule", uid, mod,
-                                            SCE_KERNEL_ERROR_ERROR);
-        }
-        /* One module_start per live module record: a repeated StartModule would re-run
-         * the guest entry (and its one-shot init side effects) over an initialised module. */
+        /* A second start answers SCE_KERNEL_ERROR_ERROR, runs no module_start and leaves the status
+         * word unwritten, for a module with no start routine (PSP-HLE-MODULE-NOSTART-001
+         * nostart-start-twice) and for one that has it (PSP-HLE-MODULE-CALLS-002 me-start-own,
+         * PSP-3000 6.61). */
         nk_guest_log("sceKernelStartModule(uid=0x%x, path='%s') -> already started, "
                         "refusing re-entry\n", uid, mod->path);
         return reject_module_transition("sceKernelStartModule", uid, mod,
-                                        SCE_KERNEL_ERROR_ALREADY_STARTED);
+                                        SCE_KERNEL_ERROR_ERROR);
     case MODULE_STATE_STARTING:
         return reject_module_transition("sceKernelStartModule", uid, mod,
                                         SCE_KERNEL_ERROR_MODULE_MGR_BUSY);
@@ -2657,7 +2680,7 @@ static uint32_t h_StartModule(CpuState *s) {
         return reject_module_transition("sceKernelStartModule", uid, mod,
                                         SCE_KERNEL_ERROR_ALREADY_STOPPING);
     default:
-        return SCE_ERROR_MODULE_BAD_ID;
+        return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
     }
     LoadedModuleState previous_state = mod->state;
     /* The module manager checks the SceKernelSMOption before it starts anything (uOFW
@@ -2740,7 +2763,7 @@ static uint32_t h_StartModule(CpuState *s) {
                                                       arglen, argp, &rv, &start_running);
         /* Other threads ran meanwhile, and a module that unloads moves the records behind it. */
         mod = find_loaded_module(uid);
-        if (!mod) return SCE_ERROR_MODULE_BAD_ID;
+        if (!mod) return SCE_KERNEL_ERROR_UNKNOWN_MODULE;
         if (call_rc != 0u) {
             if (!start_running) mod->state = previous_state;
             return call_rc;
