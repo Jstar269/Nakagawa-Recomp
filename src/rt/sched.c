@@ -1563,7 +1563,10 @@ int sr_vblank_subintr(uint32_t no, uint32_t *handler, uint32_t *arg);
  * (#5926). They count from the last moment a thread ran or another wake source was still ahead: that
  * source's own handler may have told the VBLANK handler to wake somebody. Then the run ends under the
  * same name as without a handler: a handler that wakes nobody must not turn a deadlock into an endless
- * wait. The count is of guest VBLANKs, never of host time.
+ * wait. The exception is a handler that itself sets an alarm at least once every 64 VBLANKs: each alarm
+ * starts the count again, so a game stuck like that goes on without the name GUEST_DEADLOCK, as with a
+ * timer that repeats. A pass can deliver a VBLANK before the alarm in it, so the limit can be up to two
+ * VBLANKs short. The count is of guest VBLANKs, never of host time.
  * The bound is this runtime's, not the PSP's, where such a program would wait for ever. */
 #define SCHED_IDLE_HANDLER_VBLANK_LIMIT SCHED_IDLE_NO_PROGRESS_LIMIT
 

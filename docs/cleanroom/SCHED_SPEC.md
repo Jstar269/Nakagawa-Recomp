@@ -247,6 +247,10 @@ ready, then ends by name as without a handler (project decision, #5926).
 The count starts when nothing else is ahead: an alarm or a timer that wakes nobody may still have told
 the VBLANK handler to do so, however far away it was. It starts again whenever a thread runs, also one
 that a virtual clock's jump over its delay made ready (both project decision, #5926; no PSP measurement).
+So a stuck game whose VBLANK handler sets an alarm at least once every 64 VBLANKs goes on without the name
+`GUEST_DEADLOCK`, as with a timer that repeats and as a PSP, which has no such limit, would wait for ever;
+and the limit can be up to two VBLANKs short, as one pass can deliver a VBLANK before the alarm in it
+(both project decision, #5926; no PSP measurement).
 A thread that is ready but suspended counts as waiting in both rules: a timer's or a VBLANK's handler
 may still resume it, and an alarm for it runs when it is due, not at the next VBLANK
 (project decision, #4083, #5926; no PSP measurement of a resume from a handler).
