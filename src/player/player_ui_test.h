@@ -139,6 +139,8 @@ typedef struct PlayerUiTest {
     unsigned script_step;    /* the script's steps taken so far, in every frame record */
     int frame;
     bool waiting_for_time;       /* WAIT_MS */
+    bool waiting_for_time_only;  /* WAIT_ONLY_MS */
+    int wait_late_frame;         /* the last frame in which a WAIT_MS had late work, or -1 */
     bool build_check_runs, player_count_runs;   /* player_ui_test_note_work */
     /* WAIT_OUTDATED_SCAN: until the outdated-games scan has been applied, with the time and
        frame it began, for its report */
@@ -235,6 +237,8 @@ bool player_ui_test_drop_worker_event(void);
 
 /* The package-status worker. */
 void player_ui_test_delay_package_status_worker(bool (*closing)(void *user));
+/* The worker that measures the folders of Build tools and cache. */
+void player_ui_test_delay_storage_worker(bool (*closing)(void *user));
 void player_ui_test_package_gate_wait(const GameRecord *game);
 void player_ui_test_package_gate_release(void);
 void player_ui_test_package_gate_destroy(void);
@@ -373,6 +377,7 @@ static inline bool player_ui_test_drop_worker_event(void) { return false; }
 static inline void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
     (void)closing;
 }
+static inline void player_ui_test_delay_storage_worker(bool (*closing)(void *user)) { (void)closing; }
 static inline void player_ui_test_catalog_begin(PlayerUiTestCatalog *c) { (void)c; }
 static inline void player_ui_test_package_gate_wait(const GameRecord *game) { (void)game; }
 static inline void player_ui_test_package_gate_release(void) {}

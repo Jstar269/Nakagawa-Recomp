@@ -266,13 +266,18 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
         return 1;
     }
-    if (strncmp(token, "WAIT_MS=", 8) == 0) {
+    /* WAIT_MS=<ms>: at least that long, and until the launcher's work that started by itself has
+       caught up (player_ui_test_wait_ms_late). WAIT_ONLY_MS=<ms>: that long and no longer. It is
+       for a step that must come while such work runs, or before something that time ends. */
+    const bool only_time = strncmp(token, "WAIT_ONLY_MS=", 13) == 0;
+    if (only_time || strncmp(token, "WAIT_MS=", 8) == 0) {
         uint64_t duration = 0;
-        if (!player_ui_test_parse_positive_u64(token + 8, &duration) ||
+        if (!player_ui_test_parse_positive_u64(token + (only_time ? 13 : 8), &duration) ||
             duration > UINT32_MAX) return -1;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_WAIT_MS;
         event->user.windowID = (Uint32)duration;
+        event->user.timestamp = only_time;
         return 1;
     }
     /* WAIT_LAID_OUT=<timeout ms>: until a frame drawn after this step leaves the
@@ -2076,22 +2081,29 @@ void player_ui_test_note_work(PlayerUiTest *t, bool build_check_runs, bool playe
     t->player_count_runs = player_count_runs;
 }
 
-/* How much longer than its time a WAIT_MS lets late work take before the run fails. */
-#define PLAYER_UI_TEST_LATE_LIMIT_MS 30000u
+/* How much longer than its time a WAIT_MS lets late work take before the run fails. A test of the
+   limit sets NK_UI_TEST_WAIT_LATE_LIMIT_MS. */
+static uint64_t player_ui_test_late_limit_ms(void) {
+    const char *text = getenv("NK_UI_TEST_WAIT_LATE_LIMIT_MS");
+    uint64_t limit = 0;
+    return text && player_ui_test_parse_positive_u64(text, &limit) ? limit : 30000u;
+}
 
-/* What a WAIT_MS whose time is over still waits for, or NULL. On a busy computer the time alone
-   does not mean that the launcher has caught up: a build check, a size or a player count can
-   still be on its way, or the page not laid out. A player count that the run itself slows down is
-   left out. */
-static const char *player_ui_test_wait_ms_late(const PlayerUiTest *t, const PlayerApp *app) {
-    if (t->build_check_runs) return "build_check";
-    if (t->player_count_runs && getenv("NK_UI_TEST_ADHOC_STATUS_READ_MS") == NULL) {
-        return "player_count";
-    }
+/* What a WAIT_MS whose time is over still waits for: PLAYER_UI_TEST_LATE_* bits, or 0. On a busy
+   computer the time alone does not mean that the launcher has caught up: a build check, a size or a
+   player count can still be on its way. */
+enum {
+    PLAYER_UI_TEST_LATE_BUILD_CHECK = 1u,
+    PLAYER_UI_TEST_LATE_PLAYER_COUNT = 2u,
+    PLAYER_UI_TEST_LATE_SIZE = 4u
+};
+static unsigned player_ui_test_wait_ms_late(const PlayerUiTest *t, const PlayerApp *app) {
+    unsigned late = 0;
+    if (t->build_check_runs) late |= PLAYER_UI_TEST_LATE_BUILD_CHECK;
+    if (t->player_count_runs) late |= PLAYER_UI_TEST_LATE_PLAYER_COUNT;
     if (app->active_view == VIEW_BUILD_CACHE &&
-        (app->build_storage_measuring || app->cover_storage_measuring)) return "size";
-    if (g_ui_test_next_ui != NULL && !player_ui_nk_test_laid_out(g_ui_test_next_ui)) return "layout";
-    return NULL;
+        (app->build_storage_measuring || app->cover_storage_measuring)) late |= PLAYER_UI_TEST_LATE_SIZE;
+    return late;
 }
 
 static void player_ui_test_push_modal_expose(SDL_Window *window) {
@@ -2317,12 +2329,19 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
         }
     }
     if (t->waiting_for_time) {
-        const char *late = player_ui_test_wait_ms_late(t, app);
-        if (ui_test_now >= t->wait_deadline && !late) {
+        const unsigned late = t->waiting_for_time_only ? 0u : player_ui_test_wait_ms_late(t, app);
+        if (late) t->wait_late_frame = t->frame;
+        /* The result can come at the start of this frame, before its picture is drawn, so the wait
+           ends with the next one. */
+        if (ui_test_now >= t->wait_deadline &&
+            (t->wait_late_frame < 0 || t->frame > t->wait_late_frame + 1)) {
             printf("[PLAYER_UI_TEST] wait_ms result=PASS\n");
             t->waiting_for_time = false;
-        } else if (ui_test_now >= t->wait_deadline + PLAYER_UI_TEST_LATE_LIMIT_MS) {
-            fprintf(stderr, "[PLAYER_UI_TEST] wait_ms result=FAIL late=%s frame=%d\n", late, t->frame);
+        } else if (late && ui_test_now >= t->wait_deadline + player_ui_test_late_limit_ms()) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_ms result=FAIL late=%s%s%s frame=%d\n",
+                    late & PLAYER_UI_TEST_LATE_BUILD_CHECK ? "build_check," : "",
+                    late & PLAYER_UI_TEST_LATE_PLAYER_COUNT ? "player_count," : "",
+                    late & PLAYER_UI_TEST_LATE_SIZE ? "size," : "", t->frame);
             t->failed = true;
             t->quit_queued = true;
             *running = false;
@@ -2534,6 +2553,8 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_MS) {
             t->wait_deadline = ui_test_now + scripted_event.user.windowID;
             t->waiting_for_time = true;
+            t->waiting_for_time_only = scripted_event.user.timestamp != 0;
+            t->wait_late_frame = -1;
             printf("[PLAYER_UI_TEST] wait_ms=%u started\n",
                    scripted_event.user.windowID);
         } else if (scripted_event.type == SDL_EVENT_USER &&
@@ -2991,8 +3012,7 @@ bool player_ui_test_drop_worker_event(void) {
     return s_ui_test_drop_worker_event;
 }
 
-void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
-    const char *delay_text = getenv("NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS");
+static void player_ui_test_delay_worker(const char *delay_text, bool (*closing)(void *user)) {
     if (delay_text && delay_text[0]) {
         char *end = NULL;
         unsigned long delay = strtoul(delay_text, &end, 10);
@@ -3005,6 +3025,14 @@ void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
             }
         }
     }
+}
+
+void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
+    player_ui_test_delay_worker(getenv("NK_UI_TEST_PACKAGE_STATUS_WORKER_DELAY_MS"), closing);
+}
+
+void player_ui_test_delay_storage_worker(bool (*closing)(void *user)) {
+    player_ui_test_delay_worker(getenv("NK_UI_TEST_STORAGE_WORKER_DELAY_MS"), closing);
 }
 
 void player_ui_test_package_gate_wait(const GameRecord *game) {
