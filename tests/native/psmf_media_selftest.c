@@ -8458,22 +8458,59 @@ static void test_atrac_riff_mutations(unsigned requested) {
 /* ---- the recorder's production audio hooks (#1273, #2080 review) ------------------------
  *
  * Run as `--videorec-audio DIR channel|output2|src`: a recording (raw, on the deterministic clock)
- * of ten VBLANKs through the production sr_vblank_tick, while a production handler plays a
- * constant stereo block from guest memory: sceAudioOutputBlocking on a regular channel, or
- * sceAudioOutput2OutputBlocking (44100 Hz, the Output2 channel), both through audio_output's
- * hook; or sceAudioSRCOutputBlocking on a 48000 Hz SRC reservation, whose frames the resampler
- * converts to 44100 Hz (audio_src_output's hook). audio.wav must hold that block's samples:
- * removing either hook in hle_audio.c, or skipping the Output2 channel in the first, leaves it
- * silent and fails its run.
+ * of a small game with two guest threads under the production scheduler. One shows a picture every
+ * VBLANK, the other plays VR_BLOCKS blocks of a constant stereo sound from guest memory:
+ * sceAudioOutputBlocking on a regular channel, or sceAudioOutput2OutputBlocking (44100 Hz, the
+ * Output2 channel), both through audio_output's hook; or sceAudioSRCOutputBlocking on a 48000 Hz SRC
+ * reservation, whose frames the resampler converts to 44100 Hz (audio_src_output's hook). audio.wav
+ * must hold that sound: removing either hook in hle_audio.c, or skipping the Output2 channel in the
+ * first, leaves it silent and fails its run.
  *
- * Two blocks, not one per VBLANK: no scheduler runs here, so guest time does not advance and the
- * deterministic clock's virtual audio queue never drains. A regular channel's blocking output
- * waits while more than two blocks are queued (hle_audio.c, #67), which would never end; and two
- * blocks (4096 frames) fit inside ten VBLANKs (about 7350 frames), so the recording has no
- * overflow either. */
-extern uint32_t s_vcount;  /* hle_display.c (hle_internal.h) */
+ * The blocking calls wait in guest time, as a game's do: the first returns at once and each later one a
+ * block after the one before, with one block left to play (#6095). None returns early, and none later
+ * than a display period: the deterministic clock's idle step (sched_idle_wait) passes a whole one when a
+ * VBLANK comes before the wait's end. The next wait is shorter by as much, so the sound doesn't fall behind.
+ *
+ * MUTANT: audio_wait_for_one_period doesn't wait on a guest thread -- the calls return early. */
 #define VR_NID_SRC_RESERVE 0x38553111u  /* sceAudioSRCChReserve(samples, freq, channels) */
 #define VR_NID_SRC_BLOCK   0xe0727056u  /* sceAudioSRCOutputBlocking(vol, buf) */
+
+#define VR_PICTURE_ENTRY   0x08804000u
+#define VR_SOUND_ENTRY     0x08804100u
+#define VR_BLOCKS          8u
+#define VR_VBLANKS         32u   /* 533 ms: eight blocks play for 372 ms */
+extern int hle_audio_queued(int ch);   /* hle_audio.c: the frames the guest sees left to play */
+static struct {
+    int src, output2, channel;
+    uint32_t result[VR_BLOCKS], pictures;
+    uint64_t start_us, returned_us[VR_BLOCKS];
+    int left[VR_BLOCKS];
+} s_vr;
+
+static void videorec_picture_thread(CpuState *cpu) {
+    static uint32_t picture[480u * 272u];
+    for (uint32_t v = 0; v < VR_VBLANKS; v++) {
+        for (uint32_t i = 0; i < 480u * 272u; i++) picture[i] = v;
+        sr_videorec_frame(picture, 480u, 272u, 480u * 4u, SR_CAP_ORDER_BGRX);
+        s_vr.pictures++;
+        sched_wait_vblank_start();
+    }
+    cpu->r[2] = 0u;
+}
+
+static void videorec_sound_thread(CpuState *cpu) {
+    for (int v = 0; v < 2; v++) sched_wait_vblank_start();   /* a recording begins with its first picture */
+    s_vr.start_us = sched_vtime_us();
+    for (uint32_t i = 0; i < VR_BLOCKS; i++) {
+        s_vr.result[i] = s_vr.src ? guest_mpeg_import(VR_NID_SRC_BLOCK, 0x8000u, PB_AU_A, 0, 0, 0)
+                       : s_vr.output2 ? guest_mpeg_import(PB_NID_OUT2_BLOCK, 0x8000u, PB_AU_A, 0, 0, 0)
+                                      : guest_mpeg_import(PB_NID_OUTPUT_BLOCK, (uint32_t)s_vr.channel, 0x8000u,
+                                                          PB_AU_A, 0, 0);
+        s_vr.returned_us[i] = sched_vtime_us();
+        s_vr.left[i] = hle_audio_queued(s_vr.channel);
+    }
+    cpu->r[2] = 0u;
+}
 
 static int videorec_audio_hooks(const char *dir, const char *which) {
     const int src = strcmp(which, "src") == 0, output2 = strcmp(which, "output2") == 0;
@@ -8497,7 +8534,7 @@ static int videorec_audio_hooks(const char *dir, const char *which) {
         MEM_W16(PB_AU_A + i * 4u, (uint16_t)left);
         MEM_W16(PB_AU_A + i * 4u + 2u, (uint16_t)right);
     }
-    int channel = -1;
+    int channel = 8;   /* the mixer slot of Output2 and SRC */
     if (src) {
         CHECK(guest_mpeg_import(VR_NID_SRC_RESERVE, PB_FRAMES, 48000u, 2u, 0, 0) == 0,
               "videorec-audio: a 48000 Hz SRC channel is reserved");
@@ -8509,22 +8546,28 @@ static int videorec_audio_hooks(const char *dir, const char *which) {
         CHECK(channel >= 0 && channel < 8, "videorec-audio: a regular channel is reserved");
     }
     CHECK(sr_videorec_active(), "videorec-audio: the recording starts on the deterministic clock");
-    static uint32_t picture[480u * 272u];
-    for (uint32_t v = 0; v < 10; v++) {
-        for (uint32_t i = 0; i < 480u * 272u; i++) picture[i] = v;
-        sr_videorec_frame(picture, 480u, 272u, 480u * 4u, SR_CAP_ORDER_BGRX);
-        s_vcount++;
-        sr_vblank_tick();
-        if (v != 1 && v != 6) continue;
-        uint32_t r = src ? guest_mpeg_import(VR_NID_SRC_BLOCK, 0x8000u, PB_AU_A, 0, 0, 0)
-                     : output2 ? guest_mpeg_import(PB_NID_OUT2_BLOCK, 0x8000u, PB_AU_A, 0, 0, 0)
-                               : guest_mpeg_import(PB_NID_OUTPUT_BLOCK, (uint32_t)channel, 0x8000u,
-                                                   PB_AU_A, 0, 0);
-        CHECK(r == (uint32_t)PB_FRAMES,   /* each of the three returns the sample count */
+    s_vr.src = src; s_vr.output2 = output2; s_vr.channel = channel;
+    static CpuState cpu;
+    sched_init(&cpu);
+    CHECK(sr_exec_span_register(VR_PICTURE_ENTRY, VR_SOUND_ENTRY + 4u), "videorec-audio: both entries are code");
+    sr_register(VR_PICTURE_ENTRY, videorec_picture_thread);
+    sr_register(VR_SOUND_ENTRY, videorec_sound_thread);
+    const uint32_t sound = sched_create_thread(VR_SOUND_ENTRY, 0x18, 0x1000u);
+    CHECK(sound != 0u && sched_start_thread(sound, 0u, 0u) == 0u, "videorec-audio: the sound thread starts");
+    CHECK(sched_run(VR_PICTURE_ENTRY, 0u, 0u) == 0, "videorec-audio: both guest threads run to their end");
+    CHECK(s_vr.pictures == VR_VBLANKS, "videorec-audio: the picture thread showed all its pictures");
+    /* A block in mixer frames; 64 of a regular channel's are taken at once (audio_taken_frames). */
+    const int block = src ? (int)(PB_FRAMES * 44100u / 48000u) : (int)PB_FRAMES;
+    const int period = (int)(SR_DISPLAY_PERIOD_US * 44100ull / 1000000ull) + 10;   /* and the scheduler's slices */
+    for (uint32_t i = 0; i < VR_BLOCKS; i++) {
+        CHECK(s_vr.result[i] == (uint32_t)PB_FRAMES,   /* each of the three returns the sample count */
               "videorec-audio: the production output handler takes the block");
+        CHECK(s_vr.left[i] <= block + 1 && s_vr.left[i] >= block - 64 - period,
+              "videorec-audio: a blocking output returns with one block left to play");
+        const int64_t played = (int64_t)(s_vr.returned_us[i] - s_vr.start_us) * 44100 / 1000000;
+        CHECK(played >= (int64_t)i * block - 64 - 1 && played <= (int64_t)i * (block + src) + period,
+              "videorec-audio: and a block of guest time after the one before");
     }
-    s_vcount++;
-    sr_vblank_tick();
     CHECK(sr_videorec_finish() == 1, "videorec-audio: the recording finishes PASS");
 
     char path[1024];
@@ -8544,14 +8587,12 @@ static int videorec_audio_hooks(const char *dir, const char *which) {
         fclose(f);
     }
     CHECK(samples > 0, "videorec-audio: audio.wav holds the recording's samples");
-    /* Both PB_FRAMES blocks reach audio.wav: 4096 matching frames on the 44.1 kHz paths
-     * (measured exactly), and on the SRC path their 48 kHz -> 44.1 kHz resampling, about 3763,
-     * less the resampler's edges (3702 measured).  A dropped or duplicated block misses this
-     * window by about 1900 frames. */
-    const long expected = src ? (long)(2u * PB_FRAMES) * 44100L / 48000L : (long)(2u * PB_FRAMES);
+    /* Every block reaches audio.wav, on the SRC path resampled from 48 kHz to 44.1 kHz, less the
+     * resampler's edges. A dropped or duplicated block misses this window by about 1900 frames. */
+    const long expected = src ? (long)(VR_BLOCKS * PB_FRAMES) * 44100L / 48000L : (long)(VR_BLOCKS * PB_FRAMES);
     const long margin = 128;
     CHECK(matching >= expected - margin && matching <= expected + margin,
-          "videorec-audio: both of the guest's blocks reached audio.wav through the hook, once each");
+          "videorec-audio: all of the guest's blocks reached audio.wav through the hook, once each");
     printf("videorec-audio %s: samples=%ld matching=%ld\n", which, samples, matching);
     return failures ? 1 : 0;
 }
@@ -8598,8 +8639,13 @@ int main(int argc, char **argv) {
                         "run after %d checks\n", checks);
         return 1;
     }
-    if (videorec_run)
+    if (videorec_run) {
+        /* Its guest threads have stacks, so it needs all of the guest's RAM. */
+        uint8_t *all = (uint8_t *)calloc(1u, (size_t)GUEST_VRAM_PREFIX_BYTES + SR_GUEST_RAM_SIZE);
+        if (!all) { fprintf(stderr, "psmf_media_selftest: no memory for the guest's RAM\n"); return 2; }
+        g_mem = all + GUEST_VRAM_PREFIX_BYTES;
         return videorec_audio_hooks(argv[2], argv[3]);
+    }
 
     test_mpeg_log_switch_is_cached();
 
