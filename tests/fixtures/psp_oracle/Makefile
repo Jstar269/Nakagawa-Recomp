@@ -491,6 +491,9 @@ else ifeq ($(CASE),cpu-costs)
 CASE_ID = 285
 else ifeq ($(CASE),thread-costs)
 CASE_ID = 286
+# The scratchpad's costs, in a launch of their own: direct access to it is not measured yet.
+else ifeq ($(CASE),scratch-costs)
+CASE_ID = 287
 # 124: the module_start thread cell (probe_module_start.c): does the kernel delete the thread
 # that ran module_start, and free its stack, once module_start returns.
 else ifeq ($(CASE),module-start)
@@ -826,7 +829,7 @@ OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),cpu-edges)
 TARGET = $(BUILD_DIR)/cpu_edges
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
-else ifneq ($(filter cpu-costs thread-costs,$(CASE)),)
+else ifneq ($(filter cpu-costs thread-costs scratch-costs,$(CASE)),)
 TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),vfpu-funnel)
@@ -1179,13 +1182,13 @@ USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library
 endif
 # The cost cases: kuKernelCall, the clock set and its two getters, the displayed buffer's getter for
 # cpu-costs, and from Kernel_Library the calls cpu-edges has; thread-costs suspends no interrupt.
-ifneq ($(filter cpu-costs thread-costs,$(CASE)),)
+ifneq ($(filter cpu-costs thread-costs scratch-costs,$(CASE)),)
 LIBS += -lpspkubridge -lpsppower -lpspdisplay
 USER_MODE_IMPORT_GATE_ARGS += --exact-library KUBridge=0x9060F69D
 USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library SystemCtrlForUser --forbid-library sceReg
 endif
-ifeq ($(CASE),cpu-costs)
+ifneq ($(filter cpu-costs scratch-costs,$(CASE)),)
 USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B
 endif
 ifeq ($(CASE),thread-costs)

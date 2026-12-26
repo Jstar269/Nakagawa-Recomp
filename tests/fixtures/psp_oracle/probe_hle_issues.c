@@ -82,8 +82,8 @@
 #include <string.h>
 
 PSP_MODULE_INFO("PSP_HLE_MEASURE", 0, 1, 0);
-#if PSP_ORACLE_CASE == 106 || PSP_ORACLE_CASE == 108 || PSP_ORACLE_CASE == 121 || PSP_ORACLE_CASE == 122 || PSP_ORACLE_CASE == 125 || PSP_ORACLE_CASE == 163 || PSP_ORACLE_CASE == 165 || PSP_ORACLE_CASE == 168 || PSP_ORACLE_CASE == 169 || PSP_ORACLE_CASE == 170 || PSP_ORACLE_CASE == 171 || PSP_ORACLE_CASE == 173 || PSP_ORACLE_CASE == 174 || PSP_ORACLE_CASE == 175 || PSP_ORACLE_CASE == 176 || PSP_ORACLE_CASE == 182 || PSP_ORACLE_CASE == 183 || PSP_ORACLE_CASE == 184 || PSP_ORACLE_CASE == 285 || PSP_ORACLE_CASE == 286
-/* hle-issues-batch, vfpu-forms, vfpu-funnel, vfpu-sort, vfpu-forms2, vfpu-unmodeled, vfpu-quad-wb, vfpu-basic-arith, vfpu-cc-cmov, vfpu-convert, vfpu-vus2i, vfpu-wide-dot-matrix, vfpu-mfv-mtv, vfpu-constants, vfpu-round-sep, vfpu-prefix-state, vfpu-wider-ops, vfpu-reserved-widths and cpu-costs run VFPU words on the main thread, and thread-costs switches from it;
+#if PSP_ORACLE_CASE == 106 || PSP_ORACLE_CASE == 108 || PSP_ORACLE_CASE == 121 || PSP_ORACLE_CASE == 122 || PSP_ORACLE_CASE == 125 || PSP_ORACLE_CASE == 163 || PSP_ORACLE_CASE == 165 || PSP_ORACLE_CASE == 168 || PSP_ORACLE_CASE == 169 || PSP_ORACLE_CASE == 170 || PSP_ORACLE_CASE == 171 || PSP_ORACLE_CASE == 173 || PSP_ORACLE_CASE == 174 || PSP_ORACLE_CASE == 175 || PSP_ORACLE_CASE == 176 || PSP_ORACLE_CASE == 182 || PSP_ORACLE_CASE == 183 || PSP_ORACLE_CASE == 184 || PSP_ORACLE_CASE == 285 || PSP_ORACLE_CASE == 286 || PSP_ORACLE_CASE == 287
+/* hle-issues-batch, vfpu-forms, vfpu-funnel, vfpu-sort, vfpu-forms2, vfpu-unmodeled, vfpu-quad-wb, vfpu-basic-arith, vfpu-cc-cmov, vfpu-convert, vfpu-vus2i, vfpu-wide-dot-matrix, vfpu-mfv-mtv, vfpu-constants, vfpu-round-sep, vfpu-prefix-state, vfpu-wider-ops, vfpu-reserved-widths, cpu-costs and scratch-costs run VFPU words on the main thread, and thread-costs switches from it;
    without the VFPU attribute the first VFPU instruction traps (probe.c's vfpu-compare case, measured). */
 PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER | THREAD_ATTR_VFPU);
 #else
@@ -118,6 +118,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_CPU_EDGES 209
 #define HLE_CASE_CPU_COSTS 285
 #define HLE_CASE_THREAD_COSTS 286
+#define HLE_CASE_SCRATCH_COSTS 287
 #define HLE_CASE_NULL_CODE_REGISTRATION 128
 #define HLE_CASE_NULL_THREAD_INVOCATION 129
 #define HLE_CASE_NULL_CALLBACK_INVOCATION 130
@@ -214,6 +215,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "thread-costs"
 #define HLE_TEST_ID "PSP-THREAD-COSTS-001"
 #define HLE_LOG "host0:/thread_costs_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_SCRATCH_COSTS
+#define HLE_CAMPAIGN_ID "scratch-costs"
+#define HLE_TEST_ID "PSP-CPU-COSTS-002"
+#define HLE_LOG "host0:/scratch_costs_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_NULL_CODE_REGISTRATION
 #define HLE_CAMPAIGN_ID "null-code-registration"
 #define HLE_TEST_ID "PSP-NULLCODE-001"
@@ -6231,9 +6236,10 @@ static int hle_run(void)
 #endif /* HLE_CASE_CPU_EDGES */
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS || PSP_ORACLE_CASE == HLE_CASE_THREAD_COSTS
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS || PSP_ORACLE_CASE == HLE_CASE_THREAD_COSTS || \
+    PSP_ORACLE_CASE == HLE_CASE_SCRATCH_COSTS
 
-/* PSP-CPU-COSTS-001 and PSP-THREAD-COSTS-001 (#6092): what things cost on the console, in CPU cycles
+/* PSP-CPU-COSTS-001, PSP-CPU-COSTS-002 and PSP-THREAD-COSTS-001 (#6092): what things cost on the console, in CPU cycles
    from COP0 Count (one a cycle, PSP-CPU-EDGES-001), at 222/111 and at 333/166 MHz. PSP-CPU-TIMING-001
    has the independent integer, FPU and VFPU instructions, the cache hits, the streamed misses and six
    API calls at 333 MHz; nothing of that is repeated but two rows that tie the two methods together.
@@ -6245,8 +6251,8 @@ static int hle_run(void)
    middle and largest reading as they were read: the two bridge calls are in every one, and the row
    "empty" is their price. A cost is (row - empty) / units.
 
-   Memory is the probe's own, 8 KiB of eDRAM at 0x041c0000 and, last of all and in a thread of its own,
-   16 bytes of the scratchpad, both put back; the eDRAM rows are skipped when the displayed buffer reaches there. The clocks are put back at
+   Memory is the probe's own and 8 KiB of eDRAM at 0x041c0000, put back; scratch-costs, a launch of its
+   own, uses 16 bytes of the scratchpad and puts them back. The eDRAM rows are skipped when the displayed buffer reaches there. The clocks are put back at
    the end. Nothing is written but the host0 log. */
 
 #include <kubridge.h>
@@ -6309,7 +6315,6 @@ static int cc_clock(int cpu, int bus)
 }
 
 static void cc_measure_all(void);
-static void cc_last(void);
 
 static int hle_run(void)
 {
@@ -6319,10 +6324,7 @@ static int hle_run(void)
     uint32_t w[3] = {(uint32_t)cpu, (uint32_t)bus, 0u};
     hle_record("clock-found", "PASS", (uint32_t)cpu, w, 3u);
     if (cc_clock(222, 111)) cc_measure_all();
-    if (cc_clock(333, 166)) {
-        cc_measure_all();
-        cc_last();
-    }
+    if (cc_clock(333, 166)) cc_measure_all();
     hle_step("clock-restored");
     w[2] = (uint32_t)scePowerSetClockFrequency(cpu, cpu, bus);
     w[0] = (uint32_t)scePowerGetCpuClockFrequencyInt();
@@ -6332,7 +6334,7 @@ static int hle_run(void)
     return restored;
 }
 
-#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS
+#if PSP_ORACLE_CASE != HLE_CASE_THREAD_COSTS
 
 #define CC_LINE 64u
 #define CC_LINES 128u           /* lines a cold walk visits: 8 KiB, half of the data cache */
@@ -6348,8 +6350,10 @@ static int hle_run(void)
 static uint8_t s_cc_near[CC_LINES * CC_LINE] __attribute__((aligned(4096)));
 static uint8_t s_cc_dirt[CC_CACHE] __attribute__((aligned(4096)));
 static uint8_t s_cc_far[CC_FAR_BYTES] __attribute__((aligned(4096)));
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS
 static uint32_t s_cc_code[CC_LINES * CC_LINE / 4u + 16u] __attribute__((aligned(4096)));
 static uint8_t s_cc_saved[CC_VRAM_BYTES] __attribute__((aligned(64)));
+#endif
 static uint32_t s_cc_hot[16] __attribute__((aligned(64)));  /* word 0 points at itself */
 
 /* A body: SETUP once, then REP n times. %0 is its argument. */
@@ -6369,7 +6373,13 @@ static uint32_t s_cc_hot[16] __attribute__((aligned(64)));  /* word 0 points at 
 #define CC_ONES "lui $8, 0x3f80\n\tmtc1 $8, $f0\n\tmtc1 $8, $f1\n\tmtc1 $8, $f2\n\tmtc1 $8, $f3\n\tmtc1 $8, $f4\n\tnop"
 #define CC_VONES "vone.q C000\n\tvone.q C010\n\tvone.q C020\n\tvone.q C030\n\tvidt.q C100\n\tvmidt.q M100\n\tvmidt.q M200\n\tvmidt.q M300\n\tvone.q C400\n\tvone.q C410\n\tvone.q C420\n\tvone.q C430"
 
+/* The bodies both cases with memory rows use. */
 static void cc_empty(void *p) { (void)p; }
+CC_BODY(cc_load_hit, "", 256, "lw $8, 0(%0)")
+CC_BODY(cc_chase_128, "move $8, %0", 128, "lw $8, 0($8)")
+CC_BODY(cc_store_word_64, "", 64, "sw $zero, 32(%0)")
+
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS
 
 /* Integer. */
 CC_BODY(cc_nop, "", 256, "nop")
@@ -6398,8 +6408,6 @@ CC_BODY(cc_branch_on_load, "", 128, "lw $8, 0(%0)\n\tbeq $8, $zero, 1f\n\tnop\n1
 CC_BODY(cc_branch_on_alu, CC_INTS, 128, "addu $8, $8, $9\n\tbeq $8, $zero, 1f\n\tnop\n1:")
 
 /* Loads: `chase` waits for each one, `lines` does not. */
-CC_BODY(cc_load_hit, "", 256, "lw $8, 0(%0)")
-CC_BODY(cc_chase_128, "move $8, %0", 128, "lw $8, 0($8)")
 CC_BODY(cc_chase_64, "move $8, %0", 64, "lw $8, 0($8)")
 CC_BODY(cc_load_use, "", 128, "lw $8, 0(%0)\n\taddu $9, $8, $8")
 CC_BODY(cc_load_1_use, "", 128, "lw $8, 0(%0)\n\tnop\n\taddu $9, $8, $8")
@@ -6409,7 +6417,6 @@ CC_BODY(cc_store_load, CC_INTS, 128, "sw $8, 32(%0)\n\tlw $9, 32(%0)")
 CC_BODY(cc_load_lines_128, "move $9, %0", 128, "lw $8, 0($9)\n\taddiu $9, $9, 64")
 CC_BODY(cc_store_lines_128, "move $9, %0", 128, "sw $zero, 4($9)\n\taddiu $9, $9, 64")
 CC_BODY(cc_load_words_64, "move $9, %0", 64, "lw $8, 0($9)\n\taddiu $9, $9, 4")
-CC_BODY(cc_store_word_64, "", 64, "sw $zero, 32(%0)")
 CC_BODY(cc_store_words_64, "addiu $9, %0, 64", 64, "sw $zero, 4($9)\n\taddiu $9, $9, 8")
 CC_BODY(cc_store_word_8_load, "", 8, "sw $zero, 32(%0)\n\t.rept 7\n\tsw $zero, 32(%0)\n\t.endr\n\tlw $8, 32(%0)")
 
@@ -6490,6 +6497,7 @@ static void cc_writeback_16k(void *p) { sceKernelDcacheWritebackRange(p, CC_CACH
 static void cc_writeback_invalidate_1k(void *p) { sceKernelDcacheWritebackInvalidateRange(p, 1024); }
 static void cc_invalidate_1k(void *p) { sceKernelDcacheInvalidateRange(p, 1024); }
 static void cc_icache_invalidate_all(void *p) { (void)p; sceKernelIcacheInvalidateAll(); }
+#endif /* HLE_CASE_CPU_COSTS */
 
 /* What is done, untimed, before every reading. */
 enum { CC_ASIS, CC_COLD, CC_DIRTY, CC_COLD_CODE };
@@ -6504,6 +6512,17 @@ typedef struct CcCell {
 } CcCell;
 
 #define CC_AT(address) ((void *)(uintptr_t)(address))
+#if PSP_ORACLE_CASE == HLE_CASE_SCRATCH_COSTS
+/* Two rows of ordinary memory to compare with, then the scratchpad. */
+static const CcCell k_cc_cells[] = {
+    {"empty", cc_empty, NULL, 1, 0},
+    {"load-hit", cc_load_hit, s_cc_hot, 256, 0},
+    {"load-hit-chase", cc_chase_128, s_cc_hot, 128, 0},
+    {"scratch-chase", cc_chase_128, CC_AT(CC_SCRATCH), 128, 0},
+    {"scratch-load", cc_load_hit, CC_AT(CC_SCRATCH), 256, 0},
+    {"scratch-store", cc_store_word_64, CC_AT(CC_SCRATCH - 28u), 64, 0},
+};
+#else
 static const CcCell k_cc_cells[] = {
     {"empty", cc_empty, NULL, 1, 0},
     {"empty-cold", cc_empty, NULL, 1, CC_COLD},
@@ -6550,9 +6569,6 @@ static const CcCell k_cc_cells[] = {
     {"uncached-store-word", cc_store_word_64, NULL, 64, 0},
     {"uncached-store-words", cc_store_words_64, NULL, 64, 0},
     {"uncached-8stores-load", cc_store_word_8_load, NULL, 8, 0},
-    {"scratch-chase", cc_chase_128, CC_AT(CC_SCRATCH), 128, 0},
-    {"scratch-load", cc_load_hit, CC_AT(CC_SCRATCH), 256, 0},
-    {"scratch-store", cc_store_word_64, CC_AT(CC_SCRATCH - 28u), 64, 0},
     {"vram-miss-chase", cc_chase_128, CC_AT(CC_VRAM), 128, CC_COLD},
     {"vram-uncached-chase", cc_chase_64, CC_AT(CC_VRAM | CC_UNCACHED), 64, 0},
     {"vram-uncached-load-words", cc_load_words_64, CC_AT(CC_VRAM | CC_UNCACHED), 64, 0},
@@ -6623,6 +6639,7 @@ static const CcCell k_cc_cells[] = {
     {"call-get-thread-id", cc_get_thread_id, NULL, 16, CC_IRQ_ON},
     {"call-system-time", cc_system_time, NULL, 16, CC_IRQ_ON},
 };
+#endif
 #define CC_CELLS (sizeof(k_cc_cells) / sizeof(k_cc_cells[0]))
 
 /* `count` pointers, `step` bytes apart from `at`, each to the next and the last to the first, stored
@@ -6635,6 +6652,7 @@ static void cc_chain(uint8_t *at, uint32_t step, uint32_t count, uint32_t bits)
     }
 }
 
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS
 static void cc_make_code(void)
 {
     for (uint32_t i = 0; i < CC_LINES; i++) {
@@ -6648,6 +6666,7 @@ static void cc_make_code(void)
     sceKernelDcacheWritebackInvalidateAll();
     sceKernelIcacheInvalidateAll();
 }
+#endif
 
 static void cc_before(int what)
 {
@@ -6692,6 +6711,7 @@ static void *cc_argument(const CcCell *cell)
     return cell->arg;
 }
 
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS
 /* 1 when no buffer that is on the screen reaches the eDRAM the probe uses. */
 static int cc_vram_free(void)
 {
@@ -6701,6 +6721,7 @@ static int cc_vram_free(void)
     const uint32_t at = (uint32_t)(uintptr_t)top & 0x1fffffffu;
     return at < 0x04000000u || at + 512u * 272u * 4u <= CC_VRAM || at >= CC_VRAM + CC_VRAM_BYTES;
 }
+#endif
 
 /* One cell: a first reading with interrupts on, so that a body that faults does it there, then the warm
    ones and the CC_REPEATS that count. */
@@ -6722,10 +6743,7 @@ static void cc_cell(const CcCell *cell, int skip)
     cc_row(cell->name, skip ? "SKIP" : "PASS", v, cell->units, first);
 }
 
-static int cc_is_scratch(const CcCell *cell)
-{
-    return strncmp(cell->name, "scratch-", 8) == 0;
-}
+#if PSP_ORACLE_CASE == HLE_CASE_CPU_COSTS
 
 static void cc_measure_all(void)
 {
@@ -6733,9 +6751,7 @@ static void cc_measure_all(void)
     cc_make_code();
     if (vram) memcpy(s_cc_saved, CC_AT(CC_VRAM | CC_UNCACHED), CC_VRAM_BYTES);
     for (uint32_t i = 0; i < CC_CELLS; i++) {
-        if (!cc_is_scratch(&k_cc_cells[i])) {
-            cc_cell(&k_cc_cells[i], !vram && strncmp(k_cc_cells[i].name, "vram-", 5) == 0);
-        }
+        cc_cell(&k_cc_cells[i], !vram && strncmp(k_cc_cells[i].name, "vram-", 5) == 0);
     }
     if (vram) {
         sceKernelDcacheWritebackInvalidateAll();
@@ -6743,8 +6759,11 @@ static void cc_measure_all(void)
     }
 }
 
-/* The scratchpad last of all, in a thread of its own that asks for it: whether a user thread may touch
-   it directly is not measured yet. At 333 MHz only. */
+#else /* HLE_CASE_SCRATCH_COSTS */
+
+/* The scratchpad in a thread of its own that asks for it: whether a user thread may touch it directly is
+   not measured yet, and a sceIoWrite from it once hung the console (PSP-MEMEDGE-001). A thread that hung
+   once is not tried again at the other clock. */
 static volatile int s_cc_scratch_done;
 static int cc_scratch_thread(SceSize args, void *argp)
 {
@@ -6754,16 +6773,27 @@ static int cc_scratch_thread(SceSize args, void *argp)
     hle_step("scratch-touch");
     memcpy(saved, CC_AT(CC_SCRATCH), sizeof(saved));
     for (uint32_t i = 0; i < CC_CELLS; i++) {
-        if (cc_is_scratch(&k_cc_cells[i])) cc_cell(&k_cc_cells[i], 0);
+        if (strncmp(k_cc_cells[i].name, "scratch-", 8) == 0) cc_cell(&k_cc_cells[i], 0);
     }
     memcpy(CC_AT(CC_SCRATCH), saved, sizeof(saved));
     s_cc_scratch_done = 1;
     return 0;
 }
 
-static void cc_last(void)
+static void cc_measure_all(void)
 {
+    static int s_hung;
     SceUInt timeout = 5000000u;
+    uint32_t w[3] = {HLE_SENTINEL, HLE_SENTINEL, HLE_SENTINEL};
+    const char *const row = s_cc_mhz == 222 ? "scratch-thread-222" : "scratch-thread-333";
+    for (uint32_t i = 0; i < CC_CELLS; i++) {
+        if (strncmp(k_cc_cells[i].name, "scratch-", 8) != 0) cc_cell(&k_cc_cells[i], 0);
+    }
+    if (s_hung) {
+        hle_record(row, "SKIP", HLE_SENTINEL, w, 3u);
+        return;
+    }
+    s_cc_scratch_done = 0;
     const SceUID thread = sceKernelCreateThread("nk_cost_scratch", cc_scratch_thread, 0x30, 0x4000,
                                                 PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU | CC_ATTR_SCRATCH,
                                                 NULL);
@@ -6773,9 +6803,14 @@ static void cc_last(void)
         if (waited >= 0) (void)sceKernelDeleteThread(thread);
         else (void)sceKernelTerminateDeleteThread(thread);
     }
-    const uint32_t w[3] = {(uint32_t)thread, (uint32_t)started, (uint32_t)waited};
-    hle_record("scratch-thread", s_cc_scratch_done ? "PASS" : "HANG", (uint32_t)waited, w, 3u);
+    w[0] = (uint32_t)thread;
+    w[1] = (uint32_t)started;
+    w[2] = (uint32_t)waited;
+    s_hung = !s_cc_scratch_done;
+    hle_record(row, s_hung ? "HANG" : "PASS", (uint32_t)waited, w, 3u);
 }
+
+#endif /* HLE_CASE_CPU_COSTS */
 
 #else /* HLE_CASE_THREAD_COSTS */
 
@@ -6942,13 +6977,9 @@ static void cc_measure_all(void)
     ct_delays();
 }
 
-static void cc_last(void)
-{
-}
-
 #endif
 
-#endif /* HLE_CASE_CPU_COSTS || HLE_CASE_THREAD_COSTS */
+#endif /* HLE_CASE_CPU_COSTS || HLE_CASE_THREAD_COSTS || HLE_CASE_SCRATCH_COSTS */
 
 /* ------------------------------------------------------------------------- */
 
