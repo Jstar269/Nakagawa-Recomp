@@ -60184,8 +60184,8 @@ static void test_sas_envelope_curve_paths_and_refusals(void) {
     /* A linear decay that lands exactly on the sustain level ends there: for the linear decay the
      * switch is height <= level, so 0x20000000 is held. PPSSPP's model switched only below the level
      * and held 0x1FF00000; PSP-SAS-002 measures the PSP stopping a linear decay on the level (its
-     * bound runs, at 0x30000000; test_sas_adsr_psp_sas_002_curve_runs). The exponential and DIRECT
-     * decays keep PPSSPP's below-the-level switch (test_sas_envelope_nonlinear_decay_keeps_ppsspp_rule). */
+     * bound runs, at 0x30000000; test_sas_adsr_psp_sas_002_curve_runs). The exponential decay does too, and
+     * DIRECT keeps PPSSPP's below-the-level switch (test_sas_envelope_decay_at_the_level). */
     sas_env_cell_begin(&cpu, core, pcm, 256u);
     expect(sas_env_cell_call(&cpu, rates, core, 7, 0x40000000u, 0x00100000u, 0, 0) == 0,
            "ADSR: attack, decay 0x100000, sustain held");
@@ -60301,8 +60301,8 @@ static void test_sas_envelope_curve_paths_and_refusals(void) {
  * PPSSPP's model holds 0x2ff00000 in the bound run, because its decay leaves for the sustain only below
  * the level; sas_envelope.h ends a linear decay at the level, as the record shows. bound pins that
  * equality, and bound-half, whose step overshoots the level, is the control that passes either way.
- * Both runs use the linear decay, so the record says nothing about the exponential or DIRECT decay at
- * the level; those keep PPSSPP's rule (test_sas_envelope_nonlinear_decay_keeps_ppsspp_rule).
+ * Both runs use the linear decay. For the exponential one pair p4 says the same: it holds 0x04000000, its level. DIRECT
+ * at the level is not recorded and keeps PPSSPP's rule (test_sas_envelope_decay_at_the_level).
  *
  * The probe makes one call it does not record, __sceSasCore; its result is checked only as a runtime
  * precondition. */
@@ -60465,6 +60465,12 @@ static void test_sas_simple_adsr_psp_sas_002_pairs(void) {
                      (unsigned)pair, (unsigned)r->calls[0], (unsigned)r->calls[1],
                      (unsigned)k_sas_adsr_simple_pairs[pair].end_flag, (unsigned)pair);
             expect(r->calls[9] == k_sas_adsr_simple_pairs[pair].end_flag, what);
+        }
+        if (pair == 4u) {
+            int held = 1;
+            for (uint32_t g = 256u; g < SAS_ADSR_PAIR_ON + SAS_ADSR_PAIR_OFF; g++) held = held && r->heights[g] == 0x04000000u;
+            expect(held, "SimpleADSR p4 (0xb800/0x5fdf): decay code 0 stops at the sustain level, 0x04000000, and holds it "
+                         "(PSP-SAS-002 sas-adsr-p4-h*)");
         }
         if (pair == 8u) {
             expect(r->heights[SAS_ADSR_P8_ZERO_GRAIN - 1u] != 0u && r->heights[SAS_ADSR_P8_ZERO_GRAIN] == 0u,
@@ -60707,34 +60713,28 @@ static void test_sas_adsr_psp_sas_002_curve_runs(void) {
            "(PSP-SAS-002 sas-adsr-expatk-h00 out0)");
 }
 
-/* Controls for the decay curves PSP-SAS-002 does not measure at the sustain level (#2807). The record's
- * bound runs pin the linear decay ending at the level; these two pin that the exponential and DIRECT
- * decays keep PPSSPP's rule of ending only below it. This is PPSSPP-derived behaviour kept, not
- * PSP-measured. Each uses the probe's core and voice, a one-step linear attack (0x40000000) and
- * sustain level 0x30000000, and reads the height after the first two grains of 256.
+/* Two decays that land on the sustain level exactly (#2807). Each uses the probe's core and voice, a one-step
+ * linear attack (0x40000000) and sustain level 0x30000000, and reads the height after the first two grains of 256.
  * - Exponential decay, rate 0x40000000, zero-rate linear sustain. The first decay step gives
- *   0x40000000 - (0x40000000 + 3) / 4 = 0x30000000, exactly the level, so the decay steps again:
- *   0x30000000 + ((0x10000000 * 0x40000000) >> 32) - 0x10000000 = 0x24000000, below the level, which
- *   the sustain then holds. Ending at the level would hold 0x30000000.
+ *   0x40000000 - (0x40000000 + 3) / 4 = 0x30000000, exactly the level, which is held. That an exponential decay ends
+ *   at the level rests on pair p4 of PSP-SAS-002 alone; one step more would hold 0x24000000.
  * - DIRECT decay with rate 0x30000000, the level, and a linear sustain of 0x00100000 per step. DIRECT
  *   sets the height to 0x30000000 on every step and never goes below the level, so the envelope stays
  *   in the decay at 0x30000000. Ending at the level would start the sustain and read
- *   0x30000000 - 254 * 0x00100000 = 0x20200000 after the first grain. */
+ *   0x30000000 - 254 * 0x00100000 = 0x20200000 after the first grain. PPSSPP-derived, not PSP-measured. */
 #define SAS_ADSR_CURVE_LINEAR_INC  0u   /* __sceSasSetADSRmode curve numbers (PspSasADSRCurveModes) */
 #define SAS_ADSR_CURVE_LINEAR_DEC  1u
 #define SAS_ADSR_CURVE_EXP_DEC     3u
 #define SAS_ADSR_CURVE_DIRECT      5u
 #define SAS_ADSR_CONTROL_LEVEL     0x30000000u
-#define SAS_ADSR_CONTROL_EXP_HELD  0x24000000u
-static void test_sas_envelope_nonlinear_decay_keeps_ppsspp_rule(void) {
+static void test_sas_envelope_decay_at_the_level(void) {
     CpuState cpu;
     static const struct {
         uint32_t decay_curve, decay_rate, sustain_rate, held;
         const char *what;
     } controls[] = {
-        {SAS_ADSR_CURVE_EXP_DEC, 0x40000000u, 0u, SAS_ADSR_CONTROL_EXP_HELD,
-         "exponential decay 0x40000000 that lands on sustain level 0x30000000 steps once more and holds "
-         "0x24000000 (PPSSPP-derived, not PSP-measured)"},
+        {SAS_ADSR_CURVE_EXP_DEC, 0x40000000u, 0u, SAS_ADSR_CONTROL_LEVEL,
+         "exponential decay 0x40000000 that lands on sustain level 0x30000000 ends there"},
         {SAS_ADSR_CURVE_DIRECT, SAS_ADSR_CONTROL_LEVEL, 0x00100000u, SAS_ADSR_CONTROL_LEVEL,
          "DIRECT decay at the sustain level stays in the decay at 0x30000000; the falling sustain never "
          "starts (PPSSPP-derived, not PSP-measured)"},
@@ -62561,6 +62561,45 @@ static void test_sas_voice_psp_sas_012_cells(void) {
         snprintf(what, sizeof(what), "PSP-SAS-012 sas-voice-%s: every sample is a PSP's", name);
         expect(same, what);
     }
+    sr_hle_test_sas_reset();
+}
+
+/* What the voice setters answer at their limits, on a core initialised for 16 voices: the argument cells of the
+ * sas-mix capture of PSP-SAS-003 (sas-mix-a-volume, -voice and -pcm), PSP-measured. A sound of a negative size is
+ * empty here and reads nothing. */
+static void test_sas_voice_setter_limits(void) {
+    static const struct { uint32_t nid, voice, a, b, c, want; const char *what; } cells[] = {
+        {NID_SAS_MIX_SET_VOLUME, 16u, 0x1000u, 0x1000u, 0u, 0u, "SetVolume takes voice 16"},
+        {NID_SAS_MIX_SET_PITCH, 16u, 0x1000u, 0u, 0u, 0u, "SetPitch takes voice 16"},
+        {NID_SAS_MIX_SET_VOICE, 16u, SAS_MIX_FLAT, 1024u, 1u, 0u, "SetVoice takes voice 16"},
+        {NID_SAS_MIX_SET_VOICE_PCM, 16u, SAS_MIX_PCM, 256u, 0u, 0u, "SetVoicePCM takes voice 16"},
+        {NID_SAS_MIX_SET_VOLUME, 32u, 0x1000u, 0x1000u, 0u, 0x80420010u, "SetVolume refuses voice 32"},
+        {NID_SAS_MIX_SET_PITCH, 0xffffffffu, 0x1000u, 0u, 0u, 0x80420010u, "SetPitch refuses voice -1"},
+        {NID_SAS_MIX_SET_VOICE, 32u, SAS_MIX_FLAT, 1024u, 1u, 0x80420010u, "SetVoice refuses voice 32"},
+        {NID_SAS_MIX_SET_VOICE, 32u, SAS_MIX_FLAT, 17u, 1u, 0x80420014u, "SetVoice names a bad size before voice 32"},
+        {NID_SAS_MIX_SET_VOICE, 0u, SAS_MIX_FLAT, 0xfffffff0u, 1u, 0u, "SetVoice takes the size -16"},
+        {NID_SAS_MIX_SET_VOICE, 0u, SAS_MIX_FLAT, 0u, 1u, 0x80420014u, "SetVoice refuses the size 0"},
+        {NID_SAS_MIX_SET_VOICE_PCM, 32u, SAS_MIX_PCM, 0u, 0u, 0x8042001au, "SetVoicePCM names a bad count before voice 32"},
+        {NID_SAS_MIX_SET_VOICE_PCM, 0u, SAS_MIX_PCM, 0u, 0u, 0x8042001au, "SetVoicePCM refuses 0 samples"},
+        {NID_SAS_MIX_SET_VOICE_PCM, 0u, SAS_MIX_PCM, 0xffffffffu, 0u, 0x8042001au, "SetVoicePCM refuses -1 samples"},
+        {NID_SAS_MIX_SET_VOICE_PCM, 0u, SAS_MIX_PCM, 0x10001u, 0u, 0x8042001au, "SetVoicePCM refuses 0x10001 samples"},
+        {NID_SAS_MIX_SET_VOICE_PCM, 0u, SAS_MIX_PCM, 0x10000u, 0u, 0u, "SetVoicePCM takes 0x10000 samples"},
+        {NID_SAS_MIX_SET_VOICE_PCM, 0u, SAS_MIX_PCM, 256u, 0xfffffffeu, 0u, "SetVoicePCM takes the loop start -2"},
+    };
+    CpuState cpu;
+    char what[96];
+    sas_mix_cell_begin(&cpu);
+    expect(sas_init_call(&cpu, SAS_MIX_CORE, SAS_MIX_GRAIN, 16u, 0u, 44100u) == 0u, "sas-mix-a: an init for 16 voices");
+    for (size_t i = 0; i < sizeof(cells) / sizeof(cells[0]); i++) {
+        snprintf(what, sizeof(what), "sas-mix-a: %s", cells[i].what);
+        expect(sas_voice_do(cells[i].nid, cells[i].voice, cells[i].a, cells[i].b, cells[i].c, 0, 0) == cells[i].want, what);
+    }
+    /* The last cell's sound ends once; an empty one is silent and ends with its first grain, at the end of memory too. */
+    int ok = sas_mix_envelope(&cpu) == 0u && sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
+    expect(ok && (sas_mix_end_flag(&cpu) & 1u), "sas-mix-a: a loop start of -2 does not loop (inferred)");
+    ok = sas_voice_do(NID_SAS_MIX_SET_VOICE, 0u, SR_GUEST_RAM_END - 16u, 0xfffffff0u, 1u, 0, 0) == 0u && sas_adsr_key_on(&cpu) == 0u;
+    expect(ok && sas_key_window(&cpu, &ok) == SAS_KEY_NONE && (sas_mix_end_flag(&cpu) & 1u),
+           "sas-mix-a: a sound of size -16 is empty and ends at once");
     sr_hle_test_sas_reset();
 }
 
@@ -91266,6 +91305,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_noise_all_64_clocks();
     test_sas_voice_psp_sas_012_cells();
     test_sas_pause_in_the_key_on_delay();
+    test_sas_voice_setter_limits();
     test_sas_key_beyond_psp_sas_005();
     test_sas_sound_set_while_playing_is_noted_once();
     test_sas_vag_loop_without_a_start_mark();
@@ -91276,7 +91316,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_simple_adsr_psp_sas_002_pairs();
     test_sas_adsr_mode_psp_sas_002_table();
     test_sas_adsr_psp_sas_002_curve_runs();
-    test_sas_envelope_nonlinear_decay_keeps_ppsspp_rule();
+    test_sas_envelope_decay_at_the_level();
     test_sas_mix_psp_sas_003_withmix_cells();
     test_sas_core_with_mix_capture_20261126_cells();
     test_sas_core_with_mix_capture_20261126_voice_advance();

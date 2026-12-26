@@ -1309,6 +1309,7 @@ void hle_register_output2_audio_handlers(void) {
 #define SAS_ERROR_INVALID_STATE 0x80420016u
 #define SAS_ERROR_VOLUME_VAL    0x80420018u
 #define SAS_ERROR_ADSR_VAL      0x80420019u
+#define SAS_ERROR_PCM_SIZE      0x8042001au
 #define SAS_ERROR_FX_TYPE       0x80420020u
 #define SAS_ERROR_FX_FEEDBACK   0x80420021u
 #define SAS_ERROR_FX_DELAY      0x80420022u
@@ -1389,6 +1390,7 @@ static int s_sas_max_voices = SAS_VOICES;
 static int s_sas_withmix_raw_noted, s_sas_withmix_gain_noted;
 static int s_sas_reverb_noted;   /* likewise, once per process */
 static int s_sas_loop_start_noted;   /* likewise: a PPSSPP-derived rule */
+static int s_sas_negative_size_noted;
 static int s_sas_key_before_source_noted, s_sas_set_while_playing_noted;   /* likewise */
 /* Ace Mode's sas=sinc for the run (sr_hle_sas_set_band_limited); 0 is authentic. */
 static int s_sas_band_limited;
@@ -1475,7 +1477,7 @@ void sr_hle_test_sas_reset(void) {
     hle_sas_guest_reset();
     s_sas_withmix_raw_noted = s_sas_withmix_gain_noted = 0;   /* observe the once-per-process notes */
     s_sas_reverb_noted = 0;
-    s_sas_loop_start_noted = 0;
+    s_sas_loop_start_noted = s_sas_negative_size_noted = 0;
     s_sas_key_before_source_noted = s_sas_set_while_playing_noted = 0;
 }
 /* The envelope cells count a curve's steps from the start of a grain: no key-on delay in front of them. */
@@ -1574,6 +1576,17 @@ static uint32_t sas_require_core(uint32_t core) {
     uint32_t e = sas_core_address_ok(core);
     if (e) return e;
     if (!s_sas_core.initialized || core != s_sas_core.core) return SAS_ERROR_NOTINIT;
+    return 0;
+}
+
+/* A voice for __sceSasSetVoice, __sceSasSetVoicePCM, __sceSasSetPitch and __sceSasSetVolume, which take all 32 after an
+ * init with fewer: PSP-measured for voice 16 of 16 (PSP-SAS-003, sas-mix-a-volume, -voice and -pcm). The mixer does not
+ * play one beyond the init's count, and the other calls refuse it; neither is measured. */
+static uint32_t sas_any_voice_for(uint32_t core, uint32_t voice, SasVoice **out) {
+    uint32_t e = sas_require_core(core);
+    if (e) return e;
+    if (voice >= SAS_VOICES) return SAS_ERROR_VOICE_INDEX;
+    *out = &s_sasv[voice];
     return 0;
 }
 
@@ -2139,14 +2152,24 @@ static void sas_voice_clear_source(SasVoice *v) {
 }
 
 static uint32_t h_SasSetVoice(CpuState *s) {
-    SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
-    int32_t size = (int32_t)A3, loop = (int32_t)stack_arg(s, 0);
+    SasVoice *v; uint32_t e = sas_require_core(A0);
+    const int32_t given = (int32_t)A3, loop = (int32_t)stack_arg(s, 0);
     if (e) return e;
-    if (size <= 0 || (((uint32_t)size & 15u) != 0)) return SAS_ERROR_ADPCM_SIZE;
+    /* A bad size is named before a bad voice, and a negative size in whole blocks is taken (-16): PSP-measured
+     * (PSP-SAS-003, sas-mix-a-voice). What a PSP plays then is not measured. Here it is a sound without a block,
+     * which ends at once, so that nothing outside the guest's memory is read. */
+    if (given == 0 || ((uint32_t)given & 15u) != 0) return SAS_ERROR_ADPCM_SIZE;
+    e = sas_any_voice_for(A0, A1, &v);
+    if (e) return e;
     if (loop != 0 && loop != 1) return SAS_ERROR_LOOP_MODE;
-    if (!A2 || !sr_guest_span_readable(A2, (uint32_t)size)) return SAS_ERROR_ADDRESS;
+    const uint32_t size = given < 0 ? 1u : (uint32_t)given;   /* 1: less than a block */
+    if (!A2 || !sr_guest_span_readable(A2, size)) return SAS_ERROR_ADDRESS;
+    if (given < 0 && !s_sas_negative_size_noted) {
+        s_sas_negative_size_noted = 1;
+        fprintf(stderr, "HLE: __sceSasSetVoice took the negative size %d, as a PSP does; the sound is empty here\n", (int)given);
+    }
     if (v->type == SAS_VOICE_VAG && v->on && v->keyed && !v->paused) {
-        v->next_vag = A2; v->next_size = (uint32_t)size; v->next_loop = loop;
+        v->next_vag = A2; v->next_size = size; v->next_loop = loop;
         if (!s_sas_set_while_playing_noted) {
             s_sas_set_while_playing_noted = 1;
             fputs("HLE: SAS_SOUND_SET_WHILE_PLAYING: a sound was set on a SAS voice that still plays another "
@@ -2159,19 +2182,24 @@ static uint32_t h_SasSetVoice(CpuState *s) {
     const int starts = v->waits && !v->paused;
     if (starts) v->waits = 0;
     sas_voice_clear_source(v);
-    v->type = SAS_VOICE_VAG; v->vag = A2; v->vag_size = (uint32_t)size; v->loop_requested = loop;
+    v->type = SAS_VOICE_VAG; v->vag = A2; v->vag_size = size; v->loop_requested = loop;
     if (starts) { v->keyed = 1; sas_voice_start(v); }
     return 0;
 }
 
 static uint32_t h_SasSetVoicePCM(CpuState *s) {
-    SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
-    int32_t samples = (int32_t)A3, loop_start = (int32_t)stack_arg(s, 0);
-    uint32_t bytes = 0;
+    SasVoice *v; uint32_t e = sas_require_core(A0);
+    const int32_t samples = (int32_t)A3;
+    int32_t loop_start = (int32_t)stack_arg(s, 0);
     if (e) return e;
-    if (samples <= 0 || !sr_size_mul_ok((uint32_t)samples, 2u, &bytes)) return SAS_ERROR_ADPCM_SIZE;
-    if (loop_start < -1 || loop_start >= samples) return SAS_ERROR_LOOP_MODE;
-    if (!A2 || !sr_guest_span_readable(A2, bytes)) return SAS_ERROR_ADDRESS;
+    /* PSP-measured (PSP-SAS-003, sas-mix-a-pcm): 0, -1 and 0x10001 samples answer 0x8042001a, before a bad voice, and
+     * a loop start of -2 is taken. That it means no loop, like -1, is inferred. */
+    if (samples <= 0 || samples > 0x10000) return SAS_ERROR_PCM_SIZE;
+    e = sas_any_voice_for(A0, A1, &v);
+    if (e) return e;
+    if (loop_start >= samples) return SAS_ERROR_LOOP_MODE;
+    if (loop_start < 0) loop_start = -1;
+    if (!A2 || !sr_guest_span_readable(A2, (uint32_t)samples * 2u)) return SAS_ERROR_ADDRESS;
     v->falls |= v->type == SAS_VOICE_VAG && v->on && v->keyed && !v->paused;
     sas_voice_clear_source(v);
     v->type = SAS_VOICE_PCM; v->pcm = A2; v->pcm_samples = (uint32_t)samples;
@@ -2186,7 +2214,7 @@ static uint32_t h_SasSetVoicePCM(CpuState *s) {
  * a pitch is set again: PSP-measured (PSP-SAS-008, sas-rest-pitch-stop and -zero). For a PCM voice that is
  * inferred. */
 static uint32_t h_SasSetPitch(CpuState *s) {
-    SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
+    SasVoice *v; uint32_t e = sas_any_voice_for(A0, A1, &v);
     int32_t pitch = (int32_t)A2;
     if (e) return e;
     if (pitch < SAS_PITCH_MIN || pitch > SAS_PITCH_MAX) return SAS_ERROR_PITCH_VAL;
@@ -2194,7 +2222,7 @@ static uint32_t h_SasSetPitch(CpuState *s) {
 }
 
 static uint32_t h_SasSetVolume(CpuState *s) {
-    SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
+    SasVoice *v; uint32_t e = sas_any_voice_for(A0, A1, &v);
     int32_t l = (int32_t)A2, r = (int32_t)A3;
     int32_t el = (int32_t)stack_arg(s, 0), er = (int32_t)stack_arg(s, 1);
     if (e) return e;
