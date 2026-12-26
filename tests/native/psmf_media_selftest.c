@@ -436,7 +436,9 @@ static void emit_nal(ByteOut *o, uint8_t hdr, const BitW *rbsp) {
  * pic_order_cnt_lsb, so its 90 pictures never wrap either, and a VUI bitstream_restriction that
  * fixes the output order a conforming decoder must produce (max_num_reorder_frames 1,
  * max_dec_frame_buffering 2).  Every other stream keeps the 4-bit fields and no VUI. */
-static void write_sps_full(BitW *w, uint32_t w_mbs, uint32_t h_mbs, int reorder) {
+enum { SPS_NAMES_REORDER = 1, SPS_NAMES_NO_REORDER = 2 };   /* what the bitstream restriction says, or 0: none */
+static void write_sps_full(BitW *w, uint32_t w_mbs, uint32_t h_mbs, int restriction) {
+    const int reorder = restriction == SPS_NAMES_REORDER;
     bw_u(w, 66u, 8);          /* profile_idc: baseline */
     bw_u(w, 0u, 8);           /* constraint set flags  */
     bw_u(w, 30u, 8);          /* level_idc 3.0         */
@@ -451,8 +453,8 @@ static void write_sps_full(BitW *w, uint32_t w_mbs, uint32_t h_mbs, int reorder)
     bw_bit(w, 1);             /* frame_mbs_only_flag */
     bw_bit(w, 1);             /* direct_8x8_inference_flag */
     bw_bit(w, 0);             /* frame_cropping_flag */
-    bw_bit(w, reorder);       /* vui_parameters_present_flag */
-    if (reorder) {
+    bw_bit(w, restriction != 0);   /* vui_parameters_present_flag */
+    if (restriction) {
         for (int i = 0; i < 5; i++)
             bw_bit(w, 0);     /* aspect ratio, overscan, video signal, chroma location, timing */
         bw_bit(w, 0);         /* nal_hrd_parameters_present_flag */
@@ -464,8 +466,8 @@ static void write_sps_full(BitW *w, uint32_t w_mbs, uint32_t h_mbs, int reorder)
         bw_ue(w, 0u);         /* max_bits_per_mb_denom */
         bw_ue(w, 15u);        /* log2_max_mv_length_horizontal */
         bw_ue(w, 15u);        /* log2_max_mv_length_vertical */
-        bw_ue(w, 1u);         /* max_num_reorder_frames */
-        bw_ue(w, 2u);         /* max_dec_frame_buffering */
+        bw_ue(w, reorder ? 1u : 0u);   /* max_num_reorder_frames */
+        bw_ue(w, reorder ? 2u : 1u);   /* max_dec_frame_buffering */
     }
     bw_trailing(w);
 }
@@ -6835,6 +6837,7 @@ static uint32_t av_split_picture_at(const uint8_t *ps, uint32_t n, int k) {
  * `table` a group begins with a private stream 2 packet that holds the size of each of its pictures. */
 enum { SL_PICTURES = 24, SL_GROUP = 8, SL_MBS = FIX_W_MBS * FIX_H_MBS, SL_CAP = 256u * 1024u };
 static int s_sl_group = SL_GROUP;                /* a case can have longer groups */
+static int s_sl_names_no_reorder;               /* the SPS says that no picture is reordered */
 static uint32_t s_sl_sound;                      /* packs with sound alone after each group */
 static uint8_t s_sl_ps[SL_CAP];
 static uint32_t s_sl_packets;
@@ -6856,7 +6859,7 @@ static void sl_picture(int k, ByteOut *out) {
     bo_raw(out, aud, sizeof(aud));
     if (!g) {
         bw_reset(&w, scratch, sizeof(scratch));
-        write_sps_ex(&w, FIX_W_MBS, FIX_H_MBS);
+        write_sps_full(&w, FIX_W_MBS, FIX_H_MBS, s_sl_names_no_reorder ? SPS_NAMES_NO_REORDER : 0);
         emit_nal(out, 0x67, &w);
         bw_reset(&w, scratch, sizeof(scratch));
         write_pps(&w);
@@ -7016,6 +7019,7 @@ static int s_sl_seen[SL_SEEN], s_sl_shown;       /* the picture shown, or -1 whe
 static int s_sl_early_end, s_sl_refused;
 static int s_sl_at_once, s_sl_at_stop;           /* units taken when the reader first has nothing, and the
                                                   * pictures shown up to a stop then */
+static int s_sl_overcounted;                     /* more units decoded than were handed out */
 static uint64_t s_sl_lost_at_stop;               /* pictures that the stop's own one overwrote */
 static int s_sl_stops;                           /* sceMpegAvcDecodeStopYCbCr during a late read */
 static uint32_t s_sl_file, s_sl_short;           /* packets served over all plays; the next cut */
@@ -7073,6 +7077,10 @@ static void sl_drain(uint32_t avc) {
             const uint32_t d = guest_mpeg_import(NID_DECODE_YCBCR, EF_DESC, EF_AU, EF_YCPTR, EF_INIT, 0u);
             s_sl_refused |= d != 0u && d != SCE_MPEG_ERROR_NO_DATA;
             if (MEM_R32(EF_INIT) == 1u) sl_show(0);
+            /* A unit handed out again to decode out the rest owes no picture of its own: counted as one, it would
+             * cost a good picture after a later stop. */
+            const Mpeg *ctx = mpeg_find(EF_DESC);
+            s_sl_overcounted |= ctx && ctx->ycbcrWant > ctx->h264Units;
         }
     }
 }
@@ -7096,7 +7104,7 @@ static void sl_poll(uint32_t avc, uint32_t ms) {
 /* Plays `run`; returns the context, or NULL when there is no decoder. The caller ends sceMpeg. */
 static Mpeg *sl_play(const SlRun *run, uint32_t *avc_out) {
     s_sl_run = run;
-    s_sl_file = s_sl_shown = s_sl_early_end = s_sl_refused = 0;
+    s_sl_file = s_sl_shown = s_sl_early_end = s_sl_refused = s_sl_overcounted = 0;
     s_sl_at_once = s_sl_at_stop = -1;
     s_sl_short = run->every ? run->every : run->cut ? run->cut : UINT32_MAX;
     (void)sr_h264_select_backend_object(run->holds ? &s_sl_backend : s_sp_platform);
@@ -7150,7 +7158,7 @@ static Mpeg *sl_play(const SlRun *run, uint32_t *avc_out) {
  * sceMpegAvcDecodeStopYCbCr hands over, and the ring is empty. */
 static int sl_end(Mpeg *ctx, uint32_t avc) {
     sl_poll(avc, 2u * MPEG_FEED_WAIT_US / 1000u);
-    const int over = ctx->streamEnded && ctx->videoEnd && !ctx->h264DemuxFailed && !s_sl_refused;
+    const int over = ctx->streamEnded && ctx->videoEnd && !ctx->h264DemuxFailed && !s_sl_refused && !s_sl_overcounted;
     if (!s_sl_run->rgb) {
         MEM_W32(EF_INIT, 0u);
         s_sl_refused |= guest_mpeg_import(NID_STOP_YCBCR, EF_DESC, EF_YCPTR, EF_INIT, 0u, 0u) != 0u;
@@ -7225,7 +7233,8 @@ static int sl_platform_holds(void) {
         if (sr_h264_frame_ex(id, 0, &target, &info) > 0) first = k + 1;
     }
     if (id >= 0) sr_h264_destroy(id);
-    printf("slow reader: the decoder gives its first picture after %d units in groups of %d\n", first, s_sl_group);
+    printf("slow reader: the decoder gives its first picture after %d units in groups of %d%s\n", first, s_sl_group,
+           s_sl_names_no_reorder ? ", the SPS naming no reordered picture" : "");
     return first != 1;
 }
 
@@ -7374,6 +7383,25 @@ static void test_mpeg_slow_reader(void) {
         mpeg_finish();
     }
     s_sl_group = SL_GROUP;
+    /* An SPS that names no reordered picture: a decoder may then give each at once, or hold them all the same. */
+    s_sl_names_no_reorder = 1;
+    (void)sl_platform_holds();
+    sl_build(1, 0u);
+    for (int rgb = 0; rgb < 2; rgb++) {
+        for (uint32_t cut = 0u; cut < s_sl_packets; cut++) {
+            SlRun run = {0};
+            run.table = run.plays = 1;
+            run.sized = run.rgb = rgb;
+            run.packets = s_sl_packets;
+            run.cut = cut;
+            run.stall_ms = 500u;
+            Mpeg *ctx = sl_play(&run, &avc);
+            checks++;
+            if (!ctx || !sl_end(ctx, avc) || !sl_all_right(SL_PICTURES) || s_sl_early_end) sl_report("no reordering named", &run);
+            mpeg_finish();
+        }
+    }
+    s_sl_names_no_reorder = 0;
     /* Sound alone after a group: a read comes late before it, and the next one after it later than the
      * wait. The feed ends with no unit open and none in the ring, while the decoder can still hold the
      * group's last picture: it is decoded out, and the movie goes on or ends with every picture.
