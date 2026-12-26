@@ -518,6 +518,9 @@ static bool launch_memstick_root_allowed(NkLaunchSession *session, const char *c
     const char *fix = named
         ? "Nothing was written there. Unset SR_MEMSTICK, or set it to a folder of its own on "
           "this computer's own disk, such as a new folder in your Documents."
+        : nk_platform_host_kind() == NK_HOST_ANDROID
+        ? "Nothing was written there. Move Nakagawa, or its data folder, into a folder of its "
+          "own on this device's own disk and start the game again."
         : "Nothing was written there. Move Nakagawa, or its data folder, into a folder of its "
           "own on this computer's own disk and start the game again.";
     const char *where = "";

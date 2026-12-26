@@ -115,6 +115,109 @@ def _issue_number_literal_failures(rel_path: str, source: str) -> list[str]:
     return failures
 
 
+#: A sentence about the PC the player runs on. The owner's rule: "this PC" only on a PC, "this
+#: device" elsewhere. "A computer" or "your computer" is another one, where a game is built.
+_THIS_PC_RE = re.compile(r"\b(?:this PC|your PC|this computer|the computer)\b", re.I)
+_PC_WORD_RE = re.compile(r"\b(?:PC|computer)\b", re.I)
+#: Sentences Android never shows, by file and first words, or by catalog key: why. The last ones of
+#: each kind are those of branches that were open when this list was made. A runtime file has its
+#: name alone: with its path, contrib-check would run this whole module for each change to it.
+_NOT_ON_ANDROID = {
+    ("src/core/nk_launch.c", "Nothing was written there. Unset SR_MEMSTICK"): "SR_MEMSTICK is a user's own",
+    ("src/core/nk_launch.c", "a folder on a network drive or share."): "SR_MEMSTICK is a user's own",
+    ("src/core/nk_launch.c", "a folder on a drive that is not"): "SR_MEMSTICK is a user's own",
+    ("src/core/nk_launch.c", "Windows refused to start"): "a Windows error",
+    ("src/core/nk_launch.c", "Windows Security says"): "a Windows error",
+    ("src/core/nk_launch.c", "A Windows policy on this PC"): "a Windows error",
+    ("src/player/main.c", "Building %s for this PC."): "--prepare, a command line's",
+    ("src/player/main.c", "The game has no runtime prepared"): "--help, a command line's",
+    ("src/player/main.c", '{\\"stage\\":\\"compile\\"'): "a UI test's view",
+    ("src/player/main.c", "%s is not built for this PC yet."): "--launch-title, a Steam shortcut's",
+    ("src/player/player_state.c", "Vulkan did not start on this PC"): "Windows' basic window",
+    ("src/player/player_state.c", "No PSP fonts were found on this PC's"): "Android returns its own above",
+    ("ace.c", "not available on this PC"): "every caller gives its reason",
+    ("gui.c", "Vulkan did not start on this PC"): "Windows' basic window",
+    ("tools/nk_cli.py", " is ignored: this build is for this PC."): "a command line's",
+    (_UI_ENGLISH_CATALOG, "ADAPTER_TITLE_DECRYPT_LOCALLY"): "asked for on a PC alone",
+    (_UI_ENGLISH_CATALOG, "RUNTIME_RENDER_NOTICE_NO_VULKAN"): "Windows' basic window",
+    (_UI_ENGLISH_CATALOG, "TITLE_RECORD_PRIVATE"): "sessions are recorded on Windows and Linux only",
+    (_UI_ENGLISH_CATALOG, "TITLE_RECORD_MISSING"): "sessions are recorded on Windows and Linux only",
+}
+#: Android can show these, and they still say PC or computer. Give them words of their own, then take
+#: the line out. The first five have them in the branch join-android-builds.
+_WORDS_TO_COME = {
+    (_UI_ENGLISH_CATALOG, "BUILD_QUEUE_FOOTER_RUNNING"),
+    (_UI_ENGLISH_CATALOG, "SETTINGS_ACHIEVEMENTS_CONSENT_UNSHARED_DATA"),
+    (_UI_ENGLISH_CATALOG, "SETTINGS_NOTICES_NO_DOWNLOADED_TOOLS"),
+    ("src/player/main.c", "The offline unlock queue could not be saved"),
+    ("src/player/player_state.c", "A package build you cancelled has not stopped yet"),
+    (_UI_ENGLISH_CATALOG, "BUILD_STOP_OVERDUE"),   # join-saves-and-removal
+    ("tools/nk_core/iso_inspect.py", "translating it took more memory"),   # import-overlapping-program
+}
+
+
+def _device_word_known(rel_path: str, words: str) -> bool:
+    return any(path in (rel_path, rel_path.removeprefix("src/rt/")) and words.startswith(start)
+               for path, start in [*_NOT_ON_ANDROID, *_WORDS_TO_COME])
+
+
+def _device_word_failures(rel_path: str, source: str, english: dict[str, str]) -> list[str]:
+    """Each C sentence of source about this PC that Android would show, as path:line: why.
+
+    A sentence has words of its own when the statement that uses it also names them: the catalog's
+    <KEY>_DEVICE, or the same literal with "device" for the PC."""
+    # Comments blank, their lines kept; the pieces of one literal joined; a statement's end marked.
+    text = _C_TOKEN_RE.sub(
+        lambda t: "\n" * t[0].count("\n") + " " if t[0].startswith("/") else t[0], source)
+    failures: list[str] = []
+    start = 0
+    statement: list[tuple[int, str]] = []
+
+    def close() -> None:
+        body = "".join(piece for _, piece in statement)
+        sentences: list[tuple[int, str]] = []
+        joined = False
+        for at, piece in statement:
+            if piece.startswith('"'):
+                if joined:
+                    sentences[-1] = (sentences[-1][0], sentences[-1][1] + piece[1:-1])
+                else:
+                    sentences.append((at, piece[1:-1]))
+                joined = True
+            elif piece.replace("\\\n", "").strip():
+                joined = False
+        texts = {words for _, words in sentences}
+        for at, words in sentences:
+            if not _THIS_PC_RE.search(words) or _PC_WORD_RE.sub("device", words) in texts:
+                continue
+            # A line for the log alone is no player text.
+            if _device_word_known(rel_path, words) or words.startswith(("[PLAYER]", "[LAUNCH]")):
+                continue
+            failures.append(f"{rel_path}:{text.count(chr(10), 0, at) + 1}: {words}")
+        for use in re.finditer(r"\bNK_UI_(?:STR\(|EN_)(\w+)\)?", body):
+            key = use[1]
+            if not _THIS_PC_RE.search(english.get(key, "")) or \
+                    (_UI_ENGLISH_CATALOG, key) in _NOT_ON_ANDROID.keys() | _WORDS_TO_COME:
+                continue
+            if not re.search(rf"\bNK_UI_(?:STR\(|EN_){key}_DEVICE\b", body):
+                failures.append(f"{rel_path}:{text.count(chr(10), 0, statement[0][0]) + 1}: "
+                                f"{key} without {key}_DEVICE")
+
+    for token in [*_C_TOKEN_RE.finditer(text), None]:
+        end = token.start() if token else len(text)
+        for part in re.finditer(r"[^;{}]+|[;{}]", text[start:end]):
+            if part[0] in ";{}":
+                close()
+                statement = []
+            else:
+                statement.append((start + part.start(), part[0]))
+        if token:
+            statement.append((token.start(), token[0]))
+            start = token.end()
+    close()
+    return failures
+
+
 def _python_non_docstring_literals(path: Path) -> list[tuple[int, str]]:
     source = path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(path))
@@ -281,6 +384,54 @@ class NkCoreTests(unittest.TestCase):
             _issue_number_literal_failures("src/player/x.c", "draw_issue_links();"),
             ["src/player/x.c: draw_issue_links"],
         )
+
+    def test_device_word_guard_knows_a_sentence_with_words_of_its_own(self) -> None:
+        english = {"SAFE": '"It stays on this PC."', "SAFE_DEVICE": '"It stays on this device."',
+                   "PLAIN": '"It stays here."'}
+        cases = {
+            "own words of a key": ("x = pc ? NK_UI_STR(SAFE) : NK_UI_STR(SAFE_DEVICE);", 0),
+            "a key alone": ("x = NK_UI_STR(SAFE); y = NK_UI_STR(SAFE_DEVICE);", 1),
+            "a key in a table": ("static const char *const t[] = {NK_UI_STR(PLAIN), NK_UI_STR(SAFE)};", 1),
+            "another key": ("x = NK_UI_STR(PLAIN);", 0),
+            "own words of a literal": ('x = pc ? "Runs on this PC." : "Runs on this device.";', 0),
+            "a literal alone": ('f("Runs on this PC.");', 1),
+            "a literal in two pieces": ('f("Copied to your "\n  "PC; done.");', 1),
+            "other words beside it": ('x = pc ? "Runs on this PC." : "Ran on this device.";', 1),
+            "the word computer": ('f("Restart the computer.");', 1),
+            "another computer": ('f("Build it again on your computer.");', 0),
+            "a log line": ('printf("[PLAYER] This PC stays awake.\\n");', 0),
+            "a comment": ("/* on this PC */ f(1); // your PC", 0),
+        }
+        for name, (source, count) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(len(_device_word_failures("src/player/x.c", source, english)),
+                                 count)
+
+    def test_android_shows_no_sentence_about_this_pc(self) -> None:
+        """A new sentence with "this PC" or "your PC" needs words of its own on Android, or a line in
+        _NOT_ON_ANDROID that says why Android never shows it."""
+        root = Path(__file__).resolve().parents[1]
+        english = launcher_english_catalog(root)
+        failures: list[str] = []
+        for folder in ("src/player", "src/core", "src/ui", "src/rt", "android/app/src"):
+            for path in sorted((root / folder).rglob("*")):
+                rel = path.relative_to(root).as_posix()
+                if path.suffix not in {".c", ".h", ".inc", ".java"} or rel == _UI_ENGLISH_CATALOG \
+                        or "h264_ffmpeg" in rel or "selftest" in rel or "player_ui_test" in rel:
+                    continue
+                failures += _device_word_failures(rel, path.read_text(encoding="utf-8"), english)
+        for key, words in english.items():
+            if key.endswith("_DEVICE") and _THIS_PC_RE.search(words):
+                failures.append(f"{_UI_ENGLISH_CATALOG}: {key}: {words}")
+        strings = root / "android/app/src/main/res/values/strings.xml"
+        failures += [f"strings.xml: {line.strip()}" for line in
+                     strings.read_text(encoding="utf-8").splitlines() if _THIS_PC_RE.search(line)]
+        # What the build and the problem report say goes through their _HOST_WORD.
+        for path in [root / "tools/nk_cli.py", *sorted((root / "tools/nk_core").glob("*.py"))]:
+            failures += [f"{path.name}:{line}: {words}" for line, words in
+                         _python_non_docstring_literals(path) if _THIS_PC_RE.search(words)
+                         and not _device_word_known(path.relative_to(root).as_posix(), words)]
+        self.assertEqual(failures, [])
 
     def test_user_facing_text_does_not_cite_issue_numbers(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]

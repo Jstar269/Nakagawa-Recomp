@@ -1218,6 +1218,9 @@ uint64_t ace_readout_behind_ns(const AceWindow *w) {
     return w->wall_ns > covered ? w->wall_ns - covered : 0u;
 }
 
+static int s_host_device;   /* the host is no PC */
+void ace_set_host_device(int device) { s_host_device = device != 0; }
+
 void ace_readout_judge(const AceWindow *w, AceReadoutView *out) {
     AceReadoutView v;
     memset(&v, 0, sizeof(v));
@@ -1243,6 +1246,9 @@ void ace_readout_judge(const AceWindow *w, AceReadoutView *out) {
             snprintf(v.text, sizeof(v.text), "100%%  %d FPS", fps_shown);
         }
     }
+    /* Android is no PC. */
+    if (s_host_device && v.pc_limited && !v.gpu_limited)
+        snprintf(v.text, sizeof(v.text), "\xE2\x96\xB2 %d%%  %d FPS  DEVICE LIMITED", v.speed_pct, fps_shown);
     if (w->smooth) {
         v.smooth_on = 1;
         v.shown_fps = (double)w->shown / secs;

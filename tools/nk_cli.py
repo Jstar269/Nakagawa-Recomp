@@ -3179,6 +3179,8 @@ _BUILD_SPEEDS = ("background", "balanced", "fastest")
 _BUILD_SPEED_DEFAULT = "balanced"
 _BUILD_SPEED_ENV = "NK_PACKAGE_BUILD_SPEED"
 _PACKAGE_JOBS_ENV = "NK_PACKAGE_JOBS"
+#: "PC", or "device" on Android: player texts say "this PC" only on one.
+_HOST_WORD = "device" if sys.platform == "android" else "PC"
 # Win32 priority classes (GetPriorityClass / SetPriorityClass).
 _WIN32_IDLE_PRIORITY_CLASS = 0x40
 _WIN32_BELOW_NORMAL_PRIORITY_CLASS = 0x4000
@@ -3246,7 +3248,7 @@ def compile_speed_line(speed: str | None, jobs: int | None, limit: str | None = 
         return f"Build speed: {name}, but {_PACKAGE_JOBS_ENV} sets {parts}."
     free = f" ({free_gb:.1f} GB free)" if free_gb is not None else ""
     why = {
-        "cpu": " because your PC reports one processor" if jobs == 1 else
+        "cpu": f" because your {_HOST_WORD} reports one processor" if jobs == 1 else
                ", one for each processor",
         "memory": f", as many as the free memory allows{free}",
         "max": ", the most Balanced runs; Fastest can run more",
@@ -3286,20 +3288,20 @@ def compile_load_notice(jobs: int | None, cpus: int | None, limit: str | None = 
     if jobs <= 1:
         if limit == "memory":
             how = (f"only {free_gb:.1f} GB of memory is free" if free_gb is not None
-                   else "your PC is low on free memory")
+                   else f"your {_HOST_WORD} is low on free memory")
             return (f"Building compiles one part at a time because {how}, so it will "
                     "take longer. Closing other apps or builds frees memory.")
         if limit == "cpu":
-            return ("Building compiles one part at a time because your PC reports a single "
+            return (f"Building compiles one part at a time because your {_HOST_WORD} reports a single "
                     "processor, so it will take longer.")
         if limit == "override":
             return ("Building compiles one part at a time because the job count was set "
                     "to 1 (NK_PACKAGE_JOBS), so it will take longer.")
         return None
     if not cpus or jobs * 2 >= cpus:
-        return ("Building uses most of your PC's power for a few minutes, "
+        return (f"Building uses most of your {_HOST_WORD}'s power for a few minutes, "
                 "so other apps may feel slower until it finishes.")
-    return ("Building uses some of your PC's power for a few minutes, "
+    return (f"Building uses some of your {_HOST_WORD}'s power for a few minutes, "
             "so other apps may feel a little slower until it finishes.")
 
 

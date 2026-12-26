@@ -2025,6 +2025,7 @@ static void gui_ace_ui_init(void) {
         return;
     }
     (void)ace_feature_words(s_ace_words, sizeof(s_ace_words));
+    ace_set_host_device(nk_platform_host_kind() == NK_HOST_ANDROID);
     s_ace_ui_ready = 1;
     ace_confirm(ACE_FEATURE_TEXT);
     ace_confirm(ACE_FEATURE_READOUT);

@@ -41,6 +41,8 @@ except ImportError:
     from nk_powershell import powershell_env, powershell_exe  # type: ignore[no-redef]
 
 SCHEMA_VERSION = 1
+#: "PC", or "device" on Android: player texts say "this PC" only on one.
+_HOST_WORD = "device" if sys.platform == "android" else "PC"
 
 #: The tail of a log kept when the log is longer, from its first whole line.
 MAX_LOG_BYTES = 2 * 1024 * 1024
@@ -647,8 +649,8 @@ def build_about(inputs: ReportInputs, entries: Sequence[BundleEntry], project_ro
     ram = memory()
     lines = [
         "Nakagawa Recomp problem report",
-        f"Made: {now.strftime('%Y-%m-%d %H:%M:%SZ')} on this PC. Nothing was uploaded.",
-        "Redacted: your home folder is shown as ~, your account name as <user> and this PC's",
+        f"Made: {now.strftime('%Y-%m-%d %H:%M:%SZ')} on this {_HOST_WORD}. Nothing was uploaded.",
+        f"Redacted: your home folder is shown as ~, your account name as <user> and this {_HOST_WORD}'s",
         "name as <host>. Game files, saves, dumps, traces and keys are never included.",
         "",
         f"Report format: {SCHEMA_VERSION}",

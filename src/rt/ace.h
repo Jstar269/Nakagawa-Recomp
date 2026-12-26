@@ -480,6 +480,8 @@ typedef struct {
  * Smooth motion still reports the real and weighted in-between pictures
  * that reached the display, or SMOOTH OFF when none did. */
 void ace_readout_judge(const AceWindow *w, AceReadoutView *out);
+/* 1 where the host is no PC (Android): the readout then says DEVICE LIMITED, not PC LIMITED. */
+void ace_set_host_device(int device);
 /* Host nanoseconds beyond the time covered by the serviced display periods. */
 uint64_t ace_readout_behind_ns(const AceWindow *w);
 

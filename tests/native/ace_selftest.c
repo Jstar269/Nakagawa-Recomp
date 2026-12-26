@@ -2320,6 +2320,17 @@ static void cell_readout_gpu_limited(void) {
     CHECK(v.pc_limited && !v.gpu_limited &&
           strcmp(v.text, "\xE2\x96\xB2 70%  20 FPS  PC LIMITED") == 0,
           "waits one nanosecond short leave PC LIMITED: '%s'", v.text);
+    /* Android is no PC. MUTANT: the word ignores the host. */
+    ace_set_host_device(1);
+    ace_readout_judge(&w, &v);
+    CHECK(v.pc_limited && !v.gpu_limited &&
+          strcmp(v.text, "\xE2\x96\xB2 70%  20 FPS  DEVICE LIMITED") == 0,
+          "a host that is no PC reads DEVICE LIMITED: '%s'", v.text);
+    w.gpu_wait_ns = behind;
+    ace_readout_judge(&w, &v);
+    CHECK(strcmp(v.text, "\xE2\x96\xB2 70%  20 FPS  GPU LIMITED") == 0,
+          "GPU LIMITED is the same on every host: '%s'", v.text);
+    ace_set_host_device(0);
 
     w.display_vblanks = 60u;
     w.gpu_wait_ns = 600000000ull;

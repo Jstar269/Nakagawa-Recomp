@@ -293,6 +293,18 @@ class NkCliProgressTests(unittest.TestCase):
             for alarm in ("!", "warning", "WARNING", "danger", "overheat", "crash"):
                 self.assertNotIn(alarm, text)
 
+    def test_the_builds_words_name_the_host(self) -> None:
+        """The build card's lines say "your PC" on a PC and "your device" on Android."""
+        import nk_cli
+
+        for word, other in (("PC", "device"), ("device", "PC")):
+            with self.subTest(word=word), patch.object(nk_cli, "_HOST_WORD", word):
+                for text in (nk_cli.compile_load_notice(8, 8), nk_cli.compile_load_notice(3, 24),
+                             nk_cli.compile_load_notice(1, 1, "cpu"), nk_cli.compile_load_notice(1, 8, "memory"),
+                             nk_cli.compile_speed_line("balanced", 1, "cpu")):
+                    self.assertIn(f"your {word}", str(text))
+                    self.assertNotIn(other, str(text))
+
     def test_one_job_notice_names_the_planners_reason(self) -> None:
         import nk_cli
 
