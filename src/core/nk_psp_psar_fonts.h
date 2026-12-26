@@ -9,9 +9,9 @@
 extern "C" {
 #endif
 
-/* The newest updater version the font reader takes (#5340). Refusals say it, and docs/SETUP.md and
- * docs/FAILURE_CODES.md must too (tools/lint_docs.py). Newer updaters are #5341. */
-#define NK_PSAR_FONT_LAST_VERSION "3.52"
+/* The newest updater version the font reader takes (#5340, #5341). Refusals say it, and docs/SETUP.md
+ * and docs/FAILURE_CODES.md must too (tools/lint_docs.py). */
+#define NK_PSAR_FONT_LAST_VERSION "6.61"
 
 typedef struct {
     unsigned count;
