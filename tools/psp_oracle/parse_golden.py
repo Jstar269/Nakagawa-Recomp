@@ -2107,6 +2107,74 @@ _register_campaign_probe(
     "hle-adhoc-pdp", "PSP-HLE-ADHOC-PDP-001", HLE_ADHOC_PDP_ROWS,
 )
 
+# hle-mpeg-lifecycle (260, probe_hle_measure.c): #6094's sceMpegInit and sceMpegFinish. A row is SKIP
+# when the library was not linked or an earlier call did not return (that call's row is TIMEOUT).
+HLE_MPEG_LIFECYCLE_ROWS = (
+    ("ml-load", 4), ("ml-init", 0), ("ml-init-twice", 0), ("ml-sizes-inited", 2), ("ml-create-inited", 2),
+    ("ml-delete-inited", 1), ("ml-finish", 0), ("ml-finish-twice", 0), ("ml-init-again", 0), ("ml-finish-again", 0),
+    ("ml-sizes-finished", 2), ("ml-create-finished", 2), ("ml-delete-finished", 1), ("ml-unload", 2),
+    ("ml-reload", 4), ("ml-sizes-fresh", 2), ("ml-create-fresh", 2), ("ml-delete-fresh", 1), ("ml-finish-fresh", 0),
+    ("ml-init-live", 0), ("ml-create-live", 2), ("ml-finish-live", 0), ("ml-init-over-live", 0),
+    ("ml-delete-after-finish", 1), ("ml-finish-last", 0), ("ml-unload-last", 2),
+)
+_register_campaign_probe(
+    "hle-mpeg-lifecycle", "PSP-HLE-MPEG-LIFECYCLE-001", HLE_MPEG_LIFECYCLE_ROWS,
+)
+# hle-psmf-player (261, probe_hle_measure.c): #6094's scePsmfPlayer from Create to Delete. A call's row
+# carries the status right after it, whether the player word is set and the call's microseconds. Every
+# player row is SKIP on a console where no module brings the library.
+HLE_PSMF_PLAYER_CALLS = (
+    "pp-create-no-init", "pp-mpeg-init", "pp-create-small", "pp-create-prio-low", "pp-create-prio-high", "pp-create",
+    *(f"pp-init-{call}" for call in ("update", "start", "audio-size")),
+    *(f"pp-config-{value}" for value in ("loop-0", "loop-1", "loop-2", "loop-neg", "pixel-neg2", "pixel-neg1",
+                                         "pixel-0", "pixel-4", "key-2", "key-neg", "pixel-3")),
+    "pp-temp-small", "pp-temp", "pp-temp-twice", "pp-set", "pp-set-twice",
+    *(f"pp-standby-{call}" for call in ("temp", "update", "audio-size")),
+    "pp-start", "pp-start-twice",
+    *(f"pp-playing-{call}" for call in ("update", "audio-size", "config", "temp")),
+    "pp-play",
+    "pp-played-update", "pp-played-break", "pp-break-twice", "pp-stop", "pp-stop-twice", "pp-restart", "pp-restop",
+    "pp-release", "pp-release-twice", "pp-delete",
+    *(f"pp-gone-{call}" for call in ("delete", "update", "stop", "break", "release", "audio-size", "config", "temp",
+                                     "set", "start")),
+    "pp-state-create", "pp-init-release", "pp-init-stop", "pp-init-break", "pp-state-temp", "pp-set-missing",
+    "pp-state-set", "pp-start-codec", "pp-start-stream", "pp-start-mode", "pp-standby-stop", "pp-standby-break",
+    "pp-state-start", "pp-state-delete",
+    "pp-again-create", "pp-again-temp", "pp-again-set", "pp-again-start", "pp-delete-playing", "pp-third-create",
+    "pp-create-over", "pp-delete-last", "pp-mpeg-finish",
+)
+HLE_PSMF_PLAYER_ROWS = (
+    ("pp-load", 4), ("pp-console-modules", 13), ("pp-named-modules", 3), ("pp-movie", 1),
+    *((call, 6 if call == "pp-play" else 3) for call in HLE_PSMF_PLAYER_CALLS),
+    ("pp-unload", 0), ("pp-unload-mpeg", 2),
+)
+_register_campaign_probe(
+    "hle-psmf-player", "PSP-HLE-PSMF-PLAYER-001", HLE_PSMF_PLAYER_ROWS,
+)
+
+# hle-mpeg-ycbcr (262, probe_hle_measure.c): case 151's YCbCr cells (#302) in a form a run can count
+# with: this fixed list, PASS once a cell's call ran, and one decode in mode 3.
+HLE_MPEG_YCBCR_ROWS = (
+    ("yc-load", 4), ("yc-init", 0), ("yc-memory", 2), ("yc-m1-open", 7),
+    *((f"yc-qsize-m{mode}", 18) for mode in ("1", "0", "2", "3", "4", "neg")),
+    ("yc-m1-init", 2), ("yc-m1-after-init", 19), ("yc-m1-decode-1", 6), ("yc-m1-decode-2", 6), ("yc-m1-decode-3", 6),
+    ("yc-m1-picture", 19), ("yc-detail", 16),
+    *((f"yc-csc-{name}", 8) for name in (
+        "full", "planes80", "head0", "swap02", "sub", "x-odd", "x16", "w-odd", "wide", "tall", "neg", "empty", "fw480",
+        "fw256", "sub-y0", "sub-y1", "sub-y32", "sub-y160", "sub-y161", "sub-y200", "sub-yneg", "sub-h-odd", "y16-hrest",
+        "y16-hfull")),
+    *(row for name in ("5650", "5551", "4444", "8888") for row in ((f"yc-format-{name}", 0), (f"yc-csc-{name}", 8))),
+    ("yc-m1-stop", 1), ("yc-direct-1", 6), ("yc-direct-2", 6), ("yc-direct-picture", 5), ("yc-direct-stop", 1),
+    ("yc-m1-close", 4),
+    ("yc-m2-open", 7), ("yc-m2-init", 2), ("yc-m2-after-init", 19), ("yc-m2-decode-1", 6), ("yc-m2-decode-2", 6),
+    ("yc-m2-picture", 19), ("yc-m2-csc", 8), ("yc-m2-stop", 1), ("yc-m2-close", 4),
+    ("yc-m3-open", 7), ("yc-m3-init", 2), ("yc-m3-after-init", 19), ("yc-m3-decode-1", 6), ("yc-m3-picture", 19),
+    ("yc-m3-close", 4), ("yc-finish", 0), ("yc-unload", 2),
+)
+_register_campaign_probe(
+    "hle-mpeg-ycbcr", "PSP-MPEG-YCBCR-001", HLE_MPEG_YCBCR_ROWS,
+)
+
 # hle-utility-attended-netconf, -sharing and -gamedata (189-191, probe_hle_measure.c): #1386's
 # ATTENDED runs, one dialog type per launch. A person at the console dismisses the dialog by hand,
 # so the run can reach FINISHED, which no unattended run did (boots 204, 206 and 211 each stuck
@@ -4345,6 +4413,8 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     "hle-null-out-pointers", "hle-audio-src", "hle-timer-order", "hle-savedata-getsize",
     "hle-savedata-nodata",
     "hle-io-trunc",
+    # The movie cases: SKIP where a library is not there or a call before did not return.
+    "hle-mpeg-lifecycle", "hle-psmf-player", "hle-mpeg-ycbcr",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,
     # a pool or the second thread was not obtained.
     "safe-scalar",

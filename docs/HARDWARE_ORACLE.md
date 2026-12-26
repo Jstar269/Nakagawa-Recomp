@@ -4724,6 +4724,9 @@ not expected PSP values.
 | `hle-io-seek` | `PSP-HLE-IO-SEEK-001` | `MEASURED` (2026-11-08, PSP-3000, boot 156, `59520eb0`; 30 records) | #1380: flash0 seeks (64- and 32-bit), sceIoIoctl file commands, and writes on read-only descriptors. |
 | `hle-io-seek-edges` | `PSP-HLE-IO-SEEK-002` | `MEASURED` (2026-11-11, PSP-3000, boot 192, `1a5157e37`; 24 records) | #1380: flash0 SEEK_CUR and past-0x100000000 seeks, and Memory Stick open-flag and async-write cells on a probe-owned file. |
 | `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | `MEASURED` (2026-12-22, PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`; 83 records, three runs with the same results) | #2811: `ms0:` and `fatms0:` open flags, seeks past 4 GiB off `flash0:`, `sceIoIoctl` forms, async writes on read-only descriptors, and `flash0:` async seeks and other fonts. |
+| `hle-mpeg-lifecycle` | `PSP-HLE-MPEG-LIFECYCLE-001` | `NOT_RUN` | #6094: `sceMpegInit` and `sceMpegFinish` twice, out of order, with a live handle and before the first Init. |
+| `hle-mpeg-ycbcr` | `PSP-MPEG-YCBCR-001` | `NOT_RUN` | #302: the cells of `mpeg-ycbcr` below with a registered list of rows, one decode in mode 3 and the project's own movie, so that a run can count. |
+| `hle-psmf-player` | `PSP-HLE-PSMF-PLAYER-001` | `CAPTURED` (2026-12-26 UTC, PSP-3000, boot 410, game context, `e6af07f28`; 85 records, all PASS; not acceptance-eligible, as four threads of the library were left after the unload) | #6094: `scePsmfPlayer` from Create to Delete with the status after each call, on the project's own movie. See [PSP-HLE-PSMF-PLAYER-001 capture 2026-12-26](#psp-hle-psmf-player-001-capture-2026-12-26). |
 | `hle-hprm-keys` | `PSP-HLE-HPRM-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 358, `e8f96af26`; 27 records) | #5678: `sceHprmPeekCurrentKey` and the two `sceHprm` latches with no remote plugged in, `scePowerTick`, the Mt19937 pair and `sceGeGetMtx`. |
 | `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |
 | `cpu-costs` | `PSP-CPU-COSTS-001` | `NOT_RUN` | #6092: memory, latencies, FPU and VFPU operations and cache calls in CPU cycles, at 222 and 333 MHz. |
@@ -5116,6 +5119,59 @@ Not shown: what an unaligned RJUMP or RCALL offset does; which of words 12 and 1
 compiled SDK version of 0x02000010 or lower; the teardown (marker restore, `sceGeUnsetCallback` results);
 more than one call of a handler (no count exceeded 1); the meaning of `0x80000020`; any of this in the game
 context.
+
+### PSP-HLE-PSMF-PLAYER-001 capture 2026-12-26
+
+Case 261 (`hle-psmf-player`, #6094), PSP-3000, firmware 6.61, game context. No utility module of the console brings
+`scePsmfPlayer`: `0x0304` to `0x0308` load without it, and `0x0309` to `0x030F` answer `0x80111101` (boot 402). The two
+library files were the operator's own, from a disc they own, named at build time; the library's version was not recorded.
+
+| Boot | Commit | Result |
+| --- | --- | --- |
+| 402 | `4c89c8d0d` | No library: 70 rows `SKIP`. |
+| 406 | `4c89c8d0d` | 77 records, eligible. The case did not call `sceMpegInit`, so no player existed. |
+| 410 | `e6af07f28` | 85 records, all `PASS`, no hang. Not acceptance-eligible: the teardown check found four threads (`ScePsmfPlayerMCThread`, `AbortThread`, `DecodeThread`, `ReadThread`) and about 290 KB still there. |
+
+**The leftover.** The third player was alive when `pp-create-over` was refused, and the refusal cleared the player word. The
+Delete after it then had no player to delete. That is the likely cause; a run that keeps a copy of the word would show it.
+
+**Without a player** every call answers `0x80616001`, whatever its other arguments are (boots 406 and 410).
+
+**Create.** The size is checked first (`0x285800 - 1` bytes: `0x80616005`), then the priority (`0x0F` and `0x6E`:
+`0x80616008`), then whether `sceMpegInit` was called (`0x80618009`). A good Create took 26 to 40 ms and leaves status 1.
+
+| Status | Calls and answers |
+| --- | --- |
+| 1, created | Update, Start, Stop and ReleasePsmf `0x80616001`; Break 0; GetAudioOutSize `0x2000`; ConfigPlayer loop 0 and 1, pixel mode -1, 0 and 3: 0; loop 2 and -1, pixel mode -2 and 4: `0x80616008`; keys 2 and -1 `0x80616006`; SetTempBuf 0, a second time too, and `0x80616008` for `0xFFFF` bytes; SetPsmfCB `0x800200D2` for a missing file, and 0 (5.5 ms) for the movie, also after that refusal |
+| 2, movie set | SetPsmfCB, SetTempBuf, Update and Stop `0x80616001`; Break 0; GetAudioOutSize `0x2000`; Start: video codec `0x0B` `0x80616003`, video stream 9 `0x80616006`, play mode 9 `0x80616008`, then 0 |
+| 4, playing | Start again 0; Update 0; ConfigPlayer 0; SetTempBuf `0x80616001`; GetAudioOutSize `0x2000`; Delete 0 (33 ms) |
+| 0x200, ended | Update 0, Break 0 twice, Stop 0 and status 2; Stop again `0x80616001`; Start 0 again; ReleasePsmf 0 (1.3 ms) and status 1; again `0x80616001`; Delete 0 (29 ms) |
+
+**Playing.** The movie has 60 pictures at 29.97 a second and no sound. One Update and one GetVideoData every 1/60 s took 123
+rounds to status `0x200`. GetVideoData gave 121 pictures and refused two calls, the first with `0x8061600C`; every Update answered 0.
+So each picture came about twice. PSPAutotests' `basic.expected`, with two Updates in each round, gives a new picture in every round. Both
+fit one picture for two Updates. That is a reading of the two runs; no run varied it.
+
+**A second Create over a living player** answers `0x80618005` and clears the player word. `sceMpegFinish` after it answered
+`0x80618009`, as if `sceMpeg` had ended. Creates after earlier Deletes had still worked, so the refused Create, or the Delete without a
+player after it, ended it.
+
+**Where this project's runtime differs** (`src/rt/hle_mpeg.c` on `main` `a45e344a5`). Create, SetPsmfCB, Start, Update, GetVideoData, Stop,
+ReleasePsmf and Delete were driven with the same movie through the media self-test; ConfigPlayer, SetTempBuf, Break, GetAudioOutSize and the missing
+file were compared by reading the code. The answers not in this table agree.
+
+| Call | PSP | Runtime |
+| --- | --- | --- |
+| Create without `sceMpegInit` | `0x80618009`, after the size and priority checks | 0, a player |
+| Create over a living player | `0x80618005`, the word cleared | 0, a new player |
+| `sceMpegFinish` after that | `0x80618009` | 0 |
+| SetPsmfCB, missing file | `0x800200D2` | `0x80616008` (read in the code, not run) |
+| Start, play mode 9 | `0x80616008` | `0x80616006` |
+| Start, a movie without sound, audio codec `0x0F` | 0 (PSPAutotests `start.expected`: every audio codec; case 261 used 0 only) | `0x80616003` |
+| One Update and one GetVideoData a round | 60 pictures in 123 rounds, each about twice | 60 pictures in 65 rounds, each once: about twice as fast |
+| Two Updates and one GetVideoData a round | a new picture in every round (PSPAutotests) | the same |
+| Calls refused before the first picture | at most 2 | 3 |
+| Time of SetPsmfCB, Stop, Create | 5.5 ms (from `host0:`), 0.7 ms, 26 to 40 ms | 3.1 ms, 3 ms, 20 ms |
 
 ### PSP-MEMEDGE-001 capture 2026-11-02
 
