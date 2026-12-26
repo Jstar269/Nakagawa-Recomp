@@ -2858,6 +2858,101 @@ static bool focused_on_demo(const NkUi *ui, const PlayerUiTitle *titles, size_t 
     return false;
 }
 
+/* Every text 1.6 times as wide, as a language with longer words draws it. */
+static NkUiTextSize screen_wide_measure(void *user, int font, int px, const char *s, size_t n) {
+    const NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiTextSize size = fixed.measure(fixed.user, font, px, s, n);
+    (void)user;
+    size.width *= 1.6f;
+    return size;
+}
+
+/* The first-start card at every text size, window shape and host, with the demos, a notice above it or
+   neither: both buttons are as wide as their words, the card stays under the heading and above
+   TEST THIS PC, and that stays above the prompt bar. The player lays no page out narrower than
+   1280 x 720 (PLAYER_UI_DESIGN_WIDTH), so 960 x 540 is that page drawn smaller. With longer words the
+   second button takes a row of its own.
+   MUTANT: keep the card 640 wide at larger text -- at 150% the buttons take two rows, for which a
+     1280 x 720 window has no room above the demos.
+   MUTANT: ask for the icon's room at the design text size -- at 150% the card runs into the demos.
+   MUTANT: keep the buttons in one row -- the longer words leave them. */
+static void test_library_empty_card_holds_its_buttons(bool longer_words) {
+    static const int windows[][2] = {{960, 540}, {1280, 720}, {1280, 800}, {1024, 768}, {1080, 2400}, {1920, 1080}};
+    static const int sizes[] = {90, 100, 125, 150};
+    static const NkHostKind hosts[] = {NK_HOST_WINDOWS, NK_HOST_LINUX, NK_HOST_ANDROID};
+    const uint32_t start = NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_LARGE;
+    const uint32_t choose = NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT;
+    size_t two_rows = 0u;
+    NkUiTextBackend text = screen_test_text_backend();
+    if (longer_words) text.measure = screen_wide_measure;
+    for (size_t n = 0u; n < 6u * 4u * 3u * 4u; ++n) {
+        const int *window = windows[n % 6u];
+        const int size = sizes[n / 6u % 4u];
+        const NkHostKind host = hosts[n / 24u % 3u];
+        const bool demos = (n / 72u & 1u) != 0u, notice = (n / 72u & 2u) != 0u;
+        const NkUiViewport viewport = {window[0], window[1], 1.0f, 0, size, (float)PLAYER_UI_DESIGN_WIDTH,
+                                       (float)PLAYER_UI_DESIGN_HEIGHT};
+        const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        NkUiConfig config;
+        PlayerUiLibraryModel model;
+        NkUiRect wizard, add, card, body, below;
+        float wizard_need = 0.0f, add_need = 0.0f;
+        NkUi *ui;
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create a UI for the first-start card");
+        if (ui == NULL) return;
+        nk_ui_set_viewport(ui, &viewport);
+        memset(&model, 0, sizeof(model));
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        model.host = host;
+        if (demos) {
+            model.titles = k_demo_only_titles;
+            model.title_count = sizeof(k_demo_only_titles) / sizeof(k_demo_only_titles[0]);
+        }
+        if (notice) {
+            model.library_notice = "Your library was saved by a newer Nakagawa (format 2; this one reads 1). It is "
+                                   "kept as it is: update Nakagawa to see your games.";
+        }
+        model.page_size = player_ui_library_page_size_with_demos(scale.logical_w, scale.logical_h,
+                                                                 model.title_count, &model.columns);
+        for (int frame = 0; frame < 3; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_library(ui, &model);
+            wizard_need = nk_ui_button_width(ui, NK_UI_STR(LIBRARY_START_SETUP), start);
+            add_need = nk_ui_button_width(ui, NK_UI_STR(LIBRARY_CHOOSE_DISC), choose);
+            (void)end_frame(ui);
+        }
+        const bool drawn = nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_EMPTY_WIZARD, &wizard) &&
+                           nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_EMPTY_ADD, &add) &&
+                           nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x05u), &card) &&
+                           nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x61u), &body);
+        const float pixel = 1.0f / scale.density;   /* a box ends on a whole screen pixel */
+        float foot = scale.logical_h - NK_UI_PROMPT_BAR_HEIGHT;
+        if (demos && nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x70u), &below)) {
+            CHECK(below.y + below.h <= foot, "TEST THIS PC stays above the prompt bar");
+            foot = below.y;
+        }
+        if (!drawn || wizard.w + pixel < wizard_need || add.w + pixel < add_need ||
+            add.x + add.w > card.x + card.w || card.x < 0.0f || card.x + card.w > scale.logical_w ||
+            card.y + pixel < body.y || card.y + card.h > foot + pixel) {
+            fprintf(stderr, "FAIL: first-start card%s, %dx%d, %d%% text, host %d, demos %d, notice %d: buttons %.0f of "
+                    "%.0f and %.0f of %.0f, card %.0f to %.0f between %.0f and %.0f\n",
+                    longer_words ? " with longer words" : "", window[0], window[1], size,
+                    (int)host, demos, notice, (double)wizard.w, (double)wizard_need, (double)add.w, (double)add_need,
+                    (double)card.y, (double)(card.y + card.h), (double)body.y, (double)foot);
+            ++failures;
+        }
+        if (add.y >= wizard.y + wizard.h) ++two_rows;
+        nk_ui_destroy(ui);
+    }
+    CHECK(longer_words ? two_rows != 0u : two_rows == 0u,
+          "the first-start card's buttons take two rows for longer words alone");
+}
+
 /* TEST THIS PC: the demos that come with Nakagawa are listed apart from the
    user's games, on the first-start screen and under the grid, and a controller
    reaches them. */
@@ -23095,6 +23190,8 @@ int main(int argc, char **argv) {
     test_build_bar_shows_compiled_parts();
     test_up_shows_the_top_of_the_page();
     test_library_demos();
+    test_library_empty_card_holds_its_buttons(false);
+    test_library_empty_card_holds_its_buttons(true);
     test_library_render_notices();
     test_title_render_notice_full_text();
     test_shared_disc_id_image_labels();

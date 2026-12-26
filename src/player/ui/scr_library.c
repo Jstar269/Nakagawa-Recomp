@@ -48,6 +48,7 @@
 #define LIBRARY_ID_EMPTY_WRAP LIBRARY_ID(0x000061u)
 #define LIBRARY_ID_EMPTY_ACTIONS LIBRARY_ID(0x000062u)
 #define LIBRARY_ID_EMPTY_NOTE LIBRARY_ID(0x000063u)
+#define LIBRARY_ID_EMPTY_ACTIONS_ROW LIBRARY_ID(0x000064u)
 #define LIBRARY_ID_DEMOS LIBRARY_ID(0x000070u)
 #define LIBRARY_ID_DEMOS_LABEL LIBRARY_ID(0x000071u)
 #define LIBRARY_ID_DEMOS_EYEBROW LIBRARY_ID(0x000072u)
@@ -72,8 +73,10 @@
    72 px at the design text size; library_demo_row_height grows it with the text. */
 #define LIBRARY_DEMO_ROW_HEIGHT 72.0f
 #define LIBRARY_DEMO_ART_WIDTH 72.0f
-/* The first-start card's height with its icon, rounded up. */
-#define LIBRARY_EMPTY_CARD_HEIGHT 300.0f
+/* The first-start card at the design text size, and its side padding (nk_ui_card_begin). */
+#define LIBRARY_EMPTY_CARD_WIDTH 640.0f
+#define LIBRARY_EMPTY_CARD_PAD_X (2.0f * NK_UI_SPACE_5)
+#define LIBRARY_EMPTY_ICON_SIZE 56.0f
 /* The LIBRARY heading's line height (NK_UI_TYPE_DISPLAY), reserved when working
    out how much room is left for the grid or the empty card. */
 #define LIBRARY_HEADING_ROW_HEIGHT NK_UI_CONTROL_HEIGHT_SMALL /* its FIND, SORT and pager buttons */
@@ -430,10 +433,55 @@ static PlayerUiAction library_find_box(NkUi *ui, const PlayerUiLibraryModel *mod
     return result;
 }
 
+/* The first-start card grows with the text, as the grid's cards do, so its two buttons stay
+   beside each other; it stops at the page's own width. */
+static float library_empty_card_width(NkUi *ui, float content_width) {
+    float scale = nk_ui_text_scale(ui);
+    float width = LIBRARY_EMPTY_CARD_WIDTH * (scale > 1.0f ? scale : 1.0f);
+    return width < content_width ? width : content_width;
+}
+
+/* The lines `text` takes when it wraps at `width`, and at most 8. The layout keeps the space
+   after a line's last word on that line, and the clamp does not count it. */
+static float library_text_lines(NkUi *ui, const char *text, const NkUiTextStyle *style, float width) {
+    int lines = 1;
+    width -= nk_ui_text_width(ui, " ", style);
+    while (lines < 8 && strcmp(nk_ui_text_clamp(ui, text, style, width, lines), text) != 0) ++lines;
+    return (float)lines;
+}
+
+static const char *library_empty_help(bool pc) {
+    return pc ? NK_UI_STR(LIBRARY_EMPTY_SETUP_HELP) : NK_UI_STR(LIBRARY_EMPTY_SETUP_HELP_DEVICE);
+}
+
+/* Its height with the icon: the texts' lines and the buttons, in two rows where they do not
+   fit in one. */
+static float library_empty_card_height(NkUi *ui, float card_width, bool pc) {
+    const float scale = nk_ui_text_scale(ui);
+    const float buttons = nk_ui_button_width(ui, NK_UI_STR(LIBRARY_START_SETUP),
+                                             NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_LARGE) +
+                          NK_UI_SPACE_3 +
+                          nk_ui_button_width(ui, NK_UI_STR(LIBRARY_CHOOSE_DISC),
+                                             NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT);
+    const float inner = card_width - LIBRARY_EMPTY_CARD_PAD_X;
+    const float rows = buttons > inner ? 2.0f : 1.0f;
+    const NkUiTextStyle help = nk_ui_type(NK_UI_TYPE_BODY, 0u);
+    float height = 2.0f * NK_UI_SPACE_4 + 2.0f + LIBRARY_EMPTY_ICON_SIZE + NK_UI_SPACE_4 +
+                   library_line(NK_UI_TYPE_TITLE, scale) + NK_UI_SPACE_4 +
+                   library_text_lines(ui, library_empty_help(pc), &help, inner) *
+                       library_line(NK_UI_TYPE_BODY, scale) + NK_UI_SPACE_4 +
+                   NK_UI_SPACE_2 + rows * NK_UI_CONTROL_HEIGHT_LARGE +
+                   (rows - 1.0f) * NK_UI_SPACE_3;
+    if (pc) height += NK_UI_SPACE_4 + library_line(NK_UI_TYPE_CAPTION, scale);
+    return height;
+}
+
 /* The empty library: one card that says what to do, with the one action. It
-   leaves out its icon when TEST THIS PC needs the room below it. */
-static PlayerUiAction library_empty(NkUi *ui, bool with_icon, NkHostKind host) {
+   leaves out its icon when `room`, its height above TEST THIS PC, is too low for it. */
+static PlayerUiAction library_empty(NkUi *ui, float content_width, float room, NkHostKind host) {
     const bool pc = player_ui_host_is_pc(host);
+    const float card_width = library_empty_card_width(ui, content_width);
+    const bool with_icon = room >= library_empty_card_height(ui, card_width, pc);
     static const NkUiShape disc[] = {
         {NK_UI_SHAPE_CIRCLE, 0x6B9FF0FFu, 0.0f, 0u, {32.0f, 32.0f, 16.5f}},
         {NK_UI_SHAPE_CIRCLE, 0x18202BFFu, 0.0f, 0u, {32.0f, 32.0f, 13.5f}},
@@ -448,10 +496,10 @@ static PlayerUiAction library_empty(NkUi *ui, bool with_icon, NkHostKind host) {
     if (!nk_ui_begin_container(ui, LIBRARY_ID_EMPTY_WRAP, &wrap, NULL)) {
         return result;
     }
-    if (nk_ui_card_begin(ui, LIBRARY_ID_EMPTY, sizing_fixed(640.0f), sizing_fit(),
+    if (nk_ui_card_begin(ui, LIBRARY_ID_EMPTY, sizing_fixed(card_width), sizing_fit(),
                          NK_UI_SPACE_4)) {
-        NkUiLayout icon = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(56.0f),
-                                      sizing_fixed(56.0f), 0.0f);
+        NkUiLayout icon = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(LIBRARY_EMPTY_ICON_SIZE),
+                                      sizing_fixed(LIBRARY_EMPTY_ICON_SIZE), 0.0f);
         NkUiStyle icon_style;
         memset(&icon_style, 0, sizeof(icon_style));
         icon_style.fill_rgba = theme->surface_high;
@@ -466,23 +514,33 @@ static PlayerUiAction library_empty(NkUi *ui, bool with_icon, NkHostKind host) {
         nk_ui_text_role(ui, LIBRARY_ID_EMPTY_TITLE, NK_UI_STR(LIBRARY_EMPTY_TITLE),
                         NK_UI_TYPE_TITLE, theme->paper);
         nk_ui_text_role(ui, LIBRARY_ID_EMPTY_TEXT,
-                        pc ? NK_UI_STR(LIBRARY_EMPTY_SETUP_HELP)
-                           : NK_UI_STR(LIBRARY_EMPTY_SETUP_HELP_DEVICE),
-                        NK_UI_TYPE_BODY, theme->muted);
+                        library_empty_help(pc), NK_UI_TYPE_BODY, theme->muted);
         {
-            NkUiLayout actions = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+            /* In a language with longer words the second button can take a row of its own. */
+            const uint32_t start = NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_LARGE;
+            /* Not a default: START SETUP WIZARD is the one default action. */
+            const uint32_t choose = NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT;
+            NkUiLayout actions = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fit(), sizing_fit(),
                                              NK_UI_SPACE_3);
-            actions.align_y = NK_UI_ALIGN_CENTER;
+            NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
+                                         NK_UI_SPACE_3);
+            NkUiFlowRow flow;
             actions.padding_top = NK_UI_SPACE_2;
+            row.align_y = NK_UI_ALIGN_CENTER;
             if (nk_ui_begin_container(ui, LIBRARY_ID_EMPTY_ACTIONS, &actions, NULL)) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_EMPTY_WIZARD, NK_UI_STR(LIBRARY_START_SETUP),
-                                 NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_LARGE)) {
-                    result = action(PLAYER_UI_ACTION_START_WIZARD, 0u, PLAYER_UI_PRIMARY_NONE);
-                }
-                /* Not a default: START SETUP WIZARD is the one default action. */
-                if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_EMPTY_ADD, NK_UI_STR(LIBRARY_CHOOSE_DISC),
-                                 NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
-                    result = action(PLAYER_UI_ACTION_ADD_DISC, 0u, PLAYER_UI_PRIMARY_NONE);
+                if (nk_ui_flow_begin(ui, &flow, LIBRARY_ID_EMPTY_ACTIONS_ROW, &row,
+                                     card_width - LIBRARY_EMPTY_CARD_PAD_X)) {
+                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(LIBRARY_START_SETUP), start));
+                    if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_EMPTY_WIZARD, NK_UI_STR(LIBRARY_START_SETUP),
+                                     start)) {
+                        result = action(PLAYER_UI_ACTION_START_WIZARD, 0u, PLAYER_UI_PRIMARY_NONE);
+                    }
+                    nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(LIBRARY_CHOOSE_DISC), choose));
+                    if (nk_ui_button(ui, PLAYER_UI_ID_LIBRARY_EMPTY_ADD, NK_UI_STR(LIBRARY_CHOOSE_DISC),
+                                     choose)) {
+                        result = action(PLAYER_UI_ACTION_ADD_DISC, 0u, PLAYER_UI_PRIMARY_NONE);
+                    }
+                    nk_ui_flow_end(ui, &flow);
                 }
                 nk_ui_end_container(ui);
             }
@@ -1012,8 +1070,7 @@ PlayerUiAction player_ui_screen_library(NkUi *ui,
                          library_heading_row_height(nk_ui_text_scale(ui)) - NK_UI_SPACE_4 -
                          (has_notice ? LIBRARY_NOTICE_ROW_HEIGHT : 0.0f) -
                          library_demos_height(demo_count, columns, nk_ui_text_scale(ui));
-            PlayerUiAction empty = library_empty(ui, room >= LIBRARY_EMPTY_CARD_HEIGHT,
-                                                  model->host);
+            PlayerUiAction empty = library_empty(ui, width - 2.0f * gutter, room, model->host);
             if (empty.kind != PLAYER_UI_ACTION_NONE) result = empty;
         } else {
             start = model->page_index > SIZE_MAX / page_size
