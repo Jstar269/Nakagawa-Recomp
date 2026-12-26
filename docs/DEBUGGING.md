@@ -1942,8 +1942,8 @@ What stage 1 does not do, by design or not yet:
 `SR_DIRECT_STATE=1` makes the same variables save and load the running guest itself: loading replays
 nothing. It is a developer switch for programs that stay inside what a direct state holds today, which is
 threads, semaphores, event flags, mutexes, mailboxes, timers, VBLANK handlers, calendar, power, message
-pipes, callbacks, memory and its pools, files of the disc, ATRAC music, sound at 44100 Hz, the display,
-the GE's software renderer and the pad. The player does not offer it, and a program that decodes MP3 or a
+pipes, callbacks, memory and its pools, loaded modules, fonts, dialogs, files of the disc, ATRAC music,
+sound at 44100 Hz, the display, the GE's software renderer and the pad. The player does not offer it, and a program that decodes MP3 or a
 movie is refused by name; so is a state while a Memory Stick file is open. The program must be translated
 with resume points:
 
@@ -1969,6 +1969,7 @@ $env:SR_LOADSTATE = "<your private states folder>\<disc ID>-direct.nkstate"
 | `DIRECTSTATE_NOT_HELD import=<name> nid=<nid> first_frame=<f>` | after a refusal, one line for each import the program has called until then that no segment holds. One attempt late in a match names everything a game still needs |
 | `DIRECTSTATE_WAITING frame=<f> asked=<f> detail=<why>` | no state can be taken at this moment, and the request stands: some thread is where its host frames cannot be described, a module is starting or stopping, a dialog waits for an answer in the window, or a display list is in flight. After 60 VBLANKs, then every 600, and when a state is asked for again |
 | `DIRECTSTATE_REFUSED reason=not-quiet ... detail=<why>` | the run ended while the request still waited; the detail is what stood in the way last |
+| `DIRECTSTATE_REFUSED reason=ended ...` | every guest thread had ended when the state was to be taken |
 | `DIRECTSTATE_REFUSED reason=not-held ... detail=<segment>: <why>` | a subsystem was in a state its segment cannot hold, at four tries within 84 VBLANKs; the segment and the value are named |
 | `DIRECTSTATE_REFUSED reason=not-reached ... detail=<why>` | the run ended before a frame `SR_SAVESTATE_AT` names |
 | `DIRECTSTATE_REFUSED reason=<name> frame=start ...` | exit 1 before the guest runs: `no-resume-points`, `clock-not-deterministic`, `no-runtime-identity`, or stale-code detection is on |

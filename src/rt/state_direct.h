@@ -152,6 +152,11 @@ typedef struct SrStateThreadRef {
 
 /* Called at the top of each pass of sched_run's loop, where no guest thread runs. NULL: nothing. */
 extern void (*sr_sched_state_point)(void);
+/* 1 while a request waits for its point: sr_yield then goes to the scheduler's loop even when no other
+ * thread could run, as for a pause. */
+extern int (*sr_sched_state_due)(void);
+/* Called by sr_run_end, which leaves without exit handlers. */
+extern void (*sr_run_end_note)(void);
 /* Called once by sched_run before it makes the entry thread. 1: it put a saved run's threads and
  * scheduler back, and no entry thread is made. NULL or 0: the program starts from its entry. */
 extern int (*sr_sched_state_restore)(void);

@@ -2283,6 +2283,8 @@ static int atrac_state_ok(const Atrac *v, int window, int decoder) {
         return 0;
     if (decoder != 0 && decoder != (int)ATRAC_CODEC_AT3PLUS && decoder != (int)ATRAC_CODEC_AT3) return 0;
     if (v->channels < 0 || v->channels > 8) return 0;
+    /* The frame kept for priming is decoded from its own array, bytesPerFrame bytes of it. */
+    if (v->at3PrimeValid != 0 && (v->at3PrimeValid != 1 || v->bytesPerFrame > sizeof v->at3PrimeFrame)) return 0;
     return decoder ? v->dec_codec_type == (uint32_t)decoder && v->dec_channels >= 1 && v->dec_channels <= 8 &&
                          v->dec_align > 0 && v->dec_align <= 0x10000 && v->host_frame_cap == v->dec_align
                    : v->host_frame_cap == 0;
@@ -2347,6 +2349,21 @@ static void atrac_track_state_walk(SrStateIo *io, Atrac *a) {
         sr_state_fail(io, "ATRAC ID %u: the decoder's history is not one a decoded frame leaves",
                       (unsigned)(a - s_atrac));
 }
+
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Whether the last track is loaded with this priming mark and frame size and nothing else. */
+int sr_hle_test_atrac_priming_held(int valid, uint32_t bytes_per_frame) {
+    const Atrac before = s_atrac[7];
+    SrStateIo saved = {0};
+    memset(&s_atrac[7], 0, sizeof s_atrac[7]);
+    s_atrac[7].at3PrimeValid = valid;
+    s_atrac[7].bytesPerFrame = bytes_per_frame;
+    atrac_track_state_walk(&saved, &s_atrac[7]);
+    s_atrac[7] = before;
+    free(saved.out);
+    return !saved.failed;
+}
+#endif
 
 void hle_atrac_state_walk(SrStateIo *io) {
     uint32_t record = sizeof(Atrac);

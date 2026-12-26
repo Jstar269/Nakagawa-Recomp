@@ -1618,6 +1618,7 @@ static uint32_t sema_wait(CpuState *s, SemaWait w, int restored) {
     return 0;
 }
 
+/* PPSSPP-derived, not PSP-measured: what the wait answers when the semaphore is gone (sema_wait_gone). */
 static uint32_t h_WaitSema(CpuState *s) {
     /* a0=semaid, a1=signal, a2=timeout ptr (0=infinite, else *a2 = microseconds). */
     uint32_t uid = A0; int need = (int)A1; uint32_t toptr = A2;
@@ -3135,6 +3136,8 @@ static uint32_t evf_wait_cb(CpuState *s, uint64_t end, int restored) {
     m->pattern = sr_evf_consume(m->pattern, bits, mode);
     return 0;
 }
+/* PPSSPP-derived, not PSP-measured: a flag deleted while this waiter ran its callbacks ends the wait as a
+ * deleted one (evf_wait_cb). */
 static uint32_t h_WaitEventFlagCB(CpuState *s) {
     /* a0=uid, a1=bits, a2=mode, a3=outBits, [sp+16]=timeout. */
     uint32_t uid = A0, bits = A1, mode = A2, toptr = stack_arg(s, 0);

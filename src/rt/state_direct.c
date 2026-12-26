@@ -1017,8 +1017,34 @@ static void still_waiting(void) {
     fflush(stderr);
 }
 
+/* Whether a state is asked for now, or was and still waits. */
+static int state_asked(void) {
+    const uint32_t vcount = sr_display_vcount();
+    if (!sr_direct_state_asked(vcount)) return s_pending;
+    if (s_pending) {
+        still_waiting();   /* asked again: the first request stands */
+        return 1;
+    }
+    s_pending = 1;
+    s_asked_vcount = vcount;
+    s_wait_line_vcount = vcount + DIRECT_STATE_FIRST_WAIT_LINE;
+    s_not_quiet[0] = '\0';
+    s_held_tries = 0u;
+    return 1;
+}
+
+/* sr_yield's question: not while a try that failed has to wait before the next. */
+static int state_due(void) {
+    return state_asked() && !(s_held_tries && (int32_t)(sr_display_vcount() - s_held_next_vcount) < 0);
+}
+
 static void save_at_point(void) {
     char detail[320] = "";
+    static SrStateThreadRef left[SR_STATE_MAX_THREADS];
+    if (sched_state_threads(left) == 0u) {
+        save_refused("ended", "no guest thread is left");
+        return;
+    }
     NkStateRequirement required[EXPORTER_COUNT];
     NkStateBuf image = {0};
     if (!save_possible(detail, sizeof detail)) {
@@ -1071,26 +1097,17 @@ static void save_at_point(void) {
 }
 
 static void state_point(void) {
-    const uint32_t vcount = sr_display_vcount();
     s_ran = 1;
-    if (sr_direct_state_asked(vcount)) {
-        if (s_pending) {
-            still_waiting();   /* asked again: the first request stands */
-        } else {
-            s_pending = 1;
-            s_asked_vcount = vcount;
-            s_wait_line_vcount = vcount + DIRECT_STATE_FIRST_WAIT_LINE;
-            s_not_quiet[0] = '\0';
-            s_held_tries = 0u;
-        }
-    }
-    if (s_pending) save_at_point();
+    if (state_asked()) save_at_point();
 }
 
 /* The run ends with a request still waiting for its point, or before the VBLANK of one: say so,
  * never leave it silent. */
 static void state_exit(void) {
+    static int told;   /* by sr_run_end's note or as an exit handler */
     char detail[400];
+    if (told) return;
+    told = 1;
     if (s_pending) {
         snprintf(detail, sizeof detail, "the run ended before a state could be taken%s%s",
                  s_not_quiet[0] ? "; at the last point: " : "", s_not_quiet);
@@ -1162,6 +1179,8 @@ void sr_direct_state_install(void) {
         s_inside = inside ? (uint32_t)strtoul(inside, NULL, 16) : 0u;
         sr_import_note = note_import;
         sr_sched_state_point = state_point;
+        sr_sched_state_due = state_due;
+        sr_run_end_note = state_exit;
         (void)atexit(state_exit);
     }
     if (s_config.load_path) sr_sched_state_restore = state_restore;

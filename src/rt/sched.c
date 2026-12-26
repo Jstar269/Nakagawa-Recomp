@@ -4764,6 +4764,7 @@ void sr_yield(CpuState *s) {
      * runnable guest. It uses the same legal switch path as an ordinary peer; the
      * interrupt, handler-context and dispatch-suspended gates above still defer it. */
     if (sched_pause_pending()) other = 1;
+    if (sr_sched_state_due && sr_sched_state_due()) other = 1;   /* so is a save state asked for */
     /* So is a stop request (the player quit, #1377): the scheduler loop sees it and returns
      * before resuming anyone, where a lone runner would otherwise keep the CPU. */
     const int stopping = sr_sched_stop_requested && sr_sched_stop_requested();
@@ -4929,6 +4930,7 @@ SrResumeStatus sched_resume_switched_out(uint32_t uid, const SrAotReturnBoundary
 /* ---- direct save states (#2146, state_direct.h) ------------------------------------------ */
 
 void (*sr_sched_state_point)(void);
+int (*sr_sched_state_due)(void);
 int (*sr_sched_state_restore)(void);
 
 static uint32_t sched_thread_sleep_result(void);

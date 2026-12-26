@@ -2454,6 +2454,7 @@ static void sreg_shape_digest(uint8_t digest[32]) {
 void hle_registry_state_walk(SrStateIo *io) {
     static const uint8_t none[32];
     uint8_t digest[32], held[32];
+    sreg_ensure_loaded();   /* the calendar's walk asks it for the time zone, which would load it after this one */
     int32_t loaded = s_sreg_loaded;
     SR_STATE_FIELD(io, loaded);
     if (!io->failed && loaded) {

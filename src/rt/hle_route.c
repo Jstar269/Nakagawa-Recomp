@@ -230,7 +230,9 @@ void hle_exit_close_audio_dump(void) {
  * label is one token ([a-z0-9_]+): it is the reason= value of the space-separated key=value
  * PSMF_AV_PRESENT_FINAL and MPEG_PICTURES lines. reason is the sentence the recording's
  * run_end="..." field quotes. */
+void (*sr_run_end_note)(void);
 _Noreturn void sr_run_end(int status, const char *label, const char *reason) {
+    if (sr_run_end_note) sr_run_end_note();   /* what an exit handler would have said */
 #if defined(__3DS__) && defined(SR_LITE_COMPACT_MEMORY)
     nk_lite_exit_reason(label, status != 0);
 #endif

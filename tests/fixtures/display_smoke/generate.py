@@ -3162,7 +3162,7 @@ DIRECT_DIALOG = 0x08B50000         # a dialog's block, and what a save holds
 DIRECT_SHOWN_STEP = 0x80000        # main shows FRAMEBUFFER and, every other frame, this far behind it
 DIRECT_DEPTH_OFFSET = 0x110000     # the depth surface's offset in VRAM
 DIRECT_MODE_NORMAL, DIRECT_MODE_NOT_HELD, DIRECT_MODE_PAD_WAIT, DIRECT_MODE_STALLED_LIST, DIRECT_MODE_LONG_CALLBACK, \
-    DIRECT_MODE_OPEN_FILE = range(6)
+    DIRECT_MODE_OPEN_FILE, DIRECT_MODE_LITTLE, DIRECT_MODE_ALONE = range(8)
 
 DIRECT_IMPORTS = (
     ("sceDisplay", (("sceDisplaySetMode", 0x0E20F177), ("sceDisplaySetFrameBuf", 0x289D82FE),
@@ -3826,6 +3826,22 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.prologue(S0, S1, S2)
     asm.move(S0, ZERO)
     shared_base(S1)
+    # Two programs of one thread that call next to nothing: what the large one does early hides what a state
+    # needs of a program that never does it. The first waits for each VBLANK, the second only looks.
+    for mode, name in ((DIRECT_MODE_LITTLE, "little"), (DIRECT_MODE_ALONE, "alone")):
+        asm.emit(_i(0x23, S1, T0, shared("mode")), _i(0x09, ZERO, T1, mode))
+        asm.branch(0x05, T0, T1, f"not_{name}")
+        asm.label(name)
+        if mode == DIRECT_MODE_LITTLE:
+            asm.call("sceDisplayWaitVblankStart")
+        asm.call("sceDisplayGetVcount")
+        asm.emit(_i(0x23, S1, T0, shared("frames")), _r(V0, T0, T0, 0, 0x2B))   # sltu
+        asm.branch(0x05, T0, ZERO, name)
+        asm.li(T0, DIRECT_FRAMES_DONE)
+        asm.emit(_i(0x23, S1, T1, shared("frames")), _i(0x2B, T0, T1, 0))
+        asm.move(V0, ZERO)
+        asm.epilogue(S0, S1, S2)
+        asm.label(f"not_{name}")
     asm.call("sceCtrlSetSamplingMode", _i(0x09, ZERO, A0, 1))
     asm.move(A0, ZERO)
     asm.emit(_i(0x09, ZERO, A1, DISPLAY_WIDTH))
@@ -5920,6 +5936,33 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
              == ["sceMp3InitResource", "sceMp3TermResource"], "a refusal did not list each import that is not held", out)
         code, out = _direct_run(build_dir, SR_LOADSTATE=str(state), SR_DETERMINISTIC_CLOCK=None, **on)
         need(code == 1 and "DIRECTSTATE_REFUSED reason=clock-not-deterministic " in out, "the host clock was taken", out)
+
+        # The programs that call next to nothing. The saving run is the uninterrupted one, the loaded one goes
+        # on as it does, and a request is taken at its frame though no other thread ever runs.
+        for name, mode in (("little", DIRECT_MODE_LITTLE), ("alone", DIRECT_MODE_ALONE)):
+            small = temp / name
+            small.mkdir()
+            often = {"mode": mode, "frames": 60, "SR_REPLAY_CHECKPOINT_EVERY": "5"}
+            code, out = _direct_run(build_dir, SR_REPLAY_CHECKPOINTS=str(small / "plain.ckpt"), **often)
+            need(code == 0 and "status=PASS" in out, f"the {name} program exited {code}", out)
+            code, out = _direct_run(build_dir, SR_REPLAY_CHECKPOINTS=str(small / "saved.ckpt"), SR_SAVESTATE_AT="20",
+                                    SR_SAVESTATE_DIR=str(small), **often, **on)
+            need(code == 0 and re.search(r"^DIRECTSTATE_SAVED frame=20 asked=20 .* threads=1 ", out, re.MULTILINE)
+                 is not None, f"the {name} program was not saved at the frame asked for", out)
+            need((small / "saved.ckpt").read_bytes() == (small / "plain.ckpt").read_bytes(),
+                 f"saving changed the {name} program's run", out)
+            code, out = _direct_run(build_dir, SR_REPLAY_CHECKPOINTS=str(small / "loaded.ckpt"),
+                                    SR_LOADSTATE=str(small / DIRECT_FILE), **often, **on)
+            need(code == 0 and "status=PASS" in out
+                 and same_after(20, small / "loaded.ckpt", _direct_stream(small / "plain.ckpt")),
+                 f"the {name} program does not go on from its state (exit {code})", out)
+        code, out = _direct_run(build_dir, **{**asking, "mode": DIRECT_MODE_ALONE, "frames": 30, "SR_SAVESTATE_AT": "30"})
+        need(code == 0 and "threads=0" not in out and "DIRECTSTATE_" in out, "a program that had ended was saved", out)
+        # A run that is ended from outside, by an exit that runs no exit handlers.
+        code, out = _direct_run(build_dir, **{**asking, "mode": DIRECT_MODE_STALLED_LIST, "SR_EXIT_AT_VBLANK": "40"})
+        need(len(re.findall(r"^DIRECTSTATE_REFUSED reason=not-quiet .*the run ended", out, re.MULTILINE)) == 1,
+             f"a run ended at a VBLANK lost its request without a word (exit {code})", out)
+
         if plain_build_dir is not None:
             code, out = _savestate_run(plain_build_dir.resolve(), _savestate_env(
                 SR_SAVESTATE_DIR=str(folders["refused"]), **on))

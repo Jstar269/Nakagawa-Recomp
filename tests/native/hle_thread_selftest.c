@@ -42964,6 +42964,17 @@ static void test_ctrl_new_press_marks_its_logic_update(void) {
     sr_hle_test_ctrl_latch_reset();
 }
 
+/* Direct save states (#2146): the frame kept for priming is decoded from its own 1024 bytes, so a file that
+ * says it is there and gives a larger frame size is refused. */
+int sr_hle_test_atrac_priming_held(int valid, uint32_t bytes_per_frame);
+static void test_atrac_state_walk_refuses_a_large_priming_frame(void) {
+    static const struct { int valid; uint32_t bytes; int good; } cases[] = {
+        {1, 304u, 1}, {1, 1024u, 1}, {1, 1025u, 0}, {1, 3072u, 0}, {2, 304u, 0}, {-1, 304u, 0}, {0, 3072u, 1}};
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
+        expect(sr_hle_test_atrac_priming_held(cases[i].valid, cases[i].bytes) == cases[i].good,
+               "direct state: a priming frame is held only within its array");
+}
+
 /* Direct save states (#2146): the buttons of the newest sample handed over are part of the pad's walk.
  * A button held across a save is up in no sample the loaded run hands over first, so without them the
  * next read of a button that never moved would count as a new press. */
@@ -89204,6 +89215,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_ctrl_peek_latch_keeps_the_latch();
     test_ctrl_new_press_marks_its_logic_update();
     test_ctrl_state_walk_holds_the_handed_buttons();
+    test_atrac_state_walk_refuses_a_large_priming_frame();
     test_sysreg_persistence_round_trip();
     test_sysreg_corrupt_overlay();
     test_deterministic_identity_is_never_flushed_to_the_overlay();

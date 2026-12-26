@@ -174,7 +174,7 @@ display-smoke-display-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUIL
 	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) $(DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS) -o $(BUILD_DIR)/display-refusal-title$(EXE_EXT) \
 		$(BUILD_DIR)/display-refusal-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
 
-# display-smoke-direct-state builds a guest of its own, three threads translated with
+# display-smoke-direct-state builds a guest of its own, translated with
 # --state-resume, and saves it in the middle of a run (SR_DIRECT_STATE=1, #2146, #2172): a fresh
 # process loads the state, replays nothing, and every later checkpoint equals the uninterrupted
 # run's. Each load and each save that must be refused is refused by name, the display-smoke build,

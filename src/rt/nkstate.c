@@ -218,6 +218,23 @@ NkStateStatus nkstate_capture(const NkStateIdentity *self,
             goto done;
         }
     }
+    /* A save that changes what an earlier one wrote would make a file whose load is refused
+     * (NKSTATE_RESTORE_VERIFY): ask each once more and refuse here. Not guest memory, which no save writes
+     * and which is large. */
+    for (size_t i = 0; i < n; i++) {
+        char sub[192] = {0};
+        NkStateBuf again = {0};
+        if (memcmp(order[i]->tag, NKSTATE_PAGES_TAG, NKSTATE_TAG_LEN) == 0) continue;
+        const NkStateStatus saved = order[i]->save(order[i]->ctx, &again, sub, sizeof sub);
+        const int same = saved == NKSTATE_OK && again.len == payloads[i].len &&
+                         (again.len == 0u || memcmp(again.data, payloads[i].data, again.len) == 0);
+        nkstate_buf_free(&again);
+        if (!same) {
+            status = refuse(NKSTATE_NOT_HELD, detail, detail_cap, "segment '%.4s' (%s) saves differently the second time%s%s",
+                            order[i]->tag, order[i]->name ? order[i]->name : "?", sub[0] ? ": " : "", sub);
+            goto done;
+        }
+    }
 
     {
         NkStateBuf h = {0};
