@@ -2325,10 +2325,10 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   bars of one colour (shallow, steep, four texels and two) and a box shadow draw without a ribbed row or column; the descriptor pool holds a set
   for every image an entry can have; a rewritten page draws its new tile and never the old, also when the rewrite
   misses the bytes the cache's content hash samples, and an unchanged cell keeps its tile; the 48-per-present count; guest memory and
-  the CLUT unchanged; the setting idle at 1x; and the key off byte for byte: one scene drawn in an authentic run, in an
-  Ace run whose line has no `glyphs` key and in one with `glyphs=off` rebuilds and decodes nothing and has one picture
-  hash (the device image and the frame the guest keeps), and with `glyphs=on` it draws rebuilt glyphs and another
-  hash. `ace-selftest` checks the key: its values, that `glyphs=off` formats as the line without it, its place after
+  the CLUT unchanged; the setting idle at 1x; and the key off byte for byte: one scene drawn in an Ace run whose line has
+  no `glyphs` key and in one with `glyphs=off` rebuilds and decodes nothing and has one picture hash (the device image and
+  the frame the guest keeps), and with `glyphs=on` it draws rebuilt glyphs and another hash. An authentic run rebuilds
+  nothing either; its hash is another above 1x, because Enhanced filters finer there (section 11.1). `ace-selftest` checks the key: its values, that `glyphs=off` formats as the line without it, its place after
   `ssaa` and `peak` and before `cull`, the stamp's line, the feature words, and the report when the renderer confirms it, names
   it unavailable or never starts; and it starts Ace Mode as a run does with `SR_GLYPHS=on` and checks that the
   process stops with exit 1 and the line that names `glyphs=on`. `gpu-glyph-mutant` removes the content check of a bound tile, keys the tiles on the
@@ -3125,11 +3125,19 @@ top-left device pixel of each guest pixel, so the guest reads what the device dr
   - A sprite that samples a render target at device resolution (a screen copy) is clamped the same way, so the copy's
     one-pixel border shows the guest-pixel sample instead of the upscaled detail.
 
+Enhanced filters finer than a PSP above 1x, with no key of its own. A PSP, and Authentic at every render scale, blends two
+texels in sixteenths of the distance between them; so does Enhanced at 1x. In Enhanced above 1x the card blends at the
+pixel's own place, so a small texture shown very large is a smooth gradient and not 16 steps (`exact-modes` in
+`gpu-coherence-selftest`; the renderer asks `psp_exact` in `ge_gpu.c`, and the host twin asks for its own scale). This is an
+exception to the rule above: it moves the picture off the 1x picture's steps, by less than a sixteenth of the difference of
+the two texels each way. The guest can read it: a readback returns the top-left device sample, which holds the
+finer blend. Its off switches are 1x and Authentic. The color test compares the PSP's texel in either mode.
+
 Render targets keep the render scale when a later draw reads them as textures, when the read is one the renderer can
 bind directly: the same pixel format as the target, not swizzled, mipmapping not active, the target's own buffer width
 (or a buffer width of 0) and a pixel-aligned address. Then the draw samples the target's image at the render scale, on
-the PSP's sample lattice in guest texels: linear filtering, in sixteenths of a guest texel, blends the device texels
-there, so an effect drawn into a smaller buffer and sampled back with linear filtering (a bloom or glow pass) keeps
+the PSP's sample lattice in guest texels: linear filtering, in sixteenths of a guest texel (finer in Enhanced, as above),
+blends the device texels there, so an effect drawn into a smaller buffer and sampled back with linear filtering (a bloom or glow pass) keeps
 its detail (`rtt-scale` in `gpu-coherence-selftest`). Nearest filtering takes each guest texel's centre, as the PSP
 does, so it shows one device texel per guest texel. The texture's own width and height bound the read: each texel index
 is clamped or wrapped at them, as the GE does, not at the target image's edge, so a texture inside a larger target never
