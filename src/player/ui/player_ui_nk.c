@@ -779,6 +779,11 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
     config.display_text = player_display_text;
     config.report_error = player_ui_report_layout_error;
     config.report_user = app;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    /* An early press stays early in a run on a busy machine. */
+    const char *final_wait = getenv("NK_UI_TEST_FINAL_WAIT_MS");
+    if (final_wait != NULL) config.final_wait_s = strtod(final_wait, NULL) / 1000.0;
+#endif
     player->ui = nk_ui_create(&config);
     if (player->ui == NULL) {
         player_ui_set_error(error, error_size,

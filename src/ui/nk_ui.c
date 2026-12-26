@@ -245,6 +245,7 @@ struct NkUi {
     } backdrop;
     double now_s;
     double input_read_s;        /* nk_ui_input_read's last */
+    double final_wait_s;        /* how long a NK_UI_BUTTON_FINAL button takes no press */
     double frame_delta_s;       /* seconds since the previous frame; 0 on the first */
     bool frame_clock_started;
     unsigned container_depth;
@@ -346,7 +347,7 @@ static bool nk_ui_final_early(const NkUi *ui, NkUiId id, double after_s) {
     size_t i;
     if (id == 0u || id != ui->final_id) return false;
     for (i = 0u; i < ui->final_count; ++i) {
-        if (ui->finals[i].id == id) return !(after_s >= ui->finals[i].since_s + NK_UI_FINAL_WAIT_S);
+        if (ui->finals[i].id == id) return !(after_s >= ui->finals[i].since_s + ui->final_wait_s);
     }
     return true;   /* more than NK_UI_FINALS on one page: it takes no press at all */
 }
@@ -651,6 +652,7 @@ NkUi *nk_ui_create(const NkUiConfig *config) {
     /* A control scrolled into view shows its focus ring whole, not cut at the edge. */
     nk_ui_focus_set_reveal_margin(ui->focus_graph, NK_UI_FOCUS_RING_OUTSET);
     ui->host = config != NULL ? config->host : NK_UI_HOST_LAUNCHER;
+    ui->final_wait_s = config != NULL && config->final_wait_s > 0.0 ? config->final_wait_s : NK_UI_FINAL_WAIT_S;
     if (ui->host != NK_UI_HOST_LAUNCHER && ui->host != NK_UI_HOST_OVERLAY) {
         nk_ui_focus_graph_destroy(ui->focus_graph);
         free(ui);

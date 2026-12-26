@@ -4835,6 +4835,9 @@ class NativePlayerUiTests(unittest.TestCase):
 
     # An answer that can't be undone counts a press once its question has shown for a second.
     FINAL_WAIT = "WAIT_MS=1300"
+    # For a press that has to be early: the button's second lasts a minute, so a busy machine that
+    # draws the page slowly is no late press.
+    STILL_EARLY = {"NK_UI_TEST_FINAL_WAIT_MS": "60000"}
 
     def test_settings_factory_reset_deletes_only_after_a_second_question(self) -> None:
         """#4318: Reset and delete everything opens a second question with Back focused.
@@ -4884,14 +4887,16 @@ class NativePlayerUiTests(unittest.TestCase):
             "a double click": (*press("MOUSE"), "WAIT_MS=150", *press("MOUSE")),
             "a double tap": (*press("TOUCH"), "WAIT_MS=150", *press("TOUCH")),
             "a press held until late": (*press("MOUSE"), "WAIT_MS=150", "MOUSE_DOWN",
-                                        self.FINAL_WAIT, "MOUSE_UP"),
+                                        "WAIT_MS=3300", "MOUSE_UP"),
             "a quick Enter": (*press("MOUSE"), "WAIT_MS=100", *reach, "KEY_RETURN"),
             "a quick controller": (*press("MOUSE"), "WAIT_MS=100", *reach, "PAD_SOUTH"),
         }
         for name, presses in cases.items():
+            wait = {"NK_UI_TEST_FINAL_WAIT_MS": "3000"} if "held" in name else self.STILL_EARLY
             with self.subTest(name):
                 run = self.run_player("factory-reset", ("WAIT_MS=1500", opener, "WAIT_MS=30",
-                                                        *presses, "WAIT_MS=400"), **view)
+                                                        *presses, "WAIT_MS=400"),
+                                      env_extra=wait, **view)
                 self.assertIn(delete, self.focus_trail(run), "the press is on Delete everything")
                 self.assertEqual(self.screens(run)[-1][0], "confirm_factory_reset")
                 self.assertNotIn("Factory reset: ", str(run["stdout"]))
@@ -4918,7 +4923,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 with self.subTest(name, when=when):
                     run = self.run_player(
                         "settings", ("WAIT_LAID_OUT=5000", *press("MOUSE", 0x4529), wait, *answer,
-                                     "WAIT_MS=400"), width=1920, height=1080)
+                                     "WAIT_MS=400"), width=1920, height=1080,
+                        env_extra=self.STILL_EARLY if when == "early" else {})
                     self.assertIn(reset, self.focus_trail(run), "the press is on the button")
                     moved = "[PLAYER] Factory reset: moved " in str(run["stdout"])
                     self.assertEqual(moved, when == "late")
@@ -6145,6 +6151,7 @@ class NativePlayerUiTests(unittest.TestCase):
                             "online-settings", ("WAIT_LAID_OUT=5000", *there, wait, *answer,
                                                 "WAIT_MS=200"),
                             settings={"schema_version": 2, stored: on, "news_area_version": 1},
+                            env_extra={} if wait == self.FINAL_WAIT else self.STILL_EARLY,
                             **self.TALL)
                         if device in ("keyboard", "controller"):
                             self.assertEqual(self.focus_trail(run)[-1], str(control))
@@ -6162,6 +6169,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     "keyboard": ("KEY_RETURN",), "controller": ("PAD_SOUTH",)}
         for late in (False, True):
             wait = (self.FINAL_WAIT,) if late else ()
+            still = {} if late else self.STILL_EARLY
             for device, answer in answers(0x45B7).items():
                 with self.subTest("cheat database", device=device, late=late), \
                         tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
@@ -6169,7 +6177,8 @@ class NativePlayerUiTests(unittest.TestCase):
                         "online-settings",
                         (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
                          *wait, *answer, "WAIT_MS=600"),
-                        env_extra=self.cheat_db_env(Path(tmp), b"synthetic\n"), **self.TALL)
+                        env_extra={**self.cheat_db_env(Path(tmp), b"synthetic\n"), **still},
+                        **self.TALL)
                     self.assertIn(str(0x45B7), self.focus_trail(run))
                     self.assertEqual(self.screens(run)[-1][0],
                                      "cheat_db_confirm" if late else "cheat_db")
@@ -6178,7 +6187,8 @@ class NativePlayerUiTests(unittest.TestCase):
                     run, steps, requests = self.update_run(
                         "updates", ("WAIT_MS=200", "KEY_RETURN",
                                     f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}",
-                                    "WAIT_LAID_OUT=5000", *wait, *answer, "WAIT_MS=600"), {})
+                                    "WAIT_LAID_OUT=5000", *wait, *answer, "WAIT_MS=600"), {},
+                        env_extra=still)
                     self.assertIn(str(0x4523), self.focus_trail(run))
                     self.assertEqual(steps[0]["update"], "available")
                     self.assertEqual(len(requests) > 1, late, requests)

@@ -246,6 +246,7 @@ typedef struct {
        them; a fatal one still drops its frame. */
     void (*report_error)(void *user, const NkUiLayoutError *error);
     void *report_user;
+    double final_wait_s; /* 0: NK_UI_FINAL_WAIT_S. A test build gives more, so a slow machine is still early */
 } NkUiConfig;
 
 /* The only theme shipped today. The pointer is static, never NULL, and stays
