@@ -3874,6 +3874,20 @@ GE_TEX_CACHE_CELLS = (
     "k1-o4", "k1-o8", "k1-o16", "clut-same-bare", "clut-same-load", "clut-same-flush", "clut-same-both",
     "clut-same-addr", "t8-same-bare", "t8-same-flush",
 )
+# ge-tex-cache-2 (281, the same file): the cache's size and lines. Each cell's counts, and the map of its old texels.
+GE_TEX_CACHE_2_CELLS = (
+    *(f"cap-{n}" for n in range(8, 17)), *(f"capv-{n}" for n in range(11, 14)), *(f"cap1-{n}" for n in range(9, 16)),
+    "lru", "alias-2", "alias-4", "alias-8",
+    "as-8888-565", "as-8888-t8", "as-565-8888", "as-t8-8888", "as-t8-t4", "as-width", "as-swz", "as-size",
+    "ctx-second", "ctx-first", "ctx-between", "ctx-none",
+    *(f"{fmt}-{read}" for fmt in ("t4", "t8", "t16", "t32", "565", "dxt1", "dxt3", "dxt5")
+      for read in ("one", "o4", "o8", "o12", "o16")),
+    *(f"xf-{behind}-{run}" for run in range(8) for behind in ("flush", "sync-flush", "flush-sync", "nop-flush")),
+)
+_register_campaign_probe(
+    "ge-tex-cache-2", "PSP-GE-TEXCACHE-002",
+    {f"{cell}{part}": count for cell in GE_TEX_CACHE_2_CELLS for part, count in (("", 16), ("-old", 64))},
+)
 _register_campaign_probe(
     "ge-tex-cache", "PSP-GE-TEXCACHE-001",
     {f"{cell}-{part}": count for cell in GE_TEX_CACHE_CELLS for part, count in (("draw", 16), ("tex", 8), ("old", 64))},

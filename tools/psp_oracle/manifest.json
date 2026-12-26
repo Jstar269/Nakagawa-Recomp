@@ -3297,6 +3297,55 @@
         "reset": "one PRX launch; PSPLink soft reset before the next launch"
       },
       {
+        "id": "PSP-GE-TEXCACHE-002",
+        "status": "implemented",
+        "hardware_evidence": "NOT_RUN",
+        "evidence_note": "Built as case 281: 107 cells on the size and the lines of the texture cache. No hardware run is cited.",
+        "group": "ge",
+        "source": "tests/fixtures/psp_oracle/probe_ge_sample.c",
+        "prx": "ge_tex_cache_2.prx",
+        "apis": [
+          "sceGeListEnQueue",
+          "sceGeListSync",
+          "sceGeDrawSync",
+          "sceGeBreak",
+          "sceGeEdramGetAddr",
+          "sceKernelDcacheWritebackInvalidateAll",
+          "sceKernelDelayThread",
+          "sceDisplayGetFrameBuf",
+          "PSP GE texture cache (TEXFLUSH, TEXSYNC, CLUTLOAD)"
+        ],
+        "diagnostic_case_ids": [
+          "ge-tex-cache-2"
+        ],
+        "case_ids": [
+          "cap-*",
+          "capv-*",
+          "cap1-*",
+          "lru*",
+          "alias-*",
+          "as-*",
+          "ctx-*",
+          "t4-*",
+          "t8-*",
+          "t16-*",
+          "t32-*",
+          "565-*",
+          "dxt1-*",
+          "dxt3-*",
+          "dxt5-*",
+          "xf-*",
+          "ge-tex-cache-2-done"
+        ],
+        "invariant": "#5676 and #3311: made-up memory of one word, old or new. Each cell reads a page of texels, the CPU stores the new word past its cache, and a second list reads the page again after 0 to 16 KiB of other texels, in another format, with a GE context, or after a block transfer with a TEXFLUSH and a TEXSYNC; the records count the old and the new texels and map the old ones. Synthetic data only.",
+        "issues": [
+          5676,
+          3311
+        ],
+        "risk": "low; game context only: any scanout or a failed query makes every record SKIP before the GE or VRAM is touched; VRAM is written at 0x100000 to 0x12bfff only; no list is held at a stall; every wait is bounded, and after a list that does not end every later record is SKIP",
+        "reset": "one PRX launch; PSPLink soft reset before the next launch"
+      },
+      {
         "id": "PSP-GE-XFER-MIRROR-001",
         "status": "implemented",
         "hardware_evidence": "MEASURED",
