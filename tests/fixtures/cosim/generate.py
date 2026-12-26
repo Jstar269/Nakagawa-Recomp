@@ -1985,6 +1985,49 @@ def _cell_rs_jump() -> list[int]:
     ]
 
 
+def _computed_jump() -> list[int]:
+    """A `jr` through $t0 and nothing else; the target is patched in."""
+    return [
+        _i(0x0F, 0, T0, 0),                 # 0x00 lui   t0, %hi(target)  (patched)
+        _i(0x0D, T0, T0, 0),                # 0x04 ori   t0, t0, %lo(target)
+        _r(T0, 0, 0, 0, 0x08),              # 0x08 jr    t0
+        _i(0x09, ZERO, V0, 6),              # 0x0c addiu v0, zero, 6  (slot)
+    ]
+
+
+def _cell_rs_dive() -> list[int]:
+    """Resume at a PC (#2172): a computed jump to `rs_inner`, which calls.
+
+    A thread that parks in the leaf has a call's record above the one of the computed jump. While it is
+    restored every record is there already, so the innermost is not that of the frame being entered.
+    """
+    return _computed_jump()
+
+
+def _cell_rs_skip() -> list[int]:
+    """Resume at a PC (#2172): the same with a direct jump in between, `rs_tail`'s: two chains, then a call."""
+    return _computed_jump()
+
+
+def _cell_rs_deep() -> list[int]:
+    """Resume at a PC (#2172): a computed jump to `rs_over`, which calls `rs_dive`: one such frame on another."""
+    return _computed_jump()
+
+
+def _cell_rs_over() -> list[int]:
+    """The computed target of `rs_deep`: a frame that calls `rs_dive`."""
+    return [
+        _i(0x09, SP, SP, -16),              # 0x00 addiu sp, sp, -16
+        _i(0x2B, SP, RA, 12),               # 0x04 sw    ra, 12(sp)
+        _j(0x03, 0x00),                     # 0x08 jal   rs_dive (patched + relocated)
+        NOP,                                # 0x0c (slot)
+        _i(0x23, SP, RA, 12),               # 0x10 lw    ra, 12(sp)
+        _i(0x09, SP, SP, 16),               # 0x14 addiu sp, sp, 16 (not in the return slot)
+        JR_RA,                              # 0x18
+        NOP,                                # 0x1c (return slot)
+    ]
+
+
 def _cell_rs_leap() -> list[int]:
     """Resume at a PC (#2172): a computed jump to `rs_frame` whose outer chain owes no restore.
 
@@ -2136,6 +2179,10 @@ CELLS: tuple[tuple[str, str, object], ...] = (
     ("rs_unframe", "resume at a PC: the body that frees that frame", _cell_rs_unframe),
     ("rs_jump", "resume at a PC: that frame handed on by a computed and a direct TAIL transfer", _cell_rs_jump),
     ("rs_hop", "resume at a PC: the body between those two transfers", _cell_rs_hop),
+    ("rs_dive", "resume at a PC: a computed TAIL transfer to a body that calls", _cell_rs_dive),
+    ("rs_skip", "resume at a PC: a computed and a direct TAIL transfer, then a call", _cell_rs_skip),
+    ("rs_deep", "resume at a PC: a computed TAIL transfer below a computed one", _cell_rs_deep),
+    ("rs_over", "resume at a PC: the frame between those two", _cell_rs_over),
     ("rs_leap", "resume at a PC: rs_frame by a computed TAIL transfer that owes no restore", _cell_rs_leap),
     ("negpad", "fail-closed negative corpus scratch", _cell_negpad),
     ("ret", "cosim return trampoline", _cell_ret),
@@ -2278,6 +2325,7 @@ def build_text_segment() -> bytes:
         ("rs_tail", 0x04, 0x02, "rs_inner"),
         ("rs_frame", 0x08, 0x02, "rs_unframe"),
         ("rs_hop", 0x04, 0x02, "rs_unframe"),
+        ("rs_over", 0x08, 0x03, "rs_dive"),
     ):
         struct.pack_into("<I", text, layout[cell][0] + slot, _j(opcode, layout[target][0]))
 
@@ -2305,6 +2353,9 @@ def build_text_segment() -> bytes:
         ("jrslot", 0x14, leaf_b),
         ("jrtail", 0x04, leaf_a),
         ("rs_jump", 0x08, BASE + layout["rs_hop"][0]),
+        ("rs_dive", 0x00, BASE + layout["rs_inner"][0]),
+        ("rs_skip", 0x00, BASE + layout["rs_tail"][0]),
+        ("rs_deep", 0x00, BASE + layout["rs_over"][0]),
         ("rs_leap", 0x10, BASE + layout["rs_frame"][0]),
         ("jrtail", 0x0C, leaf_b),
         # The PSP clears bits 1:0 of a jr/jalr target: each of these reaches the entry.
@@ -2671,6 +2722,9 @@ def manifest_header() -> bytes:
         f"#define COSIM_RS_INNER      0x{BASE + layout['rs_inner'][0]:08x}u",
         f"#define COSIM_RS_INNER_LOOP 0x{BASE + layout['rs_inner'][0] + 0x10:08x}u",
         f"#define COSIM_RS_INNER_RETURN 0x{BASE + layout['rs_inner'][0] + 0x18:08x}u",
+        f"#define COSIM_RS_DIVE       0x{BASE + layout['rs_dive'][0]:08x}u",
+        f"#define COSIM_RS_SKIP       0x{BASE + layout['rs_skip'][0]:08x}u",
+        f"#define COSIM_RS_DEEP       0x{BASE + layout['rs_deep'][0]:08x}u",
         f"#define COSIM_RS_TAIL       0x{BASE + layout['rs_tail'][0]:08x}u",
         f"#define COSIM_NEGPAD_WORDS  {len(layout['negpad'][1])}u",
         "",

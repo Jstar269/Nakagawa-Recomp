@@ -1110,7 +1110,9 @@ Not built yet, each a separate change under #2172:
 - a load into a running process. A state is loaded once, before the first guest thread exists, in a
   fresh run that has done what the saved run had done by then.
 
-A capture that meets any of them refuses and names it. A resumed thread that parks again is
+A capture that meets any of them refuses and names it. A fault of the descent itself, a frame reached twice or a host
+stack without room for the next one, stops the program by name (`RESUME_FAULT`, `resume-descent-stuck` or
+`resume-host-stack`) and never by an overflow. A resumed thread that parks again is
 described from its rebuilt records like any other.
 
 #### What a direct state has to hold

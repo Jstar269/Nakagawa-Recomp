@@ -2995,8 +2995,11 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
             site->flags &= ~(SR_BOUNDARY_SITE | SR_BOUNDARY_CALLEE);
         }
     }
+    /* A thread being restored has all its records already, so the top one is not the one of the frame
+     * entered here: only the computed step itself is dispatched without a boundary then (resume_computed).
+     * After the body the calls above have ended, and the top record is this frame's again. */
     const int marked_step = __builtin_expect(sr_resume_build, 0) && !owns_return_boundary && call_boundary == NULL &&
-                            (sr_aot_return_boundary_top->flags & SR_BOUNDARY_COMPUTED) != 0u;
+                            (resuming || (sr_aot_return_boundary_top->flags & SR_BOUNDARY_COMPUTED) != 0u);
     if (marked_step && !resuming) {
         sr_aot_return_boundary_top->callee = target;
         sr_aot_return_boundary_top->tail_sp = s->r[29];
@@ -3775,6 +3778,7 @@ static struct {
     const SrResumeFrame *frames;
     uint32_t count;
     uint32_t next;
+    uint32_t inner;   /* the frames sr_resume_inner has gone on to; each is entered once */
     uint32_t probe;
     uint32_t probe_kind;
     uint32_t probe_callee;
@@ -3839,6 +3843,14 @@ void sr_resume_inner(CpuState *s) {
     if (s_resume.frames == NULL || s_resume.next >= s_resume.count)
         resume_fatal(s, "resume-frames-exhausted", 0u, 0u);
     const SrResumeFrame *frame = &s_resume.frames[s_resume.next];
+    /* A frame reached twice would be reached for ever: a fault of the descent, which stops by name before
+     * the host's stack is full. So does a descent the stack has no room for. */
+    if (s_resume.inner++ != s_resume.next) resume_fatal(s, "resume-descent-stuck", frame->body, frame->pc);
+    const int room = dispatch_host_stack_preflight();
+    if (room < 0) {
+        dispatch_report_host_stack_boundary(room);
+        resume_fatal(s, "resume-host-stack", frame->body, frame->pc);
+    }
     if (frame->tail)
         sr_tail_drain_resumed(s, frame->tail, frame->restore_sp, frame->release_sp,
                               frame->tail & SR_RESUME_TAIL_COMPUTED ? resume_computed : resume_enter);
@@ -4009,6 +4021,7 @@ SrResumeStatus dispatch_resume_from_host(CpuState *s, const SrResumeFrame *frame
     s_resume.frames = frames;
     s_resume.count = count;
     s_resume.next = 0u;
+    s_resume.inner = 0u;
     /* The rest of the host entry's dispatch_call: the outermost body's chain, its record's
      * end check and any flow it left, exactly as after an uninterrupted body. */
     const SrGuestInterpCallBoundary boundary = {

@@ -3309,6 +3309,11 @@ static int run_resume_cases(const char *trace_dir) {
         /* linkr's `jalr` goes through the dispatcher. At the dispatcher's own yield point (3) the
          * callee is not known yet; in the callee (4) the thread resumes under the call. */
         { "linkr", linkr, 0u, SR_RESUME_FRAME_NOT_DESCRIBED, 2u, 0u, 0u, 3u, 0u },
+        /* A computed jump to a body that calls: below a call, below a direct jump and a call, and one below
+         * the other. Point 3 is the dispatcher's own, before it enters the jump's target. */
+        { "rs_dive", COSIM_RS_DIVE, 0u, SR_RESUME_FRAME_NOT_DESCRIBED, 2u, 0u, 0u, 3u, 0u },
+        { "rs_skip", COSIM_RS_SKIP, 0u, SR_RESUME_FRAME_NOT_DESCRIBED, 2u, 0u, 0u, 3u, 0u },
+        { "rs_deep", COSIM_RS_DEEP, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u, 1u },
         /* The host entry lands on a body with no translation. The interpreter runs it and
          * hands the frame to xread by `j` (points 1 and 2 are the two dispatches); xread's
          * call record returns to the host, but the interpreter's run under it still holds

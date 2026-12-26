@@ -4701,8 +4701,12 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.fixups.append((len(asm.words) * 4, "jump", "sceKernelDelayThread"))
     asm.emit(0, _i(0x09, A0, A0, 8))
     asm.label("delay_by_pointer")
-    asm.la(T2, "sceKernelDelayThread")
+    asm.la(T2, "delay_in_a_frame")   # the wait is a call below the jump
     asm.emit(_r(T2, 0, 0, 0, 0x08), _i(0x09, A0, A0, 8))
+    asm.label("delay_in_a_frame")
+    asm.prologue()
+    asm.call("sceKernelDelayThread")
+    asm.epilogue()
     # From $a0 to $a1: the words go into the sum, or are cleared.
     asm.label("font_adds")
     asm.emit(_i(0x23, S1, T0, shared("font_sum")))

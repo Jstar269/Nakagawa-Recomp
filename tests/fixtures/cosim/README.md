@@ -197,6 +197,8 @@ reference parks twice too, because a park writes `s->pc`.
 | `rs_tail` | a body that leaves by a tail transfer: `rs_inner`, and the leaf below it, run in the call's own drain, and every park there resumes in that drain |
 | `rs_frame` | the same with a live frame handed on, which `rs_unframe` frees: a resumed drain that forgot what the chain owes returns 16 bytes too low |
 | `rs_jump` | that frame handed on by a computed jump to `rs_hop`, which ends in a direct one to `rs_unframe`: two drains are on the host stack |
+| `rs_dive` / `rs_skip` | a computed jump to a body that calls, and the same with a direct jump in between: a thread parks with a call above the computed jump |
+| `rs_deep` / `rs_over` | a computed jump to a frame that calls `rs_dive`: such a frame above another |
 | `rs_leap` | a computed jump to `rs_frame` from a body that loads its `$sp`: only the inner of the two drains owes a restore, and without it the call returns 16 bytes too low |
 | `linkr` | a `jalr` through the dispatcher: the park at the dispatcher's own yield point must be refused as `frame-not-described`, because the callee is not entered yet, and the park in the callee resumes under the call |
 | `xtailmid` | entered by the host with no translation of its own (lane `MIXED`): the interpreter runs it and hands the frame to `xread`, whose park must be refused as `root-not-host-entry` in every build |
@@ -335,7 +337,7 @@ returns through its callee's `jr $ra` instead.
 | `fpu_moves` | raw `mtc1`/`mov.s`/`mfc1` and `swc1`/`lwc1` traffic for NaNs, denormals, negative zero and integer aliases |
 | `fpu_compare` | all `c.cond.s` predicates with quiet/signaling NaNs on either operand side; checks FCC0 results |
 | `fpu_aot` | AOT-only instruction inventory checked against the independent scalar-FPU reference |
-| `rs` / `rs_mid` / `rs_inner` / `rs_tail` / `rs_frame` / `rs_unframe` / `rs_jump` / `rs_hop` / `rs_leap` | **resume at a PC**: a three-deep call chain whose loops park, and a TAIL transfer into a body that parks (see above) |
+| `rs` / `rs_mid` / `rs_inner` / `rs_tail` / `rs_frame` / `rs_unframe` / `rs_jump` / `rs_hop` / `rs_leap` / `rs_dive` / `rs_skip` / `rs_deep` / `rs_over` | **resume at a PC**: a three-deep call chain whose loops park, and a TAIL transfer into a body that parks (see above) |
 | `xcall` / `xtail` / `xnest` | **cross-tier** — a returning call and a tail transfer that each drop into the interpreter mid-run and hand back, and an interpreted caller that calls back into a registered body |
 | `spleak` | **positive control** — an unbalanced `$sp` epilogue |
 
