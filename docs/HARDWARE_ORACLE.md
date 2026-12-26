@@ -1773,6 +1773,31 @@ One console is one data point; see §11. Nothing here closes issue #70
   The 2026-12-08 attempts of earlier commits took an exception in the enqueue of their first transfer list:
   those lists wrote the texture registers `0xa0`, `0xa8`, `0xa1` and `0xa9` where the transfer registers
   `0xb2` to `0xb5` belong.
+- **PSP-3000 run of `hle-user-misc` (2026-12-26 UTC)**: one PSP-3000, game context, one launch on boot 436, case 231 in
+  `tests/fixtures/psp_oracle/probe_hle_measure.c` at `1c031aa9cda5`. Complete and acceptance-eligible: 5 records and the
+  done record, all PASS; the probe's folder on the Memory Stick was gone afterwards. The raw envelope and host0 log stay
+  private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-HLE-USER-MISC-001` | `misc-psid`, `misc-printf`, `misc-time`, `misc-rename`, `misc-rename-cleanup`, `hle-user-misc-done` | the seconds of `sceKernelLibcGettimeofday` (see below), what sets `sceKernelLibcClock`'s zero, a text `sceKernelPrintf` cannot read, a debug console, another console | MEASURED |
+
+  What it establishes (#6094):
+  - *The console's ID.* `sceOpenPSIDGetOpenPSID` returns 0 twice and writes 16 bytes, the same both times, and nothing in
+    the 16 bytes behind them. No byte of the ID was recorded.
+  - *`sceKernelPrintf`* returns 0 for `"nk\n"`, for `"%d %s\n"` with a number and a string, and for an empty text; never a
+    length.
+  - *The libc clocks.* `sceKernelLibcTime` writes the time it returns. `sceKernelLibcGettimeofday` returns 0 and writes the
+    timezone record. Over a 20 ms delay `sceKernelLibcClock` went on by 20045 us and the system time by 20044 us; the clock
+    stood 232389374 us behind the system time before the delay and one less after it.
+  - *Not established: `sceKernelLibcGettimeofday`'s seconds.* out2 is 0: its seconds, read after `sceKernelLibcTime`'s, were
+    neither the same nor one more. The word is 0 as well when they are one less or when the call left the time record at
+    the 0 it held before, and out3, microseconds under a million, is 1 for that too. The row cannot tell these apart.
+    `tt-libc-time` of `hle-thread-time-calls` and `libcptr-day` of `hle-libc-pointers` record the words themselves.
+  - *`sceIoRename`,* in a folder of the probe's own: to a free name 0; to a taken one `0x80010011`; of a missing file
+    `0x80010002`; to `ms0:/NKRENAME2/D.BIN`, a folder that does not exist, 0, and the file is then `D.BIN` in its own folder.
+    This is the rule of `PSP-HLE-IO-NAMES-001` (#5620) on another boot.
+
 - **PSP-3000 run of `hle-hprm-keys` (2026-12-23 UTC)**: one PSP-3000 with nothing plugged into its headphone socket,
   XMB context, system software 6.61 (operator-declared; PSPLink `pspver` reports 6.6.0), PSPLink v3.2.1, custom
   firmware ARK-5 5.2.0 (operator-declared), one launch on boot 358 after a Nakagawa Link restart and the
@@ -4571,7 +4596,7 @@ not expected PSP values.
 | `hle-utility-attended-gamedata` | `PSP-HLE-UTILITY-DIALOG-005` | `NOT_RUN` | Built #1386 ATTENDED gamedata install run (case 191), after case 161's precheck and with its cleanup, dismissed by hand as for case 189; no hardware result is claimed. Game context, no UMD, one launch per boot. |
 | `hle-adhocctl-switch` | `PSP-HLE-ADHOCCTL-SWITCH-001` | `MEASURED` (WLAN OFF, `bfbfc20d63b1`) | #4084, case 204. See the [WLAN-off measurement](#psp-hle-adhocctl-switch-001-wlan-off-measurement) for the exact calls and return codes. Each switch position uses a separate boot. |
 | `hle-net-args` | `PSP-HLE-NET-ARGS-001` | `NOT_RUN` | Built #6094 case 230: `sceNetEtherStrton` and `sceNetEtherNtostr` with made-up addresses, and Init, AddHandler, DelHandler and Term of `sceNetAdhocctl` in the wrong and the right order. No connect, scan or socket call is linked. No hardware result is claimed. Game context. |
-| `hle-user-misc` | `PSP-HLE-USER-MISC-001` | `NOT_RUN` | Built #6094 case 231: how many bytes `sceOpenPSIDGetOpenPSID` writes (never its bytes), the return of `sceKernelPrintf`, the libc clocks, and a rename in a Memory Stick folder of its own. No hardware result is claimed. Game context. |
+| `hle-user-misc` | `PSP-HLE-USER-MISC-001` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 436, `1c031aa9cda5`; 5 records and the done record) | #6094, case 231: how many bytes `sceOpenPSIDGetOpenPSID` writes (never its bytes), the return of `sceKernelPrintf`, the libc clocks, and a rename in a Memory Stick folder of its own. Game context. |
 | `hle-utility-args` | `PSP-HLE-UTILITY-ARGS-001` | `NOT_RUN` | Built #6094 case 232: six dialogs with nothing started, then InitStart with sizes that none accepts. No dialog should open; if one does, the probe asks it to end and stops. No hardware result is claimed. Game context. |
 | `hle-impose-language` | `PSP-HLE-IMPOSE-LANG-001` | `NOT_RUN` | Built #6094 case 233: `sceImposeSetLanguageMode`, with the first language and button put back after every cell. Run only with the console owner's yes. No hardware result is claimed. Game context. |
 | `hle-utility-busy` | `PSP-HLE-UTILITY-BUSY-001` | `NOT_RUN` | Built #6094 case 234: what the other five dialogs answer while a savedata dialog is active and after it. The active one is `hle-savedata-getsize`'s for a missing save, which shows nothing; the others get only a size that none accepts. No hardware result is claimed. Game context. |

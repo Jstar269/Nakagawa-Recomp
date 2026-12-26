@@ -5185,6 +5185,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-IO-OPEN-001", "PSP-CPU-EDGES-001",
                 # The 2026-12-23 (UTC) hle-hprm-keys run of e8f96af26 (#5678, boot 358, XMB context).
                 "PSP-HLE-HPRM-002",
+                # The 2026-12-26 (UTC) hle-user-misc run of 1c031aa9cda5 (#6094, boot 436, game context).
+                "PSP-HLE-USER-MISC-001",
             },
         )
         self.assertEqual(
@@ -23700,7 +23702,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-utility-attended-gamedata", "PSP-HLE-UTILITY-DIALOG-005", "NOT_RUN"),
             ("hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", "MEASURED"),
             ("hle-net-args", "PSP-HLE-NET-ARGS-001", "NOT_RUN"),
-            ("hle-user-misc", "PSP-HLE-USER-MISC-001", "NOT_RUN"),
+            ("hle-user-misc", "PSP-HLE-USER-MISC-001", "MEASURED"),
             ("hle-utility-args", "PSP-HLE-UTILITY-ARGS-001", "NOT_RUN"),
             ("hle-impose-language", "PSP-HLE-IMPOSE-LANG-001", "NOT_RUN"),
             ("hle-utility-busy", "PSP-HLE-UTILITY-BUSY-001", "NOT_RUN"),
