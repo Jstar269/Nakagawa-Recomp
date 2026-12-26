@@ -992,14 +992,20 @@ if the batch later fails; it grants nothing a component did not already grant.
 
 A branch that adds a public path can be committed and pushed before the maintainer admits the path, so its pull
 request can open first. This is the maintainer's decision of 2026-12-01. The commit and push hooks run
-`tools/policy_sync.py` and `tools/publish_audit.py` with `--admission-pending-base origin/main`. A path is new when
+`tools/policy_sync.py`, `tools/publish_audit.py` and `tools/provenance_record_gap.py --check` with
+`--admission-pending-base origin/main`. A path is new when
 `merge-base(HEAD, origin/main)` does not carry it. For a new path, the findings that only say it is not admitted
 yet print as an `ADMISSION_PENDING` warning that names the path, and the hook passes. pre-commit shows a passing
-hook's output only when the hook sets `verbose: true`, so both hooks set it: the warning, and each hook's OK line,
+hook's output only when the hook sets `verbose: true`, so all three set it: the warning, and each hook's OK line,
 print on every `git commit`, `git push` and `python -m pre_commit run`. Those findings are:
 
 * `POLICY_UNCLASSIFIED`, and the `UNRESOLVED_PUBLIC` it causes: the profile does not list the path yet;
-* `PROVENANCE_MISSING`: step 1 added the path to the profile, and the ledger has no entry for it yet.
+* `PROVENANCE_MISSING`: step 1 added the path to the profile, and the ledger has no entry for it yet;
+* a production path without a disposition in `docs/INDEPENDENCE_CAMPAIGN.md`, while no ledger entry speaks for it. A
+  path that the ledger calls upstream-derived needs one before the push, new or not. So does a renamed or copied
+  one, also when only capitals changed: the hook compares the branch with `merge-base(HEAD, origin/main)` as
+  `git diff --find-renames --find-copies-harder` does, fails for such a path and names both. Git calls two files
+  alike when at least half of their content is the same; a file changed more than that prints as a new one.
 
 Everything else still fails the hook:
 

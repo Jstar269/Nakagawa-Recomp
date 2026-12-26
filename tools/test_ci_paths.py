@@ -2077,13 +2077,14 @@ class PublicationCoverageInvariantTests(unittest.TestCase):
     def test_the_admission_pending_hooks_show_their_warning(self) -> None:
         """pre-commit prints a passing hook's output only with ``verbose: true``.
 
-        The two hooks that take ``--admission-pending-base`` pass on a new unadmitted path and report it in
+        The three hooks that take ``--admission-pending-base`` pass on a new unadmitted path and report it in
         an ``ADMISSION_PENDING`` warning, which is their output; without ``verbose`` a commit or a push shows
         only ``Passed``. The unit tests call ``main()`` directly and cannot see this.
         """
         config = (Path(__file__).resolve().parents[1] / ".pre-commit-config.yaml").read_text(encoding="utf-8")
         for hook_id, tool in (("publication-policy-sync", "tools/policy_sync.py"),
-                              ("publication-audit", "tools/publish_audit.py")):
+                              ("publication-audit", "tools/publish_audit.py"),
+                              ("provenance-record-gap-check", "tools/provenance_record_gap.py")):
             with self.subTest(hook=hook_id):
                 match = re.search(
                     rf"(?ms)^[ \t]*- id: {re.escape(hook_id)}[ \t]*\n(.*?)(?=^[ \t]*- (?:id|repo): |\Z)", config)

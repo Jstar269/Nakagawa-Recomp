@@ -142,8 +142,13 @@ repos:
         stages: [pre-commit, pre-push]
       - id: provenance-record-gap-check
         name: upstream-derived production path disposition gap check
-        entry: python tools/provenance_record_gap.py --check
+        # --admission-pending-base: a path the branch adds that has no record yet is reported as awaiting
+        # the maintainer's admission, as in the two hooks above; a path that is known to be derived from
+        # upstream, one the base carries and a high-risk name still fail. A hosted run
+        # (GITHUB_ACTIONS=true, the hygiene job) ignores the option. verbose: as above.
+        entry: python tools/provenance_record_gap.py --check --admission-pending-base origin/main
         language: system
         pass_filenames: false
         always_run: true
+        verbose: true
         stages: [pre-commit, pre-push]
