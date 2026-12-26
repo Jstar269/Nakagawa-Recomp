@@ -3176,7 +3176,7 @@ static void test_ge_corner_routes(void) {
     static const float ident44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
     static const uint8_t corner[6] = { 0, 1, 2, 2, 1, 3 };
     const float left = (12.53f - 32.0f) / 32.0f, right = (52.0f - 32.0f) / 32.0f;
-    for (int patch = 0; patch < 2; patch++) {
+    for (int patch = 0; patch < 3; patch++) {        /* 2: a patch that the near plane cuts at row 16 */
         memset(SR_HOST(RSB_FB), 0, 512u * 33u * 4u);
         rsb_begin(512u, 512u, 479u);
         W(0x1C, 1u);                                 /* the near plane cuts */
@@ -3186,7 +3186,8 @@ static void test_ge_corner_routes(void) {
         if (patch) {                                 /* rows 16 to 28 */
             for (int k = 0; k < 16; k++)
                 rsb_vtx(CORNER_COLOR, k % 4 == 3 ? right : left + (right - left) * (float)(k % 4) / 3.0f,
-                        0.75f * (float)(k / 4) / 3.0f, 0.0f);
+                        patch == 1 ? 0.75f * (float)(k / 4) / 3.0f : -0.75f + 0.5f * (float)(k / 4),
+                        patch == 1 ? 0.0f : -2.0f + 2.0f * (float)(k / 4) / 3.0f);
             W(0x36, 0x0101u);                        /* one step each way */
             W(0x37, 0u);                             /* as triangles */
             W(0x01, at & 0x00FFFFFFu);
@@ -3205,7 +3206,8 @@ static void test_ge_corner_routes(void) {
             bad += ((rsb_fb(i) & 0x00FFFFFFu) != 0u) != (x >= 13u && x < 52u && y >= 16u && y < 28u);
         }
         if (bad) {
-            fprintf(stderr, "corner_routes: %s: %u pixels differ\n", patch ? "patch" : "near cut", (unsigned)bad);
+            fprintf(stderr, "corner_routes: %s: %u pixels differ\n", !patch ? "near cut" : patch == 1 ? "patch" : "cut patch",
+                    (unsigned)bad);
             expect(0, "corner_routes", "a cut triangle and a patch follow the corner rule");
         }
     }
@@ -4076,6 +4078,45 @@ static void test_ge_prim_continue_between_pixels(void) {
     if (differ) fprintf(stderr, "prim_continue[between-pixels]: %u pixels differ\n", differ);
     expect(drawn > 8000u && differ == 0u, "prim_continue[between-pixels]",
            "a continued line does not start where the line before it ended");
+}
+
+/* A vertex with a projected coordinate (texture map mode 1, #5673) that a type 7 goes on with in through mode takes
+ * the texel it showed: s and t over its q. The picture is that of one through-mode PRIM with those texels. What a PSP
+ * does there is not measured: it is this renderer's choice, kept by this test. */
+static void test_ge_prim_continue_projected(void) {
+    static const float tgen[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0.5f };   /* s = u, t = v, q = 1/2 */
+    static const float pos[3][2] = { { 10.0f, 5.0f }, { 150.0f, 8.0f }, { 30.0f, 90.0f } };
+    static const float texel[3][2] = { { 200.0f, 60.0f }, { 20.0f, 300.0f }, { 400.0f, 130.0f } };
+    static uint32_t whole[96][160];
+    unsigned differ = 0, drawn = 0;
+    aal_textures();
+    for (int split = 0; split < 2; split++) {
+        aal_fill(aal_black, 96);
+        s_aal_transform = split;
+        aal_begin(0);
+        aal_texture(AAL_COORD, 9u, 9u, 0u, 0x003u);
+        W(0xC0, 1u | (1u << 8));
+        matrix(0x40, 0x41, tgen, 12);
+        const uint32_t at = s_wide_vc;
+        for (int i = 0; i < 3; i++) {
+            const float over = split && !i ? 0.5f / 512.0f : 1.0f;        /* the kept one: normalized, times q */
+            aal_vtx(0xFFFFFFFFu, texel[i][0] * over, texel[i][1] * over, pos[i][0], pos[i][1]);
+        }
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, (3u << 16) | (split ? 1u : 3u));
+        if (split) { W(0x12, AAL_VT | (1u << 23)); W(0x04, (7u << 16) | 2u); }
+        W(0xC0, 0u);
+        aal_end("prim_continue[projected-to-through]");
+        for (int y = 0; y < 96; y++)
+            for (int x = 0; x < 160; x++) {
+                if (!split) { whole[y][x] = aal_px(x, y); drawn += whole[y][x] != 0u; }
+                else differ += aal_px(x, y) != whole[y][x];
+            }
+    }
+    s_aal_transform = 0;
+    if (differ) fprintf(stderr, "prim_continue[projected-to-through]: %u of %u pixels differ\n", differ, drawn);
+    expect(drawn > 4000u && differ == 0u, "prim_continue[projected-to-through]",
+           "a kept projected vertex does not take the texel it showed");
 }
 
 static void test_ge_prim_continue_state(void) {
@@ -8026,6 +8067,7 @@ int main(int argc, char **argv) {
     test_ge_prim_continue_nothing(0);
     test_ge_prim_continue_state();
     test_ge_prim_continue_between_pixels();
+    test_ge_prim_continue_projected();
     test_ge_prim_continue_tnl();
     test_ge_prim_continue_outside();
     test_ge_long_lines();
