@@ -11,7 +11,12 @@
 #include "stale_code.h"
 
 /* How long a request waits for a point where every thread can be described: one second. */
-#define DIRECT_STATE_WAIT_VBLANKS 60u
+/* A request that waits says so after this many VBLANKs, and again after each so many more. */
+#define DIRECT_STATE_FIRST_WAIT_LINE 60u
+#define DIRECT_STATE_NEXT_WAIT_LINE 600u
+/* A whole state that turned out not to be one (NKSTATE_NOT_HELD) takes time to make: tried again after 12
+ * VBLANKs, then after twice as many each time, and refused after this many tries. */
+#define DIRECT_STATE_HELD_TRIES 4u
 
 static SrDirectStateConfig s_config;
 
@@ -835,6 +840,29 @@ static NkStateStatus frame_set_describe(FrameSet *set, char *detail, size_t deta
 
 static FrameSet s_frames; /* large; a state is saved or loaded one at a time */
 
+/* Whether every thread can be described now. A request that waits asks this at each pass of the scheduler,
+ * so nothing is allocated, and the thread that stood in the way last time is asked first. */
+static int threads_quiet(char *detail, size_t detail_cap) {
+    static SrStateThreadRef refs[SR_STATE_MAX_THREADS];
+    static SrResumeFrame frames[SR_RESUME_MAX_FRAMES];
+    static uint32_t s_blocker;
+    const uint32_t n = sched_state_threads(refs);
+    uint32_t first = 0u;
+    while (first < n && refs[first].uid != s_blocker) first++;
+    for (uint32_t k = 0; k <= n; k++) {
+        const uint32_t i = k ? k - 1u : first;
+        char why[160] = "";
+        uint32_t count;
+        if (i >= n || !refs[i].has_frames || (k && i == first)) continue;
+        const SrResumeStatus status = describe_thread(refs[i].uid, frames, SR_RESUME_MAX_FRAMES, &count, why, sizeof why);
+        if (status == SR_RESUME_OK) continue;
+        s_blocker = refs[i].uid;
+        snprintf(detail, detail_cap, "thread 0x%" PRIx32 ": %s (%s)", refs[i].uid, sr_resume_status_name(status), why);
+        return 0;
+    }
+    return 1;
+}
+
 static NkStateStatus frames_save(void *ctx, NkStateBuf *out, char *detail, size_t detail_cap) {
     (void)ctx;
     if (!frame_set_open(&s_frames)) return NKSTATE_NO_MEMORY;
@@ -976,6 +1004,14 @@ static int point_wanted(void) {
 
 /* What stood in the way at the last point that was passed over. */
 static char s_not_quiet[320];
+static uint32_t s_wait_line_vcount;   /* when the next line about the wait is due */
+static uint32_t s_held_tries, s_held_next_vcount;
+
+static void still_waiting(void) {
+    fprintf(stderr, "DIRECTSTATE_WAITING frame=%" PRIu32 " asked=%" PRIu32 " detail=%s\n", sr_display_vcount(),
+            s_asked_vcount, s_not_quiet[0] ? s_not_quiet : "-");
+    fflush(stderr);
+}
 
 static void save_at_point(void) {
     char detail[320] = "";
@@ -988,18 +1024,17 @@ static void save_at_point(void) {
     NkStateStatus status = NKSTATE_OK;
     if (!sched_state_quiet(detail, sizeof detail) || !hle_callback_state_quiet(detail, sizeof detail) ||
         !hle_ge_state_quiet(detail, sizeof detail) || !hle_io_state_quiet(detail, sizeof detail) ||
-        !hle_dialog_state_quiet(detail, sizeof detail)) {
+        !hle_dialog_state_quiet(detail, sizeof detail) || !threads_quiet(detail, sizeof detail))
         status = NKSTATE_NOT_QUIET;
-    } else if (!frame_set_open(&s_frames)) {
-        status = NKSTATE_NO_MEMORY;
-    } else {
-        status = frame_set_describe(&s_frames, detail, sizeof detail);
-        free(s_frames.storage);
-    }
-    if (status == NKSTATE_NOT_QUIET && sr_display_vcount() - s_asked_vcount < DIRECT_STATE_WAIT_VBLANKS) {
+    if (status == NKSTATE_NOT_QUIET) {
         memcpy(s_not_quiet, detail, sizeof s_not_quiet);
+        if ((int32_t)(sr_display_vcount() - s_wait_line_vcount) >= 0) {
+            s_wait_line_vcount = sr_display_vcount() + DIRECT_STATE_NEXT_WAIT_LINE;
+            still_waiting();
+        }
         return;   /* the next pass may be the point */
     }
+    if (status == NKSTATE_OK && s_held_tries && (int32_t)(sr_display_vcount() - s_held_next_vcount) < 0) return;
     if (status == NKSTATE_OK && !point_wanted()) return;
     if (status == NKSTATE_OK) {
         /* The depth surface the GE holds goes back to VRAM first, as before any CPU read. */
@@ -1013,7 +1048,11 @@ static void save_at_point(void) {
                                  detail, sizeof detail);
     }
     if (status == NKSTATE_OK) status = nkstate_write_file(s_config.save_path, &image, detail, sizeof detail);
-    if (status != NKSTATE_OK) {
+    if (status == NKSTATE_NOT_HELD && ++s_held_tries < DIRECT_STATE_HELD_TRIES) {
+        s_held_next_vcount = sr_display_vcount() + (12u << (s_held_tries - 1u));
+        memcpy(s_not_quiet, detail, sizeof s_not_quiet);
+        still_waiting();
+    } else if (status != NKSTATE_OK) {
         save_refused(nkstate_status_name(status), detail);
     } else {
         static SrStateThreadRef refs[SR_STATE_MAX_THREADS];
@@ -1030,9 +1069,16 @@ static void save_at_point(void) {
 static void state_point(void) {
     const uint32_t vcount = sr_display_vcount();
     s_ran = 1;
-    if (sr_direct_state_asked(vcount) && !s_pending) {
-        s_pending = 1;
-        s_asked_vcount = vcount;
+    if (sr_direct_state_asked(vcount)) {
+        if (s_pending) {
+            still_waiting();   /* asked again: the first request stands */
+        } else {
+            s_pending = 1;
+            s_asked_vcount = vcount;
+            s_wait_line_vcount = vcount + DIRECT_STATE_FIRST_WAIT_LINE;
+            s_not_quiet[0] = '\0';
+            s_held_tries = 0u;
+        }
     }
     if (s_pending) save_at_point();
 }

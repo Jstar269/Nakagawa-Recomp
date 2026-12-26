@@ -1969,6 +1969,31 @@ def _cell_rs_unframe() -> list[int]:
     ]
 
 
+def _cell_rs_jump() -> list[int]:
+    """Resume at a PC (#2172): `rs_frame` by a computed jump to a body that ends in a direct one.
+
+    The call's drain dispatches `rs_hop`, and that dispatch drains `rs_unframe` itself, so two chains
+    are on the host stack while `rs_unframe` parks: this body's restore in one, `rs_hop`'s in the other.
+    """
+    return [
+        _i(0x09, SP, SP, -16),              # 0x00 addiu sp, sp, -16
+        _i(0x2B, SP, RA, 12),               # 0x04 sw    ra, 12(sp)
+        _i(0x0F, 0, T0, 0),                 # 0x08 lui   t0, %hi(rs_hop)  (patched)
+        _i(0x0D, T0, T0, 0),                # 0x0c ori   t0, t0, %lo(rs_hop)
+        _r(T0, 0, 0, 0, 0x08),              # 0x10 jr    t0
+        _i(0x09, ZERO, V0, 9),              # 0x14 addiu v0, zero, 9  (slot)
+    ]
+
+
+def _cell_rs_hop() -> list[int]:
+    """The computed target of `rs_jump`: it leaves by `j` to `rs_unframe`."""
+    return [
+        _i(0x09, V0, V0, 3),                # 0x00 addiu v0, v0, 3
+        _j(0x02, 0x00),                     # 0x04 j     rs_unframe (patched + relocated)
+        NOP,                                # 0x08 (slot)
+    ]
+
+
 def _cell_negpad() -> list[int]:
     """Scratch canvas for the fail-closed negative corpus.
 
@@ -2091,6 +2116,8 @@ CELLS: tuple[tuple[str, str, object], ...] = (
     ("rs_tail", "resume at a PC: a TAIL transfer into a body that parks", _cell_rs_tail),
     ("rs_frame", "resume at a PC: a TAIL transfer that hands on a live frame", _cell_rs_frame),
     ("rs_unframe", "resume at a PC: the body that frees that frame", _cell_rs_unframe),
+    ("rs_jump", "resume at a PC: that frame handed on by a computed and a direct TAIL transfer", _cell_rs_jump),
+    ("rs_hop", "resume at a PC: the body between those two transfers", _cell_rs_hop),
     ("negpad", "fail-closed negative corpus scratch", _cell_negpad),
     ("ret", "cosim return trampoline", _cell_ret),
     ("jal_pc_read", "jal to its own link", _cell_jal_pc_read),
@@ -2100,7 +2127,7 @@ CELLS: tuple[tuple[str, str, object], ...] = (
 # under test; the AOT/reference oracle enters its generated body directly.
 NON_ENTRY_CELLS = frozenset(
     {"link_leaf", "link_leaf_b", "ret", "negpad", "xstore", "xtailmid", "xread", "fpu_aot",
-     "rs_inner", "rs_mid", "rs_unframe",
+     "rs_inner", "rs_mid", "rs_unframe", "rs_hop",
      "xsibmid", "xsibpiece", "xnestmid", "xnestleaf", "rarewrite_callee", "rarewrite_target", "nonlocal_mid",
      "nonlocal_exit", "lj_f", "lj_g", "lj_set", "lj_jmp", "jrlow_leaf"}
 )
@@ -2231,6 +2258,7 @@ def build_text_segment() -> bytes:
         ("rs_inner", 0x10, 0x03, "link_leaf"),
         ("rs_tail", 0x04, 0x02, "rs_inner"),
         ("rs_frame", 0x08, 0x02, "rs_unframe"),
+        ("rs_hop", 0x04, 0x02, "rs_unframe"),
     ):
         struct.pack_into("<I", text, layout[cell][0] + slot, _j(opcode, layout[target][0]))
 
@@ -2257,6 +2285,7 @@ def build_text_segment() -> bytes:
         ("jrslot", 0x0C, leaf_a),
         ("jrslot", 0x14, leaf_b),
         ("jrtail", 0x04, leaf_a),
+        ("rs_jump", 0x08, BASE + layout["rs_hop"][0]),
         ("jrtail", 0x0C, leaf_b),
         # The PSP clears bits 1:0 of a jr/jalr target: each of these reaches the entry.
         ("jrlow", 0x0C, BASE + layout["jrlow_leaf"][0] + 2),

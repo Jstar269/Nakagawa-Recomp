@@ -740,12 +740,13 @@ static NkStateStatus frames_load(void *ctx, const uint8_t *p, size_t len, char *
 static void test_frames_segment(void) {
     /* Two threads: one three frames deep, parked at a loop edge; one parked at its entry. */
     SrResumeFrame deep[3] = {
-        {0x08804000u, 0x08804020u, SR_RESUME_POINT_CALL, 0x09fff000u, 0u, 0u, 0u, 0u},
+        {0x08804000u, 0x08804020u, SR_RESUME_POINT_CALL, 0x09fff000u, 0u, 0u, 0u, 0u, 0u, 0u, 0u},
         /* This body was reached by a tail transfer. */
-        {0x08804100u, 0x08804118u, SR_RESUME_POINT_CALL, 0x09ffefe0u, SR_RESUME_TAIL | 3u, 0x09ffefe8u, 0x09ffeff0u, 0x09ffefd0u},
-        {0x08804200u, 0x08804210u, SR_RESUME_POINT_YIELD, 0x09ffefc0u, 0u, 0u, 0u, 0u},
+        {0x08804100u, 0x08804118u, SR_RESUME_POINT_CALL, 0x09ffefe0u, SR_RESUME_TAIL | SR_RESUME_TAIL_COMPUTED | 3u,
+         0x09ffefe8u, 0x09ffeff0u, 0x09ffefd0u, SR_RESUME_TAIL | 3u, 0x09ffefe4u, 0x09ffefd4u},
+        {0x08804200u, 0x08804210u, SR_RESUME_POINT_YIELD, 0x09ffefc0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u},
     };
-    SrResumeFrame shallow[1] = {{0x08804300u, 0x08804300u, SR_RESUME_POINT_ENTRY, 0x09ffd000u, 0u, 0u, 0u, 0u}};
+    SrResumeFrame shallow[1] = {{0x08804300u, 0x08804300u, SR_RESUME_POINT_ENTRY, 0x09ffd000u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}};
     FramesCtx saved = {{{0x101u, 3u, 3u, deep}, {0x102u, 1u, 1u, shallow}}, 0u};
     SrResumeFrame got_deep[4], got_shallow[4];
     FramesCtx loaded = {{{0x101u, 0u, 4u, got_deep}, {0x102u, 0u, 4u, got_shallow}}, 0u};
@@ -799,7 +800,7 @@ static void test_frames_segment(void) {
      * Each is refused whole. */
     NkStateBuf seg = {0};
     CHECK(nkstate_frames_save(saved.threads, 2u, &seg, detail, sizeof detail) == NKSTATE_OK, "frames save");
-    CHECK(seg.len == 4u + (8u + 3u * 32u) + (8u + 32u), "FRMS segment is %zu bytes", seg.len);
+    CHECK(seg.len == 4u + (8u + 3u * 44u) + (8u + 44u), "FRMS segment is %zu bytes", seg.len);
     NkStateThreadFrames wrong_uid[2] = {{0x101u, 0u, 4u, got_deep}, {0x1ffu, 0u, 4u, got_shallow}};
     memset(got_deep, 0, sizeof got_deep);
     CHECK(nkstate_frames_load(wrong_uid, 2u, seg.data, seg.len, detail, sizeof detail) == NKSTATE_SEGMENT_PAYLOAD,

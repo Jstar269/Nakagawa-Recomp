@@ -2422,11 +2422,21 @@ static void code_capture_note(uint32_t target, uint32_t pc, uint32_t ra) {
 /* The same call, dispatched again under the frames it already has: exception or ERET flow
  * its code raised. The boundary says so, because the frames below still hold the call's
  * entry $sp and a body entered here is not a host entry's own (#2172). */
+/* A computed tail step whose body is not entered by the step's own first dispatch, or is interpreted:
+ * the call's record does not say what the host stack holds below it. */
+static void dispatch_step_unmark(const SrGuestInterpCallBoundary *call_boundary, int drain) {
+    SrAotReturnBoundary *call = sr_aot_return_boundary_top;
+    if (__builtin_expect(sr_resume_build, 0) && call_boundary == NULL && drain == SR_DRAIN_SEGMENT && call != NULL)
+        call->flags &= ~(call->flags & SR_BOUNDARY_COMPUTED
+                             ? SR_BOUNDARY_CALLEE | SR_BOUNDARY_TAIL | SR_BOUNDARY_COMPUTED : 0u);
+}
+
 static int dispatch_again_for_flow(
     CpuState *s,
     uint32_t target,
     const SrGuestInterpCallBoundary *call_boundary,
     int drain) {
+    dispatch_step_unmark(call_boundary, drain);
     if (call_boundary == NULL) return dispatch_try_with_boundary(s, target, NULL, drain);
     SrGuestInterpCallBoundary again = *call_boundary;
     again.redispatch = 1u;
@@ -2439,6 +2449,7 @@ static int dispatch_run_interp(
     const SrGuestInterpCallBoundary *call_boundary,
     int drain) {
     SrGuestInterpFault fault;
+    dispatch_step_unmark(call_boundary, drain);
     /* Without a call boundary, a segment drain's run is a TAIL step (dispatch_tail_step): it
      * leaves its handoff to the drain it runs in, as a native body does (#1935). */
     SrGuestInterpResult interp_result = call_boundary
@@ -2530,6 +2541,7 @@ void sr_aot_return_boundaries_reset(void) {
     sr_aot_return_boundary_floor = 0u;
     sr_aot_return_boundary_scopes_live = 0u;
     sr_tail_drains_live = 0u;
+    sr_tail_drain_body = 0u;
 }
 
 void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *other) {
@@ -2544,9 +2556,11 @@ void sr_aot_return_boundary_stack_swap(SrAotReturnBoundaryStack *other) {
         sr_aot_return_boundary_floor,
         sr_aot_return_boundary_top,
         sr_tail_drains_live,
+        sr_tail_drain_body,
         sr_aot_return_boundary_scopes_live,
     };
     sr_tail_drains_live = other->drains_live;
+    sr_tail_drain_body = other->drain_body;
     sr_aot_return_boundary_scopes_live = other->scopes_live;
     sr_aot_return_boundaries = other->boundaries;
     sr_aot_return_boundary_depth = other->depth;
@@ -2954,6 +2968,8 @@ int sr_aot_return_boundary_end(CpuState *s) {
     return 1;
 }
 
+static void resume_step(CpuState *s);
+
 static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
                              const SrGuestInterpCallBoundary *call_boundary,
                              int drain) {
@@ -2978,6 +2994,13 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
         } else {
             site->flags &= ~(SR_BOUNDARY_SITE | SR_BOUNDARY_CALLEE);
         }
+    }
+    const int marked_step = __builtin_expect(sr_resume_build, 0) && !owns_return_boundary && call_boundary == NULL &&
+                            (sr_aot_return_boundary_top->flags & SR_BOUNDARY_COMPUTED) != 0u;
+    if (marked_step && !resuming) {
+        sr_aot_return_boundary_top->callee = target;
+        sr_aot_return_boundary_top->tail_sp = s->r[29];
+        sr_aot_return_boundary_top->flags |= SR_BOUNDARY_CALLEE;
     }
     if (owns_return_boundary && !resuming) {
         const uint32_t call_pc = call_boundary != NULL
@@ -3015,8 +3038,11 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
     sr_verify_note_entry(target);
 #endif
     int exec_previous = sr_exec_enter(SR_EXEC_TIER_AOT);
-    if (resuming) sr_resume_inner(s);
-    else fn(s);
+    if (!resuming) fn(s);
+    else if (marked_step) resume_step(s);
+    else sr_resume_inner(s);
+    if (marked_step && sr_aot_return_boundary_top != NULL)
+        sr_aot_return_boundary_top->flags &= ~SR_BOUNDARY_CALLEE;
     if (from_site && sr_aot_return_boundary_top != NULL &&
         (sr_aot_return_boundary_top->flags & SR_BOUNDARY_SITE))
         sr_aot_return_boundary_top->flags &= ~SR_BOUNDARY_CALLEE;   /* a chain or a new dispatch follows */
@@ -3627,6 +3653,9 @@ static void boundary_frame(SrResumeFrame *frame, const SrAotReturnBoundary *reco
         frame->call_sp = record->call_sp;
         frame->restore_sp = record->tail_restore_sp;
         frame->release_sp = record->tail_release_sp;
+        frame->step = record->tail_step;
+        frame->step_restore_sp = record->tail_step_restore_sp;
+        frame->step_release_sp = record->tail_step_release_sp;
     }
 }
 
@@ -3656,7 +3685,9 @@ static SrResumeStatus resume_describe(const SrAotReturnBoundaryStack *stack, con
                              "%zu callback or interrupt scope(s) open, floor %zu", scopes, floor);
     if (drains != 0u)
         return resume_refuse(SR_RESUME_TAIL_CHAIN_LIVE, detail, detail_cap,
-                             "%zu tail drain(s) running a body", drains);
+                             "%zu tail drain(s), the last running body 0x%08" PRIx32
+                             ", frame %zu of a call resuming at 0x%08" PRIx32,
+                             drains, stack->drain_body, depth, records[depth - 1u].resume_pc);
     if (depth > SR_RESUME_MAX_FRAMES || depth > capacity)
         return resume_refuse(SR_RESUME_TOO_MANY_FRAMES, detail, detail_cap,
                              "%zu frames, room for %" PRIu32, depth, capacity);
@@ -3664,6 +3695,12 @@ static SrResumeStatus resume_describe(const SrAotReturnBoundaryStack *stack, con
         const SrAotReturnBoundary *record = &records[k];
         if (record->state != s)
             return resume_refuse(SR_RESUME_FOREIGN_STATE, detail, detail_cap, "frame %zu", k);
+        /* A call of such code whose body the record does not name. */
+        if ((record->flags & (SR_BOUNDARY_SITE | SR_BOUNDARY_HOST_ENTRY)) != 0u &&
+            (record->flags & SR_BOUNDARY_CALLEE) == 0u && record->unwinding == 0u && record->observed_target == 0u)
+            return resume_refuse(SR_RESUME_FRAME_NOT_DESCRIBED, detail, detail_cap,
+                                 "frame %zu, the call resuming at 0x%08" PRIx32
+                                 ": the dispatcher is choosing its body, or interprets it", k, record->resume_pc);
         if (record->unwinding != 0u || record->observed_target != 0u)
             return resume_refuse(SR_RESUME_RETURN_IN_FLIGHT, detail, detail_cap, "frame %zu", k);
         if (k == 0u) {
@@ -3778,12 +3815,33 @@ static void resume_enter(CpuState *s) {
     fn(s);
 }
 
+/* The body a computed tail step reached, or one the step's own drain runs behind it. */
+static void resume_step(CpuState *s) {
+    const SrResumeFrame *frame = &s_resume.frames[s_resume.next];
+    if (frame->step)
+        sr_tail_segment_resumed(s, frame->step, frame->step_restore_sp, frame->step_release_sp, resume_enter);
+    else
+        resume_enter(s);
+}
+
+/* dispatch_tail_step from the middle of its body: the rest of that dispatch follows. */
+static void resume_computed(CpuState *s) {
+    const uint32_t target = s_resume.frames[s_resume.next].body;
+    dispatch_call_aot(NULL, s, target, NULL, SR_DRAIN_SEGMENT);
+    if (dispatch_after_aot(s, NULL, SR_DRAIN_SEGMENT) < 0) {
+        sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, 0u, 0u);
+        fflush(stderr);
+        exit(1);
+    }
+}
+
 void sr_resume_inner(CpuState *s) {
     if (s_resume.frames == NULL || s_resume.next >= s_resume.count)
         resume_fatal(s, "resume-frames-exhausted", 0u, 0u);
     const SrResumeFrame *frame = &s_resume.frames[s_resume.next];
     if (frame->tail)
-        sr_tail_drain_resumed(s, frame->tail, frame->restore_sp, frame->release_sp, resume_enter);
+        sr_tail_drain_resumed(s, frame->tail, frame->restore_sp, frame->release_sp,
+                              frame->tail & SR_RESUME_TAIL_COMPUTED ? resume_computed : resume_enter);
     else
         resume_enter(s);
 }
@@ -3818,6 +3876,12 @@ void sr_resume_no_point(CpuState *s, uint32_t body, const SrResumeEntry *entry) 
     resume_fatal(s, "resume-point-missing", body, entry->pc);
 }
 
+/* What a chain owes: nothing without a chain, and no $sp it does not name. */
+static int resume_chain_ok(uint32_t chain, uint32_t restore_sp, uint32_t release_sp) {
+    if (chain != 0u && (chain & ~(SR_TAIL_OWES | SR_TAIL_RELEASES)) != SR_RESUME_TAIL) return 0;
+    return (restore_sp == 0u || (chain & SR_TAIL_OWES)) && (release_sp == 0u || (chain & SR_TAIL_RELEASES));
+}
+
 SrResumeStatus sr_resume_validate(CpuState *s, const SrResumeFrame *frames, uint32_t count,
                                   char *detail, size_t detail_cap) {
     if (detail != NULL && detail_cap != 0u) detail[0] = '\0';
@@ -3834,12 +3898,13 @@ SrResumeStatus sr_resume_validate(CpuState *s, const SrResumeFrame *frames, uint
             frame->kind != SR_RESUME_POINT_CALL && frame->kind != SR_RESUME_POINT_IMPORT)
             return resume_refuse(SR_RESUME_BAD_FRAMES, detail, detail_cap,
                                  "frame %" PRIu32 ": kind %" PRIu32, k, frame->kind);
-        if (frame->tail ? (frame->tail & ~(SR_TAIL_OWES | SR_TAIL_RELEASES)) != SR_RESUME_TAIL ||
-                              (!(frame->tail & SR_TAIL_OWES) && frame->restore_sp) ||
-                              (!(frame->tail & SR_TAIL_RELEASES) && frame->release_sp)
-                        : frame->call_sp || frame->restore_sp || frame->release_sp)
+        if (!resume_chain_ok(frame->tail & ~SR_RESUME_TAIL_COMPUTED, frame->restore_sp, frame->release_sp) ||
+            !resume_chain_ok(frame->step, frame->step_restore_sp, frame->step_release_sp) ||
+            (!frame->tail && frame->call_sp) || (frame->step && !(frame->tail & SR_RESUME_TAIL_COMPUTED)) ||
+            frame->tail == SR_RESUME_TAIL_COMPUTED)
             return resume_refuse(SR_RESUME_BAD_FRAMES, detail, detail_cap,
-                                 "frame %" PRIu32 ": tail chain %" PRIu32, k, frame->tail);
+                                 "frame %" PRIu32 ": tail chain %" PRIu32 ", its step's %" PRIu32, k, frame->tail,
+                                 frame->step);
         if ((frame->kind == SR_RESUME_POINT_CALL) == innermost)
             return resume_refuse(SR_RESUME_POINT_KIND, detail, detail_cap,
                                  "frame %" PRIu32 " of %" PRIu32 ": kind %" PRIu32,
@@ -3927,6 +3992,10 @@ SrResumeStatus dispatch_resume_from_host(CpuState *s, const SrResumeFrame *frame
             record->tail_chain = frames[k].tail;
             record->tail_restore_sp = frames[k].restore_sp;
             record->tail_release_sp = frames[k].release_sp;
+            record->tail_step = frames[k].step;
+            record->tail_step_restore_sp = frames[k].step_restore_sp;
+            record->tail_step_release_sp = frames[k].step_release_sp;
+            if (frames[k].tail & SR_RESUME_TAIL_COMPUTED) record->flags |= SR_BOUNDARY_COMPUTED;
         }
         if (k == 0u) {
             record->dispatch_owned = 1u;

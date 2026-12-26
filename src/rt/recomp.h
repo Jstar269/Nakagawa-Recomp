@@ -2011,6 +2011,9 @@ typedef struct SrAotReturnBoundary {
     uint32_t tail_chain;       /*   and the chain so far, as in SrResumeFrame */
     uint32_t tail_restore_sp;
     uint32_t tail_release_sp;
+    uint32_t tail_step;        /* SR_BOUNDARY_COMPUTED: the step's own chain, as in SrResumeFrame */
+    uint32_t tail_step_restore_sp;
+    uint32_t tail_step_release_sp;
 } SrAotReturnBoundary;
 
 #define SR_BOUNDARY_CALLEE 0x1u /* the dispatcher or a generated call site named the callee */
@@ -2027,6 +2030,9 @@ typedef struct SrAotReturnBoundary {
 /* The callee is not the body the call entered but one its tail chain reached, which the call's own
  * drain is running (sr_tail_drain_run). The four tail fields are what that drain holds. */
 #define SR_BOUNDARY_TAIL 0x10u
+/* That drain is dispatching a computed target. The callee is named once the dispatcher enters a
+ * translated body; an interpreted one, or a dispatch for flow the body raised, takes the mark back. */
+#define SR_BOUNDARY_COMPUTED 0x20u
 
 /* The active AOT return stack follows the running guest fiber. Each TCB owns
  * one descriptor; sched_run swaps it with the active descriptor around every
@@ -2039,6 +2045,7 @@ typedef struct {
     size_t floor;
     SrAotReturnBoundary *top;
     size_t drains_live;        /* tail drains running a body no record describes (sr_tail_drain_run) */
+    uint32_t drain_body;       /* the innermost such body, in a build with resume points */
     size_t scopes_live;        /* callback or interrupt scopes open on this fiber */
 } SrAotReturnBoundaryStack;
 
@@ -2142,8 +2149,14 @@ typedef struct SrResumeFrame {
     uint32_t call_sp;    /* the $sp of the call */
     uint32_t restore_sp; /* what the chain owes: its first restore, and the bound of its release */
     uint32_t release_sp;
+    /* With SR_RESUME_TAIL_COMPUTED: 0 in the body the computed jump reached, else the same three of the
+     * direct transfers behind it, which that step's own dispatch drains (sr_tail_drain_segment). */
+    uint32_t step;
+    uint32_t step_restore_sp;
+    uint32_t step_release_sp;
 } SrResumeFrame;
 #define SR_RESUME_TAIL 4u
+#define SR_RESUME_TAIL_COMPUTED 8u /* the drain is in one dispatch of a computed target (dispatch_tail_step) */
 
 #define SR_RESUME_MAX_FRAMES 4096u
 
@@ -2228,6 +2241,7 @@ typedef struct SrResumeEntry {
 #define SR_RESUME_KEY(kind, pc) (((uint64_t)(kind) << 32) | (uint64_t)(uint32_t)(pc))
 extern const SrResumeFrame *sr_resume_request;
 extern size_t sr_tail_drains_live;
+extern uint32_t sr_tail_drain_body;
 /* 1 once a state-resumable body is registered: only such a build keeps what describing a thread needs
  * beyond the ordinary call records, so any other pays one untaken branch. */
 extern int sr_resume_build;
@@ -2360,6 +2374,9 @@ void sr_tail_drain(CpuState *s);
  * and `chain`, `restore_sp` and `release_sp` are what the chain owed when it was entered. */
 void sr_tail_drain_resumed(CpuState *s, uint32_t chain, uint32_t restore_sp, uint32_t release_sp,
                            void (*enter)(CpuState *s));
+/* The same for the direct transfers behind a computed one, inside that step's dispatch. */
+void sr_tail_segment_resumed(CpuState *s, uint32_t chain, uint32_t restore_sp, uint32_t release_sp,
+                             void (*enter)(CpuState *s));
 /* Inside a computed step's dispatch: run the pending direct transfers, stopping at exception
  * flow or at the next computed transfer, which is left for the enclosing drain. */
 void sr_tail_drain_segment(CpuState *s);

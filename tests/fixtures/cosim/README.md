@@ -196,6 +196,7 @@ reference parks twice too, because a park writes `s->pc`.
 | `zlink` | a direct call behind a taken linked branch: the point's label sits inside the branch's block |
 | `rs_tail` | a body that leaves by a tail transfer: `rs_inner`, and the leaf below it, run in the call's own drain, and every park there resumes in that drain |
 | `rs_frame` | the same with a live frame handed on, which `rs_unframe` frees: a resumed drain that forgot what the chain owes returns 16 bytes too low |
+| `rs_jump` | that frame handed on by a computed jump to `rs_hop`, which ends in a direct one to `rs_unframe`: two drains are on the host stack |
 | `linkr` | a `jalr` through the dispatcher: the park at the dispatcher's own yield point must be refused as `frame-not-described`, because the callee is not entered yet, and the park in the callee resumes under the call |
 | `xtailmid` | entered by the host with no translation of its own (lane `MIXED`): the interpreter runs it and hands the frame to `xread`, whose park must be refused as `root-not-host-entry` in every build |
 | `flow-again` | the host enters the harness's trampoline, which leaves exception flow to `rs`; the dispatcher dispatches `rs` under the same call, and every park in it and under it must be refused as `root-not-host-entry` in every build |
@@ -333,7 +334,7 @@ returns through its callee's `jr $ra` instead.
 | `fpu_moves` | raw `mtc1`/`mov.s`/`mfc1` and `swc1`/`lwc1` traffic for NaNs, denormals, negative zero and integer aliases |
 | `fpu_compare` | all `c.cond.s` predicates with quiet/signaling NaNs on either operand side; checks FCC0 results |
 | `fpu_aot` | AOT-only instruction inventory checked against the independent scalar-FPU reference |
-| `rs` / `rs_mid` / `rs_inner` / `rs_tail` / `rs_frame` / `rs_unframe` | **resume at a PC**: a three-deep call chain whose loops park, and a TAIL transfer into a body that parks (see above) |
+| `rs` / `rs_mid` / `rs_inner` / `rs_tail` / `rs_frame` / `rs_unframe` / `rs_jump` / `rs_hop` | **resume at a PC**: a three-deep call chain whose loops park, and a TAIL transfer into a body that parks (see above) |
 | `xcall` / `xtail` / `xnest` | **cross-tier** — a returning call and a tail transfer that each drop into the interpreter mid-run and hand back, and an interpreted caller that calls back into a registered body |
 | `spleak` | **positive control** — an unbalanced `$sp` epilogue |
 

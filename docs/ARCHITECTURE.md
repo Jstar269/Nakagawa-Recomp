@@ -1060,7 +1060,7 @@ frame list is exact. No refusal is a guess in either direction:
 | --- | --- |
 | `no-frames` | it is not inside a host entry |
 | `callback-or-interrupt-live` | a callback or interrupt scope is open on its fiber: a nested host-to-guest entry is on its stack, above its call records or, when its own code has begun none yet, in their place |
-| `tail-chain-live` | a tail drain is running a body no call record describes: a computed jump (`jr` to a register that holds no return address), or a chain below a call of the interpreter or the runtime. A body a direct tail transfer reached, under a call of a state-resumable body or the host entry's own, is described: the call's record then names that body, its entry `$sp` and what the chain owes, and a resumed thread enters the drain in the middle of it (`sr_tail_drain_resumed`) |
+| `tail-chain-live` | a tail drain is running a body no call record describes: a chain below a call of the interpreter or the runtime. The line names the body. A body a tail transfer reached, direct or computed (`jr` to a register that holds no return address), under a call of a state-resumable body or the host entry's own, is described: the call's record then names that body, its entry `$sp` and what the chain owes, and a resumed thread enters the drain in the middle of it (`sr_tail_drain_resumed`). A computed one runs in a dispatch of its own that drains the direct transfers behind it, so the record names two chains |
 | `foreign-cpu-state` | a call record belongs to another `CpuState`. Under the scheduler every thread's records name the one shared `CpuState`, so this separates threads only where each has its own, as in the cosimulation harness |
 | `root-not-host-entry` | its outermost call is not a host entry's first dispatch of a body: it does not return to `SR_HOST_RETURN_PC`, or the interpreter ran first and handed the frame on, or the call was dispatched again for exception or ERET flow its code raised. In the last two the host frames below still hold what the call owes |
 | `return-in-flight` | a call record holds a captured return target or an unwind |
@@ -1105,7 +1105,7 @@ every thread to be refused. The cells, the mutants and the limits of the evidenc
 Not built yet, each a separate change under #2172:
 
 - a thread parked anywhere else: in a blocking import whose continuation is not data yet, at the
-  dispatcher's own yield point, below a computed tail transfer, or in a body with a checked `$sp` load;
+  dispatcher's own yield point, or in a body with a checked `$sp` load;
 - the segment of every subsystem marked **refused** in the table below;
 - a load into a running process. A state is loaded once, before the first guest thread exists, in a
   fresh run that has done what the saved run had done by then.
@@ -1164,7 +1164,7 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Presenter, texture replacement, audio device queue, performance counters, logs | host | host only |
 
 **What a match of a real game needs.** The rows above, in the order such a game uses them. *Quiet* says when a state
-can be taken once the row is held: a request waits up to 60 VBLANKs for that moment.
+can be taken once the row is held: a request waits for that moment, however long.
 
 | Subsystem | Host state behind it | Direct state | Quiet |
 | --- | --- | --- | --- |
@@ -1210,7 +1210,7 @@ joint-stereo ATRAC3: the new decoder gives the same samples from there on, and o
 time. In `display-smoke-direct-state` a state whose ATRAC3 decoder is as after a reset has to fail the comparison.
 
 **When a state is taken.** At the top of `sched_run`'s loop, where no guest thread runs: every thread is described, or
-the request waits for a later pass, up to 60 VBLANKs, and is then refused as `not-quiet` with the last reason. Nothing
+the request waits for a later pass, however long, says so on stderr with the last reason, and is refused as `not-quiet` only when the run ends. Nothing
 is switched, charged or delivered for the save, so the saving run stays the run it was. The depth surface the software
 GE holds is written back to VRAM first, as before any CPU read.
 
@@ -1245,7 +1245,7 @@ host is this:
 | Host stamps: `s_vbl_latch_ns`, `s_last_vblank_ns`, `s_away_floor_ns`, `s_preempt_timer_at_ns`, the fast-forward anchors | begin anew at the load; none is saved | the program start does it | low |
 | Sound still queued in the host's mixer | the guest's view of its depth is saved per channel; a load queues silence of that length, so a blocking output waits as long as it would have. Up to two blocks of sound (about 50 ms) are not heard again | `audio_vq_on` and `sr_audio_replace_silent_queue`, for fast forward | medium: the only change a player can hear |
 | Waits on that queue (`SR_PARK_SOUND`) | their deadline is guest time; after the wait the handler reads the queue again | the restored half of the handler | medium, with the row above |
-| Disc reads on the host's worker | a state waits until none is under way | `hle_io_state_quiet` | low; a game that reads without a pause could use up the 60 VBLANKs |
+| Disc reads on the host's worker | a state waits until none is under way | `hle_io_state_quiet` | low; a game that reads without a pause makes a request wait |
 | Calendar (RTC) | `s_rtc_epoch_tick` and `s_rtc_last_tick` are held, or taken from the host again: the owner's choice, because a game then sees the day of the save or today | `rtc_now_tick` | low; a held date can lie behind a save file's |
 | The other clock | a state of one clock is refused by a run of the other | the clock's setting is in `SCHD` | none |
 | Free space of the Memory Stick folder, performance figures, window and pause | host only | - | none |

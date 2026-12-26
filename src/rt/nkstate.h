@@ -256,10 +256,10 @@ NkStateStatus nkstate_pages_load(uint8_t *arena, size_t size, const uint8_t *pay
  * "executable-identity" before any loader runs, this one included, and a build that changes
  * what a frame holds raises NKSTATE_FRAMES_VERSION and is refused as "segment-version".
  *
- * Layout: u32 thread count; per thread u32 uid, u32 frame count, then the frames, each eight
- * u32 (body, pc, kind, sp, tail, call_sp, restore_sp, release_sp). */
+ * Layout: u32 thread count; per thread u32 uid, u32 frame count, then the frames, each
+ * eleven u32, in the order of SrResumeFrame (recomp.h). */
 #define NKSTATE_FRAMES_TAG "FRMS"
-#define NKSTATE_FRAMES_VERSION 2u
+#define NKSTATE_FRAMES_VERSION 3u
 
 typedef struct {
     uint32_t uid;

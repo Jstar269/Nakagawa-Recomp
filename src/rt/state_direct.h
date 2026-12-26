@@ -18,7 +18,7 @@
  *     when every thread can be described from data: it has not started, has ended, is parked by
  *     sr_yield at a resume point, or waits in an import whose wait is data. Saving switches no
  *     thread and moves no clock, so a run that saves is the run that does not. The first such
- *     point after the request is taken; none within DIRECT_STATE_WAIT_VBLANKS is a refusal.
+ *     point after the request is taken; until then it waits, and says so.
  *   - Host state the exporters do not hold is changed only by imports. So the mode notes every
  *     import from the first instruction on, and a program that has called one outside the list in
  *     state_direct.c, whose handlers touch nothing but exported state, is refused by that import's

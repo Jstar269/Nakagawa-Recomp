@@ -658,8 +658,8 @@ NkStateStatus nkstate_pages_load(uint8_t *arena, size_t size, const uint8_t *pay
     return NKSTATE_OK;
 }
 
-enum { FRAME_WORDS = 8 };
-_Static_assert(sizeof(SrResumeFrame) == 4u * FRAME_WORDS, "a resume frame is serialized as eight 32-bit words");
+enum { FRAME_WORDS = 11 };
+_Static_assert(sizeof(SrResumeFrame) == 4u * FRAME_WORDS, "a resume frame is serialized as eleven 32-bit words");
 
 NkStateStatus nkstate_frames_save(const NkStateThreadFrames *threads, uint32_t count,
                                   NkStateBuf *out, char *detail, size_t detail_cap) {
@@ -670,7 +670,8 @@ NkStateStatus nkstate_frames_save(const NkStateThreadFrames *threads, uint32_t c
         for (uint32_t f = 0; f < threads[i].count; f++) {
             const SrResumeFrame *frame = &threads[i].frames[f];
             const uint32_t words[FRAME_WORDS] = {frame->body, frame->pc, frame->kind, frame->sp,
-                                                 frame->tail, frame->call_sp, frame->restore_sp, frame->release_sp};
+                                                 frame->tail, frame->call_sp, frame->restore_sp, frame->release_sp,
+                                                 frame->step, frame->step_restore_sp, frame->step_release_sp};
             for (uint32_t w = 0; w < FRAME_WORDS; w++)
                 if (!nkstate_buf_put_u32(out, words[w]))
                     return refuse(NKSTATE_NO_MEMORY, detail, detail_cap, "FRMS segment");
@@ -712,7 +713,8 @@ NkStateStatus nkstate_frames_load(NkStateThreadFrames *threads, uint32_t count,
             threads[i].frames[f] = (SrResumeFrame){
                 .body = rd32(at), .pc = rd32(at + 4u), .kind = rd32(at + 8u), .sp = rd32(at + 12u),
                 .tail = rd32(at + 16u), .call_sp = rd32(at + 20u), .restore_sp = rd32(at + 24u),
-                .release_sp = rd32(at + 28u)};
+                .release_sp = rd32(at + 28u), .step = rd32(at + 32u), .step_restore_sp = rd32(at + 36u),
+                .step_release_sp = rd32(at + 40u)};
         }
         threads[i].count = frames;
     }

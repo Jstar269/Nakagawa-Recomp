@@ -4684,7 +4684,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         asm.emit((0x11 << 26) | (V0 << 16))
         add_answer("font_sum", "font_error")
     asm.li(A0, 4300)
-    asm.call("sceKernelDelayThread")
+    asm.call("delay_by_jump")
     asm.emit(_i(0x23, S1, T2, shared("stop")))
     asm.branch(0x05, T2, ZERO, "written")
     asm.fixups.append((len(asm.words) * 4, "jump", "writing"))
@@ -4695,6 +4695,14 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     font_call("sceFontDoneLib", "library")
     asm.move(V0, ZERO)
     asm.epilogue(S1)
+    # Two that end with the wait itself, as compiled code ends in its last call: by a jump, and by one
+    # through a register.
+    asm.label("delay_by_jump")
+    asm.fixups.append((len(asm.words) * 4, "jump", "sceKernelDelayThread"))
+    asm.emit(0, _i(0x09, A0, A0, 8))
+    asm.label("delay_by_pointer")
+    asm.la(T2, "sceKernelDelayThread")
+    asm.emit(_r(T2, 0, 0, 0, 0x08), _i(0x09, A0, A0, 8))
     # From $a0 to $a1: the words go into the sum, or are cleared.
     asm.label("font_adds")
     asm.emit(_i(0x23, S1, T0, shared("font_sum")))
@@ -4751,7 +4759,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         asm.call(start)
         add_answer("ask_sum")
         asm.li(A0, 5200)
-        asm.call("sceKernelDelayThread")
+        asm.call("delay_by_pointer")
         if abort:
             asm.li(A0, 17000)
             asm.call("sceKernelDelayThread")
@@ -5313,9 +5321,9 @@ def _direct_waits(payload: bytes) -> set[str]:
     found, at = set(), 4
     for _ in range(struct.unpack_from("<I", payload)[0]):
         count = struct.unpack_from("<I", payload, at + 4)[0]
-        at += 8 + 32 * count
+        at += 8 + 44 * count
         if count:
-            found.add(names.get(struct.unpack_from("<I", payload, at - 28)[0], ""))
+            found.add(names.get(struct.unpack_from("<I", payload, at - 40)[0], ""))
     return found - {""}
 
 
@@ -5697,8 +5705,8 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             payload = bytearray(segment.payload)
             at = 4
             for _ in range(thread):
-                at += 8 + 32 * struct.unpack_from("<I", payload, at + 4)[0]
-            innermost = at + 8 + 32 * (struct.unpack_from("<I", payload, at + 4)[0] - 1)
+                at += 8 + 44 * struct.unpack_from("<I", payload, at + 4)[0]
+            innermost = at + 8 + 44 * (struct.unpack_from("<I", payload, at + 4)[0] - 1)
             struct.pack_into("<I", payload, innermost + 4, 0x12345678)
             return nkstate.Segment(segment.tag, segment.version, bytes(payload))
 
@@ -5778,13 +5786,15 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             ("a matrix cursor before its matrix", "segment-payload", "GE register",
              {"SR_LOADSTATE": load("cursor", cursor)}),
         ]
-        # Programs and moments a state cannot hold: (what, settings, the refusal's reason and text).
+        # Programs and moments a state cannot hold: (what, settings, the refusal's reason and text). A request
+        # "waits" for a moment that can still pass: it says so by name after 60 VBLANKs, and in the end saves or
+        # is refused.
         holds = [
             ("an MP3 decoder", {"mode": DIRECT_MODE_NOT_HELD}, "missing-exporter", "sceMp3InitResource"),
-            ("a wait in sceCtrlReadBufferPositive", {"mode": DIRECT_MODE_PAD_WAIT}, "not-quiet", "0x1f803938"),
-            ("a callback that does not end", {"mode": DIRECT_MODE_LONG_CALLBACK}, "not-quiet", "a callback is running"),
-            ("a file open on the Memory Stick", {"mode": DIRECT_MODE_OPEN_FILE}, "not-quiet", "ms0:/OPEN.BIN"),
-            ("a stalled display list", {"mode": DIRECT_MODE_STALLED_LIST}, "not-quiet", "display list"),
+            ("a wait in sceCtrlReadBufferPositive", {"mode": DIRECT_MODE_PAD_WAIT}, "waits", "0x1f803938"),
+            ("a callback that does not end", {"mode": DIRECT_MODE_LONG_CALLBACK}, "waits", "a callback is running"),
+            ("a file open on the Memory Stick", {"mode": DIRECT_MODE_OPEN_FILE}, "waits", "ms0:/OPEN.BIN"),
+            ("a stalled display list", {"mode": DIRECT_MODE_STALLED_LIST}, "waits", "display list"),
             ("a route that is recorded", {"SR_ROUTE_LEARN": "1"}, "missing-exporter", "SR_ROUTE_LEARN"),
             ("an enhanced run", {"SR_ACE": TIMING_ACE_LINE}, "missing-exporter", "Ace Mode"),
             ("a request past the run's end", {"SR_SAVESTATE_AT": "5000"}, "not-reached", "5000"),
@@ -5793,18 +5803,29 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
         try:
             loads = [pool.submit(_direct_run, build_dir, **{**on, **settings}) for _, _, _, settings in refusals]
             asking = {**on, "frames": 90, "SR_SAVESTATE_DIR": str(folders["refused"]), "SR_SAVESTATE_AT": "20"}
-            saves = [pool.submit(_direct_run, build_dir, **{**asking, **settings}) for _, settings, _, _ in holds]
+            for index in range(len(holds)):
+                (temp / f"hold{index}").mkdir()
+            saves = [pool.submit(_direct_run, build_dir, **{
+                **asking, "SR_SAVESTATE_DIR": str(temp / f"hold{index}"), **settings})
+                     for index, (_, settings, _, _) in enumerate(holds)]
             for (what, reason, text, _), future in zip(refusals, loads, strict=True):
                 code, out = future.result()
                 line = re.search(r"^DIRECTSTATE_LOAD_REFUSED .*$", out, re.MULTILINE)
                 need(code == 1 and line is not None and f"reason={reason} " in line.group(0) and text in line.group(0)
                      and "DISPLAY_SET_MODE" not in out,
                      f"a load with {what} was not refused as {reason} naming {text or 'nothing'} (exit {code})", out)
-            for (what, _, reason, text), future in zip(holds, saves, strict=True):
+            for index, ((what, _, reason, text), future) in enumerate(zip(holds, saves, strict=True)):
                 code, out = future.result()
+                if reason == "waits":
+                    wait = re.search(r"^DIRECTSTATE_WAITING frame=80 asked=20 .*$", out, re.MULTILINE)
+                    end = re.search(r"^DIRECTSTATE_(?:SAVED|REFUSED reason=not-quiet) .*$", out, re.MULTILINE)
+                    need(code == 0 and "status=PASS" in out and wait is not None and text in wait.group(0)
+                         and end is not None and wait.start() < end.start(),
+                         f"a request during {what} did not wait, naming {text} (exit {code})", out)
+                    continue
                 line = re.search(r"^DIRECTSTATE_REFUSED .*$", out, re.MULTILINE)
                 need(code == 0 and "status=PASS" in out and line is not None and f"reason={reason} " in line.group(0)
-                     and text in line.group(0) and not any(folders["refused"].iterdir()),
+                     and text in line.group(0) and not any((temp / f"hold{index}").iterdir()),
                      f"{what} was not refused as {reason} naming {text} (exit {code})", out)
         finally:
             other.unlink()

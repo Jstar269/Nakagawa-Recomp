@@ -1036,12 +1036,12 @@ static const CosimKnownDefect SPLEAK_DEFECT = {
  * the census counts, in lane AOT, the native `xsibmid` of both cases and, in lane MIXED,
  * the native `xsibtail` that sibcalls the interpreted `xsibmid`. A linked call into the
  * interpreter owes its entry $sp in both builds, so `xsibcall` balances in lane MIXED.
- * `rs_frame` hands its frame to `rs_unframe` in the same way, and the census counts it once in
+ * `rs_frame` and `rs_jump` hand their frame on in the same way, and the census counts each once in
  * each of the two lanes that run it natively (#2172). */
 static const struct {
     const char *name;
     uint64_t mismatches;
-} CENSUS_DECLARED_CASES[] = { { "xsibtail", 2u }, { "xsibcall", 1u }, { "rs_frame", 2u }, { NULL, 0u } };
+} CENSUS_DECLARED_CASES[] = { { "xsibtail", 2u }, { "xsibcall", 1u }, { "rs_frame", 2u }, { "rs_jump", 2u }, { NULL, 0u } };
 
 static int census_declared_case(const char *name, uint64_t *mismatches) {
     for (unsigned i = 0; CENSUS_DECLARED_CASES[i].name != NULL; i++) {
@@ -3118,8 +3118,17 @@ static void run_resume_describe_refusals(void) {
 
     RESUME_STACK_RESET();
     stack.drains_live = 1u;
+    stack.drain_body = 0x08801230u;
     resume_expect_undescribed("a tail drain running a body", &stack, &state,
                               SR_RESUME_TAIL_CHAIN_LIVE);
+    {
+        /* The refusal names that body: it is what tells which jump to look at. */
+        SrResumeFrame named[4];
+        uint32_t count = 0u;
+        char why[160] = "";
+        (void)sr_resume_describe(&stack, &state, named, 4u, &count, why, sizeof why);
+        if (strstr(why, "0x08801230") == NULL) resume_fail("a tail drain running a body", 0u, why);
+    }
 
     RESUME_STACK_RESET();
     {
@@ -3330,7 +3339,7 @@ static int run_resume_cases(const char *trace_dir) {
     }
     run_resume_nested_entry(ref_path);
 
-    SrResumeFrame entry_only = { COSIM_RS, COSIM_RS, SR_RESUME_POINT_ENTRY, COSIM_STACK, 0u, 0u, 0u, 0u };
+    SrResumeFrame entry_only = { COSIM_RS, COSIM_RS, SR_RESUME_POINT_ENTRY, COSIM_STACK, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
     CpuState probe_state;
     memset(&probe_state, 0, sizeof probe_state);
     install_lane(COSIM_LANE_AOT);

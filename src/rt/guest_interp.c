@@ -87,6 +87,7 @@ SrTailTransfer sr_tail_transfer;
  * other, a computed step or a call of the runtime or the interpreter, a thread inside is not
  * described (sr_resume_describe). Swapped with the fiber's return-boundary stack. */
 size_t sr_tail_drains_live;
+uint32_t sr_tail_drain_body;
 int sr_resume_build;
 /* The innermost call record of the running fiber (recomp.c keeps it): the drain writes to it. */
 SrAotReturnBoundary *sr_aot_return_boundary_top;
@@ -119,26 +120,44 @@ static inline __attribute__((always_inline)) void sr_tail_chain_release(SrTailCh
     chain->released = 1;
 }
 
-/* The record of the call this drain completes names the body about to run and the chain. 0 when that
- * record's caller is not generated code that a restored thread can enter again. */
-static inline __attribute__((always_inline)) int sr_tail_describe(CpuState *s, uint32_t target,
-                                                                  const SrTailChain *chain) {
+static inline __attribute__((always_inline)) uint32_t sr_tail_chain_bits(const SrTailChain *chain) {
+    return SR_RESUME_TAIL | (chain->restores ? SR_TAIL_OWES : 0u) | (chain->released ? SR_TAIL_RELEASES : 0u);
+}
+
+/* The record of the call this drain completes names the body about to run and the chain (`target` 0: a
+ * computed one, which the dispatcher names when it enters it). 0 when that record's caller is not
+ * generated code that a restored thread can enter again. `segment`: the drain of a computed step,
+ * whose outer drain has marked the record. */
+static int sr_tail_describe(CpuState *s, uint32_t target, const SrTailChain *chain, int segment) {
     SrAotReturnBoundary *call = sr_aot_return_boundary_top;
-    if (call == NULL || call->state != s ||
-        (call->flags & (SR_BOUNDARY_SITE | SR_BOUNDARY_HOST_ENTRY)) == 0u) return 0;
-    call->callee = target;
-    call->tail_sp = s->r[29];
-    call->tail_chain = SR_RESUME_TAIL | (chain->restores ? SR_TAIL_OWES : 0u) |
-                       (chain->released ? SR_TAIL_RELEASES : 0u);
-    call->tail_restore_sp = chain->restores ? chain->restore_sp : 0u;
-    call->tail_release_sp = chain->released ? chain->release_sp : 0u;
-    call->flags |= SR_BOUNDARY_CALLEE | SR_BOUNDARY_TAIL;
+    if (call == NULL || call->state != s) return 0;
+    if (segment) {
+        if (target == 0u || (call->flags & SR_BOUNDARY_COMPUTED) == 0u) return 0;
+        call->tail_step = sr_tail_chain_bits(chain);
+        call->tail_step_restore_sp = chain->restores ? chain->restore_sp : 0u;
+        call->tail_step_release_sp = chain->released ? chain->release_sp : 0u;
+    } else {
+        if ((call->flags & (SR_BOUNDARY_SITE | SR_BOUNDARY_HOST_ENTRY)) == 0u) return 0;
+        call->tail_chain = sr_tail_chain_bits(chain) | (target == 0u ? SR_RESUME_TAIL_COMPUTED : 0u);
+        call->tail_restore_sp = chain->restores ? chain->restore_sp : 0u;
+        call->tail_release_sp = chain->released ? chain->release_sp : 0u;
+        call->tail_step = call->tail_step_restore_sp = call->tail_step_release_sp = 0u;
+        call->flags |= SR_BOUNDARY_TAIL | (target == 0u ? SR_BOUNDARY_COMPUTED : 0u);
+        call->flags &= ~SR_BOUNDARY_CALLEE;
+    }
+    if (target != 0u) {
+        call->callee = target;
+        call->tail_sp = s->r[29];
+        call->flags |= SR_BOUNDARY_CALLEE;
+    }
     return 1;
 }
 
-static inline __attribute__((always_inline)) void sr_tail_undescribe(CpuState *s) {
+static void sr_tail_undescribe(CpuState *s, int segment) {
     SrAotReturnBoundary *call = sr_aot_return_boundary_top;
-    if (call != NULL && call->state == s) call->flags &= ~(SR_BOUNDARY_CALLEE | SR_BOUNDARY_TAIL);
+    if (call == NULL || call->state != s) return;
+    call->flags &= ~(segment ? SR_BOUNDARY_CALLEE
+                             : SR_BOUNDARY_CALLEE | SR_BOUNDARY_TAIL | SR_BOUNDARY_COMPUTED);
 }
 
 static inline __attribute__((always_inline)) void sr_tail_after_body(CpuState *s, SrTailChain *chain) {
@@ -163,7 +182,7 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
             void (*const resume)(CpuState *) = enter;
             enter = NULL;
             resume(s);
-            sr_tail_undescribe(s);
+            sr_tail_undescribe(s, segment);
             sr_tail_after_body(s, &chain);
             continue;
         }
@@ -196,16 +215,24 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
             chain.restore_sp = next.restore_sp;
             chain.restores = 1;
         }
-        const int described = __builtin_expect(sr_resume_build, 0) && !segment && next.fn &&
-                              sr_tail_describe(s, next.target, &chain);
-        if (!described) sr_tail_drains_live++;
+        const uint32_t outer_body = sr_tail_drain_body;
+        const int described = __builtin_expect(sr_resume_build, 0) &&
+                              sr_tail_describe(s, next.fn ? next.target : 0u, &chain, segment);
+        if (!described) {
+            sr_tail_drains_live++;
+            if (__builtin_expect(sr_resume_build, 0)) sr_tail_drain_body = next.target;
+        }
         if (next.fn) {
             next.fn(s);
         } else {
             dispatch_tail_step(s, next.target);
         }
-        if (described) sr_tail_undescribe(s);
-        else sr_tail_drains_live--;
+        if (described) {
+            sr_tail_undescribe(s, segment);
+        } else {
+            sr_tail_drains_live--;
+            if (__builtin_expect(sr_resume_build, 0)) sr_tail_drain_body = outer_body;
+        }
         sr_tail_after_body(s, &chain);
     }
     /* The native pieces of a frame handed on live were entered below the outermost body's
@@ -233,6 +260,13 @@ void sr_tail_drain_resumed(CpuState *s, uint32_t chain, uint32_t restore_sp, uin
     const SrTailChain owed = { restore_sp, release_sp, (chain & SR_TAIL_OWES) != 0u,
                                (chain & SR_TAIL_RELEASES) != 0u };
     sr_tail_drain_run(s, 0, owed, enter);
+}
+
+void sr_tail_segment_resumed(CpuState *s, uint32_t chain, uint32_t restore_sp, uint32_t release_sp,
+                             void (*enter)(CpuState *s)) {
+    const SrTailChain owed = { restore_sp, release_sp, (chain & SR_TAIL_OWES) != 0u,
+                               (chain & SR_TAIL_RELEASES) != 0u };
+    sr_tail_drain_run(s, 1, owed, enter);
 }
 
 void sr_tail_drain_segment(CpuState *s) {
