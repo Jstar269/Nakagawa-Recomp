@@ -73,7 +73,4 @@ typedef struct {
  * destroy it and create a new one. */
 int fsr3_pass_record(Fsr3Pass *p, VkCommandBuffer cmd, const Fsr3PassFrame *f);
 
-/* The plan behind the last recorded dispatch, for tests. */
-const Fsr3Host *fsr3_pass_host(const Fsr3Pass *p);
-
 #endif /* SR_FSR3_PASS_H */
