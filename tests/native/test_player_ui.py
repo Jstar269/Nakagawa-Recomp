@@ -13012,9 +13012,9 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_android_title_page_offers_choose_exported_file(self) -> None:
         """#4212: on an Android host a game with no package offers Choose exported file; the button
-        takes the focus and opens the picker, and the file picked goes to the job, which here (a PC
-        has no package inbox) refuses with ANDROID_FILE_FAILED and "Nothing was added.", on the
-        usual error screen. All of it is the same with Developer mode off and on; only on draws the
+        takes the focus and opens the picker, and after Add in the question the file picked goes to
+        the job, which here (a PC has no package inbox) refuses with ANDROID_FILE_FAILED and "Nothing
+        was added.", on the usual error screen. All of it is the same with Developer mode off and on; only on draws the
         import folder's path (#5509).
         Failing before: the page had no such button and nothing asked for the picker; then the path
         was drawn with Developer mode off too."""
@@ -13027,8 +13027,9 @@ class NativePlayerUiTests(unittest.TestCase):
                     run = self.run_player(
                         "library",
                         ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "KEY_LEFT", "WAIT_MS=200",
-                         "KEY_RETURN", "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=600",
-                         "KEY_ESCAPE", "WAIT_MS=200"),
+                         "KEY_RETURN", "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=300",
+                         "WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN",
+                         "WAIT_MS=600", "KEY_ESCAPE", "WAIT_MS=200"),
                         wait_background=True, library_titles=1, timeout=120.0,
                         settings={"developer_mode": developer_mode},
                         env_extra={"NK_UI_TEST_ANDROID_TITLE": "1",
@@ -13085,7 +13086,8 @@ class NativePlayerUiTests(unittest.TestCase):
             run = self.run_player(
                 "ready",
                 ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "KEY_RIGHT", "WAIT_MS=200",
-                 "KEY_RETURN", "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=600"),
+                 "KEY_RETURN", "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=300",
+                 "WAIT_LAID_OUT=5000", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=600"),
                 post_build_ready=True, wait_background=True, timeout=120.0,
                 env_extra={"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_GAME_EVENTS": str(session)})
         frames = run["frames"]
@@ -14850,6 +14852,47 @@ class NativePlayerUiTests(unittest.TestCase):
             with self.subTest(press=label):
                 screens, _ = self.add_build_run(*events)
                 self.assertEqual(screens[-1], self.ADD_BUILD_VIEW, "the question stays")
+
+    def test_a_picked_exported_file_asks_before_it_is_used(self) -> None:
+        """Choose exported file asks "Add this game build?" once a file is picked, on Cancel. While
+        the question is up, and after Cancel, nothing took the file: the page is back and the job,
+        which a PC refuses with ANDROID_FILE_FAILED, never ran. Add hands the file to it. By keyboard,
+        controller and touch.
+        Failing before: the job got the file as soon as it was picked."""
+        picked = str(ROOT / "build" / "synthetic-exported.nkandroid")
+        cancel, add = self.ADD_BUILD_CANCEL, self.ADD_BUILD_ADD
+        answers: dict[str, tuple[tuple[str, ...], str]] = {
+            "no answer yet": ((), "asks"),
+            "keyboard Cancel": (("KEY_RETURN",), "no"), "Esc": (("KEY_ESCAPE",), "no"),
+            "Android Back": (("KEY_AC_BACK",), "no"),
+            "controller Cancel": (("PAD_SOUTH",), "no"), "B": (("PAD_EAST",), "no"),
+            "touch Cancel": ((f"MOUSE_ON={cancel}", "TOUCH_DOWN", "TOUCH_UP"), "no"),
+            "keyboard Add": (("KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN"), "yes"),
+            "controller Add": (("PAD_DPAD_RIGHT", "WAIT_MS=100", "PAD_SOUTH"), "yes"),
+            "touch Add": ((f"MOUSE_ON={add}", "TOUCH_DOWN", "TOUCH_UP"), "yes"),
+        }
+        for label, (events, result) in answers.items():
+            with self.subTest(answer=label), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                session = Path(tmp) / "session.txt"
+                session.write_bytes(b"")
+                run = self.run_player(
+                    "library",
+                    ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "KEY_LEFT", "WAIT_MS=200",
+                     "KEY_RETURN", "WAIT_MS=300", f"PICK_FILE={picked}", "WAIT_MS=300",
+                     "WAIT_LAID_OUT=5000", *events, "WAIT_MS=600"),
+                    wait_background=True, library_titles=1, timeout=120.0,
+                    env_extra={"NK_UI_TEST_ANDROID_TITLE": "1", "NK_UI_TEST_GAME_EVENTS": str(session)})
+                frames, screens = run["frames"], self.screens(run)
+                assert isinstance(frames, list)
+                self.assertIn("pick_file answered", str(run["stdout"]))
+                focus = [f["next_focus"] for f in frames if f["next_route"] == self.ADD_BUILD_VIEW[1]]
+                self.assertEqual(focus[:1], [cancel], f"the question opens on Cancel: {screens}")
+                if result == "yes":
+                    self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]))
+                    self.assertEqual(screens[-1][0], "error")
+                else:
+                    self.assertNotIn("ANDROID_FILE_FAILED", str(run["stderr"]))
+                    self.assertEqual(screens[-1], self.ADD_BUILD_VIEW if result == "asks" else self.TITLE_VIEW)
 
     STOP_ROUTE = "6"  # PLAYER_UI_ROUTE_STOP
     STOP_KEEP = str(0x4411)  # PLAYER_UI_ID_STOP_KEEP

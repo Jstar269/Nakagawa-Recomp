@@ -50,8 +50,9 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    Over USB, copy only this file: the app cannot read folders copied that way.
 5. **Start the game.** Open the matching disc's page. Wait if it says **CHECKING BUILD**. Choose
    **IMPORT AND PLAY** if it appears; if the installed package is ready, choose **PLAY**. Before a build is
-   added, the app asks **Add this game build?**, because it contains a program: choose **Add** for a file you
-   exported from your own computer. **Cancel** changes nothing. Import does not
+   added, the app asks **Add this game build?**, because such a file is a program: choose **Add** only if you made
+   it yourself. For an exported file the question comes when you choose the file. **Cancel** changes nothing.
+   Import does not
    replace a package already installed. If neither launch button is available, finish or retry the package
    check if the page offers that action, then check the disc image and choose the exported file again. An existing but
    unusable package can also block import; Import does not replace it, but a different build in the inbox
@@ -545,9 +546,9 @@ the host import and launch-preparation tests do not establish compatibility on a
 The same build also writes `<DISC_ID>.nkandroid` into the export folder, beside the two folders: one
 uncompressed archive of exactly their files, the same bytes every time for the same package (no dates, nothing
 from the PC). On the game's page the app's **Choose exported file** reads it through Android's own file picker
-(`ACTION_OPEN_DOCUMENT`: no storage permission and no network), copies it to private storage with the checked
-copy a picked disc image gets, and unpacks it into `files/package-import/`. Import then runs unchanged on what
-was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its content) is refused with a line that
+(`ACTION_OPEN_DOCUMENT`: no storage permission and no network) and asks **Add this game build?**. Only after **Add**
+does it copy the file to private storage with the checked copy a picked disc image gets, and unpack it into
+`files/package-import/`. Import then runs unchanged on what was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its content) is refused with a line that
 says it is the disc and that the file comes from **Build for Android** on a computer; nothing is added. If the PC
 cannot write the file (a link or an odd file name in the package), the build says `ANDROID_FILE_SKIPPED` and the two
 folders are still the export. This route is Experimental, like the rest of the Android build route; the picker round
@@ -729,9 +730,11 @@ not confirm" notice, which offers nothing.
   - the installed build's completion record is missing or is not a valid list of files, so the two builds
     cannot be compared.
 
-**Import and play** and **Replace and play** both ask **Add this game build?** first, with **Cancel** in focus. Only
-the launch that follows **Add** installs a build from the inbox (`player_app_add_build_answer`); any other launch
-leaves the inbox alone, and **PLAY** of an installed build does not ask.
+**Import and play** and **Replace and play** both ask **Add this game build?** first, with **Cancel** in focus. The
+one exception is a build that was unpacked from an exported file after **Add**: that answer covers one try to
+import that very build, until the app closes, so each import asks once. Only a launch with that **Add** installs a
+build from the inbox (`player_app_add_build_answer`); any other launch leaves the inbox alone, and **PLAY** of
+an installed build does not ask.
 
 **Replace and play** ([#4498](https://github.com/Jstar269/nakagawa-recomp/issues/4498)) starts a launch that
 first does what Import does: it copies the inbox build's listed files into private staging and checks them

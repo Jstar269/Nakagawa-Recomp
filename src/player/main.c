@@ -921,10 +921,11 @@ static void player_take_apk_pick(PlayerApp *app, unsigned nav_serial) {
     }
 }
 
-/* An Android game's page > Choose exported file (#4212): Android's file picker, then a worker that
-   copies the picked document and unpacks it into the package inbox for that game. The request's
-   number (player_app_pick_begin) is the dialog's userdata and comes back with the reply, as with
-   Choose APK, so a late or replaced reply is dropped. */
+/* An Android game's page > Choose exported file (#4212): Android's file picker, the question
+   "Add this game build?", and after Add a worker that copies the picked document and unpacks it into
+   the package inbox for that game. The request's number (player_app_pick_begin) is the dialog's
+   userdata and comes back with the reply, as with Choose APK, so a late or replaced reply is
+   dropped. */
 static PlayerPickReply s_android_file_reply;
 static SDL_SpinLock s_android_file_reply_lock;
 
@@ -980,6 +981,7 @@ typedef struct {
     char disc_id[NK_MAX_DISC_ID_LEN];
     char inbox[NK_MAX_PATH];
     char dir[NK_MAX_PATH];
+    char stamp[65];           /* the build it unpacked */
     char error[256];
 } PlayerAndroidFileWork;
 
@@ -1015,6 +1017,7 @@ static int SDLCALL android_file_worker(void *ctx) {
         .dest_dir = work->dir,
         .copy = android_file_copy,
         .unpack = nk_title_manifest_unpack_android_file,
+        .stamp = work->stamp,
         .cancelled = android_file_work_cancelled,
         .progress = android_file_work_progress,
         .ctx = work,
@@ -1086,6 +1089,7 @@ static void android_file_poll(PlayerApp *app, unsigned nav_serial) {
     s_android_file = NULL;
     const bool cancelled = SDL_GetAtomicInt(&work->cancelled) != 0;
     player_app_android_file_end(app, work->ok && !cancelled);
+    player_app_android_file_remember_yes(app, work->stamp);
     if (work->ok) {
         printf("[PLAYER] Exported file unpacked into the package inbox.\n");
     } else if (!cancelled && work->nav_serial == nav_serial && work->origin == app->active_view) {
@@ -1121,7 +1125,8 @@ static void player_take_android_file_pick(PlayerApp *app, unsigned nav_serial) {
     if (state == PLAYER_PICK_REPLY_NONE) return;
     if (!player_app_pick_accept(app, PLAYER_PICK_ANDROID_FILE, serial, nav_serial)) return;
     if (state == PLAYER_PICK_REPLY_PICKED) {
-        android_file_start(app, text, nav_serial);
+        /* It asks first; android_file_start_after_add goes on. */
+        player_app_android_file_picked(app, text);
     } else if (state == PLAYER_PICK_REPLY_FAILED) {
         fprintf(stderr, "[PLAYER] The file picker could not open: %s\n", text);
         player_app_set_error_with_details(
@@ -1133,6 +1138,14 @@ static void player_take_android_file_pick(PlayerApp *app, unsigned nav_serial) {
             app, "ANDROID_FILE_FAILED", NK_UI_STR(ANDROID_FILE_REFUSED_TITLE),
             NK_UI_STR(ANDROID_FILE_TOO_LONG_BODY), "Back",
             app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view);
+    }
+}
+
+/* Add was chosen for the picked file: only now is it copied and unpacked. */
+static void android_file_start_after_add(PlayerApp *app, unsigned nav_serial) {
+    char source[NK_MAX_PATH];
+    if (player_app_android_file_take(app, source, sizeof(source))) {
+        android_file_start(app, source, nav_serial);
     }
 }
 
@@ -10168,6 +10181,7 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_take_android_file_pick(app, player_ui_nk_nav_serial(run->next_ui));
+    android_file_start_after_add(app, player_ui_nk_nav_serial(run->next_ui));
     android_file_poll(app, player_ui_nk_nav_serial(run->next_ui));
     if (app->request_texpack_folder_picker) {
         if (!player_ui_test_active(&run->ui_test)) {

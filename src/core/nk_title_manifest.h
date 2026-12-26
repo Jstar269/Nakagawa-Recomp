@@ -317,17 +317,24 @@ typedef enum {
 NkInboxCopy nk_title_manifest_inspect_inbox(const char *inbox, const char *disc_id);
 /* The same two records, without searching subfolders, for the launch gate. */
 bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id);
+/* Names the build of `disc_id` that is in `inbox` now, by its records and the metadata of the files
+ * they list: another build, or a file that was changed, has another stamp. False while a listed
+ * file is missing or unreadable. */
+bool nk_title_manifest_inbox_stamp(const char *inbox, const char *disc_id, char out[65]);
 
 /* The single exported file (#4212): <disc-id>.nkandroid, one uncompressed archive of the two
  * folders the PC export writes (packages/<disc>/ and title-input-identities/<disc>/). The file is
  * hostile input. On true, both folders for `disc_id` are in `inbox` (the same layout
  * nk_title_manifest_inspect_inbox reads), a folder already there for that disc replaced. On false
  * nothing in `inbox` changed and `error` holds one plain sentence for the player. The archive is
- * never trusted: format in docs/ANDROID_DEVELOPMENT.md, "The exported file". */
+ * never trusted: format in docs/ANDROID_DEVELOPMENT.md, "The exported file". `stamp` (65 bytes, may
+ * be NULL) is, on true, the nk_title_manifest_inbox_stamp of the build this call unpacked, "" when
+ * it could not be read. */
 #define NK_ANDROID_FILE_EXTENSION ".nkandroid"
 #define NK_ANDROID_FILE_MAX_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL)
 bool nk_title_manifest_unpack_android_file(const char *file_path, const char *disc_id,
-                                           const char *inbox, char *error, size_t error_size);
+                                           const char *inbox, char *stamp, char *error,
+                                           size_t error_size);
 
 /* Import a stock PC-built arm64 Android package for an existing library disc.
  * The inbox mirrors packages/ and title-input-identities/. Validate a private
