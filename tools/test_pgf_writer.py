@@ -22,6 +22,7 @@ Layer 3 (refusals): malformed glyph sets are refused by name, never clamped.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -121,6 +122,17 @@ def _bits(data: bytes, offset: int, bit_offset: int, width: int) -> int:
         absolute = bit_offset + step
         value |= ((data[offset + absolute // 8] >> (absolute % 8)) & 1) << step
     return value
+
+
+def _glyph_data_offset(image: bytes) -> int:
+    """Offset of the glyph-data section, from the section sizes the header carries."""
+    header_size: int = pgf_writer.HEADER_SIZE
+    counts: tuple[int, int, int, int] = struct.unpack_from("<4I", image, 0x10)
+    char_map_count, pointer_count, char_map_bits, pointer_bits = counts
+    map_size = ((char_map_count * char_map_bits + 31) // 32) * 4
+    pointer_size = ((pointer_count * pointer_bits + 31) // 32) * 4
+    table_bytes = sum(image[0x102 + table] * 8 for table in range(4))
+    return header_size + table_bytes + map_size + pointer_size
 
 
 class PgfWriterStructureTests(unittest.TestCase):
@@ -233,6 +245,90 @@ class PgfWriterStructureTests(unittest.TestCase):
         self.assertEqual(encode_bitmap(tuple(range(8))).hex(), "0821436507")
         # A nine-sample run splits at the eight-sample ceiling of one control.
         self.assertEqual(encode_bitmap((0,) * 9).hex(), "070f")
+
+    def test_header_carries_the_documented_revision_version_and_bit_depth(self):
+        # The writer emits revision 2 with the 392-byte base header; revision 3's subcharmap
+        # references are unnamed, so a writer that cannot describe them must not claim them
+        # (module docstring, PGF_SPEC.md sections 3.3, 3.7 and O-20).
+        self.assertEqual(_signed(self.image, 0x08), 2)
+        self.assertEqual(_signed(self.image, 0x0C), 0)
+        self.assertEqual(self.image[0x04:0x08], b"PGF0")
+        self.assertEqual(self.image[0x22], 4)
+
+    def test_pointer_table_width_reserves_no_absence_sentinel(self):
+        # Only the character map reserves an all-ones absence sentinel; an all-ones pointer is
+        # an ordinary offset, so its width is the smallest that holds the largest pointer.
+        # These glyphs put the last record at byte 60, pointer 15: four bits hold it, while a
+        # reserved sentinel would need five.
+        glyphs = (
+            Glyph(code=0x41, width=1, height=1, samples=(0,)),
+            Glyph(code=0x42, width=16, height=16, samples=(0,) * 256),
+            Glyph(code=0x43, width=1, height=1, samples=(1,)),
+        )
+        image = build_pgf(glyphs)
+        pointer_count = struct.unpack_from("<I", image, 0x14)[0]
+        pointer_bits = struct.unpack_from("<I", image, 0x1C)[0]
+        pointer_size = ((pointer_count * pointer_bits + 31) // 32) * 4
+        pointer_offset = _glyph_data_offset(image) - pointer_size
+        pointers = [_bits(image, pointer_offset, index * pointer_bits, pointer_bits)
+                    for index in range(pointer_count)]
+        self.assertEqual(pointers, [0, 4, 15])
+        self.assertEqual(pointer_bits, 4)
+
+    def test_derived_metrics_use_sixty_four_units_per_pixel(self):
+        image = build_pgf([Glyph(code=0x41, width=4, height=3, samples=(1,) * 12)])
+        self.assertEqual(struct.unpack_from("<i", image, 0xF4)[0], 4 * 64)
+        self.assertEqual(struct.unpack_from("<i", image, 0xF8)[0], 3 * 64)
+        self.assertEqual(struct.unpack_from("<H", image, 0xFC)[0], 4)
+        self.assertEqual(struct.unpack_from("<H", image, 0xFE)[0], 3)
+
+    def test_default_resolution_is_the_documented_1920(self):
+        self.assertEqual(struct.unpack_from("<ii", self.image, 0x2C), (1920, 1920))
+
+    def test_bitmap_encoder_emits_a_two_sample_run_as_a_literal(self):
+        # A repeat control covers three or more samples, so two equal samples stay literal.
+        self.assertEqual(encode_bitmap((5, 5, 1)).hex(), "5d15")
+        self.assertEqual(encode_bitmap((5, 5)).hex(), "5e05")
+
+    def test_large_glyph_record_stays_under_the_fourteen_bit_length_field(self):
+        # 127x127 alternating samples pack to a record wider than the old 13-bit reading of
+        # the length field, and narrower than its documented 14-bit ceiling.
+        glyph = Glyph(code=0x41, width=127, height=127, samples=tuple(index % 2 for index in range(127 * 127)))
+        image = build_pgf([glyph])
+        bitmap = encode_bitmap(glyph.samples)
+        self.assertGreater(12 + len(bitmap), (1 << 13) - 1)
+        self.assertEqual(_bits(image, _glyph_data_offset(image), 0, 14), 12 + len(bitmap))
+
+    def test_header_extrema_are_the_set_maxima_and_minima(self):
+        low = Glyph(code=0x41, width=2, height=1, samples=(1, 2), y_base=10)
+        high = Glyph(code=0x42, width=4, height=2, samples=(3, 4, 5, 6, 7, 8, 9, 0), adjust_x=1, y_base=-5)
+        image = build_pgf([low, high])
+        self.assertEqual(
+            struct.unpack_from("<iiiiiiii", image, 0xD4),
+            (10, -133, 0, 10, 64, 123, 256, 0),
+            "ascender, descender, left_x, base_y, centre_x, top_y, advance_x, advance_y",
+        )
+        self.assertEqual(struct.unpack_from("<iiHH", image, 0xF4), (256, 128, 4, 2))
+
+    def test_signed_seven_bit_adjustments_are_inclusive_at_both_ends(self):
+        for adjust, packed in ((-64, 0x40), (63, 0x3F)):
+            with self.subTest(adjust=adjust):
+                image = build_pgf([Glyph(code=0x41, width=1, height=1, samples=(0,), adjust_x=adjust)])
+                self.assertEqual(_bits(image, _glyph_data_offset(image), 28, 7), packed)
+
+    def test_glyph_edge_and_code_point_ceilings_are_inclusive(self):
+        image = build_pgf([Glyph(code=0xFFFF, width=127, height=1, samples=(0,) * 127)])
+        self.assertEqual(struct.unpack_from("<HH", image, 0xB6), (0xFFFF, 0xFFFF))
+        self.assertEqual(_bits(image, _glyph_data_offset(image), 14, 7), 127)
+
+    def test_image_ceiling_is_refused_only_above_the_limit(self):
+        exact = len(self.image)
+        with mock.patch.object(pgf_writer, "MAX_IMAGE_SIZE", exact):
+            self.assertEqual(len(build_pgf(GLYPHS)), exact)
+        with mock.patch.object(pgf_writer, "MAX_IMAGE_SIZE", exact - 1):
+            with self.assertRaises(PgfWriteError) as caught:
+                build_pgf(GLYPHS)
+        self.assertEqual(caught.exception.reason, "image-too-large")
 
 
 class PgfWriterRefusalTests(unittest.TestCase):
@@ -387,6 +483,110 @@ class PgfWriterRefusalTests(unittest.TestCase):
         with self.assertRaises(PgfWriteError) as caught:
             pgf_writer._glyph_from_dict({"code": 65, "width": 1})
         self.assertEqual(caught.exception.reason, "unsupported-input")
+
+    def test_more_samples_than_the_shape_needs_are_refused(self):
+        self.assert_refused("sample-count-mismatch", glyphs=[Glyph(0x41, 2, 2, (0,) * 5)])
+
+    def test_boolean_code_point_is_refused(self):
+        with self.assertRaises(PgfWriteError) as caught:
+            build_pgf([Glyph(True, 1, 1, (0,))])
+        self.assertEqual(caught.exception.reason, "code-point-out-of-range")
+
+    def test_derived_descender_outside_int32_is_refused(self):
+        # y_base and the size are each representable; only their difference is not.
+        self.assert_refused(
+            "metric-out-of-range",
+            glyphs=[Glyph(0x41, 1, 1, (0,), y_base=-(1 << 31), dimension_height=(1 << 31) - 1)],
+        )
+
+    def test_font_name_ceiling_is_sixty_four_bytes(self):
+        name = "A" * 64
+        image = build_pgf(GLYPHS, font_name=name)
+        self.assertEqual(image[0x35 : 0x35 + 64], name.encode("ascii"))
+        self.assert_refused("font-field-invalid", font_name="A" * 65)
+
+    def test_glyph_entry_missing_samples_is_refused_by_name(self):
+        with self.assertRaises(PgfWriteError) as caught:
+            pgf_writer._glyph_from_dict({"code": 65, "width": 1, "height": 1})
+        self.assertEqual(caught.exception.reason, "unsupported-input")
+
+    def test_unknown_glyph_field_is_refused(self):
+        with self.assertRaises(PgfWriteError) as caught:
+            pgf_writer._glyph_from_dict({"code": 65, "width": 1, "height": 1, "samples": [0], "shadow": 0})
+        self.assertEqual(caught.exception.reason, "unsupported-input")
+
+    def test_cli_missing_and_malformed_inputs_exit_two(self):
+        with tempfile.TemporaryDirectory(prefix="pgf_writer_cli_") as tmp:
+            root = Path(tmp)
+            output = root / "out.pgf"
+            missing = root / "absent.json"
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "pgf_writer.py"), str(output), str(missing)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("unreadable glyph set:", result.stderr)
+            for text in ("[]", '{"glyphs": {}}'):
+                with self.subTest(document=text):
+                    glyph_set = root / "bad.json"
+                    glyph_set.write_text(text, encoding="utf-8")
+                    result = subprocess.run(
+                        [sys.executable, str(ROOT / "tools" / "pgf_writer.py"), str(output), str(glyph_set)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("unsupported-input", result.stderr)
+                    self.assertFalse(output.exists())
+
+    def test_cli_refuses_an_empty_font_option(self):
+        with tempfile.TemporaryDirectory(prefix="pgf_writer_cli_") as tmp:
+            root = Path(tmp)
+            glyph_set = root / "empty_name.json"
+            glyph_set.write_text(
+                '{"font_name": "", "glyphs": [{"code": 65, "width": 1, "height": 1, "samples": [0]}]}',
+                encoding="utf-8",
+            )
+            output = root / "out.pgf"
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "pgf_writer.py"), str(output), str(glyph_set)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("font-field-invalid", result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_cli_reports_the_size_and_digest_of_the_written_image(self):
+        with tempfile.TemporaryDirectory(prefix="pgf_writer_cli_") as tmp:
+            root = Path(tmp)
+            glyph_set = root / "glyphs.json"
+            glyph_set.write_text(
+                '{"glyphs": [{"code": 65, "width": 2, "height": 1, "samples": [1, 2]}]}',
+                encoding="utf-8",
+            )
+            output = root / "out.pgf"
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "pgf_writer.py"), str(output), str(glyph_set)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            image = output.read_bytes()
+            self.assertEqual(
+                result.stdout.split(),
+                [str(output), str(len(image)), "bytes", "sha256=" + hashlib.sha256(image).hexdigest()],
+            )
+
+    def test_absent_json_metric_fields_stay_derived(self):
+        # A JSON glyph that omits a metric must derive it from its shape, not read the
+        # absence as a zero metric.
+        glyph = pgf_writer._glyph_from_dict({"code": 65, "width": 4, "height": 3, "samples": [1] * 12})
+        self.assertIsNone(glyph.dimension_width)
+        image = build_pgf([glyph])
+        self.assertEqual(struct.unpack_from("<i", image, 0xF4)[0], 4 * 64)
+        self.assertEqual(struct.unpack_from("<i", image, 0xF8)[0], 3 * 64)
 
     def test_cli_refusal_names_the_reason_and_writes_nothing(self):
         with tempfile.TemporaryDirectory(prefix="pgf_writer_") as tmp:
