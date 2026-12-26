@@ -1600,8 +1600,8 @@ class PackageCacheTests(unittest.TestCase):
                  if name.upper() not in ("V", "MAKEFLAGS", "GNUMAKEFLAGS", "MFLAGS", "MAKELEVEL")}
         for case in cases:
             with self.subTest(case=case):
-                run = subprocess.run([make, "-f", str(makefile)], env=plain | case, capture_output=True, text=True,
-                                     timeout=60)
+                run = subprocess.run([make, "-f", str(makefile), f"BUILD_ROOT={(self.root / 'build').as_posix()}"],
+                                     env=plain | case, capture_output=True, text=True, timeout=60)
                 self.assertEqual(run.stdout.partition("]end")[0],
                                  f"[{package_cache._package_make_variable(case, 'V')}", run.stderr)
 
