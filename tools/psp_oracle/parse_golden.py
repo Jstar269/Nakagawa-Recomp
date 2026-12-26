@@ -2087,6 +2087,31 @@ _register_campaign_probe(
     "hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", HLE_ADHOCCTL_SWITCH_ROWS,
 )
 
+# hle-net-args, hle-user-misc and hle-utility-args (230 to 232, probe_hle_measure.c): #6094's user calls. Every
+# row is emitted on every run (SKIP rows keep the shape); the parser checks no PSP value.
+HLE_NET_ARGS_ROWS = (
+    ("netarg-switch-begin", 2), ("netarg-load", 2), ("netarg-ether-preinit", 3), ("netarg-init", 2),
+    ("netarg-ether-0", 3), ("netarg-ether-1", 3), ("netarg-ether-2", 3), ("netarg-ether-3", 3),
+    ("netarg-ether-4", 3), ("netarg-ether-5", 3), ("netarg-ether-6", 3), ("netarg-ether-7", 3),
+    ("netarg-ether-8", 3), ("netarg-ether-9", 3), ("netarg-ntostr", 7), ("netarg-before-init", 4),
+    ("netarg-initargs", 11), ("netarg-init-twice", 2), ("netarg-handlers", 6), ("netarg-delete", 9),
+    ("netarg-term-held", 6), ("netarg-reinit", 5), ("netarg-types", 6), ("netarg-teardown", 4),
+    ("netarg-switch-end", 2),
+)
+_register_campaign_probe("hle-net-args", "PSP-HLE-NET-ARGS-001", HLE_NET_ARGS_ROWS)
+HLE_USER_MISC_ROWS = (
+    ("misc-psid", 4), ("misc-printf", 3), ("misc-time", 9), ("misc-rename", 9), ("misc-rename-cleanup", 4),
+    ("misc-impose-same", 4), ("misc-impose-other", 6), ("misc-impose-range", 12),
+)
+_register_campaign_probe("hle-user-misc", "PSP-HLE-USER-MISC-001", HLE_USER_MISC_ROWS)
+HLE_UTILITY_ARGS_ROWS = (
+    ("utilarg-none-savedata", 7), ("utilarg-none-msg", 7), ("utilarg-none-osk", 7), ("utilarg-none-netconf", 7),
+    ("utilarg-none-gamedata", 7), ("utilarg-none-sharing", 7), ("utilarg-size-savedata", 9),
+    ("utilarg-size-msg", 9), ("utilarg-size-osk", 9), ("utilarg-size-netconf", 9), ("utilarg-size-gamedata", 9),
+    ("utilarg-size-sharing", 9), ("utilarg-opened", 2),
+)
+_register_campaign_probe("hle-utility-args", "PSP-HLE-UTILITY-ARGS-001", HLE_UTILITY_ARGS_ROWS)
+
 # hle-adhoc-pdp (207, probe_hle_measure.c): #4740's lone-console ad hoc PDP sockets, built on
 # case 204's two workers. The group is created before the address is read: a PSP has no local
 # address before a group. A row a worker did not reach is SKIP with result 1 (a setup call
