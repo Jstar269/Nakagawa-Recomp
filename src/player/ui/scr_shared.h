@@ -58,6 +58,15 @@ static inline const char *safe_text(const char *text, const char *fallback) {
     return text != NULL && text[0] != '\0' ? text : fallback;
 }
 
+/* What a screen reader is told of a control whose name stands beside it: the row's name, its
+   value (NULL: none) and what the control does (NULL: the name says it). */
+static inline void access_row(NkUi *ui, NkUiId id, const char *name, const char *value,
+                              const char *does) {
+    nk_ui_access_set(ui, id, name);
+    nk_ui_access_add(ui, id, value);
+    nk_ui_access_add(ui, id, does);
+}
+
 /* A page's body between the top bar and the prompt bar is a scroll container at
    every text size: content taller than that room (a title page with its
    starting card, what to expect and Enhancements in a 1280 x 720 window, say)

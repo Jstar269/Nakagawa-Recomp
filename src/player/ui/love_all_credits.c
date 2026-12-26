@@ -84,7 +84,7 @@ const LoveAllCredit g_love_all_credits[] = {
     {LOVE_ALL_ENTRY, "PSPSDK / PSPDEV contributors",
      NULL},
     {LOVE_ALL_ENTRY, "PSPSDK sample programs",
-     "Jesper Svennevid, Donour Sizemore, James Forshaw, John Kelley, Marcus R. Brown, Frank Buss and weltall"},
+     "Jesper Svennevid, Donour Sizemore, James Forshaw, John Kelley, Marcus R. Brown, Frank Buss, weltall, InsertWittyName and adresd"},
     {LOVE_ALL_ENTRY, "SDL, SDL_ttf and their dependencies",
      NULL},
     {LOVE_ALL_ENTRY, "stb_image 2.34",

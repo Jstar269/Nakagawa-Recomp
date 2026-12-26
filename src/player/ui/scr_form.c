@@ -180,6 +180,7 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
             uint32_t flags = NK_UI_BUTTON_GROW | (disabled ? NK_UI_BUTTON_DISABLED : 0u);
             pressed = toggle ? nk_ui_toggle_between(ui, id, label, on, flags, 0u, column->down)
                              : nk_ui_button_between(ui, id, label, flags, 0u, column->down);
+            access_row(ui, id, name, toggle ? NULL : value, NULL);
             nk_ui_end_container(ui);
         }
     }

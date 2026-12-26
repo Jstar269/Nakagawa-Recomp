@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS node
-RUN npm install --global markdownlint-cli2@0.24.1
+RUN npm install --global markdownlint-cli2@0.25.0
 
 FROM mcr.microsoft.com/devcontainers/base:noble@sha256:88171bb581e19bbb45db77a16a3a5475e2f9ddce025b044c2e5a69a6a1e24fa1
 

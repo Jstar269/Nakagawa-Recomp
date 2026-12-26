@@ -366,7 +366,8 @@ void ace_set_twin_running(void);
 void ace_set_af_effective(int af, const char *reason);
 /* The supersampling factor the renderer could give (ENHANCEMENT_CONTRACT.md 10.21): below the
  * request, the run records the factor and `reason` and says so in one "ACE_MODE: ssaa" line; 1 or
- * less marks supersampling unavailable with `reason`. Does nothing unless ssaa was asked for. */
+ * less marks supersampling unavailable with `reason`. The request itself, after a lower factor (a
+ * change of render scale, #3391), ends that record. Does nothing unless ssaa was asked for. */
 void ace_set_ssaa_effective(int factor, const char *reason);
 /* The active features in words, joined by " \xC2\xB7 " ("16x filtering \xC2\xB7 crisp keyboard"),
  * for the pause menu caption and the launch notice. Empty with Ace off. */
@@ -894,6 +895,15 @@ void ace_set_finish_hook(void (*hook)(void));
  * the scheduler decides at each VBLANK whether this run may fast forward. */
 void ace_ff_hold(int on);
 void ace_ff_toggle(void);
-int ace_ff_requested(void);   /* 1 while the hold or the toggle is on */
+int ace_ff_requested(void);   /* 1 while the hold or the toggle is on, and never in an online room */
+/* The game joined (1) or left (0) a room in Online play or Local play (hle_network.c). In a room the
+ * game runs at a PSP's speed (#5841): fast forward's keys ask for nothing, and load=fast skips no
+ * wait. A toggle that is on works again once the game has left, a lost lobby included. */
+void ace_online_room(int in_room);
+/* What the player reads when a run with 60 FPS game logic or cheats may not go online (hle_network.c).
+ * Here, so ace-ui-selftest lays out the same words the runtime shows. */
+#define ACE_ONLINE_REFUSED_HEAD "Can't play online"
+#define ACE_ONLINE_REFUSED_TEXT \
+    "Turn off 60 FPS and cheats for this game, then start it again. Online, everyone plays the original game."
 
 #endif /* SR_ACE_H */
