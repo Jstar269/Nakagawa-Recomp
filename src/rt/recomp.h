@@ -2228,6 +2228,9 @@ typedef struct SrResumeEntry {
 #define SR_RESUME_KEY(kind, pc) (((uint64_t)(kind) << 32) | (uint64_t)(uint32_t)(pc))
 extern const SrResumeFrame *sr_resume_request;
 extern size_t sr_tail_drains_live;
+/* 1 once a state-resumable body is registered: only such a build keeps what describing a thread needs
+ * beyond the ordinary call records, so any other pays one untaken branch. */
+extern int sr_resume_build;
 void sr_resume_register_body(uint32_t body, RecompFn fn);
 size_t sr_resume_body_count(void);   /* 0: the program was not translated with --state-resume */
 SrResumeEntry sr_resume_take(CpuState *s, uint32_t body);

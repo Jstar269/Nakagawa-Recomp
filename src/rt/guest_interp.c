@@ -87,6 +87,7 @@ SrTailTransfer sr_tail_transfer;
  * other, a computed step or a call of the runtime or the interpreter, a thread inside is not
  * described (sr_resume_describe). Swapped with the fiber's return-boundary stack. */
 size_t sr_tail_drains_live;
+int sr_resume_build;
 /* The innermost call record of the running fiber (recomp.c keeps it): the drain writes to it. */
 SrAotReturnBoundary *sr_aot_return_boundary_top;
 
@@ -195,7 +196,8 @@ static inline __attribute__((always_inline)) void sr_tail_drain_run(CpuState *s,
             chain.restore_sp = next.restore_sp;
             chain.restores = 1;
         }
-        const int described = !segment && next.fn && sr_tail_describe(s, next.target, &chain);
+        const int described = __builtin_expect(sr_resume_build, 0) && !segment && next.fn &&
+                              sr_tail_describe(s, next.target, &chain);
         if (!described) sr_tail_drains_live++;
         if (next.fn) {
             next.fn(s);
@@ -831,6 +833,7 @@ void sr_module_code_resume_register(const SrModuleResume *record) {
     }
     for (size_t i = 0; i < s_module_resume_count; i++)
         if (s_module_resume[i] == record) return;
+    if (record->count) sr_resume_build = 1;
     const SrModuleResume **grown =
         realloc((void *)s_module_resume, (s_module_resume_count + 1u) * sizeof(*grown));
     if (!grown) {

@@ -2969,8 +2969,9 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
     /* The record of a site that named its caller (dispatch_call_checked_at) names this body as the
      * callee while the body itself runs. A frame the interpreter handed on, or a dispatch for flow
      * the call raised, has more on the host stack than the record says. */
-    SrAotReturnBoundary *site = !owns_return_boundary ? sr_aot_return_boundary_top : NULL;
-    if (site != NULL && !resuming && (site->flags & SR_BOUNDARY_SITE) && call_boundary != NULL) {
+    const int from_site = __builtin_expect(sr_resume_build, 0) && !owns_return_boundary && call_boundary != NULL;
+    SrAotReturnBoundary *site = from_site ? sr_aot_return_boundary_top : NULL;
+    if (site != NULL && !resuming && (site->flags & SR_BOUNDARY_SITE)) {
         if (!call_boundary->continuation && !call_boundary->redispatch) {
             site->callee = target;
             site->flags |= SR_BOUNDARY_CALLEE;
@@ -3016,8 +3017,8 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
     int exec_previous = sr_exec_enter(SR_EXEC_TIER_AOT);
     if (resuming) sr_resume_inner(s);
     else fn(s);
-    if (!owns_return_boundary && sr_aot_return_boundary_top != NULL &&
-        (sr_aot_return_boundary_top->flags & SR_BOUNDARY_SITE) && call_boundary != NULL)
+    if (from_site && sr_aot_return_boundary_top != NULL &&
+        (sr_aot_return_boundary_top->flags & SR_BOUNDARY_SITE))
         sr_aot_return_boundary_top->flags &= ~SR_BOUNDARY_CALLEE;   /* a chain or a new dispatch follows */
     /* Complete the body's TAIL chain (#855) where nested calls would complete it:
      * inside this span, and before dispatch_after_aot looks for
@@ -3539,6 +3540,7 @@ static SrResumeBody *resume_body_slot(SrResumeBody *table, size_t capacity, uint
 }
 
 void sr_resume_register_body(uint32_t body, RecompFn fn) {
+    sr_resume_build = 1;
     if ((s_resume_body_count + 1u) * 2u > s_resume_body_capacity) {
         const size_t capacity = s_resume_body_capacity ? s_resume_body_capacity * 2u : 256u;
         SrResumeBody *grown = calloc(capacity, sizeof *grown);

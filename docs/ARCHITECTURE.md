@@ -985,10 +985,26 @@ interrupt entry opens a scope and is refused. Whoever resumes the thread therefo
 `coro_body` does after `dispatch_from_host` returns.
 
 **Resume points exist only where codegen writes them.** `codegen.py --state-resume` is opt-in and
-the default output is byte-identical. It is not a default build: its cost (a test of
-`sr_resume_request` per body entry, four more stores per direct call, a `switch` per body, and a
-second entry into every loop that contains a direct call) has not been measured on a title, and
+the default output is byte-identical. It is not a default build: it costs a test of
+`sr_resume_request` per body entry, four more stores per call, a `switch` per body, and a
+second entry into every loop that contains a call, and
 builds with promoted registers, the LLVM backend or the LLE CPU have no direct states at all.
+What only such a build needs at run time waits behind `sr_resume_build`, so any other pays one untaken branch.
+
+Measured on 2026-12-26 with a package's levels (generated code `-O1`, runtime `-O2`; GCC, Linux x86-64, a
+shared machine, medians of 5 runs of synthetic loops), against the same program without the switch:
+
+| Guest code | Without | With |
+| --- | --- | --- |
+| A loop of 16 arithmetic instructions, no call | 6.5 ns a pass | the same |
+| A function of about 30 instructions that calls two small ones | 46 ns | 51 ns (+11%) |
+| A direct call of a 4-instruction function | 10.5 ns | 12.7 ns (+21%) |
+| The same through a function pointer | 33 ns | 37 ns (+14%) |
+| The same through a tail call | 19 ns | 23 ns (+22%) |
+
+The direct-state gate's guest (1571 points in 50 bodies, much of it calls) grows from 1.25 to 1.59 MB of C (+27%) and from
+302 to 498 KB of machine code (+65%, about 125 bytes a point); its largest unit compiles in 5.0 instead of 2.8
+seconds. Not measured on a title.
 With it, `state_resume_pass` rewrites four statement shapes of a callable body and nothing else:
 
 - the body's first statement becomes `SR_STATE_RESUME_TEST`, which sends a resume to the body's
