@@ -1193,8 +1193,8 @@ nk_decrypt psar-fonts --iso game.iso
 ```
 
 Both commands accept `--user-data-root DIR`. The importer reads the updater's own version and file
-descriptions. It accepts only PSAR revisions 2 and 3 with direct file paths, a declared version from 1.00 to 3.52
-and self-contained blocks. It refuses short names, archives without a declared version and blocks
+descriptions. It accepts only PSAR revisions 2 and 3 with direct file paths, a declared version in the
+early direct-path range and self-contained blocks. It refuses short names, archives without a declared version and blocks
 that need bytes from the next record. It reads updaters up to version 3.52 for now. A later disc often
 carries a newer updater, which is refused with its version (`PSAR_FONT_VERSION`): try a disc with
 version 3.52 or older. Reading newer updaters is [#5341](https://github.com/Jstar269/nakagawa-recomp/issues/5341).
