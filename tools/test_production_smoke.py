@@ -339,7 +339,9 @@ class TestProductionSmoke(unittest.TestCase):
             path.write_bytes(prx)
             found = {nid for _, nid in imports_tool.parse_imports(
                 analyze.Elf(path, base=display_generator.BASE)).values()}
-        self.assertEqual(found, {nid for _, functions in display_generator.DIRECT_IMPORTS for _, nid in functions})
+        # The runtime's functions, and those of the modules it loads while it runs.
+        declared = display_generator.DIRECT_IMPORTS + display_generator.DIRECT_MODULE_IMPORTS
+        self.assertEqual(found, {nid for _, functions in declared for _, nid in functions})
         self.assertEqual(psp_header[:4], b"~PSP")
         self.assertEqual(sorted(settings), ["frames", "mode"])
 

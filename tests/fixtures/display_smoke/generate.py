@@ -5640,7 +5640,7 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             return str(path)
 
         # A run under a pad script, of each of the two kinds: a state taken in the middle of it goes on in it,
-        # and has the uninterrupted run's state at the later frame.
+        # and has the uninterrupted run's state at a later frame.
         def scripted(name: str, at: int, lines: str) -> tuple[str, str, Path]:
             folder = temp / f"{name}{at}"
             script = folder / "script.pad"
@@ -5664,7 +5664,8 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
                    "PRESS_UNTIL_NID sceUtilityGameSharingInitStart CIRCLE 2 9 200\nPRESS SQUARE 2\nEND\n")
         table = "5 4000 9\n18 1000 7\n31 8000 4\n44 2000 12\n"
         scripts = [pool.submit(scripted, *script) for script in (
-            ("program", 20, program), ("program", 33, program), ("table", 20, table))]
+            ("program", 20, program), ("table", 20, table),
+            ("program", 27, program), ("program", 36, program))]   # inside the two steps that wait for a call
         for future in scripts:
             what, out, script_folder = future.result()
             need(not what, what, out)
