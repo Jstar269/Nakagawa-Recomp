@@ -14208,11 +14208,11 @@ static size_t player_saves_missing_from(const char *folder) {
 }
 
 /* Takes back the folders of `folder`'s path made since player_saves_missing_from, each only while
-   it is empty. */
+   it is empty. One that was never made, when making them failed on the way, is stepped over. */
 static void player_saves_remove_fresh(const char *folder, size_t from) {
     char at[NK_MAX_PATH * 2], parent[NK_MAX_PATH * 2];
     if (from == 0u || snprintf(at, sizeof(at), "%s", folder) >= (int)sizeof(at)) return;
-    while (strlen(at) >= from && nk_platform_remove_empty_dir(at) &&
+    while (strlen(at) >= from && (nk_platform_path_missing(at) || nk_platform_remove_empty_dir(at)) &&
            player_path_parent_folder(at, parent, sizeof(parent)) && strlen(parent) < strlen(at)) {
         memcpy(at, parent, strlen(parent) + 1u);
     }
@@ -15454,7 +15454,8 @@ static bool player_stick_open_library(PlayerApp *log_app, const PlayerStickLibra
     read = player_stick_read_units(library, library_count, game_index, watch, stick, detail,
                                    sizeof(detail));
     if (read != NK_MEMSTICK_OWNERSHIP_OK) {
-        if (log_app) {
+        /* A reading that was stopped says nothing of the stick. */
+        if (log_app && !(watch && watch->stopped)) {
             player_dev_log_add(log_app, "saves", "the shared stick's units were not read: %s",
                                detail);
         }
@@ -18017,7 +18018,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
             (unit->replace &&
              (!player_stick_join(kept_dir, unit->stick_path, aside, sizeof(aside)) ||
               !player_path_parent_folder(aside, parent, sizeof(parent)) ||
-              !nk_platform_mkdir_p(parent)))) {
+              !player_saves_aside_mkdir(parent)))) {
             player_saves_error(error, error_size, "A folder for %s could not be made, so the "
                                "restore stopped.", unit->path);
             break;
@@ -18153,6 +18154,7 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
     char reason[160] = "";
     char safety[NK_MAX_PATH + 128] = "";
     size_t fresh;
+    size_t kept_fresh = 0u;
     bool exists;
     bool is_dir;
     if (!player_stick_open(app, app, game_index, true, &stick, "No save was added.", NULL, error,
@@ -18246,12 +18248,11 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
     if (exists) {
         snprintf(base, sizeof(base), "%s%c%s-add-%s", stick.paths.kept_copies, sep, game->disc_id,
                  stamp);
-        size_t kept_fresh = 0u;
         if (!player_saves_free_path(kept_dir, sizeof(kept_dir), base, "", 1u, 99u) ||
             (kept_fresh = player_saves_missing_from(kept_dir)) == 0u ||
             !player_stick_join(kept_dir, stick_relative, aside, sizeof(aside)) ||
             !player_path_parent_folder(aside, parent, sizeof(parent)) ||
-            !nk_platform_mkdir_p(parent) ||
+            !player_saves_aside_mkdir(parent) ||
             !player_swap_begin(stick.paths.saves, true, target, aside, marker, sizeof(marker))) {
             player_saves_os_reason(reason, sizeof(reason));
             if (kept_fresh != 0u && aside[0] && player_path_parent_folder(aside, parent, sizeof(parent)))
@@ -18271,6 +18272,8 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
         if (exists && back) player_swap_finish(marker);
         if (back) player_saves_refused(app, temp, exists ? target : NULL, safety);
         else player_work_forget(app); /* the added save is in it */
+        if (exists && back && player_path_parent_folder(aside, parent, sizeof(parent)))
+            player_saves_remove_fresh(parent, kept_fresh);
         player_saves_error(error, error_size,
                            back ? "\"%s\" could not be put in place%s%s. Nothing was changed."
                                 : "\"%s\" could not be put in place%s%s, and the save there "

@@ -5463,14 +5463,67 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("2026-12-24 10:11:12", page[0])
 
     def test_nothing_says_that_the_list_has_a_backup_before_it_does(self) -> None:
-        """After Back up, on a slow drive, the page still shows the old list for a moment."""
+        """After Back up, on a slow drive, the page still shows the old list for a moment. What else there
+        is to say is said at once."""
         stdout, texts, _ = self.saves_list_run(700, "WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500",
                                                "WAIT_MS=1000")
+        first = next(text for text in texts if "Backed up. " in text + " ")
+        self.assertIn("BACKUPS 1-1 OF 1", first)
+        self.assertNotIn("It is the newest", first)
         self.assertEqual(stdout.count("saves_list read"), 2)
         said = [text for text in texts if "It is the newest backup in the list." in text]
         self.assertTrue(said)
         for text in said:
             self.assertIn("BACKUPS 1-2 OF 2", text)
+
+    def test_the_result_of_a_restore_is_never_lost(self) -> None:
+        """On a slow drive the result is on the page at once, without what it says of the list, and a
+        player who leaves before the list is there finds the whole line in the library."""
+        unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
+        backup = io.BytesIO()
+        with zipfile.ZipFile(backup, "w") as archive:
+            archive.writestr("PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN", b"backed up save")
+        run = self.next_ui_run(
+            "library", (*self.OPEN_SAVES, "WAIT_MS=2600", "KEY_DOWN", "WAIT_MS=200", "KEY_RETURN",
+                        "WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=800",
+                        "KEY_ESCAPE", "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=500"),
+            dedicated_data_root=True,
+            save_fixture={f"{unit}/DATA.BIN": b"working save",
+                          "../titles/TEST00005/save-backups/TEST00005-saves-20261224-101112.zip":
+                          backup.getvalue()},
+            env_extra={"NK_UI_TEST_SAVES_LIST_HOLD_MS": "2000", "NK_UI_TEST_PAGE_TEXT": "1"})
+        said, waits = "Restored the backup from 2026-12-24 10:11:12.", "Your saves from before are the newest backup"
+        page = [text for text in self.page_texts(run, "8") if said in text]
+        self.assertTrue(page, "the page says it before the list is there")
+        for text in page:
+            self.assertNotIn(waits, text)
+        self.assertEqual(str(run["stdout"]).count("saves_list read"), 1, "the page was left before the second list")
+        library = [text for text in self.page_texts(run, "1") if said in text]
+        self.assertTrue(library, run["stdout"])
+        self.assertIn(waits, library[-1])
+
+    def test_a_restore_says_at_once_what_it_did_not_restore(self) -> None:
+        """The warning isn't about the list, so it doesn't wait for one."""
+        stick = self.older_save_fixture("TEST00005")
+        fixture = stick["save_fixture"]
+        for files in stick.values():
+            files.pop("TEST00005/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN")  # nothing to bring in
+        fixture["Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN"] = b"working save"
+        fixture["Memory Stick/PSP/SAVEDATA/TEST00006DATA/DATA.BIN"] = b"the other game's"
+        backup = io.BytesIO()
+        with zipfile.ZipFile(backup, "w") as archive:
+            archive.writestr("PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN", b"backed up save")
+            archive.writestr("PSP/SAVEDATA/TEST00006DATA/DATA.BIN", b"an old one")
+        fixture["../titles/TEST00005/save-backups/TEST00005-saves-20261224-101112.zip"] = backup.getvalue()
+        run = self.next_ui_run(
+            "library", (*self.OPEN_SAVES, "WAIT_MS=1500", "KEY_DOWN", "WAIT_MS=200", "KEY_RETURN",
+                        "WAIT_MS=300", "KEY_RIGHT", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=700"),
+            dedicated_data_root=True, **stick,
+            env_extra={"NK_UI_TEST_SAVES_LIST_HOLD_MS": "1000", "NK_UI_TEST_PAGE_TEXT": "1"})
+        self.assertEqual(str(run["stdout"]).count("saves_list read"), 1, "the second list isn't there yet")
+        last = self.page_texts(run, "8")[-1]
+        self.assertIn("Not restored, because another game uses them or they are shared: PSP/SAVEDATA/TEST00006DATA.", last)
+        self.assertIn("The saves it replaced are in Kept copies.", last)
 
     def test_a_second_backup_stops_the_reading_of_the_list(self) -> None:
         stdout, texts, _ = self.saves_list_run(700, "WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300",

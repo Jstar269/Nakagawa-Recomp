@@ -17946,6 +17946,14 @@ static PlayerSavesResult saves_work_on_full_disk(PlayerApp *app, PlayerSavesJob 
 /* Every move of a restore or an add refused in turn: where the saves are as they were, the backup the
    work took first goes too. Where a refused move was carried out all the same, as a network drive can
    report it, that backup stays. */
+/* Makes the folder above the one asked for, and no more, as a drive that fills up in between. */
+static bool saves_work_refuses_half_made(const char *path, bool folder) {
+    char parent[NK_MAX_PATH * 2];
+    if (!folder) return false;
+    assert(player_path_parent_folder(path, parent, sizeof(parent)) && nk_platform_mkdir_p(parent));
+    return true;
+}
+
 static bool saves_work_sweep(const char *name, bool is_dir, void *context) {
     char path[NK_MAX_PATH * 2];
     removal_test_path(path, sizeof(path), (const char *)context, name, NULL, NULL);
@@ -18032,7 +18040,28 @@ static void saves_work_every_move(PlayerApp *app, PlayerSavesJob job, const char
         assert(result == PLAYER_SAVES_FAILED && s_saves_work.error[0]);
     }
     if (job != PLAYER_SAVES_JOB_BACK_UP) saves_work_refused_moves(app, job, path, live, all[0], &saves);
+    if (job != PLAYER_SAVES_JOB_BACK_UP && player_app_saves_place(NULL) == PLAYER_SAVES_SHARED_STICK) {
+        /* The folders in Kept copies can't all be made: the ones that were go again. */
+        static SavesTree whole;
+        saves_tree_read(all, 1u, &whole);
+        g_player_saves_test_refuse_aside = saves_work_refuses_half_made;
+        assert(saves_work_now(app, job, path, true, NULL) == PLAYER_SAVES_FAILED);
+        g_player_saves_test_refuse_aside = NULL;
+        saves_tree_unchanged(all, 1u, &whole);
+        saves_tree_free(&whole);
+    }
     saves_tree_free(&saves);
+}
+
+/* How often the reading of the page asks whether to go on. */
+static unsigned saves_page_questions(PlayerApp *app, PlayerSavesPage *page) {
+    SavesWorkProbe probe = {0u, 0u, false};
+    assert(player_app_saves_page_begin(app, 0, page));
+    page->watch.step = saves_work_step;
+    page->watch.context = &probe;
+    player_saves_page_run(page);
+    assert(player_app_saves_page_finish(app, page, app->games[0].disc_id));
+    return probe.calls;
 }
 
 /* #6100: the Saves page's list, read on a worker over a copy of the app. It says what the single
@@ -18109,6 +18138,36 @@ static void test_saves_page_list(void) {
             if (run) snprintf(refused->name, sizeof(refused->name), "SVO06100NEW");
             assert(player_app_saves_page_finish(app, page, "SVO06100"));
             assert(page->refused_count == 0u && app->refused_save_count == (run ? 1u : 0u));
+        }
+        if (on_stick) {
+            /* Asked for each folder of Kept copies too, and for each game of the library: once for the
+               game, once for its record and once for what was brought in for it. */
+            assert(nk_platform_mkdir_p(s.paths.claims));
+            const unsigned asked = saves_page_questions(app, page);
+            for (unsigned i = 0u; i < PAGE_MANY; ++i) {
+                snprintf(name, sizeof(name), "Kept copies/OTHER%02u/DATA.BIN", i);
+                stick_test_file(s.f.saves_root, name, "kept");
+            }
+            const unsigned kept = saves_page_questions(app, page);
+            assert(kept >= asked + PAGE_MANY);
+            const int games = app->game_count;
+            assert(games + (int)PAGE_MANY <= MAX_LIBRARY_GAMES);
+            for (unsigned i = 0u; i < PAGE_MANY; ++i) {
+                GameRecord *game = &app->games[app->game_count++];
+                memset(game, 0, sizeof(*game));
+                snprintf(game->disc_id, sizeof(game->disc_id), "TEST2%04u", i);
+            }
+            assert(saves_page_questions(app, page) >= kept + 3u * PAGE_MANY);
+            app->game_count = games;
+            /* A stop there is no trouble with the stick: the log names none. */
+            const size_t logged = player_dev_log_count(app);
+            for (probe.at = 1u;; ++probe.at) {
+                probe.calls = 0u;
+                if (saves_work_now(app, PLAYER_SAVES_JOB_BACK_UP, NULL, false, &probe) != PLAYER_SAVES_STOPPED)
+                    break;
+            }
+            for (size_t i = logged; i < player_dev_log_count(app); ++i)
+                assert(!strstr(player_dev_log_line(app, i), "units were not read"));
         }
         /* A reading that was stopped is no answer: it changes nothing in the app either. */
         app->refused_save_count = 1u;

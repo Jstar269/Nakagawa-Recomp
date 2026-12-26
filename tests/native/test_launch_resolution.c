@@ -6430,6 +6430,61 @@ static void test_memstick_bring_in_asks_at_every_file(const char *base) {
     assert(step.looking >= 4u * FILES);
 }
 
+typedef struct { unsigned calls; } AskedLook;
+static bool asked_look_stop(void *context) { ++((AskedLook *)context)->calls; return false; }
+
+/* Telling whose the stick's saves are asks for each receipt of Bring In: once in the list of them and
+   once before it is read, beside the save that it brought to the stick. */
+static void test_memstick_reading_owners_asks_at_every_receipt(const char *base) {
+    puts("[LAUNCH_TEST] Reading whose a save is asks whether to stop at every receipt");
+    enum { SAVES = 12 };
+    char root[NK_MAX_PATH], name[32], error[256];
+    NkMemstickPaths paths;
+    NkMemstickSavePlan plan;
+    NkFileLock lock;
+    memstick_fixture_path(root, base, "owners-ask");
+    memstick_bring_test_write(root, "TEST00001", "MOVED", "moved", "HM00");
+    assert(nk_memstick_layout_paths(root, &paths));
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    assert(nk_memstick_plan_stock_legacy(root, NULL, 0u, NULL, 0u, &plan));
+    assert(nk_memstick_prepare_shared(root, &plan, "test", error, sizeof(error)) ==
+           NK_MEMSTICK_SHARED_READY);
+    nk_memstick_save_plan_free(&plan);
+    nk_platform_file_lock_release(&lock);
+    for (int i = 0; i < SAVES; ++i) {
+        snprintf(name, sizeof(name), "MINE%05d", i);
+        memstick_bring_test_write(root, "TEST00001", name, "mine", "HM00");
+    }
+    const char *const slots[] = {"TEST00001"};
+    NkMemstickOwnerGame game;
+    memset(&game, 0, sizeof(game));
+    game.disc_id = game.claims_id = slots[0];
+    game.slots = slots;
+    game.slot_count = 1u;
+    unsigned asked[2];
+    for (int brought = 0; brought < 2; ++brought) {
+        for (int i = 0; brought && i < SAVES; ++i) {
+            NkMemstickPlanUnit offer;
+            size_t deepest;
+            assert(nk_memstick_savedata_bring_in_offer(root, slots[0], &offer) == NK_MEMSTICK_COLLISION_COPIED);
+            if (!memstick_bring_in_fits(&paths, slots[0], offer.name, "DATA.BIN", false, &deepest)) {
+                memstick_bring_in_skip_leg("owners-ask", root, slots[0], &paths, &offer, deepest);
+                return;
+            }
+            assert(nk_memstick_savedata_bring_in(root, slots[0], &offer) == NK_MEMSTICK_COLLISION_COPIED);
+        }
+        AskedLook counter = {0u};
+        const NkMemstickChangedLook look = {NULL, asked_look_stop, &counter};
+        NkMemstickGameUnits units;
+        assert(nk_memstick_look_game_units(root, &game, 1u, 0u, &look, &units, error, sizeof(error)) ==
+               NK_MEMSTICK_OWNERSHIP_OK);
+        assert(units.unit_count == (brought ? SAVES + 1u : 1u));
+        nk_memstick_game_units_free(&units);
+        asked[brought] = counter.calls;
+    }
+    assert(asked[1] >= asked[0] + 3u * SAVES);
+}
+
 /* #6085: the Saves page's look finds the offer and both dates, changes nothing, can be stopped at
    every question, and then holds no answer. */
 static void test_memstick_bring_in_look(const char *base) {
@@ -10667,6 +10722,7 @@ int main(int argc, char **argv) {
     test_memstick_bring_in_whole_or_nothing(base);
     test_memstick_bring_in_asks_at_every_file(base);
     test_memstick_bring_in_look(base);
+    test_memstick_reading_owners_asks_at_every_receipt(base);
     test_memstick_bring_in_supersedes_unpublished(base);
     test_memstick_bring_in_finishes_without_its_source(base);
     test_memstick_bring_in_names_a_too_long_path(base);

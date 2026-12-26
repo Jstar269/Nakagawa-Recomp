@@ -697,7 +697,8 @@ A worker reads what the card says: the saves with their sizes, Kept copies and t
 0.05 seconds for it, which is enough on an ordinary drive. On a slower one the card opens without it: BACK has the focus, the buttons
 that change saves are off, and a `warning` line says "Reading the save folder. Choose Back to cancel." Nothing is
 said about saves or backups before it is known. After each action the list is read again the same way, with the old one shown
-until then; a line that speaks of the new backup waits for it. A list that is ready while a question is up waits for the answer, so a row never changes under it.
+until then. What the action did is said at once, and what the line says of the new backup once the list has it; a player who
+leaves before that finds the whole line on the library. A list that is ready while a question is up waits for the answer, so a row never changes under it.
 
 RESTORE asks first, in the same card: "Restore the backup from *date*?" in `BODY` `paper`, "Your current saves
 are backed up first and kept, so you can go back to them." in `muted`, then CANCEL (first focus) and RESTORE

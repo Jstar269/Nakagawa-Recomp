@@ -456,7 +456,8 @@ struct PlayerUiNk {
     char saves_bring_in_problem[160];
     char saves_status[NK_MAX_PATH + 200];
     PlayerUiNoteKind saves_status_kind;
-    bool saves_status_waits;            /* it speaks of the list, so it waits for the new one */
+    /* What is said of it until the new list is there, when the line also speaks of the list; else "". */
+    char saves_status_now[NK_MAX_PATH + 200];
     /* Cheats (#2639): the title the panel is for, its list (cheat_db.h), the page shown and
        why the last change was refused. The title page's button counts the cheats a launch
        applies; that count is read when the page shows another game or the panel was opened,
@@ -3569,7 +3570,7 @@ static size_t player_ui_saves_page_rows(const PlayerUiNk *player) {
 static void player_ui_saves_status(PlayerUiNk *player, PlayerUiNoteKind kind, const char *text) {
     (void)snprintf(player->saves_status, sizeof(player->saves_status), "%s", text);
     player->saves_status_kind = kind;
-    player->saves_status_waits = false;
+    player->saves_status_now[0] = '\0';
 }
 
 /* The page knows nothing of the saves until its list is read. */
@@ -3763,6 +3764,8 @@ static int SDLCALL player_ui_saves_read_worker(void *userdata) {
     return 0;
 }
 
+static void player_ui_saves_say_in_library(PlayerApp *app, const char *text);
+
 /* The game of the Saves page that is open, or -1. */
 static int player_ui_saves_page_game(const PlayerUiNk *player, const PlayerApp *app) {
     return nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_SAVES
@@ -3790,6 +3793,7 @@ static void player_ui_saves_list_take(PlayerUiNk *player, PlayerApp *app) {
     const NkUiId first = player_ui_saves_initial_focus(player);
     const bool opened = !player->saves_listed;
     player->saves_list_due = false;
+    player->saves_status_now[0] = '\0'; /* the whole line is true now */
     player_ui_saves_fill(player, &job->page);
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     printf("[PLAYER_UI_TEST] saves_list read\n");
@@ -3874,6 +3878,13 @@ static void player_ui_saves_read_stop(PlayerUiNk *player) {
 
 void player_ui_nk_update_saves_look(PlayerUiNk *player, PlayerApp *app) {
     if (!player || !player->ready || !app) return;
+    if (player->saves_status_now[0] != '\0' &&
+        nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_SAVES) {
+        /* The page was left before its line was whole. */
+        player_ui_saves_say_in_library(app, player->saves_status);
+        player->saves_status_now[0] = '\0';
+        player_ui_nk_request_present(player);
+    }
     PlayerUiSavesReadJob *job = player->saves_read_job;
     if (job) {
         const int index = player_ui_saves_page_game(player, app);
@@ -3910,8 +3921,7 @@ static void player_ui_open_saves(PlayerUiNk *player, PlayerApp *app) {
     player->saves_first = 0u;
     player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
     player->saves_waiting_pick = false;
-    player->saves_status[0] = '\0';
-    player->saves_status_kind = PLAYER_UI_NOTE_NEUTRAL;
+    player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
     player_ui_saves_look_forget(player);
     player_ui_saves_list_forget(player);
     player->saves_focus = player_ui_saves_working(player, app)
@@ -4171,6 +4181,12 @@ static void player_ui_bring_in_show(PlayerUiNk *player, PlayerApp *app,
     player_ui_nk_request_present(player);
 }
 
+/* What is said about the saves once their page was left. */
+static void player_ui_saves_say_in_library(PlayerApp *app, const char *text) {
+    (void)snprintf(app->library_notice, sizeof(app->library_notice), "%.*s",
+                   (int)sizeof(app->library_notice) - 1, text);
+}
+
 /* What became of a Back up, a Restore or an Add a save (`name`: the backup's date, for a Restore). */
 static void player_ui_saves_work_show(PlayerUiNk *player, PlayerApp *app,
                                       const PlayerSavesWork *work, const char *name,
@@ -4181,6 +4197,7 @@ static void player_ui_saves_work_show(PlayerUiNk *player, PlayerApp *app,
     const char *more = error[0] != '\0' ? " " : "";
     PlayerUiNoteKind kind = error[0] != '\0' ? PLAYER_UI_NOTE_WARNING : PLAYER_UI_NOTE_DONE;
     char text[sizeof(player->saves_status)] = "";
+    char now[sizeof(player->saves_status_now)] = ""; /* the same without what it says of the list */
     player_ui_nk_request_present(player);
     if (page >= 0 && (result == PLAYER_SAVES_EXISTS || result == PLAYER_SAVES_ASK_NAME)) {
         (void)snprintf(player->saves_ask_path, sizeof(player->saves_ask_path), "%s", work->path);
@@ -4232,33 +4249,38 @@ static void player_ui_saves_work_show(PlayerUiNk *player, PlayerApp *app,
         return;
     } else if (work->job == PLAYER_SAVES_JOB_BACK_UP) {
         kind = PLAYER_UI_NOTE_DONE;
-        (void)snprintf(text, sizeof(text), "%s", NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS));
+        (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS),
+                       NK_UI_STR(ADAPTER_SAVES_BACKUP_IN_LIST));
+        (void)snprintf(now, sizeof(now), NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS), "");
     } else if (work->job == PLAYER_SAVES_JOB_RESTORE) {
-        (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_RESTORE_RESULT), name,
-                       work->kept[0] == '\0' ? ""
-                       : on_stick            ? NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)
-                                             : NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER),
-                       more);
+        const char *format = NK_UI_STR(ADAPTER_SAVES_RESTORE_RESULT);
+        const bool in_list = work->kept[0] != '\0' && !on_stick;
+        (void)snprintf(text, sizeof(text), format, name,
+                       in_list                 ? NK_UI_STR(ADAPTER_SAVES_RESTORE_OLD_FOLDER)
+                       : work->kept[0] != '\0' ? NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)
+                                               : "", more);
+        if (in_list) (void)snprintf(now, sizeof(now), format, name, "", more);
     } else {
-        (void)snprintf(text, sizeof(text), NK_UI_STR(ADAPTER_SAVES_ADD_RESULT),
-                       work->replace ? NK_UI_STR(ADAPTER_SAVES_REPLACED)
-                                     : NK_UI_STR(ADAPTER_SAVES_ADDED), work->added,
+        const char *format = NK_UI_STR(ADAPTER_SAVES_ADD_RESULT);
+        const char *added = work->replace ? NK_UI_STR(ADAPTER_SAVES_REPLACED)
+                                          : NK_UI_STR(ADAPTER_SAVES_ADDED);
+        (void)snprintf(text, sizeof(text), format, added, work->added,
                        !work->replace ? ""
                        : on_stick     ? NK_UI_STR(ADAPTER_SAVES_REPLACE_KEPT_COPIES)
                                       : NK_UI_STR(ADAPTER_SAVES_REPLACE_BACKUP), more);
+        if (work->replace) (void)snprintf(now, sizeof(now), format, added, work->added, "", more);
     }
     if (result == PLAYER_SAVES_DONE && work->job != PLAYER_SAVES_JOB_BACK_UP && error[0] != '\0') {
-        const size_t used = strlen(text);
+        size_t used = strlen(text);
         (void)snprintf(text + used, sizeof(text) - used, "%s", error);
+        used = strlen(now);
+        if (used != 0u) (void)snprintf(now + used, sizeof(now) - used, "%s", error);
     }
     if (page >= 0) {
         player_ui_saves_status(player, kind, text);
-        /* "The newest backup in the list", "Check Backups": said once the list has it. */
-        player->saves_status_waits = result == PLAYER_SAVES_DONE &&
-                                     (work->job != PLAYER_SAVES_JOB_ADD || work->replace);
+        if (player->saves_list_due) memcpy(player->saves_status_now, now, sizeof(now));
     } else {
-        (void)snprintf(app->library_notice, sizeof(app->library_notice), "%.*s",
-                       (int)sizeof(app->library_notice) - 1, text);
+        player_ui_saves_say_in_library(app, text);
     }
 }
 
@@ -7767,7 +7789,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.kept_more = player->saves_kept_more;
             model.units_problem = player->saves_units_problem;
             model.unusable = player->saves_record_missing;
-            model.status = player->saves_status_waits && player->saves_list_due ? "" : player->saves_status;
+            model.status = player->saves_status_now[0] != '\0' ? player->saves_status_now : player->saves_status;
             model.status_kind = player->saves_status_kind;
             model.blocked = blocked;
             if (!player->saves_listed && !player_ui_saves_working(player, app)) {
