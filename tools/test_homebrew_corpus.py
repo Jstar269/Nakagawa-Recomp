@@ -391,8 +391,20 @@ class CorpusPinTests(unittest.TestCase):
                       "programs": [{"id": "demo", "source": "demo-git", "sample_dir": "demo", "target": "demo",
                                     "prx": True, "files": entries, "shared_files": []}]}
             out = Path(tmp) / "demo.elf"
+            real_run = homebrew_corpus.subprocess.run
+
+            def run(argv, **options):
+                """Git runs. make does what the pinned Makefile says, as Windows with MSYS2 has no "make"."""
+                if argv[0] != "make":
+                    return real_run(argv, **options)
+                folder = Path(options["cwd"])
+                self.assertEqual((argv, (folder / "Makefile").read_bytes()), (["make", "demo.prx"], makefile))
+                shutil.copyfile(folder / "main.c", folder / "demo.prx")
+                return homebrew_corpus.subprocess.CompletedProcess(argv, 0)
+
             with (patch.object(homebrew_corpus, "load_corpus", return_value=corpus),
-                  patch.object(homebrew_corpus, "validate")):
+                  patch.object(homebrew_corpus, "validate"),
+                  patch.object(homebrew_corpus.subprocess, "run", side_effect=run)):
                 with self.assertRaisesRegex(homebrew_corpus.CorpusError, "pass --sources"):
                     homebrew_corpus.build_program("demo", pspdev, out)
                 with self.assertRaisesRegex(homebrew_corpus.CorpusError, "is not fetched"):
