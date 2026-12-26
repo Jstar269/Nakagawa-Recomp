@@ -2100,6 +2100,7 @@ _NATIVE_SERIAL_GATES = {
         "python tools/ppmdiff.py --threshold 3 build/verify/snap build/verify/gold",
     "Run the analysis IR module gate on the showcase PRXs":
         "run: python -m unittest -v tools.test_analysis_ir.AnalysisIrModuleGateTests",
+    "Run the PSPSDK-built symbol and routine tests": "tools.test_codegen_pairs.RoutinePairTests",
 }
 # Steps every part repeats: the toolchain and library setup and the build directory.
 _NATIVE_EVERY_PART = (
@@ -4331,6 +4332,7 @@ class CoverageWiringTests(unittest.TestCase):
         "Run recompiler codegen gate (Gate B — Allegrex extensions)": "a codegen gate",
         "Run synthetic framebuffer-memory parity checks (A/B framebuffer diffs)": "a codegen gate",
         "Run the analysis IR module gate on the showcase PRXs": "a Python test",
+        "Run the PSPSDK-built symbol and routine tests": "a Python test",
     }
 
     def setUp(self) -> None:

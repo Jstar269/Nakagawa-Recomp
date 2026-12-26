@@ -13,8 +13,8 @@ checked against the table alone.
 
 ``RoutinePairTests`` runs three routines of the C library kind (memcpy, strlen, strtol) the
 same way, over all guest RAM, and against an independent MIPS implementation when the
-``unicorn`` Python package is installed. Hosted CI does not install it, so that comparison runs
-only on a host that has it. The test prints which evidence each lane is.
+``unicorn`` Python package is installed. In hosted CI only ``native_tools``' ``translation`` part
+installs it. The test prints which evidence each lane is.
 The same runs repeat on the memcpy, strlen and strtol of PSPDEV's own C library, in a program
 built from source here (``PSPSDK_SOURCE``) where PSPDEV is installed.
 """

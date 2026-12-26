@@ -613,7 +613,9 @@ gate runs in exactly one part with the command it had in the serial job:
   (`tools/test_analysis_ir.py`'s `AnalysisIrModuleGateTests`). The Python shards have no
   PSPDEV and report that gate's showcase half as `NOT_RUN`; this part builds the showcase
   PRXs with PSPDEV and sets `NK_ANALYSIS_IR_SHOWCASE_REQUIRED=1`, so a missing PSPDEV fails
-  the step instead of skipping it.
+  the step instead of skipping it. It also runs the tests that build a program with PSPDEV
+  (`tools/test_miss_seeds.py`, `tools/test_codegen_pairs.py`), with the Unicorn MIPS core installed
+  for that step; a skipped one fails it.
   On the nightly schedule only, `translation` also runs `make CC=gcc selftest-repeat` after
   the single scheduler and HLE thread runs: it reruns the three `sched_selftest_*` binaries
   and `hle_thread_selftest` they built `SELFTEST_REPEAT` times (default 20), stops at the
@@ -1635,7 +1637,8 @@ one-line summary of skips by `NIGHTLY_TIER`, `WINDOWS_ONLY`, `PRIVATE_INPUT` and
 `TOOLCHAIN_MISSING`. Every python_tools runner has gcc and Make, so a test that skipped with
 `TOOLCHAIN_MISSING:` (no C compiler or no Make found) fails the shard: it is a native gate that did not run.
 A test that needs a tool the runners do not install, such as the `unicorn` package or a MIPS cross
-compiler, says `NOT_RUN:` instead, and hosted CI does not run it.
+compiler, says `NOT_RUN:` instead. Hosted CI runs it only where a step installs the tool, such as
+`native_tools`' `translation` part.
 
 The nightly `schedule`, manual `workflow_dispatch` and a merge-queue group all force the full CI
 matrix and set `NK_TEST_TIER=full`, so every nightly case runs. The normal local
@@ -1773,7 +1776,8 @@ whenever their jobs run; neither can change a gate's result.
     themselves are skipped at collection. They run deliberately broken code. Their runs still
     count in the unmutated objects they link.
   - Not C self-tests: the import and fake-success audit, the provenance gap check, the
-    title-configured HLE behaviour tests and the analysis IR module gate (Python drivers), the 32-bit
+    title-configured HLE behaviour tests, the analysis IR module gate and the PSPSDK-built symbol
+    and routine tests (Python drivers), the 32-bit
     format portability build (syntax only), the portable-object and GE profiling compiles, and
     the FSR 3 and GLSL shader reproductions.
   - Sanitizer builds: the parser mutation fuzzers under ASan and UBSan (`fuzz-parsers`) and the

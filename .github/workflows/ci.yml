@@ -2688,6 +2688,25 @@ jobs:
           NK_ANALYSIS_IR_SHOWCASE_REQUIRED: "1"
         run: python -m unittest -v tools.test_analysis_ir.AnalysisIrModuleGateTests
 
+      # #3912, #3913: the Python shards have neither PSPDEV nor Unicorn, the independent MIPS core
+      # of the routine pairs, so there these tests report NOT_RUN. This part has PSPDEV and installs
+      # Unicorn (a test tool, never shipped) for this step. Only unittest's bare OK passes, so a
+      # skipped test fails the step.
+      - name: Run the PSPSDK-built symbol and routine tests
+        if: matrix.part == 'translation'
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/unicorn-requirements.txt" <<'LOCK'
+          unicorn==2.1.4 --hash=sha256:9d6e6dea140560de4ebd8446661f7ef84a357d428c14a3ef09dacd306ec8c239
+          LOCK
+          python -m venv "$RUNNER_TEMP/unicorn-venv"
+          "$RUNNER_TEMP/unicorn-venv/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/unicorn-requirements.txt"
+          log="$RUNNER_TEMP/pspsdk-built-tests.log"
+          "$RUNNER_TEMP/unicorn-venv/bin/python" -m unittest -v \
+            tools.test_miss_seeds.SymbolSeedTests.test_a_pspsdk_built_image \
+            tools.test_codegen_pairs.RoutinePairTests 2>&1 | tee "$log"
+          tail -n 1 "$log" | grep -qx 'OK'
+
   linux_gcc16:
     name: Linux GCC 16 canary
     # A released GCC 16.2 on Linux, beside native_tools (ubuntu-24.04, GCC 13.3), not instead of
