@@ -463,6 +463,9 @@ def movie(profile: int, order_type: int, groups: list[str], sets: bytes | None =
 class TestMediaFoundationOrder(unittest.TestCase):
     """The pictures h264_mf.c gives after each unit ("|" ends a step), each as number@time."""
 
+    folder: tempfile.TemporaryDirectory[str]
+    program: Path
+
     @classmethod
     def setUpClass(cls) -> None:
         compiler = shutil.which("gcc") or shutil.which("clang")
