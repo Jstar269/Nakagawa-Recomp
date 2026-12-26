@@ -518,6 +518,7 @@ static uint32_t vblank_delivered(uint32_t no, uint32_t *arg) {
 /* White-box fixture hook defined in hle.c under SR_HLE_THREAD_SELFTEST. */
 extern void sr_hle_test_reset_rtc_epoch(void);
 extern void sr_hle_test_start_rtc_at(uint64_t started);
+extern uint32_t g_sdk_version;
 #define NID_SCE_KERNEL_LIBC_TIME 0x27cc57f0u
 #define NID_SCE_KERNEL_LIBC_GETTIMEOFDAY 0x71ec4271u
 #define NID_SCE_KERNEL_CPU_SUSPEND_INTR 0x092968f4u
@@ -4390,6 +4391,22 @@ static void test_runtime_placed_modules(void) {
     expect(refused == SCE_KERNEL_ERROR_NOT_IMPLEMENTED &&
                strstr(out, "guest-module-placement-unsupported module=rt-alpha.prx") != NULL,
            "runtime placement: a position other than Low and High fails closed by name");
+    /* PSP-HLE-MODULE-CALLS-003 mc-load-opt-size-0 and -16: a wrong size is refused with SDK 6.06 declared; with none
+     * it loads (-001). */
+    {
+        const uint32_t saved_sdk = g_sdk_version;
+        g_sdk_version = 0x06060010u;
+        MEM_W8(RT_OPTION_ADDR + 16u, 0u);
+        for (uint32_t size = 0u; size <= 20u; size += 4u) {
+            MEM_W32(RT_OPTION_ADDR + 0u, size);
+            const uint32_t loaded = rt_load(alpha_guest, RT_OPTION_ADDR);
+            expect(size == 20u ? (loaded & 0x80000000u) == 0u &&
+                                     rt_lifecycle(sr_hle_test_unload_module, loaded, 0u, 0u, 0u) == loaded
+                               : loaded == 0x800201bcu,
+                   "runtime placement: with SDK 6.06 a load option's size other than 20 is ILLEGAL_SIZE");
+        }
+        g_sdk_version = saved_sdk;
+    }
     MEM_W8(RT_OPTION_ADDR + 16u, 9u);
     expect(rt_load(alpha_guest, RT_OPTION_ADDR) == 0x800200d8u,
            "runtime placement: position 9 is ILLEGAL_MEMBLOCKTYPE (PSP-HLE-MODULE-CALLS-001 mc-load-opt-position-9)");
@@ -79311,6 +79328,32 @@ static void test_module_start_thread_join_boundaries(void) {
         cpu.r[4] = uid;
         expect(sr_syscall(&cpu, 0x50f0c1ecu) == uid && s_synth_start_calls == starts + 1u,
                "start option: the refused module is still loaded and starts");
+    }
+
+    /* PSP-HLE-MODULE-CALLS-003 mc-start-opt-size-0 and -16: refused with SDK 6.06 declared, the module stays loaded;
+     * with no SDK version it starts (-001). */
+    {
+        const uint32_t saved_sdk = g_sdk_version;
+        for (uint32_t size = 0u; size <= 16u; size += 16u) {
+            const uint32_t uid = sr_hle_test_register_module("start_size.prx", SYNTH_MOD_START, SYNTH_MOD_STOP);
+            for (int sdk = 1; sdk >= 0; --sdk) {
+                g_sdk_version = sdk ? 0x06060010u : 0u;
+                MEM_W32(STARTJOIN_OPTION_ADDR, size);
+                MEM_W32(STARTJOIN_OPTION_ADDR + 4u, 2u);
+                MEM_W32(STARTJOIN_OPTION_ADDR + 8u, 0x3000u);
+                MEM_W32(STARTJOIN_OPTION_ADDR + 12u, 0x31u);
+                MEM_W32(STARTJOIN_OPTION_ADDR + 16u, 0u);
+                MEM_W32(SYNTH_MOD_STATUS_ADDR, 0xa5a5a5a5u);
+                memset(&cpu, 0, sizeof(cpu));
+                cpu.r[4] = uid;
+                cpu.r[7] = SYNTH_MOD_STATUS_ADDR;
+                cpu.r[8] = STARTJOIN_OPTION_ADDR;
+                const uint32_t rc = sr_syscall(&cpu, 0x50f0c1ecu);
+                expect(sdk ? rc == 0x800201bcu && MEM_R32(SYNTH_MOD_STATUS_ADDR) == 0xa5a5a5a5u : rc == uid,
+                       "start option: a wrong size is ILLEGAL_SIZE with SDK 6.06 and starts with no SDK version");
+            }
+        }
+        g_sdk_version = saved_sdk;
     }
 
     /* An option priority outside 8..0x77 starts nothing; the module stays loaded. */

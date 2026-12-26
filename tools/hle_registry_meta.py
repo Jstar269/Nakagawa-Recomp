@@ -2974,6 +2974,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "evidence": [
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-load-query, nostart-reload-loaded, nostart-reload-started, nostart-reload-after-unload)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-load-missing, mc-load-no-device, mc-load-empty-path, mc-load-no-colon, mc-load-opt-partition-9, mc-load-opt-position-9)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-003: mc-load-opt-size-0, mc-load-opt-size-16)",
             "uOFW src/kd/modulemgr/loadModule.c (the path is opened in the caller's context, then the device is asked whether a module may load)",
             "tests/native/hle_thread_selftest.c:test_guest_module_load_binding",
         ],
@@ -2985,6 +2986,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-start, nostart-start-twice)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-002: me-start-own, me-busy-stop, me-args-kernel)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-001: mc-start-again, mc-start-unloaded, mc-start-opt-stack-0x10, mc-start-opt-priority-5, mc-start-opt-priority-0x7f, mc-start-opt-partition-9)",
+            "docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-CALLS-003: mc-start-opt-size-0, mc-start-opt-size-16)",
             "docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)",
             "PSPAutotests tests/modules/startresult/startresult.expected (e37443a6, recorded on a PSP): module_start returning 0 answers the module id and writes status 0",
             "tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle",

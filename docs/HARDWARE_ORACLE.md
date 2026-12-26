@@ -2453,7 +2453,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   | --- | --- | --- | --- |
   | `PSP-HLE-THREAD-TIME-001` | case 240: `tt-wait-*`, `tt-cb-*`, `tt-dispatch-off`, `tt-interrupts-off`, `tt-alarm-handler`, `tt-libc-clock`, `tt-libc-time`, `tt-libc-second` | `tt-wait-timeout-1` left 1 of 1 µs, one reading; `tt-cache-*`; an ended thread in a handler; the plain form without dispatch | MEASURED (one run) |
   | `PSP-HLE-THREAD-TIME-002` | case 244, SDK 6.06 declared: `tt-wait-wakeup` and the other five rows with a waiter, `tt-libc-clock`, `tt-libc-time`, `tt-exit-*` | from which SDK version on; the wait type of the plain form and of other CB waits | MEASURED (one run) |
-  | `PSP-HLE-MODULE-CALLS-001` | case 241: `mc-id-no-module`, `mc-id-by-address`, `mc-unload-loaded`, `mc-load-opt-*`, `mc-start-*`, `mc-stop-*`, `mc-unload-*`, `mc-wrong-uid-*`, `mc-load-missing`, `mc-load-no-device`, `mc-load-empty-path`, `mc-load-no-colon`, `mc-load-garbage`, `mc-load-empty-file` | another SDK version (case 245) | MEASURED (one run) |
+  | `PSP-HLE-MODULE-CALLS-001` | case 241: `mc-id-no-module`, `mc-id-by-address`, `mc-unload-loaded`, `mc-load-opt-*`, `mc-start-*`, `mc-stop-*`, `mc-unload-*`, `mc-wrong-uid-*`, `mc-load-missing`, `mc-load-no-device`, `mc-load-empty-path`, `mc-load-no-colon`, `mc-load-garbage`, `mc-load-empty-file` | another SDK version, see the next row | MEASURED (one run) |
+  | `PSP-HLE-MODULE-CALLS-003` | case 245 (boot 450, 57 records and the done record, all PASS, no hang), SDK 6.06 declared: the rows of case 241 | from which SDK version on a wrong option size is refused | MEASURED (one run) |
 
   `sceKernelWaitThreadEndCB`:
 
@@ -2481,12 +2482,14 @@ One console is one data point; see §11. Nothing here closes issue #70
   | `sceKernelGetModuleIdByAddress` of 0, 4, `0x04000000`, `0x08000000`, `0x0c000000`, or a module's address with `0x40000000` | `0x8002012e` |
   | the same of `0x88000000`, `0xfffffffc`, or a module's address with `0x80000000` | `0x800200d3` |
   | load option position 9; partition 9 | `0x800200d8`; `0x80020132` |
-  | load option size 0 or 16 with no SDK version | loaded |
+  | load or start option of size 0 or 16 with no SDK version; with SDK 6.06 declared | loaded or started; `0x800201bc`, no status, and the module to start stays loaded |
   | start option stack `0x10`; priority 5 or `0x7f`; partition 9 | `0x80020194`; `0x80020193`; `0x80020132`; no status, the module stays loaded |
   | load of a missing file or folder, an empty path, a path with no device; an unknown device | `0x80010002`; `0x80020321` |
   | load of a file of 64 bytes `0x4e`; of an empty file | `0x80020148`; `0x80020130` |
 
-  Not modelled: the last row, and the cut-off files of case 243. The runtime doesn't read a file the title's manifest
+  With SDK 6.06 declared every other code of case 241 is the same.
+
+  Not modelled: the last row of the table, and the cut-off files of case 243. The runtime doesn't read a file the title's manifest
   does not declare: such a module is served by the host, whatever the file holds.
 
 - **PSP-3000 run of a module-result test program (2026-12-25)**: PSP-3000 on custom firmware 6.61, operator-declared

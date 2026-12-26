@@ -1281,6 +1281,11 @@ static uint32_t read_guest_module_option(uint32_t option, GuestModuleLoadOption 
     if (!option) return 0;
     if (!sr_guest_span_readable(option, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     uint32_t declared = MEM_R32(option);
+    /* A wrong size is refused with SDK 6.06 declared and taken with no SDK version
+     * (PSP-HLE-MODULE-CALLS-003 and -001 mc-load-opt-size-0, -16). The version from which on it is
+     * refused is not measured: the one that the start option has. */
+    if ((sr_sdkver_get(&g_sdk_version) & 0xffff0000u) >= 0x02080000u && declared != GUEST_MODULE_OPTION_BYTES)
+        return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
     uint32_t span = declared < GUEST_MODULE_OPTION_BYTES ? declared : GUEST_MODULE_OPTION_BYTES;
     if (span > 4u && !sr_guest_span_readable(option, span)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (span >= 8u) out->mpidtext = MEM_R32(option + 4u);
