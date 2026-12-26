@@ -146,8 +146,9 @@ static void ge_vertex(const MotionTapPrim *p, const GeMotionVtx *r, GeVtx *o) {
     } else {
         float inv_w = 1.0f / r->clip[3];
         float ndcz = r->clip[2] * inv_w, corner = (float)corner_rw_ref(r->clip[3]);
-        o->x = corner_ref(r->clip[0] * corner * p->viewport[0], p->viewport[3]) - p->offset[0];
-        o->y = corner_ref(r->clip[1] * corner * p->viewport[1], p->viewport[4]) - p->offset[1];
+        const float from_x = r->clip[0] * corner * p->viewport[0], from_y = r->clip[1] * corner * p->viewport[1];
+        o->x = corner_ref(from_x, p->viewport[3]) - p->offset[0];
+        o->y = corner_ref(from_y, p->viewport[4]) - p->offset[1];
         float sz = ndcz * p->viewport[2] + p->viewport[5];
         o->z = sz < 0.0f ? 0.0f : sz > 65535.0f ? 65535.0f : sz;
         o->rw = inv_w;

@@ -2334,7 +2334,7 @@ and not yet admitted under section 11.2: section 11.3.5 is its entry, and this s
   the CLUT unchanged; the setting idle at 1x; and the key off byte for byte: one scene drawn in an Ace run whose line has
   no `glyphs` key and in one with `glyphs=off` rebuilds and decodes nothing and has one picture hash (the device image and
   the frame the guest keeps), and with `glyphs=on` it draws rebuilt glyphs and another hash. An authentic run rebuilds
-  nothing either; its hash is another above 1x, because Enhanced filters finer there (section 11.1). `ace-selftest` checks the key: its values, that `glyphs=off` formats as the line without it, its place after
+  nothing either; its hash is the same at 1x and another above it, because Enhanced filters finer there (section 11.1). `ace-selftest` checks the key: its values, that `glyphs=off` formats as the line without it, its place after
   `ssaa` and `peak` and before `cull`, the stamp's line, the feature words, and the report when the renderer confirms it, names
   it unavailable or never starts; and it starts Ace Mode as a run does with `SR_GLYPHS=on` and checks that the
   process stops with exit 1 and the line that names `glyphs=on`. `gpu-glyph-mutant` removes the content check of a bound tile, keys the tiles on the

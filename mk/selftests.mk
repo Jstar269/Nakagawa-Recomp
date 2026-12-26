@@ -2584,7 +2584,8 @@ gpu-texscale-mutant: shader-verify $(RT_GE_O)
 # no guest byte changes. At render scale 1 the setting is idle. The key off is byte-identical: one scene drawn
 # in an Ace run whose line has no glyphs key and in one with glyphs=off rebuilds and decodes nothing and has one
 # picture hash; with glyphs=on it draws rebuilt glyphs and another hash, so the hash can tell. An authentic run rebuilds
-# nothing either; above 1x its picture is another, because Ace filters finer there (ge_gpu.c psp_exact). In an Ace run with the key off (`--glyphs off`) the sharp cell must fail, which shows it is
+# nothing either; above 1x its picture is another, because Ace filters finer there (ge_gpu.c psp_exact). At 1x an Ace run
+# with every option off must draw the authentic run's picture, bit for bit. In an Ace run with the key off (`--glyphs off`) the sharp cell must fail, which shows it is
 # not vacuous. Exit 77 (SKIP) without Vulkan.
 GPU_GLYPH_BUILD = $(CC) $(CFLAGS) -DSR_GPU_COHERENCE_SELFTEST -DSR_GPU_TEXSCALE_SELFTEST -DSR_GPU_GLYPH_SELFTEST \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" -ffunction-sections -fdata-sections $(LDFLAGS) $(LD_GC_SECTIONS) \
@@ -2614,6 +2615,16 @@ gpu-glyph-selftest: shader-verify $(RT_GE_O)
 	if [ -z "$$a" ] || [ -z "$$b" ] || [ "$$b" != "$$c" ]; then echo "FAIL gpu-glyph-selftest key-off: the picture differs (no key '$$b', glyphs=off '$$c'; authentic '$$a')"; exit 1; fi; \
 	if [ -z "$$d" ] || [ "$$d" = "$$b" ]; then echo "FAIL gpu-glyph-selftest key-on: glyphs=on draws the same picture ('$$d'): the hash cannot see the feature"; exit 1; fi; \
 	echo "PASS gpu-glyph-selftest key-off: the same picture with no glyphs key and with glyphs=off ($$b); glyphs=on differs ($$d)"
+	@for run in "authentic:--authentic" "absent:--scene-hash --glyphs absent"; do \
+		name=$${run%%:*}; args=$${run#*:}; rc=0; \
+		$(BUILD_DIR)/gpu_glyph_selftest.exe $$args --scale 1 > $(BUILD_DIR)/gpu_glyph_scene1_$$name.log 2>&1 || rc=$$?; \
+		if [ $$rc -eq 77 ]; then echo "SKIP gpu-texscale gpu-glyph-selftest scene $$name at 1x (exit 77; the reason is printed above)"; exit 0; \
+		elif [ $$rc -ne 0 ]; then cat $(BUILD_DIR)/gpu_glyph_scene1_$$name.log; echo "FAIL gpu-glyph-selftest scene $$name at 1x (exit $$rc)"; exit $$rc; fi; \
+	done; \
+	h() { grep -a '^GLYPH-SCENE-HASH ' $(BUILD_DIR)/gpu_glyph_scene1_$$1.log; }; \
+	a=$$(h authentic); b=$$(h absent); \
+	if [ -z "$$a" ] || [ "$$a" != "$$b" ]; then echo "FAIL gpu-glyph-selftest all off at 1x: an Ace run with every option off draws another picture ('$$b') than an authentic one ('$$a')"; exit 1; fi; \
+	echo "PASS gpu-glyph-selftest all off at 1x: an Ace run with every option off draws an authentic run's picture ($$a)"
 
 # gpu-glyph-mutant - the selftest above built with one guard removed per build, each of which must fail
 # the cell that names it: no entry-content check on a bound tile (rewrite), tiles keyed on the cache's sampled
