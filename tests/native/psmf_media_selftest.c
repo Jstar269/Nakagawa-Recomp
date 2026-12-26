@@ -6540,7 +6540,8 @@ static uint32_t s_sl_packets;
 static uint8_t s_sl_luma[SL_PICTURES][SL_MBS];   /* what each macroblock of each picture shows */
 static uint32_t s_sl_begin[SL_PICTURES];         /* the ring packet a picture begins in */
 static uint32_t s_sl_end[SL_PICTURES];           /* the ring packets up to its last byte */
-static int s_sl_ends_pack[SL_PICTURES];          /* its last byte ends a pack or the pack's pictures */
+static int s_sl_split;                           /* the pack that ends inside a start code between two
+                                                  * pictures of the first group, or 0 */
 
 static void sl_picture(int k, ByteOut *out) {
     static const uint8_t aud[6] = { 0, 0, 0, 1, 0x09, 0x10 };
@@ -6591,26 +6592,37 @@ static void sl_picture(int k, ByteOut *out) {
     emit_nal(out, g ? 0x41 : 0x65, &w);
 }
 
-/* `table`: 0 none, 1 right; 2 and 3: each size a hundred bytes too small or too big. */
-static void sl_build(int table) {
+static uint32_t sl_table_size(int table, uint32_t size) { return table == 2 ? size / 2u : table == 3 ? size * 2u : size; }
+
+/* `table`: 0 none, 1 right; 2 and 3: each size half or twice as big; 4: right, in a pack of its own.
+ * `filler`: so many bytes more in each group's first picture, in a filler data unit. */
+static void sl_build(int table, uint32_t filler) {
     static uint8_t es[SL_GROUP * 8192];
     static const uint8_t pack[14] = { 0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xf8 };
     uint32_t at = 0u;                   /* in s_sl_ps */
+    s_sl_split = 0;
     for (int first = 0; first < SL_PICTURES; first += SL_GROUP) {
         ByteOut o = { es, sizeof(es), 0u, 0 };
         uint32_t end[SL_GROUP], done = 0u;
         for (int i = 0; i < SL_GROUP; i++) {
             sl_picture(first + i, &o);
+            if (!i && filler) {
+                static const uint8_t head[4] = { 0, 0, 1, 0x0c };
+                bo_raw(&o, head, sizeof(head));
+                for (uint32_t n = 0; n < filler; n++) bo_byte(&o, 0xff);
+                bo_byte(&o, 0x80);
+            }
             end[i] = o.n;
         }
         CHECK(!o.overflow, "slow reader: a group fits its buffer");
+        if (table == -4) table = 4;
         for (int n = 0; done < o.n; n++) {
             uint8_t *p = s_sl_ps + at;
             uint32_t w = sizeof(pack);
             if (at + MPEG_PACKET_SIZE > SL_CAP) { CHECK(0, "slow reader: the movie fits its buffer"); return; }
             memset(p, 0, MPEG_PACKET_SIZE);
             memcpy(p, pack, sizeof(pack));
-            if (!n && table) {
+            if (!n && table > 0) {
                 uint8_t *t = p + w;
                 be32_at(t, 0x1bfu);
                 t[5] = (uint8_t)(18u + 4u * SL_GROUP);
@@ -6619,8 +6631,15 @@ static void sl_build(int table) {
                 t[21] = (uint8_t)(2u + 4u * SL_GROUP);
                 t[23] = SL_GROUP;
                 for (int i = 0; i < SL_GROUP; i++)
-                    be32_at(t + 24 + 4 * i, (end[i] - (i ? end[i - 1] : 0u) + (table == 2 ? 0u - 100u : table == 3 ? 100u : 0u)) | (i + 1 < SL_GROUP ? 0x00800000u : 0u));
+                    be32_at(t + 24 + 4 * i, sl_table_size(table, end[i] - (i ? end[i - 1] : 0u)) | (i + 1 < SL_GROUP ? 0x00800000u : 0u));
                 w += 24u + 4u * SL_GROUP;
+            }
+            if (!n && table == 4) {
+                put_padding_packet(p + w, MPEG_PACKET_SIZE - w);
+                at += MPEG_PACKET_SIZE;
+                n = -1;                 /* the pictures begin in the next pack, as the group's first */
+                table = -4;
+                continue;
             }
             const uint32_t opt = n ? 0u : 5u;
             uint32_t len = MPEG_PACKET_SIZE - w - 9u - opt;
@@ -6640,10 +6659,8 @@ static void sl_build(int table) {
             for (int i = 0; i < SL_GROUP; i++) {
                 const uint32_t begin = i ? end[i - 1] : 0u;
                 if (begin >= done && begin < done + len) s_sl_begin[first + i] = at / MPEG_PACKET_SIZE;
-                if (end[i] > done && end[i] <= done + len) {
-                    s_sl_end[first + i] = at / MPEG_PACKET_SIZE + 1u;
-                    s_sl_ends_pack[first + i] = end[i] == done + len;
-                }
+                if (end[i] > done && end[i] <= done + len) s_sl_end[first + i] = at / MPEG_PACKET_SIZE + 1u;
+                if (i && begin + 2u == done + len && !first) s_sl_split = (int)(at / MPEG_PACKET_SIZE + 1u);
             }
             done += len;
             at += MPEG_PACKET_SIZE;
@@ -6685,6 +6702,8 @@ typedef struct {
 enum { SL_SEEN = 4 * SL_PICTURES };
 static int s_sl_seen[SL_SEEN], s_sl_shown;       /* the picture shown, or -1 when it is none of them */
 static int s_sl_early_end, s_sl_refused;
+static int s_sl_at_once, s_sl_at_stop;           /* units taken when the reader first has nothing, and the
+                                                  * pictures shown up to a stop then */
 static int s_sl_stops;                           /* sceMpegAvcDecodeStopYCbCr during a late read */
 static uint32_t s_sl_file, s_sl_short;           /* packets served over all plays; the next cut */
 static const SlRun *s_sl_run;
@@ -6765,6 +6784,7 @@ static void sl_poll(uint32_t avc, uint32_t ms) {
 static Mpeg *sl_play(const SlRun *run, uint32_t *avc_out) {
     s_sl_run = run;
     s_sl_file = s_sl_shown = s_sl_early_end = s_sl_refused = 0;
+    s_sl_at_once = s_sl_at_stop = -1;
     s_sl_short = run->every ? run->every : run->cut ? run->cut : UINT32_MAX;
     (void)sr_h264_select_backend_object(run->holds ? &s_sl_backend : s_sp_platform);
     memset(SR_HOST(EF_HDR), 0, 2048u);
@@ -6790,11 +6810,14 @@ static Mpeg *sl_play(const SlRun *run, uint32_t *avc_out) {
         if (!ctx || ctx->h264 < 0) return NULL;
         sl_drain(avc);
         if (s_sl_file == s_sl_short) {
+            sl_poll(avc, 16u);          /* asks twice, as a player that knows the length has to */
+            s_sl_at_once = ctx->h264Units;
             sl_poll(avc, run->stall_ms);
             if (s_sl_stops) {
                 MEM_W32(EF_INIT, 0u);
                 s_sl_refused |= guest_mpeg_import(NID_STOP_YCBCR, EF_DESC, EF_YCPTR, EF_INIT, 0u, 0u) != 0u;
                 if (MEM_R32(EF_INIT) == 1u) sl_show(0);
+                s_sl_at_stop = s_sl_shown;
             }
             s_sl_early_end |= ctx->streamEnded;
             s_sl_short = run->every ? s_sl_short + run->every : UINT32_MAX;
@@ -6819,6 +6842,12 @@ static int sl_end(Mpeg *ctx, uint32_t avc) {
            guest_mpeg_import(NID_MPEG_RINGBUFFER_AVAIL, EF_RING, 0u, 0u, 0u, 0u) == 32u;
 }
 
+/* The pictures of the movie that are whole in its first `packets` packets. */
+static int sl_whole_in(uint32_t packets) {
+    int pictures = 0;
+    while (pictures < SL_PICTURES && s_sl_end[pictures] <= packets) pictures++;
+    return pictures;
+}
 /* The pictures shown are the first `n` of the movie's plays, each once, in order and right. */
 static int sl_all_right(int n) {
     int right = s_sl_shown == n;
@@ -6862,7 +6891,7 @@ static void test_mpeg_slow_reader(void) {
     const char *before = sr_h264_selected_backend();
     uint32_t avc = 0u;
     for (int table = 0; table < 2; table++) {
-        sl_build(table);
+        sl_build(table, 0u);
         CHECK(s_sl_packets > 3u * SL_PICTURES / 2u, "slow reader: the pictures run over several packets");
         for (int kind = 0; kind < 5; kind++) {
             SlRun run = {0};
@@ -6880,13 +6909,17 @@ static void test_mpeg_slow_reader(void) {
                     const int over = ctx && sl_end(ctx, avc);
                     const int whole = !cut || (table && !late);
                     checks++;
-                    if (!over || !(whole ? sl_all_right(SL_PICTURES) && !s_sl_early_end
-                                         : cut > s_sl_begin[SL_PICTURES - SL_GROUP] || sl_goes_on()))
+                    /* With the table each whole picture comes at once; and a decoder that holds none back
+                     * gives a picture for every unit, whatever was cut off. */
+                    if (!over || (cut && table && s_sl_at_once != sl_whole_in(cut)) ||
+                        (table && !run.holds && s_sl_shown != SL_PICTURES) ||
+                        !(whole ? sl_all_right(SL_PICTURES) && !s_sl_early_end
+                                : cut > s_sl_begin[SL_PICTURES - SL_GROUP] || sl_goes_on()))
                         sl_report(late ? "later than the wait" : "a late read", &run);
                     mpeg_finish();
                 }
             }
-            run.stall_ms = 100u;
+            run.stall_ms = 400u;
             run.cut = 0u;
             run.every = 7u;
             Mpeg *ctx = sl_play(&run, &avc);
@@ -6896,8 +6929,7 @@ static void test_mpeg_slow_reader(void) {
             run.every = 0u;
             /* The file stops here: the pictures before are right, and the movie ends. */
             for (uint32_t packets = 1u; packets < s_sl_packets; packets++) {
-                int pictures = 0;
-                while (pictures < SL_PICTURES && s_sl_end[pictures] <= packets) pictures++;
+                const int pictures = sl_whole_in(packets);
                 run.packets = packets;
                 ctx = sl_play(&run, &avc);
                 const int over = ctx && sl_end(ctx, avc);
@@ -6923,7 +6955,8 @@ static void test_mpeg_slow_reader(void) {
                 Mpeg *stopped = sl_play(&stop, &avc);
                 s_sl_stops = 0;
                 checks++;
-                if (!stopped || !sl_end(stopped, avc) || !sl_goes_on()) sl_report("a stop while it is late", &stop);
+                if (!stopped || !sl_end(stopped, avc) || !sl_goes_on() ||
+                    (table && s_sl_at_stop != sl_whole_in(stop.cut))) sl_report("a stop while it is late", &stop);
                 mpeg_finish();
             }
         }
@@ -6937,10 +6970,44 @@ static void test_mpeg_slow_reader(void) {
         if (!ctx || !sl_end(ctx, avc) || !sl_all_right(3 * SL_PICTURES)) sl_report("a loop", &loop);
         mpeg_finish();
     }
+    /* The table in a pack of its own, so a read can end after it and before the pictures. */
+    sl_build(4, 0u);
+    for (uint32_t cut = 1u; cut < s_sl_packets; cut++) {
+        SlRun run = {0};
+        run.table = 4;
+        run.plays = 1;
+        run.packets = s_sl_packets;
+        run.cut = cut;
+        run.stall_ms = 500u;
+        Mpeg *ctx = sl_play(&run, &avc);
+        checks++;
+        if (!ctx || !sl_end(ctx, avc) || !sl_all_right(SL_PICTURES) || s_sl_early_end) sl_report("a table alone", &run);
+        mpeg_finish();
+    }
+    /* A pack that ends two bytes into a delimiter's start code: those bytes are no picture, whether the
+     * rest comes in time, too late or never. */
+    for (uint32_t filler = 1u; filler < 4096u; filler++) {
+        sl_build(1, filler);
+        if (s_sl_split) break;
+    }
+    CHECK(s_sl_split, "slow reader: a pack ends inside a start code");
+    for (int late = 0; late < 3 && s_sl_split; late++) {
+        SlRun run = {0};
+        run.table = 1;
+        run.plays = 1;
+        run.packets = late == 2 ? (uint32_t)s_sl_split : s_sl_packets;
+        run.cut = late == 2 ? 0u : (uint32_t)s_sl_split;
+        run.stall_ms = late ? 3000u : 500u;
+        const int n = late == 2 ? sl_whole_in(run.packets) : SL_PICTURES;
+        Mpeg *ctx = sl_play(&run, &avc);
+        checks++;
+        if (!ctx || !sl_end(ctx, avc) || !(late == 1 ? sl_goes_on() : sl_all_right(n))) sl_report("inside a start code", &run);
+        mpeg_finish();
+    }
     /* A table that is wrong spoils pictures at a late read, but the movie goes on and ends. */
     for (int table = 2; table < 4; table++) {
         SlRun run = {0};
-        sl_build(table);
+        sl_build(table, 0u);
         run.table = table;
         run.plays = 1;
         run.packets = s_sl_packets;

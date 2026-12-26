@@ -2292,9 +2292,7 @@ uint32_t mpeg_avc_decode_stop_ycbcr(uint32_t mpegAddr, uint32_t bufPtr, uint32_t
     if (!got && ctx->h264Init && ctx->h264 >= 0) {
         SrH264FrameTarget target;
         ycbcr_scratch_target(&target);
-        /* A feed that ran short and waits (mpeg_feed_waits) after its last whole unit went out is over
-         * for a game that stops here: the decoder is drained, and a later put opens the feed again. */
-        if (ctx->feedWaits && sr_h264_open_unit(ctx->h264) == SR_PSMF_UNIT_NONE) ctx->streamEnded = 1;
+    pull:
         while (sr_h264_frame_ex(ctx->h264, ctx->streamEnded, &target, &info) > 0) {
             ctx->h264Frames++;
             if (ctx->ycbcrStale > 0) {   /* a unit taken before an earlier stop or flush */
@@ -2304,6 +2302,14 @@ uint32_t mpeg_avc_decode_stop_ycbcr(uint32_t mpegAddr, uint32_t bufPtr, uint32_t
             }
             got = 1;
             break;
+        }
+        /* A feed that ran short and waits (mpeg_feed_waits) is over for a game that stops here, when the
+         * decoder holds a picture back until it is drained. A later put opens the feed again. Every whole
+         * unit is out, so what the ring still holds is one that was cut off. */
+        if (!got && ctx->feedWaits && !ctx->streamEnded && ctx->h264Frames < ctx->h264Units) {
+            ctx->streamEnded = 1;
+            if (ctx->ringAddr && sr_guest_span_writable(ctx->ringAddr, RB_BYTES)) rb_set(ctx->ringAddr, RB_packetsAvail, 0u);
+            goto pull;
         }
     }
 #endif

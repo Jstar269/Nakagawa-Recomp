@@ -598,9 +598,9 @@ static int drain_track(SrPsmfProducer *p, SrPsmfAuKind kind) {
     Track *t = &p->track[kind];
     AuQueue *q = &p->queue[kind];
     if (kind != SR_PSMF_AU_VIDEO || track_len(t) == 0 || q->count >= SR_PSMF_QUEUE_DEPTH) return 0;
-    /* The rest of a unit an earlier end cut off, or a few bytes cut off inside a start code, are no
-     * unit: a decoder refuses one without a start code for good. */
-    if (p->video_skip_rest || (p->video_seen_aud && find_nal(track_ptr(t), track_len(t), 0u, 0u, 31u) == track_len(t))) {
+    /* The rest of a unit that was closed without a delimiter is no unit: a decoder refuses one without a
+     * start code for good. */
+    if (p->video_skip_rest) {
         p->stats.video_cut_bytes += track_len(t);
         track_consume(t, track_len(t));
         return 0;
