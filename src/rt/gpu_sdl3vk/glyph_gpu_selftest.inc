@@ -416,6 +416,59 @@ static int gst_cell_abutting_edge(void) {
     return 1;
 }
 
+/* A letter between two pixels (#5937). One cut by its box starts half a texel into its cell, so its pixels' texels
+ * are the cell's: it draws the rebuilt tile on those pixels and nothing beside them. Its quad lay half a pixel
+ * further, and drew a line of the letter beside it in the page, whose tile abuts. One that starts on the cell's
+ * edge samples half a texel outside it: no tile fits, and it stays the game's own picture. */
+static int gst_cell_between(void) {
+    enum { X = 10, Y = 20, X2 = 60 };
+    static uint32_t page[GST_W * GST_H], tile[GST_CW * 6 * GST_CH * 6];
+    gst_reset();
+    gst_page(page, 0, 1, 0x00FFFFFFu);
+    for (int y = 0; y < GST_CH; y++) {   /* glyph B in the cell right after A's, with ink in its first column */
+        uint32_t *row = page + y * GST_W;
+        memmove(row + GST_CW, row + 16, GST_CW * sizeof(*row));
+        for (int x = 2 * GST_CW; x < 16 + GST_CW; x++) row[x] = 0x00123456u;
+        if (y >= 3 && y < 11) row[GST_CW] = 0x80FFFFFFu;
+    }
+    gst_put(GST_PAGE, page);
+    gst_state(GST_PAGE, GST_W, GST_H);
+    if (nk_glyph_rebuild(page, GST_W, GST_H, 0, 0, GST_CW, GST_CH, s_scale, tile) != NK_GLYPH_OK)
+        return gst_fail("between", "the synthetic glyph does not rebuild");
+    xst_clear_fb();
+    int ok = gst_cell(GST_CW, 100.0f, Y);   /* B's tile is there before A is drawn */
+    const uint64_t bound0 = s_cnt_gl_bound;
+    ok = ok && gst_sprite(X + 0.5f, Y + 0.5f, GST_CW, GST_CH, 0.5f, 0.5f, GST_CW + 0.5f, GST_CH + 0.5f);
+    const uint64_t bound = s_cnt_gl_bound - bound0;
+    ok = ok && gst_cell(0, X2 + 0.5f, Y);
+    const uint64_t bound_edge = s_cnt_gl_bound - bound0 - bound;
+    uint32_t *dev = ok ? gst_device() : NULL;
+    const int was = s_glyphs;
+    s_glyphs = 0;
+    xst_clear_fb();
+    ok = dev && gst_cell(0, X2 + 0.5f, Y);
+    uint32_t *plain = ok ? gst_device() : NULL;
+    s_glyphs = was;
+    if (!plain) { free(dev); return gst_fail("between", "draw or readback failed"); }
+    const int off = gst_off_tile(dev, X, Y, GST_CW, GST_CH, tile), s = s_scale;
+    int stray = 0;   /* device pixels drawn in the ring of one guest pixel around the letter */
+    for (int y = (Y - 1) * s; y < (Y + GST_CH + 1) * s; y++)
+        for (int x = (X - 1) * s; x < (X + GST_CW + 1) * s; x++)
+            if (x < X * s || x >= (X + GST_CW) * s || y < Y * s || y >= (Y + GST_CH) * s)
+                stray += GST_ALPHA(dev[(size_t)y * SCL_W + (size_t)x]) != 0;
+    const int moved = gst_diff_region(dev, plain, X2 - 1, Y - 1, GST_CW + 3, GST_CH + 2);
+    free(dev); free(plain);
+    if (bound != 1u || bound_edge != 0u)
+        return gst_fail("between", "%llu cut letters and %llu whole ones bound a tile (want 1, 0)",
+                        (unsigned long long)bound, (unsigned long long)bound_edge);
+    if (off || stray || moved)
+        return gst_fail("between", "scale %d: %d device pixels of the cut letter are not its tile, %d are drawn beside "
+                        "it, and %d of the whole letter changed", s, off, stray, moved);
+    printf("gpu glyph selftest: PASS %-12s scale %d: a cut letter at a half pixel is its tile with nothing beside it\n",
+           "between", s);
+    return 1;
+}
+
 /* A cell the guest rewrites and then writes back (blinking text, a double-buffered font page): a sync while the
  * cell held the other glyph marks its tile stale, and once the page holds the first glyph again the draw must bind
  * a tile of those texels, never stay on the game's own picture for the rest of the entry's life. */
@@ -737,7 +790,7 @@ int gegpu_glyph_selftest(void) {
         return gst_cell_sharp();
     }
     int ok = gst_cell_pool() && gst_cell_sharp() && gst_cell_refuse() && gst_cell_color_test() && gst_cell_rewrite() && gst_cell_rewrite_gap() &&
-             gst_cell_rewrite_back() && gst_cell_abutting_edge() && gst_cell_gradient() &&
+             gst_cell_rewrite_back() && gst_cell_abutting_edge() && gst_cell_between() && gst_cell_gradient() &&
              gst_cell_cap() && gst_cell_live_scale();
     if (ok) {
         /* No guest byte moved: the page and the CLUT are what the CPU left. */

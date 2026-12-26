@@ -1109,13 +1109,9 @@ class LiveManifestTests(unittest.TestCase):
         ):
             self.assertIn(needle, tls)
 
-        # Listed by a MEASURED record but left unreviewed: the runtime's sceKernelTotalFreeMemSize
-        # subtracts a 0x100 tail per partition block slot ever used, so where a call opens a new
-        # slot it does not reproduce the published falls (0x200 for two 0x100 brackets, 0 at
-        # cleanup; h_CreateTlspl's limitation says so too), and the HARDWARE_ORACLE.md rows of
+        # Listed by a MEASURED record but left unreviewed: the HARDWARE_ORACLE.md rows of
         # PSP-DISPLAY-004 publish no sceDisplayGetCurrentHcount word.
         for nid, handler, name, record_id in (
-            (0xF919F628, "h_TotalFreeMemSize", "sceKernelTotalFreeMemSize", "PSP-SAFE-SCALAR-001"),
             (0x773DD3A3, "h_DisplayGetCurrentHcount", "sceDisplayGetCurrentHcount", "PSP-DISPLAY-004"),
         ):
             with self.subTest(left=handler):
@@ -3353,6 +3349,7 @@ class EvidenceTierTests(unittest.TestCase):
                 "PSP-KERNEL-STATUS-001",
                 "PSP-LLSC-001",
                 "PSP-MODULE-START-001", "PSP-MUTEX-001", "PSP-REGISTRY-001", "PSP-SAFE-SCALAR-001", "PSP-SAS-002", "PSP-SAS-003",
+                "PSP-SAS-005", "PSP-SAS-006",
                 "PSP-SMOKE-001", "PSP-SYSTEM-001",
                 "PSP-THREAD-003", "PSP-THREAD-EXIT-001", "PSP-TRACE-001", "PSP-TRANSPORT-001",
                 "PSP-UMDIO-001", "PSP-VFPU-BASICARITH-001", "PSP-VFPU-CCCMOV-001", "PSP-VFPU-CMP-001",

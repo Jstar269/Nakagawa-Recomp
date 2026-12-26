@@ -1952,6 +1952,12 @@ bool player_app_logs_dir(char *out, size_t out_size);
  * saves and the disc copy only when `also` names them (PLAYER_REMOVE_ALSO_*).
  * Every folder is checked again just before it goes. On failure the library
  * entry stays and error says what was left; the rest may already be deleted.
+ * The saves go together or not at all (#4947): they move aside first, to a
+ * ".<name>-remove-<stamp>" folder on the same disk and outside every folder
+ * a removal deletes, and one that cannot move sends the others back and stops
+ * the removal before anything is deleted. So does a backup that no longer
+ * finds the saves the removal saw (#4946).
+ * Then error names any save that could not go back, or could not be deleted.
  * With the saves on a READY shared stick (PlayerSavesPlace), the game's units are backed up
  * first and only its own are deleted, under the stick lock; the old per-game folder stays.
  * On success, error and library_notice confirm removal. They report both the game's shared
@@ -2081,6 +2087,12 @@ void player_saves_test_fail_renames_from(unsigned nth);
 /* The same for the folder syncs the saves code makes (not nk_zip's own): the nth from now
    fails, as a folder that cannot be put on the disk would; 0 turns it off. */
 void player_saves_test_fail_sync_dir(unsigned nth);
+/* The same for the deletes of the saves Remove from library moved aside (#4947): the nth from
+   now fails and deletes nothing, as a file another program holds would; 0 turns it off. */
+void player_saves_test_fail_remove(unsigned nth);
+/* Called with the folder at the start of every backup, before the writer looks at it, so a test
+   can change the saves between an action's own look at them and the backup (#4946). */
+extern void (*g_player_saves_test_before_backup)(const char *folder);
 #endif
 
 struct NkKeystore;
@@ -2164,7 +2176,8 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
 size_t player_app_list_save_backups(const PlayerApp *app, int game_index, PlayerSaveBackup *out,
                                     size_t cap, size_t *out_total);
 /* Restores one of the title's backups. The archive is checked whole first (nk_zip.h); the
- * current saves are backed up (BEFORE_RESTORE); the backup goes into a new folder beside the
+ * current saves are backed up (BEFORE_RESTORE), and a restore over saves that the backup then
+ * does not find stops (#4946); the backup goes into a new folder beside the
  * save folder; only then is the save folder renamed to "<folder>-backup-<stamp>" (its path
  * in `kept`, empty when there were no saves) and the new one put in its place. Any failure
  * before that swap deletes the new folder and leaves the saves as they were; a failed swap
@@ -2182,6 +2195,8 @@ PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
  * title's PSP/SAVEDATA. A save of that name already there is replaced only when `replace`
  * is true, after a backup (BEFORE_ADD); otherwise EXISTS and nothing changes. `added` gets
  * the save's folder name. On DONE, error may hold a note about something left behind.
+ * A save whose PARAM.SFO marks it encrypted or cannot be read is refused (FAILED) before any
+ * question and any copy (#2577): the runtime cannot load it, nor lets the game save over it.
  * On the shared stick a name that begins with none of the game's names returns ASK_NAME, and
  * nothing changes, unless `other_name` is true (the user said yes); a save of that name that is
  * another game's or shared is refused (FAILED); the save it replaces moves to Kept copies. */
@@ -3686,7 +3701,8 @@ bool player_source_root_from_cli(const char *cli, char *out, size_t out_size);
 /* The same check run now, on this thread, for one game of the library: an older Nakagawa
    built the package the game selects at this moment. --prepare asks it for each package
    it is about to keep, so a new release builds each again on its own age. Nothing is shown
-   or saved, but this player's own identity, once hashed, is kept for the next call. */
+   or saved, but this player's own identity, once hashed, is kept for the next call. The first
+   call can take seconds, so no launcher page calls it (#4820). */
 bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game);
 
 bool player_app_game_is_outdated(const PlayerApp *app, const GameRecord *game);
