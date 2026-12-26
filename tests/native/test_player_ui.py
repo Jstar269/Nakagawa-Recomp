@@ -12715,7 +12715,7 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn((key, "Beta / unofficial"), badges, stdout)
         self.assertNotIn((key, "Your disc"), badges)
 
-    QUIT_FROM_LIBRARY = ("KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN")
+    QUIT_FROM_LIBRARY = ("KEY_ESCAPE", "WAIT_MS=100", "KEY_RIGHT", FINAL_WAIT, "KEY_RETURN")
 
     def test_quit_from_library_runs_through_sdl_event_loop(self) -> None:
         run, trail, quit = self.leave_run(*self.QUIT_FROM_LIBRARY)
