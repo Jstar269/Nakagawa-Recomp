@@ -1931,6 +1931,16 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   The values are listed under [PSP-SAS-007 capture 2026-12-26](#psp-sas-007-capture-2026-12-26).
 
+- **PSP-3000 single-case run of `at3-calls` (night of 2026-12-25 to 26 UTC)**: one PSP-3000, game context, one launch on
+  boot 386. `at3-calls` (case 222, `run_at3_calls` in `tests/fixtures/psp_oracle/probe.c`) at `b375f7430bfb`: complete,
+  227 of 227 records, all PASS. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-AT3-004` | `at3-calls-*` (boot 386) | ATRAC3plus tracks; mono tracks; the halfway, second-buffer and seek calls; a loop count above 1 on a stream; another console | MEASURED: 227 of 227 records |
+
+  The values are listed under [PSP-AT3-004 capture 2026-12-26](#psp-at3-004-capture-2026-12-26).
+
 - **PSP-3000 single-case run of `sas-mix` (2026-11-12 UTC)**: one PSP-3000, game context (entered from the XMB by one `nkctl --owner-present game-context` soft reset, the owner at the console), one launch on its own boot (boot 197) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware identity: console
   PSP-3000; system software 6.61 (operator-declared; `flash0:/vsh/etc/version.txt` read `release:6.61:` on
   2026-11-10); PSPLink `pspver` printed `0x06060110` ("6.6.1") in the game context on this boot, which the runner
@@ -4623,6 +4633,9 @@ not expected PSP values.
 | `sas-key` | `PSP-SAS-005` | `MEASURED` (2026-12-25, PSP-3000, boot 374, game context, `972c8d53f`; 13 of 13 records, acceptance-eligible) | #5651: what a SAS voice does when its sound is set while its key is down. See [PSP-SAS-005 capture 2026-12-25](#psp-sas-005-capture-2026-12-25). |
 | `sas-next` | `PSP-SAS-006` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 376, game context, `3cac63e9f808`; 12 of 12 records, acceptance-eligible) | #5651, #6062: what comes after a VAG set over a playing VAG: the first sound plays on to its end or round its loop, and the next key-on starts the new one. See [PSP-SAS-006 capture 2026-12-26](#psp-sas-006-capture-2026-12-26). |
 | `sas-off` | `PSP-SAS-007` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 380, game context, `8de513651dc8`; 8 of 8 records, acceptance-eligible) | #5651: a key-off on a voice that was never keyed on, that a PCM sound stopped, that is in its release, that is paused, or that has no sound: refused with `0x80420016`, and the voice goes on as it was. See [PSP-SAS-007 capture 2026-12-26](#psp-sas-007-capture-2026-12-26). |
+| `sas-rest` | `PSP-SAS-008` | `NOT_RUN` | #6094, #5864: SAS noise at ten roughness values, pause, pitch limits, a click through the nine effect types, and argument limits; no hardware result is claimed. |
+| `at3-calls` | `PSP-AT3-004` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 386, game context, `b375f7430bfb`; 227 of 227 records, all PASS) | #6094: the sceAtrac calls a game streams and loops with, and `sceAtracReinit`. See [PSP-AT3-004 capture 2026-12-26](#psp-at3-004-capture-2026-12-26). |
+| `audio-chan` | `PSP-HLE-AUDIO-CHAN-001` | `NOT_RUN` | #6094: format, volume and length changes of a regular audio channel; no hardware result is claimed. |
 | `vcodec-words` | `PSP-VCODEC-001` | `NOT_RUN` | Built Media Engine boundary-word cells over synthetic AVC access units; no hardware result is claimed. |
 | `hle-self-stop-unload` | `PSP-HLE-SELFSTOP-001` | `MEASURED` (2026-11-08, PSP-3000, boot 165, `935f225d`; 6 records) | #341: sceKernelSelfStopUnloadModule from a helper PRX's own thread: the call does not return, module_stop runs once and the module is unloaded. |
 | `hle-module-nostart` | `PSP-HLE-MODULE-NOSTART-001` | `MEASURED` (2026-12-08, PSP-3000 6.61 measurement, boot 302, XMB context, `ef9efd3df`; 18 records and the done record, all PASS) | #3939: modules with no `module_start` (one with no `module_stop` either, one with a library export, one with only a `module_stop`): the start returns the UID, an unload of a started module is refused with `0x80020138` until it is stopped, a stop returns 0, a second start returns `0x80020001`, and a second load of a loaded module succeeds. |
@@ -4999,6 +5012,30 @@ key-off returned 0, and so did `__sceSasCore` and the resume of the paused voice
   PSP-SAS-005 has it for a sound that is set then.
 - *The first sample* comes 33 samples after the key-on, as in PSP-SAS-005 and PSP-SAS-006. In `release` the old sound is
   heard before it. The runtime starts a sound without that delay (#1296); every other recorded word is the runtime's.
+
+### PSP-AT3-004 capture 2026-12-26
+
+`at3-calls` (case 222, `run_at3_calls` in `tests/fixtures/psp_oracle/probe.c`) sends the sceAtrac calls a game streams and
+loops with to ATRAC3 tracks built in RAM: two channels, 304-byte frames, synthetic sound (#6094). The run itself is
+described above, under "PSP-3000 single-case run of `at3-calls`".
+
+| Question | Answer |
+| --- | --- |
+| ids without a `sceAtracReinit` | ATRAC3plus 0 and 1, ATRAC3 2 and 3; a third of either `0x80630003`; codecs 0, `0x1002` and -1 `0x80630004` |
+| an id without data | `0x80630010` to GetRemainFrame, GetNextSample, GetStreamDataInfo, AddStreamData, SetLoopNum, GetNextDecodePosition, GetLoopStatus and DecodeData; no output word is written; the release returns 0 |
+| ids -1 and 6 | `0x80630005` to every call |
+| `sceAtracSetData` on an 8-frame track | 0 and 16 bytes, the header, and the header with 303, 304 or 608 bytes: `0x80630011`; with 912 bytes (three frames) and the whole track: 0; zeros: `0x80630006`; on an ATRAC3plus id: `0x80630007`; again on the same id after a decode: 0, the position 0 |
+| `sceAtracSetLoopNum(0)` on a track without a loop | `0x80630021` |
+| after the call that sets the end flag | DecodeData `0x80630024`, 0 samples, end flag 1, the remaining frames not written; GetNextSample 0; GetNextDecodePosition `0x80630024` |
+| an empty buffer with data still to come | DecodeData `0x80630023`, 0 samples, end flag 0, the remaining frames not written |
+| `sceAtracGetLoopStatus` | status 1 for a track with a loop until the position has gone past the loop's end on the last pass, then 0 |
+| a stream of 24 frames in a buffer of 8, looping from 5120 to 20479 of 22000 samples, one loop, no second buffer | DecodeData `0x80630012` each time; no output word is written and nothing moves |
+| `sceAtracAddStreamData` | one byte more than asked for: `0x80630018`; 0 bytes, one byte or the rest: 0 |
+| `sceAtracReinit(ATRAC3, ATRAC3plus)` | (1, 1), (6, 0), (0, 3), (4, 1), (0, 0) and (2, 2) return 0 and leave that many ids; (8, 0) returns `0x80000022` and leaves 6 ATRAC3 ids; (-1, 1) returns 0 and leaves none; with an id in use `0x80000021` |
+
+The offsets, writable bytes and positions of the four ways to play a track are in
+`tests/native/hle_thread_selftest.c` (`test_at3_calls_psp_at3_004`), 65 of the records word for word; the runtime gives
+the same. The hashes of the samples are not compared with the runtime's.
 
 ### PSP-SAS-003 extension capture 2026-11-26
 
