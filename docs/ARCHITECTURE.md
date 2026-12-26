@@ -1125,8 +1125,8 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | VTimers, VBLANK handlers | `s_vtimers`, `src/rt/hle.c`; `g_vbl`, `src/rt/hle_kernel_interrupt.c` | held (`VTIM`, `INTR`) |
 | System modules loaded with `sceUtilityLoad...Module` | `s_utility_module_loaded` and `s_utility_usb_loaded`, `src/rt/hle_utility.c` | held (`UTIL`) |
 | Loaded modules, their images, where their code is bound, export and variable links | `s_loaded_modules`, `s_prx_images`, `s_late_imports`, `s_var_exports` and `s_var_links`, `src/rt/hle.c`; `s_module_bindings`, `src/rt/guest_interp.c` | held (`MODL`) |
-| Open files of the disc with position and asynchronous request, working folders, assigned names, Memory Stick callbacks, the disc drive's state and callback | `s_fds`, `s_io_cwds` and `s_memstick_callbacks`, `src/rt/hle.c`; `s_io_aliases`, `src/rt/hle_io.c`; `s_umd_drive_stat`, `src/rt/hle_umd.c` | held (`FILE`, `UMD`); each open file is looked up again on the disc |
-| An open Memory Stick, font, archive or encrypted (PGD) file, an open folder listing, a disc read on the host worker | `Fd.host` and `Fd.pgd`, `src/rt/hle_internal.h`; `s_dirfds`, `src/rt/hle.c`; `s_io_disc_fetches`, `src/rt/hle_io.c` | refused by the file's name while it is open |
+| Open files of the disc and `flash0:` font files with position and asynchronous request, working folders, assigned names, Memory Stick callbacks, the disc drive's state and callback | `s_fds`, `s_io_cwds` and `s_memstick_callbacks`, `src/rt/hle.c`; `s_io_aliases`, `src/rt/hle_io.c`; `s_umd_drive_stat`, `src/rt/hle_umd.c` | held (`FILE`, `UMD`); each open file is looked up again on the disc or among the installed fonts, and an open font's bytes have to be the same (SHA-256) |
+| An open Memory Stick, archive or encrypted (PGD) file, an open folder listing, a disc read on the host worker | `Fd.host` and `Fd.pgd`, `src/rt/hle_internal.h`; `s_dirfds`, `src/rt/hle.c`; `s_io_disc_fetches`, `src/rt/hle_io.c` | refused by the file's name while it is open |
 | Display: scanout, pending latch, VCOUNT | `s_display_active`, `src/rt/hle_display.c:60`; `s_vcount`, `src/rt/hle_route.c:1751` | held (`DISP`) |
 | GE registers, matrices, palette memory, the ends of the scissor and the drawing region as written, immediate-mode window, depth surface | `ge`, `src/rt/ge.c:211`; `s_ge_command`, `:220`; `s_scissor_end` and `s_region_end`, `src/rt/ge.c`; `s_zbuf`, `:1140`; `s_imm_win`, `:8508` | held (`GE`), software renderer only |
 | GE list queue and callbacks | `s_ge_lists`, `src/rt/hle_route.c:2758`; `s_ge_cb`, `:2247` | held (`GELQ`) with no list in flight; a live list is refused |
@@ -1139,7 +1139,8 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | On-screen keyboard | `s_session`, `src/rt/osk_overlay.c` | refused |
 | Calendar (RTC); the clocks asked for, power callbacks and locks | `s_rtc_epoch_tick`, `src/rt/hle.c`; `s_pll_freq` and `s_power_cb_slots`, `src/rt/hle_power.c` | held (`RTC`, `POWR`); a load in another time zone is refused |
 | Font libraries and open fonts, the game's own with their bytes | `s_fontlibs` and `s_fonts`, `src/rt/hle_font.c` | held (`FONT`); a load with other system fonts installed is refused |
-| Network, registry, DRM | `s_adhocctl`, `src/rt/hle_network.c:784`; `s_sreg_nodes`, `src/rt/hle.c:1489`; `s_npdrm_licensee_key`, `src/rt/hle_npdrm.c:24` | refused |
+| The system registry: the program's handles, and a SHA-256 of its entries' order and names; language and button of `sceImpose` | `s_sreg_reg` and `s_sreg_cat`, `src/rt/hle_system.c`; `s_impose_language`, `src/rt/hle_utility.c` | held (`SREG`, `UTIL`); the settings' values are the host's and not in a state; refused while the program has changed the registry and not written it |
+| Network, DRM | `s_adhocctl`, `src/rt/hle_network.c:784`; `s_npdrm_licensee_key`, `src/rt/hle_npdrm.c:24` | refused |
 | Vulkan GE renderer: targets, depth and caches the GPU owns | `s_gpu`, `src/rt/ge.c:799`; `src/rt/gpu_sdl3vk/ge_gpu.c` | refused |
 | Ace Mode's canvases, twin and statistics; a timing package's update count and the update of the last new button press | `s_wide_slot`, `src/rt/ge.c:826`; `s_twin_slot`, `:3581`; `s_enh_updates` and `s_enh_press_update`, `src/rt/hle_route.c` | refused |
 | Settings that decide what a held import does: the clock slice, the GE time model, the software GE's bisecting switches | `s_det_slice_us`, `src/rt/sched.c`; `SR_GE_TIMING`, `src/rt/hle.c`; `SR_NO2DZ`, `SR_NOATEST`, `SR_NOBILINEAR`, `SR_NOCULL`, `SR_NOFOG`, `SR_NOLIGHT`, `src/rt/ge.c` | held (`SCHD`, `SETT`); a load under another value is refused by the setting's name |
@@ -1159,7 +1160,7 @@ can be taken once the row is held: a request waits up to 60 VBLANKs for that mom
 | Event flags | the object table and the waiters' records | held | always |
 | Mutexes, lightweight mutexes, mailboxes | their tables and waiter lists | held | always |
 | Memory blocks and pools | block records; the pools' maps and waiters | held | always |
-| Open files, seeks, polls | descriptor kind, path, position | held for files of the disc | when no Memory Stick, font, archive or encrypted file and no folder is open |
+| Open files, seeks, polls | descriptor kind, path, position | held for files of the disc and `flash0:` fonts | when no Memory Stick, archive or encrypted file and no folder is open |
 | Asynchronous reads | the request: operation, order, result, callback | held | the same, and no disc read on the host worker |
 | UMD state | drive state, callback, change permission | held | always |
 | Modules loaded while running | module records, export links, the code bound to an address | held | when no module start or stop is running, and no thread is inside a function it called in another module |

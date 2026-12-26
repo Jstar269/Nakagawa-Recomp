@@ -11735,6 +11735,9 @@ static void test_sysreg_write_model(void) {
            "the created parent opens and lists the leaf as a DIR entry");
     config = sysreg_open_category(reg2, "/CONFIG", 1u, &r);
     expect(r == 0u && sysreg_keys_num(config) == 21u, "/CONFIG lists the created category after the measured ones");
+    char state_why[96] = "";
+    expect(!hle_registry_state_possible(state_why, sizeof state_why) && strstr(state_why, "changed the system registry"),
+           "direct state: a registry the program changed and did not write refuses a state by name");
     (void)sysreg_open_category(reg2, "/CONFIG/SYSTEM/XMB/language/X", 2u, &r);
     expect(r == SYSREG_E_EXIST, "an open through a value key is refused with EEXIST");
     (void)sysreg_open_category(reg2, "/CONFIG/SYSTEM/XMB/language", 1u, &r);
@@ -12165,6 +12168,8 @@ static void test_sysreg_persistence_round_trip(void) {
     expect(sysreg_set_int(xmb, "language", 1u) == 0u && sysreg_set(sys, "owner_name", neutral, 7u) == 0u &&
                sysreg_call(NID_SCE_REG_FLUSH_REGISTRY, reg, 0u, 0u, 0u, 0u) == 0u,
            "sceRegFlushRegistry persists values set back to their defaults");
+    char state_why[96] = "";
+    expect(hle_registry_state_possible(state_why, sizeof state_why), "direct state: a written registry does not");
     text = sysreg_read_file(SYSREG_SCRATCH_FILE);
     expect(text && !strstr(text, "language") && !strstr(text, "owner_name") && strstr(text, "\"/CONFIG/NAKAGAWA_RT\""),
            "default values are not recorded while created entries remain");

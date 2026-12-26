@@ -2407,6 +2407,61 @@ uint32_t sreg_systemparam_int(uint32_t id) {
     return systemparam_int_value(id);
 }
 
+/* ---- direct save states (state_direct.h): the system registry ----
+ *
+ * Its settings are the host's, as for any run, so a state holds none of them: only the program's handles
+ * and a SHA-256 of the entries' identities, order and names, which those handles go by. */
+
+int hle_registry_state_possible(char *why, size_t cap) {
+    if (!s_sreg_dirty) return 1;
+    snprintf(why, cap, "the program has changed the system registry and not written it");
+    return 0;
+}
+
+static void sreg_shape_digest(uint8_t digest[32]) {
+    struct { int32_t parent; uint32_t seq; uint16_t id; uint8_t type, flags; char name[SREG_NAME_BYTES]; } *shape;
+    memset(digest, 0, 32u);
+    shape = calloc(SREG_MAX_NODES + 1u, sizeof *shape);
+    if (!shape) return;
+    for (uint32_t i = 0; i < SREG_MAX_NODES; i++) {
+        const SregNode *n = &s_sreg_nodes[i];
+        shape[i].parent = n->parent;
+        shape[i].seq = n->seq;
+        shape[i].id = n->id;
+        shape[i].type = n->type;
+        shape[i].flags = n->flags;
+        memcpy(shape[i].name, n->name, sizeof shape[i].name);
+    }
+    shape[SREG_MAX_NODES].seq = s_sreg_seq;
+    shape[SREG_MAX_NODES].id = s_sreg_next_id;
+    sr_vfpu_sha256((const uint8_t *)shape, (SREG_MAX_NODES + 1u) * sizeof *shape, digest);
+    free(shape);
+}
+
+void hle_registry_state_walk(SrStateIo *io) {
+    static const uint8_t none[32];
+    uint8_t digest[32], held[32];
+    int32_t loaded = s_sreg_loaded;
+    SR_STATE_FIELD(io, loaded);
+    if (!io->failed && loaded) {
+        sreg_ensure_loaded();
+        sreg_shape_digest(digest);
+        memcpy(held, digest, sizeof held);
+        sr_state_bytes(io, held, sizeof held);
+        if (!io->failed && (memcmp(held, digest, sizeof held) != 0 || memcmp(digest, none, sizeof none) == 0))
+            sr_state_fail(io, "the system registry here is not the one it was saved with");
+    }
+    SR_STATE_FIELD(io, s_sreg_reg);
+    SR_STATE_FIELD(io, s_sreg_cat);
+    for (uint32_t i = 0; i < SREG_REG_SLOTS && !io->failed; i++)
+        if (s_sreg_reg[i].open > 1u || (s_sreg_reg[i].open && !loaded))
+            sr_state_fail(io, "registry handle %u is not one an open leaves", i);
+    for (uint32_t i = 0; i < SREG_CAT_SLOTS && !io->failed; i++)
+        if (s_sreg_cat[i].open > 1u || s_sreg_cat[i].node < 0 || s_sreg_cat[i].node >= (int)SREG_MAX_NODES ||
+            (s_sreg_cat[i].open && !loaded))
+            sr_state_fail(io, "registry category %u is not one an open leaves", i);
+}
+
 #ifdef SR_HLE_THREAD_SELFTEST
 /* Drop the live registry and every handle, as a new process starts: the next sceReg call or
  * system-param read loads the defaults and the overlay file again. */

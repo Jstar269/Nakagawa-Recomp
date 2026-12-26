@@ -467,6 +467,24 @@ static const uint32_t k_held_imports[] = {
     0x946963f3u, /* sceUtilityGameSharingGetStatus */
     0xefc6f80fu, /* sceUtilityGameSharingShutdownStart */
     0x50c4cd57u, /* sceUtilitySavedataInitStart */
+    0x92e41280u, /* sceRegOpenRegistry */
+    0xfa8a5739u, /* sceRegCloseRegistry */
+    0x1d8a762eu, /* sceRegOpenCategory */
+    0x0cae832bu, /* sceRegCloseCategory */
+    0xd4475aa8u, /* sceRegGetKeyInfo */
+    0xc5768d02u, /* sceRegGetKeyInfoByName */
+    0x28a8e98au, /* sceRegGetKeyValue */
+    0x30be0259u, /* sceRegGetKeyValueByName */
+    0x2c0db9ddu, /* sceRegGetKeysNum */
+    0x2d211135u, /* sceRegGetKeys */
+    0xc69bebceu, /* sceOpenPSIDGetOpenPSID */
+    0x36aa6e91u, /* sceImposeSetLanguageMode */
+    0x24fd7bcfu, /* sceImposeGetLanguageMode */
+    0xa089eca4u, /* sceKernelMemset */
+    0x1839852au, /* sceKernelMemcpy */
+    0x37fb5c42u, /* sceKernelGetGPI */
+    0xa4fc06a4u, /* sceGeSetCallback */
+    0x05db22ceu, /* sceGeUnsetCallback */
 };
 
 /* The imports called outside the list, in the order of their first call: any of them refuses a state, and a
@@ -848,6 +866,7 @@ static Walk s_pool_walk = {hle_pool_state_walk};
 static Walk s_module_walk = {hle_module_state_walk};
 static Walk s_font_walk = {hle_font_state_walk};
 static Walk s_dialog_walk = {hle_dialog_state_walk};
+static Walk s_registry_walk = {hle_registry_state_walk};
 static Walk s_utility_walk = {hle_utility_module_state_walk};
 static Walk s_vtimer_walk = {hle_vtimer_state_walk};
 static Walk s_interrupt_walk = {hle_interrupt_state_walk};
@@ -876,6 +895,7 @@ static const NkStateExporter k_exporters[] = {
     {"UMD ", "disc drive", 1u, walk_save, walk_load, &s_umd_walk},
     {"FONT", "fonts", 1u, walk_save, walk_load, &s_font_walk},
     {"DLOG", "dialogs", 1u, walk_save, walk_load, &s_dialog_walk},
+    {"SREG", "system registry", 1u, walk_save, walk_load, &s_registry_walk},
     {"UTIL", "system modules", 1u, walk_save, walk_load, &s_utility_walk},
     {"VTIM", "VTimers", 1u, walk_save, walk_load, &s_vtimer_walk},
     {"INTR", "VBLANK handlers", 1u, walk_save, walk_load, &s_interrupt_walk},
@@ -930,7 +950,7 @@ static int save_possible(char *detail, size_t cap) {
                  name ? name : "an import", s_other[0].nid, s_other[0].vcount);
         return 0;
     }
-    return hle_ctrl_state_quiet(detail, cap) && ge_state_quiet(detail, cap) &&
+    return hle_registry_state_possible(detail, cap) && hle_ctrl_state_quiet(detail, cap) && ge_state_quiet(detail, cap) &&
            hle_sound_state_possible(detail, cap);
 }
 

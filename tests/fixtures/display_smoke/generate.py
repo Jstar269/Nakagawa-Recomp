@@ -3394,6 +3394,15 @@ DIRECT_IMPORTS += (
         ("sceFontGetFontList", 0xBC75D85B), ("sceFontSetAltCharacterCode", 0xEE232411),
         ("sceFontPixelToPointH", 0x74B21701), ("sceFontPixelToPointV", 0xF8F0752E),
         ("sceFontPointToPixelH", 0x472694CD), ("sceFontPointToPixelV", 0x3C4B7E82))),
+    ("sceReg", (("sceRegOpenRegistry", 0x92E41280), ("sceRegCloseRegistry", 0xFA8A5739),
+        ("sceRegOpenCategory", 0x1D8A762E), ("sceRegCloseCategory", 0x0CAE832B), ("sceRegGetKeyInfo", 0xD4475AA8),
+        ("sceRegGetKeyInfoByName", 0xC5768D02), ("sceRegGetKeyValue", 0x28A8E98A),
+        ("sceRegGetKeyValueByName", 0x30BE0259), ("sceRegGetKeysNum", 0x2C0DB9DD), ("sceRegGetKeys", 0x2D211135))),
+    ("sceOpenPSID", (("sceOpenPSIDGetOpenPSID", 0xC69BEBCE),)),
+    ("sceImpose", (("sceImposeSetLanguageMode", 0x36AA6E91), ("sceImposeGetLanguageMode", 0x24FD7BCF))),
+    ("SysclibForKernel", (("sceKernelMemset", 0xA089ECA4), ("sceKernelMemcpy", 0x1839852A))),
+    ("LoadCoreForUser", (("sceKernelGetGPI", 0x37FB5C42),)),
+    ("sceGe_user", (("sceGeSetCallback", 0xA4FC06A4), ("sceGeUnsetCallback", 0x05DB22CE))),
 )
 V0, S2 = 2, 18
 
@@ -3629,7 +3638,8 @@ DIRECT_CALLBACK_OWNERS = ("ticker", "waiter", "sleeper", "joiner", "receiver")
 DIRECT_NAMES = ("disc0:/PSP_GAME/DATA.BIN", "disc0:/PSP_GAME/SMALL.BIN", "SMALL.BIN", "disc0:/PSP_GAME", "disc0:",
                 "umd0:", "ms0:", "ms0:/DIR", "ms0:/DIR/A.BIN", "ms0:/DIR/B.BIN", "ms0:/OPEN.BIN", "fatms0:", "msstor0p1:",
                 "disc0:/PSP_GAME/SONG.AT3", "disc0:/PSP_GAME/CHORUS.AT3",
-                "disc0:/PSP_GAME/ONE.PRX", "disc0:/PSP_GAME/TWO.PRX", "disc0:/PSP_GAME/FONT.PGF")
+                "disc0:/PSP_GAME/ONE.PRX", "disc0:/PSP_GAME/TWO.PRX", "disc0:/PSP_GAME/FONT.PGF",
+                "flash0:/font/ltn8.pgf", "/CONFIG/SYSTEM/XMB", "language")
 
 
 #: Four stereo ATRAC3+ units: random bytes made for the tests (tests/native/atrac3p_bridge_selftest.c) that happen
@@ -3737,7 +3747,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
                                   "drive_callback", "timer", "interrupt_sum", "box", "letter", "letter_kind", *(f"lock_{word}" for word in range(8)),
                                   *(f"packet_{word}" for word in range(8)), *(f"feed_{word}" for word in range(11)),
                                   "reader_id", "file", "file_sum",
-                                  "singer_id", "chorus_id", "plugins_id", "plug_one", "plug_two", "plug_sum", "plug_status", "plug_count", "writer_id", "asker_id", "ask_sum", "library", "own_font", "disc_font", "system_font", "font_error", "font_next", "font_file", "font_turn", "font_sum", "song_file", "song", "song_samples", "song_end",
+                                  "singer_id", "chorus_id", "plugins_id", "plug_one", "plug_two", "plug_sum", "plug_status", "plug_count", "writer_id", "asker_id", "ask_sum", "library", "own_font", "disc_font", "system_font", "font_error", "font_next", "font_file", "font_turn", "font_sum", "flash_file", "registry", "category", "key", "song_file", "song", "song_samples", "song_end",
                                   "song_left", "song_at", "song_room", "song_offset", "song_sum", "chorus_track",
                                   "chorus_samples", "chorus_end", "chorus_left", "chorus_sum",
                                   "clock", "clock_high", "channel", "turn", "player_sum", "speaker_sum",
@@ -3768,7 +3778,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
         _PrxSection(".rodata.sceNid", 1, 2, nids, config - nids, 4),
         _PrxSection(".data", 1, 3, config, end - config, 4),
     )
-    return bytes(data), offsets, sections, relocations, end + 1152
+    return bytes(data), offsets, sections, relocations, end + 1216
 
 
 def _direct_code(at: dict[str, int]) -> _Assembler:
@@ -4626,8 +4636,14 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     for offset, value in enumerate((3, 0, 0, 16 | 16 << 16, 16, font_image)):   # 8 bits, 16 by 16 dots
         asm.li(T0, value)
         asm.emit(_i(0x2B, T1, T0, 0x100 + 4 * offset))
+    asm.li(A0, BASE + DIRECT_DATA_VADDR + at["flash0:/font/ltn8.pgf"])
+    asm.emit(_i(0x09, ZERO, A1, 1))
+    asm.call("sceIoOpen", _r(ZERO, ZERO, A2, 0, 0x21))
+    asm.emit(_i(0x2B, S1, V0, shared("flash_file")))
     asm.label("writing")
     asm.emit(_i(0x23, S1, T0, shared("font_turn")), _i(0x09, T0, T0, 1), _i(0x2B, S1, T0, shared("font_turn")))
+    font_call("sceIoRead", "flash_file", font_info, 0x40)   # a font file of the console's, open all the time
+    add_written(font_info, 0x40)
     font_call("sceFontOpen", "library", 1, 0, error)
     asm.emit(_i(0x2B, S1, V0, shared("disc_font")))
     for font, letter in (("own_font", 0x43), ("own_font", 0xFFFF), ("system_font", 0x67), ("disc_font", 0x41)):
@@ -4667,6 +4683,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.fixups.append((len(asm.words) * 4, "jump", "writing"))
     asm.emit(0, 0)
     asm.label("written")
+    font_call("sceIoClose", "flash_file")
     font_call("sceFontClose", "own_font")
     font_call("sceFontDoneLib", "library")
     asm.move(V0, ZERO)
@@ -4790,6 +4807,18 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     thread_calls = (("own_thread = sceKernelCreateThread", "'caller", "code:helper", 0x1A, 0x1000, 0, 0),
                     ("sceKernelStartThread", "own_thread", 0, 0))
     groups = (
+        (("sceRegOpenRegistry", info, 1, "&registry"),
+         ("sceRegOpenCategory", "registry", "'/CONFIG/SYSTEM/XMB", 1, "&category"),
+         ("sceRegGetKeyInfo", "category", "'language", "&key", info + 4, info + 8), ("sceKernelDelayThread", 6100),
+         ("sceRegGetKeyValue", "category", "key", info + 12, 4), ("sceRegGetKeysNum", "category", info + 16),
+         ("sceRegGetKeys", "category", info + 0x40, 2),
+         ("sceRegGetKeyInfoByName", "category", "'language", info, info + 4),
+         ("sceRegGetKeyValueByName", "category", "'language", info, 4), ("sceRegCloseCategory", "category"),
+         ("sceRegCloseRegistry", "registry")),
+        (("sceKernelMemset", info, 0x5A, 100), ("sceKernelMemcpy", info + 3, info + 80, 40), ("sceKernelGetGPI",),
+         ("own = sceGeSetCallback", info), ("sceKernelDelayThread", 900), ("sceGeUnsetCallback", "own"),
+         ("sceOpenPSIDGetOpenPSID", 0), ("sceImposeSetLanguageMode", 5, 1), ("sceKernelDelayThread", 5900),
+         ("sceImposeGetLanguageMode", info, info + 4), ("sceImposeSetLanguageMode", 1, 0)),
         (("sceDisplayGetMode", info, info + 4, info + 8), ("sceDisplayWaitVblank",), ("sceDisplayGetVcount",),
          ("sceDisplayGetFramePerSec",), ("sceDisplayIsVblank",), ("sceDisplayGetCurrentHcount",),
          ("sceDisplayGetAccumulatedHcount",), ("sceGeListUpdateStallAddr", 0, 0), ("sceGeEdramGetAddr",),
@@ -5313,7 +5342,7 @@ DIRECT_HOST_ONLY = {
         "hle_audio_codec.c:s_atrac_reinit_count gui.c:s_offscreen_frames perf.c:s_exec sched.c:spun"),
     "caches, and buffers filled before each use": (
         "recomp.c:s_lookup_cache recomp.c:g_dtab ge.c:s_ge_state_serial ge.c:s_vtx_addr hle_audio.c:lr "
-        "savedata.c:filelist"),
+        "savedata.c:filelist hle_system.c:entries"),
     "the host's Memory Stick folder, which no state holds: its free space, and whether new files are noted": (
         "hle_io.c:s_ms_running hle_data.c:s_claims_state"),
     "stacks for nested guest calls, all free at a save point, and buffers that grow when needed": (
@@ -5434,9 +5463,12 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
 
     with tempfile.TemporaryDirectory(prefix="display-smoke-direct-") as temp_dir, ThreadPoolExecutor(3) as pool:
         temp = Path(temp_dir)
-        folders = {name: temp / name for name in ("first", "second", "refused", "no fonts")}
+        folders = {name: temp / name for name in ("first", "second", "refused", "no fonts", "no Korean font")}
         for folder in folders.values():
             folder.mkdir()
+        for font in (build_dir / "font").glob("*.pgf"):
+            if font.name != "nkkr.pgf":
+                shutil.copy(font, folders["no Korean font"])
         on = {"SR_DIRECT_STATE": "1"}
 
         plain_run = pool.submit(_direct_run, build_dir, SR_REPLAY_CHECKPOINTS=str(temp / "plain.ckpt"))
@@ -5673,8 +5705,10 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             ("another disc", "segment-payload", "the disc image is not the one",
              {"SR_LOADSTATE": str(state), "PSP_ISO": load_disc("other", _direct_disc(change=39))}),
             ("no disc", "segment-payload", "is not open", {"SR_LOADSTATE": str(state), "PSP_ISO": None}),
-            ("other fonts", "segment-payload", "the fonts installed here are not the ones",
+            ("no fonts", "segment-payload", "the open font flash0:/font/ltn8.pgf is not installed here",
              {"SR_LOADSTATE": str(state), "SR_FONTDIR": str(folders["no fonts"])}),
+            ("other fonts", "segment-payload", "the fonts installed here are not the ones",
+             {"SR_LOADSTATE": str(state), "SR_FONTDIR": str(folders["no Korean font"])}),
             ("another file behind an open name", "segment-payload", "is not where it was",
              {"SR_LOADSTATE": load("file", rebuilt([with_other_file(entry) for entry in parsed.segments]))}),
             ("another limit of an allocation", "segment-payload", "SR_ALLOC_MAX",

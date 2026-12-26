@@ -255,6 +255,9 @@ void hle_font_state_walk(SrStateIo *io);
  * a person's answer in the window. */
 int hle_dialog_state_quiet(char *why, size_t cap);
 void hle_dialog_state_walk(SrStateIo *io);
+/* hle.c: the program's handles of the system registry. 0 while the program has changed the registry. */
+int hle_registry_state_possible(char *why, size_t cap);
+void hle_registry_state_walk(SrStateIo *io);
 /* hle_utility.c: which system modules the program has loaded. */
 void hle_utility_module_state_walk(SrStateIo *io);
 /* hle.c: the VTimers. hle_kernel_interrupt.c: the VBLANK handlers. */

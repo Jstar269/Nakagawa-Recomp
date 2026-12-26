@@ -230,6 +230,9 @@ static uint32_t utility_module_unload(const char *api, uint32_t module, int av_a
 void hle_utility_module_state_walk(SrStateIo *io) {
     SR_STATE_FIELD(io, s_utility_module_loaded);
     SR_STATE_FIELD(io, s_utility_usb_loaded);
+    SR_STATE_FIELD(io, s_impose_inited);
+    SR_STATE_FIELD(io, s_impose_language);
+    SR_STATE_FIELD(io, s_impose_button);
 }
 
 static uint32_t h_UtilityLoadModule(CpuState *s) {

@@ -3464,7 +3464,7 @@ int hle_io_state_quiet(char *why, size_t cap) {
         const Fd *f = &s_fds[fd];
         const char *what = s_dirfds[fd].used || f->kind == FD_KIND_DIRECTORY ? "a directory listing" :
                            !f->used ? NULL : f->pgd ? "an encrypted file (PGD)" :
-                           f->flash0 ? "a font file" : f->archive_vfs ? "a file of a data archive" :
+                           f->flash0 ? NULL : f->archive_vfs ? "a file of a data archive" :
                            f->enhancement_data ? "a file of an enhancement" :
                            f->host || f->truncated_bytes ? "a file of the host" : NULL;
         if (!what) continue;
@@ -3493,8 +3493,58 @@ static void io_disc_mark(uint8_t mark[32]) {
     free(bytes);
 }
 
+/* SHA-256 of an open host file, whose position stays. */
+static int io_host_file_digest(const Fd *f, uint8_t digest[32]) {
+    uint8_t *bytes = f->host && f->size <= 32u * 1024u * 1024u ? (uint8_t *)malloc(f->size ? f->size : 1u) : NULL;
+    const int whole = bytes && io_host_seek(f->host, 0u) == 0 && fread(bytes, 1, f->size, f->host) == f->size;
+    if (whole) sr_vfpu_sha256(bytes, f->size, digest);
+    free(bytes);
+    return io_host_seek(f->host, f->off) == 0 && whole;
+}
+
+/* A descriptor of a flash0: font: read only, one of the fonts installed here, found again by its name. */
+static void io_font_fd_state_walk(SrStateIo *io, size_t fd) {
+    Fd v = s_fds[fd];
+    uint8_t digest[32] = {0}, held[32];
+    v.host = NULL;
+    SR_STATE_FIELD(io, v);
+    if (io->loading && !io->failed) {
+        Flash0Sources sources;
+        uint32_t size = 0u;
+        if (v.pgd || v.archive_vfs || v.enhancement_data || v.truncated_bytes || v.kind != FD_KIND_FILE || v.writable ||
+            !v.used || (uint32_t)v.async.state > IO_ASYNC_COMPLETE || v.off > v.size ||
+            memchr(v.guest_path, 0, sizeof v.guest_path) == NULL) {
+            sr_state_fail(io, "descriptor %u is not one of a font file", (unsigned)fd);
+            return;
+        }
+        flash0_font_sources(&sources);
+        if (sr_flash0_font_open(v.guest_path, 1u, &sources, &v.host, &size) != 0u || size != v.size) {
+            if (v.host) fclose(v.host);
+            sr_state_fail(io, "the open font %s is not installed here", v.guest_path);
+            return;
+        }
+        if (s_fds[fd].used) hle_fd_release(&s_fds[fd], 0);
+        s_fds[fd] = v;
+    }
+    if (io->failed) return;
+    if (!io_host_file_digest(&s_fds[fd], digest)) {
+        sr_state_fail(io, "the open font %s cannot be read", s_fds[fd].guest_path);
+        return;
+    }
+    memcpy(held, digest, sizeof held);
+    sr_state_bytes(io, held, sizeof held);
+    if (!io->failed && memcmp(held, digest, sizeof held) != 0)
+        sr_state_fail(io, "the open font %s is another one here", s_fds[fd].guest_path);
+}
+
 /* A descriptor of a disc file. Where the file lies is looked up again on the disc of this process. */
 static void io_fd_state_walk(SrStateIo *io, size_t fd) {
+    uint8_t font = s_fds[fd].used && s_fds[fd].flash0;
+    SR_STATE_FIELD(io, font);
+    if (!io->failed && font) {
+        io_font_fd_state_walk(io, fd);
+        return;
+    }
     Fd v = s_fds[fd];
     if (v.used && v.kind == FD_KIND_FILE) v.lba = iso_physical_lba(v.lba);
     SR_STATE_FIELD(io, v);
