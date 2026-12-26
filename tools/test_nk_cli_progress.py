@@ -30,6 +30,9 @@ import nk_doctor_checks  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 CLI_PATH = ROOT / "tools" / "nk_cli.py"
+# What a make that runs these tests hands on. MAKEFLAGS carries its command line's overrides, and a
+# make that a test starts puts them before the environment the test gives it.
+_OUTER_MAKE = ("MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES")
 
 
 class NkCliProgressTests(unittest.TestCase):
@@ -1511,6 +1514,7 @@ class NkCliProgressTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"),
                          "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
+    @patch.dict(os.environ, {"MAKEFLAGS": " -- PYTHON=python", "MAKELEVEL": "1"})
     def test_the_real_library_check_needs_no_python_command(self) -> None:
         """Ubuntu 24.04 has no `python` command. Make runs its tools with $(PYTHON), so without
         the planner's Python every new game build was refused."""
@@ -1532,13 +1536,16 @@ class NkCliProgressTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"),
                          "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
+    @patch.dict(os.environ, {"MAKEFLAGS": " -- CC=gcc", "MAKELEVEL": "1"})
     def test_the_real_vulkan_probe_reads_a_translated_linker(self) -> None:
         """binutils prints in the desktop's language. The compiler here is the real one, its words
         put into German unless the caller asks for the C locale, as gettext decides it."""
         with self._loader_stand_in() as environ:
             compiler = Path(environ["VULKAN_SDK"]) / "gcc"
+            asked = compiler.with_name("asked")
             compiler.write_text(
                 "#!/bin/sh\n"
+                f": > '{asked}'\n"
                 f"real='{environ.get('CC') or 'gcc'}'\n"
                 'if [ "$LC_ALL" = C ] && [ -z "$LANGUAGE" ]; then exec $real "$@"; fi\n'
                 "$real \"$@\" 2>&1 | "
@@ -1547,6 +1554,7 @@ class NkCliProgressTests(unittest.TestCase):
             compiler.chmod(0o755)
             environ.update(CC=str(compiler), LC_ALL="de_DE.UTF-8", LANGUAGE="de", PYTHON=sys.executable)
             self.assertEqual(nk_doctor_checks.linux_vulkan_gaps(environ), (True, True))
+            self.assertTrue(asked.exists(), "Make ran another compiler than the one that translates")
 
     @contextlib.contextmanager
     def _loader_stand_in(self):
@@ -1566,11 +1574,12 @@ class NkCliProgressTests(unittest.TestCase):
                            input="void *vkGetInstanceProcAddr(void *i, const char *n) "
                                  "{ (void)i; (void)n; return 0; }\n", text=True, check=True)
             environ = {name: value for name, value in os.environ.items()
-                       if name not in {"PYTHON", "LDFLAGS", "CFLAGS"}}
+                       if name not in {"PYTHON", "LDFLAGS", "CFLAGS", *_OUTER_MAKE}}
             yield {**environ, "VULKAN_SDK": str(sdk), "LIBS": "-lvulkan_nk_4053 -lm"}
 
     @unittest.skipUnless(sys.platform.startswith("linux"),
                          "LINUX_ONLY: the Vulkan probe runs the Linux build's own Make and compiler")
+    @patch.dict(os.environ, {"MAKEFLAGS": " -- LIBS=-lm", "MAKELEVEL": "1"})
     def test_the_real_vulkan_probe_finds_what_the_builds_flags_find(self) -> None:
         """#4053 with nothing standing in for Make or the compiler. The library and header
         have names no system carries, so every answer is this test's own folders': a loader
@@ -1603,7 +1612,7 @@ class NkCliProgressTests(unittest.TestCase):
 
             def probe(**variables: str) -> tuple[bool, bool]:
                 environ = {name: value for name, value in os.environ.items()
-                           if name not in {"VULKAN_SDK", "LDFLAGS", "CFLAGS", "LIBS"}}
+                           if name not in {"VULKAN_SDK", "LDFLAGS", "CFLAGS", "LIBS", *_OUTER_MAKE}}
                 environ.update({"LIBS": "-lSDL3 -lvulkan_nk_4053 -lm"}, **variables)
                 found: tuple[bool, bool] = nk_doctor_checks.linux_vulkan_gaps(environ)
                 return found
