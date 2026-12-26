@@ -1200,6 +1200,29 @@ The gate saves at three points in every run and at about seventy in the full tie
 variable a nightly or manual hosted run. The full tier takes a state inside each call a thread can be interrupted in
 (`SR_DIRECT_STATE_INSIDE`).
 
+**What a state on the player's clock still needs.** A plan; nothing of it is built. A direct state needs
+`SR_DETERMINISTIC_CLOCK=1` today, and players run paced by the host clock. Everything the guest waits for is a deadline in
+guest microseconds (`s_vtime_us`), which `SCHD` holds, so the waits themselves need nothing new. What ties a run to the
+host is this:
+
+| What | On a load | Exists already | Risk |
+| --- | --- | --- | --- |
+| Guest clock: `s_clock_epoch_ns`, `s_vbl_next_ns` | set so that the first reading gives the saved `s_vtime_us`; the time between save and load never happened | `sched_pause_exclude` does this for a pause | low; a mistake shows as a burst of owed VBLANKs |
+| Host stamps: `s_vbl_latch_ns`, `s_last_vblank_ns`, `s_away_floor_ns`, `s_preempt_timer_at_ns`, the fast-forward anchors | begin anew at the load; none is saved | the program start does it | low |
+| Sound still queued in the host's mixer | the guest's view of its depth is saved per channel; a load queues silence of that length, so a blocking output waits as long as it would have. Up to two blocks of sound (about 50 ms) are not heard again | `audio_vq_on` and `sr_audio_replace_silent_queue`, for fast forward | medium: the only change a player can hear |
+| Waits on that queue (`SR_PARK_SOUND`) | their deadline is guest time; after the wait the handler reads the queue again | the restored half of the handler | medium, with the row above |
+| Disc reads on the host's worker | a state waits until none is under way | `hle_io_state_quiet` | low; a game that reads without a pause could use up the 60 VBLANKs |
+| Calendar (RTC) | `s_rtc_epoch_tick` and `s_rtc_last_tick` are held, or taken from the host again: the owner's choice, because a game then sees the day of the save or today | `rtc_now_tick` | low; a held date can lie behind a save file's |
+| The other clock | a state of one clock is refused by a run of the other | the clock's setting is in `SCHD` | none |
+| Free space of the Memory Stick folder, performance figures, window and pause | host only | - | none |
+
+The hard part is the proof. Two paced runs never agree bit by bit, so the comparison above cannot judge one. Three
+checks can: the gate stays as it is on the deterministic clock, which runs the same code but for the rows above; a paced
+run is loaded and compared right after the load, where memory, registers and every held value have to be equal
+(`SR_DIRECT_STATE_IMAGE` shows that already); and a paced load has to show no jump: the first clock reading within a
+millisecond of the saved one, one VBLANK per period, no owed VBLANK, and the first blocking output waiting for the saved
+depth. The order would be the clock, the sound queue, the calendar, then these checks.
+
 ### HLE boundary
 
 At a PSP import/HLE boundary:
