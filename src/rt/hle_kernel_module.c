@@ -944,14 +944,17 @@ int prx_image_bounds(uint32_t base, uint32_t *start_out, uint32_t *end_out) {
  * module such as LocoRoco 2's has only the export.  0 until such a module is placed. */
 #define PRX_NID_MODULE_SDK_VERSION 0x11B97506u
 
-static void note_psmfplayer_lib_version(const SrPrxImage *img) {
+static int is_psmfplayer_module_name(const char name[SR_PRX_MODNAME_LEN]) {
     static const char *const names[] = {
         "scePsmfP_library", "scePsmfPlayer", "libpsmfplayer", "psmf_jk", "jkPsmfP_library",
     };
-    int player = 0;
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
-        if (strncmp(img->modname, names[i], sizeof(img->modname)) == 0) player = 1;
-    if (!player) return;
+        if (strncmp(name, names[i], SR_PRX_MODNAME_LEN) == 0) return 1;
+    return 0;
+}
+
+static void note_psmfplayer_lib_version(const SrPrxImage *img) {
+    if (!is_psmfplayer_module_name(img->modname)) return;
     s_psmfplayer_lib_version = 0u;
     for (uint32_t i = 0; i < img->nexp; i++) {
         const SrPrxExport *e = &img->exps[i];
@@ -2022,6 +2025,38 @@ static uint32_t h_StopModule_Trace(CpuState *s) {
     return 0;
 }
 
+/* Whether `mod` is the title's copy of the scePsmfPlayer library: its image exports the library's Create, or,
+ * for a module without an image here, the file on the disc has the library's module name (in the clear in a ~PSP
+ * header, also behind a ~SCE one) or the SDK's file name. */
+#define PSMF_PLAYER_CREATE_NID 0x235d8787u
+#define PSP_HEADER_MODNAME_OFFSET 0x0au
+static int module_brings_psmf_player(const LoadedModule *mod) {
+    if (mod->image_base) {
+        const uint32_t create = sr_hle_resolve_late_import(PSMF_PLAYER_CREATE_NID);
+        return create >= mod->image_base && create < mod->image_end;
+    }
+    uint8_t h[0x80];
+    uint32_t lba = 0, size = 0, at = 0;
+    if (iso_lookup(mod->path, &lba, &size) == 0 && size >= sizeof(h) &&
+        iso_read(lba, 0, h, sizeof(h)) == (int)sizeof(h)) {
+        if (memcmp(h, "~SCE", 4) == 0) at = h[4] | (uint32_t)h[5] << 8 | (uint32_t)h[6] << 16 | (uint32_t)h[7] << 24;
+        if (at <= sizeof(h) - PSP_HEADER_MODNAME_OFFSET - SR_PRX_MODNAME_LEN && memcmp(h + at, "~PSP", 4) == 0)
+            return is_psmfplayer_module_name((const char *)h + at + PSP_HEADER_MODNAME_OFFSET);
+    }
+    return module_path_is(mod->path, "libpsmfplayer.prx");
+}
+
+/* The player lives in the library's own data, which goes with the module.  Without this, a title that loads the
+ * library for each movie and unloads it without scePsmfPlayerDelete could never create a second player: there is
+ * one at a time (#6094).  Unmeasured on a PSP. */
+static void close_psmf_players_with_module(const LoadedModule *mod) {
+    const unsigned live = psmf_live_players();
+    if (live == 0u || !module_brings_psmf_player(mod)) return;
+    fprintf(stderr, "PSMF_PLAYER: the module with the movie player was unloaded; %u player(s) it left are closed\n", live);
+    for (size_t i = 0; i < sizeof(s_psmf_players) / sizeof(s_psmf_players[0]); i++)
+        psmf_player_release(&s_psmf_players[i]);
+}
+
 static uint32_t h_UnloadModule_Trace(CpuState *s) {
     uint32_t modid = A0;
     LoadedModule *mod = find_loaded_module(modid);
@@ -2060,6 +2095,7 @@ static uint32_t h_UnloadModule_Trace(CpuState *s) {
                 modid, mod->image_base, mod->image_end);
         return HLE_KERNEL_ERROR_NOT_IMPLEMENTED;
     }
+    close_psmf_players_with_module(mod);   /* while the module's exports are still known */
     mod->state = MODULE_STATE_UNLOADED;
     if (mod->code) {
         fprintf(stderr, "GUEST_MODULE_UNLOADED: %s uid=0x%x image=[0x%08x,0x%08x)\n",

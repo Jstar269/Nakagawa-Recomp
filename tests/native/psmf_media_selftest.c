@@ -8624,17 +8624,21 @@ static uint32_t silent_picture(uint32_t buf, uint32_t *pts) {
 
 /* A PSP counts scePsmfPlayerUpdate calls: a movie without sound goes on by one picture for every two.
  * Recorded, both on a PSP:
- *  - boot 410 (docs/HARDWARE_ORACLE.md, PSP-HLE-PSMF-PLAYER-001; that run does not count as evidence by itself):
+ *  - boot 410 of probe case 261 (#6094, PSP-3000; that run does not count as evidence by itself):
  *    one Update, then one Update and one GetVideoData a round: 60 pictures, 123 rounds to FINISHED, 121 answers 0,
  *    the first refusal 0x8061600c;
  *  - pspautotests tests/video/psmfplayer (49ed32cd; corroborative): basic.expected, two Updates a round: two
  *    refusals, then the times 0, 3003, 6006 ...; playmode.expected, "Play mode 0": one Update a round after 50
- *    rounds with two, and the time changes 49 times in 100 rounds; update.expected, "better priority": the last picture
+ *    rounds with two, the time changes 49 times in 100 rounds, and 51 of the 100 calls write the buffer; update.expected, "better priority": the last picture
  *    is still PLAYING after one Update, and FINISHED after the second; getvideodata.expected: a FINISHED player
- *    gives its last picture.
+ *    writes its last picture again, and so does a call with no Update since the last picture ("Buffer widths").
  *
+ * MUTANT: write the last picture again in a call after one Update -- 100 calls write the buffer.
  * MUTANT: psmf_counts_updates always 0 -- 65 rounds, each picture once.
  * MUTANT: leave out psmf_note_last_picture -- 124 rounds, and the second Update after the last picture stays PLAYING. */
+/* A PSP wrote the buffer in 51 of the 100 calls and changed the time 49 times; here it is the 50 new pictures. Which
+ * call the other one was is not recorded (it comes with every play mode that is refused, too), so it is not modeled. */
+#define PLAYMODE_WRITES 50
 static void test_silent_player_counts_updates(void) {
     enum { ROW = 64u * 4u, BYTES = ROW * FIX_H_MBS * 16u };
     static uint8_t first[BYTES];
@@ -8673,8 +8677,9 @@ static void test_silent_player_counts_updates(void) {
         }
         if (rounds != (updates == 1 ? 123 : 63))
             fprintf(stderr, "psmf-silent: %d Update(s) a round: %d rounds, %d given, %d distinct\n", updates, rounds, given, distinct);
-        CHECK(silent_picture(GUEST_BUF, &pts) == 0u && (int64_t)pts == av_video_pts(59),
-              "psmf-silent: a finished player gives its last picture");
+        MEM_W32(GUEST_BUF, 0xccccccccu);
+        CHECK(silent_picture(GUEST_BUF, &pts) == 0u && (int64_t)pts == av_video_pts(59) && MEM_R32(GUEST_BUF) != 0xccccccccu,
+              "psmf-silent: a finished player writes its last picture again");
         CHECK(guest_mpeg_import(0x1078c008u, AV_PLAYER, 0, 0, 0, 0) == 0, "psmf-silent: the movie stops");
     }
 
@@ -8696,30 +8701,81 @@ static void test_silent_player_counts_updates(void) {
     CHECK(guest_mpeg_import(AV_NID_START, AV_PLAYER, AV_CONFIG, 0, 0, 0) == 0, "psmf-silent: the longer movie starts");
     for (int i = 0; i < 50; i++) { (void)silent_update(); (void)silent_update(); (void)silent_picture(GUEST_BUF, &pts); }
     CHECK((int64_t)pts == av_video_pts(47), "psmf-silent: after 50 rounds with two Updates the time is 47 pictures (141141)");
-    int changes = 0;
+    int changes = 0, written = 0, answered = 0;
     uint32_t before = pts;
     for (int i = 0; i < 100; i++) {
         CHECK(guest_mpeg_import(AV_NID_GET_CUR_PTS, AV_PLAYER, AV_PTSOUT, 0, 0, 0) == 0, "psmf-silent: the time can be read");
         changes += MEM_R32(AV_PTSOUT) != before;
         before = MEM_R32(AV_PTSOUT);
         (void)silent_update();
-        (void)silent_picture(GUEST_BUF, &pts);
+        MEM_W32(GUEST_BUF, 0xccccccccu);     /* as playmode.cpp marks it */
+        answered += silent_picture(GUEST_BUF, &pts) == 0u;
+        written += MEM_R32(GUEST_BUF) != 0xccccccccu;
     }
     CHECK(changes == 49, "psmf-silent: 100 rounds with one Update change the time 49 times (play mode 0)");
+    CHECK(answered == 100 && written == PLAYMODE_WRITES, "psmf-silent: every call answers 0, and only a new picture is written");
+    if (written != PLAYMODE_WRITES) fprintf(stderr, "psmf-silent: %d of 100 calls wrote the buffer\n", written);
 
-    /* A call in between gives the same picture again, in whichever buffer it is asked for. */
+    /* A call with no Update since the last picture writes it again, in whichever buffer it is asked for; after
+     * one Update the buffer stays as it is, and the time too. */
     (void)silent_update(); (void)silent_update();
     uint32_t again = 0;
     CHECK(silent_picture(GUEST_BUF, &pts) == 0u, "psmf-silent: a new picture");
     memcpy(first, SR_HOST(GUEST_BUF), BYTES);
     memset(SR_HOST(PAUSE_BUF_B), 0xa5, BYTES);
     CHECK(silent_picture(PAUSE_BUF_B, &again) == 0u && again == pts && memcmp(SR_HOST(PAUSE_BUF_B), first, BYTES) == 0,
-          "psmf-silent: without two Updates the same picture comes again");
+          "psmf-silent: without an Update the same picture is written again");
+    (void)silent_update();
+    memset(SR_HOST(PAUSE_BUF_B), 0xa5, BYTES);
+    CHECK(silent_picture(PAUSE_BUF_B, &again) == 0u && again == pts && guest_bytes_are(PAUSE_BUF_B, BYTES, 0xa5u),
+          "psmf-silent: after one Update the answer is 0 with the same time, and the buffer is left alone");
     silent_close(image);
 }
 
+/* A decoder that fails for good in the middle of a movie. */
+static int s_bd_left;
+static int bd_frame(int id, int eos, const SrH264FrameTarget *target, SrH264FrameInfo *info) {
+    if (s_bd_left == 0) return -1;
+    const int r = s_sp_platform->frame(id, eos, target, info);
+    s_bd_left -= r > 0;
+    return r;
+}
+static const SrH264Backend s_bd_backend = {"breaks-down", sp_create, sp_destroy, sp_reset, sp_submit, bd_frame};
+unsigned sr_hle_test_psmf_decoder_failures_named(void);
+
+/* The player of a movie without sound answers 0 with its last picture then, so one line in the log names it, once
+ * for each movie opened. */
+static void test_silent_player_names_a_decoder_that_fails(void) {
+    if (!s_sp_platform || !sr_h264_backend_available()) {
+        media_skip("a decoder that fails in the middle needs a real H.264 backend\n");
+        return;
+    }
+    const char *before = sr_h264_selected_backend();
+    uint32_t size = 0, pts = 0;
+    uint8_t *image = build_psmf_silent(&size, 20, 0);
+    if (!image) { CHECK(0, "psmf-fail: the stream builds"); return; }
+    CHECK(sr_h264_select_backend_object(&s_bd_backend), "psmf-fail: the test decoder is selected");
+    for (int movie = 0; movie < 2; movie++) {
+        const unsigned named = sr_hle_test_psmf_decoder_failures_named();
+        s_bd_left = 5;
+        silent_open(image, size);
+        CHECK(guest_mpeg_import(AV_NID_START, AV_PLAYER, AV_CONFIG, 0, 0, 0) == 0, "psmf-fail: the movie starts");
+        int refused = 0;
+        for (int i = 0; i < 30; i++) {
+            if (i == 6) CHECK(sr_hle_test_psmf_decoder_failures_named() == named, "psmf-fail: no line while it decodes");
+            (void)silent_update(); (void)silent_update();
+            refused += silent_picture(GUEST_BUF, &pts) != 0u;
+        }
+        CHECK(refused == 2 && (int64_t)pts == av_video_pts(4), "psmf-fail: the player stays on its last picture");
+        CHECK(sr_hle_test_psmf_decoder_failures_named() == named + 1u, "psmf-fail: the failure is named once for the movie");
+        (void)guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0);
+    }
+    silent_close(image);
+    sp_backend_restore(before);
+}
+
 /* What a PSP recorded for a start (pspautotests tests/video/psmfplayer/start.expected, e37443a6; play mode 9 on boot
- * 410 too), for a file that is missing (setpsmf.expected, e37443a6; boot 410) and for a create
+ * 410 of probe case 261 too), for a file that is missing (setpsmf.expected, e37443a6; boot 410) and for a create
  * (create.expected, e37443a6; boot 406 for the missing sceMpegInit). */
 static uint32_t start_with(uint32_t video, uint32_t vnum, uint32_t audio, uint32_t anum, uint32_t mode) {
     const uint32_t words[6] = {video, vnum, audio, anum, mode, 1u};
@@ -8771,12 +8827,12 @@ static void test_player_recorded_refusals(void) {
 
     /* A second create, over the same word and over another one: refused, the first player lives on. */
     const uint32_t kept = MEM_R32(AV_PLAYER);
-    CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0x80618005u && MEM_R32(AV_PLAYER) == 0u,
-          "psmf-create: over a living player it answers 0x80618005 and clears the word");
-    MEM_W32(AV_PLAYER, kept);
-    CHECK(silent_status() == 2u, "psmf-create: a kept copy of the word still names the first player");
+    CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0x80618005u && MEM_R32(AV_PLAYER) == kept,
+          "psmf-create: over a living player it answers 0x80618005 and leaves the word");
+    CHECK(silent_status() == 2u, "psmf-create: the word still names the first player");
     MEM_W32(LC_PLAYERS, 0xffffffffu);
-    CHECK(guest_mpeg_import(AV_NID_CREATE, LC_PLAYERS, AV_CREATE, 0, 0, 0) == 0x80618005u && MEM_R32(LC_PLAYERS) == 0u,
+    CHECK(guest_mpeg_import(AV_NID_CREATE, LC_PLAYERS, AV_CREATE, 0, 0, 0) == 0x80618005u &&
+              MEM_R32(LC_PLAYERS) == 0xffffffffu,
           "psmf-create: a second player beside it is refused too");
     CHECK(silent_status() == 2u && guest_mpeg_import(AV_NID_DELETE, AV_PLAYER, 0, 0, 0, 0) == 0u, "psmf-create: the first is deleted");
     CHECK(guest_mpeg_import(AV_NID_CREATE, AV_PLAYER, AV_CREATE, 0, 0, 0) == 0u &&
@@ -8893,6 +8949,7 @@ int main(int argc, char **argv) {
     test_player_get_psmf_info();
     test_player_handle_word();
     test_silent_player_counts_updates();
+    test_silent_player_names_a_decoder_that_fails();
     test_player_recorded_refusals();
     test_paused_player_holds_its_picture();
     test_player_audio_frame_over_2_kib();

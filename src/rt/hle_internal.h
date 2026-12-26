@@ -411,6 +411,7 @@ typedef struct {
      * project's ATRAC3+ bridge decoding one compressed frame per guest block. */
     int h264;                                  /* sr_h264 instance, -1 when unavailable */
     int h264Unavailable;                       /* decoder creation already failed once */
+    int decoderFailureNamed;                   /* psmf_name_decoder_failure, for the movie that is open */
     int64_t videoClock; int videoClockValid;   /* running presentation time per picture */
     int64_t auPts[PSMF_OUT_PTS_CAPACITY];     /* one entry per submitted picture */
     int auPtsHead, auPtsCount; uint64_t auPtsLost;
@@ -1359,6 +1360,7 @@ void psmf_av_video_presented(uint32_t addr, int32_t stride, int32_t fmt);
 void psmf_av_audio_by_content(PsmfAvStream *st, int ch, uint32_t buf, uint32_t bytes, uint32_t bytes_per_frame, uint32_t rate_hz);
 void psmf_av_audio_submit(int ch, uint32_t buf, uint32_t bytes, uint32_t bytes_per_frame, uint32_t rate_hz);
 void psmf_player_release(SrPsmfPlayer *p);
+unsigned psmf_live_players(void);
 FILE *sr_fopen_utf8(const char *path, const wchar_t *mode);
 extern uint32_t s_main_module_uid;
 extern const SrMainModuleRecord *s_main_module_record;

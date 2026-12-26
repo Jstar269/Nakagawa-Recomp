@@ -1501,10 +1501,11 @@ Semantic handler census: **666** handlers across **30** API families, covering *
 - **`h_USec2SysClockWide`** (`sceKernel`): `sceKernelUSec2SysClockWide` (0xc8cd158c)
   - Limitation: returns the unsigned microsecond duration in $v0 with a zero $v1 high word under the runtime's microsecond SceKernelSysClock representation; hardware conversion is not measured
 - **`h_UnloadModule_Trace`** (`sceKernel`): `sceKernelUnloadModule` (0x2e0911aa)
-  - Limitation: a started module is refused with 0x80020138 and stays loaded, as measured; a successful unload answers 0 here where the PSP measured the module's UID; an unknown module's code and an unload with a thread still running are not measured
+  - Limitation: unloading the title's copy of the scePsmfPlayer library closes the players it left, which is not measured; a started module is refused with 0x80020138 and stays loaded, as measured; a successful unload answers 0 here where the PSP measured the module's UID; an unknown module's code and an unload with a thread still running are not measured
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-MODULE-NOSTART-001: nostart-unload-started, nostart-stop-unload, nostart-lib-unload-started, stoponly-unload-started, stoponly-stop-unload)
   - Evidence: tests/native/hle_thread_selftest.c:test_real_module_start_lifecycle
   - Evidence: tests/native/hle_thread_selftest.c:test_late_prx_unload_reload_lifecycle
+  - Evidence: tests/native/hle_thread_selftest.c:test_player_library_unload_closes_its_players
 - **`h_UnlockLwMutex`** (`sceKernel`): `sceKernelUnlockLwMutex` (0x15b6446b), `_sceKernelUnlockLwMutex` (0xbeed3a47)
   - Limitation: owner release, direct hand-off to one waiter, and non-owner/underflow behavior are measured; invalid workareas, negative or excessive unlock counts, and several-waiter ordering are not measured: waiters are served in arrival order, or by current priority under attr 0x100 (PPSSPP-derived, not PSP-measured)
   - Evidence: docs/HARDWARE_ORACLE.md (Kernel-object semantics, PSP-B1-01 and PSP-B2-01 LwMutex cells)
@@ -2211,9 +2212,9 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells
   - Evidence: tests/native/psmf_media_selftest.c:test_player_config_and_break_while_playing
 - **`h_PsmfCreate`** (`scePsmf`): `scePsmfPlayerCreate` (0x235d8787)
-  - Limitation: a create refused for its size or priority over a living player ends that player here, which is not recorded; a title whose own sceMpeg module runs as guest code is not asked for sceMpegInit
+  - Limitation: the 0x80618005 leaves the caller's word alone, where one run that is not evidence by itself (boot 410) saw it cleared; a create refused for its size or priority over a living player ends that player here, which is not recorded; a title whose own sceMpeg module runs as guest code is not asked for sceMpegInit
   - Evidence: PSPAutotests tests/video/psmfplayer/create.expected (e37443a6, recorded on a PSP): 0x80616005 for a buffer under 0x285800 bytes, 0x80616008 for a priority outside 16 to 109, 0x80618005 for a second player while the first lives on
-  - Evidence: probe case 261 (hle-psmf-player, #6094) on a PSP-3000, boot 406: 0x80618009 without sceMpegInit, after the size and the priority; boot 410, not evidence by itself: a refused create clears the player word
+  - Evidence: probe case 261 (hle-psmf-player, #6094) on a PSP-3000, boot 406: 0x80618009 without sceMpegInit, after the size and the priority
   - Evidence: tests/native/psmf_media_selftest.c:test_player_recorded_refusals
   - Evidence: tests/native/psmf_media_selftest.c:test_player_temp_buf_config_and_break_cells
   - Evidence: tests/native/psmf_media_selftest.c:test_player_handle_word
@@ -2232,7 +2233,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/psmf_media_selftest.c:test_player_get_psmf_info
   - Evidence: tests/native/hle_thread_selftest.c:test_runtime_placed_modules
 - **`h_PsmfGetVideo`** (`scePsmf`): `scePsmfPlayerGetVideoData` (0x46f61f8b)
-  - Limitation: host HLE player; requires host codec backend; a movie without sound goes on by one picture for every two updates, as recorded; with sound, where a PSP is not recorded, by one for every call; a paused player gives its last picture again, as pspautotests video/psmfplayer getvideodata.expected and playmode.expected (49ed32cd, corroboration only) record, without the one further picture they show after the pause (#5639)
+  - Limitation: host HLE player; requires host codec backend; a movie without sound goes on by one picture for every two updates, as recorded, and a call after one update answers 0 and leaves the buffer alone (pspautotests playmode.expected: 51 of 100 calls wrote it, here 50); with sound, where a PSP is not recorded, one new picture for every call; a paused player gives its last picture again, as pspautotests video/psmfplayer getvideodata.expected and playmode.expected (49ed32cd, corroboration only) record, without the one further picture they show after the pause (#5639)
 - **`h_PsmfRelease`** (`scePsmf`): `scePsmfPlayerReleasePsmf` (0xe792cd94)
   - Limitation: the recorded states are the ones checked; the refusals have no test through this NID
   - Evidence: PSPAutotests tests/video/psmfplayer/releasepsmf.expected (e37443a6, recorded on a PSP): 0 from STANDBY on, then INIT; 0x80616001 in INIT and for a deleted player

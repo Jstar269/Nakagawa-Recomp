@@ -1253,7 +1253,17 @@ int iso_sector_extent_path(const char *guest_path, char *out, size_t out_size) {
     return 0;
 }
 
+/* One module file on the disc, by its path and its first bytes (test_player_library_unload_closes_its_players). */
+#define DISC_MODULE_LBA 0x2f00u
+static const char *s_disc_module_path;
+static uint8_t s_disc_module_head[0x80];
+
 int iso_lookup(const char *guest_path, uint32_t *out_lba, uint32_t *out_size) {
+    if (s_disc_module_path && guest_path && strcmp(guest_path, s_disc_module_path) == 0) {
+        if (out_lba) *out_lba = DISC_MODULE_LBA;
+        if (out_size) *out_size = 2048u;
+        return 0;
+    }
     if (s_disc_image_enabled) return disc_image_lookup(guest_path, out_lba, out_size);
     if (s_identity_disc_files_enabled && guest_path) {
         for (uint32_t i = 0; i < sizeof(s_identity_disc_files) / sizeof(s_identity_disc_files[0]); i++) {
@@ -1340,6 +1350,11 @@ int iso_sector_count(uint32_t *out_sectors) {
 }
 
 int iso_read(uint32_t lba, uint32_t offset, void *dst, uint32_t bytes) {
+    if (s_disc_module_path && lba == DISC_MODULE_LBA) {
+        if (!dst || offset != 0u || bytes > sizeof(s_disc_module_head)) return -1;
+        memcpy(dst, s_disc_module_head, bytes);
+        return (int)bytes;
+    }
     if (s_disc_image_enabled) return disc_image_read(lba, offset, dst, bytes);
     if (s_umd_io_synthetic_enabled && dst) {
         if (lba == UINT32_MAX) return -1; /* synthetic split file has a host I/O failure */
@@ -2996,6 +3011,70 @@ static uint32_t rt_shadow_import(void) {
     return sr_syscall(&cpu, RT_HLE_SHADOW_NID);
 }
 
+/* A player made by the host's scePsmfPlayer lives in the title's copy of the library, which the module table knows as
+ * a record without an image when the title declares none (#6094): unloading that module closes the player, however the
+ * file is recognised, and unloading any other module leaves it alone.
+ * MUTANT: leave out close_psmf_players_with_module -- the next create answers 0x80618005 for good.
+ * MUTANT: close the players with every module -- the player beside another module is gone. */
+static uint32_t player_library_create(void) {
+    CpuState cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    MEM_W32(0x08906110u, 0x08a00000u);
+    MEM_W32(0x08906114u, 0x00285800u);
+    MEM_W32(0x08906118u, 0x20u);
+    cpu.r[4] = 0x08906100u;
+    cpu.r[5] = 0x08906110u;
+    return sr_syscall(&cpu, 0x235d8787u);
+}
+static void player_library_head(uint32_t at, const char *name) {
+    memset(s_disc_module_head, 0, sizeof(s_disc_module_head));
+    if (!name) {                /* a plain ELF: no name in its first bytes */
+        memcpy(s_disc_module_head, "\177ELF", 4u);
+        return;
+    }
+    if (at) {
+        memcpy(s_disc_module_head, "~SCE", 4u);
+        s_disc_module_head[4] = (uint8_t)at;
+    }
+    memcpy(s_disc_module_head + at, "~PSP", 4u);
+    snprintf((char *)s_disc_module_head + at + 0x0au, 28u, "%s", name);
+}
+static void test_player_library_unload_closes_its_players(void) {
+    extern unsigned sr_hle_test_psmf_players_used(void);
+    static const struct { const char *path, *name; uint32_t at; int closes; const char *what; } CASES[] = {
+        {"disc0:/PSP_GAME/USRDIR/MODULE/LIBPSMFPLAYER.PRX", NULL, 0u, 1, "psmf unload: the SDK's file name"},
+        {"disc0:/PSP_GAME/USRDIR/movie.prx", "scePsmfP_library", 0u, 1, "psmf unload: the module name in a ~PSP header"},
+        {"disc0:/PSP_GAME/USRDIR/movie.prx", "libpsmfplayer", 0x40u, 1, "psmf unload: the same behind a ~SCE header"},
+        {"disc0:/PSP_GAME/USRDIR/libpsmfplayer.prx", "other_library", 0u, 0, "psmf unload: another module under that file name"},
+        {"disc0:/PSP_GAME/USRDIR/psmf.prx", "scePsmf_library", 0u, 0, "psmf unload: the scePsmf library beside it"},
+        {"disc0:/PSP_GAME/USRDIR/sound.prx", NULL, 0u, 0, "psmf unload: any other module"},
+    };
+    sr_hle_test_module_reset();
+    expect(sr_hle_test_psmf_players_used() == 0u, "psmf unload: no player at the start");
+    for (size_t i = 0; i < sizeof(CASES) / sizeof(CASES[0]); i++) {
+        s_disc_module_path = CASES[i].path;
+        player_library_head(CASES[i].at, CASES[i].name);
+        for (int movie = 0; movie < 2; movie++) {     /* the library comes and goes with each movie */
+            const uint32_t uid = rt_load(CASES[i].path, 0u);
+            expect(uid != 0u && (uid & 0x80000000u) == 0u &&
+                       rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid, "psmf unload: the module starts");
+            const uint32_t made = player_library_create();
+            expect(made == (movie == 0 || CASES[i].closes ? 0u : 0x80618005u), CASES[i].what);
+            expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
+                       sr_hle_test_psmf_players_used() == 1u, "psmf unload: a stopped library keeps its player");
+            expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
+                       sr_hle_test_psmf_players_used() == (CASES[i].closes ? 0u : 1u), CASES[i].what);
+        }
+        CpuState cpu;
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = 0x08906100u;
+        expect(sr_syscall(&cpu, 0x9b71a274u) == (CASES[i].closes ? 0x80616001u : 0u),
+               "psmf unload: a player that is gone can't be deleted, a living one can");
+        s_disc_module_path = NULL;
+    }
+    sr_hle_test_module_reset();
+}
+
 static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *alpha_path) {
     extern void sr_hle_test_partition_reset(void);
     uint32_t base = 0;
@@ -3025,10 +3104,23 @@ static void test_runtime_placed_hle_shadow(const char *alpha_guest, const char *
                s_rt_start_calls == 0u && sr_hle_test_started_export(RT_HLE_SHADOW_NID) == 0u &&
                rt_shadow_import() == RT_HLE_SHADOW_HOST,
            "runtime placement: by default a host-served module's start leaves the host handler");
+    /* Its image exports scePsmfPlayerCreate, so the player the host made for the title goes with it (#6094). */
+    extern unsigned sr_hle_test_psmf_players_used(void);
+    expect(sr_hle_register_late_import(0x235d8787u, base + RT_QUERY) && player_library_create() == 0u &&
+               sr_hle_test_psmf_players_used() == 1u,
+           "runtime placement: the host makes a player for the module that exports the library");
     expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
                sr_hle_resolve_late_import(RT_HLE_SHADOW_NID) == SR_HLE_LATE_BUILTIN,
            "runtime placement: unloading the unstarted module restores the builtin");
+    expect(sr_hle_test_psmf_players_used() == 0u && player_library_create() == 0u,
+           "runtime placement: its player went with it, and a new one can be made");
+    {
+        CpuState gone;
+        memset(&gone, 0, sizeof(gone));
+        gone.r[4] = 0x08906100u;
+        expect(sr_syscall(&gone, 0x9b71a274u) == 0u, "runtime placement: the new player is deleted");
+    }
 
     /* Real module start: before start the host handler runs; once module_start has run the
      * guest body owns the NID; unload hands it back to the host handler. */
@@ -88942,6 +89034,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_utility_av_module_state();
     test_utility_usb_module_state();
     test_utility_module_table();
+    test_player_library_unload_closes_its_players();
     test_watchdog_wait_object_names();
     test_controlled_unsupported_registration();
     test_kernel_import_sweep_explicit_refusals();
