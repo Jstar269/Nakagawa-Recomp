@@ -38,7 +38,7 @@ from import_fixtures import (
 )
 from psp_import_table import UNATTRIBUTED_LIBRARY
 from psp_oracle import user_mode_imports
-from psp_oracle import parse_golden, protocol
+from psp_oracle import oracle_matrix, parse_golden, protocol
 from psp_oracle.protocol import (
     ProtocolError,
     STATUSES,
@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213},
+                         | {204, 206, 207, 208, 209, 213, 240, 241, 242, 243},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -7793,7 +7793,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         # are built from their own sources, not families.
         registered = (*self.ALL_FAMILIES, *HleIssuesProbeTests.CASES, ("hle-self-stop-helper", 172),
                       ("hle-nostart-helper", 197), ("hle-stoponly-helper", 198),
-                      ("hle-nostart-lib-helper", 199))
+                      ("hle-nostart-lib-helper", 199), ("hle-module-calls-helper", 242),
+                      *((case, case_id) for case, case_id, *_ in ModuleThreadCallsProbeTests.CASES))
         self.assertEqual(sorted(pairs),
                          sorted((case, str(case_id)) for case, case_id, *_ in registered))
         all_ids = re.findall(r"^CASE_ID = (\d+)$", self.makefile, re.MULTILINE)
@@ -9651,14 +9652,16 @@ class HleIssuesProbeTests(unittest.TestCase):
         for name in PROBE_HARNESS_FUNCTIONS:
             with self.subTest(header=name):
                 self.assertEqual(len(re.findall(rf"^static \w+ {name}\(", header_code, re.M)), 1)
-        # The module-lifecycle block is the header's only optional part.
+        # The module-lifecycle block is the only optional part of what a probe gets; the block the module-call
+        # cases share with their helper module (#6094) stands before it.
         self.assertEqual(header_code.count("#ifndef PROBE_HLE_HARNESS_NO_LIFECYCLE"), 1)
         probes = sorted(self.fixture.glob("probe_*.c"))
         including = [path.name for path in probes
                      if PROBE_HARNESS_INCLUDE in path.read_text(encoding="utf-8")]
         self.assertEqual(including, [
             "probe_dmac_timing.c", "probe_ge_aa_line.c", "probe_ge_sample.c", "probe_hle_issues.c",
-            "probe_hle_measure.c", "probe_insn_trace.c", "probe_kernel_semantics.c", "probe_memory_edge.c",
+            "probe_hle_measure.c", "probe_hle_nostart_helper.c", "probe_insn_trace.c", "probe_kernel_semantics.c",
+            "probe_memory_edge.c",
             "probe_module_start.c"])
         for path in probes:
             raw = _c_code(path.read_text(encoding="utf-8"))
@@ -16774,7 +16777,8 @@ class KernelSemanticsProbeTests(unittest.TestCase):
         cls.probe = probe_source(fixture / "probe_kernel_semantics.c")
         cls.issues = probe_source(fixture / "probe_hle_issues.c")
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
-        cls.code = _c_code(cls.probe)
+        # ModuleThreadCallsProbeTests pins #6094's sections; the rules below are for the others.
+        cls.code = _c_code(ModuleThreadCallsProbeTests.section(cls.probe)[1])
         cls.bodies = _c_function_bodies(cls.code)
 
     def _case_block(self) -> str:
@@ -16888,6 +16892,9 @@ class KernelSemanticsProbeTests(unittest.TestCase):
                                     "host0:/partition_place_log.txt",
                                     "host0:/partition_frag_log.txt",
                                     "host0:/partition_high_frag_log.txt",
+                                    "host0:/hle_thread_time_calls_log.txt",
+                                    "host0:/hle_module_calls_log.txt",
+                                    "host0:/hle_module_calls_edge_log.txt",
                                     "disc0:/UMD_DATA.BIN",
                                     "disc0:/PSP_GAME/PARAM.SFO", "umd0:",
                                     "host0:/nakagawa_transport_write.bin"})
@@ -17328,6 +17335,146 @@ class _SafeScalarRows:
             raise AssertionError(f"{function}: its paths do not all emit the same rows: "
                                  f"{sorted(sequences)}")
         return next(iter(sequences))
+
+
+class ModuleThreadCallsProbeTests(unittest.TestCase):
+    """CASE=hle-thread-time-calls (240), hle-module-calls (241) and hle-module-calls-edge (243) in
+    probe_kernel_semantics.c, with the helper module of case 242 (#6094). The probes may write only
+    host0 and their own memory, pass no NULL output pointer, wait only with a timeout, and make the
+    calls most likely to end the launch last."""
+
+    CASES = (
+        ("hle-thread-time-calls", 240, "KS_CASE_THREAD_TIME", "PSP-HLE-THREAD-TIME-001"),
+        ("hle-module-calls", 241, "KS_CASE_MODULE_CALLS", "PSP-HLE-MODULE-CALLS-001"),
+        ("hle-module-calls-edge", 243, "KS_CASE_MODULE_CALLS_EDGE", "PSP-HLE-MODULE-CALLS-002"),
+    )
+    START = ("#if PSP_ORACLE_CASE == KS_CASE_THREAD_TIME || PSP_ORACLE_CASE == KS_CASE_MODULE_CALLS || \\\n")
+    END = "#endif /* KS_CASE_MODULE_CALLS, KS_CASE_MODULE_CALLS_EDGE */\n"
+    # Every firmware call the sections may make.
+    CALLS = frozenset({
+        "sceIoOpen", "sceIoClose", "sceIoRead", "sceIoWrite", "sceIoRemove",
+        "sceKernelLoadModule", "sceKernelStartModule", "sceKernelStopModule", "sceKernelUnloadModule",
+        "sceKernelQueryModuleInfo", "sceKernelGetModuleId", "sceKernelGetModuleIdByAddress",
+        "sceKernelCreateThread", "sceKernelStartThread", "sceKernelDeleteThread", "sceKernelDelayThread",
+        "sceKernelTerminateThread", "sceKernelTerminateDeleteThread", "sceKernelExitThread",
+        "sceKernelExitDeleteThread", "sceKernelSuspendThread", "sceKernelResumeThread",
+        "sceKernelWakeupThread", "sceKernelReleaseWaitThread", "sceKernelReferThreadStatus",
+        "sceKernelGetThreadId", "sceKernelGetThreadCurrentPriority", "sceKernelChangeThreadPriority",
+        "sceKernelWaitThreadEnd", "sceKernelWaitThreadEndCB",
+        "sceKernelCreateSema", "sceKernelDeleteSema",
+        "sceKernelCreateCallback", "sceKernelDeleteCallback", "sceKernelNotifyCallback",
+        "sceKernelCheckCallback", "sceKernelGetCallbackCount", "sceKernelReferCallbackStatus",
+        "sceKernelRegisterExitCallback", "sceKernelSetAlarm", "sceKernelCancelAlarm",
+        "sceKernelSuspendDispatchThread", "sceKernelResumeDispatchThread",
+        "sceKernelCpuSuspendIntr", "sceKernelCpuResumeIntr",
+        "sceKernelDcacheWritebackAll", "sceKernelDcacheWritebackInvalidateAll",
+        "sceKernelGetGPI", "sceKernelLibcClock", "sceKernelGetSystemTimeLow",
+        "sceRtcGetCurrentTick", "sceRtcGetCurrentClockLocalTime", "sceRtcGetTick",
+    })
+    HELPER_CALLS = frozenset({
+        "sceKernelGetThreadId", "sceKernelGetThreadCurrentPriority", "sceKernelReferThreadStatus",
+        "sceKernelGetModuleId", "sceKernelStopUnloadSelfModuleWithStatus", "sceKernelDelayThread",
+        "sceKernelSleepThread", "sceKernelExitDeleteThread", "sceKernelCreateThread", "sceKernelStartThread",
+    })
+    probe: ClassVar[str]
+    makefile: ClassVar[str]
+    harness: ClassVar[str]
+    code: ClassVar[str]
+    helper: ClassVar[str]
+    root: ClassVar[Path]
+
+    @classmethod
+    def section(cls, probe: str) -> tuple[str, str]:
+        """(the three cases' text, the probe without it)."""
+        start = probe.index(cls.START)
+        end = probe.index(cls.END) + len(cls.END)
+        return probe[start:end], probe[:start] + probe[end:]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.root = Path(__file__).resolve().parents[1]
+        fixture = cls.root / "tests" / "fixtures" / "psp_oracle"
+        cls.probe = probe_source(fixture / "probe_kernel_semantics.c")
+        cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
+        cls.harness = (fixture / PROBE_HARNESS_HEADER).read_text(encoding="utf-8")
+        cls.code = _c_code(cls.section(cls.probe)[0])
+        helper = (fixture / "probe_hle_nostart_helper.c").read_text(encoding="utf-8")
+        cls.helper = _c_code(helper[helper.index("#ifdef NK_HELPER_MODULE_CALLS\n"):
+                                    helper.index("#else /* NK_HELPER_MODULE_CALLS */\n")])
+
+    def test_cases_are_registered_with_their_log_and_helper(self) -> None:
+        for case, case_id, macro, test_id in self.CASES:
+            with self.subTest(case=case):
+                stem = case.replace("-", "_")
+                self.assertIn(f"else ifeq ($(CASE),{case})\nCASE_ID = {case_id}\n", self.makefile)
+                self.assertIn(f"else ifeq ($(CASE),{case})\nTARGET = $(BUILD_DIR)/{stem}\n"
+                              "OBJS = $(BUILD_DIR)/probe_kernel_semantics.o\n", self.makefile)
+                self.assertIn(f"#define {macro} {case_id}", self.probe)
+                self.assertIn(f'#define HLE_CAMPAIGN_ID "{case}"\n#define HLE_TEST_ID "{test_id}"\n'
+                              f'#define HLE_LOG "host0:/{stem}_log.txt"', self.probe)
+                self.assertEqual(_campaign_host0_log_path(Path("/scratch"), case).name, f"{stem}_log.txt")
+                self.assertEqual(_campaign_completeness_contract(case), "strict-golden-sequence")
+                self.assertIn(case, parse_golden.HLE_MACHINERY_STATUS_CASES)
+        for case in ("hle-module-calls", "hle-module-calls-edge"):
+            self.assertEqual(oracle_matrix.COMPANION_CASES[case], ("hle-module-calls-helper",))
+        self.assertIn("TARGET = $(BUILD_DIR)/hle_module_calls_helper\n"
+                      "OBJS = $(BUILD_DIR)/probe_hle_nostart_helper.o\nLDFLAGS += -nostartfiles\n",
+                      self.makefile)
+
+    def test_every_row_is_named_in_the_probe_and_every_named_row_is_registered(self) -> None:
+        named = set(re.findall(r'"((?:tt|mc|me)-[a-z0-9-]+)"', self.code))
+        rows = {row for case, *_ in self.CASES for row in CAMPAIGN_PROBE_CASES[case][0].semantic_cases}
+        self.assertEqual(sorted(rows - named), [])
+        # What is named and is no row is a step name of its own or a thread's name.
+        self.assertEqual(sorted(named - rows), [
+            "mc-life-load", "me-args-load", "me-live-thread-end", "me-live-thread-load",
+            "me-live-thread-start", "me-live-thread-stop", "me-live-thread-unload", "me-self-after",
+            "me-self-call", "me-self-end", "me-self-start"])
+
+    def test_the_calls_are_the_reviewed_ones_and_the_self_unload_is_last(self) -> None:
+        self.assertEqual(sorted(set(re.findall(r"\b(sce[A-Z]\w+)\s*\(", self.code)) - self.CALLS), [])
+        self.assertEqual(set(re.findall(r"\b(sce[A-Z]\w+)\s*\(", self.helper)), self.HELPER_CALLS)
+        last = CAMPAIGN_PROBE_CASES["hle-module-calls-edge"][0].semantic_cases[-3:]
+        self.assertEqual(last, ("me-self-stop", "me-self-stop-args", "me-self-stop-refused"))
+        last = CAMPAIGN_PROBE_CASES["hle-thread-time-calls"][0].semantic_cases[-3:]
+        self.assertEqual(last, ("tt-dispatch-off", "tt-alarm-handler", "tt-interrupts-off"))
+
+    def test_files_are_the_probes_own_on_host0(self) -> None:
+        paths = set(re.findall(r'"([a-z0-9_]+:/[^"]*)"', self.code))
+        self.assertEqual(paths, {
+            "host0:/hle_module_calls_helper.prx", "host0:/nk_mc_garbage.prx", "host0:/nk_mc_empty.prx",
+            "host0:/nk_mc_cut.prx", "host0:/nk_mc_no_such_file.prx", "ms0:/nk_mc_no_such_file.prx",
+            "host0:/nk_mc_no_such_folder/a.prx", "host0:/", "nk_mc_nodev:/a.prx"})
+        opened = re.findall(r"sceIoOpen\((\w+), ([^,]+),", self.code)
+        self.assertEqual(sorted(opened), [
+            ("MC_CUT", "PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC"), ("MC_HELPER", "PSP_O_RDONLY"),
+            ("path", "PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC")])
+        self.assertEqual(sorted(re.findall(r"make_file\((\w+),", self.code)), ["MC_EMPTY", "MC_GARBAGE"])
+        self.assertEqual(sorted(re.findall(r"sceIoRemove\((\w+)\)", self.code)),
+                         ["MC_CUT", "MC_EMPTY", "MC_GARBAGE"])
+
+    def test_waits_have_an_end_and_output_pointers_are_the_probes_own(self) -> None:
+        for name, position in (("sceKernelWaitThreadEnd", 1), ("sceKernelWaitThreadEndCB", 1),
+                               ("sceKernelStartModule", 3), ("sceKernelStopModule", 3)):
+            calls = re.findall(rf"\b{name}\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)", self.code)
+            self.assertTrue(calls, name)
+            for call in calls:
+                arguments = [part.strip() for part in re.split(r",(?![^(]*\))", call)]
+                self.assertRegex(arguments[position], r"^&\w+$", f"{name}({call})")
+        self.assertIn("s_block.self_status = &self_status;", self.code)
+        self.assertEqual(sorted(re.findall(r"while \(([^{]*)\) \{", self.code)), [
+            "(day_at == 0u || time_at == 0u) && now_us() - began < 1500000u",
+            "now_us() - spin < 100000u", "s_n < words"])
+        for banned in ("for (;;)", "do {", "goto ", "malloc(", "sceKernelSleepThread"):
+            self.assertNotIn(banned, self.code)
+
+    def test_the_import_block_names_the_recorded_nids(self) -> None:
+        block = dict(re.findall(r'IMPORT_FUNC \\"ModuleMgrForUser\\", 0x([0-9A-F]{8}), (\w+)', self.harness))
+        names = (self.root / "src" / "rt" / "nid_names.h").read_text(encoding="utf-8").lower()
+        self.assertEqual(len(block), 9)
+        for nid, name in block.items():
+            with self.subTest(name=name):
+                self.assertRegex(names, rf'0x{nid.lower()}u?, *"[^"]*{name.lower()}"')
 
 
 class SafeScalarProbeTests(unittest.TestCase):
@@ -23493,6 +23640,9 @@ class Record20261015Tests(unittest.TestCase):
             ("partition-frag", "PSP-KERNEL-PARTITION-002", "MEASURED"),
             ("partition-high-frag", "PSP-KERNEL-PARTITION-003", "MEASURED"),
             ("ge-transfer-mirror", "PSP-GE-XFER-MIRROR-001", "MEASURED"),
+            ("hle-thread-time-calls", "PSP-HLE-THREAD-TIME-001", "NOT_RUN"),
+            ("hle-module-calls", "PSP-HLE-MODULE-CALLS-001", "NOT_RUN"),
+            ("hle-module-calls-edge", "PSP-HLE-MODULE-CALLS-002", "NOT_RUN"),
         )
         docs = {row[0]: row for row in self._table_rows(self.doc) if len(row) == 4}
         readme = {row[0]: row for row in self._table_rows(self.readme) if len(row) == 3}

@@ -12,7 +12,7 @@
 #define NK_PROBE_HLE_HARNESS_H
 
 #ifdef NK_PROBE_MODULE_CALLS
-/* What the module-call cases (probe_hle_measure.c) and their helper module
+/* What the module-call cases (probe_kernel_semantics.c) and their helper module
    (probe_hle_nostart_helper.c, -DNK_HELPER_MODULE_CALLS) agree on: the block module_start is given
    and the words the helper writes back. */
 #define MC_SENTINEL 0xA5A5A5A5u

@@ -2003,7 +2003,7 @@ _register_campaign_probe(
     "hle-module-nostart", "PSP-HLE-MODULE-NOSTART-001", HLE_MODULE_NOSTART_ROWS,
 )
 
-# #6094's calls a tennis game makes and no PSP had answered for (probe_hle_measure.c). 240: threads, the
+# #6094's calls a tennis game makes and no PSP had answered for (probe_kernel_semantics.c). 240: threads, the
 # exit callback, the data cache and the libc clocks. 241 and 243: the module manager on a module of our own
 # (case 242, probe_hle_nostart_helper.c, loaded from host0). Every record is PASS with its raw words, or SKIP
 # when the thread, callback or module it needs was not made; a word nobody wrote is the preset sentinel.
@@ -2051,7 +2051,7 @@ HLE_MODULE_CALLS_ROWS = (
 _register_campaign_probe("hle-module-calls", "PSP-HLE-MODULE-CALLS-001", HLE_MODULE_CALLS_ROWS)
 HLE_MODULE_CALLS_EDGE_ROWS = (
     ("me-busy-start", 20), ("me-busy-stop", 20), ("me-load-cut-52", 1), ("me-load-cut-512", 1),
-    ("me-path-kernel", 0), ("me-option-kernel", 1), ("me-args-kernel", 4), ("me-path-null", 0),
+    ("me-path-kernel", 0), ("me-option-kernel", 1), ("me-args-kernel", 4),
     ("me-start-own", 1), ("me-unload-own", 0), ("me-live-thread", 14), ("me-self-stop", 23),
     ("me-self-stop-args", 23), ("me-self-stop-refused", 23),
 )

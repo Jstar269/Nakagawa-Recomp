@@ -782,13 +782,13 @@ OBJS = $(BUILD_DIR)/probe_hle_nostart_helper.o
 LDFLAGS += -nostartfiles -Wl,-e,0xffffffff
 else ifeq ($(CASE),hle-thread-time-calls)
 TARGET = $(BUILD_DIR)/hle_thread_time_calls
-OBJS = $(BUILD_DIR)/probe_hle_measure.o
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
 else ifeq ($(CASE),hle-module-calls)
 TARGET = $(BUILD_DIR)/hle_module_calls
-OBJS = $(BUILD_DIR)/probe_hle_measure.o
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
 else ifeq ($(CASE),hle-module-calls-edge)
 TARGET = $(BUILD_DIR)/hle_module_calls_edge
-OBJS = $(BUILD_DIR)/probe_hle_measure.o
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
 # Their helper PRX: module_start and module_stop are its own, so no crt0_prx.
 else ifeq ($(CASE),hle-module-calls-helper)
 TARGET = $(BUILD_DIR)/hle_module_calls_helper
