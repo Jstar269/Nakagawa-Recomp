@@ -25,8 +25,11 @@
  * a fan translation) keep two expansions. When that name already holds an
  * image recorded for another identity (the first 64 bits of two hashes alike,
  * which takes a crafted file), it is never overwritten: <id> is then the whole
- * identity. The same disc in another container (a CSO and a ZSO of one .iso)
- * has other bytes, so it is expanded again.
+ * identity. An image there with no .source (an import stopped before it wrote
+ * one, or somebody else's file) is replaced when it holds the same bytes as
+ * this expansion, so a stopped import leaves no second copy; any other is kept
+ * and the whole identity names the new one. The same disc in another container
+ * (a CSO and a ZSO of one .iso) has other bytes, so it is expanded again.
  *
  * The bytes recorded are the bytes expanded. The source is held open for the
  * whole import with writes denied where the platform has share modes

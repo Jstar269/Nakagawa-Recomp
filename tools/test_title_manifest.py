@@ -251,6 +251,9 @@ class TitleManifestTests(unittest.TestCase):
         retail["disc"]["compatible_revisions"] = ["TEST00002"]
         with self.assertRaisesRegex(title_manifest.TitleManifestError, "forbidden"):
             title_manifest.validate_manifest(retail)
+        retail["disc"]["compatible_revisions"] = None
+        with self.assertRaisesRegex(title_manifest.TitleManifestError, "forbidden"):
+            title_manifest.validate_manifest(retail)
 
         retail["disc"] = {
             "id": "TEST00001",
@@ -978,8 +981,10 @@ class GuestModuleBaseTests(unittest.TestCase):
         self.assertEqual(normalized["modules"][0]["load_address_evidence"], "measured-ppsspp")
 
     def test_bad_guest_path_and_evidence_are_rejected(self) -> None:
-        with self.assertRaisesRegex(title_manifest.TitleManifestError, "guest_path"):
-            title_manifest.validate_manifest(self._with_module(guest_path="module/x.prx"))
+        for bad in ("module/x.prx", "disc0:relative:/test.prx", "disc0:", "xdisc0:/test.prx"):
+            with self.subTest(guest_path=bad), self.assertRaisesRegex(
+                    title_manifest.TitleManifestError, "guest_path"):
+                title_manifest.validate_manifest(self._with_module(guest_path=bad))
         with self.assertRaisesRegex(title_manifest.TitleManifestError, "evidence"):
             title_manifest.validate_manifest(self._with_module(load_address_evidence="guess"))
 

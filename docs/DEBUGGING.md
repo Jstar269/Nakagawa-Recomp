@@ -337,7 +337,8 @@ python tools/perf_attribution.py --release-baseline <private plan.json> --candid
 The first form launches nothing. It checks the plan, each package's commit, executable, game and disc, and that
 the route, the seed and every absolute or `{package}` path the plan names exist. It cannot tell whether the route
 works. The second form runs each arm, a title in one mode, until the planned number of runs is accepted, in at most
-twice as many attempts. One unmeasured run comes first, so the caches are warm. It reads the processor load, the
+twice as many attempts. One unmeasured run comes first, so the caches are warm. It must finish the route and pass
+both edges of the window. Otherwise it is refused, counted, and made again. The tool reads the processor load, the
 driver and the display from Windows, so it accepts no run on another system.
 
 Keep one output folder for a candidate. Every launch is recorded in its `launches.jsonl` before it starts and stays

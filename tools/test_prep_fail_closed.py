@@ -451,9 +451,12 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
         for name in names:
             folder = self.dest_root / name
             folder.mkdir()
-            (folder / "marker.bin").write_bytes(name.encode())
+            (folder / f"note-{name}.txt").write_bytes(name.encode())
         events: list[ProgressEvent] = []
         self._assert_ready_and_clean(self._prepare(on_progress=events.append))
+        for name in names:  # what was the person's in them is in the install now (#5957)
+            note = self.dest_root / RAW_ISO / f"note-{name}.txt"
+            self.assertEqual(note.read_bytes(), name.encode())
         removed = [event.current_item for event in events
                    if event.operation == "Removed interrupted preparation folder"]
         for name in names:
@@ -896,7 +899,9 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
                         "install is in place" in result.error_message, attempt == "after promotion"
                     )
                     self.assertEqual(events[-1].stage, prep_engine.PrepStage.FAILED)
-                    self.assertEqual((retired / "marker.bin").read_bytes(), marker)
+                    # The person's file had moved before the removal was tried (#5957).
+                    self.assertEqual(
+                        (self.dest_root / RAW_ISO / "marker.bin").read_bytes(), marker)
                     self.assertEqual((retired / "manifest.json").read_bytes(), manifest_bytes)
                     self._assert_new_install_in_place()
                     self.assertEqual(list(self.dest_root.glob(".staging_*")), [])
@@ -966,12 +971,19 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
                     manifest_bytes = manifest
                 if manifest_bytes is not None:
                     (target / "manifest.json").write_bytes(manifest_bytes)
+                # An unreadable or foreign manifest is not this route's: the folder is left
+                # alone and named, before anything beside it changes (#5957).
+                refused = bool(manifest)
                 before = sorted(child.relative_to(target).as_posix() for child in target.rglob("*"))
                 events: list[ProgressEvent] = []
                 with mock.patch.object(json, "dump", side_effect=OSError("synthetic staging failure")):
                     result = self._prepare(on_progress=events.append)
                 self.assertFalse(result.success)
-                self.assertEqual(result.error_message, "synthetic staging failure")
+                if refused:
+                    self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
+                    self.assertIn(str(target.resolve()), result.error_message)
+                else:
+                    self.assertEqual(result.error_message, "synthetic staging failure")
                 self.assertTrue(retired.is_dir(), "the retired install was deleted")
                 self.assertEqual((retired / "manifest.json").read_bytes(), good_manifest)
                 self.assertTrue((retired / "disc" / "game.iso").samefile(self.iso_file))
@@ -980,6 +992,10 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
                     sorted(child.relative_to(target).as_posix() for child in target.rglob("*")),
                     before,
                 )
+                if refused:
+                    target.rename(self.temp_dir / f"moved-aside-{name}")
+                    self._assert_ready_and_clean(self._prepare())
+                    continue
                 kept = [event for event in events if event.operation == "Keeping retired folder"]
                 self.assertEqual([event.current_item for event in kept], [retired.name])
                 self.assertIn("not a complete install", kept[0].message)
@@ -1026,7 +1042,14 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
         self.assertEqual((retired / "marker.bin").read_bytes(), marker)
         self.assertEqual((retired / "manifest.json").read_bytes(), manifest_bytes)
         self.assertEqual((target / "other.bin").read_bytes(), b"other program")
+        # Nor does one that would succeed replace the other program's folder (#5957).
+        refused = self._prepare()
+        self.assertFalse(refused.success)
+        self.assertIn(str(target.resolve()), refused.error_message)
+        self.assertEqual((target / "other.bin").read_bytes(), b"other program")
+        target.rename(self.temp_dir / "moved-aside")
         self._assert_ready_and_clean(self._prepare())
+        self.assertEqual((target / "marker.bin").read_bytes(), marker)
 
     def test_previous_install_is_kept_when_the_promoted_folder_fails_the_output_check(self) -> None:
         marker, manifest_bytes = self._seed_previous_install(RAW_ISO)
@@ -1050,6 +1073,165 @@ class InterruptedPreparationTests(PreparationFailClosedCase):
         self.assertEqual((retired / "marker.bin").read_bytes(), marker)
         self.assertEqual((retired / "manifest.json").read_bytes(), manifest_bytes)
         self._assert_ready_and_clean(self._prepare())
+
+    def _tree(self, root: Path) -> dict[str, bytes | None]:
+        return {path.relative_to(root).as_posix(): path.read_bytes() if path.is_file() else None
+                for path in root.rglob("*") if not path.name.startswith(".promote_")}
+
+    def test_saves_and_notes_in_the_games_folder_stay(self) -> None:
+        """#5957: preparing a game again deleted what the person had in its folder."""
+        self._assert_ready_and_clean(self._prepare())
+        target = self.dest_root / RAW_ISO
+        mine = {
+            "memstick/PSP/SAVEDATA/TEST00001DATA00/DATA.BIN": b"synthetic save",
+            "notes.txt": b"my note",
+            "disc/label.txt": b"beside the image",
+            "extracted/sub/mine.bin": b"in the data folder",
+        }
+        for name, data in mine.items():
+            (target / name).parent.mkdir(parents=True, exist_ok=True)
+            (target / name).write_bytes(data)
+        (target / "empty").mkdir()
+        # A run that fails leaves them, a run killed at any step does not cost them, and a
+        # run that ends well has them in the new install.
+        with mock.patch.object(json, "dump", side_effect=OSError("synthetic staging failure")):
+            self.assertFalse(self._prepare().success)
+        for checkpoint in (None, "after-retire", "after-promote", "before-remove-retired",
+                           "during-remove-retired"):
+            with self.subTest(checkpoint=checkpoint):
+                if checkpoint is not None:
+                    self._kill_at(checkpoint)
+                self._assert_ready_and_clean(self._prepare())
+                for name, data in mine.items():
+                    self.assertEqual((target / name).read_bytes(), data, name)
+                self.assertTrue((target / "empty").is_dir())
+
+    def test_a_folder_prepare_did_not_make_is_left_and_named(self) -> None:
+        """#5957: a folder with no manifest, or one for another disc, is not replaced."""
+        target = self.dest_root / RAW_ISO
+        manifests = {
+            "none": None,
+            "another-disc": {"disc_id": "TEST00009", "engine_version": "0.3.0"},
+            "another-tool": {"disc_id": RAW_ISO},
+        }
+        for name, manifest in manifests.items():
+            with self.subTest(manifest=name):
+                shutil.rmtree(self.dest_root, ignore_errors=True)
+                target.mkdir(parents=True)
+                (target / "notes.txt").write_bytes(b"my note")
+                if manifest is not None:
+                    (target / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                before = self._tree(self.dest_root)
+                result = self._prepare()
+                self.assertFalse(result.success)
+                self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
+                self.assertIn(str(target.resolve()), result.error_message)
+                self.assertEqual(self._tree(self.dest_root), before)
+
+    def test_a_file_of_mine_at_a_name_prepare_writes_stops_it(self) -> None:
+        """#5957: the last copy of a disc image, and records prepare did not write."""
+        target = self.dest_root / RAW_ISO
+        for name in ("disc/game.iso", "build.json"):
+            with self.subTest(name=name):
+                shutil.rmtree(self.dest_root, ignore_errors=True)
+                self._assert_ready_and_clean(self._prepare())
+                (target / name).unlink()
+                (target / name).write_bytes(b"mine")
+                before = self._tree(self.dest_root)
+                result = self._prepare()
+                self.assertFalse(result.success)
+                self.assertIn(name, result.error_message)
+                self.assertEqual(self._tree(self.dest_root), before)
+        # The image to prepare is itself in the folder: it must not move under the run.
+        shutil.rmtree(self.dest_root, ignore_errors=True)
+        self._assert_ready_and_clean(self._prepare())
+        inside = target / "my-image.iso"
+        shutil.copyfile(self.iso_file, inside)
+        result = self._engine(claphanz=False).prepare_game(
+            inside, destination_root=self.dest_root)
+        self.assertFalse(result.success)
+        self.assertIn("my-image.iso", result.error_message)
+        self.assertTrue(inside.is_file())
+
+    def test_two_folders_with_the_same_save_are_both_kept(self) -> None:
+        """#5957: an older folder whose saves can't move is kept whole and named."""
+        self._assert_ready_and_clean(self._prepare())
+        target = self.dest_root / RAW_ISO
+        retired = self.dest_root / f"{RAW_ISO}.retired-1765000000-0123abcd"
+        for folder in (target, retired):
+            (folder / "memstick").mkdir(parents=True)
+            (folder / "memstick" / "save.bin").write_bytes(folder.name.encode())
+        (retired / "notes.txt").write_bytes(b"older note")
+        result = self._prepare()
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
+        self.assertIn(str(retired.resolve()), result.error_message)
+        self.assertIn("memstick", result.error_message)
+        for folder in (target, retired):
+            self.assertEqual((folder / "memstick" / "save.bin").read_bytes(), folder.name.encode())
+        self.assertTrue((retired / "notes.txt").is_file(), "nothing moves unless everything can")
+
+    def test_a_note_in_both_folders_is_never_replaced_by_the_older_one(self) -> None:
+        """#5957: a rename replaces a plain file without a word where it refuses a folder."""
+        self._assert_ready_and_clean(self._prepare())
+        target = self.dest_root / RAW_ISO
+        retired = self.dest_root / f"{RAW_ISO}.retired-1765000000-0123abcd"
+        retired.mkdir()
+        (retired / "notes.txt").write_bytes(b"older note")
+        (target / "notes.txt").write_bytes(b"current note")
+        result = self._prepare()
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
+        self.assertIn("notes.txt", result.error_message)
+        self.assertEqual((target / "notes.txt").read_bytes(), b"current note")
+        self.assertEqual((retired / "notes.txt").read_bytes(), b"older note")
+
+    def test_the_new_install_gets_the_current_save_not_an_older_one(self) -> None:
+        """#5957: an incomplete install beside a retired one, a save in each."""
+        self._assert_ready_and_clean(self._prepare())
+        target = self.dest_root / RAW_ISO
+        retired = self.dest_root / f"{RAW_ISO}.retired-1765000000-0123abcd"
+        shutil.rmtree(target / "disc")  # the install is prepare's own, and not complete
+        for folder, save in ((target, b"current save"), (retired, b"older save")):
+            (folder / "memstick").mkdir(parents=True)
+            (folder / "memstick" / "save.bin").write_bytes(save)
+        result = self._prepare()
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
+        self.assertIn(str(retired.resolve()), result.error_message)
+        self._assert_new_install_in_place()
+        self.assertEqual((target / "memstick" / "save.bin").read_bytes(), b"current save")
+        self.assertEqual((retired / "memstick" / "save.bin").read_bytes(), b"older save")
+
+    def test_a_restored_folder_prepare_did_not_make_is_not_replaced(self) -> None:
+        """#5957: the folder is put back at the game's name, then left alone and named."""
+        target = self.dest_root / RAW_ISO
+        retired = self.dest_root / f"{RAW_ISO}.retired-1765000000-0123abcd"
+        retired.mkdir(parents=True)
+        (retired / "notes.txt").write_bytes(b"my note")
+        result = self._prepare()
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, "PREPARATION_RECOVERY_REQUIRED")
+        self.assertIn(str(target.resolve()), result.error_message)
+        self.assertEqual(self._tree(self.dest_root),
+                         {RAW_ISO: None, f"{RAW_ISO}/notes.txt": b"my note"})
+
+    def test_a_disc_image_put_back_with_the_same_bytes_does_not_stop_prepare(self) -> None:
+        """#5957: the old link is then the last of its file, but the image itself is not lost."""
+        self._assert_ready_and_clean(self._prepare())
+        image = self.iso_file.read_bytes()
+        self.iso_file.unlink()
+        self.iso_file.write_bytes(image)
+        self._assert_ready_and_clean(self._prepare())
+        # One changed byte of the same length, with the same time: that image is the last copy.
+        times = self.iso_file.stat()
+        self.iso_file.unlink()
+        self.iso_file.write_bytes(image[:-1] + bytes([image[-1] ^ 1]))
+        os.utime(self.iso_file, ns=(times.st_atime_ns, times.st_mtime_ns))
+        result = self._prepare()
+        self.assertFalse(result.success)
+        self.assertIn("disc/game.iso", result.error_message)
+        self.assertEqual((self.dest_root / RAW_ISO / "disc" / "game.iso").read_bytes(), image)
 
     def test_ordinary_replacement_is_not_reported_as_an_interrupted_preparation(self) -> None:
         self._assert_ready_and_clean(self._prepare())
@@ -1684,7 +1866,7 @@ class TransactionHardeningTests(PreparationFailClosedCase):
         manifest = json.loads((target_dir / "manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["disc_id"], RAW_ISO)
         self.assertEqual(manifest["iso_path"], str(iso_file.resolve()))
-        self.assertFalse((target_dir / "marker.bin").exists())
+        self.assertTrue((target_dir / "marker.bin").is_file(), "the person's file is kept")
         self.assertEqual(list(self.dest_root.glob(".staging_*")), [])
         self.assertEqual(list(self.dest_root.glob(f"{RAW_ISO}.retired-*")), [])
         lock_file = self.dest_root / f".promote_{RAW_ISO}.lock"
@@ -1728,7 +1910,8 @@ class TransactionHardeningTests(PreparationFailClosedCase):
         self.assertEqual(second_results[0].error_code, "PREPARATION_BUSY")
         self.assertEqual(list(self.dest_root.glob(".staging_*")), [])
         self.assertEqual(list(self.dest_root.glob(f"{RAW_ISO}.retired-*")), [])
-        self.assertFalse((target_dir / "marker.bin").exists())
+        self.assertTrue((target_dir / "marker.bin").is_file(), "the person's file is kept")
+
     def test_leftover_unlocked_promotion_lock_file_does_not_block_preparation(self) -> None:
         """A leftover .promote_<disc_id>.lock file from a crashed run must not block (#3645)."""
         self.dest_root.mkdir(parents=True, exist_ok=True)

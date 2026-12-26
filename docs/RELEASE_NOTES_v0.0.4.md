@@ -148,7 +148,7 @@ and network conditions is not measured for this release, so all four are **Exper
   runs at another stock rate than 30 updates a second, and part of the planner that will rescale such a game's
   logic. Nakagawa checks and publishes a version 2 file but cannot build a playable package from one yet: building
   one stops with `version_2_not_built`
-  ([format only](ENHANCEMENT_CONTRACT.md#911-format-version-2-any-stock-rate-format-only)). Separately, a timing
+  ([format only](ENHANCEMENT_CONTRACT.md#911-format-version-2-any-stock-rate)). Separately, a timing
   package can now change only the game's data, with no change to its code. No new game package ships with them in
   this release.
   [#3496](https://github.com/Jstar269/Nakagawa-Recomp/pull/3496),

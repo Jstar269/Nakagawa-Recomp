@@ -444,7 +444,7 @@ entry; a cross-volume promotion copies them. Cleanup protects every cache entry
 named by an installed package variant and retains at most one unreferenced
 previous entry per disc. AOT-stage directories share generated C by its
 generated-code digest and keep the active stages plus at most one previous
-stage. Cleanup never follows symlinks. The completion manifest contains the
+stage. Cleanup never follows symlinks or junctions. The completion manifest contains the
 canonical cache key and a SHA-256 record for every retained package file.
 Because hard-linked package and cache files share bytes, damage to an installed
 artifact also invalidates its cache copy. The next build verifies the AOT stage
@@ -483,6 +483,15 @@ diagnostics. The runtime
 therefore compiles once and serves every game, and a rebuild of an unchanged game
 compiles nothing.
 
+Each cached file (`<key>.nko`) starts with the SHA-256 of its object and is written to
+the disk before it gets its name. An object that does not match its digest is removed
+and compiled again, and the build log says how many there were. The `.o` files that
+older versions kept in the same folders have no digest: they are never used, and the
+first build that finishes compiling removes them (#5702).
+Either folder below may itself be a symlink or a junction, for example to another drive:
+builds read, store and prune through it, so its limit holds there too. A link inside the
+folder is neither used nor pruned.
+
 * `<user data>/cache/objects/` holds runtime and game objects.
   `NK_OBJECT_CACHE_MAX_BYTES` bounds it (default 2 GiB, least recently used first).
   `NK_OBJECT_CACHE_DIR=0` turns reuse off for one build.
@@ -498,8 +507,24 @@ compiles nothing.
   (`build-package --no-shared-libraries`) and clears the folder. A module carried
   twice in one build, or a stack-census build, keeps its indexed `m<k>` names inside
   the game's chunks.
+* `<user data>/cache/build-shared/fonts-<digest>/` is Make's `BUILD_ROOT` for a package build
+  (`package_cache.shared_build_root`, #5697): the project fonts and the SDL3 lookup, which every
+  build shares. The digest covers the files the fonts are made from, because Make compares only
+  file times and a newer release's files can be older than an earlier release's fonts. Two builds
+  can use the folder at once: each file is written beside its place and renamed into it, and a
+  font's PGF, which Make looks at, comes after its licence text and manifest. The folder is no
+  part of the package cache key. A `BUILD_ROOT` the caller sets is used as it is, and where Make
+  can't take the data folder's name the folder is named the way the build's output folder is.
+* `<user data>/cache/build-shared/tools/` holds `nk_decrypt` and `nk_disc_expand`, which the Python
+  tools build when a disc's program is still encrypted or its image is compressed
+  (`package_cache.find_or_build_helper_tool`). Each has a folder named by a digest of its sources,
+  and a tool is renamed into place once it is whole. One already in the program's `build` folder,
+  as in a source checkout, is used from there.
 
-Neither folder is shipped, uploaded or shared: both stay in the player's data
+With these two folders a build needs no write access to the program's own folder. Only Python's
+`__pycache__` folders appear there, where it can write.
+
+None of these folders is shipped, uploaded or shared: all stay in the player's data
 folder like the package entries.
 
 ### Packages built by an older Nakagawa (v0.0.2)
@@ -512,7 +537,7 @@ package since v0.0.1 records it, and the native validator already requires it:
 | Value | Where the package records it | What it covers |
 | --- | --- | --- |
 | `runtime_source_digest` | `cache.key.native.components` | `src/rt`, `src/core`, `src/ui` and the third-party headers they include (`third_party/clay`, `stb`, `portable-snippets`), the `Makefile` and `mk/*.mk`, `assets/vfpu` (`package_cache.source_tree_digest`) |
-| `analyzer_sha256` | `cache.key.aot.components` | `tools/analyze.py` and `tools/analyze_cfg.py` (`package_cache.analyzer_sources_sha256`) |
+| `analyzer_sha256` | `cache.key.aot.components` | `tools/analyze.py` and every other `tools/` file that decides the generated code: the ones it, `tools/codegen.py` and `tools/title_codegen_plan.py` import, directly or through another file (`package_cache.ANALYZER_SOURCES`, `analyzer_sources_sha256`) |
 | `codegen_sha256` | `cache.key.aot.components` | `tools/codegen.py` |
 | `planner_sha256` | `cache.codegen_options` | `tools/title_codegen_plan.py` |
 
@@ -618,7 +643,7 @@ What the player does (it suggests a rebuild and never forces one):
 A rebuild never removes the old package first. The build runs in the
 content-addressed cache entry, is validated, copied next to the package,
 validated again, and only then swapped in, with the old package moved back if
-the swap fails (`_promote_cache_entry` in `tools/nk_cli.py`). It also stays on
+the swap fails (`_promote_staged_package` in `tools/nk_cli.py`). It also stays on
 disk until the title's identity record is written, and goes back if that write
 fails or the build is cancelled during it (a process killed outright cannot run
 this step). A failed or
@@ -968,7 +993,11 @@ round-trip them, and cover the newer-file refusal for the versions they use.
 the package (`cc1`, `as`, `ld`, as `-print-prog-name` resolves them), with no
 paths: a binutils update replaces the assembler and linker without touching the
 driver, and now recompiles the native package (generated C is reused), while an
-unchanged toolchain at another path keeps the key. `runtime_source_digest` covers
+unchanged toolchain at another path keeps the key. Clang has no `cc1`, so it is named
+by its version line and by each program that `-###` says it runs; that also tells two
+NDKs apart, whose drivers are the same script. `compile_flags` ends in `SDL3_TTF=1`
+when Make finds SDL3_ttf, so a package built before it was installed is recompiled;
+a build without it keeps its key. `runtime_source_digest` covers
 what a package is compiled from: `src/rt`, `src/core`, the overlay's UI library
 `src/ui`, the third-party headers those include (`third_party/clay`, `stb`,
 `portable-snippets`), the `Makefile` and its `mk/*.mk` fragments. The player's own
@@ -1076,6 +1105,7 @@ moves all of it into one folder (`nk_platform_set_app_data_dir_override`).
 | `<user data>\title-input-identities\<DISC_ID>\` | the exact local input identity a package must match (Section 5) | `nk_cli` |
 | `<user data>\cache\packages\<DISC_ID>\` | built AOT packages, content-addressed, promoted by rename (Section 6) | `nk_cli` |
 | `<user data>\cache\objects\`, `cache\shared-libraries\` | shared compiled objects and disc libraries (#1306) | `nk_cli` |
+| `<user data>\cache\build-shared\` | the project fonts and SDL3 lookup package builds share, and the tools that decrypt and expand a disc for the Python commands (#5697) | `nk_cli` |
 | `<user data>\fonts\v2\` | fonts imported from the user's own PSP, with `manifest.json` | user |
 | `<user data>\prerequisites\` | the consented per-user prerequisite download (absent when `prereqs/` is bundled) | player |
 | `<user data>\downloads\` | a verified update ZIP and, outside a release folder, its unpacked copy | player |
@@ -1132,8 +1162,8 @@ only; the per-user folders above stay until the user deletes them.
   title inputs are not keyed on an epoch and survive.
 * **Uninstall removes only what the install wrote.** `python tools/stage_install.py --uninstall --dest
   <folder>` removes `bin/`, `source/`, the icon, the install marker and the shortcuts and desktop entries the
-  marker records, and nothing else: it never reads or deletes the per-user folders above, a file
-  the user added beside the install survives, a recorded path with a name the tool does not write is skipped, and
+  marker records that still start this copy, and nothing else: it never reads or deletes the per-user folders above, a file
+  the user added beside the install survives, a recorded shortcut of another copy is skipped, and
   a folder with no marker is refused. In portable mode `bin/data` and `bin/portable.txt` stay. An unpacked ZIP is
   removed by deleting its folder. `tools/test_stage_install.py` (`UninstallTests`) covers each rule. The
   `Setup.exe` uninstaller follows the same rule: it removes what Setup installed and keeps the per-user folders

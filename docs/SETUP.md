@@ -420,8 +420,8 @@ program, holds nothing you create, so installing and removing it never touches y
 `data` folder beside `nakagawa_player.exe`, so deleting the program folder deletes them. Copy that `data` folder
 somewhere safe before you delete or replace a portable copy.
 
-**Install.** Unpack `nakagawa-recomp-<version>-windows-x64.zip` into a folder of your choice (a read-only folder
-works) and start `bin\nakagawa_player.exe`. On the first start the player asks for a nickname (**Skip** keeps
+**Install.** Unpack `nakagawa-recomp-<version>-windows-x64.zip` into a folder of your choice (a folder you can't
+write to works too: games are built in your data folder) and start `bin\nakagawa_player.exe`. On the first start the player asks for a nickname (**Skip** keeps
 **Player**) and whether to tell you when a newer version is out ([Network use](#network-use)), then opens the
 library; [`FIRST_GAME.md`](FIRST_GAME.md) goes on from there with a demo and your first game. For a Start-menu or Desktop entry, right-click the executable and
 choose **Pin to Start**, or send a shortcut to the Desktop. From a source checkout,
@@ -488,8 +488,9 @@ Showing files on the Saves page is not enough.
   program folder if you still want to remove it. Per-user data and shortcuts outside it stay in place.
 - A folder made by `tools/stage_install.py --dest`: run
   `python tools/stage_install.py --uninstall --dest "<folder>"` (add `--dry-run` to see the list first). It removes
-  managed entries such as `bin\`, `source\` and eligible shortcuts and desktop entries from the install
-  record. Move files you added inside managed directories before uninstalling. In a regular `bin` directory
+  managed entries such as `bin\`, `source\`, and the shortcuts and desktop entries from the install
+  record that still start this copy. One that starts another copy, or that it cannot read, stays and is listed
+  under `skipped_integration`. Move files you added inside managed directories before uninstalling. In a regular `bin` directory
   the uninstaller keeps `data` and `portable.txt`, each also without the other. It also keeps entries with those
   names in a regular `bin.old` directory left by an interrupted update. On Windows the names are matched
   without regard to letter case. On Linux the names must match exactly. The install marker stays when any
@@ -589,7 +590,8 @@ distributions have not been tried, so their package names are not listed here.
 You do not need SDL3 from your distribution: when the system has none, the build uses the archive's own. When
 something is missing, BUILD GAME stops before it starts and names it (`BUILD_TOOLCHAIN_MISSING` for the compiler,
 Make or Python; `BUILD_LIBRARIES_MISSING` for Vulkan or SDL3, whose Fedora package is
-`SDL3-devel`). Build tools are downloaded only on Windows; on Linux the build uses the ones your system has. On a
+`SDL3-devel`). When it can't check for Vulkan, the build log says why (`BUILD_LIBRARIES_UNCHECKED`) and the build
+goes on. Build tools are downloaded only on Windows; on Linux the build uses the ones your system has. On a
 system where the usual package install does not work, such as the Steam Deck's, see
 [Build games on a read-only system](#build-games-on-a-read-only-system).
 
@@ -609,8 +611,8 @@ system where the usual package install does not work, such as the Steam Deck's, 
    install folder with a percent sign (GNOME does not start such an entry), a line break or another control
    character other than a tab (an entry cannot hold one), and a symbolic link on the way to the entry or the icon
    ([#4348](https://github.com/Jstar269/nakagawa-recomp/issues/4348) tracks a gap in that link check). It does not
-   replace an entry that has no `TryExec` line, which it did not write, or the entry of another copy whose player is
-   still there. If you move the folder, run it again.
+   replace a menu entry of your own with that file name, or the entry of another copy whose player is
+   still there; it names the file that is in the way. If you move the folder, run it again.
 
 **Where things live.** Your settings, data and saves are in `~/.local/share/Nakagawa` (or
 `$XDG_DATA_HOME/Nakagawa`), the cache in `~/.cache/nakagawa-recomp` and the logs in
@@ -792,7 +794,9 @@ its pinned release commit, as [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md) sho
 the CMake Linux build there, are what need CMake and Ninja; the showcase route itself runs neither. CI
 verifies the PSPDEV archive against [`pspdev.lock.json`](../assets/upstream/pspdev.lock.json).
 
-Run the showcase from the repository root:
+Run the showcase from the repository root, in the Python environment that
+[`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md#prerequisites) sets up. Outside it, add `PYTHON=python3.15`: Make runs
+`python`, a command that Ubuntu 24.04 does not have.
 
 ```bash
 make CC=gcc showcase-linux   # needs PSPDEV at /usr/local/pspdev, as above
@@ -1302,7 +1306,7 @@ image (`chdman createcd`) stops as `DISC_IMAGE_CHD_CD_UNSUPPORTED`: make it agai
 read with the vendored libchdr ([`third_party/libchdr/`](../third_party/libchdr/PROVENANCE.md)); CSO and ZSO
 are read by the project's own code in `src/core/nk_disc_expand.c`. `python tools/nk_cli.py bringup` and
 `tools/nk_core/iso_inspect.py` take the same files and expand them through the same C code, with the
-`nk_disc_expand` tool that `tools/nk_core/disc_expand_tool.py` builds.
+`nk_disc_expand` tool that `tools/nk_core/disc_expand_tool.py` builds in `<user data>/cache/build-shared/tools/`.
 
 ### User title manifests (`<user data>/manifests`)
 
@@ -1315,7 +1319,13 @@ For titles requiring a title manifest overlay, place the manifest JSON files in:
 
 At startup, `nakagawa_player.exe` scans `<user data>/manifests` in filename order and loads up to eight valid overlays.
 The player matches the `.json` extension case-insensitively.
+When two files have the same title `id`, the later one replaces the earlier one, and both count toward the eight.
 The stderr report can truncate or omit diagnostics when its buffer fills.
+`python tools/nk_cli.py` follows the same order, limit and same-`id` rule for `inspect`, `prepare`, `bringup` and
+`launch`.
+
+`launch` plans from the `manifest.json` in the prepared game folder. Its `iso_path` must be the disc image's full
+path: a relative one is refused, not resolved. A key may appear only once.
 
 For non-experimental library entries, `python tools/nk_cli.py build-package` searches for `*.json` in
 `assets/titles` before `<user data>/manifests`, with no eight-overlay cap. Use lowercase `.json` so both tools
@@ -1352,7 +1362,7 @@ an entry under Apps & features. It makes no network call.
 - **One copy per shortcut name:** the installer and `tools/stage_install.py` write the same Start-menu shortcut, so
   Setup refuses to install while a shortcut of that name starts another copy (for example one made by
   `stage_install.py`), and `stage_install.py --shortcut`, `--start-menu-shortcut` and `--desktop-shortcut` refuse to
-  replace a shortcut that starts another existing copy (a shortcut whose program is gone is replaced). Uninstall or
+  replace a shortcut that starts another existing copy or that cannot be read (a shortcut whose program is gone is replaced). Uninstall or
   delete that copy and its shortcut first. The two also never share a folder: Setup refuses a folder
   `stage_install.py` set up, and `stage_install.py` refuses a folder with Setup's `unins000.exe`
   (`INSTALL_DESTINATION_INSTALLER_OWNED`).
@@ -1675,7 +1685,7 @@ python tools/nk_doctor.py --scope products `
 
 Doctor reports a missing, incomplete, or stale cache entry and names the changed key component when a current key is available. Cache cleanup protects entries used by installed package variants and retains at most one previous entry and AOT stage per disc.
 
-Builds also share compiled objects. The runtime compiles once for every game, an unchanged rebuild compiles nothing, and the system libraries a disc carries are compiled once for every game that carries the same library. These objects stay in `<user data>/cache/objects/` and `<user data>/cache/shared-libraries/` and are never uploaded or shared. Settings > BUILD TOOLS AND CACHE turns library sharing off and clears its folder. [`RUNTIME_PACKAGING_ARCHITECTURE.md`](RUNTIME_PACKAGING_ARCHITECTURE.md#shared-compiled-objects-1306) has the keys and limits.
+Builds also share compiled objects. The runtime compiles once for every game, an unchanged rebuild compiles nothing, and the system libraries a disc carries are compiled once for every game that carries the same library. These objects stay in `<user data>/cache/objects/` and `<user data>/cache/shared-libraries/` and are never uploaded or shared. Settings > BUILD TOOLS AND CACHE turns library sharing off and clears its folder. The project fonts every built game gets a copy of, the build's SDL3 lookup, and the small tools the Python commands build to decrypt or expand a disc are in `<user data>/cache/build-shared/`, so a game builds when the program's own folder can't be written. You can delete `build-shared` while no build runs; the next build makes it again. (Python keeps compiled copies of the tools in `__pycache__` folders beside them where it can write, and goes on without them where it can't.) [`RUNTIME_PACKAGING_ARCHITECTURE.md`](RUNTIME_PACKAGING_ARCHITECTURE.md#shared-compiled-objects-1306) has the keys and limits.
 
 The GPU renderer keeps a pipeline cache in `<user data>/cache/gegpu/`, one `gegpu-<vendor>-<device>.vkpc` file per graphics card ([#2149](https://github.com/Jstar269/nakagawa-recomp/issues/2149)). It holds the compiled draw states the graphics driver built in earlier runs, so a game's first scenes stutter less on the next start. It changes start-up time only, never a pixel. The file is checked before the driver sees it. A file written for another card, another driver version, another build's shaders, or one that is truncated or damaged is ignored, and the run starts with an empty cache and replaces it at exit. A file that passes the checks is never replaced by less data than it held, so a short run, or a driver that ignores the file, cannot shrink the cache. The log says on one line at start which of these happened. The file is safe to delete at any time, and set `SR_GPU_PIPELINE_CACHE=0` to run without it.
 

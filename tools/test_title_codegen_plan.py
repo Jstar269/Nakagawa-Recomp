@@ -201,6 +201,56 @@ class AceDeclarationSnapshotTests(unittest.TestCase):
             self.assertFalse(snapshots[0].exists())
             self.assertEqual(guest_map.read_bytes(), b"fixture = 0x08804040;\n")
 
+    def test_make_gets_the_shared_build_root_under_a_name_it_can_take(self) -> None:
+        """#5697: the folder nk_cli names reaches Make, a space or another letter above it or not."""
+        class StopAtMake(Exception):
+            pass
+
+        manifest_path = ROOT / "assets" / "titles" / "synthetic.json"
+        manifest = title_manifest.load_manifest(manifest_path)
+        run = subprocess.run
+        plain = _make_safe_temp_dir("nk-shared-")
+        self.addCleanup(shutil.rmtree, plain)
+        with tempfile.TemporaryDirectory() as directory:
+            elf = Path(directory) / "fixture.elf"
+            elf.write_bytes(b"synthetic executable")
+            for number, (given, expected) in enumerate((
+                (str(plain / "data" / "fonts-1"), (plain / "data" / "fonts-1").as_posix()),
+                (str(plain / "José's data" / "fonts-1"), (plain / "safe" / "fonts-1").as_posix()),
+                ("build/scratch", "build/scratch"),
+                (None, None),
+            )):
+                seen: list[str | None] = []
+
+                def inspect_make(command, seen=seen, **kwargs):
+                    if "pipeline" not in command:
+                        return run(command, **kwargs)
+                    seen.append(kwargs["env"].get("BUILD_ROOT"))
+                    raise StopAtMake
+
+                environment = {"CC": "gcc", "NK_BUILD_ROOT": str(plain / "safe"),
+                               "PATH": os.environ.get("PATH", "")}
+                if given is not None:
+                    environment["BUILD_ROOT"] = given
+                with (
+                    self.subTest(given=given),
+                    mock.patch.dict(os.environ, environment, clear=True),
+                    mock.patch.object(title_codegen_plan, "_make_input_images",
+                                      return_value=([], {}, [], [])),
+                    mock.patch.object(title_codegen_plan, "_version_identity",
+                                      return_value=("tool", "tool 1")),
+                    mock.patch.object(title_codegen_plan.shutil, "which", return_value="tool"),
+                    mock.patch.object(title_codegen_plan, "_cache_key_for_build",
+                                      return_value=({}, {}, {})),
+                    mock.patch.object(title_codegen_plan.subprocess, "run", side_effect=inspect_make),
+                ):
+                    with self.assertRaises(StopAtMake):
+                        title_codegen_plan.build_package(
+                            manifest, manifest_path=manifest_path, game_elf=elf,
+                            output_dir=plain / f"out-{number}", game_name="synthetic", aot_stage=True,
+                        )
+                    self.assertEqual(seen, [expected])
+
     def test_ignored_adjacent_maps_are_not_read_or_copied(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2425,6 +2475,62 @@ class CompileObjectReuseTests(unittest.TestCase):
         self.assertEqual(returncode, 0, log)
         self.assertIn("OBJECT_CACHE: reused 0 of 2 objects", log)
 
+    def test_a_damaged_cached_object_costs_one_compile(self) -> None:
+        """#5702: the build that meets it compiles it again, and the next one reuses it."""
+        library = "nk_lib_0123456789abcdef"
+        (self.root / f"{library}.c").write_text("int l(void) { return 7; }\n", encoding="utf-8")
+        libraries = package_cache.ObjectCache(self.root / "libraries")
+
+        def compile(build: str) -> str:
+            returncode, log = self.compile(build, extra=f"{library}.o", library_cache=libraries)
+            self.assertEqual(returncode, 0, log)
+            for name in ("a.o", "b.o", f"{library}.o"):
+                self.assertEqual((self.root / build / name).read_bytes(),
+                                 (self.root / "one" / name).read_bytes(), name)
+            return log
+
+        self.assertNotIn("damaged", compile("one"))
+
+        def zeros(path: Path) -> None:
+            path.write_bytes(bytes(path.stat().st_size))
+
+        def cut(path: Path) -> None:
+            path.write_bytes(path.read_bytes()[:-1])
+
+        def empty(path: Path) -> None:
+            path.write_bytes(b"")
+
+        for damage in (zeros, cut, empty):
+            with self.subTest(damage.__name__):
+                damage(self.cache.entries()[0])
+                log = compile(damage.__name__)
+                self.assertIn("OBJECT_CACHE: reused 2 of 3 objects", log)
+                self.assertIn("OBJECT_CACHE: replacing 1 damaged object\n", log)
+                self.assertIn("OBJECT_CACHE: stored 1 objects", log)
+                log = compile(f"{damage.__name__}-next")
+                self.assertIn("OBJECT_CACHE: reused 3 of 3 objects", log)
+                self.assertNotIn("damaged", log)
+
+        zeros(self.cache.entries()[0])
+        zeros(libraries.entries()[0])
+        self.assertIn("OBJECT_CACHE: replacing 2 damaged objects\n", compile("both"))
+
+    def test_a_cache_folder_that_cannot_be_listed_never_fails_a_compiled_build(self) -> None:
+        returncode, log = self.compile("one")
+        self.assertEqual(returncode, 0, log)
+        listed = Path.iterdir
+
+        def refused(path: Path):
+            if path == self.cache.root:
+                raise PermissionError(13, "Permission denied")
+            return listed(path)
+
+        with mock.patch.object(Path, "iterdir", refused):
+            returncode, log = self.compile("two", opt="-O2")
+        self.assertEqual(returncode, 0, log)
+        self.assertIn("OBJECT_CACHE: stored 2 objects, pruned 0", log)
+        self.assertTrue((self.root / "two" / "out.txt").is_file())
+
     def test_keys_are_taken_concurrently_when_make_runs_one_job(self) -> None:
         # A key only preprocesses, so a build that memory limits to one Make job still
         # keys its objects on several CPUs: each key here waits for the other one.
@@ -2443,6 +2549,60 @@ class CompileObjectReuseTests(unittest.TestCase):
         returncode, log = self.compile("two", jobs=1)
         self.assertEqual(returncode, 0, log)
         self.assertIn("OBJECT_CACHE: reused 2 of 2 objects", log)
+
+    def test_a_second_build_with_clang_reuses_its_objects(self) -> None:
+        if shutil.which("clang") is None:
+            self.skipTest("clang is not on PATH")
+        (self.root / "Makefile").write_text(
+            self.MAKEFILE.replace("\tgcc ", "\tclang "), encoding="utf-8", newline="\n")
+        returncode, log = self.compile("one")
+        self.assertEqual(returncode, 0, log)
+        self.assertIn("OBJECT_CACHE: stored 2 objects", log)
+        returncode, log = self.compile("two")
+        self.assertEqual(returncode, 0, log)
+        self.assertIn("OBJECT_CACHE: reused 2 of 2 objects", log)
+        self.assertEqual((self.root / "two" / "a.o").read_bytes(), (self.root / "one" / "a.o").read_bytes())
+        self.assertIn("shared.h", (self.root / "two" / "a.d").read_text(encoding="utf-8"))
+        (self.root / "shared.h").write_text("#define VALUE 3\n", encoding="utf-8")
+        returncode, log = self.compile("three")
+        self.assertEqual(returncode, 0, log)
+        self.assertIn("OBJECT_CACHE: reused 1 of 2 objects", log)
+
+    @unittest.skipIf(sys.platform == "win32", "SKIP: Windows gives such a folder a plain name")
+    def test_other_letters_in_a_folder_keep_progress_and_reuse_in_the_c_locale(self) -> None:
+        # A process of its own, because Python takes its locale when it starts. The second name is
+        # not UTF-8: Linux lets a folder have any bytes.
+        driver = self.root / "driver.py"
+        driver.write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(ROOT / 'tools')!r})\n"
+            "import title_codegen_plan as plan\n"
+            "from nk_core import package_cache\n"
+            "folder = Path.cwd()\n"
+            "for build in ('one', 'two'):\n"
+            "    name = (folder / build).as_posix()\n"
+            "    code = plan._run_compile_phase(\n"
+            "        sys.argv[1], env=dict(os.environ, BUILD_DIR=name, OPT='-O0', EXTRA=''), jobs=2,\n"
+            "        progress_file=folder / f'{build}.jsonl', build_dir=name, cwd=folder,\n"
+            "        object_cache=package_cache.ObjectCache(folder / 'cache'))\n"
+            "    assert code == 0, code\n", encoding="utf-8")
+        assert self.sh_env is not None
+        for name in ("jos\u00e9", os.fsdecode(b"jos\xe9")):
+            with self.subTest(name=ascii(name)):
+                folder = self.root / name
+                folder.mkdir()
+                for source in ("Makefile", "a.c", "b.c", "shared.h"):
+                    shutil.copyfile(self.root / source, folder / source)
+                done = subprocess.run(
+                    [sys.executable, str(driver), str(self.make)], cwd=folder, capture_output=True,
+                    text=True, errors="replace", check=False, env={**self.sh_env, "LC_ALL": "C"})
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertIn("OBJECT_CACHE: reused 0 of 2 objects", done.stdout)
+                self.assertIn("OBJECT_CACHE: reused 2 of 2 objects", done.stdout)
+                rows = (folder / "one.jsonl").read_text(encoding="utf-8").splitlines()
+                last = json.loads(rows[-1])
+                self.assertEqual((last["completed"], last["total"]), (2, 2))
 
     def test_system_libraries_use_their_own_cache_and_are_named(self) -> None:
         library = "nk_lib_0123456789abcdef"

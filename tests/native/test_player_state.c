@@ -7092,6 +7092,64 @@ static void bundle_test_expect_unpacked(const char *file, const char *inbox, con
     assert(nk_title_manifest_inspect_inbox(inbox, "TEST00042") == NK_INBOX_READY);
 }
 
+/* The length borders of a name, the same as the writer's: test_name_length_borders in
+   tools/test_android_build.py. A module name in a title manifest may be longer (#5581). */
+static void test_android_exported_file_name_lengths(void) {
+    static const struct { const char *folder; size_t length; bool allowed; } cases[] = {
+        {"modules/", 64, true}, {"modules/", 65, false}, {"modules/", 128, false}, {"modules/", 129, false},
+        /* 19 + 65 + 65 + 51 = 200 characters for the whole name, then 201. */
+        {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"
+         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/", 51, true},
+        {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"
+         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/", 52, false},
+    };
+    char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], file[NK_MAX_PATH + 32], path[NK_MAX_PATH + 512];
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    snprintf(inbox, sizeof(inbox), "%s/exported-name-inbox", root);
+    snprintf(file, sizeof(file), "%s/exported-name.nkandroid", root);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char last[130], name[256];
+        memset(last, 'm', cases[i].length);
+        last[cases[i].length] = '\0';
+        int n = snprintf(name, sizeof(name), "packages/TEST00042/%s%s", cases[i].folder, last);
+        assert(n > 0 && (size_t)n < sizeof(name));
+        assert(cases[i].length != 51 || n == 200);
+        assert(nk_platform_remove_tree(inbox, NULL));
+        assert(nk_platform_mkdir_p_private(inbox));
+        if (!cases[i].allowed) {
+            bundle_test_refused_names(inbox, file, name);
+            continue;
+        }
+        BundleTestFile files[] = {
+            {"packages/TEST00042/completion-manifest.json", "{}"},
+            {name, "x"},
+            {"title-input-identities/TEST00042/title-input-identity.json", "{}"},
+        };
+        if (strcmp(files[1].name, files[0].name) < 0) {
+            BundleTestFile swap = files[0];
+            files[0] = files[1];
+            files[1] = swap;
+        }
+        /* Unpacking first writes the file below a staging folder with a 16-digit name. */
+        n = snprintf(path, sizeof(path), "%s/.unpack/0123456789abcdef/%s", inbox, name);
+        assert(n > 0 && (size_t)n < sizeof(path));
+        if (nk_platform_path_exceeds_limit(path, false)) {
+            printf("[PLAYER_STATE_TEST] Android exported file name of %zu characters NOT_RUN: the "
+                   "staged path has %d, which is past this host's limit\n", strlen(name), n);
+            continue;
+        }
+        size_t size;
+        uint8_t *buf = bundle_test_build(files, 3, "TEST00042", &size);
+        bundle_test_expect_unpacked(file, inbox, buf, size);
+        free(buf);
+        snprintf(path, sizeof(path), "%s/%s", inbox, name);
+        assert(nk_platform_file_exists(path));
+    }
+    assert(nk_platform_remove_tree(inbox, NULL));
+    (void)nk_remove_utf8(file);
+    puts("[PLAYER_STATE_TEST] Android exported file name lengths PASS");
+}
+
 static void test_android_exported_file_unpacks_and_refuses(void) {
     char root[NK_MAX_PATH], inbox[NK_MAX_PATH + 32], file[NK_MAX_PATH + 32], path[NK_MAX_PATH + 128];
     char error[256];
@@ -9520,11 +9578,34 @@ static void write_tree_file(const char *root, const char *relative, const char *
     write_text_file(path, text);
 }
 
+/* The translator's files under tools/ (package_cache.ANALYZER_SOURCES, codegen.py and the
+ * planner). A tree without one of them has no build identity. */
+static const char *const k_translator_files[] = {
+    "tools/analyze.py", "tools/analyze_cfg.py", "tools/build_profile.py",
+    "tools/code_capture.py", "tools/codegen_hst_stubs.py", "tools/compat_overrides.py",
+    "tools/elf_bounds.py", "tools/enhancement_package.py", "tools/entry_frame_balance.py",
+    "tools/gen_nidnames.py", "tools/host_stubs.py", "tools/imports.py",
+    "tools/lowering_plan.py", "tools/miss_seeds.py", "tools/nid_name_proof.py",
+    "tools/prx_reloc_model.py", "tools/prxload.py", "tools/psp_import_table.py",
+    "tools/timing_package.py", "tools/title_manifest.py", "tools/codegen.py",
+    "tools/title_codegen_plan.py",
+};
+#define TRANSLATOR_FILE_COUNT (sizeof(k_translator_files) / sizeof(k_translator_files[0]))
+
+/* Each file holds its own path and then `text`. */
+static void write_translator_files(const char *root, const char *text) {
+    for (size_t i = 0; i < TRANSLATOR_FILE_COUNT; i++) {
+        char contents[128];
+        snprintf(contents, sizeof(contents), "%s%s", k_translator_files[i], text);
+        write_tree_file(root, k_translator_files[i], contents);
+    }
+}
+
 /* The identity a build records about its Nakagawa is computed twice: by
  * tools/nk_core/package_cache.py when a package is built, and by the player
  * when it asks whether a package is outdated. They must agree byte for byte,
  * or every package would look outdated. The expected digests come from
- * package_cache.source_tree_digest and hashlib.sha256 over this same tree:
+ * package_cache.source_tree_digest, analyzer_sources_sha256 and sha256_file over this same tree:
  * suffixes compared without case, hidden files counted, other files left out
  * of the source folders, every file of assets/vfpu counted, only the listed
  * third_party folders, the Makefile and mk/<name>.mk rules (src/player is not
@@ -9550,36 +9631,43 @@ static void test_build_identity_matches_the_python_digest(void) {
         {"mk/readme.txt", "not a rule\n"},
         {"assets/vfpu/lut.dat", "lut\n"},
         {"assets/vfpu/sub/more.bin", "more\n"},
-        {"tools/analyze.py", "analyzer\n"},
-        {"tools/analyze_cfg.py", "analyzer cfg\n"},
-        {"tools/codegen.py", "codegen\n"},
-        {"tools/title_codegen_plan.py", "planner\n"},
     };
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
         write_tree_file(root, files[i][0], files[i][1]);
     }
+    write_translator_files(root, "\n");
     NkPackageBuildIdentity identity;
     assert(nk_title_manifest_source_build_identity(root, &identity));
     assert(strcmp(identity.runtime_source_digest,
                   "61aa969c1ec9460b856e36b5f4703a2f809bbd6d385d640f1ec930ade70da478") == 0);
     assert(strcmp(identity.analyzer_sha256,
-                  "26c67376bb3f60f0df716d10fc029e64949afe8adc5ed750b37267cfa588cb72") == 0);
+                  "34cedb5477e2ba6830d73a0471f41c2c10fd3d0cd422645174dd918251b492b4") == 0);
     assert(strcmp(identity.codegen_sha256,
-                  "bd472cf656c14d9ac711ff39655f747c8d25f97d1f735905bd771a40d0054929") == 0);
+                  "e11c8fd1740ed0f4d16e62bf2780b8385ae7541a86b12ad89f3574ef47453bad") == 0);
     assert(strcmp(identity.planner_sha256,
-                  "a2b0739fba9eb7787e30e81257d6d7b0ecec03bcf377f0ad0a2888506fc3ab43") == 0);
+                  "7d133c8799bba354809aa220c3126ca37d07457828c3c09e4d8fa4937358c163") == 0);
     /* Any runtime source change is a different Nakagawa. */
     write_tree_file(root, "src/rt/a.c", "int a2;\n");
     NkPackageBuildIdentity changed;
     assert(nk_title_manifest_source_build_identity(root, &changed));
     assert(!nk_package_build_identity_equal(&identity, &changed));
     assert(strcmp(identity.analyzer_sha256, changed.analyzer_sha256) == 0);
-    /* Without the translator's files there is no build to compare with. */
-    char missing[NATIVE_TEST_PATH_MAX + 128];
-    snprintf(missing, sizeof(missing), "%s%ctools%ccodegen.py", root,
-             nk_platform_path_separator(), nk_platform_path_separator());
-    assert(nk_remove_utf8(missing) == 0);
-    assert(!nk_title_manifest_source_build_identity(root, &changed));
+    identity = changed;
+    /* So is a change to any one of the translator's files (#5696), and without one of them
+       there is no build to compare with. */
+    for (size_t i = 0; i < TRANSLATOR_FILE_COUNT; i++) {
+        write_tree_file(root, k_translator_files[i], "edited\n");
+        assert(nk_title_manifest_source_build_identity(root, &changed));
+        assert(!nk_package_build_identity_equal(&identity, &changed));
+        char missing[NATIVE_TEST_PATH_MAX + 128];
+        snprintf(missing, sizeof(missing), "%s%c%s", root, nk_platform_path_separator(),
+                 k_translator_files[i]);
+        assert(nk_remove_utf8(missing) == 0);
+        assert(!nk_title_manifest_source_build_identity(root, &changed));
+        write_translator_files(root, "\n");
+        assert(nk_title_manifest_source_build_identity(root, &changed));
+        assert(nk_package_build_identity_equal(&identity, &changed));
+    }
     assert(test_remove_tree(root));
     printf("[PLAYER_STATE_TEST] package build identity matches package_cache.py PASS\n");
 }
@@ -12072,10 +12160,7 @@ static void test_outdated_packages_rebuild(PlayerApp *app, const char *user_root
         assert(!player_source_root_from_cli("C:\\tree\\tools\\nk_cli.py", root, 3u));
     }
 
-    write_tree_file(install_root, "tools/analyze.py", "analyzer, this version\n");
-    write_tree_file(install_root, "tools/analyze_cfg.py", "analyzer cfg, this version\n");
-    write_tree_file(install_root, "tools/codegen.py", "codegen, this version\n");
-    write_tree_file(install_root, "tools/title_codegen_plan.py", "planner, this version\n");
+    write_translator_files(install_root, ", this version\n");
     write_tree_file(install_root, "src/rt/runtime.c", "int runtime_this_version;\n");
     NkPackageBuildIdentity current;
     assert(nk_title_manifest_source_build_identity(install_root, &current));
@@ -34578,6 +34663,7 @@ int main(int argc, char **argv) {
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
         test_android_exported_file_gets_past_unusable_folders();
 #endif
+        test_android_exported_file_name_lengths();
         test_android_exported_file_unpacks_and_refuses();
         test_android_package_import_validates_before_publish();
         test_android_inbox_reads_the_staged_package();
@@ -34752,6 +34838,7 @@ int main(int argc, char **argv) {
 #if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
     test_android_exported_file_gets_past_unusable_folders();
 #endif
+    test_android_exported_file_name_lengths();
     test_android_exported_file_unpacks_and_refuses();
     test_android_package_import_validates_before_publish();
     test_android_generic_package_uses_its_build_manifest();

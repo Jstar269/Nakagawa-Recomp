@@ -14,10 +14,13 @@ from pathlib import Path, PurePosixPath
 import re
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
+import sys
 import tempfile
-from typing import Any, Iterable, Iterator, Mapping, TypedDict
+import time
+from typing import Any, Callable, Iterable, Iterator, Mapping, TypedDict
 
 from . import plain_names
 
@@ -108,12 +111,23 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-# The analyzer is analyze.py plus the modules split out of it; the cache key covers all of them.
-ANALYZER_SOURCES = ("analyze.py", "analyze_cfg.py")
+# Every tools/ file that decides what the generated code looks like, besides codegen.py and
+# title_codegen_plan.py, which the cache key names on their own (codegen_sha256, planner_sha256):
+# the analyzer and what those three import, directly or through another file (#5696).
+# test_package_cache walks the imports and fails when a file is missing here; it also lists the
+# imports left out on purpose, with the reason. PACKAGE_ANALYZER_SOURCES in
+# src/core/nk_title_manifest.c is the same list in the same order.
+ANALYZER_SOURCES = (
+    "analyze.py", "analyze_cfg.py", "build_profile.py", "code_capture.py", "codegen_hst_stubs.py",
+    "compat_overrides.py", "elf_bounds.py", "enhancement_package.py", "entry_frame_balance.py",
+    "gen_nidnames.py", "host_stubs.py", "imports.py", "lowering_plan.py", "miss_seeds.py",
+    "nid_name_proof.py", "prx_reloc_model.py", "prxload.py", "psp_import_table.py", "timing_package.py",
+    "title_manifest.py",
+)
 
 
 def analyzer_sources_sha256(tools_dir: Path) -> str:
-    """One digest over every analyzer source file, so a change to any of them changes the cache key.
+    """One digest over every file in ANALYZER_SOURCES, so a change to any of them changes the cache key.
 
     SHA-256 over each source's name, NUL, the hex SHA-256 of its bytes, NUL, in ANALYZER_SOURCES order.
     ``package_analyzer_sources_digest`` in ``src/core/nk_title_manifest.c`` computes the same value for
@@ -373,8 +387,8 @@ def write_local_title_input_identity(
         raise PackageCacheError("title input identity must be stored outside the public repository")
     destination = local_title_input_identity_path(user_root, disc_id)
     for directory in (destination.parent.parent, destination.parent):
-        if directory.is_symlink():
-            raise PackageCacheError("title input identity directory is a symlink")
+        if is_link(directory):
+            raise PackageCacheError("title input identity directory is a link to another folder")
     destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     if user_root not in destination.parent.resolve(strict=True).parents:
         raise PackageCacheError("title input identity path escaped the user data directory")
@@ -830,6 +844,24 @@ def _is_cache_entry_key(value: str) -> bool:
             all(char in "0123456789abcdef" for char in value))
 
 
+# Windows' reparse tags for a symlink and a junction. The stat module names them only on Windows.
+_LINK_REPARSE_TAGS = frozenset({0xA000000C, 0xA0000003})
+
+
+def is_link_entry(details: os.stat_result) -> bool:
+    """A symlink or a junction. Another reparse point, such as a cloud-synced folder, is not one."""
+    return (stat.S_ISLNK(details.st_mode)
+            or getattr(details, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS)
+
+
+def is_link(path: Path) -> bool:
+    """Whether path is a symlink or a junction, which Path.is_symlink() does not report."""
+    try:
+        return is_link_entry(path.lstat())
+    except FileNotFoundError:
+        return False
+
+
 def cache_root_is_private(user_data_root: Path | str, repository_root: Path | str) -> bool:
     root = Path(user_data_root).expanduser().resolve(strict=False)
     repository = Path(repository_root).expanduser().resolve(strict=False)
@@ -880,12 +912,12 @@ def prune_cache(
         raise PackageCacheError("cache entry limit must be a positive integer")
     root = Path(cache_root_path).expanduser().resolve(strict=False)
     entries_root = root.joinpath("entries")
-    if not entries_root.is_dir() or entries_root.is_symlink():
+    if not entries_root.is_dir() or is_link(entries_root):
         return 0, 0
     candidates: list[tuple[int, Path]] = []
     try:
         for entry in list(entries_root.iterdir()):
-            if not entry.is_dir() or entry.is_symlink():
+            if not entry.is_dir() or is_link(entry):
                 continue
             if _is_cache_digest(entry.name):
                 # The old two-level layout (entries/<aot>/<native>): its paths
@@ -916,9 +948,9 @@ def prune_cache(
     for _, entry in candidates[max_entries:]:
         if _path_key(entry) in protected:
             continue
-        if entry.is_symlink():
-            continue
         try:
+            if is_link(entry):
+                continue
             shutil.rmtree(entry)
         except OSError:
             continue
@@ -937,7 +969,7 @@ def prune_aot_stages(
         raise PackageCacheError("AOT stage history limit must be a non-negative integer")
     cache_root = Path(cache_root_path).expanduser().resolve(strict=False)
     root = cache_root / "aot-stages"
-    if root.is_symlink() or not root.is_dir():
+    if not root.is_dir() or is_link(root):
         return 0, 0
     protected = set()
     for value in protected_stage_keys:
@@ -950,7 +982,7 @@ def prune_aot_stages(
     candidates: list[tuple[int, Path]] = []
     try:
         for entry in root.iterdir():
-            if entry.is_symlink() or not entry.is_dir() or not _is_cache_entry_key(entry.name):
+            if not entry.is_dir() or is_link(entry) or not _is_cache_entry_key(entry.name):
                 continue
             try:
                 modified = entry.stat().st_mtime_ns
@@ -966,9 +998,11 @@ def prune_aot_stages(
     keep_count = protected_count + max_previous
     removed = 0
     for _modified, entry in candidates[keep_count:]:
-        if entry.name in protected or entry.is_symlink():
+        if entry.name in protected:
             continue
         try:
+            if is_link(entry):
+                continue
             shutil.rmtree(entry)
         except OSError:
             continue
@@ -1094,6 +1128,52 @@ def _compiler_program(executable: str, program: str, env: Mapping[str, str]) -> 
     return f"{Path(resolved).name}:{sha256_file(Path(resolved))}"
 
 
+_CLANG_VERSION_RE = re.compile(r"(?m)^.*\bclang version (\S+).*$")
+
+
+def _clang_programs(executable: str, env: Mapping[str, str], *options: str) -> list[str] | None:
+    """``name:sha256`` of each program Clang's driver runs for a C source with ``options``.
+
+    Clang compiles in one program, which has no ``cc1`` beside it, and assembles there too.
+    ``-###`` prints the commands without running them. The driver can be a script that starts
+    the real Clang, as the NDK's are, and that script is the same in every NDK.
+    """
+    try:
+        completed = subprocess.run(
+            [executable, "-###", "-x", "c", *options, "-"],
+            env=dict(env), stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, errors="replace", timeout=60, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    programs: list[str] = []
+    for line in completed.stderr.splitlines():
+        if not line.startswith(' "'):
+            continue
+        try:
+            named = shlex.split(line)[0]
+        except ValueError:
+            return None
+        found = shutil.which(named, path=env.get("PATH"))
+        if found is None:
+            return None
+        programs.append(f"{Path(found).name}:{sha256_file(Path(found))}")
+    return programs or None
+
+
+def _clang_identity(executable: str, env: Mapping[str, str]) -> list[str] | None:
+    """What names Clang in a package key: its version and the programs that compile and link."""
+    match = _CLANG_VERSION_RE.search(_compiler_query(executable, "--version", env) or "")
+    programs = _clang_programs(executable, env) if match else None
+    if match is None or programs is None:
+        return None
+    # The whole line names the vendor's build, and can hold a URL; the key holds no paths.
+    line = sha256_bytes(match[0].strip().encode("utf-8"))
+    return [f"version={match[1]}", f"version-line:{line}", *programs]
+
+
 def compiler_identity(
     command: str | None = None,
     *,
@@ -1106,7 +1186,7 @@ def compiler_identity(
     (``-dumpfullversion``) and the content hash of each of COMPILER_PROGRAMS it runs,
     separated by ``|``. Paths are left out, so moving an unchanged toolchain keeps the
     key, while replacing any one of its programs changes it and recompiles the native
-    package (generated C is reused).
+    package (generated C is reused). Clang has no ``cc1``: _clang_identity names it instead.
     """
     env = os.environ if environment is None else environment
     selected = command or env.get("CC") or "gcc"
@@ -1116,10 +1196,15 @@ def compiler_identity(
     path = Path(executable)
     if not path.is_file():
         return f"{selected}:unavailable"
+    driver = f"{path.name}:{sha256_file(path)}"
+    programs = {program: _compiler_program(executable, program, env) for program in COMPILER_PROGRAMS}
+    if programs["cc1"] is None:
+        clang = _clang_identity(executable, env)
+        if clang is not None:
+            return "|".join([driver, *clang])
     version = _compiler_query(executable, "-dumpfullversion", env) or "unavailable"
-    parts = [f"{path.name}:{sha256_file(path)}", f"version={version}"]
-    parts.extend(_compiler_program(executable, program, env) or f"{program}:unavailable"
-                 for program in COMPILER_PROGRAMS)
+    parts = [driver, f"version={version}"]
+    parts.extend(identity or f"{program}:unavailable" for program, identity in programs.items())
     return "|".join(parts)
 
 
@@ -1173,6 +1258,58 @@ def android_sdl3_library_sha256(
             f"the APK's libSDL3.so (got {folder!r})"
         )
     return sha256_file(library)
+
+
+# Asked in a process of its own: Make asks the same module, in the build's environment.
+_WINDOWS_SDL3_TTF_QUERY = """
+import sys
+sys.path.insert(0, "tools")
+from nk_doctor_checks import Sdl3ProviderError, discover_sdl3_provider
+try:
+    root = discover_sdl3_provider(explicit=sys.argv[1] or None).root_dir
+except Sdl3ProviderError:
+    sys.exit(1)
+parts = ("include/SDL3_ttf/SDL_ttf.h", "lib/libSDL3_ttf.dll.a", "bin/SDL3_ttf.dll")
+sys.exit(0 if all((root / part).is_file() for part in parts) else 1)
+"""
+
+
+def _windows_sdl3_ttf_available(environment: Mapping[str, str]) -> bool:
+    return _succeeds(
+        [sys.executable, "-W", "ignore", "-c", _WINDOWS_SDL3_TTF_QUERY,
+         _package_make_variable(environment, "SDL3_DIR").strip()], environment)
+
+
+def _succeeds(command: list[str], environment: Mapping[str, str]) -> bool:
+    try:
+        return subprocess.run(
+            command, cwd=Path(__file__).resolve().parents[2], env=dict(environment),
+            capture_output=True, timeout=60, check=False,
+        ).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def sdl3_ttf_available(
+    environment: Mapping[str, str] | None = None, *, target: str
+) -> bool:
+    """Whether Make builds a package with SDL3_ttf, which draws the pause menu's text (#5959).
+
+    The rule of ``SDL3_TTF_AVAILABLE`` in mk/build_common.mk, for each ``target``
+    (title_codegen_plan's ``PACKAGE_TARGETS``) and system.
+    """
+    env = os.environ if environment is None else environment
+    if target == "android":
+        named = env.get("ANDROID_SDL3_TTF_INCLUDE")
+        if named is None:
+            named = os.path.normpath(os.path.join(
+                env.get("ANDROID_SDL3_INCLUDE", ""), "..", "..", "SDL_ttf", "include"))
+        headers = Path(__file__).resolve().parents[2] / named / "SDL3_ttf"
+        return all((headers / name).is_file() for name in ("SDL_ttf.h", "SDL_textengine.h"))
+    if os.name == "nt":
+        return _windows_sdl3_ttf_available(env)
+    pkg_config = shutil.which("pkg-config", path=env.get("PATH"))
+    return pkg_config is not None and _succeeds([pkg_config, "--exists", "sdl3-ttf"], env)
 
 
 # What a package build compiles with when its caller sets no optimization (#1296, #1730).
@@ -1247,6 +1384,7 @@ def native_compile_flags(
     *,
     public_safe: bool = False,
     environment: Mapping[str, str] | None = None,
+    sdl3_ttf: bool = False,
 ) -> str:
     env = os.environ if environment is None else environment
     recomp_opt = env.get("RECOMP_OPT", "-O0")
@@ -1269,6 +1407,11 @@ def native_compile_flags(
     # It is appended only when on, so every untrapped key stays exactly what it was.
     if nan_trap_enabled(env):
         flags += "|NAN_TRAP=1"
+    # Make adds -DNK_UI_WITH_SDL_TTF itself where it finds SDL3_ttf (sdl3_ttf_available), so a
+    # package built without it is not reused once it is installed (#5959). A build without it
+    # keeps its key.
+    if sdl3_ttf:
+        flags += "|SDL3_TTF=1"
     # A renamed build (#3395) compiles its display name and application ID in, from NK_APP_NAME
     # and NK_APP_ID (the Makefile reads them, and a renamed player hands them to the builds it
     # starts). Two names with one application ID share the package folder, so the key carries
@@ -1311,6 +1454,9 @@ def nan_trap_enabled(environment: Mapping[str, str] | None = None) -> bool:
 
 
 AOT_ENHANCEMENT_PACKAGE_EPOCH = "aot-enhancement-package-v1"
+#: The planner epoch of a version 2 package (timing_package.TIMING_PACKAGE_EPOCH; a test compares the
+#: copies). The planner's bytes are in ANALYZER_SOURCES too; a changed plan still changes this.
+AOT_TIMING_PACKAGE_EPOCH = "aot-enhancement-package-v2"
 AOT_LLVM_BACKEND_EPOCH = "aot-llvm-backend-v1"
 
 #: The sources that decide what the LLVM IR backend (#330) emits and what its IR calls:
@@ -1571,7 +1717,9 @@ def enhancement_package_options(
     except (OSError, ValueError) as exc:
         raise PackageCacheError(f"enhancement package is invalid or unreadable: {exc}") from exc
     result: dict[str, Any] = {
-        "enhancement_package_epoch": AOT_ENHANCEMENT_PACKAGE_EPOCH,
+        "enhancement_package_epoch": (
+            AOT_TIMING_PACKAGE_EPOCH if pkg_data["schema_version"] == enhancement_package.SCHEMA_VERSION_2
+            else AOT_ENHANCEMENT_PACKAGE_EPOCH),
         "enhancement_package_id": pkg_data["id"],
         "enhancement_package_sha256": enhancement_package.compute_package_digest(pkg_data),
         "enhancement_declaration_sha256_v1": declaration_fingerprint,
@@ -1909,6 +2057,117 @@ def _atomic_write(path: Path, data: bytes) -> None:
                 temporary_path.unlink()
             except FileNotFoundError:
                 pass
+
+
+# What a folder of make_folder_once holds, written last.
+_FOLDER_RECORD = ".complete"
+_WORK_FOLDER_RE = re.compile(r"\..+\.([0-9]{1,10})-[a-z0-9_]+\.new")
+_LEFT_OVER_WORK_AGE_S = 24 * 60 * 60
+# Windows refuses to replace a file that another build, or a virus scanner, has open. Both
+# read a file for a moment only, so make_folder_once tries again for about two seconds.
+_OPEN_FILE_RETRY_DELAYS_S = (0.1, 0.25, 0.5, 1.0) if os.name == "nt" else ()
+
+
+def make_folder_once(place: Path, make: Callable[[Path], None], key: str = "") -> Path:
+    """Return a folder that holds what ``make`` writes: ``place``, made if it is not whole.
+
+    Processes may call this for one place at the same time. Each makes the files in a folder
+    of its own beside the place and moves that there in one step; one that comes second uses
+    the finished folder. ``key`` names what the files were made from, when the name of the
+    place does not. A folder with another key, or with a missing or changed file, gets the
+    files it lacks one by one and is never taken away, since another process may be reading it.
+
+    Windows refuses to replace what somebody has open. If the place still cannot be made whole
+    after a few tries, the caller gets its own finished folder instead.
+    """
+    if _folder_is_whole(place, key):
+        return place
+    place.parent.mkdir(parents=True, exist_ok=True)
+    _remove_left_over_work(place.parent)
+    # Not mkdtemp: its folder, which becomes the shared one, is closed to every other user.
+    work = place.parent / f".{place.name}.{os.getpid()}-{os.urandom(8).hex()}.new"
+    work.mkdir()
+    result = place
+    try:
+        make(work)
+        files = {path.relative_to(work).as_posix(): sha256_file(path)
+                 for path in sorted(work.rglob("*")) if path.is_file()}
+        (work / _FOLDER_RECORD).write_text(canonical_json({"files": files, "key": key}), encoding="utf-8")
+        try:
+            os.replace(work, place)
+        except OSError:
+            for delay in (*_OPEN_FILE_RETRY_DELAYS_S, None):
+                if _folder_is_whole(place, key):
+                    break
+                try:
+                    _copy_files_over(work, place, (*files, _FOLDER_RECORD))
+                    break
+                except PermissionError:
+                    if delay is not None:
+                        time.sleep(delay)
+                    elif not _folder_is_whole(place, key):
+                        result = work
+    finally:
+        if result != work:
+            shutil.rmtree(work, ignore_errors=True)
+    return result
+
+
+def _folder_is_whole(folder: Path, key: str) -> bool:
+    try:
+        record = json.loads((folder / _FOLDER_RECORD).read_text(encoding="utf-8"))
+        return record["key"] == key and all(
+            sha256_file(folder / name) == digest for name, digest in record["files"].items())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _copy_files_over(source: Path, target: Path, names: Iterable[str]) -> None:
+    """Copy the named files that differ, in order, each put in place in one step."""
+    for name in names:
+        file = target / name
+        try:
+            if sha256_file(file) == sha256_file(source / name):
+                continue
+        except OSError:
+            pass  # Missing or unreadable: it gets the new file.
+        file.parent.mkdir(parents=True, exist_ok=True)
+        part = file.with_name(f"{source.name}.{file.name}")
+        try:
+            shutil.copy2(source / name, part)
+            os.replace(part, file)
+        finally:
+            part.unlink(missing_ok=True)
+
+
+def _remove_left_over_work(parent: Path) -> None:
+    """Remove the work folders of make_folder_once whose process was killed.
+
+    The process that a folder names must have ended, and the folder must be a day old: the
+    number alone says nothing about a process of another container that shares the folder.
+    """
+    for entry in parent.iterdir():
+        match = _WORK_FOLDER_RE.fullmatch(entry.name)
+        if match is None:
+            continue
+        try:
+            old = time.time() - entry.stat().st_mtime > _LEFT_OVER_WORK_AGE_S
+        except OSError:
+            continue
+        if old and not _process_runs(int(match[1])):
+            shutil.rmtree(entry, ignore_errors=True)
+
+
+def _process_runs(pid: int) -> bool:
+    if os.name == "nt":
+        return plain_names._process_runs(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        return True
+    return True
 
 
 def write_completion_manifest(
@@ -2394,7 +2653,14 @@ OBJECT_CACHE_LIMIT_ENV = "NK_OBJECT_CACHE_MAX_BYTES"
 DEFAULT_OBJECT_CACHE_MAX_BYTES = 2 * 1024**3
 OBJECT_CACHE_KEY_EPOCH = "nakagawa-object-cache-v2"
 _OBJECT_CACHE_SHARD_RE = re.compile(r"[0-9a-f]{2}")
-_OBJECT_CACHE_ENTRY_RE = re.compile(r"[0-9a-f]{64}\.o")
+# A cached file is this line, then the object. The digest is the SHA-256 of the object's bytes;
+# in the same file, the two are renamed into place, and removed, together.
+_OBJECT_CACHE_HEADER = b"nakagawa-cached-object-1 %s\n"
+_OBJECT_CACHE_HEADER_BYTES = len(_OBJECT_CACHE_HEADER % (b"0" * 64))
+_OBJECT_CACHE_ENTRY_RE = re.compile(r"[0-9a-f]{64}\.nko")
+# The bare objects that older versions kept in the same folders. Without a digest they are
+# never used; the next prune removes them.
+_OLD_OBJECT_CACHE_ENTRY_RE = re.compile(r"[0-9a-f]{64}\.o")
 _BUILD_DIR_PLACEHOLDER = "<BUILD_DIR>"
 # Options whose value is the next argument.
 _SEPARATE_VALUE_OPTIONS = frozenset(
@@ -2402,6 +2668,83 @@ _SEPARATE_VALUE_OPTIONS = frozenset(
 )
 _DEPENDENCY_OPTIONS = frozenset({"-M", "-MM", "-MD", "-MMD", "-MP", "-MG"})
 _DEPENDENCY_VALUE_OPTIONS = frozenset({"-MF", "-MT", "-MQ"})
+
+
+# What the shared project fonts are made from (the prerequisites of mk/housekeeping.mk's font
+# rules): these folders and files name the folder a package build shares them in.
+SHARED_BUILD_ROOT_PARTS = ("cache", "build-shared")
+SHARED_BUILD_INPUT_DIRECTORIES = ("assets/fonts", "tests/fixtures/fonts")
+SHARED_BUILD_INPUT_FILES = ("docs/cleanroom/PGF_CONVERTER_SPEC.md", "mk/housekeeping.mk",
+                            "tools/pgf_writer.py", "tools/ttf2pgf.py")
+
+
+def shared_build_root(user_data_root: Path | str, repository_root: Path | str) -> Path:
+    """Make's ``BUILD_ROOT`` for package builds: a folder in the player's data folder (#5697).
+
+    Make keeps there what every game's build shares, the project fonts and the SDL3 lookup, so
+    Make writes nothing below the program's own folder. The name is a digest of the bytes the
+    fonts are made from. Make compares file times only, and a newer release's files can be older
+    than the fonts an earlier release made, so each release with other fonts gets its own folder.
+    It is no part of the package cache key.
+    """
+    repository = Path(repository_root)
+    files = [repository / name for name in SHARED_BUILD_INPUT_FILES]
+    for directory in SHARED_BUILD_INPUT_DIRECTORIES:
+        files.extend(path for path in (repository / directory).rglob("*") if path.is_file())
+    digest = hashlib.sha256()
+    for relative, path in sorted((path.relative_to(repository).as_posix(), path) for path in files):
+        digest.update(relative.encode("utf-8") + b"\0" + sha256_file(path).encode("ascii") + b"\0")
+    root = Path(user_data_root).expanduser().resolve(strict=False)
+    return root.joinpath(*SHARED_BUILD_ROOT_PARTS, f"fonts-{digest.hexdigest()[:32]}")
+
+
+def find_or_build_helper_tool(name: str, key: str, repository_root: Path | str,
+                              user_data_root: Path | str | None,
+                              build: Callable[[Path, Path], None]) -> Path:
+    """A small C program the Python tools run, ``nk_decrypt`` or ``nk_disc_expand``, built once.
+
+    It is built in the player's data folder, as the user may not be able to write to the program's
+    own (#5697). One already in the program's ``build`` folder is used from there; without a data
+    folder, as in the tests, it is built there. ``key`` is a digest of what the tool is made from
+    and names its folder, so a tool found there is the finished one. ``build`` gets an empty
+    folder for its own files and the path to write the tool to. Only the finished tool is renamed
+    into place, so two commands that build it at once never start half of one.
+    """
+    place = Path(f"{name}-{key[:32]}", name + (".exe" if os.name == "nt" else ""))
+    tool = Path(repository_root) / "build" / place
+    if tool.is_file():
+        return tool
+    if user_data_root is not None:
+        root = Path(user_data_root).expanduser().resolve(strict=False)
+        tool = root.joinpath(*SHARED_BUILD_ROOT_PARTS, "tools", place)
+        if tool.is_file():
+            return tool
+    tool.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="making-", dir=tool.parent,
+                                     ignore_cleanup_errors=True) as staging:
+        # The compiler's linker can't read every folder name on Windows (#5618).
+        work = plain_names.NAMES.name(Path(staging))
+        built = work / tool.name
+        build(work, built)
+        for attempts_left in range(20, -1, -1):
+            try:
+                # Not os.replace: on Windows a process that opens the tool while it is replaced is
+                # refused. A tool that is there already is the finished one, and rename keeps it.
+                # Elsewhere rename replaces it, which is fine: both were made from the same sources,
+                # and whoever has the old one open keeps it.
+                os.rename(built, tool)
+                break
+            except FileExistsError:
+                break
+            except PermissionError:
+                # Windows: another command put the same tool there and runs it, or a scanner
+                # still holds the new file.
+                if tool.is_file():
+                    break
+                if not attempts_left:
+                    raise
+                time.sleep(0.1)
+    return tool
 
 
 def object_cache_root(user_data_root: Path | str) -> Path:
@@ -2503,7 +2846,10 @@ def preprocess_command(command: CompileCommand) -> list[str]:
 def object_compiler_identity(
     compiler: str, *, environment: Mapping[str, str] | None = None
 ) -> str | None:
-    """The driver's hash and ``-v`` report plus the hashes of the programs used by ``-c``."""
+    """The driver's hash and ``-v`` report plus the hashes of the programs used by ``-c``.
+
+    None when one of them cannot be named: nothing is reused then.
+    """
     env = dict(os.environ if environment is None else environment)
     executable = shutil.which(compiler, path=env.get("PATH"))
     if executable is None:
@@ -2518,11 +2864,17 @@ def object_compiler_identity(
     if completed.returncode != 0:
         return None
     parts = [f"{Path(executable).name}:{sha256_file(Path(executable))}", completed.stderr.strip()]
-    for program in OBJECT_COMPILER_PROGRAMS:
-        identity = _compiler_program(executable, program, env)
-        if identity is None:
+    if _CLANG_VERSION_RE.search(completed.stderr):
+        programs = _clang_programs(executable, env, "-c")
+        if programs is None:
             return None
-        parts.append(identity)
+        parts.extend(programs)
+    else:
+        for program in OBJECT_COMPILER_PROGRAMS:
+            identity = _compiler_program(executable, program, env)
+            if identity is None:
+                return None
+            parts.append(identity)
     # ``-v`` names the compiler's own folder, which a build can reach through a junction.
     return plain_names.real_names("\n".join(parts))
 
@@ -2541,70 +2893,98 @@ def object_cache_key(
     normalized = plain_names.real_names(normalized)
     digest = hashlib.sha256()
     for part in (OBJECT_CACHE_KEY_EPOCH, compiler_identity_text, normalized):
-        digest.update(part.encode("utf-8"))
+        # A folder name that is not UTF-8 arrives with its bytes escaped, as Python names files.
+        digest.update(part.encode("utf-8", errors="surrogateescape"))
         digest.update(b"\0")
     digest.update(preprocessed)
     return digest.hexdigest()
 
 
 class ObjectCache:
-    """Objects stored as ``<root>/<key[:2]>/<key>.o``; reads and writes never fail a build."""
+    """Objects stored as ``<root>/<key[:2]>/<key>.nko``; reads and writes never fail a build.
+
+    The root may be a link, so that the user can keep it on another drive: it is read, written
+    and pruned through the link. A linked folder inside it is not the cache's and is not used.
+    """
 
     def __init__(self, root: Path | str):
         self.root = Path(root)
+        self.damaged = 0  # cached objects that fetch found damaged
 
     def path_for(self, key: str) -> Path:
         if not _is_cache_digest(key):
             raise PackageCacheError("object cache key must be a SHA-256 digest")
-        return self.root / key[:2] / f"{key}.o"
+        return self.root / key[:2] / f"{key}.nko"
 
     def fetch(self, key: str, destination: Path | str) -> bool:
-        """Copy a cached object to ``destination``; False when there is none."""
+        """Copy a cached object to ``destination``; False when there is none to use.
+
+        A damaged one is removed, so that the compile replaces it. Another build may have
+        replaced it in the meantime; removing that one costs one more compile.
+        """
         cached = self.path_for(key)
-        if cached.is_symlink() or not cached.is_file():
+        try:
+            if is_link(cached.parent) or is_link(cached) or not cached.is_file():
+                return False
+            stored = cached.read_bytes()
+        except OSError:
+            return False
+        data = memoryview(stored)[_OBJECT_CACHE_HEADER_BYTES:]
+        header = _OBJECT_CACHE_HEADER % hashlib.sha256(data).hexdigest().encode("ascii")
+        if not data or stored[:_OBJECT_CACHE_HEADER_BYTES] != header:
+            self.damaged += 1
+            try:
+                cached.unlink()
+            except OSError:
+                pass  # In use or gone; store replaces it.
             return False
         destination = Path(destination)
         temporary = destination.with_name(destination.name + ".nkcache-tmp")
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(cached, temporary)
+            temporary.write_bytes(data)
             os.replace(temporary, destination)
-            os.utime(cached)  # the most recently used survive pruning
         except OSError:
             temporary.unlink(missing_ok=True)
             return False
+        try:
+            os.utime(cached)  # the most recently used survive pruning
+        except OSError:
+            pass
         return True
 
     def store(self, key: str, source: Path | str) -> bool:
-        """Copy a freshly compiled object into the cache."""
+        """Copy a freshly compiled object into the cache, on the disk before it has its name."""
         cached = self.path_for(key)
         source = Path(source)
-        if source.is_symlink() or not source.is_file() or source.stat().st_size == 0:
-            return False
-        temporary: str | None = None
         try:
-            cached.parent.mkdir(parents=True, exist_ok=True)
-            handle, temporary = tempfile.mkstemp(prefix=".store-", suffix=".tmp", dir=cached.parent)
-            os.close(handle)
-            shutil.copyfile(source, temporary)
-            os.replace(temporary, cached)
+            if is_link(cached.parent) or is_link(source) or not source.is_file():
+                return False
+            data = source.read_bytes()
+            if not data:
+                return False
+            _atomic_write(cached, _OBJECT_CACHE_HEADER % sha256_bytes(data).encode("ascii") + data)
         except OSError:
-            if temporary is not None:
-                Path(temporary).unlink(missing_ok=True)
             return False
         return True
 
     def entries(self) -> list[Path]:
         """Every object the cache wrote; nothing else under the root is ever touched."""
-        if self.root.is_symlink() or not self.root.is_dir():
+        return self._files(_OBJECT_CACHE_ENTRY_RE)
+
+    def _files(self, *names: re.Pattern[str]) -> list[Path]:
+        try:
+            if not self.root.is_dir():
+                return []
+        except OSError:
             return []
         found: list[Path] = []
-        for shard in self.root.iterdir():
-            if shard.is_symlink() or not shard.is_dir() or not _OBJECT_CACHE_SHARD_RE.fullmatch(shard.name):
+        for shard in self._listing(self.root):
+            if not _OBJECT_CACHE_SHARD_RE.fullmatch(shard.name) or not self._is_folder(shard):
                 continue
-            for entry in shard.iterdir():
+            for entry in self._listing(shard):
                 if (
-                    _OBJECT_CACHE_ENTRY_RE.fullmatch(entry.name)
+                    any(name.fullmatch(entry.name) for name in names)
                     and entry.name.startswith(shard.name)
                     and entry.is_file()
                     and not entry.is_symlink()
@@ -2612,9 +2992,25 @@ class ObjectCache:
                     found.append(entry)
         return found
 
+    @staticmethod
+    def _listing(folder: Path) -> list[Path]:
+        """What the folder holds; nothing when it cannot be listed."""
+        try:
+            return list(folder.iterdir())
+        except OSError:
+            return []
+
+    @staticmethod
+    def _is_folder(path: Path) -> bool:
+        """A folder of the cache itself: not a link, and one that can be looked at."""
+        try:
+            return path.is_dir() and not is_link(path)
+        except OSError:
+            return False
+
     def size(self) -> int:
         total = 0
-        for entry in self.entries():
+        for entry in self._files(_OBJECT_CACHE_ENTRY_RE, _OLD_OBJECT_CACHE_ENTRY_RE):
             try:
                 total += entry.stat().st_size
             except OSError:
@@ -2622,7 +3018,11 @@ class ObjectCache:
         return total
 
     def prune(self, max_bytes: int) -> int:
-        """Keep the most recently used objects that fit the byte budget; return removals."""
+        """Keep the most recently used objects that fit the byte budget; return removals.
+
+        Objects without a digest, from older versions, all go.
+        """
+        removed = self._remove(self._files(_OLD_OBJECT_CACHE_ENTRY_RE))
         sized: list[tuple[int, int, Path]] = []
         for entry in self.entries():
             try:
@@ -2632,7 +3032,6 @@ class ObjectCache:
             sized.append((stat.st_mtime_ns, stat.st_size, entry))
         sized.sort(key=lambda item: item[0], reverse=True)
         kept = 0
-        removed = 0
         for _mtime, size, entry in sized:
             if kept + size <= max_bytes:
                 kept += size
@@ -2646,8 +3045,12 @@ class ObjectCache:
 
     def clear(self) -> int:
         """Remove every cached object; return how many."""
+        return self._remove(self._files(_OBJECT_CACHE_ENTRY_RE, _OLD_OBJECT_CACHE_ENTRY_RE))
+
+    @staticmethod
+    def _remove(entries: Iterable[Path]) -> int:
         removed = 0
-        for entry in self.entries():
+        for entry in entries:
             try:
                 entry.unlink()
                 removed += 1

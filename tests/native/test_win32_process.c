@@ -23,6 +23,38 @@
 #if defined(_WIN32) || defined(_WIN64)
 #include <windows.h>
 
+static DWORD flush_error;
+
+static int __stdcall flush_fails(void *handle) {
+    (void)handle;
+    SetLastError(flush_error);
+    return 0;
+}
+
+/* #5447: only the three errors of a file system with no flush for a directory count as done. */
+static void test_directory_flush_errors(void) {
+    static const DWORD no_directory_flush[] = {
+        ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER,
+    };
+    unsigned accepted = 0;
+    /* Every Windows system error code is below 16000. */
+    for (flush_error = 0; flush_error < 16000; flush_error++) {
+        bool expected = false;
+        for (size_t i = 0; i < sizeof(no_directory_flush) / sizeof(no_directory_flush[0]); i++) {
+            if (flush_error == no_directory_flush[i]) expected = true;
+        }
+        bool synced = nk_platform_win32_sync_dir_with(SR_SELFTEST_BUILD_ROOT, flush_fails);
+        if (synced != expected) {
+            fprintf(stderr, "[PROCESS_TEST] Directory flush error %lu: expected %s\n",
+                    (unsigned long)flush_error, expected ? "done" : "failed");
+        }
+        assert(synced == expected);
+        accepted += synced;
+    }
+    assert(accepted == 3);
+    puts("[PROCESS_TEST] Directory sync accepts the three unsupported-flush errors and no other.");
+}
+
 static void test_directory_sync(void) {
     char dir[NK_MAX_PATH];
     int length = snprintf(dir, sizeof(dir), "%s\\directory-sync-%lu",
@@ -54,6 +86,7 @@ int main(int argc, char *argv[]) {
 
 #if defined(_WIN32) || defined(_WIN64)
     test_directory_sync();
+    test_directory_flush_errors();
     if (argc == 2 && strcmp(argv[1], "--directory-sync") == 0) return 0;
     const char *helper_exe = SR_SELFTEST_BUILD_ROOT "\\argv_echo_helper.exe";
 

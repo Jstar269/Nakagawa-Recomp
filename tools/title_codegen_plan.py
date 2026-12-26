@@ -604,6 +604,7 @@ class CompiledObjectReuse:
         self.key_workers = max(1, key_workers if key_workers is not None else self.jobs)
         self.keys: dict[Path, str] = {}
         self.reused: list[Path] = []
+        self.damaged = 0
         self._identities: dict[str, str | None] = {}
 
     @classmethod
@@ -696,8 +697,11 @@ class CompiledObjectReuse:
                 continue
             path = _object_path(command.output, self.cwd)
             self.keys[path] = key
-            if self.cache_for(command).fetch(key, path):
+            cache = self.cache_for(command)
+            damaged_before = cache.damaged
+            if cache.fetch(key, path):
                 self.reused.append(path)
+            self.damaged += cache.damaged - damaged_before
         return list(self.reused)
 
     def library_report(self) -> list[str]:
@@ -795,10 +799,11 @@ def _run_compile_phase(
         cwd=cwd,
         env=env,
         capture_output=True,
-        # Make writes in the PC's code page. Every folder has a plain name here, so a byte that
-        # does not decode is in a text nothing below reads.
-        encoding=locale.getencoding(),
-        errors="replace",
+        # On Windows, Make writes in the PC's code page. Every folder has a plain name there, so a
+        # byte that does not decode is in a text nothing below reads. Elsewhere Make writes a
+        # folder's own bytes, whatever the locale is, and Python names files the same way (#5959).
+        encoding=locale.getencoding() if os.name == "nt" else sys.getfilesystemencoding(),
+        errors="replace" if os.name == "nt" else sys.getfilesystemencodeerrors(),
         check=False,
     )
     listing = planned.stdout if planned.returncode == 0 else ""
@@ -821,6 +826,9 @@ def _run_compile_phase(
         )
         reused = set(reuse.fetch())
         print(f"OBJECT_CACHE: reused {len(reused)} of {len(objects)} objects", flush=True)
+        if reuse.damaged:
+            print(f"OBJECT_CACHE: replacing {reuse.damaged} damaged "
+                  f"object{'' if reuse.damaged == 1 else 's'}", flush=True)
         for line in reuse.library_report():
             print(line, flush=True)
         objects = [path for path in objects if path not in reused]
@@ -1376,6 +1384,13 @@ def _promote_package(build_workspace: Path, destination: Path) -> None:
     finally:
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _make_safe_shared_root(shared: Path) -> Path:
+    """The caller's ``BUILD_ROOT`` under a name Make can take, found as for the output folder."""
+    if not _make_unsafe(shared.as_posix()):
+        return shared
+    return _resolve_make_safe_build_root(shared) / shared.name
 
 
 def _require_file(path: Path, label: str) -> None:
@@ -2253,6 +2268,7 @@ def _cache_key_for_build(
                 **os.environ,
                 **package_cache.package_optimization(),
             },
+            sdl3_ttf=package_cache.sdl3_ttf_available(target=target),
         ),
         link_flags=os.environ.get("LDFLAGS", ""),
         # An Android title library links the APK's libSDL3.so; the key names it (#3967).
@@ -2316,15 +2332,21 @@ def _refuse_missing_build_libraries(target: str, make_command: str | None = None
     (`python_command`: a Linux system may have no `python` command) and of the Make about to
     run (`make_command`, as build_package takes it), and names what is missing (#4053). A
     Windows build and an Android export find their own SDL3 and Vulkan and are not asked.
+
+    What could not be checked is said on a line of its own, and the build goes on: it runs
+    the same Make, compiler and link line, and names what stops it (#5955).
     """
     if target != "host" or not _linux_host():
         return
     import nk_doctor_checks
 
-    refusal = nk_doctor_checks.linux_build_library_gaps(
+    check = nk_doctor_checks.linux_build_library_gaps(
         {**os.environ, "PYTHON": _plain_program(python_command)}, make_command=make_command)
-    if refusal:
-        raise PackageRouteError("BUILD_LIBRARIES_MISSING", refusal.partition(": ")[2])
+    if check.unanswered:
+        # On the stream the caller always reads, before Make's own output.
+        print(f"BUILD_LIBRARIES_UNCHECKED: {check.unanswered}", flush=True)
+    if check.refusal:
+        raise PackageRouteError("BUILD_LIBRARIES_MISSING", check.refusal.partition(": ")[2])
 
 
 def default_package_target() -> str:
@@ -2754,6 +2776,11 @@ def build_package(
         import enhancement_package
         import nk_powershell
         build_environment = nk_powershell.powershell_env(os.environ)
+        # nk_cli names a folder in the player's data folder (package_cache.shared_build_root). A
+        # planner run without one, or with a relative one, keeps the Makefile's own reading.
+        shared_root = Path(build_environment.get("BUILD_ROOT", ""))
+        if shared_root.is_absolute():
+            build_environment["BUILD_ROOT"] = _make_safe_shared_root(shared_root).as_posix()
         codegen_user_args = user_codegen_args
         # The AOT cache key already binds this independently verified title input identity.
         if title_input_identity_file is not None:
