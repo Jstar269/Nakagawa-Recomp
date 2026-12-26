@@ -195,6 +195,7 @@ bool nk_ui_toggle_between(NkUi *ui, NkUiId id, const char *label, bool on, uint3
        wraps (the game page's 60 FPS switch), the screen names the switch's Left and Right. */
     NkUiLayout button;
     NkUiStyle look;
+    nk_ui_register_button_between(ui, id, flags, up, down);
     nk_ui_button_configuration(ui, flags, &button, &look);
     NkUiLayout box = nk_ui_row(width, nk_ui_fixed(button.height.value), 0.0f);
     NkUiStyle style = nk_ui_fill(disabled ? 0u : nk_ui_pressed(ui, id) ? theme->pressed
@@ -202,7 +203,6 @@ bool nk_ui_toggle_between(NkUi *ui, NkUiId id, const char *label, bool on, uint3
                                   0u, NK_UI_RADIUS_CONTROL);
     box.align_x = NK_UI_ALIGN_END;
     box.padding_right = NK_UI_SPACE_1;
-    nk_ui_register_button_between(ui, id, flags, up, down);
     if (!nk_ui_begin_container(ui, id, &box, &style)) return false;
     if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_CONTROL);
     nk_ui_toggle_content(ui, id, label, on, disabled);

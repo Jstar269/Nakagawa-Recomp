@@ -232,6 +232,11 @@ bool scr_wizard_value_state(NkUi *ui, NkUiId id, NkUiId text_id, const char *nam
                             float width, const WizardColumn *column);
 bool scr_wizard_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
                        const char *sentence, bool on, float width, const WizardColumn *column);
+/* A switch that lets Nakagawa connect to the internet with no further question: a press that turns
+   it on waits a moment (NK_UI_BUTTON_FINAL), and one that turns it off does not. */
+bool scr_wizard_online_switch(NkUi *ui, NkUiId id, NkUiId text_id, const char *name,
+                              const char *sentence, bool on, float width,
+                              const WizardColumn *column);
 WizardColumn scr_online_developer_column(NkUi *ui, bool developer, float width);
 
 #endif /* NK_PLAYER_UI_SCR_SHARED_H */

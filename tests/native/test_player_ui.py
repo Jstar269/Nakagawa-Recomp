@@ -5064,7 +5064,8 @@ class NativePlayerUiTests(unittest.TestCase):
             show_news = self.news_click(self.SETTINGS_NEWS)
             about = self.news_click(0x0F02)
             ready = ("WAIT_NEWS=ready,5000", "WAIT_LAID_OUT=5000")
-            enabled = self.next_ui_run("online-settings", show_news + ("WAIT_MS=150",),
+            turn_on = ("WAIT_LAID_OUT=5000", self.FINAL_WAIT) + show_news
+            enabled = self.next_ui_run("online-settings", turn_on + ("WAIT_MS=150",),
                                        env_extra=env, **self.TALL)
             saved = enabled["settings"]
             assert isinstance(saved, dict)
@@ -5074,7 +5075,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
             run = self.next_ui_run(
                 "online-settings",
-                show_news + ("KEY_ESCAPE", "WAIT_VIEW=settings,5000") + about + ready
+                turn_on + ("KEY_ESCAPE", "WAIT_VIEW=settings,5000") + about + ready
                 + self.news_click(0x3005) + self.news_click(0x3004) + ready
                 + self.news_click(0x0F03) + ("WAIT_VIEW=settings,5000",)
                 + ("WAIT_LAID_OUT=5000",) + self.TO_SETTINGS_BUTTONS
@@ -5110,7 +5111,7 @@ class NativePlayerUiTests(unittest.TestCase):
         run = self.next_ui_run(
             "library", self.news_click(0x0F02) + self.news_click(0x0F03)
             + ("WAIT_VIEW=settings,5000", "WAIT_LAID_OUT=5000") + self.TO_SETTINGS_BUTTONS
-            + ("KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=online_settings,5000")
+            + ("KEY_LEFT", "KEY_RETURN", "WAIT_VIEW=online_settings,5000", self.FINAL_WAIT)
             + self.news_click(self.SETTINGS_NEWS) + ("WAIT_MS=150",),
             **self.TALL,
         )
@@ -6112,9 +6113,35 @@ class NativePlayerUiTests(unittest.TestCase):
                                       ("cheats", self.SETTINGS_CHEATS, to_foot)):
             with self.subTest(name):
                 run = self.next_ui_run("online-settings",
-                                       ("WAIT_LAID_OUT=5000",) + scroll + click(control),
-                                       **self.TALL)
+                                       ("WAIT_LAID_OUT=5000",) + scroll + (self.FINAL_WAIT,) +
+                                       click(control), **self.TALL)
                 self.assertEqual(run["frames"][-1][name], "1")  # type: ignore[index]
+
+    def test_a_switch_that_goes_online_waits_a_moment(self) -> None:
+        """Download cover art and Show news let Nakagawa connect with no further question, so a
+        press that turns one on counts only after the page's first second, from the mouse, a
+        finger, the keyboard or a controller. Turning one off needs no wait."""
+        def press(kind: str) -> tuple[str, ...]:
+            return ("WAIT_MS=30", f"{kind}_DOWN", "WAIT_MS=30", f"{kind}_UP")
+        rows = {"cover_art": (int(self.SETTINGS_FOCUS["cover_art"]), "download_cover_art", 4),
+                "news": (int(self.SETTINGS_NEWS), "online_news", 5)}
+        for name, (control, stored, downs) in rows.items():
+            aim, reach = (f"MOUSE_ON={control}",), self.DISCORD_ROW_DOWNS + ("KEY_DOWN",) * downs
+            answers = {"mouse": (aim, press("MOUSE")), "touch": (aim, press("TOUCH")),
+                       "keyboard": (reach, ("KEY_RETURN",)),
+                       "controller": (reach, ("PAD_SOUTH",))}
+            for device, (there, answer) in answers.items():
+                for on, wait, expected in ((False, "WAIT_MS=50", "0"), (False, self.FINAL_WAIT, "1"),
+                                           (True, "WAIT_MS=50", "0")):
+                    with self.subTest(name, device=device, on=on, wait=wait):
+                        run = self.next_ui_run(
+                            "online-settings", ("WAIT_LAID_OUT=5000", *there, wait, *answer,
+                                                "WAIT_MS=200"),
+                            settings={"schema_version": 2, stored: on, "news_area_version": 1},
+                            **self.TALL)
+                        if device in ("keyboard", "controller"):
+                            self.assertEqual(self.focus_trail(run)[-1], str(control))
+                        self.assertEqual(run["frames"][-1][name], expected)  # type: ignore[index]
 
     def test_mouse_on_refuses_a_control_outside_the_window(self) -> None:
         """#4832: MOUSE_ON refuses a laid-out control below the window, or behind the page's
@@ -9233,8 +9260,8 @@ class NativePlayerUiTests(unittest.TestCase):
             opt_in = self.next_ui_run(
                 "online-settings",
                 ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
-                ("KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_RETURN", "WAIT_MS=200",
-                 "KEY_ESCAPE", "WAIT_MS=100"),
+                ("KEY_DOWN", "KEY_DOWN", "KEY_DOWN", "KEY_DOWN", self.FINAL_WAIT, "KEY_RETURN",
+                 "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=100"),
             )
             self.assertIn(self.SETTINGS_FOCUS["cover_art"], self.focus_trail(opt_in))
             saved = opt_in["settings"]

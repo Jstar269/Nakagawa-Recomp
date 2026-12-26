@@ -3526,9 +3526,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY);
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_COVER_ART);
-            if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_COVER_ART, SET_ID_TEXT + 0xB8u,
-                                  NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART), cover_art_sentence,
-                                  model->download_cover_art, inner - 32.0f, &column)) {
+            if (scr_wizard_online_switch(ui, PLAYER_UI_ID_SETTINGS_COVER_ART, SET_ID_TEXT + 0xB8u,
+                                         NK_UI_STR(SETTINGS_DOWNLOAD_COVER_ART), cover_art_sentence,
+                                         model->download_cover_art, inner - 32.0f, &column)) {
                 *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_COVER_ART);
             }
             column.down = settings_online_down(&nav, PLAYER_UI_ID_SETTINGS_NEWS);
@@ -3536,9 +3536,9 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 /* The consent sentence must always have the full row to wrap. */
                 WizardColumn news = column;
                 news.stacked = true;
-                if (scr_wizard_switch(ui, PLAYER_UI_ID_SETTINGS_NEWS, SET_ID_TEXT + 0xBB0u,
-                                      NK_UI_STR(SETTINGS_SHOW_NEWS), news_sentence,
-                                      model->online_news, inner - 32.0f, &news)) {
+                if (scr_wizard_online_switch(ui, PLAYER_UI_ID_SETTINGS_NEWS, SET_ID_TEXT + 0xBB0u,
+                                             NK_UI_STR(SETTINGS_SHOW_NEWS), news_sentence,
+                                             model->online_news, inner - 32.0f, &news)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_TOGGLE_NEWS);
                 }
             }

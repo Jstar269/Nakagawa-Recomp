@@ -241,9 +241,10 @@ alike, so that nobody gives such an answer before they could read the question. 
 held from before does not count when it is let go. The button looks as it always does, and Cancel or Back answers at
 once. A host that draws only when something changes says how late it is with `nk_ui_input_read`. DELETE EVERYTHING,
 REMOVE (from the library), REMOVE FONTS, REMOVE TOOLS, CLEAR SHARED LIBRARY CACHE, STOP GAME, QUIT and the pause
-menu's quit question have it, and so has RESET AND KEEP A BACKUP, which moves all the user's data away. Every other
-`DANGER` button stands in `FinalButtonSourceTests` (`tests/native/test_player_ui.py`) with the reason why it needs
-none.
+menu's quit question have it, and so has RESET AND KEEP A BACKUP, which moves all the user's data away. DOWNLOAD COVER
+ART and SHOW NEWS have it while they are off (`scr_wizard_online_switch`), because they let Nakagawa connect with no
+further question; turning them off needs no wait. Every other `DANGER` button stands in `FinalButtonSourceTests`
+(`tests/native/test_player_ui.py`) with the reason why it needs none.
 
 Page Up and Page Down (the pad's triggers) scroll a card page's card where the page has no other use for them.
 
