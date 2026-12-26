@@ -2442,8 +2442,8 @@ extern uint32_t g_ge_stall_addr;
 /* SIGNAL list control (ge.c): how many SIGNAL CALLs the running list may nest (the numStacks
  * its sceGeListEnQueue took), the signal function of the running list's callback (0 when it
  * has none: a callback id of -1, or one registered with a NULL signal function), and the
- * fault the last run met, if any: a SIGNAL JUMP, CALL or RET, a CALL with the call stack full
- * or a RET with it empty, or a SIGNAL behaviour that is not modelled. A fault stops the list
+ * fault the last run met, if any: a SIGNAL JUMP, CALL or RET, a RET with the call stack
+ * empty, or a SIGNAL behaviour that is not modelled. A fault stops the list
  * at that command; ge_take_signal_fault names it once. */
 extern uint32_t g_ge_signal_stack_limit;
 extern uint32_t g_ge_signal_handler;
@@ -2832,6 +2832,9 @@ extern uint32_t sr_last_nid;
  * import. The flight recorder's thread snapshot reads it at each block. */
 extern uint32_t sr_import_nid;
 extern int sr_import_active;
+/* The recorded service call the running thread is inside (flight_recorder.h SrServiceCall), scoped
+ * and swapped as the pair above is; its id is 0 outside one and while the service class is off. */
+extern SrServiceCall sr_service_call;
 
 /* Late-import resolution contract (src/rt/hle.c, Track B). Runtime-loaded PRX exports are
  * published by module load through sr_hle_register_late_import(); dispatch() queries
@@ -2975,7 +2978,8 @@ uint64_t sr_profile_test_lookup_drops(void);
 
 /* The preemption point alone, with no SR_PROFILE block count: for a site whose pc is not a
  * block entry, such as the dispatch core, where s->pc is the last return or yield point and
- * the entered body's own entry SR_YIELD counts the block. */
+ * the entered body's own entry SR_YIELD counts the block, and for the interpreter's loop edges,
+ * which run no generated block. */
 #define SR_YIELD_UNPROFILED(s, target_pc) do { \
     if (__builtin_expect(sr_sched_on, 1)) { \
         if (sr_slice_tick()) { \
@@ -3042,6 +3046,7 @@ size_t sr_host_data_entry_count(void);      /* valid after READY */
 
 void     sched_init(CpuState *cpu);                 /* CpuState the running thread reads/writes */
 void     sched_preempt_timer_start(void);          /* paced runs: a stronger due thread preempts at once; asks for high host priority (#1296) */
+void     sched_preempt_timer_stop(void);           /* ends and joins its host thread; harmless without one. A start after a stop brings no timer back. */
 int      sched_reset_for_loadexec(void);            /* retire the old guest threads after scheduler return */
 void     sched_set_guest_process_gp(uint32_t gp);    /* seed the replacement program's initial $gp */
 /* The module-start thread sched_run creates: priority, stack size (0 = the 256 KiB default),

@@ -340,16 +340,6 @@ def compare_checkpoints(expected: Checkpoint, actual: Checkpoint) -> tuple[str, 
     return None
 
 
-def read_checkpoints(text: str) -> list[Checkpoint]:
-    """Every checkpoint line in ``text``; other lines are ignored, a malformed one raises."""
-    out = []
-    for line in text.splitlines():
-        start = line.find(CKPT_PREFIX)
-        if start >= 0:
-            out.append(parse_checkpoint(line[start:]))
-    return out
-
-
 def diff_checkpoints(a: list[Checkpoint], b: list[Checkpoint]) -> CkptMismatch | None:
     for i, (ca, cb) in enumerate(zip(a, b, strict=False)):  # a shorter run is NOT_RUN, reported by the caller
         found = compare_checkpoints(ca, cb)
