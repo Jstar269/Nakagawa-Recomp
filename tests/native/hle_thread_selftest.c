@@ -59070,8 +59070,6 @@ static void test_sas_envelope_curve_paths_and_refusals(void) {
  * - Pair p1 (0x30fb/0x102c) reads end flag 0xffffffff after grain 1023 on the PSP and 0xfffffffe here.
  *   PPSSPP's exponential release, code 0x0c, needs about 395 grains from the top, and the PSP's ends
  *   within 384. The record publishes no p1 height, so it does not pin the right curve.
- * - KeyOff returns 0x80420016 on the PSP once the envelope has reached 0 (pairs p0, p5 and p8, and mode
- *   row 13). This runtime's __sceSasSetKeyOff returns 0 there. KeyOff is not reviewed here.
  * The probe makes one call it does not record, __sceSasCore; its result is checked only as a runtime
  * precondition. */
 #define NID_SAS_ADSR_SET_MODE   0x9ec3676au
@@ -59181,18 +59179,20 @@ static uint32_t sas_adsr_end_flag(CpuState *cpu) {
 }
 
 /* The probe's nine __sceSasSetSimpleADSR pairs {env1, env2} (k_sas_adsr_pairs) and, from the README,
- * the end flag each run reads after its last grain. `deviates` marks the one this runtime does not
- * reproduce (p1, see above). */
-static const struct { uint32_t env1, env2, end_flag; int deviates; } k_sas_adsr_simple_pairs[] = {
-    {0x10c7u, 0x500au, SAS_ADSR_ENDED, 0},           /* p0 */
-    {0x30fbu, 0x102cu, SAS_ADSR_ENDED, 1},           /* p1 */
-    {0xb083u, 0x900eu, SAS_ADSR_ENDED, 0},           /* p2 */
-    {0x40cfu, 0xc830u, SAS_ADSR_VOICE0_PLAYING, 0},  /* p3 */
-    {0xb800u, 0x5fdfu, SAS_ADSR_VOICE0_PLAYING, 0},  /* p4 */
-    {0x0049u, 0x481eu, SAS_ADSR_ENDED, 0},           /* p5 */
-    {0x7f0fu, 0x002cu, SAS_ADSR_ENDED, 0},           /* p6 */
-    {0x20a5u, 0x8c24u, SAS_ADSR_ENDED, 0},           /* p7 */
-    {0x100fu, 0x510au, SAS_ADSR_ENDED, 0},           /* p8 */
+ * the end flag each run reads after its last grain and what its KeyOff returns: 0x80420016 where the
+ * envelope has already stopped the voice. `deviates` marks the end flag this runtime does not reproduce
+ * (p1, see above). */
+#define SAS_ADSR_KEY_OFF_REFUSED 0x80420016u
+static const struct { uint32_t env1, env2, end_flag, key_off; int deviates; } k_sas_adsr_simple_pairs[] = {
+    {0x10c7u, 0x500au, SAS_ADSR_ENDED, SAS_ADSR_KEY_OFF_REFUSED, 0},  /* p0 */
+    {0x30fbu, 0x102cu, SAS_ADSR_ENDED, 0u, 1},                        /* p1 */
+    {0xb083u, 0x900eu, SAS_ADSR_ENDED, 0u, 0},                        /* p2 */
+    {0x40cfu, 0xc830u, SAS_ADSR_VOICE0_PLAYING, 0u, 0},               /* p3 */
+    {0xb800u, 0x5fdfu, SAS_ADSR_VOICE0_PLAYING, 0u, 0},               /* p4 */
+    {0x0049u, 0x481eu, SAS_ADSR_ENDED, SAS_ADSR_KEY_OFF_REFUSED, 0},  /* p5 */
+    {0x7f0fu, 0x002cu, SAS_ADSR_ENDED, 0u, 0},                        /* p6: height 0, but still on */
+    {0x20a5u, 0x8c24u, SAS_ADSR_ENDED, 0u, 0},                        /* p7 */
+    {0x100fu, 0x510au, SAS_ADSR_ENDED, SAS_ADSR_KEY_OFF_REFUSED, 0},  /* p8 */
 };
 #define SAS_ADSR_SIMPLE_PAIRS (sizeof(k_sas_adsr_simple_pairs) / sizeof(k_sas_adsr_simple_pairs[0]))
 
@@ -59214,7 +59214,7 @@ static void sas_adsr_replay_pair(CpuState *cpu, uint32_t pair, SasAdsrReplay *ou
 static void test_sas_simple_adsr_psp_sas_002_pairs(void) {
     CpuState cpu;
     sas_adsr_cell_begin(&cpu);
-    int setters = 1, before_key_on = 1, after_key_on = 1, key_on = 1, core = 1;
+    int setters = 1, before_key_on = 1, after_key_on = 1, key_on = 1, key_off = 1, core = 1;
     for (uint32_t pair = 0; pair < SAS_ADSR_SIMPLE_PAIRS; pair++) {
         SasAdsrReplay *r = &s_sas_adsr_replay;
         sas_adsr_replay_pair(&cpu, pair, r);
@@ -59222,6 +59222,7 @@ static void test_sas_simple_adsr_psp_sas_002_pairs(void) {
         if (r->calls[10] != 0u) before_key_on = 0;
         if (r->calls[7] != 0u) after_key_on = 0;
         if (r->calls[6] != 0u) key_on = 0;
+        if (r->calls[8] != k_sas_adsr_simple_pairs[pair].key_off) key_off = 0;
         if (r->core_failed) core = 0;
         if (k_sas_adsr_simple_pairs[pair].deviates) {
             printf("sas-adsr: KNOWN DEVIATION SimpleADSR p%u (0x%04x/0x%04x) end flag after grain 1023 "
@@ -59251,6 +59252,9 @@ static void test_sas_simple_adsr_psp_sas_002_pairs(void) {
     expect(after_key_on,
            "SimpleADSR pairs: __sceSasGetEnvelopeHeight reads 0 after KeyOn, before the first __sceSasCore "
            "(sas-adsr-pN-calls out7)");
+    expect(key_off,
+           "SimpleADSR pairs: KeyOff returns 0x80420016 for p0, p5 and p8, whose envelope has stopped the voice, "
+           "and 0 for the others (PSP-SAS-002 sas-adsr-pN-calls out8)");
     expect(key_on && core, "SimpleADSR pairs: KeyOn and every __sceSasCore return 0 (runtime precondition)");
 }
 
@@ -59278,6 +59282,7 @@ static const struct { uint32_t mask, attack, decay, sustain, release, result; in
 };
 #define SAS_ADSR_MODE_TABLE_ROWS (sizeof(k_sas_adsr_mode_table) / sizeof(k_sas_adsr_mode_table[0]))
 #define SAS_ADSR_MODE_MASKED_OUT_ROW 27u
+#define SAS_ADSR_MODE_KEY_OFF_REFUSED_ROW 13u
 #define SAS_ADSR_MODE_RELEASE_ONLY_ROW 15u
 
 /* sas_adsr_mode_row: calls[0..15] are the mask and four curves as passed, init, SetVoice, SetVolume, the
@@ -59321,7 +59326,7 @@ static void test_sas_adsr_mode_psp_sas_002_table(void) {
     sas_adsr_replay_mode_row(&cpu, -1, &s_sas_adsr_baseline);
     const uint32_t grains = SAS_ADSR_MODE_ON + SAS_ADSR_MODE_OFF;
     int setters = 1, before_key_on = 1, after_key_on = 1, key_on = 1, core = 1;
-    int results = 1, refused_as_baseline = 1, top_bit = 1;
+    int results = 1, refused_as_baseline = 1, top_bit = 1, key_off = 1;
     for (uint32_t i = 0; i < SAS_ADSR_MODE_TABLE_ROWS; i++) {
         sas_adsr_replay_mode_row(&cpu, (int)i, &rows[i]);
         const SasAdsrReplay *r = &rows[i];
@@ -59333,6 +59338,7 @@ static void test_sas_adsr_mode_psp_sas_002_table(void) {
         if (r->calls[12] != 0u) key_on = 0;
         if (r->core_failed) core = 0;
         if (r->calls[11] != k_sas_adsr_mode_table[i].result) results = 0;
+        if (r->calls[14] != (i == SAS_ADSR_MODE_KEY_OFF_REFUSED_ROW ? SAS_ADSR_KEY_OFF_REFUSED : 0u)) key_off = 0;
         if (k_sas_adsr_mode_table[i].result != 0u && !sas_adsr_same_heights(r, &s_sas_adsr_baseline, grains))
             refused_as_baseline = 0;
         if (k_sas_adsr_mode_table[i].same_as >= 0 &&
@@ -59364,6 +59370,9 @@ static void test_sas_adsr_mode_psp_sas_002_table(void) {
     expect(after_key_on,
            "ADSRmode table: __sceSasGetEnvelopeHeight reads 0 after KeyOn, before the first __sceSasCore "
            "(sas-adsr-mNN-calls out13)");
+    expect(key_off,
+           "ADSRmode table: KeyOff returns 0x80420016 in row 13, whose decay curve 5 has stopped the voice, and 0 "
+           "in the others (PSP-SAS-002 sas-adsr-mNN-calls out14)");
     expect(key_on && core, "ADSRmode table: KeyOn and every __sceSasCore return 0 (runtime precondition)");
 }
 
@@ -59422,7 +59431,7 @@ static void test_sas_adsr_psp_sas_002_curve_runs(void) {
     CpuState cpu;
     static SasAdsrReplay runs[SAS_ADSR_CURVE_RUNS];
     sas_adsr_cell_begin(&cpu);
-    int setters = 1, before_key_on = 1, after_key_on = 1, key_on = 1, core = 1, end_flags = 1;
+    int setters = 1, before_key_on = 1, after_key_on = 1, key_on = 1, key_off = 1, core = 1, end_flags = 1;
     for (uint32_t i = 0; i < SAS_ADSR_CURVE_RUNS; i++) {
         sas_adsr_replay_curve_run(&cpu, i, &runs[i]);
         const SasAdsrReplay *r = &runs[i];
@@ -59432,6 +59441,7 @@ static void test_sas_adsr_psp_sas_002_curve_runs(void) {
         if (r->calls[11] != 0u) before_key_on = 0;
         if (r->calls[8] != 0u) after_key_on = 0;
         if (r->calls[7] != 0u) key_on = 0;
+        if (r->calls[9] != 0u) key_off = 0;
         if (r->core_failed) core = 0;
         if (r->calls[10] != k_sas_adsr_curve_runs[i].end_flag) end_flags = 0;
     }
@@ -59462,6 +59472,7 @@ static void test_sas_adsr_psp_sas_002_curve_runs(void) {
     expect(runs[1].heights[3] == runs[0].heights[0] && runs[0].heights[0] != 0u,
            "curve runs: the exponent attack at grain 64 reads at grain 3 the height grain 256 reads at grain 0 "
            "(sas-adsr-expatk-g64-h00 out3 and sas-adsr-expatk-h00 out0)");
+    expect(key_off, "curve runs: KeyOff returns 0 in all six runs (PSP-SAS-002 sas-adsr-<run>-calls out9)");
     expect(key_on && core, "curve runs: KeyOn and every __sceSasCore return 0 (runtime precondition)");
     if (runs[0].heights[0] != SAS_ADSR_EXPATK_GRAIN0)
         printf("sas-adsr: KNOWN DEVIATION expatk height at grain 0 got=0x%08x want=0x%08x "
@@ -60358,7 +60369,7 @@ static void test_sas_pause_flags_and_paused_voice(void) {
  * ea71108f00933712c4662276261b39cd42249b1e) against its keyon.expected, which was recorded on a PSP:
  * corroborative, not measured by this project. The height it records after the last grain (0x00060000) is not
  * asserted: this runtime has no key-on delay (#1296). The cells after the replay are this runtime's own: a
- * setter lifts the key, and so do the end of the sound data and an envelope that ends by itself. */
+ * PCM setter lifts the key of a PCM voice, and so do the end of the sound data and an envelope that ends by itself. */
 static void test_sas_key_on_refused_while_the_key_is_down(void) {
     CpuState cpu;
     const uint32_t CORE = SAS_MIX_CORE, PCM = SAS_MIX_PCM;
@@ -60414,8 +60425,8 @@ static void test_sas_key_on_refused_while_the_key_is_down(void) {
     expect(sounds, "sas-key: that key-on plays the voice again");
 }
 
-/* A key-on that returned 0 on a voice without a source is dropped when the source is set, and that is noted
- * once (#5651). Replacing the source of a voice that has one notes nothing. */
+/* A key-on that returned 0 on a voice without a source is dropped when a PCM source is set before the next
+ * grain, which no record covers (PSP-SAS-005 has a VAG there), and that is noted once (#5651). Replacing the source of a voice that has one notes nothing. */
 static void test_sas_key_on_before_the_source_is_noted_once(void) {
     static const struct { uint32_t voice; int sourced; int notes; const char *what; } cells[] = {
         {0u, 1, 0, "sas-key: a new source for a keyed voice that has one notes nothing"},
@@ -60443,6 +60454,352 @@ static void test_sas_key_on_before_the_source_is_noted_once(void) {
         (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
         expect(ok && count_occurrences(log, "SAS_KEY_ON_BEFORE_SOURCE") == cells[c].notes, cells[c].what);
     }
+}
+
+/* A sound that is set while the key is down (#5651): the four cells of sas-key (run_sas_key in
+ * tests/fixtures/psp_oracle/probe.c) against PSP-SAS-005, PSP-measured on 2026-12-25 on one PSP-3000 with
+ * custom firmware ARK 5.3.1. A window is every 16th left sample of the two grains after the setter, and of
+ * the two after the second key-on. The PSP's new sound comes 32 samples later than here, and its first
+ * sample is 0 (no key-on delay here, #1296), so a window that begins with a new sound is read 32 samples
+ * earlier. Words the record has and this table does not are not compared. */
+enum { SAS_KEY_WINDOW = 2u * SAS_MIX_GRAIN, SAS_KEY_STRIDE = 16u, SAS_KEY_DELAY = 32u, SAS_KEY_NONE = 0xffffffffu };
+static int16_t s_sas_key_window[SAS_KEY_WINDOW];
+/* Two grains into the window; the first sample that is not 0. */
+static uint32_t sas_key_window(CpuState *cpu, int *ok) {
+    uint32_t first = SAS_KEY_NONE;
+    for (uint32_t i = 0; i < SAS_KEY_WINDOW; i++) {
+        if (i % SAS_MIX_GRAIN == 0u) *ok = *ok && sas_mix_core(cpu) == 0u;
+        s_sas_key_window[i] = sas_mix_short(2u * (i % SAS_MIX_GRAIN));
+        if (s_sas_key_window[i] != 0 && first == SAS_KEY_NONE) first = i;
+    }
+    return first;
+}
+/* The recorded samples of a window, `delay` samples earlier here. */
+static int sas_key_same(const uint16_t *want, uint32_t count, uint32_t delay) {
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t at = i * SAS_KEY_STRIDE;
+        if (at <= delay && delay) {
+            if (want[i] != 0u) return 0;
+        } else if ((uint16_t)s_sas_key_window[at - delay] != want[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+static void test_sas_key_psp_sas_005_cells(void) {
+    static const uint16_t flat[32] = {0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe,
+                                      0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe,
+                                      0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe,
+                                      0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe, 0x06fe};
+    static const uint16_t silent[32] = {0};
+    static const uint16_t ramp[8] = {0, 0, 0, 0x107b, 0x10fb, 0x117b, 0x11fb, 0x127b};
+    static const uint16_t steps[4] = {0, 0, 0, 0xf901};
+    /* out5, out7, out8 and out11 the height before the setter, right after it and after each window; out9
+     * the end flag after the first window, out12 after the second, out10 the second key-on, out14 and
+     * out15 the first sample heard in each window; new_set and new_key: that window begins with a new sound. */
+    static const struct {
+        const char *name;
+        uint32_t sound, before, pcm, out9, out10, out14, out15;
+        const uint16_t *set, *key;
+        uint32_t set_count, key_count, new_set, new_key;
+        uint32_t out5, out7, out8, out11;
+    } cells[] = {
+        {"play-vag", 1u, 2u, 0u, 0xfffffffeu, 0x80420016u, 0u, 0u, flat, flat, 32u, 32u, 0u, 0u,
+         0x3ff00000u, 0x3ff00000u, 0x3ff00000u, 0x3ff00000u},
+        {"play-pcm", 1u, 2u, 1u, 0xffffffffu, 0u, SAS_KEY_NONE, 0x21u, silent, ramp, 32u, 8u, 0u, 1u,
+         0x3ff00000u, 0x3ff00000u, 0u, 0x3ff00000u},
+        {"wait-vag", 0u, 0u, 0u, 0xfffffffeu, 0x80420016u, 0x21u, 0u, steps, NULL, 4u, 0u, 1u, 0u,
+         0u, 0u, 0x3ff00000u, 0x3ff00000u},
+        {"wait-core-vag", 0u, 2u, 0u, 0xffffffffu, 0u, SAS_KEY_NONE, 0x21u, silent, steps, 32u, 4u, 0u, 1u,
+         0u, 0u, 0u, 0x3ff00000u},
+    };
+    CpuState cpu;
+    char what[200];
+    for (size_t c = 0; c < sizeof(cells) / sizeof(cells[0]); c++) {
+        sas_mix_cell_begin(&cpu);
+        for (uint32_t i = 0; i < SAS_MIX_PCM_SAMPLES; i++) MEM_W16(SAS_MIX_PCM + i * 2u, (uint16_t)(0x1000u + 8u * i));
+        int ok = sas_mix_init(&cpu, 0u) == 0u && (!cells[c].sound || sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0u) &&
+                 sas_mix_set_volume(&cpu, 0x1000, 0x1000, 0, 0) == 0u && sas_mix_envelope(&cpu) == 0u &&
+                 sas_adsr_key_on(&cpu) == 0u;
+        for (uint32_t g = 0; g < cells[c].before; g++) ok = ok && sas_mix_core(&cpu) == 0u;
+        const uint32_t out5 = sas_adsr_height(&cpu);
+        const uint32_t out6 = cells[c].pcm ? sas_mix_set_voice_pcm(&cpu) : sas_mix_set_voice(&cpu, SAS_MIX_STEPS);
+        const uint32_t out7 = sas_adsr_height(&cpu);
+        const uint32_t out14 = sas_key_window(&cpu, &ok);
+        snprintf(what, sizeof(what), "PSP-SAS-005 sas-key-%s-set: what is heard after the setter", cells[c].name);
+        expect(ok && sas_key_same(cells[c].set, cells[c].set_count, cells[c].new_set ? SAS_KEY_DELAY : 0u) &&
+                   (cells[c].new_set ? out14 <= 1u && cells[c].out14 == SAS_KEY_DELAY + 1u : out14 == cells[c].out14),
+               what);
+        const uint32_t out8 = sas_adsr_height(&cpu);
+        const uint32_t out9 = sas_mix_end_flag(&cpu), out10 = sas_adsr_key_on(&cpu);
+        const uint32_t out15 = sas_key_window(&cpu, &ok);
+        const uint32_t out11 = sas_adsr_height(&cpu);
+        snprintf(what, sizeof(what), "PSP-SAS-005 sas-key-%s-calls: the setter 0, the end flag 0x%08x and the second "
+                 "key-on 0x%08x", cells[c].name, (unsigned)cells[c].out9, (unsigned)cells[c].out10);
+        expect(ok && out6 == 0u && out9 == cells[c].out9 && out10 == cells[c].out10 &&
+                   sas_mix_end_flag(&cpu) == 0xfffffffeu, what);
+        snprintf(what, sizeof(what), "PSP-SAS-005 sas-key-%s-calls: the heights 0x%08x, 0x%08x, 0x%08x and 0x%08x",
+                 cells[c].name, (unsigned)cells[c].out5, (unsigned)cells[c].out7, (unsigned)cells[c].out8,
+                 (unsigned)cells[c].out11);
+        expect(ok && out5 == cells[c].out5 && out7 == cells[c].out7 && out8 == cells[c].out8 && out11 == cells[c].out11,
+               what);
+        if (!cells[c].key) continue;
+        snprintf(what, sizeof(what), "PSP-SAS-005 sas-key-%s-key: what is heard after the second key-on", cells[c].name);
+        expect(ok && sas_key_same(cells[c].key, cells[c].key_count, cells[c].new_key ? SAS_KEY_DELAY : 0u) &&
+                   (cells[c].new_key ? out15 <= 1u && cells[c].out15 == SAS_KEY_DELAY + 1u : out15 == cells[c].out15),
+               what);
+    }
+}
+
+/* What comes after a VAG is set over a playing VAG (#5651, #6062): both cells of sas-next (run_sas_next in
+ * tests/fixtures/psp_oracle/probe.c) against every word PSP-SAS-006 has of them, PSP-measured on
+ * 2026-12-26 (UTC) on one PSP-3000 with custom firmware ARK 5.3.1. The PSP's sound comes 33 samples after
+ * its key-on, the first at 0x21 (no key-on delay here, #1296), so each recorded sample is one that is mixed
+ * 33 samples earlier here. That delay shows in three more words: the sample on the second key-on is still the
+ * first sound's, the last sample of a sound that ends is not heard, and out15 of "end" is 0x21. */
+enum { SAS_NEXT_STREAM = 6u * SAS_MIX_GRAIN, SAS_NEXT_BLOCKS = 32u, SAS_NEXT_DELAY = SAS_KEY_DELAY + 1u };
+/* The recorded sample `at`: every 16th one, two in a word, the earlier one low. */
+static uint16_t sas_next_word(const uint32_t *part, uint32_t at) {
+    return (uint16_t)(part[at / (2u * SAS_KEY_STRIDE)] >> (at / SAS_KEY_STRIDE % 2u * 16u));
+}
+static void test_sas_next_psp_sas_006_cells(void) {
+    static const uint32_t before[16] = {0x00000000, 0x00ff0000, 0x01ff01ff, 0x02ff02ff, 0x03ff03ff, 0x05fe04fe,
+                                        0x06fe05fe, 0x00ff06fe, 0x01ff00ff, 0x02ff02ff, 0x03ff03ff, 0x04fe04fe,
+                                        0x06fe05fe, 0x00ff06fe, 0x01ff00ff, 0x02ff01ff};
+    static const struct {
+        const char *name;
+        uint32_t loop, calls[16], seta[16], setb[16], key[16];
+    } cells[] = {
+        {"loop", 1u,
+         {0, 0, 0, 0, 0, 0, 0x3ff00000, 0x3ff00000, 0xfffffffe, 0, 0, 0x3ff00000, 0xfffffffe, 0, 0, 0},
+         {0x03ff03ff, 0x04fe04fe, 0x05fe05fe, 0x00ff06fe, 0x01ff00ff, 0x02ff01ff, 0x03ff02ff, 0x04fe04fe,
+          0x05fe05fe, 0x06fe06fe, 0x01ff00ff, 0x02ff01ff, 0x03ff02ff, 0x00ff03ff, 0x01ff01ff, 0x02ff02ff},
+         {0x03ff03ff, 0x05fe04fe, 0x06fe05fe, 0x00ff06fe, 0x01ff00ff, 0x02ff02ff, 0x03ff03ff, 0x04fe04fe,
+          0x06fe05fe, 0x00ff06fe, 0x01ff00ff, 0x02ff01ff, 0x03ff03ff, 0x04fe04fe, 0x05fe05fe, 0x00ff06fe},
+         {0x000000ff, 0xff000000, 0xfe00fe00, 0xfd00fd00, 0xfc01fc01, 0xfa01fb01, 0xf901fa01, 0xff00f901,
+          0xfe00ff00, 0xfd00fd00, 0xfc01fc01, 0xfb01fb01, 0xf901fa01, 0xff00f901, 0xfe00ff00, 0xfd00fe00}},
+        {"end", 0u,
+         {0, 0, 0, 0, 0, 0, 0x3ff00000, 0, 0xffffffff, 0x80420016, 0, 0x3ff00000, 0xfffffffe, 0, 0, 0x21},
+         {0x03ff03ff, 0x04fe04fe, 0x05fe05fe, 0x00ff06fe, 0x01ff00ff, 0x02ff01ff, 0x03ff02ff, 0x04fe04fe,
+          0x05fe05fe, 0x06fe06fe, 0x01ff00ff, 0x02ff01ff, 0x03ff02ff, 0, 0, 0},
+         {0},
+         {0, 0xff000000, 0xfe00fe00, 0xfd00fd00, 0xfc01fc01, 0xfa01fb01, 0xf901fa01, 0xff00f901,
+          0xfe00ff00, 0xfd00fd00, 0xfc01fc01, 0xfb01fb01, 0xf901fa01, 0xff00f901, 0xfe00ff00, 0xfd00fe00}},
+    };
+    static int16_t stream[SAS_NEXT_STREAM];
+    CpuState cpu;
+    char what[160];
+    for (size_t c = 0; c < sizeof(cells) / sizeof(cells[0]); c++) {
+        uint32_t got[16] = {0};
+        int ok = 1;
+        sas_mix_cell_begin(&cpu);
+        for (uint32_t b = 0; b < SAS_NEXT_BLOCKS; b++) {
+            const uint32_t level = b % 7u + 1u, negated = (0u - level) & 0xfu, last = b + 1u == SAS_NEXT_BLOCKS;
+            MEM_W8(SAS_MIX_FLAT + b * 16u, 0x04u);
+            MEM_W8(SAS_MIX_STEPS + b * 16u, 0x04u);
+            MEM_W8(SAS_MIX_FLAT + b * 16u + 1u, cells[c].loop ? (b ? (last ? 0x03u : 0u) : 0x06u) : last ? 0x01u : 0u);
+            MEM_W8(SAS_MIX_STEPS + b * 16u + 1u, b ? (last ? 0x03u : 0u) : 0x06u);
+            for (uint32_t i = 2; i < 16u; i++) {
+                MEM_W8(SAS_MIX_FLAT + b * 16u + i, (uint8_t)(level * 0x11u));
+                MEM_W8(SAS_MIX_STEPS + b * 16u + i, (uint8_t)(negated * 0x11u));
+            }
+        }
+        got[0] = sas_mix_init(&cpu, 0u);
+        cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = 0u; cpu.r[6] = SAS_MIX_FLAT; cpu.r[7] = SAS_NEXT_BLOCKS * 16u;
+        cpu.r[8] = cells[c].loop;
+        got[1] = sr_syscall(&cpu, NID_SAS_MIX_SET_VOICE);
+        got[2] = sas_mix_set_volume(&cpu, 0x1000, 0x1000, 0, 0);
+        got[3] = sas_mix_envelope(&cpu);
+        got[4] = sas_adsr_key_on(&cpu);
+        (void)sas_key_window(&cpu, &ok);
+        memcpy(stream, s_sas_key_window, sizeof(s_sas_key_window));
+        cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = 0u; cpu.r[6] = SAS_MIX_STEPS; cpu.r[7] = SAS_NEXT_BLOCKS * 16u; cpu.r[8] = 1u;
+        got[5] = sr_syscall(&cpu, NID_SAS_MIX_SET_VOICE);
+        got[6] = sas_adsr_height(&cpu);
+        got[14] = sas_key_window(&cpu, &ok);
+        memcpy(stream + SAS_KEY_WINDOW, s_sas_key_window, sizeof(s_sas_key_window));
+        (void)sas_key_window(&cpu, &ok);
+        memcpy(stream + 2u * SAS_KEY_WINDOW, s_sas_key_window, sizeof(s_sas_key_window));
+        got[7] = sas_adsr_height(&cpu);
+        got[8] = sas_mix_end_flag(&cpu);
+        got[9] = sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u);
+        got[10] = sas_adsr_key_on(&cpu);
+        got[15] = sas_key_window(&cpu, &ok);
+        got[11] = sas_adsr_height(&cpu);
+        got[12] = sas_mix_end_flag(&cpu);
+        got[13] = ok ? 0u : 1u;
+        int answers = 1, heard = 1, next = 1;
+        for (int i = 0; i < 16; i++)
+            answers = answers && got[i] == (i == 15 ? 0u : cells[c].calls[i]);
+        for (uint32_t at = 0; at < 3u * SAS_KEY_WINDOW; at += SAS_KEY_STRIDE) {
+            const uint32_t *part = at < SAS_KEY_WINDOW ? before : at < 2u * SAS_KEY_WINDOW ? cells[c].seta : cells[c].setb;
+            const uint16_t here = at < SAS_NEXT_DELAY ? 0u : (uint16_t)stream[at - SAS_NEXT_DELAY];
+            const int lost = !cells[c].loop && at == SAS_NEXT_BLOCKS * 28u + SAS_KEY_DELAY;   /* the last sample */
+            heard = heard && sas_next_word(part, at % SAS_KEY_WINDOW) == (lost ? 0u : here) && (!lost || here == 0x03ffu);
+        }
+        for (uint32_t at = 0; at < SAS_KEY_WINDOW; at += SAS_KEY_STRIDE) {
+            const uint32_t before_it = 3u * SAS_KEY_WINDOW + at - SAS_NEXT_DELAY;
+            const uint16_t here = at ? at < SAS_NEXT_DELAY ? 0u : (uint16_t)s_sas_key_window[at - SAS_NEXT_DELAY]
+                                     : (uint16_t)stream[before_it];
+            next = next && sas_next_word(cells[c].key, at) == here;
+        }
+        snprintf(what, sizeof(what), "PSP-SAS-006 sas-next-%s-calls: the answers, heights and end flags", cells[c].name);
+        expect(answers, what);
+        snprintf(what, sizeof(what), "PSP-SAS-006 sas-next-%s: the first sound plays on %s", cells[c].name,
+                 cells[c].loop ? "and goes round" : "to its own end, then silence");
+        expect(ok && heard, what);
+        snprintf(what, sizeof(what), "PSP-SAS-006 sas-next-%s-key: the next key-on plays the new sound", cells[c].name);
+        expect(ok && next, what);
+    }
+}
+
+/* What PSP-SAS-005 and PSP-SAS-006 leave open around those cells is this runtime's own (not PSP-measured). */
+static void test_sas_key_beyond_psp_sas_005(void) {
+    CpuState cpu;
+    int ok = 1;
+    /* The sound set over a playing one is what the next key-on starts, after a key-off and nothing else. */
+    sas_mix_cell_begin(&cpu);
+    ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0u && sas_mix_envelope(&cpu) == 0u &&
+         sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_STEPS) == 0u;
+    (void)sas_key_window(&cpu, &ok);
+    ok = ok && sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0u && sas_adsr_key_on(&cpu) == 0u;
+    (void)sas_key_window(&cpu, &ok);
+    expect(ok && (uint16_t)s_sas_key_window[15] == 0xf901u && (uint16_t)s_sas_key_window[28 + 15] == 0xfa01u,
+           "sas-key: a VAG set over a playing one is played from its start by the next accepted key-on");
+    /* It brings its own loop: four blocks with an end mark only go back to block 0, not to the place the
+     * first sound marked (block 3), and they do loop. */
+    sas_mix_cell_begin(&cpu);
+    MEM_W8(SAS_MIX_FLAT + 1u, 0x00u);
+    MEM_W8(SAS_MIX_FLAT + 3u * 16u + 1u, 0x06u);
+    MEM_W8(SAS_MIX_STEPS + 1u, 0x00u);
+    MEM_W8(SAS_MIX_STEPS + 3u * 16u + 1u, 0x03u);
+    ok = sas_mix_init(&cpu, 0u) == 0u;
+    cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = 0u; cpu.r[6] = SAS_MIX_FLAT; cpu.r[7] = 32u * 16u; cpu.r[8] = 1u;
+    ok = ok && sr_syscall(&cpu, NID_SAS_MIX_SET_VOICE) == 0u && sas_mix_envelope(&cpu) == 0u &&
+         sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
+    cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = 0u; cpu.r[6] = SAS_MIX_STEPS; cpu.r[7] = 4u * 16u; cpu.r[8] = 1u;
+    ok = ok && sr_syscall(&cpu, NID_SAS_MIX_SET_VOICE) == 0u &&
+         sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0u && sas_adsr_key_on(&cpu) == 0u;
+    (void)sas_key_window(&cpu, &ok);
+    expect(ok && (uint16_t)s_sas_key_window[15] == 0xf901u && (uint16_t)s_sas_key_window[4u * 28u + 15u] == 0xf901u &&
+               (uint16_t)s_sas_key_window[5u * 28u + 15u] == 0xfa01u,
+           "sas-key: the sound that was set for later plays with its own loop");
+    /* The first sound runs out: the voice ends as any other, and the key-on after it plays the new one. */
+    sas_mix_cell_begin(&cpu);
+    ok = sas_mix_init(&cpu, 0u) == 0u;
+    cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = 0u; cpu.r[6] = SAS_MIX_FLAT; cpu.r[7] = 10u * 16u; cpu.r[8] = 0u;
+    ok = ok && sr_syscall(&cpu, NID_SAS_MIX_SET_VOICE) == 0u && sas_mix_envelope(&cpu) == 0u &&
+         sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_STEPS) == 0u;
+    (void)sas_key_window(&cpu, &ok);
+    ok = ok && (uint16_t)s_sas_key_window[23] == SAS_MIX_FULL && s_sas_key_window[24] == 0 &&
+         sas_mix_end_flag(&cpu) == 0xffffffffu && sas_adsr_key_on(&cpu) == 0u;
+    (void)sas_key_window(&cpu, &ok);
+    expect(ok && (uint16_t)s_sas_key_window[15] == 0xf901u,
+           "sas-key: the first sound plays to its own end, and the key-on after that plays the new one");
+    /* A key-off is refused by a voice that is off with its key up (PSP-SAS-006 for a sound that ended), and by
+     * no other. */
+    sas_mix_cell_begin(&cpu);
+    ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_envelope(&cpu) == 0u &&
+         sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0x80420016u && sas_adsr_key_on(&cpu) == 0u &&
+         sas_mix_core(&cpu) == 0u && sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0u &&
+         sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0x80420016u && sas_adsr_key_on(&cpu) == 0u;
+    expect(ok, "sas-key: a key-off is refused before a key-on, and lifts the key of a voice without a sound once");
+    sas_mix_cell_begin(&cpu);
+    ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0u && sas_mix_envelope(&cpu) == 0u &&
+         sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u &&
+         sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0u && sas_mix_core(&cpu) == 0u &&
+         sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0u && (sas_mix_end_flag(&cpu) & 1u) == 0u;
+    expect(ok, "sas-key: a second key-off in the release is taken");
+    /* And its own size and loop setting: four blocks that run once are over after 112 samples, also where
+     * the last one has a loop mark. */
+    for (int marked = 0; marked < 2; marked++) {
+        sas_mix_cell_begin(&cpu);
+        MEM_W8(SAS_MIX_STEPS + 3u * 16u + 1u, marked ? 0x03u : 0x00u);
+        ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0u &&
+             sas_mix_envelope(&cpu) == 0u && sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
+        cpu.r[4] = SAS_MIX_CORE; cpu.r[5] = 0u; cpu.r[6] = SAS_MIX_STEPS; cpu.r[7] = 4u * 16u; cpu.r[8] = 0u;
+        ok = ok && sr_syscall(&cpu, NID_SAS_MIX_SET_VOICE) == 0u &&
+             sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0u && sas_adsr_key_on(&cpu) == 0u;
+        (void)sas_key_window(&cpu, &ok);
+        expect(ok && s_sas_key_window[4u * 28u - 1u] < 0 && s_sas_key_window[4u * 28u] == 0 &&
+                   sas_mix_end_flag(&cpu) == 0xffffffffu,
+               marked ? "sas-key: the sound that was set for later has its own loop setting"
+                      : "sas-key: the sound that was set for later ends at its own size");
+    }
+    /* A key-on in front of the next grain: the height of the voice that a PCM sound stopped does not fall. */
+    sas_mix_cell_begin(&cpu);
+    ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0u && sas_mix_envelope(&cpu) == 0u &&
+         sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u && sas_mix_set_voice_pcm(&cpu) == 0u &&
+         sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
+    expect(ok && sas_adsr_height(&cpu) == SAS_MIX_TOP_HEIGHT && sas_mix_end_flag(&cpu) == 0xfffffffeu,
+           "sas-key: a PCM sound keyed on at once plays, and the old sound's stop does not reach it");
+    /* Paused while it waits for a sound: it does not start, and the next key-on is taken. */
+    sas_mix_cell_begin(&cpu);
+    ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_envelope(&cpu) == 0u && sas_adsr_key_on(&cpu) == 0u;
+    (void)sas_set_pause(&cpu, SAS_MIX_CORE, 1u, 1u);
+    ok = ok && sas_mix_set_voice(&cpu, SAS_MIX_STEPS) == 0u;
+    (void)sas_set_pause(&cpu, SAS_MIX_CORE, 1u, 0u);
+    ok = ok && sas_key_window(&cpu, &ok) == SAS_KEY_NONE && sas_adsr_key_on(&cpu) == 0u;
+    expect(ok, "sas-key: a paused voice that waits for a sound does not start by itself");
+    /* A sound set later still, once the voice is in its release, is the one that plays. */
+    sas_mix_cell_begin(&cpu);
+    ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0u && sas_mix_envelope(&cpu) == 0u &&
+         sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_STEPS) == 0u &&
+         sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0u &&
+         sas_adsr_key_on(&cpu) == 0u;
+    (void)sas_key_window(&cpu, &ok);
+    expect(ok && (uint16_t)s_sas_key_window[15] == SAS_MIX_FULL, "sas-key: the sound set last is the one a key-on plays");
+    /* A VAG over a playing PCM sound is not recorded: the voice stops, as with any other source. */
+    sas_mix_cell_begin(&cpu);
+    ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_voice_pcm(&cpu) == 0u && sas_mix_envelope(&cpu) == 0u &&
+         sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_STEPS) == 0u;
+    ok = ok && sas_key_window(&cpu, &ok) == SAS_KEY_NONE && sas_adsr_height(&cpu) == SAS_MIX_TOP_HEIGHT &&
+         sas_adsr_key_on(&cpu) == 0u;
+    expect(ok, "sas-key: a VAG set over a playing PCM sound stops the voice, and its height stays");
+    /* A key-off before the sound is set: the voice waits for a new key-on. */
+    sas_mix_cell_begin(&cpu);
+    ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_envelope(&cpu) == 0u && sas_adsr_key_on(&cpu) == 0u &&
+         sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_STEPS) == 0u;
+    ok = ok && sas_key_window(&cpu, &ok) == SAS_KEY_NONE && sas_adsr_key_on(&cpu) == 0u;
+    expect(ok && sas_key_window(&cpu, &ok) != SAS_KEY_NONE, "sas-key: a key-off drops the key-on that waited for a sound");
+    /* Released or paused, a voice takes a new sound, VAG or PCM, as before: it stops, and its height stays. */
+    for (int sounds = 0; sounds < 4; sounds++) {
+        const int paused = sounds & 1;
+        sas_mix_cell_begin(&cpu);
+        ok = sas_mix_init(&cpu, 0u) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0u &&
+             sas_mix_envelope(&cpu) == 0u && sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
+        if (paused) (void)sas_set_pause(&cpu, SAS_MIX_CORE, 1u, 1u);
+        else (void)sas_voice_call(&cpu, NID_SAS_SET_KEY_OFF, SAS_MIX_CORE, 0u);
+        ok = ok && (sounds & 2 ? sas_mix_set_voice_pcm(&cpu) : sas_mix_set_voice(&cpu, SAS_MIX_STEPS)) == 0u;
+        if (paused) (void)sas_set_pause(&cpu, SAS_MIX_CORE, 1u, 0u);
+        const uint32_t heard = sas_key_window(&cpu, &ok);
+        expect(ok && heard == SAS_KEY_NONE && sas_adsr_height(&cpu) != 0u && sas_adsr_key_on(&cpu) == 0u,
+               paused ? "sas-key: a sound set on a paused voice stops it" : "sas-key: a sound set in the release stops it");
+    }
+}
+
+/* What the log says about a sound set while the key is down: one line a run for a VAG over a playing VAG,
+ * whose new sound a player may miss, and none for a voice that lost its wait to a grain, as on a PSP. */
+static void test_sas_sound_set_while_playing_is_noted_once(void) {
+    CpuState cpu;
+    FILE *capture = NULL;
+    int saved_fd = -1, ok = 1;
+    char log[4096];
+    sas_mix_cell_begin(&cpu);
+    if (!hle_data_stderr_capture_begin(&capture, &saved_fd)) {
+        expect(0, "sas-key: capture stderr for the second note");
+        return;
+    }
+    for (int again = 0; again < 2; again++) {
+        ok = ok && sas_mix_init(&cpu, 0u) == 0u && sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u &&
+             sas_mix_set_voice(&cpu, SAS_MIX_FLAT) == 0u && sas_adsr_key_on(&cpu) == 0u && sas_mix_core(&cpu) == 0u &&
+             sas_mix_set_voice(&cpu, SAS_MIX_STEPS) == 0u && sas_mix_set_voice(&cpu, SAS_MIX_STEPS) == 0u;
+    }
+    (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
+    expect(ok && count_occurrences(log, "SAS_SOUND_SET_WHILE_PLAYING") == 1,
+           "sas-key: a VAG set over a playing one is one line in the log");
+    expect(count_occurrences(log, "SAS_KEY_ON_BEFORE_SOURCE") == 0,
+           "sas-key: a sound set after a grain has run on the waiting voice is not noted");
 }
 
 /* Loop marks in a VAG voice (#5651) replay pspautotests tests/audio/sascore/vag.cpp, testVAGData with
@@ -89007,6 +89364,10 @@ static int hle_selftest_main(int argc, char **argv) {
     test_sas_pause_flags_and_paused_voice();
     test_sas_key_on_refused_while_the_key_is_down();
     test_sas_key_on_before_the_source_is_noted_once();
+    test_sas_key_psp_sas_005_cells();
+    test_sas_next_psp_sas_006_cells();
+    test_sas_key_beyond_psp_sas_005();
+    test_sas_sound_set_while_playing_is_noted_once();
     test_sas_vag_loop_without_a_start_mark();
     test_sas_pitch_range_and_pitch_zero();
     test_sas_init_codes_and_set_grain();
