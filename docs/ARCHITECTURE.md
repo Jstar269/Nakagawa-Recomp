@@ -989,7 +989,7 @@ the default output is byte-identical. It is not a default build: its cost (a tes
 `sr_resume_request` per body entry, four more stores per direct call, a `switch` per body, and a
 second entry into every loop that contains a direct call) has not been measured on a title, and
 builds with promoted registers, the LLVM backend or the LLE CPU have no direct states at all.
-With it, `state_resume_pass` rewrites three statement shapes of a callable body and nothing else:
+With it, `state_resume_pass` rewrites four statement shapes of a callable body and nothing else:
 
 - the body's first statement becomes `SR_STATE_RESUME_TEST`, which sends a resume to the body's
   `switch` before the host-stack check and the entry yield, so entering a body to resume it counts
@@ -999,7 +999,12 @@ With it, `state_resume_pass` rewrites three statement shapes of a callable body 
   body's entry `$sp` on the call record the body runs under;
 - a direct call's boundary is begun with `sr_aot_return_boundary_begin_at`, which also records the
   callee, the calling body and its entry `$sp`, and the call gets a label between the callee and
-  the call's own tail drain and end check.
+  the call's own tail drain and end check;
+- a call through the dispatcher (`jalr`, or a target with no body in this image) becomes
+  `dispatch_call_checked_at`, which records the calling body and its entry `$sp`. The dispatcher
+  adds the callee when it enters a translated body as the call's first code, and takes it back when
+  that body has returned. The call's point runs `dispatch_call_resumed`: the callee from its point,
+  then the rest of that dispatch and the end check.
 
 A point's label is entered with only the entry `$sp` restored, so no other C local may be
 live there and what follows has to be straight-line code. The pass reads the body's block
@@ -1043,7 +1048,7 @@ frame list is exact. No refusal is a guess in either direction:
 | `foreign-cpu-state` | a call record belongs to another `CpuState`. Under the scheduler every thread's records name the one shared `CpuState`, so this separates threads only where each has its own, as in the cosimulation harness |
 | `root-not-host-entry` | its outermost call is not a host entry's first dispatch of a body: it does not return to `SR_HOST_RETURN_PC`, or the interpreter ran first and handed the frame on, or the call was dispatched again for exception or ERET flow its code raised. In the last two the host frames below still hold what the call owes |
 | `return-in-flight` | a call record holds a captured return target or an unwind |
-| `frame-not-described` | a live call above the outermost was not begun by a direct call site of a state-resumable body: a dispatched call (`jalr`), a call from the interpreter, a runtime call, or a body with no points |
+| `frame-not-described` | a live call above the outermost was not begun by a call site of a state-resumable body, or the dispatcher has entered no translated body for it: it is still choosing, or the callee is interpreted; a call from the interpreter, a runtime call (an export of another module), or a body with no points |
 | `frame-chain` | a call's calling body is not the body the call below entered: a tail transfer changed the body |
 | `frame-sp` | a body's entry `$sp` is not the `$sp` of the call that entered it |
 | `not-parked` | the thread is running (the fiber that asks, or one inside its own `sr_yield`), or was switched out inside a call and not by `sr_yield`'s own switch, or is inside an import, or its innermost body named no resume point |
@@ -1084,7 +1089,7 @@ every thread to be refused. The cells, the mutants and the limits of the evidenc
 Not built yet, each a separate change under #2172:
 
 - a thread parked anywhere else: in a blocking import whose continuation is not data yet, at the
-  dispatcher's own yield point, under a dispatched call, under a tail drain (the chain's state has
+  dispatcher's own yield point, under a tail drain (the chain's state has
   to become data on the call record), or in a body with a checked `$sp` load;
 - the segment of every subsystem marked **refused** in the table below;
 - a load into a running process. A state is loaded once, before the first guest thread exists, in a

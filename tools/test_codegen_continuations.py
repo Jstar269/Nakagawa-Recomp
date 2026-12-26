@@ -1427,6 +1427,21 @@ class StateResumeTests(unittest.TestCase):
         self.assertIn("f_00001040(s); R_00001020: SR_TAIL_DRAIN(s); "
                       "if (sr_aot_return_boundary_end(s)) return; } }", text)
 
+    def test_dispatched_call_names_its_caller_and_goes_on_under_the_dispatch(self):
+        words = {0x1000: jalr(31, 8), 0x1004: NOP, 0x1008: jal(0x2000), 0x100C: NOP, 0x1010: JR_RA, 0x1014: NOP}
+        text = self.emit(words, known={0x1000})
+        # A computed target sits in its transfer's block, whose local nothing after the label reads; a
+        # known target with no body here has a point just the same.
+        self.assertIn("if (dispatch_call_checked_at(s, _t, 0x00001008u, 0x00001000u, _sp_entry)) return; "
+                      "R_00001008: ; }", text)
+        self.assertIn("if (dispatch_call_checked_at(s, 0x00002000u, 0x00001010u, 0x00001000u, _sp_entry)) return; "
+                      "R_00001010: ;\n", text)
+        for resume in ("0x00001008u", "0x00001010u"):
+            self.assertIn(f"case SR_RESUME_KEY(SR_RESUME_POINT_CALL, {resume}): "
+                          f"SR_RESUME_AT(_nk_e, SR_RESUME_POINT_CALL, SR_RESUME_ANY_CALLEE); "
+                          f"if (dispatch_call_resumed(s, {resume})) return; goto R_{resume[2:-1]};", text)
+        self.assertNotIn("dispatch_call_checked(s,", text)
+
     def test_every_point_is_in_the_switch_once_and_anything_else_is_refused(self):
         text = self.emit()
         block = text[text.index("  _nk_resume: {"):]

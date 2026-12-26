@@ -416,7 +416,7 @@ class HostEntriesReturnToTheHost(unittest.TestCase):
 
     def test_only_the_dispatch_boundaries_read_the_cosim_unwind_flag(self):
         """#2148 review S1, #2196: the COSIM guest lane's refused import unwinds through
-        dispatch_call_checked, dispatch_call_continue, the interpreter's linked call
+        dispatch_call_checked (dispatch_call_site), dispatch_call_continue, the interpreter's linked call
         (dispatch_call_interp), dispatch_tail_step and dispatch, and the interpreter's result
         for it is not reported as a rejection (dispatch_run_interp). Those are the only
         readers of the flag. #2201: the refusal itself (sr_guest_lane_refuse_import, which the
@@ -441,7 +441,7 @@ class HostEntriesReturnToTheHost(unittest.TestCase):
             self.assertIn("sr_dispatch_unwind_requested && s->flow_kind == SR_FLOW_FATAL",
                           lines[index], f"recomp.c:{index + 1} reads the flag without the "
                           "fatal-flow guard")
-        self.assertEqual(readers, {"dispatch_call_checked", "dispatch_call_continue",
+        self.assertEqual(readers, {"dispatch_call_site", "dispatch_call_continue",
                                    "dispatch_call_interp", "dispatch_tail_step", "dispatch",
                                    "dispatch_run_interp"})
         self.assertEqual(setters, ["sr_dispatch_unwind_requested = 1;"])

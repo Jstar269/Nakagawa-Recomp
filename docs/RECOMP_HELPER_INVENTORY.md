@@ -36,9 +36,9 @@ does not make this file stale. `--details` prints them to stdout.
 
 ## Summary
 
-- helpers: **588** (declared in `recomp.h`: 502)
-- reach class: emitter-reached 98, production-runtime-only 451, selftest-only 0, address-only 8, none 31
-- provenance class of the home definition: declared-only 1, project_authored_attested 87, upstream_derived 500
+- helpers: **591** (declared in `recomp.h`: 504)
+- reach class: emitter-reached 100, production-runtime-only 452, selftest-only 0, address-only 8, none 31
+- provenance class of the home definition: declared-only 1, project_authored_attested 87, upstream_derived 503
 
 ## Helpers
 
@@ -54,8 +54,11 @@ does not make this file stale. `--details` prints them to stdout.
 | `dispatch_call` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `dispatch_call_aot` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `dispatch_call_checked` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
+| `dispatch_call_checked_at` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
 | `dispatch_call_continue` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `dispatch_call_interp` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
+| `dispatch_call_resumed` | `rt/recomp.c` | yes | emitter-reached (direct) | `rt/recomp.c`: upstream_derived |
+| `dispatch_call_site` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `dispatch_call_try` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `dispatch_call_try_at` | `rt/recomp.c` | no | production-runtime-only | `rt/recomp.c`: upstream_derived |
 | `dispatch_from_host` | `rt/recomp.c` | yes | production-runtime-only | `rt/recomp.c`: upstream_derived |

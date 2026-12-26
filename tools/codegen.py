@@ -5805,6 +5805,9 @@ _STATE_RESUME_CALL = re.compile(
     rf"if \(sr_aot_return_boundary_begin\(s, ({_STATE_RESUME_ADDRESS}), ({_STATE_RESUME_ADDRESS}), 1u\)\) "
     r"return; ((?:f|m[0-9]+|l[0-9a-f]{16})_([0-9a-f]{8}))\(s\); SR_TAIL_DRAIN\(s\); "
     r"if \(sr_aot_return_boundary_end\(s\)\) return;")
+#: A call with no direct body: the dispatcher finds the callee (emit_checked_dispatch_call).
+_STATE_RESUME_DISPATCH = re.compile(
+    rf"if \(dispatch_call_checked\(s, (_t|{_STATE_RESUME_ADDRESS}), ({_STATE_RESUME_ADDRESS})\)\) return;")
 #: What may follow a direct call in its line for the call to get a resume point: the close of
 #: the blocks it sits in. A point's label is jumped to from the body's resume switch, past
 #: every local those blocks declare, so nothing after the label may read one.
@@ -5967,7 +5970,7 @@ STATE_RESUME_MARK = "\n  _nk_resume: {\n"
 def state_resume_pass(out, start):
     """Give the body in ``out`` (emit_function's lines) its resume points (--state-resume, #2172).
 
-    Three statement shapes get one, and only as emit_function wrote them:
+    Four statement shapes get one, and only as emit_function wrote them:
 
     * the entry yield: ``SR_STATE_ENTRY`` tests ``sr_resume_request`` before it, so a resumed
       entry counts no yield point, and the entry point continues right after it;
@@ -5975,7 +5978,10 @@ def state_resume_pass(out, start):
       the point is that label;
     * a direct call of a callable body: the call's return boundary records this body and its
       entry ``$sp``, and the point is a label between the callee and the call's own drain and
-      end check, which run after a resumed callee exactly as after a called one.
+      end check, which run after a resumed callee exactly as after a called one;
+    * a call through the dispatcher (``jalr``, or a target with no body here): the site names
+      this body and its entry ``$sp``, the dispatcher the body it enters, and the point runs the
+      rest of the dispatch (``dispatch_call_resumed``) before it goes on behind the call.
 
     A point's label is entered from the resume switch with only the entry ``$sp`` restored
     (_StateResumeScan). A body that declares any other function-scope local, or that the scan
@@ -6037,12 +6043,25 @@ def state_resume_pass(out, start):
             continue
         # The call is looked for in the line as emit_function wrote it: the scan's columns
         # are that line's.
-        calls = list(_STATE_RESUME_CALL.finditer(line))
+        calls = [*_STATE_RESUME_CALL.finditer(line), *_STATE_RESUME_DISPATCH.finditer(line)]
         call = calls[0] if len(calls) == 1 else None
-        if (call is not None and call.group(1) not in call_points
+        dispatched = call is not None and call.re is _STATE_RESUME_DISPATCH
+        if (call is not None and call.group(2 if dispatched else 1) not in call_points
                 and scan.depth[index] == 1
                 and not scan.looped(index, call.start())
                 and _STATE_RESUME_CALL_TAIL.match(line[call.end():])):
+            if dispatched:
+                target, resume_pc = call.groups()
+                resume = resume_pc.rstrip("u)")[-8:]
+                call_points.add(resume_pc)
+                cases.append(f"      case SR_RESUME_KEY(SR_RESUME_POINT_CALL, 0x{resume}u): "
+                             f"SR_RESUME_AT(_nk_e, SR_RESUME_POINT_CALL, SR_RESUME_ANY_CALLEE); "
+                             f"if (dispatch_call_resumed(s, {resume_pc})) return; goto R_{resume};")
+                result.append(_STATE_RESUME_YIELD.sub(park, line[:call.start()])
+                              + f"if (dispatch_call_checked_at(s, {target}, {resume_pc}, {body}, _sp_entry)) "
+                                f"return; R_{resume}: ;"
+                              + line[call.end():])
+                continue
             resume_pc, call_pc, callee_name, callee = call.groups()
             resume, callee = resume_pc.rstrip("u)")[-8:], G(int(callee, 16))
             call_points.add(resume_pc)

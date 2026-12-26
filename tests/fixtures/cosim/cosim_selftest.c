@@ -2769,6 +2769,9 @@ typedef struct {
     uint32_t omit;
     /* The entry is the harness's trampoline, which raises exception flow to this address. */
     uint32_t raise_to;
+    /* The dispatcher's own yield point inside a body's call: it has not entered the callee yet, so
+     * the call is refused as `refusal` there and nowhere else. */
+    unsigned dispatcher_point;
 } CosimResumeCase;
 
 /* Shapes the `rs` sweep must have met, so the cell cannot stop exercising one unnoticed. */
@@ -2815,7 +2818,8 @@ static unsigned run_resume_case(const CosimResumeCase *test, const char *ref_pat
             expected = g_park.status == SR_RESUME_NOT_PARKED ||
                        g_park.status == SR_RESUME_TAIL_CHAIN_LIVE
                 ? g_park.status : SR_RESUME_FRAME_NOT_DESCRIBED;
-        } else if (test->refused_from != 0u && ordinal >= test->refused_from) {
+        } else if ((test->refused_from != 0u && ordinal >= test->refused_from) ||
+                   (test->dispatcher_point != 0u && ordinal == test->dispatcher_point)) {
             expected = test->refusal;
         }
         if (g_park.status != expected) {
@@ -3276,24 +3280,24 @@ static int run_resume_cases(const char *trace_dir) {
     }
     const CosimResumeCase cases[] = {
         /* Three frames and a leaf: every yield point in a body resumes. */
-        { "rs", COSIM_RS, 0u, SR_RESUME_OK, 2u, 0u, 0u },
+        { "rs", COSIM_RS, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u },
         /* A direct call in a conventional frame, and one behind a taken linked branch. */
-        { "link", link, 0u, SR_RESUME_OK, 2u, 0u, 0u },
-        { "zlink", zlink, 0u, SR_RESUME_OK, 2u, 0u, 0u },
+        { "link", link, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u },
+        { "zlink", zlink, 0u, SR_RESUME_OK, 2u, 0u, 0u, 0u },
         /* rs_tail's own entry resumes (point 2); rs_inner then runs under a tail drain. */
-        { "rs_tail", COSIM_RS_TAIL, 3u, SR_RESUME_TAIL_CHAIN_LIVE, 2u, 0u, 0u },
-        /* linkr's own entry resumes (point 2); its `jalr` goes through the dispatcher, whose
-         * call record no state-resumable call site began. */
-        { "linkr", linkr, 3u, SR_RESUME_FRAME_NOT_DESCRIBED, 2u, 0u, 0u },
+        { "rs_tail", COSIM_RS_TAIL, 3u, SR_RESUME_TAIL_CHAIN_LIVE, 2u, 0u, 0u, 0u },
+        /* linkr's `jalr` goes through the dispatcher. At the dispatcher's own yield point (3) the
+         * callee is not known yet; in the callee (4) the thread resumes under the call. */
+        { "linkr", linkr, 0u, SR_RESUME_FRAME_NOT_DESCRIBED, 2u, 0u, 0u, 3u },
         /* The host entry lands on a body with no translation. The interpreter runs it and
          * hands the frame to xread by `j` (points 1 and 2 are the two dispatches); xread's
          * call record returns to the host, but the interpreter's run under it still holds
          * what the call owes, so it is not a host entry's own. */
-        { "xtailmid", COSIM_XTAILMID, 3u, SR_RESUME_ROOT_NOT_HOST_ENTRY, 3u, COSIM_XTAILMID, 0u },
+        { "xtailmid", COSIM_XTAILMID, 3u, SR_RESUME_ROOT_NOT_HOST_ENTRY, 3u, COSIM_XTAILMID, 0u, 0u },
         /* The host entry's body leaves exception flow to rs, and the dispatcher dispatches rs
          * under the same call (points 1 and 2 are the two dispatches). The frames below rs
          * keep the call's own entry $sp, so every park in rs and under it is refused. */
-        { "flow-again", COSIM_RETURN, 3u, SR_RESUME_ROOT_NOT_HOST_ENTRY, 3u, 0u, COSIM_RS },
+        { "flow-again", COSIM_RETURN, 3u, SR_RESUME_ROOT_NOT_HOST_ENTRY, 3u, 0u, COSIM_RS, 0u },
     };
     fprintf(stderr, NEWLINE "cosim: resume at a PC (build: %s)" NEWLINE,
             resumable_build ? "state-resumable" : "ordinary; every thread must be refused");

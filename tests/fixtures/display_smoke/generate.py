@@ -3432,6 +3432,11 @@ class _Assembler:
         self.fixups.append((len(self.words) * 4, "call", label))
         self.emit(0, delay)
 
+    def call_by_pointer(self, label: str, delay: int = 0) -> None:
+        """The same through a register, as a call of a C++ virtual function is."""
+        self.la(T2, label)
+        self.emit(_r(T2, 0, RA, 0, 0x09), delay)
+
     def branch(self, opcode: int, rs: int, rt: int, label: str, delay: int = 0) -> None:
         self.fixups.append((len(self.words) * 4, "branch", label))
         self.emit(_i(opcode, rs, rt, 0), delay)
@@ -3521,7 +3526,7 @@ def _direct_module(number: int) -> bytes:
     asm.la_data(S1, 0)
     asm.emit(_i(0x23, S1, S0, at["seed"]))
     asm.label("counting")
-    asm.call("rest", _r(S0, ZERO, A0, 0, 0x21))
+    asm.call_by_pointer("rest", _r(S0, ZERO, A0, 0, 0x21))
     asm.move(S0, V0)
     asm.emit(_i(0x2B, S1, S0, at["count"]), _i(0x23, S1, T0, at["stop"]))
     asm.branch(0x04, T0, ZERO, "counting")
@@ -5144,7 +5149,7 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     own_callback("sleeper")
     asm.label("sleep")
     for call in ("sceKernelSleepThread", "sceKernelSleepThreadCB"):
-        asm.call(call)
+        asm.call_by_pointer(call)   # the import's stub, below a call no translation knows the target of
         add_answer("sleep_sum", "ticks")
         asm.emit(_i(0x23, S1, T2, shared("stop")))
         asm.branch(0x05, T2, ZERO, "sleep_end")

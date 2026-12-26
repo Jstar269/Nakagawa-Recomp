@@ -195,7 +195,7 @@ reference parks twice too, because a park writes `s->pc`.
 | `link` | a direct call in a conventional frame |
 | `zlink` | a direct call behind a taken linked branch: the point's label sits inside the branch's block |
 | `rs_tail` | its own entry resumes; `rs_inner` then runs under a tail drain and every park there must be refused as `tail-chain-live` |
-| `linkr` | its own entry resumes; its `jalr` goes through the dispatcher and every park under it must be refused as `frame-not-described` |
+| `linkr` | a `jalr` through the dispatcher: the park at the dispatcher's own yield point must be refused as `frame-not-described`, because the callee is not entered yet, and the park in the callee resumes under the call |
 | `xtailmid` | entered by the host with no translation of its own (lane `MIXED`): the interpreter runs it and hands the frame to `xread`, whose park must be refused as `root-not-host-entry` in every build |
 | `flow-again` | the host enters the harness's trampoline, which leaves exception flow to `rs`; the dispatcher dispatches `rs` under the same call, and every park in it and under it must be refused as `root-not-host-entry` in every build |
 
@@ -242,8 +242,8 @@ snapshot come from one process. `mingw32-make aot-return-boundary-thread-selftes
 first two with the real scheduler (`test_resume_describe_from_the_scheduler` in
 `tests/native/hle_thread_selftest.c`): a thread whose yield services an alarm and then switches to
 a peer is refused from the alarm handler and described from the peer, on call records the test
-begins by hand, since that harness has no generated bodies. A thread parked in a blocking import,
-under a dispatched call or under a tail drain is refused, not resumed.
+begins by hand, since that harness has no generated bodies. A thread parked in a blocking import
+or under a tail drain is refused, not resumed.
 
 ## Fail-closed negative corpus
 
@@ -461,13 +461,14 @@ runs the slot once more; `eslot`, `eslot_likely` and `eslot_call` must diverge.
 Making `beql $zero, $zero` a terminator too would be an equivalent mutant (its slot
 and target are the same either way when taken) and is not claimed.
 
-Six more generator mutants damage the pass that writes resume points, and run in a lane of
+Seven more generator mutants damage the pass that writes resume points, and run in a lane of
 their own against the resume lane (`--state-resume`): a call point that continues without running
 the frame above it, a loop edge that parks naming its own PC instead of its target (killed as a
 description the build then refuses), a loop point that runs the body from its entry (a point that
 exists and validates, killed by the comparison), an entry that
 counts its yield point again when it is resumed, a resumed body that takes the live `$sp` for its
-entry `$sp`, and a call whose resume label sits after its drain and end check. The entry mutant
+entry `$sp`, a call whose resume label sits after its drain and end check, and a call through the
+dispatcher that skips the rest of its dispatch. The entry mutant
 changes no register and no byte of memory: only the yield-point count and the second park catch it.
 The rule that a point's label sits at function scope has no mutant: the fixture has no body it
 would change, so `StateResumeTests` in `tools/test_codegen_continuations.py` pins it on constructed

@@ -1934,6 +1934,14 @@ void     dispatch_call(CpuState *s, uint32_t target, uint32_t resume_pc);
  * call's own return boundary, as a direct call has. Returns 1 when the caller must
  * return without running its continuation (sr_aot_return_boundary_end). */
 int      dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc);
+/* The same from a state-resumable body (codegen.py --state-resume, #2172): the call's record also
+ * names the calling body and its entry $sp, and the dispatcher adds the callee once it enters a
+ * translated one, so a thread waiting under the call can be described. */
+int      dispatch_call_checked_at(CpuState *s, uint32_t target, uint32_t resume_pc,
+                                  uint32_t caller_body, uint32_t caller_sp);
+/* Such a call of a restored thread: the callee goes on from its resume point, then the rest of the
+ * dispatch and the end check. */
+int      dispatch_call_resumed(CpuState *s, uint32_t resume_pc);
 /* The interpreter's linked call (guest_interp.c): 1 when the COSIM guest lane refused an
  * import under it, or the call ended in a fatal flow, and the interpreter must return with
  * that flow; 2 when `checked` and the call returned past the interpreter's run, whose frames
@@ -2154,8 +2162,8 @@ const char *sr_resume_status_name(SrResumeStatus status);
 
 /* The frames of the switched-out thread whose return-boundary stack is `stack` and whose call
  * records name the CpuState `s`, outermost first. Refuses unless the outermost call is a host
- * entry's own dispatch of a body, every other live call was begun by a direct call site of a
- * state-resumable body, each body is the one its call entered, no tail drain, callback or
+ * entry's own dispatch of a body, every other live call was begun by a call site of a
+ * state-resumable body, direct or dispatched to a translated body, each body is the one its call entered, no tail drain, callback or
  * captured return is live, and the innermost body named a resume point before the switch.
  * `detail` (may be NULL) names the frame that refused.
  *
@@ -2212,6 +2220,8 @@ SrResumeEntry sr_resume_take(CpuState *s, uint32_t body);
 void sr_resume_inner(CpuState *s);
 void sr_resume_probe_hit(uint32_t kind, uint32_t callee);
 void sr_resume_no_point(CpuState *s, uint32_t body, const SrResumeEntry *entry);
+/* What a dispatched call's point reports as its callee: any body. The target was a register's. */
+#define SR_RESUME_ANY_CALLEE 1u
 /* `callee` is the body a call point's call entered, 0 at a parked point. */
 #define SR_RESUME_AT(entry, point_kind, callee) do { \
     if (__builtin_expect((entry).probe != 0u, 0)) { \

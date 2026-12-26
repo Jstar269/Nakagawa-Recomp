@@ -2967,6 +2967,15 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
     /* dispatch_resume_from_host passes no body: the call's record is already rebuilt, and the
      * body is entered at its resume point (#2172). Everything after the body is this call's. */
     const int resuming = fn == NULL;
+    /* The record of a site that named its caller (dispatch_call_checked_at) names this body as the
+     * callee while the body itself runs. A frame the interpreter handed on, or a dispatch for flow
+     * the call raised, has more on the host stack than the record says. */
+    SrAotReturnBoundary *site = !owns_return_boundary ? sr_aot_return_boundary_top : NULL;
+    if (site != NULL && !resuming && (site->flags & SR_BOUNDARY_SITE) && call_boundary != NULL &&
+        !call_boundary->continuation && !call_boundary->redispatch) {
+        site->callee = target;
+        site->flags |= SR_BOUNDARY_CALLEE;
+    }
     if (owns_return_boundary && !resuming) {
         const uint32_t call_pc = call_boundary != NULL
             ? call_boundary->resume_pc - 8u : s->pc;
@@ -3005,6 +3014,9 @@ static void dispatch_call_aot(RecompFn fn, CpuState *s, uint32_t target,
     int exec_previous = sr_exec_enter(SR_EXEC_TIER_AOT);
     if (resuming) sr_resume_inner(s);
     else fn(s);
+    if (!owns_return_boundary && sr_aot_return_boundary_top != NULL &&
+        (sr_aot_return_boundary_top->flags & SR_BOUNDARY_SITE) && call_boundary != NULL)
+        sr_aot_return_boundary_top->flags &= ~SR_BOUNDARY_CALLEE;   /* a chain or a new dispatch follows */
     /* Complete the body's TAIL chain (#855) where nested calls would complete it:
      * inside this span, and before dispatch_after_aot looks for
      * exception flow a chained body may raise. A computed step (dispatch_tail_step) runs
@@ -3423,7 +3435,8 @@ int dispatch_call_interp(CpuState *s, uint32_t target, uint32_t resume_pc, int c
  * run for the call -- a native callee, or the native body an interpreted callee hands its
  * frame to -- returns into this boundary, and a return elsewhere (a longjmp) unwinds the
  * frames between as it does natively (#1034, #1935). */
-int dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc) {
+static inline int dispatch_call_site(CpuState *s, uint32_t target, uint32_t resume_pc,
+                                     uint32_t site_flags, uint32_t caller_body, uint32_t caller_sp) {
 #ifdef SR_VERIFY
     sr_verify_suppress_direct = 1;   /* sampled with its target where the callee is native */
 #endif
@@ -3432,6 +3445,12 @@ int dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc) {
     sr_verify_suppress_direct = 0;
 #endif
     if (refused) return 1;
+    if (site_flags != 0u) {
+        SrAotReturnBoundary *site = sr_aot_return_boundary_top;
+        site->flags |= site_flags;
+        site->caller_body = caller_body;
+        site->caller_sp = caller_sp;
+    }
     if (dispatch_call_try_at(s, target, resume_pc, 1u) < 0) {
         if (sr_dispatch_unwind_requested && s->flow_kind == SR_FLOW_FATAL) {
             /* The COSIM guest lane refused an import: unwind as a direct call does. */
@@ -3443,6 +3462,15 @@ int dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc) {
         exit(1);
     }
     return sr_aot_return_boundary_end(s);
+}
+
+int dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc) {
+    return dispatch_call_site(s, target, resume_pc, 0u, 0u, 0u);
+}
+
+int dispatch_call_checked_at(CpuState *s, uint32_t target, uint32_t resume_pc,
+                             uint32_t caller_body, uint32_t caller_sp) {
+    return dispatch_call_site(s, target, resume_pc, SR_BOUNDARY_SITE, caller_body, caller_sp);
 }
 
 /* An interpreted linked call hands its live frame to a native body (the interpreter's AOT
@@ -3736,6 +3764,22 @@ void sr_resume_inner(CpuState *s) {
     fn(s);
 }
 
+int dispatch_call_resumed(CpuState *s, uint32_t resume_pc) {
+    if (s_resume.frames == NULL || s_resume.next >= s_resume.count)
+        resume_fatal(s, "resume-frames-exhausted", 0u, resume_pc);
+    const SrResumeFrame *callee = &s_resume.frames[s_resume.next];
+    const uint32_t target = callee->body;
+    const SrGuestInterpCallBoundary boundary = {
+        .resume_pc = resume_pc, .entry_sp = callee->sp, .owes_entry_sp = 1u, .site_boundary = 1u };
+    dispatch_call_aot(NULL, s, target, &boundary, SR_DRAIN_CHAIN);
+    if (dispatch_after_aot(s, &boundary, SR_DRAIN_CHAIN) < 0) {
+        sr_flight_fatal(SR_FLIGHT_KIND_FATAL_DISPATCH, target, resume_pc, 0u);
+        fflush(stderr);
+        exit(1);
+    }
+    return sr_aot_return_boundary_end(s);
+}
+
 void sr_resume_probe_hit(uint32_t kind, uint32_t callee) {
     s_resume.probe_kind = kind;
     s_resume.probe_callee = callee;
@@ -3799,7 +3843,8 @@ SrResumeStatus sr_resume_validate(CpuState *s, const SrResumeFrame *frames, uint
             return resume_refuse(SR_RESUME_NO_RESUME_POINT, detail, detail_cap,
                                  "frame %" PRIu32 ": body 0x%08" PRIx32 " has no point of kind %"
                                  PRIu32 " at 0x%08" PRIx32, k, frame->body, frame->kind, frame->pc);
-        if (!innermost && s_resume.probe_callee != frames[k + 1u].body)
+        if (!innermost && s_resume.probe_callee != SR_RESUME_ANY_CALLEE &&
+            s_resume.probe_callee != frames[k + 1u].body)
             return resume_refuse(SR_RESUME_FRAME_CHAIN, detail, detail_cap,
                                  "frame %" PRIu32 ": the call returning to 0x%08" PRIx32
                                  " entered 0x%08" PRIx32 ", the frame above runs 0x%08" PRIx32,
