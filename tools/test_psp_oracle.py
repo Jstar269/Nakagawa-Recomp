@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213, 218, 219, 220},
+                         | {204, 206, 207, 208, 209, 213, 218, 219, 220, 221},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -4092,6 +4092,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         self.assertEqual(routes.get("sas-key"), "218")
         self.assertEqual(routes.get("sas-next"), "219")
         self.assertEqual(routes.get("sas-off"), "220")
+        self.assertEqual(routes.get("sas-rest"), "221")
 
     def test_mpeg_ycbcr_modes_2_and_3_cells_follow_the_mode_1_cells(self) -> None:
         # #302: each mode starts from a fresh ringbuffer, MPEG context and registered stream after
@@ -23580,6 +23581,7 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-key", "PSP-SAS-005", "MEASURED"),
             ("sas-next", "PSP-SAS-006", "MEASURED"),
             ("sas-off", "PSP-SAS-007", "NOT_RUN"),
+            ("sas-rest", "PSP-SAS-008", "NOT_RUN"),
             ("vcodec-words", "PSP-VCODEC-001", "NOT_RUN"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),

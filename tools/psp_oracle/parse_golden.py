@@ -3771,6 +3771,27 @@ _register_campaign_probe(
     "sas-off", "PSP-SAS-007", {case: (4 if case == "sas-off-load" else 16) for case in SAS_OFF_CASES},
 )
 
+# sas-rest (221, probe.c): #6094 and #5864, in run_sas_rest's order; every record is 16 words but the 4-word
+# load record.
+SAS_REST_ARGS = ("mode", "noise", "pitch", "simple", "revvon", "revevol", "revparam", "revtype")
+SAS_REST_NOISE = (0, 1, 8, 16, 24, 32, 40, 48, 56, 63)
+SAS_REST_PITCH = ("max", "one", "stop", "zero")
+SAS_REST_REV = ("off", *(f"t{t}" for t in range(9)), "again")
+SAS_REST_CASES = (
+    "sas-rest-load",
+    *(f"sas-rest-args-{group}" for group in SAS_REST_ARGS),
+    *(f"sas-rest-noise-{value:02d}-{part}" for value in SAS_REST_NOISE
+      for part in ("calls", *(f"s{n}" for n in range(8)))),
+    "sas-rest-pause-calls", *(f"sas-rest-pause-w{n}" for n in range(6)),
+    *(f"sas-rest-pitch-{cell}-{part}" for cell in SAS_REST_PITCH
+      for part in ("calls", *(f"w{n}" for n in range(6)))),
+    *(f"sas-rest-rev-{cell}-{part}" for cell in SAS_REST_REV
+      for part in ("calls", *(f"p{n}" for n in range(8)))),
+)
+_register_campaign_probe(
+    "sas-rest", "PSP-SAS-008", {case: (4 if case == "sas-rest-load" else 16) for case in SAS_REST_CASES},
+)
+
 # sas-adsr (152, probe.c): the #1296 envelope heights. probe.c's k_sas_adsr_pairs (9 SimpleADSR
 # pairs, 1024 grains each), k_sas_adsr_mode_rows (32 SetADSRmode rows, 16 grains each) and
 # k_sas_adsr_runs (name and on + off grains), in order; heights are 16 per record.

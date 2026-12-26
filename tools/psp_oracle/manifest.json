@@ -8701,6 +8701,22 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-SAS-008",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 221: SAS noise at ten roughness values, pause, pitch limits, a click through the nine effect types, and argument limits. No hardware run is cited.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": ["__sceSasSetNoise", "__sceSasSetPause", "__sceSasGetPauseFlag", "__sceSasSetPitch", "__sceSasSetSimpleADSR", "__sceSasRevType", "__sceSasRevParam", "__sceSasRevEVOL", "__sceSasRevVON", "__sceSasGetOutputmode", "__sceSasSetOutputmode", "__sceSasCore"],
+      "diagnostic_case_ids": ["sas-rest"],
+      "case_ids": ["sas-rest-*"],
+      "invariant": "Synthetic VAG sounds and the library's own noise; answers, heights, end flags and samples are recorded in a fixed shape and none is asserted as a PSP result.",
+      "issues": [6094, 5864],
+      "risk": "low; synthetic audio data and probe-owned buffers only; the effect cells come last",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-VCODEC-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",
