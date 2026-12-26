@@ -1651,7 +1651,7 @@ static void sas_mix_stateful(uint32_t out, int add, int32_t in_gain_l, int32_t i
     }
     for (int vi = 0; vi < s_sas_max_voices; vi++) {
         SasVoice *v = &s_sasv[vi];
-        v->waits = 0;
+        if (v->waits) v->waits = v->keyed = 0;   /* no sound came: the grain lifts the key (PSP-SAS-005, -007) */
         if (v->falls) {
             v->falls = 0;
             sas_voice_data_ended(v);
@@ -2013,17 +2013,16 @@ static uint32_t h_SasSetKeyOn(CpuState *s) {
     return 0;
 }
 
-/* __sceSasSetKeyOff lifts the voice's key; a voice that sounds goes into its release. A voice that is off
- * with its key up refuses it with 0x80420016. Measured for a voice whose sound had ended (PSP-SAS-006) and
- * for one its envelope had stopped (PSP-SAS-002: 4 of 47 cells; a voice at height 0 that is still on takes
- * it). Inferred for one never keyed on or stopped by a new sound: the end flag reads the same.
- * Not measured, and 0 here: a key-off in the release, on a paused voice, and on a voice that was keyed on
- * without a sound and has run a grain. The last has its end flag set too, but its key still counts as down.
- * sas-off (PSP-SAS-007, not run yet) asks a PSP for all of them, the inferred ones too. */
+/* __sceSasSetKeyOff lifts the voice's key; a voice that sounds goes into its release. With the key up, or
+ * while the voice is paused, a PSP refuses it with 0x80420016 and changes nothing. Measured: a voice whose
+ * sound had ended (PSP-SAS-006), one its envelope had stopped (PSP-SAS-002: 4 of 47 cells; a voice at
+ * height 0 that is still on takes it), and in PSP-SAS-007 one never keyed on, with a sound or without, one
+ * that a PCM sound stopped, one in its release, a paused one, and one keyed on without a sound two grains
+ * before. Not measured, and 0 here: a key-off right after a key-on without a sound, with no grain between. */
 static uint32_t h_SasSetKeyOff(CpuState *s) {
     SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
     if (e) return e;
-    if (!v->on && !v->keyed) return SAS_ERROR_INVALID_STATE;
+    if (v->paused || !v->keyed) return SAS_ERROR_INVALID_STATE;
     v->keyed = v->waits = 0;
     if (v->on) sas_envelope_key_off(&v->envelope);
     return 0;

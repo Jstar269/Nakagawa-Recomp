@@ -5290,6 +5290,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-SAS-005",
                 # The sas-next run of 3cac63e9f (#6062, boot 376, game context) on 2026-12-26 (UTC).
                 "PSP-SAS-006",
+                # The sas-off run of 8de513651 (#5651, boot 380, game context) the same night.
+                "PSP-SAS-007",
             },
         )
         self.assertEqual(
@@ -23579,7 +23581,7 @@ class Record20261015Tests(unittest.TestCase):
             ("sas-mix", "PSP-SAS-003", "MEASURED"),
             ("sas-key", "PSP-SAS-005", "MEASURED"),
             ("sas-next", "PSP-SAS-006", "MEASURED"),
-            ("sas-off", "PSP-SAS-007", "NOT_RUN"),
+            ("sas-off", "PSP-SAS-007", "MEASURED"),
             ("vcodec-words", "PSP-VCODEC-001", "NOT_RUN"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),
@@ -23733,6 +23735,20 @@ class Record20261015Tests(unittest.TestCase):
         cells = [line for line in section.splitlines() if line.startswith("| `")]
         self.assertEqual([line.split("`")[1] for line in cells], list(parse_golden.SAS_KEY_CELLS) * 2)
         self.assertIn("| `play-pcm` | `0x3ff00000` | `0x3ff00000` | 0 | `0x3ff00000` | `0xfffffffe` |", cells)
+
+    def test_the_sas_off_run_is_measured_cell_by_cell(self) -> None:
+        # #5651: the run on 2026-12-26 (UTC) and its values.
+        row = self.rows["PSP-SAS-007"]
+        self.assertEqual(row["hardware_evidence"], "MEASURED")
+        self.assertNotIn("evidence_note", row)
+        self.assertEqual(row["evidence_cases"], ["sas-off-*"])
+        for term in ("2026-12-26 UTC", "PSP-3000", "boot 380", "game context", "8de513651dc8", "8 of 8 records",
+                     "acceptance-eligible", "0x80420016", "0x37f00000"):
+            self.assertIn(term, row["measurement_note"])
+        self.assertIn("- **PSP-3000 single-case run of `sas-off` (2026-12-26 UTC)**", self.doc)
+        section = self.doc.split("### PSP-SAS-007 capture 2026-12-26", 1)[1].split("\n### ", 1)[0]
+        cells = [line.split("`")[1] for line in section.splitlines() if line.startswith("| `")]
+        self.assertEqual(cells, list(parse_golden.SAS_OFF_CELLS))
 
     def test_the_sas_next_run_is_measured_with_every_recorded_sample(self) -> None:
         # #6062: the 2026-12-26 run and its values.

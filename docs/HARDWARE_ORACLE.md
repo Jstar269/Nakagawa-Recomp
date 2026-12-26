@@ -1921,6 +1921,16 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   The values are listed under [PSP-SAS-006 capture 2026-12-26](#psp-sas-006-capture-2026-12-26).
 
+- **PSP-3000 single-case run of `sas-off` (2026-12-26 UTC)**: one PSP-3000, game context, one launch on boot 380.
+  `sas-off` (case 220, `run_sas_off` in `tests/fixtures/psp_oracle/probe.c`) at `8de513651dc8`: complete, 8 of 8
+  records, all PASS, acceptance-eligible. The raw log stays private.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
+  | --- | --- | --- | --- |
+  | `PSP-SAS-007` | `sas-off-*` (boot 380) | a key-off right after a key-on without a sound, with no grain between; a paused voice that is off or in its release; PCM and noise voices that play; another console | MEASURED: 8 of 8 records |
+
+  The values are listed under [PSP-SAS-007 capture 2026-12-26](#psp-sas-007-capture-2026-12-26).
+
 - **PSP-3000 single-case run of `sas-mix` (2026-11-12 UTC)**: one PSP-3000, game context (entered from the XMB by one `nkctl --owner-present game-context` soft reset, the owner at the console), one launch on its own boot (boot 197) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware identity: console
   PSP-3000; system software 6.61 (operator-declared; `flash0:/vsh/etc/version.txt` read `release:6.61:` on
   2026-11-10); PSPLink `pspver` printed `0x06060110` ("6.6.1") in the game context on this boot, which the runner
@@ -4587,7 +4597,7 @@ not expected PSP values.
 | `sas-mix` | `PSP-SAS-003` | `MEASURED` (2026-11-12, PSP-3000, boot 197, game context, `3872796c`; 205 records, all PASS, acceptance-eligible; captured earlier on boots 146 and 191 with the same records) | Synthetic volume, WithMix and pitch cells for #2135 and #2054. See [PSP-SAS-003 capture 2026-11-07](#psp-sas-003-capture-2026-11-07). |
 | `sas-key` | `PSP-SAS-005` | `MEASURED` (2026-12-25, PSP-3000, boot 374, game context, `972c8d53f`; 13 of 13 records, acceptance-eligible) | #5651: what a SAS voice does when its sound is set while its key is down. See [PSP-SAS-005 capture 2026-12-25](#psp-sas-005-capture-2026-12-25). |
 | `sas-next` | `PSP-SAS-006` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 376, game context, `3cac63e9f808`; 12 of 12 records, acceptance-eligible) | #5651, #6062: what comes after a VAG set over a playing VAG: the first sound plays on to its end or round its loop, and the next key-on starts the new one. See [PSP-SAS-006 capture 2026-12-26](#psp-sas-006-capture-2026-12-26). |
-| `sas-off` | `PSP-SAS-007` | `NOT_RUN` | #5651: what a key-off answers on a voice that was never keyed on, that a PCM sound stopped, that is in its release, that is paused, or that was keyed on without a sound. The runtime infers `0x80420016` for the first two and answers 0 for the others; no hardware result is claimed. |
+| `sas-off` | `PSP-SAS-007` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 380, game context, `8de513651dc8`; 8 of 8 records, acceptance-eligible) | #5651: a key-off on a voice that was never keyed on, that a PCM sound stopped, that is in its release, that is paused, or that has no sound: refused with `0x80420016`, and the voice goes on as it was. See [PSP-SAS-007 capture 2026-12-26](#psp-sas-007-capture-2026-12-26). |
 | `vcodec-words` | `PSP-VCODEC-001` | `NOT_RUN` | Built Media Engine boundary-word cells over synthetic AVC access units; no hardware result is claimed. |
 | `hle-self-stop-unload` | `PSP-HLE-SELFSTOP-001` | `MEASURED` (2026-11-08, PSP-3000, boot 165, `935f225d`; 6 records) | #341: sceKernelSelfStopUnloadModule from a helper PRX's own thread: the call does not return, module_stop runs once and the module is unloaded. |
 | `hle-module-nostart` | `PSP-HLE-MODULE-NOSTART-001` | `MEASURED` (2026-12-08, PSP-3000 6.61 measurement, boot 302, XMB context, `ef9efd3df`; 18 records and the done record, all PASS) | #3939: modules with no `module_start` (one with no `module_stop` either, one with a library export, one with only a `module_stop`): the start returns the UID, an unload of a started module is refused with `0x80020138` until it is stopped, a stop returns 0, a second start returns `0x80020001`, and a second load of a loaded module succeeds. |
@@ -4941,6 +4951,29 @@ Every 16th left sample, in the order they were heard:
   is still the first sound's. The
   runtime starts a sound without the delay (#1296), so it differs in these two samples and in out15 of `end`; every other
   recorded sample is the runtime's, 33 samples later.
+
+### PSP-SAS-007 capture 2026-12-26
+
+`sas-off` (case 220, `run_sas_off` in `tests/fixtures/psp_oracle/probe.c`) asks what a key-off answers on six kinds of
+voice (#5651). The run itself is described above, under "PSP-3000 single-case run of `sas-off`". Every call before the
+key-off returned 0, and so did `__sceSasCore` and the resume of the paused voice. The first and the second key-off
+(out8, out10) returned `0x80420016` in all six cells, and the height right after the first (out9) is the one before it.
+
+| Cell | The voice | Height and end flag before the key-off (out6, out7) | A grain after it (out12, out11) | A key-on then (out13) | First sample after that (out14) |
+| --- | --- | --- | --- | --- | --- |
+| `never` | has a VAG, never keyed on | 0, `0xffffffff` | the same | 0 | `0x21` |
+| `pcm` | a PCM sound set over the playing VAG, two grains before | 0, `0xffffffff` | the same | 0 | `0x21` |
+| `release` | keyed off a grain before | `0x3bf00000`, `0xfffffffe` | `0x37f00000`, `0xfffffffe` | 0 | 0 |
+| `paused` | paused while it plays, resumed after the key-offs | `0x3ff00000`, `0xfffffffe` | the same | `0x80420016` | 0 |
+| `bare` | no sound, never keyed on | 0, `0xffffffff` | the same | 0 | none |
+| `wait-core` | keyed on without a sound, two grains before | 0, `0xffffffff` | the same | 0 | none |
+
+- *A refused key-off changes nothing:* the release goes on at its rate, and the paused voice still has its key down
+  after the resume.
+- *A grain lifts the key* of a voice that was keyed on without a sound: a key-off is refused and a key-on taken, as
+  PSP-SAS-005 has it for a sound that is set then.
+- *The first sample* comes 33 samples after the key-on, as in PSP-SAS-005 and PSP-SAS-006. In `release` the old sound is
+  heard before it. The runtime starts a sound without that delay (#1296); every other recorded word is the runtime's.
 
 ### PSP-SAS-003 extension capture 2026-11-26
 

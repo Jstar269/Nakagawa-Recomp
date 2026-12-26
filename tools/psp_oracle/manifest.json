@@ -8687,8 +8687,10 @@
     {
       "id": "PSP-SAS-007",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 220: six cells that send a key-off to a voice that is off, released, paused or without a sound. No hardware run is cited.",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["sas-off-*"],
+      "measurement_note": "Measured by one PSP-3000 launch on 2026-12-26 UTC (boot 380, game context) of commit 8de513651dc8, case sas-off: 8 of 8 records, all PASS, acceptance-eligible. One console. A key-off returns 0x80420016, twice in a row, on a voice that was never keyed on, that a PCM sound stopped, that is in its release, that is paused, that has neither a sound nor a key-on, and that was keyed on without a sound two grains before. It changes nothing: the release goes on (0x3bf00000, a grain later 0x37f00000), the paused voice stays at 0x3ff00000 with its key down (a key-on after the resume returns 0x80420016). A key-on returns 0 in the five other cells. The values are in docs/HARDWARE_ORACLE.md under PSP-SAS-007.",
       "group": "audio",
       "source": "tests/fixtures/psp_oracle/probe.c",
       "prx": "nakagawa_psp_oracle.prx",
