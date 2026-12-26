@@ -6209,7 +6209,7 @@ typedef enum { BRING_STEP_STOP, BRING_STEP_CHANGE_SOURCE, BRING_STEP_TAKE_SOURCE
 
 typedef struct {
     BringStepAction action;
-    unsigned at, calls;     /* acts on call number `at`, from 1 */
+    unsigned at, calls;     /* acts on call number `at`, from 1, or on the first after it that can */
     unsigned looking;       /* calls before the copy began */
     bool acted;
     uint64_t done, total;   /* as last told */
@@ -6224,11 +6224,26 @@ static bool bring_step(void *context, uint64_t done, uint64_t total) {
     step->total = total;
     if (!total) ++step->looking;
     assert(!(step->acted && step->action == BRING_STEP_STOP)); /* asked no more once it said no */
-    if (++step->calls != step->at) return true;
-    step->acted = true;
-    if (step->action == BRING_STEP_STOP) return false;
-    if (step->action == BRING_STEP_TAKE_SOURCE) assert(nk_rename_utf8(step->source, step->away) == 0);
-    else write_file_utf8(step->file, "saved by the older player meanwhile");
+    if (++step->calls < step->at || step->at == 0u || step->acted) return true;
+    if (step->action == BRING_STEP_STOP) {
+        step->acted = true;
+        return false;
+    }
+    /* Windows moves no folder that is being listed, and lets nobody write to a file that Bring In
+       reads: there the change comes at the next question that allows it. */
+    if (step->action == BRING_STEP_TAKE_SOURCE) {
+        step->acted = nk_rename_utf8(step->source, step->away) == 0;
+    } else {
+        FILE *file = nk_fopen_utf8(step->file, "wb");
+        if (file) {
+            assert(fputs("saved by the older player meanwhile", file) >= 0);
+            assert(fclose(file) == 0);
+            step->acted = true;
+        }
+    }
+#if !defined(_WIN32) && !defined(_WIN64)
+    assert(step->acted);
+#endif
     return true;
 }
 
@@ -6326,8 +6341,9 @@ static void test_memstick_bring_in_whole_or_nothing(const char *base) {
                 if (step.acted && action == BRING_STEP_TAKE_SOURCE)
                     assert(nk_rename_utf8(step.away, unit) == 0);
                 if (action == BRING_STEP_CHANGE_SOURCE) write_file_utf8(step.file, "metadata");
+                /* A run without the change tests nothing, on Windows too. */
+                assert(step.acted || (action == BRING_STEP_STOP && got == NK_MEMSTICK_COLLISION_COPIED));
                 if (got == NK_MEMSTICK_COLLISION_COPIED) break;
-                assert(step.acted);
                 assert(action == BRING_STEP_STOP
                            ? got == NK_MEMSTICK_COLLISION_STOPPED
                            : got == NK_MEMSTICK_COLLISION_SOURCE_CHANGING ||
