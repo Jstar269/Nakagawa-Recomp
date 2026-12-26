@@ -8,6 +8,8 @@ route does around the compiler. That a real devkitARM accepts the code, and that
 the result, are other checks.
 """
 
+import contextlib
+import io
 import os
 from pathlib import Path
 import shutil
@@ -411,9 +413,9 @@ class RefusedBeforeTheBuildTests(TemporaryFolderCase):
 class RouteCallsTests(TemporaryFolderCase):
     """What the route hands to make and to the swap, with the build itself left out."""
 
-    def test_the_launchers_name_and_the_patient_rename_are_passed(self) -> None:
-        stage_dir, user_root = self.work / "stage", self.work / "user"
-        user_root.mkdir()
+    def run_route(self, user_root: Path, reporter: object) -> tuple[list[list[str]], mock.Mock]:
+        stage_dir = self.work / "stage"
+        user_root.mkdir(exist_ok=True)
         write_files(self.work, ["disc.iso"])
         write_files(stage_dir, ["game_recomp.c", "game_image.bin"])
         commands: list[list[str]] = []
@@ -425,7 +427,7 @@ class RouteCallsTests(TemporaryFolderCase):
             return 0, ""
 
         stage = SimpleNamespace(
-            reporter=mock.Mock(is_json_stdout=True), disc_id="TEST00001", user_root=user_root,
+            reporter=reporter, disc_id="TEST00001", user_root=user_root,
             iso_path=self.work / "disc.iso", module_dir=None, args=SimpleNamespace(),
             n3ds_toolchain=n3ds_export.Toolchain(self.work / "devkitPro", self.sdl3, None),
             manifest={"disc": {"id": "TEST00001"}},
@@ -442,10 +444,26 @@ class RouteCallsTests(TemporaryFolderCase):
                 mock.patch.object(n3ds_export, "build_application", side_effect=build), \
                 mock.patch.object(nk_cli, "_replace_package_folder", side_effect=os.replace) as rename:
             self.assertEqual(nk_cli._run_n3ds_export(stage), 0)
+        return commands, rename
+
+    def test_the_launchers_name_and_the_patient_rename_are_passed(self) -> None:
+        user_root = self.work / "user"
+        commands, rename = self.run_route(user_root, mock.Mock(is_json_stdout=True))
         self.assertIn("LITE_SMDH_TITLE=Test: Game", commands[0])
         export = n3ds_export.export_root(user_root, "TEST00001")
         self.assertEqual(rename.call_args.args[1], export)
         self.assertTrue((export / "sd/3ds/TEST00001/TEST00001.3dsx").is_file())
+
+    def test_a_kept_earlier_export_is_named_without_a_log_file(self) -> None:
+        user_root = self.work / "user"
+        export = n3ds_export.export_root(user_root, "TEST00001")
+        kept = export.with_name(".TEST00001.previous-7")
+        write_files(export, ["sd/new-save"])
+        write_files(kept, ["sd/old-save"])
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as shown:
+            self.run_route(user_root, nk_cli._BuildProgressReporter(None))
+        self.assertIn(f"N3DS_EARLIER_EXPORT_KEPT: {kept}\n", shown.getvalue())
 
 
 class SdFolderTests(TemporaryFolderCase):

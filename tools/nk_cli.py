@@ -5400,7 +5400,8 @@ def _run_n3ds_export(st: Any) -> int:
     )
     destination = _n3ds_export_folder(
         st, content.size(), [place for _source, place in content.export_files()])
-    size = n3ds_export.write_sd_folder(content, destination, _replace_package_folder, reporter.log)
+    size = n3ds_export.write_sd_folder(content, destination, _replace_package_folder,
+                                       lambda line: reporter.log_output(line + "\n", sys.stderr))
     message = (f"N3DS_EXPORT: {destination / 'sd'} ({size / 1_000_000:.0f} MB): copy the 3ds folder "
                "in it to the top of your console's SD card")
     if not reporter.is_json_stdout:
