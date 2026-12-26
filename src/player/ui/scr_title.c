@@ -35,6 +35,7 @@
 #define TITLE_ID_INBOX_REASON TITLE_ID(0x0000D5u)
 #define TITLE_ID_INBOX_FOLDER TITLE_ID(0x0000D6u)
 #define TITLE_ID_INBOX_WORKING TITLE_ID(0x0000D7u)
+#define TITLE_ID_INBOX_SPACE TITLE_ID(0x0000D8u)
 #define TITLE_ID_NOTE TITLE_ID(0x00000Bu)
 #define TITLE_ID_NOTE_TEXT TITLE_ID(0x00000Cu)
 #define TITLE_ID_CRUMB TITLE_ID(0x000002u)
@@ -1024,13 +1025,15 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     }
                     /* An exported file (#4212): the way in, for the first build and for a newer
                        one (#5524). While one is being added the line under the row says so
-                       instead. */
+                       instead; on another game's page the button waits, since only one file is
+                       added at a time (#5085). */
                     if (!player_ui_host_is_pc(model->host) && model->android_file_offered &&
                         model->android_file_working == NULL) {
                         const char *choose = NK_UI_STR(TITLE_CHOOSE_ANDROID_FILE);
-                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, choose, NK_UI_BUTTON_LARGE));
-                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID_FILE, choose,
-                                         NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT)) {
+                        const uint32_t choose_flags = NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT |
+                            (model->android_file_busy ? NK_UI_BUTTON_DISABLED : 0u);
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, choose, choose_flags));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID_FILE, choose, choose_flags)) {
                             result = action(PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE, model->title_index,
                                             PLAYER_UI_PRIMARY_NONE);
                         }
@@ -1083,12 +1086,13 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
             }
             /* The Android inbox notice (#4498) sits under the action row, so PLAY stays on
                screen at rest whatever the notice says; the notice scrolls with the page. */
-            if (model->android_inbox_state != NULL) {
+            if (model->android_inbox_state != NULL || model->android_inbox_space != NULL) {
                 const struct { NkUiId id; const char *text; uint32_t rgba; } lines[] = {
                     {TITLE_ID_INBOX_NOTICE, model->android_inbox_state, theme->paper},
                     {TITLE_ID_INBOX_PLAYS, model->android_inbox_plays, theme->muted},
                     {TITLE_ID_INBOX_REASON, model->android_inbox_reason, theme->muted},
                     {TITLE_ID_INBOX_REPLACE, model->android_inbox_replace, theme->paper},
+                    {TITLE_ID_INBOX_SPACE, model->android_inbox_space, theme->muted},
                 };
                 for (size_t i = 0u; i < sizeof(lines) / sizeof(lines[0]); ++i) {
                     if (lines[i].text != NULL) {

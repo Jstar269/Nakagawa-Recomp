@@ -1048,7 +1048,7 @@ static void android_file_start(PlayerApp *app, const char *uri, unsigned nav_ser
     }
     PlayerAndroidFileWork *work = (PlayerAndroidFileWork *)calloc(1, sizeof(*work));
     if (!work) {
-        android_file_refused(app, "Out of memory while starting.");
+        android_file_refused(app, NK_UI_STR(ANDROID_FILE_NO_MEMORY));
         return;
     }
     int n = nk_platform_get_app_data_dir(root, sizeof(root))
@@ -1056,7 +1056,7 @@ static void android_file_start(PlayerApp *app, const char *uri, unsigned nav_ser
     if (n <= 0 || (size_t)n >= sizeof(work->dir) ||
         strlen(inbox) >= sizeof(work->inbox) || strlen(uri) >= sizeof(work->uri)) {
         free(work);
-        android_file_refused(app, "Nakagawa could not locate its imports folder.");
+        android_file_refused(app, NK_UI_STR(ANDROID_FILE_NO_FOLDER));
         return;
     }
     memcpy(work->uri, uri, strlen(uri) + 1u);
@@ -1068,7 +1068,7 @@ static void android_file_start(PlayerApp *app, const char *uri, unsigned nav_ser
     work->thread = SDL_CreateThread(android_file_worker, "android-file", work);
     if (!work->thread) {
         free(work);
-        android_file_refused(app, "Nakagawa could not start the worker.");
+        android_file_refused(app, NK_UI_STR(ANDROID_FILE_NOT_STARTED));
         return;
     }
     s_android_file = work;
@@ -1077,6 +1077,7 @@ static void android_file_start(PlayerApp *app, const char *uri, unsigned nav_ser
 
 static void android_file_poll(PlayerApp *app, unsigned nav_serial) {
     PlayerAndroidFileWork *work = s_android_file;
+    player_app_android_file_page(app, nav_serial);
     if (!work) return;
     if (SDL_GetAtomicInt(&work->state) != CONTENT_IMPORT_DONE) {
         player_app_android_file_progress(app, SDL_GetAtomicInt(&work->percent));
@@ -3701,6 +3702,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     /* Most frames carry no action, and its title_index is 0: selecting that
        index here made every open title page show the first game (#1301). */
     if (app == NULL || action == NULL || action->kind == PLAYER_UI_ACTION_NONE) return;
+    player_app_android_file_note_end(app);
     if (action->kind == PLAYER_UI_ACTION_QUIT) {
         /* The question the player answered already said what a running game loses. */
         if (player_app_close_decision(app, true) == PLAYER_CLOSE_QUIT) app->should_quit = true;
@@ -8535,6 +8537,9 @@ static int player_claim_single_instance(PlayerRun *run, const PlayerCli *cli) {
     if (!nk_platform_get_app_data_dir(data_root, sizeof(data_root))) return PLAYER_RUN_CONTINUE;
     switch (nk_platform_single_instance_acquire(&run->instance, data_root)) {
     case NK_INSTANCE_ACQUIRED:
+        /* No other launcher uses this folder and this one has started nothing yet, so a staging
+           folder in the inbox is an interrupted unpack's (#5085). */
+        nk_title_manifest_clear_android_unpack(nk_platform_android_package_inbox());
         return PLAYER_RUN_CONTINUE;
     case NK_INSTANCE_UNAVAILABLE:
         fprintf(stderr, "[PLAYER] Could not check for another open Nakagawa Recomp; "

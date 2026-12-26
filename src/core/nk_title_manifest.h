@@ -322,18 +322,25 @@ bool nk_title_manifest_inbox_ready(const char *inbox, const char *disc_id);
  * folders the PC export writes (packages/<disc>/ and title-input-identities/<disc>/). The file is
  * hostile input. On true, both folders for `disc_id` are in `inbox` (the same layout
  * nk_title_manifest_inspect_inbox reads), a folder already there for that disc replaced. On false
- * nothing in `inbox` changed and `error` holds one plain sentence for the player. The archive is
+ * nothing in `inbox` changed and `error` holds one plain sentence for the player. An unpacked copy
+ * gets the inbox's unpack record (unpacked-packages/<DISC>.json), which says it is the app's own
+ * (#4577). The archive is
  * never trusted: format in docs/ANDROID_DEVELOPMENT.md, "The exported file". */
-#define NK_ANDROID_FILE_EXTENSION ".nkandroid"
 #define NK_ANDROID_FILE_MAX_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL)
 bool nk_title_manifest_unpack_android_file(const char *file_path, const char *disc_id,
                                            const char *inbox, char *error, size_t error_size);
+/* Removes the inbox's .unpack folder, up to 2 GiB that a killed unpack left (#5085). Call it only
+ * while no unpack or import can run: at the start, once this launcher holds the data folder's
+ * single-instance lock. NULL (a host with no inbox) does nothing. */
+void nk_title_manifest_clear_android_unpack(const char *inbox);
 
 /* Import a stock PC-built arm64 Android package for an existing library disc.
  * The inbox mirrors packages/ and title-input-identities/. Validate a private
  * staging copy against the live disc before publishing it, without replacing a
  * package or a different identity already in the library. Once it is in place, the
- * import record (imported-packages/<DISC>.json) names it for the title page (#4942). */
+ * import record (imported-packages/<DISC>.json) names it for the title page (#4942), and the inbox
+ * copy is removed when this app unpacked it there itself and it holds only the package's own
+ * files (#4577). A copy a person put there stays. */
 bool nk_title_manifest_import_android_package(
     const char *inbox, const char *user_data_root, const char *disc_id,
     const char *title_id, bool is_experimental, const char *selected_executable,
@@ -416,10 +423,16 @@ typedef struct {
     NkAndroidInboxDoubt doubt; /* for UNKNOWN */
     bool installed_plays; /* the installed package passed the launch validator */
     bool library_shared;  /* the player's: the library file holds another image of the disc */
-    /* DIFFERENT, with an installed package that plays: the inbox copy is the one Import last
-       installed (its import record, imported-packages/<DISC>.json), so the installed build
-       has replaced it since (#4942). */
+    /* DIFFERENT or UNUSABLE, with an installed package that plays: the inbox copy is the one
+       Import last installed (its import record, imported-packages/<DISC>.json), so it is not
+       needed: the installed build has replaced it since (#4942), or this version of the app
+       refuses the copy and not the installed build (#5423). Never a copy of the build that is
+       installed now. */
     bool inbox_imported;
+    /* SAME, or `inbox_imported`, with an installed package that plays: the space the inbox copy
+       takes, which nothing needs (#4577). 0 otherwise, or when it could not be read. */
+    uint64_t inbox_bytes;
+    bool just_added; /* the player's: this answers the file the user just chose (#5532) */
     bool stamp_ok;
     char stamp[65];       /* file metadata of both trees and the disc image */
 } NkAndroidInboxReport;
@@ -544,7 +557,8 @@ bool nk_package_build_identity_equal(const NkPackageBuildIdentity *a,
 typedef void (*NkPackageValidationCheckpointFn)(void *ctx);
 void nk_title_manifest_test_set_validation_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
-/* Fail the nth write or move of nk_title_manifest_unpack_android_file (0 turns it off). */
+/* Fail the nth folder or file creation, write or move of nk_title_manifest_unpack_android_file
+   (0 turns it off). */
 void nk_title_manifest_test_fail_android_file_step(unsigned step);
 /* Folders for which this returns false are as unusable as one another user owns (#5535). */
 extern bool (*nk_title_manifest_test_folder_usable)(const char *path);
@@ -556,6 +570,8 @@ void nk_title_manifest_test_fail_android_replace_steps(unsigned steps);
    stamp again before giving it. */
 void nk_title_manifest_test_set_android_inbox_checkpoint(
     NkPackageValidationCheckpointFn checkpoint, void *ctx);
+/* Runs once Import has moved the inbox copy it is about to remove into `stage`. */
+extern void (*nk_title_manifest_test_inbox_copy_moved)(const char *stage);
 /* How many files package_hash_file has hashed in this process. */
 size_t nk_title_manifest_test_hashed_files(void);
 bool nk_title_manifest_test_package_cache_entry(uint64_t *out_catalog_epoch,
