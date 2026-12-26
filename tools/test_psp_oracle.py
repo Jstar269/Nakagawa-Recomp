@@ -57,6 +57,7 @@ from psp_oracle.protocol import (
     DMAC_SIZE_MATRIX_TRIALS,
 )
 from psp_oracle.run_psplink import (
+    CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS,
     CAMPAIGN_QUEUE_CASES,
     PsplinkCampaignRunner,
     PsplinkSnapshot,
@@ -4060,7 +4061,8 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213},
+                         | {204, 206, 207, 208, 209, 213}
+                         | {270, 271, 272, 273, 274},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -15491,10 +15493,11 @@ class GeRasterBoundsProbeTests(_GeNewCaseMixin, unittest.TestCase):
         self.assertLess(read.index("if (!fits) {"), read.index("grb_pixel("))
         self.assertIn("#include <pspdisplay.h>", self.section)
         # Before this section the display header is included only for the four #3343 scanout-refusal
-        # cases, under their own guard; no other case's PRX imports sceDisplay.
+        # cases and the ge-exact cases, under their own guard; no other case's PRX imports sceDisplay.
         before = self.probe[:self.probe.index("#if PSP_ORACLE_CASE == GE_CASE_RASTER_BOUNDS\n")]
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND\n\n"
+                 "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
+                 "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER)\n\n"
                  "#include <pspdisplay.h>\n")
         self.assertEqual(before.count("#include <pspdisplay.h>"), 1)
         self.assertIn(guard, before)
@@ -16410,6 +16413,49 @@ def _campaign_stream(case: str, *, status: str = "PASS", result: int = 0,
     return "".join(lines)
 
 
+class GeExactProbeTests(unittest.TestCase):
+    """CASE=ge-exact-* (270 to 274, PSP-GE-EXACT-001 to -005): each stream's cells and order, and the
+    optional difference records of a cell that did not match ge.c's rule."""
+
+    @staticmethod
+    def _stream(case: str, extra: dict[str, list[tuple[str, int]]] | None = None, drop: str = "") -> str:
+        number = tuple(parse_golden.GE_EXACT_COMPARED).index(case) + 1
+        rows: list[tuple[str, int]] = []
+        for cell in parse_golden.GE_EXACT_COMPARED[case]:
+            rows += [(cell, 20), *(extra or {}).get(cell, [])]
+        for cell, records in parse_golden.GE_EXACT_RAW.get(case, ()):
+            rows += [(cell, 8), *((f"{cell}-{n}", 64) for n in range(records))]
+        rows = [row for row in rows if row[0] != drop]
+        lines = ["NAKAGAWA_PSP_META schema=1 source=psp model=unknown firmware=unknown "
+                 f"binary_sha256={'1' * 64} source_commit={'2' * 40} fixture=hle-measure"]
+        for name, count in rows:
+            words = "".join(f" out{i}=0x00000000" for i in range(count))
+            lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id=PSP-GE-EXACT-00{number} case_id={name} "
+                         f"status=PASS result=0x00000000{words}")
+        lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id=PSP-GE-EXACT-00{number} case_id={case}-done "
+                     f"status=PASS result=0x00000000 out0=0x{len(rows):08x}")
+        return "\n".join(lines) + "\n"
+
+    def test_streams_with_and_without_differences_are_complete(self) -> None:
+        grid = [(f"CELL-{channel}{n}", 64) for channel in "rb" for n in range(16)]
+        for case, cells in parse_golden.GE_EXACT_COMPARED.items():
+            with self.subTest(case=case):
+                self.assertTrue(parse_golden.parse_ge_exact_output(self._stream(case)).complete)
+                cell = cells[len(cells) // 2]
+                extra = {cell: [(name.replace("CELL", cell), n) for name, n in [("CELL-bad", 6), *grid]]}
+                self.assertTrue(parse_golden.parse_ge_exact_output(self._stream(case, extra)).complete)
+                self.assertEqual(_campaign_completeness_contract(case), "strict-golden-sequence")
+                self.assertGreaterEqual(CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS[case], 180)
+
+    def test_a_missing_cell_or_a_torn_difference_record_is_refused(self) -> None:
+        for case, cells in parse_golden.GE_EXACT_COMPARED.items():
+            with self.subTest(case=case), self.assertRaises(ProtocolError):
+                parse_golden.parse_ge_exact_output(self._stream(case, drop=cells[1]))
+        for torn in ([("s-f1-bad", 4)], [("s-f1-r0", 64)], [("s-f1-bad", 75)]):
+            with self.subTest(torn=torn), self.assertRaises(ProtocolError):
+                parse_golden.parse_ge_exact_output(self._stream("ge-exact-blend", {"s-f1": torn}))
+
+
 class XmbVramRefusalTests(unittest.TestCase):
     """#3343: the XMB keeps live data in VRAM 0x110000..0x13ffff, so every probe case that writes
     there draws only when no framebuffer is scanned out (the game context). ge-raster-bounds and
@@ -16445,9 +16491,10 @@ class XmbVramRefusalTests(unittest.TestCase):
                          ("dma-timing", "ge-raster", "ge-through-z", "ge-rtt", "ge-depth-round"))
         self.assertEqual(set(parse_golden.GE_DISPLAY_RULE_CASES),
                          {"ge-raster-bounds", "ge-depth-bounds", "ge-aa-line"})
-        # The shared helper is compiled only into the four ge cases that use it.
+        # The shared helper is compiled only into the ge cases that use it.
         guard = ("#if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \\\n"
-                 "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND\n")
+                 "    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \\\n"
+                 "    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER)\n")
         self.assertIn(guard, self.ge)
         helper = self.ge[self.ge.index(guard):]
         helper = helper[:helper.index("#endif")]

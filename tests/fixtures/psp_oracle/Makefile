@@ -338,6 +338,18 @@ CASE_ID = 187
 # through-mode and transform-mode depths read as colour through EQUAL and GREATER tests.
 else ifeq ($(CASE),ge-depth-round)
 CASE_ID = 188
+# 270 to 274: #2808's exact pixel arithmetic (probe_ge_sample.c, PSP-GE-EXACT-001 to -005): every
+# pair of 8-bit inputs of a blending, texture, filtering, dithering or fog rule in one cell.
+else ifeq ($(CASE),ge-exact-blend)
+CASE_ID = 270
+else ifeq ($(CASE),ge-exact-texfunc)
+CASE_ID = 271
+else ifeq ($(CASE),ge-exact-filter)
+CASE_ID = 272
+else ifeq ($(CASE),ge-exact-target)
+CASE_ID = 273
+else ifeq ($(CASE),ge-exact-raster)
+CASE_ID = 274
 # 192: #2193's depth bounds cells (probe_ge_sample.c, PSP-GE-RASTER-004): depth writes and the
 # depth test at columns at or past zbw and a depth-only clear under a scissor, read as colour
 # through depth tests at columns inside the depth buffer.
@@ -960,6 +972,10 @@ OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE depth rounding cells: the same source as the sample-point cells, case 188.
 else ifeq ($(CASE),ge-depth-round)
 TARGET = $(BUILD_DIR)/ge_depth_round
+OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
+# The GE exact-arithmetic cells: the same source as the sample-point cells, cases 270 to 274.
+else ifneq ($(filter ge-exact-blend ge-exact-texfunc ge-exact-filter ge-exact-target ge-exact-raster,$(CASE)),)
+TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE depth bounds cells: the same source as the sample-point cells, case 192.
 else ifeq ($(CASE),ge-depth-bounds)

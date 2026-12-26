@@ -42,6 +42,10 @@
 //     read as colour through depth tests at columns inside the depth buffer: where a depth write
 //     at a column at or past zbw lands, what the depth test reads there, and whether a
 //     depth-only clear honours the scissor. Its own section; see there.
+//   CASE=ge-exact-blend, ge-exact-texfunc, ge-exact-filter, ge-exact-target and ge-exact-raster
+//     (PSP-GE-EXACT-001 to -005, #2808): the rounding of blending, texture functions, bilinear
+//     filtering, 16-bit targets with dithering, and fog and interpolation, every pair of 8-bit inputs of
+//     a rule in one 256x256 cell. Game context only. Their own section; see there.
 //
 // ge-sample: each draw is one raw display list (no libpspgu) into a 64x32 8888 framebuffer
 // at VRAM offset 0x100000, cleared by the CPU through the uncached VRAM mirror before the list is
@@ -120,6 +124,11 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_DEPTH_BOUNDS 192
 #define GE_CASE_SOLID_TRIANGLE 193
 #define GE_CASE_TRANSFER_MIRROR 201
+#define GE_CASE_EXACT_BLEND 270
+#define GE_CASE_EXACT_TEXFUNC 271
+#define GE_CASE_EXACT_FILTER 272
+#define GE_CASE_EXACT_TARGET 273
+#define GE_CASE_EXACT_RASTER 274
 
 #if PSP_ORACLE_CASE == GE_CASE_SAMPLE
 #define HLE_CAMPAIGN_ID "ge-sample"
@@ -179,6 +188,26 @@ static volatile int s_solid_restore_pending;
 #define HLE_TEST_ID "PSP-GE-XFER-MIRROR-001"
 #define HLE_LOG "host0:/ge_transfer_mirror_log.txt"
 static volatile int s_gx_pending;
+#elif PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND
+#define HLE_CAMPAIGN_ID "ge-exact-blend"
+#define HLE_TEST_ID "PSP-GE-EXACT-001"
+#define HLE_LOG "host0:/ge_exact_blend_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_EXACT_TEXFUNC
+#define HLE_CAMPAIGN_ID "ge-exact-texfunc"
+#define HLE_TEST_ID "PSP-GE-EXACT-002"
+#define HLE_LOG "host0:/ge_exact_texfunc_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_EXACT_FILTER
+#define HLE_CAMPAIGN_ID "ge-exact-filter"
+#define HLE_TEST_ID "PSP-GE-EXACT-003"
+#define HLE_LOG "host0:/ge_exact_filter_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_EXACT_TARGET
+#define HLE_CAMPAIGN_ID "ge-exact-target"
+#define HLE_TEST_ID "PSP-GE-EXACT-004"
+#define HLE_LOG "host0:/ge_exact_target_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_EXACT_RASTER
+#define HLE_CAMPAIGN_ID "ge-exact-raster"
+#define HLE_TEST_ID "PSP-GE-EXACT-005"
+#define HLE_LOG "host0:/ge_exact_raster_log.txt"
 #else
 #error probe_ge_sample.c has no case for this PSP_ORACLE_CASE
 #endif
@@ -225,7 +254,8 @@ int module_stop(SceSize args, void *argp)
 
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == GE_CASE_RASTER || PSP_ORACLE_CASE == GE_CASE_THROUGH_Z || \
-    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND
+    PSP_ORACLE_CASE == GE_CASE_RTT || PSP_ORACLE_CASE == GE_CASE_DEPTH_ROUND || \
+    (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER)
 
 #include <pspdisplay.h>
 
@@ -6112,6 +6142,861 @@ static int hle_run(void)
 }
 
 #endif /* GE_CASE_TRANSFER_MIRROR */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER
+
+/* ==== Exact pixel arithmetic (PSP-GE-EXACT-001 to -005, #2808, #6092) ====
+ * PSP-GE-RASTER-001 samples each rounding rule with 64 pixels. These cases take every input of a rule: a
+ * cell is one 256x256 picture whose pixel (x, y) feeds two free 8-bit values into the rule, so it holds all
+ * 65536 pairs. The PSP compares each pixel with the rule src/rt/ge.c uses today (gq_want) and records how many
+ * pixels of each channel differ, the picture's FNV-1a 64 digest and the first differences; a cell with differences is
+ * also recorded in part as raw pixels. So a cell without a difference proves its rule for every pair, and a
+ * cell with some gives the numbers to find the right rule. A difference is a result, not a failure: the status
+ * says only whether the list ran.
+ *
+ *   ge-exact-blend (270)    8888 target: every source factor and every destination factor alone (`s-fN`, `d-fN`; the
+ *                           other term is times FIX 0), a FIX that changes from row to row (`s-fix`, `d-fix`), the eight equations
+ *                           (`eq-N`), and add, subtract, reverse subtract with source alpha at fixed alphas (`mix-*`).
+ *   ge-exact-texfunc (271)  texture functions 0 to 7, RGB and RGBA, colour doubling on and off: colour (`tf-*`) and
+ *                           alpha (`ta-*`, read as colour through a source-alpha blend), decal over every texel alpha
+ *                           (`dec-*`), blend with other environment colours (`env-*`), every 16-bit texel of the three direct
+ *                           formats (`tx-*`), and 16-bit vertex colours (`vc-*`).
+ *   ge-exact-filter (272)   bilinear: every texel pair at each of the 16 weights (`lin-wN`), all 256 weight pairs over random
+ *                           texels in the four direct formats (`quad-*`), and raw sweeps of a coordinate across a texel
+ *                           (`sweep-*`, linear) and across a texel edge (`edge-*`, nearest).
+ *   ge-exact-target (273)   16-bit targets: conversion of every value (`conv-*`), dithering of every value by every matrix
+ *                           entry (`dith-*`, 8888 too), dithering after a blend (`dbl-*`) and blends over 16-bit
+ *                           destinations (`t565-*`, `t5551-*`, `t4444-*`).
+ *   ge-exact-raster (274)   fog of every colour by every fog value (`fog-*`) and, raw, for interpolation no rule is claimed for:
+ *                           fog values close to a step (`fogs-*`), smooth shading along spans, a triangle and a line
+ *                           (`gour-*`), with a w that changes (`gourw`) and a texture in perspective (`persp`).
+ *
+ * Records of a compared cell, `<cell>`: 20 words: qid, the list's last state, sceGeDrawSync(1) after the wait, elapsed us,
+ * how the wait ended (GQ_WAIT_*), list words, differing pixels in R, G, B and alpha, digest low and high, then up to
+ * two differences (x | y << 16, the pixel, the expected pixel), then the first and the last raw pixel; result: pixels with any difference. If any: `<cell>-bad`
+ * (up to 24 further differences, the first in each 11th row on, three words each) and `<cell>-<channel>N`, that channel at
+ * the 64x64 grid gq_edge x gq_edge, four pixels to a word, row by row, while the case's budget of raw records lasts.
+ * A raw cell: `<cell>`: the first eight words above, then `<cell>-N`: 64 pixels a record.
+ *
+ * Every list is queued with a GE context, its step line is written before it, the wait polls the list's own state for
+ * at most half a second, and after a list that did not end the GE is reset once and every later cell is skipped
+ * (one record `skipped`, result: why). The case draws only when no framebuffer is scanned out (gs_scanout_refusal,
+ * the game context) and writes only VRAM 0x100000 to 0x17ffff and its own RAM. No SIGNAL, no flash, no stored settings. */
+
+#define GQ_FB 0x00100000u
+#define GQ_STRIDE 512u
+#define GQ_N 256u
+#define GQ_TEXW 512u
+#define GQ_LIST_WORDS 4096u
+#define GQ_VTX_WORDS 8192u
+#define GQ_POLLS 5000u              /* 5000 x 100 us */
+#define GQ_WAIT_DONE 0u
+#define GQ_WAIT_FREED 1u
+#define GQ_WAIT_DEADLINE 2u
+#define GQ_WAIT_REJECTED 3u
+#define GQ_RAW_BUDGET 260u          /* raw records of differing cells, per launch */
+
+static struct {
+    uint32_t tex[GQ_TEXW * GQ_N];
+    uint32_t vtx[GQ_VTX_WORDS];
+    uint32_t list[GQ_LIST_WORDS];
+} s_gq __attribute__((aligned(64)));
+static PspGeContext s_gq_ctx __attribute__((aligned(64)));
+static uint32_t s_gq_n, s_gq_v;     /* words in the list and in the vertices */
+static uint32_t s_gq_raw_left = GQ_RAW_BUDGET;
+static uint32_t s_gq_row[80];
+
+#ifndef GQ_PHYS                     /* a host check of the lists may map them elsewhere */
+#define GQ_PHYS(p) ((uint32_t)(uintptr_t)(p) & 0x0fffffffu)
+#define GQ_VRAM(off) (((uint32_t)(uintptr_t)sceGeEdramGetAddr() | 0x40000000u) + (off))
+#endif
+
+/* What pixel (x, y) feeds the rule. t: the texel, v: the vertex colour, d: what the target held. */
+enum {
+    GQ_SRC,      /* t = x, 255-x, x^55 with alpha y; d = y */
+    GQ_DST,      /* t = y; d = x, 255-x, x^55 with alpha y */
+    GQ_EQ,       /* t = x, x, 255-x with alpha k; d = y, 255-y, y with alpha m */
+    GQ_FIX,      /* t and d = x, 255-x, x^55; the row's FIX = y */
+    GQ_FUNC,     /* t = x, 255-x, x^55 with alpha k; v = y, y, 255-y with alpha m */
+    GQ_ALPHA,    /* t = white with alpha x; v = white with alpha y */
+    GQ_DECAL,    /* t = k, m, 255-k with alpha x; v = y, 255-y, y^55 */
+    GQ_TEX16,    /* t = the 16-bit texel y << 8 | x */
+    GQ_VCOL,     /* v = 256 random 16-bit colours, a 16x16 sprite each; no texture */
+    GQ_LINEAR,   /* texels 2x and 2x + 1 of row y, blended at weight k/16 */
+    GQ_QUAD,     /* four texels at weights (x/16)/16 and (y/16)/16 */
+    GQ_VALUE,    /* t = the value (x + y/4) & 255 in R, its complement in G, ^55 in B */
+    GQ_OVER16,   /* t = x, 255-x, x^55 with alpha k; d = a 16-bit pixel made of y */
+    GQ_FOG       /* t = x, 255-x, x^55; row y has fog value y */
+};
+
+struct gq_cell {
+    char name[20];
+    uint8_t pat, psm, texfmt, blend, eq, sf, df, func, dith;
+    uint8_t k, m;
+    uint32_t fixa, fixb, env, fog;
+};
+
+static const uint32_t gq_matrix[4][4] = {   /* DITH0 to DITH3; a nibble is a signed entry, x 0 lowest */
+    {0u, 0u, 0u, 0u}, {0x3210u, 0x7654u, 0xba98u, 0xfedcu}, {0x1d0cu, 0xf3e2u, 0x0c1du, 0xe2f3u},
+    {0x7878u, 0x8787u, 0x7788u, 0x8877u},
+};
+static const uint8_t gq_edge[64] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 23, 31, 32, 33, 47, 48, 63, 64, 65, 79, 80, 95, 96, 111,
+    112, 120, 124, 126, 127, 128, 129, 130, 136, 143, 144, 159, 160, 175, 176, 191, 192, 193, 207, 208, 223, 224, 239, 240,
+    247, 248, 250, 251, 252, 253, 254, 255,
+};
+
+static uint32_t gq_hash(uint32_t i)
+{
+    uint32_t x = i * 0x9e3779b9u + 0x165667b1u;
+    x ^= x >> 15;
+    x *= 0x2c1b3c6du;
+    x ^= x >> 12;
+    x *= 0x297a2d39u;
+    return x ^ (x >> 15);
+}
+
+static int gq_clamp(int v)
+{
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+/* A stored pixel or texel as four 8-bit channels, and back by dropping low bits. */
+static void gq_unpack(uint32_t fmt, uint32_t p, int *c)
+{
+    static const uint8_t bits[4][4] = {{5, 6, 5, 0}, {5, 5, 5, 1}, {4, 4, 4, 4}, {8, 8, 8, 8}};
+    for (uint32_t i = 0; i < 4u; i++) {
+        const uint32_t n = bits[fmt][i], v = p & ((1u << n) - 1u);
+        p >>= n;
+        c[i] = (int)(n == 8u ? v : n == 6u ? v << 2 | v >> 4 : n == 5u ? v << 3 | v >> 2
+                     : n == 4u ? v * 17u : n == 1u ? v * 255u : 255u);
+    }
+}
+
+static uint32_t gq_pack(uint32_t fmt, const int *c)
+{
+    const uint32_t r = (uint32_t)c[0], g = (uint32_t)c[1], b = (uint32_t)c[2];
+    if (fmt == 3u) return r | g << 8 | b << 16;
+    if (fmt == 0u) return r >> 3 | (g >> 2) << 5 | (b >> 3) << 11;
+    if (fmt == 1u) return r >> 3 | (g >> 3) << 5 | (b >> 3) << 10;
+    return r >> 4 | (g >> 4) << 4 | (b >> 4) << 8;
+}
+
+static uint32_t gq_alpha_bits(uint32_t fmt)
+{
+    return fmt == 3u ? 0xff000000u : fmt == 2u ? 0xf000u : fmt == 1u ? 0x8000u : 0u;
+}
+
+static uint32_t gq_rgba(uint32_t r, uint32_t g, uint32_t b, uint32_t a)
+{
+    return (r & 255u) | (g & 255u) << 8 | (b & 255u) << 16 | (a & 255u) << 24;
+}
+
+/* The texel at (x, y) of a cell's texture, in its format. */
+static uint32_t gq_texel(const struct gq_cell *c, uint32_t x, uint32_t y)
+{
+    const uint32_t ramp = gq_rgba(x, 255u - x, x ^ 0x55u, 0u), v = x + (y >> 2);
+    switch (c->pat) {
+        case GQ_SRC: return ramp | y << 24;
+        case GQ_DST: return gq_rgba(y, y, y, y);
+        case GQ_EQ: return gq_rgba(x, x, 255u - x, c->k);
+        case GQ_FUNC: case GQ_OVER16: return ramp | (uint32_t)c->k << 24;
+        case GQ_ALPHA: return gq_rgba(255u, 255u, 255u, x);
+        case GQ_DECAL: return gq_rgba(c->k, c->m, 255u - c->k, x);
+        case GQ_TEX16: return y << 8 | x;
+        case GQ_LINEAR: return x & 1u ? gq_rgba(y, x >> 1, (x >> 1) ^ 0x55u, 255u) : gq_rgba(x >> 1, y, 255u - (x >> 1), 255u);
+        case GQ_QUAD: return c->texfmt == 3u ? gq_hash(y * 512u + x + c->k * 0x100000u) : gq_hash(y * 512u + x + c->k * 0x100000u) >> 16;
+        case GQ_VALUE: return gq_rgba(v, 255u - v, v ^ 0x55u, 0u);
+        default: return ramp;
+    }
+}
+
+/* The pixel of the target before the draw. */
+static uint32_t gq_before(const struct gq_cell *c, uint32_t x, uint32_t y)
+{
+    switch (c->pat) {
+        case GQ_SRC: return gq_rgba(y, y, y, y);
+        case GQ_DST: return gq_rgba(x, 255u - x, x ^ 0x55u, y);
+        case GQ_EQ: return gq_rgba(y, 255u - y, y, c->m);
+        case GQ_FIX: return gq_rgba(x, 255u - x, x ^ 0x55u, 0x3cu);
+        case GQ_OVER16:
+            return c->psm == 0u ? (y & 31u) | (y & 63u) << 5 | (y >> 3) << 11
+                   : c->psm == 1u ? (y & 31u) | (y >> 3) << 5 | (31u - (y & 31u)) << 10 | (y >> 7) << 15
+                                  : (y & 15u) | (y >> 4) << 4 | (15u - (y & 15u)) << 8 | (y >> 4) << 12;
+        default: return c->psm == 3u ? 0x3c000000u : 0u;
+    }
+}
+
+/* v times factor f, which is -255 to 510: floor((2v + 1)(2|f| + 1) / 1024), then f's sign. */
+static int gq_product(int v, int f)
+{
+    const int p = ((2 * v + 1) * (2 * (f < 0 ? -f : f) + 1)) >> 10;
+    return f < 0 ? -p : p;
+}
+
+static int gq_factor(uint32_t f, int other, int sa, int da, int fix)
+{
+    if (f > 9u) return fix;
+    const int base = f < 2u ? other : f < 4u ? sa : f < 6u ? da : f < 8u ? 2 * sa : 2 * da;
+    return f & 1u ? 255 - base : base;
+}
+
+/* The raw pixel src/rt/ge.c's rules give at (x, y). */
+static uint32_t gq_want(const struct gq_cell *c, uint32_t x, uint32_t y)
+{
+    int t[4], v[4] = {255, 255, 255, 255}, o[4], d[4];
+    const uint32_t before = gq_before(c, x, y);
+    if (c->pat == GQ_LINEAR || c->pat == GQ_QUAD) {
+        const int four = c->pat == GQ_QUAD;
+        const int wx = four ? (int)(x >> 4) : (int)c->k, wy = four ? (int)(y >> 4) : 0;
+        const uint32_t u = four ? x : 2u * x, y1 = y < 255u ? y + 1u : y;
+        int q[4][4];
+        gq_unpack(c->texfmt, gq_texel(c, u, y), q[0]);
+        gq_unpack(c->texfmt, gq_texel(c, u + 1u, y), q[1]);
+        gq_unpack(c->texfmt, gq_texel(c, u, y1), q[2]);
+        gq_unpack(c->texfmt, gq_texel(c, u + 1u, y1), q[3]);
+        for (uint32_t i = 0; i < 4u; i++) {
+            t[i] = (q[0][i] * (16 - wx) * (16 - wy) + q[1][i] * wx * (16 - wy) +
+                    q[2][i] * (16 - wx) * wy + q[3][i] * wx * wy) >> 8;
+        }
+    } else {
+        gq_unpack(c->texfmt, gq_texel(c, x, y), t);
+    }
+    if (c->pat == GQ_FUNC) {
+        v[0] = v[1] = (int)y; v[2] = 255 - (int)y; v[3] = c->m;
+    } else if (c->pat == GQ_ALPHA) {
+        v[3] = (int)y;
+    } else if (c->pat == GQ_DECAL) {
+        v[0] = (int)y; v[1] = 255 - (int)y; v[2] = (int)(y ^ 0x55u); v[3] = 0x80;
+    } else if (c->pat == GQ_VCOL) {
+        gq_unpack(c->texfmt, gq_hash((y >> 4) * 16u + (x >> 4) + 0x500u) & 0xffffu, v);
+    }
+    const uint32_t fn = c->func & 7u;
+    const int rgba = (c->func & 8u) != 0u, two = c->func & 16u ? 2 : 1;
+    for (uint32_t i = 0; i < 3u; i++) {
+        const int env = (int)(c->env >> (8u * i) & 255u);
+        if (c->pat == GQ_VCOL) o[i] = v[i];
+        else if (fn == 0u) o[i] = ((v[i] + 1) * t[i] * two) >> 8;
+        else if (fn == 1u) o[i] = rgba ? (((v[i] + 1) * (255 - t[3]) + (t[i] + 1) * t[3]) * two) >> 8 : t[i] * two;
+        else if (fn == 2u) o[i] = (((255 - t[i]) * v[i] + t[i] * env + 255) * two) >> 8;
+        else if (fn == 3u) o[i] = t[i] * two;
+        else o[i] = (v[i] + t[i]) * two;
+        o[i] = gq_clamp(o[i]);
+    }
+    o[3] = c->pat == GQ_VCOL || !rgba || fn == 1u ? v[3] : fn == 3u ? t[3] : ((v[3] + 1) * t[3]) >> 8;
+    if (c->pat == GQ_FOG) {
+        for (uint32_t i = 0; i < 3u; i++) {
+            const int f = (int)(c->fog >> (8u * i) & 255u);
+            o[i] = ((o[i] + 1) * (int)y + (f + 1) * (255 - (int)y)) >> 8;
+        }
+    }
+    if (c->blend) {
+        gq_unpack(c->psm, before, d);
+        if (c->psm == 0u) d[3] = 0;
+        const uint32_t fa = c->pat == GQ_FIX && c->k == 0u ? y * 0x010101u : c->fixa;
+        const uint32_t fb = c->pat == GQ_FIX && c->k != 0u ? y * 0x010101u : c->fixb;
+        for (uint32_t i = 0; i < 3u; i++) {
+            const int s = gq_product(o[i], gq_factor(c->sf, d[i], o[3], d[3], (int)(fa >> (8u * i) & 255u)));
+            const int b = gq_product(d[i], gq_factor(c->df, o[i], o[3], d[3], (int)(fb >> (8u * i) & 255u)));
+            const int diff = o[i] - d[i];
+            o[i] = c->eq == 0u ? s + b : c->eq == 1u ? s - b : c->eq == 2u ? b - s
+                   : c->eq == 3u ? (diff < 0 ? o[i] : d[i]) : c->eq == 4u ? (diff < 0 ? d[i] : o[i])
+                   : c->eq == 5u ? (diff < 0 ? -diff : diff) : o[i];
+            o[i] = gq_clamp(o[i]);
+        }
+    }
+    if (c->dith) {
+        const int n = (int)(gq_matrix[c->dith][y & 3u] >> (4u * (x & 3u)) & 15u);
+        for (uint32_t i = 0; i < 3u; i++) o[i] = gq_clamp(o[i] + (n > 7 ? n - 16 : n));
+    }
+    return gq_pack(c->psm, o) | (before & gq_alpha_bits(c->psm));
+}
+
+static void gq_w(uint32_t cmd, uint32_t data)
+{
+    if (s_gq_n < GQ_LIST_WORDS) s_gq.list[s_gq_n++] = cmd << 24 | (data & 0x00ffffffu);
+}
+
+static uint32_t gq_fbits(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
+static void gq_wf(uint32_t cmd, float f)
+{
+    gq_w(cmd, gq_fbits(f) >> 8);
+}
+
+static void gq_vert(float u, float v, uint32_t col, float x, float y, float z)
+{
+    if (s_gq_v + 6u > GQ_VTX_WORDS) return;
+    uint32_t *o = &s_gq.vtx[s_gq_v];
+    o[0] = gq_fbits(u); o[1] = gq_fbits(v); o[2] = col;
+    o[3] = gq_fbits(x); o[4] = gq_fbits(y); o[5] = gq_fbits(z);
+    s_gq_v += 6u;
+}
+
+/* PRIM `type` of the vertices from word `first` on. */
+static void gq_prim(uint32_t type, uint32_t first)
+{
+    const uint32_t at = GQ_PHYS(&s_gq.vtx[first]);
+    gq_w(0x10u, at >> 8 & 0x000f0000u);
+    gq_w(0x01u, at);
+    gq_w(0x04u, type << 16 | (s_gq_v - first) / 6u);
+}
+
+/* The state every cell starts from: ge-raster's base state on a 512-wide target, texture on. */
+static void gq_begin(uint32_t psm, uint32_t texfmt, uint32_t texw, uint32_t log2w, uint32_t filter, uint32_t func,
+                     uint32_t env)
+{
+    static const uint8_t off_units[12] = {0x17u, 0x1cu, 0x1du, 0x1fu, 0x20u, 0x21u, 0x22u, 0x23u, 0x24u, 0x25u, 0x27u, 0x28u};
+    const uint32_t full = (GQ_N - 1u) | (GQ_N - 1u) << 10, tex = GQ_PHYS(s_gq.tex);
+    s_gq_n = 0; s_gq_v = 0;
+    gq_w(0x13u, 0);
+    gq_w(0x9cu, GQ_FB); gq_w(0x9du, GQ_STRIDE); gq_w(0xd2u, psm);
+    gq_w(0x9eu, 0x180000u); gq_w(0x9fu, GQ_STRIDE);
+    gq_w(0x15u, 0); gq_w(0x16u, full); gq_w(0xd4u, 0); gq_w(0xd5u, full);
+    gq_w(0x4cu, 0); gq_w(0x4du, 0); gq_w(0xd6u, 0); gq_w(0xd7u, 0xffffu);
+    for (uint32_t i = 0; i < 12u; i++) gq_w(off_units[i], 0);
+    gq_w(0x50u, 0); gq_w(0xd3u, 0); gq_w(0xe7u, 1); gq_w(0xe8u, 0); gq_w(0xe9u, 0);
+    gq_w(0xdbu, 0x00ff0001u); gq_w(0xd8u, 1); gq_w(0xd9u, 0); gq_w(0xdau, 0);
+    gq_w(0xdcu, 0x00ff0001u); gq_w(0xddu, 0); gq_w(0xdeu, 1); gq_w(0xe6u, 3);
+    gq_w(0xcfu, 0); gq_w(0xcdu, 0); gq_w(0xceu, 0); gq_w(0x55u, 0xffffffu); gq_w(0x58u, 0xffu);
+    gq_w(0x1eu, 1); gq_w(0xc0u, 0); gq_w(0xc2u, 0); gq_w(0xc3u, texfmt);
+    gq_w(0xa0u, tex); gq_w(0xa8u, (tex >> 8 & 0x000f0000u) | texw); gq_w(0xb8u, 8u << 8 | log2w);
+    gq_w(0xc6u, filter); gq_w(0xc7u, 0x101u); gq_w(0xc8u, 0);
+    gq_w(0xc9u, (func & 7u) | (func & 8u) << 5 | (func & 16u) << 12); gq_w(0xcau, env);
+    gq_wf(0x48u, 1.0f); gq_wf(0x49u, 1.0f); gq_w(0x4au, 0); gq_w(0x4bu, 0); gq_w(0xcbu, 0);
+    gq_w(0x12u, 0x0080019fu);           /* through, float uv, 8888 colour, float position */
+}
+
+/* Transform mode that maps x, y in -1..1 to the 256x256 picture. `wz`: clip w is view z, else 1. */
+static void gq_transform(int wz)
+{
+    gq_w(0x3au, 0);
+    for (uint32_t i = 0; i < 12u; i++) gq_wf(0x3bu, i % 4u == 0u ? 1.0f : 0.0f);
+    gq_w(0x3cu, 0);
+    for (uint32_t i = 0; i < 12u; i++) gq_wf(0x3du, i % 4u == 0u ? 1.0f : 0.0f);
+    gq_w(0x3eu, 0);
+    for (uint32_t i = 0; i < 16u; i++) {
+        gq_wf(0x3fu, i == 0u || i == 5u || (i == 11u && wz) || (i == 15u && !wz) ? 1.0f : 0.0f);
+    }
+    gq_wf(0x42u, 128.0f); gq_wf(0x43u, 128.0f); gq_w(0x44u, 0);
+    gq_wf(0x45u, 2048.0f); gq_wf(0x46u, 2048.0f); gq_wf(0x47u, 32768.0f);
+    gq_w(0x4cu, (2048u - 128u) << 4); gq_w(0x4du, (2048u - 128u) << 4);
+    gq_w(0x12u, 0x0000019fu);
+}
+
+static uint32_t s_gq_out[20];
+
+/* Queue the list, wait for it, and put the first six words of its record into s_gq_out. Returns 0 when the GE is
+ * still busy after a reset. */
+static int gq_submit(const char *name)
+{
+    PspGeListArgs args;
+    gq_w(0x0fu, 0);
+    gq_w(0x0cu, 0);
+    hle_step(name);
+    memset(&args, 0, sizeof(args));
+    args.size = sizeof(args);
+    args.context = &s_gq_ctx;
+    sceKernelDcacheWritebackAll();
+    const uint32_t t0 = sceKernelGetSystemTimeLow();
+    const int qid = sceGeListEnQueue(s_gq.list, NULL, -1, &args);
+    uint32_t wait = qid < 0 ? GQ_WAIT_REJECTED : GQ_WAIT_DEADLINE;
+    int state = qid, idle = 1;
+    for (uint32_t i = 0; qid >= 0 && i < GQ_POLLS; i++) {
+        state = sceGeListSync(qid, 1);
+        if (state == PSP_GE_LIST_DONE || (uint32_t)state == 0x80000100u) {
+            wait = state == PSP_GE_LIST_DONE ? GQ_WAIT_DONE : GQ_WAIT_FREED;
+            break;
+        }
+        sceKernelDelayThread(100);
+    }
+    const uint32_t elapsed = sceKernelGetSystemTimeLow() - t0;
+    int draw = sceGeDrawSync(1);
+    for (uint32_t i = 0; wait <= GQ_WAIT_FREED && draw != PSP_GE_LIST_DONE && i < GQ_POLLS; i++) {
+        sceKernelDelayThread(100);      /* the last pixels land a few us after the list's end */
+        draw = sceGeDrawSync(1);
+    }
+    if (wait == GQ_WAIT_DEADLINE) {
+        PspGeBreakParam param;
+        memset(&param, 0, sizeof(param));
+        (void)sceGeBreak(1, &param);
+        for (uint32_t i = 0; i < GQ_POLLS && (draw = sceGeDrawSync(1)) != PSP_GE_LIST_DONE; i++) sceKernelDelayThread(100);
+        idle = draw == PSP_GE_LIST_DONE;
+    }
+    const uint32_t out[6] = {(uint32_t)qid, (uint32_t)state, (uint32_t)draw, elapsed, wait, s_gq_n};
+    memset(s_gq_out, 0, sizeof(s_gq_out));
+    memcpy(s_gq_out, out, sizeof(out));
+    return idle && wait != GQ_WAIT_DEADLINE;
+}
+
+static uint32_t gq_read(uint32_t psm, uint32_t x, uint32_t y)
+{
+    const uint32_t i = y * GQ_STRIDE + x;
+    return psm == 3u ? *(volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB + i * 4u)
+                     : *(volatile uint16_t *)(uintptr_t)GQ_VRAM(GQ_FB + i * 2u);
+}
+
+static void gq_write(uint32_t psm, uint32_t x, uint32_t y, uint32_t p)
+{
+    const uint32_t i = y * GQ_STRIDE + x;
+    if (psm == 3u) *(volatile uint32_t *)(uintptr_t)GQ_VRAM(GQ_FB + i * 4u) = p;
+    else *(volatile uint16_t *)(uintptr_t)GQ_VRAM(GQ_FB + i * 2u) = (uint16_t)p;
+}
+
+static const char *gq_status(void)
+{
+    return s_gq_out[4] <= GQ_WAIT_FREED ? "PASS" : s_gq_out[4] == GQ_WAIT_DEADLINE ? "TIMEOUT" : "FAIL";
+}
+
+/* One compared cell. Returns 0 when nothing more may be queued. */
+static int gq_cell(const struct gq_cell *c)
+{
+    static char row[40];
+    const uint32_t wide = c->pat == GQ_LINEAR || c->pat == GQ_QUAD ? 512u : 256u;
+    for (uint32_t y = 0; y < GQ_N; y++) {
+        for (uint32_t x = 0; x < wide; x++) {
+            const uint32_t t = gq_texel(c, x, y);
+            if (c->texfmt == 3u) s_gq.tex[y * wide + x] = t;
+            else ((uint16_t *)s_gq.tex)[y * wide + x] = (uint16_t)t;
+        }
+        for (uint32_t x = 0; x < GQ_N; x++) gq_write(c->psm, x, y, gq_before(c, x, y));
+    }
+    __asm__ volatile("sync" ::: "memory");
+    const int linear = c->pat == GQ_LINEAR || c->pat == GQ_QUAD;
+    gq_begin(c->psm, c->texfmt, wide, wide == 512u ? 9u : 8u, linear ? 0x101u : 0u, c->func, c->env);
+    if (c->blend) {
+        gq_w(0x21u, 1); gq_w(0xdfu, (uint32_t)c->sf | (uint32_t)c->df << 4 | (uint32_t)c->eq << 8);
+        gq_w(0xe0u, c->fixa); gq_w(0xe1u, c->fixb);
+    }
+    if (c->dith) {
+        gq_w(0x20u, 1);
+        for (uint32_t i = 0; i < 4u; i++) gq_w(0xe2u + i, gq_matrix[c->dith][i]);
+    }
+    const float n = (float)GQ_N;
+    if (c->pat == GQ_FIX) {
+        for (uint32_t y = 0; y < GQ_N; y++) {
+            const uint32_t first = s_gq_v;
+            gq_w(c->k ? 0xe1u : 0xe0u, y * 0x010101u);
+            gq_vert(0.0f, (float)y, 0xffffffffu, 0.0f, (float)y, 0.0f);
+            gq_vert(n, (float)y + 1.0f, 0xffffffffu, n, (float)y + 1.0f, 0.0f);
+            gq_prim(6u, first);
+        }
+    } else if (c->pat == GQ_FUNC || c->pat == GQ_ALPHA || c->pat == GQ_DECAL || c->pat == GQ_FOG) {
+        if (c->pat == GQ_FOG) {
+            gq_transform(0);
+            gq_w(0x1fu, 1); gq_w(0xcfu, c->fog); gq_w(0xcdu, 0); gq_wf(0xceu, 1.0f);
+        }
+        for (uint32_t y = 0; y < GQ_N; y++) {
+            const uint32_t col = c->pat == GQ_FUNC ? gq_rgba(y, y, 255u - y, c->m)
+                                 : c->pat == GQ_ALPHA ? gq_rgba(255u, 255u, 255u, y)
+                                 : c->pat == GQ_DECAL ? gq_rgba(y, 255u - y, y ^ 0x55u, 0x80u) : 0xffffffffu;
+            if (c->pat == GQ_FOG) {
+                const float z = ((float)y + 0.5f) / 256.0f, y0 = (float)y / 128.0f - 1.0f;
+                gq_vert(0.0f, (float)y / 256.0f, col, -1.0f, y0, z);
+                gq_vert(1.0f, (float)(y + 1u) / 256.0f, col, 1.0f, y0 + 1.0f / 128.0f, z);
+            } else {
+                gq_vert(0.0f, (float)y, col, 0.0f, (float)y, 0.0f);
+                gq_vert(n, (float)y + 1.0f, col, n, (float)y + 1.0f, 0.0f);
+            }
+        }
+        gq_prim(6u, 0);
+    } else if (c->pat == GQ_QUAD || c->pat == GQ_VCOL) {
+        if (c->pat == GQ_VCOL) { gq_w(0x1eu, 0); gq_w(0x12u, 0x00800183u | (4u + c->texfmt) << 2); }
+        for (uint32_t i = 0; i < 256u; i++) {
+            const float x = (float)(i % 16u * 16u), y = (float)(i / 16u * 16u);
+            const float wx = (float)(i % 16u) / 16.0f, wy = (float)(i / 16u) / 16.0f;
+            const uint32_t col = c->pat == GQ_VCOL ? gq_hash(i + 0x500u) & 0xffffu : 0xffffffffu;
+            gq_vert(x + wx, y + wy, col, x, y, 0.0f);
+            gq_vert(x + 16.0f + wx, y + 16.0f + wy, col, x + 16.0f, y + 16.0f, 0.0f);
+        }
+        gq_prim(6u, 0);
+    } else {
+        const float u0 = linear ? (float)c->k / 16.0f - 0.5f : 0.0f;
+        gq_vert(u0, 0.0f, 0xffffffffu, 0.0f, 0.0f, 0.0f);
+        gq_vert(u0 + (linear ? 512.0f : n), n, 0xffffffffu, n, n, 0.0f);
+        gq_prim(6u, 0);
+    }
+    const int go_on = gq_submit(c->name);
+    uint32_t bad = 0, chan[4] = {0u, 0u, 0u, 0u}, listed = 0, next = 0, first[6] = {0u, 0u, 0u, 0u, 0u, 0u};
+    uint64_t digest = 0xcbf29ce484222325ull;
+    static const uint32_t field[4][4] = {{0x1fu, 0x7e0u, 0xf800u, 0u}, {0x1fu, 0x3e0u, 0x7c00u, 0x8000u},
+                                         {0xfu, 0xf0u, 0xf00u, 0xf000u}, {0xffu, 0xff00u, 0xff0000u, 0xff000000u}};
+    memset(s_gq_row, 0, sizeof(s_gq_row));
+    for (uint32_t y = 0; y < GQ_N && s_gq_out[4] <= GQ_WAIT_FREED; y++) {
+        for (uint32_t x = 0; x < GQ_N; x++) {
+            const uint32_t p = gq_read(c->psm, x, y), w = gq_want(c, x, y), diff = p ^ w;
+            digest = (digest ^ p) * 0x100000001b3ull;   /* FNV-1a over 32-bit words */
+            if (!diff) continue;
+            for (uint32_t i = 0; i < 4u; i++) chan[i] += (diff & field[c->psm][i]) != 0u;
+            if (bad < 2u) {
+                first[bad * 3u] = x | y << 16; first[bad * 3u + 1u] = p; first[bad * 3u + 2u] = w;
+            } else if (listed < 24u && y >= next) {
+                s_gq_row[listed * 3u] = x | y << 16; s_gq_row[listed * 3u + 1u] = p; s_gq_row[listed * 3u + 2u] = w;
+                listed++;
+                next = y + 11u;
+            }
+            bad++;
+        }
+    }
+    memcpy(&s_gq_out[6], chan, sizeof(chan));
+    s_gq_out[10] = (uint32_t)digest; s_gq_out[11] = (uint32_t)(digest >> 32);
+    memcpy(&s_gq_out[12], first, sizeof(first));
+    s_gq_out[18] = gq_read(c->psm, 0u, 0u); s_gq_out[19] = gq_read(c->psm, 255u, 255u);
+    hle_record(c->name, gq_status(), bad, s_gq_out, 20);
+    if (listed) {
+        snprintf(row, sizeof(row), "%s-bad", c->name);
+        hle_record(row, "PASS", listed, s_gq_row, listed * 3u);
+    }
+    for (uint32_t i = 0; i < 3u && bad; i++) {
+        uint32_t shift = 0;
+        if (!chan[i] || s_gq_raw_left < 16u) continue;
+        while (!(field[c->psm][i] >> shift & 1u)) shift++;
+        for (uint32_t r = 0; r < 16u; r++) {        /* four grid rows a record */
+            memset(s_gq_row, 0, sizeof(s_gq_row));
+            for (uint32_t j = 0; j < 256u; j++) {
+                const uint32_t p = (gq_read(c->psm, gq_edge[j % 64u], gq_edge[r * 4u + j / 64u]) & field[c->psm][i]) >> shift;
+                s_gq_row[j / 4u] |= p << (8u * (j % 4u));
+            }
+            snprintf(row, sizeof(row), "%s-%c%u", c->name, "rgb"[i], (unsigned int)r);
+            hle_record(row, "PASS", r, s_gq_row, 64);
+        }
+        s_gq_raw_left -= 16u;
+    }
+    return go_on;
+}
+
+#if PSP_ORACLE_CASE == GE_CASE_EXACT_FILTER || PSP_ORACLE_CASE == GE_CASE_EXACT_RASTER
+/* A raw cell's records after its list: `rows` rows of `cols` pixels from (0, y0), 64 pixels a record. */
+static int gq_raw(const char *name, uint32_t psm, uint32_t cols, uint32_t y0, uint32_t rows)
+{
+    static char row[40];
+    const int go_on = gq_submit(name);
+    hle_record(name, gq_status(), cols | rows << 16, s_gq_out, 8);
+    uint32_t n = 0, r = 0;
+    for (uint32_t y = y0; y < y0 + rows && s_gq_out[4] <= GQ_WAIT_FREED; y++) {
+        for (uint32_t x = 0; x < cols; x++) {
+            s_gq_row[n++] = gq_read(psm, x, y);
+            if (n < 64u) continue;
+            snprintf(row, sizeof(row), "%s-%u", name, (unsigned int)r);
+            hle_record(row, "PASS", r++, s_gq_row, n);
+            n = 0;
+        }
+    }
+    return go_on;
+}
+
+static void gq_clear(uint32_t rows)
+{
+    for (uint32_t y = 0; y < rows; y++) {
+        for (uint32_t x = 0; x < GQ_N; x++) gq_write(3u, x, y, 0u);
+    }
+    __asm__ volatile("sync" ::: "memory");
+}
+#endif
+
+/* A cell in the 8888 target with REPLACE/RGBA and nothing else on. */
+static struct gq_cell gq_plain(uint32_t pat)
+{
+    struct gq_cell c;
+    memset(&c, 0, sizeof(c));
+    c.pat = (uint8_t)pat; c.psm = 3u; c.texfmt = 3u; c.func = 11u;
+    return c;
+}
+
+#if PSP_ORACLE_CASE == GE_CASE_EXACT_BLEND
+static int gq_run(void)
+{
+    static const uint8_t alpha[5] = {1u, 64u, 127u, 128u, 254u};
+    int ok = 1;
+    for (uint32_t i = 0; i < 32u && ok; i++) {
+        struct gq_cell c = gq_plain(i < 16u ? GQ_SRC : GQ_DST);
+        c.blend = 1u;
+        c.sf = (uint8_t)(i < 16u ? i : 10u); c.df = (uint8_t)(i < 16u ? 10u : i - 16u);
+        if (i < 16u) c.fixa = 0x7f80c0u; else c.fixb = 0x7f80c0u;      /* the other FIX is 0: its product is 0 */
+        snprintf(c.name, sizeof(c.name), "%c-f%u", i < 16u ? 's' : 'd', (unsigned int)(i & 15u));
+        ok = gq_cell(&c);
+    }
+    for (uint32_t i = 0; i < 2u && ok; i++) {
+        struct gq_cell c = gq_plain(GQ_FIX);
+        c.blend = 1u; c.sf = 10u; c.df = 10u; c.k = (uint8_t)i;
+        snprintf(c.name, sizeof(c.name), "%c-fix", i ? 'd' : 's');
+        ok = gq_cell(&c);
+    }
+    for (uint32_t i = 0; i < 8u && ok; i++) {
+        struct gq_cell c = gq_plain(GQ_EQ);
+        c.blend = 1u; c.eq = (uint8_t)i; c.sf = 10u; c.df = 10u; c.fixa = 0xffffffu; c.fixb = 0xffffffu; c.k = 0x80u; c.m = 0x40u;
+        snprintf(c.name, sizeof(c.name), "eq-%u", (unsigned int)i);
+        ok = gq_cell(&c);
+    }
+    for (uint32_t i = 0; i < 25u && ok; i++) {      /* SA with 1-SA in three equations, 2SA with 1-2SA, DA with 1-DA */
+        static const uint8_t mode[5][3] = {{0, 2, 3}, {1, 2, 3}, {2, 2, 3}, {0, 6, 7}, {0, 4, 5}};
+        struct gq_cell c = gq_plain(GQ_EQ);
+        c.blend = 1u; c.eq = mode[i / 5u][0]; c.sf = mode[i / 5u][1]; c.df = mode[i / 5u][2];
+        c.k = alpha[i % 5u]; c.m = alpha[i % 5u];
+        snprintf(c.name, sizeof(c.name), "mix-%u%u%u-%u", (unsigned int)c.eq, (unsigned int)c.sf, (unsigned int)c.df,
+                 (unsigned int)c.k);
+        ok = gq_cell(&c);
+    }
+    return ok;
+}
+#endif
+
+#if PSP_ORACLE_CASE == GE_CASE_EXACT_TEXFUNC
+static int gq_run(void)
+{
+    static const uint32_t env[4] = {0x7f0100u, 0xfffe80u, 0x21c040u, 0x5533aau};
+    static const uint8_t decal[4][2] = {{0u, 1u}, {127u, 128u}, {64u, 254u}, {33u, 192u}};
+    int ok = 1;
+    for (uint32_t i = 0; i < 32u && ok; i++) {
+        struct gq_cell c = gq_plain(GQ_FUNC);
+        c.func = (uint8_t)((i & 7u) | (i >> 3 & 1u) << 3 | (i >> 4) << 4);
+        c.k = 0x5au; c.m = 0xc3u; c.env = 0xe0a030u;
+        snprintf(c.name, sizeof(c.name), "tf-%u%s%s", (unsigned int)(i & 7u), i & 8u ? "a" : "", i & 16u ? "x2" : "");
+        ok = gq_cell(&c);
+    }
+    for (uint32_t i = 0; i < 12u && ok; i++) {
+        struct gq_cell c = gq_plain(GQ_ALPHA);
+        c.func = (uint8_t)(i < 10u ? i / 2u | (i & 1u) << 3 : i == 10u ? 24u : 26u);
+        c.env = 0xffffffu; c.blend = 1u; c.sf = 2u; c.df = 10u;
+        snprintf(c.name, sizeof(c.name), "ta-%u%s%s", (unsigned int)(c.func & 7u), c.func & 8u ? "a" : "", c.func & 16u ? "x2" : "");
+        ok = gq_cell(&c);
+    }
+    for (uint32_t i = 0; i < 8u && ok; i++) {
+        struct gq_cell c = gq_plain(GQ_DECAL);
+        c.func = (uint8_t)(9u | (i & 1u) << 4); c.k = decal[i / 2u][0]; c.m = decal[i / 2u][1];
+        snprintf(c.name, sizeof(c.name), "dec-%u%s", (unsigned int)(i / 2u), i & 1u ? "x2" : "");
+        ok = gq_cell(&c);
+    }
+    for (uint32_t i = 0; i < 8u && ok; i++) {
+        struct gq_cell c = gq_plain(GQ_FUNC);
+        c.func = (uint8_t)(2u | (i & 1u) << 4); c.env = env[i / 2u]; c.k = 0xffu; c.m = 0xffu;
+        snprintf(c.name, sizeof(c.name), "env-%u%s", (unsigned int)(i / 2u), i & 1u ? "x2" : "");
+        ok = gq_cell(&c);
+    }
+    for (uint32_t i = 0; i < 5u && ok; i++) {       /* colour of the three formats, then the alpha of two, as colour */
+        struct gq_cell c = gq_plain(GQ_TEX16);
+        c.texfmt = (uint8_t)(i < 3u ? i : i - 2u);
+        if (i >= 3u) { c.func = 12u; c.blend = 1u; c.sf = 2u; c.df = 10u; }     /* ADD to white: 255 times alpha */
+        snprintf(c.name, sizeof(c.name), "tx-%u%s", (unsigned int)c.texfmt, i < 3u ? "" : "a");
+        ok = gq_cell(&c);
+    }
+    for (uint32_t i = 0; i < 3u && ok; i++) {
+        struct gq_cell c = gq_plain(GQ_VCOL);
+        c.texfmt = (uint8_t)i;
+        snprintf(c.name, sizeof(c.name), "vc-%u", (unsigned int)i);
+        ok = gq_cell(&c);
+    }
+    return ok;
+}
+#endif
+
+#if PSP_ORACLE_CASE == GE_CASE_EXACT_FILTER
+static int gq_run(void)
+{
+    static const float at[6] = {0.5f, 100.5f, 254.5f, 510.5f, 0.0f, 37.25f};
+    char name[20];
+    int ok = 1;
+    for (uint32_t i = 0; i < 16u && ok; i++) {
+        struct gq_cell c = gq_plain(GQ_LINEAR);
+        c.k = (uint8_t)i;
+        snprintf(c.name, sizeof(c.name), "lin-w%u", (unsigned int)i);
+        ok = gq_cell(&c);
+    }
+    for (uint32_t i = 0; i < 8u && ok; i++) {
+        struct gq_cell c = gq_plain(GQ_QUAD);
+        c.texfmt = (uint8_t)(3u - i / 2u); c.k = (uint8_t)i;
+        snprintf(c.name, sizeof(c.name), "quad-%u-%u", (unsigned int)c.texfmt, (unsigned int)(i & 1u));
+        ok = gq_cell(&c);
+    }
+    /* Texel (u, v): R = 255 on odd columns, G = u, B = 255 on odd rows and v / 2 on even ones. */
+    for (uint32_t y = 0; y < GQ_N; y++) {
+        for (uint32_t x = 0; x < 512u; x++) {
+            s_gq.tex[y * 512u + x] = gq_rgba(x & 1u ? 255u : 0u, x, y & 1u ? 255u : y >> 1, 255u);
+        }
+    }
+    /* Row 0: a sprite, row 1: a triangle strip, whose u runs one texel (sweep) or 1/16 texel round an edge (edge) in 256
+     * pixels; rows 2 and 3 the same backwards. */
+    for (uint32_t i = 0; i < 24u && ok; i++) {
+        const int edge = i >= 12u;
+        const float from = edge ? (float)((int)at[i % 6u] + 1) - 0.03125f : at[i % 6u], span = edge ? 0.0625f : 1.0f;
+        const int wrap = i % 12u >= 6u;
+        gq_clear(4u);
+        gq_begin(3u, 3u, 512u, 9u, edge ? 0u : 0x101u, 11u, 0u);
+        if (wrap) gq_w(0xc7u, 0);
+        for (uint32_t r = 0; r < 4u; r++) {
+            const uint32_t first = s_gq_v;
+            const float y = (float)r, a = r < 2u ? from : from + span, b = r < 2u ? from + span : from;
+            if (r & 1u) {
+                gq_vert(a, 6.5f, 0xffffffffu, 0.0f, y, 0.0f); gq_vert(b, 6.5f, 0xffffffffu, 256.0f, y, 0.0f);
+                gq_vert(a, 6.5f, 0xffffffffu, 0.0f, y + 1.0f, 0.0f); gq_vert(b, 6.5f, 0xffffffffu, 256.0f, y + 1.0f, 0.0f);
+                gq_prim(4u, first);
+            } else {
+                gq_vert(a, 6.5f, 0xffffffffu, 0.0f, y, 0.0f); gq_vert(b, 6.5f, 0xffffffffu, 256.0f, y + 1.0f, 0.0f);
+                gq_prim(6u, first);
+            }
+        }
+        snprintf(name, sizeof(name), "%s%s-%u", edge ? "edge" : "sweep", wrap ? "-rep" : "", (unsigned int)(i % 6u));
+        ok = gq_raw(name, 3u, 256u, 0u, 4u);
+    }
+    return ok;
+}
+#endif
+
+#if PSP_ORACLE_CASE == GE_CASE_EXACT_TARGET
+static int gq_run(void)
+{
+    static const char *const format[4] = {"565", "5551", "4444", "8888"};
+    static const uint8_t alpha[6] = {0u, 1u, 64u, 127u, 128u, 254u};
+    int ok = 1;
+    for (uint32_t i = 0; i < 16u && ok; i++) {      /* no dither, then three matrices, on each format */
+        struct gq_cell c = gq_plain(GQ_VALUE);
+        c.psm = (uint8_t)(i % 4u); c.dith = (uint8_t)(i / 4u);
+        if (c.dith) snprintf(c.name, sizeof(c.name), "dith-%s-%u", format[c.psm], (unsigned int)c.dith);
+        else snprintf(c.name, sizeof(c.name), "conv-%s", format[c.psm]);
+        ok = gq_cell(&c);
+    }
+    for (uint32_t i = 0; i < 6u && ok; i++) {
+        struct gq_cell c = gq_plain(GQ_OVER16);
+        c.psm = (uint8_t)(i % 3u); c.dith = (uint8_t)(1u + i / 3u); c.blend = 1u; c.sf = 2u; c.df = 3u; c.k = 0x60u;
+        snprintf(c.name, sizeof(c.name), "dbl-%s-%u", format[c.psm], (unsigned int)c.dith);
+        ok = gq_cell(&c);
+    }
+    for (uint32_t i = 0; i < 45u && ok; i++) {
+        struct gq_cell c = gq_plain(GQ_OVER16);
+        const uint32_t n = i % 15u;
+        c.psm = (uint8_t)(i / 15u); c.blend = 1u;
+        c.k = n < 6u ? alpha[n] : 0x80u;
+        c.sf = 2u; c.df = 3u;
+        if (n >= 6u && n < 11u) c.eq = (uint8_t)(n - 5u);                    /* equations 1 to 5 */
+        if (n == 11u) { c.sf = 4u; c.df = 5u; }                             /* DA, 1-DA */
+        if (n == 12u) { c.sf = 8u; c.df = 9u; }                             /* 2DA, 1-2DA */
+        if (n == 13u) { c.sf = 0u; c.df = 1u; }                             /* DC, 1-SC */
+        if (n == 14u) { c.sf = 10u; c.df = 10u; c.fixa = 0xffffffu; c.fixb = 0xffffffu; }
+        snprintf(c.name, sizeof(c.name), "t%s-%u%u%u-%u", format[c.psm], (unsigned int)c.eq, (unsigned int)c.sf,
+                 (unsigned int)c.df, (unsigned int)c.k);
+        ok = gq_cell(&c);
+    }
+    return ok;
+}
+#endif
+
+#if PSP_ORACLE_CASE == GE_CASE_EXACT_RASTER
+/* A quad from (x0, y0) to (x1, y1) as a strip, colour a on the left and b on the right. */
+static void gq_ramp(uint32_t a, uint32_t b, float x0, float y0, float x1, float y1, float za, float zb)
+{
+    const uint32_t first = s_gq_v;
+    gq_vert(0.0f, 0.0f, a, x0, y0, za); gq_vert(0.0f, 0.0f, b, x1, y0, zb);
+    gq_vert(0.0f, 0.0f, a, x0, y1, za); gq_vert(0.0f, 0.0f, b, x1, y1, zb);
+    gq_prim(4u, first);
+}
+
+static int gq_run(void)
+{
+    static const uint32_t fog[4] = {0xffff00u, 0x804001u, 0x7ffe80u, 0x000000u};
+    static const float step[4] = {0.0f, 100.0f, 254.0f, 255.0f};
+    static const float width[6] = {256.0f, 255.0f, 100.0f, 37.0f, 200.5f, 3.0f};
+    char name[20];
+    int ok = 1;
+    for (uint32_t i = 0; i < 4u && ok; i++) {
+        struct gq_cell c = gq_plain(GQ_FOG);
+        c.fog = fog[i];
+        snprintf(c.name, sizeof(c.name), "fog-%u", (unsigned int)i);
+        ok = gq_cell(&c);
+    }
+    /* White under black fog, 256 sprites of one column: the fog value times 256 runs from step - 1/2 in 1/256 steps. */
+    for (uint32_t i = 0; i < 4u && ok; i++) {
+        gq_clear(1u);
+        gq_begin(3u, 3u, 256u, 8u, 0u, 11u, 0u);
+        gq_w(0x1eu, 0);
+        gq_transform(0);
+        gq_w(0x1fu, 1); gq_w(0xcfu, 0); gq_w(0xcdu, 0); gq_wf(0xceu, 1.0f);
+        for (uint32_t x = 0; x < GQ_N; x++) {
+            const float z = (step[i] - 0.5f + (float)x / 256.0f) / 256.0f, x0 = (float)x / 128.0f - 1.0f;
+            gq_vert(0.0f, 0.0f, 0xffffffffu, x0, -1.0f, z);
+            gq_vert(0.0f, 0.0f, 0xffffffffu, x0 + 1.0f / 128.0f, -1.0f + 1.0f / 128.0f, z);
+        }
+        gq_prim(6u, 0);
+        snprintf(name, sizeof(name), "fogs-%u", (unsigned int)i);
+        ok = gq_raw(name, 3u, 256u, 0u, 1u);
+    }
+    /* Smooth shading along spans: R up, G down, B a short ramp; then a sloped line. Rows 2i. */
+    if (ok) {
+        gq_clear(16u);
+        gq_begin(3u, 3u, 256u, 8u, 0u, 11u, 0u);
+        gq_w(0x1eu, 0); gq_w(0x50u, 1);
+        for (uint32_t i = 0; i < 6u; i++) gq_ramp(0xff14ff00u, 0xff2800ffu, i == 4u ? 0.5f : 0.0f, (float)(2u * i), width[i], (float)(2u * i + 1u), 0.0f, 0.0f);
+        const uint32_t first = s_gq_v;
+        gq_vert(0.0f, 0.0f, 0xff14ff00u, 0.0f, 12.5f, 0.0f); gq_vert(0.0f, 0.0f, 0xff2800ffu, 200.0f, 12.5f, 0.0f);
+        gq_vert(0.0f, 0.0f, 0xff14ff00u, 0.0f, 13.5f, 0.0f); gq_vert(0.0f, 0.0f, 0xff2800ffu, 37.0f, 13.5f, 0.0f);
+        gq_prim(1u, first);
+        ok = gq_raw("gour-span", 3u, 256u, 0u, 14u);
+    }
+    for (uint32_t i = 0; i < 2u && ok; i++) {       /* one triangle in 64x64, its corners between pixels, wound both ways */
+        gq_clear(64u);
+        gq_begin(3u, 3u, 256u, 8u, 0u, 11u, 0u);
+        gq_w(0x1eu, 0); gq_w(0x50u, 1);
+        const float x[3] = {3.25f, 60.75f, 20.0f}, y[3] = {2.5f, 20.0f, 62.125f};
+        const uint32_t col[3] = {0xff0000ffu, 0xff00ff00u, 0xffff0000u};
+        for (uint32_t k = 0; k < 3u; k++) {
+            const uint32_t v = i ? 2u - k : k;
+            gq_vert(0.0f, 0.0f, col[v], x[v], y[v], 0.0f);
+        }
+        gq_prim(3u, 0);
+        snprintf(name, sizeof(name), "gour-tri%u", (unsigned int)i);
+        ok = gq_raw(name, 3u, 64u, 0u, 64u);
+    }
+    /* Transform mode with w = view z from 1 to 4 across the picture: is a colour interpolated over the screen or over w? */
+    if (ok) {
+        gq_clear(2u);
+        gq_begin(3u, 3u, 256u, 8u, 0u, 11u, 0u);
+        gq_w(0x1eu, 0); gq_w(0x50u, 1);
+        gq_transform(1);
+        const uint32_t a = 0xff14ff00u, b = 0xff2800ffu;
+        gq_vert(0.0f, 0.0f, a, -1.0f, -1.0f, 1.0f); gq_vert(0.0f, 0.0f, b, 4.0f, -4.0f, 4.0f);
+        gq_vert(0.0f, 0.0f, a, -1.0f, -0.984375f, 1.0f); gq_vert(0.0f, 0.0f, b, 4.0f, -3.9375f, 4.0f);
+        gq_prim(4u, 0);
+        ok = gq_raw("gourw", 3u, 256u, 0u, 1u);
+    }
+    /* A texture in perspective, nearest: R and G name the texel of a 256x256 texture, 64x64 pixels. */
+    for (uint32_t y = 0; y < GQ_N; y++) {
+        for (uint32_t x = 0; x < GQ_N; x++) s_gq.tex[y * GQ_N + x] = gq_rgba(x, y, 0u, 255u);
+    }
+    for (uint32_t i = 0; i < 2u && ok; i++) {
+        static const float w[2][4] = {{1.0f, 4.0f, 1.0f, 4.0f}, {1.0f, 2.5f, 3.0f, 1.25f}};
+        static const float px[4] = {0.0f, 64.0f, 0.0f, 64.0f}, py[4] = {0.0f, 0.0f, 64.0f, 64.0f};
+        gq_clear(64u);
+        gq_begin(3u, 3u, 256u, 8u, 0u, 11u, 0u);
+        gq_transform(1);
+        for (uint32_t k = 0; k < 4u; k++) {
+            const float z = w[i][k];
+            gq_vert(k & 1u ? 1.0f : 0.0f, k & 2u ? 1.0f : 0.0f, 0xffffffffu, (px[k] / 128.0f - 1.0f) * z, (py[k] / 128.0f - 1.0f) * z, z);
+        }
+        gq_prim(4u, 0);
+        snprintf(name, sizeof(name), "persp%u", (unsigned int)i);
+        ok = gq_raw(name, 3u, 64u, 0u, 64u);
+    }
+    return ok;
+}
+#endif
+
+static int hle_run(void)
+{
+    const uint32_t refusal = gs_scanout_refusal();
+    if (refusal != 0u) {
+        hle_record("skipped", "SKIP", refusal, NULL, 0);
+        return 1;
+    }
+    if (!gq_run()) hle_record("skipped", "SKIP", 0xffffffffu, NULL, 0);    /* the GE did not end a list */
+    return 1;
+}
+
+#endif /* GE_CASE_EXACT_* */
 
 /* ------------------------------------------------------------------------- */
 
