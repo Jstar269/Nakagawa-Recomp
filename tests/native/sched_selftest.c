@@ -2237,27 +2237,43 @@ static void test_a_run_nothing_can_wake_names_how_it_ends(void) {
 
 /* #5926: when every thread has an untimed wait, an enabled VBLANK handler of the game can still
  * ready one, so the run goes on for a fixed number of guest VBLANKs on which a handler ran and no
- * thread became ready; then it ends by name as before. The same on every clock the runtime counts.
+ * thread became ready; then it ends by name as before. The count starts when nothing else is ahead,
+ * and again each time a thread runs. The same on the turbo, the deterministic and the paced clock.
  * MUTANT: leave handler_can_wake out of unwakeable -- the first case ends as a deadlock.
- * MUTANT: drop the limit -- the case with a handler that does nothing never ends. */
-enum { VHW_HANDLER = 0x09331000u };
-static unsigned g_vhw_woken;
+ * MUTANT: drop the limit -- the case with a handler that does nothing never ends.
+ * MUTANT: let the count run while an alarm is ahead -- the alarm more than a second away ends its run
+ *   on the paced clock, and the handler gets fewer VBLANKs after the alarm on every clock.
+ * MUTANT: do not start the count again for a thread that the clock's jump made ready -- the handler
+ *   gets one VBLANK too few after a VBLANK wait on the turbo and the deterministic clock; with the
+ *   mutant above as well, the thread that slept 70 times ends in a deadlock there. */
+enum { VHW_TURBO, VHW_DETERMINISTIC, VHW_PACED, VHW_CLOCKS };
+enum { VHW_HANDLER = 0x09331000u, VHW_VBLANK_US = 16684u, VHW_SLEEPS = 70, VHW_SLEEP_US = 30000u };
+static unsigned g_vhw_woken, g_vhw_calls_at_alarm, g_vhw_calls_at_wait;
 static uint32_t g_vhw_alarm_us;
+static int g_vhw_alarm_tells_handler, g_vhw_sleeps, g_vhw_wait_vblank;
 static void vhw_body(CpuState *s) {
-    (void)s;
-    if (s_cur < 0) { s->r[2] = 0u; return; }   /* the alarm's handler: wakes nobody, no re-arm */
+    if (s_cur < 0) {   /* the alarm's handler: wakes nobody itself, no re-arm */
+        g_vhw_calls_at_alarm = g_test_handler_calls;
+        if (g_vhw_alarm_tells_handler) g_test_handler_wake_obj = END_OBJECT;
+        s->r[2] = 0u;
+        return;
+    }
     if (g_vhw_alarm_us) (void)sched_alarm_set(g_vhw_alarm_us, VHW_HANDLER + 0x10u, 0u);
+    for (int i = 0; i < g_vhw_sleeps; i++) sched_delay_current(VHW_SLEEP_US);
+    if (g_vhw_wait_vblank) (void)sched_wait_vblank_cb(1);
+    g_vhw_calls_at_wait = g_test_handler_calls;
     for (int i = 0; i < 3; i++) {
         sched_block_on(END_OBJECT);
         g_vhw_woken++;
     }
 }
 
-static int vhw_run(int det_clock, uint32_t handler, int wake_at) {
+static int vhw_run(int clock, uint32_t handler, int wake_at) {
     reset_sched();
-    s_det_clock = det_clock;
+    if (clock == VHW_PACED) begin_clock_fixture(1, 0u);
+    s_det_clock = clock == VHW_DETERMINISTIC;
     g_test_body = vhw_body;
-    g_vhw_woken = 0u;
+    g_vhw_woken = g_vhw_calls_at_alarm = 0u;
     g_test_vblank_handler = handler;
     g_test_handler_wake_at = wake_at;
     g_test_handler_wake_at_obj = END_OBJECT;
@@ -2268,39 +2284,68 @@ static int vhw_run(int det_clock, uint32_t handler, int wake_at) {
 }
 
 static void test_a_vblank_handler_may_still_wake_a_waiting_thread(void) {
-    for (int det = 0; det < 2; det++) {
-        int rc = vhw_run(det, VHW_HANDLER, 1);
+    for (int clock = 0; clock < VHW_CLOCKS; clock++) {
+        int rc = vhw_run(clock, VHW_HANDLER, 1);
         expect(rc == 0 && g_vhw_woken == 3u && sched_classify_end().kind == SCHED_END_THREADS_ENDED,
                "a thread only a VBLANK handler signals runs on each time, and the run ends clean");
-        rc = vhw_run(det, VHW_HANDLER, SCHED_IDLE_HANDLER_VBLANK_LIMIT - 1);
+        rc = vhw_run(clock, VHW_HANDLER, SCHED_IDLE_HANDLER_VBLANK_LIMIT - 1);
         expect(rc == 0 && g_vhw_woken == 3u,
                "a handler that signals just inside the limit wakes its thread, and each wake "
                "starts the count again");
 
-        rc = vhw_run(det, VHW_HANDLER, 0);
+        rc = vhw_run(clock, VHW_HANDLER, 0);
         const uint64_t end_us = s_vtime_us;
+        const unsigned calls = g_test_handler_calls;   /* paced: one pass at the start delivers two */
         expect(rc == SCHED_RUN_GUEST_DEADLOCK && g_vhw_woken == 0u &&
-                   g_test_handler_calls == SCHED_IDLE_HANDLER_VBLANK_LIMIT,
+                   (calls == SCHED_IDLE_HANDLER_VBLANK_LIMIT ||
+                    (clock == VHW_PACED && calls == SCHED_IDLE_HANDLER_VBLANK_LIMIT + 1u)),
                "a VBLANK handler that wakes nobody: a deadlock by name, after the limit");
-        rc = vhw_run(det, VHW_HANDLER, 0);
-        expect(rc == SCHED_RUN_GUEST_DEADLOCK && s_vtime_us == end_us &&
-                   g_test_handler_calls == SCHED_IDLE_HANDLER_VBLANK_LIMIT,
+        rc = vhw_run(clock, VHW_HANDLER, 0);
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && s_vtime_us == end_us && g_test_handler_calls == calls,
                "a second run ends at the same guest time, after the same VBLANKs");
 
         /* An alarm that readies nobody passes on the way: the handler still gets its VBLANKs, and
          * the run still ends when it wakes nobody either. */
-        g_vhw_alarm_us = 10u * 16684u;
-        rc = vhw_run(det, VHW_HANDLER, SCHED_IDLE_HANDLER_VBLANK_LIMIT - 1);
+        g_vhw_alarm_us = 10u * VHW_VBLANK_US;
+        rc = vhw_run(clock, VHW_HANDLER, SCHED_IDLE_HANDLER_VBLANK_LIMIT - 1);
         expect(rc == 0 && g_vhw_woken == 3u,
                "an alarm that wakes nobody does not end the run ahead of the VBLANK handler");
-        rc = vhw_run(det, VHW_HANDLER, 0);
+        rc = vhw_run(clock, VHW_HANDLER, 0);
+        const unsigned after_alarm = g_test_handler_calls - g_vhw_calls_at_alarm;
         expect(rc == SCHED_RUN_GUEST_DEADLOCK && g_vhw_woken == 0u &&
-                   g_test_handler_calls >= SCHED_IDLE_HANDLER_VBLANK_LIMIT &&
-                   g_test_handler_calls <= SCHED_IDLE_HANDLER_VBLANK_LIMIT + 1u,
-               "and does not add to the handler's limit (a pass can deliver two VBLANKs)");
+                   after_alarm >= SCHED_IDLE_HANDLER_VBLANK_LIMIT &&
+                   after_alarm <= SCHED_IDLE_HANDLER_VBLANK_LIMIT + 1u,
+               "the handler's limit starts when the alarm is over (a pass can deliver two VBLANKs)");
+
+        /* An alarm further away than the limit, which only tells the VBLANK handler to signal. */
+        g_vhw_alarm_us = 1500000u;
+        g_vhw_alarm_tells_handler = 1;
+        rc = vhw_run(clock, VHW_HANDLER, 1000);
+        expect(g_vhw_woken == 1u && s_vtime_us > g_vhw_alarm_us,
+               "a VBLANK handler still wakes a thread after an alarm more than a second away");
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK, "and the run ends by name when it signals no more");
+        g_vhw_alarm_tells_handler = 0;
         g_vhw_alarm_us = 0u;
 
-        rc = vhw_run(det, 0u, 0);
+        /* The clock's jump over a sleep makes the thread ready too: it ran, so the count is new. */
+        g_vhw_sleeps = VHW_SLEEPS;
+        rc = vhw_run(clock, VHW_HANDLER, 10);
+        expect(rc == 0 && g_vhw_woken == 3u,
+               "a thread that slept often still waits for the VBLANK handler with the whole limit");
+        g_vhw_sleeps = 0;
+
+        /* The jump to the VBLANK a thread waits for delivers it to the handler as well, before the
+         * thread runs: it is not one of the handler's limit. */
+        g_vhw_wait_vblank = 1;
+        g_vhw_alarm_us = 2000u;
+        rc = vhw_run(clock, VHW_HANDLER, 0);
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK &&
+                   g_test_handler_calls - g_vhw_calls_at_wait >= SCHED_IDLE_HANDLER_VBLANK_LIMIT,
+               "a VBLANK that readied a thread is not one of the handler's limit");
+        g_vhw_alarm_us = 0u;
+        g_vhw_wait_vblank = 0;
+
+        rc = vhw_run(clock, 0u, 0);
         expect(rc == SCHED_RUN_GUEST_DEADLOCK && s_vbl_count <= 2u,
                "with no enabled handler the deadlock ends the run at once, as before");
     }
@@ -2367,13 +2412,18 @@ static void test_a_suspended_thread_nothing_resumes_is_a_deadlock(void) {
 /* The idle rules of #4083 and #5926 together: a thread that is ready but suspended waits for a
  * resume, which a VBLANK or an alarm handler may make, the first within its limit.
  * MUTANT: count only the wait states in sched_classify_idle -- the suspended thread's run ends as a
- *   deadlock before a handler resumes it. */
+ *   deadlock before a handler resumes it.
+ * MUTANT: count only the wait states in sched_idle_wait -- the alarm runs at the next VBLANK, up to a
+ *   display period late. */
 enum { IRT_ROOT = 0x09350000u, IRT_SUSPENDED = 0x09350100u, IRT_ALARM = 0x09350200u,
        IRT_VBLANK_US = 16684u };
 static int g_irt_done, g_irt_alarms, g_irt_alarm_resumes;
+static uint32_t g_irt_alarm_us = 5u * IRT_VBLANK_US;
+static uint64_t g_irt_alarm_due, g_irt_alarm_ran;
 static void irt_suspended_body(CpuState *s) {
     if (s_cur < 0) {
         g_irt_alarms++;
+        g_irt_alarm_ran = s_vtime_us;
         if (g_irt_alarm_resumes) (void)sched_resume_thread(g_irt_uid);
         s->r[2] = 0u;
         return;
@@ -2382,11 +2432,13 @@ static void irt_suspended_body(CpuState *s) {
     g_irt_uid = sched_create_thread(IRT_SUSPENDED, 60, 0);
     sched_start_thread(g_irt_uid, 0, 0);
     (void)sched_suspend_thread(g_irt_uid);
-    if (g_irt_alarm_resumes) (void)sched_alarm_set(5u * IRT_VBLANK_US, IRT_ALARM, 0u);
+    g_irt_alarm_due = s_vtime_us + g_irt_alarm_us;
+    if (g_irt_alarm_resumes) (void)sched_alarm_set(g_irt_alarm_us, IRT_ALARM, 0u);
 }
-static int irt_run(int det, uint32_t handler, int resume_at) {
+static int irt_run(int clock, uint32_t handler, int resume_at) {
     reset_sched();
-    s_det_clock = det;
+    if (clock == VHW_PACED) begin_clock_fixture(1, 0u);
+    s_det_clock = clock == VHW_DETERMINISTIC;
     g_test_body = irt_suspended_body;
     g_irt_done = g_irt_alarms = 0;
     g_test_vblank_handler = handler;
@@ -2398,17 +2450,24 @@ static int irt_run(int det, uint32_t handler, int resume_at) {
 }
 
 static void test_a_handler_may_resume_a_suspended_thread(void) {
-    for (int det = 0; det < 2; det++) {
+    for (int clock = 0; clock < VHW_CLOCKS; clock++) {
         g_irt_alarm_resumes = 0;
-        int rc = irt_run(det, VHW_HANDLER, 3);
+        int rc = irt_run(clock, VHW_HANDLER, 3);
         expect(rc == 0 && g_irt_done, "a VBLANK handler may still resume the only thread left");
-        rc = irt_run(det, VHW_HANDLER, 0);
+        rc = irt_run(clock, VHW_HANDLER, 0);
         expect(rc == SCHED_RUN_GUEST_DEADLOCK && !g_irt_done &&
-                   g_test_handler_calls == SCHED_IDLE_HANDLER_VBLANK_LIMIT,
+                   g_test_handler_calls >= SCHED_IDLE_HANDLER_VBLANK_LIMIT &&
+                   g_test_handler_calls <= SCHED_IDLE_HANDLER_VBLANK_LIMIT + 1u,
                "a handler that resumes nobody: a deadlock by name, after the limit");
         g_irt_alarm_resumes = 1;
-        rc = irt_run(det, 0u, 0);
+        rc = irt_run(clock, 0u, 0);
         expect(rc == 0 && g_irt_alarms == 1 && g_irt_done, "and so may an alarm's handler");
+        g_irt_alarm_us = 5000u;   /* before the next VBLANK */
+        rc = irt_run(clock, 0u, 0);
+        expect(rc == 0 && g_irt_done && g_irt_alarm_ran >= g_irt_alarm_due &&
+                   g_irt_alarm_ran - g_irt_alarm_due <= (clock == VHW_TURBO ? 10000u : 1000u),
+               "which runs when it is due, within the turbo clock's slice, not at the next VBLANK");
+        g_irt_alarm_us = 5u * IRT_VBLANK_US;
         g_irt_alarm_resumes = 0;
     }
     reset_sched();

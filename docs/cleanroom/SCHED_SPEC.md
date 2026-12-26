@@ -244,8 +244,12 @@ decision, #4083: it used to end the run there).
 When every waiting thread has an untimed wait and only an enabled guest VBLANK handler could still
 ready one, the run goes on for up to 64 guest VBLANKs on which a handler ran and no thread became
 ready, then ends by name as without a handler (project decision, #5926).
+The count starts when nothing else is ahead: an alarm or a timer that wakes nobody may still have told
+the VBLANK handler to do so, however far away it was. It starts again whenever a thread runs, also one
+that a virtual clock's jump over its delay made ready (both project decision, #5926; no PSP measurement).
 A thread that is ready but suspended counts as waiting in both rules: a timer's or a VBLANK's handler
-may still resume it (project decision, #4083, #5926; no PSP measurement of a resume from a handler).
+may still resume it, and an alarm for it runs when it is due, not at the next VBLANK
+(project decision, #4083, #5926; no PSP measurement of a resume from a handler).
 
 ### 3.5 Sleep/wakeup banking and join
 

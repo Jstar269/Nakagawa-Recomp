@@ -1560,8 +1560,10 @@ int sr_vblank_subintr(uint32_t no, uint32_t *handler, uint32_t *arg);
 
 /* A guest VBLANK handler may ready a thread, so while one is enabled an idle run with no other wake
  * source goes on, for this many guest VBLANKs on which a handler ran and no thread became ready
- * (#5926). Then the run ends under the same name as without a handler: a handler that wakes nobody
- * must not turn a deadlock into an endless wait. The count is of guest VBLANKs, never of host time.
+ * (#5926). They count from the last moment a thread ran or another wake source was still ahead: that
+ * source's own handler may have told the VBLANK handler to wake somebody. Then the run ends under the
+ * same name as without a handler: a handler that wakes nobody must not turn a deadlock into an endless
+ * wait. The count is of guest VBLANKs, never of host time.
  * The bound is this runtime's, not the PSP's, where such a program would wait for ever. */
 #define SCHED_IDLE_HANDLER_VBLANK_LIMIT SCHED_IDLE_NO_PROGRESS_LIMIT
 
@@ -4080,9 +4082,10 @@ static void sched_idle_wait(void) {
     if (s_auto_load_running) (void)sched_auto_load_manual_requested();
     uint64_t soonest = (uint64_t)-1;
     uint64_t soonest_runnable = (uint64_t)-1;
-    int any_waiting = 0;
+    int any_waiting = 0;   /* a ready but suspended thread waits for a resume (sched_classify_idle) */
     for (int i = 0; i < s_ntcb; i++)
-        if (s_tcb[i].state == TH_WAIT_DELAY || s_tcb[i].state == TH_WAIT_OBJ) {
+        if (s_tcb[i].state == TH_READY && s_tcb[i].suspended) any_waiting = 1;
+        else if (s_tcb[i].state == TH_WAIT_DELAY || s_tcb[i].state == TH_WAIT_OBJ) {
             any_waiting = 1;
             if (s_tcb[i].wake < soonest) soonest = s_tcb[i].wake;
             if (!s_tcb[i].suspended && s_tcb[i].wake < soonest_runnable)
@@ -7013,7 +7016,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
     /* Idle no-progress accounting; see the guard in the idle path below. */
     uint64_t idle_vbl_mark = s_vbl_count;
     int idle_no_progress = 0;
-    uint32_t handler_vbl_mark = s_vbl_handler_count;   /* when a thread last ran */
+    uint32_t handler_vbl_mark = s_vbl_handler_count;   /* a thread ran, or more than a handler was ahead */
     if (sr_perf_enabled) sr_perf_sched_state(SR_PERF_SCHED_IDLE, 0u);
     for (;;) {
         if (s_guest_reset_requested) break;
@@ -7111,6 +7114,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
 
             /* The next pass steps the clock to the next VBLANK (sched_idle_wait) on every clock. */
             if (handler_only) continue;
+            handler_vbl_mark = s_vbl_handler_count;   /* its limit starts once nothing else is ahead */
 
             if (!s_pace_on) {                     /* turbo: jump the clock over the wait */
                 if (soonest == SCHED_WAIT_FOREVER && idle.vblank_can_wake) {
@@ -7126,7 +7130,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                     scheduler_service_pending();
                 /* A deadline reached need not ready anyone: a timer's handler that only counts,
                  * or a wait of a suspended thread (#4083). The next pass waits for what is still
-                 * ahead, gives an enabled VBLANK handler what is left of its limit (#5926), or
+                 * ahead, gives an enabled VBLANK handler its limit (#5926), or
                  * names the end when nothing is; each pass charges guest time. */
                 idx = pick_next();
                 if (idx < 0) continue;
@@ -7136,8 +7140,8 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
         } else {
             idle_no_progress = 0;
             idle_vbl_mark = s_vbl_count;
-            handler_vbl_mark = s_vbl_handler_count;
         }
+        handler_vbl_mark = s_vbl_handler_count;   /* a thread is ready, also when the jump made it so */
         /* The idle path above can deliver the VBLANK that latches a pause request
          * (the pause script, a presenter request) and ready that edge's waiter in
          * the same iteration. Rendezvous at the loop top before resuming anyone:
