@@ -3847,6 +3847,9 @@ void player_ui_nk_update_save_copy(PlayerUiNk *player, PlayerApp *app, bool runn
     if (!SDL_GetAtomicInt(&job->done) && running) return;
     if (job->thread) SDL_WaitThread(job->thread, NULL);
     player->save_copy_job = NULL;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    const int worker = (int)job->work.result; /* 5: the worker stopped by itself, before the end */
+#endif
     const PlayerSavesResult result =
         player_app_save_copy_finish(app, &job->work, SDL_GetAtomicInt(&job->cancel) == 0);
     /* DONE: the card stays, and main.c asks the host for the folder. */
@@ -3858,7 +3861,7 @@ void player_ui_nk_update_save_copy(PlayerUiNk *player, PlayerApp *app, bool runn
         if (result == PLAYER_SAVES_NOTHING) player->saves_status_kind = PLAYER_UI_NOTE_NEUTRAL;
     }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-    printf("[PLAYER_UI_TEST] save_copy prepared result=%d held=%d zip=%d\n", (int)result, held,
+    printf("[PLAYER_UI_TEST] save_copy prepared worker=%d result=%d held=%d zip=%d\n", worker, (int)result, held,
            job->work.copy.zip[0] && nk_platform_file_exists(job->work.copy.zip));
 #endif
     free(job);

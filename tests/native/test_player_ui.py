@@ -5092,7 +5092,7 @@ class NativePlayerUiTests(unittest.TestCase):
         """The Retroid run: a 500 MiB save held the window for about 8 seconds before the folder
         picker opened, without a word. Failing before: the page showed nothing meanwhile."""
         stdout, frames, _ = self.save_copy_run(900, "WAIT_MS=600", "WAIT_MS=900")
-        during, _, after = stdout.partition("[PLAYER_UI_TEST] save_copy prepared result=0 held=1 zip=1")
+        during, _, after = stdout.partition("[PLAYER_UI_TEST] save_copy prepared worker=0 result=0 held=1 zip=1")
         self.assertTrue(after, stdout)
         self.assertIn("Copying your saves", during)
         self.assertGreaterEqual(
@@ -5109,7 +5109,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 stdout, frames, _ = self.save_copy_run(60000, *events)
                 self.assertLess(time.monotonic() - started, 40.0)
                 held = int(name != "the window closes")
-                self.assertIn(f"[PLAYER_UI_TEST] save_copy prepared result=5 held={held} zip=0", stdout)
+                self.assertIn(f"[PLAYER_UI_TEST] save_copy prepared worker=5 result=5 held={held} zip=0", stdout)
                 self.assertNotIn("SAVE_COPY:", stdout, "no folder was asked for")
                 self.assertEqual(int(frames[-1]["next_route"]), 8, "the Saves page stays")
 
