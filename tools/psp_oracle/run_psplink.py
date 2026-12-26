@@ -335,6 +335,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     # Stopping them earlier would leave the media modules loaded.
     "hle-mpeg-lifecycle": 90,
     "hle-psmf-player": 120,
+    "hle-mpeg-ycbcr": 120,
 }
 
 

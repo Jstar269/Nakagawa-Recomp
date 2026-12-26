@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213, 260, 261},
+                         | {204, 206, 207, 208, 209, 213, 260, 261, 262},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -7405,6 +7405,9 @@ class HleMeasureProbeTests(unittest.TestCase):
          "HLE_CASE_MPEG_LIFECYCLE", "PSP-HLE-MPEG-LIFECYCLE-001"),
         ("hle-psmf-player", 261, "hle_psmf_player", None,
          "HLE_CASE_PSMF_PLAYER", "PSP-HLE-PSMF-PLAYER-001"),
+        # #302: case 151's cells with a fixed list of rows.
+        ("hle-mpeg-ycbcr", 262, "hle_mpeg_ycbcr", None,
+         "HLE_CASE_MPEG_YCBCR", "PSP-MPEG-YCBCR-001"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -7630,7 +7633,7 @@ class HleMeasureProbeTests(unittest.TestCase):
         "sceIoLseekAsync", "sceIoLseek32Async",
         # hle-hprm-keys: the random-number pair, the matrix read and the power tick.
         "sceKernelUtilsMt19937Init", "sceKernelUtilsMt19937UInt", "sceGeGetMtx", "scePowerTick",
-        # hle-mpeg-lifecycle and hle-psmf-player: the media module loads and the cache flush before
+        # hle-mpeg-lifecycle, hle-psmf-player and hle-mpeg-ycbcr: the media module loads and the cache flush before
         # a stub is read.
         "sceUtilityLoadAvModule", "sceUtilityUnloadAvModule", "sceUtilityLoadModule",
         "sceUtilityUnloadModule", "sceKernelDcacheWritebackInvalidateAll",
@@ -17930,11 +17933,15 @@ class HleHprmKeysProbeTests(unittest.TestCase):
 
 
 class HleMovieProbeTests(unittest.TestCase):
-    """CASE=hle-mpeg-lifecycle (260) and hle-psmf-player (261) in probe_hle_measure.c (#6094)."""
+    """CASE=hle-mpeg-lifecycle (260), hle-psmf-player (261) and hle-mpeg-ycbcr (262) in
+    probe_hle_measure.c (#6094, #302)."""
 
     shared: ClassVar[str]
     mpeg: ClassVar[str]
     player: ClassVar[str]
+    ycbcr: ClassVar[str]
+    probe: ClassVar[str]
+    makefile: ClassVar[str]
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -17943,7 +17950,9 @@ class HleMovieProbeTests(unittest.TestCase):
         cls.makefile = (fixture / "Makefile").read_text(encoding="utf-8")
         shared = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || ")
         mpeg = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE\n", shared)
-        player = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER\n", mpeg)
+        ycbcr = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR\n\n", mpeg)
+        player = cls.probe.index("#if PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER\n\n", ycbcr)
+        cls.ycbcr = _c_code(cls.probe[ycbcr:cls.probe.index("#endif /* HLE_CASE_MPEG_YCBCR */", ycbcr)])
         cls.shared = _c_code(cls.probe[shared:mpeg])
         cls.mpeg = _c_code(cls.probe[mpeg:cls.probe.index("#endif /* HLE_CASE_MPEG_LIFECYCLE */", mpeg)])
         cls.player = _c_code(cls.probe[player:cls.probe.index("#endif /* HLE_CASE_PSMF_PLAYER */", player)])
@@ -17966,13 +17975,38 @@ class HleMovieProbeTests(unittest.TestCase):
         self.assertEqual(call.count("timeout = MV_CALL_LIMIT_US;"), 2)
         self.assertLess(call.index("if (s_mv_blocked)"), call.index("sceKernelCreateThread("))
         self.assertLess(call.index("hle_step(step)"), call.index("sceKernelStartThread("))
-        for section in (self.mpeg, self.player):
+        for section in (self.mpeg, self.player, self.ycbcr):
             for name, body in _c_function_bodies(section).items():
                 if re.search(r"\bnk(?:Mpeg|Player)[A-Za-z]+\(", body):
                     self.assertRegex(section, rf"static uint32_t {name}\(const uint32_t \*a\)", name)
 
+    def test_the_ycbcr_rows_are_the_runs_in_order(self) -> None:
+        bodies = _c_function_bodies(self.ycbcr)
+        ranges = re.findall(r'\{"(yc-csc-[a-z0-9-]+)", -?\d', self.ycbcr)
+        sizes = re.findall(r'"(yc-qsize-[a-z0-9]+)"', bodies["yc_sizes"])
+        names = ("5650", "5551", "4444", "8888")
+        formats = [row for name in names for row in (f"yc-format-{name}", f"yc-csc-{name}")]
+        rows: list[str] = []
+        for source in (bodies["hle_run"].split("yc_mode_one();")[0], bodies["yc_mode_one"], bodies["hle_run"].split("yc_mode_one();")[1]):
+            source = re.sub(r'"yc-(?:csc|format)-(?:5650|5551|4444|8888)"', "", source).replace("yc_convert(formats[f]", '"FORMATS"')
+            source = source.replace("yc_sizes();", '"SIZES"').replace("yc_convert(r->case_id", '"RANGES"')
+            for name in re.findall(r'"(yc-[a-z0-9-]+|SIZES|RANGES|FORMATS)"', source):
+                more = {"SIZES": sizes, "RANGES": ranges, "FORMATS": formats}.get(name, [name])
+                rows += [row for row in more if row not in rows]
+        self.assertEqual((*rows, "hle-mpeg-ycbcr-done"), CAMPAIGN_PROBE_CASES["hle-mpeg-ycbcr"][0].ordered_cases)
+
+    def test_mode_three_decodes_once_and_reads_no_file(self) -> None:
+        """Its second decode never returned on three boots, and the run then could not count."""
+        run = _c_function_bodies(self.ycbcr)["hle_run"]
+        self.assertEqual(re.findall(r'yc_decode\("(yc-m[23]-[a-z0-9-]+)"', run),
+                         ["yc-m2-decode-1", "yc-m2-decode-2", "yc-m3-decode-1"])
+        self.assertNotRegex(run.split('"yc-m3-decode-1"')[1], r"yc_(?:stop|convert|decode)\(")
+        self.assertNotIn("sceIo", self.ycbcr)
+
     def test_no_game_module_is_named(self) -> None:
-        self.assertNotRegex(self.shared + self.player, r"disc0:|\.prx")
+        self.assertEqual(re.findall(r"[a-z]+0:[^\"]*", self.player),
+                         ["host0:/nk_probe_movie.pmf", "disc0:", "disc0:", "host0:/nk_probe_no_movie.pmf"])
+        self.assertNotIn(".prx", self.shared + self.player)
         self.assertNotRegex(self.makefile, r"(?m)^PSMF_(?:PLAYER|LIB)_PATH\s*[:?]?=")
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
@@ -17982,12 +18016,20 @@ class HleMovieProbeTests(unittest.TestCase):
             program = Path(tmp) / "movie"
             Path(tmp, "movie.c").write_text(
                 "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n" + source +
-                "int main(void) { mv_build_movie(); return fwrite(s_mv_movie, 1, sizeof(s_mv_movie), stdout) != sizeof(s_mv_movie); }\n",
+                "int main(int argc, char **argv) { (void)argv; mv_build_movie(argc > 1); "
+                "return fwrite(s_mv_movie, 1, sizeof(s_mv_movie), stdout) != sizeof(s_mv_movie); }\n",
                 encoding="utf-8")
             subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-o", str(program),
                             str(Path(tmp) / "movie.c")], check=True)
-            movie = subprocess.run([str(program)], stdout=subprocess.PIPE, check=True, timeout=60).stdout
+            for arguments in ((), ("plain",)):
+                with self.subTest(movie=arguments):
+                    self._check_movie(subprocess.run([str(program), *arguments], stdout=subprocess.PIPE, check=True,
+                                                     timeout=60).stdout, plain=bool(arguments))
+
+    def _check_movie(self, movie: bytes, *, plain: bool) -> None:
         self.assertEqual(len(movie), 61 * 2048)
+        # The first row of the first block of plain samples, whole in the first picture.
+        self.assertEqual(bytes(40 + 4 * x for x in range(16)) in movie[2048:4096], plain)
         self.assertEqual(movie[:16], b"PSMF0012" + (2048).to_bytes(4, "big") + (60 * 2048).to_bytes(4, "big"))
         self.assertEqual(movie[0x80:0x83], b"\x00\x01\xe0")
         for number in range(60):
@@ -23713,6 +23755,7 @@ class Record20261015Tests(unittest.TestCase):
         mpeg = self.rows["PSP-MPEG-YCBCR-001"]
         self.assertEqual(mpeg["hardware_evidence"], "NOT_RUN")
         self.assertIn("2026-11-12 boot 202", mpeg["evidence_note"])
+        self.assertEqual(mpeg["diagnostic_case_ids"], ["mpeg-ycbcr", "hle-mpeg-ycbcr"])
 
     def test_the_std_handles_xmb_reread_names_the_launch_context(self) -> None:
         """#341, #2397: the 2026-11-17 XMB launch under ARK-5 5.2.0 read the close value of the

@@ -2149,6 +2149,29 @@ _register_campaign_probe(
     "hle-psmf-player", "PSP-HLE-PSMF-PLAYER-001", HLE_PSMF_PLAYER_ROWS,
 )
 
+# hle-mpeg-ycbcr (262, probe_hle_measure.c): case 151's YCbCr cells (#302) in a form a run can count
+# with: this fixed list, PASS once a cell's call ran, and one decode in mode 3.
+HLE_MPEG_YCBCR_ROWS = (
+    ("yc-load", 4), ("yc-init", 0), ("yc-memory", 2), ("yc-m1-open", 7),
+    *((f"yc-qsize-m{mode}", 18) for mode in ("1", "0", "2", "3", "4", "neg")),
+    ("yc-m1-init", 2), ("yc-m1-after-init", 19), ("yc-m1-decode-1", 4), ("yc-m1-decode-2", 4), ("yc-m1-decode-3", 4),
+    ("yc-m1-picture", 19), ("yc-detail", 16),
+    *((f"yc-csc-{name}", 8) for name in (
+        "full", "planes80", "head0", "swap02", "sub", "x-odd", "x16", "w-odd", "wide", "tall", "neg", "empty", "fw480",
+        "fw256", "sub-y0", "sub-y1", "sub-y32", "sub-y160", "sub-y161", "sub-y200", "sub-yneg", "sub-h-odd", "y16-hrest",
+        "y16-hfull")),
+    *(row for name in ("5650", "5551", "4444", "8888") for row in ((f"yc-format-{name}", 0), (f"yc-csc-{name}", 8))),
+    ("yc-m1-stop", 1), ("yc-direct-1", 4), ("yc-direct-2", 4), ("yc-direct-picture", 5), ("yc-direct-stop", 1),
+    ("yc-m1-close", 4),
+    ("yc-m2-open", 7), ("yc-m2-init", 2), ("yc-m2-after-init", 19), ("yc-m2-decode-1", 4), ("yc-m2-decode-2", 4),
+    ("yc-m2-picture", 19), ("yc-m2-csc", 8), ("yc-m2-stop", 1), ("yc-m2-close", 4),
+    ("yc-m3-open", 7), ("yc-m3-init", 2), ("yc-m3-after-init", 19), ("yc-m3-decode-1", 4), ("yc-m3-picture", 19),
+    ("yc-m3-close", 4), ("yc-finish", 0), ("yc-unload", 2),
+)
+_register_campaign_probe(
+    "hle-mpeg-ycbcr", "PSP-MPEG-YCBCR-001", HLE_MPEG_YCBCR_ROWS,
+)
+
 # hle-utility-attended-netconf, -sharing and -gamedata (189-191, probe_hle_measure.c): #1386's
 # ATTENDED runs, one dialog type per launch. A person at the console dismisses the dialog by hand,
 # so the run can reach FINISHED, which no unattended run did (boots 204, 206 and 211 each stuck
@@ -4296,7 +4319,7 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     "hle-savedata-nodata",
     "hle-io-trunc",
     # The movie cases: SKIP where a library is not there or a call before did not return.
-    "hle-mpeg-lifecycle", "hle-psmf-player",
+    "hle-mpeg-lifecycle", "hle-psmf-player", "hle-mpeg-ycbcr",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,
     # a pool or the second thread was not obtained.
     "safe-scalar",

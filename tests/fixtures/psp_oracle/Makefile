@@ -292,6 +292,10 @@ CASE_ID = 260
 # such library; PSMF_PLAYER_PATH and PSMF_LIB_PATH name the operator's own module files.
 else ifeq ($(CASE),hle-psmf-player)
 CASE_ID = 261
+# 262: #302's YCbCr, colour conversion and decode-detail cells of case 151 on the project's own movie, with a
+# fixed list of rows and one decode in mode 3 (probe_hle_measure.c, PSP-MPEG-YCBCR-001).
+else ifeq ($(CASE),hle-mpeg-ycbcr)
+CASE_ID = 262
 # 106-108: the HLE issue cells (probe_hle_issues.c). 106 is the #356 model-getter and
 # #326 vrnd carry / vscmp batch; 107 the #325 interrupt and timer delivery cells; 108 the
 # #326 VFPU form words (vh2f, vuc2i, vsocp, vwbn, vrndf1/2).
@@ -741,6 +745,9 @@ TARGET = $(BUILD_DIR)/hle_savedata_nodata
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
 else ifeq ($(CASE),hle-mpeg-lifecycle)
 TARGET = $(BUILD_DIR)/hle_mpeg_lifecycle
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),hle-mpeg-ycbcr)
+TARGET = $(BUILD_DIR)/hle_mpeg_ycbcr
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-psmf-player)
 TARGET = $(BUILD_DIR)/hle_psmf_player
@@ -1207,15 +1214,24 @@ LIBS += -lpsputility
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpeg=0x682A619B,0x874624D6,0xD7A29F46,0x37295ED8,0x13407F13,0xC132E22F,0xD8C5F121,0x606A4649
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser
 endif
+ifeq ($(CASE),hle-mpeg-ycbcr)
+LIBS += -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceMpeg=0x682A619B,0x874624D6,0xD7A29F46,0x37295ED8,0x13407F13,0xC132E22F,0xD8C5F121,0x606A4649,0xB240A59E,0xB5F6DC87,0x21FF80E4,0x611E9E11,0x42560F23,0x591A4AA2,0xA780CF7E,0xCEB870B1,0x167AFD9E,0xFE246728,0xA11C7026,0x0E3C2E9D,0x740FCCD1,0x0F6C18D7,0x211A057C,0x67179B1B,0xF0EB1125,0xF2930C9C,0x31BD0272
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser
+endif
 ifeq ($(CASE),hle-psmf-player)
 LIBS += -lpsputility
 USER_MODE_IMPORT_GATE_ARGS += --exact-library scePsmfPlayer=0x235D8787,0x9B71A274,0x58B83577,0x2D0E4E0A,0x1E57A8E7,0x95A84EE5,0xA0B8CA55,0xF8EF08A6,0x3EA82A4B,0x1078C008,0x2BEB1569,0xE792CD94,0x46F61F8B
-USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg --forbid-library sceUmdUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg
+# The operator's own module file: with one named, the drive can be started for a file on the disc.
 ifneq ($(strip $(PSMF_PLAYER_PATH)),)
-CFLAGS += -DPSMF_PLAYER_PATH=$(PSMF_PLAYER_PATH)
+CFLAGS += '-DPSMF_PLAYER_PATH="$(PSMF_PLAYER_PATH)"'
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUmdUser=0x46EBB729,0xC6183D47,0x56202973
+else
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceUmdUser
 endif
 ifneq ($(strip $(PSMF_LIB_PATH)),)
-CFLAGS += -DPSMF_LIB_PATH=$(PSMF_LIB_PATH)
+CFLAGS += '-DPSMF_LIB_PATH="$(PSMF_LIB_PATH)"'
 endif
 endif
 # hle-utility-none: GetStatus, Update and ShutdownStart of five dialogs and no InitStart, so no

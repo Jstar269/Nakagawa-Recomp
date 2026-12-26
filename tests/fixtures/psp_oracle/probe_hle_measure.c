@@ -111,6 +111,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_NICKNAME_LIMIT 164
 #define HLE_CASE_MPEG_LIFECYCLE 260
 #define HLE_CASE_PSMF_PLAYER 261
+#define HLE_CASE_MPEG_YCBCR 262
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -260,6 +261,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-psmf-player"
 #define HLE_TEST_ID "PSP-HLE-PSMF-PLAYER-001"
 #define HLE_LOG "host0:/hle_psmf_player_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
+#define HLE_CAMPAIGN_ID "hle-mpeg-ycbcr"
+#define HLE_TEST_ID "PSP-MPEG-YCBCR-001"
+#define HLE_LOG "host0:/hle_mpeg_ycbcr_log.txt"
 #else
 #error probe_hle_measure.c has no family for this PSP_ORACLE_CASE
 #endif
@@ -8437,12 +8442,12 @@ static int hle_run(void)
 #endif /* HLE_CASE_IO_TRUNC */
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER || PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
 
 /* #6094: the movie calls. hle-mpeg-lifecycle (260) asks sceMpegInit and sceMpegFinish: twice, in the
    wrong order, with a live handle and before the first Init of a freshly loaded library.
    hle-psmf-player (261) walks one scePsmfPlayer from Create to Delete and reads its status after
-   every call.
+   every call. hle-mpeg-ycbcr (262) is described at its own section.
 
    scePsmfPlayer is an SDK library that games carry on their own disc; no PSPSDK header names a
    console module that exports it. The case therefore first asks which utility module, if any, brings
@@ -8450,8 +8455,8 @@ static int hle_run(void)
    the scePsmf library it uses) name a module file to load instead. Neither has a default: what they
    name is the operator's own, never part of this repository.
 
-   The movie is built in RAM by mv_build_movie: 480x272 AVC pictures of one grey, in a PSMF of the
-   project's own making. It is written to host0 and removed again.
+   The movie is built in RAM by mv_build_movie: 480x272 AVC pictures, for 261 of one grey, in a PSMF of
+   the project's own making. 261 writes it to host0 and removes it again.
 
    Every library call runs in a helper thread that the main thread waits for with a bound. A call that
    does not return is recorded TIMEOUT; the library is then in an unknown state, so no further call is
@@ -8461,15 +8466,15 @@ static int hle_run(void)
 #include <psputility_avmodules.h>
 #include <psputility_modules.h>
 
-#define MV_STR2(x) #x
-#define MV_STR(x) MV_STR2(x)
 /* The layout of PSPSDK's pspimport.s IMPORT_START and IMPORT_FUNC. */
-#define MV_LIBRARY(tag, name)                                                                     \
+/* The word is 0x00090000 for a weak import and 0x40010000, as in the PSPSDK, for a resident library. */
+#define MV_LIBRARY(tag, name) MV_LIBRARY_AS(tag, name, "0x00090000")
+#define MV_LIBRARY_AS(tag, name, word)                                                            \
     ".set push\n\t.set noreorder\n\t"                                                             \
     ".section .rodata.sceResident, \"a\"\n\t.word 0\n__stub_modulestr_" tag ":\n\t"               \
     ".asciz \"" name "\"\n\t.align 2\n\t"                                                         \
     ".section .lib.stub, \"a\", @progbits\n\t.global __stub_module_" tag "\n__stub_module_" tag ":\n\t" \
-    ".word __stub_modulestr_" tag "\n\t.word 0x00090000\n\t.word 0x5\n\t"                         \
+    ".word __stub_modulestr_" tag "\n\t.word " word "\n\t.word 0x5\n\t"                         \
     ".word __executable_start\n\t.word __executable_start\n\t.set pop\n\t"
 #define MV_STUB(tag, nid, name)                                                                   \
     ".set push\n\t.set noreorder\n\t.section .sceStub.text, \"ax\", @progbits\n\t"                \
@@ -8569,7 +8574,31 @@ static uint32_t mv_linked(const void *function, uint32_t nid)
     return 2u;
 }
 
-/* sceMpeg: both cases load it; only 260 calls it. */
+/* sceMpeg: every case loads it; 260 and 262 call it, 262 with the calls below the first eight. */
+#if PSP_ORACLE_CASE != HLE_CASE_MPEG_YCBCR
+#define MV_MORE_STUBS
+#else
+#define MV_MORE_STUBS \
+        MV_STUB("mv_sceMpeg", 0xB240A59E, nkMpegRingbufferPut) \
+        MV_STUB("mv_sceMpeg", 0xB5F6DC87, nkMpegRingbufferAvailableSize) \
+        MV_STUB("mv_sceMpeg", 0x21FF80E4, nkMpegQueryStreamOffset) \
+        MV_STUB("mv_sceMpeg", 0x611E9E11, nkMpegQueryStreamSize) \
+        MV_STUB("mv_sceMpeg", 0x42560F23, nkMpegRegistStream) \
+        MV_STUB("mv_sceMpeg", 0x591A4AA2, nkMpegUnRegistStream) \
+        MV_STUB("mv_sceMpeg", 0xA780CF7E, nkMpegMallocAvcEsBuf) \
+        MV_STUB("mv_sceMpeg", 0xCEB870B1, nkMpegFreeAvcEsBuf) \
+        MV_STUB("mv_sceMpeg", 0x167AFD9E, nkMpegInitAu) \
+        MV_STUB("mv_sceMpeg", 0xFE246728, nkMpegGetAvcAu) \
+        MV_STUB("mv_sceMpeg", 0xA11C7026, nkMpegAvcDecodeMode) \
+        MV_STUB("mv_sceMpeg", 0x0E3C2E9D, nkMpegAvcDecode) \
+        MV_STUB("mv_sceMpeg", 0x740FCCD1, nkMpegAvcDecodeStop) \
+        MV_STUB("mv_sceMpeg", 0x0F6C18D7, nkMpegAvcDecodeDetail) \
+        MV_STUB("mv_sceMpeg", 0x211A057C, nkMpegAvcQueryYCbCrSize) \
+        MV_STUB("mv_sceMpeg", 0x67179B1B, nkMpegAvcInitYCbCr) \
+        MV_STUB("mv_sceMpeg", 0xF0EB1125, nkMpegAvcDecodeYCbCr) \
+        MV_STUB("mv_sceMpeg", 0xF2930C9C, nkMpegAvcDecodeStopYCbCr) \
+        MV_STUB("mv_sceMpeg", 0x31BD0272, nkMpegAvcCsc)
+#endif
 __asm__(MV_LIBRARY("mv_sceMpeg", "sceMpeg")
         MV_STUB("mv_sceMpeg", 0x682A619B, nkMpegInit)
         MV_STUB("mv_sceMpeg", 0x874624D6, nkMpegFinish)
@@ -8579,6 +8608,7 @@ __asm__(MV_LIBRARY("mv_sceMpeg", "sceMpeg")
         MV_STUB("mv_sceMpeg", 0xC132E22F, nkMpegQueryMemSize)
         MV_STUB("mv_sceMpeg", 0xD8C5F121, nkMpegCreate)
         MV_STUB("mv_sceMpeg", 0x606A4649, nkMpegDelete)
+        MV_MORE_STUBS
         ".text\n");
 uint32_t nkMpegInit(void);
 
@@ -8605,6 +8635,246 @@ static void mv_unload_mpeg(const char *case_id)
     out[1] = mv_call(NULL, mv_unload_av, PSP_AV_MODULE_AVCODEC, 0, 0, 0, 0, 0, 0);
     mv_row(case_id, 1, out[0], out, 2);
 }
+
+#if PSP_ORACLE_CASE != HLE_CASE_MPEG_LIFECYCLE
+/* PP_MOVIE_BEGIN: plain C, also built on the host by tools/test_psp_oracle.py. */
+#define MV_PACK 2048u
+#define MV_PICTURES 60u
+#define MV_FIRST_PTS 90000u
+#define MV_PICTURE_PTS 3003u
+#define MV_MOVIE_BYTES (MV_PACK * (1u + MV_PICTURES))
+static uint8_t s_mv_movie[MV_MOVIE_BYTES] __attribute__((aligned(64)));
+
+typedef struct MvBits {
+    uint8_t *to;
+    uint32_t used;    /* bytes written */
+    uint32_t held;    /* bits not written yet */
+    uint32_t count;
+    uint32_t zeros;   /* zero bytes in a row, for the emulation prevention byte */
+} MvBits;
+
+static void mv_byte(MvBits *b, uint8_t value)
+{
+    if (b->zeros >= 2u && value <= 3u) {
+        b->to[b->used++] = 3u;
+        b->zeros = 0u;
+    }
+    b->to[b->used++] = value;
+    b->zeros = value ? 0u : b->zeros + 1u;
+}
+
+static void mv_bits(MvBits *b, uint32_t value, uint32_t count)
+{
+    for (; count > 0u; count--) {
+        b->held = (b->held << 1) | ((value >> (count - 1u)) & 1u);
+        if (++b->count == 8u) {
+            mv_byte(b, (uint8_t)b->held);
+            b->held = b->count = 0u;
+        }
+    }
+}
+
+static void mv_ue(MvBits *b, uint32_t value)
+{
+    uint32_t length = 0u;
+    for (; ((value + 1u) >> (length + 1u)) != 0u; length++) {
+    }
+    mv_bits(b, 0u, length);
+    mv_bits(b, value + 1u, length + 1u);
+}
+
+static void mv_unit(MvBits *b, uint8_t header)
+{
+    static const uint8_t start[4] = {0, 0, 0, 1};
+    memcpy(b->to + b->used, start, sizeof(start));
+    b->used += sizeof(start);
+    b->zeros = 0u;
+    mv_byte(b, header);
+}
+
+static void mv_end_unit(MvBits *b)
+{
+    mv_bits(b, 1u, 1u);
+    for (; b->count != 0u;) {
+        mv_bits(b, 0u, 1u);
+    }
+}
+
+/* The three macroblocks of plain samples in a picture with colour: which one (1 to 3) is at (x, y), or 0. */
+static uint32_t mv_plain_block(uint32_t x, uint32_t y)
+{
+    return x == 0u && y == 0u ? 1u : x == 1u && y == 1u ? 2u : x == 6u && y == 6u ? 3u : 0u;
+}
+
+/* Its samples: a luma ramp that moves up by one with each picture, and one colour. */
+static uint8_t mv_plain_luma(uint32_t x, uint32_t y, uint32_t number)
+{
+    return (uint8_t)(40u + 4u * x + 6u * y + (number & 7u));
+}
+
+static void mv_plain_samples(MvBits *b, uint32_t block, uint32_t number)
+{
+    static const uint8_t colour[3][2] = {{90, 200}, {170, 90}, {110, 60}};
+    for (; b->count != 0u;) {
+        mv_bits(b, 0u, 1u);
+    }
+    for (uint32_t i = 0u; i < 256u; i++) {
+        mv_byte(b, mv_plain_luma(i & 15u, i >> 4, number));
+    }
+    for (uint32_t i = 0u; i < 128u; i++) {
+        mv_byte(b, colour[block - 1u][i >> 6]);
+    }
+}
+
+/* One access unit: delimiter, parameter sets and an IDR picture of 30x17 macroblocks, each
+   intra 16x16 with DC prediction and no residual, which decodes to one grey. With `plain`, three of
+   them are plain samples instead and the deblocking filter is off, so those samples stay as given. */
+static uint32_t mv_access_unit(uint8_t *to, uint32_t number, int plain)
+{
+    MvBits b = {to, 0u, 0u, 0u, 0u};
+    mv_unit(&b, 0x09);              /* access unit delimiter, I pictures */
+    mv_bits(&b, 0u, 3u);
+    mv_end_unit(&b);
+    mv_unit(&b, 0x67);              /* sequence parameter set: Main profile, level 2.1 */
+    mv_bits(&b, 77u, 8u);
+    mv_bits(&b, 0u, 8u);
+    mv_bits(&b, 21u, 8u);
+    mv_ue(&b, 0u);                  /* its id */
+    mv_ue(&b, 0u);                  /* frame numbers of 4 bits */
+    mv_ue(&b, 2u);                  /* output order is decoding order */
+    mv_ue(&b, 1u);                  /* one reference frame */
+    mv_bits(&b, 0u, 1u);
+    mv_ue(&b, 29u);
+    mv_ue(&b, 16u);
+    mv_bits(&b, 1u, 1u);            /* frames only */
+    mv_bits(&b, 1u, 1u);            /* direct 8x8 inference */
+    mv_bits(&b, 0u, 1u);            /* no cropping */
+    mv_bits(&b, 0u, 1u);            /* no usability information */
+    mv_end_unit(&b);
+    mv_unit(&b, 0x68);              /* picture parameter set: CAVLC, one slice group */
+    mv_ue(&b, 0u);
+    mv_ue(&b, 0u);
+    mv_bits(&b, 0u, 2u);
+    mv_ue(&b, 0u);
+    mv_ue(&b, 0u);
+    mv_ue(&b, 0u);
+    mv_bits(&b, 0u, 3u);            /* no weighted prediction */
+    mv_ue(&b, 0u);
+    mv_ue(&b, 0u);
+    mv_ue(&b, 0u);
+    mv_bits(&b, plain ? 4u : 0u, 3u);
+    mv_end_unit(&b);
+    mv_unit(&b, 0x65);              /* IDR slice */
+    mv_ue(&b, 0u);
+    mv_ue(&b, 7u);
+    mv_ue(&b, 0u);
+    mv_bits(&b, 0u, 4u);
+    mv_ue(&b, number & 1u);
+    mv_bits(&b, 0u, 2u);
+    mv_ue(&b, 0u);
+    if (plain) {
+        mv_ue(&b, 1u);
+    }
+    for (uint32_t i = 0u; i < 30u * 17u; i++) {
+        const uint32_t x = i % 30u, y = i / 30u;
+        const uint32_t block = plain ? mv_plain_block(x, y) : 0u;
+        if (block != 0u) {
+            mv_ue(&b, 25u);         /* I_PCM */
+            mv_plain_samples(&b, block, number);
+            continue;
+        }
+        mv_ue(&b, 3u);              /* I_16x16, DC, no coefficients */
+        mv_ue(&b, 0u);
+        mv_ue(&b, 0u);
+        if (plain && ((x > 0u && mv_plain_block(x - 1u, y) != 0u) || (y > 0u && mv_plain_block(x, y - 1u) != 0u))) {
+            mv_bits(&b, 3u, 6u);    /* "no coefficients" beside plain samples */
+        } else {
+            mv_bits(&b, 1u, 1u);
+        }
+    }
+    mv_end_unit(&b);
+    return b.used;
+}
+
+static void mv_be32(uint8_t *to, uint32_t value)
+{
+    to[0] = (uint8_t)(value >> 24);
+    to[1] = (uint8_t)(value >> 16);
+    to[2] = (uint8_t)(value >> 8);
+    to[3] = (uint8_t)value;
+}
+
+/* The 2048-byte PSMF header with one AVC stream, then one program stream pack for each picture. */
+static void mv_build_movie(int plain)
+{
+    const uint32_t last = MV_FIRST_PTS + MV_PICTURES * MV_PICTURE_PTS;
+    uint8_t *h = s_mv_movie;
+    memset(s_mv_movie, 0, sizeof(s_mv_movie));
+    memcpy(h, "PSMF0012", 8);
+    mv_be32(h + 0x08, MV_PACK);
+    mv_be32(h + 0x0C, MV_PACK * MV_PICTURES);
+    mv_be32(h + 0x50, 0x3Eu);
+    mv_be32(h + 0x56, MV_FIRST_PTS);
+    mv_be32(h + 0x5C, last);
+    mv_be32(h + 0x60, 25000u);
+    mv_be32(h + 0x64, 90000u);
+    h[0x68] = 2u;
+    h[0x69] = 1u;
+    mv_be32(h + 0x6A, 0x24u);
+    mv_be32(h + 0x70, MV_FIRST_PTS);
+    mv_be32(h + 0x76, last);
+    h[0x7B] = 1u;
+    mv_be32(h + 0x7C, 0x12u);
+    h[0x81] = 1u;                   /* one stream */
+    h[0x82] = 0xE0u;
+    h[0x84] = 0x20u;
+    h[0x85] = 0xFBu;
+    h[0x8E] = 30u;                  /* 480x272 in macroblocks */
+    h[0x8F] = 17u;
+    for (uint32_t i = 0u; i < MV_PICTURES; i++) {
+        uint8_t *p = s_mv_movie + MV_PACK * (1u + i);
+        const uint32_t pts = MV_FIRST_PTS + i * MV_PICTURE_PTS;
+        const uint32_t clock = i * MV_PICTURE_PTS;
+        uint32_t at = 14u;
+        mv_be32(p, 0x1BAu);
+        p[4] = (uint8_t)(0x44u | ((clock >> 27) & 0x38u) | ((clock >> 28) & 3u));
+        p[5] = (uint8_t)(clock >> 20);
+        p[6] = (uint8_t)(((clock >> 12) & 0xF8u) | 4u | ((clock >> 13) & 3u));
+        p[7] = (uint8_t)(clock >> 5);
+        p[8] = (uint8_t)(((clock << 3) & 0xF8u) | 4u);
+        p[9] = 1u;
+        p[10] = (uint8_t)(25000u >> 14);
+        p[11] = (uint8_t)(25000u >> 6);
+        p[12] = (uint8_t)((25000u << 2) | 3u);
+        p[13] = 0xF8u;
+        if (i == 0u) {              /* the system header */
+            static const uint8_t system[15] = {0, 0, 1, 0xBB, 0, 9, 0x80, 0xC3, 0x51, 0, 0x21, 0x7F, 0xE0, 0xE0, 0x80};
+            memcpy(p + at, system, sizeof(system));
+            at += sizeof(system);
+        }
+        uint8_t *unit = p + at + 14u;
+        const uint32_t size = mv_access_unit(unit, i, plain);
+        mv_be32(p + at, 0x1E0u);
+        p[at + 4u] = (uint8_t)((size + 8u) >> 8);
+        p[at + 5u] = (uint8_t)(size + 8u);
+        p[at + 6u] = 0x81u;
+        p[at + 7u] = 0x80u;
+        p[at + 8u] = 5u;
+        p[at + 9u] = (uint8_t)(0x21u | ((pts >> 29) & 0x0Eu));
+        p[at + 10u] = (uint8_t)(pts >> 22);
+        p[at + 11u] = (uint8_t)((pts >> 14) | 1u);
+        p[at + 12u] = (uint8_t)(pts >> 7);
+        p[at + 13u] = (uint8_t)((pts << 1) | 1u);
+        at += 14u + size;
+        const uint32_t rest = MV_PACK - at - 6u;
+        mv_be32(p + at, 0x1BEu);    /* padding to the end of the pack */
+        p[at + 4u] = (uint8_t)(rest >> 8);
+        p[at + 5u] = (uint8_t)rest;
+        memset(p + at + 6u, 0xFF, rest);
+    }
+}
+/* PP_MOVIE_END */
+#endif
 
 #endif /* the movie cases' shared part */
 
@@ -8755,6 +9025,533 @@ static int hle_run(void)
 #endif /* HLE_CASE_MPEG_LIFECYCLE */
 
 /* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
+
+/* #302, PSP-MPEG-YCBCR-001: sceMpeg's YCbCr buffers, its colour conversion and the decode detail, on the
+   project's own movie. Case 151 (mpeg-ycbcr in probe.c) captured these cells three times without a run
+   that counts: it read a private movie, wrote status RC, had no fixed list of rows, and the second
+   YCbCr decode of mode 3 never returned, so its modules stayed loaded. Here the list is fixed, every
+   row is PASS once its call ran, and mode 3 decodes once.
+
+   Each picture is one grey except for four macroblocks of plain samples with a luma ramp and a colour
+   each (mv_plain_block), so what a row shows of the picture can be worked out from the source. */
+uint32_t nkMpegFinish(void);
+uint32_t nkMpegRingbufferQueryMemSize(int packets);
+uint32_t nkMpegRingbufferConstruct(void *ring, int packets, void *data, int size, void *callback, void *arg);
+uint32_t nkMpegRingbufferDestruct(void *ring);
+uint32_t nkMpegQueryMemSize(int mode);
+uint32_t nkMpegCreate(void **mpeg, void *data, int size, void *ring, int frame_width, int mode, int ddrtop);
+uint32_t nkMpegDelete(void **mpeg);
+uint32_t nkMpegRingbufferPut(void *ring, int packets, int available);
+uint32_t nkMpegRingbufferAvailableSize(void *ring);
+uint32_t nkMpegQueryStreamOffset(void **mpeg, void *header, int *offset);
+uint32_t nkMpegQueryStreamSize(void *header, int *size);
+void *nkMpegRegistStream(void **mpeg, int type, int number);
+uint32_t nkMpegUnRegistStream(void **mpeg, void *stream);
+void *nkMpegMallocAvcEsBuf(void **mpeg);
+uint32_t nkMpegFreeAvcEsBuf(void **mpeg, void *buffer);
+uint32_t nkMpegInitAu(void **mpeg, void *buffer, uint32_t *au);
+uint32_t nkMpegGetAvcAu(void **mpeg, void *stream, uint32_t *au, int *attribute);
+uint32_t nkMpegAvcDecodeMode(void **mpeg, const int *mode);
+uint32_t nkMpegAvcDecode(void **mpeg, uint32_t *au, int frame_width, void **buffer, int *pictures);
+uint32_t nkMpegAvcDecodeStop(void **mpeg, int frame_width, void **buffer, int *status);
+uint32_t nkMpegAvcDecodeDetail(void **mpeg, uint32_t *detail);
+uint32_t nkMpegAvcQueryYCbCrSize(void **mpeg, int mode, int width, int height, int *size);
+uint32_t nkMpegAvcInitYCbCr(void **mpeg, int mode, int width, int height, void *buffer);
+uint32_t nkMpegAvcDecodeYCbCr(void **mpeg, uint32_t *au, void **buffer, int *pictures);
+uint32_t nkMpegAvcDecodeStopYCbCr(void **mpeg, void **buffer, int *status);
+uint32_t nkMpegAvcCsc(void **mpeg, void *buffer, const int *range, int frame_width, void *to);
+
+#define YC_PACKETS 32
+#define YC_RING_CAP (128u << 10)
+#define YC_MPEG_CAP (256u << 10)
+#define YC_BUFFER_CAP (1024u << 10)
+#define YC_W 480
+#define YC_H 272
+#define YC_STRIDE 512
+#define YC_PIXELS ((uint32_t)YC_STRIDE * YC_H)
+#define YC_NO_DATA_TRIES 8u
+
+static uint8_t s_yc_ring_data[YC_RING_CAP] __attribute__((aligned(64)));
+static uint8_t s_yc_mpeg_data[YC_MPEG_CAP] __attribute__((aligned(64)));
+static uint8_t s_yc_buffer[YC_BUFFER_CAP] __attribute__((aligned(64)));
+static uint8_t s_yc_copy[256u << 10] __attribute__((aligned(64)));
+static uint32_t s_yc_to[YC_PIXELS] __attribute__((aligned(64)));
+static uint32_t s_yc_ring[32] __attribute__((aligned(64)));
+static uint32_t s_yc_au[16] __attribute__((aligned(64)));
+static uint32_t s_yc_detail[32] __attribute__((aligned(64)));
+static void *s_yc_mpeg, *s_yc_stream, *s_yc_es, *s_yc_pointer;
+static int s_yc_range[4] __attribute__((aligned(16)));
+static int s_yc_value, s_yc_pictures;
+static uint32_t s_yc_cursor, s_yc_ring_size, s_yc_mpeg_size;
+/* How far a set-up got: 1 ring, 2 handle, 3 stream, 4 elementary stream buffer, 5 ready. */
+static int s_yc_ready;
+
+static int yc_ring_callback(void *data, int packets, void *arg)
+{
+    (void)arg;
+    int done = 0;
+    for (; done < packets && s_yc_cursor + MV_PACK <= MV_MOVIE_BYTES; done++) {
+        memcpy((uint8_t *)data + (uint32_t)done * MV_PACK, s_mv_movie + s_yc_cursor, MV_PACK);
+        s_yc_cursor += MV_PACK;
+    }
+    return done;
+}
+
+static uint32_t yc_init(const uint32_t *a) { (void)a; return nkMpegInit(); }
+static uint32_t yc_finish(const uint32_t *a) { (void)a; return nkMpegFinish(); }
+static uint32_t yc_ring_query(const uint32_t *a) { return nkMpegRingbufferQueryMemSize((int)a[0]); }
+static uint32_t yc_query(const uint32_t *a) { return nkMpegQueryMemSize((int)a[0]); }
+static uint32_t yc_construct(const uint32_t *a)
+{
+    (void)a;
+    return nkMpegRingbufferConstruct(s_yc_ring, YC_PACKETS, s_yc_ring_data, (int)s_yc_ring_size,
+                                     (void *)yc_ring_callback, s_yc_ring);
+}
+static uint32_t yc_destruct(const uint32_t *a) { (void)a; return nkMpegRingbufferDestruct(s_yc_ring); }
+static uint32_t yc_create(const uint32_t *a)
+{
+    (void)a;
+    return nkMpegCreate(&s_yc_mpeg, s_yc_mpeg_data, (int)s_yc_mpeg_size, s_yc_ring, YC_STRIDE, 0, 0);
+}
+static uint32_t yc_delete(const uint32_t *a) { (void)a; return nkMpegDelete(&s_yc_mpeg); }
+static uint32_t yc_offset(const uint32_t *a) { (void)a; return nkMpegQueryStreamOffset(&s_yc_mpeg, s_mv_movie, &s_yc_value); }
+static uint32_t yc_size(const uint32_t *a) { (void)a; return nkMpegQueryStreamSize(s_mv_movie, &s_yc_value); }
+static uint32_t yc_regist(const uint32_t *a)
+{
+    (void)a;
+    s_yc_stream = nkMpegRegistStream(&s_yc_mpeg, 0, 0);
+    return s_yc_stream != NULL ? 0u : 1u;
+}
+static uint32_t yc_unregist(const uint32_t *a) { (void)a; return nkMpegUnRegistStream(&s_yc_mpeg, s_yc_stream); }
+static uint32_t yc_es_buffer(const uint32_t *a)
+{
+    (void)a;
+    s_yc_es = nkMpegMallocAvcEsBuf(&s_yc_mpeg);
+    return s_yc_es != NULL ? 0u : 1u;
+}
+static uint32_t yc_free(const uint32_t *a) { (void)a; return nkMpegFreeAvcEsBuf(&s_yc_mpeg, s_yc_es); }
+static uint32_t yc_init_au(const uint32_t *a) { (void)a; return nkMpegInitAu(&s_yc_mpeg, s_yc_es, s_yc_au); }
+static uint32_t yc_decode_mode(const uint32_t *a)
+{
+    const int mode[2] = {-1, (int)a[0]};
+    return nkMpegAvcDecodeMode(&s_yc_mpeg, mode);
+}
+static uint32_t yc_available(const uint32_t *a) { (void)a; return nkMpegRingbufferAvailableSize(s_yc_ring); }
+static uint32_t yc_put(const uint32_t *a) { return nkMpegRingbufferPut(s_yc_ring, (int)a[0], (int)a[0]); }
+static uint32_t yc_get_au(const uint32_t *a) { (void)a; return nkMpegGetAvcAu(&s_yc_mpeg, s_yc_stream, s_yc_au, &s_yc_value); }
+static uint32_t yc_query_ycbcr(const uint32_t *a)
+{
+    return nkMpegAvcQueryYCbCrSize(&s_yc_mpeg, (int)a[0], (int)a[1], (int)a[2], &s_yc_value);
+}
+static uint32_t yc_init_ycbcr(const uint32_t *a)
+{
+    return nkMpegAvcInitYCbCr(&s_yc_mpeg, (int)a[0], YC_W, YC_H, s_yc_buffer);
+}
+static uint32_t yc_decode_ycbcr(const uint32_t *a)
+{
+    (void)a;
+    return nkMpegAvcDecodeYCbCr(&s_yc_mpeg, s_yc_au, &s_yc_pointer, &s_yc_pictures);
+}
+static uint32_t yc_decode_direct(const uint32_t *a)
+{
+    (void)a;
+    return nkMpegAvcDecode(&s_yc_mpeg, s_yc_au, YC_STRIDE, &s_yc_pointer, &s_yc_pictures);
+}
+static uint32_t yc_stop_ycbcr(const uint32_t *a) { (void)a; return nkMpegAvcDecodeStopYCbCr(&s_yc_mpeg, &s_yc_pointer, &s_yc_value); }
+static uint32_t yc_stop_direct(const uint32_t *a) { (void)a; return nkMpegAvcDecodeStop(&s_yc_mpeg, YC_STRIDE, &s_yc_pointer, &s_yc_value); }
+static uint32_t yc_detail(const uint32_t *a) { (void)a; return nkMpegAvcDecodeDetail(&s_yc_mpeg, s_yc_detail); }
+static uint32_t yc_csc(const uint32_t *a) { return nkMpegAvcCsc(&s_yc_mpeg, s_yc_buffer, s_yc_range, (int)a[0], s_yc_to); }
+
+static uint32_t yc_do(const char *step, uint32_t (*fn)(const uint32_t *a), uint32_t a0, uint32_t a1, uint32_t a2)
+{
+    return mv_call(step, fn, a0, a1, a2, 0, 0, 0, 0);
+}
+
+static uint32_t yc_hash(const void *bytes, uint32_t count)
+{
+    uint32_t hash = 2166136261u;
+    for (uint32_t i = 0u; i < count; i++) {
+        hash = (hash ^ ((const uint8_t *)bytes)[i]) * 16777619u;
+    }
+    return hash;
+}
+
+/* A fresh ring, handle and stream at the movie's first pack. result: the last call's answer.
+   out0..out6: ring, handle, stream offset (its result, then the offset), the stream's size query (its
+   result, then the size), how far it got (5: ready to decode). */
+static void yc_open(const char *case_id)
+{
+    uint32_t out[7] = {0, 0, 0, 0, 0, 0, 0}, rc = MV_NOT_CALLED;
+    const int made = !s_mv_blocked && s_yc_ring_size != 0u;
+    if (made) {
+        memset(s_yc_ring, 0, sizeof(s_yc_ring));
+        memset(s_yc_ring_data, 0, sizeof(s_yc_ring_data));
+        memset(s_yc_mpeg_data, 0, sizeof(s_yc_mpeg_data));
+        memset(s_yc_au, 0, sizeof(s_yc_au));
+        s_yc_mpeg = s_yc_stream = s_yc_es = NULL;
+        s_yc_ready = 0;
+        rc = out[0] = yc_do(case_id, yc_construct, 0, 0, 0);
+        if (rc == 0u) {
+            s_yc_ready = 1;
+            rc = out[1] = yc_do(NULL, yc_create, 0, 0, 0);
+        }
+        if (s_yc_ready == 1 && rc == 0u) {
+            s_yc_ready = 2;
+            s_yc_value = -1;
+            out[2] = yc_do(NULL, yc_offset, 0, 0, 0);
+            out[3] = (uint32_t)s_yc_value;
+            s_yc_value = -1;
+            out[4] = yc_do(NULL, yc_size, 0, 0, 0);
+            out[5] = (uint32_t)s_yc_value;
+            s_yc_cursor = MV_PACK;
+            rc = yc_do(NULL, yc_regist, 0, 0, 0);
+        }
+        if (s_yc_ready == 2 && rc == 0u) {
+            s_yc_ready = 3;
+            rc = yc_do(NULL, yc_es_buffer, 0, 0, 0);
+        }
+        if (s_yc_ready == 3 && rc == 0u) {
+            s_yc_ready = 4;
+            rc = yc_do(NULL, yc_init_au, 0, 0, 0);
+            if (rc == 0u) {
+                rc = yc_do(NULL, yc_decode_mode, 3u, 0, 0);
+            }
+            if (rc == 0u) {
+                s_yc_ready = 5;
+            }
+        }
+        out[6] = (uint32_t)s_yc_ready;
+    }
+    mv_row(case_id, made, rc, out, 7);
+}
+
+/* What yc_open made. out0..out3: the buffer's, the stream's, the handle's and the ring's result ($v0:
+   PSPSDK declares these calls void). */
+static void yc_close(const char *case_id)
+{
+    uint32_t out[4] = {0, 0, 0, 0};
+    const int made = !s_mv_blocked && s_yc_ready > 0;
+    if (made) {
+        hle_step(case_id);
+        if (s_yc_ready >= 4) {
+            out[0] = yc_do(NULL, yc_free, 0, 0, 0);
+        }
+        if (s_yc_ready >= 3) {
+            out[1] = yc_do(NULL, yc_unregist, 0, 0, 0);
+        }
+        if (s_yc_ready >= 2) {
+            out[2] = yc_do(NULL, yc_delete, 0, 0, 0);
+        }
+        out[3] = yc_do(NULL, yc_destruct, 0, 0, 0);
+        s_yc_ready = 0;
+    }
+    mv_row(case_id, made, made && s_mv_blocked ? MV_WAIT_TIMEOUT : 0u, out, 4);
+}
+
+/* The next access unit, the ring filled first. */
+static uint32_t yc_next(void)
+{
+    uint32_t rc = MV_NOT_CALLED;
+    for (uint32_t i = 0u; i < YC_NO_DATA_TRIES && rc != 0u && !s_mv_blocked; i++) {
+        const uint32_t room = yc_do(NULL, yc_available, 0, 0, 0);
+        if (room > 0u && room <= (uint32_t)YC_PACKETS) {
+            (void)yc_do(NULL, yc_put, room, 0, 0);
+        }
+        rc = yc_do(NULL, yc_get_au, 0, 0, 0);
+    }
+    return rc;
+}
+
+/* One decode. out0: the access unit's result, out1: its time, out2: its size, out3: the pictures the
+   call reported. */
+static int yc_decode(const char *case_id, uint32_t (*fn)(const uint32_t *a))
+{
+    uint32_t out[4] = {0, 0, 0, 0}, rc = 0;
+    const int made = !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        out[0] = yc_next();
+        out[1] = s_yc_au[1];
+        out[2] = s_yc_au[5];
+        s_yc_pictures = 0;
+        sceKernelDcacheWritebackInvalidateAll();
+        rc = out[0] == 0u ? yc_do(case_id, fn, 0, 0, 0) : MV_NOT_CALLED;
+        sceKernelDcacheWritebackInvalidateAll();
+        out[3] = (uint32_t)s_yc_pictures;
+    }
+    mv_row(case_id, made, rc, out, 4);
+    return made && rc == 0u && !s_mv_blocked;
+}
+
+/* The buffer's own bytes. out0: how many of the first `count` differ from the 0xA5 fill, out1: the last
+   such offset, out2: the hash of the bytes from 128 on, out3..out18: its first sixteen words, each
+   that points into the buffer given as 0xB0000000 plus the offset. */
+static void yc_bytes(const char *case_id, int made, uint32_t count)
+{
+    uint32_t out[19];
+    memset(out, 0, sizeof(out));
+    if (made) {
+        for (uint32_t i = 0u; i < count; i++) {
+            if (s_yc_buffer[i] != 0xA5u) {
+                out[0]++;
+                out[1] = i;
+            }
+        }
+        out[2] = count > 128u ? yc_hash(s_yc_buffer + 128, count - 128u) : 0u;
+        for (uint32_t i = 0u; i < 16u; i++) {
+            const uint32_t word = ((const uint32_t *)s_yc_buffer)[i];
+            const uint32_t offset = (word & 0x1FFFFFFFu) - ((uint32_t)s_yc_buffer & 0x1FFFFFFFu);
+            out[3u + i] = offset < YC_BUFFER_CAP ? 0xB0000000u | offset : word;
+        }
+    }
+    hle_record(case_id, made ? "PASS" : "SKIP", 0u, out, 19);
+}
+
+/* One conversion into a destination filled with 0x5A5A5A5A. out0: how many pixels changed, out1, out2:
+   the first and the last of them, out3: the hash of the whole destination, out4..out7: the pixels at
+   the range's origin, 16 right and down of it, and at (20, 20) and (100, 100) of the destination. */
+static void yc_convert(const char *case_id, int made, int x, int y, int w, int h, int frame_width)
+{
+    uint32_t out[8] = {0, 0, 0, 0, 0, 0, 0, 0}, rc = 0;
+    made = made && !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        for (uint32_t i = 0u; i < YC_PIXELS; i++) {
+            s_yc_to[i] = 0x5A5A5A5Au;
+        }
+        s_yc_range[0] = x;
+        s_yc_range[1] = y;
+        s_yc_range[2] = w;
+        s_yc_range[3] = h;
+        sceKernelDcacheWritebackInvalidateAll();
+        rc = yc_do(case_id, yc_csc, (uint32_t)frame_width, 0, 0);
+        sceKernelDcacheWritebackInvalidateAll();
+        for (uint32_t i = 0u; i < YC_PIXELS; i++) {
+            if (s_yc_to[i] != 0x5A5A5A5Au) {
+                if (out[0]++ == 0u) {
+                    out[1] = i;
+                }
+                out[2] = i;
+            }
+        }
+        out[3] = yc_hash(s_yc_to, sizeof(s_yc_to));
+        out[4] = s_yc_to[0];
+        out[5] = s_yc_to[16 * YC_STRIDE + 16];
+        out[6] = s_yc_to[20 * YC_STRIDE + 20];
+        out[7] = s_yc_to[100 * YC_STRIDE + 100];
+    }
+    mv_row(case_id, made, rc, out, 8);
+}
+
+typedef struct YcRange {
+    const char *case_id;
+    int x, y, w, h, frame_width;
+} YcRange;
+
+/* Ranges and strides case 151 ran on a PSP before, all of which returned. */
+static const YcRange k_yc_ranges[] = {
+    {"yc-csc-sub", 16, 16, 64, 64, YC_STRIDE},     {"yc-csc-x-odd", 1, 0, 64, 64, YC_STRIDE},
+    {"yc-csc-x16", 16, 0, 464, 272, YC_STRIDE},    {"yc-csc-w-odd", 0, 0, 63, 64, YC_STRIDE},
+    {"yc-csc-wide", 0, 0, 496, 272, YC_STRIDE},    {"yc-csc-tall", 0, 0, 480, 288, YC_STRIDE},
+    {"yc-csc-neg", -16, 0, 64, 64, YC_STRIDE},     {"yc-csc-empty", 0, 0, 0, 0, YC_STRIDE},
+    {"yc-csc-fw480", 0, 0, 480, 272, 480},         {"yc-csc-fw256", 0, 0, 480, 272, 256},
+    {"yc-csc-sub-y0", 16, 0, 64, 64, YC_STRIDE},   {"yc-csc-sub-y1", 16, 1, 64, 64, YC_STRIDE},
+    {"yc-csc-sub-y32", 16, 32, 64, 64, YC_STRIDE}, {"yc-csc-sub-y160", 16, 160, 64, 64, YC_STRIDE},
+    {"yc-csc-sub-y161", 16, 161, 64, 64, YC_STRIDE}, {"yc-csc-sub-y200", 16, 200, 64, 64, YC_STRIDE},
+    {"yc-csc-sub-yneg", 16, -16, 64, 64, YC_STRIDE}, {"yc-csc-sub-h-odd", 16, 16, 64, 63, YC_STRIDE},
+    {"yc-csc-y16-hrest", 0, 16, 480, 256, YC_STRIDE}, {"yc-csc-y16-hfull", 0, 16, 480, 272, YC_STRIDE},
+};
+
+static void yc_sizes(void)
+{
+    static const int modes[] = {1, 0, 2, 3, 4, -1};
+    static const char *const rows[] = {"yc-qsize-m1", "yc-qsize-m0", "yc-qsize-m2", "yc-qsize-m3", "yc-qsize-m4",
+                                       "yc-qsize-mneg"};
+    static const int dims[][2] = {{480, 272}, {16, 16}, {480, 288}, {496, 272}, {512, 272},
+                                  {720, 480}, {15, 16}, {16, 15}, {0, 0}};
+    for (uint32_t m = 0u; m < sizeof(rows) / sizeof(rows[0]); m++) {
+        uint32_t out[18];
+        const int made = !s_mv_blocked && s_yc_ready == 5;
+        memset(out, 0, sizeof(out));
+        if (made) {
+            hle_step(rows[m]);
+            for (uint32_t d = 0u; d < 9u; d++) {
+                s_yc_value = -1;
+                out[2u * d] = yc_do(NULL, yc_query_ycbcr, (uint32_t)modes[m], (uint32_t)dims[d][0], (uint32_t)dims[d][1]);
+                out[2u * d + 1u] = (uint32_t)s_yc_value;
+            }
+        }
+        mv_row(rows[m], made, out[0], out, 18);
+    }
+}
+
+/* The size of a mode's buffer for 480x272 and its set-up. out0: the size query's result, out1: the size.
+   Returns the size when the buffer can be used. */
+static uint32_t yc_prepare(const char *case_id, int mode)
+{
+    uint32_t out[2] = {0, 0}, rc = 0;
+    const int made = !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        s_yc_value = -1;
+        out[0] = yc_do(case_id, yc_query_ycbcr, (uint32_t)mode, YC_W, YC_H);
+        out[1] = (uint32_t)s_yc_value;
+        memset(s_yc_buffer, 0xA5, sizeof(s_yc_buffer));
+        s_yc_pointer = s_yc_buffer;
+        sceKernelDcacheWritebackInvalidateAll();
+        rc = out[0] == 0u && out[1] > 0u && out[1] <= YC_BUFFER_CAP ? yc_do(NULL, yc_init_ycbcr, (uint32_t)mode, 0, 0)
+                                                                 : MV_NOT_CALLED;
+        sceKernelDcacheWritebackInvalidateAll();
+    }
+    mv_row(case_id, made, rc, out, 2);
+    return made && rc == 0u && !s_mv_blocked ? out[1] : 0u;
+}
+
+/* A stop. out0: the pictures it reported. */
+static void yc_stop(const char *case_id, int made, uint32_t (*fn)(const uint32_t *a))
+{
+    uint32_t out[1] = {0}, rc = 0;
+    made = made && !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        s_yc_value = -1;
+        rc = yc_do(case_id, fn, 0, 0, 0);
+        out[0] = (uint32_t)s_yc_value;
+    }
+    mv_row(case_id, made, rc, out, 1);
+}
+
+static void yc_mode_one(void)
+{
+    yc_open("yc-m1-open");
+    yc_sizes();
+    const uint32_t size = yc_prepare("yc-m1-init", 1);
+    yc_bytes("yc-m1-after-init", size != 0u, size);
+    int ok = size != 0u && size <= sizeof(s_yc_copy);
+    ok = yc_decode("yc-m1-decode-1", yc_decode_ycbcr) && ok;
+    ok = yc_decode("yc-m1-decode-2", yc_decode_ycbcr) && ok;
+    ok = yc_decode("yc-m1-decode-3", yc_decode_ycbcr) && ok && s_yc_pictures > 0;
+    yc_bytes("yc-m1-picture", ok, size);
+    if (ok) {
+        memcpy(s_yc_copy, s_yc_buffer, size);
+    }
+    uint32_t out[16], rc = 0;
+    memset(out, 0, sizeof(out));
+    const int made = ok && !s_mv_blocked;
+    if (made) {
+        for (uint32_t i = 0u; i < 32u; i++) {
+            s_yc_detail[i] = 0xCAFE0000u | i;
+        }
+        sceKernelDcacheWritebackInvalidateAll();
+        rc = yc_do("yc-detail", yc_detail, 0, 0, 0);
+        sceKernelDcacheWritebackInvalidateAll();
+        memcpy(out, s_yc_detail, sizeof(out));
+    }
+    mv_row("yc-detail", made, rc, out, 16);
+
+    /* The picture as decoded; every byte past the first 128 set to 0x80; the first 128 cleared; the
+       first and third plane pointers exchanged. */
+    yc_convert("yc-csc-full", ok, 0, 0, YC_W, YC_H, YC_STRIDE);
+    if (ok) {
+        memset(s_yc_buffer + 128, 0x80, size - 128u);
+    }
+    yc_convert("yc-csc-planes80", ok, 0, 0, YC_W, YC_H, YC_STRIDE);
+    if (ok) {
+        memcpy(s_yc_buffer, s_yc_copy, size);
+        memset(s_yc_buffer, 0, 128);
+    }
+    yc_convert("yc-csc-head0", ok, 0, 0, YC_W, YC_H, YC_STRIDE);
+    if (ok) {
+        memcpy(s_yc_buffer, s_yc_copy, size);
+        uint32_t *header = (uint32_t *)s_yc_buffer;
+        const uint32_t plane = header[4];
+        header[4] = header[6];
+        header[6] = plane;
+    }
+    yc_convert("yc-csc-swap02", ok, 0, 0, YC_W, YC_H, YC_STRIDE);
+    if (ok) {
+        memcpy(s_yc_buffer, s_yc_copy, size);
+    }
+    for (uint32_t i = 0u; i < sizeof(k_yc_ranges) / sizeof(k_yc_ranges[0]); i++) {
+        const YcRange *r = &k_yc_ranges[i];
+        yc_convert(r->case_id, ok, r->x, r->y, r->w, r->h, r->frame_width);
+    }
+    /* The three 16-bit formats, then 32 bits again. */
+    static const char *const formats[] = {"yc-csc-5650", "yc-csc-5551", "yc-csc-4444", "yc-csc-8888"};
+    static const char *const switches[] = {"yc-format-5650", "yc-format-5551", "yc-format-4444", "yc-format-8888"};
+    for (uint32_t f = 0u; f < 4u; f++) {
+        const int able = ok && !s_mv_blocked;
+        const uint32_t set = able ? yc_do(switches[f], yc_decode_mode, f, 0, 0) : 0u;
+        mv_row(switches[f], able, set, NULL, 0);
+        yc_convert(formats[f], able && set == 0u, 0, 0, 64, 64, YC_STRIDE);
+    }
+    yc_stop("yc-m1-stop", ok, yc_stop_ycbcr);
+
+    /* The direct decode of the pictures after those, into the destination itself. */
+    for (uint32_t i = 0u; i < YC_PIXELS; i++) {
+        s_yc_to[i] = 0x5A5A5A5Au;
+    }
+    s_yc_pointer = s_yc_to;
+    int direct = yc_decode("yc-direct-1", yc_decode_direct);
+    direct = yc_decode("yc-direct-2", yc_decode_direct) && direct;
+    uint32_t seen[5] = {0, 0, 0, 0, 0};
+    if (direct) {
+        seen[0] = yc_hash(s_yc_to, sizeof(s_yc_to));
+        seen[1] = s_yc_to[0];
+        seen[2] = s_yc_to[16 * YC_STRIDE + 16];
+        seen[3] = s_yc_to[20 * YC_STRIDE + 20];
+        seen[4] = s_yc_to[100 * YC_STRIDE + 100];
+    }
+    hle_record("yc-direct-picture", direct ? "PASS" : "SKIP", 0u, seen, 5);
+    yc_stop("yc-direct-stop", direct, yc_stop_direct);
+    yc_close("yc-m1-close");
+}
+
+static int hle_run(void)
+{
+    mv_build_movie(1);
+    const int linked = mv_load_mpeg("yc-load");
+    const uint32_t started = linked ? yc_do("yc-init", yc_init, 0, 0, 0) : 0u;
+    mv_row("yc-init", linked, started, NULL, 0);
+    uint32_t out[2] = {0, 0};
+    const int ready = linked && started == 0u && !s_mv_blocked;
+    if (ready) {
+        out[0] = yc_do("yc-memory", yc_ring_query, YC_PACKETS, 0, 0);
+        out[1] = yc_do(NULL, yc_query, 0, 0, 0);
+        if (out[0] > 0u && out[0] <= YC_RING_CAP && out[1] > 0u && out[1] <= YC_MPEG_CAP) {
+            s_yc_ring_size = out[0];
+            s_yc_mpeg_size = out[1];
+        }
+    }
+    mv_row("yc-memory", ready, 0u, out, 2);
+    yc_mode_one();
+
+    /* Mode 2, two decodes as before. */
+    yc_open("yc-m2-open");
+    uint32_t size = yc_prepare("yc-m2-init", 2);
+    yc_bytes("yc-m2-after-init", size != 0u, size);
+    int ok = yc_decode("yc-m2-decode-1", yc_decode_ycbcr);
+    ok = yc_decode("yc-m2-decode-2", yc_decode_ycbcr) && ok;
+    yc_bytes("yc-m2-picture", ok, size);
+    yc_convert("yc-m2-csc", ok, 0, 0, YC_W, YC_H, YC_STRIDE);
+    yc_stop("yc-m2-stop", ok, yc_stop_ycbcr);
+    yc_close("yc-m2-close");
+
+    /* Mode 3, last, and one decode only: the second never returned on three boots. No stop and no
+       conversion follows it; those were never reached. */
+    yc_open("yc-m3-open");
+    size = yc_prepare("yc-m3-init", 3);
+    yc_bytes("yc-m3-after-init", size != 0u, size);
+    ok = yc_decode("yc-m3-decode-1", yc_decode_ycbcr);
+    yc_bytes("yc-m3-picture", ok, size);
+    yc_close("yc-m3-close");
+
+    const int able = ready && !s_mv_blocked;
+    mv_row("yc-finish", able, able ? yc_do("yc-finish", yc_finish, 0, 0, 0) : 0u, NULL, 0);
+    mv_unload_mpeg("yc-unload");
+    return !s_mv_blocked;
+}
+
+#endif /* HLE_CASE_MPEG_YCBCR */
+
+/* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER
 
 __asm__(MV_LIBRARY("mv_scePsmfPlayer", "scePsmfPlayer")
@@ -8796,203 +9593,6 @@ static uint8_t s_pp_temp[PP_TEMP_BYTES] __attribute__((aligned(64)));
 static uint8_t s_pp_picture[512u * 272u * 4u] __attribute__((aligned(64)));
 static void *s_pp_player;
 static int s_pp_linked;
-
-/* PP_MOVIE_BEGIN: plain C, also built on the host by tools/test_psp_oracle.py. */
-#define MV_PACK 2048u
-#define MV_PICTURES 60u
-#define MV_FIRST_PTS 90000u
-#define MV_PICTURE_PTS 3003u
-#define MV_MOVIE_BYTES (MV_PACK * (1u + MV_PICTURES))
-static uint8_t s_mv_movie[MV_MOVIE_BYTES] __attribute__((aligned(64)));
-
-typedef struct MvBits {
-    uint8_t *to;
-    uint32_t used;    /* bytes written */
-    uint32_t held;    /* bits not written yet */
-    uint32_t count;
-    uint32_t zeros;   /* zero bytes in a row, for the emulation prevention byte */
-} MvBits;
-
-static void mv_byte(MvBits *b, uint8_t value)
-{
-    if (b->zeros >= 2u && value <= 3u) {
-        b->to[b->used++] = 3u;
-        b->zeros = 0u;
-    }
-    b->to[b->used++] = value;
-    b->zeros = value ? 0u : b->zeros + 1u;
-}
-
-static void mv_bits(MvBits *b, uint32_t value, uint32_t count)
-{
-    for (; count > 0u; count--) {
-        b->held = (b->held << 1) | ((value >> (count - 1u)) & 1u);
-        if (++b->count == 8u) {
-            mv_byte(b, (uint8_t)b->held);
-            b->held = b->count = 0u;
-        }
-    }
-}
-
-static void mv_ue(MvBits *b, uint32_t value)
-{
-    uint32_t length = 0u;
-    for (; ((value + 1u) >> (length + 1u)) != 0u; length++) {
-    }
-    mv_bits(b, 0u, length);
-    mv_bits(b, value + 1u, length + 1u);
-}
-
-static void mv_unit(MvBits *b, uint8_t header)
-{
-    static const uint8_t start[4] = {0, 0, 0, 1};
-    memcpy(b->to + b->used, start, sizeof(start));
-    b->used += sizeof(start);
-    b->zeros = 0u;
-    mv_byte(b, header);
-}
-
-static void mv_end_unit(MvBits *b)
-{
-    mv_bits(b, 1u, 1u);
-    for (; b->count != 0u;) {
-        mv_bits(b, 0u, 1u);
-    }
-}
-
-/* One access unit: delimiter, parameter sets and an IDR picture of 30x17 macroblocks, each
-   intra 16x16 with DC prediction and no residual, which decodes to one grey. */
-static uint32_t mv_access_unit(uint8_t *to, uint32_t number)
-{
-    MvBits b = {to, 0u, 0u, 0u, 0u};
-    mv_unit(&b, 0x09);              /* access unit delimiter, I pictures */
-    mv_bits(&b, 0u, 3u);
-    mv_end_unit(&b);
-    mv_unit(&b, 0x67);              /* sequence parameter set: Main profile, level 2.1 */
-    mv_bits(&b, 77u, 8u);
-    mv_bits(&b, 0u, 8u);
-    mv_bits(&b, 21u, 8u);
-    mv_ue(&b, 0u);                  /* its id */
-    mv_ue(&b, 0u);                  /* frame numbers of 4 bits */
-    mv_ue(&b, 2u);                  /* output order is decoding order */
-    mv_ue(&b, 1u);                  /* one reference frame */
-    mv_bits(&b, 0u, 1u);
-    mv_ue(&b, 29u);
-    mv_ue(&b, 16u);
-    mv_bits(&b, 1u, 1u);            /* frames only */
-    mv_bits(&b, 1u, 1u);            /* direct 8x8 inference */
-    mv_bits(&b, 0u, 1u);            /* no cropping */
-    mv_bits(&b, 0u, 1u);            /* no usability information */
-    mv_end_unit(&b);
-    mv_unit(&b, 0x68);              /* picture parameter set: CAVLC, one slice group */
-    mv_ue(&b, 0u);
-    mv_ue(&b, 0u);
-    mv_bits(&b, 0u, 2u);
-    mv_ue(&b, 0u);
-    mv_ue(&b, 0u);
-    mv_ue(&b, 0u);
-    mv_bits(&b, 0u, 3u);            /* no weighted prediction */
-    mv_ue(&b, 0u);
-    mv_ue(&b, 0u);
-    mv_ue(&b, 0u);
-    mv_bits(&b, 0u, 3u);
-    mv_end_unit(&b);
-    mv_unit(&b, 0x65);              /* IDR slice */
-    mv_ue(&b, 0u);
-    mv_ue(&b, 7u);
-    mv_ue(&b, 0u);
-    mv_bits(&b, 0u, 4u);
-    mv_ue(&b, number & 1u);
-    mv_bits(&b, 0u, 2u);
-    mv_ue(&b, 0u);
-    for (uint32_t i = 0u; i < 30u * 17u; i++) {
-        mv_ue(&b, 3u);              /* I_16x16, DC, no coefficients */
-        mv_ue(&b, 0u);
-        mv_ue(&b, 0u);
-        mv_bits(&b, 1u, 1u);
-    }
-    mv_end_unit(&b);
-    return b.used;
-}
-
-static void mv_be32(uint8_t *to, uint32_t value)
-{
-    to[0] = (uint8_t)(value >> 24);
-    to[1] = (uint8_t)(value >> 16);
-    to[2] = (uint8_t)(value >> 8);
-    to[3] = (uint8_t)value;
-}
-
-/* The 2048-byte PSMF header with one AVC stream, then one program stream pack for each picture. */
-static void mv_build_movie(void)
-{
-    const uint32_t last = MV_FIRST_PTS + MV_PICTURES * MV_PICTURE_PTS;
-    uint8_t *h = s_mv_movie;
-    memset(s_mv_movie, 0, sizeof(s_mv_movie));
-    memcpy(h, "PSMF0012", 8);
-    mv_be32(h + 0x08, MV_PACK);
-    mv_be32(h + 0x0C, MV_PACK * MV_PICTURES);
-    mv_be32(h + 0x50, 0x3Eu);
-    mv_be32(h + 0x56, MV_FIRST_PTS);
-    mv_be32(h + 0x5C, last);
-    mv_be32(h + 0x60, 25000u);
-    mv_be32(h + 0x64, 90000u);
-    h[0x68] = 2u;
-    h[0x69] = 1u;
-    mv_be32(h + 0x6A, 0x24u);
-    mv_be32(h + 0x70, MV_FIRST_PTS);
-    mv_be32(h + 0x76, last);
-    h[0x7B] = 1u;
-    mv_be32(h + 0x7C, 0x12u);
-    h[0x81] = 1u;                   /* one stream */
-    h[0x82] = 0xE0u;
-    h[0x84] = 0x20u;
-    h[0x85] = 0xFBu;
-    h[0x8E] = 30u;                  /* 480x272 in macroblocks */
-    h[0x8F] = 17u;
-    for (uint32_t i = 0u; i < MV_PICTURES; i++) {
-        uint8_t *p = s_mv_movie + MV_PACK * (1u + i);
-        const uint32_t pts = MV_FIRST_PTS + i * MV_PICTURE_PTS;
-        const uint32_t clock = i * MV_PICTURE_PTS;
-        uint32_t at = 14u;
-        mv_be32(p, 0x1BAu);
-        p[4] = (uint8_t)(0x44u | ((clock >> 27) & 0x38u) | ((clock >> 28) & 3u));
-        p[5] = (uint8_t)(clock >> 20);
-        p[6] = (uint8_t)(((clock >> 12) & 0xF8u) | 4u | ((clock >> 13) & 3u));
-        p[7] = (uint8_t)(clock >> 5);
-        p[8] = (uint8_t)(((clock << 3) & 0xF8u) | 4u);
-        p[9] = 1u;
-        p[10] = (uint8_t)(25000u >> 14);
-        p[11] = (uint8_t)(25000u >> 6);
-        p[12] = (uint8_t)((25000u << 2) | 3u);
-        p[13] = 0xF8u;
-        if (i == 0u) {              /* the system header */
-            static const uint8_t system[15] = {0, 0, 1, 0xBB, 0, 9, 0x80, 0xC3, 0x51, 0, 0x21, 0x7F, 0xE0, 0xE0, 0x80};
-            memcpy(p + at, system, sizeof(system));
-            at += sizeof(system);
-        }
-        uint8_t *unit = p + at + 14u;
-        const uint32_t size = mv_access_unit(unit, i);
-        mv_be32(p + at, 0x1E0u);
-        p[at + 4u] = (uint8_t)((size + 8u) >> 8);
-        p[at + 5u] = (uint8_t)(size + 8u);
-        p[at + 6u] = 0x81u;
-        p[at + 7u] = 0x80u;
-        p[at + 8u] = 5u;
-        p[at + 9u] = (uint8_t)(0x21u | ((pts >> 29) & 0x0Eu));
-        p[at + 10u] = (uint8_t)(pts >> 22);
-        p[at + 11u] = (uint8_t)((pts >> 14) | 1u);
-        p[at + 12u] = (uint8_t)(pts >> 7);
-        p[at + 13u] = (uint8_t)((pts << 1) | 1u);
-        at += 14u + size;
-        const uint32_t rest = MV_PACK - at - 6u;
-        mv_be32(p + at, 0x1BEu);    /* padding to the end of the pack */
-        p[at + 4u] = (uint8_t)(rest >> 8);
-        p[at + 5u] = (uint8_t)rest;
-        memset(p + at + 6u, 0xFF, rest);
-    }
-}
-/* PP_MOVIE_END */
 
 typedef uint32_t (*PpOne)(void **player);
 static uint32_t pp_one(const uint32_t *a) { return ((PpOne)a[0])(&s_pp_player); }
@@ -9086,6 +9686,31 @@ static uint32_t pp_unload_file(const uint32_t *a)
 }
 
 #ifdef PSMF_PLAYER_PATH
+__asm__(MV_LIBRARY_AS("mv_sceUmdUser", "sceUmdUser", "0x40010000")
+        MV_STUB("mv_sceUmdUser", 0x46EBB729, nkUmdCheckMedium)
+        MV_STUB("mv_sceUmdUser", 0xC6183D47, nkUmdActivate)
+        MV_STUB("mv_sceUmdUser", 0x56202973, nkUmdWaitDriveStatWithTimer)
+        ".text\n");
+int nkUmdCheckMedium(void);
+int nkUmdActivate(int unit, const char *drive);
+int nkUmdWaitDriveStatWithTimer(int state, uint32_t limit);
+#define PP_DRIVE_READY 0x20     /* PSP_UMD_READY */
+
+/* A file on the disc in the drive: the drive is started first, for at most four seconds. */
+static uint32_t pp_start_disc(const uint32_t *a)
+{
+    (void)a;
+    if (nkUmdCheckMedium() == 0) {
+        return 0x80010013u;         /* no such device: the drive is empty */
+    }
+    const int started = nkUmdActivate(1, "disc0:");
+    if (started < 0) {
+        return (uint32_t)started;
+    }
+    const int ready = nkUmdWaitDriveStatWithTimer(PP_DRIVE_READY, 4000000u);
+    return ready < 0 ? (uint32_t)ready : 0u;
+}
+
 static uint32_t pp_load_file(const uint32_t *a)
 {
     int status = 0;
@@ -9100,18 +9725,24 @@ static uint32_t pp_load_file(const uint32_t *a)
 #endif
 
 /* The operator's own module files, when the build names them. out0, out1: the results for the scePsmf
-   library and the player; out2: whether the player's library is linked afterwards. */
+   library and the player (or for the disc drive, when that failed first); out2: whether the player's library is linked afterwards. */
 static void pp_named_modules(void)
 {
     uint32_t out[3] = {MV_NOT_CALLED, MV_NOT_CALLED, 0u};
     int made = 0;
 #ifdef PSMF_PLAYER_PATH
     if (!s_pp_linked && !s_mv_blocked) {
+        static const char player[] = PSMF_PLAYER_PATH;
         made = 1;
+        out[1] = strncmp(player, "disc0:", 6) == 0 ? mv_call("pp-named-disc", pp_start_disc, 0, 0, 0, 0, 0, 0, 0) : 0u;
 #ifdef PSMF_LIB_PATH
-        out[0] = mv_call("pp-named-modules", pp_load_file, (uint32_t)MV_STR(PSMF_LIB_PATH), 0, 0, 0, 0, 0, 0);
+        if (out[1] == 0u) {
+            out[0] = mv_call("pp-named-modules", pp_load_file, (uint32_t)PSMF_LIB_PATH, 0, 0, 0, 0, 0, 0);
+        }
 #endif
-        out[1] = mv_call("pp-named-player", pp_load_file, (uint32_t)MV_STR(PSMF_PLAYER_PATH), 1, 0, 0, 0, 0, 0);
+        if (out[1] == 0u) {
+            out[1] = mv_call("pp-named-player", pp_load_file, (uint32_t)player, 1, 0, 0, 0, 0, 0);
+        }
         s_pp_linked = mv_linked((const void *)nkPlayerCreate, 0x235D8787u) == 1u;
     }
 #endif
@@ -9125,7 +9756,7 @@ static int pp_write_movie(void)
     int wrote = -1;
     if (s_pp_linked) {
         hle_step("pp-movie");
-        mv_build_movie();
+        mv_build_movie(0);
         const SceUID fd = sceIoOpen(PP_MOVIE_PATH, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
         wrote = fd < 0 ? fd : sceIoWrite(fd, s_mv_movie, MV_MOVIE_BYTES);
         if (fd >= 0) {
