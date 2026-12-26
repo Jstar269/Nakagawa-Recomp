@@ -715,7 +715,11 @@ Back up, Restore and Add a save run on a worker (#6086). Meanwhile the card show
 the sizes are known), and CANCEL alone, which has focus. CANCEL or Back stops the work at the next block of a file: the line reads
 "Stopping the copy…" and CANCEL is off until it has stopped, and then the card is back with "Canceled. Nothing was
 changed." A stop leaves the saves and the backups as they were, and so does closing Nakagawa. Once the finished copy
-goes to its place the work can no longer be stopped. The page stays until the work ends: a dropped disc waits for the
+goes to its place the work can no longer be stopped. Work that is refused, or finds the drive full, with every save
+still in its place takes back the backup it made first too; one the player asked for always stays. A record in the saves folder
+(`.nakagawa-save-work`) names the unfinished copy while there is one, so the next start removes what a kill or a
+power cut left, and only that. A record that is damaged or names anything else removes nothing and is put
+aside. Without the Memory Stick's lock a backup still works, but has no record. The page stays until the work ends: a dropped disc waits for the
 library, and no game starts.
 
 A failure shows the error card ("Your saves were not backed up", "Your saves were not restored" or "The

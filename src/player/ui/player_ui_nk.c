@@ -4195,6 +4195,10 @@ void player_ui_nk_update_saves_job(PlayerUiNk *player, PlayerApp *app) {
     free(job);
 }
 
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+bool player_ui_nk_saves_job_runs(const PlayerUiNk *player) { return player && player->saves_job; }
+#endif
+
 bool player_ui_nk_close_saves_job(PlayerUiNk *player, PlayerApp *app, uint32_t wait_ms) {
     PlayerUiSavesJob *job = player ? player->saves_job : NULL;
     if (!job) return true;

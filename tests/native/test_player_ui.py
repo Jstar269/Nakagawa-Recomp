@@ -5538,6 +5538,14 @@ class NativePlayerUiTests(unittest.TestCase):
                     self.assertEqual(run["backups"], ["TEST00005-saves-20261224-101112.zip"]
                                      if kind == "restore" else [])
 
+    def test_closing_lets_go_of_the_picked_folder_after_the_copy_has_ended(self) -> None:
+        """Android deletes its copy of the picked folder once the launcher lets go of it. Failing before:
+        a quit let go first and told the copy to stop afterwards, which could add what was left."""
+        stdout = str(self.saves_work_run("add", 60000, "WAIT_MS=300", "QUIT")["stdout"])
+        copying = stdout.partition("[PLAYER_UI_TEST] saves copying")[2]
+        self.assertIn("[PLAYER_UI_TEST] save_folder released copying=0", copying)
+        self.assertNotIn("save_folder released copying=1", copying)
+
     def test_next_ui_bring_in_stops_the_older_save_check_and_drops_the_hint(self) -> None:
         """#5919: Bring in during the check stops it and is never refused as busy; the brought-in
         save's hint is gone at once, and the check starts again."""

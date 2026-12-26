@@ -13409,6 +13409,21 @@ static bool player_bootstrap_worker_runs(PlayerApp *app) {
     return !finished;
 }
 
+/* Windows ends its own sentences with a full stop: in the middle of ours it goes. */
+static void player_drop_full_stop(char *text) {
+    size_t length = strlen(text);
+    while (length > 0u && (text[length - 1u] == '.' || text[length - 1u] == ' ')) text[--length] = '\0';
+}
+
+#if defined(NK_SAVES_TEST_SEAMS)
+void player_saves_test_drop_full_stop(char *text) { player_drop_full_stop(text); }
+#endif
+
+/* The system's own words for the last failure, for the middle of a sentence. */
+static void player_saves_os_reason(char *out, size_t size) {
+    if (nk_platform_describe_os_error(nk_platform_last_os_error(), out, size)) player_drop_full_stop(out);
+}
+
 bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
     if (!app || !stamp || !stamp[0]) return false;
     /* A problem report reads and writes in the user data, and a package age scan reads
@@ -13445,9 +13460,8 @@ bool player_app_factory_reset(PlayerApp *app, const char *stamp) {
                        !nk_platform_dir_exists(moved[i]) &&
                        nk_rename_utf8(folders[i], moved[i]) == 0;
         if (!renamed) {
-            int os_error = nk_platform_last_os_error();
             char reason[160] = "";
-            (void)nk_platform_describe_os_error(os_error, reason, sizeof(reason));
+            player_saves_os_reason(reason, sizeof(reason));
             /* Put back what already moved, newest first. */
             bool restored = true;
             for (size_t j = i; j > 0; --j) {
@@ -14120,6 +14134,27 @@ static void player_saves_begin_copy(PlayerApp *app, uint64_t total) {
     app->saves_watch->total = total;
 }
 
+static void player_saves_drop_backup(const char *path);
+/* The record of unfinished work, below. */
+static void player_work_note_backup(PlayerApp *app, const char *disc_id, const char *part);
+static void player_work_note_folder(PlayerApp *app, const char *folder, const char *const *live,
+                                    size_t live_count);
+static void player_work_end(PlayerApp *app, const char *path);
+static void player_work_forget(PlayerApp *app);
+static void player_work_locked(PlayerApp *app, const char *root);
+static bool player_stick_take_lock(const NkMemstickPaths *paths, NkFileLock *lock, bool *io);
+
+/* Work that changed no save goes back: its unfinished copy, and the backup it took first (`safety`,
+   the path that backup gave, or empty). What can't go stays without a word. The backup stays too when
+   `live`, a save it was to replace (or NULL), is not in its place: a move that was reported as failed
+   can have been carried out. */
+static void player_saves_refused(PlayerApp *app, const char *unfinished, const char *live,
+                                 const char *safety) {
+    (void)player_saves_remove_tree(unfinished);
+    player_work_end(app, unfinished);
+    if (!live || !nk_platform_path_missing(live)) player_saves_drop_backup(safety);
+}
+
 /* The size of a folder, for how much of the work is left; 0 where nobody watches it. A part that
    cannot be read counts as nothing: the copy finds it too. */
 static uint64_t player_saves_size(PlayerApp *app, const char *folder) {
@@ -14297,9 +14332,11 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
         return PLAYER_SAVES_FAILED;
     }
     (void)nk_remove_utf8(part);
+    player_work_note_backup(app, game->disc_id, part);
     player_saves_dos_time(stamp, &dos_date, &dos_time);
     status = nk_zip_write_watched(folder, paths, path_count, part, dos_date, dos_time, &entries,
                                   &bytes, &watch, &zerr);
+    if (status != NK_ZIP_OK) player_work_end(app, part);
     if (status == NK_ZIP_ERR_STOPPED) {
         player_saves_remove_fresh(backups, fresh);
         return PLAYER_SAVES_STOPPED;
@@ -14323,11 +14360,13 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
         (status == NK_ZIP_OK && !(kind == PLAYER_SAVE_BACKUP_MANUAL ? player_saves_commit(app)
                                                                     : player_saves_go_on(app, 0u)))) {
         (void)nk_remove_utf8(part);
+        player_work_end(app, part);
         player_saves_remove_fresh(backups, fresh);
         return PLAYER_SAVES_STOPPED;
     }
     if (status != NK_ZIP_OK) {
         (void)nk_remove_utf8(part);
+        player_work_end(app, part);
         if (status != NK_ZIP_ERR_NO_MEMORY) *why = PLAYER_NO_BACKUP_UNCHECKED;
         player_saves_zip_error(error, error_size, "The backup did not read back whole.", &zerr);
         return PLAYER_SAVES_FAILED;
@@ -14337,9 +14376,11 @@ static PlayerSavesResult player_saves_zip_into(PlayerApp *app, const GameRecord 
     if ((worker ? player_saves_publish_wait(part, path) : player_saves_publish(part, path)) != 0) {
         *why = player_saves_output_reason(nk_platform_last_os_error());
         (void)nk_remove_utf8(part);
+        player_work_end(app, part);
         player_saves_error(error, error_size, "The backup could not be saved as %s.", path);
         return PLAYER_SAVES_FAILED;
     }
+    player_work_end(app, part);
     /* The archive's bytes are on the disk (nk_zip_write_folder); so is its name before
        anything that trusts the backup deletes or replaces the saves. */
     if (!player_saves_sync_dir(backups)) {
@@ -14582,9 +14623,18 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
         player_saves_error(error, error_size, "The save folder could not be found.");
         return PLAYER_SAVES_FAILED;
     }
+    /* The backup only reads there, so it goes on without the lock too, as while a game has it; then a
+       kill leaves its unfinished file. */
+    NkMemstickPaths paths;
+    NkFileLock lock;
+    bool io = false;
+    const bool held = app->saves_watch && nk_memstick_layout_resolve_paths(&paths) &&
+                      player_stick_take_lock(&paths, &lock, &io);
+    if (held) player_work_locked(app, paths.saves);
     player_saves_begin_copy(app, 2u * player_saves_size(app, folder));
     PlayerSavesResult result = player_saves_zip(app, &app->games[game_index], folder, stamp, kind,
                                                 1u, out_path, out_path_size, NULL, error, error_size);
+    if (held) nk_platform_file_lock_release(&lock);
     if (result == PLAYER_SAVES_DONE) player_app_settle_save_backup(app, &app->games[game_index]);
     return result;
 }
@@ -14708,8 +14758,16 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
     /* A new folder beside the save folder, on the same disk, so the swap is two renames. */
     snprintf(base, sizeof(base), "%s%c.%s-restore-%s", parent, nk_platform_path_separator(),
              game->disc_id, stamp);
-    if (!player_saves_free_path(temp, sizeof(temp), base, "", 1u, 99u) || !nk_platform_mkdir_p(temp)) {
+    bool room = player_saves_free_path(temp, sizeof(temp), base, "", 1u, 99u);
+    if (room) {
+        const char *const live[] = {folder};
+        player_work_note_folder(app, temp, live, full ? 1u : 0u);
+        room = nk_platform_mkdir_p(temp);
+    }
+    if (!room) {
         nk_zip_reader_close(reader);
+        player_work_end(app, temp);
+        player_saves_drop_backup(safety);
         player_saves_error(error, error_size,
                            "A folder for the restore could not be made in %s. Nothing was "
                            "restored.", parent);
@@ -14718,12 +14776,11 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
     status = nk_zip_reader_extract(reader, temp, &zerr);
     nk_zip_reader_close(reader);
     if (status == NK_ZIP_ERR_STOPPED || (status == NK_ZIP_OK && !player_saves_commit(app))) {
-        (void)nk_platform_remove_tree(temp, NULL);
-        player_saves_drop_backup(safety);
+        player_saves_refused(app, temp, full ? folder : NULL, safety);
         return PLAYER_SAVES_STOPPED;
     }
     if (status != NK_ZIP_OK) {
-        (void)nk_platform_remove_tree(temp, NULL);
+        player_saves_refused(app, temp, full ? folder : NULL, safety);
         snprintf(sub, sizeof(sub), "Nothing was restored: the backup %s could not be unpacked.",
                  name);
         player_saves_zip_error(error, error_size, sub, &zerr);
@@ -14733,7 +14790,7 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
     if (had && !full) {
         /* An empty save folder holds nothing to keep. */
         if (!nk_platform_remove_tree(folder, NULL)) {
-            (void)nk_platform_remove_tree(temp, NULL);
+            player_saves_refused(app, temp, full ? folder : NULL, safety);
             player_saves_error(error, error_size,
                                "The empty save folder %s could not be replaced. Nothing was "
                                "restored.", folder);
@@ -14745,9 +14802,8 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
         snprintf(base, sizeof(base), "%s-backup-%s", folder, stamp);
         if (!player_saves_free_path(aside, sizeof(aside), base, "", 1u, 99u) ||
             !player_swap_begin(parent, false, folder, aside, marker, sizeof(marker))) {
-            (void)nk_platform_describe_os_error(nk_platform_last_os_error(), reason,
-                                                sizeof(reason));
-            (void)nk_platform_remove_tree(temp, NULL);
+            player_saves_os_reason(reason, sizeof(reason));
+            player_saves_refused(app, temp, full ? folder : NULL, safety);
             player_saves_error(error, error_size,
                                "Your save folder could not be moved aside%s%s. A program may be "
                                "using a file in it: close it and try again. Nothing was restored.",
@@ -14757,10 +14813,11 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
     }
     if (player_saves_rename(temp, folder) != 0) {
         bool back;
-        (void)nk_platform_describe_os_error(nk_platform_last_os_error(), reason, sizeof(reason));
+        player_saves_os_reason(reason, sizeof(reason));
         back = !had || player_saves_rename(aside, folder) == 0;
         if (had && back) player_swap_finish(marker);
-        if (back) (void)nk_platform_remove_tree(temp, NULL);
+        if (back) player_saves_refused(app, temp, full ? folder : NULL, safety);
+        else player_work_forget(app); /* the restored saves are in it */
         if (back) {
             player_saves_error(error, error_size,
                                "The restored saves could not be put in place%s%s. Your saves "
@@ -14775,6 +14832,7 @@ static PlayerSavesResult player_saves_restore_held(PlayerApp *app, int game_inde
                            back ? "put back" : "left aside");
         return PLAYER_SAVES_FAILED;
     }
+    player_work_end(app, temp);
     /* The restored files are on the disk (nk_zip_reader_extract); so is the swap. A swap that
        cannot be confirmed is still done (the saves are restored, and the old ones kept aside),
        and the user is told. */
@@ -15390,6 +15448,7 @@ static bool player_stick_open_library(PlayerApp *log_app, const PlayerStickLibra
         return false;
     }
     if (log_app) player_stick_log_left_out(log_app, &stick->units);
+    if (lock) player_work_locked(log_app, stick->paths.saves);
     return true;
 }
 
@@ -15993,6 +16052,204 @@ static char *player_swap_next_hiding(const char *root, const char *marker, unsig
     return NULL;
 }
 
+/* ---- The record of an unfinished copy ----
+
+   Back up, Restore and Add a save write their copy beside its place first. A record in the saves folder
+   names that one path, before it is made and until it is gone or has its place, so that what a
+   kill or a power cut leaves is removed at the next start and nothing is ever looked for by its name:
+
+     backup <disc ID> <file>.zip.part     in that game's backup folder
+     folder .<name>-restore-<stamp>       in the saves folder, or .<name>-add-<stamp>
+     live <path>                          a save it was to replace, once for each; "/" between folders
+     end
+
+   Whoever writes, reads or removes the record holds the stick's lock. Without the lock, or when it
+   can't be written, the work goes on without a record. */
+#define PLAYER_WORK_RECORD ".nakagawa-save-work"
+#define PLAYER_WORK_NEW ".new"
+#define PLAYER_WORK_ASIDE ".unused"
+
+static bool player_work_path(const char *root, const char *ending, char *out, size_t size) {
+    char name[64];
+    snprintf(name, sizeof(name), "%s%s", PLAYER_WORK_RECORD, ending);
+    return player_stick_join(root, name, out, size);
+}
+
+static bool player_work_is_noted(const char *root) {
+    char record[NK_MAX_PATH + 64];
+    return (player_work_path(root, "", record, sizeof(record)) && !nk_platform_path_missing(record)) ||
+           (player_work_path(root, PLAYER_WORK_NEW, record, sizeof(record)) &&
+            !nk_platform_path_missing(record));
+}
+
+static void player_work_locked(PlayerApp *app, const char *root) {
+    PlayerSavesWatch *watch = app ? app->saves_watch : NULL;
+    if (!watch || snprintf(watch->root, sizeof(watch->root), "%s", root) < (int)sizeof(watch->root))
+        return;
+    watch->root[0] = '\0';
+}
+
+/* The record whole and on the disk, or none. One that is there already is an earlier work's that the
+   recovery could not settle: it stays, and this work has none. */
+static void player_work_write(PlayerApp *app, const char *first, const char *const *live,
+                              size_t live_count) {
+    PlayerSavesWatch *watch = app ? app->saves_watch : NULL;
+    char record[NK_MAX_PATH + 64], fresh[NK_MAX_PATH + 64];
+    if (!watch || !watch->root[0] || watch->noted || strpbrk(first, "\r\n") ||
+        !player_work_path(watch->root, "", record, sizeof(record)) ||
+        !player_work_path(watch->root, PLAYER_WORK_NEW, fresh, sizeof(fresh)) ||
+        !nk_platform_path_missing(record)) return;
+    (void)nk_remove_utf8(fresh);
+    FILE *file = nk_fopen_utf8(fresh, "wbx");
+    if (!file) return;
+    bool ok = fprintf(file, "%s\n", first) > 0;
+    const size_t root = strlen(watch->root) + 1u;
+    for (size_t i = 0u; ok && i < live_count; ++i) {
+        /* A save on the stick is named from the stick, one in an old folder by its whole path. */
+        const bool whole = player_path_within(live[i], watch->root);
+        char relative[NK_MAX_PATH * 2];
+        const int n = whole ? snprintf(relative, sizeof(relative), "%s", live[i] + root)
+                            : snprintf(relative, sizeof(relative), "%s/%s", NK_MEMSTICK_STICK_NAME,
+                                       live[i]);
+        ok = n > 0 && (size_t)n < sizeof(relative) && !strpbrk(relative, "\r\n");
+        for (char *c = relative; ok && *c; ++c) {
+            if (*c == nk_platform_path_separator()) *c = '/';
+        }
+        ok = ok && fprintf(file, "live %s\n", relative) > 0;
+    }
+    ok = ok && fprintf(file, "end\n") > 0 && nk_platform_sync_file(file);
+    if (fclose(file) != 0) ok = false;
+    if (ok) ok = nk_rename_noreplace_locked_utf8(fresh, record) == 0;
+    if (!ok) {
+        (void)nk_remove_utf8(fresh);
+        return;
+    }
+    watch->noted = true;
+    if (!player_saves_sync_dir(watch->root)) player_work_forget(app);
+}
+
+static void player_work_note_backup(PlayerApp *app, const char *disc_id, const char *part) {
+    const char *name = part + strlen(part);
+    char first[NK_MAX_PATH + 64];
+    while (name > part && !nk_platform_is_path_separator(name[-1])) --name;
+    if (snprintf(first, sizeof(first), "backup %s %s", disc_id, name) < (int)sizeof(first))
+        player_work_write(app, first, NULL, 0u);
+}
+
+static void player_work_note_folder(PlayerApp *app, const char *folder, const char *const *live,
+                                    size_t live_count) {
+    const char *name = folder + strlen(folder);
+    char first[NK_MAX_PATH + 64];
+    while (name > folder && !nk_platform_is_path_separator(name[-1])) --name;
+    if (snprintf(first, sizeof(first), "folder %s", name) < (int)sizeof(first))
+        player_work_write(app, first, live, live_count);
+}
+
+/* The path the record names is no unfinished copy any more, or is one that has to stay. */
+static void player_work_forget(PlayerApp *app) {
+    PlayerSavesWatch *watch = app ? app->saves_watch : NULL;
+    char record[NK_MAX_PATH + 64];
+    if (!watch || !watch->noted) return;
+    watch->noted = false;
+    if (player_work_path(watch->root, "", record, sizeof(record)) && nk_remove_utf8(record) == 0)
+        (void)player_saves_sync_dir(watch->root);
+}
+
+/* The work is done with `path`, renamed or removed. One that couldn't be removed is left to the next
+   start. */
+static void player_work_end(PlayerApp *app, const char *path) {
+    if (nk_platform_path_missing(path)) player_work_forget(app);
+}
+
+/* The path a record's first line names, when it is one that the work makes; *file says which kind. */
+static bool player_work_named(const char *root, char *line, char *out, size_t size, bool *file) {
+    if (strncmp(line, "folder ", 7u) == 0) {
+        const char *name = line + 7u;
+        char stem[NK_MAX_PATH];
+        *file = false;
+        if (name[0] != '.' || strlen(name) >= sizeof(stem) || strpbrk(name, "/\\:")) return false;
+        memcpy(stem, name, strlen(name) + 1u);
+        if (!(player_swap_strip(stem, "-restore-") && player_removal_disc_id_ok(stem + 1u))) {
+            memcpy(stem, name, strlen(name) + 1u);
+            if (!player_swap_strip(stem, "-add-") || !player_saves_folder_name_ok(stem + 1u)) return false;
+        }
+        return player_stick_join(root, name, out, size);
+    }
+    if (strncmp(line, "backup ", 7u) == 0) {
+        static const char part[] = ".part";
+        GameRecord game;
+        PlayerSaveBackup backup;
+        char backups[NK_MAX_PATH], whole[NK_MAX_PATH];
+        char *name = strchr(line + 7u, ' ');
+        *file = true;
+        if (!name) return false;
+        *name++ = '\0';
+        const size_t length = strlen(name), ending = sizeof(part) - 1u;
+        memset(&game, 0, sizeof(game));
+        memset(&backup, 0, sizeof(backup));
+        if (strlen(line + 7u) >= sizeof(game.disc_id) || length <= ending || length >= sizeof(whole) ||
+            strcmp(name + length - ending, part) != 0) return false;
+        memcpy(game.disc_id, line + 7u, strlen(line + 7u) + 1u);
+        memcpy(whole, name, length - ending);
+        whole[length - ending] = '\0';
+        return player_app_save_backup_folder(&game, backups, sizeof(backups)) &&
+               player_saves_parse_backup(game.disc_id, whole, &backup) &&
+               player_stick_join(backups, name, out, size);
+    }
+    return false;
+}
+
+/* Under the stick's lock, with no swap open, which is when every save is in its place: removes the
+   unfinished copy a stopped work left. A record that is cut short or names anything else removes
+   nothing and is put aside, so that no later start reads it. */
+static void player_work_recover_locked(const char *root) {
+    char record[NK_MAX_PATH + 64], aside[NK_MAX_PATH + 64], path[NK_MAX_PATH * 2];
+    /* One that never got its name: its work had made nothing yet. */
+    if (player_work_path(root, PLAYER_WORK_NEW, record, sizeof(record)) &&
+        !nk_platform_path_missing(record)) (void)nk_remove_utf8(record);
+    if (!player_work_path(root, "", record, sizeof(record)) ||
+        !player_work_path(root, PLAYER_WORK_ASIDE, aside, sizeof(aside)) ||
+        nk_platform_path_missing(record)) return;
+    char *text = player_swap_read(record);
+    const size_t length = text ? strlen(text) : 0u;
+    bool file = false;
+    bool ok = length > 4u && strcmp(text + length - 4u, "\nend") == 0;
+    if (ok) {
+        text[length - 4u] = '\0';
+        char *next = strchr(text, '\n');
+        if (next) *next++ = '\0';
+        ok = player_work_named(root, text, path, sizeof(path), &file);
+        while (ok && next) {
+            char live[NK_MAX_PATH * 2];
+            char *line = next;
+            next = strchr(line, '\n');
+            if (next) *next++ = '\0';
+            ok = strncmp(line, "live ", 5u) == 0 && player_removal_record_path_ok(line + 5u) &&
+                 player_stick_join(root, line + 5u, live, sizeof(live)) &&
+                 !nk_platform_path_missing(live);
+        }
+    }
+    free(text);
+    if (ok && !nk_platform_path_missing(path)) {
+        uint64_t bytes;
+        const NkEntryKind kind = nk_platform_inspect_entry(path, &bytes);
+        ok = kind == (file ? NK_ENTRY_FILE : NK_ENTRY_DIRECTORY);
+        if (ok) {
+            const bool gone = file ? nk_remove_utf8(path) == 0 : nk_platform_remove_tree(path, NULL);
+            fprintf(stderr, "[PLAYER] An unfinished copy of saves %s: %s\n",
+                    gone ? "was removed" : "could not be removed yet", path);
+            if (!gone) return; /* the next start tries again */
+        }
+    }
+    if (!ok) {
+        fprintf(stderr, "[PLAYER] A record of unfinished work was not used; nothing was removed. "
+                        "Check %s\n", aside);
+        if (nk_rename_utf8(record, aside) == 0) (void)player_saves_sync_dir(root);
+        return;
+    }
+    if (nk_remove_utf8(record) == 0) (void)player_saves_sync_dir(root);
+}
+
 /* A failure's place and path go to summary when it is not NULL; disc_id is the game shown. */
 static bool player_swap_recover_locked(const char *root, char *error, size_t error_size,
                                        const char *disc_id, PlayerSaveUnitSummary *summary) {
@@ -16015,7 +16272,10 @@ static bool player_swap_recover_locked(const char *root, char *error, size_t err
     }
     player_swap_clear(marker, PLAYER_SWAP_NEW);
     player_swap_clear(marker, PLAYER_SWAP_ENDED);
-    if (nk_platform_path_missing(marker)) return true;
+    if (nk_platform_path_missing(marker)) {
+        player_work_recover_locked(root);
+        return true;
+    }
     record = player_swap_read(marker);
     if (!record) goto failed;
     if (strchr(record, '\n')) {
@@ -16026,6 +16286,7 @@ static bool player_swap_recover_locked(const char *root, char *error, size_t err
         }
         free(record);
         player_swap_finish(marker);
+        if (nk_platform_path_missing(marker)) player_work_recover_locked(root);
         return true;
     }
     bool shared = strncmp(record, NK_MEMSTICK_KEPT_COPIES_NAME "/",
@@ -16055,6 +16316,7 @@ static bool player_swap_recover_locked(const char *root, char *error, size_t err
     }
     free(record);
     player_swap_finish(marker);
+    if (nk_platform_path_missing(marker)) player_work_recover_locked(root);
     return true;
 failed:
     free(record);
@@ -16079,7 +16341,8 @@ static bool player_saves_recover_detail(char *error, size_t error_size, const ch
         if (!record) {
             /* Nothing to recover; files of records that never were or are over go when the lock is free. */
             if ((player_swap_count(marker, PLAYER_SWAP_NEW) != 0u ||
-                 player_swap_count(marker, PLAYER_SWAP_ENDED) != 0u) &&
+                 player_swap_count(marker, PLAYER_SWAP_ENDED) != 0u ||
+                 player_work_is_noted(paths.saves)) &&
                 player_stick_take_lock(&paths, &lock, &io)) {
                 const bool cleared = player_swap_recover_locked(paths.saves, error, error_size, disc_id,
                                                                 summary);
@@ -17539,6 +17802,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     char reason[160] = "";
     bool moved_any = false;
     bool keep_staging = false;
+    bool moved_away = false;   /* a move that was reported as failed */
     bool sync_failed = false;
     char safety[NK_MAX_PATH + 128] = "";
     PlayerSavesResult result = PLAYER_SAVES_FAILED;
@@ -17654,8 +17918,20 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
        unit goes in by a rename. */
     snprintf(base, sizeof(base), "%s%c.%s-restore-%s", stick.paths.saves, sep, game->disc_id,
              stamp);
-    if (!player_saves_free_path(staging, sizeof(staging), base, "", 1u, 99u) ||
-        !nk_platform_mkdir_p(staging)) {
+    bool room = player_saves_free_path(staging, sizeof(staging), base, "", 1u, 99u);
+    if (room) {
+        const char **live = (const char **)calloc(count, sizeof(*live));
+        size_t lives = 0u;
+        for (size_t i = 0u; live && i < count; ++i) {
+            if (units[i].replace) live[lives++] = units[i].stick_path;
+        }
+        if (live) player_work_note_folder(app, staging, live, lives);
+        free(live);
+        room = nk_platform_mkdir_p(staging);
+    }
+    if (!room) {
+        player_work_end(app, staging);
+        player_saves_drop_backup(safety);
         player_saves_error(error, error_size, "A folder for the restore could not be made in the "
                            "saves folder. Nothing was restored.");
         goto done;
@@ -17664,13 +17940,12 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     nk_zip_reader_close(reader);
     reader = NULL;
     if (status == NK_ZIP_ERR_STOPPED || (status == NK_ZIP_OK && !player_saves_commit(app))) {
-        (void)nk_platform_remove_tree(staging, NULL);
-        player_saves_drop_backup(safety);
+        player_saves_refused(app, staging, NULL, safety);
         result = PLAYER_SAVES_STOPPED;
         goto done;
     }
     if (status != NK_ZIP_OK) {
-        (void)nk_platform_remove_tree(staging, NULL);
+        player_saves_refused(app, staging, NULL, safety);
         snprintf(sub, sizeof(sub), "Nothing was restored: the backup %s could not be unpacked.",
                  name);
         player_saves_zip_error(error, error_size, sub, &zerr);
@@ -17679,7 +17954,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
     snprintf(base, sizeof(base), "%s%c%s-restore-%s", stick.paths.kept_copies, sep, game->disc_id,
              stamp);
     if (!player_saves_free_path(kept_dir, sizeof(kept_dir), base, "", 1u, 99u)) {
-        (void)nk_platform_remove_tree(staging, NULL);
+        player_saves_refused(app, staging, NULL, safety);
         player_saves_error(error, error_size, "No free name for the kept copies of this restore. "
                            "Nothing was restored.");
         goto done;
@@ -17708,12 +17983,12 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         }
         if (unit->replace) {
             if (!player_swap_begin(stick.paths.saves, true, to, aside, marker, sizeof(marker))) {
-                (void)nk_platform_describe_os_error(nk_platform_last_os_error(), reason,
-                                                    sizeof(reason));
+                player_saves_os_reason(reason, sizeof(reason));
                 player_saves_error(error, error_size,
                                    "The save %s could not be moved to Kept copies%s%s, so the "
                                    "restore stopped. It is as it was.", unit->stick_path,
                                    reason[0] ? ": " : "", reason);
+                moved_away = nk_platform_path_missing(to);
                 break;
             }
             moved_any = unit->kept = true;
@@ -17724,8 +17999,7 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         }
         if (player_saves_rename(from, to) != 0) {
             bool back;
-            (void)nk_platform_describe_os_error(nk_platform_last_os_error(), reason,
-                                                sizeof(reason));
+            player_saves_os_reason(reason, sizeof(reason));
             back = !unit->replace || player_saves_rename(aside, to) == 0;
             if (unit->replace && back) player_swap_finish(marker);
             keep_staging = !back;
@@ -17756,7 +18030,16 @@ static PlayerSavesResult player_saves_restore_stick(PlayerApp *app, int game_ind
         }
         if (unit->replace) player_swap_finish(marker);
     }
-    if (!keep_staging) (void)nk_platform_remove_tree(staging, NULL);
+    bool touched = written > 0u || keep_staging || moved_away;
+    for (size_t i = 0u; !touched && i < count; ++i) touched = units[i].kept;
+    if (keep_staging) {
+        player_work_forget(app); /* a restored save is in it */
+    } else if (!touched) {
+        player_saves_refused(app, staging, NULL, safety);
+    } else {
+        (void)nk_platform_remove_tree(staging, NULL);
+        player_work_end(app, staging);
+    }
     if (kept && kept_size && moved_any) snprintf(kept, kept_size, "%s", kept_dir);
     const bool claimed = player_restore_claim(app, game_index, &stick, units, count,
                                               others_note, sizeof(others_note), &others);
@@ -17883,7 +18166,15 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
     result = PLAYER_SAVES_FAILED;
     /* The copy is made outside the stick, where no game lists it, and goes in by a rename. */
     snprintf(base, sizeof(base), "%s%c.%s-add-%s", stick.paths.saves, sep, name, stamp);
-    if (!player_saves_free_path(temp, sizeof(temp), base, "", 1u, 99u) || !nk_platform_mkdir_p(temp)) {
+    bool room = player_saves_free_path(temp, sizeof(temp), base, "", 1u, 99u);
+    if (room) {
+        const char *const live[] = {stick_relative};
+        player_work_note_folder(app, temp, live, exists ? 1u : 0u);
+        room = nk_platform_mkdir_p(temp);
+    }
+    if (!room) {
+        player_work_end(app, temp);
+        player_saves_drop_backup(safety);
         player_saves_error(error, error_size, "A folder for the copy could not be made in the "
                            "saves folder. No save was added.");
         player_saves_remove_fresh(savedata, fresh);
@@ -17892,10 +18183,9 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
     memset(&copy, 0, sizeof(copy));
     copy.app = app;
     if (!player_saves_copy_tree(picked, temp, 1u, &copy) || !player_saves_commit(app)) {
-        (void)nk_platform_remove_tree(temp, NULL);
+        player_saves_refused(app, temp, exists ? target : NULL, safety);
         player_saves_remove_fresh(savedata, fresh);
         if (copy.stopped || !player_saves_go_on(app, 0u)) {
-            player_saves_drop_backup(safety);
             result = PLAYER_SAVES_STOPPED;
             goto done;
         }
@@ -17912,9 +18202,8 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
             !player_path_parent_folder(aside, parent, sizeof(parent)) ||
             !nk_platform_mkdir_p(parent) ||
             !player_swap_begin(stick.paths.saves, true, target, aside, marker, sizeof(marker))) {
-            (void)nk_platform_describe_os_error(nk_platform_last_os_error(), reason,
-                                                sizeof(reason));
-            (void)nk_platform_remove_tree(temp, NULL);
+            player_saves_os_reason(reason, sizeof(reason));
+            player_saves_refused(app, temp, exists ? target : NULL, safety);
             player_saves_error(error, error_size,
                                "The save \"%s\" already there could not be moved to Kept "
                                "copies%s%s. Nothing was changed.", name, reason[0] ? ": " : "",
@@ -17924,10 +18213,11 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
     }
     if (player_saves_rename(temp, target) != 0) {
         bool back;
-        (void)nk_platform_describe_os_error(nk_platform_last_os_error(), reason, sizeof(reason));
+        player_saves_os_reason(reason, sizeof(reason));
         back = !exists || player_saves_rename(aside, target) == 0;
         if (exists && back) player_swap_finish(marker);
-        if (back) (void)nk_platform_remove_tree(temp, NULL);
+        if (back) player_saves_refused(app, temp, exists ? target : NULL, safety);
+        else player_work_forget(app); /* the added save is in it */
         player_saves_error(error, error_size,
                            back ? "\"%s\" could not be put in place%s%s. Nothing was changed."
                                 : "\"%s\" could not be put in place%s%s, and the save there "
@@ -17935,6 +18225,7 @@ static PlayerSavesResult player_saves_add_stick(PlayerApp *app, int game_index, 
                            name, reason[0] ? ": " : "", reason, aside);
         goto done;
     }
+    player_work_end(app, temp);
     if (!player_saves_sync_dir(savedata) ||
         (exists && (!player_path_parent_folder(aside, parent, sizeof(parent)) ||
                     !player_saves_sync_dir(parent)))) {
@@ -18083,10 +18374,14 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
         return PLAYER_SAVES_FAILED;
     }
     /* The copy is made beside the game's folder, where no game lists it, and goes in by a rename. */
+    const char *const whole[] = {target};
+    temp[0] = '\0';
     if (!player_path_parent_folder(folder, root, sizeof(root)) ||
         (snprintf(base, sizeof(base), "%s%c.%s-add-%s", root, sep, name, stamp),
          !player_saves_free_path(temp, sizeof(temp), base, "", 1u, 99u)) ||
-        !nk_platform_mkdir_p(temp)) {
+        (player_work_note_folder(app, temp, whole, exists ? 1u : 0u), !nk_platform_mkdir_p(temp))) {
+        player_work_end(app, temp);
+        player_saves_drop_backup(safety);
         player_saves_error(error, error_size, "A folder for the copy could not be made in %s. "
                            "No save was added.", savedata);
         player_saves_remove_fresh(savedata, fresh);
@@ -18095,10 +18390,9 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
     memset(&copy, 0, sizeof(copy));
     copy.app = app;
     if (!player_saves_copy_tree(picked, temp, 1u, &copy) || !player_saves_commit(app)) {
-        (void)nk_platform_remove_tree(temp, NULL);
+        player_saves_refused(app, temp, exists ? target : NULL, safety);
         player_saves_remove_fresh(savedata, fresh);
         if (copy.stopped || !player_saves_go_on(app, 0u)) {
-            player_saves_drop_backup(safety);
             return PLAYER_SAVES_STOPPED;
         }
         player_saves_error(error, error_size, "\"%s\" could not be copied: %s No save was added.",
@@ -18110,9 +18404,8 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
         snprintf(base, sizeof(base), "%s%c.%s-replaced-%s", savedata, sep, name, stamp);
         if (!player_saves_free_path(old, sizeof(old), base, "", 1u, 99u) ||
             !player_swap_begin(root, false, target, old, marker, sizeof(marker))) {
-            (void)nk_platform_describe_os_error(nk_platform_last_os_error(), reason,
-                                                sizeof(reason));
-            (void)nk_platform_remove_tree(temp, NULL);
+            player_saves_os_reason(reason, sizeof(reason));
+            player_saves_refused(app, temp, exists ? target : NULL, safety);
             player_saves_error(error, error_size,
                                "The save \"%s\" already there could not be moved aside%s%s. "
                                "Nothing was changed.", name, reason[0] ? ": " : "", reason);
@@ -18121,10 +18414,11 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
     }
     if (player_saves_rename(temp, target) != 0) {
         bool back;
-        (void)nk_platform_describe_os_error(nk_platform_last_os_error(), reason, sizeof(reason));
+        player_saves_os_reason(reason, sizeof(reason));
         back = !exists || player_saves_rename(old, target) == 0;
         if (exists && back) player_swap_finish(marker);
-        if (back) (void)nk_platform_remove_tree(temp, NULL);
+        if (back) player_saves_refused(app, temp, exists ? target : NULL, safety);
+        else player_work_forget(app); /* the added save is in it */
         player_saves_error(error, error_size,
                            back ? "\"%s\" could not be put in place%s%s. Nothing was changed."
                                 : "\"%s\" could not be put in place%s%s, and the save there "
@@ -18132,6 +18426,7 @@ static PlayerSavesResult player_saves_add_held(PlayerApp *app, int game_index,
                            name, reason[0] ? ": " : "", reason, old);
         return PLAYER_SAVES_FAILED;
     }
+    player_work_end(app, temp);
     /* The swap on the disk before the copy it replaced goes. */
     if (exists && !player_saves_sync_dir(savedata)) {
         player_saves_error(error, error_size,
@@ -18182,6 +18477,8 @@ static bool player_saves_hold_old_folder(PlayerApp *log_app, NkFileLock *lock, b
         nk_platform_file_lock_release(lock);
         *held = false;
         return false;
+    } else {
+        player_work_locked(log_app, real);
     }
     return true;
 }
@@ -18451,7 +18748,7 @@ static bool player_saves_move_aside(const char *saves, bool shared, const char *
         ready = player_saves_sync_dir(up);
     }
     if (!ready || !player_swap_begin(saves, shared, live, aside, marker, sizeof(marker))) {
-        (void)nk_platform_describe_os_error(nk_platform_last_os_error(), reason, sizeof(reason));
+        player_saves_os_reason(reason, sizeof(reason));
         player_saves_drop_empty(saves, made);
         player_saves_error(error, error_size, "\"%s\" could not be moved%s%s. Nothing was "
                            "changed.", name, reason[0] ? ": " : "", reason);

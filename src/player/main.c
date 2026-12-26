@@ -1235,7 +1235,12 @@ static void player_take_android_file_pick(PlayerApp *app, unsigned nav_serial) {
     }
 }
 
-static void player_release_save_folder(void) {
+static void player_release_save_folder(const PlayerUiNk *ui) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    printf("[PLAYER_UI_TEST] save_folder released copying=%d\n", player_ui_nk_saves_job_runs(ui));
+#else
+    (void)ui;
+#endif
     if (!s_save_request) return;
     (void)player_host_save_folder(s_save_request, PLAYER_SAVE_RELEASE, NULL, 0);
     s_save_request = 0;
@@ -1258,7 +1263,7 @@ static void player_poll_save_tree(PlayerUiNk *ui, PlayerApp *app) {
         s_save_prepared = true;
         return;
     }
-    player_release_save_folder();
+    player_release_save_folder(ui);
     player_ui_nk_cancel_save_pick(ui, app);
     if (result == PLAYER_SAVE_UNAVAILABLE) {
         player_app_set_error(app, "SAVES_PICKER_FAILED", "The folder picker didn't open",
@@ -10392,10 +10397,13 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_cheat_db_poll_picker(app);
-    if (!run->running || app->should_quit ||
-        ((app->request_save_folder_picker || s_save_request) &&
-         !player_ui_nk_holds_save_pick(run->next_ui, app))) {
-        player_release_save_folder();
+    if (!run->running || app->should_quit) {
+        /* Closing: a worker can still read the picked folder, so player_shutdown lets go of it
+           after that has ended. */
+        app->request_save_folder_picker = false;
+    } else if ((app->request_save_folder_picker || s_save_request) &&
+               !player_ui_nk_holds_save_pick(run->next_ui, app)) {
+        player_release_save_folder(run->next_ui);
         player_ui_nk_cancel_save_pick(run->next_ui, app);
     } else if (s_save_request || (app->request_save_folder_picker &&
                nk_platform_host_kind() == NK_HOST_ANDROID && !player_ui_test_active(&run->ui_test))) {
@@ -10964,7 +10972,7 @@ static int player_shutdown(PlayerRun *run) {
     destroy_psn_job(&run->psn_job);
     content_import_shutdown(app);
     android_file_shutdown();
-    player_release_save_folder();
+    player_release_save_folder(run->next_ui);
     player_app_finish_content_import(app, false);
     content_import_discard_shutdown(app);
     destroy_disc_check_job(&run->disc_check_job);

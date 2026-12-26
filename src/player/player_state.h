@@ -1336,6 +1336,10 @@ typedef struct {
     uint64_t done, total;   /* bytes read of those to read; total 0 until the copy begins */
     bool stopped;
     bool committed;         /* its last step has begun: it is not asked again */
+    /* The saves folder while the work holds its lock, else empty: only then does it note its
+       unfinished copy for the next start (PLAYER_WORK_RECORD), and noted says that one is there. */
+    char root[NK_MAX_PATH];
+    bool noted;
 } PlayerSavesWatch;
 
 typedef enum {
@@ -2272,6 +2276,8 @@ void player_saves_test_lose_rename_replies(unsigned nth, bool all_after);
 extern bool (*g_player_saves_test_refuse_record_name)(void);
 /* While set, the swap record stays when a swap ends, as a stop before its removal leaves it. */
 void player_saves_test_fail_swap_finish(bool fails);
+/* What becomes of the system's words in the middle of a sentence. */
+void player_saves_test_drop_full_stop(char *text);
 /* As if Nakagawa stopped at the nth rename: it and every later one fail, and the record of the
  * saves on their way stays. 0 ends it. */
 void player_saves_test_stop_at_rename(unsigned nth);

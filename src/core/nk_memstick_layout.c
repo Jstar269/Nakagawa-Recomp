@@ -1491,6 +1491,7 @@ typedef struct {
     size_t count;
     size_t capacity;
     bool failed;
+    const NkMemstickChangedLook *look; /* asked at each entry while the folder is listed, or NULL */
 } UnitEntries;
 
 static bool unit_add_entry(UnitEntries *entries, const char *name, bool is_dir, bool odd) {
@@ -1518,7 +1519,8 @@ static bool unit_add_entry(UnitEntries *entries, const char *name, bool is_dir, 
 
 static bool unit_collect_entry(const char *name, bool is_dir, void *opaque) {
     UnitEntries *entries = opaque;
-    if (!component_valid(name)) {
+    const NkMemstickChangedLook *look = entries->look;
+    if (!component_valid(name) || (look && look->stop && look->stop(look->context))) {
         entries->failed = true;
         return false;
     }
@@ -1617,7 +1619,7 @@ static bool unit_file_digest(const char *path, const char *copy, uint8_t digest[
  * child digests. Empty directories and per-entry types are part of the fingerprint. */
 static bool unit_tree_fingerprint(const char *path, const char *copy, uint8_t digest[32],
                                   UnitWriteTime *latest) {
-    UnitEntries entries = {0};
+    UnitEntries entries = {.look = latest ? latest->look : NULL};
     bool ok = unit_read_entries(path, &entries);
     NkSha256 hash;
     nk_sha256_init(&hash);
@@ -1832,7 +1834,7 @@ static bool unit_listable(const char *root, const char *relative) {
  * for none) was stopped. */
 static bool unit_tree_fits(const char *path, const char *relative, const char *unit_scratch,
                            const char *target, bool *fits, UnitWork *work) {
-    UnitEntries entries = {0};
+    UnitEntries entries = {.look = work ? &work->look : NULL};
     bool ok = unit_read_entries(path, &entries);
     for (size_t i = 0; ok && i < entries.count; ++i) {
         const UnitEntry *entry = &entries.items[i];
