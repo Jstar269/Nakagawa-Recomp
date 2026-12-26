@@ -289,6 +289,44 @@ class TestAddressTakenEntries(unittest.TestCase):
         self.assertNotIn(0x1048, starts)
 
 
+class TestPaddingAfterAReturn(unittest.TestCase):
+    """Code that nothing names but that follows a return and its alignment padding starts at the
+    first instruction after the padding (#5708). The word after the return stays an entry."""
+
+    def _starts(self, after_return, *, returns=0x03E00008, more=()):
+        words = [0x24420001, returns, 0, *after_return, 0x24420004, 0x03E00008, 0, *more]
+        starts, _ = analyze.analyze(FakeElf({0x1000 + 4 * i: w for i, w in enumerate(words)}))
+        return starts
+
+    def test_the_first_instruction_after_the_padding_is_an_entry(self):
+        for count in (1, 2, 5):
+            with self.subTest(padding_words=count):
+                self.assertEqual(self._starts([NOP] * count),
+                                 {0x1000, 0x100C, 0x100C + 4 * count})
+
+    def test_code_right_after_the_return_gets_one_entry(self):
+        self.assertEqual(self._starts([]), {0x1000, 0x100C})
+
+    def test_the_word_after_an_unconditional_branch_gains_no_second_entry(self):
+        # `b 0x1000`: the padding before a loop head inside a function looks the same.
+        self.assertEqual(self._starts([NOP], returns=0x1000FFFE), {0x1000, 0x100C})
+
+    def test_code_a_function_already_owns_is_not_split(self):
+        # The entry branches to 0x1014, the first instruction after the padding.
+        words = {0x1000: 0x10400004, 0x1004: 0, 0x1008: 0x03E00008, 0x100C: 0, 0x1010: 0,
+                 0x1014: 0x24420004, 0x1018: 0x03E00008, 0x101C: 0}
+        self.assertEqual(analyze.analyze(FakeElf(words))[0], {0x1000, 0x1010})
+
+    def test_a_bare_return_after_the_padding_stays_folded(self):
+        # 0x24420004 is the slot of a `jr $ra` that starts right after the padding.
+        words = [0x24420001, 0x03E00008, 0, NOP, 0x03E00008, 0x24420004]
+        starts, _ = analyze.analyze(FakeElf({0x1000 + 4 * i: w for i, w in enumerate(words)}))
+        self.assertEqual(starts, {0x1000, 0x100C})
+
+    def test_padding_that_ends_the_image_names_no_entry(self):
+        self.assertEqual(self._starts([], more=(NOP, NOP)), {0x1000, 0x100C, 0x1018})
+
+
 def _computed_goto_words(index_def=0x30C3000C, inserted=(), la_low=0x24211030):
     # memset tail: v1 = n & 12; jr (pad_base - v1) into a ladder of word stores.
     # `inserted` words go between the index definition and the `la`.

@@ -371,6 +371,19 @@ def _program(corpus: dict[str, Any], program_id: str) -> dict[str, Any]:
     return program
 
 
+def _find_make(path: str | None = None) -> str | None:
+    """GNU Make on *path* (PATH without one), or None: an MSYS2 UCRT64 setup has only mingw32-make (#6032)."""
+    return shutil.which("mingw32-make", path=path) or shutil.which("make", path=path)
+
+
+def _make_program(path: str) -> str:
+    """GNU Make on *path*, asked for as the other tools do."""
+    make = _find_make(path)
+    if make is None:
+        _fail("GNU Make is missing: PATH has neither mingw32-make nor make")
+    return make
+
+
 def build_program(program_id: str, pspdev: Path, out: Path, sources: Path | None = None) -> None:
     """Build a pinned program's guest ELF or PRX in scratch and write it to a new output file."""
     corpus = load_corpus()
@@ -404,7 +417,7 @@ def build_program(program_id: str, pspdev: Path, out: Path, sources: Path | None
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(data)
         sample = root / program["sample_dir"]
-        subprocess.run(["make", target], cwd=sample, env=env, check=True, timeout=180)
+        subprocess.run([_make_program(env["PATH"]), target], cwd=sample, env=env, check=True, timeout=180)
         with (sample / target).open("rb") as elf:
             out.parent.mkdir(parents=True, exist_ok=True)
             with out.open("xb") as output:
@@ -683,7 +696,9 @@ def host_problems(pspdev: Path) -> list[str]:
     """What this host lacks for a smoke; an empty list when it can run one."""
     if not sys.platform.startswith("linux") or not linux_pidfds_available():
         return ["Linux with pidfds (the corpus builds with the Linux PSPDEV release)"]
-    problems = [f"{tool} on PATH" for tool in ("make", "gcc") if shutil.which(tool) is None]
+    problems = [] if _find_make() else ["mingw32-make or make on PATH"]
+    if shutil.which("gcc") is None:
+        problems.append("gcc on PATH")
     problems += [f"bin/{tool} in the PSPDEV installation" for tool in ("psp-gcc", "psp-config", "mksfoex", "pack-pbp")
                  if not (pspdev / "bin" / tool).is_file()]
     if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
@@ -845,8 +860,9 @@ def smoke(program_ids: list[str], pspdev: Path, work: Path, sources: Path | None
     python = shutil.which(os.environ.get("PYTHON") or sys.executable)
     assert python is not None
     host = SmokeHost(pspdev, work, sources.resolve() if sources else None, python)
-    _run_stage("tools", ["make", f"-j{os.cpu_count() or 1}", "CC=gcc", f"BUILD_ROOT={host.tools}", "player",
-                         "package-builder-test-bin", "player-state-test-bin"], host.env() | {"SDL_VIDEODRIVER": "dummy"},
+    env = host.env() | {"SDL_VIDEODRIVER": "dummy"}
+    _run_stage("tools", [_make_program(env.get("PATH", "")), f"-j{os.cpu_count() or 1}", "CC=gcc", f"BUILD_ROOT={host.tools}",
+                         "player", "package-builder-test-bin", "player-state-test-bin"], env,
                log=work / "tools.txt", timeout=900)
     unexpected: set[str] = set()
     for program in programs:
