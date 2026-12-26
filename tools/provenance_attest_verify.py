@@ -1935,7 +1935,8 @@ def rule_test_split(
     trusted_policy,
     candidate_policy,
 ) -> RuleTestSplit:
-    """Apply the trusted test-file class rule to one profile change (``split_rule_test_files``).
+    """Apply the trusted class rules (test files, documentation pages) to one profile change
+    (``split_rule_test_files``).
 
     A profile that is not in canonical form gets no split, so its whole change still needs an
     authority (and the authority's own check then names the form).
@@ -2089,9 +2090,9 @@ def generate_ephemeral_controls(
     )
     candidate_policy_matches_trusted = candidate_policy_raw == base_policy_bytes
     policy_delta: dict | None = None
-    # The trusted test-file class rule takes the test files it admits out of the profile change
-    # before any authority is consulted; a V1/V2 authority binds the whole blessed profile, so it
-    # gets no split.
+    # The trusted class rules take the test files and documentation pages they admit out of the
+    # profile change before any authority is consulted; a V1/V2 authority binds the whole blessed
+    # profile, so it gets no split.
     split = RuleTestSplit((), (), None)
     if not candidate_policy_matches_trusted and blessed_policy_file is None:
         split = rule_test_split(
@@ -2209,8 +2210,8 @@ def generate_ephemeral_controls(
             policy_delta = _full_policy_delta(base_policy_bytes, candidate_policy_raw)
         candidate_policy_matches_trusted = True
     elif policy_delta_raw is None and (split.added or split.removed) and split.residual_policy_bytes is None:
-        # The whole profile change is test files the trusted test-file class rule admits (or
-        # drops with their files): no authority is needed for it.
+        # The whole profile change is files the trusted class rules admit (or tests they drop
+        # with their files): no authority is needed for it.
         check_rule_added()
         policy_delta = _full_policy_delta(base_policy_bytes, candidate_policy_raw)
         candidate_policy_matches_trusted = True
@@ -2364,11 +2365,11 @@ def policy_delta_key_v4(*, repo: Path, base_rev: str, candidate_rev: str) -> str
 
 
 def policy_delta_key_v4_residual(*, repo: Path, base_rev: str, candidate_rev: str) -> str:
-    """The V4 name of what the test-file class rule leaves of this profile change, or ``none``.
+    """The V4 name of what the class rules leave of this profile change, or ``none``.
 
-    The rule (``provenance_ledger.rule_refusal_for_test_file``) reads each added test file's
-    bytes, so both trees are read. ``none`` means the whole change is test files the rule admits
-    (or drops with their files) and no authority is needed; otherwise this is the name an
+    The rules (``provenance_ledger.rule_refusal_for_test_file`` and ``rule_refusal_for_doc_file``)
+    read each added file's bytes, so both trees are read. ``none`` means the whole change is files
+    the rules admit (or tests they drop with their files) and no authority is needed; otherwise this is the name an
     admission made with the rule files its V4 delta under, which ``--policy-delta-key-v4``
     equals when the rule took nothing out.
     """
