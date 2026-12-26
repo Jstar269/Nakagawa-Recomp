@@ -65298,6 +65298,13 @@ static void test_module_id_queries_resolve_owning_module(void) {
     memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = 0x09f00000u;
     expect(sr_syscall(&cpu, NID_GET_ID_BY_ADDR) == UNKNOWN_MODULE,
            "an address outside every image is owned by no module");
+    /* Failing before: each answered 0x8002012E (selfunload.expected records 0x800200D3). */
+    static const uint32_t kernel_addr[] = {0x88000000u, 0x80000000u | A_BASE};
+    for (size_t i = 0; i < 2u; i++) {
+        memset(&cpu, 0, sizeof(cpu)); cpu.r[4] = kernel_addr[i];
+        expect(sr_syscall(&cpu, NID_GET_ID_BY_ADDR) == 0x800200d3u,
+               "a kernel address is refused as an address, not as an unknown module");
+    }
     memset(&cpu, 0, sizeof(cpu)); cpu.r[31] = 0x09f00000u;
     expect(sr_syscall(&cpu, NID_GET_ID) == UNKNOWN_MODULE,
            "sceKernelGetModuleId from code no module owns is refused");

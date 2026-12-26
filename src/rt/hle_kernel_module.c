@@ -1781,10 +1781,12 @@ static uint32_t module_uid_at(uint32_t addr) {
     return 0u;
 }
 
-/* An address no live module owns -- unmapped, or the range of a module since unloaded --
- * is refused. The PSP's error for it is unmeasured; this is the kernel's unknown-module
- * error, assumed until a hardware capture pins it. */
+/* As PSPAutotests recorded on a PSP (tests/modules/selfunload/selfunload.expected, e37443a6): an
+ * address no module owns, 0 included, is 0x8002012E, and a kernel address is 0x800200D3. It is
+ * refused for its top bit alone, so 0x88000000 and up never name the module at the user address
+ * below it. */
 static uint32_t h_GetModuleIdByAddress(CpuState *s) {
+    if (A0 & 0x80000000u) return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
     uint32_t uid = module_uid_at(A0);
     return uid ? uid : SCE_KERNEL_ERROR_UNKNOWN_MODULE;
 }

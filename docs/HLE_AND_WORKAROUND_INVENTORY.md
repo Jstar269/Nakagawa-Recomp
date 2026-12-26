@@ -1101,7 +1101,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): a call from a child module's code answers the child
   - Evidence: tests/native/hle_thread_selftest.c:test_module_id_queries_resolve_owning_module
 - **`h_GetModuleIdByAddress`** (`sceKernel`): `sceKernelGetModuleIdByAddress` (0xd8b73127)
-  - Limitation: owned, unowned and unloaded addresses follow the recordings; a kernel address answers 0x8002012E here where the PSP recorded 0x800200D3
+  - Limitation: owned, unowned, unloaded and kernel addresses follow the recordings; the recording has one kernel address, and every address with its top bit set is refused here
   - Evidence: PSPAutotests tests/modules/selfunload/selfunload.expected (e37443a6, recorded on a PSP): an address in a module's text answers that module, one past its end or 0 answers 0x8002012E, a kernel address 0x800200D3
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)
   - Evidence: tests/native/hle_thread_selftest.c:test_module_id_queries_resolve_owning_module

@@ -3015,7 +3015,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "docs/HARDWARE_ORACLE.md (PSP-HLE-SELFSTOP-001: self-stop-arg0, self-stop-arg1)",
             "tests/native/hle_thread_selftest.c:test_module_id_queries_resolve_owning_module",
         ],
-        "limitation": "owned, unowned and unloaded addresses follow the recordings; a kernel address answers 0x8002012E here where the PSP recorded 0x800200D3",
+        "limitation": "owned, unowned, unloaded and kernel addresses follow the recordings; the recording has one kernel address, and every address with its top bit set is refused here",
     },
     "h_GetModuleId": {
         "status": "partial",
