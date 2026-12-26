@@ -940,9 +940,9 @@ psmf-media-selftest-csc-mutant: $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(GENERIC_
 # all twenty-seven: hle_mpeg.c and the presentation boundary its A/V measurement drives
 # (display, audio, audio_codec, route, input), plus tests/native/hle_focus_media_stubs.c for the
 # calls into the rest of HLE. tools/hle_focus_check.py then reads the executable's symbol table
-# and fails if any excluded HLE file was linked. The three --videorec-audio runs record ten VBLANKs while the
-# production sceAudioOutputBlocking, sceAudioOutput2OutputBlocking (44.1 kHz) and 48000 Hz
-# sceAudioSRCOutputBlocking handlers play a block: each fails if its recorder hook in
+# and fails if any excluded HLE file was linked. The three --videorec-audio runs record two guest threads,
+# one of which plays through the production sceAudioOutputBlocking, sceAudioOutput2OutputBlocking (44.1 kHz) or
+# 48000 Hz sceAudioSRCOutputBlocking handler: each fails if its recorder hook in
 # hle_audio.c is gone or skips its channel (#1273). $(HLE_OBJS) are only the symbol reference.
 # The runtime's src/core objects (nk_font, nk_json, nk_xb, nk_input_profile and the platform file)
 # come from native-core-objects-core, which native-core-tests builds for the product core tests

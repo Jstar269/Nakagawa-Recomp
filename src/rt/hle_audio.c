@@ -670,6 +670,25 @@ static void audio_wait(uint32_t ch, uint32_t us) {
     if (now > due && !sched_clock_deterministic() && !sched_fast_forward_on()) audio_note_late_wake(ch, now - due);
 }
 
+static int s_audio_wait_unmoved_noted;
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_audio_wait_note_reset(void) { s_audio_wait_unmoved_noted = 0; }
+#endif
+/* A wait outside a guest thread (an interrupt handler, or a caller with no scheduler) ends at once and moves no guest
+ * time. The queue model (audio_vq_on) drains in guest time alone, so another wait would find the same queue, for ever.
+ * A guest thread never gets here: its wait always moves the clock, by a microsecond at least. The host's own queue
+ * drains by itself, and there a wait that moved nothing proves nothing. */
+static int audio_wait_moved_nothing(uint32_t ch, uint64_t before_us, int before, int now) {
+    if (now != before || now_usec() != before_us || !audio_vq_on((int)ch)) return 0;
+    if (!s_audio_wait_unmoved_noted) {
+        s_audio_wait_unmoved_noted = 1;
+        fprintf(stderr, "HLE: AUDIO_WAIT_UNMOVED: a blocking output on channel %u was called outside a guest thread, where "
+                        "no wait moves the clock. It returns with %d frames left to play; what a PSP does there is not "
+                        "measured.\n", ch, now);
+    }
+    return 1;
+}
+
 /* A blocking output's wait, after its frames were pushed: until the queue the guest sees is
  * back down to one period (`period` mixer frames). With no host queue (-1) or no period it
  * paces open-loop, waiting out the `pushed` mixer frames it handed over (1 ms when none).
@@ -700,8 +719,11 @@ static void audio_wait_for_one_period(uint32_t ch, uint32_t period, uint32_t pus
     if ((uint32_t)q > period && !audio_vq_on((int)ch))
         q = (int)(period + audio_host_hold_fill(ch, period, (uint32_t)q - period));
     while (q >= 0 && (uint32_t)q > period) {
+        const uint64_t before_us = now_usec();
+        const int before = q;
         audio_wait(ch, audio_frames_to_us(ch, (uint32_t)q - period));
         q = hle_audio_queued((int)ch);
+        if (audio_wait_moved_nothing(ch, before_us, before, q)) break;   /* the block is queued: the caller gets its count */
     }
     audio_note_lead((int)ch, q);
 }
