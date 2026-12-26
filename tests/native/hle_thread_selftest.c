@@ -67407,7 +67407,10 @@ static void test_guest_log_framing(void) {
                    MEM_R32(result) == sizeof(text) - 1u && MEM_R32(result + 4u) == 0u,
                    "guest log: collect the queued write's unchanged byte count");
         } else {
-            expect(rc == sizeof(text) - 1u, "guest log: unchanged guest byte count");
+            /* sceKernelPrintf answers 0 on a PSP (PSP-HLE-USER-MISC-001 misc-printf). Failing before:
+             * it answered the length, as the others do. */
+            expect(rc == (writers[i].nid == 0x13a5abefu ? 0u : sizeof(text) - 1u),
+                   "guest log: the writer's answer, a byte count but for sceKernelPrintf's 0");
         }
         const char *log = rt_capture_end();
         expect(strstr(log, writers[i].prefix) && strstr(log, "diagnostic") &&
@@ -67426,6 +67429,17 @@ static void test_guest_log_framing(void) {
     const char *full = rt_capture_end();
     expect(count_occurrences(full, "GAMELOG: ") == 2 &&
            strcspn(full, "\r\n") < 1023u, "guest log: Android pump cannot split off a bare continuation");
+
+    /* The other two texts of misc-printf. */
+    static const char formatted[] = "%d %s\n", argument[] = "x";
+    fd_guest_copy(buf, formatted, sizeof(formatted));
+    fd_guest_copy(buf + 0x40u, argument, sizeof(argument));
+    rt_capture_begin();
+    const uint32_t two = std_handle_call(0x13a5abefu, buf, 7u, buf + 0x40u);
+    const char *written = rt_capture_end();
+    expect(two == 0u && strstr(written, "GAMELOG: 7 x"), "sceKernelPrintf writes its arguments and answers 0");
+    MEM_W8(buf, 0u);
+    expect(std_handle_call(0x13a5abefu, buf, 0u, 0u) == 0u, "sceKernelPrintf of an empty text answers 0");
 
     /* A diagnostic argument such as a missing guest path also shares the stream. */
     fd_guest_copy(buf, text, sizeof(text));

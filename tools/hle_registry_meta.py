@@ -1080,9 +1080,10 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         "status": "partial",
         "evidence": [
             "public ABI (PSPSDK pspopenpsid.h: sceOpenPSIDGetOpenPSID)",
+            "probe case hle-user-misc, row misc-psid (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): answers 0, writes 16 bytes and nothing behind them, the same both times; the bytes were not recorded",
             "tests/native/hle_thread_selftest.c:test_console_profile_identity",
         ],
-        "limitation": "no PSP measurement: answers 0 with the 16 bytes of the console profile, never a real console's; the refusal of NULL or an unwritable output is the runtime's",
+        "limitation": "answers 0 with the 16 bytes of the console profile, never a real console's; the refusal of NULL or an unwritable output is the runtime's",
     },
     "h_NetTerm": {
         "status": "partial",
@@ -3641,14 +3642,23 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "runs a pending callback, then waits the full duration; the context refusal is recorded, the callback order and the delay's length are source-tested, not measured",
     },
+    "h_KernelPrintf": {
+        "status": "partial",
+        "evidence": [
+            "probe case hle-user-misc, row misc-printf (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): 0 for a plain text, for one with a number and a string, and for an empty one",
+            "tests/native/hle_thread_selftest.c:test_guest_log_framing",
+        ],
+        "limitation": "the text goes to the host log; the answer for an unreadable format, 0x80000103 here, is not measured, nor is the call with a debug console attached",
+    },
     "h_LibcClock": {
         "status": "partial",
         "evidence": [
+            "probe case hle-user-misc, row misc-time (one PSP-3000, 2026-12-26, boot 436; its record comes with the PSP probes of #6094): over a 20 ms delay it advances with the system time, 1 microsecond apart, from another zero",
             "PSPAutotests tests/misc/libc.expected (e37443a6, recorded on a PSP): sceKernelLibcClock: OK (the value advances)",
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
             "tests/native/hle_thread_selftest.c:test_delay_advances_unified_timeline",
         ],
-        "limitation": "returns the low word of the runtime's microsecond clock; the recording shows only that the value advances, not its origin or rate",
+        "limitation": "returns the low word of the runtime's microsecond clock; on a PSP its zero lay 232.4 seconds after the system time's; what sets it is not measured, and here both start with the program",
     },
     "h_LibcTime": {
         "status": "partial",
@@ -3665,7 +3675,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
             "tests/native/hle_thread_selftest.c:test_bulk_clock_reads_are_side_effect_free",
         ],
-        "limitation": "no PSP measurement: the seconds and microseconds come from the RTC clock, the timezone record's shape and the refusal of an unwritable span are the runtime's own",
+        "limitation": "the values are not measured, only that a PSP answers 0 and writes the timezone record (probe case hle-user-misc, row misc-time): the seconds and microseconds come from the RTC clock, the timezone record's shape and the refusal of an unwritable span are the runtime's own",
     },
     # Interrupt-enable predicate: returns 1 when the CPU interrupt state is enabled. The selftest
     # reads it before and after SuspendIntr/ResumeIntr in the production scheduler path.
@@ -5180,7 +5190,7 @@ UNREVIEWED_REASONS: dict[str, str] = {
     "h_CreateNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
     "h_DeleteNotifyCallback": "the NID does not derive from this name, so the real function must be identified first",
     "h_IoRename": "#5715 carries its PSP measurements (PSP-HLE-IO-NAMES-001); review it on those once they land",
-    "h_KernelPrintf": "the return value, and the result for an unreadable format, need a PSP measurement",
+    "h_KernelStdioPrintf": "answers the length of the text; the return value needs a PSP measurement",
     "h_LoadExec": "the refusals and what the next program receives need a PSP measurement",
     "h_LoadModuleByID": "no recorded cell and no test enters it through its NID; a load by descriptor needs both",
     "h_ModuleStreamWrite": "#5787 corrects its name and return value",
