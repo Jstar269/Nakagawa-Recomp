@@ -1659,7 +1659,6 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 		if [ "$$cell" = ngef-no-shadow ]; then export SR_GPU_TEX_SHADOW_DISABLE=1; fi; \
 		$(GPU_COHERENCE_LEG) --authentic --scale 1 --case "$$cell" || exit $$?; \
 	done
-	@export SR_GPU_BILINEAR_READS=4; $(GPU_COHERENCE_LEG) --case bilinear-exact
 	$(GPU_COHERENCE_RUN) --scale 2 --case exact-modes
 	$(GPU_COHERENCE_RUN) --scale 4 --case exact-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case colour-modes
@@ -2185,7 +2184,7 @@ gpu-dst-read-mutants: shader-verify $(RT_GE_O)
 # a line that reads the destination (the snapshot route), 8 drops the rule that keeps a line whose
 # texture overlaps its own framebuffer on ge.c, 9 sizes an 8888 framebuffer at 2 bytes a pixel, 10
 # sees only a texture that starts inside the framebuffer (fallback-reasons catches 9 and 10), 11 leaves
-# psp.frag's integer texel path off, so a linear texel comes from the sampler, 12 calls exactly one texel
+# psp.frag's integer texel path off, so a line's filter is picked from derivatives that a line's pixels don't have, 12 calls exactly one texel
 # per pixel minified, 13 keeps the vertex alpha of an antialiased line, 14 samples an antialiased line at
 # its vertices' texture coordinates, and 15 draws a clear-mode line on the GPU
 # with the sprite clear state (#3249), so the lines case's clear-mode list takes no fallback. Each builds its
@@ -2204,7 +2203,7 @@ gpu-line-mutants: shader-verify $(RT_GE_O)
 			8) kill="lines\]: tex-feedback-8888 list took the software fallback for [0-9]+ primitives";; \
 			9) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture in the second half of an 8888 framebuffer gave -1";; \
 			10) args="--case fallback-reasons"; kill="fallback-reasons\]: line texture running into the framebuffer from below it gave -1";; \
-			11) kill="lines\]: tex-linear-8888: [1-9][0-9]* pixels differ from ge.c";; \
+			11) kill="lines\]: tex-mixed-8888: [1-9][0-9]* pixels differ from ge.c";; \
 			12) kill="lines\]: tex-mixed-8888: [1-9][0-9]* pixels differ from ge.c";; \
 			13) kill="lines\]: aa-5551: [1-9][0-9]* pixels differ from ge.c";; \
 			14) kill="lines\]: tex-aa-8888: [1-9][0-9]* pixels differ from ge.c";; \

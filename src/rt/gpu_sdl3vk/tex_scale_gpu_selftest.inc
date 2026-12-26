@@ -1126,6 +1126,16 @@ static int xst_cell_smart2d(void) {
     const uint64_t n0 = s_cnt_smart2d;
     int ok = xst_draw(20.0f, 20.0f);                 /* smart 2D on */
     const uint64_t on_count = s_cnt_smart2d - n0;
+    /* The same sprite with a second level, in the constant level mode at level 0: the filter takes it too, above 1x, where
+     * it shows. At 1x psp.frag filters such levels itself, and the two filters read the same texel. */
+    s_ge->tex_filter = 0x105u; s_ge->tex_max_level = 1u; s_ge->tex_level_mode = 1u; s_ge->tex_lod_bias = 0.0f;
+    s_ge->tex_mip_addr[0] = XST_TEX; s_ge->tex_mip_bufw[0] = XST_W; s_ge->tex_mip_wlog2[0] = s_ge->tex_mip_hlog2[0] = 3u;
+    ge_state_note_external_write();
+    s_tmpl_ok = 0;
+    const uint64_t n2 = s_cnt_smart2d;
+    ok = ok && xst_draw(180.0f, 20.0f);
+    const uint64_t level_count = s_cnt_smart2d - n2;
+    xst_state(XST_BASE, XST_TEX, 3u, 1, 1);
     s_xs_smart2d = 0;
     s_tmpl_ok = 0;
     ok = ok && xst_draw(60.0f, 20.0f);               /* off */
@@ -1143,6 +1153,11 @@ static int xst_cell_smart2d(void) {
     const uint64_t tri_count = s_cnt_smart2d - n1;
     s_xs_factor = factor;
     if (!ok) { fprintf(stderr, "gpu texscale selftest: FAIL smart2d: draw failed\n"); return 0; }
+    if (s_scale > 1 && level_count != 1u) {
+        fprintf(stderr, "gpu texscale selftest: FAIL smart2d: the 1:1 sprite with a second level was classified %llu times (want 1)\n",
+                (unsigned long long)level_count);
+        return 0;
+    }
     if (on_count != 1u || tri_count != 0u) {
         fprintf(stderr, "gpu texscale selftest: FAIL smart2d: the 1:1 sprite was classified %llu times (want 1), "
                         "the perspective triangle %llu (want 0)\n",

@@ -598,8 +598,8 @@ When it holds is one question, `psp_exact(scale)`: in Authentic always, in Enhan
 its own scale) the sampler blends at the coordinate itself, not cut to a sixteenth, so a small texture shown very large is a
 smooth gradient and not 16 steps; `exact-modes` counts them. The color test keeps the PSP's texel in either mode.
 
-Where one weight is 0 two texels are fetched, where both are, one; `SR_GPU_BILINEAR_READS=4` always
-fetches four unless both are 0, for the same picture at another cost, to measure on a card. A replacement of another size, a
+Where both weights are 0 one texel is fetched, else four. Two would do where one weight is 0, but on the cards measured that is
+no faster. A replacement of another size, a
 scaled copy, a host mip chain and a draw under Texture filtering (`tex_af_applies`) keep the sampler, which alone can filter
 anisotropically; `gpu-ace-selftest` holds that in pixels. `cfg.x` bits 3 to 7
 carry the wrap modes, the two filters and the switch for it. Between two mip levels each level is filtered and cut first; a PSP's

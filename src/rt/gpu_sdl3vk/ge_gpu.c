@@ -800,7 +800,6 @@ static int s_ready = 0;
 /* Ace Mode's anisotropy level (ace.h), read once at init: 0 in an authentic run, and when the
  * device gives none. Only then is any anisotropic sampler made. */
 static int s_ace_af = 0;
-static int s_bilinear_four_reads;   /* SR_GPU_BILINEAR_READS=4: psp.frag k_four_reads */
 static uint64_t s_cnt_af_samplers = 0;
 /* Texture scaling and the smart 2D filter (tex_scale.h), read once at init: 0 in an authentic
  * run, and then no scaled image, job or thread is ever made and no draw's filter changes. */
@@ -2786,10 +2785,9 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
     };
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;   st[0].module = k->tnl ? s_vs_tnl : s_vs; st[0].pName = "main";
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = rmw ? s_fs_rmw : s_fs; st[1].pName = "main";
-    /* psp.frag constant_id 0 k_cmask, 1 k_zfunc (-1: the pipeline tests depth), 2 k_zwrite, which only the RMW variant
-     * has, and 3 k_four_reads */
-    typedef struct { int32_t cmask, zfunc; VkBool32 zwrite, four_reads; } RmwConsts;
-    RmwConsts rmw_consts = { (int32_t)k->cmask, -1, VK_FALSE, s_bilinear_four_reads ? VK_TRUE : VK_FALSE };
+    /* psp.frag constant_id 0 k_cmask, 1 k_zfunc (-1: the pipeline tests depth), 2 k_zwrite */
+    typedef struct { int32_t cmask, zfunc; VkBool32 zwrite; } RmwConsts;
+    RmwConsts rmw_consts = { (int32_t)k->cmask, -1, VK_FALSE };
 #if SR_GPU_DSTREAD_MUTANT == 1
     rmw_consts.cmask = 0;
 #endif
@@ -2800,14 +2798,13 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
 #endif
         rmw_consts.zwrite = k->zwrite || SR_GPU_DSTREAD_MUTANT == 17 ? VK_TRUE : VK_FALSE;
     }
-    const VkSpecializationMapEntry rmw_entries[4] = {
+    const VkSpecializationMapEntry rmw_entries[3] = {
         { 0, (uint32_t)offsetof(RmwConsts, cmask), sizeof(int32_t) },
         { 1, (uint32_t)offsetof(RmwConsts, zfunc), sizeof(int32_t) },
         { 2, (uint32_t)offsetof(RmwConsts, zwrite), sizeof(VkBool32) },
-        { 3, (uint32_t)offsetof(RmwConsts, four_reads), sizeof(VkBool32) },
     };
-    VkSpecializationInfo rmw_spec = { 4, rmw_entries, sizeof(rmw_consts), &rmw_consts };
-    if (rmw || s_bilinear_four_reads) st[1].pSpecializationInfo = &rmw_spec;
+    VkSpecializationInfo rmw_spec = { 3, rmw_entries, sizeof(rmw_consts), &rmw_consts };
+    if (rmw) st[1].pSpecializationInfo = &rmw_spec;
 
     VkVertexInputBindingDescription bind = { 0, sizeof(GpuVert), VK_VERTEX_INPUT_RATE_VERTEX };
     VkVertexInputAttributeDescription at[5] = {
@@ -9919,10 +9916,11 @@ static void build_state(int persp, int sprite, Batch *b) {
         b->pc.texsize[1] = (float)ge_tex_fetch_size(g->tex_h);
         /* The level of detail, in psp.frag for every mode (#1373), which filters the levels itself. Such a state
          * always samples a cached chain: a render target bound directly has no levels. With Texture filtering the
-         * constant mode stays on the sampler, which holds its level: an explicit level takes no anisotropy. A sheet
+         * constant mode stays on the sampler, which holds its level: an explicit level takes no anisotropy. So it does where
+         * the picture may be finer than a PSP's (psp_exact), and there the smart 2D filter and sharp game text take it. A sheet
          * has no sampler that could. */
         const int sheet = !tex_mip_chain_supported();
-        if (ge_tex_mip_active(g) && (sheet || tex_lod_per_fragment(g->tex_level_mode) || !tex_af_applies())) {
+        if (ge_tex_mip_active(g) && (sheet || tex_lod_per_fragment(g->tex_level_mode) || (psp_exact(s_scale) && !tex_af_applies()))) {
             flags |= F_LODFRAG;
             lodcfg = (g->tex_level_mode == 2u ? 1u : 0u) | (tex_lod_per_fragment(g->tex_level_mode) ? 0u : LODCFG_CONSTANT) | (((g->tex_filter >> 1) & 1u) << 1) |
                      ((g->tex_max_level & 7u) << 2);
@@ -11730,8 +11728,10 @@ static int hook_tnl_prim(const GeTnlPrim *p) {
     if (nocull) b.key.cull = VK_CULL_MODE_NONE;
     b.key.tnl = 1;
     /* A level of detail picked per fragment needs its triangle's three positions (tri_lod_box),
-     * which psp_tnl.vert, one vertex at a time, does not have: ge.c's T&L sends each to hook_tri. */
-    if (((uint32_t)b.pc.cfg[0] >> 8) & F_LODFRAG) return cpu_profile_hook_leave(0);
+     * which psp_tnl.vert, one vertex at a time, does not have: ge.c's T&L sends each to hook_tri. The
+     * constant mode needs none. */
+    if ((((uint32_t)b.pc.cfg[0] >> 8) & F_LODFRAG) && !((uint32_t)b.pc.cfg[1] >> 24 & LODCFG_CONSTANT))
+        return cpu_profile_hook_leave(0);
     /* A render target bound directly whose texture has rows below it: ge.c's T&L sends each triangle
      * to hook_tri, which knows the rows it reads (tex_reads_below). */
     if ((b.tsrc || b.tsnap) && ge_tex_fetch_size(s_ge->tex_h) > (int)FB_H - (int)b.pc.texsize[3])
@@ -13827,8 +13827,6 @@ static int gegpu_init_parts(void) {
         const char *shadow_disable = getenv("SR_GPU_TEX_SHADOW_DISABLE");
         s_tex_shadow_enabled = !(shadow_disable && shadow_disable[0] &&
                                  strcmp(shadow_disable, "0") != 0);
-        const char *reads = getenv("SR_GPU_BILINEAR_READS");
-        s_bilinear_four_reads = reads && strcmp(reads, "4") == 0;
         const char *readback_full = getenv("SR_GPU_READBACK_FULL");
         s_readback_full = readback_full && readback_full[0] && strcmp(readback_full, "0") != 0;
         const char *sync = getenv("SR_GPU_SYNC_SUBMIT");
