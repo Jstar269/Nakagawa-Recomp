@@ -209,6 +209,15 @@ static NkLanHostStats stats(const Rig *r) {
     return s;
 }
 
+/* Waits until the host has n data connections at work, each with its opening packet read: a PDP
+ * socket that receives, a listener that takes connects. An accepted connection (data_conns) is not
+ * that yet: its opening packet can come later, on a busy machine much later (#6089). */
+static void wait_open(Rig *r, unsigned n) {
+    NkLanHostWorkForTest w;
+    SPIN_UNTIL(r, (nk_lan_host_work_for_test(r->h, &w), w.data_open == n), 5000u);
+    CHECK(w.data_open == n, "the host has %u open data connections (%u)", n, w.data_open);
+}
+
 /* Lobby events a client has received, kept across calls. */
 typedef struct Events {
     NkLobbyEvent ev[64];
@@ -562,8 +571,7 @@ static void test_two_real_clients(void) {
     const int pa = ta->ops->pdp_open(ta, 0x1234u);
     const int pb = tb->ops->pdp_open(tb, 0x2345u);
     CHECK(pa >= 0 && pb >= 0, "both PDP sockets open");
-    SPIN_UNTIL(&r, stats(&r).data_conns == 2u, 2000u);
-    rig_spin(&r, 30u);
+    wait_open(&r, 2u);
     CHECK(ta->ops->pdp_send(ta, pa, MAC_B, 0x2345u, "serve-to-b", 10u) == NK_NET_OK, "A sends to B");
     uint8_t mac[6], buf[128];
     uint16_t port = 0u;
@@ -582,8 +590,7 @@ static void test_two_real_clients(void) {
     /* PTP: A listens, B connects, both ways, B closes. */
     const int ls = ta->ops->ptp_listen(ta, 0x3000u, 2);
     CHECK(ls >= 0, "A listens");
-    SPIN_UNTIL(&r, stats(&r).data_conns == 3u, 2000u);
-    rig_spin(&r, 30u);
+    wait_open(&r, 3u);
     const int cs = tb->ops->ptp_open(tb, 0x4001u, MAC_A, 0x3000u);
     CHECK(cs >= 0, "B connects");
     int cstat = 0;
@@ -644,8 +651,7 @@ static void test_ptp_send_then_close(void) {
     SPIN_UNTIL(&r, stats(&r).groups == 1u, 2000u);
     const int ls = ta->ops->ptp_listen(ta, 0x3000u, 2);
     CHECK(ls >= 0, "send-then-close: A listens");
-    SPIN_UNTIL(&r, stats(&r).data_conns == 1u, 2000u);
-    rig_spin(&r, 30u);
+    wait_open(&r, 1u);
     for (unsigned round = 0u; ls >= 0 && round < 3u; round++) {
         const int cs = tb->ops->ptp_open(tb, (uint16_t)(0x4001u + round), MAC_A, 0x3000u);
         int cstat = 0;
@@ -722,8 +728,7 @@ static void test_four_real_clients(void) {
     /* Every player sends one datagram to every other; each arrives once, from its sender. */
     int ph[4];
     for (unsigned i = 0u; i < 4u; i++) ph[i] = t[i]->ops->pdp_open(t[i], 0x5000u);
-    SPIN_UNTIL(&r, stats(&r).data_conns == 4u, 2000u);
-    rig_spin(&r, 30u);
+    wait_open(&r, 4u);
     for (unsigned i = 0u; i < 4u; i++)
         for (unsigned j = 0u; j < 4u; j++) {
             if (i == j) continue;
@@ -756,8 +761,7 @@ static void test_four_real_clients(void) {
     SPIN_UNTIL(&r, (take(other, &eo), count_kind(&eo, NK_LOBBY_SCAN_COMPLETE) == 1u), 2000u);
     CHECK(eo.n == 1u && eo.ev[0].kind == NK_LOBBY_SCAN_COMPLETE, "another game's scan lists no group");
     const int po = other->ops->pdp_open(other, 0x5000u);
-    SPIN_UNTIL(&r, stats(&r).data_conns == 5u, 2000u);
-    rig_spin(&r, 30u);
+    wait_open(&r, 5u);
     const uint32_t missed = stats(&r).pdp_no_receiver;
     CHECK(other->ops->pdp_send(other, po, MAC_A, 0x5000u, "x", 1u) == NK_NET_OK, "other game sends");
     SPIN_UNTIL(&r, stats(&r).pdp_no_receiver == missed + 1u, 2000u);
@@ -822,6 +826,7 @@ static void test_idle_timeout_and_stalled_host(void) {
               ((uint32_t)b.in[1] | ((uint32_t)b.in[2] << 8) | ((uint32_t)b.in[3] << 16) |
                ((uint32_t)b.in[4] << 24)) == id_a,
           "the group hears the silent player leave");
+    SPIN_UNTIL(&r, raw_closed(&a), 2000u);
     CHECK(raw_closed(&a), "the silent player's connection is closed");
     CHECK(log_has("silent for too long"), "the host logs the idle timeout by name");
     raw_close(&a);
@@ -947,6 +952,7 @@ static void test_hostile_lobby(void) {
     raw_close(&x);
     raw_open(&x, lp, 0u, 0);
     (void)raw_send(&r, &x, login, 100u);
+    SPIN_UNTIL(&r, stats(&r).lobby_conns == 1u, 2000u);
     rig_spin(&r, 30u);
     raw_close(&x);
     SPIN_UNTIL(&r, stats(&r).lobby_conns == 0u, 2000u);
@@ -983,6 +989,7 @@ static void test_slow_lobby_reader(void) {
     memset(&lim, 0, sizeof lim);
     lim.lobby_packets_per_s = 1000000u;
     lim.slow_ms = 1000u; /* four pumps' worth of host clock, so a loaded machine does not trip it */
+    lim.idle_ms = 120000u; /* the group makers say nothing while the rounds run */
     Rig r;
     if (!rig_start(&r, &lim)) return;
     Raw makers[6];
@@ -1001,23 +1008,34 @@ static void test_slow_lobby_reader(void) {
     uint8_t scans[64];
     memset(scans, NK_LOBBY_SCAN, sizeof scans);
 
-    /* A peer that reads keeps up for 400 rounds (2.3 MB of answers) and stays. */
+    /* A peer that reads keeps up for 400 rounds (2.3 MB of answers) and stays. It has read a
+     * round's answers before it asks again: a machine that delivers late could fill the host's
+     * queue although the peer reads (#5443). */
     Raw reader;
     raw_open(&reader, nk_lan_host_lobby_port(r.h), 0u, 2048);
     uint8_t login[NK_LOBBY_LOGIN_SIZE];
     (void)nk_lobby_login(login, MAC_B, "Reads", PRODUCT);
     (void)raw_send(&r, &reader, login, sizeof login);
     SPIN_UNTIL(&r, stats(&r).players == 7u, 2000u);
-    for (unsigned i = 0u; i < 400u && !reader.closed; i++) {
+    const size_t round_bytes = 64u * 91u;
+    unsigned answered = 0u;
+    for (bool late = false; answered < 400u && !reader.closed && !late;) {
         (void)raw_send(&r, &reader, scans, sizeof scans);
-        for (unsigned k = 0u; k < 4u; k++) {
+        const uint64_t round_end = test_now_ms() + 5000u;
+        const size_t want = (answered + 1u) * round_bytes;
+        for (unsigned k = 1u; reader.in_total < want && !reader.closed && !late; k++) {
             nk_lan_host_pump(r.h);
             raw_poll(&reader);
             raw_consume(&reader, reader.in_len);
+            if (k % 64u == 0u) test_sleep_ms(1u);
+            late = test_now_ms() >= round_end;
         }
+        if (reader.in_total >= want) answered++;
     }
-    CHECK(!raw_closed(&reader) && stats(&r).closed_slow == 0u && reader.in_total >= 300u * 64u * 91u,
-          "a lobby peer that reads its answers stays (%u bytes read)", (unsigned)reader.in_total);
+    CHECK(!raw_closed(&reader) && stats(&r).closed_slow == 0u && answered == 400u &&
+              reader.in_total == 400u * round_bytes,
+          "a lobby peer that reads its answers stays (%u rounds, %u bytes read)", answered,
+          (unsigned)reader.in_total);
     raw_close(&reader);
     SPIN_UNTIL(&r, stats(&r).players == 6u, 2000u);
 
@@ -1101,8 +1119,8 @@ static void test_hostile_data(void) {
     /* B's PDP socket, and a stranger at another (loopback) address claiming A's MAC. */
     Raw pb, spoof;
     raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 0);
+    wait_open(&r, 1u);
     raw_data(&r, &spoof, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0x7f000002u, 0);
-    rig_spin(&r, 50u);
     (void)raw_pdp_send(&r, &spoof, MAC_B, 0x5000u, "stolen", 6u);
     SPIN_UNTIL(&r, raw_closed(&spoof), 3000u);
     raw_poll(&pb);
@@ -1114,7 +1132,7 @@ static void test_hostile_data(void) {
     /* A's real PDP socket: one datagram reaches B; an oversized header ends A's socket. */
     Raw pa;
     raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
-    rig_spin(&r, 50u);
+    wait_open(&r, 2u);
     CHECK(raw_pdp_send(&r, &pa, MAC_B, 0x5000u, "hello", 5u), "A sends");
     SPIN_UNTIL(&r, raw_has(&pb, NK_RELAY_PDP_HEADER_SIZE + 5u), 2000u);
     uint8_t mac[6];
@@ -1136,22 +1154,22 @@ static void test_hostile_data(void) {
 
     /* A truncated datagram, then a close: nothing reaches B. */
     raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
-    rig_spin(&r, 50u);
+    wait_open(&r, 2u);
     uint8_t part[NK_RELAY_PDP_HEADER_SIZE + 3];
     (void)nk_relay_pdp_header(part, MAC_B, 0x5000u, 100u);
     memcpy(part + NK_RELAY_PDP_HEADER_SIZE, "abc", 3);
     (void)raw_send(&r, &pa, part, sizeof part);
     rig_spin(&r, 30u);
     raw_close(&pa);
-    rig_spin(&r, 50u);
+    wait_open(&r, 1u); /* the host has read all that A sent, and its end */
     raw_poll(&pb);
-    CHECK(pb.in_len == 0u, "a datagram cut short is never delivered");
+    CHECK(pb.in_len == 0u && stats(&r).pdp_delivered == 1u, "a datagram cut short is never delivered");
 
     /* More datagrams at once than a second's limit, as after a pause: the rest waits for the next
      * second, all of them arrive, and nobody is closed.
      * MUTANT: the first datagram over the limit closes the sender. */
     raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
-    rig_spin(&r, 50u);
+    wait_open(&r, 2u);
     uint8_t burst[60 * (NK_RELAY_PDP_HEADER_SIZE + 1u)];
     for (unsigned i = 0u; i < 60u; i++) {
         (void)nk_relay_pdp_header(burst + i * (NK_RELAY_PDP_HEADER_SIZE + 1u), MAC_B, 0x5000u, 1u);
@@ -1165,6 +1183,7 @@ static void test_hostile_data(void) {
           "sixty datagrams at once against a limit of fifty a second all arrive (%u did)",
           (unsigned)(stats(&r).pdp_delivered - had));
     raw_close(&pa);
+    wait_open(&r, 1u);
 
     /* PTP: a connect with no listener is refused; one nobody accepts times out; a listener that
      * sends is closed; an oversized block ends both ends of a stream. */
@@ -1174,7 +1193,7 @@ static void test_hostile_data(void) {
     raw_close(&x);
     Raw lb;
     raw_data(&r, &lb, NK_RELAY_INIT_PTP_LISTEN, MAC_B, 0x3000u, NULL, 0u, 0u, 0);
-    rig_spin(&r, 50u);
+    wait_open(&r, 2u);
     raw_data(&r, &x, NK_RELAY_INIT_PTP_CONNECT, MAC_A, 0x4001u, MAC_B, 0x3000u, 0u, 0);
     SPIN_UNTIL(&r, raw_has(&lb, NK_RELAY_PTP_CONNECT_SIZE), 2000u);
     CHECK(lb.in_len == NK_RELAY_PTP_CONNECT_SIZE && memcmp(lb.in, MAC_A, 6) == 0 &&
@@ -1244,7 +1263,7 @@ static void test_slow_pdp_reader(void) {
     CHECK(raw_login(&r, &b, MAC_B, "Sleeper", PRODUCT, 0u), "sleeper logs in");
     raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 2048);
     raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
-    rig_spin(&r, 50u);
+    wait_open(&r, 2u);
     static uint8_t frame[NK_RELAY_PDP_HEADER_SIZE + NK_RELAY_PDP_MAX];
     (void)nk_relay_pdp_header(frame, MAC_B, 0x5000u, NK_RELAY_PDP_MAX);
     memset(frame + NK_RELAY_PDP_HEADER_SIZE, 0x5a, NK_RELAY_PDP_MAX);
@@ -1329,8 +1348,7 @@ static void test_one_slow_peer_of_three(void) {
     for (unsigned i = 0u; i < 3u; i++) ph[i] = t[i]->ops->pdp_open(t[i], 0x5000u);
     raw_data(&r, &pd, NK_RELAY_INIT_PDP, MAC_D, nk_relay_port_out(0x5000u, NK_RELAY_PORT_OFFSET), NULL, 0u, 0u,
              2048);
-    SPIN_UNTIL(&r, stats(&r).data_conns == 4u, 2000u);
-    rig_spin(&r, 30u);
+    wait_open(&r, 4u);
     CHECK(stats(&r).data_conns == 4u, "four PDP sockets on port 0x5000");
 
     static uint8_t msg[NK_RELAY_PDP_MAX];
@@ -1338,7 +1356,9 @@ static void test_one_slow_peer_of_three(void) {
     const uint8_t *to[3] = {MAC_B, MAC_C, MAC_D};
     unsigned rounds = 0u, send_failed = 0u, after_close = 0u;
     unsigned got[2] = {0u, 0u}, wrong[2] = {0u, 0u};
-    unsigned had[2] = {0u, 0u}, idle[2] = {0u, 0u}, most_idle = 0u; /* rounds without a datagram */
+    unsigned had[2] = {0u, 0u};
+    uint64_t heard[2], most_idle = 0u; /* the longest time without a datagram, in ms */
+    heard[0] = heard[1] = test_now_ms();
     const uint64_t end = test_now_ms() + 10000u;
     /* Rounds until the sleeper is disconnected, and twenty more after it. */
     while (test_now_ms() < end && after_close < 20u) {
@@ -1354,9 +1374,10 @@ static void test_one_slow_peer_of_three(void) {
         take_rounds(t[1], ph[1], 0u, &got[0], &wrong[0]);
         take_rounds(t[2], ph[2], 1u, &got[1], &wrong[1]);
         for (unsigned k = 0u; k < 2u; k++) {
-            idle[k] = got[k] == had[k] ? idle[k] + 1u : 0u;
+            const uint64_t at = test_now_ms();
+            if (got[k] != had[k]) heard[k] = at;
             had[k] = got[k];
-            if (idle[k] > most_idle) most_idle = idle[k];
+            if (at - heard[k] > most_idle) most_idle = at - heard[k];
         }
         if (stats(&r).closed_slow > 0u) after_close++;
         test_sleep_ms(1u);
@@ -1369,8 +1390,9 @@ static void test_one_slow_peer_of_three(void) {
     const NkLanHostStats s = stats(&r);
     CHECK(send_failed == 0u, "the sender's %u sends all succeed (%u failed)", 3u * rounds, send_failed);
     CHECK(s.pdp_dropped_full > 0u, "datagrams to the receiver that never reads are dropped (%u)", s.pdp_dropped_full);
-    CHECK(most_idle <= 8u, "Two and Three keep receiving while the third is full (%u rounds without a datagram)",
-          most_idle);
+    /* A host that holds the sender for the third holds it for the whole of slow_ms. */
+    CHECK(most_idle < lim.slow_ms / 2u,
+          "Two and Three keep receiving while the third is full (%u ms without a datagram)", (unsigned)most_idle);
     CHECK(s.closed_slow == 1u, "the receiver that never reads is disconnected (%u)", s.closed_slow);
     CHECK(got[0] == rounds && wrong[0] == 0u, "Two gets all %u datagrams in order (%u, %u wrong)", rounds, got[0],
           wrong[0]);
@@ -1461,7 +1483,7 @@ static void test_stream_drain(bool reads) {
     const char *what = reads ? "drain" : "drain to a reader that never reads";
     NkLanHostLimits lim;
     memset(&lim, 0, sizeof lim);
-    lim.slow_ms = 1000u;
+    lim.slow_ms = 2000u; /* well above the 600 ms the full queue is watched for below */
     Rig r;
     if (!rig_start(&r, reads ? NULL : &lim)) return;
     Raw a = {.fd = T_INV}, b = {.fd = T_INV}, lb = {.fd = T_INV};
@@ -1471,7 +1493,7 @@ static void test_stream_drain(bool reads) {
     CHECK(logged_in, "%s: both log in", what);
     if (!logged_in) goto cleanup;
     raw_data(&r, &lb, NK_RELAY_INIT_PTP_LISTEN, MAC_B, 0x3000u, NULL, 0u, 0u, 0);
-    rig_spin(&r, 50u);
+    wait_open(&r, 1u);
     raw_data(&r, &snd, NK_RELAY_INIT_PTP_CONNECT, MAC_A, 0x4002u, MAC_B, 0x3000u, 0u, 0);
     SPIN_UNTIL(&r, raw_has(&lb, NK_RELAY_PTP_CONNECT_SIZE), 2000u);
     raw_consume(&lb, lb.in_len);
@@ -1484,24 +1506,27 @@ static void test_stream_drain(bool reads) {
     raw_consume(&snd, snd.in_len);
     raw_consume(&rcv, rcv.in_len);
 
-    /* A's socket stays full once B's queue has no room for A's next block. */
+    /* A's socket stays full once B's queue has no room for A's next block. Only 500 ms without a byte
+     * show it: a system may grow the socket's send buffer after it first fills and take the whole
+     * queue (#5270), and with nothing queued B's end closes at once. */
     size_t sent = 0u;
     uint64_t moved = test_now_ms();
-    const uint64_t fill_end = moved + 5000u;
-    while (test_now_ms() - moved < 50u && test_now_ms() < fill_end) {
+    const uint64_t fill_end = moved + 20000u;
+    while (test_now_ms() - moved < 500u && test_now_ms() < fill_end) {
         const size_t before = sent;
         drain_send(&snd, &sent);
         nk_lan_host_pump(r.h);
         if (sent != before) moved = test_now_ms();
     }
-    CHECK(test_now_ms() - moved >= 50u && sent > NK_LAN_HOST_DATA_TX_CAP,
+    CHECK(test_now_ms() - moved >= 500u && sent > NK_LAN_HOST_DATA_TX_CAP,
           "%s: A's socket fills (%u bytes) while B reads nothing", what, (unsigned)sent);
 
     raw_close(&a);
-    SPIN_UNTIL(&r, stats(&r).data_conns < 3u, 2000u);
-    rig_spin(&r, 100u);
+    SPIN_UNTIL(&r, stats(&r).players == 1u && stats(&r).data_conns < 3u, 10000u);
+    rig_spin(&r, 100u); /* B's end has to stay, not only to be there now */
     CHECK(stats(&r).players == 1u && stats(&r).data_conns == 2u,
-          "%s: A's player and its end are gone, and B's end stays open while its queue waits", what);
+          "%s: A's player and its end are gone, and B's end stays open while its queue waits (%u players, %u "
+          "data connections, %u slow)", what, stats(&r).players, stats(&r).data_conns, stats(&r).closed_slow);
     NkLanHostWorkForTest work;
     nk_lan_host_work_for_test(r.h, &work);
 
@@ -1522,7 +1547,8 @@ static void test_stream_drain(bool reads) {
               (unsigned)rx.got, (unsigned long long)work.ptp_bytes_queued, (unsigned)rx.wrong);
     } else {
         CHECK(stats(&r).data_conns == 1u && stats(&r).closed_slow == 1u,
-              "%s: the drain ends as slow", what);
+              "%s: the drain ends as slow (%u data connections, %u slow)", what, stats(&r).data_conns,
+              stats(&r).closed_slow);
     }
     CHECK(stats(&r).data_conns == 1u, "%s: only the listener is left", what);
 cleanup:
@@ -1542,7 +1568,7 @@ static bool open_stream(Rig *r, Raw *a, Raw *b, Raw *lb, Raw *snd, Raw *rcv, int
     if (!raw_login(r, a, MAC_A, "Sender", PRODUCT, 0u) || !raw_login(r, b, MAC_B, "Reader", PRODUCT, 0u))
         return false;
     raw_data(r, lb, NK_RELAY_INIT_PTP_LISTEN, MAC_B, 0x3000u, NULL, 0u, 0u, 0);
-    rig_spin(r, 50u);
+    wait_open(r, 1u);
     raw_data(r, snd, NK_RELAY_INIT_PTP_CONNECT, MAC_A, 0x4002u, MAC_B, 0x3000u, 0u, 0);
     SPIN_UNTIL(r, raw_has(lb, NK_RELAY_PTP_CONNECT_SIZE), 2000u);
     raw_consume(lb, lb->in_len);
@@ -1841,7 +1867,7 @@ static void test_stream_end_behind_full_queue(void) {
     uint64_t still_since = test_now_ms();
     unsigned still_pumps = 0u;
     bool sending = true, full = false;
-    const uint64_t fill_end = still_since + 5000u;
+    const uint64_t fill_end = still_since + 20000u;
     while (sending && !full && test_now_ms() < fill_end) {
         if (sent == queued) {
             sending = drain_send_range(&r, &snd, sent, DRAIN_FRAME);
@@ -1910,8 +1936,7 @@ static void test_pdp_over_budget_then_close(void) {
           "datagrams over the budget: both log in");
     raw_data(&r, &pb, NK_RELAY_INIT_PDP, MAC_B, 0x5000u, NULL, 0u, 0u, 0);
     raw_data(&r, &pa, NK_RELAY_INIT_PDP, MAC_A, 0x5000u, NULL, 0u, 0u, 0);
-    SPIN_UNTIL(&r, stats(&r).data_conns == 2u, 2000u);
-    rig_spin(&r, 20u);
+    wait_open(&r, 2u);
     enum { COUNT = 3000, FRAME = NK_RELAY_PDP_HEADER_SIZE + 2u };
     static uint8_t burst[COUNT * FRAME], expected[COUNT * FRAME];
     for (unsigned i = 0u; i < COUNT; i++) {
@@ -2045,7 +2070,7 @@ static void test_limits(void) {
     /* One address holds at most eight lobby connections. */
     Raw same[NK_LAN_HOST_MAX_LOBBY_PER_ADDR + 1u];
     for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_LOBBY_PER_ADDR; i++) raw_open(&same[i], lp, 0u, 0);
-    rig_spin(&r, 100u);
+    SPIN_UNTIL(&r, raw_closed(&same[NK_LAN_HOST_MAX_LOBBY_PER_ADDR]), 2000u);
     CHECK(stats(&r).lobby_conns == NK_LAN_HOST_MAX_LOBBY_PER_ADDR && stats(&r).refused_full == 1u &&
               raw_closed(&same[NK_LAN_HOST_MAX_LOBBY_PER_ADDR]),
           "a ninth lobby connection from one address is refused (%u held)", stats(&r).lobby_conns);
@@ -2056,7 +2081,7 @@ static void test_limits(void) {
     Raw many[NK_LAN_HOST_MAX_LOBBY + 1u];
     uint32_t full = stats(&r).refused_full;
     for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_LOBBY; i++) raw_open(&many[i], lp, 0x7f000100u + i, 0);
-    rig_spin(&r, 100u);
+    SPIN_UNTIL(&r, raw_closed(&many[NK_LAN_HOST_MAX_LOBBY]), 2000u);
     CHECK(stats(&r).lobby_conns == NK_LAN_HOST_MAX_LOBBY && stats(&r).refused_full == full + 1u,
           "a seventeenth lobby connection is refused (%u held)", stats(&r).lobby_conns);
     for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_LOBBY; i++) raw_close(&many[i]);
@@ -2066,7 +2091,7 @@ static void test_limits(void) {
     Raw loose[NK_LAN_HOST_MAX_UNBOUND_PER_ADDR + 1u];
     full = stats(&r).refused_full;
     for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_UNBOUND_PER_ADDR; i++) raw_open(&loose[i], dp, 0u, 0);
-    rig_spin(&r, 100u);
+    SPIN_UNTIL(&r, raw_closed(&loose[NK_LAN_HOST_MAX_UNBOUND_PER_ADDR]), 2000u);
     CHECK(stats(&r).data_conns == NK_LAN_HOST_MAX_UNBOUND_PER_ADDR && stats(&r).refused_full == full + 1u,
           "a ninth unopened data connection from one address is refused (%u held)", stats(&r).data_conns);
     for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_UNBOUND_PER_ADDR; i++) raw_close(&loose[i]);
@@ -2079,9 +2104,10 @@ static void test_limits(void) {
     full = stats(&r).refused_full;
     for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_DATA_PER_PLAYER; i++) {
         raw_data(&r, &socks[i], NK_RELAY_INIT_PDP, MAC_A, (uint16_t)(0x6000u + i), NULL, 0u, 0u, 0);
-        rig_spin(&r, 2u);
+        /* Each is the player's before the next opens: only eight may wait for that at once. */
+        if (i < NK_LAN_HOST_MAX_DATA_PER_PLAYER) wait_open(&r, i + 1u);
     }
-    rig_spin(&r, 100u);
+    SPIN_UNTIL(&r, raw_closed(&socks[NK_LAN_HOST_MAX_DATA_PER_PLAYER]), 2000u);
     CHECK(stats(&r).data_conns == NK_LAN_HOST_MAX_DATA_PER_PLAYER && stats(&r).refused_full == full + 1u,
           "a forty-first data socket of one player is refused (%u held)", stats(&r).data_conns);
     for (unsigned i = 0u; i <= NK_LAN_HOST_MAX_DATA_PER_PLAYER; i++) raw_close(&socks[i]);

@@ -169,6 +169,8 @@ typedef struct NkLanHostWorkForTest {
     uint64_t rx_bytes_moved;
     uint64_t ptp_bytes_queued; /* complete PTP wire bytes queued since start */
     uint32_t frames_last_pump;
+    unsigned data_open;        /* data connections at work for a player: their opening packet is
+                                * read, so a PDP socket receives and a listener takes connects */
     NkLanHostLimits limits;    /* as the host applies them, defaults filled in */
 } NkLanHostWorkForTest;
 void nk_lan_host_work_for_test(const NkLanHost *host, NkLanHostWorkForTest *out);
