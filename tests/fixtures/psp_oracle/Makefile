@@ -461,6 +461,9 @@ CASE_ID = 152
 # 155: the #2135/#2054 SAS volume, WithMix and pitch cells (probe.c, run_sas_mix).
 else ifeq ($(CASE),sas-mix)
 CASE_ID = 155
+# 214: #322's ATRAC3 voices in SAS over synthetic frames (probe.c, run_sas_atrac3).
+else ifeq ($(CASE),sas-atrac3)
+CASE_ID = 214
 # 160: the #286 Media Engine boundary words: sceVideocodec, sceMpegbase and sceAudiocodec
 # CheckNeedMem on synthetic input (probe.c, run_vcodec_words).
 else ifeq ($(CASE),vcodec-words)
@@ -1041,6 +1044,12 @@ endif
 # #2135, #2054: the SAS volume and pitch probe links the same stubs.
 ifeq ($(CASE),sas-mix)
 LIBS += -lpspsascore -lpsputility
+endif
+# #322: the SAS ATRAC3 probe links the same stubs and carries its own sceAtrac3plus import block
+# (probe.c: PSPSDK's libpspatrac3.a has no _sceAtracGetContextAddress stub).
+ifeq ($(CASE),sas-atrac3)
+LIBS += -lpspsascore -lpsputility
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceAtrac3plus=0x780F88D1,0x0E2A73AB,0x6A8C3CD5,0x9AE849A7,0x36FAABFB,0x61EB33F5,0x231FC6B7
 endif
 # Fake-success audit: the OSK calls live in libpsputility; the volatile-memory calls are in SuspendForUser.
 ifeq ($(CASE),fake-success)

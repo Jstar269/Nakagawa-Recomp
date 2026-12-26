@@ -8649,6 +8649,24 @@
       "reset": "one PRX launch; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-SAS-004",
+      "status": "implemented",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": ["sas-at3-*"],
+      "measurement_note": "Measured by one 2026-12-23 (UTC) PSP-3000 launch (system software 6.61, pspver recorded as 6.6.1 in the game context; custom firmware ARK-5 5.2.0, operator-declared; PSPLink v3.2.1; boot 366, game context entered by one nkctl game-context soft reset, one launch after the transport-write preflight) of commit b68586701, case sas-atrac3: 379 records and the done record, all PASS, acceptance-eligible with 0 blockers.",
+      "group": "audio",
+      "source": "tests/fixtures/psp_oracle/probe.c",
+      "prx": "nakagawa_psp_oracle.prx",
+      "apis": ["__sceSasSetVoiceATRAC3", "__sceSasConcatenateATRAC3", "__sceSasUnsetATRAC3", "_sceAtracGetContextAddress", "__sceSasCore"],
+      "diagnostic_case_ids": ["sas-atrac3"],
+      "case_ids": ["sas-at3-*"],
+      "invariant": "Project-written ATRAC3 frames are bound to one SAS voice; return values, context words and output samples are recorded in a fixed shape and none is asserted as a PSP result.",
+      "issues": [322],
+      "risk": "low; synthetic audio data and probe-owned buffers only; every frame decodes and no null or unaligned pointer is passed",
+      "reset": "one PRX launch; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-VCODEC-001",
       "status": "implemented",
       "hardware_evidence": "NOT_RUN",
