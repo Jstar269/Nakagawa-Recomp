@@ -1965,7 +1965,7 @@ $env:SR_LOADSTATE = "<your private states folder>\<disc ID>-direct.nkstate"
 | Line on stderr | Meaning |
 | --- | --- |
 | `DIRECTSTATE_SAVED frame=<f> asked=<f> bytes=<n> threads=<n> path=<file>` | saved, at the first point after the request where every thread could be described |
-| `DIRECTSTATE_REFUSED reason=missing-exporter ... detail=<import>` | the program has called that import, and no segment holds the state behind it; the same for the Vulkan GE renderer, Ace Mode, a timing package and an input script. The run goes on; nothing is written |
+| `DIRECTSTATE_REFUSED reason=missing-exporter ... detail=<import>` | the program has called that import, and no segment holds the state behind it; the same for the Vulkan GE renderer, Ace Mode, a timing package and a route that is being recorded (`SR_ROUTE_LEARN`). The run goes on; nothing is written |
 | `DIRECTSTATE_NOT_HELD import=<name> nid=<nid> first_frame=<f>` | after a refusal, one line for each import the program has called until then that no segment holds. One attempt late in a match names everything a game still needs |
 | `DIRECTSTATE_REFUSED reason=not-quiet ... detail=<why>` | for 60 VBLANKs, or until the run ended, some thread was where its host frames cannot be described, a module was starting or stopping, a dialog waited for an answer in the window, or a display list was in flight; the detail is what stood in the way last |
 | `DIRECTSTATE_REFUSED reason=not-reached ... detail=<why>` | the run ended before a frame `SR_SAVESTATE_AT` names |

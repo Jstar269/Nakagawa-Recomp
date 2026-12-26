@@ -5463,12 +5463,16 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
 
     with tempfile.TemporaryDirectory(prefix="display-smoke-direct-") as temp_dir, ThreadPoolExecutor(3) as pool:
         temp = Path(temp_dir)
-        folders = {name: temp / name for name in ("first", "second", "refused", "no fonts", "no Korean font")}
+        folders = {name: temp / name for name in ("first", "second", "refused", "no fonts", "no Korean font", "another font")}
         for folder in folders.values():
             folder.mkdir()
         for font in (build_dir / "font").glob("*.pgf"):
             if font.name != "nkkr.pgf":
                 shutil.copy(font, folders["no Korean font"])
+            # The one served as ltn8.pgf has another last byte.
+            contents = font.read_bytes()
+            (folders["another font"] / font.name).write_bytes(
+                contents[:-1] + bytes([contents[-1] ^ (0xFF if font.name == "nkltns.pgf" else 0)]))
         on = {"SR_DIRECT_STATE": "1"}
 
         plain_run = pool.submit(_direct_run, build_dir, SR_REPLAY_CHECKPOINTS=str(temp / "plain.ckpt"))
@@ -5635,6 +5639,37 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             path.write_bytes(data)
             return str(path)
 
+        # A run under a pad script, of each of the two kinds: a state taken in the middle of it goes on in it,
+        # and has the uninterrupted run's state at the later frame.
+        def scripted(name: str, at: int, lines: str) -> tuple[str, str, Path]:
+            folder = temp / f"{name}{at}"
+            script = folder / "script.pad"
+            for part in (folder, folder / "plain", folder / "loaded"):
+                part.mkdir()
+            script.write_text(lines, encoding="ascii")
+            on_script = {**on, "SR_PADSCRIPT": str(script), "SR_PADPERIOD": None, "SR_PADWIDTH": None}
+            _direct_run(build_dir, SR_SAVESTATE_DIR=str(folder), SR_SAVESTATE_AT=str(at), **on_script)
+            _direct_run(build_dir, SR_SAVESTATE_DIR=str(folder / "plain"), SR_SAVESTATE_AT=DIRECT_LATER, **on_script)
+            code, out = _direct_run(build_dir, SR_LOADSTATE=str(folder / DIRECT_FILE), SR_SAVESTATE_AT=DIRECT_LATER,
+                                    SR_SAVESTATE_DIR=str(folder / "loaded"), **on_script)
+            states = [folder / part / DIRECT_FILE for part in ("plain", "loaded")]
+            if code or not all(path.exists() for path in states):
+                return f"a run under the pad script {name} saved or loaded nothing (exit {code})", out, folder
+            ours, theirs = ({entry.tag: entry.payload for entry in nkstate.parse(path.read_bytes()).segments}
+                            for path in states)
+            differing = [tag for tag in ours if ours[tag] != theirs.get(tag)]
+            return f"a run loaded in the pad script {name} has another state in {differing}" if differing else "", out, folder
+
+        program = ("DELAY 12\nPRESS CROSS 6\nDELAY 5\nWAIT_NID sceKernelLoadModuleByID 200\nPRESS TRIANGLE 3\n"
+                   "PRESS_UNTIL_NID sceUtilityGameSharingInitStart CIRCLE 2 9 200\nPRESS SQUARE 2\nEND\n")
+        table = "5 4000 9\n18 1000 7\n31 8000 4\n44 2000 12\n"
+        scripts = [pool.submit(scripted, *script) for script in (
+            ("program", 20, program), ("program", 33, program), ("table", 20, table))]
+        for future in scripts:
+            what, out, script_folder = future.result()
+            need(not what, what, out)
+        with_script = script_folder / DIRECT_FILE
+
         damaged = bytearray(contents)
         damaged[len(damaged) // 2] ^= 1
 
@@ -5705,8 +5740,16 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             ("another disc", "segment-payload", "the disc image is not the one",
              {"SR_LOADSTATE": str(state), "PSP_ISO": load_disc("other", _direct_disc(change=39))}),
             ("no disc", "segment-payload", "is not open", {"SR_LOADSTATE": str(state), "PSP_ISO": None}),
+            ("a pad script", "segment-payload", "a pad script (SR_PADSCRIPT) runs here and none did",
+             {"SR_LOADSTATE": str(state), "SR_PADSCRIPT": str(script_folder / "script.pad")}),
+            ("another pad script", "segment-payload", "is not the one it was saved with",
+             {"SR_LOADSTATE": str(with_script), "SR_PADSCRIPT": load("pad", b"5 0008 4\n")}),
+            ("no pad script", "segment-payload", "it was saved with a pad script",
+             {"SR_LOADSTATE": str(with_script)}),
             ("no fonts", "segment-payload", "the open font flash0:/font/ltn8.pgf is not installed here",
              {"SR_LOADSTATE": str(state), "SR_FONTDIR": str(folders["no fonts"])}),
+            ("another font behind an open name", "segment-payload", "the open font flash0:/font/ltn8.pgf is another one",
+             {"SR_LOADSTATE": str(state), "SR_FONTDIR": str(folders["another font"])}),
             ("other fonts", "segment-payload", "the fonts installed here are not the ones",
              {"SR_LOADSTATE": str(state), "SR_FONTDIR": str(folders["no Korean font"])}),
             ("another file behind an open name", "segment-payload", "is not where it was",
@@ -5726,7 +5769,7 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             ("a callback that does not end", {"mode": DIRECT_MODE_LONG_CALLBACK}, "not-quiet", "a callback is running"),
             ("a file open on the Memory Stick", {"mode": DIRECT_MODE_OPEN_FILE}, "not-quiet", "ms0:/OPEN.BIN"),
             ("a stalled display list", {"mode": DIRECT_MODE_STALLED_LIST}, "not-quiet", "display list"),
-            ("an input script", {"SR_PADSCRIPT": load("pad", b"5 0008 4\n")}, "missing-exporter", "input script"),
+            ("a route that is recorded", {"SR_ROUTE_LEARN": "1"}, "missing-exporter", "SR_ROUTE_LEARN"),
             ("an enhanced run", {"SR_ACE": TIMING_ACE_LINE}, "missing-exporter", "Ace Mode"),
             ("a request past the run's end", {"SR_SAVESTATE_AT": "5000"}, "not-reached", "5000"),
             ("a run that ends first", {"mode": DIRECT_MODE_STALLED_LIST, "frames": 40}, "not-quiet", "the run ended"),

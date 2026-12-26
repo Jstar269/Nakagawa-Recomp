@@ -1145,6 +1145,7 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | Ace Mode's canvases, twin and statistics; a timing package's update count and the update of the last new button press | `s_wide_slot`, `src/rt/ge.c:826`; `s_twin_slot`, `:3581`; `s_enh_updates` and `s_enh_press_update`, `src/rt/hle_route.c` | refused |
 | Settings that decide what a held import does: the clock slice, the GE time model, the software GE's bisecting switches | `s_det_slice_us`, `src/rt/sched.c`; `SR_GE_TIMING`, `src/rt/hle.c`; `SR_NO2DZ`, `SR_NOATEST`, `SR_NOBILINEAR`, `SR_NOCULL`, `SR_NOFOG`, `SR_NOLIGHT`, `src/rt/ge.c` | held (`SCHD`, `SETT`); a load under another value is refused by the setting's name |
 | Memory Stick contents (a load does not take them back) and settings, and the pad after a load (`SR_NOINPUT`, `SR_PAD` and its cadence) | host | host input, not in a state |
+| A pad script's place (`SR_PADSCRIPT`), and a SHA-256 of the script | `s_route_pc` and what is beside it, `src/rt/hle_route.c` | held (`CTRL`); a load needs the same script, and none where there was none; refused while a route is recorded (`SR_ROUTE_LEARN`) |
 | Presenter, texture replacement, audio device queue, performance counters, logs | host | host only |
 
 **What a match of a real game needs.** The rows above, in the order such a game uses them. *Quiet* says when a state
@@ -1180,8 +1181,8 @@ Player movies, the on-screen keyboard and ad hoc play stay refused by name in th
 pad, the display and the clock, at a VBLANK, and those are held). So a run with the switch on notes every import from
 the first instruction, and one outside `k_held_imports` in `src/rt/state_direct.c` refuses every state by that import's
 name. The list claims, for each import on it, that its handler changes nothing outside the held rows; an import that is
-not on it needs an exporter first. Rows that no import guards (the Vulkan renderer, Ace Mode, stale-code records, an
-input script) are asked directly.
+not on it needs an exporter first. Rows that no import guards (the Vulkan renderer, Ace Mode, stale-code records, a
+route that is being recorded) are asked directly.
 
 **Which disc.** A state is refused on another disc image: it holds a SHA-256 over the image's length, its volume descriptor
 and 64 more sectors spread over it, and every open file has to lie where it lay, with the same size. An image of the same

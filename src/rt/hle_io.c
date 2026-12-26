@@ -3493,13 +3493,13 @@ static void io_disc_mark(uint8_t mark[32]) {
     free(bytes);
 }
 
-/* SHA-256 of an open host file, whose position stays. */
+/* SHA-256 of an open host file. Each read of the guest finds its place itself (Fd.off). */
 static int io_host_file_digest(const Fd *f, uint8_t digest[32]) {
     uint8_t *bytes = f->host && f->size <= 32u * 1024u * 1024u ? (uint8_t *)malloc(f->size ? f->size : 1u) : NULL;
     const int whole = bytes && io_host_seek(f->host, 0u) == 0 && fread(bytes, 1, f->size, f->host) == f->size;
     if (whole) sr_vfpu_sha256(bytes, f->size, digest);
     free(bytes);
-    return io_host_seek(f->host, f->off) == 0 && whole;
+    return whole;
 }
 
 /* A descriptor of a flash0: font: read only, one of the fonts installed here, found again by its name. */
