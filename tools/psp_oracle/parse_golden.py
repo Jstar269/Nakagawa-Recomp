@@ -2003,6 +2003,60 @@ _register_campaign_probe(
     "hle-module-nostart", "PSP-HLE-MODULE-NOSTART-001", HLE_MODULE_NOSTART_ROWS,
 )
 
+# #6094's calls a tennis game makes and no PSP had answered for (probe_hle_measure.c). 240: threads, the
+# exit callback, the data cache and the libc clocks. 241 and 243: the module manager on a module of our own
+# (case 242, probe_hle_nostart_helper.c, loaded from host0). Every record is PASS with its raw words, or SKIP
+# when the thread, callback or module it needs was not made; a word nobody wrote is the preset sentinel.
+HLE_THREAD_TIME_ROWS = (
+    ("tt-priority-main", 28), ("tt-priority-thread", 6), ("tt-wait-never-started", 2),
+    ("tt-wait-ended-0x77", 5), ("tt-wait-ended-minus-17", 5), ("tt-wait-ended-0", 5),
+    ("tt-wait-gone", 2), ("tt-wait-self", 2), ("tt-wait-uid-0", 2), ("tt-wait-uid-minus-1", 2),
+    ("tt-wait-uid-sema", 2), ("tt-wait-running", 2), ("tt-wait-running-negative", 2),
+    ("tt-wait-exit-delete", 2), ("tt-wait-timeout-10ms", 2), ("tt-wait-timeout-0", 2),
+    ("tt-wait-timeout-1", 2), ("tt-wait-timeout-200", 2), ("tt-wait-wakeup", 22),
+    ("tt-wait-release", 22), ("tt-wait-terminate", 22), ("tt-wait-terminate-delete", 22),
+    ("tt-wait-suspend", 30), ("tt-wait-delete-refused", 22), ("tt-wait-three-waiters", 14),
+    ("tt-cb-one", 17), ("tt-cb-two", 17), ("tt-cb-plain-wait", 17), ("tt-cb-pending", 17),
+    ("tt-cb-pending-ended", 17), ("tt-cb-pending-bad-uid", 17), ("tt-cb-returns-1", 17),
+    ("tt-cb-target-ends-inside", 17), ("tt-cb-timeout-inside", 17), ("tt-cb-timeout-after", 17),
+    ("tt-cb-timeout-0", 17), ("tt-gpi", 2), ("tt-libc-clock", 6), ("tt-libc-time", 20),
+    ("tt-libc-second", 9), ("tt-cache-writes-back", 4), ("tt-cache-invalidates", 3),
+    ("tt-cache-writeback-all-contrast", 3), ("tt-cache-time", 8), ("tt-exit-uid-minus-1", 4),
+    ("tt-exit-uid-thread", 4), ("tt-exit-uid-deleted", 4), ("tt-exit-first", 4),
+    ("tt-exit-same-again", 4), ("tt-exit-second", 4), ("tt-exit-bad-after-good", 4),
+    ("tt-exit-uid-0", 4), ("tt-exit-first-again", 4), ("tt-exit-other-thread", 4),
+    ("tt-exit-delete-registered", 4), ("tt-dispatch-off", 6), ("tt-alarm-handler", 6),
+    ("tt-interrupts-off", 4),
+)
+_register_campaign_probe("hle-thread-time-calls", "PSP-HLE-THREAD-TIME-001", HLE_THREAD_TIME_ROWS)
+HLE_MODULE_CALLS_ROWS = (
+    ("mc-id-own", 6), ("mc-id-own-thread", 3), ("mc-id-no-module", 7), ("mc-load", 10),
+    ("mc-id-by-address", 10), ("mc-stop-loaded", 1), ("mc-unload-loaded", 2), ("mc-load-missing", 1),
+    ("mc-load-missing-ms0", 1), ("mc-load-missing-folder", 1), ("mc-load-empty-path", 1),
+    ("mc-load-folder", 1), ("mc-load-no-device", 1), ("mc-load-no-colon", 1), ("mc-load-garbage", 1),
+    ("mc-load-empty-file", 1), ("mc-load-opt-low", 3), ("mc-load-opt-high", 3),
+    ("mc-load-opt-flags-1", 3), ("mc-load-opt-position-9", 3), ("mc-load-opt-partition-9", 3),
+    ("mc-load-opt-size-0", 3), ("mc-load-opt-size-16", 3), ("mc-start", 14), ("mc-start-where", 5),
+    ("mc-start-again", 2), ("mc-unload-started", 2), ("mc-stop", 13), ("mc-stop-again", 2),
+    ("mc-restart", 5), ("mc-unload", 2), ("mc-unload-again", 0), ("mc-start-unloaded", 1),
+    ("mc-stop-unloaded", 1), ("mc-start-result-1", 9), ("mc-start-result-2", 9),
+    ("mc-start-result-0x1234", 9), ("mc-start-result-minus-1", 9), ("mc-start-result-0x80020001", 9),
+    ("mc-stop-result-1", 8), ("mc-stop-result-2", 8), ("mc-stop-result-minus-1", 8),
+    ("mc-start-opt-plain", 11), ("mc-start-opt-zeros", 11), ("mc-start-opt-size-0", 11),
+    ("mc-start-opt-size-16", 11), ("mc-start-opt-stack-0x10", 11), ("mc-start-opt-priority-5", 11),
+    ("mc-start-opt-priority-0x7f", 11), ("mc-start-opt-partition-9", 11), ("mc-stop-option", 11),
+    ("mc-entry-waits", 6), ("mc-wrong-uid-minus-1", 5), ("mc-wrong-uid-0x7fffffff", 5),
+    ("mc-wrong-uid-thread", 5), ("mc-wrong-uid-0", 5),
+)
+_register_campaign_probe("hle-module-calls", "PSP-HLE-MODULE-CALLS-001", HLE_MODULE_CALLS_ROWS)
+HLE_MODULE_CALLS_EDGE_ROWS = (
+    ("me-busy-start", 20), ("me-busy-stop", 20), ("me-load-cut-52", 1), ("me-load-cut-512", 1),
+    ("me-path-kernel", 0), ("me-option-kernel", 1), ("me-args-kernel", 4), ("me-path-null", 0),
+    ("me-start-own", 1), ("me-unload-own", 0), ("me-live-thread", 14), ("me-self-stop", 23),
+    ("me-self-stop-args", 23), ("me-self-stop-refused", 23),
+)
+_register_campaign_probe("hle-module-calls-edge", "PSP-HLE-MODULE-CALLS-002", HLE_MODULE_CALLS_EDGE_ROWS)
+
 # hle-audio-rest (159, probe_hle_measure.c): #279's rest length after each of 32 blocking
 # outputs on a 1024-, 2048- and 4096-frame stereo channel, then the drain and the release.
 HLE_AUDIO_REST_FRAMES = (1024, 2048, 4096)
@@ -4252,7 +4306,7 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     "hle-vtimer-unit", "hle-vtimer-errors", "hle-kernel-pool-bounds", "hle-power-float-v0",
     "hle-null-out-pointers", "hle-audio-src", "hle-timer-order", "hle-savedata-getsize",
     "hle-savedata-nodata",
-    "hle-io-trunc",
+    "hle-io-trunc", "hle-thread-time-calls", "hle-module-calls", "hle-module-calls-edge",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,
     # a pool or the second thread was not obtained.
     "safe-scalar",

@@ -242,6 +242,17 @@ else ifeq ($(CASE),hle-stoponly-helper)
 CASE_ID = 198
 else ifeq ($(CASE),hle-nostart-lib-helper)
 CASE_ID = 199
+# 240-243: #6094's calls a tennis game makes and no PSP had answered for: 240 threads, exit callback,
+# caches and libc clocks; 241 and 243 the module manager on a module of our own, which case 242 builds
+# (probe_hle_nostart_helper.c) and both load from host0.
+else ifeq ($(CASE),hle-thread-time-calls)
+CASE_ID = 240
+else ifeq ($(CASE),hle-module-calls)
+CASE_ID = 241
+else ifeq ($(CASE),hle-module-calls-helper)
+CASE_ID = 242
+else ifeq ($(CASE),hle-module-calls-edge)
+CASE_ID = 243
 # 159: #279's audio channel rest length at each blocking-output return (1024, 2048, 4096).
 else ifeq ($(CASE),hle-audio-rest)
 CASE_ID = 159
@@ -535,6 +546,12 @@ ifeq ($(CASE),hle-stoponly-helper)
 CFLAGS += -DNK_HELPER_WITH_STOP=1
 else ifeq ($(CASE),hle-nostart-lib-helper)
 CFLAGS += -DNK_HELPER_LIBRARY=1
+else ifeq ($(CASE),hle-module-calls-helper)
+CFLAGS += -DNK_HELPER_MODULE_CALLS=1
+endif
+# These three carry their import block in probe_hle_harness.h, which includes the SDK's pspimport.s.
+ifneq ($(filter hle-module-calls hle-module-calls-edge hle-module-calls-helper,$(CASE)),)
+CFLAGS += -Wa,-I$(shell psp-config --pspsdk-path)/include
 endif
 ifeq ($(CASE),dma-size-matrix-cell)
 ifeq ($(strip $(DMAC_SIZE_REQUEST)),)
@@ -763,6 +780,20 @@ else ifeq ($(CASE),hle-nostart-lib-helper)
 TARGET = $(BUILD_DIR)/hle_nostart_lib_helper
 OBJS = $(BUILD_DIR)/probe_hle_nostart_helper.o
 LDFLAGS += -nostartfiles -Wl,-e,0xffffffff
+else ifeq ($(CASE),hle-thread-time-calls)
+TARGET = $(BUILD_DIR)/hle_thread_time_calls
+OBJS = $(BUILD_DIR)/probe_hle_measure.o
+else ifeq ($(CASE),hle-module-calls)
+TARGET = $(BUILD_DIR)/hle_module_calls
+OBJS = $(BUILD_DIR)/probe_hle_measure.o
+else ifeq ($(CASE),hle-module-calls-edge)
+TARGET = $(BUILD_DIR)/hle_module_calls_edge
+OBJS = $(BUILD_DIR)/probe_hle_measure.o
+# Their helper PRX: module_start and module_stop are its own, so no crt0_prx.
+else ifeq ($(CASE),hle-module-calls-helper)
+TARGET = $(BUILD_DIR)/hle_module_calls_helper
+OBJS = $(BUILD_DIR)/probe_hle_nostart_helper.o
+LDFLAGS += -nostartfiles
 else ifeq ($(CASE),hle-audio-rest)
 TARGET = $(BUILD_DIR)/hle_audio_rest
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
@@ -1130,6 +1161,9 @@ endif
 # Kernel_Library, sceKernelGetTlsAddr beside the two LwMutex calls the PSPSDK libc glue
 # imports; none of kernel-semantics' interrupt, controller, suspend or WLAN imports, no
 # registry, GE, display, audio, power or UMD library, nothing from the bridge.
+ifeq ($(CASE),hle-thread-time-calls)
+LIBS += -lpsprtc
+endif
 ifeq ($(CASE),safe-scalar)
 LIBS += -lpsprtc
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceRtc=0x4B1B5E82,0x57726BC1,0x27C4594C,0x42842C77
@@ -1423,6 +1457,10 @@ endif
 ifneq ($(filter $(BUILD_DIR)/probe_module_start.o,$(OBJS)),)
 PRX_EXPORTS = $(BUILD_DIR)/probe_exports.exp
 endif
+# #6094's helper module (case 242) has both entries.
+ifeq ($(CASE),hle-module-calls-helper)
+PRX_EXPORTS = $(BUILD_DIR)/probe_exports.exp
+endif
 # The #3939 helpers (probe_hle_nostart_helper.c) have no module_start: each export table names
 # only what that helper defines.
 ifeq ($(CASE),hle-nostart-helper)
@@ -1545,7 +1583,7 @@ $(BUILD_DIR)/probe_insn_trace.o: probe_insn_trace.c insn_trace_fixtures.h probe_
 $(BUILD_DIR)/probe_hle_self_stop_helper.o: probe_hle_self_stop_helper.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/probe_hle_nostart_helper.o: probe_hle_nostart_helper.c
+$(BUILD_DIR)/probe_hle_nostart_helper.o: probe_hle_nostart_helper.c probe_hle_harness.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/probe_module_start.o: probe_module_start.c probe_hle_harness.h
