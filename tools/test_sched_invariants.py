@@ -824,44 +824,62 @@ HOST_THREAD_CREATOR_PATTERN = (
     r"(^|[^[:alnum:]_])(SDL_CreateThread|CreateThread|_beginthread(ex)?|"
     r"pthread_create|thrd_create|std::jthread|std::thread)[[:space:]]*\("
 )
-FRAME_SERVICE_SOURCE = "src/core/nk_platform_win32.c"
+WIN32_PLATFORM_SOURCE = "src/core/nk_platform_win32.c"
 
 
-def frame_service_creation_problems(source):
-    """What is wrong with nk_platform_win32.c's thread creation, or []: its one native thread
-    is the RetroAchievements frame service, created inside
-    nk_platform_guest_memory_channel_serve and running guest_memory_channel_service_main."""
+# The two functions of nk_platform_win32.c that may create a native thread, each with the one
+# creation it may hold and what must follow it.
+WIN32_THREAD_SITES = {
+    # The RetroAchievements frame service (#1316).
+    r"^bool nk_platform_guest_memory_channel_serve\(": (
+        r"CreateThread\s*\([^,;]*,[^,;]*,\s*guest_memory_channel_service_main\s*,", None),
+    # The side-by-side file opens (#4813, #4820): every thread is joined before it returns.
+    r"^size_t nk_platform_run_slots\(": (
+        r"_beginthreadex\s*\([^,;]*,[^,;]*,\s*run_slots_worker\s*,",
+        r"if \(started_count\) WaitForMultipleObjects\("
+        r"\(DWORD\)started_count, started, TRUE, INFINITE\);"),
+}
+
+
+def win32_thread_creation_problems(source):
+    """What is wrong with nk_platform_win32.c's thread creations, or []: one in each function of
+    WIN32_THREAD_SITES, running the routine named there, and none anywhere else."""
     code = strip_comments(source)
     creations = [m.start(2) for m in re.finditer(
         _posix_classes_to_python(HOST_THREAD_CREATOR_PATTERN), code, re.M)]
-    if len(creations) != 1:
-        return [f"{len(creations)} thread creations where only the frame service's is allowed"]
-    serve = re.search(r"^bool nk_platform_guest_memory_channel_serve\(", code, re.M)
-    if not serve:
-        return ["nk_platform_guest_memory_channel_serve not found"]
-    start = code.index("{", serve.end())
-    depth = 0
-    end = start
-    for end in range(start, len(code)):
-        if code[end] == "{":
-            depth += 1
-        elif code[end] == "}":
-            depth -= 1
-            if depth == 0:
-                break
-    at = creations[0]
-    if not start < at < end:
-        return ["the thread is created outside nk_platform_guest_memory_channel_serve"]
-    if not re.match(r"CreateThread\s*\([^,;]*,[^,;]*,\s*guest_memory_channel_service_main\s*,",
-                    code[at:]):
-        return ["the thread created there does not run guest_memory_channel_service_main"]
-    return []
+    problems = []
+    for signature, (creation, follows) in WIN32_THREAD_SITES.items():
+        head = re.search(signature, code, re.M)
+        if not head:
+            problems.append(f"{signature} not found")
+            continue
+        start = code.index("{", head.end())
+        depth = 0
+        end = start
+        for end in range(start, len(code)):
+            if code[end] == "{":
+                depth += 1
+            elif code[end] == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+        inside = [at for at in creations if start < at < end]
+        creations = [at for at in creations if at not in inside]
+        if len(inside) != 1:
+            problems.append(f"{len(inside)} thread creations in {signature} where one is allowed")
+        elif not re.match(creation, code[inside[0]:]):
+            problems.append(f"the thread created in {signature} does not run its own routine")
+        elif follows and not re.search(follows, code[inside[0]:end]):
+            problems.append(f"{signature} does not join its threads before it returns")
+    if creations:
+        problems.append(f"{len(creations)} thread creations outside the allowed functions")
+    return problems
 
 
 class HostThreadCreatorAuditTests(unittest.TestCase):
     """Only the documented OSK worker, diagnostic-stream drain, Android output pump,
-    RetroAchievements frame service, texture-scaling workers and preemption timer may create a
-    native host thread (docs/ARCHITECTURE.md, "Runtime host-thread audit")."""
+    RetroAchievements frame service, side-by-side file opens, texture-scaling workers, host worker
+    and preemption timer may create a native host thread (docs/ARCHITECTURE.md, "Runtime host-thread audit")."""
 
     def test_native_thread_creators_are_allowlisted(self):
         pattern = HOST_THREAD_CREATOR_PATTERN
@@ -880,21 +898,21 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
                        "src/core/nk_adhoc_relay_client.c",  # POSIX DNS worker (#1139)
                        "src/core/nk_platform_posix.c",
                        "src/core/nk_platform_win32.c",  # the RetroAchievements frame service
+                       "src/core/nk_platform_win32.c",  # side-by-side file opens (#4813, #4820)
                        "src/rt/debug.c",
                        "src/rt/gpu_sdl3vk/tex_scale.c",
-                       "src/rt/hle_data.c",  # archive discovery's opens (#4813)
                        "src/rt/osk_text_entry.c",
                        "src/rt/sched.c",    # the preemption timer
                        "src/rt/sched.c"],   # the host worker (#2361)
             "native thread creation needs a documented owner and guest-state quiescence rule",
         )
-        # nk_platform_win32.c's one entry is the frame service's own creation site, nothing
+        # nk_platform_win32.c's two entries are the creation sites of WIN32_THREAD_SITES, nothing
         # else in that file.
-        source = (ROOT / FRAME_SERVICE_SOURCE).read_text(encoding="utf-8")
-        self.assertEqual(frame_service_creation_problems(source), [])
+        source = (ROOT / WIN32_PLATFORM_SOURCE).read_text(encoding="utf-8")
+        self.assertEqual(win32_thread_creation_problems(source), [])
 
     def test_frame_service_allowance_admits_only_its_own_site(self):
-        source = (ROOT / FRAME_SERVICE_SOURCE).read_text(encoding="utf-8")
+        source = (ROOT / WIN32_PLATFORM_SOURCE).read_text(encoding="utf-8")
         site = ("CreateThread(NULL, 0u, guest_memory_channel_service_main, channel, 0u, "
                 "NULL);")
         self.assertEqual(source.count(site), 1)
@@ -916,7 +934,27 @@ class HostThreadCreatorAuditTests(unittest.TestCase):
         for name, mutant in mutants.items():
             with self.subTest(mutant=name):
                 self.assertNotEqual(mutant, source)
-                self.assertTrue(frame_service_creation_problems(mutant), name)
+                self.assertTrue(win32_thread_creation_problems(mutant), name)
+
+    def test_file_open_allowance_admits_only_its_own_joined_site(self):
+        source = (ROOT / WIN32_PLATFORM_SOURCE).read_text(encoding="utf-8")
+        site = "_beginthreadex(NULL, 0u, run_slots_worker, &job, 0u, NULL);"
+        join = ("if (started_count) WaitForMultipleObjects((DWORD)started_count, started, TRUE, "
+                "INFINITE);")
+        self.assertEqual(source.count(site), 1)
+        self.assertEqual(source.count(join), 1)
+        mutants = {
+            "a second thread in the same function": source.replace(
+                site, site + "\n        (void)" + site),
+            "another routine at the same site": source.replace(
+                "run_slots_worker, &job", "other_worker, &job"),
+            "threads left running": source.replace(join, ""),
+            "a join that can time out": source.replace(join, join.replace("INFINITE", "1000")),
+        }
+        for name, mutant in mutants.items():
+            with self.subTest(mutant=name):
+                self.assertNotEqual(mutant, source)
+                self.assertTrue(win32_thread_creation_problems(mutant), name)
 
 
 class HostCallbackEntryAuditTests(unittest.TestCase):
