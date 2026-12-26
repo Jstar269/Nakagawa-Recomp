@@ -1985,6 +1985,24 @@ def _cell_rs_jump() -> list[int]:
     ]
 
 
+def _cell_rs_leap() -> list[int]:
+    """Resume at a PC (#2172): a computed jump to `rs_frame` whose outer chain owes no restore.
+
+    A body that loads its $sp owes none, so the one that gives `rs_frame`'s frame back is in the chain
+    of the dispatch alone. In `rs_jump` the outer chain's restore would hide the loss of that one.
+    """
+    return [
+        _i(0x09, SP, T1, 0),                # 0x00 addiu t1, sp, 0
+        _i(0x09, SP, SP, -16),              # 0x04 addiu sp, sp, -16
+        _i(0x2B, SP, T1, 8),                # 0x08 sw    t1, 8(sp)
+        _i(0x23, SP, SP, 8),                # 0x0c lw    sp, 8(sp)
+        _i(0x0F, 0, T0, 0),                 # 0x10 lui   t0, %hi(rs_frame)  (patched)
+        _i(0x0D, T0, T0, 0),                # 0x14 ori   t0, t0, %lo(rs_frame)
+        _r(T0, 0, 0, 0, 0x08),              # 0x18 jr    t0
+        NOP,                                # 0x1c (slot)
+    ]
+
+
 def _cell_rs_hop() -> list[int]:
     """The computed target of `rs_jump`: it leaves by `j` to `rs_unframe`."""
     return [
@@ -2118,6 +2136,7 @@ CELLS: tuple[tuple[str, str, object], ...] = (
     ("rs_unframe", "resume at a PC: the body that frees that frame", _cell_rs_unframe),
     ("rs_jump", "resume at a PC: that frame handed on by a computed and a direct TAIL transfer", _cell_rs_jump),
     ("rs_hop", "resume at a PC: the body between those two transfers", _cell_rs_hop),
+    ("rs_leap", "resume at a PC: rs_frame by a computed TAIL transfer that owes no restore", _cell_rs_leap),
     ("negpad", "fail-closed negative corpus scratch", _cell_negpad),
     ("ret", "cosim return trampoline", _cell_ret),
     ("jal_pc_read", "jal to its own link", _cell_jal_pc_read),
@@ -2286,6 +2305,7 @@ def build_text_segment() -> bytes:
         ("jrslot", 0x14, leaf_b),
         ("jrtail", 0x04, leaf_a),
         ("rs_jump", 0x08, BASE + layout["rs_hop"][0]),
+        ("rs_leap", 0x10, BASE + layout["rs_frame"][0]),
         ("jrtail", 0x0C, leaf_b),
         # The PSP clears bits 1:0 of a jr/jalr target: each of these reaches the entry.
         ("jrlow", 0x0C, BASE + layout["jrlow_leaf"][0] + 2),

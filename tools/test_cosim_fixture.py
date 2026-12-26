@@ -377,7 +377,7 @@ class FixtureLayoutTests(unittest.TestCase):
         Anything else without a defined exit has no synchronization point in
         either lane.
         """
-        register_tail = {"jrtail", "jrlowtail", "xtail", "xsibtail", "rs_jump"}
+        register_tail = {"jrtail", "jrlowtail", "xtail", "xsibtail", "rs_jump", "rs_leap"}
         jump_tail = {"xtailmid", "jthunk", "xsibmid", "rs_tail", "rs_frame", "rs_hop"}
         for name, (_offset, words) in self.layout.items():
             if name in cosim.NON_PROGRAM_CELLS or name in cosim.AOT_ORACLE_ONLY_CELLS:

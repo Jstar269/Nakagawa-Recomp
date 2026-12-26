@@ -1036,12 +1036,14 @@ static const CosimKnownDefect SPLEAK_DEFECT = {
  * the census counts, in lane AOT, the native `xsibmid` of both cases and, in lane MIXED,
  * the native `xsibtail` that sibcalls the interpreted `xsibmid`. A linked call into the
  * interpreter owes its entry $sp in both builds, so `xsibcall` balances in lane MIXED.
- * `rs_frame` and `rs_jump` hand their frame on in the same way, and the census counts each once in
+ * `rs_frame`, `rs_jump` and `rs_leap` do so in the same way, and the census counts each once in
  * each of the two lanes that run it natively (#2172). */
 static const struct {
     const char *name;
     uint64_t mismatches;
-} CENSUS_DECLARED_CASES[] = { { "xsibtail", 2u }, { "xsibcall", 1u }, { "rs_frame", 2u }, { "rs_jump", 2u }, { NULL, 0u } };
+} CENSUS_DECLARED_CASES[] = {
+    { "xsibtail", 2u }, { "xsibcall", 1u }, { "rs_frame", 2u }, { "rs_jump", 2u }, { "rs_leap", 2u }, { NULL, 0u }
+};
 
 static int census_declared_case(const char *name, uint64_t *mismatches) {
     for (unsigned i = 0; CENSUS_DECLARED_CASES[i].name != NULL; i++) {
