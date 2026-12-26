@@ -1067,13 +1067,13 @@ frame list is exact. No refusal is a guess in either direction:
 
 | Refusal | The thread is not described because |
 | --- | --- |
-| `no-frames` | it is not inside a host entry |
+| `no-frames` | it is not inside a host entry, or the interpreter runs the thread's first code, which has no call record yet |
 | `callback-or-interrupt-live` | a callback or interrupt scope is open on its fiber: a nested host-to-guest entry is on its stack, above its call records or, when its own code has begun none yet, in their place |
 | `tail-chain-live` | a tail drain is running a body no call record describes: a chain below a call of the interpreter or the runtime. The line names the body. A body a tail transfer reached, direct or computed (`jr` to a register that holds no return address), under a call of a state-resumable body or the host entry's own, is described: the call's record then names that body, its entry `$sp` and what the chain owes, and a resumed thread enters the drain in the middle of it (`sr_tail_drain_resumed`). A computed one runs in a dispatch of its own that drains the direct transfers behind it, so the record names two chains |
 | `foreign-cpu-state` | a call record belongs to another `CpuState`. Under the scheduler every thread's records name the one shared `CpuState`, so this separates threads only where each has its own, as in the cosimulation harness |
 | `root-not-host-entry` | its outermost call is not a host entry's first dispatch of a body: it does not return to `SR_HOST_RETURN_PC`, or the interpreter ran first and handed the frame on, or the call was dispatched again for exception or ERET flow its code raised. In the last two the host frames below still hold what the call owes |
 | `return-in-flight` | a call record holds a captured return target or an unwind |
-| `frame-not-described` | a live call above the outermost was not begun by a call site of a state-resumable body, or the dispatcher has entered no translated body for it: it is still choosing, or the callee is interpreted; a call from the interpreter, a runtime call (an export of another module), or a body with no points |
+| `frame-not-described` | a live call above the outermost was not begun by a call site of a state-resumable body, or the dispatcher has entered no translated body for it: it is still choosing, or the callee is interpreted, and then the line names it. A thread can be switched out there at an import and, since #5640, at a loop's edge: the interpreter's own frame is on the host stack, and nothing describes it. Also a call from the interpreter, a runtime call (an export of another module), or a body with no points |
 | `frame-chain` | a call's calling body is not the body the call below entered: a tail transfer changed the body |
 | `frame-sp` | a body's entry `$sp` is not the `$sp` of the call that entered it |
 | `not-parked` | the thread is running (the fiber that asks, or one inside its own `sr_yield`), or was switched out inside a call and not by `sr_yield`'s own switch, or is inside an import, or its innermost body named no resume point |
@@ -1114,7 +1114,7 @@ every thread to be refused. The cells, the mutants and the limits of the evidenc
 Not built yet, each a separate change under #2172:
 
 - a thread parked anywhere else: in a blocking import whose continuation is not data yet, at the
-  dispatcher's own yield point, or in a body with a checked `$sp` load;
+  dispatcher's own yield point, in a body the interpreter runs, or in a body with a checked `$sp` load;
 - the segment of every subsystem marked **refused** in the table below;
 - a load into a running process. A state is loaded once, before the first guest thread exists, in a
   fresh run that has done what the saved run had done by then.
@@ -1192,7 +1192,7 @@ can be taken once the row is held: a request waits for that moment, however long
 | UMD state | drive state, callback, change permission | held | always |
 | Modules loaded while running | module records, export links, the code bound to an address | held | when no module start or stop is running, and no thread is inside a function it called in another module |
 | Sound channels | reservation, format, volume, frames still queued | held at 44100 Hz | always; the host's own queue starts empty |
-| The guest's mixer (SAS) | voices, envelopes, sample history, noise seed | held | always: a mixer call never waits |
+| The guest's mixer (SAS) | voices with a sound set for the next key-on, envelopes, sample history, noise seed | held | always: a mixer call never waits. A field added to a voice or to the core is held with it; a new variable of `hle_audio.c` belongs in `hle_sound_state_walk`, and `tools/test_nkstate.py` fails until it is there or has its reason |
 | ATRAC | the stream window, and the decoder's history inside its library | held | always: a decode is one step, and its time afterwards is a wait like others |
 | Clock (RTC) | the epoch the guest clock counts from | held | always |
 | Vulkan renderer | targets, depth and caches on the graphics card | to do | after a flush, once written back to VRAM |

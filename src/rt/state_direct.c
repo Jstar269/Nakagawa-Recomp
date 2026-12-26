@@ -553,6 +553,7 @@ static const struct {
     {0xec0a693fu, SR_PARK_VPL}, /* sceKernelAllocateVplCB */
     {0xbed27435u, SR_PARK_VPL_GRANTED}, /* sceKernelAllocateVpl */
     {0xec0a693fu, SR_PARK_VPL_GRANTED}, /* sceKernelAllocateVplCB */
+    {0xfa835cdeu, SR_PARK_TLSPL}, /* sceKernelGetTlsAddr */
     {0x3e0271d3u, SR_PARK_VOLATILE}, /* sceKernelVolatileMemLock */
     {0x23c31ffeu, SR_PARK_VOLATILE}, /* scePowerVolatileMemLock */
     {0x6a638d83u, SR_PARK_IO_READ}, /* sceIoRead */
@@ -632,6 +633,9 @@ static void finish_import(CpuState *s, uint32_t nid) {
         break;
     case SR_PARK_UMD_ACTIVATE:
         result = hle_umd_activate_restored();
+        break;
+    case SR_PARK_TLSPL:
+        result = hle_tlspl_wait_restored(s);
         break;
     case SR_PARK_VOLATILE:
         result = hle_volatile_wait_restored();
@@ -1148,7 +1152,8 @@ void sr_direct_state_install(void) {
     sr_hle_init();   /* before a load: the first import must find nothing left to set up */
     sr_resume_import = finish_import;
     sr_sched_resume_thread = resume_thread;
-    static const SrWaitDetach policies[] = {hle_msg_pipe_detach, hle_vpl_detach, hle_volatile_detach, hle_mutex_detach, NULL};
+    static const SrWaitDetach policies[] = {hle_msg_pipe_detach, hle_vpl_detach, hle_volatile_detach, hle_mutex_detach,
+                                            hle_tlspl_detach, NULL};
     sr_sched_state_detach = policies;
     if (s_config.save_path) {
         const char *skip = getenv("SR_DIRECT_STATE_SKIP");

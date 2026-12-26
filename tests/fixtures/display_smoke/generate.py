@@ -4254,7 +4254,8 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         mixer("__sceSasSetVoice", voice, DIRECT_VAG, 128, 1)
         mixer("__sceSasSetPitch", voice, pitch)
         mixer("__sceSasSetVolume", voice, 0x100, 0x180, 0, 0)
-    for voice in (1, 2, 5, 6, 7):
+    mixer("__sceSasSetVoice", 8, DIRECT_VAG, 128, 1)
+    for voice in (1, 2, 5, 6, 7, 8):
         mixer("__sceSasSetKeyOn", voice)
     asm.label("play")
     asm.emit(_i(0x23, S1, T0, shared("turn")), _i(0x09, T0, T0, 1), _i(0x2B, S1, T0, shared("turn")),
@@ -4267,9 +4268,42 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.branch(0x05, T0, T1, "no_key_off")
     mixer("__sceSasSetKeyOff", 0)
     asm.label("no_key_off")
+
+    def at_turn(turn: int, *arguments: object) -> None:
+        """A call on the mixer's core in each fourth turn."""
+        skip = f"not_turn_{turn}_{arguments[0]}"
+        asm.emit(_i(0x23, S1, T0, shared("turn")), _i(0x0C, T0, T0, 3), _i(0x09, ZERO, T1, turn))
+        asm.branch(0x05, T0, T1, skip)
+        mixer(*arguments)
+        asm.label(skip)
+
+    # Voice 8 plays a sound while the next one is set, and takes that one at its next key-on, four turns later.
+    at_turn(2, "__sceSasSetKeyOff", 8)
+    at_turn(3, "__sceSasSetKeyOn", 8)
+    # Voice 9 starts a sound in each turn and is given another kind of one while it plays.
+    mixer("__sceSasSetVoice", 9, DIRECT_VAG, 128, 1)
+    mixer("__sceSasSetKeyOn", 9)
+
+    def early_voice(call: str, *arguments: int) -> None:
+        """Voice 9 + the turn, 10 to 31, one in each of the first turns: keyed on before it has a sound."""
+        asm.emit(_i(0x23, S1, T0, shared("turn")), _i(0x0A, T0, T1, 23))
+        asm.branch(0x04, T1, ZERO, f"no_{call}_early")
+        for register, value in zip((A2, A3, T0), arguments, strict=False):
+            asm.li(register, value)
+        asm.emit(_i(0x23, S1, A1, shared("turn")), _i(0x09, A1, A1, 9))
+        asm.li(A0, DIRECT_MIXER)
+        asm.call(call)
+        asm.label(f"no_{call}_early")
+
+    # What these set is there while the thread waits for the sound channel, until the next grain.
     for call in ("sceAudioOutputPannedBlocking", "sceAudioOutputBlocking"):
         mixer("__sceSasCore", DIRECT_GRAIN_BUFFER)
         panned = call == "sceAudioOutputPannedBlocking"
+        if panned:
+            early_voice("__sceSasSetKeyOn")
+        else:
+            at_turn(3, "__sceSasSetVoice", 8, DIRECT_VAG, 128, 1)   # one that loops, or it would be over by then
+            mixer("__sceSasSetVoicePCM", 9, DIRECT_SAMPLE, 400, 100)
         asm.emit(_i(0x23, S1, A0, shared("channel")), _i(0x09, ZERO, A1, 0x5000))
         asm.li(A3 if panned else A2, DIRECT_GRAIN_BUFFER)
         asm.call(call, _i(0x09, ZERO, A2, 0x3000) if panned else 0)
@@ -4278,6 +4312,11 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
         add_answer("player_sum")
         mixer("__sceSasGetEnvelopeHeight", 0)
         add_answer("player_sum")
+        if panned:
+            early_voice("__sceSasSetVoice", DIRECT_VAG + 48, 48, 0)   # it starts by itself
+        for voice in (8, 9):
+            mixer("__sceSasGetEnvelopeHeight", voice)
+            add_answer("player_sum")
         mixer("__sceSasGetEndFlag")
         add_answer("player_sum")
     asm.emit(_i(0x23, S1, T2, shared("stop")))
@@ -4399,6 +4438,23 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     locker("light_locker", True, "sceKernelLockLwMutex", "sceKernelLockLwMutexCB", "sceKernelUnlockLwMutex")
     pool_waiter("variable", ("sceKernelAllocateVpl", 0x200, 40000, "pool_c"),
                 ("sceKernelAllocateVplCB", 0x180, 0, "pool_d"))
+
+    # local: a block of the caller's thread-local pool, held for a while and given back by the thread's end.
+    asm.label("local")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.call("sceKernelGetTlsAddr", _i(0x23, S1, A0, shared("own")))
+    asm.emit(_i(0x2B, S1, V0, shared("pool_c")))
+    add_answer("pool_sum")
+    asm.emit(_i(0x23, S1, T0, shared("pool_c")))
+    asm.branch(0x04, T0, ZERO, "local_none")
+    asm.emit(_i(0x23, T0, T1, 0), _i(0x09, T1, T1, 77), _i(0x2B, T0, T1, 0))
+    asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 1300))
+    asm.emit(_i(0x23, S1, T0, shared("pool_c")), _i(0x23, T0, V0, 0))
+    add_answer("pool_sum")
+    asm.label("local_none")
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
 
     # locker: the volatile region, once the caller gives it up, and back.
     asm.label("locker")
@@ -4919,7 +4975,17 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
          ("sceKernelDeleteVpl", "own"), ("sceKernelTerminateDeleteThread", "own_thread")),
         (("own = sceKernelCreateTlspl", "'caller", 2, 0, 0x40, 3, 0), ("sceKernelGetTlsAddr", "own"),
          ("sceKernelDelayThread", 900), ("sceKernelReferTlsplStatus", "own", info, "size 60"),
+         ("sceKernelGetTlsAddr", "own"), ("sceKernelFreeTlspl", "own"), ("sceKernelDelayThread", 300),
          ("sceKernelGetTlsAddr", "own"), ("sceKernelFreeTlspl", "own"), ("sceKernelDeleteTlspl", "own")),
+        # One block: the other thread waits for the caller's, the caller for the other's, and then the pool
+        # goes while the other one waits again.
+        (("own = sceKernelCreateTlspl", "'caller", 2, 0, 0x40, 1, 0), ("sceKernelGetTlsAddr", "own"),
+         ("own_thread = sceKernelCreateThread", "'caller", "code:local", 0x1B, 0x1000, 0, 0),
+         ("sceKernelStartThread", "own_thread", 0, 0), ("sceKernelDelayThread", 900),
+         ("sceKernelReferTlsplStatus", "own", info, "size 60"), ("sceKernelFreeTlspl", "own"),
+         ("sceKernelGetTlsAddr", "own"), ("sceKernelStartThread", "own_thread", 0, 0), ("sceKernelDelayThread", 300),
+         ("sceKernelDeleteTlspl", "own"), ("sceKernelDelayThread", 300),
+         ("sceKernelTerminateDeleteThread", "own_thread")),
         (("sceKernelVolatileMemTryLock", 0, "&pool_a", "&pool_b"),
          ("own_thread = sceKernelCreateThread", "'caller", "code:locker", 0x1B, 0x1000, 0, 0),
          ("sceKernelStartThread", "own_thread", 0, 0), ("scePowerVolatileMemTryLock", 0, "&pool_a", "&pool_b"),
@@ -5299,7 +5365,8 @@ DIRECT_WAITS = (
     "sceKernelCpuResumeIntr", "sceKernelCpuResumeIntrWithSync", "sceKernelResumeDispatchThread",
     "sceKernelAllocateFpl", "sceKernelAllocateFplCB", "sceKernelAllocateVpl", "sceKernelAllocateVplCB",
     "sceKernelDelaySysClockThread", "sceKernelDelaySysClockThreadCB", "sceKernelDelayThread",
-    "sceKernelDelayThreadCB", "sceKernelFreeFpl", "sceKernelFreeVpl", "sceKernelLockLwMutex",
+    "sceKernelDelayThreadCB", "sceKernelDeleteTlspl", "sceKernelFreeFpl", "sceKernelFreeTlspl",
+    "sceKernelGetTlsAddr", "sceKernelFreeVpl", "sceKernelLockLwMutex",
     "sceKernelLockLwMutexCB", "sceKernelLockMutex", "sceKernelLockMutexCB", "sceKernelReceiveMbx",
     "sceKernelReceiveMbxCB", "sceKernelReceiveMsgPipe", "sceKernelReceiveMsgPipeCB", "sceKernelReleaseWaitThread",
     "sceKernelSendMbx", "sceKernelSendMsgPipe", "sceKernelSendMsgPipeCB", "sceKernelSetEventFlag",
@@ -5367,6 +5434,11 @@ DIRECT_HOST_ONLY = {
         "ge.c:s_stat ge_gpu.c:s_hm_flips hle_kernel_sync.c:blocks hle_audio_codec.c:s_atrac_prime_decodes "
         "hle_audio_codec.c:s_atrac_last_block_us hle_audio_codec.c:s_atrac_release_count "
         "hle_audio_codec.c:s_atrac_reinit_count gui.c:s_offscreen_frames perf.c:s_exec sched.c:spun"),
+    "the ATRAC3 decoder's constant tables, with the marks that they are there: the first song a process opens "
+    "computes them, and a state without an open one leaves that to the next": (
+        "atrac.c:qmf_window atrac.c:init_static_once atrac3.c:mdct_window atrac3.c:atrac3_vlc_table "
+        "atrac3.c:spectral_coeff_tab atrac3.c:init_static_once fft_float.c:cos_tabs_init_once ff_cos_128 "
+        "ff_atrac_sf_table"),
     "caches, and buffers filled before each use": (
         "recomp.c:s_lookup_cache recomp.c:g_dtab ge.c:s_ge_state_serial ge.c:s_vtx_addr hle_audio.c:lr "
         "savedata.c:filelist hle_system.c:entries"),

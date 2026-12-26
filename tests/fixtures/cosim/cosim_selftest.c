@@ -3278,6 +3278,36 @@ static void run_resume_nested_entry(const char *trace_path) {
     }
 }
 
+/* A loop the interpreter runs is a yield point as a translated one is (#6087). A thread parked there has
+ * the interpreter's frame on the host stack, which no record holds: it is refused, naming the body, never
+ * described as one parked in the body's translation, which has the same loop. `entry` is rs_far, a
+ * translated caller, or rs_inner itself, which the host entry then enters. */
+static void run_resume_interpreted_loop(uint32_t entry, const char *trace_path, int resumable_build) {
+    char detail[320];
+    const int failures_before = g_resume_failures;
+    unsigned in_loop = 0u;
+    const int32_t whole = resume_run_uninterrupted(entry, COSIM_RS_INNER, 0u, 0, trace_path);
+    const unsigned points = (unsigned)(COSIM_RESUME_SLICE - whole);
+    for (unsigned ordinal = 1u; ordinal <= points; ordinal++) {
+        (void)resume_run_uninterrupted(entry, COSIM_RS_INNER, 0u, (int)ordinal, trace_path);
+        const uint32_t pc = g_park.state.pc;
+        if (!g_park.fired || pc <= COSIM_RS_INNER || pc >= COSIM_RS_INNER_END) continue;
+        in_loop++;
+        const int named = entry == COSIM_RS_INNER || !resumable_build ||
+                          strstr(g_park.detail, "interpreter runs its body") != NULL;
+        const SrResumeStatus expected = entry == COSIM_RS_INNER ? SR_RESUME_NO_FRAMES : SR_RESUME_FRAME_NOT_DESCRIBED;
+        if (g_park.status != expected || !named) {
+            snprintf(detail, sizeof detail, "parked in the interpreter's loop at 0x%08x: expected %s, got %s (%s)", pc,
+                     sr_resume_status_name(expected), sr_resume_status_name(g_park.status), g_park.detail);
+            resume_fail("interpreted loop", ordinal, detail);
+        }
+    }
+    if (in_loop < 2u) resume_fail("interpreted loop", 0u, "its loop's edge parked fewer than two threads");
+    if (g_resume_failures == failures_before)
+        fprintf(stderr, "  cosim resume OK   interpreted loop entered %s: %u thread(s) parked in it, each refused" NEWLINE,
+                entry == COSIM_RS_INNER ? "by the host" : "by a call", in_loop);
+}
+
 static int run_resume_cases(const char *trace_dir) {
 #if defined(COSIM_STATE_RESUME)
     const int resumable_build = 1;
@@ -3345,6 +3375,8 @@ static int run_resume_cases(const char *trace_dir) {
         if (swept < g_case_count) resume_fail("all cells", 0u, "fewer threads than cells were resumed");
     }
     run_resume_nested_entry(ref_path);
+    run_resume_interpreted_loop(COSIM_RS_FAR, ref_path, resumable_build);
+    run_resume_interpreted_loop(COSIM_RS_INNER, ref_path, resumable_build);
 
     SrResumeFrame entry_only = { COSIM_RS, COSIM_RS, SR_RESUME_POINT_ENTRY, COSIM_STACK, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
     CpuState probe_state;

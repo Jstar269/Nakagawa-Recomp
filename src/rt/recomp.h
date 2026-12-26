@@ -2033,6 +2033,10 @@ typedef struct SrAotReturnBoundary {
 /* That drain is dispatching a computed target. The callee is named once the dispatcher enters a
  * translated body; an interpreted one, or a dispatch for flow the body raised, takes the mark back. */
 #define SR_BOUNDARY_COMPUTED 0x20u
+/* The callee is a body the interpreter runs, and not SR_BOUNDARY_CALLEE: a thread switched out in it (at an
+ * import, or at a loop's edge) has the interpreter's own frame on the host stack, which nothing describes.
+ * Only a refusal's text reads this. */
+#define SR_BOUNDARY_INTERPRETED 0x40u
 
 /* The active AOT return stack follows the running guest fiber. Each TCB owns
  * one descriptor; sched_run swaps it with the active descriptor around every

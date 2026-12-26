@@ -1278,7 +1278,7 @@ static int tlspl_grant_waiters(TlsplPool *p) {
 
 /* Wait-invocation detach hook: a call that finished, or whose thread was released, terminated or
  * deleted, leaves the queue. */
-static int tlspl_detach_wait(SrWaitHandle invocation, uint32_t uid) {
+int hle_tlspl_detach(SrWaitHandle invocation, uint32_t uid) {
     TlsplPool *p = tlspl_find(uid);
     for (int i = 0; p && i < p->nwaiters; ++i) {
         if (p->waiters[i] == invocation) {
@@ -1435,7 +1435,7 @@ static uint32_t h_DeleteTlspl(CpuState *s) {
     const uint32_t rc = free_block(block_uid);
     if (sched_count_waiters(uid)) {
         sched_wait_cancel_object(uid, SCE_KERNEL_ERROR_WAIT_DELETE);
-        sched_preempt();
+        return sched_preempt_answer(rc);
     }
     return rc;
 }
@@ -1453,10 +1453,30 @@ static uint32_t h_FreeTlspl(CpuState *s) {
         /* sceKernelGetTlsAddr checked this span writable before it handed the block out,
          * and sr_guest_fill's range check is no stricter, so the fill cannot be refused. */
         (void)sr_guest_fill(addr, 0u, p->block_size);
-        if (tlspl_release_thread(p, thread_uid)) sched_preempt();
+        if (tlspl_release_thread(p, thread_uid)) return sched_preempt_answer(0u);
     }
     return 0;
 }
+
+/* The wait of sceKernelGetTlsAddr once its record stands. `restored`: a direct save state put the thread
+ * back inside the block, which has just ended. Only a handed-over block (0), a delete, a release or the
+ * thread's own end completes the wait; any other wake finds no result and waits again. */
+static uint32_t tlspl_wait(uint32_t uid, SrWaitHandle invocation, int restored) {
+    uint32_t result;
+    if (restored) {
+        uint64_t words[SR_PARK_WORDS];
+        (void)sched_finish_parked_wait_block(0, words, &invocation);
+    }
+    while (!sched_wait_take_result(invocation, &result)) {
+        sched_park_next_block(SR_PARK_TLSPL, 0u, 0u);
+        (void)sched_wait_block(invocation, 0u, 0);
+    }
+    /* The block is this thread's until the thread gives it back or ends, whatever a stronger one does now. */
+    const TlsplPool *p = tlspl_find(uid);
+    const uint32_t answer = result == 0u && p ? tlspl_held_addr(p, sched_current_uid()) : 0u;
+    return sched_wait_finish(invocation) ? sched_preempt_answer(answer) : answer;
+}
+uint32_t hle_tlspl_wait_restored(CpuState *s) { return tlspl_wait(A0, 0u, 1); }
 
 /* sceKernelGetTlsAddr(uid): the calling thread's block, or NULL. A thread that holds none takes the
  * next free block, and waits while every block is held, until another thread frees one or ends
@@ -1487,18 +1507,11 @@ static uint32_t h_GetTlsAddr(CpuState *s) {
 
     const uint32_t uid = A0;
     const SrWaitHandle invocation = p->nwaiters < TLSPL_MAX_WAITERS
-                                        ? sched_wait_begin(uid, 0u, 0, tlspl_detach_wait) : 0u;
+                                        ? sched_wait_begin(uid, 0u, 0, hle_tlspl_detach) : 0u;
     if (!invocation)
         return hle_unmodelled_stop("sceKernelGetTlsAddr", "cannot record another waiting thread");
     p->waiters[p->nwaiters++] = invocation;
-    /* Only a handed-over block (0), a delete, a release or the thread's own end completes the wait;
-     * any other wake finds no result and waits again. */
-    uint32_t result;
-    while (!sched_wait_take_result(invocation, &result))
-        (void)sched_wait_block(invocation, 0u, 0);
-    if (sched_wait_finish(invocation)) sched_preempt();
-    p = tlspl_find(uid);
-    return result == 0u && p ? tlspl_held_addr(p, thread_uid) : 0u;
+    return tlspl_wait(uid, invocation, 0);
 }
 
 static uint32_t h_ReferTlsplStatus(CpuState *s) {
@@ -1731,7 +1744,7 @@ static void fpl_state_walk(SrStateIo *io, FplPool *p) {
     SR_STATE_FIELD(io, v);
     if (io->failed) return;
     if (v.used && (v.nblocks <= 0 || v.nfree < 0 || v.nfree > v.nblocks || v.nwaiters < 0 ||
-                   v.nwaiters > FPL_MAX_WAITERS || v.stride == 0u || v.base > v.cur || v.cur > v.end ||
+                   v.nwaiters > FPL_MAX_WAITERS || v.stride == 0u || v.free_head < 0 || v.free_head >= v.nblocks || v.base > v.cur || v.cur > v.end ||
                    memchr(v.name, 0, sizeof v.name) == NULL)) {
         sr_state_fail(io, "a fixed pool's counts, bounds or name are not one's");
         return;
@@ -1798,8 +1811,12 @@ void hle_pool_state_walk(SrStateIo *io) {
         v.thread_uids = NULL;
         SR_STATE_FIELD(io, v);
         if (io->failed) return;
-        if (v.used && (v.num_blocks == 0u || v.free_blocks > v.num_blocks || memchr(v.name, 0, sizeof v.name) == NULL)) {
-            sr_state_fail(io, "a thread-local pool's counts or name are not one's");
+        int good = !v.used || (v.num_blocks != 0u && v.free_blocks <= v.num_blocks && v.next_block < v.num_blocks &&
+                               v.nwaiters >= 0 && v.nwaiters <= TLSPL_MAX_WAITERS &&
+                               memchr(v.name, 0, sizeof v.name) != NULL);
+        for (int k = 0; good && v.used && k < v.nwaiters; k++) good = pool_state_waits(v.waiters[k]);
+        if (!good) {
+            sr_state_fail(io, "a thread-local pool's counts, waiters or name are not one's");
             return;
         }
         if (io->loading) {

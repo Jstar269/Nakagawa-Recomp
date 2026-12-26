@@ -2450,6 +2450,11 @@ static int dispatch_run_interp(
     int drain) {
     SrGuestInterpFault fault;
     dispatch_step_unmark(call_boundary, drain);
+    if (__builtin_expect(sr_resume_build, 0) && sr_aot_return_boundary_top != NULL &&
+        (sr_aot_return_boundary_top->flags & SR_BOUNDARY_CALLEE) == 0u) {
+        sr_aot_return_boundary_top->callee = target;
+        sr_aot_return_boundary_top->flags |= SR_BOUNDARY_INTERPRETED;
+    }
     /* Without a call boundary, a segment drain's run is a TAIL step (dispatch_tail_step): it
      * leaves its handoff to the drain it runs in, as a native body does (#1935). */
     SrGuestInterpResult interp_result = call_boundary
@@ -3675,7 +3680,7 @@ static SrResumeStatus resume_describe(const SrAotReturnBoundaryStack *stack, con
     if (count != NULL) *count = 0u;
     if (detail != NULL && detail_cap != 0u) detail[0] = '\0';
     if (depth == 0u || records == NULL)
-        return resume_refuse(SR_RESUME_NO_FRAMES, detail, detail_cap, "no live call");
+        return resume_refuse(SR_RESUME_NO_FRAMES, detail, detail_cap, "no live call, or the interpreter runs the thread's first code");
     /* The running fiber is not parked, whatever its records say: inside sr_yield the rest
      * of that yield has still to run. */
     if (stack == NULL)
@@ -3700,10 +3705,16 @@ static SrResumeStatus resume_describe(const SrAotReturnBoundaryStack *stack, con
             return resume_refuse(SR_RESUME_FOREIGN_STATE, detail, detail_cap, "frame %zu", k);
         /* A call of such code whose body the record does not name. */
         if ((record->flags & (SR_BOUNDARY_SITE | SR_BOUNDARY_HOST_ENTRY)) != 0u &&
-            (record->flags & SR_BOUNDARY_CALLEE) == 0u && record->unwinding == 0u && record->observed_target == 0u)
+            (record->flags & SR_BOUNDARY_CALLEE) == 0u && record->unwinding == 0u && record->observed_target == 0u) {
+            if (record->flags & SR_BOUNDARY_INTERPRETED)
+                return resume_refuse(SR_RESUME_FRAME_NOT_DESCRIBED, detail, detail_cap,
+                                     "frame %zu, the call resuming at 0x%08" PRIx32
+                                     ": the interpreter runs its body 0x%08" PRIx32, k, record->resume_pc,
+                                     record->callee);
             return resume_refuse(SR_RESUME_FRAME_NOT_DESCRIBED, detail, detail_cap,
                                  "frame %zu, the call resuming at 0x%08" PRIx32
-                                 ": the dispatcher is choosing its body, or interprets it", k, record->resume_pc);
+                                 ": the dispatcher is choosing its body", k, record->resume_pc);
+        }
         if (record->unwinding != 0u || record->observed_target != 0u)
             return resume_refuse(SR_RESUME_RETURN_IN_FLIGHT, detail, detail_cap, "frame %zu", k);
         if (k == 0u) {

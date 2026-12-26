@@ -2028,6 +2028,26 @@ def _cell_rs_over() -> list[int]:
     ]
 
 
+def _cell_rs_far() -> list[int]:
+    """Resume at a PC (#2172): `rs_inner` by a `jalr`, so a run can leave its loop to the interpreter.
+
+    That loop's edge is a yield point there too (#6087). The thread then has the interpreter's frame on
+    the host stack, and may not be described as one in `rs_inner`'s translation.
+    """
+    return [
+        _i(0x09, SP, SP, -16),              # 0x00 addiu sp, sp, -16
+        _i(0x2B, SP, RA, 12),               # 0x04 sw    ra, 12(sp)
+        _i(0x0F, 0, T0, 0),                 # 0x08 lui   t0, %hi(rs_inner)  (patched)
+        _i(0x0D, T0, T0, 0),                # 0x0c ori   t0, t0, %lo(rs_inner)
+        _r(T0, 0, RA, 0, 0x09),             # 0x10 jalr  ra, t0
+        _i(0x09, ZERO, V0, 5),              # 0x14 addiu v0, zero, 5  (slot)
+        _i(0x23, SP, RA, 12),               # 0x18 lw    ra, 12(sp)
+        _i(0x09, SP, SP, 16),               # 0x1c addiu sp, sp, 16 (not in the return slot)
+        JR_RA,                              # 0x20
+        NOP,                                # 0x24 (return slot)
+    ]
+
+
 def _cell_rs_leap() -> list[int]:
     """Resume at a PC (#2172): a computed jump to `rs_frame` whose outer chain owes no restore.
 
@@ -2183,6 +2203,7 @@ CELLS: tuple[tuple[str, str, object], ...] = (
     ("rs_skip", "resume at a PC: a computed and a direct TAIL transfer, then a call", _cell_rs_skip),
     ("rs_deep", "resume at a PC: a computed TAIL transfer below a computed one", _cell_rs_deep),
     ("rs_over", "resume at a PC: the frame between those two", _cell_rs_over),
+    ("rs_far", "resume at a PC: rs_inner by a jalr", _cell_rs_far),
     ("rs_leap", "resume at a PC: rs_frame by a computed TAIL transfer that owes no restore", _cell_rs_leap),
     ("negpad", "fail-closed negative corpus scratch", _cell_negpad),
     ("ret", "cosim return trampoline", _cell_ret),
@@ -2356,6 +2377,7 @@ def build_text_segment() -> bytes:
         ("rs_dive", 0x00, BASE + layout["rs_inner"][0]),
         ("rs_skip", 0x00, BASE + layout["rs_tail"][0]),
         ("rs_deep", 0x00, BASE + layout["rs_over"][0]),
+        ("rs_far", 0x08, BASE + layout["rs_inner"][0]),
         ("rs_leap", 0x10, BASE + layout["rs_frame"][0]),
         ("jrtail", 0x0C, leaf_b),
         # The PSP clears bits 1:0 of a jr/jalr target: each of these reaches the entry.
@@ -2725,6 +2747,8 @@ def manifest_header() -> bytes:
         f"#define COSIM_RS_DIVE       0x{BASE + layout['rs_dive'][0]:08x}u",
         f"#define COSIM_RS_SKIP       0x{BASE + layout['rs_skip'][0]:08x}u",
         f"#define COSIM_RS_DEEP       0x{BASE + layout['rs_deep'][0]:08x}u",
+        f"#define COSIM_RS_INNER_END  0x{BASE + layout['rs_inner'][0] + 4 * len(layout['rs_inner'][1]):08x}u",
+        f"#define COSIM_RS_FAR        0x{BASE + layout['rs_far'][0]:08x}u",
         f"#define COSIM_RS_TAIL       0x{BASE + layout['rs_tail'][0]:08x}u",
         f"#define COSIM_NEGPAD_WORDS  {len(layout['negpad'][1])}u",
         "",

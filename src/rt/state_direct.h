@@ -138,6 +138,7 @@ typedef enum SrParkWait {
     SR_PARK_ATRAC,    /* sceAtracDecodeData, the time a decode takes: hle_atrac_decode_restored */
     SR_PARK_SOUND,    /* a blocking sound output: hle_sound_wait_restored */
     SR_PARK_PIPE_MOVED, /* a pipe's bytes have moved and a thread that woke runs: the same */
+    SR_PARK_TLSPL,    /* sceKernelGetTlsAddr: hle_tlspl_wait_restored */
 } SrParkWait;
 
 typedef struct SrStateThreadRef {
@@ -241,6 +242,8 @@ uint32_t hle_vpl_wait_restored(CpuState *s, int is_cb);
 uint32_t hle_volatile_wait_restored(void);
 int hle_vpl_detach(SrWaitHandle invocation, uint32_t uid);
 int hle_volatile_detach(SrWaitHandle invocation, uint32_t object);
+int hle_tlspl_detach(SrWaitHandle invocation, uint32_t uid);
+uint32_t hle_tlspl_wait_restored(CpuState *s);
 /* hle_io.c: the descriptors of disc files with their requests, the working directories, the assigned
  * names and the Memory Stick callbacks. A state waits while a host file, a directory listing or a disc
  * read of the host's worker is open: those have no guest state to hold. */

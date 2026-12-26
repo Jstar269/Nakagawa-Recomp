@@ -2461,6 +2461,7 @@ static int mutex_enqueue_waiter(Mutex *m, uint32_t thread_uid,
         m->waiters = grown;
         m->wait_cap = next;
     }
+    memset(&m->waiters[m->wait_count], 0, sizeof *m->waiters);   /* its padding too: a state holds the bytes */
     m->waiters[m->wait_count].thread_uid = thread_uid;
     m->waiters[m->wait_count].invocation = invocation;
     m->waiters[m->wait_count].requested_count = requested_count;

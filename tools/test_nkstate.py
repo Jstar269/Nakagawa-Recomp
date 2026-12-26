@@ -393,6 +393,7 @@ class DirectStateImportListTest(unittest.TestCase):
             "VPL_GRANTED": ["sceKernelAllocateVpl", "sceKernelAllocateVplCB"],
             "VOLATILE": ["sceKernelVolatileMemLock", "scePowerVolatileMemLock"],
             "PIPE": sorted(name + form for name in pipe for form in ("", "CB")),
+            "TLSPL": ["sceKernelGetTlsAddr"],
             "PIPE_MOVED": sorted([name + form for name in pipe for form in ("", "CB")]
                                  + ["sceKernelTrySendMsgPipe", "sceKernelTryReceiveMsgPipe"])})
         cases = {nid: name for nid, _, name in rows}
@@ -408,6 +409,44 @@ class DirectStateImportListTest(unittest.TestCase):
         self.assertEqual(sorted(set(imported.values()) ^ set(self.held().values())), ["sceMp3InitResource", "sceMp3TermResource"])
         code = generator.split("def _direct_code(", 1)[1].split("\ndef ", 1)[0]
         self.assertEqual([name for name in imported.values() if not re.search(rf'(?:"| = ){name}"', code)], [])
+
+
+class WalkedVariableTests(unittest.TestCase):
+    """Each variable of these files is in the walk that saves it, or here with the reason why no state needs it.
+
+    The gate display-smoke-direct-state compares the process's variables after a load, but sees a forgotten
+    one only when its guest has given it a value. This finds a new one the moment it is written.
+    """
+
+    NOT_HELD: dict[str, dict[str, str]] = {
+        "hle_audio.c": {
+            "s_audio_src_resampler": "sound at another rate than 44100 Hz refuses a state",
+            "s_vq_ff_epoch": "fast forward, whose queue model is on all the time under the deterministic clock",
+            "s_sas_band_limited s_sas_lookahead s_sas_wide_mix s_sas_wide s_sas_wide_next s_sas_rs_lead_max": (
+                "Ace Mode's, which refuses a state"),
+            "s_rs_src s_rs_k s_rs_frac s_rs_env s_rs_out": "Ace Mode's buffers, filled before each use",
+            "s_lead_last_vbl s_lead_outputs s_lead_noqueue s_lead_peak s_lead_peak_ch s_lead_last_ms": "a developer's log",
+            "s_audio_wait_total_us": "a sum that only a test reads",
+        },
+        "hle_kernel_memory.c": {},
+    }
+
+    def test_every_variable_is_walked_or_has_its_reason(self) -> None:
+        for name, reasons in self.NOT_HELD.items():
+            source = (ROOT / "src" / "rt" / name).read_text(encoding="utf-8")
+            exempt = {variable for names in reasons for variable in names.split()}
+            declared: set[str] = set()
+            for line in re.findall(r"^(?:static )?(?!extern|typedef|return)[A-Za-z_][^()=;]*(?:\{[^}]*\} )?s_\w[^()]*?;",
+                                   source, re.MULTILINE):
+                if "const" not in line.split("s_", 1)[0]:
+                    declared |= set(re.findall(r"\b(s_\w+)(?=\s*[\[,;=])", line))
+            declared = {variable for variable in declared if not variable.endswith("_noted")}   # said once on stderr
+            walks = "".join(re.findall(r"^(?:static )?void \w+_state_walk\(.*?^\}", source, re.MULTILINE | re.DOTALL))
+            walked = {variable for variable in declared if re.search(rf"\b{variable}\b", walks)}
+            self.assertEqual(sorted(declared - walked - exempt), [], f"{name}: neither walked nor explained")
+            self.assertEqual(sorted(exempt - declared), [], f"{name}: explained, but gone")
+            self.assertEqual(sorted(exempt & walked), [], f"{name}: explained, but walked")
+            self.assertGreater(len(walked), 3, name)
 
 
 class CheckpointTest(unittest.TestCase):
