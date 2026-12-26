@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import BinaryIO, cast
 from unittest import mock
 
-from tools import nkstate
+from tools import hle_sources, nkstate
 from tools.test_cpu_lle import makefile_link_recipes
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -412,14 +412,14 @@ class DirectStateImportListTest(unittest.TestCase):
 
 
 class WalkedVariableTests(unittest.TestCase):
-    """Each variable of these files is in the walk that saves it, or here with the reason why no state needs it.
+    """Each variable of a walk's source file is in a walk there, or here with the reason why no state needs it.
 
     The gate display-smoke-direct-state compares the process's variables after a load, but sees a forgotten
     one only when its guest has given it a value. This finds a new one the moment it is written.
     """
 
     NOT_HELD: dict[str, dict[str, str]] = {
-        "hle_audio.c": {
+        "hle_sound_state_walk": {
             "s_audio_src_resampler": "sound at another rate than 44100 Hz refuses a state",
             "s_vq_ff_epoch": "fast forward, whose queue model is on all the time under the deterministic clock",
             "s_sas_band_limited s_sas_lookahead s_sas_wide_mix s_sas_wide s_sas_wide_next s_sas_rs_lead_max": (
@@ -428,12 +428,13 @@ class WalkedVariableTests(unittest.TestCase):
             "s_lead_last_vbl s_lead_outputs s_lead_noqueue s_lead_peak s_lead_peak_ch s_lead_last_ms": "a developer's log",
             "s_audio_wait_total_us": "a sum that only a test reads",
         },
-        "hle_kernel_memory.c": {},
+        "hle_pool_state_walk": {},
     }
 
     def test_every_variable_is_walked_or_has_its_reason(self) -> None:
-        for name, reasons in self.NOT_HELD.items():
-            source = (ROOT / "src" / "rt" / name).read_text(encoding="utf-8")
+        for walk, reasons in self.NOT_HELD.items():
+            name = hle_sources.defining_file(walk)
+            source = (ROOT / name).read_text(encoding="utf-8")
             exempt = {variable for names in reasons for variable in names.split()}
             declared: set[str] = set()
             for line in re.findall(r"^(?:static )?(?!extern|typedef|return)[A-Za-z_][^()=;]*(?:\{[^}]*\} )?s_\w[^()]*?;",
