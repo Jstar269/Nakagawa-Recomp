@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import importlib
 import json
 import os
@@ -1166,7 +1168,7 @@ def discover_sdl3_provider(
             res = subprocess.run(
                 [pkg_config, "--cflags", "--libs", "sdl3"],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 check=False,
                 timeout=5,
             )
@@ -1174,28 +1176,28 @@ def discover_sdl3_provider(
                 mod_ver = subprocess.run(
                     [pkg_config, "--modversion", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
                 prefix = subprocess.run(
                     [pkg_config, "--variable=prefix", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
                 inc_dir = subprocess.run(
                     [pkg_config, "--variable=includedir", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
                 lib_dir = subprocess.run(
                     [pkg_config, "--variable=libdir", "sdl3"],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                     timeout=5,
                 ).stdout.strip()
@@ -1329,7 +1331,8 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
                       make_command: str | None = None) -> tuple[bool, bool]:
     """(header found, loader library found), asked of the build itself.
 
-    Make evaluates the Makefile as the build will, in `environ`, and runs two recipe lines:
+    Make evaluates the Makefile as the build will, in `environ` but for the language of the
+    messages, and runs two recipe lines:
     one preprocesses `#include <vulkan/vulkan.h>` with the compile flags, the other links a
     program that calls vkGetInstanceProcAddr as the title's link line does, with its whole
     LIBS, and the linker reports who references and who defines that symbol. Its build folder
@@ -1354,7 +1357,10 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
                 [make, "--no-print-directory", f"BUILD_ROOT={Path(build_root).as_posix()}",
                  *(argument for text in _VULKAN_PROBE_EVALS for argument in ("--eval", text)),
                  _VULKAN_PROBE_GOAL],
-                cwd=root, env=dict(environ), capture_output=True, text=True, check=False,
+                # The linker's words are read below, so this check alone runs in English.
+                cwd=root, env={**environ, "LC_ALL": "C", "LANGUAGE": ""},
+                capture_output=True, text=True, errors="replace",
+                check=False,
                 timeout=120,
             )
             link_output = Path(build_root) / _VULKAN_PROBE_LINK_OUTPUT
@@ -1389,11 +1395,30 @@ def linux_vulkan_gaps(environ: Mapping[str, str], *,
         f"unresolved reference of {_VULKAN_LOADER_SYMBOL}" + (f": {failure}" if failure else ""))
 
 
+def linux_system_read_only(path: str = "/usr") -> bool:
+    """Whether no one can write to this system's own files, so the usual package install fails.
+
+    The same two questions as nk_platform_folder_is_read_only (src/core/nk_platform_posix.c):
+    the mount's read-only flag, and access(2)'s EROFS for a read-only btrfs subvolume, which
+    has no mount flag and which os.access cannot tell from a missing permission.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        if os.statvfs(path).f_flag & os.ST_RDONLY:
+            return True
+        access = ctypes.CDLL(None, use_errno=True).access
+    except (OSError, AttributeError):
+        return False
+    return access(os.fsencode(path), os.W_OK) != 0 and ctypes.get_errno() == errno.EROFS
+
+
 def linux_build_library_gaps(
     environ: Mapping[str, str], *,
     sdl3_gap: Callable[[], str | None] | None = None,
     vulkan_gaps: Callable[[Mapping[str, str]], tuple[bool, bool]] | None = None,
     make_command: str | None = None,
+    system_read_only: Callable[[], bool] | None = None,
 ) -> str | None:
     """The refusal for a Linux package build whose development files are missing (#4053).
 
@@ -1401,6 +1426,8 @@ def linux_build_library_gaps(
     Without them the build used to run for minutes and stop in the compiler with no name
     the player could show. The message names each missing piece and what provides it, or,
     when the Vulkan check could give no answer, why (a check with no answer never passes).
+    Where the system's own files are read-only the usual package install fails, so the message
+    names the container route instead (#4057).
 
     The package planner (tools/title_codegen_plan.py --check-build-libraries) asks this as
     its first act, in the environment Make will run in and with the Make it will run
@@ -1432,6 +1459,9 @@ def linux_build_library_gaps(
         ))
         fixes.append("For Vulkan, install libvulkan-dev (vulkan-loader-devel and vulkan-headers "
                      "on Fedora).")
+    if fixes and (system_read_only or linux_system_read_only)():
+        fixes = ["This system's own files are read-only, so build in a distrobox container: see "
+                 "\"Build games on a read-only system\" in docs/SETUP.md."]
     parts: list[str] = []
     if missing:
         parts.append("building a game needs " + " and ".join(missing) +
@@ -1449,6 +1479,16 @@ _DEFAULT_SYSTEM_INCLUDE_DIRS = frozenset(("/usr/include", "/usr/local/include"))
 
 def _make_escape(value: str) -> str:
     return value.replace("$", "$$").replace("#", "\\#").replace("\n", " ")
+
+
+def _folder_for_make(path: Path) -> str:
+    """The found path as Make can read it: on Windows a build may have another name for it (#5682)."""
+    if sys.platform != "win32":
+        return path.as_posix()
+    # Here, not above: Make imports this module at every parse.
+    from nk_core import plain_names
+
+    return plain_names.name_in_use(path).as_posix()
 
 
 def _pkg_config_flags(flag: str) -> str:
@@ -1485,10 +1525,10 @@ def sdl3_make_fragment(
     except Sdl3ProviderError as exc:
         values["SDL3_ERROR"] = str(exc)
     else:
-        values["SDL3_DIR"] = p.root_dir.as_posix()
+        values["SDL3_DIR"] = _folder_for_make(p.root_dir)
         values["SDL3_PROVIDER"] = p.provider
         values["SDL3_VERSION"] = p.version
-        values["SDL3_DLL"] = p.runtime_dll.as_posix() if p.runtime_dll else ""
+        values["SDL3_DLL"] = _folder_for_make(p.runtime_dll) if p.runtime_dll else ""
         mismatch = _compiler_toolchain_mismatch(p, compiler)
         if mismatch:
             # Adding this provider's -I/-L to a different MinGW links its C runtime
@@ -1499,8 +1539,8 @@ def sdl3_make_fragment(
             values["SDL3_LDFLAGS"] = " ".join(
                 f for f in _pkg_config_flags("--libs-only-L").split())
         else:
-            inc = p.include_dir.as_posix()
-            lib = p.import_lib.parent.as_posix()
+            inc = _folder_for_make(p.include_dir)
+            lib = _folder_for_make(p.import_lib.parent)
             if inc not in _DEFAULT_SYSTEM_INCLUDE_DIRS:
                 values["SDL3_INC_FLAGS"] = f'-I"{inc}"'
             if not lib.startswith(("/usr/lib", "/lib")):
@@ -1555,7 +1595,7 @@ def build_discovery_make_fragment(
         vulkan_sdk = vulkan_sdk.replace("\\", "/")
     elif discover_vulkan:
         try:
-            vulkan_sdk = discover_vulkan_sdk().as_posix()
+            vulkan_sdk = _folder_for_make(discover_vulkan_sdk())
         except VulkanSdkError:
             # Match Make's existing behavior: missing Vulkan discovery leaves
             # the variable empty; the player target reports the actionable error.

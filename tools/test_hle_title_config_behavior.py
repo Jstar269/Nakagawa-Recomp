@@ -528,6 +528,9 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
                 runtime("rt-delta.prx", "disc0:/PSP_GAME/USRDIR/rt-delta.prx"),
                 runtime("rt-fixed.prx", "disc0:/PSP_GAME/USRDIR/rt-fixed.prx"),
                 runtime("rt-nostart.prx", "disc0:/PSP_GAME/USRDIR/rt-nostart.prx"),
+                # A program sceKernelLoadExec starts from the disc, and one it may not (#3519).
+                runtime("rt-program.prx", "disc0:/PSP_GAME/USRDIR/rt-program.prx"),
+                runtime("rt-flash.prx", "flash0:/kd/rt-flash.prx"),
                 # An upper-case libfont file name, as Gran Turismo spells it.
                 runtime("LIBFONT.PRX", "disc0:/PSP_GAME/USRDIR/MODULE/LIBFONT.PRX"),
                 *configured.get("modules", []),
@@ -565,6 +568,7 @@ class HleTitleConfigBehaviorTests(unittest.TestCase):
                 "GUEST_MODULE_BOUNDARY: guest-module-second-instance module=rt-alpha.prx",
                 "GUEST_MODULE_BOUNDARY: guest-module-untranslated module=rt-gamma.prx",
                 "GUEST_MODULE_LOAD_NO_MEMORY: rt-alpha.prx",
+                "LOAD_EXEC_PROGRAM_STARTED: uid=0x",
                 # A started module takes over a host-served NID (#286).
                 "PRX link: scePsmfPlayerGetAudioOutSize (0x3ea82a4b) -> guest 0x",
                 # An upper-case LIBFONT.PRX is libfont: its export runs, not the host handler.

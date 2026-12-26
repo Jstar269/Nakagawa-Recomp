@@ -42,7 +42,8 @@ from analyze import (
     canonical_cfg_gate, canonical_cfg_json, canonical_cfg_report,
     check_code_overlay, code_overlay_elf, code_overlay_layout, data_section_words,
     is_code_overlay, is_fixed_overlay, static_coverage, branch_kind, BRANCH_UNCOND,
-    is_cond_branch, is_jal_pc_read, seeds_in_analysis, spans_without, _gpr_writes,
+    is_cond_branch, is_jal_pc_read, reserved_encoding, seeds_in_analysis,
+    spans_without, _gpr_writes,
 )
 from codegen_hst_stubs import HST_CUSTOM_STUBS
 from host_stubs import HST_SIMPLE_STUBS
@@ -362,6 +363,21 @@ def _phase_odd_stmt(rw: dict, site_id: str, addr: int, lle_cpu: bool) -> str:
     return (f"static int nk_kept; {read} "
             f'int _nk_odd = nk_enhancement_phase_odd(&nk_kept, "{site_id}", 0x{addr:08x}u, _nk_time, '
             f"{rw['phase_table']}u);")
+
+
+def _press_open_lines(rw: dict, addr: int, lle_cpu: bool, skipped: str) -> list[str]:
+    """Declare ``int _nk_press`` for a gated call with runs_on_press (contract section 9.2): 1 when
+    the gate would skip the call (``skipped``) in an update that handed the title a new button
+    press, or, with press_flag_offset, while the title's own flag byte at that offset from the
+    call's $a0 is set. The byte is read as a guest load at the site, only when it decides."""
+    lines = [f"    int _nk_press = {skipped} && sr_enhancement_pad_press();"]
+    if "press_flag" in rw:
+        address = f"s->r[4] + {rw['press_flag']}u"
+        guard = ""
+        if lle_cpu:
+            guard = f"if (sr_cpu_guard_access(s, {address}, 1u, 0, {G(addr)}, 0u, 0u)) return; "
+        lines.append(f"    if ({skipped} && !_nk_press) {{ {guard}_nk_press = MEM_R8({address}) != 0u; }}")
+    return lines
 
 
 def _launch_from_rest_lines(rw: dict, addr: int, lle_cpu: bool, ready: str) -> tuple[list[str], list[str]]:
@@ -1943,36 +1959,45 @@ def _sp_walk_pass(elf, start, insns, labels, ranges, known, work):
     return frozenset(guest), frozenset(exits), frozenset(foreign), found
 
 
-def _frame_walk_discarded(elf, insns, options):
-    """True when emit_function is certain to throw away the frame walk's answer for a body of a
-    runtime-placed module (#3462), so it need not run.
+def _frame_walk_discarded(elf, insns, options, stack_census=False):
+    """True when emit_function is certain to throw away the frame walk's answer for a body
+    (#3462), so it need not run.
 
     Its word loop is certain to refuse the body when some word of it is a transfer other than
     `eret` whose delay slot holds a transfer (is_control) or cannot be read. The loop meets that
     word either as a transfer, and delay_slot_lines refuses its slot ("control in delay slot",
     "unreadable delay slot"), or as the slot of the transfer before it, and delay_slot_lines
-    refuses the word itself. AddressSpace.instruction_word gives such a word back unchanged or
-    refuses it, so the raw words decide. An earlier word may refuse first; that is the refusal
-    either way, because what the loop refuses, and in what order, never depends on the walk's
+    refuses the word itself. It is just as certain when some word is one normal_line always
+    refuses (_word_never_translates): the loop emits every word of the body through it, in line
+    or as a slot, and an enhancement rewrite is added only after the stock line.
+    AddressSpace.instruction_word gives such a word back unchanged or refuses it, so the raw words
+    decide. An earlier word may refuse first; that is the refusal either way, because what the loop refuses, and in what order, never depends on the walk's
     answer: guest_exits, resumable, stack_census and sp_kept only choose the text of an exit, and
     the $sp-load checks only wrap a line's text. Register promotion reads the checks too (it never
     promotes a checked word), and its try_line and flush count what they do in PROMOTION_STATS,
     which outlives a refusal (the CODEGEN_PROMOTION line), so a body it may promote keeps the walk.
-    Nothing else of the answer outlives a refusal in a runtime-placed module: GUEST_SP_ENTRIES
-    records primary-image entries only.
+    Nothing else of the answer outlives a refusal, with one exception: under the stack census
+    GUEST_SP_ENTRIES records a refused entry of the primary image too, and the census partition
+    counts it, so such a body keeps the walk.
 
     The walk itself can refuse in one place, the relocation of a pseudo-direct `jal .+8`
     (AddressSpace.unrelocated_jump), and it meets the words in its own order. A body with such a
     word whose relocation is refused keeps the walk, so a refusal there comes first as before.
     """
     space = ADDRESS_SPACE
-    if not space.runtime_module or options.promote_registers:
+    if options.promote_registers or (stack_census and not space.runtime_module):
         return False
     walk_may_refuse = space.relocations is not None and space.relocations.relocatable
     refused = False
     for addr in insns:
         w = read32(elf, addr)
-        if w is None or not is_control(w) or is_eret(w):
+        if w is None or is_eret(w):
+            continue
+        if not is_control(w):
+            if not refused and _word_never_translates(w, options):
+                if not walk_may_refuse:
+                    return True
+                refused = True
             continue
         if walk_may_refuse and is_jal_pc_read(addr, w):
             try:
@@ -4570,6 +4595,22 @@ def unverified_vfpu_report_lines():
     return [f"    sr_vfpu_report_unverified_uses((const SrVfpuUse[]){{ {items} }}, {len(uses)}u);"]
 
 
+# Opcodes whose words the static emitter may not know but still translates: a call of the
+# single-step VFPU interpreter (_plain_line).
+_VFPU_FALLBACK_OPCODES = frozenset((0x12, 0x18, 0x19, 0x1b, 0x32, 0x34, 0x35, 0x36, 0x37,
+                                    0x3a, 0x3c, 0x3d, 0x3e, 0x3f))
+
+
+def _word_never_translates(w, options):
+    """True for a word that is no transfer and that ``normal_line`` refuses wherever it stands: an
+    opcode ``effect`` has no form for, or a reserved encoding. It judges the word by tables, not
+    by emitting it, so False proves nothing."""
+    op = w >> 26
+    if op in _VFPU_FALLBACK_OPCODES or (options.lle_cpu and op in LLE_ACCESS):
+        return False
+    return op not in _EFFECT_OPCODE_FORMS or reserved_encoding(w) is not None
+
+
 def _plain_line(addr, w, trace_w, lle_cpu=None, delay_branch_pc=None, options=None):
     options = _options_for_call(options, lle_cpu=lle_cpu)
     try:
@@ -4579,7 +4620,7 @@ def _plain_line(addr, w, trace_w, lle_cpu=None, delay_branch_pc=None, options=No
         # Keep the owning function translatable when the static emitter does not know a
         # VFPU form. Invoke the single-step interpreter with the ELF opcode literal;
         # runtime guest code pages may be unmapped or overlaid and cannot be reread by PC.
-        if (w >> 26) not in (0x12,0x18,0x19,0x1b,0x32,0x34,0x35,0x36,0x37,0x3a,0x3c,0x3d,0x3e,0x3f):
+        if (w >> 26) not in _VFPU_FALLBACK_OPCODES:
             raise
         eff = (_vfpu_mem_interp_stmt(addr, w) if (w >> 26) in (0x35, 0x36, 0x3d, 0x3e)
                else _vfpu_interp_stmt(addr, w))
@@ -5272,15 +5313,27 @@ def _emit_jal(ctx, out, addr, w, ds, dsw):
             # the update count. It makes its alternates only in the update right after one in
             # which it made the stock call, and a second visit in one update repeats that
             # update's choice. On an alternate update each alternate is called in list order
-            # with $a0 as it was after the delay slot and $ra = site + 8.
+            # with $a0 as it was after the delay slot and $ra = site + 8. With follows_gate the
+            # stock call is made on the updates a gate_30hz runs on, so gates inside the gated
+            # function run with it, and also when the site is reached again after a gap.
+            _alternate = "_nk_alt_seen && _nk_alt_last + 1u == _nk_u"
+            _alternate += (" && !nk_enhancement_gate_30hz()" if "follows_gate" in _jal_rw
+                           else " && _nk_alt_stock")
             _resume = (addr + 8) & 0xFFFFFFFF
             _lines = [
                 "    { static uint32_t _nk_alt_last; static unsigned char _nk_alt_seen, _nk_alt_stock;",
                 "      uint32_t _nk_u = nk_enhancement_updates; int _nk_st;",
                 "      if (_nk_alt_seen && _nk_alt_last == _nk_u) _nk_st = _nk_alt_stock;",
-                "      else _nk_st = !(_nk_alt_seen && _nk_alt_last + 1u == _nk_u && _nk_alt_stock);",
+                f"      else _nk_st = !({_alternate});",
                 f"      if (!nk_enhancement_on(){_ready}) _nk_st = 1;",
                 "      _nk_alt_seen = 1u; _nk_alt_last = _nk_u; _nk_alt_stock = (unsigned char)_nk_st;",
+            ]
+            if "press" in _jal_rw:
+                # The press run is an extra one: the phase recorded above is kept, so gates
+                # further down that follow the same updates still run with this site.
+                _lines += _press_open_lines(_jal_rw, addr, bool(lle_cpu), "!_nk_st")
+                _lines.append("      if (_nk_press) _nk_st = 1;")
+            _lines += [
                 "      if (_nk_st) {",
                 _call_stmt,
                 "      } else { uint32_t _nk_a0 = s->r[4];",
@@ -5306,6 +5359,10 @@ def _emit_jal(ctx, out, addr, w, ds, dsw):
                     _lines.append(f"    {_flow_return()}")
             _lines.append("    } }")
             out.extend(_lines)
+        elif "press" in _jal_rw:
+            out.append(f"    {{ int _nk_run = !nk_enhancement_on(){_ready} || nk_enhancement_gate_30hz();")
+            out.extend(_press_open_lines(_jal_rw, addr, bool(lle_cpu), "!_nk_run"))
+            out.append(f"    if (_nk_run || _nk_press) {{\n{_call_stmt}\n    }} }}")
         else:
             out.append(
                 f"    if (!nk_enhancement_on(){_ready} || nk_enhancement_gate_30hz()) {{\n"
@@ -5635,7 +5692,7 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     # same refusal without the walk.
     guest_exits, exits, foreign_loads = (
         (frozenset(), frozenset(), frozenset())
-        if resumable or _frame_walk_discarded(elf, insns, options)
+        if resumable or _frame_walk_discarded(elf, insns, options, stack_census)
         else _sp_exit_walk(elf, start, insns, labels, ranges=ranges))
     # Whether a $sp load, or a register write of $sp (#3576), left the frame is known only
     # when it runs (#1935): a body with guest-owned exits keeps its entry $sp and checks each.
@@ -5651,9 +5708,10 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
     sp_kept = bool(guest_exits) and (not stack_census or any(
         _adjusts_sp_by_register(read32(elf, a)) or _subtracts_from_sp(read32(elf, a))
         for a in foreign_loads))
+    guest_sp_entry = bool(guest_exits) and not ADDRESS_SPACE.runtime_module
     if guest_exits:
-        if not ADDRESS_SPACE.runtime_module:
-            GUEST_SP_ENTRIES.add(start)
+        if guest_sp_entry and stack_census:
+            GUEST_SP_ENTRIES.add(start)   # the partition counts an entry refused below too
         if guest_exits == exits:
             resumable = True
         else:
@@ -5764,6 +5822,8 @@ def emit_function(elf, start, ranges, known, resume_owners=None, resumable=False
                     STATE_RESUME_STATS["plain_bodies"] += 1
     finally:
         _BODY_SP_CHECKS.clear()
+    if guest_sp_entry:
+        GUEST_SP_ENTRIES.add(start)
     return out
 
 _STATE_RESUME_ENTRY = re.compile(r"^    SR_YIELD\(s, (0x[0-9a-f]{8}u)\);$")

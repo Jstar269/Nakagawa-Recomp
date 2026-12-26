@@ -74,7 +74,7 @@ The native player uses the existing SDL3 and Vulkan runtime to render its in-win
 | **Couch / Controller Navigation** | **First-Class** (SDL3 Gamepad API) | Complex focus management | Moderate | Web Gamepad API limits |
 | **Unified Game Window** | **Target** (launcher and title currently run as separate processes) | No (Separate launcher & render window) | No | No |
 | **In-Game Overlay Capable** | **Yes** (the pause overlay draws with nk_ui inside the runtime; the F3 performance HUD draws with SDL debug text) | No | No | No |
-| **Linux / Steam Deck Parity** | **Experimental** (the player builds on Linux and `make linux-portable` writes an Experimental archive of that local build, not a release asset; there is no Linux release, platform acceptance has not run, and the Steam Deck is untested) | Good | Good | WebKitGTK packaging fragmentation |
+| **Linux / Steam Deck Parity** | **Experimental** (the player builds on Linux and `make linux-portable` writes an Experimental archive of that local build; v0.1.0 is the first release with such an archive, platform acceptance has not run, and the Steam Deck is untested) | Good | Good | WebKitGTK packaging fragmentation |
 | **macOS (Metal/MoltenVK)** | **Not supported** (framework capability only; project acceptance not run) | Framework capability; project acceptance not run | Framework capability; project acceptance not run | Framework capability; project acceptance not run |
 | **Build-System Burden** | **Target: native Makefile path** (developer toolchain still required today) | Heavy (CMake + MOC + UIC) | Heavy (Requires Cargo / Rustc) | Heavy (Node + Rust toolchains) |
 | **Startup Latency** | **Target estimate; not acceptance evidence** | ~300–600 ms | ~100 ms | ~400–800 ms |
@@ -175,8 +175,8 @@ is not built
      run left behind (an unpromoted `.staging_<disc_id>/` tree, or a replaced tree not
      yet removed) is cleared and never promoted.
    - An existing `games/<disc_id>/` tree is reused when its staging record
-     (`EXTRACTED/staging-record.txt`: disc ID, disc version, image size, data root,
-     loose-content roots, asset counts) matches and every required folder is
+     (`EXTRACTED/staging-record.txt`: disc ID, disc version, image size and write time,
+     data root, loose-content roots, asset counts) matches and every required folder is
      present; an older or incomplete tree is replaced only after its replacement
      is complete.
    - Staging directory created under `.staging_<disc_id>/` in the per-user data
@@ -269,17 +269,38 @@ The native player provides a dedicated Controller Settings screen (`VIEW_CONTROL
 - **Live Input Monitor**: A real-time visualizer panel displays active host button presses, numerical stick coordinates, and an interactive 2D deadzone box so users can immediately observe calibration effects.
 - **Safe Navigation & Defaults**: Keyboard Escape always backs out or cancels capture, preventing navigation lockouts. "RESET TO DEFAULTS" restores the baseline profile.
 - **Per-Title Mapping Choice**: the screen states which mapping it is editing, and a "USE THE GLOBAL MAPPING" / "USE THIS GAME'S OWN MAPPING" button switches scope for the selected library disc ([#520](https://github.com/Jstar269/nakagawa-recomp/issues/520)). A disc's own mapping is seeded from the global one, so the first edit in that scope changes only what the user changed; choosing the global mapping again drops that disc's entry. Only this screen switches the scope; the library card has no such button.
-- **Unified Atomic Persistence**: every change is saved as it is made: the whole profile document is written atomically (the global mapping plus the per-disc entries, profile schema 7) via a temporary file and rename to `<config>/input_profile.json`, shared with the runtime. An interrupted write leaves the previous file intact, and an invalid entry is refused before anything is written.
+- **Unified Atomic Persistence**: every change is saved as it is made: the whole profile document is written atomically (the global mapping plus the per-disc entries, profile schema 6, or 7 when a mapping turns the Android touch pad off, so an older game still reads it) via a temporary file and rename to `<config>/input_profile.json`, shared with the runtime. An interrupted write leaves the previous file intact, and an invalid entry is refused before anything is written.
 - **Guided Stick & Trigger Calibration**: A multi-stage calibration wizard ("CALIBRATE STICK", under the stick card's "STICK AND TRIGGERS" heading) guides the user through:
   1. *Resting state*: sampling resting analog stick and trigger axes for 1000 ms to establish neutral/center points.
   2. *Extremes state*: interactive live sampling where the user presses each trigger fully and rotates analog sticks in circles to capture maximum physical excursions.
   3. *Review & Accept*: visual summary of captured resting and extreme values with Accept or Cancel actions.
-  Values are stored in the unified `input_profile.json` (schema 7; schema 1 to 6 files still load) and applied during analog and trigger transform evaluations. Keyboard Escape or gamepad East button safely cancels at any point.
+  Values are stored in the unified `input_profile.json` (schema 6 or 7; schema 1 to 5 files still load) and applied during analog and trigger transform evaluations. Keyboard Escape or gamepad East button safely cancels at any point.
 - **In-game pause**: `Esc`, `F1` or the gamepad's `Guide` pauses a running game, and so does disconnecting its controller. The scheduler stops the guest ([issue #1171](https://github.com/Jstar269/nakagawa-recomp/issues/1171), the [Clocks section](ARCHITECTURE.md#clocks)); the window shows the last game frame under the scrim and holds all input, and a button held as the pause closes does not reach the game as a press. Focus loss and window minimization do not auto-pause.
 - **Screenshots**: `F12` in the game window saves the next picture the game presents as a PNG in the `screenshots` folder of the user data folder, named `<disc ID>_<YYYYMMDD>-<HHMMSS>.png` (`-2`, `-3` and so on for more in the same second). The picture is the game's frame at its render scale, before the presentation upscaler and without the pause overlay or the performance HUD. While the game is paused nothing is presented, so a press then saves the first frame after it resumes. The file stays on your PC. A run that a developer capture (`SR_FBDUMP`, `SR_FBSNAP`) owns prints `SCREENSHOT: not saved` instead. The key is in the SDL3/Vulkan window only; the GDI presenter has none (`src/rt/fbcap.c`, `src/rt/hle_display.c`).
 - **Pause overlay** ([issue #1159](https://github.com/Jstar269/nakagawa-recomp/issues/1159)): the runtime draws the pause menu (resume, settings, controls, quit to library) and the controller-disconnected dialog with nk_ui over the frozen frame (`src/rt/overlay/`, hosted by `src/rt/gui.c`). Fullscreen, game scaling, frame pacing (PSP timing or no extra cap) and the performance HUD change for the rest of the run, and in an Enhanced or Ace run **Dump textures** saves the textures the game draws to `<user data>/texdump/<disc ID>` for making a texture pack ([`ENHANCEMENT_CONTRACT.md`](ENHANCEMENT_CONTRACT.md#1012-texture-replacement), "Dump"); the library's Settings keep what a game starts with. The controls page shows the mapping in force. Quitting is refused while the game is saving. The launcher passes the game's name, its disc ID and the player's folder (`SR_GAME_TITLE`, `SR_DISC_ID`, `SR_UI_ROOT`), where the runtime finds the UI fonts and SDL3_ttf; without them the pause shows the frozen frame alone. The pause pages and Ace Mode's in-game UI read one set of those fonts per game process and share it (#4027).
 - **Fast forward**: in an Enhanced or Ace run, holding `Tab` (unless your controls bind it to a PSP button) or pressing `F9` runs the game three times as fast, with its sound muted until it returns to normal speed. It has no effect in Authentic mode or while the game is paused ([Fast Forward](ENHANCEMENT_CONTRACT.md#1015-fast-forward)).
 - **Save states** (first stage, opt-in, [issue #2146](https://github.com/Jstar269/nakagawa-recomp/issues/2146)): in a run started with `SR_SAVESTATE_DIR` and `SR_DETERMINISTIC_CLOCK=1`, `F2` saves a state at the next VBLANK; `SR_LOADSTATE` loads one when the game starts. A state replays the run from boot and is checked byte for byte before the game goes live, so loading takes as long as replaying the session. The launcher has no switch for it yet ([Save states](DEBUGGING.md#save-states-2146)). Outside such a run `F2` only says, once, that save states are off. The key is in the SDL3/Vulkan window only.
+
+### 6.2 Xbox controllers on Windows
+
+The player and the game use SDL's default route for Xbox pads on Windows, XInput. It has no Share button and no
+paddles, and it reports the driver's stand-in ID (`045e:02ff`) for an Xbox Elite Series 2, so Settings cannot name the
+pad ([#4312](https://github.com/Jstar269/nakagawa-recomp/issues/4312)) and its paddles cannot be bound
+([#4985](https://github.com/Jstar269/nakagawa-recomp/issues/4985)). No other route is a setting, because none gives the
+paddles and keeps the Guide button. The IDs were read from one Elite Series 2 on a USB cable. The other columns come
+from the source of SDL 3.4.22 and from the MSYS2 `SDL3.dll` that `assets/prereq_manifest.json` pins:
+
+| Route (SDL hint) | ID of the Elite | Paddles | Guide |
+| --- | --- | --- | --- |
+| XInput (default) | `045e:02ff` | None: SDL reads a fixed set of 11 buttons | Yes |
+| Raw Input (`SDL_JOYSTICK_RAWINPUT`) | `045e:02ff` | None in SDL's mapping | Yes |
+| HIDAPI (`SDL_JOYSTICK_HIDAPI_XBOX`) | `045e:02ff` | None: SDL refuses the HID device Windows makes for the pad, so the pad still comes through XInput | Yes |
+| Windows.Gaming.Input (`SDL_JOYSTICK_WGI`, with XInput off) | `045e:0b00` | None in SDL's mapping; whether SDL's unmapped buttons carry them is `NOT_RUN` | None in SDL's mapping |
+| GameInput (`SDL_JOYSTICK_GAMEINPUT`) | `NOT_RUN` | None: the pinned `SDL3.dll` is built without this route, and SDL's code for it reads no paddles | Not available |
+
+What an Elite owner can do instead is in [Your first game](FIRST_GAME.md#6-build-play-and-use-the-controls). The game
+adds the keyboard's buttons to the controller's (`poll_input_on_this_stack` in `src/rt/gpu_sdl3vk/sdl3vk.c`), so a paddle
+that sends a key should work beside the pad; that is `NOT_RUN` on a real Elite. Check this table again when the SDL pin moves.
 
 ---
 
