@@ -1452,7 +1452,7 @@ _WINDOWS_GROUPS = {
 _WINDOWS_GROUP_TIMEOUTS = {
     "smoke-ladder-fuzz": 75,
     "player": 30,
-    "homebrew": 75,
+    "homebrew": 85,
     "routes": 50,
     "cosim": 35,
     "selftests": 45,
@@ -1700,7 +1700,7 @@ class WindowsRuntimePartitionTests(unittest.TestCase):
                 self.assertIsNotNone(part, f"{name}: a step with its own limit must be in a part")
                 required_part = _required(part, f"{name}: a step with its own limit must be in a part")
                 step_limits[required_part] = step_limits.get(required_part, 0) + int(limit.group(1))
-        self.assertEqual(step_limits, {"homebrew": 50, "selftests": 20})
+        self.assertEqual(step_limits, {"homebrew": 60, "selftests": 20})
         entries = _windows_matrix_entries(self.block)
         self.assertEqual({group: timeout for group, (_parts, timeout) in entries.items()}, _WINDOWS_GROUP_TIMEOUTS)
         for group, (parts, timeout) in entries.items():
@@ -2064,6 +2064,8 @@ _NATIVE_SERIAL_GATES = {
         'cmake --build "$bootstrap_build" --parallel "$(nproc)" --target SDL3-shared nakagawa_player',
     "Run the pinned gu-cube player smoke":
         "python -m unittest -v tools.test_homebrew_corpus.CorpusRuntimeSmokeTests.test_gu_cube_runtime_smoke",
+    "Run the Linux player package route":
+        "test_player_package_route.TestPlayerPackageRoute.test_build_validates_and_launches_through_the_player",
     "Build and run the Linux showcase headlessly": "make CC=gcc showcase-linux",
     "Build and run the profile-zero production route on Linux":
         "run: make --no-print-directory CC=gcc profile-zero-e2e",
@@ -2200,6 +2202,21 @@ class NativeToolsPartitionTests(unittest.TestCase):
                          "set -euo pipefail", "grep -Eq '^GU_CUBE_RUNTIME_SMOKE presents=120 "):
             self.assertIn(required, step)
         for prerequisite in ("Install PSPDEV from the checked-in lock", "Select the lavapipe Vulkan ICD"):
+            self.assertLess(self.names.index(prerequisite), self.names.index(name))
+
+    def test_the_linux_package_route_runs_in_the_routes_leg_and_a_skip_fails_it(self) -> None:
+        """#4975: the route test skips without a display or a tool, so the step needs a bare OK."""
+        name = "Run the Linux player package route"
+        self.assertEqual(self.part_of(name), "routes")
+        step = "\n".join(line.strip() for line in _required(self.steps[name], f"missing {name!r}"))
+        for required in ("SDL_VIDEODRIVER: x11", "set -euo pipefail", "timeout-minutes: 20",
+                         'export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"', "xvfb-run -a",
+                         '2>&1 | tee "$log"', "tail -n 1 \"$log\" | grep -qx 'OK'"):
+            self.assertIn(required, step)
+        self.assertNotIn("continue-on-error", step)
+        for prerequisite in ("Install the pinned SDL3 into the Linux prefix",
+                             "Install and verify pinned SDL3_ttf and shaping libraries",
+                             "Select the lavapipe Vulkan ICD"):
             self.assertLess(self.names.index(prerequisite), self.names.index(name))
 
     def test_the_cmake_release_configuration_is_built_in_its_own_tree(self) -> None:
@@ -2372,6 +2389,7 @@ class NativeToolsPartitionTests(unittest.TestCase):
         ]
         routes = [
             "Run the pinned gu-cube player smoke",
+            "Run the Linux player package route",
             "Build and run the profile-zero production route on Linux",
         ]
         player = [
@@ -4113,7 +4131,7 @@ class PublicExportJobTests(unittest.TestCase):
         step = "\n".join(_ci_step(windows, run) or [])
         self.assertIn('NK_HOMEBREW_E2E_REQUIRED: "1"', step)
         self.assertIn("NK_HOMEBREW_EBOOT_DIR: ${{ runner.temp }}/homebrew-fixtures", step)
-        self.assertIn("timeout-minutes: 15", step)
+        self.assertIn("timeout-minutes: 25", step)
         # The tests build the player: without the UCRT64 Vulkan headers that build fails
         # and the route would never run (the bare-OK check below would then fail the step).
         self.assertIn("VULKAN_SDK: /ucrt64", step)
@@ -4138,6 +4156,8 @@ class PublicExportJobTests(unittest.TestCase):
                 "test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list",
                 "test_prepare_without_build_tools_stops_with_code_3",
                 "test_prepare_build_failure_stops_with_code_4",
+                "test_sealed_disc_goes_from_cso_to_play_through_the_player",
+                "test_sealed_disc_goes_from_psn_to_play_through_the_player",
             )
         ])
         # A skip is not a pass.
@@ -4294,6 +4314,7 @@ class CoverageWiringTests(unittest.TestCase):
         "Build the CMake Linux Release configuration": "compiles only",
         "Build the CMake Linux player against the bootstrapped SDL3": "compiles only",
         "Run the pinned gu-cube player smoke": "an end-to-end player route",
+        "Run the Linux player package route": "an end-to-end player route",
         "Build and run the Linux showcase headlessly": "an end-to-end player route",
         "Build and run the profile-zero production route on Linux": "an end-to-end route",
         "Smoke the CMake Linux player headlessly": "an end-to-end player route",
@@ -7819,6 +7840,7 @@ class CodeqlJavaLegTests(unittest.TestCase):
     """
 
     STEP = "Keep only Java sources and Android manifests for the Java analysis"
+    JDK_STEP = "Set up the JDK for the Java analysis"
     #: What the default-branch checkout tracks in this sample.
     CHECKOUT = (
         ".github/workflows/codeql.yml",
@@ -7905,13 +7927,32 @@ class CodeqlJavaLegTests(unittest.TestCase):
         text = "\n".join(self.analyze)
         legs = re.findall(r"(?m)^          - language: (\S+)$", text)
         self.assertEqual(legs, ["actions", "c-cpp", "java-kotlin", "python"])
-        # One init for every leg: the Java leg has no build mode, action or query set of its own.
+        # One init for every leg: the Java leg has no build mode or query set of its own.
         self.assertEqual(text.count("uses: github/codeql-action/init@"), 1)
         self.assertEqual(text.count("build-mode:"), 1)
         self.assertIn("          build-mode: none", text)
-        for word in ("gradle", "gradlew", "mvn", "setup-java", "autobuild"):
+        for word in ("gradle", "gradlew", "mvn", "autobuild"):
             with self.subTest(word=word):
                 self.assertIsNone(re.search(rf"(?m)^\s*(run|uses):.*\b{word}\b", text))
+
+    def test_the_java_leg_alone_has_a_jdk_of_the_apps_version(self) -> None:
+        """#5826: without a JDK on the machine CodeQL reads the sources with a cut-down one of
+        another version. The extractor takes the java on the PATH, not JAVA_HOME_17_X64."""
+        text = "\n".join(self.analyze)
+        self.assertEqual(text.count("uses: actions/setup-java@"), 1)
+        found = _ci_step(self.analyze, self.JDK_STEP)
+        assert found is not None, "the Java leg must set up a JDK"
+        step = "\n".join(line for line in found if not line.lstrip().startswith("#"))
+        self.assertIn("        if: ${{ matrix.language == 'java-kotlin' }}", step)
+        self.assertIn("        uses: actions/setup-java@", step)
+        gradle = (ROOT / "android" / "app" / "build.gradle.kts").read_text(encoding="utf-8")
+        compiled = re.findall(r"(?m)^\s*(?:source|target)Compatibility = JavaVersion\.VERSION_(\d+)$", gradle)
+        self.assertEqual(len(compiled), 2, "the app's source and target Java versions")
+        # The inputs are exactly these: set-default: false would leave the PATH without the
+        # JDK, and cache: would restore a build tool's files into the job.
+        inputs = dict(re.findall(r"(?m)^          ([a-z-]+): (.+)$", step))
+        for version in compiled:
+            self.assertEqual(inputs, {"distribution": "temurin", "java-version": f'"{version}"'})
 
     def test_the_reduction_runs_only_on_the_java_leg_and_before_codeql_starts(self) -> None:
         step = "\n".join(self._step())
@@ -7920,7 +7961,7 @@ class CodeqlJavaLegTests(unittest.TestCase):
         self.assertEqual(
             names[: names.index("Initialize CodeQL") + 1],
             ["Check out trusted default branch", "Download materialized source data", CodeqlOneCopyTests.STEP,
-             self.STEP, "Initialize CodeQL"],
+             self.JDK_STEP, self.STEP, "Initialize CodeQL"],
         )
 
     def test_only_the_candidates_java_sources_and_android_manifests_are_left(self) -> None:
@@ -8364,6 +8405,107 @@ class CodeqlOneCopyTests(unittest.TestCase):
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("the working directory still holds other files: stale", done.stderr)
         self.assertIn("stale/nk_old.c", left)
+
+
+class CodeqlReadSourcesTests(unittest.TestCase):
+    """Each source leg names the files of the candidate's copy that CodeQL did not read (#5827).
+
+    The status page's file count leaves out files of 1,000,000 bytes or more although CodeQL
+    analyses them, so it can neither show nor rule out a skipped file. The step compares the
+    copy with the read files the SARIF result lists: a missing source fails the leg, a missing
+    header or fragment is a named warning unless it is known to be unread.
+    """
+
+    STEP = "Require one complete SARIF result for this language"
+
+    def _run(self, language: str, copy: Sequence[str], read: Sequence[str], *,
+             query: str) -> subprocess.CompletedProcess[str]:
+        """Run the step's own script on a copy of ``copy`` and a result that lists ``read`` under ``query``."""
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        step = _ci_step(_workflow_job_blocks("codeql.yml")["analyze"], self.STEP)
+        assert step is not None
+
+        def listed(descriptor: str, uri: str) -> dict[str, object]:
+            location = {"physicalLocation": {"artifactLocation": {"uri": uri, "uriBaseId": "%SRCROOT%"}}}
+            return {"descriptor": {"id": descriptor}, "locations": [location]}
+
+        # The status page's own list names every file here: the step must not take it for the read files.
+        notifications = [listed("cpp/baseline/expected-extracted-files", path) for path in copy]
+        notifications += [listed(query, uri) for uri in read]
+        document = {"version": "2.1.0", "runs": [
+            {"results": [], "invocations": [{"toolExecutionNotifications": notifications}]}]}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "work"
+            for relative in copy:
+                target = root / "codeql-source" / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("x\n", encoding="utf-8")
+            results = Path(temporary) / "sarif"
+            results.mkdir()
+            (results / "result.sarif").write_text(json.dumps(document), encoding="utf-8")
+            script = Path(temporary) / "step.sh"
+            script.write_text(_step_script("\n".join(step)), encoding="utf-8", newline="\n")
+            env = {**os.environ, "SARIF_DIR": str(results), "LANGUAGE": language}
+            done = subprocess.run([bash, _bash_path(script)], cwd=root, env=env, capture_output=True, text=True,
+                                  encoding="utf-8", timeout=120, check=False)
+            written = json.loads((root / "codeql-sarif" / f"{language}.sarif").read_text(encoding="utf-8"))
+            self.assertEqual(written["runs"][0]["automationDetails"]["id"], f"/language:{language}/")
+            return done
+
+    LEGS = (
+        ("c-cpp", "cpp/diagnostics/successfully-extracted-files", ("src/a.c", "src/b.cpp")),
+        ("java-kotlin", "java/diagnostics/successfully-extracted-files", ("android/A.java", "android/B.java")),
+        ("python", "py/diagnostics/successfully-extracted-files", ("tools/a.py", "tools/b.py")),
+    )
+
+    def test_a_result_that_read_every_source_passes(self) -> None:
+        for language, query, sources in self.LEGS:
+            with self.subTest(language=language):
+                # A file of another language is not this leg's business.
+                done = self._run(language, [*sources, "README.md", "src/x.S"], sources, query=query)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("CodeQL read all 2 sources", done.stdout)
+                self.assertNotIn("::warning", done.stdout)
+
+    def test_a_source_that_was_not_read_fails_the_leg_by_name(self) -> None:
+        for language, query, sources in self.LEGS:
+            with self.subTest(language=language):
+                done = self._run(language, sources, sources[:1], query=query)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(f"CodeQL did not read these sources:\n  '{sources[1]}'", done.stderr)
+                self.assertNotIn(sources[0], done.stderr)
+
+    def test_a_result_without_the_list_of_read_files_fails_the_leg(self) -> None:
+        for language, _, sources in self.LEGS:
+            with self.subTest(language=language):
+                done = self._run(language, sources, sources, query="other/diagnostics/renamed")
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("does not list the files CodeQL read", done.stderr)
+
+    def test_an_unread_header_is_a_named_warning_unless_it_is_known(self) -> None:
+        query = self.LEGS[0][1]
+        copy = ["src/a.c", "src/a.h", "src/new.h", "src/new.inc", "src/rt/env_registry.h", "third_party/x/gpu.h"]
+        done = self._run("c-cpp", copy, ["src/a.c", "src/a.h"], query=query)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        warned = re.findall(r"(?m)^::warning [^:]*::'([^']+)'", done.stdout)
+        self.assertEqual(warned, ["src/new.h", "src/new.inc"])
+        for known in ("src/rt/env_registry.h", "third_party/x/gpu.h"):
+            self.assertIn(f"not read, as expected: '{known}'", done.stdout)
+
+    def test_names_are_compared_after_uri_decoding(self) -> None:
+        # CodeQL writes "a b%.c" as "a%20b%25.c".
+        done = self._run("c-cpp", ["src/a b%.c"], ["src/a%20b%25.c"], query=self.LEGS[0][1])
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_a_java_file_without_a_class_is_not_required(self) -> None:
+        done = self._run("java-kotlin", ["p/A.java", "p/package-info.java"], ["p/A.java"], query=self.LEGS[1][1])
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_the_actions_leg_has_no_source_to_compare(self) -> None:
+        done = self._run("actions", ["src/a.c"], [], query="actions/diagnostics/successfully-extracted-files")
+        self.assertEqual(done.returncode, 0, done.stderr)
 
 
 class ClusterFuzzLiteWiringTests(unittest.TestCase):

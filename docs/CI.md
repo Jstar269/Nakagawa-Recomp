@@ -228,8 +228,8 @@ it through `public_export` while it was a step there; the separate `profile_zero
 before that reached it only through the gates that needed it. Each merged job's `timeout-minutes`
 covers its parts: hygiene 35 (15 + 10 + 10), public export 30 (15 + 15) while it held the
 fixture steps, 15 each for it and `guest_fixtures` now, each Windows group 25 per part plus the own
-limit of each step in it (smoke-ladder-fuzz 75, player 25, homebrew 75 with the homebrew import
-routes' 15 and the release prerequisites route's 35, routes 25, cosim 25, selftests 45 with the Windows-only Python tests' 20), and each Python shard 60, twice the former 30 because it
+limit of each step in it (smoke-ladder-fuzz 75, player 25, homebrew 85 with the homebrew import
+routes' 25 and the release prerequisites route's 35, routes 25, cosim 25, selftests 45 with the Windows-only Python tests' 20), and each Python shard 60, twice the former 30 because it
 does about twice the work.
 
 Since #4694 six limits hold more than that, each about twice the slowest successful run among the 60
@@ -644,9 +644,12 @@ native player profile under Xvfb and lavapipe. It checks the refused filename, p
 120 accepted presents, changing cube pixels, and a scripted pause: the guest's clock stops, the
 pause menu is drawn, and the guest's frames continue after it. The environment requires the test to run.
 [Homebrew corpus](COMPATIBILITY.md#homebrew-corpus) gives the local command.
+It then runs `test_build_validates_and_launches_through_the_player` (`tools/test_player_package_route.py`):
+the UI-test player adds a source-owned disc, builds its package, opens it and presses Play, and the test
+checks the frames the guest presented (#4975). A skip fails the step.
 The same part runs the profile-zero production route (`make profile-zero-e2e` with
-`NK_PROFILE_ZERO_REQUIRED=1`). Both build their own player and guest under a scratch build root,
-so neither reads what a `player` step built.
+`NK_PROFILE_ZERO_REQUIRED=1`). All three build their own player and guest under a scratch build root,
+so none reads what a `player` step built.
 
 Steps that read what an earlier step built share its part. `needs.native_tools.result`
 aggregates the parts, so `CI required` fails when any part fails.
@@ -1148,7 +1151,9 @@ builds the CMake player with `BUILD_PLAYER=ON`, runs CTest, and requires the `na
 --help` usage marker. It downloads the PSPDEV archive identified by
 [`pspdev.lock.json`](../assets/upstream/pspdev.lock.json), checking its
 SHA-256 before use. The job runs `make CC=gcc showcase-linux` to build and boot the two
-source-owned showcase packages with dummy SDL video and audio drivers. A failed smoke uploads its
+source-owned showcase packages with dummy SDL video and audio drivers. The target also builds the
+player with Make, and the smoke starts Breakout three times from it to check that a save loads after a
+restart (#5737; [`SHOWCASE.md`](SHOWCASE.md#smoke-evidence-and-limits)). A failed smoke uploads its
 `runtime.log` files and frame captures as the `showcase-smoke-linux-attempt-<n>` artifact. After a
 passing smoke, the job passes the generated
 TEST00007 ISO to the CMake-built player's bounded `--stage-only` route and requires
@@ -1619,8 +1624,8 @@ in `windows_runtime` and `native_tools` below. Their constituent legal-blocker, 
 fail-closed NID/dispatch, cosimulation, provenance, import-audit, and security
 gates remain in their normal PR jobs and tests. `python_tools` includes a
 one-line summary of skips by `NIGHTLY_TIER`, `WINDOWS_ONLY`, `PRIVATE_INPUT` and
-`TOOLCHAIN_MISSING`. Every python_tools runner has gcc, so a test that skipped with
-`TOOLCHAIN_MISSING:` (no C compiler found) fails the shard: it is a native gate that did not run.
+`TOOLCHAIN_MISSING`. Every python_tools runner has gcc and Make, so a test that skipped with
+`TOOLCHAIN_MISSING:` (no C compiler or no Make found) fails the shard: it is a native gate that did not run.
 A test that needs a tool the runners do not install, such as the `unicorn` package or a MIPS cross
 compiler, says `NOT_RUN:` instead, and hosted CI does not run it.
 
@@ -2071,6 +2076,29 @@ working directory only: in the same run it read the checkout's 11 workflows and 
 `codeql-source/`. On a pull request it therefore analyses the default branch's workflows, not
 the candidate's. That is not changed here.
 
+### Files the scan reads
+
+GitHub's CodeQL status page compares the files CodeQL read with a count of its own, and that count
+leaves out every file of 1,000,000 bytes or more and every file of 40,000 lines or more (the
+defaults of the `scc` counter in the CodeQL bundle). Such a file is missing from the page, but it is
+analysed. With CodeQL 2.27.7, a bug planted in C and Python files from under 1 KB up to 5 MiB, and in
+copies of `src/player/player_state.c` and `tools/test_psp_oracle.py`, was found every time
+([#5827](https://github.com/Jstar269/Nakagawa-Recomp/issues/5827)). No CodeQL option changes the count,
+and no file needs splitting for the scan.
+
+So the page can't show whether a file was skipped. The step "Require one complete SARIF result for
+this language" compares the candidate's copy with the list of read files in the SARIF result:
+
+- A C, C++, Python or Java source that was not read fails the leg by name.
+- A header or `.inc` fragment is read only through a source that includes it. One that was not read is
+  a warning by name, unless the step lists it as known, with the reason. Add a line there only when
+  nothing the scan should see is lost.
+
+"Read" does not mean that every line was analysed. The C/C++ scan runs on Linux with no build
+settings, so it skips code behind another platform's `#if` or a test build's define. The body of
+`src/core/nk_platform_win32.c` is one example, the GPU self-test fragments are another.
+`tools/test_public_ci_wiring.py` (`CodeqlReadSourcesTests`) runs the step's script on sample results.
+
 ### The Java analysis
 
 The `java-kotlin` leg analyses the Java sources of the Android app (`android/`) and of the
@@ -2091,6 +2119,22 @@ no build tool runs, and the extractor infers the libraries from the package name
 import. The step fails the leg if anything else is still in the working directory, or if no
 source is left to analyse. `tools/test_public_ci_wiring.py` (`CodeqlJavaLegTests`) runs the
 step's script on a sample checkout.
+
+Before that step the leg sets up a JDK (`actions/setup-java`, Temurin) of the Java version that
+`android/app/build.gradle.kts` compiles for; `CodeqlJavaLegTests` keeps the two equal. The self-hosted
+runners have no JDK of their own, and without one CodeQL reads the sources with a small JDK from its
+bundle, which lacks some modules and is another version. The extractor uses the `java` on the `PATH`
+and ignores a lone `JAVA_HOME_17_X64`. A hosted runner already has this JDK; a self-hosted one
+downloads it in each job.
+
+CodeQL's status page can still show "Fetching a dependency jar failed" for
+`org.robolectric:android-all-instrumented`. The app does not use Robolectric. With no build definition,
+the extractor looks up each imported package in an index of Maven Central that ships with CodeQL, and
+that index gives this jar as one source of the `android.*` packages. The jar is 162 MB and is
+downloaded from Maven Central. The fetch failed in five of five runs on the self-hosted pool and in
+none of four hosted ones. The public log does not give the reason. The note needs no action: in a
+local comparison with the pinned CodeQL, a run with the jar and a run where its fetch failed put the
+same four other jars on the class path and found the same alerts (none).
 
 What this costs: the analysis sees no generated code and resolves the Android and library
 types less exactly than a real Gradle build would, so a query that needs a precise type can
@@ -3061,7 +3105,10 @@ developer runs locally, without private inputs:
     checks what the program writes on its Memory Stick: `NAKAGAWA_TEST/HOMEBREW_VIEW.TXT` must
     say it was started as `ms0:/PSP/GAME/NKHBVIEW/EBOOT.PBP`, read `DATA.TXT` beside itself and
     not found `MISSING.TXT`, and the `WRITTEN.TXT` it writes beside itself must be there and
-    nowhere else.
+    nowhere else. The program also saves a score with the PSP's own save function (#5737). The
+    test starts it twice more from the launcher: the second start must load the first one's score,
+    and the third must load the second one's after the save folder, laid out as v0.0.4 left it,
+    was moved to the shared Memory Stick.
   - `test_homebrew_second_folder_stop_keeps_folders_out_of_the_report`: the same program added
     from a second folder stops with `HOMEBREW_ALREADY_ADDED`, and a problem report built from
     that run names neither folder.
@@ -3073,6 +3120,9 @@ developer runs locally, without private inputs:
   list stops there with code 3 (`test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list`); with no
   build tools it may use, it stops with code 3 (`test_prepare_without_build_tools_stops_with_code_3`);
   and a build that fails stops with code 4 (`test_prepare_build_failure_stops_with_code_4`).
+  It also takes a sealed source-owned disc from import to its checked frames as a CSO
+  (`test_sealed_disc_goes_from_cso_to_play_through_the_player`) and as a PSN `EBOOT.PBP`
+  (`test_sealed_disc_goes_from_psn_to_play_through_the_player`) (#4979).
 
   The Windows runner has no PSPDEV, so the homebrew programs come from the `guest_fixtures` job, built
   with the locked PSPDEV from the fixtures' own `main.c` and `Makefile`. That job puts them in
@@ -3084,8 +3134,9 @@ developer runs locally, without private inputs:
   cannot differ today; it is there so that a folder handed over another way (a cache, another
   run) is refused rather than trusted. The step sets `NK_HOMEBREW_E2E_REQUIRED=1`, so a missing
   or unreadable folder, or a tool or player build the route lacks, fails it and never skips
-  (a failed player build reports the build's last lines), and it fails unless the summary is a
-  bare `OK`, so a skipped test does not pass. The tests build the player themselves, so the
+  (a failed player build reports the build's last lines). The two sealed-disc tests don't read that
+  variable and would skip, but the step fails unless the summary is a bare `OK`, so a skipped
+  test does not pass. The tests build the player themselves, so the
   step sets `VULKAN_SDK=/ucrt64`, as the other Windows steps pass it, and `MAKEFLAGS=-j4`.
   Before it was added, the route was checked to fail for the right reason with each half
   broken in turn: with the import keeping no copy of the program's folder, the folder probe
@@ -3096,13 +3147,16 @@ developer runs locally, without private inputs:
   (Windows 11, `-j4`, a shared host, no compiler cache), most of it the player build and the
   two package builds. No compiler-cache saving is assumed: the player and its two test
   programs are each compiled and linked by one command, which the cache does not store, and
-  the builds run under a fresh temporary folder. The step's own limit is 15 minutes. The steps
+  the builds run under a fresh temporary folder. The step's own limit is 25 minutes, 15 until
+  the CSO and PSN discs joined it (#4979). The steps
   ran in `smoke`, measured at 8.1 minutes, rather than in `routes`, measured at 13.9, so that
   the longest Windows group stayed below a Python shard, and the `smoke` group's limit was 40,
   its former 25 plus those 15. Since #3166 they are the `homebrew` part and group, with the
-  same limit of 40, and since #3458 its limit is 75, adding the release prerequisites route's 35.
+  same limit of 40, and since #3458 its limit rose to 75, adding the release
+  prerequisites route's 35; it is 85 with the step's 25.
   Over the 20 full runs of 2026-11-25 to 2026-11-26, in the `smoke`
-  group after its player build, the step took a median of 510 seconds and at most 554. The first
+  group after its player build, the step took a median of 510 seconds and at most 554, without the
+  two sealed-disc tests that joined it later (#4979). The first
   full run of the `homebrew` group, which starts without a restored compiler cache, records
   the figure for the new layout here.
   The `guest_fixtures` job also builds Nakagawa Font Copy (`src/psp_companion/Makefile`), the PSP app

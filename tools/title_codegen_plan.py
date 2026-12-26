@@ -2404,8 +2404,7 @@ def build_package(
     if ambient is not None:
         raise PackageRouteError(
             "PACKAGE_AMBIENT_ENHANCEMENT",
-            f"the environment names an enhancement package ({ambient}); unset it and pass "
-            "--enhancement-package instead",
+            f"{package_cache.ambient_package_refusal(ambient)} and pass --enhancement-package instead",
         )
     if code_hook_package_path is not None and enhancement_package_path is None:
         raise PackageRouteError(
