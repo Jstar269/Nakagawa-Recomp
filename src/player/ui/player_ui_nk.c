@@ -1146,7 +1146,7 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
             if (app->wizard.font_slot_detail[0][0] == '\0') player_app_refresh_font_status(app);
             snprintf(player->wizard_resolution, sizeof(player->wizard_resolution),
                      NK_UI_STR(ADAPTER_DISC_RESOLUTION),
-                     player_ui_resolution_word(app->settings.resolution_scale));
+                     player_ui_resolution_word(player_settings_enhanced_render_scale(&app->settings)));
             snprintf(player->wizard_controller, sizeof(player->wizard_controller),
                      NK_UI_STR(ADAPTER_DISC_CONTROLLER),
                      player_ui_controller_label(&app->settings));
@@ -1792,11 +1792,13 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         default: model.page = PLAYER_UI_SETTINGS_PAGE_MAIN; break;
     }
     model.resolution = player_ui_resolution_word(app->settings.resolution_scale);
-    if (app->settings.resolution_scale > 1 && app->settings.enhanced.library != PLAYER_PLAY_ENHANCED) {
-        /* The library plays in Authentic, which always draws at 1x: the row says where it counts. */
+    if (app->settings.enhanced.library != PLAYER_PLAY_ENHANCED) {
+        /* The library plays in Authentic, which always draws at 1x: the row says where a higher scale
+           counts, and it is the preset's while one is chosen. */
+        const int scale = player_settings_enhanced_render_scale(&app->settings);
         snprintf(player->settings_resolution, sizeof(player->settings_resolution),
-                 NK_UI_STR(ADAPTER_RESOLUTION_ENHANCED_FORMAT), app->settings.resolution_scale);
-        model.resolution = player->settings_resolution;
+                 NK_UI_STR(ADAPTER_RESOLUTION_ENHANCED_FORMAT), scale);
+        model.resolution = scale > 1 ? player->settings_resolution : player_ui_resolution_word(scale);
     }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     if (model.page == PLAYER_UI_SETTINGS_PAGE_MAIN &&

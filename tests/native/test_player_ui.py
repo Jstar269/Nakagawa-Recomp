@@ -13843,6 +13843,14 @@ class NativePlayerUiTests(unittest.TestCase):
                                        settings={"enhanced": {"default": library}})
                 self.assertEqual([value.strip() for value in re.findall(
                     r"next_ui_settings_resolution value=(.*)", str(run["stdout"]))], values)
+        # With a preset, Enhanced draws at the preset's scale, not the row's. Failing before: "3x in
+        # Enhanced" under Low, whose games draw at 1x.
+        for preset, row, value in (("low", 3, "1x native (480x272)"), ("ultra", 2, "4x in Enhanced")):
+            with self.subTest(preset=preset):
+                run = self.next_ui_run("settings", ("WAIT_MS=100",), settings={
+                    "graphics_preset": preset, "resolution_scale": row, "authentic_draws_at_1x": True})
+                self.assertEqual([shown.strip() for shown in re.findall(
+                    r"next_ui_settings_resolution value=(.*)", str(run["stdout"]))], [value])
 
     def test_next_ui_a_game_with_cheats_on_is_not_called_authentic(self) -> None:
         """#6091: with the Cheats switch on, a game's page calls neither the library's Authentic nor

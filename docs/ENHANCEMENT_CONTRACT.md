@@ -1116,10 +1116,12 @@ keeps the inherited value, as the movie upscaler has no setting.
 An Authentic session always gets `SR_RESOLUTION_SCALE=1`, whatever the settings, the game's own `"render_scale"` or the
 caller of `nk_launch_start` ask for. `SR_GPU_SCALE`, which the runtime reads first, is taken out of its environment.
 So are the developer switches that leave out one of the PSP's drawing steps or the movies, or change the game's memory
-(`k_authentic_drops` in `src/core/nk_launch.c`); a runtime started by hand still reads them.
+or which of its modules start (`k_authentic_drops` in `src/core/nk_launch.c`); a runtime started by hand reads them.
 `test_authentic_run_takes_only_what_is_listed` (`tests/native/test_player_state.c`) starts a game with every setting
-changed, and again with every switch of `src/rt/env_registry.h` set, and fails when one reaches the run without being on
-its short lists, which give a reason for each. A new setting or switch fails it until somebody decides.
+changed, and again with every variable of `src/rt/env_registry.h` set that isn't of the kind `system` (HOME, PATH and the
+like), and fails when one reaches the run without being on its short lists, which give a reason for each. A new setting
+or switch fails it until somebody decides. It compares variables, not what is in the files that they name: the
+controller settings, the PSP's own settings and the cheat choices can change unseen by it.
 
 A Nakagawa Lite build (#3492; `make LITE_PROFILE=1`, which defines `SR_LITE_PROFILE`) is one game with its settings
 fixed when it is built, and no launcher starts it. Before the runtime reads any setting, `ace_lite_profile_apply`
@@ -1553,16 +1555,20 @@ default Enhanced parts.
 
 `"authentic_draws_at_1x": true` says that the file is from a player in which Authentic always draws at 1x (#6091). Up
 to v0.1.0 Authentic drew at the Resolution row's scale. When a file without the key has a `"resolution_scale"` above
-1, what played in Authentic moves to Enhanced at that scale with every part off, so its picture stays as it was and
-nothing else comes on:
+1, what played in Authentic moves to Enhanced at that scale with every part off, so it is drawn as before:
 
 - The library, when its default is Authentic. A game that follows it loses the values of its own, which never ran. A
   game in Enhanced or Ace keeps what it used until now, as values of its own. The graphics preset becomes Custom, as a
   preset would bring its own scale and parts.
-- Each game that chose Authentic itself, whatever the library's default.
+- Each game that chose Authentic itself, whatever the library's default. When the library stays in Enhanced with a
+  graphics preset, the moved game takes the preset's Scaling, VSync and Game fullscreen in place of the player's own
+  rows: a game has no values of its own for them.
 
-At 1x nothing moves. The next save writes the key, so a player who goes back to Authentic stays there. An older player
-reads the file as before. `test_scaled_authentic_moves_to_enhanced` has a case for each.
+One thing does come on: Tab and F9 fast-forward a moved game (section 10.15), which they never do in Authentic.
+
+At 1x nothing moves. The next save writes the key, so a player who goes back to Authentic stays there, unless v0.1.0
+saves the file in between: it drops the key, and the next start moves the player once more. An older player reads the
+file as before. `test_scaled_authentic_moves_to_enhanced` has a case for each.
 
 Development builds after v0.0.1 saved `"ace"`, `"ace_titles"` and `"enhancement_60hz_discs"`. The player reads them only
 when `"enhanced"` is absent, maps them as below (a title that `"title_play"` also names takes its `"title_play"`

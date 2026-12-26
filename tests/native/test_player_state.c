@@ -25504,9 +25504,25 @@ static void test_scaled_authentic_moves_to_enhanced(void) {
         }
     }
 
-    /* A preset in an Enhanced library stays: only the Authentic game moves, to the row's scale. */
-    authentic_1x_load(app, path, 3, "ultra", "enhanced", "\"TEST98101\": {\"mode\": \"authentic\"}");
-    assert(app->settings.graphics_preset == PLAYER_PRESET_ULTRA && authentic_1x_only_scale(app, "TEST98101", 3));
+    /* A preset in an Enhanced library stays: only the Authentic game moves, to the row's scale. It takes the
+       preset's Scaling, VSync and Game fullscreen in place of the player's own rows, as every Enhanced game
+       does: the one change of the picture, and a known one (contract section 10.9). */
+    for (int handheld = 0; handheld < 2; handheld++) {
+        NkRuntimeConfig config;
+        memset(&config, 0, sizeof(config));
+        authentic_1x_load(app, path, 3, handheld ? "handheld" : "ultra", "enhanced",
+                          "\"TEST98101\": {\"mode\": \"authentic\"}");
+        assert(app->settings.graphics_preset == (handheld ? PLAYER_PRESET_HANDHELD : PLAYER_PRESET_ULTRA));
+        assert(authentic_1x_only_scale(app, "TEST98101", 3));
+        app->settings.vsync = false;
+        app->settings.fullscreen = false;
+        assert(app->settings.present_scaling == NK_PRESENT_SCALING_INTEGER);
+        player_app_apply_settings_to_session(&app->settings, &config);
+        player_play_config_session(&app->settings, "TEST98101", false, false, &config, &r);
+        player_session_apply_graphics_preset(&app->settings, r.on, &config);
+        assert(r.on && config.present_scaling == NK_PRESENT_SCALING_SHARP && config.vsync);
+        assert(config.fullscreen == (handheld != 0));
+    }
 
     /* At 1x nothing moves, and nothing is said. */
     authentic_1x_load(app, path, 1, "custom", "authentic", "\"TEST98101\": {\"mode\": \"authentic\"}");
@@ -25530,6 +25546,9 @@ static void test_scaled_authentic_moves_to_enhanced(void) {
     assert(!r.on && r.mode == PLAYER_PLAY_AUTHENTIC);
     player_play_resolve(&back->settings, "TEST98102", &r);
     assert(!r.on && r.mode == PLAYER_PLAY_AUTHENTIC);
+    /* Unless v0.1.0 saves the file in between: it drops the key, and the next start moves the player again. */
+    authentic_1x_load(app, path, 3, "custom", "authentic", "\"TEST98101\": {\"mode\": \"authentic\"}");
+    assert(authentic_1x_only_scale(app, "TEST98101", 3));
     /* A file that was moved and saved reads the same again. */
     authentic_1x_load(app, path, 3, "custom", "authentic", "\"TEST98101\": {\"mode\": \"authentic\"}");
     assert(player_app_save_settings(app, path) == NK_OK);
@@ -28450,8 +28469,10 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
 
 /* #6091: an Authentic run gets nothing from the player's settings, a game's own choices or the
  * environment that is not on these two lists. One real start with every setting changed is compared
- * with one of a fresh file, and one with every switch of the runtime set by the shell. A new setting
- * or switch fails here until it is kept out of an Authentic run or listed with its reason. */
+ * with one of a fresh file, and one with every variable of the runtime set by the shell. A new setting
+ * or variable fails here until it is kept out of an Authentic run or listed with its reason. It sees
+ * variables only: what is in the files that they name (the controller settings, the PSP's own settings,
+ * the cheat choices) can change unseen. */
 
 /* What the settings may change, by the variable that tells the runtime. */
 static const struct { const char *name, *why; } k_authentic_settings[] = {
@@ -28490,7 +28511,7 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_EXEC_SHARE_JSON", "numbers"}, {"SR_MISS_SEEDS", "a list"}, {"SR_PCSAMPLE", "numbers"},
     {"SR_DEBUG", "a log"}, {"SR_CODE_CAPTURE", "a copy of code the game made, for its next build"},
     {"SR_ALLOC_GUARD", "a log"}, {"SR_MPEGAV", "a log"}, {"SR_STALE_DETECT", "a check"},
-    {"SR_TRACK_LAST_WRITER", "a record"}, {"SR_HUD", "the developer's numbers over the picture"},
+    {"SCHED_DUMP", "a log"}, {"SR_TRACK_LAST_WRITER", "a record"}, {"SR_HUD", "the developer's numbers over the picture"},
     {"SR_QUIET", "no log"}, {"SR_VULKAN_VALIDATION", "a check"},
     /* The same picture by another way, which the renderer's own tests compare. */
     {"SR_*_DISABLE", "a shortcut turned off"}, {"SR_GPU_TNL", "the same bits, on the graphics card"},
@@ -28507,9 +28528,9 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_DETERMINISTIC_*", "the clock a recorded run needs"}, {"SR_IDENTITY_SEED", "a recorded run's PSP"},
     {"SR_VBLANK_Q_US", "a log's limit; the clock doesn't use it"},
     {"SR_GE_TIMING", "the PSP's measured drawing time, closer to the PSP than without"},
-    {"SR_REAL_MODULE_START", "the game's own module start or ours, for finding out why a game stops"},
     /* The PC. */
     {"SR_AUDIO_*", "the PC's sound output"}, {"SR_HEADLESS", "no window and no sound"},
+    {"NK_ANDROID_*", "Android's own folders and names; the app sets them"},
     {"SR_WINDOW_HIDDEN", "no window"}, {"SR_VIDEO", "no window"},
     {"SR_HEADLESS_ACCEPT_PRESENTED_FRAMES", "a scripted run's end, and it refuses Ace and cheats"},
     {"SR_EXE_DIR", "where Nakagawa's files are"},
@@ -28710,8 +28731,8 @@ static unsigned authentic_unlisted(const char *env, const char *fresh, bool *use
 }
 
 static void test_authentic_run_takes_only_what_is_listed(const char *self_executable) {
-    static const struct { const char *name, *files; } k_switches[] = {
-#define X(name, kind, fallback, files, purpose) {name, files},
+    static const struct { const char *name, *kind, *files; } k_switches[] = {
+#define X(name, kind, fallback, files, purpose) {name, kind, files},
         NK_ENV_REGISTRY(X)
 #undef X
     };
@@ -28800,9 +28821,11 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
     player_app_settings_init_default(&w.app->settings);
     static char *before[SWITCHES];
     static bool had[SWITCHES];
+    size_t system_rows = 0u;
     for (size_t i = 0; i < SWITCHES; i++) {
         const char *name = k_switches[i].name;
-        if (strncmp(name, "SR_", 3) != 0) continue;    /* the system's own, and test programs' */
+        /* HOME, PATH and the like: the PC sets them, and the launcher needs its own. */
+        if (strcmp(k_switches[i].kind, "system") == 0) continue;
         before[i] = capture_environment_value(name, &had[i]);
         /* A Memory Stick folder that the shell names is used on purpose (nk_launch.h), so it is a real
            one here. */
@@ -28810,7 +28833,9 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
     }
     char *env = authentic_start(&w);
     for (size_t i = 0; i < SWITCHES; i++) {
-        if (strncmp(k_switches[i].name, "SR_", 3) == 0) restore_environment_value(k_switches[i].name, before[i], had[i]);
+        if (strcmp(k_switches[i].kind, "system") != 0)
+            restore_environment_value(k_switches[i].name, before[i], had[i]);
+        else system_rows++;
         before[i] = NULL;
     }
     authentic_expect(env, "SR_RESOLUTION_SCALE", "1");
@@ -28819,14 +28844,16 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
         const char *name = k_switches[i].name;
         size_t length = 0u, k = 0u;
         const char *value = authentic_env_line(env, name, &length);
-        if (strncmp(name, "SR_", 3) != 0 || !value || length != 6u || strncmp(value, "walked", 6u) != 0) continue;
+        if (strcmp(k_switches[i].kind, "system") == 0 || !value || length != 6u || strncmp(value, "walked", 6u) != 0) continue;
         while (k < sizeof(k_authentic_switches) / sizeof(k_authentic_switches[0]) &&
                !authentic_name_matches(k_authentic_switches[k].name, name)) k++;
         if (k < sizeof(k_authentic_switches) / sizeof(k_authentic_switches[0])) {
             inherited[k] = true;
             continue;
         }
-        if (strstr(k_switches[i].files, "selftest") && !strchr(k_switches[i].files, ',')) continue;
+        /* Read by one of the project's test programs alone, never by a game's runtime. */
+        if ((strstr(k_switches[i].files, "selftest") || strcmp(k_switches[i].files, "vfpu_fuzz.c") == 0) &&
+            !strchr(k_switches[i].files, ',')) continue;
         fprintf(stderr, "FAIL: an Authentic run inherits %s (%s), and it is not listed\n", name, k_switches[i].files);
         unlisted++;
     }
@@ -28843,8 +28870,8 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
     native_test_set_env("NK_REPEAT_LAUNCH_REPORT_FILE", NULL);
     native_test_set_env("NK_REPEAT_LAUNCH_ENV_FILE", NULL);
     free(w.app);
-    printf("PASS: an Authentic run takes only what is listed from %zu settings and %zu switches\n",
-           sizeof(k_every_setting) / sizeof(k_every_setting[0]), (size_t)SWITCHES);
+    printf("PASS: an Authentic run takes only what is listed from %zu settings and %zu variables\n",
+           sizeof(k_every_setting) / sizeof(k_every_setting[0]), (size_t)SWITCHES - system_rows);
 }
 
 /* A package's cache digests are taken over canonical JSON (sorted keys at every

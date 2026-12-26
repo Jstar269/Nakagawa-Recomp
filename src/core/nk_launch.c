@@ -3179,6 +3179,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
             "SR_NO2DZ", "SR_NOATEST", "SR_NOBILINEAR", "SR_NOCULL", "SR_NOFOG", "SR_NOLIGHT",
             "SR_GPU_NORTT",         /* the picture without one of the PSP's drawing steps */
             "SR_NOH264",            /* no movies */
+            "SR_REAL_MODULE_START", /* which of the game's own modules start */
             "SR_ALLOC_MAX", "SR_BREAK_FATAL", "SR_HEAP_BASE", "SR_HEAP_REUSE_OFF",
             "SR_PARTITION_TOP",     /* another memory layout, or a stop the PSP doesn't have */
         };

@@ -300,13 +300,15 @@ Experimental entries require the manifest from their saved profile.
 preset is used only when a game plays in Enhanced or Ace. In Authentic, a game always draws at the PSP's own 480x272,
 because a larger picture also changes what the game can copy from its own screen, such as a save picture. **Resolution**
 counts in Enhanced and Ace. **Scaling**, **VSync** and **Game fullscreen** are your own settings in Authentic too,
-whatever the preset. Choosing a preset doesn't change any of them.
+whatever the preset. Choosing a preset doesn't change any of them. Changing **Resolution**, **Scaling** or **VSync**
+yourself, or **Game fullscreen** under Handheld (the one preset that sets it), sets the preset back to **Custom**, which
+uses your settings everywhere.
 
 Up to v0.1.0, Authentic used your **Resolution**. If you played in Authentic at 2x or more, the update moves the library,
-or the one game, to Enhanced at that resolution with everything else off, so it looks as before. To play the original,
-choose Authentic again.
- Changing **Resolution**, **Scaling** or **VSync** yourself, or **Game fullscreen** under Handheld (the one
-preset that sets it), sets the preset back to **Custom**, which uses your settings everywhere.
+or the one game, to Enhanced at that resolution with everything else off, so the game is drawn as before. If you had
+chosen a graphics preset and only one game moves, that game also takes the preset's **Scaling**, **VSync** and **Game
+fullscreen**. In Enhanced, Tab and F9 fast-forward a game, which they don't do in Authentic. To play the original, choose
+Authentic again.
 
 The Graphics preset and Play mode stay above six tabs on Settings > Enhanced and on a game's **Enhanced options**
 page: **Picture** (Texture filtering, Widescreen, Sharper enlarging, Texture pack, Full 32-bit colour, Supersampling,

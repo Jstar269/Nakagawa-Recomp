@@ -1476,7 +1476,10 @@ with no options it opens the launcher window and your usual library.
 - **Settings in RecompLauncher:** the window, internal resolution (1x to 4x, in Enhanced and Ace), picture scaling,
   V-Sync, the play mode (Authentic, Enhanced or Ace), Widescreen, texture filtering and supersampling are the
   player's own settings, written into that `settings.json`; the player reads them when the game starts.
-  RecompLauncher also turns off the player's update check at start, since it brings each release itself.
+  RecompLauncher also turns off the player's update check at start, since it brings each release itself. It keeps the
+  play mode itself, so its file says `authentic_draws_at_1x` from the start and nobody is moved out of Authentic there:
+  who played in Authentic at 2x or more in v0.1.0 gets the PSP's own 480x272 after the update, and chooses Enhanced for
+  the higher resolution.
 - `tools/test_recomplauncher_manifest.py` checks the file against the player's options, folders and settings.
   `NK_RECOMPLAUNCHER_SCHEMA=<downloaded schema.json>` adds the full check against
   [the schema](https://recomplauncher.com/schema/recomplauncher.json); tests never download it.
