@@ -4982,8 +4982,10 @@
       {
         "id": "PSP-HLE-AUDIO-REST-002",
         "status": "implemented",
-        "hardware_evidence": "NOT_RUN",
-        "evidence_note": "Built as case 206 (hle-audio-rest-short). Never run on a console; no hardware run is cited.",
+        "hardware_evidence": "MEASURED",
+        "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+        "evidence_cases": ["audio-short-ch256-*", "audio-short-ch768-*", "audio-short-out2-256-*", "audio-short-out2-768-*", "audio-short-src768-*", "hle-audio-rest-short-done"],
+        "measurement_note": "Measured by one PSP-3000 launch in the night of 2026-12-25 to 26 UTC (boot 378, game context) of commit a45e344a5fce, case hle-audio-rest-short: 171 of 171 records, all PASS, acceptance-eligible. One console. When a blocking output returns, one block is left to play (256 or 768 frames) on a regular channel, Output2 and the SRC channel, and the call takes one block's time. On a regular channel the first output, which returns at once, leaves 192 and 704 frames, and the second returns after 4371 and 15983 us, the time those take. The values of the first three outputs are in docs/HARDWARE_ORACLE.md under PSP-HLE-AUDIO-REST-002.",
         "group": "audio",
         "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
         "prx": "hle_audio_rest_short.prx",

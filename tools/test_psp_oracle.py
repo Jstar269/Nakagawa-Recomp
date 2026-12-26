@@ -5132,6 +5132,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-GE-RTT-001",
                 # The 2026-11-06 acceptance-eligible hle-audio-rest (#279, boot 138) run.
                 "PSP-HLE-AUDIO-REST-001",
+                # The hle-audio-rest-short run of a45e344a5 (#6095, boot 378, game context), 2026-12-25 to 26 (UTC).
+                "PSP-HLE-AUDIO-REST-002",
                 # The 2026-11-08 acceptance-eligible hle-io-seek (#1380, boot 156), vfpu-unmodeled
                 # (#326, boot 157), hle-nickname-limit (#2197, boot 155), vfpu-quad-wb (#326, boot
                 # 159), vfpu-convert (#326, boot 160) and vfpu-cc-cmov (#326, boots 159 and 161) runs.
@@ -23452,6 +23454,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-rtt", "PSP-GE-RTT-001", "MEASURED"),
             ("hle-std-handles", "PSP-HLE-STDIO-001", "MEASURED"),
             ("hle-audio-rest", "PSP-HLE-AUDIO-REST-001", "MEASURED"),
+            ("hle-audio-rest-short", "PSP-HLE-AUDIO-REST-002", "MEASURED"),
             ("hle-io-seek", "PSP-HLE-IO-SEEK-001", "MEASURED"),
             ("hle-nickname-limit", "PSP-HLE-NICKNAME-001", "MEASURED"),
             ("vfpu-unmodeled", "PSP-VFPU-UNMODELED-001", "MEASURED"),

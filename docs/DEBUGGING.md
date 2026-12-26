@@ -1999,10 +1999,13 @@ names only the kinds of fatal marker, not the raw line, which can carry a host p
 reads the queue depth the blocking output paces against in `src/rt/hle_audio.c`
 (`hle_audio_queued()`), in the same place it computes the delay from it, and prints one reading per
 300 delivered vblanks (about five seconds) behind `SR_AUDIOSTAT`. That depth is the host mixer's
-queue less what the mixer holds for its output device: one device pull and one display period (736
-frames), so far as the channel's own two periods do not already cover them. Against the 441-frame
-pulls of WASAPI and the 1024-frame pulls of DirectSound on the reference PC, a 1024-frame or
-2048-frame channel holds nothing back, and a 256-frame one holds 665 or 1248 frames. A channel
+queue less what the mixer holds for its output device: one device pull and a reserve for late wakes,
+at first one display period (736 frames), so far as the channel's own period does not already cover
+them. Against the 441-frame pulls of WASAPI and the 1024-frame pulls of DirectSound on the reference
+PC, a 2048-frame channel holds nothing back, a 1024-frame one holds 89 or 672 frames, and a 256-frame
+one 857 or 1440 (64 more on Output2 and SRC, whose rest leaves nothing out). When a blocking output's wait ends later than the reserve covers, the reserve grows by
+whole display periods, up to three, for the rest of the run, and stderr says so in one
+`AUDIO_RESERVE:` line; a longer stall is a halt and grows nothing. A channel
 the device has played dry (a pull came while its stream had nothing to give) gets the hold as
 silence ahead of its next push; when that push is a counted dropout, `starved_ms` includes the
 silence. The time the device stood stopped while a window move or resize held the game is not

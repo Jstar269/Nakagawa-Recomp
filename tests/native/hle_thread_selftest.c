@@ -25167,14 +25167,14 @@ static void test_audio_queue_drains_in_guest_time_under_the_deterministic_clock(
     CpuState cpu;
     reset_fixture();
     sr_hle_init();
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 64u, 0u) == 0u,
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 128u, 0u) == 0u,
            "drain fixture reserves the regular channel");
     s_det_clock = 1;
     s_audio_queue_result = 0;
     s_vtime_us = 1000u;
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u,
-                          STEREO_BUF) == 64u, "the 64-frame output returns");
-    expect(hle_audio_queued(0) == 64, "the guest sees the 64 frames it just pushed");
+                          STEREO_BUF) == 128u, "the 128-frame output returns");
+    expect(hle_audio_queued(0) == 64, "of the 128 frames it just pushed the guest sees 64: the hardware has taken the others (#6095)");
     s_vtime_us += 1000u;   /* 1 ms of guest time plays 44.1 frames */
     expect(hle_audio_queued(0) == 20, "a millisecond of guest time drains 44 of them");
     s_vtime_us += 1000u;
@@ -25185,7 +25185,7 @@ static void test_audio_queue_drains_in_guest_time_under_the_deterministic_clock(
     expect(hle_audio_queued(0) == 0, "no host output device is the same empty model (#2160)");
     s_det_clock = 0;
     s_audio_queue_result = 100000;
-    expect(hle_audio_queued(0) == 100000, "without the deterministic clock the host depth is reported");
+    expect(hle_audio_queued(0) == 100000 - 64, "without the deterministic clock the host depth is reported");
     s_audio_queue_result = -1;
     expect(hle_audio_queued(0) == -1, "without the deterministic clock no host output is still -1");
     s_audio_queue_result = 0;
@@ -25291,7 +25291,7 @@ static void test_audio_guest_view_ignores_the_host_mixer_speed(void) {
 }
 
 /* The wait branch itself: a guest that plays faster than its model drains (no guest time passes
- * between outputs) is held to two periods of lead, and the wait it is given is the model's, the same
+ * between outputs) is held to one period of lead, and the wait it is given is the model's, the same
  * whatever the host mixer or device does (#2160, #2163). */
 static void test_audio_model_wait_is_the_same_for_every_host(void) {
     AudioGuestView ref, none, fast, full;
@@ -25322,8 +25322,8 @@ static void test_audio_calls_read_the_guest_queue_under_the_deterministic_clock(
     CpuState cpu;
     reset_fixture();
     sr_hle_init();
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 64u, 0u) == 0u,
-           "the regular channel reserves 64 frames");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 128u, 0u) == 0u,
+           "the regular channel reserves 128 frames");
     s_det_clock = 1;
     s_vtime_us = 1000u;
     s_audio_queue_seq[0] = 100000;
@@ -25332,7 +25332,7 @@ static void test_audio_calls_read_the_guest_queue_under_the_deterministic_clock(
     s_audio_queue_seq[3] = 0;
     s_audio_queue_seq_len = 4;
     s_audio_queue_calls = 0;
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, STEREO_BUF) == 64u,
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, STEREO_BUF) == 128u,
            "the blocking output returns its frame count");
     expect(s_audio_queue_calls <= 2u,
            "the blocking output did not wait out the host mixer's backlog: its lead is the model's 64 frames");
@@ -25421,29 +25421,29 @@ static void test_audio_fast_forward_mutes_the_host_and_reads_the_guest_queue(voi
     sr_hle_init();
     sr_hle_test_audio_reset();
     audio_fixture_reset();
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 64u, 0u) == 0u,
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 128u, 0u) == 0u,
            "fast forward fixture reserves the regular channel");
     s_det_clock = 0;
     s_vtime_us = 1000u;
 
-    /* Fast forward starts while the host still holds 100 frames. */
+    /* Fast forward starts while the host still holds 164 frames, 64 of them taken by the hardware. */
     s_ff_speed = SCHED_FAST_FORWARD_SPEED;
     s_ff_epoch++;
-    s_audio_queue_result = 100;
+    s_audio_queue_result = 164;
     expect(hle_audio_queued(0) == 100, "fast forward starts the guest queue at the host's depth");
     s_audio_queue_result = 100000;   /* the host keeps its backlog: nothing new reaches it */
     expect(hle_audio_queued(0) == 100, "the host depth is read once per fast-forward run");
     s_vtime_us += 1000u;   /* 1 ms of guest time plays 44.1 frames */
     expect(hle_audio_queued(0) == 56, "the seeded queue drains in guest time");
-    s_vtime_us += 2000u;
+    s_vtime_us += 3000u;
     expect(hle_audio_queued(0) == 0, "and is empty once guest time has played it");
 
     s_audio_push_calls = 0;
     s_audio_queue_result = 0;   /* an output that paced against the host would return, not spin */
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, STEREO_BUF) == 64u,
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, STEREO_BUF) == 128u,
            "the blocking output returns during fast forward");
     expect(s_audio_push_calls == 0u, "fast forward gives the host device no audio");
-    expect(hle_audio_queued(0) == 64, "the guest queue holds the 64 frames the output played");
+    expect(hle_audio_queued(0) == 64, "the guest queue holds what the output played");
 
     /* 48000 Hz takes the resampler path, which pushes on its own. */
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_SRC_CH_RESERVE, 1024u, 48000u, 2u) == 0u,
@@ -25457,17 +25457,17 @@ static void test_audio_fast_forward_mutes_the_host_and_reads_the_guest_queue(voi
     /* Stopped: the host queue answers again, and the host gets audio again. */
     s_ff_speed = 1u;
     s_audio_queue_result = 100000;
-    expect(hle_audio_queued(0) == 100000, "after fast forward the guest reads the host queue again");
+    expect(hle_audio_queued(0) == 100000 - 64, "after fast forward the guest reads the host queue again");
     s_audio_queue_result = 0;
     s_vtime_us += 10000u;
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, STEREO_BUF) == 64u,
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, STEREO_BUF) == 128u,
            "the blocking output returns after fast forward");
     expect(s_audio_push_calls == 1u, "after fast forward the host device gets audio again");
 
     /* A second run seeds again from the host's depth at that time. */
     s_ff_speed = SCHED_FAST_FORWARD_SPEED;
     s_ff_epoch++;
-    s_audio_queue_result = 10;
+    s_audio_queue_result = 74;
     expect(hle_audio_queued(0) == 10, "a second fast-forward run seeds from the host again");
 
     s_ff_speed = 1u;
@@ -25499,7 +25499,7 @@ static void test_auto_load_disc_and_silent_audio(void) {
     static const char spec[] =
         "v1;tier=enhanced;af=0;text=off;readout=off;notice=off;wide=off;smooth=off;"
         "sas=off;tess=off;twin=off;load=auto";
-    extern int hle_audio_queued(int ch);
+    extern int hle_audio_play_lead(int ch);
     extern void sr_hle_test_ctrl_sampling_reset(void);
     extern void sr_hle_test_ctrl_stick(uint8_t lx, uint8_t ly);
     extern int s_ctrl_test_stick;
@@ -25578,7 +25578,7 @@ static void test_auto_load_disc_and_silent_audio(void) {
             expect(sched_auto_load_active() && sched_fast_forward_speed() == SCHED_AUTO_LOAD_SPEED,
                    "automatic load: silent PCM and ongoing reads coexist at 16x");
             expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x8000u, PCM) == 64u &&
-                       hle_audio_queued(0) == 64 && s_audio_push_calls == 0u,
+                       hle_audio_play_lead(0) == 64 && s_audio_push_calls == 0u,
                    "automatic load: accepted zero PCM is kept in the guest-time queue");
             if (i != 2u) {
                 s_load_host_ns += 1100000u;
@@ -25588,12 +25588,12 @@ static void test_auto_load_disc_and_silent_audio(void) {
         ace_ff_hold(1);
         sched_auto_load_vblank();
         expect(!sched_auto_load_active() && sched_fast_forward_speed() == SCHED_FAST_FORWARD_SPEED &&
-                   hle_audio_queued(0) == 64 && s_audio_load_handoff[0] == 64,
+                   hle_audio_play_lead(0) == 64 && s_audio_load_handoff[0] == 64,
                "automatic load: manual handoff seeds the same pending guest silence");
         ace_ff_hold(0);
         sched_auto_load_disc_read();
         sched_auto_load_vblank();
-        expect(sched_auto_load_active() && hle_audio_queued(0) == 64,
+        expect(sched_auto_load_active() && hle_audio_play_lead(0) == 64,
                "automatic load: a later silent load starts with the preserved queue");
         MEM_W16(PCM, 12345u);
         MEM_W16(PCM + 2u, (uint16_t)(int16_t)-23456);
@@ -25603,7 +25603,7 @@ static void test_auto_load_disc_and_silent_audio(void) {
                    s_audio_push_calls == 1u && s_audio_push_first_l == 12345 &&
                    s_audio_push_first_r == -23456,
                "automatic load: the first audible stereo frame reaches the mixer at 1x");
-        expect(s_audio_load_handoff[0] == 64 && hle_audio_queued(0) == 128,
+        expect(s_audio_load_handoff[0] == 64 && hle_audio_play_lead(0) == 128,
                "automatic load: the pending silence remains queued before the incoming PCM");
 
         /* After the last tone the device played dry. A retained tail is
@@ -25642,7 +25642,7 @@ static void test_auto_load_disc_and_silent_audio(void) {
         MEM_W16(PCM, 12345u);
         const unsigned long before_muted = s_audio_push_calls;
         expect(auto_load_panned_audio(&cpu, PCM) == 64u && sched_auto_load_active() &&
-                   hle_audio_queued(0) == 64 && s_audio_push_calls == before_muted,
+                   hle_audio_play_lead(0) == 64 && s_audio_push_calls == before_muted,
                "automatic load: nonzero PCM on a zero-gain side remains silent");
         MEM_W16(PCM + 2u, (uint16_t)(int16_t)-23456);
         const unsigned long before_audible = s_audio_push_calls;
@@ -25860,7 +25860,7 @@ static void test_audio_regular_contract_safety(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 8u, 0u, 0u) ==
                SCE_AUDIO_ERROR_INVALID_CH,
            "AudioGetChannelRestLength rejects out-of-range channel 8");
-    s_audio_queue_result = 512;
+    s_audio_queue_result = 512 + 64;   /* the hardware has taken 64 (#6095) */
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 512u,
            "AudioGetChannelRestLength returns queued frame count from backend");
     s_audio_queue_result = 0;
@@ -25883,7 +25883,7 @@ static void test_audio_regular_contract_safety(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LEN, 8u, 0u, 0u) ==
                SCE_AUDIO_ERROR_INVALID_CH,
            "AudioGetChannelRestLen rejects out-of-range channel 8 with RestLength's code (unmeasured for both)");
-    s_audio_queue_result = 512;
+    s_audio_queue_result = 512 + 64;
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LEN, 0u, 0u, 0u) == 512u,
            "AudioGetChannelRestLen returns the queued frame count RestLength returns");
     s_audio_queue_result = 0;
@@ -25926,11 +25926,11 @@ static void test_audio_regular_contract_safety(void) {
            "whole-span rejection occurs before any host queue query or wait");
 
     /* Drain path. The blocking output re-reads the host queue while the backend
-     * still holds more than TWO channel periods, then returns (#67: releasing at
-     * one period let scheduler-boundary wake latency drain the host ring). The
-     * sequence 192/160/128/64 separates the two contracts: a two-period release
-     * stops at 128 after three reads; the old one-period release waits on to 64
-     * and reads four times. Wait duration is deliberately not asserted here:
+     * still holds more than ONE channel period, then returns, as a PSP does (#6095,
+     * PSP-HLE-AUDIO-REST-002). The sequence 256/224/192/128 separates the two
+     * contracts: 64 of them are the hardware's (audio_taken_frames), so a one-period
+     * release stops at 128 after four reads and a two-period one, as from #67 on, at 192
+     * after three. Wait duration is deliberately not asserted here:
      * sched_delay_current() is inert without a current scheduler thread, so this
      * fixture can only witness loop shape. */
     sr_hle_test_audio_reset();
@@ -25939,18 +25939,18 @@ static void test_audio_regular_contract_safety(void) {
            "queue-drain fixture reserves a 64-frame stereo channel");
     for (uint32_t i = 0; i < 64u * 2u; i++)
         MEM_W16(STEREO_BUF + i * 2u, (uint16_t)(i + 1u));
-    s_audio_queue_seq[0] = 192;
-    s_audio_queue_seq[1] = 160;
-    s_audio_queue_seq[2] = 128;
-    s_audio_queue_seq[3] = 64;
+    s_audio_queue_seq[0] = 256;
+    s_audio_queue_seq[1] = 224;
+    s_audio_queue_seq[2] = 192;
+    s_audio_queue_seq[3] = 128;
     s_audio_queue_seq_len = 4;
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING,
                           0u, 0x8000u, STEREO_BUF) == 64u,
            "AudioOutputBlocking returns the channel frame count after draining");
     expect(s_audio_push_calls == 1u && s_audio_push_frames == 64,
            "the drain path submits the buffer once before waiting");
-    expect(s_audio_queue_calls == 3u,
-           "the drain loop re-reads the host queue until the lead is two periods");
+    expect(s_audio_queue_calls == 4u,
+           "the drain loop re-reads the host queue until the lead is one period");
 
 
     /* The backend reports -1 when it has no queue. That sentinel must end the
@@ -26234,7 +26234,7 @@ static void audio_reown_new_fn(CpuState *cpu) {
 static void audio_reown_main_fn(CpuState *cpu) {
     CpuState call;
     const int priority = sched_current_priority() - 1;
-    s_audio_queue_result = 4096;   /* 2048 frames over the two-period lead: the old owner waits 46 ms */
+    s_audio_queue_result = 4096;   /* 3072 frames over the one-period lead: the old owner waits 70 ms */
     const uint32_t old_owner = sched_create_thread(AUDIO_REOWN_OLD, priority, 0x2000u);
     expect(old_owner != 0u && sched_start_thread(old_owner, 0u, 0u) == 0u, "vaudio reown: the old owner starts");
     sched_delay_current(1000u);
@@ -26414,7 +26414,7 @@ static void test_audio_regular_output_refuses_bad_channels(void) {
      * hands the buffer over and returns at once. */
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 64u, 0u) == 0u,
            "non-blocking fixture reserves a 64-frame stereo channel");
-    s_audio_queue_result = 64;
+    s_audio_queue_result = 128;
     memset(&cpu, 0, sizeof(cpu));
     cpu.r[4] = 0u; cpu.r[5] = 0x8000u; cpu.r[6] = 0x8000u; cpu.r[7] = STEREO_BUF;
     expect(sr_syscall(&cpu, NID_SCE_AUDIO_OUTPUT_PANNED) == OUTPUT_BUSY,
@@ -26559,7 +26559,7 @@ static void test_audio_channel_volume_and_plain_output(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT, 0u, 0x7000u, STEREO_BUF) == 64u &&
                s_audio_push_calls == 5u && s_audio_push_vol_l == 0x7000 && s_audio_push_vol_r == 0x7000,
            "sceAudioOutput plays one volume on both sides and returns the length");
-    s_audio_queue_result = 64;
+    s_audio_queue_result = 128;
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT, 0u, 0x7000u, STEREO_BUF) == 0x80260002u &&
                s_audio_push_calls == 5u,
            "sceAudioOutput is refused as busy while the last buffer plays, and does not wait");
@@ -27566,7 +27566,9 @@ static void audio_sim_outputs(uint32_t outputs, AudioSimRun *r) {
         const uint32_t rest = audio_sim_rest();
         if (rest > r->max_rest) r->max_rest = rest;
         if (s_audio_sim_q[ch] > r->max_host) r->max_host = s_audio_sim_q[ch];
-        if (rest != (uint32_t)s_audio_sim_q[ch]) r->rest_was_host = 0;
+        /* a regular channel's rest leaves out the 64 frames the hardware has taken (#6095) */
+        const int taken = ch == 0 ? 64 : 0;
+        if (rest != (uint32_t)(s_audio_sim_q[ch] > taken ? s_audio_sim_q[ch] - taken : 0)) r->rest_was_host = 0;
     }
     expect(returns_ok, "every blocking output returned what its call returns");
     r->pulls = s_audio_sim_pulls;
@@ -27591,10 +27593,10 @@ static void audio_sim_run(AudioSimApi api, uint32_t frames, int pull, uint32_t l
 }
 
 /* The host mixer holds what its device takes in one pull (Warship Gunner 2 Portable, 256-frame
- * channel). Held to the guest's two periods (512 frames), the queue is smaller than a 1024-frame
+ * channel). Held to two periods of its own (512 frames), the queue is smaller than a 1024-frame
  * device pull: every pull came up short and the channel delivered three periods per pull, 75% of
- * its audio. With the hold (1024 + 736 - 512 = 1248 frames) no pull is short and the device is
- * given all it asks for, while the guest is still shown at most its two periods.
+ * its audio. With the hold (1024 + 736 - 256 - 64 = 1440 frames) no pull is short and the device is
+ * given all it asks for, while the guest is still shown at most its one period.
  *
  * MUTANT: audio_host_hold_frames returns 0 -- the pulls come up short and fewer frames are
  *   delivered than the device took.
@@ -27605,59 +27607,59 @@ static void test_audio_host_hold_covers_a_device_pull(void) {
     audio_sim_run(AUDIO_SIM_REGULAR, 256u, 1024, 0u, 2000u, &r);
     expect(r.pulls >= 400u, "the device pulled throughout the run");
     expect(r.short_pulls == 0u, "no 1024-frame pull found the 256-frame channel short");
-    expect(r.silence_frames == 1248u, "the hold was queued once, as silence ahead of the first push");
+    expect(r.silence_frames == 1440u, "the hold was queued once, as silence ahead of the first push");
     expect(r.pushed_frames + r.silence_frames >= (uint64_t)r.pulls * 1024u,
            "the channel delivered every frame the device took: it is not slowed");
-    expect(r.max_rest <= 2u * 256u, "the guest is still shown at most its two periods");
-    expect(r.max_host > 2 * 256, "while the host mixer holds more than those");
+    expect(r.max_rest <= 256u, "the guest is still shown at most its one period");
+    expect(r.max_host > 256, "while the host mixer holds more than those");
 }
 
 /* The hold also covers a late wake: every wait of the blocking output ends one display period late
- * and still no pull is short, on periods and pulls where two periods alone do not reach.
+ * and still no pull is short, on periods and pulls where one period alone does not reach.
  *
  * MUTANT: the hold leaves out AUDIO_LATE_WAKE_FRAMES (need is the pull alone) -- pulls come up
  *   short against 441-frame pulls and on the 512-frame channel. */
 static void test_audio_host_hold_covers_a_late_wake(void) {
     static const struct { uint32_t frames; int pull; } cases[] = {
-        { 256u, 441 }, { 256u, 1024 }, { 512u, 441 }, { 512u, 1024 }, { 768u, 941 }, { 1024u, 4096 },
+        { 256u, 441 }, { 256u, 1024 }, { 512u, 441 }, { 512u, 1024 }, { 768u, 441 }, { 768u, 941 }, { 1024u, 441 },
+        { 1024u, 1024 }, { 1024u, 4096 }, { 2048u, 1024 },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         AudioSimRun r;
         audio_sim_run(AUDIO_SIM_REGULAR, cases[i].frames, cases[i].pull, sr_hle_test_audio_late_wake_us(), 2000u, &r);
         expect(r.pulls >= 400u, "the device pulled throughout the late run");
         expect(r.short_pulls == 0u, "a wake one display period late does not run the channel dry");
-        expect(r.max_rest <= 2u * cases[i].frames, "the guest is still shown at most its two periods");
+        expect(r.max_rest <= cases[i].frames, "the guest is still shown at most its one period");
     }
 }
 
 /* A 48000 Hz SRC channel (audit 2026-11-17) converts each block to the 44100 Hz mixer and is
  * paced like every other blocking output: the hold is queued once as silence ahead of its first
  * push, and each output waits, through audio_wait, until the queue the guest sees is back down to
- * two periods counted in mixer frames (256 samples at 48000 Hz are 236 mixer frames, rounded up).
+ * one period counted in mixer frames (256 samples at 48000 Hz are 236 mixer frames, rounded up).
  * With every wait one display period late, the device still never finds the channel short.
  *
  * MUTANT: audio_src_output sleeps n * 1e6 / 48000 through sched_delay_current again -- no wait
  *   reaches audio_wait, the device never pulls, and no hold is queued.
  * MUTANT: audio_mixer_period returns the 48000 Hz sample count -- the guest is shown 512 frames,
- *   more than its two mixer periods. */
+ *   more than its one mixer period. */
 static void test_audio_src_48k_paces_against_the_host_queue(void) {
     AudioSimRun r;
     audio_sim_run(AUDIO_SIM_SRC48, 256u, 1024, sr_hle_test_audio_late_wake_us(), 2000u, &r);
     expect(r.wait_us > 0u, "the 48000 Hz SRC output waits through audio_wait");
     expect(r.pulls >= 400u, "the device pulled throughout the 48000 Hz run");
     expect(r.short_pulls == 0u, "a 48000 Hz SRC channel paced against the host queue never runs dry");
-    expect(r.silence_calls == 1u && r.silence_frames == 1024u + 736u - 2u * 236u,
+    expect(r.silence_calls == 1u && r.silence_frames == 1024u + 736u - 236u,
            "the hold is queued once, as silence ahead of the first push");
-    expect(r.max_rest <= 2u * 236u, "the guest is shown at most its two periods in mixer frames");
-    expect(r.at_once == 2u, "two outputs return at once at the channel's start, and the third waits");
+    expect(r.max_rest <= 236u, "the guest is shown at most its one period in mixer frames");
+    expect(r.at_once == 1u, "one output returns at once at the channel's start, and the second waits");
 }
 
-/* A channel whose two periods already cover a pull and a display period is paced exactly as
- * before: nothing is held back from what the guest sees and no silence is queued, late wakes or
- * not (1024 and 2048 frames against 441- and 1024-frame pulls, 768 against 441). */
+/* A channel whose one period already covers a pull and a display period needs no hold: nothing is held back from what the guest sees and no silence is queued, late wakes or
+ * not (1216 frames and up against 441-frame pulls, 1792 and up against 1024-frame pulls). */
 static void test_audio_host_hold_leaves_long_periods_alone(void) {
     static const struct { uint32_t frames; int pull; } cases[] = {
-        { 2048u, 1024 }, { 2048u, 441 }, { 1024u, 1024 }, { 1024u, 441 }, { 768u, 441 },
+        { 2048u, 1024 }, { 2048u, 441 }, { 4096u, 1024 }, { 1792u, 1024 }, { 1216u, 441 },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         AudioSimRun r;
@@ -27668,21 +27670,20 @@ static void test_audio_host_hold_leaves_long_periods_alone(void) {
     }
 }
 
-/* A channel starts as on the PSP: two outputs return at once and the third waits, whatever the
+/* A channel starts as on the PSP: one output returns at once and the second waits, whatever the
  * hold, because the hold is queued as silence ahead of the first push and not filled by the
- * guest. Where the device takes blocks the two periods do cover without late wakes (256-frame
+ * guest. Where the device takes blocks the one period does cover without late wakes (256-frame
  * pulls), every wait the guest is asked for is the one it is asked for with no hold at all.
  *
- * MUTANT: audio_host_hold_prime does nothing -- four outputs return at once against 441-frame
- *   pulls and six against 1024-frame pulls. */
+ * MUTANT: audio_host_hold_prime does nothing -- more outputs return at once. */
 static void test_audio_host_hold_starts_as_the_psp_does(void) {
     static const struct { uint32_t frames; int pull; uint32_t hold; } cases[] = {
-        { 256u, 441, 665u }, { 256u, 1024, 1248u }, { 512u, 1024, 736u }, { 1024u, 4096, 2784u },
+        { 256u, 441, 857u }, { 256u, 1024, 1440u }, { 512u, 1024, 1184u }, { 1024u, 4096, 3744u },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         AudioSimRun r;
         audio_sim_run(AUDIO_SIM_REGULAR, cases[i].frames, cases[i].pull, 0u, 64u, &r);
-        expect(r.at_once == 2u, "two outputs return at once at a channel's start, and the third waits");
+        expect(r.at_once == 1u, "one output returns at once at a channel's start, and the second waits");
         expect(r.silence_frames == cases[i].hold && r.silence_calls == 1u,
                "the hold is queued once, as silence");
     }
@@ -27692,15 +27693,15 @@ static void test_audio_host_hold_starts_as_the_psp_does(void) {
     audio_sim_begin(AUDIO_SIM_REGULAR, 256u, 256, 0, 0u, &bare);   /* the device says nothing: no hold */
     audio_sim_outputs(400u, &bare);
     audio_sim_end();
-    expect(held.silence_frames == 480u && bare.silence_frames == 0u, "one run holds 480 frames, the other none");
+    expect(held.silence_frames == 672u && bare.silence_frames == 0u, "one run holds 672 frames, the other none");
     expect(held.short_pulls == 0u && bare.short_pulls == 0u, "neither comes up short against 256-frame pulls");
-    expect(held.at_once == 2u && bare.at_once == 2u, "both start with two outputs at once");
+    expect(held.at_once == 1u && bare.at_once == 1u, "both start with one output at once");
     expect(held.wait_us == bare.wait_us && memcmp(held.waits, bare.waits, sizeof(held.waits)) == 0,
            "and the guest is asked to wait exactly as long in both, output by output");
 }
 
 /* A channel that stops and is played dry starts again as it first started: the hold is queued as
- * silence once more and two outputs return at once. One that resumes while held frames are still
+ * silence once more and one output returns at once. One that resumes while held frames are still
  * queued gets no silence, which would cut into audio that is playing: the guest refills the hold
  * itself, its next outputs returning at once.
  *
@@ -27709,15 +27710,15 @@ static void test_audio_host_hold_starts_as_the_psp_does(void) {
  *   zero. */
 static void test_audio_host_hold_restarts_as_the_psp_does(void) {
     static const struct { uint32_t frames; int pull; uint32_t hold; } cases[] = {
-        { 256u, 441, 665u }, { 256u, 1024, 1248u },
+        { 256u, 441, 857u }, { 256u, 1024, 1440u },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         const uint32_t pull_us = (uint32_t)((uint64_t)cases[i].pull * 1000000u / 44100u);
         AudioSimRun first, again;
         audio_sim_begin(AUDIO_SIM_REGULAR, cases[i].frames, cases[i].pull, -1, 0u, &first);
         audio_sim_outputs(300u, &first);
-        expect(first.at_once == 2u && first.short_pulls == 0u && first.silence_frames == cases[i].hold,
-               "the first start: two outputs at once, the hold queued once, no short pull");
+        expect(first.at_once == 1u && first.short_pulls == 0u && first.silence_frames == cases[i].hold,
+               "the first start: one output at once, the hold queued once, no short pull");
 
         /* The guest stops. The device plays what is queued, and takes one pull more from nothing. */
         for (int pulls = 0; pulls < 16 && !s_audio_sim_dry[0]; pulls++) audio_sim_advance(pull_us);
@@ -27728,16 +27729,16 @@ static void test_audio_host_hold_restarts_as_the_psp_does(void) {
         again.rest_was_host = 1;
         s_audio_sim_started_waiting = 0;
         audio_sim_outputs(300u, &again);
-        expect(again.at_once == 2u, "the restart: two outputs return at once, and the third waits");
+        expect(again.at_once == 1u, "the restart: one output returns at once, and the second waits");
         expect(again.silence_frames == 2u * cases[i].hold && again.silence_calls == 2u,
                "the hold is queued as silence a second time");
         expect(again.short_pulls == short_while_stopped, "and no pull is short after the restart");
-        expect(again.max_rest <= 2u * cases[i].frames, "the guest is shown at most its two periods");
+        expect(again.max_rest <= cases[i].frames, "the guest is shown at most its one period");
         audio_sim_end();
     }
 
     /* 256 frames against 441-frame pulls: after one pull with no output, 356 frames are still
-     * queued, all of them part of the 665-frame hold. */
+     * queued, all of them part of the 857-frame hold. */
     AudioSimRun first, again;
     audio_sim_begin(AUDIO_SIM_REGULAR, 256u, 441, -1, 0u, &first);
     audio_sim_outputs(600u, &first);
@@ -27748,11 +27749,11 @@ static void test_audio_host_hold_restarts_as_the_psp_does(void) {
     again.rest_was_host = 1;
     s_audio_sim_started_waiting = 0;
     audio_sim_outputs(300u, &again);
-    expect(again.silence_frames == 665u && again.silence_calls == 1u,
+    expect(again.silence_frames == 857u && again.silence_calls == 1u,
            "a channel that resumes with frames still queued gets no silence");
-    expect(again.at_once > 2u, "its guest refills the hold: more than two outputs return at once");
-    expect(again.short_pulls == 0u && again.max_rest <= 512u,
-           "no pull is short and the guest is shown at most its two periods");
+    expect(again.at_once > 1u, "its guest refills the hold: more than one output returns at once");
+    expect(again.short_pulls == 0u && again.max_rest <= 256u,
+           "no pull is short and the guest is shown at most its one period");
 
     /* A full pull can leave a playing channel's queue at exactly zero: empty, but not played dry. */
     CpuState cpu;
@@ -27776,7 +27777,7 @@ static void test_audio_host_hold_on_output2_and_src(void) {
     AudioSimRun r;
     audio_sim_begin(AUDIO_SIM_OUTPUT2, 256u, 441, -1, 0u, &r);
     audio_sim_outputs(600u, &r);
-    expect(r.at_once == 2u && r.short_pulls == 0u && r.max_rest <= 2u * 256u,
+    expect(r.at_once == 1u && r.short_pulls == 0u && r.max_rest <= 256u,
            "Output2 starts, holds and paces as the regular channel does");
     expect(audio_sim_rest() > 0u, "after the last output the guest still sees samples queued");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT2_RELEASE, 0u, 0u, 0u) == 0x80268002u,
@@ -27789,9 +27790,9 @@ static void test_audio_host_hold_on_output2_and_src(void) {
     audio_sim_end();
 
     audio_sim_run(AUDIO_SIM_SRC, 256u, 1024, sr_hle_test_audio_late_wake_us(), 600u, &r);
-    expect(r.at_once == 2u && r.short_pulls == 0u && r.max_rest <= 2u * 256u,
+    expect(r.at_once == 1u && r.short_pulls == 0u && r.max_rest <= 256u,
            "the 44100 Hz SRC output starts, holds and paces the same way, late wakes included");
-    expect(r.silence_frames == 1248u, "with the hold a 256-sample period needs against 1024-frame pulls");
+    expect(r.silence_frames == 1504u, "with the hold a 256-sample period needs against 1024-frame pulls");
 }
 
 /* Each channel holds for its own period. Two 256-frame channels fed in turn by one guest thread
@@ -27799,7 +27800,7 @@ static void test_audio_host_hold_on_output2_and_src(void) {
  * same queue show the guest different depths.
  *
  * MUTANT: hle_audio_queued takes the period of channel 0 for every channel -- the 2048-frame
- *   channel reads 752. */
+ *   channel reads 496. */
 static void test_audio_host_hold_is_per_channel(void) {
     CpuState cpu;
     AudioSimRun r;
@@ -27815,8 +27816,8 @@ static void test_audio_host_hold_is_per_channel(void) {
     }
     expect(s_audio_sim_pulls >= 400u, "the device pulled throughout the two-channel run");
     expect(s_audio_sim_short[0] == 0u && s_audio_sim_short[1] == 0u, "neither channel came up short");
-    expect(max_rest[0] <= 512u && max_rest[1] <= 512u, "each is shown at most its own two periods");
-    expect(s_audio_silence_frames == 2u * 1248u && s_audio_silence_calls == 2u,
+    expect(max_rest[0] <= 256u && max_rest[1] <= 256u, "each is shown at most its own period");
+    expect(s_audio_silence_frames == 2u * 1440u && s_audio_silence_calls == 2u,
            "and each got its hold once");
     audio_sim_end();
 
@@ -27824,10 +27825,10 @@ static void test_audio_host_hold_is_per_channel(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 1u, 2048u, 0u) == 1u,
            "a 2048-frame channel is reserved beside the 256-frame one");
     s_audio_sim_q[0] = s_audio_sim_q[1] = 2000;
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 752u,
-           "of 2000 queued frames the 256-frame channel's guest sees 752: 1248 are held");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 1u, 0u, 0u) == 2000u,
-           "and the 2048-frame channel's guest sees all 2000");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 496u,
+           "of 2000 queued frames the 256-frame channel's guest sees 496: 1440 are held and 64 taken");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 1u, 0u, 0u) == 1936u,
+           "and the 2048-frame channel's guest sees all but the 64 taken");
     audio_sim_end();
 }
 
@@ -27835,7 +27836,7 @@ static void test_audio_host_hold_is_per_channel(void) {
  * direction, the channel goes on without a short pull and without a second helping of silence. A
  * larger block is covered by the guest's next outputs returning at once. */
 static void test_audio_host_hold_follows_the_device(void) {
-    static const struct { int from, to; uint32_t hold; } cases[] = { { 441, 1024, 665u }, { 1024, 441, 1248u } };
+    static const struct { int from, to; uint32_t hold; } cases[] = { { 441, 1024, 857u }, { 1024, 441, 1440u } };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         AudioSimRun r;
         audio_sim_begin(AUDIO_SIM_REGULAR, 256u, cases[i].from, -1, sr_hle_test_audio_late_wake_us(), &r);
@@ -27845,7 +27846,7 @@ static void test_audio_host_hold_follows_the_device(void) {
         expect(r.pulls >= 400u, "the device pulled before and after its block size changed");
         expect(r.short_pulls == 0u, "no pull is short across a change of the device's block size");
         expect(r.silence_frames == cases[i].hold, "silence was queued once, at the start");
-        expect(r.max_rest <= 2u * 256u, "the guest is shown at most its two periods throughout");
+        expect(r.max_rest <= 256u, "the guest is shown at most its one period throughout");
         audio_sim_end();
     }
 }
@@ -27855,7 +27856,7 @@ static void test_audio_host_hold_follows_the_device(void) {
  * what is queued for it.
  *
  * MUTANT: hle_audio_queued subtracts the hold under the deterministic clock too -- the guest reads
- *   0 for the 256 frames it pushed.
+ *   0 for the frames it pushed.
  * MUTANT: audio_host_hold_prime primes under the deterministic clock too -- silence is queued. */
 static void test_audio_host_hold_is_off_under_the_deterministic_clock(void) {
     extern int hle_audio_queued(int ch);
@@ -27873,8 +27874,8 @@ static void test_audio_host_hold_is_off_under_the_deterministic_clock(void) {
            "the deterministic fixture reserves a 256-frame channel");
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, AUDIO_SIM_BUF) == 256u,
            "one blocking output under the deterministic clock");
-    expect(hle_audio_queued(0) == 256, "the guest reads the 256 frames it pushed: the model's, with no hold");
-    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 256u,
+    expect(hle_audio_queued(0) == 192, "the guest reads the model's 192 of the 256 frames that started the channel, with no hold");
+    expect(audio_dispatch(&cpu, NID_SCE_AUDIO_GET_CHANNEL_REST_LENGTH, 0u, 0u, 0u) == 192u,
            "and so does sceAudioGetChannelRestLength");
     expect(s_audio_silence_calls == 0u, "no silence is queued under the deterministic clock");
     s_det_clock = 0;
@@ -27884,13 +27885,120 @@ static void test_audio_host_hold_is_off_under_the_deterministic_clock(void) {
     reset_fixture();
 }
 
+/* What a PSP shows when a blocking output returns (#6095; PSP-HLE-AUDIO-REST-002, blocks of 256 and 768 frames,
+ * the game context): one block is left to play, on a regular channel, Output2 and the SRC channel alike. The
+ * first output returns at once and later ones a block apart. On a regular channel the first leaves 64 frames
+ * less (192, 704), and the second returns when those have played. Read in the guest-time model, which plays 44100
+ * frames a second as the console does; after a silence the channel starts anew.
+ *
+ * MUTANT: audio_wait_for_one_period releases at two periods -- the second output returns at once and
+ *   leaves two blocks.
+ * MUTANT: AUDIO_TAKEN_FRAMES is 0, or Output2 gets it too -- a first rest and a second wait differ. */
+static uint64_t s_one_block_us;
+static void audio_one_block_wait(uint32_t us) { s_vtime_us += us; s_one_block_us += us; }
+
+static void test_audio_output_returns_with_one_block_left(void) {
+    static const struct { AudioSimApi api; uint32_t frames, first; } cases[] = {
+        { AUDIO_SIM_REGULAR, 256u, 192u }, { AUDIO_SIM_REGULAR, 768u, 704u },
+        { AUDIO_SIM_OUTPUT2, 256u, 256u }, { AUDIO_SIM_OUTPUT2, 768u, 768u }, { AUDIO_SIM_SRC, 768u, 768u },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const uint32_t nid = cases[i].api == AUDIO_SIM_REGULAR ? NID_SCE_AUDIO_OUTPUT_BLOCKING :
+                             cases[i].api == AUDIO_SIM_OUTPUT2 ? NID_SCE_AUDIO_OUTPUT2_OUTPUT_BLOCKING
+                                                               : NID_SCE_AUDIO_SRC_OUTPUT_BLOCKING;
+        AudioSimRun r;
+        CpuState cpu;
+        int first_ok = 1, rest_ok = 1, time_ok = 1;
+        audio_sim_begin(cases[i].api, cases[i].frames, 0, -1, 0u, &r);
+        s_det_clock = 1;
+        s_vtime_us = 1000u;
+        sr_hle_test_audio_wait_hook(audio_one_block_wait);
+        for (unsigned start = 0; start < 2u; start++) {
+            for (unsigned block = 0; block < 32u; block++) {
+                s_one_block_us = 0u;
+                if (cases[i].api == AUDIO_SIM_REGULAR)
+                    (void)audio_dispatch(&cpu, nid, 0u, 0x80008000u, AUDIO_SIM_BUF);
+                else
+                    (void)audio_dispatch(&cpu, nid, 0x8000u, AUDIO_SIM_BUF, 0u);
+                const uint32_t rest = audio_sim_rest();
+                if (!block) {
+                    if (rest != cases[i].first || s_one_block_us) first_ok = 0;
+                } else {
+                    if (rest > cases[i].frames || rest + 1u < cases[i].frames) rest_ok = 0;
+                    const uint32_t frames = block == 1u ? cases[i].first : cases[i].frames;
+                    const uint32_t want_us = (uint32_t)((uint64_t)frames * 1000000u / 44100u);
+                    if (s_one_block_us + 40u < want_us || s_one_block_us > want_us + 40u) time_ok = 0;
+                }
+            }
+            s_vtime_us += 500000u;   /* the channel plays out and is silent */
+        }
+        expect(first_ok, "one block: the output that starts a channel returns at once and leaves what the PSP shows");
+        expect(rest_ok, "one block: every later output leaves one block to play");
+        expect(time_ok, "one block: and returns when what the output before it left has played");
+        s_det_clock = 0;
+        audio_sim_end();
+    }
+}
+
+/* The reserve for late wakes grows (#6095, #67). Every wait ends 40 ms late, more than the display period the
+ * reserve starts with: the first such wake can cost sound, the reserve is then three display periods and no
+ * later pull is short, while the guest still sees at most its one block. A stall longer than three display
+ * periods is a halt and grows nothing, and neither does a wake the reserve covers.
+ *
+ * MUTANT: audio_note_late_wake does nothing -- pulls keep coming up short.
+ * MUTANT: it has no upper bound -- a 600 ms halt makes the reserve 600 ms. */
+extern uint32_t sr_hle_test_audio_late_frames(int reset);
+extern void sr_hle_test_audio_wait_was_late(uint64_t us);
+static uint32_t s_reserve_late_us;
+static void audio_reserve_wait(uint32_t us) {
+    audio_sim_advance(us);
+    sr_hle_test_audio_wait_was_late(s_reserve_late_us);
+}
+
+static void test_audio_reserve_grows_with_a_late_wake(void) {
+    static const struct { uint32_t frames; int pull; } cases[] = {
+        { 256u, 441 }, { 256u, 1024 }, { 768u, 441 }, { 1024u, 441 }, { 1024u, 1024 }, { 2048u, 441 },
+    };
+    const uint32_t start = sr_hle_test_audio_late_frames(1);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        AudioSimRun r;
+        (void)sr_hle_test_audio_late_frames(1);
+        audio_sim_begin(AUDIO_SIM_REGULAR, cases[i].frames, cases[i].pull, -1, 40000u, &r);
+        s_reserve_late_us = 40000u;
+        sr_hle_test_audio_wait_hook(audio_reserve_wait);
+        audio_sim_outputs(40u, &r);
+        const unsigned long at_first = r.short_pulls;
+        expect(sr_hle_test_audio_late_frames(0) == 3u * start, "reserve: a 40 ms late wake makes it three display periods");
+        audio_sim_outputs(1500u, &r);
+        expect(r.short_pulls == at_first, "reserve: and no later wake that late costs sound");
+        expect(at_first <= 5u, "reserve: the first ones cost at most a few pulls");
+        expect(r.max_rest <= cases[i].frames, "reserve: the guest is still shown at most its one block");
+        audio_sim_end();
+    }
+    static const struct { uint32_t late_us, periods; } wakes[] = {
+        { 1000u, 1u }, { 16683u, 1u }, { 17000u, 2u }, { 33000u, 2u }, { 50000u, 3u }, { 51000u, 1u }, { 600000u, 1u },
+    };
+    for (size_t i = 0; i < sizeof(wakes) / sizeof(wakes[0]); i++) {
+        AudioSimRun r;
+        (void)sr_hle_test_audio_late_frames(1);
+        audio_sim_begin(AUDIO_SIM_REGULAR, 256u, 441, -1, 0u, &r);
+        s_reserve_late_us = wakes[i].late_us;
+        sr_hle_test_audio_wait_hook(audio_reserve_wait);
+        audio_sim_outputs(8u, &r);
+        expect(sr_hle_test_audio_late_frames(0) == wakes[i].periods * start,
+               "reserve: it grows by whole display periods, up to three, and not for a halt");
+        audio_sim_end();
+    }
+    (void)sr_hle_test_audio_late_frames(1);
+}
+
 /* Fast forward gives the host device nothing and the guest the guest-time model, so the hold has no
  * part in it: the model is seeded with what the guest saw of the host queue (the queue less the
  * hold), no silence is queued for a channel the device has played dry, and the PSMF lead is the
  * model's. Once fast forward stops, the played-dry channel gets its hold as silence again.
  *
  * MUTANT: audio_vq_on seeds the model with the host's whole queue -- the guest reads 2000 where it
- *   read 752 a moment before fast forward.
+ *   read 496 a moment before fast forward.
  * MUTANT: audio_host_hold_prime asks the deterministic clock only -- silence is queued during
  *   fast forward. */
 static void test_audio_host_hold_stays_out_of_fast_forward(void) {
@@ -27907,12 +28015,12 @@ static void test_audio_host_hold_stays_out_of_fast_forward(void) {
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 256u, 0u) == 0u,
            "the fast-forward hold fixture reserves a 256-frame channel");
     s_audio_queue_result = 2000;
-    expect(hle_audio_queued(0) == 752, "before fast forward the guest sees 752 of 2000 queued frames");
+    expect(hle_audio_queued(0) == 496, "before fast forward the guest sees 496 of 2000 queued frames");
 
     s_ff_speed = SCHED_FAST_FORWARD_SPEED;
     s_ff_epoch++;
-    expect(hle_audio_queued(0) == 752, "fast forward starts the guest queue at what the guest saw, not at 2000");
-    expect(psmf_av_queue_frames(0) == 752, "and the PSMF lead is the model's while it runs");
+    expect(hle_audio_queued(0) == 496, "fast forward starts the guest queue at what the guest saw, not at 2000");
+    expect(psmf_av_queue_frames(0) == 560, "and the PSMF lead is the model's while it runs, the 64 taken frames included");
     s_vtime_us += 100000u;   /* 100 ms of guest time plays the model out */
     expect(hle_audio_queued(0) == 0, "the model drains in guest time");
 
@@ -27927,7 +28035,7 @@ static void test_audio_host_hold_stays_out_of_fast_forward(void) {
     s_vtime_us += 100000u;
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_OUTPUT_BLOCKING, 0u, 0x80008000u, AUDIO_SIM_BUF) == 256u,
            "a blocking output after fast forward");
-    expect(s_audio_silence_calls == 1u && s_audio_silence_frames == 1248u && s_audio_push_calls == 1u,
+    expect(s_audio_silence_calls == 1u && s_audio_silence_frames == 1440u && s_audio_push_calls == 1u,
            "after fast forward the played-dry channel gets its hold as silence, then its audio");
 
     s_audio_queue_result = 0;
@@ -27939,7 +28047,7 @@ static void test_audio_host_hold_stays_out_of_fast_forward(void) {
 /* The PSMF player measures when a pushed frame is heard, so its audio lead is the host mixer's
  * whole queue, the hold included, while the guest's own view leaves the hold out.
  *
- * MUTANT: psmf_av_queue_frames returns hle_audio_queued(ch) -- the lead reads 752. */
+ * MUTANT: psmf_av_queue_frames returns hle_audio_queued(ch) -- the lead reads 496. */
 static void test_audio_host_hold_is_in_the_psmf_lead(void) {
     extern int hle_audio_queued(int ch);
     extern int psmf_av_queue_frames(int ch);
@@ -27952,7 +28060,7 @@ static void test_audio_host_hold_is_in_the_psmf_lead(void) {
     s_audio_queue_result = 2000;
     expect(audio_dispatch(&cpu, NID_SCE_AUDIO_CH_RESERVE, 0u, 256u, 0u) == 0u,
            "the lead fixture reserves a 256-frame channel");
-    expect(hle_audio_queued(0) == 752, "the guest sees 752 of 2000 queued frames");
+    expect(hle_audio_queued(0) == 496, "the guest sees 496 of 2000 queued frames");
     expect(psmf_av_queue_frames(0) == 2000, "the PSMF audio lead is all 2000");
     s_audio_queue_result = 0;
     sr_hle_test_audio_reset();
@@ -88135,6 +88243,8 @@ static int hle_selftest_main(int argc, char **argv) {
     test_audio_host_hold_is_per_channel();
     test_audio_host_hold_follows_the_device();
     test_audio_host_hold_is_off_under_the_deterministic_clock();
+    test_audio_output_returns_with_one_block_left();
+    test_audio_reserve_grows_with_a_late_wake();
     test_audio_host_hold_stays_out_of_fast_forward();
     test_audio_host_hold_is_in_the_psmf_lead();
     test_audio_output_telemetry_counts_guest_frames();
