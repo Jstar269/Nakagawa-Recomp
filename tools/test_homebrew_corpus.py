@@ -292,12 +292,13 @@ class CorpusPinTests(unittest.TestCase):
                 (pspdev / "bin" / tool).touch()
 
             def make(argv: list[str], *, cwd: Path, **_: object) -> None:
-                self.assertEqual(argv, ["make", "sdl_rect.elf"])
+                self.assertEqual(argv, ["a-make", "sdl_rect.elf"])
                 for entry in program["files"]:
                     self.assertEqual((cwd.parent / entry["path"]).read_bytes(), (folder / entry["path"]).read_bytes())
                 (cwd / "sdl_rect.elf").write_bytes(b"elf")
 
-            with patch.object(homebrew_corpus.subprocess, "run", side_effect=make):
+            with (patch.object(homebrew_corpus, "_make_program", return_value="a-make"),
+                  patch.object(homebrew_corpus.subprocess, "run", side_effect=make)):
                 homebrew_corpus.build_program("sdl-rect", pspdev, output)
             self.assertEqual(output.read_bytes(), b"elf")
 
