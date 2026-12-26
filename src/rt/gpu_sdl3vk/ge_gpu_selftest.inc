@@ -19906,7 +19906,7 @@ static int coherence_run_batch_state_elision(void) {
  * Failing before: tex_get filled s_tex[MAX_TEX], past the array, and counted MAX_TEX + 1.
  *
  * target-evict-pending: queued batches that sample a render target directly (its image and
- * descriptor set) are recorded before that target is freed: when it is the LRU target taken for a
+ * descriptor set) are recorded before that target's slot is replaced: when it is the LRU target taken for a
  * new framebuffer (target_slot_acquire, as a present of a buffer the renderer does not hold), and
  * when it is re-made at another stride (target_color_acquire). Failing before: the batches stayed
  * queued naming the freed set, to be recorded with it later.
@@ -21090,6 +21090,64 @@ static int tif_slots_empty(void) {
     return 1;
 }
 
+/* One real pipeline creation reported as taking `ns`; 1 when it was made. */
+static int pcs_create(uint64_t ns) {
+    const PipeKey key = { .cmask = 0xfu };
+    s_selftest_pipeline_create_ns = ns;
+    VkPipeline p = pipe_create(&key, 0);
+    if (p) vkDestroyPipeline(s_dev, p, NULL);
+    return p != VK_NULL_HANDLE;
+}
+
+/* pipeline-create-slow (#4076): a pipeline creation longer than a display period is said by name, once,
+ * and counted for the exit line; one of exactly a display period is not, nor one gegpu_init makes. After
+ * PIPE_SLOW_LINES lines the rest are only counted, and the last line says so. The time is injected, the
+ * creation is real. Failing before: none was said. */
+static int coherence_run_pipeline_create_slow(void) {
+    const char *name = "pipeline-create-slow";
+    static char log[4096];
+    const uint64_t period = (uint64_t)SR_DISPLAY_PERIOD_US * 1000u, slow_ns = 416000000u;
+    const unsigned long slow0 = s_pcache_slow;
+    const uint64_t slowest0 = s_pcache_slowest_ns;
+    TifCapture cap;
+    s_pcache_slow = 0;
+    int capturing = tif_capture_begin(&cap);
+    int made = pcs_create(period);
+    const unsigned long in_time = s_pcache_slow;
+    s_ready = 0;   /* as during gegpu_init */
+    made = pcs_create(slow_ns) && made;
+    s_ready = 1;
+    const unsigned long at_init = s_pcache_slow;
+    made = pcs_create(slow_ns) && made;
+    const unsigned long in_play = s_pcache_slow;
+    const int longest = s_pcache_slowest_ns >= slow_ns;
+    tif_capture_end(&cap, log, sizeof log);
+    const unsigned said = tif_count(log, "gegpu: creating a pipeline took ");
+    const unsigned named = tif_count(log, "took 416.0 ms, longer than a display period (16.7 ms)");
+    s_pcache_slow = PIPE_SLOW_LINES - 1u;
+    capturing = tif_capture_begin(&cap) && capturing;
+    made = pcs_create(slow_ns) && made;
+    made = pcs_create(slow_ns) && made;
+    tif_capture_end(&cap, log, sizeof log);
+    const unsigned long counted = s_pcache_slow;
+    const unsigned last = tif_count(log, "gegpu: creating a pipeline took ");
+    const unsigned ends = tif_count(log, "; later ones are only counted");
+    s_pcache_slow = slow0;
+    s_pcache_slowest_ns = slowest0;
+    if (!capturing || !made || in_time || at_init || in_play != 1u || !longest || said != 1u || named != 1u ||
+        counted != PIPE_SLOW_LINES + 1u || last != 1u || ends != 1u) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL log captured=%d, made=%d, counted slow: one period %lu, "
+                "during init %lu, then 416 ms in play %lu (want 0, 0, 1), longest kept=%d, lines %u, naming the time "
+                "%u (want 1, 1); at the limit of %u: counted %lu, lines %u, saying so %u (want %u, 1, 1)\n", name,
+                capturing, made, in_time, at_init, in_play, longest, said, named, PIPE_SLOW_LINES, counted, last, ends,
+                PIPE_SLOW_LINES + 1u);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s a creation in play longer than a display period was said once and "
+           "counted, and past %u lines only counted\n", name, PIPE_SLOW_LINES);
+    return 1;
+}
+
 /* target-image-fail (#3783): a render target, then a depth surface, whose image's memory cannot be
  * allocated (injected) for three primitives each, then two textures the same. Each primitive goes
  * to ge.c, and the next one tries again; no Vulkan object is left in a slot; a primitive with
@@ -21577,6 +21635,8 @@ static int coherence_run_near_end_texture_rows(void) {
  * 0x198000-0x198600 (near the end of VRAM: 208 rows), each tile textured from the one before.
  * Every target shares one depth surface (0x110000, as the title's). */
 #define TCH_ZBP 0x04110000u
+#define TCH_ZBP2 0x04154000u
+static uint32_t s_tch_zbp = TCH_ZBP;
 
 /* A clear-mode box at (x, y)-(x + 8, y + 8) of colour `raw` (8888) into the 512-stride target at
  * VRAM offset `fba`, scissored to (1, 1)-(x2, y2); then, when `tex_fba` is not ~0, a sprite at
@@ -21588,7 +21648,7 @@ static int tch_draw(uint32_t fba, int x2, int y2, int x, int y, uint32_t raw, ui
     s_ge->fbp = 0x04000000u | fba;
     s_ge->fbw = 512u;
     s_ge->fbfmt = 3u;
-    s_ge->zbp = TCH_ZBP;
+    s_ge->zbp = s_tch_zbp;
     s_ge->zbw = 512u;
     s_ge->scis_x1 = 1;
     s_ge->scis_y1 = 1;
@@ -21711,26 +21771,35 @@ static int coherence_run_tile_chain_cached(void) {
  * three frames. Every switch then evicts one: slower, but each evicted target's pixels reach guest
  * VRAM first and the next use seeds from them, so every frame's boxes stay, and a guest read sees
  * each target's last box. Targets 0x10000 apart (32 rows of a 512-pixel 8888 stride) overlap as
- * LittleBigPlanet's do, and their boxes do not. */
-static int coherence_run_tile_chain_evict(void) {
-    const char *name = "tile-chain-evict";
+ * LittleBigPlanet's do, and their boxes do not. An eviction reuses the slot (#3752): no target is made
+ * once the cache is full, none waits for the GPU to retire an object, and only the
+ * evicted targets are written back, once each. With `two_depths` neighbouring targets draw with different depth surfaces, so
+ * each eviction also moves its slot to the other one and makes its framebuffer again. Failing before:
+ * each eviction drained the GPU and made a target, image and all. */
+static int coherence_run_tile_chain_evict(int two_depths) {
+    const char *name = two_depths ? "tile-chain-evict-depths" : "tile-chain-evict";
     const uint32_t n = (uint32_t)MAX_TGT + 1u, frames = 3u;
     coherence_reset_targets();
     coherence_reset_depths();
     memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
     GeState saved = *s_ge;
-    const unsigned long made0 = s_cnt_target_made, rb0 = s_cnt_readback;
+    const unsigned long made0 = s_cnt_target_made, rb0 = s_cnt_readback, evicted0 = s_cnt_target_evicted;
+    const uint64_t waits0 = s_replay_stats.boundary[GEGPU_BOUNDARY_LIFETIME].waits;
     int ok = 1;
     uint32_t bad_k = 0, bad_f = 0, got = 0, want = 0, at = 0;
     for (uint32_t f = 0; ok && f < frames; f++) {
         /* each frame draws its box beside the earlier frames' (x = 10 + 12 f), so a lost one shows */
         for (uint32_t k = 0; ok && k < n; k++) {
+            s_tch_zbp = two_depths && (k & 1u) ? TCH_ZBP2 : TCH_ZBP;
             ok = tch_draw(k * 0x10000u, 479, 271, 10 + 12 * (int)f, 10, tch_colour(k, f), ~0u);
             if (!ok) { bad_k = k; bad_f = f; }
         }
         ok = ok && submit_pending();
     }
     const unsigned long made = s_cnt_target_made - made0, readbacks = s_cnt_readback - rb0;
+    const unsigned long evicted = s_cnt_target_evicted - evicted0, want_evicted = n * frames - (uint32_t)MAX_TGT;
+    const uint64_t waits = s_replay_stats.boundary[GEGPU_BOUNDARY_LIFETIME].waits - waits0;
+    s_tch_zbp = TCH_ZBP;
     for (uint32_t k = 0; ok && k < n; k++) {
         for (uint32_t f = 0; ok && f < frames; f++) {
             at = 0x04000000u | (k * 0x10000u + (14u * 512u + 14u + 12u * f) * 4u);
@@ -21742,7 +21811,8 @@ static int coherence_run_tile_chain_evict(void) {
     *s_ge = saved;
     coherence_reset_targets();
     coherence_reset_depths();
-    if (!ok || made <= n || !readbacks) {
+    if (!ok || made != (unsigned long)MAX_TGT || evicted != want_evicted || waits ||
+        readbacks != evicted) {
         if (!ok && bad_f < frames)
             fprintf(stderr, "gpu coherence selftest [%s]: FAIL frame %u target %u: the GPU did not draw it\n",
                     name, bad_f, bad_k);
@@ -21751,12 +21821,106 @@ static int coherence_run_tile_chain_evict(void) {
                     "0x%08x, want 0x%08x -- an evicted target's pixels were lost\n", name, bad_k,
                     bad_f - frames, at, got, want);
         else
-            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u targets over %u frames: made %lu, write-backs "
-                    "%lu (want more than %u, and some: the cache must evict)\n", name, n, frames, made, readbacks, n);
+            fprintf(stderr, "gpu coherence selftest [%s]: FAIL %u targets over %u frames: made %lu, evicted in "
+                    "place %lu, waits to retire objects %llu, write-backs %lu (want %d, %lu, 0, %lu)%s\n", name,
+                    n, frames, made, evicted, (unsigned long long)waits, readbacks, MAX_TGT, want_evicted, want_evicted,
+                    made > (unsigned long)MAX_TGT ? " -- an eviction frees its target and makes another" : "");
         return 0;
     }
-    printf("gpu coherence selftest: PASS %s %u targets over %u frames evicted (made %lu, write-backs %lu) and "
-           "every frame's box reached guest VRAM\n", name, n, frames, made, readbacks);
+    printf("gpu coherence selftest: PASS %s %u targets over %u frames took %lu slots in place (made %lu, "
+           "write-backs %lu, no wait to retire an object) and every frame's box reached guest VRAM\n", name, n,
+           frames, evicted, made, readbacks);
+    return 1;
+}
+
+/* fb-retire-full (#3752): one target moves between two depth surfaces at every draw, and nothing reads it,
+ * so its framebuffers are given up while the recording that uses them is open or on the GPU. The retired
+ * list fills before that recording is full (SUBMIT_BATCH_MAX ops), and then waits: only then, not at each
+ * move, and every box is drawn. Under the validation layer a framebuffer destroyed too early, by a list
+ * that does not wait or does not count the open recording, fails the leg. */
+static int coherence_run_fb_retire_full(void) {
+    const char *name = "fb-retire-full";
+    const uint32_t moves = 200u, per_row = 40u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    const uint64_t waits0 = s_replay_stats.boundary[GEGPU_BOUNDARY_LIFETIME].waits;
+    int ok = 1, held = 0;
+    uint32_t bad = 0, got = 0;
+    for (uint32_t i = 0; ok && i < moves; i++) {
+        s_tch_zbp = i & 1u ? TCH_ZBP2 : TCH_ZBP;
+        ok = tch_draw(0u, 479, 271, 10 + 11 * (int)(i % per_row), 10 + 11 * (int)(i / per_row), tch_colour(i, i), ~0u);
+        bad = i;
+        if (s_fb_retired_n > held) held = s_fb_retired_n;
+    }
+    ok = ok && submit_pending();
+    s_tch_zbp = TCH_ZBP;
+    const uint64_t waits = s_replay_stats.boundary[GEGPU_BOUNDARY_LIFETIME].waits - waits0;
+    const int drawn = ok;
+    for (uint32_t i = 0; ok && i < moves; i++) {
+        got = MEM_R32(0x04000000u + ((14u + 11u * (i / per_row)) * 512u + 14u + 11u * (i % per_row)) * 4u);
+        bad = i;
+        ok = got == tch_colour(i, i);
+    }
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || held <= FB_RETIRE_MAX - 4 || held > FB_RETIRE_MAX || !waits || waits > moves / 8u) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL %s box %u (pixel 0x%08x, want 0x%08x); at most %d of %d "
+                "framebuffers retired at once (want more than %d), %llu waits (want 1 to %u)\n", name,
+                !drawn ? "not drawn:" : !ok ? "wrong:" : "last", bad, got, tch_colour(bad, bad), held, FB_RETIRE_MAX,
+                FB_RETIRE_MAX - 4, (unsigned long long)waits, moves / 8u);
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s %u moves between depth surfaces held up to %d framebuffers, waited %llu "
+           "times and drew every box\n", name, moves, held, (unsigned long long)waits);
+    return 1;
+}
+
+/* target-evict-source (#3752): the draw that evicts a target may sample it. The cache is full, X its
+ * least recently used target, and the last draw sampled X's image into another target. The same draw
+ * state, sent to a framebuffer the renderer does not hold, takes X's slot: X's pixels must come from
+ * guest VRAM, where the eviction wrote them, and not from the slot's image, which is now the draw's
+ * own destination. Failing before: the state template did not hold the framebuffer address, so the
+ * draw kept the binding to X's image. */
+static int coherence_run_target_evict_source(void) {
+    const char *name = "target-evict-source";
+    const uint32_t x_raw = tch_colour(1, 1), last = (uint32_t)MAX_TGT - 1u, fresh = (uint32_t)MAX_TGT * 0x10000u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    GeState saved = *s_ge;
+    int ok = 1;
+    for (uint32_t k = 0; ok && k <= last; k++)
+        ok = tch_draw(k * 0x10000u, 126, 126, 10, 10, k ? tch_colour(k, 0) : x_raw, k == last ? 0u : ~0u);
+    const Target *x = target_find_by_fba(0u);
+    int bound = 0;
+    for (uint32_t i = 0; ok && i < s_nbatch; i++) if (s_batch[i].tsrc && s_batch[i].tsrc == x) bound = 1;
+    /* the state is still the textured sprite's: send it to a new framebuffer */
+    s_ge->fbp = 0x04000000u | fresh;
+    ge_state_note_external_write();
+    GeVtx t0 = { 40.0f, 40.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 255, 255, 255, 255 };
+    GeVtx t1 = t0;
+    t1.x = 56.0f; t1.y = 56.0f; t1.u = 16.0f; t1.v = 16.0f;
+    ok = ok && bound && hook_sprite(&t0, &t1, 0) == 1;
+    const Target *evicted = target_find_by_fba(0u);
+    int self = 0;
+    for (uint32_t i = 0; ok && i < s_nbatch; i++) if (s_batch[i].tsrc && s_batch[i].tsrc == s_cur) self = 1;
+    if (self) batches_reset();   /* never record a pass that samples its own attachment */
+    /* X's box is at 10..17, drawn by the sprite's texel (12, 12) at pixel (52, 52); RGB only */
+    const uint32_t got = ok && !self ? MEM_R32(0x04000000u | (fresh + (52u * 512u + 52u) * 4u)) & 0x00FFFFFFu : 0u;
+    *s_ge = saved;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (!ok || evicted || self || got != (x_raw & 0x00FFFFFFu)) {
+        fprintf(stderr, "gpu coherence selftest [%s]: FAIL drawn=%d, X bound before=%d, X evicted=%d, pixel 0x%06x "
+                "(want 0x%06x)%s\n", name, ok, bound, !evicted, got, x_raw & 0x00FFFFFFu,
+                self ? " -- the draw samples the slot it draws into" : "");
+        return 0;
+    }
+    printf("gpu coherence selftest: PASS %s the draw that took its texture's slot read the texture from guest "
+           "VRAM\n", name);
     return 1;
 }
 
@@ -22110,6 +22274,79 @@ static int coherence_run_tex_make_fail(void) {
     return 1;
 }
 
+static int coherence_run_shutdown_diagnostics(void) {
+    const char *stats = getenv("SR_GPU_STATS");
+    const int enabled = stats && strcmp(stats, "1") == 0;
+    TifCapture capture;
+    char log[4096];
+    if (!tif_capture_begin(&capture)) return 0;
+    s_fallback_sw_prims[GEGPU_FALLBACK_STENCIL] = 90;
+    s_fallback_sw_prims[GEGPU_FALLBACK_COLOR_TEST] = 2;
+    s_replay_stats.fallback_readbacks[GEGPU_FALLBACK_COLOR_TEST] = 1;
+    s_ctest_sw_prims[GEGPU_CTEST_GOURAUD] = 1;
+    s_ctest_sw_prims[GEGPU_CTEST_FOG] = 1;
+    s_replay_stats.color_test_readbacks[GEGPU_CTEST_FOG] = 1;
+    s_cnt_fallback_refused = 5;
+    s_cnt_target_failed = 6;
+    s_cnt_past_vram_end = 7;
+    gegpu_shutdown();
+    tif_capture_end(&capture, log, sizeof log);
+    if (!enabled) {
+        if (strstr(log, "GEGPU_FALLBACK_SUMMARY ")) {
+            fprintf(stderr, "gpu coherence selftest: FAIL fallback summary with stats disabled\n");
+            return 0;
+        }
+        puts("gpu coherence selftest: PASS fallback summary stays off with only GPU logging");
+        return 1;
+    }
+    const char *color = strstr(log, "reason=color_test sw_prims=2 readbacks=1 estimated_us=3248");
+    const char *stencil = strstr(log, "reason=stencil sw_prims=90 readbacks=0 estimated_us=2160");
+    const char *fog = strstr(log, "color_test_cause=fog sw_prims=1 readbacks=1 estimated_us=3224");
+    const char *gouraud = strstr(log, "color_test_cause=gouraud sw_prims=1 readbacks=0 estimated_us=24");
+    if (tif_count(log, "GEGPU_FALLBACK_SUMMARY ") != 5u || !color || !stencil || color >= stencil ||
+        !fog || !gouraud || fog >= gouraud ||
+        !strstr(log, "GEGPU_FALLBACK_SUMMARY refused=5 target_failed=6 past_vram_end=7\n")) {
+        fprintf(stderr, "gpu coherence selftest: FAIL shutdown fallback summary or cost order\n");
+        return 0;
+    }
+    puts("gpu coherence selftest: PASS shutdown fallback summary in descending cost order");
+    return 1;
+}
+
+static int coherence_run_image_failure_restart(void) {
+    for (int run = 0; run < 2; run++) {
+        TifCapture capture;
+        char log[4096];
+        if (!tif_capture_begin(&capture)) return 0;
+        int failed = 1;
+        for (int try = 0; try < 2; try++) {
+            VkImage img = VK_NULL_HANDLE;
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            s_selftest_alloc_fail = 1;
+            if (make_image_levels(8, 8, 1, VK_FORMAT_R8G8B8A8_UNORM,
+                                  VK_IMAGE_USAGE_SAMPLED_BIT, &img, &mem)) {
+                vkDestroyImage(s_dev, img, NULL);
+                vkFreeMemory(s_dev, mem, NULL);
+                failed = 0;
+            }
+            const ImageFail fail = { "vkAllocateMemory", VK_ERROR_OUT_OF_DEVICE_MEMORY };
+            target_image_failed(0, AUD_X, &fail);
+        }
+        s_selftest_alloc_fail = 0;
+        gegpu_shutdown();
+        tif_capture_end(&capture, log, sizeof log);
+        if (!failed || tif_count(log, "an image could not be made") != 1u ||
+            tif_count(log, "gegpu: the render target at VRAM offset") != 1u ||
+            !strstr(log, "past-vram-end=0 image-failed=4\n")) {
+            fprintf(stderr, "gpu coherence selftest: FAIL image-only warning/count on run %d\n", run + 1);
+            return 0;
+        }
+        if (run == 0 && !gegpu_init()) return 0;
+    }
+    puts("gpu coherence selftest: PASS image-only warning and count restart");
+    return 1;
+}
+
 static int coherence_selftest_cases(void) {
     /* SR_GPU_COHERENCE_CASE=scaled-upload (the harness's --case) runs that case alone, as the
      * recipe does at render scales 2 and 4: the other fixtures expect 1x pixels (a filtered sample
@@ -22214,14 +22451,20 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "near-end-containment") == 0) return coherence_run_near_end_containment();
         if (strcmp(only, "near-end-texture-rows") == 0) return coherence_run_near_end_texture_rows();
         if (strcmp(only, "tile-chain-cached") == 0) return coherence_run_tile_chain_cached();
-        if (strcmp(only, "tile-chain-evict") == 0) return coherence_run_tile_chain_evict();
+        if (strcmp(only, "tile-chain-evict") == 0) return coherence_run_tile_chain_evict(0);
+        if (strcmp(only, "tile-chain-evict-depths") == 0) return coherence_run_tile_chain_evict(1);
+        if (strcmp(only, "fb-retire-full") == 0) return coherence_run_fb_retire_full();
+        if (strcmp(only, "target-evict-source") == 0) return coherence_run_target_evict_source();
         if (strcmp(only, "tile-box-margin") == 0) return coherence_run_tile_box_margin();
         if (strcmp(only, "tile-present-commit") == 0) return coherence_run_tile_present_commit();
         if (strcmp(only, "depth-view-dirty") == 0) return coherence_run_depth_view_dirty();
         if (strcmp(only, "write-back-order") == 0) return coherence_run_write_back_order();
         if (strcmp(only, "xfer-stride") == 0) return coherence_run_xfer_stride();
         if (strcmp(only, "tex-make-fail") == 0) return coherence_run_tex_make_fail();
+        if (strcmp(only, "shutdown-diagnostics") == 0) return coherence_run_shutdown_diagnostics();
+        if (strcmp(only, "image-failure-restart") == 0) return coherence_run_image_failure_restart();
         if (strcmp(only, "pcache-shader-set") == 0) return coherence_run_pcache_shader_set();
+        if (strcmp(only, "pipeline-create-slow") == 0) return coherence_run_pipeline_create_slow();
         if (strcmp(only, "pipe-index") == 0) return coherence_run_pipe_index();
         fprintf(stderr, "gpu coherence selftest: unknown SR_GPU_COHERENCE_CASE '%s'\n", only);
         return 0;
@@ -22292,6 +22535,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_fallback_zbp_moved()) ok = 0;
     if (!coherence_run_target_fail_handover()) ok = 0;
     if (!coherence_run_target_image_fail()) ok = 0;
+    if (!coherence_run_pipeline_create_slow()) ok = 0;
     if (!coherence_run_target_near_vram_end()) ok = 0;
     if (!coherence_run_near_end_upload_clip()) ok = 0;
     if (!coherence_run_near_end_readback_clamp()) ok = 0;
@@ -22300,7 +22544,10 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_near_end_containment()) ok = 0;
     if (!coherence_run_near_end_texture_rows()) ok = 0;
     if (!coherence_run_tile_chain_cached()) ok = 0;
-    if (!coherence_run_tile_chain_evict()) ok = 0;
+    if (!coherence_run_tile_chain_evict(0)) ok = 0;
+    if (!coherence_run_tile_chain_evict(1)) ok = 0;
+    if (!coherence_run_fb_retire_full()) ok = 0;
+    if (!coherence_run_target_evict_source()) ok = 0;
     if (!coherence_run_tile_box_margin()) ok = 0;
     if (!coherence_run_tile_present_commit()) ok = 0;
     if (!coherence_run_depth_view_dirty()) ok = 0;
@@ -22656,6 +22903,65 @@ static int coherence_run_ace_hud(void) {
     return ok;
 }
 
+/* An evicted target's slot keeps the depth surface it drew with (#3752), and Ace smooth motion must not
+ * take it as the depth of the next target there. The cache is full of targets drawn with depth writes; a
+ * picture only the CPU wrote is presented, which takes a slot without a GE draw: no depth is handed on.
+ * The frame the depth belongs to is presented next and gets it, and so does the slot's new target once a
+ * draw at its address writes depth. Failing before: the CPU's picture took the depth, and that frame
+ * then had none. */
+static int coherence_run_ace_hud_evicted(void) {
+    const uint32_t zbp = 0x041A0000u, cpu = 0x04000000u | (uint32_t)MAX_TGT * 0x10000u;
+    const uint32_t last = cpu - 0x10000u;
+    coherence_reset_targets();
+    coherence_reset_depths();
+    memset(SR_HOST(0x04000000u), 0, GEGPU_VRAM_BYTES);
+    sr_gpu_vram_dirty(0x04000000u, GEGPU_VRAM_BYTES);
+    ace_hud_enable(1);
+    sdl3vk_set_show_pass(ace_hud_cell_show);
+    int ok = g_ace_hud_on;
+    for (uint32_t k = 0; ok && k < (uint32_t)MAX_TGT; k++) {
+        ahc_state(0x04000000u | k * 0x10000u, zbp, 1);
+        s_ge->clear = 1;
+        s_ge->clear_mode = 0x501u;              /* colour and depth */
+        ok = ahc_sprite(10.0f, 10.0f, 20.0f, 20.0f, 0xFF332211u) && submit_pending();
+    }
+    const Target *t = target_find_by_fba(last & 0x00FFFFFFu);
+    const VkImage depth = t && t->dep ? t->dep->img : VK_NULL_HANDLE;
+    ok = ok && depth;
+    coherence_fill_raw(SR_HOST(cpu), 512u * FB_H, 4u, coherence_g1(3u));
+    sr_gpu_vram_dirty(cpu, 512u * FB_H * 4u);
+    const unsigned long evicted0 = s_cnt_target_evicted;
+    int pr = ok ? gegpu_present(cpu, 3, 512u) : -1;   /* ahc_present needs the target held before */
+    ok = ok && pr == GEGPU_PRESENT_SHOWN && s_cnt_target_evicted == evicted0 + 1u;
+    const int taken = s_ahc.depth != VK_NULL_HANDLE;
+    AceSmoothAuxStats st;
+    memset(&st, 0, sizeof(st));
+    ace_hud_stats(&st);
+    ok = ok && ahc_present(last, "the last frame drawn");
+    const int kept = s_ahc.depth == depth;
+    ahc_state(cpu, zbp, 1);
+    s_ge->clear = 1;
+    s_ge->clear_mode = 0x501u;
+    ok = ok && ahc_sprite(10.0f, 10.0f, 20.0f, 20.0f, 0xFF332211u) && submit_pending();
+    s_ge->clear = 0;
+    s_ge->clear_mode = 0;
+    ok = ok && ahc_present(cpu, "the evicted slot, drawn");
+    const int drawn = s_ahc.depth == depth;
+    if (!ok || taken || st.frames_depth || st.frames_depth_none != 1u || !kept || !drawn) {
+        fprintf(stderr, "gpu snapshot sync selftest [ace-hud-evicted]: ran=%d present %d; a picture the CPU wrote "
+                        "took a depth=%d (frames with depth %llu, with none %llu; want 0, 0, 1); its own frame "
+                        "got it=%d, a frame drawn in the slot got it=%d (want 1, 1)\n", ok, pr, taken,
+                (unsigned long long)st.frames_depth, (unsigned long long)st.frames_depth_none, kept, drawn);
+        ok = 0;
+    }
+    sdl3vk_set_show_pass(NULL);
+    ace_hud_enable(0);
+    coherence_reset_targets();
+    coherence_reset_depths();
+    if (ok) printf("gpu snapshot sync selftest: ace_hud_no_depth_from_an_evicted_target\n");
+    return ok;
+}
+
 int gegpu_snapshot_sync_selftest(void) {
     const uint32_t fba = 0x00140000u;
     const uint32_t base = 0x04000000u | fba;
@@ -22836,7 +23142,7 @@ int gegpu_snapshot_sync_selftest(void) {
     }
     printf("gpu snapshot sync selftest: present_shown_stays_1\n");
     coherence_reset_targets();
-    return coherence_run_ace_hud();
+    return coherence_run_ace_hud() && coherence_run_ace_hud_evicted();
 }
 
 /* With the host twin on (#2050), every case above also checks it: no twin may have been found
