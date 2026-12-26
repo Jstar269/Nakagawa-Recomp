@@ -5355,7 +5355,7 @@ class PspDmacProbeTests(unittest.TestCase):
                 # The 2026-12-09 (UTC) ge-transfer-mirror (#3578, boot 314, game context) run of beabf427d.
                 "PSP-GE-XFER-MIRROR-001",
                 # The 2026-12-26 (UTC) ge-tex-cache (#5676, boot 392, game context) run of acad7c488.
-                "PSP-GE-TEXCACHE-001",
+                "PSP-GE-TEXCACHE-001", "PSP-GE-TEXCACHE-002",
                 # The 2026-12-26 (UTC) ge-exact-blend, ge-exact-texfunc and ge-exact-rest (#2808, boots 394, 396 and
                 # 398, game context) runs of 11784b9a4a3b.
                 "PSP-GE-EXACT-001", "PSP-GE-EXACT-002", "PSP-GE-EXACT-006",
@@ -24538,7 +24538,7 @@ class Record20261015Tests(unittest.TestCase):
             ("partition-frag", "PSP-KERNEL-PARTITION-002", "MEASURED"),
             ("partition-high-frag", "PSP-KERNEL-PARTITION-003", "MEASURED"),
             ("ge-tex-cache", "PSP-GE-TEXCACHE-001", "MEASURED"),
-            ("ge-tex-cache-2", "PSP-GE-TEXCACHE-002", "NOT_RUN"),
+            ("ge-tex-cache-2", "PSP-GE-TEXCACHE-002", "MEASURED"),
             ("ge-transfer-mirror", "PSP-GE-XFER-MIRROR-001", "MEASURED"),
             ("ge-exact-blend", "PSP-GE-EXACT-001", "MEASURED"),
             ("ge-exact-texfunc", "PSP-GE-EXACT-002", "MEASURED"),

@@ -2800,12 +2800,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *Other textures push it out, somewhere above 8 KiB and by 16 KiB at the latest.* After a draw of another texture
     of 1, 2, 4 or 8 KiB the page was all old, after one of 16 KiB all new; the same for a page of 1 KiB. No size in
     between was asked. A page of 32 KiB was all new at its second draw, with and without a TEXFLUSH.
-  - *The size that fits is 16 KiB.* If what was read longest ago goes first, as the 32 KiB page suggests (none of its
-    8192 texels stayed, in the four cells without a TEXFLUSH), a page of 4 KiB that outlasts another 8 KiB needs 12
-    KiB, and 16 KiB of others that leave nothing of a page need a cache of at most 16. That is an inference: whether
-    the oldest *read* or the oldest *loaded* goes first, how many places an address can go to, and any size from 12 to
-    16 KiB are open. A cache that gives each address one place of its own is out: in main memory the other texture lay
-    exactly 16 KiB before the page. The pixels of the other texture were not read back.
+  - *The size does not follow from these cells.* A cache that gives each address one place of its own is out: in main memory
+    the other texture lay exactly 16 KiB before the page. `PSP-GE-TEXCACHE-002` asked in steps of 1 KiB: it is the 9th KiB of
+    others that starts to push a page out. The pixels of the other texture were not read back.
   - *One texel brings in 4 x 8 texels* (8888: 128 bytes), those of columns 4 to 7 and rows 0 to 7 for texel (5, 3):
     eight rows of a linear page, 16 bytes of each, and the same 4 x 8 texels of a swizzled one. One row brought in its
     eight rows, one column its four columns.
@@ -2817,11 +2814,48 @@ One console is one data point; see §11. Nothing here closes issue #70
     rows that a second frame buffer over the same bytes drew (`over-cold`, `PSP-GE-RTT-001`'s cold fetch).
   - *A block transfer does not hold up the draw behind it.* With a TEXFLUSH right behind the transfer in the same
     list, 140 of 512 texels were old, all in texel rows 24 to 31; with the draw in a list of its own, none. The
-    transfer was most likely still running. A race: the number is this one run's. TEXSYNC behind a transfer was not
-    asked.
+    transfer was most likely still running. A race: the number is this one run's. TEXSYNC behind a
+    transfer: `PSP-GE-TEXCACHE-002`.
   - *Stores that stay in the CPU's cache* are not seen, with a TEXFLUSH or without. In the `cn-flush` cells 52 to 128
     of 1024 texels were new, mostly in runs of 16 texels (64 bytes): most likely lines that the CPU's cache wrote back
     in the meantime.
+
+- **PSP-3000 single-case run of `ge-tex-cache-2` (2026-12-26 UTC)**: game context, one launch on boot 434, commit
+  `f8c129fac6b0`, case 281 of `tests/fixtures/psp_oracle/probe_ge_sample.c`. 214 records and the done record, all PASS and
+  acceptance-eligible; no list timed out and the console was clean afterwards. One console, one launch. The raw log stays
+  in the private campaign directory.
+
+  | Evidence id | Cells cited | Not cited | Outcome (2026-12-26, `f8c129fac6b0`) |
+  | --- | --- | --- | --- |
+  | `PSP-GE-TEXCACHE-002` | `cap-*`, `capv-*`, `cap1-*`, `lru*`, `alias-*`, `as-*`, `ctx-*`, `t4-*`, `t8-*`, `t16-*`, `t32-*`, `565-*`, `dxt1-*`, `dxt3-*`, `dxt5-*`, `xf-*` (107 cells) and `ge-tex-cache-2-done` (boot 434) | 5551 and 4444 texels, mip levels, bilinear reads, a DXT page of less than 4 KiB, 9 and 10 KiB in VRAM and in other formats than 8888, the wait timings | MEASURED (`ge-tex-cache-2`) |
+
+  Each cell reads a page of texels after a TEXFLUSH, the CPU rewrites it past its cache, and a second list reads it again
+  with something in between and no TEXFLUSH. "Old" is a texel as it was at the first read.
+  - *Up to 8 KiB of other texels leave a page alone; more than 8 don't.* A 4 KiB page of 8888 in main memory: all old after
+    8 KiB of others, half old after 9 (rows 8 to 15 and 24 to 31), all new after 10 to 16. A 1 KiB page: all new after 9 to
+    15 KiB (all old after 8: `PSP-GE-TEXCACHE-001`). In VRAM all new after 11 to 13; 9 and 10 were not asked there. 4 KiB
+    pages in 4, 8, 16 and 32 bits: all old after 4 and 8 KiB of their own format, all new after 12 and 16.
+  - *What was read last stays.* With 8 KiB of others, the page again and 8 KiB more, the page was all old.
+  - *No fixed places that repeat every 16 KiB*: eight pieces of 1 KiB, each a multiple of 16 KiB behind the page's first,
+    left it all old.
+  - *How large the cache is does not follow.* A 4 KiB page that outlasts 8 KiB of others needs 12 KiB if what was read
+    longest ago goes first, but then a 1 KiB page would outlast 9 to 11 KiB, and it does not. Caches of up to 20 KiB with one
+    to 64 sets, chosen by plain address bits, and either order were tried against these cells, read row by row: none fits them all.
+  - *One texel brings in 16 bytes of each of eight rows*, 128 bytes, in every plain format: 32 texels in 32 bits, 64 in 16,
+    128 in 8 and 256 in 4.
+  - *DXT is kept unpacked*, as far as the cells show: one texel brings in 4 x 8 texels in DXT1, DXT3 and DXT5, as many as
+    of 32 bits. The 4 KiB pages of `dxt*-o4` to `-o16` are 16 or 32 KiB unpacked, more than stays by itself, and were all
+    new; how much else pushes out a small DXT texture is not measured.
+  - *The cache goes by address and bytes, not by the texture's description.* The same bytes read as 565, with half the
+    buffer width, swizzled or as a smaller texture still show old texels: all of them as 565, swizzled and smaller, half
+    of them at the other width. A page read as 565 and then as 8888 is all old. Between 8 and 32 or 4 bits part or all of
+    the texels were neither the old nor the new ones: a T8 page read as 8888 showed `0x151515` in every texel, where its
+    words are `0x0a150a15`.
+  - *A GE context*: a list with a context of its own that comes first, or an empty one between the two, and the page is
+    all new; on the second list alone it changes nothing.
+  - *TEXSYNC waits for a block transfer.* A TEXFLUSH right behind the transfer in the same list left 100 or 104 of 4,096
+    texels old in each of eight runs, all in the first 20 columns of rows 1 to 7. With a TEXSYNC before the TEXFLUSH or behind
+    it, or 256 NOPs before it, none in eight runs each.
 
 - **PSP-3000 single-case run of the `ge-rtt` probe on commit `cb3702cf` (2026-11-06)**: system software 6.61,
   ARK-5.1.0 (owner); `pspver` 6.6.0, the firmware declared to the runner. PSPLink 3.2.1, operator-declared model
@@ -4766,7 +4800,7 @@ not expected PSP values.
 | `ge-exact-filter` | `PSP-GE-EXACT-003` | `NOT_RUN` | #2808: its cells were measured by the `ge-exact-rest` launch (`PSP-GE-EXACT-006`), which runs them in one program; this case alone was not launched |
 | `ge-exact-target` | `PSP-GE-EXACT-004` | `NOT_RUN` | #2808: its cells were measured by the `ge-exact-rest` launch (`PSP-GE-EXACT-006`), which runs them in one program; this case alone was not launched |
 | `ge-exact-raster` | `PSP-GE-EXACT-005` | `NOT_RUN` | #2808: its cells were measured by the `ge-exact-rest` launch (`PSP-GE-EXACT-006`), which runs them in one program; this case alone was not launched |
-| `ge-tex-cache-2` | `PSP-GE-TEXCACHE-002` | `NOT_RUN` | #5676, #3311: how much the texture cache holds and what leaves it first, its lines in each format, the same bytes read in another format, GE contexts, and a TEXFLUSH behind a block transfer |
+| `ge-tex-cache-2` | `PSP-GE-TEXCACHE-002` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 434, game context, `f8c129fac6b0`; 215 records, all PASS; built as case 281; single launch) | #5676, #3311: how much the texture cache holds and what leaves it first, its lines in each format, the same bytes read in another format, GE contexts, and a TEXFLUSH behind a block transfer |
 | `ge-transfer-mirror` | `PSP-GE-XFER-MIRROR-001` | `MEASURED` (2026-12-09 UTC, PSP-3000, system software 6.61, boot 314, game context, `beabf427d`; 14 records, all PASS; built as case 201; single launch, not in the campaign queue) | #3578: where a GE block transfer reads and writes when its rectangle lies in or crosses the `0x04200000` and `0x04600000` VRAM views, RAM to VRAM and VRAM to RAM, after two controls that touch no VRAM |
 | `hle-thread-time-calls` | `PSP-HLE-THREAD-TIME-001` | `NOT_RUN` | #6094: `sceKernelGetThreadCurrentPriority`, `sceKernelWaitThreadEndCB` (result, rest of the timeout, who is woken, when callbacks run), `sceKernelRegisterExitCallback` (good, repeated, deleted and wrong uids; HOME is never pressed), `sceKernelDcacheWritebackInvalidateAll`, `sceKernelGetGPI` and the three libc clocks; the calls from an alarm handler, with dispatch off and with interrupts off come last. Case 240, 58 records and the done record. |
 | `hle-module-calls` | `PSP-HLE-MODULE-CALLS-001` | `NOT_RUN` | #6094: the module manager on a module of our own that has a `module_start` and a `module_stop`: `sceKernelGetModuleId`, `sceKernelGetModuleIdByAddress`, and load, start, stop and unload with options, wrong uids, wrong states and results other than 0. Case 241, 56 records and the done record. The helper module is case 242, `hle-module-calls-helper` (`probe_hle_nostart_helper.c`), beside the probe on host0. |
