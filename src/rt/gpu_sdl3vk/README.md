@@ -518,10 +518,13 @@ drivers; they do not show what an Android device does.
 
 `psp.frag` mixes the four texels itself, in whole numbers, as `ge.c` does: each row's pair at a weight in
 sixteenths, cut to 8 bits, then the two results, cut again (`bilinear_mix`, `ge_bilinear_mix`). That is what a
-PSP does (PSP-GE-EXACT-006: eight pictures of 65,536 pixels, compared by digest in `bilinear-exact`); a Vulkan
-sampler mixes all four at once and rounds as the GPU likes. It holds for every texture from the cache at the guest's own
-size, with its mip levels, and for a picture bound directly, at every render scale. Where both weights are 0, one texel is
-fetched, not four. A replacement of another size, a scaled copy and a host mip chain keep the sampler. `cfg.x` bits 3 to 7
+PSP does (PSP-GE-EXACT-006: eight pictures of 65,536 pixels, compared by digest in `bilinear-exact` at 1x); a Vulkan
+sampler mixes all four at once and rounds as the GPU likes. The rule holds for every texture from the cache at the guest's own
+size, with its mip levels, and for a picture bound directly. Above 1x each device pixel mixes by it, at its own place, so there
+is no PSP picture to equal. Where one weight is 0 two texels are fetched, where both are, one; `SR_GPU_BILINEAR_READS=4` always
+fetches four unless both are 0, for the same picture at another cost, to measure on a card. A replacement of another size, a
+scaled copy, a host mip chain and a draw under Texture filtering (`tex_af_applies`) keep the sampler, which alone can filter
+anisotropically; `gpu-ace-selftest` holds that in pixels. `cfg.x` bits 3 to 7
 carry the wrap modes, the two filters and the switch for it. Between two mip levels each level is filtered and cut first; a PSP's
 blend of two flat levels is measured, that order is not.
 

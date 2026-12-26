@@ -663,6 +663,7 @@ static int s_ready = 0;
 /* Ace Mode's anisotropy level (ace.h), read once at init: 0 in an authentic run, and when the
  * device gives none. Only then is any anisotropic sampler made. */
 static int s_ace_af = 0;
+static int s_bilinear_four_reads;   /* SR_GPU_BILINEAR_READS=4: psp.frag k_four_reads */
 static uint64_t s_cnt_af_samplers = 0;
 /* Texture scaling and the smart 2D filter (tex_scale.h), read once at init: 0 in an authentic
  * run, and then no scaled image, job or thread is ever made and no draw's filter changes. */
@@ -2530,9 +2531,10 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
     };
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;   st[0].module = k->tnl ? s_vs_tnl : s_vs; st[0].pName = "main";
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = rmw ? s_fs_rmw : s_fs; st[1].pName = "main";
-    /* psp.frag constant_id 0 k_cmask, 1 k_zfunc (-1: the pipeline tests depth), 2 k_zwrite */
-    typedef struct { int32_t cmask, zfunc; VkBool32 zwrite; } RmwConsts;
-    RmwConsts rmw_consts = { (int32_t)k->cmask, -1, VK_FALSE };
+    /* psp.frag constant_id 0 k_cmask, 1 k_zfunc (-1: the pipeline tests depth), 2 k_zwrite, which only the RMW variant
+     * has, and 3 k_four_reads */
+    typedef struct { int32_t cmask, zfunc; VkBool32 zwrite, four_reads; } RmwConsts;
+    RmwConsts rmw_consts = { (int32_t)k->cmask, -1, VK_FALSE, s_bilinear_four_reads ? VK_TRUE : VK_FALSE };
 #if SR_GPU_DSTREAD_MUTANT == 1
     rmw_consts.cmask = 0;
 #endif
@@ -2543,13 +2545,14 @@ static VkPipeline pipe_create(const PipeKey *k, int rmw) {
 #endif
         rmw_consts.zwrite = k->zwrite || SR_GPU_DSTREAD_MUTANT == 17 ? VK_TRUE : VK_FALSE;
     }
-    const VkSpecializationMapEntry rmw_entries[3] = {
+    const VkSpecializationMapEntry rmw_entries[4] = {
         { 0, (uint32_t)offsetof(RmwConsts, cmask), sizeof(int32_t) },
         { 1, (uint32_t)offsetof(RmwConsts, zfunc), sizeof(int32_t) },
         { 2, (uint32_t)offsetof(RmwConsts, zwrite), sizeof(VkBool32) },
+        { 3, (uint32_t)offsetof(RmwConsts, four_reads), sizeof(VkBool32) },
     };
-    VkSpecializationInfo rmw_spec = { 3, rmw_entries, sizeof(rmw_consts), &rmw_consts };
-    if (rmw) st[1].pSpecializationInfo = &rmw_spec;
+    VkSpecializationInfo rmw_spec = { 4, rmw_entries, sizeof(rmw_consts), &rmw_consts };
+    if (rmw || s_bilinear_four_reads) st[1].pSpecializationInfo = &rmw_spec;
 
     VkVertexInputBindingDescription bind = { 0, sizeof(GpuVert), VK_VERTEX_INPUT_RATE_VERTEX };
     VkVertexInputAttributeDescription at[5] = {
@@ -6330,14 +6333,17 @@ static int tex_make(int w, int h, uint32_t levels, uint32_t img_levels, int min_
     return 0;
 }
 
+/* Whether Texture filtering (ace.h) applies to a draw of the current state: tex_entry_set. */
+static int tex_af_applies(void) {
+    return s_ace_af && (tex_filter_variant(s_ge->tex_filter) & 2u) && !(s_ge->vtype & (1u << 23));
+}
 /* The set a draw binds for cache entry `e`. Ace Mode's texture filtering (ace.h) applies to a
  * draw that minifies linearly and is transformed: through-mode draws (HUDs, menus, text) and
  * nearest-filtered textures keep the guest's sampling exactly, and render targets and the
  * snapshot never come here. The anisotropic pair is made the first time it is needed; if it
  * cannot be, the draw keeps the plain set. */
 static VkDescriptorSet tex_entry_set(TexEnt *e) {
-    if (!s_ace_af) return e->set;
-    if (!(tex_filter_variant(s_ge->tex_filter) & 2u) || (s_ge->vtype & (1u << 23))) return e->set;
+    if (!tex_af_applies()) return e->set;
     if (!e->set_af) {
         VkSamplerCreateInfo sci;
         tex_sampler_info(1, (tex_filter_variant(s_ge->tex_filter) & 1u) != 0,
@@ -7802,7 +7808,7 @@ static VkDescriptorSet tex_bind_set(TexEnt *e, uint32_t levels) {
     if (!xs_enabled() || color_test_active(s_ge) || !tex_xs_bindable(e) || !tex_xs_eligible(e, levels))
         return tex_hm_or_entry_set(e);
     VkDescriptorSet set = e->xs.set;
-    if (s_ace_af && (tex_filter_variant(s_ge->tex_filter) & 2u) && !(s_ge->vtype & (1u << 23))) {
+    if (tex_af_applies()) {
         /* Ace Mode's texture filtering applies to the copy as tex_entry_set applies it. */
         if (!e->xs.set_af) {
             VkSamplerCreateInfo sci;
@@ -8818,8 +8824,9 @@ static void build_state(int persp, int sprite, Batch *b) {
         b->pc.texsize[0] = (float)g->tex_w;
         b->pc.texsize[1] = (float)g->tex_h;
         /* The level of detail, in psp.frag for every mode (#1373), which filters the levels itself. Such a state
-         * always samples a cached chain: a render target bound directly has no levels. */
-        if (ge_tex_mip_active(g)) {
+         * always samples a cached chain: a render target bound directly has no levels. With Texture filtering the
+         * constant mode stays on the sampler, which holds its level: an explicit level takes no anisotropy. */
+        if (ge_tex_mip_active(g) && (tex_lod_per_fragment(g->tex_level_mode) || !tex_af_applies())) {
             flags |= F_LODFRAG;
             lodcfg = (g->tex_level_mode == 2u ? 1u : 0u) | (tex_lod_per_fragment(g->tex_level_mode) ? 0u : 64u) | (((g->tex_filter >> 1) & 1u) << 1) |
                      ((g->tex_max_level & 7u) << 2);
@@ -9067,9 +9074,10 @@ static void build_state(int persp, int sprite, Batch *b) {
         if (sr_perf_enabled) sr_perf_ge_event(SR_PERF_GE_SNAPSHOT_REQUEST, 1);
     }
     /* A texture from the cache: psp.frag's exact filter wraps or clamps and picks the filter itself (exact_level).
-     * A direct bind has its texture's size in texenv.a, and its bits elsewhere. */
+     * A direct bind has its texture's size in texenv.a, and its bits elsewhere. Texture filtering (tex_entry_set) is the
+     * sampler's work, so such a draw keeps the sampler. */
     uint32_t exact = 0u;
-    if (textured && ((flags & F_LODFRAG) || b->pc.texenv[3] == 0.0f))
+    if (textured && !tex_af_applies() && ((flags & F_LODFRAG) || b->pc.texenv[3] == 0.0f))
         exact = 1u << 7 | (g->tex_wrap & 1u) << 3 | ((g->tex_wrap >> 8) & 1u) << 4 | (g->tex_filter & 1u) << 5 |
                 ((g->tex_filter >> 8) & 1u) << 6;
     b->pc.cfg[0] = (int32_t)((g->tex_func & 7) | (pal_shift << 3) | exact | ((uint32_t)flags << 8));
@@ -12088,6 +12096,8 @@ static int gegpu_init_parts(void) {
         const char *shadow_disable = getenv("SR_GPU_TEX_SHADOW_DISABLE");
         s_tex_shadow_enabled = !(shadow_disable && shadow_disable[0] &&
                                  strcmp(shadow_disable, "0") != 0);
+        const char *reads = getenv("SR_GPU_BILINEAR_READS");
+        s_bilinear_four_reads = reads && strcmp(reads, "4") == 0;
         const char *readback_full = getenv("SR_GPU_READBACK_FULL");
         s_readback_full = readback_full && readback_full[0] && strcmp(readback_full, "0") != 0;
         const char *sync = getenv("SR_GPU_SYNC_SUBMIT");

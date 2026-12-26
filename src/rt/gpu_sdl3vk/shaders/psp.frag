@@ -96,6 +96,10 @@ layout(set = 2, binding = 0) uniform sampler2D u_dst;
  * 8388608 (bit 23) host mip chain (ge_gpu.c tex_hm_applies, tex_mips.h; an Enhanced run with
  * mips=on only): the bound texture has levels the host built from the game's one, and is
  * sampled with the level-0 texel coordinate's own gradients per device pixel. */
+/* 1: a bilinear mix always reads its four texels; 0: two where one direction has weight 0. The same picture, another cost
+ * (SR_GPU_BILINEAR_READS=4, to measure both on a card). */
+layout(constant_id = 3) const bool k_four_reads = false;
+
 layout(push_constant) uniform PC {
     ivec4 cfg;      /* x = texfunc | flags<<8; for a texture from the cache also U clamp<<3 | V clamp<<4 |
                        minified linear<<5 | magnified linear<<6 | 1<<7 (exact_level); y = alpha test (func|ref<<8|mask<<16),
@@ -235,8 +239,15 @@ ivec4 ct_bilinear(vec2 uv, ivec2 sz, bvec2 cm, ivec2 off, int sc, ivec2 lim, int
     ivec4 t = ct_fetch(p.x, p.y, level);
     if (f == ivec2(0)) return t;             /* one texel to one pixel: most 2D art and text */
     ivec2 n = ct_place(i0 + ivec2(1), sz, cm, off, sc, lim);
+    /* One direction alone: two texels give the same number, as (a * 16) >> 4 is a. */
+    if (!k_four_reads && f.y == 0) return (t * (16 - f.x) + ct_fetch(n.x, p.y, level) * f.x) >> 4;
+    if (!k_four_reads && f.x == 0) return (t * (16 - f.y) + ct_fetch(p.x, n.y, level) * f.y) >> 4;
     return bilinear_mix(t, ct_fetch(n.x, p.y, level), ct_fetch(p.x, n.y, level), ct_fetch(n.x, n.y, level), f);
 }
+
+/* A texel to a pixel is magnified, as in ge.c. The derivatives of a 1:1 draw can land a last bit above 1, and single pixels would
+ * then take the other filter. */
+const float k_minified = 1.0 + 1.0 / 4096.0;
 
 /* Level `level` of a texture from the cache at the level-0 coordinate `uv`, as ge.c sample_level_f
  * reads it. Each level halves the one above, so scaling the coordinate is exact. */
@@ -339,7 +350,7 @@ void main() {
                 vec2 fdx = (duv_dx - u0 * drw_dx) / rw, fdy = (duv_dy - u0 * drw_dy) / rw;
                 rtt_gdx = fdx / (lod_scale * pc.texsize.xy);
                 rtt_gdy = fdy / (lod_scale * pc.texsize.xy);
-                bool minify = max(dot(fdx, fdx), dot(fdy, fdy)) > 1.0;
+                bool minify = max(dot(fdx, fdx), dot(fdy, fdy)) > k_minified;
                 bool linear = (flags & 64) == 0 && ((pc.cfg.y >> (minify ? 26 : 27)) & 1) != 0;
                 bool mixed = (flags & 64) == 0 && (((pc.cfg.y >> 26) ^ (pc.cfg.y >> 27)) & 1) != 0;
                 float sc = lod_scale;
@@ -426,7 +437,7 @@ void main() {
                     vec2 u0 = v_uv / rw;
                     float per = rw * lod_scale;
                     vec2 fdx = (duv_dx - u0 * drw_dx) / per, fdy = (duv_dy - u0 * drw_dy) / per;
-                    linear = (max(dot(fdx, fdx), dot(fdy, fdy)) > 1.0) == (two == 1);
+                    linear = (max(dot(fdx, fdx), dot(fdy, fdy)) > k_minified) == (two == 1);
                 }
                 t = vec4(exact_level(uv_raw, 0, linear));
             } else if (v_uvbox.x <= v_uvbox.z || v_uvbox.y <= v_uvbox.w) {
