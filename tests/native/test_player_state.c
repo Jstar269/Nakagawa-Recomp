@@ -32971,6 +32971,36 @@ static bool test_android_file_counted_unpack(const char *file_path, const char *
     return nk_title_manifest_unpack_android_file(file_path, disc_id, inbox, stamp, error, error_size);
 }
 
+/* The Retroid run: an add that was stopped with the app left its copy of the picked file, 17 to
+   61 MB, until the next file was added. The start deletes it, and nothing beside it; a copy that an
+   add still uses stays. Failing before: it stayed. */
+static void test_android_file_copy_is_cleared_at_start(void) {
+    static const char *const names[] = {".picked.nkandroid.tmp", "picked.nkandroid"};
+    char dir[NK_MAX_PATH], left[NK_MAX_PATH], beside[NK_MAX_PATH], lock_path[NK_MAX_PATH];
+    NkFileLock lock;
+    assert(player_stage_android_file_inbox(dir, sizeof(dir)) && nk_platform_mkdir_p(dir));
+    test_content_uri_path(beside, dir, "keep");
+    assert(nk_platform_mkdir_p(beside));
+    test_content_uri_path(beside, beside, "keep.txt");
+    write_text_file(beside, "a folder is nobody's copy");
+    test_content_uri_path(lock_path, dir, ".import.lock");
+    for (size_t i = 0u; i < sizeof(names) / sizeof(names[0]); ++i) {
+        test_content_uri_path(left, dir, names[i]);
+        write_text_file(left, "part of a picked file");
+#ifndef _WIN32
+        assert(nk_platform_file_lock_acquire(&lock, lock_path, 0u));
+        assert(player_stage_recover_imports(NULL) && nk_platform_file_exists(left));
+        nk_platform_file_lock_release(&lock);
+#else
+        (void)lock;
+#endif
+        assert(player_stage_recover_imports(NULL) && nk_platform_path_missing(left));
+        assert(nk_platform_file_exists(beside));
+    }
+    assert(nk_platform_remove_tree(dir, NULL));
+    assert(player_stage_recover_imports(NULL)); /* no folder: nothing to do */
+}
+
 /* #5336: the disc the player just added, picked again as the exported file. The real unpacker is
  * behind the job, as in main.c. Failing before: "This is not an exported game file from
  * Nakagawa.", with no word on what it is or what to do next. */
@@ -46928,6 +46958,7 @@ int main(int argc, char **argv) {
     test_replaced_pick_again_card_opens_no_picker();
     test_missing_file_to_add_says_so();
     test_android_file_job();
+    test_android_file_copy_is_cleared_at_start();
     test_disc_copy_line_and_place();
     test_android_file_job_refuses_a_disc();
     assert(test_content_uri_import_verified(NULL));

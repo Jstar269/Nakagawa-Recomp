@@ -173,6 +173,9 @@ bool player_stage_recover_imports(const char *library_path);
  * checked before it moves to its game's folder. player_stage_recover_imports empties it, so a copy
  * a killed app left there does not stay. */
 bool player_stage_program_inbox(char *out, size_t out_size);
+/* <app data>/imports/android-file: the same for a picked .nkandroid file, on its way to the package
+ * inbox. */
+bool player_stage_android_file_inbox(char *out, size_t out_size);
 /* Whether something other than the library still names the import at path. */
 typedef bool (*PlayerStageImportWantedFn)(void *ctx, const char *path);
 /* Delete each import, by the rule of player_stage_path_is_imported_disc, that neither the library

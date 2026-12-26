@@ -1320,8 +1320,6 @@ static void android_file_refused(PlayerApp *app, const char *sentence) {
 
 /* The picked document, for the game the page asked for (app->android_file.disc_id). */
 static void android_file_start(PlayerApp *app, const char *uri) {
-    char root[NK_MAX_PATH];
-    const char sep = nk_platform_path_separator();
     const char *inbox = nk_platform_android_package_inbox();
     if (!inbox) inbox = player_ui_test_package_inbox();
     if (s_android_file || app->android_file.busy) return;
@@ -1334,9 +1332,7 @@ static void android_file_start(PlayerApp *app, const char *uri) {
         android_file_refused(app, NK_UI_STR(ANDROID_FILE_NO_MEMORY));
         return;
     }
-    int n = nk_platform_get_app_data_dir(root, sizeof(root))
-        ? snprintf(work->dir, sizeof(work->dir), "%s%cimports%candroid-file", root, sep, sep) : -1;
-    if (n <= 0 || (size_t)n >= sizeof(work->dir) ||
+    if (!player_stage_android_file_inbox(work->dir, sizeof(work->dir)) ||
         strlen(inbox) >= sizeof(work->inbox) || strlen(uri) >= sizeof(work->uri)) {
         free(work);
         android_file_refused(app, NK_UI_STR(ANDROID_FILE_NO_FOLDER));

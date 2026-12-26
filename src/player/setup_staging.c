@@ -2274,22 +2274,37 @@ static bool stage_import_directory_owned(const char *dir) {
            nk_platform_compare_file_names(expected, real_dir) == 0;
 }
 
-bool player_stage_program_inbox(char *out, size_t out_size) {
+static bool stage_import_inbox_path(const char *name, char *out, size_t out_size) {
     char root[NK_MAX_PATH], imports[NK_MAX_PATH];
     return nk_platform_get_app_data_dir(root, sizeof(root)) &&
            stage_title_join(imports, sizeof(imports), root, "imports") &&
-           stage_title_join(out, out_size, imports, "program-files");
+           stage_title_join(out, out_size, imports, name);
 }
 
-static void stage_import_empty_program_inbox(void) {
-    char dir[NK_MAX_PATH], lock_path[NK_MAX_PATH];
+bool player_stage_program_inbox(char *out, size_t out_size) {
+    return stage_import_inbox_path("program-files", out, out_size);
+}
+
+bool player_stage_android_file_inbox(char *out, size_t out_size) {
+    return stage_import_inbox_path("android-file", out, out_size);
+}
+
+/* Deletes the files of a folder that holds only copies on their way, unless an import uses it. */
+static void stage_import_empty_inbox(const char *dir) {
+    char lock_path[NK_MAX_PATH];
     PlayerStageLock lock;
-    if (!player_stage_program_inbox(dir, sizeof(dir)) || nk_platform_path_missing(dir) ||
+    if (nk_platform_path_missing(dir) ||
         !stage_title_join(lock_path, sizeof(lock_path), dir, ".import.lock") ||
         stage_lock_acquire(dir, lock_path, &lock) != 1) return;
     StageImportSweep sweep = { dir, true };
     (void)nk_platform_list_dir(dir, stage_import_sweep_entry, &sweep);
     stage_lock_release(&lock);
+}
+
+static void stage_import_empty_inboxes(void) {
+    char dir[NK_MAX_PATH];
+    if (player_stage_program_inbox(dir, sizeof(dir))) stage_import_empty_inbox(dir);
+    if (player_stage_android_file_inbox(dir, sizeof(dir))) stage_import_empty_inbox(dir);
 }
 
 /* Lock the player's own imports folder: 1 when locked, 0 when another import holds it, -1 when it
@@ -2310,7 +2325,7 @@ bool player_stage_recover_imports(const char *library_path) {
     PlayerStageLock lock;
     int acquired = stage_import_lock_folder(dir, lock_path, &lock);
     /* The folder is the player's own. The program files' inbox in it has a lock of its own. */
-    if (acquired == 0 || acquired == 1) stage_import_empty_program_inbox();
+    if (acquired == 0 || acquired == 1) stage_import_empty_inboxes();
     if (acquired != 1) return acquired >= 0; /* The live importer owns recovery. */
     bool ok = stage_import_recover_locked(dir, library_path);
     if (ok) (void)stage_import_clean_locked(dir, library_path, NULL, NULL);
