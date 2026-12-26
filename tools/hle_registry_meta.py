@@ -2978,7 +2978,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "uOFW src/kd/modulemgr/loadModule.c (the path is opened in the caller's context, then the device is asked whether a module may load)",
             "tests/native/hle_thread_selftest.c:test_guest_module_load_binding",
         ],
-        "limitation": "a file that opens and is declared or host-served answers a module UID; a path that opens nothing, an unknown device, partition 9 and position 9 are refused as measured; an undeclared module is served by the host or named, not executed, and its file is not read, so one that is empty, cut off or no module loads here where the PSP recorded 0x80020130 and 0x80020148; the refusal to load from the Memory Stick in a disc game is not measured",
+        "limitation": "a file that opens and is declared or host-served answers a module UID; a path that opens nothing, an unknown device, partition 9 and position 9 are refused as measured; an undeclared module is served by the host or named, not executed, and its file is not read, so one that is empty, cut off or no module loads here where the PSP recorded 0x80020130 and 0x80020148; an option of another size than 20 is refused with SDK 6.06, as measured, and loads with a line below it, which is not measured; the refusal to load from the Memory Stick in a disc game is not measured",
     },
     "h_StartModule": {
         "status": "partial",

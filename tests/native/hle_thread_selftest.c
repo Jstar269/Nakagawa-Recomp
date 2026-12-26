@@ -4399,12 +4399,32 @@ static void test_runtime_placed_modules(void) {
         MEM_W8(RT_OPTION_ADDR + 16u, 0u);
         for (uint32_t size = 0u; size <= 20u; size += 4u) {
             MEM_W32(RT_OPTION_ADDR + 0u, size);
+            rt_capture_begin();
             const uint32_t loaded = rt_load(alpha_guest, RT_OPTION_ADDR);
-            expect(size == 20u ? (loaded & 0x80000000u) == 0u &&
+            out = rt_capture_end();
+            const int named = strstr(out, "PRX_MODULE_OPTION_SIZE: load option") != NULL &&
+                              strstr(out, "SDK version 0x06060010: refused") != NULL;
+            expect(size == 20u ? (loaded & 0x80000000u) == 0u && !named &&
                                      rt_lifecycle(sr_hle_test_unload_module, loaded, 0u, 0u, 0u) == loaded
-                               : loaded == 0x800201bcu,
-                   "runtime placement: with SDK 6.06 a load option's size other than 20 is ILLEGAL_SIZE");
+                               : loaded == 0x800201bcu && named,
+                   "runtime placement: with SDK 6.06 a load option's size other than 20 is ILLEGAL_SIZE, and named");
         }
+        /* Below 6.06 nobody asked a PSP: it loads, and a line says so. */
+        static const uint32_t k_below[] = {0x02070010u, 0x02080010u, 0x05000010u, 0x06050010u};
+        for (size_t i = 0; i < sizeof(k_below) / sizeof(k_below[0]); ++i) {
+            for (uint32_t size = 0u; size <= 16u; size += 16u) {
+                g_sdk_version = k_below[i];
+                MEM_W32(RT_OPTION_ADDR + 0u, size);
+                rt_capture_begin();
+                const uint32_t loaded = rt_load(alpha_guest, RT_OPTION_ADDR);
+                out = rt_capture_end();
+                expect((loaded & 0x80000000u) == 0u && strstr(out, "PRX_MODULE_OPTION_SIZE: load option") != NULL &&
+                           strstr(out, ": taken") != NULL &&
+                           rt_lifecycle(sr_hle_test_unload_module, loaded, 0u, 0u, 0u) == loaded,
+                       "runtime placement: below SDK 6.06 a load option of another size loads, with a line");
+            }
+        }
+        MEM_W32(RT_OPTION_ADDR + 0u, 20u);
         g_sdk_version = saved_sdk;
     }
     MEM_W8(RT_OPTION_ADDR + 16u, 9u);

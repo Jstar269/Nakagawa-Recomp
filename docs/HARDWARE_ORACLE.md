@@ -2487,7 +2487,9 @@ One console is one data point; see §11. Nothing here closes issue #70
   | load of a missing file or folder, an empty path, a path with no device; an unknown device | `0x80010002`; `0x80020321` |
   | load of a file of 64 bytes `0x4e`; of an empty file | `0x80020148`; `0x80020130` |
 
-  With SDK 6.06 declared every other code of case 241 is the same.
+  With SDK 6.06 declared every other code of case 241 is the same. Between no version and 6.06 nothing is measured: the
+  runtime loads with an option of another size below 6.06 and refuses a start option from 2.08 on (uOFW), and names both
+  on stderr.
 
   Not modelled: the last row of the table, and the cut-off files of case 243. The runtime doesn't read a file the title's manifest
   does not declare: such a module is served by the host, whatever the file holds.

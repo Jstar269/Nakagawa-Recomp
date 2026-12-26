@@ -365,6 +365,12 @@ static void module_option_note(const char *what, uint32_t value) {
                 what, (unsigned)value);
 }
 
+/* A load or start option whose size is not the structure's 20 bytes. */
+static void module_option_size_note(const char *kind, uint32_t size, uint32_t sdk, int refused) {
+    fprintf(stderr, "PRX_MODULE_OPTION_SIZE: %s option of size %u, not 20, with SDK version 0x%08x: %s\n", kind,
+            (unsigned)size, (unsigned)sdk, refused ? "refused with 0x800201bc" : "taken");
+}
+
 /* Apply a SceKernelSMOption {size, mpIdStack, stackSize, priority, attribute}, as the module
  * manager reads it (uOFW src/kd/modulemgr/loadModuleChecks_inline.h, _checkSMOptionConditions,
  * and modulemgr.c, _StopModule and _PrologueModule): a size from SDK 2.08 on, legal attributes,
@@ -376,8 +382,10 @@ static uint32_t read_module_sm_option(uint32_t option, ModuleEntryThread *thread
     if (!option) return 0u;
     if (!sr_guest_span_readable(option, MODULE_SM_OPTION_SIZE)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if ((sr_sdkver_get(&g_sdk_version) & 0xffff0000u) >= 0x02080000u &&
-        MEM_R32(option) != MODULE_SM_OPTION_SIZE)
+        MEM_R32(option) != MODULE_SM_OPTION_SIZE) {
+        module_option_size_note(k->kind, MEM_R32(option), sr_sdkver_get(&g_sdk_version), 1);
         return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
+    }
     const uint32_t mpid = MEM_R32(option + 4u), stack_size = MEM_R32(option + 8u);
     const uint32_t priority = MEM_R32(option + 12u), attr = MEM_R32(option + 16u);
     if (attr & ~MODULE_SM_LEGAL_ATTR) return 0x80020001u; /* SCE_KERNEL_ERROR_ERROR */
@@ -1282,10 +1290,15 @@ static uint32_t read_guest_module_option(uint32_t option, GuestModuleLoadOption 
     if (!sr_guest_span_readable(option, 4u)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     uint32_t declared = MEM_R32(option);
     /* A wrong size is refused with SDK 6.06 declared and taken with no SDK version
-     * (PSP-HLE-MODULE-CALLS-003 and -001 mc-load-opt-size-0, -16). The version from which on it is
-     * refused is not measured: the one that the start option has. */
-    if ((sr_sdkver_get(&g_sdk_version) & 0xffff0000u) >= 0x02080000u && declared != GUEST_MODULE_OPTION_BYTES)
-        return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
+     * (PSP-HLE-MODULE-CALLS-003 and -001 mc-load-opt-size-0, -16). From which version on a PSP refuses it is
+     * not measured. Below 6.06 it loads, with a line: a game that was sold works on a PSP, so a refusal that
+     * the PSP does not have would break it. */
+    if (declared != GUEST_MODULE_OPTION_BYTES) {
+        const uint32_t sdk = sr_sdkver_get(&g_sdk_version);
+        const int refused = (sdk & 0xffff0000u) >= 0x06060000u;
+        module_option_size_note("load", declared, sdk, refused);
+        if (refused) return SCE_KERNEL_ERROR_ILLEGAL_SIZE;
+    }
     uint32_t span = declared < GUEST_MODULE_OPTION_BYTES ? declared : GUEST_MODULE_OPTION_BYTES;
     if (span > 4u && !sr_guest_span_readable(option, span)) return SCE_KERNEL_ERROR_ILLEGAL_ADDR;
     if (span >= 8u) out->mpidtext = MEM_R32(option + 4u);
