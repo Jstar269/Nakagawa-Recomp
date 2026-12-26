@@ -12358,6 +12358,28 @@
       }
     },
     {
+      "path": "tests/fixtures/homebrew_corpus/sdl-rect/Makefile",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "homebrew_corpus_sdl_rect_5678_20261225",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tests/fixtures/homebrew_corpus/sdl-rect/main.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "homebrew_corpus_sdl_rect_5678_20261225",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "tests/fixtures/homebrew_view/Makefile",
       "classification": "project_authored_attested",
       "evidence": {
