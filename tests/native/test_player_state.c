@@ -19925,7 +19925,7 @@ static void held_saves_make(StickFixture *s, const char *disc, size_t count) {
     s_held.count = count;
     for (size_t i = 0u; i < count; ++i) {
         snprintf(s_held.names[i], sizeof(s_held.names[i]), "%sDATA%02u", disc, (unsigned)i);
-        snprintf(file, sizeof(file), "PSP/SAVEDATA/%s/DATA.BIN", s_held.names[i]);
+        snprintf(file, sizeof(file), "PSP/SAVEDATA/%.63s/DATA.BIN", s_held.names[i]);
         stick_test_file(s->paths.stick, file, s_held.names[i]);
     }
 }
@@ -19935,7 +19935,7 @@ static size_t held_saves_in_place(const StickFixture *s) {
     char file[96];
     size_t whole = 0u;
     for (size_t i = 0u; i < s_held.count; ++i) {
-        snprintf(file, sizeof(file), "PSP/SAVEDATA/%s/DATA.BIN", s_held.names[i]);
+        snprintf(file, sizeof(file), "PSP/SAVEDATA/%.63s/DATA.BIN", s_held.names[i]);
         whole += stick_test_has_text(s->paths.stick, file, s_held.names[i]) ? 1u : 0u;
     }
     return whole;
@@ -36854,7 +36854,7 @@ static void test_older_saves_found_after_the_window(void) {
         older_saves_many_slot(slots[i], i);
         inputs[i].slot = inputs[i].disc_id = slots[i];
         stick_test_path(folder, sizeof(folder), saves, slots[i]);
-        snprintf(file, sizeof(file), "PSP/SAVEDATA/%sDATA00/DATA.BIN", slots[i]);
+        snprintf(file, sizeof(file), "PSP/SAVEDATA/%.15sDATA00/DATA.BIN", slots[i]);
         stick_test_file(folder, file, "moved save");
     }
     assert(nk_memstick_plan_legacy(saves, inputs, OLDER_SAVES_MANY, NULL, 0u, &plan));
@@ -36871,7 +36871,7 @@ static void test_older_saves_found_after_the_window(void) {
     nk_memstick_layout_free(&layout);
     for (int i = 0; i < OLDER_SAVES_MANY; ++i) {
         stick_test_path(folder, sizeof(folder), saves, slots[i]);
-        snprintf(file, sizeof(file), "PSP/SAVEDATA/%sDATA01/DATA.BIN", slots[i]);
+        snprintf(file, sizeof(file), "PSP/SAVEDATA/%.15sDATA01/DATA.BIN", slots[i]);
         memstick_aged_file(&late[i], folder, file, "older player's progress", saved);
     }
 

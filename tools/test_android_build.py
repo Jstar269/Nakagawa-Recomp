@@ -2541,6 +2541,11 @@ static void player_ui_saves_reload(PlayerUiNk *player, const PlayerApp *app, int
     (void)index;
 }
 
+/* No scenario starts the search for older saves, so there is none to stop. */
+void player_ui_nk_stop_older_saves(PlayerUiNk *player) {
+    (void)player;
+}
+
 /* From here the units are the Android build's. */
 #define __ANDROID__ 1
 #define nk_platform_host_kind() NK_HOST_ANDROID
