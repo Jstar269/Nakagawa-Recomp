@@ -358,6 +358,13 @@ static const ModuleEntryKind k_module_stop_entry = {
 #define MODULE_MGR_ILLEGAL_ADDR 0x800200d3u
 #define GUEST_MODULE_PARTITION_LAST 6u
 
+/* Only 9 was measured for a partition or a position that does not exist; any other says so. */
+static void module_option_note(const char *what, uint32_t value) {
+    if (value != 9u)
+        fprintf(stderr, "PRX_MODULE_OPTION_UNMEASURED: %s %u is refused as 9 is, which a PSP was asked for\n",
+                what, (unsigned)value);
+}
+
 /* Apply a SceKernelSMOption {size, mpIdStack, stackSize, priority, attribute}, as the module
  * manager reads it (uOFW src/kd/modulemgr/loadModuleChecks_inline.h, _checkSMOptionConditions,
  * and modulemgr.c, _StopModule and _PrologueModule): a size from SDK 2.08 on, legal attributes,
@@ -374,8 +381,10 @@ static uint32_t read_module_sm_option(uint32_t option, ModuleEntryThread *thread
     const uint32_t mpid = MEM_R32(option + 4u), stack_size = MEM_R32(option + 8u);
     const uint32_t priority = MEM_R32(option + 12u), attr = MEM_R32(option + 16u);
     if (attr & ~MODULE_SM_LEGAL_ATTR) return 0x80020001u; /* SCE_KERNEL_ERROR_ERROR */
-    if (mpid > GUEST_MODULE_PARTITION_LAST) /* PSP-HLE-MODULE-CALLS-001 mc-start-opt-partition-9 */
+    if (mpid > GUEST_MODULE_PARTITION_LAST) { /* PSP-HLE-MODULE-CALLS-001 mc-start-opt-partition-9 */
+        module_option_note("partition", mpid);
         return SCE_KERNEL_ERROR_PARTITION_MISMATCH;
+    }
     if (mpid != 0u && mpid != GUEST_MODULE_PARTITION_USER) {
         fprintf(stderr, "SEMANTIC_BOUNDARY: MODULE_%s_PARTITION_UNSUPPORTED: %s thread stack "
                         "in partition %u; only the user partition is modelled; refusing\n",
@@ -1366,9 +1375,14 @@ static uint32_t load_guest_placed_module(const char *file, int required, uint32_
     if (error) return error;
     /* A partition and a position that do not exist (PSP-HLE-MODULE-CALLS-001 mc-load-opt-partition-9,
      * mc-load-opt-position-9). */
-    if (opt.mpidtext > GUEST_MODULE_PARTITION_LAST || opt.mpiddata > GUEST_MODULE_PARTITION_LAST)
+    if (opt.mpidtext > GUEST_MODULE_PARTITION_LAST || opt.mpiddata > GUEST_MODULE_PARTITION_LAST) {
+        module_option_note("partition", opt.mpidtext > GUEST_MODULE_PARTITION_LAST ? opt.mpidtext : opt.mpiddata);
         return SCE_KERNEL_ERROR_PARTITION_MISMATCH;
-    if (opt.position > GUEST_MODULE_POSITION_LAST) return 0x800200d8u; /* ILLEGAL_MEMBLOCKTYPE */
+    }
+    if (opt.position > GUEST_MODULE_POSITION_LAST) {
+        module_option_note("position", opt.position);
+        return 0x800200d8u; /* ILLEGAL_MEMBLOCKTYPE */
+    }
     if ((opt.mpidtext && opt.mpidtext != GUEST_MODULE_PARTITION_USER) ||
         (opt.mpiddata && opt.mpiddata != GUEST_MODULE_PARTITION_USER)) {
         snprintf(detail, sizeof(detail), "requested partitions text=%u data=%u; only the user "

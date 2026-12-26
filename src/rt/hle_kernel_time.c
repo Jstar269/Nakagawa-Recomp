@@ -402,17 +402,21 @@ static uint32_t h_LibcTime(CpuState *s) {
 static uint32_t h_LibcClock(CpuState *s) { (void)s; return (uint32_t)rtc_now_tick(); }
 /* Fill a struct timeval {sec, usec} and struct timezone {minuteswest,dsttime}. The seconds are those since
  * midnight UTC, not since 1970, and the timezone record is 0, 0 on a console whose local clock is five
- * hours behind UTC (PSP-HLE-THREAD-TIME-001 and -002 tt-libc-time, tt-libc-second). Both spans are
- * preflighted before any write; the refusal is unmeasured. */
+ * hours behind UTC (PSP-HLE-THREAD-TIME-001 and -002 tt-libc-time, tt-libc-second).
+ * Both runs were on one day, so what a PSP does at the next midnight is not known. Here the seconds count on
+ * from the midnight before the program started: after a jump from 86399 to 0, a game that waits for a
+ * difference would wait for a day.
+ * Both spans are preflighted before any write; the refusal is unmeasured. */
 static uint32_t h_LibcGettimeofday(CpuState *s) {
     (void)s;
     if (A0 && !sr_guest_span_writable(A0, 8u)) return RTC_ILLEGAL_ADDR;
     if (A1 && !sr_guest_span_writable(A1, 8u)) return RTC_ILLEGAL_ADDR;
     uint64_t tick = rtc_now_tick();
-    uint64_t unix_usec = tick >= RTC_UNIX_EPOCH_TICK ? tick - RTC_UNIX_EPOCH_TICK : 0u;
+    const uint64_t midnight = rtc_start_midnight_tick();
+    const uint64_t usec = tick >= midnight ? tick - midnight : 0u;
     if (A0) {
-        MEM_W32(A0, (uint32_t)(unix_usec / 1000000u % 86400u));
-        MEM_W32(A0 + 4u, (uint32_t)(unix_usec % 1000000u));
+        MEM_W32(A0, (uint32_t)(usec / 1000000u));
+        MEM_W32(A0 + 4u, (uint32_t)(usec % 1000000u));
     }
     if (A1) {
         MEM_W32(A1, 0u);

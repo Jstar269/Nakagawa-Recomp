@@ -2471,6 +2471,8 @@ One console is one data point; see §11. Nothing here closes issue #70
   The libc clocks, in both runs: `sceKernelLibcClock` is the low word of `sceRtcGetCurrentTick`; `sceKernelLibcTime` is
   the seconds since 1970 in UTC; `sceKernelLibcGettimeofday` gives the seconds since midnight UTC (`0x544f`, where the
   time was `0x6b2f57cf`) and a timezone record of 0 and 0, although the console's local time is five hours behind UTC.
+  Both runs were on one UTC day, 26 December, about 6 minutes apart: what the seconds do at the next midnight is not
+  measured. The runtime counts on from the midnight before the program started, without a jump.
 
   Modules, beyond what the entries around this one have:
 

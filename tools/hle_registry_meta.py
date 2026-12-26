@@ -3687,7 +3687,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_time_domains_are_coherent",
             "tests/native/hle_thread_selftest.c:test_bulk_clock_reads_are_side_effect_free",
         ],
-        "limitation": "the seconds since midnight UTC and a timezone record of 0, 0, as measured on a console five hours behind UTC; a console with daylight saving time set and the refusal of an unwritable span are not measured",
+        "limitation": "the seconds since midnight UTC and a timezone record of 0, 0, as measured on a console five hours behind UTC; both runs were on one day, and at the next midnight the seconds count on here, which is not measured; a console with daylight saving time set and the refusal of an unwritable span are not measured",
     },
     # Interrupt-enable predicate: returns 1 when the CPU interrupt state is enabled. The selftest
     # reads it before and after SuspendIntr/ResumeIntr in the production scheduler path.

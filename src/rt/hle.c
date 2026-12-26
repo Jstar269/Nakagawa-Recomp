@@ -3740,6 +3740,7 @@ int64_t psp_profile_local_offset_minutes(int32_t *zone_out, uint32_t *daylight_o
 static uint64_t s_rtc_epoch_tick;
 static uint64_t s_rtc_last_tick;
 static int s_rtc_epoch_initialized;
+static uint64_t s_rtc_start_midnight; /* 00:00 UTC of the day on which the program started */
 
 #ifdef SR_HLE_THREAD_SELFTEST
 /* White-box fixture hook: forget the host-sampled RTC epoch so a test can
@@ -3750,6 +3751,19 @@ void sr_hle_test_reset_rtc_epoch(void) {
     s_rtc_epoch_tick = 0;
     s_rtc_last_tick = 0;
     s_rtc_epoch_initialized = 0;
+}
+#endif
+
+/* The calendar for a program that started at `started`. */
+static void rtc_start_at(uint64_t started, uint64_t epoch_tick) {
+    s_rtc_epoch_tick = epoch_tick;
+    s_rtc_start_midnight = started - started % 86400000000ull;
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+void sr_hle_test_start_rtc_at(uint64_t started) {
+    rtc_start_at(started, started);
+    s_rtc_last_tick = 0;
+    s_rtc_epoch_initialized = 1;
 }
 #endif
 
@@ -3766,7 +3780,9 @@ uint64_t rtc_now_tick(void) {
         if (sched_clock_deterministic())
             host_tick = RTC_UNIX_EPOCH_TICK + 1325376000ull * 1000000ull;   /* 2012-01-01 00:00:00 UTC */
         uint64_t elapsed = now_usec();
-        s_rtc_epoch_tick = host_tick >= elapsed ? host_tick - elapsed : 0u;
+        const uint64_t epoch_tick = host_tick >= elapsed ? host_tick - elapsed : 0u;
+        /* The fixed date is that of the first read, whenever that comes. */
+        rtc_start_at(sched_clock_deterministic() ? host_tick : epoch_tick, epoch_tick);
         s_rtc_last_tick = host_tick;
         s_rtc_epoch_initialized = 1;
     }
@@ -3776,6 +3792,11 @@ uint64_t rtc_now_tick(void) {
     if (tick < s_rtc_last_tick) tick = s_rtc_last_tick;
     s_rtc_last_tick = tick;
     return tick;
+}
+
+uint64_t rtc_start_midnight_tick(void) {
+    (void)rtc_now_tick(); /* the first read sets it */
+    return s_rtc_start_midnight;
 }
 
 /* ---- IoFileMgrForUser: file IO from the game ISO (src/rt/iso.c) ---- */

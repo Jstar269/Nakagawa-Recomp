@@ -1448,6 +1448,7 @@ void dialog_lock(void);
 void dialog_unlock(void);
 extern int s_utility_slot;
 uint64_t rtc_now_tick(void);
+uint64_t rtc_start_midnight_tick(void);
 int64_t psp_profile_local_offset_minutes(int32_t *zone_out, uint32_t *daylight_out);
 extern int s_dlg_status;
 extern uint32_t s_dlg_param , s_dlg_param_size , s_dlg_result , s_dlg_generation;

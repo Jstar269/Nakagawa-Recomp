@@ -517,6 +517,7 @@ static uint32_t vblank_delivered(uint32_t no, uint32_t *arg) {
 
 /* White-box fixture hook defined in hle.c under SR_HLE_THREAD_SELFTEST. */
 extern void sr_hle_test_reset_rtc_epoch(void);
+extern void sr_hle_test_start_rtc_at(uint64_t started);
 #define NID_SCE_KERNEL_LIBC_TIME 0x27cc57f0u
 #define NID_SCE_KERNEL_LIBC_GETTIMEOFDAY 0x71ec4271u
 #define NID_SCE_KERNEL_CPU_SUSPEND_INTR 0x092968f4u
@@ -28981,7 +28982,7 @@ static void test_time_domains_are_coherent(void) {
     cpu.r[4] = libc_time_out;
     uint32_t libc_time = sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_TIME);
     expect(libc_time == MEM_R32(libc_time_out) && libc_time == (uint32_t)((rtc1 - 62135596800000000ull) / 1000000u) &&
-               libc_time % 86400u == tv_sec,
+               libc_time % 86400u == tv_sec % 86400u,
            "libc time counts from 1970 and gettimeofday from midnight UTC (PSP-HLE-THREAD-TIME-001 tt-libc-time)");
     uint32_t profile_zone = sysreg_sysparam_int(6u), profile_daylight = sysreg_sysparam_int(7u);
     int64_t profile_local_minutes = (int64_t)(int32_t)profile_zone + (profile_daylight ? 60 : 0);
@@ -30721,6 +30722,32 @@ static void delay_coro_body(void *arg) {
  *
  * MUTANT: drop the sched_clock_deterministic() branch in rtc_now_tick -- the deterministic ticks
  *   follow the host calendar and the fixed-date check fails. */
+/* sceKernelLibcGettimeofday over midnight UTC: the seconds since the midnight before the program started,
+ * and on. What a PSP does at midnight is not measured (PSP-HLE-THREAD-TIME-001 and -002 were on one day).
+ * MUTANT: take the seconds of the day -- they fall from 86399 to 0. */
+static void test_libc_gettimeofday_counts_on_over_midnight(void) {
+    const uint32_t out = 0x08906100u;
+    const uint64_t day = 86400000000ull, midnight = 62135596800000000ull + 20813u * day;   /* 2026-12-26 */
+    static const struct { uint32_t started, ran_s, want; } k_rows[] = {
+        {21583u, 0u, 0x544fu},   /* boot 438: 05:59:43 */
+        {86390u, 0u, 86390u}, {86390u, 9u, 86399u}, {86390u, 10u, 86400u}, {86390u, 30u, 86420u}, {0u, 0u, 0u}};
+    CpuState cpu;
+    reset_fixture();
+    sr_hle_init();
+    for (size_t i = 0; i < sizeof(k_rows) / sizeof(k_rows[0]); ++i) {
+        s_vtime_us = 0u;
+        sr_hle_test_start_rtc_at(midnight + (uint64_t)k_rows[i].started * 1000000u + 250000u);
+        s_vtime_us = (uint64_t)k_rows[i].ran_s * 1000000u;
+        memset(&cpu, 0, sizeof(cpu));
+        cpu.r[4] = out;
+        expect(sr_syscall(&cpu, NID_SCE_KERNEL_LIBC_GETTIMEOFDAY) == 0u && MEM_R32(out) == k_rows[i].want &&
+                   MEM_R32(out + 4u) == 250000u,
+               "gettimeofday counts on over midnight UTC, without a jump back");
+    }
+    sr_hle_test_reset_rtc_epoch();
+    reset_fixture();
+}
+
 static void test_rtc_epoch_is_fixed_in_a_deterministic_run(void) {
     extern uint64_t rtc_now_tick(void);
     const uint64_t unix_epoch_tick = 62135596800000000ull;   /* 1970-01-01 in the PSP RTC's microseconds */
@@ -93563,6 +93590,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_display_clock_reads_are_observational();
     test_delay_advances_unified_timeline();
     test_rtc_epoch_is_fixed_in_a_deterministic_run();
+    test_libc_gettimeofday_counts_on_over_midnight();
     test_delay_zero_probe_semantics();
     test_delay_thread_zero_loop_still_preempts_at_timeslice();
     test_delay_threadcb_zero_bounds_a_self_renotifying_callback();

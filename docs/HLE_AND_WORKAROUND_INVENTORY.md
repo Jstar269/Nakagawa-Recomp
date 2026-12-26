@@ -1198,7 +1198,7 @@ Semantic handler census: **666** handlers across **30** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
   - Evidence: tests/native/hle_thread_selftest.c:test_delay_advances_unified_timeline
 - **`h_LibcGettimeofday`** (`sceKernel`): `sceKernelLibcGettimeofday` (0x71ec4271)
-  - Limitation: the seconds since midnight UTC and a timezone record of 0, 0, as measured on a console five hours behind UTC; a console with daylight saving time set and the refusal of an unwritable span are not measured
+  - Limitation: the seconds since midnight UTC and a timezone record of 0, 0, as measured on a console five hours behind UTC; both runs were on one day, and at the next midnight the seconds count on here, which is not measured; a console with daylight saving time set and the refusal of an unwritable span are not measured
   - Evidence: public ABI (PSPSDK psputils.h: sceKernelLibcGettimeofday)
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-THREAD-TIME-001: tt-libc-time, tt-libc-second)
   - Evidence: tests/native/hle_thread_selftest.c:test_time_domains_are_coherent
