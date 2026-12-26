@@ -4977,6 +4977,15 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
          ("sceKernelDelayThread", 900), ("sceKernelReferTlsplStatus", "own", info, "size 60"),
          ("sceKernelGetTlsAddr", "own"), ("sceKernelFreeTlspl", "own"), ("sceKernelDelayThread", 300),
          ("sceKernelGetTlsAddr", "own"), ("sceKernelFreeTlspl", "own"), ("sceKernelDeleteTlspl", "own")),
+        # Two blocks, both held, and a third thread waits while the search is to go on from the second one.
+        (("own = sceKernelCreateTlspl", "'caller", 2, 0, 0x40, 2, 0), ("sceKernelGetTlsAddr", "own"),
+         ("sceKernelFreeTlspl", "own"), ("sceKernelGetTlsAddr", "own"),
+         ("own_thread = sceKernelCreateThread", "'caller", "code:local", 0x1B, 0x1000, 0, 0),
+         ("pool_b = sceKernelCreateThread", "'caller", "code:local", 0x1B, 0x1000, 0, 0),
+         ("sceKernelStartThread", "own_thread", 0, 0), ("sceKernelStartThread", "pool_b", 0, 0),
+         ("sceKernelDelayThread", 900), ("sceKernelFreeTlspl", "own"), ("sceKernelDelayThread", 2600),
+         ("sceKernelDeleteTlspl", "own"), ("sceKernelTerminateDeleteThread", "own_thread"),
+         ("sceKernelTerminateDeleteThread", "pool_b")),
         # One block: the other thread waits for the caller's, the caller for the other's, and then the pool
         # goes while the other one waits again.
         (("own = sceKernelCreateTlspl", "'caller", 2, 0, 0x40, 1, 0), ("sceKernelGetTlsAddr", "own"),
