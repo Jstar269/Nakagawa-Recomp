@@ -62868,16 +62868,18 @@ static void test_sas_reverb_edges(void) {
     }
     expect(ok && heard[0][0] && !heard[0][1] && !heard[1][0] && heard[1][1], "sas-reverb: the effect volume's left and right");
 
-    int16_t steady[2] = {0, 0};
+    int16_t steady[2][2] = {{0, 0}, {0, 0}};
     for (int sinc = 0; sinc < 2; sinc++) {   /* a level that stays is the same with the item on, and so is its reverb */
         sas_mix_cell_begin(&cpu);
         sr_hle_sas_set_band_limited(sinc);
         ok = ok && sas_reverb_setup(&cpu, 0x1000u, 0x1000u);
         for (int g = 0; g < 64; g++) ok = ok && sas_mix_core(&cpu) == 0u;
-        steady[sinc] = sas_mix_short(0u);
+        steady[sinc][0] = sas_mix_short(0u);
+        steady[sinc][1] = sas_mix_short(1u);
     }
     sr_hle_sas_set_band_limited(0);
-    expect(ok && steady[0] > 1000 && steady[0] == steady[1], "sas-reverb: a voice with sas=sinc on has it too");
+    expect(ok && steady[0][0] > 1000 && steady[0][0] == steady[1][0] && steady[0][1] > 1000 && steady[0][1] == steady[1][1],
+           "sas-reverb: a voice with sas=sinc on has it too, on both sides");
 
     /* An effect set on one core is not on another that is initialised after it. */
     static const struct { uint32_t nid, a, b; } set[] = {{NID_SAS_REV_TYPE, 0u, 0u}, {NID_SAS_REV_EVOL, 0x1000u, 0x1000u}, {NID_SAS_REV_VON, 1u, 1u}};
@@ -62898,8 +62900,10 @@ static void test_sas_reverb_edges(void) {
     expect(ok && !other, "sas-reverb: an init of another core starts without the effect (inferred)");
 
     /* A type and only one of the switch and the volume: no reverb, and one line. */
-    static const struct { int volume, wet, lines; const char *text; } said[] = {
-        {1, 0, 1, "set its volume, but never its switch"}, {0, 1, 1, "set its switch, but never its volume"}, {1, 1, 0, ""}, {0, 0, 0, ""},
+    static const struct { int volume, wet, lines; const char *text; } said[] = {   /* -1: not called */
+        {0x0800, -1, 1, "set its volume, but not its switch so far"}, {-1, 1, 1, "set its switch, but not its volume so far"},
+        {0x0800, 1, 0, ""}, {-1, -1, 0, ""},
+        {-1, 0, 0, ""}, {0, -1, 0, ""},   /* a game that switches it off, or sets a volume of 0, doesn't want one */
     };
     for (size_t c = 0; c < sizeof(said) / sizeof(said[0]); c++) {
         FILE *capture = NULL;
@@ -62907,13 +62911,13 @@ static void test_sas_reverb_edges(void) {
         char log[2048];
         sas_mix_cell_begin(&cpu);
         ok = sas_mix_init(&cpu, 0u) == 0u && sas_voice_do(NID_SAS_REV_TYPE, 2u, 0, 0, 0, 0, 0) == 0u;
-        if (said[c].volume) ok = ok && sas_voice_do(NID_SAS_REV_EVOL, 0u, 0x0800u, 0, 0, 0, 0) == 0u;
-        if (said[c].wet) ok = ok && sas_voice_do(NID_SAS_REV_VON, 1u, 1u, 0, 0, 0, 0) == 0u;
+        if (said[c].volume >= 0) ok = ok && sas_voice_do(NID_SAS_REV_EVOL, 0u, (uint32_t)said[c].volume, 0, 0, 0, 0) == 0u;
+        if (said[c].wet >= 0) ok = ok && sas_voice_do(NID_SAS_REV_VON, 1u, (uint32_t)said[c].wet, 0, 0, 0, 0) == 0u;
         if (!hle_data_stderr_capture_begin(&capture, &saved_fd)) { expect(0, "sas-reverb: capture stderr"); break; }
         ok = ok && sas_mix_core(&cpu) == 0u && sas_mix_core(&cpu) == 0u;
         (void)hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
         expect(ok && count_occurrences(log, "SAS_REVERB_NOT_ON") == said[c].lines && strstr(log, said[c].text),
-               "sas-reverb: one that is chosen and not switched on is named once");
+               "sas-reverb: one that is chosen and not switched on is named once, one that is not wanted never");
     }
     sr_hle_test_sas_reset();
 }

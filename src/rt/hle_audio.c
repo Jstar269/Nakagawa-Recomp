@@ -1914,8 +1914,10 @@ static void sas_mix_fade(SasVoice v, int moves, int32_t *mixl, int32_t *mixr, in
  *
  * The effect sends of all voices go through two lines of delay a side, four taps of them summed, and two all-pass
  * filters, one step for two output frames. It is the reverb of the first PlayStation's sound chip with other filters
- * behind it. The preset values below were written from the public description of that chip's registers (the reverb
- * examples in the sound chapter of Martin Korth's PlayStation specifications, "psx-spx"), and they agree with the table in
+ * behind it. The preset values below were written from the public description of that chip: "SPU Reverb Examples" in the
+ * chapter "Sound Processing Unit" of the PlayStation Specifications, psx-spx,
+ * https://psx-spx.consoledev.net/soundprocessingunitspu/. They are its values but for two in the Room row: it has 0x0334
+ * and 0x01b5 for dLSAME and dRSAME, and the PSP's records allow only 0x0336 and 0x01b7. They agree with the table in
  * PPSSPP's Core/HW/SasReverb.cpp at 22ceb12c0afa but for eight registers of the Room row, which are not heard.
  *
  * PSP-measured on 2026-12-26 on one PSP-3000 (cases sas-rev and sas-rev-set, boots 428 and 430; test_sas_reverb_cells):
@@ -1927,8 +1929,8 @@ static void sas_mix_fade(SasVoice v, int moves, int32_t *mixl, int32_t *mixr, in
  *  - without a type (-1) the send passes at every frame; __sceSasRevVON switches the dry sound and the send into the
  *    effect, each for itself, so an effect that sounds dies away when it is switched off (sas-rev-set-dry-t4);
  *    __sceSasRevType ends an effect that sounds, with the same type too.
- * Every sample of the nine types is a PSP's, a side at a time, over 65536 frames, for a click. In the Room row 0x0336 and
- * 0x01b7 are the only values that fit. Of a loud held tone the last digit differs for part of its first 6144 frames.
+ * Every sample of the nine types is a PSP's, a side at a time, over 65536 frames, for a click. Of a loud held tone the last
+ * digit differs for part of its first 6144 frames.
  *
  * Left out, at most 0.3 dB: a PSP doesn't take a new volume whole. Once for each set-up of the effect both of its volumes
  * go x += (target - x) * 31 >> 5, that of __sceSasRevEVOL on a scale of 4096 and the wet switch, applied to the send, on one
@@ -2054,8 +2056,8 @@ static void sas_note_silent_reverb(void) {
     if (s_sas_silent_reverb_noted || core->effect_type < 0 || core->effect_switch_given == core->effect_volume_given ||
         (core->effect_switch_given ? !core->effect_wet : !(core->effect_l | core->effect_r))) return;
     s_sas_silent_reverb_noted = 1;
-    fprintf(stderr, "HLE: SAS_REVERB_NOT_ON: the game chose a sound reverb and set its %s, but never its %s. No reverb is "
-                    "played; what a PSP starts with is not measured.\n",
+    fprintf(stderr, "HLE: SAS_REVERB_NOT_ON: the game chose a sound reverb and set its %s, but not its %s so far. No "
+                    "reverb is played; what a PSP starts with is not measured.\n",
             core->effect_switch_given ? "switch" : "volume", core->effect_switch_given ? "volume" : "switch");
 }
 
