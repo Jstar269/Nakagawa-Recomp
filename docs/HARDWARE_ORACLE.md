@@ -1909,15 +1909,15 @@ One console is one data point; see §11. Nothing here closes issue #70
 
   The values are listed under [PSP-SAS-005 capture 2026-12-25](#psp-sas-005-capture-2026-12-25).
 
-- **PSP-3000 single-case run of `sas-next` (night of 2026-12-25 to 26 UTC)**: the same PSP-3000, game context, one
-  launch on boot 376, after an acceptance-eligible `transport-write`. System software 6.61, which PSPLink reports as
+- **PSP-3000 single-case run of `sas-next` (2026-12-26 UTC)**: the same PSP-3000, game context, one launch on boot 376,
+  started at 01:11:51 UTC, after an acceptance-eligible `transport-write`. System software 6.61, which PSPLink reports as
   6.6.1; custom firmware ARK 5.3.1 (operator-declared). `sas-next` (case 219, `run_sas_next` in
   `tests/fixtures/psp_oracle/probe.c`) at `3cac63e9f808`: complete, 12 of 12 records, acceptance-eligible, idle and no
   exception afterwards. The raw log stays private.
 
   | Evidence id | Cells cited | Not cited | Outcome (2026-12-26) |
   | --- | --- | --- | --- |
-  | `PSP-SAS-006` | `sas-next-*` (boot 376) | sounds set over a PCM or noise voice, on a paused voice or in the release; a key-off on a voice that is off for another reason than its sound's end; other pitches; another console | MEASURED: 12 of 12 records |
+  | `PSP-SAS-006` | `sas-next-*` (boot 376) | sounds set over a PCM or noise voice, on a paused voice or in the release; a key-off on a voice that is off for another reason than its sound's end (PSP-SAS-002 has it for one its envelope stopped); other pitches; another console | MEASURED: 12 of 12 records |
 
   The values are listed under [PSP-SAS-006 capture 2026-12-26](#psp-sas-006-capture-2026-12-26).
 
@@ -4586,7 +4586,7 @@ not expected PSP values.
 | `sas-adsr` | `PSP-SAS-002` | `MEASURED` (2026-11-13 UTC, PSP-3000, boot 208, game context, `06a6c942c`; 696 records and the done record, all PASS, acceptance-eligible; captured earlier on boot 185 with the same records) | The SAS envelope for #1296; every record repeats the 2026-11-05 values. See [PSP-SAS-002 capture 2026-11-10](#psp-sas-002-capture-2026-11-10). |
 | `sas-mix` | `PSP-SAS-003` | `MEASURED` (2026-11-12, PSP-3000, boot 197, game context, `3872796c`; 205 records, all PASS, acceptance-eligible; captured earlier on boots 146 and 191 with the same records) | Synthetic volume, WithMix and pitch cells for #2135 and #2054. See [PSP-SAS-003 capture 2026-11-07](#psp-sas-003-capture-2026-11-07). |
 | `sas-key` | `PSP-SAS-005` | `MEASURED` (2026-12-25, PSP-3000, boot 374, game context, `972c8d53f`; 13 of 13 records, acceptance-eligible) | #5651: what a SAS voice does when its sound is set while its key is down. See [PSP-SAS-005 capture 2026-12-25](#psp-sas-005-capture-2026-12-25). |
-| `sas-next` | `PSP-SAS-006` | `MEASURED` (night of 2026-12-25 to 26 UTC, PSP-3000, boot 376, game context, `3cac63e9f808`; 12 of 12 records, acceptance-eligible) | #5651, #6062: what comes after a VAG set over a playing VAG: the first sound plays on to its end or round its loop, and the next key-on starts the new one. See [PSP-SAS-006 capture 2026-12-26](#psp-sas-006-capture-2026-12-26). |
+| `sas-next` | `PSP-SAS-006` | `MEASURED` (2026-12-26 UTC, PSP-3000, boot 376, game context, `3cac63e9f808`; 12 of 12 records, acceptance-eligible) | #5651, #6062: what comes after a VAG set over a playing VAG: the first sound plays on to its end or round its loop, and the next key-on starts the new one. See [PSP-SAS-006 capture 2026-12-26](#psp-sas-006-capture-2026-12-26). |
 | `vcodec-words` | `PSP-VCODEC-001` | `NOT_RUN` | Built Media Engine boundary-word cells over synthetic AVC access units; no hardware result is claimed. |
 | `hle-self-stop-unload` | `PSP-HLE-SELFSTOP-001` | `MEASURED` (2026-11-08, PSP-3000, boot 165, `935f225d`; 6 records) | #341: sceKernelSelfStopUnloadModule from a helper PRX's own thread: the call does not return, module_stop runs once and the module is unloaded. |
 | `hle-module-nostart` | `PSP-HLE-MODULE-NOSTART-001` | `MEASURED` (2026-12-08, PSP-3000 6.61 measurement, boot 302, XMB context, `ef9efd3df`; 18 records and the done record, all PASS) | #3939: modules with no `module_start` (one with no `module_stop` either, one with a library export, one with only a `module_stop`): the start returns the UID, an unload of a started module is refused with `0x80020138` until it is stopped, a stop returns 0, a second start returns `0x80020001`, and a second load of a loaded module succeeds. |
@@ -4928,14 +4928,16 @@ Every 16th left sample, in the order they were heard:
 | `-setb`, the next two | `03ff 03ff 04fe 05fe 05fe 06fe 06fe 00ff 00ff 01ff 02ff 02ff 03ff 03ff 04fe 04fe 05fe 06fe 06fe 00ff 00ff 01ff 01ff 02ff 03ff 03ff 04fe 04fe 05fe 05fe 06fe 00ff` | all 0 |
 | `-key`, two after the second key-on | `00ff 0000 0000 ff00 fe00 fe00 fd00 fd00 fc01 fc01 fb01 fa01 fa01 f901 f901 ff00 ff00 fe00 fd00 fd00 fc01 fc01 fb01 fb01 fa01 f901 f901 ff00 ff00 fe00 fe00 fd00` | `0000`, the rest the same |
 
-- *The first sound plays on* after the setter: its levels keep changing, block by block, and no sample of the second
-  sound is heard.
+- *The first sound plays on* after the setter: its levels keep changing, block by block, and no recorded sample is
+  the second sound's.
 - *At its end* a sound that loops goes back to its first block. One that does not loop ends as any other: silence,
   height 0, the end flag set.
-- *A key-off* on the voice whose sound has ended is refused with `0x80420016`.
+- *A key-off* on the voice whose sound has ended is refused with `0x80420016`, as PSP-SAS-002 has it for a voice that its
+  envelope stopped.
 - *The next key-on* plays the second sound from its first block, 33 samples after the key-on.
-- *The 33 samples* are the delay PSP-SAS-005 has too. Because of it, the last of the first sound's 896 samples, due at
-  928, is not heard in `end`, and the first sample after the second key-on in `loop` is still the first sound's. The
+- *The 33 samples* are the delay PSP-SAS-005 has too. It is probably why the last of the first sound's 896 samples,
+  due at 928, is not heard in `end` (the record has 0 there), and why the first sample after the second key-on in `loop`
+  is still the first sound's. The
   runtime starts a sound without the delay (#1296), so it differs in these two samples and in out15 of `end`; every other
   recorded sample is the runtime's, 33 samples later.
 

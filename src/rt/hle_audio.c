@@ -2014,9 +2014,11 @@ static uint32_t h_SasSetKeyOn(CpuState *s) {
 }
 
 /* __sceSasSetKeyOff lifts the voice's key; a voice that sounds goes into its release. A voice that is off
- * with its key up refuses it with 0x80420016. PSP-SAS-006 measured that for a voice whose sound had ended.
- * For one never keyed on, or stopped by a new sound or its envelope, it is inferred: the end flag reads the
- * same. A key-off in the release or on a paused voice returns 0, not measured. */
+ * with its key up refuses it with 0x80420016. Measured for a voice whose sound had ended (PSP-SAS-006) and
+ * for one its envelope had stopped (PSP-SAS-002: 4 of 47 cells; a voice at height 0 that is still on takes
+ * it). Inferred for one never keyed on or stopped by a new sound: the end flag reads the same.
+ * Not measured, and 0 here: a key-off in the release, on a paused voice, and on a voice that was keyed on
+ * without a sound and has run a grain. The last has its end flag set too, but its key still counts as down. */
 static uint32_t h_SasSetKeyOff(CpuState *s) {
     SasVoice *v; uint32_t e = sas_voice_for(A0, A1, &v);
     if (e) return e;

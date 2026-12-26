@@ -57701,8 +57701,6 @@ static void test_sas_envelope_curve_paths_and_refusals(void) {
  * - Pair p1 (0x30fb/0x102c) reads end flag 0xffffffff after grain 1023 on the PSP and 0xfffffffe here.
  *   PPSSPP's exponential release, code 0x0c, needs about 395 grains from the top, and the PSP's ends
  *   within 384. The record publishes no p1 height, so it does not pin the right curve.
- * - KeyOff returns 0x80420016 on the PSP once the envelope has reached 0 (pairs p0, p5 and p8, and mode
- *   row 13). This runtime's __sceSasSetKeyOff returns 0 there. KeyOff is not reviewed here.
  * The probe makes one call it does not record, __sceSasCore; its result is checked only as a runtime
  * precondition. */
 #define NID_SAS_ADSR_SET_MODE   0x9ec3676au
@@ -57812,18 +57810,20 @@ static uint32_t sas_adsr_end_flag(CpuState *cpu) {
 }
 
 /* The probe's nine __sceSasSetSimpleADSR pairs {env1, env2} (k_sas_adsr_pairs) and, from the README,
- * the end flag each run reads after its last grain. `deviates` marks the one this runtime does not
- * reproduce (p1, see above). */
-static const struct { uint32_t env1, env2, end_flag; int deviates; } k_sas_adsr_simple_pairs[] = {
-    {0x10c7u, 0x500au, SAS_ADSR_ENDED, 0},           /* p0 */
-    {0x30fbu, 0x102cu, SAS_ADSR_ENDED, 1},           /* p1 */
-    {0xb083u, 0x900eu, SAS_ADSR_ENDED, 0},           /* p2 */
-    {0x40cfu, 0xc830u, SAS_ADSR_VOICE0_PLAYING, 0},  /* p3 */
-    {0xb800u, 0x5fdfu, SAS_ADSR_VOICE0_PLAYING, 0},  /* p4 */
-    {0x0049u, 0x481eu, SAS_ADSR_ENDED, 0},           /* p5 */
-    {0x7f0fu, 0x002cu, SAS_ADSR_ENDED, 0},           /* p6 */
-    {0x20a5u, 0x8c24u, SAS_ADSR_ENDED, 0},           /* p7 */
-    {0x100fu, 0x510au, SAS_ADSR_ENDED, 0},           /* p8 */
+ * the end flag each run reads after its last grain and what its KeyOff returns: 0x80420016 where the
+ * envelope has already stopped the voice. `deviates` marks the end flag this runtime does not reproduce
+ * (p1, see above). */
+#define SAS_ADSR_KEY_OFF_REFUSED 0x80420016u
+static const struct { uint32_t env1, env2, end_flag, key_off; int deviates; } k_sas_adsr_simple_pairs[] = {
+    {0x10c7u, 0x500au, SAS_ADSR_ENDED, SAS_ADSR_KEY_OFF_REFUSED, 0},  /* p0 */
+    {0x30fbu, 0x102cu, SAS_ADSR_ENDED, 0u, 1},                        /* p1 */
+    {0xb083u, 0x900eu, SAS_ADSR_ENDED, 0u, 0},                        /* p2 */
+    {0x40cfu, 0xc830u, SAS_ADSR_VOICE0_PLAYING, 0u, 0},               /* p3 */
+    {0xb800u, 0x5fdfu, SAS_ADSR_VOICE0_PLAYING, 0u, 0},               /* p4 */
+    {0x0049u, 0x481eu, SAS_ADSR_ENDED, SAS_ADSR_KEY_OFF_REFUSED, 0},  /* p5 */
+    {0x7f0fu, 0x002cu, SAS_ADSR_ENDED, 0u, 0},                        /* p6: height 0, but still on */
+    {0x20a5u, 0x8c24u, SAS_ADSR_ENDED, 0u, 0},                        /* p7 */
+    {0x100fu, 0x510au, SAS_ADSR_ENDED, SAS_ADSR_KEY_OFF_REFUSED, 0},  /* p8 */
 };
 #define SAS_ADSR_SIMPLE_PAIRS (sizeof(k_sas_adsr_simple_pairs) / sizeof(k_sas_adsr_simple_pairs[0]))
 
@@ -57845,7 +57845,7 @@ static void sas_adsr_replay_pair(CpuState *cpu, uint32_t pair, SasAdsrReplay *ou
 static void test_sas_simple_adsr_psp_sas_002_pairs(void) {
     CpuState cpu;
     sas_adsr_cell_begin(&cpu);
-    int setters = 1, before_key_on = 1, after_key_on = 1, key_on = 1, core = 1;
+    int setters = 1, before_key_on = 1, after_key_on = 1, key_on = 1, key_off = 1, core = 1;
     for (uint32_t pair = 0; pair < SAS_ADSR_SIMPLE_PAIRS; pair++) {
         SasAdsrReplay *r = &s_sas_adsr_replay;
         sas_adsr_replay_pair(&cpu, pair, r);
@@ -57853,6 +57853,7 @@ static void test_sas_simple_adsr_psp_sas_002_pairs(void) {
         if (r->calls[10] != 0u) before_key_on = 0;
         if (r->calls[7] != 0u) after_key_on = 0;
         if (r->calls[6] != 0u) key_on = 0;
+        if (r->calls[8] != k_sas_adsr_simple_pairs[pair].key_off) key_off = 0;
         if (r->core_failed) core = 0;
         if (k_sas_adsr_simple_pairs[pair].deviates) {
             printf("sas-adsr: KNOWN DEVIATION SimpleADSR p%u (0x%04x/0x%04x) end flag after grain 1023 "
@@ -57882,6 +57883,9 @@ static void test_sas_simple_adsr_psp_sas_002_pairs(void) {
     expect(after_key_on,
            "SimpleADSR pairs: __sceSasGetEnvelopeHeight reads 0 after KeyOn, before the first __sceSasCore "
            "(sas-adsr-pN-calls out7)");
+    expect(key_off,
+           "SimpleADSR pairs: KeyOff returns 0x80420016 for p0, p5 and p8, whose envelope has stopped the voice, "
+           "and 0 for the others (PSP-SAS-002 sas-adsr-pN-calls out8)");
     expect(key_on && core, "SimpleADSR pairs: KeyOn and every __sceSasCore return 0 (runtime precondition)");
 }
 
@@ -57909,6 +57913,7 @@ static const struct { uint32_t mask, attack, decay, sustain, release, result; in
 };
 #define SAS_ADSR_MODE_TABLE_ROWS (sizeof(k_sas_adsr_mode_table) / sizeof(k_sas_adsr_mode_table[0]))
 #define SAS_ADSR_MODE_MASKED_OUT_ROW 27u
+#define SAS_ADSR_MODE_KEY_OFF_REFUSED_ROW 13u
 #define SAS_ADSR_MODE_RELEASE_ONLY_ROW 15u
 
 /* sas_adsr_mode_row: calls[0..15] are the mask and four curves as passed, init, SetVoice, SetVolume, the
@@ -57952,7 +57957,7 @@ static void test_sas_adsr_mode_psp_sas_002_table(void) {
     sas_adsr_replay_mode_row(&cpu, -1, &s_sas_adsr_baseline);
     const uint32_t grains = SAS_ADSR_MODE_ON + SAS_ADSR_MODE_OFF;
     int setters = 1, before_key_on = 1, after_key_on = 1, key_on = 1, core = 1;
-    int results = 1, refused_as_baseline = 1, top_bit = 1;
+    int results = 1, refused_as_baseline = 1, top_bit = 1, key_off = 1;
     for (uint32_t i = 0; i < SAS_ADSR_MODE_TABLE_ROWS; i++) {
         sas_adsr_replay_mode_row(&cpu, (int)i, &rows[i]);
         const SasAdsrReplay *r = &rows[i];
@@ -57964,6 +57969,7 @@ static void test_sas_adsr_mode_psp_sas_002_table(void) {
         if (r->calls[12] != 0u) key_on = 0;
         if (r->core_failed) core = 0;
         if (r->calls[11] != k_sas_adsr_mode_table[i].result) results = 0;
+        if (r->calls[14] != (i == SAS_ADSR_MODE_KEY_OFF_REFUSED_ROW ? SAS_ADSR_KEY_OFF_REFUSED : 0u)) key_off = 0;
         if (k_sas_adsr_mode_table[i].result != 0u && !sas_adsr_same_heights(r, &s_sas_adsr_baseline, grains))
             refused_as_baseline = 0;
         if (k_sas_adsr_mode_table[i].same_as >= 0 &&
@@ -57995,6 +58001,9 @@ static void test_sas_adsr_mode_psp_sas_002_table(void) {
     expect(after_key_on,
            "ADSRmode table: __sceSasGetEnvelopeHeight reads 0 after KeyOn, before the first __sceSasCore "
            "(sas-adsr-mNN-calls out13)");
+    expect(key_off,
+           "ADSRmode table: KeyOff returns 0x80420016 in row 13, whose decay curve 5 has stopped the voice, and 0 "
+           "in the others (PSP-SAS-002 sas-adsr-mNN-calls out14)");
     expect(key_on && core, "ADSRmode table: KeyOn and every __sceSasCore return 0 (runtime precondition)");
 }
 
@@ -58053,7 +58062,7 @@ static void test_sas_adsr_psp_sas_002_curve_runs(void) {
     CpuState cpu;
     static SasAdsrReplay runs[SAS_ADSR_CURVE_RUNS];
     sas_adsr_cell_begin(&cpu);
-    int setters = 1, before_key_on = 1, after_key_on = 1, key_on = 1, core = 1, end_flags = 1;
+    int setters = 1, before_key_on = 1, after_key_on = 1, key_on = 1, key_off = 1, core = 1, end_flags = 1;
     for (uint32_t i = 0; i < SAS_ADSR_CURVE_RUNS; i++) {
         sas_adsr_replay_curve_run(&cpu, i, &runs[i]);
         const SasAdsrReplay *r = &runs[i];
@@ -58063,6 +58072,7 @@ static void test_sas_adsr_psp_sas_002_curve_runs(void) {
         if (r->calls[11] != 0u) before_key_on = 0;
         if (r->calls[8] != 0u) after_key_on = 0;
         if (r->calls[7] != 0u) key_on = 0;
+        if (r->calls[9] != 0u) key_off = 0;
         if (r->core_failed) core = 0;
         if (r->calls[10] != k_sas_adsr_curve_runs[i].end_flag) end_flags = 0;
     }
@@ -58093,6 +58103,7 @@ static void test_sas_adsr_psp_sas_002_curve_runs(void) {
     expect(runs[1].heights[3] == runs[0].heights[0] && runs[0].heights[0] != 0u,
            "curve runs: the exponent attack at grain 64 reads at grain 3 the height grain 256 reads at grain 0 "
            "(sas-adsr-expatk-g64-h00 out3 and sas-adsr-expatk-h00 out0)");
+    expect(key_off, "curve runs: KeyOff returns 0 in all six runs (PSP-SAS-002 sas-adsr-<run>-calls out9)");
     expect(key_on && core, "curve runs: KeyOn and every __sceSasCore return 0 (runtime precondition)");
     if (runs[0].heights[0] != SAS_ADSR_EXPATK_GRAIN0)
         printf("sas-adsr: KNOWN DEVIATION expatk height at grain 0 got=0x%08x want=0x%08x "
@@ -59172,8 +59183,8 @@ static void test_sas_key_psp_sas_005_cells(void) {
 }
 
 /* What comes after a VAG is set over a playing VAG (#5651, #6062): both cells of sas-next (run_sas_next in
- * tests/fixtures/psp_oracle/probe.c) against every word PSP-SAS-006 has of them, PSP-measured in the night of
- * 2026-12-25 to 26 (UTC) on one PSP-3000 with custom firmware ARK 5.3.1. The PSP's sound comes 33 samples after
+ * tests/fixtures/psp_oracle/probe.c) against every word PSP-SAS-006 has of them, PSP-measured on
+ * 2026-12-26 (UTC) on one PSP-3000 with custom firmware ARK 5.3.1. The PSP's sound comes 33 samples after
  * its key-on, the first at 0x21 (no key-on delay here, #1296), so each recorded sample is one that is mixed
  * 33 samples earlier here. That delay shows in three more words: the sample on the second key-on is still the
  * first sound's, the last sample of a sound that ends is not heard, and out15 of "end" is 0x21. */

@@ -5256,7 +5256,7 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-HPRM-002",
                 # The 2026-12-25 (UTC) sas-key run of 972c8d53f (#5651, boot 374, game context, ARK 5.3.1).
                 "PSP-SAS-005",
-                # The sas-next run of 3cac63e9f (#6062, boot 376, game context) in the night after it.
+                # The sas-next run of 3cac63e9f (#6062, boot 376, game context) on 2026-12-26 (UTC).
                 "PSP-SAS-006",
             },
         )
@@ -23702,15 +23702,15 @@ class Record20261015Tests(unittest.TestCase):
         self.assertIn("| `play-pcm` | `0x3ff00000` | `0x3ff00000` | 0 | `0x3ff00000` | `0xfffffffe` |", cells)
 
     def test_the_sas_next_run_is_measured_with_every_recorded_sample(self) -> None:
-        # #6062: the run in the night of 2026-12-25 to 26 (UTC) and its values.
+        # #6062: the 2026-12-26 run and its values.
         row = self.rows["PSP-SAS-006"]
         self.assertEqual(row["hardware_evidence"], "MEASURED")
         self.assertNotIn("evidence_note", row)
         self.assertEqual(row["evidence_cases"], ["sas-next-*"])
-        for term in ("2026-12-25 to 26 UTC", "PSP-3000", "boot 376", "game context", "3cac63e9f808", "ARK 5.3.1",
+        for term in ("2026-12-26", "01:11:51 UTC", "PSP-3000", "boot 376", "game context", "3cac63e9f808", "ARK 5.3.1",
                      "12 of 12 records", "acceptance-eligible", "0x80420016", "plays on"):
             self.assertIn(term, row["measurement_note"])
-        self.assertIn("- **PSP-3000 single-case run of `sas-next` (night of 2026-12-25 to 26 UTC)**", self.doc)
+        self.assertIn("- **PSP-3000 single-case run of `sas-next` (2026-12-26 UTC)**", self.doc)
         section = self.doc.split("### PSP-SAS-006 capture 2026-12-26", 1)[1].split("\n### ", 1)[0]
         cells = [line.split("`")[1] for line in section.splitlines() if line.startswith("| `") and "0x" in line]
         self.assertEqual(cells, list(parse_golden.SAS_NEXT_CELLS))
