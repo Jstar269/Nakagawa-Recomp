@@ -1373,9 +1373,9 @@ USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNet --forbid-library sceNetApc
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhocctl --forbid-library sceReg --forbid-library sceUmdUser
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceOpenPSID
 endif
-# hle-libc-pointers (236): the CRT's two sceUtility calls. No net, registry, disc or menu setting call.
+# hle-libc-pointers (236): the CRT's sceUtility call. No net, registry, disc or menu setting call.
 ifeq ($(CASE),hle-libc-pointers)
-USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406
 USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNet --forbid-library sceNetApctl --forbid-library sceNetAdhoc
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhocctl --forbid-library sceReg --forbid-library sceUmdUser
