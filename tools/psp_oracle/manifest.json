@@ -9186,6 +9186,36 @@
       "reset": "one PRX launch in the game context; PSPLink soft reset before the next launch"
     },
     {
+      "id": "PSP-HLE-LIBC-PTR-001",
+      "status": "implemented",
+      "hardware_evidence": "NOT_RUN",
+      "evidence_note": "Built as case 236 for #6094. Never run on a console; no hardware run is cited.",
+      "group": "system",
+      "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
+      "prx": "hle_libc_pointers.prx",
+      "apis": [
+        "sceKernelLibcTime",
+        "sceKernelLibcGettimeofday",
+        "sceKernelGetModuleIdByAddress"
+      ],
+      "diagnostic_case_ids": [
+        "hle-libc-pointers"
+      ],
+      "case_ids": [
+        "libcptr-time",
+        "libcptr-day",
+        "libcptr-zone",
+        "libcptr-module",
+        "hle-libc-pointers-done"
+      ],
+      "invariant": "What the three calls answer for the probe's own block and code named as they are, uncached (+ 0x40000000) and by kernel addresses (+ 0x80000000 and + 0xA0000000), and which words of the block change; sceKernelLibcTime also for 0xDEADBEEF, which PSPAutotests recorded as 0.",
+      "issues": [
+        6094
+      ],
+      "risk": "low; every address names the probe's own memory, so a call that takes a kernel address writes there; no NULL and no misaligned pointer but the recorded 0xDEADBEEF; bounded at 20 s",
+      "reset": "one PRX launch in the game context; PSPLink soft reset before the next launch"
+    },
+    {
       "id": "PSP-HLE-IO-SEEK-001",
       "status": "implemented",
       "hardware_evidence": "MEASURED",

@@ -114,6 +114,7 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_UTILITY_ARGS 232
 #define HLE_CASE_IMPOSE_LANGUAGE 233
 #define HLE_CASE_UTILITY_BUSY 234
+#define HLE_CASE_LIBC_POINTERS 236
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -275,6 +276,10 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-utility-busy"
 #define HLE_TEST_ID "PSP-HLE-UTILITY-BUSY-001"
 #define HLE_LOG "host0:/hle_utility_busy_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_LIBC_POINTERS
+#define HLE_CAMPAIGN_ID "hle-libc-pointers"
+#define HLE_TEST_ID "PSP-HLE-LIBC-PTR-001"
+#define HLE_LOG "host0:/hle_libc_pointers_log.txt"
 #else
 #error probe_hle_measure.c has no family for this PSP_ORACLE_CASE
 #endif
@@ -8454,9 +8459,9 @@ static int hle_run(void)
 /* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_NET_ARGS || PSP_ORACLE_CASE == HLE_CASE_USER_MISC || \
     PSP_ORACLE_CASE == HLE_CASE_UTILITY_ARGS || PSP_ORACLE_CASE == HLE_CASE_IMPOSE_LANGUAGE || \
-    PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY
+    PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY || PSP_ORACLE_CASE == HLE_CASE_LIBC_POINTERS
 
-/* #6094: five cases that share one way to run. The calls run on a worker thread, and the main
+/* #6094: six cases that share one way to run. The calls run on a worker thread, and the main
    thread waits for it with a timeout, so a call that never returns ends the case and is named by the
    last step marker. Every row is written as soon as its calls are done. Rows that were not reached are
    written as SKIP by the main thread, so the shape is fixed. Rows hold raw return words. */
@@ -9558,6 +9563,143 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_UTILITY_BUSY */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_LIBC_POINTERS
+
+/* #6094: what sceKernelLibcTime, sceKernelLibcGettimeofday and sceKernelGetModuleIdByAddress do with an
+   address of the kernel's half. PSPAutotests has LibcTime's NULL, a good pointer and 0xDEADBEEF (0), and
+   GetModuleIdByAddress(0x88000000) (0x800200D3). 0xDEADBEEF is a kernel address, misaligned and outside
+   memory, so it does not say which of the three a PSP refuses. The runtime takes a kernel address and
+   writes to the memory it names.
+   Every address here names this probe's own block or its own code, so a call that writes writes there. No
+   NULL and no misaligned pointer: a kernel that stores to one stops the console.
+
+   The forms, in this order: the address as it is, + 0x40000000 (uncached), + 0x80000000, + 0xA0000000.
+   Rows:
+   - libcptr-time (15): sceKernelLibcTime of the four forms and of 0xDEADBEEF: the return (1 for the time of
+     day, else as it is), which words of the block changed (bit n: word n), 1 when word 0 is the time.
+   - libcptr-day (12): sceKernelLibcGettimeofday with the time record in each form and a zone record in its
+     plain form: the return, the changed words of each.
+   - libcptr-zone (12): the same with the zone record in each form and the time record plain.
+   - libcptr-module (4): sceKernelGetModuleIdByAddress of this code in each form: 1 for the id
+     that the plain form gives, else the return. */
+
+#include <psputils.h>
+#include <pspmodulemgr.h>
+
+#define HLE_LIBC_WAIT_US 20000000u
+#define HLE_LIBC_FORMS 4u
+
+static const HleArgRow k_libc_rows[] = {
+    {"libcptr-time", 15u}, {"libcptr-day", 12u}, {"libcptr-zone", 12u}, {"libcptr-module", 4u},
+};
+#define HLE_LIBC_ROWS ((uint32_t)(sizeof(k_libc_rows) / sizeof(k_libc_rows[0])))
+static const uint32_t k_libc_forms[HLE_LIBC_FORMS] = {0u, 0x40000000u, 0x80000000u, 0xA0000000u};
+
+typedef uint32_t (*HleLibcTime)(uint32_t out);
+typedef uint32_t (*HleLibcDay)(uint32_t tv, uint32_t tz);
+
+/* A block has its cache lines to itself. */
+static uint32_t s_libc_tv[16] __attribute__((aligned(64)));
+static uint32_t s_libc_tz[16] __attribute__((aligned(64)));
+
+static void hle_libc_flush(void)
+{
+    sceKernelDcacheWritebackInvalidateRange(s_libc_tv, sizeof(s_libc_tv));
+    sceKernelDcacheWritebackInvalidateRange(s_libc_tz, sizeof(s_libc_tz));
+}
+
+/* Both blocks hold the sentinel, in memory and in no cache line. */
+static void hle_libc_clear(void)
+{
+    hle_arg_fill(s_libc_tv, 16u);
+    hle_arg_fill(s_libc_tz, 16u);
+    hle_libc_flush();
+}
+
+static uint32_t hle_libc_changed(const uint32_t *block)
+{
+    uint32_t mask = 0u;
+    for (uint32_t i = 0; i < 16u; i++) {
+        mask |= block[i] != HLE_SENTINEL ? 1u << i : 0u;
+    }
+    return mask;
+}
+
+/* The time of day, from the call's plain form. */
+static uint32_t hle_libc_now(void)
+{
+    static uint32_t now[16] __attribute__((aligned(64)));
+    return ((HleLibcTime)hle_arg_address((uintptr_t)sceKernelLibcTime))((uint32_t)now);
+}
+
+static int hle_libc_measure(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    const HleLibcTime get_time = (HleLibcTime)hle_arg_address((uintptr_t)sceKernelLibcTime);
+    const HleLibcDay get_day = (HleLibcDay)hle_arg_address((uintptr_t)sceKernelLibcGettimeofday);
+    uint32_t w[15];
+
+    for (uint32_t i = 0; i <= HLE_LIBC_FORMS; i++) {
+        const uint32_t address = i < HLE_LIBC_FORMS ? (uint32_t)s_libc_tv + k_libc_forms[i] : 0xDEADBEEFu;
+        hle_libc_clear();
+        hle_step("libcptr-time");
+        const uint32_t got = get_time(address);
+        hle_libc_flush();
+        const uint32_t now = hle_libc_now();
+        w[i * 3u] = now - got <= 1u ? 1u : got;
+        w[i * 3u + 1u] = hle_libc_changed(s_libc_tv);
+        w[i * 3u + 2u] = now - s_libc_tv[0] <= 1u ? 1u : 0u;
+    }
+    hle_arg_row(k_libc_rows, w[0], w);
+
+    for (uint32_t i = 0; i < HLE_LIBC_FORMS; i++) {
+        hle_libc_clear();
+        hle_step("libcptr-day");
+        w[i * 3u] = get_day((uint32_t)s_libc_tv + k_libc_forms[i], (uint32_t)s_libc_tz);
+        hle_libc_flush();
+        w[i * 3u + 1u] = hle_libc_changed(s_libc_tv);
+        w[i * 3u + 2u] = hle_libc_changed(s_libc_tz);
+    }
+    hle_arg_row(k_libc_rows, w[0], w);
+
+    for (uint32_t i = 0; i < HLE_LIBC_FORMS; i++) {
+        hle_libc_clear();
+        hle_step("libcptr-zone");
+        w[i * 3u] = get_day((uint32_t)s_libc_tv, (uint32_t)s_libc_tz + k_libc_forms[i]);
+        hle_libc_flush();
+        w[i * 3u + 1u] = hle_libc_changed(s_libc_tv);
+        w[i * 3u + 2u] = hle_libc_changed(s_libc_tz);
+    }
+    hle_arg_row(k_libc_rows, w[0], w);
+
+    uint32_t own = 0u;
+    for (uint32_t i = 0; i < HLE_LIBC_FORMS; i++) {
+        const uintptr_t address = (uintptr_t)hle_libc_measure + k_libc_forms[i];
+        hle_step("libcptr-module");
+        const uint32_t got = (uint32_t)sceKernelGetModuleIdByAddress((const void *)address);
+        if (i == 0u && (int32_t)got > 0) {
+            own = got;
+        }
+        w[i] = own != 0u && got == own ? 1u : got;
+    }
+    hle_arg_row(k_libc_rows, w[0], w);
+    return 0;
+}
+
+static int hle_run(void)
+{
+    const int measured = hle_arg_worker("nk_libc", hle_libc_measure, HLE_LIBC_WAIT_US);
+    hle_arg_skip_to(k_libc_rows, HLE_LIBC_ROWS);
+    if (measured < 0) {
+        hle_arg_unsafe("libcptr-unsafe-worker-still-runs");
+    }
+    return measured == 1;
+}
+
+#endif /* HLE_CASE_LIBC_POINTERS */
 
 /* ------------------------------------------------------------------------- */
 

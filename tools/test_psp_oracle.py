@@ -4060,7 +4060,7 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {128, 129, 130, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 200, 201, 202, 203}
                          | {150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191, 192, 193, 194, 195}
                          | {196, 197, 198, 199}
-                         | {204, 206, 207, 208, 209, 213, 230, 231, 232, 233, 234},
+                         | {204, 206, 207, 208, 209, 213, 230, 231, 232, 233, 234, 236},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -7411,6 +7411,8 @@ class HleMeasureProbeTests(unittest.TestCase):
          "HLE_CASE_IMPOSE_LANGUAGE", "PSP-HLE-IMPOSE-LANG-001"),
         ("hle-utility-busy", 234, "hle_utility_busy", "hle_utility_imports.S",
          "HLE_CASE_UTILITY_BUSY", "PSP-HLE-UTILITY-BUSY-001"),
+        ("hle-libc-pointers", 236, "hle_libc_pointers", None,
+         "HLE_CASE_LIBC_POINTERS", "PSP-HLE-LIBC-PTR-001"),
     )
     # Families added after the 2026-10-15 single-launch set, with literal record calls; the
     # single-launch class pins only cases 97-104.
@@ -7719,6 +7721,8 @@ class HleMeasureProbeTests(unittest.TestCase):
         # printf and a rename in the probe's own folder.
         "sceOpenPSIDGetOpenPSID", "sceKernelPrintf", "sceKernelLibcTime", "sceKernelLibcClock",
         "sceKernelLibcGettimeofday", "sceIoRename",
+        # hle-libc-pointers: its block leaves the cache round each call.
+        "sceKernelDcacheWritebackInvalidateRange",
         # hle-utility-args: the parameter block leaves the data cache before InitStart reads it.
         "sceKernelDcacheWritebackAll",
     })
@@ -18825,9 +18829,9 @@ static int sceNetAdhocGetPdpStat(int *size, pdpStatStruct *stat)
 
 
 class HleArgProbeTests(unittest.TestCase):
-    """#6094's five cases in probe_hle_measure.c (230-234): ad hoc control calls in the wrong and the right
-    order, small user calls, what the dialogs refuse, the HOME menu's language, and the other dialogs while
-    one is active. These hold what makes them harmless: what each build can call, that no dialog but the one
+    """#6094's six cases in probe_hle_measure.c (230-234, 236): ad hoc control calls in the wrong and the right
+    order, small user calls, what the dialogs refuse, the HOME menu's language, the other dialogs while one is
+    active, and kernel addresses. These hold what makes them harmless: what each build can call, that no dialog but the one
     that shows nothing gets a size it accepts, that nothing of the console or its owner is recorded, and that
     a value that is set is put back first of all."""
 
@@ -18837,6 +18841,7 @@ class HleArgProbeTests(unittest.TestCase):
         ("hle-utility-args", 232, "HLE_CASE_UTILITY_ARGS", "k_ua_rows", "HLE_UTILITY_ARGS_ROWS"),
         ("hle-impose-language", 233, "HLE_CASE_IMPOSE_LANGUAGE", "k_impose_rows", "HLE_IMPOSE_LANGUAGE_ROWS"),
         ("hle-utility-busy", 234, "HLE_CASE_UTILITY_BUSY", "k_ub_rows", "HLE_UTILITY_BUSY_ROWS"),
+        ("hle-libc-pointers", 236, "HLE_CASE_LIBC_POINTERS", "k_libc_rows", "HLE_LIBC_POINTERS_ROWS"),
     )
     # PSPAutotests' tests/utility/dialog/sizes.expected (recorded on a PSP): the sizes InitStart accepts.
     ACCEPTED_SIZES = (0x5C8, 0x5DC, 0x600, 0x23C, 0x244, 0x2C4, 0x40, 0x44, 0x38, 0x590, 0x598, 0x50, 0x54, 0x64)
@@ -18928,6 +18933,17 @@ class HleArgProbeTests(unittest.TestCase):
                          [("init", "s_ub_refused"), ("nkUtilSavedataInitStart", "s_ub_refused"),
                           ("nkUtilSavedataInitStart", "s_ub_block")])
         self.assertIn("s_ub_block[0x30u / 4u] = 22u;", busy)
+
+    def test_a_kernel_address_always_names_the_probes_own_memory(self) -> None:
+        section = self._section("HLE_CASE_LIBC_POINTERS")
+        self.assertIn("k_libc_forms[HLE_LIBC_FORMS] = {0u, 0x40000000u, 0x80000000u, 0xA0000000u};", section)
+        self.assertEqual(re.findall(r"(\([\w ]+\)\w+|\w+) \+ k_libc_forms\[i\]", section),
+                         ["(uint32_t)s_libc_tv", "(uint32_t)s_libc_tv", "(uint32_t)s_libc_tz",
+                          "(uintptr_t)hle_libc_measure"])
+        self.assertEqual(re.findall(r"0x(?:8|A|D)[0-9A-F]{7}u", section), ["0x80000000u", "0xA0000000u", "0xDEADBEEFu"])
+        self.assertNotIn("NULL", section)
+        self.assertEqual(len(re.findall(r"hle_step\(\"libcptr-[a-z]+\"\);\n[^\n]*(?:get_time|get_day|ByAddress)\(",
+                                        section)), 4)
 
     def test_the_first_language_is_back_before_anything_is_written(self) -> None:
         section = self._section("HLE_CASE_IMPOSE_LANGUAGE")
@@ -23704,6 +23720,7 @@ class Record20261015Tests(unittest.TestCase):
             ("hle-utility-args", "PSP-HLE-UTILITY-ARGS-001", "NOT_RUN"),
             ("hle-impose-language", "PSP-HLE-IMPOSE-LANG-001", "NOT_RUN"),
             ("hle-utility-busy", "PSP-HLE-UTILITY-BUSY-001", "NOT_RUN"),
+            ("hle-libc-pointers", "PSP-HLE-LIBC-PTR-001", "NOT_RUN"),
             ("hle-io-seek-edges", "PSP-HLE-IO-SEEK-002", "MEASURED"),
             ("hle-io-open-cells", "PSP-HLE-IO-OPEN-001", "MEASURED"),
             ("cpu-edges", "PSP-CPU-EDGES-001", "MEASURED"),

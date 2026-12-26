@@ -2123,6 +2123,9 @@ HLE_UTILITY_BUSY_ROWS = (
     ("utilbusy-after-sharing", 6), ("utilbusy-after-savedata", 3), ("utilbusy-dialog", 8),
 )
 _register_campaign_probe("hle-utility-busy", "PSP-HLE-UTILITY-BUSY-001", HLE_UTILITY_BUSY_ROWS)
+# hle-libc-pointers (236): kernel addresses of the probe's own memory, #6094 too.
+HLE_LIBC_POINTERS_ROWS = (("libcptr-time", 15), ("libcptr-day", 12), ("libcptr-zone", 12), ("libcptr-module", 4))
+_register_campaign_probe("hle-libc-pointers", "PSP-HLE-LIBC-PTR-001", HLE_LIBC_POINTERS_ROWS)
 
 # hle-adhoc-pdp (207, probe_hle_measure.c): #4740's lone-console ad hoc PDP sockets, built on
 # case 204's two workers. The group is created before the address is read: a PSP has no local

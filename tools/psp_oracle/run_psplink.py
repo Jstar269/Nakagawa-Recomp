@@ -338,6 +338,7 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
     "hle-utility-args": 60,
     "hle-impose-language": 60,
     "hle-utility-busy": 120,
+    "hle-libc-pointers": 60,
 }
 
 

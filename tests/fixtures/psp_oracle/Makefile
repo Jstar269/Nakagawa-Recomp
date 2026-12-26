@@ -297,6 +297,9 @@ CASE_ID = 233
 # 234: what the other dialogs answer while a savedata dialog that shows nothing is active.
 else ifeq ($(CASE),hle-utility-busy)
 CASE_ID = 234
+# 236: kernel addresses of the probe's own memory for the libc clock calls (probe_hle_measure.c).
+else ifeq ($(CASE),hle-libc-pointers)
+CASE_ID = 236
 # 106-108: the HLE issue cells (probe_hle_issues.c). 106 is the #356 model-getter and
 # #326 vrnd carry / vscmp batch; 107 the #325 interrupt and timer delivery cells; 108 the
 # #326 VFPU form words (vh2f, vuc2i, vsocp, vwbn, vrndf1/2).
@@ -810,6 +813,9 @@ OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(
 else ifeq ($(CASE),hle-utility-busy)
 TARGET = $(BUILD_DIR)/hle_utility_busy
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
+else ifeq ($(CASE),hle-libc-pointers)
+TARGET = $(BUILD_DIR)/hle_libc_pointers
+OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),hle-utility-args)
 TARGET = $(BUILD_DIR)/hle_utility_args
 OBJS = $(BUILD_DIR)/probe_hle_measure.o $(BUILD_DIR)/threadman_user_imports.o $(BUILD_DIR)/hle_utility_imports.o
@@ -1366,6 +1372,14 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNet --forbid-library sceNetApctl --forbid-library sceNetAdhoc
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhocctl --forbid-library sceReg --forbid-library sceUmdUser
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceOpenPSID
+endif
+# hle-libc-pointers (236): the CRT's two sceUtility calls. No net, registry, disc or menu setting call.
+ifeq ($(CASE),hle-libc-pointers)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceUtility=0xA5DA2406,0x34B78343
+USER_MODE_IMPORT_GATE_ARGS += --exact-library sceNetInet=0x8D7284EA,0xCDA85C99,0x7AA671BC,0xFBABE411
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNet --forbid-library sceNetApctl --forbid-library sceNetAdhoc
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceNetAdhocctl --forbid-library sceReg --forbid-library sceUmdUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceOpenPSID --forbid-library sceImpose
 endif
 # hle-adhoc-pdp (207): case 204's set plus sceNetGetLocalEtherAddr and, from sceNetAdhoc, the PDP
 # Create, Delete, Send, Recv and GetPdpStat calls. The WLAN MAC call (sceWlanGetEtherAddr), PTP,
