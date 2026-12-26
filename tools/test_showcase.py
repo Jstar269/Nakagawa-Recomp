@@ -412,6 +412,76 @@ class ShowcaseRuntimeRunTests(unittest.TestCase):
         self.assertEqual(showcase.SMOKE_EXIT_VBLANK, 3 * showcase.WINDOW_VBLANKS)
 
 
+class ShowcaseRestartTests(unittest.TestCase):
+    """The restart check's own rules (#5737): it fails for no save, another score or a late frame."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory(prefix="showcase-restart-")
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    def _frame(self, score: int, best: int) -> Path:
+        """A frame with both numbers drawn as breakout/main.c draws them (draw_digit's rectangles)."""
+        pixels = [[bytes((16, 24, 32))] * 480 for _ in range(272)]
+        # Segment a to g: x, y, width and height from the digit's corner.
+        rects = ((2, 0, 12, 3), (14, 2, 3, 12), (14, 17, 3, 12), (2, 28, 12, 3), (-1, 17, 3, 12),
+                 (-1, 2, 3, 12), (2, 14, 12, 3))
+        lit = ("abcdef", "bc", "abdeg", "abcdg", "bcfg", "acdfg", "acdefg", "abc", "abcdefg", "abcdfg")
+        for value, (left, top, color) in ((score, showcase.BREAKOUT_SCORE_AT),
+                                          (best, showcase.BREAKOUT_BEST_AT)):
+            for place, digit in enumerate(f"{value:05d}"):
+                for segment in lit[int(digit)]:
+                    x, y, width, height = rects["abcdefg".index(segment)]
+                    for row in pixels[top + y:top + y + height]:
+                        start = left + place * 22 + x
+                        row[start:start + width] = [color] * width
+        path = self.root / "frame.ppm"
+        path.write_bytes(b"P6\n480 272\n255\n" + b"".join(b"".join(row) for row in pixels))
+        return path
+
+    def test_every_digit_is_read_off_the_frame(self) -> None:
+        for score, best in ((1234, 56789), (0, 98765)):
+            frame = self._frame(score, best)
+            self.assertEqual(showcase.read_breakout_number(frame, showcase.BREAKOUT_SCORE_AT), score)
+            self.assertEqual(showcase.read_breakout_number(frame, showcase.BREAKOUT_BEST_AT), best)
+
+    def test_a_frame_without_the_numbers_is_an_error_not_a_zero(self) -> None:
+        blank = self.root / "blank.ppm"
+        blank.write_bytes(b"P6\n480 272\n255\n" + bytes(480 * 272 * 3))
+        with self.assertRaisesRegex(showcase.ShowcaseError, "is no digit"):
+            showcase.read_breakout_number(blank, showcase.BREAKOUT_BEST_AT)
+
+    def test_a_start_that_shows_another_best_score_fails(self) -> None:
+        showcase.check_restart_frame(self._frame(10, 30), 30, "TEST00008")
+        for best in (0, 10, 20, 40):
+            with self.subTest(best=best), self.assertRaisesRegex(
+                    showcase.ShowcaseError, f"shows best score {best}, but 30 was saved"):
+                showcase.check_restart_frame(self._frame(0, best), 30, "TEST00008")
+
+    def test_a_game_that_reached_the_saved_score_itself_proves_nothing(self) -> None:
+        with self.assertRaisesRegex(showcase.ShowcaseError, "does not show that the save was loaded"):
+            showcase.check_restart_frame(self._frame(30, 30), 30, "TEST00008")
+
+    def test_the_saved_score_comes_from_a_whole_save(self) -> None:
+        with self.assertRaisesRegex(showcase.ShowcaseError, "did not create its save"):
+            showcase.breakout_saved_score(self.root)
+        save = self.root / showcase.BREAKOUT_SAVE
+        save.mkdir(parents=True)
+        (save / "SCORE.BIN").write_bytes((30).to_bytes(4, "little"))
+        with self.assertRaisesRegex(showcase.ShowcaseError, "did not create its save"):
+            showcase.breakout_saved_score(self.root)  # no PARAM.SFO: not a save the PSP lists
+        (save / "PARAM.SFO").write_bytes(b"synthetic")
+        self.assertEqual(showcase.breakout_saved_score(self.root), 30)
+        (save / "SCORE.BIN").write_bytes(b"")
+        with self.assertRaisesRegex(showcase.ShowcaseError, "has 0 bytes"):
+            showcase.breakout_saved_score(self.root)
+
+    def test_a_missing_launcher_fails_by_name(self) -> None:
+        with mock.patch.object(showcase, "PLAYER", self.root / "nakagawa_player"), \
+                self.assertRaisesRegex(showcase.ShowcaseError, "run `make player` first"):
+            showcase._smoke_restart(showcase.DEMOS[1], self.root)
+
+
 class ShowcaseImageTests(unittest.TestCase):
     def test_framebuffer_metrics_require_visible_pixels(self) -> None:
         background = bytes((16, 24, 32))
