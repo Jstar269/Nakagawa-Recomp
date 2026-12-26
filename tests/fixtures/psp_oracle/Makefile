@@ -425,6 +425,9 @@ else ifeq ($(CASE),ge-time-misc)
 CASE_ID = 279
 else ifeq ($(CASE),ge-time-all)
 CASE_ID = 1275
+# 281: the same cache, its size and lines (probe_ge_sample.c, PSP-GE-TEXCACHE-002).
+else ifeq ($(CASE),ge-tex-cache-2)
+CASE_ID = 281
 # 194: #3325's antialiased-line cells (probe_ge_aa_line.c, PSP-GE-AALINE-001): the coverage alpha
 # of an antialiased line pixel and where an antialiased textured line takes its texel from.
 else ifeq ($(CASE),ge-aa-line)
@@ -1125,6 +1128,9 @@ OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE texture cache cells: the same source as the sample-point cells, case 280.
 else ifeq ($(CASE),ge-tex-cache)
 TARGET = $(BUILD_DIR)/ge_tex_cache
+OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
+else ifeq ($(CASE),ge-tex-cache-2)
+TARGET = $(BUILD_DIR)/ge_tex_cache_2
 OBJS = $(BUILD_DIR)/probe_ge_sample.o $(BUILD_DIR)/threadman_user_imports.o
 # The GE antialiased-line cells: their own source with the same writer, ThreadManForUser
 # block and module lifecycle as the GE sample-point cells, case 194.

@@ -4067,7 +4067,8 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                          | {260, 261, 262}
                          | {240, 241, 242, 243, 244, 245}
                          | {230, 231, 232, 233, 234, 236}
-                         | {275, 276, 277, 278, 279, 1275},
+                         | {275, 276, 277, 278, 279, 1275}
+                         | {281},
                          set(ids))
         self.assertNotIn("psp_b1_imports.S", self.makefile)
         self.assertNotIn("psp_b2_imports.S", self.makefile)
@@ -13982,10 +13983,10 @@ class GeSampleProbeTests(unittest.TestCase):
         )
         # ge-tex-cache (#5676) too, right after that one.
         cache_only = (
-            "#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE\n"
+            "#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE || PSP_ORACLE_CASE == GE_CASE_TEX_CACHE_2\n"
             "    if (s_tc_pending) return 1;   /* the same for its lists */\n"
             "#endif\n",
-            "#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE\n"
+            "#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE || PSP_ORACLE_CASE == GE_CASE_TEX_CACHE_2\n"
             "    if (s_tc_pending) return 1;\n"
             "#endif\n",
         )
@@ -24268,6 +24269,7 @@ class Record20261015Tests(unittest.TestCase):
             ("partition-frag", "PSP-KERNEL-PARTITION-002", "MEASURED"),
             ("partition-high-frag", "PSP-KERNEL-PARTITION-003", "MEASURED"),
             ("ge-tex-cache", "PSP-GE-TEXCACHE-001", "MEASURED"),
+            ("ge-tex-cache-2", "PSP-GE-TEXCACHE-002", "NOT_RUN"),
             ("ge-transfer-mirror", "PSP-GE-XFER-MIRROR-001", "MEASURED"),
             ("ge-exact-blend", "PSP-GE-EXACT-001", "MEASURED"),
             ("ge-exact-texfunc", "PSP-GE-EXACT-002", "MEASURED"),

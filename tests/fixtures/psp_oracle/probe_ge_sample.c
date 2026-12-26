@@ -36,6 +36,8 @@
 //     list shape. Its own section; see there.
 //   CASE=ge-tex-cache (PSP-GE-TEXCACHE-001, #5676, #3311): when a texture that was rewritten shows:
 //     in main memory and VRAM, in the same list and the next, with and without a TEXFLUSH.
+//   CASE=ge-tex-cache-2 (PSP-GE-TEXCACHE-002): the cache's size, its lines in each format, other reads
+//     of the same bytes, GE contexts, and a TEXFLUSH behind a block transfer.
 //   CASE=ge-transfer-mirror (PSP-GE-XFER-MIRROR-001, #3578): where the GE's block transfers write
 //     and read when a rectangle runs through the 0x04200000 or 0x04600000 VRAM view or crosses
 //     0x04200000 or 0x04400000. Game context only; each cell writes only the VRAM it measures
@@ -142,6 +144,7 @@ PSP_HEAP_SIZE_KB(64);
 #define GE_CASE_TIME_FILL 278
 #define GE_CASE_TIME_MISC 279
 #define GE_CASE_TIME_ALL 1275
+#define GE_CASE_TEX_CACHE_2 281
 
 #if PSP_ORACLE_CASE == GE_CASE_SAMPLE
 #define HLE_CAMPAIGN_ID "ge-sample"
@@ -254,6 +257,11 @@ static volatile int s_tc_pending;
 #define HLE_CAMPAIGN_ID "ge-time-misc"
 #define HLE_TEST_ID "PSP-GE-TIME-005"
 #define HLE_LOG "host0:/ge_time_misc_log.txt"
+#elif PSP_ORACLE_CASE == GE_CASE_TEX_CACHE_2
+#define HLE_CAMPAIGN_ID "ge-tex-cache-2"
+#define HLE_TEST_ID "PSP-GE-TEXCACHE-002"
+#define HLE_LOG "host0:/ge_tex_cache_2_log.txt"
+static volatile int s_tc_pending;
 #else
 #error probe_ge_sample.c has no case for this PSP_ORACLE_CASE
 #endif
@@ -273,7 +281,7 @@ int module_stop(SceSize args, void *argp)
     /* A list of this PRX may still be queued: the GE would read freed memory. */
     if (s_gx_pending) return 1;
 #endif
-#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE
+#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE || PSP_ORACLE_CASE == GE_CASE_TEX_CACHE_2
     if (s_tc_pending) return 1;   /* the same for its lists */
 #endif
     const SceUID main_thread = s_hle_main_thread;
@@ -294,7 +302,7 @@ int module_stop(SceSize args, void *argp)
 #if PSP_ORACLE_CASE == GE_CASE_TRANSFER_MIRROR
     if (s_gx_pending) return 1;
 #endif
-#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE
+#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE || PSP_ORACLE_CASE == GE_CASE_TEX_CACHE_2
     if (s_tc_pending) return 1;
 #endif
     if (sceKernelDeleteThread(main_thread) < 0) {
@@ -6199,7 +6207,7 @@ static int hle_run(void)
 #endif /* GE_CASE_TRANSFER_MIRROR */
 
 /* ------------------------------------------------------------------------- */
-#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE
+#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE || PSP_ORACLE_CASE == GE_CASE_TEX_CACHE_2
 
 #include <pspdisplay.h>
 #include <psputils.h>
@@ -6254,7 +6262,11 @@ static int hle_run(void)
 #define TC_B_H 256u
 #define TC_PAGE_BYTES 0x8000u
 #define TC_LIST_WORDS 512u
+#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE
 #define TC_VTX_WORDS 80u
+#else
+#define TC_VTX_WORDS 160u
+#endif
 #define TC_POLLS 5000u
 #define TC_POLL_US 100u
 #define TC_GREEN 0x00c000u
@@ -6262,6 +6274,7 @@ static int hle_run(void)
 #define TC_STALLING 3
 #define TC_SENTINEL 0xa5a5a5a5u
 
+#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE
 enum { TC_PAGE, TC_BIG, TC_CLUT, TC_T8, TC_RTT, TC_OVER_COLD, TC_OVER_WARM, TC_XFER, TC_LINE_ONE, TC_LINE_ROW,
        TC_LINE_COL, TC_LINE_SWZ, TC_K1 };
 enum { TX_BARE, TX_ADDR, TX_SWAP, TX_FLUSH, TX_SYNC, TX_O1, TX_O2, TX_O4, TX_O8, TX_O16, TX_WAIT, TX_LOAD, TX_BOTH };
@@ -6336,9 +6349,12 @@ static const struct tc_cell s_tc_cells[TC_CELL_COUNT] = {
 };
 
 _Static_assert(sizeof(s_tc_cells) / sizeof(s_tc_cells[0]) == TC_CELL_COUNT, "TC_CELL_COUNT");
+#endif
 
+#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE
 static uint32_t s_tc_page[TC_PAGE_BYTES / 4u] __attribute__((aligned(64)));
 static uint32_t s_tc_other[0x4000u / 4u] __attribute__((aligned(64)));
+#endif
 static uint32_t s_tc_clut[256] __attribute__((aligned(64)));
 static uint32_t s_tc_vtx[TC_VTX_WORDS] __attribute__((aligned(64)));
 static uint32_t s_tc_list[TC_LIST_WORDS] __attribute__((aligned(64)));
@@ -6367,6 +6383,7 @@ static uint32_t tc_fbits(float f)
     return u;
 }
 
+#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE
 /* What a cell reads: the texture's size, its width in memory, and the texels of each of the two draws. */
 struct tc_shape {
     uint32_t w, h, bufw, t8, swz;
@@ -6465,6 +6482,7 @@ static uint32_t tc_expect(const struct tc_cell *c, const struct tc_shape *s, uin
     }
     return tc_colour(v * s->bufw + u, gen) & 0xffffffu;
 }
+#endif
 
 static void tc_w(uint32_t cmd, uint32_t data)
 {
@@ -6586,6 +6604,7 @@ static void tc_textured(uint32_t u, uint32_t v, uint32_t nu, uint32_t nv, uint32
     tc_sprite(w, 5u, 0x00800183u);     /* through, float texture coordinates and position */
 }
 
+#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE
 static void tc_flat(uint32_t colour, uint32_t w, uint32_t h)
 {
     const uint32_t v[8] = {0xff000000u | colour, 0, 0, 0,
@@ -6646,6 +6665,7 @@ static void tc_change_by_ge(const struct tc_cell *c)
     }
     tc_target(TC_B_OFFSET, TC_B_W, TC_B_H);
 }
+#endif
 
 struct tc_wait {
     uint32_t lists;
@@ -6685,6 +6705,7 @@ static int tc_wait_idle(struct tc_wait *w)
     return w->qid >= 0 && w->idle;
 }
 
+#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE
 /* Ends the list that starts at word `from` and queues it. The words are stored uncached. */
 static int tc_queue(struct tc_wait *w, uint32_t from, uint32_t stall)
 {
@@ -6896,6 +6917,7 @@ static int tc_run_cell(const struct tc_cell *c)
                draw, out, map);
     return going;
 }
+#endif
 
 static uint32_t tc_scanout_refusal(void)
 {
@@ -6907,6 +6929,7 @@ static uint32_t tc_scanout_refusal(void)
     return fb_rc < 0 ? (uint32_t)fb_rc : (uint32_t)(uintptr_t)top;
 }
 
+#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE
 static int hle_run(void)
 {
     static const uint32_t zero[64];
@@ -6922,8 +6945,289 @@ static int hle_run(void)
     sceKernelDcacheWritebackInvalidateAll();
     return why == 0u || refused;
 }
+#endif
 
-#endif /* GE_CASE_TEX_CACHE */
+#if PSP_ORACLE_CASE == GE_CASE_TEX_CACHE_2
+/* ==== The size and the lines of the texture cache (PSP-GE-TEXCACHE-002, #5676, #3311) ====
+ * PSP-GE-TEXCACHE-001 measured that texels once read stay old until a TEXFLUSH or until enough others were read: 12 to 16 KiB
+ * in all fit its cells. This asks for the rest. Each cell reads a page of texels (after a TEXFLUSH), waits, stores a new
+ * generation through the uncached address, and reads the page again in a second list with something in between. No
+ * list is held at a stall. Memory holds one word over and over, 0x0a150a15 old and 0x50815081 new, so every
+ * format tells old from new; with DXT each block then has one colour.
+ *
+ *   cap-N       a 4 KiB 8888 page, then N KiB of others that follow it in memory, N 8 to 16; capv-N: in VRAM.
+ *   cap1-N      a 1 KiB page.
+ *   lru         the page, 8 KiB, the page again, 8 KiB more: old when what was read last stays, new when what came first goes.
+ *               Its first picture is the page as read in between.
+ *   alias-N     N times 1 KiB, each a multiple of 16 KiB behind the page's first: new texels there tell fixed places.
+ *   F-one       F is t4, t8, t16, t32, 565, dxt1, dxt3 or dxt5: a 4 KiB page of it whose texel (5, 3) alone was read: the old
+ *               texels are its line. F-oN: the whole page read, then N KiB of others in the same format.
+ *   as-A-B      the page is read as A, then as B: 8888, 565, t8, t4, another buffer width, swizzled, or a smaller size.
+ *   ctx-*       the second list, the first or an empty one in between has a GE context of its own; -none: none has. The second
+ *               list sends the whole state again, without a TEXFLUSH.
+ *   xf-X-R      run R, 0 to 7, of a 64x64 page that the GE copies there in the same list, and X in front of the read:
+ *               flush, sync-flush, flush-sync, or nop-flush (256 NOPs first).
+ *
+ * Records per cell: `<cell>` (16 words: lists queued, the last sceGeListEnQueue result, its sceGeListSync and sceGeDrawSync
+ * peeks, idle, sceGeBreak's result, microseconds of the first and of the last wait, the first picture's old, new and other
+ * texels, the second's, its first other pixel, words of the page) and `<cell>-old` (64 words: a bit for each texel of the
+ * second picture that is old, row by row, 32 a word; above 2048 texels a bit for each four in a row).
+ *
+ * Safety: as ge-tex-cache's. No stall, no SIGNAL; the block transfers come last. */
+
+enum { T2_8888 = 3, T2_565 = 0, T2_T4 = 4, T2_T8 = 5, T2_T16 = 6, T2_T32 = 7, T2_DXT1 = 8, T2_DXT3 = 9, T2_DXT5 = 10 };
+enum { T2_CAP, T2_LRU, T2_ALIAS, T2_ONE, T2_AS, T2_CTX, T2_XFER };
+#define T2_OLD 0x0a150a15u
+#define T2_NEW 0x50815081u
+#define T2_MEM_BYTES (0x4000u * 9u)
+
+struct t2_cell {
+    char name[20];
+    uint8_t kind, fmt, vram, n;     /* n: KiB of others, or which one of its kind */
+    uint8_t page;                   /* KiB */
+};
+
+struct t2_view { uint32_t fmt, w, h, bufw, swz; };
+
+static uint32_t s_t2_mem[T2_MEM_BYTES / 4u] __attribute__((aligned(64)));
+static PspGeContext s_t2_ctx __attribute__((aligned(64)));
+
+static uint32_t t2_bits(uint32_t fmt)
+{
+    static const uint8_t bits[11] = {16, 16, 16, 32, 4, 8, 16, 32, 4, 8, 8};
+    return bits[fmt];
+}
+
+/* A page of `kib` KiB in format `fmt`: 128 bytes a row, 64 with 4 and with 8 bits, 64 texels in 1 KiB of 8888. */
+static struct t2_view t2_page(uint32_t fmt, uint32_t kib)
+{
+    const uint32_t bits = t2_bits(fmt), w = kib == 1u ? 16u : bits == 4u ? 128u : bits == 32u ? 32u : 64u;
+    const struct t2_view v = {fmt, w, kib * 8192u / bits / w, w, 0u};
+    return v;
+}
+
+/* The colour of texel (u, v) when memory is full of `word`. */
+static uint32_t t2_colour(uint32_t fmt, uint32_t word, uint32_t u)
+{
+    const uint32_t half = word & 0xffffu;       /* both halves are alike */
+    uint32_t i = half & 0xffu;
+    if (fmt == T2_8888) return word & 0xffffffu;
+    if (fmt == T2_565 || fmt >= T2_DXT1) {
+        const uint32_t dxt = fmt >= T2_DXT1;    /* red in the high bits there */
+        const uint32_t r = dxt ? half >> 11 : half & 31u, g = half >> 5 & 63u, b = dxt ? half & 31u : half >> 11;
+        return (r << 3 | r >> 2) | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2) << 16;
+    }
+    if (fmt == T2_T4) i = word >> (4u * (u & 7u)) & 15u;
+    if (fmt == T2_T8) i = word >> (8u * (u & 3u)) & 255u;
+    return i | (255u - i) << 8 | (i ^ 0x55u) << 16;
+}
+
+static int t2_is(uint32_t fmt, uint32_t got, uint32_t want)
+{
+    const int32_t near = fmt == T2_565 || fmt >= T2_DXT1 ? 8 : 0;       /* how the GE widens 5 and 6 bits */
+    for (uint32_t s = 0; s < 24u; s += 8u) {
+        const int32_t d = (int32_t)(got >> s & 255u) - (int32_t)(want >> s & 255u);
+        if (d > near || d < -near) return 0;
+    }
+    return 1;
+}
+
+static void t2_fill(uint32_t *mem, uint32_t bytes, uint32_t word)
+{
+    for (uint32_t i = 0; i < bytes / 4u; i++) tc_uncached(mem)[i] = word;
+    __asm__ volatile("sync" ::: "memory");
+}
+
+static void t2_bind(const struct t2_view *v, uint32_t at)
+{
+    tc_w(0xc2, v->swz);
+    tc_w(0xc3, v->fmt);
+    tc_address(at, v->bufw);
+    tc_size(v->w, v->h);
+}
+
+/* Reads `bytes` of other texels from `at` on in the page's format, all of them: 64 rows a sprite. */
+static void t2_others(const struct t2_view *page, uint32_t at, uint32_t bytes)
+{
+    struct t2_view o = *page;
+    const uint32_t rows = bytes / (o.bufw * t2_bits(o.fmt) / 8u);
+    o.h = 512u;
+    t2_bind(&o, at);
+    for (uint32_t v = 0; v < rows; v += 64u) tc_textured(0u, v, o.w, rows - v < 64u ? rows - v : 64u, 0u, 128u);
+}
+
+static int t2_queue(struct tc_wait *w, uint32_t from, int own)
+{
+    PspGeListArgs args;
+    memset(&args, 0, sizeof(args));
+    args.size = sizeof(args);
+    args.context = &s_t2_ctx;
+    tc_w(0x0f, 0);
+    tc_w(0x0c, 0);
+    __asm__ volatile("sync" ::: "memory");
+    s_tc_pending = 1;
+    w->qid = sceGeListEnQueue(s_tc_list + from, NULL, -1, own ? &args : NULL);
+    w->list_state = w->qid;
+    w->draw_state = -1;
+    w->lists++;
+    return tc_wait_idle(w);
+}
+
+static void t2_judge(const struct t2_view *v, uint32_t u0, uint32_t nu, uint32_t nv, uint32_t y0, uint32_t *n, uint32_t *map, uint32_t *odd)
+{
+    const uint32_t each = nu * nv > 2048u ? 4u : 1u;
+    for (uint32_t y = 0; y < nv; y++) {
+        for (uint32_t x = 0; x < nu; x++) {
+            const uint32_t got = tc_uncached(tc_vram(TC_B_OFFSET))[(y0 + y) * TC_B_W + x] & 0xffffffu;
+            const uint32_t k = t2_is(v->fmt, got, t2_colour(v->fmt, T2_OLD, u0 + x)) ? 0u
+                               : t2_is(v->fmt, got, t2_colour(v->fmt, T2_NEW, u0 + x)) ? 1u : 2u;
+            const uint32_t bit = (y * nu + x) / each;
+            if (k == 2u && n[2] == 0u && odd != NULL) *odd = got;
+            if (k == 0u && map != NULL) map[bit / 32u] |= 1u << (bit % 32u);
+            n[k]++;
+        }
+    }
+}
+
+/* One cell. Returns 0 when the GE did not end a list: nothing more is queued then. */
+static int t2_run_cell(const struct t2_cell *c)
+{
+    static uint32_t map[64];
+    static char name[32];
+    const int xfer = c->kind == T2_XFER;
+    uint32_t *const mem = c->vram ? tc_vram(TC_T_OFFSET) : s_t2_mem;
+    const uint32_t at = tc_phys(mem), bytes = xfer ? 0x4000u : (uint32_t)c->page * 1024u;
+    struct t2_view page = xfer ? (struct t2_view){T2_8888, 64u, 64u, 64u, 0u} : t2_page(c->fmt, c->page), then = page;
+    struct tc_wait w = {0u, -1, -1, -1, 0, 0, 2u, 0u, 0u};
+    uint32_t out[16], first[3] = {0u, 0u, 0u}, second[3] = {0u, 0u, 0u}, odd = 0;
+    hle_step(c->name);
+    memset(map, 0, sizeof(map));
+    if (c->kind == T2_AS) {                     /* A in c->fmt, B by c->n */
+        static const struct t2_view as[8] = {
+            {T2_565, 64u, 32u, 64u, 0u}, {T2_T8, 128u, 32u, 128u, 0u}, {T2_8888, 32u, 32u, 32u, 0u}, {T2_8888, 32u, 32u, 32u, 0u},
+            {T2_T4, 128u, 64u, 128u, 0u}, {T2_8888, 16u, 64u, 16u, 0u}, {T2_8888, 32u, 32u, 32u, 1u}, {T2_8888, 16u, 16u, 32u, 0u},
+        };
+        then = as[c->n];
+    }
+    sceKernelDcacheWritebackInvalidateAll();
+    volatile uint32_t *const b = tc_uncached(tc_vram(TC_B_OFFSET));
+    for (uint32_t i = 0; i < TC_B_W * TC_B_H; i++) b[i] = 0u;
+    t2_fill(mem, c->vram ? TC_PAGE_BYTES : T2_MEM_BYTES, T2_OLD);
+    if (xfer) t2_fill(s_t2_mem, 0x4000u, T2_NEW);
+    for (uint32_t i = 0; i < 256u; i++) tc_uncached(s_tc_clut)[i] = 0xff000000u | t2_colour(T2_T32, i, 0u);
+
+    s_tc_n = 0;
+    s_tc_v = 0;
+    tc_state();
+    tc_clut_address(tc_phys(s_tc_clut));
+    tc_w(0xc5, 0x00ff03u);                      /* 8888 entries */
+    tc_w(0xc4, 32u);
+    t2_bind(&page, at);
+    tc_w(0xcb, 0);                              /* the only TEXFLUSH but xf's */
+    const uint32_t fw = c->kind == T2_ONE ? 1u : page.w, fh = c->kind == T2_ONE ? 1u : page.h;
+    tc_textured(c->kind == T2_ONE ? 5u : 0u, c->kind == T2_ONE ? 3u : 0u, fw, fh, 0u, 0u);
+    int going = t2_queue(&w, 0u, c->kind == T2_CTX && c->n == 1u);
+    if (going && c->kind == T2_CTX && c->n == 2u) {
+        const uint32_t from = s_tc_n;
+        going = t2_queue(&w, from, 1);
+    }
+    if (going) {
+        const uint32_t from = s_tc_n;
+        if (!xfer) t2_fill(mem, bytes, T2_NEW);
+        if (c->kind == T2_CAP && c->n) t2_others(&page, at + bytes, c->n * 1024u);
+        if (c->kind == T2_LRU) {
+            t2_others(&page, at + bytes, 0x2000u);
+            t2_bind(&page, at);
+            tc_textured(0u, 0u, page.w, page.h, 0u, 0u);
+            t2_others(&page, at + bytes + 0x2000u, 0x2000u);
+        }
+        for (uint32_t i = 1; c->kind == T2_ALIAS && i <= c->n; i++) t2_others(&page, at + i * 0x4000u, 1024u);
+        if (xfer) {
+            const uint32_t src = tc_phys(s_t2_mem);
+            tc_w(0xb2, src & 0x00fffff0u);
+            tc_w(0xb3, (src >> 8 & 0x00ff0000u) | 64u);
+            tc_w(0xb4, at & 0x00fffff0u);
+            tc_w(0xb5, (at >> 8 & 0x00ff0000u) | 64u);
+            tc_w(0xeb, 0);
+            tc_w(0xec, 0);
+            tc_w(0xee, 63u | 63u << 10);
+            tc_w(0xea, 1u);                     /* 32-bit pixels */
+            for (uint32_t i = 0; c->n == 3u && i < 256u; i++) tc_w(0x00, 0);
+            if (c->n == 1u) tc_w(0xcc, 0);
+            tc_w(0xcb, 0);
+            if (c->n == 2u) tc_w(0xcc, 0);
+        }
+        if (c->kind == T2_CTX) tc_state();      /* a list with a context puts the state back at its end */
+        if (c->kind != T2_ONE && !xfer) t2_bind(&then, at);
+        tc_textured(0u, 0u, then.w, then.h, 0u, 64u);
+        going = t2_queue(&w, from, c->kind == T2_CTX && c->n == 0u);
+    }
+    t2_judge(&page, c->kind == T2_ONE ? 5u : 0u, fw, fh, 0u, first, NULL, NULL);
+    t2_judge(&then, 0u, then.w, then.h, 64u, second, map, &odd);
+    out[0] = w.lists; out[1] = (uint32_t)w.qid; out[2] = (uint32_t)w.list_state; out[3] = (uint32_t)w.draw_state;
+    out[4] = (uint32_t)w.idle; out[5] = (uint32_t)w.break_rc; out[6] = w.first_us; out[7] = w.last_us;
+    memcpy(&out[8], first, sizeof(first));
+    memcpy(&out[11], second, sizeof(second));
+    out[14] = odd;
+    out[15] = bytes / 4u;
+    const char *const status = w.qid < 0 ? "FAIL" : going ? "PASS" : "TIMEOUT";
+    hle_record(c->name, status, second[0], out, 16);
+    snprintf(name, sizeof(name), "%s-old", c->name);
+    hle_record(name, status, second[0], map, 64);
+    return going;
+}
+
+static uint32_t s_t2_why;
+
+static void t2_do(uint32_t kind, uint32_t fmt, uint32_t vram, uint32_t n, uint32_t page, const char *form, const char *a, uint32_t b)
+{
+    static const uint32_t zero[64];
+    struct t2_cell c = {"", (uint8_t)kind, (uint8_t)fmt, (uint8_t)vram, (uint8_t)n, (uint8_t)page};
+    char old[32];
+    if (a != NULL) snprintf(c.name, sizeof(c.name), form, a, (unsigned int)b);
+    else snprintf(c.name, sizeof(c.name), form, (unsigned int)b);
+    if (s_t2_why == 0u) {
+        if (!t2_run_cell(&c)) s_t2_why = TC_SENTINEL;
+        return;
+    }
+    snprintf(old, sizeof(old), "%s-old", c.name);
+    hle_record(c.name, "SKIP", s_t2_why, zero, 16);
+    hle_record(old, "SKIP", s_t2_why, zero, 64);
+}
+
+static int hle_run(void)
+{
+    static const struct { const char *name; uint8_t fmt; } format[8] = {
+        {"t4", T2_T4}, {"t8", T2_T8}, {"t16", T2_T16}, {"t32", T2_T32}, {"565", T2_565},
+        {"dxt1", T2_DXT1}, {"dxt3", T2_DXT3}, {"dxt5", T2_DXT5},
+    };
+    static const struct { const char *name; uint8_t fmt; } as[8] = {
+        {"as-8888-565", T2_8888}, {"as-8888-t8", T2_8888}, {"as-565-8888", T2_565}, {"as-t8-8888", T2_T8},
+        {"as-t8-t4", T2_T8}, {"as-width", T2_8888}, {"as-swz", T2_8888}, {"as-size", T2_8888},
+    };
+    static const char *const ctx[4] = {"ctx-second", "ctx-first", "ctx-between", "ctx-none"};
+    static const char *const behind[4] = {"flush", "sync-flush", "flush-sync", "nop-flush"};
+    static const uint8_t kib[4] = {4, 8, 12, 16};
+    s_t2_why = tc_scanout_refusal();
+    const int refused = s_t2_why != 0u;
+    for (uint32_t n = 8; n <= 16u; n++) t2_do(T2_CAP, T2_8888, 0u, n, 4u, "cap-%u", NULL, n);
+    for (uint32_t n = 11; n <= 13u; n++) t2_do(T2_CAP, T2_8888, 1u, n, 4u, "capv-%u", NULL, n);
+    for (uint32_t n = 9; n <= 15u; n++) t2_do(T2_CAP, T2_8888, 0u, n, 1u, "cap1-%u", NULL, n);
+    t2_do(T2_LRU, T2_8888, 0u, 0u, 4u, "%s", "lru", 0u);
+    for (uint32_t n = 2; n <= 8u; n *= 2u) t2_do(T2_ALIAS, T2_8888, 0u, n, 4u, "alias-%u", NULL, n);
+    for (uint32_t i = 0; i < 8u; i++) t2_do(T2_AS, as[i].fmt, 0u, i, 4u, "%s", as[i].name, 0u);
+    for (uint32_t i = 0; i < 4u; i++) t2_do(T2_CTX, T2_8888, 0u, i, 4u, "%s", ctx[i], 0u);
+    for (uint32_t f = 0; f < 8u; f++) {
+        t2_do(T2_ONE, format[f].fmt, 0u, 0u, 4u, "%s-one", format[f].name, 0u);
+        for (uint32_t k = 0; k < 4u; k++) t2_do(T2_CAP, format[f].fmt, 0u, kib[k], 4u, "%s-o%u", format[f].name, kib[k]);
+    }
+    for (uint32_t r = 0; r < 32u; r++) t2_do(T2_XFER, T2_8888, 1u, r & 3u, 16u, "xf-%s-%u", behind[r & 3u], r / 4u);
+    sceKernelDcacheWritebackInvalidateAll();
+    return s_t2_why == 0u || refused;
+}
+#endif /* GE_CASE_TEX_CACHE_2 */
+
+#endif /* GE_CASE_TEX_CACHE, GE_CASE_TEX_CACHE_2 */
 
 /* ------------------------------------------------------------------------- */
 #if (PSP_ORACLE_CASE >= GE_CASE_EXACT_BLEND && PSP_ORACLE_CASE <= GE_CASE_EXACT_RASTER) || PSP_ORACLE_CASE == GE_CASE_EXACT_REST
