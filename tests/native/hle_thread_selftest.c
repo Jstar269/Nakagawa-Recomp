@@ -8368,6 +8368,9 @@ static void test_fd_namespace(void) {
     static const char rename_nonexist[] = "ms0:/NAKAGAWA_NONEXIST_RENAME.TXT";
     static const char rename_dst_guest[] = "ms0:/NAKAGAWA_RENAMED_RESULT.TXT";
     char rename_dst_host[256];
+    /* Also under the other case, which a failed run can leave behind and a rename now finds taken. */
+    fd_host_path(rename_dst_host, sizeof(rename_dst_host), "ms0:/nakagawa_renamed_result.txt");
+    nk_remove_utf8(rename_dst_host);
     fd_host_path(rename_dst_host, sizeof(rename_dst_host), rename_dst_guest);
     nk_remove_utf8(rename_dst_host);
 
