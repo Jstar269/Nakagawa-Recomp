@@ -2005,9 +2005,11 @@ them. Against the 441-frame pulls of WASAPI and the 1024-frame pulls of DirectSo
 PC, a 2048-frame channel holds nothing back, a 1024-frame one holds 89 or 672 frames, and a 256-frame
 one 857 or 1440 (64 more on Output2 and SRC, whose rest leaves nothing out). When a blocking output's wait ends later than the reserve covers, the reserve grows by
 whole display periods, up to three, for the rest of the run, and stderr says so in one
-`AUDIO_RESERVE:` line; a longer stall is a halt and grows nothing. A channel
+`AUDIO_RESERVE:` line. A wake later than that gives every channel a second block instead, with another
+`AUDIO_RESERVE:` line. A channel
 the device has played dry (a pull came while its stream had nothing to give) gets the hold as
-silence ahead of its next push; when that push is a counted dropout, `starved_ms` includes the
+silence ahead of its next push; after a late wake that emptied it, the guest's next output returns at
+once and its block takes the place of up to that much of the silence. When that push is a counted dropout, `starved_ms` includes the
 silence. The time the device stood stopped while a window move or resize held the game is not
 silence and is left out, a refused restart and its retry included. The start-up line
 `audio: the host device takes N frames at R Hz per pull (T ms, M mixer frames)` gives SDL's chunk
