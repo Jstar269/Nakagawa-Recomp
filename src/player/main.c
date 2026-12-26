@@ -9746,6 +9746,7 @@ static void player_loop_start(PlayerRun *run) {
             app->settings.launcher_window_position_valid, &run->startup_window);
     }
     player_ui_test_end_first_frame(&run->ui_test, app, run->renderer, k_invalid_disc_message);
+    player_app_report_android_start(app);
 }
 
 /* The start of a frame: update state, the UI-test script step, and the tick. */

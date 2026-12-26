@@ -9087,6 +9087,39 @@ bool player_app_add_build_ask_first(PlayerApp *app, int index) {
     return true;
 }
 
+static const char *player_android_start_page(const PlayerApp *app) {
+    if (app->active_view == VIEW_SETUP_WIZARD) return "setup";
+    if (!player_view_shows_library(app->active_view)) return "other";
+    if (player_app_nickname_prompt_visible(app)) return "nickname_question";
+    return player_app_update_question_visible(app) ? "update_question" : "library";
+}
+
+static const char *player_android_build_state(const PlayerApp *app, const GameRecord *game) {
+    static const char *const copies[] = {
+        [NK_INBOX_PENDING] = "unavailable", [NK_INBOX_UNAVAILABLE] = "unavailable",
+        [NK_INBOX_EMPTY] = "empty", [NK_INBOX_NESTED] = "nested",
+        [NK_INBOX_MISSING_IDENTITY] = "missing_identity",
+        [NK_INBOX_MISSING_MANIFEST] = "missing_manifest", [NK_INBOX_READY] = "ready"};
+    char root[NK_MAX_PATH], disc[PLAYER_DISC_ID_KEY_LEN], relative[64], path[NK_MAX_PATH];
+    if (!player_app_data_root(app, root, sizeof(root)) || !player_disc_id_key(game->disc_id, disc))
+        return "unavailable";
+    snprintf(relative, sizeof(relative), "packages/%s", disc);
+    if (!player_join_path(path, sizeof(path), root, relative)) return "unavailable";
+    if (!nk_platform_path_missing(path)) return "installed";
+    return copies[nk_title_manifest_inspect_inbox(player_android_inbox_folder(), disc)];
+}
+
+void player_app_report_android_start(const PlayerApp *app) {
+    if (!app || !player_android_inbox_folder()) return;
+    printf("[PLAYER] ANDROID_START page=%s games=%d\n", player_android_start_page(app), app->game_count);
+    for (int i = 0; i < app->game_count; i++) {
+        const GameRecord *game = &app->games[i];
+        if (game->is_sample || player_game_is_showcase(game)) continue;
+        printf("[PLAYER] ANDROID_GAME disc_id=%s build=%s\n", game->disc_id,
+               player_android_build_state(app, game));
+    }
+}
+
 bool player_app_add_build_asked(const PlayerApp *app) {
     return app && app->add_build_ask.visible && player_view_shows_library(app->active_view) &&
            player_app_resolve_game(app, &app->add_build_ask.game) >= 0;

@@ -1173,17 +1173,23 @@ The `android_emulator` job ([#4972](https://github.com/Jstar269/nakagawa-recomp/
 Android app. It takes the arm64 debug APK `android_build` built and the source-owned test game its export
 route built with it, and runs `tools/android_test_runner.py app-smoke` on an emulator:
 
-1. It installs the APK, puts the game into the library through `run-as`, and copies the export's two
-   folders to `files/package-import` with `adb push`, as
-   [the developer route](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental) does.
-2. It starts the launcher and presses Enter until the launcher logs that it asks to add the build
-   (`[PLAYER] ADD_BUILD_ASKED`), checks that the screen isn't one flat colour, then chooses **Add**.
-3. It requires the launcher to start the game (`TITLE_START`), the game's `BOOT_EVENT phase=first_frame`,
+1. It installs the APK, puts the game into the library through `run-as`, starts the launcher once and stops it.
+   That first start makes the app's folder `files/package-import`. Then it copies the export's two folders there with
+   `adb push`, as [the developer route](ANDROID_DEVELOPMENT.md#build-the-package-on-the-pc-experimental) does, and
+   starts the launcher again.
+2. Before any key, the launcher's own log lines have to say that it opened on the library
+   (`[PLAYER] ANDROID_START page=library`), that the game is there and that its build is ready
+   (`[PLAYER] ANDROID_GAME disc_id=... build=ready`). Otherwise the job fails and names what is in the way, such
+   as "the first-run setup is open" or "the game isn't in the library".
+3. It checks that the screen isn't one flat colour, opens the game with Enter, waits until its page offers the
+   build (`[PLAYER] ANDROID_GAME_PAGE ... build=offered`), presses Enter until the launcher asks to add it
+   (`[PLAYER] ADD_BUILD_ASKED`), then chooses **Add**.
+4. It requires the launcher to start the game (`TITLE_START`), the game's `BOOT_EVENT phase=first_frame`,
    the same record the app takes for a frame, and the game's own end with code 0, read by the launcher.
 
 Every step waits for a state with a time limit. A crash or an "isn't responding" report of either process, a
 launcher process that ended, a named stop, or a limit that ran out fails the job. The last log lines about
-the app come first and the reason last; the whole log and the screens are the artifact
+the app come first and the reason last; the whole log, a picture after each step and the list of the app's files are the artifact
 `android-smoke-evidence` (14 days).
 
 **What it runs on.** The APK is arm64-v8a only. An emulator needs a processor of its image's own kind to use

@@ -8445,6 +8445,26 @@ static bool android_staging_count_entry(const char *name, bool is_dir, void *ctx
     return true;
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* The lines player_app_report_android_start prints, or "". */
+static void android_start_lines(const PlayerApp *app, char *out, size_t out_size) {
+    char path[NK_MAX_PATH * 2];
+    snprintf(path, sizeof(path), "%s/android-start.log", native_test_get_root());
+    FILE *log = nk_fopen_utf8(path, "wb");
+    assert(log && fflush(stdout) == 0);
+    const int console = test_dup(test_fileno(stdout));
+    assert(console >= 0 && test_dup2(test_fileno(log), test_fileno(stdout)) >= 0);
+    player_app_report_android_start(app);
+    assert(fflush(stdout) == 0 && test_dup2(console, test_fileno(stdout)) >= 0);
+    assert(test_close(console) == 0 && fclose(log) == 0);
+    log = nk_fopen_utf8(path, "rb");
+    assert(log);
+    size_t used = fread(out, 1u, out_size - 1u, log);
+    out[used] = '\0';
+    assert(fclose(log) == 0);
+}
+#endif
+
 /* The import staging folders left in the library's root: each can hold a whole package. */
 static int android_staging_left(const char *destination) {
     int count = 0;
@@ -8767,6 +8787,37 @@ static void test_android_inbox_replace_and_play(void) {
     assert(!player_app_request_replace_and_play(app, 0)); /* no inbox on this host */
     assert(!app->launch_replace_package[0]);
     g_player_state_test_android_inbox = inbox;
+    /* What the emulator smoke reads before its first key (#4972): the page, and each game's build. */
+    {
+        char text[512], wanted[128], empty_root[NK_MAX_PATH + 32];
+        app->settings.nickname_asked = app->settings.update_question_asked = true;
+        app->active_view = VIEW_LIBRARY;
+        android_start_lines(app, text, sizeof(text));
+        snprintf(wanted, sizeof(wanted), "[PLAYER] ANDROID_GAME disc_id=%s build=installed\n", disc);
+        assert(strncmp(text, "[PLAYER] ANDROID_START page=library games=2\n", 44u) == 0);
+        assert(strstr(text, wanted) &&
+               strstr(text, "[PLAYER] ANDROID_GAME disc_id=ULUS99997 build=empty\n"));
+        app->settings.nickname_asked = false;
+        android_start_lines(app, text, sizeof(text));
+        assert(strncmp(text, "[PLAYER] ANDROID_START page=nickname_question games=2\n", 54u) == 0);
+        app->settings.nickname_asked = true;
+        app->active_view = VIEW_SETUP_WIZARD;
+        android_start_lines(app, text, sizeof(text));
+        assert(strncmp(text, "[PLAYER] ANDROID_START page=setup games=2\n", 42u) == 0);
+        app->active_view = VIEW_LIBRARY;
+        /* In a data folder without the installed build, the inbox's one is ready. */
+        snprintf(empty_root, sizeof(empty_root), "%s/replace-empty", root);
+        assert(nk_platform_mkdir_p(empty_root));
+        player_app_set_runtime_root(app, empty_root);
+        android_start_lines(app, text, sizeof(text));
+        snprintf(wanted, sizeof(wanted), "[PLAYER] ANDROID_GAME disc_id=%s build=ready\n", disc);
+        assert(strstr(text, wanted));
+        player_app_set_runtime_root(app, destination);
+        g_player_state_test_android_inbox = NULL;
+        android_start_lines(app, text, sizeof(text));
+        assert(!text[0]); /* a host without an inbox says nothing */
+        g_player_state_test_android_inbox = inbox;
+    }
     PlayerLaunchWork *work = calloc(1u, sizeof(*work));
     assert(work);
     /* A plain Play leaves the installed build alone. */

@@ -13053,6 +13053,25 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]),
                               "the refused file names its code")
 
+    def test_android_page_logs_when_it_offers_the_build(self) -> None:
+        """#4972: on Android the log says when a game's page offers the build in the inbox, once the
+        button has the focus, and that a page offers none. Then Saves has the focus: the first hosted
+        run of the emulator smoke pressed Enter there and opened the picker for a save's folder."""
+        for offered, build, focus in (("offered", "offered", self.TITLE_PRIMARY), ("1", "none", str(0x2003))):
+            with self.subTest(build=build):
+                run = self.run_player(
+                    "library", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_LAID_OUT=5000", "WAIT_MS=1500", "KEY_ESCAPE",
+                                "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=600"),
+                    wait_background=True, library_titles=1,
+                    env_extra={"NK_UI_TEST_ANDROID_TITLE": offered})
+                said = re.findall(r"\[PLAYER\] ANDROID_GAME_PAGE disc_id=(\S+) build=(\w+)", str(run["stdout"]))
+                frames = run["frames"]
+                assert isinstance(frames, list)
+                self.assertEqual({disc for disc, _ in said}, {frames[-1]["selected_disc"]}, said)
+                self.assertEqual([state for _, state in said].count(build), 2, f"once for each visit: {said}")
+                self.assertEqual(said[-1][1], build)
+                self.assertEqual(frames[-1]["next_focus"], focus)
+
     def test_android_page_of_an_installed_game_offers_choose_exported_file(self) -> None:
         """#5524: a game with a build keeps Choose exported file, beside PLAY and never the first
         choice, so a newer build can come in; so does one whose build is too old for this player.

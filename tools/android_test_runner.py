@@ -237,6 +237,9 @@ SMOKE_RECORD = "smoke.json"
 # What the app writes to the system log, each held to its source by tools/test_android_build.py.
 LOG_TAGS = ("nakagawa", "nakagawa-title")
 PLAYER_LINE = "[PLAYER] "
+START_LINE = "[PLAYER] ANDROID_START page="
+GAME_LINE = "[PLAYER] ANDROID_GAME disc_id="
+PAGE_LINE = "[PLAYER] ANDROID_GAME_PAGE disc_id="
 QUESTION_LINE = "[PLAYER] ADD_BUILD_ASKED disc_id="
 TITLE_START_LINE = "TITLE_START library="
 EXIT_LINE = "[PLAYER] Game process exited with code "
@@ -245,17 +248,22 @@ FIRST_FRAME = re.compile(r"BOOT_EVENT phase=first_frame source="
 # Lines that end the smoke at once: the runtime's named stop, and a title that did not start.
 STOP_LINES = ("BOOT_EVENT phase=stop ", "SEMANTIC_BOUNDARY: ", "TITLE_LIBRARY_LOAD_FAILED ",
               "TITLE_ACTIVITY refused ", "TITLE_MAIN_NOT_RUN ", "BUNDLED_FILES_UNPACK_FAILED ")
+# What the launcher calls the page it opens on, when that is not the library.
+START_PAGES = {"setup": "the first-run setup is open", "nickname_question": "the nickname question is open",
+               "update_question": "the question about newer versions is open"}
 # Seconds each state may take. The boot and the app's first start (which unpacks its files) are slow
-# under software rendering; the others are far above what a working app needs.
+# under software rendering; the others are far above what a working app needs. Together they stay
+# under the limit of the job's step (.github/workflows/ci.yml).
 BOOT_SECONDS = 600
 START_SECONDS = 180
 PRESS_SECONDS = 15
+PAGE_SECONDS = 60
 IMPORT_SECONDS = 180
 FRAME_SECONDS = 180
 END_SECONDS = 120
 POLL_SECONDS = 1.0
 ADB_SECONDS = 120
-INSTALL_SECONDS = 600
+INSTALL_SECONDS = 300
 
 
 def write_smoke_payload(out: Path, user_root: Path, export: Path, iso: Path, disc_id: str) -> None:
@@ -309,6 +317,7 @@ class AppSmoke:
         self.adb = adb
         self.artifacts = artifacts
         self.launcher_pid = ""
+        self.pictures = 0
 
     # -- adb ------------------------------------------------------------------------------------
 
@@ -382,6 +391,11 @@ class AppSmoke:
         """Keeps the screen as <name>.png beside the logs."""
         (self.artifacts / f"{name}.png").write_bytes(self.call("exec-out", "screencap", "-p"))
 
+    def step(self, name: str) -> None:
+        """Keeps the screen as it is after a step, numbered in the steps' order."""
+        self.pictures += 1
+        self.screen(f"{self.pictures:02d}-{name}")
+
     def key(self, name: str) -> None:
         self.shell(f"input keyevent KEYCODE_{name}")
 
@@ -398,7 +412,7 @@ class AppSmoke:
 
     def add_game(self, payload: Path) -> None:
         """The game into the app's private folder as the app's user (run-as, which a debuggable APK
-        allows), and its export into the folder a PC copies one to."""
+        allows)."""
         files = sorted(path for path in (payload / PLAYER_FOLDER).rglob("*") if path.is_file())
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as tar:
@@ -413,55 +427,92 @@ class AppSmoke:
             found = self.shell(f"run-as {APP_ID} sha256sum {shlex.quote('files/' + name)}", check=False).split()
             if not found or found[0] != hashlib.sha256(path.read_bytes()).hexdigest():
                 raise RunnerError(f"{name} did not reach the app's folder whole")
+
+    def add_build(self, payload: Path) -> None:
+        """The game's export into the folder a PC copies one to. The app has to have made that folder:
+        one that adb makes before the app's first start stays closed to the app."""
         inbox = APP_EXTERNAL / INBOX_FOLDER
+        if self.shell(f"ls -d {inbox}", check=False).strip() != str(inbox):
+            raise RunnerError(f"the app did not make its folder {inbox}")
         for folder in ("packages", "title-input-identities"):
             self.shell(f"mkdir -p {inbox / folder}")
             for source in sorted((payload / INBOX_FOLDER / folder).iterdir()):
                 self.call("push", str(source), f"{inbox / folder}/")
 
     def start_launcher(self) -> None:
+        """Starts the launcher and waits until it says that its first frame is drawn."""
         for buffer in ("main", "system", "crash"):
             self.call("logcat", "-b", buffer, "-c")
         started = self.shell(f"am start -W -n {LAUNCHER}")
         if "Error" in started:
             raise RunnerError(f"the launcher did not start: {started.strip()}")
-        self.wait("line of the player in the log", lambda: PLAYER_LINE in self.app_log(), START_SECONDS)
+        if not self.reached(lambda: START_LINE in self.app_log(), START_SECONDS):
+            raise RunnerError(f"no {'first frame' if PLAYER_LINE in self.log() else 'line'} of the launcher "
+                              f"within {START_SECONDS} s")
         self.launcher_pid = (self.shell(f"pidof {APP_ID}", check=False).split() or [""])[0]
         if not self.launcher_pid:
             raise RunnerError("the launcher has no process")
 
+    def stop_launcher(self) -> None:
+        self.check_alive()
+        self.launcher_pid = ""
+        self.shell(f"am force-stop {APP_ID}")
+        self.wait("end of the launcher", lambda: not self.shell(f"pidof {APP_ID}", check=False).split(), PRESS_SECONDS)
+
+    def check_library(self, disc_id: str) -> str:
+        """The launcher is in its library and the game is there, before any key. Returns what the
+        launcher says about the game's build."""
+        page = self.app_log().split(START_LINE, 1)[1].split(maxsplit=1)[0]
+        if page != "library":
+            raise RunnerError(START_PAGES.get(page, f"the launcher opened on another page than the library ({page})"))
+        entry = f"{GAME_LINE}{disc_id} build="
+        if not self.reached(lambda: entry in self.app_log(), PRESS_SECONDS):
+            raise RunnerError(f"the game isn't in the library: the launcher does not name {disc_id}")
+        return self.app_log().split(entry, 1)[1].split(maxsplit=1)[0]
+
+    def page_build(self, disc_id: str) -> str:
+        """What the open page of the game last said about its build, or nothing while it isn't open."""
+        lines = self.app_log().split(f"{PAGE_LINE}{disc_id} build=")
+        return lines[-1].split(maxsplit=1)[0] if len(lines) > 1 else ""
+
+    def press_enter(self, name: str, done: Callable[[], bool], failure: str) -> None:
+        """Enter until the launcher logs what it leads to, with a picture after each press. Another
+        window over the launcher, such as a system dialog, is closed first."""
+        deadline = time.monotonic() + PAGE_SECONDS
+        while not done():
+            if time.monotonic() >= deadline:
+                raise RunnerError(failure)
+            focus = re.search(r"mCurrentFocus=Window\{[^}]* ([^ }]+)\}", self.shell("dumpsys window"))
+            covered = focus is not None and focus.group(1) != LAUNCHER
+            self.key("BACK" if covered else "ENTER")
+            self.reached(done, PRESS_SECONDS)
+            self.step("closed-a-window" if covered else name)
+
     def import_and_play(self, disc_id: str) -> None:
         """Enter opens the library's only game, then asks whether to add its build; the question
-        starts on Cancel, so Tab and Enter answer Add. The launcher's lines say when each is due, so a
-        press that came too early is only made again."""
+        starts on Cancel, so Tab and Enter answer Add. Enter is pressed on the page only while the
+        page offers the build: on any other page it would open the game's saves."""
+        self.wait("drawn launcher (the screen has one colour)", lambda: not flat_picture(
+            self.call("exec-out", "screencap")), PRESS_SECONDS)
+        self.step("library")
+        say("the launcher drew its library with the game and its build")
+        self.press_enter("game-page", lambda: self.page_build(disc_id) != "", "the game's page did not open")
+        if not self.reached(lambda: self.page_build(disc_id) == "offered", PAGE_SECONDS):
+            raise RunnerError(f"the game's page does not offer the build ({self.page_build(disc_id)})")
         question = QUESTION_LINE + disc_id
+        self.press_enter("question", lambda: question in self.app_log(), "the launcher never asked to add the build")
         answered = 0
-        deadline = time.monotonic() + START_SECONDS + IMPORT_SECONDS
-
-        def due() -> bool:
-            log = self.app_log()
-            return TITLE_START_LINE in log or log.count(question) > answered
-
+        deadline = time.monotonic() + IMPORT_SECONDS
         while TITLE_START_LINE not in self.app_log():
             if time.monotonic() >= deadline:
-                raise RunnerError("the launcher did not start the game: "
-                                  + ("the build was not added" if answered else "it never asked to add the build"))
-            asked = self.app_log().count(question)
-            if asked > answered:
-                if not answered:
-                    self.wait("drawn launcher (the screen has one colour)", lambda: not flat_picture(
-                        self.call("exec-out", "screencap")), PRESS_SECONDS)
-                    self.screen("launcher")
-                    say("the launcher drew its screen and asks to add the build")
+                raise RunnerError("the launcher did not start the game: the build was not added")
+            if (asked := self.app_log().count(question)) > answered:
                 answered = asked
                 self.key("TAB")
+                self.step("add-chosen")
                 self.key("ENTER")
-                self.reached(due, IMPORT_SECONDS)
-                continue
-            focus = re.search(r"mCurrentFocus=Window\{[^}]* ([^ }]+)\}", self.shell("dumpsys window"))
-            # Another window over the launcher, such as a system dialog or the file picker, is closed.
-            self.key("ENTER" if focus is None or focus.group(1) == LAUNCHER else "BACK")
-            self.reached(due, PRESS_SECONDS)
+            time.sleep(POLL_SECONDS)
+        self.step("import")
         say("the launcher imported the build and starts the game")
 
     def see_the_game(self) -> None:
@@ -480,17 +531,27 @@ class AppSmoke:
         self.install(apk)
         self.add_game(payload)
         self.start_launcher()
+        self.check_library(disc_id)
+        self.step("first-start")
+        self.stop_launcher()
+        self.add_build(payload)
+        self.start_launcher()
+        if (build := self.check_library(disc_id)) != "ready":
+            raise RunnerError(f"the app cannot use the build that was copied to it: {build}")
         self.import_and_play(disc_id)
         self.see_the_game()
 
     def keep_evidence(self) -> list[str]:
-        """Writes the whole system log and the screen beside each other, as far as the device still
-        answers, and returns the log's lines."""
+        """Writes the whole system log, the app's folders and the screen beside each other, as far as
+        the device still answers, and returns the log's lines."""
         lines: list[str] = []
         try:
             data = self.call("logcat", "-d", "-v", "threadtime", "-b", "main,system,crash")
             (self.artifacts / "logcat.txt").write_bytes(data)
             lines = data.decode("utf-8", "replace").splitlines()
+            (self.artifacts / "folders.txt").write_text(
+                self.shell(f"ls -lnR {APP_EXTERNAL}; run-as {APP_ID} ls -lnR files/{PLAYER_FOLDER}", check=False),
+                encoding="utf-8")
             self.screen("last-screen")
         except (RunnerError, OSError) as exc:
             print(f"android-app-smoke: evidence is missing: {exc}", file=sys.stderr)
@@ -500,7 +561,9 @@ class AppSmoke:
 def smoke_failed(smoke: AppSmoke, reason: RunnerError) -> NoReturn:
     """Prints the last lines that concern the app, then fails with the reason, the last thing read."""
     lines = smoke.keep_evidence()
-    ours = [line for line in lines if re.search(r"nakagawa|AndroidRuntime|DEBUG  |libc    |SDL", line)]
+    # adbd repeats each question the smoke asks, with the app's name in it.
+    ours = [line for line in lines if re.search(r"nakagawa|AndroidRuntime|DEBUG  |libc    |SDL", line)
+            and not re.search(r" adbd +: |Unable to set property", line)]
     print("\n".join(["android-app-smoke: the last log lines about the app:", *ours[-120:]]), file=sys.stderr)
     raise reason
 

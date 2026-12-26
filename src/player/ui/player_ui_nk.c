@@ -161,6 +161,7 @@ struct PlayerUiNk {
         bool visit;                   /* the title page is open */
         unsigned file_serial;         /* the exported-file jobs this page already looked after */
         uint64_t next_ms;             /* when to look at the inbox again */
+        char logged[64];              /* the page's last ANDROID_GAME_PAGE line */
     } inbox_check;
     NkUiViewport viewport;
     size_t library_page;
@@ -4741,7 +4742,30 @@ static int SDLCALL player_ui_nk_inbox_worker(void *userdata) {
 /* Called by the event loop, outside layout and painting. Leaving the page, or a
  * different game's page, cancels the check; only a check of this visit's game is
  * ever shown. */
+/* Whether the open game's page offers its build, one log line for each change, on a host with a
+   package inbox. A build is offered once its button is there and has the focus. The emulator smoke
+   (tools/android_test_runner.py) presses Enter by it. */
+static void player_ui_log_android_page(PlayerUiNk *player, const PlayerUiTitle *title,
+                                       const char *disc_id, bool import_ready) {
+    char line[sizeof(player->inbox_check.logged)];
+    bool inbox = nk_platform_android_package_inbox() != NULL;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    inbox = inbox || getenv("NK_UI_TEST_ANDROID_TITLE") != NULL;
+#endif
+    if (!inbox) return;
+    const char *build =
+        title->package_state == PLAYER_UI_PACKAGE_CHECKING ? "checking"
+        : import_ready ? (nk_ui_focused(player->ui) == PLAYER_UI_ID_TITLE_PRIMARY ? "offered" : "ready")
+        : title->package_state == PLAYER_UI_PACKAGE_MISSING ? "none" : "installed";
+    snprintf(line, sizeof(line), "disc_id=%s build=%s", disc_id, build);
+    if (strcmp(line, player->inbox_check.logged) == 0) return;
+    memcpy(player->inbox_check.logged, line, sizeof(line));
+    printf("[PLAYER] ANDROID_GAME_PAGE %s\n", line);
+}
+
 void player_ui_nk_update_inbox(PlayerUiNk *player, const PlayerApp *app) {
+    if (player && nk_ui_router_current(player->router) != PLAYER_UI_ROUTE_TITLE)
+        player->inbox_check.logged[0] = '\0';
     /* Only a host with a package inbox (nk_platform_android_package_inbox) checks one. */
     if (!player || !nk_platform_android_package_inbox()) return;
     uint64_t now = SDL_GetTicks();
@@ -4917,6 +4941,12 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
         !checking && !check_failed && !starting && !running &&
         on_title_page &&
         index == app->selected_game_index && player_app_android_package_available(app, game);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    /* The regression run's Android page with a build in the inbox (a PC has none). */
+    const char *test_android = getenv("NK_UI_TEST_ANDROID_TITLE");
+    if (test_android && strcmp(test_android, "offered") == 0)
+        android_import_ready = on_title_page && package_status == NK_RUNTIME_PACKAGE_MISSING && !checking;
+#endif
     build_blocker = (!can_build || package_ready || checking || check_failed || starting || running ||
                      android_import_ready)
         ? NULL : player_app_package_build_preflight_blocker(app, index);
@@ -6369,6 +6399,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             }
             /* The page shows this title alone, so only it is filled. */
             (void)player_ui_fill_title(player, app, index, true, can_build, &player->titles[index]);
+            player_ui_log_android_page(player, &player->titles[index], game->disc_id,
+                                       player->titles[index].primary_action == PLAYER_UI_PRIMARY_PLAY &&
+                                       player->titles[index].package_state == PLAYER_UI_PACKAGE_MISSING);
             {
                 /* Only where a shortcut can be written (#4002): the host's answer is the one
                    the dialog would give (nk_steam_find_root). */

@@ -3199,6 +3199,11 @@ bool player_app_request_replace_and_play(PlayerApp *app, int index);
    would import, for a caller that launches without a request. The answer Add requests that launch;
    Cancel changes nothing. */
 bool player_app_add_build_ask_first(PlayerApp *app, int index);
+/* On a host with a package inbox (Android), two kinds of log lines once the launcher has drawn its
+   first frame: ANDROID_START, the page it opens on and how many games are in the library, and
+   ANDROID_GAME for each of the user's own games, whether its build is installed or what the inbox
+   holds for it. A log then tells a game that is missing from a build that cannot be read. */
+void player_app_report_android_start(const PlayerApp *app);
 void player_app_ask_add_build(PlayerApp *app, int index, bool replace);
 bool player_app_add_build_asked(const PlayerApp *app);
 void player_app_add_build_answer(PlayerApp *app, bool add);
