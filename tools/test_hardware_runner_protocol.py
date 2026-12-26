@@ -79,6 +79,7 @@ from psp_oracle.run_psplink import (
 )
 from psp_oracle import run_psplink as run_psplink_module
 from psp_oracle.parse_golden import (
+    CAMPAIGN_PROBE_CASES,
     DMAC_INVALID_CASES,
     CACHE_OUT_COUNTS,
     CACHE_SPEC,
@@ -5098,6 +5099,116 @@ def _raise_on_second_call(real, error: Exception):
         return real(*args, **kwargs)
 
     return wrapper
+
+
+class StuckFirmwareCallTests(unittest.TestCase):
+    """#286: a decoder call that does not return may still use the probe's memory. Unless the log is complete
+    and vc-unload is PASS, no command at all follows the launch, and the person is told to switch the PSP off."""
+
+    @staticmethod
+    def _log(case_id: str, stuck: str | None) -> str:
+        """The stream the probe writes when the call of row `stuck` does not return (None: every call returns)."""
+        spec, counts = CAMPAIGN_PROBE_CASES[case_id]
+        lines = [CAMPAIGN_META]
+        status = "PASS"
+        for row in spec.ordered_cases:
+            if row == stuck:
+                status = "TIMEOUT"
+            own = status
+            if row == "vc-unload" and stuck is not None:
+                own = "FAIL"
+            elif row.endswith("-done"):
+                own = "PASS"
+            value = len(spec.semantic_cases) if row.endswith("-done") else 0
+            words = " ".join(f"out{n}=0x{value:08x}" for n in range(counts[row]))
+            lines.append(f"NAKAGAWA_PSP_TEST schema=1 test_id={spec.test_id} case_id={row} status={own} "
+                         f"result=0x00000000 {words}\n")
+            if status == "TIMEOUT":
+                status = "SKIP"
+        lines.append(f"NAKAGAWA_PSP_COMPLETE schema=1 status={'PASS' if stuck is None else 'FAIL'}\n")
+        return "".join(lines)
+
+    def _pass(self, case_id: str, transport: SimulatedPsplinkTransport, campaign: bool):
+        """Preflight, the case, and one more case behind it; returns the report and the commands after the launch."""
+        with tempfile.TemporaryDirectory(prefix="runner-stuck-", dir=SCRATCH_ROOT) as name:
+            scratch = Path(name)
+            cases = []
+            for case in ("transport-write", case_id, "model-profile"):
+                (scratch / f"{case}.prx").write_bytes(case.encode())
+                cases.append(CampaignCase(case, scratch / f"{case}.prx", 0.3))
+            transport.host0_root = scratch
+            report = PsplinkCampaignRunner(
+                transport, console_model="PSP-3000-04g", source_commit=SOURCE_COMMIT, model_code=3,
+            ).run(cases, reset_between_cases=campaign, stop_on_incomplete=campaign)
+        commands = [command for command, _timeout in transport.commands]
+        return report, commands[commands.index(f"ldstart host0:/{case_id}.prx") + 1:]
+
+    def _assert_left_alone(self, case_id: str, report, after: list[str], transport, campaign: bool) -> None:
+        self.assertEqual(after, [])
+        # A campaign resets and re-attaches once before the case; nothing of the kind follows it.
+        self.assertEqual((transport.restarts, transport.transport_recoveries), (0, int(campaign)))
+        self.assertEqual(report["terminal_reason"], "PHYSICAL_INTERVENTION_REQUIRED")
+        self.assertEqual(report["intervention_case_id"], case_id)
+        self.assertIn("Switch the PSP off and on", " ".join(report["recovery_events"]))
+        self.assertEqual(len(report["envelopes"]), 2)
+        self.assertFalse(report["envelopes"][1]["ACCEPTANCE_ELIGIBLE"])
+        self.assertEqual(report["envelopes"][1]["TEARDOWN_CHECK"]["recovery_status"], "NOT_RUN")
+
+    def test_no_command_follows_the_launch_of_a_stuck_case(self):
+        for case_id, rows in (("vcodec-words", ("vc-load", "vc-d480-a1-ctx", "vc-unload")),
+                              ("vcodec-shapes", ("vc-v-same", "vc-v-plain", "vc-unload"))):
+            whole = self._log(case_id, None)
+            logs = {f"stuck in {row}": self._log(case_id, row).replace("status=TIMEOUT", "status=FAIL")
+                    if row == "vc-unload" else self._log(case_id, row) for row in rows}
+            for log in (whole, *logs.values()):      # only vc-unload says that a call is stuck
+                self.assertTrue(run_psplink_module._campaign_stream_complete(log, case_id))
+            # A log that ends in the middle, one without its end, and one whose end comes after too few records.
+            lines = whole.splitlines(keepends=True)
+            logs["cut"] = "".join(lines[:len(lines) // 2])
+            logs["no end"] = "".join(lines[:-1])
+            logs["records missing"] = "".join(lines[:-3] + lines[-1:])
+            for name, log in logs.items():
+                for campaign in (False, True):
+                    with self.subTest(case=case_id, log=name, campaign=campaign):
+                        transport = SimulatedPsplinkTransport(host0_log_contents={case_id: log})
+                        report, after = self._pass(case_id, transport, campaign)
+                        self._assert_left_alone(case_id, report, after, transport, campaign)
+
+    def test_a_launch_without_a_clean_answer_is_left_alone_too(self):
+        class WaitingTransport(SimulatedPsplinkTransport):
+            """The USB link reports a device wait while the probe runs."""
+
+            def run(self, command, timeout):
+                result = super().run(command, timeout)
+                if command == "ldstart host0:/vcodec-shapes.prx":
+                    self.waiting_for_device = True
+                return result
+
+        whole = {"vcodec-shapes": self._log("vcodec-shapes", None)}
+        for campaign in (False, True):
+            for transport in (SimulatedPsplinkTransport(timeout_cases={"vcodec-shapes"}),
+                              WaitingTransport(host0_log_contents=whole)):
+                with self.subTest(transport=type(transport).__name__, campaign=campaign):
+                    report, after = self._pass("vcodec-shapes", transport, campaign)
+                    self._assert_left_alone("vcodec-shapes", report, after, transport, campaign)
+            # A bug of the host between the launch and the reading of the log.
+            with self.subTest(transport="host error", campaign=campaign):
+                transport = SimulatedPsplinkTransport(host0_log_contents=whole)
+                with patch.object(run_psplink_module, "_wait_for_host0_output", side_effect=_raise_on_second_call(
+                        run_psplink_module._wait_for_host0_output, AttributeError("synthetic"))):
+                    report, after = self._pass("vcodec-shapes", transport, campaign)
+                self._assert_left_alone("vcodec-shapes", report, after, transport, campaign)
+
+    def test_a_case_whose_calls_all_returned_is_unloaded_and_the_next_one_runs(self):
+        for case_id in ("vcodec-words", "vcodec-shapes"):
+            for campaign in (False, True):
+                with self.subTest(case=case_id, campaign=campaign):
+                    transport = SimulatedPsplinkTransport(host0_log_contents={case_id: self._log(case_id, None)})
+                    report, after = self._pass(case_id, transport, campaign)
+                    self.assertIn("modstun 0x04280001", after)
+                    self.assertIn("ldstart host0:/model-profile.prx", after)
+                    self.assertEqual("reset" in after, campaign)
+                    self.assertIsNone(report["terminal_reason"])
 
 
 class HostErrorContainmentTests(unittest.TestCase):

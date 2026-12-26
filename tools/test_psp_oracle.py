@@ -4402,12 +4402,19 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         return probe[start:probe.index("#if PSP_ORACLE_CASE == PSP_ORACLE_CASE_FAKE_SUCCESS\n", start)]
 
     def _build_vcodec(self, program: Path, number: int) -> Path:
-        section = self._vcodec_section((self.root / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8"))
+        probe = (self.root / "tests/fixtures/psp_oracle/probe.c").read_text(encoding="utf-8")
+        writer = probe.index("static void probe_emit_durable(")
+        tracking = probe[writer:probe.index("\n#if ", probe.index("#define sceKernelCpuResumeIntr(token)"))]
+        teardown = probe.index("static int probe_teardown_children(void) {")
+        teardown_end = probe.index("\n}\n", probe.index("static void probe_teardown(int emulated) {")) + 3
+        own = tracking + "\n" + probe[teardown:teardown_end]
+        section = self._vcodec_section(probe)
         begin, end = section.index("#define VCW_LIB(lib, flags)"), section.index("int sceVideocodecOpen(")
         section = (section[:begin] + section[end:]).replace("#include <psputility_avmodules.h>\n", "")
         source = program.with_suffix(".c")
-        source.write_text(VCODEC_STAND_INS[0] + section + VCODEC_STAND_INS[1], encoding="utf-8")
+        source.write_text(VCODEC_STAND_INS[0] + own + section + VCODEC_STAND_INS[1], encoding="utf-8")
         subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-pointer-to-int-cast",
+                        "-Wno-unused-function", '-DPROBE_HOST0_LOG="host0:/vcodec_log.txt"',
                         f"-DPSP_ORACLE_CASE={number}", "-o", str(program), str(source)], check=True)
         return program
 
@@ -4417,12 +4424,16 @@ class PspOracleBuildRouteTests(unittest.TestCase):
         text = META.format(source="psp", model="PSP-3000", firmware="6.61-ARK", binary=MEASURED_SHA,
                            commit=MEASURED_COMMIT) + done.stdout.decode()
         now = time.time_ns()
-        succeeded = run_psplink.PsplinkCampaignRunner._probe_case_succeeded(
+        succeeded = PsplinkCampaignRunner._probe_case_succeeded(
             run_psplink.CampaignCase(case, program, 1.0), (0, "", "", "PROCESS_EXITED"), "0x04280001",
             run_started_ns=now, host0_log_cleared=True, captured_host0_text=text, captured_host0_mtime_ns=now,
             host0_capture_problem=None)
         records = text[:text.index("NAKAGAWA_PSP_COMPLETE")]
         self.assertTrue(run_psplink._campaign_stream_complete(text, case))
+        released = PsplinkCampaignRunner._case_released(
+            run_psplink.CampaignCase(case, program, 1.0), (0, "", "", "PROCESS_EXITED"), text)
+        self.assertEqual(released, "case_id=vc-unload status=PASS" in text)
+        self.assertEqual(text.splitlines()[-1], f"NAKAGAWA_PSP_COMPLETE schema=1 status={'PASS' if released else 'FAIL'}")
         return parse_campaign_probe_output(records, case).results, done.stderr.decode().split(), succeeded
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
@@ -4437,14 +4448,17 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                     results, calls, succeeded = self._run_vcodec(program, case, "none", "1")
                     self.assertEqual({row.status for row in results.values()}, {"PASS"})
                     self.assertTrue(succeeded)
-                    self.assertEqual(calls[-2:], ["unload-mpegbase", "unload-avcodec"])
-                steps = [call for call in calls if not call.startswith("unload")]
+                    self.assertEqual(calls[-4:], ["unload-mpegbase", "unload-avcodec", "DELETE-SEMA", "PARK"])
+                steps = calls[:-4]
                 if case == "vcodec-words":     # each kind of call, not all of them
                     steps = [step for step in steps if step.startswith(("load", "t1", "ac", "d464", "csc-"))]
                 for hang in [*steps, "unload-mpegbase", "unload-avcodec"]:
                     with self.subTest(case=case, hang=hang):
                         results, calls, succeeded = self._run_vcodec(program, case, hang, "1")
-                        self.assertEqual(calls[-1], hang)
+                        # Neither the thread nor its semaphore is touched: the probe only parks.
+                        self.assertEqual(calls[-2:], [hang, "PARK"])
+                        self.assertNotIn("TERMINATE", calls)
+                        self.assertNotIn("DELETE-SEMA", calls)
                         self.assertFalse(succeeded)
                         self.assertEqual(results["vc-unload"].status, "FAIL")
                         self.assertEqual(dict(results["vc-unload"].values)["out2"], "0x00000001")
@@ -4477,6 +4491,18 @@ class PspOracleBuildRouteTests(unittest.TestCase):
                 self.assertEqual(results["vc-d480-a0-ctx"].status, "PASS")
                 self.assertEqual({results[row].status for row in ("vc-d480-pic", "vc-d480-b0-c00", "vc-d464-b7-c33")}, {"SKIP"})
                 self.assertTrue(succeeded)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("cc"), "needs a Linux C compiler")
+    def test_a_refused_set_up_call_keeps_its_words(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="nk-vcodec-") as tmp:
+            program = self._build_vcodec(Path(tmp, "shapes"), 295)
+            results, _calls, succeeded = self._run_vcodec(program, "vcodec-shapes", "none", "-2")
+        row = results["vc-v-same"]
+        values = dict(row.values)
+        self.assertEqual((row.status, values["result"], values["out0"], values["out1"], values["out5"]),
+                         ("FAIL", "0x80628002", "0x000000cf", "0x80628002", "0x00000000"))
+        self.assertEqual(results["vc-unload"].status, "PASS")
+        self.assertFalse(succeeded)
 
     def test_vcodec_csc_geometry_fail_record_keeps_raw_dimensions_without_a_return_value(self) -> None:
         meta = META.format(source="psp", model="synthetic", firmware="test",
@@ -4717,7 +4743,8 @@ class PspOracleBuildRouteTests(unittest.TestCase):
 
 
 # Stand-ins for the PSP's calls around the vcodec cases of probe.c (PspDmacProbeTests). argv[1] is the step whose
-# call does not return, argv[2] the decode of a context that gives the first picture (-1: every one is refused).
+# call does not return, argv[2] the decode of a context that gives the first picture (-1: every one is refused, -2:
+# Open is refused). Everything probe.c does itself, its log, tracking and teardown, is its own code.
 VCODEC_STAND_INS = (r"""
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -4732,26 +4759,60 @@ VCODEC_STAND_INS = (r"""
 #define PSP_AV_MODULE_MPEGBASE 3
 typedef int SceUID;
 typedef unsigned SceSize, SceUInt;
-static const char *s_hang, *s_step = "";
+static const char *s_hang;
+static char *s_step;
 static int s_first, s_decodes, s_signals;
 static int (*s_entry)(SceSize, void *);
-static void probe_step(int e, const char *c, const char *step) { (void)e; (void)c; s_step = strdup(step); }
-static void probe_emit_durable(int e, const char *line, size_t n) { (void)e; fwrite(line, 1, n, stdout); }
-static void probe_teardown(int e) { (void)e; puts("NAKAGAWA_PSP_COMPLETE schema=1 status=PASS"); }
+typedef int SceMode;
+typedef struct { unsigned size; } SceKernelThreadInfo;
+#define PSP_O_RDONLY 1
+#define PSP_O_WRONLY 2
+#define PSP_O_CREAT 4
+#define PSP_O_APPEND 8
+#define PSP_O_TRUNC 16
+static int s_alive;
+static void note(const char *what) { fprintf(stderr, "%s\n", what); }
+static void emit(int e, const char *line) { (void)e; if (strstr(line, "NAKAGAWA_PSP_STEP")) { s_step = strdup(strstr(line, "step=") + 5); *strchr(s_step, '\n') = 0; } }
+/* The log goes to stdout; the other file is the teardown's own round trip. */
+static unsigned char s_file[64];
+static SceUID sceIoOpen(const char *path, int f, SceMode m) { (void)f; (void)m; return strstr(path, "_log.txt") ? 10 : 11; }
+static int sceIoWrite(SceUID fd, const void *p, SceSize n) { if (fd == 10) fwrite(p, 1, n, stdout); else memcpy(s_file, p, n); return (int)n; }
+static int sceIoRead(SceUID fd, void *p, SceSize n) { (void)fd; memcpy(p, s_file, n); return (int)n; }
+static int sceIoClose(SceUID fd) { (void)fd; return 0; }
+static int sceIoRemove(const char *p) { (void)p; return 0; }
+static int sceAudioChRelease(int c) { return c; }
+static int sceKernelReleaseSubIntrHandler(int i, int s) { return i + s; }
+static int sceKernelCpuSuspendIntr(void) { return 1; }
+static void sceKernelCpuResumeIntr(int t) { (void)t; }
+static int sceKernelIsCpuIntrSuspended(unsigned t) { return !t; }
+static int sceKernelIsCpuIntrEnable(void) { return 1; }
+static int sceKernelFreePartitionMemory(SceUID u) { (void)u; return 0; }
+static int scePowerGetCpuClockFrequencyInt(void) { return 0; }
+static int scePowerGetBusClockFrequencyInt(void) { return 0; }
+static int scePowerSetCpuClockFrequency(int f) { return f; }
+static int scePowerSetBusClockFrequency(int f) { return f; }
+static int sceKernelReferThreadStatus(SceUID t, SceKernelThreadInfo *i) { (void)t; (void)i; return s_alive ? 0 : -1; }
+static int sceKernelTerminateDeleteThread(SceUID t) { (void)t; note("TERMINATE"); s_alive = 0; return 0; }
+static int sceKernelDeleteSema(SceUID s) { (void)s; note("DELETE-SEMA"); return 0; }
+static int sceKernelWakeupThread(SceUID t) { (void)t; return 0; }
+static void sceKernelSleepThread(void) { note("PARK"); exit(0); }
+static void sceKernelExitThread(int s) { exit(s); }
+static void sceKernelDcacheWritebackAll(void) {}
 static void sceKernelDcacheWritebackInvalidateAll(void) {}
 static unsigned sceKernelGetSystemTimeLow(void) { return 7u; }
 static int sceKernelGetThreadCurrentPriority(void) { return 32; }
 static SceUID sceKernelCreateSema(const char *n, unsigned a, int i, int m, void *o) { (void)n; (void)a; (void)i; (void)m; (void)o; return 1; }
 static int sceKernelSignalSema(SceUID s, int n) { (void)s; s_signals += n; return 0; }
-static SceUID sceKernelCreateThread(const char *n, int (*f)(SceSize, void *), int p, int s, unsigned a, void *o) { (void)n; (void)p; (void)s; (void)a; (void)o; s_entry = f; return 2; }
+static SceUID sceKernelCreateThread(const char *n, int (*f)(SceSize, void *), int p, int s, unsigned a, void *o) { (void)n; (void)p; (void)s; (void)a; (void)o; s_entry = f; s_alive = 1; return 2; }
 static int sceKernelStartThread(SceUID t, SceSize n, void *a) { (void)t; fprintf(stderr, "%s\n", s_step); if (strcmp(s_step, s_hang) != 0) s_entry(n, a); return 0; }
 static int sceKernelWaitSema(SceUID s, int n, SceUInt *us) { (void)s; (void)us; if (s_signals < n) return -1; s_signals -= n; return 0; }
 static int sceKernelWaitThreadEnd(SceUID t, SceUInt *us) { (void)t; (void)us; return 0; }
-static int sceKernelDeleteThread(SceUID t) { (void)t; return 0; }
+static int sceKernelDeleteThread(SceUID t) { (void)t; s_alive = 0; return 0; }
 static int sceUtilityLoadAvModule(int m) { (void)m; return 0; }
 static int sceUtilityUnloadAvModule(int m) { (void)m; return 0; }
 """, r"""
-int sceVideocodecOpen(uint32_t *c, int t) { (void)c; (void)t; s_decodes = 0; return 0; }
+void __libcglue_deinit(void) {}
+int sceVideocodecOpen(uint32_t *c, int t) { (void)c; (void)t; s_decodes = 0; return s_first == -2 ? (int)0x80628002 : 0; }
 int sceVideocodecGetEDRAM(uint32_t *c, int t) { (void)c; (void)t; return 0; }
 int sceVideocodecInit(uint32_t *c, int t) { (void)c; (void)t; return 0; }
 int sceVideocodecSetMemory(uint32_t *c, int t) { (void)c; (void)t; return 0; }
@@ -4777,6 +4838,7 @@ int main(int argc, char **argv) {
                           -1, 0) != (void *)0x48a00000) return 1;
     s_hang = argv[1];
     s_first = atoi(argv[2]);
+    s_have_clock_state = 1;
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
     run_vcodec_words(0);
 #else

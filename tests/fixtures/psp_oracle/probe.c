@@ -13543,9 +13543,10 @@ static void run_sas_mix(int emulated) {
 
    One bounded wait per call, the module loads and unloads included: each runs on a helper thread and the main
    thread waits at most VCW_CALL_TIMEOUT_US for it. The wait can be bounded, the call cannot be taken back: one that
-   does not return is recorded as TIMEOUT, and nothing more is called. Its helper thread, the context and both modules
-   stay as they are, because unloading a library with a call inside it is not safe; vc-unload is FAIL then, the runner
-   makes no reset, and the PSP has to be switched off and on. (On boot 202 the console powered off during the reset
+   does not return is recorded as TIMEOUT, and nothing more is called. Its helper thread, the semaphore, the context and
+   both modules stay as they are, because the call may still use them: vc-unload is FAIL then, the probe ends its log
+   with FAIL without its usual teardown and parks, the runner sends nothing more, and the PSP has to be switched off
+   and on. (On boot 202 the console powered off during the reset
    after such a call.) When every call returns, refused or not, both modules are unloaded. A step marker is written
    before every call. Without a helper thread a call is not made, except a teardown call, which then runs on the main
    thread without a bound.
@@ -13604,7 +13605,8 @@ static void run_sas_mix(int emulated) {
    Init, SetMemory, Decode, Stop and ReleaseEDRAM to Delete (bit 7); out1..out4 the returns of the first four; out5
    and out6 the return and time of Decode; out7 the context word at +8; out8 the access unit's size; out9..out11 the
    output struct's words at +0, +8 and +12; out12 the first band address; out13..out15 the returns of Stop,
-   ReleaseEDRAM and Delete. The answer of a row is Decode's return: the picture words are read before Stop, and a
+   ReleaseEDRAM and Delete. A row is FAIL when a set-up call was refused, so that Decode was not made; result= is that
+   call's return. The answer of the other rows is Decode's return: the picture words are read before Stop, and a
    decode that is not refused can still leave none (one call late). If "same" is refused here too, the stream is not
    the reason. Then vc-unload and vcodec-shapes-done, as above. */
 #if PSP_ORACLE_CASE == PSP_ORACLE_CASE_VCODEC_WORDS
@@ -14075,6 +14077,13 @@ static void vcw_finish(int emulated) {
     /* PASS: the stream of records is complete. Nothing here is compared; the values are the measurement. */
     vcw_record(emulated, VCW_STEP "-done", VCW_RETURNED, 0, done, 1u);
     probe_step(emulated, VCW_STEP, "park");
+    if (s_vcw_wedged) {
+        /* Not probe_teardown: it would end the helper thread inside the firmware and delete its semaphore. */
+        static const char end[] = "NAKAGAWA_PSP_COMPLETE schema=1 status=FAIL\n";
+        probe_emit_durable(emulated, end, sizeof(end) - 1u);
+        probe_park_until_stop();
+        return;
+    }
     /* Normal teardown: parks until PSPLink modstop. Returning from main would drop PSPLink to the XMB. */
     probe_teardown(emulated);
 }
@@ -14520,6 +14529,12 @@ static void vcw_shape_cell(int emulated, const VcwShape *shape) {
     out[8] = size;
     for (unsigned c = 5; c < 8u; c++) out[8u + c] = (uint32_t)rc[c];
     (void)snprintf(id, sizeof(id), "vc-v-%s", shape->name);
+    if (status == VCW_NOT_MADE && made != 0u) {
+        unsigned refused = 0;
+        while (refused < 3u && rc[refused] == 0) refused++;
+        vcw_record_status(emulated, id, "FAIL", 1, (uint32_t)rc[refused], out, 16u);
+        return;
+    }
     vcw_record(emulated, id, status, status == VCW_STUCK ? (int)VCW_TIMEOUT_RC : rc[4], out, 16u);
 }
 

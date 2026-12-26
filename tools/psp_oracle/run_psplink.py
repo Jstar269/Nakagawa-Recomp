@@ -338,6 +338,15 @@ CAMPAIGN_CASE_MIN_TIMEOUT_SECONDS = {
 }
 
 
+# Cases whose firmware calls can stay in the firmware, with the record that says they did not: PASS only when every
+# call returned and both decoder modules were unloaded. Until a complete log has it, a call may still use the probe's
+# memory, so nothing more is sent to the PSP, `modstun` included.
+CAMPAIGN_CASE_RELEASE_RECORDS = {
+    "vcodec-words": "vc-unload",
+    "vcodec-shapes": "vc-unload",
+}
+
+
 class UnsafeHost0OutputError(OSError):
     """A host0 result path is not a regular file owned by the scratch root."""
 
@@ -888,6 +897,8 @@ class _CaseProgress:
     unload_attempted: bool = False
     unload_status: str | None = None
     recorded: bool = False
+    # A call of the probe may still be in the firmware (CAMPAIGN_CASE_RELEASE_RECORDS): send nothing.
+    leave_alone: bool = False
     # The teardown's `exprint` result once issued, so a later host error still evaluates it.
     exprint: tuple[int | None, str, str, str] | None = None
 
@@ -1756,13 +1767,18 @@ class PsplinkCampaignRunner:
     def _ok(result: tuple[int | None, str, str, str]) -> bool:
         return result[0] == 0 and result[3] == "PROCESS_EXITED"
 
-    def _request(self, command: str, timeout: float | None = None):
+    def _request(self, command: str, timeout: float | None = None, *, recover: bool = True):
         actual_timeout = self.qualification_timeout if timeout is None else timeout
         if self.terminal_reason is not None:
             return None, "", "", "ERROR"
         result = self.transport.run(command, actual_timeout)
         take_waiting = getattr(self.transport, "take_waiting_for_device", None)
         if command != "reset" and callable(take_waiting) and take_waiting():
+            if not recover:
+                self.recovery_events.append(
+                    f"L0: `{command}` met a transport device wait; no re-attach, nothing more is sent"
+                )
+                return None, result[1], result[2], "ERROR"
             recovered, detail, verification = self._recover_usb_transport(
                 "USBHostFS reported `waiting for device`", actual_timeout
             )
@@ -1985,6 +2001,31 @@ class PsplinkCampaignRunner:
         # measured result while teardown may still be checked normally.
         return bool(parsed.results) and all(
             item.status in {"PASS", "SKIP"} for item in parsed.results
+        )
+
+    @staticmethod
+    def _case_released(
+        case: CampaignCase, result: tuple[int | None, str, str, str], text: str | None
+    ) -> bool:
+        """Whether a CAMPAIGN_CASE_RELEASE_RECORDS case proved that no call of it is still running."""
+
+        if result[0] != 0 or result[3] != "PROCESS_EXITED" or text is None:
+            return False
+        completion = _PROBE_COMPLETE_RE.search(text)
+        if completion is None or not _campaign_stream_complete(text, case.case_id):
+            return False
+        parsed = _parse_campaign_records(
+            _normalise_unbound_identity_fields(text[:completion.start()]), case.case_id
+        )
+        record = CAMPAIGN_CASE_RELEASE_RECORDS[case.case_id]
+        return [item.status for item in parsed.results if item.case_id == record] == ["PASS"]
+
+    def _leave_case_alone(self, case: CampaignCase) -> None:
+        self._physical_intervention(
+            f"case {case.case_id} ended without a complete log with a PASS of "
+            f"{CAMPAIGN_CASE_RELEASE_RECORDS[case.case_id]}: a call may still be running in the PSP's firmware, "
+            "so nothing more was sent. Switch the PSP off and on; a newer qualified device boot is required "
+            "before continuing"
         )
 
     def _enforce_teardown_check(
@@ -2819,7 +2860,10 @@ class PsplinkCampaignRunner:
                 return False
         self.state = "RUN_CASE"
         progress.launched = True
-        result = self._request(f"ldstart host0:/{remote_path}", case.timeout)
+        progress.leave_alone = case.case_id in CAMPAIGN_CASE_RELEASE_RECORDS
+        result = self._request(
+            f"ldstart host0:/{remote_path}", case.timeout, recover=not progress.leave_alone
+        )
         uid_match = self._MODULE_UID_RE.search(result[1])
         module_uid = uid_match.group(1) if uid_match else None
         progress.module_uid = module_uid
@@ -2880,19 +2924,24 @@ class PsplinkCampaignRunner:
             if partial_problem:
                 host0_capture_problem += f"; {partial_problem}"
 
+        if progress.leave_alone:
+            progress.leave_alone = not self._case_released(case, result, captured_host0_text)
         # Stop only when the probe may not have finished. A finished probe whose
         # records violate their contract is torn down normally; its envelope
         # names the protocol failure.
-        if stop_on_incomplete and (
+        if progress.leave_alone or stop_on_incomplete and (
             result[0] != 0
             or result[3] != "PROCESS_EXITED"
             or captured_host0_text is None
             or parse_probe_completion_sentinel(captured_host0_text) is None
         ):
-            self._physical_intervention(
-                f"campaign stopped after incomplete or uncertain case {case.case_id}; "
-                "a newer qualified device boot is required before continuing"
-            )
+            if progress.leave_alone:
+                self._leave_case_alone(case)
+            else:
+                self._physical_intervention(
+                    f"campaign stopped after incomplete or uncertain case {case.case_id}; "
+                    "a newer qualified device boot is required before continuing"
+                )
             self.intervention_case_id = case.case_id
             self.resume_case_index = case_index + 1
             run_finished_ns = time.time_ns()
@@ -3128,7 +3177,8 @@ class PsplinkCampaignRunner:
         A launched case that was not yet recorded: unload the probe if it was
         not unloaded, take S2, and compare it with S0. A verified-clean
         teardown records the case as interrupted without a power cycle; any
-        other outcome demands one, exactly like an incomplete case.
+        other outcome demands one, exactly like an incomplete case. A case that
+        must be left alone (CAMPAIGN_CASE_RELEASE_RECORDS) gets no command.
         """
 
         detail = _host_error_summary(exc)
@@ -3139,7 +3189,10 @@ class PsplinkCampaignRunner:
             self.terminal_reason = "HOST_ERROR"
             return
 
-        # Tear down before naming the stop: a terminal reason blocks PSPLink requests.
+        # Tear down before naming the stop: a terminal reason blocks PSPLink requests, which is what
+        # a case that must be left alone needs.
+        if progress.leave_alone:
+            self._leave_case_alone(case)
         teardown: dict[str, Any] = {
             "status": "BLOCKED",
             "stage": "HOST_ERROR",
