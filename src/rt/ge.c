@@ -59,6 +59,7 @@
 #include "ace.h"            /* the host twin's switch (#2050): Ace Mode and its launch line */
 
 #include <stdint.h>
+#include <float.h>
 #include <inttypes.h>
 #include <string.h>
 #include <limits.h>
@@ -758,8 +759,6 @@ uint32_t ge_cpu_profile_validate(const GeCpuProfileStats *s, char *detail, size_
 }
 
 uint32_t g_ge_stall_addr = 0;
-static uint32_t s_stack_pc[32], s_stack_offset[32];
-static int s_sp = 0;
 /* SIGNAL list control. A SIGNAL whose behaviour is JUMP, CALL or RET (0x10..0x16) and the END
  * after it are a jump, call or return the GE driver makes in software: its interrupt handler
  * saves the caller on the list's own stack, which holds as many entries as the numStacks the
@@ -768,6 +767,14 @@ static int s_sp = 0;
  * s_hw_floor is the depth its RET cannot pop below; a SIGNAL RET restores the caller's list
  * address, offset, base and hardware CALL depth. */
 #define GE_SIGNAL_STACK_CAPACITY 256u   /* sceGeListEnQueue refuses numStacks >= 256 */
+/* The hardware CALL stack holds two callers. A CALL with both in use does nothing: the list goes
+ * on at the word after it, and the next RET returns from the second CALL (#5688, recorded on a
+ * PSP by pspautotests tests/gpu/callstack/depth). Every SIGNAL CALL frame starts with an empty
+ * stack of its own, so the storage holds one for the list and one for each frame. */
+#define GE_CALL_DEPTH 2
+#define GE_CALL_STACK_CAPACITY (GE_CALL_DEPTH * (GE_SIGNAL_STACK_CAPACITY + 1u))
+static uint32_t s_stack_pc[GE_CALL_STACK_CAPACITY], s_stack_offset[GE_CALL_STACK_CAPACITY];
+static int s_sp = 0;
 typedef struct {
     uint32_t pc, offset, base;
     int hw_sp, hw_floor;
@@ -1103,10 +1110,27 @@ static float decode_float24(uint32_t data) {
     float r; memcpy(&r, &f, 4); return r;
 }
 
+/* The drawing region's end (REGION2) bounds what is drawn as the scissor's does: cell rg-end of
+ * PSP-GE-FAMILY-001 (#5717, PSP-3000). ge.scis_x2 and scis_y2 hold the nearer of the two ends, so
+ * both renderers stop there; the ends as the list wrote them are kept here. Until a list writes
+ * REGION2 only the scissor bounds. A region start other than 0 changes the picture in a way that
+ * is not known, and is still ignored. */
+#define GE_REGION_END_NONE 0xFFFFFu
+static uint32_t s_scissor_end, s_region_end = GE_REGION_END_NONE;
+
+static void ge_bound_drawing(uint32_t scissor_end, uint32_t region_end) {
+    s_scissor_end = scissor_end;
+    s_region_end = region_end;
+    const uint32_t sx = scissor_end & 0x3FFu, sy = (scissor_end >> 10) & 0x3FFu;
+    const uint32_t rx = region_end & 0x3FFu, ry = (region_end >> 10) & 0x3FFu;
+    ge.scis_x2 = (int)(sx < rx ? sx : rx);
+    ge.scis_y2 = (int)(sy < ry ? sy : ry);
+}
+
 static void ge_state_init(void) {
     s_ge_state_serial++;
     memset(s_ge_command, 0, sizeof(s_ge_command));
-    ge.scis_x2 = 479; ge.scis_y2 = 271;
+    ge_bound_drawing((271u << 10) | 479u, GE_REGION_END_NONE);
     ge.maxz = 0xFFFF;
     ge.tex_scale_u = ge.tex_scale_v = 1.0f;
     ge.shade_gouraud = 1;
@@ -1454,6 +1478,9 @@ uint32_t  ge_zbuf_stride(void) { return zbuf_stride(); }
 void ge_replay_restore(const GeState *state, const uint16_t *zbuf) {
     if (!state || !zbuf) return;
     ge = *state;
+    /* A capture holds the bound that was in force, not which of the two set it: a list of the
+     * replay that sends a wider scissor draws past a region end the live run had. */
+    ge_bound_drawing(((uint32_t)state->scis_y2 << 10) | (uint32_t)state->scis_x2, GE_REGION_END_NONE);
     s_ge_state_serial++;
     memcpy(s_zbuf, zbuf, sizeof(s_zbuf));
     s_zbuf_guest_base = state->zbp ? SR_PHYS(state->zbp) : SR_VRAM_CPU_BASE;
@@ -1838,9 +1865,10 @@ static void read_pos_one(uint32_t addr, const VFmt *v, float *x, float *y, float
         }
     } else {
         if (v->through) {
-            *x = (float)(int8_t)vtx_r8(a);
-            *y = (float)(int8_t)vtx_r8(a+1);
-            *z = (float)(uint8_t)vtx_r8(a+2);
+            /* Triangles with 8-bit through positions draw nothing on a PSP (cell vf-thr-p8 of
+             * PSP-GE-FAMILY-001, #5717). Reading every position as 0 leaves them no area, nor a
+             * line or a sprite; through_points_drawn drops the points. */
+            *x = *y = *z = 0.0f;
         } else {
             *x = (float)(int8_t)vtx_r8(a)   * (1.0f / 128.0f);
             *y = (float)(int8_t)vtx_r8(a+1) * (1.0f / 128.0f);
@@ -1860,7 +1888,9 @@ static void read_pos(uint32_t addr, const VFmt *v, float *x, float *y, float *z)
     *x=ax; *y=ay; *z=az;
 }
 
-/* Read texcoords. Through-mode: absolute texel coordinates. Transform-mode: UNSIGNED u8
+/* Read texcoords. Through-mode: absolute texel coordinates, except that 8-bit ones count in
+ * 1/128 of a texel (#5691, recorded on a PSP by pspautotests tests/gpu/vertices/texcoords).
+ * Transform-mode: UNSIGNED u8
  * scaled by 1/128 and UNSIGNED u16 by 1/32768 (PPSSPP Step_TcU8ToFloat/Step_TcU16ToFloat).
  * Reading these as signed flips UVs >= half range (used for texture tiling: 1.0..2.0)
  * to small negatives, which sample the wrong texels. */
@@ -1879,13 +1909,8 @@ static void read_tc_one(uint32_t addr, const VFmt *v, float *u, float *tv) {
             *tv = (float)(uint16_t)vtx_r16(a+2) * (1.0f / 32768.0f);
         }
     } else {
-        if (v->through) {
-            *u  = (float)vtx_r8(a);
-            *tv = (float)vtx_r8(a+1);
-        } else {
-            *u  = (float)vtx_r8(a)  * (1.0f / 128.0f);
-            *tv = (float)vtx_r8(a+1) * (1.0f / 128.0f);
-        }
+        *u  = (float)vtx_r8(a)  * (1.0f / 128.0f);
+        *tv = (float)vtx_r8(a+1) * (1.0f / 128.0f);
     }
 }
 
@@ -3937,6 +3962,10 @@ static void put_px_rgba_tested(int x, int y, uint16_t pz, int use_z,
  * mode u/v are stored pre-multiplied by rw (texel coords over w). */
 typedef GeVtx Vtx;
 
+/* Whether points in the current through-mode vertex format are drawn: not with 8-bit positions,
+ * which draw nothing (read_pos_one). Only triangles were measured. */
+static int through_points_drawn(void) { return ((ge.vtype >> 7) & 3u) != 1u; }
+
 static void load_vtx(uint32_t addr, const VFmt *vf, Vtx *o) {
     vtx_linear_begin(addr, vf);
     float pz; read_pos(addr, vf, &o->x, &o->y, &pz);
@@ -3955,7 +3984,7 @@ static uint32_t index_value(uint32_t ibase, int idxfmt, int i) {
     switch (idxfmt) {
         case 1: return MEM_R8(ibase+(uint32_t)i);
         case 2: return MEM_R16(ibase+(uint32_t)i*2);
-        case 3: return MEM_R32(ibase+(uint32_t)i*4);
+        case 3: return MEM_R32(ibase+(uint32_t)i*4) & 0xFFFFu;   /* the low half counts (#5691) */
         default: return (uint32_t)i;
     }
 }
@@ -4109,7 +4138,11 @@ static void who_init(void) {
     if (s_who_x != -2) return;
     const char *wp = getenv("SR_PIXWHO");
     s_who_x = s_who_y = -1;
-    if (wp) sscanf(wp, "%d,%d", &s_who_x, &s_who_y);
+    int x, y;
+    if (wp && sscanf(wp, "%d,%d", &x, &y) == 2 && x >= 0 && y >= 0) {
+        s_who_x = x;
+        s_who_y = y;
+    }
 }
 
 /* Fail closed on a non-finite vertex at the ONE point every rasterized primitive passes
@@ -5647,7 +5680,8 @@ static void transform_model_vtx_clip(const ModelVtx *m, CVtx *o) {
         if (!(isfinite(sx) && isfinite(sy) && isfinite(sz))) o->nf = 1;
         const float SB = 4095.0f + 15.5f / 16.0f;
         if (ge.depth_clip) {
-            if (o->cz > -o->cw && (sx >= SB || sy >= SB || sx < 0.0f || sy < 0.0f)) o->oor = 1;
+            /* A corner exactly on the near plane counts as in front of it (#5691). */
+            if (o->cz >= -o->cw && (sx >= SB || sy >= SB || sx < 0.0f || sy < 0.0f)) o->oor = 1;
         } else {
             if (sx > SB || sy >= SB || sx < 0.0f || sy < 0.0f || sz < 0.0f || sz >= 65536.0f) o->oor = 1;
         }
@@ -5817,10 +5851,14 @@ static void transform_vtx_clip_cached(uint32_t vbase, uint32_t ibase, int idxfmt
     e->v = *o;
 }
 
-/* Smallest clip-space w kept by the near clipper. */
-#define NEAR_W 1e-3f
+/* A corner is projected when its clip-space w is above this. A PSP draws corners whose w is
+ * positive and 0.001 or less when they lie in front of the near plane (#5691, recorded by
+ * pspautotests tests/gpu/clipping/homogeneous), so the bound is only the smallest w whose 1/w is
+ * finite. tri_projectable has the triangles with a negative w. */
+#define NEAR_W FLT_MIN
 
-/* Perspective divide + viewport: clip-space vertex (cw > 0 required) -> screen vertex. */
+/* Perspective divide + viewport: clip-space vertex (cw past NEAR_W, of either sign) -> screen
+ * vertex. */
 static void project_cvtx(const CVtx *c, Vtx *o) {
     float inv_w = 1.0f / c->cw;
     float ndcx = c->cx * inv_w, ndcy = c->cy * inv_w, ndcz = c->cz * inv_w;
@@ -5979,11 +6017,11 @@ static int ge_bounding_box_visible(uint32_t count) {
     float vp_xs = decode_float24(ge.viewport_raw[0]), vp_ys = decode_float24(ge.viewport_raw[1]);
     float vp_xc = decode_float24(ge.viewport_raw[3]), vp_yc = decode_float24(ge.viewport_raw[4]);
     float off_x = (float)(ge.offsetx & 0xFFFF) / 16.0f, off_y = (float)(ge.offsety & 0xFFFF) / 16.0f;
-    /* Pixel (x, y) is written when scis_x1 <= x <= scis_x2 and scis_y1 <= y <= scis_y2. */
+    /* Pixel (x, y) is inside when scis_x1 <= x <= x2 and scis_y1 <= y <= y2, the scissor's own end. */
     float left = (float)ge.scis_x1 - GE_BBOX_GUARD_PX;
-    float right = (float)ge.scis_x2 + 1.0f + GE_BBOX_GUARD_PX;
+    float right = (float)(s_scissor_end & 0x3FFu) + 1.0f + GE_BBOX_GUARD_PX;
     float top = (float)ge.scis_y1 - GE_BBOX_GUARD_PX;
-    float bottom = (float)ge.scis_y2 + 1.0f + GE_BBOX_GUARD_PX;
+    float bottom = (float)((s_scissor_end >> 10) & 0x3FFu) + 1.0f + GE_BBOX_GUARD_PX;
     unsigned beyond_all = 0xFu;   /* edges every vertex so far lies beyond */
     for (uint32_t i = 0; i < count && beyond_all; i++) {
         uint32_t vi = idxfmt ? index_value(ge.iaddr, idxfmt, (int)i) : i;
@@ -6054,6 +6092,27 @@ static int clip_vtx_out_of_range(CVtx *v) {
 /* Signed distance to the PSP's only clip plane: z >= -w (ndc z = -1). The PSP clips against
  * negative Z only, regardless of viewport (PPSSPP Clipper CLIP_POLY(CLIP_NEG_Z_BIT,0,0,1,1)). */
 static float clip_d_nearz(const CVtx *v) { return v->cz + v->cw; }
+
+/* Whether a triangle is drawn whole by its mapped depth alone. With clipping off (0x1C) nothing is
+ * cut, and a corner past the near or far plane drops the triangle only when its mapped depth
+ * leaves 0..65535 (CVtx::oor) or when all three lie past the same plane: cells nf-near1, nf-far1,
+ * nf-near3, nf-far3 and their -z forms of PSP-GE-FAMILY-001 (#5717). They have w = 1. A corner with
+ * no positive w is not measured and keeps the plane test. */
+static int tri_unclipped(const CVtx cv[3]) {
+    return !ge.depth_clip && cv[0].cw > NEAR_W && cv[1].cw > NEAR_W && cv[2].cw > NEAR_W;
+}
+
+/* Whether a triangle with no corner behind the near plane can be projected. A PSP also draws one
+ * whose corners mix positive and negative w, each corner where its own w puts it, and draws none
+ * whose three w are all negative (#5691, recorded by pspautotests tests/gpu/clipping/homogeneous);
+ * the callers drop the latter first. That tells which pixels are covered. 1/w passes through 0
+ * inside such a triangle, and which texel a PSP reads there is not known, so a textured one is
+ * still not drawn. */
+static int tri_projectable(const CVtx cv[3]) {
+    if (cv[0].cw > NEAR_W && cv[1].cw > NEAR_W && cv[2].cw > NEAR_W) return 1;
+    if (ge.tex_enable && !ge.clear) return 0;
+    return fabsf(cv[0].cw) > NEAR_W && fabsf(cv[1].cw) > NEAR_W && fabsf(cv[2].cw) > NEAR_W;
+}
 
 /* Sutherland–Hodgman against z >= -w. in[] has n vertices (a triangle);
  * out[] receives up to n+1. Returns the clipped vertex count (0 if fully behind). */
@@ -6755,8 +6814,12 @@ static void bezier_weight(float t, PatchWeight *w) {
     w->deriv[2]=3.0f*(2.0f-3.0f*t)*t;w->deriv[3]=3.0f*t2;
 }
 
-/* Scalar form of PPSSPP Spline3DWeight::CalcWeights, including open edge knots. */
+/* Scalar form of PPSSPP Spline3DWeight::CalcWeights, including open edge knots. One patch open at
+ * both edges has the knots 0,0,0,0,1,1,1,1, whose basis is the Bezier one, and a PSP draws it as
+ * that Bezier patch (#5689). bezier_weight gives its exact bits; the edge cases below each
+ * assume a neighbouring patch and would leave d41 at 1/2 instead of 1. */
 static void spline_weight(int patch,int tile,int tess,int patches,int type,PatchWeight *w) {
+    if(patches==1&&(type&3)==3){bezier_weight((float)tile/(float)tess,w);return;}
     float d30=1.0f/3.0f,d41=1.0f/3.0f,d52=1.0f/3.0f,d31=0.5f,d42=0.5f,d32=1.0f;
     if(type&1){if(patch==0){d30=1.0f;d41=0.5f;d31=1.0f;}else if(patch==1)d30=0.5f;}
     if(type&2){if(patch==patches-1){d41=0.5f;d52=1.0f;d42=1.0f;}else if(patch==patches-2)d52=0.5f;}
@@ -6818,9 +6881,10 @@ static void submit_model_triangle(const ModelVtx *a,const ModelVtx *b,const Mode
     if(cv[0].nf||cv[1].nf||cv[2].nf){s_stat.nonfinite++;return;}
     if(cv[0].oor||cv[1].oor||cv[2].oor||(cv[0].cw<0&&cv[1].cw<0&&cv[2].cw<0))return;
     int zp=cv[0].ozp+cv[1].ozp+cv[2].ozp,zn=cv[0].ozn+cv[1].ozn+cv[2].ozn;
-    if((!ge.depth_clip&&zp+zn>0)||zp>=3||zn>=3)return;
-    if(clip_d_nearz(&cv[0])>=0&&clip_d_nearz(&cv[1])>=0&&clip_d_nearz(&cv[2])>=0){
-        if(cv[0].cw<=NEAR_W||cv[1].cw<=NEAR_W||cv[2].cw<=NEAR_W)return;
+    const int whole=tri_unclipped(cv);
+    if((!ge.depth_clip&&!whole&&zp+zn>0)||zp>=3||zn>=3)return;
+    if(whole||(clip_d_nearz(&cv[0])>=0&&clip_d_nearz(&cv[1])>=0&&clip_d_nearz(&cv[2])>=0)){
+        if(!tri_projectable(cv))return;
         Vtx x,y,z;project_cvtx(&cv[0],&x);project_cvtx(&cv[1],&y);project_cvtx(&cv[2],&z);raster_tri_and_wings(&x,&y,&z,1);
     }else{
         int n=clip_poly_near(cv,3,cl);Vtx p[4];int bad[4]={1,1,1,1};
@@ -6843,7 +6907,7 @@ static void submit_model_line(const ModelVtx *a,const ModelVtx *b,int through){
 }
 
 static void submit_model_point(const ModelVtx *a,int through){
-    if(through){Vtx v;if(!model_to_through(a,&v))return;draw_point_vtx(&v,0);return;}
+    if(through){Vtx v;if(!through_points_drawn()||!model_to_through(a,&v))return;draw_point_vtx(&v,0);return;}
     CVtx c;transform_model_vtx_clip(a,&c);
     if(c.nf){s_stat.nonfinite++;return;}
     if(c.cw<=NEAR_W||c.oor||(!ge.depth_clip&&(c.ozp||c.ozn)))return;
@@ -7149,16 +7213,40 @@ static int tnl_state_why(int type, const VFmt *vf) {
     return -1;
 }
 
+/* Half a float ulp of 1: rounding a result r moves it by at most TNL_ULP * |r|. */
+#define TNL_ULP 0x1p-24
+
+/* Bound on the float error of one row of mat43_mul or mat44_mul, m0 x + m1 y + m2 z + m3 summed
+ * left to right (the coefficients are `stride` apart), over inputs of magnitude at most mag[],
+ * each already off by at most err[], and an exact result of magnitude at most `out`. Each
+ * product and each partial sum rounds once. A large m3 that cancels the sum leaves `out` small
+ * but not the partial sums, which is why the error can be large beside the result (#5437). The
+ * 1 percent covers the second-order terms. */
+static double tnl_row_err(const float *m, int stride, const double mag[3], const double err[3], double out) {
+    double p[3], in = 0.0;
+    for (int k = 0; k < 3; k++) {
+        p[k] = fabs((double)m[k * stride]) * mag[k];
+        in += fabs((double)m[k * stride]) * err[k];
+    }
+    return 1.01 * (in + TNL_ULP * ((p[0] + p[1] + p[2]) + (p[0] + p[1]) + (p[0] + p[1] + p[2]) + out));
+}
+
 /* Corner test of the PRIM's position bound. lo/hi bound the positions the T&L transforms
- * (skinned when the format has weights). Every tested quantity is affine in the position or a
- * ratio of affine ones with cw > 0, so its extremes over the box are at corners; the margins
- * are far wider than float rounding. */
-static int tnl_corners_ok(const double lo[3], const double hi[3], float box[4]) {
+ * (skinned when the format has weights) in exact arithmetic, and perr the float error those
+ * positions already carry. Every tested quantity is affine in the position or a ratio of affine
+ * ones with cw > 0, so its extremes over the box are at corners. The T&L works in float, so the
+ * bound of its rounding (tnl_row_err, stage by stage) then has to keep every vertex inside the
+ * same limits, and `box` is widened by it. */
+static int tnl_corners_ok(const double lo[3], const double hi[3], const double perr[3], float box[4]) {
     const double vxs = decode_float24(ge.viewport_raw[0]), vys = decode_float24(ge.viewport_raw[1]);
     const double vzs = decode_float24(ge.viewport_raw[2]), vxc = decode_float24(ge.viewport_raw[3]);
     const double vyc = decode_float24(ge.viewport_raw[4]), vzc = decode_float24(ge.viewport_raw[5]);
     const double offx = (double)(ge.offsetx & 0xFFFF) / 16.0, offy = (double)(ge.offsety & 0xFFFF) / 16.0;
-    double bx0 = HUGE_VAL, by0 = HUGE_VAL, bx1 = -HUGE_VAL, by1 = -HUGE_VAL;
+    /* Over the corners: the largest magnitudes of the world, view and clip position and of
+     * clip / w, the smallest w, and the range of the screen position before the offset. */
+    double wmag[3] = { 0, 0, 0 }, emag[3] = { 0, 0, 0 }, cmag[4] = { 0, 0, 0, 0 }, nmag[3] = { 0, 0, 0 };
+    double cwmin = HUGE_VAL;
+    double s0[3] = { HUGE_VAL, HUGE_VAL, HUGE_VAL }, s1[3] = { -HUGE_VAL, -HUGE_VAL, -HUGE_VAL };
     for (int k = 0; k < 8; k++) {
         double p[3] = { (k & 1) ? hi[0] : lo[0], (k & 2) ? hi[1] : lo[1], (k & 4) ? hi[2] : lo[2] };
         double w[3], e[3], c[4];
@@ -7175,18 +7263,41 @@ static int tnl_corners_ok(const double lo[3], const double hi[3], float box[4]) 
                    (double)ge.proj[8 + a] * e[2] + (double)ge.proj[12 + a];
         if (!(c[3] >= 1e-2) || !(c[2] + c[3] >= 1e-3 * c[3]) || !(fabs(c[2] / c[3]) <= 0.999))
             return 0;
-        double sx = c[0] * vxs / c[3] + vxc, sy = c[1] * vys / c[3] + vyc;
-        if (!(sx >= 8.0 && sx <= 4088.0 && sy >= 8.0 && sy <= 4088.0)) return 0;
-        bx0 = fmin(bx0, sx - offx); bx1 = fmax(bx1, sx - offx);
-        by0 = fmin(by0, sy - offy); by1 = fmax(by1, sy - offy);
-        if (!ge.depth_clip) {
-            double sz = c[2] * vzs / c[3] + vzc;
-            if (!(sz >= 8.0 && sz <= 65528.0)) return 0;
+        const double scr[3] = { c[0] * vxs / c[3] + vxc, c[1] * vys / c[3] + vyc, c[2] * vzs / c[3] + vzc };
+        if (!(scr[0] >= 8.0 && scr[0] <= 4088.0 && scr[1] >= 8.0 && scr[1] <= 4088.0)) return 0;
+        if (!ge.depth_clip && !(scr[2] >= 8.0 && scr[2] <= 65528.0)) return 0;
+        for (int a = 0; a < 3; a++) {
+            wmag[a] = fmax(wmag[a], fabs(w[a]));
+            emag[a] = fmax(emag[a], fabs(e[a]));
+            nmag[a] = fmax(nmag[a], fabs(c[a] / c[3]));
+            s0[a] = fmin(s0[a], scr[a]); s1[a] = fmax(s1[a], scr[a]);
         }
+        for (int a = 0; a < 4; a++) cmag[a] = fmax(cmag[a], fabs(c[a]));
+        cwmin = fmin(cwmin, c[3]);
     }
-    /* A pixel of margin beyond the corners covers the float rounding of each vertex. */
-    box[0] = (float)(bx0 - 1.0); box[1] = (float)(by0 - 1.0);
-    box[2] = (float)(bx1 + 1.0); box[3] = (float)(by1 + 1.0);
+    double pmag[3], werr[3], eerr[3], cerr[4], serr[3];
+    for (int a = 0; a < 3; a++) pmag[a] = fmax(fabs(lo[a]), fabs(hi[a]));
+    for (int a = 0; a < 3; a++) werr[a] = tnl_row_err(ge.world + a, 3, pmag, perr, wmag[a]);
+    for (int a = 0; a < 3; a++) eerr[a] = tnl_row_err(ge.view + a, 3, wmag, werr, emag[a]);
+    for (int a = 0; a < 4; a++) cerr[a] = tnl_row_err(ge.proj + a, 4, emag, eerr, cmag[a]);
+    if (!(cwmin - cerr[3] > NEAR_W)) return 0;
+    const double vps[3] = { vxs, vys, vzs };
+    for (int a = 0; a < 3; a++) {
+        /* (c + dc) / (w + dw) - c / w, then the rounding of the reciprocal, the two products,
+         * the centre's sum and the offset's. */
+        const double nerr = (cerr[a] + nmag[a] * cerr[3]) / (cwmin - cerr[3]);
+        const double limit = a < 2 ? 4096.0 : 65536.0;
+        if (a == 2 && !(nmag[a] + nerr <= 1.0)) return 0;
+        serr[a] = 1.01 * (fabs(vps[a]) * nerr +
+                          TNL_ULP * (3.0 * fabs(vps[a]) * (nmag[a] + nerr) + 2.0 * limit));
+        if (a == 2 && ge.depth_clip) continue;   /* the depth is clamped, not tested */
+        if (!(s0[a] - serr[a] >= 0.5 && s1[a] + serr[a] <= limit - 0.5)) return 0;
+    }
+    /* A pixel beyond the corners, or more where the rounding needs it: its bound, and an eighth
+     * for the backend's snap to 1/16 pixel and the box's own conversion to float. */
+    const double mx = fmax(1.0, serr[0] + 0.125), my = fmax(1.0, serr[1] + 0.125);
+    box[0] = (float)(s0[0] - offx - mx); box[1] = (float)(s0[1] - offy - my);
+    box[2] = (float)(s1[0] - offx + mx); box[3] = (float)(s1[1] - offy + my);
     return 1;
 }
 
@@ -7303,9 +7414,14 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, 
             if (o->w[k] > whi[k]) whi[k] = o->w[k];
         }
     }
+    double perr[3] = { 0, 0, 0 };   /* a decoded position is exact */
     if (vf->w_n) {
         /* Skinned position = sum over bones of w_i * (B_i p): bound each B_i p over the box,
-         * scale by the weight's range, and add. */
+         * scale by the weight's range, and add. Its float error: each B_i p's own, and one
+         * rounding for the weight's product and each sum the term is in. */
+        const double pmag[3] = { fmax(fabs(lo[0]), fabs(hi[0])), fmax(fabs(lo[1]), fabs(hi[1])),
+                                 fmax(fabs(lo[2]), fabs(hi[2])) };
+        const double exact[3] = { 0, 0, 0 };
         double slo[3] = { 0, 0, 0 }, shi[3] = { 0, 0, 0 };
         for (int b = 0; b < vf->w_n; b++) {
             const float *m = ge.bone + 12 * b;
@@ -7320,13 +7436,16 @@ static int ge_tnl_try_prim(int type, int count, const VFmt *vf, uint32_t vbase, 
                 double p0 = wlo[b] * blo, p1 = wlo[b] * bhi, p2 = whi[b] * blo, p3 = whi[b] * bhi;
                 slo[ax] += fmin(fmin(p0, p1), fmin(p2, p3));
                 shi[ax] += fmax(fmax(p0, p1), fmax(p2, p3));
+                const double bmag = fmax(fabs(blo), fabs(bhi)), wt = fmax(fabs(wlo[b]), fabs(whi[b]));
+                perr[ax] += 1.01 * wt * (tnl_row_err(m + ax, 3, pmag, exact, bmag) +
+                                         (vf->w_n + 1) * TNL_ULP * bmag);
             }
         }
         memcpy(lo, slo, sizeof(lo));
         memcpy(hi, shi, sizeof(hi));
     }
     float box[4];
-    if (!tnl_corners_ok(lo, hi, box)) { tnl_decline(GE_TNL_WHY_CLIP); return 0; }
+    if (!tnl_corners_ok(lo, hi, perr, box)) { tnl_decline(GE_TNL_WHY_CLIP); return 0; }
     /* The triangles, in the order draw_prim submits them. */
     uint32_t n = 0;
     for (int i = 2; i < count; i++) {
@@ -7446,8 +7565,7 @@ static void ge_scene_emit(int type, int count, const VFmt *vf, int idxfmt, uint3
         if (sr_inrange_n(ibase, rec.index_bytes)) {
             for (int i = 0; i < count; i++) {
                 uint32_t v = index_value(ibase, idxfmt, i);
-                /* Index 0xFFFFFFFF would need a span of 2^32; it saturates (ge_scene.h). */
-                if (v >= span) span = v == UINT32_MAX ? UINT32_MAX : v + 1u;
+                if (v >= span) span = v + 1u;
             }
         }
         rec.vertex_span = span;
@@ -7834,7 +7952,7 @@ static void draw_prim_through(const DrawPrimCtx *c) {
     if (type == 0) {           /* points */
         for (int i = 0; i < count; i++) {
             Vtx a; load_vtx(prim_vtx_addr(vbase,ibase,idxfmt,i,vf.stride),&vf,&a);
-            draw_point_vtx(&a, 0);
+            if (through_points_drawn()) draw_point_vtx(&a, 0);
         }
     } else if (type == 1 || type == 2) {   /* lines / line strip */
         for (int i = 1; i < count; i++) {
@@ -8193,6 +8311,7 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *c, int rt) {
          * z range; games rely on it (effect passes, behind-camera geometry). Drawing them
          * (the old behaviour) scattered runaway triangles across the scene. */
         int dec = D_DRAW;
+        const int whole = tri_unclipped(cv);
         /* Fail closed on a non-finite clip/screen position FIRST: the out-of-range and
          * z tests below all compare false against NaN, so a NaN vertex would otherwise be
          * accepted and rasterized with NaN edge functions (unbounded, garbage coverage).
@@ -8204,12 +8323,12 @@ static void draw_prim_xform_triangles(const DrawPrimCtx *c, int rt) {
         else {
             int zp = cv[0].ozp + cv[1].ozp + cv[2].ozp;
             int zn = cv[0].ozn + cv[1].ozn + cv[2].ozn;
-            if (!ge.depth_clip && zp + zn > 0) dec = D_ZOUT;
+            if (!ge.depth_clip && !whole && zp + zn > 0) dec = D_ZOUT;
             else if (zp >= 3 || zn >= 3) dec = D_ZSAME;
         }
-        if (dec == D_DRAW) {
+        if (dec == D_DRAW && !whole) {
             if (clip_d_nearz(&cv[0]) >= 0.0f && clip_d_nearz(&cv[1]) >= 0.0f && clip_d_nearz(&cv[2]) >= 0.0f) {
-                if (!(cv[0].cw > NEAR_W && cv[1].cw > NEAR_W && cv[2].cw > NEAR_W)) dec = D_CWLOW;
+                if (!tri_projectable(cv)) dec = D_CWLOW;
             } else if (clip_d_nearz(&cv[0]) < 0.0f && clip_d_nearz(&cv[1]) < 0.0f && clip_d_nearz(&cv[2]) < 0.0f) {
                 dec = D_NEARALL;
             } else {
@@ -9015,11 +9134,11 @@ static int ge_cmd_pipeline_state(uint32_t cmd, uint32_t data, uint32_t addr) {
         case GE_ZBUFPTR:   ge.zbp=ge_normalize_vram_target((ge.zbp&0xFF000000)|data); break;
         case GE_ZBUFWIDTH: ge.zbw=data&0xFFFF; ge.zbp=ge_normalize_vram_target((ge.zbp&0x00FFFFFF)|((data&0xFF0000)<<8)); break;
 
-        /* Drawing region: the scissor (which the game also sets) bounds all writes. */
-        case GE_REGION1: case GE_REGION2: break;
+        case GE_REGION1: break;   /* see ge_bound_drawing */
+        case GE_REGION2:  ge_bound_drawing(s_scissor_end, data); break;
 
         case GE_SCISSOR1: ge.scis_x1=data&0x3FF; ge.scis_y1=(data>>10)&0x3FF; break;
-        case GE_SCISSOR2: ge.scis_x2=data&0x3FF; ge.scis_y2=(data>>10)&0x3FF; break;
+        case GE_SCISSOR2: ge_bound_drawing(data, s_region_end); break;
 
         /* ---- Depth / cull state ---- */
         case GE_ZTESTENABLE:   ge.ztest_enable  = data & 1; break;
@@ -9606,7 +9725,7 @@ static void ge_run_close(unsigned long sig, unsigned long prims) {
     s_list_prims += prims;
 }
 
-/* A fault in the list's own flow (a CALL past the stack, a RET below it, a run that cannot
+/* A fault in the list's own flow (a RET with an empty call stack, a run that cannot
  * stop to resume): the same named stop as a SIGNAL the driver refuses (ge_signal_fail),
  * which hle_ge.c reports through ge_take_signal_fault; the list stays at `pc`. */
 static void ge_list_fail(uint32_t list_addr, uint32_t pc, const char *why) {
@@ -9851,18 +9970,14 @@ static uint32_t ge_run_list_inner(uint32_t addr, int resume) {
                 ge_list_window_drop(&lw);
 #endif
                 break;
-            /* A CALL past the stack's depth, or a RET with nothing to return to (an empty
-             * stack, or the floor a SIGNAL CALL set), has no modelled result: the list stops
-             * there by name instead of running on into the words after it. */
             case GE_CALL:
-                if (s_sp>=(int)(sizeof(s_stack_pc)/sizeof(s_stack_pc[0]))) {
-                    ge_run_close(sig, prims);
-                    ge_list_fail(list_addr, addr - 4u, "CALL with the call stack full (32 levels)");
-                    return addr - 4u;
-                }
+                if (s_sp - s_hw_floor >= GE_CALL_DEPTH) break;   /* the PSP skips it */
                 s_stack_pc[s_sp]=addr; s_stack_offset[s_sp]=ge.offset; s_sp++;
                 addr=ge_rel_addr(data&0x00FFFFFCu);
                 break;
+            /* A RET with nothing to return to (an empty stack, or the floor a SIGNAL CALL set) has
+             * no modelled result: the list stops there by name instead of running on into the
+             * words after it. */
             case GE_RET:
                 if (s_sp<=s_hw_floor) {
                     ge_run_close(sig, prims);

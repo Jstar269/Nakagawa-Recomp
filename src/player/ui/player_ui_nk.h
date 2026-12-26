@@ -458,6 +458,10 @@ typedef struct {
     /* BUILD FOR ANDROID (EXPERIMENTAL) is offered (#3956): one of the user's own games, on
        a PC. Last, so positional fixture lists stay valid. */
     bool can_build_for_android;
+    /* The ENHANCEMENTS card's line about package files for this game that are not used
+       (player_app_title_package_notice); NULL or "" for none. Last, so positional fixture
+       lists stay valid. */
+    const char *package_notice;
 } PlayerUiTitle;
 
 /* The adapter and state share this decision. When the on-device builder
@@ -811,6 +815,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED,    /* Background, Balanced, Fastest */
     PLAYER_UI_SETTINGS_CHOOSE_TEXPACK,       /* a title's Enhanced page: pick its pack's folder */
     PLAYER_UI_SETTINGS_REMOVE_TEXPACK,       /* a title's Enhanced page: forget its pack */
+    PLAYER_UI_SETTINGS_STEP_RENDER_SCALE,    /* a title's Enhanced page: its render scale, by choice_index
+                                                (1 on, -1 back) */
     PLAYER_UI_SETTINGS_EDIT_NICKNAME,        /* the nickname editor (#2197) */
     PLAYER_UI_SETTINGS_TOGGLE_DISCORD,       /* Settings > Online and developer (#2259) */
     PLAYER_UI_SETTINGS_TOGGLE_ACHIEVEMENTS,  /* RetroAchievements opt-in (#1316) */
@@ -1009,6 +1015,8 @@ typedef struct {
     bool texpack_chosen;
     const char *texpack_value;      /* "HD pack · 1,204 textures", "None" */
     const char *texpack_sentence;
+    /* A title's page only: its Render scale row's value ("Library (2x)", "3x"), or NULL for no row. */
+    const char *render_scale_value;
     const char *controller_line;    /* "Keyboard ready" or the pad's name */
     const char *saves_folder;
     const char *notice;             /* a settings notice (a failed save), or NULL */
@@ -1687,6 +1695,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_GAME_MUSIC = 0x455Eu,       /* Settings: a game's own clip on its page */
     PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE = 0x455Au,   /* a title's Enhanced page: Texture pack folder */
     PLAYER_UI_ID_SETTINGS_TEXPACK_REMOVE = 0x455Bu,   /* a title's Enhanced page: Remove texture pack */
+    PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE = 0x4535u, /* a title's Enhanced page: Render scale */
     PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS = 0x455Cu,    /* Settings > Online: RA opt-in */
     PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT = 0x455Du,
     PLAYER_UI_ID_ACHIEVEMENTS_NOT_NOW = 0x455Fu,      /* RA's card: NOT NOW */
@@ -2233,6 +2242,20 @@ bool player_ui_host_is_pc(NkHostKind host);
    safe area leaves nothing inside the output. */
 NkUiPixelRect player_ui_safe_pixel_rect(int window_w, int window_h, int pixel_w, int pixel_h,
                                         NkUiPixelRect safe_points);
+
+/* The launcher's window for a screen reader (player_ui_access.c, #2748): Windows' UI Automation
+   reads `ui`'s last frame through it. `window` is the native window (an HWND). NULL, which the
+   others take, on any other system or when the window cannot be served. Create, call and
+   destroy it on the thread that draws, and destroy it before `ui` and the window. */
+typedef struct PlayerUiAccess PlayerUiAccess;
+PlayerUiAccess *player_ui_access_create(void *window, NkUi *ui);
+/* After each finished frame, with where the UI's top left corner is in the window's pixels:
+   says where the focus went and what changed, when a program listens. */
+void player_ui_access_frame(PlayerUiAccess *access, float left_px, float top_px);
+/* Another page opened: the next frame names the focused control even when it has the id the last
+   page's had, as the setup wizard's main button does on every step. */
+void player_ui_access_page(PlayerUiAccess *access);
+void player_ui_access_destroy(PlayerUiAccess *access);
 
 /* The build date for an epoch (Unix seconds, UTC) as MM-DD-YYYY. Returns false
    for a negative epoch or a short buffer. */

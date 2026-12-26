@@ -257,6 +257,7 @@ struct PlayerUiNk {
        package's problem (PlayerTitleEnhancement.cull_problem, 160, after a 41-character
        sentence): the line is never cut. */
     char ace_line[PLAYER_PART_COUNT * 64 + 192 + 256];
+    char package_notice[PLAYER_PACKAGE_NOTICE_CAP]; /* the open title's unused package files */
     char enhanced_smooth_sentence[160];  /* the Smooth motion row's words under 60 FPS logic */
     char ace_last_session[200];
     char ace_last_disc[NK_MAX_DISC_ID_LEN];
@@ -267,6 +268,7 @@ struct PlayerUiNk {
     const char *enhanced_modes[4];
     char enhanced_values[PLAYER_UI_ENHANCED_ROWS][48];
     char texpack_value[200];
+    char title_render_scale[32];   /* a title's Enhanced page: "Library (2x)", "3x" */
     char texpack_sentence[sizeof(((PlayerTexturePackInfo *)0)->error) +
                           sizeof(NK_UI_STR(ADAPTER_TEXPACK_REFUSAL_DETAILS))];
     char enhanced_library_values[PLAYER_UI_ENHANCED_ROWS][48];
@@ -318,6 +320,7 @@ struct PlayerUiNk {
     NkUiPromptImages prompt_images;  /* Kenney glyphs; empty ones keep the geometry */
     PlayerUiArt *art;                /* disc ICON0 / PIC1, decoded at run time */
     PlayerUiSounds *sounds;          /* optional launcher sounds (ui_sounds) */
+    PlayerUiAccess *access;          /* the window for a screen reader; NULL: not served */
     PlayerUiMusic *music;            /* optional launcher music (launcher_music, #2207) */
     PlayerUiSnd0 *snd0;              /* the open game page's SND0.AT3 (launcher_game_music) */
     size_t snd0_index;               /* the game whose page this frame shows, or SIZE_MAX */
@@ -491,6 +494,7 @@ struct PlayerUiNk {
     char enhanced_reported[PLAYER_PART_COUNT * 64 + 256];
     char enhanced_layout_reported[1024];
     char enhanced_panel_reported[1024]; /* the detail panel's text as last printed */
+    char package_notice_reported[PLAYER_PACKAGE_NOTICE_CAP]; /* package_notice as last printed */
     char ace_line_reported[PLAYER_PART_COUNT * 64 + 192 + 256]; /* ace_line as last printed */
     char enhancement_tag_reported[PLAYER_UI_TITLE_CAP][16]; /* the ENHANCEMENTS tag printed */
     /* the global preset's page note: "value=<label>|note=" and the whole note */
@@ -774,6 +778,12 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
         player_ui_nk_destroy(player);
         return NULL;
     }
+    if (window != NULL) {
+        player->access = player_ui_access_create(
+            SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                   SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL),
+            player->ui);
+    }
     player->backend = nk_ui_sdlr_create(renderer, &player->text);
     if (player->backend == NULL) {
         player_ui_set_error(error, error_size,
@@ -853,6 +863,7 @@ void player_ui_nk_destroy(PlayerUiNk *player) {
     player_ui_sounds_destroy(player->sounds);
     player_ui_art_destroy(player->art);
     nk_ui_sdlr_destroy(player->backend);
+    player_ui_access_destroy(player->access);
     nk_ui_destroy(player->ui);
     nk_ui_prompt_images_free(&player->prompt_images);
     nk_ui_ttf_destroy(player->ttf);
@@ -1330,6 +1341,7 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
     bool library_on = settings->enhanced.library == PLAYER_PLAY_ENHANCED;
     model->enhanced_library_on = library_on;
     model->enhanced_title = NULL;
+    model->render_scale_value = NULL;
     model->enhanced_on = library_on;
     model->enhanced_mode_index = library_on ? 1 : 0;
     model->enhanced_mode_sentence =
@@ -1398,6 +1410,16 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                      NK_UI_STR(ADAPTER_TEXPACK_REFUSAL_DETAILS),
                      info && info->error[0] ? info->error : NK_UI_STR(ADAPTER_TEXPACK_UNREAD));
         }
+        {
+            /* The title's own render scale (#3391), kept from its pause menu too. */
+            char scale[16];
+            bool own = false;
+            snprintf(scale, sizeof(scale), NK_UI_STR(ADAPTER_RENDER_SCALE_VALUE),
+                     player_settings_title_render_scale(settings, game->disc_id, &own));
+            snprintf(player->title_render_scale, sizeof(player->title_render_scale),
+                     own ? "%s" : NK_UI_STR(ADAPTER_MODE_LIBRARY_VALUE), scale);
+            model->render_scale_value = player->title_render_scale;
+        }
         model->texpack_value = player->texpack_value;
         model->texpack_sentence = player->texpack_sentence;
     }
@@ -1464,6 +1486,13 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                     row->sentence = NK_UI_STR(ADAPTER_LOADING_ACE_REQUIRED);
                 }
             }
+            /* A switch the game's own package does not have stays on the page and says so.
+               The saved choice can still be changed, as Short waits' can. */
+            const char *missing = player_app_title_part_missing(app, title, p);
+            if (missing[0]) {
+                row->on = false;
+                row->sentence = missing;
+            }
             /* The launch line carries smooth=off while the game runs its 60 FPS game logic:
                this build interpolates only a 30 Hz source (docs/ENHANCEMENT_CONTRACT.md 10.5).
                The row says so, and keeps the choice it holds for when that logic is off. */
@@ -1483,8 +1512,10 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
            the row says what it costs and that games use 2x until 4x anyway is picked. */
         if (p == PLAYER_PART_SSAA) {
             int own = title >= 0 ? player_app_title_part(app, title, p) : -1;
-            row->sentence = player_ssaa_sentence(own >= 0 ? own : library,
-                                                 player_settings_enhanced_render_scale(settings));
+            row->sentence = player_ssaa_sentence(
+                own >= 0 ? own : library,
+                title >= 0 ? player_settings_title_render_scale(settings, app->games[title].disc_id, NULL)
+                           : player_settings_enhanced_render_scale(settings));
         }
         if (model->enhanced_on) {
             const char *unavailable =
@@ -1538,6 +1569,15 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                 used += snprintf(line + used, sizeof(line) - (size_t)used,
                                  "|ssaa_sentence=%s", model->enhanced_rows[p].sentence);
                 break;
+            }
+        }
+        /* Each switch this game's own package does not have, with the reason its row shows. */
+        for (int p = 0; title >= 0 && p < (int)model->enhanced_row_count; p++) {
+            const PlayerUiEnhancedRow *row = &model->enhanced_rows[p];
+            if (used > 0 && (size_t)used < sizeof(line) &&
+                player_app_title_part_missing(app, title, row->part)[0]) {
+                used += snprintf(line + used, sizeof(line) - (size_t)used, "|%s_missing=%s",
+                                 player_enhanced_part(row->part)->key, row->sentence);
             }
         }
         if (strcmp(line, player->enhanced_reported) != 0) {
@@ -2828,9 +2868,10 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 break;
             case VIEW_UPDATES:
                 /* Each step's result is a screen of its own, focused on what comes
-                   next. CANCEL is the download's only control; a finished check
-                   with nothing newer, a failure or a release without a Windows ZIP
-                   focuses CHECK FOR UPDATES. */
+                   next. CANCEL is the download's only control; a failed install whose
+                   download is still good focuses INSTALL; a finished check with
+                   nothing newer, any other failure or a release without a Windows
+                   ZIP focuses CHECK FOR UPDATES. */
                 switch (app->update.phase) {
                     case PLAYER_UPDATE_AVAILABLE:
                         focus = nk_update_download_supported() &&
@@ -2850,7 +2891,10 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     case PLAYER_UPDATE_INSTALLED: focus = PLAYER_UI_ID_UPDATE_FOLDER; break;
                     case PLAYER_UPDATE_CHECKING:
                     case PLAYER_UPDATE_INSTALLING: focus = PLAYER_UI_ID_SETTINGS_BACK; break;
-                    default: focus = PLAYER_UI_ID_UPDATE_CHECK; break;
+                    default:
+                        focus = player_update_can_install(&app->update) ? PLAYER_UI_ID_UPDATE_INSTALL
+                                                                        : PLAYER_UI_ID_UPDATE_CHECK;
+                        break;
                 }
                 break;
             case VIEW_PROBLEM_REPORT:
@@ -2925,6 +2969,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
         }
     }
     if (screen == player->flow_screen) return;
+    player_ui_access_page(player->access);
     if (app->asking_cancel && (app->active_view == VIEW_BUILDING_PACKAGE ||
                                app->active_view == VIEW_PREREQ_PROGRESS)) {
         player->job_screen = player->flow_screen;
@@ -4578,6 +4623,7 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
     out->options_enabled = out->ace_enabled;
     out->ace_line = "";
     out->ace_last_session = "";
+    out->package_notice = "";
     /* The 60 FPS switch is Ace's own part: it shows while Ace is in effect (the session flag
        makes a title on Enhanced with a usable package run as Ace). Authentic is the game as
        released, with no 60 FPS game logic. */
@@ -4589,6 +4635,17 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
         out->enhancement_shown = false;
     }
     if (index != app->selected_game_index || !out->ace_shown) return;
+    player_app_title_package_notice(app, index, player->package_notice,
+                                    sizeof(player->package_notice));
+    out->package_notice = player->package_notice;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (strcmp(player->package_notice_reported, out->package_notice) != 0) {
+        snprintf(player->package_notice_reported, sizeof(player->package_notice_reported), "%s",
+                 out->package_notice);
+        printf("[PLAYER_UI_TEST] next_ui_package_notice disc=%s line=%s\n", game->disc_id,
+               out->package_notice);
+    }
+#endif
     if (play.mode == PLAYER_PLAY_AUTHENTIC) {
         out->ace_line = NK_UI_STR(ADAPTER_TITLE_AUTHENTIC_DESCRIPTION);
     } else {
@@ -7179,6 +7236,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     }
 #endif
     if (draw_list == NULL) return false;
+    player_ui_access_frame(player->access, (float)safe_px.x0, (float)safe_px.y0);
     /* Counted once the frame is on the window, below. */
     if (player->ace_offer_unseen >= 0 &&
         !player_ui_title_offer_seen(player->ui, draw_list, player->window_seen)) {

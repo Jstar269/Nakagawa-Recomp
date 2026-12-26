@@ -49,7 +49,9 @@ Experimental archive ([install and what to check](SETUP.md#linux-x64-archive-exp
 builds from source. Hosted CI builds the runtime and the player on Linux and smoke-tests them without a display; a
 window, sound and controllers on a real Linux desktop are unreported
 ([#306](https://github.com/Jstar269/Nakagawa-Recomp/issues/306)). The **Steam Deck** is untested, and SteamOS ships
-no compiler, which building a game on Linux needs ([#4057](https://github.com/Jstar269/Nakagawa-Recomp/issues/4057)).
+no compiler, which building a game on Linux needs. An Experimental route builds games
+[in a container](SETUP.md#build-games-on-a-read-only-system) there, with no device result yet
+([#4057](https://github.com/Jstar269/Nakagawa-Recomp/issues/4057)).
 Wine and Proton aren't supported platforms ([details](SETUP.md#wine-and-proton)).
 
 ### Videos
@@ -159,15 +161,37 @@ custom-firmware-only imports are refused later, when code generation reads the p
 ## Homebrew corpus
 
 The public homebrew corpus ([#2144](https://github.com/Jstar269/nakagawa-recomp/issues/2144)) lists
-three PSPSDK samples shipped in the pinned PSPDEV release. Build a guest ELF with the installed release:
+five PSPSDK samples. Three ship in the pinned PSPDEV release; `savedata-utility` and `utility-osk` come from a pinned
+commit of the PSPSDK repository, because the release leaves them out. Build a guest ELF with the installed release:
 
 ```sh
 python tools/homebrew_corpus.py build gu-cube --pspdev /usr/local/pspdev --out build/cube.elf
 ```
 
 Use a new output path for each build. The tool checks the sample's source hashes and builds from a temporary
-copy. The [corpus provenance](../tests/fixtures/homebrew_corpus/PROVENANCE.md) records the source pins, licences
-and the deferred savedata sample.
+copy. The [corpus provenance](../tests/fixtures/homebrew_corpus/PROVENANCE.md) records the source pins and licences.
+
+`smoke` takes programs the whole way: it builds each one, imports its `EBOOT.PBP` as a user would, builds the
+package and runs it in the native player in a hidden window. It needs Linux with the native player build
+dependencies, a Vulkan device and a display such as Xvfb. `fetch` is the only command that uses the network, and
+only those two programs need it:
+
+```sh
+python tools/homebrew_corpus.py fetch --sources build/homebrew-sources
+xvfb-run -a python tools/homebrew_corpus.py smoke --pspdev /usr/local/pspdev \
+  --sources build/homebrew-sources --work build/homebrew-smoke
+```
+
+Name programs after `smoke` to run only those. Each run must last its set number of VBlanks (four to six seconds)
+and present a frame. A program's other checks are: a picture that isn't blank; a scripted press that the program
+reads and that changes a picture that stood still before it; sound in the device mix; and a save that is written,
+stored and loaded back with the same size and first four bytes. The result goes to `result.json` in the work
+folder. A failure names its stage and its boundary, such as an import that is missing or a refusal code. An entry
+recorded as `KNOWN_FAIL` names its issue and the boundary it stops at. It is still run and shown, and the command
+fails if the entry passes or stops somewhere else. `BLOCKED` (exit status 2) means that the computer lacks something
+the smoke needs, such as a Vulkan driver that can open the game window.
+
+No hosted job runs `smoke` yet.
 
 The Linux native CI routes part exercises `gu-cube`. With the pinned PSPDEV tools, the native player build
 dependencies, Xvfb and a Vulkan device installed, run the same check offline:
@@ -185,18 +209,22 @@ The table shows the results recorded in the corpus manifest.
 
 | Program | PSPSDK sample | Smoke checks | Recorded result |
 | :--- | :--- | :--- | :--- |
-| `gu-cube` | `gu/cube` | first_frame, nonblank_frame | unmeasured |
+| `gu-cube` | `gu/cube` | first_frame, nonblank_frame | pass |
 | `controller-basic` | `controller/basic` | first_frame, scripted_input | unmeasured |
 | `audio-polyphonic` | `audio/polyphonic` | first_frame, audio_output | unmeasured |
+| `savedata-utility` | `savedata/utility` | first_frame, scripted_input, save_round_trip | unmeasured |
+| `utility-osk` | `utility/osk` | first_frame, nonblank_frame | unmeasured |
 
-All three guest ELFs built from the pinned PSPDEV release on Ubuntu WSL at `8027a094c`
+The first three guest ELFs built from the pinned PSPDEV release on Ubuntu WSL at `8027a094c`
 ([build record in PR #2957](https://github.com/Jstar269/nakagawa-recomp/pull/2957)). At that revision, `gu-cube`
 passed hosted Linux CI with 120 accepted presents
 ([CI job for PR #2957](https://github.com/Jstar269/nakagawa-recomp/actions/runs/45262935674/job/138021471023#step:50:1)).
 A local `controller-basic` run at `753fa4bb` showed the expected neutral and held-Cross glyphs with 159 accepted
 presents in each case ([controller run in PR #2997](https://github.com/Jstar269/nakagawa-recomp/pull/2997)).
-Audio smoke is unmeasured. The manifest still records all three results as unmeasured because its schema has no
-evidence field yet.
+On 2026-12-23, all five programs passed `smoke` in a local Ubuntu 24.04 container with a software Vulkan device
+(lavapipe). A local run doesn't make a pass. A pass needs a hosted run, named in the manifest with its commit,
+its environment, its checks and the CI step that repeats it. Only `gu-cube` has one: the nightly run at `7edfd673c`
+([CI job](https://github.com/Jstar269/Nakagawa-Recomp/actions/runs/51032626811/job/157560599655)).
 
 ## Title compatibility
 
@@ -322,15 +350,15 @@ date (the player's developer log, and the output of `nk_cli.py bringup` and `lib
 | Disc check | Meaning |
 | :--- | :--- |
 | Verified retail | The image's hash matches a retail disc in the list. |
-| Modified | The disc ID is a retail disc's (one the list names, or one a verified image in the same library carries), but the image's hashes match no dump of it in the list. A damaged or incomplete dump does that as well as a changed copy (a fan translation, a patch, a trimmed image); the check can't tell which. Dump the disc again and check it to tell. |
+| Unlisted copy | The disc ID is a retail disc's (one the list names, or one a verified image in the same library carries), but the image's hashes match no dump of it in the list. The list covers UMDs, not PlayStation Store copies, so an untouched store copy gets this label. So does a damaged or incomplete dump, or a changed copy (a fan translation, a patch, a trimmed image); the check can't tell which. If you dumped it from a UMD, dump the disc again and check it. |
 | Unknown | Neither: the image is not in the list. That does not make it bad; it is only not shown to be retail. |
 | Not checked | No list was found (a build without the bundled list, and nothing imported), the list could not be read, or the image wasn't hashed. |
 
-The **Verified retail** column is the library's compatibility figure. Modified and unknown images are counted
+The **Verified retail** column is the library's compatibility figure. Unlisted and unknown images are counted
 beside it. Redump's current PSP list names the disc IDs of almost every disc in `<serial>`, so an image of a
-listed disc whose hashes match no dump of it is labelled **Modified** on its own. An older list without `<serial>` entries (Redump's exports
+listed disc whose hashes match no dump of it is labelled **Unlisted copy** on its own. An older list without `<serial>` entries (Redump's exports
 before its move to `redump.info`, such as the 2026-06-13 list the summary below was made with) names no disc
-IDs; with one, a modified image is **Modified** only when its retail disc is verified in the same library, and
+IDs; with one, such an image is **Unlisted copy** only when its retail disc is verified in the same library, and
 otherwise **Unknown**. Unknown means the image isn't shown to be a retail dump; it doesn't mean the image is
 modified or bad. A summary names the settings its discs were run with
 (the commit, the time budget per disc and the first launch's time limit), and two summaries are compared only where
@@ -338,7 +366,7 @@ those match.
 
 **October 31, 2026 sweep:** The archived summary below counts 755 disc images. Of those, 753 built
 successfully and two did not. The startup check can only run after the game's package is ready.
-The original block is shown unchanged below. [Issue #4090](https://github.com/Jstar269/Nakagawa-Recomp/issues/4090)
+The original block is shown unchanged below; it calls unlisted copies **Modified**. [Issue #4090](https://github.com/Jstar269/Nakagawa-Recomp/issues/4090)
 tracks correcting or replacing it.
 
 <!-- compat-table:begin (generated by tools/compat_table.py; do not edit) -->

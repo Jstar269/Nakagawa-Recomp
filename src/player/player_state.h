@@ -326,6 +326,18 @@ typedef struct {
     char cull_package_id[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool cull_shipped;
     char cull_problem[160];
+    /* Both packages are usable, but not together: a culling site has the id or the
+       instruction of one of the timing package's sites, which the package build refuses
+       (section 9.9). Each still works without the other. */
+    bool cull_conflict;
+    /* The named switches the timing package declares (section 9.8, "ace_parts"): a game's
+       page offers Short waits and Soft shadows only where its own package has them. */
+    bool has_load_waits;
+    bool has_soft_shadows;
+    /* Files in the user's enhancements folder named for this disc that Nakagawa does not
+       read: how many, and the first by name (cut to fit). */
+    int unread_count;
+    char unread_file[96];
 } PlayerTitleEnhancement;
 
 /* The three play modes (docs/ENHANCEMENT_CONTRACT.md section 10, #2055). Authentic is the
@@ -443,6 +455,9 @@ typedef struct {
     int part[PLAYER_PART_COUNT];   /* -1 follows the library, else one of the part's values */
     /* Ace's own parts, each -1 (on, the default) or 0 (off for this title). */
     int logic_60;                  /* the title's 60 FPS game logic package */
+    int render_scale;              /* the scale its Enhanced and Ace sessions draw at, 1 to 4, set on
+                                      its page or kept from its pause menu (#3391); 0 follows the
+                                      library (player_settings_enhanced_render_scale) */
     PlayerAceOffer ace_offer;
 } PlayerTitlePlay;
 
@@ -476,8 +491,8 @@ typedef struct {
     bool logic_60;             /* Ace with its 60 FPS game logic on (the package may be gone) */
     int stick_counts;          /* the square stick dead zone the title's catalog entry declares
                                   (NkTitleEntry.analog_dead_zone_counts), 0 when none */
-    int render_scale;          /* the render scale the session runs at, when on
-                                  (player_settings_enhanced_render_scale) */
+    int render_scale;          /* the render scale the session runs at, when on: the title's own,
+                                  else player_settings_enhanced_render_scale */
     bool ssaa_lowered;         /* Supersampling 4x was chosen, without 4x anyway, at a render scale
                                   of 3x or 4x: part[PLAYER_PART_SSAA] is 2 (player_ssaa_factor) */
 } PlayerPlayResolved;
@@ -658,6 +673,10 @@ typedef struct {
 /* Whether the release the Updates page shows is the refused one: the page then offers no
    release page and no address, while Download and Check again stay. */
 bool player_update_release_refused(const PlayerUpdateState *update);
+
+/* Whether Install can start: a checked download waits for it, or an install of one failed and
+   left it in its folder. Install checks the file again first either way. */
+bool player_update_can_install(const PlayerUpdateState *update);
 
 /* Settings > Problem report (#1849): `python tools/nk_cli.py report` writes a redacted
    bundle on this PC. The page lists what it would contain, then writes it on a click.
@@ -1825,7 +1844,7 @@ void player_app_disc_check_hide_note(PlayerApp *app);
  * there is nothing to show; *offers_cancel says its button is Cancel, not Hide. */
 bool player_app_disc_check_line(const PlayerApp *app, char *out, size_t out_size,
                                 bool *offers_cancel);
-/* A checked image's card badge ("Verified retail", "Modified disc", "Unknown
+/* A checked image's card badge ("Verified retail", "Unlisted copy", "Unknown
  * dump") and the title page's sentence about it; NULL when it is not checked. */
 const char *player_disc_tier_badge(uint32_t tier);
 const char *player_disc_tier_note(uint32_t tier);
@@ -1912,6 +1931,12 @@ bool player_app_logs_dir(char *out, size_t out_size);
  * saves and the disc copy only when `also` names them (PLAYER_REMOVE_ALSO_*).
  * Every folder is checked again just before it goes. On failure the library
  * entry stays and error says what was left; the rest may already be deleted.
+ * The saves go together or not at all (#4947): they move aside first, to a
+ * ".<name>-remove-<stamp>" folder on the same disk and outside every folder
+ * a removal deletes, and one that cannot move sends the others back and stops
+ * the removal before anything is deleted. So does a backup that no longer
+ * finds the saves the removal saw (#4946).
+ * Then error names any save that could not go back, or could not be deleted.
  * With the saves on a READY shared stick (PlayerSavesPlace), the game's units are backed up
  * first and only its own are deleted, under the stick lock; the old per-game folder stays.
  * On success, error and library_notice confirm removal. They report both the game's shared
@@ -2041,6 +2066,12 @@ void player_saves_test_fail_renames_from(unsigned nth);
 /* The same for the folder syncs the saves code makes (not nk_zip's own): the nth from now
    fails, as a folder that cannot be put on the disk would; 0 turns it off. */
 void player_saves_test_fail_sync_dir(unsigned nth);
+/* The same for the deletes of the saves Remove from library moved aside (#4947): the nth from
+   now fails and deletes nothing, as a file another program holds would; 0 turns it off. */
+void player_saves_test_fail_remove(unsigned nth);
+/* Called with the folder at the start of every backup, before the writer looks at it, so a test
+   can change the saves between an action's own look at them and the backup (#4946). */
+extern void (*g_player_saves_test_before_backup)(const char *folder);
 #endif
 
 struct NkKeystore;
@@ -2124,7 +2155,8 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
 size_t player_app_list_save_backups(const PlayerApp *app, int game_index, PlayerSaveBackup *out,
                                     size_t cap, size_t *out_total);
 /* Restores one of the title's backups. The archive is checked whole first (nk_zip.h); the
- * current saves are backed up (BEFORE_RESTORE); the backup goes into a new folder beside the
+ * current saves are backed up (BEFORE_RESTORE), and a restore over saves that the backup then
+ * does not find stops (#4946); the backup goes into a new folder beside the
  * save folder; only then is the save folder renamed to "<folder>-backup-<stamp>" (its path
  * in `kept`, empty when there were no saves) and the new one put in its place. Any failure
  * before that swap deletes the new folder and leaves the saves as they were; a failed swap
@@ -2142,6 +2174,8 @@ PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
  * title's PSP/SAVEDATA. A save of that name already there is replaced only when `replace`
  * is true, after a backup (BEFORE_ADD); otherwise EXISTS and nothing changes. `added` gets
  * the save's folder name. On DONE, error may hold a note about something left behind.
+ * A save whose PARAM.SFO marks it encrypted or cannot be read is refused (FAILED) before any
+ * question and any copy (#2577): the runtime cannot load it, nor lets the game save over it.
  * On the shared stick a name that begins with none of the game's names returns ASK_NAME, and
  * nothing changes, unless `other_name` is true (the user said yes); a save of that name that is
  * another game's or shared is refused (FAILED); the save it replaces moves to Kept copies. */
@@ -2187,6 +2221,11 @@ const char *player_data_dir_unavailable_text(NkHostKind host);
    folder: Windows' own shell, Android's (through SDL), or xdg-open (through SDL)
    elsewhere. */
 const char *player_folder_open_failure_hint(NkHostKind host);
+/* The BUILD_TOOLCHAIN_MISSING card's sentence for the missing tool
+   package_builder_toolchain_missing named, or NULL where the card shows that function's own
+   message (Android, and Windows, which offers a download). */
+const char *player_build_tool_missing_text(NkHostKind host, const char *tool,
+                                           bool system_read_only);
 /* FOLDER_OPEN_FAILED: the file manager could not be asked to show path (reason
    is the host's error, or empty). The card names the folder so the user can
    open it themselves, and returns to the view it was raised from. The path is the
@@ -2681,7 +2720,8 @@ const char *player_library_sort_label(PlayerLibrarySort sort);
  * source tree's assets/enhancements folder, NULL for none), as tools/nk_cli.py
  * build-package --experimental-60hz does. A file in the user's data folder comes
  * first, even when it cannot be used. Returns out->available. A showcase demo, a
- * test program or a disc ID that is not a PSP disc ID has none. */
+ * test program or a disc ID that is not a PSP disc ID has none. The folder itself is not
+ * listed: unread_count is set by player_app_refresh_title_enhancements. */
 bool player_read_title_enhancement(const char *user_root, const char *shipped_root,
                                    const GameRecord *game, PlayerTitleEnhancement *out);
 /* The folder of published packages the source tree beside this player ships
@@ -2720,9 +2760,19 @@ bool player_app_set_cheats_session(PlayerApp *app, const char *file);
    usable one (PlayerTitleEnhancement.cull_available). Authentic and Enhanced never. */
 bool player_app_title_cull_on(const PlayerApp *app, int game_index);
 /* Why the title's culling package cannot be used while player_app_title_cull_on asks for it
-   (PlayerTitleEnhancement.cull_problem), so the title page names it; "" when the part is off,
-   the package is usable, or the title has no culling package file. */
+   (PlayerTitleEnhancement.cull_problem, or cull_conflict while the 60 FPS game logic is on
+   too), so the title page names it; "" when the part is off, the package is usable, or the
+   title has no culling package file. */
 const char *player_app_title_cull_problem(const PlayerApp *app, int game_index);
+/* What the title page says about package files for this game that are not used and that no
+   other line there names: a package that cannot be used, or a file Nakagawa does not read.
+   Empty when there is nothing to say. PLAYER_PACKAGE_NOTICE_CAP holds the longest. */
+#define PLAYER_PACKAGE_NOTICE_CAP 900
+void player_app_title_package_notice(const PlayerApp *app, int game_index, char *out, size_t cap);
+/* Why an Ace-only switch does nothing in this game although it is in Ace with a usable
+   package: the game's own package does not declare it. "" when the switch works, is not a
+   package's, or the game is not in Ace. */
+const char *player_app_title_part_missing(const PlayerApp *app, int game_index, int part);
 /* The title's selected build carries its timing package, so its launch runs with the 60 FPS
    game logic (player_play_config_session's logic_60_package): an enhanced build that is not
    the culling package alone (GameRecord.enhancement_hook_only). */
@@ -2757,6 +2807,12 @@ void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
 /* The render scale an Enhanced or Ace session runs at: the graphics preset's where one is chosen,
  * else the Resolution row's (player_session_apply_graphics_preset). */
 int player_settings_enhanced_render_scale(const PlayerSettings *settings);
+/* The render scale a title's Enhanced and Ace sessions draw at: its own (PlayerTitlePlay), else the
+ * library's. `own`, when not NULL, is whether it has one. */
+int player_settings_title_render_scale(const PlayerSettings *settings, const char *disc_id, bool *own);
+/* The Render scale row of a title's Enhanced page: `step` above 0 goes on from Library through 1x to
+ * 4x and round, below 0 the other way. Does nothing on the library's page. */
+void player_app_enhanced_page_step_render_scale(PlayerApp *app, int step);
 /* The supersampling factor a launch uses for the part's value `value` at `render_scale`: 0, 2 or
  * 4. Plain 4x at a render scale of PLAYER_SSAA_GUARD_SCALE or more is 2 (about 16 times the
  * graphics work of the render scale alone; on an RTX 3080 at 4x it stuttered); PLAYER_SSAA_4_ANYWAY
@@ -2868,8 +2924,8 @@ void player_app_cycle_title_part(PlayerApp *app, int game_index, int part);
 void player_app_enhanced_page_set_part(PlayerApp *app, int part, int value_index);
 /* The title's own value for a part: -1 follows the library. */
 int player_app_title_part(const PlayerApp *app, int game_index, int part);
-/* The package-wait choice is offered when this title is in Ace with a usable package.
-   Only waits declared by the built package can be shortened. */
+/* The package-wait choice is offered when this title is in Ace with a usable package that
+   declares loading waits: only those can be shortened. */
 bool player_app_title_can_choose_short_waits(const PlayerApp *app, int game_index);
 /* The title's "Last session" line from the report under the user data folder; false, with
  * out empty, when there is none. */
@@ -3989,6 +4045,11 @@ const char *player_app_achievements_block(const PlayerApp *app, int game_index);
 const char *player_launch_achievements_block(const PlayerLaunchWork *work);
 /* Whether the reason is the game itself (#5659), so nothing the user does would load a set. */
 bool player_app_achievements_unsupported(const PlayerApp *app, int game_index);
+/* How long no saved unlock is looked at after a look for such games (#5693). None, so the next
+   send is looked at too, unless a disc image took more than a second to fail (failed_read_ms), on
+   a drive that does not answer: then 30 seconds, and twice the last wait (last_ms) up to 10
+   minutes while that goes on, because each try holds the player up. */
+uint32_t player_ach_unsupported_wait_ms(uint32_t last_ms, uint64_t failed_read_ms);
 /* What Discord shows now: the running game's title, play mode and start time. False when no
    game runs or nothing can be shown. It ignores the setting; player_app_discord_tick checks
    that. */

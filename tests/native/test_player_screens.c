@@ -21,6 +21,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define COBJMACROS
+#define INITGUID
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <ole2.h>
+#include <uiautomation.h>
+#endif
 
 #if defined(NK_UI_SCREEN_CAPTURE)
 #include <SDL3/SDL.h>
@@ -266,14 +276,14 @@ static const PlayerUiTitle k_titles[] = {
      NK_UI_ART_SHOWCASE_SCENE, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Showcase Breakout", "TEST00008", "Needs setup", "",
      "Showcase profile-zero acceptance remains open.", "", NULL, "",
      "", "", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      NK_UI_ART_SHOWCASE_BREAKOUT, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PLAYABLE, false, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Experimental Fixture", "TEST00006", "Experimental", "",
      "Source-owned compatibility fixture.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_RETRY_PACKAGE_CHECK, "◆", 0xC29AF4FFu,
@@ -281,35 +291,35 @@ static const PlayerUiTitle k_titles[] = {
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Untested Fixture", "TEST00005", "Untested", "",
      "No compatibility record exists.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "?", 0x9AA4B2FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_NONE, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Phase Five", "TEST00004", "Needs setup", "",
      NK_UI_EN_ADAPTER_COMPAT_CANNOT_RUN, "", NULL, "",
      "", "", NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_WONT_BOOT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false}
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL}
 };
 
 /* A library with the demos that come with Nakagawa among the user's games, in
@@ -321,28 +331,28 @@ static const PlayerUiTitle k_demo_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Title Two", "TEST00002", "Needs setup", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      NK_UI_EN_ADAPTER_TITLE_ACTION_BUILD_PACKAGE, "▲", 0xDBB024FFu, PLAYER_UI_PRIMARY_BUILD, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_MISSING,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Profile", "TEST00001", "Ready", "",
      "Source-owned runtime fixture.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      0u, NULL, NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PERFECT, true, false, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false}
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL}
 };
 
 /* The demos alone: a first start with nothing added yet. */
@@ -353,14 +363,14 @@ static const PlayerUiTitle k_demo_only_titles[] = {
      NK_UI_ART_SHOWCASE_BREAKOUT, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false},
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL},
     {"Synthetic Scene Demo", "TEST00007", "Ready", "",
      "Shows a synthetic cube with sound.", "", NULL, "", "", "",
      "PLAY", "●", 0x2DD4BFFFu, PLAYER_UI_PRIMARY_PLAY, true, true,
      NK_UI_ART_SHOWCASE_SCENE, "Showcase demo", NULL, NULL, PLAYER_UI_PACKAGE_READY,
      PLAYER_UI_TIER_PLAYABLE, false, true, false, false, false, false, false, "",
      false, NULL, false, false, NULL, NULL, NULL, false, false, NULL, false, false, false, false,
-     NULL, NULL, false, false, 0ul, 0ul, false}
+     NULL, NULL, false, false, 0ul, 0ul, false, NULL}
 };
 
 /* What-to-expect cards: a player tier with plain words, with known issues, the
@@ -413,6 +423,7 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
                FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
+               FLOW_SETTINGS_UPDATE_INSTALL_FAILED,
                FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE, FLOW_SETTINGS_ACE_OFF,
                FLOW_SETTINGS_ACE_TITLE,
                FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON, FLOW_SETTINGS_REFRESH,
@@ -663,6 +674,8 @@ static const DistrustedUpdate k_distrusted[] = {
      "The release's checksum file and GitHub's own checksum for the download don't match, so Nakagawa "
      "didn't download it. Try again later."}};
 static const DistrustedUpdate *g_update_distrusted;
+/* FLOW_SETTINGS_UPDATE_INSTALL_FAILED with a download that changed or is gone. */
+static bool g_update_download_gone = false;
 static const char k_no_fonts_summary[] =
     "None of the 18 PSP fonts is your PSP's original yet, so games show a stand-in that looks different.";
 
@@ -713,7 +726,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
             ? PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT
         : which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_FAILED ||
           which == FLOW_SETTINGS_UPDATE_NO_KEY || which == FLOW_SETTINGS_UPDATE_REFUSED ||
-          which == FLOW_SETTINGS_UPDATE_DISTRUSTED || which == FLOW_SETTINGS_UPDATE_AGAIN
+          which == FLOW_SETTINGS_UPDATE_DISTRUSTED || which == FLOW_SETTINGS_UPDATE_AGAIN ||
+          which == FLOW_SETTINGS_UPDATE_INSTALL_FAILED
             ? PLAYER_UI_SETTINGS_PAGE_UPDATES
         : PLAYER_UI_SETTINGS_PAGE_MAIN;
     settings.resolution = "2x (960x544)";
@@ -745,6 +759,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.enhanced_tab = g_enhanced_tab;
         settings.enhanced_tab_chosen = &g_enhanced_tab_chosen;
         settings.texpack_row = title;
+        settings.render_scale_value = title ? "Library (2x)" : NULL;
         settings.texpack_chosen = false;
         settings.texpack_value =
             g_enhanced_texpack_value != NULL ? g_enhanced_texpack_value : "None";
@@ -941,7 +956,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.current_version = NK_PLAYER_VERSION;
     if (which == FLOW_SETTINGS_UPDATES || which == FLOW_SETTINGS_UPDATE_NO_KEY ||
         which == FLOW_SETTINGS_UPDATE_REFUSED || which == FLOW_SETTINGS_UPDATE_DISTRUSTED ||
-        which == FLOW_SETTINGS_UPDATE_AGAIN) {
+        which == FLOW_SETTINGS_UPDATE_AGAIN || which == FLOW_SETTINGS_UPDATE_INSTALL_FAILED) {
         /* A newer pre-release with its Windows ZIP, as the check found it. */
         settings.update_step = PLAYER_UI_UPDATE_AVAILABLE;
         settings.update_version = "0.1.1";
@@ -988,6 +1003,15 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.update_error_title = state->title;
         settings.update_error_message = state->message;
         settings.update_distrusted = true;
+    }
+    if (which == FLOW_SETTINGS_UPDATE_INSTALL_FAILED) {
+        settings.update_step = PLAYER_UI_UPDATE_FAILED;
+        settings.update_failed_step = PLAYER_UI_UPDATE_INSTALLING;
+        settings.update_folder = g_update_download_gone ? "" : "C:/synthetic/data/downloads";
+        settings.update_error_title = NK_UI_STR(UPDATE_TITLE_INSTALL_FAILED);
+        settings.update_error_message =
+            "C:/synthetic/new-version.partial is in the way and Nakagawa did not make it. "
+            "Delete it, then try again.";
     }
     if (which == FLOW_SETTINGS_UPDATE_FAILED) {
         settings.update_step = PLAYER_UI_UPDATE_FAILED;
@@ -1449,9 +1473,10 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
         fixture.compatibility_known_issues = k_compatibility_cases[1].known_issues;
         fixture.compatibility_category = "Playable";
         fixture.disc_check_note = "Disc check: its disc ID is a retail disc's, but its "
-                                  "contents match no dump of it in the disc list. A damaged "
-                                  "dump does that as well as a changed copy; dump the disc "
-                                  "again and check it to tell which.";
+                                  "contents match no dump of it in the disc list. The list "
+                                  "covers UMDs, not PlayStation Store copies. If you dumped "
+                                  "this from a UMD, the dump may be damaged or changed; dump "
+                                  "the disc again and check it.";
         fixture.ace_shown = true;
         fixture.ace_label = enhanced ? "Play mode: Enhanced" : "Play mode: Authentic";
         fixture.ace_in_effect = enhanced;
@@ -5207,6 +5232,8 @@ static void test_settings_pages(void) {
          "with the library Authentic the graphics preset row still steps the preset"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_ACE_MODE,
          PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE, "a game's Enhanced page steps its play mode"},
+        {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE,
+         PLAYER_UI_SETTINGS_STEP_RENDER_SCALE, "a game's Render scale row steps its own scale"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE,
          PLAYER_UI_SETTINGS_CHOOSE_TEXPACK, "Texture pack folder opens its picker"},
         {FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
@@ -5240,6 +5267,8 @@ static void test_settings_pages(void) {
          "an update that may not be the project's offers Check again"},
         {FLOW_SETTINGS_UPDATE_AGAIN, PLAYER_UI_ID_UPDATE_DOWNLOAD, PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE,
          "a refused release found again still offers Download"},
+        {FLOW_SETTINGS_UPDATE_INSTALL_FAILED, PLAYER_UI_ID_UPDATE_INSTALL,
+         PLAYER_UI_SETTINGS_INSTALL_UPDATE, "a failed install can be started again"},
         {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_PROBLEM_REPORT,
          PLAYER_UI_SETTINGS_OPEN_PROBLEM_REPORT, "Problem report opens its page"},
         {FLOW_SETTINGS_REPORT, PLAYER_UI_ID_REPORT_CREATE, PLAYER_UI_SETTINGS_CREATE_REPORT,
@@ -5336,6 +5365,7 @@ static void test_settings_pages(void) {
                                      FLOW_SETTINGS_UPDATES, FLOW_SETTINGS_UPDATE_FAILED,
                                      FLOW_SETTINGS_UPDATE_NO_KEY, FLOW_SETTINGS_UPDATE_REFUSED,
                                      FLOW_SETTINGS_UPDATE_DISTRUSTED, FLOW_SETTINGS_UPDATE_AGAIN,
+                                     FLOW_SETTINGS_UPDATE_INSTALL_FAILED,
                                      FLOW_SETTINGS_ACCESSIBILITY, FLOW_SETTINGS_ACE,
                                      FLOW_SETTINGS_ACE_OFF, FLOW_SETTINGS_ACE_TITLE,
                                      FLOW_SETTINGS_REPORT, FLOW_SETTINGS_REPORT_NO_PYTHON};
@@ -5740,6 +5770,20 @@ static void test_settings_pages(void) {
                              NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
         CHECK(settings_op_is(step, PLAYER_UI_SETTINGS_SET_PLAY_MODE) && step.choice_index == 1,
               "Right on a game's Play mode (Library) sets Authentic, the mode after");
+        /* A game's own render scale (#3391), after the Picture tab's parts: either way steps it. */
+        step = enhanced_send(FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE,
+                             NK_UI_EV_NAV, NK_UI_DIR_RIGHT);
+        CHECK(settings_op_is(step, PLAYER_UI_SETTINGS_STEP_RENDER_SCALE) && step.choice_index == 1,
+              "Right on a game's Render scale steps it on");
+        step = enhanced_send(FLOW_SETTINGS_ACE_TITLE, PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE,
+                             NK_UI_EV_NAV, NK_UI_DIR_LEFT);
+        CHECK(settings_op_is(step, PLAYER_UI_SETTINGS_STEP_RENDER_SCALE) && step.choice_index == -1,
+              "Left on a game's Render scale steps it back");
+        g_enhanced_focus_id = PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE;
+        CHECK(enhanced_panel_reads(FLOW_SETTINGS_ACE_TITLE, 1280, 720, "Render scale", "Library (2x)",
+                                   NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_EXPLANATION), NULL, true),
+              "focusing a game's Render scale shows its value and what it changes");
+        g_enhanced_focus_id = 0u;
         g_enhanced_tab = PLAYER_UI_ENHANCED_GROUP_MOTION;
         CHECK(settings_op_is(activate_flow_button(PLAYER_UI_ID_SETTINGS_PACING,
                                                   FLOW_SETTINGS_ACE),
@@ -7083,6 +7127,18 @@ static void test_settings_pages(void) {
               strstr(dump, "\"OPEN RELEASE PAGE\"") != NULL &&
               strstr(dump, "\"CHECK AGAIN\"") != NULL && strstr(dump, "\"INSTALL\"") == NULL,
           "a download refused for its checksum file offers the release page and Check again");
+    /* #5567: a failed install whose download is still good offers Install again; one whose
+       download is gone does not. */
+    CHECK(flow_case_fits(FLOW_SETTINGS_UPDATE_INSTALL_FAILED, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\"INSTALL\"") != NULL && strstr(dump, "\"CHECK AGAIN\"") != NULL &&
+              strstr(dump, "\"OPEN FOLDER\"") != NULL && strstr(dump, "\"BACK\"") != NULL,
+          "a failed install offers Install, Check again and Open folder");
+    g_update_download_gone = true;
+    CHECK(flow_case_fits(FLOW_SETTINGS_UPDATE_INSTALL_FAILED, 960, 540, dump, sizeof(dump)) &&
+              strstr(dump, "\"INSTALL\"") == NULL && strstr(dump, "\"OPEN FOLDER\"") == NULL &&
+              strstr(dump, "\"CHECK AGAIN\"") != NULL,
+          "a failed install without its download offers only Check again");
+    g_update_download_gone = false;
     for (size_t i = 0u; i < sizeof(k_distrusted) / sizeof(k_distrusted[0]); ++i) {
         static const int sizes[][2] = {{960, 540}, {1280, 720}};
         g_update_distrusted = &k_distrusted[i];
@@ -7284,6 +7340,72 @@ static void test_controller_back_prompt(void) {
                                  strstr(dump, "\"MOVE\"") == NULL),
                   "nothing goes back or moves while a control waits");
         }
+    }
+}
+
+/* A Page key or a pad's trigger pressed before a page is first laid out does nothing there
+   (#6001): the press can come between the frame that opens the page and the page's own first
+   one. A licence document opens at its first line and the developer log at its newest, each
+   for both keys. The next press scrolls as ever.
+
+   Failing before: Page Down opened the document 442 px down, a whole page, and Page Up opened
+   the log a page above its newest line, where it stopped following new ones. */
+static const NkUiDrawList *early_page_frame(NkUi *ui, bool log, const PlayerUiSettingsModel *doc) {
+    nk_ui_begin(ui, 0.0);
+    if (log) (void)draw_flow_case(ui, FLOW_DEVLOG);
+    else (void)player_ui_screen_settings(ui, doc);
+    return end_frame(ui);
+}
+
+static void test_page_key_before_a_document_or_the_log_shows(void) {
+    static char text[400][48];
+    static const char *lines[400];
+    PlayerUiSettingsModel doc;
+    for (size_t i = 0u; i < sizeof(lines) / sizeof(lines[0]); ++i) {
+        (void)snprintf(text[i], sizeof(text[i]), "Synthetic document line %zu.", i);
+        lines[i] = text[i];
+    }
+    memset(&doc, 0, sizeof(doc));
+    doc.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
+    doc.license_doc_kind = PLAYER_UI_LICENSE_DOC_LICENSE;
+    doc.license_doc_lines = lines;
+    doc.license_doc_line_count = sizeof(lines) / sizeof(lines[0]);
+    doc.logical_width = 1280.0f;
+    doc.logical_height = 800.0f;
+    for (int c = 0; c < 4; ++c) {
+        const bool log = (c & 1) != 0;
+        const bool down = (c & 2) != 0;
+        const NkUiId box = log ? NK_UI_ID(NK_UI_ID_SCREEN_DEVELOPER_LOG, 0x000022u)
+                               : NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x002001u);
+        NkUi *ui = NULL;
+        NkUiScrollState state;
+        NkUiEvent page;
+        float opened;
+        memset(&state, 0, sizeof(state));
+        memset(&page, 0, sizeof(page));
+        page.type = NK_UI_EV_PAGE;
+        page.down = true;
+        page.dir = down ? NK_UI_DIR_RIGHT : NK_UI_DIR_LEFT;
+        (void)flow_case_layout(FLOW_SETTINGS_ONLINE_PLAY, 1280, 800, &ui);
+        CHECK(ui != NULL && !nk_ui_scroll_state(ui, box, &state), "the page is not laid out yet");
+        if (ui == NULL) continue;
+        nk_ui_push_event(ui, &page);
+        for (int frame = 0; frame < 3; ++frame) (void)early_page_frame(ui, log, &doc);
+        CHECK(nk_ui_scroll_state(ui, box, &state) && state.max_offset > 1000.0f,
+              "the page scrolls");
+        opened = log ? state.max_offset : 0.0f;
+        if (fabsf(state.offset - opened) >= 0.5f) {
+            fprintf(stderr, "  %s, Page %s: offset %.1f of %.1f\n", log ? "log" : "document",
+                    down ? "Down" : "Up", (double)state.offset, (double)state.max_offset);
+        }
+        CHECK(fabsf(state.offset - opened) < 0.5f,
+              "a Page key pressed before a page shows leaves it where it opens");
+        page.dir = log ? NK_UI_DIR_LEFT : NK_UI_DIR_RIGHT;
+        nk_ui_push_event(ui, &page);
+        for (int frame = 0; frame < 2; ++frame) (void)early_page_frame(ui, log, &doc);
+        CHECK(nk_ui_scroll_state(ui, box, &state) && fabsf(state.offset - opened) > 300.0f,
+              "the next Page key scrolls it a page");
+        nk_ui_destroy(ui);
     }
 }
 
@@ -9511,6 +9633,8 @@ static void test_enhanced_walk_at_every_text_size(void) {
                 }
                 if (tab == PLAYER_UI_ENHANCED_GROUP_PICTURE &&
                     pages[g] == FLOW_SETTINGS_ACE_TITLE) {
+                    stops[count] = PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE;
+                    names[count++] = "Render scale";
                     stops[count] = PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE;
                     names[count++] = "Texture pack folder (Experimental)";
                 }
@@ -13316,6 +13440,71 @@ static void test_error_card_hint_shows_whole(void) {
     g_flow_text_size_pct = 100;
 }
 
+/* A Page key (or a pad's trigger) pressed before a card's first layout does not scroll it: the
+   card opens at its first line. The press can reach a card's first frame, as the press that
+   opened it and this one can come between the same two frames. Failing before: the press was
+   kept as the place the box opens at, one line down: the error card's Details, the consent
+   cards' text and the Settings > Enhanced panel, with the option it showed last or another. */
+static void test_page_key_before_the_first_layout(void) {
+    static const struct {
+        FlowCase which;
+        NkUiId scroller;
+        NkUiId last;  /* focused on the visit before; 0 for the card's own */
+        NkUiId focus; /* focused as the card opens again; 0 for the card's own */
+        const char *name;
+    } cards[] = {
+        {FLOW_ERROR_REASON_2047, FLOW_ID_DETAILS + 4u, 0u, 0u, "the error card's Details"},
+        {FLOW_SETTINGS_ONLINE_PLAY_CARD, PLAYER_UI_ID_ONLINE_PLAY_CONSENT_TEXT, 0u, 0u,
+         "the Online play card's text"},
+        {FLOW_SETTINGS_ACE, PLAYER_UI_ID_ENHANCED_DETAIL_BODY,
+         PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING),
+         PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING),
+         "the Settings > Enhanced panel, on the same option"},
+        {FLOW_SETTINGS_ACE, PLAYER_UI_ID_ENHANCED_DETAIL_BODY,
+         PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_TEXSCALE),
+         PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING),
+         "the Settings > Enhanced panel, on another option"}
+    };
+    const int saved_tab = g_enhanced_tab;
+    const NkUiId saved_focus = g_enhanced_focus_id;
+    const int saved_text = g_flow_text_size_pct;
+    g_flow_text_size_pct = 150;
+    enhanced_panel_case_set(3); /* a description taller than the panel in every window */
+    for (size_t c = 0u; c < sizeof(cards) / sizeof(cards[0]); ++c) {
+        NkUi *ui = NULL;
+        NkUiScrollState state;
+        char what[200];
+        memset(&state, 0, sizeof(state));
+        /* The card once, then another screen, so that its box is laid out afresh. */
+        (void)flow_case_layout(cards[c].which, 960, 540, &ui);
+        if (ui != NULL) {
+            if (cards[c].last != 0u) nk_ui_focus(ui, cards[c].last);
+            (void)flow_case_redraw(ui, cards[c].which, 960, 540);
+            (void)flow_case_redraw(ui, FLOW_SETTINGS_ONLINE_PLAY, 960, 540);
+            if (cards[c].focus != 0u) nk_ui_focus(ui, cards[c].focus);
+            (void)snprintf(what, sizeof(what), "%s: not laid out before the press", cards[c].name);
+            CHECK(!nk_ui_scroll_state(ui, cards[c].scroller, &state), what);
+            enhanced_push(ui, NK_UI_EV_PAGE, NK_UI_DIR_RIGHT, 0.0f, 0.0f);
+            (void)flow_case_redraw(ui, cards[c].which, 960, 540);
+        }
+        (void)snprintf(what, sizeof(what),
+                       "%s opens at its first line after a Page key pressed before its first "
+                       "layout", cards[c].name);
+        CHECK(ui != NULL && nk_ui_scroll_state(ui, cards[c].scroller, &state) &&
+                  state.max_offset > 0.5f && state.offset < 0.5f,
+              what);
+        if (!(state.max_offset > 0.5f && state.offset < 0.5f)) {
+            fprintf(stderr, "  %s: offset %.1f of %.1f\n", cards[c].name, (double)state.offset,
+                    (double)state.max_offset);
+        }
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    enhanced_panel_case_set(-1);
+    g_enhanced_tab = saved_tab;
+    g_enhanced_focus_id = saved_focus;
+    g_flow_text_size_pct = saved_text;
+}
+
 static void test_screen_actions(void) {
     PlayerUiLibraryModel library;
     PlayerUiTitleModel detail;
@@ -16306,6 +16495,8 @@ static int capture_screens(const char *directory) {
             {FLOW_SETTINGS_UPDATE_NO_KEY, "settings-update-no-key", PLAYER_UI_ID_UPDATE_PAGE},
             {FLOW_SETTINGS_UPDATE_REFUSED, "settings-update-refused", PLAYER_UI_ID_UPDATE_CHECK},
             {FLOW_SETTINGS_UPDATE_DISTRUSTED, "settings-update-distrusted", PLAYER_UI_ID_UPDATE_CHECK},
+            {FLOW_SETTINGS_UPDATE_INSTALL_FAILED, "settings-update-install-failed",
+             PLAYER_UI_ID_UPDATE_INSTALL},
             {FLOW_SETTINGS_ACCESSIBILITY, "settings-accessibility",
              PLAYER_UI_ID_SETTINGS_INTERFACE_SIZE},
             {FLOW_CONTROLLER, "controller", PLAYER_UI_ID_CONTROLLER_BUTTON(0u)},
@@ -16709,6 +16900,17 @@ static void test_title_enhancement_card(void) {
     result = activate_title_button(PLAYER_UI_ID_TITLE_60FPS, &model);
     CHECK(result.kind == PLAYER_UI_ACTION_TOGGLE_60FPS,
           "the 60 FPS switch reports the toggle");
+
+    /* Package files that are not used (#4965): one line, on a page that is otherwise the same. */
+    CHECK(strstr(dump, "is not used") == NULL, "no unused package file, no line about one");
+    title.package_notice = "test-tweak.json is not used.";
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_title(ui, &model);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(strstr(dump, "test-tweak.json is not used.") != NULL,
+          "the card names a package file that is not used");
+    title.package_notice = NULL;
 
     title.enhancement_enabled = false;
     result = activate_title_button(PLAYER_UI_ID_TITLE_60FPS, &model);
@@ -19832,6 +20034,515 @@ static void test_binding_labels_fit(void) {
     k_pad_bindings_override = NULL;
 }
 
+/* The words a screen reader gets for control `id` on a page, with ", on" or ", off" after a
+   switch's, ", shown" after the tab whose page it is and ", unavailable" after a control that
+   takes focus but cannot be used. "" when the page has no such control. */
+static const char *access_says(FlowCase which, NkUiId id) {
+    static char words[512];
+    NkUi *ui = NULL;
+    NkUiAccessItem item;
+    words[0] = '\0';
+    if (flow_case_layout(which, 1280, 800, &ui) != NULL) {
+        for (size_t i = 0u; nk_ui_access_item(ui, i, &item); ++i) {
+            if (item.role == NK_UI_ACCESS_TEXT || item.id != id) continue;
+            size_t used = nk_ui_access_words(ui, i, words, sizeof(words));
+            if (used >= sizeof(words)) break;
+            (void)snprintf(words + used, sizeof(words) - used, "%s%s",
+                           item.role == NK_UI_ACCESS_SWITCH ? (item.on ? ", on" : ", off")
+                           : item.role == NK_UI_ACCESS_TAB && item.on ? ", shown" : "",
+                           item.focusable && !item.enabled ? ", unavailable" : "");
+        }
+    }
+    if (ui != NULL) nk_ui_destroy(ui);
+    return words;
+}
+
+/* The words themselves on the pages #2748 names. A value button is read with its row's name, a
+   - or + with the setting and its value, and a switch with its state. */
+static void test_screen_reader_words(void) {
+    static const struct {
+        FlowCase which;
+        NkUiId id;
+        const char *words;
+    } cases[] = {
+        {FLOW_PAGE_LIBRARY, PLAYER_UI_ID_LIBRARY_ADD, "Add a disc image you own, Choose a disc image"},
+        {FLOW_PAGE_LIBRARY, PLAYER_UI_ID_LIBRARY_ITEM(6u), "Synthetic Profile, Ready, TEST00001"},
+        {FLOW_WIZ_WELCOME, PLAYER_UI_ID_WIZARD_PRIMARY, "Get started"},
+        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_RESOLUTION, "Resolution, 2x (960x544)"},
+        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_VSYNC, "VSync, on"},
+        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN, "Game volume, 80%, Decrease"},
+        {FLOW_SETTINGS, PLAYER_UI_ID_SETTINGS_VOLUME_UP, "Game volume, 80%, Increase"},
+        {FLOW_CONTROLLER_KEYS, PLAYER_UI_ID_CONTROLLER_BUTTON(9u), "Circle, Z"},
+        {FLOW_PAGE_ABOUT, PLAYER_UI_ID_TAB_ABOUT, "About, shown"},
+        {FLOW_ERROR_REASON_591, PLAYER_UI_ID_ERROR_RETRY, "Try again"},
+        {FLOW_NICKNAME_FIRST, PLAYER_UI_ID_NICKNAME_KEY_BASE, "1"},
+        {FLOW_NICKNAME_FULL, PLAYER_UI_ID_NICKNAME_KEY_BASE, "1, unavailable"},
+        {FLOW_SETTINGS_ACE_OFF, PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING),
+         "Texture filtering, 16x, Play mode is Authentic., unavailable"},
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const char *says = access_says(cases[i].which, cases[i].id);
+        if (strcmp(says, cases[i].words) != 0) {
+            fprintf(stderr, "wanted \"%s\", got \"%s\"\n", cases[i].words, says);
+        }
+        CHECK(strcmp(says, cases[i].words) == 0, "a control's words for a screen reader");
+    }
+}
+
+/* #2748: what a screen reader is told on every page, read here without one. Each control has
+   words of its own (a letter or a digit, so never "-" alone), no two controls of a page say
+   the same, and the focused control is in the list. */
+static void test_every_control_has_words_for_a_screen_reader(void) {
+    static char words[96][512];
+    for (int which = FLOW_BUILD; which < FLOW_COUNT; ++which) {
+        /* The on-screen keyboard's keys are single characters, some of them signs. */
+        const bool keyboard = which == FLOW_NICKNAME_FIRST || which == FLOW_NICKNAME_FULL ||
+                              which == FLOW_NICKNAME_REFUSED || which == FLOW_RA_PASSWORD ||
+                              which == FLOW_PAGE_LIBRARY_FIND;
+        NkUi *ui = NULL;
+        NkUiAccessItem item;
+        size_t controls = 0u;
+        bool focused = false;
+        if (flow_case_layout((FlowCase)which, 1280, 800, &ui) == NULL) {
+            CHECK(false, "a page for a screen reader is laid out");
+            if (ui != NULL) nk_ui_destroy(ui);
+            continue;
+        }
+        for (size_t i = 0u; nk_ui_access_item(ui, i, &item); ++i) {
+            bool said = false;
+            if (item.role == NK_UI_ACCESS_TEXT) continue;
+            if (controls == sizeof(words) / sizeof(words[0])) {
+                CHECK(false, "a page has more controls than this test holds");
+                break;
+            }
+            (void)nk_ui_access_words(ui, i, words[controls], sizeof(words[0]));
+            for (const char *c = words[controls]; *c != '\0'; ++c) {
+                if (isalnum((unsigned char)*c)) said = true;
+            }
+            if (keyboard && words[controls][0] != '\0') said = true;
+            for (size_t k = 0u; said && k < controls; ++k) {
+                if (strcmp(words[k], words[controls]) == 0) said = false;
+            }
+            if (!said) {
+                fprintf(stderr, "page %d, control %08X: \"%s\"\n", which, (unsigned)item.id,
+                        words[controls]);
+            }
+            CHECK(said, "a control has words of its own for a screen reader");
+            if (item.id == nk_ui_focused(ui)) focused = true;
+            ++controls;
+        }
+        CHECK(focused || nk_ui_focused(ui) == 0u, "the focused control is in the list");
+        nk_ui_destroy(ui);
+    }
+}
+
+#ifdef _WIN32
+/* One property of an element: a string's UTF-8 in `words` (NULL: not wanted), else its number,
+   -1 where the element says it is gone. */
+static int access_property(IRawElementProviderFragment *element, PROPERTYID id, char *words,
+                           size_t cap) {
+    HMODULE ole = LoadLibraryW(L"oleaut32.dll");
+    void (WINAPI *free_string)(BSTR) = NULL;
+    FARPROC symbol = ole != NULL ? GetProcAddress(ole, "SysFreeString") : NULL;
+    IRawElementProviderSimple *simple = NULL;
+    VARIANT value;
+    int number = 0;
+    memcpy(&free_string, &symbol, sizeof(symbol));
+    if (words != NULL) words[0] = '\0';
+    if (FAILED(IRawElementProviderFragment_QueryInterface(element, &IID_IRawElementProviderSimple,
+                                                          (void **)&simple))) {
+        return -1;
+    }
+    if (IRawElementProviderSimple_GetPropertyValue(simple, id, &value) ==
+        (HRESULT)UIA_E_ELEMENTNOTAVAILABLE) {
+        number = -1;
+    } else if (value.vt == VT_BSTR) {
+        if (words != NULL) {
+            (void)WideCharToMultiByte(CP_UTF8, 0, value.bstrVal, -1, words, (int)cap, NULL, NULL);
+        }
+        if (free_string != NULL) free_string(value.bstrVal);
+    } else if (value.vt == VT_BOOL) {
+        number = value.boolVal != VARIANT_FALSE;
+    } else if (value.vt == VT_I4) {
+        number = value.lVal;
+    }
+    (void)IRawElementProviderSimple_Release(simple);
+    if (ole != NULL) (void)FreeLibrary(ole);
+    return number;
+}
+
+/* The element's interface for a pattern, or NULL when its role has none. */
+static void *access_pattern(IRawElementProviderFragment *element, PATTERNID id) {
+    IRawElementProviderSimple *simple = NULL;
+    IUnknown *pattern = NULL;
+    if (SUCCEEDED(IRawElementProviderFragment_QueryInterface(
+            element, &IID_IRawElementProviderSimple, (void **)&simple))) {
+        (void)IRawElementProviderSimple_GetPatternProvider(simple, id, &pattern);
+        (void)IRawElementProviderSimple_Release(simple);
+    }
+    return pattern;
+}
+
+/* The control under `root` a screen reader calls `name` (not the text beside it), or NULL;
+   *count says how many children there are. */
+static IRawElementProviderFragment *access_child(IRawElementProviderFragment *root,
+                                                 const char *name, size_t *count) {
+    IRawElementProviderFragment *child = NULL;
+    IRawElementProviderFragment *found = NULL;
+    char words[512];
+    *count = 0u;
+    (void)IRawElementProviderFragment_Navigate(root, NavigateDirection_FirstChild, &child);
+    while (child != NULL) {
+        IRawElementProviderFragment *next = NULL;
+        ++*count;
+        (void)access_property(child, UIA_NamePropertyId, words, sizeof(words));
+        (void)IRawElementProviderFragment_Navigate(child, NavigateDirection_NextSibling, &next);
+        if (found == NULL && strcmp(words, name) == 0 &&
+            access_property(child, UIA_ControlTypePropertyId, NULL, 0u) != UIA_TextControlTypeId) {
+            found = child;
+        } else {
+            (void)IRawElementProviderFragment_Release(child);
+        }
+        child = next;
+    }
+    return found;
+}
+
+/* A hidden window for a page, or NULL. */
+static HWND access_window(void) {
+    static bool registered;
+    WNDCLASSW kind;
+    memset(&kind, 0, sizeof(kind));
+    kind.lpfnWndProc = DefWindowProcW;
+    kind.hInstance = GetModuleHandleW(NULL);
+    kind.lpszClassName = L"NakagawaAccessTest";
+    if (!registered) registered = RegisterClassW(&kind) != 0;
+    return CreateWindowExW(0, kind.lpszClassName, L"", WS_POPUP, 40, 30, 2020, 1260, NULL, NULL,
+                           kind.hInstance, NULL);
+}
+
+/* What UI Automation reads of the launcher's window (player_ui_access.c), through the element
+   the window answers with: the list, a switch's state and press, the focus, and where a
+   control is. No screen reader runs, and the window stays hidden. */
+static void test_window_answers_ui_automation(void) {
+    const NkUiViewport scaled = launcher_viewport(1920, 1200, 1.5f);
+    HWND window;
+    NkUi *ui = NULL;
+    PlayerUiAccess *access;
+    IRawElementProviderFragment *root = NULL;
+    IRawElementProviderFragmentRoot *tree = NULL;
+    IRawElementProviderFragment *vsync;
+    IRawElementProviderFragment *other = NULL;
+    IToggleProvider *toggle;
+    ISelectionItemProvider *tab;
+    enum ToggleState state = ToggleState_Indeterminate;
+    struct UiaRect place = {0.0, 0.0, 0.0, 0.0};
+    POINT origin = {0, 0};
+    NkUiRect drawn;
+    BOOL selected = FALSE;
+    MSG message;
+    PlayerUiAction result;
+    char words[512];
+    size_t count = 0u;
+    window = access_window();
+    CHECK(window != NULL && flow_case_layout(FLOW_SETTINGS, 1280, 800, &ui) != NULL,
+          "a window with a launcher page");
+    access = player_ui_access_create(window, ui);
+    CHECK(access != NULL, "the window is served");
+    if (window == NULL || ui == NULL || access == NULL) return;
+    /* At 150%, where a logical pixel is not a window's. */
+    nk_ui_set_viewport(ui, &scaled);
+    for (int frame = 0; frame < 2; ++frame) {
+        nk_ui_begin(ui, 0.0);
+        (void)draw_flow_case(ui, FLOW_SETTINGS);
+        (void)end_frame(ui);
+    }
+    CHECK(nk_ui_density(ui) == 1.5f, "the page is drawn at 150%");
+    player_ui_access_frame(access, 100.0f, 50.0f);
+    (void)SendMessageW(window, WM_GETOBJECT, 0, UiaRootObjectId);
+    (void)IRawElementProviderSimple_QueryInterface(
+        (IRawElementProviderSimple *)access, &IID_IRawElementProviderFragment, (void **)&root);
+    (void)IRawElementProviderSimple_QueryInterface(
+        (IRawElementProviderSimple *)access, &IID_IRawElementProviderFragmentRoot, (void **)&tree);
+    CHECK(root != NULL && tree != NULL, "the window's element is the tree's root");
+    if (root == NULL || tree == NULL) return;
+
+    vsync = access_child(root, "VSync", &count);
+    CHECK(count == nk_ui_access_count(ui) && count > 0u, "every item of the page is an element");
+    CHECK(vsync != NULL, "a control is found by its words");
+    if (vsync == NULL) return;
+    CHECK(access_property(vsync, UIA_ControlTypePropertyId, NULL, 0u) == UIA_ButtonControlTypeId &&
+          access_property(vsync, UIA_IsEnabledPropertyId, NULL, 0u) == 1 &&
+          access_property(vsync, UIA_IsKeyboardFocusablePropertyId, NULL, 0u) == 1 &&
+          access_property(vsync, UIA_IsOffscreenPropertyId, NULL, 0u) == 0,
+          "a switch is a button that takes focus and shows");
+    CHECK(access_pattern(vsync, UIA_InvokePatternId) == NULL, "a switch is toggled, not invoked");
+    (void)IRawElementProviderFragment_Navigate(vsync, NavigateDirection_Parent, &other);
+    CHECK(other == root, "an element's parent is the window");
+    if (other != NULL) (void)IRawElementProviderFragment_Release(other);
+
+    /* Where it is: the page's place in the window, 100 and 50 pixels in. */
+    (void)ClientToScreen(window, &origin);
+    CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_SETTINGS_VSYNC, &drawn) &&
+          SUCCEEDED(IRawElementProviderFragment_get_BoundingRectangle(vsync, &place)) &&
+          fabs(place.left - (origin.x + 100.0 + 1.5 * (double)drawn.x)) < 0.01 &&
+          fabs(place.top - (origin.y + 50.0 + 1.5 * (double)drawn.y)) < 0.01 &&
+          fabs(place.width - 1.5 * (double)drawn.w) < 0.01, "an element is where the control is drawn");
+    other = NULL;
+    (void)IRawElementProviderFragmentRoot_ElementProviderFromPoint(
+        tree, place.left + place.width / 2.0, place.top + place.height / 2.0, &other);
+    CHECK(other != NULL, "an element is found under a point");
+    if (other != NULL) {
+        (void)access_property(other, UIA_NamePropertyId, words, sizeof(words));
+        CHECK(strcmp(words, "VSync") == 0, "the control before the box around it");
+        (void)IRawElementProviderFragment_Release(other);
+    }
+
+    /* The press comes back to the drawing thread, and the next frame acts on it. */
+    toggle = (IToggleProvider *)access_pattern(vsync, UIA_TogglePatternId);
+    CHECK(toggle != NULL && SUCCEEDED(IToggleProvider_get_ToggleState(toggle, &state)) &&
+          state == ToggleState_On, "a switch tells its state");
+    if (toggle != NULL) {
+        CHECK(SUCCEEDED(IToggleProvider_Toggle(toggle)), "a switch is pressed");
+        (void)IToggleProvider_Release(toggle);
+    }
+    while (PeekMessageW(&message, window, 0u, 0u, PM_REMOVE)) (void)DispatchMessageW(&message);
+    nk_ui_begin(ui, 0.0);
+    result = draw_flow_case(ui, FLOW_SETTINGS);
+    (void)end_frame(ui);
+    CHECK(settings_op_is(result, PLAYER_UI_SETTINGS_TOGGLE_VSYNC), "the press reaches the page");
+    (void)SendMessageW(window, WM_SETFOCUS, 0, 0);
+    player_ui_access_frame(access, 100.0f, 50.0f);
+    other = NULL;
+    (void)IRawElementProviderFragmentRoot_GetFocus(tree, &other);
+    CHECK(other != NULL, "the page has a focused element");
+    if (other != NULL) {
+        (void)access_property(other, UIA_NamePropertyId, words, sizeof(words));
+        CHECK(strcmp(words, "VSync") == 0 &&
+              access_property(other, UIA_HasKeyboardFocusPropertyId, NULL, 0u) == 1,
+              "the pressed control has the focus");
+        (void)IRawElementProviderFragment_Release(other);
+    }
+
+    other = access_child(root, "Settings", &count);
+    tab = other != NULL ? (ISelectionItemProvider *)access_pattern(other, UIA_SelectionItemPatternId)
+                        : NULL;
+    CHECK(tab != NULL && SUCCEEDED(ISelectionItemProvider_get_IsSelected(tab, &selected)) &&
+          selected, "the shown tab is the selected one");
+    if (tab != NULL) (void)ISelectionItemProvider_Release(tab);
+    if (other != NULL) (void)IRawElementProviderFragment_Release(other);
+
+    /* A program may hold an element after the launcher let go of the window. */
+    player_ui_access_destroy(access);
+    nk_ui_destroy(ui);
+    CHECK(access_property(vsync, UIA_NamePropertyId, NULL, 0u) == -1,
+          "an element of a closed launcher says it is gone");
+    (void)DestroyWindow(window);
+    CHECK(access_property(vsync, UIA_NamePropertyId, NULL, 0u) == -1, "and after its window went");
+    (void)IRawElementProviderFragment_Release(vsync);
+    (void)IRawElementProviderFragmentRoot_Release(tree);
+    (void)IRawElementProviderFragment_Release(root);
+}
+
+/* A program that listens for the focus, as a screen reader does: Windows' own client, on a
+   thread of its own. It notes the names of this process's elements only. */
+typedef struct {
+    IUIAutomationFocusChangedEventHandler handler;
+    HANDLE ready;       /* it listens, or could not */
+    HANDLE heard;       /* one more name */
+    HANDLE done;        /* the test is over */
+    bool listening;
+    SRWLOCK lock;
+    size_t count;
+    char names[8][512];
+    BOOL enabled[8];
+} AccessListener;
+
+static HRESULT STDMETHODCALLTYPE listener_query(IUIAutomationFocusChangedEventHandler *self,
+                                                REFIID iid, void **out) {
+    *out = IsEqualIID(iid, &IID_IUnknown) ||
+           IsEqualIID(iid, &IID_IUIAutomationFocusChangedEventHandler) ? self : NULL;
+    return *out != NULL ? S_OK : E_NOINTERFACE;
+}
+
+/* The test's own, on its stack: it outlives the thread that listens. */
+static ULONG STDMETHODCALLTYPE listener_ref(IUIAutomationFocusChangedEventHandler *self) {
+    (void)self;
+    return 1u;
+}
+
+static HRESULT STDMETHODCALLTYPE listener_heard(IUIAutomationFocusChangedEventHandler *self,
+                                                IUIAutomationElement *sender) {
+    AccessListener *listener = (AccessListener *)(void *)self;
+    int process = 0;
+    BSTR name = NULL;
+    BOOL enabled = FALSE;
+    if (sender == NULL || FAILED(IUIAutomationElement_get_CurrentProcessId(sender, &process)) ||
+        (DWORD)process != GetCurrentProcessId() ||
+        FAILED(IUIAutomationElement_get_CurrentName(sender, &name))) {
+        return S_OK;
+    }
+    (void)IUIAutomationElement_get_CurrentIsEnabled(sender, &enabled);
+    AcquireSRWLockExclusive(&listener->lock);
+    if (listener->count < sizeof(listener->names) / sizeof(listener->names[0])) {
+        char *words = listener->names[listener->count];
+        words[0] = '\0';
+        if (name != NULL) {
+            (void)WideCharToMultiByte(CP_UTF8, 0, name, -1, words, sizeof(listener->names[0]),
+                                      NULL, NULL);
+        }
+        listener->enabled[listener->count++] = enabled;
+    }
+    ReleaseSRWLockExclusive(&listener->lock);
+    if (name != NULL) {
+        FARPROC symbol = GetProcAddress(GetModuleHandleW(L"oleaut32.dll"), "SysFreeString");
+        void (WINAPI *free_string)(BSTR) = NULL;
+        memcpy(&free_string, &symbol, sizeof(symbol));
+        if (free_string != NULL) free_string(name);
+    }
+    (void)SetEvent(listener->heard);
+    return S_OK;
+}
+
+static DWORD WINAPI listener_thread(void *user) {
+    AccessListener *listener = (AccessListener *)user;
+    HMODULE ole = LoadLibraryW(L"ole32.dll");
+    HRESULT (WINAPI *initialize)(void *, DWORD) = NULL;
+    HRESULT (WINAPI *create)(REFCLSID, IUnknown *, DWORD, REFIID, void **) = NULL;
+    void (WINAPI *uninitialize)(void) = NULL;
+    IUIAutomation *automation = NULL;
+    FARPROC symbol = GetProcAddress(ole, "CoInitializeEx");
+    memcpy(&initialize, &symbol, sizeof(symbol));
+    symbol = GetProcAddress(ole, "CoCreateInstance");
+    memcpy(&create, &symbol, sizeof(symbol));
+    symbol = GetProcAddress(ole, "CoUninitialize");
+    memcpy(&uninitialize, &symbol, sizeof(symbol));
+    if (SUCCEEDED(initialize(NULL, COINIT_MULTITHREADED))) {
+        if (SUCCEEDED(create(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER, &IID_IUIAutomation,
+                             (void **)&automation))) {
+            listener->listening = SUCCEEDED(IUIAutomation_AddFocusChangedEventHandler(
+                automation, NULL, &listener->handler));
+            (void)SetEvent(listener->ready);
+            if (listener->listening) {
+                (void)WaitForSingleObject(listener->done, INFINITE);
+                (void)IUIAutomation_RemoveFocusChangedEventHandler(automation, &listener->handler);
+            }
+            (void)IUIAutomation_Release(automation);
+        }
+        uninitialize();
+    }
+    (void)SetEvent(listener->ready);
+    return 0u;
+}
+
+/* Answers this thread's messages until `event` is set: UI Automation asks the window while the
+   other side waits. False when nothing came in 10 seconds. */
+static bool access_wait(HANDLE event) {
+    const ULONGLONG until = GetTickCount64() + 10000u;
+    for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        MSG message;
+        DWORD woke;
+        while (PeekMessageW(&message, NULL, 0u, 0u, PM_REMOVE)) (void)DispatchMessageW(&message);
+        if (now >= until) return false;
+        woke = MsgWaitForMultipleObjects(1u, &event, FALSE, (DWORD)(until - now), QS_ALLINPUT);
+        if (woke == WAIT_OBJECT_0) return true;
+        if (woke != WAIT_OBJECT_0 + 1u) return false;
+    }
+}
+
+/* Draws the page, tells who listens, and checks that name `index` heard is `name`, the last. */
+static void access_expect_focus(AccessListener *listener, PlayerUiAccess *access, NkUi *ui,
+                                FlowCase which, size_t index, const char *name, bool enabled) {
+    nk_ui_begin(ui, 0.0);
+    (void)draw_flow_case(ui, which);
+    (void)end_frame(ui);
+    player_ui_access_frame(access, 0.0f, 0.0f);
+    CHECK(access_wait(listener->heard), "a focus event arrives");
+    AcquireSRWLockShared(&listener->lock);
+    if (listener->count != index + 1u || strcmp(listener->names[index], name) != 0) {
+        fprintf(stderr, "wanted focus event %u \"%s\", got %u, the last \"%s\"\n",
+                (unsigned)index + 1u, name, (unsigned)listener->count,
+                listener->count > 0u ? listener->names[listener->count - 1u] : "");
+    }
+    CHECK(listener->count == index + 1u && strcmp(listener->names[index], name) == 0 &&
+          (listener->enabled[index] != FALSE) == enabled, "it names the focused control, once");
+    ReleaseSRWLockShared(&listener->lock);
+}
+
+/* The other half of a screen reader's work: it is told where the focus goes. The window stays
+   hidden and no key is sent; the window is only told that it has the focus. */
+static void test_focus_is_told_to_ui_automation(void) {
+    static IUIAutomationFocusChangedEventHandlerVtbl methods = {
+        listener_query, listener_ref, listener_ref, listener_heard
+    };
+    static AccessListener listener;
+    static const char row_words[] = "Texture filtering, 16x, Play mode is Authentic.";
+    HWND window = access_window();
+    HANDLE thread;
+    NkUi *ui = NULL;
+    PlayerUiAccess *access;
+    const NkUiId row = PLAYER_UI_ID_ENHANCED_PART(PLAYER_PART_FILTERING);
+    IRawElementProviderFragment *root = NULL;
+    IRawElementProviderFragment *dimmed;
+    IInvokeProvider *press;
+    size_t count = 0u;
+    listener.handler.lpVtbl = &methods;
+    InitializeSRWLock(&listener.lock);
+    listener.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    listener.heard = CreateEventW(NULL, FALSE, FALSE, NULL);
+    listener.done = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(window != NULL && flow_case_layout(FLOW_SETTINGS, 1280, 800, &ui) != NULL,
+          "a window with a launcher page");
+    access = player_ui_access_create(window, ui);
+    thread = CreateThread(NULL, 0u, listener_thread, &listener, 0u, NULL);
+    CHECK(access != NULL && thread != NULL, "a served window and a program that listens");
+    if (access == NULL || thread == NULL) return;
+    CHECK(access_wait(listener.ready) && listener.listening, "the program listens for the focus");
+    if (listener.listening) {
+        (void)SendMessageW(window, WM_GETOBJECT, 0, UiaRootObjectId);
+        (void)SendMessageW(window, WM_SETFOCUS, 0, 0);
+        nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_VSYNC);
+        access_expect_focus(&listener, access, ui, FLOW_SETTINGS, 0u, "VSync", true);
+        /* A frame that moves nothing says nothing: the next event is the next move's. */
+        player_ui_access_frame(access, 0.0f, 0.0f);
+        nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_VOLUME_DOWN);
+        access_expect_focus(&listener, access, ui, FLOW_SETTINGS, 1u, "Game volume, 80%, Decrease",
+                            true);
+        /* Another page whose focused control has the same id and words. */
+        player_ui_access_page(access);
+        access_expect_focus(&listener, access, ui, FLOW_SETTINGS, 2u, "Game volume, 80%, Decrease",
+                            true);
+        /* A dimmed row takes the focus and says it cannot be used. */
+        nk_ui_begin(ui, 0.0);
+        (void)draw_flow_case(ui, FLOW_SETTINGS_ACE_OFF);
+        nk_ui_focus(ui, row);
+        (void)end_frame(ui);
+        access_expect_focus(&listener, access, ui, FLOW_SETTINGS_ACE_OFF, 3u, row_words, false);
+        (void)IRawElementProviderSimple_QueryInterface(
+            (IRawElementProviderSimple *)access, &IID_IRawElementProviderFragment, (void **)&root);
+        dimmed = access_child(root, row_words, &count);
+        press = dimmed != NULL ? (IInvokeProvider *)access_pattern(dimmed, UIA_InvokePatternId) : NULL;
+        CHECK(press != NULL && IInvokeProvider_Invoke(press) == (HRESULT)UIA_E_ELEMENTNOTENABLED &&
+              SUCCEEDED(IRawElementProviderFragment_SetFocus(dimmed)) &&
+              access_property(dimmed, UIA_IsKeyboardFocusablePropertyId, NULL, 0u) == 1,
+              "a dimmed control is focused but not pressed");
+        if (press != NULL) (void)IInvokeProvider_Release(press);
+        if (dimmed != NULL) (void)IRawElementProviderFragment_Release(dimmed);
+        if (root != NULL) (void)IRawElementProviderFragment_Release(root);
+    }
+    (void)SetEvent(listener.done);
+    CHECK(access_wait(thread), "the program stops listening");
+    player_ui_access_destroy(access);
+    nk_ui_destroy(ui);
+    (void)DestroyWindow(window);
+    (void)CloseHandle(thread);
+    (void)CloseHandle(listener.ready);
+    (void)CloseHandle(listener.heard);
+    (void)CloseHandle(listener.done);
+}
+#endif
+
 /* The walkthrough: the top bar's chip read "Controller · Letters, A south".
    It names the pad as a player would. */
 static void test_input_chip_words(void) {
@@ -20951,6 +21662,17 @@ static void test_nickname_keyboard(void) {
         CHECK(label != NULL && !outlined && memcmp(label->bounds, usable, sizeof(usable)) == 0,
               "a full text dims Space and drops its outline, in the same place and size");
         CHECK(nickname_dump_has(ui, &model, "\"SPACE\""), "the dimmed Space keeps its label");
+        {
+            NkUiAccessItem item;
+            char words[64] = "";
+            (void)nickname_frame(ui, &model, &draw);
+            for (size_t i = 0u; nk_ui_access_item(ui, i, &item); ++i) {
+                if (item.role != NK_UI_ACCESS_TEXT && item.id == space && !item.enabled)
+                    (void)nk_ui_access_words(ui, i, words, sizeof(words));
+            }
+            CHECK(strcmp(words, "Space") == 0,
+                  "a screen reader gets the dimmed Space as a word, not in capitals");
+        }
         nk_ui_focus(ui, space);
         (void)nickname_frame(ui, &model, NULL);
         (void)nickname_frame(ui, &model, NULL);
@@ -22244,6 +22966,7 @@ int main(int argc, char **argv) {
     test_error_card_details_take_the_room();
     test_error_card_focus_ring_settles();
     test_error_card_hint_shows_whole();
+    test_page_key_before_the_first_layout();
     test_every_screen_fits_the_window();
     test_tall_title_page_scrolls();
     test_page_scroll_bar();
@@ -22293,6 +23016,7 @@ int main(int argc, char **argv) {
     test_accessibility_settings_reach_the_design_system();
     test_controller_back_prompt();
     test_controller_and_developer_log_pages();
+    test_page_key_before_a_document_or_the_log_shows();
     test_controller_keyboard_page();
     test_controller_mouse_aim();
     test_build_cache_up_down_reach_every_control();
@@ -22344,6 +23068,12 @@ int main(int argc, char **argv) {
     test_build_queue_screens();
     test_disc_verify_line_badge_and_note();
     test_binding_labels_fit();
+    test_screen_reader_words();
+    test_every_control_has_words_for_a_screen_reader();
+#ifdef _WIN32
+    test_window_answers_ui_automation();
+    test_focus_is_told_to_ui_automation();
+#endif
     test_input_chip_words();
     test_shared_device_words();
     test_android_inbox_page();

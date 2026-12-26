@@ -33,7 +33,7 @@
 #define LIBRARY_ID_ROW_BASE_SPAN 0x20u
 /* Disc verification on the library: an added image's check, its progress and
    Cancel, or a check that could not finish and Hide, in the heading row. A
-   card's Verified retail, Modified disc or Unknown dump is its badge. */
+   card's Verified retail, Unlisted copy or Unknown dump is its badge. */
 #define LIBRARY_ID_VERIFY LIBRARY_ID(0x000400u)
 #define LIBRARY_ID_VERIFY_SPAN 0x100u
 #define LIBRARY_ID_VERIFY_TEXT ((NkUiId)(LIBRARY_ID_VERIFY + 1u))
@@ -523,6 +523,10 @@ static bool library_demo_card(NkUi *ui, NkUiId id, const PlayerUiTitle *title, f
     if (!nk_ui_begin_container(ui, id, &layout, &style)) return false;
     if (focused) nk_ui_focus_ring(ui, id, NK_UI_RADIUS_TILE);
     activated = nk_ui_take_activation(ui, id);
+    access_row(ui, id, safe_text(title->title, NK_UI_STR(LIBRARY_DEMO_FALLBACK)),
+               title->library_status,
+               title->render_notice != NULL && title->render_notice[0] != '\0'
+                   ? NK_UI_STR(LIBRARY_GRAPHICS_NOTE) : NULL);
     {
         /* The art panel, flush with the card's left edge. */
         NkUiLayout art = layout_make(NK_UI_LAYOUT_ROW, sizing_fixed(LIBRARY_DEMO_ART_WIDTH),

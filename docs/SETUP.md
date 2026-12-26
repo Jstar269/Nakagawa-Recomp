@@ -91,8 +91,15 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   right shows the focused option's value, description and caveats, and the graphics preset's note. On a game's page,
   inherited values appear as `Library (value)` and a game's own value is highlighted. Ace-only and Experimental
   options carry a tag beside their names, and options that cannot apply as the page stands stay visible but dimmed,
-  with the reason in the panel. Frame pacing is on Motion. A game's Texture pack folder and Remove texture pack rows
-  are the last rows of Picture.
+  with the reason in the panel. Frame pacing is on Motion. A game's Render scale, Texture pack folder and Remove
+  texture pack rows are the last rows of Picture.
+- **Render scale while you play.** In an Enhanced or Ace game on the Vulkan renderer, pause and open **Settings**:
+  **Render scale** changes the internal resolution, 1x to 4x, with no restart. You see it when you resume: the paused
+  picture stays as it was. The game keeps the scale you picked: it starts with it next time, and its Enhanced options
+  page shows it as **Render scale**, where **Library** goes back to the Resolution row's or the graphics preset's. If
+  the graphics card cannot make the larger pictures, the scale stays as it was and the row says to try a lower one. An
+  Authentic game has no such row
+  ([the rules](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)).
 - **Loading speed.** Under **Settings > Enhanced > Advanced**, choose **Automatic** to fast-forward through
   detected silent disc loads. You can set it for the library or override it for one game. It works in Enhanced
   and Ace without an Ace package for the game. Rebuild older game packages to enable Automatic. They keep
@@ -540,7 +547,9 @@ the data folder includes the config folder. Nakagawa stops with `FACTORY_RESET_U
 folder in place. On desktop, you can start with a fresh profile by closing the player and launching it with
 `--user-data-root` set to a new empty folder.
 
-**Saves and a real PSP.** Saves made in Nakagawa are plain, unencrypted files, not in the form a real PSP reads.
+**Saves and a real PSP.** Nakagawa can't read an encrypted PSP save yet
+([#2577](https://github.com/Jstar269/nakagawa-recomp/issues/2577)): **Add a save** refuses it and leaves your saves as
+they are. Saves made in Nakagawa are plain, unencrypted files, not in the form a real PSP reads.
 PPSSPP reads unencrypted saves, but no save-exchange check has been run for each title. Don't copy Nakagawa's saves
 over the save folder on your PSP's Memory Stick. Before you copy anything onto that card, keep a backup of your PSP's
 saves on your PC.
@@ -580,7 +589,9 @@ distributions have not been tried, so their package names are not listed here.
 You do not need SDL3 from your distribution: when the system has none, the build uses the archive's own. When
 something is missing, BUILD GAME stops before it starts and names it (`BUILD_TOOLCHAIN_MISSING` for the compiler,
 Make or Python; `BUILD_LIBRARIES_MISSING` for Vulkan or SDL3, whose Fedora package is
-`SDL3-devel`). Build tools are downloaded only on Windows; on Linux the build uses the ones your system has.
+`SDL3-devel`). Build tools are downloaded only on Windows; on Linux the build uses the ones your system has. On a
+system where the usual package install does not work, such as the Steam Deck's, see
+[Build games on a read-only system](#build-games-on-a-read-only-system).
 
 **Install.**
 
@@ -627,6 +638,51 @@ exist and are untested on a real desktop.
 distribution, desktop and GPU, and which of these worked: the launcher window opens; a disc image imports and BUILD GAME
 finishes; a game shows its picture and plays its sound; a controller works in the launcher and in the game;
 fullscreen; an **Open folder** button; **Add to Steam**; the desktop entry starts the player.
+
+### Build games on a read-only system
+
+SteamOS (the Steam Deck), Fedora Silverblue and Bazzite keep the system's own files read-only and ship no compiler,
+so the packages above cannot simply be installed there. This route builds each game in an Ubuntu 24.04 container and
+plays it outside, with the system's own graphics driver
+([#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057)). It is **Experimental**: its commands come from the
+table above and from [distrobox's documentation](https://github.com/89luca89/distrobox/blob/main/docs/README.md),
+and nobody has yet reported a run on such a system.
+
+You need [distrobox](https://github.com/89luca89/distrobox/blob/main/docs/compatibility.md#host-distros). Its
+documentation says that SteamOS has included it since version 3.5. If `distrobox --version` finds nothing, install it
+first as that page shows for your system. The container's image comes from Docker Hub and the tools from Ubuntu and the
+deadsnakes PPA; distrobox and `apt` download them, not Nakagawa.
+
+1. Unpack the Linux x64 archive somewhere in your home folder. The container shares that folder, so your library,
+   your games and your saves are the same inside and outside.
+2. Create the container, once:
+
+   ```sh
+   distrobox create --name nakagawa --image docker.io/library/ubuntu:24.04
+   ```
+
+3. Open it from the unpacked folder with `distrobox enter nakagawa`, then install the build tools in it, once:
+
+   ```sh
+   sudo apt update
+   sudo apt install build-essential libvulkan-dev software-properties-common
+   sudo add-apt-repository ppa:deadsnakes/ppa
+   sudo apt install python3.15
+   ```
+
+4. Close Nakagawa if it is open outside the container: one launcher at a time uses your library. Then start
+   `bin/nakagawa_player` in the container, add your disc image and select **BUILD GAME**. If no window opens there,
+   this builds a game from Nakagawa's title list without one: `bin/nakagawa_player --iso=<your disc image> --prepare`.
+5. When the build is done, close the player, leave the container with `exit`, and start `bin/nakagawa_player`
+   as usual to play.
+
+Keep Ubuntu 24.04 as the image: a game built with a newer system's C library may not start outside the container. After
+an update that asks you to build a game again, repeat steps 4 and 5. `distrobox rm nakagawa` removes the container and
+its tools, and keeps your games and saves. A game that was built this way needs only the Vulkan loader and driver
+to run.
+
+If you try it, please tell us in [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057): the device, the
+system and its version, and whether the build finished in the container and the game then started outside it.
 
 ## Wine and Proton
 
@@ -723,8 +779,9 @@ player and your own game.
    mingw32-make showcase-smoke      # the demos need WSL 2 and PSPDEV too
    ```
 
-   The demo build takes several minutes. `showcase-smoke` runs both demos headlessly and prints
-   `SHOWCASE_SMOKE: PASS` for each one.
+   The demo build takes several minutes. `showcase-smoke` runs both demos headlessly, builds the
+   player and starts Breakout from it to check that its save loads again, and prints `SHOWCASE_SMOKE: PASS` for
+   each demo.
 
 ## Linux headless showcase
 
@@ -801,7 +858,7 @@ The archive's glibc minimum comes from its bundled programs, not from the build 
 `LINUX_PORTABLE_GLIBC_TOO_OLD` and names that version. It can be older than the build system's glibc:
 one built on Ubuntu 24.04 (glibc 2.39) needs glibc 2.38 and is refused on Ubuntu 22.04 (glibc 2.35).
 Build on an older distribution to reach older systems. Building a game for this PC still uses the
-system's build tools; the route without a compiler is [#4057](https://github.com/Jstar269/nakagawa-recomp/issues/4057). No Steam Deck and no
+system's build tools, or [a container's](#build-games-on-a-read-only-system) where the system is read-only. No Steam Deck and no
 game disc has been tried with the archive. `tools/test_linux_portable.py` checks the archive and the
 launcher; its module docstring names the switch that also runs `make linux-portable` and checks every
 `ldd` need against `bin/` and the host libraries (`host_library_patterns` in
@@ -1277,8 +1334,9 @@ an entry under Apps & features. It makes no network call.
   ships, even one you edited, so copy an edited file somewhere else first to keep your version. It then deletes
   each file the previous release installed there (as listed in that install's own `SHA256SUMS.txt`) that the new
   release no longer ships, but only if the file is unchanged since Setup installed it, and removes the folders that
-  leaves empty. Setup skips that cleanup, and deletes nothing, when the folder is not the one Setup last installed
-  to or has no `unins000.dat`, or when the old or new `SHA256SUMS.txt` is missing or not valid. A file you added
+  leaves empty. If an update stops before all files are copied, run Setup again: it still does that cleanup. Setup
+  skips the cleanup, and deletes nothing, when the folder is not the one Setup last installed to or has no
+  `unins000.dat`, or when the old or new `SHA256SUMS.txt` is missing or not valid. A file you added
   stays unless the new release ships a file with the same name in the same folder, which replaces it. Files you
   edited that the new release no longer ships, a portable `bin\data` and `bin\portable.txt` stay,
   nothing is deleted through a junction or symbolic link, and `%LOCALAPPDATA%\Nakagawa` (your games, saves and
@@ -1288,8 +1346,10 @@ an entry under Apps & features. It makes no network call.
   `%LOCALAPPDATA%\Nakagawa` (the `config`, `data`, `cache`, `logs` and `saves` folders) unless you tick "Also delete my
   games, saves and settings" on the uninstall page and confirm a second time; a silent uninstall never deletes them. A
   RetroAchievements sign-in token in Windows Credential Manager also stays unless you tick the box; the box removes
-  that token too. A junction or symbolic link inside those folders is removed as a link and what it points to is left alone. Close the
-  player first: the uninstaller does not close it, and stops without changing anything while it runs.
+  that token too. A portable `bin\data` always stays: when there is one, the page names it, and the box deletes
+  nothing in it. A junction or symbolic link inside those folders is removed as a link and what it points to
+  is left alone. Close the player first: the uninstaller does not close it, and stops without changing anything while
+  it runs.
 - **One copy per shortcut name:** the installer and `tools/stage_install.py` write the same Start-menu shortcut, so
   Setup refuses to install while a shortcut of that name starts another copy (for example one made by
   `stage_install.py`), and `stage_install.py --shortcut`, `--start-menu-shortcut` and `--desktop-shortcut` refuse to
@@ -1348,7 +1408,10 @@ for supported contracts and how changes are announced.
   spelling works; a value cannot itself start with `--`.
 - **Nothing is ignored in silence.** An option missing its value, or a value given to a switch, is refused: the
   player names the problem on standard error (and in `player-output.txt` in the logs folder when it has no
-  console), shows no window and exits with code 2. An unknown option or a game path without `--iso` is refused the
+  console), shows no window and exits with code 2. A `--user-data-root` folder that cannot be used is refused with
+  the same exit code; the reason is in the default profile's `player-output.txt` when there is no console, and in a
+  message box too unless the run is one without a window (`--stage-only`, `--prepare`, `--screenshot`,
+  `--headless-launch`, `--help` or `--version`). An unknown option or a game path without `--iso` is refused the
   same way beside an option that runs without the launcher window (`--launch-now`, `--launch-title`,
   `--launch-index`, `--stage-only`, `--prepare`, `--expect-disc`, `--screenshot`, the `--headless-*` options,
   `--help` and `--version`), so a front-end template with a typo fails loudly. Otherwise, as when a disc image is
@@ -2400,7 +2463,8 @@ gets no download from the player: the Updates page offers the release page inste
 or that was made with another key gets no download either, and the page then doesn't offer the release page.
 **INSTALL** is a separate click: it unpacks the checked file into a new folder
 beside the running version (or in the downloads folder when Nakagawa doesn't run from a release folder) and
-tells you to start the new `bin\nakagawa_player.exe` (on Linux, `bin/nakagawa_player`) yourself. It never
+tells you to start the new `bin\nakagawa_player.exe` (on Linux, `bin/nakagawa_player`) yourself. If it fails
+and the download is still good, **INSTALL** stays on the page to try again without another download. It never
 replaces the running version. Windows' own `tar.exe` unpacks the ZIP. On Linux x86-64 (Experimental until it
 has run on a real Linux desktop) the system's tar, `/usr/bin/tar` or else `/bin/tar`, unpacks the
 `linux-x64.tar.gz`; the player refuses an archive that leaves a link, a special file or anything beside its
@@ -2557,12 +2621,11 @@ installs that script into a user `Scripts/` directory that is frequently absent 
 Windows, so the bare form fails with "command not found" immediately after a successful install.
 The module form works regardless of `PATH`.
 
-These hooks install their own pinned Ruff and Betterleaks environments. The
-Betterleaks hook runs at the commit stage in directory mode over the staged files, which works the
-same on Windows and Linux; it is not a pre-push hook, because pre-commit passes no file names at
-that stage and directory mode would then scan the whole working tree, including the private input
-directories (the pushed history is scanned in hosted CI); its upstream git mode sets `GIT_CONFIG_GLOBAL=NUL`,
-which Git for Windows rejects, so that mode scanned nothing on Windows. C formatting is defined by
+These hooks install their own pinned Ruff and Betterleaks environments. Betterleaks
+uses Go 1.26 or newer to build. At the commit stage, the hook scans the staged
+files in filesystem mode with the repository config, redaction enabled,
+provider validation and analysis disabled, and inline allow markers ignored.
+Hosted CI also scans reachable history. C formatting is defined by
 `.clang-format` but is not currently an automatic pre-commit hook. Mypy 2.4.1 is a shared check for
 the issue #1391 import/VFPU scope. Before this work, the full `tools/` scan used
 `python -m mypy --no-incremental --no-error-summary --no-pretty --python-version 3.15 --platform linux --explicit-package-bases tools`

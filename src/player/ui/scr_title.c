@@ -114,6 +114,7 @@
 #define TITLE_ID_ENH_TEXT TITLE_ID(0x000065u)
 #define TITLE_ID_ENH_PROBLEM TITLE_ID(0x000066u)
 #define TITLE_ID_ENH_SESSION TITLE_ID(0x000067u)
+#define TITLE_ID_PACKAGE_NOTICE TITLE_ID(0x000064u)
 #define TITLE_ID_ACE_ROW TITLE_ID(0x000068u)
 #define TITLE_ID_ACE_TEXT TITLE_ID(0x000069u)
 #define TITLE_ID_ACE_LAST TITLE_ID(0x00006Au)
@@ -832,8 +833,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                       ? NK_UI_STR(TITLE_SHOWCASE_BADGE) : NK_UI_STR(TITLE_YOUR_DISC)));
                 nk_ui_end_container(ui);
             }
-            /* Disc verification: what the badge's Verified retail, Modified
-               disc or Unknown dump means for this image. */
+            /* Disc verification: what the badge's Verified retail, Unlisted
+               copy or Unknown dump means for this image. */
             if (title->disc_check_note != NULL && title->disc_check_note[0] != '\0') {
                 nk_ui_text_role(ui, PLAYER_UI_ID_DISC_VERIFY_TITLE_NOTE, title->disc_check_note,
                                 NK_UI_TYPE_BODY_S, theme->muted);
@@ -1400,6 +1401,12 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                         NK_UI_STR(TITLE_ENHANCEMENT_SESSION_NOTE),
                                         NK_UI_TYPE_CAPTION, theme->muted);
                     }
+                }
+                /* A file the player added for this game that does nothing (#4965): the game
+                   still starts, so it is a warning, not an error. */
+                if (title->package_notice != NULL && title->package_notice[0] != '\0') {
+                    nk_ui_text_role(ui, TITLE_ID_PACKAGE_NOTICE, title->package_notice,
+                                    NK_UI_TYPE_BODY_S, theme->warning);
                 }
                 nk_ui_end_container(ui);
             }

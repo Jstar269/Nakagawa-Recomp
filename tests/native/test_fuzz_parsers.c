@@ -3607,7 +3607,8 @@ static void test_fuzz_kle(unsigned iters) {
 
     /* A synthetic "uncompressed" KL stream: the firmware's direct-copy
      * form, which is the one form a host can produce without the range
-     * encoder.  The arithmetic-coded form is reached only by mutating it. */
+     * encoder.  Here the arithmetic-coded form is reached only by mutating
+     * it; tools/test_psp_decrypt.py has the encoder and its known answers. */
     uint8_t kl4e[128];
     size_t kl4e_len = 0;
     memcpy(kl4e, "KL4E", 4);
