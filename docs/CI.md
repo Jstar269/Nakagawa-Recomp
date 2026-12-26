@@ -1216,10 +1216,11 @@ revision, so a newer one leaves a warning in the run summary that names both, an
 **When.** It runs on the nightly schedule and on a manual run, which the classifier gives the full matrix
 whatever changed, never on a pull request, a merge group or a push, and `ci_required` doesn't read it. It has
 no `continue-on-error`, so a failure shows red on the job and on the nightly run. Its limit is 45 minutes, and the
-play step's own 35, so the logs of a run that hangs are kept. It
-hasn't run yet: its times, whether the packages (about 9 GB installed) and the device's data fit the runner's
-disk, and whether it is steady enough to be more than informational, are unmeasured. The install step prints
-the free space before and after.
+play step's own 35, so the logs of a run that hangs are kept. Its
+[first run](https://github.com/Jstar269/nakagawa-recomp/actions/runs/51866814523), on 2026-12-26, failed in the play step: the
+game's page offered no build. Until then, Android had started within half a minute, and the packages took about
+9 GB of 86 free. It has no green run yet, so the times of its later steps, and whether it is steady enough to be
+more than informational, are unmeasured. The install step prints the free space before and after.
 
 **What it doesn't cover.** Android's file picker, touch, sound, a controller, saves, the pause menu, a real
 device and a real game.
