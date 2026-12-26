@@ -9526,8 +9526,17 @@
     {
       "id": "PSP-HLE-USER-MISC-001",
       "status": "implemented",
-      "hardware_evidence": "NOT_RUN",
-      "evidence_note": "Built as case 231 for #6094. Never run on a console; no hardware run is cited.",
+      "hardware_evidence": "MEASURED",
+      "evidence_ref": "docs/HARDWARE_ORACLE.md#measured-to-date-index-exact-cells-only-do-not-generalize",
+      "evidence_cases": [
+        "misc-psid",
+        "misc-printf",
+        "misc-time",
+        "misc-rename",
+        "misc-rename-cleanup",
+        "hle-user-misc-done"
+      ],
+      "measurement_note": "Measured by one 2026-12-26 (UTC) PSP-3000 launch (boot 436, game context) of commit 1c031aa9cda5, case hle-user-misc: 5 records and the done record, all PASS, acceptance-eligible. One console. sceKernelPrintf returned 0 for all three texts. sceOpenPSIDGetOpenPSID returned 0 and wrote 16 bytes. sceKernelLibcClock ran with the system time, 232.4 s behind it. sceIoRename to a folder that does not exist returned 0 and renamed the file in its own. misc-time out2 is 0 and says nothing sure about sceKernelLibcGettimeofday's seconds.",
       "group": "system",
       "source": "tests/fixtures/psp_oracle/probe_hle_measure.c",
       "prx": "hle_user_misc.prx",
