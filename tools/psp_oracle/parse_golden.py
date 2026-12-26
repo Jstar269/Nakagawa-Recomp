@@ -2902,6 +2902,58 @@ CPU_EDGES_ROWS = (
     ("registry-close", 2), ("registry-close-forged", 1),
 )
 _register_campaign_probe("cpu-edges", "PSP-CPU-EDGES-001", CPU_EDGES_ROWS)
+
+# cpu-costs (285), thread-costs (286) and scratch-costs (287), probe_hle_issues.c: #6092's costs, each
+# cell at 222 and at 333 MHz. A cost row has the smallest, middle and largest of 15 readings, the units
+# in one reading and one more word; in delay-* and timeout-* rows the readings are microseconds.
+CPU_COSTS_CELLS = (
+    "empty", "empty-cold", "empty-dirty", "empty-cold-code", "nop", "addu-chain", "mult", "mult-mflo-chain",
+    "mult-4nop-mflo", "madd", "div-small-mflo", "divu-large-mflo", "div-32nop-mflo", "div-40nop-mflo", "clz",
+    "ext", "seb", "movz", "min", "jump", "call-return", "likely-not-taken", "likely-taken", "load-branch",
+    "addu-branch", "load-hit", "load-hit-chase", "load-use", "load-1nop-use", "load-2nop-use", "byte-load-use",
+    "store-load-same", "miss-chase", "miss-chase-far", "miss-chase-dirty", "miss-load-lines",
+    "miss-store-lines", "code-hit", "code-miss", "uncached-chase", "uncached-chase-far", "uncached-load-words",
+    "uncached-store-word", "uncached-store-words", "uncached-8stores-load", "vram-miss-chase",
+    "vram-uncached-chase", "vram-uncached-load-words", "vram-uncached-store-word", "vram-uncached-store-words",
+    "vram-store-lines", "writeback-all-clean", "writeback-all-dirty", "writeback-invalidate-all-dirty",
+    "writeback-64-dirty", "writeback-1k-clean", "writeback-1k-dirty", "writeback-16k-dirty",
+    "writeback-invalidate-1k-dirty", "invalidate-1k", "code-invalidate-all", "fpu-add-chain", "fpu-mul-chain",
+    "fpu-div-chain", "fpu-div-24nop", "fpu-sqrt-chain", "fpu-sqrt", "fpu-mov", "fpu-to-int-to-float",
+    "fpu-compare-branch", "mtc1-mfc1", "fpu-load-1nop-add", "vnop", "vadd-s-chain", "vadd-q-chain",
+    "vadd-q-row", "vmul-q-chain", "vmul-q-row", "vdot-q-chain", "vdot-q-row", "vscl-q-chain", "vscl-q-row",
+    "vcrsp-t-chain", "vtfm4-q-chain", "vtfm4-q-row", "vmmul-q-chain", "vmmul-q-row", "vdiv-s-chain",
+    "vdiv-s-row", "vdiv-q-row", "vsqrt-s-chain", "vsqrt-s-row", "vrcp-s-chain", "vrcp-s-row", "vrcp-q-row",
+    "vrsq-s-chain", "vsin-s-chain", "vsin-s-row", "vexp2-s-row", "vlog2-s-row", "vi2f-q-row", "vf2in-q-row",
+    "vmov-q-row", "vcmp-vcmovt-q", "lv-q-row", "lv-q-vadd-use", "sv-q-row", "lv-s-row", "mtv-row", "mfv-use",
+    "mtv-mfv", "call-suspend-resume", "call-get-thread-id", "call-system-time",
+)
+SCRATCH_COSTS_CELLS = (
+    "empty", "load-hit", "load-hit-chase", "scratch-chase", "scratch-load", "scratch-store",
+)
+COSTS_DELAYS_US = (1, 2, 5, 10, 20, 50, 100, 150, 200, 210, 250, 300, 400, 500, 700, 1000)
+THREAD_COSTS_CELLS = (
+    "signal-poll", "empty", "thread-life", "switch-sema", "switch-sema-vfpu", "switch-wakeup",
+    *(f"{kind}-{us}" for kind in ("delay", "timeout") for us in COSTS_DELAYS_US),
+)
+
+
+def _costs_rows(cells: tuple[str, ...], thread: str = "") -> tuple[tuple[str, int], ...]:
+    """The rows of one cost case; `thread` names the row that ends each clock's scratchpad thread."""
+    return (
+        ("clock-found", 3),
+        *(row for mhz in (222, 333) for row in (
+            (f"clock-{mhz}", 3), *((f"cost-{mhz}-{cell}", 5) for cell in cells),
+            *(((f"{thread}-{mhz}", 3),) if thread else ()))),
+        ("clock-restored", 3),
+    )
+
+
+CPU_COSTS_ROWS = _costs_rows(CPU_COSTS_CELLS)
+THREAD_COSTS_ROWS = _costs_rows(THREAD_COSTS_CELLS)
+SCRATCH_COSTS_ROWS = _costs_rows(SCRATCH_COSTS_CELLS, "scratch-thread")
+_register_campaign_probe("cpu-costs", "PSP-CPU-COSTS-001", CPU_COSTS_ROWS)
+_register_campaign_probe("thread-costs", "PSP-THREAD-COSTS-001", THREAD_COSTS_ROWS)
+_register_campaign_probe("scratch-costs", "PSP-CPU-COSTS-002", SCRATCH_COSTS_ROWS)
 # intr-cause (120, probe_hle_issues.c): the #325 COP0 interrupt state. Every row is emitted
 # on every run, so the stream is fixed-shape: four snapshots with interrupts enabled, then per
 # pass 25 snapshots 1 ms apart inside a sceKernelCpuSuspendIntr window, one snapshot 200 us
@@ -4267,7 +4319,8 @@ VFPU_RAW_WORD_CASES = frozenset({"vfpu-transcendental-corpus"})
 HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause", "vfpu-forms2",
                                    "vfpu-funnel", "vfpu-sort", "vfpu-unmodeled", "vfpu-quad-wb", "vfpu-convert", "vfpu-cc-cmov", "vfpu-vus2i", "vfpu-basic-arith",
                                    "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload",
-                                   "hle-io-open-cells", "cpu-edges",
+                                   "hle-io-open-cells", "cpu-edges", "cpu-costs", "thread-costs",
+                                   "scratch-costs",
                                    "hle-module-nostart", "vfpu-wide-dot-matrix",
                                    "vfpu-mfv-mtv", "vfpu-constants", "vfpu-round-sep",
                                    "vfpu-prefix-state",

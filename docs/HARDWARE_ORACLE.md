@@ -1860,6 +1860,43 @@ One console is one data point; see §11. Nothing here closes issue #70
   - *`sceRegCloseRegistry`* returns `0x80082715` for a handle already closed and for the forged handle `0xffffffff`.
     That is not the `0x8008272E` that `sceRegGetKeysNum` gives a forged handle.
 
+- **PSP-3000 run of `thread-costs` (2026-12-26), captured, not measured**: one PSP-3000, game context, one launch on
+  boot 400 of `ba5ee0973e03` (case 286, `tests/fixtures/psp_oracle/probe_hle_issues.c`, #6092): 80 records and the
+  done record, all PASS. The runner did not count it as acceptance-eligible, only because the case had no registered
+  completion contract. One run on one console; a later run under the contract can turn it into a measurement.
+
+  Microseconds of system time that a `sceKernelDelayThread` and a `sceKernelWaitSema` that times out really took: the
+  smallest, middle and largest of 15 readings.
+
+  | Asked | 222 MHz, delay | 222 MHz, timeout | 333 MHz, delay | 333 MHz, timeout |
+  | --- | --- | --- | --- | --- |
+  | 1 | 13, 17, 260 | 22, 23, 28 | 9, 232, 237 | 14, 15, 18 |
+  | 2 | 18, 251, 260 | 22, 23, 28 | 232, 235, 237 | 14, 16, 250 |
+  | 5 | 250, 253, 263 | 27, 273, 279 | 233, 236, 315 | 244, 245, 251 |
+  | 10 | 249, 254, 260 | 266, 276, 339 | 232, 234, 237 | 244, 245, 251 |
+  | 20 | 250, 253, 379 | 266, 276, 361 | 233, 237, 238 | 239, 245, 251 |
+  | 50 | 249, 258, 261 | 266, 269, 278 | 233, 234, 239 | 244, 247, 324 |
+  | 100 | 249, 258, 262 | 267, 277, 279 | 232, 234, 238 | 243, 245, 250 |
+  | 150 | 250, 253, 378 | 267, 275, 390 | 232, 236, 238 | 244, 245, 251 |
+  | 200 | 250, 255, 320 | 266, 274, 390 | 232, 235, 238 | 243, 246, 251 |
+  | 210 | 251, 255, 262 | 266, 273, 391 | 237, 238, 309 | 247, 249, 283 |
+  | 250 | 291, 292, 380 | 306, 315, 362 | 277, 278, 483 | 287, 290, 291 |
+  | 300 | 341, 347, 361 | 355, 360, 366 | 326, 327, 331 | 337, 338, 371 |
+  | 400 | 440, 442, 448 | 456, 461, 463 | 427, 427, 430 | 437, 439, 442 |
+  | 500 | 541, 546, 553 | 556, 563, 632 | 525, 530, 533 | 536, 538, 541 |
+  | 700 | 740, 742, 748 | 758, 761, 779 | 727, 729, 732 | 737, 740, 742 |
+  | 1000 | 1041, 1046, 1085 | 1057, 1064, 1108 | 1026, 1027, 1037 | 1037, 1040, 1041 |
+
+  - *One rule fits.* With f the CPU clock in MHz, the middle reading of every delay of n >= 5 is within 3 microseconds of
+    `max(n, 200 + 2500/f) + 9800/f`, and of every timeout within 4 of `max(n, 200 + 2600/f) + 13600/f`, but for the
+    timeouts of 1 and 2 and the delays of 1 and 2, which can come back at once. The rule is a fit, not a reading of the
+    system's code.
+  - *Cycles, at 222 and at 333 MHz*, the middle reading less the row `empty`: a semaphore signal and poll that switch
+    nothing 971 and 899; a wake-up and sleep round trip between two threads 3,357 and 3,314; a semaphore
+    round trip 10,554 and 10,322, with VFPU threads 12,276 and 12,035; a thread created, started, ended, waited for and
+    deleted 75,032 and 72,250. Both waits of the semaphore round trip have a time limit, so it also sets and clears
+    two timers; a wait without a limit is not measured.
+
 - **PSP-3000 single-case run of `hle-io-seek-edges` (2026-11-11 UTC)**: one PSP-3000, XMB context, one launch on
   its own boot (boot 192) after the `transport-write` preflight (PSP-TRANSPORT-001 is not re-cited). Firmware
   identity: console PSP-3000; system software 6.61 (operator-declared; `flash0:/vsh/etc/version.txt` read
@@ -4575,6 +4612,9 @@ not expected PSP values.
 | `hle-io-open-cells` | `PSP-HLE-IO-OPEN-001` | `MEASURED` (2026-12-22, PSP-3000, boots 335, 337 and 339, `f9cb9ff68` and `cd8d0a20f`; 83 records, three runs with the same results) | #2811: `ms0:` and `fatms0:` open flags, seeks past 4 GiB off `flash0:`, `sceIoIoctl` forms, async writes on read-only descriptors, and `flash0:` async seeks and other fonts. |
 | `hle-hprm-keys` | `PSP-HLE-HPRM-002` | `MEASURED` (2026-12-23 UTC, PSP-3000, boot 358, `e8f96af26`; 27 records) | #5678: `sceHprmPeekCurrentKey` and the two `sceHprm` latches with no remote plugged in, `scePowerTick`, the Mt19937 pair and `sceGeGetMtx`. |
 | `cpu-edges` | `PSP-CPU-EDGES-001` | `MEASURED` (2026-12-22, PSP-3000, boots 336, 338 and 340, `f9cb9ff68` and `cd8d0a20f`; 38 records, three runs) | #3915: `div`/`divu` edges, `sc` after a store, a syscall or a thread switch, `mtic` against Status.IE, the COP0 Count rate at 222 and 333 MHz, and `sceRegCloseRegistry` on closed and forged handles. |
+| `cpu-costs` | `PSP-CPU-COSTS-001` | `NOT_RUN` | #6092: memory, latencies, FPU and VFPU operations and cache calls in CPU cycles, at 222 and 333 MHz. |
+| `thread-costs` | `PSP-THREAD-COSTS-001` | `CAPTURED` (2026-12-26, PSP-3000, boot 400, `ba5ee0973e03`; 81 records; no contract was registered yet) | #6092: thread switches, a thread's life, and how long short delays and timed-out waits take, at 222 and 333 MHz. |
+| `scratch-costs` | `PSP-CPU-COSTS-002` | `NOT_RUN` | #6092: the scratchpad's load and store costs from a user thread, at 222 and 333 MHz. |
 | `hle-nickname-limit` | `PSP-HLE-NICKNAME-001` | `MEASURED` (2026-11-08, PSP-3000, boot 155, `07e58170`; 16 records) | W-NET-1 (#2197): the owner_name key type and the nickname string call at eight buffer lengths; no value bytes. |
 | `vfpu-unmodeled` | `PSP-VFPU-UNMODELED-001` | `MEASURED` (2026-11-08, PSP-3000, boot 157, `d1d8558a`; 115 records; the PSP needed its watchdog afterwards) | #326: VFPU forms the runtime refuses (vcrs, vcmov imm3 7, control 255, VFPU9 widths). POWER RISK. |
 | `vfpu-quad-wb` | `PSP-VFPU-QUADWB-001` | `MEASURED` (2026-11-08, PSP-3000, boot 159, `ecc203af`; 19 records) | #326: lv.q and sv.q with the write-back flag; the base register is unchanged and the access is base plus offset. |
