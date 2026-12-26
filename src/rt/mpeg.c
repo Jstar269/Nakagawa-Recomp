@@ -449,6 +449,14 @@ static void mpeg_report_feed_closed_short(const Mpeg *ctx) {
                     "(unmeasured model, #3386)\n", ctx->fedPackets, ctx->totalPackets);
 }
 
+/* The feed of a movie whose size is unknown has run short: the last put's fill callback returned fewer
+ * packets than it was asked for, and no packet has been put since (mpeg_feed_stopped). As above, a feed
+ * whose bytes end inside a program-stream packet has not ended. */
+static int mpeg_feed_ran_short(const Mpeg *ctx) {
+    return !ctx->totalPackets && ctx->feedShort && ctx->feedShortAt == ctx->fedPackets &&
+           !mpeg_feed_inside_packet(ctx);
+}
+
 /* The last unit of a stream stays open in the demux, since only the next one would end it. Every
  * packet the header counts being in says nothing yet: a title that loops a movie keeps putting
  * packets past that count, from the start of the file, as slowly as it likes. The stream has ended
@@ -463,7 +471,7 @@ static int mpeg_feed_stopped(const Mpeg *ctx, uint32_t *dryAt) {
      * Reference: PPSSPP reads end of data as end of stream (its MediaEngine read callback returns
      * 0 bytes and FFmpeg's demuxer takes that as EOF). No PSP measurement covers this yet: a probe
      * of the last-unit behaviour needs a game-context AV load on the PSP. */
-    if (!ctx->totalPackets) return ctx->feedShort && ctx->feedShortAt == ctx->fedPackets;
+    if (!ctx->totalPackets) return mpeg_feed_ran_short(ctx);
     if (ctx->fedPackets < ctx->totalPackets && !mpeg_feed_closed_short(ctx)) return 0;
     if (*dryAt == ctx->fedPackets) {
         if (mpeg_feed_closed_short(ctx)) mpeg_report_feed_closed_short(ctx);
@@ -989,11 +997,16 @@ uint32_t mpeg_ringbuffer_available_size(uint32_t ring) {
  * demux that was told the stream ended starts over there. A video decoder that drained at the end
  * starts over too and is given the stream's own SPS and PPS again, the last of each id
  * (sr_h264_reopen); one that did not drain goes on as it is. The ring keeps its packets and the
- * movie its counts, its queued audio frames and its audio decoder. A size the header does not
- * give, a full ring, a put before the first packet and a put of nothing inside a packet close no
- * feed, so they open none either. */
+ * movie its counts, its queued audio frames and its audio decoder. A full ring, a put before the
+ * first packet and a put of nothing inside a packet close no feed, so they open none either.
+ *
+ * A movie whose size is unknown ends at the first dry sceMpegGetAvcAu after its reader ran short
+ * (mpeg_feed_ran_short). A reader that was only slow puts more, so that feed opens again the same
+ * way; without this the rest of the movie was refused and its picture stood still. The unit that lay
+ * open at that end was closed there, so what comes of it later is lost with it. */
 static int mpeg_feed_reopens(const Mpeg *ctx) {
-    return mpeg_feed_closed_short(ctx) && (ctx->streamEnded || ctx->audioDemuxEos);
+    return (mpeg_feed_closed_short(ctx) || mpeg_feed_ran_short(ctx)) &&
+           (ctx->streamEnded || ctx->audioDemuxEos);
 }
 
 /* What reopening the feed now would lose, or NULL when it loses nothing the guest has not had:
@@ -1039,6 +1052,11 @@ static int mpeg_feed_cannot_reopen(const Mpeg *ctx) {
 
 static void mpeg_feed_reopen(Mpeg *ctx) {
     int sets = 0;   /* sr_h264_reopen: 1 when the parameter sets go to the decoder again */
+    char counted[64] = "";
+    if (ctx->totalPackets)
+        snprintf(counted, sizeof(counted), " of the %" PRIu32 " packets its header counts", ctx->totalPackets);
+    else
+        snprintf(counted, sizeof(counted), " packets, its length unknown,");
 #if defined(SR_SDL3VK) || defined(SR_MPEG_MEDIA_SELFTEST)
     if (ctx->streamEnded && ctx->h264Init && ctx->h264 >= 0) {
         const int carried = sr_h264_drain_requested(ctx->h264) ? ycbcr_carry_held(ctx) : 1;
@@ -1064,18 +1082,16 @@ static void mpeg_feed_reopen(Mpeg *ctx) {
     if (sets < 0) {
         if (!s_mpeg_feed_reopen_failed_reported) {
             s_mpeg_feed_reopen_failed_reported = 1;
-            fprintf(stderr, "MPEG_FEED: a movie closed short at %" PRIu32 " of the %" PRIu32 " "
-                            "packets its header counts cannot open again: its H.264 demux and "
-                            "decoder could not start over, so its video stops there (unmeasured "
-                            "model, #3588)\n",
-                    ctx->fedPackets, ctx->totalPackets);
+            fprintf(stderr, "MPEG_FEED: a movie closed short at %" PRIu32 "%s cannot open again: its "
+                            "H.264 demux and decoder could not start over, so its video stops there "
+                            "(unmeasured model, #3588)\n",
+                    ctx->fedPackets, counted);
         }
     } else if (!s_mpeg_feed_reopen_reported) {
         s_mpeg_feed_reopen_reported = 1;
-        fprintf(stderr, "MPEG_FEED: a movie closed short at %" PRIu32 " of the %" PRIu32 " packets "
-                        "its header counts goes on: packets were put after its end, so its feed "
-                        "opens again there%s (unmeasured model, #3588)\n",
-                ctx->fedPackets, ctx->totalPackets,
+        fprintf(stderr, "MPEG_FEED: a movie closed short at %" PRIu32 "%s goes on: packets were put "
+                        "after its end, so its feed opens again there%s (unmeasured model, #3588)\n",
+                ctx->fedPackets, counted,
                 sets > 0 ? ", and the SPS and PPS its stream gave go to the decoder again ahead "
                            "of the next unit"
                          : "");

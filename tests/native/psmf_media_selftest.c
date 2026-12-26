@@ -6093,30 +6093,42 @@ static int eof_drain(uint32_t avc) {
  * mode 3: a mid-movie short put, then sceMpegFlushAllStream.
  * mode 4: a mid-movie short put, then sceMpegQueryStreamOffset.
  * mode 5: a ring smaller than the movie; a put that meets the ring's end gets an error from the
- *         callback's second call, after the first call's packets went in. */
+ *         callback's second call, after the first call's packets went in.
+ * mode 6: as mode 1, but GetAvcAu finds nothing before the next put, so the feed has ended.
+ * mode 7: as mode 6, but the short put ends inside a program-stream packet, so it has not. */
 /* CHECK with the case's name in its message. */
 #define EF_CHECK(x, text) do { char ef_msg_[192]; snprintf(ef_msg_, sizeof ef_msg_, text, tag[mode]); \
                                 CHECK((x), ef_msg_); } while (0)
+static uint32_t av_split_picture_at(const uint8_t *ps, uint32_t n, int k);
+static void put_padding_packet(uint8_t *at, uint32_t len);
 static void test_mpeg_feed_end_without_stream_size(int mode) {
-    static const char *const tag[6] = {"no size", "short mid-movie", "with size", "flush forgets",
-                                       "new offset forgets", "error after a wrap"};
+    static const char *const tag[8] = {"no size", "short mid-movie", "with size", "flush forgets",
+                                       "new offset forgets", "error after a wrap", "short, then dry",
+                                       "short in a packet"};
     uint32_t size = 0;
     uint8_t *image = build_psmf_av(&size, AV_LAYOUT_SPLIT);
     if (!image) { CHECK(0, "mpeg-eof: the A/V container builds"); return; }
-    const uint32_t ps = size - 2048u;
+    /* Mode 6 runs short where a picture's pack begins: a padding packet fills the packet before it. */
+    const uint32_t movie = size - 2048u;
+    const uint32_t cut = mode == 6 ? av_split_picture_at(image + 2048u, movie, AV_PICTURES / 2) : 0u;
+    const uint32_t gap = cut % MPEG_PACKET_SIZE ? MPEG_PACKET_SIZE - cut % MPEG_PACKET_SIZE : 0u;
+    const uint32_t ps = movie + gap;
     const uint32_t packets = (ps + MPEG_PACKET_SIZE - 1u) / MPEG_PACKET_SIZE;
     const uint32_t pad = packets * MPEG_PACKET_SIZE - ps;
     /* The ring has room past the movie, as a guest's does, so the last put asks for more
      * packets than are left and the callback runs short. */
     const uint32_t ring_packets = mode == 5 ? 45u : packets + 32u;
     uint8_t *source = calloc(packets, MPEG_PACKET_SIZE);
-    if (!source || (pad && pad < 6u) || EF_RING_DATA + ring_packets * MPEG_PACKET_SIZE > EF_CALLBACK) {
+    if (!source || (pad && pad < 6u) || (gap && gap < 6u) || (mode == 6 && !cut) ||
+         EF_RING_DATA + ring_packets * MPEG_PACKET_SIZE > EF_CALLBACK) {
         CHECK(0, "mpeg-eof: the movie and its padding fit the fixture");
         free(source);
         free(image);
         return;
     }
-    memcpy(source, image + 2048u, ps);
+    memcpy(source, image + 2048u, cut);
+    if (gap) put_padding_packet(source + cut, gap);
+    memcpy(source + cut + gap, image + 2048u + cut, movie - cut);
     if (pad) {
         uint8_t *tail = source + ps;
         tail[0] = 0x00; tail[1] = 0x00; tail[2] = 0x01; tail[3] = 0xbe;
@@ -6126,7 +6138,7 @@ static void test_mpeg_feed_end_without_stream_size(int mode) {
     s_ef_source = source;
     s_ef_packets = packets;
     s_ef_next = 0u;
-    s_ef_short_at = mode && mode != 5 ? packets / 2u + 3u : 0u;
+    s_ef_short_at = mode == 6 ? (cut + gap) / MPEG_PACKET_SIZE : mode && mode != 5 ? packets / 2u + 3u : 0u;
     s_ef_error_armed = mode == 5;
     s_ef_error_seen = 0;
     MEM_W32(EF_CALLBACK, 0u);
@@ -6209,6 +6221,25 @@ static void test_mpeg_feed_end_without_stream_size(int mode) {
         free(source);
         free(image);
         return;
+    }
+    if (mode == 7) {
+        pictures += eof_drain(avc);
+        pictures += eof_drain(avc);
+        EF_CHECK(s_ef_next == s_ef_short_at && s_ef_next < packets && !ctx->streamEnded,
+                 "mpeg-eof (%s): a dry GetAvcAu does not end a feed inside a packet");
+        eof_put_until_short();
+    }
+    if (mode == 6) {
+        /* The end at the dry GetAvcAu is not the movie's: the reader was only slow. */
+        pictures += eof_drain(avc);
+        EF_CHECK(s_ef_next == s_ef_short_at && s_ef_next < packets && ctx->streamEnded,
+                 "mpeg-eof (%s): a dry GetAvcAu after a short put ends the feed");
+        s_mpeg_feed_reopen_reported = 0;
+        const uint32_t went_in = eof_put();
+        EF_CHECK(went_in == 8u && !ctx->streamEnded && !ctx->videoEnd && !ctx->h264DemuxFailed &&
+                     s_mpeg_feed_reopen_reported,
+                 "mpeg-eof (%s): packets put after that open the feed again");
+        eof_put_until_short();
     }
     if (mode == 1 || mode == 2) {
         EF_CHECK(s_ef_next == s_ef_short_at && s_ef_next < packets,
@@ -8421,6 +8452,8 @@ int main(int argc, char **argv) {
     test_mpeg_feed_end_without_stream_size(3);
     test_mpeg_feed_end_without_stream_size(4);
     test_mpeg_feed_end_without_stream_size(5);
+    test_mpeg_feed_end_without_stream_size(6);
+    test_mpeg_feed_end_without_stream_size(7);
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(0);
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(1);
     test_mpeg_empty_put_closes_a_feed_short_of_the_header(2);
