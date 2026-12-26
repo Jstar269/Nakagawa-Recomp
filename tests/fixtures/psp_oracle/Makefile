@@ -485,6 +485,12 @@ CASE_ID = 120
 # and sceRegCloseRegistry on a closed or forged handle.
 else ifeq ($(CASE),cpu-edges)
 CASE_ID = 209
+# 285 and 286: #6092's costs in CPU cycles at 222 and 333 MHz (probe_hle_issues.c): memory, latencies
+# and VFPU operations; then thread switches, a thread's life and real delays.
+else ifeq ($(CASE),cpu-costs)
+CASE_ID = 285
+else ifeq ($(CASE),thread-costs)
+CASE_ID = 286
 # 124: the module_start thread cell (probe_module_start.c): does the kernel delete the thread
 # that ran module_start, and free its stack, once module_start returns.
 else ifeq ($(CASE),module-start)
@@ -819,6 +825,9 @@ TARGET = $(BUILD_DIR)/intr_cause
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),cpu-edges)
 TARGET = $(BUILD_DIR)/cpu_edges
+OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
+else ifneq ($(filter cpu-costs thread-costs,$(CASE)),)
+TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),vfpu-funnel)
 TARGET = $(BUILD_DIR)/vfpu_funnel
@@ -1167,6 +1176,20 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library sceReg=0x92E41280,0xFA8A5739
 USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
 USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B
 USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library SystemCtrlForUser
+endif
+# The cost cases: kuKernelCall, the clock set and its two getters, the displayed buffer's getter for
+# cpu-costs, and from Kernel_Library the calls cpu-edges has; thread-costs suspends no interrupt.
+ifneq ($(filter cpu-costs thread-costs,$(CASE)),)
+LIBS += -lpspkubridge -lpsppower -lpspdisplay
+USER_MODE_IMPORT_GATE_ARGS += --exact-library KUBridge=0x9060F69D
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library InterruptManager --forbid-library SystemCtrlForUser --forbid-library sceReg
+endif
+ifeq ($(CASE),cpu-costs)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D406,0xBEA46419,0x15B6446B
+endif
+ifeq ($(CASE),thread-costs)
+USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0xBEA46419,0x15B6446B
 endif
 # hle_utility_imports.S declares the two system-parameter Get calls (the CRT's timezone
 # setup calls the Int one in every PRX) and, for hle-savedata-getsize (case 104) and
