@@ -15604,10 +15604,62 @@ static void vtc_psp(uint32_t *out) {
                                                                                 (1u << (8u * (k_vtc_tri_low[i] >> 12)));
     memcpy(out + 64u * 256u, out, 64u * 256u * 4u);
 }
+/* colour-modes (#6099): where a smooth colour is cut (ge_gpu.c psp_exact). A ramp from black to 127 over 256 pixels under a white
+ * texture and a texture function that doubles: cut, it has the 128 even greys; not cut, the odd ones between them too. Authentic
+ * is cut at every render scale, Enhanced at 1x. */
+static int coherence_run_colour_modes(void) {
+    const char *name = "colour-modes";
+    static const float px[4][2] = { { 0, 0 }, { 256, 0 }, { 0, 16 }, { 256, 16 } };
+    const int ace = g_ace_on;
+    GeState saved = *s_ge;
+    int ok = 1, greys[2] = { 0, 0 };
+    for (int enhanced = 0; ok && enhanced < 2; enhanced++) {
+        int seen[256] = { 0 }, odd = 0;
+        StpList l;
+        g_ace_on = enhanced;
+        s_tmpl_ok = 0;
+        coherence_reset_targets();
+        memset(SR_HOST(0x04000000u), 0, 512u * 16u * 4u);
+        sr_gpu_vram_dirty(0x04000000u, 512u * 16u * 4u);
+        memset(SR_HOST(0x08600000u), 0xFF, 64u * 4u);
+        sr_gpu_vram_dirty(0x08600000u, 64u * 4u);
+        for (uint32_t k = 0; k < 4u; k++) {
+            const uint32_t colour = k & 1u ? 0xFF7F7F7Fu : 0xFF000000u;
+            const float uv[2] = { 4.0f, 4.0f }, pos[3] = { px[k][0], px[k][1], 0.0f };
+            uint8_t *v = (uint8_t *)SR_HOST(0x08060000u + k * 24u);
+            memcpy(v, uv, 8); memcpy(v + 8, &colour, 4); memcpy(v + 12, pos, 12);
+        }
+        stp_begin(&l, 0x04000000u, 3u, 0);
+        stp_emit(&l, 0x24, 0); stp_emit(&l, 0x21, 0); stp_emit(&l, 0x27, 0); stp_emit(&l, 0x28, 0); stp_emit(&l, 0x50, 1);
+        stp_emit(&l, 0x1E, 1); stp_emit(&l, 0xA0, 0x600000u); stp_emit(&l, 0xA8, (0x08u << 16) | 8u); stp_emit(&l, 0xB8, 3u | 3u << 8);
+        stp_emit(&l, 0xC0, 0); stp_emit(&l, 0xC2, 0); stp_emit(&l, 0xC3, 3u); stp_emit(&l, 0xC6, 0); stp_emit(&l, 0xC7, 0x101u);
+        stp_emit(&l, 0xC8, 0); stp_emit(&l, 0xC9, 0x10000u); stp_emit(&l, 0xCB, 0);
+        stp_emit(&l, 0x12, 3u | (7u << 2) | (3u << 7) | (1u << 23));
+        stp_emit(&l, 0x01, 0x060000u); stp_emit(&l, 0x04, (4u << 16) | 4u);
+        stp_emit(&l, 0xC9, 0); stp_emit(&l, 0x50, 0); stp_emit(&l, 0x1E, 0);
+        stp_end(&l);
+        ok = ge_run_list(0x08040000u, 0) == 0 && hook_vram_read(0x04000000u, 512u * 16u * 4u);
+        for (uint32_t x = 0; x < 256u; x++) {
+            const uint32_t c = ((const uint32_t *)SR_HOST(0x04000000u))[8u * 512u + x] & 255u;
+            greys[enhanced] += !seen[c]++;
+            odd += c & 1u;
+        }
+        const int smooth = enhanced && s_scale > 1;
+        ok = ok && (smooth ? greys[enhanced] > 200 && odd > 100 : greys[enhanced] <= 128 && greys[enhanced] > 120 && !odd);
+        if (!ok) fprintf(stderr, "gpu coherence selftest [%s]: FAIL a doubled ramp in %s at %dx: %d greys, %d pixels of an odd one, want %s\n",
+                         name, enhanced ? "Enhanced" : "Authentic", s_scale, greys[enhanced], odd, smooth ? "a smooth ramp" : "a PSP's even greys");
+    }
+    g_ace_on = ace; s_tmpl_ok = 0;
+    coherence_reset_targets();
+    *s_ge = saved;
+    if (ok) printf("gpu coherence selftest: PASS %-22s scale=%d greys in a doubled ramp: Authentic %d, Enhanced %d\n", name, s_scale, greys[0], greys[1]);
+    return ok;
+}
+
 static int coherence_run_vertex_colour(void) {
     const char *name = "vertex-colour";
     if (s_scale != 1) {      /* the pixels read back lie half a device pixel off a PSP's centres */
-        printf("gpu coherence selftest: PASS %-22s scale=%d: nothing to compare with a PSP above 1x\n", name, s_scale);
+        printf("gpu coherence selftest: SKIP %-22s scale=%d (NOT_RUN): it compares with a PSP at 1x alone\n", name, s_scale);
         return 1;
     }
     static uint32_t px[2][256u * VTC_ROWS], psp[256u * VTC_ROWS];
@@ -22497,6 +22549,7 @@ static int coherence_selftest_cases(void) {
         if (strcmp(only, "rtt-scale-offset") == 0) return coherence_run_rtt_scale_at(1);
         if (strcmp(only, "rtt-edge") == 0) return coherence_run_rtt_edge();
         if (strcmp(only, "vertex-colour") == 0) return coherence_run_vertex_colour();
+        if (strcmp(only, "colour-modes") == 0) return coherence_run_colour_modes();
         if (strcmp(only, "rtt-palette") == 0) return coherence_run_rtt_palette();
         if (strcmp(only, "rtt-depth-alias") == 0) return coherence_run_rtt_depth_alias();
         if (strcmp(only, "rtt-vram-view") == 0) return coherence_run_rtt_vram_view();
@@ -22687,6 +22740,7 @@ static int coherence_selftest_cases(void) {
     if (!coherence_run_rtt_scale_at(1)) ok = 0;
     if (!coherence_run_rtt_edge()) ok = 0;
     if (!coherence_run_vertex_colour()) ok = 0;
+    if (!coherence_run_colour_modes()) ok = 0;
     if (!coherence_run_rtt_palette()) ok = 0;
     if (!coherence_run_rtt_depth_alias()) ok = 0;
     if (!coherence_run_rtt_1x_reads()) ok = 0;

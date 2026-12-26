@@ -20,11 +20,11 @@
     },
     {
       "embedded": "psp_frag.inc",
-      "embedded_sha256": "db508b9198a7cbaf5c38c0e0d148a5472f6ad0f8b0a7b754fc7fa2719446ae86",
+      "embedded_sha256": "ed281a65a0bdd52899fce9a56910ce9ab788f9df067d87bf49fbe73265fb808c",
       "source": "shaders/psp.frag",
-      "source_sha256": "faa7b88f70fd66e95be6810f8fa1c9480621b0289f1b7982abf36190049f2cd2",
-      "spirv_bytes": 63700,
-      "spirv_sha256": "50c24f8ccd4525ac240f35ac890d16746a6db54a61b94d5e4e583c46adac668d",
+      "source_sha256": "5b46997bfdfaf36d994739c6a57c66c6abe5107513af621bf3d80d244325d69a",
+      "spirv_bytes": 63896,
+      "spirv_sha256": "377c62e6a9b130fd9b62910b5c92703a6b6c0ea7161823ca5ed4a5c98c8ec43c",
       "stage": "frag"
     },
     {
@@ -32,11 +32,11 @@
         "SR_DST_INTERLOCK"
       ],
       "embedded": "psp_frag_rmw.inc",
-      "embedded_sha256": "fcf133fbf9fa7353bb29a53c5bfb59a7aa4ce91958dadbb8407605ad26693844",
+      "embedded_sha256": "82fa785da2fa2ea73a916836d408c34ac911b1bb303da11ab47621164100c3ea",
       "source": "shaders/psp.frag",
-      "source_sha256": "faa7b88f70fd66e95be6810f8fa1c9480621b0289f1b7982abf36190049f2cd2",
-      "spirv_bytes": 67272,
-      "spirv_sha256": "1168d5fe69b46cdcc83092e82d614de2bbcdc1484bd6b7a1e97538566d16b3d5",
+      "source_sha256": "5b46997bfdfaf36d994739c6a57c66c6abe5107513af621bf3d80d244325d69a",
+      "spirv_bytes": 67468,
+      "spirv_sha256": "8e1da736bc7d99fcdba12baf189aa41760ec8cfc306c2358fa1c458688af56f9",
       "stage": "frag"
     },
     {

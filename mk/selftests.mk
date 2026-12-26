@@ -1646,6 +1646,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 		if [ "$$cell" = ngef-no-shadow ]; then export SR_GPU_TEX_SHADOW_DISABLE=1; fi; \
 		$(GPU_COHERENCE_LEG) --authentic --scale 1 --case "$$cell" || exit $$?; \
 	done
+	$(GPU_COHERENCE_RUN) --scale 2 --case colour-modes
+	$(GPU_COHERENCE_RUN) --scale 4 --case colour-modes
 	$(GPU_COHERENCE_RUN) --scale 2 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 4 --case scaled-upload
 	$(GPU_COHERENCE_RUN) --scale 2 --case target-rekey

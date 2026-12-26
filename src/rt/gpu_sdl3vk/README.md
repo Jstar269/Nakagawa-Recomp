@@ -94,6 +94,9 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   `target-evict-source` cells check the pixels, and that no target is made and no wait retires an object;
   `fb-retire-full` replaces framebuffers until their list is full. The slot keeps its last depth surface
   for its framebuffers, but Ace smooth motion gets no depth for the new address until a draw there.
+- A smooth vertex colour is cut to whole steps, as `ge.c` and a PSP cut it, where `psp_exact(scale)` says so: in Authentic always, in
+  Enhanced at 1x. In Enhanced above 1x it is not cut, because a texture function that doubles the colour would show every other step
+  alone (`vertex-colour`, `colour-modes`).
 - Ordered dithering is reproduced: `psp.frag` adds the GE's 4x4 matrix (the `dith` push
   constant, enabled by flag bit 512) at the guest pixel position, after the shader blend and
   before the 16-bit store quantization, as `ge.c` does. Fixed-function

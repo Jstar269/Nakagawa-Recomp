@@ -103,7 +103,8 @@ layout(push_constant) uniform PC {
     vec4  texsize;  /* xy = tex dimensions, zw = texel offset (render-target sub-rect); a render
                        target's texture size rides in texenv.a and fogcol.a (main) */
     ivec4 dith;     /* 4x4 GE dither matrix, one row per component, 4 x s8 packed per int */
-    ivec4 bl;       /* x = blend srcf | dstf<<8 | eq<<16 | logic op<<24 | logic on<<28,
+    ivec4 bl;       /* x = blend srcf | dstf<<8 | eq<<16 | logic op<<24 | logic on<<28 | finer than a PSP<<29
+                       (ge_gpu.c psp_exact: Enhanced above 1x),
                        y = render scale (>= 1),
                        z = stencil test (32768: the constant stencil), w = stencil ops |
                        alpha write mask<<24 */
@@ -241,8 +242,10 @@ void main() {
     /* The vertex colour at this pixel, cut to whole steps as ge.c and a PSP cut it (PSP-GE-EXACT-006
      * gour-*): a colour that varies is never rounded up. Interpolation can land a colour that is whole
      * at every vertex a hair below it, so 1/8192 of a step is added first: less than the 0.00015 by
-     * which the closest measured colour misses a whole step. */
-    vec4 v = floor(v_color * 255.0 + vec4(1.0 / 8192.0));
+     * which the closest measured colour misses a whole step. Finer than a PSP: not cut, because a
+     * texture function that doubles the colour would show every other step alone. */
+    vec4 v = v_color * 255.0;
+    if (((pc.bl.x >> 29) & 1) == 0) v = floor(v + vec4(1.0 / 8192.0));
     vec4 col = v;
 
     if ((flags & 32) == 0) {

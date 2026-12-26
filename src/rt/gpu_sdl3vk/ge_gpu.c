@@ -3034,6 +3034,16 @@ static SnapRect pending_box(void) {
  * BL_LOGIC (psp.frag reads pc.bl.x >> 24). */
 #define BL_LOGIC (1u << 28)
 #define BL_LOGIC_SHIFT 24
+#define BL_FINER (1u << 29)   /* psp.frag may be finer than a PSP: not psp_exact */
+
+/* Are a picture's texels to be a PSP's own, step for step, at render scale `scale`? The one place that decides it. Authentic is as
+ * close to a PSP as it can be, at every scale. Enhanced is the same game looking better: exact at 1x, where the pixels are
+ * a PSP's, and above it as fine as the card filters. */
+static int psp_exact(int scale) { return !g_ace_on || scale <= 1; }
+static void pc_set_scale(PushPC *pc, int scale) {
+    pc->bl[1] = (int32_t)scale;                     /* guest-pixel dither keying at higher scales */
+    pc->bl[0] = (int32_t)(((uint32_t)pc->bl[0] & ~BL_FINER) | (psp_exact(scale) ? 0u : BL_FINER));
+}
 static int ge_logic_active(const GeState *g) {
 #if SR_GPU_LOGIC_MUTANT == 4
     return g->logic_op_enable && (g->logic_op & 15u) != 3u;    /* clear mode too */
@@ -4803,7 +4813,7 @@ static VkDescriptorSet twin_dset(const Batch *b) {
 /* The twin pass's push constants for batch `b`: the authentic ones with the picture options. */
 static void twin_pc(const Batch *b, PushPC *out) {
     *out = b->pc;
-    out->bl[1] = (int32_t)s_tscale;        /* guest-pixel dither keying at the twin's scale */
+    pc_set_scale(out, s_tscale);
     if (s_twin_color) {
         uint32_t cfg = (uint32_t)out->cfg[0];
         cfg &= ~((uint32_t)F_DITHER << 8);
@@ -8847,7 +8857,7 @@ static void build_state(int persp, int sprite, Batch *b) {
 #endif
         b->pc.bl[0] = (int32_t)((uint32_t)b->pc.bl[0] | BL_LOGIC | (op << BL_LOGIC_SHIFT));
     }
-    b->pc.bl[1] = (int32_t)s_scale;   /* guest-pixel dither keying at higher scales */
+    pc_set_scale(&b->pc, s_scale);
     if (stencil) {
         flags |= F_STENCIL;
         b->pc.bl[2] = (int32_t)(g->stencil_test & 0xFFFFFFu);
