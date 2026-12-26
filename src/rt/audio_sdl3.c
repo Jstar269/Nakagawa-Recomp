@@ -1807,8 +1807,28 @@ int sr_audio_pause_script_ready(void) {
 #ifdef SR_AUDIO_SELFTEST
 #include <assert.h>
 #include <math.h>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 static void set_test_env(const char *key, const char *value);
+
+/* A recording file of this run's own, removed if an older run left one. Its process id keeps another copy of the
+ * selftest from deleting or overwriting it (#5434). */
+static void test_wav_path(char path[512], const char *name) {
+    const char *dir = getenv("TEMP");
+    if (!dir || !*dir) dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = ".";
+#ifdef _WIN32
+    const long pid = (long)_getpid();
+#else
+    const long pid = (long)getpid();
+#endif
+    snprintf(path, 512, "%s/sr_audio_%s_selftest_%ld.wav", dir, name, pid);
+    remove(path);
+}
 
 static void test_reset(void) {
     sr_audio_cleanup();
@@ -2619,12 +2639,8 @@ static void test_dump_off_by_default(void) {
 /* With SR_AUDIODUMP set, the device mix is written as a valid WAV at the device rate, the
  * header matches the data, and a pushed tone appears in it. */
 static void test_dump_writes_wav(void) {
-    const char *dir = getenv("TEMP");
-    if (!dir || !*dir) dir = getenv("TMPDIR");
-    if (!dir || !*dir) dir = ".";
     char path[512];
-    snprintf(path, sizeof(path), "%s/sr_audio_dump_selftest.wav", dir);
-    remove(path);
+    test_wav_path(path, "dump");
     set_test_env("SR_AUDIODUMP", path);
     test_reset();
     SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
@@ -2673,12 +2689,8 @@ static void test_dump_writes_wav(void) {
  * finaliser does not read SR_AUDIOSTAT, so this holds whatever the host environment sets. The
  * close must finalise the header to every byte written, and a second close must change nothing. */
 static void test_dump_finish_without_stats(void) {
-    const char *dir = getenv("TEMP");
-    if (!dir || !*dir) dir = getenv("TMPDIR");
-    if (!dir || !*dir) dir = ".";
     char path[512];
-    snprintf(path, sizeof(path), "%s/sr_audio_dump_finish_selftest.wav", dir);
-    remove(path);
+    test_wav_path(path, "dump_finish");
     set_test_env("SR_AUDIODUMP", path);
     test_reset();
     SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);
@@ -2740,12 +2752,8 @@ static void test_dump_finish_without_stats(void) {
  * in a format the header does not describe, and after a failed write. The writer is driven
  * directly through the postmix callback SDL calls, with no device, so the counts are exact. */
 static void test_dump_counts_refused_blocks(void) {
-    const char *dir = getenv("TEMP");
-    if (!dir || !*dir) dir = getenv("TMPDIR");
-    if (!dir || !*dir) dir = ".";
     char path[512];
-    snprintf(path, sizeof(path), "%s/sr_audio_dump_drop_selftest.wav", dir);
-    remove(path);
+    test_wav_path(path, "dump_drop");
     test_reset();
     snprintf(s_dump_path, sizeof(s_dump_path), "%s", path);
     s_dump_file = fopen(path, "wb");
@@ -3183,12 +3191,8 @@ static void test_peak_limiter_keeps_a_hold_in_order(void) {
 }
 
 static void test_pause_fade_has_no_dumped_click(void) {
-    const char *dir = getenv("TEMP");
-    if (!dir || !*dir) dir = getenv("TMPDIR");
-    if (!dir || !*dir) dir = ".";
     char path[512];
-    snprintf(path, sizeof(path), "%s/sr_audio_pause_selftest.wav", dir);
-    remove(path);
+    test_wav_path(path, "pause");
 
     test_reset();
     SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE);

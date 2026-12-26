@@ -690,6 +690,42 @@ static void test_save_load_round_trip(void) {
     printf("[INPUT_PROFILE_TEST] Subtest 6 PASSED!\n");
 }
 
+#if defined(_WIN32) || defined(_WIN64)
+/* #5588: a write lost in the middle, with the last one succeeding, left an incomplete file in the
+ * good one's place. A lock on one byte near the end of the first 4 KiB refuses every whole buffer
+ * and lets the short last one through. */
+static void test_a_write_lost_in_the_middle_keeps_the_file(void) {
+    printf("[INPUT_PROFILE_TEST] A write lost in the middle keeps the old file...\n");
+    const char *path = SR_SELFTEST_BUILD_ROOT "/input_profile_lost_write_test.json";
+    const char *tmp = SR_SELFTEST_BUILD_ROOT "/input_profile_lost_write_test.json.tmp";
+    char diag[256];
+    static NkInputProfileFile doc, loaded;
+    nk_input_profile_file_init_default(&doc);
+    assert(nk_input_profile_file_set_title(&doc, "TEST80001", &doc.global, diag, sizeof(diag)) == NK_OK);
+    assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_OK);
+    FILE *f = fopen(path, "rb");
+    assert(f && fseek(f, 0, SEEK_END) == 0);
+    long size = ftell(f);
+    assert(fclose(f) == 0);
+    assert(size > 4096 && size % 4096 > 0 && size % 4096 < 4000);
+
+    HANDLE held = CreateFileA(tmp, GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    assert(held != INVALID_HANDLE_VALUE && LockFile(held, 4000, 0, 1, 0));
+    doc.global.trigger_threshold = 9999;
+    assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_ERROR_IO);
+    assert(strstr(diag, "failed to write temporary profile file"));
+    assert(UnlockFile(held, 4000, 0, 1, 0) && CloseHandle(held));
+
+    assert(!nk_platform_file_exists(tmp));
+    assert(nk_input_profile_file_load(&loaded, path, diag, sizeof(diag)) == NK_OK);
+    assert(loaded.title_count == 1 && loaded.global.trigger_threshold != 9999);
+    assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_OK);
+    remove(path);
+}
+#endif
+
 /* -----------------------------------------------------------------------------
  * Subtest 7: Per-Title Map, Selection, and Global Fallback
  * -------------------------------------------------------------------------- */
@@ -853,7 +889,7 @@ static void test_schema_one_migration(void) {
     size_t rb = fread(readback, 1, sizeof(readback) - 1, f);
     fclose(f);
     readback[rb] = '\0';
-    assert(strstr(readback, "\"schema_version\": 7") != NULL);
+    assert(strstr(readback, "\"schema_version\": 6") != NULL);
     assert(strstr(readback, "\"per_title\"") != NULL);
 
     NkInputProfileFile reloaded;
@@ -2508,7 +2544,7 @@ static void test_keyboard_bindings(void) {
     size_t rb = fread(readback, 1, sizeof(readback) - 1, f);
     fclose(f);
     readback[rb] = '\0';
-    assert(strstr(readback, "\"schema_version\": 7") != NULL);
+    assert(strstr(readback, "\"schema_version\": 6") != NULL);
     assert(strstr(readback, "\"keyboard_bindings\"") != NULL);
     assert(strstr(readback, "\"kp_2\"") != NULL);
 
@@ -2736,7 +2772,7 @@ static void test_stick_keys(void) {
     size_t rb = fread(readback, 1, sizeof(readback) - 1, f);
     fclose(f);
     readback[rb] = '\0';
-    assert(strstr(readback, "\"schema_version\": 7") != NULL);
+    assert(strstr(readback, "\"schema_version\": 6") != NULL);
     {
         /* psp_bindings also names "hold", so look from the keyboard list on. */
         const char *kb = strstr(readback, "\"keyboard_bindings\"");
@@ -3148,6 +3184,17 @@ static void versioned_profile_case(const char *fixture, int version, int title_c
         if (mouse_buttons) {
             assert(doc.global.psp_keys[NK_PSP_BTN_CROSS].secondary == NK_HOST_KEY_MOUSE_X1);
             assert(doc.title[0].psp_keys[NK_PSP_BTN_CROSS].secondary == NK_HOST_KEY_MOUSE_X2);
+            /* Only v0.0.4's file binds a stick direction with a threshold of its own. */
+            const NkBindingSource stick = strstr(fixture, "/v0.0.4/")
+                ? (NkBindingSource){NK_BINDING_HOST_AXIS_POS, NK_HOST_AXIS_RIGHTX, 20000}
+                : (NkBindingSource){NK_BINDING_NONE, 0, 0};
+            const NkBindingSource global = doc.global.psp_buttons[NK_PSP_BTN_SQUARE].secondary;
+            const NkBindingSource title = doc.title[0].psp_buttons[NK_PSP_BTN_SQUARE].secondary;
+            assert(global.type == stick.type && title.type == stick.type);
+            if (stick.type != NK_BINDING_NONE) {
+                assert(global.index == stick.index && global.threshold == stick.threshold);
+                assert(title.index == stick.index && title.threshold == stick.threshold);
+            }
         } else {
             assert(doc.global.psp_keys[NK_PSP_BTN_CROSS].secondary == NK_HOST_KEY_NONE);
             assert(doc.title[0].stick_keys[NK_PSP_STICK_RIGHT].primary == nk_host_key_from_name("o"));
@@ -3177,14 +3224,16 @@ static void versioned_profile_case(const char *fixture, int version, int title_c
 
     assert(versioned_bytes_equal(path, original, original_size));
     assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_OK);
-    if (version < NK_INPUT_PROFILE_SCHEMA_VERSION) {
+    /* No fixture turns the touch pad off, so each is written as schema 6 (#5727). */
+    if (version < NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION) {
         assert(versioned_bytes_equal(backup, original, original_size));
     } else {
         FILE *none = fopen(backup, "rb");
         assert(none == NULL);
     }
     char *saved = versioned_read(path);
-    snprintf(schema, sizeof(schema), "\"schema_version\": %d,", NK_INPUT_PROFILE_SCHEMA_VERSION);
+    snprintf(schema, sizeof(schema), "\"schema_version\": %d,",
+             NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION);
     assert(saved != NULL && strstr(saved, schema) != NULL);
     free(saved);
     assert(nk_input_profile_file_load(&reloaded, path, diag, sizeof(diag)) == NK_OK);
@@ -3330,10 +3379,10 @@ static void test_mouse_aim(void) {
     /* A schema 4 file cannot carry aim (an older build would ignore it), and one with no
      * aim loads with aiming off. */
     {
-        const char *at = strstr(saved, "\"schema_version\": 7");
+        const char *at = strstr(saved, "\"schema_version\": 6");
         assert(at != NULL);
         snprintf(text, sizeof(text), "%.*s\"schema_version\": 4%s", (int)(at - saved), saved,
-                 at + strlen("\"schema_version\": 7"));
+                 at + strlen("\"schema_version\": 6"));
         assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) !=
                NK_OK);
         assert(strstr(diag, "aim") != NULL);
@@ -3567,7 +3616,7 @@ static void test_mouse_buttons(void) {
     fclose(file);
     saved[size] = '\0';
     remove(path);
-    assert(strstr(saved, "\"schema_version\": 7") != NULL);
+    assert(strstr(saved, "\"schema_version\": 6") != NULL);
     assert(strstr(saved, "\"mouse:left\"") != NULL && strstr(saved, "\"mouse:x1\"") != NULL);
     assert(nk_input_profile_parse_json(&parsed, saved, size, diag, sizeof(diag)) == NK_OK);
     assert(memcmp(parsed.psp_keys, profile.psp_keys, sizeof(profile.psp_keys)) == 0);
@@ -3576,9 +3625,9 @@ static void test_mouse_buttons(void) {
     /* A schema 5 file cannot name a mouse button: a build that knows none would refuse the
      * whole profile, so the button only exists from the schema that writes it. */
     {
-        const char *at = strstr(saved, "\"schema_version\": 7");
+        const char *at = strstr(saved, "\"schema_version\": 6");
         snprintf(text, sizeof(text), "%.*s\"schema_version\": 5%s", (int)(at - saved), saved,
-                 at + strlen("\"schema_version\": 7"));
+                 at + strlen("\"schema_version\": 6"));
         assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) !=
                NK_OK);
         assert(strstr(diag, "cannot carry mouse buttons (introduced in 6)") != NULL);
@@ -3598,10 +3647,10 @@ static void test_mouse_buttons(void) {
         saved[size] = '\0';
         remove(path);
         assert(nk_input_profile_parse_json(&from_six, saved, size, diag, sizeof(diag)) == NK_OK);
-        const char *at = strstr(saved, "\"schema_version\": 7");
+        const char *at = strstr(saved, "\"schema_version\": 6");
         assert(at != NULL);
         snprintf(text, sizeof(text), "%.*s\"schema_version\": 5%s", (int)(at - saved), saved,
-                 at + strlen("\"schema_version\": 7"));
+                 at + strlen("\"schema_version\": 6"));
         assert(nk_input_profile_parse_json(&parsed, text, strlen(text), diag, sizeof(diag)) == NK_OK);
         assert(memcmp(parsed.psp_keys, from_six.psp_keys, sizeof(parsed.psp_keys)) == 0);
         assert(memcmp(parsed.stick_keys, from_six.stick_keys, sizeof(parsed.stick_keys)) == 0);
@@ -3668,6 +3717,26 @@ static void test_touch_pad_schema(void) {
            NK_ERROR_NEWER_SCHEMA);
     assert(found == NK_INPUT_PROFILE_TOUCH_PAD_SCHEMA_VERSION);
     assert(versioned_bytes_equal(path, saved, size));
+
+    /* #5727: the pad on again, or off for no disc, needs nothing of schema 7. The same file is
+     * written as schema 6, which v0.0.3 and v0.0.4 read, over the schema 7 one and with no
+     * backup, since nothing is lost. Failing before: every save wrote schema 7. */
+    static NkInputProfileFile doc;
+    char backup[560];
+    snprintf(backup, sizeof(backup), "%s.v7.bak", path);
+    remove(backup);
+    nk_input_profile_file_init_default(&doc);
+    assert(nk_input_profile_file_set_title(&doc, "TEST80001", &def, diag, sizeof(diag)) == NK_OK);
+    assert(nk_input_profile_file_needs_schema(&doc) == 6);
+    assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_OK);
+    assert(nk_user_data_file_version(path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 6);
+    assert(!nk_platform_file_exists(backup));
+    /* One disc's pad off is enough to need schema 7. */
+    assert(nk_input_profile_file_set_title(&doc, "TEST80001", &off, diag, sizeof(diag)) == NK_OK);
+    assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_OK);
+    assert(nk_user_data_file_version(path, NK_INPUT_PROFILE_MAX_FILE_BYTES) == 7);
+    snprintf(backup, sizeof(backup), "%s.v6.bak", path);
+    remove(backup);
     remove(path);
     printf("[INPUT_PROFILE_TEST] Subtest 20 PASSED!\n");
 }
@@ -3687,6 +3756,7 @@ static void test_versioned_profile_files(void) {
     versioned_profile_case("tests/fixtures/user_data/v0.0.1/input_profile.json", 3, 1);
     versioned_profile_case("tests/fixtures/user_data/v0.0.2/input_profile.json", 5, 1);
     versioned_profile_case("tests/fixtures/user_data/v0.0.3/input_profile.json", 6, 1);
+    versioned_profile_case("tests/fixtures/user_data/v0.0.4/input_profile.json", 6, 1);
 
     /* Schema 5 -> 6 on disk: a schema 5 profile (this writer's output with no mouse button,
      * labelled 5, the members a schema 5 player wrote) loads as the same mapping, and the
@@ -3707,7 +3777,7 @@ static void test_versioned_profile_files(void) {
         size_t text_size;
         char *text = versioned_read_contents(path, &text_size);
         assert(text != NULL);
-        char *version = strstr(text, "\"schema_version\": 7,");
+        char *version = strstr(text, "\"schema_version\": 6,");
         assert(version != NULL);
         version[strlen("\"schema_version\": ")] = '5';
         versioned_write_bytes(path, text, text_size);
@@ -3721,7 +3791,7 @@ static void test_versioned_profile_files(void) {
         assert(nk_input_profile_file_save(&doc, path, diag, sizeof(diag)) == NK_OK);
         assert(versioned_bytes_equal(backup, text, text_size));
         char *saved = versioned_read(path);
-        assert(saved != NULL && strstr(saved, "\"schema_version\": 7,") != NULL);
+        assert(saved != NULL && strstr(saved, "\"schema_version\": 6,") != NULL);
         assert(nk_input_profile_file_load(&reloaded, path, diag, sizeof(diag)) == NK_OK);
         assert(memcmp(&reloaded.global, &doc.global, sizeof(doc.global)) == 0);
         free(text);
@@ -3790,7 +3860,7 @@ static void test_versioned_profile_files(void) {
         assert(nk_input_profile_file_save(&doc, large_path, diag, sizeof(diag)) == NK_OK);
         assert(versioned_bytes_equal(large_backup, large, strlen(large)));
         char *replaced = versioned_read(large_path);
-        assert(replaced != NULL && strstr(replaced, "\"schema_version\": 7,") != NULL);
+        assert(replaced != NULL && strstr(replaced, "\"schema_version\": 6,") != NULL);
         free(replaced);
         free(large);
         remove(large_backup);
@@ -3923,6 +3993,34 @@ static void test_pad_selection(void) {
     assert(!nk_pad_event_is_stale(none.id, 0));
 }
 
+/* B held on the launcher's Controls page: once, after a second, and only from the pad that
+ * pressed it. */
+static void test_pad_hold(void) {
+    NkPadHold hold = {0};
+    assert(!nk_pad_hold_due(&hold, 3, 5000));
+    nk_pad_hold_press(&hold, 3, 5000);
+    assert(!nk_pad_hold_due(&hold, 3, 5000));
+    assert(!nk_pad_hold_due(&hold, 3, 5000 + NK_PAD_HOLD_MS - 1));
+    assert(nk_pad_hold_due(&hold, 3, 5000 + NK_PAD_HOLD_MS));
+    assert(!nk_pad_hold_due(&hold, 3, 5000 + 2 * NK_PAD_HOLD_MS));
+
+    /* Let go in time, and pressed again: the second starts afresh. */
+    nk_pad_hold_press(&hold, 3, 10000);
+    hold.down = false;
+    assert(!nk_pad_hold_due(&hold, 3, 10000 + NK_PAD_HOLD_MS));
+    nk_pad_hold_press(&hold, 3, 10900);
+    assert(!nk_pad_hold_due(&hold, 3, 10000 + NK_PAD_HOLD_MS));
+    assert(nk_pad_hold_due(&hold, 3, 10900 + NK_PAD_HOLD_MS));
+
+    /* The pad goes, or another takes over, while the button is down: no release comes. */
+    nk_pad_hold_press(&hold, 3, 20000);
+    assert(!nk_pad_hold_due(&hold, 0, 20500));
+    assert(!nk_pad_hold_due(&hold, 3, 20000 + NK_PAD_HOLD_MS));
+    nk_pad_hold_press(&hold, 3, 30000);
+    assert(!nk_pad_hold_due(&hold, 4, 30000 + NK_PAD_HOLD_MS));
+    assert(!hold.down);
+}
+
 int main(void) {
     /* Unbuffered: a failing case names itself on stdout, and the harness reads
      * that line even when the run aborts on the assert that follows. */
@@ -3933,6 +4031,7 @@ int main(void) {
     printf("=================================================================\n");
 
     test_pad_selection();
+    test_pad_hold();
     test_default_equals_current_mapping();
     test_deadzone_and_inversion_vectors();
     test_stick_byte_rounding_is_symmetric();
@@ -3940,6 +4039,9 @@ int main(void) {
     test_future_version_refused();
     test_conflict_detection();
     test_save_load_round_trip();
+#if defined(_WIN32) || defined(_WIN64)
+    test_a_write_lost_in_the_middle_keeps_the_file();
+#endif
     test_per_title_selection_and_fallback();
     test_schema_one_migration();
     test_per_title_fail_closed();

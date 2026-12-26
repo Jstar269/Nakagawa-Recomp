@@ -1,7 +1,7 @@
 # Nakagawa Recomp v0.0.4 Release Notes
 
-Status: CURRENT. These are the notes of the v0.0.4 release, **v0.0.4 - Pro Shop**; its release page names the
-exact commit.
+Status: HISTORICAL. These are the notes of **v0.0.4 - Pro Shop**, kept as released. Its release page names the
+exact commit. The current release is v0.1.0 ([notes](RELEASE_NOTES_v0.1.0.md)).
 Release scope: what landed on `main` after v0.0.3, listed below.
 Audience: players updating from v0.0.3 or an older release, or trying Nakagawa for the first time.
 Corrected 2026-12-10, after the release: three sentences now say no more than their evidence. Enhanced improvements
