@@ -41293,6 +41293,38 @@ static void test_alarm_idle_scheduler_advances_to_the_deadline(void) {
     sr_test_guest_fn_reset();
 }
 
+/* Turbo: an alarm falls due while the only thread is in a longer delay, and its handler wakes nobody. The
+ * run goes on to the delay's end; it used to stop there with 'no runnable threads left after time jump'. */
+static uint32_t s_alm_quiet_calls, s_alm_quiet_returned;
+static void alm_quiet_handler_fn(CpuState *cpu) {
+    s_alm_quiet_calls++;
+    cpu->r[2] = 3000u;   /* again and again, until the run ends */
+}
+static void alm_quiet_entry_fn(CpuState *cpu) {
+    CpuState sc;
+    memset(&sc, 0, sizeof sc);
+    sc.r[4] = 3000u;
+    sc.r[5] = ALM_IDLE_HANDLER;
+    (void)sr_syscall(&sc, NID_SCE_KERNEL_SET_ALARM);
+    cpu->r[4] = 20000u;
+    s_alm_quiet_returned = sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD) == 0u;
+    cpu->r[2] = 0u;
+}
+static void test_alarm_that_wakes_nobody_does_not_end_the_run(void) {
+    reset_fixture();
+    sr_hle_init();
+    sr_test_guest_fn_reset();
+    s_alm_quiet_calls = s_alm_quiet_returned = 0u;
+    sr_test_register_guest_fn(ALM_IDLE_ENTRY, alm_quiet_entry_fn);
+    sr_test_register_guest_fn(ALM_IDLE_HANDLER, alm_quiet_handler_fn);
+    g_worker_uid = SR_ROLE_UID_NONE;
+    memset(s_cpu, 0, sizeof(*s_cpu));
+    sched_run(ALM_IDLE_ENTRY, 0u, 0u);
+    expect(s_alm_quiet_returned == 1u, "idle: a delay ends although alarms that wake nobody came due before it");
+    expect(s_alm_quiet_calls >= 6u, "idle: each of those alarms was delivered");
+    sr_test_guest_fn_reset();
+}
+
 static volatile uint32_t s_delay_zero_worker_runs;
 static void delay_zero_worker_guest_fn(CpuState *cpu) {
     (void)cpu;
@@ -88459,6 +88491,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_alarm_delivery_order_matches_the_timer_order_probe();
     test_alarm_handler_runs_under_interrupt_context_rules();
     test_alarm_idle_scheduler_advances_to_the_deadline();
+    test_alarm_that_wakes_nobody_does_not_end_the_run();
     test_dmac_semantics();
     test_dmac_active_transfer_across_threads();
     test_dmac_copy_after_wait_reads_current_vram();

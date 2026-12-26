@@ -7451,6 +7451,7 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
             }
 
             if (!s_pace_on) {                     /* turbo: jump the clock over the wait */
+                const uint64_t jumped_from = s_vtime_us;
                 if (soonest == SCHED_WAIT_FOREVER && idle.vblank_can_wake) {
                     sched_turbo_advance_to_vblank();
                 } else if (soonest > s_vtime_us) {
@@ -7463,6 +7464,9 @@ int sched_run(uint32_t entry, uint32_t arglen, uint32_t argp) {
                     scheduler_vtimer_due())
                     scheduler_service_pending();
                 idx = pick_next();
+                /* The jump ended at the next deadline there is, and that was a timer's whose handler
+                 * readied nobody. The threads' own deadlines are still ahead: go on to the next one. */
+                if (idx < 0 && soonest != SCHED_WAIT_FOREVER && s_vtime_us > jumped_from) continue;
                 if (idx < 0) {
                     fprintf(stderr, "SCHED: no runnable threads left after time jump. Dumping thread states:\n");
                     sched_dump_threads();
