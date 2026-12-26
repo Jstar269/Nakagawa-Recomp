@@ -6143,6 +6143,39 @@ class NativePlayerUiTests(unittest.TestCase):
                             self.assertEqual(self.focus_trail(run)[-1], str(control))
                         self.assertEqual(run["frames"][-1][name], expected)  # type: ignore[index]
 
+    def test_a_download_button_waits_a_moment(self) -> None:
+        """Download on the Cheat database page and Download of a found update have the focus when
+        they appear, so a press counts only after their first second, from the mouse, a finger,
+        the keyboard or a controller. The build tools' question is in test_player_screens.c: it
+        asks on Windows only."""
+        def answers(control: int) -> dict[str, tuple[str, ...]]:
+            point = (f"MOUSE_ON={control}", "WAIT_MS=30")
+            return {"mouse": (*point, "MOUSE_DOWN", "WAIT_MS=30", "MOUSE_UP"),
+                    "touch": (*point, "TOUCH_DOWN", "WAIT_MS=30", "TOUCH_UP"),
+                    "keyboard": ("KEY_RETURN",), "controller": ("PAD_SOUTH",)}
+        for late in (False, True):
+            wait = (self.FINAL_WAIT,) if late else ()
+            for device, answer in answers(0x45B7).items():
+                with self.subTest("cheat database", device=device, late=late), \
+                        tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
+                    run = self.next_ui_run(
+                        "online-settings",
+                        (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
+                         *wait, *answer, "WAIT_MS=600"),
+                        env_extra=self.cheat_db_env(Path(tmp), b"synthetic\n"), **self.TALL)
+                    self.assertIn(str(0x45B7), self.focus_trail(run))
+                    self.assertEqual(self.screens(run)[-1][0],
+                                     "cheat_db_confirm" if late else "cheat_db")
+            for device, answer in answers(0x4523).items():
+                with self.subTest("a found update", device=device, late=late):
+                    run, steps, requests = self.update_run(
+                        "updates", ("WAIT_MS=200", "KEY_RETURN",
+                                    f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}",
+                                    "WAIT_LAID_OUT=5000", *wait, *answer, "WAIT_MS=600"), {})
+                    self.assertIn(str(0x4523), self.focus_trail(run))
+                    self.assertEqual(steps[0]["update"], "available")
+                    self.assertEqual(len(requests) > 1, late, requests)
+
     def test_mouse_on_refuses_a_control_outside_the_window(self) -> None:
         """#4832: MOUSE_ON refuses a laid-out control below the window, or behind the page's
         foot, until it is scrolled in."""
@@ -6221,7 +6254,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 ("WAIT_LAID_OUT=5000", "MOUSE_MOVE=640,300", "MOUSE_WHEEL=-8", "WAIT_MS=200",
                  "WAIT_LAID_OUT=5000", f"MOUSE_ON={0x45B6}", "WAIT_MS=60", "MOUSE_DOWN",
                  "WAIT_MS=60", "MOUSE_UP", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
-                 f"MOUSE_ON={0x45B7}", "WAIT_MS=60", "MOUSE_DOWN", "KEY_RETURN",
+                 f"MOUSE_ON={0x45B7}", self.FINAL_WAIT, "MOUSE_DOWN", "KEY_RETURN",
                  "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
                  f"MOUSE_ON={0x45B9}", "WAIT_MS=60", "MOUSE_UP", "WAIT_MS=600"),
                 env_extra=env,
@@ -9459,7 +9492,8 @@ class NativePlayerUiTests(unittest.TestCase):
                 + ("KEY_DOWN",) * ((8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS))
                 + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
             )
-            first_click = ("KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000")
+            first_click = (self.FINAL_WAIT, "KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000",
+                           "WAIT_LAID_OUT=5000")
             return_to_page = ("WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
 
             def request_urls(run: dict[str, object]) -> list[str]:
@@ -9557,7 +9591,7 @@ class NativePlayerUiTests(unittest.TestCase):
             + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
         )
         confirm_download = (
-            "KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
+            self.FINAL_WAIT, "KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000",
             "KEY_UP", "KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000",
         )
         with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
@@ -9645,7 +9679,7 @@ class NativePlayerUiTests(unittest.TestCase):
             run = self.next_ui_run(
                 "online-settings",
                 (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000",
-                 *self.news_click(0x45B7), "WAIT_VIEW=cheat_db_confirm,5000",
+                 self.FINAL_WAIT, *self.news_click(0x45B7), "WAIT_VIEW=cheat_db_confirm,5000",
                  *self.news_click(0x45B9), "WAIT_VIEW=cheat_db,5000", "WAIT_MS=200",
                  *self.news_click(0x45B8), f"PICK_FILE={folder / 'database.db'}",
                  "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000", "KEY_ESCAPE",
@@ -9662,7 +9696,7 @@ class NativePlayerUiTests(unittest.TestCase):
         as ever. Failing before: the answer or the file was dropped, and the page that came back
         had a Download and a Use my own file that did nothing."""
         log = {"developer_mode": True}
-        start = (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000", *self.news_click(0x45B7),
+        start = (*self.news_click(0x45B6), "WAIT_VIEW=cheat_db,5000", self.FINAL_WAIT, *self.news_click(0x45B7),
                  "WAIT_VIEW=cheat_db_busy,5000", "KEY_F12", "WAIT_VIEW=developer_log,5000",
                  "WAIT_MS=300", "KEY_F12")
         with tempfile.TemporaryDirectory(prefix=".cheat-db-", dir=ROOT) as tmp:
@@ -9707,7 +9741,7 @@ class NativePlayerUiTests(unittest.TestCase):
             return [said for said, _ in itertools.groupby(shown)]
 
         page = self.news_click(0x45B6)
-        start = (*page, "WAIT_VIEW=cheat_db,5000", *self.news_click(0x45B7),
+        start = (*page, "WAIT_VIEW=cheat_db,5000", self.FINAL_WAIT, *self.news_click(0x45B7),
                  "WAIT_VIEW=cheat_db_confirm,5000", *self.news_click(0x45B9),
                  "WAIT_VIEW=cheat_db_busy,5000", "WAIT_LAID_OUT=5000", "KEY_ESCAPE",
                  "WAIT_VIEW=online_settings,5000")
@@ -9740,7 +9774,7 @@ class NativePlayerUiTests(unittest.TestCase):
             run = self.next_ui_run(
                 "library",
                 (*self.OPEN_TITLE, *self.cheat_db_from_settings(), "WAIT_VIEW=cheat_db,5000",
-                 *self.news_click(0x45B7), "WAIT_VIEW=cheat_db_confirm,5000",
+                 self.FINAL_WAIT, *self.news_click(0x45B7), "WAIT_VIEW=cheat_db_confirm,5000",
                  *self.news_click(0x45B9), "WAIT_VIEW=cheat_db,5000",
                  "KEY_ESCAPE", "WAIT_VIEW=online_settings,5000", "KEY_ESCAPE",
                  "WAIT_VIEW=settings,5000", "KEY_ESCAPE", "WAIT_VIEW=library,5000", "WAIT_MS=300"),
@@ -10599,7 +10633,8 @@ class NativePlayerUiTests(unittest.TestCase):
     # CHECK FOR UPDATES, wait for the newer release, then Enter on its focused action
     # (Download, or the release page when Download is not offered).
     UPDATE_TO_DOWNLOAD = ("WAIT_MS=200", "KEY_RETURN",
-                          f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", "KEY_RETURN")
+                          f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", FINAL_WAIT,
+                          "KEY_RETURN")
 
     def update_run(self, view: str, events: tuple[str, ...], fixture: dict[str, bool] | None,
                    **kwargs: object) -> tuple[dict[str, object], list[dict[str, str]], list[str]]:
@@ -11070,7 +11105,7 @@ class NativePlayerUiTests(unittest.TestCase):
     # A refused download, then Check again, which has the focus.
     UPDATE_REFUSED_THEN_CHECKED = UPDATE_TO_DOWNLOAD + (
         f"WAIT_UPDATE=failed,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200", "KEY_RETURN",
-        f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", "WAIT_MS=200")
+        f"WAIT_UPDATE=available,{UPDATE_STEP_TIMEOUT_MS}", FINAL_WAIT)
 
     def test_a_refused_release_found_again_offers_no_release_page(self) -> None:
         """Check again finds the same release after each of the four refusals: Download has the

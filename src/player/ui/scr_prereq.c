@@ -83,7 +83,7 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
                             theme->warning);
             if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
                 if (nk_ui_button(ui, PLAYER_UI_ID_PREREQ_ACCEPT, NK_UI_STR(PREREQ_DOWNLOAD),
-                                 NK_UI_BUTTON_PRIMARY)) {
+                                 NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_FINAL)) {
                     result = action(PLAYER_UI_ACTION_PREREQ_ACCEPT, 0u, PLAYER_UI_PRIMARY_NONE);
                 }
                 if (nk_ui_button(ui, PLAYER_UI_ID_PREREQ_CANCEL, NK_UI_STR(PREREQ_CANCEL), 0u)) {

@@ -5869,7 +5869,8 @@ static void test_settings_pages(void) {
                                        PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES,
                                        PLAYER_UI_ID_SETTINGS_CONFIRM_RESET,
                                        PLAYER_UI_ID_SETTINGS_COVER_ART,
-                                       PLAYER_UI_ID_SETTINGS_NEWS};
+                                       PLAYER_UI_ID_SETTINGS_NEWS,
+                                       PLAYER_UI_ID_UPDATE_DOWNLOAD};
         bool final = false;
         const PlayerUiAction early = activate_flow_button(cases[i].id, cases[i].which);
         for (size_t w = 0u; w < sizeof(waits) / sizeof(waits[0]); ++w) final = final || cases[i].id == waits[w];
@@ -5882,8 +5883,14 @@ static void test_settings_pages(void) {
     }
     CHECK(activate_flow_button(PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE, FLOW_SETTINGS_REMOVE_FONTS).kind == PLAYER_UI_ACTION_NONE,
           "nor does Remove fonts");
-    CHECK(final_answers == 6u, "both resets, the build tools, the cache, cover art and news were tried");
+    CHECK(activate_flow_button(PLAYER_UI_ID_PREREQ_ACCEPT, FLOW_CONSENT).kind == PLAYER_UI_ACTION_NONE &&
+              activate_flow_button(PLAYER_UI_ID_PREREQ_CANCEL, FLOW_CONSENT).kind ==
+                  PLAYER_UI_ACTION_PREREQ_CANCEL,
+          "nor does Download in the build tools' question; Cancel answers at once");
+    CHECK(final_answers == 8u, "both resets, the build tools, the cache, cover art, news and an update were tried");
     g_press_early = false;
+    CHECK(activate_flow_button(PLAYER_UI_ID_PREREQ_ACCEPT, FLOW_CONSENT).kind == PLAYER_UI_ACTION_PREREQ_ACCEPT,
+          "after its moment, Download in the build tools' question downloads");
     /* The second question says what is lost, that it is final and what it frees; the box says
        what stays while it is off (#4318). */
     CHECK(flow_case_fits(FLOW_SETTINGS_FACTORY_DELETE, 960, 540, dump, sizeof(dump)) &&

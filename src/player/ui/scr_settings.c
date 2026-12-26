@@ -1022,7 +1022,7 @@ static void settings_updates(NkUi *ui, const PlayerUiSettingsModel *model, float
                 case PLAYER_UI_UPDATE_AVAILABLE:
                     if (model->update_can_download &&
                         nk_ui_button(ui, PLAYER_UI_ID_UPDATE_DOWNLOAD, NK_UI_STR(SETTINGS_DOWNLOAD),
-                                     NK_UI_BUTTON_PRIMARY)) {
+                                     NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_FINAL)) {
                         *result = settings_op(PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE);
                     }
                     if (!model->update_distrusted &&
@@ -3700,7 +3700,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
             } else if (!model->cheat_db_busy) {
                 if (model->cheat_db_download_available &&
                     nk_ui_button(ui, PLAYER_UI_ID_CHEAT_DB_DOWNLOAD, NK_UI_STR(SETTINGS_DOWNLOAD),
-                                 NK_UI_BUTTON_PRIMARY)) {
+                                 NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_FINAL)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_FETCH_CHEAT_DB_SOURCES);
                 }
                 if (nk_ui_button(ui, PLAYER_UI_ID_CHEAT_DB_IMPORT,
