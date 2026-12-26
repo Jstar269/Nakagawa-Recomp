@@ -5251,6 +5251,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 "PSP-HLE-ADHOCCTL-SWITCH-001",
                 # The 2026-10-16 acceptance-eligible PSP-3000 VMIR3 run.
                 "PSP-VRAM-MIRROR-001",
+                # The 2026-12-26 game-context run of e6af07f28 (#302, boot 416).
+                "PSP-MPEG-YCBCR-001",
                 # The 2026-11-02 game-context run of eded11ac.
                 "PSP-HLE-SAVEDATA-GETSIZE-001",
                 # The 2026-11-02 acceptance-eligible game-context hle-io-trunc run of 08934592f
@@ -24439,7 +24441,7 @@ class Record20261015Tests(unittest.TestCase):
             ("ge-raster-bounds", "PSP-GE-RASTER-002", "MEASURED"),
             ("ge-depth-round", "PSP-GE-RASTER-003", "MEASURED"),
             ("ge-depth-bounds", "PSP-GE-RASTER-004", "MEASURED"),
-            ("mpeg-ycbcr", "PSP-MPEG-YCBCR-001", "NOT_RUN"),
+            ("hle-mpeg-ycbcr", "PSP-MPEG-YCBCR-001", "MEASURED"),
             ("hle-io-trunc", "PSP-HLE-IO-TRUNC-001", "MEASURED"),
             ("safe-scalar", "PSP-SAFE-SCALAR-001", "MEASURED"),
             ("partition-place", "PSP-KERNEL-PARTITION-001", "MEASURED"),
@@ -24618,7 +24620,7 @@ class Record20261015Tests(unittest.TestCase):
             self.assertIn(term, stdio["measurement_note"])
         self.assertIn("- **PSP-3000 single-case run of `hle-std-handles` in the game context (2026-11-12 UTC)**",
                       self.doc)
-        # hle-utility-dialogs and mpeg-ycbcr were captured, not measured: neither envelope was eligible.
+        # hle-utility-dialogs was captured, not measured: no envelope was eligible.
         dialogs = self.rows["PSP-HLE-UTILITY-DIALOG-001"]
         self.assertEqual(dialogs["hardware_evidence"], "NOT_RUN")
         self.assertTrue(dialogs["risk"].startswith("POWER RISK"))
@@ -24628,9 +24630,12 @@ class Record20261015Tests(unittest.TestCase):
             self.assertIn(term, section)
         self.assertIn("(#psp-hle-utility-dialog-001-captures-2026-11-12)", self.doc)
         mpeg = self.rows["PSP-MPEG-YCBCR-001"]
-        self.assertEqual(mpeg["hardware_evidence"], "NOT_RUN")
+        # Case 151 never had an eligible run; case 262 asks the same and has one (boot 416).
+        self.assertEqual(mpeg["hardware_evidence"], "MEASURED")
+        self.assertEqual(mpeg["evidence_ref"], "docs/HARDWARE_ORACLE.md#psp-mpeg-ycbcr-001-capture-2026-12-26")
         self.assertIn("2026-11-12 boot 202", mpeg["evidence_note"])
         self.assertEqual(mpeg["diagnostic_case_ids"], ["mpeg-ycbcr", "hle-mpeg-ycbcr"])
+        self.assertRegex(self.doc, r"\| `mpeg-ycbcr` \| `PSP-MPEG-YCBCR-001` \| `NOT_RUN`")
 
     def test_the_std_handles_xmb_reread_names_the_launch_context(self) -> None:
         """#341, #2397: the 2026-11-17 XMB launch under ARK-5 5.2.0 read the close value of the
