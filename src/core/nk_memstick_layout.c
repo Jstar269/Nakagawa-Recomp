@@ -1828,15 +1828,16 @@ static bool unit_listable(const char *root, const char *relative) {
  * published); either may be NULL when it could not be named. Each path is measured by
  * nk_platform_path_exceeds_limit itself, which counts what this system's file APIs
  * count (UTF-16 units on Windows), so no deepest path is guessed here. Clears *fits
- * when one does not fit; returns false only when the unit cannot be read. */
+ * when one does not fit; returns false only when the unit cannot be read, or when `work` (NULL
+ * for none) was stopped. */
 static bool unit_tree_fits(const char *path, const char *relative, const char *unit_scratch,
-                           const char *target, bool *fits) {
+                           const char *target, bool *fits, UnitWork *work) {
     UnitEntries entries = {0};
     bool ok = unit_read_entries(path, &entries);
     for (size_t i = 0; ok && i < entries.count; ++i) {
         const UnitEntry *entry = &entries.items[i];
         char child[NK_MAX_PATH], below[NK_MAX_PATH];
-        ok = layout_join(path, entry->name, child) &&
+        ok = !(work && unit_work_stop(work)) && layout_join(path, entry->name, child) &&
              (relative[0] ? layout_join(relative, entry->name, below)
                           : nk_shared_text_copy(below, NK_MAX_PATH, entry->name,
                                                 NK_SHARED_TEXT_COPY_REQUIRE_FIT));
@@ -1847,7 +1848,7 @@ static bool unit_tree_fits(const char *path, const char *relative, const char *u
                                   : unit_fits(unit_scratch, below, false) &&
                                         unit_fits(target, below, false);
         }
-        if (entry->is_dir) ok = unit_tree_fits(child, below, unit_scratch, target, fits);
+        if (entry->is_dir) ok = unit_tree_fits(child, below, unit_scratch, target, fits, work);
     }
     unit_free_entries(&entries);
     return ok;
@@ -1900,7 +1901,8 @@ static NkMemstickCollisionResult unit_check_publish_lengths(const NkMemstickPath
     }
     /* An unreadable source is reported before any length; the walk is the same either way. */
     bool tree_fits = true;
-    if (!unit_tree_fits(source, "", named ? scratch : NULL, named ? target : NULL, &tree_fits))
+    if (!unit_tree_fits(source, "", named ? scratch : NULL, named ? target : NULL, &tree_fits,
+                        NULL))
         return NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
     /* The scratch folder and each folder above the destination are made in place; the
        deepest of those is the longest. */
@@ -4801,7 +4803,7 @@ static NkMemstickCollisionResult bring_check_lengths(const NkMemstickPaths *path
     if (!bring_is_published(paths, unit, work) &&
         (!plan_unit_source(paths, unit, source) ||
          !unit_tree_fits(source, "", named ? unit_scratch : NULL, named ? target : NULL,
-                         &tree_fits)))
+                         &tree_fits, work)))
         return NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE;
     if (!named || !unit_fits(directory, NULL, true) || !unit_fits(intent, NULL, false) ||
         !unit_fits(receipt, NULL, false) ||
@@ -4816,24 +4818,26 @@ static NkMemstickCollisionResult bring_check_lengths(const NkMemstickPaths *path
 typedef struct {
     const char *folder;
     uint64_t bytes;
+    UnitWork *work;
 } BringSize;
 
 /* The size of the files below `folder`: how much of the copy is left is all it is for, so a file
- * that cannot be asked counts as empty. */
+ * that cannot be asked counts as empty. Asks before each entry whether to go on. */
 static bool bring_add_size(const char *name, bool is_dir, void *opaque) {
     BringSize *size = opaque;
-    BringSize below = {NULL, 0u};
+    BringSize below = {NULL, 0u, size->work};
     char path[NK_MAX_PATH];
+    if (unit_work_stop(size->work)) return false;
     if (!layout_join(size->folder, name, path)) return true;
     below.folder = path;
     if (is_dir) (void)nk_platform_list_dir(path, bring_add_size, &below);
     else if (nk_platform_inspect_entry(path, &below.bytes) != NK_ENTRY_FILE) below.bytes = 0u;
     size->bytes += below.bytes;
-    return true;
+    return !size->work->stopped;
 }
 
-static uint64_t bring_size(const char *folder) {
-    BringSize size = {folder, 0u};
+static uint64_t bring_size(const char *folder, UnitWork *work) {
+    BringSize size = {folder, 0u, work};
     (void)nk_platform_list_dir(folder, bring_add_size, &size);
     return size.bytes;
 }
@@ -4860,7 +4864,7 @@ static NkMemstickCollisionResult bring_publish(const NkMemstickPaths *paths,
        its copy. */
     if (work->watch && plan_unit_source(paths, unit, from)) {
         work->done = 0u;
-        work->total = 4u * bring_size(from);
+        work->total = 4u * bring_size(from, work);
     }
     if (!plan_source_matches_watched(paths, unit, from, work))
         return NK_MEMSTICK_COLLISION_SOURCE_CHANGING;
@@ -4875,16 +4879,35 @@ static bool bring_left_nothing(const NkMemstickPaths *paths, const NkMemstickPla
            bring_child(parent, unit->name, false, target) && nk_platform_path_missing(target);
 }
 
+/* The folders of the stick's saves that are not there before a Bring In puts one in them. */
+typedef struct {
+    char psp[NK_MAX_PATH], savedata[NK_MAX_PATH];
+    bool no_psp, no_savedata;
+} BringFresh;
+
+static void bring_look_fresh(const NkMemstickPaths *paths, BringFresh *fresh) {
+    memset(fresh, 0, sizeof(*fresh));
+    fresh->no_psp = bring_child(paths->stick, "PSP", false, fresh->psp) &&
+                    nk_platform_path_missing(fresh->psp);
+    fresh->no_savedata = bring_child(fresh->psp, "SAVEDATA", false, fresh->savedata) &&
+                         nk_platform_path_missing(fresh->savedata);
+}
+
 /* After a Bring In that put nothing at its place, stopped or failed: take back its intent and the
  * folders it made for the copy, each only while it is empty. What cannot go is harmless: the next
  * one replaces the intent and uses the folders. */
 static void bring_undo(const NkMemstickPaths *paths, const char *slot, const char *directory,
-                       const char *intent, const NkMemstickPlanUnit *unit) {
+                       const char *intent, const NkMemstickPlanUnit *unit,
+                       const BringFresh *fresh) {
     char root[NK_MAX_PATH], named[NK_MAX_PATH], kept[NK_MAX_PATH];
     if (!nk_platform_path_missing(intent) && nk_remove_utf8(intent) == 0)
         (void)nk_platform_sync_dir(directory);
     if (nk_platform_remove_empty_dir(directory) && bring_directory_name(paths, slot, root, named))
         (void)nk_platform_remove_empty_dir(root);
+    if (unit->decision == NK_MEMSTICK_PLAN_STAGE) {
+        if (fresh->no_savedata) (void)nk_platform_remove_empty_dir(fresh->savedata);
+        if (fresh->no_psp) (void)nk_platform_remove_empty_dir(fresh->psp);
+    }
     if (unit->decision != NK_MEMSTICK_PLAN_KEEP || !bring_target_parent(paths, unit, false, kept))
         return;
     /* Kept copies/<slot>/Bring In/<generation>/PSP/SAVEDATA, from the inside out. */
@@ -4920,8 +4943,11 @@ static NkMemstickCollisionResult bring_apply(const NkMemstickPaths *paths, const
     if (!layout_join(directory, BRING_IN_INTENT, intent) ||
         !bring_receipt_path(directory, &current, receipt))
         return NK_MEMSTICK_COLLISION_PATH_TOO_LONG;
+    BringFresh fresh;
+    bring_look_fresh(paths, &fresh);
     if (!bring_directory(paths, slot, true, directory)) {
-        if (bring_left_nothing(paths, &current)) bring_undo(paths, slot, directory, intent, &current);
+        if (bring_left_nothing(paths, &current))
+            bring_undo(paths, slot, directory, intent, &current, &fresh);
         return NK_MEMSTICK_COLLISION_IO;
     }
     LayoutText record = bring_record(&current);
@@ -4929,7 +4955,9 @@ static NkMemstickCollisionResult bring_apply(const NkMemstickPaths *paths, const
     if (result == NK_MEMSTICK_COLLISION_COPIED) result = bring_publish(paths, &current, work);
     if (result != NK_MEMSTICK_COLLISION_COPIED) {
         if (work->stopped) result = NK_MEMSTICK_COLLISION_STOPPED;
-        if (bring_left_nothing(paths, &current)) bring_undo(paths, slot, directory, intent, &current);
+        /* The save that is already there (DEDUPLICATE) isn't this one's work either. */
+        if (current.decision == NK_MEMSTICK_PLAN_DEDUPLICATE || bring_left_nothing(paths, &current))
+            bring_undo(paths, slot, directory, intent, &current, &fresh);
     }
     if (result == NK_MEMSTICK_COLLISION_COPIED) result = move_write(directory, receipt, &record, false, false);
     free(record.bytes);

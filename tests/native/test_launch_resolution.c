@@ -6210,6 +6210,7 @@ typedef enum { BRING_STEP_STOP, BRING_STEP_CHANGE_SOURCE, BRING_STEP_TAKE_SOURCE
 typedef struct {
     BringStepAction action;
     unsigned at, calls;     /* acts on call number `at`, from 1 */
+    unsigned looking;       /* calls before the copy began */
     bool acted;
     uint64_t done, total;   /* as last told */
     bool backwards;
@@ -6221,6 +6222,7 @@ static bool bring_step(void *context, uint64_t done, uint64_t total) {
     if (total && (done < step->done || done > total)) step->backwards = true;
     step->done = total ? done : 0u;
     step->total = total;
+    if (!total) ++step->looking;
     assert(!(step->acted && step->action == BRING_STEP_STOP)); /* asked no more once it said no */
     if (++step->calls != step->at) return true;
     step->acted = true;
@@ -6244,25 +6246,37 @@ static void test_memstick_bring_in_whole_or_nothing(const char *base) {
     char big[40001];
     memset(big, 'b', sizeof(big) - 1u);
     big[sizeof(big) - 1u] = '\0';
-    for (int keep = 0; keep < 2; ++keep) {
+    /* A new save, one whose name the stick has, one that is already there, and a stick without PSP. */
+    enum { WHOLE_NEW, WHOLE_KEEP, WHOLE_SAME, WHOLE_NO_PSP, WHOLE_CASES };
+    static const char *const folders[WHOLE_CASES] = {"bring-whole", "bring-whole-keep",
+                                                     "bring-whole-same", "bring-whole-bare"};
+    static const NkMemstickPlanDecision decisions[WHOLE_CASES] = {
+        NK_MEMSTICK_PLAN_STAGE, NK_MEMSTICK_PLAN_KEEP, NK_MEMSTICK_PLAN_DEDUPLICATE,
+        NK_MEMSTICK_PLAN_STAGE};
+    for (int which = 0; which < WHOLE_CASES; ++which) {
+        const bool keep = which == WHOLE_KEEP, same = which == WHOLE_SAME;
         char root[NK_MAX_PATH], path[NK_MAX_PATH], unit[NK_MAX_PATH], whole[NK_MAX_PATH];
         NkMemstickPaths paths;
         NkMemstickLayout layout;
         NkMemstickPlanUnit offer;
         BringTree before;
         BringStep step;
-        memstick_fixture_path(root, base, keep ? "bring-whole-keep" : "bring-whole");
+        memstick_fixture_path(root, base, folders[which]);
         assert(nk_memstick_layout_paths(root, &paths));
-        memstick_fixture_path(unit, root, "TEST00001/PSP/SAVEDATA/A-SAVE");
-        memstick_fixture_path(path, unit, "PICS");
-        assert(nk_platform_mkdir_p(path));
-        memstick_fixture_path(path, unit, "DATA.BIN");
-        write_file_utf8(path, big);
-        memstick_fixture_path(path, unit, "PICS/ICON0.PNG");
-        write_file_utf8(path, big + 20000);
-        memstick_fixture_path(path, unit, "PARAM.SFO");
-        write_file_utf8(path, "metadata");
-        memstick_bring_test_write(root, NK_MEMSTICK_STICK_NAME, keep ? "A-SAVE" : "OTHER", "here", "HM00");
+        for (int side = same ? 1 : 0; side >= 0; --side) {
+            memstick_fixture_path(unit, root, side ? "Memory Stick/PSP/SAVEDATA/A-SAVE"
+                                                   : "TEST00001/PSP/SAVEDATA/A-SAVE");
+            memstick_fixture_path(path, unit, "PICS");
+            assert(nk_platform_mkdir_p(path));
+            memstick_fixture_path(path, unit, "DATA.BIN");
+            write_file_utf8(path, big);
+            memstick_fixture_path(path, unit, "PICS/ICON0.PNG");
+            write_file_utf8(path, big + 20000);
+            memstick_fixture_path(path, unit, "PARAM.SFO");
+            write_file_utf8(path, "metadata");
+        }
+        if (which == WHOLE_NO_PSP) assert(nk_platform_mkdir_p(paths.stick));
+        else memstick_bring_test_write(root, NK_MEMSTICK_STICK_NAME, keep ? "A-SAVE" : "OTHER", "here", "HM00");
         assert(nk_platform_mkdir_p(paths.migration));
         assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "test"));
         assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
@@ -6270,9 +6284,9 @@ static void test_memstick_bring_in_whole_or_nothing(const char *base) {
         size_t deepest;
         assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
         assert(!strcmp(offer.name, "A-SAVE") &&
-               offer.decision == (keep ? NK_MEMSTICK_PLAN_KEEP : NK_MEMSTICK_PLAN_STAGE));
-        if (!memstick_bring_in_fits(&paths, slot, "A-SAVE", "PICS/ICON0.PNG", keep != 0, &deepest)) {
-            memstick_bring_in_skip_leg("bring-whole", root, slot, &paths, &offer, deepest);
+               offer.decision == decisions[which]);
+        if (!memstick_bring_in_fits(&paths, slot, "A-SAVE", "PICS/ICON0.PNG", keep, &deepest)) {
+            memstick_bring_in_skip_leg(folders[which], root, slot, &paths, &offer, deepest);
             continue;
         }
         bring_tree_read(root, &before);
@@ -6289,7 +6303,11 @@ static void test_memstick_bring_in_whole_or_nothing(const char *base) {
         NkMemstickCollisionResult full = nk_memstick_savedata_bring_in(root, slot, &offer);
         assert(setrlimit(RLIMIT_FSIZE, &limit) == 0);
         (void)signal(SIGXFSZ, handler);
-        assert(full == NK_MEMSTICK_COLLISION_IO);
+        assert(full == (same ? NK_MEMSTICK_COLLISION_COPIED : NK_MEMSTICK_COLLISION_IO));
+        if (same) { /* nothing big to write: it only takes note of the save */
+            memstick_fixture_path(path, paths.migration, "bring-in");
+            assert(nk_platform_remove_tree(path, NULL));
+        }
         bring_tree_unchanged(root, &before);
 #endif
 
@@ -6317,14 +6335,15 @@ static void test_memstick_bring_in_whole_or_nothing(const char *base) {
                 bring_tree_unchanged(root, &before);
                 ++refused;
             }
-            assert(refused > 20u);
+            assert(refused > (same ? 4u : 20u));
             if (action != BRING_STEP_STOP) {
                 /* It ended whole with the old folder gone or changed after its last read. For the next
                    round the copy goes: this fixture's own stick, not the player's. */
                 assert(step.acted);
                 if (keep) assert(nk_platform_remove_tree(paths.kept_copies, NULL));
-                else {
-                    memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA/A-SAVE");
+                else if (!same) {
+                    memstick_fixture_path(path, paths.stick,
+                                          which == WHOLE_NO_PSP ? "PSP" : "PSP/SAVEDATA/A-SAVE");
                     assert(nk_platform_remove_tree(path, NULL));
                 }
                 memstick_fixture_path(path, paths.migration, "bring-in");
@@ -6332,7 +6351,7 @@ static void test_memstick_bring_in_whole_or_nothing(const char *base) {
                 bring_tree_unchanged(root, &before);
             }
         }
-        assert(!step.acted && step.total > 0u && step.done == step.total);
+        assert(!step.acted && (same ? step.total == 0u : step.total > 0u && step.done == step.total));
         bring_tree_free(&before);
         if (keep) {
             char generation[NK_MAX_PATH], name[NK_MAX_PATH] = "";
@@ -6353,6 +6372,42 @@ static void test_memstick_bring_in_whole_or_nothing(const char *base) {
         assert(nk_memstick_savedata_bring_in_offer(root, slot, &offer) == NK_MEMSTICK_COLLISION_COPIED);
         assert(!offer.name[0]);
     }
+}
+
+/* On a slow drive each question lets Cancel through: one for every file at least, in each of the
+ * four walks over the old save before the copy begins (its entries, its blocks, the lengths of the
+ * new paths, the sizes). */
+static void test_memstick_bring_in_asks_at_every_file(const char *base) {
+    puts("[LAUNCH_TEST] Bring In asks whether to stop at every file of a save with many");
+    enum { FILES = 60 };
+    char root[NK_MAX_PATH], unit[NK_MAX_PATH], path[NK_MAX_PATH], name[32];
+    NkMemstickPaths paths;
+    NkMemstickLayout layout;
+    NkMemstickPlanUnit offer;
+    BringStep step;
+    size_t deepest;
+    memstick_fixture_path(root, base, "bring-asks");
+    assert(nk_memstick_layout_paths(root, &paths));
+    memstick_fixture_path(unit, root, "TEST00001/PSP/SAVEDATA/MANY");
+    assert(nk_platform_mkdir_p(unit) && nk_platform_mkdir_p(paths.stick));
+    for (int i = 0; i < FILES; ++i) {
+        snprintf(name, sizeof(name), "PART%02d.BIN", i);
+        memstick_fixture_path(path, unit, name);
+        write_file_utf8(path, "x");
+    }
+    assert(nk_memstick_layout_init(&layout, NK_MEMSTICK_STATE_READY, "test"));
+    assert(nk_memstick_layout_write(root, &layout, NULL, 0u) == NK_MEMSTICK_LAYOUT_OK);
+    nk_memstick_layout_free(&layout);
+    assert(nk_memstick_savedata_bring_in_offer(root, "TEST00001", &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    if (!memstick_bring_in_fits(&paths, "TEST00001", "MANY", "PART00.BIN", false, &deepest)) {
+        memstick_bring_in_skip_leg("bring-asks", root, "TEST00001", &paths, &offer, deepest);
+        return;
+    }
+    memset(&step, 0, sizeof(step));
+    const NkMemstickBringWatch watch = {bring_step, &step};
+    assert(nk_memstick_savedata_bring_in_watched(root, "TEST00001", &offer, &watch) ==
+           NK_MEMSTICK_COLLISION_COPIED);
+    assert(step.looking >= 4u * FILES);
 }
 
 static void memstick_bring_in_at_length(const char *base, const char *name, size_t length,
@@ -10540,6 +10595,7 @@ int main(int argc, char **argv) {
     test_memstick_copies_keep_the_date(base);
     test_memstick_bring_in(base);
     test_memstick_bring_in_whole_or_nothing(base);
+    test_memstick_bring_in_asks_at_every_file(base);
     test_memstick_bring_in_supersedes_unpublished(base);
     test_memstick_bring_in_finishes_without_its_source(base);
     test_memstick_bring_in_names_a_too_long_path(base);
