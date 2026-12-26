@@ -45,8 +45,9 @@ ifeq ($(NK_TARGET_OS),android)
 # pinned SDL_ttf headers are needed to build with the text engine: the checkout that sits beside
 # SDL's (<deps>/SDL/include, <deps>/SDL_ttf/include; android/app/deps.cmake fetches both), or the
 # folder ANDROID_SDL3_TTF_INCLUDE names. Without them the run has no pause menu or dialog text.
-ANDROID_SDL3_TTF_INCLUDE ?= $(abspath $(ANDROID_SDL3_INCLUDE)/../../SDL_ttf/include)
-SDL3_TTF_AVAILABLE := $(if $(and $(wildcard $(ANDROID_SDL3_TTF_INCLUDE)/SDL3_ttf/SDL_ttf.h),$(wildcard $(ANDROID_SDL3_TTF_INCLUDE)/SDL3_ttf/SDL_textengine.h)),yes)
+# $(abspath) splits at a space too, so it gets the path with ? there, which no file name on Windows has.
+ANDROID_SDL3_TTF_INCLUDE ?= $(subst ?,$(nk_space),$(abspath $(subst $(nk_space),?,$(ANDROID_SDL3_INCLUDE)/../../SDL_ttf/include)))
+SDL3_TTF_AVAILABLE := $(if $(and $(call nk_file_there,$(ANDROID_SDL3_TTF_INCLUDE)/SDL3_ttf/SDL_ttf.h),$(call nk_file_there,$(ANDROID_SDL3_TTF_INCLUDE)/SDL3_ttf/SDL_textengine.h)),yes)
 SDL3_TTF_CFLAGS := -I"$(ANDROID_SDL3_TTF_INCLUDE)"
 SDL3_TTF_LIBS :=
 else ifeq ($(OS),Windows_NT)

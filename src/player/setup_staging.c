@@ -1236,7 +1236,7 @@ static bool stage_record_matches(const char *tree, const char *identity,
 
 /* Plain words for a failed extraction. The extractor's own technical detail
  * follows the sentence when it adds something. */
-const char *player_stage_extraction_text(NkHostKind host, NkResult result) {
+const char *player_stage_extraction_text(NkHostKind host, NkDeviceForm form, NkResult result) {
     switch (result) {
         case NK_ERROR_CANCELLED:
             return "[STAGE_CANCELLED] Setup was canceled before the game's files were in place, so nothing was added. Start setup again whenever you are ready.";
@@ -1255,8 +1255,8 @@ const char *player_stage_extraction_text(NkHostKind host, NkResult result) {
         case NK_ERROR_PERMISSION:
             return "[STAGE_PERMISSION] Permission was denied while writing the game's files. Check the permissions of Nakagawa's data folder, then try again.";
         case NK_ERROR_OUT_OF_MEMORY:
-            return host == NK_HOST_ANDROID ? NK_UI_STR(WIZARD_MEMORY_DEVICE)
-                                           : NK_UI_STR(WIZARD_MEMORY);
+            return nk_device_is_pc(host, form) ? NK_UI_STR(WIZARD_MEMORY)
+                                               : NK_UI_STR(WIZARD_MEMORY_DEVICE);
         default:
             return "[STAGE_FAILED] The game's files could not be set up. Try again; if it keeps happening, the details below say what stopped it.";
     }
@@ -1264,7 +1264,8 @@ const char *player_stage_extraction_text(NkHostKind host, NkResult result) {
 
 static void stage_title_extraction_message(NkResult result, const char *detail,
                                            char *message, size_t message_size) {
-    const char *sentence = player_stage_extraction_text(nk_platform_host_kind(), result);
+    const char *sentence = player_stage_extraction_text(nk_platform_host_kind(),
+                                                        nk_platform_device_form(), result);
     if (result != NK_ERROR_CANCELLED && detail && detail[0] && detail[0] != '[') {
         stage_title_message(message, message_size, "%s Details: %s", sentence, detail);
     } else {
@@ -1645,6 +1646,28 @@ static bool stage_import_refuse(char *error, size_t error_size, const char *mess
     return false;
 }
 
+/* A file over the import's limit: the import's own sentence, else one that names the limit from
+   max_bytes (#4872). */
+static bool stage_import_too_large(char *error, size_t error_size,
+                                   const PlayerStageImportOptions *options) {
+    const uint64_t max_bytes = options->max_bytes;
+    const uint64_t mb = 1024ULL * 1024ULL, gb = mb * 1024ULL;
+    char limit[32];
+    if (options->too_large) return stage_import_refuse(error, error_size, options->too_large);
+    /* A whole number reads as one: "2 GB", not "2.00 GB". */
+    if (max_bytes >= gb && max_bytes % gb == 0u) {
+        snprintf(limit, sizeof(limit), "%llu GB", (unsigned long long)(max_bytes / gb));
+    } else if (max_bytes >= mb && max_bytes % mb == 0u) {
+        snprintf(limit, sizeof(limit), "%llu MB", (unsigned long long)(max_bytes / mb));
+    } else {
+        nk_shared_format_size(limit, sizeof(limit), max_bytes);
+    }
+    if (error && error_size) {
+        snprintf(error, error_size, NK_UI_STR(ERROR_IMPORT_TOO_LARGE_FORMAT), limit);
+    }
+    return false;
+}
+
 static bool stage_import_document_filename(const char *uri, const char *display_name,
                                           const char *fallback_name, char *out_name,
                                           size_t out_size, char *error, size_t error_size) {
@@ -1850,6 +1873,7 @@ static bool stage_import_copy(PlayerStageReadFn read_fn, void *read_ctx,
     }
 
     const char *failure = NULL;
+    char too_large[160];
     uint64_t total = 0;
     NkSha256 written;
     nk_sha256_init(&written);
@@ -1861,7 +1885,8 @@ static bool stage_import_copy(PlayerStageReadFn read_fn, void *read_ctx,
         }
         if (got == 0) break;
         if ((uint64_t)got > options->max_bytes - total) {
-            failure = "The picked file is larger than the supported import limit.";
+            (void)stage_import_too_large(too_large, sizeof(too_large), options);
+            failure = too_large;
             break;
         }
         if (fwrite(buf, 1, (size_t)got, out) != (size_t)got) {
@@ -2173,7 +2198,7 @@ bool player_stage_import_stream_verified(PlayerStageReadFn read_fn, void *read_c
         return stage_import_refuse(error, error_size, "The picked file name or destination folder is invalid.");
     }
     if (options->expected_bytes >= 0 && (uint64_t)options->expected_bytes > options->max_bytes) {
-        return stage_import_refuse(error, error_size, "The picked file is larger than the supported import limit.");
+        return stage_import_too_large(error, error_size, options);
     }
 
     char final[NK_MAX_PATH], temp[NK_MAX_PATH], digest[NK_MAX_PATH], digest_temp[NK_MAX_PATH];

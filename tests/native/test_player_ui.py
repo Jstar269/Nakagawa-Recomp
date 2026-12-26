@@ -7005,6 +7005,43 @@ class NativePlayerUiTests(unittest.TestCase):
         said = self.achievements_lines(online, "settings")
         self.assertTrue(said and said[-1] == self.ACHIEVEMENTS_CHEATS_REASON, said)
 
+    def test_next_ui_achievements_reason_of_one_start_goes_with_it(self) -> None:
+        """#5729: signed in, a game that earns nothing with cheats on or with its 60 FPS game logic
+        is started and never comes up. Its reason is said meanwhile, and the account's line is back
+        after it. Failing before: the reason stayed on the row in Settings with no game running.
+        The reason of a game loaded elsewhere takes the same way (test_player_state.c)."""
+        steps = ("WAIT_MS=300", "KEY_F1", "WAIT_VIEW=settings,5000",
+                 *self.achievements_switch_steps(), "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
+                 "WAIT_VIEW=achievements_sign_in,5000", "WAIT_LAID_OUT=5000", "KEY_RETURN",
+                 "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN", "WAIT_MS=100", "KEY_DOWN",
+                 "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN",
+                 "WAIT_MS=200", "KEY_RETURN", "WAIT_VIEW=online_settings,10000",
+                 "KEY_ESCAPE", "WAIT_VIEW=settings,5000", "KEY_ESCAPE", "WAIT_VIEW=library,5000",
+                 "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",  # TEST00006's page
+                 "KEY_RETURN", "WAIT_VIEW=error,10000", "WAIT_MS=200",
+                 "KEY_ESCAPE", "WAIT_VIEW=library,5000", "KEY_F1", "WAIT_VIEW=settings,5000",
+                 *self.TO_ONLINE_PAGE, "WAIT_VIEW=online_settings,5000", "WAIT_MS=200")
+        cases: dict[str, dict[str, object]] = {
+            self.ACHIEVEMENTS_CHEATS_REASON: {"settings": {"cheats": True}},
+            self.ACHIEVEMENTS_TIMING_REASON: {
+                "ace_ready": True, "settings": {"title_play": {"TEST00006": {"mode": "ace"}}},
+                "enhancement_packages": {"TEST00006": "display-smoke-v1"}},
+        }
+        for reason, options in cases.items():
+            with self.subTest(reason=reason), \
+                    tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+                (Path(tmp) / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+                run = self.next_ui_run("ready", steps, post_build_ready=True, wait_background=True,
+                                       env_extra={"NK_UI_TEST_ACH_DIR": tmp}, **options)
+                self.assertEqual(self.achievements_statuses(run),
+                                 ["Sign in to connect.", "Signing in.", "Signed in.", reason, "Signed in."])
+                row = self.achievements_lines(run, "settings")
+                # Settings says that cheats are on for as long as they are.
+                cheats = reason == self.ACHIEVEMENTS_CHEATS_REASON
+                self.assertEqual(row[-1], reason if cheats else "Signed in.", row)
+                if not cheats:
+                    self.assertNotIn(reason, row)
+
     def test_next_ui_achievements_say_they_do_not_work_in_hot_shots_tennis_yet(self) -> None:
         """#5659: its title file loads the game at address 0, where a RetroAchievements condition
         does not find the game's memory. The page says so before the game starts, also with
@@ -12284,6 +12321,7 @@ class NativePlayerUiTests(unittest.TestCase):
     PACKAGE_READY = "1"
     PACKAGE_STARTING = "5"
     PACKAGE_RUNNING = "6"
+    PACKAGE_STOPPING = "7"
 
     # Open the ready title: its PLAY has focus (launcher review B6), so the next
     # Enter presses it.
@@ -13010,6 +13048,42 @@ class NativePlayerUiTests(unittest.TestCase):
 
     TITLE_ANDROID_FILE = str(0x2025)
 
+    def test_an_android_host_offers_no_build_on_any_page(self) -> None:
+        """#4922: the launcher's own models, built with the host set to Android, offer no build,
+        and this PC's do. Each page asks title_page_can_build_here itself, so a page that turned
+        the answer around fails here."""
+        def drawn(run: dict[str, object]) -> str:
+            pages = re.findall(r"\[PLAYER_UI_TEST\] page_text (.*)", str(run["stdout"]))
+            self.assertTrue(pages, run["stdout"])
+            return " ".join(pages[-1].split())
+
+        def title(run: dict[str, object]) -> tuple[str, str]:
+            frames = run["frames"]
+            assert isinstance(frames, list)
+            return frames[-1]["next_primary"], frames[-1]["next_primary_label"]
+
+        for android in (False, True):
+            env = {"NK_UI_TEST_PAGE_TEXT": "1", **({"NK_UI_TEST_ANDROID_HOST": "1"} if android else {})}
+            wait = ("WAIT_MS=300", "WAIT_LAID_OUT=5000")
+            with self.subTest(android=android, page="wizard"):
+                self.assertEqual("gets it ready to build and play" in drawn(
+                    self.next_ui_run("wizard", wait, env_extra=env)), not android)
+            with self.subTest(android=android, page="settings"):
+                self.assertEqual("BUILD TOOLS AND CACHE" in drawn(
+                    self.next_ui_run("settings", wait, env_extra=env)), not android)
+            with self.subTest(android=android, page="game found"):
+                self.assertEqual("then build it there to play" in drawn(
+                    self.next_ui_run("supported", wait, env_extra=env)), not android)
+            with self.subTest(android=android, page="library"):
+                run = self.next_ui_run("library", wait, library_titles=1, wait_background=True,
+                                       env_extra=env)
+                self.assertEqual(title(run), ("0", "disabled:") if android else ("2", "BUILD_GAME"))
+            with self.subTest(android=android, page="title"):
+                run = self.next_ui_run("library", (*wait, "KEY_RETURN", *wait), library_titles=1,
+                                       wait_background=True, env_extra=env)
+                self.assertEqual("BUILD GAME" in drawn(run), not android)
+                self.assertEqual("CHOOSE EXPORTED FILE" in drawn(run), android)
+
     def test_android_title_page_offers_choose_exported_file(self) -> None:
         """#4212: on an Android host a game with no package offers Choose exported file; the button
         takes the focus and opens the picker, and the file picked goes to the job, which here (a PC
@@ -13095,6 +13169,29 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn(self.TITLE_ANDROID_FILE, focus, "the button is next to PLAY")
         self.assertIn("pick_file answered", str(run["stdout"]), "the button asked for the picker")
         self.assertIn("ANDROID_FILE_FAILED", str(run["stderr"]), "the picked file went to the job")
+
+    def test_a_handheld_is_a_device_and_its_buttons_lead(self) -> None:
+        """#5109: on a Steam Deck (SteamDeck=1, which Steam sets) a game's page says "this device",
+        and with no input yet its prompts name the controller's buttons; a key goes back to the
+        keyboard's. Another PC reads as before.
+        Failing before: both said "this PC" and began with the keyboard's prompts."""
+        for deck, word in (("1", "device"), ("0", "PC")):
+            with self.subTest(steam_deck=deck):
+                with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                    session = Path(tmp) / "session.txt"
+                    session.write_bytes(b"")
+                    run = self.run_player(
+                        "ready", ("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=500", "WAIT_LAID_OUT=5000"),
+                        post_build_ready=True, wait_background=True, timeout=120.0,
+                        env_extra={"SteamDeck": deck, "NK_UI_TEST_GAME_EVENTS": str(session),
+                                   "NK_UI_TEST_PAGE_TEXT": "1"})
+                output = str(run["stdout"])
+                draws = [" ".join(line.split())
+                         for line in re.findall(r"title_draw running=\d (.*)", output)]
+                self.assertIn(f"Built for this {word} and ready to play.", draws[-1])
+                self.assertIn("KEYBOARD AND MOUSE", draws[-1], "the key pressed decides the prompts")
+                first = re.findall(r"page_text (.*)", output)[0]
+                self.assertEqual("XBOX-STYLE CONTROLLER" in first, deck == "1", first)
 
     def test_android_title_page_follows_a_developer_mode_change(self) -> None:
         """#5509: Developer mode turned on in Settings shows the import folder's path when the
@@ -14646,6 +14743,8 @@ class NativePlayerUiTests(unittest.TestCase):
         cases = {
             "TEST00006": ("STOP_GAME", self.PACKAGE_RUNNING),
             "starting:TEST00006": ("STOP_GAME", self.PACKAGE_STARTING),
+            # #5952: stopped, but its program has not ended yet.
+            "stopping:TEST00006": ("disabled:ENDING…", self.PACKAGE_STOPPING),
         }
         for running, (label, state) in cases.items():
             with self.subTest(running=running):
@@ -14655,6 +14754,13 @@ class NativePlayerUiTests(unittest.TestCase):
                 self.assertEqual(last["next_primary_label"], label)
                 self.assertEqual(last["next_package"], state)
                 self.assertNotIn("boundary", last["next_expect"])
+        # Its library badge too, and it is not said to be starting although no window came.
+        run = self.run_player(
+            "ready", ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "CLOSE"),
+            post_build_ready=True, wait_background=True,
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "stopping:TEST00006"})
+        self.assertIn("status=Ending", re.findall(r"next_ui_library_status index=\d+ (status=[^\r\n]+)",
+                                                  str(run["stdout"])))
         # Another game running leaves this title's package card alone.
         other = self.title_frame_with_a_game_running("TEST00001")
         self.assertEqual(other["next_package"], self.PACKAGE_READY)
@@ -14770,6 +14876,10 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("Nakagawa Test Program is still running. Quitting closes it, and anything "
                       "since the game's last save is lost.", drawn(run))
         run, _, _ = self.leave_run("PAD_EAST", "WAIT_MS=100")
+        self.assertNotIn("is still running", drawn(run))
+        # #5952: a game already stopped was answered for, although its program still ends.
+        run, _, _ = self.leave_run("PAD_EAST", "WAIT_MS=100",
+                                   env_extra={"NK_UI_TEST_GAME_RUNNING": "stopping:TEST00005"})
         self.assertNotIn("is still running", drawn(run))
 
     def test_back_in_the_find_box_closes_only_its_keyboard(self) -> None:
@@ -15001,6 +15111,22 @@ class NativePlayerUiTests(unittest.TestCase):
         # The game stopped from the question, which then closed.
         self.assertEqual(steps[stopped[0] - 1][0], self.STOP_ROUTE)
         self.assertEqual(steps[stopped[0]][0], "2")
+
+    def test_the_stop_question_closes_once_the_game_is_stopped(self) -> None:
+        """#5952: a stop from elsewhere (the start limit) leaves nothing to ask, although the
+        game's program still ends and counts as running."""
+        run = self.run_player(
+            "ready",
+            ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300",
+             "GAME_STOPPING", "WAIT_MS=300", "CLOSE"),
+            post_build_ready=True, wait_background=True,
+            env_extra={"NK_UI_TEST_GAME_RUNNING": "TEST00006"})
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        routes = [frame["next_route"] for frame in frames]
+        self.assertIn(self.STOP_ROUTE, routes)
+        self.assertEqual((routes[-1], frames[-1]["game_running"], frames[-1]["next_package"]),
+                         (self.TITLE_VIEW[1], "1", self.PACKAGE_STOPPING))
 
     def game_exit_steps(self, exit_code: int,
                         before_exit: tuple[str, ...] = ()) -> list[tuple[str, str, str, str, str]]:

@@ -1078,6 +1078,20 @@ def _compiler_query(executable: str, argument: str, env: Mapping[str, str]) -> s
     return answer if completed.returncode == 0 and answer else None
 
 
+def _compiler_version(executable: str, env: Mapping[str, str]) -> str | None:
+    """The version a compiler gives itself, or None if it gives none.
+
+    Clang has no ``-dumpfullversion``. The first line of its ``--version`` names the exact
+    build, which matters for the Android NDK: the small script that starts its Clang is the
+    same file in every NDK (#5956). The later lines name folders, so they are left out.
+    """
+    version = _compiler_query(executable, "-dumpfullversion", env)
+    if version is None:
+        report = _compiler_query(executable, "--version", env)
+        version = report.splitlines()[0].strip() if report else None
+    return version
+
+
 def _compiler_program(executable: str, program: str, env: Mapping[str, str]) -> str | None:
     """``name:sha256`` of the program the driver runs for ``program``, or None if unavailable.
 
@@ -1103,7 +1117,7 @@ def compiler_identity(
     """The C toolchain a package is compiled with, as one cache-key string.
 
     ``<driver>:<sha256>`` names the driver file, then its version
-    (``-dumpfullversion``) and the content hash of each of COMPILER_PROGRAMS it runs,
+    (:func:`_compiler_version`) and the content hash of each of COMPILER_PROGRAMS it runs,
     separated by ``|``. Paths are left out, so moving an unchanged toolchain keeps the
     key, while replacing any one of its programs changes it and recompiles the native
     package (generated C is reused).
@@ -1116,7 +1130,7 @@ def compiler_identity(
     path = Path(executable)
     if not path.is_file():
         return f"{selected}:unavailable"
-    version = _compiler_query(executable, "-dumpfullversion", env) or "unavailable"
+    version = _compiler_version(executable, env) or "unavailable"
     parts = [f"{path.name}:{sha256_file(path)}", f"version={version}"]
     parts.extend(_compiler_program(executable, program, env) or f"{program}:unavailable"
                  for program in COMPILER_PROGRAMS)
