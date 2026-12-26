@@ -2031,6 +2031,7 @@ typedef struct {
     const char *bring_in_question; /* the question with the save's date (#4585), or NULL */
     const char *bring_in_note;  /* where the offered save will go */
     const char *bring_in_problem; /* why an older save could not be inspected */
+    bool reading;               /* the list is not read yet: nothing is said of the saves */
     const char *copy_name;      /* COPYING: the save or the backup's date, or empty */
     int copy_percent;           /* COPYING: how much of the copy is done, or -1 before it begins */
     bool copy_stopping;         /* COPYING: Cancel was chosen */
@@ -2456,8 +2457,9 @@ void player_ui_nk_update_older_saves(PlayerUiNk *player, PlayerApp *app);
    writes or moves saves, starts a game, or closes. A later loop looks again from the start.
    NULL player is a no-op. */
 void player_ui_nk_stop_older_saves(PlayerUiNk *player);
-/* Once per loop: the Saves page's look for a save to bring in (#6085) starts when the page has no
-   answer yet, is stopped when the page was left, and shows its offer when it ends. */
+/* Once per loop: what the Saves page reads, its list (#6100) and then a save to bring in (#6085),
+   starts when the page has no answer yet, is stopped when the page was left, and is shown when it
+   is there. */
 void player_ui_nk_update_saves_look(PlayerUiNk *player, PlayerApp *app);
 /* Once per loop: a Bring in, Back up, Restore or Add a save that ended on its worker is shown on the
    Saves page, or in the library's notice when that page was left. */

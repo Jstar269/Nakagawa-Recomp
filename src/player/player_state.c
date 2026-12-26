@@ -13752,15 +13752,26 @@ static void player_saves_measured_file(uint64_t bytes, uint32_t walks, bool ever
     *(uint64_t *)ctx += bytes;
 }
 
-bool player_app_measure_saves(const char *folder, uint64_t *bytes) {
+static bool player_saves_tally_stop(void *ctx);
+
+/* player_app_measure_saves that asks the watch of `app` (NULL for none) at each file. */
+static bool player_saves_measure(const PlayerApp *app, const char *folder, uint64_t *bytes) {
     NkTreeTally tally;
     if (!bytes) return false;
     *bytes = 0u;
     memset(&tally, 0, sizeof(tally));
+    if (app && app->saves_watch) {
+        tally.stop = player_saves_tally_stop;
+        tally.stop_ctx = app->saves_watch;
+    }
     bool whole = nk_platform_tree_tally(&tally, folder, NULL, 0u) && tally.unsized == 0u;
     nk_platform_tree_tally_files(&tally, player_saves_measured_file, bytes);
     nk_platform_tree_tally_free(&tally);
     return whole;
+}
+
+bool player_app_measure_saves(const char *folder, uint64_t *bytes) {
+    return player_saves_measure(NULL, folder, bytes);
 }
 
 bool player_app_save_backup_folder(const GameRecord *game, char *out, size_t out_size) {
@@ -13802,14 +13813,17 @@ bool player_app_bring_in_look_begin(const PlayerApp *app, int game_index, Player
     if (!app || game_index < 0 || game_index >= app->game_count ||
         !player_removal_disc_id_ok(app->games[game_index].disc_id))
         return false;
-    look->found.result = NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
-    if (!nk_platform_get_path(NK_PATH_SAVES, look->saves, sizeof(look->saves))) return false;
     snprintf(look->disc_id, sizeof(look->disc_id), "%s", app->games[game_index].disc_id);
     return true;
 }
 
 void player_bring_in_look_run(PlayerBringInLook *look) {
-    if (look) (void)nk_memstick_bring_in_look(look->saves, look->disc_id, &look->watch, &look->found);
+    char saves[NK_MAX_PATH];
+    if (!look) return;
+    if (!nk_platform_get_path(NK_PATH_SAVES, saves, sizeof(saves)))
+        look->found.result = NK_MEMSTICK_COLLISION_LAYOUT_BLOCKED;
+    else
+        (void)nk_memstick_bring_in_look(saves, look->disc_id, &look->watch, &look->found);
 }
 
 NkMemstickCollisionResult player_app_bring_in_begin(PlayerApp *app, int game_index,
@@ -14101,8 +14115,7 @@ static bool player_saves_free_path(char *out, size_t out_size, const char *base,
 
 /* Whether the work on the saves goes on, after `bytes` more were read: always, where nobody
    watches it. */
-static bool player_saves_go_on(PlayerApp *app, uint64_t bytes) {
-    PlayerSavesWatch *watch = app ? app->saves_watch : NULL;
+static bool player_saves_watch_goes_on(PlayerSavesWatch *watch, uint64_t bytes) {
     if (!watch) return true;
     watch->done += bytes;
     if (!watch->committed && !watch->stopped && watch->step) {
@@ -14110,6 +14123,10 @@ static bool player_saves_go_on(PlayerApp *app, uint64_t bytes) {
         watch->stopped = !watch->step(watch->context, done, watch->total);
     }
     return !watch->stopped;
+}
+
+static bool player_saves_go_on(const PlayerApp *app, uint64_t bytes) {
+    return player_saves_watch_goes_on(app ? app->saves_watch : NULL, bytes);
 }
 
 /* The last question, before the first change that has to be finished. */
@@ -14124,7 +14141,7 @@ static bool player_saves_zip_step(void *ctx, uint64_t bytes) {
 }
 
 static bool player_saves_tally_stop(void *ctx) {
-    return !player_saves_go_on((PlayerApp *)ctx, 0u);
+    return !player_saves_watch_goes_on((PlayerSavesWatch *)ctx, 0u);
 }
 
 /* From here on the watch counts towards `total` bytes. */
@@ -14158,15 +14175,8 @@ static void player_saves_refused(PlayerApp *app, const char *unfinished, const c
 /* The size of a folder, for how much of the work is left; 0 where nobody watches it. A part that
    cannot be read counts as nothing: the copy finds it too. */
 static uint64_t player_saves_size(PlayerApp *app, const char *folder) {
-    NkTreeTally tally;
     uint64_t bytes = 0u;
-    if (!app || !app->saves_watch) return 0u;
-    memset(&tally, 0, sizeof(tally));
-    tally.stop = player_saves_tally_stop;
-    tally.stop_ctx = app;
-    (void)nk_platform_tree_tally(&tally, folder, NULL, 0u);
-    nk_platform_tree_tally_files(&tally, player_saves_measured_file, &bytes);
-    nk_platform_tree_tally_free(&tally);
+    if (app && app->saves_watch) (void)player_saves_measure(app, folder, &bytes);
     return bytes;
 }
 
@@ -15499,12 +15509,12 @@ static const NkMemstickOwnedUnit *player_stick_find(const NkMemstickOwnedUnit *u
 }
 
 /* The unit's size; *unread is set when a part of it could not be read. */
-static uint64_t player_stick_unit_bytes(const char *stick, const NkMemstickOwnedUnit *unit,
-                                        bool *unread) {
+static uint64_t player_stick_unit_bytes(const PlayerApp *app, const char *stick,
+                                        const NkMemstickOwnedUnit *unit, bool *unread) {
     char host[NK_MAX_PATH * 2];
     uint64_t bytes = 0u;
     if (!player_stick_join(stick, unit->path, host, sizeof(host)) ||
-        !player_app_measure_saves(host, &bytes)) *unread = true;
+        !player_saves_measure(app, host, &bytes)) *unread = true;
     return bytes;
 }
 
@@ -17461,7 +17471,7 @@ static size_t player_list_save_units(const PlayerApp *app, int game_index, Playe
     }
     for (size_t i = 0; i < stick.units.unit_count; ++i) {
         const NkMemstickOwnedUnit *unit = &stick.units.units[i];
-        uint64_t bytes = sizes ? player_stick_unit_bytes(stick.paths.stick, unit,
+        uint64_t bytes = sizes ? player_stick_unit_bytes(app, stick.paths.stick, unit,
                                                          &summary->part_unread) : 0u;
         bool shared = unit->owner == NK_MEMSTICK_OWNER_SHARED;
         summary->bytes += bytes;
@@ -18519,6 +18529,48 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
 
 /* ---- Back up, Restore and Add a save on a worker (#6086; player_state.h) ---- */
 
+/* A worker's copy whose log holds only what the work adds, and whose list of refused saves is its own. */
+static PlayerApp *player_app_saves_copy(const PlayerApp *app) {
+    PlayerApp *copy = player_app_worker_copy(app);
+    if (!copy) return NULL;
+    memset(&copy->dev_log, 0, sizeof(copy->dev_log));
+    copy->save_noted = NULL;
+    if (app->save_noted_count > 0u) {
+        const size_t size = app->save_noted_count * sizeof(app->save_noted[0]);
+        copy->save_noted = malloc(size);
+        if (!copy->save_noted) {
+            free(copy);
+            return NULL;
+        }
+        memcpy(copy->save_noted, app->save_noted, size);
+    }
+    return copy;
+}
+
+/* What the worker noted for the app: its log lines and the refused saves that are settled. */
+static void player_app_saves_fold(PlayerApp *app, PlayerApp *copy) {
+    for (size_t i = 0u; i < player_dev_log_count(copy); ++i)
+        player_dev_log_put(app, player_dev_log_line(copy, i));
+    memcpy(app->saves_left_out, copy->saves_left_out, sizeof(app->saves_left_out));
+    memcpy(app->refused_saves, copy->refused_saves, sizeof(app->refused_saves));
+    app->refused_save_count = copy->refused_save_count;
+    if (app->save_refused_notice[0]) { /* else it was closed meanwhile */
+        free(app->save_noted);
+        app->save_noted = copy->save_noted;
+        copy->save_noted = NULL;
+        app->save_noted_count = copy->save_noted_count;
+        app->save_noted_unnamed = copy->save_noted_unnamed;
+        memcpy(app->save_refused_notice, copy->save_refused_notice, sizeof(app->save_refused_notice));
+        if (!app->save_refused_notice[0]) player_save_refused_notice_clear(app);
+    }
+}
+
+static void player_app_saves_copy_free(PlayerApp *copy) {
+    if (!copy) return;
+    free(copy->save_noted);
+    free(copy);
+}
+
 bool player_app_saves_work_begin(PlayerApp *app, int game_index, PlayerSavesJob job,
                                  const char *path, bool replace, bool other_name,
                                  PlayerSavesWork *work) {
@@ -18532,22 +18584,8 @@ bool player_app_saves_work_begin(PlayerApp *app, int game_index, PlayerSavesJob 
     }
     if (app->saves_job.running || app->removal.running ||
         (path && strlen(path) >= sizeof(work->path))) return false;
-    work->app = player_app_worker_copy(app);
+    work->app = player_app_saves_copy(app);
     if (!work->app) return false;
-    /* The copy's log holds only what the work adds; its list of refused saves is its own. */
-    memset(&work->app->dev_log, 0, sizeof(work->app->dev_log));
-    if (app->save_noted_count > 0u) {
-        const size_t size = app->save_noted_count * sizeof(app->save_noted[0]);
-        work->app->save_noted = malloc(size);
-        if (!work->app->save_noted) {
-            free(work->app);
-            work->app = NULL;
-            return false;
-        }
-        memcpy(work->app->save_noted, app->save_noted, size);
-    } else {
-        work->app->save_noted = NULL;
-    }
     work->game_index = game_index;
     snprintf(work->disc_id, sizeof(work->disc_id), "%s", app->games[game_index].disc_id);
     work->job = job;
@@ -18589,27 +18627,67 @@ PlayerSavesResult player_app_saves_work_finish(PlayerApp *app, PlayerSavesWork *
     PlayerApp *copy = work->app;
     if (!copy) return work->result;
     app->saves_job.running = false;
-    for (size_t i = 0u; i < player_dev_log_count(copy); ++i)
-        player_dev_log_put(app, player_dev_log_line(copy, i));
-    memcpy(app->saves_left_out, copy->saves_left_out, sizeof(app->saves_left_out));
-    /* No game ran meanwhile, so nothing else added to what the last runs refused. */
-    memcpy(app->refused_saves, copy->refused_saves, sizeof(app->refused_saves));
-    app->refused_save_count = copy->refused_save_count;
-    if (app->save_refused_notice[0]) { /* else it was closed meanwhile */
-        free(app->save_noted);
-        app->save_noted = copy->save_noted;
-        copy->save_noted = NULL;
-        app->save_noted_count = copy->save_noted_count;
-        app->save_noted_unnamed = copy->save_noted_unnamed;
-        memcpy(app->save_refused_notice, copy->save_refused_notice, sizeof(app->save_refused_notice));
-        if (!app->save_refused_notice[0]) player_save_refused_notice_clear(app);
-    }
+    player_app_saves_fold(app, copy); /* no game ran meanwhile */
     if (work->job == PLAYER_SAVES_JOB_BACK_UP && work->result == PLAYER_SAVES_DONE)
         player_app_settle_save_backup(app, &copy->games[work->game_index]);
-    free(copy->save_noted);
-    free(copy);
+    player_app_saves_copy_free(copy);
     work->app = NULL;
     return work->result;
+}
+
+/* ---- What the Saves page says, read on a worker (#6100; player_state.h) ---- */
+
+bool player_app_saves_page_begin(PlayerApp *app, int game_index, PlayerSavesPage *page) {
+    if (!page) return false;
+    memset(page, 0, sizeof(*page));
+    if (!app || game_index < 0 || game_index >= app->game_count) return false;
+    page->app = player_app_saves_copy(app);
+    if (!page->app) return false;
+    page->game_index = game_index;
+    snprintf(page->disc_id, sizeof(page->disc_id), "%s", app->games[game_index].disc_id);
+    memcpy(page->refused_before, app->refused_saves, sizeof(page->refused_before));
+    page->refused_before_count = app->refused_save_count;
+    return true;
+}
+
+void player_saves_page_run(PlayerSavesPage *page) {
+    if (!page || !page->app) return;
+    PlayerApp *app = page->app;
+    const int index = page->game_index;
+    char folder[NK_MAX_PATH];
+    app->saves_watch = &page->watch;
+    if (player_saves_go_on(app, 0u))
+        page->unit_count = player_app_list_save_units(app, index, page->units, PLAYER_SAVES_PAGE_LINES,
+                                                      &page->summary);
+    const PlayerSavesPlace place = page->summary.place;
+    if (player_saves_go_on(app, 0u) &&
+        (place == PLAYER_SAVES_OLD_FOLDER || place == PLAYER_SAVES_MOVING) &&
+        player_app_save_folder(&app->games[index], folder, sizeof(folder)))
+        page->old_part_unread = !player_saves_measure(app, folder, &page->old_bytes);
+    /* The game's kept copies, and the saves its last run could not use (#4850). */
+    if (place == PLAYER_SAVES_SHARED_STICK || place == PLAYER_SAVES_OLD_FOLDER) {
+        if (player_saves_go_on(app, 0u))
+            page->kept_count = player_app_list_kept_copies(app, index, page->kept,
+                                                           PLAYER_SAVES_PAGE_LINES, &page->kept_total);
+        if (player_saves_go_on(app, 0u))
+            page->refused_count = player_app_list_refused_saves(
+                app, index, page->refused, PLAYER_SAVES_PAGE_LINES, &page->refused_total);
+    }
+    if (player_saves_go_on(app, 0u))
+        page->backup_count = player_app_list_save_backups(
+            app, index, page->backups, PLAYER_SAVES_PAGE_BACKUPS, &page->backup_total);
+    (void)player_saves_go_on(app, 0u);
+    app->saves_watch = NULL;
+}
+
+void player_app_saves_page_finish(PlayerApp *app, PlayerSavesPage *page) {
+    if (!page || !page->app) return;
+    /* A run that ended meanwhile has its own list, and what it wrote the page did not see. */
+    if (app && !page->watch.stopped && app->refused_save_count == page->refused_before_count &&
+        memcmp(app->refused_saves, page->refused_before, sizeof(page->refused_before)) == 0)
+        player_app_saves_fold(app, page->app);
+    player_app_saves_copy_free(page->app);
+    page->app = NULL;
 }
 
 /* ---- Set this save aside (#4850; player_state.h) ---- */

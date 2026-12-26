@@ -18028,6 +18028,86 @@ static void saves_work_every_move(PlayerApp *app, PlayerSavesJob job, const char
     saves_tree_free(&saves);
 }
 
+/* #6100: the Saves page's list, read on a worker over a copy of the app. It says what the single
+   functions say, a stop is no answer, and a refused save that is gone leaves the app's own list. */
+static void test_saves_page_list(void) {
+    for (int on_stick = 0; on_stick < 2; ++on_stick) {
+        StickFixture s;
+        PlayerSavesPage *page = (PlayerSavesPage *)calloc(1, sizeof(*page));
+        assert(page);
+        if (on_stick) {
+            stick_fixture_make(&s, "SVO06100");
+        } else {
+            memset(&s, 0, sizeof(s));
+            removal_fixture_make(&s.f, "SVO06100");
+            s.app = removal_test_app(&s.f, "SVO06100");
+        }
+        PlayerApp *app = s.app;
+        assert(saves_work_now(app, PLAYER_SAVES_JOB_BACK_UP, NULL, false, NULL) == PLAYER_SAVES_DONE);
+        PlayerSaveUnit units[PLAYER_SAVES_PAGE_LINES];
+        PlayerSaveUnitSummary summary;
+        PlayerSaveBackup backup;
+        size_t backups = 0u;
+        uint64_t bytes = 0u;
+        const size_t listed = player_app_list_save_units(app, 0, units, PLAYER_SAVES_PAGE_LINES, &summary);
+        assert(player_app_list_save_backups(app, 0, &backup, 1u, &backups) == 1u && backups == 1u);
+
+        SavesWorkProbe probe = {0u, 0u, false};
+        do {
+            ++probe.at;
+            probe.calls = 0u;
+            assert(player_app_saves_page_begin(app, 0, page));
+            page->watch.step = saves_work_step;
+            page->watch.context = &probe;
+            player_saves_page_run(page);
+            assert(page->watch.stopped == (probe.calls == probe.at));
+            if (page->watch.stopped) player_app_saves_page_finish(app, page);
+        } while (page->watch.stopped);
+        assert(probe.at > 5u);
+        player_app_saves_page_finish(app, page);
+        assert(!page->app && !strcmp(page->disc_id, "SVO06100"));
+        assert(page->unit_count == listed && !memcmp(&page->summary, &summary, sizeof(summary)));
+        for (size_t i = 0u; i < listed; ++i)
+            assert(!strcmp(page->units[i].path, units[i].path) && page->units[i].bytes == units[i].bytes);
+        assert(page->backup_count == 1u && page->backup_total == 1u &&
+               !strcmp(page->backups[0].path, backup.path));
+        if (on_stick) assert(page->summary.place == PLAYER_SAVES_SHARED_STICK && listed > 0u);
+        else assert(player_app_measure_saves(s.f.saves, &bytes) && bytes > 0u &&
+                    page->old_bytes == bytes && !page->old_part_unread);
+
+        /* A refused save that is gone: off the list, but not off one that a run made meanwhile. */
+        for (int run = 1; run >= 0; --run) {
+            PlayerRefusedSave *refused = &app->refused_saves[0];
+            memset(refused, 0, sizeof(*refused));
+            snprintf(refused->disc_id, sizeof(refused->disc_id), "SVO06100");
+            snprintf(refused->name, sizeof(refused->name), "SVO06100GONE");
+            refused->on_stick = on_stick != 0;
+            app->refused_save_count = 1u;
+            assert(player_app_saves_page_begin(app, 0, page));
+            player_saves_page_run(page);
+            if (run) snprintf(refused->name, sizeof(refused->name), "SVO06100NEW");
+            player_app_saves_page_finish(app, page);
+            assert(page->refused_count == 0u && app->refused_save_count == (run ? 1u : 0u));
+        }
+        /* The page was left: the copy is freed and nothing else happens. */
+        assert(player_app_saves_page_begin(app, 0, page));
+        player_app_saves_page_finish(NULL, page);
+        assert(!page->app);
+        free(page);
+        char titles[NK_MAX_PATH * 2];
+        stick_test_path(titles, sizeof(titles), s.f.data_root, "titles");
+        (void)nk_platform_remove_tree(titles, NULL);
+        if (on_stick) {
+            stick_fixture_free(&s);
+        } else {
+            (void)nk_platform_remove_tree(s.f.saves_root, NULL);
+            remove(app->library.library_path);
+            free(app);
+        }
+    }
+    puts("[PLAYER_STATE_TEST] THE SAVES PAGE'S LIST ON A WORKER PASSED");
+}
+
 /* The record that names an unfinished copy for the next start: only what it names goes, and a record
    that is cut short, or names anything else, removes nothing and is put aside. */
 static void saves_work_open_page(PlayerApp *app) {
@@ -40186,6 +40266,7 @@ int main(int argc, char **argv) {
         native_test_isolate_user_data_roots();
         test_save_notices_end_without_a_stick_or_a_game();
 #if defined(NK_SAVES_TEST_SEAMS)
+        test_saves_page_list();
         test_saves_work_record();
         test_saves_work_stops_anywhere();
 #endif
@@ -40568,6 +40649,7 @@ int main(int argc, char **argv) {
     test_homebrew_versions_share_their_stick_folder();
     test_saves_two_games_use_and_unrecorded_ones();
 #if defined(NK_SAVES_TEST_SEAMS)
+    test_saves_page_list();
     test_saves_work_record();
     test_saves_work_stops_anywhere();
 #endif

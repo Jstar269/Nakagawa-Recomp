@@ -5415,6 +5415,66 @@ class NativePlayerUiTests(unittest.TestCase):
 
     OPEN_SAVES = ("WAIT_MS=500", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN")
 
+    READING_SAVES = "Reading the save folder. Choose Back to cancel."
+
+    def saves_list_run(self, hold_ms: int, *events: str) -> tuple[str, list[str], dict[str, object]]:
+        """The Saves page of a game with a save and a backup, on a drive that takes hold_ms to list them."""
+        unit = "TEST00005/PSP/SAVEDATA/TEST00005_SLOT"
+        backup = io.BytesIO()
+        with zipfile.ZipFile(backup, "w") as archive:
+            archive.writestr("PSP/SAVEDATA/TEST00005_SLOT/DATA.BIN", b"backed up save")
+        run = self.next_ui_run(
+            "library", (*self.OPEN_SAVES, *events), dedicated_data_root=True,
+            save_fixture={f"{unit}/DATA.BIN": b"working save",
+                          "../titles/TEST00005/save-backups/TEST00005-saves-20261224-101112.zip":
+                          backup.getvalue()},
+            env_extra={"NK_UI_TEST_SAVES_LIST_HOLD_MS": str(hold_ms), "NK_UI_TEST_PAGE_TEXT": "1"})
+        return str(run["stdout"]), self.page_texts(run, "8"), run
+
+    def test_the_saves_page_is_there_while_its_list_is_read(self) -> None:
+        """#6100: the page listed the saves and backups before it was drawn. Failing before: nothing said
+        that the list was still being read, and no frame came until it was."""
+        stdout, texts, run = self.saves_list_run(1200, "WAIT_MS=800", "WAIT_MS=900")
+        reading, _, _ = stdout.partition("[PLAYER_UI_TEST] saves_list read")
+        self.assertIn(self.READING_SAVES, reading)
+        waiting = [text for text in texts if self.READING_SAVES in text]
+        self.assertGreaterEqual(len(waiting), 3, "the page is drawn meanwhile")
+        for text in waiting:
+            self.assertIn("BACK UP SAVES", text)
+            for unknown in ("No saves yet", "NO BACKUPS YET", "Saves and game data use"):
+                self.assertNotIn(unknown, text, "nothing is said that is not known yet")
+        self.assertIn("Saves and game data use 12 bytes", texts[-1])
+        self.assertIn("2026-12-24 10:11:12", texts[-1])
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        focus = [int(frame["next_focus"]) for frame in frames if int(frame["next_route"]) == 8]
+        self.assertIn(0x4424, focus, "Back has the focus while there is nothing else to do")
+        self.assertEqual(focus[-1], 0x4421, "then the page gives it to Back up saves")
+
+    def test_a_fast_drive_shows_no_reading_line(self) -> None:
+        _, texts, _ = self.saves_list_run(0, "WAIT_MS=400")
+        self.assertNotIn(self.READING_SAVES, " ".join(texts))
+
+    def test_leaving_the_saves_page_or_closing_ends_the_reading_of_its_list(self) -> None:
+        for events in (("WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=400"), ("WAIT_MS=300",)):
+            with self.subTest(events=events):
+                started = time.monotonic()
+                stdout, _, _ = self.saves_list_run(60000, *events)
+                self.assertLess(time.monotonic() - started, 40.0)
+                self.assertNotIn("saves_list read", stdout)
+
+    def test_a_list_that_comes_during_a_question_waits_for_the_answer(self) -> None:
+        """After a backup the list is read again. A question about a row stays about that backup."""
+        stdout, texts, _ = self.saves_list_run(
+            700, "WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
+            "WAIT_MS=1200", "KEY_ESCAPE", "WAIT_MS=300")
+        asked = [text for text in texts if "Restore the backup from" in text]
+        self.assertGreaterEqual(len(asked), 2, stdout)
+        for text in asked:
+            self.assertIn("Restore the backup from 2026-12-24 10:11:12", text)
+        self.assertEqual(stdout.count("saves_list read"), 2)
+        self.assertIn("BACKUPS 1-2 OF 2", texts[-1])
+
     def saves_look_run(self, hold_ms: int, *events: str) -> tuple[str, dict[str, object]]:
         """The Saves page of a game with an older save, on a drive that takes hold_ms to read it."""
         run = self.next_ui_run(

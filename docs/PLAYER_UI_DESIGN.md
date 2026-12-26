@@ -693,6 +693,12 @@ under them says what the last action did, in `ready` when it worked. A `LABEL_S`
 `paper`, what made it (Backed up, Before a restore, Before adding a save, Before a removal, Before play) and its size in `DATA`
 `muted`, and a small RESTORE button that is never the default focus. NEWER and OLDER under the box turn the page.
 
+A worker reads what the card says: the saves with their sizes, Kept copies and the backups (#6100). The card waits up to
+0.05 seconds for it, which is enough on an ordinary drive. On a slower one the card opens without it: BACK has the focus, the buttons
+that change saves are off, and a `warning` line says "Reading the save folder. Choose Back to cancel." Nothing is
+said about saves or backups before it is known. After each action the list is read again the same way, with the old one shown
+until then. A list that is ready while a question is up waits for the answer, so a row never changes under it.
+
 RESTORE asks first, in the same card: "Restore the backup from *date*?" in `BODY` `paper`, "Your current saves
 are backed up first and kept, so you can go back to them." in `muted`, then CANCEL (first focus) and RESTORE
 (`PRIMARY`). On desktop, ADD A SAVE opens the system's folder picker. Pick one save's own folder

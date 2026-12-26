@@ -392,7 +392,7 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
     }
     /* With a problem reading them, or saves that can't be used, the line below says so: that is
        not "no saves". */
-    if (!model->unusable && (model->has_saves || model->saves_part_unread ||
+    if (!model->unusable && !model->reading && (model->has_saves || model->saves_part_unread ||
                              model->units_problem == NULL || model->units_problem[0] == '\0')) {
         nk_ui_text_role(ui, FLOW_ID_LEAD, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S,
                         theme->muted);
@@ -594,7 +594,9 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
         nk_ui_text_role(ui, FLOW_ID_STATUS, model->status, NK_UI_TYPE_BODY_S,
                         note_rgba(theme, model->status_kind));
     }
-    if (model->total == 0u) {
+    if (model->reading) {
+        /* Whether there are backups is not known yet. */
+    } else if (model->total == 0u) {
         nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, NK_UI_STR(REMOVE_SAVES_NO_BACKUPS)),
                         NK_UI_TYPE_LABEL_S, theme->muted);
     } else {

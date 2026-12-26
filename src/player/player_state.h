@@ -2368,7 +2368,6 @@ const char *player_app_saves_blocker(const PlayerApp *app, int game_index);
 /* A read-only offer for the selected title on a READY stick. player_app_bring_in_begin starts
  * the confirmed write. */
 typedef struct {
-    char saves[NK_MAX_PATH];
     char disc_id[NK_MAX_DISC_ID_LEN];
     NkMemstickBringWatch watch;
     NkMemstickBringLook found;
@@ -2530,6 +2529,38 @@ bool player_app_saves_work_begin(PlayerApp *app, int game_index, PlayerSavesJob 
 void player_saves_work_run(PlayerSavesWork *work);
 /* Keeps what the worker noted for the app, frees the work's copy and returns its result. */
 PlayerSavesResult player_app_saves_work_finish(PlayerApp *app, PlayerSavesWork *work);
+
+/* Everything the Saves page says about a game's saves and backups, read in one go. That lists folders and
+ * asks for every file's size, so it is for a worker, over a copy of the app (#6100). begin and finish run
+ * on the thread that owns the app. */
+#define PLAYER_SAVES_PAGE_LINES 4u
+#define PLAYER_SAVES_PAGE_BACKUPS 64u
+typedef struct {
+    PlayerApp *app;                       /* the worker's copy */
+    int game_index;
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    PlayerSavesWatch watch;               /* asked before each file; stopped: there is no answer */
+    PlayerRefusedSave refused_before[PLAYER_REFUSED_SAVES_MAX];
+    size_t refused_before_count;
+    /* Results. */
+    PlayerSaveUnit units[PLAYER_SAVES_PAGE_LINES];
+    size_t unit_count;                    /* of units[]; summary counts all */
+    PlayerSaveUnitSummary summary;
+    uint64_t old_bytes;                   /* the game's own folder, where that is the place */
+    bool old_part_unread;
+    char kept[PLAYER_SAVES_PAGE_LINES][NK_MAX_PATH];
+    size_t kept_count, kept_total;
+    char refused[PLAYER_SAVES_PAGE_LINES][NK_SAVEDATA_EVENT_NAME_MAX];
+    size_t refused_count, refused_total;
+    PlayerSaveBackup backups[PLAYER_SAVES_PAGE_BACKUPS];
+    size_t backup_count, backup_total;
+} PlayerSavesPage;
+/* False without the memory for the copy. */
+bool player_app_saves_page_begin(PlayerApp *app, int game_index, PlayerSavesPage *page);
+void player_saves_page_run(PlayerSavesPage *page);
+/* Frees the copy and, for one that wasn't stopped, takes a refused save that is gone off the app's list,
+ * unless a run changed that meanwhile. With a NULL app it only frees. */
+void player_app_saves_page_finish(PlayerApp *app, PlayerSavesPage *page);
 
 void player_app_set_view(PlayerApp *app, PlayerView view);
 void player_app_set_error(PlayerApp *app, const char *code, const char *title, const char *msg, const char *recovery_label, PlayerView return_view);
