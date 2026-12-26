@@ -7889,6 +7889,56 @@ static int package_source_compare(const void *left, const void *right) {
     return strcmp(*(const char * const *)left, *(const char * const *)right);
 }
 
+/* The digest below reads the files one after another, in order. Defender scans each file it holds
+ * no verdict for as it is opened (nk_platform_file_open_threads), which is seconds for the hundreds
+ * of files here after an update or new definitions. So where that applies every file is opened once
+ * first, side by side, and the digest then finds the verdicts made (#4820). Nothing depends on these
+ * opens: a file that cannot be opened fails in the digest. Eight threads, not more: this runs while
+ * the launcher starts. */
+#define PACKAGE_SOURCE_OPEN_THREADS 8u
+
+typedef struct {
+    const char *source_root;
+    char *const *paths;
+} PackageSourceOpenAhead;
+
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+static size_t s_test_source_open_threads;
+static void (*s_test_source_open_hook)(bool entering);
+
+void nk_title_manifest_test_source_opens(size_t threads, void (*hook)(bool entering)) {
+    s_test_source_open_threads = threads;
+    s_test_source_open_hook = hook;
+}
+#endif
+
+static void package_source_open_one(void *ctx, size_t slot) {
+    const PackageSourceOpenAhead *job = (const PackageSourceOpenAhead *)ctx;
+    char absolute[NK_MAX_PATH * 2];
+    if (manifest_cancelled() ||
+        !package_source_absolute(job->source_root, job->paths[slot], absolute, sizeof(absolute))) {
+        return;
+    }
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    if (s_test_source_open_hook) s_test_source_open_hook(true);
+#endif
+    FILE *file = nk_fopen_utf8(absolute, "rb");
+    if (file) fclose(file);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    if (s_test_source_open_hook) s_test_source_open_hook(false);
+#endif
+}
+
+static void package_source_open_ahead(const char *source_root, const PackageSourceList *list) {
+    size_t threads = nk_platform_file_open_threads(list->count, PACKAGE_SOURCE_OPEN_THREADS);
+#if defined(NK_TITLE_MANIFEST_TEST_SEAMS)
+    if (s_test_source_open_threads) threads = s_test_source_open_threads;
+#endif
+    if (threads < 2u) return;
+    PackageSourceOpenAhead job = {source_root, list->paths};
+    (void)nk_platform_run_slots(list->count, threads, package_source_open_one, &job);
+}
+
 /* source_tree_digest in tools/nk_core/package_cache.py, byte for byte: the
  * sorted relative paths (code point order, which is UTF-8 byte order), each
  * followed by NUL, the file's bytes and NUL. */
@@ -7918,6 +7968,7 @@ static bool package_runtime_source_digest(const char *source_root, char out_hex[
     if (ok && list.count > 1) {
         qsort(list.paths, list.count, sizeof(char *), package_source_compare);
     }
+    if (ok) package_source_open_ahead(source_root, &list);
     NkSha256 ctx;
     nk_sha256_init(&ctx);
     uint8_t *buffer = ok ? (uint8_t *)malloc(65536u) : NULL;
