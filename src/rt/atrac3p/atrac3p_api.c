@@ -256,6 +256,14 @@ int atrac3p_flush(Atrac3pHandle *h)
     return atrac3p_reset(h);
 }
 
+/* The handle's own buffers (pcm, scratch) are written anew by every decode. */
+int atrac3p_state(Atrac3pHandle *h, atrac3p_state_move move, void *opaque)
+{
+    if (!h || !move)
+        return AVERROR(EINVAL);
+    return atrac3p_context_state(&h->avctx, move, opaque);
+}
+
 void atrac3p_destroy(Atrac3pHandle *h)
 {
     if (!h)
@@ -413,6 +421,20 @@ int atrac3_reset(Atrac3Handle *h)
     else
         h->decode_error = ret;
     return ret;
+}
+
+int atrac3_state(Atrac3Handle *h, atrac3p_state_move move, void *opaque)
+{
+    int ret;
+    if (!h || !move)
+        return AVERROR(EINVAL);
+    if ((ret = move(opaque, &h->decode_error, sizeof(h->decode_error))) < 0)
+        return ret;
+    if (h->decode_error > 0)
+        return AVERROR_INVALIDDATA;
+    if (h->decode_error < 0) /* only a reset ends this, and it begins the history again */
+        return 0;
+    return atrac3_context_state(&h->avctx, move, opaque);
 }
 
 void atrac3_destroy(Atrac3Handle *h)

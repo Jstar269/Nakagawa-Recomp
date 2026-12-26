@@ -21,8 +21,8 @@
  */
 
 /*
- * Modified by Nakagawa Recomp contributors, 2026-08-11 and 2026-11-17. The
- * local changes are marked LOCAL DELTA and listed in ../PROVENANCE.md.
+ * Modified by Nakagawa Recomp contributors, 2026-08-11, 2026-11-17 and
+ * 2026-12-26. The local changes are marked LOCAL DELTA and listed in ../PROVENANCE.md.
  */
 
 /**
@@ -484,6 +484,122 @@ void atrac3p_flush_context(AVCodecContext *avctx)
             memset(cp->tones_info_hist, 0, sizeof(cp->tones_info_hist));
         }
     }
+}
+
+/* LOCAL DELTA (Nakagawa recomp, 2026-12-26): the decoder's history for a save state, declared in
+ * ../atrac3p_api.h. Upstream has no counterpart. A channel unit is moved whole; its pointers into
+ * its own two-frame histories are moved as which half is the current one. */
+static int history_gain_ok(const AtracGainInfo *g)
+{
+    int i;
+
+    if (g->num_points < 0 || g->num_points > 7)
+        return 0;
+    for (i = 0; i < 7; i++)
+        if (g->lev_code[i] < 0 || g->lev_code[i] > 15 ||
+            g->loc_code[i] < 0 || g->loc_code[i] > 31)
+            return 0;
+    return 1;
+}
+
+static int history_envelope_ok(const Atrac3pWaveEnvelope *e)
+{
+    return e->start_pos >= -1 && e->start_pos <= 64 &&
+           e->stop_pos  >= -1 && e->stop_pos  <= 64;
+}
+
+/* Whether the values the next frame uses as an index are ones a decoder leaves. */
+static int history_unit_ok(const Atrac3pChanUnitCtx *cu)
+{
+    int ch, i, sb;
+
+    for (ch = 0; ch < 2; ch++) {
+        const Atrac3pChanParams *cp = &cu->channels[ch];
+
+        if (cu->ipqf_ctx[ch].pos < 0 || cu->ipqf_ctx[ch].pos >= 2 * ATRAC3P_PQF_FIR_LEN - 1)
+            return 0;
+        for (i = 0; i < 2; i++) {
+            for (sb = 0; sb < ATRAC3P_SUBBANDS; sb++) {
+                const Atrac3pWavesData *w = &cp->tones_info_hist[i][sb];
+
+                if (cp->wnd_shape_hist[i][sb] > 1 ||
+                    !history_gain_ok(&cp->gain_data_hist[i][sb]) ||
+                    w->start_index < 0 || w->start_index > 48 ||
+                    w->num_wavs < 0 || w->num_wavs > 48 - w->start_index ||
+                    !history_envelope_ok(&w->pend_env) ||
+                    !history_envelope_ok(&w->curr_env))
+                    return 0;
+            }
+        }
+    }
+    for (i = 0; i < 2; i++) {
+        for (sb = 0; sb < 48; sb++) {
+            const Atrac3pWaveParam *wave = &cu->wave_synth_hist[i].waves[sb];
+
+            if (wave->amp_sf < 0 || wave->amp_sf > 63 ||
+                wave->freq_index < 0 || wave->freq_index > 2047)
+                return 0;
+        }
+    }
+    return 1;
+}
+
+int atrac3p_context_state(AVCodecContext *avctx, atrac3p_state_move move, void *opaque)
+{
+    ATRAC3PContext *ctx = avctx->priv_data;
+    int i, ch, ret;
+
+    if ((ret = move(opaque, ctx->samples,  sizeof(ctx->samples)))  < 0 ||
+        (ret = move(opaque, ctx->mdct_buf, sizeof(ctx->mdct_buf))) < 0 ||
+        (ret = move(opaque, ctx->time_buf, sizeof(ctx->time_buf))) < 0 ||
+        (ret = move(opaque, ctx->outp_buf, sizeof(ctx->outp_buf))) < 0)
+        return ret;
+
+    for (i = 0; i < ctx->num_channel_blocks; i++) {
+        Atrac3pChanUnitCtx *cu = &ctx->ch_units[i];
+        uint8_t half[7]; /* per channel: window shape, gain, tones; then the unit's waves */
+
+        for (ch = 0; ch < 2; ch++) {
+            Atrac3pChanParams *cp = &cu->channels[ch];
+
+            half[3 * ch]     = cp->wnd_shape  != cp->wnd_shape_hist[0];
+            half[3 * ch + 1] = cp->gain_data  != cp->gain_data_hist[0];
+            half[3 * ch + 2] = cp->tones_info != cp->tones_info_hist[0];
+        }
+        half[6] = cu->waves_info != &cu->wave_synth_hist[0];
+        if ((ret = move(opaque, half, sizeof(half))) < 0)
+            return ret;
+        for (ch = 0; ch < 7; ch++)
+            if (half[ch] > 1)
+                return AVERROR_INVALIDDATA;
+
+        for (ch = 0; ch < 2; ch++) {
+            Atrac3pChanParams *cp = &cu->channels[ch];
+
+            cp->wnd_shape  = cp->wnd_shape_prev  = NULL;
+            cp->gain_data  = cp->gain_data_prev  = NULL;
+            cp->tones_info = cp->tones_info_prev = NULL;
+        }
+        cu->waves_info = cu->waves_info_prev = NULL;
+        ret = move(opaque, cu, sizeof(*cu));
+        for (ch = 0; ch < 2; ch++) {
+            Atrac3pChanParams *cp = &cu->channels[ch];
+
+            cp->wnd_shape       = cp->wnd_shape_hist[half[3 * ch]];
+            cp->wnd_shape_prev  = cp->wnd_shape_hist[!half[3 * ch]];
+            cp->gain_data       = cp->gain_data_hist[half[3 * ch + 1]];
+            cp->gain_data_prev  = cp->gain_data_hist[!half[3 * ch + 1]];
+            cp->tones_info      = cp->tones_info_hist[half[3 * ch + 2]];
+            cp->tones_info_prev = cp->tones_info_hist[!half[3 * ch + 2]];
+        }
+        cu->waves_info      = &cu->wave_synth_hist[half[6]];
+        cu->waves_info_prev = &cu->wave_synth_hist[!half[6]];
+        if (ret < 0)
+            return ret;
+        if (!history_unit_ok(cu))
+            return AVERROR_INVALIDDATA;
+    }
+    return 0;
 }
 
 #if 0

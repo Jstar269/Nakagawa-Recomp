@@ -22,7 +22,7 @@
  *   - Host state the exporters do not hold is changed only by imports. So the mode notes every
  *     import from the first instruction on, and a program that has called one outside the list in
  *     state_direct.c, whose handlers touch nothing but exported state, is refused by that import's
- *     name. A decoder, a mutex, an open Memory Stick file: each refuses until it has an exporter.
+ *     name. A movie, a mutex, an open Memory Stick file: each refuses until it has an exporter.
  *   - A setting that decides what a held import does (SR_GE_TIMING, the software GE's bisecting
  *     switches, the clock's slice) is held too, and a load under another one is refused by name.
  *   - A load checks the whole file first, then each segment, then that each segment saves back to
@@ -127,6 +127,7 @@ typedef enum SrParkWait {
     SR_PARK_UMD,      /* sceUmdWaitDriveStat[WithTimer]: hle_umd_wait_restored */
     SR_PARK_UMD_CB,   /* sceUmdWaitDriveStatCB: hle_umd_wait_cb_restored */
     SR_PARK_UMD_ACTIVATE, /* sceUmdActivate, the drive's start: hle_umd_activate_restored */
+    SR_PARK_ATRAC,    /* sceAtracDecodeData, the time a decode takes: hle_atrac_decode_restored */
     SR_PARK_SOUND,    /* a blocking sound output: hle_sound_wait_restored */
     SR_PARK_PIPE_MOVED, /* a pipe's bytes have moved and a thread that woke runs: the same */
 } SrParkWait;
@@ -237,6 +238,9 @@ void hle_umd_state_walk(SrStateIo *io);
 uint32_t hle_umd_wait_restored(CpuState *s, int with_timer);
 uint32_t hle_umd_wait_cb_restored(CpuState *s);
 uint32_t hle_umd_activate_restored(void);
+/* hle_audio_codec.c: the ATRAC tracks with their stream windows and their decoders' history. */
+void hle_atrac_state_walk(SrStateIo *io);
+uint32_t hle_atrac_decode_restored(void);
 /* hle_audio.c: the sound channels and the guest's mixer (SAS); possible: 0 and the name of what is on
  * that no segment holds. And the rest of a blocking output. */
 void hle_sound_state_walk(SrStateIo *io);

@@ -11,6 +11,7 @@
 /* Audio decoders: sceAtrac, sceAudiocodec and sceMp3. Extracted from hle.c on 2026-10-31 (#307). */
 
 #include "hle_internal.h"
+#include "state_direct.h" /* direct save states: the ATRAC tracks and their decoders (#2146) */
 
 /* sceAtrac3plus: control-flow model with the real streaming contract. The game feeds a track in
  * chunks: SetData installs the first chunk (buffer + size), then the audio thread polls
@@ -1782,7 +1783,7 @@ static uint32_t atrac_decode_data(CpuState *s) {
      * ATRAC decode threads when this returned at once). */
     const uint32_t block_us = st > 0 ? atrac_measured_decode_block_us(a) : 0u;
     s_atrac_last_block_us = block_us;
-    if (block_us) sched_delay_current(block_us);
+    if (block_us) sched_delay_parked(block_us, SR_PARK_ATRAC, A0, 0u);
     return 0;
 }
 static uint32_t h_AtracDecodeData(CpuState *s) {
@@ -2250,6 +2251,115 @@ void sr_hle_test_atrac_caps_reset(void) {
 uint32_t sr_hle_test_atrac_release_count(void) { return s_atrac_release_count; }
 void sr_hle_test_atrac_release_reset(void) { s_atrac_release_count = 0u; }
 #endif
+
+/* ---- direct save states (state_direct.h) ---- */
+
+/* The thread was in the time a decode takes, which has just ended. */
+uint32_t hle_atrac_decode_restored(void) {
+    uint64_t id;
+    uint32_t released;
+    (void)sched_finish_parked_delay(&id, &released);   /* as above, a released call keeps its answer */
+    return atrac_published((uint32_t)id, 0u);
+}
+
+static int atrac_state_count(void *total, void *bytes, size_t size) {
+    (void)bytes;
+    *(uint32_t *)total += (uint32_t)size;
+    return 0;
+}
+static int atrac_state_move(void *io, void *bytes, size_t size) {
+    sr_state_bytes((SrStateIo *)io, bytes, size);
+    return ((SrStateIo *)io)->failed ? -1 : 0;
+}
+
+/* The counts and sizes a load allocates or indexes by. */
+static int atrac_state_ok(const Atrac *v, int window, int decoder) {
+    if (window != 0 && window != 1) return 0;
+    if (window && (v->streamWindowSize == 0u || v->streamWindowSize != v->bufferMaxSize ||
+                   v->streamWindowSize > SR_GUEST_ARENA_SIZE || v->streamWindowRead >= v->streamWindowSize ||
+                   v->streamWindowWrite >= v->streamWindowSize || v->streamWindowQueued > v->streamWindowSize))
+        return 0;
+    if (!window && (v->streamWindowSize | v->streamWindowRead | v->streamWindowWrite | v->streamWindowQueued))
+        return 0;
+    if (decoder != 0 && decoder != (int)ATRAC_CODEC_AT3PLUS && decoder != (int)ATRAC_CODEC_AT3) return 0;
+    if (v->channels < 0 || v->channels > 8) return 0;
+    return decoder ? v->dec_codec_type == (uint32_t)decoder && v->dec_channels >= 1 && v->dec_channels <= 8 &&
+                         v->dec_align > 0 && v->dec_align <= 0x10000 && v->host_frame_cap == v->dec_align
+                   : v->host_frame_cap == 0;
+}
+
+/* The decoder a loaded track had, made anew from its configuration; the history follows. The track may
+ * have a new configuration already: the decoder is then replaced at its next use, as it would have been. */
+static int atrac_state_make_decoder(Atrac *a, const Atrac *v) {
+    a->codecType = v->dec_codec_type;
+    a->channels = v->dec_channels;
+    a->bytesPerFrame = (uint32_t)v->dec_align;
+    memcpy(a->at3Extradata, v->dec_at3_extradata, sizeof a->at3Extradata);
+    atrac_ensure_decoder(a);
+    const int made = atrac_decoder_ready(a);
+    a->codecType = v->codecType;
+    a->channels = v->channels;
+    a->bytesPerFrame = v->bytesPerFrame;
+    memcpy(a->at3Extradata, v->at3Extradata, sizeof a->at3Extradata);
+    memcpy(a->dec_at3_extradata, v->dec_at3_extradata, sizeof a->dec_at3_extradata);
+    return made;
+}
+
+static void atrac_track_state_walk(SrStateIo *io, Atrac *a) {
+    Atrac v = *a;
+    int window = v.streamWindow != NULL;
+    int decoder = v.dec ? (int)ATRAC_CODEC_AT3PLUS : v.dec_at3 ? (int)ATRAC_CODEC_AT3 : 0;
+    v.streamWindow = NULL;
+    v.dec = NULL;
+    v.dec_at3 = NULL;
+    v.host_frame = NULL;   /* these two are filled again before each decode */
+    v.host_pcm = NULL;
+    SR_STATE_FIELD(io, v);
+    SR_STATE_FIELD(io, window);
+    SR_STATE_FIELD(io, decoder);
+    if (io->failed) return;
+    if (!atrac_state_ok(&v, window, decoder)) {
+        sr_state_fail(io, "ATRAC ID %u: its buffer or its decoder is not one's", (unsigned)(a - s_atrac));
+        return;
+    }
+    if (io->loading) {
+        atrac_stream_window_free(a);
+        atrac_release_decoder(a);
+        v.streamWindow = window ? (uint8_t *)malloc(v.streamWindowSize) : NULL;
+        *a = v;
+        if ((window && !a->streamWindow) ||
+            (decoder && !atrac_state_make_decoder(a, &v))) {
+            sr_state_fail(io, "ATRAC ID %u: its decoder cannot be made", (unsigned)(a - s_atrac));
+            return;
+        }
+    }
+    if (window) sr_state_bytes(io, a->streamWindow, a->streamWindowSize);
+    if (io->failed || !decoder) return;
+    /* Its length first: a reader of the file can then find the next track. */
+    uint32_t bytes = 0u;
+    int moved = a->dec ? atrac3p_bridge_state(a->dec, atrac_state_count, &bytes)
+                       : atrac3_bridge_state(a->dec_at3, atrac_state_count, &bytes);
+    SR_STATE_FIELD(io, bytes);
+    if (moved == 0 && !io->failed)
+        moved = a->dec ? atrac3p_bridge_state(a->dec, atrac_state_move, io)
+                       : atrac3_bridge_state(a->dec_at3, atrac_state_move, io);
+    if (moved < 0 && !io->failed)
+        sr_state_fail(io, "ATRAC ID %u: the decoder's history is not one a decoded frame leaves",
+                      (unsigned)(a - s_atrac));
+}
+
+void hle_atrac_state_walk(SrStateIo *io) {
+    uint32_t record = sizeof(Atrac);
+    SR_STATE_FIELD(io, record);
+    if (!io->failed && record != sizeof(Atrac)) {
+        sr_state_fail(io, "an ATRAC track of %u bytes", record);
+        return;
+    }
+    SR_STATE_FIELD(io, s_atrac_ctx_uid);
+    SR_STATE_FIELD(io, s_atrac_caps_configured);
+    SR_STATE_FIELD(io, s_atrac_slot_codec);
+    for (int i = 0; i < 8 && !io->failed; i++) atrac_track_state_walk(io, &s_atrac[i]);
+}
 
 /* ---- sceMp3 ---------------------------------------------------------------------------------
  * The PSP MP3 library (libmp3.prx, loaded with sceUtilityLoadAvModule(PSP_AV_MODULE_MP3)). A game

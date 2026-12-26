@@ -90,6 +90,15 @@ int atrac3p_bridge_reset(Atrac3pBridge *b) {
     return ret;
 }
 
+int atrac3p_bridge_state(Atrac3pBridge *b, SrAtracStateMove move, void *opaque) {
+    if (!b || !move) return AVERROR(EINVAL);
+    int ret = move(opaque, &b->decode_error, sizeof(b->decode_error));
+    if (ret < 0) return ret;
+    if (b->decode_error > 0) return AVERROR(EINVAL);
+    if (b->decode_error < 0) return 0;   /* only a reset ends this, and it begins the history again */
+    return atrac3p_state(b->dec, move, opaque);
+}
+
 void atrac3p_bridge_destroy(Atrac3pBridge *b) {
     if (!b) return;
     atrac3p_destroy(b->dec);
@@ -144,6 +153,15 @@ int atrac3_bridge_reset(Atrac3Bridge *b) {
     int ret = atrac3_reset(b->dec);
     if (ret >= 0) b->decode_error = 0;
     return ret;
+}
+
+int atrac3_bridge_state(Atrac3Bridge *b, SrAtracStateMove move, void *opaque) {
+    if (!b || !move) return AVERROR(EINVAL);
+    int ret = move(opaque, &b->decode_error, sizeof(b->decode_error));
+    if (ret < 0) return ret;
+    if (b->decode_error > 0) return AVERROR(EINVAL);
+    if (b->decode_error < 0) return 0;   /* only a reset ends this, and it begins the history again */
+    return atrac3_state(b->dec, move, opaque);
 }
 
 void atrac3_bridge_destroy(Atrac3Bridge *b) {

@@ -955,7 +955,8 @@ three forms (`TCB.park_wait`, `SrParkWait` in `src/rt/state_direct.h`):
   `sched_park_next_block`, and its code from after the block on is a function that a restored thread
   enters too (`hle_sema_wait_restored`, `hle_delay_cb_restored`, `hle_thread_end_wait_restored`,
   `hle_event_flag_wait_restored`, `hle_msg_pipe_restored`, `hle_sound_wait_restored`, `hle_fpl_wait_restored`,
-  `hle_vpl_wait_restored`, `hle_volatile_wait_restored`, `hle_io_read_restored`, `hle_umd_wait_restored`).
+  `hle_vpl_wait_restored`, `hle_volatile_wait_restored`, `hle_io_read_restored`, `hle_umd_wait_restored`,
+  `hle_atrac_decode_restored`).
 
 `k_import_waits` in `src/rt/state_direct.c` lists the imports of the first and third form; the second is
 open to every held import. A thread in any other wait is refused by name. The innermost call record must have entered the import's own
@@ -1121,7 +1122,8 @@ carries it), **refused** (a capture names it and writes nothing) or **host only*
 | GE list queue and callbacks | `s_ge_lists`, `src/rt/hle_route.c:2758`; `s_ge_cb`, `:2247` | held (`GELQ`) with no list in flight; a live list is refused |
 | Pad: sample ring, latch cursor, sampling mode and cycle, the buttons last handed to the guest | `s_ctrl_ring`, `src/rt/hle_input.c:167` to `:187`; `s_ctrl_handed_btn`, `src/rt/hle_input.c` | held (`CTRL`) |
 | Sound channels with the queue the guest sees, the mixer's voices (SAS) and noise seed | `s_audio_len`, `s_vq_frames` and `s_sasv`, `src/rt/hle_audio.c` | held (`SOND`); refused while the second output converts another sample rate |
-| ATRAC and MP3 decoders, with their history | `s_atrac`, `src/rt/hle_audio_codec.c:57`; `s_mp3`, `:1939`; `Atrac3pBridge`, `src/rt/atrac3p_bridge.c:24`; `Mp3Bridge`, `src/rt/mp3_bridge.c:29` | refused |
+| ATRAC tracks: stream window, position, loops, and the decoder's whole history | `s_atrac`, `src/rt/hle_audio_codec.c`; `atrac3p_bridge_state` and `atrac3_bridge_state`, `src/rt/atrac3p_bridge.c` | held (`ATRC`) |
+| MP3 decoders, with their history | `s_mp3`, `src/rt/hle_audio_codec.c`; `Mp3Bridge`, `src/rt/mp3_bridge.c` | refused |
 | Video decoders and players | `s_mpeg`, `src/rt/mpeg.c:236`; `s_psmf_players`, `src/rt/hle_mpeg.c:56`; `s_vc`, `src/rt/hle_videocodec.c:295`; `s_ff`, `src/rt/h264_ffmpeg.c:58` | refused |
 | Utility dialogs, savedata, on-screen keyboard | `s_utility_slot`, `src/rt/hle.c:3082`; `s_list_open`, `src/rt/savedata.c:3735`; `s_session`, `src/rt/osk_overlay.c:351` | refused |
 | Fonts, network, power, clock (RTC), registry, DRM | `s_fontlibs`, `src/rt/hle_font.c:213`; `s_adhocctl`, `src/rt/hle_network.c:784`; `s_pll_freq`, `src/rt/hle_power.c:66`; `s_rtc_epoch_tick`, `src/rt/hle.c:3517`; `s_sreg_nodes`, `src/rt/hle.c:1489`; `s_npdrm_licensee_key`, `src/rt/hle_npdrm.c:24` | refused |
@@ -1150,7 +1152,7 @@ can be taken once the row is held: a request waits up to 60 VBLANKs for that mom
 | Modules loaded while running | module records, export links, the code bound to an address | to do | when no module start or stop is running |
 | Sound channels | reservation, format, volume, frames still queued | held at 44100 Hz | always; the host's own queue starts empty |
 | The guest's mixer (SAS) | voices, envelopes, sample history, noise seed | held | always: a mixer call never waits |
-| ATRAC | the stream window, and the decoder's history inside its library | to do | between two decodes |
+| ATRAC | the stream window, and the decoder's history inside its library | held | always: a decode is one step, and its time afterwards is a wait like others |
 | Clock (RTC) | the epoch the guest clock counts from | to do | always |
 | Vulkan renderer | targets, depth and caches on the graphics card | to do | after a flush, once written back to VRAM |
 | Player movies (PSMF) | demuxer, video and sound decoders | refused | - |
@@ -1169,6 +1171,12 @@ input script) are asked directly.
 **Which disc.** A state is refused on another disc image: it holds a mark over the image's length, its volume descriptor
 and 64 more sectors spread over it, and every open file has to lie where it lay, with the same size. An image of the same
 length and layout that differs only between those sectors is not noticed; reading a whole disc at each save would be.
+
+**A decoder's history.** The sound of an ATRAC frame depends on the frames before it: overlapping windows, filter
+delays, gain points and tones. The decoders therefore move their whole context, and a load puts it into a new decoder of
+the same configuration. `atrac3p-bridge-selftest` does that after each of eleven frames, for ATRAC3+, plain and
+joint-stereo ATRAC3: the new decoder gives the same samples from there on, and one without the history gives others each
+time. In `display-smoke-direct-state` a state whose ATRAC3 decoder is as after a reset has to fail the comparison.
 
 **When a state is taken.** At the top of `sched_run`'s loop, where no guest thread runs: every thread is described, or
 the request waits for a later pass, up to 60 VBLANKs, and is then refused as `not-quiet` with the last reason. Nothing

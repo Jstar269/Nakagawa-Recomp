@@ -379,6 +379,7 @@ class DirectStateImportListTest(unittest.TestCase):
             "EVF": ["sceKernelWaitEventFlag", "sceKernelWaitEventFlagCB"],
             "SOUND": ["sceAudioOutput2OutputBlocking", "sceAudioOutputBlocking", "sceAudioOutputPannedBlocking",
                       "sceAudioSRCOutputBlocking", "sceVaudioOutputBlocking"],
+            "ATRAC": ["sceAtracDecodeData"],
             "IO_READ": ["sceIoRead"],
             "UMD": ["sceUmdWaitDriveStat", "sceUmdWaitDriveStatWithTimer"],
             "UMD_CB": ["sceUmdWaitDriveStatCB"],

@@ -3130,7 +3130,7 @@ DIRECT_BUILD_STEM = "display-smoke-direct"
 DIRECT_FRAMES = 60
 DIRECT_LOG = 0x08A00000            # per frame, DIRECT_LOG_BYTES: every answer the guest got (_direct_code)
 DIRECT_LOG_BYTES = 128
-DIRECT_DATA_VADDR = 0x6000
+DIRECT_DATA_VADDR = 0x8000
 DIRECT_LISTS = 0x08B00000          # set-up list, frame list, vertices, pad buffers
 DIRECT_FRAMES_DONE = 0x08B00800
 DIRECT_FRAME_LIST = DIRECT_LISTS + 0x200
@@ -3148,6 +3148,12 @@ DIRECT_INFO = DIRECT_LISTS + 0x3800    # what the caller's queries write
 DIRECT_CALLER_GRAIN = DIRECT_LISTS + 0x4000
 DIRECT_READ = DIRECT_LISTS + 0x5000    # what the reader reads, and behind it what the caller does
 DIRECT_READ_BYTES = 0x5000
+DIRECT_SONG = DIRECT_LISTS + 0x10000   # the singer's stream buffer, its sound, then the same for the others
+DIRECT_SONG_BUFFER = 0x1800
+DIRECT_SONG_PCM = DIRECT_SONG + 0x2000
+DIRECT_CHORUS = DIRECT_SONG + 0x4000   # a whole track, its sound, and the caller's track
+DIRECT_CHORUS_PCM = DIRECT_CHORUS + 0x8000
+DIRECT_OWN_SONG = DIRECT_CHORUS + 0xA000
 DIRECT_SHOWN_STEP = 0x80000        # main shows FRAMEBUFFER and, every other frame, this far behind it
 DIRECT_DEPTH_OFFSET = 0x110000     # the depth surface's offset in VRAM
 DIRECT_MODE_NORMAL, DIRECT_MODE_NOT_HELD, DIRECT_MODE_PAD_WAIT, DIRECT_MODE_STALLED_LIST, DIRECT_MODE_LONG_CALLBACK, \
@@ -3273,6 +3279,24 @@ DIRECT_IMPORTS += (
         ("sceUmdGetErrorStat", 0x20628E6F), ("sceUmdWaitDriveStat", 0x8EF08FCE),
         ("sceUmdWaitDriveStatWithTimer", 0x56202973), ("sceUmdWaitDriveStatCB", 0x4A9E5E29),
         ("sceUmdCancelWaitDriveStat", 0x6AF9B50A))),
+    ("sceAtrac3plus", (("sceAtracSetDataAndGetID", 0x7A20E7AF), ("sceAtracReleaseAtracID", 0x61EB33F5),
+        ("sceAtracDecodeData", 0x6A8C3CD5), ("sceAtracGetRemainFrame", 0x9AE849A7),
+        ("sceAtracGetStreamDataInfo", 0x5D268707), ("sceAtracAddStreamData", 0x7DB31251),
+        ("sceAtracGetNextDecodePosition", 0xE23E3A35), ("sceAtracGetSoundSample", 0xA2BBA8BE),
+        ("sceAtracGetLoopStatus", 0xFAA4F89B), ("sceAtracSetLoopNum", 0x868120B5),
+        ("sceAtracResetPlayPosition", 0x644E5607), ("sceAtracReinit", 0x132F1ECA),
+        ("sceAtracSetHalfwayBufferAndGetID", 0x0FAE370E), ("sceAtracSetHalfwayBuffer", 0x3F6E26B5),
+        ("sceAtracSetData", 0x0E2A73AB), ("sceAtracGetAtracID", 0x780F88D1),
+        ("sceAtracGetBufferInfoForResetting", 0x2DD3E298), ("sceAtracGetBufferInfoForReseting", 0xCA3CA3D2),
+        ("sceAtracGetChannel", 0x31668BAA), ("sceAtracGetNextSample", 0x36FAABFB),
+        ("sceAtracGetBitrate", 0xA554A158), ("sceAtracGetOutputChannel", 0xB3B5D042),
+        ("sceAtracGetMaxSample", 0xD6A5F2F7), ("sceAtracSetAA3DataAndGetID", 0x5622B7C1),
+        ("sceAtracSetAA3HalfwayBufferAndGetID", 0x5DD66588), ("sceAtracSetMOutDataAndGetID", 0x472E3825),
+        ("sceAtracSetMOutHalfwayBuffer", 0x5CF9D852), ("sceAtracSetMOutHalfwayBufferAndGetID", 0x9CD7DE03),
+        ("sceAtracSetMOutData", 0xF6837A1A), ("sceAtracSetSecondBuffer", 0x83BF7AFD),
+        ("sceAtracGetSecondBufferInfo", 0x83E85EA0), ("sceAtracEndEntry", 0xD5C28CC0),
+        ("sceAtracIsSecondBufferNeeded", 0xECA32A99), ("sceAtracGetInternalErrorInfo", 0xE88F759B),
+        ("_sceAtracGetContextAddress", 0x231FC6B7))),
 )
 V0, S2 = 2, 18
 
@@ -3342,23 +3366,66 @@ DIRECT_CALLBACK_OWNERS = ("ticker", "waiter", "sleeper", "joiner", "receiver")
 
 #: The guest's disc and Memory Stick names, which its data segment holds as strings.
 DIRECT_NAMES = ("disc0:/PSP_GAME/DATA.BIN", "disc0:/PSP_GAME/SMALL.BIN", "SMALL.BIN", "disc0:/PSP_GAME", "disc0:",
-                "umd0:", "ms0:", "ms0:/DIR", "ms0:/DIR/A.BIN", "ms0:/DIR/B.BIN", "ms0:/OPEN.BIN", "fatms0:", "msstor0p1:")
+                "umd0:", "ms0:", "ms0:/DIR", "ms0:/DIR/A.BIN", "ms0:/DIR/B.BIN", "ms0:/OPEN.BIN", "fatms0:", "msstor0p1:",
+                "disc0:/PSP_GAME/SONG.AT3", "disc0:/PSP_GAME/CHORUS.AT3")
+
+
+#: Four stereo ATRAC3+ units: random bytes made for the tests (tests/native/atrac3p_bridge_selftest.c) that happen
+#: to be valid. Their histories hold gain points, sine waves and window shapes.
+DIRECT_CHORUS_UNITS = (
+    "21447b4234d4ff12ad705dc3efa0a012d0a1a3a7b385556c263ef0220cfbbb2cdb89ea8b8c4efcf4",
+    "210012e94c8a1d71ec9a94dd4d32065f6eafcd3dcfec44e9b9c0722bfcb4072cd0aa6ecb107cf293",
+    "3022051c351c6bd1bac9ec412ccab2a145be280b2f23c0b00bf990193adb547c9c0eb459d133cdf1",
+    "2046308fab31b3d3f4e7817f62ec8f7e4b6d14fcf0316b1b330976ffb1e20dfe961721fa83dc8635",
+)
+
+
+def _direct_song(frames: int) -> bytes:
+    """A plain stereo ATRAC3 track of project-made frames that differ (at3-synth, #3703; the C text is in
+    tests/native/atrac3p_bridge_selftest.c)."""
+    def unit(tag: int) -> bytes:
+        lines = [0] * 8
+        lines[tag % 8] = (-1 if tag // 8 & 1 else 1) * (12 + tag % 19)
+        lines[tag % 8 ^ 4] = 6
+        bits = "".join(f"{value & (1 << width) - 1:0{width}b}" for value, width in (
+            (0x28, 6), (0, 2), (0, 3), (0, 5), (0, 5), (1, 1), (7, 3), (51, 6), *((line, 6) for line in lines)))
+        return int(bits.ljust(152 * 8, "0"), 2).to_bytes(152, "big")
+
+    data = b"".join(unit(3 * frame + 1) + unit(3 * frame + 2) for frame in range(frames))
+    format_chunk = struct.pack("<HHIIHHHHIHHHH", 0x0270, 2, 44100, 13092, 304, 0, 14, 1, 4096, 0, 0, 1, 0)
+    return _riff(b"fmt ", format_chunk, b"fact", struct.pack("<II", (frames - 2) * 1024, 1024), b"data", data)
+
+
+def _direct_chorus(frames: int) -> bytes:
+    """A stereo ATRAC3+ track of DIRECT_CHORUS_UNITS."""
+    units = [bytes.fromhex(unit).ljust(744, b"\0") for unit in DIRECT_CHORUS_UNITS]
+    format_chunk = struct.pack("<HHIIHHH", 0xFFFE, 2, 44100, 16021, 744, 0, 34).ljust(52, b"\0")
+    return _riff(b"fmt ", format_chunk, b"fact", struct.pack("<II", (frames - 2) * 2048, 2048),
+                 b"data", b"".join(units[frame % 4] for frame in range(frames)))
+
+
+def _riff(*chunks: bytes) -> bytes:
+    """A WAVE file of these (name, contents, name, contents, ...)."""
+    body = b"".join(name + struct.pack("<I", len(data)) + data for name, data in zip(chunks[::2], chunks[1::2], strict=True))
+    return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WAVE" + body
 
 
 def _direct_disc(change: int | None = None) -> bytes:
     """The guest's disc image: a file it reads in long pieces and a small one, of bytes made here. ``change``:
     a sector to alter, which gives another disc."""
-    root_lba, game_lba, small_lba, data_lba, sectors = 17, 18, 19, 21, 80
+    root_lba, game_lba, small_lba, data_lba, song_lba, chorus_lba, sectors = 17, 18, 19, 21, 80, 92, 112
     contents = {small_lba: bytes(index * 7 & 0xFF for index in range(3000)),
-                data_lba: b"".join(struct.pack("<I", index * 0x9E3779B1 & 0xFFFFFFFF) for index in range(28741))}
+                data_lba: b"".join(struct.pack("<I", index * 0x9E3779B1 & 0xFFFFFFFF) for index in range(28741)),
+                song_lba: _direct_song(36), chorus_lba: _direct_chorus(40)}
     image = bytearray(sectors * 2048)
     root, up = (_iso_dir_record(name, root_lba, 2048, True) for name in (b"\0", b"\1"))
     image[16 * 2048:16 * 2048 + 7] = b"\1CD001\1"
     image[16 * 2048 + 156:16 * 2048 + 190] = root
     for lba, records in ((root_lba, (root, up, _iso_dir_record(b"PSP_GAME", game_lba, 2048, True))),
                          (game_lba, (_iso_dir_record(b"\0", game_lba, 2048, True), up,
-                                     _iso_dir_record(b"DATA.BIN;1", data_lba, len(contents[data_lba]), False),
-                                     _iso_dir_record(b"SMALL.BIN;1", small_lba, len(contents[small_lba]), False)))):
+                                     *(_iso_dir_record(name, start, len(contents[start]), False) for name, start in (
+                                         (b"DATA.BIN;1", data_lba), (b"SMALL.BIN;1", small_lba),
+                                         (b"SONG.AT3;1", song_lba), (b"CHORUS.AT3;1", chorus_lba)))))):
         data = b"".join(records)
         image[lba * 2048:lba * 2048 + len(data)] = data
     for lba, data in contents.items():
@@ -3374,7 +3441,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
     names = bytearray()
     offsets: dict[str, int] = {}
     for text in ("worker", "ticker", "waiter", "sleeper", "joiner", "child", "sender", "receiver", "player", "speaker", "caller",
-                 "reader", *DIRECT_NAMES, *(library for library, _ in DIRECT_IMPORTS)):
+                 "reader", "singer", "chorus", *DIRECT_NAMES, *(library for library, _ in DIRECT_IMPORTS)):
         offsets[text] = MODULE_INFO_SIZE + len(names)
         names += text.encode("ascii") + b"\0"
     libstub = (MODULE_INFO_SIZE + len(names) + 3) & ~3
@@ -3392,6 +3459,9 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
                                   "feed_sum", "feed_moved", "give_timeout",
                                   "pool_a", "pool_b", "pool_c", "pool_d", "pool_timeout", "pool_sum", *(f"feed_{word}" for word in range(11)),
                                   "reader_id", "file", "file_sum",
+                                  "singer_id", "chorus_id", "song_file", "song", "song_samples", "song_end",
+                                  "song_left", "song_at", "song_room", "song_offset", "song_sum", "chorus_track",
+                                  "chorus_samples", "chorus_end", "chorus_left", "chorus_sum",
                                   "clock", "clock_high", "channel", "turn", "player_sum", "speaker_sum",
                                   "main_moved", "main_word", *(f"main_word_{word}" for word in range(1, 15)),
                                   *(f"send_{word}" for word in range(12)),
@@ -3420,7 +3490,7 @@ def _direct_data() -> tuple[bytes, dict[str, int], tuple[_PrxSection, ...], list
         _PrxSection(".rodata.sceNid", 1, 2, nids, config - nids, 4),
         _PrxSection(".data", 1, 3, config, end - config, 4),
     )
-    return bytes(data), offsets, sections, relocations, end + 704
+    return bytes(data), offsets, sections, relocations, end + 768
 
 
 def _direct_code(at: dict[str, int]) -> _Assembler:
@@ -3520,7 +3590,8 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.label("started")
     for name, priority in (("worker", 0x30), ("ticker", 0x18), ("waiter", 0x14), ("sleeper", 0x16),
                            ("joiner", 0x17), ("sender", 0x19), ("receiver", 0x15),
-                           ("player", 0x11), ("speaker", 0x12), ("caller", 0x1C), ("reader", 0x1A)):
+                           ("player", 0x11), ("speaker", 0x12), ("caller", 0x1C), ("reader", 0x1A),
+                           ("singer", 0x13), ("chorus", 0x1D)):
         asm.li(A0, BASE + DIRECT_DATA_VADDR + at[name])
         asm.la(A1, name)
         asm.emit(_i(0x09, ZERO, A2, priority), _i(0x09, ZERO, A3, 0x1000))
@@ -3622,6 +3693,8 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
              _i(0x2B, S2, T0, 96), _i(0x2B, S2, T1, 100))   # the caller's and the feeder's
     asm.emit(_i(0x23, S1, T0, shared("pool_sum")), _i(0x23, S1, T1, shared("file_sum")),
              _i(0x2B, S2, T0, 104), _i(0x2B, S2, T1, 108))   # the pools' waiters' and the reader's
+    asm.emit(_i(0x23, S1, T0, shared("song_sum")), _i(0x23, S1, T1, shared("chorus_sum")),
+             _i(0x2B, S2, T0, 112), _i(0x2B, S2, T1, 116))   # the two music threads'
     asm.li(A0, FRAMEBUFFER)
     asm.emit(_i(0x0C, S0, T0, 1), _r(ZERO, T0, T0, DIRECT_SHOWN_STEP.bit_length() - 1, 0x00), _r(A0, T0, A0, 0, 0x21))
     asm.emit(_i(0x09, ZERO, A1, STRIDE), _i(0x09, ZERO, A2, PIXEL_FORMAT))
@@ -3999,6 +4072,92 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
     asm.move(V0, ZERO)
     asm.epilogue(S1)
 
+    def decode_frame(track: str, name: str, pcm: int) -> None:
+        """One frame: the answer, the three words it writes and some of the sound go into the thread's sum."""
+        asm.li(A1, pcm)
+        asm.emit(_i(0x23, S1, A0, shared(track)), _i(0x09, S1, A2, shared(f"{name}_samples")),
+                 _i(0x09, S1, A3, shared(f"{name}_end")))
+        asm.call("sceAtracDecodeData", _i(0x09, S1, T0, shared(f"{name}_left")))
+        add_answer(f"{name}_sum", f"{name}_samples", f"{name}_end", f"{name}_left")
+        asm.li(T2, pcm)
+        for offset in range(0, 4096, 508):
+            asm.emit(_i(0x23, T2, T1, offset), _r(T0, T0, T0, 0, 0x21), _r(T0, T1, T0, 0, 0x21))
+        asm.emit(_i(0x2B, S1, T0, shared(f"{name}_sum")))
+
+    # singer: streams the ATRAC3 track from the disc through a small buffer, again and again.
+    asm.label("singer")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.li(A0, BASE + DIRECT_DATA_VADDR + at["disc0:/PSP_GAME/SONG.AT3"])
+    asm.emit(_i(0x09, ZERO, A1, 1))
+    asm.call("sceIoOpen", _r(ZERO, ZERO, A2, 0, 0x21))
+    asm.emit(_i(0x2B, S1, V0, shared("song_file")))
+    asm.label("song_begins")
+    asm.emit(_i(0x23, S1, A0, shared("song_file")))
+    asm.move(A1, ZERO)
+    asm.call("sceIoLseek32", _r(ZERO, ZERO, A2, 0, 0x21))
+    asm.li(A1, DIRECT_SONG)
+    asm.emit(_i(0x23, S1, A0, shared("song_file")))
+    asm.call("sceIoRead", _i(0x09, ZERO, A2, DIRECT_SONG_BUFFER))
+    asm.li(A0, DIRECT_SONG)
+    asm.call("sceAtracSetDataAndGetID", _i(0x09, ZERO, A1, DIRECT_SONG_BUFFER))
+    asm.emit(_i(0x2B, S1, V0, shared("song")))
+    add_answer("song_sum")
+    asm.label("song_goes_on")
+    decode_frame("song", "song", DIRECT_SONG_PCM)
+    asm.emit(_i(0x23, S1, A0, shared("song")), _i(0x09, S1, A1, shared("song_at")), _i(0x09, S1, A2, shared("song_room")))
+    asm.call("sceAtracGetStreamDataInfo", _i(0x09, S1, A3, shared("song_offset")))
+    asm.emit(_i(0x23, S1, T0, shared("song_room")), _i(0x0B, T0, T0, 0x400))
+    asm.branch(0x05, T0, ZERO, "song_is_fed")
+    asm.emit(_i(0x23, S1, A0, shared("song_file")), _i(0x23, S1, A1, shared("song_offset")))
+    asm.call("sceIoLseek32", _r(ZERO, ZERO, A2, 0, 0x21))
+    asm.emit(_i(0x23, S1, A0, shared("song_file")), _i(0x23, S1, A1, shared("song_at")))
+    asm.call("sceIoRead", _i(0x23, S1, A2, shared("song_room")))
+    asm.emit(_i(0x23, S1, A0, shared("song")))
+    asm.call("sceAtracAddStreamData", _r(V0, ZERO, A1, 0, 0x21))
+    add_answer("song_sum")
+    asm.label("song_is_fed")
+    asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 3100))
+    asm.emit(_i(0x23, S1, T2, shared("stop")), _i(0x23, S1, T3, shared("song_end")))
+    asm.branch(0x05, T2, ZERO, "song_stops")
+    asm.branch(0x04, T3, ZERO, "song_goes_on")
+    asm.call("sceAtracReleaseAtracID", _i(0x23, S1, A0, shared("song")))
+    asm.branch(0x04, ZERO, ZERO, "song_begins")
+    asm.label("song_stops")
+    asm.call("sceAtracReleaseAtracID", _i(0x23, S1, A0, shared("song")))
+    asm.call("sceIoClose", _i(0x23, S1, A0, shared("song_file")))
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
+    # chorus: the ATRAC3+ track, whole in memory, which repeats for ever.
+    asm.label("chorus")
+    asm.prologue(S1)
+    shared_base(S1)
+    asm.li(A0, BASE + DIRECT_DATA_VADDR + at["disc0:/PSP_GAME/CHORUS.AT3"])
+    asm.emit(_i(0x09, ZERO, A1, 1))
+    asm.call("sceIoOpen", _r(ZERO, ZERO, A2, 0, 0x21))
+    asm.emit(_i(0x2B, S1, V0, shared("chorus_track")))
+    asm.li(A1, DIRECT_CHORUS)
+    asm.li(A2, 0x8000)
+    asm.call("sceIoRead", _i(0x23, S1, A0, shared("chorus_track")))
+    asm.emit(_i(0x2B, S1, V0, shared("chorus_samples")))
+    asm.call("sceIoClose", _i(0x23, S1, A0, shared("chorus_track")))
+    asm.li(A0, DIRECT_CHORUS)
+    asm.call("sceAtracSetDataAndGetID", _i(0x23, S1, A1, shared("chorus_samples")))
+    asm.emit(_i(0x2B, S1, V0, shared("chorus_track")))
+    add_answer("chorus_sum")
+    asm.emit(_i(0x23, S1, A0, shared("chorus_track")))
+    asm.call("sceAtracSetLoopNum", _i(0x09, ZERO, A1, -1))
+    add_answer("chorus_sum")
+    asm.label("chorus_goes_on")
+    decode_frame("chorus_track", "chorus", DIRECT_CHORUS_PCM)
+    asm.call("sceKernelDelayThread", _i(0x09, ZERO, A0, 5300))
+    asm.emit(_i(0x23, S1, T2, shared("stop")))
+    asm.branch(0x04, T2, ZERO, "chorus_goes_on")
+    asm.call("sceAtracReleaseAtracID", _i(0x23, S1, A0, shared("chorus_track")))
+    asm.move(V0, ZERO)
+    asm.epilogue(S1)
+
     # drive: waits for the stopped drive in each of the ways there are.
     asm.label("drive")
     asm.prologue(S1)
@@ -4140,9 +4299,32 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
          ("sceIoRead", "own", own_read, 0x700), ("sceIoClose", "own"), ("own = sceIoDopen", "'disc0:/PSP_GAME"),
          ("sceIoDread", "own", own_read), ("sceIoDread", "own", own_read), ("sceIoDclose", "own"),
          ("sceIoDevctl", "'umd0:", 0x01F20001, 0, 0, info, 8),
-         ("sceIoDevctl", "'ms0:", 0x02415821, "&ticker_callback", 4, 0, 0),
          ("sceIoAssign", "'fatms0:", "'msstor0p1:", "'fatms0:", 0, 0, 0), ("sceKernelDelayThread", 900),
-         ("sceIoUnassign", "'fatms0:"), ("sceIoDevctl", "'ms0:", 0x02415822, "&ticker_callback", 4, 0, 0)),
+         ("sceIoUnassign", "'fatms0:")),
+        (("own = sceIoOpen", "'disc0:/PSP_GAME/SONG.AT3", 1, 0), ("sceIoRead", "own", DIRECT_OWN_SONG, 0x6000),
+         ("sceIoClose", "own"), ("own = sceAtracSetHalfwayBufferAndGetID", DIRECT_OWN_SONG, 0x1000, 0x6000),
+         ("sceAtracAddStreamData", "own", 0x800), ("sceAtracGetAtracID", 0x1001),
+         *((call, "own", info) for call in (
+             "sceAtracGetRemainFrame", "sceAtracGetNextDecodePosition", "sceAtracGetChannel", "sceAtracGetNextSample",
+             "sceAtracGetBitrate", "sceAtracGetOutputChannel", "sceAtracGetMaxSample", "sceAtracGetInternalErrorInfo")),
+         ("sceAtracGetSoundSample", "own", info, info + 4, info + 8), ("sceAtracGetLoopStatus", "own", info, info + 4),
+         ("_sceAtracGetContextAddress", "own"), ("sceAtracDecodeData", "own", own_read, info, info + 4, info + 8),
+         ("sceKernelDelayThread", 900), ("sceAtracDecodeData", "own", own_read, info, info + 4, info + 8),
+         ("sceAtracGetBufferInfoForResetting", "own", 2048, info), ("sceAtracGetBufferInfoForReseting", "own", 2048, info),
+         ("sceAtracResetPlayPosition", "own", 2048, 0x800, 0), ("sceKernelDelayThread", 900),
+         ("sceAtracDecodeData", "own", own_read, info, info + 4, info + 8)),
+        (("sceAtracIsSecondBufferNeeded", "own"), ("sceAtracGetSecondBufferInfo", "own", info, info + 4),
+         ("sceAtracSetSecondBuffer", "own", DIRECT_OWN_SONG, 0x1000), ("sceAtracSetData", "own", DIRECT_OWN_SONG, 0x5600),
+         ("sceAtracDecodeData", "own", own_read, info, info + 4, info + 8),
+         ("sceAtracSetHalfwayBuffer", "own", DIRECT_OWN_SONG, 0x1000, 0x5600),
+         ("sceAtracDecodeData", "own", own_read, info, info + 4, info + 8),
+         ("sceAtracSetMOutData", "own", DIRECT_OWN_SONG, 0x5600),
+         ("sceAtracSetMOutHalfwayBuffer", "own", DIRECT_OWN_SONG, 0x1000, 0x5600),
+         ("sceAtracSetMOutDataAndGetID", DIRECT_OWN_SONG, 0x5600),
+         ("sceAtracSetMOutHalfwayBufferAndGetID", DIRECT_OWN_SONG, 0x1000, 0x5600),
+         ("sceAtracSetAA3DataAndGetID", DIRECT_OWN_SONG, 0x5600, 0x5600, info),
+         ("sceAtracSetAA3HalfwayBufferAndGetID", DIRECT_OWN_SONG, 0x1000, 0x5600, 0x5600),
+         ("sceAtracReinit", 2, 2), ("sceAtracEndEntry",), ("sceAtracReleaseAtracID", "own")),
         # The Memory Stick, without a wait in between: it is no part of a state.
         (("sceIoMkdir", "'ms0:/DIR", 0x1FF), ("own = sceIoOpen", "'ms0:/DIR/A.BIN", 0x602, 0x1FF),
          ("sceIoWrite", "own", mixed, 32), ("sceIoWriteAsync", "own", mixed, 16), ("sceIoWaitAsync", "own", info),
@@ -4154,7 +4336,15 @@ def _direct_code(at: dict[str, int]) -> _Assembler:
          ("sceUmdDeactivate", 1, "'disc0:"),
          ("own_thread = sceKernelCreateThread", "'caller", "code:drive", 0x1B, 0x1000, 0, 0),
          ("sceKernelStartThread", "own_thread", 0, 0), ("sceUmdGetDriveStat",), ("sceKernelDelayThread", 3000),
-         ("sceUmdCancelWaitDriveStat",), ("sceUmdActivate", 1, "'disc0:"), ("sceKernelDelayThread", 900),
+         # Two finished requests, a read and a close, and a Memory Stick callback are there while the drive starts:
+         # the full tier always takes a state then.
+         *((f"pool_{name} = sceIoOpen", "'disc0:/PSP_GAME/SMALL.BIN", 1, 0) for name in "ab"),
+         ("sceIoReadAsync", "pool_a", own_read, 0x300), ("sceIoCloseAsync", "pool_b"), ("sceKernelDelayThread", 900),
+         ("sceIoDevctl", "'ms0:", 0x02415821, "&ticker_callback", 4, 0, 0),
+         ("sceUmdCancelWaitDriveStat",), ("sceUmdActivate", 1, "'disc0:"),
+         ("sceIoDevctl", "'ms0:", 0x02415822, "&ticker_callback", 4, 0, 0),
+         ("sceIoWaitAsync", "pool_a", info), ("sceIoWaitAsync", "pool_b", info), ("sceIoClose", "pool_a"),
+         ("sceKernelDelayThread", 900),
          ("sceUmdReplaceProhibit",),
          ("sceUmdUnRegisterUMDCallBack", "sleeper_callback"), ("sceKernelTerminateDeleteThread", "own_thread")),
     )
@@ -4351,7 +4541,7 @@ def _direct_stream(path: Path) -> dict[int, str]:
 
 # The calls in which a thread can be when a state is taken.
 DIRECT_WAITS = (
-    "sceAudioOutput2OutputBlocking", "sceAudioOutputBlocking", "sceAudioOutputPannedBlocking",
+    "sceAtracDecodeData", "sceAudioOutput2OutputBlocking", "sceAudioOutputBlocking", "sceAudioOutputPannedBlocking",
     "sceAudioSRCOutputBlocking", "sceDisplayWaitVblank", "sceDisplayWaitVblankStart", "sceIoRead",
     "sceKernelAllocateFpl", "sceKernelAllocateFplCB", "sceKernelAllocateVpl", "sceKernelAllocateVplCB",
     "sceKernelDelaySysClockThread", "sceKernelDelaySysClockThreadCB", "sceKernelDelayThread",
@@ -4412,7 +4602,9 @@ DIRECT_HOST_ONLY = {
         "g_frame_prims g_ge_list_commands g_ge_list_sig g_ge_list_through_cmds g_ge_list_through_sprites "
         "g_ge_list_through_vertices g_ge_pixels g_ge_prim_count g_list_nonblack g_list_writes "
         "ge.c:s_fb_direct_accesses ge.c:s_ge_ms_acc ge.c:s_ge_run_tail_words ge.c:s_primitive_profile_through "
-        "ge.c:s_stat ge_gpu.c:s_hm_flips gui.c:s_offscreen_frames perf.c:s_exec sched.c:spun"),
+        "ge.c:s_stat ge_gpu.c:s_hm_flips hle_audio_codec.c:s_atrac_prime_decodes "
+        "hle_audio_codec.c:s_atrac_last_block_us hle_audio_codec.c:s_atrac_release_count "
+        "hle_audio_codec.c:s_atrac_reinit_count gui.c:s_offscreen_frames perf.c:s_exec sched.c:spun"),
     "caches, and buffers filled before each use": (
         "recomp.c:s_lookup_cache recomp.c:g_dtab ge.c:s_ge_state_serial ge.c:s_vtx_addr hle_audio.c:lr"),
     "the host's Memory Stick folder, which no state holds: its free space, and whether new files are noted": (
@@ -4566,14 +4758,39 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             payload[4 + 2 * (4 + nkstate.CPUSTATE_SIZE) + 4 + 4 * S1] ^= 1
             return nkstate.Segment(segment.tag, segment.version, bytes(payload))
 
-        control = temp / "control.nkstate"
+        # And a decoder that starts anew: the history of each plain ATRAC3 track cleared, which is what a
+        # reset leaves. The segment is a track's size, 40 bytes, then per track its record, two words, the
+        # stream window (its size is the record's word 6), and the history's size and bytes, where the
+        # first two words are the errors.
+        def with_reset_decoders(segment: nkstate.Segment) -> nkstate.Segment:
+            if segment.tag != "ATRC":
+                return segment
+            payload = bytearray(segment.payload)
+            size, at, reset = struct.unpack_from("<I", payload)[0], 44, 0
+            for _ in range(8):
+                window_size = struct.unpack_from("<I", payload, at + 24)[0]
+                window, decoder = struct.unpack_from("<2I", payload, at + size)
+                at += size + 8 + (window_size if window else 0)
+                if decoder:
+                    length = struct.unpack_from("<I", payload, at)[0]
+                    if decoder == 0x1001:
+                        payload[at + 12:at + 4 + length] = bytes(length - 8)
+                        reset += 1
+                    at += 4 + length
+            assert at == len(payload) and reset
+            return nkstate.Segment(segment.tag, segment.version, bytes(payload))
+
+        control, no_history = temp / "control.nkstate", temp / "reset.nkstate"
         control.write_bytes(rebuilt([with_changed_word(segment) for segment in parsed.segments]))
+        no_history.write_bytes(rebuilt([with_reset_decoders(segment) for segment in parsed.segments]))
 
         loading = pool.submit(_direct_run, build_dir, SR_REPLAY_CHECKPOINTS=str(temp / "loaded.ckpt"),
                               SR_LOADSTATE=str(state), SR_SAVESTATE_DIR=str(folders["second"]),
                               SR_SAVESTATE_AT="37", **on)
         control_run = pool.submit(_direct_run, build_dir, SR_REPLAY_CHECKPOINTS=str(temp / "control.ckpt"),
                                   SR_LOADSTATE=str(control), **on)
+        reset_run = pool.submit(_direct_run, build_dir, SR_REPLAY_CHECKPOINTS=str(temp / "reset.ckpt"),
+                                SR_LOADSTATE=str(no_history), **on)
         code, out = loading.result()
         need(code == 0 and "status=PASS" in out and f"DIRECTSTATE_LOADED frame={first} " in out
              and "replaying" not in out, f"the loading run exited {code}", out)
@@ -4583,6 +4800,9 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
         code, out = control_run.result()
         need(code == 0 and "DIRECTSTATE_LOADED " in out and not same_after(first, temp / "control.ckpt", plain),
              "a state with a changed register went unnoticed", out)
+        code, out = reset_run.result()
+        need(code == 0 and "DIRECTSTATE_LOADED " in out and not same_after(first, temp / "reset.ckpt", plain),
+             "a state whose decoders begin anew went unnoticed", out)
 
         code, out = _direct_run(build_dir, SR_REPLAY_CHECKPOINTS=str(temp / "again.ckpt"),
                                 SR_LOADSTATE=str(folders["second"] / DIRECT_FILE), **on)
@@ -4712,7 +4932,7 @@ def direct_state_smoke(build_dir: Path, plain_build_dir: Path | None = None) -> 
             ("another GE time model", "segment-payload", "SR_GE_TIMING",
              {"SR_LOADSTATE": str(state), "SR_GE_TIMING": "1"}),
             ("another disc", "segment-payload", "the disc image is not the one",
-             {"SR_LOADSTATE": str(state), "PSP_ISO": load_disc("other", _direct_disc(change=40))}),
+             {"SR_LOADSTATE": str(state), "PSP_ISO": load_disc("other", _direct_disc(change=39))}),
             ("no disc", "segment-payload", "is not open", {"SR_LOADSTATE": str(state), "PSP_ISO": None}),
             ("another file behind an open name", "segment-payload", "is not where it was",
              {"SR_LOADSTATE": load("file", rebuilt([with_other_file(entry) for entry in parsed.segments]))}),

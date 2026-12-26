@@ -25,9 +25,10 @@
 #ifndef SR_ATRAC3P_BRIDGE_H
 #define SR_ATRAC3P_BRIDGE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
-/* The bridge's own interface needs only <stdint.h>: a caller that also uses the decoder's
+/* The bridge's own interface needs only standard headers: a caller that also uses the decoder's
  * constants (ATRAC3P_FRAME_SAMPLES, ATRAC3P_MAX_CHANNELS, ...) includes atrac3p/atrac3p_api.h,
  * which needs the FFmpeg subset's include paths; this header does not, so any runtime unit can
  * include it. */
@@ -70,6 +71,15 @@ int atrac3p_bridge_decode(Atrac3pBridge *b, const uint8_t *frame, int frame_size
 int atrac3p_bridge_reset(Atrac3pBridge *b);
 
 /*
+ * All of the decoder's history and its latched error, for a save state (#2146): `move` is called
+ * for each piece and copies it out, or in for a load; it returns 0 or a negative code. Only the
+ * same build may load the pieces, into an instance of the same configuration. Returns 0 on success;
+ * after a failed load the instance is only fit to be destroyed.
+ */
+typedef int (*SrAtracStateMove)(void *opaque, void *bytes, size_t size);
+int atrac3p_bridge_state(Atrac3pBridge *b, SrAtracStateMove move, void *opaque);
+
+/*
  * Release the instance. Safe to call with NULL.
  */
 void atrac3p_bridge_destroy(Atrac3pBridge *b);
@@ -82,6 +92,7 @@ int atrac3_bridge_create(int channels, int block_align,
 int atrac3_bridge_decode(Atrac3Bridge *b, const uint8_t *frame, int frame_size,
                          int16_t *pcm_out, int *samples_out);
 int atrac3_bridge_reset(Atrac3Bridge *b);
+int atrac3_bridge_state(Atrac3Bridge *b, SrAtracStateMove move, void *opaque);
 void atrac3_bridge_destroy(Atrac3Bridge *b);
 
 #endif /* SR_ATRAC3P_BRIDGE_H */

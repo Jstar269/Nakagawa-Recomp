@@ -589,6 +589,163 @@ static void test_atrac3_synth_frames(void)
     atrac3_bridge_destroy(b);
 }
 
+/* #2146: a decoder's history goes into a new instance of the same configuration (a save state), which then
+ * decodes what the first one does. One that begins without it does not, or the frames here would show
+ * nothing. */
+enum { HISTORY_FRAMES = 12, HISTORY_BYTES = 1 << 20 };
+typedef struct {
+    uint8_t bytes[HISTORY_BYTES];
+    size_t at, len;
+    int loading;
+} HistoryCopy;
+static int history_move(void *opaque, void *bytes, size_t size)
+{
+    HistoryCopy *c = (HistoryCopy *)opaque;
+    if (size > (c->loading ? c->len : sizeof(c->bytes)) - c->at) return AVERROR(EINVAL);
+    if (c->loading) memcpy(bytes, c->bytes + c->at, size);
+    else memcpy(c->bytes + c->at, bytes, size);
+    c->at += size;
+    return 0;
+}
+
+/* Four stereo ATRAC3+ frames: random bytes made for this test that happen to be valid units. In this order
+ * their histories hold gain points, sine waves, both window shapes, and all of these at once. */
+#define AT3P_HISTORY_ALIGN 744
+static const uint8_t AT3P_HISTORY_UNITS[4][40] = {
+    { 0x21, 0x44, 0x7b, 0x42, 0x34, 0xd4, 0xff, 0x12, 0xad, 0x70, 0x5d, 0xc3, 0xef, 0xa0,
+      0xa0, 0x12, 0xd0, 0xa1, 0xa3, 0xa7, 0xb3, 0x85, 0x55, 0x6c, 0x26, 0x3e, 0xf0, 0x22,
+      0x0c, 0xfb, 0xbb, 0x2c, 0xdb, 0x89, 0xea, 0x8b, 0x8c, 0x4e, 0xfc, 0xf4 },
+    { 0x21, 0x00, 0x12, 0xe9, 0x4c, 0x8a, 0x1d, 0x71, 0xec, 0x9a, 0x94, 0xdd, 0x4d, 0x32,
+      0x06, 0x5f, 0x6e, 0xaf, 0xcd, 0x3d, 0xcf, 0xec, 0x44, 0xe9, 0xb9, 0xc0, 0x72, 0x2b,
+      0xfc, 0xb4, 0x07, 0x2c, 0xd0, 0xaa, 0x6e, 0xcb, 0x10, 0x7c, 0xf2, 0x93 },
+    { 0x30, 0x22, 0x05, 0x1c, 0x35, 0x1c, 0x6b, 0xd1, 0xba, 0xc9, 0xec, 0x41, 0x2c, 0xca,
+      0xb2, 0xa1, 0x45, 0xbe, 0x28, 0x0b, 0x2f, 0x23, 0xc0, 0xb0, 0x0b, 0xf9, 0x90, 0x19,
+      0x3a, 0xdb, 0x54, 0x7c, 0x9c, 0x0e, 0xb4, 0x59, 0xd1, 0x33, 0xcd, 0xf1 },
+    { 0x20, 0x46, 0x30, 0x8f, 0xab, 0x31, 0xb3, 0xd3, 0xf4, 0xe7, 0x81, 0x7f, 0x62, 0xec,
+      0x8f, 0x7e, 0x4b, 0x6d, 0x14, 0xfc, 0xf0, 0x31, 0x6b, 0x1b, 0x33, 0x09, 0x76, 0xff,
+      0xb1, 0xe2, 0x0d, 0xfe, 0x96, 0x17, 0x21, 0xfa, 0x83, 0xdc, 0x86, 0x35 },
+};
+static void at3p_history_frame(uint8_t *frame, int f)
+{
+    memset(frame, 0, AT3P_HISTORY_ALIGN);
+    memcpy(frame, AT3P_HISTORY_UNITS[f % 4], sizeof(AT3P_HISTORY_UNITS[0]));
+}
+
+/* A plain stereo ATRAC3 frame (at3-synth), or a joint-stereo one: there the second unit lies backwards from
+ * the frame's end, behind the pair's weighting (4 bits) and its four matrix indices (2 bits each), with a
+ * unit id of 2 bits. */
+#define AT3_HISTORY_ALIGN 304
+static void at3_history_frame(uint8_t *frame, int f, int joint)
+{
+    uint8_t unit[152];
+    at3_synth_unit(frame, 152u, 3u * (uint32_t)f + 1u);
+    at3_synth_unit(unit, 152u, 3u * (uint32_t)f + 2u);
+    if (!joint) {
+        memcpy(frame + 152, unit, sizeof(unit));
+        return;
+    }
+    uint8_t second[152] = {0};
+    uint32_t bit = 0;
+    at3_synth_put(second, &bit, (uint32_t)(f * 5 + 1) & 15u, 4u);
+    at3_synth_put(second, &bit, (uint32_t)(f * 29 + 7) & 255u, 8u);
+    at3_synth_put(second, &bit, 3u, 2u);
+    for (uint32_t i = 6u; i < 100u; i++)
+        at3_synth_put(second, &bit, (unit[i >> 3] >> (7u - (i & 7u))) & 1u, 1u);
+    for (int i = 0; i < 152; i++) frame[151 + 152 - i] = second[i];
+}
+
+static void test_history_moves_to_a_new_decoder(void)
+{
+    static const char *const KIND[3] = { "ATRAC3+", "plain ATRAC3", "joint-stereo ATRAC3" };
+    static HistoryCopy copy;
+    static uint8_t frames[HISTORY_FRAMES][AT3P_HISTORY_ALIGN];
+    static int16_t plain[HISTORY_FRAMES][2 * ATRAC3P_FRAME_SAMPLES], pcm[2 * ATRAC3P_FRAME_SAMPLES];
+    for (int kind = 0; kind < 3; kind++) {
+        const int align = kind ? AT3_HISTORY_ALIGN : AT3P_HISTORY_ALIGN;
+        const size_t bytes = 2u * sizeof(int16_t) * (size_t)(kind ? ATRAC3_FRAME_SAMPLES : ATRAC3P_FRAME_SAMPLES);
+        uint8_t ext[14];
+        at3_extradata(ext, kind == 2, 1);
+#define HISTORY_CREATE(p, q) (kind ? atrac3_bridge_create(2, align, ext, &(q)) : atrac3p_bridge_create(2, align, &(p)))
+#define HISTORY_DECODE(p, q, f) \
+        (kind ? atrac3_bridge_decode((q), frames[f], align, pcm, &n) : atrac3p_bridge_decode((p), frames[f], align, pcm, &n))
+#define HISTORY_STATE(p, q) (kind ? atrac3_bridge_state((q), history_move, &copy) : atrac3p_bridge_state((p), history_move, &copy))
+#define HISTORY_DESTROY(p, q) (kind ? atrac3_bridge_destroy(q) : atrac3p_bridge_destroy(p))
+        Atrac3pBridge *p = NULL;
+        Atrac3Bridge *q = NULL;
+        int n = 0, decoded = 1, same = 1, fresh_differs = 1, kept = 1;
+        for (int f = 0; f < HISTORY_FRAMES; f++) {
+            if (kind) at3_history_frame(frames[f], f, kind == 2);
+            else at3p_history_frame(frames[f], f);
+        }
+        CHECK(HISTORY_CREATE(p, q) == 0, "history: create the first decoder");
+        if (!p && !q) return;
+        for (int f = 0; f < HISTORY_FRAMES; f++) {
+            if (HISTORY_DECODE(p, q, f) != 0) decoded = 0;
+            memcpy(plain[f], pcm, bytes);
+        }
+        HISTORY_DESTROY(p, q);
+        for (int cut = 1; cut < HISTORY_FRAMES && decoded; cut++) {
+            Atrac3pBridge *p1 = NULL, *p2 = NULL, *p3 = NULL;
+            Atrac3Bridge *q1 = NULL, *q2 = NULL, *q3 = NULL;
+            if (HISTORY_CREATE(p1, q1) || HISTORY_CREATE(p2, q2) || HISTORY_CREATE(p3, q3)) { same = 0; break; }
+            for (int f = 0; f < cut; f++) (void)HISTORY_DECODE(p1, q1, f);
+            memset(&copy, 0, sizeof(copy));
+            if (HISTORY_STATE(p1, q1) != 0) same = 0;
+            copy.len = copy.at;
+            copy.at = 0;
+            copy.loading = 1;
+            if (HISTORY_STATE(p2, q2) != 0 || copy.at != copy.len) same = 0;
+            for (int f = cut; f < HISTORY_FRAMES; f++)
+                if (HISTORY_DECODE(p2, q2, f) != 0 || memcmp(pcm, plain[f], bytes) != 0) same = 0;
+            /* Taking the history leaves the first decoder as it was. */
+            if (HISTORY_DECODE(p1, q1, cut) != 0 || memcmp(pcm, plain[cut], bytes) != 0) kept = 0;
+            if (HISTORY_DECODE(p3, q3, cut) != 0 || memcmp(pcm, plain[cut], bytes) == 0) fresh_differs = 0;
+            HISTORY_DESTROY(p1, q1);
+            HISTORY_DESTROY(p2, q2);
+            HISTORY_DESTROY(p3, q3);
+        }
+        if (!decoded || !same || !kept || !fresh_differs) fprintf(stderr, "history: %s\n", KIND[kind]);
+        CHECK(decoded, "history: every frame of the test decodes");
+        CHECK(same, "history: a decoder that took over the history goes on as the first one");
+        CHECK(kept, "history: taking it leaves the decoder as it was");
+        CHECK(fresh_differs, "history: a decoder without it gives other sound at every cut");
+#undef HISTORY_CREATE
+#undef HISTORY_DECODE
+#undef HISTORY_STATE
+#undef HISTORY_DESTROY
+    }
+
+    /* A value no decoded frame leaves is refused, before anything indexes by it; a latched failure moves
+     * alone, because only a reset ends it. */
+    Atrac3pBridge *p = NULL;
+    Atrac3Bridge *q = NULL;
+    uint8_t ext[14], bad[AT3_HISTORY_ALIGN] = {0};
+    int n = 0;
+    at3_extradata(ext, 0, 1);
+    CHECK(atrac3p_bridge_create(2, AT3P_HISTORY_ALIGN, &p) == 0 &&
+          atrac3_bridge_create(2, AT3_HISTORY_ALIGN, ext, &q) == 0, "history: create the refusing decoders");
+    if (!p || !q) return;
+    memset(&copy, 0xff, sizeof(copy));   /* -1 everywhere */
+    copy.at = 0;
+    copy.loading = 1;
+    copy.len = sizeof(copy.bytes);
+    memset(copy.bytes, 0, 2 * sizeof(int));   /* the latched errors: none */
+    CHECK(atrac3p_bridge_state(p, history_move, &copy) == AVERROR_INVALIDDATA, "history: an ATRAC3+ index is refused");
+    copy.at = 0;
+    CHECK(atrac3_bridge_state(q, history_move, &copy) == AVERROR_INVALIDDATA, "history: an ATRAC3 index is refused");
+    copy.at = copy.len = 5;
+    CHECK(atrac3_bridge_state(q, history_move, &copy) == AVERROR(EINVAL), "history: a short copy is refused");
+    atrac3_bridge_destroy(q);
+    q = NULL;
+    if (atrac3_bridge_create(2, AT3_HISTORY_ALIGN, ext, &q) != 0) return;
+    CHECK(atrac3_bridge_decode(q, bad, sizeof(bad), pcm, &n) < 0, "history: a bad frame fails");
+    memset(&copy, 0, sizeof(copy));
+    CHECK(atrac3_bridge_state(q, history_move, &copy) == 0 && copy.at == sizeof(int),
+          "history: a failed decoder's error moves alone");
+    atrac3_bridge_destroy(q);
+    atrac3p_bridge_destroy(p);
+}
+
 static void test_title_accept_refusals(void)
 {
     uint8_t buf[256];
@@ -674,6 +831,7 @@ int main(void)
     test_invalid_gain_frame_refuses_once();
     test_atrac3_bridge();
     test_atrac3_synth_frames();
+    test_history_moves_to_a_new_decoder();
     test_title_accept_refusals();
     test_av_size_mult();
 

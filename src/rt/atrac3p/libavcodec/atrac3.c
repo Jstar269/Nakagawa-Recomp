@@ -21,8 +21,8 @@
  */
 
 /*
- * Modified by Nakagawa Recomp contributors, 2026-10-20, 2026-11-17 and 2026-11-21.
- * The local changes are marked LOCAL DELTA and listed in ../PROVENANCE.md.
+ * Modified by Nakagawa Recomp contributors, 2026-10-20, 2026-11-17, 2026-11-21 and
+ * 2026-12-26. The local changes are marked LOCAL DELTA and listed in ../PROVENANCE.md.
  */
 
 /**
@@ -1101,4 +1101,48 @@ void atrac3_close(AVCodecContext *avctx)
 {
     if (avctx)
         (void)atrac3_decode_close(avctx);
+}
+
+/* LOCAL DELTA (Nakagawa recomp, 2026-12-26): as atrac3p_context_state(). Upstream has no
+ * counterpart. */
+int atrac3_context_state(AVCodecContext *avctx, atrac3p_state_move move, void *opaque)
+{
+    ATRAC3Context *q = avctx->priv_data;
+    int ret, i, j, k;
+
+    if ((ret = move(opaque, q->matrix_coeff_index_prev, sizeof(q->matrix_coeff_index_prev))) < 0 ||
+        (ret = move(opaque, q->matrix_coeff_index_now,  sizeof(q->matrix_coeff_index_now)))  < 0 ||
+        (ret = move(opaque, q->matrix_coeff_index_next, sizeof(q->matrix_coeff_index_next))) < 0 ||
+        (ret = move(opaque, q->weighting_delay, sizeof(q->weighting_delay))) < 0 ||
+        (ret = move(opaque, q->temp_buf, sizeof(q->temp_buf))) < 0 ||
+        (ret = move(opaque, q->units, avctx->channels * sizeof(*q->units))) < 0)
+        return ret;
+
+    /* What the next frame uses as an index has to be a value a decoder leaves. */
+    for (i = 0; i < MAX_JS_PAIRS; i++) {
+        for (j = 0; j < 4; j++)
+            if ((unsigned)q->matrix_coeff_index_prev[i][j] > 3 ||
+                (unsigned)q->matrix_coeff_index_now[i][j]  > 3 ||
+                (unsigned)q->matrix_coeff_index_next[i][j] > 3)
+                return AVERROR_INVALIDDATA;
+        for (j = 0; j < 6; j++)
+            if ((unsigned)q->weighting_delay[i][j] > 7)
+                return AVERROR_INVALIDDATA;
+    }
+    for (i = 0; i < avctx->channels; i++) {
+        const ChannelUnit *unit = &q->units[i];
+
+        if ((unsigned)unit->gc_blk_switch > 1)
+            return AVERROR_INVALIDDATA;
+        for (j = 0; j < 8; j++) {
+            const AtracGainInfo *g = &unit->gain_block[j / 4].g_block[j % 4];
+
+            if ((unsigned)g->num_points > 7)
+                return AVERROR_INVALIDDATA;
+            for (k = 0; k < 7; k++)
+                if ((unsigned)g->lev_code[k] > 15 || (unsigned)g->loc_code[k] > 31)
+                    return AVERROR_INVALIDDATA;
+        }
+    }
+    return 0;
 }

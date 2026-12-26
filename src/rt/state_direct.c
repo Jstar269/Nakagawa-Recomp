@@ -253,6 +253,41 @@ static const uint32_t k_held_imports[] = {
     0x56202973u, /* sceUmdWaitDriveStatWithTimer */
     0x4a9e5e29u, /* sceUmdWaitDriveStatCB */
     0x6af9b50au, /* sceUmdCancelWaitDriveStat */
+    0x7a20e7afu, /* sceAtracSetDataAndGetID */
+    0x61eb33f5u, /* sceAtracReleaseAtracID */
+    0x6a8c3cd5u, /* sceAtracDecodeData */
+    0x9ae849a7u, /* sceAtracGetRemainFrame */
+    0x5d268707u, /* sceAtracGetStreamDataInfo */
+    0x7db31251u, /* sceAtracAddStreamData */
+    0xe23e3a35u, /* sceAtracGetNextDecodePosition */
+    0xa2bba8beu, /* sceAtracGetSoundSample */
+    0xfaa4f89bu, /* sceAtracGetLoopStatus */
+    0x868120b5u, /* sceAtracSetLoopNum */
+    0x644e5607u, /* sceAtracResetPlayPosition */
+    0x132f1ecau, /* sceAtracReinit */
+    0x0fae370eu, /* sceAtracSetHalfwayBufferAndGetID */
+    0x3f6e26b5u, /* sceAtracSetHalfwayBuffer */
+    0x0e2a73abu, /* sceAtracSetData */
+    0x780f88d1u, /* sceAtracGetAtracID */
+    0x2dd3e298u, /* sceAtracGetBufferInfoForResetting */
+    0xca3ca3d2u, /* sceAtracGetBufferInfoForReseting */
+    0x31668baau, /* sceAtracGetChannel */
+    0x36faabfbu, /* sceAtracGetNextSample */
+    0xa554a158u, /* sceAtracGetBitrate */
+    0xb3b5d042u, /* sceAtracGetOutputChannel */
+    0xd6a5f2f7u, /* sceAtracGetMaxSample */
+    0x5622b7c1u, /* sceAtracSetAA3DataAndGetID */
+    0x5dd66588u, /* sceAtracSetAA3HalfwayBufferAndGetID */
+    0x472e3825u, /* sceAtracSetMOutDataAndGetID */
+    0x5cf9d852u, /* sceAtracSetMOutHalfwayBuffer */
+    0x9cd7de03u, /* sceAtracSetMOutHalfwayBufferAndGetID */
+    0xf6837a1au, /* sceAtracSetMOutData */
+    0x83bf7afdu, /* sceAtracSetSecondBuffer */
+    0x83e85ea0u, /* sceAtracGetSecondBufferInfo */
+    0xd5c28cc0u, /* sceAtracEndEntry */
+    0xeca32a99u, /* sceAtracIsSecondBufferNeeded */
+    0xe88f759bu, /* sceAtracGetInternalErrorInfo */
+    0x231fc6b7u, /* _sceAtracGetContextAddress */
 };
 
 static uint32_t s_other_nid;      /* the first import called outside the list */
@@ -318,6 +353,7 @@ static const struct {
     {0x56202973u, SR_PARK_UMD}, /* sceUmdWaitDriveStatWithTimer */
     {0x4a9e5e29u, SR_PARK_UMD_CB}, /* sceUmdWaitDriveStatCB */
     {0xc6183d47u, SR_PARK_UMD_ACTIVATE}, /* sceUmdActivate */
+    {0x6a8c3cd5u, SR_PARK_ATRAC}, /* sceAtracDecodeData */
 };
 
 static int import_continues(uint32_t nid, SrParkWait wait) {
@@ -357,6 +393,9 @@ static void finish_import(CpuState *s, uint32_t nid) {
     case SR_PARK_VPL:
     case SR_PARK_VPL_GRANTED:
         result = hle_vpl_wait_restored(s, nid == 0xec0a693fu);
+        break;
+    case SR_PARK_ATRAC:
+        result = hle_atrac_decode_restored();
         break;
     case SR_PARK_IO_READ:
         result = hle_io_read_restored();
@@ -608,6 +647,7 @@ static Walk s_sync_walk = {hle_sync_state_walk};
 static Walk s_callback_walk = {hle_callback_state_walk};
 static Walk s_sound_walk = {hle_sound_state_walk};
 static Walk s_pool_walk = {hle_pool_state_walk};
+static Walk s_atrac_walk = {hle_atrac_state_walk};
 static Walk s_file_walk = {hle_io_state_walk};
 static Walk s_umd_walk = {hle_umd_state_walk};
 static Walk s_ctrl_walk = {hle_ctrl_state_walk};
@@ -627,6 +667,7 @@ static const NkStateExporter k_exporters[] = {
     {"CALB", "callbacks", 1u, walk_save, walk_load, &s_callback_walk},
     {"FILE", "files", 1u, walk_save, walk_load, &s_file_walk},
     {"UMD ", "disc drive", 1u, walk_save, walk_load, &s_umd_walk},
+    {"ATRC", "ATRAC tracks and decoders", 1u, walk_save, walk_load, &s_atrac_walk},
     {"SOND", "sound channels and the mixer", 1u, walk_save, walk_load, &s_sound_walk},
     {"CTRL", "pad", 1u, walk_save, walk_load, &s_ctrl_walk},
     {"DISP", "display", 1u, walk_save, walk_load, &s_display_walk},
