@@ -3886,7 +3886,7 @@ static void player_ui_saves_copy_out(PlayerUiNk *player, PlayerApp *app, int ind
     player->saves_ask = PLAYER_UI_SAVES_ASK_COPYING;
     player->saves_focus = PLAYER_UI_ID_SAVES_CANCEL;
     player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
-    job->thread = SDL_CreateThread(player_ui_save_copy_worker, "save-copy", job);
+    job->thread = SDL_CreateThread(player_ui_save_copy_worker, NULL, job);
     if (!job->thread) {
         fprintf(stderr, "[PLAYER] The copy of the saves has no worker (%s); reading them now.\n",
                 SDL_GetError());
