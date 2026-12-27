@@ -380,6 +380,290 @@ class FontProvisioningTests(unittest.TestCase):
         self.assertEqual(states["korean"]["source"], "user")
         self.assertEqual(states["latin"]["source"], "none")
 
+    def test_a_failed_read_of_the_manifest_stops_an_import_and_loses_nothing(self) -> None:
+        first = self._folder("first", {"a.pgf": japanese_pgf(), "b.pgf": latin_pgf()})
+        third = self._folder("third", {"c.pgf": korean_pgf()})
+        user_data = self.temp_path / "ud"
+        import_fonts(first, user_data_root=user_data)
+        cache = get_font_cache_dir(user_data)
+        manifest = cache / "manifest.json"
+        before = {path.name: path.read_bytes() for path in cache.iterdir()}
+        fonts_module._load_manifest_cached.cache_clear()
+        real_open = Path.open
+
+        def held(path: Path, *args, **kwargs):
+            if path.name == "manifest.json":
+                raise PermissionError(13, "held by another program")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", held):
+            with self.assertRaisesRegex(FontImportError, "couldn't be read. Nothing was changed"):
+                import_fonts(third, user_data_root=user_data)
+            # Naming one slot would drop the entries of the others with the manifest.
+            with self.assertRaisesRegex(FontImportError, "couldn't be read. Nothing was removed"):
+                remove_imports(user_data_root=user_data, slots=["latin"])
+            status, message = inspect_font_cache(user_data_root=user_data)
+            self.assertEqual((status, message), ("INVALID", "PSP font manifest cannot be read; try again."))
+        self.assertEqual({path.name: path.read_bytes() for path in cache.iterdir()}, before)
+        self.assertTrue(manifest.is_file())
+
+        # The failed read is not remembered, and the third font joins the other two.
+        self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "OK")
+        import_fonts(third, user_data_root=user_data)
+        states = slot_states(user_data_root=user_data)
+        self.assertEqual({slot: state["source"] for slot, state in states.items()},
+                         {"japanese": "user", "latin": "user", "korean": "user"})
+
+    def test_a_damaged_manifest_stops_an_import_until_the_fonts_are_removed(self) -> None:
+        first = self._folder("first", {"a.pgf": japanese_pgf(), "b.pgf": latin_pgf()})
+        third = self._folder("third", {"c.pgf": korean_pgf()})
+        user_data = self.temp_path / "ud"
+        manifest = get_font_cache_dir(user_data) / "manifest.json"
+        # The last one nests deeper than the JSON reader goes: a RecursionError, not a ValueError.
+        for damaged in ("", "{invalid json", "[" * 100_000):
+            with self.subTest(manifest=damaged[:20]):
+                import_fonts(first, user_data_root=user_data)
+                manifest.write_text(damaged, encoding="utf-8")
+                with self.assertRaisesRegex(FontImportError, "is damaged.*fonts remove --all"):
+                    import_fonts(third, user_data_root=user_data)
+                self.assertEqual(manifest.read_text(encoding="utf-8"), damaged)
+                self.assertFalse((manifest.parent / "nkkr.pgf").exists())
+                self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "INVALID")
+                self.assertEqual({state["source"] for state in slot_states(user_data_root=user_data).values()},
+                                 {"none"})
+                self.assertEqual(remove_imports(user_data_root=user_data), 2)
+                self.assertFalse(manifest.exists())
+                import_fonts(third, user_data_root=user_data)
+                self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "OK")
+                remove_imports(user_data_root=user_data)
+
+    def test_a_crash_while_a_font_is_replaced_leaves_a_manifest_that_vouches_for_it(self) -> None:
+        class Crash(BaseException):
+            pass
+
+        old = {"jpn0.pgf": japanese_pgf(), "latin.pgf": latin_pgf(),
+               "ltn3.pgf": latin_strike_pgf("Nakagawa Latin Old", 7 * 64)}
+        new = {"latin.pgf": latin_strike_pgf("Nakagawa Latin Generic", 9 * 64),
+               "ltn3.pgf": latin_strike_pgf("Nakagawa Latin New", 8 * 64)}
+        real_replace = os.replace
+        # Stop before replacement 0 (the first manifest), 1, 2 (the fonts) and 3 (the last manifest).
+        for stop in range(4):
+            with self.subTest(stop=stop):
+                user_data = self.temp_path / f"ud-{stop}"
+                import_fonts(self._folder(f"old-{stop}", old), user_data_root=user_data)
+                cache = get_font_cache_dir(user_data)
+                done: list[str] = []
+
+                def crash(source, target, *, done=done, stop=stop) -> None:
+                    if len(done) == stop:
+                        raise Crash
+                    done.append(Path(target).name)
+                    real_replace(source, target)
+
+                changed = self._folder(f"new-{stop}", new)
+                with mock.patch.object(fonts_module.os, "replace", crash), self.assertRaises(Crash):
+                    import_fonts(changed, user_data_root=user_data)
+                fonts_module._load_manifest_cached.cache_clear()
+                fonts_module._inspect_file_cached.cache_clear()
+                self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "OK")
+                self.assertEqual(done, ["manifest.json", "nkltn.pgf", "ltn3.pgf"][:stop])
+                self.assertEqual((cache / "nkltn.pgf").read_bytes() == new["latin.pgf"], stop >= 2)
+                self.assertEqual((cache / "ltn3.pgf").read_bytes() == new["ltn3.pgf"], stop >= 3)
+                text = (cache / "manifest.json").read_text(encoding="utf-8")
+                self.assertEqual('"next_size": ' in text and '"next_sha256": "' in text, stop >= 1)
+                # Other bytes are still refused. They have the same size, and on a coarse file clock the
+                # same time, so what was remembered of the file is cleared after each write.
+                held = (cache / "ltn3.pgf").read_bytes()
+                (cache / "ltn3.pgf").write_bytes(latin_strike_pgf("Nakagawa Latin Other", 6 * 64))
+                fonts_module._load_manifest_cached.cache_clear()
+                fonts_module._inspect_file_cached.cache_clear()
+                self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "INVALID")
+                (cache / "ltn3.pgf").write_bytes(held)
+                fonts_module._load_manifest_cached.cache_clear()
+                fonts_module._inspect_file_cached.cache_clear()
+                # The next import of another font settles the list.
+                import_fonts(self._folder(f"third-{stop}", {"kr0.pgf": korean_pgf()}), user_data_root=user_data)
+                self.assertNotIn('"next_', (cache / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "OK")
+
+    def test_a_replacement_puts_its_names_on_the_disk_before_the_last_manifest(self) -> None:
+        user_data = self.temp_path / "ud"
+        import_fonts(self._folder("old", {"b.pgf": latin_pgf()}), user_data_root=user_data)
+        real_replace = os.replace
+        order: list[str] = []
+
+        def replace(source, target) -> None:
+            order.append(Path(target).name)
+            real_replace(source, target)
+
+        changed = self._folder("new", {"b.pgf": latin_strike_pgf("Nakagawa Latin New", 8 * 64)})
+        with (mock.patch.object(fonts_module.os, "replace", replace),
+              mock.patch.object(fonts_module, "_sync_folder", lambda _folder: order.append("sync"))):
+            import_fonts(changed, user_data_root=user_data)
+        self.assertEqual(order, ["manifest.json", "sync", "nkltn.pgf", "sync", "manifest.json"])
+
+    def test_half_of_an_entry_s_next_bytes_is_refused(self) -> None:
+        user_data = self.temp_path / "ud"
+        import_fonts(self._folder("old", {"b.pgf": latin_pgf(), "ltn3.pgf": latin_pgf()}), user_data_root=user_data)
+        manifest = get_font_cache_dir(user_data) / "manifest.json"
+        pair = {"next_size": 1, "next_sha256": "0" * 64}
+        for group, name in (("files", "nkltn.pgf"), ("latin_indices", "ltn3.pgf")):
+            for keys, status in ((("next_size", "next_sha256"), "OK"), (("next_size",), "INVALID"),
+                                 (("next_sha256",), "INVALID")):
+                with self.subTest(name=name, keys=keys):
+                    data = json.loads(manifest.read_text(encoding="utf-8"))
+                    for key in pair:
+                        data[group][name].pop(key, None)
+                    data[group][name].update({key: pair[key] for key in keys})
+                    manifest.write_text(json.dumps(data), encoding="utf-8")
+                    fonts_module._load_manifest_cached.cache_clear()
+                    self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], status)
+            for key in pair:
+                data[group][name].pop(key, None)
+            manifest.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_a_crash_while_fonts_are_removed_leaves_no_name_without_its_file(self) -> None:
+        class Crash(BaseException):
+            pass
+
+        fonts = {"a.pgf": japanese_pgf(), "b.pgf": latin_pgf(), "ltn3.pgf": latin_pgf()}
+        source = self._folder("all", fonts)
+        real_unlink = Path.unlink
+        for slots, status in ((["latin"], "OK"), (None, "MISSING")):
+            with self.subTest(slots=slots):
+                user_data = self.temp_path / f"ud-{status}"
+                import_fonts(source, user_data_root=user_data)
+                cache = get_font_cache_dir(user_data)
+
+                def crash(path: Path, *args, **kwargs) -> None:
+                    real_unlink(path, *args, **kwargs)
+                    if path.name == "nkltn.pgf":
+                        raise Crash
+
+                with mock.patch.object(Path, "unlink", crash), self.assertRaises(Crash):
+                    remove_imports(user_data_root=user_data, slots=slots)
+                self.assertFalse((cache / "nkltn.pgf").exists())
+                self.assertTrue((cache / "ltn3.pgf").exists())
+                self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], status)
+                # The next removal finds what the first one left.
+                remove_imports(user_data_root=user_data)
+                self.assertEqual([path.name for path in cache.iterdir()], [".font-cache.lock"])
+
+    def test_a_removal_whose_manifest_cannot_be_written_removes_nothing(self) -> None:
+        user_data = self.temp_path / "ud"
+        import_fonts(self._folder("all", {"a.pgf": japanese_pgf(), "b.pgf": latin_pgf()}), user_data_root=user_data)
+        cache = get_font_cache_dir(user_data)
+        before = {path.name: path.read_bytes() for path in cache.iterdir()}
+        with (mock.patch.object(fonts_module.os, "replace", side_effect=PermissionError(13, "held")),
+              self.assertRaisesRegex(FontImportError, "Nothing was removed")):
+            remove_imports(user_data_root=user_data, slots=["latin"])
+        self.assertEqual({path.name: path.read_bytes() for path in cache.iterdir()}, before)
+
+    def test_remove_clears_an_empty_folder_in_the_place_of_a_font(self) -> None:
+        user_data = self.temp_path / "ud"
+        import_fonts(self._folder("all", {"b.pgf": latin_pgf()}), user_data_root=user_data)
+        folder = get_font_cache_dir(user_data) / "nkltn.pgf"
+        folder.unlink()
+        folder.mkdir()
+        (folder / "keep.txt").write_bytes(b"the user's")
+        with self.assertRaisesRegex(FontImportError, "a folder that is not empty has its name; move it"):
+            remove_imports(user_data_root=user_data)
+        self.assertEqual((folder / "keep.txt").read_bytes(), b"the user's")
+        (folder / "keep.txt").unlink()
+        self.assertEqual(remove_imports(user_data_root=user_data), 0)
+        self.assertFalse(folder.exists())
+        self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "MISSING")
+
+    def test_a_partial_removal_lists_exactly_what_stayed(self) -> None:
+        fonts = {"a.pgf": japanese_pgf(), "b.pgf": latin_pgf(), "ltn0.pgf": latin_pgf(), "ltn3.pgf": latin_pgf()}
+        source = self._folder("all", fonts)
+        real_replace = os.replace
+        for restore in (True, False):
+            with self.subTest(restore=restore):
+                user_data = self.temp_path / f"ud-{restore}"
+                import_fonts(source, user_data_root=user_data)
+                cache = get_font_cache_dir(user_data)
+                for name in ("ltn0.pgf", "ltn7.pgf"):  # The second one is in no list.
+                    (cache / name).unlink(missing_ok=True)
+                    (cache / name).mkdir()
+                    (cache / name / "keep.txt").write_bytes(b"the user's")
+                order: list[str] = []
+
+                def replace(source, target, *, order=order, restore=restore) -> None:
+                    order.append(Path(target).name)
+                    if len(order) > 2 and not restore:
+                        raise PermissionError(13, "held")
+                    real_replace(source, target)
+
+                with (mock.patch.object(fonts_module.os, "replace", replace),
+                      mock.patch.object(fonts_module, "_sync_folder", lambda _folder, order=order: order.append("sync")),
+                      self.assertRaises(FontImportError) as raised):
+                    remove_imports(user_data_root=user_data, slots=["latin"])
+                self.assertEqual(order, ["manifest.json", "sync", "manifest.json"])
+                text = str(raised.exception)
+                self.assertEqual(text.count("its manifest entry is kept"), int(restore))
+                self.assertEqual("no longer lists the fonts that stayed" in text, not restore)
+                listed = json.loads((cache / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(sorted(listed["files"]), ["nkjpn.pgf"])
+                self.assertEqual(sorted(listed["latin_indices"]), ["ltn0.pgf"] if restore else [])
+
+    @unittest.skipIf(sys.platform == "win32", "Windows deletes no file that is held open")
+    def test_a_lock_on_a_replaced_file_is_refused_and_let_go(self) -> None:
+        cache = self.temp_path / "cache"
+        cache.mkdir()
+        path = cache / fonts_module.CACHE_LOCK_NAME
+        real_lock = fonts_module._try_lock
+        handles: list[int] = []
+
+        def replaced(handle: int) -> None:
+            handles.append(handle)
+            real_lock(handle)
+            path.rename(cache / "old")
+            path.write_bytes(b"")
+
+        with (mock.patch.object(fonts_module, "_try_lock", replaced),
+              self.assertRaisesRegex(FontImportError, "could not be locked"), fonts_module._cache_lock(cache)):
+            pass
+        with self.assertRaises(OSError):
+            os.fstat(handles[0])
+        with fonts_module._cache_lock(cache):
+            pass
+
+    def test_a_held_cache_stops_an_import_and_a_removal(self) -> None:
+        user_data = self.temp_path / "ud"
+        import_fonts(self._folder("first", {"a.pgf": japanese_pgf()}), user_data_root=user_data)
+        second = self._folder("second", {"b.pgf": latin_pgf()})
+        cache = get_font_cache_dir(user_data)
+        names = sorted(path.name for path in cache.iterdir())
+        with fonts_module._cache_lock(cache):
+            with self.assertRaisesRegex(FontImportError, "in use by another import.*Nothing was changed"):
+                import_fonts(second, user_data_root=user_data)
+            with self.assertRaisesRegex(FontImportError, "in use by another import.*Nothing was changed"):
+                remove_imports(user_data_root=user_data)
+            self.assertEqual(sorted(path.name for path in cache.iterdir()), names)
+        import_fonts(second, user_data_root=user_data)
+        self.assertEqual(remove_imports(user_data_root=user_data), 2)
+
+    def test_a_failed_replacement_puts_the_old_manifest_back(self) -> None:
+        user_data = self.temp_path / "ud"
+        import_fonts(self._folder("old", {"a.pgf": japanese_pgf(), "b.pgf": latin_pgf()}), user_data_root=user_data)
+        cache = get_font_cache_dir(user_data)
+        before = {path.name: path.read_bytes() for path in cache.iterdir()}
+        real_replace = os.replace
+        calls: list[str] = []
+
+        def refuse_second(source, target) -> None:
+            calls.append(Path(target).name)
+            if len(calls) == 2:
+                raise PermissionError(13, "held by another program")
+            real_replace(source, target)
+
+        changed = self._folder("new", {"b.pgf": latin_strike_pgf("Nakagawa Latin New", 8 * 64)})
+        with mock.patch.object(fonts_module.os, "replace", refuse_second), self.assertRaises(FontImportError):
+            import_fonts(changed, user_data_root=user_data)
+        self.assertEqual(calls[:2], ["manifest.json", "nkltn.pgf"])
+        self.assertEqual({path.name: path.read_bytes() for path in cache.iterdir()}, before)
+
     def test_project_font_serves_a_slot_with_no_user_font(self) -> None:
         user_data = self.temp_path / "ud"
         project = self.temp_path / "project"
@@ -488,7 +772,7 @@ class FontProvisioningTests(unittest.TestCase):
         (cache / "manifest.json").write_text("{invalid json", encoding="utf-8")
         status, message = inspect_font_cache(user_data_root=user_data)
         self.assertEqual(status, "INVALID")
-        self.assertIn("run fonts import <folder>", message)
+        self.assertIn("remove the imported fonts, then import them again", message)
         (cache / "manifest.json").write_text(json.dumps({"schema_version": 1, "files": {}}), encoding="utf-8")
         self.assertEqual(inspect_font_cache(user_data_root=user_data)[0], "INVALID")
         (cache / "manifest.json").write_text(json.dumps({
@@ -512,7 +796,7 @@ class FontProvisioningTests(unittest.TestCase):
         status, message = inspect_font_cache(user_data_root=user_data)
         self.assertEqual(status, "INVALID")
         self.assertIn("larger than 1 MiB", message)
-        self.assertIn("run fonts import <folder>", message)
+        self.assertIn("remove the imported fonts, then import them again", message)
         self.assertIsNone(resolve_font_directory(user_data_root=user_data))
 
         replacement = manifest.with_suffix(".replacement")
@@ -717,6 +1001,23 @@ class FontProvisioningTests(unittest.TestCase):
         self.assertEqual(own_font_count(own_slots, own_latin), 18)
         self.assertEqual(own_slots["japanese"]["detail"], "Japanese: your imported font.")
         self.assertEqual(own_latin[0]["detail"], "L1 exact ltn0.pgf")
+
+    def test_a_font_changed_at_the_same_size_is_read_again(self) -> None:
+        """The verdict kept for a file goes with its time too: other bytes of the same size,
+        written later, are read again without anyone forgetting the first ones."""
+        fonts_module._inspect_file_cached.cache_clear()
+        self.addCleanup(fonts_module._inspect_file_cached.cache_clear)
+        font = self.temp_path / "jpn0.pgf"
+        whole = self._psp_set("Nakagawa Test ")["jpn0.pgf"]
+        font.write_bytes(whole)
+        os.utime(font, ns=(1_700_000_000_000_000_000,) * 2)
+        first = fonts_module._inspect_path(font)
+        font.write_bytes(bytes(len(whole)))
+        os.utime(font, ns=(1_700_000_001_000_000_000,) * 2)
+        self.assertEqual(font.stat().st_size, len(whole))
+        second = fonts_module._inspect_path(font)
+        self.assertNotEqual(first, second)
+        self.assertEqual(second, fonts_module._inspect(bytes(len(whole))))
 
     def test_a_replacement_digest_imports_as_a_stand_in(self) -> None:
         """The digest list reaches the import and the status exactly as the name rule does."""
