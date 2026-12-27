@@ -470,7 +470,7 @@ class TestMediaFoundationOrder(unittest.TestCase):
     def setUpClass(cls) -> None:
         compiler = shutil.which("gcc") or shutil.which("clang")
         if compiler is None:
-            raise unittest.SkipTest("no C compiler")
+            raise unittest.SkipTest("TOOLCHAIN_MISSING: no C compiler")
         cls.folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.folder.cleanup)
         work = Path(cls.folder.name)
