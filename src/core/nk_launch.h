@@ -78,6 +78,11 @@ typedef struct {
     int resolution_scale;
     int present_scaling;  /* NK_PRESENT_SCALING_*; prepare_session defaults to SHARP */
     int present_upscale;  /* NK_PRESENT_UPSCALE_*; prepare_session defaults to OFF */
+    /* How many times normal speed fast forward runs at (docs/ENHANCEMENT_CONTRACT.md 10.15), 2 to
+       8, always exported as SR_FAST_FORWARD_SPEED. prepare_session leaves the default, 3, and any
+       other value exports that too. Not on the SR_ACE line: a runtime built before the choice
+       refuses a line with a key it does not know, and ignores a variable. */
+    int fast_forward_speed;
     int fps_cap; /* -1 = PSP scanout pacing, 0 = uncapped host presentation */
     bool fullscreen;
     bool vsync;
