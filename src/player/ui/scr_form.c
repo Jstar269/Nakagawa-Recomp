@@ -329,9 +329,11 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     }
     theme = nk_ui_theme(ui);
     typed = keyboard->text;
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
-                           model->logical_height > 80.0f ? model->logical_height : 800.0f,
-                           640.0f);
+    /* As wide as its text is large: a reason or help takes no more lines then, and the keys below
+       it keep their room. */
+    inner = scr_flow_begin_footed(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+                                  model->logical_height > 80.0f ? model->logical_height : 800.0f,
+                                  640.0f * nk_ui_text_scale(ui));
     if (inner <= 0.0f) return result;
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND,
                      model->ra_username_mode || model->ra_password_mode ? NK_UI_STR(FORM_RETROACHIEVEMENTS)
@@ -363,6 +365,12 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                         ? NK_UI_STR(FORM_NICKNAME_FIRST_LAUNCH_HELP)
                         : NK_UI_STR(FORM_NICKNAME_EDIT_HELP),
                     NK_UI_TYPE_BODY_S, theme->muted);
+    /* What is typed, why Done was refused and the keys stay together in view; the help above them
+       scrolls. */
+    const bool foot = scr_flow_foot(ui);
+    const NkUiLayout entry = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                         NK_UI_SPACE_1);
+    const bool entry_open = nk_ui_begin_container(ui, FLOW_ID_NICKNAME_ENTRY, &entry, NULL);
     {
         NkUiLayout field = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(),
                                        sizing_fixed(NK_UI_CONTROL_HEIGHT), 0.0f);
@@ -406,9 +414,10 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
             nk_ui_end_container(ui);
         }
     }
-    if (!model->ra_password_mode) {
+    if (!model->ra_password_mode && !(model->refused && (model->server_mode || model->port_mode))) {
         /* The count, in the warning colour once the text is full. A password has none: its
-           stars already show how long it is. */
+           stars already show how long it is. Nor has a refused address or port, whose length is not
+           why: at larger text the reason needs the room. */
         char count[32];
         bool full = strlen(typed) >= keyboard->cap;
         (void)ui_keyboard_count_text(keyboard, count, sizeof(count));
@@ -444,6 +453,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
                             : NK_UI_STR(SHARED_KEYBOARD_PASTE_NOTHING),
                         NK_UI_TYPE_BODY_S, theme->warning);
     }
+    if (entry_open) nk_ui_end_container(ui);
     memset(&view, 0, sizeof(view));
     view.key_base = PLAYER_UI_ID_NICKNAME_KEY_BASE;
     view.part_base = FLOW_ID_NICKNAME_KEYS;
@@ -472,6 +482,7 @@ PlayerUiAction player_ui_screen_nickname(NkUi *ui, const PlayerUiNicknameModel *
     default:
         break;
     }
+    if (foot) nk_ui_end_container(ui);
     scr_flow_end(ui, "", model->first_launch ? prompts_first : prompts_settings,
                  sizeof(prompts_first) / sizeof(prompts_first[0]));
     return result;
