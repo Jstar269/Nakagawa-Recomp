@@ -148,10 +148,11 @@ build/lite-memory-pc/ci/hle_thread_selftest.exe --compact-partition-bounds
 The display case uses the HLE harness's in-memory presenter. For the Vulkan VRAM viewer
 identity check, the following runs on Mesa's software Vulkan driver with an Xvfb display.
 Set the driver path to the location of the installed Lavapipe manifest on your system.
+`-noreset` keeps Xvfb from resetting when one program leaves, which can turn the next one away.
 
 ```bash
 VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json SDL_VIDEODRIVER=x11 SR_WINDOW_HIDDEN=1 \
-    xvfb-run -a make -j4 "${compact[@]}" vram-view-identity-selftest
+    xvfb-run -a -s "-screen 0 1280x800x24 -noreset" make -j4 "${compact[@]}" vram-view-identity-selftest
 ```
 
 A driver built with this option accepts a standalone ELF or a relocated flat image.
