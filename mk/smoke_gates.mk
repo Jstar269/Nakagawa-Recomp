@@ -46,7 +46,9 @@ showcase:
 	"$(PYTHON)" tests/fixtures/showcase/showcase.py build
 	"$(PYTHON)" tests/fixtures/showcase/showcase.py audit
 
-showcase-smoke: showcase
+# The smoke starts Breakout again from the launcher to check that its save loads (#5737).
+showcase-smoke showcase-linux: export NK_SHOWCASE_PLAYER = $(PLAYER_EXE)
+showcase-smoke: showcase player
 	"$(PYTHON)" tests/fixtures/showcase/showcase.py smoke
 
 # The same showcase route on a POSIX host, with no WSL hop: PSPDEV builds the
@@ -59,7 +61,7 @@ showcase-smoke: showcase
 # NK_SHOWCASE_DEMO_ROOT / NK_SHOWCASE_BUILD_ROOT move the staged output out of
 # the repository for a source tree that is not a Git checkout; a real checkout
 # uses the default ignored build/ tree.
-showcase-linux:
+showcase-linux: player
 	"$(PYTHON)" tests/fixtures/showcase/showcase.py build
 	"$(PYTHON)" tests/fixtures/showcase/showcase.py audit
 	"$(PYTHON)" tests/fixtures/showcase/showcase.py smoke
@@ -538,10 +540,11 @@ override GE_CFLAGS += -DSR_LITE_COMPACT_MEMORY
 override RECOMP_FLAGS += -DSR_LITE_COMPACT_MEMORY
 endif
 # An Android title is a shared library: its generated and GE objects are position
-# independent and hide their symbols like the runtime's (the root Makefile adds both to CFLAGS).
+# independent, hide their symbols and keep atomics inline like the runtime's (the root Makefile
+# adds the same three to CFLAGS).
 ifeq ($(NK_TARGET_OS),android)
-override GE_CFLAGS += -fPIC -fvisibility=hidden
-override RECOMP_FLAGS += -fPIC -fvisibility=hidden
+override GE_CFLAGS += -fPIC -fvisibility=hidden -mno-outline-atomics
+override RECOMP_FLAGS += -fPIC -fvisibility=hidden -mno-outline-atomics
 endif
 override RECOMP_FLAGS += $(STACK_CENSUS_CFLAG)
 override RECOMP_FLAGS += -DSR_FLIGHT_RECORDER_LINKED

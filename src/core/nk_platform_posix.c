@@ -109,6 +109,21 @@ int nk_rename_utf8(const char *from, const char *to) {
     return rename(from, to);
 }
 
+/* rename() lets a folder take the place of an empty folder only, never of a file or of a folder
+ * with something in it, so for a folder it keeps the promise of nk_rename_noreplace_utf8 even
+ * when an entry appears between the check and the move. */
+static int rename_folder_noreplace(const char *from, const char *to) {
+    uint64_t size;
+    if (nk_platform_inspect_entry(from, &size) != NK_ENTRY_DIRECTORY) return -1;
+    NkEntryKind there = nk_platform_inspect_entry(to, &size);
+    if (there == NK_ENTRY_UNKNOWN) return -1;
+    if (there != NK_ENTRY_MISSING) return 1;
+    if (rename(from, to) == 0) return 0;
+    if (errno == EEXIST || errno == ENOTEMPTY) return 1;
+    /* A file is there now, or a part of the path is a file and nothing can be there. */
+    return errno == ENOTDIR && !nk_platform_path_missing(to) ? 1 : -1;
+}
+
 int nk_rename_noreplace_utf8(const char *from, const char *to) {
     if (!from || !*from || !to || !*to) return -1;
     if (link(from, to) == 0) {
@@ -121,8 +136,15 @@ int nk_rename_noreplace_utf8(const char *from, const char *to) {
     /* A file system without hard links (FAT, some network shares): the kernel's no-replace rename. */
     if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, NK_RENAME_NOREPLACE) == 0) return 0;
     if (errno == EEXIST) return 1;
+    /* A kernel or file system without the flag answers with one of these (NFS, 9p, some FUSE file
+       systems and some of Android's storage); any other refusal is about the names (#5565). */
+    if (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP) return -1;
 #endif
-    return -1;
+    return rename_folder_noreplace(from, to);
+}
+
+int nk_rename_wait_utf8(const char *from, const char *to) {
+    return nk_rename_noreplace_utf8(from, to);
 }
 
 bool nk_platform_file_exists(const char *path) {
@@ -2751,6 +2773,15 @@ NkHostKind nk_platform_host_kind(void) {
 #endif
 }
 
+bool nk_platform_folder_is_read_only(const char *path) {
+    struct statvfs info;
+    if (!path || !path[0] || statvfs(path, &info) != 0) return false;
+    if (info.f_flag & ST_RDONLY) return true;
+    /* A read-only btrfs subvolume on a writable mount has no mount flag; only the
+       write check answers, with EROFS before any permission. */
+    return access(path, W_OK) != 0 && errno == EROFS;
+}
+
 bool nk_platform_linux_steam_find_root(char *root, size_t root_cap,
                                       bool (*has_accounts)(const char *)) {
     char home[NK_MAX_PATH];
@@ -2999,6 +3030,20 @@ bool nk_platform_rotate_log_files(const char *path, unsigned keep) {
     if (!numbered_log_path(path, 1u, to, sizeof(to))) return false;
     if (rename(path, to) != 0 && errno != ENOENT) ok = false;
     return ok;
+}
+
+/* No scanner stands between open and the file here, so one thread opens them all. */
+size_t nk_platform_file_open_threads(size_t count, size_t most) {
+    (void)count;
+    (void)most;
+    return 1u;
+}
+
+size_t nk_platform_run_slots(size_t count, size_t threads, void (*run)(void *ctx, size_t slot),
+                             void *ctx) {
+    (void)threads;
+    for (size_t slot = 0; slot < count; slot++) run(ctx, slot);
+    return 0u;
 }
 
 #endif /* !_WIN32 */

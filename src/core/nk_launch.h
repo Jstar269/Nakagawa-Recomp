@@ -76,8 +76,15 @@ enum {
 /* Typed runtime provider configuration */
 typedef struct {
     int resolution_scale;
+    bool render_scale_not_kept; /* exports SR_RENDER_SCALE_NOT_KEPT=1: a scale picked in the pause menu
+                                   is for this run only, and its row doesn't say it is saved (#5339) */
     int present_scaling;  /* NK_PRESENT_SCALING_*; prepare_session defaults to SHARP */
     int present_upscale;  /* NK_PRESENT_UPSCALE_*; prepare_session defaults to OFF */
+    /* How many times normal speed fast forward runs at (docs/ENHANCEMENT_CONTRACT.md 10.15), 2 to
+       8, always exported as SR_FAST_FORWARD_SPEED. prepare_session leaves the default, 3, and any
+       other value exports that too. Not on the SR_ACE line: a runtime built before the choice
+       refuses a line with a key it does not know, and ignores a variable. */
+    int fast_forward_speed;
     int fps_cap; /* -1 = PSP scanout pacing, 0 = uncapped host presentation */
     bool fullscreen;
     bool vsync;
@@ -129,6 +136,10 @@ typedef struct {
        NK_RELAY_PORT_OFFSET (10000, PPSSPP's) as prepare_session leaves it. A value past 65535
        keeps online play off for the launch. */
     uint32_t online_play_port_offset;
+    /* The nickname this launch sends to the server gets Nakagawa's mark (#5842): Online play only,
+       never Local play, whose room's address is online_play_server too. Always exported as
+       SR_ADHOC_NAME_MARK, 0 unless online play is on for the launch. */
+    bool online_play_name_mark;
     /* Local play (#4085): when this device hosts, its address and subnet prefix
        ("192.168.1.20/24"), and online_play_server is that address. Always exported as
        SR_LOCAL_PLAY_HOST, empty unless online play is on for this launch and the address is
@@ -463,6 +474,9 @@ bool nk_launch_runtime_reads_cheats(const char *executable_path);
 /* The same for the Cheats panel's saved choices: false for a package built before them, which
  * nk_launch_start refuses to start with cheats on and choices saved for the title. */
 bool nk_launch_runtime_reads_cheat_choices(const char *executable_path);
+/* The same for the picture shape on the SR_ACE line (wideshape=, #4966): a runtime built before it
+ * refuses the whole line, so its game would run with no Enhanced option at all (#5727). */
+bool nk_launch_runtime_reads_wide_shape(const char *executable_path);
 /* The cheat file a launch with cheats on reads for a title when the session names none:
  * <user_data_root>/cheats/<DISC>.ini, or cheats/cheat.db when the title has no file of its own
  * and a database is there. The path of the title's own file is given when neither exists.
@@ -470,13 +484,28 @@ bool nk_launch_runtime_reads_cheat_choices(const char *executable_path);
  * does not fit. The Cheats panel lists this file. */
 bool nk_launch_title_cheats_file(const char *user_data_root, const char *disc_id, char *out_path,
                                  size_t out_size);
-/* Where the Cheats panel keeps a title's saved choices (src/core/nk_cheats.h):
- * <user_data_root>/cheats/<DISC>.choices, with the disc ID as the package folders spell it
- * (ULUS12345). A launch with cheats on names it in SR_CHEATS_CHOICES when it exists and the
- * session names no cheat file of its own. False, with `out_path` empty, without a data
- * directory or a PSP disc ID, or when the path does not fit. */
-bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_id, char *out_path,
-                                  size_t out_size);
+/* Where the Cheats panel saves a title's choices (src/core/nk_cheats.h) for one list:
+ * <user_data_root>/cheats/<DISC>.db.choices when `cheats_file` (nk_launch_title_cheats_file) is
+ * the cheat database, else <DISC>.own.choices, with the disc ID as the package folders spell it
+ * (ULUS12345). False, with `out_path` empty, without a data directory or a PSP disc ID, or when
+ * the path does not fit.
+ *
+ * One file for each list, not one file with two parts (#5897): a choice is a cheat's name and
+ * codes, so in a shared file a cheat that stands in both lists could not be on in one alone, and
+ * the reader refuses a line it does not know, so a package built before a second part existed
+ * would apply no cheat at all. This way the text keeps its form, every package that reads
+ * choices reads both files, and each file is written whole from its own list, which bounds it. */
+bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_id, const char *cheats_file,
+                                  char *out_path, size_t out_size);
+/* The saved choices that decide for that list: its own file, or while it has none
+ * <DISC>.choices, which older versions wrote for whichever list was open. The old file does not
+ * say which list it was for, so it is read for both, as those versions did, and is never written
+ * or removed: the first change in one list must not take the other's choices. An older player
+ * still reads only that file, so it shows the choices it last saved itself. True when there is a
+ * file; otherwise false with `out_path` empty, and the cheat file's _C lines decide. A launch
+ * with cheats on names the file in SR_CHEATS_CHOICES, unless the session names its cheat file. */
+bool nk_launch_saved_cheat_choices(const char *user_data_root, const char *disc_id, const char *cheats_file,
+                                   char *out_path, size_t out_size);
 
 /* Start the prepared session, launching the native runtime as a child process.
  * Immediately before spawn the session identity and the resolved executable

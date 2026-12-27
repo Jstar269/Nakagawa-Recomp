@@ -1589,9 +1589,10 @@ static uint32_t io_memstick_card_clusters(void) {
 }
 
 /* Adds the clusters of every regular file under `dir` (a host path); links are not followed, so
- * the walk ends and has no depth cap. A directory or file that cannot be read returns 0: the
+ * the walk ends and has no depth cap. A stick folder that cannot be read returns 0: the
  * caller then reports the query as failed, which the guest sees as a host I/O error rather than a
- * guessed figure.
+ * guessed figure. A folder inside it that cannot be read to its end counts for what was read, and
+ * is named once: one such folder must not refuse every save.
  *
  * A file or folder that vanishes during the walk, as another program's temporary files do, counts
  * for nothing (#5630).
@@ -1610,6 +1611,33 @@ static void io_virtual_ms_listed(void) {
 }
 #else
 static void io_virtual_ms_listed(void) {}
+#endif
+/* Names a folder the walk left out, once per folder and for the first 32 of them. */
+static void io_virtual_ms_skipped(const char *dir) {
+    static char *named[32];
+    static unsigned count;
+    for (unsigned i = 0; i < count; i++)
+        if (!strcmp(named[i], dir)) return;
+    if (count == sizeof(named) / sizeof(named[0])) return;
+    const size_t size = strlen(dir) + 1u;
+    char *copy = (char *)malloc(size);
+    if (!copy) return;
+    memcpy(copy, dir, size);
+    named[count++] = copy;
+    fprintf(stderr, "HLE: the Memory Stick folder \"%s\" could not be read; its files do not count "
+                    "toward the card's used space\n", dir);
+}
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Test-only seam: a folder whose host path ends in this name cannot be listed, as one that belongs
+ * to another account. */
+static const char *s_test_unlistable;
+void sr_hle_test_set_memstick_unlistable(const char *name) { s_test_unlistable = name; }
+static int io_virtual_ms_unlistable(const char *dir) {
+    const size_t n = strlen(dir), tail = s_test_unlistable ? strlen(s_test_unlistable) : 0u;
+    return tail > 0u && n >= tail && !strcmp(dir + n - tail, s_test_unlistable);
+}
+#else
+static int io_virtual_ms_unlistable(const char *dir) { (void)dir; return 0; }
 #endif
 #ifdef _WIN32
 /* The size of the file `name` in `dir` as the file itself has it. The size a directory listing
@@ -1637,6 +1665,7 @@ static void io_virtual_ms_open_file_size(const char *dir, const wchar_t *name, u
 
 static int io_virtual_ms_walk(const char *dir, uint64_t *clusters) {
     wchar_t *wide = NULL, *pattern = NULL;
+    if (io_virtual_ms_unlistable(dir)) return 0;
     if (!sr_wide_path_alloc(dir, &wide) || !sr_wide_join_alloc(wide, L"*", &pattern)) {
         free(wide);
         free(pattern);
@@ -1660,9 +1689,10 @@ static int io_virtual_ms_walk(const char *dir, uint64_t *clusters) {
         if (child.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             char *name = NULL, *sub = NULL;
             if (!sr_wide_to_utf8_alloc(child.cFileName, &name) ||
-                !(sub = sr_utf8_join_alloc(dir, name, SR_HOST_PATH_SEP)) ||
-                (!io_virtual_ms_walk(sub, clusters) && !nk_platform_path_missing(sub)))
+                !(sub = sr_utf8_join_alloc(dir, name, SR_HOST_PATH_SEP)))
                 ok = 0;
+            else if (!io_virtual_ms_walk(sub, clusters) && !nk_platform_path_missing(sub))
+                io_virtual_ms_skipped(sub);
             free(name);
             free(sub);
         } else {
@@ -1677,7 +1707,7 @@ static int io_virtual_ms_walk(const char *dir, uint64_t *clusters) {
 }
 #else
 static int io_virtual_ms_walk(const char *dir, uint64_t *clusters) {
-    DIR *d = opendir(dir);
+    DIR *d = io_virtual_ms_unlistable(dir) ? NULL : opendir(dir);
     if (!d) return 0;
     const uint64_t cluster_bytes = (uint64_t)IO_VIRTUAL_MS_SECTOR_BYTES *
                                    IO_VIRTUAL_MS_SECTORS_PER_CLUSTER;
@@ -1696,7 +1726,8 @@ static int io_virtual_ms_walk(const char *dir, uint64_t *clusters) {
         if (!child || lstat(child, &st) != 0) {
             if (!child || errno != ENOENT) ok = 0;
         } else if (S_ISDIR(st.st_mode)) {
-            if (!io_virtual_ms_walk(child, clusters) && !nk_platform_path_missing(child)) ok = 0;
+            if (!io_virtual_ms_walk(child, clusters) && !nk_platform_path_missing(child))
+                io_virtual_ms_skipped(child);
         } else if (S_ISREG(st.st_mode)) {
             *clusters += ((uint64_t)st.st_size + cluster_bytes - 1u) / cluster_bytes;
         }
@@ -2052,6 +2083,7 @@ static uint32_t io_async_submit(uint32_t fd, IoAsyncOp op, uint32_t a1,
     uint32_t callback_arg = request->callback_arg;
     memset(request, 0, sizeof(*request));
     request->state = IO_ASYNC_PENDING;
+    s_io_async_pending++;
     request->op = op;
     request->submitted_epoch = s_io_dispatch_epoch;
     request->sequence = ++s_io_async_sequence;
@@ -2404,6 +2436,33 @@ static uint32_t ms0_rename_nt_status(LONG status) {
             status == MS0_NT_STATUS_OBJECT_PATH_NOT_FOUND) ? 0x80010002u : 0x80010005u;
 }
 
+/* Renames given up on because their end could not be awaited; each one's name buffer and status
+ * block stay allocated (ms0_rename_nt). At the bound no further rename is started, so a guest that
+ * repeats one keeps a few hundred KiB at most (#4487). */
+#define MS0_RENAMES_KEPT_MAX 4u
+static unsigned s_ms0_renames_kept;
+
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Test-only faults (#4487): the native call stays pending and its wait fails; the 1-based
+ * final-path check whose name grows between its two queries (1 the source, 2 the destination's
+ * folder; 0 none); and the leaf check's scratch buffer cannot be allocated. */
+static int s_test_rename_wait_fails;
+static int s_test_rename_grow_check;
+static int s_test_rename_checks;
+static int s_test_rename_leaf_alloc_fails;
+void sr_hle_test_rename_faults(int wait_fails, int grow_check, int leaf_alloc_fails) {
+    s_test_rename_wait_fails = wait_fails;
+    s_test_rename_grow_check = grow_check;
+    s_test_rename_checks = 0;
+    s_test_rename_leaf_alloc_fails = leaf_alloc_fails;
+}
+unsigned sr_hle_test_renames_kept(int reset) {
+    unsigned kept = s_ms0_renames_kept;
+    if (reset) s_ms0_renames_kept = 0;
+    return kept;
+}
+#endif
+
 /* The leaf handed to the native call must be one plain component under the same policy every
  * guest path component already passes (sr_vfs_is_safe_component: not empty, "." or "..", no
  * separator, colon, wildcard, redirect or control character, no trailing dot or space, no
@@ -2415,7 +2474,11 @@ static int ms0_rename_leaf_ok(const wchar_t *leaf) {
     if (!leaf || !leaf[0]) return 0;
     int need = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf, -1, NULL, 0, NULL, NULL);
     if (need <= 1) return 0;
-    char *utf8 = (char *)malloc((size_t)need);
+    char *utf8 = NULL;
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (!s_test_rename_leaf_alloc_fails)
+#endif
+        utf8 = (char *)malloc((size_t)need);
     if (!utf8) return -1;
     int ok = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf, -1, utf8, need, NULL, NULL) == need &&
              sr_vfs_is_safe_component(utf8, (size_t)need - 1u);
@@ -2447,7 +2510,10 @@ static int ms0_rename_handle_where(HANDLE h, const wchar_t *canonical_root) {
     if (need <= 1u || need > MS0_RENAME_FINAL_PATH_MAX) return -1;
     wchar_t *final_path = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
     if (!final_path) return -1;
-    const DWORD len = GetFinalPathNameByHandleW(h, final_path, need, flags);
+    DWORD len = GetFinalPathNameByHandleW(h, final_path, need, flags);
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (++s_test_rename_checks == s_test_rename_grow_check) len = need + 8u;
+#endif
     int where;
     if (len == 0 || len >= need)
         where = -1; /* failed, or the name grew between the two queries */
@@ -2476,6 +2542,11 @@ static uint32_t ms0_rename_nt(HANDLE src, HANDLE dir, const wchar_t *leaf) {
                         "refused (0x80010005), never done by path\n");
         return 0x80010005u;
     }
+    if (s_ms0_renames_kept >= MS0_RENAMES_KEPT_MAX) {
+        fprintf(stderr, "sceIoRename: RENAME_WAIT_FAILED: the end of %u earlier renames could not be "
+                        "awaited; no further rename is started (0x80010005)\n", s_ms0_renames_kept);
+        return 0x80010005u;
+    }
     const size_t name_chars = wcslen(leaf);
     const size_t head = offsetof(Ms0NtRenameInformation, FileName);
     if (name_chars == 0 || name_chars > ((size_t)ULONG_MAX - head) / sizeof(WCHAR) - 1u)
@@ -2494,16 +2565,31 @@ static uint32_t ms0_rename_nt(HANDLE src, HANDLE dir, const wchar_t *leaf) {
         free(ri);
         return 0x80010005u;
     }
-    LONG status = set_info(src, iosb, ri, (ULONG)total, MS0_NT_FILE_RENAME_INFORMATION);
+    LONG status = MS0_NT_STATUS_PENDING;
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (!s_test_rename_wait_fails)
+#endif
+        status = set_info(src, iosb, ri, (ULONG)total, MS0_NT_FILE_RENAME_INFORMATION);
     if (status == MS0_NT_STATUS_PENDING) {
-        /* The source handle is synchronous, so this is not expected; if the call still pends,
-         * it has not finished: wait on the handle and take the status block's result. */
-        status = WaitForSingleObject(src, INFINITE) == WAIT_OBJECT_0 ? iosb->u.Status
-                                                                     : MS0_NT_STATUS_PENDING;
-        /* A wait that failed leaves the kernel possibly still holding the buffer and the
-         * status block, so neither is released or trusted (both stay allocated): the rename
-         * reports a host error. */
-        if (status == MS0_NT_STATUS_PENDING) return 0x80010005u;
+        /* Neither half is expected: the source was opened without FILE_FLAG_OVERLAPPED, so the
+         * kernel ends the call before it returns, and an endless wait on a handle opened with
+         * SYNCHRONIZE fails only when the handle itself is broken. If the call pends all the
+         * same, wait on the handle and take the status block's result. */
+        DWORD waited = WAIT_FAILED;
+#ifdef SR_HLE_THREAD_SELFTEST
+        if (!s_test_rename_wait_fails)
+#endif
+            waited = WaitForSingleObject(src, INFINITE);
+        status = waited == WAIT_OBJECT_0 ? iosb->u.Status : MS0_NT_STATUS_PENDING;
+        if (status == MS0_NT_STATUS_PENDING) {
+            /* The kernel may still hold the buffer and the status block, and nothing will tell
+             * when it lets go: they are not freed or trusted, but counted. */
+            s_ms0_renames_kept++;
+            fprintf(stderr, "sceIoRename: RENAME_WAIT_FAILED: the rename's end could not be awaited "
+                            "(wait=%lu); 0x80010005, its buffers stay allocated (%u of %u)\n",
+                    waited, s_ms0_renames_kept, MS0_RENAMES_KEPT_MAX);
+            return 0x80010005u;
+        }
     }
     free(iosb);
     free(ri);
@@ -2925,16 +3011,14 @@ uint32_t sr_hle_test_io_rename(CpuState *s) { return h_IoRename(s); }
 uint32_t sr_hle_test_io_mkdir(CpuState *s) { return h_IoMkdir(s); }
 uint32_t sr_hle_test_io_remove(CpuState *s) { return h_IoRemove(s); }
 /* #3428: the backend supplies an empty view to exercise the zero-divisor
- * guard. Detach this borrowed view before closing the descriptor. */
-int sr_hle_test_io_pgd_view(uint32_t guest_fd, int attach, uint32_t size, uint32_t off) {
+ * guard. The descriptor owns it, as it owns a real one: closing it frees the view (#4939). */
+int sr_hle_test_io_pgd_view(uint32_t guest_fd, uint32_t size, uint32_t off) {
     uint32_t fd = hle_io_guest_fd(guest_fd);
     if (!hle_fd_is_file(fd)) return 0;
     Fd *f = &s_fds[fd];
-    if (!attach) {
-        f->pgd = NULL;
-        return 1;
-    }
+    if (f->pgd) return 0;
     f->pgd = sr_pgd_test_zero_view();
+    if (!f->pgd) return 0;
     f->size = size;
     f->off = off;
     return 1;
@@ -3140,15 +3224,17 @@ static uint32_t h_IoGetstat(CpuState *s) {
         const SrAssetIndexEntry *entry = host_data_lookup(path);
         if (entry) {
             free(key);
-            FILE *probe = sr_fopen_utf8(entry->host, L"rb");
             uint32_t actual_size = 0;
-            if (!probe || !sr_stream_size_u32(probe, &actual_size)) {
-                if (probe) fclose(probe);
+            int refused = 0;
+            if (!data_indexed_file_open(entry, NULL, &actual_size, &refused)) {
+                if (refused) {
+                    data_indexed_refusal_log(path, refused);
+                    return 0x80010005;
+                }
                 nk_guest_log("host_data: indexed asset stat failed for %s (errno=%d)\n",
                         path, errno);
                 return 0x80010002;
             }
-            fclose(probe);
             if (io_statlog_on())
                 nk_guest_log("Getstat(%s) -> data-root %s size=0x%x\n", path,
                         entry->host, (unsigned)actual_size);

@@ -235,6 +235,22 @@
       }
     },
     {
+      "path": ".github/markdownlint/package-lock.json",
+      "classification": "reviewed_configuration",
+      "evidence": {
+        "source": "configuration review",
+        "statement": "configuration or dependency metadata reviewed for public release"
+      }
+    },
+    {
+      "path": ".github/markdownlint/package.json",
+      "classification": "reviewed_configuration",
+      "evidence": {
+        "source": "configuration review",
+        "statement": "configuration or dependency metadata reviewed for public release"
+      }
+    },
+    {
       "path": ".github/workflows/ci-trust-verdict.yml",
       "classification": "project_authored_attested",
       "evidence": {
@@ -1312,6 +1328,28 @@
       }
     },
     {
+      "path": "assets/update_signing_key.pub",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "update_signing_keys_20261224",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "assets/update_signing_key_pq.pub",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "update_signing_keys_20261224",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "assets/upstream/innosetup.lock.json",
       "classification": "reviewed_configuration",
       "evidence": {
@@ -2214,7 +2252,7 @@
       }
     },
     {
-      "path": "docs/images/brand/og-card-2.png",
+      "path": "docs/images/brand/og-card-3.png",
       "classification": "reviewed_documentation",
       "evidence": {
         "source": "public documentation review",
@@ -2278,7 +2316,7 @@
       }
     },
     {
-      "path": "docs/media/launcher-building.png",
+      "path": "docs/media/launcher-building-2.png",
       "classification": "reviewed_documentation",
       "evidence": {
         "source": "public documentation review",
@@ -2302,7 +2340,7 @@
       }
     },
     {
-      "path": "docs/media/launcher-library.png",
+      "path": "docs/media/launcher-library-2.png",
       "classification": "reviewed_documentation",
       "evidence": {
         "source": "public documentation review",
@@ -4067,6 +4105,17 @@
         "evidence_tier": "S",
         "generator": "documented public-source data path",
         "source_family": "public source data"
+      }
+    },
+    {
+      "path": "src/player/ui/player_ui_access.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "player_ui_access_2748_20261223",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
       }
     },
     {
@@ -12325,6 +12374,28 @@
       }
     },
     {
+      "path": "tests/fixtures/homebrew_corpus/sdl-rect/Makefile",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "homebrew_corpus_sdl_rect_5678_20261225",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tests/fixtures/homebrew_corpus/sdl-rect/main.c",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "homebrew_corpus_sdl_rect_5678_20261225",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "tests/fixtures/homebrew_view/Makefile",
       "classification": "project_authored_attested",
       "evidence": {
@@ -13388,6 +13459,30 @@
     },
     {
       "path": "tests/fixtures/user_data/v0.0.3/settings.json",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "path-reviewed fixture/test census",
+        "statement": "fixture or test data is synthetic and contains no retail bytes"
+      }
+    },
+    {
+      "path": "tests/fixtures/user_data/v0.0.4/input_profile.json",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "path-reviewed fixture/test census",
+        "statement": "fixture or test data is synthetic and contains no retail bytes"
+      }
+    },
+    {
+      "path": "tests/fixtures/user_data/v0.0.4/library.json",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "path-reviewed fixture/test census",
+        "statement": "fixture or test data is synthetic and contains no retail bytes"
+      }
+    },
+    {
+      "path": "tests/fixtures/user_data/v0.0.4/settings.json",
       "classification": "synthetic_fixture",
       "evidence": {
         "source": "path-reviewed fixture/test census",
@@ -19453,11 +19548,33 @@
       }
     },
     {
+      "path": "tools/nk_core/n3ds_export.py",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "n3ds_export_4000_20261225",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "tools/nk_core/package_cache.py",
       "classification": "project_authored_attested",
       "evidence": {
         "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
         "record_id": "package-cache-316",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/nk_core/plain_names.py",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "plain_names_5618_20261223",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
@@ -20650,6 +20767,14 @@
       }
     },
     {
+      "path": "tools/test_codegen_import_stub_sections.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
+      }
+    },
+    {
       "path": "tools/test_codegen_llvm.py",
       "classification": "project_authored_attested",
       "evidence": {
@@ -20691,6 +20816,14 @@
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/test_codegen_pairs.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
       }
     },
     {
@@ -21949,6 +22082,14 @@
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
+      }
+    },
+    {
+      "path": "tools/test_n3ds_export.py",
+      "classification": "synthetic_fixture",
+      "evidence": {
+        "source": "test-file class rule",
+        "statement": "no path-specific record; the trusted test-file class rule admitted this file at the attested head: a unittest module under the project's own GPL-3.0-or-later header, with no further notice or origin wording, none of the encoded-data shapes the rule screens for, and no file other than a test or a document naming its module"
       }
     },
     {

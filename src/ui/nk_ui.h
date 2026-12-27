@@ -422,6 +422,12 @@ void nk_ui_drop_input(NkUi *ui);
    so the rest of a click that began on the old screen activates nothing on the
    new one, even a control with the same id in the same place. */
 void nk_ui_cancel_press(NkUi *ui);
+/* Another page takes the last one's place: every scroll container starts at its
+   top, and the page's first focus scrolls nothing, so the page shows from its first line
+   (#4817). The player's own move or press ends that; until then what lies below shows by the
+   container's scroll bar. Called between frames, or in the new page's first frame before it
+   is drawn. */
+void nk_ui_open_page(NkUi *ui);
 void nk_ui_begin(NkUi *ui, double now_s);
 
 /* Containers use device-independent layout units and are translated by Clay.
@@ -621,6 +627,12 @@ bool nk_ui_scroll_state(const NkUi *ui, NkUiId id, NkUiScrollState *out);
    scroll containers put it (a scroll container's own rect is the part of it that shows);
    false before it was laid out. A screen that scrolls a group into view uses it. */
 bool nk_ui_element_rect(const NkUi *ui, NkUiId id, NkUiRect *out);
+/* Whether container id, opened in this frame, was not laid out in the last one: a page the
+   player has just come to, or come back to. */
+bool nk_ui_appeared(const NkUi *ui, NkUiId id);
+/* Where the pointer is, in logical px, while it points: over the window and moved, or held
+   there, since the last key or pad press. False otherwise. */
+bool nk_ui_pointer_at(const NkUi *ui, float *x, float *y);
 bool nk_ui_scroll_in_motion(const NkUi *ui);
 /* The player moved scroll container id in this frame's nk_ui_begin: the wheel, the right
    stick, a drag or the momentum a drag leaves. Clay pulling the container back inside
@@ -657,9 +669,59 @@ bool nk_ui_floating_over(const NkUi *ui, NkUiRect rect);
    (a move, or a layout that moved the focused control). Read after nk_ui_end. */
 bool nk_ui_scroll_settled(const NkUi *ui);
 /* Focuses control id. Id 0 drops the focus, and what the active scope
-   remembers, so the frame ends on the scope's default control. */
+   remembers, so the frame ends on the scope's default control. The control is
+   brought into view, except on a page that is opening (nk_ui_open_page). */
 void nk_ui_focus(NkUi *ui, NkUiId id);
+/* nk_ui_focus for a page the player comes back to: the control they left it by, or the one
+   they made there, is brought into view even while the page opens. */
+void nk_ui_focus_return(NkUi *ui, NkUiId id);
 size_t nk_ui_dump(const NkUi *ui, char *out, size_t cap);
+
+/* ---- What a screen reader is told (#2748) -------------------------------------
+   The launcher's last frame as a list, in the order it was drawn: every control that takes
+   focus, and the text around them. A host gives it to the system's screen reader (the
+   player's is src/player/ui/player_ui_access.c); a test reads it without one. The words come
+   from the calls that draw the page. An overlay host keeps no list. */
+typedef enum {
+    NK_UI_ACCESS_TEXT = 0,  /* text outside any control: never focused */
+    NK_UI_ACCESS_BUTTON,
+    NK_UI_ACCESS_SWITCH,
+    NK_UI_ACCESS_TAB
+} NkUiAccessRole;
+
+typedef struct {
+    NkUiId id;
+    NkUiAccessRole role;
+    bool enabled;   /* it can be used now */
+    bool focusable; /* a dimmed control may take focus and still not be enabled */
+    bool on;        /* a switch that is on, or the tab whose page shows */
+    NkUiRect rect;  /* the part its scroll container shows, in logical px (a text's is the box
+                       it stands in); 0 wide and high when none of it shows */
+} NkUiAccessItem;
+
+/* A control is read with the text drawn in it, part by part. Where that is not enough (its
+   name stands beside it, is cut to fit, or is a mark such as "-"), the screen gives the words
+   after drawing it: set replaces them all, add puts one more part after them. Words for a
+   control this frame did not register, and empty ones, are ignored. */
+void nk_ui_access_set(NkUi *ui, NkUiId id, const char *words);
+void nk_ui_access_add(NkUi *ui, NkUiId id, const char *words);
+/* Control `id` is a switch, or a tab, in this state. nk_ui_toggle_content and
+   nk_ui_section_tabs say so themselves. */
+void nk_ui_access_switch(NkUi *ui, NkUiId id, bool on);
+void nk_ui_access_tab(NkUi *ui, NkUiId id, bool shown);
+/* Control `id` takes focus but cannot be used now: the screen dims it and ignores its press. */
+void nk_ui_access_dim(NkUi *ui, NkUiId id);
+
+/* The list, read between frames (while a frame is open it is empty). nk_ui_access_item is
+   false past its end. nk_ui_access_words writes an item's parts joined by ", ", a line break
+   in them as a space, cut before a whole character when cap is too small; it returns the
+   length the whole text has. */
+size_t nk_ui_access_count(const NkUi *ui);
+bool nk_ui_access_item(const NkUi *ui, size_t index, NkUiAccessItem *out);
+size_t nk_ui_access_words(const NkUi *ui, size_t index, char *out, size_t cap);
+/* Focuses control `id` for a screen reader and, with `press`, activates it in the next frame,
+   as its key would. False, and nothing is done, for a control that is gone or disabled. */
+bool nk_ui_access_focus(NkUi *ui, NkUiId id, bool press);
 
 #ifdef __cplusplus
 }

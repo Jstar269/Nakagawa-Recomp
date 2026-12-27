@@ -244,6 +244,13 @@ It holds no game bytes: no instruction words, data, tables, strings or values co
 
 **How a player gets one.** The source tree, which every release carries beside the player, ships these files, so a published package needs no copying. The player and `build-package --experimental-60hz` look for `<user data>/enhancements/<disc_id>-60hz.json` first and, only when that file does not exist, for the same name in `assets/enhancements/` (section 9.4). A file in the user's data folder always comes first, even one that cannot be used, so a package author can try a new declaration; build-package refuses a shipped file that is not in the published form.
 
+**Files that are not used.** A package that cannot be used never stops the menu or another game. The title's page says
+why in its ENHANCEMENTS card (`player_app_title_package_notice`), in any play mode, and the game plays without it unless
+its saved Ace asks for it (section 10.5, item 3). A `.json` file in the user's `enhancements` folder whose name starts
+with `<disc_id>-` but is not one of the two names the player reads (`-60hz.json`, `-cull.json`) is named there too, and
+never opened. A private package's `.symbols.json` is not reported. A file whose name starts with no disc ID of a game in
+the library belongs to no page, so nothing reports it.
+
 ### 5.2. Experimental Packages
 
 On 2026-12-01 the maintainer decided that improvements outside the normal rules can start as Experimental
@@ -361,7 +368,7 @@ The enhancement subsystem was built in phases, each keeping fidelity intact:
 
 Many PSP titles run a 30 Hz game-logic loop by waiting two VBLANK intervals per update and tune frame-counted durations, steps, decays and per-update probabilities for $\Delta t = 1/30\text{ s}$. A frame-rate rescale package lists the instruction sites that make the loop wait two VBLANKs and the sites whose constants assume $1/30\text{ s}$, so the same logic can run once per VBLANK.
 
-1. **Authentic mode is untouched.** Without `--enhancement-package` (the default), `tools/codegen.py` output and the codegen options in the AOT cache key are byte-identical to a build without this feature. A package build records `enhancement_package_epoch` (`aot-enhancement-package-v1`), the package id and digest in its codegen options, and `nk_cli.py build-package` writes it to its own directory (`packages/<disc_id>-enhanced-<pkg_id>`), never over the authentic package. `build-package` applies a package only when its command names one; it refuses to build while the environment names one on its own (`ENHANCEMENT_PACKAGE`, also through `MAKEFLAGS`, or `--enhancement-package` in `CODEGEN_USER_ARGS`), because the Makefile would apply it.
+1. **Authentic mode is untouched.** Without `--enhancement-package` (the default), `tools/codegen.py` output and the codegen options in the AOT cache key are byte-identical to a build without this feature. A package build records `enhancement_package_epoch` (`aot-enhancement-package-v1`), the package id and digest in its codegen options, and `nk_cli.py build-package` writes it to its own directory (`packages/<disc_id>-enhanced-<pkg_id>`), never over the authentic package. `build-package` applies a package only when its command names one; it refuses to build while the environment names one on its own (`ENHANCEMENT_PACKAGE`, also through `MAKEFLAGS` or `GNUMAKEFLAGS`, or `--enhancement-package` in `CODEGEN_USER_ARGS`), because the Makefile would apply it.
 2. **Off at run time unless opted in.** Every rewritten site is emitted twice: the stock statement and its rewrite. The rewrite runs only when the process starts with `SR_EXPERIMENTAL_60HZ=1`; any other value runs the stock statements, so a package build with the toggle off executes the authentic instruction stream. The player sets it per title through Ace (section 10.5): a title whose mode is `ace` runs its 60 FPS game logic unless its `"title_play"` entry carries `"logic_60": "off"` (section 10.9), and no other mode and no library setting turns it on, so it is off by default. "60 FPS game logic" on the title page, shown for a title that resolves to Ace (or to Enhanced under the session flag below) and has a usable enhancement package or the part saved on, sets the title's mode to `ace` with the part on; turned off, it keeps Ace selected and writes `"logic_60": "off"`. A title that runs it launches its enhanced package with `SR_EXPERIMENTAL_60HZ=1`. A title whose saved part is on while its package is missing or not valid is not launched in its place: its build and launch are refused (`ENHANCEMENT_UNAVAILABLE`) until the player turns the part off on the title's page or puts the package back. Otherwise the player launches it with `SR_EXPERIMENTAL_60HZ=0` and without the enhanced timing build, even when one exists: the authentic `packages/<disc_id>`, or the title's culling package alone when Wider culling asks for one (section 11.3.6). Started with `--experimental-60hz`, the player turns it on for every title that has an enhancement package and does not resolve to Authentic (section 10.5), for that session only; the flag is never written to the settings file. The `enhancement_60hz_discs` list of earlier development builds is only migration input, read when `"enhanced"` is absent (section 10.9).
 3. **No faster guest clock.** System time, RTC and audio sample clocks are untouched. Only the sites the package lists change.
 4. **The target rate.** "60" is the nominal label. The guest VBLANK clock is 60000/1001 Hz (`src/rt/sched.c` carries the rational remainder, so the period does not drift) and a package changes how many VBLANKs one main update waits, from two to one (`vblank_wait_2_to_1`). At normal speed the target is therefore one main update per guest VBLANK: 60000/1001, about 59.94 updates per real second, against 30000/1001, about 29.97, for the stock game. These are arithmetic from the clock ratio, not measurements. The rate achieved depends on the host keeping up (item 4 of section 9.5), and the measured figures of section 9.10 are results, not this target.
@@ -411,7 +418,7 @@ Each `sites` entry names a symbolic `function`, a 4-byte-aligned `insn_offset`, 
 
 **Alternates over a function that holds gates (`follows_gate`).** A `gate_30hz_alt` site keeps a phase of its own, so its stock call can fall on the updates every other gate skips. If the gated function then reaches a gated statement (a `gate_30hz`, `gate_30hz_hold` or `gate_30hz_store` site, or a unit step or countdown whose rewrite is a gate), that statement never runs: a count under it stands still, and whatever waits for the count waits for good. A site whose gated function can reach one, through virtual calls too, declares `"follows_gate": true`. It then makes the stock call on every update a `gate_30hz` runs on, and also in the first update after one in which it was not reached; it makes its alternates in the other updates. A scene that begins on an odd update so begins with two stock calls in a row, one 30 Hz step early. Such a site follows the parity of the run's count, as a plain gate does, so section 9.5's replay checklist applies to it. The resolver follows direct calls only and cannot see a gate below a virtual call: the site's evidence shows which gates the function reaches.
 
-**Gated calls that act on a button press (`runs_on_press`).** A title that computes its button edges once per logic update shows a press in that one update and as a held button after it. A gated function that acts on the edge therefore loses every press whose update its gate skips: about half of them, and all of them while presses come an even number of updates apart. A `gate_30hz` site on a `jal`, or a `gate_30hz_alt` site, whose gated function acts on a press declares `"runs_on_press": true`. The call is then also made on an update the gate would skip when that update handed the title a new button press: a button down in a sample a controller read, peek or latch call returned that was up in the sample handed over before it (for a latch, a press it reports). Such a call is an extra one: the gate keeps its phase, so the next update runs the call as it would have, and at a `gate_30hz_alt` site the alternates are not called in the update of the press. Each press can so move the gated function's own counts on by one 30 Hz step. With `press_flag_offset`, the call is also made while the byte at that offset from the call's `$a0` is not zero; it is for a flag the title itself sets for one update when a held button repeats, computed outside the gate. The site's evidence shows that the title reads the controller after the update boundary and before the site, that the gated function acts on a press at most once per press, and which flag, if any, it reads. Sticks are not covered: a stick pushed past a title's threshold is not a press here.
+**Gated calls that act on a button press (`runs_on_press`).** A title that computes its button edges once per logic update shows a press in that one update and as a held button after it. A gated function that acts on the edge therefore loses every press whose update its gate skips: about half of them, and all of them while presses come an even number of updates apart. A `gate_30hz` site on a `jal`, or a `gate_30hz_alt` site, whose gated function acts on a press declares `"runs_on_press": true`. The call is then also made on an update the gate would skip when that update handed the title a new button press: a button down in a sample a controller read, peek or latch call returned that was up in the sample handed over before it (for a latch, a press it reports). Of a peek only the newest sample is compared, and a latch that is only peeked reports the same press again until it is read, so in a title that never reads the latch the call would be made in every update until then; the site's evidence shows which of these calls the title uses. Such a call is an extra one: the gate keeps its phase, so the next update runs the call as it would have, and at a `gate_30hz_alt` site the alternates are not called in the update of the press. Each press can so move the gated function's own counts on by one 30 Hz step. With `press_flag_offset`, the call is also made while the byte at that offset from the call's `$a0` is not zero; it is for a flag the title itself sets for one update when a held button repeats, computed outside the gate. The extra call opens this site only: when the plain gates skip that update, every plain gate inside the gated function stays shut, so a press that is handled below one of them is still lost, and such an inner call needs `runs_on_press` of its own. The site's evidence shows that the title reads the controller after the update boundary and before the site, that the gated function acts on a press at most once per press, and which flag, if any, it reads. Sticks are not covered: a stick pushed past a title's threshold is not a press here.
 
 **Damped motion: the two-update image.** A stock update that runs $v \leftarrow (v + g h + I)\,m$, then $x \leftarrow x + v h$, with retention $m = 1 - cL$, has an exact image in two updates of half a step, $w \leftarrow (w + a + I')\,\mu$, then $x \leftarrow x + w h/2$. Writing $v^* = g h m / (1 - m)$ for stock's terminal velocity, the two reach the same $x$ at the end of every pair exactly when $\mu = \sqrt{m}$, $a = \kappa\, g\, h/2$ and $w - v^* = \kappa\,(v - v^*)$, with $\kappa = 2\mu / (1 + \mu)$. Each rule follows. `retention_m_to_sqrt(m)` gives $\mu$. `velocity_source_x_kappa` on the gravity the integrator loads gives $a$, with the step site halved as usual. An impulse in flight scales by $\kappa$ and goes wholly into the first update of its pair, which is what `velocity_source_x_kappa` on its size and `gate_30hz_phase` on its call, or on the load of its size, declare. A velocity that is set from rest, where the map does not hold, becomes $\kappa V + q g$ with $q = h \mu^2 / (1 + \mu)^2$, which is `launch_from_rest_60hz`. The parts go together: without any one of them the pair ends differ by far more than rounding. At the end of a pair the velocity is the image $w$, not stock's $v$, so code that reads the body's velocity in flight sees that.
 
@@ -583,6 +590,11 @@ that a player turns on or off apart from the 60 FPS game logic. The field is an 
   private declaration, and again by site-map address in a published package (section 5.1), whose site map may give
   one address two names; the publish gate runs the same check. Codegen compares the resolved addresses, whatever
   the names: it refuses a part site whose word is a 60 Hz site's word or the boundary's.
+- **Offered where declared.** The part names are also the title's named switches (#4964): the player keeps each
+  value per disc, off by default, and it takes effect at the next start. A game in Ace whose own package declares no
+  `soft_shadows` part keeps that row on its options page, and the row says it is not available for this game. The Short
+  waits choice of Loading speed is offered only where the package declares `load`. Wider culling (section 9.9) follows the
+  title's culling package in the same way. The saved value stays and can still be changed.
 - **Their own transforms.** The parts' transforms are a set of their own, disjoint from the transforms of section
   9.2: a 60 Hz transform in `ace_parts`, or a part transform in `sites`, is an unknown transform and refuses the
   package. Each part transform is valid in one place only: `vblank_wait_skip` in `load.sites` and
@@ -631,6 +643,11 @@ each keeps its own category, digest and checks.
   `gate_30hz_alt` site of the enhancement package lists as an alternate (on an alternate update that site calls the
   alternate itself, so the hook would act only on the other updates); and a code-hook package with no sites. Codegen
   refuses `--code-hook-package` without `--enhancement-package`.
+- **Before the build.** The player finds two of these refusals in the two declarations alone: a site id both packages
+  use, and a code-hook site at an instruction that a 60 Hz site, an Ace part site or the `update_boundary` names. It
+  compares addresses where both packages have a site map, else function names and offsets. It then selects the timing
+  package alone while both are on, and the title's page says why; each package still works without the other. The rest
+  needs the game's own instructions, so `build-package` checks it.
 - **The build.** The code-hook sites join the site table and are emitted as they would be in a build of that
   package alone; the generated code gains one header line naming the code-hook package's id, version, site count
   and digest; the package's cache key gains its id, its digest and, when it has one, its symbols sidecar's digest.
@@ -669,7 +686,8 @@ declares.
 - **Status.** Released from package 14.0.0-pre1 by the owner's decision of 2026-11-12 (#1732), with the known
   limits below. The release carries to package 15.0.0-pre1 (#2547), which adds four sites to 14.0.0-pre1 and
   changes no other; the coordinator recorded this on 2026-11-13. It carries to package 16.0.0-pre1 (#4274), which
-  adds one site to 15.0.0-pre1 and changes no other. It is short of the goal #1732 sets, true 60 logic updates a
+  adds one site to 15.0.0-pre1 and changes no other, and to package 17.0.0-pre1 (#5600, #5612), which adds no site
+  and changes two. It is short of the goal #1732 sets, true 60 logic updates a
   second in menus, the title screen and matches.
 - **Measured, 14.0.0-pre1** (the side-by-side check of section 9.7, recorded in #2362). Package 14.0.0-pre1
   against the authentic game on a private full-match route (title screen, menus and one full match): 57.2 logic
@@ -731,8 +749,23 @@ declares.
   the next one (`sched_vblank_block`, PSP-DISPLAY-002), as before the site. The runs do not
   separate those updates from updates whose own guest and GE work overran the period; putting the rest down to
   either needs a measurement that counts each case.
+- **Package 17.0.0-pre1** (#5600, #5612) adds no site to 16.0.0-pre1 and gives options to two gated calls.
+  - S1084, the guide who talks to the player outside a match (`gate_30hz_alt`), declares `runs_on_press` and
+    `follows_gate`. Before, a CROSS that fell on an update the gate skips was lost, so the greeting after New Game took
+    longer than in the authentic game, and with presses at an even interval it could stay up for good. Where the guide
+    hands over an item, the window's own count and fades are gated too, and in a scene that began on an odd update they
+    never ran: the window stayed frozen and took no press.
+  - S0568, the typing of a speech panel (`gate_30hz`), declares `runs_on_press` and, for the panel's own repeat of a
+    held button, `press_flag_offset`. It is changed on the evidence of its code. No private run has shown the panel.
+- **Measured, 17.0.0-pre1** (recorded in the pull request of #5600). Private runs on the fixed clock
+  (`SR_DETERMINISTIC_CLOCK=1`), the same presses in each. From the confirmed name
+  to the Single Player menu, with CROSS held for 4, 8 or 16 VBLANKs and repeated every 181, 240 or 241 (one run per
+  cell): 1,932 to 1,952 (181), 2,172 (240) and 2,172 to 2,192 VBLANKs (241) in the authentic game, 2,652 to 3,612 with
+  16.0.0-pre1, and 1,932, 2,152 to 2,172 and 2,172 with 17.0.0-pre1. With an item window put into the greeting by a
+  changed word in memory, the window opens in 46 VBLANKs and closes in 39 (the authentic game: 46 and 38), where
+  16.0.0-pre1 never opened it in 3,700. No such window was reached by playing.
 - **Not run.** A run on a fully idle host, a measurement of whether 15.0.0-pre1 costs more per update
-  than 13.0.0-pre1, and the side-by-side check of section 9.7 on 16.0.0-pre1.
+  than 13.0.0-pre1, and the side-by-side check of section 9.7 on 16.0.0-pre1 and 17.0.0-pre1.
 
 [hst-pre1-comparison]: https://github.com/Jstar269/Nakagawa-Recomp/issues/1732#issuecomment-6883247775
 
@@ -1018,6 +1051,10 @@ part's value is the title's own, else the graphics preset's where it sets the pa
 Low and High off), else the library's. Crisp text (`text`) and full 32-bit colour (`twin`, section 10.11) are
 resolved the same way: every preset turns crisp text on, and Ultra turns full 32-bit colour on while the other
 presets leave it to the library.
+Performance mode (#5339, `docs/PLAYER_UI_DESIGN.md`) comes last: while it is on, every part
+`player_performance_part_saving` names is resolved to off, whoever set it, and the session starts at render scale 1x in
+every play mode, a title's own scale (section 10.25) included. It turns nothing on and adds no key, so its lines are
+ones the player could have chosen by hand.
 The launcher also exports `SR_MOVIE_UPSCALE=off` for an Authentic session; an Enhanced or Ace session
 keeps the inherited value, as the movie upscaler has no setting.
 
@@ -1348,12 +1385,17 @@ the Vulkan picture), `src/rt/gui.c` (the setting, the wing width and the softwar
   triangles, so with that switch set the picture is drawn by CPU T&L as it is without the switch.
 - **What reaches the wings.** A transform-mode triangle or sprite that leaves the screen while it draws into a display
   framebuffer under a scissor as wide as the screen, shifted by whole pixels so it rasterizes as it would on a wider
-  screen: a triangle after the 28.4 snap, a sprite after flooring its corners, so a corner at x = -10.5 lands in column
-  D - 11. Of the through-mode (2D) draws, only clear-mode sprites that reach a screen edge (`sceGuClear`'s strips) and
-  untextured whole-screen sprites (fades) are stretched across the wings; every other 2D draw stays in the centre. CPU
-  writes (movies), block transfers, lines and points do not reach the wings. On Vulkan a primitive whose state the
-  backend draws in software is dropped from the wings, counted, and named once on stderr (`gegpu: Fill dropped a wing
-  primitive`).
+  screen: a triangle and a sprite after the 28.4 snap, so each covers the pixel centres inside its corners. Of the
+  through-mode (2D) draws, only clear-mode sprites that reach a screen edge (`sceGuClear`'s strips) and untextured
+  whole-screen sprites (fades) are stretched across the wings; every other 2D draw stays in the centre. A fade may also
+  come in strips, each with a scissor of its own (#5870): full-height strips drawn one after the other with the same
+  state, each beginning where the last one ended, count as one effect. The wings get it once, when the strips reach from
+  one side of the screen to the other, each wing from the strip next to it. Until then nothing shows whether an edge
+  strip is a fade's or a panel's, so a panel, a split screen's half or strips that stop short reach no wing. A textured
+  whole-screen effect (a blur or a glow) stays in the centre: it samples the picture, which has no pixels beyond its
+  edges. CPU writes (movies), block transfers, lines and points do not reach the wings. On Vulkan a primitive whose
+  state the backend draws in software is dropped from the wings, counted, and named once on stderr (`gegpu: Fill dropped
+  a wing primitive`).
 - **Never a stale wing.** The first triangle or sprite drawn into a framebuffer after it was shown (`ge_wide_shown`)
   begins a new frame there and clears its canvas, so a canvas holds only the wings of the frame in its framebuffer,
   whatever the game clears with, and a frame presented again with no draw in between (a 30 FPS frame on a 60 Hz VBLANK)
@@ -1385,14 +1427,14 @@ the Vulkan picture), `src/rt/gui.c` (the setting, the wing width and the softwar
   pixel must equal, exactly and at every scale, the pixel of the same renderer's frame that a wider screen would show
   there. At render scale 1 the software and Vulkan wings must also agree with each other: byte for byte, except on a
   gouraud shape's rows, where each channel may differ by one step. The tests also check that all of guest VRAM is
-  byte-identical with Fill on and off, that the GE clock is unchanged, that a narrower scissor reaches no wing, that a
-  shown canvas holds only the next frame's wings, that a frame whose every wing primitive the Vulkan backend drops
-  leaves the canvas undrawn and black, and that the wing hooks receive the guest's vertices snapped and shifted. The
-  Vulkan present cells check the composed picture: its wings are the canvas's and its centre is the frame, a frame
-  presented twice keeps its wings, a new frame that draws no wing shows black ones, and Fill off makes no picture.
-  `gpu-capture-selftest` checks that the window fits every 480k x 272k source as before, to the pixel, and a Fill
-  picture by its own shape; `ace-selftest` and the player's tests check the `wide` key from the settings file to the
-  runtime's parser.
+  byte-identical with Fill on and off, that the GE clock is unchanged, that a narrower scissor reaches no wing, that an
+  effect drawn in strips leaves the wings as one whole-screen sprite does, that a shown canvas holds only the next
+  frame's wings, that a frame whose every wing primitive the Vulkan backend drops leaves the canvas undrawn and black,
+  and that the wing hooks receive the guest's vertices snapped and shifted. The Vulkan present cells check the composed
+  picture: its wings are the canvas's and its centre is the frame, a frame presented twice keeps its wings, a new frame
+  that draws no wing shows black ones, and Fill off makes no picture. `gpu-capture-selftest` checks that the window fits
+  every 480k x 272k source as before, to the pixel, and a Fill picture by its own shape; `ace-selftest` and the player's
+  tests check the `wide` key from the settings file to the runtime's parser.
 
 **Next layer.** Layer 2 is per title: a game that skips objects it considers off screen never submits them, so they
 are missing from the wings or pop in at their edges. A declared symbolic `guest_memory_code_hook` (section 2.3) that
@@ -1438,7 +1480,8 @@ its FONTS card, [`docs/SETUP.md`](SETUP.md#verification-and-player-status)), at 
 member that is not a disc ID is skipped.
 
 A title's `mode` is `library`, `authentic`, `enhanced` or `ace`; a part it does not name follows the library; its
-`"logic_60": "off"` turns Ace's 60 FPS game logic off. After the first successful play with an available Ace package,
+`"logic_60": "off"` turns Ace's 60 FPS game logic off, and its `"render_scale"` (1 to 4) is the scale its Enhanced and
+Ace sessions draw at in place of the library's (section 10.25; any other value follows the library). After the first successful play with an available Ace package,
 `"ace_offer": "pending"` keeps the offer until the game's page can show it. The value then changes to
 `"shown"`. A title that follows the library everywhere and has no offer record needs no entry.
 Reading never makes a choice more permissive: in an `"enhanced"` block, a part it does not name or a word this build
@@ -1516,7 +1559,8 @@ The code is `src/rt/gpu_sdl3vk/tex_scale.c` and its hook in `ge_gpu.c`'s texture
 - **Budget.** The copies hold at most `SR_TEX_SCALE_BUDGET_MB` of GPU memory. A copy that would not fit first frees
   copies that no draw has bound for 60 presents (one to two seconds), the longest idle first, until a quarter of the
   budget is spare besides the new copy. Freeing waits for nothing: a freed copy's GPU memory goes once the GPU has
-  finished the work already submitted that may sample it (#2623). A copy bound in those 60
+  finished the work already submitted that may sample it (#2623). A texture that has left the texture cache keeps
+  its share until the GPU has finished that work, and goes first when the budget is short. A copy bound in those 60
   presents is never freed, so when the copies in use fill the budget, the new texture is drawn unscaled. It is
   offered again on a later draw, at most once per present and only when it could fit, and so is a texture whose
   copy was freed.
@@ -2056,12 +2100,12 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   bytes, refused before it is unpacked), and a 1024 x 1024 one unpacking past its size refused within 5 s; a ZIP
   image and a `textures.ini` behind 1 MiB of empty DEFLATE blocks are refused at open. The three shapes of the
   security review's slow decode each have a cell: a 1x1 PNG whose 64 MiB of data is all empty fixed-Huffman
-  blocks, and one all empty dynamic blocks, refused within 2 s by the input bound; 5.6 million empty ancillary
+  blocks, and one all empty dynamic blocks, refused by the input bound before any Huffman table is built; 5.6 million empty ancillary
   chunks before a good 1x1 image, decoded within 2 s (each chunk's CRC-32 from the constant table); 1 MiB of
   empty fixed blocks building the Huffman tables exactly twice, counted in the selftest's build
   (`NK_INFLATE_COUNT_BUILDS`), where tables built per block came to about 1.7 million; the Adler-32 one byte late refused;
   and the largest image the bound lets through, 2048 x 2048 at 16 bits a channel holding 36 MiB of empty dynamic
-  blocks, refused within 2 s by the dynamic-block budget (77 ms measured, 3.1 to 3.4 s before it), and the same image with
+  blocks, refused by the dynamic-block budget after 64 blocks' tables (77 ms measured, 3.1 to 3.4 s before it), and the same image with
   the most empty dynamic blocks the budget allows (64, then one after every 64 bytes it writes) decoded within 5 s
   (722 ms measured, 2.05 s under AddressSanitizer); 64 empty
   dynamic blocks unpack, a 65th is refused after 64 blocks' tables, and 2 KiB written first earns 32 more, not 33;
@@ -2366,13 +2410,19 @@ window's keys turn it on, and it never runs in an Authentic run.
   key counts while the on-screen keyboard has the keys. The scheduler applies a key's change at its next VBLANK
   (`src/rt/sched.c`, `sched_fast_forward_*` in `src/rt/recomp.h`); the pause stops fast forward at once, and a toggle
   still on starts it again at the first VBLANK after the pause. The pause menu's controls page lists both keys.
-- **What runs fast.** The paced clock samples guest time from the host monotonic clock run at
-  `SCHED_FAST_FORWARD_SPEED` (3) times its rate, re-anchored at each change so guest time is continuous. VBLANKs, timed
+- **Speed.** `SR_FAST_FORWARD_SPEED`, 2 to 8 times normal speed and 3 without it (`SCHED_FAST_FORWARD_SPEED`); a
+  number outside that takes the nearest, any other text the default, each with a log line. The launcher always exports
+  it from **Fast forward speed** on the Advanced tab, set for the library or for one game, beside the `SR_ACE` line and
+  not on it: a runtime built before the setting refuses a line with a key it does not know, while it ignores the
+  variable and keeps 3x. Automatic loading speed (10.15.1) keeps its own 16x: it runs only while a silent load does,
+  where nobody plays, so the speed a player can follow is not the one it needs.
+- **What runs fast.** The paced clock samples guest time from the host monotonic clock run at the chosen speed
+  times its rate, re-anchored at each change so guest time is continuous. VBLANKs, timed
   waits and the RTC all follow that one clock, so the guest sees the events it always sees, in the same order and at
   the same guest times, only sooner in wall time. A host that cannot keep up skips VBLANK slots, as it does at normal
   speed.
-- **What the guest sees differently.** Its clock runs ahead of wall time by twice the time fast forward was on (two
-  extra seconds of guest time for each second at 3x). The host audio device is given no audio while it runs. The
+- **What the guest sees differently.** Its clock runs ahead of wall time by the extra speed for as long as fast
+  forward was on (at 3x, two extra seconds of guest time for each second). The host audio device is given no audio while it runs. The
   blocking audio outputs and the queue depth the guest reads come from the same guest-time model as under the
   deterministic clock, seeded with the host queue's depth when fast forward starts, so the game paces its sound as it
   would on a PSP. When it stops, the guest reads the host queue again, which drained while nothing was pushed.
@@ -2381,13 +2431,16 @@ window's keys turn it on, and it never runs in an Authentic run.
   LIMITED in the report, and the first full second at normal speed brings the readout back (`ace_note_fast_forward`
   in `src/rt/ace.h`). Smooth motion makes no in-betweens while it runs (section 10.6), so the report's
   `smooth_motion` block and in-between count hold only pictures made at normal speed.
-- **Limit.** With **Frame pacing** set to no extra cap and vsync on, each present waits for the display, so fast
-  forward runs no faster than the display's refresh allows: about 1x on a 60 Hz display. Under the default PSP
-  timing, presents beyond the scanout rate are dropped and the guest never waits on them.
+- **Presents.** The guest does not wait for the display. Under the default PSP timing, presents beyond the scanout rate
+  are dropped (`present_slot_due` in `src/rt/gui.c`). With **Frame pacing** set to no extra cap, a frame that VSync has
+  no free image for is dropped too, as on every paced run (`gui_frame_may_skip_busy_display`). A frame that a file
+  capture has asked for still waits. The speed reached with VSync on is not measured here.
 - **Never.** It is off in an Authentic run, under the deterministic clock (`SR_DETERMINISTIC_CLOCK`, and with it
-  recordings and replays), on the turbo clock (`SR_NOVBPACE=1`) and during the pause. Until it first starts, the paced
-  clock is the host clock exactly. Each start and stop prints one `FAST_FORWARD: on` or `FAST_FORWARD: off` line.
-- **Tests.** `sched-selftest` pins the rate, the continuity, the VBLANK wait, the pause, and the refusals in an
+  recordings and replays), on the turbo clock (`SR_NOVBPACE=1`), during the pause and in an online room
+  (`ace_online_room` in `src/rt/ace.h`, [#5841](https://github.com/Jstar269/nakagawa-recomp/issues/5841)). Until it first starts, the paced
+  clock is the host clock exactly. Each start prints one `FAST_FORWARD: on 3x` line, with the speed, and each stop one
+  `FAST_FORWARD: off`.
+- **Tests.** `sched-selftest` pins the rate, the setting and its limits, the continuity, the VBLANK wait, the pause, and the refusals in an
   Authentic run, on the turbo clock and by the gate's deterministic term (a deterministic run has no paced clock, so
   its VBLANK returns where the turbo clock's does). `hle-thread-selftest` pins the audio: no host push from either
   output path, the guest queue seeded from the host's depth once per run and draining in guest time, and the host
@@ -2568,7 +2621,7 @@ and far planes for the PSP's screen, so surfaces that lie less than one 16-bit s
 against each other (z-fighting), and the flicker is easier to see above 1x. This feature gives the Vulkan renderer a
 32-bit float depth buffer for every game, with no per-title data (#2051). It is guest-visible (section 11.1):
 section 11.3.12 is its entry and says what the guest can observe; this section says how it tests. The code is in
-`src/rt/gpu_sdl3vk/ge_gpu.c` (`s_depth_fmt`, `depth_unorm`, `depth_texel`, `PipeKey.zbias`).
+`src/rt/gpu_sdl3vk/ge_gpu.c` (`s_depth_fmt`, `depth_unorm`, `depth_texel`, `PipeKey.zbias`, `depth_lean`).
 
 - **Setting.** The `depth` key of the `SR_ACE` launch line (section 10.1): `depth=32`, or `depth=off`, the same as no
   key. It is an Enhanced part and needs no `tier=ace`. The renderer reads it once when it starts; there is no
@@ -2588,11 +2641,14 @@ section 11.3.12 is its entry and says what the guest can observe; this section s
     where the PSP's test sees two equal values (its strict tests fail them, its or-equal tests pass them). This is
     what removes z-fighting.
   - LEQUAL and GEQUAL with depth writes off (decals, shadows and many effect passes): the fragment's depth leans
-    toward passing by a depth bias of 64 units of the primitive's float exponent (`DEPTH32_TIE_BIAS`), at most a
-    quarter of a 16-bit step. A surface drawn on the plane it lies on, from other vertices, then passes as it does at
-    16 bits instead of failing on float rounding, and as the draw writes no depth, no stored value moves. The same
-    lean also passes such a draw where its surface lies less than the bias behind the stored one, across a step
-    boundary too, where the PSP fails it.
+    toward passing (`depth_lean`). A surface drawn on the plane it lies on, from other vertices, then passes as it does
+    at 16 bits, and as the draw writes no depth, no stored value moves. The lean covers the two ways the depths of
+    such a pair differ. The vertex transform rounds a vertex's depth to a few hundredths of a step, so the lean is
+    about a quarter of a 16-bit step (at most 0.29). And each vertex is snapped to the PSP's 1/16 pixel, which moves
+    a tilted plane's depth at a pixel by up to what it changes over an eighth of a guest pixel, so the lean adds that
+    (a slope bias): next to nothing on a far surface, and a step or more on a near, steep one, whose steps
+    are far smaller than a pixel. The same lean also passes such a draw where its surface lies less than the lean
+    behind the stored one, across a step boundary too, where the PSP fails it.
   - EQUAL and NOTEQUAL compare unrounded values. A pass drawn again from the same vertices (a second texture or a
     lighting pass) has the same depth and gets the PSP's answer. A different surface that rounds to the same step
     without lying exactly on the stored one fails EQUAL, where the PSP passes it.
@@ -2606,8 +2662,8 @@ section 11.3.12 is its entry and says what the guest can observe; this section s
     cut line can lie almost a whole step from the surface it was drawn on, so lines show this most.
 
   ALWAYS, NEVER and clear mode are unchanged, and so is the minz/maxz range test, which rounds the fragment's depth
-  to a step in `psp.frag`, except that on a draw with the lean a device may give the shader the leaned depth, which
-  can move a pixel within a quarter step of the range's edge to the other side.
+  to a step in `psp.frag`, except that a draw with the lean gives the shader the leaned depth, which can move a pixel
+  that lies within the lean of the range's edge to the other side.
 - **What the guest reads.** Depth crosses to and from guest memory at 16 bits. An upload of guest depth stores step /
   65535, the value a draw at that step stores (`depth_unorm`), so a draw at that step passes EQUAL against it. A
   readback rounds each value to the nearest step (`depth_texel`), as the 16-bit attachment's conversion does. The
@@ -2637,6 +2693,16 @@ section 11.3.12 is its entry and says what the guest can observe; this section s
     key on the near surface shows at every pixel;
   - decal: a quad drawn on its base's plane from other vertices with GEQUAL, and with LEQUAL, and depth writes off,
     covers every pixel it spans, with the key on and off;
+  - 3D: the same through a perspective camera, on planes 60 to 6000 units away and up to 63 degrees off facing it,
+    with the near plane at 65535 and at 0, transformed by `ge.c` and by the GPU: with the key on, a decal with its own
+    corners covers every pixel it spans, an EQUAL pass over the same vertices covers them all, and where the plane is
+    flat or far a surface 0.3 of a step behind that writes depth shows at no pixel (with the key off it z-fights).
+    A draw that writes no depth and lies past the lean, 0.6 of a step behind and on a near, tilted plane also what
+    its depth changes over half a guest pixel, shows at none;
+  - 3D decals: with the key on, 16 decals at pseudo-random places on each of 25 planes, 3 to 3000 units away and
+    tilted in one or both directions, for each of the same three ways: every pixel they span shows them;
+  - 3D depth: a tilted surface that writes depth after a decal stores the depth it stores without the decal, with
+    the key on and off;
   - depth-equal: the base's own vertices drawn again with EQUAL cover every pixel; one step nearer, none;
   - upload: every 16-bit value written by the CPU reads back from the device unchanged, and a quad at a written
     step passes EQUAL against it while one a step away fails, from 0 to 65535;
@@ -2958,6 +3024,65 @@ or off: it is a host-window fact, and it changes no guest byte, no capture and n
   stays the frame's. `gpu-capture-selftest` presents through a UI pass that paints the whole swapchain image and
   checks that the capture is the guest's frame, byte for byte the capture of a present without the pass.
 
+### 10.25. Changing the Render Scale While a Game Runs
+
+The render scale is fixed when the Vulkan renderer starts (`SR_GPU_SCALE`, `SR_RESOLUTION_SCALE`). An Enhanced or Ace
+run can change it from the pause menu, **Settings > Render scale** (1x to 4x, #3391), without a relaunch. A run in
+which nobody touches the row is byte for byte the run it was: nothing is made, copied or printed for it. An Authentic
+run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in `src/rt/gpu_sdl3vk/ge_gpu.c`).
+
+- **What the guest sees.** What it sees in any run at the scale in force (section 10.3): above 1x a present commits
+  the top-left device pixel of each guest pixel. The change itself writes no guest memory. A surface the GPU drew and
+  the game has not read yet is carried across, and a read after the change gives the bytes a read before it would
+  have. Guest logic, the generated code, the package key and the guest timing model are unchanged; the game is paused
+  while it happens.
+- **How it is done.** Everything queued finishes first. Then every object whose size follows the scale is made new
+  beside the one in use: the render targets and depth buffers with their host twins, Fill's wing canvases, the
+  snapshot images, the staging and readback buffers and, on the interlock path, the shader-depth buffer. Each
+  surface's pixels are copied into its new image, and only then are the two sets exchanged and the old one freed.
+  Textures, pipelines and samplers do not depend on the scale and stay.
+- **The picture carried over.** A device pixel of the new image takes the pixel of the old one at the same place in its
+  guest pixel, rounded down, and the top-left one is always kept exactly. No pixels are mixed, so a 16-bit target's
+  colours stay on its lattice and its stencil stays a stencil. Going up, a surface a game drew once and keeps (a
+  reflection, a menu's background) stays as coarse as it was drawn until the game draws it again. A host twin starts
+  again from the authentic image, so full 32-bit colour also returns with the next draw.
+- **Refusals.** A change that cannot be made leaves the old scale in force with every object as it was. The row then
+  says `Needs the Vulkan renderer.` when that renderer does not run, `Only Enhanced and Ace can change this.` in an
+  Authentic run and `Couldn't change it. Try a lower scale.` for every other reason. The log has the exact reason:
+  `gegpu: render scale stays <n>x (<reason>)`. For a moment both sets are in GPU memory, so a card close to full can
+  refuse a change that a relaunch at that scale would take.
+- **The run's other parts.** 32-bit depth, the twin, texture filtering, texture scaling and the rest go on as they
+  were. Supersampling keeps the factor the launch line asked for where it fits. A run started below 3x with 4x runs at
+  2x while the scale is 3x or 4x, and at 4x again below that, whether the player chose 4x or 4x anyway: the launch
+  line has only the factor (section 10.21). So a run with 4x anyway drops to 2x there until the next start, which
+  draws 4x. A run started at 3x or 4x keeps the factor it started with (2x from a plain 4x) at every scale where it
+  fits; a scale at which not even 2x fits is refused. Sharp game text drops its rebuilt glyphs and builds them at the
+  new scale; at 1x it waits. A part the start could not give (sharp game text in a run started at 1x) stays off until
+  the next start.
+- **Kept for the game.** The runtime writes `BOOT_EVENT phase=render_scale scale=<n>` for each change that took. The
+  player stores the scale as the title's own (`"render_scale"` in its `"title_play"` entry, section 10.9), which wins
+  over the graphics preset's and the Resolution row's in that title's Enhanced and Ace launches. Picking the library's
+  own scale removes it, and the game follows the library again. The game's page shows and changes it: **Render scale**,
+  on its Enhanced options' Picture tab. A run started in Performance mode (section 10.9) is told
+  `SR_RENDER_SCALE_NOT_KEPT=1`: its choice lasts until the game closes, the row does not say it is saved, and the
+  player stores and removes nothing. The Android app does not read the event yet: there the choice lasts until the
+  game closes, and the row does not say it is saved.
+- **Stamps.** `gegpu: render scale <a>x -> <b>x (<w>x<h> internal) in <t> ms`, and `ACE_MODE: ssaa <f> (...)` when
+  supersampling's factor moves.
+- **Tests.** `gpu-coherence-selftest`'s `live-scale` changes the scale before each frame of one run, through 1x to 4x
+  and back, and compares it with fixed-scale runs of their own process: the guest memory of both drawn buffers and
+  every device pixel shown are equal in each frame. The scene keeps a texture target and a depth buffer it draws only
+  once and a CPU write not yet applied. Each change must leave guest VRAM as it was, a read after a change must give
+  the pixels drawn before it, a blend after a change must not read a snapshot taken before it, Fill's picture must
+  keep its wings, and a change made to fail at each of its steps must be refused with the old images in place. It runs
+  on both destination-read paths, with supersampling, with the full-colour twin and `depth=32`, and twice under the
+  Vulkan validation layer. `live-scale-owed` changes the scale between the steps of the depth and overlap scripts
+  (`depth-partial-users`, `depth-partial-order`, `overlap-order`): the depth rows and columns, pictures and stores that
+  only an image holds at that moment must still reach the game as `ge.c` leaves them. `gpu-glyph-selftest` checks the
+  glyphs after each change, `nk-ui-overlay-screens-selftest` the row, `gui-present-selftest` the event a change that
+  took writes and a refused one does not, with the sentence for each refusal, and the player's
+  `test_play_mode_render_scale` what is kept. No title has been run with it, and only lavapipe has run it.
+
 ## 11. Guest-Visible Items
 
 Sections 10.3, 10.6, 10.8, 10.11 and 10.22 describe host-only features: what the guest reads, in its registers, memory and timing, is the
@@ -3036,8 +3161,9 @@ Every other read of a render target, including a read in another format, a swizz
 width and a read through the 0x04200000 or 0x04600000 view of VRAM (`rtt-vram-view`; that the GE's texel fetch reorders
 through a view as a CPU access does is inferred, not measured), decodes the target from guest memory at 1x. That is the
 GE's own picture of it, so such an effect shows 1x detail at any render scale; it never shows a picture the PSP would
-not draw. A CPU read of a target a draw sampled returns its top-left device samples in its own format (the readback rule
-above, `rtt-scale`). A render-target read is found by address: depth read as a texture decodes from guest memory at 1x
+not draw. Where such a read takes texels of the pixels the draw itself writes, the software renderer draws it, at 1x
+(`rtt-own-format`). A CPU read of a target a draw sampled returns its top-left device samples in its own format (the
+readback rule above, `rtt-scale`). A render-target read is found by address: depth read as a texture decodes from guest memory at 1x
 when its address lies outside every colour target's span. When it lies inside a colour target's span too, the read takes
 whichever was written last: depth written after the target's image last changed makes it a depth read, decoded from
 guest memory at 1x after the depth is committed there (`rtt-depth-alias`); otherwise the colour target's rules apply.
@@ -3119,12 +3245,14 @@ default until item 4 is met.
   source sample per output sample). Above 0x1000 the voice skips samples with no low-pass filter, so it aliases.
   Below 0x1000 it repeats them, so it carries images of its source band. A step that runs past the end of a 28-sample
   VAG block lands on the next block's first sample, dropping the overshoot. This rule has been in the mixer since the
-  initial public export. It is not a physical-PSP measurement of the SAS core.
+  initial public export. It is not what a PSP does: PSP-SAS-003 shows one in-between value at pitch 0x1800
+  ([#5653](https://github.com/Jstar269/nakagawa-recomp/issues/5653)).
 - **What changes.** A VAG voice's output samples are a Kaiser-windowed sinc (24 zero crossings, beta 7) evaluated at
   the voice's exact position, with a DC gain of exactly 1. Above a pitch of 0x1000 the cutoff drops by the pitch
   ratio, so the source is low-passed below the output's Nyquist frequency before it is decimated. The code is in
-  `src/rt/hle_audio.c`, next to the authentic mixer, and `src/rt/sas_resample.h`. PCM and noise voices, which ignore
-  the pitch today, are mixed as before.
+  `src/rt/hle_audio.c`, next to the authentic mixer, and `src/rt/sas_resample.h`. PCM and noise voices are mixed as
+  they are without the item: a PCM voice follows a pitch up to 0x1000 and holds each sample, and a noise voice ignores
+  the pitch.
 - **Guest memory.** VRAM bytes are unchanged. The sample values the SAS core writes into the guest's output buffer
   change: by the measurements below, the energy aliased above the output's Nyquist frequency falls by 25 to 30 dB,
   and the images above the source's Nyquist frequency by 78 to 81 dB. A title that reads that buffer back (a level
@@ -3235,7 +3363,8 @@ The third section 9 transform admitted under this section, by its own entry as s
   `$ra` set to the site + 8. The site keeps its own phase (section 9.5), so the gated function runs first whenever the
   site is reached again. With `follows_gate` (#5612) it makes the stock call on the updates a `gate_30hz` runs on, and
   still first whenever it is reached again, so gates inside the gated function run with it.
-  `test_follows_gate_runs_the_gates_inside_the_gated_function` pins this.
+  `test_follows_gate_runs_the_gates_inside_the_gated_function` pins this with the option of the shipped
+  *Hot Shots Tennis* site.
 - **What the guest can observe.**
   - Guest registers and memory: on an alternate update the gated function's work outside its alternates does not
     happen, and the alternates' does, twice as often as stock. After the site, `$v0`, `$v1`, `f0`-`f3`, HI and LO hold
@@ -3551,12 +3680,12 @@ section 11.3.2 asks (#5600).
 - **Authentic stays byte-identical.** As section 11.3.2: without `--enhancement-package` codegen output is unchanged,
   and with the package built in and the toggle off the site makes its call in every update. The runtime notes a press
   in host memory only, and only while a 60 FPS package's update counter is registered.
-  `test_a_press_reaches_a_gated_call_in_every_update` in `tools/test_enhancement_package.py` runs the emitted
-  statement of both kinds of site, and
+  `test_a_press_reaches_the_shipped_gated_message_calls_in_every_update` in `tools/test_enhancement_package.py` runs
+  the emitted statement with the options of the shipped *Hot Shots Tennis* sites, and
   `test_ctrl_new_press_marks_its_logic_update` in `tests/native/hle_thread_selftest.c` drives the controller calls.
 - **Sampled checking.** A skipped call starts no check; a made call is checked as the stock call.
-- **"Nothing worse".** The option replaces a plain gate only where that gate loses presses. No shipped package uses it
-  yet; the runs with and without it come with the first package that does.
+- **"Nothing worse".** The option replaces a plain gate only where that gate loses presses. The runs with and without
+  it for the first title are in section 9.10.1.
 
 #### 11.3.3. Texture Scaling and the Smart 2D Filter (`texscale`, `smart2d`)
 
@@ -3742,9 +3871,10 @@ The Layer 2 mechanism of section 10.8, for a title that skips objects outside it
   the title's own data (section 5): `build-package --ace-cull` adds the title's culling package, beside the timing
   package when the build has one (`--experimental-60hz` or `--enhancement-package`) and as the build's one package
   otherwise (section 9.9). The player reads the title's `<disc id>-cull.json` beside its `-60hz.json`, from the
-  user's `enhancements` folder, else the shipped one, and reads only its `id`, `target_title_id` and `category`: it
+  user's `enhancements` folder, else the shipped one, and checks its `id`, `target_title_id` and `category`: it
   is usable when its category is `guest_memory_code_hook`, its target is the title, and beside a usable timing
-  package its id differs from that package's and `<timing id>+<hook id>` has at most 64 characters. The player
+  package its id differs from that package's and `<timing id>+<hook id>` has at most 64 characters. It also reads the
+  `sites` of both packages, to find a pair that cannot be built together (section 9.9). The player
   selects the culling build exactly when the launch line carries `cull=on`: an Ace launch with the part on,
   including a title on Enhanced that the session's `--experimental-60hz` runs as Ace. It then builds and launches
   `<timing id>+<hook id>` when the 60 FPS game logic is on, else the culling package alone, which exports
@@ -4025,7 +4155,7 @@ The `load` Ace part of section 9.8, for a title that paces a loading screen with
   The site's delay slot runs as stock. Generated code then asks `nk_ace_load_skip_wait()` (`src/rt/hle_display.c`). It
   skips the call only where the stock call would block: waits are permitted (interrupts and thread dispatch are
   enabled), the run's line carries `load=fast` (`nk_ace_load_fast()`, `src/rt/ace.c`, which counts the skip), and
-  the pacing guard (below) has not fired. Then the call is not made. The thread instead blocks for 1 µs, the shortest delay wait the scheduler has (that of
+  the pacing guard (below) has not fired; in an online room no wait is skipped. Then the call is not made. The thread instead blocks for 1 µs, the shortest delay wait the scheduler has (that of
   `sceKernelDelayThread(1)`); for that moment it is visibly in a delay wait, not a display wait. Ready threads of any
   priority, lower ones included, can then run as they would during the stock wait, and the waiter resumes at its
   next scheduling point instead of the next VBLANK. The decision its block causes always runs another ready thread
@@ -4225,8 +4355,8 @@ The feature of section 10.20 (#2051). How it tests is described there; this entr
   makes the buffer, or `ACE_MODE: depth unavailable (...)` when the device cannot.
 - **What it changes:** the colour of pixels where two surfaces lie within one 16-bit depth step of each other, in the
   ways section 10.20 lists for each depth test: z-fighting surfaces show the nearer one, a draw that writes no depth
-  with LEQUAL or GEQUAL can pass up to a quarter step behind, an EQUAL pass on a different surface can fail, and a
-  coplanar surface that writes depth can speckle.
+  with LEQUAL or GEQUAL can pass about a quarter step behind, and further on a steep surface, an EQUAL pass on a
+  different surface can fail, and a coplanar surface that writes depth can speckle.
 - **VRAM bytes:** the colour bytes of those pixels differ, in the frames a present commits. The depth bytes do not:
   the step stored at every pixel is the one the 16-bit buffer stores (section 10.20).
 - **Readbacks:** a colour readback, save picture or screenshot that covers those pixels differs the same way. A depth

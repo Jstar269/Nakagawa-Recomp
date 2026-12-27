@@ -1964,6 +1964,22 @@ ADHOC_RELAY_PORTS = (27312, 27313)
 # docs/SETUP.md lists the shipped copy's hosts.
 ADHOC_LIST_HOST = "metadata.ppsspp.org"
 ADHOC_LIST_URL = "https://metadata.ppsspp.org/adhoc-servers.json"
+# How many people play (#5842): while Online play is on, by a card that says so, the player asks
+# the selected server's status address, when it is one of these.
+ADHOC_STATUS_URLS = (
+    "https://www.socom.cc/status.xml",
+    "https://po.mgn.pub/",
+    "https://adhoc.eahub.eu/data.json",
+    "https://relay-sa.arenaanywhere.site/data.json",
+    "https://relay.arenaanywhere.site/data.json",
+    "https://relay-asia.arenaanywhere.site/data.json",
+    "https://adhoc.gamesnexus.ovh/data.json",
+    "https://adhoc.cvn-play.top/data.json",
+    "https://cat.wjg.jp/data.json",
+    "https://status-brazil-01.sprawl-relay.link?format=aemu",
+    "https://pspbrasil.duckdns.org/data.json",
+    "https://132.226.189.224/data.json",
+)
 ADHOC_SHIPPED_LIST_HOSTS = (
     "socom.cc", "psp.mgn.pub", "eahub.eu", "psi-hate.com", "jpa36a7.glddns.com",
     "relay-sa.arenaanywhere.site", "relay.arenaanywhere.site", "relay-usa.arenaanywhere.site",
@@ -2052,6 +2068,11 @@ NETWORK_EGRESS_PATTERN = re.compile(
     r"(?:requests|socket|ssl|urllib3|httpx|aiohttp|websockets?)\b",
     re.MULTILINE,
 )
+
+
+def _c_code_without_comments(text: str) -> str:
+    """C source without its block comments; the files read this way hold none in a string."""
+    return re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
 
 
 def network_egress_scanned(rel: str) -> bool:
@@ -2426,10 +2447,14 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         assert host is not None and url is not None
         self.assertEqual("https://" + host.group(1) + url.group(1), ADHOC_LIST_URL)
         impl = (REPO_ROOT / "src" / "player" / "adhoc_servers.c").read_text(encoding="utf-8")
-        # No URL literal in the implementation: the header's one URL is all it fetches, and the
+        # The only URLs in the implementation are the shipped status addresses (#5842); the
         # list's icon, web, status and Discord links are never read.
-        self.assertEqual(re.findall(r"https?://", impl), [])
-        for field in ("icon", "web", "status_xml", "discord", "description"):
+        self.assertEqual(tuple(re.findall(r'https?://[^"]+', _c_code_without_comments(impl))),
+                         ADHOC_STATUS_URLS)
+        for status_url in ADHOC_STATUS_URLS:
+            status_host = re.split(r"[/?]", status_url.removeprefix("https://"), maxsplit=1)[0]
+            self.assertRegex(impl, rf'"{re.escape(status_host)}",\s*"{re.escape(status_url)}"')
+        for field in ("icon", "web", "status_xml", "status_web", "discord", "description"):
             self.assertNotIn(f'"{field}"', impl)
         shipped = re.search(r"static const char s_shipped_json\[\]\s*=\s*(.*?);", impl, re.DOTALL)
         self.assertIsNotNone(shipped)
@@ -2443,6 +2468,24 @@ class TestNetworkEgressAllowlist(unittest.TestCase):
         rows = [line for line in setup.splitlines() if line.startswith("| Online play server list |")]
         self.assertEqual(len(rows), 1)
         self.assertIn(f"`{ADHOC_LIST_HOST}` (HTTPS)", rows[0])
+
+    def test_player_count_is_asked_only_by_its_card_and_documented(self) -> None:
+        setup = (REPO_ROOT / "docs" / "SETUP.md").read_text(encoding="utf-8")
+        rows = [line for line in setup.splitlines() if line.startswith("| Online player count |")]
+        self.assertEqual(len(rows), 1)
+        for url in ADHOC_STATUS_URLS:
+            host = re.split(r"[/?]", url.removeprefix("https://"), maxsplit=1)[0]
+            self.assertIn(f"`{host}`", rows[0])
+        main = (REPO_ROOT / "src" / "player" / "main.c").read_text(encoding="utf-8")
+        page = main[main.index("static void player_counts_page("):]
+        self.assertLess(page.index("if (!player_app_online_counts_allowed(app)) return;"),
+                        page.index("SDL_CreateThread("))
+        state = (REPO_ROOT / "src" / "player" / "player_state.c").read_text(encoding="utf-8")
+        allowed = state[state.index("bool player_app_online_counts_allowed("):]
+        allowed = allowed[:allowed.index("}")]
+        self.assertIn("player_app_online_play_consented(&app->settings)", allowed)
+        text = (REPO_ROOT / "src" / "ui" / "nk_ui_text.h").read_text(encoding="utf-8")
+        self.assertIn("NK_UI_EN_SETTINGS_ONLINE_CONSENT_PLAYER_COUNT", text)
 
     def test_cover_art_reaches_only_its_documented_libretro_host(self) -> None:
         header = (REPO_ROOT / "src" / "player" / "cover_art.h").read_text(encoding="utf-8")

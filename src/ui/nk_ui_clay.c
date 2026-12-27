@@ -911,31 +911,37 @@ bool nk_ui_clay_scroll_state(void *opaque_clay, NkUiId id, NkUiScrollState *out)
     return true;
 }
 
-/* Whether the wheel at the pointer scrolls something: a vertical scroll
-   container under it (a screen's, or one in Clay's layout inspector) has more
-   content than room. */
 bool nk_ui_clay_transitioning(void *opaque_clay) {
     const NkUiClay *clay = (const NkUiClay *)opaque_clay;
     return clay != NULL && clay->transitioning;
 }
 
+/* Where in `over`, Clay's list of what is under the pointer, the innermost
+   vertical scroll container stands that has more content than room, or -1. The
+   list has each element after its ancestors. */
+static int32_t nk_ui_clay_scroll_target(Clay_ElementIdArray over) {
+    int32_t i;
+    for (i = over.length - 1; i >= 0; --i) {
+        Clay_ScrollContainerData data = Clay_GetScrollContainerData(over.internalArray[i]);
+        if (data.found && data.config.vertical &&
+            data.contentDimensions.height > data.scrollContainerDimensions.height) break;
+    }
+    return i;
+}
+
+/* Whether the wheel at the pointer scrolls something: a vertical scroll
+   container under it (a screen's, or one in Clay's layout inspector) has more
+   content than room. */
 bool nk_ui_clay_wheel_scrolls(void *opaque_clay) {
     NkUiClay *clay = (NkUiClay *)opaque_clay;
     Clay_Context *restore;
-    Clay_ElementIdArray over;
-    bool scrolls = false;
-    int32_t i;
+    bool scrolls;
     if (clay == NULL || clay->context == NULL) {
         return false;
     }
     restore = Clay_GetCurrentContext();
     Clay_SetCurrentContext(clay->context);
-    over = Clay_GetPointerOverIds();
-    for (i = 0; i < over.length && !scrolls; ++i) {
-        Clay_ScrollContainerData data = Clay_GetScrollContainerData(over.internalArray[i]);
-        scrolls = data.found && data.config.vertical &&
-                  data.contentDimensions.height > data.scrollContainerDimensions.height;
-    }
+    scrolls = nk_ui_clay_scroll_target(Clay_GetPointerOverIds()) >= 0;
     Clay_SetCurrentContext(restore);
     return scrolls;
 }
@@ -976,7 +982,11 @@ bool nk_ui_clay_debug(void *opaque_clay) {
    the container in ids that moved most has moved. by_player, when not NULL, gets
    for each container in ids how far the wheel, a drag or its momentum moved it:
    Clay also pulls a container back inside content that has become shorter, and
-   that pull is not counted there. */
+   that pull is not counted there.
+
+   Of the scroll containers under the pointer Clay gives the wheel and the drag to
+   the one it listed last, which can be an outer one with no room to move. So for
+   this call its list holds only the innermost one that can scroll. */
 float nk_ui_clay_update_scroll(void *opaque_clay, const NkUiId *ids, size_t count,
                                float wheel_px, float delta_s, float *by_player) {
     NkUiClay *clay = (NkUiClay *)opaque_clay;
@@ -984,6 +994,8 @@ float nk_ui_clay_update_scroll(void *opaque_clay, const NkUiId *ids, size_t coun
     float before[NK_UI_SCROLL_MAX];
     float inside[NK_UI_SCROLL_MAX];
     float moved = 0.0f;
+    Clay_ElementIdArray over;
+    int32_t target;
     size_t i;
     if (by_player != NULL) {
         for (i = 0; ids != NULL && i < count && i < NK_UI_SCROLL_MAX; ++i) by_player[i] = 0.0f;
@@ -1007,8 +1019,15 @@ float nk_ui_clay_update_scroll(void *opaque_clay, const NkUiId *ids, size_t coun
             if (inside[i] > 0.0f) inside[i] = 0.0f;
         }
     }
+    over = clay->context->pointerOverIds;
+    target = nk_ui_clay_scroll_target(over);
+    if (target >= 0) {
+        clay->context->pointerOverIds.internalArray = &over.internalArray[target];
+        clay->context->pointerOverIds.length = 1;
+    }
     Clay_UpdateScrollContainers(true, (Clay_Vector2){0.0f, wheel_px / NK_UI_CLAY_WHEEL_UNIT},
                                 delta_s);
+    clay->context->pointerOverIds = over;
     for (i = 0; i < count; ++i) {
         Clay_ScrollContainerData data = Clay_GetScrollContainerData(nk_ui_clay_container_id(ids[i]));
         if (data.found && fabsf(data.scrollPosition->y - before[i]) > moved) {
@@ -1085,6 +1104,33 @@ bool nk_ui_clay_element_rect(void *opaque_clay, NkUiId id, NkUiRect *out) {
     return true;
 }
 
+/* An edge a whole number of device px from the control's is drawn exactly that many from where
+   the control's own edge is drawn. Rounded on its own, an edge halfway between two px can land
+   on the other one: the two sums differ by a hair in floats. */
+static float nk_ui_clay_ring_edge(float edge, float control, float density) {
+    const float away = (edge - control) * density;
+    const float whole = floorf(away + 0.5f);
+    if (!(fabsf(away - whole) < 0.01f)) return edge;
+    return ((float)nk_ui_round_edge(control, density) + whole) / density;
+}
+
+/* Where a border that carries control `id`'s id is drawn. The focus ring's bands lie outside
+   their control; a band still easing over from another one is at no whole distance. */
+static NkUiRect nk_ui_clay_ring_rect(NkUiRect rect, uint32_t id, float density) {
+    const Clay_ElementData control = Clay_GetElementData(nk_ui_clay_container_id(id));
+    const Clay_BoundingBox at = control.boundingBox;
+    float right;
+    float bottom;
+    if (!control.found) return rect;
+    right = nk_ui_clay_ring_edge(rect.x + rect.w, at.x + at.width, density);
+    bottom = nk_ui_clay_ring_edge(rect.y + rect.h, at.y + at.height, density);
+    rect.x = nk_ui_clay_ring_edge(rect.x, at.x, density);
+    rect.y = nk_ui_clay_ring_edge(rect.y, at.y, density);
+    rect.w = right - rect.x;
+    rect.h = bottom - rect.y;
+    return rect;
+}
+
 bool nk_ui_clay_end(void *opaque_clay, NkUiDrawBuffer *draw, float density,
                     float delta_s, NkUiClayPaint paint, NkUiClayScissorEnd on_scissor_end,
                     void *paint_user) {
@@ -1138,7 +1184,8 @@ bool nk_ui_clay_end(void *opaque_clay, NkUiDrawBuffer *draw, float density,
             const Clay_CornerRadius *corner = &command->renderData.border.cornerRadius;
             const float radii[4] = {corner->topLeft, corner->topRight,
                                     corner->bottomRight, corner->bottomLeft};
-            ok = nk_ui_draw_add_border_corners(draw, rect, density, (float)thickness, radii,
+            ok = nk_ui_draw_add_border_corners(draw, nk_ui_clay_ring_rect(rect, id, density),
+                density, (float)thickness, radii,
                 nk_ui_clay_color(command->renderData.border.color), id);
             break;
         }

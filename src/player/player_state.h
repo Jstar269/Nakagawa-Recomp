@@ -326,6 +326,18 @@ typedef struct {
     char cull_package_id[NK_MAX_ENHANCEMENT_PACKAGE_ID];
     bool cull_shipped;
     char cull_problem[160];
+    /* Both packages are usable, but not together: a culling site has the id or the
+       instruction of one of the timing package's sites, which the package build refuses
+       (section 9.9). Each still works without the other. */
+    bool cull_conflict;
+    /* The named switches the timing package declares (section 9.8, "ace_parts"): a game's
+       page offers Short waits and Soft shadows only where its own package has them. */
+    bool has_load_waits;
+    bool has_soft_shadows;
+    /* Files in the user's enhancements folder named for this disc that Nakagawa does not
+       read: how many, and the first by name (cut to fit). */
+    int unread_count;
+    char unread_file[96];
 } PlayerTitleEnhancement;
 
 /* The three play modes (docs/ENHANCEMENT_CONTRACT.md section 10, #2055). Authentic is the
@@ -408,6 +420,10 @@ typedef enum {
                                   (follow the window), 1 = 16:9, 2 = 21:9, 3 = 32:9. Shown only when
                                   Widescreen is on; the line carries wideshape=<shape> after smart2d,
                                   before cull, only when Widescreen is on and a fixed shape is chosen */
+    PLAYER_PART_FF_SPEED,      /* fast forward's speed (#2579, contract 10.15): 0 the default 3x, else
+                                  2, 4, 5, 6 or 8. Host presentation speed only; it reaches the runtime
+                                  as SR_FAST_FORWARD_SPEED (NkRuntimeConfig.fast_forward_speed), not in
+                                  the SR_ACE line */
     PLAYER_PART_COUNT
 } PlayerEnhancedPart;
 
@@ -443,6 +459,9 @@ typedef struct {
     int part[PLAYER_PART_COUNT];   /* -1 follows the library, else one of the part's values */
     /* Ace's own parts, each -1 (on, the default) or 0 (off for this title). */
     int logic_60;                  /* the title's 60 FPS game logic package */
+    int render_scale;              /* the scale its Enhanced and Ace sessions draw at, 1 to 4, set on
+                                      its page or kept from its pause menu (#3391); 0 follows the
+                                      library (player_settings_enhanced_render_scale) */
     PlayerAceOffer ace_offer;
 } PlayerTitlePlay;
 
@@ -476,8 +495,8 @@ typedef struct {
     bool logic_60;             /* Ace with its 60 FPS game logic on (the package may be gone) */
     int stick_counts;          /* the square stick dead zone the title's catalog entry declares
                                   (NkTitleEntry.analog_dead_zone_counts), 0 when none */
-    int render_scale;          /* the render scale the session runs at, when on
-                                  (player_settings_enhanced_render_scale) */
+    int render_scale;          /* the render scale the session runs at, when on: the title's own,
+                                  else player_settings_enhanced_render_scale; 1 in Performance mode */
     bool ssaa_lowered;         /* Supersampling 4x was chosen, without 4x anyway, at a render scale
                                   of 3x or 4x: part[PLAYER_PART_SSAA] is 2 (player_ssaa_factor) */
 } PlayerPlayResolved;
@@ -500,6 +519,9 @@ typedef struct {
     /* PLAYER_PRESET_*: the graphics preset chosen (#2150), for Enhanced and Ace sessions
        only. Editing a row it sets makes it Custom. */
     int graphics_preset;
+    /* Performance mode (#5339), "performance_mode" in settings.json: an overlay that holds the
+       extras off while it is on. The choices it holds stay as the player made them. */
+    bool performance_mode;
     int fps_cap;          /* -1 = PSP scanout, 0 = uncapped host presentation */
     int master_volume;    /* 0..100 */
     /* Launcher accessibility (Settings > Accessibility). Reduce motion holds the
@@ -589,6 +611,9 @@ typedef struct {
     /* Ask GitHub for a newer version once each time the player starts. Off until
        the user turns it on (AGENTS.md section 5; the button needs no switch). */
     bool check_updates_at_start;
+    /* "Tell me when a newer version is out?" was answered, or the switch above was used
+       (#5840), so the question is asked once. Missing in a file reads as not asked. */
+    bool update_question_asked;
     /* Discord status (#2259): while a game runs, the Discord app on this PC shows its title,
        play mode and elapsed time. Off by default (owner decision 2026-11-08); it cannot be
        turned on while the build has no Discord application ID (nk_discord_available). */
@@ -655,6 +680,10 @@ typedef struct {
 /* Whether the release the Updates page shows is the refused one: the page then offers no
    release page and no address, while Download and Check again stay. */
 bool player_update_release_refused(const PlayerUpdateState *update);
+
+/* Whether Install can start: a checked download waits for it, or an install of one failed and
+   left it in its folder. Install checks the file again first either way. */
+bool player_update_can_install(const PlayerUpdateState *update);
 
 /* Settings > Problem report (#1849): `python tools/nk_cli.py report` writes a redacted
    bundle on this PC. The page lists what it would contain, then writes it on a click.
@@ -1067,6 +1096,7 @@ typedef struct {
     /* How many of the eighteen PSP fonts are the user's own, in plain words, and that count. */
     char font_summary[160];
     int font_own_count;
+    bool font_imports_present; /* there is an import to remove (nk_font_has_imports) */
 } SetupWizardState;
 
 /* A file the player turns into a private ISO once, on its conversion worker,
@@ -1272,7 +1302,8 @@ typedef enum {
     PLAYER_COVER_UNCHECKED = 0,
     PLAYER_COVER_CACHED,
     PLAYER_COVER_FETCHING,
-    PLAYER_COVER_UNAVAILABLE
+    PLAYER_COVER_UNAVAILABLE,
+    PLAYER_COVER_HELD   /* not on this device, and Performance mode downloads none (#5339) */
 } PlayerCoverArtState;
 
 struct PlayerApp {
@@ -1285,7 +1316,9 @@ struct PlayerApp {
         char detail[256];   /* a refusal's code and reason, shown small beneath it */
         char installed[16]; /* YYYY-MM-DD the installed database was written; "" when none */
         bool status_ok;     /* the result line is a success */
-        bool status_seen;   /* the page was open when the result came */
+        bool status_seen;   /* the page has shown the result */
+        bool confirm_waiting; /* a database was found or a file chosen: the page asks about it */
+        unsigned installs;  /* databases installed in this run: a game's page counts again */
         bool replace;
         bool download_available;
         bool picking;
@@ -1358,8 +1391,8 @@ struct PlayerApp {
     bool achievements_signed_in;
     /* A sign-in is on its way (main.c copies it each frame): the sign-in form's SIGN IN waits. */
     bool achievements_sign_in_pending;
-    /* Leaving the sign-in form while its sign-in is on its way abandons it: main.c ends the
-       request and drops its answer, so nothing is stored and nobody is signed in. */
+    /* The sign-in form was left while a sign-in was on its way: if it was the form's own, main.c
+       ends the request and drops its answer, so nothing is stored and nobody is signed in. */
     bool achievements_sign_in_abandoned;
     /* --view=achievements-sign-in shows the form as AGREE leaves it without turning the switch
        on: never saved, and SIGN IN is refused while it is set. A real AGREE clears it. */
@@ -1408,6 +1441,10 @@ struct PlayerApp {
        page's last notice (what changed and when it applies), empty when none. */
     char online_play_card_server[NK_ADHOC_SERVER_MAX_LEN + 1u];
     char online_play_notice[256];
+    /* The settings file's answer to the card is from before PLAYER_ONLINE_PLAY_CARD: Online play
+       read as off, and the next visit to its page opens the card (player_app_online_play_ask_again).
+       Saved with the settings, in later sessions too, until the card was shown. */
+    bool online_play_ask_again;
     /* The picker's list (main.c): PPSSPP's, downloaded this session only with Online play on,
        else the copy shipped with the player; and where it came from. Kept in memory only. */
     NkAdhocServerList online_play_list;
@@ -1415,6 +1452,9 @@ struct PlayerApp {
     bool online_play_list_live;     /* the downloaded list, not the shipped copy */
     bool online_play_list_downloadable; /* this build has a transport for it (main.c, at start) */
     bool online_play_list_busy;     /* a download is running */
+    /* What the server said of how many people play (main.c, #5842); NULL while Online play is
+       off or its card did not say so. */
+    const NkAdhocCountBoard *online_counts;
     /* The console ID the page shows (main.c reads it on opening the page), and the last
        New console ID's result. */
     char online_play_console_id[24];
@@ -1438,6 +1478,9 @@ struct PlayerApp {
     /* A named boundary before first_frame, while the title process can still be alive. */
     char startup_stop[sizeof(((GameRecord *)0)->last_startup_stop)];
     bool startup_stop_open_page;
+    /* The last SEMANTIC_BOUNDARY code before the first frame. The runtime writes such a line for
+       an error it returns to the game too, so it names the stop only once the run has failed. */
+    char startup_reason[sizeof(((GameRecord *)0)->last_startup_stop)];
     bool stalled_game_notice_visible;
     bool stalled_game_notice_dismissed;
     bool stalled_game_notice_raise_requested;
@@ -1584,7 +1627,12 @@ struct PlayerApp {
     /* Settings > PSP fonts was opened from a game's page (its font note's Get fonts from my
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
+    /* The third-party notices were opened from About, so Back goes there. Any other view clears it. */
+    bool notices_from_about;
     bool fonts_page_details;
+    /* "Remove the imported fonts?" is up, over the PSP fonts page or the wizard's fonts step
+       (#5592). The view under it stays, so an answer goes back to it as it was. */
+    bool asking_remove_fonts;
     /* The build whose written card shows its output lines (its session_generation; 0 for
        none), so the next build's card starts with them hidden (#5357). */
     uint64_t build_details_generation;
@@ -1632,6 +1680,9 @@ struct PlayerApp {
        or scripted run shows the page it names. Memory only: nickname_asked and settings.json
        are left as they are. */
     bool nickname_prompt_held;
+    /* The same for the question about newer versions (#5840), also where this player cannot
+       check for updates. */
+    bool update_question_held;
     /* Why the library shows no saved games although library.json exists (a newer
      * player wrote it), or an empty string. Shown on the Library screen. */
     char library_notice[192];
@@ -1653,6 +1704,8 @@ struct PlayerApp {
     char drop_long_name[96]; /* the first of them, by its file name */
     bool drop_long_pending;  /* a lone file was refused for its path; player_app_drop_show_refusal says so */
     bool drop_active;        /* between player_app_drop_begin and player_app_drop_finish */
+    bool drop_held;          /* dropped over the nickname question, which goes first (#4650) */
+    PlayerView drop_held_view; /* the view it was dropped on, where it opens afterwards */
     char drop_notice[512];
     bool drop_notice_visible; /* the library has shown it; leaving the library clears it */
     /* What a start that opens the launcher ignored on its command line (an unknown option, or a
@@ -1737,6 +1790,9 @@ struct PlayerApp {
     NkFsr1Refusal fsr1_session_refusal;
     int twin_session_preset;         /* only a preset that requested full colour for this launch */
     NkTwinRefusal twin_session_refusal;
+    int scale_session_preset;        /* only a preset that asked for more than 1x for this launch */
+    int scale_session_asked;         /* the render scale it asked for */
+    bool performance_page;           /* VIEW_SETTINGS shows its Performance mode page (#5339) */
     uint16_t render_effects;
     char render_effects_text[384];
     uint16_t render_effects_hidden;
@@ -1772,6 +1828,10 @@ struct PlayerApp {
        client that sends it (player_app_discord_tick). */
     char running_title[NK_MAX_TITLE_LEN];
     PlayerPlayMode running_play_mode;
+    /* The game that runs, or is starting, took its settings with Online play or Local play on,
+       and was not told to stop (player_app_launch_begin). */
+    bool running_online_play;
+    bool running_local_play;
     int64_t running_start_ms;      /* Unix time in milliseconds */
     NkDiscordClient discord;
     bool discord_ready;            /* discord is initialised */
@@ -1813,7 +1873,7 @@ void player_app_disc_check_hide_note(PlayerApp *app);
  * there is nothing to show; *offers_cancel says its button is Cancel, not Hide. */
 bool player_app_disc_check_line(const PlayerApp *app, char *out, size_t out_size,
                                 bool *offers_cancel);
-/* A checked image's card badge ("Verified retail", "Modified disc", "Unknown
+/* A checked image's card badge ("Verified retail", "Unlisted copy", "Unknown
  * dump") and the title page's sentence about it; NULL when it is not checked. */
 const char *player_disc_tier_badge(uint32_t tier);
 const char *player_disc_tier_note(uint32_t tier);
@@ -1846,7 +1906,7 @@ typedef enum {
     PLAYER_REMOVAL_KIND_COUNT
 } PlayerRemovalKind;
 
-/* The fixed paths (eleven folders and the import record, twelve at most) and the
+/* The fixed paths (thirteen folders and the import record, fourteen at most) and the
    title's enhanced builds, one folder per variant left in packages/. */
 #define PLAYER_REMOVAL_PATH_CAP 32
 
@@ -1900,6 +1960,12 @@ bool player_app_logs_dir(char *out, size_t out_size);
  * saves and the disc copy only when `also` names them (PLAYER_REMOVE_ALSO_*).
  * Every folder is checked again just before it goes. On failure the library
  * entry stays and error says what was left; the rest may already be deleted.
+ * The saves go together or not at all (#4947): they move aside first, to a
+ * ".<name>-remove-<stamp>" folder on the same disk and outside every folder
+ * a removal deletes, and one that cannot move sends the others back and stops
+ * the removal before anything is deleted. So does a backup that no longer
+ * finds the saves the removal saw (#4946).
+ * Then error names any save that could not go back, or could not be deleted.
  * With the saves on a READY shared stick (PlayerSavesPlace), the game's units are backed up
  * first and only its own are deleted, under the stick lock; the old per-game folder stays.
  * On success, error and library_notice confirm removal. They report both the game's shared
@@ -2029,6 +2095,12 @@ void player_saves_test_fail_renames_from(unsigned nth);
 /* The same for the folder syncs the saves code makes (not nk_zip's own): the nth from now
    fails, as a folder that cannot be put on the disk would; 0 turns it off. */
 void player_saves_test_fail_sync_dir(unsigned nth);
+/* The same for the deletes of the saves Remove from library moved aside (#4947): the nth from
+   now fails and deletes nothing, as a file another program holds would; 0 turns it off. */
+void player_saves_test_fail_remove(unsigned nth);
+/* Called with the folder at the start of every backup, before the writer looks at it, so a test
+   can change the saves between an action's own look at them and the backup (#4946). */
+extern void (*g_player_saves_test_before_backup)(const char *folder);
 #endif
 
 struct NkKeystore;
@@ -2112,7 +2184,8 @@ PlayerSavesResult player_app_back_up_saves(PlayerApp *app, int game_index, const
 size_t player_app_list_save_backups(const PlayerApp *app, int game_index, PlayerSaveBackup *out,
                                     size_t cap, size_t *out_total);
 /* Restores one of the title's backups. The archive is checked whole first (nk_zip.h); the
- * current saves are backed up (BEFORE_RESTORE); the backup goes into a new folder beside the
+ * current saves are backed up (BEFORE_RESTORE), and a restore over saves that the backup then
+ * does not find stops (#4946); the backup goes into a new folder beside the
  * save folder; only then is the save folder renamed to "<folder>-backup-<stamp>" (its path
  * in `kept`, empty when there were no saves) and the new one put in its place. Any failure
  * before that swap deletes the new folder and leaves the saves as they were; a failed swap
@@ -2130,6 +2203,8 @@ PlayerSavesResult player_app_restore_saves(PlayerApp *app, int game_index,
  * title's PSP/SAVEDATA. A save of that name already there is replaced only when `replace`
  * is true, after a backup (BEFORE_ADD); otherwise EXISTS and nothing changes. `added` gets
  * the save's folder name. On DONE, error may hold a note about something left behind.
+ * A save whose PARAM.SFO marks it encrypted or cannot be read is refused (FAILED) before any
+ * question and any copy (#2577): the runtime cannot load it, nor lets the game save over it.
  * On the shared stick a name that begins with none of the game's names returns ASK_NAME, and
  * nothing changes, unless `other_name` is true (the user said yes); a save of that name that is
  * another game's or shared is refused (FAILED); the save it replaces moves to Kept copies. */
@@ -2175,6 +2250,11 @@ const char *player_data_dir_unavailable_text(NkHostKind host);
    folder: Windows' own shell, Android's (through SDL), or xdg-open (through SDL)
    elsewhere. */
 const char *player_folder_open_failure_hint(NkHostKind host);
+/* The BUILD_TOOLCHAIN_MISSING card's sentence for the missing tool
+   package_builder_toolchain_missing named, or NULL where the card shows that function's own
+   message (Android, and Windows, which offers a download). */
+const char *player_build_tool_missing_text(NkHostKind host, const char *tool,
+                                           bool system_read_only);
 /* FOLDER_OPEN_FAILED: the file manager could not be asked to show path (reason
    is the host's error, or empty). The card names the folder so the user can
    open it themselves, and returns to the view it was raised from. The path is the
@@ -2302,7 +2382,7 @@ typedef struct {
     const char *title_name;
     const char *disc_id;
     const char *disc_version;
-    const char *version;      /* "v0.0.4 (commit 3efc890)" */
+    const char *version;      /* "v0.1.0 (commit 3efc890)" */
     const char *platform;     /* player_platform_name() */
     const char *problem;      /* the named boundary or stop code; "" from a title page */
 } PlayerReportFacts;
@@ -2577,8 +2657,43 @@ void player_app_cycle_graphics_preset(PlayerApp *app, int direction);
    Authentic session, or Custom, leaves `config` as it is. */
 void player_session_apply_graphics_preset(const PlayerSettings *settings, bool enhanced,
                                           NkRuntimeConfig *config);
-/* The library's value for an Enhanced part as an Enhanced or Ace session uses it: the chosen
-   preset's where it sets the part, else the library's own (settings->enhanced.part). */
+/* Performance mode (#5339): one switch for slower devices. While it is on every session,
+   Authentic included, draws at 1x, the Enhanced parts player_performance_part_saving names are off
+   for every game (a game's own choice and the preset's included), and the launcher holds its
+   motion, background pictures, music and sounds and downloads no covers. It changes no other
+   setting: what a session or the launcher uses is resolved from the choices and this switch, so
+   turning it off brings back every choice, one made meanwhile included. It removes optional work
+   only: the game's timing, frame pacing, VSync and window stay, and so do Ace's own parts and its
+   60 FPS game logic. */
+typedef enum {
+    PLAYER_SPARES_NOTHING = 0,  /* Performance mode leaves the part as the player set it */
+    PLAYER_SPARES_GPU,
+    PLAYER_SPARES_GPU_MEMORY,
+    PLAYER_SPARES_CPU,
+    PLAYER_SPARES_COUNT
+} PlayerPerformanceSaving;
+/* What turning an Enhanced part off saves, as Settings > Performance mode lists it. A part this
+   build adds is held off, as graphics work, until it is named here. */
+PlayerPerformanceSaving player_performance_part_saving(int part);
+/* The names of the parts that save `saving`, "A, B and C" in the parts' order. False, with out
+   empty, when there is none or it does not fit. */
+bool player_performance_part_names(PlayerPerformanceSaving saving, char *out, size_t cap);
+/* Performance mode is on and holds this part off. */
+bool player_settings_performance_holds_part(const PlayerSettings *settings, int part);
+/* The Resolution row's scale as a session without a preset runs it. */
+int player_settings_render_scale(const PlayerSettings *settings);
+void player_app_toggle_performance_mode(PlayerApp *app);
+/* Settings > Performance mode, a page of VIEW_SETTINGS; any change of view closes it. */
+void player_app_open_performance_page(PlayerApp *app);
+/* The launcher's extras as they are in effect: the player's choice, off in Performance mode. */
+bool player_app_ui_sounds_on(const PlayerApp *app);
+bool player_app_launcher_music_on(const PlayerApp *app);
+bool player_app_launcher_game_music_on(const PlayerApp *app);
+/* Covers may be downloaded. Covers already on this device show whenever the setting is on. */
+bool player_app_cover_downloads_on(const PlayerApp *app);
+/* The library's value for an Enhanced part: the chosen preset's where it sets the part, else the
+   library's own (settings->enhanced.part). A session also applies Performance mode
+   (player_play_resolve); the pages show this value, the choice it holds. */
 int player_settings_library_part(const PlayerSettings *settings, int part);
 void player_app_set_fps_cap(PlayerApp *app, int cap);
 void player_app_cycle_fps_cap(PlayerApp *app, int direction);
@@ -2669,7 +2784,8 @@ const char *player_library_sort_label(PlayerLibrarySort sort);
  * source tree's assets/enhancements folder, NULL for none), as tools/nk_cli.py
  * build-package --experimental-60hz does. A file in the user's data folder comes
  * first, even when it cannot be used. Returns out->available. A showcase demo, a
- * test program or a disc ID that is not a PSP disc ID has none. */
+ * test program or a disc ID that is not a PSP disc ID has none. The folder itself is not
+ * listed: unread_count is set by player_app_refresh_title_enhancements. */
 bool player_read_title_enhancement(const char *user_root, const char *shipped_root,
                                    const GameRecord *game, PlayerTitleEnhancement *out);
 /* The folder of published packages the source tree beside this player ships
@@ -2708,9 +2824,19 @@ bool player_app_set_cheats_session(PlayerApp *app, const char *file);
    usable one (PlayerTitleEnhancement.cull_available). Authentic and Enhanced never. */
 bool player_app_title_cull_on(const PlayerApp *app, int game_index);
 /* Why the title's culling package cannot be used while player_app_title_cull_on asks for it
-   (PlayerTitleEnhancement.cull_problem), so the title page names it; "" when the part is off,
-   the package is usable, or the title has no culling package file. */
+   (PlayerTitleEnhancement.cull_problem, or cull_conflict while the 60 FPS game logic is on
+   too), so the title page names it; "" when the part is off, the package is usable, or the
+   title has no culling package file. */
 const char *player_app_title_cull_problem(const PlayerApp *app, int game_index);
+/* What the title page says about package files for this game that are not used and that no
+   other line there names: a package that cannot be used, or a file Nakagawa does not read.
+   Empty when there is nothing to say. PLAYER_PACKAGE_NOTICE_CAP holds the longest. */
+#define PLAYER_PACKAGE_NOTICE_CAP 900
+void player_app_title_package_notice(const PlayerApp *app, int game_index, char *out, size_t cap);
+/* Why an Ace-only switch does nothing in this game although it is in Ace with a usable
+   package: the game's own package does not declare it. "" when the switch works, is not a
+   package's, or the game is not in Ace. */
+const char *player_app_title_part_missing(const PlayerApp *app, int game_index, int part);
 /* The title's selected build carries its timing package, so its launch runs with the 60 FPS
    game logic (player_play_config_session's logic_60_package): an enhanced build that is not
    the culling package alone (GameRecord.enhancement_hook_only). */
@@ -2742,9 +2868,16 @@ const PlayerTitlePlay *player_settings_title_play(const PlayerSettings *settings
  * the pages and the log agree. */
 void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
                          PlayerPlayResolved *out);
-/* The render scale an Enhanced or Ace session runs at: the graphics preset's where one is chosen,
- * else the Resolution row's (player_session_apply_graphics_preset). */
+/* The render scale an Enhanced or Ace session runs at: 1x in Performance mode, else the graphics
+ * preset's where one is chosen, else the Resolution row's (player_session_apply_graphics_preset). */
 int player_settings_enhanced_render_scale(const PlayerSettings *settings);
+/* The render scale chosen for a title's Enhanced and Ace sessions: its own (PlayerTitlePlay), else the
+ * library's. They draw at it unless Performance mode holds them at 1x (player_play_resolve). `own`, when
+ * not NULL, is whether it has one. */
+int player_settings_title_render_scale(const PlayerSettings *settings, const char *disc_id, bool *own);
+/* The Render scale row of a title's Enhanced page: `step` above 0 goes on from Library through 1x to
+ * 4x and round, below 0 the other way. Does nothing on the library's page. */
+void player_app_enhanced_page_step_render_scale(PlayerApp *app, int step);
 /* The supersampling factor a launch uses for the part's value `value` at `render_scale`: 0, 2 or
  * 4. Plain 4x at a render scale of PLAYER_SSAA_GUARD_SCALE or more is 2 (about 16 times the
  * graphics work of the render scale alone; on an RTX 3080 at 4x it stuttered); PLAYER_SSAA_4_ANYWAY
@@ -2793,6 +2926,8 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
  * SR_PRESENT_UPSCALE): NK_PRESENT_UPSCALE_FSR1 for Enhanced or Ace with the part on, else
  * NK_PRESENT_UPSCALE_OFF. The launcher still exports off for an authentic session (#2122). */
 int player_play_present_upscale(const PlayerPlayResolved *play);
+/* The fast-forward speed a resolution asks for (NkRuntimeConfig.fast_forward_speed): 2 to 8. */
+int player_play_fast_forward_speed(const PlayerPlayResolved *play);
 /* A launch's play mode into its runtime configuration: the title's resolution (with Ace's 60 FPS
  * logic when its package is the build, and off for the acceptance checkpoint), its SR_ACE line in
  * ace_spec ("off" when it does not fit) and its present_upscale. *out, when not NULL, receives
@@ -2856,8 +2991,8 @@ void player_app_cycle_title_part(PlayerApp *app, int game_index, int part);
 void player_app_enhanced_page_set_part(PlayerApp *app, int part, int value_index);
 /* The title's own value for a part: -1 follows the library. */
 int player_app_title_part(const PlayerApp *app, int game_index, int part);
-/* The package-wait choice is offered when this title is in Ace with a usable package.
-   Only waits declared by the built package can be shortened. */
+/* The package-wait choice is offered when this title is in Ace with a usable package that
+   declares loading waits: only those can be shortened. */
 bool player_app_title_can_choose_short_waits(const PlayerApp *app, int game_index);
 /* The title's "Last session" line from the report under the user data folder; false, with
  * out empty, when there is none. */
@@ -3525,6 +3660,11 @@ bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *r
    .pgf files to the device and choose them, and no PC is named (#4034). */
 const char *player_psp_fonts_not_found_text(NkHostKind host);
 bool player_app_fonts_remove_imports(PlayerApp *app);
+/* Remove imported fonts asks first (#5592): the question, whether it is up, and its answer. Only
+   an answer of true removes the fonts. */
+void player_app_ask_remove_fonts(PlayerApp *app);
+bool player_app_asking_remove_fonts(const PlayerApp *app);
+void player_app_answer_remove_fonts(PlayerApp *app, bool remove);
 void player_app_refresh_font_status(PlayerApp *app);
 
 /* Package build actions */
@@ -3571,7 +3711,8 @@ bool player_source_root_from_cli(const char *cli, char *out, size_t out_size);
 /* The same check run now, on this thread, for one game of the library: an older Nakagawa
    built the package the game selects at this moment. --prepare asks it for each package
    it is about to keep, so a new release builds each again on its own age. Nothing is shown
-   or saved, but this player's own identity, once hashed, is kept for the next call. */
+   or saved, but this player's own identity, once hashed, is kept for the next call. The first
+   call can take seconds, so no launcher page calls it (#4820). */
 bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game);
 
 bool player_app_game_is_outdated(const PlayerApp *app, const GameRecord *game);
@@ -3601,6 +3742,11 @@ void player_app_rebuild_banner_dismiss(PlayerApp *app);
    taken: the answer returns false and the prompt stays. */
 bool player_app_nickname_prompt_visible(const PlayerApp *app);
 bool player_app_nickname_prompt_answer(PlayerApp *app, const char *nickname);
+/* "Tell me when a newer version is out?" (#5840): asked once, on the library, after the
+   nickname prompt; not while a game or a build runs, nor when Check at start is on. Yes turns
+   Check at start on; the caller then starts the check. Anything else leaves it off. */
+bool player_app_update_question_visible(const PlayerApp *app);
+void player_app_update_question_answer(PlayerApp *app, bool yes);
 /* Settings > Nickname: saves a new nickname at once. A value nk_nickname_valid
    refuses changes nothing and returns false, so the old nickname stays. */
 bool player_app_set_nickname(PlayerApp *app, const char *nickname);
@@ -3858,7 +4004,13 @@ bool player_app_apply_android_export_outcome(PlayerApp *app);
    ("ANDROID_NDK_MISSING: ..."); *rest (optional) gets the plain sentence after it. NULL, *rest
    the whole message, when the message starts with no code the player knows. */
 const char *player_android_export_code(const char *message, const char **rest);
+/* The third-party notices with the build tools there are, read from disk now; false, with an
+   error card, when they cannot be read. A device that never builds shows its documents alone. */
 bool player_app_open_prerequisite_about(PlayerApp *app);
+/* The same from About, where Back and the error card's button then return. */
+bool player_app_open_notices_from_about(PlayerApp *app);
+/* Back on the notices: an open document closes, else the page they were opened from shows. */
+void player_app_close_notices(PlayerApp *app);
 /* Asks the main loop to open the downloaded tools' licence texts folder. Asks
    nothing, and returns false, when the per-user data folder can't be found. */
 bool player_app_request_open_folder(PlayerApp *app, const char *path);
@@ -3978,6 +4130,11 @@ const char *player_app_achievements_block(const PlayerApp *app, int game_index);
 const char *player_launch_achievements_block(const PlayerLaunchWork *work);
 /* Whether the reason is the game itself (#5659), so nothing the user does would load a set. */
 bool player_app_achievements_unsupported(const PlayerApp *app, int game_index);
+/* How long no saved unlock is looked at after a look for such games (#5693). None, so the next
+   send is looked at too, unless a disc image took more than a second to fail (failed_read_ms), on
+   a drive that does not answer: then 30 seconds, and twice the last wait (last_ms) up to 10
+   minutes while that goes on, because each try holds the player up. */
+uint32_t player_ach_unsupported_wait_ms(uint32_t last_ms, uint64_t failed_read_ms);
 
 /* Whether this game can have achievements on this PC, but only when it is started with Play: a
    Steam shortcut's start signs in nowhere (#5660). False where Play can never have them. Cheats and
@@ -3998,6 +4155,13 @@ void player_app_set_developer_mode(PlayerApp *app, bool on);
    player_app_set_online_play(app, true) opens the card for the chosen server; false turns
    Online play off at once and, while a game runs, ends its connection (SR_ADHOC_OFF_FILE). */
 void player_app_set_online_play(PlayerApp *app, bool on);
+/* The version of what the Online play card says is sent. It goes up when the card names something
+   new, and an answer to an older card no longer counts. 2: Nakagawa's mark on the name
+   and the player count (#5842). */
+#define PLAYER_ONLINE_PLAY_CARD 2
+/* Opens the card for the server in use when the answer on file is to an older card. True once,
+   then false, in later sessions too; false when there is nothing new to ask. */
+bool player_app_online_play_ask_again(PlayerApp *app);
 /* Opens the consent card for `server` (host[:lobby[,data]]). A server the relay codec
    refuses is refused here, with a notice, and no card opens. */
 bool player_app_open_online_play_card(PlayerApp *app, const char *server);
@@ -4010,6 +4174,9 @@ void player_app_online_play_not_now(PlayerApp *app);
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text);
 /* Whether the settings let a game launched now connect: on, with consent for the server. */
 bool player_app_online_play_consented(const PlayerSettings *settings);
+/* Whether the server may be asked how many people play (#5842): Online play is on, and this build
+   can ask. */
+bool player_app_online_counts_allowed(const PlayerApp *app);
 /* Local play (#4085, Experimental): a home network's devices play together, one hosting the
    room (src/core/nk_adhoc_lan_host.h) and the others joining it by its address. Its consent
    card (VIEW_ONLINE_PLAY_CARD with local_play_card set) is the only way to turn it on and names
@@ -4053,7 +4220,8 @@ void player_dev_log_add(PlayerApp *app, const char *source, const char *fmt, ...
 size_t player_dev_log_count(const PlayerApp *app);
 const char *player_dev_log_line(const PlayerApp *app, size_t index); /* 0 = oldest */
 /* Replaces the profile path (both slash styles, case-insensitive) with
-   %USERPROFILE% and the user name, as a whole word, with <user>. profile or
+   %USERPROFILE%, the user name, as a whole word, with <user>, and the sound
+   device names quoted on an "audio:" line with <device>. profile or
    user may be NULL or empty. Returns false when out was too small (out is
    still terminated). */
 bool player_dev_log_redact(const char *in, const char *profile, const char *user,

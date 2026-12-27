@@ -9,10 +9,12 @@ stub slot, using imports.function_import_model (the analyzer's own pairing layou
 checks three things per slot:
 
   (a) the analyzer owns the stub address as a function entry;
-  (b) codegen emits a body for it. Codegen keeps an analyzed entry only when it lies in
-      the owned ranges (codegen.build_entry_catalog). Every guest module (any image but the
-      EBOOT) keeps only its named code sections, as codegen's runtime-module and extra-module
-      paths do; a stub it drops is reported separately as runtime_missing;
+  (b) codegen emits a body for it. For the EBOOT, codegen keeps an analyzed entry only when
+      it lies in the owned ranges (codegen.build_entry_catalog). A guest module (any other
+      image) gets a body for every stub of its import table that its file holds, whatever the
+      stub's section is called (analyze.import_stub_placement, which codegen's runtime-module
+      and extra-module paths use); an owned stub that rule drops is reported separately as
+      runtime_missing;
   (c) the NID reaches an HLE handler (an sr_hle_register call in src/rt) or the named
       unknown-NID trap in sr_syscall (src/rt/hle.c). The trap is fail-closed, so every
       NID reaches one of the two. (c) is counted, not gated.
@@ -177,6 +179,12 @@ def census_image(path, base, *, label, extra_spans=None, handled=frozenset()):
         rec.update(status="error", detail=f"{type(exc).__name__}: {str(exc)}")
 
     catalog = set(codegen.build_entry_catalog(functions, owned)) if analyzed_ok else set()
+    homeless = {}
+    if is_module:
+        table_stubs, _spans, unplaced = analyze.import_stub_placement(elf, stubs, named)
+        catalog.update(table_stubs)
+        functions = functions | set(table_stubs) if analyzed_ok else functions
+        homeless = dict(unplaced)
 
     for addr, (library, nid) in sorted(stubs.items()):
         rec["stubs"] += 1
@@ -204,11 +212,10 @@ def census_image(path, base, *, label, extra_spans=None, handled=frozenset()):
         if reason is not None:
             rec["missing"].append(_missing(addr, library, nid, reason, detail))
             rec["reasons"][reason] = rec["reasons"].get(reason, 0) + 1
-        elif is_module and not in_named:
-            # A guest module keeps only its named code sections (codegen's runtime-module
-            # and extra-module paths), so this stub would lose its body there.
+        elif addr in homeless:
+            # The analyzer owns it, but codegen's module paths give it no body.
             rec["runtime_missing"].append(_missing(addr, library, nid, REASON_OUTSIDE,
-                                                   "runtime module filter (named sections only)"))
+                                                   homeless[addr]))
 
     rec["seconds"] = round(time.time() - started, 2)
     return rec

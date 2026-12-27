@@ -4243,11 +4243,26 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
             {"ENHANCEMENT_PACKAGE": str(path)},
             {"CODEGEN_USER_ARGS": f"--static-verify --enhancement-package={path}"},
             {"MAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"ENHANCEMENT_PACKAGE:={path}"},
+            {"MAKEFLAGS": f"--eval=ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"-EENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"\\ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"ENHANCEMENT_PACKAGE\\ =\\ {path}"},
+            {"MAKEFLAGS": "$(HIDDEN)", "HIDDEN": f"ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": "--eval=include\\ hidden.mk"},
+            {"CODEGEN_USER_ARGS": "$(HIDDEN)"},
+            {"MAKEFLAGS": "ENHANCEMENT_PACKAGE!=type\\ package.txt"},
+            {"MAKEFLAGS": f"CODEGEN_USER_ARGS+=--enhancement-package={path}"},
+            {"GNUMAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={path}"},
+            {"ENHANCEMENT_PACKAGE": str(path), "MAKEFLAGS": "ENHANCEMENT_PACKAGE="},
         ):
             for explicit in (None, path):
                 with self.subTest(environment=environment, explicit=explicit):
                     with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "environment"):
                         self._select(explicit, environment=environment)
+        # Make's own flags as a build hands them on name none.
+        self.assertEqual(self._select(environment={"MAKEFLAGS": " -j4 --jobserver-auth=3,4 -- CC=gcc A=b$$$$c"}),
+                         (None, self.root / "packages" / self.DISC))
         # Empty values name no package.
         self.assertEqual(
             self._select(environment={"ENHANCEMENT_PACKAGE": " ", "CODEGEN_USER_ARGS": "--static-verify"}),
@@ -4664,6 +4679,8 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         for env, named in (({"ENHANCEMENT_CODE_HOOK_PACKAGE": "x.json"}, "ENHANCEMENT_CODE_HOOK_PACKAGE"),
                            ({"MAKEFLAGS": "-j4 ENHANCEMENT_CODE_HOOK_PACKAGE=x.json"},
                             "MAKEFLAGS ENHANCEMENT_CODE_HOOK_PACKAGE"),
+                           ({"GNUMAKEFLAGS": "ENHANCEMENT_CODE_HOOK_PACKAGE:=x.json", "MAKEFLAGS": "-j4"},
+                            "GNUMAKEFLAGS ENHANCEMENT_CODE_HOOK_PACKAGE"),
                            ({"CODEGEN_USER_ARGS": "--code-hook-package=x.json"},
                             "CODEGEN_USER_ARGS --code-hook-package")):
             with self.subTest(named):
@@ -6067,14 +6084,18 @@ class TestAltGateStaticChecks(unittest.TestCase):
 
     @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
     def test_follows_gate_runs_the_gates_inside_the_gated_function(self) -> None:
-        """#5612: a gated function can itself reach gated statements. A gate_30hz_alt site keeps a
-        phase of its own, so when a scene begins on an odd update every stock call falls on an
-        update the inner gates skip, and an inner count never moves. With follows_gate the inner
-        gate runs with the stock call whatever update the site is first reached on, and after
-        every gap."""
+        """#5612: the shipped guide site (S1084) gates a function that itself reaches gated
+        statements through virtual calls. A gate_30hz_alt site keeps a phase of its own, so when a
+        scene began on an odd update every stock call fell on an update the inner gates skip: an
+        inner count never moved, and the window that waits for it never took a press. With the
+        shipped site's options the inner gate runs with the stock call whatever update the site is
+        first reached on, and after every gap."""
+        shipped = json.loads((ROOT / "assets" / "enhancements" / "ucus98701-60hz.json").read_text("utf-8"))
+        shipped_site = next(site for site in shipped["sites"] if site["id"] == "S1084")
+        keys = {key: shipped_site[key] for key in ("follows_gate",) if key in shipped_site}
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp = Path(tmp_dir)
-            statement = self._site_statement(tmp, "inner", with_package=True, site_keys={"follows_gate": True})
+            statement = self._site_statement(tmp, "inner", with_package=True, site_keys=keys)
             callees = list(dict.fromkeys(re.findall(r"(\w+)\(s\); SR_TAIL_DRAIN", statement)))
             self.assertEqual(len(callees), 3, statement)
             harness = tmp / "inner.c"
@@ -6148,25 +6169,27 @@ class TestAltGateStaticChecks(unittest.TestCase):
         with self.assertRaisesRegex(EnhancementPackageError, "with runs_on_press takes a jal"):
             enhancement_package.plan_site_rewrite(jalr, _addiu(V0, V0, 1))
 
-    #: The options of the two kinds of gated call a press can reach: a plain gate whose function also
-    #: reads a one-update flag of the title, and an alternate gate that follows the plain gate.
-    _PRESS_SITES: dict[str, dict[str, Any]] = {
-        "gate": {"transform": "gate_30hz", "runs_on_press": True, "press_flag_offset": 0x24},
-        "alternate": {"transform": "gate_30hz_alt", "follows_gate": True, "runs_on_press": True},
-    }
+    #: The two gated calls of the shipped Hot Shots Tennis package whose functions act on a button
+    #: press: the guide's talk (S1084) and the speech panel's typing (S0568).
+    _HST_PRESS_SITES = ("S0568", "S1084")
 
     @unittest.skipUnless(GCC, "TOOLCHAIN_MISSING: needs a host C compiler")
-    def test_a_press_reaches_a_gated_call_in_every_update(self) -> None:
+    def test_a_press_reaches_the_shipped_gated_message_calls_in_every_update(self) -> None:
         """#5600: a title that computes its button edges once per update shows a press in that update
-        only, so a gated function that acts on it loses every press on an update its gate skips.
+        only, so a gated function that acts on it lost every press on an update its gate skipped.
 
-        The emitted statement of a site with runs_on_press runs over a schedule of updates; the gated function takes a press when it
+        Each site takes its transform and options from the shipped Hot Shots Tennis package. The
+        emitted statement runs over a schedule of updates; the gated function takes a press when it
         runs in the update that shows it. Without a press the schedule is the plain gate's. With one,
         in an even or an odd update, once or at every even interval, no press is lost, and the
         updates after it keep the gate's phase. A flag the package names (a button repeat) does the
         same. Toggle off, the call is made in every update."""
-        for name, keys in self._PRESS_SITES.items():
-            with self.subTest(site=name), tempfile.TemporaryDirectory() as tmp_dir:
+        shipped = json.loads((ROOT / "assets" / "enhancements" / "ucus98701-60hz.json").read_text("utf-8"))
+        for site_id in self._HST_PRESS_SITES:
+            shipped_site = next(site for site in shipped["sites"] if site["id"] == site_id)
+            keys = {key: shipped_site[key] for key in
+                    ("transform", "follows_gate", "runs_on_press", "press_flag_offset") if key in shipped_site}
+            with self.subTest(site=site_id), tempfile.TemporaryDirectory() as tmp_dir:
                 tmp = Path(tmp_dir)
                 statement = self._site_statement(tmp, "press", with_package=True, site_keys=keys)
                 callees = list(dict.fromkeys(re.findall(r"(\w+)\(s\); SR_TAIL_DRAIN", statement)))
@@ -6219,7 +6242,7 @@ class TestAltGateStaticChecks(unittest.TestCase):
                     plain = run(1, first, "." * 24)[0]
                     # An alternate gate makes its call on the first update it is reached on, too.
                     even = "S-" * 12 if first % 2 == 0 else "-S" * 12
-                    self.assertEqual(plain, even if name == "gate" else "S" + even[1:])
+                    self.assertEqual(plain, even if site_id == "S0568" else "S" + even[1:])
                     for events in ("....P" + "." * 19, "...P" + "." * 20, "...P...P...P...P...P....",
                                    "....P...P...P...P...P...", "PP" + "." * 22):
                         made = run(1, first, events)[0]
@@ -7387,8 +7410,8 @@ class TestPublishedPackages(_SynthTimingElfFixture):
     _SHIPPED_PACKAGE_PINS = {
         "ucus98701-60hz.json": (
             "hst.timing.native_60hz",
-            "815665ad03ba40875d1a231815653825853d08132b2cd7c70c02e74298a5cc82",
-            "434f184c88dae29a0de4ad82a611d62766d7d780f50f5f1250930fc691bc137c",
+            "999a6b5903041938ccf627508ff9c13cd63a485c7dd42e1abebc861fdef728d6",
+            "97d3a281b12349ec6732f4d6db5935da8d5eda7cf3f373adb4fd910fbc170024",
         ),
         "ucus98744-60hz.json": (
             "lbp.timing.native_60hz",
@@ -7635,6 +7658,36 @@ class TestPublishedPackages(_SynthTimingElfFixture):
         # The package schema is not a package.
         schema = {"assets/enhancement_package.schema.json": (SCHEMA_PATH.read_bytes(), None)}
         self.assertEqual(publish_audit.check_enhancement_packages(schema), [])
+
+    def test_publication_gate_names_a_package_it_cannot_decode(self) -> None:
+        """Nesting past the decoder's stack (#4277) and an integer past Python's digit limit (#5473) are a
+        finding on the file, not a traceback, also outside the folder, where the file may still be a package."""
+        import publish_audit
+
+        def package_with(value: str) -> bytes:
+            return ('{"schema_version": 1, "sites": ' + value + "}\n").encode("utf-8")
+
+        def nested(depth: int) -> str:
+            return "[" * depth + "]" * depth
+
+        limit = enhancement_package.MAX_JSON_NESTING
+        in_folder = "assets/enhancements/ulus99999-60hz.json"
+        texts = {
+            "nested 200000 deep": (nested(200000), "deeper than 64 levels"),
+            # The root object is level 1.
+            "nested one past the bound": (nested(limit), "deeper than 64 levels"),
+            "integer of 5000 digits": ("9" * 5000, "integer string conversion"),
+        }
+        for label, (value, reason) in texts.items():
+            for path in (in_folder, "docs/synth-60hz.json"):
+                with self.subTest(label, path=path):
+                    findings = publish_audit.check_enhancement_packages({path: (package_with(value), None)})
+                    self.assertEqual([(f.code, f.path) for f in findings], [("ENHANCEMENT_PACKAGE_UNREADABLE", path)])
+                    self.assertIn(reason, findings[0].detail)
+        # At the bound the file is decoded and judged as before.
+        at_bound = {"docs/synth-60hz.json": (package_with(nested(limit - 1)), None)}
+        self.assertEqual([f.code for f in publish_audit.check_enhancement_packages(at_bound)],
+                         ["ENHANCEMENT_PACKAGE_OUTSIDE_DIR"])
 
     def test_publication_gate_checks_every_string_and_every_file_in_the_folder(self) -> None:
         import publish_audit
@@ -12565,7 +12618,6 @@ class TestPackageRefusalStatus(unittest.TestCase):
             args=SimpleNamespace(no_shared_libraries=True, target="windows"),
             build_environment={},
             command=["planner"],
-            log_command=lambda _command: None,
             reporter=self.nk_cli._BuildProgressReporter(None),
             reuse_source=None,
             reuse_cache_stage=False,

@@ -987,6 +987,94 @@ class TestProductionSmokePackage(unittest.TestCase):
         safe = self.fixture_dir / "guest.prx"
         self.assertEqual(title_codegen_plan._stage_for_make(safe, stage, "x"), safe)
 
+    @unittest.skipUnless(sys.platform == "win32", "SKIP: Windows only")
+    def test_make_gets_only_plain_names(self):
+        """#5618: Make itself, the folder it runs in and every path it is given, below such a folder."""
+        for folder in ("Łukasz", "Иван", "O'Brien", "R&D", "Zoë"):
+            with self.subTest(folder=folder):
+                # GCC would put the folder's own name in a dependency file, for Make to read.
+                for command in self.assert_make_gets_only_plain_names(folder):
+                    self.assertIn("DEPFLAGS=", command)
+        # Make reads these names. The second gets a new workspace too, for its space.
+        for folder in ("Lukas", "Jane Doe"):
+            with self.subTest(folder=folder):
+                for command in self.assert_make_gets_only_plain_names(folder):
+                    self.assertNotIn("DEPFLAGS=", command)
+
+    def assert_make_gets_only_plain_names(self, folder):
+        import _winapi
+        from nk_core import plain_names
+
+        base = self.root / folder
+        (base / "tools").mkdir(parents=True)
+        for name in ("make.exe", "gcc.exe"):
+            (base / "tools" / name).write_bytes(b"")
+        _winapi.CreateJunction(str(title_codegen_plan.ROOT), str(base / "source"))
+        names = plain_names.PlainNames()
+        self.addCleanup(names.close)
+        real_which, real_run, calls = shutil.which, subprocess.run, []
+
+        def record_make(command, *args, **kwargs):
+            if Path(command[0]).name == "make.exe":
+                calls.append((command, str(kwargs["cwd"]), dict(kwargs["env"])))
+                self.assertTrue(os.path.samefile(command[0], base / "tools" / "make.exe"))
+                self.assertTrue(os.path.samefile(kwargs["cwd"], title_codegen_plan.ROOT))
+                return subprocess.CompletedProcess(command, 0, stdout="")
+            return real_run(command, *args, **kwargs)
+
+        with (
+            mock.patch.dict(os.environ, {"CC": "gcc"}),
+            mock.patch.object(plain_names, "NAMES", names),
+            mock.patch.object(title_codegen_plan, "ROOT", base / "source"),
+            mock.patch.object(title_codegen_plan.shutil, "which", side_effect=lambda name, **kw: (
+                str(base / "tools" / f"{name}.exe") if name in {"make", "gcc"} else real_which(name, **kw))),
+            mock.patch.object(title_codegen_plan, "_version_identity", return_value=("synthetic", "synthetic")),
+            mock.patch.object(title_codegen_plan.subprocess, "run", side_effect=record_make),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(title_codegen_plan.PackageRouteError) as caught,
+        ):
+            os.environ.pop("NK_BUILD_ROOT", None)
+            title_codegen_plan.build_package(
+                self.manifest, manifest_path=self.manifest_path, game_elf=self.fixture_dir / "guest.prx",
+                psp_header=self.fixture_dir / "guest.psp", output_dir=base / "packages" / "pkg",
+                make_command="make",
+            )
+        self.assertEqual(caught.exception.code, "PACKAGE_BUILD_INCOMPLETE", caught.exception)
+        self.assertTrue(calls)
+        for command, cwd, environment in calls:
+            for text in (*command, cwd, *(environment[key] for key in ("BUILD_DIR", "GAME_ELF", "PYTHON"))):
+                self.assertTrue(text.isascii(), text)
+                self.assertFalse(plain_names.needs_plain_name(text.replace("DEPFLAGS=", "")), text)
+        return [command for command, _cwd, _environment in calls]
+
+    @unittest.skipUnless(sys.platform == "win32", "SKIP: Windows only")
+    def test_cleanup_does_not_follow_a_link_in_place_of_the_workspace(self):
+        import _winapi
+
+        build_root, kept = self.root / "build-root", self.root / "kept"
+        build_root.mkdir()
+        kept.mkdir()
+        (kept / "save.bin").write_bytes(b"kept")
+
+        def swap(_path, stage, _label):
+            workspace = stage.parent
+            workspace.rename(self.root / "moved")
+            _winapi.CreateJunction(str(kept), str(workspace))
+            raise title_codegen_plan.PackageRouteError("PACKAGE_TEST", "stopped")
+
+        with mock.patch.dict(os.environ, {"NK_BUILD_ROOT": str(build_root)}), \
+                mock.patch.object(title_codegen_plan, "_stage_for_make", side_effect=swap), \
+                self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
+            title_codegen_plan.build_package(
+                self.manifest,
+                manifest_path=self.manifest_path,
+                game_elf=self.fixture_dir / "guest.prx",
+                psp_header=self.fixture_dir / "guest.psp",
+                output_dir=self.root / "out dir",
+            )
+        self.assertEqual(caught.exception.code, "PACKAGE_TEST")
+        self.assertEqual((kept / "save.bin").read_bytes(), b"kept")
+
     def test_make_unsafe_output_directory_is_refused_with_remedy(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("NK_BUILD_ROOT", None)
@@ -2366,12 +2454,15 @@ class TestPresenterContract(unittest.TestCase):
         self.assertLess(present.index("wide_compose(t, fbaddr"), present.index("sdl3vk_present_image_ex("))
         self.assertLess(present.index("sdl3vk_present_image_ex("), present.index("ge_wide_shown(fbaddr)"))
         self.assertIn("    if (pr == -1) return GEGPU_PRESENT_TARGET_FAILED;\n    return pr;\n}", present)
-        # Only the three intended returns carry the code: the unprepared target, the failed present,
+        # Only the four intended returns carry the code: the unprepared target, the failed present,
+        # a target at another address whose pixels of the shown bytes could not be written back (#5936),
         # and a display buffer near the end of VRAM whose GPU-valid target could not be written back
         # (#3693). That buffer is presented by the CPU from guest VRAM, so a failed write-back leaves
         # the newest pixels only in the image: the gui.c branch above then declines the frame, since
         # its guest sync refuses rows past the end of VRAM (coherence case near-end-present).
-        self.assertEqual(present.count("GEGPU_PRESENT_TARGET_FAILED"), 3)
+        self.assertEqual(present.count("GEGPU_PRESENT_TARGET_FAILED"), 4)
+        self.assertIn("!vram_box_settle(&screen, target_find_by_fba(fba)))\n        return GEGPU_PRESENT_TARGET_FAILED;",
+                      present)
         self.assertIn("if (!target_prepare_present(t)) return GEGPU_PRESENT_TARGET_FAILED;", present)
         self.assertIn(
             "if (near_end && near_end->gpu_valid && !target_readback(near_end)) return GEGPU_PRESENT_TARGET_FAILED;",
@@ -4071,7 +4162,7 @@ class TestSanitizedBringup(unittest.TestCase):
                           text)
             rendered.setdefault(tag, []).append(text)
         self.assertEqual({tag: len(lines) for tag, lines in rendered.items()},
-                         {"GUEST_DEADLOCK": 2, "GUEST_THREADS_ENDED": 1, "GUEST_THREADS_ASLEEP": 1})
+                         {"GUEST_DEADLOCK": 3, "GUEST_THREADS_ENDED": 1, "GUEST_THREADS_ASLEEP": 1})
         for text in rendered["GUEST_DEADLOCK"]:
             self.assertEqual(nk_cli.runtime_stop(text), ("BOUNDARY", "GUEST_DEADLOCK"), text)
         self.assertEqual(nk_cli._runtime_guest_end(rendered["GUEST_THREADS_ENDED"][0]), "ended")
@@ -6855,9 +6946,9 @@ class TestProductStatusCopy(unittest.TestCase):
 
 # The display-smoke VRAM capture check judges the capture run on its own trace (#2200).
 # generate.py vramdump runs the fixture twice: once for a reference first frame and once with
-# SR_VRAMDUMP asking for the first eight vblanks. Which vblank a run presents first moves with
-# machine load, so the second run cannot be required to present the vblank the first one did;
-# it must still prove that what it dumped was a presented frame.
+# SR_VRAMDUMP asking for the first eight vblanks. Which vblank a run presents first is not pinned
+# (on the host clock it moved with machine load), so the second run is not required to present the
+# vblank the first one did; it must still prove that what it dumped was a presented frame.
 
 
 def _vramdump_output(presented, passed=(), failed=(), extra=""):
@@ -7119,17 +7210,22 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
         self.assertIn(" first_present_vblank=2 ", line)
         self.assertTrue(line.startswith("DISPLAY_SMOKE_VRAMDUMP status=PASS "))
 
-    def _run_vramdump(self, baseline_presents, capture_presents, captured):
+    def _run_vramdump(self, baseline_presents, capture_presents, captured, *, capture_frame=0,
+                      launches=None):
         """run_vramdump on a stand-in runtime whose baseline and capture runs present differently.
 
         ``captured`` lists the vblanks the capture run dumps (one matching sidecar each). The
-        baseline run presents ``baseline_presents`` and the capture run ``capture_presents``; both
-        publish frame 0 of the stripe pattern, as every measured run did. Returns what
+        baseline run presents ``baseline_presents`` and the capture run ``capture_presents``. The
+        baseline publishes frame 0 of the stripe pattern and the capture run ``capture_frame``
+        (0 unless a test says otherwise; the guest runs two frames). When ``launches`` is a list,
+        the environment of each runtime launch with --gui is appended to it. Returns what
         run_vramdump printed. The Vulkan presenter is absent, so its cache step says SKIP.
         """
         gen = display_generator
         rgb = gen._expected_present_pixels(0)
-        ppm = f"P6\n{gen.DISPLAY_WIDTH} {gen.DISPLAY_HEIGHT}\n255\n".encode("ascii") + rgb
+        header = f"P6\n{gen.DISPLAY_WIDTH} {gen.DISPLAY_HEIGHT}\n255\n".encode("ascii")
+        ppm = header + rgb
+        capture_ppm = header + gen._expected_present_pixels(capture_frame)
         trace = "".join(f"HOST_PRESENT_SUBMITTED f={v} buf=0x04000000 fmt=3 stride=512\n"
                         for v in capture_presents)
 
@@ -7160,7 +7256,9 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
                     "BOOT_EVENT phase=exit_at_vblank\n", "")
             if "--gui" not in command:  # no presenter: nothing presented, nothing captured
                 return subprocess.CompletedProcess(command, 0, "", "")
-            (cwd / "frame_first.ppm").write_bytes(ppm)
+            if launches is not None:
+                launches.append(dict(env))
+            (cwd / "frame_first.ppm").write_bytes(capture_ppm if "SR_VRAMDUMP" in env else ppm)
             if "SR_VRAMDUMP" not in env:
                 return subprocess.CompletedProcess(command, 0, "".join(
                     f"HOST_PRESENT_SUBMITTED f={v} buf=0x04000000 fmt=3 stride=512\n"
@@ -7186,7 +7284,7 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
             build_dir = Path(temp_dir)
             fixture = build_dir / "fixture"
             fixture.mkdir()
-            (fixture / "manifest.json").write_text('{"frames": 1}\n', encoding="ascii")
+            (fixture / "manifest.json").write_text('{"frames": 2}\n', encoding="ascii")
             (build_dir / gen.ARTIFACT_STEM).write_bytes(b"runtime")
             (build_dir / f"{gen.ARTIFACT_STEM}_image.bin").write_bytes(b"image")
             printed = io.StringIO()
@@ -7211,6 +7309,28 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
         # refuses its extra PASS at vblank 12, which nobody requested.
         with self.assertRaisesRegex(RuntimeError, "PASS for vblank 12, which was not requested"):
             self._run_vramdump([2, 4], [3, 12], captured=[3, 12])
+
+    def test_both_runs_use_the_deterministic_clock_whatever_the_caller_set(self):
+        # #3650: the baseline and the capture run both run on the deterministic clock, unpaced,
+        # even when the caller's environment asks for turbo or turns the deterministic one off.
+        launches: list[dict[str, str]] = []
+        caller = {"SR_NOVBPACE": "1", "SR_DETERMINISTIC_CLOCK": "0"}
+        with mock.patch.dict(os.environ, caller):
+            self._run_vramdump([2, 4], [3, 5], captured=[3, 5], launches=launches)
+        self.assertEqual(len(launches), 2)
+        self.assertNotIn("SR_VRAMDUMP", launches[0])
+        self.assertIn("SR_VRAMDUMP", launches[1])
+        for env in launches:
+            self.assertEqual(env.get("SR_DETERMINISTIC_CLOCK"), "1")
+            self.assertNotIn("SR_NOVBPACE", env)
+
+    def test_a_capture_run_that_presents_another_first_frame_is_refused(self):
+        # #3650: on the deterministic clock both runs present the same first guest frame. A
+        # capture run whose first picture is another frame is refused by name, though each
+        # picture is a whole frame of the pattern and the capture itself passed.
+        with self.assertRaisesRegex(RuntimeError, "capture run's first presented picture is guest "
+                                                  "frame 1, but the baseline run's is guest frame 0"):
+            self._run_vramdump([2, 4], [3, 5], captured=[3, 5], capture_frame=1)
 
     def test_a_vblank_that_passes_twice_is_refused(self):
         self.assertIn("twice", self.failure(_vramdump_output([3], passed=[3, 3])))

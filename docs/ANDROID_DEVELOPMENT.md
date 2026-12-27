@@ -72,6 +72,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
    The touch pad hides as long as a game controller recognized by the runtime is connected, even when you are
    not pressing its buttons. In **Settings → Controls**, set **On-screen touch pad** to **Off** to hide it
    and stop its buttons from responding to touch, for all games or just the game whose mapping you're editing.
+   When a game asks a question or shows its saves, tap the answer or the save. Drag a long list to see the rest.
    To pause, tap the two bars between L and R. Android’s **Back** button or gesture
    also opens the pause menu if it reaches the game. If Back dismisses a keyboard first, use Back again
    after the keyboard closes. A controller's **Guide** button also opens the menu if Android delivers it to
@@ -101,6 +102,7 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
      that there is space to copy its files.
    - **The save was not added:** the folder was selected but the copy or validation failed. Read the message
      and keep the original. If it mentions a backup or a copy left aside, keep that too before trying again.
+     Nakagawa can't read an encrypted PSP save yet, so it refuses one.
 
 ## What runs where
 
@@ -284,7 +286,7 @@ Without the three variables it reports `NOT_RUN` as a skip.
 ### The release APK
 
 A release that ships Android carries the launcher-only APK for arm64-v8a
-([#4004](https://github.com/Jstar269/Nakagawa-Recomp/issues/4004)); no published release has carried one yet.
+([#4004](https://github.com/Jstar269/Nakagawa-Recomp/issues/4004)); v0.1.0 is the first release to carry one.
 Build it from a clean checkout of the release's commit, without `nk.demos`, `nk.titles` or `nk.toolchain`:
 
 ```bash
@@ -382,8 +384,11 @@ the diff: every changed entry should belong to a dependency the change moved. Ne
 The app's native libraries build two upstream projects from source, at fixed commits
 (`android/app/deps.cmake`). `libSDL3.so` is SDL3; `libSDL3_ttf.so` is SDL3_ttf with four
 libraries it vendors as Git submodules, all compiled in (`SDLTTF_VENDORED`, with HarfBuzz and
-plutosvg on). The APK carries the licence texts of SDL3_ttf and the four
-(`assets/licenses/`); SDL3's zlib licence asks for no notice in a binary.
+plutosvg on). The APK carries the licence texts of SDL3_ttf and the four, and of the yuv2rgb code
+inside `libSDL3.so` (`assets/licenses/`); SDL3's own zlib licence asks for no notice in a binary.
+The texts of the components inside `libmain.so`, such as libchdr, Zstandard, miniz, rcheevos and
+FFmpeg's ATRAC decoder, are in `assets/licenses/THIRD_PARTY_NOTICES/`, which the build generates with
+`tools/package_notices.py`, as the Windows packages do.
 
 | Source | Folder under `nk.depsDir` | Repository | Commit | Version | Licence |
 | --- | --- | --- | --- | --- | --- |
@@ -765,7 +770,7 @@ directly, as the launcher does:
 ```bash
 adb shell am start -n io.github.jstar269.nakagawa/.TitleActivity \
   --es library nk_title_showcase-scene-v1 \
-  --esa args "--image,<app files>/titles/showcase-scene-v1/showcase-scene-v1_image.bin,0x08804000,0x088040ec,none,none,--gui"
+  --esa args "--image,<app files>/titles/showcase-scene-v1/showcase-scene-v1_image.bin,0x08804000,0x08804150,none,none,--gui"
 adb logcat -s nakagawa nakagawa-title SDL
 ```
 
@@ -1036,10 +1041,11 @@ needs route B.
 - The same rotate, fold and background steps on the launcher.
 - **Name entry.** In a game's text entry (the PSP's own keyboard, such as a new game's name), the
   system keyboard opens. Type a name, then press the system keyboard's Enter or Done: the entry
-  should finish with that name, as OK does. A keyboard plugged in keeps Enter for typing the
-  highlighted key, and Tab finishes. While the system keyboard is open, the window should move up
-  so the game keyboard's bottom row (OK) and the controls line stay above it. Report whether both
-  happen.
+  should finish with that name, as OK does. On a keyboard plugged in, Enter types the highlighted
+  key when the highlight was moved after the last typed character, and finishes otherwise; Tab
+  always finishes. While the system keyboard is open, the window should move up so the game
+  keyboard's bottom row (OK) and the controls line stay above it. Report whether each of these
+  happens.
 - **Back.** While the demo runs, press Back or swipe in from a side edge: the pause menu should
   open, and the demo should keep its place. Back again in the menu goes back or resumes, as Esc
   does on a PC. Before this change, Back could end the demo. Report what Back does on each device,
@@ -1374,7 +1380,7 @@ Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet
   [#4017](https://github.com/Jstar269/Nakagawa-Recomp/issues/4017) gives it), and
   `images/icon.png` (512 px, drawn by `tools/make_app_icon.py` as the Windows icon is) and
   `images/featureGraphic.png` (1024 x 500, the mark and the wordmark of
-  `docs/images/brand/og-card-2.png`).
+  the website's share card before v0.1.0).
 
 ## Limits
 

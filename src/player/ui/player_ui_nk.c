@@ -218,6 +218,7 @@ struct PlayerUiNk {
     int build_details;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     bool test_no_start_note; /* the title page drawn last had a recorded does-not-start (#5355) */
+    const NkUiDrawList *test_draw;     /* the last frame, whole until the next begins */
 #endif
     /* The build card's scrolling, kept for the build whose session_generation is
        build_scroll_session: a new build starts it again. */
@@ -249,6 +250,7 @@ struct PlayerUiNk {
     PlayerUiOnlineServer settings_online_play_servers[PLAYER_UI_ONLINE_PLAY_SERVERS_MAX];
     /* The graphics preset's note on the main Settings page (#2150). */
     char settings_preset_note[PLAYER_UI_PRESET_NOTE_CAP];
+    char performance_parts[PLAYER_SPARES_COUNT][256]; /* the part names Performance mode's page lists */
     char settings_interface_size[16];
     char settings_saves[NK_MAX_PATH];
     /* The play mode on the open title's page: what it turns on, and its last session, read
@@ -257,6 +259,7 @@ struct PlayerUiNk {
        package's problem (PlayerTitleEnhancement.cull_problem, 160, after a 41-character
        sentence): the line is never cut. */
     char ace_line[PLAYER_PART_COUNT * 64 + 192 + 256];
+    char package_notice[PLAYER_PACKAGE_NOTICE_CAP]; /* the open title's unused package files */
     char enhanced_smooth_sentence[160];  /* the Smooth motion row's words under 60 FPS logic */
     char ace_last_session[200];
     char ace_last_disc[NK_MAX_DISC_ID_LEN];
@@ -267,6 +270,7 @@ struct PlayerUiNk {
     const char *enhanced_modes[4];
     char enhanced_values[PLAYER_UI_ENHANCED_ROWS][48];
     char texpack_value[200];
+    char title_render_scale[96];   /* a title's Enhanced page: "Library (2x)", "3x", "3x (held)" */
     char texpack_sentence[sizeof(((PlayerTexturePackInfo *)0)->error) +
                           sizeof(NK_UI_STR(ADAPTER_TEXPACK_REFUSAL_DETAILS))];
     char enhanced_library_values[PLAYER_UI_ENHANCED_ROWS][48];
@@ -278,6 +282,7 @@ struct PlayerUiNk {
     /* Bundled project licence documents present on disk, cached while on VIEW_PREREQ_ABOUT. */
     bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
     bool bundled_license_docs_ready;
+    bool last_performance_page;      /* the last frame drew Settings > Performance mode */
     bool last_license_doc_open;
     char update_folder[NK_MAX_PATH];
     char update_data_folder[NK_MAX_PATH];
@@ -296,6 +301,7 @@ struct PlayerUiNk {
     char pad_live[PLAYER_UI_CONTROLLER_LIVE_LINES][96];
     PlayerView last_view;   /* the view drawn last, for the focus a Settings page returns to */
     unsigned press_screen;  /* the screen a pointer press can still finish on */
+    unsigned open_page;     /* the page drawn last: another one opens at its top */
     unsigned flow_screen;   /* which flow screen drew last; 0 outside them */
     NkUiId job_focus;       /* the progress card's focus before the cancel question */
     unsigned job_screen;
@@ -318,6 +324,7 @@ struct PlayerUiNk {
     NkUiPromptImages prompt_images;  /* Kenney glyphs; empty ones keep the geometry */
     PlayerUiArt *art;                /* disc ICON0 / PIC1, decoded at run time */
     PlayerUiSounds *sounds;          /* optional launcher sounds (ui_sounds) */
+    PlayerUiAccess *access;          /* the window for a screen reader; NULL: not served */
     PlayerUiMusic *music;            /* optional launcher music (launcher_music, #2207) */
     PlayerUiSnd0 *snd0;              /* the open game page's SND0.AT3 (launcher_game_music) */
     size_t snd0_index;               /* the game whose page this frame shows, or SIZE_MAX */
@@ -398,6 +405,7 @@ struct PlayerUiNk {
     bool cheats_offered;                /* the title page shown last offers Cheats */
     char cheats_label_disc[NK_MAX_DISC_ID_LEN];
     bool cheats_label_stale;
+    unsigned cheats_label_installs;     /* app->cheat_db.installs at the count */
     uint32_t cheats_label_on;
     /* Add to Steam (#2152): the title the dialog is for, what it found (Steam, the
        accounts, the shortcut), the account chosen and what the last add did. */
@@ -414,6 +422,7 @@ struct PlayerUiNk {
        frame. What it shows comes from app->android_export each frame. */
     NkUiId android_focus;
     PlayerAndroidExportState android_shown;  /* the state drawn last frame */
+    bool android_more;                       /* the result card shows the export's folder */
     /* STOP GAME asks first: the title page the question was asked from. */
     bool stop_focus_pending;
     bool leave_focus_pending;   /* the library's Back question (PLAYER_UI_ROUTE_LEAVE) */
@@ -423,6 +432,9 @@ struct PlayerUiNk {
     bool add_build_focus_pending;
     bool pointer_down;
     bool add_build_press_beside;
+    /* "Tell me when a newer version is out?" (PLAYER_UI_ROUTE_UPDATE_QUESTION) is open; Back
+       closing it is No. */
+    bool update_question_pushed;
     /* The older-build prompt or launch reminder (PLAYER_UI_ROUTE_REBUILD) is
        open; Back closing it answers with the second choice. */
     bool rebuild_pushed;
@@ -488,6 +500,7 @@ struct PlayerUiNk {
     char enhanced_reported[PLAYER_PART_COUNT * 64 + 256];
     char enhanced_layout_reported[1024];
     char enhanced_panel_reported[1024]; /* the detail panel's text as last printed */
+    char package_notice_reported[PLAYER_PACKAGE_NOTICE_CAP]; /* package_notice as last printed */
     char ace_line_reported[PLAYER_PART_COUNT * 64 + 192 + 256]; /* ace_line as last printed */
     char enhancement_tag_reported[PLAYER_UI_TITLE_CAP][16]; /* the ENHANCEMENTS tag printed */
     /* the global preset's page note: "value=<label>|note=" and the whole note */
@@ -771,6 +784,12 @@ PlayerUiNk *player_ui_nk_create(SDL_Renderer *renderer, SDL_Window *window, Play
         player_ui_nk_destroy(player);
         return NULL;
     }
+    if (window != NULL) {
+        player->access = player_ui_access_create(
+            SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                   SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL),
+            player->ui);
+    }
     player->backend = nk_ui_sdlr_create(renderer, &player->text);
     if (player->backend == NULL) {
         player_ui_set_error(error, error_size,
@@ -850,6 +869,7 @@ void player_ui_nk_destroy(PlayerUiNk *player) {
     player_ui_sounds_destroy(player->sounds);
     player_ui_art_destroy(player->art);
     nk_ui_sdlr_destroy(player->backend);
+    player_ui_access_destroy(player->access);
     nk_ui_destroy(player->ui);
     nk_ui_prompt_images_free(&player->prompt_images);
     nk_ui_ttf_destroy(player->ttf);
@@ -1139,13 +1159,14 @@ static PlayerUiAction player_ui_render_wizard(PlayerUiNk *player, PlayerApp *app
             model.font_message = app->wizard.font_message;
             model.font_message_kind = player_ui_note_kind(app->wizard.font_message_kind);
             model.font_summary = app->wizard.font_summary;
+            model.font_imports_present = app->wizard.font_imports_present;
             model.fonts_all_own = app->wizard.font_own_count >= NK_FONT_PSP_FONT_COUNT;
             break;
         case WIZARD_STEP_READY_LAUNCH:
             model.runtime_ready = game->is_prepared;
             snprintf(player->wizard_summary, sizeof(player->wizard_summary),
                      NK_UI_STR(ADAPTER_DISC_SUMMARY),
-                     player_ui_resolution_word(app->settings.resolution_scale),
+                     player_ui_resolution_word(player_settings_render_scale(&app->settings)),
                      app->settings.fullscreen ? NK_UI_STR(ADAPTER_FULLSCREEN) : NK_UI_STR(ADAPTER_WINDOWED),
                      app->settings.master_volume, game->is_prepared
                          ? NK_UI_STR(ADAPTER_PACKAGE_READY) : NK_UI_STR(ADAPTER_PACKAGE_NOT_BUILT));
@@ -1327,6 +1348,8 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
     bool library_on = settings->enhanced.library == PLAYER_PLAY_ENHANCED;
     model->enhanced_library_on = library_on;
     model->enhanced_title = NULL;
+    model->render_scale_value = NULL;
+    model->render_scale_note = NULL;
     model->enhanced_on = library_on;
     model->enhanced_mode_index = library_on ? 1 : 0;
     model->enhanced_mode_sentence =
@@ -1337,7 +1360,8 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
     model->enhanced_mode_count = 2;
     model->enhanced_mode = model->enhanced_modes[model->enhanced_mode_index];
     bool logic_60 = false;
-    bool smooth_on = player_settings_library_part(settings, PLAYER_PART_SMOOTH) != 0;
+    bool smooth_on = player_settings_library_part(settings, PLAYER_PART_SMOOTH) != 0 &&
+                     !player_settings_performance_holds_part(settings, PLAYER_PART_SMOOTH);
     PlayerPlayMode chosen = PLAYER_PLAY_LIBRARY;
     if (title >= 0) {
         const GameRecord *game = &app->games[title];
@@ -1394,6 +1418,21 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
             snprintf(player->texpack_sentence, sizeof(player->texpack_sentence),
                      NK_UI_STR(ADAPTER_TEXPACK_REFUSAL_DETAILS),
                      info && info->error[0] ? info->error : NK_UI_STR(ADAPTER_TEXPACK_UNREAD));
+        }
+        {
+            /* The title's own render scale (#3391), kept from its pause menu too. */
+            char scale[16], value[64];
+            bool own = false;
+            const int chosen_scale = player_settings_title_render_scale(settings, game->disc_id, &own);
+            snprintf(scale, sizeof(scale), NK_UI_STR(ADAPTER_RENDER_SCALE_VALUE), chosen_scale);
+            snprintf(value, sizeof(value), own ? "%s" : NK_UI_STR(ADAPTER_MODE_LIBRARY_VALUE), scale);
+            /* Performance mode (#5339) starts the game at 1x and keeps the choice, which can still be
+               changed here. At 1x there is nothing to hold, as on the Settings page. */
+            const bool held = settings->performance_mode && chosen_scale != 1;
+            snprintf(player->title_render_scale, sizeof(player->title_render_scale),
+                     held ? NK_UI_STR(SETTINGS_PERFORMANCE_HELD_FORMAT) : "%s", value);
+            model->render_scale_value = player->title_render_scale;
+            if (held) model->render_scale_note = NK_UI_STR(SETTINGS_TITLE_RENDER_SCALE_HELD);
         }
         model->texpack_value = player->texpack_value;
         model->texpack_sentence = player->texpack_sentence;
@@ -1461,6 +1500,13 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                     row->sentence = NK_UI_STR(ADAPTER_LOADING_ACE_REQUIRED);
                 }
             }
+            /* A switch the game's own package does not have stays on the page and says so.
+               The saved choice can still be changed, as Short waits' can. */
+            const char *missing = player_app_title_part_missing(app, title, p);
+            if (missing[0]) {
+                row->on = false;
+                row->sentence = missing;
+            }
             /* The launch line carries smooth=off while the game runs its 60 FPS game logic:
                this build interpolates only a 30 Hz source (docs/ENHANCEMENT_CONTRACT.md 10.5).
                The row says so, and keeps the choice it holds for when that logic is off. */
@@ -1480,8 +1526,10 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
            the row says what it costs and that games use 2x until 4x anyway is picked. */
         if (p == PLAYER_PART_SSAA) {
             int own = title >= 0 ? player_app_title_part(app, title, p) : -1;
-            row->sentence = player_ssaa_sentence(own >= 0 ? own : library,
-                                                 player_settings_enhanced_render_scale(settings));
+            row->sentence = player_ssaa_sentence(
+                own >= 0 ? own : library,
+                title >= 0 ? player_settings_title_render_scale(settings, app->games[title].disc_id, NULL)
+                           : player_settings_enhanced_render_scale(settings));
         }
         if (model->enhanced_on) {
             const char *unavailable =
@@ -1513,6 +1561,11 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
             row->disabled = true;
             row->disabled_reason = NK_UI_STR(ADAPTER_PART_LOGIC_60_ON);
         }
+        /* Performance mode (#5339) holds the part off: the row keeps the player's choice, which
+           can still be changed, and the panel says what runs. */
+        if (row->on && player_settings_performance_holds_part(settings, p)) {
+            row->sentence = NK_UI_STR(SETTINGS_PERFORMANCE_HELD_SENTENCE);
+        }
         if (p == PLAYER_PART_WIDE) wide_shown_on = row->on;
     }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
@@ -1528,6 +1581,10 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                              player_enhanced_part(model->enhanced_rows[p].part)->key,
                              model->enhanced_rows[p].value);
         }
+        if (model->render_scale_value != NULL && used > 0 && (size_t)used < sizeof(line)) {
+            used += snprintf(line + used, sizeof(line) - (size_t)used, "|render_scale=%s",
+                             model->render_scale_value);
+        }
         /* Supersampling's sentence, which warns at a render scale of 3x or 4x. */
         for (int p = 0; p < (int)model->enhanced_row_count; p++) {
             if (model->enhanced_rows[p].part == PLAYER_PART_SSAA && used > 0 &&
@@ -1535,6 +1592,15 @@ static void player_ui_fill_enhanced(PlayerUiNk *player, const PlayerApp *app,
                 used += snprintf(line + used, sizeof(line) - (size_t)used,
                                  "|ssaa_sentence=%s", model->enhanced_rows[p].sentence);
                 break;
+            }
+        }
+        /* Each switch this game's own package does not have, with the reason its row shows. */
+        for (int p = 0; title >= 0 && p < (int)model->enhanced_row_count; p++) {
+            const PlayerUiEnhancedRow *row = &model->enhanced_rows[p];
+            if (used > 0 && (size_t)used < sizeof(line) &&
+                player_app_title_part_missing(app, title, row->part)[0]) {
+                used += snprintf(line + used, sizeof(line) - (size_t)used, "|%s_missing=%s",
+                                 player_enhanced_part(row->part)->key, row->sentence);
             }
         }
         if (strcmp(line, player->enhanced_reported) != 0) {
@@ -1682,6 +1748,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
         case VIEW_ACCESSIBILITY_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY; break;
         case VIEW_ACE_SETTINGS: model.page = PLAYER_UI_SETTINGS_PAGE_ACE; break;
         case VIEW_PREREQ_ABOUT:
+            model.notices_from_about = app->notices_from_about;
             if (app->license_doc.open) {
                 model.page = PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC;
                 model.license_doc_kind = (PlayerUiLicenseDoc)app->license_doc.kind;
@@ -1728,14 +1795,31 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
             model.font_message = app->wizard.font_message;
             model.font_message_kind = player_ui_note_kind(app->wizard.font_message_kind);
             model.font_own_count = app->wizard.font_own_count;
+            model.font_imports_present = app->wizard.font_imports_present;
             model.font_disc_title = disc ? (disc->title_name[0] ? disc->title_name : disc->disc_id)
                                          : NULL;
             model.font_details = app->fonts_page_details;
             break;
         }
         case VIEW_SETTINGS:
-        default: model.page = PLAYER_UI_SETTINGS_PAGE_MAIN; break;
+        default:
+            model.page = app->performance_page ? PLAYER_UI_SETTINGS_PAGE_PERFORMANCE
+                                               : PLAYER_UI_SETTINGS_PAGE_MAIN;
+            break;
     }
+    model.performance_mode = app->settings.performance_mode;
+    model.resolution_native = app->settings.resolution_scale == 1;
+    if (model.page == PLAYER_UI_SETTINGS_PAGE_PERFORMANCE) {
+        for (int s = PLAYER_SPARES_NOTHING + 1; s < PLAYER_SPARES_COUNT; ++s) {
+            (void)player_performance_part_names((PlayerPerformanceSaving)s,
+                                                player->performance_parts[s],
+                                                sizeof(player->performance_parts[s]));
+        }
+        model.performance_gpu = player->performance_parts[PLAYER_SPARES_GPU];
+        model.performance_gpu_memory = player->performance_parts[PLAYER_SPARES_GPU_MEMORY];
+        model.performance_cpu = player->performance_parts[PLAYER_SPARES_CPU];
+    }
+    if (player_app_asking_remove_fonts(app)) model.page = PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS;
     model.resolution = player_ui_resolution_word(app->settings.resolution_scale);
     model.pacing = app->settings.fps_cap < 0 ? NK_UI_STR(SETTINGS_PACING_PSP_TIMING)
                                             : NK_UI_STR(SETTINGS_PACING_NO_EXTRA_CAP);
@@ -2562,6 +2646,9 @@ static PlayerUiAction player_ui_render_queue(PlayerUiNk *player, const PlayerApp
 static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
                                             NkUiScale scale, double now_s) {
     PlayerUiAction none = {PLAYER_UI_ACTION_NONE, PLAYER_UI_PRIMARY_NONE, 0u, -1};
+    if (player_app_asking_remove_fonts(app)) {
+        return player_ui_render_settings(player, app, scale);
+    }
     if (app->active_view == VIEW_SETUP_WIZARD) {
         return player_ui_render_wizard(player, app, scale);
     }
@@ -2719,6 +2806,9 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
 typedef char player_ui_aim_screen_follows_the_calibration_steps[
     PLAYER_UI_CONTROLLER_AIM_SCREEN > (unsigned)CALIBRATION_STAGE_RESULT ? 1 : -1];
 
+/* Past every step the setup wizard's own screens count (#5592). */
+#define PLAYER_UI_REMOVE_FONTS_SCREEN 62u
+
 static unsigned player_ui_flow_screen(const PlayerApp *app) {
     unsigned screen;
     if (!player_ui_nk_flow_view(app->active_view)) return 0u;
@@ -2726,6 +2816,7 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
     if (app->asking_cancel && (app->active_view == VIEW_BUILDING_PACKAGE ||
                                app->active_view == VIEW_PREREQ_PROGRESS))
         return screen + 2u;
+    if (player_app_asking_remove_fonts(app)) return screen + PLAYER_UI_REMOVE_FONTS_SCREEN;
     switch (app->active_view) {
         case VIEW_SETUP_WIZARD:
             screen += (unsigned)app->wizard.step * 2u + (app->wizard.is_extracting ? 1u : 0u);
@@ -2743,6 +2834,7 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
                     : (unsigned)CALIBRATION_STAGE_INACTIVE;
             break;
         case VIEW_ONLINE_SETTINGS: screen += app->achievements_sign_out_asked ? 1u : 0u; break;
+        case VIEW_SETTINGS: screen += app->performance_page ? 1u : 0u; break;
         case VIEW_UPDATES: screen += (unsigned)app->update.phase; break;
         case VIEW_PROBLEM_REPORT: screen += (unsigned)app->report.phase; break;
         default: break;
@@ -2753,12 +2845,17 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
 static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
     unsigned screen = player_ui_flow_screen(app);
     NkUiId focus = 0u;
+    /* The focus is the control another page was opened from: it is shown, where a page's first
+       focus leaves the page at its top. */
+    bool returns = false;
     if (player_ui_nk_flow_view(app->active_view)) {
         switch (app->active_view) {
             case VIEW_SETUP_WIZARD:
-                focus = app->wizard.step == WIZARD_STEP_INSPECT_VERIFY &&
-                        app->wizard.is_extracting
-                    ? PLAYER_UI_ID_WIZARD_CANCEL : PLAYER_UI_ID_WIZARD_PRIMARY;
+                /* CANCEL COPY is never the default focus either: a second Enter or South would
+                   stop the copy the first one started (#5594). */
+                if (app->wizard.step != WIZARD_STEP_INSPECT_VERIFY || !app->wizard.is_extracting) {
+                    focus = PLAYER_UI_ID_WIZARD_PRIMARY;
+                }
                 break;
             case VIEW_BUILDING_PACKAGE:
                 /* CANCEL BUILD is never the default focus, so a stray Enter or
@@ -2779,7 +2876,9 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
             case VIEW_UNSUPPORTED_TITLE: focus = PLAYER_UI_ID_DISC_PRIMARY; break;
             case VIEW_SETTINGS:
                 /* Back from one of its pages, focus the button that opened it. */
-                focus = player->last_view == VIEW_ONLINE_SETTINGS ? PLAYER_UI_ID_SETTINGS_ONLINE
+                focus = app->performance_page ? PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE
+                    : player->last_performance_page ? PLAYER_UI_ID_SETTINGS_PERFORMANCE
+                    : player->last_view == VIEW_ONLINE_SETTINGS ? PLAYER_UI_ID_SETTINGS_ONLINE
                     : player->last_view == VIEW_ACCESSIBILITY_SETTINGS
                         ? PLAYER_UI_ID_SETTINGS_ACCESSIBILITY
                     : player->last_view == VIEW_ACE_SETTINGS ? PLAYER_UI_ID_SETTINGS_ACE_OPEN
@@ -2796,6 +2895,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     : player->last_view == VIEW_CONTROLLER_SETTINGS
                         ? PLAYER_UI_ID_SETTINGS_CONTROLLER
                         : PLAYER_UI_ID_SETTINGS_RESOLUTION;
+                returns = focus != PLAYER_UI_ID_SETTINGS_RESOLUTION;
                 break;
             case VIEW_CONTROLLER_SETTINGS: {
                 /* Each calibration step is a screen of its own; the mapping
@@ -2818,6 +2918,8 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                             player->flow_screen < screen + PLAYER_UI_CONTROLLER_AIM_SCREEN
                         ? PLAYER_UI_ID_CONTROLLER_CALIBRATE
                         : PLAYER_UI_ID_CONTROLLER_BUTTON(0u);
+                returns = focus == PLAYER_UI_ID_CONTROLLER_AIM_OPEN ||
+                          focus == PLAYER_UI_ID_CONTROLLER_CALIBRATE;
                 break;
             }
             case VIEW_DEVELOPER_LOG: focus = PLAYER_UI_ID_DEVELOPER_LOG_CLOSE; break;
@@ -2828,9 +2930,10 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 break;
             case VIEW_UPDATES:
                 /* Each step's result is a screen of its own, focused on what comes
-                   next. CANCEL is the download's only control; a finished check
-                   with nothing newer, a failure or a release without a Windows ZIP
-                   focuses CHECK FOR UPDATES. */
+                   next. CANCEL is the download's only control; a failed install whose
+                   download is still good focuses INSTALL; a finished check with
+                   nothing newer, any other failure or a release without a Windows
+                   ZIP focuses CHECK FOR UPDATES. */
                 switch (app->update.phase) {
                     case PLAYER_UPDATE_AVAILABLE:
                         focus = nk_update_download_supported() &&
@@ -2850,7 +2953,10 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                     case PLAYER_UPDATE_INSTALLED: focus = PLAYER_UI_ID_UPDATE_FOLDER; break;
                     case PLAYER_UPDATE_CHECKING:
                     case PLAYER_UPDATE_INSTALLING: focus = PLAYER_UI_ID_SETTINGS_BACK; break;
-                    default: focus = PLAYER_UI_ID_UPDATE_CHECK; break;
+                    default:
+                        focus = player_update_can_install(&app->update) ? PLAYER_UI_ID_UPDATE_INSTALL
+                                                                        : PLAYER_UI_ID_UPDATE_CHECK;
+                        break;
                 }
                 break;
             case VIEW_PROBLEM_REPORT:
@@ -2873,6 +2979,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 } else {
                     focus = PLAYER_UI_ID_SETTINGS_DEVELOPER;
                 }
+                returns = focus != PLAYER_UI_ID_SETTINGS_DEVELOPER;
                 break;
             case VIEW_CHEAT_DB:
                 focus = app->cheat_db.download_available && !app->cheat_db.busy
@@ -2887,6 +2994,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 focus = player->last_view == VIEW_ONLINE_PLAY_SERVERS
                     ? PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PRESET
                     : PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_TOGGLE;
+                returns = focus == PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PRESET;
                 break;
             /* The card's safe answer, NOT NOW, has the focus. */
             case VIEW_ONLINE_PLAY_CARD: focus = PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW; break;
@@ -2905,11 +3013,13 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 /* Back from the removal check, focus the button that opened it. */
                 focus = player->last_view == VIEW_CONFIRM_REMOVE_TOOLS
                     ? PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS : PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES;
+                returns = focus == PLAYER_UI_ID_SETTINGS_REMOVE_TOOLS;
                 break;
             default: break;
         }
     }
     player->last_view = app->active_view;
+    player->last_performance_page = app->performance_page;
     if (app->active_view != VIEW_CONFIRM_FACTORY_RESET) player->reset_folders_ready = false;
     if (app->active_view != VIEW_PREREQ_ABOUT) {
         player->bundled_license_docs_ready = false;
@@ -2926,17 +3036,31 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 : app->license_doc.kind == PLAYER_LICENSE_DOC_CREDITS
                     ? PLAYER_UI_ID_SETTINGS_DOC_CREDITS
                     : PLAYER_UI_ID_SETTINGS_DOC_LICENSE;
-            nk_ui_focus(player->ui, doc_btn);
+            nk_ui_focus_return(player->ui, doc_btn);
         }
     }
     if (screen == player->flow_screen) return;
+    player_ui_access_page(player->access);
+    if (player_app_asking_remove_fonts(app)) {
+        focus = PLAYER_UI_ID_SETTINGS_BACK; /* the question's Cancel */
+    } else if (app->wizard.font_imports_present &&
+               player->flow_screen == (unsigned)app->active_view * 64u + 1u +
+                                          PLAYER_UI_REMOVE_FONTS_SCREEN) {
+        /* Canceled, or a font that could not be removed: the button that asked. */
+        focus = app->active_view == VIEW_SETUP_WIZARD ? PLAYER_UI_ID_WIZARD_REMOVE_FONTS
+                                                      : PLAYER_UI_ID_SETTINGS_REMOVE_FONTS;
+        returns = true;
+    }
     if (app->asking_cancel && (app->active_view == VIEW_BUILDING_PACKAGE ||
                                app->active_view == VIEW_PREREQ_PROGRESS)) {
         player->job_screen = player->flow_screen;
         player->job_focus = nk_ui_focused(player->ui);
         focus = PLAYER_UI_ID_JOB_KEEP;
     } else if (player->job_screen) {
-        if (screen == player->job_screen) focus = player->job_focus;
+        if (screen == player->job_screen) {
+            focus = player->job_focus;
+            returns = true;
+        }
         player->job_screen = 0u;
     }
     if (player->flow_screen == 0u) {
@@ -2944,7 +3068,8 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
         player->pre_flow_game_count = app->game_count;
     }
     if (screen != 0u) {
-        nk_ui_focus(player->ui, focus);
+        if (returns) nk_ui_focus_return(player->ui, focus);
+        else nk_ui_focus(player->ui, focus);
     } else if (app->game_count > player->pre_flow_game_count &&
                app->selected_game_index >= 0 &&
                app->selected_game_index < app->game_count) {
@@ -2952,7 +3077,7 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
         player->library_focus_pending = true;
         player->library_focus_index = (size_t)app->selected_game_index;
     } else if (player->pre_flow_focus != 0u) {
-        nk_ui_focus(player->ui, player->pre_flow_focus);
+        nk_ui_focus_return(player->ui, player->pre_flow_focus);
     }
     player->flow_screen = screen;
 }
@@ -2997,6 +3122,25 @@ bool player_ui_nk_test_focus_rect(const PlayerUiNk *player, NkUiRect *rect) {
     return focused != 0u && rect != NULL && nk_ui_element_rect(player->ui, focused, rect);
 }
 
+/* Whether a scroll's edge cuts away, at this device px, everything the last frame drew for
+   control `id`. A command's clip is its own box inside the scissors around it, so only an edge
+   that is shorter than the box was cut. */
+static bool player_ui_test_point_cut(const NkUiDrawList *draw, unsigned id, int x, int y) {
+    bool cut = false;
+    for (uint32_t i = 0u; draw != NULL && i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        const int *clip = cmd->clip;
+        const int *box = cmd->bounds;
+        if (cmd->element_id != id || cmd->kind == NK_UI_DRAW_SCISSOR_START ||
+            cmd->kind == NK_UI_DRAW_SCISSOR_END) continue;
+        cut = clip[2] <= clip[0] || clip[3] <= clip[1] ||
+              (clip[0] > box[0] && x < clip[0]) || (clip[1] > box[1] && y < clip[1]) ||
+              (clip[2] < box[2] && x >= clip[2]) || (clip[3] < box[3] && y >= clip[3]);
+        if (!cut) return false;
+    }
+    return cut;
+}
+
 bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, float *x, float *y) {
     NkUiRect rect;
     NkUiScale scale;
@@ -3010,6 +3154,13 @@ bool player_ui_nk_test_control_point(const PlayerUiNk *player, unsigned id, floa
     if (rect.x + rect.w * 0.5f < 0.0f || rect.x + rect.w * 0.5f >= scale.logical_w ||
         rect.y + rect.h * 0.5f < 0.0f || rect.y + rect.h * 0.5f >= scale.logical_h) {
         fprintf(stderr, "[PLAYER_UI_TEST] MOUSE_ON control=%u outside window\n", id);
+        return false;
+    }
+    /* Nor is one the page has scrolled under its foot or past its list's edge. */
+    if (player_ui_test_point_cut(player->test_draw, id,
+                                 (int)((rect.x + rect.w * 0.5f) * scale.density),
+                                 (int)((rect.y + rect.h * 0.5f) * scale.density))) {
+        fprintf(stderr, "[PLAYER_UI_TEST] MOUSE_ON control=%u scrolled out of sight\n", id);
         return false;
     }
     /* The inverse of nk_ui_sdl_x: logical = (window - origin) * scale. */
@@ -3375,6 +3526,7 @@ static PlayerUiAndroidStage player_ui_android_stage(const PlayerApp *app, int in
 
 static void player_ui_open_android(PlayerUiNk *player, const PlayerApp *app) {
     player->android_shown = (PlayerAndroidExportState)-1;
+    player->android_more = false;
     player->android_focus = app->android_export.apk_path[0] ? PLAYER_UI_ID_ANDROID_BUILD
                                                             : PLAYER_UI_ID_ANDROID_CHOOSE;
 }
@@ -3401,6 +3553,9 @@ static void player_ui_android_op(PlayerUiNk *player, PlayerApp *app, int index, 
         if (export_state->folder[0]) {
             (void)player_app_request_open_folder(app, export_state->folder);
         }
+        break;
+    case PLAYER_UI_ANDROID_OP_MORE:
+        player->android_more = !player->android_more;
         break;
     case PLAYER_UI_ANDROID_OP_NONE:
     default:
@@ -3567,7 +3722,8 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
         player->cheats_label_disc[0] = '\0';
         return;
     }
-    if (player->cheats_label_stale || strcmp(player->cheats_label_disc, game->disc_id) != 0) {
+    if (player->cheats_label_stale || player->cheats_label_installs != app->cheat_db.installs ||
+        strcmp(player->cheats_label_disc, game->disc_id) != 0) {
         NkCheatPanel list;
         char root[NK_MAX_PATH];
         uint32_t refused = 0u;
@@ -3579,6 +3735,7 @@ static void player_ui_title_cheats(PlayerUiNk *player, const PlayerApp *app, int
         }
         nk_cheat_panel_close(&list);
         (void)snprintf(player->cheats_label_disc, sizeof(player->cheats_label_disc), "%s", game->disc_id);
+        player->cheats_label_installs = app->cheat_db.installs;
         player->cheats_label_stale = false;
     }
     if (player->cheats_label_on > 0u) {
@@ -3835,6 +3992,12 @@ bool player_ui_nk_about_open(const PlayerUiNk *player) {
            nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_ABOUT;
 }
 
+bool player_ui_nk_player_counts_open(const PlayerUiNk *player) {
+    if (player == NULL || !player->ready) return false;
+    return nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_LIBRARY ||
+           nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_TITLE;
+}
+
 size_t player_ui_nk_shown_titles(const PlayerUiNk *player, int *out, size_t cap) {
     size_t count;
     if (player == NULL || out == NULL) return 0u;
@@ -4020,6 +4183,10 @@ bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t userna
                                char *password, size_t password_cap) {
     return player != NULL && player_ui_sign_in_take(&player->ra_form, username, username_cap,
                                                     password, password_cap);
+}
+
+bool player_ui_nk_update_question_open(const PlayerUiNk *player) {
+    return player != NULL && player->ready && player->update_question_pushed;
 }
 
 bool player_ui_nk_nickname_open(const PlayerUiNk *player) {
@@ -4287,7 +4454,7 @@ void player_ui_nk_note_window_focus(PlayerUiNk *player, bool focused) {
    audio is left alone: the launch starts the game's process only once they have let
    go of the device (player_ui_nk_launcher_audio_closed). */
 static void player_ui_nk_follow_sounds(PlayerUiNk *player, const PlayerApp *app) {
-    player_ui_sounds_set_enabled(player->sounds, app->settings.ui_sounds &&
+    player_ui_sounds_set_enabled(player->sounds, player_app_ui_sounds_on(app) &&
                                                      !app->is_game_running &&
                                                      !app->launch_pending);
 }
@@ -4312,7 +4479,7 @@ void player_ui_nk_update_music(PlayerUiNk *player, PlayerApp *app) {
     if (player == NULL || app == NULL) return;
     /* The launch waits on the sounds as on the music, so they follow it here too. */
     player_ui_nk_follow_sounds(player, app);
-    request.enabled = app->settings.launcher_music;
+    request.enabled = player_app_launcher_music_on(app);
     /* A game that is starting counts as running: the music fades out and lets go
        of the audio device before the launch starts the game's process. */
     request.in_launcher = !app->is_game_running && !app->launch_pending;
@@ -4322,7 +4489,7 @@ void player_ui_nk_update_music(PlayerUiNk *player, PlayerApp *app) {
         /* The open game page's own clip, at the Music volume; the launcher music
            pauses while one loads or plays, and picks up where it stopped. */
         PlayerUiSnd0Request clip;
-        clip.enabled = app->settings.launcher_game_music;
+        clip.enabled = player_app_launcher_game_music_on(app);
         clip.in_launcher = request.in_launcher;
         clip.focused = request.focused;
         clip.volume = request.volume;
@@ -4573,6 +4740,7 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
     out->options_enabled = out->ace_enabled;
     out->ace_line = "";
     out->ace_last_session = "";
+    out->package_notice = "";
     /* The 60 FPS switch is Ace's own part: it shows while Ace is in effect (the session flag
        makes a title on Enhanced with a usable package run as Ace). Authentic is the game as
        released, with no 60 FPS game logic. */
@@ -4584,6 +4752,17 @@ static void player_ui_title_ace(PlayerUiNk *player, const PlayerApp *app, int in
         out->enhancement_shown = false;
     }
     if (index != app->selected_game_index || !out->ace_shown) return;
+    player_app_title_package_notice(app, index, player->package_notice,
+                                    sizeof(player->package_notice));
+    out->package_notice = player->package_notice;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    if (strcmp(player->package_notice_reported, out->package_notice) != 0) {
+        snprintf(player->package_notice_reported, sizeof(player->package_notice_reported), "%s",
+                 out->package_notice);
+        printf("[PLAYER_UI_TEST] next_ui_package_notice disc=%s line=%s\n", game->disc_id,
+               out->package_notice);
+    }
+#endif
     if (play.mode == PLAYER_PLAY_AUTHENTIC) {
         out->ace_line = NK_UI_STR(ADAPTER_TITLE_AUTHENTIC_DESCRIPTION);
     } else {
@@ -5781,9 +5960,17 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
            screen activates nothing on this one. */
         unsigned screen = player_ui_flow_screen(app) * 16u +
                           (unsigned)nk_ui_router_current(player->router);
+        unsigned page = screen * 4u + (player->nickname_open ? 2u : 0u) +
+                        (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open ? 1u : 0u);
         if (screen != player->press_screen) {
             nk_ui_cancel_press(player->ui);
             player->press_screen = screen;
+        }
+        /* Every page opens at its top (#4817). The nickname editor and a licence text are
+           pages over the ones they open from. */
+        if (page != player->open_page) {
+            nk_ui_open_page(player->ui);
+            player->open_page = page;
         }
     }
     /* A press meant for the question must not activate the result card that
@@ -5795,7 +5982,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     player->shown_count = 0u;
     {
         NkUiId restore = nk_ui_router_take_focus_restore(player->router);
-        if (restore != 0u) nk_ui_focus(player->ui, restore);
+        if (restore != 0u) nk_ui_focus_return(player->ui, restore);
     }
     route = nk_ui_router_current(player->router);
     player_ui_flow_focus(player, app);
@@ -5867,6 +6054,34 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         route = nk_ui_router_current(player->router);
     }
+    /* The question about newer versions (#5840) follows player_state the same way, over the
+       library only. Another view, a game or a build takes it down unanswered. */
+    const bool update_question = player_app_update_question_visible(app);
+    if (player->update_question_pushed && route != PLAYER_UI_ROUTE_UPDATE_QUESTION) {
+        player->update_question_pushed = false;
+        if (update_question) {
+            rebuild_answer.kind = PLAYER_UI_ACTION_UPDATE_QUESTION;
+            rebuild_answer.choice_index = 0;
+        }
+    } else if (update_question && route == PLAYER_UI_ROUTE_LIBRARY &&
+               !player_ui_nk_find_open(player)) {
+        nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
+        if (nk_ui_router_push(player->router, PLAYER_UI_ROUTE_UPDATE_QUESTION)) {
+            /* A press made before the question was drawn does not answer it. */
+            nk_ui_drop_input(player->ui);
+            nk_ui_focus(player->ui, PLAYER_UI_ID_UPDATE_QUESTION_YES);
+            player->update_question_pushed = true;
+            route = PLAYER_UI_ROUTE_UPDATE_QUESTION;
+        }
+    } else if (!update_question && route == PLAYER_UI_ROUTE_UPDATE_QUESTION) {
+        (void)nk_ui_router_pop(player->router);
+        /* The focus of a view over the library is that view's own. */
+        if (player_ui_nk_flow_view(app->active_view)) {
+            (void)nk_ui_router_take_focus_restore(player->router);
+        }
+        player->update_question_pushed = false;
+        route = nk_ui_router_current(player->router);
+    }
     if (route != PLAYER_UI_ROUTE_TITLE || player_ui_nk_flow_view(app->active_view)) {
         player->ace_offer_disc[0] = '\0';
         player->ace_build.disc_id[0] = '\0';
@@ -5884,7 +6099,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player->nickname_return_focus = nk_ui_focused(player->ui);
         player_ui_nickname_open(player, true, false);
     } else if (!player->nickname_open && player->nickname_return_focus != 0u) {
-        nk_ui_focus(player->ui, player->nickname_return_focus);
+        nk_ui_focus_return(player->ui, player->nickname_return_focus);
         player->nickname_return_focus = 0u;
     }
     if (player->nickname_open) {
@@ -6077,6 +6292,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         games = player->library_grid_count;
         /* While finding, the box takes TEST THIS PC's room, and the grid is the
            matches alone, without the add card. */
+        const NkAdhocStatusReport *online = player->find_open ? NULL
+            : nk_adhoc_counts_now(app->online_counts, SDL_GetTicks());
+        const unsigned online_players = online != NULL ? online->players : 0u;
         page_size = player_ui_library_page_size_at(scale.logical_w, scale.logical_h,
                                                    nk_ui_text_scale(player->ui),
                                                    player->find_open, demo_count, &columns);
@@ -6097,14 +6315,14 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             size_t position = player_ui_library_grid_position(&view, player->library_focus_index);
             player->library_focus_pending = false;
             if (position < count) {
-                nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_ITEM(player->library_focus_index));
+                nk_ui_focus_return(player->ui, PLAYER_UI_ID_LIBRARY_ITEM(player->library_focus_index));
                 app->selected_game_index = (int)player->library_focus_index;
                 player->library_page = position / page_size;
             } else if (games > 0u) {
-                nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_ADD);
+                nk_ui_focus_return(player->ui, PLAYER_UI_ID_LIBRARY_ADD);
                 player->library_page = (slots - 1u) / page_size;
             } else {
-                nk_ui_focus(player->ui, PLAYER_UI_ID_LIBRARY_EMPTY_ADD);
+                nk_ui_focus_return(player->ui, PLAYER_UI_ID_LIBRARY_EMPTY_ADD);
             }
         }
         if (slots == 0u) player->library_page = 0u;
@@ -6144,6 +6362,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         }
         player_ui_library_page_art(player, app, count, player->library_page, page_size);
         PlayerUiLibraryModel model = view;
+        model.online_players = online_players;
+        model.online_nakagawa = online != NULL ? online->nakagawa : 0u;
         model.sort_label = player_library_sort_label(app->settings.library_sort);
         model.find_open = player->find_open;
         model.find_query = player->find_query;
@@ -6462,6 +6682,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 if (model.offer_ace && !kept) player->ace_offer_unseen = index;
             }
             if (!model.offer_ace) player->ace_offer_disc[0] = '\0';
+            model.online_players = nk_adhoc_status_players(
+                nk_adhoc_counts_now(app->online_counts, SDL_GetTicks()), game->disc_id);
             /* Local play (#4085): the game this page runs hosts the room, only while the
                runtime says the room is open (#4747). */
             if (player->titles[index].package_state == PLAYER_UI_PACKAGE_RUNNING &&
@@ -6729,6 +6951,18 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player->add_build_pushed = false;
             action.kind = PLAYER_UI_ACTION_NONE;
         }
+    } else if (route == PLAYER_UI_ROUTE_UPDATE_QUESTION) {
+        PlayerUiUpdateQuestionModel model;
+        memset(&model, 0, sizeof(model));
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        action = player_ui_screen_update_question(player->ui, &model);
+        if (action.kind == PLAYER_UI_ACTION_UPDATE_QUESTION) {
+            if (out_action != NULL) *out_action = action;
+            (void)nk_ui_router_pop(player->router);
+            player->update_question_pushed = false;
+            action.kind = PLAYER_UI_ACTION_NONE;
+        }
     } else if (route == PLAYER_UI_ROUTE_REMOVE) {
         int index = player_app_resolve_game(app, &player->title_game);
         /* The dialog closes if its title left the library or can no longer
@@ -6915,6 +7149,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             if (shown != player->android_shown) {
                 if ((int)player->android_shown >= 0) {
                     player->android_focus = player_ui_android_focus_for(model.stage);
+                    nk_ui_open_page(player->ui); /* each stage is a card of its own */
                 }
                 player->android_shown = shown;
             }
@@ -6937,6 +7172,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             }
             model.replaces_other_image = player_app_android_export_replaces_other_image(app, index);
             model.folder = export_state->folder;
+            model.more = player->android_more;
             model.problem = export_state->failure_message;
             model.log_path = export_state->log_file_path;
             model.logical_width = scale.logical_w;
@@ -7084,6 +7320,9 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     player_ui_secret_draw(player, scale, now_s);
     if (app->close_confirmation_pending) player_ui_quit_notice(player->ui, scale);
     draw_list = nk_ui_end(player->ui);
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    player->test_draw = draw_list;
+#endif
     if (nk_ui_take_prompt_back(player->ui)) {
         if (player->saves_waiting_pick) player_ui_nk_cancel_save_pick(player, app);
         player_ui_push_system_back(player);
@@ -7128,6 +7367,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
     }
 #endif
     if (draw_list == NULL) return false;
+    player_ui_access_frame(player->access, (float)safe_px.x0, (float)safe_px.y0);
     /* Counted once the frame is on the window, below. */
     if (player->ace_offer_unseen >= 0 &&
         !player_ui_title_offer_seen(player->ui, draw_list, player->window_seen)) {
@@ -7161,6 +7401,21 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             reported_whole = whole;
             printf("[PLAYER_UI_TEST] next_ui_focus_drawn focus=%u route=%d drawn=%d whole=%d\n",
                    (unsigned)focus, (int)route, drawn, whole);
+        }
+    }
+    {
+        /* The page and how far its card is scrolled, each time one of them changes. */
+        static unsigned reported_page;
+        static int reported_offset = -1;
+        NkUiRect card;
+        NkUiScrollState scroll;
+        if (nk_ui_element_rect(player->ui, FLOW_ID_CARD, &card) &&
+            nk_ui_scroll_state(player->ui, FLOW_ID_CARD, &scroll) &&
+            (player->open_page != reported_page || (int)scroll.offset != reported_offset)) {
+            reported_page = player->open_page;
+            reported_offset = (int)scroll.offset;
+            printf("[PLAYER_UI_TEST] next_ui_card_scroll page=%u offset=%d max=%d\n",
+                   reported_page, reported_offset, (int)scroll.max_offset);
         }
     }
     player_ui_report_enhanced_panel(player, draw_list);
