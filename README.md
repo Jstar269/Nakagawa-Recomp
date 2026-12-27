@@ -140,7 +140,7 @@ Nakagawa is built with the help of AI coding tools, and a person must understand
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/15701/badge)](https://www.bestpractices.dev/projects/15701)
 [![OpenSSF Baseline](https://www.bestpractices.dev/projects/15701/baseline)](https://www.bestpractices.dev/projects/15701)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Jstar269/Nakagawa-Recomp/badge)](https://scorecard.dev/viewer/?uri=github.com/Jstar269/Nakagawa-Recomp)
-[![hst-decomp code matched: 46.4% on 22 December 2026 (commit 930881f9)](docs/images/badges/hst-decomp.svg)](https://github.com/Jstar269/hst-decomp)
+[![hst-decomp code matched: 90.3% on 26 December 2026 (commit baa236cb)](docs/images/badges/hst-decomp.svg)](https://github.com/Jstar269/hst-decomp)
 
 ## Legal
 
