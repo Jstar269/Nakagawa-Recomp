@@ -131,7 +131,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | --- | --- |
 | `ghidra_scripts/` | Ghidra headless scripts: decompile to C, export the function CSV, list references. |
 | `nk_core/` | Portable preparation and runtime library shared by the tools. |
-| `psp_oracle/` | Host side of the PSP hardware oracle, runners, `oracle_matrix.py` (the one-command build, stage, qualify and run matrix), `verify_vfpu_addr.py` and `insn_trace.py` (the real-PSP instruction-trace differential). |
+| `psp_oracle/` | Host side of the PSP hardware oracle, runners, `oracle_matrix.py` (the one-command build, stage, qualify and run matrix), `user_mode_imports.py` (the import gate and, with `--inspect`, the static check of a built probe before it is loaded), `verify_vfpu_addr.py` and `insn_trace.py` (the real-PSP instruction-trace differential). |
 | `psp_threading_oracle/` | Threading analyzer, parser and evidence model. |
 
 <!-- tools-subpackages:end -->
@@ -182,7 +182,7 @@ set, so a new subpackage cannot ship undiscoverable either:
 | `microtest_gate.py` | Run the generated micro-tests for translator regressions. |
 | `funcdiff_cmp.py` | Fail-closed per-function trace comparison against a developer-supplied oracle trace. |
 | `verify_gates.py` | Run the optional differential verification gates without shell-specific syntax. |
-| `tracediff.py` | Diff two runtime traces in the format documented in `TRACE_FORMAT.md`. |
+| `tracediff.py` | Diff two runtime traces in the format documented in `TRACE_FORMAT.md`, instruction by instruction or at function entries only (`--function-entries`). |
 | `nksnap.py` | Read and write `nksnap` v1 snapshots and parse the snapshot runner's verdict lines (#1842). |
 | `form_sweep.py` | Census-driven sweep of every scalar ALU/FPU instruction form `codegen.py` emits: builds one synthetic function per register-aliasing and edge-value instance and reports MATCH, MISMATCH, NOT_CHECKED or MISSING against the reference interpreter (#1844). |
 | `import_audit.py` | Classify a PSP ELF's imports against the HLE registration manifest. |

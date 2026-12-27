@@ -972,7 +972,7 @@ static void test_exec_share(void) {
     uint64_t floor_0 = sr_exec_now_ns();
     int from_aot = sr_exec_enter(SR_EXEC_TIER_INTERP);
     uint64_t floor_1 = sr_exec_now_ns();
-    sr_exec_interp_entry(0x00001000u);
+    unsigned outer_run = sr_exec_interp_entry(0x00001000u);
     sr_exec_interp_instructions += 5u;
     spin_ns(1000000u);
     uint64_t floor_2 = sr_exec_now_ns();
@@ -983,7 +983,7 @@ static void test_exec_share(void) {
     sr_exec_leave(nested);
     uint64_t floor_5 = sr_exec_now_ns();
     CHECK(sr_exec_tier == SR_EXEC_TIER_INTERP, "leaving a nested AOT call restores the floor");
-    sr_exec_interp_exit(1, 0);
+    sr_exec_interp_exit(1, 0, outer_run);
     uint64_t floor_6 = sr_exec_now_ns();
     sr_exec_leave(from_aot);
     uint64_t floor_7 = sr_exec_now_ns();
@@ -992,8 +992,27 @@ static void test_exec_share(void) {
     uint64_t misses_begin = sr_exec_now_ns();
     for (unsigned i = 0; i < 2u; i++) {           /* two dispatch misses, one target twice */
         int prev = sr_exec_enter(SR_EXEC_TIER_INTERP);
-        sr_exec_interp_entry(i ? 0x00002000u : 0x00001000u);
-        sr_exec_interp_exit(1, 1);
+        unsigned miss_run = sr_exec_interp_entry(i ? 0x00002000u : 0x00001000u);
+        if (i) {
+            /* #2809: 0x2000 interprets 3, a run nested in it (0x1000) 1, then 0x2000 4 more. In
+             * between, the thread is switched out while another thread interprets 100. */
+            sr_exec_interp_instructions += 3u;
+            unsigned nested_run = sr_exec_interp_entry(0x00001000u);
+            sr_exec_interp_instructions += 1u;
+            sr_exec_interp_exit(1, 1, nested_run);
+            int suspended = sr_exec_slice_end();
+            sr_exec_slice_begin(SR_EXEC_TIER_NONE);
+            int other = sr_exec_enter(SR_EXEC_TIER_INTERP);
+            unsigned other_run = sr_exec_interp_entry(0x00003000u);
+            sr_exec_interp_instructions += 100u;
+            sr_exec_interp_exit(1, 1, other_run);
+            sr_exec_leave(other);
+            (void)sr_exec_slice_end();
+            sr_exec_slice_begin(suspended);
+            CHECK(sr_exec_tier == SR_EXEC_TIER_INTERP, "a resumed thread is back in the floor");
+            sr_exec_interp_instructions += 4u;
+        }
+        sr_exec_interp_exit(1, 1, miss_run);
         sr_exec_leave(prev);
     }
     uint64_t misses_end = sr_exec_now_ns();
@@ -1023,14 +1042,20 @@ static void test_exec_share(void) {
     remove(path);
     json[got] = '\0';
     CHECK(strstr(json, "\"schema\": \"nakagawa-exec-share-v1\"") != NULL, "schema: %s", json);
-    CHECK(json_u64(json, "interp_entries") == 3u, "interp_entries: %s", json);
-    CHECK(json_u64(json, "stale_block") == 1u && json_u64(json, "dispatch_miss") == 2u,
+    CHECK(json_u64(json, "interp_entries") == 5u, "interp_entries: %s", json);
+    CHECK(json_u64(json, "stale_block") == 1u && json_u64(json, "dispatch_miss") == 4u,
           "entries by reason: %s", json);
-    CHECK(json_u64(json, "aot_handoff") == 1u && json_u64(json, "call_return") == 2u &&
+    CHECK(json_u64(json, "aot_handoff") == 1u && json_u64(json, "call_return") == 4u &&
           json_u64(json, "other") == 0u, "exits: %s", json);
-    CHECK(json_u64(json, "interp_entry_points") == 2u, "distinct entry points: %s", json);
-    CHECK(json_u64(json, "miss_targets") == 2u, "distinct miss targets: %s", json);
-    CHECK(json_u64(json, "interp_instructions") == 5u, "interp instructions: %s", json);
+    CHECK(json_u64(json, "interp_entry_points") == 3u, "distinct entry points: %s", json);
+    CHECK(json_u64(json, "miss_targets") == 3u, "distinct miss targets: %s", json);
+    CHECK(json_u64(json, "interp_instructions") == 113u, "interp instructions: %s", json);
+    /* #2809: most interpreted instructions first, each counted to the run that executed it. */
+    CHECK(strstr(json, "\"ranked_entries\": [\n"
+                       "    {\"pc\": \"0x00003000\", \"instructions\": 100, \"entries\": 1, \"miss\": true},\n"
+                       "    {\"pc\": \"0x00002000\", \"instructions\": 7, \"entries\": 1, \"miss\": true},\n"
+                       "    {\"pc\": \"0x00001000\", \"instructions\": 6, \"entries\": 3, \"miss\": true}\n"
+                       "  ]\n}\n") != NULL, "entries ranked by interpreted instructions: %s", json);
     unsigned long long aot_ns = json_u64(json, "aot_ns");
     unsigned long long interp_ns = json_u64(json, "interp_ns");
     unsigned long long idle_ns = json_u64(json, "idle_ns");

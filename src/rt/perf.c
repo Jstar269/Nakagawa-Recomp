@@ -1465,6 +1465,10 @@ static struct {
     uint32_t point_pc[SR_EXEC_ENTRY_POINT_SLOTS];     /* distinct entry PCs, open addressing */
     uint8_t point_used[SR_EXEC_ENTRY_POINT_SLOTS];
     uint8_t point_miss[SR_EXEC_ENTRY_POINT_SLOTS];
+    uint64_t point_entries[SR_EXEC_ENTRY_POINT_SLOTS];
+    uint64_t point_instructions[SR_EXEC_ENTRY_POINT_SLOTS];
+    uint64_t run_mark;                               /* interpreted instructions already counted */
+    unsigned run;                                    /* the running entry's slot + 1, 0 when none */
     unsigned points, miss_points;
     uint64_t points_overflow;                        /* entries whose PC did not fit the set */
     int pending_reason;
@@ -1479,22 +1483,34 @@ static void exec_accrue(uint64_t now) {
     s_exec.tier_start_ns = now;
 }
 
+/* Counts the instructions since the last change of run to the run that executed them. */
+static void exec_run_switch(unsigned run) {
+    if (s_exec.run)
+        s_exec.point_instructions[s_exec.run - 1u] += sr_exec_interp_instructions - s_exec.run_mark;
+    s_exec.run_mark = sr_exec_interp_instructions;
+    s_exec.run = run;
+}
+
 void sr_exec_tier_switch(int tier) {
     if (tier < SR_EXEC_TIER_NONE || tier >= SR_EXEC_TIER_COUNT) return;
+    if (tier == SR_EXEC_TIER_NONE) exec_run_switch(0u);   /* a thread that left guest code */
     exec_accrue(raw_now_ns());
     sr_exec_tier = tier;
 }
 
-void sr_exec_slice_begin(int tier) {
+void sr_exec_slice_begin(int state) {
+    int tier = state % SR_EXEC_TIER_COUNT;
+    exec_run_switch((unsigned)(state / SR_EXEC_TIER_COUNT));
     sr_exec_tier = tier >= SR_EXEC_TIER_NONE && tier < SR_EXEC_TIER_COUNT ? tier : SR_EXEC_TIER_NONE;
     s_exec.tier_start_ns = sr_exec_tier != SR_EXEC_TIER_NONE ? raw_now_ns() : 0u;
 }
 
 int sr_exec_slice_end(void) {
-    int tier = sr_exec_tier;
-    if (tier != SR_EXEC_TIER_NONE) exec_accrue(raw_now_ns());
+    int state = sr_exec_tier + (int)s_exec.run * SR_EXEC_TIER_COUNT;
+    exec_run_switch(0u);
+    if (sr_exec_tier != SR_EXEC_TIER_NONE) exec_accrue(raw_now_ns());
     sr_exec_tier = SR_EXEC_TIER_NONE;
-    return tier;
+    return state;
 }
 
 void sr_exec_idle(uint64_t started_ns) {
@@ -1509,7 +1525,8 @@ void sr_exec_idle(uint64_t started_ns) {
     }
 }
 
-void sr_exec_interp_entry(uint32_t entry_pc) {
+unsigned sr_exec_interp_entry(uint32_t entry_pc) {
+    unsigned previous_run = s_exec.run;
     int reason = s_exec.pending_reason;
     s_exec.pending_reason = SR_PERF_INTERP_DISPATCH_MISS;
     s_exec.entries[reason]++;
@@ -1528,15 +1545,50 @@ void sr_exec_interp_entry(uint32_t entry_pc) {
             s_exec.point_miss[i] = 1u;
             s_exec.miss_points++;
         }
-        return;
+        s_exec.point_entries[i]++;
+        exec_run_switch(i + 1u);
+        return previous_run;
     }
     s_exec.points_overflow++;
+    exec_run_switch(0u);   /* no slot: its instructions stay in the total only */
+    return previous_run;
 }
 
-void sr_exec_interp_exit(int returned_to_aot, int call_return) {
+void sr_exec_interp_exit(int returned_to_aot, int call_return, unsigned previous_run) {
+    exec_run_switch(previous_run);
     if (!returned_to_aot) s_exec.exits_other++;
     else if (call_return) s_exec.exits_call_return++;
     else s_exec.exits_aot_handoff++;
+}
+
+/* Most interpreted instructions first, then the lower address. */
+static int entry_rank_compare(const void *left, const void *right) {
+    unsigned a = *(const unsigned *)left, b = *(const unsigned *)right;
+    if (s_exec.point_instructions[a] != s_exec.point_instructions[b])
+        return s_exec.point_instructions[a] > s_exec.point_instructions[b] ? -1 : 1;
+    return s_exec.point_pc[a] < s_exec.point_pc[b] ? -1 : 1;
+}
+
+/* The entry PCs that cost the most interpreted instructions (#2809), as the JSON's last key.
+ * The rows are the first SR_EXEC_RANKED_MAX; interp_entry_points says how many there were. */
+#define SR_EXEC_RANKED_MAX 64u
+static void exec_write_ranked_entries(FILE *out) {
+    static unsigned order[SR_EXEC_ENTRY_POINT_SLOTS];
+    unsigned count = 0;
+    for (unsigned i = 0; i < SR_EXEC_ENTRY_POINT_SLOTS; i++)
+        if (s_exec.point_used[i]) order[count++] = i;
+    qsort(order, count, sizeof order[0], entry_rank_compare);
+    if (count > SR_EXEC_RANKED_MAX) count = SR_EXEC_RANKED_MAX;
+    fprintf(out, "  \"ranked_entries\": [");
+    for (unsigned n = 0; n < count; n++) {
+        unsigned i = order[n];
+        fprintf(out,
+                "%s\n    {\"pc\": \"0x%08" PRIx32 "\", \"instructions\": %llu, \"entries\": %llu, "
+                "\"miss\": %s}",
+                n ? "," : "", s_exec.point_pc[i], (unsigned long long)s_exec.point_instructions[i],
+                (unsigned long long)s_exec.point_entries[i], s_exec.point_miss[i] ? "true" : "false");
+    }
+    fprintf(out, count ? "\n  ]\n}\n" : "]\n}\n");
 }
 
 static int miss_target_compare(const void *left, const void *right) {
@@ -1601,6 +1653,7 @@ void sr_exec_share_report(void) {
     if (!s_exec.armed || s_exec.reported) return;
     s_exec.reported = 1;
     exec_accrue(raw_now_ns());
+    exec_run_switch(s_exec.run);
     uint64_t aot_ns = s_exec.tier_ns[SR_EXEC_TIER_AOT];
     uint64_t interp_ns = s_exec.tier_ns[SR_EXEC_TIER_INTERP];
     uint64_t guest_ns = aot_ns + interp_ns;
@@ -1641,7 +1694,7 @@ void sr_exec_share_report(void) {
             "  \"entries_by_reason\": {\"dispatch_miss\": %llu, \"stale_block\": %llu},\n"
             "  \"exits\": {\"aot_handoff\": %llu, \"call_return\": %llu, \"other\": %llu},\n"
             "  \"interp_instructions\": %llu,\n  \"interp_entry_points\": %u,\n"
-            "  \"miss_targets\": %u,\n  \"entry_points_overflow\": %llu\n}\n",
+            "  \"miss_targets\": %u,\n  \"entry_points_overflow\": %llu,\n",
             guest_ns ? share : "null", (unsigned long long)aot_ns,
             (unsigned long long)interp_ns, (unsigned long long)s_exec.idle_ns,
             (unsigned long long)entries,
@@ -1652,6 +1705,7 @@ void sr_exec_share_report(void) {
             (unsigned long long)s_exec.exits_other,
             (unsigned long long)sr_exec_interp_instructions, s_exec.points,
             s_exec.miss_points, (unsigned long long)s_exec.points_overflow);
+    exec_write_ranked_entries(out);
     fclose(out);
 }
 
