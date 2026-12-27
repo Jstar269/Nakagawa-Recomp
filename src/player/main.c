@@ -1468,15 +1468,17 @@ static void texpack_zip_shutdown(void) {
     texpack_zip_work_free(work, true);
 }
 
-static void player_take_texpack_zip_pick(PlayerApp *app, unsigned nav_serial) {
+static void player_take_texpack_zip_pick(const PlayerUiNk *ui, PlayerApp *app) {
     char text[NK_MAX_PATH];
     unsigned serial = 0u;
+    if (player_pick_waits(ui, app, PLAYER_PICK_TEXPACK_ZIP)) return;
     SDL_LockSpinlock(&s_texpack_zip_reply_lock);
     const PlayerPickReplyState state = player_pick_reply_take(&s_texpack_zip_reply, &serial, text,
                                                               sizeof(text));
     SDL_UnlockSpinlock(&s_texpack_zip_reply_lock);
     if (state == PLAYER_PICK_REPLY_NONE) return;
-    if (!player_app_pick_accept(app, PLAYER_PICK_TEXPACK_ZIP, serial, nav_serial)) return;
+    if (!player_app_pick_accept(app, PLAYER_PICK_TEXPACK_ZIP, serial, player_ui_nk_nav_serial(ui)))
+        return;
     const PlayerView back = app->active_view == VIEW_ERROR ? VIEW_LIBRARY : app->active_view;
     if (state == PLAYER_PICK_REPLY_PICKED) {
         texpack_zip_start(app, text);
@@ -10855,7 +10857,7 @@ static void player_frame_requests(PlayerRun *run) {
             }
         }
     }
-    player_take_texpack_zip_pick(app, player_ui_nk_nav_serial(run->next_ui));
+    player_take_texpack_zip_pick(run->next_ui, app);
     texpack_zip_poll(app);
     player_local_network_tick(run);
     if (app->request_open_folder) {
