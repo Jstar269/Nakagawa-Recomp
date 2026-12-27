@@ -63,11 +63,12 @@ EXPECTED_PRX_SHA256 = {
     "ladder-overlay": "2c0fbea70eb5cab838ad952819269e586a29ef554620e7534fe04d50b3dbead1",
 }
 
-# The three runtime-placed overlay modules ladder-overlay loads (#704).
+# The three runtime-placed overlay modules ladder-overlay loads (#704). The third has a stub section named for
+# its library (#6071).
 EXPECTED_OVERLAY_SHA256 = {
     "overlay_a.prx": "e52ea474ca5f793657e0b188c23dfdf6ae645f6112340f970ed66344b5f73364",
     "overlay_b.prx": "025fd1946b6d50ad691c51bfdb8021d70eda1ff08dddc65c62b2353238b9ac19",
-    "overlay_c.prx": "238dfe2b37951fb6283c1a3e397cd9a419c621675994d4370857937d5293b6e5",
+    "overlay_c.prx": "198a0be5e216ff4663af3d1794fbac1b578e247fc64d750b6c9081a1d58a3d26",
 }
 
 # Cross-platform differential: prxload output for ladder-zero is byte-identical
