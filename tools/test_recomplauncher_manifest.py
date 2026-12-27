@@ -323,7 +323,7 @@ class RecompLauncherManifestPlayerTests(unittest.TestCase):
         self.assertIn('nk_json_obj_get(root, "title_play")', source)
 
     def test_the_enhanced_block_it_makes_keeps_the_players_defaults(self) -> None:
-        """In an "enhanced" block a part it does not name reads as off
+        """In an "enhanced" block a part it does not name reads as value 0, off for most
         (docs/ENHANCEMENT_CONTRACT.md), and the ensured parts make the block exist from the
         launcher's first start. So every part whose fresh default is not off is ensured with
         that default, written by a setting or not: otherwise a block the launcher makes turns
@@ -356,7 +356,7 @@ class RecompLauncherManifestPlayerTests(unittest.TestCase):
             self.assertEqual(len(values), len(words), part)
             self.assertIn(default, values, part)
             defaults[part] = words[values.index(default)]
-            if defaults[part] not in ("off", "0", "adaptive"):
+            if default != "0" and defaults[part] not in ("off", "0", "adaptive"):
                 expected[part] = defaults[part]
         self.assertEqual(expected, {"af": "16", "text": "on", "notice": "on"})
         self.assertEqual(ensured, expected)
