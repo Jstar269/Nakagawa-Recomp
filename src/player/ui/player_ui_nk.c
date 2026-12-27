@@ -1781,8 +1781,9 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.build_unavailable = !title_page_can_build_here(model.host);
     switch (app->active_view) {
         case VIEW_ONLINE_SETTINGS:
-            model.page = app->steam_art_settings_open ? PLAYER_UI_SETTINGS_PAGE_STEAM_ART
-                                                      : PLAYER_UI_SETTINGS_PAGE_ONLINE;
+            model.page = app->achievements_sign_out_asked ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_OUT
+                : app->steam_art_settings_open ? PLAYER_UI_SETTINGS_PAGE_STEAM_ART
+                                                   : PLAYER_UI_SETTINGS_PAGE_ONLINE;
             break;
         case VIEW_CHEAT_DB:
         case VIEW_CHEAT_DB_BUSY: model.page = PLAYER_UI_SETTINGS_PAGE_CHEAT_DB; break;
@@ -2027,6 +2028,7 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.achievements_username = player->ra_form.username;
     model.achievements_password_chars = player_ui_sign_in_password_chars(&player->ra_form);
     model.achievements_sign_in_pending = app->achievements_sign_in_pending;
+    model.achievements_unsent = app->achievements_unsent;
     /* Cheats turn achievements off for every game, so this page says so too
        (player_app_achievements_block; the title page adds the 60 FPS package). */
     if (model.achievements_enabled) {
@@ -2905,7 +2907,9 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
                     : (unsigned)CALIBRATION_STAGE_INACTIVE;
             break;
         case VIEW_SETTINGS: screen += app->performance_page ? 1u : 0u; break;
-        case VIEW_ONLINE_SETTINGS: screen += app->steam_art_settings_open ? 1u : 0u; break;
+        case VIEW_ONLINE_SETTINGS:
+            screen += app->achievements_sign_out_asked ? 1u : app->steam_art_settings_open ? 2u : 0u;
+            break;
         case VIEW_UPDATES: screen += (unsigned)app->update.phase; break;
         case VIEW_PROBLEM_REPORT: screen += (unsigned)app->report.phase; break;
         default: break;
@@ -3036,11 +3040,16 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 break;
             case VIEW_ONLINE_SETTINGS:
                 /* Developer mode is the first row. Coming back from the Online play
-                   page returns to its row. */
-                if (app->steam_art_settings_open) {
+                   page returns to its row. The sign-out question starts on its safe answer
+                   and returns to the account's row. */
+                if (app->achievements_sign_out_asked) {
+                    focus = PLAYER_UI_ID_ACHIEVEMENTS_STAY;
+                } else if (app->steam_art_settings_open) {
                     /* Steam artwork's page (#2810) opens on Not now, or Back once it is on. */
                     focus = PLAYER_UI_ID_STEAM_ART_NOT_NOW;
                 } else if (player->flow_screen == screen + 1u) {
+                    focus = PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT;
+                } else if (player->flow_screen == screen + 2u) {
                     focus = PLAYER_UI_ID_SETTINGS_STEAM_ART;
                 } else if (player->last_view == VIEW_ONLINE_PLAY_SETTINGS) {
                     focus = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY;
@@ -3050,7 +3059,9 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 } else {
                     focus = PLAYER_UI_ID_SETTINGS_DEVELOPER;
                 }
-                returns = focus != PLAYER_UI_ID_SETTINGS_DEVELOPER && !app->steam_art_settings_open;
+                /* Those two open at their top; a row of this page is returned to. */
+                returns = focus != PLAYER_UI_ID_SETTINGS_DEVELOPER && !app->steam_art_settings_open &&
+                          !app->achievements_sign_out_asked;
                 break;
             case VIEW_CHEAT_DB:
                 focus = app->cheat_db.download_available && !app->cheat_db.busy
@@ -7673,6 +7684,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             model.chosen = player->steam_chosen;
             model.command = player->steam_command;
             model.portable = player->steam_plan.portable;
+            model.achievements = player_app_achievements_need_play(app, index);
             model.blocked = player->steam_plan.ready ? NULL : player->steam_blocked;
             model.status = player->steam_status;
             model.status_kind = player->steam_status_kind;

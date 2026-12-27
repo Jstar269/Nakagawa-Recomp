@@ -420,6 +420,8 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                /* Steam artwork (#2810): its page before it is on, and once it is. */
                FLOW_SETTINGS_STEAM_ART, FLOW_SETTINGS_STEAM_ART_KEY, FLOW_SETTINGS_STEAM_ART_ON,
                FLOW_SETTINGS_ONLINE_STEAM_ART, /* and the Online page with its row */
+               /* The account's row signed in, and Sign out's question (#5595). */
+               FLOW_SETTINGS_ONLINE_SIGNED_IN, FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT,
                FLOW_SETTINGS_ONLINE_DISCORD_ON, FLOW_SETTINGS_ONLINE_NO_DISCORD,
                FLOW_SETTINGS_NOTICES,
                FLOW_SETTINGS_REMOVE, FLOW_SETTINGS_REMOVE_FONTS, FLOW_SETTINGS_BUILD_CACHE,
@@ -515,6 +517,10 @@ static float g_flow_height = 800.0f;
 static int g_flow_text_size_pct = 100;
 /* The display scale the flow cases are laid out at; their window keeps its size in logical px. */
 static float g_flow_display_scale = 1.0f;
+/* Add to Steam: its answer ("" for none) and what the shortcut starts. NULL: the case's own. */
+static const char *g_steam_status = NULL;
+static const char *g_steam_command = NULL;
+static bool g_steam_achievements = false;    /* with g_steam_status: the achievements sentence too */
 /* FLOW_PAGE_TITLE_ACE with Play mode in its ENHANCEMENTS card instead of beside PLAY, as
    main laid it out before the Ace offer (#4263): the card at its fullest, which main's
    switch-place and 60 FPS row tests measure. */
@@ -542,6 +548,8 @@ static const char *g_online_play_card_host = NULL;
 static const char *g_online_play_list_why = NULL;
 /* RetroAchievements' sign-in form (#1316): empty instead of filled in. */
 static bool g_ra_form_empty = false;
+/* Its sign-out question (#5595): the unlocks not sent yet. */
+static size_t g_ra_unsent = 3u;
 /* The Online play card's page shows Local play's card (#4085), with this line, or none. */
 static const char *g_local_play_card_line = NULL;
 static void test_achievements_card_and_sign_in(void);
@@ -728,7 +736,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_DEVICE ||
                     which == FLOW_SETTINGS_ONLINE_STEAM_ART ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
-                    which == FLOW_SETTINGS_ONLINE_NO_DISCORD
+                    which == FLOW_SETTINGS_ONLINE_NO_DISCORD ||
+                    which == FLOW_SETTINGS_ONLINE_SIGNED_IN
         ? PLAYER_UI_SETTINGS_PAGE_ONLINE
         : which == FLOW_SETTINGS_ONLINE_PLAY ? PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY
         : which == FLOW_SETTINGS_ONLINE_PLAY_CARD ? PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD
@@ -738,6 +747,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         : which == FLOW_SETTINGS_ACHIEVEMENTS_CARD ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD
         : which == FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN
             ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN
+        : which == FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT
+            ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_OUT
         : which == FLOW_SETTINGS_NOTICES ? PLAYER_UI_SETTINGS_PAGE_NOTICES
         : which == FLOW_SETTINGS_REMOVE ? PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS
         : which == FLOW_SETTINGS_REMOVE_FONTS ? PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS
@@ -940,6 +951,14 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         settings.achievements_username = g_ra_form_empty ? "" : "player_one";
         settings.achievements_password_chars = g_ra_form_empty ? 0u : 9u;
         settings.achievements_status = "Sign in to connect.";
+    }
+    if (which == FLOW_SETTINGS_ONLINE_SIGNED_IN || which == FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT) {
+        settings.achievements_enabled = true;
+        settings.achievements_available = true;
+        settings.achievements_signed_in = true;
+        settings.achievements_account = "SampleAccount";
+        settings.achievements_status = "Signed in.";
+        settings.achievements_unsent = g_ra_unsent;
     }
     if (g_online_play_host != NULL) {
         settings.online_play_server = g_online_play_host;
@@ -1943,6 +1962,7 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             steam.accounts = one;
             steam.account_count = 1u;
             steam.portable = true;
+            steam.achievements = true;
             steam.status = "Updated Synthetic Untested Fixture in Steam: its shortcut now starts "
                            "this Nakagawa folder. Its play time and collections stay. Start "
                            "Steam to use it; no restart is needed. Steam's list from before is "
@@ -1962,6 +1982,11 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             steam.blocked = "Steam wasn't found for this user, so nothing was "
                             "added. Install Steam and sign in once, then try again.";
         }
+        if (g_steam_status != NULL) {
+            steam.status = g_steam_status[0] != '\0' ? g_steam_status : NULL;
+            steam.achievements = g_steam_achievements;
+        }
+        if (g_steam_command != NULL) steam.command = g_steam_command;
         steam.logical_width = g_flow_width;
         steam.logical_height = g_flow_height;
         return player_ui_screen_steam(ui, &steam);
@@ -5983,6 +6008,12 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT, "the filled sign-in form's SIGN IN signs in"},
         {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, PLAYER_UI_ID_ACHIEVEMENTS_SIGN_IN_CANCEL,
          PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL, "the sign-in form's CANCEL leaves it"},
+        {FLOW_SETTINGS_ONLINE_SIGNED_IN, PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT,
+         PLAYER_UI_SETTINGS_SIGN_OUT_ACHIEVEMENTS, "the signed-in account's button signs out"},
+        {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT, PLAYER_UI_ID_ACHIEVEMENTS_STAY,
+         PLAYER_UI_SETTINGS_ACHIEVEMENTS_STAY, "the sign-out question's STAY SIGNED IN keeps the account"},
+        {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT, PLAYER_UI_ID_ACHIEVEMENTS_SIGN_OUT,
+         PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM, "the sign-out question's SIGN OUT signs out"},
         {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE + 2u,
          PLAYER_UI_SETTINGS_PICK_ONLINE_PLAY_SERVER, "a picker row picks its server"},
         {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_SERVER,
@@ -13594,6 +13625,8 @@ static void test_game_page_text_is_never_cut(void) {
         {FLOW_SETTINGS_STEAM_ART_KEY, NULL, 0u, "Steam artwork's page with a key", 125},
         {FLOW_SETTINGS_STEAM_ART_ON, NULL, 0u, "Steam artwork's page once on", 125},
         {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, NULL, 0u, "RetroAchievements' sign-in form", 125},
+        {FLOW_SETTINGS_ONLINE_SIGNED_IN, NULL, 0u, "Settings > Online, signed in", 125},
+        {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT, NULL, 0u, "RetroAchievements' sign-out question", 125},
         {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, NULL, 0u, "the Online play server picker", 125},
         {FLOW_SETTINGS_ONLINE_DISCORD_ON, NULL, 0u, "Settings > Online with Discord status on",
          125},
@@ -17745,6 +17778,10 @@ static int capture_screens(const char *directory) {
             {FLOW_PAGE_STEAM_ART_REPLACE, "steam-art-replace", PLAYER_UI_ID_STEAM_ART_KEEP},
             {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, "settings-achievements-sign-in",
              PLAYER_UI_ID_ACHIEVEMENTS_USERNAME},
+            {FLOW_SETTINGS_ONLINE_SIGNED_IN, "settings-online-signed-in",
+             PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT},
+            {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT, "settings-achievements-sign-out",
+             PLAYER_UI_ID_ACHIEVEMENTS_STAY},
             {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, "settings-online-play-servers",
              PLAYER_UI_ID_ONLINE_PLAY_SERVER_BASE},
             {FLOW_SETTINGS_NOTICES, "settings-notices", PLAYER_UI_ID_SETTINGS_BACK},
@@ -19622,6 +19659,16 @@ static void test_add_to_steam_dialog(void) {
           "it says what changes, the backup, no download, and that Steam must be closed");
     CHECK(strstr(dump, "WHICH STEAM ACCOUNT?") == NULL && strstr(dump, "portable copy") == NULL,
           "one account asks no question; an installed copy has no portable note");
+    CHECK(!dump_says(dump, NK_UI_EN_REMOVE_STEAM_ACHIEVEMENTS_NOTE),
+          "a PC that can't have achievements is told nothing about them");
+    steam.achievements = true;
+    nk_ui_begin(ui, 0.0);
+    (void)player_ui_screen_steam(ui, &steam);
+    (void)end_frame(ui);
+    (void)dump_frame(ui, dump, sizeof(dump));
+    CHECK(dump_says(dump, "A game started from Steam has no achievements yet. To earn them, start it "
+                          "with Play in Nakagawa."),
+          "the dialog says that achievements need Play (#5660)");
     action = activate_steam_button(PLAYER_UI_ID_STEAM_ADD, &steam);
     CHECK(steam_op(action) == PLAYER_UI_STEAM_ADD && action.title_index == 3u,
           "Add to Steam asks for the shortcut for this title");
@@ -19863,6 +19910,122 @@ static void test_find_artwork(void) {
               "the key's editor shows one star a character, never the key");
         nk_ui_destroy(ui);
     }
+
+/* Whether element `id` says `wanted`, but for the spaces a line can end with. */
+static bool draw_words_are(const NkUiDrawList *draw, NkUiId id, const char *wanted) {
+    static char joined[CASE_DUMP_CAP];
+    const char *at = joined;
+    if (draw_text_joined(draw, id, joined, sizeof(joined)) == 0u) return false;
+    for (;; ++at, ++wanted) {
+        while (*at == ' ') ++at;
+        while (*wanted == ' ') ++wanted;
+        if (*at != *wanted) return false;
+        if (*at == '\0') return true;
+    }
+}
+
+/* ... and every line of it is drawn whole: none is cut by the card's edges. */
+static bool text_drawn_whole(const NkUiDrawList *draw, NkUiId id, const char *wanted) {
+    if (draw == NULL || !draw_words_are(draw, id, wanted)) return false;
+    for (uint32_t i = 0u; i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != id) continue;
+        if (!command_shows(cmd) || memcmp(cmd->clip, cmd->bounds, sizeof(cmd->clip)) != 0) return false;
+    }
+    return true;
+}
+
+static NkUiScale steam_scale(int width, int height) {
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    viewport.text_size_pct = g_flow_text_size_pct;
+    return nk_ui_scale_for_viewport(&viewport);
+}
+
+/* Whether Add to Steam's answer is on screen as soon as it is there, whole and with the button that has
+   the focus, though the card is taller than the window. `focus` is where the launcher puts it for the
+   answer (player_ui_steam_op). */
+static bool steam_answer_in_view(int width, int height, const char *answer, NkUiId focus) {
+    NkUi *ui = NULL;
+    const NkUiScale scale = steam_scale(width, height);
+    const NkUiDrawList *draw = NULL;
+    bool shown;
+    g_steam_status = "";
+    (void)flow_case_layout(FLOW_PAGE_STEAM, width, height, &ui);
+    if (ui == NULL) return false;
+    g_flow_width = scale.logical_w;
+    g_flow_height = scale.logical_h;
+    for (int frame = 0; frame < 12; ++frame) {
+        if (frame == 0) nk_ui_focus(ui, PLAYER_UI_ID_STEAM_ADD);
+        if (frame == 6) {
+            g_steam_status = answer;
+            nk_ui_focus(ui, focus);
+        }
+        nk_ui_begin(ui, (double)frame / 60.0);
+        (void)draw_flow_case(ui, FLOW_PAGE_STEAM);
+        draw = end_frame(ui);
+    }
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    g_steam_status = NULL;
+    shown = text_drawn_whole(draw, FLOW_ID_STATUS, answer) &&
+            draw_shows_whole(draw, focus == PLAYER_UI_ID_STEAM_ADD ? "ADD TO STEAM" : "BACK", width, height);
+    nk_ui_destroy(ui);
+    return shown;
+}
+
+/* #5660: at larger text the answer stood below the card's visible part, and nothing seemed to happen.
+   MUTANT: draw the answer under the buttons -- it is below the card's lower edge at 150 %. */
+static void test_steam_answer_is_in_view(void) {
+    static const char added[] = "Added Synthetic Untested Fixture to Steam. Start Steam to find it in your "
+                                "library; no restart is needed. Steam had no list of non-Steam games yet, so "
+                                "there was nothing to back up.";
+    static const char running[] = "Steam is running, so nothing was changed: Steam rewrites its list of games "
+                                  "when it exits. Exit Steam (Steam menu, Exit), then choose Add to Steam "
+                                  "again. Nakagawa never closes Steam. No restart is needed after that: Steam "
+                                  "reads the shortcut when it starts.";
+    static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}};
+    static const int text_sizes[] = {100, 150};
+    const int saved = g_flow_text_size_pct;
+    for (int note = 0; note < 2; ++note) {
+        g_steam_achievements = note != 0;
+        for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+            g_flow_text_size_pct = text_sizes[t];
+            for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+                char message[160];
+                (void)snprintf(message, sizeof(message),
+                               "Add to Steam's answer comes into view at %d x %d, %d%% text%s", sizes[z].w,
+                               sizes[z].h, text_sizes[t], note ? ", with the achievements sentence" : "");
+                CHECK(steam_answer_in_view(sizes[z].w, sizes[z].h, added, PLAYER_UI_ID_STEAM_BACK),
+                      message);
+                CHECK(steam_answer_in_view(sizes[z].w, sizes[z].h, running, PLAYER_UI_ID_STEAM_ADD),
+                      message);
+            }
+        }
+    }
+    g_steam_achievements = false;
+
+    /* What the shortcut starts can be one long word: it breaks inside its box, and nothing is lost. */
+    g_steam_command = "nakagawa_player_with_a_very_long_program_name_that_a_user_gave_it_and_never_ends.exe "
+                      "--launch-title=TEST00005";
+    g_flow_text_size_pct = 150;
+    for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+        NkUi *ui = NULL;
+        const NkUiDrawList *draw = flow_case_layout(FLOW_PAGE_STEAM, sizes[z].w, sizes[z].h, &ui);
+        NkUiRect box;
+        const NkUiScale scale = steam_scale(sizes[z].w, sizes[z].h);
+        bool inside = ui != NULL && nk_ui_element_rect(ui, FLOW_ID_ROWS, &box) &&
+                      draw_words_are(draw, FLOW_ID_ITEMS + 1u, g_steam_command);
+        for (uint32_t i = 0u; inside && i < draw->ncmd; ++i) {
+            const NkUiDrawCmd *cmd = &draw->cmd[i];
+            if (cmd->kind == NK_UI_DRAW_TEXT && cmd->element_id == FLOW_ID_ITEMS + 1u)
+                inside = (float)cmd->bounds[2] <= (box.x + box.w) * scale.density + 0.5f;
+        }
+        CHECK(inside,
+              "a long program name stays inside Add to Steam's box, whole");
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    g_steam_command = NULL;
+    g_flow_text_size_pct = saved;
 }
 
 static PlayerUiAction activate_android_button(NkUiId id, const PlayerUiAndroidModel *model) {
@@ -24679,6 +24842,35 @@ static void test_achievements_card_and_sign_in(void) {
                   PLAYER_UI_ACTION_NONE,
           "an empty sign-in form's SIGN IN does nothing");
     g_ra_form_empty = false;
+    /* #5595: the signed-in row's button says what a press does, not the account's name, which
+       starts the sentence instead. */
+    CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE_SIGNED_IN, 1920, 1080, dump, sizeof(dump)) &&
+              strstr(dump, "\"RETROACHIEVEMENTS: SIGN OUT\"") != NULL &&
+              dump_says(dump, "Account: SampleAccount. Signed in."),
+          "a signed-in account's button says SIGN OUT, and its sentence names the account");
+    {
+        /* The question before unsent unlocks are thrown away: how many, and how to keep them. */
+        static const struct {
+            size_t unsent;
+            const char *says;
+        } counts[] = {
+            {3u, "3 unlocked achievements haven't been sent yet. If you sign out, they are lost. "
+                 "To keep them, stay signed in."},
+            {1u, "1 unlocked achievement hasn't been sent yet. If you sign out, it is lost. "
+                 "To keep it, stay signed in."},
+            {0u, "No unlocked achievements are waiting to be sent any more. You can sign out."}
+        };
+        for (size_t i = 0u; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+            g_ra_unsent = counts[i].unsent;
+            CHECK(flow_case_fits(FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT, 960, 540, dump,
+                                 sizeof(dump)) &&
+                      dump_says(dump, counts[i].says) &&
+                      strstr(dump, "\"STAY SIGNED IN\"") != NULL &&
+                      strstr(dump, "\"SIGN OUT\"") != NULL,
+                  "the sign-out question says how many unlocks are not sent yet");
+        }
+        g_ra_unsent = 3u;
+    }
     CHECK(flow_case_fits(FLOW_RA_PASSWORD, 960, 540, dump, sizeof(dump)) &&
               strstr(dump, "hunter2") == NULL && strstr(dump, "cret") == NULL &&
               strstr(dump, "\"**************|\"") != NULL &&
@@ -25170,6 +25362,7 @@ int main(int argc, char **argv) {
     test_update_page_linux_words();
     test_add_to_steam_dialog();
     test_find_artwork();
+    test_steam_answer_is_in_view();
     test_build_for_android_dialog();
     test_android_ready_card_deep_path_and_widths();
     test_title_shows_build_for_android();

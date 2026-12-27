@@ -774,6 +774,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN, /* VIEW_ACHIEVEMENTS_SIGN_IN */
     PLAYER_UI_SETTINGS_PAGE_STEAM_ART,  /* SteamGridDB's consent, key and switch (#2810): a page
                                            of VIEW_ONLINE_SETTINGS, not a view of its own */
+    PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_OUT, /* VIEW_ONLINE_SETTINGS while Sign out asks */
     PLAYER_UI_SETTINGS_PAGE_CHEAT_DB,
     PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM,
     PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC
@@ -869,7 +870,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_TOGGLE_DISCORD,       /* Settings > Online and developer (#2259) */
     PLAYER_UI_SETTINGS_TOGGLE_ACHIEVEMENTS,  /* RetroAchievements opt-in (#1316) */
     PLAYER_UI_SETTINGS_SIGN_IN_ACHIEVEMENTS,
-    PLAYER_UI_SETTINGS_SIGN_OUT_ACHIEVEMENTS,
+    PLAYER_UI_SETTINGS_SIGN_OUT_ACHIEVEMENTS, /* asks first while unlocks are not sent yet */
     PLAYER_UI_SETTINGS_TOGGLE_COVER_ART,     /* Settings > Online and developer (#2632) */
     PLAYER_UI_SETTINGS_REFRESH_COVER_ART,    /* Settings > Build tools and cache (#2632) */
     PLAYER_UI_SETTINGS_OPEN_STEAM_ART,       /* Steam artwork's page (#2810) */
@@ -906,6 +907,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_PASSWORD, /* its Password: the editor, masked */
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT,      /* its SIGN IN: the password is sent once */
     PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL, /* its CANCEL (and Back): the form is wiped */
+    PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_OUT_CONFIRM, /* the question's SIGN OUT */
+    PLAYER_UI_SETTINGS_ACHIEVEMENTS_STAY,        /* its STAY SIGNED IN (and Back) */
     PLAYER_UI_SETTINGS_TOGGLE_LOCAL_PLAY,        /* Local play (#4085): Off opens its card */
     PLAYER_UI_SETTINGS_LOCAL_PLAY_HOST_HERE,     /* its card's HOST HERE: the next own address */
     PLAYER_UI_SETTINGS_LOCAL_PLAY_JOIN,          /* its card's JOIN ANOTHER DEVICE: the editor */
@@ -1113,6 +1116,7 @@ typedef struct {
     const char *achievements_username;
     size_t achievements_password_chars;
     bool achievements_sign_in_pending;
+    size_t achievements_unsent;     /* the sign-out question: how many unlocks are not sent yet */
     /* Opt-in cover art (#2632): off by default, plus formatted cache size shown
        under Settings > Build tools and cache. */
     bool download_cover_art;
@@ -1838,6 +1842,8 @@ enum {
     PLAYER_UI_ID_SETTINGS_DOC_CREDITS = 0x45C1u,      /* notices: open bundled CREDITS.md */
     PLAYER_UI_ID_SETTINGS_PERFORMANCE = 0x45E2u,      /* Settings: opens Performance mode */
     PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE = 0x45E3u, /* that page's switch */
+    PLAYER_UI_ID_ACHIEVEMENTS_STAY = 0x45E5u,         /* RA's sign-out question: STAY SIGNED IN */
+    PLAYER_UI_ID_ACHIEVEMENTS_SIGN_OUT = 0x45E6u,     /* its SIGN OUT */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,
@@ -2177,6 +2183,7 @@ typedef struct {
     size_t chosen;              /* the account Add to Steam writes to */
     const char *command;        /* what the shortcut starts: "nakagawa_player.exe --launch-title=..." */
     bool portable;              /* the shortcut breaks if this folder moves */
+    bool achievements;          /* the game can have achievements here, with Play (#5660) */
     const char *blocked;        /* why nothing can be added, or NULL */
     const char *status;         /* what the last Add to Steam did, or NULL */
     PlayerUiNoteKind status_kind;

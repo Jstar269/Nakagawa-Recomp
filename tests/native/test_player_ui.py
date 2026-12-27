@@ -7289,6 +7289,9 @@ class NativePlayerUiTests(unittest.TestCase):
     ACHIEVEMENTS_PASSWORD = str(0x45B1)
     ACHIEVEMENTS_SIGN_IN = str(0x45B2)
     ACHIEVEMENTS_SIGN_IN_CANCEL = str(0x45B3)
+    ACHIEVEMENTS_ACCOUNT = str(0x455D)
+    ACHIEVEMENTS_STAY = str(0x45E5)
+    ACHIEVEMENTS_SIGN_OUT = str(0x45E6)
 
     def achievements_said(self, run: dict[str, object]) -> list[str]:
         """The RetroAchievements status lines a run showed. Nothing turns it on in the run, nor
@@ -7478,9 +7481,14 @@ class NativePlayerUiTests(unittest.TestCase):
                 ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
 
     def achievements_sign_in_from_files(self, answer: bytes | None,
-                                        final_url: str | None = None) -> dict[str, object]:
+                                        final_url: str | None = None,
+                                        then: tuple[str, ...] = (),
+                                        saved_unlocks: bytes | None = None,
+                                        award: bytes | None = None) -> dict[str, object]:
         """One run (#4760): the Achievements switch, AGREE, then the sign-in form filled in and
-        sent. The sign-in's answer is the file login2.json holding answer (no file when None);
+        sent, and the steps in then, if any, with saved_unlocks as the unlocks saved before it and
+        award as the server's answer to each (none: it does not answer).
+        The sign-in's answer is the file login2.json holding answer (no file when None);
         final_url, when given, is where the transport says the answer came from. The run sends
         one request, prints neither the password nor the token, and finds no token stored."""
         steps = self.achievements_switch_steps() + ("KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",
@@ -7488,17 +7496,21 @@ class NativePlayerUiTests(unittest.TestCase):
                              "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
                              "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
                              "WAIT_MS=100", "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200",
-                             "KEY_RETURN", "WAIT_MS=2000")
+                             "KEY_RETURN", "WAIT_MS=2000") + then
         with tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
             folder = Path(tmp)
             if answer is not None:
                 (folder / "login2.json").write_bytes(answer)
+            if award is not None:
+                (folder / "awardachievement.json").write_bytes(award)
             env = {"NK_UI_TEST_ACH_DIR": str(folder)}
             if final_url is not None:
                 env["NK_UI_TEST_ACH_FINAL_URL"] = final_url
-            run = self.next_ui_run("settings", steps, env_extra=env)
+            run = self.next_ui_run("settings", steps, env_extra=env, saved_unlocks=saved_unlocks)
         stdout = str(run["stdout"])
         requests = re.findall(r"\[PLAYER_UI_TEST\] ach_request (.*)", stdout)
+        if saved_unlocks is not None:
+            requests = [line for line in requests if self.ACH_SIGN_IN_REQUEST.fullmatch(line)]
         self.assertEqual(len(requests), 1, f"one sign-in sends one request: {requests}")
         self.assertRegex(requests[0], r"\A" + self.ACH_SIGN_IN_REQUEST.pattern + r"\Z",
                          "the sign-in's POST to the API host, only that host allowed, with the "
@@ -7618,6 +7630,101 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.achievements_statuses(again),
                          ["Sign in to connect.", "Signing in.", "Signed in.",
                           "RetroAchievements is off.", "Signing in.", "Signed in."])
+
+    @staticmethod
+    def saved_unlock_queue(account: str, achievements: tuple[int, ...]) -> bytes:
+        """unlock-queue.bin (nk_achievements.c ach_queue_encode) with these unlocks of account."""
+        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\n" + account.encode()).hexdigest()
+        return (b"NKRAQ001" + struct.pack("<II", 2, len(achievements)) + owner.encode() +
+                b"".join(b"0123456789abcdef" * 2 + struct.pack("<IQ", number, 1_780_000_000)
+                         for number in achievements))
+
+    def test_next_ui_achievements_sign_out_asks_while_unlocks_wait(self) -> None:
+        """#5595: with unlocks not sent yet, Sign out asks first. Its focus starts on STAY SIGNED
+        IN; that and Esc keep the account and the unlocks, and only the question's SIGN OUT
+        discards them. With nothing waiting, one press signs out.
+
+        Failing before: one press signed out and discarded them."""
+        to_account = (*(("KEY_DOWN", "WAIT_MS=40") * (8 + len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS))),
+                      "WAIT_MS=100")
+        press = ("KEY_RETURN", "WAIT_MS=200")
+        signed_in = ["Sign in to connect.", "Signing in.", "Signed in."]
+        run = self.achievements_sign_in_from_files(
+            self.ACH_LOGIN_OK, saved_unlocks=self.saved_unlock_queue("player_one", (11, 12)),
+            then=(*to_account, *press, *press, *press, "KEY_ESCAPE", "WAIT_MS=200",
+                  *press, "KEY_RIGHT", "WAIT_MS=100", *press))
+        trail = self.focus_trail(run)
+        at = trail.index(self.ACHIEVEMENTS_STAY) - 1
+        self.assertEqual(
+            trail[at:],
+            [self.ACHIEVEMENTS_ACCOUNT, self.ACHIEVEMENTS_STAY,
+             self.ACHIEVEMENTS_ACCOUNT, self.ACHIEVEMENTS_STAY,
+             self.ACHIEVEMENTS_ACCOUNT, self.ACHIEVEMENTS_STAY, self.ACHIEVEMENTS_SIGN_OUT,
+             self.ACHIEVEMENTS_ACCOUNT],
+            "STAY SIGNED IN, then Esc, go back to the account's row; the third time SIGN OUT")
+        self.assertEqual(self.achievements_statuses(run),
+                         [*signed_in, "Signed out. 2 unsent unlocks were discarded."])
+
+        plain = self.achievements_sign_in_from_files(self.ACH_LOGIN_OK, then=(*to_account, *press))
+        self.assertNotIn(self.ACHIEVEMENTS_STAY, self.focus_trail(plain))
+        self.assertEqual(self.achievements_statuses(plain), [*signed_in, "Signed out."])
+
+    def test_next_ui_unsent_unlocks_survive_every_way_out_but_sign_out(self) -> None:
+        """#5595: what the saved queue holds after each way out of Sign out's question, and after
+        the other way to stop, the Achievements switch. Only the question's SIGN OUT empties it.
+
+        Failing before: the press on the account's row had emptied it already, whatever came next.
+        The switch kept the unlocks before, too."""
+        def press(control: int | str) -> tuple[str, ...]:
+            return (f"MOUSE_ON={control}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
+                    "WAIT_MS=300")
+
+        asked = (*(("KEY_DOWN", "WAIT_MS=40") * (8 + len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS))), "WAIT_MS=100",
+                 "KEY_RETURN", "WAIT_MS=200")
+        waiting = self.saved_unlock_queue("player_one", (11, 12))
+        for way, steps, kept in (
+                ("Stay signed in", (*asked, *press(self.ACHIEVEMENTS_STAY)), True),
+                ("Escape", (*asked, "KEY_ESCAPE", "WAIT_MS=200"), True),
+                ("the mouse's Back button", (*asked, "MOUSE_X1_DOWN", "MOUSE_X1_UP", "WAIT_MS=200"),
+                 True),
+                ("the controller's B", (*asked, "PAD_EAST", "WAIT_MS=200"), True),
+                ("closing Nakagawa", asked, True),
+                ("the Achievements switch", (*(("KEY_DOWN", "WAIT_MS=40") *
+                                               (7 + len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS))),
+                                             "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"), True),
+                ("Sign out", (*asked, *press(self.ACHIEVEMENTS_SIGN_OUT)), False)):
+            with self.subTest(way=way):
+                run = self.achievements_sign_in_from_files(self.ACH_LOGIN_OK, then=steps,
+                                                           saved_unlocks=waiting)
+                self.assertEqual(self.ACHIEVEMENTS_STAY in self.focus_trail(run),
+                                 way != "the Achievements switch", "the question came first")
+                said = self.achievements_statuses(run)[-1]
+                if kept:
+                    self.assertEqual(run["unlock_queue"], waiting)
+                    self.assertNotIn("Signed out", said)
+                else:
+                    self.assertEqual(run["unlock_queue"],
+                                     b"NKRAQ001" + struct.pack("<II", 2, 0) + b"0" * 32)
+                    self.assertEqual(said, "Signed out. 2 unsent unlocks were discarded.")
+
+    def test_next_ui_sign_out_question_follows_the_unlocks_that_are_sent(self) -> None:
+        """#5595: unlocks go on being sent while Sign out's question is open, and it says how many are
+        left, not how many there were when it opened. The unlocks are of one number in many games, so
+        that the one answer the test's server has is right for each, and they are sent one by one."""
+        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\nplayer_one").hexdigest()
+        count = 256
+        waiting = (b"NKRAQ001" + struct.pack("<II", 2, count) + owner.encode() +
+                   b"".join(hashlib.md5(b"synthetic game %d" % game).hexdigest().encode() +
+                            struct.pack("<IQ", 5501, 1_780_000_000) for game in range(count)))
+        run = self.achievements_sign_in_from_files(
+            self.ACH_LOGIN_OK, saved_unlocks=waiting,
+            award=json.dumps({"Success": True, "AchievementID": 5501, "Score": 0, "SoftcoreScore": 5,
+                              "AchievementsRemaining": 1}).encode(),
+            then=(*(("KEY_DOWN", "WAIT_MS=20") * (8 + len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS))), "KEY_RETURN",
+                  "WAIT_MS=1000", "KEY_ESCAPE", "WAIT_MS=100"))
+        said = [int(left) for left in re.findall(r"sign_out_question unsent=(\d+)", str(run["stdout"]))]
+        self.assertGreater(len(said), 1, "the question's number changed while it was open")
+        self.assertEqual(said, sorted(said, reverse=True), "and only went down")
 
     # #1316: why a title earns nothing (player_state.c achievements_block_reason).
     # The page's notice heading says "No achievements this session"; the reason does not repeat it.
@@ -18226,6 +18333,29 @@ int main(int argc, char **argv) {
             self.assertIn("Nakagawa Recomp could not keep the game's log: ", dialog[0])
             self.assertIn(boxed_file.name, dialog[0])
             self.assertEqual((last.read_bytes(), prev.read_bytes()), before)
+
+    def test_command_line_launch_says_it_has_no_achievements(self) -> None:
+        """#5660: a Steam shortcut's --launch-title start loads no achievement set, so with
+        RetroAchievements on the player's log says so and what to do; with it off it says nothing,
+        and neither on a system where Play has no achievements (only Windows can keep the sign-in).
+        Failing before: neither the game nor the log said so."""
+        with tempfile.TemporaryDirectory(prefix=".cli-achievements-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            user_root, layout = self.command_line_fixture(scratch)
+            (user_root / "config").mkdir()
+            for enabled in (True, False):
+                with self.subTest(enabled=enabled):
+                    (user_root / "config" / "settings.json").write_text(json.dumps(
+                        {"schema_version": 2, "achievements_enabled": enabled}), encoding="utf-8")
+                    args, env = self.command_line_args(scratch, user_root, layout, "RUN", 0, 0,
+                                                       ["--launch-title=TEST00006"], False)
+                    run = subprocess.run(args, cwd=ROOT, env=env, capture_output=True, text=True,
+                                         timeout=120, check=False)
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertEqual(run.stderr.count(
+                        "[PLAYER] RetroAchievements is off for this game: a game started from Steam "
+                        "or the command line has no achievements yet. To earn them, start it with "
+                        "Play in Nakagawa."), int(enabled and sys.platform == "win32"), run.stderr)
 
     def test_command_line_headless_timeout_names_where_its_output_went(self) -> None:
         """#4201: a --headless-launch run without a frame checkpoint that has not ended inside
