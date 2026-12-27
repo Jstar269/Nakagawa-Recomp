@@ -2687,9 +2687,10 @@ def _prune_package_cache(cache_dir: Path, protected_entry: Path | None = None) -
 
 
 # The names a build gives the folders it works in: title_codegen_plan's build folder, Ace
-# inputs and package promotion, and _cache_aot_stage's copy, beside what they become.
+# inputs and package promotion, _cache_aot_stage's copy and the code Build for 3DS
+# generates (_n3ds_generated_code), beside what they become.
 _BUILD_WORK_FOLDER_RE = re.compile(
-    r"\.(?:build|ace)-.+|\.(?:package|[0-9a-f]{16})\.(?:staging|backup|new)-.+")
+    r"\.(?:build|ace|n3ds-codegen)-.+|\.(?:package|[0-9a-f]{16})\.(?:staging|backup|new)-.+")
 
 
 def _remove_folder_tree(folder: Path) -> None:
@@ -4798,6 +4799,7 @@ def _cache_aot_stage(
     game_name: str,
     *,
     planner_accepted: bool,
+    needed: bool = False,
 ) -> Path | None:
     """Keep this build's generated code in the per-user stage cache for later rebuilds.
 
@@ -4805,7 +4807,9 @@ def _cache_aot_stage(
     ACCEPTED``) and it still passes its own record; it is never re-signed. Otherwise it
     is replaced by the generated code this build just compiled, recorded once, as the
     planner records a stage. Returns the stage, or None when there is none to keep (the
-    build still succeeds; a later rebuild generates the code again).
+    build still succeeds; a later rebuild generates the code again). A caller that has the
+    code nowhere else passes ``needed``: a stage folder another program keeps in use then
+    stops the build as PACKAGE_FOLDER_LOCKED.
     """
     from title_codegen_plan import _aot_required_outputs, _is_aot_output
 
@@ -4848,6 +4852,8 @@ def _cache_aot_stage(
     except BaseException as exc:
         shutil.rmtree(temporary, ignore_errors=True)
         if isinstance(exc, package_cache.FolderInUseError):
+            if needed:
+                raise PackageBuildError(f"PACKAGE_FOLDER_LOCKED: {exc}") from exc
             # The copy only makes a later rebuild faster: the finished build goes on without it.
             print("AOT_STAGE_NOT_CACHED: another program kept the generated code's folder in use, "
                   f"so a later rebuild generates it again ({exc.__cause__})")
@@ -5352,7 +5358,7 @@ def _n3ds_generated_code(st: Any, build_environment: dict[str, str]) -> tuple[in
             return rc, stage_dir
         kept = _cache_aot_stage(
             generated, _package_build_output_paths(generated), stage_dir, dict(cache_key),
-            st.title_input_identity, game, planner_accepted=False)
+            st.title_input_identity, game, planner_accepted=False, needed=True)
     if kept is None:
         raise PackageBuildError("The build did not write every generated-code file.")
     return 0, kept

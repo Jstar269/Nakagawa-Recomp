@@ -4009,6 +4009,8 @@ int main(int argc, char **argv) {
             f"cache/packages/{disc_id}/aot-stages/.ace-abcd1234",
             f"cache/packages/{disc_id}/aot-stages/.{entry}.staging-abcd1234",
             f"cache/packages/{disc_id}/aot-stages/.{entry}.new-abcd1234",
+            # Build for 3DS generates its code here (_n3ds_generated_code).
+            f"cache/packages/{disc_id}/aot-stages/.n3ds-codegen-abcd1234",
             f"cache/packages/{disc_id}/entries/{entry}/.build-package-abcd1234",
             f"cache/packages/{disc_id}/entries/{entry}/.ace-abcd1234",
             f"cache/packages/{disc_id}/entries/{entry}/.package.staging-abcd1234",

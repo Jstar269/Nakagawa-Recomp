@@ -3070,6 +3070,45 @@ class PackageCacheTests(unittest.TestCase):
         for name in ("synthetic.exe", "synthetic_image.bin", "synthetic_recomp_stubs.txt"):
             self.assertTrue((package_dir / name).is_file(), name)
 
+    def test_a_stage_another_program_holds_stops_a_3ds_build_with_that_reason(self) -> None:
+        """#5694 and Build for 3DS: that route has its generated code nowhere but in the stage,
+        so it stops there, and it says that another program had the folder in use."""
+        package_dir, key, _cache = self._runtime_v3_package("held-3ds-stage")
+        stage_dir = package_cache.aot_stage_root(self.root / "cache", key)
+        real_replace = os.replace
+
+        def replace(source, target) -> None:
+            if Path(target) == stage_dir:
+                tries.append(target)
+                raise PermissionError(13, "Access is denied")
+            real_replace(source, target)
+
+        def generate(_state, generated: Path, _environment) -> int:
+            shutil.copytree(package_dir, generated)
+            self._write_build_outputs(generated)
+            return 0
+
+        tries: list[object] = []
+        state = types.SimpleNamespace(
+            manifest={"game_name": "synthetic"}, manifest_cache_path=None, actual_hash="2" * 64,
+            module_dir=None, cached_header=None, title_input_identity=self.identity,
+            cache_dir=self.root / "cache", user_root=self.root, reporter=mock.Mock(),
+        )
+        with (
+            mock.patch.object(nk_cli, "_current_package_cache_key", return_value=key),
+            mock.patch.object(nk_cli, "_generate_aot_stage", side_effect=generate),
+            mock.patch.object(package_cache, "FOLDER_RENAME_RETRY_DELAYS_S", (0.0, 0.0)),
+            mock.patch.object(package_cache.os, "replace", side_effect=replace),
+            contextlib.redirect_stdout(io.StringIO()),
+            self.assertRaises(nk_cli.PackageBuildError) as stopped,
+        ):
+            nk_cli._n3ds_generated_code(state, {})
+        self.assertEqual(len(tries), 3)
+        self.assertIn("PACKAGE_FOLDER_LOCKED: ", str(stopped.exception))
+        self.assertIn("Wait a moment, then build again.", str(stopped.exception))
+        self.assertNotIn("did not write every generated-code file", str(stopped.exception))
+        self.assertEqual(list(stage_dir.parent.iterdir()), [], "nothing half-made stays")
+
     def test_damaged_or_refused_stage_is_replaced_never_re_signed(self) -> None:
         for planner_accepted in (True, False):
             with self.subTest(planner_accepted=planner_accepted):
