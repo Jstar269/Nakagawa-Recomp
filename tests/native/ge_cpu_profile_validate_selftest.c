@@ -696,10 +696,10 @@ static void test_ge_texture_mip_levels(void) {
     printf("MIP cases=%u (software rasterizer)\n", (unsigned)(sizeof cases / sizeof cases[0]));
 }
 
-/* The depth-surface span is cached per (base, stride) because every CPU VRAM access asks for it
- * (#1296). Six surfaces cycled through a smaller cache must keep returning their own bounds, each
- * the exact XOR image of the surface's even addresses (widened by at most one byte per end), and an
- * unsupported stride must stay refused after a cached success for the same base. */
+/* The span of a depth surface depends only on (base, stride) (#1296, #4664). Six surfaces asked for
+ * in turn must each return their own bounds, the exact XOR image of the surface's even addresses
+ * (widened by at most one byte per end), and an unsupported stride must be refused after a success
+ * for the same base. */
 static void test_ge_zbuf_span_bounds_cache(void) {
     static const struct { uint32_t base, stride; } surfaces[] = {
         { 0x040CE000u, 512u }, { 0x04088000u, 480u }, { 0x04000000u, 512u },
@@ -716,9 +716,9 @@ static void test_ge_zbuf_span_bounds_cache(void) {
         }
         uint32_t first = 0u, end = 0u;
         expect(ge_zbuf_guest_span_bounds(surfaces[i].base, surfaces[i].stride, &first, &end),
-               "zbuf_span_cache", "a supported depth surface had no span");
+               "zbuf_span", "a supported depth surface had no span");
         expect(first <= lo && lo - first <= 1u && end >= hi + 2u && end - (hi + 2u) <= 1u,
-               "zbuf_span_cache", "the span is not the XOR image of the surface");
+               "zbuf_span", "the span is not the XOR image of the surface");
         want_first[i] = first;
         want_end[i] = end;
     }
@@ -727,11 +727,11 @@ static void test_ge_zbuf_span_bounds_cache(void) {
             unsigned i = (k * 5u + round) % N;
             uint32_t first = 0u, end = 0u;
             int ok = ge_zbuf_guest_span_bounds(surfaces[i].base, surfaces[i].stride, &first, &end);
-            expect(ok && first == want_first[i] && end == want_end[i], "zbuf_span_cache",
+            expect(ok && first == want_first[i] && end == want_end[i], "zbuf_span",
                    "a repeated query returned another surface's span");
             uint32_t ignored_first, ignored_end;
             expect(!ge_zbuf_guest_span_bounds(surfaces[i].base, 513u, &ignored_first, &ignored_end),
-                   "zbuf_span_cache", "a stride above 512 was accepted after a cached query");
+                   "zbuf_span", "a stride above 512 was accepted after a query for the same base");
         }
     }
 }
@@ -1135,6 +1135,46 @@ static void test_ge_zbuf_installed_span(void) {
            "external adoption kept the old owner's span");
     expect(MEM_R16(a + 0x00200000u) == 0x9AC0u && !g_sr_vram_read_pending, scenario,
            "the adopted depth layout did not publish the linear depth data");
+}
+
+/* ge.c loads and writes back a depth surface in runs of up to 32 pixels (ge_zbuf_copy_row). Every pixel
+ * must still be the word at its own address under the XOR, also where a row or the surface starts
+ * inside a 64-byte block and where the stride is no multiple of 32, and no other byte may change. */
+static void test_ge_zbuf_row_runs(void) {
+    const char *scenario = "zbuf_row_runs";
+    static const struct { uint32_t base, stride; } surfaces[] = {
+        { 0x04060000u, 512u }, { 0x04060010u, 512u }, { 0x04060030u, 500u }, { 0x04060020u, 33u }, { 0x04062000u, 1u },
+    };
+    static const uint16_t seed_depth[272u * 512u];
+    static uint8_t want[0x48000u];
+    const uint32_t lo = 0x04060000u;
+    for (unsigned i = 0; i < sizeof surfaces / sizeof surfaces[0]; i++) {
+        const uint32_t base = surfaces[i].base, stride = surfaces[i].stride;
+        const GeState seed = { .zbp = base, .zbw = stride };
+        ge_replay_restore(&seed, seed_depth);
+        uint32_t word = 0x9E3779B9u;
+        for (uint32_t a = 0; a < sizeof want; a++) {
+            word = word * 1664525u + 1013904223u;
+            want[a] = (uint8_t)(word >> 24);
+        }
+        memcpy(SR_HOST(lo), want, sizeof want);
+        uint16_t *depth = ge_zbuf_ptr();
+        expect(depth != NULL, scenario, "the surface was refused");
+        if (!depth) return;
+        uint32_t wrong = 0;
+        for (uint32_t p = 0; p < stride * 272u; p++) {
+            const uint32_t at = ((base + 2u * p) ^ 0x2040u) - lo;
+            uint16_t value;
+            memcpy(&value, want + at, sizeof value);
+            wrong += depth[p] != value;
+            depth[p] = value = (uint16_t)(p * 40503u + i);
+            memcpy(want + at, &value, sizeof value);
+        }
+        expect(wrong == 0u, scenario, "a pixel was not loaded from its own address");
+        ge_zbuf_note_external_write();
+        expect(ge_zbuf_materialize_current() && memcmp(SR_HOST(lo), want, sizeof want) == 0, scenario,
+               "the write-back did not put each pixel at its own address, or changed another byte");
+    }
 }
 
 /* Immediate-mode vertices arrive as VSCX/VSCY/VSCZ/VTCS/VTCT/VTCQ/VCV/VFC/VSCV
@@ -1661,7 +1701,12 @@ static void build_wide_list(int flags) {
     W(0x12, transform);
     if (flags & WF_CAPTURE) {
         /* Corners off the 1/16 grid (guest x about -50.3, 39.6, 520.4 and -10.3), so the
-         * 28.4 snap before the wing shift is visible in what the wing hook receives. */
+         * 28.4 snap before the wing shift is visible in what the wing hook receives. With w 1 the
+         * projection puts them on that grid (#5832), so w is 2 here. */
+        float half[16];
+        for (int i = 0; i < 16; i++) half[i] = 2.0f * ident44[i];
+        half[10] = 1.0f;
+        wide_matrix(0x3E, half, 16);
         at = s_wide_vc;
         wide_vtx(WIDE_QUAD, -1.2095833f, 0.5f); wide_vtx(WIDE_QUAD, -0.835f, 0.5f);
         wide_vtx(WIDE_QUAD, -1.2095833f, -0.5f);
@@ -1740,7 +1785,7 @@ static size_t wide_check_canvas(const char *name, int wing, int flags, const uin
     const uint32_t d = (uint32_t)wing;
     if (!(flags & WF_FADE)) {
         static const struct { int gx, y, shape; } spots[] = {
-            { -40, 10, 0 }, { -12, 45, 2 }, { -1, 60, 3 }, { 520, 215, 4 }, { 491, 250, 6 }, { 480, 263, 7 },
+            { -40, 10, 0 }, { -11, 45, 2 }, { -1, 60, 3 }, { 520, 215, 4 }, { 491, 250, 6 }, { 480, 263, 7 },
         };
         for (size_t i = 0; i < sizeof spots / sizeof spots[0]; i++) {
             const uint32_t x = (uint32_t)(spots[i].gx < 0 ? spots[i].gx + wing : spots[i].gx - 480 + wing);
@@ -1752,9 +1797,9 @@ static size_t wide_check_canvas(const char *name, int wing, int flags, const uin
                 bad++;
             }
         }
-        /* The sprite from -11.25 covers guest column -12, not -13 (floor, not truncation). */
-        if (d >= 13u && !((c[45u * GE_WIDE_CANVAS_W + d - 13u] ^ k_wide_shapes[2].c1) & 0x00FFFFFFu)) {
-            fprintf(stderr, "wide_fill: %s sprite reaches guest column -13\n", name);
+        /* The sprite from -11.25 covers guest column -11, whose centre is inside it, not -12. */
+        if (d >= 12u && !((c[45u * GE_WIDE_CANVAS_W + d - 12u] ^ k_wide_shapes[2].c1) & 0x00FFFFFFu)) {
+            fprintf(stderr, "wide_fill: %s sprite reaches guest column -12\n", name);
             bad++;
         }
     }
@@ -1833,8 +1878,8 @@ static void test_ge_wide_capture(uint8_t *vram) {
     expect(off_grid, "wide_fill", "the capture list has corners off the 28.4 grid");
     expect(s_cap_cols[2][0] == 0 && s_cap_cols[2][1] == d - 1, "wide_fill", "the sprite reaches the left wing");
     for (int i = 0; i < 2; i++)
-        expect(s_cap_wing[2][i].x == floorf(s_cap_auth[2][i].x) + (float)d, "wide_fill",
-               "a transform sprite's corners are floored, then shifted");
+        expect(s_cap_wing[2][i].x == floorf(s_cap_auth[2][i].x * 16.0f + 0.375f) / 16.0f + (float)d, "wide_fill",
+               "a transform sprite's corners are snapped to 28.4, then shifted");
     ge_wide_set_wing(0);
 }
 
@@ -1987,6 +2032,390 @@ static void test_ge_wide_fill(void) {
     test_ge_wide_capture(on);
     free(off);
     free(on);
+}
+
+/* A whole-screen effect drawn in strips (#5870). Each case draws WIDE_BG over the screen, then its
+ * strips. A case with colours must leave each wing as one sprite over the whole screen in that colour
+ * leaves it, blended once; a case with none must leave both wings as the background clear did, or,
+ * where the frame was shown between two strips (SM_SHOWN), black: a new frame has begun. */
+#define STRIP_C 0x80c08040u   /* half transparent, so an effect drawn twice shows */
+enum { SM_CLEAR = 1, SM_SHORT = 2, SM_ADD = 4, SM_THEN = 8, SM_TEX = 16, SM_MASK = 32, SM_TRI = 64, SM_XFORM = 128, SM_SHOWN = 256 };
+typedef struct { float x0, x1; int s0, s1; uint32_t c; int mode; } WideStrip;   /* s0..s1: its clip columns */
+typedef struct { const char *name; uint32_t left, right; int n; WideStrip s[8]; } WideStripCase;
+static const WideStripCase k_wide_strip_cases[] = {
+    { "eight strips, each with its own clip area",
+      STRIP_C, STRIP_C, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "a whole-screen sprite through eight clip areas",
+      STRIP_C, STRIP_C, 8, {
+      { 0.0f, 480.0f, 0, 63, STRIP_C, 0 },
+      { 0.0f, 480.0f, 64, 127, STRIP_C, 0 },
+      { 0.0f, 480.0f, 128, 191, STRIP_C, 0 },
+      { 0.0f, 480.0f, 192, 255, STRIP_C, 0 },
+      { 0.0f, 480.0f, 256, 319, STRIP_C, 0 },
+      { 0.0f, 480.0f, 320, 383, STRIP_C, 0 },
+      { 0.0f, 480.0f, 384, 447, STRIP_C, 0 },
+      { 0.0f, 480.0f, 448, 479, STRIP_C, 0 } } },
+    { "eight strips under the screen's clip area",
+      STRIP_C, STRIP_C, 8, {
+      { 0.0f, 64.0f, 0, 479, STRIP_C, 0 },
+      { 64.0f, 128.0f, 0, 479, STRIP_C, 0 },
+      { 128.0f, 192.0f, 0, 479, STRIP_C, 0 },
+      { 192.0f, 256.0f, 0, 479, STRIP_C, 0 },
+      { 256.0f, 320.0f, 0, 479, STRIP_C, 0 },
+      { 320.0f, 384.0f, 0, 479, STRIP_C, 0 },
+      { 384.0f, 448.0f, 0, 479, STRIP_C, 0 },
+      { 448.0f, 512.0f, 0, 479, STRIP_C, 0 } } },
+    { "eight strips from right to left",
+      STRIP_C, STRIP_C, 8, {
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 } } },
+    { "a gradient of eight strips",
+      0x8010e040u, 0x80b83840u, 8, {
+      { 0.0f, 64.0f, 0, 63, 0x8010e040u, 0 },
+      { 64.0f, 128.0f, 64, 127, 0x8028c840u, 0 },
+      { 128.0f, 192.0f, 128, 191, 0x8040b040u, 0 },
+      { 192.0f, 256.0f, 192, 255, 0x80589840u, 0 },
+      { 256.0f, 320.0f, 256, 319, 0x80708040u, 0 },
+      { 320.0f, 384.0f, 320, 383, 0x80886840u, 0 },
+      { 384.0f, 448.0f, 384, 447, 0x80a05040u, 0 },
+      { 448.0f, 512.0f, 448, 479, 0x80b83840u, 0 } } },
+    { "eight clear-mode strips, each with its own clip area",
+      STRIP_C, STRIP_C, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, SM_CLEAR },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, SM_CLEAR },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, SM_CLEAR },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_CLEAR },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_CLEAR },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_CLEAR },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_CLEAR },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_CLEAR } } },
+    { "one sprite from half a pixel",
+      STRIP_C, STRIP_C, 1, {
+      { 0.5f, 480.0f, 0, 479, STRIP_C, 0 } } },
+    { "one sprite that ends in the last pixel's far half",
+      STRIP_C, STRIP_C, 1, {
+      { 0.0f, 479.75f, 0, 479, STRIP_C, 0 } } },
+    { "one sprite that starts past the first pixel's centre",
+      0u, 0u, 1, {
+      { 0.75f, 480.0f, 0, 479, STRIP_C, 0 } } },
+    { "a menu's clip area",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 100, 163, STRIP_C, SM_SHORT } } },
+    { "a panel over the left edge, full height",
+      0u, 0u, 1, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 } } },
+    { "one half of a split screen",
+      0u, 0u, 1, {
+      { 0.0f, 480.0f, 0, 239, STRIP_C, 0 } } },
+    { "strips that stop before the right edge",
+      0u, 0u, 7, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 } } },
+    { "strips with a gap of one pixel",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 193.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "strips that are not full height",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, SM_SHORT },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, SM_SHORT },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, SM_SHORT },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_SHORT },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_SHORT },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_SHORT },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_SHORT },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_SHORT } } },
+    { "strips whose blend changes half way",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_ADD },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_ADD },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_ADD },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_ADD } } },
+    { "strips with another sprite in between",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_THEN },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "strips whose colour mask changes half way",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, 0 },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_MASK },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_MASK },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_MASK },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_MASK } } },
+    { "strips with a triangle in between",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_TRI },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "strips with a transform-mode sprite in between",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_XFORM },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "strips with a shown frame in between",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, 0 },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, 0 },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, 0 },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_SHOWN },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, 0 },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, 0 },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, 0 },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, 0 } } },
+    { "textured strips",
+      0u, 0u, 8, {
+      { 0.0f, 64.0f, 0, 63, STRIP_C, SM_TEX },
+      { 64.0f, 128.0f, 64, 127, STRIP_C, SM_TEX },
+      { 128.0f, 192.0f, 128, 191, STRIP_C, SM_TEX },
+      { 192.0f, 256.0f, 192, 255, STRIP_C, SM_TEX },
+      { 256.0f, 320.0f, 256, 319, STRIP_C, SM_TEX },
+      { 320.0f, 384.0f, 320, 383, STRIP_C, SM_TEX },
+      { 384.0f, 448.0f, 384, 447, STRIP_C, SM_TEX },
+      { 448.0f, 512.0f, 448, 479, STRIP_C, SM_TEX } } },
+};
+#define WIDE_NSTRIPS (sizeof k_wide_strip_cases / sizeof k_wide_strip_cases[0])
+
+/* Run the strips with wing width `wing`; copy guest VRAM and, with Fill on, the canvas. */
+static void run_wide_strips(int wing, const WideStrip *s, int n, uint8_t *vram, uint32_t *canvas) {
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float ident44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const uint32_t through = (7u << 2) | (3u << 7) | (1u << 23);   /* 8888 colour, float position, through */
+    memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
+    ge_wide_set_wing(0);   /* no canvas is left from the last run */
+    expect(ge_wide_set_wing(wing) == wing, "wide_strips", "the wing width is taken as given");
+    ge_wide_note_display(WIDE_FB);
+    s_pc = LIST_WIDE;
+    s_wide_vc = WIDE_VERTS;
+    W(0x10, 0x080000u);
+    W(0x13, 0u);
+    W(0x9C, WIDE_FB & 0x00FFFFFFu);
+    W(0x9D, 512u);
+    W(0xD2, 3u);
+    W(0x15, 0u);
+    W(0x16, (271u << 10) | 479u);
+    W(0xD4, 0u);
+    W(0xD5, (271u << 10) | 479u);
+    W(0xD6, 0u);
+    W(0xD7, 0xFFFFu);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);   /* every unit off */
+    W(0x50, 0u);
+    W(0xE8, 0u);
+    W(0xE9, 0u);
+    wide_matrix(0x3A, ident43, 12);                             /* SM_XFORM's: clip space is the screen */
+    wide_matrix(0x3C, ident43, 12);
+    wide_matrix(0x3E, ident44, 16);
+    W(0x42, f24(240.0f)); W(0x43, f24(-136.0f)); W(0x44, f24(-32000.0f));
+    W(0x45, f24(2048.0f)); W(0x46, f24(2048.0f)); W(0x47, f24(32767.5f));
+    W(0x4C, (2048u - 240u) << 4);
+    W(0x4D, (2048u - 136u) << 4);
+    W(0x12, through);
+    uint32_t at = s_wide_vc;
+    wide_vtx(WIDE_BG, 0.0f, 0.0f);
+    wide_vtx(WIDE_BG, 480.0f, 272.0f);
+    W(0xD3, 0x301u);
+    W(0x01, at & 0x00FFFFFFu);
+    W(0x04, (6u << 16) | 2u);
+    for (int i = 0; i < n; i++) {
+        W(0xE8, (s[i].mode & SM_MASK) ? 0x0000FFu : 0u);        /* red stays as it is */
+        W(0xD3, (s[i].mode & SM_CLEAR) ? 0x301u : 0u);
+        W(0x21, 1u);
+        W(0xDF, (s[i].mode & SM_ADD) ? 0xA2u : 0x32u);          /* source alpha, then 1 - alpha or FIX */
+        W(0x1E, (s[i].mode & SM_TEX) ? 1u : 0u);
+        W(0xD4, (uint32_t)s[i].s0);
+        W(0xD5, ((s[i].mode & SM_SHORT) ? 200u << 10 : 271u << 10) | (uint32_t)s[i].s1);
+        at = s_wide_vc;
+        wide_vtx(s[i].c, s[i].x0, 0.0f);
+        wide_vtx(s[i].c, s[i].x1, 272.0f);
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, (6u << 16) | 2u);
+        if (s[i].mode & SM_THEN) {
+            at = s_wide_vc;
+            wide_vtx(WIDE_BAR, 200.0f, 100.0f);
+            wide_vtx(WIDE_BAR, 210.0f, 110.0f);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (6u << 16) | 2u);
+        }
+        if (s[i].mode & SM_TRI) {
+            at = s_wide_vc;
+            wide_vtx(WIDE_BAR, 200.0f, 100.0f);
+            wide_vtx(WIDE_BAR, 210.0f, 100.0f);
+            wide_vtx(WIDE_BAR, 200.0f, 110.0f);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (3u << 16) | 3u);
+        }
+        if (s[i].mode & SM_XFORM) {
+            at = s_wide_vc;
+            wide_vtx(WIDE_BAR, (200.0f - 240.0f) / 240.0f, (136.0f - 100.0f) / 136.0f);
+            wide_vtx(WIDE_BAR, (210.0f - 240.0f) / 240.0f, (136.0f - 110.0f) / 136.0f);
+            W(0x12, through & ~(1u << 23));
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (6u << 16) | 2u);
+            W(0x12, through);
+        }
+        if (s[i].mode & SM_SHOWN) {                             /* the rest is the next frame, in the same buffer */
+            W(0x0F, 0u);
+            W(0x0C, 0u);
+            expect(ge_run_list(LIST_WIDE, 0) == 0, "wide_strips", "list did not reach END");
+            ge_wide_shown(WIDE_FB);
+            s_pc = LIST_WIDE;
+        }
+    }
+    W(0xE8, 0u);
+    W(0xD3, 0u);
+    W(0x21, 0u);
+    W(0x1E, 0u);
+    W(0x0F, 0u);
+    W(0x0C, 0u);
+    expect(ge_run_list(LIST_WIDE, 0) == 0, "wide_strips", "list did not reach END");
+    memcpy(vram, SR_HOST(WIDE_VRAM), WIDE_VRAM_SIZE);
+    const uint32_t *c = ge_wide_canvas(WIDE_FB, NULL);
+    expect((c != NULL) == (wing != 0), "wide_strips", "Fill on draws the canvas, Fill off makes none");
+    if (c && canvas) memcpy(canvas, c, (size_t)GE_WIDE_CANVAS_W * 272u * 4u);
+}
+
+static void test_ge_wide_strips(void) {
+    const size_t px = (size_t)GE_WIDE_CANVAS_W * 272u;
+    uint8_t *off = (uint8_t *)malloc(WIDE_VRAM_SIZE), *on = (uint8_t *)malloc(WIDE_VRAM_SIZE);
+    uint32_t *got = (uint32_t *)malloc(px * 4u), *want[2] = { (uint32_t *)malloc(px * 4u), (uint32_t *)malloc(px * 4u) };
+    for (size_t k = 0; off && on && got && want[0] && want[1] && k < WIDE_NSTRIPS; k++) {
+        const WideStripCase *c = &k_wide_strip_cases[k];
+        for (int side = 0; side < 2; side++) {   /* one sprite over the screen, or the background alone */
+            const uint32_t colour = side ? c->right : c->left;
+            const WideStrip one = { 0.0f, 480.0f, 0, 479, colour, c->s[0].mode };
+            run_wide_strips(WIDE_D, &one, colour ? 1 : 0, on, want[side]);
+            if (c->s[3].mode & SM_SHOWN) memset(want[side], 0, px * 4u);
+        }
+        run_wide_strips(0, c->s, c->n, off, NULL);
+        run_wide_strips(WIDE_D, c->s, c->n, on, got);
+        expect(memcmp(off, on, WIDE_VRAM_SIZE) == 0, "wide_strips", "Fill leaves guest VRAM unchanged");
+        size_t bad = 0;
+        for (size_t i = 0; i < px; i++) {
+            const size_t x = i % GE_WIDE_CANVAS_W;
+            const uint32_t w = want[x >= WIDE_D][i];
+            if (got[i] == w) continue;
+            if (!bad++) fprintf(stderr, "wide_strips: %s: canvas (%zu,%zu) = %08x, want %08x\n", c->name, x,
+                                i / GE_WIDE_CANVAS_W, (unsigned)got[i], (unsigned)w);
+        }
+        expect(bad == 0, "wide_strips", c->name);
+    }
+    expect(off && on && got && want[0] && want[1], "wide_strips", "no memory");
+    ge_wide_set_wing(0);
+    free(off); free(on); free(got); free(want[0]); free(want[1]);
+}
+
+/* A textured transform-mode sprite with corners off the pixel grid (#5938): it covers the pixel
+ * centres inside its corners and samples there, on both sides of the screen's left and top edge,
+ * the rule a through-mode sprite follows (ge_sprite_axis). From -0.5 to 20 with one texel per pixel
+ * and texel 0.25 at the corner, pixel k samples texel k + 1. The texel is not measured on a PSP; which
+ * pixels are covered is, for w 1 as here (PSP-GE-FAMILY-003, #5832), and by that rule these corners
+ * cover the same ones. */
+static void test_ge_sprite_transform_corners(void) {
+    enum { N = 32 };
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float ident44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const uint32_t tex = WIDE_VERTS + 0x1000u;
+    for (uint32_t i = 0; i < N * N; i++) MEM_W32(tex + 4u * i, 0xFF000000u | ((i / N) << 8) | (i % N));
+    memset(SR_HOST(WIDE_VRAM), 0, WIDE_VRAM_SIZE);
+    const float lo = -0.5f, hi = 20.0f;
+    const float v[2][5] = {
+        { 0.25f / N, 0.25f / N, (lo - 240.0f) / 240.0f, (136.0f - lo) / 136.0f, 0.0f },
+        { 20.75f / N, 20.75f / N, (hi - 240.0f) / 240.0f, (136.0f - hi) / 136.0f, 0.0f },
+    };
+    memcpy(SR_HOST(WIDE_VERTS), v, sizeof v);
+    s_pc = LIST_WIDE;
+    W(0x10, 0x080000u);
+    W(0x13, 0u);
+    W(0x9C, WIDE_FB & 0x00FFFFFFu);
+    W(0x9D, 512u);
+    W(0xD2, 3u);
+    W(0xD3, 0u);
+    W(0x15, 0u);
+    W(0x16, (271u << 10) | 479u);
+    W(0xD4, 0u);
+    W(0xD5, (271u << 10) | 479u);
+    W(0xD6, 0u);
+    W(0xD7, 0xFFFFu);
+    for (uint32_t cmd = 0x17; cmd <= 0x28; cmd++) W(cmd, 0u);   /* every unit off */
+    W(0xE8, 0u);
+    W(0xE9, 0u);
+    wide_matrix(0x3A, ident43, 12);
+    wide_matrix(0x3C, ident43, 12);
+    wide_matrix(0x3E, ident44, 16);
+    W(0x42, f24(240.0f)); W(0x43, f24(-136.0f)); W(0x44, f24(-32000.0f));
+    W(0x45, f24(2048.0f)); W(0x46, f24(2048.0f)); W(0x47, f24(32767.5f));
+    W(0x4C, (2048u - 240u) << 4);
+    W(0x4D, (2048u - 136u) << 4);
+    W(0x48, f24(1.0f)); W(0x49, f24(1.0f)); W(0x4A, 0u); W(0x4B, 0u);
+    W(0xA0, tex & 0x00FFFFFFu);
+    W(0xA8, ((tex >> 8) & 0x00FF0000u) | (uint32_t)N);
+    W(0xB8, (5u << 8) | 5u);
+    W(0xC0, 0u); W(0xC2, 0u); W(0xC3, 3u); W(0xC6, 0u); W(0xC7, 0u); W(0xC8, 0u);
+    W(0xC9, 3u | 0x100u);                       /* replace, RGBA */
+    W(0x1E, 1u);
+    W(0x12, 3u | (3u << 7));                    /* float UV and position, transform mode */
+    prim(6u, 2u, WIDE_VERTS);
+    W(0x1E, 0u);
+    W(0x0F, 0u);
+    W(0x0C, 0u);
+    expect(ge_run_list(LIST_WIDE, 0) == 0, "sprite_transform_corners", "list did not reach END");
+    unsigned bad = 0;
+    for (uint32_t y = 0; y < 24u; y++)
+        for (uint32_t x = 0; x < 24u; x++) {
+            const uint32_t got = MEM_R32(WIDE_FB + (y * 512u + x) * 4u);   /* alpha is the stencil: kept, 0 */
+            const uint32_t want = x < 20u && y < 20u ? ((y + 1u) << 8) | (x + 1u) : 0u;
+            if (got != want && !bad++)
+                fprintf(stderr, "sprite_transform_corners: (%u,%u) = %08x, want %08x\n", (unsigned)x, (unsigned)y,
+                        (unsigned)got, (unsigned)want);
+        }
+    expect(bad == 0, "sprite_transform_corners", "a sprite from -0.5 to 20 samples each pixel at its centre");
 }
 
 /* An RGB-only clear (#3492) that touches the screen's left edge, 32 pixels wide and 16 rows
@@ -2266,6 +2695,277 @@ static void test_ge_raster_stride_bounds(void) {
     W(0xD3, 0u);
     rsb_end("raster_stride_depth_clear");
     rsb_check_depth("raster_stride_depth_clear", 256u, rsb_want_scissored_clear);
+}
+
+/* Where the corners of triangles and sprites go (#5832; the rule is in ge_shared.h). The 48 cells of the
+ * probe case ge-corner-grid, PSP-GE-FAMILY-003, with the count of pixels a PSP-3000 lit in each. A cell
+ * draws 16 rectangles in a 64x32 window. One edge of rectangle i lies (i - 8) / 64 of a pixel past a
+ * pixel's centre, the other three on whole pixels, so the count gives the first i whose pixel by that
+ * edge changes, and with it the whole picture. arg: bit 0 through mode, bit 1 sprites, bit 2 the top or
+ * bottom edge instead of the left or right one, bit 3 the far side of the viewport's centre (x 32, y 16),
+ * bit 4 a negative viewport scale, bits 5 and 6 the centre's x at 1000 or 3000 instead of 2048, bit 7 the
+ * right or bottom edge. */
+static const struct { uint8_t arg; uint16_t lit; } k_corner_cells[48] = {
+    {0u, 242u}, {8u, 248u}, {4u, 356u}, {12u, 368u}, {1u, 248u}, {9u, 248u}, {5u, 368u}, {13u, 368u},
+    {2u, 250u}, {10u, 256u}, {6u, 356u}, {14u, 368u}, {3u, 256u}, {11u, 256u}, {7u, 368u}, {15u, 368u},
+    {16u, 242u}, {24u, 248u}, {20u, 356u}, {28u, 368u}, {32u, 248u}, {40u, 248u}, {64u, 242u}, {72u, 248u},
+    {128u, 206u}, {136u, 200u}, {132u, 156u}, {140u, 144u}, {129u, 200u}, {137u, 200u}, {133u, 144u},
+    {141u, 144u}, {130u, 206u}, {138u, 200u}, {134u, 156u}, {142u, 144u}, {131u, 200u}, {139u, 200u},
+    {135u, 144u}, {143u, 144u}, {18u, 250u}, {26u, 256u}, {34u, 256u}, {42u, 256u}, {146u, 206u}, {154u, 200u},
+    {162u, 200u}, {170u, 200u},
+};
+#define CORNER_COLOR 0xff4080c0u
+
+/* The rectangle i of a cell, in pixels of the window. */
+static void corner_rect(uint32_t arg, uint32_t i, float r[4]) {
+    const int down = (arg & 4u) != 0u, high = (arg & 8u) != 0u, end = (arg & 128u) != 0u;
+    const float edge = (down ? high ? 20.5f : 4.5f : high ? 44.5f : 12.5f) + ((float)i - 8.0f) / 64.0f;
+    const float whole = end ? down ? high ? 18.0f : 2.0f : high ? 38.0f : 6.0f
+                            : down ? high ? 26.0f : 10.0f : high ? 52.0f : 20.0f;
+    const float from = down ? 4.0f * (float)i : 2.0f * (float)i, to = from + (down ? 4.0f : 2.0f);
+    r[0] = down ? from : end ? whole : edge;
+    r[1] = down ? end ? whole : edge : from;
+    r[2] = down ? to : end ? edge : whole;
+    r[3] = down ? end ? edge : whole : to;
+}
+
+/* Is pixel (x, y) of the window lit on a PSP? */
+static int corner_lit(uint32_t arg, uint32_t lit, uint32_t x, uint32_t y) {
+    const int down = (arg & 4u) != 0u, high = (arg & 8u) != 0u, end = (arg & 128u) != 0u;
+    const uint32_t i = down ? x / 4u : y / 2u, at = down ? y : x;
+    const uint32_t centre = down ? high ? 20u : 4u : high ? 44u : 12u;   /* the pixel by the edge */
+    const uint32_t deep = down ? end ? 2u : 5u : end ? 6u : 7u;          /* the pixels beside it */
+    const uint32_t wide = down ? 4u : 2u, n = lit / wide - 16u * deep;   /* rectangles that light it */
+    if (at == centre) return end ? i >= 16u - n : i < n;
+    return end ? at < centre && at + deep >= centre : at > centre && at <= centre + deep;
+}
+
+/* A mesh of 10 x 6 quads over x 20..460, y 16..256, its inner points moved by up to a third of a quad and
+ * each quad cut along either diagonal, wound either way. Vertex k of triangle t; form 0 through mode, 1
+ * transform mode with w 1, 2 with w 1 and 2 in the same triangles (the model z). */
+#define MESH_TRIS 120u
+#define MESH_FORMS 3
+static uint32_t mesh_hash(uint32_t seed, uint32_t i) {
+    uint32_t x = seed * 0x9e3779b9u + i * 0x85ebca6bu + 0x165667b1u;
+    x ^= x >> 15; x *= 0x2c1b3c6du; x ^= x >> 12; x *= 0x297a2d39u; x ^= x >> 15;
+    return x;
+}
+static void mesh_vertex(uint32_t seed, int form, uint32_t t, uint32_t k, float pos[3]) {
+    static const uint8_t cut[2][6] = { { 0, 1, 2, 2, 1, 3 }, { 0, 1, 3, 3, 2, 0 } };
+    const uint32_t quad = t / 2u, h = mesh_hash(seed, 1000u + quad);
+    if (((h >> (1u + t % 2u)) & 1u) != 0u) k = 2u - k;                  /* the other winding */
+    const uint32_t corner = cut[h & 1u][(t % 2u) * 3u + k];
+    const uint32_t gx = quad % 10u + (corner & 1u), gy = quad / 10u + (corner >> 1), g = gy * 11u + gx;
+    float x = 20.0f + 44.0f * (float)gx, y = 16.0f + 40.0f * (float)gy;
+    if (gx > 0u && gx < 10u) x += ((float)(mesh_hash(seed, 2u * g) & 0xffffu) / 32768.0f - 1.0f) * 14.6f;
+    if (gy > 0u && gy < 6u) y += ((float)(mesh_hash(seed, 2u * g + 1u) & 0xffffu) / 32768.0f - 1.0f) * 13.3f;
+    const float w = form == 2 && (mesh_hash(seed, 500u + g) & 1u) != 0u ? 2.0f : 1.0f;
+    pos[0] = form ? (x - 240.0f) / 240.0f * w : x;
+    pos[1] = form ? (136.0f - y) / 136.0f * w : y;
+    pos[2] = form ? w - 1.0f : 0.0f;
+}
+
+/* Transform mode over the rsb_begin target: identity world and view, a projection whose w is 1 plus the
+ * model z, and a viewport that puts pixel (0, 0) of the drawing at the target's first. */
+static void corner_viewport(float sx, float sy, float cx, float cy, float half_w, float half_h) {
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1 };
+    wide_matrix(0x3A, ident43, 12);
+    wide_matrix(0x3C, ident43, 12);
+    wide_matrix(0x3E, proj, 16);
+    W(0x42, f24(sx)); W(0x43, f24(sy)); W(0x44, 0u);
+    W(0x45, f24(cx)); W(0x46, f24(cy)); W(0x47, f24(32768.0f));
+    W(0x4C, (uint32_t)((cx - half_w) * 16.0f));
+    W(0x4D, (uint32_t)((cy - half_h) * 16.0f));
+    W(0x12, (7u << 2) | (3u << 7));
+}
+
+static void test_ge_corner_cells(void) {
+    for (uint32_t c = 0; c < sizeof k_corner_cells / sizeof k_corner_cells[0]; c++) {
+        const uint32_t arg = k_corner_cells[c].arg;
+        const int through = (arg & 1u) != 0u, sprite = (arg & 2u) != 0u, down = (arg & 4u) != 0u;
+        const float neg = (arg & 16u) != 0u ? -1.0f : 1.0f;
+        memset(SR_HOST(RSB_FB), 0, 512u * 33u * 4u);
+        rsb_begin(512u, 512u, 479u);
+        if (!through)
+            corner_viewport(down ? 32.0f : 32.0f * neg, down ? 16.0f * neg : 16.0f,
+                            (arg & 32u) ? 1000.0f : (arg & 64u) ? 3000.0f : 2048.0f, 2048.0f, 32.0f, 16.0f);
+        const uint32_t at = s_wide_vc;
+        for (uint32_t i = 0; i < 16u; i++) {
+            float q[4];
+            corner_rect(arg, i, q);
+            for (uint32_t k = 0; k < 4u && !through; k++) {
+                q[k] = (k & 1u) ? (q[k] - 16.0f) / 16.0f : (q[k] - 32.0f) / 32.0f;
+                if ((int)(k & 1u) == down) q[k] *= neg;
+            }
+            static const uint8_t corner[8] = { 0, 1, 2, 2, 1, 3, 0, 3 };
+            for (uint32_t k = sprite ? 6u : 0u; k < (sprite ? 8u : 6u); k++)
+                rsb_vtx(CORNER_COLOR, q[(corner[k] & 1u) * 2u], q[(corner[k] >> 1) * 2u + 1u], 0.0f);
+        }
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, sprite ? (6u << 16) | 32u : (3u << 16) | 96u);
+        rsb_end("corner_cells");
+        uint32_t lit = 0, bad = 0;
+        for (uint32_t i = 0; i < 512u * 33u; i++) {
+            const uint32_t x = i % 512u, y = i / 512u, on = (rsb_fb(i) & 0x00FFFFFFu) != 0u;
+            const int want = x < 64u && y < 32u && corner_lit(arg, k_corner_cells[c].lit, x, y);
+            lit += on;
+            bad += (int)on != want;
+        }
+        if (bad || lit != k_corner_cells[c].lit) {
+            fprintf(stderr, "corner_cells: cell %u (arg %u): %u pixels lit, %u on a PSP; %u differ\n", (unsigned)c,
+                    (unsigned)arg, (unsigned)lit, (unsigned)k_corner_cells[c].lit, (unsigned)bad);
+            expect(0, "corner_cells", "an edge lies where a PSP puts it");
+        }
+    }
+}
+
+/* Triangles that share an edge light each pixel along it once: every pixel of the mesh's rectangle is
+ * counted by adding 1 to it. */
+static void test_ge_corner_mesh(void) {
+    for (int form = 0; form < MESH_FORMS; form++)
+        for (uint32_t seed = 1; seed <= 12u; seed++) {
+            memset(SR_HOST(RSB_FB), 0, 512u * 272u * 4u);
+            rsb_begin(512u, 512u, 479u);
+            W(0x21, 1u);                             /* add: FIX white times source and destination */
+            W(0xDF, 0xAAu);
+            W(0xE0, 0xFFFFFFu);
+            W(0xE1, 0xFFFFFFu);
+            if (form) corner_viewport(240.0f, -136.0f, 2048.0f, 2048.0f, 240.0f, 136.0f);
+            const uint32_t at = s_wide_vc;
+            for (uint32_t t = 0; t < MESH_TRIS; t++)
+                for (uint32_t k = 0; k < 3u; k++) {
+                    float pos[3];
+                    mesh_vertex(seed, form, t, k, pos);
+                    rsb_vtx(0xff010101u, pos[0], pos[1], pos[2]);
+                }
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (3u << 16) | (3u * MESH_TRIS));
+            rsb_end("corner_mesh");
+            uint32_t gaps = 0, twice = 0, outside = 0;
+            for (uint32_t i = 0; i < 512u * 272u; i++) {
+                const uint32_t x = i % 512u, y = i / 512u, n = rsb_fb(i) & 0xFFu;
+                if (x < 20u || x >= 460u || y < 16u || y >= 256u) outside += n != 0u;
+                else if (n != 1u) { if (n) twice++; else gaps++; }
+            }
+            if (gaps || twice || outside) {
+                fprintf(stderr, "corner_mesh: form %d seed %u: %u pixels missing, %u drawn twice, %u outside\n", form,
+                        (unsigned)seed, (unsigned)gaps, (unsigned)twice, (unsigned)outside);
+                expect(0, "corner_mesh", "triangles that share an edge neither overlap nor leave a gap");
+            }
+        }
+}
+
+/* The other ways to the rasterizer take the same rule: a triangle cut by the near plane (its corners keep w 1),
+ * and a curved patch, which is this file's choice, not a measurement. The left edge at 12.53 goes to 12.5625 with
+ * w 1, past the centre of column 12; rounded down alone it would light that column. */
+static void test_ge_corner_routes(void) {
+    static const float ident44[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    static const uint8_t corner[6] = { 0, 1, 2, 2, 1, 3 };
+    const float left = (12.53f - 32.0f) / 32.0f, right = (52.0f - 32.0f) / 32.0f;
+    for (int patch = 0; patch < 2; patch++) {
+        memset(SR_HOST(RSB_FB), 0, 512u * 33u * 4u);
+        rsb_begin(512u, 512u, 479u);
+        W(0x1C, 1u);                                 /* the near plane cuts */
+        corner_viewport(32.0f, 16.0f, 2048.0f, 2048.0f, 32.0f, 16.0f);
+        wide_matrix(0x3E, ident44, 16);
+        const uint32_t at = s_wide_vc;
+        if (patch) {                                 /* rows 16 to 28 */
+            for (int k = 0; k < 16; k++)
+                rsb_vtx(CORNER_COLOR, k % 4 == 3 ? right : left + (right - left) * (float)(k % 4) / 3.0f,
+                        0.75f * (float)(k / 4) / 3.0f, 0.0f);
+            W(0x36, 0x0101u);                        /* one step each way */
+            W(0x37, 0u);                             /* as triangles */
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x05, 0x0404u);
+        } else {                                     /* rows 4 to 28, cut at row 16 */
+            for (int k = 0; k < 6; k++)
+                rsb_vtx(CORNER_COLOR, (corner[k] & 1u) ? right : left, corner[k] >= 2u ? 0.75f : -0.75f,
+                        corner[k] >= 2u ? 0.0f : -2.0f);
+            W(0x01, at & 0x00FFFFFFu);
+            W(0x04, (3u << 16) | 6u);
+        }
+        rsb_end("corner_routes");
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < 512u * 33u; i++) {
+            const uint32_t x = i % 512u, y = i / 512u;
+            bad += ((rsb_fb(i) & 0x00FFFFFFu) != 0u) != (x >= 13u && x < 52u && y >= 16u && y < 28u);
+        }
+        if (bad) {
+            fprintf(stderr, "corner_routes: %s: %u pixels differ\n", patch ? "patch" : "near cut", (unsigned)bad);
+            expect(0, "corner_routes", "a cut triangle and a patch follow the corner rule");
+        }
+    }
+    /* With the position further from the centre than the centre is from 0, its last bit is the one that counts. */
+    expect(line_end_grid(1500.03f, 1000.046875f) == 2500.0f, "corner_routes", "the larger operand sets the last bit");
+}
+
+/* The texel of a sprite's extra column (unmeasured, so this only pins the choice): the sprite's own line read at
+ * the pixel's centre. From 12.5625 with u 1 at one texel per pixel, column x shows texel x - 12. */
+static void test_ge_corner_extra_column(void) {
+    const uint32_t tex = 0x08150000u;
+    for (uint32_t i = 0; i < 16u; i++) {
+        const uint32_t texel = 0xff000001u + i;
+        memcpy(SR_HOST(tex + 4u * i), &texel, 4);
+    }
+    memset(SR_HOST(RSB_FB), 0, 512u * 33u * 4u);
+    rsb_begin(512u, 512u, 479u);
+    W(0x1E, 1u);
+    W(0xC2, 0u); W(0xC3, 3u);
+    W(0xA0, tex & 0x00FFFFFFu); W(0xA8, ((tex >> 8) & 0x000F0000u) | 16u); W(0xB8, 4u);
+    W(0xC6, 0u); W(0xC7, 0x101u); W(0xC8, 0u); W(0xC9, 0x103u); W(0xCB, 0u);
+    const float v[2][5] = { { 1.0f, 0.0f, 12.5625f, 4.0f, 0.0f }, { 9.0f, 1.0f, 20.5625f, 8.0f, 0.0f } };
+    const uint32_t at = s_wide_vc;
+    memcpy(SR_HOST(at), v, sizeof v);
+    s_wide_vc += sizeof v;
+    W(0x12, 3u | (3u << 7) | (1u << 23));            /* float texture and position, through */
+    W(0x01, at & 0x00FFFFFFu);
+    W(0x04, (6u << 16) | 2u);
+    rsb_end("corner_extra_column");
+    for (uint32_t x = 11u; x < 22u; x++) {
+        const uint32_t want = x >= 12u && x < 21u ? x - 11u : 0u, got = rsb_fb(4u * 512u + x) & 0xFFu;
+        if (got == want) continue;
+        fprintf(stderr, "corner_extra_column: column %u holds %u, want %u\n", (unsigned)x, (unsigned)got,
+                (unsigned)want);
+        expect(0, "corner_extra_column", "each column shows the texel at its centre");
+    }
+}
+
+/* Rectangles on whole pixels keep their pixels: in through mode, and through the 480x272 orthographic
+ * projection games use, whose float arithmetic puts a corner a hair beside its pixel. */
+static void test_ge_corner_whole_pixels(void) {
+    static const float ident43[12] = { 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const float ortho[16] = { 2.0f / 480.0f, 0, 0, 0, 0, -2.0f / 272.0f, 0, 0, 0, 0, 1, 0, -1, 1, 0, 1 };
+    static const int rects[][4] = { { 0, 0, 480, 272 }, { 1, 1, 479, 271 }, { 239, 135, 241, 137 }, { 7, 11, 300, 201 },
+                                    { 299, 60, 433, 61 }, { 100, 100, 101, 230 }, { 453, 253, 480, 272 } };
+    for (size_t c = 0; c < 4u * (sizeof rects / sizeof rects[0]); c++) {
+        const int *q = rects[c / 4u], transform = (c & 1u) != 0u, sprite = (c & 2u) != 0u;
+        memset(SR_HOST(RSB_FB), 0, 512u * 272u * 4u);
+        rsb_begin(512u, 512u, 479u);
+        if (transform) {
+            corner_viewport(240.0f, -136.0f, 2048.0f, 2048.0f, 240.0f, 136.0f);
+            wide_matrix(0x3A, ident43, 12);
+            wide_matrix(0x3E, ortho, 16);
+        }
+        const uint32_t at = s_wide_vc;
+        static const uint8_t corner[8] = { 0, 1, 2, 2, 1, 3, 0, 3 };
+        for (uint32_t k = sprite ? 6u : 0u; k < (sprite ? 8u : 6u); k++)
+            rsb_vtx(CORNER_COLOR, (float)q[(corner[k] & 1u) * 2u], (float)q[(corner[k] >> 1) * 2u + 1u], 0.0f);
+        W(0x01, at & 0x00FFFFFFu);
+        W(0x04, sprite ? (6u << 16) | 2u : (3u << 16) | 6u);
+        rsb_end("corner_whole_pixels");
+        uint32_t bad = 0;
+        for (int i = 0; i < 512 * 272; i++) {
+            const int x = i % 512, y = i / 512;
+            const uint32_t want = x >= q[0] && x < q[2] && y >= q[1] && y < q[3];
+            bad += ((rsb_fb((uint32_t)i) & 0x00FFFFFFu) != 0u) != want;
+        }
+        if (bad) {
+            fprintf(stderr, "corner_whole_pixels: (%d,%d)-(%d,%d) %s %s: %u pixels differ\n", q[0], q[1], q[2], q[3],
+                    transform ? "transform" : "through", sprite ? "sprite" : "triangles", (unsigned)bad);
+            expect(0, "corner_whole_pixels", "a rectangle on whole pixels covers exactly those pixels");
+        }
+    }
 }
 
 /* Antialiased lines (ANTIALIASENABLE, 0x25; #3325). The expected values are the published PSP
@@ -2674,7 +3374,120 @@ static void test_ge_line_pixels_mode(int transform, int aa) {
     s_aal_transform = 0;
 }
 
+/* The pixels one white line draws alone, in a 64x64 corner of the target: *n of them, in the order of
+ * its major axis, from its start to its end. */
+static int line_alone(const float v[4], int px[80][2]) {
+    for (int y = 0; y < 64; y++) memset(SR_HOST(AAL_FB + (uint32_t)y * 512u * 4u), 0, 64u * 4u);
+    aal_begin(0);
+    aal_line(0xFFFFFFFFu, v[0], v[1], v[2], v[3]);
+    aal_end("line_ties");
+    const int xmajor = fabsf(v[2] - v[0]) >= fabsf(v[3] - v[1]);
+    const int back = xmajor ? v[2] < v[0] : v[3] < v[1];
+    int n = 0;
+    for (int i = 0; i < 64; i++)
+        for (int j = 0; j < 64; j++) {
+            const int p = back ? 63 - i : i, x = xmajor ? p : j, y = xmajor ? j : p;
+            if (aal_px(x, y) == 0u || n == 80) continue;
+            px[n][0] = x; px[n][1] = y; n++;
+        }
+    return n;
+}
+
+/* Lines that run exactly between two pixels (#5935), which the 1/16 grid makes common: every one is
+ * drawn, and lines that share a corner leave no gap. The side such a line falls on is this project's
+ * choice, not a PSP measurement (ge_line_draws). */
+static void test_ge_line_ties(void) {
+    /* Start, end, and the first and last pixel of a line that draws one pixel per column or row. */
+    static const struct { const char *name; float v[4]; int n, first[2], last[2]; } lines[] = {
+        {"down-right between pixels", {10.5f, 10.0f, 50.5f, 50.0f}, 40, {11, 10}, {50, 49}},
+        {"up-left between pixels", {50.5f, 50.0f, 10.5f, 10.0f}, 40, {50, 49}, {11, 10}},
+        {"down-right, a half lower", {10.0f, 10.5f, 50.0f, 50.5f}, 40, {10, 10}, {49, 49}},
+        {"up-left, a half lower", {50.0f, 50.5f, 10.0f, 10.5f}, 41, {50, 50}, {10, 10}},
+        {"up-right", {10.5f, 50.0f, 50.5f, 10.0f}, 40, {11, 49}, {50, 10}},
+        {"down-left", {50.5f, 10.0f, 10.5f, 50.0f}, 40, {50, 10}, {11, 49}},
+        {"on whole pixels", {10.0f, 10.0f, 50.0f, 50.0f}, 40, {10, 10}, {49, 49}},
+        {"on whole pixels, back", {50.0f, 50.0f, 10.0f, 10.0f}, 40, {49, 49}, {10, 10}},
+        /* ln-long-back of PSP-GE-FAMILY-001 (#5718): a PSP leaves out the pixel whose left corner a
+         * flat line starts on when it runs left. The far end lies off the screen there. */
+        {"left from a pixel's left corner", {50.0f, 9.5f, 10.0f, 9.5f}, 40, {49, 9}, {10, 9}},
+        /* The same start at other slopes is taken to do the same, not measured. */
+        {"left and down from a pixel's left corner", {12.0f, 6.5f, 4.0f, 9.0f}, 8, {11, 6}, {4, 8}},
+        {"left and up from a pixel's left corner", {12.0f, 6.5f, 4.0f, 4.0f}, 8, {11, 6}, {4, 4}},
+        {"up from a pixel's top corner", {9.5f, 50.0f, 9.5f, 10.0f}, 40, {9, 49}, {9, 10}},
+        /* Out across a lower left edge from a start on it, and up to an end on an upper right edge: not
+         * measured, and without the ninth pixel a strip with its corner there has a gap. */
+        {"left from a lower left edge", {12.25f, 6.75f, 4.0f, 6.75f}, 9, {12, 6}, {4, 6}},
+        {"down from a lower left edge", {6.25f, 4.75f, 6.25f, 13.0f}, 9, {6, 4}, {6, 12}},
+        {"right to an upper right edge", {4.0f, 6.25f, 12.75f, 6.25f}, 9, {4, 6}, {12, 6}},
+        {"up to an upper right edge", {6.75f, 13.0f, 6.75f, 4.25f}, 9, {6, 12}, {6, 4}},
+    };
+    int px[80][2], before[80][2];
+    char name[96];
+    s_aal_transform = 0;
+    for (size_t k = 0; k < sizeof lines / sizeof lines[0]; k++) {
+        const int n = line_alone(lines[k].v, px);
+        snprintf(name, sizeof name, "line_ties[%s]", lines[k].name);
+        const int ok = n == lines[k].n && px[0][0] == lines[k].first[0] && px[0][1] == lines[k].first[1] &&
+                       px[n - 1][0] == lines[k].last[0] && px[n - 1][1] == lines[k].last[1];
+        if (!ok)
+            fprintf(stderr, "%s: %d pixels, (%d,%d) to (%d,%d)\n", name, n, n ? px[0][0] : -1, n ? px[0][1] : -1,
+                    n ? px[n - 1][0] : -1, n ? px[n - 1][1] : -1);
+        expect(ok, name, "the line does not draw its pixels");
+    }
+
+    /* 1000 strips of four lines with their corners on halves of a pixel, half of them within 2 pixels
+     * of each other. A line next to one that draws nothing is held to the last pixel drawn. */
+    uint32_t seed = 5935u;
+    int gaps = 0;
+    for (int strip = 0; strip < 1000; strip++) {
+        const uint32_t span = (strip & 1) ? 5u : 61u;
+        float v[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        int nb = 0;
+        for (int i = 0; i < 5; i++) {
+            v[0] = v[2]; v[1] = v[3];
+            seed = seed * 1664525u + 1013904223u; v[2] = 16.0f + 0.5f * (float)((seed >> 16) % span);
+            seed = seed * 1664525u + 1013904223u; v[3] = 16.0f + 0.5f * (float)((seed >> 16) % span);
+            if (i == 0) continue;
+            const int n = line_alone(v, px);
+            for (int j = 0; j < n; j++) {
+                const int *q = j ? px[j - 1] : nb ? before[nb - 1] : px[0];
+                if (abs(px[j][0] - q[0]) <= 1 && abs(px[j][1] - q[1]) <= 1) continue;
+                if (!gaps++)
+                    fprintf(stderr, "line_ties[strips]: strip %d line %d, (%.1f,%.1f) to (%.1f,%.1f): (%d,%d) follows "
+                                    "(%d,%d)\n", strip, i, (double)v[0], (double)v[1], (double)v[2], (double)v[3],
+                            px[j][0], px[j][1], q[0], q[1]);
+            }
+            if (n) { nb = n; memcpy(before, px, sizeof before); }
+        }
+    }
+    if (gaps) fprintf(stderr, "line_ties[strips]: %d gaps\n", gaps);
+    expect(gaps == 0, "line_ties[strips]", "lines that share a corner leave a gap");
+
+    /* Lines shorter than a tenth of a pixel, off the 1/16 grid: a pixel one draws is the one it lies in,
+     * to within the 1/32 that rounding to the grid can move an end. */
+    int drawn = 0, away = 0;
+    for (int i = 0; i < 4000; i++) {
+        float r[4], v[4];
+        for (int j = 0; j < 4; j++) { seed = seed * 1664525u + 1013904223u; r[j] = (float)(seed >> 12) / 1048576.0f; }
+        v[0] = 30.0f + r[0]; v[1] = 30.0f + r[1];
+        v[2] = v[0] + (r[2] - 0.5f) * 0.14f; v[3] = v[1] + (r[3] - 0.5f) * 0.14f;
+        const int n = line_alone(v, px);
+        drawn += n;
+        for (int j = 0; j < n; j++) {
+            const float lx = fminf(v[0], v[2]), hx = fmaxf(v[0], v[2]), ly = fminf(v[1], v[3]), hy = fmaxf(v[1], v[3]);
+            if ((float)px[j][0] <= hx + 0.03125f && (float)px[j][0] + 1.0f >= lx - 0.03125f &&
+                (float)px[j][1] <= hy + 0.03125f && (float)px[j][1] + 1.0f >= ly - 0.03125f) continue;
+            if (!away++)
+                fprintf(stderr, "line_ties[tiny]: (%.4f,%.4f) to (%.4f,%.4f) draws (%d,%d)\n", (double)v[0], (double)v[1],
+                        (double)v[2], (double)v[3], px[j][0], px[j][1]);
+        }
+    }
+    if (away) fprintf(stderr, "line_ties[tiny]: %d of %d pixels lie elsewhere\n", away, drawn);
+    expect(drawn > 100 && away == 0, "line_ties[tiny]", "a tiny line's pixel is not where the line is");
+}
+
 static void test_ge_line_pixels(void) {
+    test_ge_line_ties();
     for (int transform = 0; transform < 2; transform++)
         for (int aa = 0; aa < 2; aa++) test_ge_line_pixels_mode(transform, aa);
 }
@@ -2964,19 +3777,18 @@ static void test_ge_aa_lines(void) {
                 y = 62;
                 break;
             }
-    /* a centre more than half a pixel off the line takes alpha 0, not less: on the grid the line
-     * (100, 51.03125) to (116, 50.02) passes (100, 50)'s centre 0.53 below it, and an alpha test
-     * that passes alpha 0 alone draws that pixel */
+    /* the row and the coverage come from the same line, the one on the grid (#5935): (100, 51.03125) to
+     * (116, 50.02) is (100, 51.0625) to (116, 50) there, which lies in row 51 at column 100's centre,
+     * 0.4707 above the pixel's own (alpha 8), though the exact line lies in row 50 */
     aal_fill(aal_black, 272);
     aal_begin(1);
-    W(0x22, 1u);
-    W(0xDB, 2u | (0xFFu << 16));                                  /* alpha test: equal to 0 */
+    aal_alpha_readout();
     aal_line(0xFFFFFFFFu, 100.0f, 51.03125f, 116.0f, 50.02f);
-    aal_end("aa_line[choice-alpha-clamp]");
-    if ((aal_px(100, 50) & 0x00FFFFFFu) != 0x00FFFFFFu) {
-        fprintf(stderr, "aa_line[choice-alpha-clamp]: pixel (100,50) is %08x, the rule's alpha 0 draws it\n",
-                aal_px(100, 50));
-        expect(0, "aa_line[choice-alpha-clamp]", "a coverage alpha below 0 was not clamped to 0");
+    aal_end("aa_line[choice-row-grid]");
+    if ((aal_px(100, 51) & 0xFFu) != 8u || (aal_px(100, 50) & 0x00FFFFFFu) != 0u) {
+        fprintf(stderr, "aa_line[choice-row-grid]: pixel (100,51) is %08x and (100,50) %08x, the rule draws the "
+                        "first with alpha 8\n", aal_px(100, 51), aal_px(100, 50));
+        expect(0, "aa_line[choice-row-grid]", "a line's row and coverage do not come from the same line");
     }
     /* 0x25 reads its bit 0 alone, as the other enables do: 2 leaves antialiasing off */
     aal_fill(aal_black, 272);
@@ -3990,12 +4802,12 @@ static void test_ge_bounding_box_branch(void) {
         { "partial",   VT_TRANSFORM, box_on,    16, 0, 0, 0 },   /* box_on then box_right */
         { "indexed",   VT_TRANSFORM | VT_INDEX8, box_on, 8, 0, 0, 1 },
         { "stalled",   VT_TRANSFORM, box_right,  8, 0, 1, 1 },
+        { "zero",      VT_TRANSFORM, box_right,  0, 0, 0, 1 },
         /* UNMEASURED on the PSP, so the object runs (the behaviour before BJUMP was
-         * emulated): no single edge, a corner behind the eye, through mode, zero count. */
+         * emulated): no single edge, a corner behind the eye, through mode. */
         { "spans",     VT_TRANSFORM, box_spans,  8, 0, 0, 0 },
         { "behind",    VT_TRANSFORM, box_behind, 8, 0, 0, 0 },
         { "through",   BBOX_THROUGH16, box_through, 2, 0, 0, 0 },
-        { "zero",      VT_TRANSFORM, box_right,  0, 0, 0, 0 },
         /* Vertices past the end of guest memory: no test is possible, so the object runs. */
         { "outside",   VT_TRANSFORM, 0x0BFFFFF0u, 8, 0, 0, 0 },
     };
@@ -4053,6 +4865,171 @@ static void test_ge_bounding_box_branch(void) {
     }
     ge_set_gpu_hooks(NULL);
     printf("BBOX cases=%u (software and GPU hooks)\n", (unsigned)(sizeof cases / sizeof cases[0]));
+}
+
+/* The rows of the public PSP recordings pspautotests gpu/bounding count.expected and
+ * planes.expected (#5778), each under its own name: the box, then a BJUMP past a red sprite. */
+#define BBOX_REC_VERTS  0x08700000u          /* up to 0xFFFF positions of three floats */
+
+static void bbox_rec_vertex(uint32_t i, float x, float y, float z) {
+    const float p[3] = { x, y, z };
+    memcpy(SR_HOST(BBOX_REC_VERTS + i * 12u), p, sizeof p);
+}
+
+/* `proj` NULL keeps emit_setup's perspective. */
+static void bbox_rec_run(const char *group, const char *row, const float *proj, int clip,
+                         uint32_t count, int skip) {
+    GeGpuHooks hooks;
+    memset(&hooks, 0, sizeof hooks);
+    hooks.tri = hook_tri; hooks.sprite = hook_sprite; hooks.line = hook_line;
+    hooks.point = hook_point; hooks.flush = hook_flush; hooks.vram_dirty = hook_vram_dirty;
+    for (int hooked = 0; hooked < 2; hooked++) {
+        char name[128];
+        snprintf(name, sizeof name, "bbox_%s[%s] %s", group, row, hooked ? "gpu_hooks" : "software");
+        s_pc = LIST_BBOX;
+        emit_setup();
+        W(0x9C, BBOX_FB_A & 0xFFFFFFu); W(0x9D, 512u); W(0xD2, 3u);
+        W(0x1D, 0); W(0x1F, 0); W(0x20, 0); W(0x21, 0); W(0x22, 0);   /* cull, fog, dither, */
+        W(0x24, 0); W(0x27, 0); W(0x28, 0); W(0xD3, 0);               /* blend, tests, logic op, */
+        W(0xE8, 0); W(0xE9, 0);                                       /* clear mode, masks off */
+        if (proj) matrix(0x3E, 0x3F, proj, 16);
+        W(0x1C, clip ? 1u : 0u);
+        W(0x12, 3u << 7);
+        W(0x10, (BBOX_REC_VERTS >> 8) & 0x0F0000u);
+        W(0x01, BBOX_REC_VERTS & 0xFFFFFFu);
+        W(0x07, count);
+        W(0x09, (s_pc + 16u) & 0xFFFFFFu);                            /* BJUMP past the PRIM */
+        W(0x12, BBOX_THROUGH16);
+        prim(6u, 2u, BBOX_SPRITES);
+        W(0x0F, 0); W(0x0C, 0);
+        MEM_W32(bbox_px(BBOX_FB_A, 11u, 11u), BBOX_SENTINEL);
+        ge_set_gpu_hooks(hooked ? &hooks : NULL);
+        unsigned hook_prims = s_hook_prims;
+        expect(ge_run_list(LIST_BBOX, 0) == 0, name, "list did not reach END");
+        expect(g_ge_prim_count == (skip ? 0ul : 1ul), name,
+               skip ? "the object of a box that is not visible ran"
+                    : "the object of a visible box was skipped");
+        if (hooked)
+            expect(s_hook_prims - hook_prims == (skip ? 0u : 1u), name,
+                   "GPU hooks did not receive the same primitives");
+        else
+            expect(MEM_R32(bbox_px(BBOX_FB_A, 11u, 11u)) == (skip ? BBOX_SENTINEL : BBOX_RED), name,
+                   "the object's pixel does not match the box's answer");
+    }
+    ge_set_gpu_hooks(NULL);
+}
+
+static void test_ge_bounding_box_recordings(void) {
+    uint32_t v = depth_test_vertex(BBOX_SPRITES, 10u, 10u, 0u, BBOX_RED);
+    (void)depth_test_vertex(v, 14u, 14u, 0u, BBOX_RED);
+
+    /* count.expected: `count` vertices at the centre of the screen (inside) or at -999 on every
+     * axis, `swapped` of them from `from` on the other way round. */
+    static const struct { const char *row; uint32_t count; int inside; uint32_t from, swapped; int skip; } counts[] = {
+        { "Single inside", 1u, 1, 0u, 0u, 0 },
+        { "Single outside", 1u, 0, 0u, 0u, 1 },
+        { "Zero", 0u, 1, 0u, 0u, 1 },
+        { "0x100 inside", 0x100u, 1, 0u, 0u, 0 },
+        { "0x100 outside", 0x100u, 0, 0u, 0u, 1 },
+        { "0x1000 inside", 0x1000u, 1, 0u, 0u, 0 },
+        { "0x1000 outside", 0x1000u, 0, 0u, 0u, 1 },
+        { "0xFFFF inside", 0xFFFFu, 1, 0u, 0u, 0 },
+        { "0xFFFF outside", 0xFFFFu, 0, 0u, 0u, 1 },
+        { "0x10000 inside", 0x10000u, 1, 0u, 0u, 1 },
+        { "0x10000 outside", 0x10000u, 0, 0u, 0u, 1 },
+        { "0x10100 inside", 0x10100u, 1, 0u, 0u, 0 },
+        { "0x10100 outside", 0x10100u, 0, 0u, 0u, 1 },
+        { "0xFF outside, 0xFF00 inside", 0xFFFFu, 0, 0xFFu, 0xFF00u, 0 },
+        { "0x100 outside, 0xFEFF inside", 0xFFFFu, 0, 0x100u, 0xFEFFu, 0 },
+        { "0x101 outside, 0xFEFE inside", 0xFFFFu, 0, 0x101u, 0xFEFEu, 0 },
+        { "0xE00 outside, 0x100 inside, 0x100 outside", 0x1000u, 0, 0xE00u, 0x100u, 0 },
+        { "0xE00 outside, 1 inside, 0x1FF outside", 0x1000u, 0, 0xE00u, 1u, 0 },
+        { "0xEFF outside, 1 inside, 0x100 outside", 0x1000u, 0, 0xEFFu, 1u, 0 },
+        { "0xF00 outside, 1 inside, 0xFF outside", 0x1000u, 0, 0xF00u, 1u, 1 },
+        { "0x1E00 outside, 0x100 inside, 0x100 outside", 0x2000u, 0, 0x1E00u, 0x100u, 0 },
+        { "0x1DFF outside, 1 inside, 0x200 outside", 0x2000u, 0, 0x1DFFu, 1u, 1 },
+        { "0x1E00 outside, 1 inside, 0x1FF outside", 0x2000u, 0, 0x1E00u, 1u, 0 },
+        { "0x1EFF outside, 1 inside, 0x100 outside", 0x2000u, 0, 0x1EFFu, 1u, 0 },
+        { "0x1F00 outside, 1 inside, 0xFF outside", 0x2000u, 0, 0x1F00u, 1u, 1 },
+        { "0x100 inside, last outside", 0x100u, 1, 0xFFu, 1u, 0 },
+        { "0x100 outside, last inside", 0x100u, 0, 0xFFu, 1u, 0 },
+        { "0x101 inside, last outside", 0x101u, 1, 0x100u, 1u, 0 },
+        { "0x101 outside, last inside", 0x101u, 0, 0x100u, 1u, 1 },
+        { "1 inside, 0x100 outside", 0x101u, 1, 1u, 0x100u, 0 },
+        { "1 outside, 0x100 inside", 0x101u, 0, 1u, 0x100u, 1 },
+        { "0xFFFF inside, last outside", 0xFFFFu, 1, 0xFFFEu, 1u, 0 },
+        { "0xFFFF outside, last inside", 0xFFFFu, 0, 0xFFFEu, 1u, 1 },
+        /* The names of these two say the reverse of what the recorded program sent: one vertex
+         * outside, all others inside. */
+        { "0xFDFE outside, 1 inside, 0x200 outside", 0xFFFFu, 1, 0xFDFEu, 1u, 0 },
+        { "0xFDFF outside, 1 inside, 0x1FF outside", 0xFFFFu, 1, 0xFDFFu, 1u, 0 },
+    };
+    float proj[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    for (size_t k = 0; k < sizeof counts / sizeof counts[0]; k++) {
+        /* The program's array holds as many vertices as the count it names, 0x10000 included. */
+        for (uint32_t i = 0; i < counts[k].count; i++) {
+            int swap = i >= counts[k].from && i - counts[k].from < counts[k].swapped;
+            float p = counts[k].inside != swap ? 0.0f : -999.0f;
+            bbox_rec_vertex(i, p, p, p);
+        }
+        bbox_rec_run("count", counts[k].row, proj, 1, counts[k].count, counts[k].skip);
+    }
+
+    /* planes.expected: one vertex at (1, 1, 1) and an identity projection with one diagonal entry
+     * changed. */
+    static const struct { const char *row; int axis; float value; int clip; int skip; } planes[] = {
+        { "X outside negative", 0, -1.01f, 1, 1 },
+        { "X inside negative", 0, -1.0f, 1, 0 },
+        { "X inside positive", 0, 1.0f, 1, 0 },
+        { "X outside positive", 0, 1.01f, 1, 1 },
+        { "Y outside negative", 1, -1.01f, 1, 1 },
+        { "Y inside negative", 1, -1.0f, 1, 0 },
+        { "Y inside positive", 1, 1.0f, 1, 0 },
+        { "Y outside positive", 1, 1.01f, 1, 1 },
+        { "Z outside negative, clamp", 2, -1.01f, 1, 1 },
+        { "Z inside negative, clamp", 2, -1.0f, 1, 0 },
+        { "Z inside positive, clamp", 2, 1.0f, 1, 0 },
+        { "Z outside positive, clamp", 2, 1.01f, 1, 1 },
+        { "Z inside very negative, noclamp", 2, -65535.999f, 0, 0 },
+        { "Z inside negative, noclamp", 2, -1.0f, 0, 0 },
+        { "Z inside positive, noclamp", 2, 1.0f, 0, 0 },
+        { "Z inside very positive, noclamp", 2, 65535.999f, 0, 0 },
+        { "W outside negative", 3, -0.01f, 1, 1 },
+        { "W inside negative", 3, -0.0f, 1, 1 },
+        { "W inside positive", 3, 1.0f, 1, 0 },
+        { "W inside very positive", 3, 65535.999f, 1, 0 },
+    };
+    for (size_t k = 0; k < sizeof planes / sizeof planes[0]; k++) {
+        bbox_rec_vertex(0u, 1.0f, 1.0f, 1.0f);
+        proj[planes[k].axis * 5] = planes[k].value;
+        bbox_rec_run("planes", planes[k].row, proj, planes[k].clip, 1u, planes[k].skip);
+        proj[planes[k].axis * 5] = 1.0f;
+    }
+
+    /* Not in the recordings: whole boxes under a perspective with near 1 and far 100, half of the
+     * corners at depth `a` and half at depth `b`. A box is skipped only when all of it is past one
+     * plane, and never on a case the recordings leave open. */
+    static const struct { const char *name; float a, b; int clip; int skip; } boxes[] = {
+        { "past-far", -110.0f, -120.0f, 1, 1 },
+        { "past-far-clip-off", -110.0f, -120.0f, 0, 0 },
+        { "across-far", -90.0f, -120.0f, 1, 0 },
+        { "before-near", -0.2f, -0.8f, 1, 1 },
+        { "before-near-clip-off", -0.2f, -0.8f, 0, 0 },
+        { "across-near", -0.5f, -2.0f, 1, 0 },
+        { "near-to-far", -0.5f, -120.0f, 1, 0 },
+        { "around-camera", 5.0f, -5.0f, 1, 0 },
+        { "behind-camera", 5.0f, 6.0f, 1, 1 },
+        { "behind-camera-clip-off", 5.0f, 6.0f, 0, 0 },
+    };
+    for (size_t k = 0; k < sizeof boxes / sizeof boxes[0]; k++) {
+        for (uint32_t i = 0; i < 8u; i++)
+            bbox_rec_vertex(i, (i & 1u) ? 0.1f : -0.1f, (i & 2u) ? 0.1f : -0.1f,
+                            (i & 4u) ? boxes[k].b : boxes[k].a);
+        bbox_rec_run("whole", boxes[k].name, NULL, boxes[k].clip, 8u, boxes[k].skip);
+    }
+    printf("BBOX_RECORDINGS count=%u planes=%u whole=%u (software and GPU hooks)\n",
+           (unsigned)(sizeof counts / sizeof counts[0]), (unsigned)(sizeof planes / sizeof planes[0]),
+           (unsigned)(sizeof boxes / sizeof boxes[0]));
 }
 
 /* ---- Render-state motion tap (#2081) on the production GE object ----
@@ -4788,7 +5765,7 @@ static void test_ge_motion_tap(void) {
                "every moving primitive was compared at t = 1");
     }
     /* Halfway: the quad's first vertex at clip x 0.25 + 0.1875, screen x 345; the sprite's
-     * corners at 301.5 and 342, floored. */
+     * corners at 301.5 and 342: pixels 301 to 341. */
     MotionBuiltVert out[3];
     expect(motion_build_prim(build, vb.prims[2].first_tri, 0.5f, out, NULL) == MOTION_ITEM_BUILT &&
            out[0].x == 345.0f && out[0].y == 170.0f && out[0].rw == 1.0f, "motion_tap",
@@ -6211,9 +7188,16 @@ int main(int argc, char **argv) {
     test_ge_immediate_mode();
     test_ge_immediate_stream();
     test_ge_wide_fill();
+    test_ge_wide_strips();
+    test_ge_sprite_transform_corners();
     test_ge_wide_rgb_clear();
     test_ge_wide_raster_timing();
     test_ge_raster_stride_bounds();
+    test_ge_corner_cells();
+    test_ge_corner_mesh();
+    test_ge_corner_routes();
+    test_ge_corner_extra_column();
+    test_ge_corner_whole_pixels();
     test_ge_aa_lines();
     build_lists();
     expect_api_contract();
@@ -6335,6 +7319,7 @@ int main(int argc, char **argv) {
     test_ge_fb_direct_access();
     test_ge_vram_depth_bit13_absolute_xor();
     test_ge_bounding_box_branch();
+    test_ge_bounding_box_recordings();
     test_ge_vram_view_decode();
     test_ge_vram_view_sources();
     test_ge_vertex_cache(strip_cache);
@@ -6363,6 +7348,7 @@ int main(int argc, char **argv) {
     test_ge_list_window_backend();
     test_ge_vertex_cache_benchmark();
     test_ge_zbuf_installed_span();
+    test_ge_zbuf_row_runs();
     test_ge_rgb_only_clear();
     test_ge_rgb_clear_twin();
     test_ge_specular_skip();

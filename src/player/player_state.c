@@ -1570,6 +1570,10 @@ static const int k_part_wideshape_values[] = {
 };
 static const char *const k_part_wideshape_labels[] = {"Adaptive", "16:9", "21:9", "32:9"};
 static const char *const k_part_wideshape_words[] = {"adaptive", "16:9", "21:9", "32:9"};
+/* 0 is 3x: a settings file written before the part has no word for it, which reads as 0. */
+static const int k_part_ffspeed_values[] = {2, 0, 4, 5, 6, 8};
+static const char *const k_part_ffspeed_labels[] = {"2x", "3x", "4x", "5x", "6x", "8x"};
+static const char *const k_part_ffspeed_words[] = {"2", "3", "4", "5", "6", "8"};
 
 static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"af", "Texture filtering",
@@ -1683,6 +1687,9 @@ static const PlayerEnhancedPartInfo k_enhanced_parts[PLAYER_PART_COUNT] = {
     {"wideshape", "Picture shape",
      "Sets how wide the extra view gets. Adaptive follows your window.",
      4, k_part_wideshape_values, k_part_wideshape_labels, k_part_wideshape_words, ACE_WIDE_SHAPE_ADAPTIVE, false},
+    /* Presentation speed (#2579, contract 10.15): the guest's clock keeps its own time. */
+    {"ffspeed", NK_UI_STR(ADAPTER_FAST_FORWARD_SPEED), NK_UI_STR(ADAPTER_FAST_FORWARD_DESCRIPTION),
+     6, k_part_ffspeed_values, k_part_ffspeed_labels, k_part_ffspeed_words, 0, false},
 };
 
 const PlayerEnhancedPartInfo *player_enhanced_part(int part) {
@@ -3299,7 +3306,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
    section 10.11, #2280) is on in Ultra and left to the library in every other preset. No row
    sets frame pacing, Smooth motion, Widescreen, texture filtering, sound, the readout, the
    badge, Finer patches (which changes GE timing, section 11.3.7), Short loads (which changes
-   guest timing, section 11.3.10), a texture pack (the title's own, 11.3.4), Soft shadows
+   guest timing, section 11.3.10), the fast-forward speed (10.15), a texture pack (the title's own, 11.3.4), Soft shadows
    (the title's own declared shadows, 11.3.13), Texture scaling or the Smart 2D filter (both
    reach the guest and stay off by default, 11.3.3) or 32-bit depth (it reaches the guest and
    stays off by default, 11.3.12): those stay the library's and each game's own
@@ -3311,7 +3318,7 @@ void player_app_cycle_present_scaling(PlayerApp *app, int direction) {
     X(SAS, -1) X(TESS, -1) X(CULL, -1) X(UPSCALE, (upscale)) X(STICK, -1) X(LOAD, -1)    \
     X(TWIN, (twin)) X(SSAA, -1) X(MIPS, -1) X(TEXPACK, -1)                                \
     X(PAD, -1) X(SHADOW, -1) X(PEAK, -1) X(TEXSCALE, -1) X(SMART2D, -1) X(DEPTH, -1)      \
-    X(WIDE_SHAPE, -1)
+    X(WIDE_SHAPE, -1) X(FF_SPEED, -1)
 #define PRESET_PART_SET(part, value) [PLAYER_PART_##part] = value,
 #define PRESET_PART_ONE(part, value) + 1
 #define PRESET_PARTS(text, upscale, twin) {PRESET_PART_LIST(PRESET_PART_SET, text, upscale, twin)}
@@ -4795,6 +4802,8 @@ bool player_play_launch_line(const PlayerPlayResolved *play, char *out, size_t c
             p == PLAYER_PART_DEPTH || p == PLAYER_PART_SSAA || p == PLAYER_PART_TEXPACK ||
             p == PLAYER_PART_SHADOW || p == PLAYER_PART_TEXSCALE || p == PLAYER_PART_SMART2D ||
             p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_CULL) continue;
+        /* The fast-forward speed travels as SR_FAST_FORWARD_SPEED (player_play_fast_forward_speed). */
+        if (p == PLAYER_PART_FF_SPEED) continue;
         /* Unclipped sound comes after ssaa, before texpack, below. */
         if (p == PLAYER_PART_PEAK) continue;
         /* A missing mips is off (contract 11.3.8): the key is written only when the part is on,
@@ -4893,6 +4902,11 @@ int player_play_present_upscale(const PlayerPlayResolved *play) {
                                                                      : NK_PRESENT_UPSCALE_OFF;
 }
 
+int player_play_fast_forward_speed(const PlayerPlayResolved *play) {
+    const int chosen = play && play->on ? play->part[PLAYER_PART_FF_SPEED] : 0;
+    return chosen ? chosen : 3;
+}
+
 /* The launcher's copy of the line holds every line the runtime accepts and no more: one size,
    ACE_SPEC_MAX, checked here in the C99 form because the core cannot include src/rt/ace.h. */
 typedef char player_ace_spec_is_ace_spec_max_check
@@ -4913,6 +4927,7 @@ void player_play_config_session(const PlayerSettings *settings, const char *disc
     }
     /* Sharper enlarging (#2122): nk_launch exports it as SR_PRESENT_UPSCALE. */
     config->present_upscale = player_play_present_upscale(&play);
+    config->fast_forward_speed = player_play_fast_forward_speed(&play);
     /* The texture pack (11.3.4): its folder, which nk_launch exports as SR_TEX_REPLACE only while
        the line carries texpack=on. */
     {
@@ -11384,7 +11399,7 @@ bool player_render_notice_text(NkRenderFallback fallback, const char **heading,
 static const char *const player_render_effect_words[NK_RENDER_EFFECT_COUNT] = {
     "stencil effects", "color-test effects", "logic operations", "partial color writes",
     "pictures drawn in main memory", "wide frame buffers", "mipmapped textures", "lines",
-    "points"
+    "points", "texture effects"
 };
 
 bool player_render_effects_text(uint16_t effects, char *out, size_t out_capacity) {
@@ -21807,11 +21822,21 @@ void player_outdated_scan_run(PlayerOutdatedScan *scan) {
     }
 }
 
-bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game) {
+/* The same question on the launcher's own thread (PLAY, the build queue), which never waits for
+   this player's identity: hashing the source tree can take seconds, so only the scan's worker does
+   it (#4820). Until the first scan has ended the answer is false. */
+static bool player_selected_package_known_outdated(const PlayerApp *app, const GameRecord *game) {
     char root[NK_MAX_PATH];
+    return app && game && app->outdated.identity_known &&
+           title_page_can_build_here(nk_platform_host_kind()) && player_outdated_scan_game(game) &&
+           player_outdated_package_root(app, root, sizeof(root)) &&
+           player_package_built_by_older_version(root, game->disc_id, game->enhancement_package_id,
+                                                 &app->outdated.identity);
+}
+
+bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game) {
     if (!app || !game || !title_page_can_build_here(nk_platform_host_kind()) ||
-        !player_outdated_scan_game(game) ||
-        !player_outdated_package_root(app, root, sizeof(root))) return false;
+        !player_outdated_scan_game(game)) return false;
     if (!app->outdated.identity_known) {
         char source_root[NK_MAX_PATH];
         if (!player_app_build_source_root(app, source_root, sizeof(source_root)) ||
@@ -21820,9 +21845,7 @@ bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game
         }
         app->outdated.identity_known = true;
     }
-    return player_package_built_by_older_version(root, game->disc_id,
-                                                  game->enhancement_package_id,
-                                                  &app->outdated.identity);
+    return player_selected_package_known_outdated(app, game);
 }
 
 void player_app_outdated_scan_finish(PlayerApp *app, const PlayerOutdatedScan *scan,
@@ -22094,12 +22117,13 @@ static bool player_app_request_play_as(PlayerApp *app, int game_index, bool onli
                   (entry->state == PLAYER_REBUILD_PENDING ||
                    entry->state == PLAYER_REBUILD_ACTIVE);
     /* Ask only when a rebuild can follow: its disc is there and it is not
-       already waiting its turn. */
+       already waiting its turn. A PLAY pressed before the first scan has ended
+       starts the game without asking: an older package still runs. */
     /* Rebuild now builds the package PLAY starts, so Play online asks only when it starts
        that one too. */
     if (!queued && !(online && game->enhancement_package_id[0]) &&
         !player_played_anyway(app, game->disc_id) && game->iso_path[0] &&
-        nk_platform_file_exists(game->iso_path) && player_app_selected_package_outdated(app, game)) {
+        nk_platform_file_exists(game->iso_path) && player_selected_package_known_outdated(app, game)) {
         player_app_discard_launch_request(app);
         app->outdated.reminder_visible = true;
         app->outdated.reminder_online = online;
@@ -22753,7 +22777,7 @@ bool player_app_rebuild_packages(PlayerApp *app, const char *disc_id) {
             const char *variant = j ? title->others[j - 1] : title->variant;
             GameRecord target;
             if (!player_rebuild_target(app, index, variant, &target) ||
-                !player_app_selected_package_outdated(app, &target)) continue;
+                !player_selected_package_known_outdated(app, &target)) continue;
             int at = player_rebuild_find_count(next, next->count, title->disc_id, variant);
             if (at >= 0) {
                 PlayerRebuildEntry *waiting = &next->entries[at];
@@ -22992,7 +23016,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
         bool rebuilt_since = !entry->pinned && entry->kind == PLAYER_QUEUE_REBUILD &&
             app->outdated.scanned && app->outdated.identity_known &&
             index >= 0 && !player_app_game_is_outdated(app, &app->games[index]) &&
-            !player_app_selected_package_outdated(app, &app->games[index]);
+            !player_selected_package_known_outdated(app, &app->games[index]);
         bool built_since = index >= 0 && entry->kind == PLAYER_QUEUE_BUILD &&
             player_app_cached_game_has_runtime(app, &app->games[index]);
         if (index < 0 || rebuilt_since || built_since) {
@@ -23026,7 +23050,11 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
                                    entry->disc_id);
                 continue;
             }
-            if (!player_app_selected_package_outdated(app, &target)) {
+            /* A queue the last session left starts beside the first scan; its worker says
+               whether this package is still outdated. */
+            if (!app->outdated.identity_known &&
+                (app->outdated.scan_running || app->outdated.scan_requested)) return;
+            if (!player_selected_package_known_outdated(app, &target)) {
                 player_dev_log_add(app, "rebuild", "%s: package no longer outdated", entry->disc_id);
                 player_rebuild_queue_drop(queue, i--);
                 continue;

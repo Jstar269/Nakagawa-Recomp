@@ -127,6 +127,7 @@ class TestNativeDriverHardening(unittest.TestCase):
 #define _CRT_SECURE_NO_WARNINGS
 #define SR_SELFTEST_ONLY
 #include "{DRIVER_C.as_posix()}"
+#include <wchar.h>
 
 static uint8_t g_mock_ram[0x0c000000];
 uint8_t *g_mem = g_mock_ram + 0x08000000;
@@ -159,6 +160,9 @@ static int g_loadexec_boot_refused = 0;
 /* The run's ordered teardown (driver.c): how often each ran, and whether the presenter was
  * shut down when the trace closed. */
 static int g_gui_shutdown_calls = 0;
+/* The scheduler's timer thread ended (sched.c), and whether it had when the presenter shut down. */
+static int g_timer_stop_calls = 0;
+static int g_timer_stopped_at_gui_shutdown = 0;
 static int g_trace_close_calls = 0;
 
 uint32_t g_sr_debug = 0;
@@ -253,7 +257,8 @@ void dispatch_from_host(CpuState *s, uint32_t entry) {{
 }}
 int sr_trace_open(const char *path, const char *title, uint32_t entry) {{ (void)path; (void)title; (void)entry; return 0; }}
 void sr_trace_close(void) {{ g_trace_close_calls++; }}
-void gui_init(const char *title) {{ (void)title; }}
+static char g_caption[SR_WINDOW_TITLE_CAP];   /* the caption gui_init got */
+void gui_init(const char *title) {{ snprintf(g_caption, sizeof(g_caption), "%s", title); }}
 /* #4545: gui_init refused the display (the "display_refused" mode sets it). */
 static int g_display_refused = 0;
 int gui_display_refused(void) {{ return g_display_refused; }}
@@ -274,7 +279,7 @@ void gui_pause_leave(void) {{}}
 /* No window to quit and no GE capture to finish (gui.c, ge.c): nothing stops a scheduler run. */
 int gui_stop_requested(void) {{ return 0; }}
 int gui_quit_requested(void) {{ return 0; }}
-void gui_shutdown(void) {{ g_gui_shutdown_calls++; }}
+void gui_shutdown(void) {{ g_gui_shutdown_calls++; g_timer_stopped_at_gui_shutdown = g_timer_stop_calls; }}
 int ge_capture_exit_due(void) {{ return 0; }}
 void ge_capture_exit_set_deferred(int deferred) {{ (void)deferred; }}
 /* No GE, so no texture dump to finish where the run ends (ge.c, ge_shared.h). */
@@ -318,6 +323,7 @@ void sched_init(CpuState *cpu) {{ s_cpu = cpu; }}
 int sched_clock_deterministic(void) {{ return 0; }}
 /* The scheduler thread's priority raise (sched.c) happens here. */
 void sched_preempt_timer_start(void) {{ g_audio_init_calls_at_timer_start = g_audio_init_calls; }}
+void sched_preempt_timer_stop(void) {{ g_timer_stop_calls++; }}
 /* sceKernelLoadExec restart seam (driver.c --sched loop). Unless a mode arms a restart, take
  * reports none and the loop ends, and the rest refuse instead of pretending a replacement
  * program booted. An armed restart boots the same synthetic entry again, with no arguments. */
@@ -380,6 +386,15 @@ int sr_host_data_prepare(void) {{
     return 4; /* SR_DATA_STATE_DISABLED */
 }}
 size_t sr_host_data_entry_count(void) {{ return 0; }}
+/* The launcher's game title (hle.c reads it as UTF-8): unset unless the "caption" mode names one. */
+static const char *g_game_title = NULL;
+int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out) {{
+    *value_out = NULL;
+    *present_out = g_game_title && wcscmp(name, L"SR_GAME_TITLE") == 0;
+    if (!*present_out) return 1;
+    *value_out = malloc(strlen(g_game_title) + 1);
+    return *value_out && strcpy(*value_out, g_game_title);
+}}
 /* No SAS mixer in this harness: Ace Mode's sas=sinc is refused (driver.c never confirms it). */
 int sr_hle_sas_set_band_limited(int on) {{ (void)on; return 0; }}
 int sr_hle_sas_set_wide_mix(int on) {{ (void)on; return 0; }}
@@ -791,6 +806,10 @@ int main(int argc, char **argv) {{
                     g_gui_shutdown_calls, g_trace_close_calls);
             return 129;
         }}
+        if (g_timer_stopped_at_gui_shutdown != 1) {{
+            fprintf(stderr, "the scheduler's timer thread still ran when the presenter shut down\\n");
+            return 137;
+        }}
         return result;
     }}
 
@@ -821,6 +840,24 @@ int main(int argc, char **argv) {{
         }} else if (g_sched_runs != 1) {{
             fprintf(stderr, "usable (%s): %d scheduler run(s), want 1\\n", mode, g_sched_runs);
             return 136;
+        }}
+        return result;
+    }}
+
+    if (strcmp(mode, "caption") == 0) {{
+        /* #5636: the title the launcher hands over reaches the window whole, and a launch
+         * without one gets the plain name. */
+        if (argc < 4) return 137;
+        const int titled = strcmp(argv[3], "titled") == 0;
+        const char *want = titled ? "Nakagawa Recomp - Ast\\xc3\\xa9rix" : "Nakagawa Recomp";
+        if (titled) g_game_title = "Ast\\xc3\\xa9rix";
+        char *argv_fake[] = {{
+            "driver", "--image", argv[2], "0x08000000", "0x08000010", "none", "none", "--gui"
+        }};
+        int result = driver_main(8, argv_fake);
+        if (strcmp(g_caption, want) != 0) {{
+            fprintf(stderr, "gui_init got the caption [%s], want [%s]\\n", g_caption, want);
+            return 138;
         }}
         return result;
     }}
@@ -1175,6 +1212,13 @@ int main(int argc, char **argv) {{
                             capture_output=True, text=True, timeout=60,
                         )
                         self.assertEqual(shown.returncode, status, shown.stderr + shown.stdout)
+            for title in ("titled", "untitled"):
+                with self.subTest(caption=title):
+                    caption = subprocess.run(
+                        [str(exe), "caption", str(sample_img), title],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+                    )
+                    self.assertEqual(caption.returncode, 0, caption.stderr + caption.stdout)
             # 6d. A scheduler run whose module_start thread could not be created ran no guest
             # thread: the driver ends it with status 2, never as a run that returned (exit 0).
             no_entry_env = os.environ.copy()

@@ -336,6 +336,7 @@ static int write_launch_environment_probe(void) {
     const char *scale_not_kept = getenv("SR_RENDER_SCALE_NOT_KEPT");
     const char *ace = getenv("SR_ACE");
     const char *ace_load_auto = getenv("SR_ACE_LOAD_AUTO");
+    const char *ff_speed = getenv("SR_FAST_FORWARD_SPEED");
     const char *ace_report = getenv("SR_ACE_REPORT");
     const char *texpack = getenv("SR_TEX_REPLACE");
     const char *texdump = getenv("SR_TEX_DUMP");
@@ -388,6 +389,7 @@ static int write_launch_environment_probe(void) {
                      "SR_RENDER_SCALE_NOT_KEPT=%s\n"
                      "SR_ACE=%s\n"
                      "SR_ACE_LOAD_AUTO=%s\n"
+                     "SR_FAST_FORWARD_SPEED=%s\n"
                      "SR_ACE_REPORT=%s\n"
                      "SR_TEX_REPLACE=%s\n"
                      "SR_TEX_DUMP=%s\n"
@@ -436,6 +438,7 @@ static int write_launch_environment_probe(void) {
                      scale_not_kept ? scale_not_kept : "<unset>",
                      ace ? ace : "<unset>",
                      ace_load_auto ? ace_load_auto : "<unset>",
+                     ff_speed ? ff_speed : "<unset>",
                      ace_report ? ace_report : "<unset>",
                      texpack ? texpack : "<unset>",
                      texdump ? texdump : "<unset>",
@@ -1527,8 +1530,29 @@ static void test_no_iso_child_environment(const char *test_executable,
             snprintf(expected, sizeof(expected), "SR_ACE=%s\n", session.config.ace_spec);
             assert(strstr(observed, expected) && strstr(observed, "SR_ACE_LOAD_AUTO=0\n"));
         }
+        /* The fast-forward speed (#2579) rides beside the line, never on it; a value outside 2 to 8
+           and an Authentic run export the default, over an inherited one. */
+        bool had_ff_speed;
+        char *old_ff_speed = capture_environment_value("SR_FAST_FORWARD_SPEED", &had_ff_speed);
+        assert(session.config.fast_forward_speed == 3);
+        static const struct { int chosen; const char *sent; } speeds[] = {
+            {3, "3"}, {2, "2"}, {8, "8"}, {1, "3"}, {9, "3"}, {0, "3"},
+        };
+        snprintf(session.config.ace_spec, sizeof(session.config.ace_spec), "v1;tier=enhanced;%s", rest);
+        for (size_t i = 0; i < sizeof(speeds) / sizeof(speeds[0]); ++i) {
+            session.config.fast_forward_speed = speeds[i].chosen;
+            set_environment_value("SR_FAST_FORWARD_SPEED", "5");
+            run_probe(&session, report_path, observed, sizeof(observed));
+            snprintf(expected, sizeof(expected), "\nSR_FAST_FORWARD_SPEED=%s\n", speeds[i].sent);
+            assert(strstr(observed, expected) && !strstr(session.config.ace_spec, "ffspeed"));
+        }
+        session.config.fast_forward_speed = 8;
         snprintf(session.config.ace_spec, sizeof(session.config.ace_spec), "off");
         run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "\nSR_FAST_FORWARD_SPEED=3\n") != NULL);
+        restore_environment_value("SR_FAST_FORWARD_SPEED", old_ff_speed, had_ff_speed);
+        free(old_ff_speed);
+        session.config.fast_forward_speed = 3;
         assert(strstr(observed, "SR_ACE=off\n") && strstr(observed, "SR_ACE_LOAD_AUTO=0\n"));
         session.config.headless_accept_presented_frames = 3u;
         run_probe(&session, report_path, observed, sizeof(observed));
@@ -5374,6 +5398,67 @@ static void memstick_start_journal_probe(const char *saves, const char *phase, i
     assert(code == expected);
 }
 
+static void memstick_set_read_only(const char *path, bool on) {
+#ifdef _WIN32
+    wchar_t wide[NK_MAX_PATH];
+    assert(MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, NK_MAX_PATH) > 0);
+    assert(SetFileAttributesW(wide, on ? FILE_ATTRIBUTE_READONLY : FILE_ATTRIBUTE_NORMAL));
+#else
+    assert(chmod(path, on ? 0444 : 0644) == 0);
+#endif
+}
+
+/* #2744: a save can hold a read-only file, such as one copied from a disc or an old backup. It
+   moves like any other, the original stays as it was, and the game can write its own copy. The
+   saves of a run without a disc ID move in the same go. */
+static void test_memstick_moves_a_read_only_file(const char *base) {
+    puts("[LAUNCH_TEST] First move with a read-only file and a save without a disc ID");
+    char saves[NK_MAX_PATH], path[NK_MAX_PATH], source[NK_MAX_PATH], error[512];
+    memstick_fixture_path(saves, base, "memstick-read-only");
+    memstick_fixture_path(path, saves, "TEST02744/PSP/SAVEDATA/TEST02744A");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(source, path, "DATA.BIN");
+    write_file_utf8(source, "read-only save");
+    memstick_set_read_only(source, true);
+    /* A run without a disc ID kept its saves in a folder of this name. */
+    char nameless[NK_MAX_PATH];
+    memstick_fixture_path(path, saves, "unidentified/PSP/SAVEDATA/NODISC0001");
+    assert(nk_platform_mkdir_p(path));
+    memstick_fixture_path(nameless, path, "DATA.BIN");
+    write_file_utf8(nameless, "save without a disc ID");
+
+    NkMemstickPaths paths;
+    assert(nk_memstick_layout_paths(saves, &paths));
+    NkFileLock lock;
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    NkMemstickSavePlan plan;
+    assert(nk_memstick_plan_stock_legacy(saves, NULL, 0u, NULL, 0u, &plan));
+    NkMemstickSharedResult result = nk_memstick_prepare_shared(saves, &plan, "test", error, sizeof(error));
+    nk_memstick_save_plan_free(&plan);
+    if (result != NK_MEMSTICK_SHARED_READY) fprintf(stderr, "read-only move: %d %s\n", (int)result, error);
+    assert(result == NK_MEMSTICK_SHARED_READY);
+    nk_platform_file_lock_release(&lock);
+
+    assert_file_text(source, "read-only save");
+    FILE *file = nk_fopen_utf8(source, "r+b");
+#ifdef _WIN32
+    assert(file == NULL);
+#else
+    assert(file == NULL || geteuid() == 0); /* root writes read-only files too */
+#endif
+    if (file) fclose(file);
+
+    memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA/TEST02744A/DATA.BIN");
+    assert_file_text(path, "read-only save");
+    file = nk_fopen_utf8(path, "r+b");
+    assert(file && fputs("changed", file) >= 0 && fclose(file) == 0);
+    assert_file_text(path, "changedly save");
+    memstick_fixture_path(path, paths.stick, "PSP/SAVEDATA/NODISC0001/DATA.BIN");
+    assert_file_text(path, "save without a disc ID");
+    assert_file_text(nameless, "save without a disc ID");
+    memstick_set_read_only(source, false);
+}
+
 static void test_memstick_loose_occupant_blocks_resume(const char *base) {
     puts("[LAUNCH_TEST] Unfinished loose-file copy refuses a differing staged occupant");
     const char *legacy_bytes = "NK-G2-LEGACY-PAYLOAD";
@@ -9165,6 +9250,7 @@ int main(int argc, char **argv) {
     test_memstick_bring_in_damaged_journal_is_not_a_long_path(base);
     test_memstick_bring_in_checks_nested_folders(base);
     test_memstick_full_legacy(base);
+    test_memstick_moves_a_read_only_file(base);
     test_memstick_loose_occupant_blocks_resume(base);
     test_memstick_bring_in_after_full_move(base);
     test_memstick_changed_after_move(base);

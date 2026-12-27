@@ -2521,6 +2521,73 @@ static void test_posix_high_fd_above_fd_setsize(void) {
 #endif
 }
 
+/* Flags shared between the test thread and the resolver thread. */
+#ifdef _WIN32
+typedef volatile LONG TFlag;
+static int t_flag_get(TFlag *f) { return (int)InterlockedCompareExchange(f, 0, 0); }
+static void t_flag_set(TFlag *f, int v) { (void)InterlockedExchange(f, (LONG)v); }
+#else
+typedef int TFlag;
+static pthread_mutex_t g_flag_lock = PTHREAD_MUTEX_INITIALIZER;
+static int t_flag_get(TFlag *f) {
+    (void)pthread_mutex_lock(&g_flag_lock);
+    const int v = *f;
+    (void)pthread_mutex_unlock(&g_flag_lock);
+    return v;
+}
+static void t_flag_set(TFlag *f, int v) {
+    (void)pthread_mutex_lock(&g_flag_lock);
+    *f = v;
+    (void)pthread_mutex_unlock(&g_flag_lock);
+}
+#endif
+
+/* Ends a wait that would otherwise never finish because the code is broken. No check measures it,
+ * so a slow or busy PC does not come near it. */
+#define TEST_WATCHDOG_MS 30000u
+
+typedef struct LatchHookCtx {
+    TFlag started;
+    TFlag release;
+    TFlag returned;
+    TFlag winsock_ok;
+    /* Read by the test only once the client has seen the lookup end. */
+    int calls;
+    bool succeed;
+    char last_host[NK_ADHOC_SERVER_MAX_LEN + 1u];
+} LatchHookCtx;
+
+/* Static so a detached resolver may still use it after the client is gone. */
+static LatchHookCtx g_latch;
+
+/* Stands in for a slow getaddrinfo: blocks until the test releases it, then uses Winsock the way
+ * getaddrinfo would. */
+static bool latch_resolve_hook(const char *host, uint8_t out_ipv4[4], void *ctx) {
+    LatchHookCtx *h = (LatchHookCtx *)ctx;
+    h->calls++;
+    snprintf(h->last_host, sizeof(h->last_host), "%s", host ? host : "");
+    t_flag_set(&h->started, 1);
+    const uint64_t end = test_now_ms() + TEST_WATCHDOG_MS;
+    while (!t_flag_get(&h->release) && test_now_ms() < end) test_sleep_ms(1u);
+#ifdef _WIN32
+    SOCKET probe = socket(AF_INET, SOCK_STREAM, 0);
+    t_flag_set(&h->winsock_ok, probe != INVALID_SOCKET);
+    if (probe != INVALID_SOCKET) closesocket(probe);
+#else
+    t_flag_set(&h->winsock_ok, 1);
+#endif
+    if (h->succeed) {
+        out_ipv4[0] = 127u;
+        out_ipv4[1] = 0u;
+        out_ipv4[2] = 0u;
+        out_ipv4[3] = 1u;
+    }
+    t_flag_set(&h->returned, 1);
+    return h->succeed;
+}
+
+/* The probe tests' lookup: it takes a set time and then fails or names this machine. The login tests
+ * hold theirs with the latch above (#5738). */
 typedef struct AsyncDnsHookCtx {
     int calls;
     unsigned delay_ms;
@@ -2647,15 +2714,15 @@ static void test_probe_tries_each_address(void) {
     t_close(data);
 }
 
+/* Login, and what is queued behind it, returns while the lookup is still held (#5738): the hook
+ * ends only once the test releases it, so the order is checked and not a time. */
 static void test_async_dns_resolve_nonblocking_and_failure(void) {
     TestServer srv;
     srv_init(&srv);
 
-    AsyncDnsHookCtx ctx;
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.delay_ms = 120u;
-    ctx.succeed = true;
-    nk_relay_client_set_resolve_hook_for_test(async_dns_test_hook, &ctx);
+    memset((void *)&g_latch, 0, sizeof(g_latch));
+    g_latch.succeed = true;
+    nk_relay_client_set_resolve_hook_for_test(latch_resolve_hook, &g_latch);
 
     NkAdhocRelayConfig cfg = {"slow.example.invalid", srv.lobby_port, srv.data_port,
                               NK_RELAY_PORT_OFFSET};
@@ -2665,20 +2732,21 @@ static void test_async_dns_resolve_nonblocking_and_failure(void) {
     static const uint8_t mac[6] = {0x02, 0x10, 0x20, 0x30, 0x40, 0x51};
     static const uint8_t grp[8] = {'D', '9', 'T', 'E', 'S', 'T', '0', '1'};
 
-    const uint64_t t0 = test_now_ms();
-    const int lrc = t->ops->login(t, mac, "DnsSlow", "ULUS10009");
-    const uint64_t elapsed = test_now_ms() - t0;
-    CHECK(lrc == NK_NET_OK, "async-dns: login returns immediately");
-    CHECK(elapsed < 50u, "async-dns: login did not block on 120ms DNS (%llu ms)",
-          (unsigned long long)elapsed);
-    CHECK(!nk_relay_client_lobby_dead(c), "async-dns: lobby stays alive while resolving");
+    CHECK(t->ops->login(t, mac, "DnsSlow", "ULUS10009") == NK_NET_OK,
+          "async-dns: login queued cleanly");
+    CHECK(!t_flag_get(&g_latch.returned), "async-dns: login returned before the lookup finished");
     CHECK(t->ops->connect(t, grp) == NK_NET_OK,
           "async-dns: connect queued cleanly before resolve finishes");
     const int pdp = t->ops->pdp_open(t, 0x3000u);
     CHECK(pdp >= 0, "async-dns: pdp_open queued cleanly before resolve finishes");
+    t->ops->pump(t);
+    CHECK(!nk_relay_client_lobby_dead(c), "async-dns: lobby stays alive while resolving");
+    CHECK(!t_flag_get(&g_latch.returned),
+          "async-dns: connect, pdp_open and pump did not wait for the lookup");
+    t_flag_set(&g_latch.release, 1);
 
     int joined = 0;
-    for (int i = 0; i < 80 && !joined; i++) {
+    for (uint64_t end = test_now_ms() + TEST_WATCHDOG_MS; !joined && test_now_ms() < end;) {
         test_sleep_ms(5u);
         srv_pump(&srv);
         t->ops->pump(t);
@@ -2689,21 +2757,26 @@ static void test_async_dns_resolve_nonblocking_and_failure(void) {
         }
     }
     CHECK(joined == 1, "async-dns: resolved and processed queued CONNECT_BSSID");
-    CHECK(ctx.calls == 1, "async-dns: single resolution per login (calls=%d)", ctx.calls);
-    CHECK(strcmp(ctx.last_host, "slow.example.invalid") == 0, "async-dns: resolved configured host");
+    CHECK(g_latch.calls == 1, "async-dns: single resolution per login (calls=%d)", g_latch.calls);
+    CHECK(strcmp(g_latch.last_host, "slow.example.invalid") == 0,
+          "async-dns: resolved configured host");
     t->ops->logout(t);
     nk_relay_client_destroy(c);
 
     /* Failure surfaces lobby dead + named error asynchronously. */
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.delay_ms = 20u;
-    ctx.succeed = false;
+    memset((void *)&g_latch, 0, sizeof(g_latch));
     c = nk_relay_client_create(&cfg);
     CHECK(c != NULL, "async-dns-fail: client created");
     t = nk_relay_client_transport(c);
     CHECK(t->ops->login(t, mac, "DnsFail", "ULUS10009") == NK_NET_OK,
           "async-dns-fail: login queued cleanly");
-    for (int i = 0; i < 60 && !nk_relay_client_lobby_dead(c); i++) {
+    t->ops->pump(t);
+    CHECK(!nk_relay_client_lobby_dead(c), "async-dns-fail: lobby stays alive while resolving");
+    CHECK(!t_flag_get(&g_latch.returned),
+          "async-dns-fail: login returned before the lookup finished");
+    t_flag_set(&g_latch.release, 1);
+    for (uint64_t end = test_now_ms() + TEST_WATCHDOG_MS;
+         !nk_relay_client_lobby_dead(c) && test_now_ms() < end;) {
         test_sleep_ms(5u);
         t->ops->pump(t);
     }
@@ -2715,66 +2788,13 @@ static void test_async_dns_resolve_nonblocking_and_failure(void) {
     srv_destroy(&srv);
 }
 
-/* Flags shared between the test thread and the resolver thread. */
-#ifdef _WIN32
-typedef volatile LONG TFlag;
-static int t_flag_get(TFlag *f) { return (int)InterlockedCompareExchange(f, 0, 0); }
-static void t_flag_set(TFlag *f, int v) { (void)InterlockedExchange(f, (LONG)v); }
-#else
-typedef int TFlag;
-static pthread_mutex_t g_flag_lock = PTHREAD_MUTEX_INITIALIZER;
-static int t_flag_get(TFlag *f) {
-    (void)pthread_mutex_lock(&g_flag_lock);
-    const int v = *f;
-    (void)pthread_mutex_unlock(&g_flag_lock);
-    return v;
-}
-static void t_flag_set(TFlag *f, int v) {
-    (void)pthread_mutex_lock(&g_flag_lock);
-    *f = v;
-    (void)pthread_mutex_unlock(&g_flag_lock);
-}
-#endif
-
-typedef struct LatchHookCtx {
-    TFlag started;
-    TFlag release;
-    TFlag returned;
-    TFlag winsock_ok;
-} LatchHookCtx;
-
-/* Static so a detached resolver may still use it after the client is gone. */
-static LatchHookCtx g_latch;
-
-/* Stands in for a slow getaddrinfo: blocks until the test releases it (at most 3 s), then uses
- * Winsock the way getaddrinfo would. */
-static bool latch_resolve_hook(const char *host, uint8_t out_ipv4[4], void *ctx) {
-    LatchHookCtx *h = (LatchHookCtx *)ctx;
-    (void)host;
-    t_flag_set(&h->started, 1);
-    const uint64_t end = test_now_ms() + 3000u;
-    while (!t_flag_get(&h->release) && test_now_ms() < end) test_sleep_ms(1u);
-#ifdef _WIN32
-    SOCKET probe = socket(AF_INET, SOCK_STREAM, 0);
-    t_flag_set(&h->winsock_ok, probe != INVALID_SOCKET);
-    if (probe != INVALID_SOCKET) closesocket(probe);
-#else
-    t_flag_set(&h->winsock_ok, 1);
-#endif
-    out_ipv4[0] = 127u;
-    out_ipv4[1] = 0u;
-    out_ipv4[2] = 0u;
-    out_ipv4[3] = 1u;
-    t_flag_set(&h->returned, 1);
-    return true;
-}
-
 /* Audit 2026-11-17 (F-b9935c48, F-5a546d12): destroying a client while its server name is still
  * resolving does not wait for the lookup. The resolver runs on detached, frees its job itself
  * once it finishes, and keeps its own Winsock reference, so the lookup still works after the
  * client's WSACleanup dropped the last other one. */
 static void test_destroy_detaches_pending_resolve(void) {
     memset((void *)&g_latch, 0, sizeof(g_latch));
+    g_latch.succeed = true;
 #ifdef _WIN32
     /* Drop main's reference: from here only the client and its resolver hold Winsock. */
     WSACleanup();
@@ -2789,7 +2809,7 @@ static void test_destroy_detaches_pending_resolve(void) {
         static const uint8_t mac[6] = {0x02, 0x41, 0x42, 0x43, 0x44, 0x45};
         CHECK(t->ops->login(t, mac, "Detach", "ULUS10009") == NK_NET_OK,
               "detach: login started a lookup");
-        for (uint64_t end = test_now_ms() + 2000u;
+        for (uint64_t end = test_now_ms() + TEST_WATCHDOG_MS;
              test_now_ms() < end && !t_flag_get(&g_latch.started);)
             test_sleep_ms(1u);
         CHECK(t_flag_get(&g_latch.started), "detach: the resolver is inside its lookup");
@@ -2801,7 +2821,7 @@ static void test_destroy_detaches_pending_resolve(void) {
               nk_relay_client_resolve_jobs_live_for_test(), live_before);
     }
     t_flag_set(&g_latch.release, 1);
-    for (uint64_t end = test_now_ms() + 5000u;
+    for (uint64_t end = test_now_ms() + TEST_WATCHDOG_MS;
          test_now_ms() < end && nk_relay_client_resolve_jobs_live_for_test() != live_before;)
         test_sleep_ms(1u);
     CHECK(nk_relay_client_resolve_jobs_live_for_test() == live_before,

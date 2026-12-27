@@ -145,9 +145,6 @@ NkFontSlotCheck nk_font_check_cache_slot_file(const char *user_data_root, NkFont
  * those sixteen files. */
 const char *nk_font_latin_index_filename(int index);
 int nk_font_latin_index_from_filename(const char *name);
-/* The project font file of a Latin index's own family and style (nkltn.pgf for index 0,
- * nkltns.pgf for 8, nkltnN.pgf for the others), or NULL outside 0..15. */
-const char *nk_font_project_latin_index_file(int index);
 /* The file name a PSP keeps the Japanese or Korean system font under in flash0:/font
  * (jpn0.pgf, kr0.pgf), which the slot's served name stands for. NULL for the Latin slot, whose
  * sixteen files nk_font_latin_index_filename names, and for any other value. */
@@ -292,14 +289,6 @@ int nk_font_remove_imports(const char *user_data_root,
 /* Whether nk_font_remove_imports with every slot named has something to clear: a font file, valid
  * or not, or the manifest, which may outlive its files or be unreadable. */
 bool nk_font_has_imports(const char *user_data_root);
-
-/* Resolve the active font directory for runtime launch. user_data_root is the per-user data
- * directory, the same root the import writes; a runtime root does not move it. If the cache
- * manifest is OK, resolves <user_data_root>/fonts/v2; else <fallback_root>/font when it exists. */
-bool nk_font_resolve_directory(const char *user_data_root,
-                               const char *fallback_root,
-                               char *out_dir,
-                               size_t max_len);
 
 #ifdef __cplusplus
 }

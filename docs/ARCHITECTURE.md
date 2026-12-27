@@ -266,6 +266,10 @@ These tools run on the development host before the native compiler.
 `codegen.py` is the translation core.
 
 - **Function discovery:** consumes `analyze.py` results.
+- **Code after padding:** code that nothing names but that follows a return is an entry at the word
+  after the return's delay slot. When that word is `nop` padding, the first instruction after the
+  padding is an entry too (#5708), because a computed jump to it names that instruction. A bare
+  `jr $ra` there is not one, nor is a word that known code already owns.
 - **Non-code in an image without relocation evidence:** when the analyzer has no relocation
   evidence for an image (`relocated_words` is `None`), it cannot tell a word that holds a code
   address from any other. That is an overlay or an `ET_EXEC` executable loaded at a fixed address,
@@ -279,7 +283,9 @@ These tools run on the development host before the native compiler.
   every withdrawn address a boundary), and withdraws it when that body holds a word
   `reserved_encoding` judges no instruction (a reserved opcode, SPECIAL function or REGIMM `rt`,
   or a `blez`/`bgtz` form with `rt` set). The emitter and the interpreter refuse every such word,
-  so codegen could not have translated that body: a withdrawal takes no translation away. The body
+  so codegen could not have translated that body: a withdrawal takes no translation away. The
+  padding after a return is judged by the code it pads, since an entry there ends the padding's own
+  body: it is withdrawn, and void, when that code is. The body
   judged is the split walk's (no edge enters another entry), which every form of the generated
   walk owns. A seed that a body which stays may own (the unsplit walk's reach of a kept entry or
   of a clean candidate, which follows a conditional edge into another entry) is never withdrawn,
@@ -524,7 +530,8 @@ link set, and exception entry does not clear it (the handler's `eret` does).
 
 Forward progress. Interrupts are delivered and threads switched only from `sr_yield()` or from
 inside an HLE call, and `sr_yield()` is reached only from `SR_YIELD`, which the generated code
-places at function entry and on backward branches. An `ll .. sc` window that contains no call, no
+places at function entry and on backward branches, and from the same yield point in the dispatcher
+and at the interpreter's taken backward transfers. An `ll .. sc` window that contains no call, no
 backward branch and no syscall -- the shape of every retry loop `L: ll; ...; sc; beqz L` -- has
 no clearing point inside it, so its `sc` succeeds on the first pass after any earlier failure.
 The retry branch's own `SR_YIELD` runs after the failed `sc` and before the next `ll`, outside
@@ -686,7 +693,9 @@ each unit's fallback from `<game>_recomp_opt.mk`, and compiles generated C with 
 `RECOMP_FLAGS`, `-fno-strict-aliasing` included. Both Android title routes compile every object
 with `-fvisibility=hidden` and link with `-Wl,-Bsymbolic`, so calls between generated bodies and
 reads of runtime globals bind inside the library instead of through the PLT and GOT
-(`tools/test_android_build.py` checks a built library).
+(`tools/test_android_build.py` checks a built library). On arm64 both also pass
+`-mno-outline-atomics`, so an atomic operation is inline and not a call to a helper that picks the
+instructions at run time; the library still runs on every arm64 CPU (#4665).
 Runtime, generated-code, and codegen profile changes have separate content-addressed invalidation
 stamps. C objects emit `-MMD -MP` dependency files so transitive headers participate in freshness.
 The [`Makefile`](../Makefile) is the source of truth for the current optimization split and
@@ -698,6 +707,7 @@ generated chunk policy.
 the areas it names. Re-check live source before changing these; PR numbers are navigation, not evidence.
 
 - **PR #118:** the interpreter is a fail-closed floor: only analyzer-owned spans run, unsupported forms fail closed; not an all-Allegrex interpreter.
+- **Issue #5640:** a taken backward transfer in the interpreter is a yield point, after its delay slot, as a loop edge of generated code is; it adds no instruction form and names no resume point.
 - **PR #126:** a `jr`/`jalr` target is latched at transfer, before link writes and the delay slot.
 - **PR #127:** `dispatch_call` carries `target` and `resume_pc`; CALL and TAIL differ; live `$ra` is not a resume descriptor.
 - **PR #128:** cosimulation compares AOT/interpreter state, CALL/TAIL cells included; its negative corpus fails closed; a build-only mutant is not a valid semantic kill.
@@ -778,6 +788,13 @@ coroutine stack has a `PROT_NONE` guard band below it, as Windows fiber stacks h
 so an overrun that escapes the check faults instead of writing into the next guest thread's
 stack.
 
+A guest module's import stubs come from its own import table, not from a section's name: one retail toolchain gives
+each imported library a stub section of its own (`.sceStub.text.<library>`, #6071). Every stub whose two words the
+module's file holds gets its import body, whether the module is runtime-placed or at a fixed address
+(`import_stub_placement` in `tools/analyze.py`). The interpreter may run a stub's words only where the module's
+sections and segment flags make them executable. Codegen names each stub that gets no body
+(`IMPORT_STUB_WITHOUT_BODY`), the executable's included.
+
 A `jr` or `jalr` latches its target register at the transfer, before its link write and delay
 slot (PR #126), with bits 1:0 cleared: the PSP runs a jump to an aligned address + 1, + 2 or + 3
 from the aligned word and links next+0 (pspautotests e37443a6 `tests/cpu/jump/unaligned.expected`,
@@ -811,7 +828,11 @@ not a dispatch: a jump onto the resume PC of a live linked call, with `$sp` exac
 entry `$sp`, as a swapcontext-style switch ends with `jr $a1`. It ends the drain as that call's
 return (`sr_aot_return_boundary_capture_tail_return`), and the call site's end check unwinds the
 frames in between. Only the innermost live call with that resume PC counts, and never past a
-dispatch-owned call or a callback or interrupt floor. A linked call the interpreter makes from a
+dispatch-owned call or a callback or interrupt floor. A `jr $ra` onto a linked call's own resume PC
+is that call's return at any `$sp`, because a callee may switch stacks. The interpreter applies both
+rules to its own call before it fetches the next instruction. It compares the target with the resume
+PC the call site named, never with the live `$ra`. When it reached that same call site and made the
+call inline, a `jr $ra` on another `$sp` ends the inner call first (#3730). A linked call the interpreter makes from a
 TAIL step, or from a run a checked generated site began, is a checked call too, so such a return
 can unwind through it. A move of a loaded word into `$sp` (`lw a1, ...; move sp, a1`) is a load
 of `$sp`, in generated code and in the interpreter alike. A link write replaces any loaded word
@@ -841,9 +862,13 @@ its own before it decides any write of `$sp`, so a subu where a path that gives 
 another value joins one that gives it a negative one is an alloca, whichever path it walks
 first; a subu that is a delay slot and a branch target is decided by both ways in (review
 of #3873). The walk forgets a value at a call and does not follow one through memory, so a subu of
-a value it cannot see stays an alloca. Once a restore is void, the first restore recorded after
-the release is the chain's. A body that leaves that way by returning tells the drain that ran it
-(`sr_tail_note_exit`), and so does a computed step's chain, for the enclosing drain and for an
+a value it cannot see stays an alloca. The interpreter uses the live operands for a register
+adjustment by `add`, `addu`, `sub`, or `subu`. When the adjustment reaches the entry `$sp` or
+higher, it bounds the release by the resulting `$sp`; a `sub` or `subu` counts only when it moved
+`$sp` up. So for a `subu` of a negative value the frame walk cannot see, the tiers differ: the
+interpreter follows the stack the guest moved to, and generated code restores the entry `$sp`. Once
+a restore is void, the first restore recorded after the release is the chain's. A body that leaves
+that way by returning tells the drain that ran it (`sr_tail_note_exit`), and so does a computed step's chain, for the enclosing drain and for an
 interpreted caller's continuation.
 
 The slot is never live across a yield, syscall, dispatch entry or unwind; each of those refuses a
@@ -909,7 +934,8 @@ two tiers differ in state a save state and a replay checkpoint both hold:
   instruction, and a checkpoint hashes the whole `CpuState` (`nk_ckpt_add_cpu`).
 - yield points: every `SR_YIELD` counts down the slice and, under `SR_DETERMINISTIC_CLOCK=1`, each
   `sr_yield` charges guest time. Where they sit (a body's entry, a taken backward branch, the
-  dispatcher) is decided by `tools/codegen.py`; the interpreter has none.
+  dispatcher) is decided by `tools/codegen.py`; the interpreter's are its taken backward transfers
+  (#5640), a returning `jr $ra` among them, and it has none at a function's entry.
 - `$sp` at a return: a callable body ends with `s->r[29] = _sp_entry`, where an interpreted
   `jr $ra` leaves `$sp` as the instructions set it (the `spleak` cell).
 - coverage: the interpreter decodes only the forms a cosimulation cell executes. This one decides
@@ -1344,7 +1370,7 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | Diagnostic stream drain (`src/rt/debug.c`, [#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) | A native thread, Windows only, started when stdout or stderr is redirected | Every 50 ms it writes the C runtime's buffered stdout and stderr text to the log. It reads no guest memory and writes nothing the guest reads, so a paused guest observes nothing. |
 | Android output pump (`src/core/nk_platform_posix.c`, [#360](https://github.com/Jstar269/nakagawa-recomp/issues/360)) | A native thread, Android only, started by `nk_platform_host_startup` | An app process's stdout and stderr go nowhere on Android, so it copies their text, line by line, to the system log and to the run log. It reads no guest memory and writes nothing the guest reads, so a paused guest observes nothing. |
 | Texture-scaling workers (`src/rt/gpu_sdl3vk/tex_scale.c`, [#1273](https://github.com/Jstar269/nakagawa-recomp/issues/1273)) | Two native threads, started at the first scaling job of an Enhanced or Ace run with `texscale` on | They scale a host copy of texels the renderer already decoded and write only a host buffer. The runtime thread takes a finished copy at a later texture lookup, so nothing reaches guest memory except through the GE rendering row below, and a paused guest observes nothing. |
-| Archive discovery opens (`src/rt/hle_data.c` `archive_mount_parallel`, [#4813](https://github.com/Jstar269/nakagawa-recomp/issues/4813)) | Up to 15 native helper threads, Windows only, while `sr_host_data_prepare` mounts 32 or more archives at game start; joined before it returns | Each opens a staged archive and reads its member table into host memory, writing only its own result slot. The runtime thread joins them and mounts the archives in sorted order before the scheduler or any guest thread exists (`src/rt/driver.c`), so there is no guest to observe them. |
+| Side-by-side file opens (`src/core/nk_platform_win32.c` `nk_platform_run_slots`, [#4813](https://github.com/Jstar269/nakagawa-recomp/issues/4813), [#4820](https://github.com/Jstar269/nakagawa-recomp/issues/4820)) | Up to 15 native helper threads, Windows only, while `sr_host_data_prepare` opens 32 or more archives or loose files at game start; joined before it returns. The launcher uses the same call for its source files, in its own process | In the runtime each opens a staged archive and reads its member table into host memory, or opens and closes a loose file, writing only its own result slot. The runtime thread joins them, then mounts the archives in sorted order or publishes the loose index, before the scheduler or any guest thread exists (`src/rt/driver.c`), so there is no guest to observe them. |
 | RetroAchievements frame service (`src/core/nk_platform_win32.c`, [#1316](https://github.com/Jstar269/nakagawa-recomp/issues/1316)) | A native thread in the player's process, not the runtime's, Windows only, started when a game is launched with achievements on | At each delivered VBLANK the runtime signals it and waits on the runtime thread (`sched_set_vblank_host`) until it answers, so the guest is stopped while it reads the shared guest memory once for that frame through rcheevos. It writes no guest memory. When the player stops serving, the runtime's next VBLANK sees the stop and turns its hook off. |
 | Preemption timer (`src/rt/sched.c`, [#1296](https://github.com/Jstar269/nakagawa-recomp/issues/1296)) | A native thread, paced runs started by the driver | It sleeps until the earliest timed wait of a thread stronger than the running one runs out, then ends the running slice so the next yield point enters the scheduler. It reads no guest memory and writes only the slice counter and `sr_preempt_due`, which the runtime thread resets at every switch, so a paused guest observes nothing. A yield point counts the slice with a plain load and store, not a locked read-modify-write, and also ends it while `sr_preempt_due` is raised, so a count that overwrites the timer's store still ends the slice ([#3983](https://github.com/Jstar269/nakagawa-recomp/issues/3983)). The timer's thread and the runtime thread that starts it ask the host for high priority. On Windows that needs no privilege; on Linux it means nice -10, which an ordinary session refuses (and which threads the runtime thread creates later inherit when it is granted). A refusal leaves normal priority and is logged once, with its cause. |
 | Host worker (`src/rt/sched.c` `sched_host_work_*`, [#2361](https://github.com/Jstar269/nakagawa-recomp/issues/2361)) | A native thread, started at the first item of a paced run | It makes a host call that would block the runtime thread: today a `sceIoRead`'s read of the disc image (`io_disc_fetch_run` in `src/rt/hle_io.c`), into a host buffer. It reads and writes no guest memory. The guest thread that asked waits in the scheduler and copies the bytes itself when its wait ends, so a paused guest, whose threads do not run, takes nothing; the read's results, refusals and position are the same call's as without the worker. Under the turbo and deterministic clocks nothing is handed over. |
@@ -1357,7 +1383,7 @@ cannot observe it ([#1159](https://github.com/Jstar269/nakagawa-recomp/issues/11
 | GE rendering and readback (`src/rt/gpu_sdl3vk/ge_gpu.c`) | The host GPU | Results reach guest memory only through the read barrier the runtime thread takes before a guest read or a present. Its timing changes when bytes are copied, never what the guest reads. |
 
 Two source guards in `tools/test_sched_invariants.py` keep this table complete. One fails when a
-native thread creator appears outside the ad hoc relay DNS resolver, keyboard, diagnostic-stream, Android output-pump, texture-scaling, archive-discovery and scheduler files, or a third one in the scheduler's (it has the preemption timer and the host worker). The other fails when a host callback
+native thread creator appears outside the ad hoc relay DNS resolver, keyboard, diagnostic-stream, Android output-pump, texture-scaling, Windows platform and scheduler files, or a third one in the scheduler's (it has the preemption timer and the host worker) or in the Windows platform's (the frame service and the file opens). The other fails when a host callback
 entry appears that is not listed above: SDL audio, timer, event-watch and dialog callbacks, OS
 thread pools, waits, timers, completion routines, and Media Foundation work queues. Before new
 host work is added, its row must say how a paused guest is kept from observing it.

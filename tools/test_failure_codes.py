@@ -153,11 +153,11 @@ def _c_body(text: str, name: str, relative: str) -> str:
 ROUTE_SOURCES = (
     "tools/nk_cli.py", "tools/title_codegen_plan.py", "tools/package_notices.py",
     "tools/imports.py", "tools/psp_import_table.py", "tools/analyze.py", "tools/codegen.py",
-    "tools/nk_core/iso_inspect.py",
+    "tools/nk_core/iso_inspect.py", "tools/nk_core/n3ds_export.py",
 )
 ROUTE_EXCEPTIONS = {
     "PackageRouteError": 0, "ImportTableError": 0, "ExperimentalModuleIntakeError": 0,
-    "ExperimentalProfileBuildError": 0,
+    "ExperimentalProfileBuildError": 0, "N3dsExportError": 0,
 }
 
 #: Player and core sources whose literals the problem report can show.
