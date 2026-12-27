@@ -38,6 +38,8 @@ endif
 # The project PGFs depend only on their pinned sources and the converter, not on the title
 # or build configuration, so every BUILD_DIR under one BUILD_ROOT shares one generated set
 # (the platform ladder's rungs and each title build would otherwise regenerate them).
+# Two builds may make them at the same time: each file is put in place whole, and the PGF, the
+# one Make looks at, comes last, after its licence text and manifest.
 PROJECT_FONT_GENERATED_DIR := $(BUILD_ROOT)/project-font
 PROJECT_FONT_GENERATED_DIR_PY := $(subst \,/,$(PROJECT_FONT_GENERATED_DIR))
 
@@ -70,8 +72,8 @@ project-$(1)-font: $(PROJECT_FONT_GENERATED_DIR)/$(2)
 
 $(PROJECT_FONT_GENERATED_DIR)/$(2): $(3) $(4) $(5) tools/ttf2pgf.py tools/pgf_writer.py docs/cleanroom/PGF_CONVERTER_SPEC.md mk/housekeeping.mk
 	@$(call nk_mkdir,$(PROJECT_FONT_GENERATED_DIR_PY))
+	"$(PYTHON)" -c "import sys; sys.path.insert(0, 'tools'); from pathlib import Path; from build_profile import put_in_place; put_in_place('$(PROJECT_FONT_GENERATED_DIR_PY)/$(basename $(2))-OFL.txt', Path('$(5)').read_bytes())"
 	"$(PYTHON)" tools/ttf2pgf.py "$$@" "$(3)" --pin "$(4)" $(6) $(8) --font-name "$(7)" --font-type "$(9)" --manifest "$(PROJECT_FONT_GENERATED_DIR_PY)/$(basename $(2)).json"
-	"$(PYTHON)" -c "import shutil; shutil.copyfile('$(5)', '$(PROJECT_FONT_GENERATED_DIR_PY)/$(basename $(2))-OFL.txt')"
 endef
 
 # The same for a font drawn from two pinned sources: the first draws every character it has and the
@@ -84,8 +86,8 @@ project-$(1)-font: $(PROJECT_FONT_GENERATED_DIR)/$(2)
 
 $(PROJECT_FONT_GENERATED_DIR)/$(2): $(3) $(4) $(5) $(10) $(11) $(12) $(PSP_MEASURED_LATIN_METRICS) tools/ttf2pgf.py tools/pgf_writer.py docs/cleanroom/PGF_CONVERTER_SPEC.md mk/housekeeping.mk
 	@$(call nk_mkdir,$(PROJECT_FONT_GENERATED_DIR_PY))
+	"$(PYTHON)" -c "import sys; sys.path.insert(0, 'tools'); from pathlib import Path; from build_profile import put_in_place; parts = [Path(p).read_text(encoding='utf-8') for p in ('$(5)', '$(12)')]; put_in_place('$(PROJECT_FONT_GENERATED_DIR_PY)/$(basename $(2))-OFL.txt', ('$(13):\n\n' + parts[0] + '\n\n$(14) (the characters $(13) lacks):\n\n' + parts[1]).encode('utf-8'))"
 	"$(PYTHON)" tools/ttf2pgf.py "$$@" "$(3)" --pin "$(4)" --fallback "$(10)" --fallback-pin "$(11)" $(6) $(8) --font-name "$(7)" --font-type "$(9)" --manifest "$(PROJECT_FONT_GENERATED_DIR_PY)/$(basename $(2)).json"
-	"$(PYTHON)" -c "from pathlib import Path; parts = [Path(p).read_text(encoding='utf-8') for p in ('$(5)', '$(12)')]; Path('$(PROJECT_FONT_GENERATED_DIR_PY)/$(basename $(2))-OFL.txt').write_text('$(13):\n\n' + parts[0] + '\n\n$(14) (the characters $(13) lacks):\n\n' + parts[1], encoding='utf-8', newline='\n')"
 endef
 
 # The console's two Latin sizes, 10.125 and 7 points at 128 dpi (#2005, font/README.md). Every face of
@@ -212,8 +214,8 @@ NOTO_SANS_JP := assets/fonts/ui/noto-sans-jp
 project-japanese-font: $(PROJECT_FONT_GENERATED_DIR)/nkjpn.pgf
 $(PROJECT_FONT_GENERATED_DIR)/nkjpn.pgf: $(NOTO_SANS_JP)/NotoSansJP-Regular.ttf tests/fixtures/fonts/notosansjp/PIN.json $(NOTO_SANS_JP)/OFL.txt tests/fixtures/fonts/mplus1p/MPLUS1p-Regular.ttf tests/fixtures/fonts/mplus1p/PIN.json tests/fixtures/fonts/mplus1p/OFL.txt tools/ttf2pgf.py tools/pgf_writer.py docs/cleanroom/PGF_CONVERTER_SPEC.md mk/housekeeping.mk
 	@$(call nk_mkdir,$(PROJECT_FONT_GENERATED_DIR_PY))
+	"$(PYTHON)" -c "import sys; sys.path.insert(0, 'tools'); from pathlib import Path; from build_profile import put_in_place; parts = [Path(p).read_text(encoding='utf-8') for p in ('$(NOTO_SANS_JP)/OFL.txt', 'tests/fixtures/fonts/mplus1p/OFL.txt')]; put_in_place('$(PROJECT_FONT_GENERATED_DIR_PY)/nkjpn-OFL.txt', ('Noto Sans JP:\n\n' + parts[0] + '\n\nM PLUS 1p (the characters Noto Sans JP lacks):\n\n' + parts[1]).encode('utf-8'))"
 	"$(PYTHON)" tools/ttf2pgf.py "$@" "$(NOTO_SANS_JP)/NotoSansJP-Regular.ttf" --pin tests/fixtures/fonts/notosansjp/PIN.json --fallback tests/fixtures/fonts/mplus1p/MPLUS1p-Regular.ttf --fallback-pin tests/fixtures/fonts/mplus1p/PIN.json --japanese-text $(PROJECT_JAPANESE_FONT_ARGS) --font-name "Nakagawa Open Japanese" --font-type "Regular" --manifest "$(PROJECT_FONT_GENERATED_DIR_PY)/nkjpn.json"
-	"$(PYTHON)" -c "from pathlib import Path; parts = [Path(p).read_text(encoding='utf-8') for p in ('$(NOTO_SANS_JP)/OFL.txt', 'tests/fixtures/fonts/mplus1p/OFL.txt')]; Path('$(PROJECT_FONT_GENERATED_DIR_PY)/nkjpn-OFL.txt').write_text('Noto Sans JP:\n\n' + parts[0] + '\n\nM PLUS 1p (the characters Noto Sans JP lacks):\n\n' + parts[1], encoding='utf-8')"
 $(eval $(call PROJECT_FONT_RULE,korean,nkkr.pgf,tests/fixtures/fonts/gowundodum/GowunDodum-Regular.ttf,tests/fixtures/fonts/gowundodum/PIN.json,tests/fixtures/fonts/gowundodum/OFL.txt,--ks-x-1001-korean,Nakagawa Open Korean,$(PROJECT_KOREAN_FONT_ARGS),Regular))
 
 project-fonts: $(PROJECT_FONT_SLOT_TARGETS)
