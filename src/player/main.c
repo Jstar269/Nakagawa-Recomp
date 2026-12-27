@@ -682,15 +682,30 @@ static void player_open_next_dropped_disc(PlayerApp *app) {
     player_take_picked_file(app, path);
 }
 
+/* The nickname question is open, or a first launch is about to show it (#4650): the prompt and
+   the editor that Settings opens, which its other fields share. What would put another screen
+   under it waits: the developer log is not opened, and a dropped file or an import opens once
+   it is answered. */
+static bool player_nickname_question_open(PlayerApp *app, const PlayerUiNk *ui) {
+    return player_ui_nk_nickname_open(ui) ||
+           (player_ui_nk_view_active(ui, app) && player_app_nickname_prompt_visible(app));
+}
+
 /* The end of a drop, whether SDL bracketed it with begin and complete or sent a lone file: a
    worker that owns the current game's files ignores it, as a dropped file always was then
    (nothing waits to open later). During build tools setup even the first image
-   or a long-path refusal waits for the library. */
-static void player_finish_drop(PlayerApp *app) {
+   or a long-path refusal waits for the library. Over the nickname question they wait for its
+   answer. */
+static void player_finish_drop(PlayerApp *app, const PlayerUiNk *ui) {
     player_app_drop_finish(app);
     if (app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS) return;
     if (app->wizard.is_extracting || app->psn_conversion_active) {
         player_app_drop_discard(app, "a game is being set up");
+        return;
+    }
+    if (player_nickname_question_open(app, ui)) {
+        app->drop_held = true;
+        app->drop_held_view = app->active_view;
         return;
     }
     player_app_drop_show_refusal(app);
@@ -1418,6 +1433,17 @@ static bool player_confirm_quit(SDL_Window *window, PlayerApp *app) {
  * remain owned by the loop because they carry live handles. */
 /* Select is held: with R it toggles the developer log panel. */
 static bool s_pad_select_held;
+/* B on the Controls page's buttons: a short press is only shown there, a held one goes back. */
+static NkPadHold s_pad_back_hold;
+
+/* The Controls page itself, not a calibration step, the mouse aiming settings or a control
+   waiting to be bound: there B has its own meaning. */
+static bool player_controls_buttons_shown(const PlayerApp *app) {
+    return app->active_view == VIEW_CONTROLLER_SETTINGS &&
+           !input_settings_is_capturing(&app->input_settings) &&
+           !input_settings_is_calibrating(&app->input_settings) &&
+           !input_settings_aim_is_open(&app->input_settings);
+}
 
 /* Back, from Escape or the controller's East button: one ladder of views, so a
    view added later goes back the same way from both. Only Escape cancels a
@@ -1425,7 +1451,9 @@ static bool s_pad_select_held;
    quit at the library, where the next UI asks instead (PLAYER_UI_ROUTE_LEAVE). */
 static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
                            bool from_keyboard) {
-    if (app->active_view == VIEW_SETUP_WIZARD) {
+    if (player_app_asking_remove_fonts(app)) {
+        player_app_answer_remove_fonts(app, false);
+    } else if (app->active_view == VIEW_SETUP_WIZARD) {
         player_app_wizard_back(app);
     } else if (app->active_view == VIEW_CONTROLLER_SETTINGS) {
         if (from_keyboard && input_settings_is_capturing(&app->input_settings)) {
@@ -1457,9 +1485,9 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
         player_app_achievements_card_not_now(app);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
         player_app_close_achievements_sign_in(app);
-    } else if (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open) {
-        player_app_close_license_document(app);
-    } else if (app->active_view == VIEW_PREREQ_ABOUT ||
+    } else if (app->active_view == VIEW_PREREQ_ABOUT) {
+        player_app_close_notices(app);
+    } else if ((app->active_view == VIEW_SETTINGS && app->performance_page) ||
                app->active_view == VIEW_BUILD_CACHE ||
                app->active_view == VIEW_UPDATES ||
                app->active_view == VIEW_CONFIRM_FACTORY_RESET ||
@@ -1541,6 +1569,10 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         if (player_app_close_request_batch_claim(
                 close_request_handled_in_batch) &&
             player_confirm_quit(window, app)) {
+            /* Closing the window on the question about newer versions is No (#5840). */
+            if (player_ui_nk_update_question_open(next_ui)) {
+                player_app_update_question_answer(app, false);
+            }
             *running = false;
         }
         return true;
@@ -1568,6 +1600,8 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         return true;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
     case SDL_EVENT_WINDOW_FOCUS_LOST:
+        /* B held on the Controls page does not go back while another window has the pad. */
+        if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST) s_pad_back_hold.down = false;
         /* The launcher music pauses while the window is away (#2207). */
         player_ui_nk_note_window_focus(next_ui, event->type == SDL_EVENT_WINDOW_FOCUS_GAINED);
         return true;
@@ -1596,7 +1630,7 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             return true;
         }
         if (!event->key.repeat && event->key.key == SDLK_F12 &&
-            app->settings.developer_mode) {
+            app->settings.developer_mode && !player_nickname_question_open(app, next_ui)) {
             /* The developer log panel, from any launcher view. */
             if (app->active_view == VIEW_DEVELOPER_LOG) {
                 player_app_close_developer_log(app);
@@ -1666,8 +1700,10 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         if (event->gbutton.button == SDL_GAMEPAD_BUTTON_BACK) {
             s_pad_select_held = true;
         } else if (event->gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER &&
-                   s_pad_select_held && app->settings.developer_mode) {
-            /* Select + R: the developer log panel. */
+                   s_pad_select_held && app->settings.developer_mode &&
+                   app->active_view != VIEW_CONTROLLER_SETTINGS &&
+                   !player_nickname_question_open(app, next_ui)) {
+            /* Select + R: the developer log panel, except where buttons are tried. */
             if (app->active_view == VIEW_DEVELOPER_LOG) {
                 player_app_close_developer_log(app);
             } else {
@@ -1702,6 +1738,16 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             input_settings_feed_capture_source(&app->input_settings, src);
             return true;
         }
+        /* The Controls page is open, drawn or not: a pad's buttons are tried there. B keeps its
+           own meaning in the calibration and the mouse aiming settings, below. */
+        if (use_next_ui && app->active_view == VIEW_CONTROLLER_SETTINGS &&
+            (event->gbutton.button != SDL_GAMEPAD_BUTTON_EAST ||
+             player_controls_buttons_shown(app))) {
+            if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST) {
+                nk_pad_hold_press(&s_pad_back_hold, event->gbutton.which, SDL_GetTicks());
+            }
+            return player_ui_nk_try_pad_button(next_ui, event);
+        }
         if (use_next_ui && !(event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST &&
                              !player_view_is_library(app->active_view))) {
             return player_ui_nk_handle_event(next_ui, event);
@@ -1713,6 +1759,7 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
         return true;
     case SDL_EVENT_GAMEPAD_BUTTON_UP:
         if (event->gbutton.button == SDL_GAMEPAD_BUTTON_BACK) s_pad_select_held = false;
+        if (event->gbutton.button == SDL_GAMEPAD_BUTTON_EAST) s_pad_back_hold.down = false;
         if (use_next_ui) return player_ui_nk_handle_event(next_ui, event);
         return false;
     case SDL_EVENT_FINGER_MOTION:
@@ -1733,11 +1780,11 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             /* A host that sends no begin and complete delivers a lone file. */
             const bool in_batch = app->drop_active;
             if (event->drop.data) player_app_drop_add(app, event->drop.data);
-            if (!in_batch) player_finish_drop(app);
+            if (!in_batch) player_finish_drop(app, next_ui);
         }
         return true;
     case SDL_EVENT_DROP_COMPLETE:
-        player_finish_drop(app);
+        player_finish_drop(app, next_ui);
         return true;
     case SDL_EVENT_RENDER_DEVICE_RESET:
         /* Every texture is lost: the next UI's backend drops its own, whichever view
@@ -1840,7 +1887,7 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             app->request_font_folder_picker = true;
             break;
         case PLAYER_UI_WIZARD_REMOVE_FONTS:
-            player_app_fonts_remove_imports(app);
+            player_app_ask_remove_fonts(app);
             break;
         case PLAYER_UI_WIZARD_PSP_FONTS:
             player_app_fonts_import_from_psp(app);
@@ -1872,7 +1919,7 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
 #define NK_PLAYER_BUILD_COMMIT ""
 #endif
 
-/* The version a report names: "v0.0.4", with the source commit when the
+/* The version a report names: "v0.1.0", with the source commit when the
    build knows it. */
 static const char *player_report_version(void) {
     static char version[64];
@@ -2009,6 +2056,7 @@ typedef struct {
     char log_path[NK_MAX_PATH];
     bool ok;
     NkUpdateCheckResult check;
+    bool download_good;          /* a check: zip_path is still the download of `release` */
     NkUpdateError error;
 } PlayerUpdateJob;
 
@@ -2041,6 +2089,9 @@ static int SDLCALL player_update_thread_main(void *userdata) {
             /* NULL: this build's platform, on the Early Release channel. */
             job->ok = nk_update_check(NULL, job->transport, job->transport_context,
                                       NK_PLAYER_VERSION, &job->check, &job->error);
+            /* The download an earlier step left, checked as Install checks it again. */
+            job->download_good = job->zip_path[0] != '\0' &&
+                                 nk_update_download_unchanged(job->zip_path, &job->archive_identity);
             break;
         case PLAYER_UPDATE_JOB_DOWNLOAD:
             job->ok = nk_update_download(job->transport, job->transport_context, &job->release,
@@ -2096,8 +2147,12 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     job->transport = player_ui_test_update_transport();
     job->release = app->update.check.newest;
     job->has_signing_keys = player_update_signing_keys(&job->signing_keys);
-    snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
-    job->archive_identity = app->update.archive_identity;
+    /* A download that is unpacked is done with: a check does not keep it, or the page would offer
+       an Install that ends in "Already unpacked". */
+    if (kind != PLAYER_UPDATE_JOB_CHECK || !app->update.install_dir[0]) {
+        snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
+        job->archive_identity = app->update.archive_identity;
+    }
     if (!nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
         snprintf(job->downloads_dir, sizeof(job->downloads_dir), "%s%cdownloads", data_dir,
                  nk_platform_path_separator()) >= (int)sizeof(job->downloads_dir)) {
@@ -2163,6 +2218,20 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                        : kind == PLAYER_UPDATE_JOB_DOWNLOAD ? "update download" : "update install");
 }
 
+/* Whether a finished check leaves the download made before it (#5920): the file is as it was
+   checked, and the newest release still lists that file or the check failed. A newer
+   release, a replaced file or a release taken back forgets it. */
+static bool player_update_keeps_download(const PlayerUpdateJob *job) {
+    const NkUpdateRelease *newest = &job->check.newest;
+    if (job->kind != PLAYER_UPDATE_JOB_CHECK || !job->download_good) return false;
+    if (!job->ok) return true;
+    return job->check.newer && newest->has_zip && strcmp(newest->tag, job->release.tag) == 0 &&
+           strcmp(newest->zip_name, job->release.zip_name) == 0 &&
+           newest->zip_size == job->archive_identity.size_bytes &&
+           (!newest->zip_digest[0] ||
+            strcmp(newest->zip_digest, job->archive_identity.sha256) == 0);
+}
+
 /* The main loop's half: progress, then the finished step's result. */
 static void player_update_poll(PlayerApp *app) {
     PlayerUpdateJob *job = s_update_job;
@@ -2176,13 +2245,29 @@ static void player_update_poll(PlayerApp *app) {
     if (!job->ok) {
         player_dev_log_add(app, "update", "%s: %s%s%s", job->error.code, job->error.message,
                            job->error.detail[0] ? " Transport: " : "", job->error.detail);
+    }
+    if (player_update_keeps_download(job)) {
+        /* As the download left it, so the page offers Install, which checks the file once more. */
+        if (job->ok) app->update.check = job->check;
+        else app->update.check.newest = job->release;
+        app->update.check.newer = true;
+        snprintf(app->update.zip_path, sizeof(app->update.zip_path), "%s", job->zip_path);
+        app->update.archive_identity = job->archive_identity;
+        app->update.received_bytes = job->release.zip_size;
+        app->update.phase = PLAYER_UPDATE_DOWNLOADED;
+        player_dev_log_add(app, "update", "the download of %s is kept", job->release.tag);
+    } else if (!job->ok) {
         if (job->kind == PLAYER_UPDATE_JOB_CHECK && app->update.from_start) {
             /* The check at start never shows a failure; Check for updates does. */
             app->update.phase = PLAYER_UPDATE_IDLE;
         } else {
             app->update.error = job->error;
-            /* A download that changed, is gone or could not be checked is not one to unpack by
-               hand: the page then has no folder to open. */
+            if (nk_update_error_distrusts_release(job->error.code)) {
+                snprintf(app->update.refused_tag, sizeof(app->update.refused_tag), "%s",
+                         job->release.tag);
+            }
+            /* A download that changed, is gone or could not be checked is not one to install or
+               to unpack by hand: the page then offers neither Install nor the folder. */
             if (job->kind == PLAYER_UPDATE_JOB_INSTALL &&
                 !nk_update_error_leaves_checked_download(job->error.code)) {
                 app->update.zip_path[0] = '\0';
@@ -2200,6 +2285,7 @@ static void player_update_poll(PlayerApp *app) {
         player_dev_log_add(app, "update", "newest release %s; this is %s",
                            job->check.newest.tag, NK_PLAYER_VERSION);
     } else if (job->kind == PLAYER_UPDATE_JOB_DOWNLOAD) {
+        app->update.refused_tag[0] = '\0';
         snprintf(app->update.zip_path, sizeof(app->update.zip_path), "%s", job->zip_path);
         app->update.archive_identity = job->archive_identity;
         app->update.received_bytes = job->release.zip_size;
@@ -2422,20 +2508,21 @@ static void player_cheat_db_say(PlayerApp *app, NkCheatDbStatus status,
     app->cheat_db.status_ok = status == NK_CHEAT_DB_OK;
 }
 
+static void player_cheat_db_clear_status(PlayerApp *app) {
+    app->cheat_db.status[0] = '\0';
+    app->cheat_db.detail[0] = '\0';
+    app->cheat_db.status_ok = false;
+}
+
 static void player_cheat_db_open(PlayerApp *app) {
     app->cheat_db.download_available = player_ui_test_cheat_db_transport() != NULL ||
                                        package_builder_native_transport() != NULL;
     /* A result already shown is not repeated on a later visit. One that arrived while the page
-       was closed (a download left running with Back) is shown once; a job still running keeps
-       its own line. */
-    if (!app->cheat_db.busy && app->cheat_db.status_seen) {
-        app->cheat_db.status[0] = '\0';
-        app->cheat_db.detail[0] = '\0';
-        app->cheat_db.status_ok = false;
-    }
-    app->cheat_db.status_seen = true;
+       was closed is shown once (player_cheat_db_show); a job still running keeps its own line
+       and its own Cancel or Back. */
+    if (!app->cheat_db.busy && app->cheat_db.status_seen) player_cheat_db_clear_status(app);
     player_cheat_db_refresh_installed(app);
-    player_app_set_view(app, VIEW_CHEAT_DB);
+    player_app_set_view(app, app->cheat_db.busy ? VIEW_CHEAT_DB_BUSY : VIEW_CHEAT_DB);
 }
 
 static void player_cheat_db_cancel_job(PlayerCheatDbJob *job) {
@@ -2447,7 +2534,7 @@ static void player_cheat_db_close(PlayerApp *app) {
     if (app->active_view == VIEW_CHEAT_DB_CONFIRM) {
         memset(&app->cheat_db.source, 0, sizeof(app->cheat_db.source));
         app->cheat_db.import_path[0] = '\0';
-        app->cheat_db.status[0] = '\0';
+        player_cheat_db_clear_status(app);
         player_app_set_view(app, VIEW_CHEAT_DB);
     } else if (app->active_view == VIEW_CHEAT_DB_BUSY &&
                s_cheat_db_job && s_cheat_db_job->kind == PLAYER_CHEAT_DB_LIST) {
@@ -2514,6 +2601,21 @@ static bool player_cheat_db_prepare_confirmation(PlayerApp *app) {
     return true;
 }
 
+/* What a job or the file picker left for the page, once the page shows: its result line, or the
+   question about the database found or the file chosen. */
+static void player_cheat_db_show(PlayerApp *app) {
+    if (app->active_view == VIEW_CHEAT_DB_BUSY && !s_cheat_db_job) {
+        player_app_set_view(app, VIEW_CHEAT_DB);
+    }
+    if (app->active_view != VIEW_CHEAT_DB) return;
+    app->cheat_db.status_seen = true;
+    if (app->cheat_db.confirm_waiting) {
+        app->cheat_db.confirm_waiting = false;
+        (void)player_cheat_db_prepare_confirmation(app);
+    }
+}
+
+/* Takes a finished job whichever page shows: the result waits for player_cheat_db_show. */
 static void player_cheat_db_poll(PlayerApp *app) {
     PlayerCheatDbJob *job = s_cheat_db_job;
     if (!job || !SDL_GetAtomicInt(&job->done)) return;
@@ -2521,26 +2623,21 @@ static void player_cheat_db_poll(PlayerApp *app) {
     s_cheat_db_job = NULL;
     app->cheat_db.busy = false;
     app->cheat_db.fetching_sources = false;
-    bool showing = app->active_view == VIEW_CHEAT_DB_BUSY;
-    if (showing) player_app_set_view(app, VIEW_CHEAT_DB);
-    if (job->kind == PLAYER_CHEAT_DB_LIST) {
-        app->cheat_db.status[0] = '\0';
-        if (showing && !player_cheat_db_cancelled(job)) {
-            if (job->result != NK_CHEAT_DB_OK) {
-                player_cheat_db_say(app, job->result, NULL, job->error);
-            } else {
-                /* The source list is ordered. Confirm the first source before using its URL. */
-                app->cheat_db.source = job->sources.sources[0];
-                app->cheat_db.import_path[0] = '\0';
-                (void)player_cheat_db_prepare_confirmation(app);
-            }
-        }
-    } else {
+    app->cheat_db.status_seen = false;
+    if (job->kind != PLAYER_CHEAT_DB_LIST) {
         player_cheat_db_say(app, job->result, &job->counts, job->error);
-        app->cheat_db.status_seen = app->active_view == VIEW_CHEAT_DB ||
-                                    app->active_view == VIEW_CHEAT_DB_BUSY ||
-                                    app->active_view == VIEW_CHEAT_DB_CONFIRM;
+        if (job->result == NK_CHEAT_DB_OK) app->cheat_db.installs++;
         player_cheat_db_refresh_installed(app);
+    } else if (player_cheat_db_cancelled(job)) {
+        player_cheat_db_clear_status(app);
+    } else if (job->result != NK_CHEAT_DB_OK) {
+        player_cheat_db_say(app, job->result, NULL, job->error);
+    } else {
+        /* The source list is ordered. Confirm the first source before using its URL. */
+        player_cheat_db_clear_status(app);
+        app->cheat_db.source = job->sources.sources[0];
+        app->cheat_db.import_path[0] = '\0';
+        app->cheat_db.confirm_waiting = true;
     }
     package_http_cancel_destroy(job->http_cancel);
     free(job);
@@ -2577,14 +2674,15 @@ static void player_cheat_db_poll_picker(PlayerApp *app) {
     if (!result) return;
     SDL_SetAtomicInt(&s_cheat_db_pick_result, 0);
     app->cheat_db.picking = false;
-    if (app->active_view != VIEW_CHEAT_DB) return;
     if (result == 1) {
         memcpy(app->cheat_db.import_path, s_cheat_db_pick, sizeof(app->cheat_db.import_path));
-        (void)player_cheat_db_prepare_confirmation(app);
+        app->cheat_db.confirm_waiting = true;
     } else if (result == 3) {
+        app->cheat_db.status_seen = false;
         player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
                             "CHEAT_DB_IO_ERROR: the file picker could not read the selected path.");
     }
+    player_cheat_db_show(app);
 }
 
 /* Online play (#1139): the server picker's list and the console ID.
@@ -2731,6 +2829,130 @@ static void player_online_play_list_shutdown(void) {
     s_adhoc_list_job = NULL;
 }
 
+/* How many people are playing (#5842). While the library or a game's page is open and Online play's
+   card said so, a worker asks the selected server when it is due (NkAdhocCountBoard).
+   Turning Online play off or starting a game ends the request on its way and drops what came. That
+   is no failure of the server, which keeps its usual wait and its last count. The worker shares
+   its job, as About news' does; closing the player waits a second for it at most. */
+typedef struct {
+    SDL_AtomicInt refs;
+    SDL_AtomicInt stop;         /* Online play went off, a game starts, or the player closes */
+    SDL_AtomicInt done;         /* result and report are the worker's until this is set */
+    PackageHttpOpen transport;  /* NULL: the native one */
+    PackageHttpCancel *cancel;
+    const NkAdhocStatusSource *source;
+    uint64_t started_ms;
+    NkAdhocStatusResult result;
+    NkAdhocStatusReport report;
+} PlayerCountJob;
+
+static NkAdhocCountBoard s_count_board;
+static PlayerCountJob *s_count_job;
+
+static void player_counts_release(PlayerCountJob *job) {
+    if (!SDL_AtomicDecRef(&job->refs)) return;
+    package_http_cancel_destroy(job->cancel);
+    free(job);
+}
+
+static bool player_counts_keep_going(void *context) {
+    PlayerCountJob *job = (PlayerCountJob *)context;
+    return !SDL_GetAtomicInt(&job->stop) &&
+           SDL_GetTicks() - job->started_ms < NK_ADHOC_STATUS_TIMEOUT_MS;
+}
+
+static int SDLCALL player_counts_thread(void *context) {
+    PlayerCountJob *job = (PlayerCountJob *)context;
+    job->result = nk_adhoc_status_fetch(job->transport, NULL, job->cancel,
+                                        !SDL_GetAtomicInt(&job->stop), job->source,
+                                        player_counts_keep_going, job, &job->report);
+    SDL_SetAtomicInt(&job->done, 1);
+    player_counts_release(job);
+    return 0;
+}
+
+static void player_counts_stop(void) {
+    if (!s_count_job) return;
+    SDL_SetAtomicInt(&s_count_job->stop, 1);
+    package_http_cancel(s_count_job->cancel);
+}
+
+/* A game that starts or runs has the connection to itself. */
+static bool player_counts_game(const PlayerApp *app) {
+    return app->launch_pending || app->is_game_running;
+}
+
+/* Each pass: takes the answer that came, and ends a request that is too slow or no longer wanted. */
+static void player_counts_poll(PlayerApp *app) {
+    PlayerCountJob *job = s_count_job;
+    if (!player_app_online_counts_allowed(app) && app->online_counts) {
+        player_counts_stop();
+        nk_adhoc_counts_clear(&s_count_board);
+        app->online_counts = NULL;
+    }
+    if (!job) return;
+    if (!SDL_GetAtomicInt(&job->done)) {
+        if (player_counts_game(app)) player_counts_stop();
+        else if (!player_counts_keep_going(job)) package_http_cancel(job->cancel);
+        return;
+    }
+    if (!SDL_GetAtomicInt(&job->stop)) {
+        const bool ok = job->result == NK_ADHOC_STATUS_OK;
+        if (!ok) {
+            player_dev_log_add(app, "online play", "player count from %s: %s", job->source->host,
+                               nk_adhoc_status_result_name(job->result));
+        }
+        nk_adhoc_counts_answer(&s_count_board, job->source, ok ? &job->report : NULL,
+                               SDL_GetTicks());
+    }
+    s_count_job = NULL;
+    player_counts_release(job);
+}
+
+/* The library or a game's page is on screen. */
+static void player_counts_page(PlayerApp *app) {
+    const NkAdhocStatusSource *source;
+    PlayerCountJob *job;
+    SDL_Thread *thread = NULL;
+    const uint64_t now = SDL_GetTicks();
+    if (!player_app_online_counts_allowed(app)) return;
+    nk_adhoc_counts_select(&s_count_board, app->settings.online_play_server, now);
+    app->online_counts = &s_count_board;
+    if (s_count_job || player_counts_game(app)) return; /* one worker at a time */
+    source = nk_adhoc_counts_ask(&s_count_board, now);
+    if (!source) return;
+    job = (PlayerCountJob *)calloc(1u, sizeof(*job));
+    if (job) {
+        job->transport = player_ui_test_adhoc_status_transport();
+        job->cancel = package_http_cancel_create();
+        job->source = source;
+        job->started_ms = now;
+        SDL_SetAtomicInt(&job->refs, 2);
+        thread = SDL_CreateThread(player_counts_thread, "nakagawa-counts", job);
+        if (!thread) {
+            SDL_SetAtomicInt(&job->refs, 1);
+            player_counts_release(job);
+        }
+    }
+    if (!thread) {
+        player_dev_log_add(app, "online play", "player count: couldn't start the request");
+        return;
+    }
+    SDL_DetachThread(thread);
+    s_count_job = job;
+}
+
+static void player_counts_shutdown(PlayerApp *app) {
+    player_counts_stop();
+    /* The request ends within a moment. A worker still inside the TLS library while the process
+       exits can crash it (seen on Linux), so it gets up to a second. */
+    for (int i = 0; s_count_job && i < 100 && !SDL_GetAtomicInt(&s_count_job->done); i++)
+        SDL_Delay(10u);
+    if (s_count_job) player_counts_release(s_count_job);
+    s_count_job = NULL;
+    app->online_counts = NULL;
+}
+
 /* The picker's row: the shipped servers, then the list's. */
 static const char *player_online_play_row_host(const PlayerApp *app, int row) {
     size_t presets = nk_adhoc_server_preset_count();
@@ -2801,6 +3023,7 @@ static void player_online_play_open_page(PlayerApp *app) {
     app->online_play_notice[0] = '\0';
     app->online_play_console_note[0] = '\0';
     player_online_play_read_console_id(app);
+    if (player_app_online_play_ask_again(app)) return; /* the card says something new */
     player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
 }
 
@@ -2812,10 +3035,7 @@ static void player_online_play_open_servers(PlayerApp *app) {
 
 static void player_update_open_release_page(PlayerApp *app) {
     const char *url = app->update.check.newest.page_url;
-    if (app->update.phase == PLAYER_UPDATE_FAILED &&
-        nk_update_error_distrusts_release(app->update.error.code)) {
-        return;   /* the page offers no such button then */
-    }
+    if (player_update_release_refused(&app->update)) return;   /* the page offers no such button */
     /* Only this repository's release pages, as the check verified. */
     if (!nk_update_is_release_page(url)) {
         return;
@@ -3170,7 +3390,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             }
             break;
         case PLAYER_UI_SETTINGS_INSTALL_UPDATE:
-            if (app->update.phase == PLAYER_UPDATE_DOWNLOADED) {
+            if (player_update_can_install(&app->update)) {
                 player_update_start(app, PLAYER_UPDATE_JOB_INSTALL);
             }
             break;
@@ -3220,6 +3440,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP:
             player_app_adjust_launcher_music_volume(app, 5);
             break;
+        case PLAYER_UI_SETTINGS_OPEN_PERFORMANCE: player_app_open_performance_page(app); break;
+        case PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE: player_app_toggle_performance_mode(app); break;
         case PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY:
             player_app_set_view(app, VIEW_ACCESSIBILITY_SETTINGS);
             break;
@@ -3243,6 +3465,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             player_app_toggle_launcher_fullscreen(app);
             break;
         case PLAYER_UI_SETTINGS_OPEN_CONTROLLER:
+            input_settings_open_for_disc(&app->input_settings, player_app_selected_disc_id(app));
             player_app_set_view(app, VIEW_CONTROLLER_SETTINGS);
             break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE:
@@ -3272,8 +3495,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
                 player_app_achievements_card_not_now(app);
             } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
                 player_app_close_achievements_sign_in(app);
-            } else if (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open) {
-                player_app_close_license_document(app);
+            } else if (app->active_view == VIEW_PREREQ_ABOUT) {
+                player_app_close_notices(app);
             } else player_app_set_view(app, VIEW_SETTINGS);
             break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY: player_online_play_open_page(app); break;
@@ -3349,6 +3572,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED: player_app_cycle_build_speed(app); break;
         case PLAYER_UI_SETTINGS_CHOOSE_TEXPACK: player_app_begin_texpack_pick(app); break;
         case PLAYER_UI_SETTINGS_REMOVE_TEXPACK: player_app_clear_enhanced_page_pack(app); break;
+        case PLAYER_UI_SETTINGS_STEP_RENDER_SCALE:
+            player_app_enhanced_page_step_render_scale(app, choice_index);
+            break;
         case PLAYER_UI_SETTINGS_CLEAR_SHARED_LIBRARIES:
             player_app_clear_shared_library_cache(app);
             break;
@@ -3368,7 +3594,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS:
             if (app->active_view == VIEW_PSP_FONTS) app->fonts_page_details = !app->fonts_page_details;
             break;
-        case PLAYER_UI_SETTINGS_REMOVE_FONTS: player_app_fonts_remove_imports(app); break;
+        case PLAYER_UI_SETTINGS_REMOVE_FONTS: player_app_ask_remove_fonts(app); break;
+        case PLAYER_UI_SETTINGS_KEEP_FONTS: player_app_answer_remove_fonts(app, false); break;
+        case PLAYER_UI_SETTINGS_CONFIRM_REMOVE_FONTS: player_app_answer_remove_fonts(app, true); break;
         case PLAYER_UI_SETTINGS_PSP_FONTS: (void)player_app_fonts_import_from_psp(app); break;
         case PLAYER_UI_SETTINGS_NONE:
         default:
@@ -3722,6 +3950,16 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         player_app_add_build_answer(app, action->choice_index == 1);
         return;
     }
+    if (action->kind == PLAYER_UI_ACTION_UPDATE_QUESTION) {
+        const bool yes = action->choice_index == 1;
+        player_app_update_question_answer(app, yes);
+        /* The check at start, now. A check already made in this run keeps its result. */
+        if (yes && app->update.phase == PLAYER_UPDATE_IDLE) {
+            app->update.from_start = true;
+            player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
+        }
+        return;
+    }
     if (action->kind == PLAYER_UI_ACTION_OPEN_BUILD_INPUT_FOLDER) {
         const char *path = app->package_build_preflight.action_folder;
         if (action->title_index < (size_t)app->game_count && path[0]) {
@@ -3804,9 +4042,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_OPEN_NOTICES) {
-        /* The third-party notices are the existing licences screen. */
-        player_app_close_license_document(app);
-        player_app_set_view(app, VIEW_PREREQ_ABOUT);
+        (void)player_app_open_notices_from_about(app);
         return;
     }
     if (action->title_index >= (size_t)app->game_count) return;
@@ -3819,7 +4055,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
     } else if (action->kind == PLAYER_UI_ACTION_REMOVE_CONFIRM) {
         /* Remove from library (#1304): what Nakagawa built goes with it, the
            saves and the disc copy (#2003) only when the dialog's box was ticked. */
-        char reason[NK_MAX_PATH + 96];
+        char reason[PLAYER_ERROR_DETAILS_MAX];
         unsigned picked = (unsigned)action->primary;
         unsigned also = ((picked & PLAYER_UI_REMOVE_ALSO_SAVES) ? PLAYER_REMOVE_ALSO_SAVES : 0u) |
                         ((picked & PLAYER_UI_REMOVE_ALSO_DISC_COPY) ? PLAYER_REMOVE_ALSO_DISC_COPY
@@ -3874,6 +4110,10 @@ static void player_render_active_ui(PlayerRun *run, PlayerUiNk *next_ui, PlayerA
      * frame that is still visible after applying the action. */
     if (drawn && player_view_is_library(app->active_view) && player_ui_nk_about_open(next_ui))
         player_news_start(app);
+    if (drawn && player_view_is_library(app->active_view) && player_run_window_seen(run) &&
+        player_ui_nk_player_counts_open(next_ui)) {
+        player_counts_page(app);
+    }
     if (!drawn) {
         /* The launcher draws every view (player_ui_nk_draws_view); a frame it
            could not draw is cleared. */
@@ -5277,19 +5517,29 @@ static void player_cover_art_unlock_cache(PlayerCoverArt *cover_art) {
     if (cover_art && cover_art->cache_mutex) SDL_UnlockMutex(cover_art->cache_mutex);
 }
 
+/* Ends a download under way; its discs are looked at again when downloads are back on. */
+static void player_cover_art_stop(PlayerApp *app, PlayerCoverArt *cover_art) {
+    if (!cover_art->job) return;
+    player_cover_art_retire(cover_art);
+    for (int g = 0; g < app->game_count; g++) {
+        if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
+            app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
+        }
+    }
+}
+
 static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
     if (!app || !cover_art) return;
     player_cover_art_reap(cover_art);
     if (!app->settings.download_cover_art) {
-        if (cover_art->job) {
-            player_cover_art_retire(cover_art);
-            for (int g = 0; g < app->game_count; g++) {
-                if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
-                    app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
-                }
-            }
-        }
+        player_cover_art_stop(app, cover_art);
         return;
+    }
+    /* Performance mode ends a download under way; covers already here are still found below. */
+    const bool downloads = player_app_cover_downloads_on(app);
+    if (!downloads) player_cover_art_stop(app, cover_art);
+    for (int g = 0; downloads && g < app->game_count; g++) {
+        if (app->cover_art_state[g] == PLAYER_COVER_HELD) app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
     }
 
     if (cover_art->job && SDL_GetAtomicInt(&cover_art->job->done) != 0) {
@@ -5375,6 +5625,10 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
                                     cache_path, sizeof(cache_path)) &&
             nk_platform_file_exists(cache_path)) {
             app->cover_art_state[g] = PLAYER_COVER_CACHED;
+            continue;
+        }
+        if (!downloads) {
+            app->cover_art_state[g] = PLAYER_COVER_HELD;
             continue;
         }
         if (!batch) {
@@ -5656,6 +5910,7 @@ static int player_prepare_build_package(PlayerApp *app, int index, bool outdated
         fprintf(stderr, "[PLAYER] The build did not start: %s\n",
                 app->last_error.message[0] ? app->last_error.message
                                            : "no reason was given.");
+        if (app->last_error.details[0]) fprintf(stderr, "%s\n", app->last_error.details);
         printf("[PLAYER] PREPARE_RESULT status=FAIL disc_id=%s stage=start\n", game->disc_id);
         return 4;
     }
@@ -6362,8 +6617,11 @@ static void player_cli_print_usage(void) {
  * manifests, packages and staged games in <folder>, the same meaning as
  * nk_cli's --user-data-root, and its settings, cache, logs and saves in the
  * folder's config, cache, logs and saves folders (nk_platform_set_app_data_dir_
- * override). It must apply before anything resolves a per-user folder. */
-static bool player_apply_user_data_root(int argc, char *argv[]) {
+ * override). It must apply before anything resolves a per-user folder, so before the output
+ * streams exist: a refused folder's reason goes into `refusal`, for
+ * player_user_data_root_refused to report once they do. */
+static bool player_apply_user_data_root(int argc, char *argv[], char *refusal,
+                                        size_t refusal_size) {
     static const char prefix[] = "--user-data-root=";
     bool explicit_root = false;
     for (int i = 1; i < argc; i++) {
@@ -6393,14 +6651,34 @@ static bool player_apply_user_data_root(int argc, char *argv[]) {
             !nk_platform_absolute_path(requested, absolute, sizeof(absolute)) ||
             strlen(absolute) + 64u >= NK_MAX_PATH ||
             !nk_platform_set_app_data_dir_override(absolute)) {
-            fprintf(stderr,
-                    "[PLAYER] The data folder given with --user-data-root could not be "
-                    "used: '%s'. Choose a short folder path you can write to and try again.\n",
-                    requested);
+            char shown[NK_MAX_PATH];
+            (void)player_visible_text(requested, strlen(requested), shown, sizeof(shown));
+            snprintf(refusal, refusal_size,
+                     "The data folder given with --user-data-root could not be used: '%s'. "
+                     "Choose a short folder path you can write to and try again.", shown);
             return false;
         }
     }
     return true;
+}
+
+/* A refused --user-data-root (#5591). A start from a shortcut has no console to read, so the
+   reason goes to a message box as well as to the log, which is the default profile's: the folder
+   asked for cannot hold one. A run that shows no window only logs it, so that no script waits
+   for a click. */
+static void player_user_data_root_refused(const PlayerCli *cli, const char *message) {
+    static const char *const windowless[] = {
+        "--stage-only", "--prepare", "--screenshot=", "--headless-launch",
+    };
+    fprintf(stderr, "[PLAYER] %s\n", message);
+    if (cli->help || cli->version) return;
+    for (int i = 1; i < cli->argc; i++) {
+        for (size_t k = 0; k < sizeof(windowless) / sizeof(windowless[0]); k++) {
+            if (strncmp(cli->argv[i], windowless[k], strlen(windowless[k])) == 0) return;
+        }
+    }
+    player_host_show_simple_message_box(SDL_MESSAGEBOX_ERROR, "Nakagawa Recomp can't start",
+                                        message, NULL);
 }
 
 static bool player_prerequisite_data_root(const PlayerApp *app,
@@ -6718,11 +6996,19 @@ struct PlayerRun {
     bool guest_memory_channel_checked;
     bool achievements_shutting_down;
     bool achievements_login_pending;
+    /* That sign-in is the form's own, not the automatic one with the stored token. */
+    bool achievements_login_from_form;
     /* The sign-in form was left while this sign-in was on its way: it was ended
        (nk_ach_logout), and its answer, whatever it is, stores nothing and signs nobody in. */
     bool achievements_login_abandoned;
     bool achievements_signout_pending;
     bool achievements_queue_load_checked;
+    /* When player_achievements_drop_unsupported looks again (SDL_GetTicks; 0: at once), and the
+       disc image it hashed last, with that hash. */
+    uint64_t achievements_unsupported_check_ms;
+    uint32_t achievements_unsupported_wait_ms;
+    char achievements_unsupported_iso[NK_MAX_PATH];
+    char achievements_unsupported_hash[33];
     /* What the saved queue's load had to say, shown again once the sign-in has settled. */
     char achievements_queue_notice[160];
     /* nk_ach_events_dropped when last reported: a change is logged and shown once. */
@@ -7457,6 +7743,50 @@ static void player_achievements_report_dropped_events(PlayerRun *run) {
              player_utf8_fit(status, room), status, status[0] ? " " : "", note);
 }
 
+/* v0.0.4 read the wrong memory in a game that achievements don't work in (#5659), so an unlock it
+   saved for one was not earned: it leaves the queue unsent (#5693). A game whose disc image cannot
+   be read now has no hash to find its unlocks by; it is tried again before the next send. */
+static void player_achievements_drop_unsupported(PlayerRun *run, uint64_t now_ms) {
+    if (now_ms < run->achievements_unsupported_check_ms) return;
+    uint64_t slowest_failure_ms = 0u;
+    for (int i = 0; i < run->app.game_count; i++) {
+        if (!player_app_achievements_unsupported(&run->app, i)) continue;
+        const GameRecord *game = &run->app.games[i];
+        if (!run->achievements_unsupported_hash[0] ||
+            strcmp(run->achievements_unsupported_iso, game->iso_path) != 0) {
+            const uint64_t read_from_ms = SDL_GetTicks();
+            if (!nk_ach_psp_hash_iso(game->iso_path, run->achievements_unsupported_hash)) {
+                const uint64_t took_ms = SDL_GetTicks() - read_from_ms;
+                if (took_ms > slowest_failure_ms) slowest_failure_ms = took_ms;
+                continue;
+            }
+            snprintf(run->achievements_unsupported_iso, sizeof run->achievements_unsupported_iso,
+                     "%s", game->iso_path);
+        }
+        const size_t dropped = nk_ach_drop_pending_game(run->achievements,
+                                                        run->achievements_unsupported_hash);
+        if (dropped) {
+            fprintf(stderr, "[PLAYER] RetroAchievements: %u saved unlock%s of %s dropped, not "
+                            "sent: achievements don't work in this game yet\n",
+                    (unsigned)dropped, dropped == 1u ? "" : "s", game->disc_id);
+        }
+    }
+    run->achievements_unsupported_wait_ms =
+        player_ach_unsupported_wait_ms(run->achievements_unsupported_wait_ms, slowest_failure_ms);
+    /* Counted from the end of the look: a read that fails slowly can outlast the wait. */
+    run->achievements_unsupported_check_ms = SDL_GetTicks() + run->achievements_unsupported_wait_ms;
+}
+
+/* Sends the saved unlock that is due. The look comes right before each send, on whatever schedule
+   the sends are, unless the last look took so long that the next one waits. */
+static void player_achievements_replay_saved(PlayerRun *run) {
+    const uint64_t now_ms = SDL_GetTicks();
+    if (!nk_ach_replay_due(run->achievements, now_ms)) return;
+    player_achievements_drop_unsupported(run, now_ms);
+    /* The time after the look: the next try counts from this one. */
+    nk_ach_replay_pending_unlocks(run->achievements, SDL_GetTicks());
+}
+
 static bool player_run_sign_in_pending(const PlayerRun *run) {
     return run != NULL && run->achievements_login_pending;
 }
@@ -7465,10 +7795,11 @@ static void player_achievements_collect_events(PlayerRun *run) {
     if (!run || !run->achievements) return;
     PlayerApp *app = &run->app;
     if (app->achievements_sign_in_abandoned) {
-        /* Cancel or Back on the sign-in form while its SIGN IN was on its way. */
+        /* Cancel or Back on the sign-in form while its SIGN IN was on its way. One with the
+           stored token goes on (#5920): the form did not start it. */
         app->achievements_sign_in_abandoned = false;
-        if (run->achievements_login_pending && !run->achievements_signout_pending &&
-            !run->achievements_login_abandoned) {
+        if (run->achievements_login_pending && run->achievements_login_from_form &&
+            !run->achievements_signout_pending && !run->achievements_login_abandoned) {
             run->achievements_login_abandoned = true;
             nk_ach_logout(run->achievements);
             snprintf(app->achievements_status, sizeof app->achievements_status,
@@ -7536,7 +7867,9 @@ static void player_achievements_collect_events(PlayerRun *run) {
                         run, app->is_game_running && !run->guest_memory_channel_active
                                  ? "Signed in. Restart this game to start tracking."
                                  : "Signed in.");
-                    nk_ach_replay_pending_unlocks(run->achievements, SDL_GetTicks());
+                    run->achievements_unsupported_check_ms = 0u;
+                    run->achievements_unsupported_wait_ms = 0u;
+                    player_achievements_replay_saved(run);
                 }
                 nk_secure_zero(username, sizeof username);
                 break;
@@ -7695,6 +8028,7 @@ static void player_achievements_sign_in_stored(PlayerRun *run) {
     app->achievements_signed_in = false;
     run->achievements_login_pending =
         nk_ach_begin_login(run->achievements, username, token);
+    run->achievements_login_from_form = false;
     nk_secure_zero(token, sizeof token);
     nk_secure_zero(username, sizeof username);
     snprintf(app->achievements_status, sizeof app->achievements_status,
@@ -7765,6 +8099,7 @@ static bool player_achievements_submit_sign_in(PlayerRun *run) {
     nk_secure_zero(username, sizeof username);
     if (!started) return false;
     run->achievements_login_pending = true;
+    run->achievements_login_from_form = true;
     run->achievements_login_abandoned = false;
     run->achievements_signout_pending = false;
     run->app.achievements_sign_in_abandoned = false;
@@ -7880,8 +8215,9 @@ static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork 
     if (!run->app.settings.achievements_enabled || !run->app.achievements_signed_in ||
         !run->app.achievements_store_available || !run->achievements ||
         player_ui_test_active(&run->ui_test)) return;
-    /* An unlock is earned only in the game as released: with cheats or the 60 FPS game-logic
-       package no set is loaded and no frame is evaluated, and the status line says why. */
+    /* An unlock is earned only in the game as released, read where a PSP has it: with cheats, the
+       60 FPS game-logic package or a game loaded elsewhere this launch identifies no disc, asks for
+       no set, evaluates no frame and sends nothing, and the status line says why. */
     const char *blocked = player_launch_achievements_block(work);
     if (blocked) {
         snprintf(run->app.achievements_status, sizeof run->app.achievements_status, "%s",
@@ -8697,9 +9033,11 @@ static void player_apply_test_view(PlayerApp *app, const char *test_view) {
             player_app_set_view(app, VIEW_LIBRARY);
         } else if (strcmp(test_view, "library") == 0) {
             player_app_set_view(app, VIEW_LIBRARY);
-        } else if (strcmp(test_view, "nickname-prompt") == 0) {
+        } else if (strcmp(test_view, "nickname-prompt") == 0 ||
+                   strcmp(test_view, "first-start") == 0) {
             /* The library under the first-launch nickname prompt (#2197), which shows
-               while the settings have not answered it. */
+               while the settings have not answered it; first-start also asks the question
+               about newer versions after it (#5840). */
             player_app_set_view(app, VIEW_LIBRARY);
         } else if (strcmp(test_view, "experimental-library") == 0) {
             /* In-memory synthetic card for rendered UI regression; it is never
@@ -9510,7 +9848,7 @@ static void player_frame_begin(PlayerRun *run) {
         player_achievements_collect_events(run);
         player_achievements_pump_badges(run);
         if (app->achievements_signed_in) {
-            nk_ach_replay_pending_unlocks(run->achievements, SDL_GetTicks());
+            player_achievements_replay_saved(run);
         } else if (!run->achievements_login_pending && !run->achievements_signout_pending &&
                    nk_ach_token_login_due(run->achievements, SDL_GetTicks())) {
             /* A sign-in at start that reached no server: the stored token again. */
@@ -9541,7 +9879,9 @@ static void player_frame_begin(PlayerRun *run) {
     player_update_poll(app);
     player_news_poll(app);
     player_online_play_list_poll(app);
+    player_counts_poll(app);
     player_cheat_db_poll(app);
+    player_cheat_db_show(app);
     player_report_poll(app);
     player_ui_test_report_update_phase(&run->ui_test, app);
     /* A worker that could not queue its own completion has no other way
@@ -9643,6 +9983,7 @@ static bool player_expose_action_current(const PlayerRun *run) {
         case PLAYER_UI_SETTINGS_CYCLE_PLAY_MODE:
         case PLAYER_UI_SETTINGS_SET_ENHANCED_PART:
         case PLAYER_UI_SETTINGS_CYCLE_ENHANCED_PART:
+        case PLAYER_UI_SETTINGS_STEP_RENDER_SCALE:
             return run->app.active_view == VIEW_ACE_SETTINGS &&
                    run->app.content_flow_serial == run->expose_flow_serial &&
                    strcmp(run->app.enhanced_page_disc, run->expose_enhanced_disc) == 0;
@@ -9839,11 +10180,17 @@ static void player_frame_requests(PlayerRun *run) {
          (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SELECT_GAME))) {
         player_app_finish_content_import(app, false);
     }
-    content_import_poll(app);
-    player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
-    /* A held drop, or the rest of a batch, when the library is showing again. */
-    if (player_view_is_library(app->active_view) && !app->drop_active &&
+    if (!player_nickname_question_open(app, run->next_ui)) {
+        content_import_poll(app);
+        player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
+    }
+    /* A held drop, or the rest of a batch, when the library is showing again. One dropped over
+       the nickname question also opens where it was dropped, once that is answered. */
+    if ((player_view_is_library(app->active_view) ||
+         (app->drop_held && app->active_view == app->drop_held_view)) &&
+        !app->drop_active && !player_nickname_question_open(app, run->next_ui) &&
         (app->drop_long_pending || app->drop_next < app->drop_count)) {
+        app->drop_held = false;
         player_app_drop_show_refusal(app);
         player_open_next_dropped_disc(app);
     }
@@ -10118,6 +10465,15 @@ static void player_frame_requests(PlayerRun *run) {
    drag, a slow disk) must not end its timed rest sampling at once. */
 #define PLAYER_CALIBRATION_MAX_STEP_MS 100u
 
+/* B held on the Controls page's buttons goes back, as Esc does. */
+static void player_frame_controls_back(PlayerRun *run) {
+    if (!player_controls_buttons_shown(&run->app)) s_pad_back_hold.down = false;
+    if (nk_pad_hold_due(&s_pad_back_hold, run->gamepad ? SDL_GetGamepadID(run->gamepad) : 0,
+                        SDL_GetTicks())) {
+        player_go_back(&run->app, run->window, &run->running, false);
+    }
+}
+
 /* The running game and the window handoff to it, and the controller's live input. */
 static void player_frame_game_session(PlayerRun *run) {
     PlayerApp *app = &run->app;
@@ -10196,6 +10552,8 @@ static void player_frame_game_session(PlayerRun *run) {
         player_apply_launcher_fullscreen(app, run->window,
                                          &run->applied_launcher_fullscreen);
     }
+
+    player_frame_controls_back(run);
 
     /* Live input sampling for controller settings monitor (#357) */
     if (run->gamepad) {
@@ -10368,6 +10726,7 @@ static int player_shutdown(PlayerRun *run) {
     player_update_shutdown();
     player_news_shutdown(app);
     player_online_play_list_shutdown();
+    player_counts_shutdown(app);
     player_cheat_db_shutdown();
     player_report_shutdown();
     player_app_close_license_document(app);
@@ -10438,10 +10797,15 @@ int main(int argc, char *argv[]) {
        canonical result. A refusal is printed below, once the output streams exist. */
     PlayerCli cli;
     const bool cli_good = player_cli_normalize(&cli, argc, argv);
+    char data_root_refusal[NK_MAX_PATH + 160] = "";
     if (cli_good) {
         argc = cli.argc;
         argv = cli.argv;
-        if (!player_apply_user_data_root(argc, argv)) return 2;
+        if (!player_apply_user_data_root(argc, argv, data_root_refusal,
+                                         sizeof(data_root_refusal)) &&
+            !data_root_refusal[0]) {
+            return 2; /* portable mode, which has said why in its own box */
+        }
     }
     /* Compressed disc images: CHD is read through the vendored libchdr. */
     nk_disc_chd_register();
@@ -10458,6 +10822,10 @@ int main(int argc, char *argv[]) {
     if (!cli_good) {
         fprintf(stderr, "[PLAYER] %s Run nakagawa_player --help to list the options.\n",
                 cli.error);
+        return 2;
+    }
+    if (data_root_refusal[0]) {
+        player_user_data_root_refused(&cli, data_root_refusal);
         return 2;
     }
     if (cli.help || cli.version) {
@@ -10483,12 +10851,23 @@ int main(int argc, char *argv[]) {
         player_ui_test_apply_motion(&run.ui_test, &run.app);
         /* A --screenshot, --view or scripted run shows the page it names
            (tools/capture_native_screenshots.py), so the first-launch nickname prompt
-           (#2197) stays down for it, in memory only; --view=nickname-prompt asks for it. */
-        if ((run.screenshot_path != NULL || run.test_view != NULL ||
-             player_ui_test_active(&run.ui_test)) &&
+           (#2197) stays down for it, in memory only; --view=nickname-prompt asks for it. So
+           does the question about newer versions (#5840), which --view=first-start asks for
+           after the prompt; a run without a window never asks it, nor does a player that has
+           no way to check (Android). */
+        const bool first_start =
+            run.test_view != NULL && strcmp(run.test_view, "first-start") == 0;
+        const bool named_page = run.screenshot_path != NULL || run.test_view != NULL ||
+                                player_ui_test_active(&run.ui_test);
+        if (named_page && !first_start &&
             !(run.test_view != NULL && strcmp(run.test_view, "nickname-prompt") == 0)) {
             run.app.nickname_prompt_held = true;
         }
+        run.app.update_question_held =
+            (!first_start && (named_page || run.app.launch_headless ||
+                              player_host_dialogs_hidden())) ||
+            !nk_update_check_supported() ||
+            (PLAYER_UI_TEST_BUILD && getenv("NK_UI_TEST_NO_UPDATE_CHECK") != NULL);
         run.app.window_width = run.override_w;
         run.app.window_height = run.override_h;
         player_cli_notice(&cli, run.app.cli_notice, sizeof(run.app.cli_notice));

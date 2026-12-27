@@ -1510,9 +1510,10 @@ static void tier_reason(NkDiscTier tier, const char *list, char *out, size_t out
         break;
     case NK_DISC_TIER_MODIFIED:
         snprintf(out, out_size,
-                 "Modified: its disc ID is a retail disc's, but its hashes differ from every "
-                 "dump of it in %s. A damaged dump does that as well as a changed copy (a "
-                 "patch or a fan translation); dump the disc again and check it to tell which.",
+                 "Unlisted copy: its disc ID is a retail disc's, but its hashes differ from every "
+                 "dump of it in %s. The list covers UMDs, not PlayStation Store copies. If this "
+                 "was dumped from a UMD, the dump may be damaged or changed (a patch or a fan "
+                 "translation); dump the disc again and check it.",
                  list);
         break;
     case NK_DISC_TIER_UNKNOWN:

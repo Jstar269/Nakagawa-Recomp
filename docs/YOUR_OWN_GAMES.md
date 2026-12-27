@@ -3,7 +3,7 @@
 Status: CURRENT. This guide explains what the native player needs to play a PSP
 game you own, what it does for you, and its current limits.
 
-> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.0.4`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.0.4/docs).
+> **Which version is this?** These pages describe the development version (`main`), so a feature described here may be newer than the latest release. To read the pages as they were at a release, pick that release's tag in the branch menu on GitHub, for example [`v0.1.0`](https://github.com/Jstar269/Nakagawa-Recomp/tree/v0.1.0/docs).
 
 ## Status of retail games
 
@@ -307,8 +307,8 @@ The Graphics preset and Play mode stay above six tabs on Settings > Enhanced and
 page: **Picture** (Texture filtering, Widescreen, Sharper enlarging, Texture pack, Full 32-bit colour, Supersampling,
 Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth and Crisp system text), **Motion** (Smooth motion and Frame
 pacing), **Sound** (Clean pitched sound and Unclipped sound), **Controls** (Stick dead zone), **On-screen** (Speed
-readout and Game badge), and **Advanced** (Finer patches, Wider culling, Loading speed, Late pad sampling and Soft
-shadows). Each option is one row: move between rows with Up and Down, change the focused row's value with Left and
+readout and Game badge), and **Advanced** (Finer patches, Wider culling, Loading speed, Late pad sampling, Soft
+shadows and Fast forward speed). Each option is one row: move between rows with Up and Down, change the focused row's value with Left and
 Right, or click the value you want. A panel on the right gives the focused option's value, description and caveats.
 On a game's page, inherited values are shown as `Library (value)` in muted text and an override is highlighted.
 Ace-only options carry a tag; options that cannot apply as the page stands stay visible but dimmed, with the reason
@@ -321,6 +321,9 @@ To speed up silent disc reads, open **Advanced > Loading speed** and choose **Au
 page for all games or on a game's page for that game. Enhanced and Ace can both use it. Loading speed defaults
 to **Off**. Older game packages keep their other enhancements and need a rebuild to use Automatic.
 The older **Short loads** setting appears here as **Short waits (Ace)** and keeps its saved value.
+
+**Advanced > Fast forward speed** sets how fast a game runs while you hold `Tab` or turn fast forward on with `F9` in
+Enhanced or Ace. It starts at **3x**. Games you built before this setting stay at 3x until you rebuild them.
 
 | Preset | Resolution | Scaling | VSync | Game fullscreen | Crisp system text | Sharper enlarging | Full 32-bit colour |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -339,13 +342,31 @@ window is larger than the game's picture, and where the graphics card can't run 
 other Enhanced options, such as **Smooth motion**, **Widescreen** and **Texture filtering**, stay as you set them under
 every preset.
 
-If a session cannot use a preset's FSR 1 or Full 32-bit colour, focus **Graphics preset** to read
+If a session cannot use a preset's resolution, FSR 1 or Full 32-bit colour, focus **Graphics preset** to read
 the reason in its detail panel. The preset stays selected and saved. A Full 32-bit colour refusal
-uses native colour; an FSR 1 startup refusal uses normal scaling. If FSR 1 starts but cannot make
+uses native colour; an FSR 1 startup refusal uses normal scaling; without the GPU renderer the game
+is drawn at 1x. If FSR 1 starts but cannot make
 an image at a later size, the note says that affected frames used normal scaling; another size may
-still work. Both reasons appear when both parts fail. Starting a new session clears these session
+still work. Every reason appears when several parts fail. Starting a new session clears these session
 notes. An Authentic launch or a game's explicit Full 32-bit colour **Off** does not produce a
 preset-refusal note for that part.
+
+## Performance mode
+
+**Settings > Performance mode** is one switch for slower PCs, handhelds and phones. It turns off extras so that games get
+the most speed:
+
+- games start at **1x**, whatever your **Resolution**, preset or the game's own **Render scale** says, in Authentic too.
+  A render scale you pick in the pause menu lasts until you close the game;
+- the Enhanced options that cost time or memory are off in every game, such as Smooth motion, Supersampling, Sharper
+  enlarging and texture packs;
+- the launcher drops its animations, background pictures, music and sounds, and doesn't download cover art.
+
+The page lists everything it turns off and what that saves. The launcher changes at once, and a game changes the next
+time it starts. Your own settings are kept: you can still change them, a setting it holds says so, and they come back
+when you turn Performance mode off. It doesn't change how a game plays or skip any of its frames. Ace features, such as
+60 FPS game logic, stay as you set them; they can slow a game down, so turn them off too if a game is still slow. How
+much faster a game gets has not been measured yet.
 
 ## Texture packs
 
@@ -390,7 +411,7 @@ The details, including what a pack made for an emulator cannot match here, are i
 ## Cheats
 
 The player can apply a CWCheat file you supply for a game, such as one you already use with
-PPSSPP. Cheats are off until you turn them on, the game's window marks a run that applies one,
+PPSSPP. Cheats are **Experimental** and off until you turn them on, the game's window marks a run that applies one,
 and a code that would patch the game's instructions is refused by name, because a recompiled
 game does not read its code from memory again. Where the file goes, the code forms that run and
 what is refused are in [`SETUP.md`](SETUP.md#cheats-cwcheat-files).

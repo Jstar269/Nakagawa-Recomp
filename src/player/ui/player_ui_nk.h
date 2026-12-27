@@ -51,7 +51,8 @@ typedef enum {
     PLAYER_UI_ROUTE_CHEATS = 12,   /* a title's cheats: each one on or off (#2639) */
     PLAYER_UI_ROUTE_ANDROID = 13,  /* a title's Build for Android (#3956, Experimental) */
     PLAYER_UI_ROUTE_LEAVE = 14,    /* Back at the library: leave full screen or quit (#5343) */
-    PLAYER_UI_ROUTE_ADD_BUILD = 15 /* "Add this game build?" before a build from the inbox */
+    PLAYER_UI_ROUTE_ADD_BUILD = 15, /* "Add this game build?" before a build from the inbox */
+    PLAYER_UI_ROUTE_UPDATE_QUESTION = 16 /* "Tell me when a newer version is out?" (#5840) */
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
@@ -60,7 +61,7 @@ typedef enum {
    versionName and versionCode: keep it one string literal on this line, of
    the form X.Y.Z, X.Y.Z-dev or X.Y.Z-rc.N, or both refuse it. Tags, releases
    and the tools' package version do not read it. */
-#define NK_PLAYER_VERSION "0.0.4"
+#define NK_PLAYER_VERSION "0.1.1-dev"
 
 typedef enum {
     PLAYER_UI_PRIMARY_NONE = 0,
@@ -188,6 +189,8 @@ typedef enum {
     PLAYER_UI_ACTION_QUIT,              /* the launcher to a window, or closed */
     PLAYER_UI_ACTION_ADD_BUILD,         /* the answer to "Add this game build?": .choice_index is
                                            1 for Add, 0 for Cancel */
+    PLAYER_UI_ACTION_UPDATE_QUESTION,   /* the answer to "Tell me when a newer version is out?":
+                                           .choice_index is 1 for Yes, 0 for No */
     PLAYER_UI_ACTION_CANCEL_SAVES_MOVE, /* the start card's Cancel while the saves move (#2744) */
     PLAYER_UI_ACTION_BUILD_FOR_ANDROID, /* the title page's Build for Android (#3956) */
     PLAYER_UI_ACTION_ANDROID,           /* a Build for Android dialog control; .primary carries
@@ -239,7 +242,8 @@ typedef enum {
     PLAYER_UI_ANDROID_OP_BUILD,          /* build for the APK chosen (also Build again) */
     PLAYER_UI_ANDROID_OP_STOP,           /* stop the build for Android */
     PLAYER_UI_ANDROID_OP_OPEN_FOLDER,    /* show the export's folder */
-    PLAYER_UI_ANDROID_OP_CHECK_AGAIN     /* the NDK screen: look for the NDK and build again */
+    PLAYER_UI_ANDROID_OP_CHECK_AGAIN,    /* the NDK screen: look for the NDK and build again */
+    PLAYER_UI_ANDROID_OP_MORE            /* the result card: show or hide the export's folder */
 } PlayerUiAndroidOp;
 
 /* What a nickname editor control asks for (PLAYER_UI_ACTION_NICKNAME, #2197). */
@@ -455,6 +459,10 @@ typedef struct {
     /* BUILD FOR ANDROID (EXPERIMENTAL) is offered (#3956): one of the user's own games, on
        a PC. Last, so positional fixture lists stay valid. */
     bool can_build_for_android;
+    /* The ENHANCEMENTS card's line about package files for this game that are not used
+       (player_app_title_package_notice); NULL or "" for none. Last, so positional fixture
+       lists stay valid. */
+    const char *package_notice;
 } PlayerUiTitle;
 
 /* The adapter and state share this decision. When the on-device builder
@@ -480,7 +488,7 @@ typedef struct {
     float logical_width;
     const char *page_label;
     float logical_height;   /* 0 selects 800 */
-    /* "Version 0.1.0 is out" after the opt-in check at start, or NULL. Its button
+    /* "Version 0.1.1 is out" after the opt-in check at start, or NULL. Its button
        opens Settings > Updates (PLAYER_UI_ACTION_SETTINGS). */
     const char *update_notice;
     /* The grid of the user's games, in order: title indices, none a demo. NULL
@@ -528,6 +536,11 @@ typedef struct {
        image's path that tells the two apart (player_app_image_labels), which its card shows
        in place of the disc ID; else NULL. A NULL array shows every disc ID. */
     const char *const *image_labels;
+    /* How many people play on the selected server (#5842); 0 shows no line. And how many of them
+       play on Nakagawa, shown from PLAYER_UI_NAKAGAWA_PLAYERS_MIN on, so that nobody thinks that
+       they are alone. */
+    unsigned online_players;
+    unsigned online_nakagawa;
 } PlayerUiLibraryModel;
 
 /* What a setup wizard control asks for (PLAYER_UI_ACTION_WIZARD; the op rides
@@ -544,7 +557,7 @@ typedef enum {
     PLAYER_UI_WIZARD_ACCEPT_FONTS,       /* confirm the fonts step and continue */
     PLAYER_UI_WIZARD_CYCLE_RESOLUTION,
     PLAYER_UI_WIZARD_IMPORT_FONTS,       /* open the font folder picker */
-    PLAYER_UI_WIZARD_REMOVE_FONTS,
+    PLAYER_UI_WIZARD_REMOVE_FONTS,       /* ask, as Settings > PSP fonts does */
     PLAYER_UI_WIZARD_FINISH,             /* save to the library, and launch when ready */
     PLAYER_UI_WIZARD_GO_TO_LIBRARY,
     PLAYER_UI_WIZARD_TOGGLE_DEVELOPER,
@@ -621,6 +634,7 @@ typedef struct {
     const char *font_message;
     PlayerUiNoteKind font_message_kind;
     const char *font_summary;       /* how many of the PSP fonts are the user's own */
+    bool font_imports_present;      /* there is an imported font to remove */
     bool fonts_all_own;
     /* Ready */
     bool runtime_ready;
@@ -709,9 +723,11 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS,
     PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE,
     PLAYER_UI_SETTINGS_PAGE_FONTS,
+    PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS, /* the question, over PSP fonts or the wizard (#5592) */
     PLAYER_UI_SETTINGS_PAGE_UPDATES,      /* VIEW_UPDATES: check for updates */
     PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET, /* VIEW_CONFIRM_FACTORY_RESET */
     PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY, /* VIEW_ACCESSIBILITY_SETTINGS */
+    PLAYER_UI_SETTINGS_PAGE_PERFORMANCE,   /* VIEW_SETTINGS with PlayerApp.performance_page */
     PLAYER_UI_SETTINGS_PAGE_ACE,           /* VIEW_ACE_SETTINGS */
     PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT, /* VIEW_PROBLEM_REPORT */
     PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD,   /* VIEW_ONLINE_PLAY_CARD: the consent card */
@@ -765,7 +781,9 @@ typedef enum {
     PLAYER_UI_SETTINGS_IMPORT_FONTS,       /* the folder picker, then the import */
     PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS,  /* read the selected added disc's updater */
     PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS,
-    PLAYER_UI_SETTINGS_REMOVE_FONTS,       /* remove the imported fonts */
+    PLAYER_UI_SETTINGS_REMOVE_FONTS,       /* ask whether to remove the imported fonts (#5592) */
+    PLAYER_UI_SETTINGS_KEEP_FONTS,         /* that question's Cancel */
+    PLAYER_UI_SETTINGS_CONFIRM_REMOVE_FONTS, /* its Remove fonts */
     PLAYER_UI_SETTINGS_CHECK_UPDATES,      /* open Updates and ask GitHub now */
     PLAYER_UI_SETTINGS_OPEN_UPDATES,       /* open Updates as it is (the library notice) */
     PLAYER_UI_SETTINGS_TOGGLE_UPDATE_AT_START,
@@ -778,6 +796,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_FACTORY_RESET,      /* move the user data aside and start afresh */
     PLAYER_UI_SETTINGS_PSP_FONTS,          /* find a connected PSP's fonts and import them */
     PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY,
+    PLAYER_UI_SETTINGS_OPEN_PERFORMANCE,     /* Settings > Performance mode (#5339) */
+    PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE,
     PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE, /* Automatic, 100, 125, 150, 200% */
     PLAYER_UI_SETTINGS_CYCLE_HIGH_CONTRAST,  /* Automatic, On, Off */
     PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE,      /* Standard, Large, Larger (100, 125, 150%) */
@@ -803,6 +823,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_CYCLE_BUILD_SPEED,    /* Background, Balanced, Fastest */
     PLAYER_UI_SETTINGS_CHOOSE_TEXPACK,       /* a title's Enhanced page: pick its pack's folder */
     PLAYER_UI_SETTINGS_REMOVE_TEXPACK,       /* a title's Enhanced page: forget its pack */
+    PLAYER_UI_SETTINGS_STEP_RENDER_SCALE,    /* a title's Enhanced page: its render scale, by choice_index
+                                                (1 on, -1 back) */
     PLAYER_UI_SETTINGS_EDIT_NICKNAME,        /* the nickname editor (#2197) */
     PLAYER_UI_SETTINGS_TOGGLE_DISCORD,       /* Settings > Online and developer (#2259) */
     PLAYER_UI_SETTINGS_TOGGLE_ACHIEVEMENTS,  /* RetroAchievements opt-in (#1316) */
@@ -851,7 +873,7 @@ typedef enum {
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
    single row-to-group table used by the page and its native screen fixture. Its length is checked
    against PLAYER_PART_COUNT in both translation units that build it. */
-#define PLAYER_UI_ENHANCED_ROWS 23
+#define PLAYER_UI_ENHANCED_ROWS 24
 typedef enum {
     PLAYER_UI_ENHANCED_GROUP_PICTURE = 0,
     PLAYER_UI_ENHANCED_GROUP_MOTION,
@@ -886,7 +908,8 @@ const char *player_ui_enhanced_group_label(PlayerUiEnhancedGroup group);
     X(PLAYER_PART_CULL, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
     X(PLAYER_PART_LOAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
     X(PLAYER_PART_PAD, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
-    X(PLAYER_PART_SHADOW, PLAYER_UI_ENHANCED_GROUP_ADVANCED)
+    X(PLAYER_PART_SHADOW, PLAYER_UI_ENHANCED_GROUP_ADVANCED) \
+    X(PLAYER_PART_FF_SPEED, PLAYER_UI_ENHANCED_GROUP_ADVANCED)
 typedef struct {
     int part;                   /* PlayerEnhancedPart; rows are in visual, not enum, order */
     PlayerUiEnhancedGroup group;
@@ -961,6 +984,13 @@ typedef struct {
     int save_backup_keep;
     bool game_music;          /* Game page music: the open page's own clip */
     bool launcher_fullscreen;
+    /* Performance mode (#5339): whether it is on, so a row whose choice it holds says so, and
+       what its page lists: the names of the Enhanced parts it turns off, by what that saves. */
+    bool performance_mode;
+    bool resolution_native;   /* Resolution is 1x: Performance mode holds nothing there */
+    const char *performance_gpu;
+    const char *performance_gpu_memory;
+    const char *performance_cpu;
     /* Accessibility (VIEW_ACCESSIBILITY_SETTINGS): each setting's word, whether it
        is in effect, and what Automatic follows now */
     const char *interface_size;         /* "Automatic" or "125%" */
@@ -1001,6 +1031,10 @@ typedef struct {
     bool texpack_chosen;
     const char *texpack_value;      /* "HD pack · 1,204 textures", "None" */
     const char *texpack_sentence;
+    /* A title's page only: its Render scale row's value ("Library (2x)", "3x", "3x (held)"), or NULL for
+       no row, and why it is held, or NULL. */
+    const char *render_scale_value;
+    const char *render_scale_note;
     const char *controller_line;    /* "Keyboard ready" or the pad's name */
     const char *saves_folder;
     const char *notice;             /* a settings notice (a failed save), or NULL */
@@ -1053,8 +1087,8 @@ typedef struct {
     bool cheat_db_download_available;
     bool cheat_db_busy;
     bool cheat_db_fetching_sources;
-    const char *current_version;    /* "0.0.4" */
-    const char *update_version;     /* "0.1.0", once checked */
+    const char *current_version;    /* "0.1.0" */
+    const char *update_version;     /* "0.1.1", once checked */
     bool update_prerelease;
     const char *update_published;   /* "2026-11-04", or "" */
     const char *update_notes;
@@ -1076,7 +1110,7 @@ typedef struct {
     bool update_data_portable;      /* update_data_folder is this copy's portable data folder */
     const char *update_error_title;
     const char *update_error_message;
-    bool update_distrusted;   /* the failure says not to download the release by hand: no release page */
+    bool update_distrusted;   /* this release was refused (player_update_release_refused): no release page */
     /* Problem report (VIEW_PROBLEM_REPORT): the files it would hold, then where it went */
     PlayerUiReportStep report_step;
     const char *report_lines[PLAYER_UI_REPORT_LINES];   /* "name  (size)" */
@@ -1132,6 +1166,7 @@ typedef struct {
     /* Bundled project licence documents present on disk (LICENSE, NOTICE.md, CREDITS.md),
        and the open document's lines when page == PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC (#4642). */
     bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
+    bool notices_from_about;    /* Back leaves the notices for About, not Settings */
     PlayerUiLicenseDoc license_doc_kind;
     const char *const *license_doc_lines;
     size_t license_doc_line_count;
@@ -1145,6 +1180,7 @@ typedef struct {
     const char *reset_folders[PLAYER_UI_RESET_FOLDERS];
     size_t reset_folder_count;
     int font_own_count;
+    bool font_imports_present;      /* there is an imported font to remove */
     const char *font_disc_title;    /* the selected added disc, or NULL */
     bool font_details;
     /* The display the launcher is on, in Hz; 0 when unknown (no advisory then) */
@@ -1447,6 +1483,8 @@ typedef struct {
     /* Local play (#4085): while this title's running game hosts the room, the sentence that
        says so and names the address the others join; NULL otherwise. */
     const char *local_play_line;
+    /* How many people play this game on the selected server (#5842); 0 shows no line. */
+    unsigned online_players;
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
        stand-in fonts, with Get fonts from my PSP and Hide; NULL hides it. */
     const char *font_note_text;
@@ -1547,6 +1585,8 @@ enum {
     PLAYER_UI_ID_LEAVE_QUIT = 0x4415u,
     PLAYER_UI_ID_ADD_BUILD_CANCEL = 0x4416u,
     PLAYER_UI_ID_ADD_BUILD_ADD = 0x4417u,
+    PLAYER_UI_ID_UPDATE_QUESTION_YES = 0x4418u,
+    PLAYER_UI_ID_UPDATE_QUESTION_NO = 0x4419u,
     PLAYER_UI_ID_SAVES_BACK_UP = 0x4421u,
     PLAYER_UI_ID_SAVES_ADD = 0x4422u,
     PLAYER_UI_ID_SAVES_OPEN_FOLDER = 0x4423u,
@@ -1569,6 +1609,7 @@ enum {
     PLAYER_UI_ID_ANDROID_STOP = 0x4484u,
     PLAYER_UI_ID_ANDROID_OPEN_FOLDER = 0x4485u,
     PLAYER_UI_ID_ANDROID_CHECK_AGAIN = 0x4486u,
+    PLAYER_UI_ID_ANDROID_MORE = 0x4487u,            /* Show more: the export's folder */
     PLAYER_UI_ID_TITLE_CHEATS = 0x2023u,            /* Cheats (#2639) */
     PLAYER_UI_ID_CHEATS_SWITCH = 0x4461u,           /* the panel's Cheats: On / Off */
     PLAYER_UI_ID_CHEATS_BACK = 0x4462u,
@@ -1613,7 +1654,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG = 0x4516u,
     PLAYER_UI_ID_SETTINGS_BACK = 0x4517u,
     PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS = 0x4518u,
-    PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE = 0x4519u,
+    PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE = 0x4519u,  /* the build tools' and the fonts' */
     PLAYER_UI_ID_SETTINGS_BUILD_CACHE = 0x451Au,
     PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES = 0x451Bu,
     PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES = 0x451Cu,
@@ -1628,7 +1669,7 @@ enum {
     PLAYER_UI_ID_UPDATE_INSTALL = 0x4525u,
     PLAYER_UI_ID_UPDATE_FOLDER = 0x4526u,
     PLAYER_UI_ID_UPDATE_PAGE = 0x4527u,
-    PLAYER_UI_ID_LIBRARY_UPDATE_NOTICE = 0x4528u,     /* "Version 0.1.0 is out" on the library */
+    PLAYER_UI_ID_LIBRARY_UPDATE_NOTICE = 0x4528u,     /* "Version 0.1.1 is out" on the library */
     PLAYER_UI_ID_LIBRARY_REBUILD_ALL = 0x4530u,       /* the older-build banner's Rebuild all */
     PLAYER_UI_ID_LIBRARY_REBUILD_HIDE = 0x4531u,      /* the older-build banner's Hide */
     PLAYER_UI_ID_REBUILD_PRIMARY = 0x4532u,           /* Rebuild all / Rebuild now */
@@ -1675,6 +1716,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_GAME_MUSIC = 0x455Eu,       /* Settings: a game's own clip on its page */
     PLAYER_UI_ID_SETTINGS_TEXPACK_CHOOSE = 0x455Au,   /* a title's Enhanced page: Texture pack folder */
     PLAYER_UI_ID_SETTINGS_TEXPACK_REMOVE = 0x455Bu,   /* a title's Enhanced page: Remove texture pack */
+    PLAYER_UI_ID_SETTINGS_TITLE_RENDER_SCALE = 0x4535u, /* a title's Enhanced page: Render scale */
     PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS = 0x455Cu,    /* Settings > Online: RA opt-in */
     PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT = 0x455Du,
     PLAYER_UI_ID_ACHIEVEMENTS_NOT_NOW = 0x455Fu,      /* RA's card: NOT NOW */
@@ -1706,6 +1748,7 @@ enum {
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,
     PLAYER_UI_ID_CHEAT_DB_IMPORT = 0x45B8u,
     PLAYER_UI_ID_CHEAT_DB_CONFIRM = 0x45B9u,
+    PLAYER_UI_ID_SETTINGS_HELP = 0x45C8u,             /* the row's sentence above the prompts; not focusable */
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN = 0x45BAu,
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP = 0x45BBu,
     PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS = 0x45BCu,
@@ -1713,6 +1756,8 @@ enum {
     PLAYER_UI_ID_SETTINGS_DOC_LICENSE = 0x45BEu,      /* notices: open bundled LICENSE (#4642) */
     PLAYER_UI_ID_SETTINGS_DOC_NOTICE = 0x45BFu,       /* notices: open bundled NOTICE.md */
     PLAYER_UI_ID_SETTINGS_DOC_CREDITS = 0x45C1u,      /* notices: open bundled CREDITS.md */
+    PLAYER_UI_ID_SETTINGS_PERFORMANCE = 0x45E2u,      /* Settings: opens Performance mode */
+    PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE = 0x45E3u, /* that page's switch */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,
@@ -1821,6 +1866,7 @@ size_t player_ui_library_page_size_with_demos(float logical_width, float logical
 size_t player_ui_library_page_size_at(float logical_width, float logical_height,
                                       float text_scale, bool finding, size_t demo_count,
                                       size_t *columns_out);
+#define PLAYER_UI_NAKAGAWA_PLAYERS_MIN 10u
 /* How many titles are demos (PlayerUiTitle.is_demo). */
 size_t player_ui_library_demo_count(const PlayerUiTitle *titles, size_t count);
 /* The grid of the user's games, as the model orders it: how many it holds, the
@@ -1931,6 +1977,15 @@ typedef struct {
 PlayerUiAction player_ui_screen_add_build(NkUi *ui, const PlayerUiAddBuildModel *model);
 bool player_ui_beside_flow_card(const NkUi *ui, float x, float y);
 
+/* "Tell me when a newer version is out?", once after the nickname prompt (#5840). YES holds
+   focus first; Back is NO. */
+typedef struct {
+    float logical_width;
+    float logical_height;
+} PlayerUiUpdateQuestionModel;
+
+PlayerUiAction player_ui_screen_update_question(NkUi *ui, const PlayerUiUpdateQuestionModel *model);
+
 /* Saves (#1883, #2744): back up, restore and add saves, open the save folder,
    or confirm bringing in an older player's save on a READY shared stick.
    Restore and Add back up first. Bring in publishes without overwriting. */
@@ -2014,8 +2069,8 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
 
 /* Build for Android (#3956, Experimental): what it makes and that nothing is sent, the
    Nakagawa APK chosen (Choose APK), Build and Back; while it builds, what it is doing and
-   Stop build; once built, the export's folder, how to get it onto the phone and Open
-   folder; a failure in words, with the build's log. Without the NDK the dialog is one
+   Stop build; once built, Open folder, the three steps onto the phone and, behind Show
+   more, the export's folder; a failure in words, with the build's log. Without the NDK the dialog is one
    screen saying how to install it, with Check again and Back. */
 typedef enum {
     PLAYER_UI_ANDROID_CHOOSE = 0,   /* nothing built yet: choose the APK, then Build */
@@ -2034,6 +2089,7 @@ typedef struct {
     unsigned parts_done;        /* BUILDING: compile parts, when parts_total is not 0 */
     unsigned parts_total;
     const char *folder;         /* READY: the export's folder */
+    bool more;                  /* READY: the folder shows (Show more) */
     const char *problem;        /* FAILED: what the build said */
     const char *log_path;       /* FAILED: the build's log, or NULL */
     const char *blocked;        /* why Build can't start now, or NULL */
@@ -2212,6 +2268,20 @@ bool player_ui_host_is_pc(NkHostKind host);
 NkUiPixelRect player_ui_safe_pixel_rect(int window_w, int window_h, int pixel_w, int pixel_h,
                                         NkUiPixelRect safe_points);
 
+/* The launcher's window for a screen reader (player_ui_access.c, #2748): Windows' UI Automation
+   reads `ui`'s last frame through it. `window` is the native window (an HWND). NULL, which the
+   others take, on any other system or when the window cannot be served. Create, call and
+   destroy it on the thread that draws, and destroy it before `ui` and the window. */
+typedef struct PlayerUiAccess PlayerUiAccess;
+PlayerUiAccess *player_ui_access_create(void *window, NkUi *ui);
+/* After each finished frame, with where the UI's top left corner is in the window's pixels:
+   says where the focus went and what changed, when a program listens. */
+void player_ui_access_frame(PlayerUiAccess *access, float left_px, float top_px);
+/* Another page opened: the next frame names the focused control even when it has the id the last
+   page's had, as the setup wizard's main button does on every step. */
+void player_ui_access_page(PlayerUiAccess *access);
+void player_ui_access_destroy(PlayerUiAccess *access);
+
 /* The build date for an epoch (Unix seconds, UTC) as MM-DD-YYYY. Returns false
    for a negative epoch or a short buffer. */
 bool player_ui_build_date(long long epoch, char *out, size_t cap);
@@ -2261,11 +2331,15 @@ bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t userna
                                char *password, size_t password_cap);
 /* True while the nickname editor is open (#2197): the keyboard types into it in the same way. */
 bool player_ui_nk_nickname_open(const PlayerUiNk *player);
+/* True while "Tell me when a newer version is out?" is on screen (#5840). */
+bool player_ui_nk_update_question_open(const PlayerUiNk *player);
 /* True when the next UI shows the Library at the bottom of its stack (Esc
    there asks to quit, as in the existing UI). */
 bool player_ui_nk_at_library_root(const PlayerUiNk *player);
 /* True when the latest frame drew About and its route is still current. */
 bool player_ui_nk_about_open(const PlayerUiNk *player);
+/* The launcher shows the library or a game's page, which have the player count (#5842). */
+bool player_ui_nk_player_counts_open(const PlayerUiNk *player);
 /* The most titles one frame shows: a library page's cards and its demos. */
 #define PLAYER_UI_SHOWN_TITLES_MAX 256u
 /* The library indices of the titles the last frame showed (the cards of the
@@ -2338,6 +2412,9 @@ void player_ui_nk_test_fail_presents(unsigned count);
 #endif
 bool player_ui_nk_handle_event(PlayerUiNk *player,
                                const union SDL_Event *event);
+/* A pad button pressed while the Controls page is open, where a pad's buttons are tried: as
+   player_ui_nk_handle_event, but it changes no section, opens no Settings and goes nowhere back. */
+bool player_ui_nk_try_pad_button(PlayerUiNk *player, const union SDL_Event *event);
 /* A pad was opened (connected) or went away: the prompt glyphs and the top
    bar's input chip follow it. `which` is the SDL joystick id. NULL player is a
    no-op. */

@@ -60,6 +60,7 @@
 #define TITLE_ID_RENDER_TEXT TITLE_ID(0x000074u)
 #define TITLE_ID_LOCAL_PLAY TITLE_ID(0x000075u) /* Local play: this game hosts the room */
 #define TITLE_ID_WONT_BOOT_BUILD TITLE_ID(0x000076u)
+#define TITLE_ID_PLAYERS TITLE_ID(0x000077u) /* how many people play this game online */
 #define TITLE_ID_FONT_NOTE TITLE_ID(0x000078u)
 #define TITLE_ID_FONT_EYEBROW TITLE_ID(0x000079u)
 #define TITLE_ID_FONT_TEXT TITLE_ID(0x00007Au)
@@ -113,6 +114,7 @@
 #define TITLE_ID_ENH_TEXT TITLE_ID(0x000065u)
 #define TITLE_ID_ENH_PROBLEM TITLE_ID(0x000066u)
 #define TITLE_ID_ENH_SESSION TITLE_ID(0x000067u)
+#define TITLE_ID_PACKAGE_NOTICE TITLE_ID(0x000064u)
 #define TITLE_ID_ACE_ROW TITLE_ID(0x000068u)
 #define TITLE_ID_ACE_TEXT TITLE_ID(0x000069u)
 #define TITLE_ID_ACE_LAST TITLE_ID(0x00006Au)
@@ -831,8 +833,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                                       ? NK_UI_STR(TITLE_SHOWCASE_BADGE) : NK_UI_STR(TITLE_YOUR_DISC)));
                 nk_ui_end_container(ui);
             }
-            /* Disc verification: what the badge's Verified retail, Modified
-               disc or Unknown dump means for this image. */
+            /* Disc verification: what the badge's Verified retail, Unlisted
+               copy or Unknown dump means for this image. */
             if (title->disc_check_note != NULL && title->disc_check_note[0] != '\0') {
                 nk_ui_text_role(ui, PLAYER_UI_ID_DISC_VERIFY_TITLE_NOTE, title->disc_check_note,
                                 NK_UI_TYPE_BODY_S, theme->muted);
@@ -943,6 +945,14 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_text_role(ui, TITLE_ID_LOCAL_PLAY, model->local_play_line, NK_UI_TYPE_BODY_S,
                                 theme->accent_dark);
             }
+            /* How many people play this game online now (#5842). */
+            if (model->online_players > 0u) {
+                char line[NK_MAX_TITLE_LEN + 64u];
+                (void)snprintf(line, sizeof(line), NK_UI_STR(TITLE_PLAYERS_FORMAT),
+                               model->online_players,
+                               safe_text(model->title->title, NK_UI_STR(TITLE_UNTITLED_GAME)));
+                nk_ui_text_role(ui, TITLE_ID_PLAYERS, line, NK_UI_TYPE_BODY_S, theme->paper);
+            }
             /* Rated as not starting (#5355): building stays possible, so the page says right
                above the build button that the game may not start up yet. */
             if (model->recorded_no_start &&
@@ -951,7 +961,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                 NK_UI_TYPE_BODY_S, theme->warning);
             }
             /* One action row on the column's left edge, every button the same
-               52 px height; the focus ring may spill into the column gap. */
+               52 px height but the quieter Build for Android; the focus ring may spill into the column gap. */
             row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
             row.align_y = NK_UI_ALIGN_CENTER;
             row.padding_top = NK_UI_SPACE_2;
@@ -1046,6 +1056,19 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_BACK, NK_UI_STR(TITLE_BACK), NK_UI_BUTTON_LARGE)) {
                         result = action(PLAYER_UI_ACTION_BACK, model->title_index,
                                         PLAYER_UI_PRIMARY_NONE);
+                    }
+                    /* Build for Android (#3956), which opens its own dialog: the other build this
+                       page offers, so it stands with the first, last in the row and smaller, where
+                       it shows without scrolling (#4915). */
+                    if (title->can_build_for_android) {
+                        const char *android = NK_UI_STR(TITLE_BUILD_FOR_ANDROID);
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, android,
+                                                                      NK_UI_BUTTON_NOT_DEFAULT));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID, android,
+                                         NK_UI_BUTTON_NOT_DEFAULT)) {
+                            result = action(PLAYER_UI_ACTION_BUILD_FOR_ANDROID, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
+                        }
                     }
                     nk_ui_flow_end(ui, &flow);
                 }
@@ -1392,10 +1415,15 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                         NK_UI_TYPE_CAPTION, theme->muted);
                     }
                 }
+                /* A file the player added for this game that does nothing (#4965): the game
+                   still starts, so it is a warning, not an error. */
+                if (title->package_notice != NULL && title->package_notice[0] != '\0') {
+                    nk_ui_text_role(ui, TITLE_ID_PACKAGE_NOTICE, title->package_notice,
+                                    NK_UI_TYPE_BODY_S, theme->warning);
+                }
                 nk_ui_end_container(ui);
             }
-            /* Add to Steam (#2152) and Build for Android (#3956), which open their own
-               dialogs; Report a
+            /* Add to Steam (#2152), which opens its own dialog; Report a
                problem, a link the user's browser opens; and Remove from library
                (#1304), apart from the play actions: it deletes what Nakagawa
                built, so it asks first. A larger text size wraps the row. Add to Steam
@@ -1403,7 +1431,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                where its dialog could only say it is unavailable. */
             bool can_report = title->disc_id != NULL && title->disc_id[0] != '\0';
             bool offer_steam = title->can_add_to_steam && nk_steam_host_supported(model->host);
-            if (can_report || title->can_remove || offer_steam || title->can_build_for_android) {
+            if (can_report || title->can_remove || offer_steam) {
                 NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                              NK_UI_SPACE_3);
                 NkUiFlowRow flow;
@@ -1413,16 +1441,6 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_ADD_TO_STEAM), 0u));
                         if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_STEAM, NK_UI_STR(TITLE_ADD_TO_STEAM), 0u)) {
                             result = action(PLAYER_UI_ACTION_ADD_TO_STEAM, model->title_index,
-                                            PLAYER_UI_PRIMARY_NONE);
-                        }
-                    }
-                    if (title->can_build_for_android) {
-                        /* Build for Android (#3956), which opens its own dialog. */
-                        nk_ui_flow_item(ui, &flow,
-                                        nk_ui_button_width(ui, NK_UI_STR(TITLE_BUILD_FOR_ANDROID), 0u));
-                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID,
-                                         NK_UI_STR(TITLE_BUILD_FOR_ANDROID), 0u)) {
-                            result = action(PLAYER_UI_ACTION_BUILD_FOR_ANDROID, model->title_index,
                                             PLAYER_UI_PRIMARY_NONE);
                         }
                     }
