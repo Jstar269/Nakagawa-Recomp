@@ -6272,7 +6272,7 @@ static void test_platform_cards_name_this_platform(void) {
         free(wizard);
     }
 #if defined(__ANDROID__)
-    assert(strstr(app->last_error.message, "NK_ANDROID_DATA_DIR") != NULL);
+    assert(strstr(app->last_error.message, "Start Nakagawa from its app icon") != NULL);
     assert(strstr(app->last_error.message, "XDG_DATA_HOME") == NULL);
     restore_environment_value("NK_ANDROID_DATA_DIR", saved_android_data, had_android_data);
     free(saved_android_data);
