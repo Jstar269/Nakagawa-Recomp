@@ -19910,6 +19910,7 @@ static void test_find_artwork(void) {
               "the key's editor shows one star a character, never the key");
         nk_ui_destroy(ui);
     }
+}
 
 /* Whether element `id` says `wanted`, but for the spaces a line can end with. */
 static bool draw_words_are(const NkUiDrawList *draw, NkUiId id, const char *wanted) {
