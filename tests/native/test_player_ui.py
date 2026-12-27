@@ -2515,7 +2515,6 @@ class NativePlayerUiTests(unittest.TestCase):
         library_unwritable: bool = False,
         config_files: dict[str, str] | None = None,
         cheat_db_seed: bytes | None = None,
-        unlock_queue: bytes | None = None,
         shared_library_cache: bool = False,
         extra_args: tuple[str, ...] = (),
         portable_layout: str | None = None,
@@ -2573,10 +2572,6 @@ class NativePlayerUiTests(unittest.TestCase):
             if cheat_db_seed is not None:
                 cheat_db.parent.mkdir(parents=True)
                 cheat_db.write_bytes(cheat_db_seed)
-            if unlock_queue is not None:
-                # RetroAchievements unlocks an earlier run could not send (nk_achievements.c).
-                (data_folder / "achievements").mkdir(parents=True)
-                (data_folder / "achievements" / "unlock-queue.bin").write_bytes(unlock_queue)
             if library_unwritable:
                 # library.json loads (there is none) but is never written: its temporary
                 # file's name is taken by a folder that is not empty (nk_library_save).
@@ -7131,7 +7126,7 @@ class NativePlayerUiTests(unittest.TestCase):
             env = {"NK_UI_TEST_ACH_DIR": str(folder)}
             if final_url is not None:
                 env["NK_UI_TEST_ACH_FINAL_URL"] = final_url
-            run = self.next_ui_run("settings", steps, env_extra=env, unlock_queue=unlock_queue)
+            run = self.next_ui_run("settings", steps, env_extra=env, saved_unlocks=unlock_queue)
         stdout = str(run["stdout"])
         requests = re.findall(r"\[PLAYER_UI_TEST\] ach_request (.*)", stdout)
         if unlock_queue is not None:
