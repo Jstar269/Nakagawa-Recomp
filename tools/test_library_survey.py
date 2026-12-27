@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Callable
 import unittest
 from unittest import mock
 
@@ -40,6 +42,7 @@ UNKNOWN = "HLE: unimplemented nid 0x00000007 (sceFooSeven) (thread uid 0x111)"
 UNMODELLED = "UNSUPPORTED_IMPORT: sceFooEight with mode 9 is not measured; the run stops here (#308)"
 UNTRANSLATED = "sr_unimplemented: function 0x{:08x}: SPECIAL funct 0x2e at 0x{:08x}"
 FRAME = "HOST_PRESENT_SUBMITTED f=2 buf=0x04000000 fmt=3 stride=512"
+BOUNDARY = "SEMANTIC_BOUNDARY: IO_SYNC_ARGUMENT: nonzero sceIoSync unk"
 REJECT = ("  INTERP_REJECT: target=0x08900000 result=NOT_EXECUTABLE fault_pc=0x08900000 "
           "opcode=unavailable/0x00000000 address=0x08900000")
 REJECT_BOUNDARY = "  SEMANTIC_BOUNDARY: target-not-executable; in the works: #308"
@@ -108,11 +111,27 @@ class GapTests(unittest.TestCase):
                 self.assertEqual((record["ended"], record["tainted"]), ("named_stop", False))
 
     def test_a_boundary_ends_the_run_only_when_the_run_ended_there(self) -> None:
-        line = "SEMANTIC_BOUNDARY: IO_SYNC_ARGUMENT: nonzero sceIoSync unk"
-        self.assertEqual((read([line], 0)["ended"], read([line], 0)["tainted"]), ("exit", True))
-        self.assertEqual((read([line], 1)["ended"], read([line], 1)["tainted"]), ("named_stop", False))
-        # A crash after the boundary is not the boundary's stop.
-        self.assertEqual((read([line], -11)["ended"], read([line], -11)["tainted"]), ("failed", True))
+        self.assertEqual((read([BOUNDARY], 0)["ended"], read([BOUNDARY], 0)["tainted"]), ("exit", True))
+        self.assertEqual((read([BOUNDARY], 1)["ended"], read([BOUNDARY], 1)["tainted"]), ("named_stop", False))
+        # A crash after the boundary is not the boundary's stop: a signal, and Windows's access violation.
+        for code in (-11, 0xC0000005):
+            with self.subTest(code=code):
+                record = read([BOUNDARY], code)
+                self.assertEqual((record["ended"], record["tainted"]), ("failed", True))
+
+    def test_a_boundary_that_is_the_last_allowed_gap_can_end_the_run_too(self) -> None:
+        lines = [*refused(*(f"sceFoo{index}" for index in range(survey.TAINT_LIMIT - 1))), BOUNDARY]
+        for after, code, ended in (
+                ([], 1, "named_stop"), ([BOUNDARY, FRAME], 1, "named_stop"),
+                # It went on: a normal end, a crash, an end from outside, or a later gap that ended the run.
+                ([], 0, "taint_limit"), ([], -11, "taint_limit"), ([], None, "taint_limit"),
+                ([UNKNOWN], 7, "taint_limit")):
+            with self.subTest(after=after, code=code):
+                record = read([*lines, *after], code)
+                self.assertEqual((record["ended"], len(record["gaps"]), record["frames"]),
+                                 (ended, survey.TAINT_LIMIT, 0))
+                self.assertEqual([gap["continued"] for gap in record["gaps"]],
+                                 [True] * (survey.TAINT_LIMIT - 1) + [ended != "named_stop"])
 
     def test_an_unowned_dispatch_is_a_gap_and_an_interpreted_one_is_not(self) -> None:
         miss = "DISPATCH_MISS_NEW[1]: target=0x08900000 caller_pc=0x08804010 ra=0x08804018 uid=0x111"
@@ -190,15 +209,29 @@ class RunTests(unittest.TestCase):
         self.assertGreaterEqual(len(log), 6)
         self.assertTrue(all(line.startswith(survey.TAINT_PREFIX) for line in log[3:]), log)
 
+    def test_a_boundary_at_the_limit_is_given_a_moment_to_end_the_run(self) -> None:
+        lines = [*refused("a", "b", "c"), BOUNDARY]
+        record = self.run_program(lines, "time.sleep(0.2)\nprint('last words', flush=True)\nsys.exit(3)")
+        self.assertEqual((record["ended"], record["gaps"][-1]["continued"]), ("named_stop", False))
+        self.assertEqual(self.log()[-1], survey.TAINT_PREFIX + "last words")
+        # One that goes on is ended by the survey: after the moment, or at once at its next gap.
+        for grace, more in ((0.2, []), (60, [UNKNOWN])):
+            with self.subTest(grace=grace), mock.patch.object(survey, "BOUNDARY_GRACE_SECONDS", grace):
+                started = time.monotonic()
+                record = self.run_program([*lines, *more], "time.sleep(60)", timeout=45)
+                self.assertLess(time.monotonic() - started, 30)
+                self.assertEqual((record["ended"], record["gaps"][-1]["continued"]), ("taint_limit", True))
+
     def test_a_run_past_its_time_is_ended(self) -> None:
         record = self.run_program(refused("a"), "time.sleep(60)", timeout=2)
         self.assertEqual((record["ended"], record["tainted"]), ("timeout", True))
 
     def test_the_run_writes_into_no_other_record(self) -> None:
-        with mock.patch.dict(os.environ, {"SR_BOOT_EVENT_FILE": "elsewhere", "SR_FLIGHT_TRIGGER": "watch"}):
+        with mock.patch.dict(os.environ, {"SR_BOOT_EVENT_FILE": "elsewhere", "SR_FLIGHT_TRIGGER": "watch",
+                                          "SR_FLIGHT_SERVICE": "0x11000001"}):
             self.run_program([], "print([os.environ.get(k) for k in "
-                                 "('SR_BOOT_EVENT_FILE', 'SR_FLIGHT_TRIGGER', 'SR_VIDEO')])")
-        self.assertIn("[None, None, 'offscreen']", self.log())
+                                 "('SR_BOOT_EVENT_FILE', 'SR_FLIGHT_TRIGGER', 'SR_FLIGHT_SERVICE', 'SR_VIDEO')])")
+        self.assertIn("[None, None, None, 'offscreen']", self.log())
 
     def test_relative_paths_are_the_callers_and_not_the_out_folders(self) -> None:
         """The program starts in --out, so its own path and the flight recorder's are made whole."""
@@ -320,6 +353,42 @@ class LibraryTests(unittest.TestCase):
                 found = survey.census_imports([image])
         self.assertEqual(found, [{"library": "SynthAlpha", "name": "sceSynthOne"},
                                  {"library": "SynthAlpha", "name": f"nid 0x{nid + 2:08x}"}])
+
+    def test_a_damaged_survey_is_refused_by_name_and_not_by_a_traceback(self) -> None:
+        whole = survey.survey([read([*refused("sceFooOne"), UNKNOWN], 7)])
+        whole["titles"][0]["imports_without_handler"] = [{"library": "sceFoo", "name": "sceFooSeven"}]
+
+        def damaged(change: Callable[[dict], object]) -> str:
+            payload = json.loads(json.dumps(whole))
+            change(payload["titles"][0])
+            return json.dumps(payload)
+
+        texts = {
+            "cut off": json.dumps(whole)[:-40],
+            "no gaps": damaged(lambda title: title.pop("gaps")),
+            "no imports": damaged(lambda title: title.pop("imports_without_handler")),
+            "gap is text": damaged(lambda title: title["gaps"].append("sceFooOne")),
+            "no frame count": damaged(lambda title: title["gaps"][0].pop("frames_before")),
+            "frame count is text": damaged(lambda title: title["gaps"][1].update(frames_before="2")),
+            "no taint mark": damaged(lambda title: title["gaps"][1].pop("tainted")),
+            "import without a name": damaged(lambda title: title["imports_without_handler"][0].pop("name")),
+            "title is a list": json.dumps({**whole, "titles": [[]]}),
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / survey.SURVEY_NAME
+            path.write_text(json.dumps(whole), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(survey.main(["rank", str(path)]), 0)
+            for name, text in texts.items():
+                path.write_text(text, encoding="utf-8")
+                errors = io.StringIO()
+                with self.subTest(damage=name), contextlib.redirect_stderr(errors), \
+                        self.assertRaises(SystemExit) as stopped:
+                    survey.main(["rank", str(path)])
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertTrue(errors.getvalue().startswith("library_survey: "), errors.getvalue())
+                if name != "cut off":
+                    self.assertIn("damaged survey (title 1)", errors.getvalue())
 
     def test_the_table_ranks_by_titles_and_names_none(self) -> None:
         static = [{"library": "sceFoo", "name": "sceFooSeven"}]

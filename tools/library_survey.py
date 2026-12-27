@@ -20,7 +20,7 @@ no known result to return. It is the last gap of its run.
 
 **A survey is never evidence.** The first gap is seen on a clean run. The run is *tainted* from
 there on: the game continued from an error it may never see on a PSP, so each later gap is a lead
-to verify. After TAINT_LIMIT gaps the run is ended, or in ``collect`` no longer read. The run log
+to verify. After TAINT_LIMIT gaps the run is ended, and ``collect`` records no later gap. The run log
 starts with a line ``boot_gate.py`` refuses, every line after the first gap starts with
 ``[tainted]``, and ``evidence_model.py`` gives a tainted record no credit.
 
@@ -43,7 +43,7 @@ from pathlib import Path
 import re
 import subprocess
 import threading
-from typing import Any, Iterable, TextIO
+from typing import Any, Callable, Iterable, TextIO
 
 import evidence_model
 import import_audit
@@ -67,6 +67,8 @@ LOG_MAX_CHARS = 4 * 1024 * 1024
 LINE_MAX_CHARS = 16 * 1024
 DEFAULT_TIMEOUT_SECONDS = 60
 MAX_TIMEOUT_SECONDS = 600
+#: How long a run may take to end by itself after a boundary that is its last allowed gap.
+BOUNDARY_GRACE_SECONDS = 5.0
 
 REFUSAL = "refusal"          # answered with a registered PSP error; the game goes on
 NO_HANDLER = "no-handler"    # an import the runtime does not have; the run ends
@@ -125,6 +127,7 @@ class RunReader:
         self.gaps: list[Gap] = []
         self.frames = 0
         self.incomplete = False
+        self.went_past = False    # a further gap came after the last one kept
         self._rejected_pc: str | None = None
 
     @property
@@ -133,10 +136,9 @@ class RunReader:
 
     def feed(self, line: str) -> None:
         line = line.strip()
-        if self.full:
-            return
         if nk_cli._HOST_PRESENT_SUBMITTED.fullmatch(line):
-            self.frames += 1
+            if not self.full:
+                self.frames += 1
         elif _ELIDED.fullmatch(line):
             self.incomplete = True
         elif match := _REJECT.match(line):
@@ -148,22 +150,29 @@ class RunReader:
                 gap.kind, gap.guest_pc = DISPATCH, self._rejected_pc
             if any((seen.kind, seen.name) == (gap.kind, gap.name) for seen in self.gaps):
                 return
+            if self.full:
+                self.went_past = True
+                return
             gap.frames = self.frames
             self.gaps.append(gap)
 
     def finish(self, exit_code: int | None) -> str:
-        """How the run ended: exit, named_stop, failed, timeout or taint_limit."""
+        """How the run ended: exit, named_stop, failed, timeout or taint_limit.
+
+        ``exit_code`` is None for a run that did not end by itself.
+        """
         last = self.gaps[-1].kind if self.gaps else None
         if last in STOP_KINDS:
+            return "named_stop"
+        # A run that a signal or a crash ended was not ended by the boundary it last named. A signal
+        # is a negative code on POSIX, a crash one of 0x80000000 and more on Windows.
+        if last == BOUNDARY and not self.went_past and exit_code is not None and 0 < exit_code < 0x80000000:
             return "named_stop"
         if self.full:
             return "taint_limit"
         if exit_code is None:
             return "timeout"
-        if exit_code == 0:
-            return "exit"
-        # A run that a signal or a crash ended was not ended by the boundary it last named.
-        return "named_stop" if last == BOUNDARY and exit_code > 0 else "failed"
+        return "exit" if exit_code == 0 else "failed"
 
 
 def title_record(title: str, disc_id: str | None, reader: RunReader | None, ended: str,
@@ -201,12 +210,27 @@ def survey(titles: list[dict[str, Any]]) -> dict[str, Any]:
             "taint_limit": TAINT_LIMIT, "titles": titles}
 
 
+def _whole_title(record: object) -> bool:
+    """Whether this title's record holds what the table reads, each of its kind."""
+    def rows(key: str, /, **fields: type) -> bool:
+        found = record.get(key) if isinstance(record, dict) else None
+        return isinstance(found, list) and all(
+            isinstance(row, dict) and all(type(row.get(field)) is wanted for field, wanted in fields.items())
+            for row in found)
+
+    return (rows("imports_without_handler", name=str)
+            and rows("gaps", kind=str, name=str, tainted=bool, frames_before=int))
+
+
 def load_survey(path: Path) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if (not isinstance(payload, dict) or payload.get("format") != SURVEY_FORMAT
             or payload.get("schema_version") != SURVEY_SCHEMA_VERSION
             or not isinstance(payload.get("titles"), list)):
         raise SurveyError(f"{path.name}: not a library survey")
+    for number, record in enumerate(payload["titles"], 1):
+        if not _whole_title(record):
+            raise SurveyError(f"{path.name}: damaged survey (title {number}); run the survey again")
     return payload
 
 
@@ -256,9 +280,12 @@ def _add_guest_pcs(gaps: list[Gap], flight: Path) -> None:
 
 
 def _run_environment(flight: Path) -> dict[str, str]:
-    """The caller's environment, headless, with nothing that writes into another run's record."""
+    """The caller's environment, headless, with nothing that writes into another run's record.
+
+    A service list without the service class would switch the flight recorder off.
+    """
     env = dict(os.environ)
-    for name in ("SR_BOOT_EVENT_FILE", "SR_FLIGHT_TRIGGER", "SR_QUIET"):
+    for name in ("SR_BOOT_EVENT_FILE", "SR_FLIGHT_TRIGGER", "SR_FLIGHT_SERVICE", "SR_QUIET"):
         env.pop(name, None)
     env.update({
         "SDL_VIDEO_DRIVER": "dummy", "SDL_VIDEODRIVER": "dummy",
@@ -269,19 +296,30 @@ def _run_environment(flight: Path) -> dict[str, str]:
     return env
 
 
-def _read_run(process: subprocess.Popen[str], reader: RunReader, log: TextIO) -> None:
-    """Copy the run's output to its log, marking what follows the first gap."""
+def _read_run(process: subprocess.Popen[str], reader: RunReader, log: TextIO, end: Callable[[], None]) -> None:
+    """Copy the run's output to its log, marking what follows the first gap; `end` the run at the limit."""
     assert process.stdout is not None
     log.write(LOG_STAMP + "\n")
     written = 0
-    while line := process.stdout.readline(LINE_MAX_CHARS):
-        prefix = TAINT_PREFIX if reader.gaps else ""
-        if written < LOG_MAX_CHARS:
-            written += log.write(f"{prefix}{line.rstrip()}\n")
-        reader.feed(line)
-        # A stop is the runtime's own end; anything else at the limit is ended here.
-        if reader.full and reader.gaps[-1].kind not in STOP_KINDS and process.poll() is None:
-            _terminate_process_tree(process, process_group=True)
+    grace: threading.Timer | None = None
+    try:
+        while line := process.stdout.readline(LINE_MAX_CHARS):
+            prefix = TAINT_PREFIX if reader.gaps else ""
+            if written < LOG_MAX_CHARS:
+                written += log.write(f"{prefix}{line.rstrip()}\n")
+            reader.feed(line)
+            # A stop is the runtime's own end, and a boundary may be: its line does not say, so the
+            # run gets a moment to end by itself. Anything else at the limit is ended here.
+            if not reader.full or reader.gaps[-1].kind in STOP_KINDS or process.poll() is not None:
+                continue
+            if reader.gaps[-1].kind != BOUNDARY or reader.went_past:
+                end()
+            elif grace is None:
+                grace = threading.Timer(BOUNDARY_GRACE_SECONDS, end)
+                grace.start()
+    finally:
+        if grace is not None:
+            grace.cancel()
 
 
 def run_title(command: list[str], out: Path, *, title: str, disc_id: str | None = None,
@@ -296,28 +334,28 @@ def run_title(command: list[str], out: Path, *, title: str, disc_id: str | None 
     flight = out / "library-survey-flight.json"
     flight.unlink(missing_ok=True)
     reader = RunReader()
-    timed_out = threading.Event()
+    ended_here = threading.Event()
     with (out / RUN_LOG_NAME).open("w", encoding="utf-8", newline="\n") as log, subprocess.Popen(
             command, cwd=out, env=_run_environment(flight), stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
             start_new_session=os.name != "nt",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
 
-        def expire() -> None:
-            timed_out.set()
+        def end() -> None:
+            ended_here.set()
             _terminate_process_tree(process, process_group=True)
 
-        timer = threading.Timer(timeout, expire)
+        timer = threading.Timer(timeout, end)
         timer.start()
         try:
-            _read_run(process, reader, log)
+            _read_run(process, reader, log, end)
             exit_code = process.wait()
         except BaseException:
             _terminate_process_tree(process, process_group=True)
             raise
         finally:
             timer.cancel()
-    ended = reader.finish(None if timed_out.is_set() else exit_code)
+    ended = reader.finish(None if ended_here.is_set() else exit_code)
     _add_guest_pcs(reader.gaps, flight)
     return title_record(title, disc_id, reader, ended, imports)
 
