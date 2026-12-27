@@ -239,6 +239,10 @@ static char s_ui_test_arrival_disc[MAX_DISC_ID_LEN];
 static SDL_AtomicInt s_ui_test_enhancement_arrived;
 /* Frames ended while a game starts (player_ui_test_slow_start). */
 static SDL_AtomicInt s_ui_test_start_frames;
+/* The library frames that showed a disc check running, which NK_UI_TEST_DISC_CHECK_HOLD_MS=shown
+   waits for, and whether that wait ran out. */
+static SDL_AtomicInt s_ui_test_disc_check_frames;
+static SDL_AtomicInt s_ui_test_disc_check_unseen;
 
 /* CLIPBOARD_HEX=<bytes in hex>: what the launcher's paste reads (#4542) in place of the
    system clipboard, so a run never reads or changes the clipboard of the person running
@@ -332,6 +336,19 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
             timeout > UINT32_MAX) return -1;
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK;
+        event->user.timestamp = timeout;
+        return 1;
+    }
+    /* WAIT_COVER_ART=<timeout ms>: until the disc checks have ended and what follows them for
+       covers has too: any download, the icons and covers of the discs on screen, a refresh of the
+       cache and its size on Build tools and cache (#6028). Then a cover that should be there is
+       drawn, and one that must not be fetched was not. */
+    if (strncmp(token, "WAIT_COVER_ART=", 15) == 0) {
+        uint64_t timeout = 0;
+        if (!player_ui_test_parse_positive_u64(token + 15, &timeout) ||
+            timeout > UINT32_MAX) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_COVER_ART;
         event->user.timestamp = timeout;
         return 1;
     }
@@ -1247,6 +1264,9 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
     /* Where the focused control is drawn, so a mouse walk clicks it there. */
     NkUiRect focus_rect = {0.0f, 0.0f, 0.0f, 0.0f};
     if (g_ui_test_next_ui != NULL) (void)player_ui_nk_test_focus_rect(g_ui_test_next_ui, &focus_rect);
+    if (app->disc_check.running && app->active_view == VIEW_LIBRARY) {
+        (void)SDL_AtomicIncRef(&s_ui_test_disc_check_frames);
+    }
     printf("[PLAYER_UI_TEST] frame=%d ticks_ms=%llu view=%s "
            "selected=%d selected_disc=%s selected_title_id=%s "
            "wizard_step=%s "
@@ -2196,6 +2216,19 @@ static void player_ui_test_push_modal_expose(SDL_Window *window) {
            before, player_ui_nk_presented_count(g_ui_test_next_ui));
 }
 
+/* What WAIT_COVER_ART still waits for, or NULL. */
+static const char *player_ui_test_cover_art_busy(const PlayerApp *app) {
+    if (app->disc_check.running || app->disc_check.count != 0) return "disc_check";
+    if (app->request_cover_art_refresh) return "refresh";
+    for (int i = 0; i < app->game_count; i++) {
+        if (app->cover_art_state[i] == PLAYER_COVER_FETCHING) return "download";
+    }
+    if (g_ui_test_next_ui != NULL && player_ui_nk_test_art_busy(g_ui_test_next_ui)) return "read";
+    /* Only that page measures. */
+    if (app->active_view == VIEW_BUILD_CACHE && app->cover_storage_measuring) return "size";
+    return NULL;
+}
+
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
                                 bool background_pending) {
     if (!t->mode) return;
@@ -2329,6 +2362,13 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             ui_test_block_script = true;
         }
     }
+    if (SDL_SetAtomicInt(&s_ui_test_disc_check_unseen, 0) != 0) {
+        fprintf(stderr, "[PLAYER_UI_TEST] disc_check_shown result=FAIL library_frames=%d frame=%d\n",
+                SDL_GetAtomicInt(&s_ui_test_disc_check_frames), t->frame);
+        t->failed = true;
+        t->quit_queued = true;
+        *running = false;
+    }
     if (t->waiting_for_disc_check) {
         const bool idle = !app->disc_check.running && app->disc_check.count == 0;
         if (!idle) t->wait_layout_frame = t->frame;
@@ -2340,6 +2380,24 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             fprintf(stderr, "[PLAYER_UI_TEST] wait_disc_check result=FAIL running=%d "
                     "waiting=%d frame=%d\n", app->disc_check.running ? 1 : 0,
                     app->disc_check.count, t->frame);
+            t->failed = true;
+            t->quit_queued = true;
+            *running = false;
+        } else {
+            ui_test_block_script = true;
+        }
+    }
+    if (t->waiting_for_cover_art) {
+        const char *busy = player_ui_test_cover_art_busy(app);
+        if (busy) t->wait_layout_frame = t->frame;
+        /* Two frames on, so whatever the last work led to has begun and shows as busy. */
+        if (!busy && t->frame > t->wait_layout_frame + 1 && g_ui_test_next_ui != NULL &&
+            player_ui_nk_test_laid_out(g_ui_test_next_ui)) {
+            printf("[PLAYER_UI_TEST] wait_cover_art result=PASS frame=%d\n", t->frame);
+            t->waiting_for_cover_art = false;
+        } else if (ui_test_now >= t->wait_deadline) {
+            fprintf(stderr, "[PLAYER_UI_TEST] wait_cover_art result=FAIL busy=%s frame=%d\n",
+                    busy ? busy : "layout", t->frame);
             t->failed = true;
             t->quit_queued = true;
             *running = false;
@@ -2690,6 +2748,11 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             t->wait_layout_frame = t->frame;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
             t->waiting_for_disc_check = true;
+        } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_COVER_ART) {
+            t->wait_layout_frame = t->frame;
+            t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
+            t->waiting_for_cover_art = true;
         } else if (scripted_event.type == SDL_EVENT_USER &&
                    scripted_event.user.code == PLAYER_UI_TEST_ACTION_PRESENT_FAILS) {
             player_ui_nk_test_fail_presents(scripted_event.user.windowID);
@@ -3493,6 +3556,19 @@ void player_ui_test_hold_disc_check(void) {
         }
         return;
     }
+    if (hold && strcmp(hold, "shown") == 0) {
+        /* Until two library frames have shown the check, however long a busy computer takes to
+           draw them. When they don't come, the script fails (player_ui_test_step_script). */
+        const uint64_t expired = SDL_GetTicks() + 15000u;
+        while (SDL_GetAtomicInt(&s_ui_test_disc_check_frames) < 2) {
+            if (SDL_GetTicks() >= expired) {
+                (void)SDL_SetAtomicInt(&s_ui_test_disc_check_unseen, 1);
+                return;
+            }
+            SDL_Delay(1u);
+        }
+        return;
+    }
     if (hold && hold[0]) SDL_Delay((Uint32)strtoul(hold, NULL, 10));
 }
 
@@ -3541,6 +3617,20 @@ void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
         }
     }
     printf("[PLAYER_UI_TEST] slow_start result=PASS parts=%llu\n", (unsigned long long)parts);
+    fflush(stdout);
+}
+
+bool player_ui_test_disc_fails_slowly(void) {
+    static unsigned long failed;
+    const char *count = getenv("NK_UI_TEST_ACH_SLOW_DISCS");
+    if (!count || failed >= strtoul(count, NULL, 10)) return false;
+    failed++;
+    SDL_Delay(1100u);
+    return true;
+}
+
+void player_ui_test_report_unsupported_look(uint32_t wait_ms) {
+    printf("[PLAYER_UI_TEST] unsupported_look wait_ms=%u\n", (unsigned)wait_ms);
     fflush(stdout);
 }
 

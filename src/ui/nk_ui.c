@@ -1933,30 +1933,38 @@ static float nk_ui_ring_px(float width, float density) {
    is a Clay floating element on the focused control, the container open now. */
 void nk_ui_focus_ring(NkUi *ui, NkUiId id, float corner_radius) {
     float radius;
+    float density;
     /* Touch moves no focus a person would follow, so the ring waits for a key or a pad. */
     if (ui == NULL || !ui->frame_open || id == 0u || id != ui->focused ||
         ui->container_depth == 0u || ui->prefs.touch) {
         return;
     }
     radius = isfinite(corner_radius) && corner_radius > 0.0f ? corner_radius : 0.0f;
+    density = ui->scale.density;
     /* A control that was not on screen in the last frame (a new page) gets a
        new ring, which Clay shows at once: it does not fly in from where the
        last page left it. */
     if (nk_ui_clay_appeared(ui->clay, id)) {
         ++ui->ring_generation;
     }
+    /* Each part is a whole number of device px, which the painter counts from the control's own
+       drawn edges (nk_ui_clay_ring_rect). The part next to the control then never goes over the
+       control's own edge, as it did at 125 % (at 110 % in high contrast), and leaves no strip of
+       the page beside it. In a small window every part keeps at least one px, so a control filled
+       with the accent (a primary button) never joins the ring. */
     if (ui->prefs.high_contrast_focus) {
-        float outer = NK_UI_FOCUS_HC_KEYLINE * 2.0f + NK_UI_FOCUS_HC_RING_WIDTH;
+        const float white = nk_ui_ring_px(NK_UI_FOCUS_HC_RING_WIDTH, density);
+        const float black = nk_ui_ring_px(NK_UI_FOCUS_HC_KEYLINE, density);
+        /* It takes up the whole NK_UI_FOCUS_RING_OUTSET that a scroll shows round a control, so
+           the sum is rounded down: a px more would be cut off. The inner line is what is left. */
+        const float reach = floorf((NK_UI_FOCUS_HC_KEYLINE * 2.0f + NK_UI_FOCUS_HC_RING_WIDTH) *
+                                   density + 0.01f);
+        const float outer = fmaxf(reach, black + white + 1.0f) / density;
+        const float keyline = black / density;
         nk_ui_ring_band(ui, id, 0xF0u, outer, outer, radius + outer, 0x000000FFu);
-        nk_ui_ring_band(ui, id, 0xF1u, outer - NK_UI_FOCUS_HC_KEYLINE,
-                        NK_UI_FOCUS_HC_RING_WIDTH, radius + outer - NK_UI_FOCUS_HC_KEYLINE,
-                        0xFFFFFFFFu);
+        nk_ui_ring_band(ui, id, 0xF1u, outer - keyline, NK_UI_FOCUS_HC_RING_WIDTH,
+                        radius + outer - keyline, 0xFFFFFFFFu);
     } else {
-        /* Each part is a whole number of device px, which the painter counts from the control's
-           own drawn edges (nk_ui_clay_ring_rect). The gap then never goes over the control's own
-           edge, as it did at 125 %; and in a small window the edge and the gap each keep at least
-           one px, so a control filled with the accent (a primary button) never joins the ring. */
-        const float density = ui->scale.density;
         const float accent = nk_ui_ring_px(NK_UI_FOCUS_RING_WIDTH, density);
         const float dark = nk_ui_ring_px(NK_UI_FOCUS_RING_EDGE, density);
         const float reach = nk_ui_ring_px(NK_UI_FOCUS_RING_GAP + NK_UI_FOCUS_RING_WIDTH +

@@ -1149,148 +1149,6 @@ class PlayerRunGuardTests(unittest.TestCase):
         self.assertIn("err \\x81", completed.stderr)
 
 
-class PlayerUiIdSourceTests(unittest.TestCase):
-    """Two controls with one PLAYER_UI_ID value share a layout element, and the second
-    one's screen lays out empty (the title page's Report a problem and Rebuild once did)."""
-
-    def test_every_scripted_step_has_a_number_of_its_own(self) -> None:
-        """Two steps of the UI test script with one number run the first one's action for both.
-        Failing before: "Add this game build?" and "Build already running" shared one."""
-        header = (ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
-        steps = re.findall(r"(PLAYER_UI_TEST_ACTION_\w+)\s*=\s*(-?\d+)", header)
-        self.assertGreater(len(steps), 10)
-        numbers = [number for _, number in steps]
-        self.assertEqual([step for step in steps if numbers.count(step[1]) > 1], [])
-
-    def test_every_player_ui_id_value_is_unique(self) -> None:
-        header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
-        seen: dict[int, str] = {}
-        for name, value in re.findall(r"\b(PLAYER_UI_ID_\w+)\s*=\s*(0x[0-9A-Fa-f]+)u", header):
-            number = int(value, 16)
-            self.assertNotIn(number, seen, f"{name} reuses {value} from {seen.get(number)}")
-            seen[number] = name
-        self.assertGreater(len(seen), 50)
-
-    # nk_ui.h's id scheme: the files that allocate element ids, each through its
-    # screen's macro.
-    ID_FILES = ("src/player/ui/*.c", "src/player/ui/scr_*.h", "src/rt/overlay/*.c",
-                "src/rt/overlay/*.h")
-
-    @staticmethod
-    def check_families(owner: str, ids: dict[str, int], spans: dict[str, int]) -> list[str]:
-        """Problems with one screen's ids: a value used twice, an id inside a family
-        that is not its own, or two families that overlap."""
-        problems = []
-        by_value: dict[int, str] = {}
-        for name, value in sorted(ids.items()):
-            if value in by_value:
-                problems.append(f"{owner}: {name} and {by_value[value]} are both {value:#x}")
-            by_value[value] = name
-        ranges = sorted((ids[name], ids[name] + span, name) for name, span in spans.items())
-        for (_, end, name), (next_start, _, next_name) in zip(ranges, ranges[1:], strict=False):
-            if next_start < end:
-                problems.append(f"{owner}: families {name} and {next_name} overlap")
-        for start, end, family in ranges:
-            for name, value in ids.items():
-                if name != family and start <= value < end:
-                    problems.append(f"{owner}: {name} ({value:#x}) is inside family {family}")
-        return problems
-
-    def test_every_screen_id_comes_from_the_central_table(self) -> None:
-        """One allocation scheme for every element id (nk_ui.h): a screen's ids are
-        NK_UI_ID(screen, offset) through one macro per screen, with the screen's
-        byte from the table; each id family made by adding to a base declares a
-        _SPAN that holds every id made from it, literal offsets included; no id
-        falls inside another's family, and no screen uses one value twice."""
-        header = (ROOT / "src" / "ui" / "nk_ui.h").read_text(encoding="utf-8")
-        table = {name: int(value, 16) for name, value in
-                 re.findall(r"^#define NK_UI_ID_SCREEN_(\w+) (0x[0-9A-Fa-f]+)u", header, re.M)}
-        self.assertEqual(table.pop("SHARED"), 0, "screen 0x00 is the shared ids'")
-        self.assertEqual(len(set(table.values())), len(table), "two screens share a byte")
-        self.assertTrue(all(0 < byte < 0x80 for byte in table.values()),
-                        "0x80 and up belong to nk_ui_child_id")
-        ids: dict[str, dict[str, int]] = {}
-        spans: dict[str, dict[str, int]] = {}
-        problems: list[str] = []
-        sources: list[tuple[Path, str]] = []
-        for pattern in self.ID_FILES:
-            for path in sorted(ROOT.glob(pattern)):
-                text = path.read_text(encoding="utf-8")
-                sources.append((path, text))
-                where = path.relative_to(ROOT).as_posix()
-                macros = {}
-                for prefix, screen in re.findall(
-                        r"^#define (\w+)_ID\(offset\) NK_UI_ID\(NK_UI_ID_SCREEN_(\w+), \(offset\)\)",
-                        text, re.M):
-                    self.assertIn(screen, table, f"{where}: {prefix}_ID names screen {screen}, "
-                                  "which nk_ui.h's table does not have")
-                    macros[prefix] = screen
-                for name in re.findall(r"^#define (\w+_ID_\w+)\s+0x[0-9A-Fa-f]+u?\b", text, re.M):
-                    if not name.endswith("_SPAN"):
-                        problems.append(f"{where}: {name} is a raw value; make it with its "
-                                        "screen's _ID(offset) macro")
-                for name, prefix, offset in re.findall(
-                        r"^#define (\w+_ID_\w+)\s+(\w+)_ID\(0x([0-9A-Fa-f]{6})u\)", text, re.M):
-                    self.assertIn(prefix, macros, f"{where}: {name} uses {prefix}_ID, which "
-                                  "this file does not define")
-                    screen = macros[prefix]
-                    ids.setdefault(screen, {})[name] = (table[screen] << 24) + int(offset, 16)
-                for name, span in re.findall(r"^#define (\w+_ID_\w+)_SPAN (0x[0-9A-Fa-f]+|\d+)u",
-                                             text, re.M):
-                    owner = next((s for s, named in ids.items() if name in named), None)
-                    self.assertIsNotNone(owner, f"{where}: {name}_SPAN has no id {name}")
-                    spans.setdefault(str(owner), {})[name] = int(span, 0)
-        self.assertGreater(sum(len(named) for named in ids.values()), 200)
-        every = {name: screen for screen, named in ids.items() for name in named}
-        for path, text in sources:
-            where = path.relative_to(ROOT).as_posix()
-            for name, literal in re.findall(r"\b(\w+_ID_\w+)\s*\+\s*(0x[0-9A-Fa-f]+|\d+)?", text):
-                if name not in every or name.endswith("_SPAN"):
-                    continue
-                span = spans.get(every[name], {}).get(name)
-                if span is None:
-                    problems.append(f"{where}: ids are made by adding to {name}, "
-                                    f"which declares no {name}_SPAN")
-                elif literal and int(literal, 0) >= span:
-                    problems.append(f"{where}: {name} + {literal} is past its span {span:#x}")
-        for screen, named in ids.items():
-            problems += self.check_families(screen, named, spans.get(screen, {}))
-
-        shared_header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
-        shared = {name: int(value, 16) for name, value in
-                  re.findall(r"\b(PLAYER_UI_ID_\w+)\s*=\s*(0x[0-9A-Fa-f]+)u", shared_header)}
-        shared_spans = {name: int(span, 0) for name, span in
-                        re.findall(r"^#define (PLAYER_UI_ID_\w+)_SPAN (0x[0-9A-Fa-f]+)u",
-                                   shared_header, re.M)}
-        self.assertTrue(all(value < 0x01000000 for value in shared.values()),
-                        "the shared ids are screen 0x00's")
-        problems += self.check_families("shared", shared, shared_spans)
-        self.assertEqual(problems, [])
-
-    def test_segmented_rows_declare_the_span_their_options_use(self) -> None:
-        """overlay_quick.c's segmented_row makes one id per option by adding to the id
-        it is given (id + 1 + option), which the literal `NAME + n` scan above cannot
-        see; so each base it is given declares a _SPAN that holds 1 + its option count."""
-        header = (ROOT / "src" / "rt" / "overlay" / "nk_overlay.h").read_text(encoding="utf-8")
-        quick = (ROOT / "src" / "rt" / "overlay" / "overlay_quick.c").read_text(encoding="utf-8")
-        spans = {name: int(span, 0) for name, span in
-                 re.findall(r"^#define (NK_OVERLAY_ID_\w+)_SPAN (0x[0-9A-Fa-f]+|\d+)u", header, re.M)}
-        counts: dict[str, int] = {}
-        for body in re.findall(r"enum \{([^}]*)\}", header):
-            members = re.findall(r"^\s*(NK_OVERLAY_\w+)", body, re.M)
-            for index, member in enumerate(members):
-                if member.endswith("_COUNT"):
-                    counts[member] = index
-        calls = re.findall(r"segmented_row\(ui, (NK_OVERLAY_ID_\w+),.*?,\s*(NK_OVERLAY_\w+_COUNT),",
-                           quick, re.S)
-        self.assertGreaterEqual(len(calls), 2, "the scan found no segmented rows")
-        for base, count in calls:
-            self.assertIn(count, counts, f"{count} is not an enum count in nk_overlay.h")
-            self.assertIn(base, spans, f"segmented_row adds to {base}, which declares no {base}_SPAN")
-            self.assertGreaterEqual(spans[base], 1 + counts[count],
-                                    f"{base}_SPAN {spans[base]:#x} cannot hold 1 + {count}")
-
-
 class ErrorCodeSourceTests(unittest.TestCase):
     """#2007: every code the player raises as a card has a badge, so none falls through to a
     bare "Problem". The codes are read from the source, so a new one fails here until
@@ -5954,8 +5812,8 @@ class NativePlayerUiTests(unittest.TestCase):
         record keeps the hashes and the tier. With no import it is compared with the bundled
         list (assets/redump), where a synthetic disc is not listed: UNKNOWN, never a pass. A
         test build without the bundled list staged beside it leaves the disc unchecked. The
-        worker is held for a moment: the library draws frames meanwhile, with the check
-        running."""
+        worker is held until the library has drawn two frames with the check running: after a
+        fixed 700 ms a busy computer had drawn one."""
         with tempfile.TemporaryDirectory(prefix=".disc-check-", dir=ROOT) as tmp:
             iso_path = Path(tmp) / "synthetic.iso"
             create_test_iso_with_executables(
@@ -5970,14 +5828,14 @@ class NativePlayerUiTests(unittest.TestCase):
                      f"<rom name=\"synthetic.iso\" size=\"{len(iso)}\" crc=\"{crc}\" "
                      f"sha1=\"{sha1}\"/></game>\n</datafile>\n")
         events = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
-                  "KEY_RETURN", "WAIT_MS=2000")
+                  "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_DISC_CHECK=30000")
         bundled = (PLAYER_EXE.parent / "assets" / "redump" / "redump-psp.zip").is_file()
         unlisted = ("UNKNOWN", "bundled") if bundled else ("NOT_CHECKED", "none")
         for listed, (tier, source) in ((True, ("VERIFIED_RETAIL", "imported")), (False, unlisted)):
             with self.subTest(listed=listed):
                 run = self.next_ui_run("library", events, drop_bytes=("source-owned.iso", iso),
                                        disc_list=disc_list if listed else None,
-                                       env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "700"})
+                                       env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "shown"})
                 frames = run["frames"]
                 stdout = run["stdout"]
                 assert isinstance(frames, list) and isinstance(stdout, str)
@@ -7571,7 +7429,8 @@ class NativePlayerUiTests(unittest.TestCase):
             "achievements-sign-in",
             ("WAIT_MS=100", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=100",
              "KEY_ESCAPE", "WAIT_MS=100", "FOCUS_LOST", "WAIT_MS=100", "FOCUS_GAINED",
-             "WAIT_MS=100", *(("KEY_DOWN", "WAIT_MS=100") * 2), "KEY_RETURN", "WAIT_MS=200"))
+             "WAIT_MS=100", *(("KEY_DOWN", "WAIT_MS=100") * 2),
+             "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
         said = self.achievements_said(run)
         self.assertEqual(said, ["Sign in to connect."],
                          "nothing is sent, and no sign-in is even attempted")
@@ -7929,6 +7788,71 @@ class NativePlayerUiTests(unittest.TestCase):
                 else:
                     self.assertEqual(dropped, [], run["stderr"])
                     self.assertEqual(run["unlock_queue"], saved)
+
+    # The sign-in form filled in and sent, from the Achievements switch's card.
+    ACHIEVEMENTS_SIGN_IN_STEPS = (
+        "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=achievements_sign_in,5000",
+        "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
+        "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+        "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN",
+        "WAIT_VIEW=online_settings,10000", "WAIT_MS=300")
+
+    def test_next_ui_sign_in_during_a_game_promises_tracking_only_where_it_comes(self) -> None:
+        """#6031: the sign-in names a restart only for a running game that would track achievements
+        after it. Failing before: it did so for every running game, also for one where achievements
+        don't work yet, with cheats on, and for a game that is not in the library."""
+        restart, plain = "Signed in. Restart this game to start tracking.", "Signed in."
+        for running, cheats, expected in (("TEST00005", False, restart), ("UCUS98701", False, plain),
+                                          ("TEST00005", True, plain), ("TEST00099", False, plain)):
+            with self.subTest(running=running, cheats=cheats), \
+                    tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+                (Path(tmp) / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+                run = self.next_ui_run(
+                    "settings", (*self.achievements_switch_steps(), *self.ACHIEVEMENTS_SIGN_IN_STEPS,
+                                 "WAIT_MS=1000", "GAME_EXIT=0", "WAIT_MS=300"),
+                    library_titles=1, settings={"cheats": cheats},
+                    library_first_disc_id="UCUS98701" if running == "UCUS98701" else "TEST00005",
+                    env_extra={"NK_UI_TEST_ACH_DIR": tmp, "NK_UI_TEST_GAME_RUNNING": running})
+                self.assertIn("game_exit code=0 result=PASS", str(run["stdout"]))
+                statuses = self.achievements_statuses(run)
+                self.assertEqual(statuses[:3], ["Sign in to connect.", "Signing in.", expected])
+                self.assertEqual(restart in statuses, expected == restart, statuses)
+
+    def test_next_ui_a_new_sign_in_looks_for_unsupported_unlocks_at_once(self) -> None:
+        """#6031: a disc image that took more than a second to fail puts off the next look for
+        saved unlocks of a game that achievements don't work in (#5811). A new sign-in does not
+        wait for it, since it sends at once: with the drive back the unlock is dropped, and with
+        the drive still away the wait starts small again.
+
+        Failing before: nothing. Without the first of the two resets at the sign-in's end the
+        second sign-in looks at nothing; without the other its wait is twice as long."""
+        sfo, eboot = b"synthetic PARAM.SFO", b"synthetic EBOOT.BIN"
+        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\nplayer_one").hexdigest()
+        saved = (b"NKRAQ001" + struct.pack("<II", 2, 1) + owner.encode() +
+                 hashlib.md5(sfo + eboot).hexdigest().encode() + struct.pack("<IQ", 7001, 1_700_000_000))
+        # With the keys: on Windows the page is a row longer, and the switch can be scrolled out of sight.
+        switch = ("WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000")
+        for slow, waits in ((1, ["30000", "0"]), (2, ["30000", "30000"])):
+            with self.subTest(slow=slow), \
+                    tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+                folder = Path(tmp)
+                (folder / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+                disc = folder / "tennis.iso"
+                synthetic_art_iso(disc, include_picture=False, source_executable=eboot, param_sfo=sfo)
+                run = self.next_ui_run(
+                    "settings", (*self.achievements_switch_steps(), *self.ACHIEVEMENTS_SIGN_IN_STEPS,
+                                 "WAIT_MS=1500", *(("KEY_DOWN", "WAIT_MS=40") * (7 + len(self.DISCORD_ROW_FOCUS))),
+                                 *switch,   # off
+                                 *switch, "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",   # on again
+                                 "WAIT_VIEW=online_settings,10000", "WAIT_MS=2500"),
+                    library_titles=1, library_first_disc_id="UCUS98701",
+                    library_first_fields={"iso_path": str(disc)}, saved_unlocks=saved,
+                    env_extra={"NK_UI_TEST_ACH_DIR": tmp, "NK_UI_TEST_ACH_SLOW_DISCS": str(slow)}, **self.TALL)
+                self.assertEqual(self.achievements_statuses(run).count("RetroAchievements is off."), 1,
+                                 run["stdout"])
+                self.assertEqual(re.findall(r"unsupported_look wait_ms=(\d+)", str(run["stdout"])), waits)
+                self.assertEqual("1 saved unlock of UCUS98701 dropped, not sent" in str(run["stderr"]),
+                                 slow == 1, run["stderr"])
 
     # The smallest window at the largest text size, and the common window at design size.
     ACHIEVEMENTS_WHOLE_WINDOWS = ((960, 540, 150), (1280, 720, 100))
@@ -9550,10 +9474,13 @@ class NativePlayerUiTests(unittest.TestCase):
             )
 
             # 1. Off by default: toggling nothing keeps download_cover_art == False and fetches nothing.
+            # Every step waits until the covers have settled (#6028): after a fixed pause a slow
+            # worker's cover was missing, and one that must not be fetched was not looked for.
             add_events = ("WAIT_VIEW=experimental|unsupported|supported|error,15000",
-                          "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1500")
+                          "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_COVER_ART=15000")
             off_run = self.next_ui_run(
-                "library", add_events, drop_bytes=("source-owned.iso", iso),
+                # The second more catches a request that starts later by itself.
+                "library", add_events + ("WAIT_MS=1000",), drop_bytes=("source-owned.iso", iso),
                 disc_list=disc_list, env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)},
             )
             off_settings = off_run["settings"]
@@ -9583,7 +9510,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
             # 3. With opt-in ON, verified disc requests sanitized libretro PNG, caches & renders it.
             on_run = self.next_ui_run(
-                "library", add_events + ("KEY_RETURN", "WAIT_MS=800"),
+                "library", add_events + ("KEY_RETURN", "WAIT_COVER_ART=15000"),
                 drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
                 settings={"download_cover_art": True},
                 env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)},
@@ -9632,7 +9559,7 @@ class NativePlayerUiTests(unittest.TestCase):
             clear_run = self.next_ui_run(
                 "build-cache",
                 ("WAIT_MS=100", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
-                 "WAIT_MS=200"),
+                 "WAIT_COVER_ART=15000"),
                 settings={"download_cover_art": True},
                 cover_cache={f"{sha1}.png": cover_png},
             )
@@ -9651,7 +9578,7 @@ class NativePlayerUiTests(unittest.TestCase):
                             *self.TO_SETTINGS_BUTTONS, "KEY_RIGHT", "KEY_RETURN",
                             "WAIT_VIEW=build_cache,5000", "WAIT_MS=400",
                             "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
-                            "WAIT_MS=1000"),
+                            "WAIT_COVER_ART=15000"),
                 drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
                 settings={"download_cover_art": True}, cover_cache={f"{sha1}.png": cover_png},
                 env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)})

@@ -1131,6 +1131,18 @@ static NkUiRect nk_ui_clay_ring_rect(NkUiRect rect, uint32_t id, float density) 
     return rect;
 }
 
+/* The width of a border that carries control `id`'s id, in `rect` from nk_ui_clay_ring_rect. Clay
+   keeps whole logical px, which can round to one device px more or less than the band was given:
+   a band that fills the way to its control ends exactly at the control's drawn edge. */
+static float nk_ui_clay_ring_width(float width, NkUiRect rect, uint32_t id, float density) {
+    const Clay_ElementData control = Clay_GetElementData(nk_ui_clay_container_id(id));
+    float away;
+    if (!control.found) return width;
+    away = (float)(nk_ui_round_edge(control.boundingBox.x, density) -
+                   nk_ui_round_edge(rect.x, density)) / density;
+    return away > 0.0f && fabsf(width - away) <= 0.501f ? away : width;
+}
+
 bool nk_ui_clay_end(void *opaque_clay, NkUiDrawBuffer *draw, float density,
                     float delta_s, NkUiClayPaint paint, NkUiClayScissorEnd on_scissor_end,
                     void *paint_user) {
@@ -1184,8 +1196,9 @@ bool nk_ui_clay_end(void *opaque_clay, NkUiDrawBuffer *draw, float density,
             const Clay_CornerRadius *corner = &command->renderData.border.cornerRadius;
             const float radii[4] = {corner->topLeft, corner->topRight,
                                     corner->bottomRight, corner->bottomLeft};
-            ok = nk_ui_draw_add_border_corners(draw, nk_ui_clay_ring_rect(rect, id, density),
-                density, (float)thickness, radii,
+            rect = nk_ui_clay_ring_rect(rect, id, density);
+            ok = nk_ui_draw_add_border_corners(draw, rect, density,
+                nk_ui_clay_ring_width((float)thickness, rect, id, density), radii,
                 nk_ui_clay_color(command->renderData.border.color), id);
             break;
         }
