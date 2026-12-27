@@ -90,12 +90,19 @@ static bool decode_failed(Archive *a) {
     return refuse(a->result, "PSAR_FONT_DECODE", "Could not decode the updater's font records");
 }
 
+static bool read_failed(Archive *a) {
+    return refuse(a->result, "PSAR_FONT_READ_FAILED", "Could not read the disc or updater");
+}
+
 static int read_at(void *file, uint64_t offset, void *buf, size_t len) {
 #ifdef NK_PSAR_FONT_TEST
     const char *range = getenv("NK_PSAR_FORBID_READ");
     unsigned long long begin, end;
     if (range && sscanf(range, "%llu:%llu", &begin, &end) == 2 &&
         offset < end && offset + len > begin) _Exit(85);
+    range = getenv("NK_PSAR_FAIL_READ");
+    if (range && sscanf(range, "%llu:%llu", &begin, &end) == 2 &&
+        offset < end && offset + len > begin) return -1;
 #endif
     return nk_fseek64(file, (int64_t)offset, SEEK_SET) == 0 &&
            fread(buf, 1, len, file) == len ? 0 : -1;
@@ -104,7 +111,7 @@ static int read_at(void *file, uint64_t offset, void *buf, size_t len) {
 /* NULL means skip. In particular no fread, prefetch, copy or CBC lookahead. */
 static bool take(Archive *a, void *out, size_t length) {
     if (a->pos > a->end || length > a->end - a->pos) return malformed(a);
-    if (out && read_at(a->file, a->pos, out, length) != 0) return malformed(a);
+    if (out && read_at(a->file, a->pos, out, length) != 0) return read_failed(a);
     a->pos += length;
     return true;
 }
@@ -114,10 +121,12 @@ static bool locate(Archive *a, bool disc) {
     if (disc) {
         NkPsarSource image = {read_at, a->file, a->end};
         uint32_t size;
-        int rc = nk_disc_updater_extent(&a->ctx, &image, &a->pos, &size);
-        if (rc == NK_PSP_ERR_INPUT)
-            return refuse(a->result, "PSAR_FONT_NO_UPDATER", "No readable updater on this disc");
+        int found = 0;
+        int rc = nk_disc_updater_extent(&a->ctx, &image, &found, &a->pos, &size);
+        if (rc == NK_PSP_ERR_INPUT) return read_failed(a);
         if (rc != NK_PSP_OK) return malformed(a);
+        if (!found)
+            return refuse(a->result, "PSAR_FONT_NO_UPDATER", "No readable updater on this disc");
         a->end = a->pos + size;
     }
     uint64_t start = a->pos;
@@ -126,8 +135,8 @@ static bool locate(Archive *a, bool disc) {
         a->pos = start;
         return true;
     }
-    if (memcmp(pbp, "\0PBP", 4) || !take(a, pbp + 4, sizeof(pbp) - 4))
-        return malformed(a);
+    if (memcmp(pbp, "\0PBP", 4)) return malformed(a);
+    if (!take(a, pbp + 4, sizeof(pbp) - 4)) return false;
     if (nk_read_le32(pbp + 4) != 0x00010001u)
         return refuse(a->result, "PSAR_FONT_VERSION", "Unsupported updater package version");
     uint32_t previous = sizeof(pbp);
@@ -197,7 +206,8 @@ static bool description(Archive *a, uint8_t desc[DESCRIPTION]) {
 static bool read_index(Archive *a, char version[5]) {
     uint8_t header[16], marker[4], first[DESCRIPTION];
     uint64_t start = a->pos;
-    if (!take(a, header, sizeof(header)) || memcmp(header, "PSAR", 4)) return malformed(a);
+    if (!take(a, header, sizeof(header))) return false;
+    if (memcmp(header, "PSAR", 4)) return malformed(a);
     if (header[4] != 2 && header[4] != 3)
         return refuse_version(a, NULL);
     uint32_t total = nk_read_le32(header + 8);
@@ -205,7 +215,7 @@ static bool read_index(Archive *a, char version[5]) {
     uint64_t padding = a->end - start - total;
     if (padding != 0 && padding != 16 && padding != 32) return malformed(a);
     a->end = start + total;
-    if (read_at(a->file, a->pos + 16, marker, sizeof(marker))) return malformed(a);
+    if (read_at(a->file, a->pos + 16, marker, sizeof(marker))) return read_failed(a);
     a->encrypted = memcmp(marker, "333,", 4) != 0;
     if (a->encrypted) {
         NkKeystore *ks = nk_keystore_create();
@@ -377,46 +387,6 @@ static bool install_same_font(const char *path, const FontData *data) {
     return ok;
 }
 
-/* Copy only the cache's known files, with the same size bounds as the reader. */
-static bool install_copy_cache_file(const char *live, const char *staged,
-                                    const char *name, uint64_t limit) {
-    char from[NK_MAX_PATH], to[NK_MAX_PATH];
-    uint64_t left = 0;
-    if (!install_path(from, live, name) || !install_path(to, staged, name)) return false;
-    NkEntryKind kind = nk_platform_inspect_entry(from, &left);
-    if (kind == NK_ENTRY_MISSING) return true;
-    if (kind != NK_ENTRY_FILE || left == 0 || left > limit) return false;
-    FILE *in = nk_platform_open_regular_file(from);
-    if (!in) return false;
-    FILE *out = nk_platform_fopen_private(to, "wbx");
-    bool ok = out != NULL;
-    uint8_t buf[8192];
-    while (ok && left != 0) {
-        size_t n = left < sizeof(buf) ? (size_t)left : sizeof(buf);
-        ok = fread(buf, 1, n, in) == n && fwrite(buf, 1, n, out) == n;
-        left -= n;
-    }
-    if (ok) ok = fgetc(in) == EOF && !ferror(in);
-    fclose(in);
-    if (out && fclose(out) != 0) ok = false;
-    return ok;
-}
-
-static const char *install_cache_name(size_t index) {
-    if (index == 0) return NK_FONT_SLOT_JAPANESE_FILE;
-    if (index == 1) return NK_FONT_SLOT_KOREAN_FILE;
-    return nk_font_latin_index_filename((int)index - 2);
-}
-
-static bool install_clone_cache(const char *live, const char *staged) {
-    if (!install_copy_cache_file(live, staged, NK_FONT_MANIFEST_NAME, 1024u * 1024u) ||
-        !install_copy_cache_file(live, staged, NK_FONT_SLOT_LATIN_FILE, NK_FONT_PGF_MAX_BYTES)) return false;
-    for (size_t i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i) {
-        if (!install_copy_cache_file(live, staged, install_cache_name(i), NK_FONT_PGF_MAX_BYTES)) return false;
-    }
-    return true;
-}
-
 #ifdef NK_PSAR_FONT_TEST
 static bool install_fault(const char *point) {
     const char *fail = getenv("NK_PSAR_FAIL");
@@ -429,6 +399,54 @@ static bool install_fault(const char *point) {
 #else
 #define install_fault(point) false
 #endif
+
+/* What stopped a copy of the live cache. UNREADABLE: a file is there and could not be read now.
+ * INVALID: a name is no font cache file (a folder, a link, empty or too large). */
+typedef enum {
+    INSTALL_COPY_OK, INSTALL_COPY_UNREADABLE, INSTALL_COPY_INVALID, INSTALL_COPY_WRITE_FAILED
+} InstallCopy;
+
+/* Copy only the cache's known files, with the same size bounds as the reader. */
+static InstallCopy install_copy_cache_file(const char *live, const char *staged,
+                                           const char *name, uint64_t limit) {
+    char from[NK_MAX_PATH], to[NK_MAX_PATH];
+    uint64_t left = 0;
+    if (!install_path(from, live, name) || !install_path(to, staged, name)) return INSTALL_COPY_WRITE_FAILED;
+    NkEntryKind kind = nk_platform_inspect_entry(from, &left);
+    if (kind == NK_ENTRY_MISSING) return INSTALL_COPY_OK;
+    if (kind == NK_ENTRY_UNKNOWN) return INSTALL_COPY_UNREADABLE;
+    if (kind != NK_ENTRY_FILE || left == 0 || left > limit) return INSTALL_COPY_INVALID;
+    FILE *in = install_fault("cache-open") ? NULL : nk_platform_open_regular_file(from);
+    if (!in) return INSTALL_COPY_UNREADABLE;
+    FILE *out = install_fault("cache-copy") ? NULL : nk_platform_fopen_private(to, "wbx");
+    InstallCopy copy = out ? INSTALL_COPY_OK : INSTALL_COPY_WRITE_FAILED;
+    uint8_t buf[8192];
+    while (copy == INSTALL_COPY_OK && left != 0) {
+        size_t n = left < sizeof(buf) ? (size_t)left : sizeof(buf);
+        if (install_fault("cache-read") || fread(buf, 1, n, in) != n) copy = INSTALL_COPY_UNREADABLE;
+        else if (fwrite(buf, 1, n, out) != n) copy = INSTALL_COPY_WRITE_FAILED;
+        left -= n;
+    }
+    if (copy == INSTALL_COPY_OK && (fgetc(in) != EOF || ferror(in))) copy = INSTALL_COPY_UNREADABLE;
+    fclose(in);
+    if (out && fclose(out) != 0 && copy == INSTALL_COPY_OK) copy = INSTALL_COPY_WRITE_FAILED;
+    return copy;
+}
+
+static const char *install_cache_name(size_t index) {
+    if (index == 0) return NK_FONT_SLOT_JAPANESE_FILE;
+    if (index == 1) return NK_FONT_SLOT_KOREAN_FILE;
+    return nk_font_latin_index_filename((int)index - 2);
+}
+
+static InstallCopy install_clone_cache(const char *live, const char *staged) {
+    InstallCopy copy = install_copy_cache_file(live, staged, NK_FONT_MANIFEST_NAME, 1024u * 1024u);
+    if (copy == INSTALL_COPY_OK)
+        copy = install_copy_cache_file(live, staged, NK_FONT_SLOT_LATIN_FILE, NK_FONT_PGF_MAX_BYTES);
+    for (size_t i = 0; copy == INSTALL_COPY_OK && i < NK_FONT_PSP_FONT_COUNT; ++i)
+        copy = install_copy_cache_file(live, staged, install_cache_name(i), NK_FONT_PGF_MAX_BYTES);
+    return copy;
+}
 
 static bool install_directory_or_missing(const char *path) {
     NkEntryKind kind = install_entry(path);
@@ -493,16 +511,41 @@ static bool install_recover(const char *root, const char *cache, const char *pen
     return nk_platform_sync_dir(cache) && !nk_remove_utf8(pending);
 }
 
+/* Clone the live cache into the stage and check it there. A refusal sets its own status and
+ * message: a cache that can't be read now, or is damaged, is not one that differs from the
+ * disc's fonts. */
 static bool install_preflight(const char *cache, const char *stage, const char *stage_cache,
-                              const bool *accepted, const FontData *fonts) {
-    if (!install_clone_cache(cache, stage_cache) ||
-        nk_font_check_cache(stage, NULL, 0) == NK_FONT_STATUS_INVALID) return false;
+                              const bool *accepted, const FontData *fonts,
+                              const char **status, const char **message) {
+    InstallCopy copy = install_clone_cache(cache, stage_cache);
+    if (copy == INSTALL_COPY_UNREADABLE) {
+        *status = "PSAR_FONT_CACHE_UNREADABLE";
+        *message = "Could not read your imported fonts";
+        return false;
+    }
+    if (copy == INSTALL_COPY_WRITE_FAILED) {
+        *message = "Could not stage your imported fonts";
+        return false;
+    }
+    const char *const write_status = *status;
+    const char *const write_message = *message;
+    if (copy == INSTALL_COPY_INVALID ||
+        nk_font_check_cache(stage, NULL, 0) == NK_FONT_STATUS_INVALID) {
+        *status = "PSAR_FONT_CACHE_DAMAGED";
+        *message = "Your imported fonts or their list are damaged";
+        return false;
+    }
+    *status = "PSAR_FONT_CACHE_CONFLICT";
+    *message = "Check your imported fonts before getting fonts from a disc";
     for (size_t i = 0; i < NK_FONT_PSP_FONT_COUNT; ++i) {
         char path[NK_MAX_PATH];
         if (!accepted[i]) continue;
-        if (!install_path(path, cache, install_cache_name(i)) ||
+        /* The staged copy holds the live bytes, so nothing live is read a second time here. */
+        if (!install_path(path, stage_cache, install_cache_name(i)) ||
             (install_entry(path) != NK_ENTRY_MISSING && !install_same_font(path, &fonts[i]))) return false;
     }
+    *status = write_status;
+    *message = write_message;
     return true;
 }
 
@@ -707,11 +750,7 @@ static bool publish_fonts(const char *root, const char *version, FontData fonts[
         /* No writer lock yet. Check for conflicts without creating it, then
          * take a fresh snapshot under the lock in case another writer won. */
         if (install_entry(pending) != NK_ENTRY_MISSING) goto done;
-        if (!install_preflight(cache, stage, stage_cache, accepted, fonts)) {
-            status = "PSAR_FONT_CACHE_CONFLICT";
-            message = "Check your imported fonts before getting fonts from a disc";
-            goto done;
-        }
+        if (!install_preflight(cache, stage, stage_cache, accepted, fonts, &status, &message)) goto done;
         if (!nk_platform_remove_tree(stage_cache, NULL) || !install_directory(stage_cache)) goto done;
         new_parent = install_entry(cache_parent) == NK_ENTRY_MISSING;
         new_cache = install_entry(cache) == NK_ENTRY_MISSING;
@@ -730,11 +769,7 @@ static bool publish_fonts(const char *root, const char *version, FontData fonts[
         message = "Could not finish recovering an interrupted font import";
         goto done;
     }
-    if (!install_preflight(cache, stage, stage_cache, accepted, fonts)) {
-        status = "PSAR_FONT_CACHE_CONFLICT";
-        message = "Check your imported fonts before getting fonts from a disc";
-        goto done;
-    }
+    if (!install_preflight(cache, stage, stage_cache, accepted, fonts, &status, &message)) goto done;
     imported = calloc(1, sizeof(*imported));
     if (!imported || !nk_font_import_folder(stage, source, NULL, imported, import_error, sizeof(import_error)) ||
         imported->imported_count != (int)count || nk_font_check_cache(stage, NULL, 0) != NK_FONT_STATUS_OK) {
@@ -843,7 +878,7 @@ bool nk_psp_import_fonts(const char *input_path, bool disc, const char *data_roo
         size = nk_ftell64(archive.file);
     bool ok;
     if (size < 0) {
-        ok = refuse(result, "PSAR_FONT_READ_FAILED", "Could not read the disc or updater");
+        ok = read_failed(&archive);
     } else {
         archive.end = (uint64_t)size;
         ok = locate(&archive, disc) && read_index(&archive, version) && walk(&archive, fonts);
