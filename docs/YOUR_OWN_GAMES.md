@@ -250,13 +250,19 @@ adds that image as if you had picked it. The folder the `EBOOT.PBP` is in comes 
 (`<key>.ms0`): the program runs from `ms0:/PSP/GAME/<folder>/` on the launch's Memory Stick, so it finds its files.
 Desktop packages normally use the [shared Memory Stick](SETUP.md#your-saves-the-shared-memory-stick).
 On that stick, Nakagawa refuses to start if the same `PSP/GAME` folder is identified as another program's or
-its ownership check fails. The player can copy in missing files from the sidecar on a start.
+its ownership check fails; the details name the folder and, when its `EBOOT.PBP` gives a title, the program that
+has it. The player can copy in missing files from the sidecar on a start.
 If a release changes only files beside the program, first back up the original program folder and its saves.
 Then copy the changed files into the program folder and pick its `EBOOT.PBP` again. The next start can replace
 files it seeded that the program left unchanged, while keeping the files the program changed or wrote.
 A release whose program changed is another title, with its own key and
-its own library entry. On a shared stick, an existing program can still own the same folder name. A program added
-before its folder came along stops with a message asking you to pick it again.
+its own library entry. Picked from the same folder as the version before, it takes over that version's `PSP/GAME`
+folder the same way: files Nakagawa put there are replaced, and what the program wrote stays. While both versions are
+in the library, that folder is shared by both: removing one of them with its saves leaves it, and so does restoring a
+backup. A program picked from another folder is another program, even if its `PSP/GAME` folder would have the same
+name. A program added
+before its folder came along stops with a message asking you to pick it again. Until then Nakagawa can't tell which
+folder on the Memory Stick is its own, so removing other homebrew with its saves leaves those folders there.
 Keep each program in its own folder, as `PSP/GAME/<folder>/` on a PSP's Memory Stick has it, and named
 `EBOOT.PBP` in capitals, the one name a PSP starts a program from; a package with another name is refused with
 a message saying so. The key is made from the program and its title, so the same homebrew is
@@ -264,8 +270,7 @@ the same game wherever you add it from, and the library shows it as **Beta / uno
 one folder: the same `EBOOT.PBP` picked in a second folder stops with a message naming the first folder,
 when it is known, and what clears the stop, which is removing the title with **Also delete the decrypted files and disc copy**
 ticked or, once the title has left the library, **Delete kept copy** on the message. Either way the files the
-program wrote on its Memory Stick stay; files an earlier start put there then count as the program's own and
-are kept, also when a later release changes them. Two different
+program wrote on its Memory Stick stay. Two different
 programs can, very rarely, get the same key: the second is then refused by name, and nothing of the first
 is replaced. Homebrew is
 **Experimental**: nobody has checked a program unless [`COMPATIBILITY.md`](COMPATIBILITY.md#homebrew-limits)
@@ -307,8 +312,8 @@ The Graphics preset and Play mode stay above six tabs on Settings > Enhanced and
 page: **Picture** (Texture filtering, Widescreen, Sharper enlarging, Texture pack, Full 32-bit colour, Supersampling,
 Smooth far textures, Texture scaling, Smart 2D filter, 32-bit depth and Crisp system text), **Motion** (Smooth motion and Frame
 pacing), **Sound** (Clean pitched sound and Unclipped sound), **Controls** (Stick dead zone), **On-screen** (Speed
-readout and Game badge), and **Advanced** (Finer patches, Wider culling, Loading speed, Late pad sampling and Soft
-shadows). Each option is one row: move between rows with Up and Down, change the focused row's value with Left and
+readout and Game badge), and **Advanced** (Finer patches, Wider culling, Loading speed, Late pad sampling, Soft
+shadows and Fast forward speed). Each option is one row: move between rows with Up and Down, change the focused row's value with Left and
 Right, or click the value you want. A panel on the right gives the focused option's value, description and caveats.
 On a game's page, inherited values are shown as `Library (value)` in muted text and an override is highlighted.
 Ace-only options carry a tag; options that cannot apply as the page stands stay visible but dimmed, with the reason
@@ -321,6 +326,9 @@ To speed up silent disc reads, open **Advanced > Loading speed** and choose **Au
 page for all games or on a game's page for that game. Enhanced and Ace can both use it. Loading speed defaults
 to **Off**. Older game packages keep their other enhancements and need a rebuild to use Automatic.
 The older **Short loads** setting appears here as **Short waits (Ace)** and keeps its saved value.
+
+**Advanced > Fast forward speed** sets how fast a game runs while you hold `Tab` or turn fast forward on with `F9` in
+Enhanced or Ace. It starts at **3x**. Games you built before this setting stay at 3x until you rebuild them.
 
 | Preset | Resolution | Scaling | VSync | Game fullscreen | Crisp system text | Sharper enlarging | Full 32-bit colour |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -339,13 +347,31 @@ window is larger than the game's picture, and where the graphics card can't run 
 other Enhanced options, such as **Smooth motion**, **Widescreen** and **Texture filtering**, stay as you set them under
 every preset.
 
-If a session cannot use a preset's FSR 1 or Full 32-bit colour, focus **Graphics preset** to read
+If a session cannot use a preset's resolution, FSR 1 or Full 32-bit colour, focus **Graphics preset** to read
 the reason in its detail panel. The preset stays selected and saved. A Full 32-bit colour refusal
-uses native colour; an FSR 1 startup refusal uses normal scaling. If FSR 1 starts but cannot make
+uses native colour; an FSR 1 startup refusal uses normal scaling; without the GPU renderer the game
+is drawn at 1x. If FSR 1 starts but cannot make
 an image at a later size, the note says that affected frames used normal scaling; another size may
-still work. Both reasons appear when both parts fail. Starting a new session clears these session
+still work. Every reason appears when several parts fail. Starting a new session clears these session
 notes. An Authentic launch or a game's explicit Full 32-bit colour **Off** does not produce a
 preset-refusal note for that part.
+
+## Performance mode
+
+**Settings > Performance mode** is one switch for slower PCs, handhelds and phones. It turns off extras so that games get
+the most speed:
+
+- games start at **1x**, whatever your **Resolution**, preset or the game's own **Render scale** says, in Authentic too.
+  A render scale you pick in the pause menu lasts until you close the game;
+- the Enhanced options that cost time or memory are off in every game, such as Smooth motion, Supersampling, Sharper
+  enlarging and texture packs;
+- the launcher drops its animations, background pictures, music and sounds, and doesn't download cover art.
+
+The page lists everything it turns off and what that saves. The launcher changes at once, and a game changes the next
+time it starts. Your own settings are kept: you can still change them, a setting it holds says so, and they come back
+when you turn Performance mode off. It doesn't change how a game plays or skip any of its frames. Ace features, such as
+60 FPS game logic, stay as you set them; they can slow a game down, so turn them off too if a game is still slow. How
+much faster a game gets has not been measured yet.
 
 ## Texture packs
 
@@ -390,7 +416,7 @@ The details, including what a pack made for an emulator cannot match here, are i
 ## Cheats
 
 The player can apply a CWCheat file you supply for a game, such as one you already use with
-PPSSPP. Cheats are off until you turn them on, the game's window marks a run that applies one,
+PPSSPP. Cheats are **Experimental** and off until you turn them on, the game's window marks a run that applies one,
 and a code that would patch the game's instructions is refused by name, because a recompiled
 game does not read its code from memory again. Where the file goes, the code forms that run and
 what is refused are in [`SETUP.md`](SETUP.md#cheats-cwcheat-files).

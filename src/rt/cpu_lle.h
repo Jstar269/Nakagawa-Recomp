@@ -87,6 +87,14 @@ enum {
 /* Exact ERET encoding (spec 3.4: recognize exactly, never by mask). */
 #define SR_OPCODE_ERET 0x42000018u
 
+/* COP0 Count goes up once per CPU clock cycle (PSP-CPU-EDGES-001, at 222 and 333 MHz), so it is
+ * computed when the guest reads it: cop0[SR_CP0_COUNT] holds Count less the cycles that have gone
+ * by, 0 until the guest writes Count. `source` returns those cycles, as 32 bits that wrap.
+ * hle_power.c installs it, since it holds the CPU clock; a build without one keeps Count as the
+ * guest wrote it. */
+typedef uint32_t (*SrCpuCycleSource)(void);
+void sr_cpu_set_cycle_source(SrCpuCycleSource source);
+
 int sr_cp0_mfc0(
     struct CpuState *s,
     unsigned rt,

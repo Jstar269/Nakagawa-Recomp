@@ -1,18 +1,18 @@
 {
   "schema_version": 1,
-  "description": "Public PSP homebrew corpus for the no-title-hacks smoke (#2144). Sources are not vendored: they ship in the pinned PSPDEV release archive and are byte-identical to the pinned PSPSDK commit.",
+  "description": "Public PSP homebrew corpus for the no-title-hacks smoke (#2144). PSPSDK sources are not vendored: they ship in the pinned PSPDEV release archive and are byte-identical to the pinned PSPSDK commit.",
   "source": {
     "project": "PSPSDK",
     "repository": "https://github.com/pspdev/pspsdk",
-    "commit": "687501d09733390ad75d855f73d69a0672b93a12",
+    "commit": "6958d673dc3f52e90c52e8f45ab079ec2941a04a",
     "license_expression": "BSD-3-Clause",
     "license_file": "LICENSE",
     "license_blob_sha1": "6a7c199bb9063529bbb70c1387122adf88c96c42",
     "delivery": {
       "lock": "assets/upstream/pspdev.lock.json",
-      "release": "v20261101",
+      "release": "v20261203",
       "archive_asset": "pspdev-ubuntu-latest-x86_64.tar.gz",
-      "archive_sha256": "5dc9d785a5fd490ee9d5204b90f715efb6c46940ba3944036bbef9c993c17713",
+      "archive_sha256": "31a0ce300f9d8551fb0687a6272459216015dbdfabc2ecbfddb1ac4ce1e7d6b0",
       "samples_root": "psp/sdk/samples"
     }
   },
@@ -94,6 +94,34 @@
           "run": "https://github.com/Jstar269/Nakagawa-Recomp/actions/runs/51032626811/job/157560599655"
         },
         "note": "3D triangles through sceGu; the generality proof for the GE path with no title patches."
+      }
+    },
+    {
+      "id": "sdl-rect",
+      "title": "SDL Rectangle",
+      "source": "project",
+      "sample_dir": "sdl-rect",
+      "target": "sdl_rect",
+      "files": [
+        {
+          "path": "sdl-rect/Makefile"
+        },
+        {
+          "path": "sdl-rect/main.c"
+        }
+      ],
+      "shared_files": [],
+      "copyright": [
+        "2026 the Nakagawa Recomp authors"
+      ],
+      "smoke_checks": [
+        "first_frame",
+        "nonblank_frame"
+      ],
+      "expected": {
+        "status": "UNMEASURED",
+        "issue": null,
+        "note": "SDL 2 opens its screen, which starts its headphone-remote thread (#5678), and draws one rectangle."
       }
     },
     {

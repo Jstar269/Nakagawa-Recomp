@@ -888,6 +888,8 @@ psmf-producer-selftest:
 # checked-in bitstream), so this target needs nothing but a compiler and, on Windows, the
 # Media Foundation libraries the runtime already links.  Off Windows h264_null.c supplies the
 # seam, the decode half reports SKIP, and the demux half still runs.
+# With FFmpeg the whole set runs a second time with a decoder that holds a group of pictures back,
+# as Media Foundation does (--hold-groups), so a rule that counts on a picture at once fails here too.
 ifeq ($(OS),Windows_NT)
 PSMF_MEDIA_LIBS := -lmfplat -lole32
 else
@@ -916,6 +918,7 @@ psmf-media-selftest: $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(GENERIC_TITLE_CONFI
 		$(HLE_SRCS) @$(BUILD_DIR)/psmf_media_selftest.rsp \
 		$(PSMF_MEDIA_LIBS) $(LDFLAGS) $(LIBS) $(LD_GC_SECTIONS)
 	$(BUILD_DIR)/psmf_media_selftest.exe $(if $(MEDIA_FUZZ_ITERS),--fuzz-iters $(MEDIA_FUZZ_ITERS),)
+	$(if $(filter 1,$(H264_FFMPEG)),$(BUILD_DIR)/psmf_media_selftest.exe --hold-groups)
 
 # Prove the guest pixel assertion detects a Csc implementation that returns success but writes
 # nothing. The mutation is compiled only into this synthetic fixture translation unit.
@@ -1021,10 +1024,10 @@ hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST
 hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
 hle-dialog-render-selftest: hle-dialog-render-selftest-build
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for case in scrim-only no-glyphs partial-glyphs recover success terminal-present terminal-submit; do \
+	@for case in scrim-only no-glyphs partial-glyphs recover success touch terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
 	done
-	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-truncated msg-success; do \
+	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-next msg-success; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
 	done; exit $$status
 
@@ -1115,7 +1118,9 @@ HLE_THREAD_SELFTEST_DRY_RUN := $(findstring n,$(firstword -$(MAKEFLAGS)))
 HLE_THREAD_SELFTEST_MISSING = $(filter-out $(wildcard $(HLE_THREAD_SELFTEST_EXTRA_FILES)),$(HLE_THREAD_SELFTEST_EXTRA_FILES))
 HLE_THREAD_SELFTEST_LINK_OBJS := $(if $(HLE_THREAD_SELFTEST_DRY_RUN),$(filter-out $(HLE_THREAD_SELFTEST_MISSING),$(HLE_THREAD_SELFTEST_OBJS)),$(HLE_THREAD_SELFTEST_OBJS))
 -include $(HLE_THREAD_SELFTEST_BIN).link-record
-ifneq ($(or $(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_SIGNATURE),$(HLE_THREAD_SELFTEST_BIN).link-record),$(HLE_THREAD_SELFTEST_MISSING)),)
+# A deleted executable is forced too: under the global .SECONDARY (mk/public_targets.mk) Make
+# skips a missing prerequisite while the .recorded file that needs it is current (#5963).
+ifneq ($(or $(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_SIGNATURE),$(HLE_THREAD_SELFTEST_BIN).link-record),$(HLE_THREAD_SELFTEST_MISSING),$(if $(wildcard $(HLE_THREAD_SELFTEST_BIN)),,no-executable)),)
 $(HLE_THREAD_SELFTEST_BIN) $(HLE_THREAD_SELFTEST_BIN).recorded: FORCE
 endif
 
@@ -1169,7 +1174,10 @@ HLE_TITLE_SELFTEST_HEADER := $(HLE_TITLE_SELFTEST_DIR)/sr_title_config.h
 HLE_TITLE_SELFTEST_CONFIG_ARG := $(if $(strip $(HLE_TITLE_MANIFEST)),--manifest $(strip $(HLE_TITLE_MANIFEST)),)
 HLE_TITLE_SELFTEST_EXE := $(BUILD_DIR)/hle_title_production_selftest_$(HLE_TITLE_CONFIG).exe
 
-hle-title-selftest:
+# The generic configuration's sub-make builds and runs the thread selftest's executable, so that
+# executable is built here first. Named beside hle-thread-selftest under -j, the two would else
+# link one file at once, and run at once in the one scratch folder the harness uses (#5963).
+hle-title-selftest: hle-thread-selftest-build $(filter hle-thread-selftest,$(MAKECMDGOALS))
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=generic HLE_TITLE_MANIFEST=
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-a HLE_TITLE_MANIFEST=assets/titles/pspdev-phase5.json
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-b HLE_TITLE_MANIFEST=assets/titles/synthetic.json
@@ -1200,7 +1208,7 @@ endif
 HLE_TITLE_SELFTEST_LINK = $(CC) $(HLE_TITLE_SELFTEST_CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_TITLE_SELFTEST_EXE) @$(HLE_TITLE_SELFTEST_OBJ_DIR)/link.rsp $(LIBS)
 HLE_TITLE_SELFTEST_SIGNATURE = $(HLE_TITLE_SELFTEST_LINK) $(RUNTIME_PROFILE_HASH) $(HLE_TITLE_SELFTEST_INPUTS)
 -include $(HLE_TITLE_SELFTEST_EXE).link-record
-ifneq ($(call nk_command_stale,$(HLE_TITLE_SELFTEST_RECORDED),$(HLE_TITLE_SELFTEST_SIGNATURE),$(HLE_TITLE_SELFTEST_EXE).link-record),)
+ifneq ($(or $(call nk_command_stale,$(HLE_TITLE_SELFTEST_RECORDED),$(HLE_TITLE_SELFTEST_SIGNATURE),$(HLE_TITLE_SELFTEST_EXE).link-record),$(if $(wildcard $(HLE_TITLE_SELFTEST_EXE)),,no-executable)),)
 $(HLE_TITLE_SELFTEST_EXE) $(HLE_TITLE_SELFTEST_EXE).recorded: FORCE
 endif
 
@@ -1705,6 +1713,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-scale-offset
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale-offset
+	$(GPU_COHERENCE_RUN) --scale 2 --case tile-texture-read-box
+	$(GPU_COHERENCE_RUN) --scale 4 --case tile-texture-read-box
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-palette
