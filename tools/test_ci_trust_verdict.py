@@ -258,6 +258,14 @@ class SameNameJobCanaryTests(VerdictAssertions):
         verdict = self.assertVerdict(scenario, "failure", "FOREIGN_PRODUCER")
         self.assertNotIn("CI_CHANGE_UNAPPROVED", {item.code for item in verdict.findings})
 
+    def test_a_manual_ci_run_beside_a_green_pull_request_run_is_foreign(self) -> None:
+        # What docs/CI.md warns of beside the manual run (#5580): the pull request's own run stays
+        # green, and the second `CI required` on the same commit still fails the verdict.
+        scenario = Scenario()
+        self.assertVerdict(scenario, "success")
+        scenario.add_run(6, ".github/workflows/ci.yml", ["CI required"], event="workflow_dispatch")
+        self.assertVerdict(scenario, "failure", "FOREIGN_PRODUCER")
+
     def test_check_run_from_another_app_is_foreign(self) -> None:
         scenario = Scenario()
         spoof = _check(_job(777, "dependency-review"), 9999, app=4242)
@@ -899,6 +907,25 @@ class ProtectedPathTests(unittest.TestCase):
                 self.assertEqual(ctv.protected_changes(trusted, candidate, trusted, paths),
                                  [{"path": path, "kind": "added"}])
         self.assertNotIn("tools/osv-scanner.toml.md", ctv.protected_paths({}, {"tools/osv-scanner.toml.md": "x"}, []))
+
+    def test_the_markdown_lints_program_and_settings_are_protected_changes(self) -> None:
+        """npm reads more in .github/markdownlint/ than package.json and the lock file, and markdownlint-cli2 reads
+        settings, code among them, in every folder. Failing-before (#5979): an npm-shrinkwrap.json without hashes,
+        an .npmrc or a docs/.markdownlint-cli2.cjs came with no CI_CHANGE_UNAPPROVED. A folder of such a name,
+        with an index.js that the lint runs, still did when only a path's last part was read."""
+        folder = ".github/markdownlint/"
+        trusted = {folder + "package.json": "1", folder + "package-lock.json": "1", ".markdownlint-cli2.jsonc": "1"}
+        for path in (*trusted, folder + "npm-shrinkwrap.json", folder + ".npmrc", folder + "node_modules/a/b.mjs",
+                     "docs/.markdownlint-cli2.cjs", "docs/deep/.markdownlint-cli2.yaml", ".markdownlint.json",
+                     "docs/.markdownlint.mjs", "docs/.markdownlint-cli2.cjs/index.js",
+                     ".markdownlint.cjs/deep/package.json"):
+            with self.subTest(path=path):
+                candidate = trusted | {path: "3"}
+                paths = ctv.protected_paths(trusted, candidate, [])
+                self.assertEqual(ctv.protected_changes(trusted, candidate, trusted, paths),
+                                 [{"path": path, "kind": "modified" if path in trusted else "added"}])
+        for path in ("docs/markdownlint.json", "docs/a.markdownlint.json", ".github/markdownlint.md"):
+            self.assertNotIn(path, ctv.protected_paths({}, {path: "x"}, []))
 
     def test_a_betterleaks_configuration_or_ignore_file_is_a_protected_change(self) -> None:
         """The Betterleaks hook and Hygiene's history scan load .betterleaks.toml with --config, so a filter,

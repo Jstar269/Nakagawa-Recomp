@@ -5,7 +5,7 @@
   "kind": "synthetic",
   "executable": {
     "base": 142622720,
-    "entry": 142622956,
+    "entry": 142623056,
     "bss_metadata_source": "elf",
     "extra_executable_spans": []
   },
