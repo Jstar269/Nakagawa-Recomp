@@ -3868,6 +3868,16 @@ class TestStrictCompileUnavailableInputs(unittest.TestCase):
                 self.assertIn("PSPSDK", gate.detail)
                 self.assertIn(header, gate.detail)
 
+    def test_only_the_sdl_2_header_of_a_psp_program_is_a_skip(self) -> None:
+        source = "tests/fixtures/homebrew_corpus/sdl-rect/main.c"
+        for header, status in (("SDL.h", contrib_check.SKIP), ("SDL.hpp", contrib_check.FAIL),
+                               ("SDL_rect.h", contrib_check.FAIL), ("sdl.h", contrib_check.FAIL)):
+            with self.subTest(header=header):
+                gate = self._gate_for_output(source, f"{source}:8:10: fatal error: {header}: "
+                                                     "No such file or directory\ncompilation terminated.")
+                self.assertEqual(gate.status, status)
+                self.assertIn(header, gate.detail)
+
     def test_a_missing_project_psp_header_still_fails(self) -> None:
         gate = self._gate_for_output(
             "tests/native/test_player_state.c",
