@@ -2330,6 +2330,15 @@ extern bool (*g_player_state_test_stick_move_step)(void *context, size_t done, s
 extern NkHostKind (*g_player_state_test_run_host)(void);
 #endif
 
+/* The calls that put a removal's recovery record in its file, which a test may refuse. */
+typedef enum {
+    PLAYER_RECORD_STEP_START,    /* before the first of them; can't be refused */
+    PLAYER_RECORD_STEP_MAKE,
+    PLAYER_RECORD_STEP_WRITE,
+    PLAYER_RECORD_STEP_CLOSE,
+    PLAYER_RECORD_STEP_DELETE    /* of a file that isn't needed any more */
+} PlayerRecordStep;
+
 #if defined(NK_SAVES_TEST_SEAMS)
 /* Test seam (player-state test build only): the nth rename the saves code makes from now
    fails, as a rename refused by the system would; 0 turns it off. */
@@ -2343,6 +2352,11 @@ void player_saves_test_lose_rename_replies(unsigned nth, bool all_after);
 /* Asked before a new recovery record gets its name. True refuses it, after setting the system's error
    as the refused rename would. */
 extern bool (*g_player_saves_test_refuse_record_name)(void);
+/* The same for the calls that put the record in its file. */
+extern bool (*g_player_saves_test_refuse_record_file)(PlayerRecordStep step);
+/* The room for the text of a record: `bytes`, or as much as it always has for 0. With 1 there is no
+   memory for it. */
+void player_saves_test_record_room(size_t bytes);
 /* While set, the swap record stays when a swap ends, as a stop before its removal leaves it. */
 void player_saves_test_fail_swap_finish(bool fails);
 /* What becomes of the system's words in the middle of a sentence. */
