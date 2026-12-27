@@ -506,6 +506,19 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("$(RT_GE_O): src/rt/ge.c", makefile)
         self.assertIn("$(CC) $(GE_CFLAGS)", makefile)
 
+    def test_the_virtual_screen_never_resets_between_two_programs(self) -> None:
+        """Xvfb resets when its last client leaves and refuses one that arrives meanwhile (#6026).
+
+        The GPU steps start several short programs on one screen, so "x11 not available" failed
+        two batches. With -noreset the screen stays as it is.
+        """
+        lines = [line.strip() for path in sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+                 for line in path.read_text(encoding="utf-8").splitlines() if "xvfb-run " in line]
+        self.assertGreaterEqual(len(lines), 12)
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertRegex(line, r'-s "[^"]* -noreset[ "]')
+
     def test_gpu_coherence_selftest_runs_on_lavapipe_in_linux_ci(self) -> None:
         """ge_gpu.c's coherence selftest ran on no hosted job, so a #1481 regression went unseen.
 
@@ -522,7 +535,7 @@ class PublicCiWiringTests(unittest.TestCase):
         text = "\n".join(step)
         self.assertIn("set -euo pipefail", text)
         self.assertIn('export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"', text)
-        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11', text)
+        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11', text)
         # The VRAM viewer identity test (#314) needs the same device and window, so it runs in
         # this step, after the coherence selftest.
         self.assertRegex(text, r"(?m)^\s+make CC=gcc gpu-coherence-selftest vram-view-identity-selftest 2>&1 "
@@ -708,7 +721,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("set -euo pipefail", text)
         # The job's "Select the lavapipe Vulkan ICD" step found the ICD and recorded it.
         self.assertIn('export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"', text)
-        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11', text)
+        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11', text)
         for target in ("gpu-ace-selftest", "gpu-mips-selftest", "gpu-mips-mutant", "tex-scale-gate-mutant",
                        "gpu-coherence-selftest-movie-mutant"):
             with self.subTest(target=target):
@@ -2038,7 +2051,7 @@ _NATIVE_SERIAL_GATES = {
     "Run Linux cosimulation mutation corpus":
         "run: python3 tests/fixtures/cosim/mutate.py --build-dir build/cosim --jobs 4",
     "Run Linux GPU snapshot sync selftest":
-        'xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest',
+        'xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest',
     "Run host present pacing selftest (links SDL3)": "run: make CC=gcc gui-present-selftest",
     "Run native player UI regressions headlessly": "run: make CC=gcc player-ui-regressions",
     "Run Linux native player UI tests headlessly":
