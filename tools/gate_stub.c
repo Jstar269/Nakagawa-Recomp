@@ -284,6 +284,8 @@ int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out) {
     *present_out = 0;
     return 1;
 }
+/* No disc here, so no file patches: files=patch is reported as never run. */
+int sr_file_patches_start(int wanted) { (void)wanted; return 0; }
 
 /* --- Perf stubs (perf.c) --- */
 void     sr_perf_init(void) {}

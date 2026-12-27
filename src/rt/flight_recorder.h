@@ -204,7 +204,11 @@ enum {
     SR_FLIGHT_KIND_SERVICE_WAIT_END = 34u,
     SR_FLIGHT_KIND_SERVICE_RETURN = 35u,
     SR_FLIGHT_KIND_SERVICE_THREAD_END = 36u,
-    SR_FLIGHT_KIND_LAST = SR_FLIGHT_KIND_SERVICE_THREAD_END
+    /* A movie caption started (media class, ace.h ace_captions_picture): arg0 is the cue's number in
+     * the user's file, from 1, arg1 the decoded picture it starts at, arg2 the decoder's guest
+     * address. Its words are never recorded. */
+    SR_FLIGHT_KIND_MEDIA_CAPTION = 37u,
+    SR_FLIGHT_KIND_LAST = SR_FLIGHT_KIND_MEDIA_CAPTION
 };
 
 enum { SR_FLIGHT_WATCH_KNOWN = 1u << 8 };

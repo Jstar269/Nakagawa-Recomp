@@ -1757,7 +1757,7 @@ desktop, and at any host speed:
 | --- | --- | --- |
 | Audio queue depth and the waits of `sceAudioOutput*Blocking` | Follow a model that plays 44100 frames a second of guest time from the first push, whether the host has an output device, none, or a mixer that is full or behind. The host mixer only follows: it may drop or pad, never feeds back | The host mixer's depth; no device means open-loop pacing |
 | Host mixer drops | Logged with counts: `audio: host mixer queue is full ...` on the first drop and each time the count doubles, and `AUDIOSTAT_HOST_DROPPED: pushes=<n> frames=<n>` at exit. A host mixer that ran dry logs `audio: host mixer underrun ...` the same way, counted in `underruns=` of `AUDIOSTAT_HOST` | Same |
-| Memory Stick capacity and free space (`sceIoDevctl` `0x02425818`, the savedata size calls) | A fixed, project-chosen (not measured) size: 65535 clusters of 64 sectors of 512 bytes (one cluster short of 2 GiB, so a signed 32-bit byte count stays positive, #3363). The free space is that size minus the clusters (32 KiB) the files under the Memory Stick folder occupy, so saves the run writes use space. Once 512 MiB are in use it stays at 1.5 GiB, until the 32 GiB card behind it has less than that free (#5615). The host volume is not read | The same, with the host volume's free space when that is smaller |
+| Memory Stick capacity and free space (`sceIoDevctl` `0x02425818`, the savedata size calls) | A fixed, project-chosen (not measured) size: 65535 clusters of 64 sectors of 512 bytes (one cluster short of 2 GiB, so a signed 32-bit byte count stays positive, #3363). The free space is that size minus the clusters (32 KiB) the files under the Memory Stick folder occupy, so saves the run writes use space. Once 512 MiB are in use it stays at 1.5 GiB, until the 32 GiB card behind it has less than that free (#5615). Every question counts the files. The host volume is not read | The same, with the host volume's free space when that is smaller. A count answers further questions for up to 2 seconds, unless the game changes its files first; so a file another program adds or removes can show that much later (#5892) |
 | WLAN MAC address and OpenPSID on fresh user data | Derived from a seed, never random, and not saved: the MAC is unicast with the locally administered bit set (no console's own address is), the OpenPSID is non-zero. The seed is `SR_IDENTITY_SEED`, default `nakagawa-deterministic-profile-v1`. An identity already in the user data is used as it is | Random, saved on first use |
 
 None of these hides a failure: a host disk that really is full still fails the write with a host
@@ -2438,6 +2438,10 @@ the storing pc (`arg0`), the store address (`arg1`), the width and a known bit (
 0 to 7, then bit 8 set when every covered byte had a known earlier value) and the stored value
 (`arg3`). `watch` fires at the first change, which may be the first write seen. Use
 `checkpoint:31:N:0` to stop at a later one. The `SR_WATCH:` stderr line is unchanged.
+
+A movie caption that starts (kind 37, `media` class; [movie captions](ENHANCEMENT_CONTRACT.md#1026-movie-captions-captionson))
+carries the cue's number in the caption file, from 1 (`arg0`), the decoded picture it starts at (`arg1`) and the
+decoder's guest address (`arg2`), never the words.
 
 A mode check is arithmetic on the event being recorded. It never sleeps, yields, takes a lock,
 reads the environment or touches the heap. The only extra host work is the one bundle write at

@@ -199,31 +199,19 @@ static uint32_t hle_io_raw_umd_read(uint32_t fd, uint32_t dst, uint32_t sectors)
     return sectors;
 }
 
+/* Merge the loose folder the guest calls `key`, found as sceIoGetstat finds it. */
 #ifdef _WIN32
 static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_out) {
     if (found_out) *found_out = 0;
     if (!s_data_root_utf8 || !list) return -1;
-    char *path = data_loose_path_alloc(s_data_root_utf8, key ? key : "");
-    if (!path) return -1;
+    char *path = NULL;
+    const int found = data_loose_folder_find(key, &path, NULL);
+    if (found != SR_DATA_FOLDER_FOUND) return found == SR_DATA_FOLDER_MISSING ? 0 : -1;
     wchar_t *wide = NULL;
     wchar_t *pattern = NULL;
     if (!sr_wide_path_alloc(path, &wide) || !sr_wide_join_alloc(wide, L"*", &pattern)) {
         free(wide);
         free(pattern);
-        free(path);
-        return -1;
-    }
-    WIN32_FILE_ATTRIBUTE_DATA attributes;
-    if (!GetFileAttributesExW(wide, GetFileExInfoStandard, &attributes)) {
-        free(pattern);
-        free(wide);
-        free(path);
-        return 0;
-    }
-    if (!(attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-        (attributes.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        free(pattern);
-        free(wide);
         free(path);
         return -1;
     }
@@ -251,12 +239,14 @@ static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_
                     if (child.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
                         result = -1;
                     } else {
+                        char disc[SR_VFS_HOST_NAME_CAP];
                         int is_dir = (child.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                         uint64_t size = is_dir ? 0u : (((uint64_t)child.nFileSizeHigh << 32) |
                                                          child.nFileSizeLow);
                         if (!is_dir && size > UINT32_MAX) {
                             list->skipped++;
-                        } else if (!sr_vfs_dirlist_merge(list, name, is_dir, size)) {
+                        } else if (!sr_vfs_dirlist_merge(list, sr_vfs_disc_name_from_host(name, disc),
+                                                         is_dir, size)) {
                             result = -1;
                         }
                     }
@@ -277,24 +267,20 @@ static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_
 static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_out) {
     if (found_out) *found_out = 0;
     if (!s_data_root_utf8 || !list) return -1;
-    char *path = data_loose_path_alloc(s_data_root_utf8, key ? key : "");
-    if (!path) return -1;
-    struct stat st, link;
-    int is_link = lstat(path, &link) == 0 && S_ISLNK(link.st_mode);
-    if (stat(path, &st) != 0) {
-        free(path);
-        return 0;
-    }
-    if (!S_ISDIR(st.st_mode) || is_link) {
+    char *path = NULL;
+    int fd = -1;
+    const int found = data_loose_folder_find(key, &path, &fd);
+    if (found != SR_DATA_FOLDER_FOUND) return found == SR_DATA_FOLDER_MISSING ? 0 : -1;
+    if (found_out) *found_out = 1;
+#ifdef SR_CD_BACKEND_3DS
+    DIR *dir = opendir(path);
+#else
+    DIR *dir = fdopendir(fd);   /* the folder that was checked, not its name again */
+    if (!dir) close(fd);
+#endif
+    if (!dir) {
         free(path);
         return -1;
-    }
-    if (found_out) *found_out = 1;
-    DIR *dir = opendir(path);
-    if (!dir) {
-        int missing = errno == ENOENT;
-        free(path);
-        return missing ? 0 : -1;
     }
     int result = 0;
     for (;;) {
@@ -307,23 +293,25 @@ static int data_loose_merge_dir(const char *key, SrVfsDirList *list, int *found_
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
         int variant = -1;
         if (!sr_archive_variant_from_name(entry->d_name, &variant)) {
+            char disc_buffer[SR_VFS_HOST_NAME_CAP];
+            const char *disc = sr_vfs_disc_name_from_host(entry->d_name, disc_buffer);
+            struct stat cst;
+#ifdef SR_CD_BACKEND_3DS
             char *child = sr_utf8_join_alloc(path, entry->d_name, '/');
-            if (!child) {
+            const int child_ok = child && lstat(child, &cst) == 0;
+            free(child);
+#else
+            const int child_ok = fstatat(dirfd(dir), entry->d_name, &cst, AT_SYMLINK_NOFOLLOW) == 0;
+#endif
+            if (!child_ok || S_ISLNK(cst.st_mode) ||
+                !(S_ISDIR(cst.st_mode) || S_ISREG(cst.st_mode))) {
                 result = -1;
-            } else {
-                struct stat cst;
-                if (lstat(child, &cst) != 0 || S_ISLNK(cst.st_mode) ||
-                    !(S_ISDIR(cst.st_mode) || S_ISREG(cst.st_mode))) {
-                    result = -1;
-                } else if (S_ISDIR(cst.st_mode)) {
-                    if (!sr_vfs_dirlist_merge(list, entry->d_name, 1, 0u)) result = -1;
-                } else if ((uint64_t)cst.st_size > UINT32_MAX) {
-                    list->skipped++;
-                } else if (!sr_vfs_dirlist_merge(list, entry->d_name, 0,
-                                                 (uint64_t)cst.st_size)) {
-                    result = -1;
-                }
-                free(child);
+            } else if (S_ISDIR(cst.st_mode)) {
+                if (!sr_vfs_dirlist_merge(list, disc, 1, 0u)) result = -1;
+            } else if ((uint64_t)cst.st_size > UINT32_MAX) {
+                list->skipped++;
+            } else if (!sr_vfs_dirlist_merge(list, disc, 0, (uint64_t)cst.st_size)) {
+                result = -1;
             }
         }
         if (result != 0) break;
@@ -1027,7 +1015,7 @@ static uint32_t vfs_overlay_merge_dir_posix(const char *guest_path, SrVfsDirList
                         "inside the configured Memory Stick root (%s)\n",
                 guest_path, sr_cd_status_name(st));
         fflush(stderr);
-        return 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND, as on Win32 */
+        return 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_NOT_A_DIRECTORY, as on Win32 */
     }
     dir = fdopendir(dir_fd);
     if (!dir) {
@@ -1135,7 +1123,7 @@ static uint32_t vfs_overlay_merge_dir(const char *guest_path, SrVfsDirList *list
                         "sceIoDopen: refusing '%s': host directory resolves outside the "
                         "configured Memory Stick root\n", guest_path);
                 fflush(stderr);
-                rc = 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND */
+                rc = 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_NOT_A_DIRECTORY */
             } else {
                 WIN32_FIND_DATAW fd;
                 HANDLE h_find = FindFirstFileW(pattern, &fd);
@@ -1296,7 +1284,7 @@ static uint32_t h_io_dopen_path(const char *path) {
              * directory index merely because its directory probe failed. */
             if (iso_lookup(path, &iso_lba, &iso_size) == 0) {
                 hle_dirfd_release_descriptor(i);
-                return 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND */
+                return 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_NOT_A_DIRECTORY */
             }
         }
     }
@@ -1347,7 +1335,8 @@ static uint32_t h_io_dopen_path(const char *path) {
     if (overlay_found) d->list.exists = 1;
 
     int wanted_variant = -2;
-    char *norm_key = data_normalize_guest_key(path, &wanted_variant);
+    /* The unpacked files and archives are the disc's: no Memory Stick folder lists them (#5928). */
+    char *norm_key = sr_ms0_device_path(path) ? NULL : data_normalize_guest_key(path, &wanted_variant);
     if (norm_key) {
         if (s_data_archive_mode && data_archive_guest_path_allowed(path)) {
             int loose_found = 0;
@@ -1386,7 +1375,10 @@ static uint32_t h_io_dopen_path(const char *path) {
      * representable children opens and reads back zero entries. */
     if (!d->list.exists) {
         hle_dirfd_release_descriptor(i);
-        return 0x80010014u; /* SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND */
+        /* On the Memory Stick a missing folder is ENOENT: PSPAutotests
+         * tests/io/directory/directory.expected, recorded on a PSP (#5973). Elsewhere no record
+         * covers it, or a name that is a file in an archive, and the answer stays ENOTDIR. */
+        return sr_ms0_device_path(path) ? 0x80010002u : 0x80010014u;
     }
     if (d->list.skipped != 0u) {
         nk_guest_log(
@@ -1545,7 +1537,9 @@ static int io_memstick_host_capacity(uint32_t info[5]) {
  * size less what the files occupy, so a save the guest writes uses space, until 512 MiB are in
  * use. From there it stays at 1.5 GiB, room for any one game's saves or data install, while the
  * card has that much free, and then it is what the card really has free. It is never more than a
- * write can still use (io_memstick_effective_free bounds both).
+ * write can still use (io_memstick_effective_free bounds both). It comes from a walk of the
+ * folder: a new one, or the last one while that is less than 2 seconds old and the game has
+ * changed nothing since (io_memstick_shown_free).
  *
  * The sizes and the cluster are project-chosen, not measured from a console or taken from a FAT
  * format (32 KiB is the unit the savedata size calls count in). A PSP does report a large card's
@@ -1554,7 +1548,8 @@ static int io_memstick_host_capacity(uint32_t info[5]) {
  * The host volume's size and free space are host inputs: two machines, or one machine at two
  * moments, would tell the guest different numbers, and a title that checks free space before
  * saving can branch on them. Under the deterministic clock (SR_DETERMINISTIC_CLOCK=1) the free
- * space is therefore a function of the folder's contents alone. Without it, a host volume with
+ * space is therefore a function of the folder's contents alone, and every question walks: an older
+ * walk's age would be host time. Without it, a host volume with
  * less room than the card has free reports its own smaller figure, so a nearly full host disk is
  * not hidden. A host disk that is really full still fails the write with a host error: nothing
  * here turns a failed write into success. */
@@ -1574,11 +1569,17 @@ static int io_memstick_host_capacity(uint32_t info[5]) {
 /* Test-only seam: a smaller card, so a test can fill it without writing 32 GiB. 0 (the
  * default) is the real card. */
 static uint32_t s_test_card_clusters;
-void sr_hle_test_set_memstick_card_clusters(uint32_t clusters) { s_test_card_clusters = clusters; }
+void sr_hle_test_set_memstick_card_clusters(uint32_t clusters) {
+    s_test_card_clusters = clusters;
+    io_memstick_changed();
+}
 /* Test-only seam: clusters in use besides the folder's files, for a file system on which a test
  * cannot make a large file without using the disk. */
 static uint32_t s_test_card_used;
-void sr_hle_test_set_memstick_used_clusters(uint32_t clusters) { s_test_card_used = clusters; }
+void sr_hle_test_set_memstick_used_clusters(uint32_t clusters) {
+    s_test_card_used = clusters;
+    io_memstick_changed();
+}
 #endif
 
 static uint32_t io_memstick_card_clusters(void) {
@@ -1597,8 +1598,8 @@ static uint32_t io_memstick_card_clusters(void) {
  * A file or folder that vanishes during the walk, as another program's temporary files do, counts
  * for nothing (#5630).
  *
- * The walk costs one directory read per folder, and on Windows one open per file. It runs for each
- * capacity query, which a title makes before a save; a write uses the running figure below. */
+ * The walk costs one directory read per folder, and on Windows one open per file. Several capacity
+ * queries in a row share one (io_memstick_shown_free); a write uses the running figure below. */
 #ifdef SR_HLE_THREAD_SELFTEST
 /* Test-only seam: runs once, after the walk has listed an entry of the stick folder and before it
  * looks at it. */
@@ -1789,11 +1790,16 @@ static int io_memstick_host_query(uint32_t info[5]) {
  * own deletes, truncations and failed writes are not added back, so without other programs it is
  * never more than a walk would find, and it only ever admits: a write it has no room for walks
  * again before it is refused. Another program's files count from the next walk, at most
- * IO_MS_RUNNING_MS later or at the next capacity query. The host volume's own free space is asked
- * every time. */
+ * IO_MS_RUNNING_MS later. The host volume's own free space is asked every time.
+ *
+ * The figure a guest is told must be a walk's own (#5892): `exact` holds from the walk until the
+ * game changes what the files occupy, and such a figure answers a capacity query for
+ * IO_MS_SHOWN_MS, after which another program's files count. */
 #define IO_MS_RUNNING_MS 30000u   /* 30 s of host time */
+#define IO_MS_SHOWN_MS 2000u      /* 2 s of host time */
 static struct {
     int valid;
+    int exact;
     uint64_t free_clusters;
     uint64_t walked_ms;
     char root[1024];   /* the folder walked; a longer path is walked every time */
@@ -1804,9 +1810,12 @@ static void io_memstick_running_start(uint64_t free_clusters) {
     s_ms_running.valid = root && strlen(root) < sizeof(s_ms_running.root);
     if (!s_ms_running.valid) return;
     memcpy(s_ms_running.root, root, strlen(root) + 1u);
+    s_ms_running.exact = 1;
     s_ms_running.free_clusters = free_clusters;
     s_ms_running.walked_ms = sr_host_monotonic_ms();
 }
+
+void io_memstick_changed(void) { s_ms_running.exact = 0; }
 
 static int io_memstick_running_free(uint64_t need, uint64_t *free_clusters) {
     const char *root = sr_ms0_root();
@@ -1816,6 +1825,14 @@ static int io_memstick_running_free(uint64_t need, uint64_t *free_clusters) {
         return 0;
     *free_clusters = s_ms_running.free_clusters;
     return 1;
+}
+
+/* The last walk's figure for a guest's question. 0 when a new walk must answer it; under the
+ * deterministic clock always, so that no answer depends on the host's time. */
+static int io_memstick_shown_free(uint64_t *free_clusters) {
+    return s_ms_running.exact && !sched_clock_deterministic() &&
+           sr_host_monotonic_ms() - s_ms_running.walked_ms < IO_MS_SHOWN_MS &&
+           io_memstick_running_free(0u, free_clusters);
 }
 
 #ifdef SR_HLE_THREAD_SELFTEST
@@ -1837,11 +1854,12 @@ void sr_hle_test_memstick_running_due(uint32_t ms) {
 
 /* The free clusters a write that needs `need` more may use: the card's, and without the
  * deterministic clock no more than the host volume has free, in whole card clusters. `shown`,
- * unless NULL, is the figure the guest is told, always from a walk and never more (the rule is
- * above, "The Memory Stick card"). 0 when the folder or the host volume cannot be read (named on
+ * unless NULL, is the figure the guest is told, never more (the rule is above, "The Memory Stick
+ * card"). 0 when the folder or the host volume cannot be read (named on
  * stderr). */
 static int io_memstick_effective_free(uint64_t need, uint64_t *free_clusters, uint32_t *shown) {
-    if (shown || !io_memstick_running_free(need, free_clusters)) {
+    if (!(shown ? io_memstick_shown_free(free_clusters)
+                : io_memstick_running_free(need, free_clusters))) {
         s_ms_running.valid = 0;
 #ifdef SR_HLE_THREAD_SELFTEST
         s_test_card_walks++;
@@ -1899,6 +1917,7 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
     if (free_clusters) *free_clusters = avail;
     if (need > avail) return 0;
     s_ms_running.free_clusters -= need;
+    io_memstick_changed();
     return 1;
 }
 
@@ -2767,6 +2786,13 @@ static void io_memstick_follow_rename(const char *old_guest, const char *new_rel
     }
 }
 
+/* After a rename that worked, on every host: what was at `old_guest` is at `new_guest` now, and a
+ * file it replaced is gone. */
+static void io_renamed(const char *old_guest, const char *new_guest) {
+    io_memstick_changed();
+    sr_saves_claims_renamed(old_guest, new_guest);
+}
+
 /* sceIoRename(oldname, newname). Both names resolve beneath the unified
  * Memory Stick root, never the disc. POSIX uses the descriptor-relative
  * renameat extension in vfs_contained.h; Windows keeps its verified-root
@@ -2845,9 +2871,12 @@ static uint32_t h_IoRename(CpuState *s) {
     if (s_test_rename_after_check) s_test_rename_after_check(s_test_rename_after_check_ctx);
 #endif
     uint32_t moved = ms0_rename_by_handle(w_old, w_new, canonical);
-    const char *new_rel = NULL;
-    if (moved == 0u && sr_ms0_classify(newpath, &new_rel) == SR_MS0_OWNED)
-        io_memstick_follow_rename(oldpath, new_rel);
+    if (moved == 0u) {
+        const char *new_rel = NULL;
+        if (sr_ms0_classify(newpath, &new_rel) == SR_MS0_OWNED)
+            io_memstick_follow_rename(oldpath, new_rel);
+        io_renamed(oldpath, newpath);
+    }
     free(w_old);
     free(w_new);
     free(old_hp);
@@ -2930,6 +2959,9 @@ static int ms0_posix_rename_folder(const char *old_guest, const char *old_rel,
                 snprintf(moved_rel, sizeof(moved_rel), "%.*s%s",
                          own ? (int)(own - old_rel) + 1 : 0, old_rel, name);
                 io_memstick_follow_rename(old_guest, moved_rel);
+                char moved_guest[sizeof(moved_rel) + 5u];
+                snprintf(moved_guest, sizeof(moved_guest), "ms0:/%s", moved_rel);
+                io_renamed(old_guest, moved_guest);   /* the name it got, not the one it asked for */
             }
         }
         *result = ms0_posix_psp_error(st);
@@ -2970,6 +3002,7 @@ static uint32_t h_IoRename(CpuState *s) {
         sr_cd_root_close(&root);
         if (st == SR_CD_OK) io_memstick_follow_rename(old_guest, new_rel);
     }
+    if (st == SR_CD_OK) io_renamed(old_guest, new_guest);
     return ms0_posix_psp_error(st);
 }
 
@@ -3033,6 +3066,7 @@ static uint32_t h_IoRemove(CpuState *s) {
     }
     int was_dir = 0;
     int ok = sr_vfs_delete_contained_leaf(hp, canonical, &was_dir);
+    io_memstick_changed();
     free(hp);
     return ok ? 0 : 0x80010005u;
 }
@@ -3057,6 +3091,7 @@ static uint32_t h_IoRemove(CpuState *s) {
         st = sr_cd_delete_file(&root, rel);
         sr_cd_root_close(&root);
     }
+    io_memstick_changed();
     return st == SR_CD_IS_DIRECTORY ? IO_ERROR_ACCESS : ms0_posix_psp_error(st);
 }
 #endif /* !_WIN32 */
@@ -3082,10 +3117,44 @@ static uint32_t h_IoRmdir(CpuState *s) {
     return sr_cd_psp_error(status);
 }
 
+/* Resolve ".", ".." and repeated slashes after the device name, as sceIoChdir does on a PSP
+ * (PSPAutotests tests/io/cwd/cwd.expected: from ms0:/PSP/GAME, ".." goes to ms0:/PSP and
+ * "../SAVEDATA" to ms0:/PSP/SAVEDATA). Recorded on the Memory Stick only; the other devices take
+ * the same rule. A path that climbs above its device is unmeasured and left as it is. */
+static void io_chdir_resolve(char *path) {
+    char out[512];
+    const char *colon = strchr(path, ':');
+    size_t base = colon ? (size_t)(colon - path) + 1u : 0u;
+    if (strlen(path) >= sizeof(out)) return;
+    memcpy(out, path, base);
+    const char *p = path + base;
+    if (*p == '/' || *p == '\\') out[base++] = '/';
+    size_t n = base;
+    while (*p) {
+        while (*p == '/' || *p == '\\') p++;
+        const char *part = p;
+        while (*p && *p != '/' && *p != '\\') p += sr_vfs_sjis_pair(p) ? 2 : 1;
+        const size_t length = (size_t)(p - part);
+        if (length == 0u || (length == 1u && part[0] == '.')) continue;
+        if (length == 2u && part[0] == '.' && part[1] == '.') {
+            if (n == base) return;
+            while (n > base && out[n - 1u] != '/') n--;
+            if (n > base) n--;
+            continue;
+        }
+        if (n > base) out[n++] = '/';
+        memcpy(out + n, part, length);
+        n += length;
+    }
+    out[n] = '\0';
+    memcpy(path, out, n + 1u);
+}
+
 static uint32_t h_IoChdir(CpuState *s) {
     char path[512];
     uint32_t rc = io_guest_path(A0, path, sizeof(path));
     if (rc != 0u) return rc;
+    io_chdir_resolve(path);
     uint32_t dirfd = h_io_dopen_path(path);
     if (!hle_fd_is_directory(dirfd))
         return dirfd;
@@ -3213,6 +3282,16 @@ static int data_stat_write(uint32_t st, uint64_t size, uint32_t lbn) {
     MEM_W32(st + 4, 0x0004u | 0x0001u);
     MEM_W32(st + 8, (uint32_t)size);
     MEM_W32(st + 0x40, lbn);
+    return 1;
+}
+
+/* A folder in the shape sceIoDread gives it on every device but the Memory Stick: mode 0x1124,
+ * attr 0x0010 and zero for the size, the dates and the start sector. */
+static int data_folder_stat_write(uint32_t st) {
+    if (!st) return 0;
+    for (uint32_t i = 0; i < 0x58u; i++) MEM_W8(st + i, 0);
+    MEM_W32(st + 0, 0x1000u | 0x0124u);
+    MEM_W32(st + 4, 0x0010u);
     return 1;
 }
 
@@ -3344,14 +3423,22 @@ static uint32_t h_io_getstat_flash0(const char *path, uint32_t st) {
     flash0_font_sources(&sources);
     uint32_t rc = sr_flash0_font_stat(path, &sources, &font_size, &font_is_dir);
     if (rc != 0u) return rc;
-    if (font_is_dir) {
-        for (int i = 0; i < 0x58; i++) MEM_W8(st + (uint32_t)i, 0);
-        MEM_W32(st + 0, 0x1000u | 0x0124u);
-        MEM_W32(st + 4, 0x0010u);
-        MEM_W32(st + 0x40, 0);
-        return 0u;
-    }
+    if (font_is_dir) return data_folder_stat_write(st) ? 0u : 0x80010005u;
     return data_stat_write(st, font_size, 0u) ? 0u : 0x80010005u;
+}
+
+/* sceIoGetstat for a folder on the disc (#5890): 1 when `path` is one and its stat was written.
+ * The fields are the ones sceIoDread writes for the same folder: mode 0x1124, attr 0x0010 and
+ * zero for the size, the dates and the start sector. No PSP record covers a disc folder's stat, one
+ * named with a slash at the end, or the disc's root. For the Memory Stick's top folder a PSP
+ * answers 0x80010016 instead (PSPAutotests io/stat). "disc0:" without a slash is not the root
+ * here, as in sceIoDopen. */
+static int io_getstat_disc_folder(const char *path, uint32_t st) {
+    if (!strchr(path, ':') || io_path_equals_ci(path, "disc0:") || !iso_is_folder(path)) return 0;
+    for (uint32_t i = 0; i < 0x58u; i++) MEM_W8(st + i, 0);
+    MEM_W32(st + 0x00u, 0x1000u | 0x0124u);
+    MEM_W32(st + 0x04u, 0x0010u);
+    return 1;
 }
 
 static uint32_t h_IoGetstat(CpuState *s) {
@@ -3375,17 +3462,37 @@ static uint32_t h_IoGetstat(CpuState *s) {
         int is_dir = 0;
         uint64_t fsize = 0;
         uint32_t refused = 0;
-        const int ms0 = ms0_stat_contained(path, &is_dir, &fsize, &refused);
+        /* Looked up without the slash at the end, which Windows takes for a missing file. */
+        char ms0_path[sizeof(path)];
+        size_t ms0_length = strlen(path);
+        memcpy(ms0_path, path, ms0_length + 1u);
+        while (ms0_length > 0u && path[ms0_length - 1u] == '/') ms0_path[--ms0_length] = '\0';
+        const int ms0 = ms0_stat_contained(ms0_path, &is_dir, &fsize, &refused);
         if (ms0 < 0) return refused;
+        /* A PSP answers EINVAL for the Memory Stick's top folder (stat.expected, "the volume root")
+         * and for a folder or file named with a slash at the end (PSP-3000, #5619 and #5622; on
+         * fatms0: inferred). A missing name with such a slash is unmeasured and stays not found. */
+        if (ms0 > 0 && sr_ms0_device_path(path) &&
+            (path[ms0_length] || ms0_path[ms0_length - 1u] == ':'))
+            return 0x80010016u;
         if (ms0 > 0) {
             ms0_stat_write(path, st, is_dir, fsize);
             return 0;
         }
+        if (io_getstat_disc_folder(path, st)) return 0;
         /* One archive key serves both the loose-file and the archive lookups. */
         char *key = NULL;
         int wanted_variant = -2;
         if (s_data_archive_mode && data_archive_guest_path_allowed(path))
             key = data_normalize_guest_key(path, &wanted_variant);
+        /* A folder that only the unpacked files or the archives have, asked for before the file
+         * lookups, which refuse one (#5928). */
+        const int folder = data_guest_folder(path);
+        if (folder != 0) {
+            free(key);
+            if (folder < 0 || !data_folder_stat_write(st)) return 0x80010005u;
+            return 0u;
+        }
         if (key) {
             FILE *loose = NULL;
             uint32_t loose_size = 0;

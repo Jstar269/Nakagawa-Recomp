@@ -84,6 +84,10 @@ typedef struct {
     int dialog_top;                      /* the message's first line to show, once it scrolls */
     DialogHitMap *dialog_hits;           /* optional output of ace_ui_record, in target pixels:
                                           * empty unless the dialog drew; the caller names the question */
+    /* A movie caption (ace.h ace_captions_words, contract section 10.26), its lines split by '\n',
+     * or NULL: one chip at the bottom centre, above the render notice. It steps aside while the
+     * keyboard or a dialog is open. */
+    const char *caption;
     /* The render notice (gui.c, #2151), in any mode: a heading, what happened in words and how
      * to hide it, in one chip at the bottom left that does not fade. It steps aside while the
      * keyboard is open. NULL or empty words show nothing. */
@@ -179,6 +183,10 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
 #define ACE_UI_ID_LOGIC_TEXT ACE_UI_ID(0x0E1u)
 #define ACE_UI_ID_CHEATS ACE_UI_ID(0x0E4u)
 #define ACE_UI_ID_CHEATS_TEXT ACE_UI_ID(0x0E5u)
+#define ACE_UI_ID_CAPTION_FILL ACE_UI_ID(0x0C0u)
+#define ACE_UI_ID_CAPTION ACE_UI_ID(0x0C1u)
+#define ACE_UI_ID_CAPTION_TEXT ACE_UI_ID(0x0C2u)      /* + line, below ACE_UI_CAPTION_LINES */
+#define ACE_UI_CAPTION_LINES 6                        /* three lines of a cue, each wrapped once */
 #define ACE_UI_ID_NOTICE_TEXT ACE_UI_ID(0x040u)  /* + line, below ACE_UI_NOTICE_LINES */
 #define ACE_UI_ID_FILL ACE_UI_ID(0x009u)
 #define ACE_UI_ID_KEYBOARD ACE_UI_ID(0x010u)

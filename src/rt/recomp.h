@@ -1721,6 +1721,30 @@ void sr_module_code_register(const SrModuleCode *code);   /* from generated sr_r
  * generated sr_register_all() while SR_EXPERIMENTAL_60HZ=1. Returns 0 when it cannot be held. */
 int sr_enhancement_file_register(const char *disc_path, const uint8_t stock_sha256[32],
                                  const uint8_t *data, uint32_t size);
+/* A sparse patch of one disc file (docs/ENHANCEMENT_CONTRACT.md section 9.6.1): replacement
+ * bytes at offsets of the stock file, whose length stays. The idea of ranges over a digest-checked
+ * stock file was reported from pataport (#3392); this is the project's own implementation. */
+typedef struct {
+    uint32_t offset, size;
+    const uint8_t *bytes;
+} SrFilePatchRange;
+typedef struct {
+    const char *package_id, *file_id;
+    const char *disc_path;            /* from the disc's root: "PSP_GAME/USRDIR/..." */
+    uint32_t stock_size;
+    uint8_t stock_sha256[32];         /* the whole stock file */
+    uint8_t patched_sha256[32];       /* the whole file with the ranges laid over it */
+    const SrFilePatchRange *ranges;   /* in rising offset order, none overlapping */
+    uint32_t range_count;
+} SrFilePatch;
+/* From generated sr_register_all(). The patch is kept by address and changes nothing by itself.
+ * Returns 0, and names the reason on stderr, for one that cannot be held. */
+int sr_file_patch_register(const SrFilePatch *patch);
+/* The driver, once, after sr_register_all() and before any guest instruction. With `wanted`
+ * (files=patch, ace.h) every registered file is found on the disc image, checked against both
+ * digests and laid over the image's reads, all or none. Returns the files patched (0 with
+ * nothing registered or not wanted), or -1 after naming what failed: the run must stop. */
+int sr_file_patches_start(int wanted);
 /* An enhancement build's logic-update counter, registered while SR_EXPERIMENTAL_60HZ=1, and
  * whether that logic has stayed under 60 updates/s long enough to report (section 9.5).
  * sr_enhancement_logic_slowed() may be called from the presenter thread. */

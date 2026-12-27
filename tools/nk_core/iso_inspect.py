@@ -1509,6 +1509,83 @@ def _iso_name_without_version(name: str | bytes) -> str | bytes:
     return name
 
 
+# The longest file name NTFS, APFS and the Linux file systems hold.
+_STAGE_HOST_NAME_LENGTH = 255
+
+
+def _sjis_pair_at(name: bytes, index: int) -> bool:
+    """Whether a two-byte Shift-JIS character starts there (sr_vfs_sjis_pair)."""
+    if index + 1 >= len(name):
+        return False
+    lead, trail = name[index], name[index + 1]
+    return (0x81 <= lead <= 0x9F or 0xE0 <= lead <= 0xFC) and (
+        0x40 <= trail <= 0x7E or 0x80 <= trail <= 0xFC)
+
+
+def _unescape_stage_name(name: bytes) -> bytes | None:
+    """``name`` with every escape turned back once, or None for a '%' the rule never writes."""
+    out = bytearray()
+    index = 0
+    after_lead = False
+    while index < len(name):
+        if name[index] != 0x25:
+            out.append(name[index])
+            index += 1
+            after_lead = False
+            continue
+        digits = name[index + 1:index + 3]
+        if len(digits) != 2 or any(digit not in b"0123456789ABCDEFabcdef" for digit in digits):
+            return None
+        value = int(digits, 16)
+        trail = after_lead and 0x40 <= value <= 0xFC and value != 0x7F
+        if value != 0x25 and value < 0x80 and not trail:
+            return None
+        after_lead = not trail and (0x81 <= value <= 0x9F or 0xE0 <= value <= 0xFC)
+        out.append(value)
+        index += 3
+    return bytes(out)
+
+
+def stage_host_name(name: bytes) -> str | None:
+    """The host file name setup stores a disc file under, or None when no host can hold it.
+
+    A plain ASCII name is stored as it is. A name with a byte outside ASCII, or one that reads
+    as a stored form itself, has those bytes, a Shift-JIS character's second byte and each '%'
+    written as '%' and two upper-case hex digits. Mirrors sr_vfs_host_name_from_disc in
+    src/rt/asset_index.h, where the rule is described.
+    """
+    escape = False
+    layer: bytes | None = name
+    while layer is not None and not escape:
+        escape = any(byte >= 0x80 for byte in layer)
+        if b"%" not in layer:
+            break
+        layer = _unescape_stage_name(layer)
+    out = []
+    trail = False
+    for index, byte in enumerate(name):
+        if escape and (trail or byte >= 0x80 or byte == 0x25):
+            trail = not trail and _sjis_pair_at(name, index)
+            out.append(f"%{byte:02X}")
+        else:
+            out.append(chr(byte))
+    stored = "".join(out)
+    return stored if len(stored) <= _STAGE_HOST_NAME_LENGTH else None
+
+
+def disc_name_from_stage(stored: str) -> bytes:
+    """The disc's own name of a staged file: the inverse of :func:`stage_host_name`.
+
+    A name the rule did not write is the file's own name. Mirrors sr_vfs_disc_name_from_host.
+    """
+    raw = stored.encode("utf-8", "surrogateescape")
+    if b"%" in raw:
+        name = _unescape_stage_name(raw)
+        if name is not None and stage_host_name(name) == stored:
+            return name
+    return raw
+
+
 def _extent_from_record(record: bytes, file_size: int) -> tuple[int, int, bool]:
     if len(record) < 34 or record[0] < 34 or record[0] > len(record):
         raise IsoInspectionError("malformed ISO directory record")

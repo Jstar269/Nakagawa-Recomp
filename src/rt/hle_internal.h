@@ -814,6 +814,7 @@ typedef struct {
     IoAsyncRequest async;
     FILE *host;
     SrPgd *pgd;
+    uint32_t pgd_start;          /* where the next PGD setup reads the header (0x04100002) */
     SrArchiveVfs *archive_vfs;
     size_t archive_mount;
     size_t archive_entry;
@@ -1235,6 +1236,8 @@ void flash0_font_sources(Flash0Sources *out);
 void sreg_build_font_registry(void);
 /* Record a savedata gameName in the saves claims record SR_SAVES_CLAIMS names (hle_data.c). */
 void sr_saves_claims_game_name(const char *game_name);
+/* A sceIoRename that worked: the record follows the file, or what lies in the folder (hle_data.c). */
+void sr_saves_claims_renamed(const char *old_guest, const char *new_guest);
 char *sreg_overlay_path(void);
 /* sreg_read_file's result. INVALID is a file that can never load (larger than the 1 MiB bound);
  * UNREADABLE is one that cannot be read now (it cannot be opened or read, or there is no memory to
@@ -1514,6 +1517,15 @@ int io_path_equals_ci(const char *path, const char *expected);
 int io_path_is_disc_device(const char *path);
 IoRawDevicePath io_raw_device_path(const char *path);
 int data_archive_guest_path_allowed(const char *guest_path);
+/* What data_loose_folder_find found at a key of the primary data root. */
+enum {
+    SR_DATA_FOLDER_REFUSED = -1,   /* behind a link, or unreadable; stderr says why for a link */
+    SR_DATA_FOLDER_MISSING = 0,
+    SR_DATA_FOLDER_FOUND = 1,
+    SR_DATA_FOLDER_NOT_FOLDER = 2  /* something else stands there */
+};
+int data_loose_folder_find(const char *key, char **path_out, int *fd_out);
+int data_guest_folder(const char *path);
 uint32_t h_io_open_path(const char *path, uint32_t flags, int forced_slot);
 uint32_t hle_io_probe_open(const char *path);
 int io_host_seek(FILE *host, uint32_t offset);
@@ -1536,6 +1548,8 @@ uint32_t h_VolatileMemUnlock(CpuState *s);
 uint32_t h_io_ioctl_args(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen, uint32_t out, uint32_t outlen);
 uint32_t io_ioctl_async_complete(uint32_t fd, uint32_t cmd, uint32_t in, uint32_t inlen, uint32_t out, uint32_t outlen);
 int io_memstick_capacity(uint32_t info[5]);
+/* The game changed what the stick's files occupy: its next question walks the folder again. */
+void io_memstick_changed(void);
 /* Whether growing one Memory Stick file from old_end to new_end bytes fits what the card has free,
  * which is never less than the capacity devctl reports (#3745, #5615): 1 it fits, 0 it does not,
  * -1 the folder could not be read (named on stderr). Either out pointer may be NULL. */
