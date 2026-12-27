@@ -65,7 +65,7 @@ NkUiTextBackend nk_ui_text_fixed(void);
 /* Launcher flows and prompts. */
 #define NK_UI_EN_ABOUT_ORIGIN_CREDIT "Started as a fork of sal063's PSP Recompilation Project."
 #define NK_UI_EN_ABOUT_RUNTIME_CREDIT "Builds on code from PPSSPP, FFmpeg and Clay."
-#define NK_UI_EN_ABOUT_UI_CREDIT "Made with SDL. Set in Chakra Petch, Geist and Noto Sans JP."
+#define NK_UI_EN_ABOUT_UI_CREDIT "Made with SDL. Set in Chakra Petch, Geist, Noto Sans JP and Noto Sans KR."
 #define NK_UI_EN_ABOUT_TITLE "NAKAGAWA RECOMP"
 #define NK_UI_EN_ABOUT_INTRO "A new, recompiled life for your PSP games."
 #define NK_UI_EN_ABOUT_NOTICES "Third-party notices"
