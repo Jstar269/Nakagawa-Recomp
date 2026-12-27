@@ -60,6 +60,7 @@ from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from functools import lru_cache
+import json
 import math
 import os
 from pathlib import Path, PurePosixPath
@@ -2881,29 +2882,39 @@ def unit_gate(modules: list[str], classes: dict[str, tuple[str, ...]] | None = N
     return Gate("python-unittest", status, "\n".join(details), output)
 
 
+#: The package.json and lock file that hosted CI and the development container install markdownlint from.
+MARKDOWNLINT_FOLDER = ".github/markdownlint"
+
+
 def markdown_gate(paths: list[str]) -> Gate:
     markdown = [p for p in paths if ci_paths._is_markdown(p)]
     if not markdown:
         return Gate("markdownlint", NOT_RUN, "no changed Markdown")
-    npx = find_tool("npx")
-    if npx is None:
-        return Gate("markdownlint", SKIP, "npx is not installed")
-    # Share the hosted pin without running workflow text or fetching a missing package.
+    node = find_tool("node")
+    if node is None:
+        return Gate("markdownlint", SKIP, "Node.js is not installed")
+    # The version hosted CI installs, from the same file. Nothing is fetched here.
+    folder = ROOT / MARKDOWNLINT_FOLDER
     try:
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        return Gate("markdownlint", FAIL, f"cannot read ci.yml: {exc}")
-    pins = re.findall(r"^[ \t]+run: npx --yes (markdownlint-cli2@[0-9]+\.[0-9]+\.[0-9]+)[ \t]*$",
-                      workflow, re.MULTILINE)
-    if len(pins) != 1:
-        return Gate("markdownlint", FAIL, "expected one exact markdownlint-cli2 pin in ci.yml")
-    gate = _run(
-        "markdownlint",
-        [npx, "--offline", "--no-install", pins[0], "--no-globs", *markdown],
-        timeout=600, expected_banner=pins[0].replace("@", " v"),
-    )
-    if gate.status == FAIL and "ENOTCACHED" in gate.output:
-        gate.detail = f"run npx --yes {pins[0]} once to populate the offline cache. {gate.detail}"
+        version = json.loads((folder / "package.json").read_text(encoding="utf-8"))["dependencies"]["markdownlint-cli2"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return Gate("markdownlint", FAIL, f"cannot read the version in {MARKDOWNLINT_FOLDER}/package.json: {exc!r}")
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        return Gate("markdownlint", FAIL, f"expected one exact version in {MARKDOWNLINT_FOLDER}/package.json")
+    install = f"npm ci --prefix {MARKDOWNLINT_FOLDER} --ignore-scripts"
+    script = folder / "node_modules" / "markdownlint-cli2" / "markdownlint-cli2-bin.mjs"
+    # The development container carries its own copy, on PATH.
+    installed = find_tool("markdownlint-cli2")
+    if script.is_file():
+        command = [node, str(script)]
+    elif installed is not None:
+        command = [installed]
+    else:
+        return Gate("markdownlint", FAIL, f"markdownlint-cli2 is not installed; run {install}")
+    gate = _run("markdownlint", [*command, "--no-globs", *markdown],
+                timeout=600, expected_banner=f"markdownlint-cli2 v{version}")
+    if gate.status == FAIL and gate.detail.startswith("expected markdownlint-cli2 "):
+        gate.detail += f"; run {install}"
     return gate
 
 

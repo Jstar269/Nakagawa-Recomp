@@ -358,7 +358,7 @@ def _provenance(check: bool, base: str | None) -> tuple[str, list[str], str]:
     stale = [
         path
         for path, expected in (
-            # The profile changes only for a test the test-file class rule covers.
+            # The profile changes only for a test or a page a class rule covers.
             (contrib_refresh.POLICY, profile_bytes),
             (contrib_refresh.LEDGER, ledger_bytes),
             (contrib_refresh.EXPORT, export_bytes),

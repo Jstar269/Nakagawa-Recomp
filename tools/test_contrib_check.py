@@ -2030,50 +2030,68 @@ class TestGateStatusVocabulary(unittest.TestCase):
             self.assertEqual(contrib_check.docs_gate([page]).status, contrib_check.PASS)
         run.assert_called_once()
 
-    def test_markdown_uses_the_hosted_pin_offline(self) -> None:
+    def _markdownlint(self, root: Path, version: object) -> Path:
+        folder: Path = root / contrib_check.MARKDOWNLINT_FOLDER
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "package.json").write_text(
+            json.dumps({"dependencies": {"markdownlint-cli2": version}}), encoding="utf-8")
+        return folder / "node_modules" / "markdownlint-cli2" / "markdownlint-cli2-bin.mjs"
+
+    def test_markdown_runs_the_installed_copy_of_the_version_hosted_ci_installs(self) -> None:
+        """Failing-before (#5979): the gate read an npx line in ci.yml, which fetched the packages
+        below markdownlint-cli2 without a hash."""
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(contrib_check, "ROOT", Path(tmp)), \
-                mock.patch.object(contrib_check, "find_tool", return_value="npx"), \
+                mock.patch.object(contrib_check, "find_tool", side_effect=lambda name: name) as find, \
                 mock.patch.object(contrib_check.subprocess, "run") as run:
-            workflow = Path(tmp) / ".github/workflows/ci.yml"
-            workflow.parent.mkdir(parents=True)
-            for version in ("1.2.3", "4.5.6"):
-                package = f"markdownlint-cli2@{version}"
-                workflow.write_text(f"        run: npx --yes {package}\n", encoding="utf-8")
-                run.return_value = _Completed(0, f"markdownlint-cli2 v{version} (markdownlint v1.0.0)\n")
+            script = self._markdownlint(Path(tmp), "1.2.3")
+            run.return_value = _Completed(0, "markdownlint-cli2 v1.2.3 (markdownlint v1.0.0)\n")
+            # The development container has the program on PATH; an installed folder goes first.
+            for command in (["markdownlint-cli2"], ["node", str(script)]):
                 gate = contrib_check.markdown_gate(["docs/a.md", "tools/b.py", "page.mdx"])
-                self.assertEqual(run.call_args.args[0], [
-                    "npx", "--offline", "--no-install", package, "--no-globs", "docs/a.md", "page.mdx",
-                ])
+                self.assertEqual(run.call_args.args[0], [*command, "--no-globs", "docs/a.md", "page.mdx"])
                 self.assertEqual(gate.status, contrib_check.PASS, gate.detail)
+                script.parent.mkdir(parents=True, exist_ok=True)
+                script.write_text("", encoding="utf-8")
 
-            # A different executable on PATH can still return zero. Check the lint run itself.
-            for banner in ("", "markdownlint-cli2 v4.5.60 (markdownlint v1.0.0)\n"):
+            # Another version still returns zero. Check the lint run itself.
+            for banner in ("", "markdownlint-cli2 v1.2.30 (markdownlint v1.0.0)\n"):
                 run.return_value = _Completed(0, banner)
                 gate = contrib_check.markdown_gate(["docs/a.md"])
                 self.assertEqual(gate.status, contrib_check.FAIL)
-                self.assertIn("4.5.6", gate.detail)
-            run.return_value = _Completed(1, stderr="ENOTCACHED")
+                self.assertIn("expected markdownlint-cli2 v1.2.3", gate.detail)
+                self.assertIn("run npm ci --prefix .github/markdownlint", gate.detail)
+            # A finding is not a wrong version.
+            run.return_value = _Completed(1, "markdownlint-cli2 v1.2.3 (markdownlint v1.0.0)\n", "a.md:1 MD001")
             gate = contrib_check.markdown_gate(["docs/a.md"])
             self.assertEqual(gate.status, contrib_check.FAIL)
-            self.assertIn("markdownlint-cli2@4.5.6", gate.detail)
-            self.assertIn("ENOTCACHED", gate.detail)
+            self.assertNotIn("npm ci", gate.detail)
 
-    def test_markdown_refuses_a_missing_or_ambiguous_pin(self) -> None:
+            # Nothing installed: the gate says how, and fetches nothing.
+            script.unlink()
+            run.reset_mock()
+            find.side_effect = lambda name: name if name == "node" else None
+            gate = contrib_check.markdown_gate(["docs/a.md"])
+            self.assertEqual(gate.status, contrib_check.FAIL)
+            self.assertIn("run npm ci --prefix .github/markdownlint", gate.detail)
+            run.assert_not_called()
+
+    def test_markdown_refuses_a_missing_or_inexact_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(contrib_check, "ROOT", Path(tmp)), \
-                mock.patch.object(contrib_check, "find_tool", return_value="npx"), \
+                mock.patch.object(contrib_check, "find_tool", side_effect=lambda name: name), \
                 mock.patch.object(contrib_check, "_run") as run:
-            workflow = Path(tmp) / ".github/workflows/ci.yml"
-            workflow.parent.mkdir(parents=True)
-            for body in (None, "  run: npx --yes markdownlint-cli2@latest\n",
-                         "  run: npx --yes markdownlint-cli2@1.2.3\n" * 2):
-                if body is not None:
-                    workflow.write_text(body, encoding="utf-8")
-                gate = contrib_check.markdown_gate(["docs/a.md"])
-                self.assertEqual(gate.status, contrib_check.FAIL)
-                self.assertIn("ci.yml", gate.detail)
-                run.assert_not_called()
+            package = Path(tmp) / contrib_check.MARKDOWNLINT_FOLDER / "package.json"
+            for version in (None, "latest", "^1.2.3", "1.2", 1, "text", "[]"):
+                with self.subTest(version=version):
+                    if version is not None:
+                        self._markdownlint(Path(tmp), version)
+                    if version in ("text", "[]"):
+                        package.write_text(str(version), encoding="utf-8")
+                    gate = contrib_check.markdown_gate(["docs/a.md"])
+                    self.assertEqual(gate.status, contrib_check.FAIL)
+                    self.assertIn("package.json", gate.detail)
+            run.assert_not_called()
 
     def test_a_runtime_change_runs_the_core_purity_gate(self) -> None:
         gate = contrib_check.purity_gate(["src/rt/hle.c"])
