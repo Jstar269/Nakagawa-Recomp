@@ -2116,7 +2116,8 @@ jobs:
         run: |
           set -euo pipefail
           export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"
-          xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest
+          # -noreset: without it Xvfb resets when a program leaves and may refuse the next one (#6026).
+          xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest
 
       - name: Run host present pacing selftest (links SDL3)
         if: matrix.part == 'player'
@@ -2147,7 +2148,7 @@ jobs:
             echo "lavapipe offers no VK_EXT_fragment_shader_interlock: the interlock legs and their mutants cannot run" >&2
             exit 1
           fi
-          xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 \
+          xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 \
             make CC=gcc gpu-capture-selftest
 
       - name: Run the OpenGL presenter test on Mesa llvmpipe
@@ -2193,7 +2194,7 @@ jobs:
         run: |
           set -euo pipefail
           export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"
-          xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 \
+          xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 \
             make CC=gcc gpu-coherence-selftest vram-view-identity-selftest 2>&1 | tee "$RUNNER_TEMP/gpu-coherence.log"
           if grep -E '^dst-read mutant .*: SKIP' "$RUNNER_TEMP/gpu-coherence.log"; then
             echo "a dst-read mutant skipped on lavapipe: its kill was not proven" >&2
@@ -2217,7 +2218,7 @@ jobs:
         run: |
           set -euo pipefail
           export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"
-          xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 \
+          xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 \
             make CC=gcc gpu-texscale-selftest gpu-texscale-mutant 2>&1 | tee "$RUNNER_TEMP/texscale.log"
           if grep -q '^SKIP gpu-texscale' "$RUNNER_TEMP/texscale.log"; then
             echo "the texture scaling selftest skipped on lavapipe" >&2
@@ -2233,7 +2234,7 @@ jobs:
         run: |
           set -euo pipefail
           export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"
-          xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 \
+          xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 \
             make CC=gcc gpu-ace-selftest gpu-mips-selftest gpu-mips-mutant tex-scale-gate-mutant gpu-coherence-selftest-movie-mutant 2>&1 \
             | tee "$RUNNER_TEMP/gpu-ace-mips.log"
           if grep -q '^SKIP ' "$RUNNER_TEMP/gpu-ace-mips.log"; then
@@ -2250,7 +2251,7 @@ jobs:
         run: |
           set -euo pipefail
           export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"
-          xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11             make CC=gcc -j4 hle-dialog-render-selftest
+          xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11             make CC=gcc -j4 hle-dialog-render-selftest
 
       # The host twin's fourteen mutants (gpu-coherence-twin-mutants) each build their own
       # coherence selftest, so they run nightly; an exit 77 skip fails the step.
@@ -2259,7 +2260,7 @@ jobs:
         run: |
           set -euo pipefail
           export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"
-          xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 \
+          xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 \
             make CC=gcc gpu-coherence-twin-mutants
 
       # FSR 3's eight passes (src/rt/gpu_sdl3vk/fsr3_pass.c) on lavapipe under the validation layer,
@@ -2374,7 +2375,7 @@ jobs:
           set -euo pipefail
           export PYTHON="$(command -v python)"
           export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"
-          xvfb-run -a -s "-screen 0 1280x800x24" \
+          xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
             python -m unittest -v tools.test_homebrew_corpus.CorpusRuntimeSmokeTests.test_gu_cube_runtime_smoke \
             2>&1 | tee "$RUNNER_TEMP/gu-cube-smoke.log"
           grep -Eq '^GU_CUBE_RUNTIME_SMOKE presents=120 ' "$RUNNER_TEMP/gu-cube-smoke.log"
@@ -2391,7 +2392,7 @@ jobs:
           export PYTHON="$(command -v python)"
           export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"
           log="$RUNNER_TEMP/linux-package-route.log"
-          PYTHONPATH=tools xvfb-run -a -s "-screen 0 1280x800x24" \
+          PYTHONPATH=tools xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
             python -m unittest -v \
             test_player_package_route.TestPlayerPackageRoute.test_build_validates_and_launches_through_the_player \
             2>&1 | tee "$log"
@@ -3322,16 +3323,16 @@ jobs:
           # would shrink the number without failing: both fail the step, as in native_tools.
           vulkaninfo --summary | tee "$RUNNER_TEMP/vulkan-summary.txt"
           grep -qi llvmpipe "$RUNNER_TEMP/vulkan-summary.txt"
-          xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest
-          xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 \
+          xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest
+          xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 \
             make CC=gcc gpu-capture-selftest gpu-coherence-selftest vram-view-identity-selftest
-          xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 \
+          xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 \
             make CC=gcc gpu-texscale-selftest 2>&1 | tee "$RUNNER_TEMP/texscale.log"
           if grep -q '^SKIP gpu-texscale' "$RUNNER_TEMP/texscale.log"; then
             echo "the texture scaling selftest skipped on lavapipe" >&2
             exit 1
           fi
-          xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 \
+          xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 \
             make CC=gcc gpu-ace-selftest gpu-mips-selftest 2>&1 | tee build/gpu-ace-mips.log
           if grep -q '^SKIP ' build/gpu-ace-mips.log; then
             echo "the Ace or mip chain selftest skipped on lavapipe" >&2
