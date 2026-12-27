@@ -1,15 +1,15 @@
 # PROVENANCE.md — `tests/fixtures/homebrew_corpus/`
 
-The public PSP homebrew corpus (#2144) lists open-source PSPSDK sample programs for a smoke test without title patches. **No upstream source is copied into this repository.** Three of the programs ship in the PSPDEV release archive that [`assets/upstream/pspdev.lock.json`](../../../assets/upstream/pspdev.lock.json) already pins by SHA-256 (the same pinned download CI uses for the showcase and profile-zero builds), and `corpus.json` names each file by its Git blob ID. A test (`tools/test_homebrew_corpus.py`) recomputes those IDs from an installed PSPDEV, so a toolchain carrying other bytes fails instead of being used.
+The public PSP homebrew corpus (#2144) lists open-source PSPSDK sample programs, and one SDL program of this project's own, for a smoke test without title patches. **No upstream source is copied into this repository.** Three of the programs ship in the PSPDEV release archive that [`assets/upstream/pspdev.lock.json`](../../../assets/upstream/pspdev.lock.json) already pins by SHA-256 (the same pinned download CI uses for the showcase and profile-zero builds), and `corpus.json` names each file by its Git blob ID. A test (`tools/test_homebrew_corpus.py`) recomputes those IDs from an installed PSPDEV, so a toolchain carrying other bytes fails instead of being used.
 
 ## Upstream source
 
 - Project: PSPSDK (the PSPDEV project)
 - Repository: `https://github.com/pspdev/pspsdk`
-- Pin: commit `687501d09733390ad75d855f73d69a0672b93a12` (the commit `assets/upstream/pspdev.lock.json` records for `pspsdk`)
+- Pin: commit `6958d673dc3f52e90c52e8f45ab079ec2941a04a` (the commit `assets/upstream/pspdev.lock.json` records for `pspsdk`)
 - License: BSD-3-Clause. The root `LICENSE` (Git blob `6a7c199bb9063529bbb70c1387122adf88c96c42`) is a 3-clause BSD grant; every sample file carries the header "Licensed under the BSD license, see LICENSE in PSPSDK root for details". The BSD licence is GPL-3.0-or-later compatible (AGENTS.md Section 4). The separately GPL-3.0-only `tools/PrxEncrypter` is not part of the corpus.
-- Delivery: PSPDEV release `v20261101`, asset `pspdev-ubuntu-latest-x86_64.tar.gz`, SHA-256 `5dc9d785a5fd490ee9d5204b90f715efb6c46940ba3944036bbef9c993c17713`, installed under `psp/sdk/samples`.
-- Verification: all nine files below were checked byte-identical to the pinned PSPSDK commit by comparing the Git blob ID of the installed file with the blob ID GitHub reports for `src/samples/...` at that commit (2026-11-08). An installed sample `Makefile` is upstream's `Makefile.sample`.
+- Delivery: PSPDEV release `v20261203`, asset `pspdev-ubuntu-latest-x86_64.tar.gz`, SHA-256 `31a0ce300f9d8551fb0687a6272459216015dbdfabc2ecbfddb1ac4ce1e7d6b0`, installed under `psp/sdk/samples`.
+- Verification: all nine files below were checked byte-identical to the pinned PSPSDK commit by comparing the Git blob ID of the installed file with the blob ID GitHub reports for `src/samples/...` at that commit (2026-12-21). An installed sample `Makefile` is upstream's `Makefile.sample`.
 
 ## Git source `pspsdk-git`
 
@@ -55,6 +55,7 @@ PSPDEV doesn't install the files of these two programs; the second column is whe
 - `audio-polyphonic` (Polyphonic sample by Shine): copyright 2005 Frank Buss.
 - `savedata-utility` (PSPSDK Savedata Sample): copyright 2005 weltall; 2007 InsertWittyName. Its header adds "Based on work by Shine".
 - `utility-osk` (PSP OSK Sample): the file names no author. The root licence's holders are 2005 adresd; 2005 Marcus R. Brown; 2005 James Forshaw; 2005 John Kelley; 2005 Jesper Svennevid.
+- `sdl-rect` (SDL Rectangle): copyright 2026 the Nakagawa Recomp authors, GPL-3.0-or-later. No PSPSDK sample uses SDL, so this one is written here.
 
 ## Project-authored files
 
@@ -62,4 +63,5 @@ PSPDEV doesn't install the files of these two programs; the second column is whe
 | --- | --- |
 | `corpus.json` | project-authored: the selection, pins and expected results |
 | `PROVENANCE.md` | project-authored manifest |
+| `sdl-rect/Makefile`, `sdl-rect/main.c` | project-authored: a program for the public SDL 2 interface. It links the SDL 2 of the installed PSPDEV release; no SDL source or binary is in this repository |
 | `tools/homebrew_corpus.py`, `tools/test_homebrew_corpus.py` | project-authored loader, validator, smoke runner and tests |

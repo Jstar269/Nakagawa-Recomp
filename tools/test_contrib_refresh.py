@@ -23,6 +23,8 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -77,6 +79,8 @@ class TrustedLedgerRepository:
         "exclude_paths": [],
         "include_paths": [POLICY, PATH_A, PATH_B],
     }
+    #: Further published files the seed carries (a subclass names them in its policy too).
+    SEED_FILES: dict[str, bytes] = {}
 
     def __init__(self, tmp: str) -> None:
         self.tmp = Path(tmp)
@@ -113,7 +117,7 @@ class TrustedLedgerRepository:
         # hosted verdict on the tree it stages, and an export generated for a tree without one
         # does not describe the tree that then carries it.
         self._write({POLICY: _canonical(self.POLICY_DOCUMENT), PATH_A: ALPHA, PATH_B: BETA,
-                     LEDGER: b"{}\n", EXPORT: b"{}\n"})
+                     LEDGER: b"{}\n", EXPORT: b"{}\n", **self.SEED_FILES})
         self._commit("seed")
         seed = _git(self.root, "rev-parse", "HEAD").stdout.strip()
         # The committed controls are exactly the authority baseline for this tree,
@@ -202,6 +206,66 @@ class ContribRefreshEqualsRealRefreshTests(unittest.TestCase):
         self.assertEqual(self.fixture.controls(), before)
         self.assertIn(PATH_A, buffer.getvalue())
         self.assertIn("wrote nothing", buffer.getvalue())
+
+
+class ContribRefreshMakeTargetTests(unittest.TestCase):
+    """``make contrib-refresh`` on a branch behind ``origin/main``, the usual state of a pull request (#4536)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.fixture = TrustedLedgerRepository(self._tmp.name)
+        self.root = self.fixture.root
+        _git(self.root, "checkout", "-q", "-b", "topic")
+        self.fixture._write({PATH_B: BETA_EDITED})
+        self.fixture._commit("edit beta on the branch")
+        _git(self.root, "checkout", "-q", "main")
+        self.fixture._write({PATH_A: b"# alpha\n\nmain moved on\n"})
+        self.main_tip = self.fixture._commit("edit alpha on main")
+        _git(self.root, "update-ref", "refs/remotes/origin/main", self.main_tip)
+        _git(self.root, "checkout", "-q", "topic")
+
+    def _target_arguments(self, base: str | None = None) -> list[str]:
+        """The arguments the real target gives the tool, from a dry run of the Makefile."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if not make:
+            self.skipTest("GNU Make is required for the contrib-refresh dry run")
+        env = {name: value for name, value in os.environ.items()
+               if name not in ("CONTRIB_BASE", "CONTRIB_REFRESH_CHECK", "MAKEFLAGS", "MFLAGS")}
+        if base is not None:
+            env["CONTRIB_BASE"] = base
+        proc = subprocess.run(
+            [make, "-n", "--no-print-directory", "contrib-refresh",
+             f"BUILD_ROOT={(Path(self._tmp.name) / 'make-build').as_posix()}"],
+            cwd=contrib_refresh.ROOT, env=env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = [line for line in proc.stdout.splitlines() if "tools/contrib_refresh.py" in line]
+        self.assertEqual(len(lines), 1, proc.stdout)
+        words = shlex.split(lines[0])
+        return words[words.index("tools/contrib_refresh.py") + 1:]
+
+    def _run(self, arguments: list[str]) -> tuple[int, str]:
+        buffer = StringIO()
+        with redirect_stdout(buffer), redirect_stderr(buffer):
+            rc = contrib_refresh.main(["--repo", str(self.root), *arguments])
+        return rc, buffer.getvalue()
+
+    def test_the_target_refreshes_a_branch_behind_origin_main(self) -> None:
+        rc, output = self._run(self._target_arguments())
+        self.assertEqual(rc, 0, output)
+        # Measured from the merge base: the branch's own edit, not the one main made since.
+        self.assertIn(f"claim kept {PATH_B}", output)
+        self.assertNotIn(PATH_A, output)
+
+    def test_a_base_the_caller_sets_must_still_be_an_ancestor(self) -> None:
+        for base in ("origin/main", ""):
+            with self.subTest(base=base):
+                arguments = self._target_arguments(base)
+                self.assertEqual(arguments, ["--base", base])
+                rc, output = self._run(arguments)
+                self.assertEqual(rc, 1, output)
+                self.assertIn("TRUSTED_BASE_", output)
 
 
 class ContribRefreshRefusalTests(unittest.TestCase):
@@ -366,6 +430,105 @@ class ContribRefreshTestFileClassRuleTests(unittest.TestCase):
                     _, _added, removed = contrib_refresh._rule_profile(
                         base, {POLICY: profile, LEDGER: ledger}, Path(scratch))
                 self.assertEqual(removed, expected)
+
+
+INDEX = "docs/README.md"
+INDEX_HEAD = b"# Documentation\n\n| Document | Status | Purpose |\n| --- | --- | --- |\n| `alpha.md` | CURRENT | Alpha |\n"
+
+
+class IndexedLedgerRepository(TrustedLedgerRepository):
+    """The fixture with the page index, ``docs/README.md``, published at the base."""
+
+    POLICY_DOCUMENT = dict(TrustedLedgerRepository.POLICY_DOCUMENT, include_paths=sorted([POLICY, INDEX, PATH_A, PATH_B]))
+    SEED_FILES = {INDEX: INDEX_HEAD}
+
+
+class ContribRefreshDocumentationClassRuleTests(unittest.TestCase):
+    """A contributor publishes a new page the documentation class rule covers with this tool alone (#3275).
+
+    The tool adds the page to the profile and writes its ledger entry, and the result equals
+    what the maintainer's refresh (which replays the hosted verdict) generates from the trusted
+    side with no record and no delta. Failing-before: a new page was ``NEW_PUBLIC_PATH``.
+    """
+
+    PAGE = "docs/WIDGET_GUIDE.md"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.fixture = IndexedLedgerRepository(self._tmp.name)
+        self.root = self.fixture.root
+
+    def _index(self, *paths: str) -> None:
+        """List each page in the index's status table, as tools/lint_docs.py asks, and stage it."""
+        rows = "".join(f"| `{path[len('docs/'):]}` | CURRENT | A page |\n" for path in paths)
+        self.fixture._write({INDEX: INDEX_HEAD + rows.encode("utf-8")})
+        _git(self.root, "add", INDEX)
+
+    def _run(self) -> tuple[int, str]:
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = contrib_refresh.main(["--repo", str(self.root), "--base", self.fixture.base])
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_a_new_page_is_published_as_the_trusted_side_generates_it(self) -> None:
+        self.fixture._write({self.PAGE: test_provenance_ledger.RULE_GOOD_MD})
+        _git(self.root, "add", self.PAGE)
+        self._index(self.PAGE)
+        rc, output = self._run()
+        self.assertEqual(rc, 0, output)
+        self.assertIn("new under the documentation class rule", output)
+        self.assertIn(self.PAGE, json.loads((self.root / POLICY).read_bytes())["include_paths"])
+        candidate_tree = _git(self.root, "write-tree").stdout.strip()
+        reference = provenance_refresh.generate_controls(
+            repo=self.root, base_rev=self.fixture.base, candidate_tree=candidate_tree,
+            trusted_ledger=self.fixture.trusted_ledger, workdir=self.fixture.work / "doc-rule-reference",
+        )
+        self.assertEqual(reference.rule_test_added, (self.PAGE,))
+        self.assertEqual((self.root / LEDGER).read_bytes(), reference.committed_ledger_bytes)
+        self.assertEqual((self.root / EXPORT).read_bytes(), reference.generated_export_bytes)
+        entry = {entry["path"]: entry for entry in json.loads((self.root / LEDGER).read_bytes())["entries"]}[self.PAGE]
+        self.assertEqual(entry["classification"], "reviewed_documentation")
+        self.assertEqual(sorted(_git(self.root, "diff", "--cached", "--name-only").stdout.split()),
+                         sorted([INDEX, LEDGER, POLICY, self.PAGE]))
+
+    def test_a_page_the_rule_refuses_is_still_a_new_public_path(self) -> None:
+        good = test_provenance_ledger.RULE_GOOD_MD
+        cases = {
+            self.PAGE: (good + b"Copyright 2019 Another Project\n", "notice, licence name, origin"),
+            "docs/provenance/WIDGET.md": (good, "the path is not docs/<name>.md"),
+            "docs/WIDGET_CODE.md": (good + b"<script>run()</script>\n", "active HTML element"),
+            "docs/WIDGET_UNLISTED.md": (good, "has no row for the page"),
+        }
+        # Every case but the last has its index row, so each is refused for its own reason.
+        self._index(*[path for path in cases if path != "docs/WIDGET_UNLISTED.md"])
+        for path, (raw, reason) in cases.items():
+            with self.subTest(path=path):
+                self.fixture._write({path: raw})
+                _git(self.root, "add", path)
+                before = (self.root / POLICY).read_bytes()
+                rc, output = self._run()
+                self.assertEqual(rc, 1)
+                self.assertIn("NEW_PUBLIC_PATH", output)
+                self.assertIn("documentation class rule does not cover it", output)
+                self.assertIn(reason, output)
+                self.assertEqual((self.root / POLICY).read_bytes(), before)
+                _git(self.root, "rm", "-q", "--cached", path)
+                (self.root / path).unlink()
+
+    def test_a_deleted_page_is_still_a_removed_public_path(self) -> None:
+        """The rule covers new pages only: removing a published page stays a maintainer decision."""
+        self.fixture._write({self.PAGE: test_provenance_ledger.RULE_GOOD_MD})
+        _git(self.root, "add", self.PAGE)
+        self._index(self.PAGE)
+        self.assertEqual(self._run()[0], 0)
+        added = self.fixture._commit("add a page")
+        _git(self.root, "rm", "-q", self.PAGE)
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = contrib_refresh.main(["--repo", str(self.root), "--base", added])
+        self.assertEqual(rc, 1)
+        self.assertIn("REMOVED_PUBLIC_PATH", out.getvalue() + err.getvalue())
 
 
 class ProvenanceRefreshApplyPolicyRollbackTests(unittest.TestCase):
