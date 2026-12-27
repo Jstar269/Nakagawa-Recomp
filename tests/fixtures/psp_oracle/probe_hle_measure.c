@@ -109,6 +109,17 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CASE_IO_SEEK_EDGES 186
 #define HLE_CASE_IO_OPEN_CELLS 208
 #define HLE_CASE_NICKNAME_LIMIT 164
+#define HLE_CASE_MPEG_LIFECYCLE 260
+#define HLE_CASE_PSMF_PLAYER 261
+#define HLE_CASE_MPEG_YCBCR 262
+#define HLE_CASE_NET_ARGS 230
+#define HLE_CASE_USER_MISC 231
+#define HLE_CASE_UTILITY_ARGS 232
+#define HLE_CASE_IMPOSE_LANGUAGE 233
+#define HLE_CASE_UTILITY_BUSY 234
+#define HLE_CASE_LIBC_POINTERS 236
+#define HLE_CASE_FONT_CALLS 250
+#define HLE_CASE_FONT_FAULTS 251
 
 #if PSP_ORACLE_CASE == HLE_CASE_KERNEL_STATUS
 #define HLE_CAMPAIGN_ID "hle-kernel-status"
@@ -246,10 +257,54 @@ PSP_HEAP_SIZE_KB(64);
 #define HLE_CAMPAIGN_ID "hle-io-open-cells"
 #define HLE_TEST_ID "PSP-HLE-IO-OPEN-001"
 #define HLE_LOG "host0:/hle_io_open_cells_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_FONT_CALLS
+#define HLE_CAMPAIGN_ID "hle-font-calls"
+#define HLE_TEST_ID "PSP-HLE-FONT-CALLS-001"
+#define HLE_LOG "host0:/hle_font_calls_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_FONT_FAULTS
+#define HLE_CAMPAIGN_ID "hle-font-faults"
+#define HLE_TEST_ID "PSP-HLE-FONT-CALLS-002"
+#define HLE_LOG "host0:/hle_font_faults_log.txt"
 #elif PSP_ORACLE_CASE == HLE_CASE_NICKNAME_LIMIT
 #define HLE_CAMPAIGN_ID "hle-nickname-limit"
 #define HLE_TEST_ID "PSP-HLE-NICKNAME-001"
 #define HLE_LOG "host0:/hle_nickname_limit_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE
+#define HLE_CAMPAIGN_ID "hle-mpeg-lifecycle"
+#define HLE_TEST_ID "PSP-HLE-MPEG-LIFECYCLE-001"
+#define HLE_LOG "host0:/hle_mpeg_lifecycle_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER
+#define HLE_CAMPAIGN_ID "hle-psmf-player"
+#define HLE_TEST_ID "PSP-HLE-PSMF-PLAYER-001"
+#define HLE_LOG "host0:/hle_psmf_player_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
+#define HLE_CAMPAIGN_ID "hle-mpeg-ycbcr"
+#define HLE_TEST_ID "PSP-MPEG-YCBCR-001"
+#define HLE_LOG "host0:/hle_mpeg_ycbcr_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_NET_ARGS
+#define HLE_CAMPAIGN_ID "hle-net-args"
+#define HLE_TEST_ID "PSP-HLE-NET-ARGS-001"
+#define HLE_LOG "host0:/hle_net_args_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_USER_MISC
+#define HLE_CAMPAIGN_ID "hle-user-misc"
+#define HLE_TEST_ID "PSP-HLE-USER-MISC-001"
+#define HLE_LOG "host0:/hle_user_misc_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_UTILITY_ARGS
+#define HLE_CAMPAIGN_ID "hle-utility-args"
+#define HLE_TEST_ID "PSP-HLE-UTILITY-ARGS-001"
+#define HLE_LOG "host0:/hle_utility_args_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_IMPOSE_LANGUAGE
+#define HLE_CAMPAIGN_ID "hle-impose-language"
+#define HLE_TEST_ID "PSP-HLE-IMPOSE-LANG-001"
+#define HLE_LOG "host0:/hle_impose_language_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY
+#define HLE_CAMPAIGN_ID "hle-utility-busy"
+#define HLE_TEST_ID "PSP-HLE-UTILITY-BUSY-001"
+#define HLE_LOG "host0:/hle_utility_busy_log.txt"
+#elif PSP_ORACLE_CASE == HLE_CASE_LIBC_POINTERS
+#define HLE_CAMPAIGN_ID "hle-libc-pointers"
+#define HLE_TEST_ID "PSP-HLE-LIBC-PTR-001"
+#define HLE_LOG "host0:/hle_libc_pointers_log.txt"
 #else
 #error probe_hle_measure.c has no family for this PSP_ORACLE_CASE
 #endif
@@ -7918,6 +7973,892 @@ static int hle_run(void)
 #endif /* HLE_CASE_IO_OPEN_CELLS */
 
 /* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_FONT_CALLS || PSP_ORACLE_CASE == HLE_CASE_FONT_FAULTS
+
+/* PSP-HLE-FONT-CALLS-001 and -002 (#6094): the eight sceLibFont calls Hot Shots Tennis makes, asked of
+   a game's font library that the operator loads (ldstart host0:/libfont.prx before the launch, a
+   private input). hle-font-calls (250) asks for return values, error codes, what the library
+   allocates and frees, which bytes the outputs change, the characters a font lacks and images whose
+   buffer is too small. hle-font-faults (251) passed handles and buffers the library may use unchecked.
+   IT HUNG A PSP-3000 UNTIL A POWER CYCLE (2026-12-26) AND NEVER RUNS AGAIN: the Makefile refuses to build it,
+   and its source is here for the record only.
+
+   Every group of rows runs in a thread of its own with a fresh arena. A group that makes no progress
+   for FNT_STALL_US (a fault under PSPLink parks its thread) is recorded: the row it was in as HANG, or
+   as TIMEOUT when it stopped in the calls that prepare the row, the group's other rows as SKIP, and the
+   thread is terminated. After FNT_HANGS_MAX of them, or when the
+   library is not resident, the remaining groups are skipped, so the launch always ends.
+
+   The records hold return codes, sizes, counts, metric numbers and FNV-1a checksums. No byte of a
+   console font, no glyph picture and no name of a font is recorded; pointers are given as offsets into
+   the probe's arena. flash0:/font/ltn0.pgf is read once, read-only, into RAM for
+   sceFontOpenUserMemory. Nothing is written but the host0 log. */
+
+typedef struct FntLibParams {       /* SceFontNewLibParams: eleven words */
+    void *user_data;
+    uint32_t num_fonts;
+    void *cache_data;
+    void *(*alloc_func)(void *data, uint32_t size);
+    void (*free_func)(void *data, void *block);
+    void *open_func;
+    void *close_func;
+    void *read_func;
+    void *seek_func;
+    void *error_func;
+    void *io_finish_func;
+} FntLibParams;
+_Static_assert(sizeof(FntLibParams) == 44u, "SceFontNewLibParams is eleven words");
+
+typedef struct FntImage {           /* the glyph image: 24 bytes */
+    uint32_t format;
+    int32_t x64;
+    int32_t y64;
+    uint16_t width;
+    uint16_t height;
+    uint16_t bytes_per_line;
+    uint16_t pad;
+    uint8_t *buffer;
+} FntImage;
+_Static_assert(sizeof(FntImage) == 24u, "the glyph image is six words");
+
+uint32_t sceFontNewLib(FntLibParams *params, uint32_t *error);
+int sceFontDoneLib(uint32_t lib);
+uint32_t sceFontOpen(uint32_t lib, int index, uint32_t mode, uint32_t *error);
+uint32_t sceFontOpenUserMemory(uint32_t lib, const void *memory, uint32_t size, uint32_t *error);
+int sceFontClose(uint32_t font);
+int sceFontGetFontInfo(uint32_t font, void *info);
+int sceFontGetCharInfo(uint32_t font, uint32_t code, void *info);
+int sceFontGetCharGlyphImage(uint32_t font, uint32_t code, FntImage *image);
+
+#define FNT_FILE "flash0:/font/ltn0.pgf"
+#define FNT_FILE_CAP (128u * 1024u)
+#define FNT_ARENA_BYTES (2u * 1024u * 1024u)
+#define FNT_SIZES 6u                    /* allocation sizes a row can report */
+#define FNT_UNTOUCHED 0xa5a5a5a5u
+#define FNT_NEVER 0xffffffffu
+#define FNT_NOT_RESIDENT 0x8002013au    /* the import has no library behind it */
+#define FNT_STALL_US 3000000u
+#define FNT_POLL_US 50000u
+#define FNT_HANGS_MAX 14u
+#define FNT_WAIT_TIMEOUT 0x800201a8u
+#define FNT_CANVAS 32768u               /* the image buffer lies in the middle of this */
+#define FNT_CANVAS_AT 12288u
+#define FNT_WORDS_MAX 12u
+
+static uint8_t s_fnt_arena[FNT_ARENA_BYTES] __attribute__((aligned(64)));
+static uint8_t s_fnt_file[FNT_FILE_CAP] __attribute__((aligned(64)));
+static uint8_t s_fnt_canvas[FNT_CANVAS] __attribute__((aligned(64)));
+static uint8_t s_fnt_out[512] __attribute__((aligned(64)));
+static uint32_t s_fnt_file_size;
+static uint32_t s_fnt_top;              /* bytes of the arena in use */
+static uint32_t s_fnt_allocs;           /* allocator calls */
+static uint32_t s_fnt_refuse_at;        /* the allocator call to refuse */
+static uint32_t s_fnt_sizes[FNT_SIZES];
+static uint32_t s_fnt_frees;
+static uint32_t s_fnt_freed[FNT_SIZES]; /* arena offsets, in the order they were freed */
+static volatile uint32_t s_fnt_progress;
+static volatile int s_fnt_finished;
+static int s_fnt_no_library;
+
+static void *fnt_alloc(void *data, uint32_t size)
+{
+    (void)data;
+    const uint32_t call = s_fnt_allocs++;
+    if (call < FNT_SIZES) s_fnt_sizes[call] = size;
+    if (call == s_fnt_refuse_at || size > FNT_ARENA_BYTES || FNT_ARENA_BYTES - s_fnt_top < size + 64u) return NULL;
+    void *block = s_fnt_arena + s_fnt_top;
+    s_fnt_top += (size + 63u) & ~63u;
+    return block;
+}
+
+static uint32_t fnt_offset(uint32_t address)
+{
+    const uint32_t base = (uint32_t)(uintptr_t)s_fnt_arena;
+    if (address == 0u) return FNT_NEVER;
+    return address >= base && address - base < FNT_ARENA_BYTES ? address - base : address;
+}
+
+/* The block stays as it is, so a closed handle still points at the bytes it had. */
+static void fnt_free(void *data, void *block)
+{
+    (void)data;
+    if (s_fnt_frees < FNT_SIZES) s_fnt_freed[s_fnt_frees] = fnt_offset((uint32_t)(uintptr_t)block);
+    s_fnt_frees++;
+}
+
+static void fnt_reset(void)
+{
+    memset(s_fnt_arena, 0, sizeof(s_fnt_arena));
+    s_fnt_top = 0u;
+    s_fnt_allocs = 0u;
+    s_fnt_frees = 0u;
+    s_fnt_refuse_at = FNT_NEVER;
+    for (unsigned i = 0; i < FNT_SIZES; i++) s_fnt_sizes[i] = s_fnt_freed[i] = FNT_NEVER;
+}
+
+/* Counting starts again, the arena stays. */
+static void fnt_recount(void)
+{
+    s_fnt_allocs = 0u;
+    s_fnt_frees = 0u;
+    s_fnt_refuse_at = FNT_NEVER;
+    for (unsigned i = 0; i < FNT_SIZES; i++) s_fnt_sizes[i] = s_fnt_freed[i] = FNT_NEVER;
+}
+
+static uint32_t fnt_newlib(uint32_t fonts, uint32_t *error)
+{
+    static FntLibParams params;
+    memset(&params, 0, sizeof(params));
+    params.num_fonts = fonts;
+    params.alloc_func = fnt_alloc;
+    params.free_func = fnt_free;
+    *error = FNT_UNTOUCHED;
+    const uint32_t lib = sceFontNewLib(&params, error);
+    if (lib == FNT_NOT_RESIDENT) s_fnt_no_library = 1;
+    return s_fnt_no_library ? 0u : lib;
+}
+
+static uint32_t fnt_open(uint32_t lib, int index, uint32_t mode, uint32_t *error)
+{
+    *error = FNT_UNTOUCHED;
+    return sceFontOpen(lib, index, mode, error);
+}
+
+static uint32_t fnt_open_memory(uint32_t lib, uint32_t *error)
+{
+    *error = FNT_UNTOUCHED;
+    return sceFontOpenUserMemory(lib, s_fnt_file, s_fnt_file_size, error);
+}
+
+static uint32_t fnt_hash(const uint8_t *bytes, uint32_t count)
+{
+    uint32_t hash = 0x811c9dc5u;
+    for (uint32_t i = 0; i < count; i++) hash = (hash ^ bytes[i]) * 0x01000193u;
+    return hash;
+}
+
+/* One past the last byte of s_fnt_out that is no longer the 0xa5 it was filled with. */
+static uint32_t fnt_touched(void)
+{
+    uint32_t end = sizeof(s_fnt_out);
+    while (end > 0u && s_fnt_out[end - 1u] == 0xa5u) end--;
+    return end;
+}
+
+static uint32_t fnt_out_word(uint32_t offset)
+{
+    uint32_t word;
+    memcpy(&word, s_fnt_out + offset, sizeof(word));
+    return word;
+}
+
+/* ---- the rows ---- */
+
+typedef struct FntRow {
+    const char *name;
+    uint32_t words;
+} FntRow;
+
+typedef struct FntGroup {
+    void (*run)(void);
+    const FntRow *rows;
+    uint32_t count;
+} FntGroup;
+
+static const FntRow *s_fnt_rows;    /* the running group's */
+static uint32_t s_fnt_row_count;
+static volatile uint32_t s_fnt_row; /* the row the next record is for */
+static volatile int s_fnt_begun;    /* its call has started */
+
+/* Names the row that is about to run, durably. */
+static void fnt_begin(void)
+{
+    if (s_fnt_row < s_fnt_row_count) hle_step(s_fnt_rows[s_fnt_row].name);
+    s_fnt_begun = 1;
+    s_fnt_progress++;
+}
+
+static void fnt_end_as(const char *status, uint32_t result, const uint32_t *words)
+{
+    if (s_fnt_row >= s_fnt_row_count) return;
+    hle_record(s_fnt_rows[s_fnt_row].name, status, result, words, s_fnt_rows[s_fnt_row].words);
+    s_fnt_row++;
+    s_fnt_begun = 0;
+    s_fnt_progress++;
+}
+
+static void fnt_end(uint32_t result, const uint32_t *words)
+{
+    fnt_end_as("PASS", result, words);
+}
+
+/* What an open says, 9 words: the handle's offset, the error word, the allocator calls, then the first
+   five sizes, and the calls that freed something. */
+#define FNT_OPEN_WORDS 9u
+static void fnt_end_open(uint32_t handle, uint32_t error)
+{
+    uint32_t w[FNT_OPEN_WORDS];
+    w[0] = fnt_offset(handle);
+    w[1] = error;
+    w[2] = s_fnt_allocs;
+    for (unsigned i = 0; i < 5u; i++) w[3u + i] = s_fnt_sizes[i];
+    w[8] = s_fnt_frees;
+    fnt_end(handle != 0u, w);
+}
+
+/* What a call that only returns a code says, 1 + 5 words: the code, the calls that freed something and
+   the first four offsets. */
+#define FNT_CODE_WORDS 6u
+static void fnt_end_code(int code)
+{
+    uint32_t w[FNT_CODE_WORDS];
+    w[0] = (uint32_t)code;
+    w[1] = s_fnt_frees;
+    for (unsigned i = 0; i < 4u; i++) w[2u + i] = s_fnt_freed[i];
+    fnt_end((uint32_t)code, w);
+}
+
+/* sceFontGetFontInfo, 9 words: the code, one past the last changed byte, a checksum of the bytes up to
+   there, then the largest width and height (one word), the character map's length, the shadow map's
+   length, the style's first number, and the words at 0 and 4. */
+#define FNT_INFO_WORDS 9u
+static void fnt_info_row(uint32_t font)
+{
+    uint32_t w[FNT_INFO_WORDS];
+    memset(s_fnt_out, 0xa5, sizeof(s_fnt_out));
+    fnt_begin();
+    w[0] = (uint32_t)sceFontGetFontInfo(font, s_fnt_out);
+    w[1] = fnt_touched();
+    w[2] = fnt_hash(s_fnt_out, w[1]);
+    w[3] = fnt_out_word(0x58u);
+    w[4] = fnt_out_word(0x5cu);
+    w[5] = fnt_out_word(0x60u);
+    w[6] = fnt_out_word(0x64u);
+    w[7] = fnt_out_word(0u);
+    w[8] = fnt_out_word(4u);
+    fnt_end(w[0], w);
+}
+
+/* sceFontGetCharInfo, 9 words: the code, one past the last changed byte, a checksum, the bitmap's width,
+   height, left and top, and the 26.6 words at 0x10 and 0x30. */
+#define FNT_CHAR_WORDS 9u
+static void fnt_char_row(uint32_t font, uint32_t character)
+{
+    uint32_t w[FNT_CHAR_WORDS];
+    memset(s_fnt_out, 0xa5, sizeof(s_fnt_out));
+    fnt_begin();
+    w[0] = (uint32_t)sceFontGetCharInfo(font, character, s_fnt_out);
+    w[1] = fnt_touched();
+    w[2] = fnt_hash(s_fnt_out, w[1]);
+    for (unsigned i = 0; i < 5u; i++) w[3u + i] = fnt_out_word(i * 4u);
+    w[8] = fnt_out_word(0x30u);
+    fnt_end(w[0], w);
+}
+
+typedef struct FntDraw {
+    uint32_t character;
+    uint32_t format;
+    int32_t x64;
+    int32_t y64;
+    uint16_t width;
+    uint16_t height;
+    uint16_t bytes_per_line;
+    uint8_t fill;
+} FntDraw;
+
+/* sceFontGetCharGlyphImage into the middle of the canvas, 10 words: the code; how many bytes changed
+   inside the rows the image names and how many outside them; the first and the last changed offset from
+   the buffer (signed); the sum of the changed bytes and a checksum of the named rows; whether the image
+   structure itself changed; and the allocator calls and the frees it made. */
+#define FNT_IMAGE_WORDS 10u
+static void fnt_image_row(uint32_t font, const FntDraw *d)
+{
+    uint32_t w[FNT_IMAGE_WORDS];
+    FntImage image, before;
+    memset(&image, 0, sizeof(image));
+    memset(s_fnt_canvas, d->fill, sizeof(s_fnt_canvas));
+    image.format = d->format;
+    image.x64 = d->x64;
+    image.y64 = d->y64;
+    image.width = d->width;
+    image.height = d->height;
+    image.bytes_per_line = d->bytes_per_line;
+    image.buffer = s_fnt_canvas + FNT_CANVAS_AT;
+    before = image;
+    fnt_recount();
+    fnt_begin();
+    w[0] = (uint32_t)sceFontGetCharGlyphImage(font, d->character, &image);
+    w[1] = w[2] = w[5] = 0u;
+    w[3] = w[4] = FNT_NEVER;
+    const uint32_t named = (uint32_t)d->height * d->bytes_per_line;
+    for (uint32_t i = 0; i < FNT_CANVAS; i++) {
+        if (s_fnt_canvas[i] == d->fill) continue;
+        const uint32_t at = i - FNT_CANVAS_AT;
+        if (i >= FNT_CANVAS_AT && at < named) w[1]++;
+        else w[2]++;
+        if (w[3] == FNT_NEVER) w[3] = at;
+        w[4] = at;
+        w[5] += s_fnt_canvas[i];
+    }
+    w[6] = fnt_hash(s_fnt_canvas + FNT_CANVAS_AT, named);
+    w[7] = memcmp(&image, &before, sizeof(image)) != 0;
+    w[8] = s_fnt_allocs;
+    w[9] = s_fnt_frees;
+    fnt_end(w[0], w);
+}
+
+/* A library for four fonts with the font from memory open: the fixture most groups start with. */
+static uint32_t s_fnt_lib, s_fnt_font;
+static int fnt_fixture(void)
+{
+    uint32_t error;
+    fnt_reset();
+    s_fnt_lib = fnt_newlib(4u, &error);
+    s_fnt_font = s_fnt_lib && s_fnt_file_size ? fnt_open_memory(s_fnt_lib, &error) : 0u;
+    fnt_recount();
+    return s_fnt_font != 0u;
+}
+
+#if PSP_ORACLE_CASE == HLE_CASE_FONT_CALLS
+
+/* sceFontNewLib for a number of fonts, then sceFontDoneLib on it. */
+static const FntRow k_fnt_newlib_rows[] = {
+    {"font-newlib-1", FNT_OPEN_WORDS}, {"font-donelib-1", FNT_CODE_WORDS},
+    {"font-newlib-4", FNT_OPEN_WORDS}, {"font-donelib-4", FNT_CODE_WORDS},
+    {"font-newlib-9", FNT_OPEN_WORDS}, {"font-donelib-9", FNT_CODE_WORDS},
+    {"font-newlib-10", FNT_OPEN_WORDS}, {"font-donelib-10", FNT_CODE_WORDS},
+    {"font-newlib-0", FNT_OPEN_WORDS}, {"font-donelib-0", FNT_CODE_WORDS},
+    {"font-newlib-refused", FNT_OPEN_WORDS},
+};
+static void fnt_newlib_group(void)
+{
+    static const uint32_t counts[5] = {1u, 4u, 9u, 10u, 0u};
+    uint32_t error;
+    for (unsigned i = 0; i < 5u; i++) {
+        fnt_reset();
+        fnt_begin();
+        const uint32_t lib = fnt_newlib(counts[i], &error);
+        fnt_end_open(lib, error);
+        if (!lib) {
+            const uint32_t none[FNT_CODE_WORDS] = {0u};
+            fnt_end_as("SKIP", 0u, none);
+            if (s_fnt_no_library) return;
+            continue;
+        }
+        fnt_recount();
+        fnt_begin();
+        fnt_end_code(sceFontDoneLib(lib));
+    }
+    fnt_reset();
+    s_fnt_refuse_at = 0u;
+    fnt_begin();
+    const uint32_t lib = fnt_newlib(4u, &error);
+    fnt_end_open(lib, error);
+}
+
+/* sceFontOpen by index: modes, the same font again, limits. */
+static const FntRow k_fnt_open_rows[] = {
+    {"font-open-index1-mode1", FNT_OPEN_WORDS}, {"font-open-index1-again", FNT_OPEN_WORDS},
+    {"font-open-index1-mode0", FNT_OPEN_WORDS}, {"font-open-index2", FNT_OPEN_WORDS},
+    {"font-open-index18", FNT_OPEN_WORDS}, {"font-open-index-minus1", FNT_OPEN_WORDS},
+    {"font-close-index1", FNT_CODE_WORDS}, {"font-close-index1-again", FNT_CODE_WORDS},
+    {"font-info-after-closes", FNT_INFO_WORDS}, {"font-info-index2", FNT_INFO_WORDS},
+    {"font-donelib-open-fonts", FNT_CODE_WORDS},
+};
+static void fnt_open_row(uint32_t lib, int index, uint32_t mode, uint32_t *font)
+{
+    uint32_t error;
+    fnt_recount();
+    fnt_begin();
+    *font = fnt_open(lib, index, mode, &error);
+    fnt_end_open(*font, error);
+}
+static void fnt_open_group(void)
+{
+    uint32_t error, first, again, second, none;
+    fnt_reset();
+    const uint32_t lib = fnt_newlib(4u, &error);
+    if (!lib) return;
+    fnt_open_row(lib, 1, 1u, &first);
+    fnt_open_row(lib, 1, 1u, &again);
+    fnt_open_row(lib, 1, 0u, &none);
+    fnt_open_row(lib, 2, 1u, &second);
+    fnt_open_row(lib, 18, 1u, &none);
+    fnt_open_row(lib, -1, 1u, &none);
+    if (!first || !again) return;
+    fnt_recount();
+    fnt_begin();
+    fnt_end_code(sceFontClose(first));
+    fnt_recount();
+    fnt_begin();
+    fnt_end_code(sceFontClose(again));
+    /* One open of index 1 is left when mode 0 answered the same handle, none when it did not. */
+    fnt_info_row(first);
+    if (!second) return;
+    fnt_info_row(second);
+    fnt_recount();
+    fnt_begin();
+    fnt_end_code(sceFontDoneLib(lib));
+}
+
+/* The library's number of fonts: how many opens one library answers. */
+static const FntRow k_fnt_limit_rows[] = {
+    {"font-limit1-open1", FNT_OPEN_WORDS}, {"font-limit1-open2", FNT_OPEN_WORDS},
+    {"font-limit1-memory", FNT_OPEN_WORDS}, {"font-limit1-after-close", FNT_OPEN_WORDS},
+    {"font-limit2-memory1", FNT_OPEN_WORDS}, {"font-limit2-memory2", FNT_OPEN_WORDS},
+    {"font-limit2-memory3", FNT_OPEN_WORDS}, {"font-limit9-same1", 10u},
+};
+static void fnt_limit_group(void)
+{
+    uint32_t error, font, other, w[10];
+    fnt_reset();
+    uint32_t lib = fnt_newlib(1u, &error);
+    if (!lib) return;
+    fnt_open_row(lib, 1, 1u, &font);
+    fnt_open_row(lib, 2, 1u, &other);
+    fnt_recount();
+    fnt_begin();
+    other = fnt_open_memory(lib, &error);
+    fnt_end_open(other, error);
+    if (font) (void)sceFontClose(font);
+    fnt_open_row(lib, 2, 1u, &other);
+    fnt_reset();
+    lib = fnt_newlib(2u, &error);
+    if (!lib) return;
+    for (unsigned i = 0; i < 3u; i++) {
+        fnt_recount();
+        fnt_begin();
+        font = fnt_open_memory(lib, &error);
+        fnt_end_open(font, error);
+    }
+    /* One font of a nine-font library opened ten times: each open's error, or 1 when it answered the
+       first handle and 2 when it answered another one. */
+    fnt_reset();
+    lib = fnt_newlib(9u, &error);
+    if (!lib) return;
+    fnt_begin();
+    font = 0u;
+    for (unsigned i = 0; i < 10u; i++) {
+        other = fnt_open(lib, 1, 1u, &error);
+        if (i == 0u) font = other;
+        w[i] = other == 0u ? error : other == font ? 1u : 2u;
+        s_fnt_progress++;
+    }
+    fnt_end(w[9], w);
+}
+
+/* An allocator that refuses the first or the second request of an open. */
+static const FntRow k_fnt_refused_rows[] = {
+    {"font-open-refused-0", FNT_OPEN_WORDS}, {"font-open-refused-1", FNT_OPEN_WORDS},
+    {"font-open-after-refusal", FNT_OPEN_WORDS}, {"font-memory-refused-0", FNT_OPEN_WORDS},
+};
+static void fnt_refused_group(void)
+{
+    uint32_t error, font;
+    fnt_reset();
+    const uint32_t lib = fnt_newlib(4u, &error);
+    if (!lib) return;
+    for (unsigned i = 0; i < 2u; i++) {
+        fnt_recount();
+        s_fnt_refuse_at = i;
+        fnt_begin();
+        font = fnt_open(lib, 1, 1u, &error);
+        fnt_end_open(font, error);
+    }
+    fnt_open_row(lib, 1, 1u, &font);
+    fnt_recount();
+    s_fnt_refuse_at = 0u;
+    fnt_begin();
+    font = fnt_open_memory(lib, &error);
+    fnt_end_open(font, error);
+}
+
+/* The font from memory: info, characters it has and lacks. */
+static const FntRow k_fnt_char_rows[] = {
+    {"font-memory-open", FNT_OPEN_WORDS}, {"font-memory-info", FNT_INFO_WORDS},
+    {"font-char-0041", FNT_CHAR_WORDS}, {"font-char-0067", FNT_CHAR_WORDS},
+    {"font-char-0020", FNT_CHAR_WORDS}, {"font-char-005f", FNT_CHAR_WORDS},
+    {"font-char-0000", FNT_CHAR_WORDS}, {"font-char-0001", FNT_CHAR_WORDS},
+    {"font-char-000a", FNT_CHAR_WORDS}, {"font-char-3042", FNT_CHAR_WORDS},
+    {"font-char-ffff", FNT_CHAR_WORDS}, {"font-char-10041", FNT_CHAR_WORDS},
+    {"font-char-ffff0041", FNT_CHAR_WORDS},
+};
+static void fnt_char_group(void)
+{
+    static const uint32_t characters[11] = {0x41u, 0x67u, 0x20u, 0x5fu, 0u, 1u, 0xau, 0x3042u, 0xffffu,
+                                            0x10041u, 0xffff0041u};
+    uint32_t error;
+    fnt_reset();
+    const uint32_t lib = fnt_newlib(4u, &error);
+    if (!lib || !s_fnt_file_size) return;
+    fnt_recount();
+    fnt_begin();
+    const uint32_t font = fnt_open_memory(lib, &error);
+    fnt_end_open(font, error);
+    if (!font) return;
+    fnt_info_row(font);
+    for (unsigned i = 0; i < 11u; i++) fnt_char_row(font, characters[i]);
+    (void)sceFontClose(font);
+    (void)sceFontDoneLib(lib);
+}
+
+/* Glyph images: the five formats, then buffers that are too small, places partly or wholly outside,
+   missing characters, and what happens to bytes that were not 0. */
+static const FntRow k_fnt_image_rows[] = {
+    {"font-image-4", FNT_IMAGE_WORDS}, {"font-image-4-reversed", FNT_IMAGE_WORDS},
+    {"font-image-8", FNT_IMAGE_WORDS}, {"font-image-24", FNT_IMAGE_WORDS},
+    {"font-image-32", FNT_IMAGE_WORDS}, {"font-image-again", FNT_IMAGE_WORDS},
+    {"font-image-filled", FNT_IMAGE_WORDS}, {"font-image-half-x", FNT_IMAGE_WORDS},
+    {"font-image-half-y", FNT_IMAGE_WORDS}, {"font-image-narrow", FNT_IMAGE_WORDS},
+    {"font-image-low", FNT_IMAGE_WORDS}, {"font-image-one-pixel", FNT_IMAGE_WORDS},
+    {"font-image-short-line", FNT_IMAGE_WORDS}, {"font-image-width-0", FNT_IMAGE_WORDS},
+    {"font-image-height-0", FNT_IMAGE_WORDS}, {"font-image-line-0", FNT_IMAGE_WORDS},
+    {"font-image-right-edge", FNT_IMAGE_WORDS}, {"font-image-bottom-edge", FNT_IMAGE_WORDS},
+    {"font-image-left-of", FNT_IMAGE_WORDS}, {"font-image-above", FNT_IMAGE_WORDS},
+    {"font-image-outside-right", FNT_IMAGE_WORDS}, {"font-image-outside-left", FNT_IMAGE_WORDS},
+    {"font-image-space", FNT_IMAGE_WORDS}, {"font-image-005f", FNT_IMAGE_WORDS},
+    {"font-image-ffff", FNT_IMAGE_WORDS}, {"font-image-3042", FNT_IMAGE_WORDS},
+    {"font-image-10041", FNT_IMAGE_WORDS},
+};
+static void fnt_image_group(void)
+{
+    static const FntDraw draws[27] = {
+        {0x41u, 0u, 8 * 64, 8 * 64, 48, 48, 24, 0},
+        {0x41u, 1u, 8 * 64, 8 * 64, 48, 48, 24, 0},
+        {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x41u, 3u, 8 * 64, 8 * 64, 48, 48, 144, 0},
+        {0x41u, 4u, 8 * 64, 8 * 64, 48, 48, 192, 0},
+        {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0x5a},
+        {0x41u, 2u, 8 * 64 + 32, 8 * 64, 48, 48, 48, 0},
+        {0x41u, 2u, 8 * 64, 8 * 64 + 32, 48, 48, 48, 0},
+        {0x41u, 2u, 0, 0, 4, 48, 48, 0},
+        {0x41u, 2u, 0, 0, 48, 4, 48, 0},
+        {0x41u, 2u, 0, 0, 1, 1, 48, 0},
+        {0x41u, 2u, 0, 0, 48, 48, 4, 0},
+        {0x41u, 2u, 0, 0, 0, 48, 48, 0},
+        {0x41u, 2u, 0, 0, 48, 0, 48, 0},
+        {0x41u, 2u, 0, 0, 48, 48, 0, 0},
+        {0x41u, 2u, 44 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x41u, 2u, 8 * 64, 44 * 64, 48, 48, 48, 0},
+        {0x41u, 2u, -4 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x41u, 2u, 8 * 64, -4 * 64, 48, 48, 48, 0},
+        {0x41u, 2u, 60 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x41u, 2u, -40 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x20u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x5fu, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0},
+        {0xffffu, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x3042u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0},
+        {0x10041u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0},
+    };
+    if (!fnt_fixture()) return;
+    for (unsigned i = 0; i < 27u; i++) fnt_image_row(s_fnt_font, &draws[i]);
+    (void)sceFontClose(s_fnt_font);
+    (void)sceFontDoneLib(s_fnt_lib);
+}
+
+/* NULL handles, each in a thread of its own: the ordinary wrong argument. */
+static const FntRow k_fnt_null_close_rows[] = {{"font-null-close", FNT_CODE_WORDS}};
+static void fnt_null_close_group(void)
+{
+    if (!fnt_fixture()) return;
+    fnt_begin();
+    fnt_end_code(sceFontClose(0u));
+}
+static const FntRow k_fnt_null_info_rows[] = {{"font-null-info", FNT_INFO_WORDS}};
+static void fnt_null_info_group(void)
+{
+    if (fnt_fixture()) fnt_info_row(0u);
+}
+static const FntRow k_fnt_null_char_rows[] = {{"font-null-char", FNT_CHAR_WORDS}};
+static void fnt_null_char_group(void)
+{
+    if (fnt_fixture()) fnt_char_row(0u, 0x41u);
+}
+static const FntRow k_fnt_null_image_rows[] = {{"font-null-image", FNT_IMAGE_WORDS}};
+static void fnt_null_image_group(void)
+{
+    static const FntDraw draw = {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0};
+    if (fnt_fixture()) fnt_image_row(0u, &draw);
+}
+/* A closed font whose memory still holds what it held. */
+static const FntRow k_fnt_closed_rows[] = {
+    {"font-closed-close", FNT_CODE_WORDS}, {"font-closed-info", FNT_INFO_WORDS},
+    {"font-closed-char", FNT_CHAR_WORDS}, {"font-closed-image", FNT_IMAGE_WORDS},
+    {"font-closed-close-again", FNT_CODE_WORDS},
+};
+static void fnt_closed_group(void)
+{
+    static const FntDraw draw = {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0};
+    if (!fnt_fixture()) return;
+    fnt_begin();
+    fnt_end_code(sceFontClose(s_fnt_font));
+    fnt_info_row(s_fnt_font);
+    fnt_char_row(s_fnt_font, 0x41u);
+    fnt_image_row(s_fnt_font, &draw);
+    fnt_recount();
+    fnt_begin();
+    fnt_end_code(sceFontClose(s_fnt_font));
+}
+/* A library finished with a font open. No call is made on a library that is NULL, finished or not a
+   library: sceFontOpenUserMemory with a font as the library stopped every user thread of a PSP-3000, the
+   stronger guard thread included, until a power cycle (hle-font-faults, 2026-12-26, boot 408). */
+static const FntRow k_fnt_done_rows[] = {{"font-done-with-font", FNT_CODE_WORDS}};
+static void fnt_done_group(void)
+{
+    if (!fnt_fixture()) return;
+    fnt_begin();
+    fnt_end_code(sceFontDoneLib(s_fnt_lib));
+}
+
+#define FNT_GROUP(name) {fnt_##name##_group, k_fnt_##name##_rows, sizeof(k_fnt_##name##_rows) / sizeof(k_fnt_##name##_rows[0])}
+static const FntGroup k_fnt_groups[] = {
+    FNT_GROUP(newlib), FNT_GROUP(char), FNT_GROUP(image), FNT_GROUP(open), FNT_GROUP(limit),
+    FNT_GROUP(refused), FNT_GROUP(done), FNT_GROUP(null_close), FNT_GROUP(null_info),
+    FNT_GROUP(null_char), FNT_GROUP(null_image), FNT_GROUP(closed),
+};
+
+#else /* HLE_CASE_FONT_FAULTS */
+
+/* One cell a group, so a fault costs only its own row. sceLibFont is a user-mode library, so a bad pointer
+   here faults the cell's own user thread; no kernel call is given one. That was not enough for a wrong library:
+   the cell after the last one below stopped the whole program (see fnt_done_group in hle-font-calls), so it
+   and the four of its kind behind it are gone. */
+
+enum { FNT_DO_CLOSE, FNT_DO_INFO, FNT_DO_CHAR, FNT_DO_IMAGE, FNT_DO_OPEN,
+       FNT_DO_MEMORY_SIZE, FNT_DO_IMAGE_BAD, FNT_DO_NULL_OUT, FNT_DO_NEWLIB };
+enum { FNT_THE_LIB, FNT_THE_FONT, FNT_ZEROS, FNT_CLEARED_FONT };
+enum { FNT_FORMAT_5, FNT_FORMAT_BIG, FNT_NO_BUFFER };
+
+typedef struct FntCell {
+    FntRow row;
+    int call;
+    int what;
+} FntCell;
+
+static const FntCell k_fnt_cells[] = {
+    {{"font-newlib-no-free", FNT_OPEN_WORDS}, FNT_DO_NEWLIB, 0},
+    {{"font-image-format-5", FNT_IMAGE_WORDS}, FNT_DO_IMAGE_BAD, FNT_FORMAT_5},
+    {{"font-image-format-ff", FNT_IMAGE_WORDS}, FNT_DO_IMAGE_BAD, FNT_FORMAT_BIG},
+    {{"font-memory-size-0", FNT_OPEN_WORDS}, FNT_DO_MEMORY_SIZE, 0},
+    {{"font-memory-size-16", FNT_OPEN_WORDS}, FNT_DO_MEMORY_SIZE, 16},
+    {{"font-memory-half", FNT_OPEN_WORDS}, FNT_DO_MEMORY_SIZE, -2},
+    {{"font-memory-null", FNT_OPEN_WORDS}, FNT_DO_MEMORY_SIZE, -1},
+    {{"font-memory-zeros", FNT_OPEN_WORDS}, FNT_DO_MEMORY_SIZE, -3},
+    {{"font-char-null-out", FNT_CODE_WORDS}, FNT_DO_NULL_OUT, FNT_DO_CHAR},
+    {{"font-info-null-out", FNT_CODE_WORDS}, FNT_DO_NULL_OUT, FNT_DO_INFO},
+    {{"font-image-null", FNT_CODE_WORDS}, FNT_DO_NULL_OUT, FNT_DO_IMAGE},
+    {{"font-image-no-buffer", FNT_IMAGE_WORDS}, FNT_DO_IMAGE_BAD, FNT_NO_BUFFER},
+    {{"font-cleared-info", FNT_INFO_WORDS}, FNT_DO_INFO, FNT_CLEARED_FONT},
+    {{"font-cleared-char", FNT_CHAR_WORDS}, FNT_DO_CHAR, FNT_CLEARED_FONT},
+    {{"font-cleared-image", FNT_IMAGE_WORDS}, FNT_DO_IMAGE, FNT_CLEARED_FONT},
+    {{"font-cleared-close", FNT_CODE_WORDS}, FNT_DO_CLOSE, FNT_CLEARED_FONT},
+    {{"font-zeros-info", FNT_INFO_WORDS}, FNT_DO_INFO, FNT_ZEROS},
+    {{"font-zeros-char", FNT_CHAR_WORDS}, FNT_DO_CHAR, FNT_ZEROS},
+    {{"font-zeros-close", FNT_CODE_WORDS}, FNT_DO_CLOSE, FNT_ZEROS},
+    {{"font-lib-as-font-info", FNT_INFO_WORDS}, FNT_DO_INFO, FNT_THE_LIB},
+    {{"font-lib-as-font-char", FNT_CHAR_WORDS}, FNT_DO_CHAR, FNT_THE_LIB},
+    {{"font-lib-as-font-image", FNT_IMAGE_WORDS}, FNT_DO_IMAGE, FNT_THE_LIB},
+    {{"font-lib-as-font-close", FNT_CODE_WORDS}, FNT_DO_CLOSE, FNT_THE_LIB},
+    {{"font-font-as-lib-open", FNT_OPEN_WORDS}, FNT_DO_OPEN, FNT_THE_FONT},
+};
+#define FNT_CELLS (sizeof(k_fnt_cells) / sizeof(k_fnt_cells[0]))
+static const FntCell *s_fnt_cell;
+static uint8_t s_fnt_zero[4096] __attribute__((aligned(64)));
+
+/* A library whose user gives no function to free with. */
+static void fnt_cell_newlib(void)
+{
+    static FntLibParams params;
+    uint32_t error = FNT_UNTOUCHED;
+    fnt_reset();
+    memset(&params, 0, sizeof(params));
+    params.num_fonts = 4u;
+    params.alloc_func = fnt_alloc;
+    fnt_begin();
+    const uint32_t lib = sceFontNewLib(&params, &error);
+    if (lib == FNT_NOT_RESIDENT) s_fnt_no_library = 1;
+    fnt_end_open(lib, error);
+}
+
+/* Bytes of a size: the whole font's first `size`, half of it (-2), none at a NULL address (-1), or
+   4 KB of zeros (-3). */
+static void fnt_cell_memory(int size)
+{
+    uint32_t error = FNT_UNTOUCHED;
+    const void *memory = size == -1 ? NULL : size == -3 ? s_fnt_zero : s_fnt_file;
+    const uint32_t bytes = size == -1 ? 0u : size == -2 ? s_fnt_file_size / 2u
+                         : size == -3 ? sizeof(s_fnt_zero) : (uint32_t)size;
+    fnt_recount();
+    fnt_begin();
+    const uint32_t font = sceFontOpenUserMemory(s_fnt_lib, memory, bytes, &error);
+    fnt_end_open(font, error);
+}
+
+static void fnt_cell_null_out(int call)
+{
+    fnt_recount();
+    fnt_begin();
+    fnt_end_code(call == FNT_DO_CHAR ? sceFontGetCharInfo(s_fnt_font, 0x41u, NULL)
+               : call == FNT_DO_INFO ? sceFontGetFontInfo(s_fnt_font, NULL)
+                                     : sceFontGetCharGlyphImage(s_fnt_font, 0x41u, NULL));
+}
+
+/* The image row with a format the library does not list, or with no buffer at all: 10 words as
+   fnt_image_row's, the canvas counted the same way. */
+static void fnt_cell_image(int bad)
+{
+    uint32_t w[FNT_IMAGE_WORDS];
+    FntImage image;
+    memset(w, 0, sizeof(w));
+    memset(&image, 0, sizeof(image));
+    memset(s_fnt_canvas, 0, sizeof(s_fnt_canvas));
+    image.format = bad == FNT_FORMAT_5 ? 5u : bad == FNT_FORMAT_BIG ? 0xffu : 2u;
+    image.x64 = image.y64 = 8 * 64;
+    image.width = image.height = image.bytes_per_line = 48;
+    image.buffer = bad == FNT_NO_BUFFER ? NULL : s_fnt_canvas + FNT_CANVAS_AT;
+    fnt_recount();
+    fnt_begin();
+    w[0] = (uint32_t)sceFontGetCharGlyphImage(s_fnt_font, 0x41u, &image);
+    for (uint32_t i = 0; i < FNT_CANVAS; i++) w[1] += s_fnt_canvas[i] != 0u;
+    w[6] = fnt_hash(s_fnt_canvas, FNT_CANVAS);
+    w[8] = s_fnt_allocs;
+    w[9] = s_fnt_frees;
+    fnt_end(w[0], w);
+}
+
+static void fnt_cell_group(void)
+{
+    static const FntDraw draw = {0x41u, 2u, 8 * 64, 8 * 64, 48, 48, 48, 0};
+    const FntCell *cell = s_fnt_cell;
+    uint32_t error, font, handle;
+    if (cell->call == FNT_DO_NEWLIB) {
+        fnt_cell_newlib();
+        return;
+    }
+    if (!fnt_fixture()) return;
+    memset(s_fnt_zero, 0, sizeof(s_fnt_zero));
+    handle = cell->what == FNT_THE_LIB ? s_fnt_lib : cell->what == FNT_ZEROS
+           ? (uint32_t)(uintptr_t)s_fnt_zero : s_fnt_font;
+    if (cell->what == FNT_CLEARED_FONT && cell->call <= FNT_DO_IMAGE) {
+        /* Closed, and every block the library was given for the font cleared, as a reused heap can be. */
+        const uint32_t from = fnt_offset(s_fnt_font);
+        (void)sceFontClose(s_fnt_font);
+        if (from < s_fnt_top) memset(s_fnt_arena + from, 0, s_fnt_top - from);
+        fnt_recount();
+    }
+    switch (cell->call) {
+        case FNT_DO_CLOSE: fnt_begin(); fnt_end_code(sceFontClose(handle)); break;
+        case FNT_DO_INFO: fnt_info_row(handle); break;
+        case FNT_DO_CHAR: fnt_char_row(handle, 0x41u); break;
+        case FNT_DO_IMAGE: fnt_image_row(handle, &draw); break;
+        case FNT_DO_OPEN:
+            fnt_begin();
+            font = fnt_open(handle, 1, 1u, &error);
+            fnt_end_open(font, error);
+            break;
+        case FNT_DO_MEMORY_SIZE: fnt_cell_memory(cell->what); break;
+        case FNT_DO_IMAGE_BAD: fnt_cell_image(cell->what); break;
+        case FNT_DO_NULL_OUT: fnt_cell_null_out(cell->what); break;
+        default: break;
+    }
+}
+#endif
+
+/* ---- the groups in their threads ---- */
+
+static int fnt_worker(SceSize args, void *argp)
+{
+    (void)args;
+    (*(const FntGroup *const *)argp)->run();
+    s_fnt_finished = 1;
+    return 0;
+}
+
+/* The rows a group did not reach. */
+static void fnt_fill(const char *first, const char *rest)
+{
+    uint32_t w[FNT_WORDS_MAX];
+    for (unsigned i = 0; i < FNT_WORDS_MAX; i++) w[i] = HLE_SENTINEL;
+    const char *status = first;
+    while (s_fnt_row < s_fnt_row_count) {
+        fnt_end_as(status, HLE_SENTINEL, w);
+        status = rest;
+    }
+}
+
+/* Runs one group; 1 when it hung. */
+static int fnt_run_group(const FntGroup *group, int allowed)
+{
+    s_fnt_rows = group->rows;
+    s_fnt_row_count = group->count;
+    s_fnt_row = 0u;
+    s_fnt_begun = 0;
+    s_fnt_finished = 0;
+    if (!allowed) {
+        fnt_fill("SKIP", "SKIP");
+        return 0;
+    }
+    const SceUID thread = sceKernelCreateThread("nk_font_cells", fnt_worker, 0x30, 0x10000,
+                                                PSP_THREAD_ATTR_USER | PSP_THREAD_ATTR_VFPU, NULL);
+    if (thread < 0 || sceKernelStartThread(thread, sizeof(group), &group) < 0) {
+        if (thread >= 0) (void)sceKernelDeleteThread(thread);
+        fnt_fill("FAIL", "SKIP");
+        return 0;
+    }
+    uint32_t progress = s_fnt_progress, still = 0u;
+    int waited;
+    for (;;) {
+        SceUInt timeout = FNT_POLL_US;
+        waited = sceKernelWaitThreadEnd(thread, &timeout);
+        if ((uint32_t)waited != FNT_WAIT_TIMEOUT) break;
+        still = progress == s_fnt_progress ? still + FNT_POLL_US : 0u;
+        progress = s_fnt_progress;
+        if (still >= FNT_STALL_US) break;
+    }
+    const int hung = !s_fnt_finished;
+    if (hung) (void)sceKernelTerminateDeleteThread(thread);
+    else (void)sceKernelDeleteThread(thread);
+    fnt_fill(!hung ? "SKIP" : s_fnt_begun ? "HANG" : "TIMEOUT", "SKIP");
+    return hung;
+}
+
+static int hle_run(void)
+{
+    uint32_t hangs = 0u, w[2];
+    hle_step("font-file");
+    const SceUID fd = sceIoOpen(FNT_FILE, PSP_O_RDONLY, 0);
+    w[0] = fd >= 0 ? 1u : (uint32_t)fd;
+    if (fd >= 0) {
+        int got;
+        while (s_fnt_file_size < FNT_FILE_CAP &&
+               (got = sceIoRead(fd, s_fnt_file + s_fnt_file_size, FNT_FILE_CAP - s_fnt_file_size)) > 0) {
+            s_fnt_file_size += (uint32_t)got;
+        }
+        (void)sceIoClose(fd);
+    }
+    w[1] = s_fnt_file_size;
+    hle_record("font-file", s_fnt_file_size && s_fnt_file_size < FNT_FILE_CAP ? "PASS" : "FAIL", w[0], w, 2u);
+#if PSP_ORACLE_CASE == HLE_CASE_FONT_CALLS
+    for (uint32_t i = 0; i < sizeof(k_fnt_groups) / sizeof(k_fnt_groups[0]); i++) {
+        hangs += (uint32_t)fnt_run_group(&k_fnt_groups[i], hangs < FNT_HANGS_MAX && !s_fnt_no_library);
+    }
+#else
+    for (uint32_t i = 0; i < FNT_CELLS; i++) {
+        s_fnt_cell = &k_fnt_cells[i];
+        const FntGroup group = {fnt_cell_group, &s_fnt_cell->row, 1u};
+        hangs += (uint32_t)fnt_run_group(&group, hangs < FNT_HANGS_MAX && !s_fnt_no_library);
+    }
+#endif
+    w[0] = hangs;
+    w[1] = (uint32_t)s_fnt_no_library;
+    hle_record("font-hangs", s_fnt_no_library ? "FAIL" : "PASS", hangs, w, 2u);
+    return !s_fnt_no_library;
+}
+
+#endif /* HLE_CASE_FONT_CALLS || HLE_CASE_FONT_FAULTS */
+
+/* ------------------------------------------------------------------------- */
 #if PSP_ORACLE_CASE == HLE_CASE_NICKNAME_LIMIT
 
 /* W-NET-1 (#2197): how long the PSP's nickname can be. Read-only: the registry lives in flash1,
@@ -8425,6 +9366,2806 @@ static int hle_run(void)
 }
 
 #endif /* HLE_CASE_IO_TRUNC */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE || PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER || PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
+
+/* #6094: the movie calls. hle-mpeg-lifecycle (260) asks sceMpegInit and sceMpegFinish: twice, in the
+   wrong order, with a live handle and before the first Init of a freshly loaded library.
+   hle-psmf-player (261) walks one scePsmfPlayer from Create to Delete and reads its status after
+   every call. hle-mpeg-ycbcr (262) is described at its own section.
+
+   scePsmfPlayer is an SDK library that games carry on their own disc; no PSPSDK header names a
+   console module that exports it. The case therefore first asks which utility module, if any, brings
+   the library, and every player cell is SKIP when none does. PSMF_PLAYER_PATH (and PSMF_LIB_PATH for
+   the scePsmf library it uses) name a module file to load instead. Neither has a default: what they
+   name is the operator's own, never part of this repository.
+
+   The movie is built in RAM by mv_build_movie: 480x272 AVC pictures of one grey with three blocks of plain samples, in a PSMF of
+   the project's own making. 261 writes it to host0 and removes it again.
+
+   Every library call runs in a helper thread that the main thread waits for with a bound. A call that
+   does not return is recorded TIMEOUT; the library is then in an unknown state, so no further call is
+   made, every later cell is SKIP and the run completes as FAIL. Both libraries are imported weakly
+   (attribute 0x0009), so the module loads before they exist; mv_linked tells whether the kernel has
+   linked a stub, and an unlinked one is never called. */
+#include <psputility_avmodules.h>
+#include <psputility_modules.h>
+
+/* The layout of PSPSDK's pspimport.s IMPORT_START and IMPORT_FUNC. */
+/* The word is 0x00090000 for a weak import and 0x40010000, as in the PSPSDK, for a resident library. */
+#define MV_LIBRARY(tag, name) MV_LIBRARY_AS(tag, name, "0x00090000")
+#define MV_LIBRARY_AS(tag, name, word)                                                            \
+    ".set push\n\t.set noreorder\n\t"                                                             \
+    ".section .rodata.sceResident, \"a\"\n\t.word 0\n__stub_modulestr_" tag ":\n\t"               \
+    ".asciz \"" name "\"\n\t.align 2\n\t"                                                         \
+    ".section .lib.stub, \"a\", @progbits\n\t.global __stub_module_" tag "\n__stub_module_" tag ":\n\t" \
+    ".word __stub_modulestr_" tag "\n\t.word " word "\n\t.word 0x5\n\t"                         \
+    ".word __executable_start\n\t.word __executable_start\n\t.set pop\n\t"
+#define MV_STUB(tag, nid, name)                                                                   \
+    ".set push\n\t.set noreorder\n\t.section .sceStub.text, \"ax\", @progbits\n\t"                \
+    ".globl " #name "\n\t.type " #name ", @function\n\t.ent " #name ", 0\n" #name ":\n\t"         \
+    ".word __stub_module_" tag "\n\t.word " #nid "\n\t.end " #name "\n\t"                         \
+    ".size " #name ", .-" #name "\n\t.section .rodata.sceNid, \"a\"\n\t.word " #nid "\n\t.set pop\n\t"
+
+#define MV_WAIT_TIMEOUT 0x800201a8u
+#define MV_NOT_CALLED 0xffffffffu
+#define MV_CALL_LIMIT_US 5000000u
+
+typedef struct MvCall {
+    uint32_t (*fn)(const uint32_t *a);
+    uint32_t a[7];
+    volatile uint32_t rc;
+    volatile int done;
+} MvCall;
+
+static MvCall s_mv_call;
+static volatile int s_mv_blocked;
+
+static int mv_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    s_mv_call.rc = s_mv_call.fn(s_mv_call.a);
+    s_mv_call.done = 1;
+    return 0;
+}
+
+/* One call after its durable step marker, bounded. MV_WAIT_TIMEOUT with s_mv_blocked set when it does
+   not return; MV_NOT_CALLED once an earlier call has not. */
+static uint32_t mv_call(const char *step, uint32_t (*fn)(const uint32_t *a), uint32_t a0, uint32_t a1,
+                        uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6)
+{
+    if (s_mv_blocked) {
+        return MV_NOT_CALLED;
+    }
+    if (step) {
+        hle_step(step);
+    }
+    s_mv_call.fn = fn;
+    s_mv_call.a[0] = a0;
+    s_mv_call.a[1] = a1;
+    s_mv_call.a[2] = a2;
+    s_mv_call.a[3] = a3;
+    s_mv_call.a[4] = a4;
+    s_mv_call.a[5] = a5;
+    s_mv_call.a[6] = a6;
+    s_mv_call.rc = MV_NOT_CALLED;
+    s_mv_call.done = 0;
+    const SceUID thid = sceKernelCreateThread("nk-movie-call", mv_thread, 0x20, 0x8000, 0, NULL);
+    if (thid < 0) {
+        return (uint32_t)thid;
+    }
+    const int started = sceKernelStartThread(thid, 0, NULL);
+    if (started < 0) {
+        (void)sceKernelDeleteThread(thid);
+        return (uint32_t)started;
+    }
+    SceUInt timeout = MV_CALL_LIMIT_US;
+    (void)sceKernelWaitThreadEnd(thid, &timeout);
+    if (!s_mv_call.done) {
+        s_mv_blocked = 1;   /* the thread is left alone: it may hold the library's locks */
+        return MV_WAIT_TIMEOUT;
+    }
+    timeout = MV_CALL_LIMIT_US;
+    (void)sceKernelWaitThreadEnd(thid, &timeout);
+    (void)sceKernelDeleteThread(thid);
+    return s_mv_call.rc;
+}
+
+/* The row of a call: SKIP when it was not made, TIMEOUT when it did not return. */
+static void mv_row(const char *case_id, int made, uint32_t rc, const uint32_t *out, uint32_t count)
+{
+    const char *status = !made || rc == MV_NOT_CALLED ? "SKIP"
+                         : s_mv_blocked && rc == MV_WAIT_TIMEOUT ? "TIMEOUT" : "PASS";
+    hle_record(case_id, status, made ? rc : 0u, out, count);
+}
+
+/* 0: the stub is as built. 1: the kernel wrote a jump or a system call into it. 2: it wrote the
+   placeholder of a library that is not there (jr ra with system call 0x15, or with none). */
+static uint32_t mv_linked(const void *function, uint32_t nid)
+{
+    const volatile uint32_t *stub = (const volatile uint32_t *)function;
+    sceKernelDcacheWritebackInvalidateAll();
+    const uint32_t first = stub[0], second = stub[1];
+    if (second == nid) {
+        return 0u;
+    }
+    if ((first >> 26) == 2u) {
+        return 1u;
+    }
+    if (first == 0x03E00008u && (second & 0x3Fu) == 0x0Cu && ((second >> 6) & 0xFFFFFu) != 0x15u) {
+        return 1u;
+    }
+    return 2u;
+}
+
+/* sceMpeg: every case loads it; 260 and 262 call it, 262 with the calls below the first eight. */
+#if PSP_ORACLE_CASE != HLE_CASE_MPEG_YCBCR
+#define MV_MORE_STUBS
+#else
+#define MV_MORE_STUBS \
+        MV_STUB("mv_sceMpeg", 0xB240A59E, nkMpegRingbufferPut) \
+        MV_STUB("mv_sceMpeg", 0xB5F6DC87, nkMpegRingbufferAvailableSize) \
+        MV_STUB("mv_sceMpeg", 0x21FF80E4, nkMpegQueryStreamOffset) \
+        MV_STUB("mv_sceMpeg", 0x611E9E11, nkMpegQueryStreamSize) \
+        MV_STUB("mv_sceMpeg", 0x42560F23, nkMpegRegistStream) \
+        MV_STUB("mv_sceMpeg", 0x591A4AA2, nkMpegUnRegistStream) \
+        MV_STUB("mv_sceMpeg", 0xA780CF7E, nkMpegMallocAvcEsBuf) \
+        MV_STUB("mv_sceMpeg", 0xCEB870B1, nkMpegFreeAvcEsBuf) \
+        MV_STUB("mv_sceMpeg", 0x167AFD9E, nkMpegInitAu) \
+        MV_STUB("mv_sceMpeg", 0xFE246728, nkMpegGetAvcAu) \
+        MV_STUB("mv_sceMpeg", 0xA11C7026, nkMpegAvcDecodeMode) \
+        MV_STUB("mv_sceMpeg", 0x0E3C2E9D, nkMpegAvcDecode) \
+        MV_STUB("mv_sceMpeg", 0x740FCCD1, nkMpegAvcDecodeStop) \
+        MV_STUB("mv_sceMpeg", 0x0F6C18D7, nkMpegAvcDecodeDetail) \
+        MV_STUB("mv_sceMpeg", 0x211A057C, nkMpegAvcQueryYCbCrSize) \
+        MV_STUB("mv_sceMpeg", 0x67179B1B, nkMpegAvcInitYCbCr) \
+        MV_STUB("mv_sceMpeg", 0xF0EB1125, nkMpegAvcDecodeYCbCr) \
+        MV_STUB("mv_sceMpeg", 0xF2930C9C, nkMpegAvcDecodeStopYCbCr) \
+        MV_STUB("mv_sceMpeg", 0x31BD0272, nkMpegAvcCsc)
+#endif
+__asm__(MV_LIBRARY("mv_sceMpeg", "sceMpeg")
+        MV_STUB("mv_sceMpeg", 0x682A619B, nkMpegInit)
+        MV_STUB("mv_sceMpeg", 0x874624D6, nkMpegFinish)
+        MV_STUB("mv_sceMpeg", 0xD7A29F46, nkMpegRingbufferQueryMemSize)
+        MV_STUB("mv_sceMpeg", 0x37295ED8, nkMpegRingbufferConstruct)
+        MV_STUB("mv_sceMpeg", 0x13407F13, nkMpegRingbufferDestruct)
+        MV_STUB("mv_sceMpeg", 0xC132E22F, nkMpegQueryMemSize)
+        MV_STUB("mv_sceMpeg", 0xD8C5F121, nkMpegCreate)
+        MV_STUB("mv_sceMpeg", 0x606A4649, nkMpegDelete)
+        MV_MORE_STUBS
+        ".text\n");
+uint32_t nkMpegInit(void);
+
+static uint32_t mv_load_av(const uint32_t *a) { return (uint32_t)sceUtilityLoadAvModule((int)a[0]); }
+static uint32_t mv_unload_av(const uint32_t *a) { return (uint32_t)sceUtilityUnloadAvModule((int)a[0]); }
+
+/* The AV codec and mpegbase, which sceMpeg needs. out0, out1: the two results; out2, out3: whether
+   sceMpeg is linked before and after. */
+static int mv_load_mpeg(const char *case_id)
+{
+    uint32_t out[4];
+    out[2] = mv_linked((const void *)nkMpegInit, 0x682A619Bu);
+    out[0] = mv_call(case_id, mv_load_av, PSP_AV_MODULE_AVCODEC, 0, 0, 0, 0, 0, 0);
+    out[1] = mv_call(NULL, mv_load_av, PSP_AV_MODULE_MPEGBASE, 0, 0, 0, 0, 0, 0);
+    out[3] = mv_linked((const void *)nkMpegInit, 0x682A619Bu);
+    mv_row(case_id, 1, out[1], out, 4);
+    return out[3] == 1u && !s_mv_blocked;
+}
+
+static void mv_unload_mpeg(const char *case_id)
+{
+    uint32_t out[2];
+    out[0] = mv_call(case_id, mv_unload_av, PSP_AV_MODULE_MPEGBASE, 0, 0, 0, 0, 0, 0);
+    out[1] = mv_call(NULL, mv_unload_av, PSP_AV_MODULE_AVCODEC, 0, 0, 0, 0, 0, 0);
+    mv_row(case_id, 1, out[0], out, 2);
+}
+
+#if PSP_ORACLE_CASE != HLE_CASE_MPEG_LIFECYCLE
+/* PP_MOVIE_BEGIN: plain C, also built on the host by tools/test_psp_oracle.py. */
+#define MV_PACK 2048u
+#define MV_PICTURES 60u
+#define MV_FIRST_PTS 90000u
+#define MV_PICTURE_PTS 3003u
+#define MV_GROUP 15u                /* pictures between two tables of sizes */
+#define MV_MOVIE_CAP (MV_PACK * (1u + 2u * MV_PICTURES))
+static uint8_t s_mv_movie[MV_MOVIE_CAP] __attribute__((aligned(64)));
+static uint32_t s_mv_movie_bytes;
+
+typedef struct MvBits {
+    uint8_t *to;
+    uint32_t used;    /* bytes written */
+    uint32_t held;    /* bits not written yet */
+    uint32_t count;
+    uint32_t zeros;   /* zero bytes in a row, for the emulation prevention byte */
+} MvBits;
+
+static void mv_byte(MvBits *b, uint8_t value)
+{
+    if (b->zeros >= 2u && value <= 3u) {
+        b->to[b->used++] = 3u;
+        b->zeros = 0u;
+    }
+    b->to[b->used++] = value;
+    b->zeros = value ? 0u : b->zeros + 1u;
+}
+
+static void mv_bits(MvBits *b, uint32_t value, uint32_t count)
+{
+    for (; count > 0u; count--) {
+        b->held = (b->held << 1) | ((value >> (count - 1u)) & 1u);
+        if (++b->count == 8u) {
+            mv_byte(b, (uint8_t)b->held);
+            b->held = b->count = 0u;
+        }
+    }
+}
+
+static void mv_ue(MvBits *b, uint32_t value)
+{
+    uint32_t length = 0u;
+    for (; ((value + 1u) >> (length + 1u)) != 0u; length++) {
+    }
+    mv_bits(b, 0u, length);
+    mv_bits(b, value + 1u, length + 1u);
+}
+
+static void mv_unit(MvBits *b, uint8_t header)
+{
+    static const uint8_t start[4] = {0, 0, 0, 1};
+    memcpy(b->to + b->used, start, sizeof(start));
+    b->used += sizeof(start);
+    b->zeros = 0u;
+    mv_byte(b, header);
+}
+
+static void mv_end_unit(MvBits *b)
+{
+    mv_bits(b, 1u, 1u);
+    for (; b->count != 0u;) {
+        mv_bits(b, 0u, 1u);
+    }
+}
+
+/* The three macroblocks of plain samples in a picture: which one (1 to 3) is at (x, y), or 0. */
+static uint32_t mv_plain_block(uint32_t x, uint32_t y)
+{
+    return x == 0u && y == 0u ? 1u : x == 1u && y == 1u ? 2u : x == 6u && y == 6u ? 3u : 0u;
+}
+
+/* Its samples: a luma ramp that moves up by one with each picture, and one colour. */
+static uint8_t mv_plain_luma(uint32_t x, uint32_t y, uint32_t number)
+{
+    return (uint8_t)(40u + 4u * x + 6u * y + (number & 7u));
+}
+
+static void mv_plain_samples(MvBits *b, uint32_t block, uint32_t number)
+{
+    static const uint8_t colour[3][2] = {{90, 200}, {170, 90}, {110, 60}};
+    for (; b->count != 0u;) {
+        mv_bits(b, 0u, 1u);
+    }
+    for (uint32_t i = 0u; i < 256u; i++) {
+        mv_byte(b, mv_plain_luma(i & 15u, i >> 4, number));
+    }
+    for (uint32_t i = 0u; i < 128u; i++) {
+        mv_byte(b, colour[block - 1u][i >> 6]);
+    }
+}
+
+/* One access unit: delimiter, parameter sets and an IDR picture of 30x17 macroblocks, each
+   intra 16x16 with DC prediction and no residual, which decodes to one grey. Three of them are plain
+   samples instead, and the deblocking filter is off, so those samples stay as given. */
+static uint32_t mv_access_unit(uint8_t *to, uint32_t number)
+{
+    MvBits b = {to, 0u, 0u, 0u, 0u};
+    mv_unit(&b, 0x09);              /* access unit delimiter, I pictures */
+    mv_bits(&b, 0u, 3u);
+    mv_end_unit(&b);
+    mv_unit(&b, 0x27);              /* sequence parameter set: Main profile, level 2.1 */
+    mv_bits(&b, 77u, 8u);
+    mv_bits(&b, 0x40u, 8u);
+    mv_bits(&b, 21u, 8u);
+    mv_ue(&b, 0u);                  /* its id */
+    mv_ue(&b, 0u);                  /* frame numbers of 4 bits */
+    mv_ue(&b, 2u);                  /* output order is decoding order */
+    mv_ue(&b, 1u);                  /* one reference frame */
+    mv_bits(&b, 0u, 1u);
+    mv_ue(&b, 29u);
+    mv_ue(&b, 16u);
+    mv_bits(&b, 1u, 1u);            /* frames only */
+    mv_bits(&b, 1u, 1u);            /* direct 8x8 inference */
+    mv_bits(&b, 0u, 1u);            /* no cropping */
+    mv_bits(&b, 0u, 1u);            /* no usability information */
+    mv_end_unit(&b);
+    mv_unit(&b, 0x28);              /* picture parameter set: CAVLC, one slice group */
+    mv_ue(&b, 0u);
+    mv_ue(&b, 0u);
+    mv_bits(&b, 0u, 2u);
+    mv_ue(&b, 0u);
+    mv_ue(&b, 0u);
+    mv_ue(&b, 0u);
+    mv_bits(&b, 0u, 3u);            /* no weighted prediction */
+    mv_ue(&b, 0u);
+    mv_ue(&b, 0u);
+    mv_ue(&b, 0u);
+    mv_bits(&b, 4u, 3u);
+    mv_end_unit(&b);
+    mv_unit(&b, 0x25);              /* IDR slice */
+    mv_ue(&b, 0u);
+    mv_ue(&b, 7u);
+    mv_ue(&b, 0u);
+    mv_bits(&b, 0u, 4u);
+    mv_ue(&b, number & 1u);
+    mv_bits(&b, 0u, 2u);
+    mv_ue(&b, 0u);
+    mv_ue(&b, 1u);
+    for (uint32_t i = 0u; i < 30u * 17u; i++) {
+        const uint32_t x = i % 30u, y = i / 30u;
+        const uint32_t block = mv_plain_block(x, y);
+        if (block != 0u) {
+            mv_ue(&b, 25u);         /* I_PCM */
+            mv_plain_samples(&b, block, number);
+            continue;
+        }
+        mv_ue(&b, 3u);              /* I_16x16, DC, no coefficients */
+        mv_ue(&b, 0u);
+        mv_ue(&b, 0u);
+        if ((x > 0u && mv_plain_block(x - 1u, y) != 0u) || (y > 0u && mv_plain_block(x, y - 1u) != 0u)) {
+            mv_bits(&b, 3u, 6u);    /* "no coefficients" beside plain samples */
+        } else {
+            mv_bits(&b, 1u, 1u);
+        }
+    }
+    mv_end_unit(&b);
+    return b.used;
+}
+
+static void mv_be32(uint8_t *to, uint32_t value)
+{
+    to[0] = (uint8_t)(value >> 24);
+    to[1] = (uint8_t)(value >> 16);
+    to[2] = (uint8_t)(value >> 8);
+    to[3] = (uint8_t)value;
+}
+
+static void mv_stamp(uint8_t *to, uint32_t kind, uint32_t time)
+{
+    to[0] = (uint8_t)(kind | ((time >> 29) & 0x0Eu) | 1u);
+    to[1] = (uint8_t)(time >> 22);
+    to[2] = (uint8_t)((time >> 14) | 1u);
+    to[3] = (uint8_t)(time >> 7);
+    to[4] = (uint8_t)((time << 1) | 1u);
+}
+
+static void mv_pack_header(uint8_t *p, uint32_t clock)
+{
+    mv_be32(p, 0x1BAu);
+    p[4] = (uint8_t)(0x44u | ((clock >> 27) & 0x38u) | ((clock >> 28) & 3u));
+    p[5] = (uint8_t)(clock >> 20);
+    p[6] = (uint8_t)(((clock >> 12) & 0xF8u) | 4u | ((clock >> 13) & 3u));
+    p[7] = (uint8_t)(clock >> 5);
+    p[8] = (uint8_t)(((clock << 3) & 0xF8u) | 4u);
+    p[9] = 1u;
+    p[10] = (uint8_t)(25000u >> 14);
+    p[11] = (uint8_t)(25000u >> 6);
+    p[12] = (uint8_t)((25000u << 2) | 3u);
+    p[13] = 0xF8u;
+}
+
+/* The bytes of a group's first pack before its pictures: pack, system header, table, PES header. */
+#define MV_TABLE_BYTES (18u + 4u * MV_GROUP)
+#define MV_FIRST_HEAD (14u + 18u + 6u + MV_TABLE_BYTES + 22u)
+
+/* A group of pictures as packs from `p` on; returns how many. The pictures run through the packs without
+   a gap, and only the last pack is padded. The first pack has a system header and, in a private stream 2
+   packet, the table of the group: 01, the stream, the packs in which the first four pictures end, four
+   zero bytes, the length and number of the entries, and the size of each picture, with 0x00800000 on
+   all but the last. sceMpegGetAvcAu takes a picture's size from there: without the table it answered
+   0x80618001 on a PSP for every picture (case 262, boot 404). The layout is the one of the public movie
+   tests/video/mpeg/test.pmf of PSPAutotests, whose recorded sizes are the entries of its tables. */
+static uint32_t mv_group(uint8_t *p, uint32_t first)
+{
+    static const uint8_t system[18] = {0, 0, 1, 0xBB, 0, 12, 0x80, 0xC3, 0x51, 0x80, 0xF0, 0x7F,
+                                       0xB9, 0xE0, 0x55, 0xBD, 0xE0, 8};
+    static uint8_t stream[MV_GROUP * MV_PACK];
+    const uint32_t pts = MV_FIRST_PTS + first * MV_PICTURE_PTS;
+    const uint32_t room = MV_PACK - MV_FIRST_HEAD, later = MV_PACK - 14u - 9u;
+    uint32_t used = 0u;
+    uint8_t *table = p + 14u + sizeof(system);
+    memcpy(p + 14, system, sizeof(system));
+    mv_be32(table, 0x1BFu);
+    table[5] = (uint8_t)MV_TABLE_BYTES;
+    table[6] = 1u;
+    table[7] = 0xE0u;
+    table[21] = (uint8_t)(2u + 4u * MV_GROUP);
+    table[23] = (uint8_t)MV_GROUP;
+    for (uint32_t i = 0u; i < MV_GROUP; i++) {
+        const uint32_t size = mv_access_unit(stream + used, first + i);
+        used += size;
+        mv_be32(table + 24u + 4u * i, size | (i + 1u < MV_GROUP ? 0x00800000u : 0u));
+        if (i < 4u) {
+            table[9u + 2u * i] = (uint8_t)(used <= room ? 0u : (used - room + later - 1u) / later);
+        }
+    }
+    const uint32_t packs = 1u + (used - room + later - 1u) / later;
+    uint32_t done = 0u;
+    for (uint32_t n = 0u; n < packs; n++, p += MV_PACK) {
+        uint32_t at = n == 0u ? MV_FIRST_HEAD - 22u : 14u;
+        const uint32_t head = n == 0u ? 22u : 9u;
+        uint32_t size = MV_PACK - at - head;
+        if (size > used - done) {
+            size = used - done;
+        }
+        mv_pack_header(p, 10000u + (first + n * MV_GROUP / packs) * MV_PICTURE_PTS);
+        mv_be32(p + at, 0x1E0u);
+        uint32_t rest = MV_PACK - at - head - size;
+        const uint32_t stuffing = rest < 6u ? rest : 0u;    /* too small for a padding packet */
+        p[at + 4u] = (uint8_t)((head - 6u + stuffing + size) >> 8);
+        p[at + 5u] = (uint8_t)(head - 6u + stuffing + size);
+        p[at + 6u] = 0x81u;
+        p[at + 7u] = n == 0u ? 0xC1u : 0u;
+        p[at + 8u] = (uint8_t)(head - 9u + stuffing);
+        if (n == 0u) {
+            mv_stamp(p + at + 9u, 0x30u, pts);
+            mv_stamp(p + at + 14u, 0x10u, pts - MV_PICTURE_PTS);
+            p[at + 19u] = 0x1Eu;    /* the decoder's buffer: 85 KiB */
+            p[at + 20u] = 0x60u;
+            p[at + 21u] = 0x55u;
+        }
+        at += head;
+        memset(p + at, 0xFF, stuffing);
+        at += stuffing;
+        memcpy(p + at, stream + done, size);
+        done += size;
+        at += size;
+        rest -= stuffing;
+        if (rest != 0u) {
+            mv_be32(p + at, 0x1BEu);
+            p[at + 4u] = (uint8_t)((rest - 6u) >> 8);
+            p[at + 5u] = (uint8_t)(rest - 6u);
+            memset(p + at + 6u, 0xFF, rest - 6u);
+        }
+    }
+    return packs;
+}
+
+/* The 2048-byte PSMF header with one AVC stream, then the groups. */
+static void mv_build_movie(void)
+{
+    const uint32_t last = MV_FIRST_PTS + MV_PICTURES * MV_PICTURE_PTS;
+    uint8_t *h = s_mv_movie;
+    memset(s_mv_movie, 0, sizeof(s_mv_movie));
+    s_mv_movie_bytes = MV_PACK;
+    for (uint32_t i = 0u; i < MV_PICTURES; i += MV_GROUP) {
+        s_mv_movie_bytes += MV_PACK * mv_group(s_mv_movie + s_mv_movie_bytes, i);
+    }
+    memcpy(h, "PSMF0014", 8);
+    mv_be32(h + 0x08, MV_PACK);
+    mv_be32(h + 0x0C, s_mv_movie_bytes - MV_PACK);
+    mv_be32(h + 0x50, 0x3Eu);
+    mv_be32(h + 0x56, MV_FIRST_PTS);
+    mv_be32(h + 0x5C, last);
+    mv_be32(h + 0x60, 25000u);
+    mv_be32(h + 0x64, 90000u);
+    h[0x68] = 1u;
+    h[0x69] = 1u;
+    mv_be32(h + 0x6A, 0x24u);
+    mv_be32(h + 0x70, MV_FIRST_PTS);
+    mv_be32(h + 0x76, last);
+    h[0x7B] = 1u;
+    mv_be32(h + 0x7C, 0x12u);
+    h[0x81] = 1u;                   /* one stream */
+    h[0x82] = 0xE0u;
+    h[0x84] = 0x20u;
+    h[0x85] = 0x55u;
+    h[0x8E] = 30u;                  /* 480x272 in macroblocks */
+    h[0x8F] = 17u;
+}
+/* PP_MOVIE_END */
+#endif
+
+#endif /* the movie cases' shared part */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_LIFECYCLE
+
+uint32_t nkMpegFinish(void);
+uint32_t nkMpegRingbufferQueryMemSize(int packets);
+uint32_t nkMpegRingbufferConstruct(void *ring, int packets, void *data, int size, void *callback, void *arg);
+uint32_t nkMpegRingbufferDestruct(void *ring);
+uint32_t nkMpegQueryMemSize(int mode);
+uint32_t nkMpegCreate(void **mpeg, void *data, int size, void *ring, int frame_width, int mode, int ddrtop);
+uint32_t nkMpegDelete(void **mpeg);
+
+#define ML_PACKETS 32
+#define ML_RING_CAP (128u << 10)
+#define ML_MPEG_CAP (256u << 10)
+
+static uint8_t s_ml_ring_data[ML_RING_CAP] __attribute__((aligned(64)));
+static uint8_t s_ml_mpeg_data[ML_MPEG_CAP] __attribute__((aligned(64)));
+static uint32_t s_ml_ring[32] __attribute__((aligned(64)));
+static void *s_ml_mpeg;
+static int s_ml_linked, s_ml_ring_live, s_ml_live;
+static uint32_t s_ml_ring_size, s_ml_mpeg_size;
+
+/* The ring's data callback. No cell puts data, so it is never due. */
+static int ml_ring_callback(void *data, int packets, void *arg)
+{
+    (void)data;
+    (void)packets;
+    (void)arg;
+    return 0;
+}
+
+static uint32_t ml_init(const uint32_t *a) { (void)a; return nkMpegInit(); }
+static uint32_t ml_finish(const uint32_t *a) { (void)a; return nkMpegFinish(); }
+static uint32_t ml_ring_query(const uint32_t *a) { return nkMpegRingbufferQueryMemSize((int)a[0]); }
+static uint32_t ml_query(const uint32_t *a) { return nkMpegQueryMemSize((int)a[0]); }
+static uint32_t ml_construct(const uint32_t *a)
+{
+    return nkMpegRingbufferConstruct(s_ml_ring, ML_PACKETS, s_ml_ring_data, (int)a[0], (void *)ml_ring_callback, s_ml_ring);
+}
+static uint32_t ml_destruct(const uint32_t *a) { (void)a; return nkMpegRingbufferDestruct(s_ml_ring); }
+static uint32_t ml_create(const uint32_t *a)
+{
+    return nkMpegCreate(&s_ml_mpeg, s_ml_mpeg_data, (int)a[0], s_ml_ring, 512, 0, 0);
+}
+static uint32_t ml_delete(const uint32_t *a) { (void)a; return nkMpegDelete(&s_ml_mpeg); }
+
+/* A call that takes nothing and whose result is the row. */
+static void ml_plain(const char *case_id, uint32_t (*fn)(const uint32_t *a))
+{
+    const int made = s_ml_linked && !s_mv_blocked;
+    const uint32_t rc = made ? mv_call(case_id, fn, 0, 0, 0, 0, 0, 0, 0) : 0u;
+    mv_row(case_id, made, rc, NULL, 0);
+}
+
+/* The two size queries. out0: the ring's, out1: the library's for mode 0. */
+static void ml_sizes(const char *case_id)
+{
+    uint32_t out[2] = {0, 0};
+    const int made = s_ml_linked && !s_mv_blocked;
+    if (made) {
+        out[0] = mv_call(case_id, ml_ring_query, ML_PACKETS, 0, 0, 0, 0, 0, 0);
+        out[1] = mv_call(NULL, ml_query, 0, 0, 0, 0, 0, 0, 0);
+        if (out[0] > 0u && out[0] <= ML_RING_CAP && out[1] > 0u && out[1] <= ML_MPEG_CAP) {
+            s_ml_ring_size = out[0];
+            s_ml_mpeg_size = out[1];
+        }
+    }
+    mv_row(case_id, made, made ? out[1] : 0u, out, 2);
+}
+
+/* A ring and a handle over the probe's own buffers. out0: the ring's result, out1: whether the handle
+   word was written. The row's result is sceMpegCreate's. */
+static void ml_make(const char *case_id)
+{
+    uint32_t out[2] = {0, 0}, rc = 0;
+    const int made = s_ml_linked && !s_mv_blocked && s_ml_ring_size != 0u && !s_ml_live && !s_ml_ring_live;
+    if (made) {
+        memset(s_ml_ring, 0, sizeof(s_ml_ring));
+        memset(s_ml_mpeg_data, 0, sizeof(s_ml_mpeg_data));
+        s_ml_mpeg = NULL;
+        out[0] = mv_call(case_id, ml_construct, s_ml_ring_size, 0, 0, 0, 0, 0, 0);
+        s_ml_ring_live = out[0] == 0u;
+        rc = s_ml_ring_live ? mv_call(NULL, ml_create, s_ml_mpeg_size, 0, 0, 0, 0, 0, 0) : MV_NOT_CALLED;
+        s_ml_live = rc == 0u;
+        out[1] = s_ml_mpeg != NULL;
+    }
+    mv_row(case_id, made, rc, out, 2);
+}
+
+/* What ml_make made. result: sceMpegDelete's $v0, out0: the ring's (PSPSDK declares both void). */
+static void ml_unmake(const char *case_id)
+{
+    uint32_t out[1] = {0}, rc = 0;
+    const int made = !s_mv_blocked && (s_ml_live || s_ml_ring_live);
+    if (made) {
+        if (s_ml_live) {
+            rc = mv_call(case_id, ml_delete, 0, 0, 0, 0, 0, 0, 0);
+        }
+        if (s_ml_ring_live) {
+            out[0] = mv_call(NULL, ml_destruct, 0, 0, 0, 0, 0, 0, 0);
+        }
+        s_ml_live = s_ml_ring_live = 0;
+    }
+    mv_row(case_id, made, rc, out, 1);
+}
+
+static int hle_run(void)
+{
+    /* The order a game uses, then each call a second time. */
+    s_ml_linked = mv_load_mpeg("ml-load");
+    ml_plain("ml-init", ml_init);
+    ml_plain("ml-init-twice", ml_init);
+    ml_sizes("ml-sizes-inited");
+    ml_make("ml-create-inited");
+    ml_unmake("ml-delete-inited");
+    ml_plain("ml-finish", ml_finish);
+    ml_plain("ml-finish-twice", ml_finish);
+    ml_plain("ml-init-again", ml_init);
+    ml_plain("ml-finish-again", ml_finish);
+    /* After Finish. */
+    ml_sizes("ml-sizes-finished");
+    ml_make("ml-create-finished");
+    ml_unmake("ml-delete-finished");
+    mv_unload_mpeg("ml-unload");
+    /* The library loaded afresh, before any Init. */
+    s_ml_linked = !s_mv_blocked && mv_load_mpeg("ml-reload");
+    if (s_mv_blocked) {
+        return 0;
+    }
+    ml_sizes("ml-sizes-fresh");
+    ml_make("ml-create-fresh");
+    ml_unmake("ml-delete-fresh");
+    ml_plain("ml-finish-fresh", ml_finish);
+    /* Finish with a handle still there, and what is left of it. */
+    ml_plain("ml-init-live", ml_init);
+    ml_make("ml-create-live");
+    ml_plain("ml-finish-live", ml_finish);
+    ml_plain("ml-init-over-live", ml_init);
+    ml_unmake("ml-delete-after-finish");
+    ml_plain("ml-finish-last", ml_finish);
+    mv_unload_mpeg("ml-unload-last");
+    return !s_mv_blocked;
+}
+
+#endif /* HLE_CASE_MPEG_LIFECYCLE */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_MPEG_YCBCR
+
+/* #302, PSP-MPEG-YCBCR-001: sceMpeg's YCbCr buffers, its colour conversion and the decode detail, on the
+   project's own movie. Case 151 (mpeg-ycbcr in probe.c) captured these cells three times without a run
+   that counts: it read a private movie, wrote status RC, had no fixed list of rows, and the second
+   YCbCr decode of mode 3 never returned, so its modules stayed loaded. Here the list is fixed, every
+   row is PASS once its call ran, and mode 3 decodes once.
+
+   Each picture is one grey except for three macroblocks of plain samples with a luma ramp and a colour
+   each (mv_plain_block), so what a row shows of the picture can be worked out from the source. */
+uint32_t nkMpegFinish(void);
+uint32_t nkMpegRingbufferQueryMemSize(int packets);
+uint32_t nkMpegRingbufferConstruct(void *ring, int packets, void *data, int size, void *callback, void *arg);
+uint32_t nkMpegRingbufferDestruct(void *ring);
+uint32_t nkMpegQueryMemSize(int mode);
+uint32_t nkMpegCreate(void **mpeg, void *data, int size, void *ring, int frame_width, int mode, int ddrtop);
+uint32_t nkMpegDelete(void **mpeg);
+uint32_t nkMpegRingbufferPut(void *ring, int packets, int available);
+uint32_t nkMpegRingbufferAvailableSize(void *ring);
+uint32_t nkMpegQueryStreamOffset(void **mpeg, void *header, int *offset);
+uint32_t nkMpegQueryStreamSize(void *header, int *size);
+void *nkMpegRegistStream(void **mpeg, int type, int number);
+uint32_t nkMpegUnRegistStream(void **mpeg, void *stream);
+void *nkMpegMallocAvcEsBuf(void **mpeg);
+uint32_t nkMpegFreeAvcEsBuf(void **mpeg, void *buffer);
+uint32_t nkMpegInitAu(void **mpeg, void *buffer, uint32_t *au);
+uint32_t nkMpegGetAvcAu(void **mpeg, void *stream, uint32_t *au, int *attribute);
+uint32_t nkMpegAvcDecodeMode(void **mpeg, const int *mode);
+uint32_t nkMpegAvcDecode(void **mpeg, uint32_t *au, int frame_width, void **buffer, int *pictures);
+uint32_t nkMpegAvcDecodeStop(void **mpeg, int frame_width, void **buffer, int *status);
+uint32_t nkMpegAvcDecodeDetail(void **mpeg, uint32_t *detail);
+uint32_t nkMpegAvcQueryYCbCrSize(void **mpeg, int mode, int width, int height, int *size);
+uint32_t nkMpegAvcInitYCbCr(void **mpeg, int mode, int width, int height, void *buffer);
+uint32_t nkMpegAvcDecodeYCbCr(void **mpeg, uint32_t *au, void **buffer, int *pictures);
+uint32_t nkMpegAvcDecodeStopYCbCr(void **mpeg, void **buffer, int *status);
+uint32_t nkMpegAvcCsc(void **mpeg, void *buffer, const int *range, int frame_width, void *to);
+
+#define YC_PACKETS 32
+#define YC_RING_CAP (128u << 10)
+#define YC_MPEG_CAP (256u << 10)
+#define YC_BUFFER_CAP (1024u << 10)
+#define YC_W 480
+#define YC_H 272
+#define YC_STRIDE 512
+#define YC_PIXELS ((uint32_t)YC_STRIDE * YC_H)
+#define YC_NO_DATA_TRIES 8u
+
+static uint8_t s_yc_ring_data[YC_RING_CAP] __attribute__((aligned(64)));
+static uint8_t s_yc_mpeg_data[YC_MPEG_CAP] __attribute__((aligned(64)));
+static uint8_t s_yc_buffer[YC_BUFFER_CAP] __attribute__((aligned(64)));
+static uint8_t s_yc_copy[256u << 10] __attribute__((aligned(64)));
+static uint32_t s_yc_to[YC_PIXELS] __attribute__((aligned(64)));
+static uint32_t s_yc_ring[32] __attribute__((aligned(64)));
+static uint32_t s_yc_au[16] __attribute__((aligned(64)));
+static uint32_t s_yc_detail[32] __attribute__((aligned(64)));
+static void *s_yc_mpeg, *s_yc_stream, *s_yc_es, *s_yc_pointer;
+static int s_yc_range[4] __attribute__((aligned(16)));
+static int s_yc_value, s_yc_pictures;
+static uint32_t s_yc_cursor, s_yc_ring_size, s_yc_mpeg_size, s_yc_put;
+/* How far a set-up got: 1 ring, 2 handle, 3 stream, 4 elementary stream buffer, 5 ready. */
+static int s_yc_ready;
+
+static int yc_ring_callback(void *data, int packets, void *arg)
+{
+    (void)arg;
+    int done = 0;
+    for (; done < packets && s_yc_cursor + MV_PACK <= s_mv_movie_bytes; done++) {
+        memcpy((uint8_t *)data + (uint32_t)done * MV_PACK, s_mv_movie + s_yc_cursor, MV_PACK);
+        s_yc_cursor += MV_PACK;
+    }
+    return done;
+}
+
+static uint32_t yc_init(const uint32_t *a) { (void)a; return nkMpegInit(); }
+static uint32_t yc_finish(const uint32_t *a) { (void)a; return nkMpegFinish(); }
+static uint32_t yc_ring_query(const uint32_t *a) { return nkMpegRingbufferQueryMemSize((int)a[0]); }
+static uint32_t yc_query(const uint32_t *a) { return nkMpegQueryMemSize((int)a[0]); }
+static uint32_t yc_construct(const uint32_t *a)
+{
+    (void)a;
+    return nkMpegRingbufferConstruct(s_yc_ring, YC_PACKETS, s_yc_ring_data, (int)s_yc_ring_size,
+                                     (void *)yc_ring_callback, s_yc_ring);
+}
+static uint32_t yc_destruct(const uint32_t *a) { (void)a; return nkMpegRingbufferDestruct(s_yc_ring); }
+static uint32_t yc_create(const uint32_t *a)
+{
+    (void)a;
+    return nkMpegCreate(&s_yc_mpeg, s_yc_mpeg_data, (int)s_yc_mpeg_size, s_yc_ring, YC_STRIDE, 0, 0);
+}
+static uint32_t yc_delete(const uint32_t *a) { (void)a; return nkMpegDelete(&s_yc_mpeg); }
+static uint32_t yc_offset(const uint32_t *a) { (void)a; return nkMpegQueryStreamOffset(&s_yc_mpeg, s_mv_movie, &s_yc_value); }
+static uint32_t yc_size(const uint32_t *a) { (void)a; return nkMpegQueryStreamSize(s_mv_movie, &s_yc_value); }
+static uint32_t yc_regist(const uint32_t *a)
+{
+    (void)a;
+    s_yc_stream = nkMpegRegistStream(&s_yc_mpeg, 0, 0);
+    return s_yc_stream != NULL ? 0u : 1u;
+}
+static uint32_t yc_unregist(const uint32_t *a) { (void)a; return nkMpegUnRegistStream(&s_yc_mpeg, s_yc_stream); }
+static uint32_t yc_es_buffer(const uint32_t *a)
+{
+    (void)a;
+    s_yc_es = nkMpegMallocAvcEsBuf(&s_yc_mpeg);
+    return s_yc_es != NULL ? 0u : 1u;
+}
+static uint32_t yc_free(const uint32_t *a) { (void)a; return nkMpegFreeAvcEsBuf(&s_yc_mpeg, s_yc_es); }
+static uint32_t yc_init_au(const uint32_t *a) { (void)a; return nkMpegInitAu(&s_yc_mpeg, s_yc_es, s_yc_au); }
+static uint32_t yc_decode_mode(const uint32_t *a)
+{
+    const int mode[2] = {-1, (int)a[0]};
+    return nkMpegAvcDecodeMode(&s_yc_mpeg, mode);
+}
+static uint32_t yc_available(const uint32_t *a) { (void)a; return nkMpegRingbufferAvailableSize(s_yc_ring); }
+static uint32_t yc_put(const uint32_t *a) { return nkMpegRingbufferPut(s_yc_ring, (int)a[0], (int)a[0]); }
+static uint32_t yc_get_au(const uint32_t *a) { (void)a; return nkMpegGetAvcAu(&s_yc_mpeg, s_yc_stream, s_yc_au, &s_yc_value); }
+static uint32_t yc_query_ycbcr(const uint32_t *a)
+{
+    return nkMpegAvcQueryYCbCrSize(&s_yc_mpeg, (int)a[0], (int)a[1], (int)a[2], &s_yc_value);
+}
+static uint32_t yc_init_ycbcr(const uint32_t *a)
+{
+    return nkMpegAvcInitYCbCr(&s_yc_mpeg, (int)a[0], YC_W, YC_H, s_yc_buffer);
+}
+static uint32_t yc_decode_ycbcr(const uint32_t *a)
+{
+    (void)a;
+    return nkMpegAvcDecodeYCbCr(&s_yc_mpeg, s_yc_au, &s_yc_pointer, &s_yc_pictures);
+}
+static uint32_t yc_decode_direct(const uint32_t *a)
+{
+    (void)a;
+    return nkMpegAvcDecode(&s_yc_mpeg, s_yc_au, YC_STRIDE, &s_yc_pointer, &s_yc_pictures);
+}
+static uint32_t yc_stop_ycbcr(const uint32_t *a) { (void)a; return nkMpegAvcDecodeStopYCbCr(&s_yc_mpeg, &s_yc_pointer, &s_yc_value); }
+static uint32_t yc_stop_direct(const uint32_t *a) { (void)a; return nkMpegAvcDecodeStop(&s_yc_mpeg, YC_STRIDE, &s_yc_pointer, &s_yc_value); }
+static uint32_t yc_detail(const uint32_t *a) { (void)a; return nkMpegAvcDecodeDetail(&s_yc_mpeg, s_yc_detail); }
+static uint32_t yc_csc(const uint32_t *a) { return nkMpegAvcCsc(&s_yc_mpeg, s_yc_buffer, s_yc_range, (int)a[0], s_yc_to); }
+
+static uint32_t yc_do(const char *step, uint32_t (*fn)(const uint32_t *a), uint32_t a0, uint32_t a1, uint32_t a2)
+{
+    return mv_call(step, fn, a0, a1, a2, 0, 0, 0, 0);
+}
+
+static uint32_t yc_hash(const void *bytes, uint32_t count)
+{
+    uint32_t hash = 2166136261u;
+    for (uint32_t i = 0u; i < count; i++) {
+        hash = (hash ^ ((const uint8_t *)bytes)[i]) * 16777619u;
+    }
+    return hash;
+}
+
+/* A fresh ring, handle and stream at the movie's first pack. result: the last call's answer.
+   out0..out6: ring, handle, stream offset (its result, then the offset), the stream's size query (its
+   result, then the size), how far it got (5: ready to decode). */
+static void yc_open(const char *case_id)
+{
+    uint32_t out[7] = {0, 0, 0, 0, 0, 0, 0}, rc = MV_NOT_CALLED;
+    const int made = !s_mv_blocked && s_yc_ring_size != 0u;
+    if (made) {
+        memset(s_yc_ring, 0, sizeof(s_yc_ring));
+        memset(s_yc_ring_data, 0, sizeof(s_yc_ring_data));
+        memset(s_yc_mpeg_data, 0, sizeof(s_yc_mpeg_data));
+        memset(s_yc_au, 0, sizeof(s_yc_au));
+        s_yc_mpeg = s_yc_stream = s_yc_es = NULL;
+        s_yc_ready = 0;
+        rc = out[0] = yc_do(case_id, yc_construct, 0, 0, 0);
+        if (rc == 0u) {
+            s_yc_ready = 1;
+            rc = out[1] = yc_do(NULL, yc_create, 0, 0, 0);
+        }
+        if (s_yc_ready == 1 && rc == 0u) {
+            s_yc_ready = 2;
+            s_yc_value = -1;
+            out[2] = yc_do(NULL, yc_offset, 0, 0, 0);
+            out[3] = (uint32_t)s_yc_value;
+            s_yc_value = -1;
+            out[4] = yc_do(NULL, yc_size, 0, 0, 0);
+            out[5] = (uint32_t)s_yc_value;
+            s_yc_cursor = MV_PACK;
+            rc = yc_do(NULL, yc_regist, 0, 0, 0);
+        }
+        if (s_yc_ready == 2 && rc == 0u) {
+            s_yc_ready = 3;
+            rc = yc_do(NULL, yc_es_buffer, 0, 0, 0);
+        }
+        if (s_yc_ready == 3 && rc == 0u) {
+            s_yc_ready = 4;
+            rc = yc_do(NULL, yc_init_au, 0, 0, 0);
+            if (rc == 0u) {
+                rc = yc_do(NULL, yc_decode_mode, 3u, 0, 0);
+            }
+            if (rc == 0u) {
+                s_yc_ready = 5;
+            }
+        }
+        out[6] = (uint32_t)s_yc_ready;
+    }
+    mv_row(case_id, made, rc, out, 7);
+}
+
+/* What yc_open made. out0..out3: the buffer's, the stream's, the handle's and the ring's result ($v0:
+   PSPSDK declares these calls void). */
+static void yc_close(const char *case_id)
+{
+    uint32_t out[4] = {0, 0, 0, 0};
+    const int made = !s_mv_blocked && s_yc_ready > 0;
+    if (made) {
+        hle_step(case_id);
+        if (s_yc_ready >= 4) {
+            out[0] = yc_do(NULL, yc_free, 0, 0, 0);
+        }
+        if (s_yc_ready >= 3) {
+            out[1] = yc_do(NULL, yc_unregist, 0, 0, 0);
+        }
+        if (s_yc_ready >= 2) {
+            out[2] = yc_do(NULL, yc_delete, 0, 0, 0);
+        }
+        out[3] = yc_do(NULL, yc_destruct, 0, 0, 0);
+        s_yc_ready = 0;
+    }
+    mv_row(case_id, made, made && s_mv_blocked ? MV_WAIT_TIMEOUT : 0u, out, 4);
+}
+
+/* The next access unit, the ring filled first. */
+static uint32_t yc_next(void)
+{
+    uint32_t rc = MV_NOT_CALLED;
+    for (uint32_t i = 0u; i < YC_NO_DATA_TRIES && rc != 0u && !s_mv_blocked; i++) {
+        const uint32_t room = yc_do(NULL, yc_available, 0, 0, 0);
+        if (room > 0u && room <= (uint32_t)YC_PACKETS) {
+            s_yc_put = yc_do(NULL, yc_put, room, 0, 0);
+        }
+        rc = yc_do(NULL, yc_get_au, 0, 0, 0);
+    }
+    return rc;
+}
+
+/* One decode. out0: the access unit's result, out1: its time, out2: its size, out3: the pictures the
+   call reported, out4: the last Put's answer, out5: how far the movie is read. */
+static int yc_decode(const char *case_id, uint32_t (*fn)(const uint32_t *a))
+{
+    uint32_t out[6] = {0, 0, 0, 0, 0, 0}, rc = 0;
+    const int made = !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        out[0] = yc_next();
+        out[1] = s_yc_au[1];
+        out[2] = s_yc_au[5];
+        s_yc_pictures = 0;
+        sceKernelDcacheWritebackInvalidateAll();
+        rc = out[0] == 0u ? yc_do(case_id, fn, 0, 0, 0) : MV_NOT_CALLED;
+        sceKernelDcacheWritebackInvalidateAll();
+        out[3] = (uint32_t)s_yc_pictures;
+        out[4] = s_yc_put;
+        out[5] = s_yc_cursor;
+    }
+    mv_row(case_id, made, rc, out, 6);
+    return made && rc == 0u && !s_mv_blocked;
+}
+
+/* The buffer's own bytes. out0: how many of the first `count` differ from the 0xA5 fill, out1: the last
+   such offset, out2: the hash of the bytes from 128 on, out3..out18: its first sixteen words, each
+   that points into the buffer given as 0xB0000000 plus the offset. */
+static void yc_bytes(const char *case_id, int made, uint32_t count)
+{
+    uint32_t out[19];
+    memset(out, 0, sizeof(out));
+    if (made) {
+        for (uint32_t i = 0u; i < count; i++) {
+            if (s_yc_buffer[i] != 0xA5u) {
+                out[0]++;
+                out[1] = i;
+            }
+        }
+        out[2] = count > 128u ? yc_hash(s_yc_buffer + 128, count - 128u) : 0u;
+        for (uint32_t i = 0u; i < 16u; i++) {
+            const uint32_t word = ((const uint32_t *)s_yc_buffer)[i];
+            const uint32_t offset = (word & 0x1FFFFFFFu) - ((uint32_t)s_yc_buffer & 0x1FFFFFFFu);
+            out[3u + i] = offset < YC_BUFFER_CAP ? 0xB0000000u | offset : word;
+        }
+    }
+    hle_record(case_id, made ? "PASS" : "SKIP", 0u, out, 19);
+}
+
+/* One conversion into a destination filled with 0x5A5A5A5A. out0: how many pixels changed, out1, out2:
+   the first and the last of them, out3: the hash of the whole destination, out4..out7: the pixels at
+   the range's origin, 16 right and down of it, and at (20, 20) and (100, 100) of the destination. */
+static void yc_convert(const char *case_id, int made, int x, int y, int w, int h, int frame_width)
+{
+    uint32_t out[8] = {0, 0, 0, 0, 0, 0, 0, 0}, rc = 0;
+    made = made && !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        for (uint32_t i = 0u; i < YC_PIXELS; i++) {
+            s_yc_to[i] = 0x5A5A5A5Au;
+        }
+        s_yc_range[0] = x;
+        s_yc_range[1] = y;
+        s_yc_range[2] = w;
+        s_yc_range[3] = h;
+        sceKernelDcacheWritebackInvalidateAll();
+        rc = yc_do(case_id, yc_csc, (uint32_t)frame_width, 0, 0);
+        sceKernelDcacheWritebackInvalidateAll();
+        for (uint32_t i = 0u; i < YC_PIXELS; i++) {
+            if (s_yc_to[i] != 0x5A5A5A5Au) {
+                if (out[0]++ == 0u) {
+                    out[1] = i;
+                }
+                out[2] = i;
+            }
+        }
+        out[3] = yc_hash(s_yc_to, sizeof(s_yc_to));
+        out[4] = s_yc_to[0];
+        out[5] = s_yc_to[16 * YC_STRIDE + 16];
+        out[6] = s_yc_to[20 * YC_STRIDE + 20];
+        out[7] = s_yc_to[100 * YC_STRIDE + 100];
+    }
+    mv_row(case_id, made, rc, out, 8);
+}
+
+typedef struct YcRange {
+    const char *case_id;
+    int x, y, w, h, frame_width;
+} YcRange;
+
+/* Ranges and strides case 151 ran on a PSP before, all of which returned. */
+static const YcRange k_yc_ranges[] = {
+    {"yc-csc-sub", 16, 16, 64, 64, YC_STRIDE},     {"yc-csc-x-odd", 1, 0, 64, 64, YC_STRIDE},
+    {"yc-csc-x16", 16, 0, 464, 272, YC_STRIDE},    {"yc-csc-w-odd", 0, 0, 63, 64, YC_STRIDE},
+    {"yc-csc-wide", 0, 0, 496, 272, YC_STRIDE},    {"yc-csc-tall", 0, 0, 480, 288, YC_STRIDE},
+    {"yc-csc-neg", -16, 0, 64, 64, YC_STRIDE},     {"yc-csc-empty", 0, 0, 0, 0, YC_STRIDE},
+    {"yc-csc-fw480", 0, 0, 480, 272, 480},         {"yc-csc-fw256", 0, 0, 480, 272, 256},
+    {"yc-csc-sub-y0", 16, 0, 64, 64, YC_STRIDE},   {"yc-csc-sub-y1", 16, 1, 64, 64, YC_STRIDE},
+    {"yc-csc-sub-y32", 16, 32, 64, 64, YC_STRIDE}, {"yc-csc-sub-y160", 16, 160, 64, 64, YC_STRIDE},
+    {"yc-csc-sub-y161", 16, 161, 64, 64, YC_STRIDE}, {"yc-csc-sub-y200", 16, 200, 64, 64, YC_STRIDE},
+    {"yc-csc-sub-yneg", 16, -16, 64, 64, YC_STRIDE}, {"yc-csc-sub-h-odd", 16, 16, 64, 63, YC_STRIDE},
+    {"yc-csc-y16-hrest", 0, 16, 480, 256, YC_STRIDE}, {"yc-csc-y16-hfull", 0, 16, 480, 272, YC_STRIDE},
+};
+
+static void yc_sizes(void)
+{
+    static const int modes[] = {1, 0, 2, 3, 4, -1};
+    static const char *const rows[] = {"yc-qsize-m1", "yc-qsize-m0", "yc-qsize-m2", "yc-qsize-m3", "yc-qsize-m4",
+                                       "yc-qsize-mneg"};
+    static const int dims[][2] = {{480, 272}, {16, 16}, {480, 288}, {496, 272}, {512, 272},
+                                  {720, 480}, {15, 16}, {16, 15}, {0, 0}};
+    for (uint32_t m = 0u; m < sizeof(rows) / sizeof(rows[0]); m++) {
+        uint32_t out[18];
+        const int made = !s_mv_blocked && s_yc_ready == 5;
+        memset(out, 0, sizeof(out));
+        if (made) {
+            hle_step(rows[m]);
+            for (uint32_t d = 0u; d < 9u; d++) {
+                s_yc_value = -1;
+                out[2u * d] = yc_do(NULL, yc_query_ycbcr, (uint32_t)modes[m], (uint32_t)dims[d][0], (uint32_t)dims[d][1]);
+                out[2u * d + 1u] = (uint32_t)s_yc_value;
+            }
+        }
+        mv_row(rows[m], made, out[0], out, 18);
+    }
+}
+
+/* The size of a mode's buffer for 480x272 and its set-up. out0: the size query's result, out1: the size.
+   Returns the size when the buffer can be used. */
+static uint32_t yc_prepare(const char *case_id, int mode)
+{
+    uint32_t out[2] = {0, 0}, rc = 0;
+    const int made = !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        s_yc_value = -1;
+        out[0] = yc_do(case_id, yc_query_ycbcr, (uint32_t)mode, YC_W, YC_H);
+        out[1] = (uint32_t)s_yc_value;
+        memset(s_yc_buffer, 0xA5, sizeof(s_yc_buffer));
+        s_yc_pointer = s_yc_buffer;
+        sceKernelDcacheWritebackInvalidateAll();
+        rc = out[0] == 0u && out[1] > 0u && out[1] <= YC_BUFFER_CAP ? yc_do(NULL, yc_init_ycbcr, (uint32_t)mode, 0, 0)
+                                                                 : MV_NOT_CALLED;
+        sceKernelDcacheWritebackInvalidateAll();
+    }
+    mv_row(case_id, made, rc, out, 2);
+    return made && rc == 0u && !s_mv_blocked ? out[1] : 0u;
+}
+
+/* A stop. out0: the pictures it reported. */
+static void yc_stop(const char *case_id, int made, uint32_t (*fn)(const uint32_t *a))
+{
+    uint32_t out[1] = {0}, rc = 0;
+    made = made && !s_mv_blocked && s_yc_ready == 5;
+    if (made) {
+        s_yc_value = -1;
+        rc = yc_do(case_id, fn, 0, 0, 0);
+        out[0] = (uint32_t)s_yc_value;
+    }
+    mv_row(case_id, made, rc, out, 1);
+}
+
+static void yc_mode_one(void)
+{
+    yc_open("yc-m1-open");
+    yc_sizes();
+    const uint32_t size = yc_prepare("yc-m1-init", 1);
+    yc_bytes("yc-m1-after-init", size != 0u, size);
+    int ok = size != 0u && size <= sizeof(s_yc_copy);
+    ok = yc_decode("yc-m1-decode-1", yc_decode_ycbcr) && ok;
+    ok = yc_decode("yc-m1-decode-2", yc_decode_ycbcr) && ok;
+    ok = yc_decode("yc-m1-decode-3", yc_decode_ycbcr) && ok && s_yc_pictures > 0;
+    yc_bytes("yc-m1-picture", ok, size);
+    if (ok) {
+        memcpy(s_yc_copy, s_yc_buffer, size);
+    }
+    uint32_t out[16], rc = 0;
+    memset(out, 0, sizeof(out));
+    const int made = ok && !s_mv_blocked;
+    if (made) {
+        for (uint32_t i = 0u; i < 32u; i++) {
+            s_yc_detail[i] = 0xCAFE0000u | i;
+        }
+        sceKernelDcacheWritebackInvalidateAll();
+        rc = yc_do("yc-detail", yc_detail, 0, 0, 0);
+        sceKernelDcacheWritebackInvalidateAll();
+        memcpy(out, s_yc_detail, sizeof(out));
+    }
+    mv_row("yc-detail", made, rc, out, 16);
+
+    /* The picture as decoded; every byte past the first 128 set to 0x80; the first 128 cleared; the
+       first and third plane pointers exchanged. */
+    yc_convert("yc-csc-full", ok, 0, 0, YC_W, YC_H, YC_STRIDE);
+    if (ok) {
+        memset(s_yc_buffer + 128, 0x80, size - 128u);
+    }
+    yc_convert("yc-csc-planes80", ok, 0, 0, YC_W, YC_H, YC_STRIDE);
+    if (ok) {
+        memcpy(s_yc_buffer, s_yc_copy, size);
+        memset(s_yc_buffer, 0, 128);
+    }
+    yc_convert("yc-csc-head0", ok, 0, 0, YC_W, YC_H, YC_STRIDE);
+    if (ok) {
+        memcpy(s_yc_buffer, s_yc_copy, size);
+        uint32_t *header = (uint32_t *)s_yc_buffer;
+        const uint32_t plane = header[4];
+        header[4] = header[6];
+        header[6] = plane;
+    }
+    yc_convert("yc-csc-swap02", ok, 0, 0, YC_W, YC_H, YC_STRIDE);
+    if (ok) {
+        memcpy(s_yc_buffer, s_yc_copy, size);
+    }
+    for (uint32_t i = 0u; i < sizeof(k_yc_ranges) / sizeof(k_yc_ranges[0]); i++) {
+        const YcRange *r = &k_yc_ranges[i];
+        yc_convert(r->case_id, ok, r->x, r->y, r->w, r->h, r->frame_width);
+    }
+    /* The three 16-bit formats, then 32 bits again. */
+    static const char *const formats[] = {"yc-csc-5650", "yc-csc-5551", "yc-csc-4444", "yc-csc-8888"};
+    static const char *const switches[] = {"yc-format-5650", "yc-format-5551", "yc-format-4444", "yc-format-8888"};
+    for (uint32_t f = 0u; f < 4u; f++) {
+        const int able = ok && !s_mv_blocked;
+        const uint32_t set = able ? yc_do(switches[f], yc_decode_mode, f, 0, 0) : 0u;
+        mv_row(switches[f], able, set, NULL, 0);
+        yc_convert(formats[f], able && set == 0u, 0, 0, 64, 64, YC_STRIDE);
+    }
+    yc_stop("yc-m1-stop", ok, yc_stop_ycbcr);
+
+    /* The direct decode of the pictures after those, into the destination itself. */
+    for (uint32_t i = 0u; i < YC_PIXELS; i++) {
+        s_yc_to[i] = 0x5A5A5A5Au;
+    }
+    s_yc_pointer = s_yc_to;
+    int direct = yc_decode("yc-direct-1", yc_decode_direct);
+    direct = yc_decode("yc-direct-2", yc_decode_direct) && direct;
+    uint32_t seen[5] = {0, 0, 0, 0, 0};
+    if (direct) {
+        seen[0] = yc_hash(s_yc_to, sizeof(s_yc_to));
+        seen[1] = s_yc_to[0];
+        seen[2] = s_yc_to[16 * YC_STRIDE + 16];
+        seen[3] = s_yc_to[20 * YC_STRIDE + 20];
+        seen[4] = s_yc_to[100 * YC_STRIDE + 100];
+    }
+    hle_record("yc-direct-picture", direct ? "PASS" : "SKIP", 0u, seen, 5);
+    yc_stop("yc-direct-stop", direct, yc_stop_direct);
+    yc_close("yc-m1-close");
+}
+
+static int hle_run(void)
+{
+    mv_build_movie();
+    const int linked = mv_load_mpeg("yc-load");
+    const uint32_t started = linked ? yc_do("yc-init", yc_init, 0, 0, 0) : 0u;
+    mv_row("yc-init", linked, started, NULL, 0);
+    uint32_t out[2] = {0, 0};
+    const int ready = linked && started == 0u && !s_mv_blocked;
+    if (ready) {
+        out[0] = yc_do("yc-memory", yc_ring_query, YC_PACKETS, 0, 0);
+        out[1] = yc_do(NULL, yc_query, 0, 0, 0);
+        if (out[0] > 0u && out[0] <= YC_RING_CAP && out[1] > 0u && out[1] <= YC_MPEG_CAP) {
+            s_yc_ring_size = out[0];
+            s_yc_mpeg_size = out[1];
+        }
+    }
+    mv_row("yc-memory", ready, 0u, out, 2);
+    yc_mode_one();
+
+    /* Mode 2, two decodes as before. */
+    yc_open("yc-m2-open");
+    uint32_t size = yc_prepare("yc-m2-init", 2);
+    yc_bytes("yc-m2-after-init", size != 0u, size);
+    int ok = yc_decode("yc-m2-decode-1", yc_decode_ycbcr);
+    ok = yc_decode("yc-m2-decode-2", yc_decode_ycbcr) && ok;
+    yc_bytes("yc-m2-picture", ok, size);
+    yc_convert("yc-m2-csc", ok, 0, 0, YC_W, YC_H, YC_STRIDE);
+    yc_stop("yc-m2-stop", ok, yc_stop_ycbcr);
+    yc_close("yc-m2-close");
+
+    /* Mode 3, last, and one decode only: the second never returned on three boots. No stop and no
+       conversion follows it; those were never reached. */
+    yc_open("yc-m3-open");
+    size = yc_prepare("yc-m3-init", 3);
+    yc_bytes("yc-m3-after-init", size != 0u, size);
+    ok = yc_decode("yc-m3-decode-1", yc_decode_ycbcr);
+    yc_bytes("yc-m3-picture", ok, size);
+    yc_close("yc-m3-close");
+
+    const int able = ready && !s_mv_blocked;
+    mv_row("yc-finish", able, able ? yc_do("yc-finish", yc_finish, 0, 0, 0) : 0u, NULL, 0);
+    mv_unload_mpeg("yc-unload");
+    return !s_mv_blocked;
+}
+
+#endif /* HLE_CASE_MPEG_YCBCR */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_PSMF_PLAYER
+
+__asm__(MV_LIBRARY("mv_scePsmfPlayer", "scePsmfPlayer")
+        MV_STUB("mv_scePsmfPlayer", 0x235D8787, nkPlayerCreate)
+        MV_STUB("mv_scePsmfPlayer", 0x9B71A274, nkPlayerDelete)
+        MV_STUB("mv_scePsmfPlayer", 0x58B83577, nkPlayerSetPsmfCB)
+        MV_STUB("mv_scePsmfPlayer", 0x2D0E4E0A, nkPlayerSetTempBuf)
+        MV_STUB("mv_scePsmfPlayer", 0x1E57A8E7, nkPlayerConfigPlayer)
+        MV_STUB("mv_scePsmfPlayer", 0x95A84EE5, nkPlayerStart)
+        MV_STUB("mv_scePsmfPlayer", 0xA0B8CA55, nkPlayerUpdate)
+        MV_STUB("mv_scePsmfPlayer", 0xF8EF08A6, nkPlayerGetCurrentStatus)
+        MV_STUB("mv_scePsmfPlayer", 0x3EA82A4B, nkPlayerGetAudioOutSize)
+        MV_STUB("mv_scePsmfPlayer", 0x1078C008, nkPlayerStop)
+        MV_STUB("mv_scePsmfPlayer", 0x2BEB1569, nkPlayerBreak)
+        MV_STUB("mv_scePsmfPlayer", 0xE792CD94, nkPlayerReleasePsmf)
+        MV_STUB("mv_scePsmfPlayer", 0x46F61F8B, nkPlayerGetVideoData)
+        ".text\n");
+uint32_t nkMpegFinish(void);
+uint32_t nkPlayerCreate(void **player, void *data);
+uint32_t nkPlayerDelete(void **player);
+uint32_t nkPlayerSetPsmfCB(void **player, const char *path);
+uint32_t nkPlayerSetTempBuf(void **player, void *buffer, uint32_t size);
+uint32_t nkPlayerConfigPlayer(void **player, int key, int value);
+uint32_t nkPlayerStart(void **player, void *data, int pts);
+uint32_t nkPlayerUpdate(void **player);
+uint32_t nkPlayerGetCurrentStatus(void **player);
+uint32_t nkPlayerGetAudioOutSize(void **player);
+uint32_t nkPlayerStop(void **player);
+uint32_t nkPlayerBreak(void **player);
+uint32_t nkPlayerReleasePsmf(void **player);
+uint32_t nkPlayerGetVideoData(void **player, void *data);
+
+#define PP_BUFFER_BYTES 0x300000u
+#define PP_TEMP_BYTES 0x10000u
+#define PP_STATUS_PLAYING 4u
+#define PP_MOVIE_PATH "host0:/nk_probe_movie.pmf"
+
+static uint8_t s_pp_buffer[PP_BUFFER_BYTES] __attribute__((aligned(64)));
+static uint8_t s_pp_temp[PP_TEMP_BYTES] __attribute__((aligned(64)));
+static uint8_t s_pp_picture[512u * 272u * 4u] __attribute__((aligned(64)));
+static void *s_pp_player;
+static int s_pp_linked;
+
+typedef uint32_t (*PpOne)(void **player);
+static uint32_t pp_one(const uint32_t *a) { return ((PpOne)a[0])(&s_pp_player); }
+static uint32_t pp_create(const uint32_t *a)
+{
+    uint32_t data[3] = {(uint32_t)s_pp_buffer, a[0], a[1]};
+    return nkPlayerCreate(&s_pp_player, data);
+}
+static uint32_t pp_mpeg_init(const uint32_t *a) { (void)a; return nkMpegInit(); }
+static uint32_t pp_mpeg_finish(const uint32_t *a) { (void)a; return nkMpegFinish(); }
+static uint32_t pp_temp(const uint32_t *a) { return nkPlayerSetTempBuf(&s_pp_player, s_pp_temp, a[0]); }
+static uint32_t pp_config(const uint32_t *a) { return nkPlayerConfigPlayer(&s_pp_player, (int)a[0], (int)a[1]); }
+static uint32_t pp_set(const uint32_t *a) { return nkPlayerSetPsmfCB(&s_pp_player, (const char *)a[0]); }
+static uint32_t pp_start(const uint32_t *a)
+{
+    uint32_t data[6] = {a[0], a[1], a[2], a[3], a[4], a[5]};
+    return nkPlayerStart(&s_pp_player, data, (int)a[6]);
+}
+static uint32_t pp_video(const uint32_t *a)
+{
+    (void)a;
+    uint32_t data[3] = {512u, (uint32_t)s_pp_picture, 0u};
+    return nkPlayerGetVideoData(&s_pp_player, data);
+}
+
+/* A player row. result: the call's. out0: the status right after it, out1: whether the player word is
+   set, out2: how long the call took in microseconds. */
+static uint32_t pp_row(const char *case_id, uint32_t (*fn)(const uint32_t *a), uint32_t a0, uint32_t a1,
+                       uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6)
+{
+    uint32_t out[3] = {0, 0, 0}, rc = 0;
+    const int made = s_pp_linked && !s_mv_blocked;
+    if (made) {
+        hle_step(case_id);
+        const uint32_t before = (uint32_t)sceKernelGetSystemTimeLow();
+        rc = mv_call(NULL, fn, a0, a1, a2, a3, a4, a5, a6);
+        out[2] = (uint32_t)sceKernelGetSystemTimeLow() - before;
+        out[1] = s_pp_player != NULL;
+        const int returned = !s_mv_blocked;
+        if (returned) {
+            out[0] = mv_call(NULL, pp_one, (uint32_t)nkPlayerGetCurrentStatus, 0, 0, 0, 0, 0, 0);
+        }
+    }
+    mv_row(case_id, made, rc, out, 3);
+    return made ? rc : MV_NOT_CALLED;
+}
+
+static uint32_t pp_plain(const char *case_id, PpOne fn)
+{
+    return pp_row(case_id, pp_one, (uint32_t)fn, 0, 0, 0, 0, 0, 0);
+}
+static uint32_t pp_go(const char *case_id, uint32_t codec, uint32_t stream, uint32_t mode)
+{
+    return pp_row(case_id, pp_start, codec, stream, 0u, 0u, mode, 1u, 0u);
+}
+
+static uint32_t mv_load_module(const uint32_t *a) { return (uint32_t)sceUtilityLoadModule((int)a[0]); }
+static uint32_t mv_unload_module(const uint32_t *a) { return (uint32_t)sceUtilityUnloadModule((int)a[0]); }
+
+#define PP_FIRST_UTILITY 0x0304u
+#define PP_UTILITIES 12u
+static uint8_t s_pp_loaded[PP_UTILITIES];
+
+/* Which of the console's utility modules brings scePsmfPlayer: each audio and video module after
+   mpegbase (0x0303), the documented ones and the numbers behind them. out0..out11: the load results,
+   out12: whether the library is linked afterwards. */
+static void pp_console_modules(void)
+{
+    uint32_t out[PP_UTILITIES + 1u];
+    for (uint32_t i = 0u; i < PP_UTILITIES; i++) {
+        out[i] = s_pp_linked ? MV_NOT_CALLED
+                             : mv_call(i == 0u ? "pp-console-modules" : NULL, mv_load_module,
+                                       PP_FIRST_UTILITY + i, 0, 0, 0, 0, 0, 0);
+        s_pp_loaded[i] = out[i] == 0u;
+        s_pp_linked = mv_linked((const void *)nkPlayerCreate, 0x235D8787u) == 1u;
+        if (s_pp_loaded[i] && !s_pp_linked) {
+            (void)mv_call(NULL, mv_unload_module, PP_FIRST_UTILITY + i, 0, 0, 0, 0, 0, 0);
+            s_pp_loaded[i] = 0u;
+        }
+    }
+    out[PP_UTILITIES] = mv_linked((const void *)nkPlayerCreate, 0x235D8787u);
+    mv_row("pp-console-modules", 1, out[PP_UTILITIES], out, PP_UTILITIES + 1u);
+}
+
+static SceUID s_pp_modules[2] = {-1, -1};
+
+static uint32_t pp_unload_file(const uint32_t *a)
+{
+    int status = 0;
+    const int stopped = sceKernelStopModule((SceUID)a[0], 0, NULL, &status, NULL);
+    const int unloaded = sceKernelUnloadModule((SceUID)a[0]);
+    return stopped < 0 ? (uint32_t)stopped : unloaded < 0 ? (uint32_t)unloaded : 0u;
+}
+
+#ifdef PSMF_PLAYER_PATH
+__asm__(MV_LIBRARY_AS("mv_sceUmdUser", "sceUmdUser", "0x40010000")
+        MV_STUB("mv_sceUmdUser", 0x46EBB729, nkUmdCheckMedium)
+        MV_STUB("mv_sceUmdUser", 0xC6183D47, nkUmdActivate)
+        MV_STUB("mv_sceUmdUser", 0x56202973, nkUmdWaitDriveStatWithTimer)
+        ".text\n");
+int nkUmdCheckMedium(void);
+int nkUmdActivate(int unit, const char *drive);
+int nkUmdWaitDriveStatWithTimer(int state, uint32_t limit);
+#define PP_DRIVE_READY 0x20     /* PSP_UMD_READY */
+
+/* A file on the disc in the drive: the drive is started first, for at most four seconds. */
+static uint32_t pp_start_disc(const uint32_t *a)
+{
+    (void)a;
+    if (nkUmdCheckMedium() == 0) {
+        return 0x80010013u;         /* no such device: the drive is empty */
+    }
+    const int started = nkUmdActivate(1, "disc0:");
+    if (started < 0) {
+        return (uint32_t)started;
+    }
+    const int ready = nkUmdWaitDriveStatWithTimer(PP_DRIVE_READY, 4000000u);
+    return ready < 0 ? (uint32_t)ready : 0u;
+}
+
+static uint32_t pp_load_file(const uint32_t *a)
+{
+    int status = 0;
+    const SceUID module = sceKernelLoadModule((const char *)a[0], 0, NULL);
+    if (module < 0) {
+        return (uint32_t)module;
+    }
+    s_pp_modules[a[1]] = module;
+    const int started = sceKernelStartModule(module, 0, NULL, &status, NULL);
+    return started < 0 ? (uint32_t)started : 0u;
+}
+#endif
+
+/* The operator's own module files, when the build names them. out0, out1: the results for the scePsmf
+   library and the player (or for the disc drive, when that failed first); out2: whether the player's library is linked afterwards. */
+static void pp_named_modules(void)
+{
+    uint32_t out[3] = {MV_NOT_CALLED, MV_NOT_CALLED, 0u};
+    int made = 0;
+#ifdef PSMF_PLAYER_PATH
+    if (!s_pp_linked && !s_mv_blocked) {
+        static const char player[] = PSMF_PLAYER_PATH;
+        made = 1;
+        out[1] = strncmp(player, "disc0:", 6) == 0 ? mv_call("pp-named-disc", pp_start_disc, 0, 0, 0, 0, 0, 0, 0) : 0u;
+#ifdef PSMF_LIB_PATH
+        if (out[1] == 0u) {
+            out[0] = mv_call("pp-named-modules", pp_load_file, (uint32_t)PSMF_LIB_PATH, 0, 0, 0, 0, 0, 0);
+        }
+#endif
+        if (out[1] == 0u) {
+            out[1] = mv_call("pp-named-player", pp_load_file, (uint32_t)player, 1, 0, 0, 0, 0, 0);
+        }
+        s_pp_linked = mv_linked((const void *)nkPlayerCreate, 0x235D8787u) == 1u;
+    }
+#endif
+    out[2] = mv_linked((const void *)nkPlayerCreate, 0x235D8787u);
+    mv_row("pp-named-modules", made, made ? out[1] : 0u, out, 3);
+}
+
+static int pp_write_movie(void)
+{
+    uint32_t out[1] = {0};
+    int wrote = -1;
+    if (s_pp_linked) {
+        hle_step("pp-movie");
+        mv_build_movie();
+        out[0] = s_mv_movie_bytes;
+        const SceUID fd = sceIoOpen(PP_MOVIE_PATH, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+        wrote = fd < 0 ? fd : sceIoWrite(fd, s_mv_movie, s_mv_movie_bytes);
+        if (fd >= 0) {
+            (void)sceIoClose(fd);
+        }
+    }
+    mv_row("pp-movie", s_pp_linked, (uint32_t)wrote, out, 1);
+    return wrote == (int)s_mv_movie_bytes;
+}
+
+/* Up to 150 frames, 1/60 s apart, of Update and GetVideoData, until the status leaves PLAYING. out0: frames,
+   out1: Updates that did not answer 0, out2: the first such answer, out3: pictures delivered, out4: the
+   first refusal of the picture call, out5: the status at the end. */
+static void pp_play(void)
+{
+    uint32_t out[6] = {0, 0, 0, 0, 0, 0};
+    const int made = s_pp_linked && !s_mv_blocked;
+    if (made) {
+        hle_step("pp-play");
+        for (out[5] = PP_STATUS_PLAYING; out[0] < 150u && out[5] == PP_STATUS_PLAYING && !s_mv_blocked; out[0]++) {
+            const uint32_t updated = mv_call(NULL, pp_one, (uint32_t)nkPlayerUpdate, 0, 0, 0, 0, 0, 0);
+            if (updated != 0u && out[1]++ == 0u) {
+                out[2] = updated;
+            }
+            const uint32_t picture = mv_call(NULL, pp_video, 0, 0, 0, 0, 0, 0, 0);
+            if (picture == 0u) {
+                out[3]++;
+            } else if (out[4] == 0u) {
+                out[4] = picture;
+            }
+            out[5] = mv_call(NULL, pp_one, (uint32_t)nkPlayerGetCurrentStatus, 0, 0, 0, 0, 0, 0);
+            if (out[0] % 30u == 0u) {
+                hle_step("pp-play-frames");
+            }
+            (void)sceKernelDelayThread(16683);
+        }
+    }
+    mv_row("pp-play", made, s_mv_blocked ? MV_WAIT_TIMEOUT : out[5], out, 6);
+}
+
+static int hle_run(void)
+{
+    const int mpeg = mv_load_mpeg("pp-load");
+    if (mpeg) {
+        s_pp_linked = mv_linked((const void *)nkPlayerCreate, 0x235D8787u) == 1u;
+    }
+    pp_console_modules();
+    pp_named_modules();
+    const int movie = pp_write_movie();
+
+    /* Without sceMpegInit, as a PSP refused it (boot 406); every other row is after it. */
+    (void)pp_row("pp-create-no-init", pp_create, PP_BUFFER_BYTES, 0x20u, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-mpeg-init", pp_mpeg_init, 0, 0, 0, 0, 0, 0, 0);
+
+    /* Create: a buffer one byte under the size the runtime accepts, priorities outside its range, a
+       good one, and a second one over the live player. */
+    (void)pp_row("pp-create-small", pp_create, 0x285800u - 1u, 0x20u, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-create-prio-low", pp_create, PP_BUFFER_BYTES, 0x0Fu, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-create-prio-high", pp_create, PP_BUFFER_BYTES, 0x6Eu, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-create", pp_create, PP_BUFFER_BYTES, 0x20u, 0, 0, 0, 0, 0);
+
+    /* Created, no movie yet. This player makes the whole way to the end of the movie; what could spoil it
+       (Stop, Break and Release too early, a missing file, a refused start) is asked of the next one. */
+    (void)pp_plain("pp-init-update", nkPlayerUpdate);
+    (void)pp_go("pp-init-start", 0x0Eu, 0u, 0u);
+    (void)pp_plain("pp-init-audio-size", nkPlayerGetAudioOutSize);
+    static const int config[][2] = {{0, 0}, {0, 1}, {0, 2}, {0, -1}, {1, -2}, {1, -1}, {1, 0}, {1, 4}, {2, 0}, {-1, 0}, {1, 3}};
+    static const char *const config_rows[] = {"pp-config-loop-0", "pp-config-loop-1", "pp-config-loop-2", "pp-config-loop-neg",
+                                              "pp-config-pixel-neg2", "pp-config-pixel-neg1", "pp-config-pixel-0",
+                                              "pp-config-pixel-4", "pp-config-key-2", "pp-config-key-neg", "pp-config-pixel-3"};
+    for (uint32_t i = 0u; i < sizeof(config_rows) / sizeof(config_rows[0]); i++) {
+        (void)pp_row(config_rows[i], pp_config, (uint32_t)config[i][0], (uint32_t)config[i][1], 0, 0, 0, 0, 0);
+    }
+    (void)pp_row("pp-temp-small", pp_temp, PP_TEMP_BYTES - 1u, 0, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-temp", pp_temp, PP_TEMP_BYTES, 0, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-temp-twice", pp_temp, PP_TEMP_BYTES, 0, 0, 0, 0, 0, 0);
+
+    /* The movie, twice. */
+    (void)pp_row("pp-set", pp_set, (uint32_t)PP_MOVIE_PATH, 0, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-set-twice", pp_set, (uint32_t)PP_MOVIE_PATH, 0, 0, 0, 0, 0, 0);
+
+    /* The movie is set, not started. */
+    (void)pp_row("pp-standby-temp", pp_temp, PP_TEMP_BYTES, 0, 0, 0, 0, 0, 0);
+    (void)pp_plain("pp-standby-update", nkPlayerUpdate);
+    (void)pp_plain("pp-standby-audio-size", nkPlayerGetAudioOutSize);
+
+    /* Playing. */
+    (void)pp_go("pp-start", 0x0Eu, 0u, 0u);
+    (void)pp_go("pp-start-twice", 0x0Eu, 0u, 0u);
+    (void)pp_plain("pp-playing-update", nkPlayerUpdate);
+    (void)pp_plain("pp-playing-audio-size", nkPlayerGetAudioOutSize);
+    (void)pp_row("pp-playing-config", pp_config, 0u, 1u, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-playing-temp", pp_temp, PP_TEMP_BYTES, 0, 0, 0, 0, 0, 0);
+    pp_play();
+    (void)pp_plain("pp-played-update", nkPlayerUpdate);
+    (void)pp_plain("pp-played-break", nkPlayerBreak);
+    (void)pp_plain("pp-break-twice", nkPlayerBreak);
+    (void)pp_plain("pp-stop", nkPlayerStop);
+    (void)pp_plain("pp-stop-twice", nkPlayerStop);
+    (void)pp_go("pp-restart", 0x0Eu, 0u, 0u);
+    (void)pp_plain("pp-restop", nkPlayerStop);
+    (void)pp_plain("pp-release", nkPlayerReleasePsmf);
+    (void)pp_plain("pp-release-twice", nkPlayerReleasePsmf);
+    (void)pp_plain("pp-delete", nkPlayerDelete);
+
+    /* Deleted: every call once more on the same player word. */
+    (void)pp_plain("pp-gone-delete", nkPlayerDelete);
+    (void)pp_plain("pp-gone-update", nkPlayerUpdate);
+    (void)pp_plain("pp-gone-stop", nkPlayerStop);
+    (void)pp_plain("pp-gone-break", nkPlayerBreak);
+    (void)pp_plain("pp-gone-release", nkPlayerReleasePsmf);
+    (void)pp_plain("pp-gone-audio-size", nkPlayerGetAudioOutSize);
+    (void)pp_row("pp-gone-config", pp_config, 0u, 1u, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-gone-temp", pp_temp, PP_TEMP_BYTES, 0, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-gone-set", pp_set, (uint32_t)PP_MOVIE_PATH, 0, 0, 0, 0, 0, 0);
+    (void)pp_go("pp-gone-start", 0x0Eu, 0u, 0u);
+
+    /* A second player for the early and refused calls. */
+    (void)pp_row("pp-state-create", pp_create, PP_BUFFER_BYTES, 0x20u, 0, 0, 0, 0, 0);
+    (void)pp_plain("pp-init-release", nkPlayerReleasePsmf);
+    (void)pp_plain("pp-init-stop", nkPlayerStop);
+    (void)pp_plain("pp-init-break", nkPlayerBreak);
+    (void)pp_row("pp-state-temp", pp_temp, PP_TEMP_BYTES, 0, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-set-missing", pp_set, (uint32_t)"host0:/nk_probe_no_movie.pmf", 0, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-state-set", pp_set, (uint32_t)PP_MOVIE_PATH, 0, 0, 0, 0, 0, 0);
+    (void)pp_go("pp-start-codec", 0x0Bu, 0u, 0u);
+    (void)pp_go("pp-start-stream", 0x0Eu, 9u, 0u);
+    (void)pp_go("pp-start-mode", 0x0Eu, 0u, 9u);
+    (void)pp_plain("pp-standby-stop", nkPlayerStop);
+    (void)pp_plain("pp-standby-break", nkPlayerBreak);
+    (void)pp_go("pp-state-start", 0x0Eu, 0u, 0u);
+    (void)pp_plain("pp-state-delete", nkPlayerDelete);
+
+    /* The riskiest last: deleted while the movie plays, and created over a live player. */
+    (void)pp_row("pp-again-create", pp_create, PP_BUFFER_BYTES, 0x20u, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-again-temp", pp_temp, PP_TEMP_BYTES, 0, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-again-set", pp_set, (uint32_t)PP_MOVIE_PATH, 0, 0, 0, 0, 0, 0);
+    (void)pp_go("pp-again-start", 0x0Eu, 0u, 0u);
+    (void)pp_plain("pp-delete-playing", nkPlayerDelete);
+    (void)pp_row("pp-third-create", pp_create, PP_BUFFER_BYTES, 0x20u, 0, 0, 0, 0, 0);
+    (void)pp_row("pp-create-over", pp_create, PP_BUFFER_BYTES, 0x20u, 0, 0, 0, 0, 0);
+    (void)pp_plain("pp-delete-last", nkPlayerDelete);
+    (void)pp_row("pp-mpeg-finish", pp_mpeg_finish, 0, 0, 0, 0, 0, 0, 0);
+
+    if (s_pp_linked) {
+        (void)sceIoRemove(PP_MOVIE_PATH);
+    }
+    /* What was loaded goes again, the player before what it uses. */
+    uint32_t left = 0u;
+    if (!s_mv_blocked) {
+        hle_step("pp-unload");
+        for (int i = 1; i >= 0; i--) {
+            if (s_pp_modules[i] >= 0) {
+                left += mv_call(NULL, pp_unload_file, (uint32_t)s_pp_modules[i], 0, 0, 0, 0, 0, 0) != 0u;
+            }
+        }
+        for (uint32_t i = 0u; i < PP_UTILITIES; i++) {
+            if (s_pp_loaded[i]) {
+                left += mv_call(NULL, mv_unload_module, PP_FIRST_UTILITY + i, 0, 0, 0, 0, 0, 0) != 0u;
+            }
+        }
+    }
+    hle_record("pp-unload", s_mv_blocked ? "SKIP" : "PASS", left, NULL, 0);
+    mv_unload_mpeg("pp-unload-mpeg");
+    return !s_mv_blocked && (movie || !s_pp_linked);
+}
+
+#endif /* HLE_CASE_PSMF_PLAYER */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_NET_ARGS || PSP_ORACLE_CASE == HLE_CASE_USER_MISC || \
+    PSP_ORACLE_CASE == HLE_CASE_UTILITY_ARGS || PSP_ORACLE_CASE == HLE_CASE_IMPOSE_LANGUAGE || \
+    PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY || PSP_ORACLE_CASE == HLE_CASE_LIBC_POINTERS
+
+/* #6094: six cases that share one way to run. The calls run on a worker thread, and the main
+   thread waits for it with a timeout, so a call that never returns ends the case and is named by the
+   last step marker. Every row is written as soon as its calls are done. Rows that were not reached are
+   written as SKIP by the main thread, so the shape is fixed. Rows hold raw return words. */
+
+typedef struct HleArgRow {
+    const char *case_id;
+    uint32_t words;
+} HleArgRow;
+
+static volatile uint32_t s_arg_next;     /* rows written so far */
+static volatile int s_arg_stop;          /* the worker found a state it must not go on from */
+
+static void hle_arg_row(const HleArgRow *rows, uint32_t result, const uint32_t *out)
+{
+    const uint32_t index = s_arg_next;
+    s_arg_next = index + 1u;
+    hle_record(rows[index].case_id, "PASS", result, out, rows[index].words);
+}
+
+static void hle_arg_skip_to(const HleArgRow *rows, uint32_t end)
+{
+    for (uint32_t index = s_arg_next; index < end; index++) {
+        s_arg_next = index + 1u;
+        hle_skip(rows[index].case_id, rows[index].words);
+    }
+}
+
+/* The address of a call whose PSPSDK declaration returns nothing, for a call that keeps what it leaves in
+   $v0. It goes through a volatile, because GCC turns a call it can see through another type into a trap. */
+__attribute__((unused)) static uintptr_t hle_arg_address(uintptr_t function)
+{
+    volatile uintptr_t address = function;
+    return address;
+}
+
+__attribute__((unused)) static void hle_arg_fill(uint32_t *out, uint32_t words)
+{
+    for (uint32_t i = 0; i < words; i++) {
+        out[i] = HLE_SENTINEL;
+    }
+}
+
+/* 1 when the worker ended by itself within `wait_us`, 0 when it did not and is gone now, -1 when it
+   could not be ended. */
+static int hle_arg_worker(const char *name, SceKernelThreadEntry entry, uint32_t wait_us)
+{
+    const SceUID worker = sceKernelCreateThread(name, entry, 0x20, 0x8000, THREAD_ATTR_USER, NULL);
+    if (worker < 0) {
+        return 0;
+    }
+    if (sceKernelStartThread(worker, 0, NULL) < 0) {
+        (void)sceKernelDeleteThread(worker);
+        return 0;
+    }
+    SceUInt timeout = wait_us;
+    if (sceKernelWaitThreadEnd(worker, &timeout) >= 0) {
+        (void)sceKernelDeleteThread(worker);
+        return 1;
+    }
+    hle_step("worker-timeout");
+    return sceKernelTerminateDeleteThread(worker) >= 0 ? 0 : -1;
+}
+
+/* Code of this module could still run after an unload: module_stop refuses, no completion line is
+   written, and the runner asks for a power cycle (as hle-adhoc-pdp does). */
+__attribute__((unused)) static void hle_arg_unsafe(const char *step)
+{
+    s_hle_main_thread = -1;
+    hle_step(step);
+    for (;;) {
+        (void)sceKernelSleepThread();
+    }
+}
+#endif
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_NET_ARGS
+
+/* What sceNet's address text calls and the ad hoc control library's Init, AddHandler, DelHandler and
+   Term answer in the wrong and in the right order. The build can link no create, join, connect, scan,
+   disconnect or socket call (Makefile gate), so nothing is sent, and none that reads the console's own
+   address. The product code and every address are made up.
+
+   Rows:
+   - netarg-switch-begin, netarg-switch-end (2): sceWlanGetSwitchState, sceWlanDevIsPowerOn.
+   - netarg-load (2): the COMMON and ADHOC net modules.
+   - netarg-ether-preinit (3), before sceNetInit, and netarg-ether-<n> (3), after it:
+     sceNetEtherStrton of k_net_text's texts, each in a zeroed 64-byte buffer: the return, then the
+     8 output bytes (6 and 2 behind them), which held 0xA5 before.
+   - netarg-ntostr (7): sceNetEtherNtostr of 01 23 45 67 89 ab: the return and 24 bytes of text.
+   - netarg-init (2): sceNetInit, sceNetAdhocInit.
+   - netarg-before-init (4): AddHandler, DelHandler(0), GetState and Term before sceNetAdhocctlInit.
+   - netarg-initargs (11): sceNetAdhocctlInit(stack, priority, id type) for k_net_init's sets; one that
+     returns 0 is ended again at once.
+   - netarg-init-twice (2): a right Init, and a second one.
+   - netarg-handlers (6): AddHandler five times, and once with a NULL handler.
+   - netarg-delete (9): DelHandler of 100, -1 and 4; of 1, and of 1 again; AddHandler; DelHandler of 0
+     and 2; AddHandler.
+   - netarg-term-held (6): Term with handlers left; Term again; AddHandler, DelHandler(0) and GetState
+     with its state word after it.
+   - netarg-reinit (5): Init again; DelHandler(0); AddHandler; DelHandler of what it gave; Term.
+   - netarg-types (6): Init and Term with id type 1, with 2 and with -1.
+   - netarg-teardown (4): sceNetAdhocTerm, sceNetTerm, unload ADHOC, unload COMMON. */
+
+#include <pspnet.h>
+#include <pspnet_adhoc.h>
+#include <pspnet_adhocctl.h>
+#include <psputility_netmodules.h>
+#include <pspwlan.h>
+
+#define HLE_NET_MEASURE_WAIT_US 60000000u
+#define HLE_NET_TEARDOWN_WAIT_US 20000000u
+#define HLE_NET_STACK 0x2000
+#define HLE_NET_PRIORITY 0x20
+#define HLE_NET_INITS 11u
+
+static const HleArgRow k_net_rows[] = {
+    {"netarg-switch-begin", 2u}, {"netarg-load", 2u}, {"netarg-ether-preinit", 3u},
+    {"netarg-init", 2u},
+    {"netarg-ether-0", 3u}, {"netarg-ether-1", 3u}, {"netarg-ether-2", 3u}, {"netarg-ether-3", 3u},
+    {"netarg-ether-4", 3u}, {"netarg-ether-5", 3u}, {"netarg-ether-6", 3u}, {"netarg-ether-7", 3u},
+    {"netarg-ether-8", 3u}, {"netarg-ether-9", 3u},
+    {"netarg-ntostr", 7u}, {"netarg-before-init", 4u}, {"netarg-initargs", HLE_NET_INITS},
+    {"netarg-init-twice", 2u}, {"netarg-handlers", 6u}, {"netarg-delete", 9u},
+    {"netarg-term-held", 6u}, {"netarg-reinit", 5u}, {"netarg-types", 6u},
+    {"netarg-teardown", 4u}, {"netarg-switch-end", 2u},
+};
+#define HLE_NET_ROWS ((uint32_t)(sizeof(k_net_rows) / sizeof(k_net_rows[0])))
+#define HLE_NET_MEASURE_ROWS (HLE_NET_ROWS - 2u)
+
+static const char *const k_net_text[] = {
+    "01:23:45:67:89:ab",         /* 0 the usual form */
+    "01:23:45:67:89:AB",         /* 1 */
+    "01-23-45-67-89-ab",         /* 2 */
+    "0123456789ab",              /* 3 no separators */
+    "1:2:3:4:5:6",               /* 4 one digit each */
+    "01:23:45",                  /* 5 too short */
+    "",                          /* 6 */
+    "0g:23:45:67:89:ab",         /* 7 not a hex digit */
+    "01:23:45:67:89:ab:cd:ef",   /* 8 too long */
+    " 01:23:45:67:89:ab",        /* 9 a space first */
+};
+
+typedef struct HleNetInit {
+    int stack, priority, type;
+} HleNetInit;
+
+/* One wrong argument at a time, then two and three, which show the order of the checks. */
+static const HleNetInit k_net_init[HLE_NET_INITS] = {
+    {0xBFF, HLE_NET_PRIORITY, 0}, {HLE_NET_STACK, 0, 0}, {HLE_NET_STACK, 0x80, 0},
+    {HLE_NET_STACK, HLE_NET_PRIORITY, 3}, {HLE_NET_STACK, 0x0F, 0},
+    {HLE_NET_STACK, 0x70, 0}, {HLE_NET_STACK, 0x78, 0}, {0xBFF, 0, 0}, {0xBFF, HLE_NET_PRIORITY, 3},
+    {HLE_NET_STACK, 0, 3}, {0xBFF, 0, 3},
+};
+
+static volatile int s_net_common, s_net_adhoc, s_net_inited, s_net_adhoc_inited, s_net_ctl;
+static struct productStruct s_net_product;
+
+/* The PSPSDK declares both as returning nothing; what they leave in $v0 is what this case records. */
+typedef int (*HleNetStrton)(const char *name, unsigned char *mac);
+typedef int (*HleNetNtostr)(const unsigned char *mac, char *name);
+
+/* Never called: this case asks for no event. They only have to be five different functions. */
+static void hle_net_handler_0(int event, int error, void *arg) { (void)event; (void)error; (void)arg; }
+static void hle_net_handler_1(int event, int error, void *arg) { (void)event; (void)error; (void)arg; }
+static void hle_net_handler_2(int event, int error, void *arg) { (void)event; (void)error; (void)arg; }
+static void hle_net_handler_3(int event, int error, void *arg) { (void)event; (void)error; (void)arg; }
+static void hle_net_handler_4(int event, int error, void *arg) { (void)event; (void)error; (void)arg; }
+static uint32_t s_net_args[6];
+
+static uint32_t hle_net_add(const char *step, sceNetAdhocctlHandler handler, uint32_t n)
+{
+    hle_step(step);
+    return (uint32_t)sceNetAdhocctlAddHandler(handler, &s_net_args[n]);
+}
+
+static uint32_t hle_net_ctl_init(const char *step, int stack, int priority, int type)
+{
+    memset(&s_net_product, 0, sizeof(s_net_product));
+    s_net_product.unknown = type;
+    memcpy(s_net_product.product, "NKOR00000", sizeof(s_net_product.product));
+    hle_step(step);
+    const uint32_t rc = (uint32_t)sceNetAdhocctlInit(stack, priority, &s_net_product);
+    if (rc == 0u) {
+        s_net_ctl = 1;
+    }
+    return rc;
+}
+
+static uint32_t hle_net_ctl_term(const char *step)
+{
+    hle_step(step);
+    const uint32_t rc = (uint32_t)sceNetAdhocctlTerm();
+    if (rc == 0u) {
+        s_net_ctl = 0;
+    }
+    return rc;
+}
+
+static void hle_net_ether(const char *text)
+{
+    static char name[64];
+    static union {
+        unsigned char bytes[8];
+        uint32_t words[2];
+    } mac;
+    uint32_t w[3];
+    memset(name, 0, sizeof(name));
+    memcpy(name, text, strlen(text));
+    memset(mac.bytes, 0xA5, sizeof(mac.bytes));
+    hle_step(k_net_rows[s_arg_next].case_id);
+    w[0] = (uint32_t)((HleNetStrton)hle_arg_address((uintptr_t)sceNetEtherStrton))(name, mac.bytes);
+    w[1] = mac.words[0];
+    w[2] = mac.words[1];
+    hle_arg_row(k_net_rows, w[0], w);
+}
+
+static void hle_net_switch(const char *step)
+{
+    uint32_t w[2];
+    hle_step(step);
+    w[0] = (uint32_t)sceWlanGetSwitchState();
+    w[1] = (uint32_t)sceWlanDevIsPowerOn();
+    hle_arg_row(k_net_rows, w[0], w);
+}
+
+static int hle_net_measure(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    uint32_t w[12];
+    hle_net_switch("netarg-switch-begin");
+
+    hle_arg_fill(w, 2u);
+    hle_step("netarg-load-common");
+    w[0] = (uint32_t)sceUtilityLoadNetModule(PSP_NET_MODULE_COMMON);
+    if ((int)w[0] >= 0) {
+        s_net_common = 1;
+        hle_step("netarg-load-adhoc");
+        w[1] = (uint32_t)sceUtilityLoadNetModule(PSP_NET_MODULE_ADHOC);
+        s_net_adhoc = (int)w[1] >= 0;
+    }
+    hle_arg_row(k_net_rows, w[0], w);
+    if (!s_net_adhoc) {
+        return 0;
+    }
+    hle_net_ether(k_net_text[0]);
+
+    hle_arg_fill(w, 2u);
+    hle_step("netarg-net-init");
+    w[0] = (uint32_t)sceNetInit(128 * 1024, 42, 4 * 1024, 42, 4 * 1024);
+    if (w[0] == 0u) {
+        s_net_inited = 1;
+        hle_step("netarg-adhoc-init");
+        w[1] = (uint32_t)sceNetAdhocInit();
+        s_net_adhoc_inited = w[1] == 0u;
+    }
+    hle_arg_row(k_net_rows, w[0], w);
+    if (!s_net_adhoc_inited) {
+        return 0;
+    }
+
+    for (uint32_t i = 0; i < sizeof(k_net_text) / sizeof(k_net_text[0]); i++) {
+        hle_net_ether(k_net_text[i]);
+    }
+    {
+        static unsigned char mac[8] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0, 0};
+        static union {
+            char text[24];
+            uint32_t words[6];
+        } name;
+        memset(name.text, 0xA5, sizeof(name.text));
+        hle_step("netarg-ntostr");
+        w[0] = (uint32_t)((HleNetNtostr)hle_arg_address((uintptr_t)sceNetEtherNtostr))(mac, name.text);
+        memcpy(&w[1], name.words, sizeof(name.words));
+        hle_arg_row(k_net_rows, w[0], w);
+    }
+
+    int state = (int)HLE_SENTINEL;
+    w[0] = hle_net_add("netarg-add-before-init", hle_net_handler_0, 0u);
+    hle_step("netarg-delete-before-init");
+    w[1] = (uint32_t)sceNetAdhocctlDelHandler(0);
+    hle_step("netarg-state-before-init");
+    w[2] = (uint32_t)sceNetAdhocctlGetState(&state);
+    hle_step("netarg-term-before-init");
+    w[3] = (uint32_t)sceNetAdhocctlTerm();
+    hle_arg_row(k_net_rows, w[0], w);
+
+    for (uint32_t i = 0; i < HLE_NET_INITS; i++) {
+        static char step[32];
+        snprintf(step, sizeof(step), "netarg-initargs-%u", (unsigned)i);
+        w[i] = hle_net_ctl_init(step, k_net_init[i].stack, k_net_init[i].priority, k_net_init[i].type);
+        if (s_net_ctl) {
+            if (hle_net_ctl_term("netarg-initargs-term") != 0u) {
+                hle_arg_fill(&w[i + 1u], HLE_NET_INITS - 1u - i);
+                hle_arg_row(k_net_rows, w[0], w);
+                return 0;
+            }
+        }
+    }
+    hle_arg_row(k_net_rows, w[0], w);
+
+    hle_arg_fill(w, 2u);
+    w[0] = hle_net_ctl_init("netarg-ctl-init", HLE_NET_STACK, HLE_NET_PRIORITY, 0);
+    if (s_net_ctl) {
+        hle_step("netarg-ctl-init-again");
+        w[1] = (uint32_t)sceNetAdhocctlInit(HLE_NET_STACK, HLE_NET_PRIORITY, &s_net_product);
+    }
+    hle_arg_row(k_net_rows, w[0], w);
+    if (!s_net_ctl) {
+        return 0;
+    }
+
+    w[0] = hle_net_add("netarg-handler-0", hle_net_handler_0, 0u);
+    w[1] = hle_net_add("netarg-handler-1", hle_net_handler_1, 1u);
+    w[2] = hle_net_add("netarg-handler-2", hle_net_handler_2, 2u);
+    w[3] = hle_net_add("netarg-handler-3", hle_net_handler_3, 3u);
+    w[4] = hle_net_add("netarg-handler-4", hle_net_handler_4, 4u);
+    w[5] = hle_net_add("netarg-handler-null", NULL, 5u);
+    hle_arg_row(k_net_rows, w[0], w);
+
+    hle_step("netarg-delete-unknown");
+    w[0] = (uint32_t)sceNetAdhocctlDelHandler(100);
+    w[1] = (uint32_t)sceNetAdhocctlDelHandler(-1);
+    w[2] = (uint32_t)sceNetAdhocctlDelHandler(4);
+    hle_step("netarg-delete-1");
+    w[3] = (uint32_t)sceNetAdhocctlDelHandler(1);
+    hle_step("netarg-delete-1-again");
+    w[4] = (uint32_t)sceNetAdhocctlDelHandler(1);
+    w[5] = hle_net_add("netarg-add-after-delete", hle_net_handler_4, 4u);
+    hle_step("netarg-delete-0-2");
+    w[6] = (uint32_t)sceNetAdhocctlDelHandler(0);
+    w[7] = (uint32_t)sceNetAdhocctlDelHandler(2);
+    w[8] = hle_net_add("netarg-add-after-two", hle_net_handler_0, 0u);
+    hle_arg_row(k_net_rows, w[3], w);
+
+    state = (int)HLE_SENTINEL;
+    w[0] = hle_net_ctl_term("netarg-term-held");
+    if (w[0] != 0u) {
+        hle_arg_fill(&w[1], 5u);
+        hle_arg_row(k_net_rows, w[0], w);
+        return 0;
+    }
+    hle_step("netarg-term-again");
+    w[1] = (uint32_t)sceNetAdhocctlTerm();
+    w[2] = hle_net_add("netarg-add-after-term", hle_net_handler_0, 0u);
+    hle_step("netarg-delete-after-term");
+    w[3] = (uint32_t)sceNetAdhocctlDelHandler(0);
+    hle_step("netarg-state-after-term");
+    w[4] = (uint32_t)sceNetAdhocctlGetState(&state);
+    w[5] = (uint32_t)state;
+    hle_arg_row(k_net_rows, w[0], w);
+
+    hle_arg_fill(w, 5u);
+    w[0] = hle_net_ctl_init("netarg-reinit", HLE_NET_STACK, HLE_NET_PRIORITY, 0);
+    if (s_net_ctl) {
+        hle_step("netarg-reinit-delete-0");
+        w[1] = (uint32_t)sceNetAdhocctlDelHandler(0);
+        w[2] = hle_net_add("netarg-reinit-add", hle_net_handler_0, 0u);
+        if ((int)w[2] >= 0) {
+            hle_step("netarg-reinit-delete");
+            w[3] = (uint32_t)sceNetAdhocctlDelHandler((int)w[2]);
+        }
+        w[4] = hle_net_ctl_term("netarg-reinit-term");
+    }
+    hle_arg_row(k_net_rows, w[0], w);
+    if (s_net_ctl) {
+        return 0;
+    }
+
+    static const int types[3] = {1, 2, -1};
+    static const char *const type_steps[3] = {"netarg-type-1", "netarg-type-2", "netarg-type-m1"};
+    hle_arg_fill(w, 6u);
+    for (uint32_t i = 0; i < 3u && !s_net_ctl; i++) {
+        w[i * 2u] = hle_net_ctl_init(type_steps[i], HLE_NET_STACK, HLE_NET_PRIORITY, types[i]);
+        if (s_net_ctl) {
+            w[i * 2u + 1u] = hle_net_ctl_term("netarg-type-term");
+        }
+    }
+    hle_arg_row(k_net_rows, w[0], w);
+    return 0;
+}
+
+static int hle_net_teardown(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    uint32_t w[4];
+    hle_arg_fill(w, 4u);
+    if (s_net_ctl) {
+        (void)hle_net_ctl_term("netarg-teardown-ctl");
+    }
+    if (!s_net_ctl) {
+        if (s_net_adhoc_inited) {
+            hle_step("netarg-adhoc-term");
+            w[0] = (uint32_t)sceNetAdhocTerm();
+        }
+        if (s_net_inited) {
+            hle_step("netarg-net-term");
+            w[1] = (uint32_t)sceNetTerm();
+        }
+        if (s_net_adhoc) {
+            hle_step("netarg-unload-adhoc");
+            w[2] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_ADHOC);
+        }
+        if (s_net_common) {
+            hle_step("netarg-unload-common");
+            w[3] = (uint32_t)sceUtilityUnloadNetModule(PSP_NET_MODULE_COMMON);
+        }
+    }
+    hle_arg_row(k_net_rows, w[0], w);
+    hle_net_switch("netarg-switch-end");
+    return 0;
+}
+
+static int hle_run(void)
+{
+    const int measured = hle_arg_worker("nk_net_measure", hle_net_measure, HLE_NET_MEASURE_WAIT_US);
+    hle_arg_skip_to(k_net_rows, HLE_NET_MEASURE_ROWS);
+    const int torn_down = measured < 0 ? -1
+        : hle_arg_worker("nk_net_teardown", hle_net_teardown, HLE_NET_TEARDOWN_WAIT_US);
+    hle_arg_skip_to(k_net_rows, HLE_NET_ROWS);
+    if (measured < 0 || torn_down < 0 || s_net_ctl) {
+        hle_arg_unsafe("netarg-unsafe-library-still-runs");
+    }
+    return measured == 1 && torn_down == 1;
+}
+
+#endif /* HLE_CASE_NET_ARGS */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_USER_MISC
+
+/* Small user calls of #6094. No row holds anything of the console or its owner: the console ID is
+   never recorded, only how many bytes the call writes; the date only as the answers to yes/no
+   questions.
+
+   Rows:
+   - misc-psid (4): sceOpenPSIDGetOpenPSID twice, into buffers of 32 bytes filled with 0x5A and with
+     0xA5: both returns; the number of bytes at the front that no longer hold their fill in at least
+     one of the two; 1 when both calls gave the same bytes there. The buffers are cleared at once.
+   - misc-printf (3): the return of sceKernelPrintf for "nk\n", for "%d %s\n" with 7 and "x", and "".
+   - misc-time (9): sceKernelLibcTime(&t) equals t; sceKernelLibcGettimeofday's return, 1 when its
+     seconds are within one of t, 1 when its microseconds are under a million, 1 when the timezone
+     record was written; sceKernelLibcClock and sceKernelGetSystemTimeLow across a 20 ms delay (the
+     two differences), and clock - system time before and after it.
+   - misc-rename (9): in ms0:/NKRENAME1, a folder this case makes (SKIP when it is there already) and
+     removes: the folder's and the two files' creation; a rename to a free name; to a taken name; of a
+     missing file; to a path that names another folder; and whether the file then is in its own folder.
+   - misc-rename-cleanup (4): the removal of both files and the folder, and a stat of the folder after. */
+
+#include <pspopenpsid.h>
+#include <psputils.h>
+#include <sys/time.h>
+#include <time.h>
+
+#define HLE_MISC_WAIT_US 40000000u
+#define HLE_MISC_DIR "ms0:/NKRENAME1"
+#define HLE_MISC_A HLE_MISC_DIR "/A.BIN"
+#define HLE_MISC_B HLE_MISC_DIR "/B.BIN"
+#define HLE_MISC_C HLE_MISC_DIR "/C.BIN"
+#define HLE_MISC_D HLE_MISC_DIR "/D.BIN"
+
+static const HleArgRow k_misc_rows[] = {
+    {"misc-psid", 4u}, {"misc-printf", 3u}, {"misc-time", 9u}, {"misc-rename", 9u},
+    {"misc-rename-cleanup", 4u},
+};
+#define HLE_MISC_ROWS ((uint32_t)(sizeof(k_misc_rows) / sizeof(k_misc_rows[0])))
+
+typedef int (*HleMiscPrintf)(const char *format, ...);
+
+static void hle_misc_psid(void)
+{
+    static union {
+        uint8_t bytes[32];
+        PspOpenPSID id;
+        uint32_t align[8];
+    } a, b;
+    uint32_t w[4];
+    memset(a.bytes, 0x5A, sizeof(a.bytes));
+    memset(b.bytes, 0xA5, sizeof(b.bytes));
+    hle_step("misc-psid");
+    w[0] = (uint32_t)sceOpenPSIDGetOpenPSID(&a.id);
+    w[1] = (uint32_t)sceOpenPSIDGetOpenPSID(&b.id);
+    w[2] = 0u;
+    for (uint32_t i = 0; i < sizeof(a.bytes); i++) {
+        if (a.bytes[i] != 0x5Au || b.bytes[i] != 0xA5u) {
+            w[2] = i + 1u;
+        }
+    }
+    w[3] = memcmp(a.bytes, b.bytes, w[2]) == 0 ? 1u : 0u;
+    memset(a.bytes, 0, sizeof(a.bytes));
+    memset(b.bytes, 0, sizeof(b.bytes));
+    hle_arg_row(k_misc_rows, w[0], w);
+}
+
+static void hle_misc_time(void)
+{
+    uint32_t w[9];
+    time_t now = 0;
+    SceKernelTimeval tv = {0, 0};
+    union {
+        struct timezone zone;
+        uint32_t words[2];
+    } tz;
+    tz.words[0] = tz.words[1] = HLE_SENTINEL;
+    hle_step("misc-time");
+    /* A PSP's seconds have 32 bits, the PSPSDK's time_t 64: only the low words are the call's. */
+    w[0] = (uint32_t)sceKernelLibcTime(&now) == (uint32_t)now ? 1u : 0u;
+    w[1] = (uint32_t)sceKernelLibcGettimeofday(&tv, &tz.zone);
+    w[2] = (uint32_t)tv.tv_sec - (uint32_t)now <= 1u ? 1u : 0u;
+    w[3] = (uint32_t)tv.tv_usec < 1000000u ? 1u : 0u;
+    w[4] = (tz.words[0] != HLE_SENTINEL || tz.words[1] != HLE_SENTINEL) ? 1u : 0u;
+    hle_step("misc-clock");
+    const uint32_t clock0 = (uint32_t)sceKernelLibcClock(), sys0 = sceKernelGetSystemTimeLow();
+    (void)sceKernelDelayThread(HLE_DELAY_US);
+    const uint32_t clock1 = (uint32_t)sceKernelLibcClock(), sys1 = sceKernelGetSystemTimeLow();
+    w[5] = clock1 - clock0;
+    w[6] = sys1 - sys0;
+    w[7] = clock0 - sys0;
+    w[8] = clock1 - sys1;
+    hle_arg_row(k_misc_rows, w[0], w);
+}
+
+static uint32_t hle_misc_make(const char *path)
+{
+    const SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_EXCL, 0777);
+    if (fd < 0) {
+        return (uint32_t)fd;
+    }
+    return (uint32_t)sceIoClose(fd);
+}
+
+static uint32_t hle_misc_stat(const char *step, const char *path)
+{
+    SceIoStat st;
+    memset(&st, 0, sizeof(st));
+    hle_step(step);
+    return (uint32_t)sceIoGetstat(path, &st);
+}
+
+static void hle_misc_rename(void)
+{
+    uint32_t w[9];
+    hle_step("misc-rename-mkdir");
+    w[0] = (uint32_t)sceIoMkdir(HLE_MISC_DIR, 0777);
+    if ((int)w[0] < 0) {   /* it is there, or the stick is not writable: nothing of ours, so nothing done */
+        hle_arg_skip_to(k_misc_rows, s_arg_next + 2u);
+        return;
+    }
+    hle_step("misc-rename-files");
+    w[1] = hle_misc_make(HLE_MISC_A);
+    w[2] = hle_misc_make(HLE_MISC_B);
+    hle_step("misc-rename-free");
+    w[3] = (uint32_t)sceIoRename(HLE_MISC_A, HLE_MISC_C);
+    hle_step("misc-rename-taken");
+    w[4] = (uint32_t)sceIoRename(HLE_MISC_C, HLE_MISC_B);
+    hle_step("misc-rename-missing");
+    w[5] = (uint32_t)sceIoRename(HLE_MISC_DIR "/NONE.BIN", HLE_MISC_DIR "/E.BIN");
+    hle_step("misc-rename-elsewhere");
+    w[6] = (uint32_t)sceIoRename(HLE_MISC_C, "ms0:/NKRENAME2/D.BIN");
+    w[7] = hle_misc_stat("misc-rename-stat-new", HLE_MISC_D);
+    w[8] = hle_misc_stat("misc-rename-stat-old", HLE_MISC_C);
+    hle_arg_row(k_misc_rows, w[3], w);
+    hle_step("misc-rename-cleanup");
+    if ((int)w[7] >= 0) {
+        w[0] = (uint32_t)sceIoRemove(HLE_MISC_D);
+    } else {
+        w[0] = (uint32_t)sceIoRemove(HLE_MISC_C);
+    }
+    w[1] = (uint32_t)sceIoRemove(HLE_MISC_B);
+    hle_step("misc-rename-rmdir");
+    w[2] = (uint32_t)sceIoRmdir(HLE_MISC_DIR);
+    w[3] = hle_misc_stat("misc-rename-stat-folder", HLE_MISC_DIR);
+    hle_arg_row(k_misc_rows, w[2], w);
+}
+
+static int hle_misc_measure(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    uint32_t w[3];
+    const HleMiscPrintf print = (HleMiscPrintf)hle_arg_address((uintptr_t)sceKernelPrintf);
+    hle_misc_psid();
+    hle_step("misc-printf");
+    w[0] = (uint32_t)print("nk\n");
+    w[1] = (uint32_t)print("%d %s\n", 7, "x");
+    w[2] = (uint32_t)print("");
+    hle_arg_row(k_misc_rows, w[0], w);
+    hle_misc_time();
+    hle_misc_rename();
+    return 0;
+}
+
+static int hle_run(void)
+{
+    const int measured = hle_arg_worker("nk_misc_measure", hle_misc_measure, HLE_MISC_WAIT_US);
+    hle_arg_skip_to(k_misc_rows, HLE_MISC_ROWS);
+    if (measured < 0) {
+        hle_arg_unsafe("misc-unsafe-worker-still-runs");
+    }
+    return measured == 1;
+}
+
+#endif /* HLE_CASE_USER_MISC */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_IMPOSE_LANGUAGE
+
+/* #6094: sceImposeSetLanguageMode, the language and the confirm button a game sets for the HOME menu
+   while it runs. This is the only call of these cases that sets something, so it is a case of its own.
+   The first values are put back after every cell, before anything is written to the host, and the case
+   goes on only when Get gives them again. The owner's language is not recorded: rows say 1 or 0.
+
+   Rows:
+   - impose-same (4): Get; Set with the values read; Get again; 1 when nothing changed. SKIP, and the rest
+     with it, when the values read could not be put back (a language over 11 or a button over 1).
+   - impose-other (6): Set with another language and the same button; Get; 1 when the language read back
+     is the one set; 1 when the button is the same; Set with the first values; 1 when Get gives them.
+   - impose-range (12), last: the same with language 12, language -1, button 2 and button -1: each Set's
+     return, 1 when Get gives back what was set, and 1 when the first values are back. */
+
+#include <pspimpose.h>
+
+#define HLE_IMPOSE_WAIT_US 20000000u
+
+static const HleArgRow k_impose_rows[] = {
+    {"impose-same", 4u}, {"impose-other", 6u}, {"impose-range", 12u},
+};
+#define HLE_IMPOSE_ROWS ((uint32_t)(sizeof(k_impose_rows) / sizeof(k_impose_rows[0])))
+
+static int s_impose_lang, s_impose_button;
+
+static uint32_t hle_impose_get_is(int lang, int button)
+{
+    int l = (int)HLE_SENTINEL, b = (int)HLE_SENTINEL;
+    const int rc = sceImposeGetLanguageMode(&l, &b);
+    return rc >= 0 && l == lang && b == button ? 1u : 0u;
+}
+
+/* The first values again; 1 when Get gives them. */
+static uint32_t hle_impose_put_back(void)
+{
+    (void)sceImposeSetLanguageMode(s_impose_lang, s_impose_button);
+    return hle_impose_get_is(s_impose_lang, s_impose_button);
+}
+
+static int hle_impose_measure(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    uint32_t w[12];
+    s_impose_lang = s_impose_button = (int)HLE_SENTINEL;
+    hle_step("impose-get");
+    w[0] = (uint32_t)sceImposeGetLanguageMode(&s_impose_lang, &s_impose_button);
+    if ((int)w[0] < 0 || s_impose_lang < 0 || s_impose_lang > 11 || s_impose_button < 0 || s_impose_button > 1) {
+        return 0;   /* values that could not be put back are not changed; the rows are SKIP */
+    }
+    hle_step("impose-same");
+    w[1] = (uint32_t)sceImposeSetLanguageMode(s_impose_lang, s_impose_button);
+    int l = (int)HLE_SENTINEL, b = (int)HLE_SENTINEL;
+    w[2] = (uint32_t)sceImposeGetLanguageMode(&l, &b);
+    w[3] = l == s_impose_lang && b == s_impose_button ? 1u : 0u;
+    hle_arg_row(k_impose_rows, w[1], w);
+    if (!w[3]) {
+        return 0;
+    }
+
+    const int other = s_impose_lang == 1 ? 0 : 1;
+    l = b = (int)HLE_SENTINEL;
+    hle_step("impose-other");
+    w[0] = (uint32_t)sceImposeSetLanguageMode(other, s_impose_button);
+    w[1] = (uint32_t)sceImposeGetLanguageMode(&l, &b);
+    w[4] = (uint32_t)sceImposeSetLanguageMode(s_impose_lang, s_impose_button);
+    w[2] = l == other ? 1u : 0u;
+    w[3] = b == s_impose_button ? 1u : 0u;
+    w[5] = hle_impose_get_is(s_impose_lang, s_impose_button);
+    hle_arg_row(k_impose_rows, w[0], w);
+    if (!w[5]) {
+        return 0;
+    }
+
+    const int cells[4][2] = {
+        {12, s_impose_button}, {-1, s_impose_button}, {s_impose_lang, 2}, {s_impose_lang, -1},
+    };
+    hle_arg_fill(w, 12u);
+    for (uint32_t i = 0; i < 4u; i++) {
+        hle_step("impose-range");
+        w[i * 3u] = (uint32_t)sceImposeSetLanguageMode(cells[i][0], cells[i][1]);
+        w[i * 3u + 1u] = hle_impose_get_is(cells[i][0], cells[i][1]);
+        w[i * 3u + 2u] = hle_impose_put_back();
+        if (!w[i * 3u + 2u]) {
+            break;
+        }
+    }
+    hle_arg_row(k_impose_rows, w[0], w);
+    return 0;
+}
+
+static int hle_run(void)
+{
+    const int measured = hle_arg_worker("nk_impose", hle_impose_measure, HLE_IMPOSE_WAIT_US);
+    hle_arg_skip_to(k_impose_rows, HLE_IMPOSE_ROWS);
+    if (measured < 0) {
+        hle_arg_unsafe("impose-unsafe-worker-still-runs");
+    }
+    return measured == 1;
+}
+
+#endif /* HLE_CASE_IMPOSE_LANGUAGE */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_UTILITY_ARGS
+
+/* What the six dialogs of #6094 answer to an InitStart they must refuse, and to their other calls
+   before and after it, in game context. Only refused sizes are passed: 0, 0x10, and four above 0x800,
+   where PSPAutotests' list of accepted sizes ends (all of them are below). No dialog may open: netconf,
+   game sharing and gamedata install have stayed open until a power cycle (docs/HARDWARE_ORACLE.md,
+   PSP-HLE-UTILITY-DIALOG-001 and -002). So an InitStart that returns 0 ends the measuring at once: the
+   dialog is asked to end, for at most HLE_UA_CLOSE_VBLANKS vblanks, and the rows left are SKIP.
+
+   Rows, for savedata, msg, osk, netconf, gamedata and sharing, in this order (the three that never got
+   stuck come first):
+   - utilarg-none-<dialog> (7): GetStatus, Update(1), GetStatus, ShutdownStart, GetStatus,
+     ShutdownStart, GetStatus with no dialog started (the order of hle-utility-none, which ran in the
+     XMB context, and the keyboard with them).
+   - utilarg-size-<dialog> (9): InitStart with the sizes 0, 0x10, 0x804, 0x1000, 0x8000 and 0x10000 in
+     base.size, everything else 0; then GetStatus, ShutdownStart, GetStatus.
+   - utilarg-opened (2), last: the number of InitStart calls that returned 0, and the status its dialog
+     had at the end. */
+
+#define HLE_UA_WAIT_US 40000000u
+#define HLE_UA_CLOSE_VBLANKS 300u
+#define HLE_UA_BLOCK_BYTES 0x10000u
+
+typedef struct HleUaDialog {
+    const char *none_step, *size_step;
+    int (*init)(void *params);
+    int (*get_status)(void);
+    int (*update)(int);
+    int (*shutdown)(void);
+} HleUaDialog;
+
+int nkUtilSavedataInitStart(void *);
+int nkUtilSavedataGetStatus(void);
+int nkUtilSavedataUpdate(int);
+int nkUtilSavedataShutdownStart(void);
+int nkUtilMsgDialogInitStart(void *);
+int nkUtilMsgDialogGetStatus(void);
+int nkUtilMsgDialogUpdate(int);
+int nkUtilMsgDialogShutdownStart(void);
+int nkUtilOskInitStart(void *);
+int nkUtilOskGetStatus(void);
+int nkUtilOskUpdate(int);
+int nkUtilOskShutdownStart(void);
+int nkUtilNetconfInitStart(void *);
+int nkUtilNetconfGetStatus(void);
+int nkUtilNetconfUpdate(int);
+int nkUtilNetconfShutdownStart(void);
+int nkUtilGamedataInstallInitStart(void *);
+int nkUtilGamedataInstallGetStatus(void);
+int nkUtilGamedataInstallUpdate(int);
+int nkUtilGamedataInstallShutdownStart(void);
+int nkUtilGameSharingInitStart(void *);
+int nkUtilGameSharingGetStatus(void);
+int nkUtilGameSharingUpdate(int);
+int nkUtilGameSharingShutdownStart(void);
+
+static const HleUaDialog k_ua_dialogs[] = {
+    {"utilarg-none-savedata", "utilarg-size-savedata", nkUtilSavedataInitStart,
+     nkUtilSavedataGetStatus, nkUtilSavedataUpdate, nkUtilSavedataShutdownStart},
+    {"utilarg-none-msg", "utilarg-size-msg", nkUtilMsgDialogInitStart,
+     nkUtilMsgDialogGetStatus, nkUtilMsgDialogUpdate, nkUtilMsgDialogShutdownStart},
+    {"utilarg-none-osk", "utilarg-size-osk", nkUtilOskInitStart,
+     nkUtilOskGetStatus, nkUtilOskUpdate, nkUtilOskShutdownStart},
+    {"utilarg-none-netconf", "utilarg-size-netconf", nkUtilNetconfInitStart,
+     nkUtilNetconfGetStatus, nkUtilNetconfUpdate, nkUtilNetconfShutdownStart},
+    {"utilarg-none-gamedata", "utilarg-size-gamedata", nkUtilGamedataInstallInitStart,
+     nkUtilGamedataInstallGetStatus, nkUtilGamedataInstallUpdate, nkUtilGamedataInstallShutdownStart},
+    {"utilarg-none-sharing", "utilarg-size-sharing", nkUtilGameSharingInitStart,
+     nkUtilGameSharingGetStatus, nkUtilGameSharingUpdate, nkUtilGameSharingShutdownStart},
+};
+#define HLE_UA_DIALOGS ((uint32_t)(sizeof(k_ua_dialogs) / sizeof(k_ua_dialogs[0])))
+
+static const HleArgRow k_ua_rows[] = {
+    {"utilarg-none-savedata", 7u}, {"utilarg-none-msg", 7u}, {"utilarg-none-osk", 7u},
+    {"utilarg-none-netconf", 7u}, {"utilarg-none-gamedata", 7u}, {"utilarg-none-sharing", 7u},
+    {"utilarg-size-savedata", 9u}, {"utilarg-size-msg", 9u}, {"utilarg-size-osk", 9u},
+    {"utilarg-size-netconf", 9u}, {"utilarg-size-gamedata", 9u}, {"utilarg-size-sharing", 9u},
+    {"utilarg-opened", 2u},
+};
+#define HLE_UA_ROWS ((uint32_t)(sizeof(k_ua_rows) / sizeof(k_ua_rows[0])))
+
+static const uint32_t k_ua_sizes[6] = {0u, 0x10u, 0x804u, 0x1000u, 0x8000u, HLE_UA_BLOCK_BYTES};
+static uint32_t s_ua_block[HLE_UA_BLOCK_BYTES / 4u] __attribute__((aligned(64)));
+static volatile uint32_t s_ua_opened;
+static volatile uint32_t s_ua_last_status = HLE_SENTINEL;
+
+/* A dialog that should not be there: ask it to end, one Update a vblank. Its status is recorded. */
+static void hle_ua_close(const HleUaDialog *d)
+{
+    s_ua_opened++;
+    s_arg_stop = 1;
+    hle_step("utilarg-unexpected-dialog");
+    for (uint32_t i = 0; i < HLE_UA_CLOSE_VBLANKS; i++) {
+        const int status = d->get_status();
+        s_ua_last_status = (uint32_t)status;
+        if (status <= 0) {
+            return;
+        }
+        if (status == 2) {
+            (void)d->update(1);
+        }
+        if (status == 2 || status == 3) {
+            (void)d->shutdown();
+        }
+        (void)sceDisplayWaitVblankStart();
+    }
+}
+
+static int hle_ua_measure(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    uint32_t w[9];
+    for (uint32_t i = 0; i < HLE_UA_DIALOGS; i++) {
+        const HleUaDialog *d = &k_ua_dialogs[i];
+        hle_step(d->none_step);
+        w[0] = (uint32_t)d->get_status();
+        w[1] = (uint32_t)d->update(1);
+        w[2] = (uint32_t)d->get_status();
+        w[3] = (uint32_t)d->shutdown();
+        w[4] = (uint32_t)d->get_status();
+        w[5] = (uint32_t)d->shutdown();
+        w[6] = (uint32_t)d->get_status();
+        hle_arg_row(k_ua_rows, w[0], w);
+    }
+    for (uint32_t i = 0; i < HLE_UA_DIALOGS && !s_arg_stop; i++) {
+        const HleUaDialog *d = &k_ua_dialogs[i];
+        hle_arg_fill(w, 9u);
+        for (uint32_t k = 0; k < 6u; k++) {
+            memset(s_ua_block, 0, sizeof(s_ua_block));
+            s_ua_block[0] = k_ua_sizes[k];
+            sceKernelDcacheWritebackAll();
+            hle_step(d->size_step);
+            w[k] = (uint32_t)d->init(s_ua_block);
+            if (w[k] == 0u) {
+                hle_ua_close(d);
+                break;
+            }
+        }
+        if (!s_arg_stop) {
+            w[6] = (uint32_t)d->get_status();
+            w[7] = (uint32_t)d->shutdown();
+            w[8] = (uint32_t)d->get_status();
+        }
+        hle_arg_row(k_ua_rows, w[0], w);
+    }
+    return 0;
+}
+
+static int hle_run(void)
+{
+    const int measured = hle_arg_worker("nk_ua_measure", hle_ua_measure, HLE_UA_WAIT_US);
+    hle_arg_skip_to(k_ua_rows, HLE_UA_ROWS - 1u);
+    uint32_t w[2] = {s_ua_opened, s_ua_last_status};
+    hle_arg_row(k_ua_rows, w[0], w);
+    if (measured < 0 || (s_ua_opened && s_ua_last_status != 0u && (int)s_ua_last_status > 0)) {
+        /* The dialog may still read s_ua_block. */
+        hle_arg_unsafe("utilarg-unsafe-dialog-still-open");
+    }
+    return measured == 1 && !s_ua_opened;
+}
+
+#endif /* HLE_CASE_UTILITY_ARGS */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_UTILITY_BUSY
+
+/* #6094: what the other five dialogs answer while a savedata dialog is active, and after it. The
+   runtime refuses them all as PSPAutotests recorded for the message and game sharing dialogs; for the
+   keyboard, netconf and gamedata install that is an assumption. The active dialog is the one that
+   hle-savedata-getsize (104) measured: mode GETSIZE for a save that does not exist, which shows
+   nothing, waits for nobody and writes nothing (statuses 1, 2, 3, 0).
+
+   The other dialogs get only an InitStart with the size 0x10, which none accepts, so none can open
+   whichever is checked first: the size or the active dialog. An InitStart that returns 0 all the same
+   ends the measuring, as in hle-utility-args.
+
+   Rows, for the states init, running, finished and after, each the first time it is seen:
+   - utilbusy-<state>-<dialog> (6), for msg, osk, netconf, gamedata and sharing: savedata's GetStatus;
+     the dialog's InitStart, GetStatus, Update(1) and ShutdownStart (the last two only in finished and
+     after, HLE_SENTINEL before); savedata's GetStatus again.
+   - utilbusy-<state>-savedata (3): savedata's GetStatus, a second InitStart with the size 0x10, and
+     GetStatus.
+   A state that was not seen, or was over before its rows, is SKIP.
+   - utilbusy-dialog (8), last: a stat of the save's folder before; InitStart; the statuses seen, one
+     digit each; the polls; ShutdownStart; the common result word; the last status; a stat after. */
+
+#define HLE_UB_WAIT_US 60000000u
+#define HLE_UB_POLL_VBLANKS 1200u
+#define HLE_UB_BLOCK_BYTES 0x600u
+#define HLE_UB_SAVE_DIR "ms0:/PSP/SAVEDATA/NKPROBE01GETSIZE"
+#define HLE_UB_ABSENT 0x80010002u
+
+typedef struct HleUbDialog {
+    int (*init)(void *params);
+    int (*get_status)(void);
+    int (*update)(int);
+    int (*shutdown)(void);
+} HleUbDialog;
+
+int nkUtilSavedataInitStart(void *);
+int nkUtilSavedataGetStatus(void);
+int nkUtilSavedataUpdate(int);
+int nkUtilSavedataShutdownStart(void);
+int nkUtilMsgDialogInitStart(void *);
+int nkUtilMsgDialogGetStatus(void);
+int nkUtilMsgDialogUpdate(int);
+int nkUtilMsgDialogShutdownStart(void);
+int nkUtilOskInitStart(void *);
+int nkUtilOskGetStatus(void);
+int nkUtilOskUpdate(int);
+int nkUtilOskShutdownStart(void);
+int nkUtilNetconfInitStart(void *);
+int nkUtilNetconfGetStatus(void);
+int nkUtilNetconfUpdate(int);
+int nkUtilNetconfShutdownStart(void);
+int nkUtilGamedataInstallInitStart(void *);
+int nkUtilGamedataInstallGetStatus(void);
+int nkUtilGamedataInstallUpdate(int);
+int nkUtilGamedataInstallShutdownStart(void);
+int nkUtilGameSharingInitStart(void *);
+int nkUtilGameSharingGetStatus(void);
+int nkUtilGameSharingUpdate(int);
+int nkUtilGameSharingShutdownStart(void);
+
+#define HLE_UB_OTHERS 5u
+static const HleUbDialog k_ub_others[HLE_UB_OTHERS] = {
+    {nkUtilMsgDialogInitStart, nkUtilMsgDialogGetStatus, nkUtilMsgDialogUpdate,
+     nkUtilMsgDialogShutdownStart},
+    {nkUtilOskInitStart, nkUtilOskGetStatus, nkUtilOskUpdate, nkUtilOskShutdownStart},
+    {nkUtilNetconfInitStart, nkUtilNetconfGetStatus, nkUtilNetconfUpdate, nkUtilNetconfShutdownStart},
+    {nkUtilGamedataInstallInitStart, nkUtilGamedataInstallGetStatus, nkUtilGamedataInstallUpdate,
+     nkUtilGamedataInstallShutdownStart},
+    {nkUtilGameSharingInitStart, nkUtilGameSharingGetStatus, nkUtilGameSharingUpdate,
+     nkUtilGameSharingShutdownStart},
+};
+
+/* Per state: the five others, then savedata itself. */
+static const HleArgRow k_ub_rows[] = {
+    {"utilbusy-init-msg", 6u}, {"utilbusy-init-osk", 6u}, {"utilbusy-init-netconf", 6u},
+    {"utilbusy-init-gamedata", 6u}, {"utilbusy-init-sharing", 6u}, {"utilbusy-init-savedata", 3u},
+    {"utilbusy-running-msg", 6u}, {"utilbusy-running-osk", 6u}, {"utilbusy-running-netconf", 6u},
+    {"utilbusy-running-gamedata", 6u}, {"utilbusy-running-sharing", 6u}, {"utilbusy-running-savedata", 3u},
+    {"utilbusy-finished-msg", 6u}, {"utilbusy-finished-osk", 6u}, {"utilbusy-finished-netconf", 6u},
+    {"utilbusy-finished-gamedata", 6u}, {"utilbusy-finished-sharing", 6u},
+    {"utilbusy-finished-savedata", 3u},
+    {"utilbusy-after-msg", 6u}, {"utilbusy-after-osk", 6u}, {"utilbusy-after-netconf", 6u},
+    {"utilbusy-after-gamedata", 6u}, {"utilbusy-after-sharing", 6u}, {"utilbusy-after-savedata", 3u},
+    {"utilbusy-dialog", 8u},
+};
+#define HLE_UB_ROWS ((uint32_t)(sizeof(k_ub_rows) / sizeof(k_ub_rows[0])))
+#define HLE_UB_STATE_ROWS (HLE_UB_OTHERS + 1u)
+
+static uint32_t s_ub_block[HLE_UB_BLOCK_BYTES / 4u] __attribute__((aligned(64)));
+static uint32_t s_ub_size_info[16] __attribute__((aligned(64)));
+static uint32_t s_ub_refused[16] __attribute__((aligned(64)));
+static volatile int s_ub_active;     /* savedata's dialog was started and has not reached NONE */
+static volatile int s_ub_opened;     /* an InitStart that had to be refused returned 0 */
+static uint32_t s_ub_dialog[8];
+
+/* The rows of state `n` (0 init, 1 running, 2 finished, 3 after). */
+static void hle_ub_state(uint32_t n)
+{
+    const uint32_t first = n * HLE_UB_STATE_ROWS;
+    hle_arg_skip_to(k_ub_rows, first);
+    for (uint32_t i = 0; i < HLE_UB_OTHERS && !s_ub_opened; i++) {
+        const HleUbDialog *d = &k_ub_others[i];
+        uint32_t w[6];
+        hle_arg_fill(w, 6u);
+        hle_step(k_ub_rows[first + i].case_id);
+        w[0] = (uint32_t)nkUtilSavedataGetStatus();
+        w[1] = (uint32_t)d->init(s_ub_refused);
+        if (w[1] == 0u) {
+            s_ub_opened = 1;
+        } else {
+            w[2] = (uint32_t)d->get_status();
+            if (n >= 2u) {
+                w[3] = (uint32_t)d->update(1);
+                w[4] = (uint32_t)d->shutdown();
+            }
+        }
+        w[5] = (uint32_t)nkUtilSavedataGetStatus();
+        hle_arg_row(k_ub_rows, w[1], w);
+    }
+    if (!s_ub_opened) {
+        uint32_t w[3];
+        hle_step(k_ub_rows[first + HLE_UB_OTHERS].case_id);
+        w[0] = (uint32_t)nkUtilSavedataGetStatus();
+        w[1] = (uint32_t)nkUtilSavedataInitStart(s_ub_refused);
+        w[2] = (uint32_t)nkUtilSavedataGetStatus();
+        s_ub_opened = w[1] == 0u;
+        hle_arg_row(k_ub_rows, w[1], w);
+    }
+}
+
+static uint32_t hle_ub_absent(const char *step)
+{
+    SceIoStat st;
+    memset(&st, 0, sizeof(st));
+    hle_step(step);
+    return (uint32_t)sceIoGetstat(HLE_UB_SAVE_DIR, &st);
+}
+
+/* The block of getsize-missing-empty in hle-savedata-getsize: mode GETSIZE, no file listed. */
+static void hle_ub_block(void)
+{
+    uint8_t *bytes = (uint8_t *)s_ub_block;
+    memset(s_ub_block, 0, sizeof(s_ub_block));
+    memset(s_ub_size_info, 0, sizeof(s_ub_size_info));
+    memset(s_ub_refused, 0, sizeof(s_ub_refused));
+    s_ub_refused[0] = 0x10u;
+    s_ub_block[0x00u / 4u] = HLE_UB_BLOCK_BYTES;
+    s_ub_block[0x04u / 4u] = 1u;               /* language: English */
+    s_ub_block[0x08u / 4u] = 1u;               /* cross accepts */
+    s_ub_block[0x0cu / 4u] = 17u;              /* the four thread priorities */
+    s_ub_block[0x10u / 4u] = 19u;
+    s_ub_block[0x14u / 4u] = 18u;
+    s_ub_block[0x18u / 4u] = 16u;
+    s_ub_block[0x1cu / 4u] = HLE_SENTINEL;     /* common result */
+    s_ub_block[0x30u / 4u] = 22u;              /* GETSIZE */
+    memcpy(bytes + 0x3cu, "NKPROBE01", sizeof("NKPROBE01"));
+    memcpy(bytes + 0x4cu, "GETSIZE", sizeof("GETSIZE"));
+    s_ub_block[0x5fcu / 4u] = (uint32_t)(uintptr_t)s_ub_size_info;
+    sceKernelDcacheWritebackAll();
+}
+
+static int hle_ub_measure(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    uint32_t *const w = s_ub_dialog;
+    w[0] = hle_ub_absent("utilbusy-save-before");
+    if (w[0] != HLE_UB_ABSENT) {
+        return 0;   /* somebody has a save of this name: nothing is asked about it */
+    }
+    hle_ub_block();
+    hle_step("utilbusy-initstart");
+    w[1] = (uint32_t)nkUtilSavedataInitStart(s_ub_block);
+    if (w[1] != 0u) {
+        return 0;
+    }
+    s_ub_active = 1;
+    uint32_t seen = 0u;
+    int ending = 0, last = -1;
+    for (uint32_t i = 0; i < HLE_UB_POLL_VBLANKS && s_ub_active; i++) {
+        const int status = nkUtilSavedataGetStatus();
+        w[3] = i + 1u;
+        w[6] = (uint32_t)status;
+        if (status != last) {
+            w[2] = (w[2] << 4) | (status >= 0 && status <= 4 ? (uint32_t)status : 0xEu);
+            last = status;
+        }
+        if (status >= 1 && status <= 3 && !s_ub_opened && !(seen & (1u << status))) {
+            seen |= 1u << status;
+            hle_ub_state((uint32_t)status - 1u);
+        }
+        if (status == 2) {
+            (void)nkUtilSavedataUpdate(1);
+        } else if (status == 3 && !ending) {
+            w[4] = (uint32_t)nkUtilSavedataShutdownStart();
+            ending = (int)w[4] >= 0;
+        } else if (status == 0 && ending) {
+            s_ub_active = 0;
+        }
+        (void)sceDisplayWaitVblankStart();
+    }
+    if (!s_ub_active && !s_ub_opened) {
+        hle_ub_state(3u);
+    }
+    w[5] = s_ub_block[0x1cu / 4u];
+    w[7] = hle_ub_absent("utilbusy-save-after");
+    return 0;
+}
+
+static int hle_run(void)
+{
+    hle_arg_fill(s_ub_dialog, 8u);
+    s_ub_dialog[2] = 0u;
+    const int measured = hle_arg_worker("nk_ub_measure", hle_ub_measure, HLE_UB_WAIT_US);
+    hle_arg_skip_to(k_ub_rows, HLE_UB_ROWS - 1u);
+    hle_arg_row(k_ub_rows, s_ub_dialog[1], s_ub_dialog);
+    if (measured < 0 || s_ub_active || s_ub_opened) {
+        /* A dialog may still read one of the blocks. */
+        hle_arg_unsafe("utilbusy-unsafe-dialog-still-open");
+    }
+    return measured == 1 && s_ub_dialog[1] == 0u;
+}
+
+#endif /* HLE_CASE_UTILITY_BUSY */
+
+/* ------------------------------------------------------------------------- */
+#if PSP_ORACLE_CASE == HLE_CASE_LIBC_POINTERS
+
+/* #6094: what sceKernelLibcTime, sceKernelLibcGettimeofday and sceKernelGetModuleIdByAddress do with an
+   address of the kernel's half. PSPAutotests has LibcTime's NULL, a good pointer and 0xDEADBEEF (0), and
+   GetModuleIdByAddress(0x88000000) (0x800200D3). 0xDEADBEEF is a kernel address, misaligned and outside
+   memory, so it does not say which of the three a PSP refuses. The runtime takes a kernel address and
+   writes to the memory it names.
+   Every address here names this probe's own block or its own code, so a call that writes writes there. No
+   NULL and no misaligned pointer: a kernel that stores to one stops the console.
+
+   The forms, in this order: the address as it is, + 0x40000000 (uncached), + 0x80000000, + 0xA0000000.
+   Rows:
+   - libcptr-time (15): sceKernelLibcTime of the four forms and of 0xDEADBEEF: the return (1 for the time of
+     day, else as it is), which words of the block changed (bit n: word n), 1 when word 0 is the time.
+   - libcptr-day (12): sceKernelLibcGettimeofday with the time record in each form and a zone record in its
+     plain form: the return, the changed words of each.
+   - libcptr-zone (12): the same with the zone record in each form and the time record plain.
+   - libcptr-module (4): sceKernelGetModuleIdByAddress of this code in each form: 1 for the id
+     that the plain form gives, else the return. */
+
+#include <psputils.h>
+#include <pspmodulemgr.h>
+
+#define HLE_LIBC_WAIT_US 20000000u
+#define HLE_LIBC_FORMS 4u
+
+static const HleArgRow k_libc_rows[] = {
+    {"libcptr-time", 15u}, {"libcptr-day", 12u}, {"libcptr-zone", 12u}, {"libcptr-module", 4u},
+};
+#define HLE_LIBC_ROWS ((uint32_t)(sizeof(k_libc_rows) / sizeof(k_libc_rows[0])))
+static const uint32_t k_libc_forms[HLE_LIBC_FORMS] = {0u, 0x40000000u, 0x80000000u, 0xA0000000u};
+
+typedef uint32_t (*HleLibcTime)(uint32_t out);
+typedef uint32_t (*HleLibcDay)(uint32_t tv, uint32_t tz);
+
+/* A block has its cache lines to itself. */
+static uint32_t s_libc_tv[16] __attribute__((aligned(64)));
+static uint32_t s_libc_tz[16] __attribute__((aligned(64)));
+
+static void hle_libc_flush(void)
+{
+    sceKernelDcacheWritebackInvalidateRange(s_libc_tv, sizeof(s_libc_tv));
+    sceKernelDcacheWritebackInvalidateRange(s_libc_tz, sizeof(s_libc_tz));
+}
+
+/* Both blocks hold the sentinel, in memory and in no cache line. */
+static void hle_libc_clear(void)
+{
+    hle_arg_fill(s_libc_tv, 16u);
+    hle_arg_fill(s_libc_tz, 16u);
+    hle_libc_flush();
+}
+
+static uint32_t hle_libc_changed(const uint32_t *block)
+{
+    uint32_t mask = 0u;
+    for (uint32_t i = 0; i < 16u; i++) {
+        mask |= block[i] != HLE_SENTINEL ? 1u << i : 0u;
+    }
+    return mask;
+}
+
+/* The time of day, from the call's plain form. */
+static uint32_t hle_libc_now(void)
+{
+    static uint32_t now[16] __attribute__((aligned(64)));
+    return ((HleLibcTime)hle_arg_address((uintptr_t)sceKernelLibcTime))((uint32_t)now);
+}
+
+static int hle_libc_measure(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    const HleLibcTime get_time = (HleLibcTime)hle_arg_address((uintptr_t)sceKernelLibcTime);
+    const HleLibcDay get_day = (HleLibcDay)hle_arg_address((uintptr_t)sceKernelLibcGettimeofday);
+    uint32_t w[15];
+
+    for (uint32_t i = 0; i <= HLE_LIBC_FORMS; i++) {
+        const uint32_t address = i < HLE_LIBC_FORMS ? (uint32_t)s_libc_tv + k_libc_forms[i] : 0xDEADBEEFu;
+        hle_libc_clear();
+        hle_step("libcptr-time");
+        const uint32_t got = get_time(address);
+        hle_libc_flush();
+        const uint32_t now = hle_libc_now();
+        w[i * 3u] = now - got <= 1u ? 1u : got;
+        w[i * 3u + 1u] = hle_libc_changed(s_libc_tv);
+        w[i * 3u + 2u] = now - s_libc_tv[0] <= 1u ? 1u : 0u;
+    }
+    hle_arg_row(k_libc_rows, w[0], w);
+
+    for (uint32_t i = 0; i < HLE_LIBC_FORMS; i++) {
+        hle_libc_clear();
+        hle_step("libcptr-day");
+        w[i * 3u] = get_day((uint32_t)s_libc_tv + k_libc_forms[i], (uint32_t)s_libc_tz);
+        hle_libc_flush();
+        w[i * 3u + 1u] = hle_libc_changed(s_libc_tv);
+        w[i * 3u + 2u] = hle_libc_changed(s_libc_tz);
+    }
+    hle_arg_row(k_libc_rows, w[0], w);
+
+    for (uint32_t i = 0; i < HLE_LIBC_FORMS; i++) {
+        hle_libc_clear();
+        hle_step("libcptr-zone");
+        w[i * 3u] = get_day((uint32_t)s_libc_tv, (uint32_t)s_libc_tz + k_libc_forms[i]);
+        hle_libc_flush();
+        w[i * 3u + 1u] = hle_libc_changed(s_libc_tv);
+        w[i * 3u + 2u] = hle_libc_changed(s_libc_tz);
+    }
+    hle_arg_row(k_libc_rows, w[0], w);
+
+    uint32_t own = 0u;
+    for (uint32_t i = 0; i < HLE_LIBC_FORMS; i++) {
+        const uintptr_t address = (uintptr_t)hle_libc_measure + k_libc_forms[i];
+        hle_step("libcptr-module");
+        const uint32_t got = (uint32_t)sceKernelGetModuleIdByAddress((const void *)address);
+        if (i == 0u && (int32_t)got > 0) {
+            own = got;
+        }
+        w[i] = own != 0u && got == own ? 1u : got;
+    }
+    hle_arg_row(k_libc_rows, w[0], w);
+    return 0;
+}
+
+static int hle_run(void)
+{
+    const int measured = hle_arg_worker("nk_libc", hle_libc_measure, HLE_LIBC_WAIT_US);
+    hle_arg_skip_to(k_libc_rows, HLE_LIBC_ROWS);
+    if (measured < 0) {
+        hle_arg_unsafe("libcptr-unsafe-worker-still-runs");
+    }
+    return measured == 1;
+}
+
+#endif /* HLE_CASE_LIBC_POINTERS */
 
 /* ------------------------------------------------------------------------- */
 
