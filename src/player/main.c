@@ -5313,6 +5313,7 @@ static int SDLCALL player_storage_worker(void *context) {
     char data[NK_MAX_PATH], root[NK_MAX_PATH];
     bool have_data = nk_platform_resolve_app_data_dir(data, sizeof(data)) &&
                      nk_platform_real_path(data, root, sizeof(root));
+    player_ui_test_delay_storage_worker(player_closing);
     if (job->covers && have_data)
         player_storage_measure(job, root, "cache/cover-art", job->cover_size);
     /* Clear and remove honour the runtime root. Covers always use the data folder. */
@@ -9889,6 +9890,7 @@ static void player_frame_begin(PlayerRun *run) {
         &run->build_check_cache_generation,
         &run->build_check_pending);
     if (player_ui_test_active(&run->ui_test)) {
+        player_ui_test_note_work(&run->ui_test, run->package_status_job != NULL, s_count_job != NULL);
         player_ui_test_step_script(&run->ui_test, app, run->window, &run->running,
                                    run->package_status_job != NULL || s_cheat_db_job != NULL);
     }
