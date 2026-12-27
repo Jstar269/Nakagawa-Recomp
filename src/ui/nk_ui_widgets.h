@@ -30,6 +30,10 @@ void nk_ui_register_button_between(NkUi *ui, NkUiId id, uint32_t flags, NkUiId u
    nearest control that way, as usual), on the same terms as up and down above: two columns
    of rows pair a row with the one beside it even where a wrapped name sets them unevenly. */
 void nk_ui_focus_beside(NkUi *ui, NkUiId id, NkUiId left, NkUiId right);
+/* After `id` registers this frame, says that a press on it changes a setting: focus never goes
+   to it by itself when the focused control disappears or turns off (#5914). A switch and a
+   control that owns left and right say it themselves. */
+void nk_ui_focus_changes(NkUi *ui, NkUiId id);
 /* After `id` registers this frame, names an element around it, such as its card, that focus
    moved to `id` brings into view with it: the whole element where the window allows, else `id`
    and as much of the element above it as fits (#4521). A click shows `id` alone. */
@@ -155,12 +159,13 @@ uint32_t nk_ui_art_tint(const char *key);
 bool nk_ui_app_icon_rgba(int size, unsigned char *rgba, size_t stride);
 
 /* ---- Prompt glyphs ---------------------------------------------------------- */
-/* One prompt glyph in the current prompt style, `height` px tall (24 in bars). */
+/* One prompt glyph in the current prompt style, `height` px tall (24 in bars): the button
+   that does `action` now, NkUiPrefs.confirm_east included. */
 bool nk_ui_prompt_glyph(NkUi *ui, NkUiId id, NkUiPromptAction action, float height);
 /* The width nk_ui_prompt_glyph lays that glyph out at, in the current prompt style. */
 float nk_ui_prompt_glyph_size(const NkUi *ui, NkUiPromptAction action, float height);
 /* One glyph in `style`, whatever the current one, for a binding shown in its own
-   device's set (#1299). A non-NULL `label` is drawn as given in place of the action's
+   device's set (#1299): always the button `action` stands for, CONFIRM the south one. A non-NULL `label` is drawn as given in place of the action's
    own text (a key's legend on a keycap, a pad button's name on a pill) and keeps the
    project-drawn form; without one the style's image is used when the host set one. */
 bool nk_ui_prompt_glyph_in(NkUi *ui, NkUiId id, NkUiPromptStyle style, NkUiPromptAction action,

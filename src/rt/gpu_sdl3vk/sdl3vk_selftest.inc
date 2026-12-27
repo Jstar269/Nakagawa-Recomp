@@ -938,6 +938,65 @@ static void pause_test_allow_pad(SDL_JoystickID id) {
 #define PAUSE_CHECK(cond, ...) do { if (!(cond)) { \
     fprintf(stderr, "pause_input_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
 
+/* #2576: a joystick SDL has no layout for is nothing to the game, and a controller once
+ * gamecontrollerdb.txt has a line for it: its buttons, hat and axes reach the game as any other
+ * pad's do. Without the file it stays nothing. */
+static void pause_test_mapped_joystick(int *passed) {
+    int ok = *passed;
+    const char *path = "selftest_gamecontrollerdb.txt";
+    char line[256], guid[33], diag[160] = "";
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_UNKNOWN;
+    desc.vendor_id = 0x1234;
+    desc.product_id = 0x5679;
+    desc.naxes = 3;
+    desc.nbuttons = 6;
+    desc.nhats = 1;
+    desc.name = "Nakagawa selftest unknown joystick";
+    SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+    SDL_Joystick *joy = id ? SDL_OpenJoystick(id) : NULL;
+    PAUSE_CHECK(joy != NULL, "no virtual joystick: %s", SDL_GetError());
+    if (joy) {
+        pause_test_allow_pad(id);
+        (void)remove(path);
+        PAUSE_CHECK(pad_mappings_load(path) == 0, "a missing gamecontrollerdb.txt loaded something");
+        SDL_SetJoystickVirtualButton(joy, 3, true);
+        PAUSE_CHECK(!(pause_test_sample() & NK_PSP_BTN_CROSS_BIT) && !s_pad && !SDL_IsGamepad(id),
+                    "a joystick with no layout played");
+        SDL_SetJoystickVirtualButton(joy, 3, false);
+        SDL_GUIDToString(SDL_GetJoystickGUID(joy), guid, sizeof(guid));
+        snprintf(line, sizeof(line), "%s,Selftest,a:b3,b:b0,dpup:h0.1,leftx:a1,lefty:a0~,"
+                                     "lefttrigger:a2,platform:%s,", guid, SDL_GetPlatform());
+        PAUSE_CHECK(nk_pad_mappings_save(path, line, diag, sizeof(diag)) == NK_OK, "no file: %s", diag);
+        PAUSE_CHECK(pad_mappings_load(path) == 1, "its line was not taken");
+        (void)remove(path);
+        SDL_SetJoystickVirtualAxis(joy, 2, -32768);
+        (void)pause_test_sample();
+        PAUSE_CHECK(s_pad && SDL_GetGamepadID(s_pad) == id, "the joystick is no controller yet");
+        SDL_SetJoystickVirtualButton(joy, 3, true);
+        PAUSE_CHECK(pause_test_sample() & NK_PSP_BTN_CROSS_BIT, "its bottom button is not Cross");
+        SDL_SetJoystickVirtualButton(joy, 3, false);
+        SDL_SetJoystickVirtualHat(joy, 0, SDL_HAT_UP);
+        SDL_SetJoystickVirtualAxis(joy, 1, 32767);
+        SDL_SetJoystickVirtualAxis(joy, 0, -32768);
+        const uint32_t moved = pause_test_sample();
+        uint8_t lx = 0, ly = 0;
+        sdl3vk_analog(&lx, &ly);
+        PAUSE_CHECK((moved & NK_PSP_BTN_UP_BIT) && !(moved & (NK_PSP_BTN_CROSS_BIT | NK_PSP_BTN_LTRIGGER_BIT)),
+                    "its hat, or a trigger at rest, reads as %#x", (unsigned)moved);
+        PAUSE_CHECK(lx > 240 && ly > 240, "its stick reads %u, %u", (unsigned)lx, (unsigned)ly);
+        SDL_SetJoystickVirtualAxis(joy, 2, 32767);
+        PAUSE_CHECK(pause_test_sample() & NK_PSP_BTN_LTRIGGER_BIT, "its trigger is not L");
+        SDL_CloseJoystick(joy);
+    }
+    if (id) SDL_DetachVirtualJoystick(id);
+    (void)pause_test_sample();
+    (void)sdl3vk_take_pause_request();
+    PAUSE_CHECK(s_pad == NULL, "the unplugged joystick stayed open");
+    *passed = ok;
+}
+
 int sdl3vk_pause_input_selftest(void) {
     int ok = 1;
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
@@ -1204,6 +1263,7 @@ int sdl3vk_pause_input_selftest(void) {
     }
     PAUSE_CHECK(s_pad == NULL, "the removed pad stayed open");
     PAUSE_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_PAD_LOST, "losing the pad did not ask for the pause");
+    pause_test_mapped_joystick(&ok);
 
     /* Moving to the background pauses the guest and treats the window as minimized (#3444). */
     SDL_Event bg;
@@ -1431,6 +1491,73 @@ static void aim_test_stick(uint8_t *lx, uint8_t *ly) {
     sdl3vk_analog(lx, ly);
 }
 
+/* One steady movement of 0.4 s to the right, `speed` counts a second (960 are a full push), from a
+ * mouse with `rate` reports a second. The game reads at the start of every frame,
+ * and again `second` ns later unless that is 0. Counts how often the direction begins (the nub
+ * leaves the middle, or `button` goes down) and how long after the last report it is let go. */
+typedef struct AimSteady { int begins; uint64_t release_ns; } AimSteady;
+static AimSteady aim_test_steady(unsigned speed, unsigned rate, uint64_t frame, uint64_t second,
+                                 uint32_t button) {
+    const uint64_t start = aim_test_now + 1000000000ull, gap = 1000000000ull / rate;
+    const uint64_t length = 400000000ull;
+    AimSteady got = {0, UINT64_MAX};
+    uint64_t report = start + 3000000ull, last_report = 0;
+    bool held = false;
+    aim_test_step = 0;
+    aim_reset();
+    for (int read = 0; read < 2000; read++) {
+        const uint64_t at = start + (uint64_t)(second ? read / 2 : read) * frame +
+                            (second && (read & 1) ? second : 0u);
+        if (at > start + length + 200000000ull) break;
+        for (; report <= at && report < start + length; report += gap) {
+            aim_test_motion((float)speed / (float)rate, 0.0f);
+            last_report = report;
+        }
+        aim_test_now = at;
+        uint8_t lx, ly;
+        const uint32_t buttons = pause_test_sample();
+        sdl3vk_analog(&lx, &ly);
+        const bool now = button ? (buttons & button) != 0u : lx > 128;
+        if (now && !held) got.begins++;
+        if (!now && held) got.release_ns = at - last_report;
+        held = now;
+    }
+    if (held) got.release_ns = UINT64_MAX;
+    aim_test_step = AIM_REFERENCE_POLL_NS;
+    return got;
+}
+
+/* What a game can do with its reads: once or twice a frame at 60 and at 30 pictures a second, 120
+ * pictures, fast forward, and a loop that reads every millisecond. The slower movement is just
+ * over the press point, where uneven measurements would let go. In fast forward they are uneven
+ * (one or two reports of the slowest mouse), so it is not asked for there. */
+static int aim_test_steady_all(uint32_t button) {
+    static const unsigned rates[] = {125u, 250u, 500u, 1000u};
+    static const uint64_t reads[][2] = {
+        {16666667ull, 0ull}, {16666667ull, 1500000ull}, {16666667ull, 2000000ull},
+        {16666667ull, 3400000ull}, {33333333ull, 2000000ull}, {8333333ull, 0ull},
+        {8333333ull, 2000000ull}, {3000000ull, 0ull}, {1000000ull, 0ull}};
+    int ok = 1;
+    for (size_t i = 0; i < sizeof reads / sizeof reads[0]; i++) {
+        /* A stop is seen by the second measurement after it at the latest. */
+        const uint64_t frame = reads[i][0];
+        const uint64_t limit = 2u * (frame > AIM_REFERENCE_POLL_NS ? frame : AIM_REFERENCE_POLL_NS);
+        for (size_t k = 0; k < 2u * (sizeof rates / sizeof rates[0]); k++) {
+            const unsigned rate = rates[k / 2u], speed = (k & 1u) ? 500u : 800u;
+            if (speed == 500u && frame < 8000000ull) continue;
+            const AimSteady got = aim_test_steady(speed, rate, frame, reads[i][1], button);
+            if (got.begins == 1 && got.release_ns <= limit) continue;
+            fprintf(stderr, "mouse_aim_selftest: %s, %u counts/s in %u reports/s, a read every %.1f ms and again after "
+                    "%.1f ms: one movement began %d times and ended after %.1f ms\n",
+                    button ? "a button" : "the PSP stick", speed, rate, (double)frame / 1e6,
+                    (double)reads[i][1] / 1e6, got.begins,
+                    got.release_ns == UINT64_MAX ? -1.0 : (double)got.release_ns / 1e6);
+            ok = 0;
+        }
+    }
+    return ok;
+}
+
 static int sdl3vk_mouse_aim_selftest(void) {
     int ok = 1;
     if (!SDL_InitSubSystem(SDL_INIT_EVENTS)) {
@@ -1492,6 +1619,16 @@ static int sdl3vk_mouse_aim_selftest(void) {
         SDL_PushEvent(&lost);
         aim_test_stick(&lx, &ly);
         AIM_CHECK(lx == 128 && ly == 128, "a focus loss left the nub at %u,%u", lx, ly);
+        /* Until the focus is back the pointer is free, and a mouse that passes over the window
+         * aims at nothing. */
+        aim_test_motion(16.0f, 16.0f);
+        aim_test_stick(&lx, &ly);
+        AIM_CHECK(lx == 128 && ly == 128, "without the focus the mouse moved the nub to %u,%u", lx, ly);
+        AIM_CHECK(aim_test_grab_last == 0 && !s_mouse_captured, "without the focus the pointer is kept");
+        lost.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+        SDL_PushEvent(&lost);
+        aim_test_stick(&lx, &ly);
+        AIM_CHECK(aim_test_grab_last == 1 && s_mouse_captured, "the pointer was not taken again");
     }
 
     /* While the overlay has the input the mouse is the overlay's, and nothing it did is
@@ -1544,8 +1681,9 @@ static int sdl3vk_mouse_aim_selftest(void) {
     }
 
     /* The nub follows the hand's speed, not the frame rate: the same movement over twice the
-     * time is half the deflection, a frame hitch is not a saturated nub, polls faster than
-     * 1/240 s count as 1/240 s, and a stall throws its movement away. */
+     * time is half the deflection, a frame hitch is not a saturated nub, a poll that comes too
+     * soon keeps the nub and leaves its counts for the next, and a stall throws its movement
+     * away. */
     {
         aim_reset();
         aim_test_stick(&lx, &ly);                 /* first poll after a reset: one reference poll */
@@ -1560,13 +1698,22 @@ static int sdl3vk_mouse_aim_selftest(void) {
         aim_test_step = 1000000ull;
         aim_test_motion(2.0f, 0.0f);
         aim_test_stick(&lx, &ly);
-        AIM_CHECK(lx == 128 + 63, "1 ms poll: 2 counts gave %u, expected %d", lx, 128 + 63);
+        AIM_CHECK(lx == 128 + 15, "1 ms poll: the nub went to %u, expected to stay at %d", lx, 128 + 15);
+        aim_test_step = AIM_REFERENCE_POLL_NS - 1000000ull;
+        aim_test_motion(6.0f, 0.0f);
+        aim_test_stick(&lx, &ly);
+        AIM_CHECK(lx == 128 + 63, "after it: 2 and 6 counts gave %u, expected %d", lx, 128 + 63);
         aim_test_step = AIM_STALL_NS + 1;
         aim_test_motion(40.0f, 40.0f);
         aim_test_stick(&lx, &ly);
         AIM_CHECK(lx == 128 && ly == 128, "a stall's movement reached the game (%u,%u)", lx, ly);
         aim_test_step = AIM_REFERENCE_POLL_NS;
     }
+
+    /* One steady movement moves the PSP stick once, however often the game reads and however
+     * seldom the mouse reports, and a mouse that stops lets it go in time (#1791). */
+    ok = aim_test_steady_all(0u) && ok;
+    aim_reset();
 
     /* SR_PADSCRIPT drives the pad by script: aiming is off and the pointer is not grabbed,
      * and it comes back when the script ends. */
@@ -1630,6 +1777,275 @@ static int sdl3vk_mouse_aim_selftest(void) {
     if (ok) printf("mouse_aim_selftest: OK\n");
     return ok;
 }
+
+/* ---- the second stick's buttons (#1791); no Vulkan needed -------------------------------
+ * A virtual controller's right stick, and the mouse, press the profile's PSP buttons through
+ * the real event path: what the game reads is the button, and the nub stays its own. */
+#define STICK_CHECK(cond, ...) do { if (!(cond)) { \
+    fprintf(stderr, "second_stick_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
+
+static bool second_test_use(const NkInputProfile *profile, const char *path) {
+    char diag[NK_INPUT_DIAGNOSTIC_MAX_LEN] = {0};
+    if (nk_input_profile_save(profile, path, diag, sizeof(diag)) != NK_OK) {
+        fprintf(stderr, "second_stick_selftest: profile save failed: %s\n", diag);
+        return false;
+    }
+    profile_test_setenv("NK_INPUT_PROFILE", path);
+    sdl3vk_reset_input_profile();
+    sdl3vk_init_input_profile();
+    return true;
+}
+
+static uint32_t second_test_push(SDL_Joystick *joy, int x, int y) {
+    SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHTX, (Sint16)x);
+    SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHTY, (Sint16)y);
+    return pause_test_sample();
+}
+
+static void second_test_event(Uint32 type) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = type;
+    SDL_PushEvent(&ev);
+}
+
+static int sdl3vk_second_stick_selftest(void) {
+    static const int push[NK_PSP_STICK_DIR_COUNT][2] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
+    static const NkPspButton target[NK_PSP_STICK_DIR_COUNT] = {
+        NK_PSP_BTN_TRIANGLE, NK_PSP_BTN_CROSS, NK_PSP_BTN_LEFT, NK_PSP_BTN_RIGHT};
+    static const int diagonals[4][2] = {{0, 2}, {0, 3}, {1, 2}, {1, 3}};
+    const char *tmp_profile = "selftest_second_stick_profile.json";
+    int ok = 1;
+    uint32_t bit[NK_PSP_STICK_DIR_COUNT], all = 0u;
+    uint8_t lx = 0, ly = 0;
+    NkInputProfile custom;
+    SDL_VirtualJoystickDesc desc;
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        fprintf(stderr, "second_stick_selftest: SDL gamepad subsystem unavailable: %s\n", SDL_GetError());
+        return 0;
+    }
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1;
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
+    desc.button_mask = (1u << (SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1)) - 1u;
+    desc.name = "Nakagawa second stick selftest pad";
+    if (s_pad) { SDL_CloseGamepad(s_pad); s_pad = NULL; }
+    s_pad_filter_on = 1;
+    s_pad_filter_count = 0;
+    s_aim_clock_ns = aim_test_clock;
+    s_aim_relative_mode = aim_test_grab;
+    aim_test_step = AIM_REFERENCE_POLL_NS;
+    aim_test_grab_calls = 0;
+    aim_test_grab_result = true;
+    SDL_JoystickID id = SDL_AttachVirtualJoystick(&desc);
+    SDL_Joystick *joy = id ? SDL_OpenJoystick(id) : NULL;
+    STICK_CHECK(joy != NULL, "no virtual gamepad: %s", SDL_GetError());
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) all |= bit[d] = nk_psp_button_bitmask(target[d]);
+    if (joy) {
+        pause_test_allow_pad(id);
+        /* Off (the default): a pushed second stick is nothing to the game. */
+        nk_input_profile_init_default(&custom);
+        ok = second_test_use(&custom, tmp_profile) && ok;
+        (void)pause_test_sample();
+        STICK_CHECK(second_test_push(joy, 32767, 32767) == 0u, "off: the second stick pressed a button");
+        (void)second_test_push(joy, 0, 0);
+
+        for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++)
+            custom.second_stick.control[d] = (uint8_t)(target[d] + 1);
+        ok = second_test_use(&custom, tmp_profile) && ok;
+        (void)pause_test_sample();
+        for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+            const uint32_t held = second_test_push(joy, push[d][0] * 32000, push[d][1] * 32000);
+            sdl3vk_analog(&lx, &ly);
+            STICK_CHECK(held == bit[d], "direction %d gave %#x, expected %#x", d, (unsigned)held, (unsigned)bit[d]);
+            STICK_CHECK(lx == 128 && ly == 128, "direction %d moved the nub to %u,%u", d, lx, ly);
+            STICK_CHECK(second_test_push(joy, 0, 0) == 0u, "direction %d stayed held", d);
+        }
+        for (int i = 0; i < 4; i++) {
+            const int a = diagonals[i][0], b = diagonals[i][1];
+            const uint32_t held = second_test_push(joy, push[b][0] * 23170, push[a][1] * 23170);
+            STICK_CHECK(held == (bit[a] | bit[b]), "diagonal %d,%d gave %#x", a, b, (unsigned)held);
+        }
+        /* From one diagonal to the opposite side in one poll: nothing stays, nothing is lost. */
+        STICK_CHECK(second_test_push(joy, -32000, 0) == bit[2], "a quick change kept or lost a button");
+        (void)second_test_push(joy, 0, 0);
+
+        /* A press shorter than the time between two reads of the game still reaches it. */
+        {
+            int quit = 0;
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHTX, 32000);
+            poll_input(&quit);
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHTX, 0);
+            poll_input(&quit);
+            STICK_CHECK(sdl3vk_buttons() == bit[3], "a short push was lost");
+            sdl3vk_consume_button_pulses();
+            STICK_CHECK(sdl3vk_buttons() == 0u, "a short push stayed held");
+        }
+        /* The controller's own d-pad wins over the opposite direction. */
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_DPAD_LEFT, true);
+        STICK_CHECK(second_test_push(joy, 32000, 0) == NK_PSP_BTN_LEFT_BIT, "Left and Right are both down");
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_DPAD_LEFT, false);
+        STICK_CHECK(pause_test_sample() == bit[3], "the stick's Right did not come back after Left");
+        (void)second_test_push(joy, 0, 0);
+
+        /* The focus goes while a direction is held: let go at once, and no new press before the
+         * stick was back in the middle. */
+        STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "no press before the focus loss");
+        second_test_event(SDL_EVENT_WINDOW_FOCUS_LOST);
+        STICK_CHECK(pause_test_sample() == 0u, "the focus loss left a direction held");
+        second_test_event(SDL_EVENT_WINDOW_FOCUS_GAINED);
+        STICK_CHECK(pause_test_sample() == 0u, "the held stick pressed again as the focus came back");
+        (void)second_test_push(joy, 0, 0);
+        STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "a new push after the focus loss is lost");
+
+        /* The overlay takes the input with a direction held: hidden, and hidden until let go. */
+        {
+            PauseTestSink sink = {0};
+            sdl3vk_set_input_claim(pause_test_sink, &sink);
+            STICK_CHECK(pause_test_sample() == 0u, "a direction reached the game through the claim");
+            sdl3vk_set_input_claim(NULL, NULL);
+            STICK_CHECK(pause_test_sample() == 0u, "the held direction became a press after the claim");
+            (void)second_test_push(joy, 0, 0);
+            STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "a push after the claim is lost");
+        }
+        /* The on-screen keyboard has the pad to itself, and the stick that is still pushed as it
+         * closes presses nothing until it was back in the middle. */
+        STICK_CHECK(pause_test_sample() == bit[3], "no press before the keyboard opens");
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+        STICK_CHECK((pause_test_sample() & all) == 0u, "a direction reached the game through the keyboard");
+        sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+        for (int i = 0; i < 3; i++)
+            STICK_CHECK((pause_test_sample() & all) == 0u, "the held stick pressed as the keyboard closed (%d)", i);
+        (void)second_test_push(joy, 0, 0);
+        /* A push is play with the controller (#5860): the touch pad hides, as at its buttons. */
+        STICK_CHECK(s_touch_pad_controller, "the controller is not one the touch pad yields to");
+        s_touch_pad_yields = 0;
+        (void)pause_test_sample();
+        STICK_CHECK(!s_touch_pad_yields, "a stick at rest hides the touch pad");
+        STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "a push after the keyboard is lost");
+        STICK_CHECK(s_touch_pad_yields, "a push of the second stick leaves the touch pad shown");
+        s_touch_pad_yields = 0;
+        /* A script drives the pad alone. */
+        profile_test_setenv("SR_PADSCRIPT", "synthetic_script_active");
+        STICK_CHECK((pause_test_sample() & all) == 0u, "SR_PADSCRIPT: the second stick pressed a button");
+        profile_test_setenv("SR_PADSCRIPT", NULL);
+
+        /* The controller is unplugged with a direction held, and another one comes that is already
+         * pushed: nothing is held, and its first push counts once it was in the middle. */
+        (void)second_test_push(joy, 0, 0);
+        STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "no press before the unplugging");
+        SDL_CloseJoystick(joy);
+        SDL_DetachVirtualJoystick(id);
+        STICK_CHECK(pause_test_sample() == 0u && !s_pad, "the unplugged controller left a direction held");
+        (void)sdl3vk_take_pause_request();
+        id = SDL_AttachVirtualJoystick(&desc);
+        joy = id ? SDL_OpenJoystick(id) : NULL;
+        if (id) pause_test_allow_pad(id);
+        STICK_CHECK(joy != NULL, "no second virtual gamepad: %s", SDL_GetError());
+    }
+    if (joy) {
+        STICK_CHECK(second_test_push(joy, 32000, 0) == 0u, "a controller that came pushed pressed a button");
+        (void)second_test_push(joy, 0, 0);
+        STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "the new controller's push is lost");
+        (void)second_test_push(joy, 0, 0);
+
+        /* The stick and the mouse ask for opposite ways of the D-pad: only one is down. */
+        custom.aim.mouse = custom.aim.second_stick = true;
+        ok = second_test_use(&custom, tmp_profile) && ok;
+        aim_reset();
+        (void)pause_test_sample();
+        aim_test_motion(-16.0f, 0.0f);
+        STICK_CHECK(second_test_push(joy, 32000, 0) == bit[3], "the mouse's Left is down beside the stick's Right");
+        (void)second_test_push(joy, 0, 0);
+        aim_test_motion(-16.0f, 0.0f);
+        STICK_CHECK(pause_test_sample() == bit[2], "the mouse's Left did not come back after the stick");
+        custom.aim.mouse = custom.aim.second_stick = false;
+
+        /* The nub on the right stick: the left one is the second. */
+        custom.axes[NK_PSP_AXIS_ANALOG_X].host_axis = NK_HOST_AXIS_RIGHTX;
+        custom.axes[NK_PSP_AXIS_ANALOG_Y].host_axis = NK_HOST_AXIS_RIGHTY;
+        ok = second_test_use(&custom, tmp_profile) && ok;
+        STICK_CHECK(second_test_push(joy, 32000, 0) == 0u, "the nub's stick pressed a button");
+        (void)second_test_push(joy, 0, 0);
+        SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, 32000);
+        STICK_CHECK(pause_test_sample() == bit[3], "the left stick is not the second one");
+        SDL_CloseJoystick(joy);
+    }
+    if (id) SDL_DetachVirtualJoystick(id);
+    (void)pause_test_sample();
+    (void)sdl3vk_take_pause_request();
+
+    /* The mouse presses the same buttons and leaves the nub alone; still, it lets go. */
+    nk_input_profile_init_default(&custom);
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++)
+        custom.second_stick.control[d] = (uint8_t)(target[d] + 1);
+    custom.aim.mouse = true;
+    custom.aim.second_stick = true;
+    ok = second_test_use(&custom, tmp_profile) && ok;
+    aim_reset();
+    (void)pause_test_sample();
+    for (int d = 0; d < NK_PSP_STICK_DIR_COUNT; d++) {
+        aim_test_motion((float)push[d][0] * 16.0f, (float)push[d][1] * 16.0f);
+        const uint32_t held = pause_test_sample();
+        sdl3vk_analog(&lx, &ly);
+        STICK_CHECK(held == bit[d], "the mouse's direction %d gave %#x", d, (unsigned)held);
+        STICK_CHECK(lx == 128 && ly == 128, "the mouse moved the nub as well (%u,%u)", lx, ly);
+        STICK_CHECK(pause_test_sample() == 0u, "a still mouse holds direction %d", d);
+    }
+    STICK_CHECK(s_mouse_captured, "the pointer is not the game's");
+    second_test_event(SDL_EVENT_WINDOW_FOCUS_LOST);
+    (void)pause_test_sample();
+    aim_test_motion(16.0f, 0.0f);
+    STICK_CHECK(pause_test_sample() == 0u && !s_mouse_captured, "without the focus the mouse still plays");
+    second_test_event(SDL_EVENT_WINDOW_FOCUS_GAINED);
+    (void)pause_test_sample();
+    aim_test_motion(16.0f, 0.0f);
+    STICK_CHECK(pause_test_sample() == bit[3] && s_mouse_captured, "the mouse did not come back with the focus");
+
+    /* With no button chosen the mouse has nothing to press, and the pointer stays free. */
+    memset(custom.second_stick.control, 0, sizeof custom.second_stick.control);
+    ok = second_test_use(&custom, tmp_profile) && ok;
+    aim_test_motion(16.0f, 0.0f);
+    STICK_CHECK(pause_test_sample() == 0u && !s_mouse_captured, "the pointer is taken with no button to press");
+    custom.second_stick.control[NK_PSP_STICK_RIGHT] = (uint8_t)(target[NK_PSP_STICK_RIGHT] + 1);
+    ok = second_test_use(&custom, tmp_profile) && ok;
+    (void)pause_test_sample();
+    aim_test_motion(16.0f, 0.0f);
+    STICK_CHECK(pause_test_sample() == bit[3] && s_mouse_captured, "one chosen button is not enough for the mouse");
+
+    /* One steady movement is one press, however often the game reads (#1791). */
+    ok = aim_test_steady_all(bit[3]) && ok;
+
+    /* A window that closed without the focus says nothing about the next one: its mouse plays. */
+    second_test_event(SDL_EVENT_WINDOW_FOCUS_LOST);
+    (void)pause_test_sample();
+    sdl3vk_shutdown();
+    (void)pause_test_sample();
+    aim_test_motion(16.0f, 0.0f);
+    STICK_CHECK(pause_test_sample() == bit[3] && s_mouse_captured, "the next window's mouse is dead");
+
+    profile_test_use_defaults();
+    remove(tmp_profile);
+    sdl3vk_reset_input_profile();
+    aim_reset();
+    s_aim_clock_ns = aim_clock_ns_default;
+    s_aim_relative_mode = aim_relative_mode_default;
+    s_mouse_captured = false;
+    s_pad_filter_on = 0;
+    s_pad_filter_count = 0;
+    s_second_buttons = 0u;
+    nk_input_gate_init(&s_gate);
+    s_button_pulse = s_pad_pulse = 0;
+    s_buttons = 0;
+    s_lx = s_ly = 128;
+    s_pad_present = 0;
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+    if (ok) printf("second_stick_selftest: OK\n");
+    return ok;
+}
+#undef STICK_CHECK
 #undef AIM_CHECK
 
 /* ---- mouse buttons selftest (#1791); no Vulkan needed ----------------------------------
@@ -1749,6 +2165,8 @@ static int sdl3vk_mouse_buttons_selftest(void) {
         SDL_PushEvent(&lost);
         seen = mbtn_test_sample(&lx, &ly);
         MBTN_CHECK(seen == 0 && s_mouse_held == 0, "a focus loss left the click held (0x%x)", seen);
+        lost.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+        SDL_PushEvent(&lost);
     }
 
     /* Not mouse buttons: a button past the second side button, a tap or a pen that SDL
@@ -2828,8 +3246,9 @@ static int sdl3vk_held_pump_watch_selftest(void) {
  * than one poll is a press; a finger that stays down holds its button until its UP; a stick
  * finger moves the stick and a cancel centres it; a focus loss, the background, the overlay
  * and the on-screen keyboard each let go of every finger; under SR_PADSCRIPT no finger
- * reaches the game; and while a game controller is connected no finger does either, while a
- * keyboard or a TV remote that SDL opens as a gamepad leaves touch on (#4211). No
+ * reaches the game; and a game controller that connects or is used hides the pad until the next
+ * touch (#5860), while a keyboard or a TV remote that SDL opens as a gamepad leaves touch on
+ * (#4211). No
  * window is open, so the mapping takes the PSP screen's shape. */
 #define TOUCH_CHECK(cond, ...) do { if (!(cond)) { \
     fprintf(stderr, "touch_controls_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
@@ -3290,6 +3709,7 @@ static int sdl3vk_touch_controls_selftest(void) {
     touch_test_app_event(SDL_EVENT_WINDOW_FOCUS_LOST);
     seen = mbtn_test_sample(&lx, &ly);
     TOUCH_CHECK((seen & cross) == 0, "a focus loss left Cross held (0x%x)", seen);
+    touch_test_app_event(SDL_EVENT_WINDOW_FOCUS_GAINED);
     touch_test_finger(SDL_EVENT_FINGER_UP, screen, 6, cross_x, cross_y);
     (void)mbtn_test_sample(&lx, &ly);
 
@@ -3416,11 +3836,11 @@ static int sdl3vk_touch_controls_selftest(void) {
      * safe area in the image's pixels, at the window's size and at half of it, and a finger the
      * real event path routes presses each zone of nk_touch_zones(view area) where it is drawn:
      * half a pixel inside a disc's rim, not half a pixel outside it, and nothing in a strip.
-     * The pad hides while a controller is open, the overlay or the on-screen keyboard has the
+     * The pad hides while a controller is in use, the overlay or the on-screen keyboard has the
      * input, the app is in the background or the routing is off, and SR_TOUCH_PAD reads 0 and
      * "off" as off. */
     {
-        const NkTouchArea safe = {110.0f, 0.0f, 2290.0f, 1017.0f};
+        const NkTouchArea safe = {110.0f, 0.0f, 2290.0f, 1017.0f, nk_touch_per_mm(2.75f)};
         NkTouchPadView view, half;
         NkTouchZone z[NK_TOUCH_ZONE_COUNT];
         s_touch_test_window.w = 2400.0f;
@@ -3435,7 +3855,8 @@ static int sdl3vk_touch_controls_selftest(void) {
                     "safe area and nothing held", (double)view.area.x, (double)view.area.y,
                     (double)view.area.w, (double)view.area.h, view.pressed);
         TOUCH_CHECK(sdl3vk_touch_pad_view(1200, 540, &half) == 1 && half.area.x == 55.0f &&
-                    half.area.y == 0.0f && half.area.w == 1145.0f && half.area.h == 508.5f,
+                    half.area.y == 0.0f && half.area.w == 1145.0f && half.area.h == 508.5f &&
+                    half.area.per_mm == 0.5f * safe.per_mm,
                     "the pad's view at half the window's size is %.1f,%.1f %.1fx%.1f",
                     (double)half.area.x, (double)half.area.y, (double)half.area.w,
                     (double)half.area.h);
@@ -3467,6 +3888,44 @@ static int sdl3vk_touch_controls_selftest(void) {
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1 && view.lx == 255 &&
                     view.ly == 128, "the pad's view shows the stick at %u,%u", view.lx, view.ly);
         touch_test_finger(SDL_EVENT_FINGER_UP, screen, 22, 0.0f, 0.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+        /* The stick starts under the thumb and is drawn there (#5858): one that lands beside the
+         * middle moves nothing, one that slides past the rim draws the stick along, turning back
+         * acts at once, and lifted the stick is back in its zone. */
+        {
+            const NkTouchZone *st = &z[NK_TOUCH_ZONE_STICK];
+            const float tx = st->cx + 0.8f * st->r, ty = st->cy - 0.5f * st->r;
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 27, tx / 2400.0f, ty / 1080.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(lx == 128 && ly == 128, "a thumb off the stick's middle steered (%u,%u)", lx, ly);
+            TOUCH_CHECK(sdl3vk_touch_pad_view(1200, 540, &half) == 1 && half.stick_down &&
+                        SDL_fabsf(half.stick_x - 0.5f * tx) < 0.5f && SDL_fabsf(half.stick_y - 0.5f * ty) < 0.5f,
+                        "the stick is drawn at %.1f,%.1f, the thumb is at %.1f,%.1f", (double)half.stick_x,
+                        (double)half.stick_y, (double)(0.5f * tx), (double)(0.5f * ty));
+            touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 27, (tx + 3.0f * st->r) / 2400.0f, ty / 1080.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1 && lx == 255 && ly == 128 &&
+                        SDL_fabsf(view.stick_x - (tx + 2.0f * st->r)) < 0.5f,
+                        "past the rim the stick gives %u,%u and is drawn at %.1f", lx, ly, (double)view.stick_x);
+            touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 27, (tx + 1.5f * st->r) / 2400.0f, ty / 1080.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(lx < 70 && ly == 128, "a turn back past the rim gave %u,%u", lx, ly);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 27, 0.0f, 0.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1 && !view.stick_down && lx == 128 && ly == 128,
+                        "the lifted stick is not back in its zone (%u,%u)", lx, ly);
+        }
+        /* A finger that moves a little over Cross's rim still holds it. */
+        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 28, (c->cx + c->r - 1.0f) / 2400.0f, c->cy / 1080.0f);
+        (void)mbtn_test_sample(&lx, &ly);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 28, (c->cx + c->r + 10.0f) / 2400.0f, c->cy / 1080.0f);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(seen & cross, "a small movement over Cross's rim let go of it (0x%x)", seen);
+        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 28, (c->cx + c->r + c->slack + 2.0f) / 2400.0f,
+                          c->cy / 1080.0f);
+        seen = mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK((seen & cross) == 0, "a finger well off Cross still holds it (0x%x)", seen);
+        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 28, 0.0f, 0.0f);
         (void)mbtn_test_sample(&lx, &ly);
         /* A finger in the cutout strip, level with L, presses nothing. */
         touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 23, 55.0f / 2400.0f,
@@ -3523,12 +3982,13 @@ static int sdl3vk_touch_controls_selftest(void) {
         TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
                     "hidden Pause requested the menu in the background");
         s_app_background = 0;
-        /* An open game controller (the virtual ones below take the real path). */
+        /* A game controller in use (the virtual ones below take the real path). */
         s_touch_pad_yields = 1;
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
-                    "the pad shows with a controller open");
+                    "the pad shows with a controller in use");
         TOUCH_CHECK(touch_test_menu_tap(screen, px, py) == SDL3VK_PAUSE_REQUEST_NONE,
-                    "hidden Pause requested the menu with a controller open");
+                    "the touch that shows the pad pressed Pause under it");
+        TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 1, "a touch did not show the pad");
         s_touch_pad_yields = 0;
         s_touch_routed = 0;
         TOUCH_CHECK(sdl3vk_touch_pad_view(2400, 1080, &view) == 0,
@@ -3545,13 +4005,64 @@ static int sdl3vk_touch_controls_selftest(void) {
                     !sdl3vk_touch_pad_setting("0") && !sdl3vk_touch_pad_setting("off") &&
                     !sdl3vk_touch_pad_setting("OFF"),
                     "SR_TOUCH_PAD is not read as 0 and off for off, anything else for on");
+
+        /* A finger in the last column or row (#5951): Android's positions have fractions and SDL
+         * divides them by the size less one, so there they lie a little past 0 or 1. The zone at
+         * that edge is pressed, and kept by a finger that rolls out to it; a strip along the edge
+         * still presses nothing. */
+        static const struct { float w, h; } edge_sizes[] = {
+            {1920.0f, 1080.0f}, {1280.0f, 800.0f}, {2400.0f, 1080.0f}, {2340.0f, 1080.0f}};
+        for (size_t i = 0; i < SDL_arraysize(edge_sizes); i++) {
+            const float w = edge_sizes[i].w, h = edge_sizes[i].h;
+            const NkTouchArea whole = {0.0f, 0.0f, w, h, 0.0f};
+            s_touch_test_window.w = w;
+            s_touch_test_window.h = h;
+            s_touch_test_window.area = whole;
+            nk_touch_zones(&whole, z);
+            const float right = (w - 0.1f) / (w - 1.0f), bottom = (h - 0.1f) / (h - 1.0f);
+            const struct { NkTouchZoneId zone; float x, y; const char *name; } at[] = {
+                {NK_TOUCH_ZONE_R, right, z[NK_TOUCH_ZONE_R].cy / h, "R past the right edge"},
+                {NK_TOUCH_ZONE_R, right, -0.001f, "R past the corner"},
+                {NK_TOUCH_ZONE_L, -0.001f, z[NK_TOUCH_ZONE_L].cy / h, "L past the left edge"},
+                {NK_TOUCH_ZONE_L, z[NK_TOUCH_ZONE_L].cx / w, -0.001f, "L past the top edge"},
+                {NK_TOUCH_ZONE_SELECT, z[NK_TOUCH_ZONE_SELECT].cx / w, bottom, "Select past the bottom edge"},
+                {NK_TOUCH_ZONE_START, z[NK_TOUCH_ZONE_START].cx / w, bottom, "Start past the bottom edge"},
+            };
+            for (size_t j = 0; j < SDL_arraysize(at); j++) {
+                const NkTouchZone *q = &z[at[j].zone];
+                touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 27, at[j].x, at[j].y);
+                (void)mbtn_test_sample(&lx, &ly);
+                seen = mbtn_test_sample(&lx, &ly);   /* held, not only the press's pulse */
+                TOUCH_CHECK(seen == q->buttons, "%s on %.0fx%.0f: a finger down there gave 0x%x",
+                            at[j].name, (double)w, (double)h, seen);
+                touch_test_finger(SDL_EVENT_FINGER_UP, screen, 27, at[j].x, at[j].y);
+                touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 28, q->cx / w, q->cy / h);
+                (void)mbtn_test_sample(&lx, &ly);
+                touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 28, at[j].x, at[j].y);
+                (void)mbtn_test_sample(&lx, &ly);
+                seen = mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(seen == q->buttons, "%s on %.0fx%.0f: a held finger rolled there gave 0x%x",
+                            at[j].name, (double)w, (double)h, seen);
+                touch_test_finger(SDL_EVENT_FINGER_UP, screen, 28, at[j].x, at[j].y);
+                (void)mbtn_test_sample(&lx, &ly);
+            }
+            /* The same point of R, with a gesture strip along the right edge. */
+            s_touch_test_window.area.w = w - 66.0f;
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 29, at[0].x, at[0].y);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(seen == 0, "a finger past the right edge pressed 0x%x through a strip on "
+                        "%.0fx%.0f", seen, (double)w, (double)h);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 29, at[0].x, at[0].y);
+            (void)mbtn_test_sample(&lx, &ly);
+        }
         memset(&s_touch_test_window, 0, sizeof s_touch_test_window);
     }
 
     /* A controller takes over from the touch pad (#4211), through the real event path with a
-     * virtual gamepad: a finger held on Cross as it connects lets go; while it is connected a
-     * tap presses nothing and a finger that stays down holds nothing, and the pad is not drawn;
-     * once it disconnects, that finger still holds nothing and a new tap presses at once. */
+     * virtual gamepad: a finger held on Cross as it connects lets go, and the pad is not drawn.
+     * What is used last then decides (#5860): a touch shows the pad, pressing nothing itself, and
+     * a button, a trigger or the stick hides it again, but not a stick that drifts or is held
+     * where it was. Losing the controller pauses only while it was the one in use. */
     s_pad_filter_on = 1;
     s_pad_filter_count = 0;
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
@@ -3582,27 +4093,141 @@ static int sdl3vk_touch_controls_selftest(void) {
             TOUCH_CHECK((seen & cross) == 0, "a finger held on Cross as the controller connected "
                         "still holds it (sample %d: 0x%x)", i, seen);
         }
-        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 31, circle_x, circle_y);
-        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 32, cross_x, cross_y);
-        touch_test_finger(SDL_EVENT_FINGER_UP, screen, 32, cross_x, cross_y);
-        touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 33, TOUCH_TEST_FROM_LEFT(0.26f), 0.78f);
-        touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 33, TOUCH_TEST_FROM_LEFT(0.56f), 0.78f);
-        for (int i = 0; i < 2; i++) {
-            seen = mbtn_test_sample(&lx, &ly);
-            TOUCH_CHECK((seen & (cross | circle)) == 0 && lx == 128 && ly == 128,
-                        "with a controller connected a touch pressed the pad (sample %d: 0x%x "
-                        "%u,%u)", i, seen, lx, ly);
-        }
         TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 0,
-                    "the pad shows with a controller connected");
-        if (id) SDL_DetachVirtualJoystick(id);
+                    "the pad shows as a controller connects");
+        SDL_Joystick *joy = id ? SDL_OpenJoystick(id) : NULL;
+        TOUCH_CHECK(joy != NULL, "the virtual gamepad cannot be driven: %s", SDL_GetError());
+        if (joy) {
+            const uint32_t square = NK_PSP_BTN_SQUARE_BIT, right_trigger = NK_PSP_BTN_RTRIGGER_BIT;
+#define PAD_SHOWN() sdl3vk_touch_pad_view(960, 544, &view)
+            /* An idle controller's triggers rest, and its stick drifts inside the dead zone. */
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, SDL_JOYSTICK_AXIS_MIN);
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_JOYSTICK_AXIS_MIN);
+            for (int i = 0; i < 3; i++) (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(!PAD_SHOWN(), "an idle controller showed the pad by itself");
+            /* The first touch shows the pad and presses nothing, then or while it stays down; the
+             * next one presses. */
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 31, circle_x, circle_y);
+            seen = mbtn_test_sample(&lx, &ly);
+            seen |= mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(PAD_SHOWN() && (seen & circle) == 0,
+                        "the first touch did not just show the pad (0x%x)", seen);
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 32, cross_x, cross_y);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK((seen & (cross | circle)) == cross, "the next touch gave 0x%x, expected Cross", seen);
+            for (int i = 0; i < 4; i++) {
+                SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, (Sint16)(i % 2 ? 5000 : -5000));
+                seen = mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(PAD_SHOWN() && (seen & cross) && lx == 128,
+                            "an idle stick's drift hid the pad (sample %d: 0x%x %u)", i, seen, lx);
+            }
+            /* A button hides the pad, and the finger on Cross lets go. */
+            SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_WEST, true);
+            seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(!PAD_SHOWN() && (seen & square) && !(seen & cross),
+                        "a button on the controller did not take over (0x%x)", seen);
+            SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_WEST, false);
+            touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 32, circle_x, circle_y);
+            for (int i = 0; i < 2; i++) seen = mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(!PAD_SHOWN() && seen == 0, "a finger that moved showed or pressed the hidden pad (0x%x)",
+                        seen);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 31, 0.0f, 0.0f);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 32, 0.0f, 0.0f);
+            /* A trigger does too, and the stick past its dead zone. */
+            for (int how = 0; how < 2; how++) {
+                const int axis = how ? SDL_GAMEPAD_AXIS_LEFTY : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+                (void)touch_test_menu_tap(screen, 0.5f, 0.5f);
+                (void)mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(PAD_SHOWN(), "a touch on nothing did not show the pad (%d)", how);
+                SDL_SetJoystickVirtualAxis(joy, axis, 30000);
+                seen = mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(!PAD_SHOWN() && (how ? ly > 200 : (seen & right_trigger) != 0),
+                            "the controller's %s did not take over (0x%x %u)", how ? "stick" : "trigger",
+                            seen, ly);
+                SDL_SetJoystickVirtualAxis(joy, axis, how ? 0 : SDL_JOYSTICK_AXIS_MIN);
+                (void)mbtn_test_sample(&lx, &ly);
+            }
+            /* A stick something holds over (a controller in a bag) hides the pad once. After a touch
+             * it stays where it is and a little about it, and leaves the touch stick alone; let
+             * go and pushed again it is used. */
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTY, 25000);
+            (void)mbtn_test_sample(&lx, &ly);
+            (void)touch_test_menu_tap(screen, 0.5f, 0.5f);
+            for (int i = 0; i < 3; i++) {
+                SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTY, (Sint16)(25000 + 700 * (i % 2)));
+                (void)mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK(PAD_SHOWN(), "a stick held over before the touch hid the pad (sample %d)", i);
+            }
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 33, TOUCH_TEST_FROM_LEFT(0.26f), 0.78f);
+            touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, 33, TOUCH_TEST_FROM_LEFT(0.56f), 0.78f);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(PAD_SHOWN() && lx == 255 && ly == 128,
+                        "the held controller stick took the touch stick's place (%u,%u)", lx, ly);
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTY, 0);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(PAD_SHOWN() && lx == 255, "the controller stick's return hid the pad");
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTY, 25000);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(!PAD_SHOWN() && lx == 128 && ly > 200,
+                        "the stick pushed again did not take over (%u,%u)", lx, ly);
+            SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTY, 0);
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 33, 0.0f, 0.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+            /* A touch in the pause menu counts as well: the pad is there when the game goes on. */
+            sdl3vk_set_input_claim(pause_test_sink, &sink);
+            (void)touch_test_menu_tap(screen, 0.5f, 0.5f);
+            sdl3vk_set_input_claim(NULL, NULL);
+            (void)mbtn_test_sample(&lx, &ly);
+            TOUCH_CHECK(PAD_SHOWN(), "a touch in the pause menu did not show the pad after it");
+            SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_WEST, true);
+            (void)mbtn_test_sample(&lx, &ly);
+            SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_WEST, false);
+            (void)mbtn_test_sample(&lx, &ly);
+            /* The player's Off wins: no touch shows the pad or takes the game from the controller. */
+            NkInputProfile *prof = (NkInputProfile *)(uintptr_t)sdl3vk_get_input_profile();
+            prof->touch_pad_off = true;
+            (void)touch_test_menu_tap(screen, cross_x, cross_y);
+            TOUCH_CHECK(!PAD_SHOWN() && s_touch_pad_yields, "a touch showed the pad the player turned off");
+            prof->touch_pad_off = false;
+            TOUCH_CHECK(!PAD_SHOWN(), "a touch while the pad was off counted later");
+            /* Played by touch, the controller's going neither pauses nor lets go of a finger, nor
+             * does the one that takes its place, nor that one's going. */
+            const SDL_JoystickID spare = SDL_AttachVirtualJoystick(&desc);
+            if (spare) pause_test_allow_pad(spare);
+            (void)mbtn_test_sample(&lx, &ly);
+            (void)touch_test_menu_tap(screen, 0.5f, 0.5f);
+            touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 35, cross_x, cross_y);
+            (void)mbtn_test_sample(&lx, &ly);
+            (void)sdl3vk_take_pause_request();
+            SDL_CloseJoystick(joy);
+            SDL_DetachVirtualJoystick(id);
+            for (int left = 1; left >= 0; left--) {
+                (void)mbtn_test_sample(&lx, &ly);
+                seen = mbtn_test_sample(&lx, &ly);
+                TOUCH_CHECK((left ? s_pad && SDL_GetGamepadID(s_pad) == spare : !s_pad) &&
+                                (seen & cross) && PAD_SHOWN(),
+                            "an unused controller's going let go of Cross or hid the pad (%d left: 0x%x)",
+                            left, seen);
+                TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_NONE,
+                            "losing a controller nobody used paused the game (%d left)", left);
+                if (left && spare) SDL_DetachVirtualJoystick(spare);
+            }
+            touch_test_finger(SDL_EVENT_FINGER_UP, screen, 35, 0.0f, 0.0f);
+            (void)mbtn_test_sample(&lx, &ly);
+#undef PAD_SHOWN
+        }
+        /* Connected again and not displaced by a touch, its going pauses and gives the pad back. */
+        const SDL_JoystickID again = SDL_AttachVirtualJoystick(&desc);
+        s_pad_filter_count = 0;   /* the virtual gamepads before it have gone */
+        if (again) pause_test_allow_pad(again);
+        (void)mbtn_test_sample(&lx, &ly);
+        TOUCH_CHECK(s_pad != NULL && sdl3vk_touch_pad_view(960, 544, &view) == 0,
+                    "a controller that connected again did not hide the pad");
+        if (again) SDL_DetachVirtualJoystick(again);
         (void)mbtn_test_sample(&lx, &ly);
         TOUCH_CHECK(s_pad == NULL, "the virtual gamepad stayed open after it disconnected");
-        (void)sdl3vk_take_pause_request();
-        seen = mbtn_test_sample(&lx, &ly);
-        TOUCH_CHECK((seen & (cross | circle)) == 0 && lx == 128 && ly == 128,
-                    "after the controller disconnected, fingers that went down while it was "
-                    "connected press the pad (0x%x %u,%u)", seen, lx, ly);
+        TOUCH_CHECK(sdl3vk_take_pause_request() == SDL3VK_PAUSE_REQUEST_PAD_LOST,
+                    "losing the controller in use did not pause the game");
         TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 1,
                     "the pad does not show once the controller disconnected");
         touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 34, cross_x, cross_y);
@@ -3708,13 +4333,16 @@ static int sdl3vk_touch_controls_selftest(void) {
                 seen = mbtn_test_sample(&lx, &ly);
                 TOUCH_CHECK(((seen & cross) != 0) == touch_expected,
                             "wrong held Cross state as the %d-axis pad connected (0x%x)", axes, seen);
+                TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == touch_expected,
+                            "wrong touch pad visibility with the %d-axis pad connected", axes);
+                /* This tap presses Circle, or only shows the pad the controller hid (#5860). */
                 touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, 44, circle_x, circle_y);
                 touch_test_finger(SDL_EVENT_FINGER_UP, screen, 44, circle_x, circle_y);
                 seen = mbtn_test_sample(&lx, &ly);
                 TOUCH_CHECK(((seen & circle) != 0) == touch_expected,
                             "wrong Circle tap state with the %d-axis pad connected (0x%x)", axes, seen);
-                TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == touch_expected,
-                            "wrong touch pad visibility with the %d-axis pad connected", axes);
+                TOUCH_CHECK(sdl3vk_touch_pad_view(960, 544, &view) == 1,
+                            "a tap did not show the touch pad with the %d-axis pad connected", axes);
                 touch_test_finger(SDL_EVENT_FINGER_UP, screen, 43, cross_x, cross_y);
                 (void)mbtn_test_sample(&lx, &ly);
                 if (aid) SDL_DetachVirtualJoystick(aid);
@@ -3939,9 +4567,25 @@ static int sdl3vk_lifecycle_selftest(void) {
     s_pad_filter_on = 1;
     s_pad_filter_count = 0;
     pause_test_allow_pad(id);
+    /* The settings folder's gamecontrollerdb.txt is read as a game starts (#2576). */
+    static const char pad_guid[] = "03000000341200007a56000000000000";
+    char pads[NK_MAX_PATH], pad_line[128], pad_diag[160] = "";
+    snprintf(pad_line, sizeof(pad_line), "%s,Startup,a:b3,platform:%s,", pad_guid, SDL_GetPlatform());
+    const bool pads_ready = nk_platform_set_app_data_dir_override("startup_pads") &&
+        nk_platform_mkdir_p("startup_pads/config") &&
+        nk_pad_mappings_path(pads, sizeof(pads)) == NK_OK &&
+        nk_pad_mappings_save(pads, pad_line, pad_diag, sizeof(pad_diag)) == NK_OK;
     const int started = sdl3vk_init("Nakagawa GPU lifecycle selftest");
     int startup_ok = 1;
+    if (pads_ready) (void)remove(pads);
+    (void)nk_platform_set_app_data_dir_override(NULL);
     if (started) {
+        char *mapping = SDL_GetGamepadMappingForGUID(SDL_StringToGUID(pad_guid));
+        if (!pads_ready || !mapping) {
+            fprintf(stderr, "touch startup selftest: init did not read gamecontrollerdb.txt: %s\n", pad_diag);
+            startup_ok = 0;
+        }
+        SDL_free(mapping);
         if (!s_pad || SDL_GetGamepadID(s_pad) != id || !sdl3vk_touch_routed()) {
             fprintf(stderr, "touch startup selftest: init did not select the virtual controller with touch enabled\n");
             startup_ok = 0;
@@ -5981,6 +6625,12 @@ static int sdl3vk_capture_selftest_body(void) {
         return 1;
     }
 
+    /* ---- the second stick's buttons (#1791); no Vulkan needed ----------------------- */
+    if (!sdl3vk_second_stick_selftest()) {
+        fprintf(stderr, "gpu capture selftest: second stick selftest failed\n");
+        return 1;
+    }
+
     /* ---- mouse buttons (#1791); no Vulkan needed ----------------------------------- */
     if (!sdl3vk_mouse_buttons_selftest()) {
         fprintf(stderr, "gpu capture selftest: mouse buttons selftest failed\n");
@@ -6065,7 +6715,8 @@ static int sdl3vk_capture_selftest_body(void) {
     }
 
     /* ---- touch controls (#3444 stage 5, #4211): the layout takes the window's pixels, and
-     * the pad's area (its safe area) lies inside them ------------------------------------ */
+     * the pad's area (its safe area) lies inside them; its size on the glass comes from the
+     * window's display scale (#5859) ------------------------------------------------------ */
     {
         int w = 0, h = 0;
         float ww = 0.0f, wh = 0.0f;
@@ -6073,9 +6724,10 @@ static int sdl3vk_capture_selftest_body(void) {
         const int sized = SDL_GetWindowSizeInPixels(s_win, &w, &h) && w > 0 && h > 0;
         touch_window_area(&ww, &wh, &area);
         if (!sized || ww != (float)w || wh != (float)h || area.w <= 0.0f || area.h <= 0.0f ||
-            area.x < 0.0f || area.y < 0.0f || area.x + area.w > ww || area.y + area.h > wh) {
+            area.x < 0.0f || area.y < 0.0f || area.x + area.w > ww || area.y + area.h > wh ||
+            !(area.per_mm > 0.0f) || area.per_mm != nk_touch_per_mm(SDL_GetWindowDisplayScale(s_win))) {
             fprintf(stderr, "touch: the layout's window %.0fx%.0f (area %.1f,%.1f %.1fx%.1f) is "
-                            "not the %dx%d window's\n", (double)ww, (double)wh, (double)area.x,
+                            "not the %dx%d window's, or its size on the glass is not known\n", (double)ww, (double)wh, (double)area.x,
                     (double)area.y, (double)area.w, (double)area.h, w, h);
             ok = 0;
         }

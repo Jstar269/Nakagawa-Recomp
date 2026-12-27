@@ -77,6 +77,7 @@ enum {
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RETURN = -20261211,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT = -20261215,
     PLAYER_UI_TEST_ACTION_CLIPBOARD = -20261216,
+    PLAYER_UI_TEST_ACTION_VIRTUAL_PAD = -20261235,
     PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD = -20261217,
     PLAYER_UI_TEST_ACTION_JOB_RESULT = -20261218,
     PLAYER_UI_TEST_ACTION_CARD_BUILD = -20261226,
@@ -281,6 +282,10 @@ void player_ui_test_report_held_action_dropped(const PlayerApp *app, const char 
 /* Hooks where the UI-test build reports or answers instead of acting. */
 void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *dialog);
 bool player_ui_test_messagebox_fails(void);
+/* NK_UI_TEST_WINDOW_STATE: minimized, maximized or full-screen, which the dummy video driver
+   has no window for; the window's own flags without it. */
+SDL_WindowFlags player_ui_test_front_flags(SDL_WindowFlags flags);
+void player_ui_test_report_window_front(bool restored);
 bool player_ui_test_window_fails(void);
 void player_ui_test_report_open_url(const char *url);
 void player_ui_test_report_copied_details(bool copied, const char *report);
@@ -440,6 +445,8 @@ static inline void player_ui_test_report_quit_dialog(const SDL_MessageBoxData *d
     (void)dialog;
 }
 static inline bool player_ui_test_messagebox_fails(void) { return false; }
+static inline SDL_WindowFlags player_ui_test_front_flags(SDL_WindowFlags flags) { return flags; }
+static inline void player_ui_test_report_window_front(bool restored) { (void)restored; }
 static inline bool player_ui_test_window_fails(void) { return false; }
 static inline void player_ui_test_report_open_url(const char *url) { (void)url; }
 static inline void player_ui_test_report_copied_details(bool copied, const char *report) {

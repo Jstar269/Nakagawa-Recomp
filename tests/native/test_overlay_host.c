@@ -915,6 +915,75 @@ static void test_high_contrast_focus(void) {
     set_test_env("SR_HIGH_CONTRAST_FOCUS", NULL);
 }
 
+/* One press and release of a pad's button, with a frame laid out for each. */
+static bool pad_press(SDL_JoystickID id, SDL_GamepadButton which) {
+    SDL_Event e;
+    memset(&e, 0, sizeof(e));
+    e.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+    e.gbutton.which = id;
+    e.gbutton.button = (Uint8)which;
+    e.gbutton.down = true;
+    if (!nk_overlay_host_event(g_host, (const union SDL_Event *)&e) || !draw()) return false;
+    e.type = SDL_EVENT_GAMEPAD_BUTTON_UP;
+    e.gbutton.down = false;
+    (void)nk_overlay_host_event(g_host, (const union SDL_Event *)&e);
+    return true;
+}
+
+/* #2576: the in-game menu follows the launcher's confirm button (SR_CONFIRM_BUTTON): with east
+   the menu's Resume, focused as it opens, answers the east button, south goes back, and the
+   prompts name the two the other way round. A run without the variable confirms with south. */
+static void test_confirm_button_follows_the_player(void) {
+    SDL_JoystickID xbox;
+    SDL_Gamepad *pad;
+    uint32_t south_menu;
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        printf("overlay host: SKIP the confirm button: no SDL gamepad subsystem: %s\n",
+               SDL_GetError());
+        return;
+    }
+    set_test_env("SR_REDUCE_MOTION", "on");
+    xbox = attach_pad("Overlay test Xbox pad", 0x045e, 0x0b12);
+    pad = xbox ? SDL_OpenGamepad(xbox) : NULL;
+    CHECK(pad != NULL, "confirm: a virtual pad");
+
+    set_test_env("SR_CONFIRM_BUTTON", NULL);
+    CHECK(!nk_overlay_confirm_east(), "confirm: south without the variable");
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)xbox);
+    CHECK(settle() && settle(), "confirm: draws");
+    south_menu = canvas_hash(&g_canvas);
+    CHECK(pad_press(xbox, SDL_GAMEPAD_BUTTON_DPAD_DOWN) &&
+              pad_press(xbox, SDL_GAMEPAD_BUTTON_SOUTH) && settle(), "confirm: south opens Settings");
+    CHECK(nk_overlay_host_screen(g_host) != NK_OVERLAY_SCREEN_MENU, "confirm: south confirms");
+    CHECK(pad_press(xbox, SDL_GAMEPAD_BUTTON_EAST) && settle() &&
+              nk_overlay_host_screen(g_host) == NK_OVERLAY_SCREEN_MENU, "confirm: east goes back");
+    nk_overlay_host_close(g_host);
+
+    set_test_env("SR_CONFIRM_BUTTON", "east");
+    CHECK(nk_overlay_confirm_east(), "confirm: the player's choice");
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)xbox);
+    CHECK(settle() && settle(), "confirm: draws with east");
+    CHECK(canvas_hash(&g_canvas) != south_menu, "confirm: the prompts name the other button");
+    CHECK(pad_press(xbox, SDL_GAMEPAD_BUTTON_DPAD_DOWN) &&
+              pad_press(xbox, SDL_GAMEPAD_BUTTON_EAST) && settle(), "confirm: east opens Settings");
+    CHECK(nk_overlay_host_screen(g_host) != NK_OVERLAY_SCREEN_MENU, "confirm: east confirms");
+    CHECK(pad_press(xbox, SDL_GAMEPAD_BUTTON_SOUTH) && settle() &&
+              nk_overlay_host_screen(g_host) == NK_OVERLAY_SCREEN_MENU, "confirm: south goes back");
+    CHECK(pad_press(xbox, SDL_GAMEPAD_BUTTON_SOUTH) && g_last.kind == NK_OVERLAY_ACT_RESUME,
+          "confirm: and from the menu into the game");
+    CHECK(key(SDLK_ESCAPE) && draw() && g_last.kind == NK_OVERLAY_ACT_RESUME,
+          "confirm: Esc still goes back");
+    nk_overlay_host_close(g_host);
+
+    set_test_env("SR_CONFIRM_BUTTON", "sideways");
+    CHECK(!nk_overlay_confirm_east(), "confirm: an unknown word is south");
+    set_test_env("SR_CONFIRM_BUTTON", NULL);
+    set_test_env("SR_REDUCE_MOTION", NULL);
+    if (pad != NULL) SDL_CloseGamepad(pad);
+    if (xbox != 0) SDL_DetachVirtualJoystick(xbox);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
 static void set_reduce_motion(const char *value) { set_test_env("SR_REDUCE_MOTION", value); }
 
 /* The pages ease or cut as the player chose (SR_REDUCE_MOTION, which the launcher
@@ -1211,6 +1280,7 @@ int main(int argc, char **argv) {
     test_a_stick_held_at_close_scrolls_no_later_pause();
     CHECK(canvas_make(&g_canvas, 1280, 800), "stick: the usual window again");
     test_high_contrast_focus();
+    test_confirm_button_follows_the_player();
     test_pad_lost_and_resize();
     test_prompts_follow_the_pad_in_use();
     test_pad_lost_hears_the_pads_the_game_opens();

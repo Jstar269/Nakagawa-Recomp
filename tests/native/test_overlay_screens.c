@@ -1792,6 +1792,27 @@ static void test_describe_controls(void) {
     CHECK(row_is(&controls, "R", "W", ""), "describe: an unbound control is empty");
     CHECK(row_is(&controls, "Select", "Shift", "View"), "describe: Xbox-style back is View");
 
+    /* The second stick's buttons (#1791): the stick joins the rows it presses. */
+    profile.second_stick.control[NK_PSP_STICK_UP] = NK_PSP_BTN_CROSS + 1;
+    profile.second_stick.control[NK_PSP_STICK_LEFT] = NK_PSP_BTN_LEFT + 1;
+    profile.second_stick.control[NK_PSP_STICK_RIGHT] = NK_PSP_BTN_RIGHT + 1;
+    nk_overlay_describe_controls(&controls, &profile, NK_UI_PAD_LETTERS_A_SOUTH);
+    CHECK(row_is(&controls, "Cross", "X", "A / Right stick") &&
+              row_is(&controls, "D-pad", "Arrow keys", "D-pad / Left stick / Right stick") &&
+              row_is(&controls, "R", "W", ""),
+          "describe: the second stick is named once in each row it presses");
+    /* With the PSP stick on the right one the second is the left one. */
+    {
+        NkInputProfile swapped = profile;
+        swapped.axes[NK_PSP_AXIS_ANALOG_X].host_axis = NK_HOST_AXIS_RIGHTX;
+        swapped.axes[NK_PSP_AXIS_ANALOG_Y].host_axis = NK_HOST_AXIS_RIGHTY;
+        nk_overlay_describe_controls(&controls, &swapped, NK_UI_PAD_LETTERS_A_SOUTH);
+        CHECK(row_is(&controls, "Cross", "X", "A / Left stick") &&
+                  row_is(&controls, "Analog stick", "", "Right stick"),
+              "describe: with the two sticks swapped the second one is the left stick");
+    }
+    memset(profile.second_stick.control, 0, sizeof(profile.second_stick.control));
+
     nk_overlay_describe_controls(&controls, &profile, NK_UI_PAD_SHAPES);
     CHECK(row_is(&controls, "Cross", "X", "Cross"), "describe: a PlayStation-style pad says Cross");
     CHECK(row_is(&controls, "L", "Q", "L1 / L2"), "describe: PlayStation shoulder and trigger");

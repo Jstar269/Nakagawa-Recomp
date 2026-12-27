@@ -254,11 +254,93 @@ char *player_ui_test_clipboard_text(void) {
     return s_ui_test_clipboard_set ? SDL_strdup(s_ui_test_clipboard) : NULL;
 }
 
+/* VIRTUAL_PAD=1 connects SDL's own virtual controller, which the launcher opens as it does a
+   real one, and VIRTUAL_PAD=0 unplugs it. While it is connected the script's PAD_ steps are
+   its own: its sticks and triggers really move, so the live input the Controls page reads is
+   theirs too. */
+static SDL_JoystickID s_ui_test_pad;
+
+static bool player_ui_test_virtual_pad(bool connect) {
+    if (!connect) {
+        SDL_JoystickID id = s_ui_test_pad;
+        s_ui_test_pad = 0;
+        return id != 0 && SDL_DetachVirtualJoystick(id);
+    }
+    SDL_VirtualJoystickDesc desc;
+    SDL_INIT_INTERFACE(&desc);
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
+    desc.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1u;
+    desc.name = "UI test controller";
+    /* The run's hidden window never has the focus SDL wants for a controller's input. */
+    (void)SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    if (s_ui_test_pad == 0) s_ui_test_pad = SDL_AttachVirtualJoystick(&desc);
+    return s_ui_test_pad != 0;
+}
+
+/* Makes a scripted pad event the virtual controller's, when one is connected. */
+static void player_ui_test_from_virtual_pad(SDL_Event *event) {
+    if (s_ui_test_pad == 0) return;
+    if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+        event->gbutton.which = s_ui_test_pad;
+    } else if (event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
+        const bool trigger = event->gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ||
+                             event->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER;
+        event->gaxis.which = s_ui_test_pad;
+        /* A trigger rests at its axis's lowest value. */
+        (void)SDL_SetJoystickVirtualAxis(SDL_GetJoystickFromID(s_ui_test_pad), event->gaxis.axis,
+                                         (Sint16)(trigger ? event->gaxis.value * 2 - 32768
+                                                          : event->gaxis.value));
+    }
+}
+
 static int player_ui_test_hex_digit(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
     return -1;
+}
+
+/* A joystick SDL has no layout for (#2576): JOY_PLUG=1 plugs it in, JOY_PLUG=0 pulls it out,
+   JOY_DOWN=<button>, JOY_UP=<button>, JOY_HAT=<value> and JOY_AXIS=<axis>:<value> move it. Its
+   shape is an old USB pad's: 6 axes, 12 buttons, a hat. False for a bad step. */
+static bool player_ui_test_joystick_step(const char *step) {
+    static SDL_JoystickID id;
+    static SDL_Joystick *joystick;
+    int index = 0;
+    int value = 0;
+    if (strcmp(step, "PLUG=1") == 0) {
+        SDL_VirtualJoystickDesc desc;
+        if (joystick) return false;
+        /* A headless test window never has the focus. */
+        (void)SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+        SDL_INIT_INTERFACE(&desc);
+        desc.type = SDL_JOYSTICK_TYPE_UNKNOWN;
+        desc.vendor_id = 0x1234;
+        desc.product_id = 0x5678;
+        desc.naxes = 6;
+        desc.nbuttons = 12;
+        desc.nhats = 1;
+        desc.name = "Player UI test joystick";
+        id = SDL_AttachVirtualJoystick(&desc);
+        joystick = id ? SDL_OpenJoystick(id) : NULL;
+        return joystick != NULL;
+    }
+    if (!joystick) return false;
+    if (strcmp(step, "PLUG=0") == 0) {
+        SDL_CloseJoystick(joystick);
+        joystick = NULL;
+        return SDL_DetachVirtualJoystick(id);
+    }
+    if (sscanf(step, "DOWN=%d", &index) == 1) return SDL_SetJoystickVirtualButton(joystick, index, true);
+    if (sscanf(step, "UP=%d", &index) == 1) return SDL_SetJoystickVirtualButton(joystick, index, false);
+    if (sscanf(step, "HAT=%d", &value) == 1) return SDL_SetJoystickVirtualHat(joystick, 0, (Uint8)value);
+    if (sscanf(step, "AXIS=%d:%d", &index, &value) == 2) {
+        return SDL_SetJoystickVirtualAxis(joystick, index, (Sint16)value);
+    }
+    return false;
 }
 
 int player_ui_test_next_event(const char *script, size_t *cursor,
@@ -293,6 +375,14 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->type = SDL_EVENT_USER;
         event->user.code = PLAYER_UI_TEST_ACTION_WAIT_MS;
         event->user.windowID = (Uint32)duration;
+        return 1;
+    }
+    if (strncmp(token, "JOY_", 4) == 0) {
+        /* SDL reports the change at its next pump: the step ends after it. */
+        if (!player_ui_test_joystick_step(token + 4)) return -1;
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_WAIT_MS;
+        event->user.windowID = 60u;
         return 1;
     }
     /* WAIT_LAID_OUT=<timeout ms>: until a frame drawn after this step leaves the
@@ -854,18 +944,32 @@ int player_ui_test_next_event(const char *script, size_t *cursor,
         event->button.y = s_ui_test_mouse_y;
         return 1;
     }
-    if (strncmp(token, "PAD_RIGHT_Y=", 12) == 0) {
-        /* The right stick's push in percent, down positive; it stays there until the next. */
-        int percent = 0;
-        char trailing = '\0';
-        if (sscanf(token + 12, "%d%c", &percent, &trailing) != 1 || percent < -100 ||
-            percent > 100) {
-            return -1;
-        }
-        event->type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
-        event->gaxis.axis = SDL_GAMEPAD_AXIS_RIGHTY;
-        event->gaxis.value = (Sint16)(percent * 32767 / 100);
+    if (strcmp(token, "VIRTUAL_PAD=1") == 0 || strcmp(token, "VIRTUAL_PAD=0") == 0) {
+        event->type = SDL_EVENT_USER;
+        event->user.code = PLAYER_UI_TEST_ACTION_VIRTUAL_PAD;
+        event->user.windowID = token[12] == '1' ? 1u : 0u;
         return 1;
+    }
+    {
+        /* A stick's push in percent, right and down positive; it stays there until the next. */
+        static const struct { const char *name; SDL_GamepadAxis axis; } sticks[] = {
+            { "PAD_LEFT_X=", SDL_GAMEPAD_AXIS_LEFTX }, { "PAD_LEFT_Y=", SDL_GAMEPAD_AXIS_LEFTY },
+            { "PAD_RIGHT_X=", SDL_GAMEPAD_AXIS_RIGHTX }, { "PAD_RIGHT_Y=", SDL_GAMEPAD_AXIS_RIGHTY }
+        };
+        for (size_t i = 0; i < sizeof(sticks) / sizeof(sticks[0]); i++) {
+            size_t length = strlen(sticks[i].name);
+            int percent = 0;
+            char trailing = '\0';
+            if (strncmp(token, sticks[i].name, length) != 0) continue;
+            if (sscanf(token + length, "%d%c", &percent, &trailing) != 1 || percent < -100 ||
+                percent > 100) {
+                return -1;
+            }
+            event->type = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+            event->gaxis.axis = (Uint8)sticks[i].axis;
+            event->gaxis.value = (Sint16)(percent * 32767 / 100);
+            return 1;
+        }
     }
     if (strcmp(token, "PAD_LEFT_TRIGGER=100") == 0 || strcmp(token, "PAD_LEFT_TRIGGER=0") == 0 ||
         strcmp(token, "PAD_RIGHT_TRIGGER=100") == 0 || strcmp(token, "PAD_RIGHT_TRIGGER=0") == 0) {
@@ -1255,11 +1359,13 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            "picker=%d package_building=%d package_cancelled=%d download_cancel=%d profile_fallback=%d "
            "controller_capturing=%d controller_conflicts=%d calibrating=%d "
            "calib_stage=%d calib_samples=%d calib_elapsed=%d "
+           "pad_setup=%d:%d pad_setup_offer=%d pad_connected=%d "
            "error_details_available=%d "
            "select_binding=%d start_binding=%d circle_binding=%d profile_save_notice=%d "
            "input_scope=%s input_titles=%d input_notice=%d "
            "input_device=%s start_key=%d key_note=%d "
            "aim_open=%d aim_mouse=%d aim_speed=%d aim_smoothing=%d aim_invert=%d%d "
+           "aim_buttons=%d second_open=%d second_stick=%d,%d,%d,%d second_points=%d,%d "
            "selected_experimental=%d selected_prepared=%d selected_staged=%d "
            "selected_runtime=%d selected_package_status=%d "
            "selected_package_check_failed=%d games=%d "
@@ -1305,6 +1411,8 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            input_settings_is_calibrating(&app->input_settings) ? 1 : 0,
            (int)app->input_settings.calib.stage, app->input_settings.calib.sample_count,
            app->input_settings.calib.elapsed_ms,
+           (int)app->input_settings.pad_setup.stage, app->input_settings.pad_setup.step,
+           (int)app->input_settings.pad_setup_offer, app->settings.controller_connected ? 1 : 0,
            app->last_error.details[0] ? 1 : 0,
            app->input_settings.profile.psp_buttons[INPUT_CONTROL_BTN_SELECT].primary.index,
            app->input_settings.profile.psp_buttons[INPUT_CONTROL_BTN_START].primary.index,
@@ -1323,6 +1431,14 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
            (int)app->input_settings.profile.aim.smoothing,
            app->input_settings.profile.aim.invert_x ? 1 : 0,
            app->input_settings.profile.aim.invert_y ? 1 : 0,
+           app->input_settings.profile.aim.second_stick ? 1 : 0,
+           input_settings_second_stick_is_open(&app->input_settings) ? 1 : 0,
+           (int)app->input_settings.profile.second_stick.control[0],
+           (int)app->input_settings.profile.second_stick.control[1],
+           (int)app->input_settings.profile.second_stick.control[2],
+           (int)app->input_settings.profile.second_stick.control[3],
+           (int)app->input_settings.profile.second_stick.deadzone,
+           (int)app->input_settings.profile.second_stick.threshold,
            selected && selected->is_experimental ? 1 : 0,
            selected && selected->is_prepared ? 1 : 0,
            selected && selected->assets_staged ? 1 : 0,
@@ -1431,6 +1547,13 @@ void player_ui_test_report_frame(int frame_number, const PlayerApp *app,
         if (touch != last_touch) {
             printf("[PLAYER_UI_TEST] touch frame=%d active=%d\n", frame_number, touch);
             last_touch = touch;
+        }
+        /* SDL's text input, which opens a phone's keyboard, each time it changes. */
+        static int last_text_input = -1;
+        int text_input = SDL_TextInputActive(SDL_GetRenderWindow(renderer)) ? 1 : 0;
+        if (text_input != last_text_input) {
+            printf("[PLAYER_UI_TEST] text_input frame=%d active=%d\n", frame_number, text_input);
+            last_text_input = text_input;
         }
         /* The library's find box (#2206) while it is open, in hex the same way. */
         const char *find = player_ui_nk_test_find(g_ui_test_next_ui);
@@ -2524,6 +2647,13 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             /* Its length only: what it holds may stand for a password. */
             printf("[PLAYER_UI_TEST] clipboard bytes=%u\n", scripted_event.user.windowID);
         } else if (scripted_event.type == SDL_EVENT_USER &&
+                   scripted_event.user.code == PLAYER_UI_TEST_ACTION_VIRTUAL_PAD) {
+            if (!player_ui_test_virtual_pad(scripted_event.user.windowID != 0u)) {
+                fprintf(stderr, "[PLAYER_UI_TEST] VIRTUAL_PAD failed: %s\n", SDL_GetError());
+                t->failed = true;
+                *running = false;
+            }
+        } else if (scripted_event.type == SDL_EVENT_USER &&
             scripted_event.user.code == PLAYER_UI_TEST_ACTION_WAIT_PACKAGE_FAILURE) {
             g_ui_test_waiting_for_package_failure = true;
             t->wait_deadline = ui_test_now + scripted_event.user.timestamp;
@@ -2827,6 +2957,7 @@ void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *win
             if (scripted_event.type == SDL_EVENT_DROP_FILE) {
                 t->drop_data = (char *)scripted_event.drop.data;
             }
+            player_ui_test_from_virtual_pad(&scripted_event);
             if (!SDL_PushEvent(&scripted_event)) {
                 if (t->drop_data) {
                     SDL_free(t->drop_data);
@@ -3587,6 +3718,19 @@ bool player_ui_test_messagebox_fails(void) {
     return getenv("NK_UI_TEST_MESSAGEBOX_FAIL") != NULL;
 }
 
+SDL_WindowFlags player_ui_test_front_flags(SDL_WindowFlags flags) {
+    const char *state = getenv("NK_UI_TEST_WINDOW_STATE");
+    if (state == NULL) return flags;
+    return strcmp(state, "minimized") == 0 ? SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED
+         : strcmp(state, "maximized") == 0 ? SDL_WINDOW_MAXIMIZED
+         : strcmp(state, "full-screen") == 0 ? SDL_WINDOW_FULLSCREEN : flags;
+}
+
+void player_ui_test_report_window_front(bool restored) {
+    printf("[PLAYER_UI_TEST] window_front restored=%d\n", restored ? 1 : 0);
+    fflush(stdout);
+}
+
 bool player_ui_test_window_fails(void) {
     if (getenv("NK_UI_TEST_WINDOW_FAIL") == NULL) return false;
     SDL_SetError("Window creation failed for the UI test");
@@ -3865,7 +4009,8 @@ PackageHttpOpen player_ui_test_cheat_db_transport(void) {
 
 /* Every news request in a regression build stays in this file-backed transport.
    NK_UI_TEST_NEWS_ANSWERS=n answers only the first n requests, so a later Refresh fails as an
-   unreachable host does (#5061). */
+   unreachable host does (#5061). NK_UI_TEST_NEWS_DELAY_MS answers each only after that long, so
+   the card is drawn while it loads (#5914). */
 static SDL_AtomicInt s_ui_test_news_requests;
 
 static bool player_news_test_open(void *context, const char *url, const char *allowed_host,
@@ -3874,11 +4019,16 @@ static bool player_news_test_open(void *context, const char *url, const char *al
     const char *user_agent = options && options->user_agent ? options->user_agent : "(none)";
     const char *path = getenv("NK_UI_TEST_NEWS_FILE");
     const char *answers = getenv("NK_UI_TEST_NEWS_ANSWERS");
+    const char *delay = getenv("NK_UI_TEST_NEWS_DELAY_MS");
     const int request = SDL_AtomicIncRef(&s_ui_test_news_requests);
     uint64_t limit = 0;
+    uint64_t delay_ms = 0;
     printf("[PLAYER_UI_TEST] news_get url=%s allow=%s user_agent=%s\n",
            url ? url : "(none)", allowed_host ? allowed_host : "(none)", user_agent);
     fflush(stdout);
+    if (delay && player_ui_test_parse_positive_u64(delay, &delay_ms) && delay_ms <= 60000u) {
+        SDL_Delay((Uint32)delay_ms);
+    }
     if (!url || strcmp(url, NK_NEWS_URL) != 0 || !allowed_host ||
         strcmp(allowed_host, NK_NEWS_HOST) != 0 ||
         strcmp(user_agent, NK_NEWS_USER_AGENT) != 0 ||

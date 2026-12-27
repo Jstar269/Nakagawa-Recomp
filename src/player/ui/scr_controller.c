@@ -36,6 +36,7 @@
 #define PAD_ID_SPACER PAD_ID(0x000031u)
 #define PAD_ID_DEVICE PAD_ID(0x000032u)
 #define PAD_ID_DEVICE_BUTTONS PAD_ID(0x000033u)
+#define PAD_ID_SETUP_NOTE PAD_ID(0x000039u)
 #define PAD_ID_PROMPTS PAD_ID(0x000040u)
 #define PAD_ID_WAVES PAD_ID(0x000050u)
 #define PAD_ID_ROWS PAD_ID(0x000100u)         /* + control * 4, + 0-2: a binding row's parts */
@@ -46,6 +47,8 @@
 #define PAD_ID_STEPPERS_SPAN 0x10u
 #define PAD_ID_AIM_ROWS PAD_ID(0x000300u)     /* + k * 4, + 0-3: a mouse aiming row's parts */
 #define PAD_ID_AIM_ROWS_SPAN 0x20u
+#define PAD_ID_SECOND_POINTS PAD_ID(0x000320u) /* the second stick's two points, side by side */
+#define PAD_ID_SECOND_POINTS_SPAN 0x4u
 #define PAD_ID_TEXT PAD_ID(0x001000u)
 #define PAD_ID_TEXT_SPAN 0x1000u
 
@@ -216,6 +219,7 @@ static void controller_row(NkUi *ui, const PlayerUiControllerModel *model, size_
                                             : NK_UI_STR(CONTROLLER_PRESS_A_BUTTON))
                          : safe_text(model->bindings[control], NK_UI_STR(CONTROLLER_NONE)),
                NULL);
+    nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_BUTTON(control));
     nk_ui_end_container(ui);
 }
 
@@ -250,6 +254,8 @@ static void controller_stepper(NkUi *ui, uint32_t k, const char *value, float wi
     if (nk_ui_button(ui, up, NK_UI_STR(CONTROLLER_INCREASE), NK_UI_BUTTON_SMALL)) *result = controller_op(up_op, 0u);
     access_row(ui, down, value, NULL, NK_UI_STR(SHARED_ACCESS_DECREASE));
     access_row(ui, up, value, NULL, NK_UI_STR(SHARED_ACCESS_INCREASE));
+    nk_ui_focus_changes(ui, down);
+    nk_ui_focus_changes(ui, up);
     nk_ui_end_container(ui);
 }
 
@@ -294,6 +300,7 @@ static void controller_stick_choice(NkUi *ui, const PlayerUiControllerModel *mod
             access_row(ui, PLAYER_UI_ID_CONTROLLER_STICK, NK_UI_STR(CONTROLLER_PSP_STICK),
                        model->stick_right ? NK_UI_STR(CONTROLLER_RIGHT_STICK)
                                           : NK_UI_STR(CONTROLLER_LEFT_STICK), NULL);
+            nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_STICK);
             nk_ui_end_container(ui);
         }
     }
@@ -492,7 +499,9 @@ static bool controller_tall(NkUi *ui, const PlayerUiControllerModel *model,
     float extra = nk_ui_line_height(ui, &display) + NK_UI_SPACE_1 +
                   2.0f * (NK_UI_SPACE_4 - NK_UI_SPACE_2) +
                   (float)(PAD_ROWS - 1u) * (NK_UI_SPACE_2 - NK_UI_SPACE_1);
-    if (!model->offer_touch_pad && !columns->any_wraps) return height >= 680.0f;
+    if (!model->offer_touch_pad && model->setup_offer == NULL && !columns->any_wraps) {
+        return height >= 680.0f;
+    }
     /* And the wider top margin, which a compact page with wrapped names gives up. */
     if (columns->any_wraps) extra += NK_UI_SPACE_7 - NK_UI_SPACE_4;
     /* The touch pad button, a two-line status and the recovery hint make the head taller than
@@ -523,12 +532,15 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
        button, which takes room from it. Two lines there have about the room one line had
        without the button, so a conflict still names both controls and a key capture still
        says how to stop (#4239). */
-    int status_lines = model->offer_touch_pad ? 2 : 1;
+    int status_lines = model->offer_touch_pad || model->setup_offer != NULL ? 2 : 1;
     char eyebrow[160];
     NkUiLayout layout;
     status_width = column - controller_device_width(ui) - NK_UI_SPACE_3;
     if (model->offer_touch_pad) {
         status_width -= nk_ui_button_width(ui, touch_pad_label, NK_UI_BUTTON_ROW) + NK_UI_SPACE_3;
+    }
+    if (model->setup_offer != NULL) {
+        status_width -= nk_ui_button_width(ui, model->setup_offer, NK_UI_BUTTON_ROW) + NK_UI_SPACE_3;
     }
     layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(column), sizing_fit(),
                          tall ? NK_UI_SPACE_4 : NK_UI_SPACE_2);
@@ -554,6 +566,14 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
                     nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_TOUCH_PAD, touch_pad_label,
                                  NK_UI_BUTTON_ROW)) {
                     *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD, 0u);
+                }
+                nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_TOUCH_PAD);
+                /* A controller SDL has no layout for does nothing until it is set up (#2576), so
+                   the offer sits beside the line that says one is connected. */
+                if (model->setup_offer != NULL &&
+                    nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_SETUP, model->setup_offer,
+                                 NK_UI_BUTTON_ROW)) {
+                    *result = controller_op(PLAYER_UI_CONTROLLER_SETUP_START, 0u);
                 }
                 nk_ui_text(ui, PAD_ID_TEXT + 1u,
                            nk_ui_text_clamp(ui, status, &status_text, status_width, status_lines),
@@ -601,6 +621,14 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
                     }
                     nk_ui_end_container(ui);
                 }
+                /* Left and Right go to the control beside, never to a nearer button of the row
+                   under the cards. */
+                for (size_t row = 0u; row < PAD_ROWS; ++row) {
+                    nk_ui_focus_beside(ui, PLAYER_UI_ID_CONTROLLER_BUTTON(row), 0u,
+                                       PLAYER_UI_ID_CONTROLLER_BUTTON(PAD_ROWS + row));
+                    nk_ui_focus_beside(ui, PLAYER_UI_ID_CONTROLLER_BUTTON(PAD_ROWS + row),
+                                       PLAYER_UI_ID_CONTROLLER_BUTTON(row), 0u);
+                }
                 nk_ui_end_container(ui);
             }
             nk_ui_end_container(ui);
@@ -632,13 +660,22 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
         }
         nk_ui_end_container(ui);
     }
-    /* Back sits at the right end, under the stick card, so Down from Calibrate
-       reaches it rather than a binding in the grid; Left and Right stay in the row. */
+    /* The second stick's button and Back sit at the right end, under the stick card, so Down from
+       Calibrate reaches one of them rather than a binding in the grid; Left and Right stay in the row. */
     layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
     if (nk_ui_begin_container(ui, PAD_ID_ACTIONS, &layout, NULL)) {
         if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_RESET, NK_UI_STR(CONTROLLER_RESET_TO_DEFAULTS),
                          NK_UI_BUTTON_ROW)) {
             *result = controller_op(PLAYER_UI_CONTROLLER_RESET, 0u);
+        }
+        /* For the controller, the button that selects in the launcher and the in-game menu
+           (#2576). It is no part of a mapping, so its words name the menus. */
+        if (!model->keyboard &&
+            nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_CONFIRM,
+                         model->confirm_east ? NK_UI_STR(CONTROLLER_MENU_SELECT_RIGHT)
+                                             : NK_UI_STR(CONTROLLER_MENU_SELECT_BOTTOM),
+                         NK_UI_BUTTON_ROW)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM, 0u);
         }
         /* Global or this game's own, offered only with a game selected (#520). */
         if (model->offer_scope &&
@@ -648,6 +685,9 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
                          NK_UI_BUTTON_ROW)) {
             *result = controller_op(PLAYER_UI_CONTROLLER_TOGGLE_SCOPE, 0u);
         }
+        nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_RESET);
+        nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_CONFIRM);
+        nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_SCOPE);
         nk_ui_spacer(ui, PAD_ID_SPACER, sizing_grow(), sizing_fixed(1.0f));
         /* Mouse aiming (#1791) is the keyboard and mouse's: under the stick card, whose stick
            it moves, its button says whether it is on and opens its settings. The card itself
@@ -656,6 +696,13 @@ static void controller_mapping(NkUi *ui, const PlayerUiControllerModel *model,
             nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_AIM_OPEN,
                          safe_text(model->aim, NK_UI_STR(CONTROLLER_AIM_OFF_LABEL)), NK_UI_BUTTON_ROW)) {
             *result = controller_op(PLAYER_UI_CONTROLLER_AIM_OPEN, 0u);
+        }
+        /* The second stick's buttons (#1791) are the controller's, in the same place. */
+        if (!model->keyboard &&
+            nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_SECOND_OPEN,
+                         safe_text(model->second_stick, NK_UI_STR(CONTROLLER_SECOND_STICK_OFF_LABEL)),
+                         NK_UI_BUTTON_ROW)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_SECOND_OPEN, 0u);
         }
         if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_BACK, NK_UI_STR(CONTROLLER_BACK), NK_UI_BUTTON_ROW)) {
             *result = controller_op(PLAYER_UI_CONTROLLER_BACK, 0u);
@@ -722,6 +769,25 @@ static void controller_aim_switch(NkUi *ui, uint32_t k, const char *name, bool o
     controller_aim_row_end(ui, k, name, width - cell_width - NK_UI_SPACE_3);
 }
 
+/* The < and > that choose a direction's button (#1791), before "Up: Triangle". */
+static void controller_second_button(NkUi *ui, uint32_t dir, const char *value, float cell_width,
+                                     float width, PlayerUiAction *result) {
+    const NkUiId previous = (NkUiId)(PLAYER_UI_ID_CONTROLLER_SECOND_BUTTONS + dir * 2u);
+    const uint32_t flags = NK_UI_BUTTON_GROW | NK_UI_BUTTON_ROW;
+    if (!controller_aim_row_begin(ui, dir, cell_width)) return;
+    if (nk_ui_button(ui, previous, NK_UI_STR(SETTINGS_PREVIOUS_VALUE), flags)) {
+        *result = controller_op(PLAYER_UI_CONTROLLER_SECOND_PREVIOUS, dir);
+    }
+    if (nk_ui_button(ui, previous + 1u, NK_UI_STR(SETTINGS_NEXT_VALUE), flags)) {
+        *result = controller_op(PLAYER_UI_CONTROLLER_SECOND_NEXT, dir);
+    }
+    access_row(ui, previous, value, NULL, NK_UI_STR(LIBRARY_PREVIOUS));
+    access_row(ui, previous + 1u, value, NULL, NK_UI_STR(LIBRARY_NEXT));
+    nk_ui_focus_changes(ui, previous);
+    nk_ui_focus_changes(ui, previous + 1u);
+    controller_aim_row_end(ui, dir, value, width - cell_width - NK_UI_SPACE_3);
+}
+
 /* A value in words after the - and + steps that change it. */
 static void controller_aim_stepper(NkUi *ui, uint32_t k, const char *value, NkUiId down,
                                    NkUiId up, PlayerUiControllerOp down_op,
@@ -733,6 +799,8 @@ static void controller_aim_stepper(NkUi *ui, uint32_t k, const char *value, NkUi
     if (nk_ui_button(ui, up, NK_UI_STR(CONTROLLER_INCREASE), flags)) *result = controller_op(up_op, 0u);
     access_row(ui, down, value, NULL, NK_UI_STR(SHARED_ACCESS_DECREASE));
     access_row(ui, up, value, NULL, NK_UI_STR(SHARED_ACCESS_INCREASE));
+    nk_ui_focus_changes(ui, down);
+    nk_ui_focus_changes(ui, up);
     controller_aim_row_end(ui, k, value, width - cell_width - NK_UI_SPACE_3);
 }
 
@@ -758,7 +826,10 @@ static void controller_aim(NkUi *ui, const PlayerUiControllerModel *model, float
         NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY, theme->muted);
         nk_ui_text(ui, FLOW_ID_LEAD,
                    nk_ui_text_clamp(ui,
-                                    NK_UI_STR(CONTROLLER_MOUSE_AIM_LEAD),
+                                    !model->aim_buttons ? NK_UI_STR(CONTROLLER_MOUSE_AIM_LEAD)
+                                    : model->aim_no_buttons
+                                        ? NK_UI_STR(CONTROLLER_MOUSE_AIM_LEAD_NO_BUTTONS)
+                                        : NK_UI_STR(CONTROLLER_MOUSE_AIM_LEAD_BUTTONS),
                                     &text, inner, 3),
                    &text);
     }
@@ -793,6 +864,149 @@ static void controller_aim(NkUi *ui, const PlayerUiControllerModel *model, float
         if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_AIM_DONE, NK_UI_STR(CONTROLLER_DONE),
                          NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_ROW)) {
             *result = controller_op(PLAYER_UI_CONTROLLER_AIM_DONE, 0u);
+        }
+        /* What the mouse does, the stick or the second stick's buttons, and which buttons: here
+           because a sixth row would not fit a small window at the largest text. */
+        if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_AIM_TARGET,
+                         model->aim_buttons ? NK_UI_STR(CONTROLLER_AIM_PRESSES_BUTTONS)
+                                            : NK_UI_STR(CONTROLLER_AIM_MOVES_STICK),
+                         NK_UI_BUTTON_ROW)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_AIM_TARGET, 0u);
+        }
+        nk_ui_focus_changes(ui, PLAYER_UI_ID_CONTROLLER_AIM_TARGET);
+        if (model->aim_buttons &&
+            nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_AIM_BUTTONS,
+                         NK_UI_STR(CONTROLLER_AIM_CHOOSE_BUTTONS), NK_UI_BUTTON_ROW)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_SECOND_OPEN, 0u);
+        }
+        nk_ui_end_container(ui);
+    }
+    nk_ui_end_container(ui);
+}
+
+/* The second stick's buttons (#1791), in place of the cards or the mouse aiming settings while
+   they are open: one PSP button for each direction, and the two points of the stick's travel.
+   Every change is saved as it is made; Done returns to where the page was opened from. */
+static void controller_second_stick(NkUi *ui, const PlayerUiControllerModel *model, float width,
+                                    PlayerUiAction *result) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    char eyebrow[160];
+    float card = width - 2.0f * NK_UI_GUTTER_NARROW;
+    float inner;
+    NkUiLayout row;
+    if (card > 720.0f) card = 720.0f;
+    inner = card - 56.0f;
+    if (!nk_ui_dialog_begin(ui, FLOW_ID_CARD, card)) return;
+    (void)snprintf(eyebrow, sizeof(eyebrow), NK_UI_STR(CONTROLLER_SECOND_STICK_SCOPE_FORMAT),
+                   safe_text(model->scope, NK_UI_STR(CONTROLLER_GLOBAL_MAPPING)));
+    scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, eyebrow,
+                     model->scope_title ? theme->ready : theme->accent_dark);
+    nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(CONTROLLER_SECOND_STICK_TITLE), NK_UI_TYPE_TITLE,
+                    theme->paper);
+    {
+        NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY, theme->muted);
+        nk_ui_text(ui, FLOW_ID_LEAD,
+                   nk_ui_text_clamp(ui,
+                                    model->second_stick_for_mouse
+                                        ? NK_UI_STR(CONTROLLER_SECOND_STICK_LEAD_MOUSE)
+                                        : model->second_stick_left
+                                              ? NK_UI_STR(CONTROLLER_SECOND_STICK_LEAD_LEFT)
+                                              : NK_UI_STR(CONTROLLER_SECOND_STICK_LEAD_RIGHT),
+                                    &text, inner, 3),
+                   &text);
+    }
+    if (scr_wizard_box_begin(ui, 0u)) {
+        float rows = inner - 32.0f;
+        float cell = controller_aim_cell_width(ui);
+        for (uint32_t dir = 0u; dir < PLAYER_UI_CONTROLLER_STICK_KEYS; ++dir) {
+            controller_second_button(ui, dir, safe_text(model->second_buttons[dir], ""), cell, rows,
+                                     result);
+        }
+        /* The two points share a row: a sixth would not fit a small window at the largest text. */
+        row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
+        if (nk_ui_begin_container(ui, PAD_ID_SECOND_POINTS, &row, NULL)) {
+            float half = (rows - NK_UI_SPACE_3) / 2.0f;
+            NkUiLayout side = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(half), sizing_fit(), 0.0f);
+            if (nk_ui_begin_container(ui, PAD_ID_SECOND_POINTS + 1u, &side, NULL)) {
+                controller_aim_stepper(ui, 4u, safe_text(model->second_deadzone, ""),
+                                       PLAYER_UI_ID_CONTROLLER_SECOND_DEADZONE_DOWN,
+                                       PLAYER_UI_ID_CONTROLLER_SECOND_DEADZONE_UP,
+                                       PLAYER_UI_CONTROLLER_SECOND_DEADZONE_DOWN,
+                                       PLAYER_UI_CONTROLLER_SECOND_DEADZONE_UP, cell, half, result);
+                nk_ui_end_container(ui);
+            }
+            if (nk_ui_begin_container(ui, PAD_ID_SECOND_POINTS + 2u, &side, NULL)) {
+                controller_aim_stepper(ui, 5u, safe_text(model->second_press, ""),
+                                       PLAYER_UI_ID_CONTROLLER_SECOND_PRESS_DOWN,
+                                       PLAYER_UI_ID_CONTROLLER_SECOND_PRESS_UP,
+                                       PLAYER_UI_CONTROLLER_SECOND_PRESS_DOWN,
+                                       PLAYER_UI_CONTROLLER_SECOND_PRESS_UP, cell, half, result);
+                nk_ui_end_container(ui);
+            }
+            nk_ui_end_container(ui);
+        }
+        nk_ui_end_container(ui);
+    }
+    row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+    row.padding_top = NK_UI_SPACE_1;
+    if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+        if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_SECOND_DONE, NK_UI_STR(CONTROLLER_DONE),
+                         NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_ROW)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_SECOND_DONE, 0u);
+        }
+        nk_ui_end_container(ui);
+    }
+    nk_ui_end_container(ui);
+}
+
+/* Setting up a controller SDL has no layout for (#2576), one input a step: what to press, why the
+   last press was not taken, and Skip and Cancel. The controller being set up can't move to them,
+   so a line says what skips and cancels. */
+static void controller_setup(NkUi *ui, const PlayerUiControllerModel *model, float width,
+                             PlayerUiAction *result) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiTextStyle text = nk_ui_type(NK_UI_TYPE_BODY, theme->muted);
+    float card = width - 2.0f * NK_UI_GUTTER_NARROW;
+    float inner;
+    NkUiLayout row;
+    if (card > 720.0f) card = 720.0f;
+    inner = card - 56.0f;
+    if (!nk_ui_dialog_begin(ui, FLOW_ID_CARD, card)) return;
+    scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, safe_text(model->setup_step, ""), theme->accent_dark);
+    {
+        NkUiTextStyle title = nk_ui_type(NK_UI_TYPE_TITLE, theme->paper);
+        nk_ui_text(ui, FLOW_ID_TITLE,
+                   nk_ui_text_clamp(ui, safe_text(model->setup_title, ""), &title, inner, 2), &title);
+    }
+    nk_ui_text(ui, FLOW_ID_LEAD,
+               nk_ui_text_clamp(ui, safe_text(model->setup_lead, ""), &text, inner, 3), &text);
+    nk_ui_progress_bar(ui, FLOW_ID_BAR, inner, model->setup_fraction, 0.0);
+    {
+        /* The note's line is kept while there is none, so the card does not jump at each press. */
+        NkUiTextStyle note = nk_ui_type(NK_UI_TYPE_BODY_S, model->setup_note_error ? theme->error
+                                                                                   : theme->ready);
+        NkUiLayout line = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(),
+                                      sizing_fixed(nk_ui_line_height(ui, &note)), 0.0f);
+        if (nk_ui_begin_container(ui, PAD_ID_SETUP_NOTE, &line, NULL)) {
+            if (model->setup_note != NULL) {
+                nk_ui_text(ui, PAD_ID_TEXT + 0x60u,
+                           nk_ui_text_clamp(ui, model->setup_note, &note, inner, 1), &note);
+            }
+            nk_ui_end_container(ui);
+        }
+    }
+    text = nk_ui_type(NK_UI_TYPE_CAPTION, theme->muted);
+    nk_ui_text(ui, PAD_ID_TEXT + 0x61u,
+               nk_ui_text_clamp(ui, safe_text(model->setup_how_to_stop, ""), &text, inner, 2), &text);
+    row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+    row.padding_top = NK_UI_SPACE_1;
+    if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+        if (nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_SETUP_CANCEL, NK_UI_STR(CONTROLLER_CANCEL), 0u)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_SETUP_CANCEL, 0u);
+        }
+        if (model->setup_can_skip &&
+            nk_ui_button(ui, PLAYER_UI_ID_CONTROLLER_SETUP_SKIP, NK_UI_STR(CONTROLLER_SETUP_SKIP), 0u)) {
+            *result = controller_op(PLAYER_UI_CONTROLLER_SETUP_SKIP, 0u);
         }
         nk_ui_end_container(ui);
     }
@@ -891,8 +1105,13 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(CONTROLLER_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(CONTROLLER_CHANGE)},
         {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(CONTROLLER_BACK_TO_THE_KEYS)}
     };
+    static const NkUiPromptItem prompts_second[] = {
+        {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(CONTROLLER_MOVE)}, {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(CONTROLLER_CHANGE)},
+        {NK_UI_PROMPT_ACT_BACK, NK_UI_STR(CONTROLLER_BACK_TO_CONTROLS)}
+    };
     PlayerUiAction result = action(PLAYER_UI_ACTION_NONE, 0u, PLAYER_UI_PRIMARY_NONE);
     bool aiming;
+    bool second;
     bool calibrating;
     bool pad;
     const NkUiPromptItem *shown = prompts;
@@ -907,7 +1126,8 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
     height = model->logical_height > 80.0f ? model->logical_height : 800.0f;
     memset(&columns, 0, sizeof(columns));
     aiming = model->page == PLAYER_UI_CONTROLLER_PAGE_AIM;
-    calibrating = model->page != PLAYER_UI_CONTROLLER_PAGE_MAPPING && !aiming;
+    second = model->page == PLAYER_UI_CONTROLLER_PAGE_SECOND_STICK;
+    calibrating = model->page != PLAYER_UI_CONTROLLER_PAGE_MAPPING && !aiming && !second;
     (void)nk_ui_waves_element(ui, PAD_ID_WAVES, (NkUiRect){0.0f, 0.0f, width, height}, 0u);
     layout = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_grow(), 0.0f);
     if (!nk_ui_begin_container(ui, PAD_ID_ROOT, &layout, NULL)) return result;
@@ -917,7 +1137,7 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
     }
     layout = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_grow(), 0.0f);
     layout.align_x = NK_UI_ALIGN_CENTER;
-    if (calibrating || aiming) {
+    if (calibrating || aiming || second) {
         layout.align_y = NK_UI_ALIGN_CENTER;
         layout.padding_top = layout.padding_bottom = NK_UI_SPACE_4;
     } else {
@@ -935,6 +1155,8 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
     }
     if (nk_ui_begin_container(ui, PAD_ID_BODY, &layout, NULL)) {
         if (aiming) controller_aim(ui, model, width, &result);
+        else if (second) controller_second_stick(ui, model, width, &result);
+        else if (model->page == PLAYER_UI_CONTROLLER_PAGE_SETUP) controller_setup(ui, model, width, &result);
         else if (calibrating) controller_calibration(ui, model, width, &result);
         else controller_mapping(ui, model, &columns, tall, &result);
         nk_ui_end_container(ui);
@@ -942,6 +1164,8 @@ PlayerUiAction player_ui_screen_controller(NkUi *ui, const PlayerUiControllerMod
     pad = nk_ui_prompt_style(ui) != NK_UI_PROMPT_KEYCAPS && !nk_ui_touch_input(ui);
     if (aiming) {
         shown = prompts_aim;
+    } else if (second) {
+        shown = prompts_second;
     } else if (calibrating) {
         shown = prompts_calibrating;
         shown_count = 2u;

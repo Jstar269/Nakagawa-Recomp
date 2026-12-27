@@ -63,6 +63,16 @@ NkUiButtonLabel nk_ui_sdl_button_label(int sdl_gamepad_button_label) {
     return NK_UI_LABEL_UNKNOWN;
 }
 
+int nk_ui_sdl_input_face(const NkUiSdlInput *state, uint32_t which, int sdl_button) {
+    (void)state;
+    (void)which;
+    return sdl_button;
+}
+
+bool nk_ui_sdl_input_confirm_east(const NkUiSdlInput *state) {
+    return state != NULL && state->input.confirm_east;
+}
+
 size_t nk_ui_sdl_input_translate(NkUiSdlInput *state, const union SDL_Event *event,
                                  double now_s, NkUiEvent *out, size_t cap) {
     (void)state;
@@ -96,6 +106,27 @@ NkUiButtonLabel nk_ui_sdl_button_label(int label) {
     case SDL_GAMEPAD_BUTTON_LABEL_TRIANGLE: return NK_UI_LABEL_TRIANGLE;
     default: return NK_UI_LABEL_UNKNOWN;
     }
+}
+
+/* A remote is an open pad with neither a stick nor a hat, as nk_pad_is_controller
+   (src/core/nk_input_profile.h) tells it from a controller: its OK key is SOUTH. */
+static bool nk_ui_sdl_is_remote(SDL_JoystickID id) {
+    SDL_Gamepad *pad = id != 0u ? SDL_GetGamepadFromID(id) : NULL;
+    SDL_Joystick *joy = pad != NULL ? SDL_GetGamepadJoystick(pad) : NULL;
+    return joy != NULL && SDL_GetNumJoystickAxes(joy) < 2 && SDL_GetNumJoystickHats(joy) < 1;
+}
+
+bool nk_ui_sdl_input_confirm_east(const NkUiSdlInput *state) {
+    return state != NULL && state->input.confirm_east &&
+           !nk_ui_sdl_is_remote((SDL_JoystickID)nk_ui_input_last_device(&state->input));
+}
+
+int nk_ui_sdl_input_face(const NkUiSdlInput *state, uint32_t which, int sdl_button) {
+    if (state != NULL && state->input.confirm_east && !nk_ui_sdl_is_remote(which)) {
+        if (sdl_button == SDL_GAMEPAD_BUTTON_SOUTH) return SDL_GAMEPAD_BUTTON_EAST;
+        if (sdl_button == SDL_GAMEPAD_BUTTON_EAST) return SDL_GAMEPAD_BUTTON_SOUTH;
+    }
+    return sdl_button;
 }
 
 /* The family comes from the label printed on the south button, never from the pad name. */
@@ -196,7 +227,7 @@ static size_t nk_ui_sdl_key(NkUiSdlInput *state, const SDL_KeyboardEvent *key, d
 static size_t nk_ui_sdl_pad_button(NkUiSdlInput *state, const SDL_GamepadButtonEvent *b,
                                    double now_s, NkUiEvent *out, size_t cap) {
     NkUiInputButton button;
-    switch (b->button) {
+    switch (nk_ui_sdl_input_face(state, b->which, b->button)) {
     case SDL_GAMEPAD_BUTTON_DPAD_UP: button = NK_UI_BTN_UP; break;
     case SDL_GAMEPAD_BUTTON_DPAD_DOWN: button = NK_UI_BTN_DOWN; break;
     case SDL_GAMEPAD_BUTTON_DPAD_LEFT: button = NK_UI_BTN_LEFT; break;

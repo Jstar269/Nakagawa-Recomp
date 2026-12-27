@@ -1237,7 +1237,9 @@ typedef enum {
     PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_REST,      /* step 1: leave the stick alone */
     PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_EXTREMES,  /* step 2: move it to its limits */
     PLAYER_UI_CONTROLLER_PAGE_CALIBRATE_RESULT,    /* step 3: accept or cancel */
-    PLAYER_UI_CONTROLLER_PAGE_AIM                  /* the mouse aiming settings (#1791) */
+    PLAYER_UI_CONTROLLER_PAGE_AIM,                 /* the mouse aiming settings (#1791) */
+    PLAYER_UI_CONTROLLER_PAGE_SECOND_STICK,        /* the second stick's buttons (#1791) */
+    PLAYER_UI_CONTROLLER_PAGE_SETUP                /* a controller SDL has no layout for (#2576) */
 } PlayerUiControllerPage;
 
 /* What a controller settings control asks for (PLAYER_UI_ACTION_CONTROLLER).
@@ -1271,7 +1273,23 @@ typedef enum {
     PLAYER_UI_CONTROLLER_AIM_SMOOTHING_UP,
     PLAYER_UI_CONTROLLER_AIM_INVERT_X,       /* left and right swap */
     PLAYER_UI_CONTROLLER_AIM_INVERT_Y,       /* up and down swap */
-    PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD
+    PLAYER_UI_CONTROLLER_AIM_TARGET,         /* the mouse moves the stick, or presses buttons */
+    /* The second stick's buttons (#1791): opened with the controller buttons shown, beside Back,
+       and from the mouse aiming settings, where Done returns to. */
+    PLAYER_UI_CONTROLLER_SECOND_OPEN,
+    PLAYER_UI_CONTROLLER_SECOND_DONE,
+    PLAYER_UI_CONTROLLER_SECOND_PREVIOUS,    /* the direction .title_index's previous button */
+    PLAYER_UI_CONTROLLER_SECOND_NEXT,
+    PLAYER_UI_CONTROLLER_SECOND_DEADZONE_DOWN,
+    PLAYER_UI_CONTROLLER_SECOND_DEADZONE_UP,
+    PLAYER_UI_CONTROLLER_SECOND_PRESS_DOWN,
+    PLAYER_UI_CONTROLLER_SECOND_PRESS_UP,
+    PLAYER_UI_CONTROLLER_TOGGLE_TOUCH_PAD,
+    PLAYER_UI_CONTROLLER_TOGGLE_CONFIRM,     /* the pad button that selects in the menus (#2576) */
+    /* Setting up a controller SDL has no layout for (#2576) */
+    PLAYER_UI_CONTROLLER_SETUP_START,
+    PLAYER_UI_CONTROLLER_SETUP_SKIP,         /* it has no such button */
+    PLAYER_UI_CONTROLLER_SETUP_CANCEL
 } PlayerUiControllerOp;
 
 #define PLAYER_UI_CONTROLLER_BUTTONS 14u   /* INPUT_CONTROL_DIGITAL_COUNT */
@@ -1313,6 +1331,18 @@ typedef struct {
     bool offer_scope;               /* a game is selected, so the choice is offered */
     bool offer_touch_pad;           /* the host has an on-screen pad */
     bool touch_pad_on;
+    bool confirm_east;              /* the pad's east button selects in Nakagawa's menus */
+    /* A controller SDL has no layout for (#2576): what the mapping page offers, and on the setup
+       page the step it is on. */
+    const char *setup_offer;        /* the button's label, or NULL */
+    const char *setup_step;         /* "Set up a controller, 3 of 21" */
+    const char *setup_title;        /* "Press the bottom button" */
+    const char *setup_lead;
+    const char *setup_note;         /* why the last press was not taken, or "Now let go", or NULL */
+    bool setup_note_error;
+    const char *setup_how_to_stop;  /* what skips and cancels on this step */
+    bool setup_can_skip;
+    float setup_fraction;           /* 0-1 of the steps */
     const char *status;             /* a binding's note, a load or save problem, or the pad */
     bool status_error;              /* status is something to fix */
     const char *deadzone;           /* "Dead zone 9%" */
@@ -1325,6 +1355,16 @@ typedef struct {
     const char *aim_smoothing;      /* "Smoothing 0%" */
     bool aim_invert_x;              /* left and right are swapped */
     bool aim_invert_y;              /* up and down are swapped */
+    bool aim_buttons;               /* the mouse presses the second stick's buttons instead */
+    bool aim_no_buttons;            /* and none is chosen yet: the mouse does nothing */
+    /* The second stick (#1791): the controller buttons' button that opens its page, and on the
+       page each direction's button, up, down, left and right, and its two points */
+    const char *second_stick;       /* "Second stick: Off" */
+    bool second_stick_left;         /* the second stick is the controller's left one */
+    bool second_stick_for_mouse;    /* opened from the mouse aiming settings */
+    const char *second_buttons[PLAYER_UI_CONTROLLER_STICK_KEYS]; /* "Up: Triangle" */
+    const char *second_deadzone;    /* "Dead zone 30%" */
+    const char *second_press;       /* "Press at 50%" */
     /* The live input, and on a calibration page its numbers */
     const char *live[PLAYER_UI_CONTROLLER_LIVE_LINES];
     size_t live_count;
@@ -1805,7 +1845,20 @@ enum {
     PLAYER_UI_ID_CONTROLLER_AIM_INVERT_Y = 0x4635u,
     PLAYER_UI_ID_CONTROLLER_AIM_DONE = 0x4636u,
     PLAYER_UI_ID_CONTROLLER_TOUCH_PAD = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x34u),
+    PLAYER_UI_ID_CONTROLLER_CONFIRM = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Au),
+    PLAYER_UI_ID_CONTROLLER_SETUP = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Bu),
+    PLAYER_UI_ID_CONTROLLER_SETUP_SKIP = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Cu),
+    PLAYER_UI_ID_CONTROLLER_SETUP_CANCEL = NK_UI_ID(NK_UI_ID_SCREEN_CONTROLS, 0x3Du),
     PLAYER_UI_ID_CONTROLLER_GLYPH_BASE = 0x4640u,    /* + the control, 0-18; not focusable */
+    PLAYER_UI_ID_CONTROLLER_SECOND_OPEN = 0x4660u,   /* the controller buttons' SECOND STICK (#1791) */
+    PLAYER_UI_ID_CONTROLLER_SECOND_BUTTONS = 0x4661u, /* + a direction * 2, + 0 previous, 1 next */
+    PLAYER_UI_ID_CONTROLLER_SECOND_DEADZONE_DOWN = 0x4669u,
+    PLAYER_UI_ID_CONTROLLER_SECOND_DEADZONE_UP = 0x466Au,
+    PLAYER_UI_ID_CONTROLLER_SECOND_PRESS_DOWN = 0x466Bu,
+    PLAYER_UI_ID_CONTROLLER_SECOND_PRESS_UP = 0x466Cu,
+    PLAYER_UI_ID_CONTROLLER_SECOND_DONE = 0x466Du,
+    PLAYER_UI_ID_CONTROLLER_AIM_TARGET = 0x466Eu,    /* the aiming page's last row: what the mouse does */
+    PLAYER_UI_ID_CONTROLLER_AIM_BUTTONS = 0x466Fu,   /* and, for buttons, which */
     PLAYER_UI_ID_DEVELOPER_LOG_COPY = 0x4701u,
     PLAYER_UI_ID_DEVELOPER_LOG_SAVE = 0x4702u,
     PLAYER_UI_ID_DEVELOPER_LOG_CLOSE = 0x4703u,
@@ -2296,6 +2349,7 @@ typedef struct {
     int interface_size_pct;    /* NkUiViewport.ui_scale_pct: 0 follows the display */
     int text_size_pct;         /* NkUiViewport.text_size_pct: 100, 125 or 150 (0 is 100) */
     bool touch;                /* NkUiPrefs.touch: the last press was a touch */
+    bool confirm_east;         /* NkUiPrefs.confirm_east: a pad's east button confirms */
 } PlayerUiDisplay;
 
 /* Gives the design system the launcher's display settings and the prompt
@@ -2372,8 +2426,9 @@ void player_ui_nk_hold_clock(PlayerUiNk *player, double now_s);
 /* True when the launcher draws this view. Every PlayerView is drawn by it: the
    shipped player has no other launcher. */
 bool player_ui_nk_draws_view(int view);
-/* True while the library's find box is open on the library: what the keyboard
-   types goes into it, so the host's letter shortcuts and Backspace-as-Back wait. */
+/* True while the library's find box is open and on the screen: what the keyboard types
+   goes into it, so the host's letter shortcuts and Backspace-as-Back wait. Under Settings
+   or a card it keeps its text and takes nothing. */
 bool player_ui_nk_find_open(const PlayerUiNk *player);
 /* A pick belongs to the Saves card that opened it, through both Add questions. */
 bool player_ui_nk_holds_save_pick(const PlayerUiNk *player, const PlayerApp *app);
@@ -2474,13 +2529,22 @@ void player_ui_nk_test_fail_presents(unsigned count);
 #endif
 bool player_ui_nk_handle_event(PlayerUiNk *player,
                                const union SDL_Event *event);
+/* While `hold` is true the sticks move nothing in the launcher (nk_ui_input_hold_sticks): the
+   Controls page reads them. NULL player is a no-op. */
+void player_ui_nk_hold_sticks(PlayerUiNk *player, bool hold);
 /* A pad button pressed while the Controls page is open, where a pad's buttons are tried: as
    player_ui_nk_handle_event, but it changes no section, opens no Settings and goes nowhere back. */
 bool player_ui_nk_try_pad_button(PlayerUiNk *player, const union SDL_Event *event);
+/* The button whose job a pad button event's button does (nk_ui_sdl_input_face): East goes back
+   and South confirms, whichever of the two the player chose to confirm with (#2576). */
+int player_ui_nk_pad_face(const PlayerUiNk *player, const union SDL_Event *event);
 /* A pad was opened (connected) or went away: the prompt glyphs and the top
    bar's input chip follow it. `which` is the SDL joystick id. NULL player is a
    no-op. */
 void player_ui_nk_note_gamepad(PlayerUiNk *player, uint32_t which, bool connected);
+/* Lets go of everything the launcher holds as pressed, for a host that keeps the releases from it
+   (the controller setup, #2576): the next press of the same button counts. */
+void player_ui_nk_let_go(PlayerUiNk *player);
 /* A key or pad press the player answers itself, before this UI sees it (a shortcut, or
    Esc or B leaving a page): it ends touch input as any press does, so the focus ring shows
    again (#4629). The system's Back keeps touch. NULL player is a no-op. */

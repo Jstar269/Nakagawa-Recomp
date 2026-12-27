@@ -567,6 +567,10 @@ typedef struct {
        and player_app_high_contrast_focus, which resolve AUTO. */
     PlayerSystemChoice reduce_motion_choice;
     PlayerSystemChoice high_contrast_choice;
+    /* A pad's east button selects in Nakagawa's menus and its south one goes back:
+       "confirm_button" in settings.json, "south" (the default) or "east" (#2576). A game's
+       buttons and the PSP's own dialogs never follow it. */
+    bool confirm_east;
     int interface_size_pct; /* 0 = automatic (the display's scale), or 100, 125, 150, 200 */
     int text_size_pct;      /* 100 Standard, 125 Large, 150 Larger: the type only */
     bool ui_sounds;       /* launcher move/confirm/back sounds; off by default */
@@ -1757,6 +1761,9 @@ struct PlayerApp {
        last read them: what an AUTO accessibility choice follows. */
     bool system_reduced_motion;
     bool system_high_contrast;
+    /* A game cannot read the system's reduced motion itself (Android): it is told the
+       launcher's answer when it starts (#5951). */
+    bool game_takes_system_motion;
     /* settings.json was written by a newer player: it is kept as it is, this
      * session runs on the defaults, and settings_notice says so on every
      * Settings page (player_app_load_settings). */
@@ -3069,6 +3076,7 @@ void player_app_toggle_vsync(PlayerApp *app);
  * (100%), Large (125%) and Larger (150%). Each change is saved. */
 void player_app_cycle_reduce_motion(PlayerApp *app);
 void player_app_cycle_high_contrast_focus(PlayerApp *app);
+void player_app_toggle_confirm_button(PlayerApp *app);
 void player_app_cycle_interface_size(PlayerApp *app);
 void player_app_cycle_text_size(PlayerApp *app);
 /* "Standard", "Large" or "Larger" for a text size; "Standard" for anything else. */
@@ -3078,6 +3086,9 @@ const char *player_system_choice_label(PlayerSystemChoice choice);
 /* Reads the operating system's display preferences into the app (nk_platform); the
  * launcher calls it every frame, so a change in Windows applies at once. */
 void player_app_read_system_preferences(PlayerApp *app);
+/* The same for a named host (nk_platform_host_kind): it decides whether a game is told the
+ * launcher's reduced motion, so every host's answer is tested on every host. */
+void player_app_read_system_preferences_for_host(PlayerApp *app, NkHostKind host);
 /* The effective settings: the user's On or Off, or for Automatic the operating
  * system's preference as last read. */
 bool player_app_reduce_motion(const PlayerApp *app);
@@ -3666,6 +3677,12 @@ void player_app_discard_launch_request(PlayerApp *app);
  * spawning a child. */
 void player_app_apply_settings_to_session(const PlayerSettings *settings,
                                           NkRuntimeConfig *config);
+
+/* The mapping a game built before the second stick (#1791) can read. Its runtime refuses a profile
+ * that uses the second stick and would start on the default keys and buttons, so when the profile
+ * at `path` does, `path` becomes a copy for this disc without it, and a log line says so. */
+void player_fit_input_profile_to_runtime(const char *executable_path, const char *disc_id,
+                                         char *path, size_t path_size);
 
 /**
  * Copy the effective host input mapping for `game` into the prepared session's
