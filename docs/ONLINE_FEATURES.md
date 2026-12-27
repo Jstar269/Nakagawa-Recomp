@@ -145,7 +145,7 @@ Windows build shows the switch.
   vendored.
 - **What Discord receives:** the game's title as the library shows it (for a disc that names no
   title, the catalog name of a known game or `PSP Title (<ID>)`), the play mode (Authentic, Enhanced
-  or Ace) and the start time, plus the player's process ID, which the protocol requires. Never a
+  or Ace; left out for an Authentic game with cheats on) and the start time, plus the player's process ID, which the protocol requires. Never a
   path, save, user name or anything from the game's memory. Discord shows these on the user's
   profile; that is the disclosure the switch asks about.
 - **Quiet failure.** If Discord isn't running, the player tries each pipe once, at most once a
