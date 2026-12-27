@@ -365,6 +365,7 @@ class LibraryTests(unittest.TestCase):
 
         texts = {
             "cut off": json.dumps(whole)[:-40],
+            "empty": "",
             "no gaps": damaged(lambda title: title.pop("gaps")),
             "no imports": damaged(lambda title: title.pop("imports_without_handler")),
             "gap is text": damaged(lambda title: title["gaps"].append("sceFooOne")),
@@ -386,9 +387,10 @@ class LibraryTests(unittest.TestCase):
                         self.assertRaises(SystemExit) as stopped:
                     survey.main(["rank", str(path)])
                 self.assertEqual(stopped.exception.code, 2)
-                self.assertTrue(errors.getvalue().startswith("library_survey: "), errors.getvalue())
-                if name != "cut off":
-                    self.assertIn("damaged survey (title 1)", errors.getvalue())
+                self.assertTrue(errors.getvalue().startswith(f"library_survey: {path.name}: damaged survey ("),
+                                errors.getvalue())
+                if name not in ("cut off", "empty"):
+                    self.assertIn("(title 1)", errors.getvalue())
 
     def test_the_table_ranks_by_titles_and_names_none(self) -> None:
         static = [{"library": "sceFoo", "name": "sceFooSeven"}]

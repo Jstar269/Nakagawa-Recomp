@@ -223,7 +223,10 @@ def _whole_title(record: object) -> bool:
 
 
 def load_survey(path: Path) -> dict[str, Any]:
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError as error:
+        raise SurveyError(f"{path.name}: damaged survey ({error}); run the survey again") from None
     if (not isinstance(payload, dict) or payload.get("format") != SURVEY_FORMAT
             or payload.get("schema_version") != SURVEY_SCHEMA_VERSION
             or not isinstance(payload.get("titles"), list)):
