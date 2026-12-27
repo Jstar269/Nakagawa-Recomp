@@ -6534,8 +6534,9 @@ static JsonNode *package_import_completion(const char *package) {
     char path[NK_MAX_PATH * 2], error[128];
     char *text = NULL;
     size_t length = 0;
+    /* No reason is asked for: nothing here shows one, and the callers name the record. */
     if (!package_direct_file(package, NK_AOT_COMPLETION_MANIFEST, path, sizeof(path)) ||
-        !package_read_json(path, 1024u * 1024u, NULL, &text, &length, error, sizeof(error)))
+        !package_read_json(path, 1024u * 1024u, NULL, &text, &length, NULL, 0))
         return NULL;
     JsonNode *manifest = json_parse(text, length, error, sizeof(error));
     free(text);
