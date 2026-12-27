@@ -1118,9 +1118,10 @@ off brings every choice back. While it is on:
   there does not say it is;
 - the launcher runs as with MOTION on, without background pictures, launcher music, menu sounds or game page music, and
   downloads no covers (covers already on the device stay);
-- the held rows still show and change the player's choice. On the Settings page they read, for example, `ON (HELD)`, and
-  the page's line says why; on the other pages the option's sentence says so. A game's own Render scale reads
-  `3x (held)`, and the panel says that games stay at 1x.
+- the held rows still show and change the player's choice. On the Settings page they read, for example, `ON (HELD)`, or
+  `2X IN ENHANCED (HELD)` for RESOLUTION while the library plays in Authentic, and the page's line says why; on the
+  other pages the option's sentence says so. A game's own Render scale reads `3x (held)`, and the panel says that games
+  stay at 1x.
 
 CRISP SYSTEM TEXT, the SPEED READOUT, the GAME BADGE and LOADING SPEED stay as set, because they cost a running game
 next to nothing. Ace's own options and its 60 FPS game logic stay too, and the page says that they can slow a game down.

@@ -8598,7 +8598,7 @@ class NativePlayerUiTests(unittest.TestCase):
                     "library", (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80",
                                 "KEY_RETURN", "WAIT_MS=250", *to_row, "KEY_RIGHT", "WAIT_MS=150"),
                     wait_background=True,
-                    settings={"performance_mode": True, "resolution_scale": 2,
+                    settings={"performance_mode": True, "resolution_scale": 2, "authentic_draws_at_1x": True,
                               "title_play": {"TEST00005": play}})
                 shown = [page["render_scale"] for page in self.enhanced_pages(run) if "render_scale" in page]
                 self.assertEqual((shown[0], shown[-1]), (held, after), self.focus_trail(run)[-3:])
@@ -14612,6 +14612,17 @@ class NativePlayerUiTests(unittest.TestCase):
             with self.subTest(preset=preset):
                 run = self.next_ui_run("settings", ("WAIT_MS=100",), settings={
                     "graphics_preset": preset, "resolution_scale": row, "authentic_draws_at_1x": True})
+                self.assertEqual([shown.strip() for shown in re.findall(
+                    r"next_ui_settings_resolution value=(.*)", str(run["stdout"]))], [value])
+        # Performance mode (#5339) holds the choice at 1x: the row still shows it, marked as held, and
+        # there is nothing to hold at 1x. The preset's scale decides that too, not the row's. Failing
+        # before: "1x native (480x272)" for the first, as if the choice were gone.
+        for preset, row, value in (("custom", 2, "2x in Enhanced held"), ("ultra", 1, "4x in Enhanced held"),
+                                   ("low", 3, "1x native (480x272)"), ("custom", 1, "1x native (480x272)")):
+            with self.subTest("performance mode", preset=preset, row=row):
+                run = self.next_ui_run("settings", ("WAIT_MS=100",), settings={
+                    "graphics_preset": preset, "resolution_scale": row, "authentic_draws_at_1x": True,
+                    "performance_mode": True})
                 self.assertEqual([shown.strip() for shown in re.findall(
                     r"next_ui_settings_resolution value=(.*)", str(run["stdout"]))], [value])
 

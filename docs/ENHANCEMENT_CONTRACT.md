@@ -1002,7 +1002,7 @@ The player offers three play modes per game (#2055):
   that is the title's 60 FPS game logic package (section 9). The player offers Ace only for a title with a usable
   package; its own parts can be turned off for that game too.
 
-The three sentences in quotes are the owner's words of 26 December 2026. A page that says what a mode is uses them as
+The three sentences in quotes are the owner's words of 25 December 2026. A page that says what a mode is uses them as
 they are. The owner also approved ", by us or by the community" before the full stop of the Ace sentence, for when
 community packs work. Until then no page shows that.
 
@@ -1049,8 +1049,8 @@ A game can notice a part when it can read back a changed picture or sound, or me
 These are all of them:
 
 - **In Enhanced and Ace:** a resolution above 1x, Texture filtering, Clean pitched sound (band-limited sound), Finer
-  patches, Smooth far textures, 32-bit depth, Texture scaling, the Smart 2D filter, Texture pack, and Loading speed on
-  Automatic.
+  patches, Smooth far textures, 32-bit depth, Texture scaling, the Smart 2D filter, Texture pack, Loading speed on
+  Automatic, and Fast forward speed while fast forward runs.
 - **In Ace only:** 60 FPS game logic, Wider culling, Stick dead zone, Short waits, Late pad sampling and Soft shadows.
 
 A correction that makes every run more like a PSP is no enhancement. It belongs in every mode, Authentic first.
@@ -1574,6 +1574,8 @@ to v0.1.0 Authentic drew at the Resolution row's scale. When a file without the 
   rows: a game has no values of its own for them.
 
 One thing does come on: Tab and F9 fast-forward a moved game (section 10.15), which they never do in Authentic.
+Performance mode holds a moved game at 1x while it is on, like every game; the scale it keeps is the one that was
+chosen.
 
 At 1x nothing moves. The next save writes the key, so a player who goes back to Authentic stays there, unless v0.1.0
 saves the file in between: it drops the key, and the next start moves the player once more. An older player reads the

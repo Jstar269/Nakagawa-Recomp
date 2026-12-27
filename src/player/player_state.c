@@ -2084,10 +2084,13 @@ static void play_settings_read_legacy(PlayerSettings *settings, const NkJsonNode
     }
 }
 
+static int player_settings_library_render_scale(const PlayerSettings *settings);
+
 /* v0.1.0 drew Authentic at the Resolution row's scale; now Authentic is always 1x (#6091). Whoever
    played it at 2x or more goes to Enhanced with that scale and every part off, so the picture stays
    as it was: the library, and each game that chose Authentic itself. A game in Enhanced or Ace
-   keeps what it had from the library, now as its own values. True when something moved. */
+   keeps what it had from the library, now as its own values: the choices, also those that Performance
+   mode holds. True when something moved. */
 static bool play_settings_move_scaled_authentic(PlayerSettings *settings) {
     const int scale = settings->resolution_scale;
     const bool library = settings->enhanced.library != PLAYER_PLAY_ENHANCED;
@@ -2105,7 +2108,7 @@ static bool play_settings_move_scaled_authentic(PlayerSettings *settings) {
             t->render_scale = 0;
             for (int p = 0; p < PLAYER_PART_COUNT; p++) t->part[p] = -1;
         } else if (library) {
-            if (!t->render_scale) t->render_scale = player_settings_enhanced_render_scale(settings);
+            if (!t->render_scale) t->render_scale = player_settings_library_render_scale(settings);
             for (int p = 0; p < PLAYER_PART_COUNT; p++) {
                 if (t->part[p] < 0) t->part[p] = player_settings_library_part(settings, p);
             }

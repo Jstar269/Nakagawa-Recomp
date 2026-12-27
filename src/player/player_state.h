@@ -2883,8 +2883,8 @@ void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
  * preset's where one is chosen, else the Resolution row's (player_session_apply_graphics_preset). */
 int player_settings_enhanced_render_scale(const PlayerSettings *settings);
 /* The render scale chosen for a title's Enhanced and Ace sessions: its own (PlayerTitlePlay), else the
- * library's. They draw at it unless Performance mode holds them at 1x (player_play_resolve). `own`, when
- * not NULL, is whether it has one. */
+ * library's, and the library's for a NULL `disc_id`. They draw at it unless Performance mode holds them at
+ * 1x (player_play_resolve). `own`, when not NULL, is whether it has one. */
 int player_settings_title_render_scale(const PlayerSettings *settings, const char *disc_id, bool *own);
 /* The Render scale row of a title's Enhanced page: `step` above 0 goes on from Library through 1x to
  * 4x and round, below 0 the other way. Does nothing on the library's page. */

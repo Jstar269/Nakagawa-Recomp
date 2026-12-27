@@ -1835,18 +1835,21 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     model.resolution = player_ui_resolution_word(app->settings.resolution_scale);
     if (app->settings.enhanced.library != PLAYER_PLAY_ENHANCED) {
         /* The library plays in Authentic, which always draws at 1x: the row says where a higher scale
-           counts, and it is the preset's while one is chosen. */
-        const int scale = player_settings_enhanced_render_scale(&app->settings);
+           counts, and it is the preset's while one is chosen. In Performance mode it is still the
+           choice, which the page marks as held. */
+        const int scale = player_settings_title_render_scale(&app->settings, NULL, NULL);
         snprintf(player->settings_resolution, sizeof(player->settings_resolution),
                  NK_UI_STR(ADAPTER_RESOLUTION_ENHANCED_FORMAT), scale);
         model.resolution = scale > 1 ? player->settings_resolution : player_ui_resolution_word(scale);
+        model.resolution_native = scale == 1;
     }
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     if (model.page == PLAYER_UI_SETTINGS_PAGE_MAIN &&
         strcmp(player->settings_resolution_reported, model.resolution) != 0) {
         snprintf(player->settings_resolution_reported, sizeof(player->settings_resolution_reported), "%s",
                  model.resolution);
-        printf("[PLAYER_UI_TEST] next_ui_settings_resolution value=%s\n", model.resolution);
+        printf("[PLAYER_UI_TEST] next_ui_settings_resolution value=%s%s\n", model.resolution,
+               model.performance_mode && !model.resolution_native ? " held" : "");
     }
 #endif
     model.pacing = app->settings.fps_cap < 0 ? NK_UI_STR(SETTINGS_PACING_PSP_TIMING)

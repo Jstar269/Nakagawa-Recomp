@@ -25956,6 +25956,25 @@ static void test_scaled_authentic_moves_to_enhanced(void) {
         }
     }
 
+    /* Performance mode (#5339) holds every game at 1x and no more: what moves or stays keeps the scale that
+       was chosen, for when it is off again. Failing before: the Enhanced game kept 1x as its own. */
+    for (int preset = 0; preset < 2; preset++) {
+        bool own = false;
+        char text[512];
+        snprintf(text, sizeof(text), "{\"schema_version\": 2, \"performance_mode\": true, \"resolution_scale\": 2,"
+                 " \"graphics_preset\": \"%s\", \"enhanced\": {\"default\": \"authentic\", " V010_PARTS "},"
+                 " \"title_play\": {\"TEST98101\": {\"mode\": \"enhanced\"}, \"TEST98102\": {\"mode\": \"authentic\"}}}",
+                 preset ? "ultra" : "custom");
+        write_text_file(path, text);
+        memset(app, 0, sizeof(*app));
+        assert(player_app_load_settings(app, path) == NK_OK && app->settings.performance_mode);
+        player_play_resolve(&app->settings, "TEST98101", &r);
+        assert(r.on && r.render_scale == 1);
+        assert(player_settings_title_render_scale(&app->settings, "TEST98101", &own) == (preset ? 4 : 2) && own);
+        app->settings.performance_mode = false;
+        assert(authentic_1x_only_scale(app, "TEST98102", 2) && authentic_1x_only_scale(app, "TEST98103", 2));
+    }
+
     /* A preset in an Enhanced library stays: only the Authentic game moves, to the row's scale. It takes the
        preset's Scaling, VSync and Game fullscreen in place of the player's own rows, as every Enhanced game
        does: the one change of the picture, and a known one (contract section 10.9). */
@@ -29161,6 +29180,7 @@ static const struct { const char *name, *why; } k_authentic_settings[] = {
     {"SR_MASTER_VOLUME", "the volume, as on a PSP"},
     {"SR_NICKNAME", "the PSP's own setting"},
     {"SR_REDUCE_MOTION", "Nakagawa's menus over the game"},
+    {"SR_RENDER_SCALE_NOT_KEPT", "Performance mode: what a row of Nakagawa's pause menu says"},
     {"SR_HIGH_CONTRAST_FOCUS", "Nakagawa's menus over the game"},
     {"SR_DEVELOPER_MODE", "Nakagawa's developer pages; they only show"},
     {"SR_ADHOC_ENABLED", "the PSP's wireless play, over a server the player chose"},
@@ -29268,6 +29288,7 @@ static const struct { const char *key, *value; } k_every_setting[] = {
     {"achievements_enabled", "true"}, {"download_cover_art", "true"}, {"cheats", "true"},
     {"rebuild_prompt_version", "\"0.1.0\""}, {"nickname", "\"Walker\""}, {"nickname_asked", "true"},
     {"master_volume", "35"},
+    {"performance_mode", "true"},   /* in a start of its own: it would hide what it holds */
 };
 
 typedef struct {
@@ -29280,9 +29301,14 @@ typedef struct {
 
 /* Loads settings with every key at its other value, for a game that is Authentic by the library's
    default (`own` false) or by its own choice. Online and local play exclude each other, so one of
-   them is left alone, and cheats have their own case. The file is saved again and must hold every
-   value: one that was not taken would prove nothing. */
-static void authentic_changed_settings(AuthenticWalk *w, bool own, bool local_play, bool cheats) {
+   them is left alone, and cheats and Performance mode have their own cases. The file is saved again
+   and must hold every value: one that was not taken would prove nothing. */
+static bool authentic_setting_left_alone(const char *key, bool local_play, bool cheats, bool performance) {
+    return strncmp(key, local_play ? "online_play" : "local_play", 10) == 0 ||
+           (!cheats && strcmp(key, "cheats") == 0) || (!performance && strcmp(key, "performance_mode") == 0);
+}
+
+static void authentic_changed_settings(AuthenticWalk *w, bool own, bool local_play, bool cheats, bool performance) {
     char parts[2048] = "";
     size_t used = 0u;
     for (int p = 0; p < PLAYER_PART_COUNT; p++) {
@@ -29317,8 +29343,8 @@ static void authentic_changed_settings(AuthenticWalk *w, bool own, bool local_pl
         if (k == sizeof(k_every_setting) / sizeof(k_every_setting[0]))
             fprintf(stderr, "FAIL: the setting \"%s\" is new: give it another value in k_every_setting\n", key);
         assert(k < sizeof(k_every_setting) / sizeof(k_every_setting[0]));
-        if (!k_every_setting[k].value || strncmp(key, local_play ? "online_play" : "local_play", 10) == 0 ||
-            (!cheats && strcmp(key, "cheats") == 0)) continue;
+        if (!k_every_setting[k].value ||
+            authentic_setting_left_alone(key, local_play, cheats, performance)) continue;
         used += (size_t)snprintf(text + used, sizeof(text) - used, ",\n  \"%s\": %s", key,
                                  k_every_setting[k].value);
         assert(used + 256u < sizeof(text));
@@ -29336,8 +29362,8 @@ static void authentic_changed_settings(AuthenticWalk *w, bool own, bool local_pl
     for (size_t k = 0; k < sizeof(k_every_setting) / sizeof(k_every_setting[0]); k++) {
         const char *key = k_every_setting[k].key;
         char line[160];
-        if (!k_every_setting[k].value || strncmp(key, local_play ? "online_play" : "local_play", 10) == 0 ||
-            (!cheats && strcmp(key, "cheats") == 0)) continue;
+        if (!k_every_setting[k].value ||
+            authentic_setting_left_alone(key, local_play, cheats, performance)) continue;
         snprintf(line, sizeof(line), "\n  \"%s\": %s", key, k_every_setting[k].value);
         if (!strstr(saved, line)) fprintf(stderr, "FAIL: the settings file did not take%s\n", line);
         assert(strstr(saved, line));
@@ -29454,12 +29480,13 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
     native_test_set_env("NK_REPEAT_LAUNCH_ENV_FILE", w.env);
     assert(player_app_save_settings(w.app, w.settings) == NK_OK);
 
-    /* The settings: the library's Authentic and the game's own, with online play and local play. */
+    /* The settings: the library's Authentic and the game's own, with online play and local play, then
+       the game's own once more in Performance mode. */
     char *fresh = authentic_start(&w);
     authentic_stop(&w);
-    for (int round = 0; round < 2; round++) {
+    for (int round = 0; round < 3; round++) {
         NkDiscordActivity activity;
-        authentic_changed_settings(&w, round != 0, round != 0, false);
+        authentic_changed_settings(&w, round != 0, round != 0, false, round == 2);
         char *env = authentic_start(&w);
         assert(w.app->running_play_mode == PLAYER_PLAY_AUTHENTIC && w.app->running_changes == 0u);
         assert(player_app_discord_activity(w.app, &activity) && strcmp(activity.state, "Authentic") == 0);
@@ -29468,6 +29495,8 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
         authentic_expect(env, "SR_ACE", "off");
         authentic_expect(env, "SR_TEX_REPLACE", "");
         authentic_expect(env, "SR_CHEATS", "0");
+        authentic_expect(env, "SR_FAST_FORWARD_SPEED", "3");
+        authentic_expect(env, "SR_RENDER_SCALE_NOT_KEPT", round == 2 ? "1" : "0");
         unlisted += authentic_unlisted(env, fresh, used);
         authentic_stop(&w);
         free(env);
@@ -29481,7 +29510,7 @@ static void test_authentic_run_takes_only_what_is_listed(const char *self_execut
     /* Cheats: the game starts, still at 1x, and nothing calls it Authentic. */
     {
         NkDiscordActivity activity;
-        authentic_changed_settings(&w, true, false, true);
+        authentic_changed_settings(&w, true, false, true, false);
         char *env = authentic_start(&w);
         assert(w.app->running_play_mode == PLAYER_PLAY_AUTHENTIC && w.app->running_changes == PLAYER_RUN_CHEATS);
         assert(!player_run_is_authentic(w.app->running_play_mode, w.app->running_changes));
