@@ -3258,7 +3258,8 @@ retail title is private: keep it out of the repository and every upload.
    disc file it could not read) in a short message in the game window's top-right toast, for 3 s from its first shown
    picture (`gui_toast`, #4850, #4948, #4939, #5925). Each prints `TOAST: shown: <caption>: <text>`, or
    `TOAST: not shown (<reason>): <caption>: <text>` in a window that draws no in-game message (GDI, offscreen),
-   cannot make the in-game UI or drew it in none of 600 presents.
+   cannot make the in-game UI or drew it in none of 600 presents. A message that a game's own dialog leaves no room
+   waits until that dialog closes.
 5. Check what the GPU renderer hands to the software rasterizer: while the GPU GE runs, `gegpu_fallback_counts`
    counts each primitive drawn by `ge.c` instead, and each synchronous readback that took, by reason, always.
    After each accepted present `gui_present` steps the rule in `src/core/nk_shared_helpers.h`

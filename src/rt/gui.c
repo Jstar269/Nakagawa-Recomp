@@ -3663,7 +3663,14 @@ static void gui_pause_stats_log(void) {
 static NkOverlayHost *s_pause_host;      /* the pages; NULL shows the base and the notice (no SDL3_ttf or fonts) */
 static int          s_pause_host_tried;
 static char         s_pause_host_error[256];  /* why the pages could not load: the notice's why */
-static NkOverlayVram s_pause_vram;       /* the developer pages' (#314) */
+/* The developer pages (#314), filled only in developer mode. */
+static NkOverlayVram s_pause_vram;
+static NkOverlayVramCapture s_pause_vram_captures[NK_OVERLAY_VRAM_CAPTURES];
+static NkUiImage     s_pause_vram_image;
+static uint32_t     *s_pause_vram_px;    /* the decoded window, GE_VRAM_VIEW_MAX_* words */
+static NkOverlayProfile s_pause_profile;
+static SrPerfLiveRow s_pause_profile_rows[SR_PERF_LIVE_ROWS];
+static char          s_pause_profile_top[2][64];
 
 static void gui_pause_free_canvas(void) {
     nk_overlay_host_unbind(s_pause_host);
@@ -3693,13 +3700,6 @@ static void pause_test_play_paused(int paused);
 #else
 static int          s_pause_notice_unfit_reported;
 static NkOverlayControls s_pause_controls;
-/* The developer pages (#314), filled only in developer mode. */
-static NkOverlayVramCapture s_pause_vram_captures[NK_OVERLAY_VRAM_CAPTURES];
-static NkUiImage     s_pause_vram_image;
-static uint32_t     *s_pause_vram_px;    /* the decoded window, GE_VRAM_VIEW_MAX_* words */
-static NkOverlayProfile s_pause_profile;
-static SrPerfLiveRow s_pause_profile_rows[SR_PERF_LIVE_ROWS];
-static char          s_pause_profile_top[2][64];
 
 int sr_savedata_pause_busy(void);   /* hle.c: a save is in progress, so quitting is refused */
 
@@ -3737,24 +3737,12 @@ static void gui_pause_describe_controls(void) {
     nk_overlay_describe_controls(&s_pause_controls, sdl3vk_get_input_profile(),
                                  nk_overlay_host_pad_family(s_pause_host));
 }
-
-#endif /* SR_SDL3VK */
 #endif /* !SR_GUI_PRESENT_SELFTEST */
 
 /* The developer pages' models (#314). gui-present-selftest compiles these functions too and runs
- * them against stubs of ge.c, recomp.c, perf.c and the page's window, with its own copies of the
- * pause state they fill. */
-#if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+ * them against stubs of ge.c, recomp.c, perf.c and the page's window, with its own shown frame. */
 #ifdef SR_GUI_PRESENT_SELFTEST
 static struct { uint32_t addr; int fmt; uint32_t stride; int valid; } s_shown_fb;
-static NkOverlayHost *s_pause_host;
-static NkOverlayVram s_pause_vram;
-static NkOverlayVramCapture s_pause_vram_captures[NK_OVERLAY_VRAM_CAPTURES];
-static NkUiImage     s_pause_vram_image;
-static uint32_t     *s_pause_vram_px;
-static NkOverlayProfile s_pause_profile;
-static SrPerfLiveRow s_pause_profile_rows[SR_PERF_LIVE_ROWS];
-static char          s_pause_profile_top[2][64];
 #endif
 static char s_pause_profile_content[64];
 static char s_pause_profile_hot[NK_OVERLAY_PROFILE_HOT_BLOCKS][2][64];   /* label, value */
@@ -3938,10 +3926,7 @@ static void gui_pause_describe_profile(void) {
                    : "The counters start now. Resume the game, then pause again.";
 }
 
-#endif /* SR_SDL3VK && !SR_GUI_DIALOG_RENDER_SELFTEST */
-
 #ifndef SR_GUI_PRESENT_SELFTEST
-#ifdef SR_SDL3VK
 /* The Settings page's Dump textures row (ge_gpu.h, gegpu_texdump_start): on writes the textures
  * the game draws from now on into <user data>/texdump/<disc ID>; a refused start says why on the
  * row and in the log. */
