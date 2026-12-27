@@ -322,10 +322,10 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
 - **Hardcore is unavailable.** The bridge turns rcheevos' hardcore mode off before every sign-in, game
   load and frame, and refuses to send any request that claims it (`h=` other than `0`, or a leaderboard
   entry); neither the player nor the runtime has a setting, option or variable that turns it on.
-- **Off with cheats or a changed speed.** A game started with cheats on (saved, or `--cheats` for the
-  session) or with a package that changes its game logic's speed (60 FPS game logic) loads no achievement
-  set and evaluates no frame. The game's page says why before it starts, and Settings says so while cheats
-  are on.
+- **Off with cheats, mods or a changed speed.** A game started with cheats on (saved, or `--cheats` for the
+  session), with [mods](SETUP.md#mods-your-own-files-in-place-of-the-discs) on (`SR_MODS`) or with a package that
+  changes its game logic's speed (60 FPS game logic) loads no achievement set and evaluates no frame. The game's page
+  says why before it starts, and Settings says so while cheats or mods are on.
 - **Frames read the game's own memory.** The achievements are evaluated once per guest VBLANK, on the
   game's clock, over rcheevos' PSP memory map: RetroAchievements addresses `0x00000000`-`0x03FFFFFF` are
   guest `0x08000000`-`0x0BFFFFFF` (kernel, user and extended RAM). That is right for a game whose image is
