@@ -591,6 +591,9 @@ class AndroidRuntimeInventoryTests(unittest.TestCase):
         self.assertIn("set(elf_visibility -fvisibility=hidden)", self.cmake)
         self.assertIn("target_compile_options(${target} PRIVATE ${elf_visibility})", self.cmake)
         self.assertIn("target_link_options(${target} PRIVATE -Wl,-Bsymbolic)", self.cmake)
+        # #4665: on arm64 the same list, so every object, keeps atomic operations inline.
+        self.assertRegex(self.cmake, r'if\(ANDROID AND ANDROID_ABI STREQUAL "arm64-v8a"\)\s+'
+                                     r"list\(APPEND elf_visibility -mno-outline-atomics\)")
 
     def test_ge_compile_definitions_match_the_makefile(self) -> None:
         """The `${target}_ge` object is the Makefile's RT_GE_O (GE_CFLAGS). A macro the
@@ -3555,6 +3558,8 @@ class AndroidMakeTargetTests(unittest.TestCase):
         self.assertEqual([c for c in compiles if "-fPIC" not in c.split()], [])
         # #3968: and hidden, so the title library exports only its declared entry points.
         self.assertEqual([c for c in compiles if "-fvisibility=hidden" not in c.split()], [])
+        # #4665: and with atomic operations inline, not a helper call each.
+        self.assertEqual([c for c in compiles if "-mno-outline-atomics" not in c.split()], [])
         generated = [c for c in compiles if re.search(r" -c \S+/demo_recomp_0\.c ", c)]
         self.assertEqual(len(generated), 1)
         self.assertIn("-fno-strict-aliasing", generated[0].split())
@@ -3630,7 +3635,7 @@ class AndroidPackageTargetTests(unittest.TestCase):
         help_text = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", "--help"],
             cwd=ROOT, capture_output=True, text=True, timeout=120, check=True).stdout
-        self.assertRegex(help_text, r"--target \{host,android\}")
+        self.assertRegex(help_text, r"--target \{host,android,n3ds\}")
         source = (ROOT / "tools" / "nk_cli.py").read_text(encoding="utf-8")
         self.assertIn('planner.extend(("--target", package_target))', source)
 
@@ -3781,11 +3786,11 @@ class AndroidPackageExportTests(unittest.TestCase):
         self.assertIn('getExternalFilesDir("package-import")', launcher)
         gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
         self.assertIn('applicationId = "io.github.jstar269.nakagawa"', gradle)
-        steps = re.search(r"#define NK_UI_EN_REMOVE_ANDROID_STEPS (.*)", text)
-        assert steps is not None
+        steps = re.findall(r"#define NK_UI_EN_REMOVE_ANDROID_STEP_\w+ (.*)", text)
+        self.assertEqual(len(steps), 3)
         # Over USB only the one file: the app cannot read folders copied that way (#5535).
-        self.assertIn(".nkandroid", steps.group(1))
-        self.assertNotIn("folder", steps.group(1))
+        self.assertIn(".nkandroid", steps[0])
+        self.assertNotIn("folder", " ".join(steps))
 
     def test_an_export_builds_only_the_stock_package(self) -> None:
         stock = mock.Mock(enhancement_package=None, experimental_60hz=False,
