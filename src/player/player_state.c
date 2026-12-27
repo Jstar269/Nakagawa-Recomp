@@ -19450,13 +19450,14 @@ static bool player_check_guest_modules(const GameRecord *game,
 /* Append text to a bounded buffer, never past its end. */
 static void player_font_append(char *out, size_t out_len, const char *text) {
     size_t used;
-    size_t room;
+    size_t length;
     if (!out || out_len == 0 || !text) return;
     used = strlen(out);
     if (used >= out_len - 1u) return;
-    room = out_len - 1u - used;
-    strncpy(out + used, text, room);
-    out[used + room] = '\0';
+    length = strlen(text);
+    if (length > out_len - 1u - used) length = out_len - 1u - used;
+    memcpy(out + used, text, length);
+    out[used + length] = '\0';
 }
 
 /* The PSP system fonts in registry order: Japanese, the 16 Latin indices, Korean. */
