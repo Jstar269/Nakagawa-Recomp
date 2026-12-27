@@ -2873,6 +2873,7 @@ class NativePlayerUiTests(unittest.TestCase):
                           else userprofile / "data" / "Nakagawa" / "config")
                 config.mkdir(parents=True, exist_ok=True)
                 for name, text in config_files.items():
+                    (config / name).parent.mkdir(parents=True, exist_ok=True)
                     (config / name).write_text(text, encoding="utf-8")
             if stale_package:
                 synthetic_stale_package(runtime_root)
@@ -4394,6 +4395,34 @@ class NativePlayerUiTests(unittest.TestCase):
         for right, width in fits:
             self.assertLessEqual(float(right), float(width) + 0.5, fits)
 
+    def test_next_ui_says_what_became_of_a_stopped_removals_saves(self) -> None:
+        """#6038: a removal was stopped while it deleted saves. The next start deletes the rest and the
+        library says so, also at 150 % text; with their backup gone it deletes nothing and names the
+        folder. Failing before: the folder stayed and nothing said so."""
+        head = "TEST00005-remove-20261225-120000"
+        rest = f"saves/.{head}/PSP/SAVEDATA/SAVE00/DATA.BIN"
+        gone = "backup 100 TEST00005-saves-20261225-120000-before-remove.zip"
+        for backup, says in (("no backup", "Its saves are now deleted, and there is no backup."),
+                             (gone, "Some of its saves were not deleted. They are in ")):
+            with self.subTest(backup=backup):
+                run = self.next_ui_run(
+                    "library", ("WAIT_MS=300",), wait_background=True, settings={"text_size": 150},
+                    width=960, height=540,
+                    config_files={f"../{rest}": "left",
+                                  "../saves/.nakagawa-save-delete": f"{head}\nfolder .{head}\n{backup}\n"})
+                notice = self.library_notices(run["stdout"])[-1]
+                self.assertIn("Nakagawa closed while it was removing ", notice)
+                self.assertIn(says, notice)
+                files = run["default_profile_files"]
+                assert isinstance(files, list)
+                self.assertEqual(any(name.endswith(rest) for name in files), backup == gone, files)
+                self.assertFalse(any(name.endswith("/.nakagawa-save-delete") for name in files), files)
+                fits = re.findall(r"^\[PLAYER_UI_TEST\] library_notice_fit frame=\d+ right=([0-9.]+) "
+                                  r"width=([0-9.]+)$", str(run["stdout"]), re.M)
+                self.assertTrue(fits, run["stdout"])
+                for right, width in fits:
+                    self.assertLessEqual(float(right), float(width) + 0.5, notice)
+
     def test_prepare_refuses_a_command_line_it_cannot_finish(self) -> None:
         """--prepare is a launcher's headless setup step (RecompLauncher's prepare): it needs a
         disc image, sets one game up and exits, so a second route on the same command line, a
@@ -5162,6 +5191,33 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn("The saves could not be backed up.", shown[-1])
         self.assertIn("TEST00005_SLOT", shown[-1])
 
+    UNREAD_SAVES, NO_SAVES = "Couldn't read all of this game's saves.", "No current saves found here."
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "this host has no named pipes")
+    def test_next_ui_saves_on_the_stick_that_cannot_be_read_are_not_missing(self) -> None:
+        """#5971: the same on a ready shared stick. Mutant: the stick's answer not passed to the page."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_SAVES, "WAIT_MS=300"), dedicated_data_root=True,
+            save_fixture={"nakagawa-saves.json": self.ready_stick_bring_in_fixture()["nakagawa-saves.json"],
+                          "Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/EMPTY.BIN": b""},
+            save_pipe="Memory Stick/PSP/SAVEDATA/TEST00005_SLOT/PIPE.BIN",
+            env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        texts = self.page_texts(run, "8")
+        self.assertIn(self.UNREAD_SAVES, texts[-1])
+        self.assertNotIn(self.NO_SAVES, " ".join(texts))
+
+    def test_next_ui_a_refused_saves_folder_is_not_empty(self) -> None:
+        """#5971: with the saves folder refused, the page doesn't know that there are none. Mutant: the
+        refusal not passed to the page."""
+        run = self.next_ui_run(
+            "library", (*self.OPEN_SAVES, "WAIT_MS=300"), dedicated_data_root=True,
+            save_fixture={".nakagawa-save-swap": b"TEST00005-backup-20261217-120000\n"},
+            env_extra={"NK_UI_TEST_PAGE_TEXT": "1"})
+        texts = self.page_texts(run, "8")
+        self.assertIn(self.UNREAD_SAVES, texts[-1])
+        self.assertIn("Couldn't recover your save", texts[-1])
+        self.assertNotIn(self.NO_SAVES, " ".join(texts))
+
     def test_next_ui_saves_say_when_the_stick_has_no_record(self) -> None:
         """#5943: with a shared stick but no nakagawa-saves.json, the Saves page names the folder
         the file goes in and does not say that there are no saves. Enter on the control it
@@ -5405,6 +5461,69 @@ class NativePlayerUiTests(unittest.TestCase):
             f"Memory Stick/{unit}/PARAM.SFO": b"shared metadata",
             f"Kept copies/TEST00005/{unit}/DATA.BIN": b"earlier kept",
         }
+
+    def test_next_ui_saves_page_says_how_full_the_stick_is(self) -> None:
+        """#5716: the real Saves page reads the stick's room when it opens and draws it, and with
+        little left the sentence for what limits it and the largest folder."""
+        unit = "PSP/SAVEDATA/TEST00005_SLOT"
+        fixture = self.ready_stick_bring_in_fixture()
+        mb, gb = 1 << 20, 1 << 30
+        largest = f"The largest folders on the stick: {unit} (64 KB)."
+        # Its two files take one 32 KB cluster each.
+        cases = {
+            "room": (2 * gb, 9 * gb, "2.0 GB", None),
+            "stick": (100 * mb, 9 * gb, "100.0 MB",
+                      "Only 99.9 MB is free on the shared Memory Stick. Games can't save when it is "
+                      "full. Delete folders on it that you no longer need."),
+            "drive": (2 * gb, 200 * mb, "2.0 GB",
+                      "Only 200.0 MB is free on the drive that holds the shared Memory Stick. Games "
+                      "can't save when it is full. Free up space on that drive."),
+        }
+        for name, (size, free, holds, low) in cases.items():
+            with self.subTest(name=name):
+                run = self.next_ui_run(
+                    "library",
+                    ("WAIT_MS=200", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN", "WAIT_MS=300"),
+                    dedicated_data_root=True, save_fixture=fixture,
+                    env_extra={"NK_UI_TEST_PAGE_TEXT": "1",
+                               "NK_UI_TEST_STICK_ROOM": f"{size},{free}"})
+                stdout = run["stdout"]
+                assert isinstance(stdout, str)
+                # Compared without spaces: a line can wrap inside a path.
+                page = "".join([line for line in stdout.splitlines()
+                                if line.startswith("[PLAYER_UI_TEST] page_text ")][-1].split())
+                usage = f"The shared Memory Stick holds 64 KB of {holds}, for all games together."
+                self.assertIn("".join(usage.split()), page)
+                if low is None:
+                    self.assertNotIn("isfreeon", page)
+                else:
+                    self.assertIn("".join(f"{low} {largest}".split()), page)
+
+    def test_the_saves_page_never_waits_for_the_sticks_room(self) -> None:
+        """#5716 with #6100: the walk of the whole stick is the last thing the page's worker does. The list and
+        Bring in are there meanwhile, the line comes when the walk ends, and leaving stops the walk.
+        Mutant: the room read when the page opens, on the window's own thread."""
+        def room(hold_ms: int, *events: str) -> tuple[list[str], dict[str, object]]:
+            run = self.next_ui_run(
+                "library", (*self.OPEN_SAVES, *events), dedicated_data_root=True,
+                save_fixture=self.ready_stick_bring_in_fixture(),
+                env_extra={"NK_UI_TEST_SAVES_ROOM_HOLD_MS": str(hold_ms), "NK_UI_TEST_PAGE_TEXT": "1",
+                           "NK_UI_TEST_STICK_ROOM": f"{2 << 30},{9 << 30}"})
+            return self.page_texts(run, "8"), run
+        line = "The shared Memory Stick holds 64 KB of 2.0 GB, for all games together."
+        texts, _ = room(1500, "WAIT_MS=900", "WAIT_MS=1200")
+        waiting = [text for text in texts if "BRING IN" in text and line not in text]
+        self.assertGreaterEqual(len(waiting), 2, "the page and Bring in are there during the walk")
+        self.assertNotIn(self.READING_SAVES, waiting[-1])
+        self.assertIn(line, texts[-1])
+
+        started = time.monotonic()
+        texts, run = room(60000, "WAIT_MS=300", "KEY_ESCAPE", "WAIT_MS=300")
+        self.assertLess(time.monotonic() - started, 40.0)
+        self.assertNotIn(line, " ".join(texts))
+        frames = run["frames"]
+        assert isinstance(frames, list)
+        self.assertNotEqual(int(frames[-1]["next_route"]), 8)
 
     def test_next_ui_bring_in_cancel_preserves_ready_stick(self) -> None:
         """The real Saves route offers Bring In and defaults its question to Cancel."""

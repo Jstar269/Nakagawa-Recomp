@@ -159,20 +159,26 @@ typedef struct {
 } PlayerUiOlderSavesJob;
 
 /* What the Saves page reads, on a worker: first its list (#6100), then the game's older folder, for a
-   save to bring in (#6085). */
+   save to bring in (#6085), and last how full the shared stick is, which walks all of it (#5716). */
 typedef struct {
     SDL_Thread *thread;
     SDL_AtomicInt done;
     SDL_AtomicInt cancel;
     SDL_AtomicInt listed; /* `page` is read, and the worker is done with it */
-    bool list, look;      /* what it was started for */
+    SDL_AtomicInt looked; /* the same of `offer` */
+    bool list, look, room; /* what it was started for */
     bool taken;           /* `page` went to the page */
+    bool look_taken;      /* and `offer` */
+    char disc_id[NK_MAX_DISC_ID_LEN];
     PlayerSavesPage page;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     SDL_AtomicInt asked;  /* it asked whether to go on: it is in the old folder */
     bool asked_reported;
 #endif
     PlayerBringInLook offer;
+    PlayerSavesWatch room_watch;
+    bool has_usage;
+    PlayerStickUsage usage;
 } PlayerUiSavesReadJob;
 
 /* The Saves page's Bring in, Back up, Restore or Add a save: the copy, on a worker. */
@@ -416,6 +422,7 @@ struct PlayerUiNk {
     bool saves_waiting_pick;            /* Add a save opened the folder picker */
     bool saves_listed;                  /* the page has a list; until then it says nothing of the saves */
     bool saves_list_due;                /* it is to be read (again); what is shown stays until then */
+    bool saves_room_due;                /* the same of the stick's room: not after a backup alone */
     bool saves_closing;                 /* the launcher closes: nothing is read any more */
     bool saves_has;
     bool saves_part_unread;
@@ -441,6 +448,8 @@ struct PlayerUiNk {
     size_t saves_units_more;
     char saves_units_note[NK_MAX_PATH + 320];
     bool saves_unsure;
+    char saves_stick_usage[128];
+    char saves_stick_low[PLAYER_STICK_LARGEST_CAP * (NK_MAX_PATH + 40u) + 256u];
     char saves_units_problem[NK_MAX_PATH * 2 + 128]; /* holds a whole recovery path */
     char saves_refused_text[PLAYER_UI_SAVES_UNIT_CAP][NK_SAVEDATA_EVENT_NAME_MAX]; /* #4850 */
     const char *saves_refused[PLAYER_UI_SAVES_UNIT_CAP];
@@ -3532,6 +3541,41 @@ static void player_ui_saves_look_keep(PlayerUiNk *player, const char *disc_id,
     }
 }
 
+/* The shared stick's room (#5716), in words; NULL when there is no such stick. */
+static void player_ui_saves_room_fill(PlayerUiNk *player, const PlayerStickUsage *usage) {
+    char used[24], size[24], room[24];
+    char *low = player->saves_stick_low;
+    const size_t cap = sizeof(player->saves_stick_low);
+    player->saves_stick_usage[0] = '\0';
+    low[0] = '\0';
+    if (!usage) return;
+    if (!usage->readable) {
+        (void)snprintf(player->saves_stick_usage, sizeof(player->saves_stick_usage), "%s",
+                       NK_UI_STR(REMOVE_SAVES_STICK_UNREADABLE));
+        return;
+    }
+    player_ui_saves_bytes(used, sizeof(used), usage->used);
+    player_ui_saves_bytes(size, sizeof(size), usage->size);
+    (void)snprintf(player->saves_stick_usage, sizeof(player->saves_stick_usage),
+                   NK_UI_STR(REMOVE_SAVES_STICK_USAGE_FORMAT), used, size);
+    if (!usage->low) return;
+    player_ui_saves_bytes(room, sizeof(room), usage->free_bytes);
+    player_saves_room_text(nk_platform_host_kind(),
+                           usage->drive_limits ? PLAYER_SAVES_TEXT_DRIVE_LOW
+                                              : PLAYER_SAVES_TEXT_STICK_LOW, room, low, cap);
+    for (size_t i = 0u; i < usage->largest_count; ++i) {
+        size_t at = strlen(low);
+        player_ui_saves_bytes(size, sizeof(size), usage->largest[i].bytes);
+        (void)snprintf(low + at, cap - at, NK_UI_STR(REMOVE_SAVES_STICK_LARGEST_ITEM_FORMAT),
+                       i == 0u ? NK_UI_STR(REMOVE_SAVES_STICK_LARGEST) : ", ",
+                       usage->largest[i].path, size);
+    }
+    if (usage->largest_count > 0u) {
+        size_t at = strlen(low);
+        (void)snprintf(low + at, cap - at, ".");
+    }
+}
+
 /* The backups of the page shown, in words. */
 static void player_ui_saves_rows_fill(PlayerUiNk *player) {
     static const char *const kinds[PLAYER_SAVE_BACKUP_KIND_COUNT] = {
@@ -3704,6 +3748,7 @@ static void player_ui_saves_list_forget(PlayerUiNk *player) {
     player->saves_unsure = false;
     player->saves_unit_count = player->saves_units_more = 0u;
     player->saves_units_note[0] = '\0';
+    player->saves_stick_usage[0] = player->saves_stick_low[0] = '\0';
     player->saves_units_problem[0] = '\0';
     player->saves_kept_count = player->saves_kept_more = 0u;
     player->saves_refused_count = player->saves_refused_more = 0u;
@@ -3838,7 +3883,7 @@ static void player_ui_android_op(PlayerUiNk *player, PlayerApp *app, int index, 
 }
 
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-/* A slow drive, once for each of the two. */
+/* A slow drive, once for each of the three. */
 static void player_ui_saves_read_hold(PlayerUiSavesReadJob *job, const char *name) {
     const char *hold = getenv(name);
     if (hold == NULL) return;
@@ -3882,6 +3927,14 @@ static int SDLCALL player_ui_saves_read_worker(void *userdata) {
         player_bring_in_look_run(&job->offer);
     } else if (job->look) {
         job->offer.found.result = NK_MEMSTICK_COLLISION_STOPPED;
+    }
+    SDL_SetAtomicInt(&job->looked, 1);
+    if (job->look) player_ui_wake();
+    if (job->room && !SDL_GetAtomicInt(&job->cancel)) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+        player_ui_saves_read_hold(job, "NK_UI_TEST_SAVES_ROOM_HOLD_MS");
+#endif
+        job->has_usage = player_app_stick_usage(&job->usage, &job->room_watch);
     }
     SDL_SetAtomicInt(&job->done, 1);
     player_ui_wake(); /* `job` may be gone by then */
@@ -3934,7 +3987,8 @@ static void player_ui_saves_read_start(PlayerUiNk *player, PlayerApp *app) {
     const bool blocked = player_app_saves_blocker(app, index) != NULL;
     const bool list = player->saves_list_due && !app->launch_pending;
     bool look = !player->saves_look_known && !blocked;
-    if (!list && !look) return;
+    const bool room = player->saves_room_due && !app->launch_pending;
+    if (!list && !look && !room) return;
     PlayerUiSavesReadJob *job = (PlayerUiSavesReadJob *)calloc(1, sizeof(*job));
     if (!job) return;
     if (list) {
@@ -3952,9 +4006,13 @@ static void player_ui_saves_read_start(PlayerUiNk *player, PlayerApp *app) {
     }
     job->offer.watch.step = player_ui_saves_read_step;
     job->offer.watch.context = job;
+    job->room_watch.step = player_ui_saves_read_step;
+    job->room_watch.context = job;
     job->list = list;
     job->look = look;
-    if (!list && !look) {
+    job->room = room;
+    (void)snprintf(job->disc_id, sizeof(job->disc_id), "%s", app->games[index].disc_id);
+    if (!list && !look && !room) {
         free(job);
         return;
     }
@@ -3966,20 +4024,36 @@ static void player_ui_saves_read_start(PlayerUiNk *player, PlayerApp *app) {
     }
 }
 
-/* The list is to be read: after the page opened, and after each thing done there. */
-static void player_ui_saves_list_read(PlayerUiNk *player, PlayerApp *app) {
-    player->saves_list_due = true;
-    player_ui_saves_read_start(player, app);
-    uint64_t wait = PLAYER_UI_SAVES_LIST_WAIT_MS;
+/* Takes the save to bring in, after the list, once the worker has looked for one. */
+static void player_ui_saves_look_take(PlayerUiNk *player, PlayerApp *app) {
+    PlayerUiSavesReadJob *job = player->saves_read_job;
+    const int index = player_ui_saves_page_game(player, app);
+    if (!job || !job->look || job->look_taken || !SDL_GetAtomicInt(&job->looked) ||
+        (job->list && !job->taken)) return;
+    job->look_taken = true;
+    if (index < 0 || strcmp(app->games[index].disc_id, job->disc_id) != 0 ||
+        job->offer.found.result == NK_MEMSTICK_COLLISION_STOPPED) return;
+    const NkUiId first = player_ui_saves_initial_focus(player);
+    player_ui_saves_look_keep(player, job->offer.disc_id, &job->offer.found);
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-    const char *longer = getenv("NK_UI_TEST_SAVES_LIST_WAIT_MS");
-    if (longer != NULL) wait = strtoul(longer, NULL, 10);
+    printf("[PLAYER_UI_TEST] saves_look found=%s\n", player->saves_look.offer.name);
 #endif
-    const uint64_t start = SDL_GetTicks();
-    while (player->saves_read_job && player->saves_read_job->list &&
-           !SDL_GetAtomicInt(&player->saves_read_job->listed) &&
-           SDL_GetTicks() - start < wait) SDL_Delay(1u);
-    player_ui_saves_list_take(player, app);
+    /* The offer takes the focus the page opened with, and none that was moved. */
+    if (player->saves_look.offer.name[0]) player_ui_saves_refocus(player, first);
+    player_ui_nk_request_present(player);
+}
+
+/* Takes the stick's room once the worker, which reads it last, is done. */
+static void player_ui_saves_room_take(PlayerUiNk *player, PlayerApp *app) {
+    PlayerUiSavesReadJob *job = player->saves_read_job;
+    const int index = player_ui_saves_page_game(player, app);
+    if (!job || !job->room || !SDL_GetAtomicInt(&job->done)) return;
+    job->room = false;
+    if (index < 0 || strcmp(app->games[index].disc_id, job->disc_id) != 0 ||
+        SDL_GetAtomicInt(&job->cancel)) return; /* it stays due */
+    player->saves_room_due = false;
+    player_ui_saves_room_fill(player, job->has_usage ? &job->usage : NULL);
+    player_ui_nk_request_present(player);
 }
 
 static void player_ui_saves_read_free(PlayerUiNk *player) {
@@ -3995,9 +4069,38 @@ static void player_ui_saves_read_stop(PlayerUiNk *player) {
     if (!job) return;
     SDL_SetAtomicInt(&job->cancel, 1);
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
-    printf("[PLAYER_UI_TEST] saves_look stopped\n");
+    if (!SDL_GetAtomicInt(&job->looked) || (job->list && !job->taken))
+        printf("[PLAYER_UI_TEST] saves_look stopped\n");
 #endif
     player_ui_saves_read_free(player);
+}
+
+/* The list is to be read: after the page opened, and after each thing done there. */
+static void player_ui_saves_list_read(PlayerUiNk *player, PlayerApp *app) {
+    PlayerUiSavesReadJob *running = player->saves_read_job;
+    /* The list doesn't wait for the rest of the stick: that is read again after it. */
+    if (running && SDL_GetAtomicInt(&running->looked) && (!running->list || running->taken)) {
+        player_ui_saves_look_take(player, app);
+        player_ui_saves_room_take(player, app);
+        player_ui_saves_read_stop(player);
+    }
+    player->saves_list_due = true;
+    player_ui_saves_read_start(player, app);
+    uint64_t wait = PLAYER_UI_SAVES_LIST_WAIT_MS;
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    const char *longer = getenv("NK_UI_TEST_SAVES_LIST_WAIT_MS");
+    if (longer != NULL) wait = strtoul(longer, NULL, 10);
+#endif
+    const uint64_t start = SDL_GetTicks();
+    while (player->saves_read_job && player->saves_read_job->list &&
+           !SDL_GetAtomicInt(&player->saves_read_job->listed) &&
+           SDL_GetTicks() - start < wait) SDL_Delay(1u);
+    /* On an ordinary drive the room is there with the first frame too, and no line moves later. */
+    while (player->saves_read_job && player->saves_read_job->room &&
+           !SDL_GetAtomicInt(&player->saves_read_job->done) &&
+           SDL_GetTicks() - start < PLAYER_UI_SAVES_LIST_WAIT_MS) SDL_Delay(1u);
+    player_ui_saves_list_take(player, app);
+    player_ui_saves_room_take(player, app);
 }
 
 void player_ui_nk_update_saves_look(PlayerUiNk *player, PlayerApp *app) {
@@ -4012,8 +4115,7 @@ void player_ui_nk_update_saves_look(PlayerUiNk *player, PlayerApp *app) {
     PlayerUiSavesReadJob *job = player->saves_read_job;
     if (job) {
         const int index = player_ui_saves_page_game(player, app);
-        const char *disc_id = job->list ? job->page.disc_id : job->offer.disc_id;
-        const bool page = index >= 0 && strcmp(app->games[index].disc_id, disc_id) == 0;
+        const bool page = index >= 0 && strcmp(app->games[index].disc_id, job->disc_id) == 0;
         if (!page) SDL_SetAtomicInt(&job->cancel, 1);
         player_ui_saves_list_take(player, app);
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
@@ -4022,20 +4124,12 @@ void player_ui_nk_update_saves_look(PlayerUiNk *player, PlayerApp *app) {
             printf("[PLAYER_UI_TEST] saves_look reading\n");
         }
 #endif
+        player_ui_saves_look_take(player, app);
+        player_ui_saves_room_take(player, app);
         if (!SDL_GetAtomicInt(&job->done) || (job->list && !job->taken)) return;
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
         if (!page) printf("[PLAYER_UI_TEST] saves_look left\n");
 #endif
-        if (page && job->look && job->offer.found.result != NK_MEMSTICK_COLLISION_STOPPED) {
-            const NkUiId first = player_ui_saves_initial_focus(player);
-            player_ui_saves_look_keep(player, job->offer.disc_id, &job->offer.found);
-#ifdef NK_PLAYER_UI_REGRESSION_TEST
-            printf("[PLAYER_UI_TEST] saves_look found=%s\n", player->saves_look.offer.name);
-#endif
-            /* The offer takes the focus the page opened with, and none that was moved. */
-            if (player->saves_look.offer.name[0]) player_ui_saves_refocus(player, first);
-            player_ui_nk_request_present(player);
-        }
         player_ui_saves_read_free(player);
     }
     player_ui_saves_read_start(player, app);
@@ -4048,6 +4142,7 @@ static void player_ui_open_saves(PlayerUiNk *player, PlayerApp *app) {
     player_ui_saves_status(player, PLAYER_UI_NOTE_NEUTRAL, "");
     player_ui_saves_look_forget(player);
     player_ui_saves_list_forget(player);
+    player->saves_room_due = true;
     player->saves_focus = player_ui_saves_working(player, app)
         ? PLAYER_UI_ID_SAVES_CANCEL : player_ui_saves_initial_focus(player);
     player_ui_saves_list_read(player, app);
@@ -4313,6 +4408,7 @@ static void player_ui_bring_in_show(PlayerUiNk *player, PlayerApp *app,
         player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
         if (work->next.result != NK_MEMSTICK_COLLISION_STOPPED)
             player_ui_saves_look_keep(player, work->disc_id, &work->next);
+        if (result != NK_MEMSTICK_COLLISION_STOPPED) player->saves_room_due = true;
         player_ui_saves_list_read(player, app);
         player->saves_focus = player_ui_saves_initial_focus(player);
         player_ui_saves_status(player, kind, text);
@@ -4336,10 +4432,8 @@ static void player_ui_saves_done_line(const PlayerSavesWork *work, const char *n
     size_t used;
     if (work->job == PLAYER_SAVES_JOB_BACK_UP) {
         (void)snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_BACKUP_SUCCESS),
-                       list ? NK_UI_STR(ADAPTER_SAVES_BACKUP_IN_LIST) : "");
-        return;
-    }
-    if (work->job == PLAYER_SAVES_JOB_RESTORE) {
+                       list ? NK_UI_STR(ADAPTER_SAVES_BACKUP_IN_LIST) : "", more);
+    } else if (work->job == PLAYER_SAVES_JOB_RESTORE) {
         (void)snprintf(out, size, NK_UI_STR(ADAPTER_SAVES_RESTORE_RESULT), name,
                        work->kept[0] == '\0' ? ""
                        : on_stick            ? NK_UI_STR(ADAPTER_SAVES_RESTORE_KEPT_COPIES)
@@ -4384,8 +4478,10 @@ static void player_ui_saves_work_show(PlayerUiNk *player, PlayerApp *app,
                                                                 : PLAYER_UI_ID_SAVES_BACK_UP;
         player->saves_first = 0u;
         /* The stick's saves are others now; a backup changed none, and nor did work that stopped. */
-        if (work->job != PLAYER_SAVES_JOB_BACK_UP && result != PLAYER_SAVES_STOPPED)
+        if (work->job != PLAYER_SAVES_JOB_BACK_UP && result != PLAYER_SAVES_STOPPED) {
             player_ui_saves_look_forget(player);
+            player->saves_room_due = true;
+        }
         player_ui_saves_list_read(player, app);
     }
     if (result == PLAYER_SAVES_STOPPED) {
@@ -4417,7 +4513,6 @@ static void player_ui_saves_work_show(PlayerUiNk *player, PlayerApp *app,
         }
         return;
     } else {
-        if (work->job == PLAYER_SAVES_JOB_BACK_UP) kind = PLAYER_UI_NOTE_DONE;
         player_ui_saves_done_line(work, name, on_stick, true, text, sizeof(text));
         player_ui_saves_done_line(work, name, on_stick, false, now, sizeof(now));
     }
@@ -4599,6 +4694,7 @@ static void player_ui_saves_set_aside(PlayerUiNk *player, PlayerApp *app, int in
     const PlayerSavesResult result = player_app_set_save_aside(
         app, index, player->saves_ask_name, stamp, NULL, 0u, error, sizeof(error));
     player_ui_saves_look_forget(player);
+    player->saves_room_due = true;
     player_ui_saves_list_read(player, app);
     player->saves_focus = player_ui_saves_initial_focus(player);
     if (result == PLAYER_SAVES_DONE) {
@@ -7919,6 +8015,7 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             if (blocked != NULL) player->saves_ask = PLAYER_UI_SAVES_ASK_NONE;
             else if (player->saves_read_blocked && !player->saves_list_due) {
                 player->saves_read_blocked = false; /* the game can have changed the saves */
+                player->saves_room_due = true;
                 player_ui_saves_list_read(player, app);
             }
             if (player->saves_focus != 0u) {
@@ -7959,6 +8056,8 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 model.unit_count = player->saves_unit_count;
                 model.units_more = player->saves_units_more;
                 model.units_note = player->saves_units_note;
+                model.stick_usage = player->saves_stick_usage;
+                model.stick_low = player->saves_stick_low;
             }
             model.refused = player->saves_refused;
             model.refused_count = player->saves_refused_count;

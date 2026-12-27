@@ -690,7 +690,10 @@ aside and straight back, by a rename that a full drive has room for too. When on
 file in it open or the drive has no room even for the rename, nothing is removed and the error card names it. The saves
 themselves go last, together or not at all. One opened since the try sends them all back: they and the game stay, and
 the card says that what Nakagawa made for the game is already deleted. When Nakagawa or the PC stops while a save is on
-its way, the next start puts it back. If a
+its way, the next start puts it back. When it stops while they are deleted, the next start deletes the rest, only
+those the removal named and only with the backup it made still there and whole, and the library says once that they are
+deleted and that the backup is on the Saves page, or that there is none (#6038). With anything unclear, another image
+with the same disc ID included, it deletes nothing and names the folder, or the saves folder when it can't tell which. The game stays in the library either way. If a
 save can't go back, or can't be deleted once it is aside, the error card names the folder it is in (the first six,
 or fewer when their paths are very long, then "and *N* more"; the developer log has them all), and no later removal deletes that folder. A backup that finds the saves gone since the removal looked at them stops it too, and
 nothing is removed (#4946). A game with nothing
@@ -724,7 +727,8 @@ SAVES on the title page opens a flow card, 640 px wide, over it (#1883). The eye
 from a folder you pick." One row of buttons follows, wrapping at a larger text size: BACK UP SAVES (`PRIMARY`, off
 with no saves), ADD A SAVE, OPEN SAVE FOLDER on desktop and BACK. Android keeps saves in app-private
 storage, so it omits OPEN SAVE FOLDER. Pressing Right from ADD A SAVE goes straight to BACK. A `BODY_S` line
-under them says what the last action did, in `ready` when it worked. A `LABEL_S` `muted` line counts the backups
+under them says what the last action did, in `ready` when it worked, or in `warning` when a backup left out a
+`PSP/GAME` folder that was too big for it, which the line names (#5625). A `LABEL_S` `muted` line counts the backups
 ("BACKUPS 1-4 OF 9, NEWEST FIRST", or NO BACKUPS YET), then a box lists four at a time, each row its date and time in
 `paper`, what made it (Backed up, Before a restore, Before adding a save, Before a removal, Before play) and its size in `DATA`
 `muted`, and a small RESTORE button that is never the default focus. NEWER and OLDER under the box turn the page.
@@ -773,7 +777,15 @@ runs." The save folder is `<saves>/<DISC_ID>`, the game's Memory Stick; backups 
 `-before-add`, `-before-remove` or the `-before-launch` ending for a backup taken before Play. Settings > Game controls
 the number of Before play backups to keep (five by default, Off disables them). After verifying
 a new backup or finding that the save is unchanged, the player prunes older Before play
-backups above the limit. Backups stay on this device. Prompt bar: MOVE, SELECT, BACK.
+backups above the limit. When that backup fails, or leaves out a homebrew program's folder that is too big for it, the
+library names the game and why, or the folder, until a backup of that game works. Backups stay on this device.
+Prompt bar: MOVE, SELECT, BACK.
+
+With a ready shared Memory Stick, a `BODY_S` `muted` line says how much of it is used, for all games together, and
+with less than 512 MB left a `warning` line says so and names its three largest folders (#5716). That walks the whole
+stick, so the worker that reads the card's list does it last. The lines appear when it is done, and nothing on the
+card waits for them.
+On Android the stick is in app-private storage, so these messages leave out each step that needs its folders.
 
 With a ready shared Memory Stick (#2744), the title's Saves card offers BRING IN for a
 new or changed save found in that title's legacy folder. The question names the whole
