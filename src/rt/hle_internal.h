@@ -403,6 +403,10 @@ typedef struct {
     uint8_t videoStreamDim[128][2], audioStreamChannels[128];
     uint32_t audioChannels, audioFrequency;
     uint32_t videoCodec, videoStreamNum, audioCodec, audioStreamNum, playMode, playSpeed;
+    /* Since the play mode was set: updates, pictures handed out, and how many of those were new
+     * (psmf_mode_picture_due).  againPixels is the last new one, rows packed, to hand out again. */
+    uint64_t modeUpdates, modePictures, modeAdvances;
+    uint8_t *againPixels; uint32_t againWidth, againHeight, againBpp; int againPixelMode;
     uint32_t pixelMode, loopStatus, warmup, breakRequested, stoppedAfterStart; int64_t currentPts, durationPts, presentationBase;
     SrPsmfProducer *producer;
     struct { uint32_t lba, size; } source;
@@ -1229,7 +1233,6 @@ uint32_t sreg_ordered(int parent, int *out);
 int sreg_find_path(const char *path);
 void flash0_font_sources(Flash0Sources *out);
 void sreg_build_font_registry(void);
-int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out);
 /* Record a savedata gameName in the saves claims record SR_SAVES_CLAIMS names (hle_data.c). */
 void sr_saves_claims_game_name(const char *game_name);
 char *sreg_overlay_path(void);
@@ -1464,6 +1467,7 @@ extern DirFd s_dirfds[64];
 extern int64_t s_closed_res[64];
 extern IoAsyncState s_closed_async_state[64];
 extern uint64_t s_io_dispatch_epoch;
+extern uint32_t s_io_async_pending;   /* descriptors whose async.state is IO_ASYNC_PENDING */
 extern uint64_t s_io_async_sequence;
 extern IoCwd s_io_cwds[64];
 IoCwd *io_cwd_find(uint32_t thread_uid, int create);
@@ -1496,6 +1500,14 @@ extern int s_data_archive_mode;
 extern atomic_int s_data_state;
 char *data_loose_path_alloc(const char *root_utf8, const char *key);
 int data_loose_file_open(const char *key, FILE **file_out, uint32_t *size_out);
+/* Why data_indexed_file_open refused a file (`refused_out`); 0 when it did not. */
+enum {
+    SR_DATA_REFUSED_FILE = 1, /* not a file of its root that the guest may read; stderr says why */
+    SR_DATA_REFUSED_SIZE = 2  /* its size could not be read or is above the guest limit */
+};
+int data_indexed_file_open(const SrAssetIndexEntry *entry, FILE **file_out, uint32_t *size_out,
+                           int *refused_out);
+void data_indexed_refusal_log(const char *path, int refused);
 char *data_normalize_guest_key(const char *guest_path, int *wanted_variant);
 const SrAssetIndexEntry *host_data_lookup(const char *guest_path);
 int io_path_equals_ci(const char *path, const char *expected);
@@ -1896,6 +1908,7 @@ static inline void hle_fd_release(Fd *f, int preserve_std_kind) {
     if (f->pgd) sr_pgd_free(f->pgd);
     free(f->truncated_bytes);
     if (f->host) fclose(f->host);
+    if (f->async.state == IO_ASYNC_PENDING) s_io_async_pending--;
     memset(f, 0, sizeof(*f));
     if (preserve_std_kind && kind == FD_KIND_STD) {
         f->kind = FD_KIND_STD;
