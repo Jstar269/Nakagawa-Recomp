@@ -144,7 +144,8 @@ swaps, cables) are the person's, never simulated or assumed. The device writes a
 Only the maintainer's admission adds or removes a public path; you cannot add a provenance entry. For each new file, say
 that you wrote it (with which AI tool, if any), or give its source project, exact upstream revision and
 GPL-3.0-or-later compatible licence. **Trusted provenance attestation** stays red until admission, which is expected. A
-new test the [test-file class rule](CONTRIBUTING.md#new-test-files) covers needs no admission. Before adding or removing
+new test the [test-file class rule](CONTRIBUTING.md#new-test-files) covers needs no admission, nor does a new page the
+[documentation class rule](CONTRIBUTING.md#new-documentation-pages) covers. Before adding or removing
 a path, or changing a byte-identical import, read
 [admission](CONTRIBUTING.md#what-admission-means-for-your-pull-request) and
 [byte-identical rows](docs/PUBLICATION_READINESS.md#byte-identical-manifest-rows).
