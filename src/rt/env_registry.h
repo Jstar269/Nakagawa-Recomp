@@ -34,6 +34,7 @@
     X("NK_ANDROID_LOG_FILE", "path", "unset (logcat only)", "core/nk_platform_posix.c", "Android only: file the host appends each stdout and stderr line to, beside logcat.") \
     X("NK_ANDROID_PACKAGE_INBOX", "path", "unset (set by the Android launcher)", "core/nk_platform_posix.c", "Arm64 Android only: the app-specific external inbox for PC-built packages and title input identities.") \
     X("NK_INPUT_PROFILE", "path", "unset: SR_INPUT_PROFILE, then input_profile.json in the config folder", "core/nk_input_profile.c", "Input profile the runtime loads; the launcher sets it to a disc's own mapping.") \
+    X("NK_TEST_VRAMDUMP_LOG", "path", "unset (the self-test sets it for its child)", "hle_thread_selftest.c", "Test only: file the VRAM dump self-test's child (--vramdump-present-child) sends its standard error to.") \
     X("NK_VIDEOREC_FAKE_FFMPEG", "string", "unset (the self-test sets it per case)", "videorec_selftest.c", "How the videorec self-test, run as a fake FFmpeg, ends: enc= and mux= each ok, slow:MS, fail, dead or crash.") \
     X("NK_VIDEOREC_FAKE_STALLS", "path", "unset (the self-test and the display smoke set it)", "videorec_selftest.c", "Test only: file the stalling fake FFmpeg (the videorec self-test) writes its stall count, the stalls that held the recorder and their time to.") \
     X("PATH", "system", "set by the host", "videorec.c", "Searched, absolute entries only, for the FFmpeg executable a recording encodes with.") \
@@ -94,6 +95,7 @@
     X("SR_EXPECT_DATA_FILE_COUNT", "number", "unset", "hle_thread_selftest.c", "Expected data-file count the title-config self-test compares with sr_title_config_expected_data_file_count().") \
     X("SR_EXPECT_HLE_DIAGNOSTICS", "string", "unset", "hle_thread_selftest.c", "Expected HLE diagnostics state that the title-config self-test compares against.") \
     X("SR_EXPERIMENTAL_60HZ", "string", "unset (the stock 30 Hz game logic)", "ace.c", "Exactly 1 runs an enhancement-package build's 60 FPS game logic (read by the code tools/codegen.py generates for that build); a Lite build fixes it to 0.") \
+    X("SR_FAST_FORWARD_SPEED", "number", "3", "sched.c", "How many times normal speed fast forward runs at in an Enhanced or Ace run, 2 to 8; a number outside that takes the nearest.") \
     X("SR_FBDIAG", "flag-presence", "off", "hle_display.c", "Prints a FRAMEBUF MISMATCH warning when the presented buffer differs from the GE draw target.") \
     X("SR_FBDUMP", "number", "off", "ge.c,hle_display.c", "Frame count (vcount) from which a framebuffer dump is captured; also enables the GE list snapshot.") \
     X("SR_FBSNAP", "number", "0 (off)", "debug.h,ge.c,hle_display.c", "Takes periodic framebuffer snapshots; a value below 2 selects 40 snapshots, otherwise the value is the snapshot count.") \
@@ -111,7 +113,7 @@
     X("SR_FPS_CAP", "number", "native scanout rate (also for empty or 'native')", "gui.c", "Caps presented frames per second; values above 240 clamp to 240, 0 is accepted, invalid text uses native.") \
     X("SR_FSDIR", "path", "fs", "hle_host.c,hle_io.c,hle_thread_selftest.c", "Legacy flat Memory Stick folder; an ms0: read-open miss imports a file found there into memstick, and self-tests save and restore it.") \
     X("SR_FULLSCREEN", "flag-nonzero", "off (windowed)", "gpu_sdl3vk/sdl3vk.c", "When nonzero, the presenter asks SDL for desktop fullscreen before creating the Vulkan surface. Android is always fullscreen (immersive), whatever the value.") \
-    X("SR_GAME_TITLE", "string", "unset (default window caption)", "driver.c,gui.c", "Title text for the window caption and pause overlay, sanitized before use; set by the launcher.") \
+    X("SR_GAME_TITLE", "string", "unset (default window caption)", "recomp.h", "Title text for the window caption and pause overlay, sanitized before use; set by the launcher.") \
     X("SR_GEDUMP", "flag-presence", "off", "ge.c,hle.c", "Enables GE display list dump logging and framebuffer snapshots.") \
     X("SR_GELOG", "flag-presence", "off", "debug.h,ge.c,hle.c,hle_ge.c", "Enables GE command-list logging, including a message when a GE stall address is reached.") \
     X("SR_GEMAT", "flag-presence", "off", "ge.c", "When set, prints the world and view matrices of the first 16 primitives to stderr.") \

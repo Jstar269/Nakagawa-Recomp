@@ -8171,19 +8171,19 @@ class NativePlayerUiTests(unittest.TestCase):
     # Settings > Enhanced as the page shows it: each tab's name on the strip and the parts on
     # it from the top (PlayerEnhancedPart numbers), with each part's settings key.
     ENHANCED_GROUPS = (
-        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1, 23, 24)),
+        ("Picture", (0, 4, 9, 15, 12, 13, 14, 19, 20, 21, 1, 24, 25)),
         ("Motion", (5,)),
         ("Sound", (6, 18)),
         ("Controls", (10,)),
         ("On-screen", (2, 3)),
-        ("Advanced", (7, 8, 11, 16, 17)),
+        ("Advanced", (7, 8, 11, 16, 17, 23)),
     )
     ENHANCED_TABS = ("enhanced_picture", "enhanced_motion", "enhanced_sound",
                      "enhanced_controls", "enhanced_on_screen", "enhanced_advanced")
     ENHANCED_PART_KEYS = ("af", "text", "readout", "notice", "wide", "smooth", "sas", "tess",
                           "cull", "upscale", "stick", "load", "twin", "ssaa", "mips", "texpack",
-                          "pad", "shadow", "peak", "texscale", "smart2d", "depth", "wideshape", "glyphs",
-                          "movie")
+                          "pad", "shadow", "peak", "texscale", "smart2d", "depth", "wideshape", "ffspeed",
+                          "glyphs", "movie")
     # Shown only while Widescreen is on (test_next_ui_enhanced_wide_picture_shape_row_only_when_wide_on).
     ENHANCED_HIDDEN_PARTS = (22,)
     OPEN_ENHANCED = ("WAIT_MS=100",) + ("KEY_DOWN",) * 4 + ("KEY_RETURN", "WAIT_MS=150")
@@ -8256,7 +8256,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 "Sound:sas,peak",
                 "Controls:stick",
                 "On-screen:readout,notice",
-                "Advanced:tess,cull,load,pad,shadow",
+                "Advanced:tess,cull,load,pad,shadow,ffspeed",
             ],
             "every part is under the tab that names it on the strip, in the order shown",
         )
@@ -8267,6 +8267,7 @@ class NativePlayerUiTests(unittest.TestCase):
             "the table the walks use is that order")
         flattened = [part for _, parts in self.ENHANCED_GROUPS for part in parts]
         self.assertEqual(len(flattened), len(set(flattened)), "a part is assigned once")
+        # Picture shape is on the page only while Widescreen is on (the test below).
         self.assertEqual(set(flattened),
                          set(range(len(self.ENHANCED_PART_KEYS))) - set(self.ENHANCED_HIDDEN_PARTS),
                          "the table covers every part")
@@ -8365,7 +8366,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 "movie": "off",
                 "smooth": "off",
                 "sas": "off", "peak": "off", "stick": "off", "tess": "off",
-                "cull": "off", "load": "off", "pad": "off", "shadow": "off",
+                "cull": "off", "load": "off", "pad": "off", "shadow": "off", "ffspeed": "3",
                 "readout": "off", "notice": "off",
             },
         }

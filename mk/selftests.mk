@@ -1021,10 +1021,10 @@ hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST
 hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
 hle-dialog-render-selftest: hle-dialog-render-selftest-build
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for case in scrim-only no-glyphs partial-glyphs recover success terminal-present terminal-submit; do \
+	@for case in scrim-only no-glyphs partial-glyphs recover success touch terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
 	done
-	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-truncated msg-success msg-still-picture; do \
+	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-next msg-success msg-still-picture; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
 	done; exit $$status
 
@@ -1705,6 +1705,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-scale-offset
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale-offset
+	$(GPU_COHERENCE_RUN) --scale 2 --case tile-texture-read-box
+	$(GPU_COHERENCE_RUN) --scale 4 --case tile-texture-read-box
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-palette

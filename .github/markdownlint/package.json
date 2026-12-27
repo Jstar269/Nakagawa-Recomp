@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "description": "markdownlint-cli2 for CI, the dev container and contrib-check. Install it with npm ci.",
+  "dependencies": {
+    "markdownlint-cli2": "0.25.0"
+  },
+  "overrides": {
+    "katex": "0.19.1"
+  }
+}

@@ -30,9 +30,9 @@ directory. They contain no retail or private bytes.
 
 From the repository root, with `psp-config`, `psp-gcc`, `psp-prxgen`, and
 `pack-pbp` on `PATH` (the committed bytes came from the PSPDEV distribution
-pinned by `assets/upstream/pspdev.lock.json`: release `v20261101`, official
-`pspdev-ubuntu-latest-x86_64.tar.gz` release asset, installed into a WSL Ubuntu
-`/usr/local/pspdev`, `psp-gcc (GCC) 15.2.0`):
+pinned by `assets/upstream/pspdev.lock.json`: release `v20261203`, official
+`pspdev-ubuntu-latest-x86_64.tar.gz` release asset, verified in a temporary WSL Ubuntu
+prefix, `psp-gcc (GCC) 15.2.0`):
 
 ```bash
 out="$(mktemp -d)"
@@ -60,15 +60,14 @@ as in hosted CI). The rebuild is a make of its own: it drops the calling make's
 The rebuild-and-compare is authoritative only for the pinned distribution.
 The gate first verifies that the installed PSPDEV tool binaries match
 the identities `assets/upstream/pspdev.lock.json` records for release
-`v20261101` and the `pspdev-ubuntu-latest-x86_64.tar.gz` release asset; a
+`v20261203` and the `pspdev-ubuntu-latest-x86_64.tar.gz` release asset; a
 PSPDEV from a different asset class (for example the Debian archives) ships
 different tool binaries and produces different fixture bytes, so the gate fails
 closed naming the pin instead of reporting drift from an unauthoritative
-toolchain. That check covers the four build tools only, and they are not unique
-to one release: `v20261001` ships the same `psp-config`, `psp-gcc`,
-`psp-prxgen`, and `pack-pbp` bytes as `v20261101` but different SDK libraries,
-so a `v20261001` installation passes the identity check and then fails the
-rebuild as byte drift.
+toolchain. The check covers four build tools. For the previous `v20261101` pin,
+`v20261001` shared the same `psp-config`, `psp-gcc`, `psp-prxgen`, and `pack-pbp`
+bytes. It passed that identity check and failed the rebuild because its SDK
+libraries differed.
 
 The `v20261001` rebuild changed both generated outputs, so only
 `prebuilt/SHA256SUMS` was refreshed; the generated PBP and PRX remain ignored.
@@ -90,3 +89,8 @@ shrinks from 0x154 to 0x100 bytes, `__swhatbuf_r` grows from 0xbc to 0xdc and
 `profile_zero_guest.prx`, and the `EBOOT.PBP` that contains it, change. The 11
 PSPSDK archives named on the link line were also rebuilt, but their members are
 byte-identical except one `libpspdebug.a` object.
+
+The `v20261203` Ubuntu rebuild changed both generated outputs. The committed
+`prebuilt/SHA256SUMS` records the new PBP and PRX digests. The PRX entry
+moved from offset `0xec` to `0x150`, so both manifests record the new entry
+and fallback entry at their respective load bases.

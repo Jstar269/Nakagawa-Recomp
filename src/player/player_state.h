@@ -420,6 +420,10 @@ typedef enum {
                                   (follow the window), 1 = 16:9, 2 = 21:9, 3 = 32:9. Shown only when
                                   Widescreen is on; the line carries wideshape=<shape> after smart2d,
                                   before cull, only when Widescreen is on and a fixed shape is chosen */
+    PLAYER_PART_FF_SPEED,      /* fast forward's speed (#2579, contract 10.15): 0 the default 3x, else
+                                  2, 4, 5, 6 or 8. Host presentation speed only; it reaches the runtime
+                                  as SR_FAST_FORWARD_SPEED (NkRuntimeConfig.fast_forward_speed), not in
+                                  the SR_ACE line */
     PLAYER_PART_GLYPHS,        /* sharp game text (#2110, sections 10.13 and 11.3.5): 0 off, 1 on. The
                                   GE rebuilds small 1:1 text sprites at the render scale. Guest-visible;
                                   off in a fresh file and in every preset. Appended; the line carries
@@ -2951,6 +2955,8 @@ int player_play_present_upscale(const PlayerPlayResolved *play);
  * SR_MOVIE_UPSCALE): the Sharper movies part's NK_MOVIE_UPSCALE_* for Enhanced or Ace, else
  * NK_MOVIE_UPSCALE_OFF. The launcher still exports off for an authentic session (#2111). */
 int player_play_movie_upscale(const PlayerPlayResolved *play);
+/* The fast-forward speed a resolution asks for (NkRuntimeConfig.fast_forward_speed): 2 to 8. */
+int player_play_fast_forward_speed(const PlayerPlayResolved *play);
 /* A launch's play mode into its runtime configuration: the title's resolution (with Ace's 60 FPS
  * logic when its package is the build, and off for the acceptance checkpoint), its SR_ACE line in
  * ace_spec ("off" when it does not fit), its present_upscale and its movie_upscale. *out, when not NULL, receives

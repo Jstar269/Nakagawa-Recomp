@@ -258,6 +258,46 @@ def _function_body(source: str, head: str) -> str:
     return source[start:source.index("\n}\n", start) + 3]
 
 
+#: gui.c's GDI window functions, run hidden and read back (test_gdi_window_shows_the_whole_title).
+_GDI_CAPTION_HARNESS = r'''
+#include "recomp.h"
+#include <windows.h>
+#include <wchar.h>
+static void gui_render_notice_dismiss(void) {}
+@FUNCTIONS@
+static int check(const char *title, const wchar_t *want) {
+    wchar_t got[256] = L"";
+    HWND window = gdi_window_create(title, WS_OVERLAPPEDWINDOW, 0, 0, 200, 100);
+    if (!window) {
+        printf("no window: Win32 error %lu\n", (unsigned long)GetLastError());
+        return 1;
+    }
+    GetWindowTextW(window, got, 256);
+    int failed = !IsWindowUnicode(window) || wcscmp(got, want) != 0;
+    if (failed) {
+        printf("unicode %d, caption in UTF-16:", IsWindowUnicode(window) != 0);
+        for (const wchar_t *p = got; *p; p++) printf(" %04x", (unsigned)*p);
+        printf("\n");
+    }
+    DestroyWindow(window);
+    return failed;
+}
+int main(void) {
+    DWORD error = gdi_window_class_register();
+    if (error) {
+        printf("no class: Win32 error %lu\n", (unsigned long)error);
+        return 1;
+    }
+    int failed = gdi_window_class_register() != 0;   /* a second gui_init finds the class there */
+    failed += check("Ast\xc3\xa9rix", L"Ast\x00e9" L"rix");
+    failed += check("\xe3\x83\xa2\xe3\x83\xb3 3rd", L"\x30e2\x30f3 3rd");
+    failed += check(NULL, L"Nakagawa Recomp");
+    failed += check("Ast\xe9rix", L"Nakagawa Recomp");
+    return failed != 0;
+}
+'''
+
+
 class HarnessExitContractTests(unittest.TestCase):
     """The gate's contract for one native harness run (#3862).
 
@@ -899,17 +939,52 @@ class NativeHostExitSourceTests(unittest.TestCase):
         display-smoke-quit checks the visibility of the window a real run made."""
         gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
         init = _function_body(gui, "void gui_init(const char *title) {")
-        gdi = init[init.index("#ifdef _WIN32\n    WNDCLASSA wc = {0};"):init.index("if (!s_hwnd) {")]
+        gdi = init[init.index("const DWORD class_error = gdi_window_class_register();"):init.index("if (!s_hwnd) {")]
         sdl = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "sdl3vk.c").read_text(encoding="utf-8")
         rule = 'hidden_env && hidden_env[0] && strcmp(hidden_env, "0") != 0'
         self.assertIn(f"s_window_hidden = {rule};", sdl, "the SDL3/Vulkan presenter's reading moved")
         self.assertIn('const char *hidden_env = getenv("SR_WINDOW_HIDDEN");', gdi)
         self.assertIn(f"const bool window_hidden = {rule};", gdi)
-        create = gdi[gdi.index("s_hwnd = CreateWindowA("):]
+        create = gdi[gdi.index("s_hwnd = gdi_window_create(title,"):]
         self.assertIn("WS_OVERLAPPEDWINDOW | (window_hidden ? 0 : WS_VISIBLE)", create)
         self.assertNotIn("WS_OVERLAPPEDWINDOW | WS_VISIBLE", gui, "a GDI window is always shown")
         for call in ("ShowWindow(", "SetWindowPos(", "AnimateWindow("):
             self.assertNotIn(call, gui, f"{call} could show a window made hidden")
+
+    def test_gdi_window_uses_no_ansi_window_function(self) -> None:
+        """#5636: gui_init's title is UTF-8. One ANSI call among the class, the window, its default
+        procedure and the message pump makes Windows read it in the PC's code page, so the GDI
+        window shows other letters for an accented or Japanese title."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        ansi = re.compile(r"\b(?:RegisterClass(?:Ex)?|CreateWindow(?:Ex)?|DefWindowProc|SetWindowText|"
+                          r"PeekMessage|GetMessage|DispatchMessage)A?\s*\(|\bWNDCLASS(?:EX)?A?\b")
+        self.assertEqual(ansi.findall(gui), [])
+        for call in ("RegisterClassW(", "CreateWindowW(", "DefWindowProcW(", "PeekMessageW(",
+                     "DispatchMessageW("):
+            self.assertEqual(gui.count(call), 1, call)
+
+    @unittest.skipUnless(_WINDOWS, "WINDOWS_ONLY: the GDI window is a Win32 one")
+    def test_gdi_window_shows_the_whole_title(self) -> None:
+        """#5636: gui.c's own class, procedure and creation make a hidden window whose caption is
+        read back as UTF-16: accented and Japanese letters whole on any code page, and the plain
+        name for no title or one that is not UTF-8."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        functions = "\n".join(_function_body(gui, head) for head in (
+            "static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {",
+            "static DWORD gdi_window_class_register(void) {",
+            "static HWND gdi_window_create(const char *title, DWORD style, int x, int y, int w, int h) {"))
+        tmp = self.enterContext(scratch_dir.TemporaryDirectory(prefix="nk_backend_gdi_caption_"))
+        source, exe = Path(tmp) / "gdi_caption.c", Path(tmp) / "gdi_caption.exe"
+        source.write_text(_GDI_CAPTION_HARNESS.replace("@FUNCTIONS@", functions), encoding="utf-8")
+        cc = shutil.which("gcc") or shutil.which("cc")
+        if cc is None:
+            self.skipTest("TOOLCHAIN_MISSING: no C compiler")
+        build = subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "src" / "rt"),
+                                str(source), "-o", str(exe), "-luser32", "-lgdi32"],
+                               capture_output=True, text=True)
+        self.assertEqual(build.returncode, 0, build.stderr)
+        run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_a_launch_that_needs_a_window_stops_when_none_opens(self) -> None:
         """#5083: gui_init is outside every native harness, so its wiring is pinned here (the
@@ -947,7 +1022,7 @@ class NativeHostExitSourceTests(unittest.TestCase):
     def test_presenter_claims_and_choices_match_what_happened(self) -> None:
         """Three presenter paths no native harness reaches (gui.c's gui_init, pause overlay and
         release are outside gui-present-selftest), pinned in the source (audit 2026-11-17).
-        A GDI window that CreateWindowA could not make is refused, not reported ready: s_on stays
+        A GDI window that CreateWindowW could not make is refused, not reported ready: s_on stays
         0 and the boot event is window_unavailable, as on a host without GDI. A choice the overlay
         host made on a frame it then could not draw is still carried out (overlay_host.h: *action
         is the person's choice this frame), so Resume or Quit is never lost. The presenter's
@@ -955,14 +1030,17 @@ class NativeHostExitSourceTests(unittest.TestCase):
         shuts down."""
         gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
         init = _function_body(gui, "void gui_init(const char *title) {")
-        gdi = init[init.index("s_hwnd = CreateWindowA("):]
+        gdi = init[init.index("s_hwnd = gdi_window_create(title,"):]
         refusal = gdi.index("if (!s_hwnd) {")
         self.assertLess(refusal, gdi.index("s_on = 1;"),
                         "a GDI window that was never made is claimed (s_on = 1)")
         block = gdi[refusal:gdi.index("return;", refusal)]
         self.assertIn("s_on = 0;", block)
         self.assertIn('sr_gui_boot_event("BOOT_EVENT phase=window_unavailable backend=gdi");', block)
-        self.assertNotIn("    RegisterClassA(&wc);\n", init, "the window class result is ignored")
+        register = _function_body(gui, "static DWORD gdi_window_class_register(void) {")
+        self.assertIn("DWORD error = RegisterClassW(&wc) ? 0u : GetLastError();", register,
+                      "the window class result is ignored")
+        self.assertIn("const DWORD class_error = gdi_window_class_register();", init)
 
         compose = _function_body(gui, "static int gui_pause_compose(int w, int h, int rgba) {")
         draw = compose.index("nk_overlay_host_draw(")

@@ -35,7 +35,7 @@ of your own, not to build the player or run its tests). The versions are floors;
    locally; see [Encrypted executables](#encrypted-executables).
    Nothing in this repository ships or downloads a game; see [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md).
 
-Only to build the two showcase demos from source, add **WSL 2** with Ubuntu and **PSPDEV v20261101**; see
+Only to build the two showcase demos from source, add **WSL 2** with Ubuntu and **PSPDEV v20261203**; see
 [Showcase demos on Windows](#showcase-demos-on-windows-wsl-2-and-pspdev).
 
 If the build tools are missing, the player's **BUILD GAME** can download the exact versions it needs, after a
@@ -106,6 +106,10 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   and Ace without an Ace package for the game. Rebuild older game packages to enable Automatic. They keep
   their other enhancements when launched. Sound, player input or a pause returns the game to normal speed.
   **Off** is the default. **Short waits (Ace)** uses the loading waits declared by a game's Ace package.
+- **Fast forward speed.** Under **Settings > Enhanced > Advanced**, choose how fast a game runs while you hold `Tab` or
+  turn fast forward on with `F9`: 2x, 3x (the default), 4x, 5x, 6x or 8x, for the library or for one game. Fast forward
+  works in Enhanced and Ace. A PC that cannot keep up runs as fast as it can. Game packages built before this setting stay at
+  3x until you rebuild them. A directly started runtime reads `SR_FAST_FORWARD_SPEED`.
 - **Texture scaling and the Smart 2D filter.** Two parts of Enhanced and Ace, off by default and in no graphics
   preset: Settings > Enhanced offers **Texture scaling** (2x to 6x, or Off) and **Smart 2D filter** (On or Off), for
   the library or for one game. Texture scaling draws each texture from a larger copy made with xBRZ. The Smart 2D
@@ -511,7 +515,8 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 | `logs/` | the player's, the games' and the builds' logs, in one folder | **Settings** opens it; delete what you like |
 
 A build that was stopped can also leave a small folder `nakagawa-build-…` in `C:\ProgramData`, if the user folder
-has a name such as `Łukasz` or `O'Brien`. It holds only links to folders, and the next such build removes it.
+has a name such as `Łukasz` or `O'Brien`. It holds only links to folders, and the next such build removes it. One
+from a 3DS build is named `nakagawa-build-for-…`, and the next 3DS build of the same game removes it.
 
 Before play, Nakagawa backs up the saves shown on the game's **Saves** page if they changed
 since the last automatic backup. On the shared Memory Stick these are only this game's saves,
@@ -749,7 +754,7 @@ player and your own game.
    Open Ubuntu once and create your Linux user. Make Ubuntu the default distribution, because the build
    runs `wsl -e` without naming one: `wsl --set-default Ubuntu`. `wsl -l -v` marks the default with `*`.
 
-2. In Ubuntu, download `pspdev-ubuntu-latest-x86_64.tar.gz` from the `v20261101` release at
+2. In Ubuntu, download `pspdev-ubuntu-latest-x86_64.tar.gz` from the `v20261203` release at
    <https://github.com/pspdev/pspdev/releases>. The asset name, release and archive hash are recorded in
    [`assets/upstream/pspdev.lock.json`](../assets/upstream/pspdev.lock.json).
 
@@ -789,7 +794,7 @@ player and your own game.
 
 Linux can build and run the two source-owned showcase packages through the runtime.
 The route builds with Make. It needs GCC, GNU Make, `pkg-config`, Python 3.15 (3.14 is also accepted),
-`libvulkan-dev`, an SDL3 development install, and PSPDEV v20261101 installed at `/usr/local/pspdev`.
+`libvulkan-dev`, an SDL3 development install, and PSPDEV v20261203 installed at `/usr/local/pspdev`.
 Make uses the SDL3 it finds through `pkg-config` or under `/usr`. CI pins SDL3 3.4.22 and builds it from
 its pinned release commit, as [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md) shows. That source build, and
 the CMake Linux build there, are what need CMake and Ninja; the showcase route itself runs neither. CI
@@ -1166,9 +1171,9 @@ A file the boundary can't decrypt stops with a named result:
 ENCRYPTED_EXECUTABLE: EBOOT.BIN is encrypted and built-in decryption stopped: KEY_REQUIRED (<detail>). Place a decrypted EBOOT.elf from your own copy in <user data>/titles/<DISC_ID>/decrypted.
 ```
 
-The results are `KEY_REQUIRED` (a tag the built-in tables don't carry), `MALFORMED_INPUT`, `INTEGRITY_FAILURE`, `DECOMPRESS_FAILURE`, `VALIDATION_FAILURE`, `FIRMWARE_OUT_OF_SCOPE`, `IO_FAILURE`, `RESOURCE_LIMIT` and `INTERNAL_ERROR`. An encrypted guest module stops the same way with `ENCRYPTED_MODULE: <name> is encrypted and built-in decryption stopped: ...`, naming the module. A plain copy you place there is always used and never overwritten. Nothing is written next to the ISO or into this repository.
+The results are `KEY_REQUIRED` (a tag the built-in tables don't carry), `UNSUPPORTED_SCHEME` (an encryption form Nakagawa does not cover), `MALFORMED_INPUT`, `INTEGRITY_FAILURE`, `DECOMPRESS_FAILURE`, `VALIDATION_FAILURE`, `FIRMWARE_OUT_OF_SCOPE`, `OUTPUT_EXISTS` (a file is already where the decrypted copy would go), `IO_FAILURE`, `RESOURCE_LIMIT` and `INTERNAL_ERROR` ([all codes](FAILURE_CODES.md)). An encrypted guest module stops the same way with `ENCRYPTED_MODULE: <name> is encrypted and built-in decryption stopped: ...`, naming the module. A plain copy you place there is always used and never overwritten. Nothing is written next to the ISO or into this repository.
 
-A PSN release of a UMD game (an `EBOOT.PBP` whose `DATA.PSAR` is an NPUMDIMG disc image) is picked like a disc. The player converts it once, on a background worker with progress and cancel, into `<user data>/discs/<DISC_ID>/<DISC_ID>.iso`: the image is written beside that name, checked (an ISO9660 volume descriptor and a `PARAM.SFO` `DISC_ID` equal to the package's), then renamed into place, and it is then added exactly as a picked ISO. A cancelled or failed conversion removes the partial file. Each time the package is added, the worker reads all of it for its SHA-256 and reuses the image in place only when the image's record names that SHA-256; its size, write time, change time and file identity are noted before it is read and checked again before the record is written, and it is read a second time then, so a package that changed meanwhile is refused as `DISC_IMAGE_READ_FAILED` and its image removed. On Windows the package is also held during the conversion so that no other program can write to it (on a local drive, or a server that enforces this); a package another program already has open for writing, such as a download or sync tool, is read shared and relies on those checks, and the log says so (what the checks catch on each system: [Compressed disc images](#compressed-disc-images)). `--iso=<EBOOT.PBP>` is taken the same way once the player's window is open (with `--stage`, `--stage-only`, `--launch-now` or `--headless-launch` it is converted before inspection, with progress on the console), and `nk_decrypt npumdimg --in EBOOT.PBP --out game.iso` runs the conversion from the command line. A PSOne Classic stops as `PSONE_CLASSIC_UNSUPPORTED` and an updater as `FIRMWARE_OUT_OF_SCOPE` before any key is read; DRM bound to the console that bought the game stops as `CONTEXT_REQUIRED` and is never run with a default. Other PSN (NPDRM) packages are not decrypted yet.
+A PSN release of a UMD game (an `EBOOT.PBP` whose `DATA.PSAR` is an NPUMDIMG disc image) is picked like a disc. The player converts it once, on a background worker with progress and cancel, into `<user data>/discs/<DISC_ID>/<DISC_ID>.iso`: the image is written beside that name, checked (an ISO9660 volume descriptor and a `PARAM.SFO` `DISC_ID` equal to the package's), then renamed into place, and it is then added exactly as a picked ISO. A cancelled or failed conversion removes the partial file. Each time the package is added, the worker reads all of it for its SHA-256 and reuses the image in place only when the image's record names that SHA-256; its size, write time, change time and file identity are noted before it is read and checked again before the record is written, and it is read a second time then, so a package that changed meanwhile is refused as `DISC_IMAGE_READ_FAILED` and its image removed. On Windows the package is also held during the conversion so that no other program can write to it (on a local drive, or a server that enforces this); a package another program already has open for writing, such as a download or sync tool, is read shared and relies on those checks, and the log says so (what the checks catch on each system: [Compressed disc images](#compressed-disc-images)). `--iso=<EBOOT.PBP>` is taken the same way once the player's window is open (with `--stage`, `--stage-only`, `--launch-now` or `--headless-launch` it is converted before inspection, with progress on the console), and `nk_decrypt npumdimg --in EBOOT.PBP --out game.iso` runs the conversion from the command line. A PSOne Classic stops as `PSONE_CLASSIC_UNSUPPORTED` and an updater as `FIRMWARE_OUT_OF_SCOPE` before any key is read. The conversion uses only the key the package itself carries and never asks for a value bound to a console. EDAT data files and a package whose program is encrypted are covered in the paragraphs below. Content bound to a console isn't decrypted in play yet ([what is missing](#console-bound-content-your-psps-fuse-id)).
 
 For PGD-protected files on the disc image you added, the game supplies a 16-byte key at run time. Nakagawa checks both header MACs and decrypts the requested blocks in memory, on your device. It writes no decrypted file. The reader (`src/rt/pgd.c`) is in every runtime build and runs by itself whenever a game asks for PGD data: there is no setting ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)). It follows PPSSPP and has not been compared with a PSP. A file it can't open stops by name, and console-bound PGD is unsupported.
 
@@ -1717,8 +1722,9 @@ On Windows, a folder with a letter outside plain ASCII, or with an apostrophe, a
 or cmd.exe takes for something else, gets a plain name for the build: `José`, `O'Brien` or `Łukasz`, for example
 ([#5618](https://github.com/Jstar269/Nakagawa-Recomp/issues/5618)). That is its 8.3 short name where it is plain,
 otherwise a junction in a new private folder `nakagawa-build-<process>-<random>` in `C:\ProgramData`, which goes at
-the end of the build. This covers the build tools, the source, the temporary folder and the output. If no other
-name can be made, the route stops with `PACKAGE_UNSUPPORTED_PATH` and names the folder.
+the end of the build. A 3DS build names that folder `nakagawa-build-for-<digest>`, the same for every build of a game, so
+that Make finds its earlier objects again. This covers the build tools, the source, the temporary folder and the
+output. If no other name can be made, the route stops with `PACKAGE_UNSUPPORTED_PATH` and names the folder.
 
 `assets/titles/hst-ucus98701.json` is the HST title manifest, part of the repository since 2026-10-27: it carries HST's guest-address runtime bindings, and a `GAME_NAME=hst` build refuses to compile without it rather than silently producing a runtime with every title binding disabled. See [`assets/titles/README.md`](../assets/titles/README.md).
 
@@ -1987,8 +1993,9 @@ and start the game again. A `_C0` or `_C1` line with no name after it starts no 
 notes it, and the `_L` lines after it stay with the cheat before it.
 
 **While a cheat is on** the game's window shows a marker at its top left, `Cheats on: 2`, or
-`Cheats on: 2 (1 refused)` when the file also turned on a cheat that cannot run. The marker cannot
-be hidden. It is drawn on the window only, not into captures, recordings or the game's own frame.
+`Cheats on: 2 (1 refused)` when the file also turned on a cheat that cannot run. You cannot
+hide the marker. It steps aside only while a game's own message or save list needs its room in a small
+window. It is drawn on the window only, not into captures, recordings or the game's own frame.
 The run's log says what the file held and names every refusal on lines that start `CHEATS:`.
 
 **Not online.** A game whose cheats have been applied does not connect in Online play or Local play until you turn

@@ -91,6 +91,18 @@ static uint32_t h_HprmPeekCurrentKey(CpuState *s) {
     return 0u;
 }
 
+/* sceHprmPeekLatch and sceHprmReadLatch(u32 *latch): the remote's key changes, four words
+ * (PSPSDK psphprm.h). MEASURED on a PSP-3000 with no remote plugged in (PSP-HLE-HPRM-002,
+ * 2026-12-23): both return 0 and write four words, all 0, in every order tried. The runtime has no
+ * remote, so that is always the answer, and both share this handler: with no key there is nothing
+ * for a read to clear. An output that cannot be written is refused, UNMEASURED: no bad pointer was
+ * passed on the PSP. */
+static uint32_t h_HprmLatch(CpuState *s) {
+    if (!A0 || !sr_guest_span_writable(A0, 16u)) return HLE_KERNEL_ERROR_ILLEGAL_ADDR;
+    for (uint32_t i = 0; i < 4u; i++) MEM_W32(A0 + i * 4u, 0u);
+    return 0u;
+}
+
 /* sceCtrlGetIdleCancelThreshold(int *idlereset, int *idleback): report the
  * stored thresholds (power-on default: both "disabled", -1). */
 static uint32_t h_CtrlGetIdleCancelThreshold(CpuState *s) {
@@ -586,6 +598,8 @@ void hle_register_ctrl_sampling_handlers(void) {
     sr_hle_register(0x7e69eda4, "sceHprmIsHeadphoneExist", h_HprmIsHeadphoneExist);
     sr_hle_register(0x219c58f1, "sceHprmIsMicrophoneExist", h_HprmIsMicrophoneExist);
     sr_hle_register(0x1910b327, "sceHprmPeekCurrentKey", h_HprmPeekCurrentKey);
+    sr_hle_register(0x2bcec83e, "sceHprmPeekLatch", h_HprmLatch);
+    sr_hle_register(0x40d2f9f0, "sceHprmReadLatch", h_HprmLatch);
     sr_hle_register(0x1f4011e6, "sceCtrlSetSamplingMode", h_CtrlSetSamplingMode);
     sr_hle_register(0x6a2774f3, "sceCtrlSetSamplingCycle", h_CtrlSetSamplingCycle);
     sr_hle_register(0xa7144800, "sceCtrlSetIdleCancelThreshold", h_CtrlSetIdleCancelThreshold);
