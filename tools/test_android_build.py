@@ -3632,7 +3632,7 @@ class AndroidPackageTargetTests(unittest.TestCase):
         help_text = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "nk_cli.py"), "build-package", "--help"],
             cwd=ROOT, capture_output=True, text=True, timeout=120, check=True).stdout
-        self.assertRegex(help_text, r"--target \{host,android\}")
+        self.assertRegex(help_text, r"--target \{host,android,n3ds\}")
         source = (ROOT / "tools" / "nk_cli.py").read_text(encoding="utf-8")
         self.assertIn('planner.extend(("--target", package_target))', source)
 
@@ -3783,11 +3783,11 @@ class AndroidPackageExportTests(unittest.TestCase):
         self.assertIn('getExternalFilesDir("package-import")', launcher)
         gradle = (ANDROID / "app" / "build.gradle.kts").read_text(encoding="utf-8")
         self.assertIn('applicationId = "io.github.jstar269.nakagawa"', gradle)
-        steps = re.search(r"#define NK_UI_EN_REMOVE_ANDROID_STEPS (.*)", text)
-        assert steps is not None
+        steps = re.findall(r"#define NK_UI_EN_REMOVE_ANDROID_STEP_\w+ (.*)", text)
+        self.assertEqual(len(steps), 3)
         # Over USB only the one file: the app cannot read folders copied that way (#5535).
-        self.assertIn(".nkandroid", steps.group(1))
-        self.assertNotIn("folder", steps.group(1))
+        self.assertIn(".nkandroid", steps[0])
+        self.assertNotIn("folder", " ".join(steps))
 
     def test_an_export_builds_only_the_stock_package(self) -> None:
         stock = mock.Mock(enhancement_package=None, experimental_60hz=False,
