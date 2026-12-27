@@ -70,6 +70,18 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   blend/depth/cull/write-mask key, dynamic viewport/scissor/blend-constants, vertices
   pre-snapped to the 28.4 grid, noperspective interpolation of (u·rw, v·rw, rw) to
   match the software inner loop exactly.
+- Targets at different addresses may share guest bytes. At most one of them owes a byte to guest VRAM, and
+  among the colour targets it holds the newest pixels there (#3972). `vram_box_settle` asks who that is
+  before a box is drawn over, copied by a block transfer or shown, and writes that target back (#5936). A
+  texture read of a place that is colour and depth is a depth read when the depth was written there after the
+  colour. No register gives the height of a depth buffer or a target, so each spans 272 rows, but only what was
+  drawn counts: the box of the depth batches, the box of the target's own draws, and the pixels that a newer
+  target's write-back brought (the last four write-backs are kept; past that, one newer than the depth counts
+  wherever it lay). A guest store counts as no drawing. A depth read decodes at 1x. A depth write-back writes
+  the drawn box alone, after the older colour that shares its bytes.
+  Showing or copying a place whose newest bytes are depth still gives the colour target's pixels. The
+  `overlap-order` cell of `gpu-coherence-selftest` compares such orders with `ge.c`, and `overlap-plain`
+  checks that frames without overlaps cost no more write-backs, submits or waits.
 - **Guest VRAM stays authoritative**: at every flush point (GE list END, framebuffer
   retarget, texture-from-VRAM, CLUT-from-VRAM, present, software fallback) the target
   is rendered and written back to guest VRAM + the software z-buffer in the native
@@ -171,6 +183,15 @@ Enabled with `SR_GPU_GE=1`. Implementation:
 - Invalidation is the content hash ("hash on use", PPSSPP-style). Render-to-texture
   works because texturing from VRAM forces a flush+writeback first, then the hash
   sees the new pixels.
+
+- The automatic and slope modes' mip level is picked in `psp.frag`. A triangle takes one level for
+  each span of 4 pixels in a row, from the span's reference pixel, as `ge.c` does
+  (`raster_tri_lod_span`, `PSP-GE-MIP-001`, #5779): `hook_tri` puts the triangle's other two
+  positions and its texture gradient in the vertex field the edge clamp leaves free
+  (`tri_lod_box`), and the shader finds the reference pixel and its 1/w from them, not from screen
+  derivatives. Above 1x the spans are still 4 PSP pixels wide, with the 1x picture's coverage; each
+  device row reads 1/w at its own height. GPU T&L declines such a draw, because its vertex shader
+  sees one vertex at a time. `mip-span` in `gpu-coherence-selftest` compares the levels with `ge.c`.
 
 ### Phase 3 — full GE on GPU / cleanup
 
@@ -522,9 +543,11 @@ readback takes the top-left device pixel of each guest pixel (`readback-rows`). 
 into one target and read it back as a texture keep the scale in these cases:
 
 - **A target sampled as a texture** is bound directly: the draw samples the target's own image at
-  render scale, with no readback and no decode. A draw that samples the target it renders into
-  reads a snapshot copy of it. Sample positions keep the PSP's lattice in guest texels
-  (`psp.frag`):
+  render scale, with no readback and no decode. When another target that shares the texture's rows
+  owns newer pixels among the texels a primitive reads, those pixels are written back and patched
+  into the sampled image first, at 1x detail (`tile-texture-shared-rows`, `tile-texture-read-box`).
+  A draw that samples the target it renders into reads a snapshot copy of it. Sample positions
+  keep the PSP's lattice in guest texels (`psp.frag`):
   - Linear filtering steps in sixteenths of a guest texel and blends the device texels around
     each position. A bloom-like pass into a quarter-size buffer, sampled back with linear
     filtering, keeps its render-scale detail (`rtt-scale` in `gpu-coherence-selftest`, at 1x, 2x
@@ -584,6 +607,14 @@ the effect shows 1x detail at any render scale. Those reads include:
 - a read through the 0x04200000 or 0x04600000 view of VRAM (below);
 - a read of a target whose CPU writes could not be copied into its image.
 
+Such a read of the target being drawn is decoded once, before the draw, where `ge.c` reads guest VRAM
+while it draws. So a primitive goes to `ge.c`, for the `texture` reason, when the texels it samples
+share a byte with the pixels it draws, or with those of earlier primitives drawn since that decode
+(`tex_own_forced`, #5780). Each side counts its rows by its own stride and format, a swizzled texture
+in whole 16-byte by 8-row blocks. Texels beside the pixels, or anywhere else in VRAM, stay on the GPU,
+and so does a target read in its own format, which binds a copy of its image. `rtt-own-format` in
+`gpu-coherence-selftest` compares these with `ge.c`; no PSP measurement is involved.
+
 The PSP maps its 2 MiB of VRAM four times. Measured with CPU loads and stores
 (`docs/HARDWARE_ORACLE.md`, `PSP-VRAM-MIRROR-001`): the 0x04000000 and 0x04400000 views read each
 offset where it is, the 0x04200000 view reads offset `o` at `o ^ 0x2040`, and the 0x04600000 view
@@ -612,13 +643,14 @@ colour targets), the read takes whichever of the two buffers was written last. E
 target's image takes the next value of one count (`cseq`), a batch that writes depth stamps its
 depth buffer with its own (`zseq`), and queued batches are submitted first. Depth written after the
 target last changed makes it a depth read: it commits what a CPU read would (the targets' drawn
-pixels in the span, then the whole depth buffer) and decodes guest VRAM at 1x, through the depth
+pixels in the span, then the rows of depth drawn there) and decodes guest VRAM at 1x, through the depth
 buffer's own address or the 0x04200000 linear view alike (`rtt-depth-alias`). Otherwise the
 target's colour is the newer content and the rules above apply, so a title that leaves its depth
 address on a colour buffer it draws (and writes no depth there) keeps the direct bind
 (`rtt-depth-alias` draws the colour target over the depth buffer's rows and reads it again). The
-choice is per buffer, not per pixel: a depth buffer some batch wrote after the colour target
-changed is read whole, rows that batch did not reach included, as a CPU read of it is; and a
+choice is per buffer, not per pixel: of a depth buffer some batch wrote after the colour target
+changed, every row drawn since it was last written back is taken over the target's pixels, as a CPU
+read of it does (#3322); and a
 colour target that changed after the depth was written is bound whole, its rows where depth was
 written later than its last draw there included (those rows show the target's colour where the
 PSP's VRAM holds depth).
@@ -773,7 +805,8 @@ its causes in a token of their own, `color_test_cause=<cause>:<software primitiv
 (`GEGPU_CTEST_*` in `ge_gpu.h`, `gegpu_color_test_counts`, #3283: `gouraud`, `fog`, `mip_levels`,
 `filter`, `line_func`, `run`; a primitive with more than one counts under the first). A present that
 did not hand anything over prints nothing. Count the presents (the perf CSV or the run's frame count), sum the lines over windows of
-presents and compare with the rule.
+presents and compare with the rule. At shutdown the `GEGPU_FALLBACK_SUMMARY` lines give the whole run's
+totals by reason and cause.
 
 ## Environment variables
 

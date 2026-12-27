@@ -213,3 +213,10 @@ void flash0_user_data_root(char *dst, size_t capacity) {
     if (capacity) dst[0] = '\0';
     focus_fail("flash0_user_data_root", "hle_host.c (the screenshot key's folder)");
 }
+/* recomp.h's sr_window_title_from_env, which gui.c's pause menu reads the game's title with. */
+int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out) {
+    (void)name;
+    *value_out = NULL;
+    *present_out = 0;
+    focus_fail("sr_utf8_env_alloc", "hle.c (the pause menu's game title)"); return 0;
+}

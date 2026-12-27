@@ -50,9 +50,12 @@ static uint32_t h_WlanOn(CpuState *s) {
 }
 
 /* sceNetEtherNtostr(const unsigned char *mac, char *name): format the six-byte
- * hardware address locally. This does not require a host network stack. */
+ * hardware address locally. This does not require a host network stack. It returns the text's
+ * length, 0x11: pspautotests tests/net/primary/ether.expected (recorded on a PSP, rev
+ * 49ed32cd5890d3817d18d253fa7ea95b7faa8279; corroborative, not measured by this project), also
+ * after sceNetTerm. A NULL pointer writes nothing on the PSP and returns 0x09d40000 there, which
+ * is no error code; the 0 here is the project's own. */
 static uint32_t h_NetEtherNtostr(CpuState *s) {
-    (void)s;
     uint32_t mac = A0, out = A1;
     if (!mac || !out || !sr_guest_span_readable(mac, 6u) ||
         !sr_guest_span_writable(out, 18u))
@@ -63,7 +66,7 @@ static uint32_t h_NetEtherNtostr(CpuState *s) {
              MEM_R8(mac + 3u), MEM_R8(mac + 4u), MEM_R8(mac + 5u));
     for (uint32_t i = 0; i < sizeof text; i++)
         MEM_W8(out + i, (uint8_t)text[i]);
-    return out;
+    return sizeof text - 1u;
 }
 
 /* ---- The sceNet core library with no network (#341). Nakagawa has no network stack and opens
@@ -704,10 +707,22 @@ static void adhoc_lan_host_stop(const char *why) {
     adhoc_lan_host_event("%s", NK_LOCAL_PLAY_ROOM_CLOSED_EVENT);
 }
 
+#ifdef SR_HLE_THREAD_SELFTEST
+/* The selftest's host takes ports the system picks as it binds them. A port the test finds free for
+ * it can be another program's by the time the host binds it (#5409). */
+static bool s_lan_host_any_port;
+void sr_hle_test_lan_host_any_port(bool on) { s_lan_host_any_port = on; }
+/* The ports the room is served on now, 0 with no room open. */
+void sr_hle_test_lan_host_ports(uint16_t *lobby_port, uint16_t *data_port) {
+    *lobby_port = nk_lan_host_lobby_port(s_lan_host);
+    *data_port = nk_lan_host_data_port(s_lan_host);
+}
+#endif
+
 /* 1 when this run does not host, or hosts already, or the host has just started on `address`
- * (SR_ADHOC_SERVER's host part) with the given ports; 0, with the reason logged, when
- * SR_LOCAL_PLAY_HOST does not name that address or the ports cannot be bound. */
-static int adhoc_lan_host_ensure(const char *address, uint16_t lobby_port, uint16_t data_port) {
+ * (SR_ADHOC_SERVER's host part) with the given ports, which are then the host's own; 0, with the
+ * reason logged, when SR_LOCAL_PLAY_HOST does not name that address or the ports cannot be bound. */
+static int adhoc_lan_host_ensure(const char *address, uint16_t *lobby_port, uint16_t *data_port) {
     const char *spec = getenv("SR_LOCAL_PLAY_HOST");
     if (!spec || !spec[0] || s_lan_host) return 1;
     uint32_t hosted = 0u, served = 0u;
@@ -722,8 +737,11 @@ static int adhoc_lan_host_ensure(const char *address, uint16_t lobby_port, uint1
     memset(&cfg, 0, sizeof(cfg));
     cfg.address = address;
     cfg.prefix_len = prefix;
-    cfg.lobby_port = lobby_port;
-    cfg.data_port = data_port;
+    cfg.lobby_port = *lobby_port;
+    cfg.data_port = *data_port;
+#ifdef SR_HLE_THREAD_SELFTEST
+    cfg.any_port_for_test = s_lan_host_any_port;
+#endif
     cfg.log = adhoc_lan_host_log;
     char err[192];
     s_lan_host = nk_lan_host_start(&cfg, err, sizeof(err));
@@ -731,6 +749,8 @@ static int adhoc_lan_host_ensure(const char *address, uint16_t lobby_port, uint1
         fprintf(stderr, "HLE: Local play could not host: %s\n", err);
         return 0;
     }
+    *lobby_port = nk_lan_host_lobby_port(s_lan_host);
+    *data_port = nk_lan_host_data_port(s_lan_host);
     adhoc_lan_host_event("%s", NK_LOCAL_PLAY_ROOM_OPEN_EVENT);
     return 1;
 }
@@ -1441,7 +1461,7 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
             fprintf(stderr, "HLE: online ad hocctl refused invalid SR_ADHOC_PORT_OFFSET\n");
             return 0;
         }
-        if (!stock_only && !adhoc_lan_host_ensure(host, lp, dp)) return 0;
+        if (!stock_only && !adhoc_lan_host_ensure(host, &lp, &dp)) return 0;
         NkAdhocRelayConfig cfg = {host, lp, dp, off};
         s_adhoc_relay_client = nk_relay_client_create(&cfg);
         if (!s_adhoc_relay_client) {
@@ -2834,15 +2854,21 @@ static uint32_t h_NetAdhocPtpOpen(CpuState *s) {
         saddr[i] = MEM_R8(smac_ptr + i);
         daddr[i] = MEM_R8(dmac_ptr + i);
     }
+    /* A source address that is not the console's own is refused and makes no socket: pspautotests
+     * tests/net/adhoc/ptp.expected, PtpOpen "Other mac" (recorded on a PSP, rev
+     * 70e72391e95b4b5bf6cd7ffd7e0259f52abf9a99; corroborative, not measured by this project). What
+     * a PSP answers for its own address with only byte 0 changed is UNMEASURED, so that is
+     * accepted (is_mac_match). The recording has no such row for PtpListen. */
+    uint8_t self_mac[6];
     if (!s_adhocctl.inited || is_zero_mac(saddr) || (saddr[0] & 1u) != 0u ||
-        is_zero_mac(daddr) || (daddr[0] & 1u) != 0u)
+        is_zero_mac(daddr) || (daddr[0] & 1u) != 0u ||
+        (adhoc_local_mac(self_mac) && !is_mac_match(self_mac, saddr)))
         return SCE_NET_ADHOC_ERROR_INVALID_ADDR;
     if (sport == 0xffffu || dport == 0u || dport == 0xffffu) return SCE_NET_ADHOC_ERROR_INVALID_PORT;
     if (sport != 0u && adhoc_ptp_port_in_use(sport, 0, daddr, dport))
         return SCE_NET_ADHOC_ERROR_PORT_IN_USE;
     if (sport == 0u) sport = adhoc_alloc_ephemeral_port(1);
     if (sport == 0u) return SCE_NET_ADHOC_ERROR_SOCKET_ID_NOT_AVAIL;
-    uint8_t self_mac[6];
     if (!adhoc_local_mac(self_mac)) return SCE_NET_ERROR_INTERNAL;
     int free_idx = -1;
     for (int i = 0; i < ADHOC_MAX_SOCKETS; i++) {
