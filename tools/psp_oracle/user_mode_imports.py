@@ -55,7 +55,8 @@ loaded (#3914). It compares what it finds with the inspection of a reviewed buil
   is no known Allegrex instruction;
 * every store whose address may be a constant outside the module, which is how code reaches
   hardware registers, VRAM or another module's memory. Where paths meet, a register may hold what
-  it held on either, so the C library's NULL and small numbers show up as addresses too;
+  it held on either, so the C library's NULL and small numbers show up as addresses too. A store
+  into a constant block at an index only the run knows is listed as that block with ``+index``;
 * every device path the module holds, so its one ``host0:`` log and nothing more;
 * every ``NAKAGAWA_PSP_`` line it can print, so the fields and size of its records.
 
@@ -63,9 +64,9 @@ A module that is cut short, was built from another commit or names none is refus
 unknown word in a case with no recorded inspection. ``run_psplink.py`` calls :func:`refusals` for
 each campaign PRX before it opens the connection to the PSP.
 
-What this cannot see: a store through a pointer that was loaded from memory or passed in, and a
-path or a line that the code puts together from pieces. The import list bounds what such code
-can call.
+What this cannot see: a store through a pointer that was loaded from memory or passed in, one
+whose address the code builds with a subtraction, a right shift, ``xori`` or ``ins``, and a path or
+a line that the code puts together from pieces. The import list bounds what such code can call.
 
 Usage: user_mode_imports.py --inspect CASE [--source-commit COMMIT] [--write] PRX
 ``--write`` records the PRX as the case's reviewed build. Read the difference before committing it.
@@ -397,10 +398,23 @@ def _relocations(sections: list[tuple[int, int, int, bytes]]) -> tuple[set[int],
     return immediates, named
 
 
-#: What each register may hold: constants, and None for more of them than are followed one by one.
-Constants = dict[int, frozenset[int | None]]
+@dataclass(frozen=True, order=True)
+class Block:
+    """An address in the block at a constant, at an index only the run knows."""
+
+    base: int
+
+
+#: What a register may hold: a constant, a place in a constant block, None for more values than are
+#: followed one by one, or ``"unknown"``. A register that is not listed holds only the last.
+Value = int | Block | str | None
+Constants = dict[int, frozenset[Value]]
+UNKNOWN: frozenset[Value] = frozenset(("unknown",))
 MAX_CONSTANTS = 8
 CALL_SAVED = frozenset((*range(16, 24), 30))
+#: A constant in this range that is added to an unknown value is taken for the address of a block.
+#: Below it are offsets into a structure, above it the small negative ones and large stack frames.
+BLOCKS = range(0x10000, 0xFFFF0000)
 
 
 def _transfer(pc: int, word: int) -> tuple[str, int]:
@@ -429,25 +443,63 @@ def _transfer(pc: int, word: int) -> tuple[str, int]:
     return "", 0
 
 
+def _names_block(value: Value) -> bool:
+    return isinstance(value, Block) or isinstance(value, int) and value in BLOCKS
+
+
+def _limited(values: frozenset[Value], kept: frozenset[Value] | None = None) -> frozenset[Value]:
+    """``values``, or when they are more than MAX_CONSTANTS constants and blocks, ``kept`` (by
+    default the first ones, blocks before constants) and None for the rest. A constant that can be
+    the address of a block stays when it is the only one, so that an index added later names it."""
+    ranked: list[Value] = [*sorted(value for value in values if isinstance(value, Block)),
+                           *sorted(value for value in values if isinstance(value, int))]
+    if len(ranked) <= MAX_CONSTANTS:
+        return values
+    if kept is None:
+        kept = frozenset(ranked[:MAX_CONSTANTS])
+    if not any(map(_names_block, kept)):
+        kept |= frozenset([value for value in ranked if _names_block(value)][:1])
+    return kept | {None} | values & UNKNOWN
+
+
+def _sum(one: Value, two: Value, either: bool = False) -> Value:
+    """What ``one + two`` is, or ``one | two`` for ``either``."""
+    if one is None or two is None:   # a loop's counter and a pointer from elsewhere make no address
+        return "unknown" if "unknown" in (one, two) else None
+    if isinstance(one, int) and isinstance(two, int):
+        return (one | two if either else one + two) & 0xFFFFFFFF
+    for base, index in ((one, two), (two, one)):
+        if isinstance(base, Block):
+            return Block((base.base | index if either else base.base + index) & 0xFFFFFFFF) if isinstance(
+                index, int) else base
+        if isinstance(base, int) and _names_block(base):
+            return Block(base)
+    return "unknown"
+
+
 def _run_constants(known: Constants, word: int, relocated: bool) -> None:
-    """Apply one instruction to the constants the registers may hold."""
+    """Apply one instruction to the values the registers may hold."""
     major, rs, rt, rd = word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
     funct, low = word & 63, word & 0xFFFF
     immediate = low - (0x10000 if low & 0x8000 else 0)
-    nothing: frozenset[int | None] = frozenset()
-    left, right = (known.get(register, nothing) if register else frozenset((0,)) for register in (rs, rt))
-    written, values = 0, set(nothing)
+    left, right = (known.get(register, UNKNOWN) if register else frozenset((0,)) for register in (rs, rt))
+    written, values = 0, UNKNOWN
     if major == 15:
-        written, values = rt, {low << 16}
+        written, values = rt, frozenset((low << 16,))
     elif major in (8, 9, 13):
         written = rt
-        values = {None if value is None else value | low if major == 13 else value + immediate for value in left}
+        values = frozenset(_sum(value, low if major == 13 else immediate, major == 13) for value in left)
     elif major == 0 and funct in (32, 33, 37):   # a move has $zero as one operand
         written = rd
-        values = {None if one is None or two is None else one | two if funct == 37 else one + two
-                  for one in left for two in right}
+        values = frozenset(_sum(one, two, funct == 37) for one in left for two in right)
     elif major == 0 and funct in (10, 11):   # movz and movn may leave the old value
-        written, values = rd, set(left | known.get(rd, nothing))
+        written, values = rd, left | known.get(rd, UNKNOWN)
+    elif major == 0 and funct == 0 and not rs:   # sll: gcc -Os scales the block together with the index
+        shift = word >> 6 & 31
+        written = rd
+        values = frozenset(value << shift & 0xFFFFFFFF if isinstance(value, int) else
+                           Block(value.base << shift & 0xFFFFFFFF) if isinstance(value, Block) else value
+                           for value in right)
     elif major == 0:
         written = rd
     elif major == 28:
@@ -458,10 +510,8 @@ def _run_constants(known: Constants, word: int, relocated: bool) -> None:
         written = rt
     if written:
         known.pop(written, None)
-        if values and not relocated:
-            whole = {None if value is None else value & 0xFFFFFFFF for value in values}
-            known[written] = frozenset(whole) if len(whole) <= MAX_CONSTANTS else frozenset(
-                (None, *sorted(value for value in whole if value is not None)[:MAX_CONSTANTS]))
+        if values != UNKNOWN and not relocated:
+            known[written] = _limited(values)
 
 
 def _absolute_stores(code: dict[int, int], relocated: set[int], named: set[int]) -> list[str]:
@@ -470,10 +520,11 @@ def _absolute_stores(code: dict[int, int], relocated: set[int], named: set[int])
     ``code`` maps each address to its word. Constants are followed along every path through a
     function, and where paths meet a register may hold what it held on any of them. That can name a
     store too many, but not one too few whose address the function builds with ``lui``, ``addiu``,
-    ``ori``, ``addu``, ``or`` and moves. A jump through a register may reach each address in its function that the module's data names. A
-    register that takes more than ``MAX_CONSTANTS`` values, as a pointer in a loop does, adds
-    ``width@more``. A call keeps only the registers a callee must preserve, and what a caller
-    passes to a function is not followed into it.
+    ``ori``, ``addu``, ``or``, ``sll`` and moves. A constant block at an unknown index is
+    ``width@address+index``. A jump through a register may reach each address in its function that
+    the module's data names. A register that takes more than ``MAX_CONSTANTS`` values, as a pointer
+    in a loop does, adds ``width@more``. A call keeps only the registers a callee must preserve, and
+    what a caller passes to a function is not followed into it.
     """
     transfers = {pc: found for pc, word in code.items() if (found := _transfer(pc, word))[0]}
     entries = sorted({target for kind, target in transfers.values() if kind == "call" and target in code})
@@ -481,7 +532,7 @@ def _absolute_stores(code: dict[int, int], relocated: set[int], named: set[int])
     starts.update(target for _kind, target in transfers.values() if target in code)
     starts.update(pc + 8 for pc in transfers if pc + 8 in code)
     starts.update(target for target in named if target in code)
-    before: dict[int, Constants] = {start: {} for start in starts}
+    before: dict[int, Constants | None] = dict.fromkeys(starts)   # None: no way there was followed yet
     stores: set[tuple[int, str]] = set()
 
     def run(pc: int, known: Constants) -> None:
@@ -491,36 +542,56 @@ def _absolute_stores(code: dict[int, int], relocated: set[int], named: set[int])
             offset = (word & 0xFFFF) - (0x10000 if word & 0x8000 else 0)
             if major in (58, 61, 62):
                 offset &= ~3
-            for value in known.get(base, ()) if base else (0,):
-                where = "more" if value is None else f"0x{value + offset & 0xFFFFFFFF:08x}"
+            for value in known.get(base, UNKNOWN) if base else (0,):
+                if value is None:
+                    where = "more"
+                elif isinstance(value, Block):
+                    where = f"0x{value.base + offset & 0xFFFFFFFF:08x}+index"
+                elif isinstance(value, int):
+                    where = f"0x{value + offset & 0xFFFFFFFF:08x}"
+                else:
+                    continue
                 stores.add((pc, f"{STORE_WIDTHS[major]}@{where}"))
         _run_constants(known, word, pc in relocated)
 
-    waiting = sorted(starts)
-    queued = set(starts)
+    waiting: list[int] = []
+    queued: set[int] = set()
 
     def reach(target: int, known: Constants) -> None:
         """Add what the registers may hold on one more way to ``target``."""
         if target not in before:
             return
         held = before[target]
-        changed = False
-        for register, values in known.items():
-            old = held.get(register, frozenset())
-            merged = old | values
-            if len(merged - {None}) > MAX_CONSTANTS:
-                merged = old | {None}
-            if merged != old:
-                held[register] = merged
-                changed = True
-        if changed and target not in queued:
-            heapq.heappush(waiting, target)
-            queued.add(target)
+        if held is None:
+            merged = dict(known)
+        else:
+            merged = {}
+            for register in held.keys() | known.keys():
+                old = held.get(register, UNKNOWN)
+                merged[register] = _limited(old | known.get(register, UNKNOWN), old)
+        if merged != held:
+            before[target] = merged
+            if target not in queued:
+                heapq.heappush(waiting, target)
+                queued.add(target)
 
-    while waiting:
+    # Code that is called, or that no code stands before, starts with nothing known. The rest is
+    # reached from there; what is not, such as a thread's function, starts the same way in turn.
+    order = sorted(starts)
+    for start in order:
+        if start - 4 not in code:
+            reach(start, {})
+    for start in entries:
+        reach(start, {})
+    while True:
+        if not waiting:
+            start = next((pc for pc in order if before[pc] is None), -1)
+            if start < 0:
+                break
+            reach(start, {})
         pc = heapq.heappop(waiting)
         queued.remove(pc)
-        known = dict(before[pc])
+        known = dict(before[pc] or {})
         while pc not in transfers:
             run(pc, known)
             pc += 4

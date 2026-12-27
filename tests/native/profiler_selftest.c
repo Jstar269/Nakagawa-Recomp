@@ -1007,6 +1007,13 @@ static void test_exec_share(void) {
             sr_exec_interp_instructions += 100u;
             sr_exec_interp_exit(1, 1, other_run);
             sr_exec_leave(other);
+            /* It leaves guest code by a discarded frame, so no exit ends its second run of 2. What
+             * is interpreted after that (50) counts to the total only. */
+            (void)sr_exec_enter(SR_EXEC_TIER_INTERP);
+            (void)sr_exec_interp_entry(0x00003000u);
+            sr_exec_interp_instructions += 2u;
+            sr_exec_tier_switch(SR_EXEC_TIER_NONE);
+            sr_exec_interp_instructions += 50u;
             (void)sr_exec_slice_end();
             sr_exec_slice_begin(suspended);
             CHECK(sr_exec_tier == SR_EXEC_TIER_INTERP, "a resumed thread is back in the floor");
@@ -1042,17 +1049,17 @@ static void test_exec_share(void) {
     remove(path);
     json[got] = '\0';
     CHECK(strstr(json, "\"schema\": \"nakagawa-exec-share-v1\"") != NULL, "schema: %s", json);
-    CHECK(json_u64(json, "interp_entries") == 5u, "interp_entries: %s", json);
-    CHECK(json_u64(json, "stale_block") == 1u && json_u64(json, "dispatch_miss") == 4u,
+    CHECK(json_u64(json, "interp_entries") == 6u, "interp_entries: %s", json);
+    CHECK(json_u64(json, "stale_block") == 1u && json_u64(json, "dispatch_miss") == 5u,
           "entries by reason: %s", json);
     CHECK(json_u64(json, "aot_handoff") == 1u && json_u64(json, "call_return") == 4u &&
           json_u64(json, "other") == 0u, "exits: %s", json);
     CHECK(json_u64(json, "interp_entry_points") == 3u, "distinct entry points: %s", json);
     CHECK(json_u64(json, "miss_targets") == 3u, "distinct miss targets: %s", json);
-    CHECK(json_u64(json, "interp_instructions") == 113u, "interp instructions: %s", json);
+    CHECK(json_u64(json, "interp_instructions") == 165u, "interp instructions: %s", json);
     /* #2809: most interpreted instructions first, each counted to the run that executed it. */
     CHECK(strstr(json, "\"ranked_entries\": [\n"
-                       "    {\"pc\": \"0x00003000\", \"instructions\": 100, \"entries\": 1, \"miss\": true},\n"
+                       "    {\"pc\": \"0x00003000\", \"instructions\": 102, \"entries\": 2, \"miss\": true},\n"
                        "    {\"pc\": \"0x00002000\", \"instructions\": 7, \"entries\": 1, \"miss\": true},\n"
                        "    {\"pc\": \"0x00001000\", \"instructions\": 6, \"entries\": 3, \"miss\": true}\n"
                        "  ]\n}\n") != NULL, "entries ranked by interpreted instructions: %s", json);

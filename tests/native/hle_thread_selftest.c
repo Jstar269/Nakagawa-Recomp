@@ -5194,6 +5194,17 @@ static void test_debug_commands(void) {
     /* A shorter file was replaced: it is read from its start. */
     debug_commands_add(path, "wb", "peek u32 0x09018704\n");
     sr_hle_test_debug_commands_vblank(9u);
+    /* `less` keeps what fell since the find. A line may hold 255 characters, and no more. */
+    char longest[2][320];
+    for (int i = 0; i < 2; i++) snprintf(longest[i], sizeof longest[i], "%-*s\n", 255 + i, "peek u32 0x09018714");
+    debug_commands_add(path, "ab", "find u32 any 0x09018704 8\n");
+    sr_hle_test_debug_commands_vblank(9u);
+    MEM_W32(AREA + 4u, 99u);
+    MEM_W32(AREA + 8u, 102u);
+    debug_commands_add(path, "ab", "compare less\n");
+    debug_commands_add(path, "ab", longest[0]);
+    debug_commands_add(path, "ab", longest[1]);
+    sr_hle_test_debug_commands_vblank(11u);
     /* In a game the vblank tick reads the file. */
     debug_commands_add(path, "ab", "peek u32 0x09018710\n");
     sr_display_advance_vcount(1u);
@@ -5207,7 +5218,7 @@ static void test_debug_commands(void) {
     size_t got = log ? fread(text, 1, sizeof text - 1u, log) : 0u;
     if (log) fclose(log);
     text[got] = '\0';
-    static const char *const expected[] = {
+    const char *const expected[] = {
         "vblank 5: find u32 100 0x09018700 0x40   \n"
         "  0x09018704 u32 100 0x00000064\n  0x09018708 u32 100 0x00000064\n  matches: 2\n",
         "vblank 5: peek s32 0x09018710\n  0x09018710 s32 -100 0xffffff9c\n",
@@ -5230,6 +5241,9 @@ static void test_debug_commands(void) {
         "  error: unknown command; expected find, compare, peek, dump or watch\n",
         "vblank 7: a line was not run\n  error: it is longer than 255 characters or not plain ASCII text\n"
         "vblank 9: peek u32 0x09018704\n  0x09018704 u32 100 0x00000064\n",
+        "vblank 11: compare less\n  0x09018704 u32 99 0x00000063\n  matches: 1\n",
+        longest[0],
+        "\n  0x09018714 u32 1.06954752e+09 0x3fc00000\nvblank 11: a line was not run\n",
         ": peek u32 0x09018710\n  0x09018710 u32 4.2949672e+09 0xffffff9c\n",
     };
     for (size_t i = 0; i < sizeof expected / sizeof expected[0]; i++)

@@ -90,9 +90,11 @@ git diff tools/psp_oracle/manifest.json
 It follows constant addresses along every path through a function. The small ones it lists
 (`4@0x00000008`) come from the C library, where a register holds NULL or a number on one path and a
 pointer on another; `more` stands for a pointer that takes more values than are listed, as in a loop.
-A store through a pointer from memory or from a caller, or a path put together at run time, is not
-seen, so the import list and the source review still matter. A helper PRX that a
-probe loads by itself is not checked.
+A store into a constant block at an index that only the run knows is listed as the block and
+`+index` (`4@0xbc100000+index`). A store through a pointer from memory or from a caller, an address
+built with a subtraction, a right shift, `xori` or `ins`, or a path put together at run time, is not seen,
+so the import list and the source review still matter. A helper PRX that a probe loads by itself is
+not checked.
 
 After a run, the runner reads the raw host0 record a second time (`raw_record_disagreements` in
 `run_psplink.py`), without any code from the first reader, and rejects the case when the two readings

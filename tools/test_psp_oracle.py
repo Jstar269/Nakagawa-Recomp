@@ -6021,10 +6021,81 @@ class ProbeInspectionTests(unittest.TestCase):
             ("by a conditional move",
              (0x8C820000, 0x3C03BC10, 0x0064100B,  # lw v0, 0(a0); lui v1; movn v0, v1, a0
               0xAC450050)),                        # sw a1, 0x50(v0)
+            ("kept by a conditional move",
+             (0x3C02BC10, 0x8C830000, 0x0064100B,  # lui v0; lw v1, 0(a0); movn v0, v1, a0
+              0xAC450050)),                        # sw a1, 0x50(v0)
+            ("where a branch is not taken",
+             (0x3C02BC10, 0x14800002, 0x00000000,  # lui v0; bnez a0, +4; nop
+              0xAC450050)),                        # sw a1, 0x50(v0)
+            ("at a constant that a shift builds",
+             (0x3C02EF04, 0x24420014, 0x00021080,  # lui v0, 0xef04; addiu v0, v0, 0x14; sll v0, v0, 2
+              0xAC450000)),                        # sw a1, 0(v0)
+            ("below its base",
+             (0x3C02BC10, 0x24420060,              # lui v0, 0xbc10; addiu v0, v0, 0x60
+              0xAC45FFF0)),                        # sw a1, -0x10(v0)
         ):
             with self.subTest(name):
                 problems = self.refused(self.module((*self.CODE[:-2], *extra, *self.CODE[-2:])))
                 self.assertIn("absolute stores: 4@0xbc100050: reviewed 0, found 1", problems)
+
+    def test_a_store_at_an_index_names_its_block(self) -> None:
+        """Nobody but the run knows the index, so the block at the constant is what is listed."""
+        for name, extra, block in (
+            ("a pixel of a frame",                 # ((u32 *)0x44000000)[y * 512 + x] = colour
+             (0x00055240, 0x01445021, 0x000A5080,  # sll t2, a1, 9; addu t2, t2, a0; sll t2, t2, 2
+              0x3C024400, 0x004A1021, 0xAC460000),  # lui v0, 0x4400; addu v0, v0, t2; sw a2, 0(v0)
+             "4@0x44000000"),
+            ("a register block",                   # ((u32 *)0xbc100050)[i] = value
+             (0x00041880, 0x3C02BC10, 0x00621021,  # sll v1, a0, 2; lui v0, 0xbc10; addu v0, v1, v0
+              0xAC450050), "4@0xbc100050"),        # sw a1, 0x50(v0)
+            ("a masked index",
+             (0x30830003, 0x00031880,              # andi v1, a0, 3; sll v1, v1, 2
+              0x3C02BC10, 0x00431025, 0xAC450050),  # lui v0, 0xbc10; or v0, v0, v1; sw a1, 0x50(v0)
+             "4@0xbc100050"),
+            ("a block that is scaled with its index",
+             (0x3C06EF04, 0x00861821, 0x00031880,  # lui a2, 0xef04; addu v1, a0, a2; sll v1, v1, 2
+              0xAC650050), "4@0xbc100050"),        # sw a1, 0x50(v1)
+            ("a pointer that walks through the block, and an index",
+             (0x3C02BC10, 0x00441821, 0xAC650050,  # lui v0, 0xbc10; addu v1, v0, a0; sw a1, 0x50(v1)
+              0x14C0FFFD, 0x24420004), "4@0xbc100050"),         # bnez a2, +1; addiu v0, v0, 4
+            ("an index that one of two paths knows",
+             (0x3C02BC10, 0x00001821, 0x10800002, 0x00000000,   # lui v0; move v1, zero; beqz a0, +5
+              0x8CA30000,                          # lw v1, 0(a1)
+              0x00431021, 0xAC450050), "4@0xbc100050"),         # addu v0, v0, v1; sw a1, 0x50(v0)
+            ("an index that only the other path knows",
+             (0x3C02BC10, 0x8CA30000, 0x10800002, 0x00000000,   # lui v0; lw v1, 0(a1); beqz a0, +5
+              0x00001821,                          # move v1, zero
+              0x00431021, 0xAC450050), "4@0xbc100050"),         # addu v0, v0, v1; sw a1, 0x50(v0)
+        ):
+            with self.subTest(name):
+                problems = self.refused(self.module((*self.CODE[:-2], *extra, *self.CODE[-2:])))
+                self.assertIn(f"absolute stores: {block}+index: reviewed 0, found 1", problems)
+
+    def test_a_block_among_many_constants_is_still_named(self) -> None:
+        few = [word for low in range(1, user_mode_imports.MAX_CONSTANTS + 1)
+               for word in (0x24030000 | low, 0x0064100B)]     # addiu v1, zero, low; movn v0, v1, a0
+        code = (*few, 0x3C03BC10, 0x0064100B,       # lui v1, 0xbc10; movn v0, v1, a0
+                0x00451021, 0xAC450000)            # addu v0, v0, a1; sw a1, 0(v0)
+        stores = user_mode_imports._absolute_stores(dict(zip(range(0x100, 0x200, 4), code, strict=False)),
+                                                    set(), set())
+        self.assertEqual(stores, ["4@0xbc100000+index"])
+
+    def test_an_index_that_is_known_or_into_the_module_names_no_block(self) -> None:
+        def stores(code: tuple[int, ...], relocated: set[int]) -> list[str]:
+            return list(user_mode_imports._absolute_stores(
+                dict(zip(range(0x100, 0x200, 4), code, strict=False)), relocated, set()))
+
+        # lui v0, 0xbc10; beqz a0, +4; addiu v1, zero, 4 (delay slot); nop; addu v0, v0, v1; sw a1, 0(v0)
+        known = (0x3C02BC10, 0x10800002, 0x24030004, 0x00000000, 0x00431021, 0xAC450000)
+        self.assertEqual(stores(known, set()), ["4@0xbc100004"])
+        # lui v0, %hi(table); addu v0, v0, v1; sw a1, %lo(table)(v0)
+        self.assertEqual(stores((0x3C020001, 0x00431021, 0xAC450010), {0x100, 0x108}), [])
+        # A loop's counter, added to a pointer from the caller: move v1, zero; addu v0, a0, v1;
+        # sb a1, 0(v0); bnez a2, +1; addiu v1, v1, 1
+        self.assertEqual(stores((0x00001821, 0x00831021, 0xA0450000, 0x14C0FFFD, 0x24630001), set()), [])
+        # An offset into what a0 points to, and a small negative one: addiu v0, zero, 8 or -8; addu; sw
+        for low in (0x0008, 0xFFF8):
+            self.assertEqual(stores((0x24020000 | low, 0x00441021, 0xAC450000), set()), [])
 
     def test_a_switch_keeps_what_its_function_set(self) -> None:
         """The module's data names the case after ``jr v1``; the next function is out of reach."""
@@ -6090,6 +6161,9 @@ class ProbeInspectionTests(unittest.TestCase):
         for size in (0, 40, len(data) // 2, len(data) - 1):
             with self.subTest(size=size):
                 self.assertEqual(len(self.refused(data[:size])), 1)
+        longer = bytearray(data)                  # its last section claims one byte past the file
+        struct.pack_into("<I", longer, len(data) - 20, len(data) + 1 - struct.unpack_from("<I", data, len(data) - 24)[0])
+        self.assertRegex(self.refused(bytes(longer))[0], r"^section \d+ is cut short$")
 
     def test_the_command_writes_a_review_and_then_holds_a_build_to_it(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
