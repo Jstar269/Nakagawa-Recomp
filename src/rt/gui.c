@@ -456,7 +456,7 @@ static int pause_display_act(NkOverlayAction action, int (*set_fullscreen)(int o
 }
 #endif
 
-#ifdef SR_SDL3VK
+#if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
 /* The Settings page's Render scale row (ge_gpu.h, gegpu_set_render_scale): the next frame is drawn at
  * the scale picked. The launcher reads the event and keeps the scale for this game, so its next start
  * uses it (nk_render_scale_event_parse). A refused change leaves the scale in force: the row says what

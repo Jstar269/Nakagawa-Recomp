@@ -31027,7 +31027,7 @@ static void test_play_mode_depth_settings(void) {
         assert(player_app_save_settings(app, path) == NK_OK);
         {
             char *saved = read_text_file(path);
-            assert(saved && strstr(saved, "\"ffspeed\": \"4\"}") != NULL);
+            assert(saved && strstr(saved, "\"ffspeed\": \"4\", \"lines\": \"off\"}") != NULL);
             assert(strstr(saved, "\"TEST99001\": {\"mode\": \"library\", \"ffspeed\": \"3\"}") != NULL);
             free(saved);
         }
