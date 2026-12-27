@@ -61,12 +61,42 @@ int nk_rename_utf8(const char *from, const char *to);
  * neither a file's move is refused (-1), never done by a rename that could replace. A directory
  * is then moved by rename(), which can only take the place of an empty directory. */
 int nk_rename_noreplace_utf8(const char *from, const char *to);
+/* The same move for a folder that only Nakagawa writes, while the caller holds the lock every
+ * Nakagawa takes to write there (the stick lock). A file system that has neither hard links nor a
+ * no-replace rename (some shared folders of virtual machines, some FUSE file systems) says so for
+ * both; a file is then moved by rename() after a check that `to` is not there. The lock is what
+ * keeps `to` from appearing in between, so never call this without it. After any other error the
+ * move is refused (-1). Win32: the same as nk_rename_noreplace_utf8. */
+int nk_rename_noreplace_locked_utf8(const char *from, const char *to);
 
 /* The same move for a finished folder. On Windows a folder cannot be moved while any program has
  * a file in it open, as a virus scanner has for a moment after it was written, so the move is
  * tried again for up to three seconds (#5571). Not for the UI thread. Elsewhere an open file
  * blocks no move, and it is tried once. */
 int nk_rename_wait_utf8(const char *from, const char *to);
+/* The same wait for a move that replaces a file at `to`, as nk_rename_utf8 does: Windows refuses
+ * it also while a program has the old or the new file open (#5900). It replaces what is there when
+ * the wait ends, so never use it where something else could have come to `to` meanwhile. */
+int nk_replace_wait_utf8(const char *from, const char *to);
+/* What several moves in a row may wait, all together: each takes from it what it waited, and with
+ * nothing left a move is tried once. */
+typedef struct {
+    uint32_t left_ms;
+    bool also_when_closing;   /* nk_platform_end_move_waits doesn't end it */
+} NkMoveWait;
+/* nk_rename_noreplace_locked_utf8, waiting as above within `wait`. The caller holds that lock. */
+int nk_rename_locked_within_utf8(const char *from, const char *to, NkMoveWait *wait);
+/* nk_replace_wait_utf8 within `wait`. */
+int nk_replace_within_utf8(const char *from, const char *to, NkMoveWait *wait);
+/* The launcher closes: every wait of these moves ends after one more try, on any thread, and later
+ * ones try once. `end` is false only in a test. */
+void nk_platform_end_move_waits(bool end);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test seams: whether a program holds `from` or `to` at `now_ms`, on every host. With it set the
+ * waits run on a clock of their own, which only their pauses move, so a test takes no time. */
+extern bool (*g_nk_platform_test_move_held)(const char *from, const char *to, uint64_t now_ms);
+extern uint64_t g_nk_platform_test_move_clock_ms;
+#endif
 
 /* Filesystem and path utilities (all paths in UTF-8) */
 char nk_platform_path_separator(void);
@@ -95,7 +125,9 @@ bool nk_platform_dir_usable(const char *path);
 /* True only when the OS says the name does not exist: ENOENT or ENOTDIR on POSIX, and
  * ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND on Win32. Any other failure (access denied, an
  * unreadable parent) is not missing, so a caller about to delete a name must not take it for
- * gone. An entry of any kind, a directory included, is not missing. */
+ * gone. An entry of any kind, a directory included, is not missing. Win32 gives the same two
+ * errors for a path over MAX_PATH that is there, so such a path is asked for in the extended
+ * form (#6040): not missing, though the plain file calls can't open it. */
 bool nk_platform_path_missing(const char *path);
 /* Inspect the final component without following links or junctions. Callers
  * checking a relative path must inspect its parents first. MISSING is the
@@ -154,8 +186,9 @@ typedef struct {
 typedef bool (*NkDirSizedFn)(const NkDirSizedEntry *entry, void *ctx);
 /* nk_platform_list_dir_report_skipped for a walk that adds up sizes, with no call
    per file. A symlink or a junction is a NK_DIR_ENTRY_LINK, never followed; any
-   other reparse point, a cloud file not on this computer and any other kind of
-   entry go to skipped_name (required). */
+   other reparse point, a cloud file not on this computer, any other kind of
+   entry and, unlike that walk, a name with no UTF-8 form go to skipped_name
+   (required). */
 bool nk_platform_list_dir_sized(const char *dir, NkDirSizedFn fn, NkDirFileFn skipped_name,
                                 void *ctx);
 /* Flush f's buffered bytes and have the operating system put them on the disk
@@ -167,7 +200,7 @@ bool nk_platform_sync_file(FILE *f);
 bool nk_platform_random_bytes(void *out, size_t n);
 /* Put dir's own entries (names added, renamed or removed in it) on the disk:
  * fsync on the directory on POSIX, where a file system that cannot sync a
- * directory (EINVAL) counts as done. FlushFileBuffers on the directory's handle
+ * directory (EINVAL, ENOSYS, ENOTSUP) counts as done. FlushFileBuffers on the directory's handle
  * on Win32, where a file system that has no such flush counts as done too. */
 bool nk_platform_sync_dir(const char *dir);
 /* Call fn(root, ctx) for the root of each drive the computer has mounted that a user could
@@ -197,10 +230,18 @@ typedef enum {
  * another volume is mounted on), its kind comes from GetDriveTypeW, the same query the drive
  * scan makes, and an empty card reader raises no system dialog. POSIX: the kind is
  * NK_VOLUME_NOT_CHECKED, and a folder is a volume's top folder when it is "/" or a mount point
- * (its device differs from its parent's). False, with nothing set, when the path does not
- * exist or cannot be resolved. */
+ * (its device differs from its parent's and, on Linux, the mount table names it, so a btrfs
+ * subvolume inside a drive is an ordinary folder). False, with nothing set, when the path does
+ * not exist or cannot be resolved. */
 bool nk_platform_volume_info(const char *path, NkVolumeKind *kind, bool *is_volume_root,
                              char *resolved, size_t resolved_size);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+/* Test seam, Win32 only: the listing levels that give file IDs fail, as on a drive without them. */
+void nk_platform_test_set_no_file_ids(bool refuse);
+/* Test seam, POSIX only: `path` counts as on another device than its parent, and the mount table
+ * is read from `mount_table` (NULL: the system's). NULL for both turns it off. */
+void nk_platform_test_set_other_device(const char *path, const char *mount_table);
+#endif
 /* The space the regular files under path take (path itself when it is a file):
  * each file once, however many names (hard links) it has there (#4557). Built on
  * nk_platform_list_dir_sized, so the sizes come from the listing. A symlink,
@@ -225,8 +266,14 @@ typedef struct {
        file it cannot open keeps 0 (not known) and still counts, instead of failing
        the walk. */
     bool want_links;
+    /* Set before the first walk to be able to end one: asked at each file, and true
+       fails the walk (#5531). */
+    bool (*stop)(void *ctx);
+    void *stop_ctx;
     /* Every name met: what a copy of the trees writes, links not kept. */
     uint64_t name_bytes;
+    /* Entries the listings could not size (skipped_name of nk_platform_list_dir_sized). */
+    size_t unsized;
     NkTreeName *names;
     size_t count, capacity;
 } NkTreeTally;
@@ -248,6 +295,13 @@ void nk_platform_tree_tally_free(NkTreeTally *tally);
  * top-level child named skip_child (NULL for none) is kept, and then so is
  * path. A missing path is already gone: true. */
 bool nk_platform_remove_tree(const char *path, const char *skip_child);
+/* Asked after each file, link or folder nk_platform_remove_tree_steps deleted;
+ * false stops the removal there. */
+typedef bool (*NkRemoveStepFn)(void *ctx);
+/* nk_platform_remove_tree with a step (NULL for none). False too when a step
+ * stopped it: what is left can be removed by another call (#5531). */
+bool nk_platform_remove_tree_steps(const char *path, const char *skip_child,
+                                   NkRemoveStepFn step, void *ctx);
 /* Remove the directory at path only when it is empty: one call the host refuses
  * for a directory that holds anything, so an entry another program adds at the
  * same moment is never removed (Win32 RemoveDirectoryW, POSIX rmdir). False when
@@ -257,6 +311,11 @@ int64_t nk_platform_get_file_size(const char *path);
 /* Bytes this user can still write on the volume holding `path`, an existing file or
  * directory. False, leaving *available alone, when the volume cannot be asked. */
 bool nk_platform_available_disk_bytes(const char *path, uint64_t *available);
+/* Ask the system not to sleep by itself (on), or take that back (off). The display may still go
+ * dark. Win32 ties the request to the calling thread, so one thread that outlives the request
+ * makes both calls. True on Android, where the app's build service already holds the processor
+ * awake. False when the host refuses, or on Linux and macOS, which have no request here. */
+bool nk_platform_keep_awake(bool on);
 /* Create a directory and its missing parents. False when it is not there afterwards; the OS
  * error (nk_platform_last_os_error) is then the one that stopped it. */
 bool nk_platform_mkdir_p(const char *dir_path);
@@ -624,6 +683,46 @@ void nk_platform_file_lock_release(NkFileLock *lock);
    descriptor (nk_platform_spawn_locked_process) keeps the lock until it exits. Win32 has no
    inherited reference, so this is nk_platform_file_lock_release there. */
 void nk_platform_file_lock_drop(NkFileLock *lock);
+/* A worker's pause between two tries, under a second. Never on the thread that draws. */
+void nk_platform_sleep_ms(unsigned ms);
+
+#ifdef NK_PLATFORM_MOVE_WAIT
+/* The waiting moves' one loop, for the hosts' own files alone: each defines the three below it. */
+static uint64_t move_clock_ms(void);
+static bool move_waits_ended(void);
+/* One try. *held: a program has one of the two open, so a later try may do. */
+static int move_try(const char *from, const char *to, int (*move)(const char *, const char *), bool *held);
+
+static int move_wait(const char *from, const char *to, int (*move)(const char *, const char *),
+                     NkMoveWait *wait) {
+    uint64_t before = 0u;
+    for (bool first = true;; first = false) {
+        bool held;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+        const bool on_test_clock = g_nk_platform_test_move_held != NULL;
+        if (on_test_clock && g_nk_platform_test_move_held(from, to, g_nk_platform_test_move_clock_ms)) {
+            held = true;
+            errno = EACCES;
+        } else
+#endif
+        {
+            const int moved = move_try(from, to, move, &held);
+            if (!held) return moved;
+        }
+        /* The system's error is the last try's, for a caller that names it. */
+        if (wait->left_ms == 0u || (!wait->also_when_closing && move_waits_ended())) return -1;
+        if (first) before = move_clock_ms();
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+        if (on_test_clock) g_nk_platform_test_move_clock_ms += 50u;
+        else
+#endif
+        nk_platform_sleep_ms(50u);
+        const uint64_t now = move_clock_ms();
+        wait->left_ms = now - before < wait->left_ms ? wait->left_ms - (uint32_t)(now - before) : 0u;
+        before = now;
+    }
+}
+#endif
 
 /* Structured path routing */
 bool nk_platform_get_path(NkPathType type, char *out_path, size_t max_len);
@@ -813,6 +912,9 @@ typedef struct {
        child and a title is another app process: the process calls below take this handle
        down the fork/exec route instead of the title route. False everywhere else. */
     bool tool_child;
+    /* Set by nk_platform_terminate_process for an Android title, whose process may not exist
+       yet: every later look at it ends it, or keeps it from starting. False everywhere else. */
+    bool stop_requested;
 } NkProcessHandle;
 
 /* What the OS error a refused process start carries says about the refusal.
@@ -970,7 +1072,8 @@ bool nk_platform_bring_process_window_to_front(const NkProcessHandle *process);
    and reaps the child (up to about 3 s). Win32 terminates its job and the process and waits
    up to NK_PLATFORM_TERMINATE_WAIT_MS. On both, is_active stays true when it had not ended
    by then, and the handle stays valid for a later nk_platform_is_process_running. The
-   caller's thread blocks for that wait. */
+   caller's thread blocks for that wait. An Android title gets SIGKILL and up to 1 s; one whose
+   process does not exist yet is told not to start, and counts as ended only once it is. */
 #define NK_PLATFORM_TERMINATE_WAIT_MS 2000
 void nk_platform_terminate_process(NkProcessHandle *process);
 void nk_platform_close_process(NkProcessHandle *process);
@@ -997,6 +1100,11 @@ typedef enum {
 } NkHostKind;
 
 NkHostKind nk_platform_host_kind(void);
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) || defined(NK_PLAYER_UI_REGRESSION_TEST)
+/* Test builds only: nk_platform_host_kind answers `host` from now on, so that a test on a PC
+   runs the player's own callers as on an Android device (#4922). Nothing else changes host. */
+void nk_platform_test_set_host_kind(NkHostKind host);
+#endif
 
 /* Whether nobody can write to this folder because its file system is read-only, rather than
    for want of permission: true for /usr on a Linux system that is updated as one image, where
@@ -1076,6 +1184,18 @@ static inline const char *nk_device_form_name(int form) {
 
 NkDeviceForm nk_platform_device_form(void);
 
+/* This is a desktop computer, so words for the person say "this PC"; on any other device they
+   say "this device" (#5109). NK_DEVICE_UNKNOWN goes by the host alone, as before. For wording
+   only: whether this host can build games or take a dropped file is a question of the host. */
+static inline bool nk_device_is_pc(NkHostKind host, NkDeviceForm form) {
+    return host != NK_HOST_ANDROID && (form == NK_DEVICE_UNKNOWN || form == NK_DEVICE_DESKTOP);
+}
+
+/* The one word for this machine inside a sentence: "PC" or "device". */
+static inline const char *nk_device_word(NkHostKind host, NkDeviceForm form) {
+    return nk_device_is_pc(host, form) ? "PC" : "device";
+}
+
 /* Linux Steam integration: discover the common per-user Steam root and conservatively check
    `$HOME/.steam/steam.pid`. The supplied account check distinguishes usable roots from ones
    containing only a userdata directory. These POSIX helpers return false on non-Linux hosts. */
@@ -1154,6 +1274,19 @@ long nk_platform_local_pipe_read(NkLocalPipe *pipe, void *buf, size_t cap);
 /* Close it; safe on a zeroed or closed pipe. */
 void nk_platform_local_pipe_close(NkLocalPipe *pipe);
 
+/* Opening many files side by side. Microsoft Defender scans a file it holds no current verdict for
+   when the file is opened, about 10 ms each on an NVMe SSD, and scans of different files run at the
+   same time (#4813, #4820).
+   nk_platform_file_open_threads: how many threads, at most `most`, to open `count` files on; 1 where
+   more threads save nothing (few files, one processor, or not Win32).
+   nk_platform_run_slots: calls run(ctx, slot) once for each slot below count and returns when every
+   call has ended. With threads above 1 on Win32 the calls overlap, on that many threads, this one
+   included; fewer when a thread cannot start. Elsewhere they run in turn on this thread. Returns the
+   threads it started. */
+size_t nk_platform_file_open_threads(size_t count, size_t most);
+size_t nk_platform_run_slots(size_t count, size_t threads, void (*run)(void *ctx, size_t slot),
+                             void *ctx);
+
 /* The OS error code of the last failed nk_platform or nk_*_utf8 file call on this thread:
    GetLastError() on Win32, errno on POSIX. Read it straight after the failing call. */
 int nk_platform_last_os_error(void);
@@ -1162,7 +1295,8 @@ int nk_platform_last_os_error(void);
    leaves an older error in place. */
 void nk_platform_clear_stream_error(void);
 int nk_platform_last_stream_error(void);
-/* Whether an OS error code says that the disk is full, or that a path is too long. */
+/* Whether an OS error code says that the disk, or the user's share of it, is full, or that a
+   path is too long. */
 bool nk_platform_os_error_is_disk_full(int os_error);
 bool nk_platform_os_error_is_path_too_long(int os_error);
 

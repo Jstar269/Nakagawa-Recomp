@@ -34,6 +34,7 @@
     X("NK_ANDROID_LOG_FILE", "path", "unset (logcat only)", "core/nk_platform_posix.c", "Android only: file the host appends each stdout and stderr line to, beside logcat.") \
     X("NK_ANDROID_PACKAGE_INBOX", "path", "unset (set by the Android launcher)", "core/nk_platform_posix.c", "Arm64 Android only: the app-specific external inbox for PC-built packages and title input identities.") \
     X("NK_INPUT_PROFILE", "path", "unset: SR_INPUT_PROFILE, then input_profile.json in the config folder", "core/nk_input_profile.c", "Input profile the runtime loads; the launcher sets it to a disc's own mapping.") \
+    X("NK_TEST_VRAMDUMP_LOG", "path", "unset (the self-test sets it for its child)", "hle_thread_selftest.c", "Test only: file the VRAM dump self-test's child (--vramdump-present-child) sends its standard error to.") \
     X("NK_VIDEOREC_FAKE_FFMPEG", "string", "unset (the self-test sets it per case)", "videorec_selftest.c", "How the videorec self-test, run as a fake FFmpeg, ends: enc= and mux= each ok, slow:MS, fail, dead or crash.") \
     X("NK_VIDEOREC_FAKE_STALLS", "path", "unset (the self-test and the display smoke set it)", "videorec_selftest.c", "Test only: file the stalling fake FFmpeg (the videorec self-test) writes its stall count, the stalls that held the recorder and their time to.") \
     X("PATH", "system", "set by the host", "videorec.c", "Searched, absolute entries only, for the FFmpeg executable a recording encodes with.") \
@@ -72,9 +73,10 @@
     X("SR_CBLOG", "flag-presence", "off", "debug.h,hle.c,hle_kernel_module.c,hle_kernel_thread.c,hle_umd.c", "Logs kernel callback creation, notification and registration events and enables the misc debug class.") \
     X("SR_CBSNAP", "flag-presence", "off", "sched.c", "Diagnostic switch read in sched.c that enables callback snapshots at each delivered vblank.") \
     X("SR_CHEATS", "string", "off", "cheats.c", "Set to exactly 1 to apply the user's CWCheat file each VBLANK; set by the launcher from the player's Cheats setting (#2639).") \
-    X("SR_CHEATS_CHOICES", "path", "unset (the cheat file decides)", "cheats.c", "The Cheats panel's saved choices: a cheat is on only when they name it; the launcher names cheats/<DISC-ID>.choices, or exports it empty (#2639).") \
+    X("SR_CHEATS_CHOICES", "path", "unset (the cheat file decides)", "cheats.c", "The Cheats panel's saved choices: a cheat is on only when they name it; the launcher names the open list's file or exports it empty (#2639).") \
     X("SR_CHEATS_FILE", "path", "unset (no cheats)", "cheats.c", "The CWCheat file SR_CHEATS=1 reads; the launcher names cheats/<DISC-ID>.ini in the user data folder, or the --cheats-file path.") \
     X("SR_CODE_CAPTURE", "path", "unset (no capture written)", "recomp.c", "Folder to which a run stopped by a call into unowned RAM writes the code around the target, for tools/code_capture.py (#1933).") \
+    X("SR_CONTENT_CADENCE", "flag-nonzero", "off", "perf.c", "With the performance counters on, counts the shown frames whose picture changed, repeated or could not be sampled; never reads the GPU back.") \
     X("SR_DATAROOT", "path", "unset", "hle_thread_selftest.c", "Extracted data root directory used to serve guest files from the host; the self-test saves and restores it.") \
     X("SR_DEBUG", "list", "unset (legacy per-subsystem variables decide)", "debug.h,hle.c", "Bitmask (strtoul, base 0) selecting debug log categories; 0x08 also enables GE display-list dumping.") \
     X("SR_DEBUG_THREAD_LOG", "flag-presence", "off", "hle_kernel_interrupt.c", "Diagnostic switch read in hle_kernel_interrupt.c for thread and interrupt logging.") \
@@ -94,6 +96,7 @@
     X("SR_EXPECT_DATA_FILE_COUNT", "number", "unset", "hle_thread_selftest.c", "Expected data-file count the title-config self-test compares with sr_title_config_expected_data_file_count().") \
     X("SR_EXPECT_HLE_DIAGNOSTICS", "string", "unset", "hle_thread_selftest.c", "Expected HLE diagnostics state that the title-config self-test compares against.") \
     X("SR_EXPERIMENTAL_60HZ", "string", "unset (the stock 30 Hz game logic)", "ace.c", "Exactly 1 runs an enhancement-package build's 60 FPS game logic (read by the code tools/codegen.py generates for that build); a Lite build fixes it to 0.") \
+    X("SR_FAST_FORWARD_SPEED", "number", "3", "sched.c", "How many times normal speed fast forward runs at in an Enhanced or Ace run, 2 to 8; a number outside that takes the nearest.") \
     X("SR_FBDIAG", "flag-presence", "off", "hle_display.c", "Prints a FRAMEBUF MISMATCH warning when the presented buffer differs from the GE draw target.") \
     X("SR_FBDUMP", "number", "off", "ge.c,hle_display.c", "Frame count (vcount) from which a framebuffer dump is captured; also enables the GE list snapshot.") \
     X("SR_FBSNAP", "number", "0 (off)", "debug.h,ge.c,hle_display.c", "Takes periodic framebuffer snapshots; a value below 2 selects 40 snapshots, otherwise the value is the snapshot count.") \
@@ -104,13 +107,14 @@
     X("SR_FLASH0_TEST_ROOT", "path", "unset (test requires it)", "hle_thread_selftest.c", "Synthetic flash0 root directory handed to the flash0 font self-tests.") \
     X("SR_FLIGHT", "string", "unset (flight recorder off)", "flight_recorder.c", "Flight recorder spec of the form classes;limit selecting event classes and a record limit.") \
     X("SR_FLIGHT_OUTPUT", "path", "flight-recorder.json", "flight_recorder.c", "File the flight recorder writes its JSON dump to.") \
+    X("SR_FLIGHT_SERVICE", "list", "unset: the service class records every import", "flight_recorder.c", "Comma list of at most 16 import NIDs the flight recorder's service class is limited to.") \
     X("SR_FLIGHT_TRIGGER", "string", "unset: no trigger, recorder behaves as before", "flight_recorder.c", "Flight-recorder stop trigger spec: pc:ADDR, ge-draw:N, watch or checkpoint:KIND:N:AFTER.") \
     X("SR_FONTDIR", "path", "unset", "hle_thread_selftest.c", "Font cache directory; the flash0 self-test sets it to a test cache and restores it.") \
     X("SR_FONTLOG", "flag-presence", "off", "debug.h,flash0_font.c,hle_data.c,hle_font.c,hle_system.c", "Enables font and flash0 font-serving diagnostic logging to stderr.") \
     X("SR_FPS_CAP", "number", "native scanout rate (also for empty or 'native')", "gui.c", "Caps presented frames per second; values above 240 clamp to 240, 0 is accepted, invalid text uses native.") \
     X("SR_FSDIR", "path", "fs", "hle_host.c,hle_io.c,hle_thread_selftest.c", "Legacy flat Memory Stick folder; an ms0: read-open miss imports a file found there into memstick, and self-tests save and restore it.") \
     X("SR_FULLSCREEN", "flag-nonzero", "off (windowed)", "gpu_sdl3vk/sdl3vk.c", "When nonzero, the presenter asks SDL for desktop fullscreen before creating the Vulkan surface. Android is always fullscreen (immersive), whatever the value.") \
-    X("SR_GAME_TITLE", "string", "unset (default window caption)", "driver.c,gui.c", "Title text for the window caption and pause overlay, sanitized before use; set by the launcher.") \
+    X("SR_GAME_TITLE", "string", "unset (default window caption)", "recomp.h", "Title text for the window caption and pause overlay, sanitized before use; set by the launcher.") \
     X("SR_GEDUMP", "flag-presence", "off", "ge.c,hle.c", "Enables GE display list dump logging and framebuffer snapshots.") \
     X("SR_GELOG", "flag-presence", "off", "debug.h,ge.c,hle.c,hle_ge.c", "Enables GE command-list logging, including a message when a GE stall address is reached.") \
     X("SR_GEMAT", "flag-presence", "off", "ge.c", "When set, prints the world and view matrices of the first 16 primitives to stderr.") \
@@ -243,6 +247,7 @@
     X("SR_REAL_MODULE_START", "string", "unset (module_start runs for libfont only)", "hle_kernel_module.c,hle_thread_selftest.c", "1 lets module_start run for any module, 0 for none; other values are ignored with a warning.") \
     X("SR_RECORD", "path", "unset (no recording)", "cheats.c,replay_checkpoint.c", "Records the run (checkpoints, pad samples, keyboard answers) to this file for SR_REPLAY; needs SR_DETERMINISTIC_CLOCK=1.") \
     X("SR_REDUCE_MOTION", "string", "Automatic (system setting)", "gui.c,overlay/overlay_host.c", "Player's Reduce motion choice for the overlay, falling back to the platform preference.") \
+    X("SR_RENDER_SCALE_NOT_KEPT", "flag-nonzero", "off (the launcher keeps it)", "gui.c", "Set while the launcher's Performance mode is on: a render scale picked in the pause menu is for this run only, so its row does not say it is saved.") \
     X("SR_REPLAY", "path", "unset (no replay)", "cheats.c,replay_checkpoint.c", "Replays an SR_RECORD file in a fresh run, checking each checkpoint; prints one REPLAY_ verdict and goes live when used up.") \
     X("SR_REPLAY_CHECKPOINTS", "path", "unset (no checkpoints)", "replay_checkpoint.c", "Writes digests of the threads, scheduler, VRAM and RAM every N vblanks to this file; tools/nkstate.py ckpt-diff names where two runs split.") \
     X("SR_REPLAY_CHECKPOINT_EVERY", "number", "60", "replay_checkpoint.c", "Vblanks between checkpoints for SR_REPLAY_CHECKPOINTS and SR_RECORD, 1..100000; another value stops the run.") \

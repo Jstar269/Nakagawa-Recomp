@@ -63,7 +63,7 @@ void flash0_user_data_root(char *dst, size_t capacity);
 #ifdef SR_GUI_PRESENT_SELFTEST
 #include "overlay/nk_overlay.h"  /* the pause display rows' actions and pacing choices */
 #ifdef SR_SDL3VK
-bool nk_overlay_system_choice(const char *choice, bool system);
+#include "overlay/overlay_host.h" /* the VRAM page's window, which the selftest supplies */
 #endif
 #endif
 #ifdef _WIN32
@@ -490,6 +490,18 @@ static void gui_pause_render_scale(int scale) {
         strcmp(err, GEGPU_RESCALE_NOT_RUNNING) == 0 ? NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_NEEDS_VULKAN)
         : strcmp(err, GEGPU_RESCALE_AUTHENTIC) == 0 ? NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_ORIGINAL)
                                                     : NK_UI_STR(OVERLAY_SETTINGS_RENDER_SCALE_FAILED);
+}
+
+/* Whether the launcher that started this run keeps the row's choice: the desktop one does, from the
+ * event file it names, unless it started the run in Performance mode (#5339). The Android app does not
+ * read the event yet. */
+static bool gui_pause_render_scale_saved(void) {
+#ifdef __ANDROID__
+    return false;
+#else
+    const char *events = getenv("SR_BOOT_EVENT_FILE"), *not_kept = getenv("SR_RENDER_SCALE_NOT_KEPT");
+    return events && events[0] && !(not_kept && not_kept[0] && strcmp(not_kept, "0") != 0);
+#endif
 }
 #endif
 
@@ -969,18 +981,25 @@ static int render_notice_draw_result(RenderNotice *n, int asked, int drawn, char
 
 static int s_dialog_ui_unavailable;
 #if defined(SR_SDL3VK) || defined(SR_GUI_PRESENT_SELFTEST)
-/* A presented frame's UI pass asked to draw a message dialog or save list (`asked`) and did or did
- * not record draws for it (`drawn`, ace_ui_record; #3507). On a failed draw, abandon the open
- * dialog at once so the pad returns to the title and the pause is no longer refused. When the
- * pass itself drew nothing (`pass_drew` 0), also mark the dialog UI unavailable so gui_dialog_host
- * answers 0 for later dialogs; when it drew, only this dialog could not be shown whole. A
- * successful record is acknowledged to dialog_ui only after vkQueuePresentKHR succeeds
- * (gui_ace_ui_done). */
-static void gui_dialog_draw_result(int asked, int drawn, int pass_drew) {
-    if (!asked || drawn) return;
-    if (pass_drew) {
-        sr_dialog_ui_not_whole();
+/* A presented frame's UI pass asked to draw a message dialog or save list (`asked`), and this
+ * became of it (ace_ui_record; #3507). On a failed draw, mark the dialog UI unavailable so
+ * gui_dialog_host answers 0 for later dialogs, and abandon the open dialog at once so the pad
+ * returns to the title and the pause is no longer refused. A question the working display cannot
+ * show whole is closed alone, and later dialogs open as usual (#5931). A successful record is
+ * acknowledged to dialog_ui only after vkQueuePresentKHR succeeds (gui_ace_ui_done). */
+static void gui_dialog_draw_result(int asked, DialogUiResult result) {
+    if (!asked) return;
+    switch (result) {
+    case DIALOG_UI_DRAWN:
         return;
+    case DIALOG_UI_NO_ROOM:
+        sr_dialog_ui_unshown("the window is too small to show the whole dialog");
+        return;
+    case DIALOG_UI_NO_GLYPH:
+        sr_dialog_ui_unshown("the UI fonts cannot draw one of its characters");
+        return;
+    case DIALOG_UI_FAILED:
+        break;
     }
     s_dialog_ui_unavailable = 1;
     sr_dialog_ui_drawn(0);
@@ -1290,6 +1309,8 @@ static void sr_gui_feed_keyboard(void) {
             case SDL3VK_KEY_ENTER:
             case SDL3VK_KEY_DONE:   sr_dialog_ui_key(MSGDIALOG_KEY_SELECT); break;
             case SDL3VK_KEY_ESCAPE: sr_dialog_ui_key(MSGDIALOG_KEY_CANCEL); break;
+            case SDL3VK_KEY_DIALOG_TAP:    sr_dialog_ui_tap(ev[i].field, (int)ev[i].codepoint); break;
+            case SDL3VK_KEY_DIALOG_SCROLL: sr_dialog_ui_scroll(ev[i].field, (int)ev[i].codepoint); break;
             case SDL3VK_KEY_TEXT:
                 if (ev[i].codepoint == 'x' || ev[i].codepoint == 'X')
                     sr_dialog_ui_key(MSGDIALOG_KEY_SELECT);
@@ -1306,7 +1327,10 @@ static void sr_gui_feed_keyboard(void) {
         case SDL3VK_KEY_DOWN:      sr_osk_overlay_key(OSK_KEY_DOWN); break;
         case SDL3VK_KEY_LEFT:      sr_osk_overlay_key(OSK_KEY_LEFT); break;
         case SDL3VK_KEY_RIGHT:     sr_osk_overlay_key(OSK_KEY_RIGHT); break;
-        case SDL3VK_KEY_ENTER:     sr_osk_overlay_key(OSK_KEY_SELECT); break;
+        case SDL3VK_KEY_HOME:      sr_osk_overlay_key(OSK_KEY_HOME); break;
+        case SDL3VK_KEY_END:       sr_osk_overlay_key(OSK_KEY_END); break;
+        case SDL3VK_KEY_SELECT:    sr_osk_overlay_key(OSK_KEY_SELECT); break;
+        case SDL3VK_KEY_ENTER:     sr_osk_overlay_key(OSK_KEY_ENTER); break;
         case SDL3VK_KEY_ESCAPE:    sr_osk_overlay_key(OSK_KEY_CANCEL); break;
         case SDL3VK_KEY_TAB:       sr_osk_overlay_key(OSK_KEY_CONFIRM); break;
         /* The system screen keyboard's Enter finishes the field (#4003): the guest's OSK gets
@@ -1432,7 +1456,32 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_KEYDOWN && w == VK_ESCAPE) { PostQuitMessage(0); return 0; }
     /* F1 hides the render notice (#2151): this window has no pause menu to do it. */
     if (m == WM_KEYDOWN && w == VK_F1) { gui_render_notice_dismiss(); return 0; }
-    return DefWindowProc(h, m, w, l);
+    return DefWindowProcW(h, m, w, l);
+}
+
+/* The GDI window is a Unicode one, so its caption keeps the letters outside the PC's code page
+ * (#5636). That takes the W function for the class, the window and the default procedure alike: a
+ * class registered with RegisterClassA makes an ANSI window whatever creates it.
+ * Returns 0, or the Win32 error that refused the class. */
+static DWORD gdi_window_class_register(void) {
+    WNDCLASSW wc = {0};
+    wc.lpfnWndProc = wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"psp_recomp";
+    wc.hCursor = LoadCursor(0, IDC_ARROW);
+    DWORD error = RegisterClassW(&wc) ? 0u : GetLastError();
+    /* A class left by an earlier gui_init is still the one this window needs. */
+    return error == ERROR_CLASS_ALREADY_EXISTS ? 0u : error;
+}
+
+/* `title` is UTF-8, bounded by SR_WINDOW_TITLE_CAP as sr_window_title_format makes it; one that
+ * does not convert leaves the plain SR_APP_TITLE. NULL as CreateWindowW, with its last error. */
+static HWND gdi_window_create(const char *title, DWORD style, int x, int y, int w, int h) {
+    WCHAR caption[SR_WINDOW_TITLE_CAP];   /* UTF-16 never takes more units than UTF-8 takes bytes */
+    const int cap = (int)(sizeof(caption) / sizeof(caption[0]));
+    if (!title || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, title, -1, caption, cap))
+        MultiByteToWideChar(CP_UTF8, 0, SR_APP_TITLE, -1, caption, cap);
+    return CreateWindowW(L"psp_recomp", caption, style, x, y, w, h, 0, 0, GetModuleHandleW(NULL), 0);
 }
 #endif /* _WIN32: the keyboard fallback and the window class are Win32-only */
 
@@ -1484,8 +1533,8 @@ static char s_host_toast_detail[64];
 static NkUiImage s_host_toast_badge;
 static int s_host_toast_has_badge;
 static int s_ui_dialog_asked; /* the in-progress present asked to draw a dialog (#3507) */
-static int s_ui_dialog_drawn; /* ... and ace_ui_record recorded at least one draw for it */
-static int s_ui_pass_drew;    /* ... and ace_ui_record recorded any draw at all */
+static DialogUiReport s_ui_dialog; /* ... and what ace_ui_record says became of it */
+static int s_ui_cheats_marker_drawn; /* this present's UI pass drew the cheats marker */
 /* The toast shows one of the runtime's own messages (gui_toast): its caption. */
 static int s_host_toast_is_runtime;
 static char s_runtime_toast_head[GUI_TOAST_HEAD_MAX];
@@ -1810,8 +1859,8 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     char logic[64];
     uint64_t now = SDL_GetTicksNS();
     s_ui_dialog_asked = 0;
-    s_ui_dialog_drawn = 0;
-    s_ui_pass_drew = 0;
+    memset(&s_ui_dialog, 0, sizeof(s_ui_dialog));
+    s_ui_cheats_marker_drawn = 0;
     s_memory_notice.drawn = 0;
     memset(&f, 0, sizeof(f));
     f.pixel_w = (int)p->width;
@@ -1859,8 +1908,12 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     }
     /* The message dialog and the save list (#3389), in any mode: they are the console's own
      * dialogs, drawn over the frame at the window's resolution, never into it. */
-    if (sr_msgdialog_overlay_active()) f.dialog = sr_msgdialog_overlay_view();
+    if (sr_msgdialog_overlay_active()) {
+        f.dialog = sr_msgdialog_overlay_view();
+        f.dialog_top = sr_dialog_ui_msg_top();
+    }
     if (sr_savelist_overlay_active()) f.save_list = sr_savelist_overlay_view();
+    f.dialog_hits = p->dialog_hits;
     /* The render notice (#2151), in any mode, until the person hides it. */
     const int keyboard_open = sr_osk_overlay_active() || sr_dialog_ui_active();
     const int render_shown = render_notice_shows(&s_render_notice, keyboard_open);
@@ -1925,15 +1978,17 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     t.image_index = p->image_index;
     t.swapchain_gen = p->swapchain_gen;
     {
-        int dialog_drawn, notice_drawn;
-        const int drawn = ace_ui_record(s_ace_ui, &t, &f, &dialog_drawn, &notice_drawn);
+        int notice_drawn;
+        /* This frame's dialog report is kept until the presenter reports its disposition. */
+        const int drawn = ace_ui_record(s_ace_ui, &t, &f, &s_ui_dialog, &notice_drawn);
         char notice_line[256];
         /* A present that asked for the cheats marker and did not get it drawn (the pass, its
          * targets or its vertex data could not be made): the cheats stop (cheats.h). */
         if (f.cheats_marker) sr_cheats_marker_drawn(drawn);
-        /* Keep this frame's dialog result until the presenter reports its disposition. */
-        s_ui_dialog_drawn = dialog_drawn;
-        s_ui_pass_drew = drawn;
+        /* Reported as shown only once this frame is presented (gui_ace_ui_done). */
+        s_ui_cheats_marker_drawn = f.cheats_marker != NULL && drawn;
+        if (f.dialog_hits && s_ui_dialog_asked && s_ui_dialog.result == DIALOG_UI_DRAWN)
+            f.dialog_hits->question = sr_dialog_ui_question();
         s_memory_notice.drawn = memory_shown && notice_drawn;
         /* The same for the render notice: the run said at start that it is shown, so it says
          * once when a present could not draw it (#2151). */
@@ -1946,9 +2001,12 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
 
 static void gui_ace_ui_done(int presented, int terminal) {
     const int asked = s_ui_dialog_asked;
-    const int drawn = s_ui_dialog_drawn;
+    const DialogUiReport dialog = s_ui_dialog;
+    const int cheats_marker_drawn = s_ui_cheats_marker_drawn;
     s_ui_dialog_asked = 0;
-    s_ui_dialog_drawn = 0;
+    memset(&s_ui_dialog, 0, sizeof(s_ui_dialog));
+    s_ui_cheats_marker_drawn = 0;
+    if (cheats_marker_drawn && presented) sr_cheats_marker_presented();
     if (presented && s_memory_notice.drawn && !s_memory_notice.shown) {
         s_memory_notice.shown = 1;
         fprintf(stderr, "RENDER_NOTICE: gpu_memory is shown over the picture until hidden\n");
@@ -1966,8 +2024,11 @@ static void gui_ace_ui_done(int presented, int terminal) {
             while (sdl3vk_take_key_events(queued, 32) == 32) { }
             (void)sdl3vk_take_pad_pulses();
         }
-        gui_dialog_draw_result(asked, drawn, s_ui_pass_drew);
-        if (drawn) sr_dialog_ui_drawn(1);
+        gui_dialog_draw_result(asked, dialog.result);
+        if (dialog.result == DIALOG_UI_DRAWN) {
+            sr_dialog_ui_msg_lines(&dialog.lines);
+            sr_dialog_ui_drawn(1);
+        }
     }
 }
 #endif /* SR_SDL3VK */
@@ -2407,7 +2468,8 @@ static void gui_ace_ui_release(void) {
     s_ui_ready = 0;
     s_ace_ui_ready = 0;
     s_ui_dialog_asked = 0;
-    s_ui_dialog_drawn = 0;
+    memset(&s_ui_dialog, 0, sizeof(s_ui_dialog));
+    s_ui_cheats_marker_drawn = 0;
     ace_ui_destroy(s_ace_ui);
     s_ace_ui = NULL;
     nk_overlay_fonts_destroy(s_ace_fonts);
@@ -2684,14 +2746,7 @@ void gui_init(const char *title) {
     }
 #endif
 #ifdef _WIN32
-    WNDCLASSA wc = {0};
-    wc.lpfnWndProc = wndproc;
-    wc.hInstance = GetModuleHandleA(0);
-    wc.lpszClassName = "psp_recomp";
-    wc.hCursor = LoadCursor(0, IDC_ARROW);
-    /* A class left by an earlier gui_init is still the one this window needs. */
-    DWORD class_error = RegisterClassA(&wc) ? 0u : GetLastError();
-    if (class_error == ERROR_CLASS_ALREADY_EXISTS) class_error = 0u;
+    const DWORD class_error = gdi_window_class_register();
     RECT r = {0, 0, PSP_W * 2, PSP_H * 2};
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     /* Centred on the monitor that holds the launcher window, as the SDL presenter does
@@ -2726,9 +2781,9 @@ void gui_init(const char *title) {
      * window on the desktop (#3347). Not visible, it is not raised for the launcher either. */
     const char *hidden_env = getenv("SR_WINDOW_HIDDEN");
     const bool window_hidden = hidden_env && hidden_env[0] && strcmp(hidden_env, "0") != 0;
-    s_hwnd = CreateWindowA("psp_recomp", title ? title : SR_APP_TITLE,
+    s_hwnd = gdi_window_create(title,
         WS_OVERLAPPEDWINDOW | (window_hidden ? 0 : WS_VISIBLE), win_x, win_y,
-        r.right - r.left, r.bottom - r.top, 0, 0, GetModuleHandleA(0), 0);
+        r.right - r.left, r.bottom - r.top);
     if (!s_hwnd) {
         /* No window, so none is claimed: the refusal is reported and s_on stays 0, as on a
          * host without GDI. The guest keeps running and framebuffer capture keeps working,
@@ -3033,10 +3088,10 @@ void gui_pump(void) {
 #endif
 #ifdef _WIN32
     MSG msg;
-    while (PeekMessageA(&msg, 0, 0, 0, PM_REMOVE)) {
+    while (PeekMessageW(&msg, 0, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) { gui_quit_request(); continue; }
         TranslateMessage(&msg);
-        DispatchMessageA(&msg);
+        DispatchMessageW(&msg);
         if (sched_auto_load_enabled())
             sched_auto_load_host_input(read_keys(), 128u, 128u);
     }
@@ -3157,6 +3212,7 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
             return 0;
         }
         convert_fb(fbaddr, fmt, stride);
+        if (sr_perf_content_on) sr_perf_content_frame(s_px, PSP_W, PSP_H, PSP_W);
         s_offscreen_frames++;
         static int s_present_trace = -1;   /* SR_PRESENT_TRACE, read once */
         if (s_present_trace < 0) s_present_trace = getenv("SR_PRESENT_TRACE") != NULL;
@@ -3172,6 +3228,7 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
     }
 
     int accepted = 1;
+    const uint32_t *content = NULL;   /* the shown frame's host pixels (SR_CONTENT_CADENCE) */
 #ifdef SR_SDL3VK
     int gpu_action = GUI_GPU_TRY_CPU;   /* what the GPU present did */
     int cpu_result = GUI_CPU_NOT_RUN;   /* what the CPU present returned, when one ran */
@@ -3291,6 +3348,7 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         /* Shown: the buffer's next draw begins a new frame and clears its canvas. */
         if (wide_cols && cpu_result == 1) ge_wide_shown(fbaddr);
 #endif
+        content = s_px;
         sync_sdl_input();
         if (cpu_result == 0) gui_quit_request();
         if (cpu_result == SDL3VK_PRESENT_DISPLAY_BUSY && sr_perf_enabled) sr_perf_present_busy();
@@ -3313,6 +3371,7 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         return 0;
     }
     convert_fb(fbaddr, fmt, stride);
+    content = s_px;
     if (!gdi_blit()) {
         sr_capture_fail("GDI present failed");
         return 0;
@@ -3329,6 +3388,8 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
 #ifdef SR_SDL3VK
 pace:
 #endif
+    /* A frame the GPU showed from its own image has no host pixels: counted as not sampled. */
+    if (accepted && sr_perf_content_on) sr_perf_content_frame(content, PSP_W, PSP_H, PSP_W);
 #if defined(SR_SDL3VK) && !defined(SR_GUI_PRESENT_SELFTEST)
     if (accepted && s_ace_ui_ready && !s_ace_first_frame_ns) s_ace_first_frame_ns = SDL_GetTicksNS();
 #endif
@@ -3550,6 +3611,26 @@ static void gui_pause_describe_controls(void) {
                                  nk_overlay_host_pad_family(s_pause_host));
 }
 
+#endif /* SR_SDL3VK */
+#endif /* !SR_GUI_PRESENT_SELFTEST */
+
+/* The developer pages' models (#314). gui-present-selftest compiles these functions too and runs
+ * them against stubs of ge.c, recomp.c, perf.c and the page's window, with its own copies of the
+ * pause state they fill. */
+#if defined(SR_SDL3VK) && !defined(SR_GUI_DIALOG_RENDER_SELFTEST)
+#ifdef SR_GUI_PRESENT_SELFTEST
+static struct { uint32_t addr; int fmt; uint32_t stride; int valid; } s_shown_fb;
+static NkOverlayHost *s_pause_host;
+static NkOverlayVram s_pause_vram;
+static NkOverlayVramCapture s_pause_vram_captures[NK_OVERLAY_VRAM_CAPTURES];
+static NkUiImage     s_pause_vram_image;
+static uint32_t     *s_pause_vram_px;
+static NkOverlayProfile s_pause_profile;
+static SrPerfLiveRow s_pause_profile_rows[SR_PERF_LIVE_ROWS];
+static char          s_pause_profile_top[2][64];
+#endif
+static char s_pause_profile_content[64];
+static char s_pause_profile_hot[NK_OVERLAY_PROFILE_HOT_BLOCKS][2][64];   /* label, value */
 _Static_assert((int)GE_VRAM_VIEW_DISPLAY == (int)NK_OVERLAY_VRAM_DISPLAY &&
                    (int)GE_VRAM_VIEW_DRAW == (int)NK_OVERLAY_VRAM_DRAW &&
                    (int)GE_VRAM_VIEW_DEPTH == (int)NK_OVERLAY_VRAM_DEPTH &&
@@ -3660,7 +3741,7 @@ static void gui_pause_describe_profile(void) {
     NkOverlayProfile *p = &s_pause_profile;
     const SrPerfHistory *history = sr_perf_history();
     int was_on = sr_perf_enabled;
-    unsigned rows;
+    unsigned rows, hot_rows = 0;
     size_t bars;
     memset(p, 0, sizeof(*p));
     if (!was_on) sr_perf_enable_counters();
@@ -3680,6 +3761,34 @@ static void gui_pause_describe_profile(void) {
         p->rows[p->row_count].value = s_pause_profile_top[direction];
         p->row_count++;
     }
+    if (rows) {
+        /* SR_CONTENT_CADENCE's counts, when the interval has any. */
+        const SrPerfLiveInterval *iv = sr_perf_history_at(history, 0);
+        if (iv->content_changed + iv->content_repeated + iv->content_missing) {
+            snprintf(s_pause_profile_content, sizeof(s_pause_profile_content),
+                     "%llu changed  %llu repeated  %llu not sampled",
+                     (unsigned long long)iv->content_changed, (unsigned long long)iv->content_repeated,
+                     (unsigned long long)iv->content_missing);
+            p->rows[p->row_count].label = "Picture";
+            p->rows[p->row_count].value = s_pause_profile_content;
+            p->row_count++;
+        }
+    }
+    if (rows) {
+        /* The SR_PROFILE counts, when this run has them: how often each block was entered. */
+        SrProfBlock hot[NK_OVERLAY_PROFILE_HOT_BLOCKS];
+        uint64_t total;
+        hot_rows = sr_profile_top_blocks(hot, NK_OVERLAY_PROFILE_HOT_BLOCKS, &total);
+        for (unsigned i = 0; i < hot_rows; i++) {
+            char *label = s_pause_profile_hot[i][0], *value = s_pause_profile_hot[i][1];
+            snprintf(label, sizeof(s_pause_profile_hot[i][0]), "Hot block %u", i + 1u);
+            snprintf(value, sizeof(s_pause_profile_hot[i][1]), "0x%08X  %.1f%% of block entries",
+                     (unsigned)hot[i].pc, 100.0 * (double)hot[i].count / (double)total);
+            p->rows[p->row_count].label = label;
+            p->rows[p->row_count].value = value;
+            p->row_count++;
+        }
+    }
     bars = history->count < NK_OVERLAY_PROFILE_BARS ? history->count : NK_OVERLAY_PROFILE_BARS;
     for (size_t i = 0; i < bars; i++) {
         const SrPerfLiveInterval *iv = sr_perf_history_at(history, (unsigned)(bars - 1u - i));
@@ -3691,12 +3800,18 @@ static void gui_pause_describe_profile(void) {
         p->bars[p->bar_count][NK_OVERLAY_PROFILE_IDLE] = (float)((double)iv->idle_ns / wall);
         p->bar_count++;
     }
-    p->note = rows ? "The last closed second; the transition PCs cover the whole run. In "
+    p->note = hot_rows ? "The last closed second; the transition PCs and hot blocks cover the whole "
+                         "run. Hot blocks are counted by entries, not by time."
+          : rows ? "The last closed second; the transition PCs cover the whole run. In "
                      "developer mode F3 shows these rows live."
           : was_on ? "Resume for a second: the counters close an interval each second."
                    : "The counters start now. Resume the game, then pause again.";
 }
 
+#endif /* SR_SDL3VK && !SR_GUI_DIALOG_RENDER_SELFTEST */
+
+#ifndef SR_GUI_PRESENT_SELFTEST
+#ifdef SR_SDL3VK
 /* The Settings page's Dump textures row (ge_gpu.h, gegpu_texdump_start): on writes the textures
  * the game draws from now on into <user data>/texdump/<disc ID>; a refused start says why on the
  * row and in the log. */
@@ -3721,17 +3836,6 @@ static void gui_pause_texdump(int on) {
     }
     snprintf(s_pause_texdump_note, sizeof s_pause_texdump_note, "Not started: %s.", err);
     fprintf(stderr, "TEX_DUMP: refused (%s)\n", err);
-}
-
-/* Whether the launcher that started this run keeps the row's choice: the desktop one does, from the
- * event file it names. The Android app does not read the event yet. */
-static bool gui_pause_render_scale_saved(void) {
-#ifdef __ANDROID__
-    return false;
-#else
-    const char *events = getenv("SR_BOOT_EVENT_FILE");
-    return events && events[0];
-#endif
 }
 
 /* SR_TEX_DUMP=1 starts the dump with the run, as the row does once the game is paused, so the
@@ -3829,7 +3933,7 @@ static int gui_pause_compose(int w, int h, int rgba) {
         gui_pause_describe_controls();
         memset(&model, 0, sizeof(model));
         /* The launcher's SR_GAME_TITLE, cleaned as the window caption cleans it. */
-        (void)sr_window_title_sanitize(getenv("SR_GAME_TITLE"), game_title, sizeof(game_title));
+        (void)sr_window_title_from_env(game_title, sizeof(game_title));
         model.title_name = game_title;
         model.disc_id = getenv("SR_DISC_ID");
         model.scaling = gui_pause_scaling_to_overlay(sdl3vk_present_scaling());
@@ -4329,6 +4433,12 @@ void gui_dialog_render_test_keys(void) {
     sr_gui_feed_keyboard();
 }
 
+/* Put one of the player's messages in the toast, as gui_host_toast_poll does. */
+void gui_dialog_render_test_toast(const char *text) {
+    snprintf(s_host_toast_text, sizeof s_host_toast_text, "%s", text);
+    s_host_toast_until_ns = text[0] ? SDL_GetTicksNS() + 60000000000ull : 0u;
+}
+
 void gui_dialog_render_test_stop(void) {
     sdl3vk_set_ui_pass(NULL);
     sdl3vk_set_ui_done(NULL);
@@ -4789,6 +4899,10 @@ void sr_dialog_ui_key(MsgDialogKey key) {
     if (!s_stub_keys_expected || s_stub_dialog_key_count == 8) selftest_unexpected("sr_dialog_ui_key");
     s_stub_dialog_keys[s_stub_dialog_key_count++] = (int)key;
 }
+static int s_stub_dialog_tap, s_stub_dialog_scroll;
+uint64_t sr_dialog_ui_question(void) { return 91u; }
+void sr_dialog_ui_tap(uint64_t question, int target) { assert(question == 91u); s_stub_dialog_tap = target; }
+void sr_dialog_ui_scroll(uint64_t question, int first) { assert(question == 91u); s_stub_dialog_scroll = first; }
 void sr_osk_overlay_key(OskKey key) {
     if (!s_stub_keys_expected || s_stub_osk_key_count == 8) selftest_unexpected("sr_osk_overlay_key");
     s_stub_osk_keys[s_stub_osk_key_count++] = (int)key;
@@ -6316,6 +6430,248 @@ static void selftest_gdi_notice(const char *argv0) {
 }
 #endif
 
+#ifdef SR_SDL3VK
+/* ---- the pause menu's developer pages (#314) --------------------------------------------
+ * gui_pause_describe_vram and gui_pause_decode_vram against stubs of ge.c: every field ge.c
+ * names reaches the page's model at its own place, and the page's window reaches the right
+ * decoder unchanged. Every number is distinct, so two fields swapped fail. */
+static GeVramSources s_stub_vram_now, s_stub_vram_taken[GE_VRAM_CAPTURE_MAX];
+static uint32_t s_stub_vram_shown[4];
+static unsigned s_stub_vram_count, s_stub_vram_infos;
+static NkOverlayVramView s_stub_vram_view;
+static int s_stub_vram_view_open;
+static GeVramWindow s_stub_vram_window;
+static int s_stub_vram_result, s_stub_vram_texture, s_stub_vram_index;
+static unsigned s_stub_vram_decodes;
+
+const NkOverlayVramView *nk_overlay_host_vram_view(const NkOverlayHost *host) {
+    (void)host;
+    return s_stub_vram_view_open ? &s_stub_vram_view : NULL;
+}
+void ge_vram_view_sources(uint32_t addr, uint32_t stride, uint32_t fmt, int valid, GeVramSources *out) {
+    s_stub_vram_shown[0] = addr;
+    s_stub_vram_shown[1] = stride;
+    s_stub_vram_shown[2] = fmt;
+    s_stub_vram_shown[3] = (uint32_t)valid;
+    *out = s_stub_vram_now;
+}
+unsigned ge_vram_capture_count(void) { return s_stub_vram_count; }
+int ge_vram_capture_info(unsigned index, uint32_t *vblank, GeVramSources *sources) {
+    if (index >= s_stub_vram_infos) return 0;
+    *vblank = 1000u + index;
+    *sources = s_stub_vram_taken[index];
+    return 1;
+}
+static int selftest_vram_decode(int index, int texture, const GeVramWindow *window, uint32_t *out,
+                                size_t capacity, uint32_t *width, uint32_t *height) {
+    assert(out == s_pause_vram_px &&
+           capacity == (size_t)GE_VRAM_VIEW_MAX_WIDTH * GE_VRAM_VIEW_MAX_HEIGHT);
+    s_stub_vram_decodes++;
+    s_stub_vram_index = index;
+    s_stub_vram_texture = texture;
+    s_stub_vram_window = *window;
+    if (s_stub_vram_result != GE_VRAM_VIEW_SHOWN) return s_stub_vram_result;
+    out[0] = 0xff112233u;
+    out[capacity - 1u] = 0xff445566u;   /* the whole buffer it was offered is there */
+    *width = 37u;
+    *height = 19u;
+    return GE_VRAM_VIEW_SHOWN;
+}
+int ge_vram_view_decode(int texture, const GeVramWindow *window, uint32_t *out, size_t capacity,
+                        uint32_t *width, uint32_t *height) {
+    return selftest_vram_decode(-1, texture, window, out, capacity, width, height);
+}
+int ge_vram_capture_decode(unsigned index, int texture, const GeVramWindow *window, uint32_t *out,
+                           size_t capacity, uint32_t *width, uint32_t *height) {
+    return selftest_vram_decode((int)index, texture, window, out, capacity, width, height);
+}
+
+uint64_t nk_ui_image_new_serial(void) {
+    static uint64_t serial;
+    return ++serial;
+}
+
+static GeVramSources selftest_vram_sources(uint32_t seed, unsigned absent, int swizzled) {
+    GeVramSources s;
+    memset(&s, 0, sizeof(s));
+    for (uint32_t i = 0; i < GE_VRAM_VIEW_SOURCES; i++) {
+        const uint32_t base = seed + i * 10u;
+        s.window[i] = (GeVramWindow){ base + 1u, base + 2u, base + 3u, base + 4u, base + 5u };
+        s.present[i] = i != absent;
+    }
+    s.texture_swizzled = (uint8_t)swizzled;
+    return s;
+}
+
+static void selftest_vram_sources_match(uint32_t seed, unsigned absent, int swizzled,
+                                        const NkOverlayVramSurface *sources, const bool *present,
+                                        bool got_swizzled) {
+    for (uint32_t i = 0; i < GE_VRAM_VIEW_SOURCES; i++) {
+        const uint32_t base = seed + i * 10u;
+        assert(sources[i].addr == base + 1u && sources[i].stride == base + 2u);
+        assert(sources[i].width == base + 3u && sources[i].height == base + 4u);
+        assert(sources[i].format == base + 5u);
+        assert(present[i] == (i != absent));
+    }
+    assert(got_swizzled == (swizzled != 0));
+}
+
+static void selftest_pause_vram_describe(void) {
+    s_shown_fb.addr = 0x04044000u;
+    s_shown_fb.stride = 512u;
+    s_shown_fb.fmt = 3;
+    s_shown_fb.valid = 1;
+    s_stub_vram_now = selftest_vram_sources(100u, 2u, 1);
+    s_stub_vram_taken[0] = selftest_vram_sources(200u, 0u, 0);
+    s_stub_vram_taken[1] = selftest_vram_sources(300u, 3u, 1);
+    s_stub_vram_count = s_stub_vram_infos = 2u;
+    gui_pause_describe_vram();
+    assert(s_stub_vram_shown[0] == 0x04044000u && s_stub_vram_shown[1] == 512u);
+    assert(s_stub_vram_shown[2] == 3u && s_stub_vram_shown[3] == 1u);
+    selftest_vram_sources_match(100u, 2u, 1, s_pause_vram.sources, s_pause_vram.present,
+                                s_pause_vram.texture_swizzled);
+    assert(s_pause_vram.capture_count == 2u && s_pause_vram.captures == s_pause_vram_captures);
+    for (unsigned i = 0; i < 2u; i++) {
+        const NkOverlayVramCapture *c = &s_pause_vram.captures[i];
+        assert(c->vblank == 1000u + i);
+        selftest_vram_sources_match(200u + 100u * i, i ? 3u : 0u, i ? 1 : 0, c->sources, c->present,
+                                    c->texture_swizzled);
+    }
+    /* A capture ge.c no longer names ends the list; none leaves the page without a Capture row. */
+    s_stub_vram_infos = 1u;
+    gui_pause_describe_vram();
+    assert(s_pause_vram.capture_count == 1u);
+    s_stub_vram_count = s_stub_vram_infos = 0u;
+    gui_pause_describe_vram();
+    assert(s_pause_vram.capture_count == 0u && s_pause_vram.captures == NULL);
+}
+
+static void selftest_pause_vram_decode(void) {
+    static const int refusals[] = {
+        GE_VRAM_VIEW_UNREADABLE, GE_VRAM_VIEW_TEXTURE_REFUSED, GE_VRAM_VIEW_NO_ROOM,
+        GE_VRAM_VIEW_CAPTURE_LOST, GE_VRAM_VIEW_CAPTURE_TEXTURE
+    };
+    /* No page, or a page with no window yet, decodes nothing. */
+    s_stub_vram_view_open = 0;
+    gui_pause_decode_vram();
+    s_stub_vram_view_open = 1;
+    memset(&s_stub_vram_view, 0, sizeof(s_stub_vram_view));
+    gui_pause_decode_vram();
+    assert(s_stub_vram_decodes == 0u && !s_pause_vram.image && !s_pause_vram.note);
+
+    s_stub_vram_view.chosen = true;
+    s_stub_vram_view.view = (NkOverlayVramSurface){ 0x04001000u, 256u, 240u, 136u, 1u };
+    for (int capture = 0; capture <= 2; capture += 2) {
+        for (int source = 0; source <= NK_OVERLAY_VRAM_CUSTOM; source++) {
+            const uint64_t serial = s_pause_vram_image.serial;
+            s_stub_vram_view.source = source;
+            s_stub_vram_view.capture = capture;
+            s_stub_vram_result = GE_VRAM_VIEW_SHOWN;
+            gui_pause_decode_vram();
+            assert(s_stub_vram_index == capture - 1);   /* -1: guest memory now */
+            assert(s_stub_vram_texture == (source == NK_OVERLAY_VRAM_TEXTURE));
+            assert(s_stub_vram_window.addr == 0x04001000u && s_stub_vram_window.stride == 256u);
+            assert(s_stub_vram_window.width == 240u && s_stub_vram_window.height == 136u);
+            assert(s_stub_vram_window.format == 1u);
+            assert(s_pause_vram.image == &s_pause_vram_image && !s_pause_vram.note);
+            assert(s_pause_vram_image.width == 37u && s_pause_vram_image.height == 19u);
+            assert(s_pause_vram_image.rgba_pm == (uint8_t *)s_pause_vram_px);
+            assert(s_pause_vram_image.serial != serial);   /* the page uploads the new picture */
+        }
+        /* A refusal takes the previous picture away and says why. */
+        for (size_t i = 0; i < sizeof(refusals) / sizeof(refusals[0]); i++) {
+            s_stub_vram_result = refusals[i];
+            gui_pause_decode_vram();
+            assert(!s_pause_vram.image && s_pause_vram.note && s_pause_vram.note[0]);
+        }
+    }
+    assert(s_stub_vram_decodes == 2u * (NK_OVERLAY_VRAM_CUSTOM + 1u + 5u));
+    free(s_pause_vram_px);
+    s_pause_vram_px = NULL;
+    s_pause_vram.image = NULL;
+    fprintf(stderr, "gui-present-selftest: developer pages' VRAM model and decode OK\n");
+}
+
+/* gui_pause_describe_profile against stubs of perf.c: the counters come on once, the rows and the
+ * bars of the closed intervals reach the page (bars oldest first), and nothing but the note shows
+ * before an interval has closed. */
+static SrPerfHistory s_stub_history;
+static unsigned s_stub_counters_on;
+void sr_perf_enable_counters(void) {
+    s_stub_counters_on++;
+    sr_perf_enabled = 1;
+}
+const SrPerfHistory *sr_perf_history(void) { return &s_stub_history; }
+const SrPerfLiveInterval *sr_perf_history_at(const SrPerfHistory *history, unsigned age) {
+    assert(history == &s_stub_history);
+    return age < history->count ? &history->slot[history->count - 1u - age] : NULL;
+}
+unsigned sr_perf_live_rows(const SrPerfLiveInterval *interval, SrPerfLiveRow *rows, unsigned max) {
+    assert(max == SR_PERF_LIVE_ROWS);
+    if (!interval) return 0;
+    for (unsigned i = 0; i < SR_PERF_LIVE_ROWS; i++) {
+        snprintf(rows[i].label, sizeof(rows[i].label), "row %u", i);
+        snprintf(rows[i].value, sizeof(rows[i].value), "value %u", i);
+    }
+    return SR_PERF_LIVE_ROWS;
+}
+unsigned sr_perf_top_transitions(unsigned direction, SrPerfTopPc *out, unsigned max) {
+    assert(max == 1u && direction < 2u);
+    *out = (SrPerfTopPc){ 0x1000u + direction, 5u + direction, 0u, "stale-block" };
+    return 1;
+}
+
+/* recomp.c's block counts: none until the test sets some. */
+static unsigned s_stub_hot_blocks;
+unsigned sr_profile_top_blocks(SrProfBlock *out, unsigned max, uint64_t *total) {
+    assert(max == NK_OVERLAY_PROFILE_HOT_BLOCKS && s_stub_hot_blocks <= max);
+    for (unsigned i = 0; i < s_stub_hot_blocks; i++)
+        out[i] = (SrProfBlock){ 0x2000u + 4u * i, 500u - 100u * i };
+    *total = s_stub_hot_blocks ? 1000u : 0u;
+    return s_stub_hot_blocks;
+}
+
+static void selftest_pause_profile(void) {
+    const NkOverlayProfile *p = &s_pause_profile;
+    const int was_enabled = sr_perf_enabled;
+    sr_perf_enabled = 0;
+    gui_pause_describe_profile();
+    assert(s_stub_counters_on == 1u && p->row_count == 0u && p->bar_count == 0u && p->note[0]);
+    gui_pause_describe_profile();
+    assert(s_stub_counters_on == 1u);   /* on already: left alone */
+    s_stub_history.count = 2u;
+    s_stub_history.slot[0] = (SrPerfLiveInterval){ .wall_ns = 1000u, .cpu_ns = 100u,
+        .ge_wait_ns = 200u, .present_ns = 300u, .idle_ns = 400u };
+    s_stub_history.slot[1] = (SrPerfLiveInterval){ .wall_ns = 1000u, .cpu_ns = 500u };
+    gui_pause_describe_profile();
+    assert(p->row_count == SR_PERF_LIVE_ROWS + 2u);
+    assert(strcmp(p->rows[7].label, "row 7") == 0 && strcmp(p->rows[7].value, "value 7") == 0);
+    assert(strcmp(p->rows[8].value, "0x00001000 x5 stale-block") == 0);
+    assert(strcmp(p->rows[9].value, "0x00001001 x6 stale-block") == 0);
+    assert(p->bar_count == 2u);
+    assert(p->bars[0][NK_OVERLAY_PROFILE_CPU] == 0.1f && p->bars[0][NK_OVERLAY_PROFILE_GE_WAIT] == 0.2f);
+    assert(p->bars[0][NK_OVERLAY_PROFILE_PRESENT] == 0.3f && p->bars[0][NK_OVERLAY_PROFILE_IDLE] == 0.4f);
+    assert(p->bars[1][NK_OVERLAY_PROFILE_CPU] == 0.5f);
+    assert(!strstr(p->note, "Hot blocks"));
+    s_stub_hot_blocks = NK_OVERLAY_PROFILE_HOT_BLOCKS;   /* a run with SR_PROFILE */
+    gui_pause_describe_profile();
+    assert(p->row_count == NK_OVERLAY_PROFILE_ROWS - 1u && strstr(p->note, "Hot blocks"));
+    assert(strcmp(p->rows[10].label, "Hot block 1") == 0);
+    assert(strcmp(p->rows[10].value, "0x00002000  50.0% of block entries") == 0);
+    assert(strcmp(p->rows[12].label, "Hot block 3") == 0);
+    assert(strcmp(p->rows[12].value, "0x00002008  30.0% of block entries") == 0);
+    s_stub_history.slot[1].content_changed = 20u;        /* and with SR_CONTENT_CADENCE */
+    s_stub_history.slot[1].content_repeated = 39u;
+    s_stub_history.slot[1].content_missing = 1u;
+    gui_pause_describe_profile();
+    assert(p->row_count == NK_OVERLAY_PROFILE_ROWS && strcmp(p->rows[10].label, "Picture") == 0);
+    assert(strcmp(p->rows[10].value, "20 changed  39 repeated  1 not sampled") == 0);
+    assert(strcmp(p->rows[11].label, "Hot block 1") == 0);
+    sr_perf_enabled = was_enabled;
+    fprintf(stderr, "gui-present-selftest: developer pages' profile model OK\n");
+}
+#endif
+
 /* ---- the CPU presenters' framebuffer span (display_cpu_source_current) ------------------
  * convert_fb_pixels reads PSP_W pixels from each of PSP_H rows, stride pixels apart. The span
  * the presenters validate must hold all of them, also for a stride under PSP_W, which
@@ -6367,6 +6723,7 @@ static int s_stub_msg_active;
 static int s_stub_list_active;
 static unsigned s_stub_dialog_draw_fails;
 static unsigned s_stub_dialog_draw_oks;
+static unsigned s_stub_dialog_unshown;
 #ifdef SR_SDL3VK
 int sr_osk_overlay_active(void) { return s_stub_osk_active; }
 #else
@@ -6379,6 +6736,12 @@ void sr_dialog_ui_abandon(const char *why) {
     s_stub_msg_active = 0;
     s_stub_list_active = 0;
 }
+void sr_dialog_ui_unshown(const char *why) {
+    assert(why && why[0]);
+    s_stub_dialog_unshown++;
+    s_stub_msg_active = 0;
+    s_stub_list_active = 0;
+}
 void sr_dialog_ui_drawn(int drawn) {
     if (drawn) {
         s_stub_dialog_draw_oks++;
@@ -6386,19 +6749,15 @@ void sr_dialog_ui_drawn(int drawn) {
     }
     sr_dialog_ui_abandon(NULL);
 }
-static unsigned s_stub_dialog_not_whole;
-void sr_dialog_ui_not_whole(void) {
-    s_stub_dialog_not_whole++;
-    s_stub_msg_active = 0;
-    s_stub_list_active = 0;
-}
 
 #ifdef SR_SDL3VK
 static MsgDialogOverlay s_stub_msg_view;
 static SaveListOverlay s_stub_list_view;
 static int s_stub_ace_ui_record_result = 1;
+static DialogUiResult s_stub_ace_ui_dialog = DIALOG_UI_DRAWN;   /* when the record drew */
+static DialogUiLines s_stub_dialog_lines;
+static int s_stub_ace_ui_last_top;
 static int s_stub_ace_ui_omits_notice;
-static int s_stub_ace_ui_omits_dialog;   /* the pass draws, but not the dialog whole */
 static unsigned s_stub_ace_ui_record_calls;
 static int s_stub_ace_ui_last_had_dialog;
 static int s_stub_ace_ui_last_had_list;
@@ -6407,6 +6766,8 @@ static char s_stub_ace_ui_last_toast_head[64], s_stub_ace_ui_last_toast[256];
 
 int sr_msgdialog_overlay_active(void) { return s_stub_msg_active; }
 int sr_dialog_ui_msg_awaiting_draw(void) { return 0; }
+int sr_dialog_ui_msg_top(void) { return s_stub_dialog_lines.first; }
+void sr_dialog_ui_msg_lines(const DialogUiLines *lines) { s_stub_dialog_lines = *lines; }
 /* Keys waiting for the next poll, which hands them out as sdl3vk's does: to the keyboard while the
  * text input is claimed, and to the game's buttons (START for each) when it is not. */
 static int s_stub_waiting_keys[4];
@@ -6430,8 +6791,12 @@ const MsgDialogOverlay *sr_msgdialog_overlay_view(void) { return &s_stub_msg_vie
 int sr_savelist_overlay_active(void) { return s_stub_list_active; }
 const SaveListOverlay *sr_savelist_overlay_view(void) { return &s_stub_list_view; }
 const OskOverlay *sr_osk_overlay_view(void) { return NULL; }
-const char *sr_cheats_marker(void) { return NULL; }
-void sr_cheats_marker_drawn(int drawn) { (void)drawn; }
+static const char *s_stub_cheats_marker;
+static int s_stub_cheats_marker_drawn;
+static unsigned s_stub_cheats_marker_presents;
+const char *sr_cheats_marker(void) { return s_stub_cheats_marker; }
+void sr_cheats_marker_drawn(int drawn) { s_stub_cheats_marker_drawn = drawn; }
+void sr_cheats_marker_presented(void) { s_stub_cheats_marker_presents++; }
 int sdl3vk_window_scales(float *display_scale, float *pixels_per_point) {
     if (display_scale) *display_scale = 1.0f;
     if (pixels_per_point) *pixels_per_point = 1.0f;
@@ -6458,7 +6823,7 @@ int ace_ui_frame_wants(const AceUiFrame *frame) {
                      (frame->host_toast != NULL && frame->host_toast[0]));
 }
 int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
-                  int *dialog_drawn, int *notice_drawn) {
+                  DialogUiReport *dialog, int *notice_drawn) {
     (void)ui;
     (void)target;
     assert(frame && frame->high_contrast);
@@ -6471,37 +6836,44 @@ int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
              frame->host_toast_head ? frame->host_toast_head : "");
     snprintf(s_stub_ace_ui_last_toast, sizeof s_stub_ace_ui_last_toast, "%s",
              frame->host_toast ? frame->host_toast : "");
-    *dialog_drawn = s_stub_ace_ui_record_result && !s_stub_ace_ui_omits_dialog;
+    s_stub_ace_ui_last_top = frame->dialog_top;
+    dialog->result = s_stub_ace_ui_record_result ? s_stub_ace_ui_dialog : DIALOG_UI_FAILED;
+    dialog->lines = (DialogUiLines){ 4, 14, 60 };
     *notice_drawn = frame->host_notice && s_stub_ace_ui_record_result && !s_stub_ace_ui_omits_notice;
     return s_stub_ace_ui_record_result;
 }
 
 /* ---- the system screen keyboard's Enter (#4003): sr_gui_feed_keyboard as the presenter calls
- * it. With the in-window keyboard open, a physical Enter types the highlighted key (SELECT), and
+ * it. With the in-window keyboard open, a physical Enter is the keyboard's to judge (ENTER), and
  * the screen keyboard's Enter (DONE) and Tab answer with the text (CONFIRM), the same confirm
  * Start gives, so the guest's OSK gets its text; the keyboard's OK row and controls line are the
  * rows kept above the screen keyboard. A dialog takes DONE as its select, and asks for no rows. */
 static void selftest_screen_keyboard_enter_finishes(void) {
-    static const int sent[] = { SDL3VK_KEY_ENTER, SDL3VK_KEY_DONE, SDL3VK_KEY_TAB };
+    static const int sent[] = { SDL3VK_KEY_ENTER, SDL3VK_KEY_DONE, SDL3VK_KEY_TAB,
+                                SDL3VK_KEY_HOME, SDL3VK_KEY_END, SDL3VK_KEY_SELECT };
     s_stub_osk_active = 1;
     s_stub_text_claim_expected = 1;
     s_stub_keys_expected = 1;
     s_stub_key_count = 0;
-    for (int i = 0; i < 3; i++) s_stub_keys[s_stub_key_count++] = (Sdl3VkKeyEvent){ sent[i], 0u, 0 };
+    for (int i = 0; i < 6; i++) s_stub_keys[s_stub_key_count++] = (Sdl3VkKeyEvent){ sent[i], 0u, 0 };
     s_stub_osk_cell = -1;
     s_stub_keys[s_stub_key_count++] = (Sdl3VkKeyEvent){ SDL3VK_KEY_CELL, 37u, 73 };
     s_stub_osk_key_count = s_stub_dialog_key_count = 0;
     gui_claim_keyboard();
-    assert(s_stub_text_claim && s_stub_key_count == 4);
+    assert(s_stub_text_claim && s_stub_key_count == 7);
     sr_gui_feed_keyboard();
     assert(s_stub_text_claim == 1);
     assert(s_stub_text_rows[0] == OSK_PAINT_OK_ROW_TOP && s_stub_text_rows[1] == PSP_H);
     assert(OSK_PAINT_OK_ROW_TOP > 0 && OSK_PAINT_OK_ROW_TOP < PSP_H);
     assert(s_stub_osk_cell == 37);
-    assert(s_stub_osk_key_count == 3 && s_stub_dialog_key_count == 0);
-    assert(s_stub_osk_keys[0] == OSK_KEY_SELECT);
+    assert(s_stub_osk_key_count == 6 && s_stub_dialog_key_count == 0);
+    assert(s_stub_osk_keys[0] == OSK_KEY_ENTER);
     assert(s_stub_osk_keys[1] == OSK_KEY_CONFIRM);
     assert(s_stub_osk_keys[2] == OSK_KEY_CONFIRM);
+    /* Home, End and a key set to Cross reach the keyboard as themselves (#5932). */
+    assert(s_stub_osk_keys[3] == OSK_KEY_HOME);
+    assert(s_stub_osk_keys[4] == OSK_KEY_END);
+    assert(s_stub_osk_keys[5] == OSK_KEY_SELECT);
 
     s_stub_osk_active = 0;
     s_stub_msg_active = 1;
@@ -6516,6 +6888,15 @@ static void selftest_screen_keyboard_enter_finishes(void) {
     assert(s_stub_osk_cell == -1);
     assert(s_stub_osk_key_count == 0 && s_stub_dialog_key_count == 1);
     assert(s_stub_dialog_keys[0] == MSGDIALOG_KEY_SELECT);
+
+    /* A finger's tap and drag reach the dialog with the question they were made on (#5933). */
+    s_stub_dialog_tap = s_stub_dialog_scroll = -1;
+    s_stub_keys[0] = (Sdl3VkKeyEvent){ SDL3VK_KEY_DIALOG_TAP, DIALOG_TAP_ROW + 2, 91 };
+    s_stub_keys[1] = (Sdl3VkKeyEvent){ SDL3VK_KEY_DIALOG_SCROLL, 14u, 91 };
+    s_stub_key_count = 2;
+    sr_gui_feed_keyboard();
+    assert(s_stub_dialog_tap == DIALOG_TAP_ROW + 2 && s_stub_dialog_scroll == 14);
+    assert(s_stub_dialog_key_count == 1);
 
     s_stub_msg_active = 0;
     sr_gui_feed_keyboard();
@@ -6635,18 +7016,23 @@ static void selftest_dialog_host_wiring(void) {
     s_stub_dialog_draw_fails = 0u;
     s_stub_dialog_draw_oks = 0u;
     assert(gui_pause_busy_reason() == 0);
-    gui_dialog_draw_result(0, 0, 0);
+    gui_dialog_draw_result(0, DIALOG_UI_FAILED);
     assert(gui_dialog_host() == 1 && s_stub_dialog_draw_fails == 0u);
-    gui_dialog_draw_result(1, 1, 1);
+    gui_dialog_draw_result(1, DIALOG_UI_DRAWN);
     assert(gui_dialog_host() == 1 && s_stub_dialog_draw_fails == 0u && s_stub_dialog_draw_oks == 0u);
     s_stub_msg_active = 1;
     assert(gui_pause_busy_reason() == SR_PAUSE_REFUSED_DIALOG);
-    /* A dialog that could not be drawn whole is the only one given up: later ones are shown. */
-    gui_dialog_draw_result(1, 0, 1);
-    assert(gui_dialog_host() == 1 && s_stub_dialog_not_whole == 1u && s_stub_dialog_draw_fails == 0u &&
+    /* A question the working display cannot show whole is closed alone (#5931).
+     * MUTANT: treat either result as a failed draw -- gui_dialog_host answers 0. */
+    gui_dialog_draw_result(1, DIALOG_UI_NO_ROOM);
+    assert(gui_dialog_host() == 1 && s_stub_dialog_unshown == 1u && s_stub_dialog_draw_fails == 0u &&
+           gui_pause_busy_reason() == 0);
+    s_stub_list_active = 1;
+    gui_dialog_draw_result(1, DIALOG_UI_NO_GLYPH);
+    assert(gui_dialog_host() == 1 && s_stub_dialog_unshown == 2u && s_stub_dialog_draw_fails == 0u &&
            gui_pause_busy_reason() == 0);
     s_stub_msg_active = 1;
-    gui_dialog_draw_result(1, 0, 0);
+    gui_dialog_draw_result(1, DIALOG_UI_FAILED);
     assert(gui_dialog_host() == 0 && s_stub_dialog_draw_fails == 1u &&
            gui_pause_busy_reason() == 0);
     s_dialog_ui_unavailable = 0;
@@ -6681,19 +7067,21 @@ static void selftest_dialog_host_wiring(void) {
         assert(s_stub_dialog_draw_oks == 1u && s_stub_dialog_draw_fails == 0u &&
                gui_dialog_host() == 1);
 
-        /* A present that drew, but not this dialog whole, gives up only this dialog: the next one
-         * is asked for and drawn (a message over the panel's lines, an empty one, #3507). */
-        s_stub_dialog_not_whole = 0u;
-        s_stub_ace_ui_omits_dialog = 1;
-        assert(gui_ace_ui_pass(&pass) == 1);
+        /* The presented lines reach the session, and its first line the next frame. */
+        assert(s_stub_dialog_lines.total == 60 && s_stub_dialog_lines.shown == 14);
+        assert(gui_ace_ui_pass(&pass) == 1 && s_stub_ace_ui_last_top == 4);
         gui_ace_ui_done(1, 0);
-        assert(s_stub_dialog_not_whole == 1u && s_stub_dialog_draw_fails == 0u &&
-               gui_pause_busy_reason() == 0 && gui_dialog_host() == 1);
-        s_stub_ace_ui_omits_dialog = 0;
+        assert(s_stub_dialog_draw_oks == 2u);
+
+        /* A question that cannot be shown is closed after its present; the next one opens. */
+        s_stub_dialog_unshown = 0u;
+        s_stub_ace_ui_dialog = DIALOG_UI_NO_ROOM;
+        assert(gui_ace_ui_pass(&pass) == 1 && s_stub_dialog_unshown == 0u);
+        gui_ace_ui_done(1, 0);
+        assert(s_stub_dialog_unshown == 1u && s_stub_dialog_draw_oks == 2u &&
+               s_stub_dialog_draw_fails == 0u && gui_dialog_host() == 1);
+        s_stub_ace_ui_dialog = DIALOG_UI_DRAWN;
         s_stub_msg_active = 1;
-        assert(gui_ace_ui_pass(&pass) == 1 && s_stub_ace_ui_last_had_dialog);
-        gui_ace_ui_done(1, 0);
-        assert(s_stub_dialog_draw_oks == 2u && gui_dialog_host() == 1 && s_stub_msg_active);
 
         /* A presented frame that missed the message dialog releases the pad and pause. */
         s_stub_ace_ui_record_result = 0;
@@ -6712,6 +7100,25 @@ static void selftest_dialog_host_wiring(void) {
                gui_pause_busy_reason() == 0);
         s_dialog_ui_unavailable = 0;
         s_stub_ace_ui_record_result = 1;
+
+        /* The cheats marker counts as shown only for a frame that drew it and was presented:
+         * not for a failed present, a frame that missed it, or a later frame without it. */
+        s_stub_cheats_marker = "Cheats on: 1";
+        assert(gui_ace_ui_pass(&pass) == 1 && s_stub_cheats_marker_drawn == 1);
+        gui_ace_ui_done(0, 0);
+        assert(s_stub_cheats_marker_presents == 0u);
+        s_stub_ace_ui_record_result = 0;
+        assert(gui_ace_ui_pass(&pass) == 0 && s_stub_cheats_marker_drawn == 0);
+        gui_ace_ui_done(1, 0);
+        assert(s_stub_cheats_marker_presents == 0u);
+        s_stub_ace_ui_record_result = 1;
+        assert(gui_ace_ui_pass(&pass) == 1);
+        gui_ace_ui_done(1, 0);
+        assert(s_stub_cheats_marker_presents == 1u);
+        s_stub_cheats_marker = NULL;
+        (void)gui_ace_ui_pass(&pass);
+        gui_ace_ui_done(1, 0);
+        assert(s_stub_cheats_marker_presents == 1u);
     }
 #endif
     selftest_dialog_env("SR_WINDOW_HIDDEN", "1");   /* as the gate set it */
@@ -7161,7 +7568,17 @@ static void selftest_render_scale_row_wiring(const char *self) {
     assert(!fgets(line, sizeof(line), f));
     fclose(f);
 
+    /* The row says "Saved for this game" only when the launcher keeps it: not in Performance mode. */
+    static const struct { const char *not_kept; bool saved; } keeps[] = {
+        {NULL, true}, {"0", true}, {"", true}, {"1", false}
+    };
+    for (size_t i = 0; i < sizeof keeps / sizeof keeps[0]; i++) {
+        selftest_dialog_env("SR_RENDER_SCALE_NOT_KEPT", keeps[i].not_kept);
+        assert(gui_pause_render_scale_saved() == keeps[i].saved);
+    }
+    selftest_dialog_env("SR_RENDER_SCALE_NOT_KEPT", NULL);
     selftest_dialog_env("SR_BOOT_EVENT_FILE", NULL);
+    assert(!gui_pause_render_scale_saved());
     (void)remove(path);
 }
 
@@ -7261,6 +7678,9 @@ int main(int argc, char **argv) {
     selftest_pause_display_rows();
 #ifdef SR_SDL3VK
     selftest_pause_notice_layout_and_paint(argv[0]);
+    selftest_pause_vram_describe();
+    selftest_pause_vram_decode();
+    selftest_pause_profile();
 #endif
 
     selftest_jittered_scanout_flips_are_all_presented();

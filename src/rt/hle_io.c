@@ -2083,6 +2083,7 @@ static uint32_t io_async_submit(uint32_t fd, IoAsyncOp op, uint32_t a1,
     uint32_t callback_arg = request->callback_arg;
     memset(request, 0, sizeof(*request));
     request->state = IO_ASYNC_PENDING;
+    s_io_async_pending++;
     request->op = op;
     request->submitted_epoch = s_io_dispatch_epoch;
     request->sequence = ++s_io_async_sequence;
@@ -2435,6 +2436,33 @@ static uint32_t ms0_rename_nt_status(LONG status) {
             status == MS0_NT_STATUS_OBJECT_PATH_NOT_FOUND) ? 0x80010002u : 0x80010005u;
 }
 
+/* Renames given up on because their end could not be awaited; each one's name buffer and status
+ * block stay allocated (ms0_rename_nt). At the bound no further rename is started, so a guest that
+ * repeats one keeps a few hundred KiB at most (#4487). */
+#define MS0_RENAMES_KEPT_MAX 4u
+static unsigned s_ms0_renames_kept;
+
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Test-only faults (#4487): the native call stays pending and its wait fails; the 1-based
+ * final-path check whose name grows between its two queries (1 the source, 2 the destination's
+ * folder; 0 none); and the leaf check's scratch buffer cannot be allocated. */
+static int s_test_rename_wait_fails;
+static int s_test_rename_grow_check;
+static int s_test_rename_checks;
+static int s_test_rename_leaf_alloc_fails;
+void sr_hle_test_rename_faults(int wait_fails, int grow_check, int leaf_alloc_fails) {
+    s_test_rename_wait_fails = wait_fails;
+    s_test_rename_grow_check = grow_check;
+    s_test_rename_checks = 0;
+    s_test_rename_leaf_alloc_fails = leaf_alloc_fails;
+}
+unsigned sr_hle_test_renames_kept(int reset) {
+    unsigned kept = s_ms0_renames_kept;
+    if (reset) s_ms0_renames_kept = 0;
+    return kept;
+}
+#endif
+
 /* The leaf handed to the native call must be one plain component under the same policy every
  * guest path component already passes (sr_vfs_is_safe_component: not empty, "." or "..", no
  * separator, colon, wildcard, redirect or control character, no trailing dot or space, no
@@ -2446,7 +2474,11 @@ static int ms0_rename_leaf_ok(const wchar_t *leaf) {
     if (!leaf || !leaf[0]) return 0;
     int need = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf, -1, NULL, 0, NULL, NULL);
     if (need <= 1) return 0;
-    char *utf8 = (char *)malloc((size_t)need);
+    char *utf8 = NULL;
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (!s_test_rename_leaf_alloc_fails)
+#endif
+        utf8 = (char *)malloc((size_t)need);
     if (!utf8) return -1;
     int ok = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf, -1, utf8, need, NULL, NULL) == need &&
              sr_vfs_is_safe_component(utf8, (size_t)need - 1u);
@@ -2478,7 +2510,10 @@ static int ms0_rename_handle_where(HANDLE h, const wchar_t *canonical_root) {
     if (need <= 1u || need > MS0_RENAME_FINAL_PATH_MAX) return -1;
     wchar_t *final_path = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
     if (!final_path) return -1;
-    const DWORD len = GetFinalPathNameByHandleW(h, final_path, need, flags);
+    DWORD len = GetFinalPathNameByHandleW(h, final_path, need, flags);
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (++s_test_rename_checks == s_test_rename_grow_check) len = need + 8u;
+#endif
     int where;
     if (len == 0 || len >= need)
         where = -1; /* failed, or the name grew between the two queries */
@@ -2507,6 +2542,11 @@ static uint32_t ms0_rename_nt(HANDLE src, HANDLE dir, const wchar_t *leaf) {
                         "refused (0x80010005), never done by path\n");
         return 0x80010005u;
     }
+    if (s_ms0_renames_kept >= MS0_RENAMES_KEPT_MAX) {
+        fprintf(stderr, "sceIoRename: RENAME_WAIT_FAILED: the end of %u earlier renames could not be "
+                        "awaited; no further rename is started (0x80010005)\n", s_ms0_renames_kept);
+        return 0x80010005u;
+    }
     const size_t name_chars = wcslen(leaf);
     const size_t head = offsetof(Ms0NtRenameInformation, FileName);
     if (name_chars == 0 || name_chars > ((size_t)ULONG_MAX - head) / sizeof(WCHAR) - 1u)
@@ -2525,16 +2565,31 @@ static uint32_t ms0_rename_nt(HANDLE src, HANDLE dir, const wchar_t *leaf) {
         free(ri);
         return 0x80010005u;
     }
-    LONG status = set_info(src, iosb, ri, (ULONG)total, MS0_NT_FILE_RENAME_INFORMATION);
+    LONG status = MS0_NT_STATUS_PENDING;
+#ifdef SR_HLE_THREAD_SELFTEST
+    if (!s_test_rename_wait_fails)
+#endif
+        status = set_info(src, iosb, ri, (ULONG)total, MS0_NT_FILE_RENAME_INFORMATION);
     if (status == MS0_NT_STATUS_PENDING) {
-        /* The source handle is synchronous, so this is not expected; if the call still pends,
-         * it has not finished: wait on the handle and take the status block's result. */
-        status = WaitForSingleObject(src, INFINITE) == WAIT_OBJECT_0 ? iosb->u.Status
-                                                                     : MS0_NT_STATUS_PENDING;
-        /* A wait that failed leaves the kernel possibly still holding the buffer and the
-         * status block, so neither is released or trusted (both stay allocated): the rename
-         * reports a host error. */
-        if (status == MS0_NT_STATUS_PENDING) return 0x80010005u;
+        /* Neither half is expected: the source was opened without FILE_FLAG_OVERLAPPED, so the
+         * kernel ends the call before it returns, and an endless wait on a handle opened with
+         * SYNCHRONIZE fails only when the handle itself is broken. If the call pends all the
+         * same, wait on the handle and take the status block's result. */
+        DWORD waited = WAIT_FAILED;
+#ifdef SR_HLE_THREAD_SELFTEST
+        if (!s_test_rename_wait_fails)
+#endif
+            waited = WaitForSingleObject(src, INFINITE);
+        status = waited == WAIT_OBJECT_0 ? iosb->u.Status : MS0_NT_STATUS_PENDING;
+        if (status == MS0_NT_STATUS_PENDING) {
+            /* The kernel may still hold the buffer and the status block, and nothing will tell
+             * when it lets go: they are not freed or trusted, but counted. */
+            s_ms0_renames_kept++;
+            fprintf(stderr, "sceIoRename: RENAME_WAIT_FAILED: the rename's end could not be awaited "
+                            "(wait=%lu); 0x80010005, its buffers stay allocated (%u of %u)\n",
+                    waited, s_ms0_renames_kept, MS0_RENAMES_KEPT_MAX);
+            return 0x80010005u;
+        }
     }
     free(iosb);
     free(ri);
@@ -2600,12 +2655,129 @@ static uint32_t ms0_rename_by_handle(const wchar_t *w_old, const wchar_t *w_new,
 }
 #endif /* _WIN32 */
 
+#define IO_ERROR_CROSS_DEVICE 0x80020322u
+#define IO_ERROR_ACCESS 0x8001000du
+
+/* Whether the path names a device this runtime knows a PSP to have, by its name without the unit
+ * number; a path without a device counts too. Two records answer for a name that is no device
+ * (PSPAutotests io/file/file.expected "Bad device", PSP-HLE-IO-NAMES-001 io-openasync-device);
+ * none covers a write to the other devices named here, so they keep the answers they had. */
+static int io_path_device_known(const char *path) {
+    static const char *const names[] = {
+        "ms", "fatms", "msfat", "msstor", "disc", "umd", "isofs", "flash", "flashfat", "lflash",
+        "host", "usbhost", "irda", "tty",
+    };
+    const size_t device = strcspn(path, ":/\\");
+    if (device == 0u || path[device] != ':') return 1;
+    const size_t stem = strcspn(path, "0123456789:");
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (strlen(names[i]) == stem && sr_vfs_strnicmp(path, names[i], stem) == 0) return 1;
+    return 0;
+}
+
+/* The next part of a path, past separators and "." parts: a PSP and Windows read DIR/./F as DIR/F
+ * (#5619). */
+static const char *io_path_next_part(const char *path) {
+    for (;;) {
+        path += strspn(path, "/\\");
+        if (path[0] != '.' || strcspn(path, "/\\") != 1u) return path;
+        path++;
+    }
+}
+
+/* What is left of Memory Stick path `path` after `name`, compared by component without regard to
+ * letter case: "" when both name one object, the rest when `path` lies below `name`, else NULL. */
+static const char *io_memstick_below(const char *path, const char *name) {
+    if (sr_ms0_classify(path, &path) != SR_MS0_OWNED || sr_ms0_classify(name, &name) != SR_MS0_OWNED)
+        return NULL;
+    for (;;) {
+        path = io_path_next_part(path);
+        name = io_path_next_part(name);
+        const size_t len = strcspn(name, "/\\");
+        if (len == 0u) return path;
+        if (strcspn(path, "/\\") != len || sr_vfs_strnicmp(path, name, len) != 0) return NULL;
+        path += len;
+        name += len;
+    }
+}
+
+#ifdef SR_HLE_THREAD_SELFTEST
+/* Test-only: the comparison itself, as only Windows opens a path with a "." part (#5619). */
+const char *sr_hle_test_io_memstick_below(const char *path, const char *name) {
+    return io_memstick_below(path, name);
+}
+#endif
+
+/* An open descriptor on a file of the Memory Stick folder, its asynchronous open or close still
+ * pending or not, whatever it was opened for. */
+static int io_fd_on_memstick(const Fd *f) {
+    return f->used && f->kind == FD_KIND_FILE && f->host && !f->flash0 && !f->on_umd &&
+           f->guest_path[0] && sr_ms0_classify(f->guest_path, NULL) == SR_MS0_OWNED;
+}
+
+#ifdef SR_CD_BACKEND_POSIX_AT
+/* Two paths equal but for letter case are one file, unless the folder holds both spellings. */
+static int io_memstick_one_object(const char *a, const char *b) {
+    char rel[SR_CD_REL_MAX], spelled[2][SR_CD_REL_MAX];
+    const char *const guest[2] = {a, b};
+    sr_cd_root root;
+    if (ms0_posix_root_open(&root) != SR_CD_OK) return 0;
+    int found = 1;
+    for (int i = 0; i < 2 && found; i++)
+        found = ms0_posix_guest_relpath(guest[i], rel, sizeof(rel)) == SR_CD_OK &&
+                sr_cd_spell(&root, rel, spelled[i]) == SR_CD_OK;
+    sr_cd_root_close(&root);
+    return found && strcmp(spelled[0], spelled[1]) == 0;
+}
+#else
+static int io_memstick_one_object(const char *a, const char *b) {
+    (void)a;
+    (void)b;
+    return 1;
+}
+#endif
+
+/* Whether the game itself has the file open. The descriptor table decides, never the host: POSIX
+ * deletes an open file, and Windows refuses one that any program holds. */
+static int io_memstick_file_is_open(const char *guest) {
+    for (size_t fd = 0; fd < sizeof(s_fds) / sizeof(s_fds[0]); fd++) {
+        if (!io_fd_on_memstick(&s_fds[fd])) continue;
+        const char *rest = io_memstick_below(s_fds[fd].guest_path, guest);
+        if (rest && !*rest && io_memstick_one_object(s_fds[fd].guest_path, guest)) return 1;
+    }
+    return 0;
+}
+
+/* After a rename of old_guest to new_rel (from the root of the Memory Stick): the descriptors on
+ * that file, or on files below that folder, stay open and answer to the new path from now on. */
+static void io_memstick_follow_rename(const char *old_guest, const char *new_rel) {
+    new_rel += strspn(new_rel, "/\\");
+    for (size_t fd = 0; fd < sizeof(s_fds) / sizeof(s_fds[0]); fd++) {
+        Fd *f = &s_fds[fd];
+        const char *rest = io_fd_on_memstick(f) ? io_memstick_below(f->guest_path, old_guest) : NULL;
+        if (!rest) continue;
+        const char *colon = strchr(f->guest_path, ':');
+        const int device = colon ? (int)(colon - f->guest_path) : 0;
+        char moved[sizeof(f->guest_path)];
+        const int n = snprintf(moved, sizeof(moved), "%.*s%s%s%s%s", device, f->guest_path,
+                               colon ? ":/" : "", new_rel, *rest ? "/" : "", rest);
+        if (n > 0 && (size_t)n < sizeof(moved)) memcpy(f->guest_path, moved, (size_t)n + 1u);
+        else nk_guest_log("sceIoRename: the new path of an open file is too long to record; a later "
+                          "sceIoRemove of it is not refused\n");
+    }
+}
+
 /* sceIoRename(oldname, newname). Both names resolve beneath the unified
  * Memory Stick root, never the disc. POSIX uses the descriptor-relative
  * renameat extension in vfs_contained.h; Windows keeps its verified-root
  * by-name checks, then renames the pinned source into the pinned destination
  * folder (ms0_rename_by_handle). Foreign devices and traversal fail closed
- * with EINVAL (0x80010016). */
+ * with EINVAL (0x80010016).
+ *
+ * A folder on POSIX follows the recorded PSP rule (PSP-HLE-IO-NAMES-001): it gets the last part
+ * of the new name inside its own parent, whatever folder the new name gives; a name taken there,
+ * its own included, is 0x80010011, and another device 0x80020322. Files, and folders on Windows,
+ * still move to where the new name points (#5620). */
 #ifdef _WIN32
 #ifdef SR_HLE_THREAD_SELFTEST
 /* Test-only seam (#3743): runs once the by-name checks have passed and before the rename
@@ -2673,6 +2845,9 @@ static uint32_t h_IoRename(CpuState *s) {
     if (s_test_rename_after_check) s_test_rename_after_check(s_test_rename_after_check_ctx);
 #endif
     uint32_t moved = ms0_rename_by_handle(w_old, w_new, canonical);
+    const char *new_rel = NULL;
+    if (moved == 0u && sr_ms0_classify(newpath, &new_rel) == SR_MS0_OWNED)
+        io_memstick_follow_rename(oldpath, new_rel);
     free(w_old);
     free(w_new);
     free(old_hp);
@@ -2682,7 +2857,8 @@ static uint32_t h_IoRename(CpuState *s) {
 #endif /* _WIN32 */
 
 /* sceIoMkdir(path): create the final component under the unified Memory Stick
- * root. Foreign/traversal -> EINVAL; missing parent -> ENOENT; already exists
+ * root. Unknown device -> 0x80020321 (file.expected, "Bad device");
+ * foreign/traversal -> EINVAL; missing parent -> ENOENT; already exists
  * -> EEXIST; CreateDirectoryW failure -> EIO. Intermediate components are not
  * created (PSP mkdir does not create parents). */
 #ifdef _WIN32
@@ -2693,6 +2869,7 @@ static uint32_t h_IoMkdir(CpuState *s) {
     if (path_rc != 0u)
         return io_path_error(path_rc, 0x80010016u);
     if (sr_flash0_font_is_device_path(path)) return sr_flash0_font_refuse_write(path, "mkdir");
+    if (!io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     char *hp = host_path_alloc(path);
     if (!hp) return 0x80010016u;
     wchar_t canonical[MAX_PATH * 2];
@@ -2728,6 +2905,40 @@ static uint32_t h_IoMkdir(CpuState *s) {
 #endif /* _WIN32 */
 
 #ifndef _WIN32
+#ifdef SR_CD_BACKEND_POSIX_AT
+/* sceIoRename of a folder. 1 with *result set when old_rel (old_guest) is a folder, 0 when it is
+ * not. new_guest is the new name; one without a device is as the game gave it, without the current
+ * directory, since it names no other device and only its last part counts. */
+static int ms0_posix_rename_folder(const char *old_guest, const char *old_rel,
+                                   const char *new_guest, uint32_t *result) {
+    char new_rel[SR_CD_REL_MAX], moved_rel[SR_CD_REL_MAX + SR_CD_NAME_MAX];
+    sr_cd_root root;
+    if (ms0_posix_root_open(&root) != SR_CD_OK) return 0;
+    if (sr_cd_dir_is_contained(&root, old_rel) != SR_CD_OK) {
+        sr_cd_root_close(&root);
+        return 0;
+    }
+    if (sr_ms0_classify(new_guest, NULL) != SR_MS0_OWNED && io_path_device_known(new_guest)) {
+        *result = IO_ERROR_CROSS_DEVICE;
+    } else {
+        sr_cd_status st = ms0_posix_guest_relpath(new_guest, new_rel, sizeof(new_rel));
+        if (st == SR_CD_OK) {
+            const char *slash = strrchr(new_rel, '/'), *own = strrchr(old_rel, '/');
+            const char *name = slash ? slash + 1 : new_rel;
+            st = sr_cd_rename_dir(&root, old_rel, name);
+            if (st == SR_CD_OK) {
+                snprintf(moved_rel, sizeof(moved_rel), "%.*s%s",
+                         own ? (int)(own - old_rel) + 1 : 0, old_rel, name);
+                io_memstick_follow_rename(old_guest, moved_rel);
+            }
+        }
+        *result = ms0_posix_psp_error(st);
+    }
+    sr_cd_root_close(&root);
+    return 1;
+}
+#endif
+
 static uint32_t h_IoRename(CpuState *s) {
     sr_savestate_user_write("sceIoRename");
     char old_guest[256], new_guest[256];
@@ -2736,10 +2947,18 @@ static uint32_t h_IoRename(CpuState *s) {
     if (path_rc == 0u) path_rc = io_guest_path(A1, new_guest, sizeof(new_guest));
     if (path_rc != 0u)
         return io_path_error(path_rc, ms0_posix_psp_error(SR_CD_INVALID_PATH));
+    sr_cd_status st = ms0_posix_guest_relpath(old_guest, old_rel, sizeof(old_rel));
+#ifdef SR_CD_BACKEND_POSIX_AT
+    char given[sizeof(new_guest)];
+    uint32_t folder_rc;
+    const int bare = guest_cstr(A1, given, (int)sizeof(given)) && !strchr(given, ':');
+    if (st == SR_CD_OK && (bare || !sr_flash0_font_is_device_path(new_guest)) &&
+        ms0_posix_rename_folder(old_guest, old_rel, bare ? given : new_guest, &folder_rc))
+        return folder_rc;
+#endif
     if (sr_flash0_font_is_device_path(old_guest) || sr_flash0_font_is_device_path(new_guest))
         return sr_flash0_font_refuse_write(
             sr_flash0_font_is_device_path(old_guest) ? old_guest : new_guest, "rename");
-    sr_cd_status st = ms0_posix_guest_relpath(old_guest, old_rel, sizeof(old_rel));
     if (st == SR_CD_OK)
         st = ms0_posix_guest_relpath(new_guest, new_rel, sizeof(new_rel));
     if (st != SR_CD_OK) return ms0_posix_psp_error(st);
@@ -2749,6 +2968,7 @@ static uint32_t h_IoRename(CpuState *s) {
     if (st == SR_CD_OK) {
         st = sr_cd_rename_file(&root, old_rel, new_rel);
         sr_cd_root_close(&root);
+        if (st == SR_CD_OK) io_memstick_follow_rename(old_guest, new_rel);
     }
     return ms0_posix_psp_error(st);
 }
@@ -2760,6 +2980,7 @@ static uint32_t h_IoMkdir(CpuState *s) {
     if (path_rc != 0u)
         return io_path_error(path_rc, ms0_posix_psp_error(SR_CD_INVALID_PATH));
     if (sr_flash0_font_is_device_path(guest)) return sr_flash0_font_refuse_write(guest, "mkdir");
+    if (!io_path_device_known(guest)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     sr_cd_status st = ms0_posix_guest_relpath(guest, rel, sizeof(rel));
     if (st != SR_CD_OK) return ms0_posix_psp_error(st);
 
@@ -2775,7 +2996,9 @@ static uint32_t h_IoMkdir(CpuState *s) {
 
 /* sceIoRemove(path): delete one regular file under the unified Memory Stick
  * root through the contained-delete seam. Foreign/traversal -> EINVAL;
- * missing -> ENOENT; directory -> EISDIR; delete failure -> EIO. */
+ * missing -> ENOENT; delete failure -> EIO. As PSPAutotests recorded on a PSP
+ * (io/file/file.expected, "Remove"): a directory, and a file the game has open,
+ * which stays, -> 0x8001000d; an unknown device -> 0x80020321. */
 #ifdef _WIN32
 static uint32_t h_IoRemove(CpuState *s) {
     sr_savestate_user_write("sceIoRemove");
@@ -2784,6 +3007,7 @@ static uint32_t h_IoRemove(CpuState *s) {
     if (path_rc != 0u)
         return io_path_error(path_rc, 0x80010016u);
     if (sr_flash0_font_is_device_path(path)) return sr_flash0_font_refuse_write(path, "remove");
+    if (!io_path_device_known(path)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     char *hp = host_path_alloc(path);
     if (!hp) return 0x80010016u;
     wchar_t canonical[MAX_PATH * 2];
@@ -2803,9 +3027,9 @@ static uint32_t h_IoRemove(CpuState *s) {
         free(hp);
         return 0x80010002u;
     }
-    if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) || io_memstick_file_is_open(path)) {
         free(hp);
-        return 0x80010015u;
+        return IO_ERROR_ACCESS;
     }
     int was_dir = 0;
     int ok = sr_vfs_delete_contained_leaf(hp, canonical, &was_dir);
@@ -2822,8 +3046,10 @@ static uint32_t h_IoRemove(CpuState *s) {
     if (path_rc != 0u)
         return io_path_error(path_rc, ms0_posix_psp_error(SR_CD_INVALID_PATH));
     if (sr_flash0_font_is_device_path(guest)) return sr_flash0_font_refuse_write(guest, "remove");
+    if (!io_path_device_known(guest)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     sr_cd_status st = ms0_posix_guest_relpath(guest, rel, sizeof(rel));
     if (st != SR_CD_OK) return ms0_posix_psp_error(st);
+    if (io_memstick_file_is_open(guest)) return IO_ERROR_ACCESS;
 
     sr_cd_root root;
     st = ms0_posix_root_open(&root);
@@ -2831,16 +3057,19 @@ static uint32_t h_IoRemove(CpuState *s) {
         st = sr_cd_delete_file(&root, rel);
         sr_cd_root_close(&root);
     }
-    return ms0_posix_psp_error(st);
+    return st == SR_CD_IS_DIRECTORY ? IO_ERROR_ACCESS : ms0_posix_psp_error(st);
 }
 #endif /* !_WIN32 */
 
+/* sceIoRmdir(path): remove one empty directory. As recorded (file.expected, "Rmdir"): a
+ * directory that is not empty, and a file, -> 0x8001000d; an unknown device -> 0x80020321. */
 static uint32_t h_IoRmdir(CpuState *s) {
     sr_savestate_user_write("sceIoRmdir");
     char guest[512], rel[SR_CD_REL_MAX];
     uint32_t rc = io_guest_path(A0, guest, sizeof(guest));
     if (rc != 0u) return rc;
     if (sr_flash0_font_is_device_path(guest)) return sr_flash0_font_refuse_write(guest, "rmdir");
+    if (!io_path_device_known(guest)) return HLE_KERNEL_ERROR_NO_SUCH_DEVICE;
     sr_cd_status status = sr_cd_ms0_guest_relpath(guest, rel, sizeof(rel));
     if (status != SR_CD_OK) return sr_cd_psp_error(status);
     sr_cd_root root;
@@ -2849,6 +3078,7 @@ static uint32_t h_IoRmdir(CpuState *s) {
         status = sr_cd_remove_dir_empty(&root, rel);
         sr_cd_root_close(&root);
     }
+    if (status == SR_CD_NOT_EMPTY || status == SR_CD_NOT_A_DIRECTORY) return IO_ERROR_ACCESS;
     return sr_cd_psp_error(status);
 }
 
@@ -2913,6 +3143,11 @@ static uint32_t h_IoChstat(CpuState *s) {
  * that executable.  The wrappers and identity probe are test-build-only. */
 void hle_register_iofilemgr_handlers(void);
 uint32_t sr_hle_test_io_open(CpuState *s) { return h_IoOpen(s); }
+/* The calling thread's current directory, without asking whether a disc that holds it is there. */
+int sr_hle_test_io_set_cwd(const char *path) {
+    IoCwd *cwd = io_cwd_find(sched_current_uid(), 1);
+    return cwd && (size_t)snprintf(cwd->path, sizeof(cwd->path), "%s", path) < sizeof(cwd->path);
+}
 uint32_t sr_hle_test_io_read(CpuState *s) { return h_IoRead(s); }
 uint32_t sr_hle_test_io_write(CpuState *s) { return h_IoWrite(s); }
 uint32_t sr_hle_test_io_lseek(CpuState *s) { return h_IoLseek(s); }
@@ -3067,7 +3302,9 @@ static int ms0_stat_contained(const char *path, int *is_dir, uint64_t *size, uin
         int dir_fd = -1;
         st = sr_cd__at_walk(root.fd, parent, &dir_fd);
         if (st == SR_CD_OK) {
-            if (fstatat(dir_fd, leaf, &info, AT_SYMLINK_NOFOLLOW) != 0)
+            if (fstatat(dir_fd, leaf, &info, AT_SYMLINK_NOFOLLOW) != 0 &&
+                !(sr_cd__at_respell(dir_fd, leaf) &&
+                  fstatat(dir_fd, leaf, &info, AT_SYMLINK_NOFOLLOW) == 0))
                 st = errno == ENOENT ? SR_CD_NOT_FOUND : SR_CD_IO_ERROR;
             close(dir_fd);
         }
@@ -3169,15 +3406,17 @@ static uint32_t h_IoGetstat(CpuState *s) {
         const SrAssetIndexEntry *entry = host_data_lookup(path);
         if (entry) {
             free(key);
-            FILE *probe = sr_fopen_utf8(entry->host, L"rb");
             uint32_t actual_size = 0;
-            if (!probe || !sr_stream_size_u32(probe, &actual_size)) {
-                if (probe) fclose(probe);
+            int refused = 0;
+            if (!data_indexed_file_open(entry, NULL, &actual_size, &refused)) {
+                if (refused) {
+                    data_indexed_refusal_log(path, refused);
+                    return 0x80010005;
+                }
                 nk_guest_log("host_data: indexed asset stat failed for %s (errno=%d)\n",
                         path, errno);
                 return 0x80010002;
             }
-            fclose(probe);
             if (io_statlog_on())
                 nk_guest_log("Getstat(%s) -> data-root %s size=0x%x\n", path,
                         entry->host, (unsigned)actual_size);

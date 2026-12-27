@@ -506,8 +506,9 @@ static bool ensure_parent_dir(const char *file_path) {
     return nk_platform_mkdir_p_private(dir);
 }
 
+/* `wait`: the caller is a worker, so the move may wait for a program that holds the file (#5900). */
 static NkCheatDbStatus write_atomic(const char *dest_path, const char *bytes, size_t size,
-                                    bool overwrite, char *error, size_t error_size) {
+                                    bool overwrite, bool wait, char *error, size_t error_size) {
     char tmp[NK_MAX_PATH + 32];
     uint64_t nonce;
     FILE *f;
@@ -528,8 +529,8 @@ static NkCheatDbStatus write_atomic(const char *dest_path, const char *bytes, si
     ok = fwrite(bytes, 1u, size, f) == size && nk_platform_sync_file(f);
     if (fclose(f) != 0) ok = false;
     if (ok) {
-        int moved = overwrite ? nk_rename_utf8(tmp, dest_path)
-                              : nk_rename_noreplace_utf8(tmp, dest_path);
+        int moved = overwrite ? (wait ? nk_replace_wait_utf8 : nk_rename_utf8)(tmp, dest_path)
+                              : (wait ? nk_rename_wait_utf8 : nk_rename_noreplace_utf8)(tmp, dest_path);
         if (!overwrite && moved == 1) {
             (void)nk_remove_utf8(tmp);
             return fail(NK_CHEAT_DB_EXISTS, error, error_size,
@@ -580,7 +581,7 @@ NkCheatDbStatus nk_cheat_db_download(PackageHttpOpen transport, void *transport_
         status = fail(NK_CHEAT_DB_CANCELLED, error, error_size, "canceled");
     }
     if (status == NK_CHEAT_DB_OK) {
-        status = write_atomic(dest_path, body, size, overwrite, error, error_size);
+        status = write_atomic(dest_path, body, size, overwrite, true, error, error_size);
     }
     free(body);
     return status;
@@ -634,7 +635,7 @@ NkCheatDbStatus nk_cheat_db_import_file(const char *source_path, const char *des
     (void)nk_cheat_db_turn_off(body, used);
     status = nk_cheat_db_check_text(body, used, counts, error, error_size);
     if (status == NK_CHEAT_DB_OK) {
-        status = write_atomic(dest_path, body, used, overwrite, error, error_size);
+        status = write_atomic(dest_path, body, used, overwrite, true, error, error_size);
     }
     free(body);
     return status;
@@ -717,8 +718,9 @@ void nk_cheat_db_result_text(NkCheatDbStatus status, const NkCheatDbCounts *coun
  * src/rt/cheats.c); the run checks every address again against the layout it really has. */
 #define CHEAT_PANEL_USER_END 0x0C000000u
 
-/* Reads the cheat file, with the saved choices when the game has them, into panel->set. */
-static void panel_load(NkCheatPanel *panel, const char *disc_id) {
+/* Reads the cheat file, with the choices saved in `saved` ("" when there are none), into
+ * panel->set. */
+static void panel_load(NkCheatPanel *panel, const char *disc_id, const char *saved) {
     NkCheatConfig config;
     unsigned char *choices = NULL;
     size_t choices_size = 0u;
@@ -736,8 +738,8 @@ static void panel_load(NkCheatPanel *panel, const char *disc_id) {
     config.disc_id = disc_id;
     config.user_base = NK_CHEATS_ADDRESS_BASE;
     config.user_end = CHEAT_PANEL_USER_END;
-    if (panel->choices[0] && nk_platform_file_exists(panel->choices)) {
-        if (nk_read_file_bounded(panel->choices, NK_CHEATS_MAX_CHOICES_BYTES, &choices, &choices_size) !=
+    if (saved[0]) {
+        if (nk_read_file_bounded(saved, NK_CHEATS_MAX_CHOICES_BYTES, &choices, &choices_size) !=
             NK_READ_FILE_OK) {
             snprintf(panel->problem, sizeof(panel->problem),
                      "Couldn't read the saved choices for this game. A game started now applies no "
@@ -784,10 +786,12 @@ static void panel_load(NkCheatPanel *panel, const char *disc_id) {
 
 bool nk_cheat_panel_open(NkCheatPanel *panel, const char *data_root, const char *disc_id) {
     char database[NK_MAX_PATH];
+    char saved[NK_MAX_PATH];
     if (!panel) return false;
     memset(panel, 0, sizeof(*panel));
     if (!nk_launch_title_cheats_file(data_root, disc_id, panel->file, sizeof(panel->file)) ||
-        !nk_launch_cheat_choices_path(data_root, disc_id, panel->choices, sizeof(panel->choices))) {
+        !nk_launch_cheat_choices_path(data_root, disc_id, panel->file, panel->choices,
+                                      sizeof(panel->choices))) {
         panel->file[0] = '\0';
         panel->choices[0] = '\0';
         return false;
@@ -796,7 +800,10 @@ bool nk_cheat_panel_open(NkCheatPanel *panel, const char *data_root, const char 
                       strcmp(database, panel->file) == 0;
     /* The disc ID is kept for the reloads a change makes: the reader matches _S lines by it. */
     snprintf(panel->disc_id, sizeof(panel->disc_id), "%s", disc_id);
-    panel_load(panel, panel->disc_id);
+    /* What a launch would read: this list's choices, or an older version's shared file. A change
+       is saved to panel->choices either way, so it never touches the other list's. */
+    (void)nk_launch_saved_cheat_choices(data_root, disc_id, panel->file, saved, sizeof(saved));
+    panel_load(panel, panel->disc_id, saved);
     return true;
 }
 
@@ -839,7 +846,7 @@ bool nk_cheat_panel_set(NkCheatPanel *panel, size_t index, bool on, char *error,
     length = nk_cheats_choices_text(panel->set, panel->on, panel->count, NULL, 0u);
     text = (char *)malloc(length + 1u);
     if (!text || nk_cheats_choices_text(panel->set, panel->on, panel->count, text, length + 1u) != length ||
-        write_atomic(panel->choices, text, length, true, status, sizeof(status)) != NK_CHEAT_DB_OK) {
+        write_atomic(panel->choices, text, length, true, false, status, sizeof(status)) != NK_CHEAT_DB_OK) {
         free(text);
         memcpy(panel->on, was, panel->count);
         free(was);
@@ -851,7 +858,7 @@ bool nk_cheat_panel_set(NkCheatPanel *panel, size_t index, bool on, char *error,
     }
     free(text);
     free(was);
-    panel_load(panel, panel->disc_id);
+    panel_load(panel, panel->disc_id, panel->choices);
     return true;
 }
 

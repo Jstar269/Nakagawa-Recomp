@@ -888,6 +888,8 @@ psmf-producer-selftest:
 # checked-in bitstream), so this target needs nothing but a compiler and, on Windows, the
 # Media Foundation libraries the runtime already links.  Off Windows h264_null.c supplies the
 # seam, the decode half reports SKIP, and the demux half still runs.
+# With FFmpeg the whole set runs a second time with a decoder that holds a group of pictures back,
+# as Media Foundation does (--hold-groups), so a rule that counts on a picture at once fails here too.
 ifeq ($(OS),Windows_NT)
 PSMF_MEDIA_LIBS := -lmfplat -lole32
 else
@@ -916,6 +918,7 @@ psmf-media-selftest: $(PSMF_MEDIA_RUNTIME_OBJS) $(RT_GE_O) $(GENERIC_TITLE_CONFI
 		$(HLE_SRCS) @$(BUILD_DIR)/psmf_media_selftest.rsp \
 		$(PSMF_MEDIA_LIBS) $(LDFLAGS) $(LIBS) $(LD_GC_SECTIONS)
 	$(BUILD_DIR)/psmf_media_selftest.exe $(if $(MEDIA_FUZZ_ITERS),--fuzz-iters $(MEDIA_FUZZ_ITERS),)
+	$(if $(filter 1,$(H264_FFMPEG)),$(BUILD_DIR)/psmf_media_selftest.exe --hold-groups)
 
 # Prove the guest pixel assertion detects a Csc implementation that returns success but writes
 # nothing. The mutation is compiled only into this synthetic fixture translation unit.
@@ -1021,10 +1024,10 @@ hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST
 hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
 hle-dialog-render-selftest: hle-dialog-render-selftest-build
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for case in scrim-only no-glyphs partial-glyphs recover success terminal-present terminal-submit; do \
+	@for case in scrim-only no-glyphs partial-glyphs recover success touch terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
 	done
-	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-truncated msg-success; do \
+	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-next msg-success; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
 	done; exit $$status
 
@@ -1115,7 +1118,9 @@ HLE_THREAD_SELFTEST_DRY_RUN := $(findstring n,$(firstword -$(MAKEFLAGS)))
 HLE_THREAD_SELFTEST_MISSING = $(filter-out $(wildcard $(HLE_THREAD_SELFTEST_EXTRA_FILES)),$(HLE_THREAD_SELFTEST_EXTRA_FILES))
 HLE_THREAD_SELFTEST_LINK_OBJS := $(if $(HLE_THREAD_SELFTEST_DRY_RUN),$(filter-out $(HLE_THREAD_SELFTEST_MISSING),$(HLE_THREAD_SELFTEST_OBJS)),$(HLE_THREAD_SELFTEST_OBJS))
 -include $(HLE_THREAD_SELFTEST_BIN).link-record
-ifneq ($(or $(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_SIGNATURE),$(HLE_THREAD_SELFTEST_BIN).link-record),$(HLE_THREAD_SELFTEST_MISSING)),)
+# A deleted executable is forced too: under the global .SECONDARY (mk/public_targets.mk) Make
+# skips a missing prerequisite while the .recorded file that needs it is current (#5963).
+ifneq ($(or $(call nk_command_stale,$(HLE_THREAD_SELFTEST_RECORDED),$(HLE_THREAD_SELFTEST_SIGNATURE),$(HLE_THREAD_SELFTEST_BIN).link-record),$(HLE_THREAD_SELFTEST_MISSING),$(if $(wildcard $(HLE_THREAD_SELFTEST_BIN)),,no-executable)),)
 $(HLE_THREAD_SELFTEST_BIN) $(HLE_THREAD_SELFTEST_BIN).recorded: FORCE
 endif
 
@@ -1169,7 +1174,10 @@ HLE_TITLE_SELFTEST_HEADER := $(HLE_TITLE_SELFTEST_DIR)/sr_title_config.h
 HLE_TITLE_SELFTEST_CONFIG_ARG := $(if $(strip $(HLE_TITLE_MANIFEST)),--manifest $(strip $(HLE_TITLE_MANIFEST)),)
 HLE_TITLE_SELFTEST_EXE := $(BUILD_DIR)/hle_title_production_selftest_$(HLE_TITLE_CONFIG).exe
 
-hle-title-selftest:
+# The generic configuration's sub-make builds and runs the thread selftest's executable, so that
+# executable is built here first. Named beside hle-thread-selftest under -j, the two would else
+# link one file at once, and run at once in the one scratch folder the harness uses (#5963).
+hle-title-selftest: hle-thread-selftest-build $(filter hle-thread-selftest,$(MAKECMDGOALS))
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=generic HLE_TITLE_MANIFEST=
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-a HLE_TITLE_MANIFEST=assets/titles/pspdev-phase5.json
 	$(MAKE) --no-print-directory hle-title-selftest-one HLE_TITLE_CONFIG=fixture-b HLE_TITLE_MANIFEST=assets/titles/synthetic.json
@@ -1200,7 +1208,7 @@ endif
 HLE_TITLE_SELFTEST_LINK = $(CC) $(HLE_TITLE_SELFTEST_CFLAGS) $(LDFLAGS) $(LD_GC_SECTIONS) $(REPRODUCIBLE_LINK_FLAG) -o $(HLE_TITLE_SELFTEST_EXE) @$(HLE_TITLE_SELFTEST_OBJ_DIR)/link.rsp $(LIBS)
 HLE_TITLE_SELFTEST_SIGNATURE = $(HLE_TITLE_SELFTEST_LINK) $(RUNTIME_PROFILE_HASH) $(HLE_TITLE_SELFTEST_INPUTS)
 -include $(HLE_TITLE_SELFTEST_EXE).link-record
-ifneq ($(call nk_command_stale,$(HLE_TITLE_SELFTEST_RECORDED),$(HLE_TITLE_SELFTEST_SIGNATURE),$(HLE_TITLE_SELFTEST_EXE).link-record),)
+ifneq ($(or $(call nk_command_stale,$(HLE_TITLE_SELFTEST_RECORDED),$(HLE_TITLE_SELFTEST_SIGNATURE),$(HLE_TITLE_SELFTEST_EXE).link-record),$(if $(wildcard $(HLE_TITLE_SELFTEST_EXE)),,no-executable)),)
 $(HLE_TITLE_SELFTEST_EXE) $(HLE_TITLE_SELFTEST_EXE).recorded: FORCE
 endif
 
@@ -1463,17 +1471,23 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # overlap persistent GPU targets. The harness owns synthetic guest memory only; target
 # acquire, dirty notification, reacquire, and readback all execute ge_gpu.c's real path.
 # The scaled-upload case (#1296), the per-fragment mip level case (#1373), the readback-rows
-# case (#323, also on its SR_GPU_READBACK_FULL reference path), the undrawn-rows case and the
-# widescreen Fill case (#1881) run again alone at render scales 2 and 4; the sprite-scaled and
+# case (#323, also on its SR_GPU_READBACK_FULL reference path), depth-small-access,
+# depth-partial-users and depth-partial-order (#3322: a depth buffer the CPU touches between draws),
+# the undrawn-rows case, the widescreen Fill case (#1881), the write-back-order and stacked-pictures
+# cases (#3972, #5937: pictures that share guest bytes, and the write-backs they cost) and detail-kept
+# (#5937: a write-back keeps the other picture's detail beside it) run again alone at render scales 2 and 4,
+# and so does mip-span
+# (#5779: a triangle's mip level is ge.c's, one per 4-pixel span; its random meshes at 1x only); the sprite-scaled and
 # uv-edge-clamp cases (#2110) run alone at scales 2, 3 and 4; rtt-scale and rtt-scale-offset (#2052:
 # a quarter-size render target, its own or a sub-rectangle of a larger one, sampled back, linear,
 # at the render scale and not at 1x, then read by the CPU) and rtt-edge (a texture inside a target
 # clamps and repeats at its own size) run alone at scales 2 and 4, rtt-palette (#3216: an 8888
 # target read as CLUT32, bound directly with the palette looked up in the shader, plain and blended
 # against the destination) at 2 and 4, with the native twin and on the snapshot path, rtt-depth-alias (a depth read
-# inside a colour target's span) at 4, and rtt-1x-reads (#2279: the render-target reads that
-# decode guest VRAM at 1x at every scale) and rtt-vram-view (a target read through each view of
-# VRAM) at 2 and 4 (the whole-suite run covers 1x). points (#3239: points drawn on the GPU,
+# inside a colour target's span) at 4, rtt-1x-reads (#2279: the render-target reads that
+# decode guest VRAM at 1x at every scale), rtt-own-format (#5780: such a read of the target being
+# drawn, which goes to ge.c where it meets the pixels drawn) and rtt-vram-view (a target read
+# through each view of VRAM) at 2 and 4 (the whole-suite run covers 1x). points (#3239: points drawn on the GPU,
 # no readback, equal to ge.c) runs alone at 2 and 4, with the native twin at 4, and on each
 # destination-read path at 1 and 4. The 32-bit host depth buffer (#2051) runs
 # host-depth with the key off and then on (`--depth 32`) at scales 1 and 4, the key-off run
@@ -1484,7 +1498,9 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # (4x at 1x and 2x, lowered to 2x at 3x and 4x; from starts at 1x and at 2x, which has no vertices of the
 # twin's own until it changes to 1x) and the full-colour twin's with depth=32; two of them
 # under the validation layer, which finds what a change leaks, and one with a supersampling budget
-# that 4x does not fit, where the change must be refused. soft-shadow (Ace's
+# that 4x does not fit, where the change must be refused. live-scale-owed changes it between the steps of
+# depth-partial-users, depth-partial-order and overlap-order, under the layer and with the native twin and
+# depth=32: what guest VRAM is still owed must survive. soft-shadow (Ace's
 # shadow=soft) runs alone at scales 1 and 4, three times at each: without the key (`--soft-shadow
 # off`, which writes its stock and part-off frames' hashes to a reference file), with two synthetic
 # discs declared, CLUT4 and 4444 (`on`: soft edges, stock interiors, an undeclared disc as with the
@@ -1655,16 +1671,29 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 2 --case target-rekey
 	$(GPU_COHERENCE_RUN) --scale 4 --case target-rekey
 	$(GPU_COHERENCE_RUN) --twin native --scale 2 --case target-rekey
+	$(GPU_COHERENCE_RUN) --scale 2 --case write-back-order
+	$(GPU_COHERENCE_RUN) --scale 4 --case write-back-order
+	$(GPU_COHERENCE_RUN) --scale 2 --case stacked-pictures
+	$(GPU_COHERENCE_RUN) --scale 4 --case stacked-pictures
+	$(GPU_COHERENCE_RUN) --scale 2 --case detail-kept
+	$(GPU_COHERENCE_RUN) --scale 4 --case detail-kept
 	$(GPU_COHERENCE_RUN) --validation --twin native --scale 2 --case tile-chain-evict-depths
 	$(GPU_COHERENCE_RUN) --validation --twin native --scale 2 --case target-evict-source
 	$(GPU_COHERENCE_RUN) --validation --case fb-retire-full
 	$(GPU_COHERENCE_RUN) --validation --twin native --case fb-retire-full
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-lod
+	$(GPU_COHERENCE_RUN) --scale 2 --case mip-span
+	$(GPU_COHERENCE_RUN) --scale 4 --case mip-span
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-clut
 	$(GPU_COHERENCE_RUN) --scale 2 --case readback-rows
 	$(GPU_COHERENCE_RUN) --scale 4 --case readback-rows
 	$(GPU_COHERENCE_RUN) --scale 4 --case readback-rows --readback-full 1
+	$(GPU_COHERENCE_RUN) --scale 2 --case depth-small-access
+	$(GPU_COHERENCE_RUN) --scale 4 --case depth-small-access --readback-full 1
+	$(GPU_COHERENCE_RUN) --scale 4 --twin native --case depth-small-access
+	$(GPU_COHERENCE_RUN) --scale 4 --case depth-partial-users
+	$(GPU_COHERENCE_RUN) --scale 4 --case depth-partial-order
 	$(GPU_COHERENCE_RUN) --scale 2 --case undrawn-rows
 	$(GPU_COHERENCE_RUN) --scale 4 --case undrawn-rows
 	$(GPU_COHERENCE_RUN) --scale 4 --case undrawn-rows --readback-full 1
@@ -1685,6 +1714,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-scale-offset
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale-offset
+	$(GPU_COHERENCE_RUN) --scale 2 --case tile-texture-read-box
+	$(GPU_COHERENCE_RUN) --scale 4 --case tile-texture-read-box
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-palette
@@ -1692,8 +1723,12 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --twin native --case rtt-palette
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case rtt-palette
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-depth-alias
+	$(GPU_COHERENCE_RUN) --scale 4 --case overlap-order
+	$(GPU_COHERENCE_RUN) --twin native --scale 2 --case overlap-order
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-1x-reads
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-1x-reads
+	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-own-format
+	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-own-format
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-vram-view
 	$(GPU_COHERENCE_RUN) --validation --case rtt-vram-view
@@ -1706,6 +1741,7 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --case points
 	$(GPU_COHERENCE_RUN) --dst-read snapshot --scale 4 --case points
 	$(GPU_COHERENCE_RUN) --validation --dst-read snapshot --scale 4 --case points
+	$(GPU_COHERENCE_RUN) --validation --scale 4 --twin native --case depth-small-access
 	$(GPU_COHERENCE_RUN) --validation --case submit-batch
 	$(GPU_COHERENCE_RUN) --validation --twin native --scale 4 --case submit-batch
 	$(GPU_COHERENCE_RUN) --dst-read interlock --case points
@@ -1725,6 +1761,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --validation --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
 	$(GPU_COHERENCE_RUN) --scale 3 --dst-read snapshot --live-scale-ref $(BUILD_DIR)/live_scale_ref --case live-scale
+	$(GPU_COHERENCE_RUN) --validation --case live-scale-owed
+	$(GPU_COHERENCE_RUN) --twin native --depth 32 --case live-scale-owed
 	$(GPU_COHERENCE_RUN) --scale 1 --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 2 --ssaa 4 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref
 	$(GPU_COHERENCE_RUN) --scale 3 --ssaa 2 --live-scale-ref $(BUILD_DIR)/live_scale_ref_ssaa --case live-scale-ref

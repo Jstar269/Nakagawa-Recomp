@@ -679,6 +679,28 @@ class TestProductionSmoke(unittest.TestCase):
         for group in link_objects:
             self.assertNotIn(group, recipe, f"{group} is still passed on the link command line")
 
+    def test_the_refusal_links_stay_short_below_a_long_build_folder(self):
+        """Failing-before (#5963): both links spelled every runtime object on the command line, over
+        20000 characters below a 60-letter folder, more than cmd.exe takes."""
+        make = shutil.which("mingw32-make") or shutil.which("make")
+        if make is None:
+            self.skipTest("TOOLCHAIN_MISSING: no make on PATH")
+        for name in ("twin", "display"):
+            with self.subTest(route=name), tempfile.TemporaryDirectory() as scratch:
+                build_root = f"{Path(scratch).as_posix()}/{'l' * 60}"
+                objects = f"{build_root}/display_smoke/{name}-refusal-title.rsp"
+                printed = subprocess.run(
+                    [make, "-n", "GAME_NAME=display_smoke", f"BUILD_ROOT={build_root}",
+                     f"BUILD_DIR={build_root}/display_smoke", "CC=gcc", f"display-smoke-{name}-refusal-link"],
+                    cwd=ROOT, capture_output=True, text=True, timeout=120)
+                self.assertEqual(printed.returncode, 0, printed.stderr)
+                lines = printed.stdout.replace("\\\n", " ").splitlines()
+                link = [line for line in lines if f"/{name}-refusal-title.c" in line]
+                self.assertEqual(len(link), 1, link)
+                self.assertIn(f"@{objects}", link[0])
+                self.assertLess(len(link[0]), 8191)   # the longest line cmd.exe runs
+                self.assertFalse(Path(objects).exists(), "a dry run wrote the response file")
+
     def test_build_and_ci_route_use_the_production_targets(self):
         makefile = read_makefile(ROOT)
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -1078,7 +1100,8 @@ class TestProductionSmokePackage(unittest.TestCase):
     def test_make_unsafe_output_directory_is_refused_with_remedy(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("NK_BUILD_ROOT", None)
-            with mock.patch("title_codegen_plan._windows_short_path", return_value=None):
+            with mock.patch("title_codegen_plan._windows_short_path", return_value=None), \
+                    mock.patch("title_codegen_plan._new_work_folder", return_value=None):
                 with self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
                     title_codegen_plan.build_package(
                         self.manifest,
@@ -1088,9 +1111,8 @@ class TestProductionSmokePackage(unittest.TestCase):
                         output_dir=self.root / "out dir",
                     )
                 self.assertEqual(caught.exception.code, "PACKAGE_UNSUPPORTED_PATH")
-                self.assertIn("contains spaces", str(caught.exception))
-                self.assertIn("8.3 short names are unavailable on this volume", str(caught.exception))
-                self.assertIn("set NK_BUILD_ROOT to a folder without spaces", str(caught.exception))
+                self.assertIn("its path has a space", str(caught.exception))
+                self.assertIn("to a folder without spaces in its path", str(caught.exception))
 
     def test_make_unsafe_characters_output_directory_is_refused(self):
         with self.assertRaises(title_codegen_plan.PackageRouteError) as caught:
@@ -1318,6 +1340,43 @@ class TestProductionSmokePackage(unittest.TestCase):
         self.assertNotIn(".build-", report_text)
         scratch_dirs = list(safe_build_root.glob(".build-*"))
         self.assertEqual(len(scratch_dirs), 0)
+
+    def test_a_data_folder_with_a_space_and_no_short_names_builds_twice(self):
+        """#5707: the build finds a plain folder itself, leaves nothing there, and the next
+        build of the same game compiles nothing."""
+        make = "mingw32-make" if os.name == "nt" else "make"
+        required = (make, "gcc", "pwsh") if os.name == "nt" else (make, "gcc")
+        if not all(shutil.which(name) for name in required):
+            self.skipTest("TOOLCHAIN_MISSING: the package route requires " + ", ".join(required))
+        self.skip_if_sdl3_toolchain_unavailable()
+        data_root = self.root / "Nakagawa data"
+        output_dir = data_root / "cache" / "package"
+        for build in range(2):
+            log = io.StringIO()
+            with shared_object_cache(), contextlib.redirect_stdout(log), \
+                    mock.patch("title_codegen_plan._windows_short_path", return_value=None):
+                os.environ.pop("NK_BUILD_ROOT", None)
+                title_codegen_plan.build_package(
+                    self.manifest,
+                    manifest_path=self.manifest_path,
+                    game_elf=self.fixture_dir / "guest.prx",
+                    psp_header=self.fixture_dir / "guest.psp",
+                    output_dir=output_dir,
+                    data_root=data_root,
+                    python_command=sys.executable if os.name != "nt" else "python",
+                )
+            valid, reason = package_cache.validate_package_cache(output_dir)
+            self.assertTrue(valid, reason)
+            for name in ("package.json", "build-report.json"):
+                self.assertNotIn("nakagawa-work-", (output_dir / name).read_text(encoding="utf-8"))
+            self.assertEqual(list(self.root.glob("nakagawa-work-*")), [])
+            self.assertEqual(list((data_root / "cache" / "work-folders").iterdir()), [])
+            if build:
+                reused = re.search(r"OBJECT_CACHE: reused (\d+) of (\d+) objects", log.getvalue())
+                self.assertIsNotNone(reused, log.getvalue()[-2000:])
+                assert reused is not None
+                self.assertEqual(reused[1], reused[2])
+            shutil.rmtree(output_dir)
 
     def test_a_title_scale_import_list_still_gets_a_package(self):
         # #3362: Ape Escape Academy lists 139,476 per-module import rows (59 modules of
@@ -2454,12 +2513,15 @@ class TestPresenterContract(unittest.TestCase):
         self.assertLess(present.index("wide_compose(t, fbaddr"), present.index("sdl3vk_present_image_ex("))
         self.assertLess(present.index("sdl3vk_present_image_ex("), present.index("ge_wide_shown(fbaddr)"))
         self.assertIn("    if (pr == -1) return GEGPU_PRESENT_TARGET_FAILED;\n    return pr;\n}", present)
-        # Only the three intended returns carry the code: the unprepared target, the failed present,
+        # Only the four intended returns carry the code: the unprepared target, the failed present,
+        # a target at another address whose pixels of the shown bytes could not be written back (#5936),
         # and a display buffer near the end of VRAM whose GPU-valid target could not be written back
         # (#3693). That buffer is presented by the CPU from guest VRAM, so a failed write-back leaves
         # the newest pixels only in the image: the gui.c branch above then declines the frame, since
         # its guest sync refuses rows past the end of VRAM (coherence case near-end-present).
-        self.assertEqual(present.count("GEGPU_PRESENT_TARGET_FAILED"), 3)
+        self.assertEqual(present.count("GEGPU_PRESENT_TARGET_FAILED"), 4)
+        self.assertIn("!vram_box_settle(&screen, target_find_by_fba(fba)))\n        return GEGPU_PRESENT_TARGET_FAILED;",
+                      present)
         self.assertIn("if (!target_prepare_present(t)) return GEGPU_PRESENT_TARGET_FAILED;", present)
         self.assertIn(
             "if (near_end && near_end->gpu_valid && !target_readback(near_end)) return GEGPU_PRESENT_TARGET_FAILED;",
@@ -2667,15 +2729,18 @@ class TestPresenterContract(unittest.TestCase):
                 "cheats-base0.ini"),
         )
 
-    def test_cheats_base0_runs_the_base_zero_image_with_and_without_cheats(self):
+    def test_cheats_base0_runs_the_base_zero_image_with_applied_off_and_refused_cheats(self):
         gen = display_generator
         calls = []
 
         def fake_run(command, **kwargs):
             env = dict(kwargs["env"])
             calls.append((list(command), env, kwargs["cwd"]))
-            return subprocess.CompletedProcess(
-                command, 0, "", self._cheats_base0_output(env["SR_CHEATS"] == "1"))
+            refused = Path(env["SR_CHEATS_FILE"]).stem.endswith("-refused")
+            output = self._cheats_base0_output(env["SR_CHEATS"] == "1" and not refused)
+            if refused:
+                output += "CHEATS: cheats-base0-refused.ini: 0 on, 2 refused, 0 off, 0 for other discs\n"
+            return subprocess.CompletedProcess(command, 0, "", output)
 
         ambient = {
             "SR_DISC_ID": "ULUS-12345", "SR_RECORD": "run.nkrec", "SR_REPLAY": "run.nkrec",
@@ -2691,8 +2756,10 @@ class TestPresenterContract(unittest.TestCase):
             (build_dir / f"{gen.BASE0_ARTIFACT_STEM}_image.bin").write_bytes(b"image")
             with mock.patch.dict(os.environ, ambient), mock.patch.object(
                 gen.subprocess, "run", side_effect=fake_run
-            ), contextlib.redirect_stdout(io.StringIO()) as out:
+            ), mock.patch.object(gen, "_check_cheats_stamps") as stamps, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(gen.cheats_base0(build_dir), 0)
+            self.assertEqual([call.args[2] for call in stamps.call_args_list], [True, False, False])
             cheat_file = build_dir / "cheats-base0.ini"
             self.assertEqual(cheat_file.read_text(encoding="ascii"), gen.cheats_base0_file())
             logs = sorted(path.name for path in build_dir.glob("*.log"))
@@ -2706,19 +2773,24 @@ class TestPresenterContract(unittest.TestCase):
                 gen.subprocess, "run",
                 side_effect=lambda command, **kwargs: subprocess.CompletedProcess(
                     command, 0, "", self._cheats_base0_output(False)),
-            ), contextlib.redirect_stderr(io.StringIO()) as err:
+            ), mock.patch.object(gen, "_check_cheats_stamps"), contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(gen.main(["cheats-base0", "--build-dir", str(build_dir)]), 1)
             self.assertIn("DISPLAY_SMOKE_CHEATS-BASE0 status=FAIL: base-0 cheats evidence cheats on: omits",
                           err.getvalue())
         self.assertIn("DISPLAY_SMOKE_CHEATS-BASE0 status=PASS frames=1 on=1 refused=2", out.getvalue())
-        self.assertEqual([env["SR_CHEATS"] for _, env, _ in calls], ["1", "0"])
+        self.assertEqual([env["SR_CHEATS"] for _, env, _ in calls], ["1", "0", "1"])
         self.assertEqual(logs, [
             f"{gen.BASE0_ARTIFACT_STEM}.cheats-off.stderr.log",
             f"{gen.BASE0_ARTIFACT_STEM}.cheats-off.stdout.log",
             f"{gen.BASE0_ARTIFACT_STEM}.cheats-on.stderr.log",
             f"{gen.BASE0_ARTIFACT_STEM}.cheats-on.stdout.log",
+            f"{gen.BASE0_ARTIFACT_STEM}.cheats-refused.stderr.log",
+            f"{gen.BASE0_ARTIFACT_STEM}.cheats-refused.stdout.log",
         ])
-        for cheats, (command, env, cwd) in zip((True, False), calls, strict=True):
+        for (cheats, fixture), (command, env, cwd) in zip(
+            ((True, cheat_file), (False, cheat_file), (False, build_dir / "cheats-base0-refused.ini")),
+            calls, strict=True,
+        ):
             self.assertEqual(command[1:9], [
                 "--image", str((build_dir / f"{gen.BASE0_ARTIFACT_STEM}_image.bin").resolve()),
                 "0x00000000", "0x00000000", "none", "none", "--sched", "--gui",
@@ -2727,7 +2799,8 @@ class TestPresenterContract(unittest.TestCase):
                 f"--expect-u32=0x{address:08x}:0x{value:08x}"
                 for address, value in gen.cheats_base0_expectations(1, cheats)
             ])
-            self.assertEqual(Path(env["SR_CHEATS_FILE"]), cheat_file.resolve())
+            self.assertEqual(Path(env["SR_CHEATS_FILE"]), fixture.resolve())
+            self.assertEqual(env["SR_FLIGHT"], "ge,present;128")
             self.assertEqual(env["SR_VIDEO"], "offscreen")
             for selector in ("SDL_VIDEO_DRIVER", "SDL_VIDEODRIVER", "SDL_AUDIO_DRIVER", "SDL_AUDIODRIVER"):
                 self.assertEqual(env[selector], "dummy")
@@ -4159,7 +4232,7 @@ class TestSanitizedBringup(unittest.TestCase):
                           text)
             rendered.setdefault(tag, []).append(text)
         self.assertEqual({tag: len(lines) for tag, lines in rendered.items()},
-                         {"GUEST_DEADLOCK": 2, "GUEST_THREADS_ENDED": 1, "GUEST_THREADS_ASLEEP": 1})
+                         {"GUEST_DEADLOCK": 3, "GUEST_THREADS_ENDED": 1, "GUEST_THREADS_ASLEEP": 1})
         for text in rendered["GUEST_DEADLOCK"]:
             self.assertEqual(nk_cli.runtime_stop(text), ("BOUNDARY", "GUEST_DEADLOCK"), text)
         self.assertEqual(nk_cli._runtime_guest_end(rendered["GUEST_THREADS_ENDED"][0]), "ended")
@@ -6889,13 +6962,13 @@ class TestProductStatusCopy(unittest.TestCase):
     def test_wizard_states_the_open_boundaries(self):
         wizard = launcher_c_source(ROOT / "src/player/ui/scr_wizard.c")
         english = launcher_english_catalog(ROOT)
-        # The note names the host: "this PC" on a desktop, "this device" on Android.
+        # The note names the machine: "this PC" on a desktop, "this device" on Android and a handheld.
         self.assertEqual(
             english["WIZARD_PRIVACY_NOTE"],
             '"Your games stay on this PC. Offline by default."',
         )
         self._assert_ui_copy(
-            wizard, r"\bwizard_text\(ui,\s*6u,\s*pc\s*\?\s*NK_UI_STR\(WIZARD_PRIVACY_NOTE\)\s*:",
+            wizard, r"\bwizard_text\(ui,\s*6u,\s*says_pc\s*\?\s*NK_UI_STR\(WIZARD_PRIVACY_NOTE\)\s*:",
             "WIZARD_PRIVACY_NOTE_DEVICE",
             "Your games stay on this device. Offline by default.", english,
         )
@@ -6943,9 +7016,9 @@ class TestProductStatusCopy(unittest.TestCase):
 
 # The display-smoke VRAM capture check judges the capture run on its own trace (#2200).
 # generate.py vramdump runs the fixture twice: once for a reference first frame and once with
-# SR_VRAMDUMP asking for the first eight vblanks. Which vblank a run presents first moves with
-# machine load, so the second run cannot be required to present the vblank the first one did;
-# it must still prove that what it dumped was a presented frame.
+# SR_VRAMDUMP asking for the first eight vblanks. Which vblank a run presents first is not pinned
+# (on the host clock it moved with machine load), so the second run is not required to present the
+# vblank the first one did; it must still prove that what it dumped was a presented frame.
 
 
 def _vramdump_output(presented, passed=(), failed=(), extra=""):
@@ -7207,17 +7280,22 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
         self.assertIn(" first_present_vblank=2 ", line)
         self.assertTrue(line.startswith("DISPLAY_SMOKE_VRAMDUMP status=PASS "))
 
-    def _run_vramdump(self, baseline_presents, capture_presents, captured):
+    def _run_vramdump(self, baseline_presents, capture_presents, captured, *, capture_frame=0,
+                      launches=None):
         """run_vramdump on a stand-in runtime whose baseline and capture runs present differently.
 
         ``captured`` lists the vblanks the capture run dumps (one matching sidecar each). The
-        baseline run presents ``baseline_presents`` and the capture run ``capture_presents``; both
-        publish frame 0 of the stripe pattern, as every measured run did. Returns what
+        baseline run presents ``baseline_presents`` and the capture run ``capture_presents``. The
+        baseline publishes frame 0 of the stripe pattern and the capture run ``capture_frame``
+        (0 unless a test says otherwise; the guest runs two frames). When ``launches`` is a list,
+        the environment of each runtime launch with --gui is appended to it. Returns what
         run_vramdump printed. The Vulkan presenter is absent, so its cache step says SKIP.
         """
         gen = display_generator
         rgb = gen._expected_present_pixels(0)
-        ppm = f"P6\n{gen.DISPLAY_WIDTH} {gen.DISPLAY_HEIGHT}\n255\n".encode("ascii") + rgb
+        header = f"P6\n{gen.DISPLAY_WIDTH} {gen.DISPLAY_HEIGHT}\n255\n".encode("ascii")
+        ppm = header + rgb
+        capture_ppm = header + gen._expected_present_pixels(capture_frame)
         trace = "".join(f"HOST_PRESENT_SUBMITTED f={v} buf=0x04000000 fmt=3 stride=512\n"
                         for v in capture_presents)
 
@@ -7248,7 +7326,9 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
                     "BOOT_EVENT phase=exit_at_vblank\n", "")
             if "--gui" not in command:  # no presenter: nothing presented, nothing captured
                 return subprocess.CompletedProcess(command, 0, "", "")
-            (cwd / "frame_first.ppm").write_bytes(ppm)
+            if launches is not None:
+                launches.append(dict(env))
+            (cwd / "frame_first.ppm").write_bytes(capture_ppm if "SR_VRAMDUMP" in env else ppm)
             if "SR_VRAMDUMP" not in env:
                 return subprocess.CompletedProcess(command, 0, "".join(
                     f"HOST_PRESENT_SUBMITTED f={v} buf=0x04000000 fmt=3 stride=512\n"
@@ -7274,7 +7354,7 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
             build_dir = Path(temp_dir)
             fixture = build_dir / "fixture"
             fixture.mkdir()
-            (fixture / "manifest.json").write_text('{"frames": 1}\n', encoding="ascii")
+            (fixture / "manifest.json").write_text('{"frames": 2}\n', encoding="ascii")
             (build_dir / gen.ARTIFACT_STEM).write_bytes(b"runtime")
             (build_dir / f"{gen.ARTIFACT_STEM}_image.bin").write_bytes(b"image")
             printed = io.StringIO()
@@ -7299,6 +7379,28 @@ class DisplaySmokeVramdumpCaptureTests(unittest.TestCase):
         # refuses its extra PASS at vblank 12, which nobody requested.
         with self.assertRaisesRegex(RuntimeError, "PASS for vblank 12, which was not requested"):
             self._run_vramdump([2, 4], [3, 12], captured=[3, 12])
+
+    def test_both_runs_use_the_deterministic_clock_whatever_the_caller_set(self):
+        # #3650: the baseline and the capture run both run on the deterministic clock, unpaced,
+        # even when the caller's environment asks for turbo or turns the deterministic one off.
+        launches: list[dict[str, str]] = []
+        caller = {"SR_NOVBPACE": "1", "SR_DETERMINISTIC_CLOCK": "0"}
+        with mock.patch.dict(os.environ, caller):
+            self._run_vramdump([2, 4], [3, 5], captured=[3, 5], launches=launches)
+        self.assertEqual(len(launches), 2)
+        self.assertNotIn("SR_VRAMDUMP", launches[0])
+        self.assertIn("SR_VRAMDUMP", launches[1])
+        for env in launches:
+            self.assertEqual(env.get("SR_DETERMINISTIC_CLOCK"), "1")
+            self.assertNotIn("SR_NOVBPACE", env)
+
+    def test_a_capture_run_that_presents_another_first_frame_is_refused(self):
+        # #3650: on the deterministic clock both runs present the same first guest frame. A
+        # capture run whose first picture is another frame is refused by name, though each
+        # picture is a whole frame of the pattern and the capture itself passed.
+        with self.assertRaisesRegex(RuntimeError, "capture run's first presented picture is guest "
+                                                  "frame 1, but the baseline run's is guest frame 0"):
+            self._run_vramdump([2, 4], [3, 5], captured=[3, 5], capture_frame=1)
 
     def test_a_vblank_that_passes_twice_is_refused(self):
         self.assertIn("twice", self.failure(_vramdump_output([3], passed=[3, 3])))

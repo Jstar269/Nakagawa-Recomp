@@ -136,11 +136,17 @@ else
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) twin-refusal --build-dir $(DISPLAY_SMOKE_DIR)
 endif
 
+# nk_smoke_link_objects(response file, objects): the refusal links name the runtime's objects in a
+# response file, as the title link does (LINK_OBJECTS_RSP): below a build folder with a long name
+# the paths alone overrun the Windows command line (#5963). A dry run writes nothing.
+nk_smoke_link_objects = $(if $(findstring n,$(firstword -$(MAKEFLAGS))),,$(file >$(1),$(subst \,/,$(2))))
+
 # Only display-smoke-twin-refusal-run calls it, with the display-smoke title's arguments, so the
 # runtime objects are the ones display-smoke built and nothing is compiled again.
 display-smoke-twin-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
+	$(call nk_smoke_link_objects,$(BUILD_DIR)/twin-refusal-title.rsp,$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) $(GPU_COHERENCE_WRAP_CALLOC_LDFLAGS) -o $(BUILD_DIR)/twin-refusal-title$(EXE_EXT) \
-		$(BUILD_DIR)/twin-refusal-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
+		$(BUILD_DIR)/twin-refusal-title.c @$(BUILD_DIR)/twin-refusal-title.rsp $(LIBS)
 
 # display-smoke-display-refusal (#4545) links the display-smoke title's runtime objects, driver.c's
 # main included, with a C guest (generate.py display-refusal-title) and wraps
@@ -170,8 +176,9 @@ endif
 
 # Only display-smoke-display-refusal-run calls it, with the display-smoke title's arguments.
 display-smoke-display-refusal-link: $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o
+	$(call nk_smoke_link_objects,$(BUILD_DIR)/display-refusal-title.rsp,$(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(RUNTIME_RUNPATH_FLAGS) $(DISPLAY_SMOKE_SURFACE_FORMATS_WRAP_LDFLAGS) -o $(BUILD_DIR)/display-refusal-title$(EXE_EXT) \
-		$(BUILD_DIR)/display-refusal-title.c $(RT_GE_O) $(RT_OBJS) $(ATRAC3P_OBJS) $(BUILD_DIR)/atrac3p_bridge.o $(LIBS)
+		$(BUILD_DIR)/display-refusal-title.c @$(BUILD_DIR)/display-refusal-title.rsp $(LIBS)
 
 # display-smoke-timing-package builds the same guest with a synthetic timing package (category
 # timing_frame_presentation) and runs the full runtime on the no-window presenter (#3946). A run
@@ -202,7 +209,9 @@ display-smoke-timing-package:
 # names PSP addresses, and in this layout the image is not where a PSP has it: the run must move
 # the cheat that writes the image's data with the image, refuse by name the one that writes its
 # translated code and the one that names memory outside the image, and leave the guest's last
-# frame as it is; a second run with cheats off must leave the data byte unwritten. Then
+# frame as it is; a second run with cheats off, and a third whose cheats are all refused, must
+# leave the data byte unwritten. Only the first run's log is refused by tools/boot_gate.py
+# (cheats-applied-run) and only its flight bundle carries the cheats_applied stamp (#4117). Then
 # cheats-windowed runs it with cheats on in the GDI window and in a Vulkan window whose in-game
 # UI cannot be made: neither can show the cheats marker, so each must refuse the cheats by name
 # and leave the data byte unwritten (GDI: Windows only; Vulkan: NOT_RUN without a device).
@@ -263,6 +272,17 @@ display-smoke-quit:
 # machine-readable window/first-frame evidence.
 display-smoke-player: player display-smoke-run
 	"$(PYTHON)" $(DISPLAY_SMOKE_GENERATOR) run-player --build-dir $(DISPLAY_SMOKE_DIR)
+
+# A cheat file placed for the game, turned on in the player's Cheats panel and applied by the game
+# the player starts, with its marker in a presented frame (#4321). It needs a Windows PC (the package
+# route's tools), a Vulkan device and the UI fonts, so it is part of no aggregate gate and hosted CI
+# does not run it. Elsewhere it prints status=SKIP, which is not a pass. It reads the runtime's events
+# and stamp; display-smoke-cheats-base0 checks the guest's memory. A choice turned off is not yet run
+# through the player (#4321).
+.PHONY: display-smoke-player-cheats
+display-smoke-player-cheats: private export NK_DISPLAY_SMOKE_PLAYER_CHEATS := 1
+display-smoke-player-cheats:
+	"$(PYTHON)" -m unittest -v tools.test_player_package_route.TestPlayerPackageRoute.test_player_cheats_file_choice_reaches_windowed_guest
 
 display-smoke-clean:
 	$(MAKE) BUILD_DIR=$(DISPLAY_SMOKE_DIR) clean
@@ -508,7 +528,7 @@ ifeq ($(GE_FRONTEND_PROFILE),1)
 override GE_CFLAGS += -DSR_GE_FRONTEND_PROFILE
 override PORTABLE_CORE_CFLAGS += -DSR_GE_FRONTEND_PROFILE
 endif
-override GE_CFLAGS += -DSR_FLIGHT_RECORDER_LINKED
+override GE_CFLAGS += -DSR_FLIGHT_RECORDER_LINKED $(FP_CONTRACT_FLAG)
 ifneq ($(strip $(REPRODUCIBLE_COMPILE_FLAG)),)
 ifeq ($(filter $(REPRODUCIBLE_COMPILE_FLAG),$(GE_CFLAGS)),)
 override GE_CFLAGS += $(REPRODUCIBLE_COMPILE_FLAG)
@@ -540,13 +560,14 @@ override GE_CFLAGS += -DSR_LITE_COMPACT_MEMORY
 override RECOMP_FLAGS += -DSR_LITE_COMPACT_MEMORY
 endif
 # An Android title is a shared library: its generated and GE objects are position
-# independent and hide their symbols like the runtime's (the root Makefile adds both to CFLAGS).
+# independent, hide their symbols and keep atomics inline like the runtime's (the root Makefile
+# adds the same three to CFLAGS).
 ifeq ($(NK_TARGET_OS),android)
-override GE_CFLAGS += -fPIC -fvisibility=hidden
-override RECOMP_FLAGS += -fPIC -fvisibility=hidden
+override GE_CFLAGS += -fPIC -fvisibility=hidden -mno-outline-atomics
+override RECOMP_FLAGS += -fPIC -fvisibility=hidden -mno-outline-atomics
 endif
 override RECOMP_FLAGS += $(STACK_CENSUS_CFLAG)
-override RECOMP_FLAGS += -DSR_FLIGHT_RECORDER_LINKED
+override RECOMP_FLAGS += -DSR_FLIGHT_RECORDER_LINKED $(FP_CONTRACT_FLAG)
 ifneq ($(strip $(REPRODUCIBLE_COMPILE_FLAG)),)
 ifeq ($(filter $(REPRODUCIBLE_COMPILE_FLAG),$(RECOMP_FLAGS)),)
 override RECOMP_FLAGS += $(REPRODUCIBLE_COMPILE_FLAG)

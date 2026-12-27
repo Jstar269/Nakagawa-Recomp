@@ -664,6 +664,113 @@ def build_import_layout_elf(
     return _elf(bytes(seg), modinfo, extra_sections=extra_sections), expected
 
 
+def build_per_library_module_elf(
+    libs: list[tuple[str, list[int]]],
+    *,
+    base_vaddr: int = 0,
+    relocatable: bool = True,
+    single_section: bool = False,
+    lying_section: str | None = None,
+    stubs_in: str | None = None,
+    stub_section_flags: int = 6,
+    stray_window: tuple[str, int, int] | None = None,
+    bss_size: int = 0,
+) -> tuple[bytes, dict[int, tuple[str, int]], tuple[int, int] | None]:
+    """Build a guest module whose module_start calls its first import of each library (#6071).
+
+    libs is (library, [NIDs]) in table order. Each library's stubs get a section of their own,
+    .sceStub.text.<library>, as one retail toolchain lays them out; single_section puts them all
+    in one .sceStub.text. relocatable builds a PSP module (ELF type 0xFFA0) whose calls and
+    pointers carry relocations; otherwise it is a fixed-address ELF (type 2) at base_vaddr.
+
+      lying_section -- the name of a further executable section that holds data: the two words
+          of a stub (`jr $ra; nop`) that no import table names;
+      stubs_in -- the name every stub section gets instead, such as .data.stubs;
+      stub_section_flags -- their section flags (6: allocated and executable);
+      stray_window -- (library, NID, stub address) of a last import whose stub address lies
+          where the caller says;
+      bss_size -- bytes the segment has in memory past its file bytes.
+
+    Returns (ELF bytes, expected {stub address: (library, NID)}, the lying section's span).
+    """
+    words = [0x27BDFFF0, 0xAFBF000C]            # addiu sp, sp, -16 ; sw ra, 12(sp)
+    call_sites = []
+    for _lib in libs:
+        call_sites.append(4 * len(words))
+        words += [0, 0]                         # jal <first stub of the library> ; nop
+    words += [0x8FBF000C, 0x03E00008, 0x27BD0010]
+    text_size = 4 * len(words)
+    seg, alloc = _segment(base_vaddr)
+    text = alloc(struct.pack(f"<{len(words)}I", *words))
+    alloc(b"\0" * (-text_size % 16))
+    relocations = []                            # (offset, type), all against the one segment
+    stub_addrs = [alloc(STUB_PLACEHOLDER * len(nids)) for _name, nids in libs]
+    for site, target in zip(call_sites, stub_addrs, strict=True):
+        struct.pack_into("<I", seg, site, 0x0C000000 | (target >> 2 & 0x03FFFFFF))
+        relocations.append((site, 4))           # R_MIPS_26
+    stub_end = base_vaddr + len(seg)
+    lie = None
+    if lying_section is not None:
+        lie = (alloc(STUB_PLACEHOLDER), base_vaddr + len(seg))
+    modinfo = alloc(b"\0" * 52)
+    windows = [(name, nids, stub) for (name, nids), stub in zip(libs, stub_addrs, strict=True)]
+    if stray_window is not None:
+        windows.append((stray_window[0], [stray_window[1]], stray_window[2]))
+    names = [alloc(name.encode("ascii") + b"\0") for name, _nids, _stub in windows]
+    nid_addrs = [alloc(struct.pack(f"<{len(nids)}I", *nids)) for _name, nids, _stub in windows]
+    nid_end = base_vaddr + len(seg)
+    table = alloc(b"".join(
+        struct.pack("<IHHBBHII", name, 0x0011, 0x4001, 5, 0, len(nids), nid_addr, stub)
+        for name, (_name, nids, stub), nid_addr in zip(names, windows, nid_addrs, strict=True)))
+    table_end = table + 20 * len(windows)
+    struct.pack_into("<HBB28s5I", seg, modinfo - base_vaddr, 0, 1, 1, b"SynthPerLib", 0, 0, 0,
+                     table, table_end)
+    relocations += [(modinfo - base_vaddr + field, 2) for field in (44, 48)]
+    for index in range(len(windows)):
+        relocations += [(table - base_vaddr + 20 * index + field, 2) for field in (0, 12, 16)]
+    expected = {stub + 8 * k: (name, nid)
+                for name, nids, stub in windows for k, nid in enumerate(nids)}
+
+    sections = [(".text", 1, 6, text, text_size)]
+    if single_section:
+        sections.append((".sceStub.text", 1, stub_section_flags, stub_addrs[0],
+                         stub_end - stub_addrs[0]))
+    else:
+        sections += [(stubs_in or f".sceStub.text.{name}", 1, stub_section_flags, stub,
+                      8 * len(nids)) for (name, nids), stub in zip(libs, stub_addrs, strict=True)]
+    if lie is not None:
+        sections.append((lying_section or "", 1, 6, lie[0], lie[1] - lie[0]))
+    sections += [(".rodata.sceModuleInfo", 1, 2, modinfo, 52),
+                 (".rodata.sceNid", 1, 2, nid_addrs[0], nid_end - nid_addrs[0]),
+                 (".lib.stub", 1, 2, table, table_end - table)]
+    reloc_bytes = b"".join(struct.pack("<II", *record) for record in relocations)
+    names_blob = bytearray(b"\0")
+    headers = [bytes(40)]
+    reloc_off = DATA_FILE_OFF + len(seg)
+    for name, kind, flags, addr, size in sections:
+        headers.append(struct.pack("<10I", len(names_blob), kind, flags, addr,
+                                   DATA_FILE_OFF + addr - base_vaddr, size, 0, 0, 4, 0))
+        names_blob += name.encode("ascii") + b"\0"
+    if relocatable:
+        headers.append(struct.pack("<10I", len(names_blob), 0x700000A0, 0, 0, reloc_off,
+                                   len(reloc_bytes), 0, 0, 4, 8))
+        names_blob += b".rel.synth\0"
+    else:
+        reloc_bytes = b""
+    names_off = reloc_off + len(reloc_bytes)
+    names_index = len(names_blob)
+    names_blob += b".shstrtab\0"
+    headers.append(struct.pack("<10I", names_index, 3, 0, 0, names_off, len(names_blob), 0, 0, 1, 0))
+    names_blob += b"\0" * (-(names_off + len(names_blob)) % 4)
+    header = struct.pack(
+        "<4s5B7x2H5I6H", b"\x7fELF", 1, 1, 1, 0, 0, 0xFFA0 if relocatable else 2, 8, 1, text, 52,
+        names_off + len(names_blob), 0, 52, 32, 1, 40, len(headers), len(headers) - 1)
+    program = struct.pack("<8I", 1, DATA_FILE_OFF, base_vaddr, DATA_FILE_OFF + modinfo - base_vaddr,
+                          len(seg), len(seg) + bss_size, 5, 0x10)
+    body = (header + program).ljust(DATA_FILE_OFF, b"\0") + bytes(seg)
+    return body + reloc_bytes + bytes(names_blob) + b"".join(headers), expected, lie
+
+
 def build_stripped_module_elf(
     libs: list[tuple[str, list[int]]],
     *,

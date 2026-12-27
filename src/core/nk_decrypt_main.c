@@ -38,7 +38,8 @@
  *          checked (ISO9660 volume descriptor, PARAM.SFO DISC_ID equal to the
  *          package's), then renamed into place.  A PSOne Classic prints
  *          PSONE_CLASSIC_UNSUPPORTED and an updater FIRMWARE_OUT_OF_SCOPE
- *          before any key lookup; console-bound DRM prints CONTEXT_REQUIRED.
+ *          before any key lookup. Only the key the package carries is used:
+ *          the conversion never asks for a console-bound value.
  */
 
 /* The font importer links the platform backend. Game commands retain their

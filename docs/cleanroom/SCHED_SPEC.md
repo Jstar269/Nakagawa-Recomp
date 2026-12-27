@@ -238,6 +238,9 @@ VBLANK ends late by at most the slice (100 us on the deterministic clock, 10 ms 
 whose deadline is at or past the next VBLANK can still end up to a display period late, because
 that step is a whole period and not a move to the VBLANK's edge (project decision, #1296: a
 100 us device wait used to cost a whole display period whenever its thread was the only one).
+A step can reach a deadline that readies nobody, such as a timer whose handler wakes no thread. The
+scheduler then goes round again, as on the paced clock, while a wake-up is still ahead (project
+decision, #4083: it used to end the run there).
 
 ### 3.5 Sleep/wakeup banking and join
 
@@ -492,6 +495,7 @@ rationale, per the reading rule in §0.
 | `sched_for_each_thread_cpu` | §0 | Visits every live (not deleted) guest thread in table order with its UID, state, priority, wait object and registers: the running thread's live `CpuState`, the others' saved one. The replay checkpoints digest them (`src/rt/replay_checkpoint.c`, #2147). It reads scheduler state and changes no scheduler or guest-visible state. Project decision: a diagnostic with no PSP semantics. |
 | `sr_import_nid` | §0 | NID of the import the running guest thread is inside, valid while `sr_import_active` is nonzero. `sr_syscall` sets it around its handler and restores the outer value on return; the scheduler keeps it per thread across switches and records it at each block for the flight recorder's thread snapshot. It changes no guest-visible state. Project decision: a diagnostic with no PSP semantics (public issue #320). |
 | `sr_import_active` | §0 | Nonzero while the running guest thread is inside an import, under the same rules as `sr_import_nid`. A block outside any import records no import NID. It changes no guest-visible state. Project decision: a diagnostic with no PSP semantics (public issue #320). |
+| `sr_service_call` | §0 | The recorded service call the running guest thread is inside: its number, caller and NID, or number 0 outside one and while the flight recorder's service class is off. `sr_syscall` sets it and restores the outer value under the same rules as `sr_import_nid`, and the scheduler keeps it per thread across switches. Each block and resume of the thread inside such a call is a record of it, and so is the thread's end there, which ends the call and those around it. It changes no guest-visible state. Project decision: a diagnostic with no PSP semantics (public issue #5330). |
 | `s_cpu` | §1 | Shared `CpuState` pointer that the running thread's register file follows. Within the scheduler it is written only by `sched_init`, and it is NULL before that call [C1]. |
 | `sr_thread_k0` | §3.1 | Returns the running thread's initial k0 value, or zero when no thread is current, the same rule as `sched_current_uid` [C6]. Generated code calls it only as the fallback for an out-of-window `$k0` (`tools/codegen.py`). |
 | `sched_create_thread_ex` | §3.1 | Extended create that also takes an attribute word and a name. Failure follows `sched_create_thread`: a zero UID and no partial thread on exhaustion [C5]. The attribute word and name are PSP ABI inputs [C6]; this spec defines no further meaning for them. |
