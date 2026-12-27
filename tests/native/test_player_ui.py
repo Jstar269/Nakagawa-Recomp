@@ -8709,7 +8709,7 @@ class NativePlayerUiTests(unittest.TestCase):
         ("Sound", (6, 18)),
         ("Controls", (10,)),
         ("On-screen", (2, 3)),
-        ("Advanced", (7, 8, 11, 16, 17, 23)),
+        ("Advanced", (7, 8, 11, 16, 17, 23, 24)),
     )
     ENHANCED_TABS = ("enhanced_picture", "enhanced_motion", "enhanced_sound",
                      "enhanced_controls", "enhanced_on_screen", "enhanced_advanced")
