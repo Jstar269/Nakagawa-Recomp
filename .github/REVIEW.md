@@ -117,7 +117,9 @@ Authors, human or agent, check these before requesting review; reviewers flag th
   only when a change routes Python.
 - **New public paths.** The private admission and policy delta are on the private authority repository's `main`
   before the hosted attestation runs, except for a test the trusted
-  [test-file class rule](../docs/PUBLICATION_READINESS.md#the-test-file-class-rule) covers, which needs neither
+  [test-file class rule](../docs/PUBLICATION_READINESS.md#the-test-file-class-rule) covers, which needs neither, and a
+  page the [documentation class rule](../docs/PUBLICATION_READINESS.md#the-documentation-class-rule) covers, which
+  needs no delta
   ([step by step](../docs/PUBLICATION_READINESS.md#step-by-step-a-pull-request-that-adds-a-public-path)).
 
 ### Professional finish
