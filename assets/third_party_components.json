@@ -873,7 +873,7 @@
         "name": "PSPSDK / PSPDEV public ABI definitions",
         "spdx_id": "BSD-3-Clause",
         "upstream_origin": "https://github.com/pspdev/pspsdk",
-        "upstream_revision": "687501d09733390ad75d855f73d69a0672b93a12",
+        "upstream_revision": "6958d673dc3f52e90c52e8f45ab079ec2941a04a",
         "disposition": "statically_linked_subset",
         "notice_file": "PSPSDK.txt",
         "copyright_notices": [

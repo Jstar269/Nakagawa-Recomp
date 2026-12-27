@@ -3452,7 +3452,8 @@ int dispatch_call_checked(CpuState *s, uint32_t target, uint32_t resume_pc) {
  * a boundary of its own and a return elsewhere is the named #1034 stop. */
 int dispatch_call_continue(CpuState *s, uint32_t target, const SrGuestInterpCallBoundary *call) {
     const SrGuestInterpCallBoundary rest = {
-        .resume_pc = call->resume_pc, .site_boundary = call->site_boundary,
+        .resume_pc = call->resume_pc, .entry_sp = call->entry_sp,
+        .site_boundary = call->site_boundary,
         .continuation = 1u, .redispatch = call->redispatch };
     if (dispatch_try_with_boundary(s, target, &rest, SR_DRAIN_CHAIN) < 0) {
         /* The COSIM guest lane refused an import: the interpreter returns with the
