@@ -205,6 +205,8 @@ uint32_t h_PowerUnlock(CpuState *s) {
     return 0;
 }
 
+/* sceKernelPowerTick(type) and scePowerTick(type) reset the idle timer. scePowerTick is MEASURED on
+ * a PSP-3000 (PSP-HLE-HPRM-002, 2026-12-23): 0 for types 0, 1, 2 and 6. */
 uint32_t h_PowerTick(CpuState *s) {
     (void)s;
     s_power_tick_count++;
@@ -256,6 +258,7 @@ void sr_hle_power_register_lock(void) {
     sr_hle_register(0xeadb1bd7, "sceKernelPowerLock", h_PowerLock);
     sr_hle_register(0x3aee7261, "sceKernelPowerUnlock", h_PowerUnlock);
     sr_hle_register(0x090ccb3f, "sceKernelPowerTick", h_PowerTick);
+    sr_hle_register(0xefd3c963, "scePowerTick", h_PowerTick);
     /* The scePower aliases of the sceKernel volatile-memory lock answer the same cells
      * (pspautotests tests/power/volatile/unlock, lock and trylock.expected, "(scePower)"). */
     sr_hle_register(0x23c31ffe, "scePowerVolatileMemLock", h_VolatileMemLock);
