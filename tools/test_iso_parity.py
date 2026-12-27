@@ -3757,8 +3757,9 @@ int main(int argc, char **argv) {
         self.assertNotIn("automatic decryption is in the works", cli_executable["message"].lower())
         self.assertNotRegex(cli_executable["message"], r"#[0-9]+")
 
-        decrypted_dir.mkdir(parents=True)
         eboot = decrypted_dir / "EBOOT.elf"
+        self.assertFalse(eboot.exists())
+        decrypted_dir.mkdir(parents=True, exist_ok=True)
         eboot.write_bytes(b"not an ELF")
         invalid = inspect_compatibility_preflight(
             iso_file, metadata=metadata, runtime_root=user_root
@@ -4064,7 +4065,8 @@ int main(int argc, char **argv) {
 
     def test_experimental_build_uses_the_disc_checks_decrypted_module(self) -> None:
         # An encrypted disc module resolves to the plain copy the player's disc check
-        # decrypted into the per-title folder; without one the build stops by name.
+        # decrypted into the per-title folder. If the disc check refuses the
+        # module, the build stops by name before invoking the planner.
         disc_id = "TEST00072"
         plain = build_plain_mips_elf(e_type=0xFFA0, vaddr=0, memsz=0x1000)
         result, user_root, command, stderr = self._experimental_module_build(
@@ -4077,11 +4079,19 @@ int main(int argc, char **argv) {
         self.assertEqual((module_dir / "libfont.prx").read_bytes(), plain)
 
         disc_id = "TEST00073"
-        result, user_root, command, stderr = self._experimental_module_build(
-            disc_id, {"libfont.prx": build_psp_container()},
-        )
+        with (
+            patch.object(nk_cli.decrypt_tool, "find_or_build_tool", return_value=Path("nk_decrypt")),
+            patch.object(nk_cli.decrypt_tool, "_run_tool_member",
+                         return_value=(4, "synthetic malformed module")) as decrypt,
+        ):
+            result, user_root, command, stderr = self._experimental_module_build(
+                disc_id, {"libfont.prx": build_psp_container()},
+            )
+        decrypt.assert_called_once()
+        self.assertEqual(decrypt.call_args.args[2], "PSP_GAME/USRDIR/libfont.prx")
         self.assertEqual(result, 1)
         self.assertEqual(command, [])
+        self.assertIn("MALFORMED_INPUT", stderr)
         self.assertIn("still encrypted", stderr)
         self.assertNotIn("TEST_STOP_AFTER_MODULE_INTAKE", stderr)
         profile = json.loads(

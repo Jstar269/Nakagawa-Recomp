@@ -28,7 +28,6 @@ static uint32_t s_vector_general = SR_LLE_VECTOR_GENERAL_DEFAULT;
 static uint32_t s_vector_interrupt = SR_LLE_VECTOR_INTERRUPT_DEFAULT;
 static uint32_t s_vector_bootstrap = SR_LLE_VECTOR_BOOTSTRAP_DEFAULT;
 static uint32_t s_prid_value;
-static uint32_t s_config_value;
 static int s_lle_enabled;
 
 /* INTC model state (spec 6.1). Synthetic; see cpu_lle.h. A system device, not
@@ -72,16 +71,11 @@ void sr_cpu_lle_set_prid(uint32_t prid) {
     s_prid_value = prid;
 }
 
-void sr_cpu_lle_set_config(uint32_t config) {
-    s_config_value = config;
-}
-
 void sr_cpu_lle_reset_config(void) {
     s_vector_general = SR_LLE_VECTOR_GENERAL_DEFAULT;
     s_vector_interrupt = SR_LLE_VECTOR_INTERRUPT_DEFAULT;
     s_vector_bootstrap = SR_LLE_VECTOR_BOOTSTRAP_DEFAULT;
     s_prid_value = 0u;
-    s_config_value = 0u;
     s_lle_enabled = 0;
     sr_intc_reset();
 }
@@ -603,7 +597,7 @@ int sr_cp0_mfc0(
         value = s_prid_value;
         break;
     case SR_CP0_CONFIG:
-        value = s_config_value;
+        value = 0u; /* no configured value: see cpu_lle.h */
         break;
     case SR_CP0_CAUSE:
         /* The INTC-owned IP bit reports the current line (no-op when no
@@ -670,10 +664,11 @@ int sr_cp0_mtc0(
     case SR_CP0_COUNT:
     case SR_CP0_COMPARE:
         /* Stored plainly. Spec 6.2 routes these through a virtual-time timer
-         * model, but the count rate, width, reset value, rollover and compare
-         * rule are unmeasured (spec 6.3, Count/Compare row), so there is no
-         * timer: Count does not advance and no Compare match raises an
-         * interrupt. Timer expiry is BLOCKED, not guessed. */
+         * model. The rate is measured: one count per CPU clock cycle at 222
+         * and 333 MHz (PSP-INTR-CAUSE-001, PSP-CPU-EDGES-001). The width, reset
+         * value, rollover and compare rule are not (spec 6.3, Count/Compare
+         * row), so there is no timer: Count does not advance and no Compare
+         * match raises an interrupt. Timer expiry is BLOCKED, not guessed. */
         s->cop0[rd] = value;
         break;
     case SR_CP0_PRID:

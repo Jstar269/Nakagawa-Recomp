@@ -1751,6 +1751,14 @@ void sr_enhancement_update_begin(void);
  * flip wait (h_DisplayWaitVblankStart returning CAN_NOT_WAIT): the update's work
  * is done if it is the thread that passed the boundary. Only the first call per update counts. */
 void sr_enhancement_update_waits(void);
+/* A gated call with runs_on_press (section 9.2). The pad code calls the first when a guest read,
+ * peek or latch call is handed a button that was up in the sample handed before. The second, from
+ * generated code at the site, is nonzero when that happened since the current logic update began:
+ * a title that computes its button edges once per update shows a press in that update only, so the
+ * site makes its call in it even when the gate would skip it. Neither changes anything the guest
+ * reads. */
+void sr_enhancement_pad_press_handed(void);
+int sr_enhancement_pad_press(void);
 int sr_enhancement_logic_slowed(unsigned *rate);
 /* A clip_x_widen site (section 10.8), from generated code right after the call at the site
  * returns: the guest pointer `base` plus each of the `count` offsets addresses a column-major 4x4
@@ -2434,8 +2442,8 @@ extern uint32_t g_ge_stall_addr;
 /* SIGNAL list control (ge.c): how many SIGNAL CALLs the running list may nest (the numStacks
  * its sceGeListEnQueue took), the signal function of the running list's callback (0 when it
  * has none: a callback id of -1, or one registered with a NULL signal function), and the
- * fault the last run met, if any: a SIGNAL JUMP, CALL or RET, a CALL with the call stack full
- * or a RET with it empty, or a SIGNAL behaviour that is not modelled. A fault stops the list
+ * fault the last run met, if any: a SIGNAL JUMP, CALL or RET, a RET with the call stack
+ * empty, or a SIGNAL behaviour that is not modelled. A fault stops the list
  * at that command; ge_take_signal_fault names it once. */
 extern uint32_t g_ge_signal_stack_limit;
 extern uint32_t g_ge_signal_handler;
@@ -2467,10 +2475,14 @@ extern unsigned long g_ge_pixels;
 extern unsigned long g_tex_samples, g_tex_nonzero;
 extern unsigned long g_mpeg_put, g_mpeg_getavc, g_mpeg_avcdec, g_mpeg_nodata;
 uint32_t ge_framebuffer(void);
-/* Last word written for GE command `cmd` (0..0xFF). Callers validate the index first
- * (sceGeGetCmd returns SCE_KERNEL_ERROR_INVALID_VALUE); an out-of-range index yields 0,
- * which is indistinguishable from a stored GE_NOP word. */
+/* The 24 data bits last written for GE command `cmd` (0..0xFF); sceGeGetCmd adds the command byte.
+ * Callers validate the index first (sceGeGetCmd returns 0x80000102); an out-of-range index yields
+ * 0, which is indistinguishable from stored data of 0. */
 uint32_t ge_get_cmd(uint32_t cmd);
+/* The matrix sceGeGetMtx names by `type` (PSPSDK pspge.h PspMatrixType: bones 0 to 7, then these)
+ * as 24-bit float words. Returns the number of words, 12 or 16, or 0 for a type that names none. */
+enum { GE_MTX_WORLD = 8, GE_MTX_VIEW = 9, GE_MTX_PROJECTION = 10, GE_MTX_TEXGEN = 11 };
+uint32_t ge_get_matrix(uint32_t type, uint32_t words[16]);
 
 /* Host presenter front-end (src/rt/gui.c). gui_init selects the interactive window or the explicit
  * offscreen sink; gui_present accepts a frame from sceDisplaySetFrameBuf and samples live input.
@@ -2482,7 +2494,8 @@ uint32_t ge_get_cmd(uint32_t cmd);
 /* Window caption for the running game: "<SR_APP_TITLE> - <game title>". The launcher hands the
  * title of the user's own disc (PARAM.SFO TITLE) to the runtime in SR_GAME_TITLE; these turn it
  * into a safe caption. No game names live here: with no title, or one that sanitises to nothing,
- * the caption is the plain SR_APP_TITLE. */
+ * the caption is the plain SR_APP_TITLE. Read SR_GAME_TITLE with sr_window_title_from_env: on Windows
+ * the narrow getenv gives the PC's code page, whose bytes sr_window_title_sanitize drops (#5636). */
 #define SR_WINDOW_TITLE_APP SR_APP_TITLE
 #define SR_WINDOW_TITLE_GAME_MAX 96   /* bytes of game title kept, on a character boundary */
 #define SR_WINDOW_TITLE_CAP (sizeof(SR_WINDOW_TITLE_APP) + 3 + SR_WINDOW_TITLE_GAME_MAX + 1)
@@ -2506,6 +2519,10 @@ static inline size_t sr_window_title_utf8_len(const unsigned char *s) {
     }
     return 0;
 }
+
+/* One environment value as UTF-8, on Windows from the wide environment (src/rt/hle.c). 1 with *value_out
+ * the caller's to free, or NULL when the name is unset; 0 with NULL when it cannot be read. */
+int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out);
 
 /* Copy the printable, valid-UTF-8 part of `raw` into out (capacity cap, always terminated): control
  * characters (C0, DEL, C1) and malformed bytes are dropped, whitespace runs collapse to one space,
@@ -2533,6 +2550,17 @@ static inline size_t sr_window_title_sanitize(const char *raw, char *out, size_t
         p += len;
     }
     out[n] = '\0';
+    return n;
+}
+
+/* The launcher's SR_GAME_TITLE as sr_window_title_sanitize leaves it: empty when unset or unreadable.
+ * Returns the byte length. */
+static inline size_t sr_window_title_from_env(char *out, size_t cap) {
+    char *raw = NULL;
+    int present = 0;
+    (void)sr_utf8_env_alloc(L"SR_GAME_TITLE", &raw, &present);
+    size_t n = sr_window_title_sanitize(raw, out, cap);
+    free(raw);
     return n;
 }
 
@@ -2630,12 +2658,28 @@ int      gui_on(void);
  * the window can show the game, its pause menu and its HUD in (#4545). gui_init named the stop
  * (DISPLAY_UNSUPPORTED and its stop event); the driver then ends the run before the game starts. */
 int      gui_display_refused(void);
+/* 1 when no presenter could open the game window and the launch needs one (SR_WINDOW_REQUIRED,
+ * #5083). gui_init named the stop (WINDOW_UNAVAILABLE and its stop event); the driver then ends
+ * the run before the game starts. */
+int      gui_window_refused(void);
 int      gui_interactive(void);                  /* 1 when a person is at a real window: not offscreen, headless or acceptance */
 /* 1 when a system dialog (the message dialog, the savedata list) should wait on a person: one is
  * at a visible window that can draw it (dialog_ui.h dialog_ui_wanted; SR_DIALOG_UI). 0 in a
  * hidden, headless or automated run, which keeps the answer given at once. Makes the in-game UI
  * on first use. */
 int      gui_dialog_host(void);
+/* A short message from the runtime itself, for the person at the window: `head` (a caption)
+ * over `text` (one or two sentences), in the top-right toast the player's own messages use, for
+ * 3 s. For a refusal the game is told about with a PSP error (a refused save, a protected disc
+ * file that could not be read; #4850, #4948, #4939); the caller's own log line stays the record.
+ * Any thread may call it. The SDL3/Vulkan presenter shows it, making the in-game UI on first use;
+ * a run that cannot show it (hidden, headless, the GDI or offscreen presenter, no UI) says so in
+ * one TOAST: line per message. Four messages wait at most; a fifth passes over the oldest. */
+void     gui_toast(const char *head, const char *text);
+/* 1 while this game's ad hoc session is connected to Online play or Local play: `what`, something
+ * that would change the game, must not be switched on then (#5841). The refusal is logged by that
+ * name and the player is told. 0, with nothing said, otherwise (hle_network.c). */
+int      sr_net_refuses_during_session(const char *what);
 uint32_t gui_buttons(void);
 uint32_t gui_consume_button_pulses(void);          /* after one PSP VBLANK sample: the pulses it cleared */
 uint64_t gui_input_poll_ns(void);                  /* host clock of the last input poll (ace.h) */
@@ -2808,6 +2852,9 @@ extern uint32_t sr_last_nid;
  * import. The flight recorder's thread snapshot reads it at each block. */
 extern uint32_t sr_import_nid;
 extern int sr_import_active;
+/* The recorded service call the running thread is inside (flight_recorder.h SrServiceCall), scoped
+ * and swapped as the pair above is; its id is 0 outside one and while the service class is off. */
+extern SrServiceCall sr_service_call;
 
 /* Late-import resolution contract (src/rt/hle.c, Track B). Runtime-loaded PRX exports are
  * published by module load through sr_hle_register_late_import(); dispatch() queries
@@ -2896,11 +2943,14 @@ int sr_vblank_quantum_due(void);
 int sched_clock_deterministic(void);
 /* Fast forward (docs/ENHANCEMENT_CONTRACT.md section 10.15). While the game window's keys ask
  * for it (ace_ff_requested(), ace.h) in an Enhanced or Ace run on the paced clock, guest time,
- * VBLANKs and timed waits run SCHED_FAST_FORWARD_SPEED times as fast as the host clock, and the
- * host audio device is given no audio. It is off during the pause, and it never runs in an
- * Authentic run or under the deterministic or turbo clocks: there the keys change nothing and
- * pacing is as before. The scheduler applies a change at its next VBLANK. */
-#define SCHED_FAST_FORWARD_SPEED 3u
+ * VBLANKs and timed waits run at the chosen multiple of the host clock's rate, and the
+ * host audio device is given no audio. It is off during the pause and in an online room
+ * (ace_online_room, ace.h), and it never runs in an Authentic run or under the deterministic or
+ * turbo clocks: there the keys change nothing and pacing is as before. The scheduler applies a
+ * change at its next VBLANK. */
+#define SCHED_FAST_FORWARD_SPEED 3u   /* the default; SR_FAST_FORWARD_SPEED chooses MIN to MAX */
+#define SCHED_FAST_FORWARD_MIN 2u
+#define SCHED_FAST_FORWARD_MAX 8u
 /* 1 while guest time runs fast. */
 int sched_fast_forward_on(void);
 /* The speed guest time runs at: 1, or the fast-forward speed. */
@@ -2941,7 +2991,8 @@ uint64_t sr_profile_test_lookup_drops(void);
 
 /* The preemption point alone, with no SR_PROFILE block count: for a site whose pc is not a
  * block entry, such as the dispatch core, where s->pc is the last return or yield point and
- * the entered body's own entry SR_YIELD counts the block. */
+ * the entered body's own entry SR_YIELD counts the block, and for the interpreter's loop edges,
+ * which run no generated block. */
 #define SR_YIELD_UNPROFILED(s, target_pc) do { \
     if (__builtin_expect(sr_sched_on, 1)) { \
         if (sr_slice_tick()) { \
@@ -3008,6 +3059,7 @@ size_t sr_host_data_entry_count(void);      /* valid after READY */
 
 void     sched_init(CpuState *cpu);                 /* CpuState the running thread reads/writes */
 void     sched_preempt_timer_start(void);          /* paced runs: a stronger due thread preempts at once; asks for high host priority (#1296) */
+void     sched_preempt_timer_stop(void);           /* ends and joins its host thread; harmless without one. A start after a stop brings no timer back. */
 int      sched_reset_for_loadexec(void);            /* retire the old guest threads after scheduler return */
 void     sched_set_guest_process_gp(uint32_t gp);    /* seed the replacement program's initial $gp */
 /* The module-start thread sched_run creates: priority, stack size (0 = the 256 KiB default),

@@ -34,22 +34,56 @@
 #endif
 
 #include <SDL3/SDL.h>
+#include <stdlib.h>   /* before the atexit macro below, which only sched.c's own call may meet */
 static uint64_t g_test_host_ns;
 static uint64_t test_host_ns(void);
 static void sched_selftest_delay_precise(uint64_t ns);
 static bool sched_selftest_set_priority(SDL_ThreadPriority priority);
+static int sched_selftest_atexit(void (*handler)(void));
 #define SDL_DelayPrecise sched_selftest_delay_precise
 #define SDL_SetCurrentThreadPriority sched_selftest_set_priority
+static void sched_selftest_signal(SDL_Condition *cond);
+#define SDL_SignalCondition sched_selftest_signal
+#define atexit sched_selftest_atexit
 #define SR_SCHED_TEST_DISPLAY_MATH
 #include "sched.c"   /* white-box: statics (s_tcb, s_ntcb, s_last_pick, ...) visible */
 #undef SDL_DelayPrecise
 #undef SDL_SetCurrentThreadPriority
+#undef SDL_SignalCondition
+#undef atexit
+
+/* Every wake sched.c sends the preemption timer's thread. */
+static SDL_AtomicInt g_timer_signals;
+static void sched_selftest_signal(SDL_Condition *cond) {
+    if (cond == s_preempt_timer_cond) SDL_AddAtomicInt(&g_timer_signals, 1);
+    SDL_SignalCondition(cond);
+}
+
+/* The exit handler sched.c registers; recorded, not run at this program's end. */
+static void (*g_exit_handler)(void);
+static int g_exit_handlers;
+static int sched_selftest_atexit(void (*handler)(void)) {
+    g_exit_handler = handler;
+    g_exit_handlers++;
+    return 0;
+}
 
 /* Every priority request sched.c makes, by thread; the request itself is not passed on. */
 static SDL_AtomicInt g_prio_high_calls;
 static SDL_AtomicInt g_prio_other_calls;
 static SDL_AtomicInt g_prio_recorded;
 static SDL_ThreadID g_prio_first_thread, g_prio_second_thread;
+/* SDL runs a thread's TLS destructors as the thread ends: the one way to see a thread go. This one
+ * takes its time, so a caller that did not wait for the thread reads the count too early. */
+static SDL_TLSID g_prio_thread_tls;
+static SDL_AtomicInt g_prio_threads_ending;   /* counted at once */
+static SDL_AtomicInt g_prio_threads_ended;    /* counted after the delay */
+static void SDLCALL prio_thread_ended(void *unused) {
+    (void)unused;
+    SDL_AddAtomicInt(&g_prio_threads_ending, 1);
+    SDL_Delay(100);
+    SDL_AddAtomicInt(&g_prio_threads_ended, 1);
+}
 static bool sched_selftest_set_priority(SDL_ThreadPriority priority) {
     if (priority != SDL_THREAD_PRIORITY_HIGH) {
         SDL_AddAtomicInt(&g_prio_other_calls, 1);
@@ -58,6 +92,9 @@ static bool sched_selftest_set_priority(SDL_ThreadPriority priority) {
     const int n = SDL_AddAtomicInt(&g_prio_high_calls, 1);
     if (n == 0) g_prio_first_thread = SDL_GetCurrentThreadID();
     else if (n == 1) g_prio_second_thread = SDL_GetCurrentThreadID();
+    /* Only the first timer thread is watched: in the one the taking-turns case starts, the
+     * SDL_Delay of prio_thread_ended crashed inside SDL (seen on Windows). */
+    if (n < 2 && !SDL_IsMainThread()) (void)SDL_SetTLS(&g_prio_thread_tls, &g_prio_threads_ended, prio_thread_ended);
     SDL_AddAtomicInt(&g_prio_recorded, 1);   /* after the ID: a reader that sees it sees the ID */
     return true;
 }
@@ -2215,6 +2252,48 @@ static void test_a_run_nothing_can_wake_names_how_it_ends(void) {
     reset_sched();
 }
 
+/* A virtual clock's jump that ends a suspended thread's delay leaves it ready and still suspended
+ * (#4083). Nothing can resume it, so the run is a GUEST_DEADLOCK with a failure status, whether or
+ * not another thread waits for it, on the turbo and the deterministic clock alike.
+ * MUTANT: count only the wait states in sched_classify_end -- the run with no other thread reads
+ * as ended and returns 0. */
+enum { SUSPENDED_ENTRY = 0x09330100u };
+static int g_susp_join;
+static void end_suspended_body(CpuState *s) {
+    (void)s;
+    if (s_tcb[s_cur].entry == SUSPENDED_ENTRY) {
+        sched_delay_current(19005u);
+        return;
+    }
+    const uint32_t uid = sched_create_thread(SUSPENDED_ENTRY, 16, 0);
+    sched_start_thread(uid, 0, 0);
+    sched_preempt();                       /* the stronger thread runs and starts its delay */
+    (void)sched_suspend_thread(uid);
+    if (g_susp_join) sched_block_on(uid);
+}
+
+static void test_a_suspended_thread_nothing_resumes_is_a_deadlock(void) {
+    const int saved_det = s_det_clock;
+    for (int i = 0; i < 4; i++) {
+        reset_sched();
+        begin_clock_fixture(0, 0u);
+        s_det_clock = i & 1;
+        g_susp_join = i >> 1;
+        g_test_body = end_suspended_body;
+        const int rc = sched_run(END_ENTRY, 0u, 0u);
+        const SchedEndState end = sched_classify_end();
+        s_host_ns_fn = NULL;
+        const int idx = index_of_uid(0x111u);
+        expect(idx >= 0 && s_tcb[idx].state == TH_READY && s_tcb[idx].suspended,
+               "the jump ends the suspended thread's delay");
+        expect(rc == SCHED_RUN_GUEST_DEADLOCK && end.kind == SCHED_END_DEADLOCK &&
+                   end.waiting == 1 + g_susp_join,
+               g_susp_join ? "a thread waiting for a suspended thread's end is a GUEST_DEADLOCK"
+                           : "a suspended thread nothing can resume is a GUEST_DEADLOCK");
+    }
+    s_det_clock = saved_det;
+}
+
 static void test_deadlock_records_the_boot_event(void) {
     const char *path = "sched_selftest_deadlock.events";
     const char *prior = getenv("SR_BOOT_EVENT_FILE");
@@ -2286,8 +2365,10 @@ static void test_preempt_timer_hands_cpu_to_stronger_due_thread(void) {
 /* #1296: the paced scheduler's thread and the preemption timer's thread each ask for high host
  * priority; a turbo run asks for none. MUTANT: drop the raise in sched_preempt_timer_start --
  * no request from this thread. MUTANT: drop it in sched_preempt_timer_main -- no second thread
- * asks. The timer thread this starts stays parked on its condition (no deadline is published
- * while the mode is restored to OFF), so main() runs this case last. */
+ * asks. The timer's thread ends before the program does, also while a deadline is far away; on the
+ * 3DS a timer left running writes to memory the program has given back. MUTANT: drop the
+ * SDL_WaitThread in sched_preempt_timer_stop, or the atexit in sched_preempt_timer_start, or let
+ * the thread's loop end at once. */
 static void test_paced_host_threads_ask_for_high_priority(void) {
     const int saved_pace = s_pace_on;
     s_pace_on = 0;
@@ -2306,12 +2387,88 @@ static void test_paced_host_threads_ask_for_high_priority(void) {
            "the scheduler's own thread asks for high priority");
     expect(g_prio_first_thread != g_prio_second_thread,
            "the preemption timer's thread asks for itself");
+    expect(g_exit_handlers == 1 && g_exit_handler == sched_preempt_timer_stop,
+           "a started timer registers its own end with atexit");
     SDL_LockMutex(s_preempt_timer_mutex);
+    s_preempt_timer_at_ns = SDL_GetTicksNS() + 60000000000ull;   /* a minute away */
+    SDL_SignalCondition(s_preempt_timer_cond);
+    SDL_UnlockMutex(s_preempt_timer_mutex);
+    SDL_Delay(20);   /* most likely inside its timed wait now; every other place ends the same way */
+    expect(SDL_GetAtomicInt(&g_prio_threads_ending) == 0, "the timer's thread runs until it is stopped");
+    const uint64_t stop_at = SDL_GetTicksNS();
+    sched_preempt_timer_stop();
+    expect(SDL_GetAtomicInt(&g_prio_threads_ended) == 1,
+           "the timer's thread has ended when sched_preempt_timer_stop returns");
+    expect(SDL_GetTicksNS() - stop_at < 5000000000ull, "the stop does not wait for a far deadline");
+    sched_preempt_timer_stop();
+    expect(SDL_GetAtomicInt(&g_prio_threads_ended) == 1, "a second stop does nothing");
     s_preempt_timer_at_ns = UINT64_MAX;
     s_preempt_timer_published = UINT64_MAX;
     s_preempt_timer_mode = SCHED_PREEMPT_TIMER_OFF;
-    SDL_UnlockMutex(s_preempt_timer_mutex);
     s_pace_on = saved_pace;
+}
+
+/* Wait, at most 5 s, until the timer thread sleeps for `at_ns`. */
+static int timer_thread_sleeps_for(uint64_t at_ns) {
+    const uint64_t give_up = SDL_GetTicksNS() + 5000000000ull;
+    for (;;) {
+        SDL_LockMutex(s_preempt_timer_mutex);
+        const int asleep = s_preempt_timer_asleep_for_ns == at_ns;
+        SDL_UnlockMutex(s_preempt_timer_mutex);
+        if (asleep || SDL_GetTicksNS() >= give_up) return asleep;
+        SDL_Delay(1);
+    }
+}
+
+/* #4665: the timer thread is woken for a deadline before the one it
+ * sleeps for, and not each time two threads take turns, one of them with a stronger waiter.
+ * MUTANT: compare with the last published deadline -- every turn back to the weak thread wakes it.
+ * MUTANT: never signal -- the first deadline is not taken up, nor is the earlier one. */
+static void test_taking_turns_does_not_wake_the_timer_thread(void) {
+    reset_sched();
+    s_pace_on = 1;
+    s_clock_epoch_ns = 0;
+    s_host_ns_fn = NULL;
+    const int waiter = mk(0x311u, TH_WAIT_DELAY, 16);
+    const int weak = mk(0x312u, TH_READY, 32), strong = mk(0x313u, TH_READY, 10);
+    const uint64_t far_us = SDL_GetTicksNS() / 1000u + 3600000000ull;   /* an hour ahead */
+    s_tcb[waiter].wake = far_us;
+    s_preempt_timer_spent = 0;
+    s_preempt_timer_quit = 0;   /* the case above ended its timer thread: start another */
+    sched_preempt_timer_start();
+    expect(s_preempt_timer_mode == SCHED_PREEMPT_TIMER_THREAD && timer_thread_sleeps_for(UINT64_MAX),
+           "the timer thread is parked with no deadline");
+    s_cur = weak;
+    sched_preempt_timer_arm();
+    const uint64_t far_ns = s_preempt_timer_published;
+    expect(far_ns != UINT64_MAX && timer_thread_sleeps_for(far_ns),
+           "the first deadline wakes the parked timer thread, which sleeps for it");
+    const int before = SDL_GetAtomicInt(&g_timer_signals);
+    for (int i = 0; i < 100; i++) {
+        s_cur = strong;
+        sched_preempt_timer_arm();
+        s_cur = weak;
+        sched_preempt_timer_arm();
+        sched_preempt_timer_spend();
+        sched_preempt_timer_arm();
+    }
+    expect(SDL_GetAtomicInt(&g_timer_signals) == before && s_preempt_timer_at_ns == far_ns,
+           "100 turns and slice ends keep the deadline without waking the timer thread");
+    atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
+    s_tcb[waiter].wake = SDL_GetTicksNS() / 1000u + 20000u;
+    sched_preempt_timer_arm();
+    const uint64_t give_up = SDL_GetTicksNS() + 5000000000ull;
+    while (!atomic_load_explicit(&sr_preempt_due, memory_order_relaxed) && SDL_GetTicksNS() < give_up)
+        SDL_Delay(1);
+    expect(SDL_GetAtomicInt(&g_timer_signals) == before + 1 &&
+               atomic_load_explicit(&sr_preempt_due, memory_order_relaxed) == 1,
+           "an earlier deadline wakes it, and it ends the slice then");
+    expect(timer_thread_sleeps_for(UINT64_MAX), "the timer thread parks again");
+    sched_preempt_timer_stop();
+    s_preempt_timer_mode = SCHED_PREEMPT_TIMER_OFF;
+    s_preempt_timer_published = UINT64_MAX;
+    atomic_store_explicit(&sr_preempt_due, 0, memory_order_relaxed);
+    reset_sched();
 }
 
 static void test_preempt_point_hands_cpu_over_inside_an_hle_call(void) {
@@ -5160,7 +5317,7 @@ static void test_flight_recorder_does_not_perturb_scheduling(void) {
  * that exist with the values the scheduler holds. Both blocks here happen outside any
  * import, so each records a null block_nid, never a stale one.
  *
- * MUTANT: drop sched_note_block(t) from sched_block_on -- the object waiter loses its
+ * MUTANT: drop sched_note_block(t, obj) from sched_block_on -- the object waiter loses its
  *   waited_us (and keeps no block record), and the exact entry below no longer matches. */
 enum {
     FLIGHT_THREADS_OBJ = 0x46000002u,
@@ -6334,6 +6491,78 @@ static void test_turbo_jump_services_a_vtimer_deadline(void) {
     s_host_ns_fn = NULL;
     expect(g_vtj_calls == 1u, "turbo jump: the VTimer handler runs at its deadline");
     expect(g_vtj_resumed, "turbo jump: the waiter it released resumes instead of a deadlock stop");
+}
+
+/* The virtual clock's idle jump can land on a timer whose handler readies nobody (#4083): a VTimer
+ * that ticks every 3 ms while one thread is in a 19,005 us delay, one waits for that thread's end,
+ * one sleeps with callbacks and one waits for a VBLANK with callbacks. The delay and the VBLANK are
+ * still ahead, so the scheduler goes round again and both waits end at their own time.
+ * MUTANT: end the run when the pick after the jump finds nobody -- the second tick ends it, with
+ * the delay unfinished and no VBLANK seen by its waiter. */
+enum { TJ_ROOT = 0x09380000u, TJ_DELAY = 0x09380100u, TJ_SLEEP = 0x09380200u,
+       TJ_VBLANK = 0x09380300u, TJ_TICK_US = 3000u, TJ_DELAY_US = 19005u };
+static uint32_t g_tj_delay_uid;
+static uint64_t g_tj_from, g_tj_delay_end;
+static unsigned g_tj_vblanks;
+static int g_tj_joined;
+static void tj_tick(void) {
+    g_vtj_calls++;
+    g_vtj_deadline += TJ_TICK_US;
+}
+static void time_jump_body(CpuState *s) {
+    (void)s;
+    switch (s_tcb[s_cur].entry) {
+    case TJ_DELAY:
+        g_tj_from = s_vtime_us;
+        sched_delay_current(TJ_DELAY_US);
+        g_tj_delay_end = s_vtime_us;
+        return;
+    case TJ_SLEEP:
+        (void)sched_thread_sleep_cb();
+        return;
+    case TJ_VBLANK:
+        while (!g_tj_joined && sched_wait_vblank_cb(1) == 0) g_tj_vblanks++;
+        return;
+    default:
+        break;
+    }
+    static const uint32_t entries[] = { TJ_DELAY, TJ_SLEEP, TJ_VBLANK };
+    for (int i = 0; i < 3; i++) {
+        const uint32_t uid = sched_create_thread(entries[i], 30, 0);
+        if (i == 0) g_tj_delay_uid = uid;
+        sched_start_thread(uid, 0, 0);
+    }
+    g_vtj_deadline = s_vtime_us + TJ_TICK_US;
+    sched_block_on(g_tj_delay_uid);
+    g_tj_joined = 1;
+}
+static int time_jump_stop(void) { return g_tj_joined; }
+
+static void test_time_jump_to_a_tick_that_wakes_nobody_goes_on(void) {
+    const int saved_det = s_det_clock;
+    for (int det = 0; det <= 1; det++) {
+        reset_sched();
+        begin_clock_fixture(0, 0u);
+        s_det_clock = det;
+        g_vtj_calls = g_tj_vblanks = 0;
+        g_tj_joined = 0;
+        g_tj_delay_end = 0;
+        g_vtj_deadline = SCHED_WAIT_FOREVER;
+        sched_set_vtimer_hooks(vtj_next_deadline, tj_tick);
+        g_test_body = time_jump_body;
+        sr_sched_stop_requested = time_jump_stop;
+        const int rc = sched_run(TJ_ROOT, 0u, 0u);
+        sr_sched_stop_requested = NULL;
+        sched_set_vtimer_hooks(NULL, NULL);
+        s_host_ns_fn = NULL;
+        expect(rc == 0 && g_tj_joined && g_tj_delay_end >= g_tj_from + TJ_DELAY_US,
+               det ? "deterministic jump: a tick that wakes nobody does not end the run before a delay"
+                   : "turbo jump: a tick that wakes nobody does not end the run before a delay");
+        expect(g_vtj_calls >= 5u && g_tj_vblanks >= 1u,
+               det ? "deterministic jump: the ticks go on and the VBLANK reaches its waiter"
+                   : "turbo jump: the ticks go on and the VBLANK reaches its waiter");
+    }
+    s_det_clock = saved_det;
 }
 
 /* sr_yield's turbo jump for a lone runner stops at a GE completion as it does at an alarm, a
@@ -7623,8 +7852,10 @@ static void test_pause_s17_both_edges_in_one_poll(void) {
  * MUTANT: a held pump adds none of it (the hold alone) -- the straddling case excludes 10 ms
  *   instead of 12.
  * MUTANT: measure the prefix from the poll's start instead of the pump's entry (the duration
- *   before the inner poll began is added on top of the whole hold) -- the reviewer's delayed
- *   inner poll cases exclude 14 ms instead of 12. */
+ *   before the inner poll began is added on top of the whole hold) -- s18_inner_poll_case and
+ *   s18_boundary_samples exclude more than their 12 ms.
+ * Where the poll that reads the edges begins inside the pump is varied on its own, with the
+ * period's timestamps fixed, by s18_inner_poll_case (#5007). */
 typedef struct { unsigned from_ms, to_ms; } S18Span;
 static const S18Span *g_s18_away;
 static unsigned g_s18_away_n;
@@ -7709,11 +7940,14 @@ static void s18_second_pump_case(void) {
     disable_vblank_sources();
     g_test_host_ns += 3000u * MS;
     vtime_refresh();
-    const uint64_t start_us = s_vtime_us, t0 = g_test_host_ns;
+    const uint64_t start_us = s_vtime_us, t0 = g_test_host_ns, epoch0 = s_clock_epoch_ns;
     g_test_pump_block_ns = 10u * MS;   /* first held pump [0, 10) */
     g_test_pump_marker_after_ns = 1u * MS;
     g_test_pump_block_held = 1;
     sched_pump_host_window();
+    /* #5007: each pump's own exclusion, not only the guest time at the end. */
+    expect(s_clock_epoch_ns - epoch0 == 10u * MS && !s_away_pending_ns,
+           "S18 the first hold moves the epoch by its 10 ms and owes nothing");
     g_test_host_ns += 4u * MS;         /* the game ran [10, 14) */
     g_test_pump_block_ns = 10u * MS;   /* second held pump [14, 24) */
     g_test_pump_block_held = 1;
@@ -7730,7 +7964,11 @@ static void s18_second_pump_case(void) {
      * [10,14) and nothing else: the union is all 24 ms and the guest has not moved. */
     expect(s_vtime_us == start_us && host_us() == start_us,
            "S18 a period that began inside an earlier hold excludes nothing twice");
+    expect(s_clock_epoch_ns - epoch0 == 20u * MS && s_away_pending_ns == 4u * MS,
+           "S18 the second hold moves the epoch by its own 10 ms; [10,14) is owed to the next boundary");
     if (sched_pause_pending()) (void)sched_pause_run();
+    expect(s_clock_epoch_ns - epoch0 == 24u * MS && !s_away_pending_ns,
+           "S18 the boundary takes out the 4 ms owed: 24 ms in all");
     g_test_host_ns += 7u * MS;
     vtime_refresh();
     expect(s_vtime_us == start_us + 7000u, "S18 after two holds the next 7 ms advance exactly 7 ms");
@@ -7787,6 +8025,51 @@ static void s18_boundary_samples(unsigned step_ms) {
     sr_sched_pause_host = NULL;
 }
 
+/* #5007: where the poll that reads the edges begins inside a held pump changes nothing taken out.
+ * The away period's timestamps are fixed, [3,10), and the pump runs [5,15); the poll (a nested
+ * pump, as SDL's poll inside a window sync is) begins at `inner_ms`, from the pump's entry to after
+ * the foreground event. The union is 12 ms every time, and the guest keeps the 3 ms before the
+ * background.
+ * MUTANT: take the hold's entry clocks at every pump entry, not only the outermost one's -- a poll
+ *   that begins after the foreground event (12, 14) excludes 10 or 8 ms instead of 12. */
+static void s18_inner_poll_case(unsigned inner_ms) {
+    const uint64_t ms = 1000000ull;
+    hold_test_reset();
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    g_test_away_n = 0u;
+    s_pump_away_n = 0u;
+    s_away_floor_ns = 0u;
+    disable_vblank_sources();
+    g_test_host_ns += 3000u * ms;
+    vtime_refresh();
+    const uint64_t t0 = g_test_host_ns, epoch = s_clock_epoch_ns, start_us = host_us();
+    g_test_host_ns = t0 + 5u * ms;
+    sched_host_pump_enter();                  /* the pump */
+    g_test_host_ns = t0 + inner_ms * ms;
+    sched_host_pump_enter();                  /* the poll that reads both edges */
+    sched_host_pump_held();
+    test_report_away(t0 + 3u * ms, t0 + 10u * ms);
+    sched_host_pump_leave();
+    g_test_host_ns = t0 + 15u * ms;
+    sched_host_pump_leave();
+    char message[160];
+    const uint64_t excluded = s_clock_epoch_ns - epoch + s_away_pending_ns;
+    (void)snprintf(message, sizeof(message),
+                   "S18 a poll that begins %u ms in: [3,10) and the pump [5,15) exclude 12 ms (got %llu us)",
+                   inner_ms, (unsigned long long)(excluded / 1000u));
+    expect(excluded == 12u * ms, message);
+    if (sched_pause_pending()) expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S18 the hold ends");
+    vtime_refresh();
+    (void)snprintf(message, sizeof(message),
+                   "S18 a poll that begins %u ms in: the guest keeps the 3 ms before the background", inner_ms);
+    expect(s_clock_epoch_ns - epoch == 12u * ms && s_vtime_us == start_us + 3000u &&
+           host_us() == start_us + 3000u && !s_away_pending_ns, message);
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
 static void test_pause_s18_away_and_held_pump_overlap(void) {
     /* Times are ms after the previous poll ended; the pump begins at `pre` and runs `pump`. */
     static const S18Span straddle[] = { {3, 10} };
@@ -7822,6 +8105,9 @@ static void test_pause_s18_away_and_held_pump_overlap(void) {
     s18_boundary_samples(0);
     s18_boundary_samples(2);
     s18_boundary_samples(4);
+    static const unsigned inner_poll_ms[] = { 5, 6, 7, 9, 10, 12, 14 };
+    for (unsigned i = 0; i < sizeof inner_poll_ms / sizeof inner_poll_ms[0]; i++)
+        s18_inner_poll_case(inner_poll_ms[i]);
     S18Span pairs[33];
     for (unsigned i = 0; i < 33; i++) pairs[i] = (S18Span){2u*i + 1u, 2u*i + 2u};
     s18_case("16 separate pairs", 0, 35, 0, 0, pairs, 16);
@@ -7829,6 +8115,209 @@ static void test_pause_s18_away_and_held_pump_overlap(void) {
     s18_case("32 separate pairs", 0, 67, 0, 0, pairs, 32);
     s18_case("33 separate pairs", 0, 67, 0, 0, pairs, 33);
     s18_case("33 pairs across a hold", 34, 33, 1, 0, pairs, 33);
+}
+
+/* S20 (#4719): the presenter starts an away period at the background event, and the game runs on
+ * from there until the poll that reports it. A clock read in between is guest time the game saw,
+ * so the report never takes it back: the next read is the same time, the hold takes out only the
+ * host time after the read, and an alarm the guest set at the read fires its 8 ms later, not
+ * 8 ms plus the time the game ran.
+ * MUTANT: drop the floor update in vtime_take_host_sample -- the read after the report is 5 ms
+ *   earlier, the hold takes out 2006 ms, and the alarm is 5 ms late. */
+static void test_pause_s20_away_never_takes_back_a_read_clock(void) {
+    const uint64_t MS = 1000000ull;
+    pause_test_reset(1, 2000u);
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    g_test_gui_on = 0;
+    g_test_away_n = 0;
+    s_clock_epoch_ns = 1000000u;
+    s_vtime_us = 1000u;
+    s_vbl_next_ns = 18000000u;
+    s_vbl_latch_ns = 2000000u;
+    s_vbl_next_us = s_vtime_us + 16683u;
+    const uint64_t background_ns = g_test_host_ns;   /* the background event's time */
+    g_test_host_ns += 5u * MS;                       /* the game ran on and read the clock */
+    vtime_refresh();
+    const uint64_t seen_us = s_vtime_us;
+    expect(seen_us == 6000u && host_us() == seen_us, "S20 the game read 5 ms past the background event");
+    s_alarms[0].uid = 0x77u;
+    s_alarms[0].handler = 0x6600u;
+    s_alarms[0].deadline = seen_us + 8000u;
+    s_alarms[0].seq = 1u;
+    s_alarm_seq = 1u;
+    s_alarm_live = 1;
+    g_test_body = pause_test_alarm_body;
+    g_test_host_ns += 1u * MS;                       /* then its poll began, and blocked */
+    g_test_host_ns += 2000u * MS;                    /* until the app came back */
+    test_report_away(background_ns, g_test_host_ns);
+    vtime_refresh();
+    expect(host_us() == seen_us && s_vtime_us == seen_us,
+           "S20 the read after the report is the read before it, not earlier");
+    expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S20 the time away is one hold");
+    vtime_refresh();
+    expect(host_us() == seen_us && s_vtime_us == seen_us && sched_pause_total_ns() == 2001u * MS,
+           "S20 the hold takes out the host time after the read: 2001 ms, not 2006");
+    scheduler_progress_time();
+    scheduler_service_pending();
+    expect(!g_pause_test_alarm_calls, "S20 no alarm catches up after the return");
+    g_test_host_ns += 7999000u;
+    scheduler_progress_time();
+    scheduler_service_pending();
+    expect(!g_pause_test_alarm_calls, "S20 the alarm has not fired 7.999 ms after the return");
+    g_test_host_ns += 1000u;
+    scheduler_progress_time();
+    scheduler_service_pending();
+    expect(g_pause_test_alarm_calls == 1, "S20 the alarm fires 8 ms after the return, its remainder at the read");
+    sr_sched_pause_host = NULL;
+}
+
+/* S20 (#4719): which clock reads cut a later period, and where. Times are ms after a guest read.
+ * MUTANT: drop !s_host_pump_depth in vtime_take_host_sample -- the sample inside the pump cuts the
+ *   period there, and 10 ms are taken out instead of 13.
+ * MUTANT: raise the floor to the adjusted host time, or only while nothing is owed -- the second
+ *   period is cut at 6 ms, not at the read at 10, and the clock comes back a millisecond early.
+ * MUTANT: clear s_away_floor_ns in sched_reset_for_loadexec -- the read after the report is 5 ms
+ *   earlier than the last one of the program before.
+ * MUTANT: clear s_away_pending_ns there -- the next program's first read is 2 s later, with no hold. */
+static uint64_t s20_begin(SrPauseHost *host) {
+    hold_test_reset();
+    *host = s_pause_test_host;
+    host->take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = host;
+    g_test_away_n = 0u;
+    disable_vblank_sources();
+    g_test_host_ns += 3000000000ull;
+    vtime_refresh();
+    return g_test_host_ns;
+}
+
+/* Takes out what the case still owes, so the next one starts with nothing owed. */
+static void s20_end(void) {
+    if (sched_pause_pending()) expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S20 the hold ends");
+    hold_test_done();
+    sr_sched_pause_host = NULL;
+}
+
+static void test_pause_s20_reads_that_move_the_floor(void) {
+    const uint64_t MS = 1000000ull;
+    SrPauseHost host;
+
+    /* Away [2,12), and a pump held [5,15) in which something samples the clock at 9. */
+    uint64_t t0 = s20_begin(&host);
+    const uint64_t epoch = s_clock_epoch_ns;
+    g_test_host_ns = t0 + 5u * MS;
+    sched_host_pump_enter();
+    g_test_host_ns = t0 + 9u * MS;
+    vtime_take_host_sample();
+    expect(s_away_floor_ns == t0, "S20 a sample inside a pump leaves the floor at the guest's last read");
+    sched_host_pump_held();
+    test_report_away(t0 + 2u * MS, t0 + 12u * MS);
+    g_test_host_ns = t0 + 15u * MS;
+    sched_host_pump_leave();
+    expect(s_clock_epoch_ns - epoch + s_away_pending_ns == 13u * MS,
+           "S20 a sample inside a pump cuts no period: [2,12) and the pump [5,15) exclude 13 ms");
+    s20_end();
+
+    t0 = s20_begin(&host);
+    g_test_host_ns = t0 + 4u * MS;
+    s_pause_active = 1;
+    vtime_take_host_sample();
+    s_pause_active = 0;
+    expect(s_away_floor_ns == t0, "S20 a sample inside the pause leaves the floor at the guest's last read");
+    s20_end();
+
+    /* Away [2,6), a read at 10 while its 4 ms are still owed, then away [8,14). */
+    t0 = s20_begin(&host);
+    uint64_t start_us = s_vtime_us;
+    g_test_host_ns = t0 + 10u * MS;
+    test_report_away(t0 + 2u * MS, t0 + 6u * MS);
+    vtime_refresh();
+    expect(host_us() == start_us + 6000u && s_vtime_us == start_us + 6000u && s_away_pending_ns == 4u * MS,
+           "S20 the read at 10 leaves out the 4 ms owed");
+    g_test_host_ns = t0 + 15u * MS;
+    test_report_away(t0 + 8u * MS, t0 + 14u * MS);
+    vtime_refresh();
+    expect(host_us() == start_us + 7000u && s_vtime_us == start_us + 7000u && s_away_pending_ns == 8u * MS,
+           "S20 a second period is cut at the host time of that read: [10,14) of [8,14)");
+    s20_end();
+
+    /* The background event, a read 5 ms later, LoadExec, and the next program's first poll. */
+    t0 = s20_begin(&host);
+    g_test_host_ns = t0 + 5u * MS;
+    vtime_refresh();
+    const uint64_t seen_us = s_vtime_us;
+    expect(sched_reset_for_loadexec(), "S20 LoadExec resets the scheduler");
+    g_test_host_ns = t0 + 2005u * MS;
+    test_report_away(t0, g_test_host_ns);
+    vtime_refresh();
+    expect(host_us() == seen_us && s_vtime_us == seen_us,
+           "S20 after LoadExec the read after the report is the last program's last read, not earlier");
+    g_test_host_ns += 4u * MS;
+    vtime_refresh();
+    expect(host_us() == seen_us + 4000u && s_vtime_us == seen_us + 4000u,
+           "S20 after LoadExec the next 4 ms advance exactly 4 ms");
+    s20_end();
+
+    /* A poll reports 2 s away, and LoadExec comes before the boundary that takes them out (#5426). */
+    t0 = s20_begin(&host);
+    start_us = s_vtime_us;
+    g_test_host_ns = t0 + 2000u * MS;
+    test_report_away(t0, g_test_host_ns);
+    vtime_refresh();
+    expect(s_vtime_us == start_us && s_away_pending_ns == 2000u * MS,
+           "S20 the time away is owed when LoadExec comes");
+    expect(sched_reset_for_loadexec(), "S20 LoadExec resets the scheduler with time owed");
+    vtime_refresh();
+    expect(host_us() == start_us && s_vtime_us == start_us,
+           "S20 the next program's first clock read does not hold the time away");
+    expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME &&
+           s_pause_count == 1u && sched_pause_total_ns() == 2000u * MS && !s_away_pending_ns,
+           "S20 the next program's first pause boundary takes the time away out as one hold");
+    g_test_host_ns += 4u * MS;
+    vtime_refresh();
+    expect(host_us() == start_us + 4000u && s_vtime_us == start_us + 4000u,
+           "S20 after that hold the next 4 ms advance exactly 4 ms");
+    s20_end();
+}
+
+/* #5007: a presenter that reports fewer periods than the scheduler's buffer holds. The scheduler
+ * reads only the periods the callback says it wrote; the rest of the buffer, which this callback
+ * fills with periods it does not report, takes nothing out.
+ * MUTANT: copy the whole batch in sched_away_take instead of the n reported -- the unreported
+ *   periods, [5,9) ms, take out 4 ms more. */
+static uint64_t g_undersized_t0;
+static int g_undersized_given;
+static unsigned undersized_take_away(SrAwayPeriod *out, unsigned cap) {
+    if (g_undersized_given) return 0u;
+    g_undersized_given = 1;
+    for (unsigned i = 0u; i < cap; i++)
+        out[i] = (SrAwayPeriod){ g_undersized_t0 + 5000000ull, g_undersized_t0 + 9000000ull };
+    out[0] = (SrAwayPeriod){ g_undersized_t0 + 1000000ull, g_undersized_t0 + 4000000ull };
+    return 1u;
+}
+
+static void test_pause_away_reads_only_the_reported_periods(void) {
+    const uint64_t MS = 1000000ull;
+    pause_test_reset(1, 2000u);
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = undersized_take_away;
+    sr_sched_pause_host = &host;
+    g_test_gui_on = 0;
+    disable_vblank_sources();
+    g_undersized_given = 1;                          /* nothing to report while the clock is set */
+    vtime_refresh();
+    const uint64_t start_us = host_us();
+    g_undersized_t0 = g_test_host_ns;
+    g_test_host_ns += 10u * MS;
+    g_undersized_given = 0;
+    vtime_refresh();
+    expect(g_undersized_given && host_us() == start_us + 7000u && s_away_pending_ns == 3u * MS,
+           "away periods: one period reported in a 32-period buffer takes out its 3 ms and nothing else");
+    if (sched_pause_pending()) expect(sched_pause_run() == SR_PAUSE_EXIT_RESUME, "away periods: the hold ends");
+    expect(sched_pause_total_ns() == 3u * MS, "away periods: the hold is the reported 3 ms");
+    sr_sched_pause_host = NULL;
 }
 
 #define LOAD_EXEC_RESET_PARENT_ENTRY 0x08ffde00u
@@ -8081,6 +8570,14 @@ static void test_fast_forward_paces_the_guest_clock(void) {
     vblank_pace();
     expect(sched_fast_forward_on() && sched_fast_forward_epoch() == 2u,
            "fast forward: the toggle starts it again");
+    /* In an online room the game runs at a PSP's speed (#5841). */
+    ace_online_room(1);
+    vblank_pace();
+    expect(!sched_fast_forward_on(), "fast forward: joining an online room stops it");
+    ace_online_room(0);
+    vblank_pace();
+    expect(sched_fast_forward_on() && sched_fast_forward_epoch() == 3u,
+           "fast forward: the toggle that was on works again after the room");
     ace_ff_toggle();
     vblank_pace();
     expect(!sched_fast_forward_on(), "fast forward: the toggle stops it");
@@ -8108,6 +8605,122 @@ static void test_fast_forward_paces_the_guest_clock(void) {
     expect(!sched_fast_forward_on(), "fast forward: the turbo clock ignores the hold");
 
     ff_reset();
+    s_host_ns_fn = NULL;
+    g_ace_on = ace_was;
+}
+
+/* #2579: SR_FAST_FORWARD_SPEED chooses the speed the keys turn on, 2 to 8, and 3 without it. Guest
+ * time is continuous where it starts and stops, whatever the speed; an Authentic run and the
+ * deterministic and turbo clocks have none; automatic loading speed keeps its own.
+ * MUTANT: use SCHED_FAST_FORWARD_SPEED in vblank_pace -- every speed but 3 fails.
+ * MUTANT: do not clamp -- 1, 9 and -4 run at those speeds. */
+static void test_fast_forward_speed_is_a_setting(void) {
+    static const struct { const char *text; int number; uint32_t speed; } cells[] = {
+        {NULL, 1, 3u}, {"", 1, 3u}, {"2", 1, 2u}, {"5", 1, 5u}, {"8", 1, 8u}, {"1", 1, 2u},
+        {"0", 1, 2u}, {"-4", 1, 2u}, {"9", 1, 8u}, {"99999999999999999999", 1, 8u},
+        {"fast", 0, 3u}, {"4x", 0, 3u},
+    };
+    const int ace_was = g_ace_on;
+    for (size_t i = 0; i < sizeof cells / sizeof cells[0]; i++) {
+        uint32_t speed = 0u;
+        expect(sched_ff_speed_parse(cells[i].text, &speed) == cells[i].number &&
+                   speed == cells[i].speed,
+               "fast-forward speed: a number goes to the nearest of 2 to 8, anything else to 3");
+        pause_test_set_env("SR_FAST_FORWARD_SPEED", cells[i].text);
+        sched_ff_setup();
+        pause_test_set_env("SR_FAST_FORWARD_SPEED", NULL);
+        expect(s_ff_setting == cells[i].speed, "fast-forward speed: read from the environment");
+
+        reset_sched();
+        ff_reset();
+        begin_clock_fixture(1, 0u);
+        disable_vblank_sources();
+        s_det_clock = 0;
+        g_ace_on = 1;
+        set_host_us(1000u);
+        ace_ff_hold(1);
+        const uint64_t before = pace_ns();
+        s_vbl_next_ns = 0u;                 /* overdue: no wait at the switch */
+        vblank_pace();
+        expect(sched_fast_forward_speed() == speed && pace_ns() == before,
+               "fast-forward speed: guest time is continuous where it starts");
+        g_test_host_ns += 7000000u;
+        expect(pace_ns() == before + 7000000ull * speed,
+               "fast-forward speed: guest time runs that many times the host clock");
+        const uint64_t at_stop = pace_ns();
+        ace_ff_hold(0);
+        s_vbl_next_ns = 0u;
+        vblank_pace();
+        expect(sched_fast_forward_speed() == 1u && pace_ns() == at_stop,
+               "fast-forward speed: guest time is continuous where it stops");
+    }
+
+    s_ff_setting = 5u;
+    for (int i = 0; i < 3; i++) {           /* Authentic, the deterministic clock, the turbo clock */
+        reset_sched();
+        ff_reset();
+        begin_clock_fixture(i != 2, 0u);
+        disable_vblank_sources();
+        g_ace_on = i != 0;
+        s_det_clock = i == 1;
+        ace_ff_hold(1);
+        vblank_pace();
+        expect(sched_fast_forward_speed() == 1u,
+               "fast-forward speed: none in Authentic or on the deterministic or turbo clock");
+        s_det_clock = 0;
+    }
+    ff_reset();
+    s_ff_setting = SCHED_FAST_FORWARD_SPEED;
+    s_host_ns_fn = NULL;
+    g_ace_on = ace_was;
+}
+
+/* S19 (#4657): the away hold of #4515 with fast forward on. Both lifecycle edges come in one poll
+ * while guest time runs SCHED_FAST_FORWARD_SPEED times the host clock. The guest clock stands where
+ * the game left it, not the time away times the speed on: the read before the boundary leaves the
+ * time away out, and the hold, which runs at the host rate, takes out exactly the two seconds. Fast
+ * forward is still on, so the first VBLANK after the hold runs guest time at that speed again,
+ * continuous from where it stood.
+ * MUTANT: drop pace_set_speed(1u) from sched_pause_begin -- the hold runs at the fast-forward speed
+ *   and the guest comes back four seconds on. */
+static void test_pause_s19_away_hold_at_fast_forward_speed(void) {
+    const uint64_t MS = 1000000ull;
+    const int ace_was = g_ace_on;
+    pause_test_reset(1, 2000u);
+    ff_reset();
+    disable_vblank_sources();
+    s_det_clock = 0;
+    SrPauseHost host = s_pause_test_host;
+    host.take_away_periods = pause_test_take_away;
+    sr_sched_pause_host = &host;
+    g_test_gui_on = 0;
+    g_test_away_n = 0;
+    g_ace_on = 1;
+    ace_ff_toggle();
+    vblank_pace();
+    expect(sched_fast_forward_speed() == SCHED_FAST_FORWARD_SPEED, "S19 fast forward is on when the app leaves");
+    vtime_refresh();
+    const uint64_t left_us = host_us();
+    const uint64_t left_ns = g_test_host_ns;
+    g_test_host_ns += 2000u * MS;                    /* the poll blocked while the app was away */
+    test_report_away(left_ns, g_test_host_ns);
+    vtime_refresh();
+    expect(host_us() == left_us && s_vtime_us == left_us,
+           "S19 the read before the boundary leaves the time away out at the fast-forward speed");
+    expect(sched_pause_pending() && sched_pause_run() == SR_PAUSE_EXIT_RESUME, "S19 the time away is one hold");
+    vtime_refresh();
+    expect(host_us() == left_us && s_vtime_us == left_us && sched_pause_total_ns() == 2000u * MS &&
+           sched_pause_count() == 1, "S19 the game stays held: the hold takes out the two seconds at the host rate");
+    expect(!sched_fast_forward_on(), "S19 the hold leaves guest time at the host rate until the next VBLANK");
+    vblank_pace();
+    expect(sched_fast_forward_speed() == SCHED_FAST_FORWARD_SPEED,
+           "S19 fast forward is still on: the first VBLANK after the hold applies it again");
+    const uint64_t resume_us = host_us();
+    g_test_host_ns += 3u * MS;
+    expect(host_us() - resume_us == 3000u * SCHED_FAST_FORWARD_SPEED,
+           "S19 after the hold, 3 ms of host time are SCHED_FAST_FORWARD_SPEED times that of guest time");
+    ff_reset();
+    sr_sched_pause_host = NULL;
     s_host_ns_fn = NULL;
     g_ace_on = ace_was;
 }
@@ -8756,11 +9369,14 @@ int main(int argc, char **argv) {
     test_stop_raised_in_a_pause_resumes_no_thread();
     test_module_start_thread_uses_declared_parameters();
     test_a_run_nothing_can_wake_names_how_it_ends();
+    test_a_suspended_thread_nothing_resumes_is_a_deadlock();
     test_deadlock_records_the_boot_event();
     test_module_start_thread_create_failure_stops_by_name();
     test_module_start_thread_is_deleted_on_return();
     test_paced_vtime_is_host_anchored();
     test_fast_forward_paces_the_guest_clock();
+    test_fast_forward_speed_is_a_setting();
+    test_pause_s19_away_hold_at_fast_forward_speed();
     test_auto_load_clock_gates_and_stops();
     test_preempt_timer_deadline_is_a_host_time_after_fast_forward();
     test_idle_wait_runs_a_wait_that_came_due();
@@ -8821,6 +9437,7 @@ int main(int argc, char **argv) {
     test_ge_timing_completion_is_an_idle_wake_source();
     test_alarm_table_capacity_and_reset();
     test_turbo_jump_services_a_vtimer_deadline();
+    test_time_jump_to_a_tick_that_wakes_nobody_goes_on();
     test_turbo_yield_jump_stops_at_a_ge_completion();
 
     /* Player pause: each case maps to the mutation in the reviewed contract. */
@@ -8855,8 +9472,12 @@ int main(int argc, char **argv) {
     test_pause_s16_background_ownership();
     test_pause_s17_both_edges_in_one_poll();
     test_pause_s18_away_and_held_pump_overlap();
+    test_pause_s20_away_never_takes_back_a_read_clock();
+    test_pause_s20_reads_that_move_the_floor();
+    test_pause_away_reads_only_the_reported_periods();
     test_loadexec_retires_scheduler_world();
-    test_paced_host_threads_ask_for_high_priority();   /* last: leaves a parked timer thread */
+    test_paced_host_threads_ask_for_high_priority();
+    test_taking_turns_does_not_wake_the_timer_thread();   /* starts the timer thread again */
 
     fprintf(stderr, "sched_selftest: title config \"%s\" (valid=0x%x)\n",
             sr_title_config()->source_id, sr_title_config()->valid);

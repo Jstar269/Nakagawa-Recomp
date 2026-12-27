@@ -806,10 +806,8 @@ def _progress_stage_details(progress: dict | None, *, now_unix_ms: int | None = 
             if detail["status"] == "RUNNING"
             else detail["duration_ms"]
         )
-        if durations[sweep_stage] is None:
-            durations[sweep_stage] = elapsed_ms
-        else:
-            durations[sweep_stage] += elapsed_ms
+        previous_ms = durations[sweep_stage]
+        durations[sweep_stage] = elapsed_ms if previous_ms is None else previous_ms + elapsed_ms
         if detail["status"] == "RUNNING":
             active_stage = sweep_stage
             active_elapsed_ms = elapsed_ms

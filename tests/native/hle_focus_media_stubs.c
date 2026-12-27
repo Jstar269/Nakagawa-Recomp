@@ -152,6 +152,7 @@ void sr_callback_unregister_owner(uint32_t thread_uid) { (void)thread_uid; }  /*
 void sr_hle_release_thread_resources(uint32_t thread_uid) { (void)thread_uid; }  /* none held */
 int sr_savedata_pause_busy(void) { return 0; }   /* hle_utility.c: no savedata dialog exists */
 int sr_exit_request_stop_due(void) { return 0; }   /* hle_system.c: no quit request can be raised */
+int sr_net_refuses_during_session(const char *what) { (void)what; return 0; }   /* hle_network.c: no ad hoc session exists */
 int ge_log_on(void) { return 0; }
 int audio_stat_on(void) { return 0; }
 uint32_t g_sdk_version;   /* hle.c: no compiled SDK version is set; 0 is "unknown" */
@@ -211,4 +212,11 @@ int io_memstick_card_admits(uint64_t old_end, uint64_t new_end, uint64_t *need_c
 void flash0_user_data_root(char *dst, size_t capacity) {
     if (capacity) dst[0] = '\0';
     focus_fail("flash0_user_data_root", "hle_host.c (the screenshot key's folder)");
+}
+/* recomp.h's sr_window_title_from_env, which gui.c's pause menu reads the game's title with. */
+int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out) {
+    (void)name;
+    *value_out = NULL;
+    *present_out = 0;
+    focus_fail("sr_utf8_env_alloc", "hle.c (the pause menu's game title)"); return 0;
 }

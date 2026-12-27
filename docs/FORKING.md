@@ -107,7 +107,7 @@ Because the data folder is its own, a renamed build starts with an empty library
 Nakagawa Recomp data folder, and its uninstaller never offers to delete one.
 
 **What keeps the name Nakagawa Recomp.** The About page's credits, the licence notice, the
-copyright line in the version resource and the OpenXR engine name name the upstream in every build.
+copyright line in the version resource and the OpenXR engine name all name the upstream in every build.
 Those are credit and licence text, not your application's identity, and the licence asks you to keep
 them. The sentences inside the launcher, the executable and release file names, the update source
 and the Android package are not changed by the two settings either.

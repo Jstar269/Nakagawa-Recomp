@@ -2,9 +2,9 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 /* Setup wizard on the setup wizard state in player_state.c: model->step is a
-   WizardStep, in six states (0 Welcome, 1 Online and developer options, 2 Select
-   game, 3 Verify, 4 Fonts and system, 5 Ready). A first run shows four of them as
-   chips (Welcome, Options, Game, Verify; PLAYER_UI_WIZARD_ROUTE_STEPS) and ends on
+   WizardStep, in six states (0 Welcome, 1 Developer mode, 2 Select game, 3 Verify,
+   4 Fonts and system, 5 Ready). A first run shows four of them as chips
+   (Welcome, Developer, Game, Verify; PLAYER_UI_WIZARD_ROUTE_STEPS) and ends on
    the library card once the files are copied; the Fonts and Ready states remain
    only for state-only callers (docs/PLAYER_UI_DESIGN.md, First run). Every control
    returns PLAYER_UI_ACTION_WIZARD with the op main.c runs, the same handlers the
@@ -46,7 +46,7 @@ static void wizard_text(NkUi *ui, uint32_t k, const char *text, NkUiTypeRole rol
    promises a step that never comes. */
 static void wizard_steps(NkUi *ui, int step) {
     static const char *const names[PLAYER_UI_WIZARD_ROUTE_STEPS] = {
-        NK_UI_STR(WIZARD_STEP_WELCOME), NK_UI_STR(WIZARD_STEP_OPTIONS),
+        NK_UI_STR(WIZARD_STEP_WELCOME), NK_UI_STR(WIZARD_STEP_DEVELOPER),
         NK_UI_STR(WIZARD_STEP_GAME), NK_UI_STR(WIZARD_STEP_VERIFY)
     };
     const NkUiTheme *theme = nk_ui_theme(ui);
@@ -102,6 +102,14 @@ static void wizard_buttons(NkUi *ui, NkUiId row_id, const WizardButton *buttons,
     nk_ui_end_container(ui);
 }
 
+/* A step's own buttons, in the card's foot. */
+static void wizard_foot(NkUi *ui, const WizardButton *buttons, size_t count,
+                        PlayerUiAction *result) {
+    if (!scr_flow_foot(ui)) return;
+    wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, count, result);
+    nk_ui_end_container(ui);
+}
+
 PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *model) {
     static const NkUiPromptItem prompts[] = {
         {NK_UI_PROMPT_ACT_MOVE, NK_UI_STR(WIZARD_PROMPT_MOVE)},
@@ -117,7 +125,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
     theme = nk_ui_theme(ui);
     pc = player_ui_host_is_pc(model->host);
     const bool can_build = !model->build_unavailable;
-    inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
+    inner = scr_flow_begin_footed(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        model->logical_height > 80.0f ? model->logical_height : 800.0f, 860.0f);
     if (inner <= 0.0f) return result;
     wizard_steps(ui, model->step);
@@ -153,7 +161,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
         wizard_text(ui, 6u,
                     pc ? NK_UI_STR(WIZARD_PRIVACY_NOTE) : NK_UI_STR(WIZARD_PRIVACY_NOTE_DEVICE),
                     NK_UI_TYPE_CAPTION, theme->muted);
-        wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 2u, &result);
+        wizard_foot(ui, buttons, 2u, &result);
         break;
     }
     case 1: {
@@ -177,7 +185,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
         }
         wizard_text(ui, 2u, NK_UI_STR(WIZARD_DEVELOPER_DEFAULT),
                     NK_UI_TYPE_CAPTION, theme->muted);
-        wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 3u, &result);
+        wizard_foot(ui, buttons, 3u, &result);
         break;
     }
     case 2: {
@@ -220,8 +228,10 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                                   NK_UI_STR(WIZARD_DISC_NOT_CHOSEN),
                                   theme->warning);
                 if (model->status_message != NULL && model->status_message[0] != '\0') {
-                    wizard_text(ui, 5u, model->status_message,
-                                NK_UI_TYPE_BODY_S, theme->warning);
+                    NkUiTextStyle status = nk_ui_type(NK_UI_TYPE_BODY_S, theme->warning);
+                    nk_ui_text(ui, WIZ_ID_TEXT + 5u,
+                               nk_ui_text_break(ui, model->status_message, &status, inner - 32.0f),
+                               &status);
                 } else {
                     wizard_text(ui, 5u,
                                 pc ? NK_UI_STR(WIZARD_DROP_DISC_HINT)
@@ -232,9 +242,9 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             nk_ui_end_container(ui);
         }
         if (model->iso_selected) {
-            wizard_buttons(ui, WIZ_ID_BUTTONS, proceed, 4u, &result);
+            wizard_foot(ui, proceed, 4u, &result);
         } else {
-            wizard_buttons(ui, WIZ_ID_BUTTONS, choose, 3u, &result);
+            wizard_foot(ui, choose, 3u, &result);
         }
         break;
     }
@@ -389,8 +399,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                 {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CANCEL_CONVERSION), NK_UI_BUTTON_DANGER,
                  PLAYER_UI_WIZARD_CANCEL}
             };
-            wizard_buttons(ui, WIZ_ID_BUTTONS,
-                           model->converting_package ? converting : copying, 1u, &result);
+            wizard_foot(ui, model->converting_package ? converting : copying, 1u, &result);
         } else if (guided) {
             /* Check again reads the same disc again once the files are in
                the folder; nothing is imported again (#308). */
@@ -404,11 +413,11 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                 {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CANCEL), 0u, PLAYER_UI_WIZARD_CANCEL}
             };
             if (model->input_guide.folder != NULL && model->input_guide.folder[0] != '\0') {
-                wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 4u, &result);
+                wizard_foot(ui, buttons, 4u, &result);
             } else {
                 buttons[1] = buttons[2];
                 buttons[2] = buttons[3];
-                wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 3u, &result);
+                wizard_foot(ui, buttons, 3u, &result);
             }
         } else if (blocked) {
             /* Adding it would only fail later, at build time (#1280). */
@@ -417,7 +426,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                  PLAYER_UI_WIZARD_CHOOSE_DIFFERENT},
                 {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CANCEL), 0u, PLAYER_UI_WIZARD_CANCEL}
             };
-            wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 2u, &result);
+            wizard_foot(ui, buttons, 2u, &result);
         } else if (model->experimental) {
             static const WizardButton buttons[] = {
                 {PLAYER_UI_ID_WIZARD_PRIMARY, NK_UI_STR(WIZARD_ADD_TO_LIBRARY), NK_UI_BUTTON_PRIMARY,
@@ -426,7 +435,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                  PLAYER_UI_WIZARD_CHOOSE_DIFFERENT},
                 {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CANCEL), 0u, PLAYER_UI_WIZARD_CANCEL}
             };
-            wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 3u, &result);
+            wizard_foot(ui, buttons, 3u, &result);
         } else if (model->supported) {
             WizardButton buttons[3] = {
                 {PLAYER_UI_ID_WIZARD_PRIMARY, NK_UI_STR(WIZARD_COPY_FILES_AND_CONTINUE),
@@ -436,7 +445,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             };
             if (model->extraction_complete) buttons[0].label = NK_UI_STR(WIZARD_CONTINUE);
             else if (model->extraction_failed) buttons[0].label = NK_UI_STR(WIZARD_RETRY_COPY);
-            wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 3u, &result);
+            wizard_foot(ui, buttons, 3u, &result);
         } else {
             static const WizardButton buttons[] = {
                 {PLAYER_UI_ID_WIZARD_PRIMARY, NK_UI_STR(WIZARD_CHOOSE_ANOTHER_DISC), NK_UI_BUTTON_PRIMARY,
@@ -444,7 +453,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                 {PLAYER_UI_ID_WIZARD_BACK, NK_UI_STR(WIZARD_BACK), 0u, PLAYER_UI_WIZARD_BACK},
                 {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CANCEL), 0u, PLAYER_UI_WIZARD_CANCEL}
             };
-            wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 3u, &result);
+            wizard_foot(ui, buttons, 3u, &result);
         }
         break;
     }
@@ -457,12 +466,14 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
             {PLAYER_UI_ID_WIZARD_BACK, NK_UI_STR(WIZARD_BACK), 0u, PLAYER_UI_WIZARD_BACK},
             {PLAYER_UI_ID_WIZARD_CANCEL, NK_UI_STR(WIZARD_CANCEL), 0u, PLAYER_UI_WIZARD_CANCEL}
         };
-        static const WizardButton font_buttons[] = {
+        const WizardButton font_buttons[] = {
             {PLAYER_UI_ID_WIZARD_PSP_FONTS, NK_UI_STR(WIZARD_GET_PSP_FONTS), NK_UI_BUTTON_SMALL,
              PLAYER_UI_WIZARD_PSP_FONTS},
             {PLAYER_UI_ID_WIZARD_IMPORT_FONTS, NK_UI_STR(WIZARD_CHOOSE_FONTS), NK_UI_BUTTON_SMALL,
              PLAYER_UI_WIZARD_IMPORT_FONTS},
-            {PLAYER_UI_ID_WIZARD_REMOVE_FONTS, NK_UI_STR(WIZARD_REMOVE_IMPORTED_FONTS), NK_UI_BUTTON_SMALL,
+            {PLAYER_UI_ID_WIZARD_REMOVE_FONTS, NK_UI_STR(WIZARD_REMOVE_IMPORTED_FONTS),
+             NK_UI_BUTTON_SMALL | NK_UI_BUTTON_DANGER |
+                 (model->font_imports_present ? 0u : NK_UI_BUTTON_DISABLED),
              PLAYER_UI_WIZARD_REMOVE_FONTS}
         };
         wizard_text(ui, 0u, NK_UI_STR(WIZARD_FONTS_TITLE), NK_UI_TYPE_TITLE_XL, theme->paper);
@@ -509,7 +520,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                            pc ? 3u : 2u, &result);
             nk_ui_end_container(ui);
         }
-        wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 4u, &result);
+        wizard_foot(ui, buttons, 4u, &result);
         break;
     }
     case 5:
@@ -555,7 +566,7 @@ PlayerUiAction player_ui_screen_wizard(NkUi *ui, const PlayerUiWizardModel *mode
                         NK_UI_TYPE_BODY_S, theme->muted);
             nk_ui_end_container(ui);
         }
-        wizard_buttons(ui, WIZ_ID_BUTTONS, buttons, 3u, &result);
+        wizard_foot(ui, buttons, 3u, &result);
         break;
     }
     }

@@ -43,7 +43,8 @@ struct NkUiTheme {
     uint32_t accent_hover;   /* #8FB8F2 primary button under the pointer (the site's --mark) */
     uint32_t selected_neutral_edge; /* #6B7684 edge of a current value marked without the
                                        accent: a selected Off, the library's value (4.2:1 on
-                                       the page, 3.5:1 on its own box) */
+                                       the page, 3.5:1 on its own box); a page's scroll bar
+                                       thumb (3.4:1 on its line track) */
     uint32_t selected_neutral_edge_dimmed; /* #576270 that edge on a dimmed row, a step
                                               weaker so the row reads as dimmed (3.1:1 on
                                               the page) */
@@ -76,12 +77,13 @@ struct NkUiTheme {
    the scrim). */
 #define NK_UI_BORDER_HAIRLINE 1.0f
 #define NK_UI_FOCUS_RING_WIDTH 3.0f
-#define NK_UI_FOCUS_RING_GAP 3.0f        /* between the element and the ring */
+#define NK_UI_FOCUS_RING_GAP 3.0f        /* between the element and the ring, in the edge's colour */
+#define NK_UI_FOCUS_RING_EDGE 1.0f       /* the dark edge outside the ring */
 #define NK_UI_FOCUS_HC_RING_WIDTH 4.0f   /* high contrast: white ring ... */
 #define NK_UI_FOCUS_HC_KEYLINE 2.0f      /* ... between black keylines */
 /* How far the wider of the two rings reaches outside its control: a scroll that brings a
    control into view shows this much around it, so its ring is never cut. */
-#define NK_UI_FOCUS_RING_OUTSET 8.0f     /* high contrast's 2 + 4 + 2; the standard ring's 3 + 3 */
+#define NK_UI_FOCUS_RING_OUTSET 8.0f     /* high contrast's 2 + 4 + 2; the standard ring's 3 + 3 + 1, or 4 device px at half size */
 
 /* ---- Control sizes -------------------------------------------------------- */
 #define NK_UI_CONTROL_HEIGHT 44.0f       /* the minimum touch and pointer target */
