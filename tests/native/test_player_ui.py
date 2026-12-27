@@ -7791,7 +7791,8 @@ class NativePlayerUiTests(unittest.TestCase):
             stored = self.next_ui_run(
                 "settings",
                 (*agree, "WAIT_VIEW=online_settings,5000", "WAIT_LAID_OUT=5000",
-                 *(("KEY_DOWN", "WAIT_MS=40") * (8 + len(self.DISCORD_ROW_FOCUS))), "KEY_RETURN",
+                 # AGREE goes back to the Achievements row (#5914); the account row is under it.
+                 "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN",
                  "WAIT_VIEW=achievements_sign_in,5000", "WAIT_MS=200", *leave),
                 env_extra={**env, "NK_UI_TEST_ACH_STORED_TOKEN": self.ACH_TOKEN}, **self.TALL)
             own = self.next_ui_run("settings", (*agree, *fill, *leave), env_extra=env, **self.TALL)
@@ -15171,10 +15172,10 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def removal_steps(self, *to_game: str) -> tuple[str, ...]:
         """Opens the game `to_game` leads to and removes it from the library."""
-        # Remove from library is alone in the last row of an added game's page.
+        # Remove from library ends the last row of an added game's page, after the reports.
         return ("WAIT_MS=1000", *to_game, "KEY_RETURN", "WAIT_MS=300",
-                *(("KEY_DOWN", "WAIT_MS=80") * 6), "KEY_RETURN", "WAIT_MS=200",
-                "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400")
+                *(("KEY_DOWN", "WAIT_MS=80") * 6), *(("KEY_RIGHT", "WAIT_MS=80") * 2),
+                "KEY_RETURN", "WAIT_MS=200", "KEY_RIGHT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=400")
 
     def test_focus_takes_the_removed_games_place_on_the_screen(self) -> None:
         """#5914: with a sort, the card after the removed one on the screen has the focus.
