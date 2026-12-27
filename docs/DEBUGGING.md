@@ -1132,7 +1132,7 @@ reach the title: give the title a `PRESS` of its own, after a `DELAY` when it is
 `PRESS` steps in a row are one hold). `SR_OSK_TEXT` and `SR_OSK_SCRIPT` are not needed for it.
 `SR_WINDOW_HIDDEN=1` runs the same presenter with a hidden window, so a headless route keeps the
 window's keyboard and its frame capture without a visible window. The GDI window (`SR_VIDEO=gdi`)
-is made hidden too, but it draws no keyboard. The GPU selftest make targets (`HIDDEN_WINDOW_TARGETS` in
+is made hidden too, but it draws no keyboard (it draws the message dialog and the save list, below). The GPU selftest make targets (`HIDDEN_WINDOW_TARGETS` in
 `mk/selftests.mk`) and the display smoke's windowed runs use it by default, so a gate run opens no
 window on the desktop; `make SR_WINDOW_HIDDEN=0 <target>`, or `SR_WINDOW_HIDDEN=0` in the
 environment, shows it. The player honours it too: under `SR_WINDOW_HIDDEN=1` it opens no message box
@@ -1154,8 +1154,9 @@ error and the next poll uses the same host rules.
 
 ### The message dialog and the save list in the game window
 
-On the SDL3/Vulkan presenter a game's message dialog (`sceUtilityMsgDialog`) and its savedata
-list (`LISTLOAD`, `LISTSAVE`, `LISTDELETE`) are drawn in the game window, over the dimmed frame
+A game's message dialog (`sceUtilityMsgDialog`) and its savedata
+list (`LISTLOAD`, `LISTSAVE`, `LISTDELETE`) are drawn in the game window. On the SDL3/Vulkan
+presenter they stand over the dimmed frame
 (`src/rt/msgdialog_overlay.c` and `src/rt/dialog_ui.c` for the state, `src/rt/gpu_sdl3vk/ace_ui.c`
 for the drawing), and a person answers them:
 
@@ -1177,11 +1178,29 @@ for the drawing), and a person answers them:
   gives. A long message that scrolls and a list that a finger drags are shown again in the same way.
   A refused present is tried again at the VBLANK after.
   The repeat is no game frame: no frame count, capture or recording includes it.
-- **A dialog that cannot be shown.** When the display works but the window is too small for the
-  dialog, or the UI fonts cannot draw one of a question's characters, that dialog alone is closed:
+- **Every dialog is shown.** The game window cannot be made smaller than 480 x 272, the size of the
+  PSP's picture, at which every dialog, list and keyboard is drawn whole. Where the system gives a
+  smaller window all the same (a tiling window manager, split screen), the dialogs are drawn
+  smaller, down to a quarter of their size, and a long message scrolls. The UI fonts draw Latin,
+  Japanese and Korean (Noto Sans KR, read when a text first needs it). A character no UI font has
+  (Arabic, Hebrew, Devanagari, and about a third of the simplified and a quarter of the
+  traditional Chinese characters) is shown as a box, `□`, in a message, a save's title and a list's
+  rows, and stderr names it once (`DIALOG_UI: no UI font has U+...`), so the rest is read and the
+  dialog answered.
+- **The last resort: a dialog that cannot be shown.** Only when the display works and the window
+  still has no room for the buttons and one line (under about 64 x 34 pixels), or a character can
+  be drawn neither as itself nor as the box, is that dialog alone closed:
   a question is answered No, also where the game does not take Circle as a cancel, a save list is
   cancelled, and an OK-only dialog gets its default button. `DIALOG_UI:` on stderr gives the reason,
   and the next dialog opens as usual.
+- **The GDI window.** The window used when Vulkan does not start (`SR_VIDEO=gdi`) draws the message
+  dialog, the save list and its questions itself, with GDI in the system's message font, whose
+  linked fonts draw every script Windows has a font for
+  ([#5899](https://github.com/Jstar269/nakagawa-recomp/issues/5899)). It has the same buttons,
+  cursor, scrolling and rules as the Vulkan window: the arrow keys move, Enter and X confirm, Esc
+  and Z answer No or cancel, and a key held since before the dialog opened does nothing. While a
+  dialog is open, Esc answers it instead of closing the window. The panel is on the window only,
+  never in a capture or a recording. This window takes no controller, touch or mouse.
 - **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. It shows up
   to six rows, fewer in a small window or under the notes at the top. Saving
   onto a row that already holds a save asks "Overwrite this save data?" first, and a delete
@@ -1212,13 +1231,15 @@ save keeps the replaced version), and a `LISTDELETE` cancels unless `SR_SAVEDATA
 names a row; one with no save list has `saveName`'s save as its one row, so it deletes that
 save only when `SR_SAVEDATA_LIST_SELECT` names it
 ([#3473](https://github.com/Jstar269/nakagawa-recomp/issues/3473)). `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
-with ordinary `PRESS` steps; `SR_DIALOG_UI=0` never shows them. A window that cannot make the
-in-game UI (its fonts or its Vulkan pass) says so once on stderr and answers at once as well, and so
-does the GDI window, which draws no dialogs. With a person at such a window, or at one where creating
-or drawing the UI fails (the device, the pass or the fonts), the current and later
-Yes/No questions answer No, whatever their default button, and the log names each question
+with ordinary `PRESS` steps; `SR_DIALOG_UI=0` never shows them. A Vulkan window that cannot make
+the in-game UI (its fonts or its Vulkan pass) says so once on stderr and answers at once as well.
+With a person at such a window, or at one where creating
+or drawing the UI fails (the device, the pass or the fonts) or the renderer has stopped, the current
+and later Yes/No questions answer No, whatever their default button, and the log names each question
 (`the window could not show the question "..."; answered NO`). That host fallback is unmeasured on a
-PSP. OK-only dialogs keep their default answer.
+PSP. OK-only dialogs keep their default answer. A window that draws the dialogs some other way in
+that case does not exist yet
+([#5899](https://github.com/Jstar269/nakagawa-recomp/issues/5899)).
 
 ### Scripted keyboard answers
 

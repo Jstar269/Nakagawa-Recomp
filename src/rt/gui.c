@@ -1199,6 +1199,7 @@ typedef struct {
 
 #ifndef SR_GUI_PRESENT_SELFTEST
 static GdiNoticeBand s_gdi_band;   /* the window's; the selftest draws with its own */
+static int gui_gdi_dialog_take_key(WPARAM key, LPARAM state);
 #endif
 
 static void gdi_notice_band_release(GdiNoticeBand *b) {
@@ -1299,6 +1300,315 @@ static void gdi_notice_end(HDC dc, int client_w, int client_h, int band_h, const
     if (!band_h) return;
     SelectClipRgn(dc, NULL);
     BitBlt(dc, 0, client_h - band_h, client_w, band_h, band->dc, 0, 0, SRCCOPY);
+}
+
+/* ---- the message dialog and the save list on the GDI window (#5899) ---------------------------
+ * This window has no in-game UI pass, so the dialogs a game opens are drawn here with GDI: the
+ * same state (msgdialog_overlay.h, dialog_ui.h), buttons and words as the Vulkan window's, in
+ * the system's message font, whose linked fonts draw every script Windows has a font for. The
+ * panel is composed into a memory bitmap for each frame and copied after the frame, which is
+ * drawn around it (a clip), as the notice's band is. It exists on the window only: captures and
+ * recordings never hold it. A message longer than its room scrolls, as in the Vulkan window. */
+typedef struct {
+    HDC dc;                      /* the composed panel, or NULL */
+    HBITMAP bitmap;
+    HGDIOBJ stock_bitmap;
+    RECT at;                     /* where it goes in the client area */
+} GdiDialogPanel;
+
+#define GDI_DIALOG_GROUND RGB(24, 24, 28)
+#define GDI_DIALOG_EDGE RGB(96, 96, 104)
+#define GDI_DIALOG_WORDS RGB(240, 240, 240)
+#define GDI_DIALOG_MUTED RGB(176, 176, 184)
+#define GDI_DIALOG_BUTTON RGB(48, 48, 56)
+#define GDI_DIALOG_CURSOR RGB(143, 184, 242)     /* the cursor's button or row: light, dark words */
+#define GDI_DIALOG_CURSOR_WORDS RGB(16, 16, 20)
+
+static void gdi_dialog_panel_release(GdiDialogPanel *p) {
+    if (p->dc && p->stock_bitmap) SelectObject(p->dc, p->stock_bitmap);
+    if (p->dc) DeleteDC(p->dc);
+    if (p->bitmap) DeleteObject(p->bitmap);
+    memset(p, 0, sizeof(*p));
+}
+
+static void gdi_dialog_fill(HDC dc, int x0, int y0, int x1, int y1, COLORREF colour) {
+    const RECT r = { x0, y0, x1, y1 };
+    SetBkColor(dc, colour);
+    ExtTextOutW(dc, 0, 0, ETO_OPAQUE, &r, L"", 0, NULL);
+}
+
+/* A box with a one-pixel edge, two for the cursor's. */
+static void gdi_dialog_box(HDC dc, const RECT *r, int cursor) {
+    const int t = cursor ? 2 : 1;
+    gdi_dialog_fill(dc, r->left, r->top, r->right, r->bottom, cursor ? GDI_DIALOG_WORDS : GDI_DIALOG_EDGE);
+    gdi_dialog_fill(dc, r->left + t, r->top + t, r->right - t, r->bottom - t,
+                    cursor ? GDI_DIALOG_CURSOR : GDI_DIALOG_BUTTON);
+}
+
+/* One of this project's own UTF-8 strings, or a save's title, on one line in `r`. */
+static void gdi_dialog_line(HDC dc, const char *utf8, RECT r, COLORREF colour, UINT format) {
+    WCHAR wide[SAVELIST_TITLE_MAX + 64];
+    const int cap = (int)(sizeof(wide) / sizeof(wide[0]));
+    if (!MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wide, cap)) return;
+    SetTextColor(dc, colour);
+    DrawTextW(dc, wide, -1, &r, format | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+
+/* Compose the open dialog for this client area: `msg` when the message dialog is open (`top` is
+ * its first line while it scrolls), else `list`, whose question is drawn as a message with the
+ * save it is about as its heading. DIALOG_UI_DRAWN with the panel in `p` and the lines or rows
+ * shown in `lines`; DIALOG_UI_NO_ROOM when the client area cannot hold the buttons and one line,
+ * or one row; DIALOG_UI_FAILED when GDI gave no bitmap to draw on. */
+static DialogUiResult gdi_dialog_compose(GdiDialogPanel *p, HDC target, int client_w, int client_h,
+                                         const MsgDialogOverlay *msg, int top,
+                                         const SaveListOverlay *list, DialogUiLines *lines) {
+    const MsgDialogOverlay *q = msg && msg->status == MSGDIALOG_OVERLAY_OPEN ? msg
+                              : list && list->status == SAVELIST_OVERLAY_CONFIRM ? &list->confirm : NULL;
+    const char *head = q && q != msg ? savelist_entry_words(&list->rows[list->cursor],
+                                                            NK_UI_STR(RUNTIME_SAVES_EMPTY),
+                                                            NK_UI_STR(RUNTIME_SAVES_SAVE)) : NULL;
+    DialogUiResult result = DIALOG_UI_FAILED;
+    NONCLIENTMETRICSW metrics;
+    HFONT font = NULL;
+    memset(lines, 0, sizeof(*lines));
+    gdi_dialog_panel_release(p);
+    if (!q && !(list && list->status == SAVELIST_OVERLAY_OPEN && list->count > 0)) return DIALOG_UI_FAILED;
+    if (client_w <= 0 || client_h <= 0) return DIALOG_UI_NO_ROOM;
+    memset(&metrics, 0, sizeof(metrics));
+    metrics.cbSize = sizeof(metrics);
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0))
+        font = CreateFontIndirectW(&metrics.lfMessageFont);
+    p->dc = CreateCompatibleDC(target);
+    if (!p->dc) {
+        if (font) DeleteObject(font);
+        return DIALOG_UI_FAILED;
+    }
+    HGDIOBJ stock_font = SelectObject(p->dc, font ? (HGDIOBJ)font : GetStockObject(DEFAULT_GUI_FONT));
+    TEXTMETRICW tm;
+    memset(&tm, 0, sizeof(tm));
+    (void)GetTextMetricsW(p->dc, &tm);
+    const int line_h = tm.tmHeight > 0 ? (int)tm.tmHeight : 16;
+    const int pad = line_h, gap = line_h / 2, margin = line_h / 2;
+    const int button_h = line_h + gap;
+    int panel_w = client_w - 2 * margin;
+    if (panel_w > 34 * line_h) panel_w = 34 * line_h;
+    const int inner = panel_w - 2 * pad;
+    /* Two buttons side by side: narrower in a narrow window, never under a label's room. */
+    int button_w = 6 * line_h;
+    if (2 * button_w + gap > inner) button_w = (inner - gap) / 2;
+    const int room = client_h - 2 * margin;
+    int panel_h = 0, hint = 1;
+    SetBkMode(p->dc, TRANSPARENT);
+
+    if (q) {
+        WCHAR text[MSGDIALOG_TEXT_MAX + 32];
+        int units = 0, total = 0, scroll = 0;
+        if (q->error_mode) {
+            char code[64];
+            snprintf(code, sizeof(code), NK_UI_STR(RUNTIME_DIALOG_ERROR), (unsigned)q->error_code);
+            units = MultiByteToWideChar(CP_UTF8, 0, code, -1, text, (int)(sizeof(text) / sizeof(text[0]))) - 1;
+        } else {
+            for (; units < q->len && units < MSGDIALOG_TEXT_MAX - 1 && q->text[units]; units++)
+                text[units] = (WCHAR)q->text[units];
+        }
+        if (units < 0) units = 0;
+        text[units] = 0;
+        if (units && inner > 0) {
+            RECT measure = { 0, 0, inner, 0 };
+            DrawTextW(p->dc, text, units, &measure, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
+            total = ((int)measure.bottom + line_h - 1) / line_h;
+            if (total < 1) total = 1;
+        }
+        /* The panel's padding, the heading, the buttons with the space over them, the controls. */
+        int fixed = 2 * pad + (head ? line_h + gap : 0) + (total ? gap : 0) + button_h + gap + line_h;
+        int fits = (room - fixed) / line_h;
+        if (total > fits) {
+            scroll = 1;
+            fixed += line_h;                 /* the line that says more follows */
+            fits = (room - fixed) / line_h;
+            if (fits < 1) {                  /* the controls line gives way first */
+                hint = 0;
+                fixed -= line_h + gap;
+                fits = (room - fixed) / line_h;
+            }
+        } else if (!total && fixed > room) {
+            hint = 0;
+            fixed -= line_h + gap;
+        }
+        const int shown = scroll ? fits : total;
+        const int buttons_w = q->yesno ? 2 * button_w + gap : button_w;
+        if (button_w < 3 * line_h || fixed > room || (total && shown < 1)) {
+            result = DIALOG_UI_NO_ROOM;
+        } else {
+            int first = scroll ? top : 0;
+            if (first > total - shown) first = total - shown;
+            if (first < 0) first = 0;
+            panel_h = fixed + shown * line_h;
+            p->bitmap = CreateCompatibleBitmap(target, panel_w, panel_h);
+            if (p->bitmap) {
+                int y = pad;
+                p->stock_bitmap = SelectObject(p->dc, p->bitmap);
+                gdi_dialog_fill(p->dc, 0, 0, panel_w, panel_h, GDI_DIALOG_EDGE);
+                gdi_dialog_fill(p->dc, 1, 1, panel_w - 1, panel_h - 1, GDI_DIALOG_GROUND);
+                if (head) {
+                    const RECT r = { pad, y, pad + inner, y + line_h };
+                    gdi_dialog_line(p->dc, head, r, GDI_DIALOG_MUTED, DT_LEFT);
+                    y += line_h + gap;
+                }
+                if (total) {
+                    /* Whole lines only: the text is drawn `first` lines up, behind a clip. */
+                    RECT words = { pad, y - first * line_h, pad + inner, y + (total - first) * line_h };
+                    const int saved = SaveDC(p->dc);
+                    IntersectClipRect(p->dc, pad, y, pad + inner, y + shown * line_h);
+                    SetTextColor(p->dc, GDI_DIALOG_WORDS);
+                    DrawTextW(p->dc, text, units, &words, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
+                    RestoreDC(p->dc, saved);
+                    y += shown * line_h;
+                    if (scroll) {
+                        const int above = first > 0, below = first + shown < total;
+                        const RECT r = { pad, y, pad + inner, y + line_h };
+                        gdi_dialog_line(p->dc, above && below ? NK_UI_STR(RUNTIME_DIALOG_MORE_BOTH)
+                                               : below        ? NK_UI_STR(RUNTIME_DIALOG_MORE_BELOW)
+                                                              : NK_UI_STR(RUNTIME_DIALOG_MORE_ABOVE),
+                                        r, GDI_DIALOG_CURSOR, DT_LEFT);
+                        y += line_h;
+                    }
+                    y += gap;
+                }
+                int x = pad + (inner - buttons_w) / 2;
+                for (int b = 0; b < (q->yesno ? 2 : 1); b++) {
+                    const RECT r = { x, y, x + button_w, y + button_h };
+                    gdi_dialog_box(p->dc, &r, q->cursor == b);
+                    gdi_dialog_line(p->dc, !q->yesno ? NK_UI_STR(RUNTIME_DIALOG_OK)
+                                           : b       ? NK_UI_STR(RUNTIME_DIALOG_NO)
+                                                     : NK_UI_STR(RUNTIME_DIALOG_YES),
+                                    r, q->cursor == b ? GDI_DIALOG_CURSOR_WORDS : GDI_DIALOG_WORDS, DT_CENTER);
+                    x += button_w + gap;
+                }
+                y += button_h + gap;
+                if (hint) {
+                    char controls[128];
+                    const RECT r = { pad, y, pad + inner, y + line_h };
+                    snprintf(controls, sizeof(controls), "%s%s",
+                             scroll ? NK_UI_STR(RUNTIME_DIALOG_HINT_SCROLL) : "",
+                             q->yesno ? NK_UI_STR(RUNTIME_DIALOG_HINT_CHOOSE) : NK_UI_STR(RUNTIME_DIALOG_HINT));
+                    gdi_dialog_line(p->dc, controls, r, GDI_DIALOG_MUTED, DT_CENTER);
+                }
+                lines->first = first;
+                lines->shown = shown;
+                lines->total = total;
+                result = DIALOG_UI_DRAWN;
+            }
+        }
+    } else {
+        static const char *const heads[] = { NK_UI_STR(RUNTIME_SAVES_LOAD), NK_UI_STR(RUNTIME_SAVES_SAVE),
+                                             NK_UI_STR(RUNTIME_SAVES_DELETE) };
+        const int row_h = line_h + gap, row_step = row_h + gap / 2;
+        /* The panel's padding, the heading, where the cursor is, the controls. */
+        int fixed = 2 * pad + 2 * line_h + gap + gap + line_h;
+        int rows = (room - fixed) / row_step;
+        if (rows < 1) {
+            hint = 0;
+            fixed -= gap + line_h;
+            rows = (room - fixed) / row_step;
+        }
+        if (rows > SAVELIST_PAGE_ROWS) rows = SAVELIST_PAGE_ROWS;
+        if (rows > list->count) rows = list->count;
+        if (inner < 8 * line_h || rows < 1) {
+            result = DIALOG_UI_NO_ROOM;
+        } else {
+            const int first = savelist_first_row_of(list, rows);
+            panel_h = fixed + rows * row_step;
+            p->bitmap = CreateCompatibleBitmap(target, panel_w, panel_h);
+            if (p->bitmap) {
+                char position[32];
+                int y = pad;
+                p->stock_bitmap = SelectObject(p->dc, p->bitmap);
+                gdi_dialog_fill(p->dc, 0, 0, panel_w, panel_h, GDI_DIALOG_EDGE);
+                gdi_dialog_fill(p->dc, 1, 1, panel_w - 1, panel_h - 1, GDI_DIALOG_GROUND);
+                const RECT head_at = { pad, y, pad + inner, y + line_h };
+                gdi_dialog_line(p->dc, heads[list->mode <= SAVELIST_MODE_DELETE ? list->mode : SAVELIST_MODE_LOAD],
+                                head_at, GDI_DIALOG_WORDS, DT_LEFT);
+                y += line_h;
+                snprintf(position, sizeof(position), NK_UI_STR(RUNTIME_SAVES_POSITION), list->cursor + 1,
+                         list->count);
+                const RECT position_at = { pad, y, pad + inner, y + line_h };
+                gdi_dialog_line(p->dc, position, position_at, GDI_DIALOG_MUTED, DT_LEFT);
+                y += line_h + gap;
+                for (int shown = 0; shown < rows; shown++) {
+                    const SaveListEntry *e = &list->rows[first + shown];
+                    const int at_cursor = first + shown == list->cursor;
+                    const RECT r = { pad, y, pad + inner, y + row_h };
+                    RECT title = { r.left + gap, r.top, r.right - gap, r.bottom };
+                    gdi_dialog_box(p->dc, &r, at_cursor);
+                    if (e->when[0]) {
+                        /* The date keeps its width at the row's end; the title takes the rest. */
+                        SIZE when = { 0, 0 };
+                        (void)GetTextExtentPoint32A(p->dc, e->when, (int)strlen(e->when), &when);
+                        gdi_dialog_line(p->dc, e->when, title,
+                                        at_cursor ? GDI_DIALOG_CURSOR_WORDS : GDI_DIALOG_MUTED, DT_RIGHT);
+                        title.right -= when.cx + gap;
+                    }
+                    if (title.right > title.left)
+                        gdi_dialog_line(p->dc, savelist_entry_words(e, NK_UI_STR(RUNTIME_SAVES_EMPTY),
+                                                                    NK_UI_STR(RUNTIME_SAVES_SAVE)),
+                                        title, at_cursor ? GDI_DIALOG_CURSOR_WORDS
+                                               : e->exists ? GDI_DIALOG_WORDS : GDI_DIALOG_MUTED, DT_LEFT);
+                    y += row_step;
+                }
+                if (hint) {
+                    const RECT r = { pad, y + gap / 2, pad + inner, y + gap / 2 + line_h };
+                    gdi_dialog_line(p->dc, NK_UI_STR(RUNTIME_SAVES_HINT), r, GDI_DIALOG_MUTED, DT_CENTER);
+                }
+                lines->first = first;
+                lines->shown = rows;
+                lines->total = list->count;
+                result = DIALOG_UI_DRAWN;
+            }
+        }
+    }
+    SelectObject(p->dc, stock_font);
+    if (font) DeleteObject(font);
+    if (result != DIALOG_UI_DRAWN) {
+        gdi_dialog_panel_release(p);
+        return result;
+    }
+    p->at.left = (client_w - panel_w) / 2;
+    p->at.top = (client_h - panel_h) / 2;
+    p->at.right = p->at.left + panel_w;
+    p->at.bottom = p->at.top + panel_h;
+    return DIALOG_UI_DRAWN;
+}
+
+/* Around the frame on the GDI window, as the notice's two calls: before it the panel's place is
+ * taken out of the clip, after it the panel is copied there. */
+static void gdi_dialog_begin(HDC dc, const GdiDialogPanel *p) {
+    if (p->dc) ExcludeClipRect(dc, p->at.left, p->at.top, p->at.right, p->at.bottom);
+}
+
+static int gdi_dialog_end(HDC dc, const GdiDialogPanel *p) {
+    if (!p->dc) return 1;
+    SelectClipRgn(dc, NULL);
+    return BitBlt(dc, p->at.left, p->at.top, p->at.right - p->at.left, p->at.bottom - p->at.top, p->dc,
+                  0, 0, SRCCOPY) != 0;
+}
+
+/* The key a dialog on the GDI window takes for itself, or -1: the arrows, Enter and X confirm, Esc
+ * and Z answer No or cancel, as in the Vulkan window. A key's repeat (bit 30 of its lParam) is
+ * none, so a key held from before the dialog opened answers nothing. */
+static int gdi_dialog_key(WPARAM key, LPARAM state) {
+    if (state & ((LPARAM)1 << 30)) return -1;
+    switch (key) {
+    case VK_LEFT:   return MSGDIALOG_KEY_LEFT;
+    case VK_RIGHT:  return MSGDIALOG_KEY_RIGHT;
+    case VK_UP:     return MSGDIALOG_KEY_UP;
+    case VK_DOWN:   return MSGDIALOG_KEY_DOWN;
+    case VK_RETURN:
+    case 'X':       return MSGDIALOG_KEY_SELECT;
+    case VK_ESCAPE:
+    case 'Z':       return MSGDIALOG_KEY_CANCEL;
+    default:        return -1;
+    }
 }
 #endif /* _WIN32 */
 
@@ -1478,7 +1788,19 @@ static uint32_t read_keys(void) {
 
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_CLOSE || m == WM_DESTROY) { PostQuitMessage(0); return 0; }
+    /* An open message dialog or save list takes its keys first, Esc among them (#5899). */
+    if (m == WM_KEYDOWN && gui_gdi_dialog_take_key(w, l)) return 0;
     if (m == WM_KEYDOWN && w == VK_ESCAPE) { PostQuitMessage(0); return 0; }
+    if (m == WM_GETMINMAXINFO) {
+        /* No smaller than a dialog can be read in (dialog_ui.h): the client area's minimum. */
+        RECT r = { 0, 0, DIALOG_UI_WINDOW_MIN_W, DIALOG_UI_WINDOW_MIN_H };
+        if (AdjustWindowRect(&r, (DWORD)GetWindowLongPtrW(h, GWL_STYLE), FALSE)) {
+            MINMAXINFO *limits = (MINMAXINFO *)l;
+            limits->ptMinTrackSize.x = r.right - r.left;
+            limits->ptMinTrackSize.y = r.bottom - r.top;
+        }
+        return 0;
+    }
     /* F1 hides the render notice (#2151): this window has no pause menu to do it. */
     if (m == WM_KEYDOWN && w == VK_F1) { gui_render_notice_dismiss(); return 0; }
     return DefWindowProcW(h, m, w, l);
@@ -3120,6 +3442,45 @@ void gui_pump(void) {
 }
 
 #ifdef _WIN32
+static GdiDialogPanel s_gdi_dialog;   /* the open dialog's panel as the last frame drew it */
+
+/* While a message dialog or a save list is open, the GDI window's key goes to it (wndproc). */
+static int gui_gdi_dialog_take_key(WPARAM key, LPARAM state) {
+    if (!sr_dialog_ui_active()) return 0;
+    const int dialog_key = gdi_dialog_key(key, state);
+    if (dialog_key >= 0) sr_dialog_ui_key((MsgDialogKey)dialog_key);
+    return dialog_key >= 0;
+}
+
+/* A frame went to the GDI window with the open dialog composed as `dialog` says (`asked`), or
+ * with none. As gui_ace_ui_done for the Vulkan window: a drawn dialog is acknowledged, so a
+ * question may take Yes, and keys pressed before its first picture are dropped; one the window
+ * has no room for is closed alone; a panel GDI could not make turns the dialogs off. */
+static void gdi_dialog_done(int asked, const DialogUiReport *dialog) {
+    if (!asked) {
+        sr_dialog_ui_drawn(1);   /* a dialog that closed is off the window */
+        return;
+    }
+    switch (dialog->result) {
+    case DIALOG_UI_DRAWN:
+        if (sr_dialog_ui_msg_awaiting_draw()) {
+            MSG key;
+            while (PeekMessageW(&key, s_hwnd, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE)) { }
+        }
+        sr_dialog_ui_msg_lines(&dialog->lines);
+        sr_dialog_ui_drawn(1);
+        return;
+    case DIALOG_UI_NO_ROOM:
+    case DIALOG_UI_NO_GLYPH:
+        sr_dialog_ui_unshown("the window is too small to show the whole dialog");
+        return;
+    case DIALOG_UI_FAILED:
+        break;
+    }
+    s_dialog_ui_unavailable = 1;
+    sr_dialog_ui_drawn(0);
+}
+
 /* Blit the converted frame (s_px) into the GDI window. 1 = the frame was drawn. */
 static int gdi_blit(void) {
     if (!s_hwnd) return 0;
@@ -3130,12 +3491,27 @@ static int gdi_blit(void) {
         ReleaseDC(s_hwnd, dc);
         return 0;
     }
+    /* The open message dialog or save list (#5899), on the window only, as the notice is. */
+    DialogUiReport dialog;
+    memset(&dialog, 0, sizeof(dialog));
+    const int asked = sr_dialog_ui_active();
+    if (asked)
+        dialog.result = gdi_dialog_compose(&s_gdi_dialog, dc, (int)cr.right, (int)cr.bottom,
+                                           sr_msgdialog_overlay_active() ? sr_msgdialog_overlay_view() : NULL,
+                                           sr_dialog_ui_msg_top(),
+                                           sr_savelist_overlay_active() ? sr_savelist_overlay_view() : NULL,
+                                           &dialog.lines);
+    else
+        gdi_dialog_panel_release(&s_gdi_dialog);
     /* The render notice's band (#2151) is on the window only; s_px is never touched. */
     int band_h = gdi_notice_begin(dc, (int)cr.right, (int)cr.bottom, &s_render_notice, &s_gdi_band);
+    gdi_dialog_begin(dc, &s_gdi_dialog);
     int scanlines = StretchDIBits(dc, 0, 0, cr.right, cr.bottom, 0, 0, PSP_W, PSP_H,
                                   s_px, &s_bmi, DIB_RGB_COLORS, SRCCOPY);
     gdi_notice_end(dc, (int)cr.right, (int)cr.bottom, band_h, &s_gdi_band);
+    if (!gdi_dialog_end(dc, &s_gdi_dialog)) dialog.result = DIALOG_UI_FAILED;
     ReleaseDC(s_hwnd, dc);
+    if (scanlines > 0) gdi_dialog_done(asked, &dialog);
     return scanlines > 0;
 }
 #endif
@@ -3237,6 +3613,16 @@ void gui_ace_vblank(uint32_t vcount) {
  * (recomp.h). Smooth motion's show pass steps aside: it works on the title's frames, and would
  * keep this one or pair it with the next. */
 int gui_present_again(uint32_t fbaddr, int fmt, uint32_t stride) {
+#if defined(_WIN32) && !defined(SR_GUI_PRESENT_SELFTEST)
+    /* The GDI window shows the picture again for its dialog in the same way (#5899): no flip, and
+     * no capture or recording takes it. */
+    if (s_on && s_hwnd && !s_quit_requested && !sr_capture_is_armed()) {
+        s_present_again = 1;
+        const int shown = gui_present(fbaddr, fmt, stride);
+        s_present_again = 0;
+        return shown;
+    }
+#endif
 #ifdef SR_SDL3VK
     if (!s_on || !s_sdl3 || s_quit_requested || sr_capture_is_armed()) return 0;
     s_present_again = 1;
@@ -3447,9 +3833,12 @@ int gui_present(uint32_t fbaddr, int fmt, uint32_t stride) {
         sr_capture_fail("GDI present failed");
         return 0;
     }
-    /* The DIB just blitted is the converted frame: an armed capture publishes it. */
-    sr_capture_serve_host(s_px, PSP_W, PSP_H, PSP_W * 4u, SR_CAP_ORDER_BGRX);
-    sr_videorec_frame(s_px, PSP_W, PSP_H, PSP_W * 4u, SR_CAP_ORDER_BGRX);
+    /* The DIB just blitted is the converted frame: an armed capture publishes it. A picture
+     * repeated for a dialog is no frame of the title's, so neither takes it. */
+    if (!s_present_again) {
+        sr_capture_serve_host(s_px, PSP_W, PSP_H, PSP_W * 4u, SR_CAP_ORDER_BGRX);
+        sr_videorec_frame(s_px, PSP_W, PSP_H, PSP_W * 4u, SR_CAP_ORDER_BGRX);
+    }
 #else
     /* No GDI presenter on this host and the SDL3 presenter is not active: gui_init
      * reported that, so there is nothing to present and nothing to claim. */
@@ -4273,6 +4662,7 @@ static void gui_release_presenter(void) {
 #endif
 #ifdef _WIN32
     gdi_notice_band_release(&s_gdi_band);
+    gdi_dialog_panel_release(&s_gdi_dialog);
     if (s_hwnd) DestroyWindow(s_hwnd);
     s_hwnd = NULL;
 #endif
@@ -4385,25 +4775,38 @@ static int gui_dialog_ui_make(char *error, size_t error_size) {
     if (!s_stub_dialog_ui_ok) snprintf(error, error_size, "selftest");
     return s_stub_dialog_ui_ok;
 }
-#elif defined(SR_SDL3VK)
-static int gui_dialog_presenter_on(void) { return s_sdl3 && s_on && !sdl3vk_renderer_terminal(); }
-static int gui_dialog_ui_make(char *error, size_t error_size) {
-    return s_ui_ready || gui_ui_create(error, error_size);
+#else
+/* The GDI window draws the dialogs itself (gdi_dialog_compose, #5899) and has nothing to make. */
+static int gui_dialog_gdi_on(void) {
+#ifdef _WIN32
+    return s_on && !s_offscreen && s_hwnd != NULL;
+#else
+    return 0;
+#endif
 }
-#else   /* the GDI and offscreen presenters draw no dialog */
-static int gui_dialog_presenter_on(void) { return 0; }
+#if defined(SR_SDL3VK)
+static int gui_dialog_presenter_on(void) {
+    return gui_dialog_gdi_on() || (s_sdl3 && s_on && !sdl3vk_renderer_terminal());
+}
+static int gui_dialog_ui_make(char *error, size_t error_size) {
+    return gui_dialog_gdi_on() || s_ui_ready || gui_ui_create(error, error_size);
+}
+#else   /* no Vulkan window in this build: the GDI window, or the offscreen sink, which draws none */
+static int gui_dialog_presenter_on(void) { return gui_dialog_gdi_on(); }
 static int gui_dialog_ui_make(char *error, size_t error_size) {
     (void)error;
     (void)error_size;
-    return 0;
+    return gui_dialog_gdi_on();
 }
+#endif
 #endif
 
 /* Whether the message dialog and the save list wait on a person (recomp.h; the rule is
  * dialog_ui_path). A hidden window, a headless presenter and an automated run answer 0 before
- * anything is made, so their dialogs keep the answer given at once. A person's window that draws
- * no dialogs (GDI, or a renderer that has stopped), and failure to make a wanted window UI, report
- * a presenter failure for the dialog's fallback, so both give the same answer. */
+ * anything is made, so their dialogs keep the answer given at once. The Vulkan window draws them
+ * in its UI pass and the GDI window with GDI (#5899). A person's window that can draw no dialog
+ * (a renderer that has stopped), and failure to make a wanted window UI, report a presenter
+ * failure for the dialog's fallback, so both give the same answer. */
 int gui_dialog_host(void) {
     if (s_dialog_ui_unavailable) return 0;
     switch (dialog_ui_path(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
@@ -6574,6 +6977,222 @@ static void selftest_gdi_notice(const char *argv0) {
         free(shown);
     }
 }
+
+/* One frame as gdi_blit draws it with an open dialog: the panel's clip, the frame, the panel. */
+static DialogUiResult gdi_test_dialog_frame(HDC dc, int w, int h, const uint32_t *px, const BITMAPINFO *src,
+                                            GdiDialogPanel *panel, const MsgDialogOverlay *msg, int top,
+                                            const SaveListOverlay *list, DialogUiLines *lines) {
+    const DialogUiResult result = gdi_dialog_compose(panel, dc, w, h, msg, top, list, lines);
+    SelectClipRgn(dc, NULL);
+    gdi_dialog_begin(dc, panel);
+    assert(StretchDIBits(dc, 0, 0, w, h, 0, 0, PSP_W, PSP_H, px, src, DIB_RGB_COLORS, SRCCOPY) > 0);
+    assert(gdi_dialog_end(dc, panel));
+    GdiFlush();
+    return result;
+}
+
+/* How many of the bitmap's pixels inside `r` have `colour`. */
+static size_t gdi_test_count(const uint32_t *bits, int w, const RECT *r, COLORREF colour) {
+    const uint32_t want = ((uint32_t)GetRValue(colour) << 16) | ((uint32_t)GetGValue(colour) << 8) |
+                          (uint32_t)GetBValue(colour);
+    size_t n = 0;
+    for (int y = r->top; y < r->bottom; y++)
+        for (int x = r->left; x < r->right; x++)
+            n += (bits[(size_t)y * (size_t)w + (size_t)x] & 0x00FFFFFFu) == want;
+    return n;
+}
+
+static void gdi_test_text(MsgDialogOverlay *d, const WCHAR *text, int yesno, int cursor) {
+    memset(d, 0, sizeof(*d));
+    d->status = MSGDIALOG_OVERLAY_OPEN;
+    for (; text[d->len] && d->len < MSGDIALOG_TEXT_MAX - 1; d->len++) d->text[d->len] = (uint16_t)text[d->len];
+    d->yesno = yesno;
+    d->cursor = cursor;
+}
+
+/* The message dialog and the save list on the GDI window (#5899), drawn into a memory bitmap with
+ * the calls gdi_blit makes: a question's panel stands in the middle with its words and both
+ * buttons, the cursor's button marked and moving with the cursor; a long message scrolls from
+ * `top` and says how many lines there are; a list shows its rows around the cursor; a window
+ * with no room for the buttons says so and leaves the frame alone; the picture around the panel
+ * is the frame's. The question's and the list's frames are written beside the binary.
+ * MUTANT: gdi_dialog_end copies nothing -- the panel's place keeps no ground colour.
+ * MUTANT: every button drawn as the cursor's -- both halves hold the cursor's colour. */
+static void selftest_gdi_dialog(const char *argv0) {
+    static uint32_t px[PSP_W * PSP_H];
+    static MsgDialogOverlay msg;
+    static SaveListOverlay list;
+    static WCHAR lines60[60 * 8];
+    const int w = 960, h = 544;
+    BITMAPINFO src, dst;
+    uint32_t *bits = NULL;
+    GdiDialogPanel panel;
+    DialogUiLines lines;
+    for (uint32_t i = 0; i < (uint32_t)(PSP_W * PSP_H); i++)
+        px[i] = 0x00404040u | ((i * 2654435761u) >> 8);
+    memset(&src, 0, sizeof(src));
+    src.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    src.bmiHeader.biWidth = PSP_W;
+    src.bmiHeader.biHeight = -PSP_H;
+    src.bmiHeader.biPlanes = 1;
+    src.bmiHeader.biBitCount = 32;
+    src.bmiHeader.biCompression = BI_RGB;
+    dst = src;
+    dst.bmiHeader.biWidth = w;
+    dst.bmiHeader.biHeight = -h;
+    memset(&panel, 0, sizeof(panel));
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP dib = CreateDIBSection(NULL, &dst, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    const size_t bytes = (size_t)w * (size_t)h * 4u;
+    uint32_t *plain = (uint32_t *)malloc(bytes);
+    assert(dc && dib && bits && plain);
+    HGDIOBJ stock = SelectObject(dc, dib);
+    assert(StretchDIBits(dc, 0, 0, w, h, 0, 0, PSP_W, PSP_H, px, &src, DIB_RGB_COLORS, SRCCOPY) > 0);
+    GdiFlush();
+    memcpy(plain, bits, bytes);
+
+    /* A question, in Latin, Japanese and Korean, with the cursor on No and then on Yes. */
+    for (int cursor = 1; cursor >= 0; cursor--) {
+        gdi_test_text(&msg, L"Overwrite the save data?\n\x30BB\x30FC\x30D6\x3057\x307E\x3059\x304B\xFF1F\n"
+                            L"\xC800\xC7A5\xD558\xC2DC\xACA0\xC2B5\xB2C8\xAE4C?", 1, cursor);
+        assert(gdi_test_dialog_frame(dc, w, h, px, &src, &panel, &msg, 0, NULL, &lines) == DIALOG_UI_DRAWN);
+        const RECT at = panel.at;
+        assert(lines.total == 3 && lines.shown == 3 && lines.first == 0);
+        assert(at.left > 0 && at.top > 0 && at.right < w && at.bottom < h &&
+               at.left == w - at.right && abs((int)(at.top - (h - at.bottom))) <= 1);
+        /* The frame around the panel is untouched; the panel holds its ground, its words and the
+         * cursor's button in one half only. */
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                if (x < at.left || x >= at.right || y < at.top || y >= at.bottom)
+                    assert(bits[(size_t)y * (size_t)w + (size_t)x] == plain[(size_t)y * (size_t)w + (size_t)x]);
+        const int mid = (int)(at.left + at.right) / 2;
+        const RECT left = { at.left, at.top, mid, at.bottom }, right = { mid, at.top, at.right, at.bottom };
+        const size_t area = (size_t)(at.right - at.left) * (size_t)(at.bottom - at.top);
+        assert(gdi_test_count(bits, w, &at, GDI_DIALOG_GROUND) > area / 2u);
+        /* The words stand in the upper half, over the buttons: what is there is the ground, the
+         * panel's edge and the letters. */
+        const RECT upper = { at.left, at.top, at.right, (at.top + at.bottom) / 2 };
+        const size_t upper_area = (size_t)(upper.right - upper.left) * (size_t)(upper.bottom - upper.top);
+        assert(upper_area - gdi_test_count(bits, w, &upper, GDI_DIALOG_GROUND) -
+                   gdi_test_count(bits, w, &upper, GDI_DIALOG_EDGE) > 100u);
+        const size_t in_left = gdi_test_count(bits, w, &left, GDI_DIALOG_CURSOR);
+        const size_t in_right = gdi_test_count(bits, w, &right, GDI_DIALOG_CURSOR);
+        assert(cursor ? (in_right > 500u && in_left == 0u) : (in_left > 500u && in_right == 0u));
+        if (cursor == 0) {
+            char path[1024];
+            (void)snprintf(path, sizeof(path), "%s.gdi_dialog.ppm", argv0);
+            FILE *f = fopen(path, "wb");
+            assert(f);
+            fprintf(f, "P6\n%d %d\n255\n", w, h);
+            for (size_t i = 0; i < (size_t)w * (size_t)h; i++) {
+                const unsigned char rgb[3] = { (unsigned char)(bits[i] >> 16), (unsigned char)(bits[i] >> 8),
+                                               (unsigned char)bits[i] };
+                fwrite(rgb, 1, 3, f);
+            }
+            fclose(f);
+            printf("gui-present-selftest: the GDI frame with a question is in %s\n", path);
+        }
+    }
+
+    /* An OK-only notice has one button; an error dialog shows its code; a question the game gave
+     * no text has its two buttons. */
+    gdi_test_text(&msg, L"The data was saved.", 0, 0);
+    assert(gdi_test_dialog_frame(dc, w, h, px, &src, &panel, &msg, 0, NULL, &lines) == DIALOG_UI_DRAWN &&
+           lines.total == 1 && gdi_test_count(bits, w, &panel.at, GDI_DIALOG_CURSOR) > 500u &&
+           gdi_test_count(bits, w, &panel.at, GDI_DIALOG_BUTTON) == 0u);
+    gdi_test_text(&msg, L"", 0, 0);
+    msg.error_mode = 1;
+    msg.error_code = 0x80110327u;
+    assert(gdi_test_dialog_frame(dc, w, h, px, &src, &panel, &msg, 0, NULL, &lines) == DIALOG_UI_DRAWN &&
+           lines.total == 1);
+    gdi_test_text(&msg, L"", 1, 1);
+    assert(gdi_test_dialog_frame(dc, w, h, px, &src, &panel, &msg, 0, NULL, &lines) == DIALOG_UI_DRAWN &&
+           lines.total == 0 && gdi_test_count(bits, w, &panel.at, GDI_DIALOG_BUTTON) > 500u);
+
+    /* Sixty lines scroll: the panel stays inside the window, starts at `top`, never past the end. */
+    for (int i = 0; i < 60; i++)
+        (void)swprintf(lines60 + wcslen(lines60), 8, L"Row %02d%ls", i + 1, i < 59 ? L"\n" : L"");
+    gdi_test_text(&msg, lines60, 1, 1);
+    assert(gdi_test_dialog_frame(dc, w, h, px, &src, &panel, &msg, 0, NULL, &lines) == DIALOG_UI_DRAWN);
+    assert(lines.total == 60 && lines.shown >= 1 && lines.shown < 60 && lines.first == 0 &&
+           panel.at.top >= 0 && panel.at.bottom <= h);
+    const int page = lines.shown;
+    assert(gdi_test_dialog_frame(dc, w, h, px, &src, &panel, &msg, 7, NULL, &lines) == DIALOG_UI_DRAWN &&
+           lines.first == 7 && lines.shown == page);
+    assert(gdi_test_dialog_frame(dc, w, h, px, &src, &panel, &msg, 1000, NULL, &lines) == DIALOG_UI_DRAWN &&
+           lines.first == 60 - page);
+    /* The smallest window a person can make shows it too, and at least one line with the buttons. */
+    assert(gdi_dialog_compose(&panel, dc, DIALOG_UI_WINDOW_MIN_W, DIALOG_UI_WINDOW_MIN_H, &msg, 0, NULL,
+                              &lines) == DIALOG_UI_DRAWN && lines.shown >= 1 &&
+           panel.at.left >= 0 && panel.at.top >= 0 && panel.at.right <= DIALOG_UI_WINDOW_MIN_W &&
+           panel.at.bottom <= DIALOG_UI_WINDOW_MIN_H);
+    /* No room for the buttons: this dialog's alone, nothing is composed and the frame is whole. */
+    assert(gdi_test_dialog_frame(dc, 48, 24, px, &src, &panel, &msg, 0, NULL, &lines) == DIALOG_UI_NO_ROOM &&
+           !panel.dc);
+
+    /* A list of twelve saves with the cursor on the fifth: its rows around the cursor, one marked;
+     * then its question about that save. */
+    memset(&list, 0, sizeof(list));
+    list.status = SAVELIST_OVERLAY_OPEN;
+    list.mode = SAVELIST_MODE_DELETE;
+    list.count = 12;
+    list.cursor = 4;
+    for (int i = 0; i < list.count; i++) {
+        (void)snprintf(list.rows[i].name, sizeof(list.rows[i].name), "SLOT%02d", i + 1);
+        (void)snprintf(list.rows[i].title, sizeof(list.rows[i].title), "Synthetic save %d", i + 1);
+        (void)snprintf(list.rows[i].when, sizeof(list.rows[i].when), "2026-11-%02u 21:05", (unsigned)(i % 28 + 1));
+        list.rows[i].exists = i % 5 != 3;
+    }
+    assert(gdi_test_dialog_frame(dc, w, h, px, &src, &panel, NULL, 0, &list, &lines) == DIALOG_UI_DRAWN);
+    assert(lines.total == 12 && lines.shown >= 3 && lines.shown <= SAVELIST_PAGE_ROWS && lines.first <= 4 &&
+           lines.first + lines.shown > 4 && lines.first == savelist_first_row_of(&list, lines.shown));
+    assert(gdi_test_count(bits, w, &panel.at, GDI_DIALOG_CURSOR) > 500u &&
+           gdi_test_count(bits, w, &panel.at, GDI_DIALOG_BUTTON) > 2500u);
+    {
+        char path[1024];
+        (void)snprintf(path, sizeof(path), "%s.gdi_save_list.ppm", argv0);
+        FILE *f = fopen(path, "wb");
+        assert(f);
+        fprintf(f, "P6\n%d %d\n255\n", w, h);
+        for (size_t i = 0; i < (size_t)w * (size_t)h; i++) {
+            const unsigned char rgb[3] = { (unsigned char)(bits[i] >> 16), (unsigned char)(bits[i] >> 8),
+                                           (unsigned char)bits[i] };
+            fwrite(rgb, 1, 3, f);
+        }
+        fclose(f);
+        printf("gui-present-selftest: the GDI frame with a save list is in %s\n", path);
+    }
+    assert(gdi_dialog_compose(&panel, dc, DIALOG_UI_WINDOW_MIN_W, DIALOG_UI_WINDOW_MIN_H, NULL, 0, &list,
+                              &lines) == DIALOG_UI_DRAWN && lines.shown >= 1 && lines.first <= 4 &&
+           lines.first + lines.shown > 4 && panel.at.bottom <= DIALOG_UI_WINDOW_MIN_H);
+    assert(gdi_dialog_compose(&panel, dc, 48, 24, NULL, 0, &list, &lines) == DIALOG_UI_NO_ROOM);
+    /* Its question carries the save it is about as a heading: one line more than the question
+     * alone. */
+    gdi_test_text(&msg, L"Delete this save data?", 1, 1);
+    assert(gdi_test_dialog_frame(dc, w, h, px, &src, &panel, &msg, 0, NULL, &lines) == DIALOG_UI_DRAWN);
+    const int alone_h = (int)(panel.at.bottom - panel.at.top);
+    list.status = SAVELIST_OVERLAY_CONFIRM;
+    list.confirm = msg;
+    assert(gdi_test_dialog_frame(dc, w, h, px, &src, &panel, NULL, 0, &list, &lines) == DIALOG_UI_DRAWN &&
+           lines.total == 1 && (int)(panel.at.bottom - panel.at.top) > alone_h);
+    /* Nothing open composes nothing. */
+    list.status = SAVELIST_OVERLAY_IDLE;
+    assert(gdi_dialog_compose(&panel, dc, w, h, NULL, 0, &list, &lines) == DIALOG_UI_FAILED && !panel.dc);
+
+    /* The keys a dialog takes; a key's repeat is none. */
+    assert(gdi_dialog_key(VK_RETURN, 0) == MSGDIALOG_KEY_SELECT && gdi_dialog_key('X', 0) == MSGDIALOG_KEY_SELECT &&
+           gdi_dialog_key(VK_ESCAPE, 0) == MSGDIALOG_KEY_CANCEL && gdi_dialog_key('Z', 0) == MSGDIALOG_KEY_CANCEL &&
+           gdi_dialog_key(VK_LEFT, 0) == MSGDIALOG_KEY_LEFT && gdi_dialog_key(VK_RIGHT, 0) == MSGDIALOG_KEY_RIGHT &&
+           gdi_dialog_key(VK_UP, 0) == MSGDIALOG_KEY_UP && gdi_dialog_key(VK_DOWN, 0) == MSGDIALOG_KEY_DOWN &&
+           gdi_dialog_key(VK_F1, 0) == -1 && gdi_dialog_key(VK_RETURN, (LPARAM)1 << 30) == -1);
+
+    gdi_dialog_panel_release(&panel);
+    SelectObject(dc, stock);
+    DeleteObject(dib);
+    DeleteDC(dc);
+    free(plain);
+}
 #endif
 
 /* ---- the CPU presenters' framebuffer span (display_cpu_source_current) ------------------
@@ -7649,6 +8268,7 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     assert(argc >= 1 && argv[0]);
     selftest_gdi_notice(argv[0]);
+    selftest_gdi_dialog(argv[0]);
 #endif
 #ifdef SR_SDL3VK
     selftest_upscale_refusal_wiring(argv[0]);
