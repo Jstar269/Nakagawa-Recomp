@@ -19683,7 +19683,10 @@ static void test_v004_settings(const PlayerApp *app) {
     assert(settings->font_note_hidden_count == 2);
     assert(strcmp(settings->font_note_hidden[0], "TEST80003") == 0);
     assert(strcmp(settings->font_note_hidden[1], "TEST80004") == 0);
-    assert(settings->enhanced.part[PLAYER_PART_DEPTH] == 1);
+    /* Saved in Authentic at 2x, so the library is in Enhanced at 2x with every part off now, the saved
+       32-bit depth too (#6091); test_preview_settings reads that value at 1x, where nothing moves. */
+    assert(settings->enhanced.library == PLAYER_PLAY_ENHANCED);
+    assert(settings->enhanced.part[PLAYER_PART_DEPTH] == 0);
     assert(settings->title_play[0].part[PLAYER_PART_DEPTH] == 0);
     assert(settings->title_play[0].logic_60 == 0);
     assert(settings->ui_sounds && settings->check_updates_at_start && settings->discord_presence);
@@ -19749,6 +19752,14 @@ static void test_preview_settings(PlayerApp *app, const char *release, int patch
     }
     assert(!nk_platform_file_exists(backup));
     assert(versioned_bytes_equal(fixture, original, original_size));
+    /* The same file at 1x: Authentic stays, and so do the library's parts. */
+    char *scale = strstr(original, "\"resolution_scale\": 2,");
+    assert(scale);
+    *strchr(scale, '2') = '1';
+    write_binary_file(path, (const unsigned char *)original, original_size);
+    assert(player_app_load_settings(app, path) == NK_OK && app->settings.resolution_scale == 1);
+    assert(app->settings.enhanced.library == PLAYER_PLAY_AUTHENTIC);
+    if (patch >= 4) assert(app->settings.enhanced.part[PLAYER_PART_DEPTH] == 1);
     free(original);
     versioned_remove(path);
     printf("[PLAYER_STATE_TEST] %s settings.json: schema 2 round-trip PASS\n", release);
