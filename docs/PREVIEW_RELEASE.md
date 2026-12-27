@@ -398,7 +398,8 @@ with a game's own files ([#3907](https://github.com/Jstar269/nakagawa-recomp/iss
 run of 64 or more bytes with one stops the packaging (`ORIGINAL_BYTES_FOUND`), and no archive is written. The bytes
 that do not count, and the rule for long runs of simple data, are below. Give the option once for each input: the
 uncompressed disc image, and the title's folder of decrypted modules, which the disc image holds only in encrypted
-form. This project's own JSON records in the folder are left out.
+form. This project's own records in the folder are left out: its JSON files, and the `.source` note beside a
+decrypted copy, if it holds two checksums and nothing else and the second one is that copy's.
 
 An input that shares no run with what it holds is refused: a compressed disc image, and an encrypted module
 (`~PSP`, or `~SCE` in front of it) without its decrypted one. In a folder, every encrypted module needs a decrypted
