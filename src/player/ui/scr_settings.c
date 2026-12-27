@@ -680,30 +680,43 @@ static void settings_problem_report(NkUi *ui, const PlayerUiSettingsModel *model
     }
     if (scr_flow_foot(ui)) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+        NkUiFlowRow flow;
         row.padding_top = NK_UI_SPACE_1;
-        if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+        /* Four buttons after a report with another one waiting: larger text needs a second row. */
+        if (nk_ui_flow_begin(ui, &flow, FLOW_ID_ACTIONS, &row, inner)) {
             if (step == PLAYER_UI_REPORT_PREVIEWED || step == PLAYER_UI_REPORT_FAILED ||
                 step == PLAYER_UI_REPORT_DONE) {
-                if (nk_ui_button(ui, PLAYER_UI_ID_REPORT_CREATE,
-                                 step == PLAYER_UI_REPORT_DONE ? NK_UI_STR(SETTINGS_CREATE_AGAIN)
-                                                               : NK_UI_STR(SETTINGS_CREATE_THE_REPORT),
-                                 step == PLAYER_UI_REPORT_PREVIEWED ? NK_UI_BUTTON_PRIMARY : 0u)) {
+                const char *create = step == PLAYER_UI_REPORT_DONE
+                    ? NK_UI_STR(SETTINGS_CREATE_AGAIN) : NK_UI_STR(SETTINGS_CREATE_THE_REPORT);
+                uint32_t look = step == PLAYER_UI_REPORT_PREVIEWED ? NK_UI_BUTTON_PRIMARY : 0u;
+                nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, create, look));
+                if (nk_ui_button(ui, PLAYER_UI_ID_REPORT_CREATE, create, look)) {
                     *result = settings_op(PLAYER_UI_SETTINGS_CREATE_REPORT);
                 }
             }
-            if (step == PLAYER_UI_REPORT_DONE &&
-                nk_ui_button(ui, PLAYER_UI_ID_REPORT_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER), NK_UI_BUTTON_PRIMARY)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_OPEN_REPORT_FOLDER);
+            if (step == PLAYER_UI_REPORT_DONE) {
+                nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(SETTINGS_OPEN_FOLDER),
+                                                              NK_UI_BUTTON_PRIMARY));
+                if (nk_ui_button(ui, PLAYER_UI_ID_REPORT_FOLDER, NK_UI_STR(SETTINGS_OPEN_FOLDER),
+                                 NK_UI_BUTTON_PRIMARY)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_OPEN_REPORT_FOLDER);
+                }
             }
-            if (!busy && model->report_next_game &&
-                nk_ui_button(ui, PLAYER_UI_ID_REPORT_NEXT, NK_UI_STR(SETTINGS_REPORT_NEXT), 0u)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_NEXT_REPORT);
+            if (!busy && model->report_next_game) {
+                nk_ui_flow_item(ui, &flow,
+                                nk_ui_button_width(ui, NK_UI_STR(SETTINGS_REPORT_NEXT), 0u));
+                if (nk_ui_button(ui, PLAYER_UI_ID_REPORT_NEXT, NK_UI_STR(SETTINGS_REPORT_NEXT), 0u)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_NEXT_REPORT);
+                }
             }
-            if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK),
-                             busy || step == PLAYER_UI_REPORT_NO_PYTHON ? NK_UI_BUTTON_PRIMARY : 0u)) {
-                *result = settings_op(PLAYER_UI_SETTINGS_BACK);
+            {
+                uint32_t look = busy || step == PLAYER_UI_REPORT_NO_PYTHON ? NK_UI_BUTTON_PRIMARY : 0u;
+                nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(SETTINGS_BACK), look));
+                if (nk_ui_button(ui, PLAYER_UI_ID_SETTINGS_BACK, NK_UI_STR(SETTINGS_BACK), look)) {
+                    *result = settings_op(PLAYER_UI_SETTINGS_BACK);
+                }
             }
-            nk_ui_end_container(ui);
+            nk_ui_flow_end(ui, &flow);
         }
         nk_ui_end_container(ui); /* the foot */
     }
