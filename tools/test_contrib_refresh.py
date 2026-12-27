@@ -208,6 +208,101 @@ class ContribRefreshEqualsRealRefreshTests(unittest.TestCase):
         self.assertIn("wrote nothing", buffer.getvalue())
 
 
+class ClaimsRepository(TrustedLedgerRepository):
+    """Two branches starting with the same claims-only ledger."""
+
+    def __init__(self, tmp: str) -> None:
+        super().__init__(tmp)
+        claims = contrib_refresh.ledger_tool.claims_ledger(json.loads(self.controls()[0]))
+        self._write({LEDGER: _canonical(claims)})
+        self.base = self._commit("claims")
+        _git(self.root, "checkout", "-q", "-b", "topic")
+
+    def stage_claim(self, classification: str, source: str, path: str = PATH_B) -> None:
+        document = json.loads(self.controls()[0])
+        entry = next(row for row in document["entries"] if row["path"] == path)
+        entry.update(classification=classification, evidence={"source": source})
+        self._write({LEDGER: _canonical(document)})
+        _git(self.root, "add", LEDGER)
+
+
+class ClaimChangeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = ClaimsRepository(tmp.name)
+
+    def _refresh(self, *args: str) -> tuple[int, str]:
+        output = StringIO()
+        with redirect_stdout(output), redirect_stderr(output):
+            rc = contrib_refresh.main(["--repo", str(self.repo.root), *args])
+        return rc, output.getvalue()
+
+    def test_branch_class_change_survives_a_refresh_without_a_source_edit(self) -> None:
+        self.repo.stage_claim("generated_from_public_source", "topic")
+        self.repo._commit("reclassify beta")
+        before = self.repo.controls()
+        rc, output = self._refresh("--base", self.repo.base)
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(self.repo.controls(), before)
+        lines = [line for line in output.splitlines() if PATH_B in line]
+        self.assertEqual(len(lines), 1, output)
+        self.assertIn("project_authored_attested -> generated_from_public_source", lines[0])
+        self.assertIn("maintainer's record", lines[0])
+        self.assertIn("hosted attestation", lines[0])
+
+    def test_staged_evidence_survives_but_cannot_authorize_itself(self) -> None:
+        self.repo.stage_claim("project_authored_attested", "new evidence")
+        before = self.repo.controls()
+        rc, output = self._refresh("--base", self.repo.base)
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(self.repo.controls(), before)
+        self.assertIn(PATH_B, output)
+        self.assertIn("hosted attestation", output)
+        head = self.repo._commit("claim evidence absent from the trusted record")
+        verifier = contrib_refresh.verifier
+        baseline = self.repo.work / "baseline.json"
+        baseline.write_bytes(verifier.generate_authority_baseline(
+            repo=self.repo.root, base_rev=self.repo.base, trusted_ledger=self.repo.trusted_ledger,
+            workdir=self.repo.work / "baseline",
+        ))
+        verdict = verifier.verify_ephemeral(
+            repo=self.repo.root, candidate_rev=head, base_rev=self.repo.base,
+            trusted_ledger=self.repo.trusted_ledger, trusted_baseline=baseline,
+            output_dir=self.repo.work / "verification",
+        )
+        self.assertIn("LEGACY_CONTROL_MISMATCH", {f["code"] for f in verdict["findings"] if f["fatal"]})
+
+    def test_an_older_branch_picks_up_mains_claim(self) -> None:
+        self.repo._write({PATH_B: BETA_EDITED})
+        self.repo._commit("edit beta on topic")
+        _git(self.repo.root, "checkout", "-q", "main")
+        self.repo.stage_claim("generated_from_public_source", "main")
+        tip = self.repo._commit("reclassify beta on main")
+        expected = self.repo.controls()
+        _git(self.repo.root, "update-ref", "refs/remotes/origin/main", tip)
+        _git(self.repo.root, "checkout", "-q", "topic")
+        rc, output = self._refresh()
+        self.assertEqual(rc, 0, output)
+        self.assertEqual(self.repo.controls(), expected)
+        self.assertNotIn("claim kept tools/beta.py (project_authored_attested)", output)
+
+    def test_different_evidence_on_both_sides_is_refused_before_writing(self) -> None:
+        self.repo.stage_claim("generated_from_public_source", "topic")
+        self.repo._commit("topic claim")
+        before = self.repo.controls()
+        _git(self.repo.root, "checkout", "-q", "main")
+        self.repo.stage_claim("generated_from_public_source", "main")
+        tip = self.repo._commit("main claim")
+        _git(self.repo.root, "checkout", "-q", "topic")
+        rc, output = self._refresh("--base", tip)
+        self.assertEqual(rc, 1, output)
+        self.assertIn("CLAIM_CONFLICT", output)
+        self.assertIn(PATH_B, output)
+        self.assertEqual(self.repo.controls(), before)
+        self.assertEqual(_git(self.repo.root, "diff", "--cached", "--name-only").stdout, "")
+
+
 class ContribRefreshMakeTargetTests(unittest.TestCase):
     """``make contrib-refresh`` on a branch behind ``origin/main``, the usual state of a pull request (#4536)."""
 
@@ -258,14 +353,20 @@ class ContribRefreshMakeTargetTests(unittest.TestCase):
         self.assertIn(f"claim kept {PATH_B}", output)
         self.assertNotIn(PATH_A, output)
 
-    def test_a_base_the_caller_sets_must_still_be_an_ancestor(self) -> None:
-        for base in ("origin/main", ""):
-            with self.subTest(base=base):
-                arguments = self._target_arguments(base)
-                self.assertEqual(arguments, ["--base", base])
-                rc, output = self._run(arguments)
-                self.assertEqual(rc, 1, output)
-                self.assertIn("TRUSTED_BASE_", output)
+    def test_an_explicit_tip_still_measures_source_edits_from_the_merge_base(self) -> None:
+        arguments = self._target_arguments("origin/main")
+        self.assertEqual(arguments, ["--base", "origin/main"])
+        rc, output = self._run(arguments)
+        self.assertEqual(rc, 0, output)
+        self.assertIn(f"claim kept {PATH_B}", output)
+        self.assertNotIn(PATH_A, output)
+
+    def test_an_empty_explicit_base_is_refused(self) -> None:
+        arguments = self._target_arguments("")
+        self.assertEqual(arguments, ["--base", ""])
+        rc, output = self._run(arguments)
+        self.assertEqual(rc, 1, output)
+        self.assertIn("TRUSTED_BASE_", output)
 
 
 class ContribRefreshRefusalTests(unittest.TestCase):
