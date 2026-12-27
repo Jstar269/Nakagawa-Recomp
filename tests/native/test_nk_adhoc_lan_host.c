@@ -229,11 +229,22 @@ static NkLanHostWorkForTest host_work(const Rig *r) {
     return w;
 }
 
-/* Pumps until n data connections belong to their players: a peer can reach them from then on. */
-static void wait_bound(Rig *r, unsigned n) {
-    SPIN_UNTIL(r, host_work(r).data_bound == n, 2000u);
-    CHECK(host_work(r).data_bound == n, "%u data connections belong to their players (%u do)", n,
+/* Pumps until n data connections belong to their players: a peer can reach them from then on. An
+ * accepted connection (data_conns) is not that yet: its opening packet can come later, on a busy
+ * machine much later (#6089). A wait that runs out names the line it stands on. */
+#define wait_bound(r, n) wait_bound_at((r), (n), __LINE__)
+static void wait_bound_at(Rig *r, unsigned n, int line) {
+    SPIN_UNTIL(r, host_work(r).data_bound == n, 5000u);
+    CHECK(host_work(r).data_bound == n, "line %d: %u data connections belong to their players (%u do)", line, n,
           host_work(r).data_bound);
+}
+
+/* Until the host's own clock has gone ms. It gains 250 ms at most in one pump, so after a pause of
+ * this whole process it is behind the test's. */
+static void spin_host_ms(Rig *r, unsigned ms) {
+    const uint64_t end = host_work(r).clock_ms + ms;
+    SPIN_UNTIL(r, host_work(r).clock_ms >= end, ms + 20000u);
+    CHECK(host_work(r).clock_ms >= end, "the host's clock goes %u ms", ms);
 }
 
 /* A send buffer far smaller than the host's own queues, for the tests with a peer that never reads:
@@ -846,6 +857,7 @@ static void test_idle_timeout_and_stalled_host(void) {
               ((uint32_t)b.in[1] | ((uint32_t)b.in[2] << 8) | ((uint32_t)b.in[3] << 16) |
                ((uint32_t)b.in[4] << 24)) == id_a,
           "the group hears the silent player leave");
+    SPIN_UNTIL(&r, raw_closed(&a), 2000u);
     CHECK(raw_closed(&a), "the silent player's connection is closed");
     CHECK(log_has("silent for too long"), "the host logs the idle timeout by name");
     raw_close(&a);
@@ -971,6 +983,7 @@ static void test_hostile_lobby(void) {
     raw_close(&x);
     raw_open(&x, lp, 0u, 0);
     (void)raw_send(&r, &x, login, 100u);
+    SPIN_UNTIL(&r, stats(&r).lobby_conns == 1u, 2000u);
     rig_spin(&r, 30u);
     raw_close(&x);
     SPIN_UNTIL(&r, stats(&r).lobby_conns == 0u, 2000u);
@@ -985,7 +998,7 @@ static void test_hostile_lobby(void) {
     const uint32_t fl = stats(&r).closed_flood;
     for (unsigned i = 0u; i < 2u; i++) {
         (void)raw_send(&r, &p, pings, sizeof pings);
-        rig_spin(&r, 2500u);
+        spin_host_ms(&r, 2500u);
         CHECK(!raw_closed(&p) && stats(&r).players == 1u && stats(&r).closed_flood == fl,
               "sixty pings at once against a limit of forty a second leave the player in");
     }
@@ -1177,7 +1190,7 @@ static void test_hostile_data(void) {
     raw_close(&pa);
     wait_bound(&r, 1u);
     raw_poll(&pb);
-    CHECK(pb.in_len == 0u, "a datagram cut short is never delivered");
+    CHECK(pb.in_len == 0u && stats(&r).pdp_delivered == 1u, "a datagram cut short is never delivered");
 
     /* More datagrams at once than a second's limit, as after a pause: the rest waits for the next
      * second, all of them arrive, and nobody is closed.
@@ -1197,6 +1210,7 @@ static void test_hostile_data(void) {
           "sixty datagrams at once against a limit of fifty a second all arrive (%u did)",
           (unsigned)(stats(&r).pdp_delivered - had));
     raw_close(&pa);
+    wait_bound(&r, 1u); /* or A's closed socket still counts below, and stands for B's listener */
 
     /* PTP: a connect with no listener is refused; one nobody accepts times out; a listener that
      * sends is closed; an oversized block ends both ends of a stream. */
@@ -1369,7 +1383,9 @@ static void test_one_slow_peer_of_three(void) {
     const uint8_t *to[3] = {MAC_B, MAC_C, MAC_D};
     unsigned rounds = 0u, send_failed = 0u, after_close = 0u;
     unsigned got[2] = {0u, 0u}, wrong[2] = {0u, 0u};
-    unsigned had[2] = {0u, 0u}, idle[2] = {0u, 0u}, most_idle = 0u; /* rounds without a datagram */
+    unsigned had[2] = {0u, 0u};
+    uint64_t heard[2], most_idle = 0u; /* the longest time without a datagram, in ms */
+    heard[0] = heard[1] = test_now_ms();
     const uint64_t end = test_now_ms() + 10000u;
     /* Rounds until the sleeper is disconnected, and twenty more after it. */
     while (test_now_ms() < end && after_close < 20u) {
@@ -1385,9 +1401,10 @@ static void test_one_slow_peer_of_three(void) {
         take_rounds(t[1], ph[1], 0u, &got[0], &wrong[0]);
         take_rounds(t[2], ph[2], 1u, &got[1], &wrong[1]);
         for (unsigned k = 0u; k < 2u; k++) {
-            idle[k] = got[k] == had[k] ? idle[k] + 1u : 0u;
+            const uint64_t at = test_now_ms();
+            if (got[k] != had[k]) heard[k] = at;
             had[k] = got[k];
-            if (idle[k] > most_idle) most_idle = idle[k];
+            if (at - heard[k] > most_idle) most_idle = at - heard[k];
         }
         if (stats(&r).closed_slow > 0u) after_close++;
         test_sleep_ms(1u);
@@ -1400,8 +1417,9 @@ static void test_one_slow_peer_of_three(void) {
     const NkLanHostStats s = stats(&r);
     CHECK(send_failed == 0u, "the sender's %u sends all succeed (%u failed)", 3u * rounds, send_failed);
     CHECK(s.pdp_dropped_full > 0u, "datagrams to the receiver that never reads are dropped (%u)", s.pdp_dropped_full);
-    CHECK(most_idle <= 8u, "Two and Three keep receiving while the third is full (%u rounds without a datagram)",
-          most_idle);
+    /* A host that holds the sender for the third holds it for the whole of slow_ms. */
+    CHECK(most_idle < lim.slow_ms / 2u,
+          "Two and Three keep receiving while the third is full (%u ms without a datagram)", (unsigned)most_idle);
     CHECK(s.closed_slow == 1u, "the receiver that never reads is disconnected (%u)", s.closed_slow);
     CHECK(got[0] == rounds && wrong[0] == 0u, "Two gets all %u datagrams in order (%u, %u wrong)", rounds, got[0],
           wrong[0]);
@@ -1533,7 +1551,7 @@ static void test_stream_drain(bool reads) {
     const char *what = reads ? "drain" : "drain to a reader that never reads";
     NkLanHostLimits lim;
     memset(&lim, 0, sizeof lim);
-    lim.slow_ms = 1000u;
+    lim.slow_ms = 2000u; /* well above the time the full queue is watched for below */
     Rig r;
     if (!rig_start(&r, reads ? NULL : &lim)) return;
     fix_send_buffers(&r);
@@ -1563,10 +1581,11 @@ static void test_stream_drain(bool reads) {
     if (!full) goto cleanup;
 
     raw_close(&a);
-    SPIN_UNTIL(&r, stats(&r).data_conns < 3u, 2000u);
-    rig_spin(&r, 100u);
+    SPIN_UNTIL(&r, stats(&r).players == 1u && stats(&r).data_conns < 3u, 10000u);
+    rig_spin(&r, 100u); /* B's end has to stay, not only to be there now */
     CHECK(stats(&r).players == 1u && stats(&r).data_conns == 2u,
-          "%s: A's player and its end are gone, and B's end stays open while its queue waits", what);
+          "%s: A's player and its end are gone, and B's end stays open while its queue waits (%u players, %u "
+          "data connections, %u slow)", what, stats(&r).players, stats(&r).data_conns, stats(&r).closed_slow);
     const NkLanHostWorkForTest work = host_work(&r);
 
     DrainRx rx;
@@ -1586,7 +1605,8 @@ static void test_stream_drain(bool reads) {
               (unsigned)rx.got, (unsigned long long)work.ptp_bytes_queued, (unsigned)rx.wrong);
     } else {
         CHECK(stats(&r).data_conns == 1u && stats(&r).closed_slow == 1u,
-              "%s: the drain ends as slow", what);
+              "%s: the drain ends as slow (%u data connections, %u slow)", what, stats(&r).data_conns,
+              stats(&r).closed_slow);
     }
     CHECK(stats(&r).data_conns == 1u, "%s: only the listener is left", what);
 cleanup:
@@ -2020,7 +2040,7 @@ static void test_pdp_byte_budget(void) {
     for (unsigned i = 0u; i < PAIRS; ++i) {
         const uint16_t port = (uint16_t)(0x6000u + i);
         raw_data(&r, &receivers[i], NK_RELAY_INIT_PDP, MAC_B, port, NULL, 0u, 0u, 0);
-        SPIN_UNTIL(&r, stats(&r).data_conns == 2u * i + 1u, 2000u);
+        wait_bound(&r, 2u * i + 1u);
         raw_data(&r, &senders[i], NK_RELAY_INIT_PDP, MAC_A, port, NULL, 0u, 0u, 0);
         ++opened;
         const uint8_t marker = (uint8_t)i;
@@ -2050,33 +2070,42 @@ static void test_pdp_byte_budget(void) {
             CHECK(false, "PDP byte budget: pair %u sets its send buffer", i);
             goto done;
         }
-        /* Queue the burst without calling a helper that can pump the host while sending. */
-        if (raw_send_some(&senders[i], burst[i], sizeof burst[i]) != (long)sizeof burst[i]) {
-            CHECK(false, "PDP byte budget: pair %u queues its datagrams before the pump", i);
-            goto done;
-        }
     }
-    size_t got[PAIRS] = {0}, wrong = 0u;
-    uint32_t most = 0u;
-    const uint64_t end = test_now_ms() + 5000u;
-    bool complete;
-    do {
-        NkLanHostWorkForTest work;
-        nk_lan_host_pump(r.h);
-        nk_lan_host_work_for_test(r.h, &work);
-        if (work.frames_last_pump > most) most = work.frames_last_pump;
-        complete = true;
+    /* One pump has to find more than its budget. The host reads nothing before the first pump, so
+     * the datagrams get 100 ms to come; a machine that is later still gets the burst again. */
+    size_t wrong = 0u;
+    uint32_t most = 0u, bursts = 0u;
+    bool complete = true;
+    while (complete && most < frame_ceiling && bursts < 5u) {
         for (unsigned i = 0u; i < PAIRS; ++i) {
-            read_matching(&receivers[i], &got[i], &wrong, expected[i], sizeof expected[i]);
-            if (got[i] != sizeof expected[i]) complete = false;
+            /* Queue the burst without calling a helper that can pump the host while sending. */
+            if (raw_send_some(&senders[i], burst[i], sizeof burst[i]) != (long)sizeof burst[i]) {
+                CHECK(false, "PDP byte budget: pair %u queues its datagrams before the pump", i);
+                goto done;
+            }
         }
-    } while (!complete && test_now_ms() < end);
+        ++bursts;
+        test_sleep_ms(100u);
+        size_t got[PAIRS] = {0};
+        const uint64_t end = test_now_ms() + 5000u;
+        do {
+            NkLanHostWorkForTest work;
+            nk_lan_host_pump(r.h);
+            nk_lan_host_work_for_test(r.h, &work);
+            if (work.frames_last_pump > most) most = work.frames_last_pump;
+            complete = true;
+            for (unsigned i = 0u; i < PAIRS; ++i) {
+                read_matching(&receivers[i], &got[i], &wrong, expected[i], sizeof expected[i]);
+                if (got[i] != sizeof expected[i]) complete = false;
+            }
+        } while (!complete && test_now_ms() < end);
+    }
     CHECK(most == frame_ceiling,
-          "PDP byte budget: the budget binds at %u frames (maximum observed %u)",
-          (unsigned)frame_ceiling, (unsigned)most);
-    CHECK(complete && wrong == 0u && stats(&r).pdp_delivered - delivered == PAIRS * COUNT,
+          "PDP byte budget: the budget binds at %u frames (maximum observed %u in %u bursts)",
+          (unsigned)frame_ceiling, (unsigned)most, (unsigned)bursts);
+    CHECK(complete && wrong == 0u && stats(&r).pdp_delivered - delivered == bursts * PAIRS * COUNT,
           "PDP byte budget: all %u datagrams arrive once and in order (%u wrong bytes)",
-          (unsigned)(PAIRS * COUNT), (unsigned)wrong);
+          (unsigned)(bursts * PAIRS * COUNT), (unsigned)wrong);
 done:
     for (unsigned i = 0u; i < opened; ++i) {
         raw_close(&senders[i]);
