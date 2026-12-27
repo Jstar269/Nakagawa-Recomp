@@ -680,6 +680,37 @@ def _expanded(text: str, variables: dict[str, list[str]], seen: frozenset[str] =
     return " ".join([text, *words]) if words else text
 
 
+def _compiled_lines(source: str, defined: frozenset[str]) -> list[str]:
+    """The lines of a C *source* that a build with these macros *defined* compiles. A condition that
+    asks more than whether macros are defined is not decided: both its sides are kept."""
+    def holds(kind: str, condition: str) -> bool | None:
+        if kind in ("ifdef", "ifndef"):
+            return (condition.split()[0] in defined) == (kind == "ifdef")
+        text = re.sub(r"defined\s*(?:\(\s*(\w+)\s*\)|(\w+))",
+                      lambda match: str((match[1] or match[2]) in defined), condition)
+        if re.sub(r"True|False|&&|\|\||!|[()\s]", "", text):
+            return None
+        return bool(eval(text.replace("&&", " and ").replace("||", " or ").replace("!", " not ").strip()))
+
+    kept: list[str] = []
+    # Per open conditional: whether this branch is compiled, and whether an earlier one surely was.
+    stack: list[tuple[bool, bool]] = []
+    for line in re.sub(r"\\\r?\n", " ", source).splitlines():
+        directive = re.match(r"\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)", line)
+        if directive is None:
+            if all(compiled for compiled, _ in stack):
+                kept.append(line)
+            continue
+        kind, condition = directive[1], re.sub(r"/\*.*?(?:\*/|$)", "", directive[2])
+        if kind == "endif":
+            stack.pop()
+            continue
+        taken = stack.pop()[1] if kind in ("elif", "else") else False
+        now = True if kind == "else" else holds(kind, condition)
+        stack.append((not taken and now is not False, taken or now is True))
+    return kept
+
+
 class Sdl3vkLinkDependencyTests(unittest.TestCase):
     """sdl3vk.c calls into fbcap_policy.c and the presenter-neutral capture
     service fbcap.c, so every recipe that compiles the backend must also supply
@@ -727,6 +758,31 @@ class Sdl3vkLinkDependencyTests(unittest.TestCase):
         pass_source = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "anime4k_pass.c").read_text(encoding="utf-8")
         for name in called:
             self.assertRegex(pass_source, rf"(?m)^\w[\w \t*]*\b{name}\s*\(", name)
+
+    def test_the_dialog_renderer_selftest_has_every_renderer_call(self) -> None:
+        """#6118: gui.c came to call gegpu_set_render_scale in a part the dialog renderer selftest
+        compiles. That test links no ge_gpu.c, and only the present selftest had a stand-in, so it
+        linked only where --gc-sections drops the caller (Linux) and failed on Windows."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        built = "\n".join(_compiled_lines(gui, frozenset({
+            "SR_GUI_PRESENT_SELFTEST", "SR_GUI_DIALOG_RENDER_SELFTEST", "SR_SDL3VK", "_WIN32"})))
+        built = re.sub(r"/\*.*?\*/", "", built, flags=re.S)
+        called = sorted(set(re.findall(r"\b(gegpu_\w+)\s*\(", built)))
+        self.assertIn("gegpu_set_render_scale", called)
+        harness = (ROOT / "tests" / "native" / "hle_thread_selftest.c").read_text(encoding="utf-8")
+        header = (ROOT / "src" / "rt" / "gpu_sdl3vk" / "ge_gpu.h").read_text(encoding="utf-8")
+        linked = f"{built}\n{harness}\n{header}"
+        missing = [name for name in called
+                   if not re.search(rf"^\w[\w \t*]*\b{name}\s*\([^;{{]*\{{", linked, re.MULTILINE)]
+        self.assertEqual(missing, [], "gui.c calls these in the dialog renderer selftest's build, which has no body for them")
+
+    def test_compiled_lines_follow_the_conditionals(self) -> None:
+        text = ("#ifdef A\na\n#elif defined(B)\nb\n#else\nc\n#endif\n"
+                "#if defined(A) && \\\n    !defined(B) /* note */\nd\n#endif\n#ifndef A\n#ifdef B\ne\n#endif\n#endif\n"
+                "#if VERSION > 3\nf\n#else\ng\n#endif\n")
+        for names, want in (({"A"}, "adfg"), ({"B"}, "befg"), (set(), "cfg"), ({"A", "B"}, "afg")):
+            with self.subTest(names=names):
+                self.assertEqual("".join(_compiled_lines(text, frozenset(names))), want)
 
     def test_sdl3vk_srcs_bundles_the_backend_with_its_policy(self) -> None:
         definitions = [

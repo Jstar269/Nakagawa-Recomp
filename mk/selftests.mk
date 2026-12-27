@@ -1006,7 +1006,8 @@ HLE_THREAD_SELFTEST_BIN = $(BUILD_DIR)/hle_thread_selftest.exe
 # Exercise real SDL events, the GUI's dialog pass and present completion, and guest
 # savedata Updates in one process. Only this variant links the window and Ace UI.
 # gui.c calls the Anime4K movie pass, which SDL3VK_SRCS does not carry and the dialog build does not
-# stub, so the list names it; only --gc-sections hid the gap on Linux (#5115).
+# stub, so the list names it; only --gc-sections hid the gap on Linux (#5115). It links no GE renderer:
+# gui.c has the stand-ins, and tools/test_build_truth.py checks that none is missing (#6118).
 HLE_DIALOG_RENDER_SOURCES = $(filter-out src/rt/fbcap_policy.c src/rt/videorec.c src/rt/sr_coro.c src/rt/ace.c src/core/nk_shared_helpers.c src/core/nk_json.c $(PLAYER_PLATFORM_SRC),$(SDL3VK_SRCS)) \
 	src/rt/gpu_sdl3vk/ace_ui.c $(NK_UI_CORE_SRCS) src/ui/backend/nk_ui_vk.c \
 	src/rt/overlay/overlay_host.c src/rt/gpu_sdl3vk/anime4k_pass.c
