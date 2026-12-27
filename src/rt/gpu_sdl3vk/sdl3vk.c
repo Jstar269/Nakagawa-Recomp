@@ -25,6 +25,7 @@
 #include "../ace.h"   /* Ace Mode: texture filtering asks for samplerAnisotropy */
 #include "sdl3vk.h"
 #include "../osk_overlay.h"
+#include "../dialog_ui.h"   /* DialogHitMap */
 #include "nk_platform.h"
 #include "../../core/nk_display_size.h"
 #include "../../core/nk_shared_helpers.h"
@@ -438,6 +439,22 @@ static void present_frame_finished(PresentFrame *f) {
     f->submitted = 0;
     f->source = VK_NULL_HANDLE;
     if (f->serial > s_present_completed) s_present_completed = f->serial;
+    /* The swapchain images this submission drew to need no wait any more. Left in the table, the
+     * fence would stand for the slot's next submission, which draws to another image, and a
+     * present of this image would wait for that one instead (#4303). */
+    for (size_t i = 0; i < sizeof s_swap_img_fence / sizeof s_swap_img_fence[0]; i++)
+        if (s_swap_img_fence[i] == f->fence) s_swap_img_fence[i] = VK_NULL_HANDLE;
+}
+
+/* Claims swapchain image idx, just acquired, for slot f's coming submission and returns the fence
+ * to wait for before drawing to it: the slot's whose submission last drew to the image while that
+ * submission may still run, or VK_NULL_HANDLE. Every present path waits for its slot first
+ * (wait_present_frame), which clears that slot's images (present_frame_finished), so a fence in
+ * the table always stands for the submission that drew to its image. */
+static VkFence present_image_claim(uint32_t idx, PresentFrame *f) {
+    const VkFence wait = s_swap_img_fence[idx] != f->fence ? s_swap_img_fence[idx] : VK_NULL_HANDLE;
+    s_swap_img_fence[idx] = f->fence;
+    return wait;
 }
 
 static void present_frame_submitted(PresentFrame *f) {
@@ -1137,6 +1154,43 @@ static int create_swapchain(void) {
  * window. A VkSurfaceKHR made on the old window can present nothing more, so it is replaced, not
  * treated as a lost renderer; the device and everything made on it stay. */
 
+/* The platform window a VkSurfaceKHR is made from, as SDL holds it now: on Android the
+ * ANativeWindow in SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, which SDL releases on the Java UI
+ * thread when the surface is destroyed, with no lock the presenter can take; NULL elsewhere. The
+ * surface selftest stands in its own windows (s_surface_window_fn, NULL in production).
+ * s_surf_window is the window s_surf was made from, NULL when that is not known. */
+static void *(*s_surface_window_fn)(void) = NULL;
+static void *s_surf_window = NULL;
+
+static void *surface_native_window(void) {
+    if (s_surface_window_fn) return s_surface_window_fn();
+#ifdef SDL_PLATFORM_ANDROID
+    return SDL_GetPointerProperty(SDL_GetWindowProperties(s_win),
+                                  SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+#else
+    return NULL;
+#endif
+}
+
+/* Makes a VkSurfaceKHR from the window and records the window it was made from (#5089). A
+ * surface holds its window: vkCreateAndroidSurfaceKHR takes a reference to the ANativeWindow and
+ * vkDestroySurfaceKHR gives it back (VK_KHR_android_surface), so the recorded window stays valid
+ * while the surface lives, whatever SDL does with its own reference. SDL reads the window inside
+ * SDL_Vulkan_CreateSurface, so it is the window read both before and after the call; when the two
+ * reads differ, the window the surface was made from is not known and none is recorded. */
+static bool create_window_surface(VkSurfaceKHR *out) {
+    void *const before = surface_native_window();
+    const bool created = SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, out);
+    void *const after = surface_native_window();
+    s_surf_window = created && before && before == after ? before : NULL;
+    return created;
+}
+
+/* The window the Android frame-rate request goes to (#4815): the one the live surface was made
+ * from, which that surface keeps alive, never the window SDL holds now, which SDL can release
+ * between the read and the call (#5089). NULL while no surface holds a known window. */
+static void *frame_rate_window(void) { return s_surf != VK_NULL_HANDLE ? s_surf_window : NULL; }
+
 /* 1 while the platform has no window surface to make a VkSurfaceKHR from. */
 static int window_surface_absent(void) {
     if (s_app_background || s_no_window_surface_fault) return 1;
@@ -1180,13 +1234,14 @@ static int replace_surface(void) {
         vkDestroySurfaceKHR(s_inst, s_surf, NULL);
         s_surf = VK_NULL_HANDLE;
     }
+    s_surf_window = NULL;
     VkSurfaceKHR made = VK_NULL_HANDLE;
     bool created;
     if (s_surface_create_fault) {
         s_surface_create_fault = 0;
         created = SDL_SetError("surface creation failed (selftest fault)");
     } else {
-        created = SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, &made);
+        created = create_window_surface(&made);
     }
     if (!created) {
         if (window_surface_gone()) return 0;   /* gone again before it could be made */
@@ -2033,7 +2088,7 @@ int sdl3vk_init(const char *title) {
                 "sdl3vk: could not create the validation messenger\n");
     }
 
-    INIT_OK(SDL_Vulkan_CreateSurface(s_win, s_inst, NULL, &s_surf),
+    INIT_OK(create_window_surface(&s_surf),
             "sdl3vk: SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError());
 
     /* Physical device: among the first 16 the instance lists, those with a graphics queue that
@@ -2567,10 +2622,11 @@ static int screen_keyboard_shown(void) {
 }
 
 /* The editing keys the keyboard uses. Auto-repeat is kept for the movement and backspace
- * keys, as on a real keyboard. An unbound physical Enter types the highlighted key,
- * as Cross does; the system screen keyboard's Enter (Android's soft keyboard
- * sends its Enter or Done as SDLK_RETURN) is that keyboard's "finished", so it is DONE (#4003):
- * a touch-only player has no other way to answer, and the grid's own OK row is under it. */
+ * keys, as on a real keyboard. The text has no caret, so Delete is Backspace. The on-screen
+ * keyboard decides what a physical Enter does (osk_overlay.h); the system screen keyboard's Enter
+ * (Android's soft keyboard sends its Enter or Done as SDLK_RETURN) is that keyboard's "finished",
+ * so it is DONE (#4003): a touch-only player has no other way to answer, and the grid's own OK
+ * row is under it. */
 static int text_entry_key(SDL_Keycode k, int screen_keyboard, int *repeats) {
     *repeats = 0;
     switch (k) {
@@ -2578,7 +2634,10 @@ static int text_entry_key(SDL_Keycode k, int screen_keyboard, int *repeats) {
     case SDLK_DOWN:      *repeats = 1; return SDL3VK_KEY_DOWN;
     case SDLK_LEFT:      *repeats = 1; return SDL3VK_KEY_LEFT;
     case SDLK_RIGHT:     *repeats = 1; return SDL3VK_KEY_RIGHT;
-    case SDLK_BACKSPACE: *repeats = 1; return SDL3VK_KEY_BACKSPACE;
+    case SDLK_HOME:      return SDL3VK_KEY_HOME;
+    case SDLK_END:       return SDL3VK_KEY_END;
+    case SDLK_BACKSPACE:
+    case SDLK_DELETE:    *repeats = 1; return SDL3VK_KEY_BACKSPACE;
     case SDLK_RETURN:
     case SDLK_KP_ENTER:  return screen_keyboard ? SDL3VK_KEY_DONE : SDL3VK_KEY_ENTER;
     case SDLK_ESCAPE:    return SDL3VK_KEY_ESCAPE;
@@ -2634,14 +2693,14 @@ static uint32_t keyboard_button(SDL_Scancode sc) {
     return sdl3vk_map_key(prof, (int)sc);
 }
 
-/* Match the OSK's pad actions. A bound button with no OSK action still owns its key. */
+/* Match the OSK's pad actions. */
 static void queue_osk_buttons(uint32_t buttons, bool repeat) {
     static const struct { uint32_t bit; int key; bool repeats; } map[] = {
         { NK_PSP_BTN_UP_BIT,       SDL3VK_KEY_UP,     true },
         { NK_PSP_BTN_DOWN_BIT,     SDL3VK_KEY_DOWN,   true },
         { NK_PSP_BTN_LEFT_BIT,     SDL3VK_KEY_LEFT,   true },
         { NK_PSP_BTN_RIGHT_BIT,    SDL3VK_KEY_RIGHT,  true },
-        { NK_PSP_BTN_CROSS_BIT,    SDL3VK_KEY_ENTER,  false },
+        { NK_PSP_BTN_CROSS_BIT,    SDL3VK_KEY_SELECT, false },
         { NK_PSP_BTN_CIRCLE_BIT,   SDL3VK_KEY_ESCAPE, false },
         { NK_PSP_BTN_START_BIT,    SDL3VK_KEY_TAB,    false },
         { NK_PSP_BTN_LTRIGGER_BIT, SDL3VK_KEY_CASE,   false },
@@ -2653,66 +2712,85 @@ static void queue_osk_buttons(uint32_t buttons, bool repeat) {
     }
 }
 
-/* The character a bound key types under the current layout and modifiers, or 0 when it types
- * none or its text is not known. The keypad keys have keycodes of their own: its operators
- * type their sign; its digits and point type only with NumLock on, and with Shift held as well
- * the platform may turn them into the navigation keys, so their text is not known then. The
- * point is armed as '.', so a layout whose keypad point types ',' still types it. */
-static uint32_t osk_key_echo(const SDL_KeyboardEvent *key) {
-    const SDL_Keycode ch = SDL_GetKeyFromScancode(key->scancode, key->mod, false);
-    switch (ch) {
-    case SDLK_KP_DIVIDE:   return '/';
-    case SDLK_KP_MULTIPLY: return '*';
-    case SDLK_KP_MINUS:    return '-';
-    case SDLK_KP_PLUS:     return '+';
-    default: break;
-    }
-    if (ch >= SDLK_KP_1 && ch <= SDLK_KP_PERIOD) {
-        if ((key->mod & (SDL_KMOD_NUM | SDL_KMOD_SHIFT)) != SDL_KMOD_NUM) return 0;
-        return ch == SDLK_KP_PERIOD ? '.' : ch == SDLK_KP_0 ? '0' : '1' + (uint32_t)(ch - SDLK_KP_1);
-    }
-    return ch >= 0x20 && ch != 0x7F && ch <= 0x10FFFF ? ch : 0;
+/* Whether a key is one that types a letter, a digit or a sign, so that its text event says what it
+ * does. The writing block counts by its place: a dead key, and a key whose character needs AltGr,
+ * may have no printable key code. The keypad's digits and point type with Num Lock on; with Shift
+ * the platform decides (X11 swaps the two meanings), so they are left to their text then too. */
+static bool osk_key_types(const SDL_KeyboardEvent *key) {
+    const SDL_Scancode sc = key->scancode;
+    if (sc >= SDL_SCANCODE_KP_1 && sc <= SDL_SCANCODE_KP_PERIOD)
+        return (key->mod & (SDL_KMOD_NUM | SDL_KMOD_SHIFT)) != 0;
+    return (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_0) ||
+           (sc >= SDL_SCANCODE_SPACE && sc <= SDL_SCANCODE_SLASH) ||
+           (sc >= SDL_SCANCODE_KP_DIVIDE && sc <= SDL_SCANCODE_KP_PLUS) ||
+           sc == SDL_SCANCODE_NONUSBACKSLASH || sc == SDL_SCANCODE_INTERNATIONAL1 ||
+           sc == SDL_SCANCODE_INTERNATIONAL3 || sc == SDL_SCANCODE_KP_EQUALS ||
+           sc == SDL_SCANCODE_KP_COMMA ||
+           (key->key >= 0x20 && key->key != SDLK_DELETE && key->key <= 0x10FFFF);
+}
+
+/* The buttons a key that types nothing may press. Shift and the lock keys are pressed on the way
+ * to a character, and a keypad digit without Num Lock is easily meant as one: none of them ends
+ * the entry, and Shift or a lock adds no highlighted key to the name either. */
+static uint32_t osk_key_buttons(SDL_Scancode sc) {
+    uint32_t refused = 0;
+    if (sc == SDL_SCANCODE_LSHIFT || sc == SDL_SCANCODE_RSHIFT || sc == SDL_SCANCODE_CAPSLOCK ||
+        sc == SDL_SCANCODE_NUMLOCKCLEAR)
+        refused = NK_PSP_BTN_CIRCLE_BIT | NK_PSP_BTN_START_BIT | NK_PSP_BTN_CROSS_BIT;
+    else if (sc >= SDL_SCANCODE_KP_1 && sc <= SDL_SCANCODE_KP_PERIOD)
+        refused = NK_PSP_BTN_CIRCLE_BIT | NK_PSP_BTN_START_BIT;
+    return keyboard_button(sc) & ~refused;
 }
 
 /* Modifiers under which a key types or edits instead of acting (paste, AltGr, menu keys). */
 #define OSK_TYPING_MODS (SDL_KMOD_CTRL | SDL_KMOD_GUI | SDL_KMOD_ALT | SDL_KMOD_MODE)
 
-/* A bound key while the on-screen keyboard is open (#4234). A key a person pressed carries its
- * platform key code in raw (a Windows scan code, an X11 keycode, an Android keycode); a key SDL
- * makes up for a soft keyboard's character carries raw 0 (SDL_SendKeyboardUnicodeKey), and only
- * types. A pressed key acts on its key-down, and the character it types is dropped: every SDL
- * path sends that text before the key's key-up (WM_CHAR, X11_HandleKeyEvent,
- * SDLActivity.handleKeyEvent's commitText), however many polls later. So the drop waits for the
- * first text event, and ends at the key's key-up, the next key-down, a focus loss or a claim
- * change; a different character is never dropped. */
-static struct {
-    bool         armed;
-    SDL_Scancode scancode;
-    char         text[5];
-    SDL_WindowID window;
-} s_osk_drop;
+/* The keys that were down as the on-screen keyboard opened, each until it is let go or pressed
+ * anew: the press was the game's, so its auto-repeat neither types nor moves. Every SDL path sends
+ * a repeat's text after its key-down, on Android possibly some polls later; s_osk_held_text is set
+ * between the two. */
+static bool s_osk_held[NK_HOST_KEY_MOUSE_FIRST];
+static bool s_osk_held_text;
 
 static void osk_key_reset(void) {
-    s_osk_drop.armed = false;
+    memset(s_osk_held, 0, sizeof s_osk_held);
+    s_osk_held_text = false;
     s_text_composing = false;
 }
 
-static void osk_bound_key(const SDL_KeyboardEvent *key, uint32_t buttons) {
-    const uint32_t ch = osk_key_echo(key);
-    queue_osk_buttons(buttons, key->repeat);
-    s_osk_drop.armed = ch != 0;
-    if (!ch) return;
-    *SDL_UCS4ToUTF8(ch, s_osk_drop.text) = '\0';
-    s_osk_drop.scancode = key->scancode;
-    s_osk_drop.window = key->windowID;
+static void osk_hold_open_keys(void) {
+    int count = 0;
+    const bool *down = s_key_state_fn ? s_key_state_fn(&count) : SDL_GetKeyboardState(&count);
+    for (int i = 0; down && i < count && i < NK_HOST_KEY_MOUSE_FIRST; i++) s_osk_held[i] = down[i];
 }
 
-/* The first text after a pressed bound key: its own character is dropped, anything else types.
- * Returns 1 when the text was dropped. */
-static int osk_key_text(const SDL_TextInputEvent *t) {
-    if (!s_osk_drop.armed) return 0;
-    s_osk_drop.armed = false;
-    return s_osk_drop.window == t->windowID && strcmp(s_osk_drop.text, t->text) == 0;
+/* A key-down while the on-screen keyboard is open (#4234, #5932). A key that types is left to its
+ * text event, whatever button the profile gives it, so one press never both types and acts. The
+ * editing keys keep their meaning in every profile. Any other key presses its button. Returns true
+ * when the key is done with. */
+static bool osk_key_down(const SDL_KeyboardEvent *key) {
+    const int sc = (int)key->scancode;
+    int repeats;
+    s_osk_held_text = false;
+    if (sc >= 0 && sc < NK_HOST_KEY_MOUSE_FIRST && s_osk_held[sc]) {
+        if (key->repeat) {
+            s_osk_held_text = osk_key_types(key);
+            return true;
+        }
+        s_osk_held[sc] = false;
+    }
+    const int editing = text_entry_key(key->key, screen_keyboard_shown(), &repeats);
+    /* While an input method composes, Enter, Esc and Tab are the composition's: they do not end
+     * the entry. */
+    if (s_text_composing)
+        return editing == SDL3VK_KEY_ENTER || editing == SDL3VK_KEY_ESCAPE || editing == SDL3VK_KEY_TAB;
+    /* A key SDL makes up for a soft keyboard's character carries raw 0
+     * (SDL_SendKeyboardUnicodeKey); it types or edits, and presses nothing. */
+    if (editing != SDL3VK_KEY_NONE || key->raw == 0 || (key->mod & OSK_TYPING_MODS) || osk_key_types(key))
+        return false;
+    if (!keyboard_button(key->scancode)) return false;
+    queue_osk_buttons(osk_key_buttons(key->scancode), key->repeat);
+    return true;        /* a button the keyboard has no use for still owns its key */
 }
 
 static uint32_t gamepad_button(Uint8 button) {
@@ -2991,6 +3069,153 @@ static void touch_route(const SDL_TouchFingerEvent *t) {
     }
 }
 
+/* ---- a finger on a game's question or save list (#5933) ----------------------------------------
+ * On every platform with a touch screen, whatever the touch pad's setting. As in the launcher, a
+ * tap acts as the finger lifts from the thing it went down on, and one that slid off is no tap.
+ * Dragging a list longer than its page scrolls it. A mouse click is not taken here. */
+
+/* The last presented picture of a dialog. shown_ns is when things were first where they are now:
+ * a finger that went down earlier was aimed at something else, or was there before the question. */
+static struct {
+    DialogHitMap hits;
+    int width, height;            /* the image it was drawn on; width 0: no dialog on screen */
+    int window_w, window_h;       /* the window's pixels at that moment */
+    uint64_t generation;
+    uint64_t shown_ns;
+} s_dialog_shown;
+
+/* The one finger followed: a second one down meanwhile does nothing. */
+static struct {
+    int down, scrolling;
+    SDL_TouchID touch;
+    SDL_FingerID finger;
+    int target;                   /* DIALOG_TAP_*, NONE once it slid off or scrolls */
+    double y;                     /* where it went down, in image pixels */
+    int first, sent;              /* the list's top row then, and the last one asked for */
+    uint64_t question, generation;
+} s_dialog_finger;
+
+static void dialog_window_pixels(int *w, int *h) {
+    *w = *h = 0;
+    if (s_win) (void)SDL_GetWindowSizeInPixels(s_win, w, h);
+}
+
+static void dialog_finger_reset(void) { memset(&s_dialog_finger, 0, sizeof s_dialog_finger); }
+
+/* A picture was presented: what can be tapped on it, or an empty map for no dialog. */
+static void dialog_presented(const DialogHitMap *hits, int width, int height, uint64_t generation) {
+    int ww, wh;
+    if (!hits->question) {
+        s_dialog_shown.width = 0;
+        return;
+    }
+    dialog_window_pixels(&ww, &wh);
+    if (s_dialog_shown.width == width && s_dialog_shown.height == height &&
+        s_dialog_shown.window_w == ww && s_dialog_shown.window_h == wh &&
+        s_dialog_shown.generation == generation && !memcmp(&s_dialog_shown.hits, hits, sizeof *hits))
+        return;
+    s_dialog_shown.hits = *hits;
+    s_dialog_shown.width = width;
+    s_dialog_shown.height = height;
+    s_dialog_shown.window_w = ww;
+    s_dialog_shown.window_h = wh;
+    s_dialog_shown.generation = generation;
+    s_dialog_shown.shown_ns = SDL_GetTicksNS();
+}
+
+/* Whether that picture is what the window shows: not once the window was turned, resized or lost
+ * its surface, until the next present. */
+static int dialog_picture_current(void) {
+    int ww, wh;
+    if (!s_dialog_shown.width || s_dialog_shown.generation != s_swapchain_gen || s_surface_lost ||
+        s_swapchain_resize_pending) return 0;
+    dialog_window_pixels(&ww, &wh);
+    return ww == s_dialog_shown.window_w && wh == s_dialog_shown.window_h;
+}
+
+#ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+/* The middle of a target on the last presented picture, as SDL gives a finger there. */
+int sdl3vk_dialog_test_point(int target, float *x, float *y) {
+    const DialogHitMap *h = &s_dialog_shown.hits;
+    const int row = target - DIALOG_TAP_ROW - h->first;
+    if (!dialog_picture_current() || target < 0 || row >= SAVELIST_PAGE_ROWS) return 0;
+    const int *r = target < DIALOG_TAP_ROW ? h->button[target] : h->row[row < 0 ? 0 : row];
+    if (r[0] >= r[2] || (target >= DIALOG_TAP_ROW && row < 0)) return 0;
+    *x = (float)(r[0] + r[2]) / 2.0f / (float)s_dialog_shown.width;
+    *y = (float)(r[1] + r[3]) / 2.0f / (float)s_dialog_shown.height;
+    return 1;
+}
+#endif
+
+static void dialog_queue_push(int key, int value) {
+    if (s_key_count == KEY_QUEUE_CAP) return;
+    key_queue_push(key, (uint32_t)value);
+    s_key_queue[(s_key_head + s_key_count - 1) % KEY_QUEUE_CAP].field = s_dialog_finger.question;
+}
+
+/* The followed finger is now at (px, py): it slides off its target, or drags the list. */
+static void dialog_finger_moved(double px, double py) {
+    const DialogHitMap *h = &s_dialog_shown.hits;
+    const int last = h->rows - h->shown;                           /* the top row at the list's end */
+    const double pitch = h->row[1][1] - h->row[0][1];
+    if (s_dialog_finger.target != DIALOG_TAP_NONE &&
+        dialog_hit_target(h, px, py) != s_dialog_finger.target)
+        s_dialog_finger.target = DIALOG_TAP_NONE;
+    if (last <= 0 || pitch <= 0.0) return;
+    const double rows = (s_dialog_finger.y - py) / pitch;
+    if (!s_dialog_finger.scrolling && fabs(rows) < 0.5) return;    /* still a tap */
+    s_dialog_finger.scrolling = 1;
+    s_dialog_finger.target = DIALOG_TAP_NONE;
+    int first = s_dialog_finger.first + (int)lround(rows);
+    first = first < 0 ? 0 : first > last ? last : first;
+    if (first == s_dialog_finger.sent) return;
+    s_dialog_finger.sent = first;
+    dialog_queue_push(SDL3VK_KEY_DIALOG_SCROLL, first);
+}
+
+/* One finger event while a dialog has the input. */
+static void dialog_finger(const SDL_TouchFingerEvent *t) {
+    const DialogHitMap *h = &s_dialog_shown.hits;
+    const double px = (double)t->x * s_dialog_shown.width, py = (double)t->y * s_dialog_shown.height;
+    if (t->touchID == SDL_MOUSE_TOUCHID || t->touchID == SDL_PEN_TOUCHID) return;
+    const int followed = s_dialog_finger.down && s_dialog_finger.touch == t->touchID &&
+                         s_dialog_finger.finger == t->fingerID;
+    if (s_dialog_finger.down && !followed) return;
+    if (padscript_active() || t->type == SDL_EVENT_FINGER_CANCELED || !dialog_picture_current()) {
+        dialog_finger_reset();
+        return;
+    }
+    if (t->type == SDL_EVENT_FINGER_DOWN) {
+        dialog_finger_reset();
+        if (t->timestamp < s_dialog_shown.shown_ns) return;
+        const int target = dialog_hit_target(h, px, py);
+        /* Between two rows a finger taps nothing, but it can scroll. */
+        const int *top = h->row[0], *end = h->row[h->shown > 0 ? h->shown - 1 : 0];
+        const int on_list = h->rows > h->shown && px >= top[0] && px < top[2] &&
+                            py >= top[1] && py < end[3];
+        if (target == DIALOG_TAP_NONE && !on_list) return;
+        s_dialog_finger.down = 1;
+        s_dialog_finger.touch = t->touchID;
+        s_dialog_finger.finger = t->fingerID;
+        s_dialog_finger.target = target;
+        s_dialog_finger.y = py;
+        s_dialog_finger.first = s_dialog_finger.sent = h->first;
+        s_dialog_finger.question = h->question;
+        s_dialog_finger.generation = s_dialog_shown.generation;
+        return;
+    }
+    if (!followed) return;
+    if (s_dialog_finger.question != h->question || s_dialog_finger.generation != s_dialog_shown.generation) {
+        dialog_finger_reset();
+        return;
+    }
+    dialog_finger_moved(px, py);
+    if (t->type != SDL_EVENT_FINGER_UP) return;
+    if (s_dialog_finger.target != DIALOG_TAP_NONE)
+        dialog_queue_push(SDL3VK_KEY_DIALOG_TAP, s_dialog_finger.target);
+    dialog_finger_reset();
+}
+
 /* ---- a pump the window system holds (#4335) -------------------------------------------------
  * On Windows, moving or resizing the window, or holding its title bar, keeps the pumping thread in
  * the system's move/size loop until release, and the game's guest threads are fibers of that
@@ -3142,6 +3367,7 @@ static void poll_input_on_this_stack(void *arg) {
         case SDL_EVENT_DID_ENTER_BACKGROUND:
             s_keyboard.width = 0;
             nk_touch_controls_init(&s_touch);
+            dialog_finger_reset();
             if (!s_app_background) {
                 pause_request_latch(SDL3VK_PAUSE_REQUEST_BACKGROUND);
                 if (!s_claim_sink) nk_input_gate_claim(&s_gate);
@@ -3216,6 +3442,7 @@ static void poll_input_on_this_stack(void *arg) {
             s_keyboard.width = 0;
             aim_reset();
             nk_touch_controls_init(&s_touch);
+            dialog_finger_reset();
             s_mouse_held = 0;
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP: {
@@ -3238,20 +3465,7 @@ static void poll_input_on_this_stack(void *arg) {
         }
         switch (ev.type) {
         case SDL_EVENT_KEY_DOWN:
-            s_osk_drop.armed = false;
-            /* While an input method composes, every key is the composition's. A made-up key
-             * (raw 0) types, or edits as its key does. */
-            if (s_text_claim == SDL3VK_TEXT_OSK && !s_text_composing && ev.key.raw != 0) {
-                const bool soft_enter = (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER) &&
-                                        screen_keyboard_shown();
-                if (!soft_enter && !(ev.key.mod & OSK_TYPING_MODS)) {
-                    const uint32_t buttons = keyboard_button(ev.key.scancode);
-                    if (buttons) {
-                        osk_bound_key(&ev.key, buttons);
-                        break;
-                    }
-                }
-            }
+            if (s_text_claim == SDL3VK_TEXT_OSK && osk_key_down(&ev.key)) break;
             /* Esc and F1 ask for the pause and are consumed. While the on-screen keyboard is
              * open Esc cancels it instead; F1 still asks, and the scheduler refuses with the
              * keyboard reason. */
@@ -3286,14 +3500,19 @@ static void poll_input_on_this_stack(void *arg) {
             }
             break;
         case SDL_EVENT_KEY_UP:
-            /* The key's text would have come by now: a later one is not its. */
-            if (s_osk_drop.armed && ev.key.scancode == s_osk_drop.scancode) s_osk_drop.armed = false;
+            if ((int)ev.key.scancode >= 0 && (int)ev.key.scancode < NK_HOST_KEY_MOUSE_FIRST &&
+                s_osk_held[ev.key.scancode]) {
+                /* The key's text would have come by now: a later one is not its. */
+                s_osk_held[ev.key.scancode] = false;
+                s_osk_held_text = false;
+            }
             break;
         case SDL_EVENT_TEXT_EDITING:
             if (s_text_claim == SDL3VK_TEXT_OSK) s_text_composing = ev.edit.text && *ev.edit.text;
             break;
         case SDL_EVENT_TEXT_INPUT:
-            if (s_text_claim && !osk_key_text(&ev.text)) queue_text_utf8(ev.text.text);
+            if (s_text_claim && !s_osk_held_text) queue_text_utf8(ev.text.text);
+            s_osk_held_text = false;
             s_text_composing = false;
             break;
         case SDL_EVENT_MOUSE_MOTION:
@@ -3334,6 +3553,7 @@ static void poll_input_on_this_stack(void *arg) {
         case SDL_EVENT_FINGER_MOTION:
         case SDL_EVENT_FINGER_UP:
         case SDL_EVENT_FINGER_CANCELED:
+            if (s_text_claim == SDL3VK_TEXT_DIALOG) dialog_finger(&ev.tfinger);
             if (ev.type == SDL_EVENT_FINGER_DOWN && s_text_claim) {
                 if (ev.tfinger.touchID != SDL_MOUSE_TOUCHID && ev.tfinger.touchID != SDL_PEN_TOUCHID &&
                     !padscript_active()) {
@@ -3549,6 +3769,7 @@ uint32_t sdl3vk_consume_button_pulses(void) {
 }
 void sdl3vk_analog(uint8_t *lx, uint8_t *ly) { if (lx) *lx = s_lx; if (ly) *ly = s_ly; }
 int  sdl3vk_pad_present(void) { return s_pad_present; }
+uint32_t sdl3vk_pad_in_use(void) { return s_pad ? (uint32_t)SDL_GetGamepadID(s_pad) : 0u; }
 
 uint32_t sdl3vk_take_pad_pulses(void) {
     uint32_t pulses = s_pad_pulse;
@@ -3585,6 +3806,7 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
         s_claim_sink = sink;
         s_claim_user = user;
         nk_touch_controls_init(&s_touch);
+        dialog_finger_reset();
         s_buttons = 0;
         s_lx = 128; s_ly = 128;
         return;
@@ -3703,7 +3925,9 @@ void sdl3vk_set_text_claim(int mode) {
     int on = mode != SDL3VK_TEXT_NONE;
     s_keyboard.width = 0;
     s_text_claim = mode;
+    dialog_finger_reset();
     osk_key_reset();
+    if (mode == SDL3VK_TEXT_OSK) osk_hold_open_keys();
     if (on == was_on) return;     /* a dialog handing over to the keyboard keeps the claim */
     if (on) {
         s_key_head = 0;
@@ -4551,9 +4775,10 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
  * Frame rate. The window asked for none, so a 120 Hz panel ran a 60 Hz override and frames landed
  * on 16.7 ms steps. ANativeWindow_setFrameRate (Android 11, API 30) tells the system the rate the
  * title shows pictures at, with FIXED_SOURCE compatibility: ace_display_rate_hz of the Ace
- * detector's class (59.94 Hz when there is none, which is every title with Ace off). It is sent
- * again when the rate changes and when the window changes (the surface replacement of #360 gives
- * SDL a new ANativeWindow). SDL 3.4.22 has no call for it, so it is the NDK's, found at run time
+ * detector's class (59.94 Hz when there is none, which is every title with Ace off). It goes
+ * only to the window the live surface was made from, which that surface keeps alive
+ * (frame_rate_window, #5089), and is sent again when the rate changes and when a new surface
+ * replaces the old one (#360). SDL 3.4.22 has no call for it, so it is the NDK's, found at run time
  * because a title library links for API 29. A zero return means the system took the request, not that
  * the display switched: dumpsys shows the mode.
  *
@@ -4603,8 +4828,7 @@ static float android_title_rate_hz(void) {
 
 static void android_send_frame_rate(void) {
     float hz = android_title_rate_hz();
-    ANativeWindow *window = (ANativeWindow *)SDL_GetPointerProperty(
-        SDL_GetWindowProperties(s_win), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+    ANativeWindow *window = (ANativeWindow *)frame_rate_window();
     if (!window) return;
     if (window == s_adr.window && s_surface_gen == s_adr.surface_gen && hz == s_adr.hz) return;
     if (!s_adr.rate_tried) {
@@ -4691,6 +4915,7 @@ static void android_requests_reset(void) {}
 static int present_common(VkImage src, int srcw, int srch, const uint32_t *upload,
                           const OskHitMap *cpu_keyboard) {
     static OskHitMap ace_keyboard;
+    static DialogHitMap dialog_hits;
     const int movie = s_present_movie;   /* for this present only, whatever happens to it */
     s_present_movie = 0;
     if (s_renderer_terminal) {
@@ -4797,9 +5022,16 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             if (ar == VK_ERROR_DEVICE_LOST) s_renderer_terminal = 1;
             why = "swapchain acquire failed"; goto fail;
         }
-        if (s_swap_img_fence[idx] && s_swap_img_fence[idx] != f->fence) {
+        /* Under no-wait the image's last submission may still be pending, and the guest does not
+         * wait for it (#5228). Nothing of that submission is reused here: the command buffer and
+         * staging memory are the slot's, which is free. The image and its present semaphore are
+         * the swapchain image's, and the queue orders both: this submission runs once f->sem_acq
+         * signals, which the presentation engine does only after the image's last present, and so
+         * the submission that present waited for, has finished with them. */
+        const VkFence image_fence = present_image_claim(idx, f);
+        if (image_fence && !s_present_nowait) {
             uint64_t wait_started = sr_perf_now_ns();
-            VkResult iw = PSTEP_VK(PSTEP_IMAGE_WAIT, vkWaitForFences(s_dev, 1, &s_swap_img_fence[idx],
+            VkResult iw = PSTEP_VK(PSTEP_IMAGE_WAIT, vkWaitForFences(s_dev, 1, &image_fence,
                                                                      VK_TRUE, UINT64_MAX));
             if (wait_started) {
                 sr_perf_vulkan_wait(wait_started, 0);
@@ -4807,7 +5039,6 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             }
             if (iw != VK_SUCCESS) { why = "swapchain image fence wait failed"; goto fail_acquired; }
         }
-        s_swap_img_fence[idx] = f->fence;
 
         VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -4946,6 +5177,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         const uint64_t drawn_generation = s_swapchain_gen;
         OskHitMap *ace_hits = s_text_claim && !cpu_keyboard ? &ace_keyboard : NULL;
         if (ace_hits) memset(ace_hits, 0, sizeof *ace_hits);
+        memset(&dialog_hits, 0, sizeof dialog_hits);
         if (s_ui_pass) {
             Sdl3VkUiPass ui;
             ui.cmd = (void *)cmd;
@@ -4961,6 +5193,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
             ui.logic_slowed = slowed && !hud_drawn;
             ui.logic_rate = slow_rate;
             ui.keyboard_hits = ace_hits;
+            ui.dialog_hits = &dialog_hits;
             ui_ran = 1;
             slowed_shown = s_ui_pass(&ui) && ui.logic_slowed;
         }
@@ -5135,6 +5368,7 @@ static int present_common(VkImage src, int srcw, int srch, const uint32_t *uploa
         }
 
         if (!presented) { why = disp_why; goto fail; }
+        dialog_presented(&dialog_hits, dw, dh, drawn_generation);
         if (s_text_claim && s_text_area_y1 > s_text_area_y0 &&
             drawn_generation == s_swapchain_gen && s_swap && !s_surface_lost) {
             s_keyboard.hits = cpu_keyboard ? *cpu_keyboard : ace_keyboard;
@@ -5705,10 +5939,9 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
     /* From here to the submit a failure leaves the image acquired and f->sem_acq to be
      * signalled, as in present_common: the renderer is terminal (#1377). */
     const char *fail_why = NULL;
-    if (s_swap_img_fence[idx] && s_swap_img_fence[idx] != f->fence &&
-        vkWaitForFences(s_dev, 1, &s_swap_img_fence[idx], VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+    const VkFence image_fence = present_image_claim(idx, f);
+    if (image_fence && vkWaitForFences(s_dev, 1, &image_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
         fail_why = "swapchain image fence wait failed";
-    s_swap_img_fence[idx] = f->fence;
 
     VkCommandBuffer cmd = f->cmd;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -6279,10 +6512,9 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
         return -1;
     }
     const char *fail_why = NULL;
-    if (s_swap_img_fence[idx] && s_swap_img_fence[idx] != f->fence &&
-        vkWaitForFences(s_dev, 1, &s_swap_img_fence[idx], VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+    const VkFence image_fence = present_image_claim(idx, f);
+    if (image_fence && vkWaitForFences(s_dev, 1, &image_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
         fail_why = "swapchain image fence wait failed";
-    s_swap_img_fence[idx] = f->fence;
 
     VkCommandBuffer cmd = f->cmd;
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -6489,6 +6721,7 @@ static void shutdown_on_this_stack(void *unused) {
     s_interlock_asked = false;
     if (s_surf)        vkDestroySurfaceKHR(s_inst, s_surf, NULL);
     s_surf = VK_NULL_HANDLE;
+    s_surf_window = NULL;
     if (s_validation_msgr && s_validation_destroy) {
         s_validation_destroy(s_inst, s_validation_msgr, NULL);
         s_validation_msgr = VK_NULL_HANDLE;

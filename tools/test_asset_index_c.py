@@ -49,9 +49,34 @@ def synthetic_pe(marker: str) -> bytes:
     return bytes(image) + marker.encode("ascii")
 
 CAPTION_HARNESS = r'''
+#include <stdlib.h>
+/* recomp.h's free of the title it read: the bytes are spoiled, so a use after it shows. */
+void title_free(void *value);
+#define free(value) title_free(value)
 #include "recomp.h"
+#undef free
 #include <string.h>
+#include <wchar.h>
 static int fails;
+/* hle.c's reader, answering `env_value` for SR_GAME_TITLE alone. */
+static const char *env_value;
+static char env_bytes[64];
+static int env_reads, env_frees;
+int sr_utf8_env_alloc(const wchar_t *name, char **value_out, int *present_out) {
+    *present_out = env_value && wcscmp(name, L"SR_GAME_TITLE") == 0;
+    *value_out = *present_out ? strcpy(env_bytes, env_value) : NULL;
+    env_reads += *present_out;
+    return 1;
+}
+void title_free(void *value) {
+    if (value == env_bytes) { memset(env_bytes, '!', sizeof env_bytes - 1); env_frees++; }
+}
+#define EXPECT_ENV(value, want) do { char o[SR_WINDOW_TITLE_GAME_MAX + 1]; env_value = value; \
+    size_t n = sr_window_title_from_env(o, sizeof o); \
+    if (strcmp(o, want) || n != strlen(want)) { printf("FAIL env %s -> [%s]\n", #value, o); fails++; } } while (0)
+#define MONSTER_HUNTER \
+    "\xe3\x83\xa2\xe3\x83\xb3\xe3\x82\xb9\xe3\x82\xbf\xe3\x83\xbc\xe3\x83\x8f\xe3\x83\xb3" \
+    "\xe3\x82\xbf\xe3\x83\xbc\xe3\x83\x9d\xe3\x83\xbc\xe3\x82\xbf\xe3\x83\x96\xe3\x83\xab"
 #define EXPECT(raw, want) do { char o[SR_WINDOW_TITLE_CAP]; sr_window_title_format(raw, o, sizeof o); \
     if (strcmp(o, want)) { printf("FAIL %s -> [%s]\n", #raw, o); fails++; } } while (0)
 int main(void) {
@@ -62,6 +87,12 @@ int main(void) {
     EXPECT("\x01\x1b[31m\x7f", "Nakagawa Recomp - [31m");
     EXPECT("  A \n\t B  ", "Nakagawa Recomp - A B");
     EXPECT("caf\xc3\xa9 \xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0", "Nakagawa Recomp - caf\xc3\xa9 \xe3\x82\xb2\xe3\x83\xbc\xe3\x83\xa0");
+    /* #5636: the two titles the report names, whole */
+    EXPECT("Ast\xc3\xa9rix & Ob\xc3\xa9lix XXL 2", "Nakagawa Recomp - Ast\xc3\xa9rix & Ob\xc3\xa9lix XXL 2");
+    EXPECT(MONSTER_HUNTER " 3rd", "Nakagawa Recomp - " MONSTER_HUNTER " 3rd");
+    EXPECT("Ast\xc3", "Nakagawa Recomp - Ast");               /* cut in the middle of a letter */
+    EXPECT("Ast\xc3 2", "Nakagawa Recomp - Ast 2");
+    EXPECT("\xe3\x83\xa2\xe3\x83", "Nakagawa Recomp - \xe3\x83\xa2");
     EXPECT("bad\xff\xfe" "ok", "Nakagawa Recomp - badok");
     EXPECT("a\xc0\xaf" "b", "Nakagawa Recomp - ab");           /* overlong */
     EXPECT("a\xed\xa0\x80" "b", "Nakagawa Recomp - ab");       /* surrogate */
@@ -74,6 +105,12 @@ int main(void) {
     for (int i = 0; i < 60; i++) memcpy(big + i * 3, "\xe3\x82\xb2", 3);
     sr_window_title_format(big, o, sizeof o);
     if (sr_window_title_utf8_len((const unsigned char *)o + strlen(o) - 3) != 3) { puts("FAIL split"); fails++; }
+    EXPECT_ENV("Ast\xc3\xa9rix", "Ast\xc3\xa9rix");
+    EXPECT_ENV("  A\n B", "A B");
+    EXPECT_ENV(NULL, "");
+    if (env_reads != 2 || env_frees != 2) {
+        printf("FAIL %d title(s) read, %d freed\n", env_reads, env_frees); fails++;
+    }
     char tiny[8]; sr_window_title_format("abc", tiny, sizeof tiny);
     if (strcmp(tiny, "Nakagaw")) { puts("FAIL tiny"); fails++; }
     return fails;
@@ -363,6 +400,11 @@ class TestProjectFontAssetCopy(unittest.TestCase):
                 {name: (runtime / name).read_bytes() for name in self.OUTPUTS},
                 expected,
             )
+
+    def test_the_script_stages_exactly_the_outputs(self):
+        script = (ROOT / "tools" / "copy_build_assets.ps1").read_text(encoding="utf-8")
+        self.assertEqual(sorted(re.findall(r"'(nk\w+(?:\.pgf|\.json|-OFL\.txt))'", script)),
+                         sorted(self.OUTPUTS))
 
     def test_explicit_msys_path_supplies_sdl3_when_gcc_is_not_on_path(self):
         with tempfile.TemporaryDirectory(prefix="project-font-msys-path-") as tmp:
@@ -748,6 +790,69 @@ class TestProjectFontAssetCopy(unittest.TestCase):
                       "a non-terminal observation fails closed with one bounded diagnostic")
 
 
+class TestPosixAssetCopyStep(unittest.TestCase):
+    """The ``compile`` recipe's own copy step (ASSET_COPY_STEP), as Make expands it.
+
+    ``OS=`` clears Windows' own variable, so the Makefile derives a POSIX build on every host.
+    """
+
+    MAKE = shutil.which("mingw32-make") or shutil.which("make")
+    OUTPUTS = TestProjectFontAssetCopy.OUTPUTS
+
+    def setUp(self) -> None:
+        if not self.MAKE:
+            self.skipTest("GNU Make is required")
+        folder = tempfile.TemporaryDirectory(prefix="project-font-posix-")
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.build = self.root / "title"
+
+    def _make(self, recipe: str, *variables: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(self.MAKE), "--no-print-directory", "NK_INFO_ONLY=1", "GAME_NAME=probe",
+             f"PYTHON={Path(sys.executable).as_posix()}", f"BUILD_ROOT={self.root.as_posix()}",
+             f"BUILD_DIR={self.build.as_posix()}", *variables,
+             "--eval", f"nkprobe: ; {recipe}", "nkprobe"],
+            cwd=ROOT, capture_output=True, text=True, check=False)
+
+    def _step(self, *variables: str) -> str:
+        result = self._make("$(info STEP=[$(ASSET_COPY_STEP)])@echo done", *variables)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        match = re.search(r"STEP=\[(.*)\]", result.stdout)
+        assert match is not None, result.stdout
+        return match.group(1)
+
+    def test_a_posix_build_copies_the_files_the_windows_step_copies(self):
+        generated = (self.root / "project-font").as_posix()
+        step = self._step("OS=", "HOST_KIND=Linux")
+        self.assertEqual(sorted(re.findall(rf'"{re.escape(generated)}/([^"]+)"', step)),
+                         sorted(self.OUTPUTS))
+        self.assertTrue(step.endswith(f'"{self.build.as_posix()}/font/"'), step)
+
+    def test_an_android_build_copies_nothing(self):
+        # The APK unpacks its own copy of the fonts (android/app/build.gradle.kts).
+        self.assertEqual(self._step("NK_TARGET=android"), "")
+
+    @unittest.skipIf(os.name == "nt", "the POSIX step runs in a POSIX shell")
+    def test_the_step_fills_font_beside_the_executable_or_fails_the_build(self):
+        generated = self.root / "project-font"
+        generated.mkdir()
+        self.build.mkdir()
+        for name in self.OUTPUTS:
+            (generated / name).write_bytes(f"synthetic project asset: {name}\n".encode("ascii"))
+        for run in ("first build", "rebuild"):
+            with self.subTest(run=run):
+                result = self._make("$(ASSET_COPY_STEP)")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(
+                    {path.name: path.read_bytes() for path in (self.build / "font").iterdir()},
+                    {name: (generated / name).read_bytes() for name in self.OUTPUTS})
+        (generated / "nkkr.pgf").unlink()
+        result = self._make("$(ASSET_COPY_STEP)")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("nkkr.pgf", result.stderr)
+
+
 class TestHleFontSpecTable(unittest.TestCase):
     """The sceFont shim keeps no font table of its own: it reads the measured slots and served headers."""
 
@@ -777,8 +882,13 @@ class TestHleFontSpecTable(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_window_caption_wiring(self):
-        driver = (ROOT / "src" / "rt" / "driver.c").read_text(encoding="utf-8")
-        self.assertIn('getenv("SR_GAME_TITLE")', driver)
+        """The launcher hands the title over as Unicode. The narrow getenv would give the PC's code
+        page on Windows, whose bytes the sanitiser drops, so the caption and the pause menu both
+        take sr_window_title_from_env's UTF-8 value (#5636; test_env_registry refuses a narrow read
+        anywhere in the runtime, and test_native_driver_hardening checks the caption gui_init gets)."""
+        gui = (ROOT / "src" / "rt" / "gui.c").read_text(encoding="utf-8")
+        self.assertRegex(gui, r"\(void\)sr_window_title_from_env\(game_title, sizeof\(game_title\)\);\s+"
+                              r"model\.title_name = game_title;")
         launch = (ROOT / "src" / "core" / "nk_launch.c").read_text(encoding="utf-8")
         self.assertIn('"SR_GAME_TITLE=%s", session->game_title', launch)
         self.assertIn('"%s", game->title_name', launch)

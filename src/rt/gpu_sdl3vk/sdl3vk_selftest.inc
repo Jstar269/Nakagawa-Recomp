@@ -658,7 +658,8 @@ int sdl3vk_input_profile_selftest(void) {
             }
             char from[64], to[64];
             if (i == 0) {
-                snprintf(from, sizeof from, "\"schema_version\": %d,", NK_INPUT_PROFILE_SCHEMA_VERSION);
+                snprintf(from, sizeof from, "\"schema_version\": %d,",
+                         NK_INPUT_PROFILE_MOUSE_BUTTONS_SCHEMA_VERSION);
                 snprintf(to, sizeof to, "\"schema_version\": 999,");
             } else {
                 snprintf(from, sizeof from, "\"deadzone_inner\": %d,", kRefused[i].deadzone);
@@ -1325,6 +1326,36 @@ int sdl3vk_pause_input_selftest(void) {
         bg.common.timestamp = 0;
     }
 
+    /* #5007: a read with room for fewer periods than are waiting keeps the rest, in order, for the
+     * next read; a read with room for more writes only the periods it reports, and the entries
+     * past them stay as they were. */
+    {
+        const uint64_t base = SDL_GetTicksNS(), ms = 1000000ull;
+        for (unsigned i = 0; i < 3u; i++) {
+            bg.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+            bg.common.timestamp = base + (2u * i + 1u) * ms;
+            PAUSE_CHECK(SDL_PushEvent(&bg), "could not queue background %u", i);
+            bg.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+            bg.common.timestamp = base + (2u * i + 2u) * ms;
+            PAUSE_CHECK(SDL_PushEvent(&bg), "could not queue foreground %u", i);
+        }
+        (void)pause_test_sample();
+        SrAwayPeriod first[2], rest[4];
+        for (unsigned i = 0; i < 4u; i++) rest[i] = (SrAwayPeriod){UINT64_MAX, UINT64_MAX};
+        const unsigned took = pause_test_take_periods(first, 2u);
+        const unsigned kept = pause_test_take_periods(rest, 4u);
+        PAUSE_CHECK(took == 2u && first[0].start_ns == base + 1u * ms && first[0].end_ns == base + 2u * ms &&
+                    first[1].start_ns == base + 3u * ms && first[1].end_ns == base + 4u * ms,
+                    "a read with room for two of three periods took %u, or not the first two", took);
+        PAUSE_CHECK(kept == 1u && rest[0].start_ns == base + 5u * ms && rest[0].end_ns == base + 6u * ms,
+                    "the next read did not get the third period a short read left (%u)", kept);
+        PAUSE_CHECK(rest[1].start_ns == UINT64_MAX && rest[1].end_ns == UINT64_MAX &&
+                    rest[3].start_ns == UINT64_MAX && rest[3].end_ns == UINT64_MAX,
+                    "a read with room for four wrote past the one period it reported");
+        PAUSE_CHECK(pause_test_take_periods(NULL, 0) == 0, "a period was reported twice");
+        bg.common.timestamp = 0;
+    }
+
     /* Home under a menu has no request edge. Back while away must neither
      * resume it nor reach the game, even during the return transition. */
     sdl3vk_set_input_claim(pause_test_sink, &sink);
@@ -1974,8 +2005,8 @@ static int sdl3vk_text_keys_selftest(void) {
     tkey_set(SDL_SCANCODE_RETURN, false);
     (void)mbtn_test_sample(&lx, &ly);
 
-    /* Real event pairs, through poll_input, with the OSK owning the keyboard. ENTER is
-     * the queue action the GUI dispatches as selecting the highlighted cell. */
+    /* Real event pairs, through poll_input, with the OSK owning the keyboard. A letter set to
+     * Cross types once per press and once per auto-repeat, and selects nothing (#5932). */
     sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
     for (int remap = 0; remap <= 1; remap++) {
         if (remap) s_input_profile.psp_keys[NK_PSP_BTN_CROSS].primary = SDL_SCANCODE_V;
@@ -1988,25 +2019,26 @@ static int sdl3vk_text_keys_selftest(void) {
         seen = mbtn_test_sample(&lx, &ly);
         int n = sdl3vk_take_key_events(kev, 8);
         TKEY_CHECK(seen == 0, "%s Cross reached the guest (0x%x)", letter, seen);
-        TKEY_CHECK(n == 1 && kev[0].key == SDL3VK_KEY_ENTER,
-                   "%s Cross: expected one select and no text, got %d event(s), first %d",
+        TKEY_CHECK(n == 1 && kev[0].key == SDL3VK_KEY_TEXT && kev[0].codepoint == (uint32_t)letter[0],
+                   "%s Cross: expected its letter and no select, got %d event(s), first %d",
                    letter, n, n > 0 ? kev[0].key : -1);
 
         tkey_event(sc, key, SDL_KMOD_LSHIFT, true, true);
         tkey_text(remap ? "V" : "X");
         seen = mbtn_test_sample(&lx, &ly);
         n = sdl3vk_take_key_events(kev, 8);
-        TKEY_CHECK(seen == 0 && n == 0, "%s Cross repeat: guest=0x%x, queued %d event(s)",
+        TKEY_CHECK(seen == 0 && n == 1 && kev[0].key == SDL3VK_KEY_TEXT &&
+                       kev[0].codepoint == (remap ? 'V' : 'X'), "%s Cross repeat: guest=0x%x, queued %d event(s)",
                    letter, seen, n);
         tkey_event(sc, key, SDL_KMOD_NONE, false, false);
     }
     {
         static const struct { SDL_Scancode sc; SDL_Keycode key; const char *text; int want; } pad[] = {
-            { SDL_SCANCODE_Q,      SDLK_Q,      "q", SDL3VK_KEY_CASE },
-            { SDL_SCANCODE_Z,      SDLK_Z,      "z", SDL3VK_KEY_ESCAPE },
-            { SDL_SCANCODE_RETURN, SDLK_RETURN, NULL, SDL3VK_KEY_TAB },
+            { SDL_SCANCODE_Q,      SDLK_Q,      "q", SDL3VK_KEY_TEXT },
+            { SDL_SCANCODE_Z,      SDLK_Z,      "z", SDL3VK_KEY_TEXT },
+            { SDL_SCANCODE_RETURN, SDLK_RETURN, NULL, SDL3VK_KEY_ENTER },
             { SDL_SCANCODE_UP,     SDLK_UP,     NULL, SDL3VK_KEY_UP },
-            { SDL_SCANCODE_A,      SDLK_A,      "a", SDL3VK_KEY_NONE },  /* Square has no OSK action */
+            { SDL_SCANCODE_A,      SDLK_A,      "a", SDL3VK_KEY_TEXT },
         };
         for (size_t i = 0; i < sizeof pad / sizeof pad[0]; i++) {
             Sdl3VkKeyEvent kev[8];
@@ -2015,7 +2047,7 @@ static int sdl3vk_text_keys_selftest(void) {
             tkey_event(pad[i].sc, pad[i].key, SDL_KMOD_NONE, false, false);
             seen = mbtn_test_sample(&lx, &ly);
             const int n = sdl3vk_take_key_events(kev, 8);
-            TKEY_CHECK(seen == 0 && (pad[i].want ? n == 1 && kev[0].key == pad[i].want : n == 0),
+            TKEY_CHECK(seen == 0 && n == 1 && kev[0].key == pad[i].want,
                        "bound key %d: guest=0x%x, queued %d event(s), first %d, expected %d",
                        pad[i].sc, seen, n, n > 0 ? kev[0].key : -1, pad[i].want);
         }
@@ -2052,7 +2084,7 @@ static int sdl3vk_text_keys_selftest(void) {
     nk_input_profile_init_default(&s_input_profile);
     {
         const SDL_Keymod sh = SDL_KMOD_LSHIFT;
-        const TkeyWant select[] = { { SDL3VK_KEY_ENTER, 0 } };
+        const TkeyWant typed_x[] = { { SDL3VK_KEY_TEXT, 'x' } };
         /* Android soft keyboard: SDLInputConnection.updateText sends each ASCII character as a
          * made-up key-down and key-up (SDL_SendKeyboardUnicodeKey, raw 0; Shift around a
          * capital), then the whole string as one text (nativeCommitText). One commit "zx",
@@ -2108,7 +2140,7 @@ static int sdl3vk_text_keys_selftest(void) {
         tkey_text("x");
         tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 0x2D);
         (void)mbtn_test_sample(&lx, &ly);
-        TKEY_CHECK(tkey_queued("windows (key-down, text, key-up)", select, 1), "see above");
+        TKEY_CHECK(tkey_queued("windows (key-down, text, key-up)", typed_x, 1), "see above");
         /* X11 without an input method: one X11_HandleKeyEvent sends the key-down (raw: the X
          * keycode) and its text; the key-up comes later. */
         tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false, 53);
@@ -2116,13 +2148,12 @@ static int sdl3vk_text_keys_selftest(void) {
         (void)mbtn_test_sample(&lx, &ly);
         tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 53);
         (void)mbtn_test_sample(&lx, &ly);
-        TKEY_CHECK(tkey_queued("x11 without an input method (key-down and text, key-up later)", select, 1),
+        TKEY_CHECK(tkey_queued("x11 without an input method (key-down and text, key-up later)", typed_x, 1),
                    "see above");
         /* X11 with an input method: a key it takes sends no key-down (X11_XFilterEvent); its
          * commit comes as text alone, which types. */
         tkey_text("x");
         (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant typed_x[] = { { SDL3VK_KEY_TEXT, 'x' } };
         TKEY_CHECK(tkey_queued("x11 with an input method (text alone)", typed_x, 1), "see above");
 
         /* Android hardware keyboard: SDLActivity.handleKeyEvent sends the key-down (raw: the
@@ -2136,50 +2167,36 @@ static int sdl3vk_text_keys_selftest(void) {
             tkey_text("x");
             tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 52);
             seen = mbtn_test_sample(&lx, &ly);
-            TKEY_CHECK(tkey_queued(seq, select, 1) && seen == 0, "%s: guest 0x%x", seq, seen);
+            TKEY_CHECK(tkey_queued(seq, typed_x, 1) && seen == 0, "%s: guest 0x%x", seq, seen);
         }
 
-        /* The drop's bounds: a different character after the key types; a text after its key-up
-         * types; the same character committed later with no key types. */
-        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false, 52);
-        tkey_text("y");
-        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 52);
-        tkey_text("x");
-        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false, 52);
-        tkey_raw_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false, 52);
-        tkey_text("x");
-        (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant bounds[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, 'y' }, { SDL3VK_KEY_TEXT, 'x' },
-                                    { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, 'x' } };
-        TKEY_CHECK(tkey_queued("drop bounds (other character; text after the key-up)", bounds, 5), "see above");
-
-        /* A dead key bound in the profile (here the grave key as Cross): it acts on its
-         * key-down; the character it composes with the next key types. */
+        /* A dead key bound in the profile (here the grave key as Cross) presses nothing;
+         * the character it composes with the next key types. Some platforms give it no key code. */
         s_input_profile.psp_keys[NK_PSP_BTN_CROSS].secondary = SDL_SCANCODE_GRAVE;
-        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, true, false, 0x29);
-        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, false, false, 0x29);
+        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_UNKNOWN, SDL_KMOD_NONE, true, false, 0x29);
+        tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_UNKNOWN, SDL_KMOD_NONE, false, false, 0x29);
         tkey_raw_event(SDL_SCANCODE_E, SDLK_E, SDL_KMOD_NONE, true, false, 0x12);
         tkey_text("\xC3\xA8");
         tkey_raw_event(SDL_SCANCODE_E, SDLK_E, SDL_KMOD_NONE, false, false, 0x12);
         (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant dead[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, 0xE8u } };
-        TKEY_CHECK(tkey_queued("dead key bound (key-down, key-up, no text)", dead, 2), "see above");
-        /* The same dead key held while the next key composes the accent alone (space): that
-         * key's key-down ends the drop, so its "`" types. */
+        const TkeyWant dead[] = { { SDL3VK_KEY_TEXT, 0xE8u } };
+        TKEY_CHECK(tkey_queued("dead key bound (key-down, key-up, no text)", dead, 1), "see above");
+        /* The same dead key held while the next key composes the accent alone (space). */
         tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, true, false, 0x29);
         tkey_raw_event(SDL_SCANCODE_SPACE, SDLK_SPACE, SDL_KMOD_NONE, true, false, 0x39);
         tkey_text("`");
         tkey_raw_event(SDL_SCANCODE_SPACE, SDLK_SPACE, SDL_KMOD_NONE, false, false, 0x39);
         tkey_raw_event(SDL_SCANCODE_GRAVE, SDLK_GRAVE, SDL_KMOD_NONE, false, false, 0x29);
         (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant dead_held[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, '`' } };
-        TKEY_CHECK(tkey_queued("dead key bound and held (key-down, next key's key-down, text)", dead_held, 2),
+        const TkeyWant dead_held[] = { { SDL3VK_KEY_TEXT, '`' } };
+        TKEY_CHECK(tkey_queued("dead key bound and held (key-down, next key's key-down, text)", dead_held, 1),
                    "see above");
         nk_input_profile_init_default(&s_input_profile);
 
         /* A profile binding keypad 2 as Cross (raw: the Windows scan code 0x50). With NumLock on
          * the platform types "2" (WM_CHAR, XLookupString, commitText), 0, 1 or 3 polls after the
-         * key-down: it selects and the 2 is not typed. */
+         * key-down: it types and selects nothing. */
+        const TkeyWant kp_two[] = { { SDL3VK_KEY_TEXT, '2' } };
         s_input_profile.psp_keys[NK_PSP_BTN_CROSS].secondary = SDL_SCANCODE_KP_2;
         for (int gap = 0; gap <= 3; gap += gap ? 2 : 1) {
             char seq[80];
@@ -2189,15 +2206,15 @@ static int sdl3vk_text_keys_selftest(void) {
             tkey_text("2");
             tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NUM, false, false, 0x50);
             (void)mbtn_test_sample(&lx, &ly);
-            TKEY_CHECK(tkey_queued(seq, select, 1), "see above");
+            TKEY_CHECK(tkey_queued(seq, kp_two, 1), "see above");
         }
-        /* NumLock off: keypad 2 is Down and types nothing, so nothing is armed, and a 2 that
+        /* NumLock off: keypad 2 types nothing, so it keeps its button, and a 2 that
          * then arrives (an input method's commit, before the key is let go) types. */
         tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NONE, true, false, 0x50);
         tkey_text("2");
         tkey_raw_event(SDL_SCANCODE_KP_2, SDLK_KP_2, SDL_KMOD_NONE, false, false, 0x50);
         (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant kp_off[] = { { SDL3VK_KEY_ENTER, 0 }, { SDL3VK_KEY_TEXT, '2' } };
+        const TkeyWant kp_off[] = { { SDL3VK_KEY_SELECT, 0 }, { SDL3VK_KEY_TEXT, '2' } };
         TKEY_CHECK(tkey_queued("keypad 2 bound, NumLock off (acts, a later 2 types)", kp_off, 2), "see above");
         /* An unbound keypad digit still types. */
         tkey_raw_event(SDL_SCANCODE_KP_5, SDLK_KP_5, SDL_KMOD_NUM, true, false, 0x4C);
@@ -2208,7 +2225,7 @@ static int sdl3vk_text_keys_selftest(void) {
         TKEY_CHECK(tkey_queued("keypad 5 unbound, NumLock on (types)", kp_unbound, 1), "see above");
 
         /* The keypad operators type their signs with or without NumLock. A Cross binding
-         * selects the highlighted cell once without typing the sign, even across polls. */
+         * types the sign once and selects nothing, even across polls. */
         static const struct { SDL_Scancode sc; SDL_Keycode key; const char *text; } kp_ops[] = {
             { SDL_SCANCODE_KP_DIVIDE,   SDLK_KP_DIVIDE,   "/" },
             { SDL_SCANCODE_KP_MULTIPLY, SDLK_KP_MULTIPLY, "*" },
@@ -2228,14 +2245,165 @@ static int sdl3vk_text_keys_selftest(void) {
                     tkey_text(kp_ops[op].text);
                     tkey_event(kp_ops[op].sc, kp_ops[op].key, mod, false, false);
                     (void)mbtn_test_sample(&lx, &ly);
-                    TKEY_CHECK(tkey_queued(seq, select, 1), "see above");
+                    const TkeyWant sign[] = { { SDL3VK_KEY_TEXT, (uint32_t)kp_ops[op].text[0] } };
+                    TKEY_CHECK(tkey_queued(seq, sign, 1), "see above");
                 }
             }
         }
         nk_input_profile_init_default(&s_input_profile);
 
-        /* A Windows input method composing: the editing keys still edit and a bound key does
-         * not act. (X11's XIM sends no key-down for a key it takes.) */
+        /* A whole name, Shift and Space included, types as it is spelled under the standard
+         * controls, and under a profile that sets its letters, Space and both Shift keys to the
+         * buttons that would select, cancel and finish (#5932). */
+        for (int profile = 0; profile <= 1; profile++) {
+            static const struct { SDL_Scancode sc; SDL_Keycode key; const char *text; } name[] = {
+                { SDL_SCANCODE_Z, SDLK_Z, "Z" }, { SDL_SCANCODE_A, SDLK_A, "a" },
+                { SDL_SCANCODE_X, SDLK_X, "x" }, { SDL_SCANCODE_SPACE, SDLK_SPACE, " " },
+                { SDL_SCANCODE_W, SDLK_W, "w" }, { SDL_SCANCODE_A, SDLK_A, "a" },
+                { SDL_SCANCODE_S, SDLK_S, "s" },
+            };
+            TkeyWant want[7];
+            if (profile) {
+                s_input_profile.psp_keys[NK_PSP_BTN_CROSS].primary = SDL_SCANCODE_A;
+                s_input_profile.psp_keys[NK_PSP_BTN_CROSS].secondary = SDL_SCANCODE_RSHIFT;
+                s_input_profile.psp_keys[NK_PSP_BTN_CIRCLE].primary = SDL_SCANCODE_LSHIFT;
+                s_input_profile.psp_keys[NK_PSP_BTN_CIRCLE].secondary = SDL_SCANCODE_S;
+                s_input_profile.psp_keys[NK_PSP_BTN_START].primary = SDL_SCANCODE_SPACE;
+                s_input_profile.psp_keys[NK_PSP_BTN_START].secondary = SDL_SCANCODE_CAPSLOCK;
+            }
+            for (size_t i = 0; i < 7; i++) {
+                const SDL_Keymod mod = i == 0 ? sh : SDL_KMOD_NONE;
+                if (i == 0) {
+                    tkey_event(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, sh, true, false);
+                    tkey_event(SDL_SCANCODE_RSHIFT, SDLK_RSHIFT, SDL_KMOD_SHIFT, true, false);
+                    tkey_event(SDL_SCANCODE_CAPSLOCK, SDLK_CAPSLOCK, SDL_KMOD_SHIFT, true, false);
+                }
+                tkey_event(name[i].sc, name[i].key, mod, true, false);
+                tkey_text(name[i].text);
+                tkey_event(name[i].sc, name[i].key, mod, false, false);
+                if (i == 0) {
+                    tkey_event(SDL_SCANCODE_CAPSLOCK, SDLK_CAPSLOCK, SDL_KMOD_SHIFT, false, false);
+                    tkey_event(SDL_SCANCODE_RSHIFT, SDLK_RSHIFT, sh, false, false);
+                    tkey_event(SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL_KMOD_NONE, false, false);
+                }
+                want[i] = (TkeyWant){ SDL3VK_KEY_TEXT, (uint32_t)name[i].text[0] };
+            }
+            seen = mbtn_test_sample(&lx, &ly);
+            TKEY_CHECK(tkey_queued(profile ? "Zax was, other controls" : "Zax was, standard controls", want, 7) &&
+                           seen == 0, "the name did not type as spelled (guest 0x%x)", seen);
+            nk_input_profile_init_default(&s_input_profile);
+        }
+
+        /* The editing keys keep their meaning whatever button they are set to. */
+        {
+            static const struct { SDL_Scancode sc; SDL_Keycode key; int want; } edits[] = {
+                { SDL_SCANCODE_UP, SDLK_UP, SDL3VK_KEY_UP },
+                { SDL_SCANCODE_DOWN, SDLK_DOWN, SDL3VK_KEY_DOWN },
+                { SDL_SCANCODE_LEFT, SDLK_LEFT, SDL3VK_KEY_LEFT },
+                { SDL_SCANCODE_RIGHT, SDLK_RIGHT, SDL3VK_KEY_RIGHT },
+                { SDL_SCANCODE_HOME, SDLK_HOME, SDL3VK_KEY_HOME },
+                { SDL_SCANCODE_END, SDLK_END, SDL3VK_KEY_END },
+                { SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, SDL3VK_KEY_BACKSPACE },
+                { SDL_SCANCODE_DELETE, SDLK_DELETE, SDL3VK_KEY_BACKSPACE },
+                { SDL_SCANCODE_RETURN, SDLK_RETURN, SDL3VK_KEY_ENTER },
+                { SDL_SCANCODE_KP_ENTER, SDLK_KP_ENTER, SDL3VK_KEY_ENTER },
+                { SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, SDL3VK_KEY_ESCAPE },
+                { SDL_SCANCODE_TAB, SDLK_TAB, SDL3VK_KEY_TAB },
+            };
+            static const int buttons[] = { NK_PSP_BTN_CIRCLE, NK_PSP_BTN_LTRIGGER };
+            for (size_t b = 0; b < 2; b++)
+                for (size_t i = 0; i < sizeof edits / sizeof edits[0]; i++) {
+                    nk_input_profile_init_default(&s_input_profile);
+                    for (int k = 0; k < NK_PSP_BTN_COUNT; k++)
+                        if (s_input_profile.psp_keys[k].primary == (int)edits[i].sc)
+                            s_input_profile.psp_keys[k].primary = NK_HOST_KEY_NONE;
+                    s_input_profile.psp_keys[buttons[b]].primary = edits[i].sc;
+                    tkey_event(edits[i].sc, edits[i].key, SDL_KMOD_NONE, true, false);
+                    tkey_event(edits[i].sc, edits[i].key, SDL_KMOD_NONE, false, false);
+                    (void)mbtn_test_sample(&lx, &ly);
+                    const TkeyWant want[] = { { edits[i].want, 0 } };
+                    TKEY_CHECK(tkey_queued("editing key set to a button", want, 1), "key %d", edits[i].sc);
+                }
+        }
+
+        /* A key that types nothing presses its button. Shift, Num Lock and a keypad digit without
+         * NumLock press none that ends the entry. With a modifier that types or edits held (Ctrl,
+         * the system key, Alt, AltGr), such a key presses nothing. */
+        {
+            static const struct { int button; SDL_Scancode sc; SDL_Keycode key; int want; SDL_Keymod mod; } plain[] = {
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_SELECT, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_ESCAPE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_START, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_TAB, SDL_KMOD_NONE },
+                { NK_PSP_BTN_SQUARE, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_LTRIGGER, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL3VK_KEY_CASE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_LSHIFT, SDLK_LSHIFT, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_LEFT, SDL_SCANCODE_KP_4, SDLK_KP_4, SDL3VK_KEY_LEFT, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_KP_4, SDLK_KP_4, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_START, SDL_SCANCODE_KP_4, SDLK_KP_4, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_LTRIGGER, SDL_SCANCODE_NUMLOCKCLEAR, SDLK_NUMLOCKCLEAR, SDL3VK_KEY_CASE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_NUMLOCKCLEAR, SDLK_NUMLOCKCLEAR, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CIRCLE, SDL_SCANCODE_NUMLOCKCLEAR, SDLK_NUMLOCKCLEAR, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_START, SDL_SCANCODE_NUMLOCKCLEAR, SDLK_NUMLOCKCLEAR, SDL3VK_KEY_NONE, SDL_KMOD_NONE },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE, SDL_KMOD_LCTRL },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE, SDL_KMOD_LGUI },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE, SDL_KMOD_LALT },
+                { NK_PSP_BTN_CROSS, SDL_SCANCODE_F5, SDLK_F5, SDL3VK_KEY_NONE, SDL_KMOD_MODE },
+            };
+            for (size_t i = 0; i < sizeof plain / sizeof plain[0]; i++) {
+                nk_input_profile_init_default(&s_input_profile);
+                s_input_profile.psp_keys[NK_PSP_BTN_SELECT].primary = NK_HOST_KEY_NONE;
+                s_input_profile.psp_keys[plain[i].button].secondary = plain[i].sc;
+                tkey_event(plain[i].sc, plain[i].key, plain[i].mod, true, false);
+                tkey_event(plain[i].sc, plain[i].key, plain[i].mod, false, false);
+                (void)mbtn_test_sample(&lx, &ly);
+                const TkeyWant want[] = { { plain[i].want, 0 } };
+                TKEY_CHECK(tkey_queued("key that types nothing", want, plain[i].want != SDL3VK_KEY_NONE),
+                           "case %u", (unsigned)i);
+            }
+            nk_input_profile_init_default(&s_input_profile);
+        }
+
+        /* Keys held for the game as the keyboard opens: their auto-repeat neither types nor
+         * moves, also when its text comes some polls later. Another key types at once, and the
+         * held one does when it is pressed anew. Still held as the keyboard closes, it is no
+         * button of the game's. */
+        sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false);
+        tkey_event(SDL_SCANCODE_DOWN, SDLK_DOWN, SDL_KMOD_NONE, true, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+        for (int gap = 0; gap <= 1; gap++) {
+            tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, true);
+            if (gap) (void)mbtn_test_sample(&lx, &ly);
+            tkey_text("x");
+            tkey_event(SDL_SCANCODE_DOWN, SDLK_DOWN, SDL_KMOD_NONE, true, true);
+        }
+        seen = mbtn_test_sample(&lx, &ly);
+        TKEY_CHECK(tkey_queued("keys held as the keyboard opened", NULL, 0) && seen == 0, "guest 0x%x", seen);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, true);
+        tkey_event(SDL_SCANCODE_B, SDLK_B, SDL_KMOD_NONE, true, false);
+        tkey_text("b");
+        tkey_event(SDL_SCANCODE_B, SDLK_B, SDL_KMOD_NONE, false, false);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, false);
+        tkey_text("x");
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, true);
+        tkey_text("x");
+        (void)mbtn_test_sample(&lx, &ly);
+        const TkeyWant anew[] = { { SDL3VK_KEY_TEXT, 'b' }, { SDL3VK_KEY_TEXT, 'x' }, { SDL3VK_KEY_TEXT, 'x' } };
+        TKEY_CHECK(tkey_queued("another key, then the held key anew", anew, 3), "see above");
+        sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, true, true);
+        seen = mbtn_test_sample(&lx, &ly);
+        TKEY_CHECK(seen == 0, "keys held as the keyboard closed reached the game (0x%x)", seen);
+        tkey_event(SDL_SCANCODE_X, SDLK_X, SDL_KMOD_NONE, false, false);
+        tkey_event(SDL_SCANCODE_DOWN, SDLK_DOWN, SDL_KMOD_NONE, false, false);
+        (void)mbtn_test_sample(&lx, &ly);
+        sdl3vk_set_text_claim(SDL3VK_TEXT_OSK);
+
+        /* A Windows input method composing: Backspace still edits, a bound key does not act, and
+         * Esc, Enter and Tab do not end the entry. (X11's XIM sends no key-down for a key it takes.) */
         SDL_Event edit = { .edit = { .type = SDL_EVENT_TEXT_EDITING, .text = "k" } };
         SDL_PushEvent(&edit);
         tkey_mod_event(SDL_SCANCODE_BACKSPACE, SDLK_BACKSPACE, SDL_KMOD_NONE, true);
@@ -2243,11 +2411,13 @@ static int sdl3vk_text_keys_selftest(void) {
         tkey_set(SDL_SCANCODE_X, true); tkey_set(SDL_SCANCODE_X, false);
         tkey_mod_event(SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, SDL_KMOD_NONE, true);
         tkey_mod_event(SDL_SCANCODE_ESCAPE, SDLK_ESCAPE, SDL_KMOD_NONE, false);
+        tkey_mod_event(SDL_SCANCODE_RETURN, SDLK_RETURN, SDL_KMOD_NONE, true);
+        tkey_mod_event(SDL_SCANCODE_RETURN, SDLK_RETURN, SDL_KMOD_NONE, false);
         edit.edit.text = "";
         SDL_PushEvent(&edit);
         (void)mbtn_test_sample(&lx, &ly);
-        const TkeyWant composing[] = { { SDL3VK_KEY_BACKSPACE, 0 }, { SDL3VK_KEY_ESCAPE, 0 } };
-        TKEY_CHECK(tkey_queued("ime composing (editing keys during a composition)", composing, 2), "see above");
+        const TkeyWant composing[] = { { SDL3VK_KEY_BACKSPACE, 0 } };
+        TKEY_CHECK(tkey_queued("ime composing (editing keys during a composition)", composing, 1), "see above");
 
         /* X11 AltGr (SDL_KMOD_MODE), as Windows' Ctrl+Alt: the AltGr character types. */
         tkey_mod_event(SDL_SCANCODE_Q, SDLK_Q, SDL_KMOD_MODE, true);
@@ -2298,7 +2468,7 @@ static int sdl3vk_text_keys_selftest(void) {
         }
     }
 
-    /* Enter (#4003): a physical keyboard's Enter types the highlighted key (ENTER), as before;
+    /* Enter (#4003): a physical keyboard's Enter stays ENTER, which the keyboard judges;
      * while the system screen keyboard is shown (Android's soft keyboard, which sends its Enter
      * or Done as SDLK_RETURN), Enter and keypad Enter finish the field (DONE). Its HIDDEN event
      * gives the physical meaning back. Through the real poll, with SDL's own keyboard events. */
@@ -2687,6 +2857,234 @@ static int touch_test_menu_tap(SDL_TouchID screen, float x, float y) {
     return sdl3vk_take_pause_request();
 }
 
+static void touch_test_app_event(SDL_EventType type);
+
+/* A game's question and save list by touch (#5933): real SDL finger events over a presented
+ * picture, down to what the queue hands the dialog. A target answers on the lift, once; sliding
+ * off, a tap beside, a finger from before the picture, a second finger, a mouse, a pen and a
+ * scripted run answer nothing; a long list scrolls; a turned or resized window waits for its next
+ * picture. No window is open. */
+static int dialog_touch_keys(const char *what, int key, int value, uint64_t question) {
+    Sdl3VkKeyEvent ev[KEY_QUEUE_CAP];
+    uint8_t lx, ly;
+    const uint32_t seen = mbtn_test_sample(&lx, &ly);
+    const int n = sdl3vk_take_key_events(ev, KEY_QUEUE_CAP);
+    const int want = key != SDL3VK_KEY_NONE;
+    /* A drag queues each row it passes; the last one is where the list ends up. */
+    if (seen == 0u && (key == SDL3VK_KEY_DIALOG_SCROLL ? n >= 1 : n == want) &&
+        (!want || (ev[n - 1].key == key && (int)ev[n - 1].codepoint == value && ev[n - 1].field == question)))
+        return 1;
+    fprintf(stderr, "touch_controls_selftest: %s gave %d events, the last %d/%d on question %u, and pad 0x%x\n",
+            what, n, n ? ev[n - 1].key : 0, n ? (int)ev[n - 1].codepoint : 0,
+            n ? (unsigned)ev[n - 1].field : 0u, seen);
+    return 0;
+}
+
+static int touch_test_dialog(SDL_TouchID screen) {
+    int ok = 1;
+    const int saved_lost = s_surface_lost;
+    const float yes_x = 350.f / 1000, no_x = 650.f / 1000, by = 520.f / 600, beside = 500.f / 1000;
+    DialogHitMap ask = { .question = 7, .button = {{250, 500, 450, 540}, {550, 500, 750, 540}} };
+    DialogHitMap list = { .question = 8, .rows = 20, .shown = SAVELIST_PAGE_ROWS };
+    for (int i = 0; i < SAVELIST_PAGE_ROWS; i++) {
+        const int r[4] = { 200, 100 + 50 * i, 800, 140 + 50 * i };
+        memcpy(list.row[i], r, sizeof r);
+    }
+#define DOWN(id, x, y) touch_test_finger(SDL_EVENT_FINGER_DOWN, screen, id, x, y)
+#define MOVE(id, x, y) touch_test_finger(SDL_EVENT_FINGER_MOTION, screen, id, x, y)
+#define UP(id, x, y) touch_test_finger(SDL_EVENT_FINGER_UP, screen, id, x, y)
+#define ROW_Y(i) ((120.f + 50.f * (i)) / 600)
+#define NOTHING(what) (ok &= dialog_touch_keys(what, SDL3VK_KEY_NONE, 0, 0))
+#define TAPPED(what, t, q) (ok &= dialog_touch_keys(what, SDL3VK_KEY_DIALOG_TAP, t, q))
+#define SCROLLED(what, r) (ok &= dialog_touch_keys(what, SDL3VK_KEY_DIALOG_SCROLL, r, 8))
+    s_surface_lost = 0;
+    s_dialog_shown.width = 0;
+    sdl3vk_set_text_claim(SDL3VK_TEXT_DIALOG);
+
+    /* Down before the question's first picture, lifted on its Yes. */
+    DOWN(1, yes_x, by);
+    NOTHING("a finger before the question");
+    dialog_presented(&ask, 1000, 600, s_swapchain_gen);
+    UP(1, yes_x, by);
+    NOTHING("the lift of a finger from before the question");
+    /* The same with its down still queued as the picture is shown. */
+    {
+        SDL_Event ev;
+        SDL_zero(ev);
+        ev.type = SDL_EVENT_FINGER_DOWN;
+        ev.common.timestamp = s_dialog_shown.shown_ns - 1u;
+        ev.tfinger.touchID = screen;
+        ev.tfinger.fingerID = 1;
+        ev.tfinger.x = yes_x;
+        ev.tfinger.y = by;
+        SDL_PushEvent(&ev);
+        UP(1, yes_x, by);
+        NOTHING("a queued finger older than the question");
+    }
+
+    DOWN(2, yes_x, by);
+    NOTHING("a finger down on Yes");
+    dialog_presented(&ask, 1000, 600, s_swapchain_gen);      /* the next frame, the same picture */
+    UP(2, yes_x, by);
+    TAPPED("Yes", DIALOG_TAP_YES, 7);
+    NOTHING("Yes, a poll later");
+    DOWN(3, no_x, by);
+    UP(3, no_x, by);
+    TAPPED("No, shorter than one poll", DIALOG_TAP_NO, 7);
+
+    DOWN(4, beside, by);
+    UP(4, beside, by);
+    NOTHING("a tap between Yes and No");
+    DOWN(4, beside, by);
+    UP(4, yes_x, by);
+    NOTHING("a finger that slid onto Yes");
+    DOWN(4, yes_x, by);
+    MOVE(4, beside, by);
+    MOVE(4, yes_x, by);
+    UP(4, yes_x, by);
+    NOTHING("a finger that slid off Yes and back");
+    DOWN(4, yes_x, by);
+    UP(4, no_x, by);
+    NOTHING("a finger that slid from Yes to No");
+    DOWN(4, yes_x, by);
+    touch_test_finger(SDL_EVENT_FINGER_CANCELED, screen, 4, yes_x, by);
+    UP(4, yes_x, by);
+    NOTHING("a cancelled finger");
+    DOWN(4, yes_x, by);
+    touch_test_app_event(SDL_EVENT_WINDOW_FOCUS_LOST);
+    UP(4, yes_x, by);
+    NOTHING("a finger the window lost with the focus");
+    DOWN(5, yes_x, by);
+    DOWN(6, no_x, by);
+    UP(6, no_x, by);
+    UP(5, yes_x, by);
+    TAPPED("the first of two fingers", DIALOG_TAP_YES, 7);
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, SDL_MOUSE_TOUCHID, 7, yes_x, by);
+    touch_test_finger(SDL_EVENT_FINGER_UP, SDL_MOUSE_TOUCHID, 7, yes_x, by);
+    touch_test_finger(SDL_EVENT_FINGER_DOWN, SDL_PEN_TOUCHID, 7, yes_x, by);
+    touch_test_finger(SDL_EVENT_FINGER_UP, SDL_PEN_TOUCHID, 7, yes_x, by);
+    NOTHING("a mouse or a pen");
+    profile_test_setenv("SR_PADSCRIPT", "synthetic_script_active");
+    DOWN(8, yes_x, by);
+    UP(8, yes_x, by);
+    NOTHING("a finger in a scripted run");
+    profile_test_setenv("SR_PADSCRIPT", NULL);
+
+    /* A new question in the same place: the finger was for the last one. */
+    DOWN(9, yes_x, by);
+    NOTHING("a finger on the last question");
+    ask.question = 9;
+    dialog_presented(&ask, 1000, 600, s_swapchain_gen);
+    UP(9, yes_x, by);
+    NOTHING("the lift on the next question");
+    DOWN(9, yes_x, by);
+    UP(9, yes_x, by);
+    TAPPED("a fresh tap on the next question", DIALOG_TAP_YES, 9);
+
+    /* The window was resized, turned or rebuilt, and its next picture is not there yet. */
+    s_dialog_shown.window_w++;
+    DOWN(10, yes_x, by);
+    UP(10, yes_x, by);
+    NOTHING("a tap on a picture of another window size");
+    s_dialog_shown.window_w--;
+    DOWN(10, yes_x, by);
+    NOTHING("a finger before the window turned");
+    s_swapchain_resize_pending = 1;
+    UP(10, yes_x, by);
+    NOTHING("a lift while the window turns");
+    s_swapchain_resize_pending = 0;
+    dialog_presented(&ask, 1000, 600, s_swapchain_gen - 1u);
+    DOWN(10, yes_x, by);
+    UP(10, yes_x, by);
+    NOTHING("a tap on a picture of the last swapchain");
+    {
+        /* Turned, Yes is somewhere else on a picture of another shape. */
+        DialogHitMap tall = { .question = 9, .button = {{100, 700, 280, 750}, {320, 700, 500, 750}} };
+        dialog_presented(&tall, 600, 1000, s_swapchain_gen);
+        DOWN(11, yes_x, by);
+        UP(11, yes_x, by);
+        NOTHING("a tap where Yes was before the turn");
+        DOWN(11, 190.f / 600, 725.f / 1000);
+        UP(11, 190.f / 600, 725.f / 1000);
+        TAPPED("Yes after the turn", DIALOG_TAP_YES, 9);
+    }
+
+    /* The list: the third save, a drag, and the rows shown after it. */
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    DOWN(12, 0.5f, ROW_Y(2));
+    MOVE(12, 0.5f, ROW_Y(2) + 5.f / 600);
+    UP(12, 0.5f, ROW_Y(2) + 5.f / 600);
+    TAPPED("the third save, with a shaking finger", DIALOG_TAP_ROW + 2, 8);
+    DOWN(12, 0.5f, 145.f / 600);
+    UP(12, 0.5f, 145.f / 600);
+    DOWN(12, 0.1f, ROW_Y(2));
+    UP(12, 0.1f, ROW_Y(2));
+    NOTHING("taps between two saves and beside the list");
+    DOWN(13, 0.5f, ROW_Y(4));
+    MOVE(13, 0.5f, ROW_Y(0));
+    SCROLLED("a drag of four rows", 4);
+    list.first = 4;
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    MOVE(13, 0.5f, ROW_Y(-1));
+    SCROLLED("the same drag, a row on", 5);
+    list.first = 5;
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    UP(13, 0.5f, ROW_Y(-1));
+    NOTHING("the lift that ends a drag");
+    /* In a small window the list shows three rows: a finger still reaches the last ones. */
+    list.first = 13;
+    list.shown = 3;
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    DOWN(15, 0.5f, ROW_Y(2));
+    MOVE(15, 0.5f, ROW_Y(-4));
+    UP(15, 0.5f, ROW_Y(-4));
+    SCROLLED("a drag to the end of three rows", 17);
+    list.first = 5;
+    list.shown = SAVELIST_PAGE_ROWS;
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    for (int k = 0; k < 3; k++) {
+        DOWN(14, 0.5f, ROW_Y(5));
+        MOVE(14, 0.5f, ROW_Y(0));
+        UP(14, 0.5f, ROW_Y(0));
+        if (list.first == 14) {
+            NOTHING("a drag past the end of the list");
+        } else {
+            list.first = list.first + 5 > 14 ? 14 : list.first + 5;
+            SCROLLED("a drag towards the end of the list", list.first);
+        }
+        dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    }
+    DOWN(15, 0.5f, ROW_Y(5));
+    UP(15, 0.5f, ROW_Y(5));
+    TAPPED("the last of twenty saves", DIALOG_TAP_ROW + 19, 8);
+    list.rows = 6;                                 /* a list that fits its page does not scroll */
+    list.first = 0;
+    dialog_presented(&list, 1000, 600, s_swapchain_gen);
+    DOWN(16, 0.5f, ROW_Y(4));
+    UP(16, 0.5f, ROW_Y(0));
+    NOTHING("a drag on a short list");
+
+    /* No dialog in the picture, then none at all: nothing is left for the game either. */
+    DOWN(17, 0.5f, ROW_Y(1));
+    NOTHING("a finger on the list as it closes");
+    dialog_presented(&(DialogHitMap){ .question = 0 }, 1000, 600, s_swapchain_gen);
+    UP(17, 0.5f, ROW_Y(1));
+    DOWN(18, 0.5f, ROW_Y(1));
+    UP(18, 0.5f, ROW_Y(1));
+    NOTHING("a tap where the list was");
+    sdl3vk_set_text_claim(SDL3VK_TEXT_NONE);
+    NOTHING("the game after the list closed");
+    s_surface_lost = saved_lost;
+#undef DOWN
+#undef MOVE
+#undef UP
+#undef ROW_Y
+#undef NOTHING
+#undef TAPPED
+#undef SCROLLED
+    return ok;
+}
+
 static void touch_test_app_event(SDL_EventType type) {
     SDL_Event ev;
     SDL_zero(ev);
@@ -2985,6 +3383,12 @@ static int sdl3vk_touch_controls_selftest(void) {
     touch_test_finger(SDL_EVENT_FINGER_UP, screen, 10, cross_x, cross_y);
     touch_test_finger(SDL_EVENT_FINGER_UP, screen, 11, circle_x, circle_y);
     (void)mbtn_test_sample(&lx, &ly);
+
+    /* A question over the touch pad: the pad gets no finger, with it on and with it off. */
+    for (int routed = 0; routed < 2; routed++) {
+        s_touch_routed = routed;
+        TOUCH_CHECK(touch_test_dialog(screen), "a question by touch, with the touch pad %s", routed ? "on" : "off");
+    }
 
     /* Under SR_PADSCRIPT no finger reaches the game: one already down holds nothing, and one
      * going down is neither a press nor held. */
@@ -3915,6 +4319,33 @@ static int surface_test_push(Uint32 type) {
     return SDL_PushEvent(&ev) ? 1 : 0;
 }
 
+/* #5089: stand-ins for the platform window SDL holds (the ANativeWindow on Android), which can
+ * change at any read. Each surface is really made from the selftest's own SDL window; these
+ * pointers are only compared. A read returns `first` for the first `switch_at` reads after
+ * surface_test_windows, then `then`. */
+static char g_surface_test_windows[4];
+static void *g_surface_window_first, *g_surface_window_then;
+static unsigned g_surface_window_switch_at, g_surface_window_reads;
+
+static void *surface_test_window(void) {
+    return g_surface_window_reads++ < g_surface_window_switch_at ? g_surface_window_first
+                                                                 : g_surface_window_then;
+}
+
+static const char *surface_test_window_name(const void *w) {
+    static const char *const names[4] = { "a", "b", "c", "d" };
+    for (unsigned i = 0; i < 4u; i++)
+        if (w == &g_surface_test_windows[i]) return names[i];
+    return w ? "another" : "none";
+}
+
+static void surface_test_windows(void *first, unsigned switch_at, void *then) {
+    g_surface_window_first = first;
+    g_surface_window_switch_at = switch_at;
+    g_surface_window_then = then;
+    g_surface_window_reads = 0;
+}
+
 static int surface_test_warm(const uint32_t *px) {
     int warm = 1;
     for (int k = 0; k < PRESENT_FRAMES; k++) warm &= sdl3vk_present_rgba(px) == 1;
@@ -4638,6 +5069,63 @@ static int sdl3vk_surface_selftest(void) {
         cases++;
     }
 
+    /* (w) The frame-rate request's window (#5089): the window the live surface was made from,
+     * never the one SDL holds now. SDL changing its window leaves the request on the surface's
+     * window, which that surface keeps alive; a replacement surface records its own; a window that
+     * changes while the surface is made is not known, and the request waits for the next surface;
+     * shutdown forgets it. */
+    if (ok) {
+        void *const a = &g_surface_test_windows[0], *const b = &g_surface_test_windows[1];
+        void *const c = &g_surface_test_windows[2], *const d = &g_surface_test_windows[3];
+        s_surface_window_fn = surface_test_window;
+        surface_test_windows(a, UINT_MAX, a);
+        int inited = sdl3vk_init("Nakagawa GPU surface selftest");
+        const int verr0 = sdl3vk_validation_error_count();
+        const int warm = inited && surface_test_warm(px);
+        void *const at_init = frame_rate_window();
+        surface_test_windows(b, UINT_MAX, b);   /* SDL let a go and holds b; the surface is a's */
+        void *const sdl_changed = frame_rate_window();
+        void *got[3] = { NULL, NULL, NULL };
+        uint64_t made[3] = { 0, 0, 0 };
+        int shown[3] = { 0, 0, 0 };
+        for (int k = 0; inited && k < 3; k++) {
+            if (k == 1) surface_test_windows(c, 1u, d);   /* c at the first read, d at the second */
+            if (k == 2) surface_test_windows(d, UINT_MAX, d);
+            const uint64_t surf0 = s_surface_gen;
+            s_pstep_fault = PSTEP_ACQUIRE;
+            s_pstep_fault_result = VK_ERROR_SURFACE_LOST_KHR;
+            (void)sdl3vk_present_rgba(px);
+            s_pstep_fault = PSTEP_NONE;
+            shown[k] = sdl3vk_present_rgba(px);
+            made[k] = s_surface_gen - surf0;
+            got[k] = frame_rate_window();
+        }
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        if (inited) sdl3vk_shutdown();
+        void *const after_shutdown = frame_rate_window();
+        const char *const recorded = surface_test_window_name(s_surf_window);
+        s_surface_window_fn = NULL;
+        const int live = lifecycle_live_objects();
+        if (!inited || !warm || at_init != a || sdl_changed != a || got[0] != b || got[1] != NULL ||
+            got[2] != d || made[0] != 1 || made[1] != 1 || made[2] != 1 || shown[0] != 1 ||
+            shown[1] != 1 || shown[2] != 1 || after_shutdown != NULL || s_surf_window != NULL ||
+            verrors != 0 || live != 0) {
+            fprintf(stderr, "surface: 'frame-rate window': init=%d warm=%d; window at init %s "
+                            "(want a), after SDL changed its window %s (want a), after a "
+                            "replacement %s (want b), after one made while the window changed %s "
+                            "(want none), after the next %s (want d); surfaces made %llu %llu %llu "
+                            "(want 1 each), next presents %d %d %d (want 1 each); after shutdown "
+                            "%s, recorded %s (want none for both); %d validation error(s), %d object(s) alive\n",
+                    inited, warm, surface_test_window_name(at_init), surface_test_window_name(sdl_changed),
+                    surface_test_window_name(got[0]), surface_test_window_name(got[1]),
+                    surface_test_window_name(got[2]), (unsigned long long)made[0],
+                    (unsigned long long)made[1], (unsigned long long)made[2], shown[0], shown[1],
+                    shown[2], surface_test_window_name(after_shutdown), recorded, verrors, live);
+            ok = 0;
+        }
+        cases++;
+    }
+
     if (keep) vkDestroyInstance(keep, NULL);
     if (keep_video) {
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -4904,6 +5392,57 @@ static void *pace_test_show_pass(void *cmd, void *src, int *w, int *h, const str
     return NULL;
 }
 
+/* ---- the swapchain image's fence (#4303) ------------------------------------------------------
+ * Before drawing to the image it acquired, a present waits for the submission that last drew to
+ * that image. The frame slots reuse their fences and the slot cursor moves on its own, so when the
+ * display hands the images out in another order than the slots cycle, a slot's fence can already
+ * stand for a newer submission to another image. Three slots, acquire order 0, 1, 2, 1, 0: the
+ * fourth present (slot 0, image 1) waits for the second's submission (slot 1), the last to draw
+ * image 1; the fifth (slot 1, image 0) waits for nothing, as the first present's submission, the
+ * last to draw image 0, was seen finished when slot 0 was reused. No Vulkan: the fences are
+ * stand-in handles, and each slot's reuse does the bookkeeping wait_present_frame does once its
+ * fence has signalled.
+ * MUTANT: drop the clear in present_frame_finished -- the fifth present waits for the fourth's
+ *   submission. */
+static int sdl3vk_image_fence_selftest(void) {
+    enum { SLOTS = 3, PRESENTS = 5 };
+    VkFence saved[sizeof s_swap_img_fence / sizeof s_swap_img_fence[0]];
+    memcpy(saved, s_swap_img_fence, sizeof saved);
+    const uint64_t saved_submitted = s_present_submitted, saved_completed = s_present_completed;
+    memset(s_swap_img_fence, 0, sizeof s_swap_img_fence);
+    PresentFrame slot[SLOTS];
+    memset(slot, 0, sizeof slot);
+    for (unsigned i = 0; i < SLOTS; i++) slot[i].fence = (VkFence)(uintptr_t)(0x1000u + i);
+    static const uint32_t order[PRESENTS] = { 0, 1, 2, 1, 0 };
+    static const int want[PRESENTS] = { -1, -1, -1, 1, -1 };   /* the slot waited for; -1 none */
+    int ok = 1;
+    for (unsigned k = 0; k < PRESENTS; k++) {
+        PresentFrame *f = &slot[k % SLOTS];
+        if (f->submitted) present_frame_finished(f);   /* the slot's fence has signalled */
+        const VkFence wait = present_image_claim(order[k], f);
+        int got = wait ? SLOTS : -1;
+        for (unsigned i = 0; i < SLOTS; i++)
+            if (wait && wait == slot[i].fence) got = (int)i;
+        if (got != want[k]) {
+            char waited[64];
+            if (got < 0) (void)snprintf(waited, sizeof waited, "nothing");
+            else if (got == SLOTS) (void)snprintf(waited, sizeof waited, "a fence of no slot");
+            else (void)snprintf(waited, sizeof waited, "slot %d's submission of present %llu", got,
+                                (unsigned long long)slot[got].serial);
+            fprintf(stderr, "image fence: present %u (slot %u, image %u) waited for %s; want %s\n",
+                    k + 1u, k % SLOTS, (unsigned)order[k], waited,
+                    want[k] < 0 ? "nothing" : "slot 1's submission of present 2");
+            ok = 0;
+        }
+        present_frame_submitted(f);
+    }
+    memcpy(s_swap_img_fence, saved, sizeof saved);
+    s_present_submitted = saved_submitted;
+    s_present_completed = saved_completed;
+    if (ok) printf("gpu capture selftest: image fences OK (acquire order 0, 1, 2, 1, 0 over 3 slots)\n");
+    return ok;
+}
+
 static int sdl3vk_present_pacing_selftest(void) {
     static uint32_t px[PSP_W * PSP_H];
     const uint64_t period = 16683333u;   /* one guest VBLANK, 1001/60000 s */
@@ -5009,6 +5548,35 @@ static int sdl3vk_present_pacing_selftest(void) {
                         "DISPLAY_BUSY, 0 acquires, the cursor kept, 1 counted, then 1)\n",
                 submitted, PRESENT_FRAMES, pending_result, slot_acquires, cursor_before,
                 slot_cursor, (unsigned long long)slot_counted, after_slot);
+        ok = 0;
+    }
+
+    /* The acquired image's last submission is another slot's (#5228): the present is shown without
+     * reaching the wait for that slot's fence, and leaves no acquired image or signalled semaphore,
+     * so more presents than there are images are shown after it. The armed IMAGE_WAIT step fails a
+     * present that waits; it stays armed when none does. */
+    int image_shown = 0, image_waits = 0, image_after = 0;
+    for (int k = 0; k < 60 && !image_shown && !s_renderer_terminal; k++) {
+        const VkFence other = s_frame[(s_frame_cursor + PRESENT_FRAMES - 1) % PRESENT_FRAMES].fence;
+        for (size_t i = 0; i < sizeof s_swap_img_fence / sizeof s_swap_img_fence[0]; i++)
+            s_swap_img_fence[i] = other;
+        s_pstep_fault = PSTEP_IMAGE_WAIT;
+        s_pstep_fault_result = VK_TIMEOUT;
+        image_shown = sdl3vk_present_rgba(px) == 1;
+        if (s_pstep_fault != PSTEP_IMAGE_WAIT) image_waits++;
+        s_pstep_fault = PSTEP_NONE;
+        s_pstep_fault_result = VK_SUCCESS;
+        if (!image_shown) SDL_DelayPrecise(period);
+    }
+    const int image_want = (int)s_swap_n + 1;
+    for (int k = 0; k < 60 && image_after < image_want && !s_renderer_terminal; k++) {
+        if (sdl3vk_present_rgba(px) == 1) image_after++;
+        else SDL_DelayPrecise(period);
+    }
+    if (!image_shown || image_waits || image_after != image_want) {
+        fprintf(stderr, "pacing: with the acquired image's last submission in another slot, the present was "
+                        "shown %d time(s), waited for that submission %d time(s), and %d present(s) followed "
+                        "(want 1, 0, %d)\n", image_shown, image_waits, image_after, image_want);
         ok = 0;
     }
 
@@ -5419,6 +5987,12 @@ static int sdl3vk_capture_selftest_body(void) {
     /* ---- pause input claim and release mask (#1159); no Vulkan needed -------------- */
     if (!sdl3vk_pause_input_selftest()) {
         fprintf(stderr, "gpu capture selftest: pause input selftest failed\n");
+        return 1;
+    }
+
+    /* ---- the swapchain image's fence bookkeeping (#4303); no Vulkan needed --------- */
+    if (!sdl3vk_image_fence_selftest()) {
+        fprintf(stderr, "gpu capture selftest: image fence selftest failed\n");
         return 1;
     }
 

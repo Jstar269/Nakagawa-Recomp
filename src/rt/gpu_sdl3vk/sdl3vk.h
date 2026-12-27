@@ -334,6 +334,7 @@ typedef struct {
     int logic_slowed;             /* the HUD is off and the logic has fallen behind: show it */
     unsigned logic_rate;          /* its rate in updates/s */
     struct OskHitMap *keyboard_hits; /* optional output in swapchain pixels */
+    struct DialogHitMap *dialog_hits; /* the same for an open dialog (dialog_ui.h) */
 } Sdl3VkUiPass;
 void sdl3vk_set_ui_pass(int (*pass)(const Sdl3VkUiPass *frame));
 /* Whether the frame reached the presentation engine, and whether the renderer stopped.
@@ -496,6 +497,8 @@ uint32_t sdl3vk_buttons(void);
 uint32_t sdl3vk_consume_button_pulses(void);   /* clears the pulses; returns them */
 void     sdl3vk_analog(uint8_t *lx, uint8_t *ly);
 int      sdl3vk_pad_present(void);
+/* The SDL id of the pad the game reads, 0 for none. The pause menu's prompts follow it (#4981). */
+uint32_t sdl3vk_pad_in_use(void);
 
 /* Text entry for the in-window on-screen keyboard (src/rt/osk_overlay.c). While claimed, the
  * window accepts typed text, Escape cancels instead of quitting, and the editing keys are
@@ -507,23 +510,29 @@ typedef enum {
     SDL3VK_KEY_DOWN,
     SDL3VK_KEY_LEFT,
     SDL3VK_KEY_RIGHT,
+    SDL3VK_KEY_HOME,
+    SDL3VK_KEY_END,
+    SDL3VK_KEY_SELECT,     /* a key the profile sets to Cross */
     SDL3VK_KEY_ENTER,
     SDL3VK_KEY_ESCAPE,
     SDL3VK_KEY_TAB,
     SDL3VK_KEY_BACKSPACE,
     SDL3VK_KEY_CELL,       /* the index of a tapped in-window keyboard key */
     SDL3VK_KEY_TEXT,       /* codepoint holds one Unicode character typed */
-    SDL3VK_KEY_DONE        /* the system screen keyboard's Enter (Android's soft keyboard):
+    SDL3VK_KEY_DONE,       /* the system screen keyboard's Enter (Android's soft keyboard):
                             * finish the entry (#4003). A physical Enter stays ENTER. */
+    SDL3VK_KEY_DIALOG_TAP,   /* a finger tapped the target codepoint holds (DIALOG_TAP_*) */
+    SDL3VK_KEY_DIALOG_SCROLL /* a finger dragged the save list: codepoint is its new top row */
 } Sdl3VkKey;
 
 typedef struct {
     int      key;          /* an Sdl3VkKey */
     uint32_t codepoint;    /* Unicode for TEXT, zero-based key index for CELL */
-    uint64_t field;        /* CELL only, identifies the field on screen */
+    uint64_t field;        /* CELL: the field on screen; DIALOG_*: the question on screen */
 } Sdl3VkKeyEvent;
 
-/* Only the OSK interprets the active profile's keyboard bindings as pad actions. */
+/* Only the OSK interprets the active profile's keyboard bindings as pad actions, and only for
+ * keys that type nothing. */
 enum { SDL3VK_TEXT_NONE, SDL3VK_TEXT_DIALOG, SDL3VK_TEXT_OSK };
 void sdl3vk_set_text_claim(int mode);
 /* The rows of the PSP frame, y0 (inclusive) to y1 (exclusive), that a system screen keyboard

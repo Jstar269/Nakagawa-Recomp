@@ -315,6 +315,13 @@ static inline int sr_ms0_classify(const char *guest, const char **rel) {
     return SR_MS0_FOREIGN;
 }
 
+/* 1 when `guest` names the Memory Stick by its device: ms0: or fatms0:, in either case, with or
+ * without a slash after the colon. sr_ms0_classify also owns a path that names no device; this
+ * does not. Every rule for a Memory Stick descriptor asks this one question. */
+static inline int sr_ms0_device_path(const char *guest) {
+    return guest && strchr(guest, ':') && sr_ms0_classify(guest, NULL) == SR_MS0_OWNED;
+}
+
 /* 1 when a component of the relative Memory Stick path `rel` ends in '.' or ' ' (the
  * component "." alone excepted, which every host form resolves alike). Windows gives such a
  * name two host forms: the "\\?\" form sceIoMkdir and sceIoRename use keeps "X." literally,

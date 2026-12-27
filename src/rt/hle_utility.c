@@ -609,8 +609,8 @@ static uint32_t h_DlgShutdown(CpuState *s) {
     if (getenv("SR_DLGLOG")) fprintf(stderr, "DlgShutdownStart\n");
     return 0;
 }
-/* The common-block result an aborted dialog finishes with (see utility_dialog_abort): UNMEASURED,
- * PPSSPP's value. */
+/* The common-block result an aborted dialog finishes with (see utility_dialog_abort): UNMEASURED.
+ * The name and number are from PPSSPP's Core/Dialog/PSPDialog.h. */
 #define UTILITY_DIALOG_RESULT_ABORT 2u
 /* The common-block result of a dialog that ended without an answer (PSPSDK
  * PSP_UTILITY_DIALOG_RESULT_CANCEL). The OSK writes it for a parameter block it cannot use
@@ -843,12 +843,13 @@ static void netconf_group_text(uint32_t addr, char out[9]) {
 /* The first Update of a netconf dialog (outside dialog_lock). Returns 1 when an ad hoc action
  * runs on the online tier and later Updates follow it (*action and *group set), 0 when the dialog
  * finishes with *result. Nakagawa has no infrastructure network (docs/ONLINE_FEATURES.md, "Never"),
- * so an access point action never connects; an ad hoc action connects only while Online play is
- * on, through the ad hoc control library the game started (hle_net_netconf_adhoc_step). Every
- * refusal is named on stderr and finishes the dialog the way a person backing out of it does,
- * CANCEL, never 0, which a caller reads as a connection that was made. A PSP with no access point
- * kept the dialog RUNNING until the person acted (PSP-HLE-UTILITY-DIALOG-001 captures, not
- * acceptance-eligible); the result it then writes is UNMEASURED. */
+ * so an access point action never connects; an ad hoc action connects only while Online play or
+ * Local play is on, through the ad hoc control library the game started
+ * (hle_net_netconf_adhoc_step). Every refusal is named on stderr and finishes the dialog the way a
+ * person backing out of it does, CANCEL, never 0, which a caller reads as a connection that was
+ * made. A PSP with no access point kept the dialog RUNNING until the person acted
+ * (PSP-HLE-UTILITY-DIALOG-001 captures, not acceptance-eligible); the result it then writes is
+ * UNMEASURED. */
 static int netconf_begin(uint32_t param, uint32_t *result, int *action_out, uint32_t *group_out) {
     const uint32_t action = MEM_R32(param + NETCONF_ACTION_OFFSET);
     const uint32_t adhoc = MEM_R32(param + NETCONF_ADHOC_OFFSET);
@@ -867,9 +868,9 @@ static int netconf_begin(uint32_t param, uint32_t *result, int *action_out, uint
     char group[9];
     netconf_group_text(readable ? adhoc : 0u, group);
     if (!hle_net_online_play()) {
-        fprintf(stderr, "sceUtilityNetconf: ad hoc %s of group \"%s\" refused: Online play is off; "
-                "the dialog finishes CANCELLED (result %u, UNMEASURED)\n", what, group,
-                (unsigned)*result);
+        fprintf(stderr, "sceUtilityNetconf: ad hoc %s of group \"%s\" refused: "
+                "Online play and Local play are both off; the dialog finishes CANCELLED "
+                "(result %u, UNMEASURED)\n", what, group, (unsigned)*result);
         return 0;
     }
     if (!readable) {
@@ -1095,10 +1096,15 @@ static uint32_t utility_dialog_shutdown(UtilityDialog *d) {
  * Abort, one during or after ShutdownStart, and one after the dialog is back to NONE all return
  * 0x80110001. Here the slot keeps its last type after a shutdown, so "never started" is the slot
  * held by no message dialog (WRONG_TYPE) and every other state but RUNNING is INVALID_STATUS.
- * The result an aborted dialog writes to the common block is not in the capture: it is
- * SCE_UTILITY_DIALOG_RESULT_ABORT (2) as PPSSPP Core/Dialog writes it (a behaviour reference, not
- * a PSP measurement). An answer this model already wrote at the dialog's first Update (the default
- * button, utility_dialog_update) stays; what buttonPressed holds after an abort is not measured.
+ * That Abort came well after the 8th Update. A later capture, tests/utility/dialog/abort.expected (added in
+ * 5c8d925c), shows that an early Abort finishes at the dialog's 8th Update, with 0 in the message
+ * dialog's own result word (+0x30) and buttonPressed unchanged. That is with one Update per vblank:
+ * with one every other vblank the test's author saw 6, so it is not a plain count. This model differs: it finishes on
+ * the next Update at any time, does not write +0x30, and keeps an answer it already wrote at the
+ * first Update (the default button, utility_dialog_update).
+ * Neither capture prints the common result (+0x1c), so it is UNMEASURED. This model writes 2, which
+ * PPSSPP's Core/Dialog/PSPDialog.h names SCE_UTILITY_DIALOG_RESULT_ABORT; PPSSPP's message dialog
+ * sets no common result on an abort (PSPMsgDialog.cpp, the same at 3bc60270 and v2.0).
  * An abort while the window shows the dialog closes it there and writes no answer (#3389). */
 static uint32_t utility_dialog_abort(UtilityDialog *d) {
     dialog_lock();
@@ -1423,7 +1429,17 @@ static int osk_collect(void) {
     if (!p) return 1;
     int nf = (int)MEM_R32(p + 0x30);                       /* datacount */
     uint32_t fields = MEM_R32(p + 0x34);                   /* SceUtilityOskData[] */
-    if (nf < 1 || nf > 8 || !fields) return 1;
+    if (nf < 1 || nf > 8) {
+        fprintf(stderr, "osk: %d fields at 0x%08" PRIx32 " cannot be shown (1 to 8 fields are "
+                "taken); no field is read or written, the result words included, and the keyboard "
+                "ends (unmeasured)\n", nf, fields);
+        return 1;
+    }
+    if (!fields) {
+        fprintf(stderr, "osk: no field array (field count %d); no field is read or written, the "
+                "result words included, and the keyboard ends (unmeasured)\n", nf);
+        return 1;
+    }
     uint32_t array_bytes;
     if (!sr_size_mul_ok((uint32_t)nf, OSK_DATA_BYTES, &array_bytes) ||
         !sr_guest_span_readable(fields, array_bytes) || !sr_guest_span_writable(fields, array_bytes)) {
