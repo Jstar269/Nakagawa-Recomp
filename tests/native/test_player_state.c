@@ -20389,8 +20389,8 @@ static void test_saves_work_record(void) {
 }
 
 /* #5625 with #6086: on the worker a folder too big for a backup is left out, named, never read and never
-   deleted, and the count the page shows leaves it out. A stop while the folders are measured ends the
-   work like any other. Mutants: its size left in the total; the watch not asked while measuring. */
+   deleted, and the count the page shows leaves it out. A stop anywhere leaves it alone too.
+   Mutants: its size left in the total; the folder not skipped by the removal. */
 static void test_saves_work_beside_a_big_install(void) {
     static const char installed[] = "PSP/GAME/SVK05625INST/DATA.BIN";
     static const char inner[] = "PSP/GAME/SVK05625INST/SUB/ONE.BIN";
@@ -20399,6 +20399,7 @@ static void test_saves_work_beside_a_big_install(void) {
     PlayerSaveBackup newest;
     char save[96], expected[256], error[NK_MAX_PATH * 2 + 512];
     stick_fixture_make(&s, "SVK05625");
+    removal_test_drop_library(s.app); /* another case's games are not in this library */
     snprintf(save, sizeof(save), "%s/DATA.BIN", s.own);
     stick_test_big_file(s.paths.stick, installed);
     stick_test_file(s.paths.stick, inner, "one");
@@ -20437,8 +20438,10 @@ static void test_saves_work_beside_a_big_install(void) {
     }
     assert(probe.at > 6u && probe.at < 100u && !watch.stopped && usage.used > 0u);
 
-    assert(player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
-    assert(s.app->game_count == 1 && stick_test_missing(s.paths.stick, s.own));
+    const bool removed = player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error,
+                                                         sizeof(error));
+    if (!removed) fprintf(stderr, "beside a big install: %s\n", error);
+    assert(removed && s.app->game_count == 1 && stick_test_missing(s.paths.stick, s.own));
     assert(!stick_test_missing(s.paths.stick, installed));
     assert(stick_test_has_text(s.paths.stick, inner, "one"));
     stick_fixture_free(&s);
