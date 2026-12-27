@@ -4027,6 +4027,9 @@ int main(int argc, char **argv) {
             "cache/packages/TEST00097/aot-stages/.build-x-abcd1234",
             "experimental/TEST00097/module-stage-abcd1234",
             f"titles/{disc_id}/.build-own-folder",
+            f"cache/n3ds/{disc_id}",
+            f"exports/n3ds/.{disc_id}.previous-1",
+            f"cache/packages/{disc_id}/aot-stages/.n3ds-codegen",
         ]
         locks: list[Path] = []
 
