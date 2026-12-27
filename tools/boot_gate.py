@@ -76,6 +76,9 @@ ACE_ON_RE = re.compile(r"(?:^|\s)ACE_MODE: on \(")
 # "ACE_MODE: present upscale <mode>" line and a phase=present_upscale boot event. Its window is
 # enhanced, so it is never boot evidence either.
 PRESENT_UPSCALE_RE = re.compile(r"(?:^|\s)ACE_MODE: present upscale (\S+)")
+# A library survey (tools/library_survey.py, #4011) stamps its run log on the first line: such a run
+# may go on past a gap, so its log is a list of leads and never boot evidence.
+LIBRARY_SURVEY_RE = re.compile(r"^LIBRARY_SURVEY: on \(")
 # A run whose timing package is active (SR_EXPERIMENTAL_60HZ=1 with a timing_frame_presentation
 # package built in, #3946) runs rewritten game logic, with or without an Ace line. The generated
 # startup says so in a phase=timing_active event (src/rt/hle_route.c) and, when the build records
@@ -139,6 +142,7 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
     malformed_paths = 0
     faults: list[str] = []
     ace_mode = False
+    library_survey = False
     present_upscale: str | None = None
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         for line_number, line in enumerate(handle, 1):
@@ -153,6 +157,8 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
                 faults.append(line.strip())
             if ACE_ON_RE.search(line):
                 ace_mode = True
+            if LIBRARY_SURVEY_RE.search(line):
+                library_survey = True
             upscale = PRESENT_UPSCALE_RE.search(line)
             if upscale and present_upscale is None:
                 present_upscale = upscale.group(1)
@@ -237,6 +243,8 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
         reasons.append("present-upscale-run")
     if timing_package:
         reasons.append("timing-package-run")
+    if library_survey:
+        reasons.append("library-survey-run")
 
     ok = not reasons
     last_phase = phases[-1] if phases else "not-started"
@@ -262,6 +270,7 @@ def parse_log(path: str, *, allow_present_only: bool = False) -> dict:
         "aceMode": ace_mode,
         "presentUpscale": present_upscale,
         "timingPackage": timing_package,
+        "librarySurvey": library_survey,
         "disqualifyingReasons": reasons,
         "events": events,
         "logPath": os.path.abspath(path),
