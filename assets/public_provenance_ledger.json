@@ -13008,10 +13008,13 @@
     },
     {
       "path": "tests/fixtures/psp_oracle/threadman_user_imports.S",
-      "classification": "synthetic_fixture",
+      "classification": "project_authored_attested",
       "evidence": {
-        "source": "path-reviewed fixture/test census",
-        "statement": "fixture or test data is synthetic and contains no retail bytes"
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "psp-oracle-threadman-user-import-block",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
       }
     },
     {
@@ -18407,17 +18410,6 @@
       }
     },
     {
-      "path": "tools/build_graph_snapshot.py",
-      "classification": "project_authored_attested",
-      "evidence": {
-        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
-        "record_id": "build-and-ci-gate-tooling-20260909",
-        "evidence_tier": "S",
-        "authorship": "project-authored-independent record",
-        "upstream_attribution": null
-      }
-    },
-    {
       "path": "tools/build_installer.py",
       "classification": "project_authored_attested",
       "evidence": {
@@ -19834,17 +19826,6 @@
       }
     },
     {
-      "path": "tools/portability_inventory.py",
-      "classification": "project_authored_attested",
-      "evidence": {
-        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
-        "record_id": "build-and-ci-gate-tooling-20260909",
-        "evidence_tier": "S",
-        "authorship": "project-authored-independent record",
-        "upstream_attribution": null
-      }
-    },
-    {
       "path": "tools/ppm2png.py",
       "classification": "upstream_derived",
       "evidence": {
@@ -20598,17 +20579,6 @@
       "evidence": {
         "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
         "record_id": "c-gap-test-infrastructure",
-        "evidence_tier": "S",
-        "authorship": "project-authored-independent record",
-        "upstream_attribution": null
-      }
-    },
-    {
-      "path": "tools/test_build_graph_snapshot.py",
-      "classification": "project_authored_attested",
-      "evidence": {
-        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
-        "record_id": "build-and-ci-gate-tooling-20260909",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
@@ -22395,17 +22365,6 @@
       "evidence": {
         "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
         "record_id": "tools-unit-tests-1811",
-        "evidence_tier": "S",
-        "authorship": "project-authored-independent record",
-        "upstream_attribution": null
-      }
-    },
-    {
-      "path": "tools/test_portability_inventory.py",
-      "classification": "project_authored_attested",
-      "evidence": {
-        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
-        "record_id": "build-and-ci-gate-tooling-20260909",
         "evidence_tier": "S",
         "authorship": "project-authored-independent record",
         "upstream_attribution": null
