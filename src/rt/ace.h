@@ -366,7 +366,8 @@ void ace_set_twin_running(void);
 void ace_set_af_effective(int af, const char *reason);
 /* The supersampling factor the renderer could give (ENHANCEMENT_CONTRACT.md 10.21): below the
  * request, the run records the factor and `reason` and says so in one "ACE_MODE: ssaa" line; 1 or
- * less marks supersampling unavailable with `reason`. Does nothing unless ssaa was asked for. */
+ * less marks supersampling unavailable with `reason`. The request itself, after a lower factor (a
+ * change of render scale, #3391), ends that record. Does nothing unless ssaa was asked for. */
 void ace_set_ssaa_effective(int factor, const char *reason);
 /* The active features in words, joined by " \xC2\xB7 " ("16x filtering \xC2\xB7 crisp keyboard"),
  * for the pause menu caption and the launch notice. Empty with Ace off. */

@@ -456,9 +456,11 @@ LIBS       ?= -lSDL3 $(VULKAN_LIB_NAME) $(WIN_ONLY_LIBS) $(POSIX_RUNTIME_LIBS)
 # binds the library's own references, so the library exports only what is declared visible
 # (nk_android_title_main, JNI_OnLoad, the Java_* entry points) and a call between generated
 # bodies or a read of a runtime global goes through no PLT or GOT entry (#3968); CMake's
-# nk_add_title_runtime does the same.
+# nk_add_title_runtime does the same. -mno-outline-atomics: Android's Clang builds for the first
+# 64-bit Arm CPUs and turns each atomic operation into a call that picks the instructions at run
+# time; inline, the operation needs no newer CPU and no call (#4665).
 ifeq ($(NK_TARGET_OS),android)
-override CFLAGS += -fPIC -fvisibility=hidden
+override CFLAGS += -fPIC -fvisibility=hidden -mno-outline-atomics
 TITLE_OUTPUT = $(BUILD_DIR)/lib$(GAME_NAME).so
 TITLE_LINK_FLAGS := -shared -Wl,-Bsymbolic -Wl,--wrap=exit -Wl,--wrap=_exit -Wl,--wrap=_Exit -Wl,--wrap=atexit
 TITLE_ANDROID_OBJ = $(BUILD_DIR)/nk_android_title.o

@@ -42,12 +42,6 @@
 static NkGlyphConfig s_cfg;
 static char s_start_line[384];   /* what the last nk_glyph_init printed */
 
-void nk_glyph_configure(const NkGlyphConfig *cfg) {
-    s_cfg = cfg ? *cfg : (NkGlyphConfig){ 0 };
-}
-
-const NkGlyphConfig *nk_glyph_config(void) { return &s_cfg; }
-
 size_t nk_glyph_admission_line(const NkGlyphConfig *cfg, char *out, size_t cap) {
     if (!out || cap == 0) return 0;
     out[0] = '\0';

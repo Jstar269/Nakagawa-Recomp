@@ -155,11 +155,11 @@ def _c_body(text: str, name: str, relative: str) -> str:
 ROUTE_SOURCES = (
     "tools/nk_cli.py", "tools/title_codegen_plan.py", "tools/package_notices.py",
     "tools/imports.py", "tools/psp_import_table.py", "tools/analyze.py", "tools/codegen.py",
-    "tools/nk_core/iso_inspect.py",
+    "tools/nk_core/iso_inspect.py", "tools/nk_core/n3ds_export.py",
 )
 ROUTE_EXCEPTIONS = {
     "PackageRouteError": 0, "ImportTableError": 0, "ExperimentalModuleIntakeError": 0,
-    "ExperimentalProfileBuildError": 0,
+    "ExperimentalProfileBuildError": 0, "N3dsExportError": 0,
 }
 
 #: Player and core sources whose literals the problem report can show.
@@ -174,7 +174,7 @@ PLAYER_NOT_CODES = {
     "AUDIO_OUTPUT", "DATA_ROOT", "DISC_SFO", "GAME_BUILD", "GUEST_MODULES", "RUNTIME_PACKAGE", "SYSTEM_FONTS",
     "TITLE_PROFILE",
     # PARAM.SFO keys, disc folders and placeholders
-    "DISC_ID", "DISC_VERSION", "PSP_GAME",
+    "DISC_ID", "DISC_VERSION", "PSP_GAME", "SAVEDATA_PARAMS",
     # the success status of a decrypt (nk_psp_status_name for NK_PSP_OK)
     "VALIDATED_DECRYPTED",
     # how a disc check ended, in the player's DISC_CHECK log line (NkDiscVerifyResult)
@@ -187,7 +187,7 @@ PLAYER_NOT_CODES = {
     "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET", "WINDOW_EXPOSED", "WINDOW_MINIMIZED",
     "WINDOW_RESTORED", "MODAL_EXPOSE", "FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN",
     "QUEUE_BEHIND_BUILD_CHECK", "SYNC_DURING_BUILD_CHECK", "SETTINGS_WRITABLE",
-    "DISPLAY_SCALE_CHANGED", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
+    "DISPLAY_SCALE_CHANGED", "KEY_DOWN", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
     "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_F", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD",
     "END_OTHER_PACKAGE_BUILD",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
