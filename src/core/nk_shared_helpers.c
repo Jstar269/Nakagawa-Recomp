@@ -4,6 +4,11 @@
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
+/* struct stat's st_mtim and st_ctim (nk_shared_posix_stat_times_ns): a strict -std=c99 build has
+   them only with POSIX.1-2008 asked for. */
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "nk_shared_helpers.h"
 #include "nk_platform.h"
