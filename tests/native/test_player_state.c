@@ -34436,8 +34436,8 @@ static void test_texture_pack_zip(void) {
         assert(work.stopped && !nk_platform_file_exists(installed) &&
                player_app_title_pack_from_zip(app, "TEST95011"));
         assert(!player_app_removal_finish(app, &work, why, sizeof(why)));
-        assert(app->game_count == 1 &&
-               player_settings_title_pack(&app->settings, "TEST95011") == NULL);
+        assert(app->game_count == 2 && player_app_find_game_by_disc_id(app, "TEST95011") == 0);
+        assert(player_settings_title_pack(&app->settings, "TEST95011") == NULL);
     }
 
     /* Removing the game counts the copy, deletes it and forgets it. */
