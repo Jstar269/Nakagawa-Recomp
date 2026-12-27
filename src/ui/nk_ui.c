@@ -682,6 +682,17 @@ void nk_ui_cancel_press(NkUi *ui) {
     if (ui != NULL) ui->pointer_press_id = 0u;
 }
 
+void nk_ui_open_page(NkUi *ui) {
+    size_t i;
+    if (ui == NULL) return;
+    /* Pages share container ids (every card page is one card), so the old page's scroll would
+       carry over. A page that keeps a scroll of its own asks for it when it is drawn. */
+    for (i = 0u; i < ui->laid_count; ++i) {
+        nk_ui_clay_scroll_to(ui->clay, ui->laid_ids[i], 0.0f);
+    }
+    nk_ui_focus_open_page(ui->focus_graph);
+}
+
 void nk_ui_drop_input(NkUi *ui) {
     if (ui == NULL) return;
     ui->event_count = 0u;
@@ -1909,10 +1920,17 @@ static void nk_ui_ring_band(NkUi *ui, NkUiId id, uint32_t part, float expand, fl
     }
 }
 
+/* A part of the focus ring in whole device px, at least one. */
+static float nk_ui_ring_px(float width, float density) {
+    return fmaxf(floorf(width * density + 0.5f), 1.0f);
+}
+
 /* The focus ring sits outside the element: 3 px accent, 3 px gap, radius =
-   element radius + 6. High contrast: a 4 px white ring between 2 px black
-   keylines, so it reads on any colour. Each band is a Clay floating element
-   on the focused control, the container open now. */
+   element radius + 6. The theme's ground colour fills the gap and goes 1 px
+   past the accent, so whatever lies under the ring, the accent only ever
+   touches that dark edge (test_focus_ring_contrast). High contrast: a 4 px
+   white ring between 2 px black keylines, so it reads on any colour. Each band
+   is a Clay floating element on the focused control, the container open now. */
 void nk_ui_focus_ring(NkUi *ui, NkUiId id, float corner_radius) {
     float radius;
     /* Touch moves no focus a person would follow, so the ring waits for a key or a pad. */
@@ -1934,8 +1952,19 @@ void nk_ui_focus_ring(NkUi *ui, NkUiId id, float corner_radius) {
                         NK_UI_FOCUS_HC_RING_WIDTH, radius + outer - NK_UI_FOCUS_HC_KEYLINE,
                         0xFFFFFFFFu);
     } else {
-        float grow = NK_UI_FOCUS_RING_GAP + NK_UI_FOCUS_RING_WIDTH;
-        nk_ui_ring_band(ui, id, 0xF0u, grow, NK_UI_FOCUS_RING_WIDTH, radius + grow,
+        /* Each part is a whole number of device px, which the painter counts from the control's
+           own drawn edges (nk_ui_clay_ring_rect). The gap then never goes over the control's own
+           edge, as it did at 125 %; and in a small window the edge and the gap each keep at least
+           one px, so a control filled with the accent (a primary button) never joins the ring. */
+        const float density = ui->scale.density;
+        const float accent = nk_ui_ring_px(NK_UI_FOCUS_RING_WIDTH, density);
+        const float dark = nk_ui_ring_px(NK_UI_FOCUS_RING_EDGE, density);
+        const float reach = nk_ui_ring_px(NK_UI_FOCUS_RING_GAP + NK_UI_FOCUS_RING_WIDTH +
+                                          NK_UI_FOCUS_RING_EDGE, density);
+        const float outer = fmaxf(reach, dark + accent + 1.0f) / density;
+        const float edge = dark / density;
+        nk_ui_ring_band(ui, id, 0xF0u, outer, outer, radius + outer, ui->theme.surface);
+        nk_ui_ring_band(ui, id, 0xF1u, outer - edge, NK_UI_FOCUS_RING_WIDTH, radius + outer - edge,
                         ui->theme.focus);
     }
 }
@@ -2807,6 +2836,13 @@ void nk_ui_focus(NkUi *ui, NkUiId id) {
     }
 }
 
+void nk_ui_focus_return(NkUi *ui, NkUiId id) {
+    if (ui != NULL) {
+        nk_ui_focus_page_returns(ui->focus_graph);
+        nk_ui_focus(ui, id);
+    }
+}
+
 void nk_ui_register_button(NkUi *ui, NkUiId id, uint32_t flags) {
     nk_ui_register_button_between(ui, id, flags, 0u, 0u);
 }
@@ -2905,6 +2941,19 @@ bool nk_ui_scroll_state(const NkUi *ui, NkUiId id, NkUiScrollState *out) {
 
 bool nk_ui_element_rect(const NkUi *ui, NkUiId id, NkUiRect *out) {
     return ui != NULL && out != NULL && nk_ui_clay_element_rect(ui->clay, id, out);
+}
+
+bool nk_ui_appeared(const NkUi *ui, NkUiId id) {
+    return ui != NULL && nk_ui_clay_appeared(ui->clay, id);
+}
+
+bool nk_ui_pointer_at(const NkUi *ui, float *x, float *y) {
+    if (ui == NULL || x == NULL || y == NULL || !ui->pointer_hover || !ui->pointer_inside) {
+        return false;
+    }
+    *x = ui->pointer_x;
+    *y = ui->pointer_y;
+    return true;
 }
 
 bool nk_ui_scroll_in_motion(const NkUi *ui) {
