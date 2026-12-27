@@ -101,6 +101,7 @@ typedef enum {
     NK_ZIP_ERR_EXISTS,            /* extraction: the file is in the folder already */
     NK_ZIP_ERR_LEFT_OUT,          /* writing a folder: an entry in it could not be archived */
     NK_ZIP_ERR_INFLATE,           /* a DEFLATE entry's data is damaged (NkZipReadOptions only) */
+    NK_ZIP_ERR_STOPPED,           /* the caller's NkZipWatch said to stop */
     NK_ZIP_STATUS_COUNT
 } NkZipStatus;
 
@@ -212,6 +213,17 @@ NkZipStatus nk_zip_reader_open_stream_with(NkZipReader **out, FILE *file,
    caller extracts into a fresh folder and deletes it on failure. */
 NkZipStatus nk_zip_reader_extract(NkZipReader *reader, const char *folder, NkZipError *err);
 
+/* Work on a slow drive that can be watched and stopped: asked before every entry with 0, and after
+   every block of an entry's contents with the bytes just read. False stops the work with
+   NK_ZIP_ERR_STOPPED, which is a failure like any other: no archive stays, and a folder that was
+   being extracted into is the caller's to delete. */
+typedef struct {
+    bool (*step)(void *ctx, uint64_t bytes);
+    void *ctx;
+} NkZipWatch;
+/* From here on the reader's verify and extract ask `watch`, which must outlive the reader. */
+void nk_zip_reader_watch(NkZipReader *reader, const NkZipWatch *watch);
+
 /* ---- Writer ---- */
 
 typedef struct NkZipWriter NkZipWriter;
@@ -259,6 +271,12 @@ NkZipStatus nk_zip_write_folder(const char *folder, const char *zip_path, uint16
 NkZipStatus nk_zip_write_paths(const char *folder, const char *const *paths, size_t count,
                                const char *zip_path, uint16_t dos_date, uint16_t dos_time,
                                size_t *out_entries, uint64_t *out_bytes, NkZipError *err);
+
+/* nk_zip_write_paths, or nk_zip_write_folder with NULL `paths`, that asks `watch` (NULL for none). */
+NkZipStatus nk_zip_write_watched(const char *folder, const char *const *paths, size_t count,
+                                 const char *zip_path, uint16_t dos_date, uint16_t dos_time,
+                                 size_t *out_entries, uint64_t *out_bytes,
+                                 const NkZipWatch *watch, NkZipError *err);
 
 /* SHA-256 over the relative paths and contents in writer order, with archive
  * CRC verification. A folder and its archive from nk_zip_write_folder match,

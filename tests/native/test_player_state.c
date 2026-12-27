@@ -98,6 +98,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -19222,6 +19224,27 @@ static void test_remove_stick_notice(const char *disc, bool shared, bool unclaim
     stick_fixture_free(&s);
 }
 
+/* The look for a save to bring in, on this thread; its dates are kept for the question. */
+static PlayerBringInLook s_bring_in_look;
+
+static NkMemstickCollisionResult bring_in_offer_now(const PlayerApp *app, int index,
+                                                    NkMemstickPlanUnit *offer) {
+    if (player_app_bring_in_look_begin(app, index, &s_bring_in_look))
+        player_bring_in_look_run(&s_bring_in_look);
+    *offer = s_bring_in_look.found.offer;
+    return s_bring_in_look.found.result;
+}
+
+/* Bring In's three parts on this thread. */
+static NkMemstickCollisionResult bring_in_now(PlayerApp *app, int index,
+                                              const NkMemstickPlanUnit *offer) {
+    static PlayerBringInWork work;
+    const NkMemstickCollisionResult begun = player_app_bring_in_begin(app, index, offer, &work);
+    if (begun != NK_MEMSTICK_COLLISION_COPIED) return begun;
+    player_bring_in_work_run(&work);
+    return player_app_bring_in_finish(app, &work);
+}
+
 /* A backup of game `index` on the shared stick, which must succeed: its path in `out`. */
 static void stick_test_back_up(PlayerApp *app, int index, const char *stamp, char *out,
                                size_t out_size) {
@@ -19231,6 +19254,909 @@ static void stick_test_back_up(PlayerApp *app, int index, const char *stamp, cha
     if (result != PLAYER_SAVES_DONE) fprintf(stderr, "backup %s: %s\n", stamp, error);
     assert(result == PLAYER_SAVES_DONE);
 }
+
+/* ---- #6086: Back up, Restore and Add a save on a worker ---- */
+
+typedef struct {
+    unsigned at, calls; /* says no at question `at`, from 1; 0: never */
+    bool dies;          /* the process ends there instead */
+} SavesWorkProbe;
+
+static bool saves_work_step(void *context, uint64_t done, uint64_t total) {
+    SavesWorkProbe *probe = (SavesWorkProbe *)context;
+    assert(done <= total);
+    if (++probe->calls != probe->at) return true;
+#ifndef _WIN32
+    if (probe->dies) _exit(0);
+#endif
+    return false;
+}
+
+#if defined(NK_SAVES_TEST_SEAMS)
+/* Everything below a folder, a line each: what a file holds as its size and a sum. */
+typedef struct {
+    char *lines[4096];
+    size_t count;
+    char folder[NK_MAX_PATH * 2];
+} SavesTree;
+
+static bool saves_tree_add(const char *name, bool is_dir, void *context) {
+    SavesTree *tree = (SavesTree *)context;
+    char path[NK_MAX_PATH * 2 + 256], line[NK_MAX_PATH * 2 + 320];
+    if (!strcmp(name, ".nakagawa-stick.lock")) return true;
+    assert(snprintf(path, sizeof(path), "%s%c%s", tree->folder, nk_platform_path_separator(), name) <
+           (int)sizeof(tree->folder));
+    unsigned long size = 0ul, sum = 5381ul;
+    if (!is_dir) {
+        FILE *file = nk_fopen_utf8(path, "rb");
+        assert(file);
+        for (int c; (c = fgetc(file)) != EOF; ++size) sum = (sum * 33ul + (unsigned long)c) & 0xfffffffful;
+        fclose(file);
+    }
+    snprintf(line, sizeof(line), "%s %s %lu %lx", path, is_dir ? "folder" : "file", size, sum);
+    assert(tree->count < sizeof(tree->lines) / sizeof(tree->lines[0]));
+    tree->lines[tree->count] = (char *)malloc(strlen(line) + 1u);
+    assert(tree->lines[tree->count]);
+    memcpy(tree->lines[tree->count++], line, strlen(line) + 1u);
+    if (is_dir) {
+        const size_t length = strlen(tree->folder);
+        memcpy(tree->folder, path, strlen(path) + 1u);
+        assert(nk_platform_list_dir(path, saves_tree_add, tree));
+        tree->folder[length] = '\0';
+    }
+    return true;
+}
+
+static int saves_tree_order(const void *left, const void *right) {
+    return strcmp(*(char *const *)left, *(char *const *)right);
+}
+
+static void saves_tree_read(const char *const *folders, size_t count, SavesTree *tree) {
+    memset(tree, 0, sizeof(*tree));
+    for (size_t i = 0u; i < count; ++i) {
+        snprintf(tree->folder, sizeof(tree->folder), "%s", folders[i]);
+        if (!nk_platform_path_missing(folders[i]))
+            assert(nk_platform_list_dir(folders[i], saves_tree_add, tree));
+    }
+    qsort(tree->lines, tree->count, sizeof(tree->lines[0]), saves_tree_order);
+}
+
+static void saves_tree_free(SavesTree *tree) {
+    for (size_t i = 0u; i < tree->count; ++i) free(tree->lines[i]);
+    tree->count = 0u;
+}
+
+static bool saves_tree_same(const char *const *folders, size_t count, const SavesTree *before) {
+    SavesTree after;
+    saves_tree_read(folders, count, &after);
+    bool same = after.count == before->count;
+    for (size_t i = 0u; same && i < after.count; ++i) same = !strcmp(after.lines[i], before->lines[i]);
+    saves_tree_free(&after);
+    return same;
+}
+
+static void saves_tree_unchanged(const char *const *folders, size_t count, const SavesTree *before) {
+    if (saves_tree_same(folders, count, before)) return;
+    SavesTree after;
+    saves_tree_read(folders, count, &after);
+    for (size_t i = 0u; i < before->count; ++i) fprintf(stderr, "was %s\n", before->lines[i]);
+    for (size_t i = 0u; i < after.count; ++i) fprintf(stderr, "is  %s\n", after.lines[i]);
+    assert(!"the saves changed");
+}
+
+static PlayerSavesWork s_saves_work;
+
+static PlayerSavesResult saves_work_now(PlayerApp *app, PlayerSavesJob job, const char *path,
+                                        bool replace, SavesWorkProbe *probe) {
+    PlayerSavesWork *work = &s_saves_work;
+    assert(player_app_saves_work_begin(app, 0, job, path, replace, false, work));
+    work->watch.step = probe ? saves_work_step : NULL;
+    work->watch.context = probe;
+    player_saves_work_run(work);
+    const PlayerSavesResult result = player_app_saves_work_finish(app, work);
+    assert(!app->saves_job.running && !work->app);
+    assert(work->watch.stopped == (result == PLAYER_SAVES_STOPPED));
+    assert(result != PLAYER_SAVES_STOPPED || !work->error[0]);
+    return result;
+}
+
+static void saves_work_big_file(const char *root, const char *relative, char seed) {
+    char path[NK_MAX_PATH * 3];
+    stick_test_file(root, relative, "");
+    stick_test_path(path, sizeof(path), root, relative);
+    FILE *file = nk_fopen_utf8(path, "wb");
+    assert(file);
+    for (int i = 0; i < 150000; ++i) assert(fputc((i * 7 + i / 256 + seed) & 0xff, file) != EOF);
+    assert(fclose(file) == 0);
+}
+
+#ifndef _WIN32
+/* Holds the work in the middle of its copy until the other process says go. */
+typedef struct {
+    int ready, go;
+    bool paused;
+} SavesWorkPause;
+
+static bool saves_work_pause(void *context, uint64_t done, uint64_t total) {
+    SavesWorkPause *pause = (SavesWorkPause *)context;
+    char byte = 'r';
+    if (pause->paused || !total || !done) return true;
+    pause->paused = true;
+    return write(pause->ready, &byte, 1u) == 1 && read(pause->go, &byte, 1u) == 1;
+}
+
+static unsigned s_saves_work_moves, s_saves_work_dies_at;
+static void saves_work_dies_before_move(const char *from) {
+    (void)from;
+    if (++s_saves_work_moves == s_saves_work_dies_at) _exit(0);
+}
+
+/* Runs the work in a process of its own that ends at question `at`, or before move `move`. False
+   when it got to its end instead. */
+static bool saves_work_killed(PlayerApp *app, PlayerSavesJob job, const char *path, bool replace,
+                              unsigned at, unsigned move) {
+    int status = 0;
+    fflush(NULL);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        SavesWorkProbe probe = {at, 0u, true};
+        if (move) {
+            s_saves_work_moves = 0u;
+            s_saves_work_dies_at = move;
+            g_player_saves_test_before_move = saves_work_dies_before_move;
+        }
+        (void)saves_work_now(app, job, path, replace, &probe);
+        _exit(3);
+    }
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
+    assert(WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 3);
+    return WEXITSTATUS(status) == 0;
+}
+#endif
+
+/* No unfinished copy, and no record of one, in the folders. */
+static void saves_work_left_nothing(const char *const *folders, size_t count) {
+    static SavesTree now;
+    saves_tree_read(folders, count, &now);
+    for (size_t i = 0u; i < now.count; ++i) {
+        const char *line = now.lines[i];
+        if (strstr(line, ".zip file ")) continue; /* a whole backup */
+        if (strstr(line, ".zip.part") || strstr(line, ".nakagawa-save-") || strstr(line, "-restore-2") ||
+            strstr(line, "-add-2")) {
+            /* A save that a restore or an add replaced is in Kept copies, or beside the folder. */
+            const bool kept = strstr(line, NK_MEMSTICK_KEPT_COPIES_NAME) != NULL;
+            if (!kept) fprintf(stderr, "left behind: %s\n", line);
+            assert(kept);
+        }
+    }
+    saves_tree_free(&now);
+}
+
+/* One piece of work on the saves in `live`, stopped and killed at every question it asks, until it
+   gets to its end; `all` are the folders it may write in. A stop leaves nothing. After a kill the
+   game's saves are whole, and what lies around then is no backup and stops no later work. */
+static void saves_work_every_question(PlayerApp *app, PlayerSavesJob job, const char *path,
+                                      bool replace, const char *live, const char *const *all,
+                                      size_t all_count) {
+    static SavesTree before, saves;
+    SavesWorkProbe probe = {0u, 0u, false};
+    size_t backups = 0u, now = 0u;
+    (void)player_app_list_save_backups(app, 0, NULL, 0u, &backups);
+    saves_tree_read(&live, 1u, &saves);
+    for (;;) {
+        saves_tree_read(all, all_count, &before);
+        ++probe.at;
+        probe.calls = 0u;
+        const PlayerSavesResult result = saves_work_now(app, job, path, replace, &probe);
+        if (result != PLAYER_SAVES_STOPPED) {
+            if (result != PLAYER_SAVES_DONE) fprintf(stderr, "%s\n", s_saves_work.error);
+            assert(result == PLAYER_SAVES_DONE && s_saves_work.watch.committed);
+            /* The bar got to its end. */
+            assert(s_saves_work.watch.total > 0u &&
+                   s_saves_work.watch.done == s_saves_work.watch.total);
+            break;
+        }
+        assert(probe.calls == probe.at); /* a stop is not asked twice */
+        saves_tree_unchanged(all, all_count, &before);
+        saves_tree_free(&before);
+#ifndef _WIN32
+        assert(saves_work_killed(app, job, path, replace, probe.at, 0u));
+        saves_tree_unchanged(&live, 1u, &saves);
+        /* The page opens, as the next start does: what was unfinished is gone, and only a whole
+           backup that was taken first can be new. */
+        PlayerSaveUnitSummary summary;
+        (void)player_app_list_save_units(app, 0, NULL, 0u, &summary);
+        saves_work_left_nothing(all, all_count);
+#endif
+    }
+    assert(probe.at > 12u);
+    (void)player_app_list_save_backups(app, 0, NULL, 0u, &now);
+    /* A kill can leave a whole backup that was taken first; never a part of one. */
+    assert(now > backups || job == PLAYER_SAVES_JOB_ADD);
+    PlayerSaveBackup list[64];
+    const size_t listed = player_app_list_save_backups(app, 0, list, 64u, &now);
+    for (size_t i = 0u; i < listed; ++i) {
+        NkZipReader *reader = NULL;
+        NkZipError zerr;
+        assert(nk_zip_reader_open_file(&reader, list[i].path, &zerr) == NK_ZIP_OK &&
+               nk_zip_reader_verify(reader, &zerr) == NK_ZIP_OK);
+        nk_zip_reader_close(reader);
+    }
+    saves_tree_free(&before);
+    saves_tree_free(&saves);
+}
+
+#ifndef _WIN32
+/* The work on a disk with room for `room` bytes in a file, as on one that fills up. */
+static PlayerSavesResult saves_work_on_full_disk(PlayerApp *app, PlayerSavesJob job,
+                                                 const char *path, bool replace, unsigned room) {
+    struct rlimit before, full;
+    void (*handler)(int) = signal(SIGXFSZ, SIG_IGN);
+    assert(getrlimit(RLIMIT_FSIZE, &before) == 0);
+    full = before;
+    full.rlim_cur = room;
+    assert(setrlimit(RLIMIT_FSIZE, &full) == 0);
+    const PlayerSavesResult result = saves_work_now(app, job, path, replace, NULL);
+    assert(setrlimit(RLIMIT_FSIZE, &before) == 0);
+    (void)signal(SIGXFSZ, handler);
+    return result;
+}
+#endif
+
+/* Every move of a restore or an add refused in turn: where the saves are as they were, the backup the
+   work took first goes too. Where a refused move was carried out all the same, as a network drive can
+   report it, that backup stays. */
+/* Makes the folder above the one asked for, and no more, as a drive that fills up in between. */
+static bool saves_work_refuses_half_made(const char *path, bool folder) {
+    char parent[NK_MAX_PATH * 2];
+    if (!folder) return false;
+    assert(player_path_parent_folder(path, parent, sizeof(parent)) && nk_platform_mkdir_p(parent));
+    return true;
+}
+
+static bool saves_work_sweep(const char *name, bool is_dir, void *context) {
+    char path[NK_MAX_PATH * 2];
+    removal_test_path(path, sizeof(path), (const char *)context, name, NULL, NULL);
+    if (is_dir && !strncmp(name, ".SVO06086", 9u)) assert(nk_platform_remove_tree(path, NULL));
+    return true;
+}
+
+static void saves_work_refused_moves(PlayerApp *app, PlayerSavesJob job, const char *path,
+                                     const char *live, const char *root, const SavesTree *saves) {
+    size_t before = 0u, after = 0u;
+    unsigned refused = 0u;
+    static SavesTree whole;
+    saves_tree_read(&root, 1u, &whole);
+    for (int carried_out = 0; carried_out < 2; ++carried_out) {
+        for (unsigned nth = 1u; nth < 12u; ++nth) {
+            (void)player_app_list_save_backups(app, 0, NULL, 0u, &before);
+            if (carried_out) player_saves_test_lose_rename_replies(nth, false);
+            else player_saves_test_fail_rename(nth);
+            const PlayerSavesResult result = saves_work_now(app, job, path, true, NULL);
+            player_saves_test_fail_rename(0u);
+            (void)player_app_list_save_backups(app, 0, NULL, 0u, &after);
+            if (result == PLAYER_SAVES_DONE) break;
+            assert(result == PLAYER_SAVES_FAILED && s_saves_work.error[0]);
+            ++refused;
+            const bool same = saves_tree_same(&live, 1u, saves);
+            if (!carried_out) {
+                /* Nothing new anywhere, not even an empty folder in Kept copies. */
+                assert(same && after == before);
+                if (nth <= 2u) saves_tree_unchanged(&root, 1u, &whole);
+            }
+            /* A save that is out of its place is in the backup. */
+            if (!same) {
+                assert(after > before);
+                PlayerSaveUnitSummary summary;
+                (void)player_app_list_save_units(app, 0, NULL, 0u, &summary);
+                assert(saves_work_now(app, job, path, true, NULL) == PLAYER_SAVES_DONE);
+            }
+        }
+    }
+    assert(refused > 2u);
+    saves_tree_free(&whole);
+    /* Where the new save could not get its place and the old one not back, the copy is kept. */
+    char folder[NK_MAX_PATH];
+    snprintf(folder, sizeof(folder), "%s", root);
+    assert(nk_platform_list_dir(folder, saves_work_sweep, folder));
+}
+
+/* The same work once more, over what it did: killed before every move, and refused by the disk at
+   every file it writes. The page, once opened, has the saves back, whole. */
+static void saves_work_every_move(PlayerApp *app, PlayerSavesJob job, const char *path,
+                                  const char *live, const char *const *all, size_t all_count) {
+    (void)all;
+    (void)all_count;
+    static SavesTree saves;
+    saves_tree_read(&live, 1u, &saves);
+#ifndef _WIN32
+    unsigned move = 1u;
+    PlayerSaveUnitSummary summary;
+    for (; saves_work_killed(app, job, path, true, 0u, move); ++move) {
+        (void)player_app_list_save_units(app, 0, NULL, 0u, &summary); /* the page opens */
+        assert(!summary.problem[0]);
+        saves_work_left_nothing(all, all_count);
+        saves_tree_unchanged(&live, 1u, &saves);
+    }
+    assert(move > (job == PLAYER_SAVES_JOB_BACK_UP ? 1u : 3u));
+    saves_tree_unchanged(&live, 1u, &saves);
+    size_t backups = 0u, now = 0u;
+    (void)player_app_list_save_backups(app, 0, NULL, 0u, &backups);
+    for (unsigned room = 0u; room <= 140000u; room += 20000u) {
+        assert(saves_work_on_full_disk(app, job, path, true, room) == PLAYER_SAVES_FAILED &&
+               s_saves_work.error[0]);
+        saves_tree_unchanged(&live, 1u, &saves);
+        saves_work_left_nothing(all, all_count);
+    }
+    (void)player_app_list_save_backups(app, 0, NULL, 0u, &now);
+    assert(now == backups);
+#endif
+    for (unsigned nth = 1u;; ++nth) {
+        nk_zip_test_fail(NK_ZIP_SEAM_SYNC_FAIL, nth);
+        const PlayerSavesResult result = saves_work_now(app, job, path, true, NULL);
+        nk_zip_test_reset();
+        saves_tree_unchanged(&live, 1u, &saves);
+        if (result == PLAYER_SAVES_DONE) break;
+        assert(result == PLAYER_SAVES_FAILED && s_saves_work.error[0]);
+    }
+    if (job != PLAYER_SAVES_JOB_BACK_UP) saves_work_refused_moves(app, job, path, live, all[0], &saves);
+    if (job != PLAYER_SAVES_JOB_BACK_UP && player_app_saves_place(NULL) == PLAYER_SAVES_SHARED_STICK) {
+        /* The folders in Kept copies can't all be made: the ones that were go again. */
+        static SavesTree whole;
+        saves_tree_read(all, 1u, &whole);
+        g_player_saves_test_refuse_aside = saves_work_refuses_half_made;
+        assert(saves_work_now(app, job, path, true, NULL) == PLAYER_SAVES_FAILED);
+        g_player_saves_test_refuse_aside = NULL;
+        saves_tree_unchanged(all, 1u, &whole);
+        saves_tree_free(&whole);
+    }
+    saves_tree_free(&saves);
+}
+
+/* How often the reading of the page asks whether to go on. */
+static unsigned saves_page_questions(PlayerApp *app, PlayerSavesPage *page) {
+    SavesWorkProbe probe = {0u, 0u, false};
+    assert(player_app_saves_page_begin(app, 0, page));
+    page->watch.step = saves_work_step;
+    page->watch.context = &probe;
+    player_saves_page_run(page);
+    assert(player_app_saves_page_finish(app, page, app->games[0].disc_id));
+    return probe.calls;
+}
+
+/* #6100: the Saves page's list, read on a worker over a copy of the app. It says what the single
+   functions say, a stop is no answer, and a refused save that is gone leaves the app's own list. */
+static void test_saves_page_list(void) {
+    enum { PAGE_MANY = 30 };
+    for (int on_stick = 0; on_stick < 2; ++on_stick) {
+        StickFixture s;
+        PlayerSavesPage *page = (PlayerSavesPage *)calloc(1, sizeof(*page));
+        assert(page);
+        if (on_stick) {
+            stick_fixture_make(&s, "SVO06100");
+        } else {
+            memset(&s, 0, sizeof(s));
+            removal_fixture_make(&s.f, "SVO06100");
+            s.app = removal_test_app(&s.f, "SVO06100");
+        }
+        PlayerApp *app = s.app;
+        assert(saves_work_now(app, PLAYER_SAVES_JOB_BACK_UP, NULL, false, NULL) == PLAYER_SAVES_DONE);
+        char folder[NK_MAX_PATH], name[96];
+        assert(player_app_save_backup_folder(&app->games[0], folder, sizeof(folder)));
+        for (unsigned i = 0u; i < PAGE_MANY; ++i) {
+            snprintf(name, sizeof(name), "SVO06100-saves-20251226-1200%02u.zip", i);
+            stick_test_file(folder, name, "a backup");
+            snprintf(name, sizeof(name), "PSP/SAVEDATA/SVO06100DATA00/PART%02u.BIN", i);
+            stick_test_file(on_stick ? s.paths.stick : s.f.saves, name, "a part");
+            snprintf(name, sizeof(name), "PSP/SAVEDATA/OTHERS%02u/DATA.BIN", i);
+            if (on_stick) stick_test_file(s.paths.stick, name, "another game's");
+        }
+        PlayerSaveUnit units[PLAYER_SAVES_PAGE_LINES];
+        PlayerSaveUnitSummary summary;
+        PlayerSaveBackup backup;
+        size_t backups = 0u;
+        uint64_t bytes = 0u;
+        const size_t listed = player_app_list_save_units(app, 0, units, PLAYER_SAVES_PAGE_LINES, &summary);
+        assert(player_app_list_save_backups(app, 0, &backup, 1u, &backups) == 1u &&
+               backups == PAGE_MANY + 1u);
+
+        SavesWorkProbe probe = {0u, 0u, false};
+        do {
+            ++probe.at;
+            probe.calls = 0u;
+            assert(player_app_saves_page_begin(app, 0, page));
+            page->watch.step = saves_work_step;
+            page->watch.context = &probe;
+            player_saves_page_run(page);
+            assert(page->watch.stopped == (probe.calls == probe.at));
+            if (page->watch.stopped) assert(!player_app_saves_page_finish(app, page, "SVO06100"));
+        } while (page->watch.stopped);
+        /* Asked at least once for each file, each save and each backup, so that a stop never waits for
+           all of them. */
+        assert(probe.calls > (on_stick ? 3u : 2u) * PAGE_MANY);
+        assert(player_app_saves_page_finish(app, page, "SVO06100"));
+        assert(!page->app && !strcmp(page->disc_id, "SVO06100"));
+        assert(page->unit_count == listed && !memcmp(&page->summary, &summary, sizeof(summary)));
+        for (size_t i = 0u; i < listed; ++i)
+            assert(!strcmp(page->units[i].path, units[i].path) && page->units[i].bytes == units[i].bytes);
+        assert(page->backup_count == PAGE_MANY + 1u && page->backup_total == PAGE_MANY + 1u &&
+               !strcmp(page->backups[0].path, backup.path));
+        if (on_stick) assert(page->summary.place == PLAYER_SAVES_SHARED_STICK && listed > 0u);
+        else assert(player_app_measure_saves(s.f.saves, &bytes) && bytes > 0u &&
+                    page->old_bytes == bytes && !page->old_part_unread);
+
+        /* A refused save that is gone: off the list, but not off one that a run made meanwhile. */
+        for (int run = 1; run >= 0; --run) {
+            PlayerRefusedSave *refused = &app->refused_saves[0];
+            memset(refused, 0, sizeof(*refused));
+            snprintf(refused->disc_id, sizeof(refused->disc_id), "SVO06100");
+            snprintf(refused->name, sizeof(refused->name), "SVO06100GONE");
+            refused->on_stick = on_stick != 0;
+            app->refused_save_count = 1u;
+            assert(player_app_saves_page_begin(app, 0, page));
+            player_saves_page_run(page);
+            if (run) snprintf(refused->name, sizeof(refused->name), "SVO06100NEW");
+            assert(player_app_saves_page_finish(app, page, "SVO06100"));
+            assert(page->refused_count == 0u && app->refused_save_count == (run ? 1u : 0u));
+        }
+        if (on_stick) {
+            /* Asked for each folder of Kept copies too, and for each game of the library: once for the
+               game, once for its record and once for what was brought in for it. */
+            assert(nk_platform_mkdir_p(s.paths.claims));
+            const unsigned asked = saves_page_questions(app, page);
+            for (unsigned i = 0u; i < PAGE_MANY; ++i) {
+                snprintf(name, sizeof(name), "Kept copies/OTHER%02u/DATA.BIN", i);
+                stick_test_file(s.f.saves_root, name, "kept");
+            }
+            const unsigned kept = saves_page_questions(app, page);
+            assert(kept >= asked + PAGE_MANY);
+            const int games = app->game_count;
+            assert(games + (int)PAGE_MANY <= MAX_LIBRARY_GAMES);
+            for (unsigned i = 0u; i < PAGE_MANY; ++i) {
+                GameRecord *game = &app->games[app->game_count++];
+                memset(game, 0, sizeof(*game));
+                snprintf(game->disc_id, sizeof(game->disc_id), "TEST2%04u", i);
+            }
+            assert(saves_page_questions(app, page) >= kept + 3u * PAGE_MANY);
+            app->game_count = games;
+            /* A stop there is no trouble with the stick: the log names none. */
+            const size_t logged = player_dev_log_count(app);
+            for (probe.at = 1u;; ++probe.at) {
+                probe.calls = 0u;
+                if (saves_work_now(app, PLAYER_SAVES_JOB_BACK_UP, NULL, false, &probe) != PLAYER_SAVES_STOPPED)
+                    break;
+            }
+            for (size_t i = logged; i < player_dev_log_count(app); ++i)
+                assert(!strstr(player_dev_log_line(app, i), "units were not read"));
+        }
+        /* A reading that was stopped is no answer: it changes nothing in the app either. */
+        app->refused_save_count = 1u;
+        snprintf(app->refused_saves[0].disc_id, sizeof(app->refused_saves[0].disc_id), "SVO06100");
+        snprintf(app->refused_saves[0].name, sizeof(app->refused_saves[0].name), "SVO06100GONE");
+        app->refused_saves[0].on_stick = on_stick != 0;
+        assert(player_app_saves_page_begin(app, 0, page));
+        player_saves_page_run(page);
+        assert(page->app->refused_save_count == 0u);
+        page->watch.stopped = true;
+        assert(!player_app_saves_page_finish(app, page, "SVO06100") && app->refused_save_count == 1u);
+        /* Another game's page, or none, does not show this list. */
+        assert(player_app_saves_page_begin(app, 0, page));
+        assert(!player_app_saves_page_finish(app, page, "RMV01305"));
+        assert(player_app_saves_page_begin(app, 0, page));
+        assert(!player_app_saves_page_finish(app, page, NULL));
+        /* The page was left: the copy is freed and nothing else happens. */
+        assert(player_app_saves_page_begin(app, 0, page));
+        assert(!player_app_saves_page_finish(NULL, page, "SVO06100") && !page->app);
+        /* No list is read while a game starts: that takes the stick's lock. */
+        app->launch_pending = true;
+        assert(!player_app_saves_page_begin(app, 0, page) && !page->app);
+        app->launch_pending = false;
+        free(page);
+        char titles[NK_MAX_PATH * 2];
+        stick_test_path(titles, sizeof(titles), s.f.data_root, "titles");
+        (void)nk_platform_remove_tree(titles, NULL);
+        if (on_stick) {
+            stick_fixture_free(&s);
+        } else {
+            (void)nk_platform_remove_tree(s.f.saves_root, NULL);
+            remove(app->library.library_path);
+            free(app);
+        }
+    }
+    puts("[PLAYER_STATE_TEST] THE SAVES PAGE'S LIST ON A WORKER PASSED");
+}
+
+/* The record is on the disk, whole, before the folder it names is made. */
+static char s_work_order_root[NK_MAX_PATH];
+static unsigned s_work_order_seen;
+
+static bool work_order_find(const char *name, bool is_dir, void *context) {
+    if (is_dir && name[0] == '.' && strstr(name, "-restore-")) *(bool *)context = true;
+    return true;
+}
+
+static void work_order_sync(const char *step, const char *path) {
+    char record[NK_MAX_PATH * 2];
+    bool made = false;
+    if (strcmp(step, "sync") || strcmp(path, s_work_order_root)) return;
+    stick_test_path(record, sizeof(record), path, ".nakagawa-save-work");
+    if (nk_platform_path_missing(record)) return;
+    FILE *file = nk_fopen_utf8(record, "rb");
+    char text[512] = "";
+    assert(file && fread(text, 1u, sizeof(text) - 1u, file) > 0u && fclose(file) == 0);
+    if (strncmp(text, "folder ", 7u) != 0 || s_work_order_seen++ != 0u) return; /* the first one */
+    assert(strstr(text, "\nend\n") && nk_platform_list_dir(path, work_order_find, &made));
+    assert(!made);
+}
+
+/* The record that names an unfinished copy for the next start: only what it names goes, and a record
+   that is cut short, or names anything else, removes nothing and is put aside. */
+static void saves_work_open_page(PlayerApp *app) {
+    PlayerSaveUnitSummary summary;
+    (void)player_app_list_save_units(app, 0, NULL, 0u, &summary);
+    assert(!summary.problem[0]);
+}
+
+static void test_saves_work_record(void) {
+    static const char disc[] = "SVO06087";
+    RemovalFixture f;
+    removal_fixture_make(&f, disc);
+    PlayerApp *app = removal_test_app(&f, disc);
+    char record[NK_MAX_PATH * 2], aside[NK_MAX_PATH * 2], left[NK_MAX_PATH * 2], file[NK_MAX_PATH * 3];
+    char backups[NK_MAX_PATH], whole[NK_MAX_PATH * 2], part[NK_MAX_PATH * 2 + 8], text[NK_MAX_PATH];
+    static const char folder[] = ".SVO06087-restore-20261226-120000";
+    assert(player_app_saves_place(NULL) == PLAYER_SAVES_OLD_FOLDER);
+    assert(player_app_save_backup_folder(&app->games[0], backups, sizeof(backups)));
+    stick_test_path(record, sizeof(record), f.saves_root, ".nakagawa-save-work");
+    stick_test_path(aside, sizeof(aside), f.saves_root, ".nakagawa-save-work.unused");
+    stick_test_path(left, sizeof(left), f.saves_root, folder);
+    stick_test_path(file, sizeof(file), left, "DATA.BIN");
+    stick_test_path(whole, sizeof(whole), backups, "SVO06087-saves-20261226-120000.zip");
+    snprintf(part, sizeof(part), "%s.part", whole);
+    assert(nk_platform_mkdir_p(backups));
+
+    /* Cut short at every byte: nothing goes. Whole: only what it names goes. */
+    snprintf(text, sizeof(text), "folder %s\nlive %s/SAVE.BIN\nend\n", folder, disc);
+    for (size_t length = 0u; length <= strlen(text); ++length) {
+        stick_test_file(left, "DATA.BIN", "a copy");
+        write_text_file(whole, "a whole backup");
+        write_text_file(part, "a part of one");
+        FILE *out = nk_fopen_utf8(record, "wb");
+        assert(out && fwrite(text, 1u, length, out) == length && fclose(out) == 0);
+        (void)nk_remove_utf8(aside);
+        saves_work_open_page(app);
+        assert(nk_platform_path_missing(record));
+        assert(nk_platform_path_missing(left) == (length == strlen(text)));
+        assert(nk_platform_path_missing(aside) == (length == strlen(text)));
+        assert(saves_test_has_text(whole, "a whole backup") && saves_test_has_text(part, "a part of one"));
+    }
+    /* Whole, but naming what is no unfinished copy of the work: a save, a finished backup, a path out of
+       its folder, a file where a folder belongs, or a copy beside a save that is not in its place. */
+    static const char *const refused[] = {
+        "folder SVO06087\nend\n",
+        "folder .SVO06087\nend\n",
+        "folder .SVO06087-restore-20261226-12000\nend\n",
+        "folder .SVO06087-remove-20261226-120000\nend\n",
+        "folder .SVO06087-restore-20261226-120000/..\nend\n",
+        "folder ../.SVO06087-restore-20261226-120000\nend\n",
+        "folder .SVO06087-restore-20261226-120000\nlive SVO06087/GONE.BIN\nend\n",
+        "folder .SVO06087-restore-20261226-120000\nlive ../SVO06087\nend\n",
+        "folder .SVO06087-restore-20261226-120000\nand more\nend\n",
+        "folder .SVO06087-add-20261226-120001\nend\n",
+        "backup SVO06087 SVO06087-saves-20261226-120000.zip\nend\n",
+        "backup SVO06087 ../SVO06087-saves-20261226-120000.zip.part\nend\n",
+        "backup SVO06087 OTHER00001-saves-20261226-120000.zip.part\nend\n",
+        "backup ../SVO06087 SVO06087-saves-20261226-120000.zip.part\nend\n",
+        "backup SVO06087\nend\n",
+        "end\n",
+    };
+    const char *const folders[] = {f.saves, left, backups};
+    stick_test_file(left, "DATA.BIN", "a copy");
+    stick_test_file(f.saves_root, ".SVO06087-add-20261226-120001", "a file");
+    static SavesTree before;
+    saves_tree_read(folders, 3u, &before);
+    for (size_t i = 0u; i < sizeof(refused) / sizeof(refused[0]); ++i) {
+        (void)nk_remove_utf8(aside);
+        write_text_file(record, refused[i]);
+        saves_work_open_page(app);
+        assert(nk_platform_path_missing(record) && saves_test_has_text(aside, refused[i]));
+        saves_tree_unchanged(folders, 3u, &before);
+    }
+    saves_tree_free(&before);
+#ifndef _WIN32
+    /* A link in the copy's place stays, and what it leads to. */
+    char link[NK_MAX_PATH * 2];
+    stick_test_path(link, sizeof(link), f.saves_root, ".SVO06087-restore-20261226-120002");
+    assert(symlink(f.saves, link) == 0);
+    write_text_file(record, "folder .SVO06087-restore-20261226-120002\nend\n");
+    saves_work_open_page(app);
+    assert(nk_platform_path_missing(record) && nk_platform_dir_exists(f.saves) && unlink(link) == 0);
+#endif
+    /* Stopped between the backup's name and the record's end: the finished backup stays. */
+    assert(nk_remove_utf8(part) == 0);
+    write_text_file(record, "backup SVO06087 SVO06087-saves-20261226-120000.zip.part\nend\n");
+    saves_work_open_page(app);
+    assert(nk_platform_path_missing(record) && saves_test_has_text(whole, "a whole backup"));
+    /* A clean-up that was stopped half way goes on. */
+    stick_test_path(file, sizeof(file), left, "DATA.BIN");
+    assert(nk_remove_utf8(file) == 0);
+    write_text_file(record, text);
+    saves_work_open_page(app);
+    assert(nk_platform_path_missing(record) && nk_platform_path_missing(left));
+    /* While another launcher holds the lock nothing is read or removed. */
+    NkMemstickPaths paths;
+    NkFileLock lock;
+    assert(nk_memstick_layout_paths(f.saves_root, &paths));
+    stick_test_file(left, "DATA.BIN", "a copy");
+    write_text_file(record, text);
+    assert(nk_platform_file_lock_acquire(&lock, paths.lock, 0u));
+    saves_work_open_page(app);
+    assert(saves_test_has_text(record, text) && nk_platform_dir_exists(left));
+    /* And a backup works all the same, with no record of its own. */
+    assert(saves_work_now(app, PLAYER_SAVES_JOB_BACK_UP, NULL, false, NULL) == PLAYER_SAVES_DONE);
+    assert(!s_saves_work.watch.root[0] && saves_test_has_text(record, text));
+    nk_platform_file_lock_release(&lock);
+    saves_work_open_page(app);
+    assert(nk_platform_path_missing(record) && nk_platform_path_missing(left));
+
+    /* A copy that can't be removed yet, as while a program has it open, is left to the next start. */
+    char pick[NK_MAX_PATH * 2];
+    stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick-6087");
+    stick_test_sfo(pick, "SVO06087DATA01/PARAM.SFO");
+    saves_work_big_file(pick, "SVO06087DATA01/DATA.BIN", 5);
+    stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick-6087/SVO06087DATA01");
+    SavesWorkProbe later = {12u, 0u, false};
+    player_saves_test_fail_remove(1u);
+    assert(saves_work_now(app, PLAYER_SAVES_JOB_ADD, pick, false, &later) == PLAYER_SAVES_STOPPED);
+    player_saves_test_fail_remove(0u);
+    assert(saves_test_entries_containing(f.saves_root, ".SVO06087DATA01-add-") == 1u);
+    assert(!nk_platform_path_missing(record));
+    saves_work_open_page(app);
+    assert(saves_test_entries_containing(f.saves_root, ".SVO06087DATA01-add-") == 0u);
+    assert(nk_platform_path_missing(record));
+    stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick-6087");
+    assert(nk_platform_remove_tree(pick, NULL));
+
+    /* A record that can't be written stops nothing. */
+    assert(nk_platform_mkdir_p(record));
+    stick_test_file(record, "IN.USE", "");
+    assert(saves_work_now(app, PLAYER_SAVES_JOB_BACK_UP, NULL, false, NULL) == PLAYER_SAVES_DONE);
+    assert(!s_saves_work.watch.noted);
+    assert(nk_platform_remove_tree(record, NULL));
+    (void)nk_platform_remove_tree(aside, NULL);
+
+#ifndef _WIN32
+    /* Two launchers: one is in the middle of a backup while the other opens the page. */
+    int ready[2], go[2], status = 0;
+    char byte = 0;
+    assert(pipe(ready) == 0 && pipe(go) == 0);
+    fflush(NULL);
+    const pid_t child = fork();
+    assert(child >= 0);
+    if (child == 0) {
+        SavesWorkPause pause = {ready[1], go[0], false};
+        /* Its own ends alone: when the other process ends, the wait for its word ends too. */
+        assert(close(ready[0]) == 0 && close(go[1]) == 0);
+        assert(player_app_saves_work_begin(app, 0, PLAYER_SAVES_JOB_BACK_UP, NULL, false, false,
+                                           &s_saves_work));
+        s_saves_work.watch.step = saves_work_pause;
+        s_saves_work.watch.context = &pause;
+        player_saves_work_run(&s_saves_work);
+        _exit(player_app_saves_work_finish(app, &s_saves_work) == PLAYER_SAVES_DONE && pause.paused ? 0 : 3);
+    }
+    assert(read(ready[0], &byte, 1u) == 1);
+    assert(!nk_platform_path_missing(record));
+    saves_work_open_page(app);
+    assert(!nk_platform_path_missing(record) && saves_test_entries_containing(backups, ".zip.part") == 1u);
+    assert(write(go[1], "g", 1u) == 1);
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(nk_platform_path_missing(record) && saves_test_entries_containing(backups, ".zip.part") == 0u);
+    for (int i = 0; i < 2; ++i) assert(close(ready[i]) == 0 && close(go[i]) == 0);
+#endif
+
+    /* A restore, in the game's old folder. */
+    PlayerSaveBackup newest;
+    assert(nk_remove_utf8(whole) == 0); /* the made-up one from above */
+    assert(player_app_list_save_backups(app, 0, &newest, 1u, NULL) == 1u);
+    snprintf(s_work_order_root, sizeof(s_work_order_root), "%s", f.saves_root);
+    s_work_order_seen = 0u;
+    g_player_saves_test_watch_disk = work_order_sync;
+    assert(saves_work_now(app, PLAYER_SAVES_JOB_RESTORE, newest.path, false, NULL) == PLAYER_SAVES_DONE);
+    g_player_saves_test_watch_disk = NULL;
+    assert(s_work_order_seen > 0u);
+
+#ifndef _WIN32
+    /* A record, a copy or a save that can't be looked at for a moment is no damage: all stays, and the
+       next start does it. As root nothing is refused, so then this part has nothing to see. */
+    if (geteuid() != 0) {
+        stick_test_file(left, "DATA.BIN", "a copy");
+        write_text_file(record, "folder .SVO06087-restore-20261226-120000\nend\n");
+        assert(chmod(record, 0) == 0);
+        saves_work_open_page(app);
+        assert(!nk_platform_path_missing(record) && nk_platform_dir_exists(left));
+        assert(chmod(record, 0600) == 0);
+        write_text_file(record, "folder .SVO06087-restore-20261226-120000\nlive SVO06087/IN/SAVE\nend\n");
+        stick_test_file(f.saves, "IN/SAVE/DATA.BIN", "a save");
+        char inner[NK_MAX_PATH * 2];
+        stick_test_path(inner, sizeof(inner), f.saves, "IN");
+        assert(chmod(inner, 0) == 0);
+        saves_work_open_page(app);
+        assert(!nk_platform_path_missing(record) && nk_platform_dir_exists(left));
+        assert(chmod(inner, 0700) == 0);
+        saves_work_open_page(app);
+        assert(nk_platform_path_missing(record) && nk_platform_path_missing(left));
+        assert(nk_platform_remove_tree(inner, NULL));
+    }
+#endif
+
+    /* The launch's own automatic backup failed; one made here by hand settles that. */
+    app->save_backup_failed = true;
+    snprintf(app->save_backup_disc_id, sizeof(app->save_backup_disc_id), "%s", disc);
+    snprintf(app->save_backup_notice, sizeof(app->save_backup_notice), "not backed up");
+    SavesWorkProbe stop = {1u, 0u, false};
+    assert(saves_work_now(app, PLAYER_SAVES_JOB_BACK_UP, NULL, false, &stop) == PLAYER_SAVES_STOPPED);
+    assert(app->save_backup_failed && app->save_backup_notice[0]);
+    assert(saves_work_now(app, PLAYER_SAVES_JOB_BACK_UP, NULL, false, NULL) == PLAYER_SAVES_DONE);
+    assert(!app->save_backup_failed && !app->save_backup_notice[0]);
+
+    /* The system's sentence in the middle of ours. */
+    char reason[] = "Access is denied.", none[] = "No space left on device", dots[] = "...";
+    player_saves_test_drop_full_stop(reason);
+    player_saves_test_drop_full_stop(none);
+    player_saves_test_drop_full_stop(dots);
+    assert(!strcmp(reason, "Access is denied") && !strcmp(none, "No space left on device") && !dots[0]);
+
+    (void)nk_platform_remove_tree(f.saves_root, NULL);
+    (void)nk_platform_remove_tree(backups, NULL);
+    remove(app->library.library_path);
+    free(app);
+    puts("[PLAYER_STATE_TEST] ONLY A WHOLE RECORD REMOVES AN UNFINISHED COPY PASSED");
+}
+
+/* #6086: the three are done by a worker over a copy of the app, and can be stopped. In the game's
+   old folder and on the shared stick. */
+static void test_saves_work_stops_anywhere(void) {
+    static const char disc[] = "SVO06086";
+    for (int on_stick = 0; on_stick < 2; ++on_stick) {
+        StickFixture s;
+        SavesWorkProbe probe = {0u, 0u, false};
+        PlayerSaveBackup list[64];
+        PlayerSavesWork *second = (PlayerSavesWork *)calloc(1, sizeof(*second));
+        char own[64], pick[NK_MAX_PATH * 2], titles[NK_MAX_PATH * 2], file[96];
+        assert(second);
+        if (on_stick) {
+            stick_fixture_make(&s, disc);
+        } else {
+            memset(&s, 0, sizeof(s));
+            removal_fixture_make(&s.f, disc);
+            s.app = removal_test_app(&s.f, disc);
+        }
+        PlayerApp *app = s.app;
+        assert(player_app_saves_place(NULL) ==
+               (on_stick ? PLAYER_SAVES_SHARED_STICK : PLAYER_SAVES_OLD_FOLDER));
+        const char *live = on_stick ? s.paths.stick : s.f.saves;
+        snprintf(own, sizeof(own), "PSP/SAVEDATA/%sDATA00", disc);
+        snprintf(file, sizeof(file), "%s/DATA.BIN", own);
+        char file_own[96];
+        memcpy(file_own, file, sizeof(file_own));
+        saves_work_big_file(live, file, 1);
+        stick_test_path(titles, sizeof(titles), s.f.data_root, "titles");
+        stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick-6086");
+        snprintf(file, sizeof(file), "%sDATA07/PARAM.SFO", disc);
+        stick_test_sfo(pick, file);
+        snprintf(file, sizeof(file), "%sDATA07/SUB/DATA.BIN", disc);
+        saves_work_big_file(pick, file, 2);
+        const char *const all[] = {s.f.saves_root, titles, pick};
+
+        /* Into a game that has no saves yet: a stop takes back the folders made for the first. */
+        if (!on_stick) {
+            char whole[NK_MAX_PATH * 2];
+            stick_test_path(whole, sizeof(whole), native_test_get_root(), "pick-6086/");
+            snprintf(whole + strlen(whole), sizeof(whole) - strlen(whole), "%sDATA07", disc);
+            assert(nk_platform_remove_tree(s.f.saves, NULL));
+            do {
+                assert(nk_platform_path_missing(s.f.saves));
+                ++probe.at;
+                probe.calls = 0u;
+            } while (saves_work_now(app, PLAYER_SAVES_JOB_ADD, whole, false, &probe) ==
+                     PLAYER_SAVES_STOPPED);
+            assert(s_saves_work.result == PLAYER_SAVES_DONE && probe.at > 4u);
+            assert(nk_platform_remove_tree(s.f.saves, NULL));
+            saves_work_big_file(live, file_own, 1);
+        }
+
+        /* While it runs nothing else starts, and the page stays. */
+        static SavesTree unmade;
+        saves_tree_read(all, 3u, &unmade);
+        probe.calls = 0u;
+        assert(player_app_saves_work_begin(app, 0, PLAYER_SAVES_JOB_BACK_UP, NULL, false, false,
+                                           &s_saves_work));
+        assert(app->saves_job.running && player_app_page_is_held(app));
+        assert(!player_app_saves_work_begin(app, 0, PLAYER_SAVES_JOB_BACK_UP, NULL, false, false,
+                                            second) && !second->app);
+        app->older_saves_state = PLAYER_OLDER_SAVES_UNKNOWN;
+        assert(!player_app_older_saves_check_due(app, 1u));
+        player_app_request_launch(app, 0);
+        assert(player_app_take_launch_request(app, false) == -1);
+        assert(!player_app_factory_reset(app, "20261226-000000"));
+        player_app_set_view(app, VIEW_LIBRARY);
+        s_saves_work.watch.step = saves_work_step;
+        s_saves_work.watch.context = &probe;
+        probe.at = 1u;
+        player_saves_work_run(&s_saves_work);
+        assert(player_app_saves_work_finish(app, &s_saves_work) == PLAYER_SAVES_STOPPED);
+        assert(!player_app_page_is_held(app));
+        saves_tree_unchanged(all, 3u, &unmade); /* not even an empty folder for backups */
+        saves_tree_free(&unmade);
+
+        /* A backup, of a game that has none yet: a stop takes back the folder too. */
+        const size_t logged = player_dev_log_count(app);
+        saves_work_every_question(app, PLAYER_SAVES_JOB_BACK_UP, NULL, false, live, all, 3u);
+        assert(player_dev_log_count(app) > logged); /* the worker's lines came over */
+        saves_work_every_move(app, PLAYER_SAVES_JOB_BACK_UP, NULL, live, all, 3u);
+
+        /* A restore over other saves. */
+        assert(player_app_list_save_backups(app, 0, list, 1u, NULL) == 1u);
+        snprintf(file, sizeof(file), "%s/DATA.BIN", own);
+        saves_work_big_file(live, file, 3);
+        static SavesTree newer;
+        saves_tree_read(&live, 1u, &newer);
+        saves_work_every_question(app, PLAYER_SAVES_JOB_RESTORE, list[0].path, false, live, all, 3u);
+        assert(!saves_tree_same(&live, 1u, &newer) && s_saves_work.kept[0]);
+        saves_tree_free(&newer);
+        saves_work_every_move(app, PLAYER_SAVES_JOB_RESTORE, list[0].path, live, all, 3u);
+
+        /* A save that is new, and one that takes the place of another. */
+        stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick-6086/");
+        snprintf(pick + strlen(pick), sizeof(pick) - strlen(pick), "%sDATA07", disc);
+#ifndef _WIN32
+        /* Files nobody may write to, and a disk that fills up during the copy. */
+        static SavesTree untouched;
+        char locked[NK_MAX_PATH * 3];
+        stick_test_path(locked, sizeof(locked), pick, "SUB/DATA.BIN");
+        assert(chmod(locked, 0444) == 0);
+        stick_test_path(locked, sizeof(locked), live, file);
+        assert(chmod(locked, 0444) == 0);
+        saves_tree_read(all, 3u, &untouched);
+        for (unsigned room = 0u; room <= 140000u; room += 20000u) {
+            assert(saves_work_on_full_disk(app, PLAYER_SAVES_JOB_ADD, pick, false, room) ==
+                   PLAYER_SAVES_FAILED && s_saves_work.error[0]);
+            saves_tree_unchanged(all, 3u, &untouched);
+        }
+        saves_tree_free(&untouched);
+#endif
+        saves_work_every_question(app, PLAYER_SAVES_JOB_ADD, pick, false, live, all, 3u);
+#ifndef _WIN32
+        stick_test_path(locked, sizeof(locked), pick, "SUB/DATA.BIN");
+        assert(chmod(locked, 0644) == 0);
+#endif
+        assert(saves_work_now(app, PLAYER_SAVES_JOB_ADD, pick, false, NULL) == PLAYER_SAVES_EXISTS);
+        assert(!strncmp(s_saves_work.added, disc, strlen(disc)));
+        saves_work_big_file(pick, "SUB/DATA.BIN", 4);
+        saves_work_every_question(app, PLAYER_SAVES_JOB_ADD, pick, true, live, all, 3u);
+        snprintf(file, sizeof(file), "PSP/SAVEDATA/%sDATA07", disc);
+        char added[NK_MAX_PATH * 3];
+        stick_test_path(added, sizeof(added), live, file);
+        uint64_t bytes = 0u;
+        assert(player_app_measure_saves(added, &bytes) && bytes > 150000u);
+        saves_work_every_move(app, PLAYER_SAVES_JOB_ADD, pick, live, all, 3u);
+
+        stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick-6086");
+        (void)nk_platform_remove_tree(pick, NULL);
+        (void)nk_platform_remove_tree(s.f.saves_root, NULL);
+        (void)nk_platform_remove_tree(titles, NULL);
+        free(second);
+        if (on_stick) {
+            stick_fixture_free(&s);
+        } else {
+            remove(app->library.library_path);
+            free(app);
+        }
+    }
+    puts("[PLAYER_STATE_TEST] BACK UP, RESTORE AND ADD STOP ANYWHERE AND LEAVE NOTHING PASSED");
+}
+#endif
 
 /* #5945: every save a game made is in its backup, or the page says that it can't know, and
    removing one game never deletes a save another one uses.
@@ -19278,10 +20204,10 @@ static void test_saves_two_games_use_and_unrecorded_ones(void) {
     /* Its old folder gets the save the second game already has on the stick, and Bring in finds
        the same bytes there. */
     stick_test_file(s.f.saves, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's");
-    assert(player_app_bring_in_offer(s.app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(bring_in_offer_now(s.app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     assert(strcmp(offer.name, "RMV01305DATA00") == 0 &&
            offer.decision == NK_MEMSTICK_PLAN_DEDUPLICATE);
-    assert(player_app_bring_in(s.app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(bring_in_now(s.app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     stick_test_back_up(s.app, 0, "20261223-100000", backup, sizeof(backup));
     assert(stick_test_zip_text(backup, "PSP/SAVEDATA/RMV01305DATA00/DATA.BIN", "other's"));
     stick_test_back_up(s.app, 1, "20261223-100000", backup, sizeof(backup));
@@ -31810,7 +32736,7 @@ static void test_save_refused_notice_ends_when_settled(void) {
 static void test_save_notices_end_without_a_stick_or_a_game(void) {
     RemovalFixture f;
     PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
-    char good[NK_MAX_PATH], kept[NK_MAX_PATH], error[NK_MAX_PATH * 2 + 512], events[256] = "";
+    char good[NK_MAX_PATH], error[NK_MAX_PATH * 2 + 512], events[256] = "";
     assert(work);
     removal_fixture_make(&f, "SVO05918");
     PlayerApp *app = removal_test_app(&f, "SVO05918");
@@ -31827,8 +32753,27 @@ static void test_save_notices_end_without_a_stick_or_a_game(void) {
         player_app_stop_game(app);
         assert(strstr(app->save_refused_notice, "SVO05918DATA00"));
         if (!removed) {
-            assert(player_app_restore_saves(app, 0, good, "20261224-120100", kept, sizeof(kept),
-                                            error, sizeof(error)) == PLAYER_SAVES_DONE);
+            if (app->refused_save_count == 0u) { /* the run's Memory Stick was not the page's */
+                PlayerRefusedSave *refused = &app->refused_saves[app->refused_save_count++];
+                snprintf(refused->disc_id, sizeof(refused->disc_id), "SVO05918");
+                snprintf(refused->name, sizeof(refused->name), "SVO05918DATA00");
+            }
+            /* On the worker's copy of the app: stopped it settles nothing, done it does. */
+            static PlayerSavesWork restore;
+            SavesWorkProbe probe = {1u, 0u, false};
+            for (int stopped = 1; stopped >= 0; --stopped) {
+                assert(player_app_saves_work_begin(app, 0, PLAYER_SAVES_JOB_RESTORE, good, false,
+                                                   false, &restore));
+                restore.watch.step = stopped ? saves_work_step : NULL;
+                restore.watch.context = &probe;
+                player_saves_work_run(&restore);
+                assert(strstr(app->save_refused_notice, "SVO05918DATA00"));
+                assert(player_app_saves_work_finish(app, &restore) ==
+                       (stopped ? PLAYER_SAVES_STOPPED : PLAYER_SAVES_DONE));
+                assert(!stopped || (strstr(app->save_refused_notice, "SVO05918DATA00") &&
+                                    app->save_noted_count == 1u && app->refused_save_count == 1u));
+            }
+            assert(app->refused_save_count == 0u && !app->save_noted);
             save_refused_expect(app, "", "a save restored into the old folder is settled");
         }
     }
@@ -38899,9 +39844,9 @@ static void test_memstick_stock_entry(const char *self) {
     nk_memstick_layout_free(&layout);
     memstick_old_files_unchanged(&recovered, 1u);
     NkMemstickPlanUnit offer;
-    assert(player_app_bring_in_offer(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(bring_in_offer_now(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(offer.name, "RECOVER01") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
-    assert(player_app_bring_in(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(bring_in_now(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     assert(run_log_contains(active, "now readable"));
     memstick_old_files_unchanged(&recovered, 1u);
 
@@ -39071,6 +40016,69 @@ static void test_kept_copies_notice_survives_a_failed_start(void) {
    library, marks the game until the save is brought in, records "changed-after-move", and the
    Bring In question names the copies by date, never "the older version". Nothing moves on its
    own. */
+/* A Bring In's step on its worker: stops it, or takes its old save away, once the copy began. */
+typedef struct {
+    const char *from, *to; /* NULL: stop */
+    bool acted;
+} BringInProbe;
+
+static bool bring_in_probe_step(void *context, uint64_t done, uint64_t total) {
+    BringInProbe *probe = (BringInProbe *)context;
+    assert(!(probe->acted && !probe->from));
+    if (!total || !done || probe->acted) return true;
+    probe->acted = true;
+    if (!probe->from) return false;
+    assert(nk_rename_utf8(probe->from, probe->to) == 0);
+    return true;
+}
+
+/* While a Bring In runs nothing else starts on the saves, and one that is stopped, or whose old
+   save goes away in the middle, leaves the library's mark and the stick as they were. */
+static void check_bring_in_stopped_and_source_gone(PlayerApp *app, const char *old_folder,
+                                                   const char *stick,
+                                                   const NkMemstickPlanUnit *offer) {
+    static PlayerBringInWork work, second;
+    char from[NK_MAX_PATH * 3], away[NK_MAX_PATH * 3], file[NK_MAX_PATH + 64];
+    BringInProbe probe = {NULL, NULL, false};
+    const PlayerOlderSavesState looked = app->older_saves_state;
+    snprintf(file, sizeof(file), "PSP/SAVEDATA/%s", offer->name);
+    stick_test_path(from, sizeof(from), old_folder, file);
+    snprintf(away, sizeof(away), "%s-away", old_folder);
+    assert(player_app_bring_in_begin(app, 0, offer, &work) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(app->saves_job.running);
+    app->older_saves_state = PLAYER_OLDER_SAVES_UNKNOWN;
+    assert(!player_app_older_saves_check_due(app, 1u)); /* it reads in the same folder */
+    app->older_saves_state = looked;
+    assert(player_app_bring_in_begin(app, 0, offer, &second) == NK_MEMSTICK_COLLISION_STICK_IN_USE);
+    assert(!player_app_factory_reset(app, "20261225-000000"));
+    assert(!strcmp(app->last_error.error_code, "FACTORY_RESET_BUSY"));
+    player_app_set_view(app, VIEW_LIBRARY);
+    work.step = bring_in_probe_step;
+    work.context = &probe;
+    player_bring_in_work_run(&work);
+    assert(probe.acted && app->saves_job.running);
+    assert(player_app_bring_in_finish(app, &work) == NK_MEMSTICK_COLLISION_STOPPED);
+    assert(!strcmp(nk_memstick_bring_in_result_code(work.result), "BRING_IN_STOPPED"));
+    assert(!app->saves_job.running && app->older_saves_state == looked);
+    assert(player_app_older_save(app, 0));
+    assert(work.next.result == NK_MEMSTICK_COLLISION_STOPPED); /* the page's offer stays */
+    snprintf(file, sizeof(file), "PSP/SAVEDATA/%s/DATA.BIN", offer->name);
+    assert(!stick_test_has_text(stick, file, "older player's progress"));
+
+    probe = (BringInProbe){from, away, false};
+    assert(player_app_bring_in_begin(app, 0, offer, &work) == NK_MEMSTICK_COLLISION_COPIED);
+    work.step = bring_in_probe_step;
+    work.context = &probe;
+    player_bring_in_work_run(&work);
+    const NkMemstickCollisionResult gone = player_app_bring_in_finish(app, &work);
+    assert(probe.acted && (gone == NK_MEMSTICK_COLLISION_SOURCE_UNREADABLE ||
+                           gone == NK_MEMSTICK_COLLISION_SOURCE_CHANGING));
+    /* The page offers what is there now: not the save that went away. */
+    assert(work.next.result == NK_MEMSTICK_COLLISION_COPIED && !work.next.offer.name[0]);
+    assert(!stick_test_has_text(stick, file, "older player's progress"));
+    assert(nk_rename_utf8(away, from) == 0);
+}
+
 static void test_older_saves_after_move(void) {
     const uint32_t moved = 1765000000u;  /* 2025-12-06, the time of the move's record */
     const uint32_t saved = 1765800000u;  /* 2025-12-15 12:00 UTC */
@@ -39188,12 +40196,13 @@ static void test_older_saves_after_move(void) {
 
     /* Bring In asks with the date the older Nakagawa saved it. */
     NkMemstickPlanUnit offer;
-    assert(player_app_bring_in_offer(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(bring_in_offer_now(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(offer.name, "SVO04585DATA09") && offer.decision == NK_MEMSTICK_PLAN_STAGE);
-    player_app_bring_in_words(&offer, question, sizeof(question), note, sizeof(note));
+    player_app_bring_in_words(&s_bring_in_look.found, question, sizeof(question), note, sizeof(note));
     assert(strstr(question, offer.name) && strstr(question, date));
     assert(!strcmp(note, NK_UI_STR(REMOVE_SAVES_BRING_IN_ACTIVE)));
-    assert(player_app_bring_in(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    check_bring_in_stopped_and_source_gone(app, s.f.saves, s.paths.stick, &offer);
+    assert(bring_in_now(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     player_app_check_older_saves(app, false);
     assert(app->older_save_count == 0u && !player_app_older_save(app, 0));
     assert(older_saves_status(&s, "SVO04585", NULL, 0u) == NK_MEMSTICK_SOURCE_MOVED);
@@ -39210,11 +40219,11 @@ static void test_older_saves_after_move(void) {
     older = player_app_older_save(app, 0);
     assert(older && older->saved_at == (int64_t)resaved);
     assert(player_app_save_date_text(resaved, date, sizeof(date)));
-    assert(player_app_bring_in_offer(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(bring_in_offer_now(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     assert(!strcmp(offer.name, s.own + strlen("PSP/SAVEDATA/")) &&
            offer.decision == NK_MEMSTICK_PLAN_KEEP);
     /* The stick's copy was written by the move, today: it is the later one. */
-    player_app_bring_in_words(&offer, question, sizeof(question), note, sizeof(note));
+    player_app_bring_in_words(&s_bring_in_look.found, question, sizeof(question), note, sizeof(note));
     assert(strstr(question, date));
     assert(!strstr(question, "older version") && !strstr(note, "older version"));
     stick_test_path(stick_own, sizeof(stick_own), s.paths.stick, own_file);
@@ -39228,7 +40237,8 @@ static void test_older_saves_after_move(void) {
     char stick_param[NK_MAX_PATH * 3];
     stick_test_path(stick_param, sizeof(stick_param), s.paths.stick, param_file);
     memstick_age_path(stick_param, moved);
-    player_app_bring_in_words(&offer, question, sizeof(question), note, sizeof(note));
+    assert(bring_in_offer_now(app, 0, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    player_app_bring_in_words(&s_bring_in_look.found, question, sizeof(question), note, sizeof(note));
     assert(player_app_save_date_text(moved, other_date, sizeof(other_date)));
     snprintf(expected, sizeof(expected), NK_UI_STR(REMOVE_SAVES_BRING_IN_KEEP_LATER_HERE),
              other_date);
@@ -39491,9 +40501,8 @@ static void test_older_saves_found_after_the_window(void) {
     free(marked);
     /* After one game's save is in, its hint goes at once and the record waits for the worker. */
     NkMemstickPlanUnit offer;
-    assert(player_app_bring_in_offer(app, 5, &offer) == NK_MEMSTICK_COLLISION_COPIED);
-    assert(player_app_bring_in(app, 5, &offer) == NK_MEMSTICK_COLLISION_COPIED);
-    player_app_recheck_older_save(app, 5);
+    assert(bring_in_offer_now(app, 5, &offer) == NK_MEMSTICK_COLLISION_COPIED);
+    assert(bring_in_now(app, 5, &offer) == NK_MEMSTICK_COLLISION_COPIED);
     assert(!player_app_older_save(app, 5) && player_app_older_save(app, 6) &&
            app->older_save_count == OLDER_SAVES_MANY - 1u);
     assert(player_app_older_saves_check_due(app, 1u));
@@ -42153,6 +43162,17 @@ static int run_player_state_test(int argc, char **argv) {
         test_kept_copies_notice_survives_a_failed_start();
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "--saves-work") == 0) {
+        native_test_create_root("saves-work");
+        native_test_isolate_user_data_roots();
+        test_save_notices_end_without_a_stick_or_a_game();
+#if defined(NK_SAVES_TEST_SEAMS)
+        test_saves_page_list();
+        test_saves_work_record();
+        test_saves_work_stops_anywhere();
+#endif
+        return 0;
+    }
     if (argc == 5 && strcmp(argv[1], "--wrap-psn-fixture") == 0) {
         char error[256];
         size_t iso_len, pbp_len;
@@ -42555,6 +43575,11 @@ static int run_player_state_test(int argc, char **argv) {
     test_saves_refuse_a_stick_without_its_record();
     test_homebrew_versions_share_their_stick_folder();
     test_saves_two_games_use_and_unrecorded_ones();
+#if defined(NK_SAVES_TEST_SEAMS)
+    test_saves_page_list();
+    test_saves_work_record();
+    test_saves_work_stops_anywhere();
+#endif
 #if !defined(_WIN32) && !defined(_WIN64)
     test_saves_odd_stick_entry();
 #endif

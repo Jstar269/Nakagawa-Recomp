@@ -739,7 +739,7 @@ static bool player_pick_waits(const PlayerUiNk *ui, const PlayerApp *app, Player
 }
 
 static void player_take_disc_pick(const PlayerUiNk *ui, PlayerApp *app) {
-    if (s_content_import || s_import_discard || player_app_removal_running(app) ||
+    if (s_content_import || s_import_discard || player_app_page_is_held(app) ||
         player_pick_waits(ui, app, PLAYER_PICK_DISC)) return;
     SDL_LockSpinlock(&s_disc_pick_lock);
     void *taken = SDL_SetAtomicPointer(&s_disc_pick, NULL);
@@ -782,7 +782,7 @@ static void player_take_disc_pick(const PlayerUiNk *ui, PlayerApp *app) {
 static void player_open_next_dropped_disc(PlayerApp *app) {
     char path[NK_MAX_PATH];
     if (app->wizard.is_extracting || app->psn_conversion_active || s_content_import ||
-        s_import_discard || player_app_removal_running(app)) return;
+        s_import_discard || player_app_page_is_held(app)) return;
     if (!player_app_drop_take(app, path, sizeof(path))) return;
     player_take_picked_file(app, path);
 }
@@ -808,8 +808,8 @@ static void player_finish_drop(PlayerApp *app, const PlayerUiNk *ui) {
     const bool kept_back = !opens && player_app_drop_kept_by_controls(app);
     if (!opens && !kept_back) return;
     if (app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS) return;
-    /* It waits for the library too while a game is removed (#5531). */
-    if (player_app_removal_running(app)) return;
+    /* It waits for the library too while a game is removed (#5531) or saves are copied. */
+    if (player_app_page_is_held(app)) return;
     if (app->wizard.is_extracting || app->psn_conversion_active) {
         player_app_drop_discard(app, "a game is being set up");
         return;
@@ -1306,7 +1306,12 @@ static void player_take_android_file_pick(const PlayerUiNk *ui, PlayerApp *app) 
     }
 }
 
-static void player_release_save_folder(void) {
+static void player_release_save_folder(const PlayerUiNk *ui) {
+#ifdef NK_PLAYER_UI_REGRESSION_TEST
+    printf("[PLAYER_UI_TEST] save_folder released copying=%d\n", player_ui_nk_saves_job_runs(ui));
+#else
+    (void)ui;
+#endif
     if (!s_save_request) return;
     (void)player_host_save_folder(s_save_request, PLAYER_SAVE_RELEASE, NULL, 0);
     s_save_request = 0;
@@ -1332,7 +1337,7 @@ static void player_poll_save_tree(PlayerUiNk *ui, PlayerApp *app) {
     char check[32];
     (void)snprintf(check, sizeof(check), "%.31s",
                    result == PLAYER_SAVE_UNREADABLE ? app->saves_picked : "");
-    player_release_save_folder();
+    player_release_save_folder(ui);
     player_ui_nk_cancel_save_pick(ui, app);
     if (result == PLAYER_SAVE_UNAVAILABLE) {
         player_app_set_error(app, "SAVES_PICKER_FAILED", "The folder picker didn't open",
@@ -10550,7 +10555,7 @@ static void player_frame_requests(PlayerRun *run) {
        dropped over the nickname question also opens where it was dropped, once that is answered. */
     if ((player_view_is_library(app->active_view) ||
          (app->drop_held && app->active_view == app->drop_held_view)) &&
-        !player_app_removal_running(app) && !app->drop_active &&
+        !player_app_page_is_held(app) && !app->drop_active &&
         !player_nickname_question_open(app, run->next_ui) &&
         !player_ui_nk_question_open(run->next_ui, app) &&
         (app->drop_long_pending || app->drop_next < app->drop_count)) {
@@ -10578,11 +10583,14 @@ static void player_frame_requests(PlayerRun *run) {
     }
     player_cheat_db_poll_picker(app);
     static unsigned s_test_save_serial;
-    if (!run->running || app->should_quit ||
-        ((app->request_save_folder_picker || s_save_request) &&
-         !player_ui_nk_holds_save_pick(run->next_ui, app) &&
-         !player_ui_nk_save_pick_waits(run->next_ui, app))) {
-        player_release_save_folder();
+    if (!run->running || app->should_quit) {
+        /* Closing: a worker can still read the picked folder, so player_shutdown lets go of it
+           after that has ended. */
+        app->request_save_folder_picker = false;
+    } else if ((app->request_save_folder_picker || s_save_request) &&
+               !player_ui_nk_holds_save_pick(run->next_ui, app) &&
+               !player_ui_nk_save_pick_waits(run->next_ui, app)) {
+        player_release_save_folder(run->next_ui);
         player_ui_nk_cancel_save_pick(run->next_ui, app);
         s_test_save_serial = 0u;
     } else if (s_save_request || (app->request_save_folder_picker &&
@@ -10860,6 +10868,8 @@ static void player_frame_game_session(PlayerRun *run) {
        the worker below waits until it has let go of the audio device (#2207). */
     player_ui_nk_update_music(run->next_ui, app);
     player_ui_nk_update_inbox(run->next_ui, app);
+    player_ui_nk_update_saves_job(run->next_ui, app);
+    player_ui_nk_update_saves_look(run->next_ui, app);
     player_ui_nk_update_older_saves(run->next_ui, app);
     /* A launch the worker finished becomes the running game, or its card. */
     run->launch_job = player_launch_job_poll(app, run->launch_job, false,
@@ -10973,7 +10983,7 @@ static void player_run_stop_storage(PlayerRun *run) {
 /* Whether a job that can take minutes works in the folders a factory reset moves: the reset
    does not wait for it. A finished staging or PSN job stays allocated until the next one. */
 static bool player_factory_reset_busy(const PlayerRun *run) {
-    return run->launch_job || run->removal_job || s_update_job || run->disc_check_job ||
+    return run->launch_job || run->removal_job || run->app.saves_job.running || s_update_job || run->disc_check_job ||
            s_report_job || s_cheat_db_job || s_content_import || s_import_discard ||
            s_android_file ||
            (run->staging_job && !run->staging_job->completion_handled) ||
@@ -11097,6 +11107,11 @@ static int player_shutdown(PlayerRun *run) {
     run->outdated_scan_job = player_outdated_scan_poll(app, run->outdated_scan_job, true);
 
     player_removal_shutdown(run);
+    if (!player_ui_nk_close_saves_job(run->next_ui, app, PLAYER_CLOSE_WORKER_WAIT_MS)) {
+        fprintf(stderr, "[PLAYER] Closing without waiting for the copy of the saves. The Saves "
+                        "page shows whether it was finished.\n");
+        fflush(stderr);
+    }
     /* A launch still on its worker finishes first, so its game is stopped. */
     run->launch_job = player_launch_job_poll(app, run->launch_job, true,
                                              player_ui_nk_launcher_audio_closed(run->next_ui),
@@ -11160,7 +11175,7 @@ static int player_shutdown(PlayerRun *run) {
     destroy_psn_job(&run->psn_job);
     content_import_shutdown(app);
     android_file_shutdown();
-    player_release_save_folder();
+    player_release_save_folder(run->next_ui);
     player_app_finish_content_import(app, false);
     content_import_discard_shutdown(app);
     destroy_disc_check_job(&run->disc_check_job);

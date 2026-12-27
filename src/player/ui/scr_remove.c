@@ -310,6 +310,42 @@ PlayerUiAction player_ui_screen_remove(NkUi *ui, const PlayerUiRemoveModel *mode
     return result;
 }
 
+/* The card while saves are copied: what is copied, how far it is, and Cancel, which Back answers
+   too. */
+static void saves_copying(NkUi *ui, const PlayerUiSavesModel *model, float inner,
+                              PlayerUiAction *result) {
+    const NkUiTheme *theme = nk_ui_theme(ui);
+    NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
+    const bool copying = model->copy_percent >= 0;
+    char percent[16];
+    nk_ui_text_role(ui, FLOW_ID_MESSAGE,
+                    model->copy_stopping ? NK_UI_STR(TITLE_SAVES_MOVE_CANCELLING)
+                                             : NK_UI_STR(TITLE_SAVES_MOVE_HEADING),
+                    NK_UI_TYPE_BODY, theme->paper);
+    if (model->copy_name != NULL && model->copy_name[0] != '\0')
+        nk_ui_text_role(ui, FLOW_ID_DETAILS, model->copy_name, NK_UI_TYPE_BODY_S, theme->muted);
+    if (copying) {
+        (void)snprintf(percent, sizeof(percent), NK_UI_STR(SETTINGS_LEVEL_PERCENT_FORMAT),
+                       model->copy_percent);
+        nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_frame_text(ui, percent), NK_UI_TYPE_DATA,
+                        theme->paper);
+    }
+    nk_ui_progress_bar(ui, FLOW_ID_BAR, inner,
+                       copying ? (float)model->copy_percent / 100.0f : -1.0f, model->now_s);
+    if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
+        if (nk_ui_button(ui, PLAYER_UI_ID_SAVES_CANCEL, NK_UI_STR(REMOVE_CANCEL),
+                         model->copy_stopping ? NK_UI_BUTTON_DISABLED : 0u)) {
+            *result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
+                             (PlayerUiPrimaryAction)PLAYER_UI_SAVES_CANCEL);
+        }
+        nk_ui_end_container(ui);
+    }
+    if (result->kind == PLAYER_UI_ACTION_NONE && nk_ui_take_event(ui, NK_UI_EV_BACK, NULL)) {
+        *result = action(PLAYER_UI_ACTION_SAVES, model->title_index,
+                         (PlayerUiPrimaryAction)PLAYER_UI_SAVES_CANCEL);
+    }
+}
+
 /* Saves (#1883): what the title's saves are, Back up saves, Add a save and Open
    save folder, the backups a page at a time with a Restore on each, and the
    question Restore and a replacing Add ask first, which holds the card until it
@@ -360,7 +396,7 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
     }
     /* With a problem reading them, or saves that can't be used, the line below says so: that is
        not "no saves". */
-    if (!model->unusable && (model->has_saves || model->saves_part_unread ||
+    if (!model->unusable && !model->reading && (model->has_saves || model->saves_part_unread ||
                              model->units_problem == NULL || model->units_problem[0] == '\0')) {
         nk_ui_text_role(ui, FLOW_ID_LEAD, nk_ui_frame_text(ui, text), NK_UI_TYPE_BODY_S,
                         theme->muted);
@@ -374,6 +410,11 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
         uint32_t style = NK_UI_BUTTON_DANGER;
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                      NK_UI_SPACE_3);
+        if (model->ask == PLAYER_UI_SAVES_COPYING) {
+            saves_copying(ui, model, inner, &result);
+            scr_flow_end(ui, "", prompts, 3u);
+            return result;
+        }
         if (model->ask == PLAYER_UI_SAVES_ASK_RESTORE) {
             const char *when = model->ask_row < shown
                 ? safe_text(model->rows[model->ask_row].when, NK_UI_STR(REMOVE_SAVES_BACKUP_FALLBACK))
@@ -557,7 +598,9 @@ PlayerUiAction player_ui_screen_saves(NkUi *ui, const PlayerUiSavesModel *model)
         nk_ui_text_role(ui, FLOW_ID_STATUS, model->status, NK_UI_TYPE_BODY_S,
                         note_rgba(theme, model->status_kind));
     }
-    if (model->total == 0u) {
+    if (model->reading) {
+        /* Whether there are backups is not known yet. */
+    } else if (model->total == 0u) {
         nk_ui_text_role(ui, FLOW_ID_TOTAL, nk_ui_caps(ui, NK_UI_STR(REMOVE_SAVES_NO_BACKUPS)),
                         NK_UI_TYPE_LABEL_S, theme->muted);
     } else {

@@ -1356,6 +1356,19 @@ typedef enum {
     PLAYER_GAME_STOP_START_TIMEOUT
 } PlayerGameStop;
 
+/* Work on the saves that can be watched and stopped (PlayerSavesWork). */
+typedef struct {
+    bool (*step)(void *context, uint64_t done, uint64_t total);
+    void *context;
+    uint64_t done, total;   /* bytes read of those to read; total 0 until the copy begins */
+    bool stopped;
+    bool committed;         /* its last step has begun: it is not asked again */
+    /* The saves folder while the work holds its lock, else empty: only then does it note its
+       unfinished copy for the next start (PLAYER_WORK_RECORD), and noted says that one is there. */
+    char root[NK_MAX_PATH];
+    bool noted;
+} PlayerSavesWatch;
+
 typedef enum {
     PLAYER_COVER_UNCHECKED = 0,
     PLAYER_COVER_CACHED,
@@ -1381,6 +1394,14 @@ struct PlayerApp {
         uint32_t files;              /* deleted so far */
         int percent;                 /* of the disc copy's check */
     } removal;
+    /* The work on the saves that a worker of the launcher's window runs: a Bring In, from
+       player_app_bring_in_begin to _finish, or a Back up, a Restore or an Add a save, from
+       player_app_saves_work_begin to _finish. No game starts, and no drop opens a page, meanwhile. */
+    struct {
+        bool running;
+    } saves_job;
+    /* On a worker's copy of the app: how its work on the saves is watched. NULL elsewhere. */
+    PlayerSavesWatch *saves_watch;
     struct {
         NkCheatDbSource source;
         char import_path[NK_MAX_PATH];
@@ -2169,6 +2190,9 @@ bool player_app_removal_finish(PlayerApp *app, PlayerRemovalWork *work, char *er
  * library: main.c holds a disc or package check's result and a picked or dropped disc until it
  * is over. */
 bool player_app_removal_running(const PlayerApp *app);
+/* A removal or work on the saves (saves_job) runs: its page stays until it ends, so a picked or a
+ * dropped disc waits. */
+bool player_app_page_is_held(const PlayerApp *app);
 /* A copy of the app for a worker that only reads it; free() releases it. What its pointers
  * name still belongs to the app. NULL without memory. */
 PlayerApp *player_app_worker_copy(const PlayerApp *app);
@@ -2213,7 +2237,8 @@ typedef enum {
     PLAYER_SAVES_FAILED,    /* error says what, in plain words */
     /* Add a save on the shared stick: the save's name begins with none of the game's names, so
        it may be another game's save; ask before adding it */
-    PLAYER_SAVES_ASK_NAME
+    PLAYER_SAVES_ASK_NAME,
+    PLAYER_SAVES_STOPPED    /* the work's step said to stop: everything is as it was */
 } PlayerSavesResult;
 
 /* Where the Saves page works (#2744), by the layout record of the saves folder
@@ -2320,6 +2345,8 @@ void player_saves_test_lose_rename_replies(unsigned nth, bool all_after);
 extern bool (*g_player_saves_test_refuse_record_name)(void);
 /* While set, the swap record stays when a swap ends, as a stop before its removal leaves it. */
 void player_saves_test_fail_swap_finish(bool fails);
+/* What becomes of the system's words in the middle of a sentence. */
+void player_saves_test_drop_full_stop(char *text);
 /* As if Nakagawa stopped at the nth rename: it and every later one fail, and the record of the
  * saves on their way stays. 0 ends it. */
 void player_saves_test_stop_at_rename(unsigned nth);
@@ -2407,16 +2434,24 @@ bool player_app_save_backup_folder(const GameRecord *game, char *out, size_t out
 /* Why the title's saves can't be changed now, or NULL: a disc ID that can't name a folder,
  * or a game that starts or runs (it has the folder open). */
 const char *player_app_saves_blocker(const PlayerApp *app, int game_index);
-/* A read-only offer and a confirmed write for the selected title on a READY stick. */
-NkMemstickCollisionResult player_app_bring_in_offer(const PlayerApp *app, int game_index,
-                                                    NkMemstickPlanUnit *offer);
-NkMemstickCollisionResult player_app_bring_in(const PlayerApp *app, int game_index,
-                                              const NkMemstickPlanUnit *offer);
-/* The Bring In question and its note for `offer`, with the date each copy was saved (#4585):
- * the copy in the game's old folder is the one the older Nakagawa saved, and the note says
- * which copy is the later one and which stays active. A date that cannot be read leaves the
- * words without it. */
-void player_app_bring_in_words(const NkMemstickPlanUnit *offer, char *question,
+/* A read-only offer for the selected title on a READY stick. player_app_bring_in_begin starts
+ * the confirmed write. */
+typedef struct {
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    NkMemstickBringWatch watch;
+    NkMemstickBringLook found;
+} PlayerBringInLook;
+/* It reads every byte of the game's old folder, so it has a part that leaves the window's thread
+ * (#6085): begin fills `look` from the app, and player_bring_in_look_run, which touches only the
+ * look and takes no lock, may run on any thread. False when there is nothing to read:
+ * look->found.result says why. */
+bool player_app_bring_in_look_begin(const PlayerApp *app, int game_index, PlayerBringInLook *look);
+void player_bring_in_look_run(PlayerBringInLook *look);
+/* The Bring In question and its note for what the look found, with the date each copy was saved
+ * (#4585): the copy in the game's old folder is the one the older Nakagawa saved, and the note says
+ * which copy is the later one and which stays active. A date that could not be read leaves the
+ * words without it. Reads no file. */
+void player_app_bring_in_words(const NkMemstickBringLook *look, char *question,
                                size_t question_size, char *note, size_t note_size);
 /* One look for old save folders an older Nakagawa wrote to after the move (#4585). It reads
  * whole save folders, so it has a slow part that leaves the UI thread (#5919):
@@ -2447,12 +2482,38 @@ void player_app_older_saves_check_finish(PlayerApp *app, PlayerOlderSavesCheck *
 void player_older_saves_check_release(PlayerOlderSavesCheck *check);
 /* The check of all folders in one call, on this thread. */
 void player_app_check_older_saves(PlayerApp *app, bool announce);
-/* After a Bring In: the game's own entry is read again now, and the launcher's worker checks all
- * folders again, for the record. */
-void player_app_recheck_older_save(PlayerApp *app, int game_index);
 /* Whether the launcher's worker should check the folders now: nobody has an answer yet, the
- * window has shown `frames_shown` frames, at least one, and no game starts or runs. */
+ * window has shown `frames_shown` frames, at least one, no game starts or runs, and no Bring In
+ * works in the folders it reads. */
 bool player_app_older_saves_check_due(const PlayerApp *app, uint32_t frames_shown);
+/* Bring In in its three parts, so the launcher keeps drawing while it reads and copies whole save
+ * folders. begin and finish run on the thread that owns the app; player_bring_in_work_run runs on
+ * a worker, or on this thread without one, and touches only the work. */
+typedef struct {
+    char saves[NK_MAX_PATH];
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    NkMemstickPlanUnit offer;
+    /* Asked on the worker before each entry and each block (NkMemstickBringWatch). False stops
+       it, and nothing is brought in; once the whole save is at its place it is not asked. */
+    bool (*step)(void *context, uint64_t done, uint64_t total);
+    /* Asked after the save is in place, while the old folder is read again for the page. */
+    bool (*closing)(void *context);
+    void *context;
+    /* Results. */
+    NkMemstickCollisionResult result;
+    PlayerOlderSavesCheck older;           /* after COPIED: this game's old folder, read again */
+    /* What the page offers now. STOPPED: it was not looked for, as after a stop or a stick in use,
+       which leave the offer as it was. */
+    NkMemstickBringLook next;
+} PlayerBringInWork;
+/* COPIED: the work is ready to run and app->saves_job.running is set. Anything else is why not. */
+NkMemstickCollisionResult player_app_bring_in_begin(PlayerApp *app, int game_index,
+                                                    const NkMemstickPlanUnit *offer,
+                                                    PlayerBringInWork *work);
+void player_bring_in_work_run(PlayerBringInWork *work);
+/* Keeps what the worker found and returns its result. The game's own entry in app->older_saves is
+ * the one read after the copy, and the launcher's worker checks all folders again, for the record. */
+NkMemstickCollisionResult player_app_bring_in_finish(PlayerApp *app, PlayerBringInWork *work);
 void player_app_free_older_saves(PlayerApp *app);
 /* The game's entry in app->older_saves, or NULL. */
 const PlayerOlderSave *player_app_older_save(const PlayerApp *app, int game_index);
@@ -2507,6 +2568,69 @@ PlayerSavesResult player_app_add_save(PlayerApp *app, int game_index, const char
                                       bool replace, bool other_name, const char *stamp,
                                       char *added, size_t added_size, char *error,
                                       size_t error_size);
+/* Back up, Restore and Add a save in three parts, so the launcher keeps drawing while they read
+ * and copy whole saves (#6086). begin and finish run on the thread that owns the app; run is for a
+ * worker, or for this thread without one, and touches only the work and its own copy of the app. */
+typedef enum { PLAYER_SAVES_JOB_BACK_UP = 0, PLAYER_SAVES_JOB_RESTORE, PLAYER_SAVES_JOB_ADD } PlayerSavesJob;
+typedef struct {
+    PlayerApp *app;               /* the worker's copy */
+    int game_index;
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    PlayerSavesJob job;
+    char path[NK_MAX_PATH];       /* RESTORE: the backup. ADD: the folder that was picked */
+    bool replace, other_name;     /* ADD */
+    char stamp[24];
+    /* Its step is asked before each entry and after each block. False stops the work: STOPPED, with
+       the saves, the backups and the picked folder as they were and nothing left of the attempt.
+       Once the last step has begun (the finished backup or save goes to its place) it is not
+       asked again. `total` is 0 until the copy begins. */
+    PlayerSavesWatch watch;
+    /* Results, as the three functions above give them. */
+    PlayerSavesResult result;
+    char kept[NK_MAX_PATH];
+    char added[72];
+    char error[NK_MAX_PATH + 160];
+} PlayerSavesWork;
+/* False: nothing to run, and work->error says why. `path` is NULL for a backup. */
+bool player_app_saves_work_begin(PlayerApp *app, int game_index, PlayerSavesJob job,
+                                 const char *path, bool replace, bool other_name,
+                                 PlayerSavesWork *work);
+void player_saves_work_run(PlayerSavesWork *work);
+/* Keeps what the worker noted for the app, frees the work's copy and returns its result. */
+PlayerSavesResult player_app_saves_work_finish(PlayerApp *app, PlayerSavesWork *work);
+
+/* Everything the Saves page says about a game's saves and backups, read in one go. That lists folders and
+ * asks for every file's size, so it is for a worker, over a copy of the app (#6100). begin and finish run
+ * on the thread that owns the app. */
+#define PLAYER_SAVES_PAGE_LINES 4u
+#define PLAYER_SAVES_PAGE_BACKUPS 64u
+typedef struct {
+    PlayerApp *app;                       /* the worker's copy */
+    int game_index;
+    char disc_id[NK_MAX_DISC_ID_LEN];
+    PlayerSavesWatch watch;               /* asked before each file; stopped: there is no answer */
+    PlayerRefusedSave refused_before[PLAYER_REFUSED_SAVES_MAX];
+    size_t refused_before_count;
+    /* Results. */
+    PlayerSaveUnit units[PLAYER_SAVES_PAGE_LINES];
+    size_t unit_count;                    /* of units[]; summary counts all */
+    PlayerSaveUnitSummary summary;
+    uint64_t old_bytes;                   /* the game's own folder, where that is the place */
+    bool old_part_unread;
+    char kept[PLAYER_SAVES_PAGE_LINES][NK_MAX_PATH];
+    size_t kept_count, kept_total;
+    char refused[PLAYER_SAVES_PAGE_LINES][NK_SAVEDATA_EVENT_NAME_MAX];
+    size_t refused_count, refused_total;
+    PlayerSaveBackup backups[PLAYER_SAVES_PAGE_BACKUPS];
+    size_t backup_count, backup_total;
+} PlayerSavesPage;
+/* False while a game starts, and without the memory for the copy. */
+bool player_app_saves_page_begin(PlayerApp *app, int game_index, PlayerSavesPage *page);
+void player_saves_page_run(PlayerSavesPage *page);
+/* Frees the copy. True when the page of `disc_id` (NULL: none is open) may show what was read: it was
+ * not stopped, and it is that game's. One that wasn't stopped takes a refused save that is gone off the
+ * app's list, unless a run changed that meanwhile. With a NULL app it only frees. */
+bool player_app_saves_page_finish(PlayerApp *app, PlayerSavesPage *page, const char *disc_id);
 
 void player_app_set_view(PlayerApp *app, PlayerView view);
 /* As player_app_set_view, for a view that the launcher opens by itself, such as the library after
