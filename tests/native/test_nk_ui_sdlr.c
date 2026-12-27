@@ -63,6 +63,7 @@ static int g_failures = 0;
 
 #define GUDEA_PATH "tests/fixtures/fonts/gudea/Gudea-Regular.ttf"
 #define MPLUS_PATH "tests/fixtures/fonts/mplus1p/MPLUS1p-Regular.ttf"
+#define GOWUN_PATH "tests/fixtures/fonts/gowundodum/GowunDodum-Regular.ttf"
 
 /* Hosts the same two faces nk_ui labels will use: font 0 is the Latin body face
    with the Japanese face as its per-glyph fallback, font 1 is the Japanese face. */
@@ -250,7 +251,9 @@ static int test_ttf_failures_are_reported(void) {
 
 /* #4027: a fallback registered with nk_ui_ttf_add_font_deferred is read only when a text first
    needs one of its characters, and that text already measures, shapes and rasterises exactly as
-   with the fallback read at start-up: no frame draws it with a missing glyph. */
+   with the fallback read at start-up: no frame draws it with a missing glyph. A second deferred
+   fallback after it (the Korean face) is not read for a text the first one draws whole, and is
+   read for the first text with a character only it has. */
 static int test_ttf_deferred_fallback(void) {
     NkUiTtf *lazy = nk_ui_ttf_create(NULL, 0);
     NkUiTextBackend eager_text = nk_ui_ttf_backend(g_ttf);
@@ -272,7 +275,8 @@ static int test_ttf_deferred_fallback(void) {
         goto done;
     }
     if (!nk_ui_ttf_add_font(lazy, 0, GUDEA_PATH) ||
-        !nk_ui_ttf_add_font_deferred(lazy, 1, MPLUS_PATH) || !nk_ui_ttf_set_fallback(lazy, 0, 1)) {
+        !nk_ui_ttf_add_font_deferred(lazy, 1, MPLUS_PATH) || !nk_ui_ttf_set_fallback(lazy, 0, 1) ||
+        !nk_ui_ttf_add_font_deferred(lazy, 2, GOWUN_PATH) || !nk_ui_ttf_set_fallback(lazy, 0, 2)) {
         printf("FAIL registering the deferred fixture fonts: %s\n", nk_ui_ttf_last_error());
         goto done;
     }
@@ -347,6 +351,22 @@ static int test_ttf_deferred_fallback(void) {
                     }
                 }
             }
+        }
+    }
+    /* All of that left the Korean face unread; the first Hangul reads it and draws from it.
+       MUTANT: nk_ui_ttf_need_text reads every deferred fallback at once -- the Japanese text
+       above already read the Korean face. */
+    {
+        static const char hangul[] = "\xEC\xA0\x80\xEC\x9E\xA5"; /* U+C800 U+C7A5 */
+        SDL_PathInfo korean;
+        const size_t before = nk_ui_ttf_loaded_bytes(lazy);
+        count = lazy_text.shape(lazy_text.user, 0, 24, hangul, sizeof(hangul) - 1u, glyphs, 16);
+        if (before != latin_bytes + (size_t)japanese.size || !SDL_GetPathInfo(GOWUN_PATH, &korean) ||
+            nk_ui_ttf_loaded_bytes(lazy) != before + (size_t)korean.size || count != 2 ||
+            (glyphs[0].glyph >> 24) != 2u || (glyphs[1].glyph >> 24) != 2u) {
+            printf("FAIL the Korean face is read for the first Hangul alone (%zu bytes before, %zu "
+                   "after, %d glyphs)\n", before, nk_ui_ttf_loaded_bytes(lazy), count);
+            goto done;
         }
     }
     ok = 1;

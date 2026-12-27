@@ -317,7 +317,7 @@ Selecting the right open-source fonts for nakagawa-recomp depends on whether you
 
 ### Launcher, Overlay & Settings UI (Clay on SDL3)
 
-The player ships Chakra Petch, Geist, Geist Mono and Noto Sans JP (`assets/fonts/ui/`, section 8); the faces below
+The player ships Chakra Petch, Geist, Geist Mono, Noto Sans JP and Noto Sans KR (`assets/fonts/ui/`, section 8); the faces below
 were the initial survey.
 
 - [Inter](https://fonts.google.com/specimen/Inter) (SIL OFL): Optimized for screen interfaces and high pixel density. Remains sharp at small sizes (10px–14px) in configuration dialogs, graphics toggles, and controller binding menus.

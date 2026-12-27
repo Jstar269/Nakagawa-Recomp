@@ -10706,10 +10706,11 @@ class NativePlayerUiTests(unittest.TestCase):
             self.assertIn("about.txt", names)
 
     JAPANESE_FONT = ROOT / "assets" / "fonts" / "ui" / "noto-sans-jp" / "NotoSansJP-Regular.ttf"
+    KOREAN_FONT = ROOT / "assets" / "fonts" / "ui" / "noto-sans-kr" / "NotoSansKR-Regular.otf"
 
     def library_fonts(self, title_name: str, eager: bool) -> list[dict[str, str]]:
-        """The frames of a one-title library, the Japanese face read on first need, or with
-        NK_UI_TEST_EAGER_FONTS at start-up as before #4027."""
+        """The frames of a one-title library, the Japanese and Korean faces read on first need,
+        or with NK_UI_TEST_EAGER_FONTS at start-up as before #4027."""
         run = self.next_ui_run(
             "library", ("WAIT_LAID_OUT=5000", "WAIT_MS=1500"),
             env_extra={"NK_UI_TEST_EAGER_FONTS": "1"} if eager else None,
@@ -10721,22 +10722,36 @@ class NativePlayerUiTests(unittest.TestCase):
         return frames
 
     def test_a_latin_library_never_reads_the_japanese_font(self) -> None:
-        """#4027: the Japanese face (most of the font set's bytes) is read only when a text
-        needs it. A library of Latin names draws the same picture without ever reading it.
+        """#4027: the Japanese face and the Korean one after it (most of the font set's bytes)
+        are read only when a text needs them. A library of Latin names draws the same picture
+        without ever reading either.
         Failing-before: the launcher read every face at start-up and reported no font_bytes."""
         lazy = self.library_fonts("Synthetic title", eager=False)
         eager = self.library_fonts("Synthetic title", eager=True)
-        japanese = self.JAPANESE_FONT.stat().st_size
+        fallbacks = self.JAPANESE_FONT.stat().st_size + self.KOREAN_FONT.stat().st_size
         self.assertEqual({frame["font_bytes"] for frame in eager}, {eager[0]["font_bytes"]})
         self.assertEqual({int(frame["font_bytes"]) for frame in lazy},
-                         {int(eager[0]["font_bytes"]) - japanese})
+                         {int(eager[0]["font_bytes"]) - fallbacks})
         self.assertEqual(lazy[-1]["pixels"], eager[-1]["pixels"])
 
     def test_a_japanese_title_draws_with_its_font_from_its_first_frame(self) -> None:
         """#4027: a Japanese title name reads the Japanese face while its first frame is laid
         out, so no frame shows it with missing glyphs, and the library looks as it did with
-        every face read at start-up."""
+        every face read at start-up. The Japanese face draws all of it, so the Korean face after
+        it is never read."""
         name = "テスト ゲーム"  # katakana: "test game"
+        lazy = self.library_fonts(name, eager=False)
+        eager = self.library_fonts(name, eager=True)
+        self.assertEqual({int(frame["font_bytes"]) for frame in lazy},
+                         {int(eager[0]["font_bytes"]) - self.KOREAN_FONT.stat().st_size})
+        self.assertEqual(lazy[-1]["pixels"], eager[-1]["pixels"])
+
+    def test_a_korean_title_draws_with_its_font_from_its_first_frame(self) -> None:
+        """A Korean title name reads both fallback faces while its first frame is laid out: the
+        Japanese one has no Hangul, the Korean one after it has. No frame shows the name with
+        missing glyphs, and the library looks as it does with every face read at start-up.
+        Failing-before: no UI font had Hangul, so the name drew as missing glyphs."""
+        name = "테스트 게임"  # Hangul: "test game"
         lazy = self.library_fonts(name, eager=False)
         eager = self.library_fonts(name, eager=True)
         self.assertEqual({frame["font_bytes"] for frame in lazy}, {eager[0]["font_bytes"]})

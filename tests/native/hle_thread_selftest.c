@@ -23369,10 +23369,12 @@ static bool dialog_render_raster_question_mark(void *user, int font, int px, uin
     return dialog_render_raster(user, font, px, glyph, out);
 }
 
-/* A text engine without one character, which only one message has (#5931). */
+/* A text engine without one character, which only one message has (#5931); with
+ * s_dialog_render_no_box, also without the box (U+25A1) that stands for such a character. */
+static int s_dialog_render_no_box;
 static bool dialog_render_raster_no_hash(void *user, int font, int px, uint32_t glyph,
                                          NkUiGlyphBitmap *out) {
-    if (glyph == '#') return false;
+    if (glyph == '#' || (s_dialog_render_no_box && glyph == 0x25A1u)) return false;
     return dialog_render_raster(user, font, px, glyph, out);
 }
 
@@ -23415,8 +23417,10 @@ static void dialog_render_later_dialogs(CpuState *cpu, const uint32_t *pixels) {
 }
 
 /* One message the display can or cannot show never decides the next (#5931): 12 lines, 60 lines
- * and no text wait and are answered by the person; a character the fonts lack closes its own
+ * and no text wait and are answered by the person, and so does a question with a character the
+ * fonts lack, which is shown as a box; only where the fonts lack the box too does it close its own
  * question alone. After each an ordinary question and a save list are drawn and wait.
+ * MUTANT: with_boxes copies its text unchanged -- the question with '#' is answered No unseen.
  * MUTANT: gui_dialog_draw_result latches for every result but DRAWN -- the next question is
  * answered at once. MUTANT: dialog_track requires a line of a question without text. */
 static void dialog_render_then_next(CpuState *cpu, const char *message, int shown) {
@@ -23513,7 +23517,10 @@ static int test_dialog_renderer_next(void) {
     dialog_render_then_next(&cpu, lines[0], 1);
     dialog_render_then_next(&cpu, lines[1], 1);
     dialog_render_then_next(&cpu, "", 1);
+    dialog_render_then_next(&cpu, "Use item #4?", 1);
+    s_dialog_render_no_box = 1;
     dialog_render_then_next(&cpu, "Use item #4?", 0);
+    s_dialog_render_no_box = 0;
     dialog_render_list_under_toast(&cpu);
     gui_dialog_render_test_stop();
     sdl3vk_shutdown();

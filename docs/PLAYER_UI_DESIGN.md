@@ -91,10 +91,11 @@ record, or when a pair falls below its [contrast](#contrast) target and is not a
 
 ### Type
 
-Fonts are SIL OFL 1.1 files in `assets/fonts/ui/`, registered in eight slots (`NK_UI_FONT_*`); every face falls
-back to Geist and then Noto Sans JP. Noto Sans JP, most of the set's bytes, is read only when a text first holds a
-character no face already read has (`nk_ui_ttf_add_font_deferred`, #4027); that text waits for it, so it draws with
-the face from its first frame, and a library of Latin names never reads it. Sizes are logical px; tracking is CSS
+Fonts are SIL OFL 1.1 files in `assets/fonts/ui/`, registered in nine slots (`NK_UI_FONT_*`); every face falls
+back to Geist, then Noto Sans JP, then Noto Sans KR for the Hangul the others lack. The two Noto faces, most of the
+set's bytes, are each read only when a text first holds a character no face already read has
+(`nk_ui_ttf_add_font_deferred`, #4027); that text waits for it, so it draws with the face from its first frame. A
+library of Latin names reads neither, and Japanese text never reads the Korean face. Sizes are logical px; tracking is CSS
 letter-spacing (it follows every character).
 
 | Role (`NK_UI_TYPE_*`) | Face | Size / line | Tracking | Use |
@@ -1766,7 +1767,8 @@ In `pairs`, `kind` `text` lists the type `roles` drawn there; `focus` is held to
     {"name": "NK_UI_FONT_BODY_SEMIBOLD", "slot": 4, "file": "assets/fonts/ui/geist/Geist-SemiBold.ttf"},
     {"name": "NK_UI_FONT_BODY_MEDIUM", "slot": 5, "file": "assets/fonts/ui/geist/Geist-Medium.ttf"},
     {"name": "NK_UI_FONT_MONO_MEDIUM", "slot": 6, "file": "assets/fonts/ui/geist-mono/GeistMono-Medium.ttf"},
-    {"name": "NK_UI_FONT_DISPLAY_BOLD", "slot": 7, "file": "assets/fonts/ui/chakra-petch/ChakraPetch-Bold.ttf"}
+    {"name": "NK_UI_FONT_DISPLAY_BOLD", "slot": 7, "file": "assets/fonts/ui/chakra-petch/ChakraPetch-Bold.ttf"},
+    {"name": "NK_UI_FONT_KOREAN", "slot": 8, "file": "assets/fonts/ui/noto-sans-kr/NotoSansKR-Regular.otf"}
   ],
   "type": [
     {"name": "DISPLAY_XL", "font": "NK_UI_FONT_DISPLAY_BOLD", "size_px": 40, "line_px": 44, "tracking_em": 0.04, "wraps": false, "role": "first-run headline, About's name"},

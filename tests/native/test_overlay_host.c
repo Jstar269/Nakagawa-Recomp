@@ -1220,20 +1220,22 @@ int main(int argc, char **argv) {
     test_reduce_motion_follows_the_player();
     test_canvas_composes_fewer_pixels();
     {
-        /* #4027: the pages above, for a Latin title, never needed the Japanese face, so it was
-           never read: the host holds every other face's bytes and not its. */
+        /* #4027: the pages above, for a Latin title, never needed the Japanese face or the
+           Korean one after it, so neither was read: the host holds every other face's bytes
+           and not theirs. */
         size_t others = 0u;
         size_t japanese = 0u;
         for (int font = 0; font < NK_UI_FONT_COUNT; ++font) {
             SDL_PathInfo info;
             if (SDL_GetPathInfo(nk_ui_font_path(font), &info)) {
-                *(font == NK_UI_FONT_CJK ? &japanese : &others) += (size_t)info.size;
+                *(font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN ? &japanese : &others) +=
+                    (size_t)info.size;
             }
         }
-        printf("overlay host: %zu font bytes read; every face %zu, the Japanese face %zu\n",
+        printf("overlay host: %zu font bytes read; every face %zu, the Japanese and Korean faces %zu\n",
                nk_overlay_host_font_bytes(g_host), others + japanese, japanese);
         CHECK(japanese > 0u && nk_overlay_host_font_bytes(g_host) == others,
-              "lazy font: the pages of a Latin title never read the Japanese face");
+              "lazy font: the pages of a Latin title never read the Japanese or the Korean face");
     }
     canvas_free(&g_canvas);
     nk_overlay_host_destroy(g_host);

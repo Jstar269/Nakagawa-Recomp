@@ -510,6 +510,57 @@ static int save_list_open(const AceUiFrame *f) {
                             f->save_list->status == SAVELIST_OVERLAY_CONFIRM);
 }
 
+/* ---- a character no UI font has ---------------------------------------------------------------
+ * A dialog's words are the game's and a save's title is the save's, in whatever script it was
+ * written. A character the UI fonts cannot draw would be left out, and a question with a
+ * character left out counts as not shown (dialog_track). So each one is shown as a box, U+25A1,
+ * and named once a run on stderr: the person reads the rest and answers. A font set without the
+ * box draws the words as they are, and the present's verdict says what became of them. */
+#define ACE_UI_BOX "\xE2\x96\xA1"
+
+static void box_said(uint32_t codepoint) {
+    static uint32_t said[32];
+    static unsigned count;
+    for (unsigned i = 0; i < count; i++)
+        if (said[i] == codepoint) return;
+    if (count == sizeof(said) / sizeof(said[0])) return;
+    said[count++] = codepoint;
+    fprintf(stderr, "DIALOG_UI: no UI font has U+%04X; a box is shown in its place\n", (unsigned)codepoint);
+}
+
+/* `in` into `out` (at most cap bytes with its terminator), a box for each character `font` and
+ * its fallbacks cannot draw. Spaces, line ends and malformed bytes pass as they are. */
+static void with_boxes(const NkUi *ui, int font, const char *in, char *out, size_t cap) {
+    const unsigned char *s = (const unsigned char *)in;
+    size_t used = 0;
+    int box = -1;                        /* whether the fonts have the box; -1 before it is asked */
+    if (!cap) return;
+    while (*s) {
+        size_t n = *s < 0x80u ? 1u : (*s & 0xE0u) == 0xC0u ? 2u : (*s & 0xF0u) == 0xE0u ? 3u
+                 : (*s & 0xF8u) == 0xF0u ? 4u : 1u;
+        uint32_t cp = n == 1u ? *s : *s & (0xFFu >> (n + 1u));
+        for (size_t k = 1; k < n; k++) {
+            if ((s[k] & 0xC0u) != 0x80u) { n = 1u; cp = 0u; break; }
+            cp = (cp << 6) | (s[k] & 0x3Fu);
+        }
+        const char *put = (const char *)s;
+        size_t put_n = n;
+        if (cp > 0x20u && cp != 0x7Fu && cp != 0xA0u && cp != 0x3000u && !nk_ui_text_covers(ui, font, cp)) {
+            if (box < 0) box = nk_ui_text_covers(ui, font, 0x25A1u);
+            if (box) {
+                put = ACE_UI_BOX;
+                put_n = sizeof(ACE_UI_BOX) - 1u;
+                box_said(cp);
+            }
+        }
+        if (used + put_n >= cap) break;
+        memcpy(out + used, put, put_n);
+        used += put_n;
+        s += n;
+    }
+    out[used] = '\0';
+}
+
 /* The first line of `text`, as a run measured whole, into `run`: the whole words that fit
  * `width`, up to a newline. A word wider than the line (text with no spaces, such as Japanese) is
  * broken between characters instead of being cut, the place found by halving. Returns the text
@@ -663,8 +714,11 @@ static void dialog_plan(const NkUi *ui, const NkUiTheme *theme, const MsgDialogO
     memset(plan, 0, sizeof(*plan));
     if (d->error_mode)
         snprintf(plan->text, sizeof(plan->text), NK_UI_STR(RUNTIME_DIALOG_ERROR), (unsigned)d->error_code);
-    else
-        (void)utf8_of(d->text, d->len, plan->text, sizeof(plan->text));
+    else {
+        char words[sizeof(plan->text)];
+        (void)utf8_of(d->text, d->len, words, sizeof(words));
+        with_boxes(ui, nk_ui_type(NK_UI_TYPE_BODY, 0u).font, words, plan->text, sizeof(plan->text));
+    }
     for (int i = 0; i <= count; i++) {
         const int scroll = i == count;           /* nothing showed it whole */
         const int s = scroll ? count - 2 : i;
@@ -712,9 +766,11 @@ static void dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverl
 
     if (head && head[0]) {
         NkUiTextStyle head_style = nk_ui_type(NK_UI_TYPE_LABEL_S, theme->muted);
+        char words[SAVELIST_TITLE_MAX * 3];
         head_style.wrap = false;
+        with_boxes(ui, head_style.font, head, words, sizeof(words));
         nk_ui_text(ui, ACE_UI_ID_DIALOG_HEAD,
-                   one_line(ui, nk_ui_text_clamp(ui, head, &head_style, inner, 1)), &head_style);
+                   one_line(ui, nk_ui_text_clamp(ui, words, &head_style, inner, 1)), &head_style);
     }
     const DialogUiLines *lines = &plan->lines;
     const int scrolls = lines->shown < lines->total;
@@ -793,11 +849,10 @@ static void dialog_layout(NkUi *ui, const NkUiTheme *theme, const MsgDialogOverl
     nk_ui_end_container(ui);
 }
 
-/* The row's words: the save's own title, else its saveName (a save named by the game name
- * alone has neither); a row with no save says so. */
+/* The row's words (savelist_entry_words), with this UI's for a row with no save and for a save
+ * with no name. */
 static const char *save_list_title(const SaveListEntry *e) {
-    if (!e->exists) return NK_UI_STR(RUNTIME_SAVES_EMPTY);
-    return e->title[0] ? e->title : e->name[0] ? e->name : NK_UI_STR(RUNTIME_SAVES_SAVE);
+    return savelist_entry_words(e, NK_UI_STR(RUNTIME_SAVES_EMPTY), NK_UI_STR(RUNTIME_SAVES_SAVE));
 }
 
 #define SAVE_LIST_ROW_H 34.0f
@@ -866,7 +921,9 @@ static void save_list_layout(NkUi *ui, const NkUiTheme *theme, const SaveListOve
         NkUiLayout title_box = layout(NK_UI_LAYOUT_ROW, sizing(NK_UI_SIZE_GROW, 0.0f),
                                       sizing(NK_UI_SIZE_FIT, 0.0f), 0.0f);
         if (nk_ui_begin_container(ui, id + 3u, &title_box, NULL)) {
-            nk_ui_text(ui, id + 1u, fit_line(ui, save_list_title(e), &title, title_w), &title);
+            char words[SAVELIST_TITLE_MAX * 3];
+            with_boxes(ui, title.font, save_list_title(e), words, sizeof(words));
+            nk_ui_text(ui, id + 1u, fit_line(ui, words, &title, title_w), &title);
             nk_ui_end_container(ui);
         }
         if (when_run[0]) nk_ui_text(ui, id + 2u, when_run, &when);

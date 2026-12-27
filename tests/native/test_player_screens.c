@@ -17424,9 +17424,10 @@ static int capture_screens(const char *directory) {
         if (!nk_ui_ttf_add_font(ttf, i, nk_ui_font_path(i))) goto done;
     }
     for (int i = 0; i < NK_UI_FONT_COUNT; ++i) {
-        if (i == NK_UI_FONT_CJK) continue;
+        if (i == NK_UI_FONT_CJK || i == NK_UI_FONT_KOREAN) continue;
         if (i != NK_UI_FONT_BODY && !nk_ui_ttf_set_fallback(ttf, i, NK_UI_FONT_BODY)) goto done;
         if (!nk_ui_ttf_set_fallback(ttf, i, NK_UI_FONT_CJK)) goto done;
+        if (!nk_ui_ttf_set_fallback(ttf, i, NK_UI_FONT_KOREAN)) goto done;
     }
     text = nk_ui_ttf_backend(ttf);
     memset(&config, 0, sizeof(config));

@@ -1324,6 +1324,53 @@ const char *nk_ui_frame_text(NkUi *ui, const char *text) {
     return out;
 }
 
+bool nk_ui_text_covers(const NkUi *ui, int font, uint32_t codepoint) {
+    NkUiGlyph glyphs[4];
+    NkUiGlyphBitmap bitmap;
+    char utf8[4];
+    size_t length;
+    int count;
+    int i;
+    if (ui == NULL || codepoint > 0x10FFFFu) {
+        return false;
+    }
+    if (ui->text.covers != NULL) {
+        return ui->text.covers(ui->text.user, font, codepoint);
+    }
+    if (ui->text.shape == NULL || ui->text.raster == NULL) {
+        return true;   /* a backend that only measures draws nothing to leave out */
+    }
+    if (codepoint < 0x80u) {
+        utf8[0] = (char)codepoint;
+        length = 1u;
+    } else if (codepoint < 0x800u) {
+        utf8[0] = (char)(0xC0u | (codepoint >> 6));
+        utf8[1] = (char)(0x80u | (codepoint & 0x3Fu));
+        length = 2u;
+    } else if (codepoint < 0x10000u) {
+        utf8[0] = (char)(0xE0u | (codepoint >> 12));
+        utf8[1] = (char)(0x80u | ((codepoint >> 6) & 0x3Fu));
+        utf8[2] = (char)(0x80u | (codepoint & 0x3Fu));
+        length = 3u;
+    } else {
+        utf8[0] = (char)(0xF0u | (codepoint >> 18));
+        utf8[1] = (char)(0x80u | ((codepoint >> 12) & 0x3Fu));
+        utf8[2] = (char)(0x80u | ((codepoint >> 6) & 0x3Fu));
+        utf8[3] = (char)(0x80u | (codepoint & 0x3Fu));
+        length = 4u;
+    }
+    count = ui->text.shape(ui->text.user, font, 16, utf8, length, glyphs, 4);
+    if (count <= 0) {
+        return false;
+    }
+    for (i = 0; i < count && i < 4; ++i) {
+        if (!ui->text.raster(ui->text.user, font, 16, glyphs[i].glyph, &bitmap)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* A run's width in layout units as Clay lays it out: measured at its text size. */
 static float nk_ui_measure_logical(const NkUi *ui, const NkUiTextStyle *style,
                                    const char *text, size_t length) {

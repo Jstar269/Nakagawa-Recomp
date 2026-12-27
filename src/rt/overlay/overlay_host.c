@@ -85,12 +85,12 @@ static bool overlay_fonts_from_working_folder(void) {
 #endif
 }
 
-/* The design system's eight font slots, from the first folder that has the face: the
+/* The design system's font slots, from the first folder that has the face: the
    player's, the runtime's own, then (a test build only) the working directory. The roots are
    UTF-8 (SDL's base path, the launcher's SR_UI_ROOT), so the probe reads them as UTF-8, as
    SDL_LoadFile does; a narrow fopen would read them in the ANSI code page and miss a
-   non-ASCII folder. Every face falls back to Geist for Latin and to Noto Sans JP for Japanese
-   names, as in the player. False with the reason in `error`: a face no folder has is missing,
+   non-ASCII folder. Every face falls back to Geist for Latin, to Noto Sans JP for Japanese
+   names and then to Noto Sans KR for Korean ones, as in the player. False with the reason in `error`: a face no folder has is missing,
    but one that is there and cannot be read (empty, truncated, too large) is named by its
    path, so a damaged install is not reported as a missing one. */
 static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_count,
@@ -112,9 +112,10 @@ static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_c
                 continue;
             }
             if (!nk_platform_file_exists(candidate)) continue;
-            /* The Japanese face is read when a text first needs it (#4027). */
-            added = font == NK_UI_FONT_CJK ? nk_ui_ttf_add_font_deferred(ttf, font, candidate)
-                                           : nk_ui_ttf_add_font(ttf, font, candidate);
+            /* The Japanese and Korean faces are read when a text first needs them (#4027). */
+            added = font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN
+                        ? nk_ui_ttf_add_font_deferred(ttf, font, candidate)
+                        : nk_ui_ttf_add_font(ttf, font, candidate);
             if (!added && unreadable[0] == '\0') {
                 snprintf(unreadable, sizeof(unreadable), "%s", candidate);
             }
@@ -131,9 +132,10 @@ static bool register_fonts(NkUiTtf *ttf, const char *const *roots, size_t root_c
         }
     }
     for (font = 0; font < NK_UI_FONT_COUNT; ++font) {
-        if (font == NK_UI_FONT_CJK) continue;
+        if (font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN) continue;
         if ((font != NK_UI_FONT_BODY && !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_BODY)) ||
-            !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_CJK)) {
+            !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_CJK) ||
+            !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_KOREAN)) {
             host_error(error, error_size, "the UI fonts' fallback chain could not be set");
             return false;
         }

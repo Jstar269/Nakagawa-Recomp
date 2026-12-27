@@ -128,7 +128,8 @@ struct NkUiTheme {
 
 /* ---- Fonts ----------------------------------------------------------------- */
 /* Font slots the host registers (assets/fonts/ui, all SIL OFL 1.1). Slots 4-7
-   are the extra weights the type scale needs. */
+   are the extra weights the type scale needs; slot 8 is the second fallback,
+   for the Hangul no other face has. */
 enum {
     NK_UI_FONT_BODY = 0,           /* Geist Regular */
     NK_UI_FONT_DISPLAY = 1,        /* Chakra Petch SemiBold */
@@ -138,7 +139,8 @@ enum {
     NK_UI_FONT_BODY_MEDIUM = 5,    /* Geist Medium */
     NK_UI_FONT_MONO_MEDIUM = 6,    /* Geist Mono Medium */
     NK_UI_FONT_DISPLAY_BOLD = 7,   /* Chakra Petch Bold */
-    NK_UI_FONT_COUNT = 8
+    NK_UI_FONT_KOREAN = 8,         /* Noto Sans KR Regular (fallback after NK_UI_FONT_CJK) */
+    NK_UI_FONT_COUNT = 9
 };
 
 /* Relative font-file paths for each slot, indexed by the enum above. */

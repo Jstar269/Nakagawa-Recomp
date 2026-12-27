@@ -208,7 +208,9 @@ typedef struct {
    shape writes at most `max` glyphs to `out` and returns how many it wrote: 0 for a text that
    has none, such as spaces, and a negative number for one it could not lay out now but may later
    (no memory). Renderers draw no more than `max` whatever it returns. raster returns false for a
-   glyph it could not draw, and true with no pixels for a blank one. */
+   glyph it could not draw, and true with no pixels for a blank one. covers is optional (NULL
+   when the backend cannot say): whether `font` or a face it falls back to has a glyph of its own
+   for the character, which a face's stand-in for a missing one is not. */
 typedef struct {
     void *user;
     NkUiTextSize (*measure)(void *user, int font, int px, const char *s, size_t n);
@@ -216,6 +218,7 @@ typedef struct {
                  NkUiGlyph *out, int max);
     bool (*raster)(void *user, int font, int px, uint32_t glyph,
                    NkUiGlyphBitmap *out);
+    bool (*covers)(void *user, int font, uint32_t codepoint);
 } NkUiTextBackend;
 
 /* A layout error Clay reported. Most leave the layout incomplete (an element,
@@ -531,6 +534,11 @@ void nk_ui_report_screen_cache_error(NkUi *ui);
 /* How wide `text` lays out in `style` on one line, in layout units, at the
    current text size and after the host's display rules. */
 float nk_ui_text_width(const NkUi *ui, const char *text, const NkUiTextStyle *style);
+/* Whether the text backend can draw `codepoint` in `font`: its covers answer, or, for a backend
+   without one, whether the character alone shapes to glyphs that all rasterise. A host asks
+   before it shows words that are not its own, to put a box where a character would be left
+   out. */
+bool nk_ui_text_covers(const NkUi *ui, int font, uint32_t codepoint);
 /* The logical height one line of `style` lays out in at the current text size,
    or at `text_scale` (nk_ui_text_scale_for_viewport) for a host that works out a
    layout before it has a frame. */

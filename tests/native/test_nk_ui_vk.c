@@ -844,7 +844,7 @@ static bool text_raster(void *user, int font, int px, uint32_t glyph, NkUiGlyphB
     return true;
 }
 
-static const NkUiTextBackend g_text = {NULL, text_measure, text_shape, text_raster};
+static const NkUiTextBackend g_text = {NULL, text_measure, text_shape, text_raster, NULL};
 
 /* A font 0 texel drawn in `rgba` over opaque black. Where it lands: a run's
    16 px line box fills its 16 px bounds, so the baseline is 12 px below the

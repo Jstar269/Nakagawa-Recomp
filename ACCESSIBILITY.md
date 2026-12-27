@@ -117,9 +117,9 @@ values as a guide for the launcher only.
   the moving background waves and a game picture alike. The dark edge itself is 19.2:1 against a white game picture.
   A second theme, Nami, deep blue-green, is unlocked by a hidden code in the launcher; once it is, *Settings > Accessibility > Theme* chooses between them. Nami's text measures lower: its
   secondary text is 6.9:1 against its ground, and its fainter text is lower than Standard's (see Contrast, above).
-- **Fonts** are the project's own open fonts (Geist, Geist Mono, Chakra Petch, with Noto Sans JP as a fallback,
-  all SIL Open Font License). Body text is 15 pixels at 100% scale. The Latin and Japanese scripts are covered;
-  other scripts may show as missing glyphs.
+- **Fonts** are the project's own open fonts (Geist, Geist Mono, Chakra Petch, with Noto Sans JP and Noto Sans KR
+  as fallbacks, all SIL Open Font License). Body text is 15 pixels at 100% scale. The Latin, Japanese and Korean
+  scripts are covered; other scripts may show as missing glyphs.
 - **The window resizes,** down to a minimum size. The launcher lays its screens out for at least 1280 x 720 layout
   pixels: a smaller window draws that layout smaller (see Targets, above), and a wider one gives the layout more
   room. The library, for example, shows four game cards in a row in a 1280-pixel layout at Standard text, up to six

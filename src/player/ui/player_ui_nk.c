@@ -607,15 +607,17 @@ static bool player_ui_assets_from_working_folder(void) {
 #endif
 }
 
-/* The Japanese face (5.8 MB of the 6.4 MB set) is read only when a text first needs one of
-   its characters (#4027); every other face is read now. */
+/* The Japanese face and the Korean one after it (5.8 MB and 4.6 MB of the 11 MB set) are each
+   read only when a text first needs a character no face read before has (#4027); every other
+   face is read now. */
 static bool player_ui_register_font(NkUiTtf *ttf, int font, const char *path) {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
     /* Reads every face at start-up, as the player did before #4027, for comparison. */
     if (getenv("NK_UI_TEST_EAGER_FONTS") != NULL) return nk_ui_ttf_add_font(ttf, font, path);
 #endif
-    return font == NK_UI_FONT_CJK ? nk_ui_ttf_add_font_deferred(ttf, font, path)
-                                  : nk_ui_ttf_add_font(ttf, font, path);
+    return font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN
+               ? nk_ui_ttf_add_font_deferred(ttf, font, path)
+               : nk_ui_ttf_add_font(ttf, font, path);
 }
 
 static bool player_ui_add_font(NkUiTtf *ttf, int font, const char *base_path,
@@ -644,9 +646,10 @@ static void player_ui_set_fonts_missing(char *error, size_t error_size) {
     player_ui_set_error(error, error_size, message);
 }
 
-/* The design system's eight font slots (nk_ui_theme.h). Every face falls back
-   to Geist for Latin it lacks and to Noto Sans JP for Japanese titles, which is
-   read on first need (player_ui_register_font). */
+/* The design system's font slots (nk_ui_theme.h). Every face falls back to
+   Geist for Latin it lacks, to Noto Sans JP for Japanese titles and then to
+   Noto Sans KR for Korean ones; both are read on first need
+   (player_ui_register_font). */
 static bool player_ui_register_fonts(NkUiTtf *ttf, const char *base_path,
                                      char *error, size_t error_size) {
 #ifdef NK_PLAYER_UI_REGRESSION_TEST
@@ -663,10 +666,11 @@ static bool player_ui_register_fonts(NkUiTtf *ttf, const char *base_path,
         }
     }
     for (int font = 0; font < NK_UI_FONT_COUNT; ++font) {
-        if (font == NK_UI_FONT_CJK) continue;
+        if (font == NK_UI_FONT_CJK || font == NK_UI_FONT_KOREAN) continue;
         if ((font != NK_UI_FONT_BODY &&
              !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_BODY)) ||
-            !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_CJK)) {
+            !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_CJK) ||
+            !nk_ui_ttf_set_fallback(ttf, font, NK_UI_FONT_KOREAN)) {
             player_ui_set_error(error, error_size,
                                 NK_UI_STR(ADAPTER_UI_FONT_FALLBACK_FAILED));
             return false;

@@ -3350,7 +3350,7 @@ class TestPresenterContract(unittest.TestCase):
         theme = (ROOT / "src" / "ui" / "nk_ui_theme.c").read_text(encoding="utf-8")
         table = theme[theme.index("g_font_paths[NK_UI_FONT_COUNT] = {"):]
         fonts = re.findall(r'"(assets/fonts/ui/[^"]+)"', table[:table.index("};")])
-        self.assertEqual(len(fonts), 8)
+        self.assertEqual(len(fonts), 9)
         seen: dict[str, list[str]] = {}
 
         class Exited:
