@@ -143,8 +143,16 @@ NkUiId nk_ui_focus_remembered(const NkUiFocusGraph *graph, uint32_t scope);
 /* Focuses id when it is registered, enabled and in the active scope. Does not scroll. */
 bool nk_ui_focus_set(NkUiFocusGraph *graph, NkUiId id);
 /* nk_ui_focus_set for a pointer press or release on id: only id is scrolled into view, not the
-   context it names, which would move id from under the pointer and lose the click. */
+   context it names, which would move id from under the pointer and lose the click. An id that
+   is whole in view scrolls nothing, not even for its focus ring, and while it keeps the focus
+   a layout that moves it in its content is followed, so it stays under the pointer (#4833). */
 bool nk_ui_focus_press(NkUiFocusGraph *graph, NkUiId id);
+/* A page opens: until the player moves the focus or presses something, its first three layouts
+   scroll nothing, so the page shows from its top wherever its first focus is (#4817). */
+void nk_ui_focus_open_page(NkUiFocusGraph *graph);
+/* The page that opens is one the player returns to: the focus it gets back is brought into
+   view, as on any page. */
+void nk_ui_focus_page_returns(NkUiFocusGraph *graph);
 /* Directional move within the active scope. Returns the newly focused id, or 0 when
    no move happened (nothing in that direction, or nothing focused). An entry its scroll
    container clips away whole is reached only from inside that container, which a control

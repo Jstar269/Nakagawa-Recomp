@@ -368,7 +368,7 @@ The enhancement subsystem was built in phases, each keeping fidelity intact:
 
 Many PSP titles run a 30 Hz game-logic loop by waiting two VBLANK intervals per update and tune frame-counted durations, steps, decays and per-update probabilities for $\Delta t = 1/30\text{ s}$. A frame-rate rescale package lists the instruction sites that make the loop wait two VBLANKs and the sites whose constants assume $1/30\text{ s}$, so the same logic can run once per VBLANK.
 
-1. **Authentic mode is untouched.** Without `--enhancement-package` (the default), `tools/codegen.py` output and the codegen options in the AOT cache key are byte-identical to a build without this feature. A package build records `enhancement_package_epoch` (`aot-enhancement-package-v1`), the package id and digest in its codegen options, and `nk_cli.py build-package` writes it to its own directory (`packages/<disc_id>-enhanced-<pkg_id>`), never over the authentic package. `build-package` applies a package only when its command names one; it refuses to build while the environment names one on its own (`ENHANCEMENT_PACKAGE`, also through `MAKEFLAGS`, or `--enhancement-package` in `CODEGEN_USER_ARGS`), because the Makefile would apply it.
+1. **Authentic mode is untouched.** Without `--enhancement-package` (the default), `tools/codegen.py` output and the codegen options in the AOT cache key are byte-identical to a build without this feature. A package build records `enhancement_package_epoch` (`aot-enhancement-package-v1`), the package id and digest in its codegen options, and `nk_cli.py build-package` writes it to its own directory (`packages/<disc_id>-enhanced-<pkg_id>`), never over the authentic package. `build-package` applies a package only when its command names one; it refuses to build while the environment names one on its own (`ENHANCEMENT_PACKAGE`, also through `MAKEFLAGS` or `GNUMAKEFLAGS`, or `--enhancement-package` in `CODEGEN_USER_ARGS`), because the Makefile would apply it.
 2. **Off at run time unless opted in.** Every rewritten site is emitted twice: the stock statement and its rewrite. The rewrite runs only when the process starts with `SR_EXPERIMENTAL_60HZ=1`; any other value runs the stock statements, so a package build with the toggle off executes the authentic instruction stream. The player sets it per title through Ace (section 10.5): a title whose mode is `ace` runs its 60 FPS game logic unless its `"title_play"` entry carries `"logic_60": "off"` (section 10.9), and no other mode and no library setting turns it on, so it is off by default. "60 FPS game logic" on the title page, shown for a title that resolves to Ace (or to Enhanced under the session flag below) and has a usable enhancement package or the part saved on, sets the title's mode to `ace` with the part on; turned off, it keeps Ace selected and writes `"logic_60": "off"`. A title that runs it launches its enhanced package with `SR_EXPERIMENTAL_60HZ=1`. A title whose saved part is on while its package is missing or not valid is not launched in its place: its build and launch are refused (`ENHANCEMENT_UNAVAILABLE`) until the player turns the part off on the title's page or puts the package back. Otherwise the player launches it with `SR_EXPERIMENTAL_60HZ=0` and without the enhanced timing build, even when one exists: the authentic `packages/<disc_id>`, or the title's culling package alone when Wider culling asks for one (section 11.3.6). Started with `--experimental-60hz`, the player turns it on for every title that has an enhancement package and does not resolve to Authentic (section 10.5), for that session only; the flag is never written to the settings file. The `enhancement_60hz_discs` list of earlier development builds is only migration input, read when `"enhanced"` is absent (section 10.9).
 3. **No faster guest clock.** System time, RTC and audio sample clocks are untouched. Only the sites the package lists change.
 4. **The target rate.** "60" is the nominal label. The guest VBLANK clock is 60000/1001 Hz (`src/rt/sched.c` carries the rational remainder, so the period does not drift) and a package changes how many VBLANKs one main update waits, from two to one (`vblank_wait_2_to_1`). At normal speed the target is therefore one main update per guest VBLANK: 60000/1001, about 59.94 updates per real second, against 30000/1001, about 29.97, for the stock game. These are arithmetic from the clock ratio, not measurements. The rate achieved depends on the host keeping up (item 4 of section 9.5), and the measured figures of section 9.10 are results, not this target.
@@ -1051,6 +1051,10 @@ part's value is the title's own, else the graphics preset's where it sets the pa
 Low and High off), else the library's. Crisp text (`text`) and full 32-bit colour (`twin`, section 10.11) are
 resolved the same way: every preset turns crisp text on, and Ultra turns full 32-bit colour on while the other
 presets leave it to the library.
+Performance mode (#5339, `docs/PLAYER_UI_DESIGN.md`) comes last: while it is on, every part
+`player_performance_part_saving` names is resolved to off, whoever set it, and the session starts at render scale 1x in
+every play mode, a title's own scale (section 10.25) included. It turns nothing on and adds no key, so its lines are
+ones the player could have chosen by hand.
 The launcher also exports `SR_MOVIE_UPSCALE=off` for an Authentic session; an Enhanced or Ace session
 keeps the inherited value, as the movie upscaler has no setting.
 
@@ -2096,12 +2100,12 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
   bytes, refused before it is unpacked), and a 1024 x 1024 one unpacking past its size refused within 5 s; a ZIP
   image and a `textures.ini` behind 1 MiB of empty DEFLATE blocks are refused at open. The three shapes of the
   security review's slow decode each have a cell: a 1x1 PNG whose 64 MiB of data is all empty fixed-Huffman
-  blocks, and one all empty dynamic blocks, refused within 2 s by the input bound; 5.6 million empty ancillary
+  blocks, and one all empty dynamic blocks, refused by the input bound before any Huffman table is built; 5.6 million empty ancillary
   chunks before a good 1x1 image, decoded within 2 s (each chunk's CRC-32 from the constant table); 1 MiB of
   empty fixed blocks building the Huffman tables exactly twice, counted in the selftest's build
   (`NK_INFLATE_COUNT_BUILDS`), where tables built per block came to about 1.7 million; the Adler-32 one byte late refused;
   and the largest image the bound lets through, 2048 x 2048 at 16 bits a channel holding 36 MiB of empty dynamic
-  blocks, refused within 2 s by the dynamic-block budget (77 ms measured, 3.1 to 3.4 s before it), and the same image with
+  blocks, refused by the dynamic-block budget after 64 blocks' tables (77 ms measured, 3.1 to 3.4 s before it), and the same image with
   the most empty dynamic blocks the budget allows (64, then one after every 64 bytes it writes) decoded within 5 s
   (722 ms measured, 2.05 s under AddressSanitizer); 64 empty
   dynamic blocks unpack, a 65th is refused after 64 blocks' tables, and 2 KiB written first earns 32 more, not 33;
@@ -2406,13 +2410,19 @@ window's keys turn it on, and it never runs in an Authentic run.
   key counts while the on-screen keyboard has the keys. The scheduler applies a key's change at its next VBLANK
   (`src/rt/sched.c`, `sched_fast_forward_*` in `src/rt/recomp.h`); the pause stops fast forward at once, and a toggle
   still on starts it again at the first VBLANK after the pause. The pause menu's controls page lists both keys.
-- **What runs fast.** The paced clock samples guest time from the host monotonic clock run at
-  `SCHED_FAST_FORWARD_SPEED` (3) times its rate, re-anchored at each change so guest time is continuous. VBLANKs, timed
+- **Speed.** `SR_FAST_FORWARD_SPEED`, 2 to 8 times normal speed and 3 without it (`SCHED_FAST_FORWARD_SPEED`); a
+  number outside that takes the nearest, any other text the default, each with a log line. The launcher always exports
+  it from **Fast forward speed** on the Advanced tab, set for the library or for one game, beside the `SR_ACE` line and
+  not on it: a runtime built before the setting refuses a line with a key it does not know, while it ignores the
+  variable and keeps 3x. Automatic loading speed (10.15.1) keeps its own 16x: it runs only while a silent load does,
+  where nobody plays, so the speed a player can follow is not the one it needs.
+- **What runs fast.** The paced clock samples guest time from the host monotonic clock run at the chosen speed
+  times its rate, re-anchored at each change so guest time is continuous. VBLANKs, timed
   waits and the RTC all follow that one clock, so the guest sees the events it always sees, in the same order and at
   the same guest times, only sooner in wall time. A host that cannot keep up skips VBLANK slots, as it does at normal
   speed.
-- **What the guest sees differently.** Its clock runs ahead of wall time by twice the time fast forward was on (two
-  extra seconds of guest time for each second at 3x). The host audio device is given no audio while it runs. The
+- **What the guest sees differently.** Its clock runs ahead of wall time by the extra speed for as long as fast
+  forward was on (at 3x, two extra seconds of guest time for each second). The host audio device is given no audio while it runs. The
   blocking audio outputs and the queue depth the guest reads come from the same guest-time model as under the
   deterministic clock, seeded with the host queue's depth when fast forward starts, so the game paces its sound as it
   would on a PSP. When it stops, the guest reads the host queue again, which drained while nothing was pushed.
@@ -2421,14 +2431,16 @@ window's keys turn it on, and it never runs in an Authentic run.
   LIMITED in the report, and the first full second at normal speed brings the readout back (`ace_note_fast_forward`
   in `src/rt/ace.h`). Smooth motion makes no in-betweens while it runs (section 10.6), so the report's
   `smooth_motion` block and in-between count hold only pictures made at normal speed.
-- **Limit.** With **Frame pacing** set to no extra cap and vsync on, each present waits for the display, so fast
-  forward runs no faster than the display's refresh allows: about 1x on a 60 Hz display. Under the default PSP
-  timing, presents beyond the scanout rate are dropped and the guest never waits on them.
+- **Presents.** The guest does not wait for the display. Under the default PSP timing, presents beyond the scanout rate
+  are dropped (`present_slot_due` in `src/rt/gui.c`). With **Frame pacing** set to no extra cap, a frame that VSync has
+  no free image for is dropped too, as on every paced run (`gui_frame_may_skip_busy_display`). A frame that a file
+  capture has asked for still waits. The speed reached with VSync on is not measured here.
 - **Never.** It is off in an Authentic run, under the deterministic clock (`SR_DETERMINISTIC_CLOCK`, and with it
   recordings and replays), on the turbo clock (`SR_NOVBPACE=1`), during the pause and in an online room
   (`ace_online_room` in `src/rt/ace.h`, [#5841](https://github.com/Jstar269/nakagawa-recomp/issues/5841)). Until it first starts, the paced
-  clock is the host clock exactly. Each start and stop prints one `FAST_FORWARD: on` or `FAST_FORWARD: off` line.
-- **Tests.** `sched-selftest` pins the rate, the continuity, the VBLANK wait, the pause, and the refusals in an
+  clock is the host clock exactly. Each start prints one `FAST_FORWARD: on 3x` line, with the speed, and each stop one
+  `FAST_FORWARD: off`.
+- **Tests.** `sched-selftest` pins the rate, the setting and its limits, the continuity, the VBLANK wait, the pause, and the refusals in an
   Authentic run, on the turbo clock and by the gate's deterministic term (a deterministic run has no paced clock, so
   its VBLANK returns where the turbo clock's does). `hle-thread-selftest` pins the audio: no host push from either
   output path, the guest queue seeded from the host's depth once per run and draining in guest time, and the host
@@ -3051,7 +3063,9 @@ run has no row, and the renderer refuses the change (`gegpu_set_render_scale` in
   player stores the scale as the title's own (`"render_scale"` in its `"title_play"` entry, section 10.9), which wins
   over the graphics preset's and the Resolution row's in that title's Enhanced and Ace launches. Picking the library's
   own scale removes it, and the game follows the library again. The game's page shows and changes it: **Render scale**,
-  on its Enhanced options' Picture tab. The Android app does not read the event yet: there the choice lasts until the
+  on its Enhanced options' Picture tab. A run started in Performance mode (section 10.9) is told
+  `SR_RENDER_SCALE_NOT_KEPT=1`: its choice lasts until the game closes, the row does not say it is saved, and the
+  player stores and removes nothing. The Android app does not read the event yet: there the choice lasts until the
   game closes, and the row does not say it is saved.
 - **Stamps.** `gegpu: render scale <a>x -> <b>x (<w>x<h> internal) in <t> ms`, and `ACE_MODE: ssaa <f> (...)` when
   supersampling's factor moves.

@@ -96,6 +96,15 @@ Enabled with `SR_GPU_GE=1`. Implementation:
   Freeing it and making another drained the device and made those objects again each time. The
   `target-rekey` cell of `gpu-coherence-selftest` checks guest VRAM and every device pixel on both
   sides of each change, at render scales 1, 2 and 4 and with the twin, and that no target is made.
+- The renderer holds 16 targets (`MAX_TGT`). A title that draws to more evicts the least recently used
+  one the same way (#3752): it is written back when its pixels are newer than guest VRAM, and its slot,
+  with its image and Vulkan objects, takes the new address and is seeded from guest VRAM. Nothing drains
+  the GPU, because the seed is recorded on the queue after all earlier work that uses the image. The
+  write-back itself still waits for its copy. A framebuffer a target gives up for another depth surface
+  is destroyed once the GPU has finished with it. The `tile-chain-evict`, `tile-chain-evict-depths` and
+  `target-evict-source` cells check the pixels, and that no target is made and no wait retires an object;
+  `fb-retire-full` replaces framebuffers until their list is full. The slot keeps its last depth surface
+  for its framebuffers, but Ace smooth motion gets no depth for the new address until a draw there.
 - A target's rows may be wider than its image, up to 1024 pixels (#3287). The image holds the first 512
   pixels of each row, the only ones `ge.c` draws at any stride (`raster_columns`; what a PSP draws past
   them is not measured), and the rest of the row stays in guest VRAM alone, where another buffer of the
@@ -376,7 +385,9 @@ UNDEFINED-layout image and published a PPM under a `.png` name. It is gone. In i
   present never waits for the presentation engine (`sdl3vk_set_present_nowait`, set by
   `gui_present`). The present polls its frame slot's fence and acquires with timeout 0; when a
   FIFO (VSync) display still holds every image, or the frame slot's earlier submission is still
-  pending (under MAILBOX, a GPU frames behind), it returns `SDL3VK_PRESENT_DISPLAY_BUSY`. The
+  pending (under MAILBOX, a GPU frames behind), it returns `SDL3VK_PRESENT_DISPLAY_BUSY`. It does
+  not wait for the last submission that drew to the image it acquired either: the acquire
+  semaphore orders the new submission after it on the GPU (#5228). The
   window keeps the frame it has, and the guest's VBLANK clock goes on. These frames count as
   `vblanks.present_busy` in the perf JSON (apart from the output cap's `present_skips`), and
   shutdown prints how many there were, by cause. A frame not shown is not recorded either, so a
@@ -586,9 +597,11 @@ readback takes the top-left device pixel of each guest pixel (`readback-rows`). 
 into one target and read it back as a texture keep the scale in these cases:
 
 - **A target sampled as a texture** is bound directly: the draw samples the target's own image at
-  render scale, with no readback and no decode. A draw that samples the target it renders into
-  reads a snapshot copy of it. Sample positions keep the PSP's lattice in guest texels
-  (`psp.frag`):
+  render scale, with no readback and no decode. When another target that shares the texture's rows
+  owns newer pixels among the texels a primitive reads, those pixels are written back and patched
+  into the sampled image first, at 1x detail (`tile-texture-shared-rows`, `tile-texture-read-box`).
+  A draw that samples the target it renders into reads a snapshot copy of it. Sample positions
+  keep the PSP's lattice in guest texels (`psp.frag`):
   - Linear filtering steps in sixteenths of a guest texel and blends the device texels around
     each position. A bloom-like pass into a quarter-size buffer, sampled back with linear
     filtering, keeps its render-scale detail (`rtt-scale` in `gpu-coherence-selftest`, at 1x, 2x
@@ -858,7 +871,8 @@ its causes in a token of their own, `color_test_cause=<cause>:<software primitiv
 (`GEGPU_CTEST_*` in `ge_gpu.h`, `gegpu_color_test_counts`, #3283: `gouraud`, `fog`, `mip_levels`,
 `filter`, `line_func`, `run`; a primitive with more than one counts under the first). A present that
 did not hand anything over prints nothing. Count the presents (the perf CSV or the run's frame count), sum the lines over windows of
-presents and compare with the rule.
+presents and compare with the rule. At shutdown the `GEGPU_FALLBACK_SUMMARY` lines give the whole run's
+totals by reason and cause.
 
 ## Environment variables
 
@@ -887,7 +901,10 @@ presents and compare with the rule.
 - `SR_GPU_PIPELINE_CACHE=0` — run without the pipeline cache in `<data root>/cache/gegpu`
   (on by default; `on` or `1` keep it, any other value is refused). One start line says
   whether the file was loaded, absent or discarded and why; one exit line says whether it was
-  saved and how long pipeline creation took.
+  saved and how long pipeline creation took, in all and at the longest. The guest waits for a
+  pipeline the cache does not hold, so in play one creation longer than a display period (16.7 ms) prints
+  its own line when it happens, with the pipeline's key (#4076). After 32 such lines the rest are only
+  counted in the exit line.
 - `SR_VIDEO=gdi` — Phase-0 fallback to the classic GDI window.
 - `SR_VULKAN_VALIDATION=1` — enable the `VK_LAYER_KHRONOS_validation` messenger (fail-closed
   if the layer is requested but missing). `gpu-coherence-selftest` fails a leg in which the layer

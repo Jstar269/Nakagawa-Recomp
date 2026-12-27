@@ -1021,10 +1021,10 @@ hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST
 hle-dialog-render-selftest hle-dialog-render-selftest-build: HLE_THREAD_SELFTEST_FLAGS = -DSR_GUI_DIALOG_RENDER_SELFTEST -DNK_UI_WITH_VULKAN -Isrc/ui -Isrc/rt/overlay -Ithird_party/clay
 hle-dialog-render-selftest: hle-dialog-render-selftest-build
 	$(NK_REQUIRE_POSIX_SHELL)
-	@for case in scrim-only no-glyphs partial-glyphs recover success terminal-present terminal-submit; do \
+	@for case in scrim-only no-glyphs partial-glyphs recover success touch terminal-present terminal-submit; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || exit $$?; \
 	done
-	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-truncated msg-success; do \
+	@status=0; for case in msg-no-glyphs msg-partial-glyphs msg-next msg-success; do \
 		SR_WINDOW_HIDDEN=1 $(HLE_THREAD_SELFTEST_BIN) --dialog-renderer $$case || status=$$?; \
 	done; exit $$status
 
@@ -1559,7 +1559,10 @@ $(HIDDEN_WINDOW_TARGETS): export SR_WINDOW_HIDDEN ?= 1
 # nothing more. Last, init-fail runs gegpu_init with depth=32 and a failure injected after every
 # part is set up: the Ace report must find no part confirmed by the failed init.
 # Selected legs run under the Khronos validation layer with synchronization validation on
-# (`--validation`, #3479), where an error the layer reports fails the leg: rtt-vram-view (a target
+# (`--validation`, #3479), where an error the layer reports fails the leg: tile-chain-evict-depths and
+# target-evict-source with the native twin (#3752: a target's slot is reused after its write-back),
+# fb-retire-full with and without it (#3752: a target's framebuffers are replaced while the open
+# recording and those on the GPU still use them, until their list is full), rtt-vram-view (a target
 # read back while draws that bind its image are queued), rtt-below-rows (#3311: a target read back for
 # the rows below another, then bound directly again), and the dst-read and logic-op cells on
 # the snapshot path with the native twin (the selftest reads the twin's depth there), sampling a
@@ -1648,6 +1651,9 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(NK_REQUIRE_POSIX_SHELL)
 	@: > "$(GPU_COHERENCE_SKIPS)"
 	$(GPU_COHERENCE_RUN)
+	@export SR_GPU_STATS=1; $(GPU_COHERENCE_LEG) --case shutdown-diagnostics
+	@export SR_GPU_STATS=0 SR_GPU_LOG=1; $(GPU_COHERENCE_LEG) --case shutdown-diagnostics
+	$(GPU_COHERENCE_RUN) --case image-failure-restart
 	@d=$$(mktemp -d "$(BUILD_DIR)/ngef-ram.XXXXXX") || exit $$?; \
 	unset SR_GE_CAPTURE_EXIT SR_GE_CAPTURE_MIN_PRIMS SR_GPU_TEX_SHADOW_DISABLE; \
 	for cell in ngef-cold ngef-warm ngef-resident ngef-no-capture ngef-clut8 ngef-clut8-masked \
@@ -1674,6 +1680,10 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case stacked-pictures
 	$(GPU_COHERENCE_RUN) --scale 2 --case detail-kept
 	$(GPU_COHERENCE_RUN) --scale 4 --case detail-kept
+	$(GPU_COHERENCE_RUN) --validation --twin native --scale 2 --case tile-chain-evict-depths
+	$(GPU_COHERENCE_RUN) --validation --twin native --scale 2 --case target-evict-source
+	$(GPU_COHERENCE_RUN) --validation --case fb-retire-full
+	$(GPU_COHERENCE_RUN) --validation --twin native --case fb-retire-full
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 4 --case mip-lod
 	$(GPU_COHERENCE_RUN) --scale 2 --case mip-span
@@ -1709,6 +1719,8 @@ gpu-coherence-selftest: $(GPU_COHERENCE_BIN)
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-scale-offset
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-scale-offset
+	$(GPU_COHERENCE_RUN) --scale 2 --case tile-texture-read-box
+	$(GPU_COHERENCE_RUN) --scale 4 --case tile-texture-read-box
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 4 --case rtt-edge
 	$(GPU_COHERENCE_RUN) --scale 2 --case rtt-palette
