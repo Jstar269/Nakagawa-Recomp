@@ -105,7 +105,7 @@ static inline void sr_cpu_link_clear(CpuState *s) {
  * PSP-3000 with mfvc at thread entry, before any vrnds (2026-10-24, issue #326):
  * RCX0-3 = 3f800001 3f800002 3f800004 3f800008, RCX4-7 = 3f800000. The measurement
  * cannot tell thread creation from reset, so every thread-entry seed site calls
- * this. Controls 3-7 (CC and the rest) keep whatever the caller left. */
+ * this, through sr_thread_ctrl_init. Controls 3-7 (CC and the rest) keep whatever the caller left. */
 static inline void sr_vfpu_thread_ctrl_init(CpuState *s) {
     s->vfpuCtrl[0] = 0xe4u;
     s->vfpuCtrl[1] = 0xe4u;
@@ -114,6 +114,14 @@ static inline void sr_vfpu_thread_ctrl_init(CpuState *s) {
         s->vfpuCtrl[8 + i] = 0x3f800000u | (1u << i);
         s->vfpuCtrl[12 + i] = 0x3f800000u;
     }
+}
+
+/* FPU and VFPU control state of a new thread. FCR31 holds the enable bits of invalid operation,
+ * division by zero and overflow (SR_FCR31_THREAD_ENTRY); the runtime raises no FPU exception, so
+ * they only show in what the guest reads. */
+static inline void sr_thread_ctrl_init(CpuState *s) {
+    s->fcr31 = SR_FCR31_THREAD_ENTRY;
+    sr_vfpu_thread_ctrl_init(s);
 }
 
 /* One step of the VFPU random unit, as one vrndi.s draw takes it (issue #326). The
@@ -1338,9 +1346,9 @@ static inline uint32_t sr_vfpu_pfx_outside(uint32_t prefix, int n) {
     return lanes;
 }
 
-/* vadd, vsub, vmul and vscl, and the last lane of the forms below: a lane with an operand from outside the width is +0, not a
- * result over 0 (prefix_ctrl.expected and prefix_sat.expected: vadd.s/.p/.t; the others share
- * the rule by extension). */
+/* vadd, vsub, vmul and vscl, and the last lane of the forms below: a lane with an operand from
+ * outside the width is +0, not a result over 0 (prefix_ctrl.expected and prefix_sat.expected:
+ * vadd.s/.p/.t; the others share the rule by extension). */
 static inline void sr_vfpu_zero_outside(float *d, int n, uint32_t sp, uint32_t tp) {
     const uint32_t lanes = sr_vfpu_pfx_outside(sp, n) | sr_vfpu_pfx_outside(tp, n);
     for (int i = 0; i < n && lanes != 0u; i++)

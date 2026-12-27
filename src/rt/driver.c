@@ -904,7 +904,7 @@ have_image:;
 
     CpuState s;
     memset(&s, 0, sizeof(s));
-    sr_vfpu_thread_ctrl_init(&s);  /* identity S/T, no D prefix, measured RCX0-7 */
+    sr_thread_ctrl_init(&s);  /* FCR31, identity S/T, no D prefix, measured RCX0-7 */
     /* The direct entry is a host entry (#1375): its $ra is the host return address unless the
      * reference trace recorded one, which then seeds both sides of the comparison (the
      * reference runner, src/ref/run_elf.cpp, starts the same way). */
@@ -1098,7 +1098,7 @@ have_image:;
                 break;
             }
             memset(&s, 0, sizeof(s));
-            sr_vfpu_thread_ctrl_init(&s);
+            sr_thread_ctrl_init(&s);
             if (!sr_driver_seed_loadexec_arguments(&s, &request, next_entry, next_gp)) {
                 sr_hle_loadexec_release(&request);
                 run_refusal = "LoadExec could not pass the replacement its arguments";

@@ -3752,7 +3752,7 @@ static uint32_t sched_create_thread_finish(TCB *t, uint32_t entry, int priority,
     t->saved.r[28] = s_cpu && s_cpu->r[28] ? s_cpu->r[28] : s_gp;
     t->gp_init = t->saved.r[28];
     t->saved.pc = entry;                         /* the thread's first pc is its entry */
-    sr_vfpu_thread_ctrl_init(&t->saved);
+    sr_thread_ctrl_init(&t->saved);
 
     if (getenv("SR_THLOG"))
         fprintf(stderr, "DEBUG: sched_create_thread uid=0x%x entry=0x%x k0=0x%x stack=[0x%x,0x%x)\n",
@@ -3794,7 +3794,7 @@ uint32_t sched_start_thread(uint32_t uid, uint32_t arglen, uint32_t argp) {
         t->saved.r[26] = t->k0_init;
         t->saved.r[29] = t->sp_init;
         t->saved.r[28] = t->gp_init;
-        sr_vfpu_thread_ctrl_init(&t->saved);
+        sr_thread_ctrl_init(&t->saved);
         t->saved.pc = t->entry;
     }
     /* sceKernelStartThread copies the caller-supplied argument block onto the new

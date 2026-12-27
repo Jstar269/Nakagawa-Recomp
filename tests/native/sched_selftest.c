@@ -3189,9 +3189,15 @@ static void test_stack_exhaustion_fails_create(void) {
 enum { RH_ROOT = 0x09380000u, RH_WORKER = 0x09380100u };
 static int g_rh_runs, g_rh_done, g_rh_depth_at_entry;
 static int g_rh_saved_depth, g_rh_saved_phase, g_rh_saved_tier;
+static uint32_t g_rh_fcr31[2], g_rh_vfpu_ctrl[2][16];
 static void restart_hle_depth_body(CpuState *s) {
-    (void)s;
     if (s_tcb[s_cur].entry == RH_WORKER) {
+        if (g_rh_runs < 2) {
+            g_rh_fcr31[g_rh_runs] = s->fcr31;
+            memcpy(g_rh_vfpu_ctrl[g_rh_runs], s->vfpuCtrl, sizeof(s->vfpuCtrl));
+        }
+        s->fcr31 = 0x01000003u;                 /* the next run must not see this */
+        for (int i = 0; i < 16; i++) s->vfpuCtrl[i] = 0x7000u + (uint32_t)i;
         if (g_rh_runs++ == 0) {
             g_hle_depth = 1;                    /* inside a late-import call */
             sr_rt_phase = SR_RT_PHASE_SYSCALL;
@@ -3223,6 +3229,8 @@ static void test_restart_resets_the_saved_call_state(void) {
     g_rh_done = 0;
     g_rh_depth_at_entry = -1;
     g_rh_saved_depth = g_rh_saved_phase = g_rh_saved_tier = -1;
+    memset(g_rh_fcr31, 0xff, sizeof(g_rh_fcr31));
+    memset(g_rh_vfpu_ctrl, 0xff, sizeof(g_rh_vfpu_ctrl));
     g_test_body = restart_hle_depth_body;
     sr_sched_stop_requested = restart_hle_depth_stop;
     sched_run(RH_ROOT, 0u, 0u);
@@ -3235,6 +3243,16 @@ static void test_restart_resets_the_saved_call_state(void) {
                g_rh_saved_tier == SR_EXEC_TIER_NONE,
            "restart: the saved HLE depth, phase and tier are the creation values");
     expect(g_rh_depth_at_entry == 0, "restart: the new body runs inside no HLE call");
+    /* FCR31 0x00000e00: PSP-FPU-001 fpu-boot-fcr31. The VFPU words: #326, 2026-10-24.
+     * MUTANT: drop the FCR31 line of sr_thread_ctrl_init -- both runs read 0. */
+    static const uint32_t ctrl[16] = {0xe4u, 0xe4u, 0u, 0u, 0u, 0u, 0u, 0u,
+                                      0x3f800001u, 0x3f800002u, 0x3f800004u, 0x3f800008u,
+                                      0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u};
+    for (int run = 0; run < 2; run++) {
+        expect(g_rh_fcr31[run] == 0x00000e00u, "thread entry: FCR31 is the PSP's, on a restart too");
+        expect(memcmp(g_rh_vfpu_ctrl[run], ctrl, sizeof(ctrl)) == 0,
+               "thread entry: the VFPU control registers are the PSP's, on a restart too");
+    }
 }
 
 /* The argument block is copied as scalar loads at argp see it: through the swizzled 0x042 VRAM
