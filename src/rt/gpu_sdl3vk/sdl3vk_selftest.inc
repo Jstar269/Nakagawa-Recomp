@@ -3900,9 +3900,11 @@ static int sdl3vk_display_awake_selftest(void) {
 }
 
 /* Creates a bare keep-alive instance for repeated init/shutdown cycles, opting into
- * VK_KHR_portability_enumeration when the loader advertises it (MoltenVK on macOS/iOS). */
+ * VK_KHR_portability_enumeration when the loader advertises it (MoltenVK), on macOS/iOS only, as
+ * sdl3vk_init does. */
 static VkInstance selftest_create_keep_instance(void) {
     VkInstanceCreateInfo keep_ci = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+#if defined(__APPLE__)
     const char *keep_ext[1];
     uint32_t nx = 0;
     VkExtensionProperties *xs = NULL;
@@ -3921,6 +3923,7 @@ static VkInstance selftest_create_keep_instance(void) {
         }
         free(xs);
     }
+#endif
     VkInstance keep = VK_NULL_HANDLE;
     (void)vkCreateInstance(&keep_ci, NULL, &keep);
     return keep;
@@ -4028,6 +4031,39 @@ static int sdl3vk_lifecycle_selftest(void) {
         if (!have || sdl3vk_uses_cpu() != cpu) {
             fprintf(stderr, "lifecycle: sdl3vk_uses_cpu() is %d for device type %d\n",
                     (int)sdl3vk_uses_cpu(), (int)pp.deviceType);
+            ok = 0;
+        }
+    }
+    /* #3390: only macOS asks the loader for portability drivers. Everywhere else the instance gets
+     * no flag and no extension beyond SDL's own and the validation messenger's, even when the
+     * loader advertises VK_KHR_portability_enumeration, as desktop loaders do. */
+    {
+        Sdl3VkInfo vi;
+        memset(&vi, 0, sizeof vi);
+        Uint32 want_ext = 0;
+        uint32_t want_flags = 0;
+        const char *const *sdl = SDL_Vulkan_GetInstanceExtensions(&want_ext);
+#if defined(__APPLE__)
+        bool listed = false, from_sdl = false;
+        uint32_t nx = 0;
+        VkExtensionProperties *xs = NULL;
+        if (vkEnumerateInstanceExtensionProperties(NULL, &nx, NULL) == VK_SUCCESS && nx > 0 &&
+            (xs = (VkExtensionProperties *)calloc(nx, sizeof *xs)) != NULL &&
+            vkEnumerateInstanceExtensionProperties(NULL, &nx, xs) == VK_SUCCESS)
+            for (uint32_t i = 0; i < nx; i++)
+                listed |= strcmp(xs[i].extensionName, "VK_KHR_portability_enumeration") == 0;
+        free(xs);
+        for (Uint32 i = 0; sdl && i < want_ext; i++)
+            from_sdl |= strcmp(sdl[i], "VK_KHR_portability_enumeration") == 0;
+        if (listed) want_flags = 0x00000001u;
+        if (listed && !from_sdl) want_ext++;
+#endif
+        if (s_validation_on) want_ext++;
+        if (!sdl || !sdl3vk_get_vk(&vi) || vi.instance_flags != want_flags ||
+            vi.instance_extensions != want_ext) {
+            fprintf(stderr, "lifecycle: the instance was made with flags 0x%x and %u extension(s), "
+                            "want 0x%x and %u\n", vi.instance_flags, vi.instance_extensions,
+                    want_flags, (unsigned)want_ext);
             ok = 0;
         }
     }

@@ -110,15 +110,18 @@ static int gpu_open(char *why, size_t cap) {
 #endif
     if (!g.gipa) { snprintf(why, cap, "no Vulkan loader"); return 0; }
     CreateInstance = (PFN_vkCreateInstance)g.gipa(VK_NULL_HANDLE, "vkCreateInstance");
-    PFN_vkEnumerateInstanceExtensionProperties enum_inst_ext =
-        (PFN_vkEnumerateInstanceExtensionProperties)g.gipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
     VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "anime4k_selftest", 1, NULL, 0,
                               VK_API_VERSION_1_1 };
-    const char *inst_ext[1];
     VkInstanceCreateInfo ici;
     memset(&ici, 0, sizeof(ici));
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
+#if defined(__APPLE__)
+    /* Only macOS asks for portability drivers (MoltenVK is one); elsewhere it could list a translation
+     * driver next to the real one (#3390). */
+    PFN_vkEnumerateInstanceExtensionProperties enum_inst_ext =
+        (PFN_vkEnumerateInstanceExtensionProperties)g.gipa(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties");
+    const char *inst_ext[1];
     if (enum_inst_ext) {
         uint32_t nx = 0;
         VkExtensionProperties *xs = NULL;
@@ -138,6 +141,7 @@ static int gpu_open(char *why, size_t cap) {
             free(xs);
         }
     }
+#endif
     if (!CreateInstance || CreateInstance(&ici, NULL, &g.instance) != VK_SUCCESS) {
         snprintf(why, cap, "no usable Vulkan driver");
         return 0;

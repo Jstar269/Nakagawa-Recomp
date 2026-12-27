@@ -253,10 +253,14 @@ static int gpu_open(char *why, size_t cap) {
         if (sync) extensions[ext_n++] = VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME;
         if (settings) extensions[ext_n++] = VK_EXT_LAYER_SETTINGS_EXTENSION_NAME;
     }
+#if defined(__APPLE__)
+    /* Only macOS asks for portability drivers (MoltenVK is one); elsewhere it could list a translation
+     * driver next to the real one (#3390). */
     if (has_extension(NULL, "VK_KHR_portability_enumeration")) {
         extensions[ext_n++] = "VK_KHR_portability_enumeration";
         ici.flags |= (VkInstanceCreateFlags)0x00000001u;
     }
+#endif
     if (ext_n > 0) {
         ici.enabledExtensionCount = ext_n;
         ici.ppEnabledExtensionNames = extensions;

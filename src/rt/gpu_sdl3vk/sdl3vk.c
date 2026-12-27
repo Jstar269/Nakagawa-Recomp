@@ -197,6 +197,8 @@ static int      s_portability_subset = 0;    /* see sdl3vk_init: VK_KHR_portabil
 static int      s_dst_read = SDL3VK_DST_READ_SNAPSHOT;   /* see sdl3vk_init: SR_GPU_DST_READ */
 static uint32_t s_dev_extensions = 0;        /* what vkCreateDevice was given (sdl3vk_get_vk) */
 static int      s_dev_features = 0, s_dev_features2 = 0;
+static VkInstanceCreateFlags s_inst_flags = 0;   /* what vkCreateInstance was given (sdl3vk_get_vk) */
+static uint32_t s_inst_extensions = 0;
 /* A quit request (window close, SDL_EVENT_QUIT; ESC and F1 only ask for the pause) is
  * sticky. Two call sites drain the SDL event queue -- gui_pump's sdl3vk_poll() and every present -- and only the
  * former exits the process. When a present consumed the quit (the common case: it
@@ -1998,8 +2000,11 @@ int sdl3vk_init(const char *title) {
         for (uint32_t i = 0; i < next; i++) sdl_ext[i] = sdl[i];
     }
     /* Vulkan portability enumeration (MoltenVK on macOS/iOS): when the loader advertises
-     * VK_KHR_portability_enumeration, opt in so portability-subset ICDs are enumerated. */
+     * VK_KHR_portability_enumeration, opt in so portability-subset ICDs are enumerated. Only
+     * there: on another system it could list a translation driver next to the real one, and
+     * pick_device_index ranks by device type, then by order (#3390). */
     VkInstanceCreateFlags inst_flags = 0;
+#if defined(__APPLE__)
     {
         uint32_t nx = 0;
         VkExtensionProperties *xs = NULL;
@@ -2030,6 +2035,7 @@ int sdl3vk_init(const char *title) {
             }
         }
     }
+#endif
     const char *layer_names[1];
     uint32_t n_layers = 0;
     if (s_validation_on) {
@@ -2078,6 +2084,8 @@ int sdl3vk_init(const char *title) {
     ici.ppEnabledExtensionNames = sdl_ext;
     ici.enabledLayerCount = n_layers;
     ici.ppEnabledLayerNames = n_layers ? layer_names : NULL;
+    s_inst_flags = ici.flags;
+    s_inst_extensions = ici.enabledExtensionCount;
     INIT_VK(vkCreateInstance(&ici, NULL, &s_inst));
     if (s_validation_on) {
         PFN_vkCreateDebugUtilsMessengerEXT create_msgr = (PFN_vkCreateDebugUtilsMessengerEXT)
@@ -3754,6 +3762,8 @@ int sdl3vk_get_vk(Sdl3VkInfo *out) {
     out->denorm_preserve_f32 = s_denorm_preserve_f32;
     out->get_instance_proc_addr = (void *)vkGetInstanceProcAddr;
     out->dst_read = s_dst_read;
+    out->instance_extensions = s_inst_extensions;
+    out->instance_flags = s_inst_flags;
     out->device_extensions = s_dev_extensions;
     out->device_features = s_dev_features;
     out->device_features2 = s_dev_features2;

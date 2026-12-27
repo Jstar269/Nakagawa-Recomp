@@ -1177,6 +1177,56 @@ class NativeHostExitSourceTests(unittest.TestCase):
         self.assertIn("if (pause_bare_key_resumes(ev)) s_pause_resume = 1;", route[after_host:])
 
 
+class VulkanPortabilitySourceTests(unittest.TestCase):
+    """#3390: only macOS may ask the Vulkan loader for portability drivers (MoltenVK). On another
+    system the loader could list a translation driver next to the real one. The lifecycle selftest
+    checks the presenter's own instance; the standalone Vulkan tests make instances nothing reads
+    back, so every request in the C sources is pinned to an __APPLE__ branch here."""
+
+    _REQUEST = re.compile(r'"VK_KHR_portability_enumeration"|\(VkInstanceCreateFlags\)\s*0x0*1u?\b|'
+                          r"VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME|"
+                          r"VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR")
+
+    @classmethod
+    def _requests(cls, source: str) -> list[tuple[int, bool]]:
+        """Each line that names the extension or its flag, and whether only Apple compiles it."""
+        found: list[tuple[int, bool]] = []
+        branches: list[bool] = []
+        for number, line in enumerate(source.splitlines(), 1):
+            directive = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b\s*(.*)", line)
+            if directive is None:
+                if cls._REQUEST.search(line):
+                    found.append((number, any(branches)))
+                continue
+            word, condition = directive.group(1), directive.group(2).split("/*")[0].strip()
+            if word in ("elif", "else", "endif"):
+                branches.pop()
+            if word != "endif":
+                branches.append(condition == "defined(__APPLE__)" or
+                                (word == "ifdef" and condition == "__APPLE__"))
+        return found
+
+    def test_the_scan_tells_an_apple_branch_from_the_others(self) -> None:
+        use = 'ext = "VK_KHR_portability_enumeration";'
+        source = "\n".join((use, "#if defined(__APPLE__)", "#if 1", use, "#endif", "#else", use,
+                            "#endif", "#ifndef __APPLE__", use, "#elif defined(__APPLE__)", use, "#endif", use))
+        self.assertEqual([apple for _, apple in self._requests(source)],
+                         [False, True, False, False, True, False])
+
+    def test_only_apple_builds_ask_for_portability_drivers(self) -> None:
+        asking: set[str] = set()
+        for folder in ("src", "tests/native"):
+            for path in sorted((ROOT / folder).rglob("*")):
+                if path.suffix not in (".c", ".h", ".inc", ".m", ".mm", ".cpp"):
+                    continue
+                name = path.relative_to(ROOT).as_posix()
+                for number, apple in self._requests(path.read_text(encoding="utf-8", errors="replace")):
+                    asking.add(name)
+                    self.assertTrue(apple, f"{name}:{number} asks for portability drivers outside __APPLE__")
+        self.assertIn("src/rt/gpu_sdl3vk/sdl3vk.c", asking, "the presenter no longer asks on macOS (MoltenVK)")
+        self.assertIn("tests/native/test_nk_ui_vk.c", asking, "the UI Vulkan test no longer asks on macOS")
+
+
 class NativeHostSetupGuardTests(unittest.TestCase):
     """The compiler gate covers only what compiles, and a failed setup cleans up after itself."""
 
