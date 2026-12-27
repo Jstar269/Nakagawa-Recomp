@@ -3942,6 +3942,15 @@ static int sdl3vk_lifecycle_selftest(void) {
     const int started = sdl3vk_init("Nakagawa GPU lifecycle selftest");
     int startup_ok = 1;
     if (started) {
+        /* The game window cannot be made smaller than a dialog can be read in.
+         * MUTANT: sdl3vk_create_window sets no minimum size -- the window reports 0 x 0. */
+        int min_w = 0, min_h = 0;
+        SDL_GetWindowMinimumSize(s_win, &min_w, &min_h);
+        if (min_w != DIALOG_UI_WINDOW_MIN_W || min_h != DIALOG_UI_WINDOW_MIN_H) {
+            fprintf(stderr, "window selftest: the game window's minimum size is %d x %d, not %d x %d\n",
+                    min_w, min_h, DIALOG_UI_WINDOW_MIN_W, DIALOG_UI_WINDOW_MIN_H);
+            startup_ok = 0;
+        }
         if (!s_pad || SDL_GetGamepadID(s_pad) != id || !sdl3vk_touch_routed()) {
             fprintf(stderr, "touch startup selftest: init did not select the virtual controller with touch enabled\n");
             startup_ok = 0;

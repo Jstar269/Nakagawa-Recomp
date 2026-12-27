@@ -56,6 +56,13 @@ static inline int dialog_ui_wanted(const char *setting, int interactive, int win
     return interactive && !window_hidden && !automation;
 }
 
+/* The smallest game window a person can make, in the window's own units: the size of the PSP's
+ * picture. Every dialog, save list and keyboard is drawn whole at it, at a size that can be read
+ * (ace_ui_selftest). The presenters set it as the window's minimum size; where the system gives
+ * a smaller window all the same, the dialogs are drawn smaller, down to the layout's floor. */
+#define DIALOG_UI_WINDOW_MIN_W 480
+#define DIALOG_UI_WINDOW_MIN_H 272
+
 /* What becomes of a dialog in this kind of run. */
 typedef enum {
     DIALOG_UI_AT_ONCE,   /* nobody is asked: the default answer, at the first Update */
@@ -63,8 +70,9 @@ typedef enum {
     DIALOG_UI_UNSHOWN    /* a person sits at a window that cannot draw it: a question gets No (#5899) */
 } DialogUiPath;
 
-/* `can_draw`: the presenter draws dialogs (the GDI window does not). SR_DIALOG_UI=1 in a run without
- * a person asks for the dialogs, not for another answer where nothing can draw them. */
+/* `can_draw`: the presenter draws dialogs: the Vulkan window while its renderer works, and the
+ * GDI window. SR_DIALOG_UI=1 in a run without a person asks for the dialogs, not for another
+ * answer where nothing can draw them. */
 static inline DialogUiPath dialog_ui_path(const char *setting, int interactive, int window_hidden,
                                           int automation, int can_draw) {
     if (!dialog_ui_wanted(setting, interactive, window_hidden, automation)) return DIALOG_UI_AT_ONCE;
@@ -127,6 +135,14 @@ void savelist_overlay_open(SaveListOverlay *l, SaveListMode mode, const SaveList
  * ends; Cross chooses, or asks first (above); Circle cancels the list, or answers No to the
  * question, which returns to the rows. */
 int savelist_overlay_press(SaveListOverlay *l, MsgDialogKey key);
+
+/* A row's words: the save's own title, else its saveName (a save named by the game name alone
+ * has neither, and takes `unnamed`); a row with no save takes `empty`. */
+static inline const char *savelist_entry_words(const SaveListEntry *e, const char *empty,
+                                               const char *unnamed) {
+    if (!e->exists) return empty;
+    return e->title[0] ? e->title : e->name[0] ? e->name : unnamed;
+}
 
 /* The top row of a frame that shows `rows` rows at once: the one a finger scrolled to, else the
  * one that keeps the cursor in the middle, always within the list and with the cursor in view.

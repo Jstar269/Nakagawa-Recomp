@@ -1940,6 +1940,10 @@ static SDL_Window *sdl3vk_create_window(const char *title) {
                           (s_window_hidden ? SDL_WINDOW_HIDDEN : 0));
     SDL_Window *win = SDL_CreateWindowWithProperties(props);
     SDL_DestroyProperties(props);
+    /* No smaller than a dialog can be read in (dialog_ui.h). A refusal leaves the window as it
+     * was: the dialogs are then drawn smaller in a small one. */
+    if (win && !SDL_SetWindowMinimumSize(win, DIALOG_UI_WINDOW_MIN_W, DIALOG_UI_WINDOW_MIN_H))
+        fprintf(stderr, "sdl3vk: the window's minimum size could not be set: %s\n", SDL_GetError());
     return win;
 }
 
