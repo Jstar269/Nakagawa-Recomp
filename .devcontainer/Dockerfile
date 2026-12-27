@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS node
-RUN npm install --global markdownlint-cli2@0.25.0
+COPY .github/markdownlint/package.json .github/markdownlint/package-lock.json /opt/markdownlint/
+RUN npm ci --prefix /opt/markdownlint --ignore-scripts --no-audit --no-fund
 
 FROM mcr.microsoft.com/devcontainers/base:noble@sha256:88171bb581e19bbb45db77a16a3a5475e2f9ddce025b044c2e5a69a6a1e24fa1
 
@@ -26,11 +27,14 @@ RUN git init /opt/SDL \
     && test "$(pkg-config --modversion sdl3)" = 3.4.22 \
     && rm -rf /opt/SDL
 
-# contrib-check runs markdownlint through npx --no-install.
+# contrib-check finds markdownlint-cli2 on PATH. npm is here to install a newer one from its lock file.
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
-RUN ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
-    && ln -s ../lib/node_modules/markdownlint-cli2/markdownlint-cli2-bin.mjs /usr/local/bin/markdownlint-cli2
+COPY --from=node /opt/markdownlint/ /opt/markdownlint/
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && ln -s /opt/markdownlint/node_modules/markdownlint-cli2/markdownlint-cli2-bin.mjs \
+        /usr/local/bin/markdownlint-cli2
 
 COPY tools/requirements-lock.txt /opt/requirements-lock.txt
 ENV PATH="/opt/nakagawa-venv/bin:${PATH}"
