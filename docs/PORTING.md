@@ -311,6 +311,8 @@ What a port should know:
 - `nk_port.h` is the only header offered. The runtime's other headers and functions change without notice.
 - Only a run with `--sched` or `--gui` starts a port. A direct run of the program ends with `PORT_NEEDS_SCHEDULER`.
 - Leave the two variables out when you run a self-test target: those programs don't link with them set.
+- Only Make's build of a title reads them. CMake and the New 3DS build (`mk/lite_3ds.mk`) don't yet: there a port's files
+  are left out, and nothing says so.
 - A build with a port's own code doesn't go online or into Local play
   ([Only the original game goes online](ONLINE_FEATURES.md)). Its log says `PORT_CODE` at the start.
 - `nk_cli.py build-package`, `title_codegen_plan.py --package` and with them the player refuse the two variables for now
