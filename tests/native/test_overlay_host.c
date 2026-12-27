@@ -121,10 +121,10 @@ static bool key(SDL_Keycode code) {
     e.type = SDL_EVENT_KEY_DOWN;
     e.key.key = code;
     e.key.down = true;
-    changed = nk_overlay_host_event(g_host, (const union SDL_Event *)&e);
+    changed = nk_overlay_host_event(g_host, (const union SDL_Event *)&e, 0u);
     e.type = SDL_EVENT_KEY_UP;
     e.key.down = false;
-    (void)nk_overlay_host_event(g_host, (const union SDL_Event *)&e);
+    (void)nk_overlay_host_event(g_host, (const union SDL_Event *)&e, 0u);
     return changed;
 }
 
@@ -213,7 +213,7 @@ static void right_stick(SDL_JoystickID id, Sint16 value) {
     e.gaxis.which = id;
     e.gaxis.axis = SDL_GAMEPAD_AXIS_RIGHTY;
     e.gaxis.value = value;
-    (void)nk_overlay_host_event(g_host, (const union SDL_Event *)&e);
+    (void)nk_overlay_host_event(g_host, (const union SDL_Event *)&e, (uint32_t)id);
 }
 
 /* #5337: the right stick held while the game resumes and let go in the game, where a closed
@@ -250,7 +250,7 @@ static bool render_reset(void) {
     SDL_Event e;
     memset(&e, 0, sizeof(e));
     e.type = SDL_EVENT_RENDER_DEVICE_RESET;
-    return nk_overlay_host_event(g_host, (const union SDL_Event *)&e);
+    return nk_overlay_host_event(g_host, (const union SDL_Event *)&e, 0u);
 }
 
 /* SDL_EVENT_RENDER_DEVICE_RESET (a D3D device lost to a driver reset) loses every
@@ -316,6 +316,28 @@ static SDL_JoystickID attach_pad(const char *name, Uint16 vendor, Uint16 product
     return SDL_AttachVirtualJoystick(&desc);
 }
 
+/* A pad event fed to the open menu, after the presenter has seen it: in_use is its pad in use. */
+static bool pad_event(Uint32 type, SDL_JoystickID which, uint32_t in_use) {
+    SDL_Event e;
+    memset(&e, 0, sizeof(e));
+    e.type = type;
+    e.gdevice.which = which;
+    return nk_overlay_host_event(g_host, &e, in_use);
+}
+
+static void pad_press(SDL_JoystickID which, SDL_GamepadButton button, uint32_t in_use) {
+    SDL_Event e;
+    memset(&e, 0, sizeof(e));
+    e.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+    e.gbutton.which = which;
+    e.gbutton.button = (Uint8)button;
+    e.gbutton.down = true;
+    (void)nk_overlay_host_event(g_host, &e, in_use);
+    e.type = SDL_EVENT_GAMEPAD_BUTTON_UP;
+    e.gbutton.down = false;
+    (void)nk_overlay_host_event(g_host, &e, in_use);
+}
+
 /* #4981: with a second controller connected, the pause menu's prompts follow the pad in use
    from its first frame, as the game's input hands it over, and a pad the game's input left
    closed never leads them. Failing before: the menu took the pads in SDL's order and the one
@@ -341,7 +363,8 @@ static void test_prompts_follow_the_pad_in_use(void) {
     CHECK(g_model.pad_connected, "pads: the pad in use is connected");
     nk_overlay_host_close(g_host);
 
-    /* Both open: the pad in use leads, whichever SDL lists last. */
+    /* Both open, as the game opens every controller (#4982): the pad in use leads, whichever
+       SDL lists last. */
     xbox_pad = xbox ? SDL_OpenGamepad(xbox) : NULL;
     CHECK(xbox_pad != NULL, "pads: the Xbox pad opens");
     nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)dualsense);
@@ -361,7 +384,7 @@ static void test_prompts_follow_the_pad_in_use(void) {
         memset(&added, 0, sizeof(added));
         added.type = SDL_EVENT_GAMEPAD_ADDED;
         added.gdevice.which = remote;
-        (void)nk_overlay_host_event(g_host, &added);
+        (void)nk_overlay_host_event(g_host, &added, (uint32_t)xbox);
         CHECK(settle(), "pads: draws after a closed pad arrives");
         CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
               "pads: a pad that arrives closed does not take the prompts");
@@ -370,6 +393,47 @@ static void test_prompts_follow_the_pad_in_use(void) {
         printf("overlay host: SKIP a pad that arrives closed: no third virtual pad: %s\n",
                SDL_GetError());
     }
+    nk_overlay_host_close(g_host);
+
+    /* A controller the game opens beside the pad in use while the menu is open (#4982): it
+       counts as connected, and the prompts stay with the pad in use until the new pad is
+       used. Failing before: the arrival led, and the DualSense in use drew the Xbox letters. */
+    if (xbox_pad != NULL) SDL_CloseGamepad(xbox_pad);
+    if (xbox != 0) SDL_DetachVirtualJoystick(xbox);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)dualsense);
+    CHECK(settle(), "pads: draws before a controller arrives");
+    xbox = attach_pad("Overlay test Xbox pad", 0x045e, 0x0b12);
+    xbox_pad = xbox ? SDL_OpenGamepad(xbox) : NULL;
+    CHECK(xbox_pad != NULL, "pads: the arriving Xbox pad opens");
+    pad_event(SDL_EVENT_GAMEPAD_ADDED, xbox, (uint32_t)dualsense);
+    CHECK(settle(), "pads: draws after an open controller arrives");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_SHAPES,
+          "pads: a controller that arrives open beside the pad in use does not take the prompts");
+    CHECK(g_model.pad_connected, "pads: a controller still connected after another arrives");
+    pad_press(xbox, SDL_GAMEPAD_BUTTON_DPAD_DOWN, (uint32_t)xbox);
+    CHECK(settle(), "pads: draws after the new controller's press");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "pads: the new controller's press gives it the prompts");
+    pad_press(dualsense, SDL_GAMEPAD_BUTTON_DPAD_UP, (uint32_t)dualsense);
+    CHECK(settle(), "pads: draws after the DualSense's press");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_SHAPES,
+          "pads: the DualSense's press takes the prompts back");
+    /* Unplugged, the pad not in use goes without changing them: the presenter closed it. */
+    if (xbox_pad != NULL) SDL_CloseGamepad(xbox_pad);
+    xbox_pad = NULL;
+    pad_event(SDL_EVENT_GAMEPAD_REMOVED, xbox, (uint32_t)dualsense);
+    CHECK(settle(), "pads: draws after the pad not in use goes");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_SHAPES,
+          "pads: the pad not in use goes without changing the prompts");
+    if (xbox != 0) SDL_DetachVirtualJoystick(xbox);
+    /* A controller the game takes as its pad in use as it arrives (as it takes one over a
+       remote) leads at once. */
+    xbox = attach_pad("Overlay test Xbox pad", 0x045e, 0x0b12);
+    xbox_pad = xbox ? SDL_OpenGamepad(xbox) : NULL;
+    pad_event(SDL_EVENT_GAMEPAD_ADDED, xbox, (uint32_t)xbox);
+    CHECK(settle(), "pads: draws after the game takes the arriving controller");
+    CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "pads: a controller that arrives as the pad in use takes the prompts");
     nk_overlay_host_close(g_host);
 
     if (xbox_pad != NULL) SDL_CloseGamepad(xbox_pad);
@@ -407,7 +471,7 @@ static void test_pad_lost_hears_the_pads_the_game_opens(void) {
     memset(&event, 0, sizeof(event));
     event.type = SDL_EVENT_GAMEPAD_ADDED;
     event.gdevice.which = dualsense;
-    CHECK(nk_overlay_host_event(g_host, &event),
+    CHECK(nk_overlay_host_event(g_host, &event, (uint32_t)dualsense),
           "dialog pads: the pad plugged in redraws the dialog");
     CHECK(settle(), "dialog pads: draws with the pad plugged in");
     CHECK(g_model.pad_connected, "dialog pads: the pad plugged in leaves the lost state");
@@ -418,7 +482,8 @@ static void test_pad_lost_hears_the_pads_the_game_opens(void) {
     xbox = attach_pad("Overlay test Xbox pad", 0x045e, 0x0b12);
     CHECK(xbox != 0, "dialog pads: a second virtual pad");
     event.gdevice.which = xbox;
-    CHECK(!nk_overlay_host_event(g_host, &event), "dialog pads: a pad left closed changes nothing");
+    CHECK(!nk_overlay_host_event(g_host, &event, (uint32_t)dualsense),
+          "dialog pads: a pad left closed changes nothing");
 
     /* The pad in use goes. The game's input opens the Xbox pad in its place (pad_rescan)
        before the dialog hears of the loss. */
@@ -428,7 +493,8 @@ static void test_pad_lost_hears_the_pads_the_game_opens(void) {
     CHECK(xbox_pad != NULL, "dialog pads: the game's input opens the Xbox pad");
     event.type = SDL_EVENT_GAMEPAD_REMOVED;
     event.gdevice.which = dualsense;
-    CHECK(nk_overlay_host_event(g_host, &event), "dialog pads: the loss redraws the dialog");
+    CHECK(nk_overlay_host_event(g_host, &event, (uint32_t)xbox),
+          "dialog pads: the loss redraws the dialog");
     CHECK(settle(), "dialog pads: draws after the pad in use goes");
     CHECK(g_model.pad_connected, "dialog pads: the pad the game took over counts as connected");
     CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
@@ -438,14 +504,6 @@ static void test_pad_lost_hears_the_pads_the_game_opens(void) {
     if (xbox_pad != NULL) SDL_CloseGamepad(xbox_pad);
     if (xbox != 0) SDL_DetachVirtualJoystick(xbox);
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
-}
-
-static bool pad_event(Uint32 type, SDL_JoystickID id) {
-    SDL_Event e;
-    memset(&e, 0, sizeof(e));
-    e.type = type;
-    e.gdevice.which = id;
-    return nk_overlay_host_event(g_host, (const union SDL_Event *)&e);
 }
 
 /* What the launcher does for a pad event (player_ui_nk_note_gamepad): its input hears only
@@ -498,7 +556,8 @@ static void check_one_pad_named(SDL_JoystickID played, NkUiPadFamily played_fami
     launcher_key(&launcher, SDLK_DOWN);
     CHECK(key(SDLK_DOWN), "one pad: a key on the menu");
     CHECK(both_name(&launcher, played_family), "one pad: so do both after a key");
-    CHECK(!pad_event(SDL_EVENT_GAMEPAD_ADDED, other), "one pad: a pad left closed changes nothing");
+    CHECK(!pad_event(SDL_EVENT_GAMEPAD_ADDED, other, (uint32_t)played),
+          "one pad: a pad left closed changes nothing");
     CHECK(both_name(&launcher, played_family),
           "one pad: a pad the game does not take is not named");
     /* The pad goes, and the launcher and the game each take the other, then report it. */
@@ -507,11 +566,11 @@ static void check_one_pad_named(SDL_JoystickID played, NkUiPadFamily played_fami
     CHECK(open_pad != NULL, "one pad: the other pad opens");
     launcher_note(&launcher, SDL_EVENT_GAMEPAD_REMOVED, played);
     launcher_note(&launcher, SDL_EVENT_GAMEPAD_ADDED, other);
-    (void)pad_event(SDL_EVENT_GAMEPAD_REMOVED, played);
+    (void)pad_event(SDL_EVENT_GAMEPAD_REMOVED, played, (uint32_t)other);
     CHECK(both_name(&launcher, other_family), "one pad: both name the pad taken instead");
     CHECK(settle() && g_model.pad_connected, "one pad: and a pad is still connected");
     SDL_CloseGamepad(open_pad);
-    (void)pad_event(SDL_EVENT_GAMEPAD_REMOVED, other);
+    (void)pad_event(SDL_EVENT_GAMEPAD_REMOVED, other, 0u);
     CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_NEUTRAL,
           "one pad: with none open, no family is named");
     CHECK(settle() && !g_model.pad_connected, "one pad: and none is connected");
@@ -538,14 +597,6 @@ static void test_both_controls_pages_name_one_pad(void) {
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
 
-static void pad_change(Uint32 type, SDL_JoystickID id) {
-    SDL_Event event;
-    memset(&event, 0, sizeof(event));
-    event.type = type;
-    event.gdevice.which = id;
-    (void)nk_overlay_host_event(g_host, &event);
-}
-
 static bool pad_button(SDL_JoystickID id, SDL_GamepadButton button, bool down) {
     SDL_Event event;
     memset(&event, 0, sizeof(event));
@@ -553,7 +604,7 @@ static bool pad_button(SDL_JoystickID id, SDL_GamepadButton button, bool down) {
     event.gbutton.which = id;
     event.gbutton.button = (Uint8)button;
     event.gbutton.down = down;
-    return nk_overlay_host_event(g_host, &event);
+    return nk_overlay_host_event(g_host, &event, (uint32_t)id);
 }
 
 /* Whether the open page comes to rest and nothing makes it due again for longer than the 400 ms
@@ -593,7 +644,7 @@ static void test_controller_replaces_a_remote(void) {
     dualsense_pad = dualsense ? SDL_OpenGamepad(dualsense) : NULL;
     CHECK(dualsense_pad != NULL, "remote: a controller is plugged in");
     if (remote_pad != NULL) SDL_CloseGamepad(remote_pad);
-    pad_change(SDL_EVENT_GAMEPAD_ADDED, dualsense);
+    (void)pad_event(SDL_EVENT_GAMEPAD_ADDED, dualsense, (uint32_t)dualsense);
     CHECK(stays_at_rest(), "remote: the direction it held stops repeating");
     CHECK(pad_button(dualsense, SDL_GAMEPAD_BUTTON_WEST, true),
           "remote: a button it held can be pressed on the controller");
@@ -609,7 +660,7 @@ static void test_controller_replaces_a_remote(void) {
     if (dualsense != 0) SDL_DetachVirtualJoystick(dualsense);
     remote_pad = remote ? SDL_OpenGamepad(remote) : NULL;
     CHECK(remote_pad != NULL, "remote: the game's input opens the remote again");
-    pad_change(SDL_EVENT_GAMEPAD_REMOVED, dualsense);
+    (void)pad_event(SDL_EVENT_GAMEPAD_REMOVED, dualsense, (uint32_t)remote);
     CHECK(settle(), "remote: draws after the controller goes");
     CHECK(g_model.pad_connected, "remote: opened again, it counts as connected");
     CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
@@ -642,7 +693,7 @@ static void test_a_replaced_remote_is_not_heard(void) {
     dualsense_pad = dualsense ? SDL_OpenGamepad(dualsense) : NULL;
     CHECK(dualsense_pad != NULL, "late: a controller is plugged in");
     if (remote_pad != NULL) SDL_CloseGamepad(remote_pad);
-    pad_change(SDL_EVENT_GAMEPAD_ADDED, dualsense);
+    (void)pad_event(SDL_EVENT_GAMEPAD_ADDED, dualsense, (uint32_t)dualsense);
 
     CHECK(!pad_button(remote, SDL_GAMEPAD_BUTTON_DPAD_DOWN, true),
           "late: a direction pressed on the remote changes nothing");
@@ -652,7 +703,7 @@ static void test_a_replaced_remote_is_not_heard(void) {
     push.gaxis.which = remote;
     push.gaxis.axis = SDL_GAMEPAD_AXIS_LEFTY;
     push.gaxis.value = 32767;
-    CHECK(!nk_overlay_host_event(g_host, &push), "late: nor does its stick");
+    CHECK(!nk_overlay_host_event(g_host, &push, (uint32_t)dualsense), "late: nor does its stick");
     CHECK(stays_at_rest(), "late: the menu does not move");
     CHECK(nk_overlay_host_pad_family(g_host) == NK_UI_PAD_SHAPES,
           "late: the buttons are named for the controller");
@@ -663,6 +714,49 @@ static void test_a_replaced_remote_is_not_heard(void) {
     if (dualsense_pad != NULL) SDL_CloseGamepad(dualsense_pad);
     if (dualsense != 0) SDL_DetachVirtualJoystick(dualsense);
     if (remote != 0) SDL_DetachVirtualJoystick(remote);
+    SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
+/* #4982 beside the one-pad rule of #5091: with several controllers open, the pages name the pad
+   in use after a key press, and the one that takes over once the pad in use has gone. Failing
+   before: they named the pad listed last. */
+static void test_the_pad_in_use_is_named_without_a_press(void) {
+    SDL_JoystickID a, b, c;
+    SDL_Gamepad *pa, *pb, *pc;
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        printf("overlay host: SKIP the pad in use: no SDL gamepad subsystem: %s\n", SDL_GetError());
+        return;
+    }
+    a = attach_pad("Overlay test Xbox pad", 0x045e, 0x0b12);
+    b = attach_pad("Overlay test DualSense", 0x054c, 0x0ce6);
+    pa = SDL_OpenGamepad(a);
+    pb = SDL_OpenGamepad(b);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)b);
+    pad_press(a, SDL_GAMEPAD_BUTTON_DPAD_DOWN, (uint32_t)a);
+    {
+        SDL_Event e;
+        memset(&e, 0, sizeof(e));
+        e.type = SDL_EVENT_KEY_DOWN;
+        e.key.key = SDLK_DOWN;
+        e.key.down = true;
+        (void)nk_overlay_host_event(g_host, &e, (uint32_t)a);
+    }
+    CHECK(settle() && nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "in use: after a key the pad pressed last is named");
+    nk_overlay_host_close(g_host);
+    c = attach_pad("Overlay test Xbox pad", 0x045e, 0x0b12);
+    pc = SDL_OpenGamepad(c);
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, (uint32_t)c);
+    SDL_CloseGamepad(pc);
+    SDL_DetachVirtualJoystick(c);
+    (void)pad_event(SDL_EVENT_GAMEPAD_REMOVED, c, (uint32_t)a);
+    CHECK(settle() && nk_overlay_host_pad_family(g_host) == NK_UI_PAD_LETTERS_A_SOUTH,
+          "in use: the pad that takes over from a lost one is named");
+    nk_overlay_host_close(g_host);
+    SDL_CloseGamepad(pa);
+    SDL_CloseGamepad(pb);
+    SDL_DetachVirtualJoystick(a);
+    SDL_DetachVirtualJoystick(b);
     SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
 
@@ -1217,6 +1311,7 @@ int main(int argc, char **argv) {
     test_both_controls_pages_name_one_pad();
     test_controller_replaces_a_remote();
     test_a_replaced_remote_is_not_heard();
+    test_the_pad_in_use_is_named_without_a_press();
     test_reduce_motion_follows_the_player();
     test_canvas_composes_fewer_pixels();
     {

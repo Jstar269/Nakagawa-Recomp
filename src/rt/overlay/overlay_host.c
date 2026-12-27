@@ -356,6 +356,29 @@ static void host_note_opened_pads(NkOverlayHost *host, SDL_JoystickID gone) {
     SDL_free(pads);
 }
 
+/* Lists the game's pad in use last, so the pages name its buttons whenever no pad was the device
+   used last: after a key press, or once another pad in use has gone. The device used last stays.
+   True when the list changed. */
+static bool host_list_pad_in_use_last(NkOverlayHost *host, uint32_t pad_in_use) {
+    NkUiInput *input = &host->input.input;
+    const bool had_device = input->have_device;
+    const bool touch = input->touch;
+    const int device = nk_ui_input_last_device(input);
+    const NkUiPadFamily family = nk_ui_input_last_family(input);
+    NkUiEvent ignored[4];
+    if (pad_in_use == 0u || SDL_GetGamepadFromID((SDL_JoystickID)pad_in_use) == NULL) return false;
+    if (input->pad_count > 0u && input->pad_ids[input->pad_count - 1u] == (int)pad_in_use) {
+        return false;
+    }
+    host_note_pad(host, SDL_EVENT_GAMEPAD_ADDED, (SDL_JoystickID)pad_in_use);
+    if (had_device && device != (int)pad_in_use) {
+        (void)nk_ui_input_device_change(input, device, family, true, ignored,
+                                        sizeof(ignored) / sizeof(ignored[0]));
+        input->touch = touch;
+    }
+    return true;
+}
+
 void nk_overlay_host_open(NkOverlayHost *host, NkOverlayOpenReason reason, uint32_t pad_in_use) {
     int count = 0;
     SDL_JoystickID *pads;
@@ -394,9 +417,13 @@ bool nk_overlay_host_is_open(const NkOverlayHost *host) {
     return host != NULL && host->state.open;
 }
 
-bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event) {
+bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event, uint32_t pad_in_use) {
     NkUiEvent translated[8];
     size_t count;
+    bool keep_device = false;
+    bool relisted;
+    int kept_device = NK_UI_DEVICE_KEYBOARD_MOUSE;
+    NkUiPadFamily kept_family = NK_UI_PAD_NEUTRAL;
     if (host == NULL || event == NULL) return false;
     if (event->type == SDL_EVENT_RENDER_DEVICE_RESET) {
         /* Every texture the backend made is gone (SDL3: they must be recreated), open
@@ -418,18 +445,33 @@ bool nk_overlay_host_event(NkOverlayHost *host, const SDL_Event *event) {
     /* A controller that takes over from a remote closes it (pad_consider in sdl3vk.c). Dropped
        here, the remote lets go of all it held (#5408). */
     if (event->type == SDL_EVENT_GAMEPAD_ADDED) host_drop_closed_pads(host);
+    /* One the game opens beside the pad in use (a second controller, #4982) counts as
+       connected, but the device used last keeps the prompts until the new pad is used. */
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED && pad_in_use != 0u &&
+        (uint32_t)event->gdevice.which != pad_in_use && host->input.input.have_device) {
+        keep_device = true;
+        kept_device = nk_ui_input_last_device(&host->input.input);
+        kept_family = nk_ui_input_last_family(&host->input.input);
+    }
     count = nk_ui_sdl_input_translate(&host->input, event, (double)SDL_GetTicksNS() / 1e9,
                                       translated, sizeof(translated) / sizeof(translated[0]));
     for (size_t i = 0u; i < count; ++i) nk_ui_push_event(host->ui, &translated[i]);
+    if (keep_device) {
+        size_t kept = nk_ui_input_device_change(&host->input.input, kept_device, kept_family,
+                                                true, translated,
+                                                sizeof(translated) / sizeof(translated[0]));
+        for (size_t i = 0u; i < kept; ++i) nk_ui_push_event(host->ui, &translated[i]);
+    }
     /* When the pad in use goes, the game's input opens another connected pad in its place
        (pad_rescan in sdl3vk.c) before this event comes here, and no added event follows for
        it: told now, it counts as connected and the prompts follow it (#4981). */
     if (event->type == SDL_EVENT_GAMEPAD_REMOVED) {
         host_note_opened_pads(host, event->gdevice.which);
     }
+    relisted = host_list_pad_in_use_last(host, pad_in_use);
     /* A pad coming or going changes the controller dialog and the prompt set even
        when it brings no UI event. */
-    return count > 0u || event->type == SDL_EVENT_GAMEPAD_ADDED ||
+    return count > 0u || relisted || event->type == SDL_EVENT_GAMEPAD_ADDED ||
            event->type == SDL_EVENT_GAMEPAD_REMOVED;
 }
 
