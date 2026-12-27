@@ -144,8 +144,9 @@ int sr_perf_window_skips_vertex_cache(void);
  * it changes, so an AOT-to-AOT dispatch reads no clock. A guest thread's tier is saved
  * across scheduler switches (sr_exec_slice_begin/end). Host idle waits inside a slice are
  * not guest work (sr_exec_idle). The time share overstates the interpreter's share of
- * instructions, because it is slower per instruction; the exact instruction share needs a
- * PERF_AOT_INSTRUCTIONS=1 build. Nothing here changes guest behaviour. */
+ * instructions, because it is slower per instruction; a PERF_AOT_INSTRUCTIONS=1 build also
+ * counts the generated instructions and reports the exact instruction share. Nothing here
+ * changes guest behaviour. */
 typedef enum SrExecTier {
     SR_EXEC_TIER_NONE = 0,
     SR_EXEC_TIER_AOT,
@@ -155,6 +156,7 @@ typedef enum SrExecTier {
 
 extern int sr_exec_tier;
 extern uint64_t sr_exec_interp_instructions;
+extern uint64_t sr_exec_aot_instructions;    /* stays 0 without PERF_AOT_INSTRUCTIONS=1 */
 
 /* Inlined even in the default -O0 runtime build: an AOT dispatch pays one compare. */
 #if defined(__GNUC__)
@@ -172,6 +174,8 @@ SR_EXEC_INLINE int sr_exec_enter(int tier) {
 SR_EXEC_INLINE void sr_exec_leave(int previous) {
     if (sr_exec_tier != previous) sr_exec_tier_switch(previous);
 }
+/* Why the next interpreter entry happens, by its name in the report (SR_STOP_AT_FLOOR). */
+const char *sr_exec_entry_reason(void);
 void     sr_exec_interp_entry(uint32_t entry_pc);
 void     sr_exec_interp_exit(int returned_to_aot, int call_return);
 void     sr_exec_slice_begin(int tier);
