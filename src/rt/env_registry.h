@@ -48,10 +48,13 @@
     X("SR_ACE_SHADOW_CANDIDATES", "string", "off (nothing listed)", "gpu_sdl3vk/ge_gpu.c", "Exactly 1, with shadow=soft declared, prints a SOFT_SHADOW: candidate line (size, keyed digest) per distinct texture hashed.") \
     X("SR_ACE_SMOOTH_DEPTH", "string", "on", "gpu_sdl3vk/ace_hud.c", "Exactly 0 stops Ace Smooth reading the GE's depth for its in-betweens.") \
     X("SR_ACE_SMOOTH_HUD", "string", "on", "gpu_sdl3vk/ace_hud.c", "Exactly 0 stops Ace Smooth reading the HUD mask of through-mode draws for its in-betweens.") \
+    X("SR_ADHOC_BUILD", "string", "unset (the build is not known)", "hle_network.c", "Online play and Local play: the game's build as 16 hex digits; Nakagawa players see only those with the same one. Any other value is no build.") \
+    X("SR_ADHOC_CROSS_PLAY", "string", "1 (on)", "hle_network.c", "Online play and Local play: exactly 0 hides every player without a room tag (a PSP, PPSSPP, an older Nakagawa) from the game.") \
     X("SR_ADHOC_ENABLED", "string", "0 (off)", "hle_network.c", "Enables opt-in online ad hoc play only when set to 1; any other value keeps all host network sockets closed and online APIs refused.") \
     X("SR_ADHOC_NAME_MARK", "string", "0 (off)", "hle_network.c", "Exactly 1 ends the nickname sent to the ad hoc server with Nakagawa's mark, two spaces. The launcher sets it for Online play only.") \
     X("SR_ADHOC_OFF_FILE", "path", "unset (Online play stays on for the run)", "hle_network.c", "File the launcher creates when Online play is turned off during a run; once it exists, every relay connection ends and none is made again.") \
     X("SR_ADHOC_PORT_OFFSET", "number", "10000", "hle_network.c", "Optional port offset added to relay data ports for PPSSPP and community server compatibility (default 10000).") \
+    X("SR_ADHOC_ROOM_TAG", "string", "0 (off)", "hle_network.c", "Exactly 1 sends the game's build (SR_ADHOC_BUILD) in the ad hoc login. The launcher sets it only when a card that names the build was answered.") \
     X("SR_ADHOC_SERVER", "string", "unset (off)", "hle_network.c", "Community ad hoc server address (host, host:lobby, or host:lobby,data) used when SR_ADHOC_ENABLED is on.") \
     X("SR_ALLOC_GUARD", "flag-nonzero", "on (refusal lines printed when unset)", "hle.c", "A value starting with 0 silences the allocator's refusal lines; a request the user partition cannot hold is refused either way.") \
     X("SR_ALLOC_MAX", "number", "0xFFFFFFFF (no extra cap)", "hle.c", "Hexadecimal optional stricter cap on the size of a user-partition allocation request.") \
@@ -72,7 +75,7 @@
     X("SR_CBLOG", "flag-presence", "off", "debug.h,hle.c,hle_kernel_module.c,hle_kernel_thread.c,hle_umd.c", "Logs kernel callback creation, notification and registration events and enables the misc debug class.") \
     X("SR_CBSNAP", "flag-presence", "off", "sched.c", "Diagnostic switch read in sched.c that enables callback snapshots at each delivered vblank.") \
     X("SR_CHEATS", "string", "off", "cheats.c", "Set to exactly 1 to apply the user's CWCheat file each VBLANK; set by the launcher from the player's Cheats setting (#2639).") \
-    X("SR_CHEATS_CHOICES", "path", "unset (the cheat file decides)", "cheats.c", "The Cheats panel's saved choices: a cheat is on only when they name it; the launcher names cheats/<DISC-ID>.choices, or exports it empty (#2639).") \
+    X("SR_CHEATS_CHOICES", "path", "unset (the cheat file decides)", "cheats.c", "The Cheats panel's saved choices: a cheat is on only when they name it; the launcher names the open list's file or exports it empty (#2639).") \
     X("SR_CHEATS_FILE", "path", "unset (no cheats)", "cheats.c", "The CWCheat file SR_CHEATS=1 reads; the launcher names cheats/<DISC-ID>.ini in the user data folder, or the --cheats-file path.") \
     X("SR_CODE_CAPTURE", "path", "unset (no capture written)", "recomp.c", "Folder to which a run stopped by a call into unowned RAM writes the code around the target, for tools/code_capture.py (#1933).") \
     X("SR_DATAROOT", "path", "unset", "hle_thread_selftest.c", "Extracted data root directory used to serve guest files from the host; the self-test saves and restores it.") \
@@ -208,6 +211,7 @@
     X("SR_NOINPUT", "flag-presence", "off", "hle_route.c", "Treats input as already present so the route does not wait for pad input.") \
     X("SR_NOLIGHT", "flag-presence", "off", "ge.c", "Diagnostic switch read in ge.c that disables lighting in the GE transform path.") \
     X("SR_NOVBPACE", "string", "empty or 0 (paced)", "sched.c", "Value 1 turns vblank pacing off (turbo); empty or 0 keeps pacing; anything else is rejected.") \
+    X("SR_OFFLINE_FILE", "path", "unset", "core/nk_shared_helpers.c", "The file of the launcher's Go offline: once the run has seen it, it connects to nothing, online or on the home network, until it ends.") \
     X("SR_OORLOG", "flag-presence", "off", "debug.h,recomp.c", "Logs out-of-range guest memory accesses to stderr and enables the memory debug category.") \
     X("SR_OSK_SCRIPT", "path", "unset", "hle_thread_selftest.c,hle_utility.c", "Path to a script of scripted answers for the on-screen keyboard dialog.") \
     X("SR_OSK_TEXT", "string", "unset: on-screen keyboard is answered by a person", "hle_thread_selftest.c,hle_utility.c", "Answers every on-screen keyboard field with this text; CANCEL cancels every field.") \
@@ -240,6 +244,7 @@
     X("SR_REAL_MODULE_START", "string", "unset (module_start runs for libfont only)", "hle_kernel_module.c,hle_thread_selftest.c", "1 lets module_start run for any module, 0 for none; other values are ignored with a warning.") \
     X("SR_RECORD", "path", "unset (no recording)", "cheats.c,replay_checkpoint.c", "Records the run (checkpoints, pad samples, keyboard answers) to this file for SR_REPLAY; needs SR_DETERMINISTIC_CLOCK=1.") \
     X("SR_REDUCE_MOTION", "string", "Automatic (system setting)", "gui.c,overlay/overlay_host.c", "Player's Reduce motion choice for the overlay, falling back to the platform preference.") \
+    X("SR_RENDER_SCALE_NOT_KEPT", "flag-nonzero", "off (the launcher keeps it)", "gui.c", "Set while the launcher's Performance mode is on: a render scale picked in the pause menu is for this run only, so its row does not say it is saved.") \
     X("SR_REPLAY", "path", "unset (no replay)", "cheats.c,replay_checkpoint.c", "Replays an SR_RECORD file in a fresh run, checking each checkpoint; prints one REPLAY_ verdict and goes live when used up.") \
     X("SR_REPLAY_CHECKPOINTS", "path", "unset (no checkpoints)", "replay_checkpoint.c", "Writes digests of the threads, scheduler, VRAM and RAM every N vblanks to this file; tools/nkstate.py ckpt-diff names where two runs split.") \
     X("SR_REPLAY_CHECKPOINT_EVERY", "number", "60", "replay_checkpoint.c", "Vblanks between checkpoints for SR_REPLAY_CHECKPOINTS and SR_RECORD, 1..100000; another value stops the run.") \

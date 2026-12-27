@@ -34,26 +34,6 @@ static bool error_details_scroll(NkUi *ui, NkUiId scroller) {
     return known && state.max_offset > 0.5f;
 }
 
-/* The most the Details text may take: what the card, at most the room between the bars
-   (scr_flow_begin), leaves after its other lines and buttons, as the last layout measured them
-   (the card's content, its padding included, less the text's own height). Before a first
-   layout, half the card; never under three lines, so a window too small for that scrolls the
-   card too. */
-static float error_details_max(NkUi *ui, NkUiId text, float height) {
-    const NkUiTextStyle data = nk_ui_type(NK_UI_TYPE_DATA, 0u);
-    const float least = 3.0f * nk_ui_line_height(ui, &data);
-    const float card = height - NK_UI_TOP_BAR_HEIGHT - NK_UI_PROMPT_BAR_HEIGHT -
-                       2.0f * NK_UI_SPACE_4;
-    NkUiScrollState card_state;
-    NkUiScrollState text_state;
-    float room = card * 0.5f;
-    if (nk_ui_scroll_state(ui, FLOW_ID_CARD, &card_state) &&
-        nk_ui_scroll_state(ui, text, &text_state)) {
-        room = card - (card_state.viewport + card_state.max_offset - text_state.viewport);
-    }
-    return room > least ? floorf(room) : least;
-}
-
 PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model) {
     static const NkUiPromptItem prompts[] = {
         {NK_UI_PROMPT_ACT_CONFIRM, NK_UI_STR(ERROR_PROMPT_SELECT)},
@@ -70,6 +50,8 @@ PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model)
     inner = scr_flow_begin(ui, model->logical_width > 80.0f ? model->logical_width : 1280.0f,
                        height, has_details ? 880.0f : 700.0f);
     if (inner <= 0.0f) return result;
+    /* Only the Details box can give way: a card without one scrolls as a whole. */
+    const bool fit = has_details && scr_flow_fit_begin(ui, FLOW_ID_DETAILS + 4u, height);
     scr_flow_eyebrow(ui, FLOW_MARK_CROSS, safe_text(model->badge, NK_UI_STR(ERROR_BADGE)), theme->error);
     nk_ui_text_role(ui, FLOW_ID_TITLE, safe_text(model->title, NK_UI_STR(ERROR_TITLE)),
                     NK_UI_TYPE_TITLE, theme->paper);
@@ -98,7 +80,7 @@ PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model)
                 const bool scrolls = error_details_scroll(ui, scroller);
                 NkUiLayout text_box = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
                                                   NK_UI_DIALOG_GAP);
-                text_box.height.max = error_details_max(ui, scroller, height);
+                text_box.height.max = scr_flow_text_max(ui, scroller, height, NK_UI_TYPE_DATA);
                 text_box.scroll = true;
                 nk_ui_eyebrow(ui, FLOW_ID_DETAILS + 1u, NK_UI_STR(ERROR_DETAILS));
                 if (nk_ui_begin_container(ui, scroller, &text_box, NULL)) {
@@ -187,6 +169,7 @@ PlayerUiAction player_ui_screen_error(NkUi *ui, const PlayerUiErrorModel *model)
             nk_ui_text(ui, FLOW_ID_DETAILS + 6u, hint, &caption);
             hint = "";
         }
+        if (fit) nk_ui_end_container(ui);
         scr_flow_end(ui, hint, prompts, 2u);
     }
     return result;

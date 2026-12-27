@@ -18400,6 +18400,17 @@
       }
     },
     {
+      "path": "tools/check_online_services.py",
+      "classification": "project_authored_attested",
+      "evidence": {
+        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
+        "record_id": "check_online_services_4759_20261225",
+        "evidence_tier": "S",
+        "authorship": "project-authored-independent record",
+        "upstream_attribution": null
+      }
+    },
+    {
       "path": "tools/ci_paths.py",
       "classification": "project_authored_attested",
       "evidence": {

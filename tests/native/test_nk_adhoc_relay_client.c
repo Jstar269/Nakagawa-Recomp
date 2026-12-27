@@ -2,7 +2,8 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 /* In-process TCP loopback test for NkAdhocRelayClient: starts an ephemeral 127.0.0.1 test server
  * speaking aemu_postoffice lobby + data relay frames, verifies two clients meet, exchange PDP
- * and PTP traffic, consume canned CHAT frames cleanly, and fail closed on bad server frames. */
+ * and PTP traffic, consume canned CHAT frames cleanly, and fail closed on bad server frames, and
+ * that three keep the room rule (#4952). */
 
 #ifndef _WIN32
 #  ifndef _POSIX_C_SOURCE
@@ -11,6 +12,7 @@
 #endif
 
 #include "nk_adhoc_relay_client.h"
+#include "nk_shared_helpers.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -36,6 +38,7 @@ static uint64_t test_now_ms(void) { return (uint64_t)GetTickCount64(); }
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
 #  include <pthread.h>
+#  include <sys/ioctl.h>
 #  include <sys/resource.h>
 #  include <sys/select.h>
 #  include <sys/socket.h>
@@ -193,6 +196,9 @@ typedef struct TestServer {
     uint8_t active_group[8];
     int group_exists;
     int ping_count;
+    int cuts_names;   /* keeps a nickname up to its zero byte, as aemu_postoffice's lobby does */
+    int hold_bssid;   /* a join's last packet is left for the test to send */
+    int stray_leaves; /* a leave from outside a group, for which PPSSPP's server logs out */
 } TestServer;
 
 static bool t_send_all(TSock fd, const uint8_t *buf, size_t n) {
@@ -235,6 +241,17 @@ static size_t t_drain(TSock fd, uint8_t *buf, size_t len, size_t cap, int *close
     return len;
 }
 
+/* Bytes that have arrived on `fd` and were not read. */
+static size_t t_waiting(TSock fd) {
+#ifdef _WIN32
+    u_long n = 0u;
+    return ioctlsocket(fd, FIONREAD, &n) == 0 ? (size_t)n : 0u;
+#else
+    int n = 0;
+    return ioctl(fd, FIONREAD, &n) == 0 ? (size_t)n : 0u;
+#endif
+}
+
 static void srv_init(TestServer *s) {
     memset(s, 0, sizeof *s);
     s->lobby_listen = t_listen_loopback(&s->lobby_port);
@@ -254,6 +271,11 @@ static void srv_destroy(TestServer *s) {
     t_close(s->data_listen);
     for (int i = 0; i < 8; i++) t_close(s->peers[i].fd);
     for (int i = 0; i < MAX_SRV_CONNS; i++) t_close(s->conns[i].fd);
+}
+
+static void srv_cut_name(LobbyPeer *p) {
+    const char *end = memchr(p->nick, 0, sizeof p->nick);
+    if (end) memset(p->nick + (end - p->nick), 0, sizeof p->nick - (size_t)(end - p->nick));
 }
 
 static void srv_send_s2c_connect(LobbyPeer *to, const LobbyPeer *about) {
@@ -349,13 +371,18 @@ static void srv_pump(TestServer *s) {
                 for (int j = 0; j < 8; j++) {
                     if (s->peers[j].active && s->peers[j].in_group &&
                         memcmp(s->peers[j].group, p->group, 8) == 0) {
+                        if (s->cuts_names) {
+                            srv_cut_name(p);
+                            srv_cut_name(&s->peers[j]);
+                        }
                         srv_send_s2c_connect(p, &s->peers[j]);
                         srv_send_s2c_connect(&s->peers[j], p);
                     }
                 }
                 p->in_group = 1;
-                srv_send_s2c_bssid(p, s->group_bssid);
+                if (!s->hold_bssid) srv_send_s2c_bssid(p, s->group_bssid);
             } else if (op == 0x03u) {
+                if (!p->in_group) s->stray_leaves++;
                 if (p->in_group) {
                     p->in_group = 0;
                     for (int j = 0; j < 8; j++) {
@@ -705,6 +732,456 @@ static void test_name_mark(void) {
     srv_destroy(&srv);
 }
 
+/* ---- the room rule (#4952) ------------------------------------------------------------------ */
+
+static const uint8_t k_room[8] = {'F', 'A', 'I', 'R', '0', '0', '1', 0};
+static const NkRoomTag k_ours = {{1, 1, 1, 1, 1, 1, 1, 1}};
+static const NkRoomTag k_newer = {{2, 2, 2, 2, 2, 2, 2, 2}};
+static const NkRoomTag k_no_build = {{0}};
+
+/* The server and three players in one room of it, each with what it has heard. */
+typedef struct Trio {
+    TestServer srv;
+    NkAdhocRelayClient *c[3];
+    NkAdhocTransport *t[3];
+    uint8_t mac[3][6];
+    NkLobbyEvent ev[3][32];
+    size_t n[3];
+    int pdp[3];
+} Trio;
+
+static void trio_spin(Trio *r) {
+    for (int step = 0; step < 30; step++) {
+        srv_pump(&r->srv);
+        for (int i = 0; i < 3 && r->t[i]; i++)
+            r->n[i] += r->t[i]->ops->take_events(r->t[i], r->ev[i] + r->n[i], 32u - r->n[i]);
+        if (step % 10 == 9) test_sleep_ms(1u);
+    }
+}
+
+/* Logs three players in; a NULL tag is a PSP, PPSSPP or an older Nakagawa. "Play with PSP and PPSSPP
+ * players" is off for player i when bit i of only_tagged is set, and its tag stays unsent, as its
+ * player has not agreed to it, when bit i of unsent is. */
+static Trio *trio_start_choice(const NkRoomTag *a, const NkRoomTag *b, const NkRoomTag *c, unsigned only_tagged,
+                               unsigned unsent) {
+    static const char *const names[3] = {"PlayerA", "PlayerB", "PlayerC"};
+    const NkRoomTag *const tags[3] = {a, b, c};
+    Trio *r = calloc(1u, sizeof *r);
+    if (!r) abort();
+    srv_init(&r->srv);
+    const NkAdhocRelayConfig cfg = {"127.0.0.1", r->srv.lobby_port, r->srv.data_port, NK_RELAY_PORT_OFFSET};
+    for (int i = 0; i < 3; i++) {
+        const uint8_t mac[6] = {0x02, 0xaa, 0xbb, 0xcc, 0xee, (uint8_t)(i + 1)};
+        memcpy(r->mac[i], mac, 6u);
+        r->c[i] = nk_relay_client_create(&cfg);
+        r->t[i] = nk_relay_client_transport(r->c[i]);
+        nk_relay_client_set_room_tag(r->c[i], tags[i], !(unsent & (1u << i)), !(only_tagged & (1u << i)));
+        CHECK(r->t[i]->ops->login(r->t[i], mac, names[i], "ULUS10391") == NK_NET_OK, "%s logs in", names[i]);
+        r->pdp[i] = r->t[i]->ops->pdp_open(r->t[i], 0x1000u);
+        trio_spin(r);
+    }
+    return r;
+}
+
+static Trio *trio_start(const NkRoomTag *a, const NkRoomTag *b, const NkRoomTag *c) {
+    return trio_start_choice(a, b, c, 0u, 0u);
+}
+
+static void trio_stop(Trio *r) {
+    CHECK(r->srv.stray_leaves == 0, "no leave reached the server from outside a room (%d)", r->srv.stray_leaves);
+    for (int i = 0; i < 3; i++) nk_relay_client_destroy(r->c[i]);
+    srv_destroy(&r->srv);
+    free(r);
+}
+
+static void trio_join(Trio *r, int who) {
+    for (int i = 0; i < 3; i++) r->n[i] = 0u;
+    CHECK(r->t[who]->ops->connect(r->t[who], k_room) == NK_NET_OK, "player %d asks for the room", who);
+    trio_spin(r);
+}
+
+static bool trio_heard(const Trio *r, int who, NkLobbyOpcode kind, int about) {
+    for (size_t i = 0u; i < r->n[who]; i++)
+        if (r->ev[who][i].kind == kind && (kind != NK_LOBBY_CONNECT || memcmp(r->ev[who][i].mac, r->mac[about], 6u) == 0))
+            return true;
+    return false;
+}
+
+/* The player is in, heard of exactly `members` players before the room's BSSID, and is told `why`
+ * another one there is hidden. */
+static bool trio_in_hiding(const Trio *r, int who, size_t members, NkRoomMismatch why) {
+    return r->n[who] == members + 1u && r->ev[who][members].kind == NK_LOBBY_CONNECT_BSSID &&
+           r->ev[who][members].hidden == why && r->srv.peers[who].in_group;
+}
+
+static bool trio_in(const Trio *r, int who, size_t members) {
+    return trio_in_hiding(r, who, members, NK_ROOM_MATCH);
+}
+
+static bool trio_data(Trio *r, int from, int to) {
+    uint8_t mac[6], buf[8];
+    uint16_t port;
+    uint32_t len = 0u;
+    CHECK(r->t[from]->ops->pdp_send(r->t[from], r->pdp[from], r->mac[to], 0x1000u, "data", 4u) == NK_NET_OK,
+          "a datagram is sent");
+    trio_spin(r);
+    return r->t[to]->ops->pdp_recv(r->t[to], r->pdp[to], mac, &port, buf, sizeof buf, &len) == NK_NET_OK && len == 4u;
+}
+
+/* No datagram and no stream passes between the two, whoever starts. */
+static bool trio_apart(Trio *r, int a, int b) {
+    bool apart = !trio_data(r, a, b) && !trio_data(r, b, a);
+    for (int turn = 0; turn < 2; turn++) {
+        const int from = turn ? b : a, to = turn ? a : b;
+        const int listener = r->t[to]->ops->ptp_listen(r->t[to], 0x2000u, 2);
+        const int stream = r->t[from]->ops->ptp_open(r->t[from], 0u, r->mac[to], 0x2000u);
+        trio_spin(r);
+        if (r->t[to]->ops->ptp_accept_pending(r->t[to], listener)) apart = false;
+        if (stream >= 0) r->t[from]->ops->ptp_close(r->t[from], stream);
+        r->t[to]->ops->ptp_close(r->t[to], listener);
+        trio_spin(r);
+    }
+    return apart;
+}
+
+static void test_room_rule_hides_who_does_not_match(void) {
+    Trio *r = trio_start(&k_ours, &k_ours, &k_ours);
+    trio_join(r, 0);
+    CHECK(trio_in(r, 0, 0u), "the first player makes the room");
+    trio_join(r, 1);
+    CHECK(trio_in(r, 1, 1u) && trio_heard(r, 0, NK_LOBBY_CONNECT, 1), "a matching one joins, and both hear");
+    trio_join(r, 2);
+    CHECK(trio_in(r, 2, 2u) && trio_heard(r, 0, NK_LOBBY_CONNECT, 2) && trio_heard(r, 1, NK_LOBBY_CONNECT, 2),
+          "and a third");
+    CHECK(trio_data(r, 0, 1) && trio_data(r, 1, 2) && trio_data(r, 2, 0), "their data passes");
+    CHECK(!trio_apart(r, 0, 1), "and their streams");
+    trio_stop(r);
+
+    static const struct { const NkRoomTag *room, *later; const char *what; } cases[] = {
+        {&k_ours, &k_newer, "another build"},
+        {&k_newer, &k_ours, "another build there"},
+        {&k_ours, &k_no_build, "a build not known"},
+    };
+    for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
+        const char *const what = cases[i].what;
+        /* Player C is like A: the room goes on, with the other one in it. */
+        r = trio_start(cases[i].room, cases[i].later, cases[i].room);
+        trio_join(r, 0);
+        trio_join(r, 1);
+        CHECK(trio_in_hiding(r, 1, 0u, NK_ROOM_OTHER_BUILD), "%s: the later player reads why, and hears of nobody", what);
+        CHECK(r->n[0] == 0u, "%s: the player in the room hears nothing", what);
+        CHECK(trio_apart(r, 0, 1), "%s: no data passes", what);
+        trio_join(r, 2);
+        CHECK(trio_in_hiding(r, 2, 1u, NK_ROOM_OTHER_BUILD) && trio_heard(r, 2, NK_LOBBY_CONNECT, 0) &&
+                  r->n[0] == 1u && trio_heard(r, 0, NK_LOBBY_CONNECT, 2) && trio_data(r, 0, 2) && trio_data(r, 2, 0),
+              "%s: a matching player joins the first one all the same", what);
+        for (int p = 0; p < 3; p++) r->n[p] = 0u;
+        CHECK(r->t[1]->ops->disconnect(r->t[1]) == NK_NET_OK, "%s: the other one leaves", what);
+        trio_spin(r);
+        CHECK(r->n[0] == 0u && r->n[2] == 0u && trio_data(r, 0, 2), "%s: which nobody hears", what);
+        trio_join(r, 1);
+        CHECK(trio_in_hiding(r, 1, 0u, NK_ROOM_OTHER_BUILD) && r->n[0] == 0u && r->n[2] == 0u,
+              "%s: coming again changes nothing", what);
+        trio_stop(r);
+    }
+}
+
+/* "Play with PSP and PPSSPP players", on and off, with a matching, a mismatched and an untagged player,
+ * whoever was in the room first. */
+static void test_room_rule_cross_play(void) {
+    static const struct { const NkRoomTag *own, *other; bool cross_play; NkRoomMismatch why; const char *what; } cases[] = {
+        {&k_ours, &k_ours, true, NK_ROOM_MATCH, "on, the same build"},
+        {&k_ours, &k_newer, true, NK_ROOM_OTHER_BUILD, "on, another build"},
+        {&k_ours, NULL, true, NK_ROOM_MATCH, "on, no tag"},
+        {&k_ours, &k_ours, false, NK_ROOM_MATCH, "off, the same build"},
+        {&k_ours, &k_newer, false, NK_ROOM_OTHER_BUILD, "off, another build"},
+        {&k_ours, NULL, false, NK_ROOM_TAGGED_ONLY, "off, no tag"},
+        {NULL, NULL, false, NK_ROOM_TAGGED_ONLY, "off, no build of its own, no tag"},
+    };
+    for (size_t i = 0u; i < sizeof cases / sizeof cases[0]; i++) {
+        for (int first = 0; first < 2; first++) {
+            const bool fits = cases[i].why == NK_ROOM_MATCH;
+            Trio *r = trio_start_choice(cases[i].own, cases[i].other, NULL, cases[i].cross_play ? 0u : 1u, 0u);
+            trio_join(r, first ? 0 : 1);
+            trio_join(r, first ? 1 : 0);
+            if (first) CHECK(r->n[0] == (fits ? 1u : 0u), "%s: the player in the room", cases[i].what);
+            else CHECK(trio_in_hiding(r, 0, fits ? 1u : 0u, cases[i].why), "%s: the player who comes", cases[i].what);
+            CHECK(trio_apart(r, 0, 1) == !fits, "%s: their data", cases[i].what);
+            trio_stop(r);
+        }
+    }
+
+    /* The choice is each player's own: C plays with A alone, while A plays with both. */
+    Trio *r = trio_start_choice(&k_ours, NULL, &k_ours, 4u, 0u);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    trio_join(r, 2);
+    CHECK(trio_in_hiding(r, 2, 1u, NK_ROOM_TAGGED_ONLY) && trio_heard(r, 2, NK_LOBBY_CONNECT, 0),
+          "with the switch off it sees the matching player and not the one with no tag");
+    CHECK(trio_data(r, 2, 0) && trio_data(r, 0, 1) && trio_data(r, 1, 0) && trio_apart(r, 1, 2),
+          "and the other two still play together");
+    trio_stop(r);
+}
+
+/* A player who has not agreed to the tag, one of v0.1.0 say: the server gets the login of v0.1.0, byte for
+ * byte, and the player meets who a player of v0.1.0 meets. With the switch off its own build is still
+ * compared, on the device alone. */
+static void test_room_rule_tag_not_sent(void) {
+    Trio *r = trio_start_choice(&k_ours, NULL, &k_newer, 0u, 1u);
+    for (int i = 0; i < 3; i++) {
+        char field[128] = {0};
+        memcpy(field, i == 0 ? "PlayerA" : i == 1 ? "PlayerB" : "PlayerC", 7u);
+        if (i == 2) nk_room_tag_put((uint8_t *)field, &k_newer);
+        CHECK(memcmp(r->srv.peers[i].nick, field, sizeof field) == 0,
+              "the server gets the name, zeros after it, and the tag of the player who agreed alone");
+    }
+    trio_join(r, 0);
+    trio_join(r, 1);
+    trio_join(r, 2);
+    CHECK(trio_in(r, 2, 2u) && !trio_apart(r, 0, 1) && !trio_apart(r, 0, 2) && !trio_apart(r, 1, 2),
+          "it plays with a PSP and with another build");
+    trio_stop(r);
+
+    /* A sends no tag and has the switch off; B sends the same build, C another. */
+    r = trio_start_choice(&k_ours, &k_ours, &k_newer, 1u, 1u);
+    trio_join(r, 1);
+    trio_join(r, 2);
+    trio_join(r, 0);
+    CHECK(trio_in_hiding(r, 0, 1u, NK_ROOM_OTHER_BUILD) && trio_heard(r, 0, NK_LOBBY_CONNECT, 1),
+          "with the switch off it sees the player of its own build alone");
+    CHECK(trio_data(r, 0, 1) && trio_data(r, 1, 0) && !trio_data(r, 2, 0), "and hears no other");
+    trio_stop(r);
+}
+
+/* Two joins at once have the server's order: both have the room, and the later one reads why. */
+static void test_room_rule_two_joins_at_once(void) {
+    Trio *r = trio_start(&k_ours, &k_newer, &k_ours);
+    CHECK(r->t[1]->ops->connect(r->t[1], k_room) == NK_NET_OK && r->t[2]->ops->connect(r->t[2], k_room) == NK_NET_OK,
+          "two players who do not match ask at once");
+    r->n[1] = r->n[2] = 0u;
+    trio_spin(r);
+    CHECK((trio_in(r, 1, 0u) && trio_in_hiding(r, 2, 0u, NK_ROOM_OTHER_BUILD)) ||
+              (trio_in(r, 2, 0u) && trio_in_hiding(r, 1, 0u, NK_ROOM_OTHER_BUILD)),
+          "both are in, and exactly one is told");
+    CHECK(trio_apart(r, 1, 2), "and they do not meet");
+    trio_stop(r);
+}
+
+/* What reaches a joiner before its join is answered waits for the names, and is then judged. */
+static void test_room_rule_data_waits_for_the_answer(void) {
+    for (int match = 0; match < 2; match++) {
+        /* A plain member, which writes at once; the joiner's own switch decides. */
+        Trio *r = trio_start_choice(NULL, &k_ours, NULL, match ? 0u : 2u, 0u);
+        trio_join(r, 0);
+        r->srv.hold_bssid = 1;
+        CHECK(r->t[1]->ops->connect(r->t[1], k_room) == NK_NET_OK, "the join is sent");
+        trio_spin(r);
+        CHECK(!trio_data(r, 0, 1), "a member's datagram waits");
+        r->srv.hold_bssid = 0;
+        srv_send_s2c_bssid(&r->srv.peers[1], r->srv.group_bssid);
+        trio_spin(r);
+        uint8_t mac[6], buf[8];
+        uint16_t port;
+        uint32_t len = 0u;
+        const int got = r->t[1]->ops->pdp_recv(r->t[1], r->pdp[1], mac, &port, buf, sizeof buf, &len);
+        if (match) CHECK(got == NK_NET_OK && len == 4u, "in the room it arrives");
+        else CHECK(got == NK_NET_AGAIN, "from a hidden player it is dropped");
+        /* A player the lobby has not named, though it knows the address. */
+        CHECK(!trio_data(r, 2, 1), "one from outside the room never arrives");
+        trio_stop(r);
+    }
+}
+
+/* Nor is a stream connect accepted, or refused, before the join is answered. */
+static void test_room_rule_streams_wait_for_the_answer(void) {
+    for (int match = 0; match < 2; match++) {
+        Trio *r = trio_start_choice(NULL, &k_ours, NULL, match ? 0u : 2u, 0u);
+        trio_join(r, 0);
+        const int listener = r->t[1]->ops->ptp_listen(r->t[1], 0x2000u, 2);
+        r->srv.hold_bssid = 1;
+        CHECK(listener >= 0 && r->t[1]->ops->connect(r->t[1], k_room) == NK_NET_OK, "the join is sent");
+        trio_spin(r);
+        CHECK(r->t[0]->ops->ptp_open(r->t[0], 0x2001u, r->mac[1], 0x2000u) >= 0, "a member opens a stream to the joiner");
+        trio_spin(r);
+        CHECK(!r->t[1]->ops->ptp_accept_pending(r->t[1], listener), "it waits");
+        r->srv.hold_bssid = 0;
+        srv_send_s2c_bssid(&r->srv.peers[1], r->srv.group_bssid);
+        trio_spin(r);
+        CHECK(r->t[1]->ops->ptp_accept_pending(r->t[1], listener) == (match != 0),
+              "it is there to accept only from a player who matches");
+        trio_stop(r);
+    }
+}
+
+/* A join given up before its answer tells nothing, and the one after it does. */
+static void test_room_rule_join_given_up(void) {
+    Trio *r = trio_start(&k_ours, &k_newer, &k_ours);
+    trio_join(r, 0);
+    CHECK(r->t[1]->ops->connect(r->t[1], k_room) == NK_NET_OK && r->t[1]->ops->disconnect(r->t[1]) == NK_NET_OK &&
+              r->t[1]->ops->connect(r->t[1], k_room) == NK_NET_OK, "a join, its leave and a join");
+    r->n[0] = r->n[1] = 0u;
+    trio_spin(r);
+    /* The first answer is the caller's to drop, as before (hle_network.c counts it). */
+    CHECK(r->n[1] == 2u && r->ev[1][0].kind == NK_LOBBY_CONNECT_BSSID && r->ev[1][0].hidden == NK_ROOM_MATCH &&
+              r->ev[1][1].kind == NK_LOBBY_CONNECT_BSSID && r->ev[1][1].hidden == NK_ROOM_OTHER_BUILD,
+          "the second answer says why");
+    CHECK(r->srv.peers[1].in_group && r->n[0] == 0u, "the player is in, and the other heard nothing");
+    trio_stop(r);
+}
+
+/* A tag counts from the next login, and who comes back is the later player. */
+static void test_room_rule_reconnect(void) {
+    Trio *r = trio_start(&k_ours, &k_newer, &k_ours);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    CHECK(trio_in_hiding(r, 1, 0u, NK_ROOM_OTHER_BUILD), "another build does not match");
+    r->t[1]->ops->logout(r->t[1]);
+    trio_spin(r);
+    nk_relay_client_set_room_tag(r->c[1], &k_ours, true, true);
+    CHECK(r->t[1]->ops->login(r->t[1], r->mac[1], "PlayerB", "ULUS10391") == NK_NET_OK, "logged in again");
+    r->pdp[1] = r->t[1]->ops->pdp_open(r->t[1], 0x1000u);
+    trio_spin(r);
+    trio_join(r, 1);
+    CHECK(trio_in(r, 1, 1u) && trio_heard(r, 0, NK_LOBBY_CONNECT, 1) && trio_data(r, 1, 0) && trio_data(r, 0, 1),
+          "with the same build the two play");
+    /* The room's maker drops out and returns with another build: now it is the later one. */
+    r->t[0]->ops->logout(r->t[0]);
+    trio_spin(r);
+    CHECK(trio_heard(r, 1, NK_LOBBY_DISCONNECT, 0), "a visible player's leave is heard");
+    nk_relay_client_set_room_tag(r->c[0], &k_newer, true, true);
+    CHECK(r->t[0]->ops->login(r->t[0], r->mac[0], "PlayerA", "ULUS10391") == NK_NET_OK, "the maker is back");
+    r->pdp[0] = r->t[0]->ops->pdp_open(r->t[0], 0x1000u);
+    trio_spin(r);
+    trio_join(r, 0);
+    CHECK(trio_in_hiding(r, 0, 0u, NK_ROOM_OTHER_BUILD) && r->n[1] == 0u && trio_apart(r, 0, 1),
+          "and is hidden, though its address was a player's before");
+    trio_stop(r);
+}
+
+/* A login starts afresh: who was hidden in the last session's room is not hidden before a room is asked
+ * for, so what the game sends then goes out.
+ * MUTANT: rc_login keeps the last room's players (room_forget). */
+static void test_room_rule_login_forgets_the_last_room(void) {
+    Trio *r = trio_start(&k_ours, &k_newer, &k_ours);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    CHECK(trio_in_hiding(r, 1, 0u, NK_ROOM_OTHER_BUILD) && trio_apart(r, 0, 1), "another build is hidden");
+    for (int i = 0; i < 2; i++) {
+        r->t[i]->ops->logout(r->t[i]);
+        trio_spin(r);
+        CHECK(r->t[i]->ops->login(r->t[i], r->mac[i], "Again", "ULUS10391") == NK_NET_OK, "player %d is back", i);
+        r->pdp[i] = r->t[i]->ops->pdp_open(r->t[i], 0x1000u);
+        trio_spin(r);
+    }
+    CHECK(trio_data(r, 1, 0) && trio_data(r, 0, 1), "after a new login nobody of the last room is hidden");
+    trio_stop(r);
+}
+
+/* A PPSSPP server names players by IP address, so two at one address share a peer id. A leave of the
+ * hidden one must not take the visible one along, nor open the hidden one's traffic. */
+static void test_room_rule_shared_peer_id(void) {
+    Trio *r = trio_start(&k_ours, &k_ours, &k_newer);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    CHECK(trio_in(r, 1, 1u), "two players who match");
+    LobbyPeer *const to = &r->srv.peers[1];
+    LobbyPeer other = r->srv.peers[0];
+    const uint32_t id = other.peer_id;
+    memcpy(other.mac, r->mac[2], 6u);
+    nk_room_tag_put((uint8_t *)other.nick, &k_newer);
+    for (int i = 0; i < 3; i++) r->n[i] = 0u;
+    srv_send_s2c_connect(to, &other);
+    srv_send_s2c_disconnect(to, id);
+    trio_spin(r);
+    CHECK(r->n[1] == 0u && trio_data(r, 0, 1) && !trio_data(r, 2, 1), "the hidden one came and went");
+    srv_send_s2c_disconnect(to, id);
+    trio_spin(r);
+    CHECK(r->n[1] == 1u && r->ev[1][0].kind == NK_LOBBY_DISCONNECT && r->ev[1][0].peer_id == id,
+          "the next leave is the visible one's");
+
+    /* The visible one's leave was taken for the hidden one's, and it returns with another build: the
+     * game hears that the player it still lists is gone. */
+    other = r->srv.peers[0];
+    srv_send_s2c_connect(to, &other);
+    trio_spin(r);
+    r->n[1] = 0u;
+    nk_room_tag_put((uint8_t *)other.nick, &k_newer);
+    other.peer_id = id + 50u;
+    srv_send_s2c_connect(to, &other);
+    trio_spin(r);
+    CHECK(r->n[1] == 1u && r->ev[1][0].kind == NK_LOBBY_DISCONNECT && r->ev[1][0].peer_id == id && !trio_data(r, 0, 1),
+          "a visible player who comes back with another build is gone for the game");
+    trio_stop(r);
+}
+
+/* aemu_postoffice's own lobby keeps the nickname up to its zero byte, so every player reads as one
+ * with no tag: all play together while the switch is on, whatever their build, and nobody with one
+ * whose switch is off. */
+static void test_room_rule_server_that_cuts_the_field(void) {
+    Trio *r = trio_start_choice(&k_ours, &k_newer, &k_ours, 4u, 0u);
+    r->srv.cuts_names = 1;
+    trio_join(r, 0);
+    trio_join(r, 1);
+    CHECK(trio_in(r, 1, 1u) && trio_heard(r, 0, NK_LOBBY_CONNECT, 1), "games of two builds meet: nobody can tell");
+    trio_join(r, 2);
+    CHECK(trio_in_hiding(r, 2, 0u, NK_ROOM_TAGGED_ONLY), "with the switch off a game sees nobody");
+    trio_stop(r);
+}
+
+/* The client remembers 64 players of a room. One who has left makes room for the next, not one who still
+ * plays. */
+static void test_room_rule_many_come_and_go(void) {
+    Trio *r = trio_start(&k_newer, &k_newer, &k_newer);
+    trio_join(r, 0);
+    trio_join(r, 1);
+    LobbyPeer crowd;
+    memset(&crowd, 0, sizeof crowd);
+    memcpy(crowd.nick, "Crowd", 6u);
+    memcpy(crowd.mac, r->mac[0], 6u);
+    nk_room_tag_put((uint8_t *)crowd.nick, &k_newer);
+    for (unsigned i = 0u; i < 70u; i++) {
+        crowd.mac[4] = (uint8_t)i;
+        crowd.peer_id = 1000u + i;
+        srv_send_s2c_connect(&r->srv.peers[0], &crowd);
+        srv_send_s2c_disconnect(&r->srv.peers[0], crowd.peer_id);
+        r->n[0] = 0u;
+        if (i % 8u == 7u) trio_spin(r);
+    }
+    trio_spin(r);
+    CHECK(trio_data(r, 1, 0) && trio_data(r, 0, 1), "the player who was there before them is still heard");
+    trio_stop(r);
+}
+
+/* More members than the event queue and the client's list hold: every name is still judged, and hidden
+ * ones never cost a visible one its place. */
+static void test_room_rule_crowded_room(void) {
+    Trio *r = trio_start(&k_ours, &k_ours, &k_ours);
+    trio_join(r, 0);
+    LobbyPeer member;
+    memset(&member, 0, sizeof member);
+    memcpy(member.nick, "Crowd", 6u);
+    memcpy(member.mac, r->mac[0], 6u);
+    nk_room_tag_put((uint8_t *)member.nick, &k_newer);
+    r->srv.hold_bssid = 1;
+    CHECK(r->t[1]->ops->connect(r->t[1], k_room) == NK_NET_OK, "the join is sent");
+    r->n[1] = 0u;
+    trio_spin(r);
+    for (unsigned i = 0u; i < 200u; i++) {
+        member.mac[4] = (uint8_t)i;
+        member.peer_id = 1000u + i;
+        if (i == 100u) memcpy(member.mac, r->mac[2], 6u); /* player C, whose tag they carry here */
+        srv_send_s2c_connect(&r->srv.peers[1], &member);
+        member.mac[5] = 0x77u;
+    }
+    r->srv.hold_bssid = 0;
+    srv_send_s2c_bssid(&r->srv.peers[1], r->srv.group_bssid);
+    for (int step = 0; step < 3; step++) trio_spin(r);
+    CHECK(trio_in_hiding(r, 1, 1u, NK_ROOM_OTHER_BUILD) && r->t[1]->ops->events_dropped(r->t[1]) == 0u,
+          "of 201 members it hears of the one who matches");
+    CHECK(trio_data(r, 0, 1) && trio_data(r, 1, 0) && !trio_data(r, 2, 1), "and plays with that one alone");
+    trio_stop(r);
+}
+
 static void test_bad_server_frames_fail_closed(void) {
     NkAdhocRelayConfig bad = {"", 0, 0, NK_RELAY_PORT_OFFSET};
     CHECK(nk_relay_client_create(&bad) == NULL, "empty host rejected");
@@ -770,6 +1247,339 @@ static void test_bad_server_frames_fail_closed(void) {
     t_close(ls);
     t_close(ds);
     nk_relay_client_destroy(c2);
+    nk_relay_client_destroy(c);
+}
+
+/* Accepts one connection from the client, non-blocking; T_INV after a second. */
+static TSock accept_from(TSock listener, NkAdhocTransport *t) {
+    TSock s = T_INV;
+    for (int i = 0; i < 200 && s == T_INV; i++) {
+        s = accept(listener, NULL, NULL);
+        t->ops->pump(t);
+        if (s == T_INV) test_sleep_ms(5u);
+    }
+    if (s != T_INV) t_nonblock(s);
+    return s;
+}
+
+/* The server's side of one connection, read by a thread of its own until it ends. */
+typedef struct Sink {
+    TSock fd;
+    size_t got;
+    int closed;
+} Sink;
+
+static void sink_run(Sink *s) {
+    static uint8_t bytes[65536];
+    const uint64_t end = test_now_ms() + 1500u;
+    while (!s->closed && test_now_ms() < end) {
+        const size_t n = t_drain(s->fd, bytes, 0u, sizeof bytes, &s->closed);
+        s->got += n;
+        if (n == 0u) test_sleep_ms(1u);
+    }
+}
+#ifdef _WIN32
+static DWORD WINAPI sink_thread(LPVOID arg) {
+    sink_run((Sink *)arg);
+    return 0u;
+}
+#else
+static void *sink_thread(void *arg) {
+    sink_run((Sink *)arg);
+    return NULL;
+}
+#endif
+
+enum { CLOSE_PDP, CLOSE_PTP, CLOSE_LEAVE };
+
+/* A client in a room whose one socket holds all it takes: the server at its other end reads nothing. */
+typedef struct {
+    TSock ls, ds, lobby, data;
+    NkAdhocRelayClient *c;
+    NkAdhocTransport *t;
+    int sock;
+    size_t want; /* every byte the client was given for the socket */
+} Full;
+static const uint8_t FULL_TO[6] = {0x02, 1, 2, 3, 4, 6};
+
+static bool full_begin(Full *f, const char *what, bool ptp, bool small_window) {
+    uint16_t lp = 0u, dp = 0u;
+    f->ls = t_listen_loopback(&lp);
+    f->ds = t_listen_loopback(&dp);
+    int small = 4096;
+    if (small_window) (void)setsockopt(f->ds, SOL_SOCKET, SO_RCVBUF, (const char *)&small, sizeof small);
+    NkAdhocRelayConfig cfg = {"127.0.0.1", lp, dp, NK_RELAY_PORT_OFFSET};
+    f->c = nk_relay_client_create(&cfg);
+    CHECK(f->c != NULL, "%s: client", what);
+    NkAdhocTransport *t = f->t = nk_relay_client_transport(f->c);
+    static const uint8_t mac[6] = {0x02, 1, 2, 3, 4, 5};
+    CHECK(t->ops->login(t, mac, "Tester", "ULUS10000") == NK_NET_OK, "%s: login", what);
+    f->lobby = accept_from(f->ls, t);
+    f->sock = ptp ? t->ops->ptp_open(t, 0x1000u, FULL_TO, 0x1000u) : t->ops->pdp_open(t, 0x1000u);
+    f->data = accept_from(f->ds, t);
+    CHECK(f->lobby != T_INV && f->data != T_INV && f->sock >= 0, "%s: connected", what);
+    if (f->data == T_INV || f->sock < 0) return false;
+    static uint8_t block[NK_RELAY_PDP_MAX];
+    f->want = NK_RELAY_INIT_SIZE;
+    if (ptp) { /* the other end accepted */
+        uint8_t note[NK_RELAY_PTP_CONNECT_SIZE] = {0x02, 1, 2, 3, 4, 6, 0, 0, 0x00, 0x10};
+        t_send_all(f->data, note, sizeof note);
+        int up = 0;
+        for (int i = 0; i < 200 && up == 0; i++) {
+            up = t->ops->ptp_connect_poll(t, f->sock);
+            if (up == 0) test_sleep_ms(1u);
+        }
+        CHECK(up == 1, "%s: the stream opens", what);
+    }
+    /* Until the client itself holds a full buffer. */
+    int rc = NK_NET_OK;
+    for (unsigned i = 0u; i < 4096u && rc == NK_NET_OK; i++) {
+        uint32_t sent = 0u;
+        rc = ptp ? t->ops->ptp_send(t, f->sock, block, sizeof block, &sent)
+                 : t->ops->pdp_send(t, f->sock, FULL_TO, 0x1000u, block, sizeof block);
+        if (rc == NK_NET_OK)
+            f->want += ptp ? NK_RELAY_PTP_DATA_HEADER_SIZE + sent : NK_RELAY_PDP_HEADER_SIZE + sizeof block;
+    }
+    CHECK(rc == NK_NET_AGAIN, "%s: the client's buffer is full (%u bytes sent)", what, (unsigned)f->want);
+    return true;
+}
+
+static void full_end(Full *f) {
+    t_close(f->data);
+    t_close(f->lobby);
+    t_close(f->ls);
+    t_close(f->ds);
+    nk_relay_client_destroy(f->c);
+}
+
+/* A socket closed with more queued than the system takes at once still sends all of it (#5894): a
+ * PDP or a PTP socket of a game that goes on, or a PDP socket still open when the game leaves. */
+static void test_close_sends_what_waits(int mode) {
+    const bool leave = mode == CLOSE_LEAVE, ptp = mode == CLOSE_PTP;
+    const char *what = leave ? "leave" : (ptp ? "PTP close" : "PDP close");
+    Full f;
+    /* A small window: the client's own buffers have to hold the rest. Not when leaving, where all of
+     * it has to go within the logout's limit. */
+    if (full_begin(&f, what, ptp, !leave)) {
+        NkAdhocTransport *t = f.t;
+        const int sock = f.sock;
+        const size_t want = f.want;
+        /* Something the game never reads is on the socket too: a plain close would be a reset. */
+        uint8_t unread[NK_RELAY_PDP_HEADER_SIZE];
+        (void)nk_relay_pdp_header(unread, FULL_TO, 0x1000u, 0u);
+        t_send_all(f.data, unread, sizeof unread);
+        Sink sink = {f.data, 0u, 0};
+        if (leave) {
+            /* The logout itself waits for the bytes, so the server reads beside it. */
+#ifdef _WIN32
+            HANDLE th = CreateThread(NULL, 0u, sink_thread, &sink, 0u, NULL);
+            const bool started = th != NULL;
+#else
+            pthread_t th;
+            const bool started = pthread_create(&th, NULL, sink_thread, &sink) == 0;
+#endif
+            CHECK(started, "%s: the server's thread", what);
+            CHECK(t->ops->logout(t) == NK_NET_OK, "%s: left at once", what);
+            if (started) {
+#ifdef _WIN32
+                WaitForSingleObject(th, INFINITE);
+                CloseHandle(th);
+#else
+                pthread_join(th, NULL);
+#endif
+            }
+        } else {
+            CHECK((ptp ? t->ops->ptp_close(t, sock) : t->ops->pdp_close(t, sock)) == NK_NET_OK,
+                  "%s: closed at once", what);
+            CHECK((ptp ? t->ops->ptp_open(t, 0x1000u, FULL_TO, 0x1000u) : t->ops->pdp_open(t, 0x1000u)) >= 0,
+                  "%s: the port is free again", what);
+            static uint8_t bytes[65536];
+            const uint64_t end = test_now_ms() + 1500u;
+            while (!sink.closed && test_now_ms() < end) {
+                const size_t n = t_drain(f.data, bytes, 0u, sizeof bytes, &sink.closed);
+                sink.got += n;
+                t->ops->pump(t);
+                if (n == 0u) test_sleep_ms(1u);
+            }
+        }
+        CHECK(sink.closed && sink.got == want,
+              "%s: the server gets everything, then the end (%u of %u bytes)", what, (unsigned)sink.got,
+              (unsigned)want);
+    }
+    full_end(&f);
+}
+
+enum { OFFLINE_PUMP, OFFLINE_SHUTDOWN, OFFLINE_CLOSE, OFFLINE_CLOSED_BEFORE, OFFLINE_LEAVE, OFFLINE_WAYS };
+
+/* Go offline (#4959) with a full socket: from then on the server gets nothing, neither what the client
+ * holds nor what the system has not sent yet, whichever way the client meets the switch. `arrived` had
+ * left before it. */
+static void test_offline_drops_what_waits(int way, bool ptp) {
+    static const char *const ways[OFFLINE_WAYS] = {"pump", "end of the session", "close", "socket closed before",
+                                                   "leave"};
+    char what[64];
+    snprintf(what, sizeof what, "offline, %s, %s", ptp ? "PTP" : "PDP", ways[way]);
+    Full f;
+    if (full_begin(&f, what, ptp, true)) {
+        NkAdhocTransport *t = f.t;
+        const uint8_t group[NK_RELAY_GROUP_LEN] = "ROOM";
+        CHECK(t->ops->connect(t, group) == NK_NET_OK, "%s: asked for a room", what);
+        if (way == OFFLINE_CLOSED_BEFORE)
+            (void)(ptp ? t->ops->ptp_close(t, f.sock) : t->ops->pdp_close(t, f.sock));
+        test_sleep_ms(20u);
+        const size_t arrived = t_waiting(f.data), told = t_waiting(f.lobby);
+        CHECK(arrived < f.want, "%s: bytes wait on this side (%u of %u arrived)", what, (unsigned)arrived,
+              (unsigned)f.want);
+        nk_offline_force_for_test(true);
+        if (way == OFFLINE_SHUTDOWN) nk_relay_client_shutdown(f.c, "test");
+        if (way == OFFLINE_CLOSE) (void)(ptp ? t->ops->ptp_close(t, f.sock) : t->ops->pdp_close(t, f.sock));
+        if (way == OFFLINE_LEAVE) {
+            const uint64_t begin = test_now_ms();
+            (void)t->ops->logout(t);
+            CHECK(test_now_ms() - begin < 200u, "%s: it does not wait for bytes that are never sent", what);
+        }
+        t->ops->pump(t);
+        Sink sink = {f.data, 0u, 0};
+        static uint8_t bytes[65536];
+        const uint64_t end = test_now_ms() + 500u;
+        while (!sink.closed && test_now_ms() < end) {
+            const size_t n = t_drain(f.data, bytes, 0u, sizeof bytes, &sink.closed);
+            sink.got += n;
+            t->ops->pump(t);
+            if (n == 0u) test_sleep_ms(1u);
+        }
+        CHECK(sink.closed && sink.got <= arrived, "%s: %u bytes went out after the switch (closed %d)", what,
+              (unsigned)(sink.got > arrived ? sink.got - arrived : 0u), sink.closed);
+        uint8_t late[256];
+        int lobby_closed = 0;
+        size_t lobby = 0u;
+        for (int i = 0; i < 100 && !lobby_closed; i++) {
+            lobby = t_drain(f.lobby, late, lobby, sizeof late, &lobby_closed);
+            test_sleep_ms(1u);
+        }
+        /* Going offline ends the connection with a reset (sock_close_fd). Windows then throws away
+         * what this side had received but not read, and Linux keeps it, so fewer bytes than had
+         * arrived are right too. More would have been sent after the switch. */
+        CHECK(lobby_closed && lobby <= told, "%s: the lobby ends with no word after the switch (%u bytes of %u)",
+              what, (unsigned)lobby, (unsigned)told);
+        nk_offline_force_for_test(false);
+    }
+    full_end(&f);
+}
+
+/* A login that waits for its connection when the switch goes on is never sent. The server's queue is full,
+ * so the connection is not up yet, and there is room again right after the switch: the system would then
+ * finish the connection by itself, after a second. */
+static void test_offline_drops_a_waiting_login(void) {
+#ifdef _WIN32
+    printf("SKIP offline, waiting login: Windows refuses a connection to a full queue\n");
+#else
+    uint16_t lp = 0u, dp = 0u;
+    TSock ls = t_listen_loopback(&lp);
+    TSock ds = t_listen_loopback(&dp);
+    CHECK(listen(ls, 0) == 0, "waiting login: a short queue");
+    TSock fill[8];
+    for (unsigned i = 0u; i < 8u; i++) {
+        struct sockaddr_in to;
+        memset(&to, 0, sizeof to);
+        to.sin_family = AF_INET;
+        to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        to.sin_port = htons(lp);
+        fill[i] = socket(AF_INET, SOCK_STREAM, 0);
+        t_nonblock(fill[i]);
+        (void)connect(fill[i], (struct sockaddr *)&to, sizeof to);
+    }
+    test_sleep_ms(20u);
+    NkAdhocRelayConfig cfg = {"127.0.0.1", lp, dp, NK_RELAY_PORT_OFFSET};
+    NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
+    NkAdhocTransport *t = nk_relay_client_transport(c);
+    static const uint8_t mac[6] = {0x02, 1, 2, 3, 4, 5};
+    CHECK(t->ops->login(t, mac, "Tester", "ULUS10000") == NK_NET_OK, "waiting login: login");
+    test_sleep_ms(20u);
+    t->ops->pump(t);
+    CHECK(!nk_relay_client_lobby_connected(c) && !nk_relay_client_lobby_dead(c), "waiting login: it waits");
+    nk_offline_force_for_test(true);
+    for (unsigned i = 0u; i < 8u; i++) t_close(fill[i]);
+    size_t got = 0u;
+    const uint64_t end = test_now_ms() + 1800u;
+    while (got == 0u && test_now_ms() < end) {
+        t->ops->pump(t);
+        TSock lobby = accept(ls, NULL, NULL);
+        if (lobby == T_INV) {
+            test_sleep_ms(5u);
+            continue;
+        }
+        t_nonblock(lobby);
+        for (int i = 0; i < 20; i++) {
+            uint8_t bytes[256];
+            t->ops->pump(t);
+            got += t_drain(lobby, bytes, 0u, sizeof bytes, NULL);
+            test_sleep_ms(1u);
+        }
+        t_close(lobby);
+    }
+    CHECK(got == 0u, "waiting login: %u bytes went out after the switch", (unsigned)got);
+    nk_offline_force_for_test(false);
+    nk_relay_client_destroy(c);
+    t_close(ls);
+    t_close(ds);
+#endif
+}
+
+/* Local play's refusal (#5896) counts as one only from a server that then ends the lobby, and not
+ * inside a group, where a chat comes from a player. */
+static void test_login_refusal(bool in_group) {
+    const char *what = in_group ? "refusal text in a group" : "refused login";
+    uint16_t lp = 0u, dp = 0u;
+    TSock ls = t_listen_loopback(&lp);
+    TSock ds = t_listen_loopback(&dp);
+    NkAdhocRelayConfig cfg = {"127.0.0.1", lp, dp, NK_RELAY_PORT_OFFSET};
+    NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
+    CHECK(c != NULL, "%s: client", what);
+    NkAdhocTransport *t = nk_relay_client_transport(c);
+    static const uint8_t mac[6] = {0x02, 1, 2, 3, 4, 5};
+    CHECK(t->ops->login(t, mac, "Tester", "ULUS10000") == NK_NET_OK, "%s: login", what);
+    TSock lobby = accept_from(ls, t);
+    CHECK(lobby != T_INV, "%s: connected", what);
+    if (lobby != T_INV) {
+        uint8_t bssid[NK_LOBBY_S2C_CONNECT_BSSID_SIZE] = {NK_LOBBY_CONNECT_BSSID, 2, 0, 0, 0, 0, 1};
+        uint8_t no[NK_LOBBY_S2C_CHAT_SIZE];
+        (void)nk_lobby_login_refusal(no, NK_LOBBY_REFUSED_SAME_ADDRESS);
+        if (in_group) {
+            const uint8_t group[NK_RELAY_GROUP_LEN] = "ROOM";
+            CHECK(t->ops->connect(t, group) == NK_NET_OK, "%s: asked for the room", what);
+            t_send_all(lobby, bssid, sizeof bssid);
+        }
+        t_send_all(lobby, no, sizeof no);
+        for (int i = 0; i < 20; i++) {
+            t->ops->pump(t);
+            test_sleep_ms(1u);
+        }
+        CHECK(!nk_relay_client_lobby_dead(c) && nk_relay_client_login_refused(c) == NK_LOBBY_NOT_REFUSED,
+              "%s: nothing is refused while the lobby is up", what);
+        t_close(lobby);
+        for (int i = 0; i < 200 && !nk_relay_client_lobby_dead(c); i++) {
+            t->ops->pump(t);
+            test_sleep_ms(1u);
+        }
+        CHECK(nk_relay_client_login_refused(c) ==
+                  (in_group ? NK_LOBBY_NOT_REFUSED : NK_LOBBY_REFUSED_SAME_ADDRESS),
+              "%s: what the player is told", what);
+
+        /* The next login is not refused, and its lobby then goes for another reason. */
+        CHECK(t->ops->login(t, mac, "Tester", "ULUS10000") == NK_NET_OK, "%s: login again", what);
+        lobby = accept_from(ls, t);
+        CHECK(lobby != T_INV, "%s: connected again", what);
+        t_close(lobby);
+        for (int i = 0; i < 200 && !nk_relay_client_lobby_dead(c); i++) {
+            t->ops->pump(t);
+            test_sleep_ms(1u);
+        }
+        CHECK(nk_relay_client_lobby_dead(c) && nk_relay_client_login_refused(c) == NK_LOBBY_NOT_REFUSED,
+              "%s: an old refusal is not told again", what);
+    }
+    t_close(ls);
+    t_close(ds);
     nk_relay_client_destroy(c);
 }
 
@@ -890,6 +1700,7 @@ static void test_ended_streams_and_lobby_come_back(void) {
     CHECK(ca != NULL && cb != NULL, "come back: clients created");
     if (!ca || !cb) return;
     nk_relay_client_set_name_mark(ca, true);
+    nk_relay_client_set_room_tag(ca, &k_ours, true, true);
     NkAdhocTransport *a = nk_relay_client_transport(ca), *b = nk_relay_client_transport(cb);
     static const uint8_t mac_a[6] = {0x02, 0xc0, 0, 0, 0, 1}, mac_b[6] = {0x02, 0xc0, 0, 0, 0, 2};
     static const uint8_t grp[8] = {'C', 'O', 'M', 'E', 'B', 'A', 'C', 'K'};
@@ -969,10 +1780,14 @@ static void test_ended_streams_and_lobby_come_back(void) {
     NkLobbyEvent ev[8];
     CHECK(pump_take(&srv, a, b, a, ev, 8) == 1u && ev[0].kind == NK_LOBBY_CONNECT_BSSID,
           "come back: the lobby answers the join after the new login");
-    unsigned marked = 0u;
-    for (size_t j = 0u; j < sizeof srv.peers / sizeof srv.peers[0]; j++)
-        marked += srv.peers[j].logged_in && memcmp(srv.peers[j].mac, mac_a, 6) == 0 &&
-                  strcmp((const char *)srv.peers[j].nick, "PlayerA  ") == 0;
+    unsigned marked = 0u, tagged = 0u;
+    for (size_t j = 0u; j < sizeof srv.peers / sizeof srv.peers[0]; j++) {
+        NkRoomTag sent;
+        if (!srv.peers[j].logged_in || memcmp(srv.peers[j].mac, mac_a, 6) != 0) continue;
+        marked += strcmp((const char *)srv.peers[j].nick, "PlayerA  ") == 0;
+        tagged += nk_room_tag_get((const uint8_t *)srv.peers[j].nick, &sent) &&
+                  memcmp(&sent, &k_ours, sizeof sent) == 0;
+    }
     /* It is lost again at once: no new login before two seconds, so that a game that asks all the
      * time does not hammer someone else's server. */
     for (size_t j = 0u; j < sizeof srv.peers / sizeof srv.peers[0]; j++) {
@@ -989,6 +1804,9 @@ static void test_ended_streams_and_lobby_come_back(void) {
               pump_take(&srv, a, b, a, ev, 8) == 1u && ev[0].kind == NK_LOBBY_CONNECT_BSSID,
           "come back: two seconds later it goes through");
     CHECK(marked == 1u, "come back: the new login has Nakagawa's mark on the name, like the first (#5842)");
+    /* MUTANT: nk_relay_client_reconnect builds the login without the room tag -- the others, who
+     * compare tags themselves, hide this player after a lost lobby (#4952 with #5661). */
+    CHECK(tagged == 1u, "come back: the new login carries the room tag, like the first (#4952)");
     pump_rounds(&srv, a, b, 20);
     CHECK(pdp_roundtrip(&srv, b, pb, mac_a, 0x1100u, a, pa, "fourth") == NK_NET_OK,
           "come back: A's PDP stream is open again after the lobby");
@@ -1536,6 +2354,111 @@ static void test_numeric_address_that_cannot_connect(void) {
     nk_relay_client_destroy(c);
 }
 
+static bool probe_cancel_now(void *ctx) {
+    (void)ctx;
+    return true;
+}
+
+/* #4759: nk_relay_probe, "Check online features" for Online play. It connects to the lobby and
+ * the data port once each and closes, and the server reads no byte on either. */
+static void test_probe_connects_and_sends_nothing(void) {
+    uint16_t lobby_port = 0u;
+    uint16_t data_port = 0u;
+    TSock lobby = t_listen_loopback(&lobby_port);
+    TSock data = t_listen_loopback(&data_port);
+    CHECK(lobby != T_INV && data != T_INV, "probe: two loopback listeners");
+    const NkAdhocRelayConfig cfg = {"127.0.0.1", lobby_port, data_port, 0u};
+    CHECK(nk_relay_probe(&cfg, 5000u, NULL, NULL) == NK_RELAY_PROBE_OK, "probe: both ports answer");
+    const TSock listeners[2] = {lobby, data};
+    for (int i = 0; i < 2; i++) {
+        TSock peer = T_INV;
+        for (uint64_t end = test_now_ms() + 5000u; peer == T_INV && test_now_ms() < end;) {
+            peer = accept(listeners[i], NULL, NULL);
+            if (peer == T_INV) test_sleep_ms(2u);
+        }
+        CHECK(peer != T_INV, "probe: listener %d saw a connection", i);
+        if (peer == T_INV) continue;
+        t_nonblock(peer);
+        char byte = 0;
+        int got = -1;
+        for (uint64_t end = test_now_ms() + 5000u; got < 0 && test_now_ms() < end;) {
+            got = (int)recv(peer, &byte, 1, 0);
+            if (got < 0 && !t_would_block()) break;
+            if (got < 0) test_sleep_ms(2u);
+        }
+        CHECK(got == 0, "probe: listener %d read the end and no byte before it (%d)", i, got);
+        t_close(peer);
+        CHECK(accept(listeners[i], NULL, NULL) == T_INV, "probe: listener %d saw one", i);
+    }
+
+    CHECK(nk_relay_probe(&cfg, 5000u, probe_cancel_now, NULL) == NK_RELAY_PROBE_CANCELLED,
+          "probe: cancelled before it starts");
+    t_close(data);
+    CHECK(nk_relay_probe(&cfg, 5000u, NULL, NULL) == NK_RELAY_PROBE_DATA_REFUSED,
+          "probe: a server whose data port does not answer is named");
+    t_close(lobby);
+    CHECK(nk_relay_probe(&cfg, 5000u, NULL, NULL) == NK_RELAY_PROBE_LOBBY_REFUSED,
+          "probe: a server that does not answer is named");
+    const NkAdhocRelayConfig none = {"", 0u, 0u, 0u};
+    CHECK(nk_relay_probe(&none, 5000u, NULL, NULL) == NK_RELAY_PROBE_BAD_SERVER &&
+              nk_relay_probe(NULL, 5000u, NULL, NULL) == NK_RELAY_PROBE_BAD_SERVER,
+          "probe: no server");
+    CHECK(strcmp(nk_relay_probe_name(NK_RELAY_PROBE_TIMED_OUT), "RELAY_TIMED_OUT") == 0,
+          "probe: results have names");
+}
+
+/* Go offline (#4959): a server that would answer sees nothing, by address or by name. Turned on
+ * between the lobby and a data socket, that socket is not opened either. */
+static int offline_hook_calls;
+static bool offline_resolve_hook(const char *host, uint8_t ip4[4], void *ctx) {
+    (void)host;
+    (void)ctx;
+    offline_hook_calls++;
+    ip4[0] = 127u;
+    ip4[3] = 1u;
+    return true;
+}
+
+static void test_offline_opens_nothing(void) {
+    static const uint8_t mac[6] = {0x02, 0x61, 0x62, 0x63, 0x64, 0x65};
+    static const char *const hosts[] = {"127.0.0.1", "relay.example.invalid"};
+    for (size_t i = 0u; i < sizeof hosts / sizeof hosts[0]; i++) {
+        uint16_t lp = 0u, dp = 0u;
+        TSock ls = t_listen_loopback(&lp);
+        TSock ds = t_listen_loopback(&dp);
+        NkAdhocRelayConfig cfg = {hosts[i], lp, dp, NK_RELAY_PORT_OFFSET};
+        CHECK(ls != T_INV && ds != T_INV, "offline: server ready");
+        nk_offline_force_for_test(true);
+        offline_hook_calls = 0;
+        nk_relay_client_set_resolve_hook_for_test(offline_resolve_hook, NULL);
+        NkAdhocRelayClient *c = nk_relay_client_create(&cfg);
+        CHECK(c != NULL, "offline: client created");
+        NkAdhocTransport *t = nk_relay_client_transport(c);
+        (void)t->ops->login(t, mac, "Offline", "ULUS10000");
+        (void)t->ops->pdp_open(t, 0x1000u);
+        for (int k = 0; k < 40; k++) {
+            t->ops->pump(t);
+            test_sleep_ms(5u);
+        }
+        TSock lobby = accept(ls, NULL, NULL);
+        TSock data = accept(ds, NULL, NULL);
+        CHECK(lobby == T_INV && data == T_INV && !nk_relay_client_lobby_connected(c),
+              "offline: nothing reaches the server");
+        CHECK(offline_hook_calls == 0, "offline: no name is looked up");
+        /* Nor does Check online features connect (#4759). */
+        CHECK(nk_relay_probe(&cfg, 500u, NULL, NULL) != NK_RELAY_PROBE_OK, "offline: the check does not connect");
+        CHECK(accept(ls, NULL, NULL) == T_INV && accept(ds, NULL, NULL) == T_INV && offline_hook_calls == 0,
+              "offline: the check reaches no server and looks up no name");
+        nk_relay_client_destroy(c);
+        nk_relay_client_set_resolve_hook_for_test(NULL, NULL);
+        nk_offline_force_for_test(false);
+        t_close(lobby);
+        t_close(data);
+        t_close(ls);
+        t_close(ds);
+    }
+}
+
 /* Audit 2026-11-17 (F-23278c14): a descriptor can reach FD_SETSIZE only when the open-file
  * limit allows it, and a stock Linux shell's soft limit is 1024 (macOS: 256). The case raises
  * the soft limit within the hard limit first and restores it after; where even the hard limit
@@ -1616,6 +2539,112 @@ static bool async_dns_test_hook(const char *host, uint8_t out_ipv4[4], void *ctx
     out_ipv4[2] = 0u;
     out_ipv4[3] = 1u;
     return true;
+}
+
+/* #4759: a name that is not found, and a lookup slower than the time the probe has: the probe
+ * returns on time and the lookup ends by itself. */
+static void test_probe_name_lookup(void) {
+    static AsyncDnsHookCtx ctx; /* the detached lookup may outlive this call */
+    const NkAdhocRelayConfig cfg = {"slow.example.invalid", 1u, 1u, 0u};
+    memset(&ctx, 0, sizeof(ctx));
+    nk_relay_client_set_resolve_hook_for_test(async_dns_test_hook, &ctx);
+    CHECK(nk_relay_probe(&cfg, 5000u, NULL, NULL) == NK_RELAY_PROBE_NAME_NOT_FOUND,
+          "probe: an unknown name is named");
+    ctx.delay_ms = 1500u;
+    const uint64_t began = test_now_ms();
+    CHECK(nk_relay_probe(&cfg, 50u, NULL, NULL) == NK_RELAY_PROBE_TIMED_OUT,
+          "probe: a lookup slower than the limit times out");
+    CHECK(test_now_ms() - began < 1400u, "probe: it did not wait for the lookup");
+    for (uint64_t end = test_now_ms() + 5000u;
+         nk_relay_client_resolve_jobs_live_for_test() != 0u && test_now_ms() < end;) {
+        test_sleep_ms(5u);
+    }
+    CHECK(nk_relay_client_resolve_jobs_live_for_test() == 0u, "probe: the lookup freed its job");
+    nk_relay_client_set_resolve_hook_for_test(NULL, NULL);
+}
+
+/* True from the third time it is asked. */
+static bool probe_cancel_third(void *ctx) {
+    unsigned *asked = (unsigned *)ctx;
+    return ++*asked >= 3u;
+}
+
+/* #4759: CANCEL while the probe waits, here for a slow lookup, ends it at once. */
+static void test_probe_cancelled_while_waiting(void) {
+    static AsyncDnsHookCtx ctx; /* the detached lookup may outlive this call */
+    const NkAdhocRelayConfig cfg = {"slow.example.invalid", 1u, 1u, 0u};
+    unsigned asked = 0u;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.delay_ms = 1500u;
+    nk_relay_client_set_resolve_hook_for_test(async_dns_test_hook, &ctx);
+    const uint64_t began = test_now_ms();
+    CHECK(nk_relay_probe(&cfg, 10000u, probe_cancel_third, &asked) == NK_RELAY_PROBE_CANCELLED,
+          "probe: cancelled while it waits");
+    CHECK(asked == 3u, "probe: it did not go on after the cancel (asked %u times)", asked);
+    CHECK(test_now_ms() - began < 1400u, "probe: the cancel did not wait for the lookup");
+    for (uint64_t end = test_now_ms() + 5000u;
+         nk_relay_client_resolve_jobs_live_for_test() != 0u && test_now_ms() < end;) {
+        test_sleep_ms(5u);
+    }
+    CHECK(nk_relay_client_resolve_jobs_live_for_test() == 0u, "probe: the lookup freed its job");
+    nk_relay_client_set_resolve_hook_for_test(NULL, NULL);
+}
+
+/* 127.0.0.2, where the server is not, and then 127.0.0.1, where it is. */
+static bool probe_two_addresses(const char *host, uint8_t *out_ipv4, void *ctx) {
+    static const uint8_t both[8] = {127u, 0u, 0u, 2u, 127u, 0u, 0u, 1u};
+    (void)host;
+    (void)ctx;
+    memcpy(out_ipv4, both, sizeof(both));
+    return true;
+}
+
+/* #4759: a name with two addresses whose first one does not serve, as with an IPv6 address this
+ * network can't reach. The probe goes on to the second, both when the first refuses and when it
+ * never answers. For the latter a listener on the first address takes no connection and its queue
+ * is full, so Linux drops the probe's request; a system that refuses it instead, or that has no
+ * 127.0.0.2, must reach the second address just the same. */
+static void test_probe_tries_each_address(void) {
+    enum { FILLERS = 4 };
+    uint16_t lobby_port = 0u;
+    uint16_t data_port = 0u;
+    TSock lobby = t_listen_loopback(&lobby_port);
+    TSock data = t_listen_loopback(&data_port);
+    TSock fillers[FILLERS];
+    CHECK(lobby != T_INV && data != T_INV, "probe: two loopback listeners");
+    const NkAdhocRelayConfig cfg = {"two.example.invalid", lobby_port, data_port, 0u};
+    nk_relay_client_set_resolve_hook_for_test(probe_two_addresses, NULL);
+    CHECK(nk_relay_probe(&cfg, 10000u, NULL, NULL) == NK_RELAY_PROBE_OK,
+          "probe: the second address answers after the first refused");
+
+    struct sockaddr_in first;
+    memset(&first, 0, sizeof(first));
+    first.sin_family = AF_INET;
+    first.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1u);
+    first.sin_port = htons(lobby_port);
+    TSock silent = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(silent != T_INV, "probe: a socket for the silent address");
+    if (silent != T_INV && bind(silent, (struct sockaddr *)&first, sizeof(first)) == 0) {
+        CHECK(listen(silent, 0) == 0, "probe: the silent address listens");
+    }
+    for (int i = 0; i < FILLERS; i++) {
+        fillers[i] = socket(AF_INET, SOCK_STREAM, 0);
+        if (fillers[i] == T_INV) continue;
+        t_nonblock(fillers[i]);
+        (void)connect(fillers[i], (struct sockaddr *)&first, sizeof(first));
+    }
+    test_sleep_ms(50u);
+    const uint64_t began = test_now_ms();
+    CHECK(nk_relay_probe(&cfg, 4000u, NULL, NULL) == NK_RELAY_PROBE_OK,
+          "probe: the second address answers after the first said nothing");
+    /* Its share is half of the 4 seconds; a probe that spent them all would end after them. */
+    CHECK(test_now_ms() - began < 3500u,
+          "probe: an address that never answers leaves time for the next");
+    nk_relay_client_set_resolve_hook_for_test(NULL, NULL);
+    for (int i = 0; i < FILLERS; i++) t_close(fillers[i]);
+    t_close(silent);
+    t_close(lobby);
+    t_close(data);
 }
 
 static void test_async_dns_resolve_nonblocking_and_failure(void) {
@@ -1797,7 +2826,25 @@ int main(void) {
 #endif
     test_two_clients_loopback();
     test_name_mark();
+    test_room_rule_hides_who_does_not_match();
+    test_room_rule_cross_play();
+    test_room_rule_tag_not_sent();
+    test_room_rule_two_joins_at_once();
+    test_room_rule_data_waits_for_the_answer();
+    test_room_rule_streams_wait_for_the_answer();
+    test_room_rule_join_given_up();
+    test_room_rule_reconnect();
+    test_room_rule_login_forgets_the_last_room();
+    test_room_rule_shared_peer_id();
+    test_room_rule_server_that_cuts_the_field();
+    test_room_rule_crowded_room();
+    test_room_rule_many_come_and_go();
     test_bad_server_frames_fail_closed();
+    test_close_sends_what_waits(CLOSE_PDP);
+    test_close_sends_what_waits(CLOSE_PTP);
+    test_close_sends_what_waits(CLOSE_LEAVE);
+    test_login_refusal(false);
+    test_login_refusal(true);
     test_shutdown_ends_every_connection();
     test_ended_streams_and_lobby_come_back();
     test_refused_streams_stay_down_and_uncounted();
@@ -1808,6 +2855,16 @@ int main(void) {
     test_lobby_tries_each_resolved_address();
     test_lobby_passes_over_a_silent_address();
     test_numeric_address_that_cannot_connect();
+    test_probe_connects_and_sends_nothing();
+    test_probe_name_lookup();
+    test_probe_cancelled_while_waiting();
+    test_probe_tries_each_address();
+    test_offline_opens_nothing();
+    for (int way = 0; way < OFFLINE_WAYS; way++) {
+        test_offline_drops_what_waits(way, false);
+        test_offline_drops_what_waits(way, true);
+    }
+    test_offline_drops_a_waiting_login();
     test_posix_high_fd_above_fd_setsize();
     test_async_dns_resolve_nonblocking_and_failure();
     test_destroy_detaches_pending_resolve();

@@ -2766,6 +2766,84 @@ static void test_curl_check(const PackageCurlApi *api) {
     printf("[UPDATE_CHECK_TEST] check through libcurl: PASS\n");
 }
 
+/* Go offline (#4959): the one HTTPS client every internet feature uses. Nothing is asked for, a
+   request on its way ends at its next step, and once online again the same transport and the same
+   cancel work as before. */
+static void test_curl_offline(const PackageCurlApi *api) {
+    PackageHttpCancel *cancel = package_http_cancel_create();
+    CurlTransport transport = curl_transport(api, cancel);
+    PackageCurlClient client = { api, cancel };
+    PackageHttpResponse response;
+    PackageHttpHop hop;
+    unsigned char part[4];
+    size_t got = 0u;
+    FakeCurlAnswer *answer;
+    assert(cancel);
+    nk_offline_force_for_test(true);
+    fake_curl_reset();
+    assert(!curl_transport_open(&transport, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS, &response));
+    assert(response.refused && strcmp(response.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+    assert(!package_http_open_once(package_http_curl_get_once, &client, NULL, NK_UPDATE_RELEASES_URL,
+                                   NK_UPDATE_API_HOSTS, &response));
+    assert(strcmp(response.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+    assert(!package_http_curl_get_once(&client, NK_UPDATE_RELEASES_URL, "test", &hop));
+    assert(hop.refused && strcmp(hop.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+    assert(g_curl.easy_inits == 0 && g_curl.multi_inits == 0 && g_curl.requests == 0);
+    /* This host's own transport, where it has one, says the same before it looks for a client. */
+    if (package_builder_native_transport()) {
+        assert(!package_builder_native_transport()(NULL, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS,
+                                                   &response));
+        assert(response.refused && strcmp(response.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+        assert(!package_builder_native_transport_request(NULL, NK_UPDATE_RELEASES_URL,
+                                                         NK_UPDATE_API_HOSTS, "GET", NULL, NULL, 0u,
+                                                         &response));
+        assert(response.refused && strcmp(response.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+        assert(!package_builder_native_transport_get_following(
+            NULL, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS, &response));
+        assert(response.refused && strcmp(response.refused, PACKAGE_HTTP_REFUSED_OFFLINE) == 0);
+    }
+    /* Turned on while an answer is read: no more of it is taken. */
+    nk_offline_force_for_test(false);
+    fake_curl_reset();
+    answer = fake_curl_answer(OK_HEADERS, k_latest_release);
+    answer->chunk = 4u;
+    assert(curl_transport_open(&transport, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS, &response));
+    assert(response.read(response.context, part, sizeof(part), &got) && got > 0u);
+    nk_offline_force_for_test(true);
+    package_http_end_all();
+    got = 1u;
+    while (got > 0u && response.read(response.context, part, sizeof(part), &got)) {
+        assert(got <= sizeof(part));   /* at most what had already arrived */
+    }
+    assert(!response.read(response.context, part, sizeof(part), &got));
+    response.close(response.context);
+    assert_curl_idle();
+    /* Off again: nothing was used up. */
+    nk_offline_force_for_test(false);
+    fake_curl_reset();
+    (void)fake_curl_answer(OK_HEADERS, k_latest_release);
+    assert(curl_transport_open(&transport, NK_UPDATE_RELEASES_URL, NK_UPDATE_API_HOSTS, &response));
+    response.close(response.context);
+    assert(g_curl.requests == 1);
+    assert_curl_idle();
+    package_http_cancel_destroy(cancel);
+    printf("[UPDATE_CHECK_TEST] Go offline stops the HTTPS client: PASS\n");
+}
+
+/* The same gate in the call slots WinHTTP's requests go through, on every host. */
+static void test_offline_call_slot(void) {
+    int handle = 0;
+    PackageHttpCallSlot slot = { &handle, NULL, false };
+    PackageHttpCancel *cancel = package_http_cancel_create();
+    assert(cancel);
+    nk_offline_force_for_test(true);
+    assert(!package_http_call_begin(cancel, &slot) && !package_http_call_begin(NULL, &slot));
+    nk_offline_force_for_test(false);
+    assert(package_http_call_begin(cancel, &slot) && package_http_call_end(cancel, &slot));
+    package_http_cancel_destroy(cancel);
+    printf("[UPDATE_CHECK_TEST] Go offline and a request's calls: PASS\n");
+}
+
 static void test_latest_release_choice(void) {
     NkUpdateRelease release;
     NkUpdateError error;
@@ -3324,6 +3402,8 @@ static void test_linux_transport(void) {
     assert(package_http_curl_bind(&api, fake_curl_lookup, NULL));
     test_latest_release_choice();
     test_curl_check(&api);
+    test_curl_offline(&api);
+    test_offline_call_slot();
     test_curl_answers(&api);
     test_curl_failures(&api);
     test_curl_cancel(&api);
@@ -3795,9 +3875,12 @@ static void test_install_checks_the_zip_again(void) {
     assert(file && !shared);
     assert(nk_fopen_utf8(archive, "ab") == NULL && nk_remove_utf8(archive) != 0);
     fclose(file);
+    assert(nk_update_download_unchanged(archive, &identity));
 
-    /* Another release archive, valid in itself. */
+    /* Another release archive, valid in itself. The check without an install (#5920) only
+       says so. */
     write_release_archive(archive, "\r\n");
+    assert(!nk_update_download_unchanged(archive, &identity) && nk_platform_file_exists(archive));
     assert(!nk_update_install(archive, target, log_path, &identity, &error));
     assert(strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0);
     assert(nk_platform_path_missing(archive) && nk_platform_path_missing(target));
@@ -4251,6 +4334,9 @@ static void test_linux_install_findings(void) {
     tar_write_gzip(&tar, archive);
     assert(fixture_archive_identity(archive, &other));
     assert(other.size_bytes == identity.size_bytes && strcmp(other.sha256, identity.sha256) != 0);
+    /* The same check without an install (#5920) leaves the file alone, right or wrong. */
+    assert(nk_update_download_unchanged(archive, &other));
+    assert(!nk_update_download_unchanged(archive, &identity) && nk_platform_file_exists(archive));
     identity_ok = !nk_update_install(archive, target, log, &identity, &error) &&
                   strcmp(error.code, "UPDATE_HASH_MISMATCH") == 0 &&
                   strstr(error.message, "Nakagawa deleted it") != NULL &&

@@ -80,6 +80,7 @@ static SrPauseHost s_driver_pause_host = {
     .busy_reason = gui_pause_busy_reason,
     .audio_hold = sr_audio_host_hold,
     .audio_release = sr_audio_host_release,
+    .paused_pass = sr_net_paused_look,
 };
 
 /* A scheduler run that ends without the guest ending it stops at the scheduler's next

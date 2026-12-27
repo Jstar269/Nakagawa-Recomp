@@ -634,15 +634,22 @@ static int adhoc_parse_port_offset(uint16_t *out) {
  * does; once it exists adhoc_apply_turn_off ends
  * every connection (the lobby and each data stream, even after the lobby was lost), the lobby-lost
  * path below tells the game if it had not been told, and no new connection is made in this run.
- * Log lines name it. */
+ * Go offline (#4959) ends it the same way: every launcher's games find its file (nk_offline).
+ * A paused game looks too (sr_net_paused_look). Log lines name it. */
 #define ADHOC_OFF_CHECK_MS 250u
 static int s_adhoc_off_state;       /* 0 not read yet, 1 no file named, 2 file named */
 static char *s_adhoc_off_path;
 static int s_adhoc_turned_off;
+static int s_adhoc_was_online;      /* the game got an online answer in this run */
 static uint64_t s_adhoc_off_next_ms;
 
 static int adhoc_turned_off(void) {
     if (s_adhoc_turned_off) return 1;
+    if (nk_offline()) {
+        s_adhoc_turned_off = 1;
+        fprintf(stderr, "HLE: online ad hoc play ends: Go offline is on\n");
+        return 1;
+    }
     if (s_adhoc_off_state == 0) {
         int present = 0;
         char *path = NULL;
@@ -667,10 +674,15 @@ static int adhoc_turned_off(void) {
 
 static int adhoc_online_mode(void) {
     if (s_adhoc_test_transport) return 1;
+    /* A game that Go offline finds before its first online call plays alone, as with online play
+     * off. A later one keeps the online answers it began with and finds its connection gone. */
+    if (!s_adhoc_was_online && nk_offline()) return 0;
     const char *en = getenv("SR_ADHOC_ENABLED");
     const char *srv = getenv("SR_ADHOC_SERVER");
     if (!en || strcmp(en, "1") != 0) return 0;
-    return nk_adhoc_relay_parse_server(srv, NULL, 0u, NULL, NULL) ? 1 : 0;
+    if (!nk_adhoc_relay_parse_server(srv, NULL, 0u, NULL, NULL)) return 0;
+    s_adhoc_was_online = 1;
+    return 1;
 }
 
 /* Local play's host (#4085). When the launcher starts a game that hosts Local play, it sets
@@ -703,6 +715,14 @@ static void adhoc_lan_host_stop(const char *why) {
     s_lan_host = NULL;
     fprintf(stderr, "HLE: Local play stopped hosting (%s)\n", why);
     adhoc_lan_host_event("%s", NK_LOCAL_PLAY_ROOM_CLOSED_EVENT);
+}
+
+/* The lobby is gone because Local play's host refused this console: another player has its MAC
+ * address, as when a portable folder was copied to a second PC (#5896). The game only hears that its
+ * request failed, so the player is told what to do. */
+static void adhoc_tell_login_refused(void) {
+    if (nk_relay_client_login_refused(s_adhoc_relay_client) != NK_LOBBY_REFUSED_SAME_ADDRESS) return;
+    gui_toast(NK_LOCAL_PLAY_SAME_ID_HEAD, NK_LOCAL_PLAY_SAME_ID_TEXT);
 }
 
 /* 1 when this run does not host, or hosts already, or the host has just started on `address`
@@ -738,6 +758,19 @@ static int adhoc_lan_host_ensure(const char *address, uint16_t lobby_port, uint1
 
 static void adhoc_lan_host_pump(void) {
     if (s_lan_host) nk_lan_host_pump(s_lan_host);
+}
+
+/* This game's room tag (#4952; nk_adhoc_relay.h) and who may play with it, for Online play and Local
+ * play. The launcher names the game's build in SR_ADHOC_BUILD, and says in SR_ADHOC_ROOM_TAG whether the
+ * login may carry it, as only an answer to a card that names it allows (exactly 1). A run without a
+ * known build has no tag. 60 FPS game logic and cheats are no part of it: such a run never gets here
+ * (adhoc_stock_only_refusal). "Play with PSP and PPSSPP players" is on unless SR_ADHOC_CROSS_PLAY is 0. */
+static void adhoc_set_room_tag(NkAdhocRelayClient *client) {
+    NkRoomTag tag;
+    const bool known = nk_room_tag_parse_build(getenv("SR_ADHOC_BUILD"), tag.build);
+    const char *send = getenv("SR_ADHOC_ROOM_TAG"), *cross = getenv("SR_ADHOC_CROSS_PLAY");
+    nk_relay_client_set_room_tag(client, known ? &tag : NULL, send && strcmp(send, "1") == 0,
+                                 !cross || strcmp(cross, "0") != 0);
 }
 
 #endif
@@ -790,6 +823,7 @@ static struct {
     int lobby_lost_reported; /* the lost lobby was logged, and it has not answered since */
     int stock_only_refused;  /* this session never connects (adhoc_stock_only_refusal) */
     uint32_t streams_reopened; /* the relay client's count, as far as it was logged */
+    unsigned reasons_shown;  /* one bit per NkRoomMismatch shown to the player this session */
     unsigned error_events;   /* ALREADY_CONNECTED events still to deliver */
     struct { int used; uint32_t fn, arg; } handlers[ADHOCCTL_HANDLERS];
 } s_adhocctl;
@@ -798,7 +832,7 @@ static int adhocctl_inited(void) { return s_adhocctl.inited; }
 
 /* The one place that sets lobby_group, so the speed hold of a room (ace_online_room, #5841) starts
  * and ends with it on every way in and out. A data stream the game still has open after the group is
- * over (after a Disconnect or a lost lobby) does not hold the speed: the game has been told it left. */
+ * over (after a Disconnect) does not hold the speed: the game has been told it left. */
 static void adhocctl_set_lobby_group(int in_group) {
     s_adhocctl.lobby_group = in_group;
     ace_online_room(in_group);
@@ -866,6 +900,9 @@ static void adhoc_fill_nickname(uint8_t out[128]) {
 
 static void adhoc_close_sockets_and_matching(void);
 static void adhoc_detach_transport_slots(void);
+#ifndef __3DS__
+static void adhoc_end_sockets_with_lobby(void);
+#endif
 
 /* Online play turned off in the launcher ends every connection of this run, whether or not the
  * lobby is still up: a game's data streams use their own connections to the relay and outlive a
@@ -901,6 +938,9 @@ static void adhoc_pause_keep_alive(void) {
     t->ops->pump(t);
 }
 #endif
+/* The game's threads stand still in a pause, so nothing of theirs would look: without this a paused
+ * game kept its room open to the others until somebody played on (#4959). */
+void sr_net_paused_look(void) { adhoc_apply_turn_off(); }
 
 static void adhoc_release_transport(void) {
     adhocctl_set_lobby_group(0);
@@ -1127,6 +1167,24 @@ static void adhocctl_lobby_answered(void) {
     fprintf(stderr, "HLE: online ad hoc lobby connected again\n");
 }
 
+/* This game joined a room where some players are hidden from it (#4952, nk_adhoc_relay_client.h). For
+ * the game they are not there, as consoles out of radio range are not; the player is told why, once
+ * per reason in each ad hoc session, as a game may join again and again. */
+static void adhoc_tell_hidden(NkRoomMismatch why) {
+    const char *text = "Update Nakagawa on every device and rebuild the game.";
+    const char *log = "a player's game comes from another Nakagawa build";
+    if (why == NK_ROOM_MATCH) return;
+    if (why == NK_ROOM_TAGGED_ONLY) {
+        text = "\"Play with PSP and PPSSPP players\" is off in Settings.";
+        log = "a player sent no room tag (a PSP, PPSSPP or an older Nakagawa, or a server that cuts the "
+              "nickname field), and SR_ADHOC_CROSS_PLAY is 0";
+    }
+    fprintf(stderr, "HLE: ad hoc: the game does not see every player in the room: %s\n", log);
+    if (s_adhocctl.reasons_shown & (1u << why)) return;
+    s_adhocctl.reasons_shown |= 1u << why;
+    gui_toast("Some players are hidden", text);
+}
+
 static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp) {
     NkAdhocTransport *t = s_adhoc_active_transport;
     if (!t || !t->ops) return;
@@ -1212,6 +1270,7 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
             memcpy(s_adhocctl.bssid, ev[i].bssid, 6u);
             s_adhocctl.state = 1;
             s_adhocctl.request = ADHOCCTL_REQ_NONE;
+            adhoc_tell_hidden(ev[i].hidden);
             adhocctl_call_handlers(s, gen, sp, gp, ADHOCCTL_EVENT_CONNECT, 0u);
             break;
         default:
@@ -1247,12 +1306,14 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
      * Join or Scan has already returned 0 and ends as one that nobody answered (below), with
      * ADHOCCTL_EVENT_ERROR, a second after its call at the earliest: Hot Shots Tennis waits for ever
      * when it gets a DISCONNECT for a room it was never in. The game's next request logs in again
-     * (adhocctl_reconnect_lobby); when that isn't possible, it ends the same way. */
+     * (adhocctl_reconnect_lobby); when that isn't possible, it ends the same way. A game that ignores
+     * the DISCONNECT learns of the loss from its sockets, which end with the group (#5954). */
     if (is_relay && nk_relay_client_lobby_dead(s_adhoc_relay_client)) {
         const int pending = s_adhocctl.request == ADHOCCTL_REQ_CREATE ||
                             s_adhocctl.request == ADHOCCTL_REQ_CONNECT ||
                             s_adhocctl.request == ADHOCCTL_REQ_SCAN;
         const int had_work = pending || s_adhocctl.state != 0;
+        const int in_group = s_adhocctl.state == 1 && s_adhocctl.request == ADHOCCTL_REQ_NONE;
         adhocctl_set_lobby_group(0);
         s_adhocctl.abandoned_joins = 0; /* as PPSSPP's killAdhocctlClient (proAdhoc.cpp:1351-1352) */
         s_adhocctl.abandoned_scans = 0;
@@ -1261,11 +1322,13 @@ static void adhoc_pump_lobby(CpuState *s, uint32_t gen, uint32_t sp, uint32_t gp
             const char *err = nk_relay_client_last_error(s_adhoc_relay_client);
             fprintf(stderr, "HLE: online ad hoc lobby disconnected: %s\n",
                     (err && err[0]) ? err : "connection closed");
+            adhoc_tell_login_refused();
         }
         if (pending && sched_vtime_us() + ADHOCCTL_ONLINE_REQUEST_TIMEOUT_US <
                            s_adhocctl.request_due + ADHOC_UNANSWERED_US)
             return; /* its event comes later */
         if (had_work) {
+            if (in_group) adhoc_end_sockets_with_lobby();
             s_adhocctl.state = 0;
             s_adhocctl.request = ADHOCCTL_REQ_NONE;
             s_adhocctl.request_due = 0u;
@@ -1395,6 +1458,7 @@ static void adhocctl_teardown(void) {
     s_adhocctl.abandoned_scans = 0;
     s_adhocctl.lobby_lost_reported = 0;
     s_adhocctl.streams_reopened = 0u;
+    s_adhocctl.reasons_shown = 0u;
     s_adhocctl.thread_uid = 0u;
     s_adhocctl.state = 0;
     s_adhocctl.request = ADHOCCTL_REQ_NONE;
@@ -1525,6 +1589,7 @@ static int adhocctl_attach_online_transport(const uint8_t id13[13], uint32_t *ou
             s_adhoc_exit_hooked = 1;
             (void)atexit(adhoc_process_exit);
         }
+        adhoc_set_room_tag(s_adhoc_relay_client);
         t = nk_relay_client_transport(s_adhoc_relay_client);
         sr_sched_pause_keep_alive = adhoc_pause_keep_alive;
     }
@@ -1804,6 +1869,7 @@ static uint32_t adhocctl_start(const char *name, int request, uint32_t group_add
                                       : NULL;
                 fprintf(stderr, "HLE: online %s failed%s%s\n", name,
                         (err && err[0]) ? ": " : "", (err && err[0]) ? err : "");
+                adhoc_tell_login_refused();
             }
             /* The lobby is gone and no new login was possible: the request ends in adhoc_pump_lobby like one nobody answered. */
             if (!s_adhoc_relay_client || t != nk_relay_client_transport(s_adhoc_relay_client) ||
@@ -2272,6 +2338,7 @@ typedef struct AdhocSockSlot {
     uint16_t pport;
     int is_client;
     int ptp_connected_once;
+    int lobby_lost;    /* open when the lobby was lost in a group: ended for good (#5954) */
     AdhocDgram rx_q[ADHOC_PDP_QUEUE_SLOTS];
     unsigned rx_head;
     unsigned rx_count;
@@ -2488,6 +2555,36 @@ static void adhoc_close_slot_internal(int id) {
     sk->transport_handle = -1;
 }
 
+#ifndef __3DS__
+/* The lobby was lost while the game was in a group (#5954). The data streams have connections of
+ * their own and may stay open, but the server no longer counts this player in, so a game that
+ * ignores the DISCONNECT event waits on them for ever. Every socket the game holds ends here and
+ * answers as after a lost data stream, whatever connection the game makes later. Datagrams that
+ * arrived can still be read; what a PTP stream held unread is dropped. This project's modelled
+ * error, not PPSSPP's behaviour and UNMEASURED on a PSP. */
+static void adhoc_end_sockets_with_lobby(void) {
+    NkAdhocTransport *t = s_adhoc_active_transport;
+    unsigned ended = 0u;
+    for (int i = 0; i < ADHOC_MAX_SOCKETS; i++) {
+        AdhocSockSlot *sk = &s_adhoc.slots[i];
+        if (!sk->used) continue;
+        sk->lobby_lost = 1;
+        if (!sk->transport_lost) ended++;
+        if (sk->transport_handle < 0) continue;
+        if (sk->type == ADHOC_SOCK_PDP) {
+            adhoc_pdp_fill_queue(sk);
+            (void)t->ops->pdp_close(t, sk->transport_handle);
+        } else {
+            (void)t->ops->ptp_close(t, sk->transport_handle);
+        }
+    }
+    adhoc_detach_transport_slots();
+    if (ended)
+        fprintf(stderr, "HLE: the lobby was lost in a group: the game's open ad hoc sockets (%u) answer "
+                        "DISCONNECTED from now on\n", ended);
+}
+#endif
+
 static void adhoc_pump_all(void) {
     adhoc_apply_turn_off();
 #ifndef __3DS__
@@ -2568,6 +2665,7 @@ static uint32_t adhoc_pdp_send_raw(int id, const uint8_t dst_mac[6], uint16_t dp
     if (!is_broadcast_mac(dst_mac) && is_mac_match(self_mac, dst_mac)) {
         return adhoc_pdp_deliver_local(sk->lport, dport, data, len);
     }
+    if (sk->lobby_lost) return SCE_NET_ADHOC_ERROR_DISCONNECTED;
     if (s_adhocctl.state != 1) return 0u; /* out of a group, datagrams drop silently */
     if (sk->transport_lost) adhoc_pdp_fill_queue(sk); /* the stream may be open again */
     if (sk->transport_lost || sk->transport_handle < 0) return SCE_NET_ADHOC_ERROR_DISCONNECTED;
@@ -4569,6 +4667,7 @@ void hle_net_reset(void) {
     s_adhoc_off_path = NULL;
     s_adhoc_off_state = 0;
     s_adhoc_turned_off = 0;
+    s_adhoc_was_online = 0;
     s_adhoc_off_next_ms = 0u;
 #endif
 }

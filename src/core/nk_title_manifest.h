@@ -82,6 +82,9 @@ typedef struct {
     NkEnhancementDeclarationIdentity enhancement_declaration;
     NkEnhancementDeclarationIdentity code_hook_declaration;
     bool enhancement_explicit_symbol_map;
+    /* The build report counts imports that open an ad hoc socket or a peer search
+     * (coverage.ad_hoc_play_import_count). False too for a package built before the count. */
+    bool ad_hoc_play;
 } NkRuntimePackageInfo;
 
 /* Read an owned title snapshot from a package that passed normal validation.

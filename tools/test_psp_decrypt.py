@@ -3122,6 +3122,14 @@ class TestPsarFontReadAndPublishBoundaries(unittest.TestCase):
         self.folder = Path(tmp.name)
         self.data = self.folder / "data"
 
+    def run_disc(self, image: bytes, **env):
+        path = self.folder / "game.iso"
+        path.write_bytes(image)
+        return run_bounded(
+            [str(self.exe), "psar-fonts", "--iso", str(path), "--user-data-root", str(self.data)],
+            env={**os.environ, **env}, capture_output=True, text=True,
+        )
+
     def run_pbp(self, pbp: bytes, **env):
         path = self.folder / "EBOOT.PBP"
         path.write_bytes(pbp)
@@ -3159,6 +3167,117 @@ class TestPsarFontReadAndPublishBoundaries(unittest.TestCase):
                     self.assertIn("PSAR_FONT_PARTIAL", run.stdout + run.stderr)
                     cache = self.data / "fonts" / "v2"
                     self.assertEqual((cache / "ltn0.pgf").read_bytes(), fonts["ltn0.pgf"])
+
+    def test_a_failed_disc_read_is_named_a_read_error_wherever_it_fails(self):
+        archive, spans = synthetic_psar(psar_font_entries({"ltn0.pgf": psar_pgfs()["ltn0.pgf"]}))
+        update = wrap_psar(archive)
+        image = build_disc_image({PSAR_DISC_MEMBER: update})
+        updater = image.index(update)
+        start = updater + struct.unpack_from("<I", update, 0x24)[0]
+        font = start + spans[b"flash0:/font/ltn0.pgf"][0]
+        points = {
+            "volume descriptor": 16 * NP_SECTOR,
+            "root directory": struct.unpack_from("<I", image, 16 * NP_SECTOR + 158)[0] * NP_SECTOR,
+            "update directory": image.index(b"DATA.BIN;1"),
+            "package start": updater,
+            "package header": updater + 8,
+            "archive header": start,
+            "archive marker": start + 0x20,
+            "font": font,
+        }
+        for name, offset in points.items():
+            with self.subTest(point=name):
+                run = self.run_disc(image, NK_PSAR_FAIL_READ=f"{offset}:{offset + 1}")
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn("PSAR_FONT_READ_FAILED: Could not read the disc or updater\n", run.stderr)
+                self.assertFalse(self.data.exists())
+        # The same disc cut short is damaged, not unreadable, and a whole one imports.
+        for name in ("root directory", "update directory", "package start"):
+            with self.subTest(cut=name):
+                cut = self.run_disc(image[:points[name]])
+                self.assertEqual(cut.returncode, 1, cut.stderr)
+                self.assertIn("PSAR_FONT_FORMAT", cut.stderr)
+                self.assertFalse(self.data.exists())
+        self.assertEqual(self.run_disc(image).returncode, 0)
+
+    def test_an_unreadable_cache_is_not_called_a_conflict(self):
+        pgfs = psar_pgfs()
+        first, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": pgfs["ltn0.pgf"]}))
+        second, _ = synthetic_psar(psar_font_entries({"ltn1.pgf": pgfs["ltn1.pgf"]}), version=b"2.99")
+        self.assertEqual(self.run_pbp(wrap_psar(first)).returncode, 0)
+        cache = self.data / "fonts" / "v2"
+        prior = {p.name: p.read_bytes() for p in cache.iterdir()}
+        refusals = {
+            "cache-open": "PSAR_FONT_CACHE_UNREADABLE: Could not read your imported fonts\n",
+            "cache-read": "PSAR_FONT_CACHE_UNREADABLE: Could not read your imported fonts\n",
+            "cache-copy": "PSAR_FONT_WRITE_FAILED: Could not stage your imported fonts\n",
+        }
+
+        def check(expected, **env):
+            run = self.run_pbp(wrap_psar(second), **env)
+            self.assertEqual(run.returncode, 1, run.stderr)
+            self.assertIn(expected, run.stderr)
+            self.assertFalse((self.data / "firmware" / "2.99").exists())
+            self.assertEqual(list(self.data.glob(".psar-fonts-*")), [])
+
+        # With the writer lock file there, and without it (the check before the lock is made).
+        for lock in (True, False):
+            if not lock:
+                (cache / ".font-cache.lock").unlink()
+                prior.pop(".font-cache.lock")
+            for point, expected in refusals.items():
+                with self.subTest(point=point, lock=lock):
+                    check(expected, NK_PSAR_FAIL=point)
+                    self.assertEqual({p.name: p.read_bytes() for p in cache.iterdir()}, prior)
+        # The same through the file system, where permission bits stop this user.
+        if os.name != "nt" and os.geteuid() != 0:
+            for name in ("manifest.json", "ltn0.pgf"):
+                with self.subTest(unreadable=name):
+                    (cache / name).chmod(0)
+                    try:
+                        check(refusals["cache-open"])
+                    finally:
+                        (cache / name).chmod(0o600)
+        # Read again, the cache takes the new font beside the old one.
+        self.assertEqual(self.run_pbp(wrap_psar(second)).returncode, 0)
+        self.assertEqual((cache / "ltn0.pgf").read_bytes(), pgfs["ltn0.pgf"])
+        self.assertEqual((cache / "ltn1.pgf").read_bytes(), pgfs["ltn1.pgf"])
+
+    def test_the_command_line_and_the_player_take_the_same_font_lock(self):
+        from tools.nk_core import fonts as fonts_module
+
+        pgfs = psar_pgfs()
+        first, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": pgfs["ltn0.pgf"]}))
+        second, _ = synthetic_psar(psar_font_entries({"ltn1.pgf": pgfs["ltn1.pgf"]}), version=b"2.99")
+        self.assertEqual(self.run_pbp(wrap_psar(first)).returncode, 0)
+        with fonts_module._cache_lock(self.data / "fonts" / "v2"):
+            held = self.run_pbp(wrap_psar(second))
+        self.assertEqual(held.returncode, 1, held.stderr)
+        self.assertIn("Could not lock the font cache", held.stderr)
+        self.assertEqual(self.run_pbp(wrap_psar(second)).returncode, 0)
+
+    def test_a_damaged_cache_is_not_called_a_conflict(self):
+        from tools.nk_core.fonts import remove_imports
+
+        pgfs = psar_pgfs()
+        # The disc's font is not in the cache, so nothing there can differ from it.
+        first, _ = synthetic_psar(psar_font_entries({"ltn0.pgf": pgfs["ltn0.pgf"]}))
+        second, _ = synthetic_psar(psar_font_entries({"ltn1.pgf": pgfs["ltn1.pgf"]}), version=b"2.99")
+        for index, (name, damaged) in enumerate((("manifest.json", b""), ("manifest.json", b"{invalid json"),
+                                                 ("manifest.json", b"[" * 100_000), ("ltn0.pgf", b"junk"))):
+            with self.subTest(name=name, damaged=damaged[:20]):
+                self.data = self.folder / f"damaged-{index}"
+                self.assertEqual(self.run_pbp(wrap_psar(first)).returncode, 0)
+                cache = self.data / "fonts" / "v2"
+                (cache / name).write_bytes(damaged)
+                prior = {p.name: p.read_bytes() for p in cache.iterdir()}
+                run = self.run_pbp(wrap_psar(second))
+                self.assertEqual(run.returncode, 1, run.stderr)
+                self.assertIn("PSAR_FONT_CACHE_DAMAGED: Your imported fonts or their list are damaged\n", run.stderr)
+                self.assertEqual({p.name: p.read_bytes() for p in cache.iterdir()}, prior)
+                # The way out that the player names works.
+                remove_imports(user_data_root=self.data)
+                self.assertEqual(self.run_pbp(wrap_psar(second)).returncode, 0)
 
     def test_failures_before_commit_restore_the_old_cache(self):
         pgfs = psar_pgfs()

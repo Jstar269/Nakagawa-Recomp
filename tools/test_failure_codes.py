@@ -185,9 +185,9 @@ PLAYER_NOT_CODES = {
     "INVALIDATE_PACKAGE_CACHE", "RENDER_DEVICE_RESET", "WINDOW_EXPOSED", "WINDOW_MINIMIZED",
     "WINDOW_RESTORED", "MODAL_EXPOSE", "FAIL_JOB_WITH_RETURN", "FINISH_JOB_WITH_RETURN",
     "QUEUE_BEHIND_BUILD_CHECK", "SYNC_DURING_BUILD_CHECK",
-    "DISPLAY_SCALE_CHANGED", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
+    "DISPLAY_SCALE_CHANGED", "KEY_DOWN", "KEY_RETURN", "MODAL_EXPOSE_AFTER_RETURN", "KEY_RIGHT",
     "MODAL_EXPOSE_AFTER_RIGHT", "KEY_CTRL_F", "KEY_CTRL_V", "START_OTHER_PACKAGE_BUILD",
-    "END_OTHER_PACKAGE_BUILD",
+    "END_OTHER_PACKAGE_BUILD", "FINISH_ORIGINAL_BUILD",
     # an environment variable the package builder reads to find the MSYS2 UCRT64 bin, and the
     # one it removes from a release-bundle build's environment (#4199)
     "MSYS_PATH", "VK_SDK_PATH",
@@ -195,6 +195,8 @@ PLAYER_NOT_CODES = {
     # error code, which the Refresh notice replaces with its own text; neither reaches the problem report
     "COVER_ART_CLEAR_FAILED", "INVALID_PNG", "IO_ERROR", "NOT_FOUND", "NO_MATCH", "REDIRECT_REFUSED",
     "TOO_LARGE",
+    # Check online features (#4759): the detail under a line that failed, on that page only
+    "CUT_SHORT", "CUT_SHORT_OR_TOO_LARGE", "NOT_A_PICTURE", "NOT_REACHED", "OTHER_HOST", "UNREADABLE",
     # Remove build tools with no download folder: a success the Settings notice words itself
     # (#4798); it never reaches the problem report
     "TOOLS_NOT_DOWNLOADED",
@@ -218,8 +220,8 @@ PLAYER_NOT_CODES = {
     "APPDATA", "COMPUTERNAME", "HOSTNAME", "PATH", "PYTHON", "USER", "USERNAME", "USERPROFILE",
     # the second half of an environment variable's name: nk_launch.c writes SR_CHEATS_FILE and
     # SR_CHEATS_CHOICES as two adjacent literals, the markers it looks for in a package's
-    # executable
-    "FILE", "CHOICES",
+    # executable, and SR_ADHOC_CROSS_PLAY the same way
+    "FILE", "CHOICES", "CROSS_PLAY",
     # disc folders, PARAM.SFO keys, module and folder names, file magic and disc-format names
     "EXTRACTED", "KMODULE", "PPSSPP", "SYSDIR", "TEST", "TITLE", "USRDIR", "CD001", "CISO", "CSO",
     "ELF", "IHDR", "ZISO", "ZSO",

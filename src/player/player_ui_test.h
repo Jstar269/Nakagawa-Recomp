@@ -75,18 +75,23 @@ enum {
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE_AFTER_RIGHT = -20261215,
     PLAYER_UI_TEST_ACTION_CLIPBOARD = -20261216,
     PLAYER_UI_TEST_ACTION_OTHER_PACKAGE_BUILD = -20261217,
+    PLAYER_UI_TEST_ACTION_FINISH_ORIGINAL_BUILD = -20261236,
     PLAYER_UI_TEST_ACTION_JOB_RESULT = -20261218,
     PLAYER_UI_TEST_ACTION_CARD_BUILD = -20261226,
     PLAYER_UI_TEST_ACTION_ASK_ADD_BUILD = -20261227,
     PLAYER_UI_TEST_ACTION_CARD_OVER_QUESTION = -20261229,
     PLAYER_UI_TEST_ACTION_WAIT_NEWS = -20261219,
+    PLAYER_UI_TEST_ACTION_KEY_DOWN_TO = -20261231,
     PLAYER_UI_TEST_ACTION_ENHANCEMENT_ARRIVES = -20261220,
+    PLAYER_UI_TEST_ACTION_OTHER_LAUNCHER_OFFLINE = -20261237,
     PLAYER_UI_TEST_ACTION_WINDOW_MINIMIZED = -20261221,
     PLAYER_UI_TEST_ACTION_PRESENT_FAILS = -20261222,
     PLAYER_UI_TEST_ACTION_WAIT_DISC_CHECK = -20261223,
+    PLAYER_UI_TEST_ACTION_WAIT_ONLINE_CHECK = -20261238,
     PLAYER_UI_TEST_ACTION_QUEUE_BEHIND_BUILD_CHECK = -20261224,
     PLAYER_UI_TEST_ACTION_SYNC_DURING_BUILD_CHECK = -20261225,
-    PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD = -20261228
+    PLAYER_UI_TEST_ACTION_BUILD_RUNNING_CARD = -20261228,
+    PLAYER_UI_TEST_ACTION_ANDROID_BUILD_FAILS = -20261232
 };
 
 #define UI_TEST_MAX_PACKAGE_STATUS_THREAD_CREATE_FAILURES 8
@@ -157,11 +162,15 @@ typedef struct PlayerUiTest {
     /* WAIT_DISC_CHECK: until no disc check runs or waits and a frame after the last one
        ended is laid out; wait_layout_frame is the frame count when one last ran */
     bool waiting_for_disc_check;
+    /* WAIT_ONLINE_CHECK: until CHECK NOW was taken, no line is still checking, and a frame
+       after that is laid out; wait_layout_frame as for WAIT_DISC_CHECK */
+    bool waiting_for_online_check;
     bool waiting_for_music;      /* WAIT_MUSIC: until the launcher music is in a state */
     int wait_music_state;        /* the PlayerUiMusicState that ends the wait */
     int wait_layout_frame;       /* the frame count when WAIT_LAID_OUT began */
+    unsigned down_presses;       /* KEY_DOWN_TO: Down presses so far */
     uint64_t wait_deadline;
-    uint32_t wait_view_mask;
+    uint64_t wait_view_mask;
     bool fake_game_running;
     bool modal_expose_before_render;
     bool window_minimized;   /* WINDOW_MINIMIZED until WINDOW_RESTORED */
@@ -262,6 +271,8 @@ const char *player_ui_test_slow_start_text(void);
 void player_ui_test_slow_start(const PlayerUiTestLaunch *launch);
 /* The launch worker starts: whether the launcher held no music stream then. */
 void player_ui_test_report_launch_worker(bool launcher_audio_closed);
+/* What the launch was prepared to start: its package, play mode and cheats. */
+void player_ui_test_report_launch_work(const PlayerLaunchWork *work);
 /* The frame loop dropped a UI action the expose redraw held, because its game or page was
    gone (#4555): the disc ID it named, empty when none, and the developer log's newest line,
    the one the drop wrote (#4782). */
@@ -275,11 +286,16 @@ void player_ui_test_report_open_url(const char *url);
 void player_ui_test_report_copied_details(bool copied, const char *report);
 PackageHttpOpen player_ui_test_update_transport(void);
 PackageHttpOpen player_ui_test_cover_art_transport(void);
+bool player_ui_test_cover_art_no_transport(void);
 PackageHttpOpen player_ui_test_adhoc_list_transport(void);
 PackageHttpOpen player_ui_test_adhoc_status_transport(void);
 bool player_ui_test_adhoc_list_no_transport(void);
 PackageHttpOpen player_ui_test_cheat_db_transport(void);
 PackageHttpOpen player_ui_test_news_transport(void);
+/* "Check online features" (#4759): whether its connection to a relay may be opened, and the time
+   one feature gets (NK_UI_TEST_ONLINE_CHECK_LIMIT_MS shortens it). */
+bool player_ui_test_relay_check_allowed(const char *host, unsigned lobby_port);
+uint32_t player_ui_test_online_check_limit_ms(uint32_t limit_ms);
 /* RetroAchievements (#4760): every request answered from NK_UI_TEST_ACH_DIR's files, never
    sent; whether that folder is named, so the run lets the client start against them; and the
    token kept in the run's memory, never in the PC's credential store. */
@@ -418,6 +434,9 @@ static inline void player_ui_test_slow_start(const PlayerUiTestLaunch *launch) {
 static inline void player_ui_test_report_launch_worker(bool launcher_audio_closed) {
     (void)launcher_audio_closed;
 }
+static inline void player_ui_test_report_launch_work(const PlayerLaunchWork *work) {
+    (void)work;
+}
 static inline void player_ui_test_report_held_action_dropped(const PlayerApp *app,
                                                              const char *disc_id) {
     (void)app;
@@ -434,11 +453,18 @@ static inline void player_ui_test_report_copied_details(bool copied, const char 
 }
 static inline PackageHttpOpen player_ui_test_update_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_cover_art_transport(void) { return NULL; }
+static inline bool player_ui_test_cover_art_no_transport(void) { return false; }
 static inline PackageHttpOpen player_ui_test_adhoc_list_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_adhoc_status_transport(void) { return NULL; }
 static inline bool player_ui_test_adhoc_list_no_transport(void) { return false; }
 static inline PackageHttpOpen player_ui_test_cheat_db_transport(void) { return NULL; }
 static inline PackageHttpOpen player_ui_test_news_transport(void) { return NULL; }
+static inline bool player_ui_test_relay_check_allowed(const char *host, unsigned lobby_port) {
+    (void)host;
+    (void)lobby_port;
+    return true;
+}
+static inline uint32_t player_ui_test_online_check_limit_ms(uint32_t limit_ms) { return limit_ms; }
 static inline PlayerUiTestHttpRequest player_ui_test_achievements_transport(void) {
     return NULL;
 }

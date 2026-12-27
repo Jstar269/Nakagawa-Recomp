@@ -30,9 +30,9 @@ for the hosts and data each feature uses.
   no log, report or request carries it ([Console-bound content](SETUP.md#console-bound-content-your-psps-fuse-id)).
 - **Offline stays complete.** The library, local problem reports and games work with the opt-in features off.
   Network failures never block the library or a game.
-- **Games stay offline.** The PSP network services a game calls stay fail-closed. Only two separate opt-ins
-  connect a game's ad hoc networking: [Online play](#online-play), only to the server its card names, and the
-  Experimental [Local play](#local-play), only to the home-network address its card names.
+- **Games stay offline.** The PSP network services a game calls stay fail-closed. Only two separate opt-ins,
+  both Experimental, connect a game's ad hoc networking: [Online play](#online-play), only to the server its card
+  names, and [Local play](#local-play), only to the home-network address its card names.
 
 ## Setup wizard step: "Developer mode"
 
@@ -41,15 +41,19 @@ Developer mode switch starts off. Skipping the step keeps developer mode off.
 
 ## Settings > Online and developer
 
-The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**, **Online play**,
-**Local play**, **Download cover art**, **Show news** in a build that can load the news, **Cheats**,
-**Achievements** where it can run, and **Cheat database**. The page says "Turn on online features in Settings."
+The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**,
+**Online play (Experimental)**, **Play with PSP and PPSSPP players**, **Local play**, **Download cover art** in a
+build that can download covers, **Show news** in a build that can load the news, **Cheats**, **Achievements** where
+it can run, **Cheat database**, and [**Check online features**](#check-online-features). In a build that can't, a
+**Download cover art** or **Show news** stored as On stays on the page, so it can be turned off, and says so. The page
+says "Turn on each online feature in its row below."
 Where RetroAchievements can run, it instead says "RetroAchievements stays off until you turn it on and agree to
 what is sent." When **Achievements** is on, the page shows the account row and skips the hint.
 
 | Switch or setting | Default | What it does |
 | --- | --- | --- |
 | Developer mode (`developer_mode`) | Off | Shows a local developer log, and on Android the import folder's path on the page of a game with no package. |
+| Play with PSP and PPSSPP players (`multiplayer_cross_play`) | On | Lets players without a room tag into Online play and Local play ([the rule](#same-game-in-a-room)). Turns nothing on and sends nothing. |
 | Show news (`online_news`) | Off | "Get the latest information on Nakagawa Recomp!", with the details line "Reads the news from raw.githubusercontent.com." |
 | `online_reports` | Off | Reserved for in-player reports. |
 | `news_area_version` | Written as `1` | Records the version of the news consent in this file. |
@@ -62,8 +66,36 @@ A stored `online_reports: true` is not consent either. No build sends reports, a
 ship, only the choice made then turns them on.
 
 The `online_mode` setting that earlier versions stored is gone (#4834): it gated nothing, a settings file that
-still has the key loads without error, the key is ignored, and the next save leaves it out. A single switch that
-turns every online feature off is proposed in #4959.
+still has the key loads without error, the key is ignored, and the next save leaves it out. **Go offline** turns nothing
+on either: it is the one switch that stops everything.
+
+### Go offline
+
+The page's first row ([#4959](https://github.com/Jstar269/nakagawa-recomp/issues/4959)), off by default. While it is on,
+nothing in the launcher or in a game connects, listens or sends, on the internet, on the home network or to Discord.
+
+- **Choices stay.** It changes no setting. The other rows say "Offline" while it is on, and turning it off brings
+  back exactly what was chosen before.
+- **A file, not a setting.** The switch is the file `go-offline` beside `settings.json`: it is on while the file is
+  there. Every launcher and every game looks for it, at most every 250 ms. So a second launcher that saves its older
+  settings can't turn it off, a game that another launcher started finds it, and a damaged `settings.json` does not
+  lose it. Each data folder has its own switch: a portable copy beside an installed one has another, and a launcher
+  older than the switch knows none. A name that can't be looked up counts as there. When the file can't be written
+  or deleted, the switch stays as it was and the row says so.
+- **One check.** Every place that opens a connection calls `nk_offline()` (`src/core/nk_shared_helpers.h`) itself, in the
+  same function. `tools/test_prereq_fetcher.py` (`TestGoOffline`) fails for a new one that does not.
+- **Under way.** A request that is open is ended, and a build tools download stops. An unpack or an install that needs
+  no connection goes on.
+- **A running game** gets the file's name in `SR_OFFLINE_FILE`. Once it has seen the file it leaves ad hoc play, closes a
+  room it hosts and connects to nothing until it ends, also when the switch goes off meanwhile. What still waits to
+  be sent is dropped, in the game and in the system: a login, a player's data, a room's last words. The pause looks
+  for the file too, so a paused game leaves as well.
+- **On Android** a game that is not on the screen stands still, its pause included. It leaves when you go back to it,
+  and the row says so.
+- **A game started while it is on** gets no ad hoc server.
+- **Links** open in your browser, which is not Nakagawa's connection. They still work.
+- **Not `network_mode`.** Every settings file already holds `"offline"` in that reserved key, so using it would have
+  taken all players offline.
 
 ## Update check
 
@@ -99,8 +131,9 @@ already are.
   at the next start. Online play's card names this check, and only its **TURN ON** allows it
   (`online_play_update_check` in `settings.json`). Settings from before the card named it open the card once more
   when a game starts: **TURN ON** goes on, **NOT NOW** turns Online play off and starts the game, and Back only
-  cancels the launch. A build with no secure web connection neither names the check nor makes it. Local play
-  never asks GitHub.
+  cancels the launch. After [Play online](#online-play) on a game's page, **NOT NOW** on that card starts nothing, as
+  on the button's own card. A build with no secure web connection neither names the check nor makes it. Local play
+  never asks GitHub, and while [**Go offline**](#go-offline) is on a game's start asks nothing and opens no card.
 - **DOWNLOAD** and **INSTALL** are separate clicks. DOWNLOAD first checks the release's `.sha256` file
   against its two minisign signatures, `.sha256.minisig` (Ed25519) and the post-quantum `.sha256.minisig2`
   (SLH-DSA-SHA2-128s), made offline by the owner with the two update-signing keys
@@ -398,7 +431,8 @@ Built for v0.0.2: browser links, with no network call from the player.
   under issue #308, the reason and the known-issue link both use the issue number that stop maps to. The original
   event in the log can still show the old number.
 - **Copy details** puts a longer report on the clipboard: the boundary, the last boot events, the renderer and
-  the package check. The profile folder is shown as `~` and the user name as `<user>`.
+  the package check. The profile folder is shown as `~` and the user name as `<user>`; the folders below `~` stay
+  readable, and any other drive, network or `/mnt/<letter>` path is `<path>`.
 - If a `.github/DISCUSSION_TEMPLATE/compatibility-reports.yml` form is added later, its fields are filled by
   their ids instead of `body`.
 
@@ -426,7 +460,7 @@ The plan below is the later in-player report.
 
 ## Online play
 
-Status: opt-in implementation ([#1139](https://github.com/Jstar269/nakagawa-recomp/issues/1139)),
+Status: Experimental on every platform, opt-in ([#1139](https://github.com/Jstar269/nakagawa-recomp/issues/1139)),
 off by default (`online_play: false` in `settings.json`, `SR_ADHOC_ENABLED=0` in runtime). It is on only while
 `online_play_consent` names the server in `online_play_server`, which only the card's **TURN ON** writes; a file
 that says on without it is read as off. So is one whose `online_play_consent_card` is missing or below the card's
@@ -436,19 +470,20 @@ version, because that answer was to a card that named less: the Online play page
 strictly online ad hoc imports stay named refusals (`0x80010086`). With Online play off and Local play on, those
 imports run, but only to the home-network room Local play's card names.
 
-A separate switch, **Online play** (**Settings > Online and developer > Online play**), lets games use
-the PSP's ad hoc multiplayer over the internet. It lets games reach other
+A separate switch, on its own page (**Settings > Online and developer > Online play (Experimental)**), lets
+games use the PSP's ad hoc multiplayer over the internet. It lets games reach other
 players through a community relay server, says on its consent card that the connection is not encrypted, and is off by
 default. The page also shows the random console ID with **New console ID** (refused while a game runs, since the
 game keeps the ID it started with), and the advanced **Port offset** (`online_play_port_offset`, 0 to 65535,
 default 10000).
 
-- **Android (Experimental).** Choose a server from the list included with the app or enter its address.
+- **Android.** Choose a server from the list included with the app or enter its address.
   Android builds cannot download the live list. Check the server on the card before you choose **TURN ON**.
   The next time you start a game, it can connect to that server when it uses ad hoc play. The connection is
   unencrypted. With Online play off, neither the picker nor the game opens a socket for Online play.
-  The app cannot host a server. On Android 17 and later it also lacks permission to reach a relay on your
-  local network. Online play on an Android device remains unverified.
+  The app cannot host a server. For a server on your home network, Android 17 and later ask you to allow Nearby
+  devices when you choose **TURN ON**; if you refuse, Online play stays on and Settings says what is missing
+  ([Permissions](ANDROID_DEVELOPMENT.md#permissions-5103)). Online play on an Android device remains unverified.
 - **Ad hoc multiplayer through a relay.** Nakagawa uses the
   [aemu_postoffice](https://github.com/Kethen/aemu_postoffice) protocol at `02abf18f`, the revision pinned by
   PPSSPP at `3bc60270`. PPSSPP 2.0 pins `5605688f` and offers an optional UDP relay mode via ENet.
@@ -480,19 +515,40 @@ default 10000).
   shorter loads do nothing. Playing alone is as before, with Online play turned on too, and picture settings
   (resolution, widescreen, textures, smooth motion, VSync) are not affected. The check runs on the player's own
   device, so a person who changes the program can still cheat, and players on other programs are not checked.
+- **A connection lost in a match** ([#5954](https://github.com/Jstar269/nakagawa-recomp/issues/5954)).
+  When the server closes the lobby connection while a game is in a group, the game gets the DISCONNECT event and every
+  ad hoc socket it holds ends: its calls answer "disconnected", as after a lost data stream, and the log says so once.
+  A connection made later does not bring those sockets back. Outside a group the sockets stay as they are. What a
+  PSP's sockets answer here is not measured.
+- **Play online on a game's page** ([#5842](https://github.com/Jstar269/nakagawa-recomp/issues/5842)). A game with
+  ad hoc play has the button under PLAY. The first press opens the card, and **TURN ON** then starts the game; **NOT
+  NOW** goes back to the game's page and starts nothing. Later presses start the game at once.
+  - It starts the original game: the game's own package with no Ace package, no 60 FPS game logic and no cheats. A game
+    set to Ace starts as Enhanced, so the presentation options stay and the options made for that game in Ace (Wider
+    culling, Stick dead zone, Late pad sampling, Soft shadows) are off. That holds for this start only; the game's Play
+    mode and the Cheats setting do not change. PLAY is unchanged.
+  - The launcher knows a game has ad hoc play from the build report of its installed package, which counts the imports
+    that open an ad hoc socket or a peer search (`coverage.ad_hoc_play_import_count`). The original
+    game's package and the Ace package answer for each other, as both come from the same disc. A package built before
+    that count says nothing; when no installed package has the count, there is no button.
+  - With only the Ace package installed, the button builds the original game's package first, on the build page.
+  - While [**Go offline**](#go-offline) is on, the button is off and the line under it says so.
 - **Two connections, both unencrypted.** The protocol is plain TCP. It has no encryption and no sign-in.
   - **Lobby** (port 27312): log in, find groups, join one, and learn who is in it.
   - **Data relay** (port 27313): one connection per ad hoc socket, carrying the game's own packets.
 
   Anyone on the network path can read this traffic. The consent card and `docs/SETUP.md` say so plainly.
-- **Pauses and lost connections** ([#5661](https://github.com/Jstar269/nakagawa-recomp/issues/5661)).
+- **Pauses and lost connections** ([#5661](https://github.com/Jstar269/nakagawa-recomp/issues/5661),
+  [#5954](https://github.com/Jstar269/nakagawa-recomp/issues/5954)).
   - A paused game keeps its place in the room: the pause keeps the connections going, and the lobby is told every
     five seconds that the player is still there (a relay drops a player it has not heard from for about 30 seconds).
     The place can still be lost when the system stops the whole program for that long: on Android, when the app is in
     the background, and on Windows, while the window is held by its title bar.
-  - After the lobby connection was lost, the game is told it left the room. Its next scan, create or join connects
-    again, at the earliest two seconds after the last login. A request made before that, or one whose connection
-    fails, ends with an error after about a second. Nothing puts the game back in its room by itself.
+  - After the lobby connection was lost, the game is told it left the room, and the sockets it held in the room have
+    ended (**A connection lost in a match**, above). Its next scan, create or join connects again, at the earliest
+    two seconds after the last login. A request made before that, or one whose connection fails, ends with an error
+    after about a second. Nothing puts the game back in its room by itself, and the new login brings no old socket
+    back.
   - While the lobby is up, a PDP socket or a listening PTP socket whose stream ended is opened again, at most every two
     seconds. The game sees nothing of the first time; while the server refuses, the socket answers "disconnected".
     What was on its way is lost. A PTP connection to another player that ended stays closed, and so does a stream that
@@ -501,12 +557,16 @@ default 10000).
   - to the lobby: the disc ID (for example `ULUS10000`), the console nickname (the registry's
     `/CONFIG/SYSTEM/owner_name`: the user's **Nickname** setting, or a value a game saved there in its place) with
     [Nakagawa's mark](#nakagawas-mark-on-the-name), the
-    console profile's MAC address and the group name. The profile's MAC is a random address Nakagawa
+    console profile's MAC address, the group name and the [room tag](#same-game-in-a-room), which is the game's build ID.
+    The profile's MAC is a random address Nakagawa
     made for that profile, never the PC's.
   - to the data relay: the game's own ad hoc packets, addressed by that MAC and the game's ports.
 
   No game data, saves, packages, guest memory, telemetry or identifier of the PC is sent. The chat message the
   protocol allows is never sent.
+- **Who can join a room.** The disc ID and the group name are all that identify a room to a server, so anyone on it
+  with the same game and room name can ask for it. Nakagawa's players then keep [one rule](#same-game-in-a-room)
+  among themselves.
 - **Where it lives.**
   - **PSP services:** `sceNetAdhoc`, `sceNetAdhocctl` and `sceNetAdhocMatching` are firmware modules, so they are
     HLE (`AGENTS.md`, section 6) in `src/rt/hle_network.c`. Lone-console `sceNetAdhocctl` and the recorded
@@ -533,7 +593,8 @@ default 10000).
     for deterministic two-console selftests, and `src/core/nk_adhoc_relay_client.c/.h` implements the non-blocking
     plain-TCP `aemu_postoffice` / PPSSPP relay client (`relay-client-selftest`).
   - **Config seam & tests:** the launcher always exports `SR_ADHOC_ENABLED`, `SR_ADHOC_SERVER`,
-    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_NAME_MARK` and `SR_LOCAL_PLAY_HOST`
+    `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`, `SR_ADHOC_NAME_MARK`,
+    `SR_ADHOC_BUILD`, `SR_ADHOC_ROOM_TAG`, `SR_ADHOC_CROSS_PLAY` and `SR_LOCAL_PLAY_HOST`
     (`src/core/nk_launch.c`), so an inherited value never turns Online play or Local play on: with **Online
     play** on, `1`, the server, the user's **Port offset**, the turn-off marker file and `1` for the name's
     mark; with **Local play** on, `1`, the room's address as the server, the default port offset `10000` and the
@@ -627,6 +688,68 @@ holds no ID and says only that the program is Nakagawa.
 - **Not verified:** a login to a real server, the status list it then shows, and a match with PPSSPP or a PSP. What a
   host really runs can differ from its public source.
 
+### Same game in a room
+
+Online play and Local play share one rule ([#4952](https://github.com/Jstar269/nakagawa-recomp/issues/4952)):
+**Nakagawa players see each other in a room only when their games have the same build. A player without a room tag (a
+PSP, PPSSPP, another recompilation project that speaks the protocol, an older Nakagawa, or one who has not agreed to
+send it) sees and is seen by everybody.** 60 FPS game logic and cheats are no part of the rule: a game with either
+never goes online ([only the original game does](#online-play)), so no login has anything to say about them.
+
+The switch **Play with PSP and PPSSPP players** (Settings > Online and developer, `multiplayer_cross_play` in
+`settings.json`, on by default and on for a file without the key) is for the second sentence. Off, a game sees only
+players with its own build. It is a choice of whom to play with: it is compared on the device, never sent, and contacts
+nothing. It counts from the next game started (`SR_ADHOC_CROSS_PLAY`), and the page says so while a game runs. A game
+built before the switch existed would ignore it, so with the switch off and Online play or Local play on, such a game
+does not start and says why (`src/core/nk_launch.c`).
+
+It is a courtesy between honest players and no protection: a changed program can send any tag, and one that sends none
+is taken for a PSP. An older Nakagawa sends none either. v0.1.0 never goes online with 60 FPS game logic or cheats, but
+v0.0.4 and before do, and nobody can tell: with the switch on, such a player is let in.
+
+- **The room tag** is 12 bytes at the end of LOGIN's 128-byte nickname field, after the name's zero byte
+  (`src/core/nk_adhoc_relay.h`): the mark `NKRT` and 8 bytes of a SHA-256 of the package's recorded build identity
+  (`SR_ADHOC_BUILD`: which Nakagawa source built the game, not which device). It is the same for everyone whose game was
+  built by one version; somebody who builds Nakagawa from changed source has a value of their own. The packet keeps its
+  size, and a program that does not know the tag reads the name as before. A nickname over 115 bytes is cut to make
+  room; one with [Nakagawa's mark](#nakagawas-mark-on-the-name) has at most 32. The server gets the tag at the login,
+  before any room, and hands it to everybody in the room.
+  - It is sent only once the player has chosen **TURN ON** on a card that names it (`SR_ADHOC_ROOM_TAG=1`), and only
+    from a game whose build is known, which a game run outside a package's is not.
+  - A tag comes from a stranger. Its place and mark are checked, it is only compared, and nothing of it is shown,
+    logged, or used as a path or a format.
+- **No match means invisible.** The relay client compares its own tag with every player the lobby names. One that does
+  not match never reaches the game: it is in no peer list, its coming and going are not told, nothing is sent to it, and
+  nothing it sends arrives. Data from a player the lobby has not named yet is dropped too. A stream that a game opens to
+  a player the lobby has not named yet can go out; a hidden Nakagawa player refuses it.
+  - The room goes on whoever comes, and two groups that don't match can use the same room name side by side. Nobody
+    leaves a room over a mismatch.
+  - The later player reads why. The lobby names every member to a joiner before it sends the room's BSSID, so a
+    player named before it was there first. The message "Some players are hidden" gives the reason, once for each
+    reason in an ad hoc session. The players already in the room see no message.
+  - A PSP, PPSSPP or older Nakagawa cannot hide anybody. On a server, a Nakagawa player who has the switch off stays in
+    its list and never answers.
+  - The switch is each player's own. With a PSP in the room, a player with it off sees one player fewer than a
+    matching player with it on.
+- **Changes and reconnects.** The switch is fixed when a game starts, and the tag is sent with each login. A player who
+  drops out and comes back joins again, and is then the later one.
+- **Which servers pass the tag on.** Read from their public source on 2026-12-24; no server was contacted.
+  - PPSSPP's server (`Core/HLE/proAdhocServer.cpp` at `3bc60270` and v1.20.3, GPL-2.0-or-later) and the original aemu
+    server (`pspnet_adhocctl_server/user.c` of [Kethen/aemu](https://github.com/Kethen/aemu) at `f6bc457e`, PRO ONLINE,
+    GPL-3.0-or-later) copy the whole field.
+  - **aemu_postoffice's own lobby cuts it at the zero byte** (`adhocctl/server_cpp/client.cpp` of
+    [Kethen/aemu_postoffice](https://github.com/Kethen/aemu_postoffice) at `02abf18f`, `5605688f` and `d7450eea`,
+    GPL-3.0-only). Behind it every Nakagawa player looks like a PSP: all play together whatever their build, and a game
+    with the switch off sees nobody, not even a game like itself.
+  - Which of these programs `socom.cc`, the ArenaAnywhere relays or any other listed server runs is not known. No
+    public source of an ArenaAnywhere lobby was found.
+- **An answer to an older card.** The Online play card names the build ID since its version 3 (`online_play_consent_card`
+  in `settings.json`), the Local play card since its version 2 (`local_play_consent_card`; v0.1.0 and before wrote none).
+  A player who turned either on with v0.1.0 keeps it on: the login stays v0.1.0's, without the tag, and the player meets
+  whom a player of v0.1.0 meets. The next visit to Online play's page, or for Local play to Online and developer, opens
+  the new card once. **TURN ON** there sends the tag from the next game, **NOT NOW** leaves everything as it is. An answer
+  to an Online play card from before version 2 does not count, as in v0.1.0: Online play reads as off.
+
 ### Local play
 
 Status: Experimental, opt-in ([#4085](https://github.com/Jstar269/nakagawa-recomp/issues/4085)), off by default
@@ -639,7 +762,8 @@ client already speaks, so the same client serves Local play and Online play.
   device's address and subnet, `a.b.c.d` to join); Local play is on only while `local_play_consent` names that
   address. **Host here** offers this device's private
   or link-local IPv4 addresses one at a time; **Join another device** opens the address editor. No broadcast
-  discovery. Turning Local play on turns Online play off, and the other way round. When this device no longer has
+  discovery. Turning Local play on turns Online play off, and the other way round:
+  both cards say so, Online play's while Local play is on. When this device no longer has
   the address it hosts at (another network, or a new address from the router), the switch's row and each game's page
   say so before a game starts; turning Local play off and on again offers the new one.
 - **The host** (`src/core/nk_adhoc_lan_host.c`; its lobby adapted from PPSSPP's `proAdhocServer.cpp` at
@@ -656,6 +780,10 @@ client already speaks, so the same client serves Local play and Online play.
   Every byte from a socket is hostile: a state machine per connection, bounded packet sizes, peers (16 players),
   connections, queued bytes and rates, handshake, idle and slow-reader timeouts, and no path from a packet to a
   file, a host call, guest memory or an outbound connection.
+- **The same game for everyone.** [The rule of a room](#same-game-in-a-room) and its switch hold here too. The host
+  passes the room tag on with the nickname, as a server does, and also keeps players who don't match apart itself:
+  the members hear nothing of such a joiner, not even on a PSP, and no data passes between them. It does not know who
+  turned the switch off; that player's own client does the hiding.
 - **Pauses.** The host is pumped with the game's own ad hoc threads, and its clock advances at most 250 ms a pump,
   so while the hosting game is paused the room waits and nobody is timed out for it. What the others send meanwhile
   is read when it resumes, at most so much each second, and is not counted as a flood. A joining player whose game
@@ -666,14 +794,53 @@ client already speaks, so the same client serves Local play and Online play.
 - **Unencrypted.** The traffic is plain TCP: devices on the network can read it, and any program that speaks this
   protocol can join the room. The card says so.
 - **Rates.** What is over a connection's per-second limits, such as the data that piled up during a pause, waits for
-  the next second. Only a connection over them for a minute is closed.
+  the next second. Only a connection over them for a minute is closed. A player who logs out, or closes a socket and
+  opens it again, leaves within that second, so what is still over the limit then is lost.
+- **Ends** ([#5894](https://github.com/Jstar269/nakagawa-recomp/issues/5894)). What a game sent just before it closed
+  a socket, left the room or ended still goes out: a connection is sent what waits for it, its sending side is shut
+  down, and what still comes is read and dropped until the other end closes, for two seconds at most. A player whose
+  game ends stays in the room until its data connections have ended, half a second at most; a login that brings the
+  same player back waits for that. When hosting stops, all connections share one limit of a quarter of a second: PTP
+  streams that still move are relayed for the first 200 ms of it, and the rest is for the ends. An open PTP stream
+  that brings nothing for 50 ms counts as finished, so a block that takes longer than that to reach the host is lost;
+  without an open stream the host relays for 5 ms. Both times are choices, not measured on a Wi-Fi network. The hosting
+  game's own sockets have a quarter of a second of their own before that.
+- **A connect before the listener** ([#5895](https://github.com/Jstar269/nakagawa-recomp/issues/5895)). A PTP connect
+  waits up to 300 ms on the host for the other game to listen, at most eight for each player, and is refused after
+  that. The 300 ms are a choice: how long a PSP tries has not been measured.
+- **Two players with one console ID** ([#5896](https://github.com/Jstar269/nakagawa-recomp/issues/5896)). A copied
+  portable folder has the same made-up MAC address. The host refuses the second player, and a message over that
+  player's game names the way to **New console ID**. The lobby has no packet for a refusal, so the host sends its reason
+  as a chat message before it closes the connection. PPSSPP shows the text; an older Nakagawa reads past it.
 - **Launch.** The launcher exports `SR_LOCAL_PLAY_HOST` (`a.b.c.d/nn`) beside `SR_ADHOC_ENABLED=1` and
   `SR_ADHOC_SERVER` (that address), empty unless this launch hosts; the runtime hosts only when the two name the
-  same address. `network_mode` stays `"offline"`.
+  same address. `SR_ADHOC_BUILD` is the package's build as 16 hex digits, or `unknown`, as for Online play. `network_mode` stays `"offline"`.
 - **Android 17.** For an app that targets Android 17, as the Android app does, Android blocks connections to the
   home network until the player allows Nearby devices. **TURN ON** asks for it, with one sentence why; refused,
   Local play stays on and its row says it can't connect until Nearby devices is allowed
   ([Permissions](ANDROID_DEVELOPMENT.md#permissions-5103), [#5103](https://github.com/Jstar269/nakagawa-recomp/issues/5103)).
+
+## Check online features
+
+Built, Experimental ([#4759](https://github.com/Jstar269/nakagawa-recomp/issues/4759)): the last row of Settings >
+Online and developer opens a page with one line per feature. Nothing is sent until **CHECK NOW**. It then checks
+only the features that are on, each with the host it already uses, and drops every answer: it writes no file,
+changes no setting and does not touch what the feature's own page shows. A feature that is off says **Off** and is
+not contacted. The code is in `src/player/main.c` (`player_online_check_start`).
+
+| Line | On when | What is sent |
+| --- | --- | --- |
+| Online play | Online play is on for the chosen server | One TCP connection to the server's lobby port, then one to its data port, each closed again. No login and no other byte (`nk_relay_probe`); the server sees this network's address, as the Online play card says. |
+| Cover art | **Download cover art** is on | The start of one cover that is the same for everyone (Patapon), so the request names no game of yours. |
+| Cheat database | **Cheats** is on and the installed database came with **DOWNLOAD** (`cheat_db_downloaded` in the settings); without one, or with a file of your own, it says **Off (download the database first)** and nothing is sent | The list of sources, then the start of the file it names first. The rest is not downloaded. |
+| Achievements | **Achievements** is on and a sign-in is stored; without one it says **Not signed in** and nothing is sent | RetroAchievements' look-up of a game by its hash, with a hash of 32 zeros. No name and no token, so it does not check the sign-in itself. |
+| News | **Show news** is on | The news request of About. |
+| Update check | **Check at start** is on | The request of **CHECK FOR UPDATES**. |
+
+Each feature has 20 seconds. **CANCEL**, leaving the page and closing Nakagawa end the check without waiting for a
+request. A failure is one sentence that says what to do, with its code small under it. While
+[**Go offline**](#go-offline) is on, the page says so, **CHECK NOW** is off and each feature that is on reads
+**Offline**. Discord status and Local play are not on the page: neither uses a server on the internet.
 
 ## Testing online features
 
@@ -687,13 +854,14 @@ client already speaks, so the same client serves Local play and Online play.
   (`adhoc-net-selftest`) and against a relay server on `127.0.0.1` (`relay-client-selftest` and the real-TCP cases
   of `hle-thread-selftest`), never the internet. Local play's host is tested on `127.0.0.1` with the real relay
   client and hostile peers (`lan-host-selftest`), and in the runtime (`hle-thread-selftest`).
-- **One labelled online smoke check may use the internet,** opt-in only: it runs when the maintainer starts it or on a
-  schedule the maintainer sets, talks only to the project's own host, checks the live update notice's signature
-  and joins the relay. It is never part of the default suite. Without network it reports
-  `NOT_RUN`, not a failure.
-- If the labelled online smoke check is built, the `AGENTS.md` rule that tests never touch the internet becomes:
-  "The default test suite and hosted CI never touch the internet; the labelled online smoke check may, opt-in, and
-  only against the project's own host."
+- **The real services are checked by hand.** Before a release the maintainer runs
+  `python tools/check_online_services.py`. It prints `PASS` or `FAIL` with the reason for each feature, asks the hosts
+  the features use, and also checks what [the page](#check-online-features) can't: that the player's reader accepts
+  the whole cheat database on offer, that a known disc ID leads to a cover, and that the server list parses. It
+  needs a C compiler, because it reads the answers with the player's own code, and it removes what it downloads.
+  Without a connection every line is a `FAIL`; a repository with no full release yet is not one. It is not a test: no
+  workflow, Makefile or test runs it against the services, it has no schedule, and it refuses to start in a CI job.
+  It does not check a release's signatures, a RetroAchievements sign-in or a game played online.
 
 ## Policy and code changes this needs
 

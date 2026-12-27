@@ -333,6 +333,7 @@ static int write_launch_environment_probe(void) {
     const char *experimental_60hz = getenv("SR_EXPERIMENTAL_60HZ");
     const char *developer_mode = getenv("SR_DEVELOPER_MODE");
     const char *reduce_motion = getenv("SR_REDUCE_MOTION");
+    const char *scale_not_kept = getenv("SR_RENDER_SCALE_NOT_KEPT");
     const char *ace = getenv("SR_ACE");
     const char *ace_load_auto = getenv("SR_ACE_LOAD_AUTO");
     const char *ace_report = getenv("SR_ACE_REPORT");
@@ -345,11 +346,15 @@ static int write_launch_environment_probe(void) {
     const char *code_capture = getenv("SR_CODE_CAPTURE");
     const char *boot_path = getenv("SR_BOOT_PATH");
     const char *adhoc_enabled = getenv("SR_ADHOC_ENABLED");
+    const char *offline = getenv("SR_OFFLINE_FILE");
     const char *adhoc_name_mark = getenv("SR_ADHOC_NAME_MARK");
     const char *adhoc_server = getenv("SR_ADHOC_SERVER");
     const char *adhoc_offset = getenv("SR_ADHOC_PORT_OFFSET");
     const char *adhoc_off_file = getenv("SR_ADHOC_OFF_FILE");
     const char *local_play_host = getenv("SR_LOCAL_PLAY_HOST");
+    const char *adhoc_build = getenv("SR_ADHOC_BUILD");
+    const char *cross_play = getenv("SR_ADHOC_CROSS_PLAY");
+    const char *room_tag = getenv("SR_ADHOC_ROOM_TAG");
     char nickname_utf8[512];
     const char *nickname = probe_env_utf8("SR_NICKNAME", nickname_utf8, sizeof(nickname_utf8));
     const char *cheats = getenv("SR_CHEATS");
@@ -380,6 +385,7 @@ static int write_launch_environment_probe(void) {
                      "SR_EXPERIMENTAL_60HZ=%s\n"
                      "SR_DEVELOPER_MODE=%s\n"
                      "SR_REDUCE_MOTION=%s\n"
+                     "SR_RENDER_SCALE_NOT_KEPT=%s\n"
                      "SR_ACE=%s\n"
                      "SR_ACE_LOAD_AUTO=%s\n"
                      "SR_ACE_REPORT=%s\n"
@@ -393,11 +399,15 @@ static int write_launch_environment_probe(void) {
                      "SR_BOOT_PATH=%s\n"
                      "SR_NICKNAME=%s\n"
                      "SR_ADHOC_ENABLED=%s\n"
+                     "SR_OFFLINE_FILE=%s\n"
                      "SR_ADHOC_NAME_MARK=%s\n"
                      "SR_ADHOC_SERVER=%s\n"
                      "SR_ADHOC_PORT_OFFSET=%s\n"
                      "SR_ADHOC_OFF_FILE=%s\n"
                      "SR_LOCAL_PLAY_HOST=%s\n"
+                     "SR_ADHOC_BUILD=%s\n"
+                     "SR_ADHOC_CROSS_PLAY=%s\n"
+                     "SR_ADHOC_ROOM_TAG=%s\n"
                      "SR_CHEATS=%s\n"
                      "SR_CHEATS_FILE=%s\n",
                      iso ? iso : "<unset>",
@@ -423,6 +433,7 @@ static int write_launch_environment_probe(void) {
                      experimental_60hz ? experimental_60hz : "<unset>",
                      developer_mode ? developer_mode : "<unset>",
                      reduce_motion ? reduce_motion : "<unset>",
+                     scale_not_kept ? scale_not_kept : "<unset>",
                      ace ? ace : "<unset>",
                      ace_load_auto ? ace_load_auto : "<unset>",
                      ace_report ? ace_report : "<unset>",
@@ -436,11 +447,15 @@ static int write_launch_environment_probe(void) {
                      boot_path ? boot_path : "<unset>",
                      nickname ? nickname : "<unset>",
                      adhoc_enabled ? adhoc_enabled : "<unset>",
+                     offline ? offline : "<unset>",
                      adhoc_name_mark ? adhoc_name_mark : "<unset>",
                      adhoc_server ? adhoc_server : "<unset>",
                      adhoc_offset ? adhoc_offset : "<unset>",
                      adhoc_off_file ? adhoc_off_file : "<unset>",
                      local_play_host ? local_play_host : "<unset>",
+                     adhoc_build ? adhoc_build : "<unset>",
+                     cross_play ? cross_play : "<unset>",
+                     room_tag ? room_tag : "<unset>",
                      cheats ? cheats : "<unset>",
                      cheats_file ? cheats_file : "<unset>") >= 0;
     if (fprintf(f, "SR_CHEATS_CHOICES=%s\n", cheats_choices ? cheats_choices : "<unset>") < 0) ok = 0;
@@ -717,6 +732,15 @@ static void test_no_iso_child_environment(const char *test_executable,
     bool had_local_play_host;
     char *old_local_play_host = capture_environment_value("SR_LOCAL_PLAY_HOST", &had_local_play_host);
     set_environment_value("SR_LOCAL_PLAY_HOST", "192.168.77.5/24");
+    bool had_adhoc_build;
+    char *old_adhoc_build = capture_environment_value("SR_ADHOC_BUILD", &had_adhoc_build);
+    set_environment_value("SR_ADHOC_BUILD", "poisoned-build");
+    bool had_cross_play;
+    char *old_cross_play = capture_environment_value("SR_ADHOC_CROSS_PLAY", &had_cross_play);
+    set_environment_value("SR_ADHOC_CROSS_PLAY", "poisoned-switch");
+    bool had_room_tag;
+    char *old_room_tag = capture_environment_value("SR_ADHOC_ROOM_TAG", &had_room_tag);
+    set_environment_value("SR_ADHOC_ROOM_TAG", "1");
 
     /* The enhanced build launches or nothing does (docs/ENHANCEMENT_CONTRACT.md
        section 9): with no packages/<disc>-enhanced-<id>, neither the developer
@@ -922,6 +946,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_EXPERIMENTAL_60HZ=0\n") != NULL);
     assert(strstr(observed, "SR_DEVELOPER_MODE=0\n") != NULL);
     assert(strstr(observed, "SR_REDUCE_MOTION=system\n") != NULL);
+    assert(strstr(observed, "SR_RENDER_SCALE_NOT_KEPT=0\n") != NULL); /* always told (#5339) */
     assert(strcmp(session.config.nickname, NK_NICKNAME_DEFAULT) == 0);
     assert(strstr(observed, "SR_NICKNAME=Player\n") != NULL);
     assert(strstr(observed, "poisoned-parent-nickname") == NULL);
@@ -991,6 +1016,7 @@ static void test_no_iso_child_environment(const char *test_executable,
              "fixture-60hz");
     session.config.developer_mode = true;
     session.config.reduce_motion = NK_REDUCE_MOTION_OFF;
+    session.config.render_scale_not_kept = true;
     /* The nickname the player chose reaches the child as SR_NICKNAME (#2197). */
     snprintf(session.config.nickname, sizeof(session.config.nickname), "%s",
              "Kaz \xE3\x83\x8A");
@@ -1037,6 +1063,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     assert(strstr(observed, "SR_EXPERIMENTAL_60HZ=1\n") != NULL);
     assert(strstr(observed, "SR_DEVELOPER_MODE=1\n") != NULL);
     assert(strstr(observed, "SR_REDUCE_MOTION=off\n") != NULL);
+    assert(strstr(observed, "SR_RENDER_SCALE_NOT_KEPT=1\n") != NULL);
     assert(strstr(observed, "SR_NICKNAME=Kaz \xE3\x83\x8A\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_ENABLED=1\n") != NULL);
     assert(strstr(observed, "SR_ADHOC_SERVER=socom.cc\n") != NULL);
@@ -1082,6 +1109,27 @@ static void test_no_iso_child_environment(const char *test_executable,
                  "%s", "192.168.1.20");
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_ADHOC_NAME_MARK=0\n") != NULL);
+        /* Go offline (#4959): the game gets the name of the launcher's file, never an inherited one,
+           and with the switch on Online play and Local play stay out of it, whatever the session
+           says. */
+        bool had_offline;
+        char *old_offline = capture_environment_value("SR_OFFLINE_FILE", &had_offline);
+        set_environment_value("SR_OFFLINE_FILE", "inherited/go-offline");
+        assert(nk_offline_use_file("this/launcher/go-offline") && !nk_offline());
+        assert(strstr(observed, "SR_LOCAL_PLAY_HOST=192.168.1.20/24\n") != NULL);
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_OFFLINE_FILE=this/launcher/go-offline\n") &&
+               strstr(observed, "SR_ADHOC_ENABLED=1\n"));
+        session.config.offline = true;
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_ADHOC_ENABLED=0\n"));
+        assert(strstr(observed, "SR_ADHOC_SERVER=\n") && strstr(observed, "SR_LOCAL_PLAY_HOST=\n"));
+        assert(strstr(observed, "SR_ADHOC_OFF_FILE=\n"));
+        session.config.offline = false;
+        assert(nk_offline_use_file(NULL));
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(strstr(observed, "SR_OFFLINE_FILE=\n"));
+        restore_environment_value("SR_OFFLINE_FILE", old_offline, had_offline);
         session.config.online_play_name_mark = false;
         session.config.local_play_host[0] = '\0';
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
@@ -1101,12 +1149,45 @@ static void test_no_iso_child_environment(const char *test_executable,
         assert(strstr(observed, "SR_ADHOC_ENABLED=1\n") != NULL);
         assert(strstr(observed, "SR_ADHOC_SERVER=192.168.1.20\n") != NULL);
         assert(strstr(observed, "SR_LOCAL_PLAY_HOST=192.168.1.20/24\n") != NULL);
+        /* The room tag's build (#4952), for Online play and Local play alike and for no other launch.
+           This session is no package, so its build is not known (test_player_state.c launches
+           packages). */
+        assert(strstr(observed, "SR_ADHOC_BUILD=unknown\n") != NULL);
+        /* "Play with PSP and PPSSPP players" (#4952): on as prepare_session leaves it, and off. */
+        assert(strstr(observed, "SR_ADHOC_CROSS_PLAY=1\n") != NULL);
+        /* The build is sent only when the answered card named it: not as prepare_session leaves it,
+           and an inherited 1 is masked. */
+        assert(strstr(observed, "SR_ADHOC_ROOM_TAG=0\n") != NULL);
+        session.config.adhoc_room_tag = true;
+        session.config.adhoc_cross_play = false;
         snprintf(session.config.local_play_host, sizeof(session.config.local_play_host), "%s",
                  "192.168.1.0/24");                                 /* the subnet, not a device */
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
                  "%s", "192.168.1.0");
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_LOCAL_PLAY_HOST=\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_CROSS_PLAY=0\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_ROOM_TAG=1\n") != NULL);
+        {
+            /* With the switch off a package built before it does not start; with it on, or with Online
+               play and Local play off, the switch keeps nothing from starting. */
+            char kept[NK_MAX_PATH + 8];
+            assert(snprintf(kept, sizeof(kept), "%s.kept", session.executable_path) < (int)sizeof(kept));
+            assert(rename(session.executable_path, kept) == 0);
+            write_file(session.executable_path, "an older runtime: it names SR_ADHOC_CROSS and SR_CHEATS_" "FILE");
+            for (int off = 0; off < 3; off++) {
+                session.config.adhoc_cross_play = off == 1;
+                session.config.online_play = off != 2;
+                session.last_error[0] = '\0';
+                assert(nk_launch_start(&session) != NK_OK);   /* the last two: it is no program */
+                assert((strstr(session.last_error, "\"Play with PSP and PPSSPP players\" is off, but this game's "
+                                                   "package was built before that switch existed") != NULL) == (off == 0));
+            }
+            assert(remove(session.executable_path) == 0 && rename(kept, session.executable_path) == 0);
+            session.config.adhoc_cross_play = false;
+            session.config.online_play = true;
+        }
+        session.config.adhoc_cross_play = true;
         snprintf(session.config.local_play_host, sizeof(session.config.local_play_host), "%s",
                  "8.8.8.8/24");                                     /* not a home network */
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
@@ -1121,6 +1202,10 @@ static void test_no_iso_child_environment(const char *test_executable,
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(strstr(observed, "SR_ADHOC_ENABLED=0\n") != NULL);
         assert(strstr(observed, "SR_LOCAL_PLAY_HOST=\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_BUILD=\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_CROSS_PLAY=\n") != NULL);
+        assert(strstr(observed, "SR_ADHOC_ROOM_TAG=0\n") != NULL);
+        session.config.adhoc_room_tag = false;
         session.config.online_play = true;
         snprintf(session.config.online_play_server, sizeof(session.config.online_play_server),
                  "%s", "socom.cc");
@@ -1133,17 +1218,59 @@ static void test_no_iso_child_environment(const char *test_executable,
            (--cheats-file) is read as written, without the choices. */
         char cheats_dir[NK_MAX_PATH + 16];
         char choices[NK_MAX_PATH];
+        char older[NK_MAX_PATH];
+        char database[NK_MAX_PATH + 32];
+        char own[NK_MAX_PATH + 48];
         char expected[NK_MAX_PATH * 2 + 64];
         char kept[NK_MAX_PATH + 8];
         assert(snprintf(cheats_dir, sizeof(cheats_dir), "%s%ccheats", per_user_root, sep) < (int)sizeof(cheats_dir));
         assert(nk_platform_mkdir_p(cheats_dir));
-        assert(nk_launch_cheat_choices_path(per_user_root, session.disc_id, choices, sizeof(choices)));
-        assert(snprintf(expected, sizeof(expected), "%s%cTEST00006.choices", cheats_dir, sep) < (int)sizeof(expected));
+        assert(snprintf(own, sizeof(own), "%s%cTEST00006.ini", cheats_dir, sep) < (int)sizeof(own));
+        assert(snprintf(database, sizeof(database), "%s%ccheat.db", cheats_dir, sep) < (int)sizeof(database));
+        assert(snprintf(older, sizeof(older), "%s%cTEST00006.choices", cheats_dir, sep) < (int)sizeof(older));
+        /* One file for each list (#5897). */
+        assert(nk_launch_cheat_choices_path(per_user_root, session.disc_id, database, choices, sizeof(choices)));
+        assert(snprintf(expected, sizeof(expected), "%s%cTEST00006.db.choices", cheats_dir, sep) <
+               (int)sizeof(expected));
         assert(strcmp(choices, expected) == 0);
-        assert(!nk_launch_cheat_choices_path("", session.disc_id, choices, sizeof(choices)) && choices[0] == '\0');
-        assert(!nk_launch_cheat_choices_path(per_user_root, session.disc_id, choices, 8u) && choices[0] == '\0');
-        assert(nk_launch_cheat_choices_path(per_user_root, session.disc_id, choices, sizeof(choices)));
+        assert(!nk_launch_cheat_choices_path("", session.disc_id, own, choices, sizeof(choices)) &&
+               choices[0] == '\0');
+        assert(!nk_launch_cheat_choices_path(per_user_root, session.disc_id, own, choices, 8u) &&
+               choices[0] == '\0');
+        assert(!nk_launch_saved_cheat_choices(per_user_root, session.disc_id, own, choices, sizeof(choices)) &&
+               choices[0] == '\0');
+        assert(nk_launch_cheat_choices_path(per_user_root, session.disc_id, own, choices, sizeof(choices)));
+        assert(snprintf(expected, sizeof(expected), "%s%cTEST00006.own.choices", cheats_dir, sep) <
+               (int)sizeof(expected));
+        assert(strcmp(choices, expected) == 0);
+        /* The game is given the choices of the list it reads. The own file has none yet, so the
+           database's are not its; the file older versions wrote for both lists is, until the
+           list has its own. */
+        assert(snprintf(kept, sizeof(kept), "%s%cTEST00006.db.choices", cheats_dir, sep) < (int)sizeof(kept));
+        write_file(database, "_S TEST-00006\n");
+        write_file(kept, "nakagawa-cheat-choices 1\n");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(snprintf(expected, sizeof(expected), "SR_CHEATS_FILE=%s\nSR_CHEATS_CHOICES=%s\n", database, kept) <
+               (int)sizeof(expected));
+        assert(strstr(observed, expected) != NULL);
+        write_file(own, "_S TEST-00006\n");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(snprintf(expected, sizeof(expected), "SR_CHEATS_FILE=%s\nSR_CHEATS_CHOICES=\n", own) <
+               (int)sizeof(expected));
+        assert(strstr(observed, expected) != NULL);
+        write_file(older, "nakagawa-cheat-choices 1\n");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(snprintf(expected, sizeof(expected), "SR_CHEATS_CHOICES=%s\n", older) < (int)sizeof(expected));
+        assert(strstr(observed, expected) != NULL);
         write_file(choices, "nakagawa-cheat-choices 1\n");
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(snprintf(expected, sizeof(expected), "SR_CHEATS_CHOICES=%s\n", choices) < (int)sizeof(expected));
+        assert(strstr(observed, expected) != NULL);
+        assert(remove(own) == 0);
+        run_probe(&session, report_path, observed, sizeof(observed));
+        assert(snprintf(expected, sizeof(expected), "SR_CHEATS_CHOICES=%s\n", kept) < (int)sizeof(expected));
+        assert(strstr(observed, expected) != NULL);
+        assert(remove(database) == 0 && remove(kept) == 0 && remove(older) == 0);
         run_probe(&session, report_path, observed, sizeof(observed));
         assert(snprintf(expected, sizeof(expected), "SR_CHEATS_CHOICES=%s\n", choices) < (int)sizeof(expected));
         assert(strstr(observed, expected) != NULL);
@@ -1228,6 +1355,7 @@ static void test_no_iso_child_environment(const char *test_executable,
     session.config.online_play_server[0] = '\0';
     session.config.developer_mode = false;
     session.config.reduce_motion = NK_REDUCE_MOTION_SYSTEM;
+    session.config.render_scale_not_kept = false;
     /* The acceptance checkpoint is evidence: an Enhanced or Ace line refuses to launch it. */
     session.config.headless_accept_presented_frames = 3u;
     assert(nk_launch_start(&session) != NK_OK);
@@ -1916,6 +2044,9 @@ static void test_no_iso_child_environment(const char *test_executable,
     free(old_adhoc_off);
     restore_environment_value("SR_ADHOC_OFF_FILE", old_adhoc_off_file, had_adhoc_off_file);
     restore_environment_value("SR_LOCAL_PLAY_HOST", old_local_play_host, had_local_play_host);
+    restore_environment_value("SR_ADHOC_BUILD", old_adhoc_build, had_adhoc_build);
+    restore_environment_value("SR_ADHOC_CROSS_PLAY", old_cross_play, had_cross_play);
+    restore_environment_value("SR_ADHOC_ROOM_TAG", old_room_tag, had_room_tag);
     free(old_adhoc_off_file);
     restore_environment_value("SR_CHEATS", old_cheats, had_cheats);
     restore_environment_value("SR_CHEATS_FILE", old_cheats_file, had_cheats_file);

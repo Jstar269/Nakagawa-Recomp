@@ -164,6 +164,8 @@ typedef enum {
                                            the op (PlayerUiDiscVerifyOp) */
     PLAYER_UI_ACTION_CHOOSE_ANDROID_FILE, /* an Android game's page: Choose exported file (#4212);
                                              .title_index is the game */
+    PLAYER_UI_ACTION_PLAY_ONLINE,       /* the title page's Play online (#5842);
+                                           .title_index is the game */
     PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE, /* an Android game's page: Replace and play
                                                  (#4498); .title_index is the game */
     PLAYER_UI_ACTION_OPEN_SAVES,        /* the title page's Saves (#1883) */
@@ -246,7 +248,8 @@ typedef enum {
     PLAYER_UI_ANDROID_OP_BUILD,          /* build for the APK chosen (also Build again) */
     PLAYER_UI_ANDROID_OP_STOP,           /* stop the build for Android */
     PLAYER_UI_ANDROID_OP_OPEN_FOLDER,    /* show the export's folder */
-    PLAYER_UI_ANDROID_OP_CHECK_AGAIN     /* the NDK screen: look for the NDK and build again */
+    PLAYER_UI_ANDROID_OP_CHECK_AGAIN,    /* the NDK screen: look for the NDK and build again */
+    PLAYER_UI_ANDROID_OP_MORE            /* the result card: show or hide the export's folder */
 } PlayerUiAndroidOp;
 
 /* What a nickname editor control asks for (PLAYER_UI_ACTION_NICKNAME, #2197). */
@@ -560,7 +563,7 @@ typedef enum {
     PLAYER_UI_WIZARD_ACCEPT_FONTS,       /* confirm the fonts step and continue */
     PLAYER_UI_WIZARD_CYCLE_RESOLUTION,
     PLAYER_UI_WIZARD_IMPORT_FONTS,       /* open the font folder picker */
-    PLAYER_UI_WIZARD_REMOVE_FONTS,
+    PLAYER_UI_WIZARD_REMOVE_FONTS,       /* ask, as Settings > PSP fonts does */
     PLAYER_UI_WIZARD_FINISH,             /* save to the library, and launch when ready */
     PLAYER_UI_WIZARD_GO_TO_LIBRARY,
     PLAYER_UI_WIZARD_TOGGLE_DEVELOPER,
@@ -637,6 +640,7 @@ typedef struct {
     const char *font_message;
     PlayerUiNoteKind font_message_kind;
     const char *font_summary;       /* how many of the PSP fonts are the user's own */
+    bool font_imports_present;      /* there is an imported font to remove */
     bool fonts_all_own;
     /* Ready */
     bool runtime_ready;
@@ -725,9 +729,11 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS,
     PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE,
     PLAYER_UI_SETTINGS_PAGE_FONTS,
+    PLAYER_UI_SETTINGS_PAGE_REMOVE_FONTS, /* the question, over PSP fonts or the wizard (#5592) */
     PLAYER_UI_SETTINGS_PAGE_UPDATES,      /* VIEW_UPDATES: check for updates */
     PLAYER_UI_SETTINGS_PAGE_FACTORY_RESET, /* VIEW_CONFIRM_FACTORY_RESET */
     PLAYER_UI_SETTINGS_PAGE_ACCESSIBILITY, /* VIEW_ACCESSIBILITY_SETTINGS */
+    PLAYER_UI_SETTINGS_PAGE_PERFORMANCE,   /* VIEW_SETTINGS with PlayerApp.performance_page */
     PLAYER_UI_SETTINGS_PAGE_ACE,           /* VIEW_ACE_SETTINGS */
     PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT, /* VIEW_PROBLEM_REPORT */
     PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD,   /* VIEW_ONLINE_PLAY_CARD: the consent card */
@@ -736,6 +742,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN, /* VIEW_ACHIEVEMENTS_SIGN_IN */
     PLAYER_UI_SETTINGS_PAGE_CHEAT_DB,
     PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM,
+    PLAYER_UI_SETTINGS_PAGE_ONLINE_CHECK,  /* VIEW_ONLINE_CHECK: Check online features (#4759) */
     PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC
 } PlayerUiSettingsPage;
 
@@ -746,6 +753,22 @@ typedef enum {
     PLAYER_UI_LICENSE_DOC_CREDITS,
     PLAYER_UI_LICENSE_DOC_COUNT
 } PlayerUiLicenseDoc;
+
+/* One line of Check online features (#4759): "name: text" in its tone's colour, and a failure's
+   code small under it. */
+#define PLAYER_UI_ONLINE_CHECK_LINES 6u
+typedef enum {
+    PLAYER_UI_ONLINE_CHECK_QUIET = 0,
+    PLAYER_UI_ONLINE_CHECK_PLAIN,
+    PLAYER_UI_ONLINE_CHECK_GOOD,
+    PLAYER_UI_ONLINE_CHECK_BAD
+} PlayerUiOnlineCheckTone;
+typedef struct {
+    const char *name;
+    const char *text;
+    const char *detail;
+    PlayerUiOnlineCheckTone tone;
+} PlayerUiOnlineCheckLine;
 
 /* What a Settings control asks for (PLAYER_UI_ACTION_SETTINGS). main.c runs the
    player_state handler for each. */
@@ -767,6 +790,7 @@ typedef enum {
     PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS,
     PLAYER_UI_SETTINGS_DONE,              /* save, back to the library */
     PLAYER_UI_SETTINGS_BACK,              /* a Settings page, back to the main page */
+    PLAYER_UI_SETTINGS_TOGGLE_GO_OFFLINE, /* Settings > Online and developer (#4959) */
     PLAYER_UI_SETTINGS_TOGGLE_NEWS,
     PLAYER_UI_SETTINGS_TOGGLE_REPORTS,
     PLAYER_UI_SETTINGS_TOGGLE_DEVELOPER,
@@ -781,7 +805,9 @@ typedef enum {
     PLAYER_UI_SETTINGS_IMPORT_FONTS,       /* the folder picker, then the import */
     PLAYER_UI_SETTINGS_IMPORT_DISC_FONTS,  /* read the selected added disc's updater */
     PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS,
-    PLAYER_UI_SETTINGS_REMOVE_FONTS,       /* remove the imported fonts */
+    PLAYER_UI_SETTINGS_REMOVE_FONTS,       /* ask whether to remove the imported fonts (#5592) */
+    PLAYER_UI_SETTINGS_KEEP_FONTS,         /* that question's Cancel */
+    PLAYER_UI_SETTINGS_CONFIRM_REMOVE_FONTS, /* its Remove fonts */
     PLAYER_UI_SETTINGS_CHECK_UPDATES,      /* open Updates and ask GitHub now */
     PLAYER_UI_SETTINGS_OPEN_UPDATES,       /* open Updates as it is (the library notice) */
     PLAYER_UI_SETTINGS_TOGGLE_UPDATE_AT_START,
@@ -794,6 +820,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_FACTORY_RESET,      /* move the user data aside and start afresh */
     PLAYER_UI_SETTINGS_PSP_FONTS,          /* find a connected PSP's fonts and import them */
     PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY,
+    PLAYER_UI_SETTINGS_OPEN_PERFORMANCE,     /* Settings > Performance mode (#5339) */
+    PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE,
     PLAYER_UI_SETTINGS_CYCLE_INTERFACE_SIZE, /* Automatic, 100, 125, 150, 200% */
     PLAYER_UI_SETTINGS_CYCLE_HIGH_CONTRAST,  /* Automatic, On, Off */
     PLAYER_UI_SETTINGS_CYCLE_TEXT_SIZE,      /* Standard, Large, Larger (100, 125, 150%) */
@@ -833,6 +861,9 @@ typedef enum {
     PLAYER_UI_SETTINGS_FETCH_CHEAT_DB_SOURCES,
     PLAYER_UI_SETTINGS_CHOOSE_CHEAT_DB_FILE,
     PLAYER_UI_SETTINGS_CONFIRM_CHEAT_DB,
+    PLAYER_UI_SETTINGS_OPEN_ONLINE_CHECK,    /* Check online features (#4759): its page */
+    PLAYER_UI_SETTINGS_START_ONLINE_CHECK,
+    PLAYER_UI_SETTINGS_CANCEL_ONLINE_CHECK,
     PLAYER_UI_SETTINGS_TOGGLE_LAUNCHER_MUSIC, /* launcher background music (#2207) */
     PLAYER_UI_SETTINGS_MUSIC_VOLUME_DOWN,
     PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP,
@@ -863,7 +894,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_OPEN_NEWS_LINK,           /* choice_index names the item */
     PLAYER_UI_SETTINGS_OPEN_DOC_LICENSE,         /* notices: open bundled LICENSE in-app (#4642) */
     PLAYER_UI_SETTINGS_OPEN_DOC_NOTICE,          /* notices: open bundled NOTICE.md in-app */
-    PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS          /* notices: open bundled CREDITS.md in-app */
+    PLAYER_UI_SETTINGS_OPEN_DOC_CREDITS,         /* notices: open bundled CREDITS.md in-app */
+    PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY         /* Play with PSP and PPSSPP players (#4952) */
 } PlayerUiSettingsOp;
 
 /* Settings > Enhanced: every PlayerEnhancedPart belongs to one visual group. The macro is the
@@ -979,6 +1011,13 @@ typedef struct {
     int save_backup_keep;
     bool game_music;          /* Game page music: the open page's own clip */
     bool launcher_fullscreen;
+    /* Performance mode (#5339): whether it is on, so a row whose choice it holds says so, and
+       what its page lists: the names of the Enhanced parts it turns off, by what that saves. */
+    bool performance_mode;
+    bool resolution_native;   /* Resolution is 1x: Performance mode holds nothing there */
+    const char *performance_gpu;
+    const char *performance_gpu_memory;
+    const char *performance_cpu;
     /* Accessibility (VIEW_ACCESSIBILITY_SETTINGS): each setting's word, whether it
        is in effect, and what Automatic follows now */
     const char *interface_size;         /* "Automatic" or "125%" */
@@ -1019,8 +1058,10 @@ typedef struct {
     bool texpack_chosen;
     const char *texpack_value;      /* "HD pack · 1,204 textures", "None" */
     const char *texpack_sentence;
-    /* A title's page only: its Render scale row's value ("Library (2x)", "3x"), or NULL for no row. */
+    /* A title's page only: its Render scale row's value ("Library (2x)", "3x", "3x (held)"), or NULL for
+       no row, and why it is held, or NULL. */
     const char *render_scale_value;
+    const char *render_scale_note;
     const char *controller_line;    /* "Keyboard ready" or the pad's name */
     const char *saves_folder;
     const char *notice;             /* a settings notice (a failed save), or NULL */
@@ -1056,6 +1097,9 @@ typedef struct {
     /* Opt-in cover art (#2632): off by default, plus formatted cache size shown
        under Settings > Build tools and cache. */
     bool download_cover_art;
+    /* The build can download covers (#5663); without it the row shows only while stored On, so it
+       can be turned off, as Show news does. */
+    bool cover_art_available;
     const char *shared_cache_size;
     const char *tools_size;
     const char *cover_art_cache_size;
@@ -1073,6 +1117,9 @@ typedef struct {
     bool cheat_db_download_available;
     bool cheat_db_busy;
     bool cheat_db_fetching_sources;
+    /* Check online features (#4759): one line per feature, unused ones with a NULL name. */
+    PlayerUiOnlineCheckLine online_check[PLAYER_UI_ONLINE_CHECK_LINES];
+    bool online_check_running;
     const char *current_version;    /* "0.1.0" */
     const char *update_version;     /* "0.1.1", once checked */
     bool update_prerelease;
@@ -1106,6 +1153,10 @@ typedef struct {
     const char *report_command;     /* what to run by hand without Python */
     const char *report_message;     /* why it failed */
     /* Online and developer options */
+    /* Go offline (#4959), on every page: nothing that would connect can be chosen. The text is
+       what became of a game that ran online, or NULL. */
+    bool go_offline;
+    const char *go_offline_game;
     bool online_news;
     /* The build can fetch the news (#5061); without it the Show news row shows only while stored
        On, so it can be turned off, as the Discord status row does. */
@@ -1118,13 +1169,18 @@ typedef struct {
     const char *online_play_server;       /* current host[:port] */
     const char *online_play_server_label; /* the picker's name for it, or NULL: no list names it */
     const char *online_play_status;       /* what is in effect, or the last change's notice */
+    const char *online_play_blocked;      /* what the host refuses it (#5103), or NULL */
     const char *online_play_console_id;   /* "a4:a1:b2:c3:d4:e5", or why there is none */
     bool online_play_console_id_shown;    /* the line above is an ID */
     bool online_play_console_id_locked;   /* a game runs: New console ID waits */
     const char *online_play_console_note; /* the last New console ID's result, or NULL */
     const char *online_play_port_offset;  /* "10000" */
+    bool cross_play;                      /* Play with PSP and PPSSPP players (#4952) */
+    bool cross_play_waits;                /* a game runs: a change counts from the next one */
+    bool local_play_card_already_on;      /* on for that address by an answer to an older card */
     /* The card: the exact server it names and the nickname it sends. */
     const char *online_play_card_server;
+    bool online_play_card_already_on;     /* on for that server by an answer to an older card */
     /* What the card's server reads as (nk_adhoc_relay_parse_server): the host and the two
        ports a game connects to; "" and 0 where it does not parse. */
     const char *online_play_card_host;
@@ -1153,6 +1209,7 @@ typedef struct {
     /* Bundled project licence documents present on disk (LICENSE, NOTICE.md, CREDITS.md),
        and the open document's lines when page == PLAYER_UI_SETTINGS_PAGE_LICENSE_DOC (#4642). */
     bool bundled_license_docs[PLAYER_UI_LICENSE_DOC_COUNT];
+    bool notices_from_about;    /* Back leaves the notices for About, not Settings */
     PlayerUiLicenseDoc license_doc_kind;
     const char *const *license_doc_lines;
     size_t license_doc_line_count;
@@ -1166,6 +1223,7 @@ typedef struct {
     const char *reset_folders[PLAYER_UI_RESET_FOLDERS];
     size_t reset_folder_count;
     int font_own_count;
+    bool font_imports_present;      /* there is an imported font to remove */
     const char *font_disc_title;    /* the selected added disc, or NULL */
     bool font_details;
     /* The display the launcher is on, in Hz; 0 when unknown (no advisory then) */
@@ -1385,6 +1443,7 @@ typedef struct {
     bool asking_cancel;
     /* Installed tools were found incomplete: the card offers to download them again. */
     bool repair;
+    bool go_offline;            /* the card says so and Download is off (#4959) */
     const PlayerUiPrereqItem *items;
     size_t item_count;
     unsigned long long total_bytes;
@@ -1466,12 +1525,19 @@ typedef struct {
     const char *render_notice_heading;
     const char *render_notice_text;
     /* Local play (#4085): while this title's running game hosts the room, the sentence that
-       says so and names the address the others join; with local_play_warning, on any title's page,
-       the sentence that this device no longer has the address it hosts at (#5662); NULL otherwise. */
+       says so and names the address the others join, or, blocked, what keeps them out (#5103);
+       with local_play_warning, on any title's page, the sentence that this device no longer has
+       the address it hosts at (#5662); NULL otherwise. */
     const char *local_play_line;
+    bool local_play_line_blocked;
     /* How many people play this game on the selected server (#5842); 0 shows no line. */
     unsigned online_players;
     bool local_play_warning;
+    /* Play online (#5842), for a game with ad hoc play while nothing runs or builds it: the
+       button and the line that says what it does, or that it builds the original game first. */
+    bool play_online;
+    bool play_online_builds;
+    bool play_online_offline;   /* Go offline is on (#4959): the line says so, the button is off */
     /* The font note (player_app_font_note): in Authentic, the sentence that the game's text uses
        stand-in fonts, with Get fonts from my PSP and Hide; NULL hides it. */
     const char *font_note_text;
@@ -1501,6 +1567,7 @@ typedef struct {
     const char *data_root_line; /* which data folder is in use (#1850), or NULL / "" */
     bool love_all;              /* the classic cheat code was found: About offers Love All */
     bool news_on;
+    bool go_offline;            /* the news card says so and Refresh is off (#4959) */
     NkNewsState news_state;
     const NkNewsFeed *news_feed;
     const char *news_error;
@@ -1591,6 +1658,7 @@ enum {
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
     PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
     PLAYER_UI_ID_TITLE_ANDROID_FILE = 0x2025u,      /* Choose exported file (#4212) */
+    PLAYER_UI_ID_TITLE_PLAY_ONLINE = 0x2031u,       /* Play online (#5842) */
     PLAYER_UI_ID_TITLE_INBOX_REPLACE = 0x2030u,     /* the inbox notice's Replace and play (#4498) */
     PLAYER_UI_ID_ANDROID_CHOOSE = 0x4481u,
     PLAYER_UI_ID_ANDROID_BUILD = 0x4482u,
@@ -1598,6 +1666,7 @@ enum {
     PLAYER_UI_ID_ANDROID_STOP = 0x4484u,
     PLAYER_UI_ID_ANDROID_OPEN_FOLDER = 0x4485u,
     PLAYER_UI_ID_ANDROID_CHECK_AGAIN = 0x4486u,
+    PLAYER_UI_ID_ANDROID_MORE = 0x4487u,            /* Show more: the export's folder */
     PLAYER_UI_ID_TITLE_CHEATS = 0x2023u,            /* Cheats (#2639) */
     PLAYER_UI_ID_CHEATS_SWITCH = 0x4461u,           /* the panel's Cheats: On / Off */
     PLAYER_UI_ID_CHEATS_BACK = 0x4462u,
@@ -1642,7 +1711,7 @@ enum {
     PLAYER_UI_ID_SETTINGS_DEVELOPER_LOG = 0x4516u,
     PLAYER_UI_ID_SETTINGS_BACK = 0x4517u,
     PLAYER_UI_ID_SETTINGS_LICENSE_TEXTS = 0x4518u,
-    PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE = 0x4519u,
+    PLAYER_UI_ID_SETTINGS_CONFIRM_REMOVE = 0x4519u,  /* the build tools' and the fonts' */
     PLAYER_UI_ID_SETTINGS_BUILD_CACHE = 0x451Au,
     PLAYER_UI_ID_SETTINGS_SHARE_LIBRARIES = 0x451Bu,
     PLAYER_UI_ID_SETTINGS_CLEAR_LIBRARIES = 0x451Cu,
@@ -1736,6 +1805,7 @@ enum {
     PLAYER_UI_ID_CHEAT_DB_DOWNLOAD = 0x45B7u,
     PLAYER_UI_ID_CHEAT_DB_IMPORT = 0x45B8u,
     PLAYER_UI_ID_CHEAT_DB_CONFIRM = 0x45B9u,
+    PLAYER_UI_ID_SETTINGS_HELP = 0x45C8u,             /* the row's sentence above the prompts; not focusable */
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_DOWN = 0x45BAu,
     PLAYER_UI_ID_SETTINGS_SAVE_BACKUPS_UP = 0x45BBu,
     PLAYER_UI_ID_SETTINGS_IMPORT_DISC_FONTS = 0x45BCu,
@@ -1743,6 +1813,12 @@ enum {
     PLAYER_UI_ID_SETTINGS_DOC_LICENSE = 0x45BEu,      /* notices: open bundled LICENSE (#4642) */
     PLAYER_UI_ID_SETTINGS_DOC_NOTICE = 0x45BFu,       /* notices: open bundled NOTICE.md */
     PLAYER_UI_ID_SETTINGS_DOC_CREDITS = 0x45C1u,      /* notices: open bundled CREDITS.md */
+    PLAYER_UI_ID_SETTINGS_ONLINE_CHECK = 0x45C2u,     /* Online and developer: the last row */
+    PLAYER_UI_ID_ONLINE_CHECK_START = 0x45C3u,        /* its page: CHECK NOW, or CANCEL */
+    PLAYER_UI_ID_SETTINGS_CROSS_PLAY = 0x45C4u,       /* Settings > Online: Play with PSP and PPSSPP players */
+    PLAYER_UI_ID_SETTINGS_GO_OFFLINE = 0x45E4u,       /* Settings > Online: Go offline (#4959) */
+    PLAYER_UI_ID_SETTINGS_PERFORMANCE = 0x45E2u,      /* Settings: opens Performance mode */
+    PLAYER_UI_ID_SETTINGS_PERFORMANCE_TOGGLE = 0x45E3u, /* that page's switch */
     PLAYER_UI_ID_CONTROLLER_BUTTON_BASE = 0x4600u,   /* + the control, 0-18 */
     PLAYER_UI_ID_CONTROLLER_DEADZONE_DOWN = 0x4621u,
     PLAYER_UI_ID_CONTROLLER_DEADZONE_UP = 0x4622u,
@@ -2064,8 +2140,8 @@ PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model)
 
 /* Build for Android (#3956, Experimental): what it makes and that nothing is sent, the
    Nakagawa APK chosen (Choose APK), Build and Back; while it builds, what it is doing and
-   Stop build; once built, the export's folder, how to get it onto the phone and Open
-   folder; a failure in words, with the build's log. Without the NDK the dialog is one
+   Stop build; once built, Open folder, the three steps onto the phone and, behind Show
+   more, the export's folder; a failure in words, with the build's log. Without the NDK the dialog is one
    screen saying how to install it, with Check again and Back. */
 typedef enum {
     PLAYER_UI_ANDROID_CHOOSE = 0,   /* nothing built yet: choose the APK, then Build */
@@ -2084,6 +2160,7 @@ typedef struct {
     unsigned parts_done;        /* BUILDING: compile parts, when parts_total is not 0 */
     unsigned parts_total;
     const char *folder;         /* READY: the export's folder */
+    bool more;                  /* READY: the folder shows (Show more) */
     const char *problem;        /* FAILED: what the build said */
     const char *log_path;       /* FAILED: the build's log, or NULL */
     const char *blocked;        /* why Build can't start now, or NULL */

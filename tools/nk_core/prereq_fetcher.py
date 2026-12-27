@@ -242,6 +242,20 @@ def _install_write_error(error: OSError) -> PrerequisiteFetchError:
     )
 
 
+def _refuse_when_offline() -> None:
+    """The launcher's Go offline (#4959): its file is there, as nk_offline() looks for it in the games."""
+    name = os.environ.get("SR_OFFLINE_FILE", "")
+    if not name:
+        return
+    try:
+        os.lstat(name)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except (OSError, ValueError):
+        pass
+    raise PrerequisiteFetchError("OFFLINE_OR_NETWORK_ERROR: Go offline is on")
+
+
 def _check_download_cancel(cancelled: CancelCheck | None) -> None:
     if cancelled and cancelled():
         raise PrerequisiteFetchError("INSTALL_CANCELLED: download cancelled by the user.")
@@ -274,10 +288,17 @@ def _response_blocks(opener, request, cancelled: CancelCheck | None) -> Generato
 
     def transfer() -> None:
         try:
+            # Go offline (#4959) is asked before the connection and before every read, so no more
+            # is read once it is on.
+            _refuse_when_offline()
             with opener.open(request, timeout=30) as response:
                 if not hand_over("data", response.headers):
                     return
-                while block := response.read(CHUNK_SIZE):
+                while True:
+                    _refuse_when_offline()
+                    block = response.read(CHUNK_SIZE)
+                    if not block:
+                        break
                     if not hand_over("data", block):
                         return
             hand_over("end", None)
@@ -288,6 +309,7 @@ def _response_blocks(opener, request, cancelled: CancelCheck | None) -> Generato
     try:
         while True:
             _check_download_cancel(cancelled)
+            _refuse_when_offline()  # a read that waits ends for the caller too
             try:
                 kind, value = ready.get(timeout=CANCEL_POLL_SECONDS)
             except queue.Empty:
@@ -329,6 +351,8 @@ def download_verified_item(
                 progress(item["id"], expected_size, expected_size)
             return destination
         destination.unlink()
+
+    _refuse_when_offline()
 
     from http.client import HTTPException
     from urllib.error import HTTPError, URLError

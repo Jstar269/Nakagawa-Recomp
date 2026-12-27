@@ -61,6 +61,8 @@
 #define TITLE_ID_LOCAL_PLAY TITLE_ID(0x000075u) /* Local play: this game hosts the room */
 #define TITLE_ID_WONT_BOOT_BUILD TITLE_ID(0x000076u)
 #define TITLE_ID_PLAYERS TITLE_ID(0x000077u) /* how many people play this game online */
+#define TITLE_ID_PLAY_ONLINE TITLE_ID(0x0000B7u) /* Play online with the line under it */
+#define TITLE_ID_PLAY_ONLINE_TEXT TITLE_ID(0x0000A9u)
 #define TITLE_ID_FONT_NOTE TITLE_ID(0x000078u)
 #define TITLE_ID_FONT_EYEBROW TITLE_ID(0x000079u)
 #define TITLE_ID_FONT_TEXT TITLE_ID(0x00007Au)
@@ -903,6 +905,10 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                     result = action(PLAYER_UI_ACTION_HIDE_RENDER_NOTICE, model->title_index,
                                     PLAYER_UI_PRIMARY_NONE);
                 }
+                /* The fonts' note can be on the page too, with a Hide of its own: a screen reader
+                   says which one this is. */
+                nk_ui_access_add(ui, PLAYER_UI_ID_TITLE_RENDER_NOTICE_HIDE,
+                                 NK_UI_STR(TITLE_PICTURE_HEADING));
                 nk_ui_end_container(ui);
             }
             /* One card in the font note's place, with PLAY still the default. */
@@ -940,11 +946,13 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 nk_ui_end_container(ui);
             }
             /* Local play (#4085): while this game hosts the room, the page says so and names the
-               address the others join, in the brand blue; it is a fact, not a control. That this
-               device can't host at its address any more is a warning (#5662). */
+               address the others join, in the brand blue; it is a fact, not a control. What keeps
+               the others out has the warning colour, as on the Online play page, and so has the
+               sentence that this device can't host at its address any more (#5662). */
             if (model->local_play_line != NULL && model->local_play_line[0] != '\0') {
                 nk_ui_text_role(ui, TITLE_ID_LOCAL_PLAY, model->local_play_line, NK_UI_TYPE_BODY_S,
-                                model->local_play_warning ? theme->warning : theme->accent_dark);
+                                model->local_play_warning || model->local_play_line_blocked
+                                    ? theme->warning : theme->accent_dark);
             }
             /* How many people play this game online now (#5842). */
             if (model->online_players > 0u) {
@@ -962,7 +970,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                                 NK_UI_TYPE_BODY_S, theme->warning);
             }
             /* One action row on the column's left edge, every button the same
-               52 px height; the focus ring may spill into the column gap. */
+               52 px height but the quieter Build for Android; the focus ring may spill into the column gap. */
             row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
             row.align_y = NK_UI_ALIGN_CENTER;
             row.padding_top = NK_UI_SPACE_2;
@@ -1058,7 +1066,43 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         result = action(PLAYER_UI_ACTION_BACK, model->title_index,
                                         PLAYER_UI_PRIMARY_NONE);
                     }
+                    /* Build for Android (#3956), which opens its own dialog: the other build this
+                       page offers, so it stands with the first, last in the row and smaller, where
+                       it shows without scrolling (#4915). */
+                    if (title->can_build_for_android) {
+                        const char *android = NK_UI_STR(TITLE_BUILD_FOR_ANDROID);
+                        nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, android,
+                                                                      NK_UI_BUTTON_NOT_DEFAULT));
+                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID, android,
+                                         NK_UI_BUTTON_NOT_DEFAULT)) {
+                            result = action(PLAYER_UI_ACTION_BUILD_FOR_ANDROID, model->title_index,
+                                            PLAYER_UI_PRIMARY_NONE);
+                        }
+                    }
                     nk_ui_flow_end(ui, &flow);
+                }
+            }
+            /* Play online (#5842) under PLAY's row, whose first button is the default: Down reaches
+               it, and focus on it shows its line too. */
+            if (model->play_online) {
+                NkUiLayout online = layout_make(NK_UI_LAYOUT_COLUMN, sizing_grow(), sizing_fit(),
+                                                NK_UI_SPACE_2);
+                if (nk_ui_begin_container(ui, TITLE_ID_PLAY_ONLINE, &online, NULL)) {
+                    if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_PLAY_ONLINE,
+                                     NK_UI_STR(TITLE_PLAY_ONLINE),
+                                     NK_UI_BUTTON_LARGE |
+                                         (model->play_online_offline ? NK_UI_BUTTON_DISABLED : 0u))) {
+                        result = action(PLAYER_UI_ACTION_PLAY_ONLINE, model->title_index,
+                                        PLAYER_UI_PRIMARY_NONE);
+                    }
+                    nk_ui_focus_shows(ui, PLAYER_UI_ID_TITLE_PLAY_ONLINE, TITLE_ID_PLAY_ONLINE);
+                    nk_ui_text_role(ui, TITLE_ID_PLAY_ONLINE_TEXT,
+                                    model->play_online_offline ? NK_UI_STR(SHARED_OFFLINE_REASON)
+                                    : model->play_online_builds
+                                        ? NK_UI_STR(TITLE_PLAY_ONLINE_BUILD_DETAIL)
+                                        : NK_UI_STR(TITLE_PLAY_ONLINE_DETAIL),
+                                    NK_UI_TYPE_BODY_S, theme->muted);
+                    nk_ui_end_container(ui);
                 }
             }
             /* Nothing is known about this game (#4320): no What to expect card, and one plain
@@ -1238,6 +1282,8 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                             result = action(PLAYER_UI_ACTION_HIDE_FONT_NOTE, model->title_index,
                                             PLAYER_UI_PRIMARY_NONE);
                         }
+                        nk_ui_access_add(ui, PLAYER_UI_ID_TITLE_FONT_NOTE_HIDE,
+                                         NK_UI_STR(TITLE_FONTS_HEADING));
                         nk_ui_flow_end(ui, &flow);
                         /* Nothing sits to the right of Hide, so by position Right went wherever
                            the widths of the buttons around it put it (#5122). Right from Hide
@@ -1411,8 +1457,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                 }
                 nk_ui_end_container(ui);
             }
-            /* Add to Steam (#2152) and Build for Android (#3956), which open their own
-               dialogs; Report a
+            /* Add to Steam (#2152), which opens its own dialog; Report a
                problem, a link the user's browser opens; and Remove from library
                (#1304), apart from the play actions: it deletes what Nakagawa
                built, so it asks first. A larger text size wraps the row. Add to Steam
@@ -1420,7 +1465,7 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                where its dialog could only say it is unavailable. */
             bool can_report = title->disc_id != NULL && title->disc_id[0] != '\0';
             bool offer_steam = title->can_add_to_steam && nk_steam_host_supported(model->host);
-            if (can_report || title->can_remove || offer_steam || title->can_build_for_android) {
+            if (can_report || title->can_remove || offer_steam) {
                 NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                              NK_UI_SPACE_3);
                 NkUiFlowRow flow;
@@ -1430,16 +1475,6 @@ PlayerUiAction player_ui_screen_title(NkUi *ui,
                         nk_ui_flow_item(ui, &flow, nk_ui_button_width(ui, NK_UI_STR(TITLE_ADD_TO_STEAM), 0u));
                         if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_STEAM, NK_UI_STR(TITLE_ADD_TO_STEAM), 0u)) {
                             result = action(PLAYER_UI_ACTION_ADD_TO_STEAM, model->title_index,
-                                            PLAYER_UI_PRIMARY_NONE);
-                        }
-                    }
-                    if (title->can_build_for_android) {
-                        /* Build for Android (#3956), which opens its own dialog. */
-                        nk_ui_flow_item(ui, &flow,
-                                        nk_ui_button_width(ui, NK_UI_STR(TITLE_BUILD_FOR_ANDROID), 0u));
-                        if (nk_ui_button(ui, PLAYER_UI_ID_TITLE_ANDROID,
-                                         NK_UI_STR(TITLE_BUILD_FOR_ANDROID), 0u)) {
-                            result = action(PLAYER_UI_ACTION_BUILD_FOR_ANDROID, model->title_index,
                                             PLAYER_UI_PRIMARY_NONE);
                         }
                     }

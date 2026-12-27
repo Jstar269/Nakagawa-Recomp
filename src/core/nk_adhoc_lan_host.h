@@ -31,6 +31,11 @@
  *     connect nobody accepts, and a peer that does not read what it is sent, all time out;
  *   - the host never connects out, opens no file, and takes no address, port or path from a
  *     packet: the only addresses it uses are its own and those of the peers it accepted.
+ * A room is the game's ID and the group name the game chose. Two players in one whose games cannot
+ * play together (nk_room_tag_compare, nk_adhoc_relay.h; #4952) are not shown to each other: the member
+ * hears nothing, and the joiner's own client hides the member and says why. A PSP, PPSSPP or an older
+ * Nakagawa sends no tag and is seen by everybody. The host does not know who plays only with
+ * matching tags ("Play with PSP and PPSSPP players" off); that player's own client sees to it.
  * Identity is a claim, not authentication: a data connection belongs to the logged-in player whose
  * source address and MAC it names, a duplicate MAC (its first byte aside) is refused at login, and
  * nicknames with a control character are refused. Traffic is plain TCP: anyone on the same network
@@ -58,6 +63,10 @@ extern "C" {
 #define NK_LAN_HOST_MAX_DATA_PER_PLAYER 40u /* data connections one player may hold */
 #define NK_LAN_HOST_MAX_UNBOUND_PER_ADDR 8u /* data connections from one address not yet a player's */
 #define NK_LAN_HOST_MAX_PTP_PENDING 16u    /* PTP connects waiting on one listener */
+#define NK_LAN_HOST_MAX_PTP_EARLY 8u       /* PTP connects of one player waiting for a listener */
+/* How long a PTP connect waits for the other game to listen before it is refused (#5895). A choice,
+ * not a measurement: how long a PSP tries is not known. */
+#define NK_LAN_HOST_PTP_EARLY_MS 300u
 #define NK_LAN_HOST_LOBBY_TX_CAP (16u * 1024u)  /* bytes queued to one lobby connection */
 #define NK_LAN_HOST_DATA_TX_CAP (128u * 1024u)  /* bytes queued to one data connection */
 /* What one nk_lan_host_pump relays, across every data connection: PDP datagrams and PTP blocks,
@@ -116,6 +125,7 @@ typedef struct NkLanHostStats {
     uint32_t closed_slow;         /* did not read what it was sent */
     uint32_t closed_handshake;    /* did not log in, open or bind in time */
     uint32_t closed_idle;         /* a logged-in player fell silent */
+    uint32_t joins_hidden;        /* a joiner and a member whose games have different builds */
     uint32_t pdp_delivered;
     uint32_t pdp_no_receiver;     /* no socket of the same game at that MAC and port */
     uint32_t pdp_dropped_full;    /* the receiver's queue was full: dropped, as UDP does */
@@ -131,7 +141,9 @@ typedef struct NkLanHost NkLanHost;
 /* Starts serving. Returns NULL, with a reason in err (if not NULL), when the configuration is
  * refused (no socket is opened then) or a port cannot be bound. */
 NkLanHost *nk_lan_host_start(const NkLanHostConfig *cfg, char *err, size_t err_cap);
-/* Closes every connection and both listeners, then frees the host. NULL is ignored. */
+/* Relays what the players have sent, sends what is queued, closes every connection and both
+ * listeners, then frees the host (#5894). It returns at once when nobody is connected, and waits at
+ * most about 250 ms in all for the others to close. NULL is ignored. */
 void nk_lan_host_stop(NkLanHost *host);
 /* Accepts, reads, relays, times out and writes, without blocking. */
 void nk_lan_host_pump(NkLanHost *host);

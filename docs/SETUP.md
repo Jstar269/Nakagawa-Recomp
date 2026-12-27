@@ -98,7 +98,8 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
 - **Render scale while you play.** In an Enhanced or Ace game on the Vulkan renderer, pause and open **Settings**:
   **Render scale** changes the internal resolution, 1x to 4x, with no restart. You see it when you resume: the paused
   picture stays as it was. The game keeps the scale you picked: it starts with it next time, and its Enhanced options
-  page shows it as **Render scale**, where **Library** goes back to the Resolution row's or the graphics preset's. If
+  page shows it as **Render scale**, where **Library** goes back to the Resolution row's or the graphics preset's. With
+  **Performance mode** on, a game starts at 1x and a scale you pick while you play lasts until you close the game. If
   the graphics card cannot make the larger pictures, the scale stays as it was and the row says to try a lower one. An
   Authentic game has no such row
   ([the rules](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)).
@@ -507,7 +508,7 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 | `data/` | the library, built games and their build cache, expanded or converted discs and decrypted files (`discs\<DISC_ID>`, `titles\<DISC_ID>`), imported fonts, downloaded build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside instead of deleting them. |
 | `cache/` | the platform cache folder | Close the player and delete the folder |
 | `saves/` | the shared `Memory Stick`, the older per-game folders, `Kept copies` and the layout record ([what each is](#your-saves-the-shared-memory-stick)) | **Remove from library** keeps a game's saves unless you tick them; then it backs them up first and deletes only the game's own saves on the shared stick. Otherwise delete the folder by hand |
-| `config/` | `settings.json` | **Factory reset**, or delete the folder |
+| `config/` | `settings.json`, and `go-offline` while [Go offline](ONLINE_FEATURES.md#go-offline) is on | **Factory reset**, or delete the folder |
 | `logs/` | the player's, the games' and the builds' logs, in one folder | **Settings** opens it; delete what you like |
 
 A build that was stopped can also leave a small folder `nakagawa-build-…` in `C:\ProgramData`, if the user folder
@@ -1568,7 +1569,7 @@ Available options:
 - `--user-data-root <path>`: Override the target per-user data directory (default: `%LOCALAPPDATA%`, then `%APPDATA%`, under `Nakagawa\data` on Windows; `~/Library/Application Support/Nakagawa/data` on macOS; `$XDG_DATA_HOME/Nakagawa/data` or `~/.local/share/Nakagawa/data` on other POSIX systems, or an earlier install's own folder, as **Where your data lives** says).
 - `--json`: Emit a machine-readable report of the outcome for each file, and of each slot's status.
 
-The import copies each accepted file into the per-user cache and writes `manifest.json` with `schema_version: 2` and an ISO 8601 UTC `import_time`. Generic files remain in `files`; indexed Latin files are listed in `latin_indices` with their index, size, SHA-256, user source, and reader version. The originals are not touched. Re-importing is idempotent, and entries not changed by the new run are retained:
+The import copies each accepted file into the per-user cache and writes `manifest.json` with `schema_version: 2` and an ISO 8601 UTC `import_time`. Generic files remain in `files`; indexed Latin files are listed in `latin_indices` with their index, size, SHA-256, user source, and reader version. The originals are not touched. Each font is written through to the disk before the manifest names it. When a listed font gets new bytes, its entry names them too (`next_size`, `next_sha256`) until the import ends, so a crash in between leaves a font that the manifest still vouches for. After a crash the entry keeps both until a later import. A removal takes a font out of the manifest before it deletes the file. Imports and removals, in the player and on the command line, hold `.font-cache.lock` in the cache folder, so only one runs at a time. Re-importing is idempotent, and entries not changed by the new run are retained. An import stops and changes nothing when `manifest.json` is there but can't be read (try again) or is damaged (remove the imported fonts, then import them again):
 
 ```text
 <user data>/fonts/v2/
@@ -1597,7 +1598,7 @@ To verify that system fonts are in place:
 3. **Player settings:** **Settings > PSP fonts** shows whether games use your fonts, stand-ins or a mixture. **Show details** lists the files and their fallbacks. **Get fonts from a game disc** starts the [Experimental updater import](#your-own-firmware). The existing options are under **Other ways**.
    - **GET FONTS FROM MY PSP** imports the fonts straight from a PSP connected by USB. It finds the PSP's system storage shown as a USB drive (a `font` folder at the drive's root, next to its `kd` and `vsh` folders; see [Copying the fonts from your PSP](#copying-the-fonts-from-your-psp)), or the `NAKAGAWA/fonts` folder that Nakagawa Font Copy fills on the Memory Stick. It looks at the root of every fixed or removable drive on Windows, in each folder of `/Volumes` on macOS, and in `/media`, `/media/<name>`, `/run/media/<name>` and `/mnt` elsewhere. It only lists folders, and nothing leaves the computer. When it finds no PSP, the page says what to do.
    - **CHOOSE FONT FILES** opens a file picker; the import reads every `.pgf` file in the folder of the files you pick.
-   - **REMOVE IMPORTED FONTS** removes the imports.
+   - **REMOVE IMPORTED FONTS** asks first, then removes the imports. It is off while there is nothing to remove.
 
    Each button reports its outcome on that page. The setup wizard has no fonts step: its steps are Welcome, Developer, Game and Verify, so import your fonts on this Settings page after it. The page works with a keyboard, a mouse or a controller.
 4. **Game page:** when a game starts in Authentic and any of the 18 fonts is a stand-in or a replacement, its page says "Text uses stand-in fonts. For the original look, get the fonts from your PSP." with **GET FONTS FROM MY PSP**, which opens **Settings > PSP fonts** and looks for a connected PSP, and **HIDE**, which hides the line for that game for good. On Android the first button is **CHOOSE FONT FILES**, which opens **Settings > PSP fonts** and its file picker. The game starts either way.
@@ -1859,7 +1860,7 @@ The full `make verify` command needs external trace data that is not in the repo
 
 ### Cheats (CWCheat files)
 
-Cheats are off unless you turn them on ([#2639](https://github.com/Jstar269/nakagawa-recomp/issues/2639)).
+**Experimental.** Cheats are off unless you turn them on ([#2639](https://github.com/Jstar269/nakagawa-recomp/issues/2639)).
 The project ships no cheats: you supply the file, as text in the CWCheat format that PPSSPP's
 per-game cheat files and `cheat.db` use, or you ask the player to download a community database
 (below).
@@ -1917,18 +1918,25 @@ so it is never applied in part. The panel's own **Cheats: On / Off** is the same
 one in Settings, and a line says what a start will apply: nothing while the setting is off, or
 how many cheats while it is on. A change applies the next time the game starts.
 
-What you choose is remembered for that game in a small text file beside the cheat files, and
-your cheat file is never rewritten:
+What you choose is remembered for that game in a small text file beside the cheat files, one for
+your own cheat file and one for the database, and your cheat file is never rewritten:
 
 ```text
-<user data>/cheats/<DISC_ID>.choices      for example  <user data>/cheats/ULUS12345.choices
+<user data>/cheats/<DISC_ID>.own.choices      for your own file, for example  ULUS12345.own.choices
+<user data>/cheats/<DISC_ID>.db.choices       for the database, for example   ULUS12345.db.choices
 ```
 
+- A change in one list leaves the other's choices alone: add your own file, change it and remove
+  it again, and the cheats you turned on in the database's list are still on.
+- Older versions kept one file for both, `<DISC_ID>.choices`. A list without a file of its own
+  still reads it. It is never changed, and an older version you go back to reads only that file, so
+  it has the choices it saved last.
 - Until you change a cheat in the panel there is no such file, and the cheat file's own `_C0`
   and `_C1` decide, as described under **The file** below.
 - Once it exists, a cheat is on only when the file names it, whatever its `_C` line says. A
   choice names a cheat by its name and its code lines, so a cheat whose codes you edit is a
-  new cheat and starts off. Delete the file to go back to the cheat file's own `_C` lines.
+  new cheat and starts off. Delete the file, and an older version's `<DISC_ID>.choices` if there
+  is one, to go back to the cheat file's own `_C` lines.
 - The launcher passes it to the game as `SR_CHEATS_CHOICES` (empty when the game has none). A
   choices file that cannot be read whole refuses every cheat by name, on a `CHEATS:` line,
   rather than guess which were on; the panel says so and saves new choices at your next change.
@@ -1948,7 +1956,7 @@ recompiler translated, and an address in a game whose image is not where a PSP h
   to read one file you name instead of the game's own (the file must exist). Neither is saved.
 
 The launcher then starts the game with `SR_CHEATS=1`, `SR_CHEATS_FILE=<the file>` and
-`SR_CHEATS_CHOICES=<the game's choices file, when it has one>`. It exports all three for every
+`SR_CHEATS_CHOICES=<the choices file for that list, when it has one>`. It exports all three for every
 game it starts (`SR_CHEATS=0` and empty names while cheats are off), so a value left in your
 environment never turns cheats on. With cheats off the runtime opens no
 cheat file and writes nothing.
@@ -2254,7 +2262,8 @@ required.
 
 Nakagawa works offline. The player and the runtime make no network connection unless you
 agree to one, and ordinary single-player play reaches no host. Every connection the player or
-runtime can make is listed below, and each is opt-in and off by default.
+runtime can make is listed below, and each is opt-in and off by default. **Go offline** (Settings > Online and
+developer) stops all of them at once and keeps your choices ([details](ONLINE_FEATURES.md#go-offline)).
 
 | What | Host | When | Controlled by |
 | --- | --- | --- | --- |
@@ -2264,11 +2273,17 @@ runtime can make is listed below, and each is opt-in and off by default.
 | RetroAchievements | `retroachievements.org`, and `media.retroachievements.org` for badge pictures (HTTPS) | Only after you enable **Achievements** in Settings > Online and developer options and accept the consent screen; sign-in, achievement-set, session, unlock and Rich Presence requests follow while it is enabled, and the badge pictures of a loaded set while you are signed in | The Achievements switch and its consent screen |
 | Download cover art | `thumbnails.libretro.com` (HTTPS) | When **Download cover art** is on (Settings > Online and developer, off by default), once per verified Redump disc not yet cached | That switch, and **Refresh cover art** (Settings > Build tools and cache) |
 | Show news | `raw.githubusercontent.com` (HTTPS) | The first time you open About after turning **Show news** on or starting with it on, and when you select **Refresh** in the News card | **Settings > Online and developer > Show news**, off by default |
-| Online play (ad hoc relay) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
+| Online play (ad hoc relay, Experimental) | The shipped servers `socom.cc`, `relay.arenaanywhere.site`, `relay-usa.arenaanywhere.site`, `relay-sa.arenaanywhere.site` and `relay-asia.arenaanywhere.site`, a relay server you pick from PPSSPP's list (any host it names), or a server you enter yourself (`27312` lobby, `27313` data, plain TCP) | Only after you select **TURN ON** on the Online play card, which names that exact server, and only while a game that starts PSP ad hoc networking runs | The Online play card; **Settings > Online and developer > Online play (Experimental)** (`online_play` in `settings.json`, off by default) turns it off and ends the connection |
 | Online play server list | `metadata.ppsspp.org` (HTTPS) | Only while Online play is on, when you open the server picker or select **Refresh list** in it | Online play being on; no download starts at start, in the background, or while Online play is off, and one already under way when you turn it off finishes but its list is thrown away |
 | Online player count | The selected server's public status address, HTTPS only, where the player ships one: `www.socom.cc`, `po.mgn.pub`, `adhoc.eahub.eu`, `relay-sa.arenaanywhere.site`, `relay.arenaanywhere.site`, `relay-asia.arenaanywhere.site`, `adhoc.gamesnexus.ovh`, `adhoc.cvn-play.top`, `cat.wjg.jp`, `status-brazil-01.sprawl-relay.link`, `pspbrasil.duckdns.org` or `132.226.189.224` | Only while Online play is on and the library or a game's page is open, at most once every 5 minutes, and 10 minutes after a failed answer | The Online play card, which says so; turning Online play off stops it |
-| Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer > Online play** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
+| Local play (home network, Experimental) | No internet host. Hosting: this device listens on the one home-network address you chose (`27312` lobby, `27313` data, plain TCP) and accepts only devices on that address's subnet. Joining: the hosting device's address you typed, same ports | Only after you select **TURN ON** on the Local play card, which names that exact address and role, and only while a game that starts PSP ad hoc networking runs; a hosting game listens from its ad hoc start to its end | The Local play card; the **Local play** switch on **Settings > Online and developer** (`local_play` in `settings.json`, off by default) turns it off and ends the running game's room |
+| Check online features (Experimental) | No host of its own: for each feature that is on, the host that feature already uses in this table | Only when you select **CHECK NOW** on **Check online features** (Settings > Online and developer); a feature that is off is not contacted | That button, per check, and each feature's own switch |
 | Download cheat database | `raw.githubusercontent.com` (HTTPS) | Only when you select **DOWNLOAD** on **Cheat database** (Settings > Online and developer): one request for the project's list of sources, then, after you confirm the source it names, one for that database | That button and its confirmation, per download |
+
+**Check online features** (Settings > Online and developer, Experimental) shows whether the features you turned
+on can connect. For each feature that is on, **CHECK NOW** sends a small request of the kind the feature sends itself
+and with its client name, and drops the answer: nothing is installed and no setting changes
+([what each one sends](ONLINE_FEATURES.md#check-online-features)).
 
 **RetroAchievements** is off by default. Its consent card, a launcher page, names `retroachievements.org` and
 `media.retroachievements.org` and the data sent:
@@ -2312,24 +2327,30 @@ achievements after the set loads.
 A release folder that carries a verified `prereqs/` tree never makes the build-tool
 download ([#1285](https://github.com/Jstar269/nakagawa-recomp/issues/1285)).
 
-**Online play** (Settings > Online and developer > Online play, off by default;
+**Online play** (Experimental; Settings > Online and developer > Online play (Experimental), off by default;
 [#1139](https://github.com/Jstar269/nakagawa-recomp/issues/1139)) carries PSP local wireless ad hoc
 multiplayer over the internet through an aemu_postoffice / PPSSPP community relay server
 (`src/core/nk_adhoc_relay_client.c`, runtime opt-in `SR_ADHOC_ENABLED` and `SR_ADHOC_SERVER`).
-The Online play card is the only way to turn it on: choosing the switch, or picking a different
-server, opens the card, which names that exact server and lists what is sent, with **TURN ON**,
+The Online play card is the only way to turn it on: choosing the switch, the first **Play online** on
+a game's page, or picking a different server, opens the card, which names that exact server and lists what is sent, with **TURN ON**,
 **NOT NOW** and **CHANGE SERVER**. Nothing connects until you select **TURN ON** for that server.
 Its two connections are **unencrypted plain TCP** with no sign-in: lobby port `27312` and data
 relay port `27313` by default, so anyone on the network path or operating the server can read the
 traffic. Only the ID of the game you start, the console nickname (your **Nickname** setting, or
 the one a game saved in its place, as a PSP game can) with Nakagawa's mark, the random console ID (a MAC address
-Nakagawa made, never the PC's), the name of the ad hoc group (room) the game makes or joins, and
+Nakagawa made, never the PC's), the name of the ad hoc group (room) the game makes or joins, the game's
+**build ID** (the room tag: which Nakagawa source built the game's package) and
 the game's PDP/PTP packets are sent (`ONLINE_FEATURES.md` details the exact protocol); no game
 files, saves, guest memory, host paths, or PC identifiers are sent. The mark is two spaces after the
 name, the same for every player ([#5842](https://github.com/Jstar269/nakagawa-recomp/issues/5842)). It lets
 Nakagawa players be counted in the servers' public status lists, holds no ID and says nothing else. A
 name longer than 30 bytes goes without it, and Local play never sends it. If you turned Online play on
 in a version whose card did not name the mark and the player count, it reads as off until you select **TURN ON** again.
+The build ID is the same for everyone whose game one version of Nakagawa built. The server gets it with the login and
+hands it to the others in the room. Players who send one see each other only if it's the same. If you turned Online play
+on with v0.1.0, whose card did not name it, Online play stays on and the build ID is not sent until you select
+**TURN ON** on the new card. The switch **Play with PSP and PPSSPP players**, on by default, turned off leaves only
+players with the same build ID ([the rule, and the servers that cannot carry it](ONLINE_FEATURES.md#same-game-in-a-room)).
 **New console ID** replaces that random ID. The advanced **Port offset** (default `10000`, the value PPSSPP uses) shifts the
 game's ports on the relay; players who want to play together need the same value. Turning Online
 play off ends every connection of a running game within a moment (the lobby and each of the
@@ -2342,8 +2363,9 @@ GitHub whether a newer version is out, the same request as **Check for updates**
 both off, no host socket opens and strictly-online ad hoc imports stay fail-closed.
 
 The card, the turn-off and the masking of inherited values are the player's. It always sets
-`SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET` and
-`SR_ADHOC_OFF_FILE` for the game it starts (`src/core/nk_launch.c`), off unless Online play or Local play is on, so an inherited value
+`SR_ADHOC_ENABLED`, `SR_ADHOC_NAME_MARK`, `SR_ADHOC_SERVER`, `SR_ADHOC_PORT_OFFSET`, `SR_ADHOC_OFF_FILE`,
+`SR_ADHOC_BUILD`, `SR_ADHOC_ROOM_TAG` and
+`SR_ADHOC_CROSS_PLAY` for the game it starts (`src/core/nk_launch.c`), off unless Online play or Local play is on, so an inherited value
 never turns either on. A developer who runs a game executable directly with `SR_ADHOC_ENABLED=1` and
 `SR_ADHOC_SERVER` set connects to that server without the card, and without a turn-off file
 (`SR_ADHOC_OFF_FILE`) nothing but closing the game ends the connection.
@@ -2397,14 +2419,19 @@ every interface, and only while the hosting game's ad hoc session runs; it accep
 private or link-local devices inside that address's subnet, at most 16 players, with bounded
 buffers, rates and timeouts, and it never opens an outbound connection. A player who
 pauses stays in the room; on Android, a game that is in the background for more than 15 seconds
-leaves it. While the hosting game is paused, or in the background on Android, the room waits with its ports open, since the host's clock advances only
-while its game runs. Local play and Online play are never on together: turning either on turns the
-other off. Turning Local play off ends a running game's room the same way as Online play's turn-off,
-through a file the launcher writes; if that file can't be written, the switch says that the running
-game keeps its room until it closes. The launcher exports `SR_LOCAL_PLAY_HOST` (the hosting address
+leaves it. While the hosting game is paused, or in the background on Android, the room waits with its
+ports open, since the host's clock advances only while its game runs. Local play and Online play are
+never on together: turning either on turns the other off. Turning Local play off ends a running game's
+room the same way as Online play's turn-off, through a file the launcher writes; if that file can't be
+written, the switch says that the running game keeps its room, or can use Local play, until it closes.
+The launcher exports `SR_LOCAL_PLAY_HOST` (the hosting address
 and prefix) beside `SR_ADHOC_ENABLED` and `SR_ADHOC_SERVER`, empty unless this launch
-hosts, so an inherited value never makes a game listen. `network_mode` stays `"offline"`; Local play has its own
-`settings.json` keys (`local_play`, `local_play_address`, `local_play_consent`).
+hosts, so an inherited value never makes a game listen. The build ID, its
+rule and the switch are Online play's: the hosting device and everyone in the room get it, and the host also keeps
+players of different builds apart. If you turned Local play on with v0.1.0, it stays on without the build ID until you
+select **TURN ON** on its new card. `network_mode` stays `"offline"`;
+Local play has its own `settings.json` keys (`local_play`, `local_play_address`, `local_play_consent`,
+`local_play_consent_card`).
 
 The disc check needs no connection either: Redump's PSP list ships beside the player
 (`assets/redump/`), and a newer list is one you download yourself and import
@@ -2419,7 +2446,9 @@ then the pinned file the list names (today
 `https://raw.githubusercontent.com/Saramagrean/CWCheat-Database-Plus-/<commit>/cheat.db`, about
 9 MB). GitHub, which runs that host, sees your IP address as any web host does. A redirect to a
 full `https://` address on that host is followed, at most five times for each request; any other
-redirect is refused. Nothing is uploaded, and nothing repeats on its own.
+redirect is refused. Nothing is uploaded, and nothing repeats on its own. **CHECK NOW** on **Check online
+features** asks for the same list and the start of the file only while **Cheats** is on and the database you have came
+from **DOWNLOAD**.
 
 **Show news** fetches a short list of project news from
 `https://raw.githubusercontent.com/Jstar269/nakagawa-recomp/main/assets/news.json`. The request is a GET
@@ -2478,7 +2507,10 @@ one top folder, or loses a file its `SHA256SUMS.txt` lists, and removes what it 
 The new version finds your library, saves and settings in the per-user folders by default. In portable mode,
 follow the [copy and verification steps](#portable-mode-portabletxt) before removing the old version.
 The player checks when asked, at startup if **Check at start** is on, and when a game starts with Online play
-on. The Updates page shows manual check errors. Failures of the other two go to the developer log.
+on. The Updates page shows manual check errors. Failures of the other two go to the developer log. A finished
+download stays on the Updates page until Nakagawa closes: opening the page again checks GitHub and hashes the
+file, and **INSTALL** stays while the file is as it was verified and no newer release is out. If that check fails,
+the failure goes to the developer log and the download stays.
 
 On Windows the player's requests use the proxy set in Windows Settings (**Network & internet > Proxy**), an
 automatic configuration script included. The build-tool download after the first file, which Python makes, uses
@@ -2517,7 +2549,8 @@ There is no telemetry or crash upload. The `network_mode` entry in
 `settings.json` is reserved and always reads `"offline"`; a build treats any other value as
 offline. `tools/test_prereq_fetcher.py` fails if shipped code outside the explicit egress allowlist
 (`package_builder.c`, `prereq_fetcher.py`, opt-in `nk_adhoc_relay_client.c` and the other modules it
-names) uses a network API, if a pinned download, update check, cover art host, shipped relay preset or
+names) uses a network API, if a place that opens a connection does not ask `nk_offline()` first (Go offline), if a
+pinned download, update check, cover art host, shipped relay preset or
 other opt-in feature names a host or port not listed in this section, or if new code calls the native
 download transport without adding its own documented opt-in.
 
@@ -2537,7 +2570,8 @@ feature, each of which needs its own maintainer decision. A host that an approve
 added without a separate decision when all of this holds: it is contacted only after that feature's opt-in; it
 receives nothing beyond what the feature's consent text names; and the pull request names the host and lists it
 in the feature's public issue, its consent text, `docs/SETUP.md` Network use and the allowlist test
-`tools/test_prereq_fetcher.py`. A first-run question may offer a documented opt-in feature: nothing connects
+`tools/test_prereq_fetcher.py`. Whatever opens the connection asks `nk_offline()` first, so that **Go offline** stops
+it too. A first-run question may offer a documented opt-in feature: nothing connects
 before the player answers, and no answer means off. Each feature's public issue must name its hosts, payload,
 consent and data boundaries; before it ships it is off by default, listed in `docs/SETUP.md` Network use and in
 the allowlist test. Anything outside this checklist needs a maintainer decision.

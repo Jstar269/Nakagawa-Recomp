@@ -54,6 +54,7 @@
 #include "nk_json.h"
 #include "player_host.h"
 #include "nk_achievements.h"
+#include "nk_adhoc_relay_client.h"
 #include "nk_psp_keystore.h"
 #include "nk_ui_image.h"
 #include "nk_ui_text.h"
@@ -61,6 +62,7 @@
 typedef struct PlayerRun PlayerRun;
 typedef struct PlayerAchHttpJob PlayerAchHttpJob;
 static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettingsOp op);
+static void player_follow_go_offline(PlayerRun *run);
 static void player_achievements_prepare_launch(PlayerRun *run, PlayerLaunchWork *work);
 static void player_achievements_stop_channel(PlayerRun *run);
 static void player_achievements_end_frames(PlayerRun *run);
@@ -682,15 +684,30 @@ static void player_open_next_dropped_disc(PlayerApp *app) {
     player_take_picked_file(app, path);
 }
 
+/* The nickname question is open, or a first launch is about to show it (#4650): the prompt and
+   the editor that Settings opens, which its other fields share. What would put another screen
+   under it waits: the developer log is not opened, and a dropped file or an import opens once
+   it is answered. */
+static bool player_nickname_question_open(PlayerApp *app, const PlayerUiNk *ui) {
+    return player_ui_nk_nickname_open(ui) ||
+           (player_ui_nk_view_active(ui, app) && player_app_nickname_prompt_visible(app));
+}
+
 /* The end of a drop, whether SDL bracketed it with begin and complete or sent a lone file: a
    worker that owns the current game's files ignores it, as a dropped file always was then
    (nothing waits to open later). During build tools setup even the first image
-   or a long-path refusal waits for the library. */
-static void player_finish_drop(PlayerApp *app) {
+   or a long-path refusal waits for the library. Over the nickname question they wait for its
+   answer. */
+static void player_finish_drop(PlayerApp *app, const PlayerUiNk *ui) {
     player_app_drop_finish(app);
     if (app->active_view == VIEW_PREREQ_CONSENT || app->active_view == VIEW_PREREQ_PROGRESS) return;
     if (app->wizard.is_extracting || app->psn_conversion_active) {
         player_app_drop_discard(app, "a game is being set up");
+        return;
+    }
+    if (player_nickname_question_open(app, ui)) {
+        app->drop_held = true;
+        app->drop_held_view = app->active_view;
         return;
     }
     player_app_drop_show_refusal(app);
@@ -1436,7 +1453,9 @@ static bool player_controls_buttons_shown(const PlayerApp *app) {
    quit at the library, where the next UI asks instead (PLAYER_UI_ROUTE_LEAVE). */
 static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
                            bool from_keyboard) {
-    if (app->active_view == VIEW_SETUP_WIZARD) {
+    if (player_app_asking_remove_fonts(app)) {
+        player_app_answer_remove_fonts(app, false);
+    } else if (app->active_view == VIEW_SETUP_WIZARD) {
         player_app_wizard_back(app);
     } else if (app->active_view == VIEW_CONTROLLER_SETTINGS) {
         if (from_keyboard && input_settings_is_capturing(&app->input_settings)) {
@@ -1458,19 +1477,20 @@ static void player_go_back(PlayerApp *app, SDL_Window *window, bool *running,
     } else if (app->active_view == VIEW_CHEAT_DB || app->active_view == VIEW_CHEAT_DB_BUSY ||
                app->active_view == VIEW_CHEAT_DB_CONFIRM) {
         player_cheat_db_close(app);
-    } else if (app->active_view == VIEW_ONLINE_PLAY_SETTINGS) {
+    } else if (app->active_view == VIEW_ONLINE_PLAY_SETTINGS ||
+               app->active_view == VIEW_ONLINE_CHECK) {
         player_app_set_view(app, VIEW_ONLINE_SETTINGS);
     } else if (app->active_view == VIEW_ONLINE_PLAY_CARD) {
         player_app_online_play_card_back(app);
     } else if (app->active_view == VIEW_ONLINE_PLAY_SERVERS) {
-        player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
+        player_app_online_play_leave_servers(app);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_CARD) {
         player_app_achievements_card_not_now(app);
     } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
         player_app_close_achievements_sign_in(app);
-    } else if (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open) {
-        player_app_close_license_document(app);
-    } else if (app->active_view == VIEW_PREREQ_ABOUT ||
+    } else if (app->active_view == VIEW_PREREQ_ABOUT) {
+        player_app_close_notices(app);
+    } else if ((app->active_view == VIEW_SETTINGS && app->performance_page) ||
                app->active_view == VIEW_BUILD_CACHE ||
                app->active_view == VIEW_UPDATES ||
                app->active_view == VIEW_CONFIRM_FACTORY_RESET ||
@@ -1613,7 +1633,7 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             return true;
         }
         if (!event->key.repeat && event->key.key == SDLK_F12 &&
-            app->settings.developer_mode) {
+            app->settings.developer_mode && !player_nickname_question_open(app, next_ui)) {
             /* The developer log panel, from any launcher view. */
             if (app->active_view == VIEW_DEVELOPER_LOG) {
                 player_app_close_developer_log(app);
@@ -1684,7 +1704,8 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             s_pad_select_held = true;
         } else if (event->gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER &&
                    s_pad_select_held && app->settings.developer_mode &&
-                   app->active_view != VIEW_CONTROLLER_SETTINGS) {
+                   app->active_view != VIEW_CONTROLLER_SETTINGS &&
+                   !player_nickname_question_open(app, next_ui)) {
             /* Select + R: the developer log panel, except where buttons are tried. */
             if (app->active_view == VIEW_DEVELOPER_LOG) {
                 player_app_close_developer_log(app);
@@ -1762,11 +1783,11 @@ static bool player_dispatch_ui_event(PlayerApp *app, PlayerUiNk *next_ui,
             /* A host that sends no begin and complete delivers a lone file. */
             const bool in_batch = app->drop_active;
             if (event->drop.data) player_app_drop_add(app, event->drop.data);
-            if (!in_batch) player_finish_drop(app);
+            if (!in_batch) player_finish_drop(app, next_ui);
         }
         return true;
     case SDL_EVENT_DROP_COMPLETE:
-        player_finish_drop(app);
+        player_finish_drop(app, next_ui);
         return true;
     case SDL_EVENT_RENDER_DEVICE_RESET:
         /* Every texture is lost: the next UI's backend drops its own, whichever view
@@ -1869,7 +1890,7 @@ static void player_ui_wizard_apply(PlayerApp *app, PlayerUiWizardOp op) {
             app->request_font_folder_picker = true;
             break;
         case PLAYER_UI_WIZARD_REMOVE_FONTS:
-            player_app_fonts_remove_imports(app);
+            player_app_ask_remove_fonts(app);
             break;
         case PLAYER_UI_WIZARD_PSP_FONTS:
             player_app_fonts_import_from_psp(app);
@@ -2039,6 +2060,7 @@ typedef struct {
     char log_path[NK_MAX_PATH];
     bool ok;
     NkUpdateCheckResult check;
+    bool download_good;          /* a check: zip_path is still the download of `release` */
     NkUpdateError error;
     uint64_t ended_ms;           /* on the job's own thread */
     PlayerUpdatePhase before;    /* what a failed check of a launch goes back to */
@@ -2073,6 +2095,9 @@ static int SDLCALL player_update_thread_main(void *userdata) {
             /* NULL: this build's platform, on the Early Release channel. */
             job->ok = nk_update_check(NULL, job->transport, job->transport_context,
                                       NK_PLAYER_VERSION, &job->check, &job->error);
+            /* The download an earlier step left, checked as Install checks it again. */
+            job->download_good = job->zip_path[0] != '\0' &&
+                                 nk_update_download_unchanged(job->zip_path, &job->archive_identity);
             break;
         case PLAYER_UPDATE_JOB_DOWNLOAD:
             job->ok = nk_update_download(job->transport, job->transport_context, &job->release,
@@ -2110,6 +2135,7 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     char data_dir[NK_MAX_PATH];
     char log_dir[NK_MAX_PATH];
     if (s_update_job != NULL) return;   /* one step at a time */
+    if (nk_offline() && kind != PLAYER_UPDATE_JOB_INSTALL) return;
     if (kind != PLAYER_UPDATE_JOB_CHECK) {
         /* A copy the Windows installer put in place updates through the next Setup, never a ZIP. */
         NkUpdateError refused;
@@ -2129,8 +2155,12 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
     job->transport = player_ui_test_update_transport();
     job->release = app->update.check.newest;
     job->has_signing_keys = player_update_signing_keys(&job->signing_keys);
-    snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
-    job->archive_identity = app->update.archive_identity;
+    /* A download that is unpacked is done with: a check does not keep it, or the page would offer
+       an Install that ends in "Already unpacked". */
+    if (kind != PLAYER_UPDATE_JOB_CHECK || !app->update.install_dir[0]) {
+        snprintf(job->zip_path, sizeof(job->zip_path), "%s", app->update.zip_path);
+        job->archive_identity = app->update.archive_identity;
+    }
     if (!nk_platform_get_path(NK_PATH_DATA, data_dir, sizeof(data_dir)) ||
         snprintf(job->downloads_dir, sizeof(job->downloads_dir), "%s%cdownloads", data_dir,
                  nk_platform_path_separator()) >= (int)sizeof(job->downloads_dir)) {
@@ -2199,6 +2229,20 @@ static void player_update_start(PlayerApp *app, PlayerUpdateJobKind kind) {
                        : kind == PLAYER_UPDATE_JOB_DOWNLOAD ? "update download" : "update install");
 }
 
+/* Whether a finished check leaves the download made before it (#5920): the file is as it was
+   checked, and the newest release still lists that file or the check failed. A newer
+   release, a replaced file or a release taken back forgets it. */
+static bool player_update_keeps_download(const PlayerUpdateJob *job) {
+    const NkUpdateRelease *newest = &job->check.newest;
+    if (job->kind != PLAYER_UPDATE_JOB_CHECK || !job->download_good) return false;
+    if (!job->ok) return true;
+    return job->check.newer && newest->has_zip && strcmp(newest->tag, job->release.tag) == 0 &&
+           strcmp(newest->zip_name, job->release.zip_name) == 0 &&
+           newest->zip_size == job->archive_identity.size_bytes &&
+           (!newest->zip_digest[0] ||
+            strcmp(newest->zip_digest, job->archive_identity.sha256) == 0);
+}
+
 /* The main loop's half: progress, then the finished step's result. */
 static void player_update_poll(PlayerApp *app) {
     PlayerUpdateJob *job = s_update_job;
@@ -2213,7 +2257,23 @@ static void player_update_poll(PlayerApp *app) {
     if (!job->ok) {
         player_dev_log_add(app, "update", "%s: %s%s%s", job->error.code, job->error.message,
                            job->error.detail[0] ? " Transport: " : "", job->error.detail);
-        if (job->kind == PLAYER_UPDATE_JOB_CHECK && app->update.from_start) {
+    }
+    if (player_update_keeps_download(job)) {
+        /* As the download left it, so the page offers Install, which checks the file once more. */
+        if (job->ok) app->update.check = job->check;
+        else app->update.check.newest = job->release;
+        app->update.check.newer = true;
+        snprintf(app->update.zip_path, sizeof(app->update.zip_path), "%s", job->zip_path);
+        app->update.archive_identity = job->archive_identity;
+        app->update.received_bytes = job->release.zip_size;
+        app->update.phase = PLAYER_UPDATE_DOWNLOADED;
+        player_dev_log_add(app, "update", "the download of %s is kept", job->release.tag);
+    } else if (!job->ok) {
+        if (nk_offline() && job->kind != PLAYER_UPDATE_JOB_INSTALL) {
+            /* Ended by Go offline: no failure, and the page is as it was before the click. */
+            app->update.phase = job->kind == PLAYER_UPDATE_JOB_CHECK ? PLAYER_UPDATE_IDLE
+                                                                     : PLAYER_UPDATE_AVAILABLE;
+        } else if (job->kind == PLAYER_UPDATE_JOB_CHECK && app->update.from_start) {
             /* The check at start never shows a failure; Check for updates does. */
             app->update.phase = PLAYER_UPDATE_IDLE;
         } else if (job->kind == PLAYER_UPDATE_JOB_CHECK && app->update.from_launch) {
@@ -2319,7 +2379,8 @@ static void player_news_failed(PlayerApp *app, NkNewsStatus status) {
 
 static void player_news_start(PlayerApp *app) {
     /* A build with no transport makes no request and logs no unreachable network (#5061). */
-    if (!app->news_available || !app->settings.online_news || app->news_state != NK_NEWS_IDLE ||
+    if (!app->news_available || !app->settings.online_news || nk_offline() ||
+        app->news_state != NK_NEWS_IDLE ||
         app->news_job) {
         return;
     }
@@ -2467,20 +2528,21 @@ static void player_cheat_db_say(PlayerApp *app, NkCheatDbStatus status,
     app->cheat_db.status_ok = status == NK_CHEAT_DB_OK;
 }
 
+static void player_cheat_db_clear_status(PlayerApp *app) {
+    app->cheat_db.status[0] = '\0';
+    app->cheat_db.detail[0] = '\0';
+    app->cheat_db.status_ok = false;
+}
+
 static void player_cheat_db_open(PlayerApp *app) {
     app->cheat_db.download_available = player_ui_test_cheat_db_transport() != NULL ||
                                        package_builder_native_transport() != NULL;
     /* A result already shown is not repeated on a later visit. One that arrived while the page
-       was closed (a download left running with Back) is shown once; a job still running keeps
-       its own line. */
-    if (!app->cheat_db.busy && app->cheat_db.status_seen) {
-        app->cheat_db.status[0] = '\0';
-        app->cheat_db.detail[0] = '\0';
-        app->cheat_db.status_ok = false;
-    }
-    app->cheat_db.status_seen = true;
+       was closed is shown once (player_cheat_db_show); a job still running keeps its own line
+       and its own Cancel or Back. */
+    if (!app->cheat_db.busy && app->cheat_db.status_seen) player_cheat_db_clear_status(app);
     player_cheat_db_refresh_installed(app);
-    player_app_set_view(app, VIEW_CHEAT_DB);
+    player_app_set_view(app, app->cheat_db.busy ? VIEW_CHEAT_DB_BUSY : VIEW_CHEAT_DB);
 }
 
 static void player_cheat_db_cancel_job(PlayerCheatDbJob *job) {
@@ -2492,7 +2554,7 @@ static void player_cheat_db_close(PlayerApp *app) {
     if (app->active_view == VIEW_CHEAT_DB_CONFIRM) {
         memset(&app->cheat_db.source, 0, sizeof(app->cheat_db.source));
         app->cheat_db.import_path[0] = '\0';
-        app->cheat_db.status[0] = '\0';
+        player_cheat_db_clear_status(app);
         player_app_set_view(app, VIEW_CHEAT_DB);
     } else if (app->active_view == VIEW_CHEAT_DB_BUSY &&
                s_cheat_db_job && s_cheat_db_job->kind == PLAYER_CHEAT_DB_LIST) {
@@ -2506,6 +2568,10 @@ static void player_cheat_db_close(PlayerApp *app) {
 
 static void player_cheat_db_start(PlayerApp *app, PlayerCheatDbJobKind kind) {
     if (s_cheat_db_job || app->cheat_db.picking) return;
+    if (nk_offline() && kind != PLAYER_CHEAT_DB_IMPORT) {
+        player_app_set_view(app, VIEW_CHEAT_DB);
+        return;
+    }
     PlayerCheatDbJob *job = (PlayerCheatDbJob *)calloc(1, sizeof(*job));
     if (job) {
         job->kind = kind;
@@ -2559,6 +2625,21 @@ static bool player_cheat_db_prepare_confirmation(PlayerApp *app) {
     return true;
 }
 
+/* What a job or the file picker left for the page, once the page shows: its result line, or the
+   question about the database found or the file chosen. */
+static void player_cheat_db_show(PlayerApp *app) {
+    if (app->active_view == VIEW_CHEAT_DB_BUSY && !s_cheat_db_job) {
+        player_app_set_view(app, VIEW_CHEAT_DB);
+    }
+    if (app->active_view != VIEW_CHEAT_DB) return;
+    app->cheat_db.status_seen = true;
+    if (app->cheat_db.confirm_waiting) {
+        app->cheat_db.confirm_waiting = false;
+        (void)player_cheat_db_prepare_confirmation(app);
+    }
+}
+
+/* Takes a finished job whichever page shows: the result waits for player_cheat_db_show. */
 static void player_cheat_db_poll(PlayerApp *app) {
     PlayerCheatDbJob *job = s_cheat_db_job;
     if (!job || !SDL_GetAtomicInt(&job->done)) return;
@@ -2566,26 +2647,24 @@ static void player_cheat_db_poll(PlayerApp *app) {
     s_cheat_db_job = NULL;
     app->cheat_db.busy = false;
     app->cheat_db.fetching_sources = false;
-    bool showing = app->active_view == VIEW_CHEAT_DB_BUSY;
-    if (showing) player_app_set_view(app, VIEW_CHEAT_DB);
-    if (job->kind == PLAYER_CHEAT_DB_LIST) {
-        app->cheat_db.status[0] = '\0';
-        if (showing && !player_cheat_db_cancelled(job)) {
-            if (job->result != NK_CHEAT_DB_OK) {
-                player_cheat_db_say(app, job->result, NULL, job->error);
-            } else {
-                /* The source list is ordered. Confirm the first source before using its URL. */
-                app->cheat_db.source = job->sources.sources[0];
-                app->cheat_db.import_path[0] = '\0';
-                (void)player_cheat_db_prepare_confirmation(app);
-            }
-        }
-    } else {
+    app->cheat_db.status_seen = false;
+    if (job->kind != PLAYER_CHEAT_DB_LIST) {
         player_cheat_db_say(app, job->result, &job->counts, job->error);
-        app->cheat_db.status_seen = app->active_view == VIEW_CHEAT_DB ||
-                                    app->active_view == VIEW_CHEAT_DB_BUSY ||
-                                    app->active_view == VIEW_CHEAT_DB_CONFIRM;
+        if (job->result == NK_CHEAT_DB_OK) {
+            app->cheat_db.installs++;
+            player_app_cheat_db_replaced(app, job->kind == PLAYER_CHEAT_DB_DOWNLOAD);
+        }
         player_cheat_db_refresh_installed(app);
+    } else if (player_cheat_db_cancelled(job)) {
+        player_cheat_db_clear_status(app);
+    } else if (job->result != NK_CHEAT_DB_OK) {
+        player_cheat_db_say(app, job->result, NULL, job->error);
+    } else {
+        /* The source list is ordered. Confirm the first source before using its URL. */
+        player_cheat_db_clear_status(app);
+        app->cheat_db.source = job->sources.sources[0];
+        app->cheat_db.import_path[0] = '\0';
+        app->cheat_db.confirm_waiting = true;
     }
     package_http_cancel_destroy(job->http_cancel);
     free(job);
@@ -2622,14 +2701,15 @@ static void player_cheat_db_poll_picker(PlayerApp *app) {
     if (!result) return;
     SDL_SetAtomicInt(&s_cheat_db_pick_result, 0);
     app->cheat_db.picking = false;
-    if (app->active_view != VIEW_CHEAT_DB) return;
     if (result == 1) {
         memcpy(app->cheat_db.import_path, s_cheat_db_pick, sizeof(app->cheat_db.import_path));
-        (void)player_cheat_db_prepare_confirmation(app);
+        app->cheat_db.confirm_waiting = true;
     } else if (result == 3) {
+        app->cheat_db.status_seen = false;
         player_cheat_db_say(app, NK_CHEAT_DB_IO_ERROR, NULL,
                             "CHEAT_DB_IO_ERROR: the file picker could not read the selected path.");
     }
+    player_cheat_db_show(app);
 }
 
 /* Online play (#1139): the server picker's list and the console ID.
@@ -2700,6 +2780,10 @@ static int SDLCALL player_adhoc_list_thread_main(void *userdata) {
 /* The picker opened, or Refresh: the list is downloaded only with Online play on. */
 static void player_online_play_list_start(PlayerApp *app, bool refresh) {
     PlayerAdhocListJob *job;
+    if (nk_offline()) {
+        player_online_play_load_shipped(app, NK_UI_STR(SHARED_OFFLINE_REASON));
+        return;
+    }
     if (!player_app_online_play_consented(&app->settings)) {
         player_online_play_load_shipped(app, "Turn Online play on to download PPSSPP's "
                                              "current list.");
@@ -2746,7 +2830,9 @@ static void player_online_play_list_poll(PlayerApp *app) {
         if (*line) player_dev_log_add(app, "online play", "%s", line);
         line = end ? end + 1 : NULL;
     }
-    if (!player_app_online_play_consented(&app->settings)) {
+    if (nk_offline()) {
+        player_online_play_load_shipped(app, NK_UI_STR(SHARED_OFFLINE_REASON));
+    } else if (!player_app_online_play_consented(&app->settings)) {
         /* Turned off while it downloaded: what came is not used. */
         player_online_play_load_shipped(app, "Turn Online play on to download PPSSPP's "
                                              "current list.");
@@ -2898,6 +2984,408 @@ static void player_counts_shutdown(PlayerApp *app) {
     if (s_count_job) player_counts_release(s_count_job);
     s_count_job = NULL;
     app->online_counts = NULL;
+}
+
+/* Check online features (#4759): CHECK NOW on its page. One worker per feature that is on, each
+   with its own time limit, sends one small request of the kind the feature sends itself, to the
+   host it already uses, and drops the answer: nothing is written and no setting changes. A
+   feature that is off gets no worker. As with the news, the worker and the frame each hold a
+   reference, so CANCEL, leaving the page, the time limit and closing the player never wait for
+   one: its request is cancelled, and it frees itself when it ends. */
+#define PLAYER_ONLINE_CHECK_LIMIT_MS 20000u
+/* The one cover the check asks for: a disc of the bundled Redump list, so that the request says
+   nothing about the user's games. */
+#define PLAYER_ONLINE_CHECK_COVER "Patapon (USA)"
+#define PLAYER_ONLINE_CHECK_BODY_MAX 4096u
+_Static_assert(PLAYER_UI_ONLINE_CHECK_LINES == PLAYER_ONLINE_CHECK_COUNT,
+               "the page has one line per feature (player_ui_nk.c)");
+
+typedef struct {
+    SDL_AtomicInt refs;
+    SDL_AtomicInt done;
+    SDL_AtomicInt cancelled;
+    PackageHttpCancel *cancel;
+    PackageHttpOpen transport;           /* the features that download with a GET */
+    PlayerOnlineCheckFeature feature;
+    uint32_t limit_ms;
+    uint64_t deadline_ms;                /* SDL_GetTicks */
+    char host[NK_ADHOC_SERVER_MAX_LEN + 1u];
+    uint16_t lobby_port;
+    uint16_t data_port;
+    char user_agent[NK_ACH_USER_AGENT_MAX];
+    bool unopened;                       /* the worker's: a request got no answer; line says why */
+    PlayerOnlineCheckLine line;          /* the worker's result, read after done */
+} PlayerOnlineCheckJob;
+
+static PlayerOnlineCheckJob *s_online_check_jobs[PLAYER_ONLINE_CHECK_COUNT];
+
+static void player_online_check_release(PlayerOnlineCheckJob *job) {
+    if (SDL_AtomicDecRef(&job->refs)) {
+        package_http_cancel_destroy(job->cancel);
+        free(job);
+    }
+}
+
+static bool player_online_check_cancelled(void *context) {
+    return SDL_GetAtomicInt(&((PlayerOnlineCheckJob *)context)->cancelled) != 0;
+}
+
+static void player_online_check_result(PlayerOnlineCheckJob *job, PlayerOnlineCheckState state,
+                                       const char *detail) {
+    job->line.state = state;
+    snprintf(job->line.detail, sizeof(job->line.detail), "%s", detail ? detail : "");
+}
+
+/* A request the transport did not answer: refused before it was sent, answered with an HTTP
+   error, or no answer. */
+static void player_online_check_unopened(PlayerOnlineCheckJob *job,
+                                         const PackageHttpResponse *response) {
+    char code[32];
+    if (response->refused && strcmp(response->refused, PACKAGE_HTTP_REFUSED_NO_CLIENT) == 0) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_NO_CLIENT, NULL);
+    } else if (response->refused &&
+               strcmp(response->refused, PACKAGE_HTTP_REFUSED_LOCAL_CURL) == 0) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_LOCAL_CURL, NULL);
+    } else if (response->http_status != 0) {
+        snprintf(code, sizeof(code), "HTTP_%d", response->http_status);
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, code);
+    } else {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_NOT_REACHED, "NOT_REACHED");
+    }
+}
+
+/* The transport each GET of the check goes through: the feature's own, with why a request got no
+   answer kept as the job's result, since the readers above it (cheat_db.h, news.h) name every
+   such failure the same. */
+typedef struct {
+    PackageHttpOptions options;
+    PlayerOnlineCheckJob *job;
+} PlayerOnlineCheckGet;
+
+static bool player_online_check_get(void *context, const char *url, const char *allowed_hosts,
+                                    PackageHttpResponse *response) {
+    PlayerOnlineCheckGet *get = context;
+    get->job->unopened = !get->job->transport(&get->options, url, allowed_hosts, response);
+    if (get->job->unopened) player_online_check_unopened(get->job, response);
+    return !get->job->unopened;
+}
+
+/* Opens url, which must be answered with 200 from host, and reads its first bytes into head;
+   the rest is never asked for. False with the job's result set. announced is the file's size
+   when the answer gives one, else 0. */
+static bool player_online_check_head(PlayerOnlineCheckJob *job, const char *user_agent,
+                                     const char *url, const char *host, unsigned char *head,
+                                     size_t wanted, uint64_t *announced) {
+    PlayerOnlineCheckGet get = {{user_agent, job->cancel}, job};
+    PackageHttpResponse response;
+    size_t used = 0u;
+    char code[32];
+    memset(&response, 0, sizeof(response));
+    if (!player_online_check_get(&get, url, host, &response)) return false;
+    if (!response.final_url || !package_builder_url_allowed(response.final_url, host)) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, "OTHER_HOST");
+    } else if (response.http_status != 0 && response.http_status != 200) {
+        snprintf(code, sizeof(code), "HTTP_%d", response.http_status);
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, code);
+    } else {
+        bool reading = response.read != NULL;
+        while (reading && used < wanted && !player_online_check_cancelled(job)) {
+            size_t got = 0u;
+            reading = response.read(response.context, head + used, wanted - used, &got);
+            if (got == 0u) break;
+            used += got;
+        }
+        if (used < wanted) {
+            player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, "CUT_SHORT");
+        }
+        *announced = response.has_content_length ? response.content_length : 0u;
+    }
+    if (response.close) response.close(response.context);
+    return used == wanted;
+}
+
+static void player_online_check_cover(PlayerOnlineCheckJob *job) {
+    unsigned char head[33];              /* the PNG signature and its IHDR chunk */
+    char url[NK_COVER_ART_URL_MAX];
+    uint64_t announced = 0u;
+    if (!nk_cover_art_boxart_url(PLAYER_ONLINE_CHECK_COVER, url, sizeof(url)) ||
+        !player_online_check_head(job, NK_COVER_ART_USER_AGENT, url, NK_COVER_ART_HOST, head,
+                                  sizeof(head), &announced)) return;
+    if (announced > NK_COVER_ART_MAX_BYTES) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, "TOO_LARGE");
+    } else if (!nk_cover_art_validate_png_header(head, sizeof(head), NK_COVER_ART_MAX_SIDE, NULL,
+                                                 NULL)) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, "NOT_A_PICTURE");
+    } else {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_OK, NULL);
+    }
+}
+
+/* The page's own two requests: the list of sources, then the start of the file it names first. */
+static void player_online_check_cheat_db(PlayerOnlineCheckJob *job) {
+    PlayerOnlineCheckGet get = {{NK_CHEAT_DB_USER_AGENT, job->cancel}, job};
+    NkCheatDbSources sources;
+    unsigned char head[64];
+    uint64_t announced = 0u;
+    const NkCheatDbStatus status = nk_cheat_db_fetch_sources(player_online_check_get, &get,
+                                                             &sources, NULL, 0u);
+    if (job->unopened) return;
+    if (status != NK_CHEAT_DB_OK) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER,
+                                   nk_cheat_db_status_name(status));
+        return;
+    }
+    const NkCheatDbSource *source = &sources.sources[0];
+    const size_t wanted = source->size < sizeof(head) ? (size_t)source->size : sizeof(head);
+    if (player_online_check_cancelled(job) ||
+        !player_online_check_head(job, NK_CHEAT_DB_USER_AGENT, source->url, NK_CHEAT_DB_HOST, head,
+                                  wanted, &announced)) return;
+    if (announced != 0u && announced != source->size) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER,
+                                   nk_cheat_db_status_name(NK_CHEAT_DB_SIZE_MISMATCH));
+    } else {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_OK, NULL);
+    }
+}
+
+static void player_online_check_achievements(PlayerOnlineCheckJob *job) {
+    PackageHttpOptions options = {job->user_agent, job->cancel};
+    PackageHttpResponse response;
+    PlayerUiTestHttpRequest send = player_ui_test_achievements_transport();
+    char url[256];
+    char post[96];
+    char type[64];
+    unsigned char body[PLAYER_ONLINE_CHECK_BODY_MAX];
+    size_t used = 0u;
+    char code[32];
+    if (!send) send = package_builder_native_transport_request;
+    if (!nk_ach_check_request(url, sizeof(url), post, sizeof(post), type, sizeof(type))) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_NOT_STARTED, NULL);
+        return;
+    }
+    memset(&response, 0, sizeof(response));
+    if (!send(&options, url, NK_ACH_HOST, "POST", type, post, strlen(post), &response)) {
+        player_online_check_unopened(job, &response);
+        return;
+    }
+    if (!response.final_url || !nk_ach_url_allowed(response.final_url)) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER, "OTHER_HOST");
+    } else {
+        bool whole = false;
+        while (response.read && used < sizeof(body)) {
+            size_t got = 0u;
+            if (!response.read(response.context, body + used, sizeof(body) - used, &got)) break;
+            if (got == 0u) {
+                whole = !response.has_content_length || response.content_length == used;
+                break;
+            }
+            used += got;
+        }
+        snprintf(code, sizeof(code), "HTTP_%d", response.http_status);
+        if (whole && nk_ach_check_answer_ok((const char *)body, used, response.http_status)) {
+            player_online_check_result(job, PLAYER_ONLINE_CHECK_OK, NULL);
+        } else {
+            player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER,
+                                       response.http_status != 200 ? code
+                                       : whole ? "UNREADABLE" : "CUT_SHORT_OR_TOO_LARGE");
+        }
+    }
+    if (response.close) response.close(response.context);
+}
+
+static void player_online_check_news(PlayerOnlineCheckJob *job) {
+    PlayerOnlineCheckGet get = {{NK_NEWS_USER_AGENT, job->cancel}, job};
+    NkNewsFeed feed;
+    const NkNewsStatus status = nk_news_fetch(player_online_check_get, &get, &feed, NULL, 0);
+    if (job->unopened) return;
+    player_online_check_result(job, status == NK_NEWS_OK ? PLAYER_ONLINE_CHECK_OK
+                                                         : PLAYER_ONLINE_CHECK_BAD_ANSWER,
+                               status == NK_NEWS_OK ? NULL : nk_news_status_name(status));
+}
+
+/* The check itself: its answer is read as Settings > Updates reads it, and dropped. */
+static void player_online_check_updates(PlayerOnlineCheckJob *job) {
+    PlayerOnlineCheckGet get = {{NK_UPDATE_USER_AGENT, job->cancel}, job};
+    NkUpdateCheckResult found;
+    NkUpdateError error;
+    if (nk_update_check(NULL, player_online_check_get, &get, NK_PLAYER_VERSION, &found, &error) ||
+        strcmp(error.code, "UPDATE_NO_RELEASES") == 0) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_OK, NULL);
+    } else if (!job->unopened) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_BAD_ANSWER,
+                                   strcmp(error.code, "UPDATE_OFFLINE") == 0 ? "CUT_SHORT"
+                                                                             : error.code);
+    }
+}
+
+/* Connects to the server the Online play card named and closes again; it never logs in, so no
+   name, console ID or game is sent (nk_relay_probe). */
+static void player_online_check_relay(PlayerOnlineCheckJob *job) {
+    const NkAdhocRelayConfig server = {job->host, job->lobby_port, job->data_port, 0u};
+    if (!player_ui_test_relay_check_allowed(job->host, job->lobby_port)) {
+        player_online_check_result(job, PLAYER_ONLINE_CHECK_NOT_REACHED, "NOT_REACHED");
+        return;
+    }
+    const NkRelayProbe result = nk_relay_probe(&server, job->limit_ms,
+                                               player_online_check_cancelled, job);
+    player_online_check_result(job, result == NK_RELAY_PROBE_OK ? PLAYER_ONLINE_CHECK_OK
+                                    : result == NK_RELAY_PROBE_TIMED_OUT
+                                        ? PLAYER_ONLINE_CHECK_TIMED_OUT
+                                    : result == NK_RELAY_PROBE_CANCELLED
+                                        ? PLAYER_ONLINE_CHECK_CANCELLED
+                                        : PLAYER_ONLINE_CHECK_NOT_REACHED,
+                               result == NK_RELAY_PROBE_OK ? NULL : nk_relay_probe_name(result));
+}
+
+static int SDLCALL player_online_check_thread(void *context) {
+    PlayerOnlineCheckJob *job = context;
+    switch (job->feature) {
+        case PLAYER_ONLINE_CHECK_ONLINE_PLAY: player_online_check_relay(job); break;
+        case PLAYER_ONLINE_CHECK_COVER_ART: player_online_check_cover(job); break;
+        case PLAYER_ONLINE_CHECK_CHEAT_DB: player_online_check_cheat_db(job); break;
+        case PLAYER_ONLINE_CHECK_ACHIEVEMENTS: player_online_check_achievements(job); break;
+        case PLAYER_ONLINE_CHECK_NEWS: player_online_check_news(job); break;
+        case PLAYER_ONLINE_CHECK_UPDATES: player_online_check_updates(job); break;
+        case PLAYER_ONLINE_CHECK_COUNT: break;
+    }
+    SDL_SetAtomicInt(&job->done, 1);
+    player_online_check_release(job);
+    return 0;
+}
+
+/* Whether RetroAchievements has a stored sign-in. The token is read only to be wiped. */
+static bool player_online_check_signed_in(void) {
+    char username[256] = "";
+    char token[1024] = "";
+    const bool stored = player_ach_credential_read(username, sizeof username, token, sizeof token);
+    nk_secure_zero(token, sizeof token);
+    nk_secure_zero(username, sizeof username);
+    return stored;
+}
+
+/* What the feature needs before its worker may start. READY starts it; any other state is the
+   line's, and nothing is sent. */
+static PlayerOnlineCheckState player_online_check_prepare(const PlayerApp *app,
+                                                          PlayerOnlineCheckJob *job) {
+    if (!player_app_online_check_on(app, job->feature))
+        return player_app_online_check_off(app, job->feature);
+    switch (job->feature) {
+        case PLAYER_ONLINE_CHECK_ONLINE_PLAY:
+            return nk_adhoc_relay_parse_server(app->settings.online_play_server, job->host,
+                                               sizeof(job->host), &job->lobby_port,
+                                               &job->data_port)
+                       ? PLAYER_ONLINE_CHECK_READY : PLAYER_ONLINE_CHECK_NOT_REACHED;
+        case PLAYER_ONLINE_CHECK_ACHIEVEMENTS: {
+            char system[NK_ACH_USER_AGENT_SYSTEM_MAX];
+            if (!app->achievements_store_available) return PLAYER_ONLINE_CHECK_UNAVAILABLE;
+            if (!player_online_check_signed_in()) return PLAYER_ONLINE_CHECK_NOT_SIGNED_IN;
+            if (!nk_platform_os_description(system, sizeof system)) system[0] = '\0';
+            return nk_ach_user_agent(NK_PLAYER_VERSION, system, job->user_agent,
+                                     sizeof job->user_agent)
+                       ? PLAYER_ONLINE_CHECK_READY : PLAYER_ONLINE_CHECK_NOT_STARTED;
+        }
+        case PLAYER_ONLINE_CHECK_COVER_ART:
+            job->transport = player_ui_test_cover_art_transport();
+            if (!job->transport) job->transport = package_builder_native_transport();
+            break;
+        case PLAYER_ONLINE_CHECK_CHEAT_DB:
+            job->transport = player_ui_test_cheat_db_transport();
+            if (!job->transport && package_builder_native_transport()) {
+                job->transport = player_cheat_db_native_get;
+            }
+            break;
+        case PLAYER_ONLINE_CHECK_NEWS:
+            if (!app->news_available) return PLAYER_ONLINE_CHECK_UNAVAILABLE;
+            job->transport = player_ui_test_news_transport();
+            if (!job->transport) job->transport = player_news_native_get;
+            break;
+        case PLAYER_ONLINE_CHECK_UPDATES:
+            job->transport = player_ui_test_update_transport();
+            if (!job->transport) job->transport = package_builder_native_transport();
+            break;
+        case PLAYER_ONLINE_CHECK_COUNT: break;
+    }
+    return job->transport ? PLAYER_ONLINE_CHECK_READY : PLAYER_ONLINE_CHECK_UNAVAILABLE;
+}
+
+static void player_online_check_start(PlayerApp *app) {
+    if (nk_offline()) return;   /* the page says so (#4959) */
+    const uint32_t limit = player_ui_test_online_check_limit_ms(PLAYER_ONLINE_CHECK_LIMIT_MS);
+    if (app->online_check.running) return;
+    player_app_online_check_reset(app);
+    for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
+        PlayerOnlineCheckLine *line = &app->online_check.lines[i];
+        SDL_Thread *thread = NULL;
+        PlayerOnlineCheckJob *job = calloc(1, sizeof(*job));
+        line->state = PLAYER_ONLINE_CHECK_NOT_STARTED;
+        if (!job) continue;
+        job->feature = (PlayerOnlineCheckFeature)i;
+        job->limit_ms = limit;
+        const PlayerOnlineCheckState ready = player_online_check_prepare(app, job);
+        if (ready == PLAYER_ONLINE_CHECK_READY &&
+            (job->cancel = package_http_cancel_create()) != NULL) {
+            SDL_SetAtomicInt(&job->refs, 2);
+            job->deadline_ms = SDL_GetTicks() + limit;
+            thread = SDL_CreateThread(player_online_check_thread, "nakagawa-online-check", job);
+        }
+        if (!thread) {
+            if (ready != PLAYER_ONLINE_CHECK_READY) line->state = ready;
+            package_http_cancel_destroy(job->cancel);
+            free(job);
+            continue;
+        }
+        SDL_DetachThread(thread);
+        s_online_check_jobs[i] = job;
+        line->state = PLAYER_ONLINE_CHECK_RUNNING;
+        app->online_check.running = true;
+    }
+}
+
+/* Ends one worker's part in the page: its request is cancelled and its result never read. */
+static void player_online_check_drop(int index) {
+    PlayerOnlineCheckJob *job = s_online_check_jobs[index];
+    if (!job) return;
+    s_online_check_jobs[index] = NULL;
+    SDL_SetAtomicInt(&job->cancelled, 1);
+    package_http_cancel(job->cancel);
+    player_online_check_release(job);
+}
+
+/* The frame's half: a press, each result as it comes, and the time limit. Leaving the page, by
+   whatever way, cancels what is still running. */
+static void player_online_check_tick(PlayerApp *app) {
+    const bool cancel = app->online_check.cancel_requested ||
+                        app->active_view != VIEW_ONLINE_CHECK;
+    if (app->online_check.start_requested && !cancel) player_online_check_start(app);
+    app->online_check.start_requested = false;
+    app->online_check.cancel_requested = false;
+    if (!app->online_check.running) return;
+    app->online_check.running = false;
+    for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) {
+        PlayerOnlineCheckJob *job = s_online_check_jobs[i];
+        PlayerOnlineCheckLine *line = &app->online_check.lines[i];
+        if (!job) continue;
+        if (SDL_GetAtomicInt(&job->done) != 0) {
+            *line = job->line;
+        } else if (cancel) {
+            line->state = PLAYER_ONLINE_CHECK_CANCELLED;
+        } else if (SDL_GetTicks() >= job->deadline_ms) {
+            line->state = PLAYER_ONLINE_CHECK_TIMED_OUT;
+        } else {
+            app->online_check.running = true;
+            continue;
+        }
+        player_online_check_drop(i);
+        player_dev_log_add(app, "online check", "%s: %s%s%s",
+                           player_online_check_name((PlayerOnlineCheckFeature)i),
+                           player_online_check_text((PlayerOnlineCheckFeature)i, line->state),
+                           line->detail[0] ? " " : "", line->detail);
+    }
+}
+
+/* Closing the player never waits for a check. */
+static void player_online_check_shutdown(void) {
+    for (int i = 0; i < PLAYER_ONLINE_CHECK_COUNT; i++) player_online_check_drop(i);
 }
 
 /* The picker's row: the shipped servers, then the list's. */
@@ -3307,6 +3795,17 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_OPEN_CHEAT_DB:
             player_cheat_db_open(app);
             break;
+        case PLAYER_UI_SETTINGS_OPEN_ONLINE_CHECK:
+            player_cheat_db_refresh_installed(app);
+            player_app_online_check_reset(app);
+            player_app_set_view(app, VIEW_ONLINE_CHECK);
+            break;
+        case PLAYER_UI_SETTINGS_START_ONLINE_CHECK:
+            if (app->active_view == VIEW_ONLINE_CHECK) app->online_check.start_requested = true;
+            break;
+        case PLAYER_UI_SETTINGS_CANCEL_ONLINE_CHECK:
+            app->online_check.cancel_requested = true;
+            break;
         case PLAYER_UI_SETTINGS_FETCH_CHEAT_DB_SOURCES:
             if (app->active_view == VIEW_CHEAT_DB && app->cheat_db.download_available) {
                 player_cheat_db_start(app, PLAYER_CHEAT_DB_LIST);
@@ -3325,7 +3824,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             }
             break;
         case PLAYER_UI_SETTINGS_REFRESH_COVER_ART:
-            app->request_cover_art_refresh = true;
+            /* Offline, the covers it deletes could not come back. */
+            if (!nk_offline()) app->request_cover_art_refresh = true;
             break;
         case PLAYER_UI_SETTINGS_DOWNLOAD_UPDATE:
             if (app->update.phase == PLAYER_UPDATE_AVAILABLE) {
@@ -3388,6 +3888,8 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_MUSIC_VOLUME_UP:
             player_app_adjust_launcher_music_volume(app, 5);
             break;
+        case PLAYER_UI_SETTINGS_OPEN_PERFORMANCE: player_app_open_performance_page(app); break;
+        case PLAYER_UI_SETTINGS_TOGGLE_PERFORMANCE: player_app_toggle_performance_mode(app); break;
         case PLAYER_UI_SETTINGS_OPEN_ACCESSIBILITY:
             player_app_set_view(app, VIEW_ACCESSIBILITY_SETTINGS);
             break;
@@ -3417,6 +3919,7 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_OPEN_ONLINE:
             app->local_play_notice[0] = '\0';
             player_app_set_view(app, VIEW_ONLINE_SETTINGS);
+            (void)player_app_local_play_ask_again(app); /* Local play's card says something new */
             break;
         case PLAYER_UI_SETTINGS_OPEN_NOTICES: (void)player_app_open_prerequisite_about(app); break;
         case PLAYER_UI_SETTINGS_OPEN_REMOVE_TOOLS:
@@ -3431,24 +3934,28 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
             else if (app->active_view == VIEW_PSP_FONTS) player_app_close_fonts_page(app);
             else if (app->active_view == VIEW_CHEAT_DB || app->active_view == VIEW_CHEAT_DB_BUSY ||
                      app->active_view == VIEW_CHEAT_DB_CONFIRM) player_cheat_db_close(app);
-            else if (app->active_view == VIEW_ONLINE_PLAY_SETTINGS) {
+            else if (app->active_view == VIEW_ONLINE_PLAY_SETTINGS ||
+                     app->active_view == VIEW_ONLINE_CHECK) {
                 player_app_set_view(app, VIEW_ONLINE_SETTINGS);
             } else if (app->active_view == VIEW_ONLINE_PLAY_CARD) {
                 player_app_online_play_card_back(app);
             } else if (app->active_view == VIEW_ONLINE_PLAY_SERVERS) {
-                player_app_set_view(app, VIEW_ONLINE_PLAY_SETTINGS);
+                player_app_online_play_leave_servers(app);
             } else if (app->active_view == VIEW_ACHIEVEMENTS_CARD) {
                 player_app_achievements_card_not_now(app);
             } else if (app->active_view == VIEW_ACHIEVEMENTS_SIGN_IN) {
                 player_app_close_achievements_sign_in(app);
-            } else if (app->active_view == VIEW_PREREQ_ABOUT && app->license_doc.open) {
-                player_app_close_license_document(app);
+            } else if (app->active_view == VIEW_PREREQ_ABOUT) {
+                player_app_close_notices(app);
             } else player_app_set_view(app, VIEW_SETTINGS);
             break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY: player_online_play_open_page(app); break;
         case PLAYER_UI_SETTINGS_TOGGLE_ONLINE_PLAY:
             /* Off: the card for the server in use. On: off at once. */
             player_app_set_online_play(app, !app->settings.online_play);
+            break;
+        case PLAYER_UI_SETTINGS_TOGGLE_CROSS_PLAY:
+            player_app_toggle_multiplayer_cross_play(app);
             break;
         case PLAYER_UI_SETTINGS_OPEN_ONLINE_PLAY_SERVERS:
         case PLAYER_UI_SETTINGS_ONLINE_PLAY_CHANGE_SERVER:
@@ -3540,7 +4047,9 @@ static void player_ui_settings_apply(PlayerApp *app, PlayerUiSettingsOp op, size
         case PLAYER_UI_SETTINGS_TOGGLE_FONT_DETAILS:
             if (app->active_view == VIEW_PSP_FONTS) app->fonts_page_details = !app->fonts_page_details;
             break;
-        case PLAYER_UI_SETTINGS_REMOVE_FONTS: player_app_fonts_remove_imports(app); break;
+        case PLAYER_UI_SETTINGS_REMOVE_FONTS: player_app_ask_remove_fonts(app); break;
+        case PLAYER_UI_SETTINGS_KEEP_FONTS: player_app_answer_remove_fonts(app, false); break;
+        case PLAYER_UI_SETTINGS_CONFIRM_REMOVE_FONTS: player_app_answer_remove_fonts(app, true); break;
         case PLAYER_UI_SETTINGS_PSP_FONTS: (void)player_app_fonts_import_from_psp(app); break;
         case PLAYER_UI_SETTINGS_NONE:
         default:
@@ -3740,6 +4249,9 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
             op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SUBMIT ||
             op == PLAYER_UI_SETTINGS_ACHIEVEMENTS_SIGN_IN_CANCEL) {
             player_achievements_settings_action(run, op);
+        } else if (op == PLAYER_UI_SETTINGS_TOGGLE_GO_OFFLINE) {
+            player_app_set_go_offline(app, !nk_offline());
+            player_follow_go_offline(run);
         } else {
             player_ui_settings_apply(app, op, action->title_index, action->choice_index);
         }
@@ -3884,6 +4396,10 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         (void)player_app_android_file_ask(app, (int)action->title_index);
         return;
     }
+    if (action->kind == PLAYER_UI_ACTION_PLAY_ONLINE) {
+        (void)player_app_play_online(app, (int)action->title_index);
+        return;
+    }
     if (action->kind == PLAYER_UI_ACTION_REPLACE_ANDROID_PACKAGE) {
         /* The inbox notice's Replace and play (#4498): it asks first; then the launch replaces
            the installed package only once the inbox's passes Import's check, and starts the game. */
@@ -3994,9 +4510,7 @@ static void player_ui_nk_apply_action(PlayerRun *run, PlayerApp *app,
         return;
     }
     if (action->kind == PLAYER_UI_ACTION_OPEN_NOTICES) {
-        /* The third-party notices are the existing licences screen. */
-        player_app_close_license_document(app);
-        player_app_set_view(app, VIEW_PREREQ_ABOUT);
+        (void)player_app_open_notices_from_about(app);
         return;
     }
     if (action->title_index >= (size_t)app->game_count) return;
@@ -4108,6 +4622,7 @@ typedef struct {
     char reason[2048];
     NkLaunchEnhancementSources enhancement_sources;
     NkRuntimePackageInfo package_info;
+    PlayerOnlinePackageFacts online;
     GameRecord game;
     NkRuntimePackageStatus status;
     PlayerUiTestCatalog catalog_test;
@@ -4224,6 +4739,11 @@ static int SDLCALL player_package_status_thread_main(void *userdata) {
         }
     }
 
+    player_online_package_facts_read(root, &job->game,
+                                     job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available,
+                                     job->status_unchanged ? NULL : &job->package_info,
+                                     &job->online);
+
     player_ui_test_catalog_run_worker(&job->catalog_test, &job->game, job->status, root);
 
     if (!job->status_unchanged) {
@@ -4325,7 +4845,8 @@ static bool player_package_status_start_next(
     PlayerRuntimePackageCacheEntry *cached =
         &app->runtime_package_cache[index];
     cached->explicit_retry_pending = false;
-    if (job->build_session_generation && player_app_rebuild_queue_owns_build(app)) {
+    if (job->build_session_generation &&
+        (player_app_rebuild_queue_owns_build(app) || player_app_build_is_original(app))) {
         if (!player_app_rebuild_check_target(app, index, &job->game)) {
             /* Another image of this disc is being checked. */
             job->build_session_generation = 0;
@@ -4339,6 +4860,7 @@ static bool player_package_status_start_next(
         job->prior_identity_valid = cached->identity_valid;
         job->status = cached->status;
         job->runtime_available = cached->runtime_available;
+        job->online = cached->online;
         snprintf(job->prior_identity, sizeof(job->prior_identity), "%s",
                  cached->package_identity);
     }
@@ -4422,6 +4944,23 @@ static void player_package_status_finish(PlayerApp *app,
         player_app_rebuild_queue_build_checked(app, job->status == NK_RUNTIME_PACKAGE_OK &&
                                                     job->runtime_available);
         player_package_status_queue_game(app, build_card, true, requested, force_requested);
+    } else if (build_card >= 0 && build_card != current_index &&
+               build_check_pending && *build_check_pending &&
+               build_check_cache_generation && job->build_session_generation &&
+               job->build_session_generation == app->original_build_generation &&
+               player_app_build_is_original(app)) {
+        /* Play online's build of the original game, while PLAY starts the Ace package: it ends
+           like any build, on the game's page or with the card that says why it can't be used. */
+        *build_check_pending = false;
+        *build_check_cache_generation = 0;
+        player_app_build_check_reported(app);
+        if (job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available) {
+            player_app_set_view(app, PLAYER_VIEW_READY_LIBRARY);
+        } else {
+            player_app_set_package_revalidation_error(app, job->reason,
+                                                      app->build_session.log_file_path);
+        }
+        player_package_status_queue_game(app, build_card, true, requested, force_requested);
     }
     if (current_index >= 0 && cache_generation_matches) {
         if (job->status == NK_RUNTIME_PACKAGE_OK && job->runtime_available) {
@@ -4440,6 +4979,7 @@ static void player_package_status_finish(PlayerApp *app,
             job->package_identity, job->status, job->runtime_available,
             SDL_GetTicks());
         player_app_runtime_package_cache_set_reason(app, current_index, job->reason);
+        player_app_runtime_package_cache_set_online(app, current_index, &job->online);
         if (!job->status_unchanged) {
             player_app_runtime_package_cache_set_runtime_source(
                 app, current_index, job->package_info.runtime_source_commit,
@@ -4510,6 +5050,7 @@ static void player_package_status_finish(PlayerApp *app,
                     job->runtime_available, SDL_GetTicks());
                 player_app_runtime_package_cache_set_reason(app, current_index,
                                                             job->reason);
+                player_app_runtime_package_cache_set_online(app, current_index, &job->online);
                 if (!job->status_unchanged) {
                     player_app_runtime_package_cache_set_runtime_source(
                         app, current_index, job->package_info.runtime_source_commit,
@@ -5491,19 +6032,29 @@ static void player_cover_art_unlock_cache(PlayerCoverArt *cover_art) {
     if (cover_art && cover_art->cache_mutex) SDL_UnlockMutex(cover_art->cache_mutex);
 }
 
+/* Ends a download under way; its discs are looked at again when downloads are back on. */
+static void player_cover_art_stop(PlayerApp *app, PlayerCoverArt *cover_art) {
+    if (!cover_art->job) return;
+    player_cover_art_retire(cover_art);
+    for (int g = 0; g < app->game_count; g++) {
+        if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
+            app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
+        }
+    }
+}
+
 static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
     if (!app || !cover_art) return;
     player_cover_art_reap(cover_art);
-    if (!app->settings.download_cover_art) {
-        if (cover_art->job) {
-            player_cover_art_retire(cover_art);
-            for (int g = 0; g < app->game_count; g++) {
-                if (app->cover_art_state[g] == PLAYER_COVER_FETCHING) {
-                    app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
-                }
-            }
-        }
+    if (!app->settings.download_cover_art || nk_offline()) {
+        player_cover_art_stop(app, cover_art);
         return;
+    }
+    /* Performance mode ends a download under way; covers already here are still found below. */
+    const bool downloads = player_app_cover_downloads_on(app);
+    if (!downloads) player_cover_art_stop(app, cover_art);
+    for (int g = 0; downloads && g < app->game_count; g++) {
+        if (app->cover_art_state[g] == PLAYER_COVER_HELD) app->cover_art_state[g] = PLAYER_COVER_UNCHECKED;
     }
 
     if (cover_art->job && SDL_GetAtomicInt(&cover_art->job->done) != 0) {
@@ -5589,6 +6140,15 @@ static void player_cover_art_tick(PlayerApp *app, PlayerCoverArt *cover_art) {
                                     cache_path, sizeof(cache_path)) &&
             nk_platform_file_exists(cache_path)) {
             app->cover_art_state[g] = PLAYER_COVER_CACHED;
+            continue;
+        }
+        if (!app->cover_art_available) {
+            /* A build with no transport makes no request and starts no worker (#5663). */
+            app->cover_art_state[g] = PLAYER_COVER_UNAVAILABLE;
+            continue;
+        }
+        if (!downloads) {
+            app->cover_art_state[g] = PLAYER_COVER_HELD;
             continue;
         }
         if (!batch) {
@@ -6090,6 +6650,7 @@ static PlayerLaunchJob *player_launch_job_start(PlayerApp *app, int game_index,
         free(job);
         return NULL;
     }
+    player_ui_test_report_launch_work(&job->work);
     job->work.stick_move_step = player_launch_job_move_step;
     job->work.stick_move_context = job;
     app->stick_move_active = false;
@@ -6926,6 +7487,7 @@ struct PlayerRun {
     int user_library_count;
     /* The window. */
     bool interactive_window;
+    bool offline_seen;   /* nk_offline() as player_follow_go_offline last saw it */
     SDL_Rect usable_bounds;
     bool have_usable_bounds;
     PlayerWindowRect requested_window;
@@ -6959,6 +7521,8 @@ struct PlayerRun {
     bool guest_memory_channel_checked;
     bool achievements_shutting_down;
     bool achievements_login_pending;
+    /* That sign-in is the form's own, not the automatic one with the stored token. */
+    bool achievements_login_from_form;
     /* The sign-in form was left while this sign-in was on its way: it was ended
        (nk_ach_logout), and its answer, whatever it is, stores nothing and signs nobody in. */
     bool achievements_login_abandoned;
@@ -7234,6 +7798,7 @@ finished:
 static void player_achievements_sync_transport(PlayerRun *run) {
     SDL_SetAtomicInt(&run->achievements_transport_open,
                      run->app.settings.achievements_enabled &&
+                     !nk_offline() &&
                      run->app.achievements_store_available &&
                      !run->achievements_shutting_down ? 1 : 0);
 }
@@ -7756,10 +8321,11 @@ static void player_achievements_collect_events(PlayerRun *run) {
     if (!run || !run->achievements) return;
     PlayerApp *app = &run->app;
     if (app->achievements_sign_in_abandoned) {
-        /* Cancel or Back on the sign-in form while its SIGN IN was on its way. */
+        /* Cancel or Back on the sign-in form while its SIGN IN was on its way. One with the
+           stored token goes on (#5920): the form did not start it. */
         app->achievements_sign_in_abandoned = false;
-        if (run->achievements_login_pending && !run->achievements_signout_pending &&
-            !run->achievements_login_abandoned) {
+        if (run->achievements_login_pending && run->achievements_login_from_form &&
+            !run->achievements_signout_pending && !run->achievements_login_abandoned) {
             run->achievements_login_abandoned = true;
             nk_ach_logout(run->achievements);
             snprintf(app->achievements_status, sizeof app->achievements_status,
@@ -7988,6 +8554,7 @@ static void player_achievements_sign_in_stored(PlayerRun *run) {
     app->achievements_signed_in = false;
     run->achievements_login_pending =
         nk_ach_begin_login(run->achievements, username, token);
+    run->achievements_login_from_form = false;
     nk_secure_zero(token, sizeof token);
     nk_secure_zero(username, sizeof username);
     snprintf(app->achievements_status, sizeof app->achievements_status,
@@ -7999,7 +8566,7 @@ static void player_achievements_start(PlayerRun *run) {
     if (!run) return;
     PlayerApp *app = &run->app;
     player_achievements_sync_transport(run);
-    if (!app->settings.achievements_enabled) return;
+    if (!app->settings.achievements_enabled || nk_offline()) return;
     if (!app->achievements_store_available) {
         snprintf(app->achievements_status, sizeof app->achievements_status,
                  "Sign-in needs Windows Credential Manager, which this device doesn't have.");
@@ -8058,6 +8625,7 @@ static bool player_achievements_submit_sign_in(PlayerRun *run) {
     nk_secure_zero(username, sizeof username);
     if (!started) return false;
     run->achievements_login_pending = true;
+    run->achievements_login_from_form = true;
     run->achievements_login_abandoned = false;
     run->achievements_signout_pending = false;
     run->app.achievements_sign_in_abandoned = false;
@@ -8344,6 +8912,47 @@ static void player_achievements_settings_action(PlayerRun *run, PlayerUiSettings
     }
 }
 
+/* Go offline (#4959) as this launcher last saw it; it may have been changed in another one. On:
+   nothing new starts (nk_offline) and what is on its way ends now. Off: each feature goes on by the
+   player's own choices, with no click repeated. */
+static void player_follow_go_offline(PlayerRun *run) {
+    PlayerApp *app = &run->app;
+    const bool on = nk_offline();
+    if (on == run->offline_seen) return;
+    run->offline_seen = on;
+    player_app_go_offline_changed(app);
+    player_achievements_sync_transport(run);
+    if (!on) {
+        player_app_online_check_reset(app);
+        if (!run->achievements) {
+            /* It started offline. A UI regression run signs in only from its own files. */
+            if (player_ui_test_active(&run->ui_test) ? player_ui_test_achievements_from_files()
+                                                     : run->interactive_window) {
+                player_achievements_start(run);
+            }
+        } else if (app->settings.achievements_enabled) {
+            nk_ach_set_online(run->achievements, true);
+            if (!app->achievements_signed_in && !run->achievements_login_pending)
+                player_achievements_sign_in_stored(run);
+        }
+        return;
+    }
+    package_http_end_all();
+    player_online_check_shutdown();
+    app->online_check.running = false;
+    player_app_online_check_reset(app);
+    if (s_update_job && s_update_job->kind != PLAYER_UPDATE_JOB_INSTALL)
+        SDL_SetAtomicInt(&s_update_job->cancel, 1);
+    if (app->news_state == NK_NEWS_LOADING) player_news_clear(app);
+    if (s_cheat_db_job && s_cheat_db_job->kind != PLAYER_CHEAT_DB_IMPORT)
+        player_cheat_db_cancel_job(s_cheat_db_job);
+    player_counts_stop();
+    if (app->prerequisite_job_started || app->prerequisite_fetcher_started)
+        player_app_prereq_cancel(app);
+    /* A game's set stays loaded: its unlocks wait in the queue and are sent once online again. */
+    if (run->achievements) nk_ach_set_online(run->achievements, false);
+}
+
 /* A Linux or macOS install uses its earlier folders while the new one exists too (#324,
    nk_data_migrate.h): the library and the log name both. Nothing is moved, and the start goes on. */
 static void player_note_data_layout(PlayerApp *app) {
@@ -8359,6 +8968,9 @@ static void player_run_init(PlayerRun *run) {
     player_app_init(&run->app);
     run->app.news_available = player_ui_test_news_transport() != NULL ||
                               package_builder_native_transport() != NULL;
+    run->app.cover_art_available = !player_ui_test_cover_art_no_transport() &&
+                                   (player_ui_test_cover_art_transport() != NULL ||
+                                    package_builder_native_transport() != NULL);
     snprintf(run->app.player_version, sizeof(run->app.player_version), "%s", NK_PLAYER_VERSION);
     player_note_data_layout(&run->app);
     const char *executable_directory = SDL_GetBasePath();
@@ -9776,7 +10388,7 @@ static void player_loop_start(PlayerRun *run) {
     app->enable_focus_handoff = run->interactive_window;
     player_ui_test_apply_update_settings(app);
     /* The one check at start, only when the user turned it on (off by default). */
-    if (app->settings.check_updates_at_start) {
+    if (app->settings.check_updates_at_start && !nk_offline()) {
         app->update.from_start = true;
         player_update_start(app, PLAYER_UPDATE_JOB_CHECK);
     }
@@ -9842,6 +10454,8 @@ static void player_frame_begin(PlayerRun *run) {
     player_online_play_list_poll(app);
     player_counts_poll(app);
     player_cheat_db_poll(app);
+    player_cheat_db_show(app);
+    player_online_check_tick(app);
     player_report_poll(app);
     player_ui_test_report_update_phase(&run->ui_test, app);
     /* A worker that could not queue its own completion has no other way
@@ -10087,10 +10701,11 @@ static void player_build_host_tick(PlayerRun *run) {
     run->build_host_state = now;
 }
 
-/* While Local play is on, ask the host at most once a second whether its sockets may reach the
-   home network (#5103), so Local play's row says so when Android refuses. The answer changes
-   only in Android's own prompt or settings. Hosting, also ask whether this device still has the
-   address it hosts at (#5662), which changes with the network it is on. */
+/* While Local play, or Online play with a server on the home network, is on, ask the host at
+   most once a second whether sockets may reach the home network (#5103), so Settings says so when
+   Android refuses. The answer changes only in Android's own prompt or settings. While Local play
+   hosts, also ask whether this device still has the address it hosts at (#5662), which changes
+   with the network it is on. */
 #define PLAYER_LOCAL_NETWORK_CHECK_MS 1000u
 
 static void player_local_network_tick(PlayerRun *run) {
@@ -10099,7 +10714,7 @@ static void player_local_network_tick(PlayerRun *run) {
         player_host_ask_local_network();
         run->local_network_checked_ms = 0;
     }
-    if (!player_app_local_play_consented(&app->settings)) {
+    if (nk_offline() || !player_app_uses_local_network(&app->settings)) {
         app->local_network_refused = false;
         app->local_play_address_gone = false;
         run->local_network_checked_ms = 0;
@@ -10143,11 +10758,17 @@ static void player_frame_requests(PlayerRun *run) {
          (app->active_view == VIEW_SETUP_WIZARD && app->wizard.step == WIZARD_STEP_SELECT_GAME))) {
         player_app_finish_content_import(app, false);
     }
-    content_import_poll(app);
-    player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
-    /* A held drop, or the rest of a batch, when the library is showing again. */
-    if (player_view_is_library(app->active_view) && !app->drop_active &&
+    if (!player_nickname_question_open(app, run->next_ui)) {
+        content_import_poll(app);
+        player_take_disc_pick(app, player_ui_nk_nav_serial(run->next_ui));
+    }
+    /* A held drop, or the rest of a batch, when the library is showing again. One dropped over
+       the nickname question also opens where it was dropped, once that is answered. */
+    if ((player_view_is_library(app->active_view) ||
+         (app->drop_held && app->active_view == app->drop_held_view)) &&
+        !app->drop_active && !player_nickname_question_open(app, run->next_ui) &&
         (app->drop_long_pending || app->drop_next < app->drop_count)) {
+        app->drop_held = false;
         player_app_drop_show_refusal(app);
         player_open_next_dropped_disc(app);
     }
@@ -10230,6 +10851,7 @@ static void player_frame_requests(PlayerRun *run) {
         }
     }
     player_take_texpack_folder_pick(app);
+    player_follow_go_offline(run);
     player_local_network_tick(run);
     if (app->request_open_folder) {
         app->request_open_folder = false;
@@ -10684,6 +11306,7 @@ static int player_shutdown(PlayerRun *run) {
     player_online_play_list_shutdown();
     player_counts_shutdown(app);
     player_cheat_db_shutdown();
+    player_online_check_shutdown();
     player_report_shutdown();
     player_app_close_license_document(app);
     player_app_discord_shutdown(app);
@@ -10836,6 +11459,7 @@ int main(int argc, char *argv[]) {
         return code;
     }
 
+    run.offline_seen = nk_offline();
     /* Native UI regressions and named screenshot views stay offline. In an ordinary interactive
        run, only the persisted, user-approved switch may start the RA client. */
     if (run.interactive_window && run.screenshot_path == NULL && run.test_view == NULL &&

@@ -15276,6 +15276,15 @@ static int adh_p2_send_all(adh_p2_sock_t s, const void *buf, size_t n) {
 
 extern uint64_t sr_host_monotonic_ms(void);
 
+/* Host time only: no guest thread gets a turn. */
+static void net_test_sleep_ms(unsigned ms) {
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    adh_p2_usleep((unsigned long)ms * 1000ul);
+#endif
+}
+
 /* How far a synthetic real-TCP peer thread has got. Each stage is set after the bytes it names
  * have been read or sent, so a guest that sees it can count on them being on the socket. */
 enum {
@@ -15560,6 +15569,8 @@ static bool lp_room_open(void) {
 static int s_lp_wait_connected;
 static int s_lp_connected;
 static int s_lp_freed_at_term;
+static const char *s_lp_offline_path;   /* Go offline is turned on while the game hosts, paused (#4959) */
+static int s_lp_freed_while_paused;
 static uint16_t s_lp_ports[2];
 
 /* Whether nothing has 127.0.0.1:port bound: a bind of it succeeds. */
@@ -15579,6 +15590,8 @@ static bool lp_port_free(uint16_t port) {
 
 /* The game's ad hoc session as a game opens it: Net, Adhocctl, a handler and Create; with
  * s_lp_wait_connected, the wait for CONNECTED; then Term, which ends the session. */
+static bool lp_room_closed(void) { return lp_port_free(s_lp_ports[0]) && lp_port_free(s_lp_ports[1]); }
+
 static void lp_main_fn(CpuState *cpu) {
     const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
     for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
@@ -15597,6 +15610,17 @@ static void lp_main_fn(CpuState *cpu) {
                                lp_room_open();
     s_lp_connected = started && adh_state() == 1u && s_adh_events >= 1u &&
                      ADH_AT(0).event == 1 && ADH_AT(0).error == 0u;
+    if (s_lp_offline_path) {
+        const bool open = !lp_room_closed();
+        FILE *f = fopen(s_lp_offline_path, "wb");
+        if (f) fclose(f);
+        s_lp_freed_while_paused = 0;
+        for (int w = 0; open && w < 600 && !s_lp_freed_while_paused; w++) {
+            sr_net_paused_look();
+            s_lp_freed_while_paused = lp_room_closed();
+            net_test_sleep_ms(5u);
+        }
+    }
     (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
     /* Term ends the session, and the room with it. */
     s_lp_freed_at_term = lp_port_free(s_lp_ports[0]) && lp_port_free(s_lp_ports[1]);
@@ -15692,6 +15716,16 @@ static void test_local_play_host_lifecycle(void) {
     expect(nk_lan_host_listeners_opened() == opened && !lp_inbound(watch),
            "local play: a host address without its prefix is refused the same way");
 
+    /* Go offline (#4959): the same settings that connect or host below do neither, and the game
+     * plays alone as with online play off. */
+    nk_offline_force_for_test(true);
+    lp_run("1", spec, "127.0.0.1/8", 1);
+    expect(s_lp_connected, "offline: the game's group still completes alone");
+    lp_run("1", spec, NULL, 1);
+    expect(s_lp_connected && nk_lan_host_listeners_opened() == opened && !lp_inbound(watch),
+           "offline: nothing listens and nothing connects");
+    nk_offline_force_for_test(false);
+
     /* Not hosting: Online play as before; no listener of the runtime's. */
     lp_run("1", spec, NULL, 0);
     expect(nk_lan_host_listeners_opened() == opened,
@@ -15737,6 +15771,149 @@ static void test_local_play_host_lifecycle(void) {
            "local play: the game's own client creates its group on its own host (CONNECTED)");
     expect(s_lp_freed_at_term,
            "local play: sceNetAdhocctlTerm stops the host and frees both ports");
+
+    /* Go offline (#4959), turned on by any launcher while the hosting game is paused: its room
+     * closes with no guest thread running. Failing before: both ports took connections until
+     * somebody played on. */
+    static char offline_path[512];
+    snprintf(offline_path, sizeof(offline_path), "%s/hle_go_offline.file", HLE_BUILD_ROOT);
+    (void)remove(offline_path);
+    expect(nk_offline_use_file(offline_path) && !nk_offline(), "offline: not on yet");
+    s_lp_offline_path = offline_path;
+    opened = nk_lan_host_listeners_opened();
+    lp_run("1", spec, "127.0.0.1/8", 1);
+    expect(s_lp_connected && nk_lan_host_listeners_opened() == opened + 2u && s_lp_freed_while_paused,
+           "offline: a paused game closes the room it hosts");
+    s_lp_offline_path = NULL;
+    (void)remove(offline_path);
+    (void)nk_offline_use_file(NULL);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+/* #5896: this console joins a Local play room in which another player has its MAC address, as after
+ * a portable folder was copied. The host is the test's own, pumped while the game waits. */
+static NkLanHost *s_lp_twin_host;
+static int s_lp_twin_done;
+
+static void lp_twin_wait(CpuState *cpu, unsigned events) {
+    for (int i = 0; i < 80 && s_adh_events < events; i++) {
+        nk_lan_host_pump(s_lp_twin_host);
+        cpu->r[4] = 20000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+    }
+}
+
+static void lp_twin_main_fn(CpuState *cpu) {
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    s_adh_events = 0u;
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u &&
+               adh(0x0c622081u /* sceWlanGetEtherAddr */, ADH_P2_SELF_MAC, 0u, 0u) == 0u,
+           "same address: the console's own MAC");
+    uint8_t mac[6], login[NK_LOBBY_LOGIN_SIZE];
+    for (uint32_t i = 0u; i < 6u; i++) mac[i] = MEM_R8(ADH_P2_SELF_MAC + i);
+    adh_p2_sock_t twin = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(nk_lan_host_lobby_port(s_lp_twin_host));
+    const bool sent = twin != ADH_P2_BAD_SOCK && connect(twin, (struct sockaddr *)&sa, sizeof(sa)) == 0 &&
+                      nk_lobby_login(login, mac, "Twin", "TEST00001") == sizeof(login) &&
+                      send(twin, (const char *)login, sizeof(login), 0) == (int)sizeof(login);
+    NkLanHostStats st;
+    memset(&st, 0, sizeof(st));
+    for (int i = 0; sent && i < 80 && st.players == 0u; i++) {
+        nk_lan_host_pump(s_lp_twin_host);
+        nk_lan_host_stats(s_lp_twin_host, &st);
+        cpu->r[4] = 20000u;
+        (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+    }
+    expect(st.players == 1u, "same address: the other player is in the room first");
+
+    s_test_toasts = 0u;
+    s_test_toast_head[0] = s_test_toast_text[0] = '\0';
+    expect(adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
+               adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u,
+           "same address: the game asks for its group");
+    lp_twin_wait(cpu, 1u);
+    expect(s_adh_events == 1u && adh_state() == 0u && ADH_AT(0).event == 0 && ADH_AT(0).error == 0x80410b05u,
+           "same address: the game's request ends with ERROR/TIMEOUT, as after any lost lobby");
+    const bool told = s_test_toasts == 1u && strcmp(s_test_toast_head, "Another player has your console ID") == 0 &&
+                     strstr(s_test_toast_text, "Settings > Online and developer > Online play") != NULL &&
+                     strstr(s_test_toast_text, "New console ID") != NULL;
+    expect(told, "same address: the player reads the cause and the way out");
+    expect(adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u, "same address: a second try starts");
+    lp_twin_wait(cpu, 2u);
+    expect(s_adh_events == 2u && ADH_AT(1).event == 0 && ADH_AT(1).error == 0x80410b05u && s_test_toasts == 1u,
+           "same address: it ends the same way and says it no second time");
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+
+    /* A new session. This time a socket call reads the refusal, without the control thread's turn, and
+     * the game's own request is the first to meet the dead lobby. */
+    s_test_toasts = 0u;
+    s_test_toast_head[0] = '\0';
+    s_adh_events = 0u;
+    expect(adh(0xe1d621d7u /* sceNetAdhocInit */, 0u, 0u, 0u) == 0u && adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
+               adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
+           "same address: a new session");
+    MEM_W32(ADH_P2_LEN, 0u);
+    nk_lan_host_stats(s_lp_twin_host, &st);
+    const uint32_t refused = st.closed_bad_login;
+    unsigned after = 0u; /* reads after the host refused, for the answer to cross loopback */
+    for (int i = 0; i < 400 && after < 50u; i++) {
+        nk_lan_host_pump(s_lp_twin_host);
+        (void)adh(0xc7c1fc57u /* GetPdpStat */, ADH_P2_LEN, 0u, 0u);
+        nk_lan_host_stats(s_lp_twin_host, &st);
+        if (st.closed_bad_login > refused) after++;
+        net_test_sleep_ms(1u);
+    }
+    expect(s_test_toasts == 0u, "same address: nothing is said before the game asks");
+    expect(adh(ADH_NID_CREATE, adh_name(0, "LOCALGRP"), 0u, 0u) == 0u && s_test_toasts == 1u &&
+               strcmp(s_test_toast_head, "Another player has your console ID") == 0,
+           "same address: a request that meets the refusal first tells the player too");
+    lp_twin_wait(cpu, 1u);
+    expect(s_adh_events == 1u && ADH_AT(0).event == 0 && ADH_AT(0).error == 0x80410b05u && s_test_toasts == 1u,
+           "same address: and that request ends, with nothing said twice");
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)adh(0xa62c6f57u /* sceNetAdhocTerm */, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    if (twin != ADH_P2_BAD_SOCK) adh_p2_close_sock(twin);
+    s_lp_twin_done = 1;
+}
+
+static void test_local_play_same_address(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "same address: WSAStartup");
+#endif
+    NkLanHostConfig cfg;
+    char err[160], spec[64];
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.address = "127.0.0.1";
+    cfg.any_port_for_test = true;
+    s_lp_twin_host = nk_lan_host_start(&cfg, err, sizeof(err));
+    expect(s_lp_twin_host != NULL, "same address: the test's room opens");
+    if (s_lp_twin_host) {
+        snprintf(spec, sizeof(spec), "127.0.0.1:%u,%u", (unsigned)nk_lan_host_lobby_port(s_lp_twin_host),
+                 (unsigned)nk_lan_host_data_port(s_lp_twin_host));
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", spec);
+        hle_net_reset();
+        s_lp_twin_done = 0;
+        adh_run(ADH_P2_MAIN, lp_twin_main_fn);
+        expect(s_lp_twin_done, "same address: the game ran to its end");
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        adh_fixture_end(loaded_end);
+        nk_lan_host_stop(s_lp_twin_host);
+        s_lp_twin_host = NULL;
+    }
 #ifdef _WIN32
     WSACleanup();
 #endif
@@ -16578,6 +16755,7 @@ typedef struct {
     uint32_t peer_id;
     uint8_t mac[6], group[8], nick[128], rx[2048];
     size_t rx_len;
+    uint64_t heard_ms; /* host time of its last lobby byte */
 } MiniRelayPeer;
 
 typedef struct {
@@ -16615,6 +16793,8 @@ typedef struct {
     volatile int closed_unmatched_ptp_connects;
     volatile int last_login_ok;
     char last_login_nick[129], last_login_game[10];
+    atomic_int silence_limit_ms; /* closes a lobby connection silent for this long; 0 never */
+    atomic_int silence_drops;    /* lobby connections closed for that */
 #ifdef _WIN32
     uintptr_t th;
 #else
@@ -16667,6 +16847,15 @@ static void mr_send_stale_join_reply(adh_p2_sock_t fd) {
     mr_send(fd, bp, sizeof(bp));
 }
 
+/* After a reset Linux gives the error once and then the end; Windows gives the error every time. */
+static bool mr_would_block(void) {
+#ifdef _WIN32
+    return WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+#endif
+}
+
 static void mr_pump_once(AdhP2MiniRelay *r) {
     for (;;) {
         adh_p2_sock_t c = accept(r->lobby_lsn, NULL, NULL);
@@ -16677,6 +16866,7 @@ static void mr_pump_once(AdhP2MiniRelay *r) {
             if (!r->peers[i].active) {
                 memset(&r->peers[i], 0, sizeof(r->peers[i]));
                 r->peers[i].fd = c; r->peers[i].active = 1; r->peers[i].peer_id = (uint32_t)(i + 1);
+                r->peers[i].heard_ms = sr_host_monotonic_ms();
                 placed = 1; break;
             }
         }
@@ -16714,8 +16904,13 @@ static void mr_pump_once(AdhP2MiniRelay *r) {
         }
         while (p->rx_len < sizeof(p->rx)) {
             int n = recv(p->fd, (char *)(p->rx + p->rx_len), (int)(sizeof(p->rx) - p->rx_len), 0);
-            if (n > 0) p->rx_len += (size_t)n;
-            else { if (n == 0) closed = 1; break; }
+            if (n > 0) { p->rx_len += (size_t)n; p->heard_ms = sr_host_monotonic_ms(); }
+            else { if (n == 0 || !mr_would_block()) closed = 1; break; }
+        }
+        const int silence_limit = atomic_load(&r->silence_limit_ms);
+        if (silence_limit && sr_host_monotonic_ms() - p->heard_ms >= (uint64_t)silence_limit) {
+            closed = 1;
+            atomic_fetch_add(&r->silence_drops, 1);
         }
         while (p->rx_len > 0u) {
             const uint8_t op = p->rx[0];
@@ -16937,6 +17132,8 @@ static int mr_start(AdhP2MiniRelay *r) {
     r->data_port = ntohs(sa.sin_port);
     mr_nonblock(r->lobby_lsn); mr_nonblock(r->data_lsn);
     r->group_bssid[0] = 0x02u; r->group_bssid[5] = 0x77u;
+    atomic_init(&r->silence_limit_ms, 0);
+    atomic_init(&r->silence_drops, 0);
     for (int i = 0; i < 6; i++) r->peers[i].fd = ADH_P2_BAD_SOCK;
     for (int i = 0; i < 24; i++) { r->conns[i].fd = ADH_P2_BAD_SOCK; r->conns[i].kind = -1; r->conns[i].partner = -1; }
 #ifdef _WIN32
@@ -17147,6 +17344,156 @@ static void test_adhoc_d4_ptp_open_connect_regression(void) {
         adh_fixture_end(loaded_end);
         mr_stop(&srv);
         s_d4_srv = NULL;
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+/* ---- #4952 the room rule, as a game and its player meet it ---- */
+static AdhP2MiniRelay *s_fair_srv;
+static int s_fair_done, s_fair_heard;
+static int fair_step(CpuState *cpu, NkAdhocTransport *tp) {
+    NkLobbyEvent ev[8];
+    int in = 0;
+    const size_t n = tp->ops->take_events(tp, ev, 8u);
+    for (size_t i = 0u; i < n; i++) {
+        in |= ev[i].kind == NK_LOBBY_CONNECT_BSSID;
+        s_fair_heard += ev[i].kind == NK_LOBBY_CONNECT;
+    }
+    cpu->r[4] = 2000u;
+    (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+#ifdef _WIN32
+    Sleep(1u);
+#else
+    adh_p2_usleep(1000);
+#endif
+    return in;
+}
+
+/* Online play against a relay that is no Nakagawa: another player has the room, then this game asks
+ * for it, with "Play with PSP and PPSSPP players" on (the default) and off. The game always gets the
+ * room; a player who does not match is not in its peer list, and the player reads why. */
+static void fair_main_fn(CpuState *cpu) {
+    static const NkRoomTag ours = {{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}};
+    static const char older[] = "Update Nakagawa on every device and rebuild the game.";
+    static const char off[] = "\"Play with PSP and PPSSPP players\" is off in Settings.";
+    static const struct {
+        const NkRoomTag *other;
+        const char *build, *send, *cross_play; /* SR_ADHOC_BUILD, _ROOM_TAG and _CROSS_PLAY; NULL: not set */
+        const char *says; /* NULL: they play */
+        int seen;         /* the other player, whose switch is on, sees this one */
+    } cases[] = {
+        {&ours, "0123456789abcdef", "1", NULL, NULL, 1},
+        {NULL, "0123456789abcdef", "1", NULL, NULL, 1},
+        {NULL, "0123456789abcdef", "1", "1", NULL, 1},
+        {&ours, "fedcba9876543210", "1", "1", older, 0},
+        {&ours, "0123456789abcdef", "1", "0", NULL, 1},
+        {&ours, "fedcba9876543210", "1", "0", older, 0},
+        {NULL, "0123456789abcdef", "1", "0", off, 1},
+        /* No tag goes out before its card is answered: as v0.1.0, it plays with everybody. */
+        {&ours, "fedcba9876543210", "0", NULL, NULL, 1},
+        {&ours, "fedcba9876543210", NULL, NULL, NULL, 1},
+        {&ours, "fedcba9876543210", "0", "0", older, 1},
+        {&ours, "0123456789abcdef", "0", "0", NULL, 1},
+        /* Nor from a game whose build is not known. */
+        {&ours, "unknown", "1", NULL, NULL, 1},
+        {&ours, NULL, "1", NULL, NULL, 1},
+    };
+    static const uint8_t peer_mac[6] = {0x02u, 0x33u, 0x44u, 0x55u, 0x66u, 0x78u};
+    static const uint8_t grp[8] = {'F', 'A', 'I', 'R', 'R', 'O', 'O', 'M'};
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '4'};
+    char msg[360];
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u, "fair: sceNetInit");
+    for (size_t c = 0u; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        NkAdhocRelayConfig pcfg = {"127.0.0.1", s_fair_srv->lobby_port, s_fair_srv->data_port, 0u};
+        NkAdhocRelayClient *peer = nk_relay_client_create(&pcfg);
+        NkAdhocTransport *tp = nk_relay_client_transport(peer);
+        nk_relay_client_set_room_tag(peer, cases[c].other, true, true);
+        int peer_in = 0;
+        expect(tp->ops->login(tp, peer_mac, "Other", "TEST00004") == NK_NET_OK && tp->ops->connect(tp, grp) == NK_NET_OK,
+               "fair: the other player asks for the room");
+        for (int w = 0; w < 2000 && !peer_in; w++) peer_in = fair_step(cpu, tp);
+        expect(peer_in, "fair: the other player has the room");
+
+        const unsigned toasts = s_test_toasts;
+        for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+        for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+        hle_test_setenv("SR_ADHOC_BUILD", cases[c].build);
+        hle_test_setenv("SR_ADHOC_CROSS_PLAY", cases[c].cross_play);
+        hle_test_setenv("SR_ADHOC_ROOM_TAG", cases[c].send);
+        s_adh_events = 0u;
+        expect(adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
+               "fair: AdhocctlInit and AddHandler return 0");
+        expect(adh(ADH_NID_CONNECT, adh_name(0, "FAIRROOM"), 0u, 0u) == 0u, "fair: Connect returns 0");
+        s_fair_heard = 0;
+        for (int w = 0; w < 2000 && s_adh_events == 0u; w++) (void)fair_step(cpu, tp);
+        for (int w = 0; w < 50; w++) (void)fair_step(cpu, tp);
+        snprintf(msg, sizeof(msg), "fair case %u: the other player %s this one", (unsigned)c,
+                 cases[c].seen ? "hears of" : "does not hear of");
+        expect(s_fair_heard == cases[c].seen, msg);
+        const int joined = s_adh_events >= 1u && ADH_AT(0).event == 1 && ADH_AT(0).error == 0u && adh_state() == 1u;
+        snprintf(msg, sizeof(msg), "fair case %u: the game is in the room (state=%u events=%u)", (unsigned)c,
+                 adh_state(), s_adh_events);
+        expect(joined, msg);
+        MEM_W32(ADH_P2_LEN, 512u);
+        const uint32_t peers = adh(0xe162cb14u /* GetPeerList */, ADH_P2_LEN, ADH_P2_BUF, 0u);
+        snprintf(msg, sizeof(msg), "fair case %u: the other player is %s (0x%08x, %u bytes)", (unsigned)c,
+                 cases[c].says ? "not listed" : "listed", peers, MEM_R32(ADH_P2_LEN));
+        expect(peers == 0u && MEM_R32(ADH_P2_LEN) == (cases[c].says ? 0u : 152u), msg);
+        snprintf(msg, sizeof(msg), "fair case %u: the player reads \"%s\"", (unsigned)c, s_test_toast_text);
+        expect(cases[c].says ? s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Some players are hidden") == 0 &&
+                                   strcmp(s_test_toast_text, cases[c].says) == 0
+                             : s_test_toasts == toasts, msg);
+        expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u, "fair: AdhocctlTerm returns 0");
+        nk_relay_client_destroy(peer);
+        for (int w = 0; w < 50; w++) {
+            cpu->r[4] = 2000u;
+            (void)sr_syscall(cpu, NID_SCE_KERNEL_DELAY_THREAD);
+#ifdef _WIN32
+            Sleep(1u);
+#else
+            adh_p2_usleep(1000);
+#endif
+        }
+    }
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    s_fair_done = 1;
+}
+
+static void test_adhoc_room_rule(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "fair: WSAStartup");
+#endif
+    static AdhP2MiniRelay srv;
+    expect(mr_start(&srv), "fair: mini relay started");
+    if (srv.running) {
+        char srv_spec[64];
+        char *build = hle_test_env_save("SR_ADHOC_BUILD");
+        char *cross_play = hle_test_env_save("SR_ADHOC_CROSS_PLAY");
+        char *room_tag = hle_test_env_save("SR_ADHOC_ROOM_TAG");
+        snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port, (unsigned)srv.data_port);
+        s_fair_srv = &srv;
+        s_fair_done = 0;
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+        hle_net_reset();
+        adh_run(ADH_P2_MAIN, fair_main_fn);
+        expect(s_fair_done == 1, "fair: every case ran");
+        expect(srv.kicked == 0, "fair: the lobby put nobody out");
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+        hle_test_env_restore("SR_ADHOC_BUILD", build);
+        hle_test_env_restore("SR_ADHOC_CROSS_PLAY", cross_play);
+        hle_test_env_restore("SR_ADHOC_ROOM_TAG", room_tag);
+        adh_fixture_end(loaded_end);
+        mr_stop(&srv);
+        s_fair_srv = NULL;
     }
 #ifdef _WIN32
     WSACleanup();
@@ -17424,16 +17771,265 @@ static void d3_main_fn(CpuState *cpu) {
     s_d3_done = 1;
 }
 
+/* ---- #5954: a lobby lost in a match ends the game's sockets ------------------------------- */
+static AdhP2MiniRelay *s_lost_srv;
+static NkAdhocTransport *s_lost_peer;
+static int s_lost_done;
+
+static void lost_step(CpuState *cpu) {
+    s_lost_peer->ops->pump(s_lost_peer);
+    d3_step(cpu);
+}
+
+/* PdpRecv into ADH_P2_BUF; `timeout_us` 0 asks without waiting. */
+static uint32_t lost_pdp_recv(CpuState *cpu, int32_t pdp, uint32_t timeout_us) {
+    MEM_W32(ADH_P2_LEN, 64u);
+    return adh_call_full(0xdfe53e03u /* PdpRecv */, cpu->r[29], (uint32_t)pdp, ADH_P2_STAT, ADH_P2_PORT,
+                         ADH_P2_BUF, ADH_P2_LEN, timeout_us, timeout_us ? 0u : 1u /* nonblock */, 0u);
+}
+
+static uint32_t lost_pdp_send(CpuState *cpu, int32_t pdp) {
+    return adh_call_full(0xabed3790u /* PdpSend */, cpu->r[29], (uint32_t)pdp, ADH_P2_PEER_MAC, 0x5501u,
+                         ADH_P2_BUF, 4u, 0u, 1u /* nonblock */, 0u);
+}
+
+/* The peer's datagram of one byte reaches the game's socket. */
+static bool lost_pdp_works(CpuState *cpu, int peer_pdp, const uint8_t self_mac[6], int32_t pdp, char tag) {
+    if (s_lost_peer->ops->pdp_send(s_lost_peer, peer_pdp, self_mac, 0x5500u, &tag, 1u) != NK_NET_OK) return false;
+    uint32_t rc = 0x80410709u;
+    for (int w = 0; w < 400 && rc == 0x80410709u; w++) {
+        lost_step(cpu);
+        rc = lost_pdp_recv(cpu, pdp, 0u);
+    }
+    return rc == 0u && MEM_R8(ADH_P2_BUF) == (uint8_t)tag;
+}
+
+/* The server closes every lobby connection that is silent for half a second (a PING goes out every
+ * five). True once it closed `conns` of them. */
+static bool lost_by_silence(CpuState *cpu, int conns) {
+    const int before = atomic_load(&s_lost_srv->silence_drops);
+    atomic_store(&s_lost_srv->silence_limit_ms, 500);
+    const bool closed = adh_p2_wait_peer(cpu, &s_lost_srv->silence_drops, before + conns);
+    atomic_store(&s_lost_srv->silence_limit_ms, 0);
+    return closed;
+}
+
+/* A pause of LOST_PAUSE_MS of host time, longer than the server lets a player be silent. The other
+ * player's game goes on. */
+enum { LOST_PAUSE_LIMIT_MS = 8000, LOST_PAUSE_MS = 9000 };
+static uint64_t s_lost_pause_end;
+static SrPauseFrame lost_pause_frame(void) {
+    if (!s_lost_pause_end) s_lost_pause_end = sr_host_monotonic_ms() + (uint64_t)LOST_PAUSE_MS;
+    s_lost_peer->ops->pump(s_lost_peer);
+#ifdef _WIN32
+    Sleep(10u);
+#else
+    adh_p2_usleep(10000ul);
+#endif
+    return sr_host_monotonic_ms() >= s_lost_pause_end ? SR_PAUSE_FRAME_RESUME : SR_PAUSE_FRAME_CONTINUE;
+}
+
+static void lost_main_fn(CpuState *cpu) {
+    static const uint8_t peer_mac[6] = {0x02u, 0x54u, 0x54u, 0x54u, 0x54u, 0x54u};
+    const uint8_t grp[8] = {'L', 'O', 'S', 'T', 'G', 'R', 'P', '1'};
+    char msg[320];
+    NkAdhocRelayConfig pcfg = {"127.0.0.1", s_lost_srv->lobby_port, s_lost_srv->data_port, 0u};
+    NkAdhocRelayClient *peer_rc = nk_relay_client_create(&pcfg);
+    s_lost_peer = peer_rc ? nk_relay_client_transport(peer_rc) : NULL;
+    const bool peer_up = s_lost_peer &&
+                         s_lost_peer->ops->login(s_lost_peer, peer_mac, "LostPeer", "TEST00001") == NK_NET_OK &&
+                         s_lost_peer->ops->connect(s_lost_peer, grp) == NK_NET_OK;
+    expect(peer_up, "lost: the peer logs in");
+    if (!peer_up) goto cleanup;
+    const int peer_pdp = s_lost_peer->ops->pdp_open(s_lost_peer, 0x5501u);
+    const int peer_lsn = s_lost_peer->ops->ptp_listen(s_lost_peer, 0x5503u, 4);
+    for (int w = 0; w < 400 && atomic_load(&s_lost_srv->joins_answered) == 0; w++) lost_step(cpu);
+
+    /* In a match: a PDP socket, a PTP stream to the peer and a PTP listener. */
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_PEER_MAC + i, peer_mac[i]);
+    s_adh_events = 0u;
+    expect(adh_startup() && adh(ADH_NID_WLAN_ETHER, ADH_P2_SELF_MAC, 0u, 0u) == 0u &&
+               adh(ADH_NID_CREATE, adh_name(0, "LOSTGRP1"), 0u, 0u) == 0u &&
+               adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u, "lost: the game asks for the group");
+    uint8_t self_mac[6];
+    for (uint32_t i = 0u; i < 6u; i++) self_mac[i] = MEM_R8(ADH_P2_SELF_MAC + i);
+    for (int w = 0; w < 400 && adh_state() != 1u; w++) lost_step(cpu);
+    const int32_t pdp = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x5500u, 0x1000u);
+    const int32_t lsn = (int32_t)adh_call_full(0xe08bdac1u /* PtpListen */, cpu->r[29], ADH_P2_SELF_MAC,
+                                               0x5504u, 0x1000u, 100000u, 3u, 2u, 0u, 0u);
+    const int32_t ptp = (int32_t)adh_call_full(0x877f6d66u /* PtpOpen */, cpu->r[29], ADH_P2_SELF_MAC, 0x5502u,
+                                               ADH_P2_PEER_MAC, 0x5503u, 0x1000u, 100000u, 3u, 0u);
+    uint32_t conn_rc = 0xffffffffu;
+    for (int w = 0; w < 400 && conn_rc != 0u; w++) {
+        lost_step(cpu);
+        conn_rc = adh(0xfc6fc07bu /* PtpConnect */, (uint32_t)ptp, 0u, 1u /* nonblock */);
+    }
+    const bool in_match = adh_state() == 1u && s_adh_events == 1u && pdp > 0 && lsn > 0 && ptp > 0 &&
+                          conn_rc == 0u && peer_pdp >= 0 && peer_lsn >= 0 &&
+                          lost_pdp_works(cpu, peer_pdp, self_mac, pdp, 'a') && lost_pdp_send(cpu, pdp) == 0u;
+    snprintf(msg, sizeof(msg), "lost: in the group with working sockets (state=%u events=%u pdp=%d listen=%d "
+             "ptp=%d connect=0x%08x)", adh_state(), s_adh_events, pdp, lsn, ptp, conn_rc);
+    expect(in_match, msg);
+    if (!in_match) goto cleanup;
+
+    /* A paused game keeps its place: the server closes a lobby silent for 8 seconds, the pause takes 9.
+     * MUTANT: no sr_sched_pause_keep_alive -- the server closes the game's lobby in the pause. */
+    static const SrPauseHost pause_host = {.frame = lost_pause_frame};
+    const SrPauseHost *old_host = sr_sched_pause_host;
+    const int drops0 = atomic_load(&s_lost_srv->silence_drops);
+    const uint64_t pauses0 = sched_pause_count();
+    s_lost_pause_end = 0u;
+    atomic_store(&s_lost_srv->silence_limit_ms, LOST_PAUSE_LIMIT_MS);
+    sr_sched_pause_host = &pause_host;
+    const SrPauseVerdict asked = sched_pause_request(SR_PAUSE_SRC_SCRIPT);
+    for (int w = 0; w < 20 && sched_pause_count() == pauses0; w++) lost_step(cpu);
+    sr_sched_pause_host = old_host;
+    atomic_store(&s_lost_srv->silence_limit_ms, 0);
+    for (int w = 0; w < 20; w++) lost_step(cpu);
+    const int drops = atomic_load(&s_lost_srv->silence_drops) - drops0;
+    snprintf(msg, sizeof(msg), "lost: a paused game keeps its place in the match (verdict %d pauses %u closed %d "
+             "state %u events %u)", (int)asked, (unsigned)(sched_pause_count() - pauses0), drops, adh_state(),
+             s_adh_events);
+    expect(asked == SR_PAUSE_ACCEPTED && sched_pause_count() == pauses0 + 1u && drops == 0 && adh_state() == 1u &&
+               s_adh_events == 1u, msg);
+    expect(lost_pdp_works(cpu, peer_pdp, self_mac, pdp, 'p') && lost_pdp_send(cpu, pdp) == 0u,
+           "lost: its socket still works after the pause");
+    if (drops) goto cleanup;
+
+    /* The server closes the silent lobby and leaves the data streams open. The game gets its event
+     * and, if it ignores that, the answer of a lost data stream from every socket. What a PDP socket
+     * had received can still be read.
+     * MUTANT: adhoc_pump_lobby does not end the sockets -- each call below waits or succeeds. */
+    expect(s_lost_peer->ops->pdp_send(s_lost_peer, peer_pdp, self_mac, 0x5500u, "b", 1u) == NK_NET_OK,
+           "lost: a datagram is on its way");
+    for (int w = 0; w < 40; w++) lost_step(cpu);
+    expect(lost_by_silence(cpu, 2), "lost: the server closed the silent lobby connections");
+    for (int w = 0; w < 400 && s_adh_events < 2u; w++) lost_step(cpu);
+    expect(s_adh_events == 2u && ADH_AT(1).event == 2 && ADH_AT(1).error == 0x80410b09u && adh_state() == 0u,
+           "lost: the game gets one DISCONNECT");
+    const uint32_t queued_rc = lost_pdp_recv(cpu, pdp, 0u);
+    const uint8_t queued = MEM_R8(ADH_P2_BUF);
+    expect(queued_rc == 0u && queued == 'b', "lost: the datagram that had arrived is still read");
+    MEM_W32(ADH_P2_SDS, (uint32_t)pdp);
+    MEM_W32(ADH_P2_SDS + 4u, 0x0003u);
+    MEM_W32(ADH_P2_SDS + 8u, 0u);
+    const uint32_t poll_rc = adh(0x7a662d6bu /* PollSocket */, ADH_P2_SDS, 1u, 100000u);
+    const uint32_t poll_ev = MEM_R32(ADH_P2_SDS + 8u);
+    const uint32_t recv_rc = lost_pdp_recv(cpu, pdp, 1000000u);
+    const uint32_t send_rc = lost_pdp_send(cpu, pdp);
+    MEM_W32(ADH_P2_LEN, 4u);
+    const uint32_t ptp_recv_rc = adh_call5(0x8bea2b3eu /* PtpRecv */, (uint32_t)ptp, ADH_P2_BUF, ADH_P2_LEN,
+                                           1000000u, 0u);
+    MEM_W32(ADH_P2_LEN, 4u);
+    const uint32_t ptp_send_rc = adh_call5(0x4da4c788u /* PtpSend */, (uint32_t)ptp, ADH_P2_BUF, ADH_P2_LEN,
+                                           1000000u, 0u);
+    const uint32_t accept_rc = adh_call5(0x9df81198u /* PtpAccept */, (uint32_t)lsn, 0u, 0u, 1000000u, 0u);
+    snprintf(msg, sizeof(msg), "lost: every socket answers DISCONNECTED (PdpRecv 0x%08x PdpSend 0x%08x PtpRecv "
+             "0x%08x PtpSend 0x%08x PtpAccept 0x%08x)", recv_rc, send_rc, ptp_recv_rc, ptp_send_rc, accept_rc);
+    expect(recv_rc == 0x8041070cu && send_rc == 0x8041070cu && ptp_recv_rc == 0x8041070cu &&
+               ptp_send_rc == 0x8041070cu && accept_rc == 0x8041070cu, msg);
+    snprintf(msg, sizeof(msg), "lost: PollSocket raises DISCONNECT (rc 0x%08x events 0x%x)", poll_rc, poll_ev);
+    expect(poll_rc == 0x80410717u && (poll_ev & 0x0800u) != 0u, msg);
+    for (int w = 0; w < 60; w++) lost_step(cpu);
+    expect(s_adh_events == 2u, "lost: no second event follows");
+
+    /* The game connects again and is in a group: the old sockets stay ended, a new one works. */
+    for (uint32_t i = 0u; i < 6u; i++) MEM_W8(ADH_P2_SELF_MAC + i, self_mac[i]);
+    s_adh_events = 0u;
+    expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u && adh_init(0x2000u, 0x30u, ADH_ID) == 0u &&
+               adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u &&
+               adh(ADH_NID_CREATE, adh_name(0, "LOSTGRP1"), 0u, 0u) == 0u, "lost: the game connects again");
+    for (int w = 0; w < 400 && adh_state() != 1u; w++) lost_step(cpu);
+    const uint32_t old_recv = lost_pdp_recv(cpu, pdp, 0u), old_send = lost_pdp_send(cpu, pdp);
+    MEM_W32(ADH_P2_LEN, 4u);
+    const uint32_t old_ptp = adh_call5(0x8bea2b3eu /* PtpRecv */, (uint32_t)ptp, ADH_P2_BUF, ADH_P2_LEN, 0u, 1u);
+    snprintf(msg, sizeof(msg), "lost: in a group again, the old sockets stay DISCONNECTED (state %u PdpRecv "
+             "0x%08x PdpSend 0x%08x PtpRecv 0x%08x)", adh_state(), old_recv, old_send, old_ptp);
+    expect(adh_state() == 1u && old_recv == 0x8041070cu && old_send == 0x8041070cu && old_ptp == 0x8041070cu, msg);
+    expect(adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)pdp, 0u, 0u) == 0u, "lost: the old socket is deleted");
+    const int32_t pdp2 = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x5500u, 0x1000u);
+    for (int w = 0; w < 40; w++) lost_step(cpu); /* the new stream reaches the server */
+    expect(pdp2 > 0 && lost_pdp_works(cpu, peer_pdp, self_mac, pdp2, 'c'), "lost: a new socket receives");
+
+    /* Out of a group nothing changes: the sockets of a game that left its group stay as they are. */
+    s_adh_events = 0u;
+    expect(adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u, "lost: the game leaves its group");
+    for (int w = 0; w < 400 && s_adh_events < 1u; w++) lost_step(cpu);
+    const bool left = s_adh_events == 1u && ADH_AT(0).event == 2 && ADH_AT(0).error == 0u;
+    expect(left && lost_by_silence(cpu, 1), "lost: the server closed the lobby of a game in no group");
+    for (int w = 0; w < 60; w++) lost_step(cpu);
+    const uint32_t idle_recv = lost_pdp_recv(cpu, pdp2, 0u), idle_send = lost_pdp_send(cpu, pdp2);
+    snprintf(msg, sizeof(msg), "lost: outside a group the socket waits as before (events %u PdpRecv 0x%08x "
+             "PdpSend 0x%08x)", s_adh_events, idle_recv, idle_send);
+    expect(s_adh_events == 1u && idle_recv == 0x80410709u && idle_send == 0u, msg);
+cleanup:
+    nk_relay_client_destroy(peer_rc);
+    s_lost_peer = NULL;
+    (void)adh(0xa62c6f57u /* AdhocTerm */, 0u, 0u, 0u);
+    (void)adh(ADH_NID_TERM, 0u, 0u, 0u);
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    expect(sr_sched_pause_keep_alive == NULL, "lost: no pause calls into an ended session");
+    s_lost_done = 1;
+}
+
+static void test_adhoc_lobby_lost_in_a_match(void) {
+#ifdef _WIN32
+    WSADATA wsa;
+    expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "lost: WSAStartup");
+#endif
+    AdhP2MiniRelay srv;
+    expect(mr_start(&srv), "lost: mini relay started");
+    if (srv.running) {
+        s_lost_srv = &srv;
+        char srv_spec[64];
+        snprintf(srv_spec, sizeof(srv_spec), "127.0.0.1:%u,%u", (unsigned)srv.lobby_port,
+                 (unsigned)srv.data_port);
+        s_lost_done = 0;
+        const uint32_t loaded_end = adh_fixture_begin();
+        hle_test_setenv("SR_ADHOC_ENABLED", "1");
+        hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
+        hle_net_reset();
+        adh_run(ADH_P2_MAIN, lost_main_fn);
+        expect(s_lost_done == 1, "lost: flow completed");
+        hle_net_reset();
+        hle_test_setenv("SR_ADHOC_ENABLED", NULL);
+        hle_test_setenv("SR_ADHOC_SERVER", NULL);
+        hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+        adh_fixture_end(loaded_end);
+        mr_stop(&srv);
+        s_lost_srv = NULL;
+    }
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
 /* ---- Online play turned off in the launcher while the game runs (#1139) ------------------- */
 static AdhP2MiniRelay *s_off_srv;
 static const char *s_off_path;
 static int s_off_done;
+/* How online play is turned off: by the launcher that started the game (SR_ADHOC_OFF_FILE), or by
+ * Go offline's own file, which any launcher may write (#4959), with the game going on or paused. */
+enum { OFF_BY_LAUNCHER, OFF_BY_GO_OFFLINE, OFF_BY_GO_OFFLINE_PAUSED };
+static int s_off_how;
 
 static int off_active_peers(void) {
     int n = 0;
     for (int i = 0; i < 6; i++) n += s_off_srv->peers[i].active ? 1 : 0;
     return n;
 }
+
+/* What the pause loop does, for up to 3 s and until `done`: no guest thread gets a turn. */
+static bool off_paused_until(bool (*done)(void)) {
+    for (int w = 0; w < 600; w++) {
+        sr_net_paused_look();
+        if (done()) return true;
+        net_test_sleep_ms(5u);
+    }
+    return false;
+}
+static bool off_server_empty(void) { return off_active_peers() == 0; }
 
 static void off_main_fn(CpuState *cpu) {
     char msg[288];
@@ -17469,6 +18065,10 @@ static void off_main_fn(CpuState *cpu) {
     FILE *marker = fopen(s_off_path, "wb");
     expect(marker != NULL, "off: the marker file is written");
     if (marker) fclose(marker);
+    if (s_off_how == OFF_BY_GO_OFFLINE_PAUSED) {
+        expect(off_paused_until(off_server_empty) && s_adh_events == 1u,
+               "off: a paused game leaves the relay with no guest thread running");
+    }
     /* The runtime looks at most every 250 ms of host time; give it up to 3 s. */
     for (int w = 0; w < 600 && (s_adh_events < 2u || off_active_peers() != 0); w++) d3_step(cpu);
     snprintf(msg, sizeof(msg),
@@ -17479,6 +18079,8 @@ static void off_main_fn(CpuState *cpu) {
     expect(s_adh_events == 2u && ADH_AT(1).event == 2 && ADH_AT(1).error == 0x80410b09u &&
            adh_state() == 0u && off_active_peers() == 0, msg);
     expect(adh_ff_works(), "off: fast forward works again after online play was turned off");
+    expect(nk_offline() == (s_off_how != OFF_BY_LAUNCHER),
+           "off: only Go offline refuses every connection of the run (#4959)");
     expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u &&
            net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u) == 0u, "off: Term");
     /* The game starts ad hoc again in the same run: no connection is made. */
@@ -17498,7 +18100,8 @@ static void off_main_fn(CpuState *cpu) {
     s_off_done = 1;
 }
 
-static void test_adhoc_turned_off_in_launcher(void) {
+static void test_adhoc_turned_off_in_launcher(int how) {
+    s_off_how = how;
 #ifdef _WIN32
     WSADATA wsa;
     expect(WSAStartup(MAKEWORD(2, 2), &wsa) == 0, "off: WSAStartup");
@@ -17519,10 +18122,12 @@ static void test_adhoc_turned_off_in_launcher(void) {
         hle_test_setenv("SR_ADHOC_ENABLED", "1");
         hle_test_setenv("SR_ADHOC_SERVER", srv_spec);
         hle_test_setenv("SR_ADHOC_PORT_OFFSET", "0");
-        hle_test_setenv("SR_ADHOC_OFF_FILE", path);
+        if (how == OFF_BY_LAUNCHER) hle_test_setenv("SR_ADHOC_OFF_FILE", path);
+        else expect(nk_offline_use_file(path) && !nk_offline(), "off: online before the file is there");
         hle_net_reset();
         adh_run(ADH_P2_MAIN, off_main_fn);
         expect(s_off_done == 1, "off: turned-off regression finished");
+        (void)nk_offline_use_file(NULL);
         hle_net_reset();
         hle_test_setenv("SR_ADHOC_ENABLED", NULL);
         hle_test_setenv("SR_ADHOC_SERVER", NULL);
@@ -17540,7 +18145,7 @@ static void test_adhoc_turned_off_in_launcher(void) {
 }
 
 /* ---- Online play turned off after the lobby is gone: the data streams end too (#1139) ------ */
-/* The lobby can be lost while a game's data streams still run (they use their own connections to
+/* A game can still open data streams after the lobby was lost (they use their own connections to
  * the relay). Turning Online play off must end those as well, and no socket may open after it.
  * (a) a PDP socket's stream, (b) a live PTP stream the game is sending on, (c) new sockets,
  * (d) the new login that the next scan makes after a lost lobby. */
@@ -17616,15 +18221,15 @@ static void offd_main_fn(CpuState *cpu) {
     expect(adh(0xe1d621d7u /* AdhocInit */, 0x20000u, 0u, 0u) == 0u, "offd: AdhocInit");
 
     if (s_offd_case == 0) {
-        /* (a) A PDP socket whose stream outlives the lobby. */
+        /* (a) A PDP socket made after the lobby was lost. */
+        offd_kill_lobby(cpu);
         const int32_t pdp = (int32_t)adh_call_full(0x6f92741bu /* PdpCreate */, cpu->r[29],
                                                    ADH_P2_SELF_MAC, 0x5100u, 0x2000u, 0u, 0u, 0u, 0u, 0u);
         for (int w = 0; w < 200 && offd_guest_conns(peer_mac) != 1; w++) d3_step(cpu);
         snprintf(msg, sizeof(msg), "offd.a: PdpCreate opens one data stream (id=%d streams=%d)", pdp,
                  offd_guest_conns(peer_mac));
         expect(pdp > 0 && offd_guest_conns(peer_mac) == 1, msg);
-        offd_kill_lobby(cpu);
-        snprintf(msg, sizeof(msg), "offd.a: the lobby is lost and the PDP stream still runs "
+        snprintf(msg, sizeof(msg), "offd.a: the lobby is lost and the PDP stream runs "
                                    "(events=%u state=%u streams=%d)",
                  s_adh_events, adh_state(), offd_guest_conns(peer_mac));
         expect(s_adh_events == 2u && ADH_AT(1).event == 2 && adh_state() == 0u &&
@@ -17650,7 +18255,8 @@ static void offd_main_fn(CpuState *cpu) {
                                    "(rc=0x%08x streams=%d)", again, offd_guest_conns(peer_mac));
         expect(again == 0x8041070fu && offd_guest_conns(peer_mac) == 0, msg);
     } else if (s_offd_case == 1) {
-        /* (b) A PTP stream the game is sending on, still live after the lobby is lost. */
+        /* (b) A PTP stream the game is sending on, opened after the lobby was lost. */
+        offd_kill_lobby(cpu);
         const int peer_lsn = tp->ops->ptp_listen(tp, 0x5201u, 4);
         for (int w = 0; w < 40; w++) {
             tp->ops->pump(tp);
@@ -17675,7 +18281,6 @@ static void offd_main_fn(CpuState *cpu) {
         const char *chunks[3] = {"AAAA", "BBBB", "CCCC"};
         uint32_t send_rc[3] = {0xffffffffu, 0xffffffffu, 0xffffffffu};
         for (int k = 0; k < 3; k++) {
-            if (k == 1) offd_kill_lobby(cpu);
             if (k == 2) {
                 offd_turn_off();
                 for (int w = 0; w < 600 && offd_guest_conns(peer_mac) != 0; w++) {
@@ -17700,7 +18305,7 @@ static void offd_main_fn(CpuState *cpu) {
                 d3_step(cpu);
             }
             if (k == 1) {
-                snprintf(msg, sizeof(msg), "offd.b: after the lobby is lost the stream still carries "
+                snprintf(msg, sizeof(msg), "offd.b: with the lobby lost the stream carries "
                                            "data (events=%u state=%u send=0x%08x streams=%d)",
                          s_adh_events, adh_state(), send_rc[1], offd_guest_conns(peer_mac));
                 expect(s_adh_events == 2u && adh_state() == 0u && send_rc[1] == 0u &&
@@ -83394,6 +83999,7 @@ enum {
     ADH2P_ROLE_HOST = 1,
     ADH2P_ROLE_JOIN = 2,
     ADH2P_ROLE_OFFLINE = 3,
+    ADH2P_ROLE_HIDDEN = 4,    /* joins the room with another build */
     ADH2P_WAIT_MS = 20000,    /* host time either child waits for the other at each meeting point */
     ADH2P_CHILD_MS = 90000,   /* host time the parent gives each child before stopping it */
     ADH2P_PORTS_TAKEN = 75,   /* a hosting child's exit status: another program bound a port it was given */
@@ -83450,14 +84056,18 @@ static unsigned s_adh2p_pdp_sent;
 
 /* Sends this console's datagram to the peer every call, and reads one if one is waiting. Done
  * once the peer's datagram came in and this console has sent at least 20 after that, so the peer,
- * which may have opened its socket later, gets one too. */
+ * which may have opened its socket later, gets one too. A Local play host that has its datagram may
+ * leave first, which closes the room: the joiner's send then answers DISCONNECTED (#5954), and it is
+ * done as well. Whether the host got its datagram is the host's own check. */
 static int adh2p_pdp_exchanged(int role) {
     const char *mine = role == ADH2P_ROLE_HOST ? "FROM_HOST" : "FROM_JOIN";
     const char *theirs = role == ADH2P_ROLE_HOST ? "FROM_JOIN" : "FROM_HOST";
     for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_P2_BUF + 256u + i, (uint8_t)mine[i]);
-    if (adh_call_full(0xabed3790u /* PdpSend */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id, ADH_P2_PEER_MAC,
-                      ADH2P_PDP_PORT, ADH_P2_BUF + 256u, 9u, 0u, 1u /* NONBLOCK */, 0u) == 0u)
-        s_adh2p_pdp_sent++;
+    const uint32_t send_rc =
+        adh_call_full(0xabed3790u /* PdpSend */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id, ADH_P2_PEER_MAC,
+                      ADH2P_PDP_PORT, ADH_P2_BUF + 256u, 9u, 0u, 1u /* NONBLOCK */, 0u);
+    if (send_rc == 0u) s_adh2p_pdp_sent++;
+    const int room_closed = s_adh2p_local_ready && role == ADH2P_ROLE_JOIN && send_rc == 0x8041070cu;
     MEM_W32(ADH_P2_LEN, 64u);
     MEM_W16(ADH_P2_PORT, 0u);
     if (adh_call_full(0xdfe53e03u /* PdpRecv */, s_adh2p_sp, (uint32_t)s_adh2p_pdp_id, ADH_P2_BUF + 512u,
@@ -83473,7 +84083,7 @@ static int adh2p_pdp_exchanged(int role) {
             s_adh2p_pdp_sent = 0u;
         }
     }
-    return s_adh2p_pdp_got && s_adh2p_pdp_sent >= 20u;
+    return s_adh2p_pdp_got && (s_adh2p_pdp_sent >= 20u || room_closed);
 }
 
 static void adh2p_main_fn(CpuState *cpu) {
@@ -83617,6 +84227,49 @@ static void adh2p_main_fn(CpuState *cpu) {
     s_adh2p_done = 1;
 }
 
+static int adh2p_request_ended(int events) {
+    return s_adh_events >= (uint32_t)events;
+}
+
+/* A game whose build is not the room's (#4952): it has the room, as if nobody
+ * else were in it, and the player is told why once for each ad hoc session however often the game joins.
+ * The hosting child, which waits for one peer, never sees it. */
+static void adh2p_hidden_fn(CpuState *cpu) {
+    static const char *const says[] = {"Update Nakagawa on every device"};
+    const char product[9] = {'T', 'E', 'S', 'T', '0', '0', '0', '0', '1'};
+    char msg[240];
+    for (uint32_t i = 0u; i < 4u; i++) MEM_W8(ADH_ID + i, 0u);
+    for (uint32_t i = 0u; i < 9u; i++) MEM_W8(ADH_ID + 4u + i, (uint8_t)product[i]);
+    expect(net_call(ADH_NID_NET_INIT, 0x20000u, 0x20u, 0x1000u, 0x20u, 0x1000u) == 0u, "hidden join: sceNetInit returns 0");
+    for (size_t c = 0u; c < sizeof(says) / sizeof(says[0]); c++) {
+        const unsigned toasts = s_test_toasts;
+        hle_test_setenv("SR_ADHOC_BUILD", "fedcba9876543210");
+        s_adh_events = 0u;
+        expect(adh_init(0x2000u, 0x30u, ADH_ID) == 0u && adh(ADH_NID_ADD_HANDLER, ADH_HANDLER, 0u, 0u) == 0u,
+               "hidden join: AdhocctlInit and AddHandler return 0");
+        for (int ask = 0; ask < 2; ask++) {
+            expect(adh(ADH_NID_CONNECT, adh_name(0, "NKTWOPRC"), 0u, 0u) == 0u, "hidden join: Connect returns 0");
+            const int joined = adh2p_wait(cpu, adh2p_request_ended, 2 * ask + 1);
+            snprintf(msg, sizeof(msg), "hidden join %s, ask %d: the game has the room (state=%u events=%u)",
+                     says[c], ask, adh_state(), s_adh_events);
+            expect(joined && ADH_AT(2 * ask).event == 1 && ADH_AT(2 * ask).error == 0u && adh_state() == 1u, msg);
+            MEM_W32(ADH_P2_LEN, 512u);
+            expect(adh(ADH_NID_PEER_LIST, ADH_P2_LEN, ADH_P2_BUF, 0u) == 0u && MEM_R32(ADH_P2_LEN) == 0u,
+                   "hidden join: with nobody in it");
+            expect(adh(ADH_NID_DISCONNECT, 0u, 0u, 0u) == 0u && adh2p_wait(cpu, adh2p_request_ended, 2 * ask + 2) &&
+                       ADH_AT(2 * ask + 1).event == 2 && ADH_AT(2 * ask + 1).error == 0u,
+                   "hidden join: Disconnect gives the DISCONNECT event with error 0");
+        }
+        snprintf(msg, sizeof(msg), "hidden join: the player is told once, and why (%u: %s: %s)",
+                 s_test_toasts - toasts, s_test_toast_head, s_test_toast_text);
+        expect(s_test_toasts == toasts + 1u && strcmp(s_test_toast_head, "Some players are hidden") == 0 &&
+                   strstr(s_test_toast_text, says[c]), msg);
+        expect(adh(ADH_NID_TERM, 0u, 0u, 0u) == 0u, "hidden join: AdhocctlTerm returns 0");
+    }
+    (void)net_call(ADH_NID_NET_TERM, 0u, 0u, 0u, 0u, 0u);
+    s_adh2p_done = 1;
+}
+
 /* With Online play off the same calls stay on the lone-console path: the PDP and matching calls
  * refuse 0x80010086 and nothing opens a socket (the parent checks that the relay saw no login). */
 static void adh2p_offline_fn(CpuState *cpu) {
@@ -83662,7 +84315,8 @@ static int run_adhoc_two_process_child(int role, bool local) {
     s_adh2p_done = 0;
     s_adh2p_ports_taken = 0;
     s_adh2p_local_ready = ready;
-    adh_run(ADH_P2_MAIN, role == ADH2P_ROLE_OFFLINE ? adh2p_offline_fn : adh2p_main_fn);
+    adh_run(ADH_P2_MAIN, role == ADH2P_ROLE_OFFLINE   ? adh2p_offline_fn
+                         : role == ADH2P_ROLE_HIDDEN  ? adh2p_hidden_fn : adh2p_main_fn);
     s_adh2p_local_ready = NULL;
     free(ready);
     hle_net_reset();
@@ -83779,6 +84433,10 @@ static void test_adhoc_two_process_loopback(const char *self) {
     hle_test_setenv("SR_ADHOC_ENABLED", "1");
     hle_test_setenv("SR_ADHOC_SERVER", server);
     hle_test_setenv("SR_ADHOC_PORT_OFFSET", NULL);
+    char *saved_build = hle_test_env_save("SR_ADHOC_BUILD");
+    hle_test_setenv("SR_ADHOC_BUILD", "0123456789abcdef"); /* both games' (#4952) */
+    char *saved_tag = hle_test_env_save("SR_ADHOC_ROOM_TAG");
+    hle_test_setenv("SR_ADHOC_ROOM_TAG", "1");
     /* The launcher's shutdown marker is the caller's, not this cell's: the children start with none. */
     char *saved_off_file = hle_test_env_save("SR_ADHOC_OFF_FILE");
     hle_test_setenv("SR_ADHOC_OFF_FILE", NULL);
@@ -83819,6 +84477,8 @@ static void test_adhoc_two_process_loopback(const char *self) {
     hle_test_setenv("SR_ADHOC_ENABLED", NULL);
     hle_test_setenv("SR_ADHOC_SERVER", NULL);
     hle_test_env_restore("SR_ADHOC_OFF_FILE", saved_off_file);
+    hle_test_env_restore("SR_ADHOC_BUILD", saved_build);
+    hle_test_env_restore("SR_ADHOC_ROOM_TAG", saved_tag);
     mr_stop(&relay);
 }
 
@@ -83840,7 +84500,8 @@ static bool adh2p_free_ports(uint16_t *lobby, uint16_t *data) {
     return found;
 }
 
-/* The first process hosts Local play on two free loopback ports and the second joins it. When
+/* The first process hosts Local play on two free loopback ports, one of another build
+ * comes and goes unseen, and one like it joins. When
  * another program binds one of those ports before the host does, the host exits with
  * ADH2P_PORTS_TAKEN and the test starts it again on fresh ports, at most ADH2P_PORT_TRIES times. */
 static void test_local_play_two_process(const char *self) {
@@ -83850,7 +84511,8 @@ static void test_local_play_two_process(const char *self) {
     expect(self && n > 0 && (size_t)n < sizeof(marker), "local play two-process: fixture paths");
     if (!self || n <= 0 || (size_t)n >= sizeof(marker)) return;
     const char *const env[] = {"SR_ADHOC_ENABLED", "SR_ADHOC_SERVER", "SR_ADHOC_OFF_FILE",
-                               "SR_ADHOC_PORT_OFFSET", "SR_LOCAL_PLAY_HOST", "NK_HLE_LOCAL_PLAY_READY"};
+                               "SR_ADHOC_PORT_OFFSET", "SR_LOCAL_PLAY_HOST", "NK_HLE_LOCAL_PLAY_READY",
+                               "SR_ADHOC_BUILD", "SR_ADHOC_ROOM_TAG"};
     char *saved[sizeof(env) / sizeof(env[0])];
     for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++) saved[i] = hle_test_env_save(env[i]);
     Adh2pChild host = {0}, join = {0};
@@ -83862,7 +84524,7 @@ static void test_local_play_two_process(const char *self) {
         found = adh2p_free_ports(&lobby, &data);
         if (!found) break;
         snprintf(server, sizeof(server), "127.0.0.1:%u,%u", (unsigned)lobby, (unsigned)data);
-        const char *const values[] = {"1", server, NULL, NULL, "127.0.0.1/8", marker};
+        const char *const values[] = {"1", server, NULL, NULL, "127.0.0.1/8", marker, "0123456789abcdef", "1"};
         for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++)
             expect(hle_test_setenv(env[i], values[i]), "local play two-process: set child environment");
         nk_remove_utf8(marker);
@@ -83889,11 +84551,20 @@ static void test_local_play_two_process(const char *self) {
     snprintf(msg, sizeof(msg), "local play two-process: the host process created the group "
              "(another program took a port on %d of %d tries)", taken, tries);
     expect(group_ready, msg);
-    if (group_ready && hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL))
+    /* First a game that does not match, to its end; the hosting child then expects one peer, the
+     * joiner, so it never sees the hidden one. */
+    int hidden_rc = -1;
+    if (group_ready && hle_test_setenv("SR_LOCAL_PLAY_HOST", NULL)) {
+        Adh2pChild hidden = {0};
+        adh2p_spawn(&hidden, self, "--local-play-two-process-hidden");
+        hidden_rc = adh2p_reap(&hidden, ADH2P_CHILD_MS);
         adh2p_spawn(&join, self, "--local-play-two-process-join");
+    }
     for (size_t i = 0; i < sizeof(env) / sizeof(env[0]); i++) hle_test_env_restore(env[i], saved[i]);
     const int host_rc = adh2p_reap(&host, ADH2P_CHILD_MS);
     const int join_rc = adh2p_reap(&join, ADH2P_CHILD_MS);
+    snprintf(msg, sizeof(msg), "local play two-process: the hidden runtime passes all guest checks (exit %d)", hidden_rc);
+    expect(hidden_rc == 0, msg);
     snprintf(msg, sizeof(msg), "local play two-process: the hosting runtime passes all guest checks (exit %d)", host_rc);
     expect(host_rc == 0, msg);
     snprintf(msg, sizeof(msg), "local play two-process: the joining runtime passes all guest checks (exit %d)", join_rc);
@@ -88235,6 +88906,8 @@ static int hle_selftest_main(int argc, char **argv) {
         return run_adhoc_two_process_child(ADH2P_ROLE_HOST, true);
     if (argc > 1 && strcmp(argv[1], "--local-play-two-process-join") == 0)
         return run_adhoc_two_process_child(ADH2P_ROLE_JOIN, true);
+    if (argc > 1 && strcmp(argv[1], "--local-play-two-process-hidden") == 0)
+        return run_adhoc_two_process_child(ADH2P_ROLE_HIDDEN, true);
     if (argc > 1 && strcmp(argv[1], "--local-play-two-process") == 0) {
         test_local_play_two_process(argv[0]);
         fprintf(stderr, "local-play-two-process: %d checks, %d failures\n", s_checks, s_failures);
@@ -88293,12 +88966,16 @@ static int hle_selftest_main(int argc, char **argv) {
         test_adhoc_audit_20261117_u02_scan();
         test_adhoc_online_real_tcp_loopback_e2e();
         test_local_play_host_lifecycle();
+        test_local_play_same_address();
         test_online_play_is_stock_only();
         test_adhoc_d2_d12_regressions();
         test_adhoc_d1_lifetime_across_term();
         test_adhoc_d4_ptp_open_connect_regression();
+        test_adhoc_room_rule();
         test_adhoc_d3_dead_and_silent_lobby();
-        test_adhoc_turned_off_in_launcher();
+        test_adhoc_lobby_lost_in_a_match();
+        for (int how = OFF_BY_LAUNCHER; how <= OFF_BY_GO_OFFLINE_PAUSED; how++)
+            test_adhoc_turned_off_in_launcher(how);
         test_adhoc_turned_off_ends_data_streams();
         test_adhoc_pause_and_reconnect();
         test_adhoc_d8_d9_regressions();
@@ -88547,11 +89224,15 @@ static int hle_selftest_main(int argc, char **argv) {
     test_adhoc_audit_20261117_u02_scan();
     test_adhoc_online_real_tcp_loopback_e2e();
     test_local_play_host_lifecycle();
+    test_local_play_same_address();
     test_adhoc_d2_d12_regressions();
     test_adhoc_d1_lifetime_across_term();
     test_adhoc_d4_ptp_open_connect_regression();
+    test_adhoc_room_rule();
     test_adhoc_d3_dead_and_silent_lobby();
-    test_adhoc_turned_off_in_launcher();
+    test_adhoc_lobby_lost_in_a_match();
+    for (int how = OFF_BY_LAUNCHER; how <= OFF_BY_GO_OFFLINE_PAUSED; how++)
+        test_adhoc_turned_off_in_launcher(how);
     test_adhoc_turned_off_ends_data_streams();
     test_adhoc_pause_and_reconnect();
     test_adhoc_d8_d9_regressions();

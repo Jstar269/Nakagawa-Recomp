@@ -27,9 +27,31 @@ typedef struct NkAdhocRelayConfig {
 NkAdhocRelayClient *nk_relay_client_create(const NkAdhocRelayConfig *cfg);
 void nk_relay_client_destroy(NkAdhocRelayClient *client);
 
+/* Who plays with whom in a room (#4952): Nakagawa players whose games have one build, and, when cross_play
+ * is true, players without a room tag (a PSP, PPSSPP, an older Nakagawa). After this call, made while
+ * logged out, each login carries this game's room tag when `send` is true, and the client hides every
+ * player of a room who does not match (nk_room_tag_compare):
+ *  - The caller never hears of a hidden player: not of its coming, not of its leave. Nobody is
+ *    refused a room and nobody leaves one, so a room that plays goes on whoever comes.
+ *  - No data passes either way. Nothing goes to a hidden player, and what arrives reaches the game
+ *    only from a player the lobby has named and who matches. While a join is unanswered it waits for
+ *    the names; before the first join of a login no name is known and nothing is checked.
+ *  - The later player reads why. The lobby names every member to a joiner before it sends the
+ *    group's BSSID, so that event says, in `hidden`, why the first hidden member is hidden.
+ *  - Two tagged players compare the same two tags, so they hide each other. A player without a tag
+ *    cannot hide anybody: it has a silent member in its list until that one leaves.
+ *  - The tag and cross_play are fixed at the login. cross_play is not sent.
+ * A tag that is not sent is for cross_play false alone: the others take this player for one without a
+ * tag, so with cross_play true it hides nobody either, as a PSP does. With a NULL tag no tag is sent, and
+ * cross_play false then hides everybody. A client this was never called for sends none and hides nobody. */
+void nk_relay_client_set_room_tag(NkAdhocRelayClient *client, const NkRoomTag *tag, bool send, bool cross_play);
+
 NkAdhocTransport *nk_relay_client_transport(NkAdhocRelayClient *client);
 bool nk_relay_client_lobby_connected(const NkAdhocRelayClient *client);
 bool nk_relay_client_lobby_dead(const NkAdhocRelayClient *client);
+/* Why a Local play host refused the last login, once the lobby is dead; NK_LOBBY_NOT_REFUSED when
+ * it gave no reason this version knows (#5896). */
+NkLobbyLoginRefusal nk_relay_client_login_refused(const NkAdhocRelayClient *client);
 const char *nk_relay_client_last_error(const NkAdhocRelayClient *client);
 /* Ends every connection now (the lobby and each data stream) and opens none again: the lobby
  * reads as dead, reason becomes the last error, and login and new sockets are refused. Used when
@@ -51,7 +73,29 @@ uint32_t nk_relay_client_streams_reopened(const NkAdhocRelayClient *client, uint
  * as a new client is, both pass as they are. */
 void nk_relay_client_set_name_mark(NkAdhocRelayClient *client, bool on);
 
-typedef bool (*NkRelayTestResolveFn)(const char *host, uint8_t out_ipv4[4], void *ctx);
+/* Whether a relay server answers, for "Check online features" (#4759). Resolves the name and
+ * opens one plain TCP connection to the lobby port and then one to the data port of the address
+ * that answered, and closes each: no login or any other byte is sent, so the server learns the
+ * address that connected and nothing else. Blocks for at most about timeout_ms: call it from a
+ * worker thread. cancelled may be NULL; it is asked between short waits. A lookup still on its
+ * way when this returns ends by itself. */
+typedef enum NkRelayProbe {
+    NK_RELAY_PROBE_OK = 0,
+    NK_RELAY_PROBE_BAD_SERVER,       /* no host, or one too long */
+    NK_RELAY_PROBE_NAME_NOT_FOUND,
+    NK_RELAY_PROBE_LOBBY_REFUSED,    /* no address accepted a lobby connection */
+    NK_RELAY_PROBE_DATA_REFUSED,     /* the lobby answered; the data port did not */
+    NK_RELAY_PROBE_TIMED_OUT,
+    NK_RELAY_PROBE_CANCELLED
+} NkRelayProbe;
+/* Its stable name, "RELAY_LOBBY_REFUSED" and so on. */
+const char *nk_relay_probe_name(NkRelayProbe result);
+NkRelayProbe nk_relay_probe(const NkAdhocRelayConfig *cfg, uint32_t timeout_ms,
+                            bool (*cancelled)(void *ctx), void *ctx);
+
+/* out_ipv4 arrives zeroed and holds two addresses, four bytes each; a second one left at 0.0.0.0
+ * is not used. */
+typedef bool (*NkRelayTestResolveFn)(const char *host, uint8_t *out_ipv4, void *ctx);
 void nk_relay_client_set_resolve_hook_for_test(NkRelayTestResolveFn fn, void *ctx);
 /* Puts one address in front of the resolved ones whose connect never ends, as a server that drops
  * connections without an answer. */

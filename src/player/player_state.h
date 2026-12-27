@@ -182,8 +182,44 @@ typedef enum {
     VIEW_ACHIEVEMENTS_SIGN_IN,  /* RetroAchievements' sign-in form (#1316) */
     VIEW_CHEAT_DB,
     VIEW_CHEAT_DB_CONFIRM,
-    VIEW_CHEAT_DB_BUSY          /* Last value; the UI harness's view mask has 32 bits. */
+    VIEW_CHEAT_DB_BUSY,
+    VIEW_ONLINE_CHECK           /* Settings > Online and developer: Check online features (#4759).
+                                   Last value; the UI harness's view mask has 64 bits. */
 } PlayerView;
+
+/* "Check online features" (#4759): one line per feature that goes online, in this order. */
+typedef enum {
+    PLAYER_ONLINE_CHECK_ONLINE_PLAY = 0,
+    PLAYER_ONLINE_CHECK_COVER_ART,
+    PLAYER_ONLINE_CHECK_CHEAT_DB,
+    PLAYER_ONLINE_CHECK_ACHIEVEMENTS,
+    PLAYER_ONLINE_CHECK_NEWS,
+    PLAYER_ONLINE_CHECK_UPDATES,
+    PLAYER_ONLINE_CHECK_COUNT
+} PlayerOnlineCheckFeature;
+
+typedef enum {
+    PLAYER_ONLINE_CHECK_OFF = 0,        /* the feature is off: never contacted */
+    PLAYER_ONLINE_CHECK_NO_DATABASE,    /* off: Cheats is on, but DOWNLOAD fetched no database */
+    PLAYER_ONLINE_CHECK_OFFLINE,        /* on, but Go offline is too (#4959): never contacted */
+    PLAYER_ONLINE_CHECK_READY,          /* on, not checked yet */
+    PLAYER_ONLINE_CHECK_RUNNING,
+    PLAYER_ONLINE_CHECK_OK,
+    PLAYER_ONLINE_CHECK_NOT_SIGNED_IN,  /* Achievements without a stored sign-in: nothing sent */
+    PLAYER_ONLINE_CHECK_UNAVAILABLE,    /* this device cannot run it: nothing sent */
+    PLAYER_ONLINE_CHECK_NO_CLIENT,      /* Linux: no libcurl to use; nothing sent */
+    PLAYER_ONLINE_CHECK_LOCAL_CURL,     /* Linux: a libcurl beside the program; nothing sent */
+    PLAYER_ONLINE_CHECK_NOT_REACHED,
+    PLAYER_ONLINE_CHECK_BAD_ANSWER,
+    PLAYER_ONLINE_CHECK_TIMED_OUT,
+    PLAYER_ONLINE_CHECK_CANCELLED,
+    PLAYER_ONLINE_CHECK_NOT_STARTED     /* no worker could start */
+} PlayerOnlineCheckState;
+
+typedef struct {
+    PlayerOnlineCheckState state;
+    char detail[160];                   /* a failure's code and reason, shown small; "" else */
+} PlayerOnlineCheckLine;
 
 /* "255.255.255.255/32" and its terminator. */
 #define PLAYER_LOCAL_PLAY_ADDRESS_MAX 20u
@@ -234,6 +270,21 @@ typedef enum {
     PLAYER_CLOSE_CONFIRM_REQUIRED
 } PlayerCloseDecision;
 
+/* What Play online needs to know of a game's packages (#5842). It starts the original game's
+   package, which is not the one PLAY starts while the game's page is on Ace. */
+typedef struct {
+    bool selected_ad_hoc;        /* the package PLAY starts: usable, and it imports ad hoc play */
+    bool original_available;     /* the original game's package is there and usable */
+    bool original_ad_hoc;
+    char original_identity[65];  /* the package files original_* was read from; "" when unread */
+} PlayerOnlinePackageFacts;
+
+typedef enum {
+    PLAYER_PLAY_ONLINE_NONE = 0,  /* no ad hoc play, or nothing says so: no button */
+    PLAYER_PLAY_ONLINE_READY,     /* the original game's package is there */
+    PLAYER_PLAY_ONLINE_BUILD      /* only the Ace package is there: the original is built first */
+} PlayerPlayOnline;
+
 typedef struct {
     bool status_valid;
     bool identity_valid;
@@ -255,6 +306,7 @@ typedef struct {
     uint64_t last_checked_ms;
     /* Why the package is not usable, as the validator said it (may be empty). */
     char reason[256];
+    PlayerOnlinePackageFacts online;
 } PlayerRuntimePackageCacheEntry;
 
 /* A worker-create failure has no validator result to keep in the cache. Keep
@@ -492,7 +544,7 @@ typedef struct {
     int stick_counts;          /* the square stick dead zone the title's catalog entry declares
                                   (NkTitleEntry.analog_dead_zone_counts), 0 when none */
     int render_scale;          /* the render scale the session runs at, when on: the title's own,
-                                  else player_settings_enhanced_render_scale */
+                                  else player_settings_enhanced_render_scale; 1 in Performance mode */
     bool ssaa_lowered;         /* Supersampling 4x was chosen, without 4x anyway, at a render scale
                                   of 3x or 4x: part[PLAYER_PART_SSAA] is 2 (player_ssaa_factor) */
 } PlayerPlayResolved;
@@ -515,6 +567,9 @@ typedef struct {
     /* PLAYER_PRESET_*: the graphics preset chosen (#2150), for Enhanced and Ace sessions
        only. Editing a row it sets makes it Custom. */
     int graphics_preset;
+    /* Performance mode (#5339), "performance_mode" in settings.json: an overlay that holds the
+       extras off while it is on. The choices it holds stay as the player made them. */
+    bool performance_mode;
     int fps_cap;          /* -1 = PSP scanout, 0 = uncapped host presentation */
     int master_volume;    /* 0..100 */
     /* Launcher accessibility (Settings > Accessibility). Reduce motion holds the
@@ -569,9 +624,13 @@ typedef struct {
     /* TURN ON was chosen on a card that also said a game's start asks GitHub for a newer
        version (#5839). False for a yes from before that sentence: the card shows once more. */
     bool online_play_update_check;
+    uint32_t online_play_consent_card; /* the version of that card (PLAYER_ONLINE_PLAY_CARD) */
     /* Added to the game's ports on the wire (0-65535, default NK_RELAY_PORT_OFFSET).
        Players who want to play together need the same value. */
     uint32_t online_play_port_offset;
+    /* "Play with PSP and PPSSPP players" (#4952), for Online play and Local play: on by
+       default. Off, a game sees only Nakagawa players whose game has the same build. */
+    bool multiplayer_cross_play;
     /* Local play (#4085, Experimental): off by default. local_play_address names the room:
        "a.b.c.d/nn", this device's own address and subnet prefix, when it hosts; "a.b.c.d",
        the hosting device's address, when it joins. Local play is on only while
@@ -580,6 +639,7 @@ typedef struct {
     bool local_play;
     char local_play_address[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
     char local_play_consent[PLAYER_LOCAL_PLAY_ADDRESS_MAX];
+    uint32_t local_play_consent_card; /* the version of that card; 0: before PLAYER_LOCAL_PLAY_CARD */
     /* The play modes (#2055): "enhanced" and the sparse "title_play" in settings.json,
        additions to schema version 2 as text_size is. A file without them is read from the
        development builds' "ace", "ace_titles" and "enhancement_60hz_discs"
@@ -623,6 +683,10 @@ typedef struct {
        cheats/<DISC-ID>.ini in the user data folder, and the game shows a marker while any
        cheat is on (src/rt/cheats.h). Off by default; an optional "cheats" key in the file. */
     bool cheats;
+    /* The installed cheat database came with DOWNLOAD on its page, whose card names GitHub; an
+       import clears it. The optional key is "cheat_db_downloaded". Check online features asks
+       GitHub about the database only then (player_app_online_check_on). */
+    bool cheat_db_downloaded;
     /* The folder the last file picker picked from (Add disc, PSP fonts), where
        the next one opens. Empty on a first run: the pickers then open at the
        Desktop (player_app_picker_start_folder). */
@@ -1119,6 +1183,7 @@ typedef struct {
     /* How many of the eighteen PSP fonts are the user's own, in plain words, and that count. */
     char font_summary[160];
     int font_own_count;
+    bool font_imports_present; /* there is an import to remove (nk_font_has_imports) */
 } SetupWizardState;
 
 /* A file the player turns into a private ISO once, on its conversion worker,
@@ -1203,6 +1268,7 @@ typedef struct {
     /* The reminder a launch of an outdated game shows. Play anyway is kept
        for the rest of the session, so the same game does not ask again. */
     bool reminder_visible;
+    bool reminder_online;   /* Play online asked: Play anyway starts that */
     PlayerGameIdentity reminder_game;
     int played_anyway_count;
     char played_anyway[64][MAX_DISC_ID_LEN];
@@ -1212,6 +1278,7 @@ typedef struct {
 typedef struct {
     bool visible;
     bool replace;   /* Replace and play asked, not Import and play */
+    bool online;    /* Play online asked (#5842): Add starts that, without cheats */
     PlayerGameIdentity game;
 } PlayerAddBuildAsk;
 
@@ -1324,7 +1391,8 @@ typedef enum {
     PLAYER_COVER_UNCHECKED = 0,
     PLAYER_COVER_CACHED,
     PLAYER_COVER_FETCHING,
-    PLAYER_COVER_UNAVAILABLE
+    PLAYER_COVER_UNAVAILABLE,
+    PLAYER_COVER_HELD   /* not on this device, and Performance mode downloads none (#5339) */
 } PlayerCoverArtState;
 
 struct PlayerApp {
@@ -1337,13 +1405,21 @@ struct PlayerApp {
         char detail[256];   /* a refusal's code and reason, shown small beneath it */
         char installed[16]; /* YYYY-MM-DD the installed database was written; "" when none */
         bool status_ok;     /* the result line is a success */
-        bool status_seen;   /* the page was open when the result came */
+        bool status_seen;   /* the page has shown the result */
+        bool confirm_waiting; /* a database was found or a file chosen: the page asks about it */
+        unsigned installs;  /* databases installed in this run: a game's page counts again */
         bool replace;
         bool download_available;
         bool picking;
         bool busy;
         bool fetching_sources;
     } cheat_db;
+    struct {
+        PlayerOnlineCheckLine lines[PLAYER_ONLINE_CHECK_COUNT];
+        bool running;
+        bool start_requested;   /* CHECK NOW; the frame starts the workers (main.c) */
+        bool cancel_requested;
+    } online_check;
     GameRecord games[MAX_LIBRARY_GAMES];
     PlayerRuntimePackageCacheEntry runtime_package_cache[MAX_LIBRARY_GAMES];
     PlayerRuntimePackageWorkerFailure runtime_package_worker_failures[MAX_LIBRARY_GAMES];
@@ -1367,6 +1443,9 @@ struct PlayerApp {
        (player_app_take_build_check, player_app_build_check_reported). The build queue
        waits for it, so no other build takes the session before the check reports (#4558). */
     uint64_t build_check_outstanding_generation;
+    /* The build session Play online started for the original game's package while PLAY starts
+       another one (player_app_build_is_original); 0 for none. */
+    uint64_t original_build_generation;
     /* The card a build session started from (build_check_source_generation names the
        session), and whether another image shared its disc ID at any time since. A finished
        build's package check goes to that game only (#4485). */
@@ -1399,6 +1478,9 @@ struct PlayerApp {
        UI regression run's file-backed one. Elsewhere Show news is offered only while stored On, so
        it can be turned off. */
     bool news_available;
+    /* The same for cover art (#5663). Without it no cover is requested; covers already in the cache
+       still show while the setting is on. */
+    bool cover_art_available;
     NkNewsState news_state;
     NkNewsFeed news_feed;
     char news_error[128];
@@ -1410,8 +1492,8 @@ struct PlayerApp {
     bool achievements_signed_in;
     /* A sign-in is on its way (main.c copies it each frame): the sign-in form's SIGN IN waits. */
     bool achievements_sign_in_pending;
-    /* Leaving the sign-in form while its sign-in is on its way abandons it: main.c ends the
-       request and drops its answer, so nothing is stored and nobody is signed in. */
+    /* The sign-in form was left while a sign-in was on its way: if it was the form's own, main.c
+       ends the request and drops its answer, so nothing is stored and nobody is signed in. */
     bool achievements_sign_in_abandoned;
     /* --view=achievements-sign-in shows the form as AGREE leaves it without turning the switch
        on: never saved, and SIGN IN is refused while it is set. A real AGREE clears it. */
@@ -1455,11 +1537,23 @@ struct PlayerApp {
     /* Online play (#1139): the server the consent card names while it is open, and the
        page's last notice (what changed and when it applies), empty when none. */
     char online_play_card_server[NK_ADHOC_SERVER_MAX_LEN + 1u];
+    /* The game whose Play online opened the card: TURN ON starts it, and NOT NOW goes back to
+       its page. Only while the card or its server picker is open (player_app_set_view). */
+    bool online_play_card_starts_game;
+    PlayerGameIdentity online_play_card_game;
+    /* Go offline (#4959). A change its file did not take, until it does or the next one; and the
+       boot event file of the game that ran online when the switch was seen on. */
+    enum { PLAYER_OFFLINE_WISH_NONE = 0, PLAYER_OFFLINE_WISH_ON, PLAYER_OFFLINE_WISH_OFF }
+        go_offline_wish;
+    char go_offline_game[MAX_PATH_LEN];
     char online_play_notice[256];
-    /* The settings file's answer to the card is from before PLAYER_ONLINE_PLAY_CARD: Online play
-       read as off, and the next visit to its page opens the card (player_app_online_play_ask_again).
+    /* The settings file's answer to the card is from before PLAYER_ONLINE_PLAY_CARD: the next visit
+       to Online play's page opens the card (player_app_online_play_ask_again). Online play stays on
+       meanwhile, unless the answer is from before PLAYER_ONLINE_PLAY_CARD_OLDEST.
        Saved with the settings, in later sessions too, until the card was shown. */
     bool online_play_ask_again;
+    /* The same for Local play, whose card the next visit to Online and developer opens. */
+    bool local_play_ask_again;
     /* The picker's list (main.c): PPSSPP's, downloaded this session only with Online play on,
        else the copy shipped with the player; and where it came from. Kept in memory only. */
     NkAdhocServerList online_play_list;
@@ -1483,9 +1577,10 @@ struct PlayerApp {
     /* Local play's last notice (what changed and when it applies), shown as the Local play
        row's sentence on Online and developer; empty when none. */
     char local_play_notice[256];
-    /* Local play and the host (#5103): TURN ON asks the host for what Local play's sockets
-       need (main.c takes the ask, player_host_ask_local_network), and main.c keeps
-       local_network_refused as the host says, while Local play is on. */
+    /* The home network and the host (#5103): TURN ON for Local play, or for Online play with a
+       server on the home network, asks the host for what the sockets need (main.c takes the ask,
+       player_host_ask_local_network), and main.c keeps local_network_refused as the host says
+       while either is on (player_app_uses_local_network). */
     bool local_network_ask;
     bool local_network_refused;
     /* Local play is on to host at an address this device does not have now (#5662), as the last
@@ -1563,6 +1658,11 @@ struct PlayerApp {
        that launch alone (player_app_launch_begin), whether it starts or not. A new request clears
        it, and so does the event loop when it drops the request without a launch. */
     char launch_without_pack[PLAYER_DISC_ID_KEY_LEN];
+    /* Play online (#5842): this launch starts the original game, taken like
+       launch_without_pack. started_online keeps it for the latest launch, so an error card's
+       Restart game starts the same thing. */
+    char launch_online[PLAYER_DISC_ID_KEY_LEN];
+    char started_online[PLAYER_DISC_ID_KEY_LEN];
     /* The game whose requested launch first replaces its installed package with the inbox's
        (#4498), armed by the title page's Replace and play (player_app_request_replace_and_play)
        and taken like launch_without_pack. */
@@ -1647,7 +1747,12 @@ struct PlayerApp {
     /* Settings > PSP fonts was opened from a game's page (its font note's Get fonts from my
        PSP), so Back goes to that page rather than to Settings. Any other view clears it. */
     bool fonts_page_from_title;
+    /* The third-party notices were opened from About, so Back goes there. Any other view clears it. */
+    bool notices_from_about;
     bool fonts_page_details;
+    /* "Remove the imported fonts?" is up, over the PSP fonts page or the wizard's fonts step
+       (#5592). The view under it stays, so an answer goes back to it as it was. */
+    bool asking_remove_fonts;
     /* The build whose written card shows its output lines (its session_generation; 0 for
        none), so the next build's card starts with them hidden (#5357). */
     uint64_t build_details_generation;
@@ -1719,6 +1824,8 @@ struct PlayerApp {
     char drop_long_name[96]; /* the first of them, by its file name */
     bool drop_long_pending;  /* a lone file was refused for its path; player_app_drop_show_refusal says so */
     bool drop_active;        /* between player_app_drop_begin and player_app_drop_finish */
+    bool drop_held;          /* dropped over the nickname question, which goes first (#4650) */
+    PlayerView drop_held_view; /* the view it was dropped on, where it opens afterwards */
     char drop_notice[512];
     bool drop_notice_visible; /* the library has shown it; leaving the library clears it */
     /* What a start that opens the launcher ignored on its command line (an unknown option, or a
@@ -1803,6 +1910,9 @@ struct PlayerApp {
     NkFsr1Refusal fsr1_session_refusal;
     int twin_session_preset;         /* only a preset that requested full colour for this launch */
     NkTwinRefusal twin_session_refusal;
+    int scale_session_preset;        /* only a preset that asked for more than 1x for this launch */
+    int scale_session_asked;         /* the render scale it asked for */
+    bool performance_page;           /* VIEW_SETTINGS shows its Performance mode page (#5339) */
     uint16_t render_effects;
     char render_effects_text[384];
     uint16_t render_effects_hidden;
@@ -1838,6 +1948,10 @@ struct PlayerApp {
        client that sends it (player_app_discord_tick). */
     char running_title[NK_MAX_TITLE_LEN];
     PlayerPlayMode running_play_mode;
+    /* The game that runs, or is starting, took its settings with Online play or Local play on,
+       and was not told to stop (player_app_launch_begin). */
+    bool running_online_play;
+    bool running_local_play;
     int64_t running_start_ms;      /* Unix time in milliseconds */
     NkDiscordClient discord;
     bool discord_ready;            /* discord is initialised */
@@ -2551,6 +2665,15 @@ void player_app_runtime_package_cache_set_runtime_source(PlayerApp *app, int gam
                                                          const char *commit,
                                                          const char *origin,
                                                          const char *reason);
+/* Reads *out for the package check that just ran: its result (selected_ok and info) for the
+ * package PLAY starts, and, when that is an Ace package, the original game's package too.
+ * `out` holds the facts of the last check, whose original_* stay while that package's files are
+ * the same. info NULL keeps selected_ad_hoc, for a check that found nothing changed. */
+void player_online_package_facts_read(const char *user_data_root, const GameRecord *game,
+                                      bool selected_ok, const NkRuntimePackageInfo *info,
+                                      PlayerOnlinePackageFacts *out);
+void player_app_runtime_package_cache_set_online(PlayerApp *app, int game_index,
+                                                 const PlayerOnlinePackageFacts *facts);
 /* The validator's reason for the title's current package state, or NULL. */
 const char *player_app_runtime_package_reason(const PlayerApp *app,
                                               const GameRecord *game);
@@ -2664,8 +2787,43 @@ void player_app_cycle_graphics_preset(PlayerApp *app, int direction);
    Authentic session, or Custom, leaves `config` as it is. */
 void player_session_apply_graphics_preset(const PlayerSettings *settings, bool enhanced,
                                           NkRuntimeConfig *config);
-/* The library's value for an Enhanced part as an Enhanced or Ace session uses it: the chosen
-   preset's where it sets the part, else the library's own (settings->enhanced.part). */
+/* Performance mode (#5339): one switch for slower devices. While it is on every session,
+   Authentic included, draws at 1x, the Enhanced parts player_performance_part_saving names are off
+   for every game (a game's own choice and the preset's included), and the launcher holds its
+   motion, background pictures, music and sounds and downloads no covers. It changes no other
+   setting: what a session or the launcher uses is resolved from the choices and this switch, so
+   turning it off brings back every choice, one made meanwhile included. It removes optional work
+   only: the game's timing, frame pacing, VSync and window stay, and so do Ace's own parts and its
+   60 FPS game logic. */
+typedef enum {
+    PLAYER_SPARES_NOTHING = 0,  /* Performance mode leaves the part as the player set it */
+    PLAYER_SPARES_GPU,
+    PLAYER_SPARES_GPU_MEMORY,
+    PLAYER_SPARES_CPU,
+    PLAYER_SPARES_COUNT
+} PlayerPerformanceSaving;
+/* What turning an Enhanced part off saves, as Settings > Performance mode lists it. A part this
+   build adds is held off, as graphics work, until it is named here. */
+PlayerPerformanceSaving player_performance_part_saving(int part);
+/* The names of the parts that save `saving`, "A, B and C" in the parts' order. False, with out
+   empty, when there is none or it does not fit. */
+bool player_performance_part_names(PlayerPerformanceSaving saving, char *out, size_t cap);
+/* Performance mode is on and holds this part off. */
+bool player_settings_performance_holds_part(const PlayerSettings *settings, int part);
+/* The Resolution row's scale as a session without a preset runs it. */
+int player_settings_render_scale(const PlayerSettings *settings);
+void player_app_toggle_performance_mode(PlayerApp *app);
+/* Settings > Performance mode, a page of VIEW_SETTINGS; any change of view closes it. */
+void player_app_open_performance_page(PlayerApp *app);
+/* The launcher's extras as they are in effect: the player's choice, off in Performance mode. */
+bool player_app_ui_sounds_on(const PlayerApp *app);
+bool player_app_launcher_music_on(const PlayerApp *app);
+bool player_app_launcher_game_music_on(const PlayerApp *app);
+/* Covers may be downloaded. Covers already on this device show whenever the setting is on. */
+bool player_app_cover_downloads_on(const PlayerApp *app);
+/* The library's value for an Enhanced part: the chosen preset's where it sets the part, else the
+   library's own (settings->enhanced.part). A session also applies Performance mode
+   (player_play_resolve); the pages show this value, the choice it holds. */
 int player_settings_library_part(const PlayerSettings *settings, int part);
 void player_app_set_fps_cap(PlayerApp *app, int cap);
 void player_app_cycle_fps_cap(PlayerApp *app, int direction);
@@ -2840,11 +2998,12 @@ const PlayerTitlePlay *player_settings_title_play(const PlayerSettings *settings
  * the pages and the log agree. */
 void player_play_resolve(const PlayerSettings *settings, const char *disc_id,
                          PlayerPlayResolved *out);
-/* The render scale an Enhanced or Ace session runs at: the graphics preset's where one is chosen,
- * else the Resolution row's (player_session_apply_graphics_preset). */
+/* The render scale an Enhanced or Ace session runs at: 1x in Performance mode, else the graphics
+ * preset's where one is chosen, else the Resolution row's (player_session_apply_graphics_preset). */
 int player_settings_enhanced_render_scale(const PlayerSettings *settings);
-/* The render scale a title's Enhanced and Ace sessions draw at: its own (PlayerTitlePlay), else the
- * library's. `own`, when not NULL, is whether it has one. */
+/* The render scale chosen for a title's Enhanced and Ace sessions: its own (PlayerTitlePlay), else the
+ * library's. They draw at it unless Performance mode holds them at 1x (player_play_resolve). `own`, when
+ * not NULL, is whether it has one. */
 int player_settings_title_render_scale(const PlayerSettings *settings, const char *disc_id, bool *own);
 /* The Render scale row of a title's Enhanced page: `step` above 0 goes on from Library through 1x to
  * 4x and round, below 0 the other way. Does nothing on the library's page. */
@@ -3658,6 +3817,11 @@ bool player_app_fonts_import_from_psp_roots(PlayerApp *app, const char *const *r
    .pgf files to the device and choose them, and no PC is named (#4034). */
 const char *player_psp_fonts_not_found_text(NkHostKind host);
 bool player_app_fonts_remove_imports(PlayerApp *app);
+/* Remove imported fonts asks first (#5592): the question, whether it is up, and its answer. Only
+   an answer of true removes the fonts. */
+void player_app_ask_remove_fonts(PlayerApp *app);
+bool player_app_asking_remove_fonts(const PlayerApp *app);
+void player_app_answer_remove_fonts(PlayerApp *app, bool remove);
 void player_app_refresh_font_status(PlayerApp *app);
 
 /* Package build actions */
@@ -3996,7 +4160,13 @@ bool player_app_apply_android_export_outcome(PlayerApp *app);
    ("ANDROID_NDK_MISSING: ..."); *rest (optional) gets the plain sentence after it. NULL, *rest
    the whole message, when the message starts with no code the player knows. */
 const char *player_android_export_code(const char *message, const char **rest);
+/* The third-party notices with the build tools there are, read from disk now; false, with an
+   error card, when they cannot be read. A device that never builds shows its documents alone. */
 bool player_app_open_prerequisite_about(PlayerApp *app);
+/* The same from About, where Back and the error card's button then return. */
+bool player_app_open_notices_from_about(PlayerApp *app);
+/* Back on the notices: an open document closes, else the page they were opened from shows. */
+void player_app_close_notices(PlayerApp *app);
 /* Asks the main loop to open the downloaded tools' licence texts folder. Asks
    nothing, and returns false, when the per-user data folder can't be found. */
 bool player_app_request_open_folder(PlayerApp *app, const char *path);
@@ -4065,6 +4235,23 @@ void player_app_request_storage_sizes(PlayerApp *app, bool build, bool covers);
 /* Clear cached box art so covers can download again when viewed (#2632). */
 void player_app_refresh_cover_art_cache(PlayerApp *app);
 void player_app_toggle_download_cover_art(PlayerApp *app);
+/* The cheat database was replaced: by DOWNLOAD (downloaded) or by the user's own file. Stored. */
+void player_app_cheat_db_replaced(PlayerApp *app, bool downloaded);
+/* Check online features (#4759). Whether the user has turned the feature on. The cheat database
+   has no switch of its own: it counts as on while Cheats is on and a database that DOWNLOAD
+   fetched is installed (cheat_db.installed), so nothing goes to GitHub before that button. The
+   update check is on while Check at start is. No feature is on while Go offline is (#4959). */
+bool player_app_online_check_on(const PlayerApp *app, PlayerOnlineCheckFeature feature);
+/* What the line of a feature that is not on says: PLAYER_ONLINE_CHECK_OFF, _NO_DATABASE or, for
+   one the user turned on, _OFFLINE. */
+PlayerOnlineCheckState player_app_online_check_off(const PlayerApp *app,
+                                                   PlayerOnlineCheckFeature feature);
+/* Every line back to Off or not checked yet, as the page opens and as a check starts. */
+void player_app_online_check_reset(PlayerApp *app);
+/* The line's name and its sentence, in plain words. */
+const char *player_online_check_name(PlayerOnlineCheckFeature feature);
+const char *player_online_check_text(PlayerOnlineCheckFeature feature,
+                                     PlayerOnlineCheckState state);
 /* Settings > Online and developer options: the Cheats switch (#2639), stored. */
 void player_app_toggle_cheats(PlayerApp *app);
 void player_app_set_build_error(
@@ -4131,12 +4318,21 @@ void player_app_set_developer_mode(PlayerApp *app, bool on);
    Online play off at once and, while a game runs, ends its connection (SR_ADHOC_OFF_FILE). */
 void player_app_set_online_play(PlayerApp *app, bool on);
 /* The version of what the Online play card says is sent. It goes up when the card names something
-   new, and an answer to an older card no longer counts. 2: Nakagawa's mark on the name
-   and the player count (#5842). */
-#define PLAYER_ONLINE_PLAY_CARD 2
+   new. 2 (v0.1.0): Nakagawa's mark on the name and the player count (#5842). 3: the game's build ID
+   (the room tag, #4952). An answer to a card from before OLDEST no longer counts; one to a later card
+   still does for what that card named, and nothing else is sent. */
+#define PLAYER_ONLINE_PLAY_CARD 3
+#define PLAYER_ONLINE_PLAY_CARD_OLDEST 2
+/* The same for the Local play card. 2: the game's build ID; v0.1.0 and before wrote no version. */
+#define PLAYER_LOCAL_PLAY_CARD 2
+/* Whether the login of a game launched now may carry its build ID: the answered card names it. */
+bool player_app_room_tag_allowed(const PlayerSettings *settings);
 /* Opens the card for the server in use when the answer on file is to an older card. True once,
    then false, in later sessions too; false when there is nothing new to ask. */
 bool player_app_online_play_ask_again(PlayerApp *app);
+/* The same for Local play: opens its card for the address in use, or for this device's when the
+   stored one is no longer its own. Local play stays on meanwhile. */
+bool player_app_local_play_ask_again(PlayerApp *app);
 /* Opens the consent card for `server` (host[:lobby[,data]]). A server the relay codec
    refuses is refused here, with a notice, and no card opens. */
 bool player_app_open_online_play_card(PlayerApp *app, const char *server);
@@ -4145,16 +4341,44 @@ bool player_app_open_online_play_card(PlayerApp *app, const char *server);
 bool player_app_online_play_turn_on(PlayerApp *app);
 /* The card's NOT NOW (and Back): nothing changes. */
 void player_app_online_play_not_now(PlayerApp *app);
+/* The server picker's Back: the card again when Play online opened it, else Settings. */
+void player_app_online_play_leave_servers(PlayerApp *app);
+/* Play online on a game's page (#5842): what pressing it does, from the packages' own records. */
+PlayerPlayOnline player_app_play_online_offer(const PlayerApp *app, int game_index);
+/* The press. The first time it opens the consent card, whose TURN ON goes on with the start;
+   later it starts at once. The start is the original game: its stock package, without cheats and
+   with Ace as Enhanced, for this launch only. Without that package it is built, as BUILD GAME
+   builds one. False when nothing was done. */
+bool player_app_play_online(PlayerApp *app, int game_index);
+/* `settings` for such a start: cheats off, and the title's Ace mode as Enhanced, which keeps
+   every presentation part. */
+void player_settings_original_game(PlayerSettings *settings, const char *disc_id);
+/* Whether the build session is Play online's build of the original game's package. */
+bool player_app_build_is_original(const PlayerApp *app);
 /* Port offset (advanced): decimal digits only, 0 to 65535. Applies from the next game. */
 bool player_app_set_online_play_port_offset(PlayerApp *app, const char *text);
 /* Back on the card. Like NOT NOW, except on the card a launch opened: there NOT NOW turns Online
    play off and starts the game, and Back only cancels the launch. */
 void player_app_online_play_card_back(PlayerApp *app);
+/* Turns "Play with PSP and PPSSPP players" on or off (#4952). Applies from the next game. */
+void player_app_toggle_multiplayer_cross_play(PlayerApp *app);
 /* Whether the settings let a game launched now connect: on, with consent for the server. */
 bool player_app_online_play_consented(const PlayerSettings *settings);
 /* Whether the server may be asked how many people play (#5842): Online play is on, and this build
    can ask. */
 bool player_app_online_counts_allowed(const PlayerApp *app);
+/* Go offline (#4959): off by default. While it is on nothing connects (nk_offline), and no setting
+   changes, so off brings back exactly what the player had chosen. It is a file beside settings.json,
+   not a setting: every launcher and every game looks for it, and one launcher that saves its settings
+   can't turn it off for another. This writes or deletes the file; whether that worked is
+   nk_offline()'s answer. main.c ends what is on its way. */
+void player_app_set_go_offline(PlayerApp *app, bool on);
+/* nk_offline() changed, here or in another launcher: a game of this one that runs with Online play or
+   Local play is told to leave it. It stays out until it is started again. */
+void player_app_go_offline_changed(PlayerApp *app);
+/* The sentence under the switch in place of its own: the change that did not work, what is true on
+   Android, or the running game. NULL for its own. */
+const char *player_app_go_offline_text(const PlayerApp *app, NkHostKind host);
 /* Local play (#4085, Experimental): a home network's devices play together, one hosting the
    room (src/core/nk_adhoc_lan_host.h) and the others joining it by its address. Its consent
    card (VIEW_ONLINE_PLAY_CARD with local_play_card set) is the only way to turn it on and names
@@ -4180,11 +4404,18 @@ bool player_app_local_play_card_host(PlayerApp *app);
 bool player_app_local_play_turn_on(PlayerApp *app);
 /* Whether a game launched now uses Local play: on, with consent for the address. */
 bool player_app_local_play_consented(const PlayerSettings *settings);
-/* Whether TURN ON asked the host for Local play's network since the last call; clears the ask. */
+/* Whether a game launched now connects to the home network (#5103): Local play is on, or Online
+   play is on with a server there: a private, link-local or carrier-grade NAT IPv4 address, or a
+   name only the home network answers for (one that ends in .local, or has no dot). Any other
+   name may still lead there; only looking it up would tell, and the launcher looks up none. */
+bool player_app_uses_local_network(const PlayerSettings *settings);
+/* Whether TURN ON asked the host for the home network since the last call; clears the ask. */
 bool player_app_take_local_network_ask(PlayerApp *app);
 /* The sentence Local play's row shows while it is on and the host refuses its network
    (local_network_refused), else NULL. */
 const char *player_app_local_play_blocked_text(const PlayerApp *app);
+/* The same for Online play, while it is on with a server on the home network, else NULL. */
+const char *player_app_online_play_blocked_text(const PlayerApp *app);
 /* Asks the system whether this device still has the address Local play hosts at. It reads the
    interface list only. The developer log names the address once each time it is lost. */
 void player_app_check_local_play_address(PlayerApp *app);

@@ -1145,6 +1145,7 @@ typedef struct {
     char logic_60[16];
     char acceptance_frames[16];
     char claims[1024];  /* SR_SAVES_CLAIMS, "<unset>" when the launch named none (#2744) */
+    char room_build[32]; /* SR_ADHOC_BUILD (#4952) */
     bool marker_present;
     bool valid;
 } RepeatLaunchReport;
@@ -1182,6 +1183,8 @@ static RepeatLaunchReport read_repeat_launch_report(const char *path) {
             copy_report_value(report.logic_60, sizeof(report.logic_60), line + 9);
         } else if (strncmp(line, "CLAIMS=", 7) == 0) {
             copy_report_value(report.claims, sizeof(report.claims), line + 7);
+        } else if (strncmp(line, "ROOM_BUILD=", 11) == 0) {
+            copy_report_value(report.room_build, sizeof(report.room_build), line + 11);
         } else if (strncmp(line, "ACCEPTANCE_FRAMES=", 18) == 0) {
             copy_report_value(report.acceptance_frames, sizeof(report.acceptance_frames), line + 18);
         } else if (strcmp(line, "MARKER_PRESENT=1") == 0) {
@@ -1813,6 +1816,9 @@ static const NkEnhancementDeclarationIdentity *g_fixture_hook_declaration = NULL
    record (NULL: none, as an authentic build records), the way
    tools/nk_core/package_cache.py writes them; <timing id>+<hook id> records the timing
    package and the code-hook package beside it (contract section 9.9). */
+/* The build report's count of ad hoc play imports. Below 0: none, as an older Nakagawa's. */
+static int g_fixture_ad_hoc = -1;
+
 static void write_runtime_package_fixture_variant(
     const char *user_root, const char *disc_id, const char *title_id,
     uint32_t abi_version, const char *executable_relative_path,
@@ -2036,16 +2042,20 @@ static void write_runtime_package_fixture_variant(
         "\"current_epoch\":%d,\"generated_code_reusable\":true}}",
         cache_key_json, codegen_options_json, NK_AOT_RUNTIME_ABI_EPOCH);
     assert(cache_length > 0 && (size_t)cache_length < sizeof(cache_json));
+    char coverage_json[64] = "{}";
+    if (g_fixture_ad_hoc >= 0)
+        snprintf(coverage_json, sizeof(coverage_json), "{\"ad_hoc_play_import_count\":%d}",
+                 g_fixture_ad_hoc);
     int report_length = snprintf(report_json, sizeof(report_json),
         "{\"format\":\"nakagawa-build-report\",\"schema_version\":1,"
         "\"title_id\":\"%s\",\"runtime_abi\":{\"name\":\"CpuState\",\"version\":%u},"
         "\"cache\":%s,"
         "\"input_hashes\":{\"manifest\":{\"sha256\":\"%s\"},"
         "\"executable\":{\"sha256\":\"%s\"},\"modules\":%s,\"psp_header\":null},"
-        "\"tools\":{},\"coverage\":{},\"unsupported\":{\"imports\":[],"
+        "\"tools\":{},\"coverage\":%s,\"unsupported\":{\"imports\":[],"
         "\"instructions\":[],\"regions\":[]},\"analysis_diagnostics\":[],\"artifacts\":{}%s}\n",
         title_id, (unsigned)abi_version, cache_json, manifest_hash, input_executable_sha256, input_modules,
-        g_fixture_report_extra);
+        coverage_json, g_fixture_report_extra);
     assert(report_length > 0 && (size_t)report_length < sizeof(report_json));
     char report_path[1100];
     snprintf(report_path, sizeof(report_path), "%s%cbuild-report.json", package_dir,
@@ -2429,6 +2439,8 @@ static int repeat_launch_child_mode(void) {
                            ace ? ace : "<unset>", logic_60 ? logic_60 : "<unset>",
                            acceptance_frames ? acceptance_frames : "<unset>",
                            claims && *claims ? claims : "<unset>") >= 0;
+        const char *room_build = getenv("SR_ADHOC_BUILD");
+        ok = ok && fprintf(report, "ROOM_BUILD=%s\n", room_build ? room_build : "<unset>") >= 0;
     }
     if (fclose(report) != 0) ok = 0;
     if (!ok || nk_rename_utf8(pending_report, report_path) != 0) {
@@ -2621,6 +2633,8 @@ static void repeat_launch_and_settle(PlayerApp *app, int game_index,
     assert(app->running_play_mode == PLAYER_PLAY_AUTHENTIC ||
            app->running_play_mode == PLAYER_PLAY_ENHANCED ||
            app->running_play_mode == PLAYER_PLAY_ACE);
+    /* #5920: whether it can have a Local play room. */
+    assert(app->running_local_play == player_app_local_play_consented(&app->settings));
     app->launch_time_ms = launch_tick;
     assert(nk_launch_wait(&app->launch_session, 10000) == 0);
     assert(player_app_monitor_game_session(app, settle_tick));
@@ -2628,6 +2642,47 @@ static void repeat_launch_and_settle(PlayerApp *app, int game_index,
     assert_session_released(&app->launch_session);
     assert(app->last_error.error_code[0] == '\0');
     assert(app->active_view != VIEW_ERROR);
+}
+
+/* #5920: a start takes its copy of the settings when it begins, so Local play (address) or Online
+   play (server) turned off before the game runs has to be told to that game. Failing before: with
+   the note made only once the game ran, no turn-off file was made, and the game opened its room. */
+static void turn_play_off_while_a_launch_begins(PlayerApp *app, const char *address,
+                                                const char *server) {
+    char off_path[NK_MAX_PATH + 32];
+    const PlayerSettings before = app->settings;
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    assert(work);
+    app->settings.local_play = address != NULL;
+    app->settings.online_play = server != NULL;
+    snprintf(app->settings.local_play_address, sizeof(app->settings.local_play_address), "%s",
+             address ? address : "");
+    snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent), "%s",
+             address ? address : "");
+    snprintf(app->settings.online_play_server, sizeof(app->settings.online_play_server), "%s",
+             server ? server : "");
+    snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "%s",
+             server ? server : "");
+    app->running_local_play = app->running_online_play = false;
+    assert(player_app_launch_begin(app, 0, work));
+    app->launch_pending = true;
+    assert(app->running_local_play == (address != NULL) &&
+           app->running_online_play == (server != NULL));
+    assert(nk_launch_adhoc_off_path(app->boot_event_file_path, off_path, sizeof(off_path)));
+    assert(!nk_platform_file_exists(off_path));
+    if (address) player_app_set_local_play(app, false);
+    else player_app_set_online_play(app, false);
+    assert(nk_platform_file_exists(off_path));
+    assert(strcmp(address ? app->local_play_notice : app->online_play_notice,
+                  address ? "Local play is off." : "Online play is off.") == 0);
+    assert(!app->running_local_play && !app->running_online_play);
+    app->launch_pending = false;
+    player_launch_work_release(work);
+    free(work);
+    assert(remove(off_path) == 0);
+    app->settings = before;
+    printf("[PLAYER_STATE_TEST] %s turned off while a game starts PASS\n",
+           address ? "Local play" : "Online play");
 }
 
 /* #306: launch the repeat-launch child with `exit_code`, after it writes the
@@ -3048,6 +3103,163 @@ static const struct {
     {"\u00e9", "\u0416", "\u00e9_run on \u0416", "<user>_run on <host>"},
 };
 
+/* #5960: paths in the report's text, {user folder, account, machine, text, what the redaction
+   makes of it}. The publication audit refuses some paths in source, so "@U" stands for the Windows
+   and macOS folder of the user folders, "@H" for the Linux one, "@D" for One Drive's folder and
+   "@B" for a backslash. tools/test_report_bundle.py (test_shared_path_vectors) reads this table
+   too, so the report ZIP and Copy details hide and keep the same. "Morgan" is no known name here:
+   only the rule for paths hides it. */
+static const struct {
+    const char *profile;
+    const char *user;
+    const char *host;
+    const char *text;
+    const char *expected;
+} k_report_path_vectors[] = {
+    /* The folders below the user folder stay, in each spelling of it. */
+    {"C:\\@U\\Synth", "Synth", "",
+     "at C:\\@U\\Synth\\AppData\\Local\\x",
+     "at ~\\AppData\\Local\\x"},
+    {"C:\\@U\\Synth", "Synth", "",
+     "{\"a\":\"C:\\\\@U\\\\Synth\\\\AppData\\\\Local\\\\x\"}",
+     "{\"a\":\"~\\\\AppData\\\\Local\\\\x\"}"},
+    {"C:\\@U\\Synth", "Synth", "", "c:/@U/SYNTH/Desktop/x", "~/Desktop/x"},
+    {"C:\\@U\\Synth", "Synth", "",
+     "\\\\?\\C:\\@U\\Synth\\x and file:///C:/@U/Synth/y",
+     "~\\x and ~/y"},
+    {"C:\\@U\\Synth", "Synth", "", "\"\\\\\\\\?\\\\C:\\\\@U\\\\Synth\\\\x\"", "\"~\\\\x\""},
+    {"D:\\Profiles\\Synth", "Synth", "",
+     "\"D:\\\\Profiles\\\\Synth\\\\Games (old)\\\\Set 1\\\\x\"",
+     "\"~\\\\Games (old)\\\\Set 1\\\\x\""},
+    {"D:\\Profiles\\Synth", "Synth", "", "D:\\Profiles\\Synth2\\x", "<path>"},
+    {"/@H/synth", "synth", "", "/@H/synth/.local/x, /var/@H/synth/y", "~/.local/x, ~/y"},
+    {"/srv/synth", "synth", "",
+     "{\"a\":\"/srv/synth/x\\n/srv/synth/y\"}",
+     "{\"a\":\"~/x\\n~/y\"}"},
+    {"", "", "", "{\"a\":\"x\\n/@H/morgan/y\"}", "{\"a\":\"x\\n~/y\"}"},
+    {"", "", "", "C:\\\\@U\\\\Morgan\\\\My Games\\\\x", "~\\\\My Games\\\\x"},
+    /* Short names. */
+    {"C:\\@U\\Synth Example", "Synth Example", "",
+     "C:\\@U\\SYNTHE~1\\AppData\\x",
+     "~\\AppData\\x"},
+    {"C:\\@U\\Synth Example", "Synth Example", "",
+     "\"C:\\\\@U\\\\SYNTHE~1\\\\PROGRA~1\\\\x\"",
+     "\"~\\\\PROGRA~1\\\\x\""},
+    {"D:\\Profiles\\Synth Example", "Synth Example", "", "D:\\Profiles\\SYNTHE~1\\x", "<path>"},
+    /* A company in One Drive's folder name stays hidden. */
+    {"C:\\@U\\Synth", "Synth", "",
+     "C:\\@U\\Synth\\@D\\Desktop\\x",
+     "~\\@D\\Desktop\\x"},
+    {"C:\\@U\\Synth", "Synth", "",
+     "C:\\@U\\Synth\\@D - Morgan, Inc.\\x",
+     "~\\@D - <path>\\x"},
+    {"C:\\@U\\Synth", "Synth", "",
+     "\"C:\\\\@U\\\\Synth\\\\@D - M\\u00f6rgan\\\\Desktop\\\\x\"",
+     "\"~\\\\@D - <path>\\\\Desktop\\\\x\""},
+    {"/@U/synth", "synth", "",
+     "/@U/synth/Library/CloudStorage/@D-Morgan/x",
+     "~/Library/CloudStorage/@D-<path>/x"},
+    /* Text after a path stays where the text shows that the path has ended. */
+    {"", "", "", "D:\\Morgan\\x.iso could not be opened", "<path> could not be opened"},
+    {"", "", "", "D:\\Morgan@Bx\nnext line", "<path>\nnext line"},
+    {"", "", "",
+     "{\"a\":\"D:\\\\Morgan\\\\x\\nnext\",\"b\":\"at \\\"D:\\\\Morgan\\\\x\\\" now\"}",
+     "{\"a\":\"<path>\\nnext\",\"b\":\"at \\\"<path>\\\" now\"}"},
+    {"", "", "",
+     "\"D:\\\\Morgan\\\\x.iso is missing\\r\\nnext\"",
+     "\"<path> is missing\\r\\nnext\""},
+    {"", "", "", "\"\\\\\\\\NASBOX\\\\Morgan\\nnext\"", "\"<path>\\nnext\""},
+    /* It is hidden where the text does not show it. */
+    {"", "", "", "D:\\\\Games\\nora Morgan", "<path>"},
+    {"", "", "", "D:\\Games\\nora Morgan", "<path>"},
+    {"", "", "", "\\\\NASBOX\\\\Games\\\\x\\nora Morgan", "<path>"},
+    {"", "", "", "D:\\\\x to \\\\NASBOX\\nora Morgan", "<path>"},
+    {"", "", "", "D:\\x.iso copies of Morgan\\y", "<path>"},
+    {"", "", "", "D:\\Synth's x.zip Morgan.iso", "<path>"},
+    {"", "", "", "'D:\\Morgan\\x' and D:\\O'Morgan\\x", "'<path>' and <path>"},
+    {"", "", "", "C:\\@U\\O'Morgan\\x, /@H/o'morgan/x", "~\\x, ~/x"},
+    {"", "", "", "D:\\x.zip Morgan.iso", "<path>"},
+    {"", "", "", "copied D:\\one to E:\\Morgan\\y", "copied <path>"},
+    {"", "", "", "\\\\?\\D:\\one to \\\\?\\E:\\Morgan\\y", "<path>"},
+    /* Network folders. */
+    {"", "", "", "\\\\NASBOX\\Morgan\\x, \"\\\\\\\\NASBOX\\\\Morgan\\\\x\"", "<path>, \"<path>\""},
+    {"", "", "", "\\\\?\\UNC\\NASBOX\\Morgan\\x", "<path>"},
+    {"", "", "", "\\\\NASBOX\\@U\\Morgan\\x", "<path>"},
+    {"", "", "",
+     "\\@BM\u00d6RGAN-NAS\\x, \"\\\\\\\\M\\u00d6RGAN-NAS\\\\x\"",
+     "<path>, \"<path>\""},
+    {"C:\\@U\\Synth", "Synth", "",
+     "\"C:\\\\@U\\\\Synth\\\\x to \\\\\\\\NASBOX\\\\Morgan\\\\y\"",
+     "\"~\\\\x to <path>\""},
+    {"C:\\@U\\Synth", "Synth", "",
+     "C:\\\\@U\\\\Synth\\\\x to \\\\NASBOX\\Morgan\\y",
+     "~\\\\x to <path>"},
+    {"\\\\NASBOX\\homes\\Synth", "Synth", "NASBOX",
+     "\"\\\\\\\\NASBOX\\\\homes\\\\Synth\\\\x\" on nasbox",
+     "\"~\\\\x\" on <host>"},
+    /* The next path after another account's folder: the words between go with the name. */
+    {"", "", "", "moved C:\\@U\\Morgan to \\\\NASBOX\\Secret\\x", "moved ~ <path>"},
+    {"", "", "", "moved C:\\@U\\Morgan to \\\\?\\D:\\Secret\\x", "moved ~ <path>"},
+    {"", "", "", "C:\\@U\\Public and \\\\NASBOX\\Secret\\x", "~ <path>"},
+    {"C:\\@U\\Synth Example", "Synth Example", "",
+     "C:\\@U\\SYNTHE~1 \\\\NASBOX\\Secret\\x",
+     "~ <path>"},
+    {"", "", "", "C:\\@U\\Morgan=\\\\NASBOX\\Secret\\x", "~=<path>"},
+    {"", "", "",
+     "\"C:\\\\@U\\\\Morgan to \\\\\\\\NASBOX\\\\Secret\\\\x\"",
+     "\"~ <path>\""},
+    {"", "", "", "moved C:\\@U\\Morgan to D:\\Secret\\x", "moved ~ <path>"},
+    {"", "", "", "C:\\@U\\Morgan to D:\\@U\\Secret\\x", "~ ~\\x"},
+    {"", "", "", "/@H/morgan to D:/Secret/x", "~ <path>"},
+    {"", "", "", "/@H/morgan to \\\\?\\D:\\Secret\\x", "~ <path>"},
+    {"", "", "", "\"/@H/morgan\\nD:\\\\Secret\\\\x\"", "\"~<path>\""},
+    {"D:\\Profiles\\Synth", "Synth", "", "//mnt/D:\\Profiles\\Synth\\x", "/~\\x"},
+    /* A name with a letter outside ASCII, as it is and as JSON escapes it. */
+    {"C:\\@U@BJ\u00f6rn", "J\u00f6rn", "", "C:\\@U@BJ\u00d6RN\\x by j\u00f6rn", "~\\x by <user>"},
+    {"C:\\@U@BJ\u00f6rn", "J\u00f6rn", "",
+     "{\"a\":\"C:\\\\@U\\\\J\\u00f6rn\\\\Desktop\\\\x\",\"b\":\"J\\u00D6RN\"}",
+     "{\"a\":\"~\\\\Desktop\\\\x\",\"b\":\"<user>\"}"},
+    {"D:\\Profiles\\\u00d6rn", "\u00d6rn", "",
+     "\"D:\\\\Profiles\\\\\\u00f6rn\\\\x\"",
+     "\"~\\\\x\""},
+    {"/srv/\u0438\u0432\u0430\u043d", "\u0438\u0432\u0430\u043d", "",
+     "{\"a\":\"/srv/\\u0438\\u0432\\u0430\\u043d/x \\u0418\\u0412\\u0410\\u041d\"}",
+     "{\"a\":\"~/x <user>\"}"},
+    {"", "\u674e", "", "{\"a\":\"\\u674e\"}", "{\"a\":\"<user>\"}"},
+    {"", "", "", "\"C:\\\\@U\\\\J\\u00f6rn\\\\x\"", "\"~\\\\x\""},
+    /* A name directly after an escaped line break. */
+    {"", "synth", "BOX-9",
+     "{\"a\":\"x\\nsynth\\tSynth\\r\\nbox-9\"}",
+     "{\"a\":\"x\\n<user>\\t<user>\\r\\n<host>\"}"},
+    {"", "synth", "", "{\"a\":\"\\u00e9synth\"}", "{\"a\":\"\\u00e9<user>\"}"},
+    {"", "", "",
+     "\"x\\naudio: playing on \\\"Morgan's\\\" now\"",
+     "\"x\\naudio: playing on \\\"<device>\""},
+    /* The sound device goes before the paths: one can hide the "audio:" of its line. */
+    {"", "", "", "D:\\x audio: on \"Morgan's\"", "<path>: on \"<device>\""},
+    /* A lone carriage return ends that line too. */
+    {"", "", "", "audio: off\rsay \"hi\"", "audio: off\rsay \"hi\""},
+    /* An escaped quote ends a path only after a doubled separator. */
+    {"", "", "", "\"D:\\\" is full", "\"<path>\" is full"},
+};
+
+static const char *report_vector_text(const char *text, char *out, size_t out_size) {
+    size_t used = 0;
+    for (; *text != '\0'; ++text) {
+        const char *folder = strncmp(text, "@U", 2) == 0 ? "Us" "ers"
+                             : strncmp(text, "@H", 2) == 0 ? "ho" "me"
+                             : strncmp(text, "@D", 2) == 0 ? "One" "Drive"
+                             : strncmp(text, "@B", 2) == 0 ? "\\" : NULL;
+        int n = folder ? snprintf(out + used, out_size - used, "%s", folder)
+                       : snprintf(out + used, out_size - used, "%c", *text);
+        assert(n > 0 && (size_t)n < out_size - used);
+        used += (size_t)n;
+        if (folder) ++text;
+    }
+    out[used] = '\0';
+    return out;
+}
+
 /* Report this game: the discussion link, the search link, the known causes
    and the Copy details redaction. Synthetic profile folders and user names
    only; nothing here opens a browser or the network. */
@@ -3444,6 +3656,28 @@ static void test_report_this_game(void) {
                 if (strstr(report, want) == NULL) {
                     fprintf(stderr, "name vector %zu: %s\n", i, report);
                     assert(!"shared name vector");
+                }
+            }
+
+            /* #5960: and the shared path vectors. */
+            for (size_t i = 0; i < sizeof(k_report_path_vectors) / sizeof(k_report_path_vectors[0]);
+                 ++i) {
+                char home[128];
+                char text[512];
+                char shown[512];
+                char want[600];
+                report_vector_text(k_report_path_vectors[i].profile, home, sizeof(home));
+                snprintf(app->last_error.details, sizeof(app->last_error.details), "%s",
+                         report_vector_text(k_report_path_vectors[i].text, text, sizeof(text)));
+                assert(player_app_format_error_report_for(
+                           app, "v0.0.2-dev", home[0] ? home : NULL, k_report_path_vectors[i].user,
+                           k_report_path_vectors[i].host, report, sizeof(report)) > 0);
+                snprintf(want, sizeof(want), "\nDetails: %s\n",
+                         report_vector_text(k_report_path_vectors[i].expected, shown,
+                                            sizeof(shown)));
+                if (strstr(report, want) == NULL) {
+                    fprintf(stderr, "path vector %zu wants%s%s\n", i, want, report);
+                    assert(!"shared path vector");
                 }
             }
 
@@ -4065,6 +4299,169 @@ static void test_settings_save_that_did_not_reach_the_disk_keeps_the_file(void) 
  * before its window came up never handed the window over.
  *
  * Failing before: the marker after 16 KB of output was never seen. */
+/* #5842: Play online on a game's page. The first press opens the consent card for the shared
+ * default server and TURN ON goes on with the start; the next one starts at once; NOT NOW leaves
+ * everything as it was. The start is the original game for that launch only: the stock package,
+ * Ace as Enhanced with the presentation parts, no cheats. The saved choices do not change.
+ *
+ * Failing before: there was no such start; TURN ON ended on the Online play page. */
+static void test_play_online_starts_the_original_game(void) {
+    static const PlayerOnlinePackageFacts ready = {.original_available = true, .original_ad_hoc = true};
+    static const PlayerOnlinePackageFacts no_ad_hoc = {.original_available = true};
+    static const char ace_package[] = "fixture-60hz";
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    PlayerPlayResolved play;
+    printf("[PLAYER_STATE_TEST] Subtest: Play online starts the original game\n");
+    assert(app != NULL && work != NULL);
+    player_app_init(app);
+    app->settings_path[0] = '\0';
+    app->settings.save_backup_keep = 0;
+    app->game_count = 1;
+    GameRecord *game = &app->games[0];
+    snprintf(game->disc_id, sizeof(game->disc_id), "TEST95842");
+    snprintf(game->title_id, sizeof(game->title_id), "test95842");
+    snprintf(game->title_name, sizeof(game->title_name), "Play Online Fixture");
+    /* The game's page is on Ace with 60 FPS, filtering is set, and cheats are on, stored and for
+       the session. */
+    app->settings.enhanced.library = PLAYER_PLAY_ENHANCED;
+    app->settings.enhanced.part[PLAYER_PART_FILTERING] = 8;
+    app->settings.cheats = true;
+    app->cheats_session = true;
+    player_app_set_title_60hz(app, 0, true);
+    assert(player_app_title_play_mode(app, 0) == PLAYER_PLAY_ACE);
+    snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace_package);
+    app->active_view = VIEW_LIBRARY;
+
+    /* Nothing says the game has ad hoc play, or its package says it has none: no button, and a
+       press does nothing. */
+    assert(player_app_play_online_offer(app, 0) == PLAYER_PLAY_ONLINE_NONE);
+    player_app_runtime_package_cache_store(app, 0, game, true, "fixture", NK_RUNTIME_PACKAGE_OK,
+                                           true, 1u);
+    assert(player_app_play_online_offer(app, 0) == PLAYER_PLAY_ONLINE_NONE);
+    player_app_runtime_package_cache_set_online(app, 0, &no_ad_hoc);
+    assert(player_app_play_online_offer(app, 0) == PLAYER_PLAY_ONLINE_NONE);
+    assert(!player_app_play_online(app, 0) && app->active_view == VIEW_LIBRARY);
+    assert(player_app_play_online_offer(app, 1) == PLAYER_PLAY_ONLINE_NONE &&
+           player_app_play_online_offer(app, -1) == PLAYER_PLAY_ONLINE_NONE);
+    player_app_runtime_package_cache_set_online(app, 0, &ready);
+    assert(player_app_play_online_offer(app, 0) == PLAYER_PLAY_ONLINE_READY);
+
+    /* NOT NOW: back on the game's page, no start, nothing turned on. */
+    assert(player_app_play_online(app, 0));
+    assert(app->active_view == VIEW_ONLINE_PLAY_CARD && !app->request_launch);
+    assert(strcmp(app->online_play_card_server, NK_ADHOC_DEFAULT_SERVER) == 0);
+    player_app_online_play_not_now(app);
+    assert(app->active_view == VIEW_LIBRARY && !app->request_launch && !app->settings.online_play &&
+           !app->settings.online_play_consent[0] && !app->online_play_card_starts_game);
+
+    /* The card left by another way starts nothing later: Settings' own card ends in Settings. */
+    assert(player_app_play_online(app, 0));
+    player_app_set_view(app, VIEW_SETTINGS);
+    player_app_set_online_play(app, true);
+    assert(player_app_online_play_turn_on(app));
+    assert(app->active_view == VIEW_ONLINE_PLAY_SETTINGS && !app->request_launch);
+    player_app_set_online_play(app, false);
+    player_app_set_view(app, VIEW_LIBRARY);
+
+    /* First use, with another server picked on the way: TURN ON starts without a second press.
+       The picker's Back returns to the card. */
+    assert(player_app_play_online(app, 0));
+    player_app_set_view(app, VIEW_ONLINE_PLAY_SERVERS);
+    player_app_online_play_leave_servers(app);
+    assert(app->active_view == VIEW_ONLINE_PLAY_CARD && app->online_play_card_starts_game);
+    player_app_set_view(app, VIEW_ONLINE_PLAY_SERVERS);
+    assert(player_app_open_online_play_card(app, "relay.arenaanywhere.site"));
+    assert(player_app_online_play_turn_on(app));
+    assert(app->active_view == VIEW_LIBRARY && player_app_online_play_consented(&app->settings));
+    assert(app->request_launch && app->request_launch_index == 0 &&
+           strcmp(app->launch_online, "TEST95842") == 0);
+
+    /* That launch, and only its own copies. */
+    assert(player_app_take_launch_request(app, false) == 0);
+    assert(player_app_launch_begin(app, 0, work));
+    assert(!work->game.enhancement_package_id[0] && !player_game_has_timing_package(&work->game));
+    assert(!work->settings.cheats && !work->cheats_session && !work->cheats_file[0]);
+    player_play_resolve(&work->settings, game->disc_id, &play);
+    assert(play.on && play.mode == PLAYER_PLAY_ENHANCED && !play.logic_60 &&
+           play.part[PLAYER_PART_FILTERING] == 8 && "presentation options stay");
+    assert(player_launch_achievements_block(work) == NULL);
+    player_launch_work_release(work);
+    assert(app->settings.cheats && app->cheats_session);
+    assert(player_app_title_play_mode(app, 0) == PLAYER_PLAY_ACE &&
+           player_app_title_60hz_saved(app, game->disc_id));
+    assert(strcmp(game->enhancement_package_id, ace_package) == 0);
+    assert(!app->launch_online[0] && "the choice covers one launch");
+
+    /* Restart game on that launch's card is the same start again. */
+    player_app_set_error(app, "RUNTIME_PREMATURE_EXIT", "Stopped", "fixture", "Back", VIEW_LIBRARY);
+    snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
+             game->disc_id);
+    app->last_error.retry = PLAYER_ERROR_RETRY_RESTART_GAME;
+    assert(player_app_retry_from_error(app) && app->request_launch && app->launch_online[0]);
+    app->request_launch = false;
+    app->launch_online[0] = '\0';
+
+    /* Later uses start at once, in a session with the 60 FPS switch too; the plain PLAY stays. */
+    assert(player_app_play_online(app, 0) && app->active_view == VIEW_LIBRARY);
+    assert(app->request_launch && app->launch_online[0]);
+    assert(player_app_request_play(app, 0) && app->request_launch && !app->launch_online[0]);
+    memset(app->title_enhancements, 0, sizeof(app->title_enhancements[0]));
+    app->title_enhancements[0].available = true;
+    assert(player_app_launch_begin(app, 0, work));
+    assert(strcmp(work->game.enhancement_package_id, ace_package) == 0);
+    assert(work->settings.cheats && work->cheats_session && !app->started_online[0]);
+    player_launch_work_release(work);
+
+    /* Never while Go offline is on (#4959), also from TURN ON on the card; the button still stands
+       there and says why. The check page's lines read Offline for what the player turned on, and
+       a session gets nothing of either feature. */
+    nk_offline_force_for_test(true);
+    app->request_launch = false;
+    assert(player_app_play_online_offer(app, 0) == PLAYER_PLAY_ONLINE_READY);
+    assert(!player_app_play_online(app, 0) && !app->request_launch && app->active_view == VIEW_LIBRARY);
+    app->settings.download_cover_art = true;
+    assert(!player_app_online_check_on(app, PLAYER_ONLINE_CHECK_ONLINE_PLAY) &&
+           !player_app_online_check_on(app, PLAYER_ONLINE_CHECK_COVER_ART));
+    player_app_online_check_reset(app);
+    assert(app->online_check.lines[PLAYER_ONLINE_CHECK_ONLINE_PLAY].state == PLAYER_ONLINE_CHECK_OFFLINE &&
+           app->online_check.lines[PLAYER_ONLINE_CHECK_COVER_ART].state == PLAYER_ONLINE_CHECK_OFFLINE &&
+           app->online_check.lines[PLAYER_ONLINE_CHECK_NEWS].state == PLAYER_ONLINE_CHECK_OFF);
+    assert(strcmp(player_online_check_text(PLAYER_ONLINE_CHECK_COVER_ART, PLAYER_ONLINE_CHECK_OFFLINE),
+                  "Offline") == 0);
+    {
+        static NkRuntimeConfig session;
+        memset(&session, 0, sizeof(session));
+        player_app_apply_settings_to_session(&app->settings, &session);
+        assert(session.offline && !session.online_play && !session.adhoc_room_tag &&
+               !session.online_play_server[0] && !session.local_play_host[0]);
+    }
+    player_app_set_online_play(app, false);
+    nk_offline_force_for_test(false);
+    assert(player_app_play_online(app, 0) && app->active_view == VIEW_ONLINE_PLAY_CARD);
+    nk_offline_force_for_test(true);     /* in another launcher, while the card is open */
+    assert(player_app_online_play_turn_on(app) && app->active_view == VIEW_LIBRARY && !app->request_launch);
+    nk_offline_force_for_test(false);
+    app->settings.download_cover_art = false;
+
+    /* Never while a game starts or runs. */
+    app->launch_pending = true;
+    assert(!player_app_play_online(app, 0));
+    app->launch_pending = false;
+    app->is_game_running = true;
+    assert(!player_app_play_online(app, 0));
+    app->is_game_running = false;
+
+    /* A game that left the library while its card was open starts nothing. */
+    player_app_set_online_play(app, false);
+    assert(player_app_play_online(app, 0));
+    app->game_count = 0;
+    assert(player_app_online_play_turn_on(app));
+    assert(app->active_view == VIEW_LIBRARY && !app->request_launch);
+    free(work);
+    free(app);
+}
+
 /* #5103: Android 17 blocks Local play's TCP to the home network unless the player allows Nearby
  * devices. TURN ON, the moment Local play is needed, asks the host once; nothing else asks. While
  * the host refuses, Local play's row says what is missing, and Local play stays on.
@@ -4187,6 +4584,67 @@ static void test_local_play_says_when_its_address_is_gone(void) {
     assert(player_app_local_play_address_gone_text(NULL, true) == NULL);
     free(app);
     printf("[PLAYER_STATE_TEST] Local play says when this device lost the address it hosts at PASS\n");
+}
+
+/* #5103: Android 17 blocks Online play's TCP to a relay on the home network as it blocks Local
+ * play's. TURN ON for such a server asks the host, and while the host refuses, Online play says
+ * what is missing and stays on. A server on the internet asks nothing.
+ *
+ * Failing before: only Local play asked, so Online play read "on" while every connection to a
+ * home-network relay timed out. */
+static void test_online_play_asks_for_the_home_network(void) {
+    static const struct { const char *server; bool home; } servers[] = {
+        {"192.168.1.20", true}, {"192.168.1.20:40000,40001", true}, {"10.0.0.5", true},
+        {"172.16.0.1", true}, {"172.31.255.254", true}, {"169.254.3.4", true},
+        {"100.64.0.1", true}, {"100.127.255.254", true},
+        {"relay-box.local", true}, {"Relay-Box.LOCAL:27312", true}, {"relay-box", true},
+        {"172.15.0.1", false}, {"172.32.0.1", false}, {"192.169.1.1", false}, {"11.0.0.1", false},
+        {"100.63.255.255", false}, {"100.128.0.1", false}, {"8.8.8.8", false},
+        {"127.0.0.1", false}, {"localhost", false}, {"local.example.org", false},
+        {"relay.notlocal", false}, {"socom.cc", false},
+    };
+    printf("[PLAYER_STATE_TEST] Subtest: Online play asks for the home network its server is on\n");
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    assert(app != NULL);
+    player_app_init(app);
+    app->settings_path[0] = '\0';
+    assert(!player_app_uses_local_network(NULL));
+    assert(!player_app_uses_local_network(&app->settings));
+    for (size_t i = 0u; i < sizeof(servers) / sizeof(servers[0]); ++i) {
+        const bool home = servers[i].home;
+        printf("[PLAYER_STATE_TEST]   %s\n", servers[i].server);
+        /* The card and NOT NOW ask nothing; TURN ON asks once, for a home-network server only. */
+        assert(player_app_open_online_play_card(app, servers[i].server));
+        player_app_online_play_not_now(app);
+        assert(!player_app_take_local_network_ask(app));
+        assert(player_app_open_online_play_card(app, servers[i].server));
+        assert(player_app_online_play_turn_on(app));
+        assert(player_app_uses_local_network(&app->settings) == home);
+        assert(player_app_take_local_network_ask(app) == home);
+        assert(!player_app_take_local_network_ask(app));
+        /* Allowed, nothing is said; refused, the sentence, and Online play stays on. */
+        assert(player_app_online_play_blocked_text(app) == NULL);
+        app->local_network_refused = true;
+        const char *blocked = player_app_online_play_blocked_text(app);
+        assert((blocked != NULL) == home);
+        assert(blocked == NULL ||
+               strcmp(blocked, NK_UI_STR(SETTINGS_ONLINE_PLAY_NETWORK_REFUSED)) == 0);
+        assert(player_app_local_play_blocked_text(app) == NULL);
+        assert(player_app_online_play_consented(&app->settings));
+        /* Off: nothing is said and nothing is asked. */
+        player_app_set_online_play(app, false);
+        assert(player_app_online_play_blocked_text(app) == NULL);
+        assert(!player_app_uses_local_network(&app->settings));
+        assert(!player_app_take_local_network_ask(app));
+        app->local_network_refused = false;
+    }
+    /* Local play is always on the home network. */
+    assert(player_app_local_play_card_join(app, "192.168.1.20"));
+    assert(player_app_local_play_turn_on(app));
+    assert(player_app_uses_local_network(&app->settings));
+    assert(player_app_online_play_blocked_text(NULL) == NULL);
+    free(app);
+    printf("[PLAYER_STATE_TEST] Online play asks for the home network its server is on PASS\n");
 }
 
 static void test_child_window_ready_after_long_output(void) {
@@ -4802,6 +5260,8 @@ static int player_state_package_builder_child(int argc, char **argv) {
     if (mode && strcmp(mode, "success") == 0) {
         const char *title_id = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_TITLE_ID");
         const char *source_media = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_SOURCE_MEDIA");
+        const char *ad_hoc = getenv("NAKAGAWA_TEST_PACKAGE_REBUILD_AD_HOC");
+        g_fixture_ad_hoc = ad_hoc && strcmp(ad_hoc, "1") == 0 ? 3 : -1;
         if (!title_id || !title_id[0]) return 92;
         /* A real build records the Nakagawa it ran from: the source tree above
            tools/nk_cli.py (argv[1]). A tree without the tool files records
@@ -4960,6 +5420,10 @@ static int player_state_prerequisite_fetcher_child(void) {
     const char *progress_path = getenv("NK_PREREQ_PROGRESS_FILE");
     const char *mode = getenv("NAKAGAWA_TEST_PREREQ_FETCH_MODE");
     if (!data_root || !data_root[0] || !progress_path || !progress_path[0]) return 99;
+    /* It looks for Go offline's file itself, so it must be told the name (#4959). */
+    const char *offline = getenv("SR_OFFLINE_FILE");
+    if (getenv("NAKAGAWA_TEST_PREREQ_OFFLINE_NAMED") &&
+        (!offline || strstr(offline, "queue-go-offline") == NULL)) return 99;
     if (mode && strcmp(mode, "cancelled") == 0) {
         const char *cancel_path = getenv("NK_PREREQ_CANCEL_FILE");
         if (!cancel_path || !cancel_path[0]) return 99;
@@ -9378,6 +9842,36 @@ static void test_android_build_is_added_only_after_a_yes(void) {
             player_app_set_view(app, VIEW_LIBRARY);
             assert(!player_app_add_build_asked(app) && !app->request_launch);
         }
+        /* #5842: Play online can ask the question too, when the page still says that the game's
+           package is there. Add then starts the original game without cheats, as the button says;
+           Cancel and a plain Import and play after it leave nothing of that. Failing-before: the
+           question forgot the button, and the game started with the cheats that are on. */
+        static const PlayerOnlinePackageFacts ad_hoc = {.original_available = true,
+                                                        .original_ad_hoc = true};
+        app->settings.cheats = true;
+        app->cheats_session = true;
+        assert(player_app_open_online_play_card(app, NK_ADHOC_DEFAULT_SERVER) &&
+               player_app_online_play_turn_on(app));
+        for (int step = 0; step < 4; ++step) {
+            const bool online = step != 2, add = step != 0;
+            app->active_view = VIEW_LIBRARY;
+            player_app_runtime_package_cache_store(app, 0, &app->games[0], true, "fixture",
+                                                   NK_RUNTIME_PACKAGE_OK, true, 1u);
+            player_app_runtime_package_cache_set_online(app, 0, &ad_hoc);
+            if (online) (void)player_app_play_online(app, 0);
+            else player_app_request_launch(app, 0);
+            assert(player_app_add_build_asked(app) && !app->request_launch && !app->launch_online[0]);
+            player_app_add_build_answer(app, add);
+            assert(app->request_launch == add && (app->launch_online[0] != '\0') == (online && add));
+            if (!add) continue;
+            PlayerLaunchWork *start = calloc(1u, sizeof(*start));
+            assert(start && player_app_take_launch_request(app, false) == 0);
+            assert(player_app_launch_begin(app, 0, start) && start->add_android_package);
+            assert(start->settings.cheats == !online && start->cheats_session == !online);
+            player_launch_work_release(start);
+            free(start);
+        }
+        app->settings.cheats = app->cheats_session = false;
         assert(player_app_add_build_ask_first(app, 0) && !player_app_add_build_ask_first(app, 1));
         PlayerGameIdentity asked = app->add_build_ask.game;
         snprintf(app->add_build_ask.game.disc_id, sizeof(app->add_build_ask.game.disc_id), "%s", "ULUS99993");
@@ -10209,8 +10703,15 @@ static void queue_run_tool_download(PlayerApp *app, const char *user_root, bool 
     assert(player_app_logs_dir(logs, sizeof(logs)));
     nk_ps_set_env("NAKAGAWA_TEST_PREREQ_FETCH_MODE", cancel ? "cancelled" : NULL);
     app->prerequisite_session_generation = app->build_session.session_generation;
+    char offline_name[NK_MAX_PATH + 32];
+    snprintf(offline_name, sizeof(offline_name), "%s%cqueue-go-offline", user_root,
+             nk_platform_path_separator());
+    assert(nk_offline_use_file(offline_name) && !nk_offline());
+    nk_ps_set_env("NAKAGAWA_TEST_PREREQ_OFFLINE_NAMED", "1");
     assert(package_builder_start_prerequisite_fetch(&app->build_session, python, cli, user_root,
                                                     logs, false) == NK_OK);
+    nk_ps_set_env("NAKAGAWA_TEST_PREREQ_OFFLINE_NAMED", NULL);
+    assert(nk_offline_use_file(NULL));
     app->prerequisite_fetcher_started = true;
     assert(app->build_session.is_building);
     player_app_rebuild_queue_step(app);
@@ -11156,6 +11657,168 @@ static void test_rebuild_package_choice(PlayerApp *app, const char *user_root, c
     printf("[PLAYER_STATE_TEST] one confirmation rebuilds Authentic and Ace PASS\n");
 }
 
+/* What the package check does for games[0]'s Play online: the package PLAY starts, then the
+   original game's. */
+static PlayerPlayOnline read_play_online_offer(PlayerApp *app, const char *user_root) {
+    const GameRecord *game = &app->games[0];
+    PlayerOnlinePackageFacts facts = app->runtime_package_cache[0].online;
+    NkRuntimePackageInfo info;
+    char reason[2048];
+    memset(&info, 0, sizeof(info));
+    const NkRuntimePackageStatus status =
+        player_app_validate_runtime_package(app, game, &info, reason, sizeof(reason));
+    player_online_package_facts_read(user_root, game, status == NK_RUNTIME_PACKAGE_OK, &info, &facts);
+    player_app_runtime_package_cache_store(app, 0, game, true, "fixture", status,
+                                           status == NK_RUNTIME_PACKAGE_OK, 1u);
+    player_app_runtime_package_cache_set_online(app, 0, &facts);
+    return player_app_play_online_offer(app, 0);
+}
+
+/* #5842: Play online asks before it starts an outdated original package, and Play anyway then
+ * starts the original game, with no cheats, as the button itself does. PLAY's own Play anyway
+ * keeps the player's choices. */
+static void test_play_online_play_anyway(PlayerApp *app, const char *user_root, const char *media,
+                                         const NkPackageBuildIdentity *older, const char *ace) {
+    GameRecord *game = &app->games[0];
+    const PlayerSettings saved_settings = app->settings;
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    assert(work != NULL);
+    g_fixture_ad_hoc = 3;
+    g_fixture_build_identity = older;
+    write_runtime_package_fixture_with_source_media(user_root, game->disc_id, game->title_id,
+        SR_CPUSTATE_ABI_VERSION, "experimental-ulus99998.exe", FIXTURE_SHA256, NULL, media);
+    g_fixture_build_identity = NULL;
+    g_fixture_ad_hoc = -1;
+    game->enhancement_package_id[0] = '\0';
+    assert(read_play_online_offer(app, user_root) == PLAYER_PLAY_ONLINE_READY);
+    app->settings.cheats = true;
+    app->settings.save_backup_keep = 0;
+    app->settings.online_play = true;
+    snprintf(app->settings.online_play_server, sizeof(app->settings.online_play_server), "%s",
+             NK_ADHOC_DEFAULT_SERVER);
+    snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "%s",
+             NK_ADHOC_DEFAULT_SERVER);
+    assert(player_app_online_play_consented(&app->settings));
+    app->active_view = VIEW_LIBRARY;
+
+    for (int online = 1; online >= 0; --online) {
+        app->outdated.played_anyway_count = 0;
+        app->request_launch = false;
+        assert(!(online ? player_app_play_online(app, 0) : player_app_request_play(app, 0)));
+        assert(player_app_rebuild_reminder_visible(app) && !app->request_launch);
+        player_app_rebuild_reminder_play_anyway(app);
+        assert(app->request_launch && app->request_launch_index == 0);
+        assert(player_app_take_launch_request(app, false) == 0);
+        assert(player_app_launch_begin(app, 0, work));
+        assert(work->settings.cheats == !online && "Play anyway keeps what was pressed");
+        player_launch_work_release(work);
+    }
+
+    /* On an Ace page Rebuild now would build the Ace package, so the original starts at once. */
+    snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
+    app->outdated.played_anyway_count = 0;
+    assert(read_play_online_offer(app, user_root) == PLAYER_PLAY_ONLINE_READY);
+    assert(player_app_play_online(app, 0) && !player_app_rebuild_reminder_visible(app));
+    app->request_launch = false;
+    app->launch_online[0] = '\0';
+    app->settings = saved_settings;
+    free(work);
+}
+
+/* #5842: a package says whether its game has ad hoc play (its build report counts the imports),
+ * and Play online starts the original game's package, whichever one PLAY starts. With only the
+ * Ace package there, it builds the original one as BUILD GAME does, and PLAY keeps Ace.
+ *
+ * Failing before: nothing recorded ad hoc play, and a build always followed PLAY's choice. */
+static void test_play_online_reads_and_builds_packages(PlayerApp *app, const char *user_root,
+                                                       const char *media,
+                                                       const NkPackageBuildIdentity *older,
+                                                       const char *ace) {
+    static const char exe[] = "experimental-ulus99998.exe";
+    /* The counts of the original package and the Ace one beside it (below 0: none), and the
+       button on a page in Ace and on one that is not. */
+    static const struct {
+        int original, ace;
+        PlayerPlayOnline on_ace, on_original;
+    } counts[] = {
+        /* A game without ad hoc play. */
+        {0, 0, PLAYER_PLAY_ONLINE_NONE, PLAYER_PLAY_ONLINE_NONE},
+        /* Only the package PLAY starts was rebuilt since the count: it answers for both. */
+        {-1, 3, PLAYER_PLAY_ONLINE_READY, PLAYER_PLAY_ONLINE_NONE},
+        {-1, 0, PLAYER_PLAY_ONLINE_NONE, PLAYER_PLAY_ONLINE_NONE},
+        {3, -1, PLAYER_PLAY_ONLINE_READY, PLAYER_PLAY_ONLINE_READY},
+        {3, 3, PLAYER_PLAY_ONLINE_READY, PLAYER_PLAY_ONLINE_READY},
+    };
+    GameRecord *game = &app->games[0];
+    GameRecord built;
+    char path[NATIVE_TEST_PATH_MAX + 192];
+    snprintf(path, sizeof(path), "%s/packages/%s", user_root, game->disc_id);
+
+    /* Neither package says anything of ad hoc play: no button, in Ace or not. */
+    snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
+    assert(read_play_online_offer(app, user_root) == PLAYER_PLAY_ONLINE_NONE);
+    game->enhancement_package_id[0] = '\0';
+    assert(read_play_online_offer(app, user_root) == PLAYER_PLAY_ONLINE_NONE);
+
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+        g_fixture_ad_hoc = counts[i].original;
+        write_runtime_package_fixture_with_source_media(user_root, game->disc_id, game->title_id,
+            SR_CPUSTATE_ABI_VERSION, exe, FIXTURE_SHA256, NULL, media);
+        g_fixture_ad_hoc = counts[i].ace;
+        write_runtime_package_fixture_for_ace(user_root, game->disc_id, game->title_id, exe, media,
+                                              ace, false);
+        game->enhancement_package_id[0] = '\0';
+        assert(read_play_online_offer(app, user_root) == counts[i].on_original);
+        snprintf(game->enhancement_package_id, sizeof(game->enhancement_package_id), "%s", ace);
+        assert(read_play_online_offer(app, user_root) == counts[i].on_ace);
+    }
+    g_fixture_ad_hoc = -1;
+    test_play_online_play_anyway(app, user_root, media, older, ace);
+
+    /* Only the Ace package is left: the press builds the original, on the build's own page. */
+    assert(nk_platform_remove_tree(path, NULL));
+    assert(read_play_online_offer(app, user_root) == PLAYER_PLAY_ONLINE_BUILD);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_AD_HOC", "1");
+    app->active_view = VIEW_LIBRARY;
+    app->request_launch = false;
+    assert(player_app_play_online(app, 0));
+    assert(app->build_session.is_building && app->active_view == VIEW_BUILDING_PACKAGE);
+    assert(player_app_build_is_original(app) && !player_app_rebuild_queue_owns_build(app));
+    assert(!app->build_session.enhancement_package_id[0] && !app->request_launch);
+    assert(strcmp(game->enhancement_package_id, ace) == 0 && "PLAY keeps the Ace package");
+    assert(!player_app_play_online(app, 0) && "nothing starts while the game builds");
+    poll_player_package_build_to_terminal(app);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_AD_HOC", NULL);
+    assert(app->build_session.is_complete && !app->build_session.is_failed);
+    /* Its check looks at the package that was built, not at PLAY's. */
+    assert(player_app_rebuild_check_target(app, 0, &built) && !built.enhancement_package_id[0]);
+    assert(read_play_online_offer(app, user_root) == PLAYER_PLAY_ONLINE_READY);
+
+    /* A failed build's Try again builds the original again, never the Ace package. */
+    player_app_set_package_revalidation_error(app, "fixture", "");
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_AD_HOC", "1");
+    assert(player_app_retry_from_error(app) && player_app_build_is_original(app));
+    assert(!app->build_session.enhancement_package_id[0]);
+    poll_player_package_build_to_terminal(app);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_AD_HOC", NULL);
+    /* So does the build that waited for the build tools' download. */
+    app->prerequisites.from_queue = false;
+    app->prerequisites.pinned = true;
+    snprintf(app->prerequisites.disc_id, sizeof(app->prerequisites.disc_id), "%s", game->disc_id);
+    snprintf(app->prerequisites.iso_path, sizeof(app->prerequisites.iso_path), "%s", game->iso_path);
+    assert(player_app_prereq_resume_build(app) && player_app_build_is_original(app));
+    assert(!app->build_session.enhancement_package_id[0]);
+    poll_player_package_build_to_terminal(app);
+    app->prerequisites.pinned = false;
+    /* The next ordinary build is not taken for it. */
+    assert(player_app_start_package_build(app, 0) && !player_app_build_is_original(app));
+    assert(strcmp(app->build_session.enhancement_package_id, ace) == 0);
+    poll_player_package_build_to_terminal(app);
+    app->active_view = VIEW_LIBRARY;
+    game->enhancement_package_id[0] = '\0';
+    printf("[PLAYER_STATE_TEST] Play online reads the packages and builds the original PASS\n");
+}
+
 static void test_outdated_judges_the_selected_package(PlayerApp *app, const char *user_root,
                                                       const char *source_media_json,
                                                       const NkPackageBuildIdentity *current,
@@ -11347,6 +12010,7 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
     assert(!queue->active);
     game->enhancement_package_id[0] = '\0';
     test_rebuild_package_choice(app, user_root, source_media_json, current, older, ace);
+    test_play_online_reads_and_builds_packages(app, user_root, source_media_json, older, ace);
     *game = saved_game;
     nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_ENHANCEMENT_ID",
                   had_enhancement_env ? saved_enhancement_env : NULL);
@@ -18202,6 +18866,15 @@ static void test_tools_cards_lead_with_cause_from_settings(void) {
                       "folder is gone, choose Remove build tools in Settings.") == 0);
         assert(strstr(app->last_error.details, "cannot be found; is its drive connected?"));
         assert(player_error_retry_label(&app->last_error) == NULL);
+        assert(strcmp(app->last_error.recovery_action_label, "Back to settings") == 0);
+        /* #5920: from About the card is the same, and its button goes back to About. */
+        player_app_set_view(app, VIEW_LIBRARY);
+        assert(!player_app_open_notices_from_about(app));
+        assert(app->active_view == VIEW_ERROR && !app->notices_from_about);
+        assert(strcmp(app->last_error.error_code, "BUILD_TOOLS_BLOCKED") == 0);
+        assert(strcmp(app->last_error.recovery_action_label, "Back to About") == 0);
+        player_app_error_recover(app);
+        assert(app->active_view == VIEW_LIBRARY);
         /* The link is something to remove: it goes, and the notice says only the link went. */
         player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
         player_app_remove_prerequisites(app);
@@ -18213,6 +18886,21 @@ static void test_tools_cards_lead_with_cause_from_settings(void) {
         assert(strcmp(app->settings_result, "There are no downloaded build tools to remove.") == 0);
     }
 #endif
+    /* #5920: About and Settings open the notices the same way, with the tools read from disk, and
+       Back returns to the one they were opened from; an open document closes first. */
+    for (int from_about = 0; from_about < 2; ++from_about) {
+        const PlayerView from = from_about ? VIEW_LIBRARY : VIEW_SETTINGS;
+        memset(&app->prerequisites.items, 0, sizeof(app->prerequisites.items));
+        player_app_set_view(app, from);
+        assert(from_about ? player_app_open_notices_from_about(app)
+                          : player_app_open_prerequisite_about(app));
+        assert(app->active_view == VIEW_PREREQ_ABOUT && app->prerequisites.items.count == 1u);
+        app->license_doc.open = true;
+        player_app_close_notices(app);
+        assert(app->active_view == VIEW_PREREQ_ABOUT && !app->license_doc.open);
+        player_app_close_notices(app);
+        assert(app->active_view == from && !app->notices_from_about);
+    }
     free(app);
     assert(test_remove_tree(root));
     puts("[PLAYER_STATE_TEST] tools cards lead with the cause from Settings PASS");
@@ -18508,6 +19196,10 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
     assert(player_app_open_prerequisite_about(app));
     assert(app->prerequisites.item_count == 1);
     assert(strcmp(app->prerequisites.bundle_root, expected_root) == 0);
+    app->prerequisites.item_count = 0;
+    app->prerequisites.items.items[0].installed = false;
+    assert(player_app_open_notices_from_about(app)); /* #5920: About lists it too */
+    assert(app->prerequisites.item_count == 1 && app->prerequisites.items.items[0].installed);
     assert(player_app_request_license_folder(app));
     snprintf(path, sizeof(path), "%s%cnotices", expected_root, sep);
     assert(strcmp(app->requested_open_path, path) == 0);
@@ -25454,6 +26146,15 @@ static void test_play_mode_depth_settings(void) {
            "Enhanced and Ace launches carry depth=32 only when it is on\n");
 }
 
+/* The running game's pause menu picked `scale`: its line, and the launcher's next look at the file. */
+static void player_keep_scale_line(PlayerApp *app, int scale) {
+    char line[NK_RENDER_SCALE_EVENT_LINE_MAX];
+    FILE *f = nk_fopen_utf8(app->boot_event_file_path, "ab");
+    assert(nk_render_scale_event_format(scale, line, sizeof(line)) > 0u);
+    assert(f && fprintf(f, "%s\n", line) > 0 && fclose(f) == 0);
+    (void)player_app_child_window_ready(app);
+}
+
 /* A title's own render scale (#3391): none in a fresh file, so its Enhanced and Ace sessions draw at
  * the library's (the graphics preset's, or the Resolution row's); its own wins over both, survives a
  * save and a load, and lowers plain 4x supersampling by the scale it names; a value that is no render
@@ -25570,6 +26271,46 @@ static void test_play_mode_render_scale(void) {
         assert((t ? t->render_scale : 0) == k_picks[i].own);
     }
     assert(player_settings_title_render_scale(&app->settings, "TEST98101", NULL) == 3);
+
+    /* Performance mode (#5339) holds every scale at 1x and stores or deletes none: a game with its own
+       (TEST98101, 3x), one that follows the Resolution row (TEST98103, 2x), and one that follows a preset.
+       Its pause menu's choices are for that run only, whatever the mode is by then.
+       Failing before: the first ran at 3x, and picking 1x in the pause menu deleted its 3x. */
+    static const struct { const char *disc; int own, chosen; } k_held[] = {
+        {"TEST98101", 3, 3}, {"TEST98103", 0, 2}
+    };
+    for (size_t i = 0; i < sizeof(k_held) / sizeof(k_held[0]); i++) {
+        for (int preset = 0; preset < 2; preset++) {
+            app->settings.graphics_preset = preset ? PLAYER_PRESET_ULTRA : PLAYER_PRESET_CUSTOM;
+            const int chosen = k_held[i].own ? k_held[i].own : preset ? 4 : k_held[i].chosen;
+            const PlayerSettings before = app->settings;
+            player_play_resolve(&app->settings, k_held[i].disc, &r);
+            assert(r.on && r.render_scale == chosen);
+            player_app_toggle_performance_mode(app);
+            player_play_resolve(&app->settings, k_held[i].disc, &r);
+            assert(r.on && r.render_scale == 1 && !r.ssaa_lowered);
+            assert(player_settings_title_render_scale(&app->settings, k_held[i].disc, &own) == chosen &&
+                   own == (k_held[i].own != 0));
+            snprintf(app->launch_session.disc_id, sizeof(app->launch_session.disc_id), "%s", k_held[i].disc);
+            app->launch_session.config.render_scale_not_kept = true;
+            for (int scale = NK_RENDER_SCALE_MAX; scale >= 1; scale--) player_keep_scale_line(app, scale);
+            player_app_toggle_performance_mode(app);
+            player_keep_scale_line(app, 2);
+            assert(memcmp(&before, &app->settings, sizeof(before)) == 0);
+            player_play_resolve(&app->settings, k_held[i].disc, &r);
+            assert(r.render_scale == chosen);
+        }
+    }
+    /* The other way round: a game that started without the mode keeps its choices, as its pause menu says,
+       and they are told from the library's 2x, not from the 1x the mode holds now. */
+    app->settings.graphics_preset = PLAYER_PRESET_CUSTOM;
+    app->launch_session.config.render_scale_not_kept = false;
+    player_app_toggle_performance_mode(app);
+    player_keep_scale_line(app, 1);
+    assert(player_settings_title_render_scale(&app->settings, "TEST98103", &own) == 1 && own);
+    player_keep_scale_line(app, 2);
+    assert(player_settings_title_render_scale(&app->settings, "TEST98103", &own) == 2 && !own);
+    player_app_toggle_performance_mode(app);
     assert(nk_remove_utf8(app->boot_event_file_path) == 0);
     remove(path);
     free(back);
@@ -26230,6 +26971,232 @@ static void test_graphics_preset_twin_refusal(const char *event_path) {
     free(loaded);
     free(work);
     puts("[PLAYER_STATE_TEST] full colour runtime refusal preserves the saved preset PASS");
+}
+
+/* A preset's render scale needs the GPU renderer: where it did not start, the software renderer
+ * drew the session at 1x, and the card names the scale it lost and why (#2150). */
+static void test_graphics_preset_scale_refusal(void) {
+    static const char software[] =
+        "BOOT_EVENT phase=render_path presenter=vulkan ge=software fallback=software_ge t_ns=90\n";
+    static const char gdi[] =
+        "BOOT_EVENT phase=render_path presenter=gdi ge=software fallback=gdi_presenter t_ns=90\n";
+    static const char gpu[] =
+        "BOOT_EVENT phase=render_path presenter=vulkan ge=gpu fallback=none t_ns=90\n";
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    PlayerLaunchWork *work = (PlayerLaunchWork *)calloc(1, sizeof(*work));
+    assert(app && work);
+    player_app_settings_init_default(&app->settings);
+    app->game_count = 1;
+    snprintf(app->games[0].disc_id, sizeof(app->games[0].disc_id), "%s", "TEST92150");
+    snprintf(app->games[0].title_name, sizeof(app->games[0].title_name), "%s", "Scale preset fixture");
+    app->games[0].is_sample = true;
+
+    char note[512], normal[512], detail[128], want[512];
+    for (int preset = PLAYER_PRESET_LOW; preset < PLAYER_PRESET_COUNT; ++preset) {
+        const PlayerGraphicsPresetRow *row = player_graphics_preset_row(preset);
+        player_app_apply_graphics_preset(app, preset);
+        graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED, gpu);
+        assert(player_app_graphics_preset_note(app, normal, sizeof(normal)));
+        assert(strstr(normal, " is used in Enhanced and Ace") != NULL);
+        graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED, software);
+        assert(player_app_graphics_preset_note(app, note, sizeof(note)));
+        if (row->resolution_scale == 1) {
+            assert(strcmp(note, normal) == 0); /* 1x is what it asked for */
+        } else {
+            snprintf(detail, sizeof(detail), NK_UI_STR(SETTINGS_PRESET_SCALE_REFUSED),
+                     row->resolution_scale);
+            snprintf(want, sizeof(want), NK_UI_STR(SETTINGS_PRESET_TWIN_REFUSED), row->label, detail);
+            if (strcmp(note, want) != 0) {
+                fprintf(stderr, "[PLAYER_STATE_TEST] the lost render scale did not reach the preset "
+                                "note: %s\n", note);
+                exit(1);
+            }
+            /* The fit check is exact, as for the other refusals. */
+            assert(!player_app_graphics_preset_note(app, note, strlen(want)) && note[0] == '\0');
+            assert(player_app_graphics_preset_note(app, note, strlen(want) + 1u));
+        }
+        /* The saved choice and what was asked for stay. */
+        assert(player_app_graphics_preset(app) == preset);
+        assert(app->launch_session.config.resolution_scale == row->resolution_scale);
+        /* A session the preset did not set up says nothing about it. */
+        graphics_preset_boot_fixture(app, work, PLAYER_PLAY_AUTHENTIC, software);
+        assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, normal) == 0);
+        graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED, NULL);
+        assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strcmp(note, normal) == 0);
+    }
+
+    /* Without Vulkan FSR 1 did not run either, and Ultra's full colour can fail as well: every
+       lowered setting is named, each once. Another preset does not inherit the result. */
+    player_app_apply_graphics_preset(app, PLAYER_PRESET_ULTRA);
+    char events[256];
+    snprintf(events, sizeof(events), "%sBOOT_EVENT phase=twin_refused reason=allocation_failed\n", gdi);
+    graphics_preset_boot_fixture(app, work, PLAYER_PLAY_ENHANCED, events);
+    snprintf(detail, sizeof(detail), NK_UI_STR(SETTINGS_PRESET_SCALE_REFUSED), 4);
+    int n = snprintf(want, sizeof(want), NK_UI_STR(SETTINGS_PRESET_FSR1_STARTUP_REFUSED), "Ultra");
+    assert(n > 0 && (size_t)n < sizeof(want));
+    n = snprintf(want + n, sizeof(want) - (size_t)n, "\n\n%s\n\n%s", detail,
+                 NK_UI_STR(SETTINGS_PRESET_TWIN_ALLOCATION_REFUSED));
+    assert(n > 0 && player_app_graphics_preset_note(app, note, sizeof(note)));
+    assert(strcmp(note, want) == 0);
+    player_app_apply_graphics_preset(app, PLAYER_PRESET_HIGH);
+    assert(player_app_graphics_preset_note(app, note, sizeof(note)) && strstr(note, "High is used"));
+    free(app);
+    free(work);
+    puts("[PLAYER_STATE_TEST] a render scale the device cannot draw is named on the preset card PASS");
+}
+
+/* Performance mode (#5339): an overlay over the player's choices. On, each covered setting takes
+ * its cheapest value in every kind of session and in the launcher; off, everything is as it was. */
+static void test_performance_mode(void) {
+    static const PlayerPlayMode modes[] = {PLAYER_PLAY_AUTHENTIC, PLAYER_PLAY_ENHANCED,
+                                           PLAYER_PLAY_ACE};
+    /* static: PlayerSettings is some 450 KB (see test_graphics_presets) */
+    static PlayerSettings chosen, expected;
+    char path[NK_MAX_PATH], line[ACE_SPEC_MAX], plain_line[ACE_SPEC_MAX], note[512];
+    PlayerPlayResolved r, plain;
+    NkRuntimeConfig config, plain_config;
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
+    PlayerApp *loaded = (PlayerApp *)calloc(1, sizeof(*loaded));
+    assert(app && loaded);
+    player_app_settings_init_default(&app->settings);
+    assert(!app->settings.performance_mode);
+
+    /* Every extra on, for the library and for one game that has its own choices. */
+    app->settings.resolution_scale = 4;
+    app->settings.fullscreen = true;
+    app->settings.vsync = false;
+    app->settings.fps_cap = 0;
+    app->settings.present_scaling = NK_PRESENT_SCALING_BILINEAR;
+    app->settings.reduce_motion_choice = PLAYER_SYSTEM_CHOICE_OFF;
+    app->settings.ui_sounds = true;
+    app->settings.launcher_music = true;
+    app->settings.launcher_game_music = true;
+    app->settings.download_cover_art = true;
+    PlayerTitlePlay *title = &app->settings.title_play[0];
+    memset(title, 0, sizeof(*title));
+    snprintf(title->key, sizeof(title->key), "TEST92150");
+    title->logic_60 = -1;
+    app->settings.title_play_count = 1;
+    for (int p = 0; p < PLAYER_PART_COUNT; p++) {
+        const PlayerEnhancedPartInfo *info = player_enhanced_part(p);
+        int on = 0;
+        for (int v = 0; v < info->value_count && on == 0; v++) on = info->values[v];
+        assert(on != 0);
+        app->settings.enhanced.part[p] = on;
+        title->part[p] = on;
+    }
+    snprintf(app->settings.title_packs[0].key, sizeof(app->settings.title_packs[0].key), "TEST92150");
+    snprintf(app->settings.title_packs[0].path, sizeof(app->settings.title_packs[0].path), "pack");
+    app->settings.title_pack_count = 1;
+
+    for (int preset = PLAYER_PRESET_CUSTOM; preset < PLAYER_PRESET_COUNT; preset++) {
+        for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++) {
+            app->settings.graphics_preset = preset;
+            title->mode = modes[m];
+            chosen = app->settings;
+            graphics_preset_session(&app->settings, &plain_config, &plain, plain_line,
+                                    sizeof(plain_line));
+            assert(player_app_ui_sounds_on(app) && player_app_launcher_music_on(app) &&
+                   player_app_launcher_game_music_on(app) && player_app_cover_downloads_on(app) &&
+                   !player_app_reduce_motion(app));
+
+            player_app_toggle_performance_mode(app);
+            /* No choice is written over: the switch is the only change. */
+            expected = chosen;
+            expected.performance_mode = true;
+            assert(memcmp(&expected, &app->settings, sizeof(expected)) == 0);
+            graphics_preset_session(&app->settings, &config, &r, line, sizeof(line));
+            if (config.resolution_scale != 1) {
+                fprintf(stderr, "[PLAYER_STATE_TEST] Performance mode left the render scale at %dx\n",
+                        config.resolution_scale);
+                exit(1);
+            }
+            assert(player_settings_enhanced_render_scale(&app->settings) == 1);
+            assert(config.present_upscale == NK_PRESENT_UPSCALE_OFF && !config.texpack_dir[0]);
+            assert(config.reduce_motion == NK_REDUCE_MOTION_ON);
+            assert(config.render_scale_not_kept && !plain_config.render_scale_not_kept);
+            assert(!player_app_ui_sounds_on(app) && !player_app_launcher_music_on(app) &&
+                   !player_app_launcher_game_music_on(app) && !player_app_cover_downloads_on(app) &&
+                   player_app_reduce_motion(app));
+            assert(r.mode == plain.mode && r.on == plain.on && r.logic_60 == plain.logic_60 &&
+                   !r.ssaa_lowered);
+            for (int p = 0; p < PLAYER_PART_COUNT; p++) {
+                const bool held = player_performance_part_saving(p) != PLAYER_SPARES_NOTHING;
+                assert(player_settings_performance_holds_part(&app->settings, p) == held);
+                if (r.part[p] != (held ? 0 : plain.part[p])) {
+                    fprintf(stderr, "[PLAYER_STATE_TEST] Performance mode ran %s at %d\n",
+                            player_enhanced_part(p)->key, r.part[p]);
+                    exit(1);
+                }
+            }
+            /* The game's timing, window and sound level are not extras. */
+            assert(config.vsync == plain_config.vsync && config.fullscreen == plain_config.fullscreen &&
+                   config.fps_cap == plain_config.fps_cap &&
+                   config.present_scaling == plain_config.present_scaling &&
+                   config.master_volume == plain_config.master_volume);
+
+            player_app_toggle_performance_mode(app);
+            assert(memcmp(&chosen, &app->settings, sizeof(chosen)) == 0);
+            graphics_preset_session(&app->settings, &config, &r, line, sizeof(line));
+            assert(memcmp(&config, &plain_config, sizeof(config)) == 0 && strcmp(line, plain_line) == 0);
+        }
+    }
+
+    /* Ace's own parts stay the player's; every other part is held, except the few that cost a
+       game nothing. A part a later build adds is held until it is named among them. */
+    for (int p = 0; p < PLAYER_PART_COUNT; p++) {
+        const bool left = player_enhanced_part(p)->ace_only || p == PLAYER_PART_TEXT ||
+                          p == PLAYER_PART_READOUT || p == PLAYER_PART_NOTICE ||
+                          p == PLAYER_PART_WIDE_SHAPE || p == PLAYER_PART_LOAD;
+        int listed = 0;
+        assert((player_performance_part_saving(p) == PLAYER_SPARES_NOTHING) == left);
+        for (int s = PLAYER_SPARES_NOTHING + 1; s < PLAYER_SPARES_COUNT; s++) {
+            char names[256];
+            assert(player_performance_part_names((PlayerPerformanceSaving)s, names, sizeof(names)));
+            listed += strstr(names, player_enhanced_part(p)->name) != NULL;
+        }
+        assert(listed == (left ? 0 : 1)); /* the page lists each part it turns off, once */
+    }
+    assert(!player_performance_part_names(PLAYER_SPARES_NOTHING, note, sizeof(note)) && !note[0]);
+    assert(!player_performance_part_names(PLAYER_SPARES_GPU, note, 8u) && !note[0]);
+
+    /* A choice made while it is on is kept, held, and used once it is off. */
+    app->settings.graphics_preset = PLAYER_PRESET_ULTRA;
+    player_app_toggle_performance_mode(app);
+    assert(player_app_graphics_preset_note(app, note, sizeof(note)) &&
+           strcmp(note, NK_UI_STR(SETTINGS_PRESET_HELD)) == 0);
+    assert(!player_app_graphics_preset_note(app, note, strlen(NK_UI_STR(SETTINGS_PRESET_HELD))));
+    player_app_toggle_ui_sounds(app);
+    player_app_toggle_ui_sounds(app);
+    assert(app->settings.ui_sounds && !player_app_ui_sounds_on(app));
+    player_app_toggle_launcher_music(app);
+    player_app_cycle_resolution_scale(app, -1);
+    assert(app->settings.resolution_scale == 2 && player_settings_render_scale(&app->settings) == 1);
+
+    /* The switch is saved beside the choices; a file without it loads with it off. */
+    snprintf(path, sizeof(path), "%s%cperformance-mode-settings.json", native_test_get_root(),
+             nk_platform_path_separator());
+    assert(player_app_save_settings(app, path) == NK_OK);
+    assert(player_app_load_settings(loaded, path) == NK_OK);
+    assert(loaded->settings.performance_mode && loaded->settings.resolution_scale == 2 &&
+           loaded->settings.ui_sounds && !loaded->settings.launcher_music);
+    FILE *f = nk_fopen_utf8(path, "wb");
+    assert(f && fputs("{\"schema_version\": 2, \"resolution_scale\": 4}\n", f) >= 0 && fclose(f) == 0);
+    assert(player_app_load_settings(loaded, path) == NK_OK);
+    assert(!loaded->settings.performance_mode && loaded->settings.resolution_scale == 4);
+    assert(nk_remove_utf8(path) == 0);
+    player_app_toggle_performance_mode(app);
+    assert(player_app_ui_sounds_on(app) && !player_app_launcher_music_on(app));
+    assert(player_settings_render_scale(&app->settings) == 2);
+
+    /* Its page belongs to Settings: leaving for any view, Settings included, closes it. */
+    player_app_open_performance_page(app);
+    assert(app->active_view == VIEW_SETTINGS && app->performance_page);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(app->active_view == VIEW_SETTINGS && !app->performance_page);
+    free(loaded);
+    free(app);
+    puts("[PLAYER_STATE_TEST] Performance mode holds the extras and gives every choice back PASS");
 }
 
 static void test_graphics_presets(void) {
@@ -27339,6 +28306,19 @@ static void test_online_start_update_check(void) {
     app->settings.online_play = true;
     snprintf(app->settings.online_play_server, sizeof(app->settings.online_play_server), "socom.cc");
     snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "socom.cc");
+    /* Go offline (#4959): the game connects to nobody, so no card opens, GitHub is not asked and a
+       release found earlier is not offered; the launch goes on at once.
+       Failing before: the card opened over a launch that could not go online. */
+    nk_offline_force_for_test(true);
+    player_app_request_launch(app, 0);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_GO);
+    assert(app->active_view == VIEW_LIBRARY && app->request_launch &&
+           app->online_start.phase == PLAYER_ONLINE_START_NONE);
+    app->settings.online_play_update_check = true;
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_GO);
+    app->settings.online_play_update_check = false;
+    nk_offline_force_for_test(false);
+    assert(player_app_take_launch_request(app, false) == 0);
     /* The library's question about newer versions stays shut over a launch that waits. */
     app->settings.nickname_asked = true;
     app->settings.update_question_asked = app->settings.check_updates_at_start = false;
@@ -27365,6 +28345,19 @@ static void test_online_start_update_check(void) {
     assert(app->active_view == VIEW_LIBRARY && app->request_launch && !app->settings.online_play);
     assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_GO);
     assert(player_app_take_launch_request(app, false) == 0 && !app->update.asked);
+    /* NOT NOW on that card after Play online (#5842): Online play is off and nothing starts, as after
+       a no on the button's own card.
+       Failing before: the original game started, without the online play that was asked for. */
+    app->settings.online_play = true;
+    snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "socom.cc");
+    player_app_request_launch(app, 0);
+    snprintf(app->launch_online, sizeof(app->launch_online), "TEST95839");
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_WAIT);
+    assert(app->active_view == VIEW_ONLINE_PLAY_CARD && app->request_launch);
+    player_app_online_play_not_now(app);
+    assert(app->active_view == VIEW_LIBRARY && !app->request_launch && !app->settings.online_play);
+    assert(app->launch_online[0] == '\0' && app->online_start.phase == PLAYER_ONLINE_START_NONE);
+    assert(player_app_online_start_step(app, now) == PLAYER_ONLINE_START_GO && !app->update.asked);
     /* TURN ON: the launch goes on, with its one-launch choices, to the check. */
     app->settings.online_play = true;
     snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "socom.cc");
@@ -28575,8 +29568,16 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
     snprintf(media, sizeof(media),
              "{\"executable\":{\"path\":\"PSP_GAME/SYSDIR/EBOOT.BIN\","
              "\"sha256\":\"%s\"},\"modules\":[]}", FIXTURE_SHA256);
+    NkPackageBuildIdentity built;
+    memset(&built, 0, sizeof(built));
+    memset(built.runtime_source_digest, 'a', 64u);
+    memset(built.analyzer_sha256, 'b', 64u);
+    memset(built.codegen_sha256, 'c', 64u);
+    memset(built.planner_sha256, 'd', 64u);
+    g_fixture_build_identity = &built;
     write_runtime_package_fixture_with_source_media(root, disc_id, title_id,
         SR_CPUSTATE_ABI_VERSION, executable, FIXTURE_SHA256, self_executable, media);
+    g_fixture_build_identity = NULL;
     /* The Ace package records the identity of the declaration it was built from, as a
        current builder does; a package without one is refused as predating the check. */
     NkEnhancementDeclarationIdentity timing_identity;
@@ -28630,6 +29631,15 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
             assert(strcmp(app->last_error.error_code, "ENHANCEMENT_UNAVAILABLE") == 0);
         }
         app->headless_accept_presented_frames = cases[i].frames;
+        /* The first two launches play over Local play and the third online, which tells the room
+           which Nakagawa built the launched package (#4952): the stock package records it, the
+           timing one does not. The other launches tell nothing. */
+        app->settings.local_play = i < 2u;
+        app->settings.online_play = i == 2u;
+        snprintf(app->settings.online_play_consent, sizeof(app->settings.online_play_consent), "%s",
+                 app->settings.online_play_server);
+        snprintf(app->settings.local_play_address, sizeof(app->settings.local_play_address), "10.0.0.7");
+        snprintf(app->settings.local_play_consent, sizeof(app->settings.local_play_consent), "10.0.0.7");
         assert(player_app_launch_game(app, 0));
         assert(app->launch_session.package_launch && app->is_game_running);
         assert(strcmp(app->launch_session.enhancement_package_id,
@@ -28648,6 +29658,8 @@ static void test_acceptance_launch_uses_stock_package(const char *self_executabl
         RepeatLaunchReport report = read_repeat_launch_report(report_path);
         assert(report.valid && remove(report_path) == 0);
         assert(strcmp(report.logic_60, cases[i].timing ? "1" : "0") == 0);
+        /* SHA-256 of the four recorded values one after the other, its first 16 hex digits. */
+        assert(strcmp(report.room_build, i == 0u || i == 2u ? "648c162914266d5d" : i == 1u ? "unknown" : "") == 0);
         assert(strcmp(report.acceptance_frames, cases[i].frames ? "3" : "<unset>") == 0);
         assert(cases[i].timing ? strncmp(report.ace, "v1;tier=ace;", 12) == 0
                                : strcmp(report.ace, "off") == 0);
@@ -30822,6 +31834,365 @@ static void test_content_uri_font_transaction(void) {
     FILE *previous = nk_fopen_utf8(stale, "rb");
     assert(previous && fgets(error, sizeof(error), previous) && fclose(previous) == 0);
     assert(strcmp(error, "previous transaction") == 0);
+}
+#endif
+
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+/* A copy of the font cache as it is when each manifest is about to be written: what a crash there
+   leaves behind. */
+typedef struct {
+    char live[NK_MAX_PATH];
+    char copy[2][NK_MAX_PATH];
+    int writes;
+} TestFontCrash;
+
+static void test_font_crash_name(char *out, size_t size, const char *dir, const char *name) {
+    int n = snprintf(out, size, "%s%c%s", dir, nk_platform_path_separator(), name);
+    assert(n > 0 && (size_t)n < size);
+}
+
+static void test_font_crash_snapshot(const char *staging, void *ctx) {
+    static const char *const names[] = {
+        "manifest.json", NK_FONT_SLOT_JAPANESE_FILE, NK_FONT_SLOT_LATIN_FILE, "ltn3.pgf"
+    };
+    TestFontCrash *crash = (TestFontCrash *)ctx;
+    (void)staging;
+    assert(crash->writes < 2);
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char from[NK_MAX_PATH * 2], to[NK_MAX_PATH * 2];
+        static uint8_t bytes[16384];
+        test_font_crash_name(from, sizeof(from), crash->live, names[i]);
+        test_font_crash_name(to, sizeof(to), crash->copy[crash->writes], names[i]);
+        FILE *f = nk_fopen_utf8(from, "rb");
+        assert(f);
+        size_t length = fread(bytes, 1, sizeof(bytes), f);
+        assert(length > 0 && length < sizeof(bytes) && fclose(f) == 0);
+        write_binary_file(to, bytes, length);
+    }
+    crash->writes++;
+}
+
+static size_t test_font_crash_read(const char *path, char *text, size_t size) {
+    FILE *f = nk_fopen_utf8(path, "rb");
+    assert(f);
+    size_t length = fread(text, 1, size - 1u, f);
+    assert(length < size - 1u && fclose(f) == 0);
+    text[length] = '\0';
+    return length;
+}
+
+/* The list vouches for every font file in the cache, and the Japanese one is (or is not) the
+   replacement that the import brought. */
+static void test_font_crash_expect(const char *root, bool replaced) {
+    char error[NK_FONT_TEXT_MAX];
+    NkFontSlotState states[NK_FONT_SLOT_COUNT];
+    NkFontLatinResolution latin;
+    assert(nk_font_check_cache(root, error, sizeof(error)) == NK_FONT_STATUS_OK);
+    nk_font_slot_states(root, NULL, states);
+    assert(states[NK_FONT_SLOT_JAPANESE].source == NK_FONT_SOURCE_USER);
+    assert(states[NK_FONT_SLOT_LATIN].source == NK_FONT_SOURCE_USER);
+    assert(states[NK_FONT_SLOT_JAPANESE].replacement == replaced);
+    assert(nk_font_resolve_latin_index(root, NULL, 3, &latin) && latin.served_index == 3);
+}
+
+/* Obstruct the last list of an import that replaces a font: the first one is written. */
+static void test_font_block_second_manifest(const char *staging, void *ctx) {
+    TestFontCrash *crash = (TestFontCrash *)ctx;
+    if (crash->writes++ == 1) assert(nk_platform_mkdir_p(staging));
+}
+
+/* #5949: a list that cannot be written, a crash while fonts are removed, and a folder in the
+   place of a font. */
+static void test_font_list_failures(void) {
+    const bool remove_all[NK_FONT_SLOT_COUNT] = { true, true, true };
+    const bool remove_latin[NK_FONT_SLOT_COUNT] = { false, true, false };
+    const char *base = native_test_get_root();
+    char root[NK_MAX_PATH], after[NK_MAX_PATH], folder[NK_MAX_PATH], file[NK_MAX_PATH * 2], error[NK_FONT_DETAIL_MAX];
+    NkFontSlotState states[NK_FONT_SLOT_COUNT];
+    static NkFontImportResult result;
+    static TestFontCrash crash;
+    memset(&crash, 0, sizeof(crash));
+    test_font_crash_name(root, sizeof(root), base, "font-list-live");
+    test_font_crash_name(after, sizeof(after), base, "font-list-after");
+    assert(nk_font_get_cache_dir(root, crash.live, sizeof(crash.live)));
+    assert(nk_font_get_cache_dir(after, crash.copy[0], sizeof(crash.copy[0])));
+    assert(nk_platform_mkdir_p_private(crash.copy[0]));
+    test_font_crash_name(folder, sizeof(folder), base, "font-list-source");
+    assert(nk_platform_mkdir_p(folder));
+    test_font_crash_name(file, sizeof(file), folder, "ltn3.pgf");
+    write_binary_file(file, kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+    test_font_crash_name(file, sizeof(file), folder, "latin.pgf");
+    write_binary_file(file, kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+    test_font_crash_name(file, sizeof(file), folder, "jpn0.pgf");
+    write_binary_file(file, kGoldenJapanesePgf, sizeof(kGoldenJapanesePgf));
+    assert(nk_font_import_folder(root, folder, NULL, &result, error, sizeof(error)));
+    test_font_crash_expect(root, false);
+
+    /* Only a listed font is replaced: the first list already names its new bytes, so the import
+       is done although the last list could not be written. */
+    write_binary_file(file, kGoldenStandInJapanesePgf, sizeof(kGoldenStandInJapanesePgf));
+    nk_font_test_on_manifest_stage(test_font_block_second_manifest, &crash);
+    assert(nk_font_import_named_file(root, folder, "jpn0.pgf", &result, error, sizeof(error)));
+    nk_font_test_on_manifest_stage(NULL, NULL);
+    assert(crash.writes == 2 && result.imported_count == 1 && result.replacement_count == 1);
+    test_font_crash_expect(root, true);
+
+    /* A new font beside it is in no list, so it is taken back, and the result says which is which. */
+    write_binary_file(file, kGoldenJapanesePgf, sizeof(kGoldenJapanesePgf));
+    test_font_crash_name(file, sizeof(file), folder, "kr0.pgf");
+    write_binary_file(file, kGoldenKoreanPgf, sizeof(kGoldenKoreanPgf));
+    crash.writes = 0;
+    nk_font_test_on_manifest_stage(test_font_block_second_manifest, &crash);
+    assert(!nk_font_import_folder(root, folder, NULL, &result, error, sizeof(error)));
+    nk_font_test_on_manifest_stage(NULL, NULL);
+    assert(strstr(error, "no new font was added. Fonts you had imported before were replaced") != NULL);
+    assert(result.slot_imported[NK_FONT_SLOT_JAPANESE] && !result.slot_imported[NK_FONT_SLOT_KOREAN]);
+    assert(result.imported_count == 3);
+    test_font_crash_name(file, sizeof(file), crash.live, NK_FONT_SLOT_KOREAN_FILE);
+    assert(nk_platform_path_missing(file));
+    test_font_crash_expect(root, false);
+    int taken = 0;
+    for (int i = 0; i < result.file_count; i++) {
+        const NkFontFileOutcome *outcome = &result.files[i];
+        bool korean = strcmp(outcome->name, "kr0.pgf") == 0;
+        assert(outcome->imported == !korean);
+        assert((strstr(outcome->detail, "not imported: the list of imported fonts") != NULL) == korean);
+        if (korean) taken++;
+    }
+    assert(taken == 1);
+
+    /* The Japanese font lands, the Latin one cannot, and then the list cannot be written. */
+    {
+        char fresh[NK_MAX_PATH], cache[NK_MAX_PATH], block[NK_MAX_PATH * 2 + 16];
+        test_font_crash_name(fresh, sizeof(fresh), base, "font-list-fresh");
+        assert(nk_font_get_cache_dir(fresh, cache, sizeof(cache)));
+        test_font_crash_name(file, sizeof(file), cache, NK_FONT_SLOT_LATIN_FILE);
+        assert(nk_platform_mkdir_p(file));
+        test_font_crash_name(block, sizeof(block), file, "block.txt");
+        write_text_file(block, "the user's");
+        crash.writes = 1;
+        nk_font_test_on_manifest_stage(test_font_block_second_manifest, &crash);
+        assert(!nk_font_import_folder(fresh, folder, NULL, &result, error, sizeof(error)));
+        nk_font_test_on_manifest_stage(NULL, NULL);
+        assert(strstr(error, "could not be committed to the cache, and the font manifest could not be written"));
+        assert(result.imported_count == 0 && !result.slot_imported[NK_FONT_SLOT_JAPANESE]);
+        assert(nk_font_check_cache(fresh, error, sizeof(error)) == NK_FONT_STATUS_MISSING);
+    }
+
+    /* While fonts are removed, the list stops naming them before their files go. */
+    crash.writes = 0;
+    nk_font_test_on_manifest_stage(test_font_crash_snapshot, &crash);
+    assert(nk_font_remove_imports(root, remove_latin, error, sizeof(error)) == 2);
+    nk_font_test_on_manifest_stage(NULL, NULL);
+    assert(crash.writes == 1);
+    test_font_crash_expect(after, false);
+    /* A crash right after that: the file is there and nothing names it. The next removal finds it. */
+    test_font_crash_name(file, sizeof(file), crash.live, NK_FONT_SLOT_LATIN_FILE);
+    write_binary_file(file, kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+    assert(nk_font_check_cache(root, error, sizeof(error)) == NK_FONT_STATUS_OK);
+    nk_font_slot_states(root, NULL, states);
+    assert(states[NK_FONT_SLOT_LATIN].source == NK_FONT_SOURCE_NONE);
+    assert(nk_font_remove_imports(root, remove_all, error, sizeof(error)) == 2);
+    assert(nk_font_check_cache(root, error, sizeof(error)) == NK_FONT_STATUS_MISSING);
+
+    /* Some of the Latin files go and one stays: the list has that one and the other slots, no
+       more. The next time the list cannot take its entry back, and the message says only that. */
+    for (int pass = 0; pass < 2; pass++) {
+        static char list[16384];
+        char block[NK_MAX_PATH * 2 + 16];
+        assert(nk_font_import_named_file(root, folder, "jpn0.pgf", &result, error, sizeof(error)));
+        assert(nk_font_import_named_file(root, folder, "latin.pgf", &result, error, sizeof(error)));
+        assert(nk_font_import_named_file(root, folder, "ltn3.pgf", &result, error, sizeof(error)));
+        test_font_crash_name(file, sizeof(file), crash.live, pass == 0 ? "ltn3.pgf" : NK_FONT_SLOT_LATIN_FILE);
+        assert(remove(file) == 0 && nk_platform_mkdir_p(file));
+        test_font_crash_name(block, sizeof(block), file, "block.txt");
+        write_text_file(block, "the user's");
+        crash.writes = 0;
+        if (pass == 1) nk_font_test_on_manifest_stage(test_font_block_second_manifest, &crash);
+        assert(nk_font_remove_imports(root, remove_latin, error, sizeof(error)) == -1);
+        nk_font_test_on_manifest_stage(NULL, NULL);
+        assert(strstr(error, "removed 1 font file(s); a folder that is not empty") == error);
+        assert(strstr(error, pass == 0 ? "Latin index 4 file ltn3.pgf" : "the Latin font file nkltn.pgf") != NULL);
+        assert((strstr(error, "no longer lists the fonts that stayed") != NULL) == (pass == 1));
+        test_font_crash_name(block, sizeof(block), crash.live, "manifest.json");
+        test_font_crash_read(block, list, sizeof(list));
+        assert(strstr(list, NK_FONT_SLOT_JAPANESE_FILE) != NULL);
+        assert(strstr(list, NK_FONT_SLOT_LATIN_FILE) == NULL);
+        assert((strstr(list, "ltn3.pgf") != NULL) == (pass == 0));
+        assert(test_remove_tree(file));
+        assert(nk_font_remove_imports(root, remove_all, error, sizeof(error)) == 1);
+    }
+
+    /* With many folders in the way, the advice still fits a short buffer. */
+    {
+        char folders[NK_FONT_LATIN_INDEX_COUNT][NK_MAX_PATH * 2], name[16], block[NK_MAX_PATH * 2 + 16];
+        for (int i = 0; i < NK_FONT_LATIN_INDEX_COUNT; i++) {
+            snprintf(name, sizeof(name), "ltn%d.pgf", i);
+            test_font_crash_name(folders[i], sizeof(folders[i]), crash.live, name);
+            assert(nk_platform_mkdir_p(folders[i]));
+            test_font_crash_name(block, sizeof(block), folders[i], "block.txt");
+            write_text_file(block, "the user's");
+        }
+        assert(nk_font_remove_imports(root, remove_all, error, sizeof(error)) == -1);
+        assert(strlen(error) == sizeof(error) - 1u);
+        assert(strstr(error, "Move it somewhere else, then try again; could not delete") != NULL);
+        for (int i = 0; i < NK_FONT_LATIN_INDEX_COUNT; i++) assert(test_remove_tree(folders[i]));
+    }
+
+    /* An empty folder in the place of a font goes with the fonts. */
+    assert(nk_font_import_named_file(root, folder, "jpn0.pgf", &result, error, sizeof(error)));
+    test_font_crash_name(file, sizeof(file), crash.live, NK_FONT_SLOT_JAPANESE_FILE);
+    assert(remove(file) == 0 && nk_platform_mkdir_p(file));
+    /* One that holds something stays, and the list gets its own bytes back: a list written anew
+       would have the time of now. */
+    {
+        static char before[16384], now[16384];
+        char list[NK_MAX_PATH * 2], block[NK_MAX_PATH * 2 + 16];
+        test_font_crash_name(list, sizeof(list), crash.live, "manifest.json");
+        size_t length = test_font_crash_read(list, before, sizeof(before));
+        char *at = strstr(before, "\"import_time\": \"");
+        assert(at);
+        at[strlen("\"import_time\": \"")] = '1';
+        write_binary_file(list, (const uint8_t *)before, length);
+        test_font_crash_name(block, sizeof(block), file, "block.txt");
+        write_text_file(block, "the user's");
+        assert(nk_font_remove_imports(root, remove_all, error, sizeof(error)) == -1);
+        assert(test_font_crash_read(list, now, sizeof(now)) == length && strcmp(now, before) == 0);
+        assert(remove(block) == 0);
+    }
+    assert(nk_font_remove_imports(root, remove_all, error, sizeof(error)) == 0);
+    assert(nk_platform_path_missing(file));
+    assert(nk_font_check_cache(root, error, sizeof(error)) == NK_FONT_STATUS_MISSING);
+}
+
+/* #5949: replacing a font puts its new bytes in place before the list is written again. A crash
+   between the two leaves a list that still vouches for every font. */
+static void test_font_replacement_survives_a_crash(void) {
+    const char *base = native_test_get_root();
+    char root[3][NK_MAX_PATH], folder[NK_MAX_PATH], file[NK_MAX_PATH * 2], error[256];
+    static char text[16384], pending[16384];
+    static NkFontImportResult result;
+    static TestFontCrash crash;
+    memset(&crash, 0, sizeof(crash));
+    test_font_crash_name(root[0], sizeof(root[0]), base, "font-crash-live");
+    test_font_crash_name(root[1], sizeof(root[1]), base, "font-crash-before");
+    test_font_crash_name(root[2], sizeof(root[2]), base, "font-crash-after");
+    assert(nk_font_get_cache_dir(root[0], crash.live, sizeof(crash.live)));
+    for (int i = 0; i < 2; i++) {
+        assert(nk_font_get_cache_dir(root[i + 1], crash.copy[i], sizeof(crash.copy[i])));
+        assert(nk_platform_mkdir_p_private(crash.copy[i]));
+    }
+    test_font_crash_name(folder, sizeof(folder), base, "font-crash-source");
+    assert(nk_platform_mkdir_p(folder));
+    test_font_crash_name(file, sizeof(file), folder, "jpn0.pgf");
+    write_binary_file(file, kGoldenJapanesePgf, sizeof(kGoldenJapanesePgf));
+    test_font_crash_name(file, sizeof(file), folder, "latin.pgf");
+    write_binary_file(file, kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+    test_font_crash_name(file, sizeof(file), folder, "ltn3.pgf");
+    write_binary_file(file, kGoldenLatinPgf, sizeof(kGoldenLatinPgf));
+    assert(nk_font_import_folder(root[0], folder, NULL, &result, error, sizeof(error)));
+    assert(result.imported_count == 3);
+
+    write_binary_file(file, kGoldenStandInLatinPgf, sizeof(kGoldenStandInLatinPgf));
+    test_font_crash_name(file, sizeof(file), folder, "jpn0.pgf");
+    write_binary_file(file, kGoldenStandInJapanesePgf, sizeof(kGoldenStandInJapanesePgf));
+    nk_font_test_on_manifest_stage(test_font_crash_snapshot, &crash);
+    assert(nk_font_import_folder(root[0], folder, NULL, &result, error, sizeof(error)));
+    nk_font_test_on_manifest_stage(NULL, NULL);
+    test_font_crash_expect(root[0], true);
+    /* A finished import names no other bytes, so the old ones are refused from now on. */
+    test_font_crash_name(file, sizeof(file), crash.live, "manifest.json");
+    test_font_crash_read(file, text, sizeof(text));
+    assert(strstr(text, "next_") == NULL);
+    /* The last write comes after the files have their new bytes. */
+    assert(crash.writes >= 1);
+    test_font_crash_expect(root[crash.writes], true);
+    assert(crash.writes == 2);
+    test_font_crash_expect(root[1], false);
+
+    test_font_crash_name(file, sizeof(file), crash.copy[1], "manifest.json");
+    size_t pending_length = test_font_crash_read(file, pending, sizeof(pending));
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* While that file cannot be read, nobody knows which of the two it is. An import of the same
+       font stops, so the list keeps both. The name leads to itself, which stops root too. */
+    {
+        char held[NK_MAX_PATH * 2], aside[NK_MAX_PATH * 2];
+        test_font_crash_name(held, sizeof(held), crash.copy[1], NK_FONT_SLOT_JAPANESE_FILE);
+        test_font_crash_name(aside, sizeof(aside), crash.copy[1], "aside");
+        assert(rename(held, aside) == 0 && symlink(held, held) == 0);
+        bool imported = nk_font_import_named_file(root[2], folder, "jpn0.pgf", &result, error, sizeof(error));
+        assert(rename(aside, held) == 0);
+        assert(!imported && strstr(error, "one of your imported fonts couldn't be read") != NULL);
+        test_font_crash_read(file, text, sizeof(text));
+        assert(strcmp(text, pending) == 0);
+        test_font_crash_expect(root[2], true);
+        /* The same for a Latin index. An import of another font goes on, and that entry stays. */
+        test_font_crash_name(held, sizeof(held), crash.copy[1], "ltn3.pgf");
+        assert(rename(held, aside) == 0 && symlink(held, held) == 0);
+        imported = nk_font_import_named_file(root[2], folder, "ltn3.pgf", &result, error, sizeof(error));
+        bool other = nk_font_import_named_file(root[2], folder, "latin.pgf", &result, error, sizeof(error));
+        assert(rename(aside, held) == 0);
+        assert(!imported && other);
+        test_font_crash_read(file, text, sizeof(text));
+        assert(strstr(text, "next_sha256") != NULL);
+        test_font_crash_expect(root[2], true);
+        write_binary_file(file, (const uint8_t *)pending, pending_length);
+    }
+#endif
+
+    /* The same list with the first file not yet replaced: a crash between two renames. */
+    test_font_crash_name(file, sizeof(file), crash.copy[1], NK_FONT_SLOT_JAPANESE_FILE);
+    write_binary_file(file, kGoldenJapanesePgf, sizeof(kGoldenJapanesePgf));
+    test_font_crash_expect(root[2], false);
+    /* Any other bytes are still refused. */
+    write_binary_file(file, kGoldenStandInKoreanPgf, sizeof(kGoldenStandInKoreanPgf));
+    assert(nk_font_check_cache(root[2], error, sizeof(error)) == NK_FONT_STATUS_INVALID);
+    write_binary_file(file, kGoldenJapanesePgf, sizeof(kGoldenJapanesePgf));
+
+    /* The next import settles the list: it names one set of bytes for each font again. */
+    test_font_crash_name(file, sizeof(file), crash.copy[1], "manifest.json");
+    for (int pass = 0; pass < 2; pass++) {
+        test_font_crash_read(file, text, sizeof(text));
+        assert((strstr(text, "\"next_size\": ") != NULL) == (pass == 0));
+        assert((strstr(text, "\"next_sha256\": \"") != NULL) == (pass == 0));
+        if (pass == 0)
+            assert(nk_font_import_named_file(root[2], folder, "latin.pgf", &result, error, sizeof(error)));
+        test_font_crash_expect(root[2], false);
+    }
+
+    /* A file that can be read and is neither of the two is damaged, and is replaced. */
+    char font[NK_MAX_PATH * 2];
+    test_font_crash_name(font, sizeof(font), crash.copy[1], NK_FONT_SLOT_JAPANESE_FILE);
+    write_binary_file(file, (const uint8_t *)pending, pending_length);
+    write_text_file(font, "damaged");
+    assert(nk_font_import_named_file(root[2], folder, "jpn0.pgf", &result, error, sizeof(error)));
+    test_font_crash_expect(root[2], true);
+
+    /* Half of the pair is no entry. */
+    static const char *const names[] = { "\"next_size\"", "\"next_sha256\"" };
+    for (int i = 0; i < 2; i++) {
+        memcpy(text, pending, pending_length + 1u);
+        char *at = strstr(text, names[i]);
+        assert(at);
+        at[1] = 'x';
+        write_binary_file(file, (const uint8_t *)text, pending_length);
+        assert(nk_font_check_cache(root[2], error, sizeof(error)) == NK_FONT_STATUS_INVALID);
+        assert(strstr(error, "an entry this build does not accept") != NULL);
+    }
+
+    /* The first font cannot be put in place, so nothing was replaced: the list names no other
+       bytes afterwards. A folder that is not empty stands at its name. */
+    test_font_crash_name(font, sizeof(font), crash.live, NK_FONT_SLOT_JAPANESE_FILE);
+    test_font_crash_name(file, sizeof(file), folder, "jpn0.pgf");
+    write_binary_file(file, kGoldenJapanesePgf, sizeof(kGoldenJapanesePgf));
+    assert(remove(font) == 0 && nk_platform_mkdir_p(font));
+    test_font_crash_name(file, sizeof(file), font, "block.txt");
+    write_text_file(file, "a folder is not replaced by a rename");
+    assert(!nk_font_import_named_file(root[0], folder, "jpn0.pgf", &result, error, sizeof(error)));
+    assert(strstr(error, "could not be committed") != NULL && result.imported_count == 0);
+    test_font_crash_name(file, sizeof(file), crash.live, "manifest.json");
+    test_font_crash_read(file, text, sizeof(text));
+    assert(strstr(text, "next_") == NULL);
 }
 #endif
 
@@ -34853,6 +36224,8 @@ static void test_disc_font_import_steps(void) {
         {"PSAR_FONT_WRITE_FAILED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_WRITE)},
         {"PSAR_FONT_READ_FAILED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_READ)},
         {"PSAR_FONT_CACHE_CONFLICT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED)},
+        {"PSAR_FONT_CACHE_DAMAGED", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED_DAMAGED)},
+        {"PSAR_FONT_CACHE_UNREADABLE", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED_READ)},
         {"PSAR_FONT_FIRMWARE_CONFLICT", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_FIRMWARE)},
         {"PSAR_FONT_MEMORY", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_MEMORY)},
         {"PSAR_FONT_NO_UPDATER", NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC)},
@@ -34869,6 +36242,7 @@ static void test_disc_font_import_steps(void) {
         NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_READ),     NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED),
         NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_FIRMWARE), NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_MEMORY),
         NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_DISC),     NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_OTHER),
+        NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED_READ), NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED_DAMAGED),
     };
     PlayerApp *app = (PlayerApp *)calloc(1, sizeof(*app));
     NkPsarFontResult result = {0};
@@ -34929,6 +36303,23 @@ static void test_disc_font_import_steps(void) {
     }
     free(app);
     puts("Player disc font import steps PASS");
+}
+
+/* Delete every font file of the import cache by hand, as a user would, and leave its record. */
+static void remove_cached_font_files(const char *data_root) {
+    static const char *const slots[NK_FONT_SLOT_COUNT] = {
+        NK_FONT_SLOT_JAPANESE_FILE, NK_FONT_SLOT_LATIN_FILE, NK_FONT_SLOT_KOREAN_FILE
+    };
+    for (int i = 0; i < NK_FONT_SLOT_COUNT + NK_FONT_LATIN_INDEX_COUNT; i++) {
+        char path[NK_MAX_PATH + 32];
+        snprintf(path, sizeof(path), "%s%c" NK_FONT_CACHE_PARENT "%c" NK_FONT_CACHE_SUBDIR "%c%s",
+                 data_root, nk_platform_path_separator(), nk_platform_path_separator(),
+                 nk_platform_path_separator(),
+                 i < NK_FONT_SLOT_COUNT ? slots[i]
+                                        : nk_font_latin_index_filename(i - NK_FONT_SLOT_COUNT));
+        (void)remove(path);
+        assert(!nk_platform_file_exists(path));
+    }
 }
 
 static void test_fonts_disc_action(const char *updater_iso) {
@@ -35006,21 +36397,95 @@ static void test_fonts_disc_action(const char *updater_iso) {
         assert(app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
         assert(remove(pending) == 0);
 
-        /* #5215: an imported font that differs from the disc's stops the import with the step
-           that names Remove imported fonts, and that action lets the next import through. */
+        /* #5949: an imported font that no longer matches the list of imported fonts is damaged.
+           #5215: without that list it is a font that differs from the disc's. Each stops the
+           import with its own step that names Remove imported fonts, and that action lets the
+           next import through. */
         snprintf(slot, sizeof(slot),
                  "%s%c" NK_FONT_CACHE_PARENT "%c" NK_FONT_CACHE_SUBDIR "%c" NK_FONT_SLOT_JAPANESE_FILE,
                  data_root, nk_platform_path_separator(), nk_platform_path_separator(),
                  nk_platform_path_separator());
         write_text_file(slot, "not the disc's font");
         assert(!player_app_fonts_import_from_disc(app));
+        assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED_DAMAGED),
+                                 "PSAR_FONT_CACHE_DAMAGED", "are damaged");
+        snprintf(pending, sizeof(pending),
+                 "%s%c" NK_FONT_CACHE_PARENT "%c" NK_FONT_CACHE_SUBDIR "%c" NK_FONT_MANIFEST_NAME,
+                 data_root, nk_platform_path_separator(), nk_platform_path_separator(),
+                 nk_platform_path_separator());
+        assert(remove(pending) == 0);
+        assert(!player_app_fonts_import_from_disc(app));
         assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED),
                                  "PSAR_FONT_CACHE_CONFLICT", "Check your imported fonts");
-        assert(player_app_fonts_remove_imports(app));
+        /* #5592: that action asks first. Cancel, and leaving the page, keep every font; only the
+           yes removes them. */
+        player_app_refresh_font_status(app);
+        assert(app->wizard.font_imports_present);
+        player_app_answer_remove_fonts(app, true); /* no question is up */
+        assert(nk_platform_file_exists(slot));
+        player_app_ask_remove_fonts(app);
+        assert(player_app_asking_remove_fonts(app) && nk_platform_file_exists(slot));
+        player_app_answer_remove_fonts(app, false);
+        assert(!player_app_asking_remove_fonts(app) && app->active_view == VIEW_PSP_FONTS);
+        assert(app->wizard.font_imports_present && nk_platform_file_exists(slot));
+        player_app_ask_remove_fonts(app);
+        player_app_set_view(app, VIEW_SETTINGS);
+        player_app_set_view(app, VIEW_PSP_FONTS);
+        assert(!player_app_asking_remove_fonts(app) && nk_platform_file_exists(slot));
+        player_app_ask_remove_fonts(app);
+        player_app_answer_remove_fonts(app, true);
+        assert(!player_app_asking_remove_fonts(app) && !nk_platform_file_exists(slot));
+        assert(!app->wizard.font_imports_present);
         assert(app->wizard.font_own_count == 0);
         assert(player_app_fonts_import_from_disc(app));
         assert(app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
         assert(app->wizard.font_message_kind == PLAYER_NOTE_DONE);
+
+        /* The record of the imports alone, listing files that are gone or unreadable, stops the
+           import with the damaged step (#5949), so the button that clears it stays on. */
+        char manifest[NK_MAX_PATH + 32];
+        snprintf(manifest, sizeof(manifest),
+                 "%s%c" NK_FONT_CACHE_PARENT "%c" NK_FONT_CACHE_SUBDIR "%c" NK_FONT_MANIFEST_NAME,
+                 data_root, nk_platform_path_separator(), nk_platform_path_separator(),
+                 nk_platform_path_separator());
+        for (int malformed = 0; malformed < 2; malformed++) {
+            remove_cached_font_files(data_root);
+            if (malformed) write_text_file(manifest, "not a manifest");
+            assert(!player_app_fonts_import_from_disc(app));
+            assert_disc_font_failure(app, NK_UI_STR(SETTINGS_PSP_FONTS_FAILED_IMPORTED_DAMAGED),
+                                     "PSAR_FONT_CACHE_DAMAGED", "are damaged");
+            assert(nk_platform_file_exists(manifest));
+            assert(app->wizard.font_own_count == 0);
+            assert(app->wizard.font_imports_present);
+            player_app_ask_remove_fonts(app);
+            player_app_answer_remove_fonts(app, true);
+            assert(!nk_platform_file_exists(manifest));
+            assert(!app->wizard.font_imports_present);
+            assert(strcmp(app->wizard.font_message,
+                          "No imported PSP font files were left. Their record is cleared, so "
+                          "you can import fonts again.") == 0);
+            assert(app->wizard.font_message_kind == PLAYER_NOTE_DONE);
+            /* With nothing left, a second removal says so. */
+            assert(player_app_fonts_remove_imports(app));
+            assert(strcmp(app->wizard.font_message, "No imported PSP font to remove.") == 0);
+            assert(player_app_fonts_import_from_disc(app));
+            assert(app->wizard.font_own_count == NK_FONT_PSP_FONT_COUNT);
+        }
+
+        /* A Latin index font alone, with no record and no slot font, is an import to remove. */
+        remove_cached_font_files(data_root);
+        assert(remove(manifest) == 0);
+        player_app_refresh_font_status(app);
+        assert(!app->wizard.font_imports_present);
+        snprintf(slot, sizeof(slot),
+                 "%s%c" NK_FONT_CACHE_PARENT "%c" NK_FONT_CACHE_SUBDIR "%c%s",
+                 data_root, nk_platform_path_separator(), nk_platform_path_separator(),
+                 nk_platform_path_separator(), nk_font_latin_index_filename(3));
+        write_text_file(slot, "a Latin index font");
+        player_app_refresh_font_status(app);
+        assert(app->wizard.font_imports_present);
+        assert(player_app_fonts_remove_imports(app));
+        assert(!nk_platform_file_exists(slot) && !app->wizard.font_imports_present);
     }
     app->fonts_page_details = true;
     player_app_close_fonts_page(app);
@@ -35319,6 +36784,11 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+#ifdef NK_PLAYER_STATE_TEST_SEAMS
+    test_font_replacement_survives_a_crash();
+    test_font_list_failures();
+    puts("Player font replacement crash PASS");
+#endif
     test_fonts_disc_action(NULL);
     test_disc_font_import_steps();
     test_remove_moved_build_tools();
@@ -35473,15 +36943,19 @@ int main(int argc, char **argv) {
     test_ssaa_guard();
     test_play_mode_mips_settings();
     test_play_mode_pad_settings();
+    test_play_online_starts_the_original_game();
     test_local_play_asks_for_the_network();
     test_local_play_says_when_its_address_is_gone();
+    test_online_play_asks_for_the_home_network();
     test_play_mode_tess_settings();
     test_play_mode_twin_settings();
     test_player_nickname();
     test_player_update_question();
     test_graphics_presets();
+    test_performance_mode();
     test_graphics_preset_fsr1_refusal();
     test_graphics_preset_twin_refusal(NULL);
+    test_graphics_preset_scale_refusal();
     test_save_recovery_refused_notice();
     test_play_mode_line_parses_in_runtime();
     test_play_mode_line_room();
@@ -35968,6 +37442,12 @@ int main(int argc, char **argv) {
             assert(strcmp(cfg.local_play_host, "192.168.1.20/24") == 0);
             assert(!cfg.online_play_name_mark);   /* Local play sends the plain name (#5842) */
             assert(cfg.online_play_port_offset == NK_RELAY_PORT_OFFSET);
+            /* "Play with PSP and PPSSPP players" (#4952) is one switch for both kinds of play. */
+            assert(cfg.adhoc_cross_play);
+            applied.multiplayer_cross_play = false;
+            player_app_apply_settings_to_session(&applied, &cfg);
+            assert(cfg.online_play && !cfg.adhoc_cross_play);
+            applied.multiplayer_cross_play = true;
             snprintf(applied.local_play_address, sizeof(applied.local_play_address), "%s",
                      "10.0.0.7");
             snprintf(applied.local_play_consent, sizeof(applied.local_play_consent), "%s",
@@ -37578,6 +39058,12 @@ int main(int argc, char **argv) {
             assert(nk_font_check_cache(font_root, msg, sizeof(msg)) == NK_FONT_STATUS_INVALID);
             assert(strstr(msg, "Japanese") != NULL);
 
+            /* The message says what to do about the folder, which is the user's to move. */
+            assert(nk_font_remove_imports(font_root, remove_all, err, sizeof(err)) == -1);
+            assert(strstr(err, "a folder that is not empty") != NULL);
+            assert(strstr(err, "Move it somewhere else, then try again") != NULL);
+            assert(strstr(err, "entry") == NULL);
+
             /* Once the blocker is gone the file is missing, which is not a failure: the entry is
                dropped, nothing is left, and the manifest is removed. */
             snprintf(path, sizeof(path), "%s%cfonts%cv2%cnkjpn.pgf", font_root, sep, sep, sep);
@@ -37630,8 +39116,8 @@ int main(int argc, char **argv) {
         }
 
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
-        /* 14i: obstruct the new transaction's staging path. The rewrite fails after the Latin
-           file is gone, and the manifest still lists Latin until a later call drops the entry. */
+        /* 14i: obstruct the new transaction's staging path. The rewrite comes before the files go,
+           so its failure removes nothing and every font is still served (#5949). */
         {
             const bool remove_latin[NK_FONT_SLOT_COUNT] = { false, true, false };
             char blocked[NK_MAX_PATH * 2] = "";
@@ -37645,11 +39131,11 @@ int main(int argc, char **argv) {
             assert(nk_platform_dir_exists(blocked));
             assert(strstr(err, "the font manifest could not be rewritten") != NULL);
             snprintf(path, sizeof(path), "%s%cfonts%cv2%cnkltn.pgf", font_root, sep, sep, sep);
-            assert(!nk_platform_file_exists(path));
-            assert(nk_font_check_cache(font_root, msg, sizeof(msg)) == NK_FONT_STATUS_INVALID);
-            assert(strstr(msg, "Latin") != NULL);
+            assert(strstr(err, "nothing was removed") != NULL);
+            assert(nk_platform_file_exists(path));
+            assert(nk_font_check_cache(font_root, msg, sizeof(msg)) == NK_FONT_STATUS_OK);
             assert(test_remove_tree(blocked));
-            assert(nk_font_remove_imports(font_root, remove_all, err, sizeof(err)) == 2);
+            assert(nk_font_remove_imports(font_root, remove_all, err, sizeof(err)) == 3);
             assert(nk_font_check_cache(font_root, msg, sizeof(msg)) == NK_FONT_STATUS_MISSING);
         }
 #endif
@@ -40155,12 +41641,14 @@ int main(int argc, char **argv) {
                 {"download_cover_art", s_app2->settings.download_cover_art},
                 {"achievements_enabled", s_app2->settings.achievements_enabled},
                 {"cheats", s_app2->settings.cheats},
+                {"cheat_db_downloaded", s_app2->settings.cheat_db_downloaded},
                 {"check_updates_at_start", s_app2->settings.check_updates_at_start},
                 {"discord_presence", s_app2->settings.discord_presence},
             };
             /* The booleans that are on in a fresh file, none of which connects anywhere. */
             static const char *const on_by_default[] = {
                 "vsync", "share_system_libraries", "launcher_game_music",
+                "multiplayer_cross_play", /* who may join, once Online play or Local play is on */
             };
             assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
             assert(s_app2->settings.online_play_consent[0] == '\0');
@@ -40308,6 +41796,117 @@ int main(int argc, char **argv) {
         assert(s_app2->settings.online_play_port_offset == 12345u);
         assert(s_app2->settings.online_play_update_check);
         assert(s_app2->settings.network_mode == NK_NETWORK_MODE_OFFLINE);
+        /* "Play with PSP and PPSSPP players" (#4952): on in a fresh install, for a file without the key
+           and for one with no boolean there; off only when the player turned it off, which is kept. */
+        {
+            static const struct { const char *file; bool on; } files[] = {
+                {"{\"schema_version\": 2}", true},
+                {"{\"schema_version\": 2, \"multiplayer_cross_play\": 1234}", true},
+                {"{\"schema_version\": 2, \"multiplayer_cross_play\": true}", true},
+                {"{\"schema_version\": 2, \"multiplayer_cross_play\": false}", false},
+            };
+            char *kept = read_text_file(test_settings_path);
+            assert(kept != NULL && s_app2->settings.multiplayer_cross_play);
+            for (size_t f = 0u; f < sizeof(files) / sizeof(files[0]); ++f) {
+                write_text_file(test_settings_path, files[f].file);
+                player_app_init(s_app2);
+                assert(s_app2->settings.multiplayer_cross_play);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(s_app2->settings.multiplayer_cross_play == files[f].on);
+                /* The switch turns it over and saves it, and turns nothing else on. */
+                assert(strlen(test_settings_path) < sizeof(s_app2->settings_path));
+                memcpy(s_app2->settings_path, test_settings_path, strlen(test_settings_path) + 1u);
+                player_app_toggle_multiplayer_cross_play(s_app2);
+                assert(s_app2->settings.multiplayer_cross_play == !files[f].on);
+                player_app_init(s_app2);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(s_app2->settings.multiplayer_cross_play == !files[f].on);
+                assert(!s_app2->settings.online_play && !s_app2->settings.local_play);
+            }
+            player_app_toggle_multiplayer_cross_play(NULL);
+            write_text_file(test_settings_path, kept);
+            free(kept);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+        }
+        /* A player of v0.1.0 with Online play or Local play on keeps it on after the update (#4952). The
+           lines are what v0.1.0 writes. Its cards did not name the game's build ID, so no login carries
+           it until the new card is answered; Online play's page opens that card once. */
+        {
+            static const char v010_online[] =
+                "{\n  \"schema_version\": 2,\n  \"online_play\": true,\n  \"online_play_server\": \"socom.cc\",\n"
+                "  \"online_play_consent\": \"socom.cc\",\n  \"online_play_consent_card\": 2,\n"
+                "  \"online_play_ask_again\": false,\n  \"online_play_port_offset\": 10000,\n"
+                "  \"local_play\": false,\n  \"local_play_address\": \"\",\n  \"local_play_consent\": \"\"\n}\n";
+            static const char v010_local[] =
+                "{\n  \"schema_version\": 2,\n  \"online_play\": false,\n  \"online_play_server\": \"socom.cc\",\n"
+                "  \"online_play_consent\": \"\",\n  \"online_play_consent_card\": 2,\n"
+                "  \"online_play_ask_again\": false,\n  \"online_play_port_offset\": 10000,\n"
+                "  \"local_play\": true,\n  \"local_play_address\": \"192.168.1.20\",\n"
+                "  \"local_play_consent\": \"192.168.1.20\"\n}\n";
+            NkRuntimeConfig launch;
+            /* Answer: 0 NOT NOW, 1 TURN ON. */
+            for (int answer = 0; answer < 2; ++answer) {
+                write_text_file(test_settings_path, v010_online);
+                for (int session = 0; session < 3; ++session) {   /* sessions that never visit the page */
+                    memset(&launch, 0, sizeof(launch));
+                    player_app_init(s_app2);
+                    assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                    s_app2->online_play_list_downloadable = true;
+                    assert(s_app2->settings.online_play && player_app_online_counts_allowed(s_app2));
+                    player_app_apply_settings_to_session(&s_app2->settings, &launch);
+                    assert(launch.online_play && launch.online_play_name_mark && !launch.adhoc_room_tag);
+                    assert(strcmp(launch.online_play_server, "socom.cc") == 0);
+                    assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+                }
+                assert(player_app_online_play_ask_again(s_app2));
+                assert(s_app2->active_view == VIEW_ONLINE_PLAY_CARD && s_app2->settings.online_play);
+                assert(strcmp(s_app2->online_play_card_server, "socom.cc") == 0);
+                if (answer) assert(player_app_online_play_turn_on(s_app2));
+                else player_app_online_play_not_now(s_app2);
+                assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+                player_app_init(s_app2);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(s_app2->settings.online_play && !player_app_online_play_ask_again(s_app2));
+                player_app_apply_settings_to_session(&s_app2->settings, &launch);
+                assert(launch.online_play && launch.adhoc_room_tag == (answer == 1));
+            }
+            write_text_file(test_settings_path, v010_local);
+            for (int session = 0; session < 2; ++session) {
+                memset(&launch, 0, sizeof(launch));
+                player_app_init(s_app2);
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(s_app2->settings.local_play && !s_app2->settings.online_play);
+                player_app_apply_settings_to_session(&s_app2->settings, &launch);
+                assert(launch.online_play && !launch.adhoc_room_tag && !launch.online_play_name_mark);
+                assert(strcmp(launch.online_play_server, "192.168.1.20") == 0);
+                assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+            }
+            /* The next visit to Online and developer opens its card, once. */
+            assert(player_app_local_play_ask_again(s_app2) && !player_app_local_play_ask_again(s_app2));
+            assert(s_app2->active_view == VIEW_ONLINE_PLAY_CARD && s_app2->local_play_card);
+            assert(strcmp(s_app2->local_play_card_address, "192.168.1.20") == 0);
+            player_app_online_play_not_now(s_app2);
+            assert(s_app2->settings.local_play && s_app2->active_view == VIEW_ONLINE_SETTINGS);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(s_app2->settings.local_play && !player_app_local_play_ask_again(s_app2));
+            player_app_apply_settings_to_session(&s_app2->settings, &launch);
+            assert(launch.online_play && !launch.adhoc_room_tag);
+            assert(player_app_local_play_card_join(s_app2, "192.168.1.20"));
+            assert(player_app_local_play_turn_on(s_app2));
+            assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            player_app_apply_settings_to_session(&s_app2->settings, &launch);
+            assert(launch.online_play && launch.adhoc_room_tag);
+            player_app_set_local_play(s_app2, false);
+            player_app_apply_settings_to_session(&s_app2->settings, &launch);
+            assert(!launch.online_play && !launch.adhoc_room_tag);
+            s_app2->settings_path[0] = '\0';
+            assert(player_app_open_online_play_card(s_app2, "127.0.0.1:27312,27313"));
+            assert(player_app_online_play_turn_on(s_app2));
+        }
         /* Turning it off forgets the answer: on again needs the card again. */
         s_app2->settings_path[0] = '\0';
         player_app_set_online_play(s_app2, false);
@@ -40368,7 +41967,7 @@ int main(int argc, char **argv) {
         /* A server the player agreed to on an older card, which did not name the mark on the name
            (#5842): off until the card is answered again. Its page opens the card once. */
         static const char *const card_versions[] = {"", "\"online_play_consent_card\": 1, ",
-                                                    "\"online_play_consent_card\": 2, "};
+                                                    "\"online_play_consent_card\": 3, "};
         for (size_t version = 0u; version < 3u; ++version) {
             const int newer = version == 2u;
             char older_file[256];
@@ -40444,6 +42043,7 @@ int main(int argc, char **argv) {
             player_app_set_online_play(s_app2, true);
             assert(player_app_online_play_turn_on(s_app2));
             s_app2->is_game_running = true;
+            s_app2->running_online_play = true;
             snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%s",
                      boot_path);
             assert(!nk_platform_file_exists(off_path));
@@ -40455,12 +42055,227 @@ int main(int argc, char **argv) {
             player_app_set_online_play(s_app2, true);
             assert(player_app_online_play_turn_on(s_app2));
             assert(strstr(s_app2->online_play_notice, "next game") != NULL);
+            /* That game has no connection any more, and one started without Online play never had
+               one: nothing is said of it (#5920). Failing before: "The running game's connection
+               has ended." again. */
+            player_app_set_online_play(s_app2, false);
+            assert(strcmp(s_app2->online_play_notice, "Online play is off.") == 0);
             /* With no boot-event path the running game cannot be told, and the page says so. */
+            s_app2->running_online_play = true;
             s_app2->boot_event_file_path[0] = '\0';
             player_app_set_online_play(s_app2, false);
             assert(strstr(s_app2->online_play_notice, "could not be told") != NULL);
             s_app2->is_game_running = false;
             (void)remove(off_path);
+        }
+
+        /* Go offline (#4959): off by default. On, no game is started online, nothing is asked for
+           and every choice stays as it was; off again, all of it is back, also after a restart. */
+        {
+            char boot_path[MAX_PATH_LEN], off_path[MAX_PATH_LEN + 32u];
+            char switch_path[MAX_PATH_LEN + 64u], saved[8192];
+            static const char boot_suffix[] = ".boot-events.log";
+            static const char k_chosen[] =
+                "{\"schema_version\": 2, \"online_play\": true, \"online_play_server\": \"socom.cc\", "
+                "\"online_play_consent\": \"socom.cc\", \"online_play_consent_card\": 2, "
+                "\"online_news\": true, \"news_area_version\": 1, \"check_updates_at_start\": false, "
+                "\"nickname_asked\": true, \"discord_presence\": true, "
+                "\"achievements_enabled\": true, \"download_cover_art\": true}";
+            const size_t settings_len = strlen(test_settings_path);
+            PlayerSettings chosen;
+            NkRuntimeConfig config;
+            assert(settings_len + sizeof(boot_suffix) <= sizeof(boot_path));
+            memcpy(boot_path, test_settings_path, settings_len);
+            memcpy(boot_path + settings_len, boot_suffix, sizeof(boot_suffix));
+            assert(nk_launch_adhoc_off_path(boot_path, off_path, sizeof(off_path)));
+            (void)remove(off_path);
+            write_text_file(test_settings_path, k_chosen);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            /* The switch is a file of its own beside the settings, which every game is told. */
+            snprintf(switch_path, sizeof(switch_path), "%s", nk_offline_file());
+            assert(nk_platform_path_is_absolute(switch_path) &&
+                   strcmp(switch_path + strlen(switch_path) - strlen("go-offline"), "go-offline") == 0);
+            assert(!nk_offline() && nk_platform_path_missing(switch_path));
+            assert(player_app_go_offline_text(s_app2, NK_HOST_LINUX) == NULL);
+            s_app2->online_play_list_downloadable = true;
+            s_app2->active_view = VIEW_LIBRARY;
+            assert(player_app_update_question_visible(s_app2));
+            assert(player_app_online_counts_allowed(s_app2));
+            memset(&config, 0, sizeof(config));
+            player_app_apply_settings_to_session(&s_app2->settings, &config);
+            assert(config.online_play && config.online_play_name_mark && !config.offline);
+            chosen = s_app2->settings;
+
+            player_app_set_go_offline(s_app2, true);
+            assert(nk_offline() && nk_platform_file_exists(switch_path));
+            assert(!player_app_online_counts_allowed(s_app2));
+            assert(!player_app_update_question_visible(s_app2));
+            player_app_go_offline_changed(s_app2);
+            assert(player_app_go_offline_text(s_app2, NK_HOST_LINUX) == NULL);   /* no game runs */
+            assert(!nk_platform_file_exists(off_path));
+            player_app_apply_settings_to_session(&s_app2->settings, &config);
+            assert(config.offline && !config.online_play && !config.online_play_name_mark);
+            assert(!config.online_play_server[0] && !config.local_play_host[0]);
+            assert(memcmp(&chosen, &s_app2->settings, sizeof(chosen)) == 0);   /* no setting changed */
+
+            /* The next start is offline before any feature can begin, with the choices kept; so is
+               one whose settings file is damaged, empty, from a newer Nakagawa or gone. */
+            static const char *const k_files[] = {
+                k_chosen, "{\"schema_version\": 2, \"online_ne", "", "{\"online_news\": true}",
+                "{\"schema_version\": 999}", NULL};
+            for (size_t f = 0; f < sizeof(k_files) / sizeof(k_files[0]); f++) {
+                if (k_files[f]) write_text_file(test_settings_path, k_files[f]);
+                else (void)remove(test_settings_path);
+                assert(nk_offline_use_file(NULL) && !nk_offline());
+                player_app_init(s_app2);
+                assert(nk_offline_use_file(NULL) && !nk_offline());
+                (void)player_app_load_settings(s_app2, test_settings_path);
+                assert(nk_offline());
+                if (f == 0)
+                    assert(player_app_online_play_consented(&s_app2->settings) &&
+                           s_app2->settings.online_news && s_app2->settings.discord_presence &&
+                           s_app2->settings.achievements_enabled && s_app2->settings.download_cover_art);
+            }
+            write_text_file(test_settings_path, k_chosen);
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK && nk_offline());
+
+            /* The build tools' Download does nothing. */
+            s_app2->prerequisites.phase = PLAYER_PREREQ_CONSENT;
+            player_app_prereq_accept(s_app2, false);
+            assert(s_app2->prerequisites.phase == PLAYER_PREREQ_CONSENT);
+            s_app2->prerequisites.phase = PLAYER_PREREQ_IDLE;
+
+            s_app2->online_play_list_downloadable = true;
+            player_app_set_go_offline(s_app2, false);
+            assert(!nk_offline() && nk_platform_path_missing(switch_path) &&
+                   player_app_online_counts_allowed(s_app2));
+            player_app_apply_settings_to_session(&s_app2->settings, &config);
+            assert(config.online_play && strcmp(config.online_play_server, "socom.cc") == 0);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK && !nk_offline());
+
+            /* Two launchers on one settings file, the switch turned on in either, then off in the
+               other, and each saving its own settings in between. Failing before: the switch was a
+               setting, so the other launcher wrote it away and the next start was online. */
+            for (int first = 0; first < 2; first++) {
+                PlayerApp *two[2] = {s_app2, (PlayerApp *)calloc(1, sizeof(PlayerApp))};
+                assert(two[1]);
+                for (int w = 0; w < 2; w++) {
+                    player_app_init(two[w]);
+                    assert(player_app_load_settings(two[w], test_settings_path) == NK_OK);
+                }
+                PlayerApp *one = two[first], *other = two[1 - first];
+                player_app_set_go_offline(one, true);
+                player_app_apply_settings_to_session(&other->settings, &config);
+                assert(config.offline && !config.online_play);
+                player_app_cycle_resolution_scale(other, 1);
+                player_app_cycle_resolution_scale(one, 1);
+                assert(nk_offline_look_now() && player_app_load_settings(other, test_settings_path) == NK_OK);
+                assert(nk_offline() && other->settings.online_news);
+                player_app_set_go_offline(other, false);
+                player_app_cycle_resolution_scale(one, 1);
+                assert(!nk_offline_look_now() && player_app_load_settings(one, test_settings_path) == NK_OK);
+                assert(!nk_offline() && player_app_online_play_consented(&one->settings));
+                free(two[1]);
+            }
+
+            /* A first start: neither the settings file nor its folder is there yet. */
+            {
+                char fresh[NATIVE_TEST_PATH_MAX];
+                snprintf(fresh, sizeof(fresh), "%s.new/settings.json", test_settings_path);
+                assert(player_app_load_settings(s_app2, fresh) == NK_OK && !nk_offline());
+                player_app_set_go_offline(s_app2, true);
+                assert(nk_offline() && nk_platform_file_exists(nk_offline_file()));
+                player_app_set_go_offline(s_app2, false);
+                assert(!nk_offline());
+                snprintf(fresh, sizeof(fresh), "%s.new", test_settings_path);
+                assert(nk_platform_remove_tree(fresh, NULL));
+            }
+
+            /* The file can't be written, or not deleted: the row says what holds, never the wish. */
+            {
+                char blocked[NATIVE_TEST_PATH_MAX];
+                snprintf(blocked, sizeof(blocked), "%s.blocked", test_settings_path);
+                (void)remove(blocked);
+                write_text_file(blocked, "a file where the folder should be");
+                snprintf(blocked, sizeof(blocked), "%s.blocked/settings.json", test_settings_path);
+                assert(player_app_load_settings(s_app2, blocked) == NK_OK && !nk_offline());
+                player_app_set_go_offline(s_app2, true);
+                assert(!nk_offline());
+                assert(strcmp(player_app_go_offline_text(s_app2, NK_HOST_LINUX),
+                              NK_UI_STR(SETTINGS_GO_OFFLINE_STILL_OFF)) == 0);
+                assert(strcmp(player_app_go_offline_text(s_app2, NK_HOST_ANDROID),
+                              NK_UI_STR(SETTINGS_GO_OFFLINE_STILL_OFF)) == 0);
+                snprintf(blocked, sizeof(blocked), "%s.blocked", test_settings_path);
+                (void)remove(blocked);
+                s_app2->settings_path[0] = '\0';
+                assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+                assert(nk_platform_mkdir_p(switch_path));   /* a folder of that name can't be deleted */
+                assert(nk_offline_look_now());
+                player_app_set_go_offline(s_app2, false);
+                assert(nk_offline());
+                assert(strcmp(player_app_go_offline_text(s_app2, NK_HOST_LINUX),
+                              NK_UI_STR(SETTINGS_GO_OFFLINE_STILL_ON)) == 0);
+                assert(nk_platform_remove_tree(switch_path, NULL) && !nk_offline_look_now());
+                assert(player_app_go_offline_text(s_app2, NK_HOST_LINUX) == NULL);   /* the wish came true */
+            }
+
+            /* The running game. One of this launcher that plays online is told, and the page says so
+               while it runs, also once the switch is off again; one that plays alone is left alone.
+               A game of another launcher looks for the switch's file itself (hle_thread_selftest). */
+            snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%s",
+                     boot_path);
+            s_app2->is_game_running = true;
+            s_app2->launch_session.config.online_play = false;
+            player_app_set_go_offline(s_app2, true);
+            player_app_go_offline_changed(s_app2);
+            assert(!nk_platform_file_exists(off_path) && !player_app_go_offline_text(s_app2, NK_HOST_LINUX));
+            player_app_set_go_offline(s_app2, false);
+            player_app_go_offline_changed(s_app2);
+            s_app2->launch_session.config.online_play = true;
+            player_app_set_go_offline(s_app2, true);
+            player_app_go_offline_changed(s_app2);
+            assert(nk_platform_file_exists(off_path));
+            for (int on = 1; on >= 0; on--) {
+                player_app_set_go_offline(s_app2, on != 0);
+                player_app_go_offline_changed(s_app2);
+                assert(strcmp(player_app_go_offline_text(s_app2, NK_HOST_LINUX),
+                              NK_UI_STR(SETTINGS_GO_OFFLINE_GAME)) == 0);
+                assert(strcmp(player_app_go_offline_text(s_app2, NK_HOST_ANDROID),
+                              NK_UI_STR(SETTINGS_GO_OFFLINE_SENTENCE_ANDROID)) == 0);
+            }
+            s_app2->is_game_running = false;
+            assert(player_app_go_offline_text(s_app2, NK_HOST_LINUX) == NULL);
+            s_app2->is_game_running = true;   /* the next game is another one */
+            snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%.*s.next",
+                     (int)(sizeof(s_app2->boot_event_file_path) - 8u), boot_path);
+            assert(player_app_go_offline_text(s_app2, NK_HOST_LINUX) == NULL);
+            s_app2->is_game_running = false;
+            (void)remove(off_path);
+            /* A game whose launch has begun is told as well. */
+            snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%s",
+                     boot_path);
+            s_app2->launch_session.config.online_play = false;
+            s_app2->launch_pending = true;
+            player_app_set_go_offline(s_app2, true);
+            player_app_go_offline_changed(s_app2);
+            assert(nk_platform_file_exists(off_path));
+            player_app_set_go_offline(s_app2, false);
+            s_app2->launch_pending = false;
+            (void)remove(off_path);
+
+            /* Nothing in the settings file turns it on: not the reserved network_mode, "offline" in
+               every file, and no key of the switch's own. */
+            assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+            {
+                FILE *f = fopen(test_settings_path, "rb");
+                assert(f);
+                saved[fread(saved, 1u, sizeof(saved) - 1u, f)] = '\0';
+                (void)fclose(f);
+            }
+            assert(strstr(saved, "\"network_mode\": \"offline\"") && !strstr(saved, "go_offline"));
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK && !nk_offline());
         }
 
         /* Local play (#4085, Experimental): off by default; only its card's TURN ON, for the
@@ -40586,34 +42401,95 @@ int main(int argc, char **argv) {
                 assert(player_app_local_play_card_join(s_app2, "192.168.1.20"));
                 assert(player_app_local_play_turn_on(s_app2));
                 s_app2->is_game_running = true;
+                s_app2->running_local_play = true;
                 snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%s",
                          boot_path);
                 player_app_set_local_play(s_app2, false);
                 assert(!s_app2->settings.local_play && s_app2->settings.local_play_consent[0] == '\0');
                 assert(nk_platform_file_exists(off_path));
-                assert(strstr(s_app2->local_play_notice, "left its room") != NULL);
+                /* A joining game reports no room, so the sentence does not claim one (#5920). */
+                assert(strcmp(s_app2->local_play_notice,
+                              "Local play is off. If the running game is in a room, it leaves "
+                              "it.") == 0);
+                /* #5920: Local play turned on while that game runs is for the next one, so turning
+                   it off again, here or with Online play's TURN ON, says nothing of a room. */
+                for (int with_online = 0; with_online < 2; ++with_online) {
+                    assert(player_app_local_play_card_join(s_app2, "192.168.1.20"));
+                    assert(player_app_local_play_turn_on(s_app2));
+                    if (with_online) {
+                        assert(player_app_open_online_play_card(s_app2, "socom.cc"));
+                        assert(player_app_online_play_turn_on(s_app2));
+                    } else {
+                        player_app_set_local_play(s_app2, false);
+                    }
+                    assert(!s_app2->settings.local_play);
+                    assert(strcmp(s_app2->local_play_notice, "Local play is off.") == 0);
+                }
+                /* #5920: only a hosting game's open room is named as left. A hosting game with no
+                   room gets the turn-off file all the same, as it could open one later. When the
+                   file cannot be made (no event path here), the game keeps what it has.
+                   Failing before: each case spoke of the running game's room. */
+                static const struct {
+                    bool hosts, room, told;
+                    const char *said;
+                } turned_off[] = {
+                    {true, true, true, "Local play is off. The running game has left its room."},
+                    {true, false, true, "Local play is off."},
+                    {true, true, false, "Local play is off from the next game; the running game "
+                                        "keeps its room until it closes."},
+                    {true, false, false, "Local play is off from the next game; the running game "
+                                         "can use it until it closes."},
+                    {false, false, false, "Local play is off from the next game; the running game "
+                                          "can use it until it closes."},
+                };
+                for (size_t i = 0u; i < sizeof(turned_off) / sizeof(turned_off[0]); ++i) {
+                    (void)remove(off_path);
+                    s_app2->settings.local_play = true;
+                    s_app2->running_local_play = true;
+                    snprintf(s_app2->launch_session.config.local_play_host,
+                             sizeof(s_app2->launch_session.config.local_play_host), "%s",
+                             turned_off[i].hosts ? "192.168.1.20/24" : "");
+                    s_app2->local_play_room_open = turned_off[i].room;
+                    snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path),
+                             "%s", turned_off[i].told ? boot_path : "");
+                    player_app_set_local_play(s_app2, false);
+                    assert(!s_app2->settings.local_play);
+                    assert(nk_platform_file_exists(off_path) == turned_off[i].told);
+                    assert(s_app2->running_local_play == !turned_off[i].told);
+                    assert(strcmp(s_app2->local_play_notice, turned_off[i].said) == 0);
+                }
                 (void)remove(off_path);
                 s_app2->is_game_running = false;
-                /* A game that is starting took its copy of the settings when its launch began.
-                   Off makes the same file, so it connects to nothing; a room
-                   or server turned on meanwhile is the next game's.
+                /* A game that is starting took its copy of the settings when its launch began. Off
+                   makes the same file, so it connects to nothing; a room or server turned on
+                   meanwhile is the next game's, and turning that off again leaves the game alone.
                    MUTANT: launch_pending is not looked at: no file, and the game connects. */
                 s_app2->launch_pending = true;
-                assert(player_app_local_play_card_join(s_app2, "192.168.1.21"));
-                assert(player_app_local_play_turn_on(s_app2));
-                assert(strstr(s_app2->local_play_notice, "from the next game you start") != NULL);
-                player_app_set_local_play(s_app2, false);
-                assert(nk_platform_file_exists(off_path));
-                assert(strcmp(s_app2->local_play_notice, "Local play is off.") == 0);
-                (void)remove(off_path);
-                assert(player_app_open_online_play_card(s_app2, "socom.cc"));
-                assert(player_app_online_play_turn_on(s_app2));
-                assert(strstr(s_app2->online_play_notice, "from the next game you start") != NULL);
-                player_app_set_online_play(s_app2, false);
-                assert(nk_platform_file_exists(off_path));
-                assert(strcmp(s_app2->online_play_notice, "Online play is off.") == 0);
-                (void)remove(off_path);
+                s_app2->local_play_room_open = true;    /* left over from a hosting game */
+                snprintf(s_app2->launch_session.config.local_play_host,
+                         sizeof(s_app2->launch_session.config.local_play_host), "192.168.1.20/24");
+                snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path), "%s",
+                         boot_path);
+                for (int had = 1; had >= 0; --had) {
+                    s_app2->running_local_play = had != 0;
+                    assert(player_app_local_play_card_join(s_app2, "192.168.1.21"));
+                    assert(player_app_local_play_turn_on(s_app2));
+                    assert(strstr(s_app2->local_play_notice, "from the next game you start") != NULL);
+                    player_app_set_local_play(s_app2, false);
+                    assert(nk_platform_file_exists(off_path) == (had != 0));
+                    assert(strcmp(s_app2->local_play_notice, "Local play is off.") == 0);
+                    (void)remove(off_path);
+                    s_app2->running_online_play = had != 0;
+                    assert(player_app_open_online_play_card(s_app2, "socom.cc"));
+                    assert(player_app_online_play_turn_on(s_app2));
+                    assert(strstr(s_app2->online_play_notice, "from the next game you start") != NULL);
+                    player_app_set_online_play(s_app2, false);
+                    assert(nk_platform_file_exists(off_path) == (had != 0));
+                    assert(strcmp(s_app2->online_play_notice, "Online play is off.") == 0);
+                    (void)remove(off_path);
+                }
                 /* No file can be made: the notice does not promise it. */
+                s_app2->running_online_play = true;
                 s_app2->boot_event_file_path[0] = '\0';
                 player_app_set_online_play(s_app2, false);
                 assert(strstr(s_app2->online_play_notice, "could not be told") != NULL);
@@ -41024,6 +42900,48 @@ int main(int argc, char **argv) {
             free(saved);
         }
 
+        /* #4759: the cheat database's line on Check online features. Cheats names no server, so
+           GitHub is asked only once DOWNLOAD, whose card names it, has installed a database.
+           Failing-before: Cheats alone, or a file of the user's own, turned the line on. */
+        {
+            const PlayerOnlineCheckFeature db = PLAYER_ONLINE_CHECK_CHEAT_DB;
+            write_text_file(test_settings_path, "{\"schema_version\": 2, \"cheats\": true}");
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(strlen(test_settings_path) < sizeof(s_app2->settings_path));
+            memcpy(s_app2->settings_path, test_settings_path, strlen(test_settings_path) + 1u);
+            assert(!s_app2->settings.cheat_db_downloaded && !player_app_online_check_on(s_app2, db));
+            snprintf(s_app2->cheat_db.installed, sizeof(s_app2->cheat_db.installed), "2026-12-25");
+            assert(!player_app_online_check_on(s_app2, db));
+            player_app_online_check_reset(s_app2);
+            assert(s_app2->online_check.lines[db].state == PLAYER_ONLINE_CHECK_NO_DATABASE);
+            player_app_cheat_db_replaced(s_app2, true);
+            assert(player_app_online_check_on(s_app2, db));
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(s_app2->settings.cheat_db_downloaded);
+            assert(!player_app_online_check_on(s_app2, db));   /* the file is gone */
+            snprintf(s_app2->cheat_db.installed, sizeof(s_app2->cheat_db.installed), "2026-12-25");
+            assert(player_app_online_check_on(s_app2, db));
+            s_app2->settings.cheats = false;
+            assert(!player_app_online_check_on(s_app2, db));
+            player_app_online_check_reset(s_app2);
+            assert(s_app2->online_check.lines[db].state == PLAYER_ONLINE_CHECK_OFF);
+            s_app2->settings.cheats = true;
+            assert(strlen(test_settings_path) < sizeof(s_app2->settings_path));
+            memcpy(s_app2->settings_path, test_settings_path, strlen(test_settings_path) + 1u);
+            player_app_cheat_db_replaced(s_app2, false);        /* USE MY OWN FILE */
+            assert(!player_app_online_check_on(s_app2, db));
+            player_app_init(s_app2);
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(!s_app2->settings.cheat_db_downloaded);
+            write_text_file(test_settings_path,
+                            "{\"schema_version\": 2, \"cheat_db_downloaded\": 1}");
+            assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+            assert(!s_app2->settings.cheat_db_downloaded);
+            s_app2->settings_path[0] = '\0';
+        }
+
         /* Opt-in cover art (#2632): off by default, persisted cleanly, toggleable, and
            its cache size / clear helpers inspect only the cover-art cache under user data. */
         player_app_init(s_app2);
@@ -41079,6 +42997,7 @@ int main(int argc, char **argv) {
                only after Refresh forgets it. */
             assert(nk_cover_art_misses_add(&s_app2->cover_art_misses,
                                            "1111111111111111111111111111111111111111"));
+            s_app2->cover_art_available = true;
             player_app_refresh_cover_art_cache(s_app2);
             assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == 0u);
             assert(strcmp(s_app2->cover_art_cache_size_label, "0 KB") == 0);
@@ -41127,6 +43046,11 @@ int main(int argc, char **argv) {
                 printf("[PLAYER_STATE_TEST] a failed cover art clear asks for a new size SKIP (root)\n");
             }
             assert(nk_cover_art_cache_size(data_root, &bytes) && bytes == 0u);
+            /* #5663: On in a build that can't download covers, the note promises no download. */
+            s_app2->cover_art_available = false;
+            assert(s_app2->settings.download_cover_art);
+            player_app_refresh_cover_art_cache(s_app2);
+            assert(strcmp(s_app2->settings_result, "Cover art cache cleared.") == 0);
         }
 
         /* Both opt-in network settings (#1139 and #2632) persist and default to off
@@ -42487,8 +44411,19 @@ int main(int argc, char **argv) {
         assert(dev_log_contains(rep, run_log_name));
 
         /* Launch 2 in the same process: same save root, and the child sees
-           the savedata the first launch wrote. */
+           the savedata the first launch wrote. This one joins a Local play room. */
+        assert(!rep->running_local_play);
+        const PlayerSettings without_room = rep->settings;
+        rep->settings.local_play = true;
+        snprintf(rep->settings.local_play_address, sizeof(rep->settings.local_play_address),
+                 "192.168.1.20");
+        snprintf(rep->settings.local_play_consent, sizeof(rep->settings.local_play_consent),
+                 "192.168.1.20");
         repeat_launch_and_settle(rep, 0, 2000, 2500, memstick1);
+        assert(rep->running_local_play);
+        rep->settings = without_room;
+        turn_play_off_while_a_launch_begins(rep, "192.168.1.20", NULL);
+        turn_play_off_while_a_launch_begins(rep, NULL, "socom.cc");
         {
             RepeatLaunchReport report = read_repeat_launch_report(report_path);
             assert(report.valid);

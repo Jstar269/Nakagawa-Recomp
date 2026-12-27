@@ -284,6 +284,12 @@ NkSavedataEvent nk_savedata_event_parse(const char *line, char *name, size_t nam
 #define NK_LOCAL_PLAY_ROOM_CLOSED_EVENT "BOOT_EVENT phase=local_play_room state=closed"
 /* 1 for the open line, 0 for the closed line, -1 for any other line. */
 int nk_local_play_room_event_parse(const char *line);
+/* The message over the game when the room refuses this console because another player in it has the
+ * same console ID (#5896). It has the toast's one line and two lines (ACE_UI_HOST_TOAST_LINES); a longer
+ * text is cut, so ace-ui-selftest checks that every word of these shows. */
+#define NK_LOCAL_PLAY_SAME_ID_HEAD "Another player has your console ID"
+#define NK_LOCAL_PLAY_SAME_ID_TEXT \
+    "Quit, then Settings > Online and developer > Online play > New console ID"
 
 /* The render scale picked in the game's pause menu (#3391): the runtime writes this line once the
  * renderer runs at it, and the player keeps the last one for the game (its title_play entry).
@@ -591,5 +597,31 @@ static inline void nk_sha256_finish(NkSha256 *ctx, uint8_t digest[32]) {
         digest[i * 4 + 3] = (uint8_t)ctx->state[i];
     }
 }
+
+/* Go offline (#4959): the one check in front of every connection this project makes. While it is
+   true, nothing connects, listens or sends, whatever the online features' own settings say. Each
+   place that opens a connection calls nk_offline() itself, in the same function, before it does
+   (tools/test_prereq_fetcher.py, TestGoOffline, fails for one that does not).
+
+   The switch is a file beside the launcher's settings.json: it is on while the file is there. Every
+   launcher and every game asks for the file itself, at most every NK_OFFLINE_LOOK_MS, so a second
+   launcher, a game that another launcher started and a damaged settings.json all find the same
+   answer. A name that can't be looked up counts as there. Any thread may call these.
+
+   A launcher names the file with nk_offline_use_file and follows it both ways. A process that did
+   not, such as a game, takes the name from SR_OFFLINE_FILE, and once it has seen the file it stays
+   offline until it ends. With no name it is never offline. */
+#define NK_OFFLINE_LOOK_MS 250u
+#define NK_OFFLINE_FILE_MAX 4096u   /* with its end */
+bool nk_offline(void);
+/* The file of this launcher, looked for at once; NULL or "" for none. False when the name is too
+   long, and then there is none. */
+bool nk_offline_use_file(const char *path);
+/* The file in use, for the environment of a child; "" for none. Valid until the next use_file. */
+const char *nk_offline_file(void);
+/* Looks now, however short ago the last look was: this process just changed the file. */
+bool nk_offline_look_now(void);
+/* true: offline, whatever the file says. false: the file decides again. */
+void nk_offline_force_for_test(bool offline);
 
 #endif
