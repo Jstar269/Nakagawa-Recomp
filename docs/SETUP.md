@@ -35,7 +35,7 @@ of your own, not to build the player or run its tests). The versions are floors;
    locally; see [Encrypted executables](#encrypted-executables).
    Nothing in this repository ships or downloads a game; see [`YOUR_OWN_GAMES.md`](YOUR_OWN_GAMES.md).
 
-Only to build the two showcase demos from source, add **WSL 2** with Ubuntu and **PSPDEV v20261101**; see
+Only to build the two showcase demos from source, add **WSL 2** with Ubuntu and **PSPDEV v20261203**; see
 [Showcase demos on Windows](#showcase-demos-on-windows-wsl-2-and-pspdev).
 
 If the build tools are missing, the player's **BUILD GAME** can download the exact versions it needs, after a
@@ -96,7 +96,8 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
 - **Render scale while you play.** In an Enhanced or Ace game on the Vulkan renderer, pause and open **Settings**:
   **Render scale** changes the internal resolution, 1x to 4x, with no restart. You see it when you resume: the paused
   picture stays as it was. The game keeps the scale you picked: it starts with it next time, and its Enhanced options
-  page shows it as **Render scale**, where **Library** goes back to the Resolution row's or the graphics preset's. If
+  page shows it as **Render scale**, where **Library** goes back to the Resolution row's or the graphics preset's. With
+  **Performance mode** on, a game starts at 1x and a scale you pick while you play lasts until you close the game. If
   the graphics card cannot make the larger pictures, the scale stays as it was and the row says to try a lower one. An
   Authentic game has no such row
   ([the rules](ENHANCEMENT_CONTRACT.md#1025-changing-the-render-scale-while-a-game-runs)).
@@ -105,6 +106,10 @@ In short: 8 GB of RAM is the minimum and 16 GB is recommended. The details below
   and Ace without an Ace package for the game. Rebuild older game packages to enable Automatic. They keep
   their other enhancements when launched. Sound, player input or a pause returns the game to normal speed.
   **Off** is the default. **Short waits (Ace)** uses the loading waits declared by a game's Ace package.
+- **Fast forward speed.** Under **Settings > Enhanced > Advanced**, choose how fast a game runs while you hold `Tab` or
+  turn fast forward on with `F9`: 2x, 3x (the default), 4x, 5x, 6x or 8x, for the library or for one game. Fast forward
+  works in Enhanced and Ace. A PC that cannot keep up runs as fast as it can. Game packages built before this setting stay at
+  3x until you rebuild them. A directly started runtime reads `SR_FAST_FORWARD_SPEED`.
 - **Texture scaling and the Smart 2D filter.** Two parts of Enhanced and Ace, off by default and in no graphics
   preset: Settings > Enhanced offers **Texture scaling** (2x to 6x, or Off) and **Smart 2D filter** (On or Off), for
   the library or for one game. Texture scaling draws each texture from a larger copy made with xBRZ. The Smart 2D
@@ -509,7 +514,8 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 | `logs/` | the player's, the games' and the builds' logs, in one folder | **Settings** opens it; delete what you like |
 
 A build that was stopped can also leave a small folder `nakagawa-build-…` in `C:\ProgramData`, if the user folder
-has a name such as `Łukasz` or `O'Brien`. It holds only links to folders, and the next such build removes it.
+has a name such as `Łukasz` or `O'Brien`. It holds only links to folders, and the next such build removes it. One
+from a 3DS build is named `nakagawa-build-for-…`, and the next 3DS build of the same game removes it.
 
 Before play, Nakagawa backs up the saves shown on the game's **Saves** page if they changed
 since the last automatic backup. On the shared Memory Stick these are only this game's saves,
@@ -747,7 +753,7 @@ player and your own game.
    Open Ubuntu once and create your Linux user. Make Ubuntu the default distribution, because the build
    runs `wsl -e` without naming one: `wsl --set-default Ubuntu`. `wsl -l -v` marks the default with `*`.
 
-2. In Ubuntu, download `pspdev-ubuntu-latest-x86_64.tar.gz` from the `v20261101` release at
+2. In Ubuntu, download `pspdev-ubuntu-latest-x86_64.tar.gz` from the `v20261203` release at
    <https://github.com/pspdev/pspdev/releases>. The asset name, release and archive hash are recorded in
    [`assets/upstream/pspdev.lock.json`](../assets/upstream/pspdev.lock.json).
 
@@ -787,7 +793,7 @@ player and your own game.
 
 Linux can build and run the two source-owned showcase packages through the runtime.
 The route builds with Make. It needs GCC, GNU Make, `pkg-config`, Python 3.15 (3.14 is also accepted),
-`libvulkan-dev`, an SDL3 development install, and PSPDEV v20261101 installed at `/usr/local/pspdev`.
+`libvulkan-dev`, an SDL3 development install, and PSPDEV v20261203 installed at `/usr/local/pspdev`.
 Make uses the SDL3 it finds through `pkg-config` or under `/usr`. CI pins SDL3 3.4.22 and builds it from
 its pinned release commit, as [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md) shows. That source build, and
 the CMake Linux build there, are what need CMake and Ninja; the showcase route itself runs neither. CI
@@ -1164,9 +1170,9 @@ A file the boundary can't decrypt stops with a named result:
 ENCRYPTED_EXECUTABLE: EBOOT.BIN is encrypted and built-in decryption stopped: KEY_REQUIRED (<detail>). Place a decrypted EBOOT.elf from your own copy in <user data>/titles/<DISC_ID>/decrypted.
 ```
 
-The results are `KEY_REQUIRED` (a tag the built-in tables don't carry), `MALFORMED_INPUT`, `INTEGRITY_FAILURE`, `DECOMPRESS_FAILURE`, `VALIDATION_FAILURE`, `FIRMWARE_OUT_OF_SCOPE`, `IO_FAILURE`, `RESOURCE_LIMIT` and `INTERNAL_ERROR`. An encrypted guest module stops the same way with `ENCRYPTED_MODULE: <name> is encrypted and built-in decryption stopped: ...`, naming the module. A plain copy you place there is always used and never overwritten. Nothing is written next to the ISO or into this repository.
+The results are `KEY_REQUIRED` (a tag the built-in tables don't carry), `UNSUPPORTED_SCHEME` (an encryption form Nakagawa does not cover), `MALFORMED_INPUT`, `INTEGRITY_FAILURE`, `DECOMPRESS_FAILURE`, `VALIDATION_FAILURE`, `FIRMWARE_OUT_OF_SCOPE`, `OUTPUT_EXISTS` (a file is already where the decrypted copy would go), `IO_FAILURE`, `RESOURCE_LIMIT` and `INTERNAL_ERROR` ([all codes](FAILURE_CODES.md)). An encrypted guest module stops the same way with `ENCRYPTED_MODULE: <name> is encrypted and built-in decryption stopped: ...`, naming the module. A plain copy you place there is always used and never overwritten. Nothing is written next to the ISO or into this repository.
 
-A PSN release of a UMD game (an `EBOOT.PBP` whose `DATA.PSAR` is an NPUMDIMG disc image) is picked like a disc. The player converts it once, on a background worker with progress and cancel, into `<user data>/discs/<DISC_ID>/<DISC_ID>.iso`: the image is written beside that name, checked (an ISO9660 volume descriptor and a `PARAM.SFO` `DISC_ID` equal to the package's), then renamed into place, and it is then added exactly as a picked ISO. A cancelled or failed conversion removes the partial file. Each time the package is added, the worker reads all of it for its SHA-256 and reuses the image in place only when the image's record names that SHA-256; its size, write time, change time and file identity are noted before it is read and checked again before the record is written, and it is read a second time then, so a package that changed meanwhile is refused as `DISC_IMAGE_READ_FAILED` and its image removed. On Windows the package is also held during the conversion so that no other program can write to it (on a local drive, or a server that enforces this); a package another program already has open for writing, such as a download or sync tool, is read shared and relies on those checks, and the log says so (what the checks catch on each system: [Compressed disc images](#compressed-disc-images)). `--iso=<EBOOT.PBP>` is taken the same way once the player's window is open (with `--stage`, `--stage-only`, `--launch-now` or `--headless-launch` it is converted before inspection, with progress on the console), and `nk_decrypt npumdimg --in EBOOT.PBP --out game.iso` runs the conversion from the command line. A PSOne Classic stops as `PSONE_CLASSIC_UNSUPPORTED` and an updater as `FIRMWARE_OUT_OF_SCOPE` before any key is read; DRM bound to the console that bought the game stops as `CONTEXT_REQUIRED` and is never run with a default. Other PSN (NPDRM) packages are not decrypted yet.
+A PSN release of a UMD game (an `EBOOT.PBP` whose `DATA.PSAR` is an NPUMDIMG disc image) is picked like a disc. The player converts it once, on a background worker with progress and cancel, into `<user data>/discs/<DISC_ID>/<DISC_ID>.iso`: the image is written beside that name, checked (an ISO9660 volume descriptor and a `PARAM.SFO` `DISC_ID` equal to the package's), then renamed into place, and it is then added exactly as a picked ISO. A cancelled or failed conversion removes the partial file. Each time the package is added, the worker reads all of it for its SHA-256 and reuses the image in place only when the image's record names that SHA-256; its size, write time, change time and file identity are noted before it is read and checked again before the record is written, and it is read a second time then, so a package that changed meanwhile is refused as `DISC_IMAGE_READ_FAILED` and its image removed. On Windows the package is also held during the conversion so that no other program can write to it (on a local drive, or a server that enforces this); a package another program already has open for writing, such as a download or sync tool, is read shared and relies on those checks, and the log says so (what the checks catch on each system: [Compressed disc images](#compressed-disc-images)). `--iso=<EBOOT.PBP>` is taken the same way once the player's window is open (with `--stage`, `--stage-only`, `--launch-now` or `--headless-launch` it is converted before inspection, with progress on the console), and `nk_decrypt npumdimg --in EBOOT.PBP --out game.iso` runs the conversion from the command line. A PSOne Classic stops as `PSONE_CLASSIC_UNSUPPORTED` and an updater as `FIRMWARE_OUT_OF_SCOPE` before any key is read. The conversion uses only the key the package itself carries and never asks for a value bound to a console. EDAT data files and a package whose program is encrypted are covered in the paragraphs below. Content bound to a console isn't decrypted in play yet ([what is missing](#console-bound-content-your-psps-fuse-id)).
 
 For PGD-protected files on the disc image you added, the game supplies a 16-byte key at run time. Nakagawa checks both header MACs and decrypts the requested blocks in memory, on your device. It writes no decrypted file. The reader (`src/rt/pgd.c`) is in every runtime build and runs by itself whenever a game asks for PGD data: there is no setting ([#4908](https://github.com/Jstar269/Nakagawa-Recomp/issues/4908)). It follows PPSSPP and has not been compared with a PSP. A file it can't open stops by name, and console-bound PGD is unsupported.
 
@@ -1567,7 +1573,7 @@ Available options:
 - `--user-data-root <path>`: Override the target per-user data directory (default: `%LOCALAPPDATA%`, then `%APPDATA%`, under `Nakagawa\data` on Windows; `~/Library/Application Support/Nakagawa/data` on macOS; `$XDG_DATA_HOME/Nakagawa/data` or `~/.local/share/Nakagawa/data` on other POSIX systems, or an earlier install's own folder, as **Where your data lives** says).
 - `--json`: Emit a machine-readable report of the outcome for each file, and of each slot's status.
 
-The import copies each accepted file into the per-user cache and writes `manifest.json` with `schema_version: 2` and an ISO 8601 UTC `import_time`. Generic files remain in `files`; indexed Latin files are listed in `latin_indices` with their index, size, SHA-256, user source, and reader version. The originals are not touched. Re-importing is idempotent, and entries not changed by the new run are retained:
+The import copies each accepted file into the per-user cache and writes `manifest.json` with `schema_version: 2` and an ISO 8601 UTC `import_time`. Generic files remain in `files`; indexed Latin files are listed in `latin_indices` with their index, size, SHA-256, user source, and reader version. The originals are not touched. Each font is written through to the disk before the manifest names it. When a listed font gets new bytes, its entry names them too (`next_size`, `next_sha256`) until the import ends, so a crash in between leaves a font that the manifest still vouches for. After a crash the entry keeps both until a later import. A removal takes a font out of the manifest before it deletes the file. Imports and removals, in the player and on the command line, hold `.font-cache.lock` in the cache folder, so only one runs at a time. Re-importing is idempotent, and entries not changed by the new run are retained. An import stops and changes nothing when `manifest.json` is there but can't be read (try again) or is damaged (remove the imported fonts, then import them again):
 
 ```text
 <user data>/fonts/v2/
@@ -1596,7 +1602,7 @@ To verify that system fonts are in place:
 3. **Player settings:** **Settings > PSP fonts** shows whether games use your fonts, stand-ins or a mixture. **Show details** lists the files and their fallbacks. **Get fonts from a game disc** starts the [Experimental updater import](#your-own-firmware). The existing options are under **Other ways**.
    - **GET FONTS FROM MY PSP** imports the fonts straight from a PSP connected by USB. It finds the PSP's system storage shown as a USB drive (a `font` folder at the drive's root, next to its `kd` and `vsh` folders; see [Copying the fonts from your PSP](#copying-the-fonts-from-your-psp)), or the `NAKAGAWA/fonts` folder that Nakagawa Font Copy fills on the Memory Stick. It looks at the root of every fixed or removable drive on Windows, in each folder of `/Volumes` on macOS, and in `/media`, `/media/<name>`, `/run/media/<name>` and `/mnt` elsewhere. It only lists folders, and nothing leaves the computer. When it finds no PSP, the page says what to do.
    - **CHOOSE FONT FILES** opens a file picker; the import reads every `.pgf` file in the folder of the files you pick.
-   - **REMOVE IMPORTED FONTS** removes the imports.
+   - **REMOVE IMPORTED FONTS** asks first, then removes the imports. It is off while there is nothing to remove.
 
    Each button reports its outcome on that page. The setup wizard has no fonts step: its steps are Welcome, Developer, Game and Verify, so import your fonts on this Settings page after it. The page works with a keyboard, a mouse or a controller.
 4. **Game page:** when a game starts in Authentic and any of the 18 fonts is a stand-in or a replacement, its page says "Text uses stand-in fonts. For the original look, get the fonts from your PSP." with **GET FONTS FROM MY PSP**, which opens **Settings > PSP fonts** and looks for a connected PSP, and **HIDE**, which hides the line for that game for good. On Android the first button is **CHOOSE FONT FILES**, which opens **Settings > PSP fonts** and its file picker. The game starts either way.
@@ -1715,8 +1721,9 @@ On Windows, a folder with a letter outside plain ASCII, or with an apostrophe, a
 or cmd.exe takes for something else, gets a plain name for the build: `José`, `O'Brien` or `Łukasz`, for example
 ([#5618](https://github.com/Jstar269/Nakagawa-Recomp/issues/5618)). That is its 8.3 short name where it is plain,
 otherwise a junction in a new private folder `nakagawa-build-<process>-<random>` in `C:\ProgramData`, which goes at
-the end of the build. This covers the build tools, the source, the temporary folder and the output. If no other
-name can be made, the route stops with `PACKAGE_UNSUPPORTED_PATH` and names the folder.
+the end of the build. A 3DS build names that folder `nakagawa-build-for-<digest>`, the same for every build of a game, so
+that Make finds its earlier objects again. This covers the build tools, the source, the temporary folder and the
+output. If no other name can be made, the route stops with `PACKAGE_UNSUPPORTED_PATH` and names the folder.
 
 `assets/titles/hst-ucus98701.json` is the HST title manifest, part of the repository since 2026-10-27: it carries HST's guest-address runtime bindings, and a `GAME_NAME=hst` build refuses to compile without it rather than silently producing a runtime with every title binding disabled. See [`assets/titles/README.md`](../assets/titles/README.md).
 
@@ -1858,7 +1865,7 @@ The full `make verify` command needs external trace data that is not in the repo
 
 ### Cheats (CWCheat files)
 
-Cheats are off unless you turn them on ([#2639](https://github.com/Jstar269/nakagawa-recomp/issues/2639)).
+**Experimental.** Cheats are off unless you turn them on ([#2639](https://github.com/Jstar269/nakagawa-recomp/issues/2639)).
 The project ships no cheats: you supply the file, as text in the CWCheat format that PPSSPP's
 per-game cheat files and `cheat.db` use, or you ask the player to download a community database
 (below).
@@ -1916,18 +1923,25 @@ so it is never applied in part. The panel's own **Cheats: On / Off** is the same
 one in Settings, and a line says what a start will apply: nothing while the setting is off, or
 how many cheats while it is on. A change applies the next time the game starts.
 
-What you choose is remembered for that game in a small text file beside the cheat files, and
-your cheat file is never rewritten:
+What you choose is remembered for that game in a small text file beside the cheat files, one for
+your own cheat file and one for the database, and your cheat file is never rewritten:
 
 ```text
-<user data>/cheats/<DISC_ID>.choices      for example  <user data>/cheats/ULUS12345.choices
+<user data>/cheats/<DISC_ID>.own.choices      for your own file, for example  ULUS12345.own.choices
+<user data>/cheats/<DISC_ID>.db.choices       for the database, for example   ULUS12345.db.choices
 ```
 
+- A change in one list leaves the other's choices alone: add your own file, change it and remove
+  it again, and the cheats you turned on in the database's list are still on.
+- Older versions kept one file for both, `<DISC_ID>.choices`. A list without a file of its own
+  still reads it. It is never changed, and an older version you go back to reads only that file, so
+  it has the choices it saved last.
 - Until you change a cheat in the panel there is no such file, and the cheat file's own `_C0`
   and `_C1` decide, as described under **The file** below.
 - Once it exists, a cheat is on only when the file names it, whatever its `_C` line says. A
   choice names a cheat by its name and its code lines, so a cheat whose codes you edit is a
-  new cheat and starts off. Delete the file to go back to the cheat file's own `_C` lines.
+  new cheat and starts off. Delete the file, and an older version's `<DISC_ID>.choices` if there
+  is one, to go back to the cheat file's own `_C` lines.
 - The launcher passes it to the game as `SR_CHEATS_CHOICES` (empty when the game has none). A
   choices file that cannot be read whole refuses every cheat by name, on a `CHEATS:` line,
   rather than guess which were on; the panel says so and saves new choices at your next change.
@@ -1947,7 +1961,7 @@ recompiler translated, and an address in a game whose image is not where a PSP h
   to read one file you name instead of the game's own (the file must exist). Neither is saved.
 
 The launcher then starts the game with `SR_CHEATS=1`, `SR_CHEATS_FILE=<the file>` and
-`SR_CHEATS_CHOICES=<the game's choices file, when it has one>`. It exports all three for every
+`SR_CHEATS_CHOICES=<the choices file for that list, when it has one>`. It exports all three for every
 game it starts (`SR_CHEATS=0` and empty names while cheats are off), so a value left in your
 environment never turns cheats on. With cheats off the runtime opens no
 cheat file and writes nothing. A run in which a cheat applied is not evidence of how the game
@@ -1975,8 +1989,9 @@ and start the game again. A `_C0` or `_C1` line with no name after it starts no 
 notes it, and the `_L` lines after it stay with the cheat before it.
 
 **While a cheat is on** the game's window shows a marker at its top left, `Cheats on: 2`, or
-`Cheats on: 2 (1 refused)` when the file also turned on a cheat that cannot run. The marker cannot
-be hidden. It is drawn on the window only, not into captures, recordings or the game's own frame.
+`Cheats on: 2 (1 refused)` when the file also turned on a cheat that cannot run. You cannot
+hide the marker. It steps aside only while a game's own message or save list needs its room in a small
+window. It is drawn on the window only, not into captures, recordings or the game's own frame.
 The run's log says what the file held and names every refusal on lines that start `CHEATS:`.
 
 **Not online.** A game whose cheats have been applied does not connect in Online play or Local play until you turn
@@ -2475,7 +2490,10 @@ one top folder, or loses a file its `SHA256SUMS.txt` lists, and removes what it 
 The new version finds your library, saves and settings in the per-user folders by default. In portable mode,
 follow the [copy and verification steps](#portable-mode-portabletxt) before removing the old version.
 The player checks when asked or at startup if **Check at start** is on. The Updates page shows manual check
-errors. Failures returned by the startup check worker go to the developer log.
+errors. Failures returned by the startup check worker go to the developer log. A finished download stays on
+the Updates page until Nakagawa closes: opening the page again checks GitHub and hashes the file, and **INSTALL**
+stays while the file is as it was verified and no newer release is out. If that check fails, the
+failure goes to the developer log and the download stays.
 
 On Linux (Experimental until it has run on a real Linux desktop) the check and the download make the same
 requests to the same hosts through the system's libcurl, which the player loads when the first request is made
