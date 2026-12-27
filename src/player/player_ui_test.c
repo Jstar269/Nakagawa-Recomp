@@ -263,10 +263,10 @@ static int player_ui_test_hex_digit(char c) {
 
 /* SDL virtual gamepads a script attaches (#4980, #4982), in slots 1 to UI_TEST_VPAD_SLOTS: a
    DualSense, an Xbox pad, a TV remote or an Xbox Elite pad, told apart by SDL by their USB IDs
-   and, for the remote, by having no stick. NK_UI_TEST_VPADS=<kind>[,<kind>...] attaches some before the launcher
-   chooses its pad, as pads connected when the player starts. In a UI-test run the player opens
-   only these (player_ui_test_pad_allowed), so a real controller plugged into the PC never
-   reaches a test. */
+   and, for the remote, by having no stick. NK_UI_TEST_VPADS=<kind>[,<kind>...] attaches some
+   before the launcher chooses its pad, as pads connected when the player starts. In a UI-test
+   run the player opens only these (player_ui_test_pad_allowed), so a real controller plugged
+   into the PC never reaches a test. */
 #define UI_TEST_VPAD_SLOTS 4
 enum {
     UI_TEST_VPAD_ATTACH = 1,

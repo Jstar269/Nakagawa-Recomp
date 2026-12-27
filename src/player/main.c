@@ -10910,7 +10910,6 @@ static void player_frame_controls_back(PlayerRun *run) {
     }
 }
 
-/* The running game and the window handoff to it, and the controller's live input. */
 /* Calibrate starts a calibration on the pad in use as it is chosen. The sampling reads that
    pad until the calibration ends, though a press of another pad, even in the next event
    batch, makes that pad the one in use (#4980). */
@@ -10920,6 +10919,7 @@ static void player_calibration_bind(PlayerRun *run, const PlayerApp *app) {
         ? SDL_GetGamepadID(run->gamepad) : 0;
 }
 
+/* The running game and the window handoff to it, and the controller's live input. */
 static void player_frame_game_session(PlayerRun *run) {
     PlayerApp *app = &run->app;
     /* The launcher music follows the launch: a starting game fades it out, and

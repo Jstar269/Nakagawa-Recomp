@@ -1212,6 +1212,14 @@ int sdl3vk_pause_input_selftest(void) {
         PAUSE_CHECK((pause_test_sample() & cross) && sdl3vk_pad_in_use() == id,
                     "the first controller's press did not make it the pad in use again");
         SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        /* The other way round, so the push wins whichever controller SDL lists last. */
+        SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, SDL_JOYSTICK_AXIS_MIN);
+        SDL_SetJoystickVirtualAxis(joy2, SDL_GAMEPAD_AXIS_LEFTX, 3000);
+        (void)pause_test_sample();
+        sdl3vk_analog(&lx, &ly);
+        PAUSE_CHECK(lx < 64, "the first controller's pushed stick gave way to the second's drift (lx %u)", lx);
+        SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, 0);
+        SDL_SetJoystickVirtualAxis(joy2, SDL_GAMEPAD_AXIS_LEFTX, 0);
         (void)pause_test_sample();
         (void)sdl3vk_take_pad_pulses();
     }

@@ -1450,9 +1450,9 @@ class RemovalPackageCheckWiringSourceTests(unittest.TestCase):
 
 
 class ControlsPadWordsWiringSourceTests(unittest.TestCase):
-    """#4987: the Controls page names pad inputs in the words of the pad its glyphs show. No
-    harness attaches a pad of a known family to the launcher, so this pin reads the adapter. The
-    words are tested in test_input_settings.c (test_binding_words_follow_the_pad)."""
+    """#4987: the Controls page names pad inputs in the words of the pad its glyphs show. The
+    harness does not report the page's binding words, so this pin reads the adapter. The words
+    are tested in test_input_settings.c (test_binding_words_follow_the_pad)."""
 
     def test_the_page_names_inputs_in_the_pads_words(self) -> None:
         adapter = _c_code("src/player/ui/player_ui_nk.c")
