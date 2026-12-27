@@ -17,10 +17,132 @@
 // of the probe's 4-word marker buffer and, when the block holds at least 4 bytes and that word is
 // not zero, writes the stop marker, the argument size and a call count there, then returns 0.
 // Nothing else is touched. The module has no thread of its own and calls no import.
+//
+// Case 242, CASE=hle-module-calls-helper (-DNK_HELPER_MODULE_CALLS), is another module: the one
+// CASE=hle-module-calls and hle-module-calls-edge load (#6094, host0:/hle_module_calls_helper.prx).
+// It has a module_start and a module_stop of its own, still no crt0_prx, and the usual entry point.
+// module_start reads an McBlock (probe_hle_harness.h) from its arguments and writes what it saw into
+// the probe's words; without a block it touches nothing and returns 0. module_stop writes to the
+// same words and returns the result the probe put there. The module's own thread, when asked for,
+// either sleeps or calls sceKernelStopUnloadSelfModuleWithStatus once.
 
 #include <pspkernel.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#ifdef NK_HELPER_MODULE_CALLS
+#define NK_PROBE_MODULE_CALLS
+#define NK_PROBE_MODULE_CALLS_HELPER
+#include "probe_hle_harness.h"
+
+PSP_MODULE_INFO("PSP_HLE_MODCALLS", 0, 1, 0);
+
+static volatile uint32_t *s_words;
+static McBlock s_block;
+static uint32_t s_data = 0x5E1F0020u;
+
+/* An address in this module's text. */
+__attribute__((noinline, used)) static int mc_anchor(void)
+{
+    return 0x5E1F;
+}
+
+/* The caller's thread: uid, current priority, stack size, attributes; then its module. */
+static void mc_who(volatile uint32_t *words, unsigned tid_word)
+{
+    SceKernelThreadInfo info;
+    volatile unsigned char *bytes = (volatile unsigned char *)&info;
+    for (unsigned i = 0; i < sizeof(info); i++) {
+        bytes[i] = 0;
+    }
+    info.size = sizeof(info);
+    const SceUID tid = sceKernelGetThreadId();
+    words[tid_word] = (uint32_t)tid;
+    words[tid_word + 1u] = (uint32_t)sceKernelGetThreadCurrentPriority();
+    if (sceKernelReferThreadStatus(tid, &info) >= 0) {
+        words[tid_word + 2u] = (uint32_t)info.stackSize;
+        words[tid_word + 3u] = (uint32_t)info.attr;
+    }
+    words[tid_word + 4u] = (uint32_t)sceKernelGetModuleId();
+}
+
+static uint32_t mc_first(SceSize args, const void *argp)
+{
+    return (args >= 4u && argp != NULL) ? *(const volatile uint32_t *)argp : MC_SENTINEL;
+}
+
+static int mc_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    volatile uint32_t *words = s_words;
+    words[MC_W_THREAD_MODID] = (uint32_t)sceKernelGetModuleId();
+    words[MC_W_THREAD_MARK] = MC_THREAD_MARK;
+    if (s_block.thread == MC_THREAD_STOPS_ITSELF) {
+        sceKernelDelayThread(50000);   /* the probe waits for this thread by then */
+        const int rc = sceKernelStopUnloadSelfModuleWithStatus(
+            (int)s_block.self_exit, s_block.self_args, s_block.self_argp, s_block.self_status, NULL);
+        words[MC_W_SELF_RETURN] = (uint32_t)rc;
+        words[MC_W_SELF_AFTER] = MC_AFTER_MARK;
+        return sceKernelExitDeleteThread(0x66);
+    }
+    sceKernelSleepThread();   /* the probe ends it */
+    return sceKernelExitDeleteThread(0x67);
+}
+
+int module_start(SceSize args, void *argp)
+{
+    const McBlock *block = (const McBlock *)argp;
+    if (args < sizeof(*block) || block == NULL || block->magic != MC_MAGIC) {
+        return 0;
+    }
+    s_block = *block;
+    s_words = s_block.words;
+    volatile uint32_t *words = s_words;
+    words[MC_W_START_COUNT] = words[MC_W_START_COUNT] + 1u;
+    words[MC_W_START_ARGS] = (uint32_t)args;
+    words[MC_W_START_ARGP] = (uint32_t)(uintptr_t)argp;
+    words[MC_W_START_FIRST] = mc_first(args, argp);
+    mc_who(words, MC_W_START_TID);
+    words[MC_W_ANCHOR] = (uint32_t)(uintptr_t)&mc_anchor;
+    words[MC_W_DATA] = (uint32_t)(uintptr_t)&s_data;
+    words[MC_W_START] = MC_START_MARK;
+    if (s_block.start_delay_us != 0u) {
+        sceKernelDelayThread(s_block.start_delay_us);
+    }
+    if (s_block.thread != MC_THREAD_NONE) {
+        const SceUID tid = sceKernelCreateThread("nk_mc_helper", mc_thread, 0x18, 0x1000,
+                                                 PSP_THREAD_ATTR_USER, NULL);
+        words[MC_W_THREAD] = (uint32_t)tid;
+        if (tid >= 0) {
+            const int rc = sceKernelStartThread(tid, 0, NULL);
+            if (rc < 0) {
+                words[MC_W_THREAD] = (uint32_t)rc;
+            }
+        }
+    }
+    return (int)s_block.start_result;
+}
+
+int module_stop(SceSize args, void *argp)
+{
+    volatile uint32_t *words = s_words;
+    if (words == NULL) {
+        return 0;
+    }
+    words[MC_W_STOP_COUNT] = words[MC_W_STOP_COUNT] + 1u;
+    words[MC_W_STOP_ARGS] = (uint32_t)args;
+    words[MC_W_STOP_ARGP] = (uint32_t)(uintptr_t)argp;
+    words[MC_W_STOP_FIRST] = mc_first(args, argp);
+    mc_who(words, MC_W_STOP_TID);
+    words[MC_W_STOP] = MC_STOP_MARK;
+    if (words[MC_W_SET_STOP_DELAY] != 0u) {
+        sceKernelDelayThread(words[MC_W_SET_STOP_DELAY]);
+    }
+    return (int)words[MC_W_SET_STOP_RESULT];
+}
+
+#else /* NK_HELPER_MODULE_CALLS */
 
 #if defined(NK_HELPER_WITH_STOP)
 PSP_MODULE_INFO("PSP_HLE_STOPONLY", 0, 1, 0);
@@ -59,3 +181,5 @@ int module_stop(SceSize args, void *argp)
     return 0;
 }
 #endif
+
+#endif /* NK_HELPER_MODULE_CALLS */
