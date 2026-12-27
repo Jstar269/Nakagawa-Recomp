@@ -132,6 +132,9 @@ PPSSPP `v2.0` (`30ac244e064748164c2ea4a135a597761aa1ab63`), where the first and 
   `kirk_individual_key` (seed 1) in PPSSPP `v2.0`'s `ext/libkirk/kirk_engine.c` (hash above), which cites psdevwiki's
   Kirk page and uofw's KIRK ROM notes. Without the user's Fuse ID they refuse as `CONTEXT_REQUIRED`; the dispatch
   still does not take commands 5 and 8. PPSSPP-derived, not PSP-measured.
+- LOCAL DELTA, 2026-12-22: `nk_psp_aes.h` declares the three Rijndael key-schedule and block functions with `u32` and
+  `u8`, the types `nk_psp_aes.c` defines them with. The old `unsigned int` declarations conflicted wherever `uint32_t`
+  is `unsigned long`, such as the New 3DS build. No behavior change.
 - Licence note: a GPL-3.0-only file can be combined with the project's GPL-3.0-or-later files; the player and
   `nk_decrypt`, which link them, are conveyed under the GNU GPL version 3 (`NOTICE.md`).
 

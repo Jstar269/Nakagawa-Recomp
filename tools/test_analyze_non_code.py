@@ -512,6 +512,47 @@ class WithdrawalRulesTest(unittest.TestCase):
         self.assertIn(s, starts)
         self.assertFalse({c, c + 4, c + 8} & report["non_code_words"])
 
+    def analyzed(self, words, **kwargs):
+        report = {}
+        with contextlib.redirect_stderr(io.StringIO()):
+            starts, _ = analyze.analyze(small_overlay(words), report=report, **kwargs)
+        return starts, report
+
+    def test_padding_before_withdrawn_code_is_withdrawn_with_it(self):
+        # The first instruction after a return's padding is an entry (#5708), so the padding's
+        # own body holds no reserved word. When that entry is data, so is the padding.
+        gap = TEXT + 24
+        for count in (1, 2, 5):
+            with self.subTest(padding_words=count):
+                data = gap + 4 * count
+                words = [PROLOGUE, ADDU, ADDU, ADDU, JR_RA, 0x27BD0020, *[0] * count,
+                         RESERVED, ADDU, JR_RA, 0]
+                starts, report = self.analyzed(words)
+                self.assertNotIn(gap, starts)
+                self.assertNotIn(data, starts)
+                why = (data, "reserved opcode 0x1a")
+                self.assertEqual({a: report["non_code"].get(a) for a in (gap, data)},
+                                 {gap: why, data: why})
+                self.assertEqual(report["non_code_words"], set(range(gap, data + 4, 4)))
+
+    def test_padding_before_an_entry_the_image_names_stays(self):
+        # The executable's entry point stays although its body holds a reserved word, and so
+        # does the padding before it.
+        gap, entry = TEXT + 24, TEXT + 32
+        blob = bytearray(fixed_executable([PROLOGUE, ADDU, ADDU, ADDU, JR_RA, 0x27BD0020, 0, 0,
+                                           ADDU, RESERVED, JR_RA, 0], TEXT))
+        struct.pack_into("<I", blob, 24, entry)                                      # e_entry
+        (starts, _spans, report), _ = analysis(bytes(blob), base=0)
+        self.assertLessEqual({gap, entry}, set(starts))
+        self.assertFalse({gap, entry} & report["non_code"].keys())
+
+    def test_padding_before_code_that_stays_is_an_entry_beside_it(self):
+        gap = TEXT + 24
+        starts, report = self.analyzed([PROLOGUE, ADDU, ADDU, ADDU, JR_RA, 0x27BD0020, 0, 0,
+                                        ADDU, JR_RA, 0, RESERVED])
+        self.assertLessEqual({TEXT, gap, gap + 8}, starts)
+        self.assertFalse({gap, gap + 8} & report["non_code"].keys())
+
     def test_each_verdict_is_the_one_its_body_gives_alone(self):
         # A calls T and runs on into it; B branches into the run before T. One walk over all
         # three gives each the verdict a walk of it alone gives, in any order, and names the
@@ -1378,6 +1419,13 @@ class PublicFixtureTest(unittest.TestCase):
                     elf = analyze.Elf(path, base=0)
                 for lost in sorted(a for a in before if a in code and a not in entries):
                     body = codegen.function_flow(elf, lost, analyze.exec_ranges(elf), set(before))[0]
+                    # The entry after a return's padding (#5708) ends the padding's own body: the
+                    # body that ran on into the data is then the one that entry starts.
+                    after = max(body) + 4
+                    if not any(codegen.read32(elf, a) for a in body) and after in before:
+                        self.assertNotIn(after, entries)
+                        body = codegen.function_flow(elf, after, analyze.exec_ranges(elf),
+                                                     set(before))[0]
                     self.assertTrue(any(analyze.reserved_encoding(codegen.read32(elf, a))
                                         for a in body), hex(lost))
 
