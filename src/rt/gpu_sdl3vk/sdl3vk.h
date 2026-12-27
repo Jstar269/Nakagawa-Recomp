@@ -574,15 +574,20 @@ int sdl3vk_touch_pad_setting(const char *value);
 /* ---- in-game pause (#1159) ----------------------------------------------------------
  * Esc, F1 and the pad's Guide button ask for the pause overlay. They are consumed: none of
  * them reaches the game, and Esc no longer closes the window. Losing the open pad asks for
- * a pause too. The request is latched until taken; it is not latched while the input is
+ * a pause too, and so does the player leaving for another window when SR_PAUSE_IN_BACKGROUND
+ * is on (#5865). The request is latched until taken; it is not latched while the input is
  * claimed (the overlay is already open). */
 enum {
     SDL3VK_PAUSE_REQUEST_NONE = 0,
     SDL3VK_PAUSE_REQUEST_USER = 1,      /* Esc, F1 or Guide */
     SDL3VK_PAUSE_REQUEST_PAD_LOST = 2,  /* the open gamepad was disconnected */
-    SDL3VK_PAUSE_REQUEST_BACKGROUND = 3 /* the app moved to the background */
+    SDL3VK_PAUSE_REQUEST_BACKGROUND = 3, /* the app moved to the background */
+    SDL3VK_PAUSE_REQUEST_FOCUS_LOST = 4 /* the player went to another window and stayed there */
 };
 int sdl3vk_take_pause_request(void);
+/* A FOCUS_LOST request that has not opened the menu yet: asked again after another moment, until
+ * the player is back or an input claim (the menu) begins. */
+void sdl3vk_retry_focus_pause(void);
 /* Unlike a pause request, this survives polling and an overlay's input claim. */
 int sdl3vk_app_backgrounded(void);
 /* The periods the app spent away when the background and foreground events came in one poll
@@ -601,12 +606,17 @@ unsigned sdl3vk_take_away_periods(SrAwayPeriod *out, unsigned cap);
  * except for a button still held at the end. */
 typedef void (*Sdl3VkInputSink)(const void *sdl_event, void *user);
 void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user);
+/* After a claim began for a menu over a game that goes on (#5853): the presses the game had not
+ * sampled then are dropped, since it would get them only when the menu closes, and Tab held in the
+ * menu is not fast forward. It ends with the claim. */
+void sdl3vk_claim_over_running_game(void);
 int  sdl3vk_input_claimed(void);
 
 /* The pause presenter draws the window itself while the game is stopped: one image at the
  * swapchain's pixel size, composed by the caller. sdl3vk_overlay_extent gives that size and
  * its byte order (rgba 1: R,G,B,A in memory; 0: B,G,R,A); it returns 1 with the size, 0 when
- * no image can be shown now (minimised, no swapchain, or a surface format with another layout),
+ * no image can be shown now (minimised, a window with no pixels, no swapchain, or a surface format
+ * with another layout),
  * and -1 when the renderer is terminal, as when the lost window surface it replaces first
  * cannot be replaced (#360). */
 int  sdl3vk_overlay_extent(int *w, int *h, int *rgba);
@@ -635,6 +645,9 @@ int  sdl3vk_present_overlay_scaled(const void *px, int pitch, int w, int h);
 int  sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
                                    const void *menu_px, int menu_pitch,
                                    int w, int h);
+/* 1 when the device can draw those layers (Vulkan 1.1); 0 when only sdl3vk_present_overlay_scaled
+ * can show the pause (#5925). */
+int  sdl3vk_overlay_layers_supported(void);
 /* Frees the overlay images (single-image and layered) when the pause ends. */
 void sdl3vk_overlay_release(void);
 int  sdl3vk_window_minimized(void);

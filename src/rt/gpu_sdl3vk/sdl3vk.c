@@ -214,7 +214,7 @@ static VkResult s_present_fault_result = VK_SUCCESS;
  * VK_SUCCESS. One-shot; PSTEP_NONE is disarmed. */
 enum { PSTEP_NONE, PSTEP_FRAME_WAIT, PSTEP_ACQUIRE, PSTEP_IMAGE_WAIT, PSTEP_RESET_CMD,
        PSTEP_BEGIN_CMD, PSTEP_END_CMD, PSTEP_RESET_FENCE, PSTEP_SUBMIT, PSTEP_CAP_ALLOC,
-       PSTEP_PRESENT };
+       PSTEP_PRESENT, PSTEP_OVERLAY_LAYERS, PSTEP_OVERLAY_SUBMIT };
 static int      s_pstep_fault = PSTEP_NONE;
 static VkResult s_pstep_fault_result = VK_SUCCESS;
 
@@ -620,6 +620,10 @@ static int wait_swapchain_unused(void) {
  * minimized window. One-shot; 0 in production. */
 static int s_swap_extent_zero_fault = 0;
 
+/* Set while the window has no pixels (minimized, or dragged to zero height): the last
+ * create_swapchain made none for that reason alone, so nothing failed and a later one can. */
+static int s_swap_no_pixels = 0;
+
 /* Window-surface seams for the surface selftest (#360), file-static like the ones above. While
  * s_no_window_surface_fault is set the platform has no window surface, as Android has none
  * between its surfaceDestroyed and the next surfaceCreated; s_surface_create_fault fails the next
@@ -695,6 +699,7 @@ static int s_swapchain_resize_pending = 0;
  * present replaces it); -1 when the rebuild made the renderer terminal. */
 static int create_swapchain(void);
 static void touch_apply_setting(void);
+static void focus_pause_apply_setting(void);
 static void touch_pad_follow_pad(void);
 static int apply_pending_resize(void) {
     if (!sdl3vk_resize_rebuild_due(s_swapchain_resize_pending, s_swap != VK_NULL_HANDLE,
@@ -886,6 +891,7 @@ static void swap_refused(const char *line, const char *detail, int display) {
  * one and destroyed once its images are no longer in use, and its present semaphores with it. */
 static int create_swapchain(void) {
     VkSurfaceCapabilitiesKHR caps;
+    s_swap_no_pixels = 0;
     const VkResult capr = swap_surface_lost_fault(SWAP_LOST_CAPS)
                         ? VK_ERROR_SURFACE_LOST_KHR
                         : vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_pdev, s_surf, &caps);
@@ -923,6 +929,7 @@ static int create_swapchain(void) {
     ext.height = xh;
     s_swap_rotated_by_compositor = pre_xform != cur_xform;
     if (s_swap_extent_zero_fault) { s_swap_extent_zero_fault = 0; ext.width = ext.height = 0; }
+    s_swap_no_pixels = ext.width == 0 || ext.height == 0;
     /* Minimized: the old swapchain is kept, so nothing waits for its frames or the queue. A
      * present to a minimized window comes back here every frame. */
     if (ext.width == 0 || ext.height == 0) return 0;
@@ -2341,6 +2348,7 @@ int sdl3vk_init(const char *title) {
         sdl3vk_hud_set_enabled(1);
     }
     touch_apply_setting();
+    focus_pause_apply_setting();
 
     sdl3vk_init_input_profile();
     pad_rescan(0);
@@ -2551,11 +2559,32 @@ static NkInputGate    s_gate;
 static uint32_t       s_raw_buttons;
 static uint8_t        s_raw_lx = 128, s_raw_ly = 128;
 static uint32_t       s_claim_saved_pulse, s_claim_saved_pad_pulse;
+static bool           s_claim_game_runs;   /* sdl3vk_claim_over_running_game */
 /* Mouse aiming (#1791): the movement since the last poll, kept as floats so a slow drag
  * that SDL reports in fractions of a count is not lost, and what carries between polls. */
 static float          s_mouse_fx, s_mouse_fy;
 static NkAimState     s_aim_state;
 static bool           s_mouse_captured;
+/* Pause in background (#5865, SR_PAUSE_IN_BACKGROUND). SDL reports a focus loss for a volume
+ * popup or a window that opens and closes too, so a loss counts only once it has lasted
+ * FOCUS_LEFT_NS and the focus is still in no window of this process. The wait starts when the poll
+ * sees the loss, not at the event's own time: after a dialog that blocked this thread the window
+ * gets its focus back a little later. Each loss asks once; the next needs the focus back first. */
+#define FOCUS_LEFT_NS 400000000ull
+typedef enum FocusPause {
+    FOCUS_PAUSE_IDLE = 0,   /* never had the focus, or this loss is dealt with */
+    FOCUS_PAUSE_HERE,       /* the window has the focus */
+    FOCUS_PAUSE_WAITING,    /* lost at s_focus_lost_ns; may still be a short loss */
+    FOCUS_PAUSE_ASKED       /* the pause was asked for; the player is still away */
+} FocusPause;
+static bool           s_focus_pause_on;
+static FocusPause     s_focus_pause;
+static uint64_t       s_focus_lost_ns;
+static uint64_t focus_clock_ns_default(void) { return SDL_GetTicksNS(); }
+static bool focus_is_ours_default(void) { return SDL_GetKeyboardFocus() != NULL; }
+/* Test seams: the clock, and whether a window of this process has the focus now. */
+static uint64_t     (*s_focus_clock_ns)(void) = focus_clock_ns_default;
+static bool         (*s_focus_is_ours)(void) = focus_is_ours_default;
 /* The mouse buttons the game has seen pressed (#1791), one bit per NK_HOST_KEY_MOUSE_* key:
  * set by a press the game had the input for, cleared by its release (wherever it went) and by
  * a focus loss, so a click made for a menu or the overlay is never held for the game, and no
@@ -2845,11 +2874,47 @@ static bool aim_poll(const NkAimConfig *cfg, uint8_t *lx, uint8_t *ly) {
 
 static void pause_request_latch(int request) {
     if (s_claim_sink) return;
-    /* Priority: the person's own request > pad-lost > background. */
+    /* Priority: the person's own request > pad-lost > background or focus-lost. */
     if (s_pause_request == SDL3VK_PAUSE_REQUEST_USER) return;
     if (s_pause_request == SDL3VK_PAUSE_REQUEST_PAD_LOST &&
-        request == SDL3VK_PAUSE_REQUEST_BACKGROUND) return;
+        (request == SDL3VK_PAUSE_REQUEST_BACKGROUND ||
+         request == SDL3VK_PAUSE_REQUEST_FOCUS_LOST)) return;
     s_pause_request = request;
+}
+
+/* Read when the window opens. Android pauses by itself when the app is left, and nobody leaves a
+ * window that is never shown. */
+static void focus_pause_apply_setting(void) {
+    const char *value = getenv("SR_PAUSE_IN_BACKGROUND");
+    s_focus_pause_on = value && value[0] && strcmp(value, "0") != 0 && !s_host_android &&
+                       !s_window_hidden;
+    s_focus_pause = FOCUS_PAUSE_IDLE;
+}
+
+static void focus_pause_event(Uint32 type) {
+    if (type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+        s_focus_pause = FOCUS_PAUSE_HERE;
+        if (s_pause_request == SDL3VK_PAUSE_REQUEST_FOCUS_LOST)
+            s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
+    } else if (s_claim_sink) {
+        s_focus_pause = FOCUS_PAUSE_IDLE;   /* the menu is open already */
+    } else if (s_focus_pause == FOCUS_PAUSE_HERE) {
+        s_focus_pause = FOCUS_PAUSE_WAITING;
+        s_focus_lost_ns = s_focus_clock_ns();
+    }
+}
+
+/* After a poll has read every event, so a loss and its return in one poll are a short loss
+ * however long the poll was away. */
+static void focus_pause_check(void) {
+    if (!s_focus_pause_on || s_focus_pause != FOCUS_PAUSE_WAITING ||
+        s_focus_clock_ns() - s_focus_lost_ns < FOCUS_LEFT_NS) return;
+    if (s_focus_is_ours()) {
+        s_focus_pause = FOCUS_PAUSE_HERE;
+        return;
+    }
+    s_focus_pause = FOCUS_PAUSE_ASKED;
+    pause_request_latch(SDL3VK_PAUSE_REQUEST_FOCUS_LOST);
 }
 
 /* The profile key of an SDL mouse button, or NK_HOST_KEY_NONE for a button with none. */
@@ -3405,7 +3470,9 @@ static void poll_input_on_this_stack(void *arg) {
             nk_touch_controls_init(&s_touch);
             dialog_finger_reset();
             s_mouse_held = 0;
+            focus_pause_event(ev.type);
             break;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED: focus_pause_event(ev.type); break;
         case SDL_EVENT_MOUSE_BUTTON_UP: {
             /* A release counts wherever the press went, so no click stays held. A tap or a pen
              * lifting is not a mouse button letting go. */
@@ -3527,6 +3594,7 @@ static void poll_input_on_this_stack(void *arg) {
         }
     }
     pump_end();
+    focus_pause_check();
 
     int key_count = 0;
     const bool *k = s_key_state_fn ? s_key_state_fn(&key_count) : SDL_GetKeyboardState(&key_count);
@@ -3549,7 +3617,7 @@ static void poll_input_on_this_stack(void *arg) {
     uint32_t b = sdl3vk_map_keyboard(key_prof, keys, NK_HOST_KEY_LIMIT);
     /* Tab held is fast forward (ace.h), unless the profile binds Tab to a PSP button or the
      * on-screen keyboard has the keys. */
-    ace_ff_hold(!s_app_background && !s_text_claim && SDL_SCANCODE_TAB < key_count && keys[SDL_SCANCODE_TAB] &&
+    ace_ff_hold(!s_app_background && !s_text_claim && !s_claim_game_runs && SDL_SCANCODE_TAB < key_count && keys[SDL_SCANCODE_TAB] &&
                             sdl3vk_map_key(key_prof, (int)SDL_SCANCODE_TAB) == 0u);
 
     uint8_t lx = 128, ly = 128;
@@ -3743,6 +3811,12 @@ int sdl3vk_take_pause_request(void) {
     return request;
 }
 
+void sdl3vk_retry_focus_pause(void) {
+    if (s_focus_pause != FOCUS_PAUSE_ASKED) return;
+    s_focus_pause = FOCUS_PAUSE_WAITING;
+    s_focus_lost_ns = s_focus_clock_ns();
+}
+
 int sdl3vk_app_backgrounded(void) { return s_app_background; }
 
 unsigned sdl3vk_take_away_periods(SrAwayPeriod *out, unsigned cap) {
@@ -3762,6 +3836,7 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
             s_button_pulse = 0;
             s_pad_pulse = 0;
             s_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
+            if (s_focus_pause == FOCUS_PAUSE_WAITING) s_focus_pause = FOCUS_PAUSE_IDLE;
         }
         s_claim_sink = sink;
         s_claim_user = user;
@@ -3774,6 +3849,7 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
     if (!s_claim_sink) return;
     s_claim_sink = NULL;
     s_claim_user = NULL;
+    s_claim_game_runs = false;
     nk_input_gate_release(&s_gate, s_raw_buttons, s_raw_lx, s_raw_ly);
     s_button_pulse = s_claim_saved_pulse & ~s_gate.hidden;
     s_pad_pulse = s_claim_saved_pad_pulse & ~s_gate.hidden;
@@ -3784,6 +3860,13 @@ void sdl3vk_set_input_claim(Sdl3VkInputSink sink, void *user) {
     nk_input_gate_apply(&s_gate, &held, &s_button_pulse, &lx, &ly);
     s_buttons = held;
     s_lx = lx; s_ly = ly;
+}
+
+void sdl3vk_claim_over_running_game(void) {
+    if (!s_claim_sink) return;
+    s_claim_game_runs = true;
+    s_claim_saved_pulse = 0;
+    s_claim_saved_pad_pulse = 0;
 }
 
 int sdl3vk_input_claimed(void) { return s_claim_sink != NULL; }
@@ -4649,7 +4732,8 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
     if (profile) {
         /* The graph ends inside the profile panel, above any slowdown notice. */
         draw_profile_hud(s_hud_ren, hud_w, PROFILE_HUD_H, game_fps, per_frame, vblank_hz);
-    } else {
+    } else if (with_hud) {
+        /* The performance HUD's own lines: a notice alone has its box to itself (#5934). */
         const float step = show_updates ? 16.0f : 20.0f;
         /* -1: no backend query registered, so the status is unknown. */
         int audio_active = s_audio_active_cb ? (s_audio_active_cb() ? 1 : 0) : -1;
@@ -4746,7 +4830,11 @@ static int draw_hud_overlay(VkCommandBuffer cmd, PresentFrame *f, VkImage dst_im
  * thread tells the system the thread's period and, once a present, how much CPU time it used since
  * the one before (CLOCK_THREAD_CPUTIME_ID, which leaves out its waits), so it can place the thread
  * on a larger core and raise the clock when it runs over the period (#4578: the game thread sat on
- * the two smallest cores). Its period follows the frame rate above. What was granted is said once. */
+ * the two smallest cores). Its period is the game's own, with Ace off too, once the game's work
+ * shows that it means its rate (ace_title_rate, ace_work_limit_present; #5939): a 30 FPS game has
+ * 33.4 ms for a picture. The frame rate request does not follow a title with Ace off, because such a title may present each picture twice, and what a
+ * display asked for 30 does with 60 presents has not been measured. What was granted, and a new
+ * period, is said once. */
 #ifdef SDL_PLATFORM_ANDROID
 #include <android/native_window.h>
 #include <dlfcn.h>
@@ -4769,8 +4857,8 @@ static struct {
     void *hint_session;               /* NULL until granted */
     AndroidHintTimeFn hint_update, hint_report;
     pid_t hint_tid;                   /* the thread the session covers; only it reports */
+    AceWorkLimit hint_limit;          /* the period, from the game's rate and its work */
     int64_t hint_target_ns;
-    int64_t hint_cpu_ns;              /* that thread's CPU time at the last report; 0 before one */
 } s_adr;
 
 static int64_t android_thread_cpu_ns(void) {
@@ -4839,17 +4927,21 @@ static void android_hint_open(int64_t target_ns) {
 }
 
 static void android_hint_frame(void) {
-    const int64_t target_ns = (int64_t)(1.0e9 / (double)android_title_rate_hz());
-    if (!s_adr.hint_tried) android_hint_open(target_ns);
-    if (!s_adr.hint_session || gettid() != s_adr.hint_tid) return;
-    if (target_ns != s_adr.hint_target_ns) {
-        s_adr.hint_target_ns = target_ns;
-        (void)s_adr.hint_update(s_adr.hint_session, target_ns);
+    const AceConfig *cfg = ace_effective();
+    AceWorkLimit *limit = &s_adr.hint_limit;
+    if (s_adr.hint_tried && (!s_adr.hint_session || gettid() != s_adr.hint_tid)) return;
+    const int64_t work_ns = ace_work_limit_present(limit, ace_title_rate(), cfg && cfg->smooth != ACE_SMOOTH_OFF,
+                                                   ace_title_pictures(), SDL_GetTicksNS(),
+                                                   android_thread_cpu_ns());
+    if (!s_adr.hint_tried) android_hint_open(limit->ns);
+    if (!s_adr.hint_session) return;
+    if (limit->ns != s_adr.hint_target_ns) {
+        s_adr.hint_target_ns = limit->ns;
+        (void)s_adr.hint_update(s_adr.hint_session, limit->ns);
+        fprintf(stderr, "sdl3vk: performance hint for the game thread: period %.2f ms\n",
+                (double)limit->ns / 1.0e6);
     }
-    const int64_t cpu = android_thread_cpu_ns();
-    if (s_adr.hint_cpu_ns > 0 && cpu > s_adr.hint_cpu_ns)
-        (void)s_adr.hint_report(s_adr.hint_session, cpu - s_adr.hint_cpu_ns);
-    if (cpu > 0) s_adr.hint_cpu_ns = cpu;
+    if (work_ns > 0) (void)s_adr.hint_report(s_adr.hint_session, work_ns);
 }
 
 static void present_android_requests(void) {
@@ -5651,8 +5743,11 @@ int sdl3vk_overlay_extent(int *w, int *h, int *rgba) {
     if (s_dev && !s_renderer_terminal) (void)apply_pending_resize();
     if (s_dev && !s_renderer_terminal && (s_app_background || s_surface_lost || !s_swap))
         (void)surface_ready();
+    /* A window that had no pixels when a rebuild was due gets its swapchain once it has (#5925). */
+    else if (s_dev && !s_renderer_terminal && s_swap_no_pixels)
+        (void)create_swapchain();
     if (s_renderer_terminal) return -1;
-    if (!s_dev || !s_swap || sdl3vk_window_minimized() ||
+    if (!s_dev || !s_swap || s_surface_lost || s_swap_no_pixels || sdl3vk_window_minimized() ||
         !s_swap_ext.width || !s_swap_ext.height || !overlay_format_order(s_swap_fmt, &order))
         return 0;
     if (w) *w = (int)s_swap_ext.width;
@@ -5738,6 +5833,66 @@ void sdl3vk_overlay_release(void) {
     s_ovl_layer_valid = 0;
 }
 
+/* A step of a pause overlay's upload or present failed: said in one line, and a lost device ends
+ * the renderer, so the pause ends too (gui_pause_frame, #5925). Always -1. */
+static int overlay_step_failed(const char *step, VkResult r) {
+    if (r == VK_ERROR_DEVICE_LOST) {
+        terminal_line("sdl3vk: pause overlay: %s found the graphics device lost; the renderer is "
+                      "terminal\n", step);
+        s_renderer_terminal = 1;
+    } else {
+        fprintf(stderr, "sdl3vk: pause overlay: %s failed: %d\n", step, (int)r);
+    }
+    return -1;
+}
+
+/* The swapchain a pause overlay's acquire or present (`presented`) found out of date. 2: compose
+ * again, now or, for a window with no pixels, once sdl3vk_overlay_extent says it has some
+ * (#5925); -1: it could not be rebuilt, which after a present ends the renderer. */
+static int overlay_rebuild_swapchain(int presented) {
+    if (create_swapchain()) return 2;
+    /* The rebuild found the surface lost: it is replaced here (#360). */
+    if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;
+    if (s_swap_no_pixels || sdl3vk_window_minimized()) return 2;
+    if (presented) {
+        s_renderer_terminal = 1;
+        fprintf(stderr, "sdl3vk: pause overlay: swapchain rebuild failed\n");
+    }
+    return -1;
+}
+
+/* An overlay upload's commands go into s_cmd between these two; both name a call that failed. */
+static int overlay_upload_begin(const VkCommandBufferBeginInfo *bi) {
+    VkResult r = vkResetCommandBuffer(s_cmd, 0);
+    if (r == VK_SUCCESS) r = vkBeginCommandBuffer(s_cmd, bi);
+    if (r == VK_SUCCESS) return 1;
+    (void)overlay_step_failed("starting the upload", r);
+    return 0;
+}
+
+static int overlay_upload_submit(void) {
+    VkResult r = vkEndCommandBuffer(s_cmd);
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &s_cmd;
+    if (r == VK_SUCCESS) r = vkResetFences(s_dev, 1, &s_fence);
+    if (r == VK_SUCCESS)
+        r = PSTEP_VK(PSTEP_OVERLAY_SUBMIT, vkQueueSubmit(s_queue, 1, &si, s_fence));
+    if (r != VK_SUCCESS) {
+        (void)overlay_step_failed("the upload", r);
+        return 0;
+    }
+    r = vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX);
+    if (r != VK_SUCCESS) {
+        /* The upload may still be running: s_cmd and s_fence cannot be reused (#1377). */
+        terminal_line("sdl3vk: pause overlay upload fence wait failed: %d; the renderer is "
+                      "terminal\n", (int)r);
+        s_renderer_terminal = 1;
+        return 0;
+    }
+    return 1;
+}
+
 static int overlay_ensure(uint32_t w, uint32_t h) {
     if (s_ovl_img && s_ovl_w == w && s_ovl_h == h && s_ovl_fmt == s_swap_fmt) return 1;
     sdl3vk_overlay_release();
@@ -5796,8 +5951,7 @@ static int overlay_upload(const void *px, int pitch) {
                    row);
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkResetCommandBuffer(s_cmd, 0) != VK_SUCCESS) return 0;
-    if (vkBeginCommandBuffer(s_cmd, &bi) != VK_SUCCESS) return 0;
+    if (!overlay_upload_begin(&bi)) return 0;
     barrier(s_cmd, s_ovl_img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             0, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -5809,18 +5963,7 @@ static int overlay_upload(const void *px, int pitch) {
     barrier(s_cmd, s_ovl_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-    if (vkEndCommandBuffer(s_cmd) != VK_SUCCESS) return 0;
-    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &s_cmd;
-    if (vkResetFences(s_dev, 1, &s_fence) != VK_SUCCESS) return 0;
-    if (vkQueueSubmit(s_queue, 1, &si, s_fence) != VK_SUCCESS) return 0;
-    if (vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-        /* The upload may still be running: s_cmd and s_fence cannot be reused (#1377). */
-        fprintf(stderr, "sdl3vk: pause overlay upload fence wait failed; the renderer is terminal\n");
-        s_renderer_terminal = 1;
-        return 0;
-    }
+    if (!overlay_upload_submit()) return 0;
     s_ovl_valid = 1;
     return 1;
 }
@@ -5878,11 +6021,7 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
     VkResult ar = PSTEP_VK(PSTEP_ACQUIRE, vkAcquireNextImageKHR(s_dev, s_swap, UINT64_MAX, f->sem_acq,
                                                                 VK_NULL_HANDLE, &idx));
     if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
-        if (!create_swapchain()) {
-            if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;   /* #360 */
-            if (!sdl3vk_window_minimized()) return -1;
-        }
-        return 2;
+        return overlay_rebuild_swapchain(0);
     }
     /* A lost surface acquired nothing and is replaced, as in present_common (#360). */
     if (ar == VK_ERROR_SURFACE_LOST_KHR) {
@@ -5893,8 +6032,7 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
      * reports it again and the swapchain is rebuilt there. A lost device is terminal; any
      * other failed acquire acquired nothing. */
     if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
-        if (ar == VK_ERROR_DEVICE_LOST) s_renderer_terminal = 1;
-        return -1;
+        return overlay_step_failed("the acquire", ar);
     }
     /* From here to the submit a failure leaves the image acquired and f->sem_acq to be
      * signalled, as in present_common: the renderer is terminal (#1377). */
@@ -5974,21 +6112,13 @@ int sdl3vk_present_overlay_scaled(const void *px, int pitch, int iw, int ih) {
     case PRESENT_OUT_OF_DATE:
         s_frame_cursor = (s_frame_cursor + 1) % PRESENT_FRAMES;
         if (disp == PRESENT_ENQUEUED_REBUILD && !swap_suboptimal_needs_rebuild()) return 1;
-        if (!create_swapchain()) {
-            /* The rebuild found the surface lost: it is replaced here (#360). */
-            if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;
-            if (!sdl3vk_window_minimized()) {
-                s_renderer_terminal = 1;
-                fprintf(stderr, "sdl3vk: pause overlay: swapchain rebuild failed\n");
-                return -1;
-            }
-        }
-        return 2;
+        return overlay_rebuild_swapchain(1);
     case PRESENT_NOT_ENQUEUED:
         /* The image is still acquired: recover the frame and rebuild the swapchain to hand it
          * back, as present_common does (#1377); a rebuild that found the surface lost leaves
          * that to the surface replacement (#360). */
-        if (!recover_unenqueued_present(f, idx) || (!create_swapchain() && !s_surface_lost))
+        if (!recover_unenqueued_present(f, idx) ||
+            (!create_swapchain() && !s_surface_lost && !s_swap_no_pixels))
             s_renderer_terminal = 1;
         fprintf(stderr, "sdl3vk: pause overlay present failed: %s\n", why ? why : "not enqueued");
         return -1;
@@ -6067,6 +6197,11 @@ static int overlay_create_view(VkImage img, VkFormat fmt, VkImageView *out_view)
     return vkCreateImageView(s_dev, &ivci, NULL, out_view) == VK_SUCCESS;
 }
 
+/* The embedded shaders that lay the menu over the frame are SPIR-V 1.3, which needs Vulkan 1.1. */
+int sdl3vk_overlay_layers_supported(void) {
+    return s_pdev_api_version >= VK_API_VERSION_1_1;
+}
+
 static int overlay_layers_ensure(uint32_t w, uint32_t h) {
     if (s_ovl_layer_comp_img && s_ovl_layer_w == w && s_ovl_layer_h == h &&
         s_ovl_layer_fmt == s_swap_fmt)
@@ -6074,7 +6209,8 @@ static int overlay_layers_ensure(uint32_t w, uint32_t h) {
     sdl3vk_overlay_release();
     int rgba = 0;
     if (!overlay_format_order(s_swap_fmt, &rgba)) goto fail;
-    if (s_pdev_api_version < VK_API_VERSION_1_1) {
+    if (pstep_skips(PSTEP_OVERLAY_LAYERS)) goto fail;
+    if (!sdl3vk_overlay_layers_supported()) {
         fprintf(stderr, "sdl3vk: pause overlay layers need Vulkan 1.1+ for embedded SPIR-V 1.3\n");
         goto fail;
     }
@@ -6339,8 +6475,7 @@ static int overlay_upload_layers(const void *base_px, int base_pitch,
 
     VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkResetCommandBuffer(s_cmd, 0) != VK_SUCCESS) return 0;
-    if (vkBeginCommandBuffer(s_cmd, &bi) != VK_SUCCESS) return 0;
+    if (!overlay_upload_begin(&bi)) return 0;
     VkBufferImageCopy bic = {0};
     bic.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     bic.imageSubresource.layerCount = 1;
@@ -6369,17 +6504,7 @@ static int overlay_upload_layers(const void *base_px, int base_pitch,
                 VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
     }
-    if (vkEndCommandBuffer(s_cmd) != VK_SUCCESS) return 0;
-    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &s_cmd;
-    if (vkResetFences(s_dev, 1, &s_fence) != VK_SUCCESS) return 0;
-    if (vkQueueSubmit(s_queue, 1, &si, s_fence) != VK_SUCCESS) return 0;
-    if (vkWaitForFences(s_dev, 1, &s_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
-        fprintf(stderr, "sdl3vk: pause overlay layer upload fence wait failed; the renderer is terminal\n");
-        s_renderer_terminal = 1;
-        return 0;
-    }
+    if (!overlay_upload_submit()) return 0;
     if (base_px) s_ovl_layer_base_valid = 1;
     if (menu_px) s_ovl_layer_menu_valid = 1;
     s_ovl_layer_composed = 0;
@@ -6457,19 +6582,14 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
     VkResult ar = PSTEP_VK(PSTEP_ACQUIRE, vkAcquireNextImageKHR(s_dev, s_swap, UINT64_MAX, f->sem_acq,
                                                                 VK_NULL_HANDLE, &idx));
     if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
-        if (!create_swapchain()) {
-            if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;
-            if (!sdl3vk_window_minimized()) return -1;
-        }
-        return 2;
+        return overlay_rebuild_swapchain(0);
     }
     if (ar == VK_ERROR_SURFACE_LOST_KHR) {
         s_surface_lost = 1;
         return surface_ready() > 0 ? 2 : -1;
     }
     if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
-        if (ar == VK_ERROR_DEVICE_LOST) s_renderer_terminal = 1;
-        return -1;
+        return overlay_step_failed("the acquire", ar);
     }
     const char *fail_why = NULL;
     const VkFence image_fence = present_image_claim(idx, f);
@@ -6549,17 +6669,10 @@ int sdl3vk_present_overlay_layers(const void *base_px, int base_pitch,
     case PRESENT_OUT_OF_DATE:
         s_frame_cursor = (s_frame_cursor + 1) % PRESENT_FRAMES;
         if (disp == PRESENT_ENQUEUED_REBUILD && !swap_suboptimal_needs_rebuild()) return 1;
-        if (!create_swapchain()) {
-            if (s_surface_lost) return surface_ready() > 0 ? 2 : -1;
-            if (!sdl3vk_window_minimized()) {
-                s_renderer_terminal = 1;
-                fprintf(stderr, "sdl3vk: pause overlay: swapchain rebuild failed\n");
-                return -1;
-            }
-        }
-        return 2;
+        return overlay_rebuild_swapchain(1);
     case PRESENT_NOT_ENQUEUED:
-        if (!recover_unenqueued_present(f, idx) || (!create_swapchain() && !s_surface_lost))
+        if (!recover_unenqueued_present(f, idx) ||
+            (!create_swapchain() && !s_surface_lost && !s_swap_no_pixels))
             s_renderer_terminal = 1;
         fprintf(stderr, "sdl3vk: pause overlay present failed: %s\n", why ? why : "not enqueued");
         return -1;
@@ -6703,6 +6816,7 @@ static void shutdown_on_this_stack(void *unused) {
         s_sdl_subsystems = 0;
     }
     s_renderer_terminal = 0;
+    s_swap_no_pixels = 0;
     s_terminal_reported = 0;
     s_terminal_lines = 0;
     s_swap_extent_zero_fault = 0;

@@ -28,7 +28,8 @@
  * tier=ace, and any other value refuses the line.
  * texscale (off, or the xBRZ factor 2 to 6) and smart2d (on or off) may be left out as well (10.10,
  * 11.3.3): a missing one, or texscale=off or smart2d=off, is off; neither needs tier=ace, and any
- * other value (texscale=1, texscale=7, smart2d=yes) refuses the line.
+ * other value (texscale=1, texscale=7, smart2d=yes) refuses the line. lines (smooth or off, 10.27,
+ * 11.3.14) may be left out too: a missing lines or lines=off is off, and lines=smooth needs tier=ace.
  *
  * Off is authentic: every Ace branch in the runtime sits behind g_ace_on, which stays 0, so the
  * Vulkan device, every sampler, the guest shaders, the presents and the observation counters
@@ -40,7 +41,7 @@
  * lie within one 16-bit depth step; with peak=limit, only the host's sound: the guest's SAS bytes
  * stay the PSP's; with glyphs=on at a render scale of 2 to 4, the pixels of small text sprites in
  * the frames the guest keeps; with texscale=2..6 or smart2d=on, the pixels of textured draws in
- * those frames), and
+ * those frames; with lines=smooth at a render scale above 1x, the pixels of sloped lines in them), and
  * the run says so ("ACE_MODE: on (...)" at start, an exit line, and the flight recorder's
  * runtime.enhancements block).
  *
@@ -86,6 +87,7 @@
 #define ACE_HAS_TEXSCALE 1      /* texscale=2..6: xBRZ copies of the textures a game draws (10.10, 11.3.3) */
 #define ACE_TEXSCALE_MAX 6      /* texscale's largest factor (tex_scale.h NK_TEX_SCALE_MAX) */
 #define ACE_HAS_SMART2D 1       /* smart2d=on: nearest sampling for 1:1 2D draws above 1x (10.10, 11.3.3) */
+#define ACE_HAS_LINES 1         /* lines=smooth: a sloped line is one strip above 1x (10.27, 11.3.14) */
 
 typedef enum { ACE_WIDE_OFF = 0, ACE_WIDE_FILL = 1 } AceWide;
 /* Widescreen Fill picture shape (#4966, contract 10.8): 0 adaptive (follow the window),
@@ -143,6 +145,8 @@ typedef struct {
     int smart2d;     /* smart2d=on: a textured draw that maps one texel to one pixel samples nearest at a
                         render scale above 1x (guest-visible, 10.10 and 11.3.3) */
     int wide_shape;  /* AceWideShape (#4966): 0 adaptive (follow the window), else 16:9, 21:9 or 32:9 */
+    int lines;       /* lines=smooth: a sloped line is one strip, one PSP pixel wide, at a render scale
+                        above 1x (guest-visible, 10.27 and 11.3.14) */
 } AceConfig;
 
 typedef enum {
@@ -168,6 +172,7 @@ typedef enum {
     ACE_FEATURE_SHADOW,
     ACE_FEATURE_TEXSCALE,
     ACE_FEATURE_SMART2D,
+    ACE_FEATURE_LINES,
     ACE_FEATURE_COUNT
 } AceFeature;
 
@@ -186,7 +191,7 @@ size_t ace_longest_line(char *out, size_t cap);
 /* Writes a line with every part on, from the parser's table alone, and returns its length (0
    when it does not fit or this build takes no such line): the longest line made one this build
    parses (smooth=match only where the build has it, tier=ace for the Ace-only keys), then each
-   key at the first of on, fill, x2, sinc, 16, 4 and ace the parser takes in its place. A run of
+   key at the first of on, fill, x2, sinc, 16, 4, ace and smooth the parser takes in its place. A run of
    it has the longest ace_feature_words there is, so the tests that size what a run shows turn a
    new part on with no edit. */
 size_t ace_every_part_line(char *out, size_t cap);
@@ -369,6 +374,10 @@ void ace_set_af_effective(int af, const char *reason);
  * less marks supersampling unavailable with `reason`. The request itself, after a lower factor (a
  * change of render scale, #3391), ends that record. Does nothing unless ssaa was asked for. */
 void ace_set_ssaa_effective(int factor, const char *reason);
+/* The render scale the renderer draws at, for lines=smooth, which smooths only above 1x
+ * (ENHANCEMENT_CONTRACT.md 10.27): at 1x the part is unavailable, above it on. The scale can change in
+ * a run (#3391), so this may be called again. Does nothing unless lines=smooth was asked for. */
+void ace_set_lines_scale(int render_scale);
 /* The active features in words, joined by " \xC2\xB7 " ("16x filtering \xC2\xB7 crisp keyboard"),
  * for the pause menu caption and the launch notice. Empty with Ace off. */
 size_t ace_feature_words(char *out, size_t cap);
@@ -522,6 +531,60 @@ typedef struct {
     uint64_t draws, flips, new_frames, windows, gpu_wait_ns;
 } AceCounters;
 void ace_counters(AceCounters *out);
+
+/* ---- the game's own rate in every mode, and the work limit from it (#5939) ------------------- */
+
+/* The display flipped to the buffer at `fb`, with Ace on or off. A flip to another buffer than the
+ * one before it is a new picture; the drawing is not watched, so a title that redraws one buffer
+ * and flips to it again counts no pictures here, and its rate stays unknown. Costs a comparison a
+ * flip and a sum over ACE_DET_WINDOW intervals a picture. */
+void ace_note_title_flip(uint32_t fb, uint32_t vcount);
+/* The class the game's new pictures come at: ace_flip's detector with Ace on, which sees the
+ * drawing too, else the flips above. And how many new pictures there were. */
+AceRate ace_title_rate(void);
+uint64_t ace_title_pictures(void);
+
+/* The work limit a presenter gives the system for one picture (Android's performance hint, #4578),
+ * and the work it reports against it. The limit is that of 59.94, or that of the rate the screen
+ * gets pictures at (ace_display_rate_hz) while that is slower and the work shows that the game
+ * means it. The rate alone does not: a 60 FPS game that needs 20 ms for a picture misses every
+ * second VBLANK and reads as 30 too, and with a longer limit nothing would tell the system that
+ * it is late. So:
+ *  - A longer limit needs ACE_WORK_LIMIT_PICTURES in a row at the class, most of them with less
+ *    work than the 59.94 limit: such a game could have shown more pictures, and did not. All the
+ *    work since the picture before counts, however often the title set its buffer meanwhile.
+ *  - It is dropped when that has not been seen again for ACE_WORK_LIMIT_HOLD_NS. With the longer
+ *    limit the system may slow the thread until the pictures no longer fit; under the short one
+ *    a game that means its rate then shows it again within a second or two, and one that has
+ *    since become a slow 60 FPS game does not.
+ *  - A faster class, or none, takes it away at once, and then a longer one waits for the same
+ *    time, so a game that goes back and forth does not send one change after another.
+ *  - STATIC says nothing about the game's rate, so a still picture leaves the limit alone.
+ * The work is the thread's own processor time. A 60 FPS game held back by something else, such as
+ * the GPU, still reads as one that means its rate. */
+#define ACE_WORK_LIMIT_HOLD_NS 30000000000ull
+#define ACE_WORK_LIMIT_PICTURES 32u
+typedef struct {
+    int64_t ns;              /* the limit in force; 0 before the first present */
+    int64_t cpu_ns;          /* the thread's processor time at the last present */
+    int64_t work_ns;         /* the work not reported yet */
+    int64_t picture_work_ns; /* all work since the last new picture, reported or not */
+    uint64_t pictures;       /* ace_title_pictures at the last present, */
+    uint64_t picture_ns;     /* and when it last changed */
+    AceRate judged;          /* the class the pictures below came at */
+    uint32_t seen, fitting;  /* pictures judged so far, and those within the 59.94 limit */
+    int means_it;            /* the last ACE_WORK_LIMIT_PICTURES fitted */
+    uint64_t means_it_ns;    /* when that was last so with the longer limit in force */
+    int held;                /* a faster class took a longer limit away, at held_ns */
+    uint64_t held_ns;
+} AceWorkLimit;
+/* One present at now_ns, after `pictures` new ones, with the thread's processor time at cpu_ns (0
+ * when it cannot be read). Sets l->ns and returns the work to report against it, or 0 for none: a
+ * title may hand the window the same picture again, so with a longer limit the work of such a
+ * present belongs to the next new picture. A picture that stands for longer than two limits is no
+ * longer being worked on: from then on each present counts for itself. */
+int64_t ace_work_limit_present(AceWorkLimit *l, AceRate rate, int smooth, uint64_t pictures,
+                               uint64_t now_ns, int64_t cpu_ns);
 
 /* ---- smooth motion: which frame each present shows ------------------------------------------- */
 

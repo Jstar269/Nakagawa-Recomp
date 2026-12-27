@@ -269,6 +269,17 @@ const char *nk_ui_input_chip_label(const NkUi *ui);
 #define NK_UI_DIALOG_PAD_BOTTOM 22.0f
 #define NK_UI_DIALOG_PAD_LEFT 28.0f
 #define NK_UI_DIALOG_GAP 14.0f /* between the card's blocks */
+/* In a card held to less than NK_UI_DIALOG_TIGHT_BELOW px, what a 960 x 544 window gives at a
+   200 % display scale, that spacing would take a third of the room from the words and the
+   buttons (#6056): it is tight there. nk_ui_dialog_space gives the spacing of a card held to
+   max_height px (0: no limit). */
+#define NK_UI_DIALOG_TIGHT_BELOW 260.0f
+typedef struct {
+    float top;    /* the padding above and below the card's content */
+    float bottom;
+    float gap;    /* between the card's blocks */
+} NkUiDialogSpace;
+NkUiDialogSpace nk_ui_dialog_space(float max_height);
 bool nk_ui_dialog_begin(NkUi *ui, NkUiId id, float width);
 /* The same card at most max_height px tall (0: no limit); content past that
    scrolls inside it, and a control that takes focus there scrolls into view. */
@@ -276,9 +287,10 @@ bool nk_ui_dialog_begin_scroll(NkUi *ui, NkUiId id, float width, float max_heigh
 /* A card whose foot stays in view (#4817): `body` holds what scrolls when the card is taller
    than max_height, and what follows nk_ui_dialog_foot, the card's buttons, keeps its whole
    height under it. The two look like one card (nk_ui_dialog_begin_scroll's) and need no last
-   layout, so the first frame is right. Call nk_ui_dialog_foot once and end two containers. */
+   layout, so the first frame is right. Call nk_ui_dialog_foot once, with the same max_height,
+   and end two containers. */
 bool nk_ui_dialog_begin_footed(NkUi *ui, NkUiId id, NkUiId body, float width, float max_height);
-bool nk_ui_dialog_foot(NkUi *ui, NkUiId id);
+bool nk_ui_dialog_foot(NkUi *ui, NkUiId id, float max_height);
 /* A 6 px progress track `width` px wide: fraction 0..1 fills it in accent; a
    negative fraction is indeterminate, a sweeping segment driven by phase_s
    (pass 0 under reduced motion to hold it still). */

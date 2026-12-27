@@ -103,12 +103,15 @@ typedef struct {
     const struct NkUiImage *host_toast_badge;
     int host_toast_unlock;
     float host_toast_alpha;
+    int *host_toast_shown;               /* optional output: 0 when a dialog leaves the message no room */
     /* The on-screen touch pad (#4211), in any mode, or NULL: every zone of
      * nk_touch_zones(&touch_pad->area), the table fingers are pressed by, drawn over the whole
      * window exactly where a finger presses it, translucent, a zone a finger holds brighter, the
      * face buttons' symbols, the D-pad's arrows, L, R, Select and Start named, and the stick's
-     * knob where the stick is. The presenter gives it (sdl3vk_touch_pad_view) only while
-     * fingers reach the game and no controller is open. */
+     * knob where the stick is. The notes, the readout and the warnings then stand beside the
+     * zones, not under them (#5939); when no place is free, over the picture's top middle. The
+     * presenter gives it (sdl3vk_touch_pad_view) only while fingers reach the game and no
+     * controller is open. */
     const NkTouchPadView *touch_pad;
 } AceUiFrame;
 
@@ -136,6 +139,12 @@ int ace_ui_frame_wants(const AceUiFrame *frame);
 int ace_ui_record(AceUi *ui, const AceUiTarget *target, const AceUiFrame *frame,
                   DialogUiReport *dialog, int *notice_drawn);
 
+/* Records a list laid out elsewhere for the image's size (the menu over a running game, #5853),
+ * drawn at `density` with this AceUi's text backend, over whatever the image already holds. An AceUi
+ * records one list or one frame per present, so the menu has one of its own. Returns 1 when it
+ * drew. */
+int ace_ui_record_list(AceUi *ui, const AceUiTarget *target, const NkUiDrawList *list, float density);
+
 /* The frame's viewport: its window at its display scale, with a smallest layout of
  * ACE_UI_MIN_LOGICAL_W x ACE_UI_MIN_LOGICAL_H, so in a small window (a 480 x 272 game window)
  * the keyboard is drawn smaller rather than cut off. */
@@ -145,6 +154,12 @@ void ace_ui_viewport(const AceUiFrame *frame, NkUiViewport *out);
 /* CPU only, for tests and for ace_ui_record: the frame's layout in an open nk_ui frame whose
  * viewport is ace_ui_viewport's. */
 void ace_ui_layout(NkUi *ui, const AceUiFrame *frame);
+/* The same with the notes' places beside the touch pad kept from the present before, while their
+ * texts, the window and the pad's area stay as they were. One AceUiNotes belongs to one NkUi. */
+typedef struct AceUiNotes AceUiNotes;
+AceUiNotes *ace_ui_notes_create(void);
+void ace_ui_notes_destroy(AceUiNotes *notes);
+void ace_ui_layout_kept(NkUi *ui, AceUiNotes *notes, const AceUiFrame *frame);
 /* The visible key caps of a completed layout, clipped to the target. */
 void ace_ui_keyboard_hits(OskHitMap *hits, const NkUiDrawList *list, int width, int height);
 
@@ -197,7 +212,7 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
 #define ACE_UI_ID_HOST_TOAST_ROW ACE_UI_ID(0x0F9u)
 #define ACE_UI_ID_HOST_TOAST ACE_UI_ID(0x0FAu)
 #define ACE_UI_ID_HOST_TOAST_HEAD ACE_UI_ID(0x0FBu)
-#define ACE_UI_ID_HOST_TOAST_TEXT ACE_UI_ID(0x0FCu)  /* + line, below ACE_UI_HOST_TOAST_LINES */
+#define ACE_UI_ID_HOST_TOAST_TEXT ACE_UI_ID(0x0FCu)  /* + line, below ACE_UI_HOST_TOAST_PAD_LINES */
 #define ACE_UI_ID_HOST_TOAST_EDGE ACE_UI_ID(0x0D0u)  /* the accent edge */
 #define ACE_UI_ID_HOST_TOAST_SLOT ACE_UI_ID(0x0D1u)  /* the icon slot */
 #define ACE_UI_ID_HOST_TOAST_ICON ACE_UI_ID(0x0D2u)  /* its badge picture or drawn glyph */
@@ -208,10 +223,15 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
 #define ACE_UI_HOST_TOAST_ICON 48.0f
 /* The render notice's words wrap to at most this many lines; more ends in an ellipsis. */
 #define ACE_UI_HOST_NOTICE_LINES 3
+#define ACE_UI_HOST_NOTICE_WIDTH 440.0f
 /* The toast's title or message, the same way: online play's refusal (ace.h) takes all three. With the
  * keyboard or the save list open it has two, so that they keep their room in a small window. */
 #define ACE_UI_HOST_TOAST_LINES 3
 #define ACE_UI_HOST_TOAST_LINES_SHORT 2
+/* The same beside the touch pad, where a note may have to be slimmer and so needs more lines. */
+#define ACE_UI_HOST_NOTICE_PAD_LINES 12
+#define ACE_UI_HOST_NOTICE_HINT_PAD_LINES 4
+#define ACE_UI_HOST_TOAST_PAD_LINES 4
 /* The launch notice's list wraps to at most this many lines: room for every part's words at the
  * smallest layout (ace-ui-selftest), and for the render notice under them. */
 #define ACE_UI_NOTICE_LINES 11
@@ -235,6 +255,9 @@ size_t ace_ui_touch_pad_shapes(const NkTouchPadView *view, NkUiShape *out, size_
 #define ACE_UI_ID_TOUCH_PAD ACE_UI_ID(0x600u)       /* the layer over the whole window */
 #define ACE_UI_ID_TOUCH_PAD_ART ACE_UI_ID(0x601u)   /* its shapes */
 #define ACE_UI_ID_TOUCH_PAD_LABEL ACE_UI_ID(0x610u) /* + 4 * zone: its layer, box and words */
+#define ACE_UI_ID_TOUCH_PAD_NOTE ACE_UI_ID(0x680u)  /* + note: the layer that places it beside the pad */
+#define ACE_UI_ID_HOST_NOTICE_MORE ACE_UI_ID(0x690u) /* + line, from ACE_UI_HOST_NOTICE_LINES on */
+#define ACE_UI_ID_HOST_NOTICE_HINT_MORE ACE_UI_ID(0x6A0u) /* + line, from the second on */
 /* At most this many of the message's lines show at once; a longer message scrolls. */
 #define ACE_UI_DIALOG_LINES 16
 /* The list shows at most this many rows at once (savelist_first_row_of picks the top one). In a

@@ -88,6 +88,8 @@ typedef struct {
     int fps_cap; /* -1 = PSP scanout pacing, 0 = uncapped host presentation */
     bool fullscreen;
     bool vsync;
+    bool pause_in_background; /* SR_PAUSE_IN_BACKGROUND: the pause menu opens when the player
+                                 goes to another window (#5865) */
     bool developer_mode;    /* exports SR_DEVELOPER_MODE=1: the runtime's developer HUD and pages (#314) */
     int reduce_motion;      /* NK_REDUCE_MOTION_*, exported as SR_REDUCE_MOTION for the overlay */
     int high_contrast_focus; /* NK_HIGH_CONTRAST_FOCUS_*, exported as SR_HIGH_CONTRAST_FOCUS */
@@ -483,6 +485,8 @@ bool nk_launch_runtime_reads_cheat_choices(const char *executable_path);
 /* The same for the picture shape on the SR_ACE line (wideshape=, #4966): a runtime built before it
  * refuses the whole line, so its game would run with no Enhanced option at all (#5727). */
 bool nk_launch_runtime_reads_wide_shape(const char *executable_path);
+/* The same for smooth lines (lines=, contract 11.3.14). */
+bool nk_launch_runtime_reads_smooth_lines(const char *executable_path);
 /* The cheat file a launch with cheats on reads for a title when the session names none:
  * <user_data_root>/cheats/<DISC>.ini, or cheats/cheat.db when the title has no file of its own
  * and a database is there. The path of the title's own file is given when neither exists.

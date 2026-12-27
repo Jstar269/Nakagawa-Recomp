@@ -147,9 +147,11 @@ bool nk_ui_ttf_add_font(NkUiTtf *ttf, int font, const char *path);
    needed (#4027): used as a font itself, or as a fallback when a text holds a character no
    face already read in its chain has. The text that needs it waits for the read, so it is
    measured, shaped and drawn with it from its first frame. The file must exist, be non-empty
-   and within the size limit now; a read that fails later is reported once (log and
-   nk_ui_ttf_last_error) and that font's characters draw as missing. For a large fallback few
-   texts need, such as the Japanese face. */
+   and within the size limit now. Until the font is read, a further call for the same id adds
+   another copy of it (at most four): the copies are tried in the order they were added, each one
+   that cannot be read is reported once (log and nk_ui_ttf_last_error), and when none can, that
+   font's characters draw as missing. For a large fallback few texts need, such as the Japanese
+   face. */
 bool nk_ui_ttf_add_font_deferred(NkUiTtf *ttf, int font, const char *path);
 
 /* The font file bytes read into memory so far: every nk_ui_ttf_add_font file, and each

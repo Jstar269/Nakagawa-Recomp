@@ -128,6 +128,116 @@ static bool key(SDL_Keycode code) {
     return changed;
 }
 
+/* The frame for a menu over a running game (#5853) is handed back, not drawn: it takes the keys and
+   gives the choice as a drawn one does, needs no renderer, and a closed host gives none. */
+static void test_a_built_frame_takes_input_without_a_renderer(void) {
+    const NkUiDrawList *list = NULL;
+    float density = 0.0f;
+    CHECK(nk_overlay_host_text(g_host) != NULL && nk_overlay_host_text(NULL) == NULL,
+          "build: the host's fonts");
+    CHECK(nk_overlay_host_build(g_host, 1280, 800, 1.0f, 1.0f, &g_model, &g_last, &density) == NULL,
+          "build: a closed host gives no frame");
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
+    g_model.running = true;
+    for (int i = 0; i < 2; ++i) {
+        list = nk_overlay_host_build(g_host, 1920, 1200, 1.5f, 1.5f, &g_model, &g_last, &density);
+    }
+    CHECK(list != NULL && list->ncmd > 0u && density == 1.5f && g_last.kind == NK_OVERLAY_ACT_NONE,
+          "build: a frame at the window's density");
+    CHECK(g_model.logical_width == 1280.0f && g_model.logical_height == 800.0f,
+          "build: laid out for the window's logical size");
+    CHECK(nk_overlay_host_build(g_host, 0, 800, 1.0f, 1.0f, &g_model, &g_last, &density) == NULL,
+          "build: no window, no frame");
+    CHECK(key(SDLK_ESCAPE), "build: esc");
+    list = nk_overlay_host_build(g_host, 1920, 1200, 1.5f, 1.5f, &g_model, &g_last, &density);
+    CHECK(list != NULL && g_last.kind == NK_OVERLAY_ACT_RESUME, "build: esc goes back to the game");
+    g_model.running = false;
+    nk_overlay_host_close(g_host);
+}
+
+static void set_test_env(const char *name, const char *value);
+
+static const NkUiDrawList *build_small(void) {
+    float density = 0.0f;
+    return nk_overlay_host_build(g_host, 960, 544, 2.0f, 2.0f, &g_model, &g_last, &density);
+}
+
+/* The words of control `id` are in `list` with no edge cutting them; `top` is where. */
+static bool drawn_whole(const NkUiDrawList *list, NkUiId id, int *top) {
+    for (uint32_t i = 0u; list != NULL && i < list->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &list->cmd[i];
+        if (cmd->element_id == id && cmd->kind == NK_UI_DRAW_TEXT) {
+            *top = cmd->bounds[1];
+            return memcmp(cmd->clip, cmd->bounds, sizeof(cmd->clip)) == 0;
+        }
+    }
+    return false;
+}
+
+/* Where control `id`'s edge and its focus ring lie in `list`, top and bottom. */
+static bool edges_of(const NkUiDrawList *list, NkUiId id, int out[2]) {
+    bool found = false;
+    for (uint32_t i = 0u; list != NULL && i < list->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &list->cmd[i];
+        if (cmd->element_id != id || cmd->kind != NK_UI_DRAW_BORDER) continue;
+        if (!found || cmd->bounds[1] < out[0]) out[0] = cmd->bounds[1];
+        if (!found || cmd->bounds[3] > out[1]) out[1] = cmd->bounds[3];
+        found = true;
+    }
+    return found;
+}
+
+/* 960 x 544 at 200 % (#6056): the first picture after Back already has the menu scrolled to the entry it
+   goes back to, where it stays, and the focus ring around it: with motion on, the ring glided there from its
+   place in a layout that was never shown. It was an empty card, scrolled past the menu's end. */
+static void test_the_first_picture_of_a_page_has_its_focus(void) {
+    const NkOverlayModel model = g_model;
+    static NkOverlayControls controls;
+    int first = -1;
+    int later = -2;
+    int ring[2] = {0, 0};
+    int ring_at_rest[2] = {1, 1};
+    set_test_env("SR_REDUCE_MOTION", "off");
+    nk_overlay_describe_controls(&controls, NULL, NK_UI_PAD_NEUTRAL);
+    g_model.controls = controls.rows;
+    g_model.control_count = controls.count;
+    nk_overlay_host_open(g_host, NK_OVERLAY_OPEN_USER, 0u);
+    CHECK(drawn_whole(build_small(), NK_OVERLAY_ID_RESUME, &first), "small: the menu opens on RESUME");
+    for (int i = 0; i < 2; ++i) {
+        CHECK(key(SDLK_DOWN), "small: down");
+        for (int frame = 0; frame < 3; ++frame) (void)build_small();
+    }
+    CHECK(key(SDLK_RETURN), "small: enter");
+    (void)build_small();
+    CHECK(nk_overlay_host_screen(g_host) == NK_OVERLAY_SCREEN_CONTROLS, "small: Controls opens");
+    CHECK(drawn_whole(build_small(), NK_OVERLAY_ID_CONTROLS_BACK, &first), "small: BACK is there at once");
+    for (int i = 0; i < 12; ++i) {
+        (void)key(SDLK_DOWN);
+        (void)build_small();
+    }
+    CHECK(key(SDLK_ESCAPE), "small: esc");
+    (void)build_small();
+    CHECK(nk_overlay_host_screen(g_host) == NK_OVERLAY_SCREEN_MENU, "small: back in the menu");
+    {
+        const NkUiDrawList *list = build_small();
+        CHECK(drawn_whole(list, NK_OVERLAY_ID_CONTROLS, &first),
+              "small: the first picture shows the entry in focus");
+        CHECK(edges_of(list, NK_OVERLAY_ID_CONTROLS, ring), "small: and its ring");
+    }
+    for (int frame = 0; frame < 20; ++frame) {   /* longer than the ring glides */
+        SDL_DelayNS(15000000u);
+        (void)build_small();
+    }
+    CHECK(edges_of(build_small(), NK_OVERLAY_ID_CONTROLS, ring_at_rest) &&
+              ring[0] == ring_at_rest[0] && ring[1] == ring_at_rest[1],
+          "small: the ring is around its entry at once");
+    CHECK(drawn_whole(build_small(), NK_OVERLAY_ID_CONTROLS, &later) && first == later,
+          "small: and shows it where it stays");
+    nk_overlay_host_close(g_host);
+    g_model = model;
+    set_test_env("SR_REDUCE_MOTION", NULL);
+}
+
 static void test_menu_to_settings_and_back(void) {
     size_t card_pixels = 0;
     int x, y;
@@ -680,8 +790,6 @@ static void test_a_replaced_remote_is_not_heard(void) {
    canvas the pages are laid out for exactly the window's logical size, on both sides of it.
    Failing-before: the canvas, its sides rounded, made the first 719.7 units high, so Settings
    took its compact layout (#4621 review). */
-static void set_test_env(const char *name, const char *value);
-
 typedef struct {
     int frame_x0, frame_y0, frame_x1, frame_y1;   /* the box the pages drew in, base excluded */
     double changed_ms;                            /* one changed menu frame: base, pages, flush */
@@ -1103,6 +1211,64 @@ static void test_unreadable_font_is_not_reported_missing(const char *root, int e
     CHECK(test_chdir(saved) == 0, "unreadable font: the working directory comes back");
 }
 
+/* #5934: the Japanese face is only noted at the start and read when a text first needs it. When
+   the first folder's copy cannot be opened by then, or holds no font, the second folder's copy
+   is read, and a Japanese title is the same as with nothing wrong. The first folder holds every
+   face; the working directory, the repository root here, is the second. Failing before: the
+   second copy was never tried, so the title had no glyphs. */
+static void test_second_japanese_font_is_used(const char *root) {
+    static const char title[] = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E";
+    static const char *const what[] = {"gone", "holds no font"};
+    const char *build = SR_SELFTEST_BUILD_ROOT;
+    char folder[1024];
+    char japanese[1200];
+    char error[256];
+    NkUiGlyph want[8];
+    int want_count = 0;
+    /* 0: the fonts as they are, for comparison; then the first copy gone, and one that is no
+       font. */
+    for (int c = 0; c < 3; ++c) {
+        NkOverlayFonts *fonts;
+        const NkUiTextBackend *text;
+        NkUiGlyph glyphs[8];
+        NkUiGlyphBitmap bitmap;
+        bool ready = snprintf(folder, sizeof(folder), "%s/overlay-host-second-font-%d", build, c) <
+                         (int)sizeof(folder) &&
+                     snprintf(japanese, sizeof(japanese), "%s/%s", folder,
+                              nk_ui_font_path(NK_UI_FONT_CJK)) < (int)sizeof(japanese);
+        int count;
+        for (int font = 0; font < NK_UI_FONT_COUNT && ready; ++font) {
+            ready = copy_font(root, folder, nk_ui_font_path(font));
+        }
+        CHECK(ready, "second font: the fonts are copied into the first folder");
+        if (!ready) return;
+        fonts = nk_overlay_fonts_create(folder, error, sizeof(error));
+        CHECK(fonts != NULL, "second font: the fonts open");
+        if (fonts == NULL) return;
+        if (c == 1) ready = SDL_RemovePath(japanese);
+        if (c == 2) ready = SDL_SaveFile(japanese, "not a font", 10u);
+        CHECK(ready, "second font: the first copy is spoiled after the start");
+        text = nk_overlay_fonts_text(fonts);
+        count = text->shape(text->user, NK_UI_FONT_BODY, 24, title, sizeof(title) - 1u, glyphs, 8);
+        if (c == 0) {
+            CHECK(count == 3 && glyphs[0].glyph != glyphs[1].glyph, "second font: the title's glyphs");
+            memcpy(want, glyphs, sizeof(want));
+            want_count = count;
+        } else {
+            bool same = count == want_count;
+            for (int i = 0; i < count && same; ++i) {
+                memset(&bitmap, 0, sizeof(bitmap));
+                same = glyphs[i].glyph == want[i].glyph && glyphs[i].x == want[i].x &&
+                       text->raster(text->user, NK_UI_FONT_BODY, 24, glyphs[i].glyph, &bitmap) &&
+                       bitmap.width > 0 && bitmap.height > 0;
+            }
+            CHECK(same, "second font: the title is drawn from the second folder's copy");
+            if (!same) fprintf(stderr, "  (the first copy is %s)\n", what[c - 1]);
+        }
+        nk_overlay_fonts_destroy(fonts);
+    }
+}
+
 /* Audit 2026-11-17 (F-2621b1f6): a release runtime never reads a UI font from its working
    folder, which a shortcut or file association may set to any folder; only a test build does,
    and SR_UI_TEST_NO_WORKING_FOLDER shows what a release build does. The working directory
@@ -1187,6 +1353,7 @@ int main(int argc, char **argv) {
     test_fonts_from_a_utf8_folder(root);
     test_unreadable_font_is_not_reported_missing(root, NK_UI_FONT_BODY);
     test_unreadable_font_is_not_reported_missing(root, NK_UI_FONT_CJK);
+    test_second_japanese_font_is_used(root);
     test_one_font_set_per_process(root);
     g_host = nk_overlay_host_create(root, error, sizeof(error));
     if (g_host == NULL) {
@@ -1205,12 +1372,14 @@ int main(int argc, char **argv) {
     memset(&g_model, 0, sizeof(g_model));
     g_model.title_name = "Overlay Host Fixture";
     g_model.disc_id = "TEST00001";
+    test_the_first_picture_of_a_page_has_its_focus();
     test_menu_to_settings_and_back();
     test_f1_resumes_and_queue_is_dropped();
     test_render_device_reset_drops_the_textures();
     test_a_stick_held_at_close_scrolls_no_later_pause();
     CHECK(canvas_make(&g_canvas, 1280, 800), "stick: the usual window again");
     test_high_contrast_focus();
+    test_a_built_frame_takes_input_without_a_renderer();
     test_pad_lost_and_resize();
     test_prompts_follow_the_pad_in_use();
     test_pad_lost_hears_the_pads_the_game_opens();

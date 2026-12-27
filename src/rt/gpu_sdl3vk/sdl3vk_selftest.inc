@@ -935,8 +935,194 @@ static void pause_test_allow_pad(SDL_JoystickID id) {
         s_pad_filter_ids[s_pad_filter_count++] = id;
 }
 
+/* A keyboard whose only key is Tab (the menu over a running game, #5853). */
+static bool s_running_claim_test_tab;
+static const bool *running_claim_test_keys(int *count) {
+    static bool keys[SDL_SCANCODE_COUNT];
+    keys[SDL_SCANCODE_TAB] = s_running_claim_test_tab;
+    *count = SDL_SCANCODE_COUNT;
+    return keys;
+}
+
 #define PAUSE_CHECK(cond, ...) do { if (!(cond)) { \
     fprintf(stderr, "pause_input_selftest: " __VA_ARGS__); fputc('\n', stderr); ok = 0; } } while (0)
+
+/* Pause in background (#5865), with made-up focus events, a clock the test moves and a stand-in
+ * for the focus SDL reports now. */
+static uint64_t s_focus_test_now;
+static bool s_focus_test_ours;
+static uint64_t focus_test_clock(void) { return s_focus_test_now; }
+static bool focus_test_ours(void) { return s_focus_test_ours; }
+
+static void focus_test_push(Uint32 type) {
+    SDL_Event ev;
+    SDL_zero(ev);
+    ev.type = type;
+    SDL_PushEvent(&ev);
+}
+
+/* One poll `ms` after the last one; returns the pause request it left. */
+static int focus_test_poll(unsigned ms) {
+    s_focus_test_now += ms * 1000000ull;
+    (void)pause_test_sample();
+    return sdl3vk_take_pause_request();
+}
+
+/* The window gets the focus and loses it, one poll each. */
+static void focus_test_leave(void) {
+    focus_test_push(SDL_EVENT_WINDOW_FOCUS_GAINED);
+    (void)focus_test_poll(16);
+    focus_test_push(SDL_EVENT_WINDOW_FOCUS_LOST);
+    (void)focus_test_poll(16);
+}
+
+static void focus_test_setting(const char *value) {
+    profile_test_setenv("SR_PAUSE_IN_BACKGROUND", value);
+    focus_pause_apply_setting();
+}
+
+static int pause_focus_test(SDL_Joystick *joy, uint32_t cross) {
+    enum { NONE = SDL3VK_PAUSE_REQUEST_NONE, LEFT = SDL3VK_PAUSE_REQUEST_FOCUS_LOST };
+    const int hidden = s_window_hidden, android = s_host_android;
+    const Uint32 lost = SDL_EVENT_WINDOW_FOCUS_LOST, gained = SDL_EVENT_WINDOW_FOCUS_GAINED;
+    PauseTestSink sink = {0};
+    int ok = 1;
+    s_focus_clock_ns = focus_test_clock;
+    s_focus_is_ours = focus_test_ours;
+    s_focus_test_ours = false;
+    s_window_hidden = 0;
+    s_host_android = 0;
+
+    /* Off: unset, empty and 0. A held click and the aim are let go either way. */
+    const char *const off[] = {NULL, "", "0"};
+    for (size_t i = 0; i < sizeof(off) / sizeof(off[0]); i++) {
+        focus_test_setting(off[i]);
+        focus_test_leave();
+        PAUSE_CHECK(focus_test_poll(5000) == NONE, "the setting is off (%zu), yet a loss asked", i);
+    }
+    /* A hidden window and Android never ask. */
+    s_window_hidden = 1;
+    focus_test_setting("1");
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "a hidden window asked for the pause");
+    s_window_hidden = 0;
+    s_host_android = 1;
+    focus_test_setting("1");
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "Android asked for the pause");
+    s_host_android = 0;
+
+    /* A window that never had the focus: its loss is not the player leaving. */
+    focus_test_setting("1");
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "a game that never had the focus asked");
+    focus_test_push(lost);
+    PAUSE_CHECK(focus_test_poll(16) == NONE && focus_test_poll(5000) == NONE,
+                "a loss without a focus before it asked");
+
+    /* Longer than the moment: asked once, at the moment's end and not before. */
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(383) == NONE, "the pause was asked for before the moment was over");
+    PAUSE_CHECK(focus_test_poll(17) == LEFT, "a loss that lasted did not ask for the pause");
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "one loss asked twice");
+    focus_test_push(lost);
+    PAUSE_CHECK(focus_test_poll(16) == NONE && focus_test_poll(5000) == NONE,
+                "a second loss event of the same absence asked again");
+    /* Back and away again: a new loss, a new request. */
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(400) == LEFT, "the second loss did not ask");
+
+    /* Back within the moment, also when one late poll sees both. */
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(200) == NONE, "asked after half the moment");
+    focus_test_push(gained);
+    PAUSE_CHECK(focus_test_poll(250) == NONE && focus_test_poll(5000) == NONE, "a short loss asked");
+    focus_test_push(lost);
+    focus_test_push(gained);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE && focus_test_poll(5000) == NONE,
+                "a loss and its return in one late poll asked");
+    /* A dialog that blocked the thread: the return comes a little after the poll that saw the loss. */
+    focus_test_push(lost);
+    PAUSE_CHECK(focus_test_poll(60000) == NONE, "the wait began before the poll that saw the loss");
+    focus_test_push(gained);
+    PAUSE_CHECK(focus_test_poll(100) == NONE && focus_test_poll(5000) == NONE,
+                "the return after a blocking dialog did not cancel the request");
+    /* The focus is in a window of this process: nobody left. */
+    focus_test_leave();
+    s_focus_test_ours = true;
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "the game's own window counted as another one");
+    s_focus_test_ours = false;
+
+    /* A request not taken yet ends with the return; the player's own stays and wins. */
+    focus_test_leave();
+    s_focus_test_now += 400000000ull;
+    (void)pause_test_sample();
+    focus_test_push(gained);
+    PAUSE_CHECK(focus_test_poll(16) == NONE, "a request outlived the return");
+    focus_test_leave();
+    pause_test_key(SDLK_F1, false);
+    PAUSE_CHECK(focus_test_poll(400) == SDL3VK_PAUSE_REQUEST_USER, "the loss replaced the player's own request");
+    focus_test_leave();
+    pause_request_latch(SDL3VK_PAUSE_REQUEST_PAD_LOST);
+    PAUSE_CHECK(focus_test_poll(400) == SDL3VK_PAUSE_REQUEST_PAD_LOST, "the loss replaced the lost controller's request");
+
+    /* A refused request is asked again while the player is away, and not once they are back. */
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(400) == LEFT, "the loss before the retry did not ask");
+    sdl3vk_retry_focus_pause();
+    PAUSE_CHECK(focus_test_poll(200) == NONE && focus_test_poll(200) == LEFT, "the retry did not wait a moment and ask");
+    focus_test_push(gained);
+    (void)focus_test_poll(16);
+    sdl3vk_retry_focus_pause();
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "a retry after the return asked");
+
+    /* The menu is open: leaving asks for nothing, nor does resuming while still away. */
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    focus_test_push(lost);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "leaving with the menu open asked");
+    sdl3vk_set_input_claim(NULL, NULL);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "resuming away from the window asked");
+    /* The menu opens within the moment after the loss. */
+    focus_test_leave();
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    PAUSE_CHECK(focus_test_poll(100) == NONE, "a menu opened after the loss was asked for again");
+    sdl3vk_set_input_claim(NULL, NULL);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "the loss before the menu asked after it");
+
+    /* An accepted request is asked again as well, until the menu it opened ends that. */
+    focus_test_leave();
+    PAUSE_CHECK(focus_test_poll(400) == LEFT, "the loss before the menu did not ask");
+    sdl3vk_retry_focus_pause();
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "an open menu was asked for again");
+    sdl3vk_set_input_claim(NULL, NULL);
+    PAUSE_CHECK(focus_test_poll(5000) == NONE, "the retry before the menu asked after it");
+
+    /* What is held: a click is let go at the loss with the setting on and off, and a gamepad
+     * button, which SDL still reports, stays the game's until the menu opens. */
+    for (int on = 0; on < 2; on++) {
+        focus_test_setting(on ? "1" : "0");
+        focus_test_push(gained);
+        (void)focus_test_poll(16);
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        (void)focus_test_poll(16);
+        s_mouse_held = 1u;
+        focus_test_push(lost);
+        (void)focus_test_poll(16);
+        PAUSE_CHECK(s_mouse_held == 0 && (sdl3vk_buttons() & cross),
+                    "a loss changed what is held (setting %d)", on);
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        (void)focus_test_poll(16);
+    }
+
+    s_window_hidden = hidden;
+    s_host_android = android;
+    focus_test_setting(NULL);
+    s_focus_clock_ns = focus_clock_ns_default;
+    s_focus_is_ours = focus_is_ours_default;
+    s_pause_request = NONE;
+    (void)sdl3vk_take_pad_pulses();
+    return ok;
+}
 
 int sdl3vk_pause_input_selftest(void) {
     int ok = 1;
@@ -1177,6 +1363,53 @@ int sdl3vk_pause_input_selftest(void) {
     SDL_SetJoystickVirtualAxis(joy, SDL_GAMEPAD_AXIS_LEFTX, 0);
     (void)pause_test_sample();
     (void)sdl3vk_take_pad_pulses();
+
+    /* The claim of a menu over a running game (#5853). A Square tap waiting for the game as
+     * the menu opens is gone, not delivered as it closes; what is held then, and what is
+     * pressed in the menu and still held at its end, stays hidden until it is let go; Tab in the
+     * menu is not fast forward, and is again once the menu is closed. */
+    const uint32_t square = gamepad_button(SDL_GAMEPAD_BUTTON_WEST);
+    sink = (PauseTestSink){0};
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, true);
+    PAUSE_CHECK(pause_test_sample() & cross, "cross is not held before the running game's menu");
+    s_button_pulse |= square;
+    s_pad_pulse |= square;
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    sdl3vk_claim_over_running_game();
+    PAUSE_CHECK(sdl3vk_buttons() == 0, "a held button shows through the running game's menu");
+    s_running_claim_test_tab = true;
+    s_key_state_fn = running_claim_test_keys;
+    for (int i = 0; i < 3; i++) {
+        SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, i != 1);
+        PAUSE_CHECK(pause_test_sample() == 0 && sdl3vk_take_pad_pulses() == 0,
+                    "the running game saw a button of the menu (sample %d)", i);
+        PAUSE_CHECK(!ace_ff_requested(), "Tab held in the menu asked for fast forward");
+    }
+    sdl3vk_set_input_claim(NULL, NULL);
+    PAUSE_CHECK(sdl3vk_buttons() == 0 && sdl3vk_take_pad_pulses() == 0,
+                "a tap from before the menu reached the game as it closed");
+    PAUSE_CHECK(pause_test_sample() == 0, "a button held in the menu became a press");
+    PAUSE_CHECK(ace_ff_requested(), "Tab does nothing after the menu closed");
+    s_running_claim_test_tab = false;
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_SOUTH, false);
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, false);
+    (void)pause_test_sample();
+    s_key_state_fn = NULL;
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, true);
+    PAUSE_CHECK(pause_test_sample() & circle, "circle pressed after the menu is not seen");
+    SDL_SetJoystickVirtualButton(joy, SDL_GAMEPAD_BUTTON_EAST, false);
+    (void)pause_test_sample();
+    (void)sdl3vk_take_pad_pulses();
+    /* The next claim, a pause's, keeps the game's waiting press for it again. */
+    s_button_pulse |= circle;
+    sdl3vk_set_input_claim(pause_test_sink, &sink);
+    (void)pause_test_sample();
+    sdl3vk_set_input_claim(NULL, NULL);
+    PAUSE_CHECK(sdl3vk_buttons() == circle, "a pause dropped a press the game had not sampled");
+    (void)pause_test_sample();
+    (void)sdl3vk_take_pad_pulses();
+
+    PAUSE_CHECK(pause_focus_test(joy, cross), "the focus cases failed");
 
     /* Losing the open pad asks for the pause, and a pad still connected takes over: it was
      * passed by when it arrived, since one was open then. */
@@ -5046,6 +5279,61 @@ static int sdl3vk_surface_selftest(void) {
         cases++;
     }
 
+    /* (u) The graphics device is lost as the pause overlay uploads its picture, in layers or as
+     * one image (#5925): the present fails, the renderer is terminal with one line naming it, and
+     * the extent query says so, so the pause ends. Failing before: no line and no terminal
+     * renderer, and the pause tried again with every picture. An upload that fails with the
+     * device still there fails that present alone. */
+    for (int c = 0; ok && c < 4; c++) {
+        const int layers = c & 1, lost_device = c < 2;
+        if (!sdl3vk_init("Nakagawa GPU surface selftest")) {
+            fprintf(stderr, "surface: init before the overlay upload case %d failed\n", c);
+            ok = 0;
+            break;
+        }
+        const int verr0 = sdl3vk_validation_error_count();
+        const int warm = surface_test_warm(px);
+        int ow = 0, oh = 0, orgba = 0, shown = 0, failed = 0, used = 0, after = 0, next = 0;
+        uint32_t *opx = NULL;
+        if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 &&
+            (opx = (uint32_t *)calloc((size_t)ow * (size_t)oh, 4u)) != NULL) {
+            for (int step = 0; step < 3; step++) {
+                s_pstep_fault = step == 1 ? PSTEP_OVERLAY_SUBMIT : PSTEP_NONE;
+                s_pstep_fault_result = lost_device ? VK_ERROR_DEVICE_LOST
+                                                   : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                const int r = layers ? sdl3vk_present_overlay_layers(opx, ow * 4, opx, ow * 4, ow, oh)
+                                     : sdl3vk_present_overlay(opx, ow * 4);
+                if (step == 0) shown = r;
+                if (step == 1) {
+                    failed = r;
+                    used = s_pstep_fault == PSTEP_NONE;
+                    after = sdl3vk_overlay_extent(&ow, &oh, &orgba);
+                }
+                if (step == 2) next = r;
+            }
+            s_pstep_fault = PSTEP_NONE;
+        }
+        free(opx);
+        const int terminal = sdl3vk_renderer_terminal();
+        const unsigned lines = s_terminal_lines;
+        sdl3vk_overlay_release();
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        sdl3vk_shutdown();
+        const int live = lifecycle_live_objects();
+        if (!warm || shown != 1 || failed != -1 || !used || after != (lost_device ? -1 : 1) ||
+            next != (lost_device ? -1 : 1) || terminal != lost_device ||
+            lines != (lost_device ? 1u : 0u) || verrors != 0 || live != 0) {
+            fprintf(stderr, "surface: pause overlay upload %s, %s: warm=%d shown=%d (want 1) "
+                            "failed=%d (want -1) fault used=%d extent=%d next=%d terminal=%d "
+                            "(want %d) in %u line(s), %d validation error(s), %d object(s) alive\n",
+                    layers ? "in layers" : "as one image",
+                    lost_device ? "device lost" : "out of memory", warm, shown, failed, used, after,
+                    next, terminal, lost_device, lines, verrors, live);
+            ok = 0;
+        }
+        cases++;
+    }
+
     /* (w) The frame-rate request's window (#5089): the window the live surface was made from,
      * never the one SDL holds now. SDL changing its window leaves the request on the surface's
      * window, which that surface keeps alive; a replacement surface records its own; a window that
@@ -5191,6 +5479,33 @@ static int cap_test_update_unit(void) {
         if (cap_test_update_ink(HUD_W - 10, HUD_W - 4, 90) != unit) return 0;
     }
     return 1;
+}
+
+/* The box last drawn holds the slowed-logic notice and nothing else (#5934): the same pixels as
+ * its background, border and words drawn here alone. */
+static int cap_test_notice_alone(unsigned rate) {
+    char words[64];
+    const SDL_FRect box = { 0, 0, HUD_W, LOGIC_NOTICE_H };
+    if (!s_hud_surf || s_hud_surf->w != HUD_W || s_hud_surf->h != LOGIC_NOTICE_H) return 0;
+    SDL_Surface *want = SDL_CreateSurface(HUD_W, LOGIC_NOTICE_H, s_hud_surf->format);
+    SDL_Renderer *ren = want ? SDL_CreateSoftwareRenderer(want) : NULL;
+    int same = ren != NULL;
+    if (ren) {
+        SDL_SetRenderDrawColor(ren, 20, 24, 32, 230);
+        SDL_RenderFillRect(ren, &box);
+        SDL_SetRenderDrawColor(ren, 70, 90, 130, 255);
+        SDL_RenderRect(ren, &box);
+        SDL_SetRenderDrawColor(ren, 255, 90, 80, 255);
+        SDL_RenderDebugText(ren, 12, 6, sdl3vk_logic_notice_text(words, sizeof(words), rate));
+        SDL_RenderPresent(ren);
+        for (int y = 0; same && y < LOGIC_NOTICE_H; y++)
+            same = memcmp((const uint8_t *)want->pixels + y * want->pitch,
+                          (const uint8_t *)s_hud_surf->pixels + y * s_hud_surf->pitch,
+                          HUD_W * 4u) == 0;
+        SDL_DestroyRenderer(ren);
+    }
+    if (want) SDL_DestroySurface(want);
+    return same;
 }
 
 /* The slowed-logic notice's route: a pass that records nothing, answers `s_test_logic_drew`, and
@@ -6290,6 +6605,80 @@ static int sdl3vk_capture_selftest_body(void) {
         }
     }
 
+    /* ---- the pause without its layers, and in a window with no pixels (#5925) -----------
+     * Layers that cannot be made fail their present and nothing else: the same picture as one
+     * image is shown next. A Vulkan 1.0 device is known to have none before one is tried. A
+     * window dragged to no height when a rebuild is due ends nothing: the extent query says 0
+     * until it has pixels, then the swapchain is new. Failing before: the renderer was terminal
+     * after a present, and each present in between came back as a failure. */
+    {
+        int ow = 0, oh = 0, orgba = 0, layers = -9, terminal = 0, one = -9;
+        const int verr0 = sdl3vk_validation_error_count();
+        uint32_t *opx = NULL;
+        if (sdl3vk_overlay_extent(&ow, &oh, &orgba) > 0 &&
+            (opx = (uint32_t *)calloc((size_t)ow * (size_t)oh, 4u)) != NULL) {
+            s_pstep_fault = PSTEP_OVERLAY_LAYERS;
+            s_pstep_fault_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            layers = sdl3vk_present_overlay_layers(opx, ow * 4, opx, ow * 4, ow, oh);
+            s_pstep_fault = PSTEP_NONE;
+            terminal = sdl3vk_renderer_terminal();
+            one = sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+        }
+        const uint32_t saved_api = s_pdev_api_version;
+        const int with_layers = sdl3vk_overlay_layers_supported();
+        s_pdev_api_version = VK_API_VERSION_1_0;
+        const int without = sdl3vk_overlay_layers_supported();
+        s_pdev_api_version = saved_api;
+        if (layers != -1 || terminal || one != 1 || !with_layers || without) {
+            fprintf(stderr, "pause fallback: layers that cannot be made present=%d (want -1) "
+                            "terminal=%d (want 0), then one image=%d (want 1); layers offered=%d "
+                            "(want 1), on Vulkan 1.0=%d (want 0)\n", layers, terminal, one,
+                    with_layers, without);
+            ok = 0;
+        }
+        static const struct { int step; VkResult result; } due[] = {
+            { PSTEP_ACQUIRE, VK_ERROR_OUT_OF_DATE_KHR }, { PSTEP_PRESENT, VK_ERROR_OUT_OF_DATE_KHR },
+            { PSTEP_PRESENT, VK_SUBOPTIMAL_KHR }, { PSTEP_PRESENT, VK_ERROR_OUT_OF_HOST_MEMORY },
+        };
+        for (size_t c = 0; opx && c < 2u * (sizeof due / sizeof due[0]); c++) {
+            const size_t d = c / 2u;
+            const int in_layers = (int)(c & 1u);
+            const uint64_t gen = sdl3vk_swapchain_generation();
+            s_swap_rotated_by_compositor = 0;   /* a suboptimal present always asks for a rebuild */
+            s_pstep_fault = due[d].step;
+            s_pstep_fault_result = due[d].result;
+            s_swap_extent_zero_fault = 1;
+            const int r = in_layers ? sdl3vk_present_overlay_layers(opx, ow * 4, opx, ow * 4, ow, oh)
+                                    : sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+            s_pstep_fault = PSTEP_NONE;
+            const int reached = s_swap_extent_zero_fault == 0;
+            const int ended = sdl3vk_renderer_terminal();
+            s_swap_extent_zero_fault = 1;
+            const int none = sdl3vk_overlay_extent(&ow, &oh, &orgba);
+            const int back = sdl3vk_overlay_extent(&ow, &oh, &orgba);
+            const int made = sdl3vk_swapchain_generation() == gen + 1u;
+            const int again = sdl3vk_present_overlay_scaled(opx, ow * 4, ow, oh);
+            const int want = due[d].result == VK_ERROR_OUT_OF_HOST_MEMORY ? -1 : 2;
+            if (r != want || !reached || ended || none != 0 || back != 1 || !made || again != 1) {
+                fprintf(stderr, "pause overlay %s, a window with no pixels (step %d, result %d): "
+                                "present=%d (want %d) rebuild tried=%d terminal=%d (want 0) "
+                                "extent=%d (want 0), with pixels again=%d (want 1) rebuilt=%d "
+                                "present=%d (want 1)\n", in_layers ? "in layers" : "as one image",
+                        due[d].step, (int)due[d].result, r, want, reached, ended, none, back, made,
+                        again);
+                ok = 0;
+                break;
+            }
+        }
+        free(opx);
+        sdl3vk_overlay_release();
+        const int verrors = sdl3vk_validation_error_count() - verr0;
+        if (!opx || verrors != 0) {
+            fprintf(stderr, "pause fallback: ran=%d, %d validation error(s)\n", opx != NULL, verrors);
+            ok = 0;
+        }
+    }
+
     /* ---- filter selection policy (issue #68) --------------------------------------- */
     /* Exact integer scaling must select VK_FILTER_NEAREST */
     if (sdl3vk_present_filter(480, 272, 960, 544) != VK_FILTER_NEAREST) {
@@ -6659,6 +7048,11 @@ static int sdl3vk_capture_selftest_body(void) {
                 fprintf(stderr, "logic notice: %s: %u box copies (want %u), last %dx%d (want %dx%d)\n",
                         cases[c].what, s_hud_last.copies - before, cases[c].copies, s_hud_last.w,
                         s_hud_last.h, HUD_W, want_h);
+                ok = 0;
+            }
+            if (cases[c].copies && !cases[c].hud && !cap_test_notice_alone(52u)) {
+                fprintf(stderr, "logic notice: %s: other text is drawn into the notice's box\n",
+                        cases[c].what);
                 ok = 0;
             }
             if (cases[c].pass && (s_test_logic_calls != calls + 1 || s_test_logic_asked != cases[c].asked ||

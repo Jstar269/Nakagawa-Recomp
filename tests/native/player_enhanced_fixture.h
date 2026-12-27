@@ -62,6 +62,8 @@ static const EnhancedPartFixture k_enhanced_parts[] = {
      "it too."},
     {"Picture shape", "Adaptive", "Sets how wide the extra view gets. Adaptive follows your window."},
     {NK_UI_STR(ADAPTER_FAST_FORWARD_SPEED), "3x", NK_UI_STR(ADAPTER_FAST_FORWARD_DESCRIPTION)},
+    {"Smooth lines", "Off",
+     "Ace only. Above 1x, slanted lines are drawn without steps. Save pictures show it too."},
 };
 typedef char player_enhanced_fixture_matches_parts[
     sizeof(k_enhanced_parts) / sizeof(k_enhanced_parts[0]) == PLAYER_PART_COUNT ? 1 : -1];

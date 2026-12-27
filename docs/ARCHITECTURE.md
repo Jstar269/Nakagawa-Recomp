@@ -1346,6 +1346,15 @@ Clock ownership:
   is not PSP suspend and raises no power callback. Losing focus or minimizing the window does
   not pause the guest.
 
+  In a room of Online play or Local play (`sr_net_in_room`, `src/rt/hle_network.c`) the player's request and a
+  lost controller do not pause ([#5853](https://github.com/Jstar269/nakagawa-recomp/issues/5853)). The scheduler
+  asks the host (`SrPauseHost.game_goes_on`) and opens the menu over the running guest (`menu_open`); no clock
+  anchor, slice, sound or guest state changes. `src/rt/gui.c` lays the pages out after each window pump
+  (`menu_frame`), and a present only records the finished list over the game's picture in the in-game UI's pass.
+  A still picture is presented again when the menu changed. Between two rooms the menu stays. Once
+  no room can follow (`sr_net_rooms_over`: the session is over or its lobby is lost), `menu_frame` closes it and asks
+  for the pause, so the player, now alone, gets the usual pause menu. The app in the background and a scripted pause still stop the guest.
+
   The launcher and the SDL3/Vulkan presenter share the controller selection rule in
   `src/core/nk_input_profile.h`. SDL can report a keyboard or TV remote as a gamepad.
   Keep it usable until a device with at least two axes or one hat opens successfully.
@@ -1356,7 +1365,11 @@ Clock ownership:
   the game left closed never leads them or counts as connected (#4981).
 
   In the SDL3/Vulkan window, `Esc`, `F1` or the controller's Guide button asks for the pause,
-  and so does losing the open controller (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). On
+  and so does losing the open controller (`src/rt/gpu_sdl3vk/sdl3vk.c`, `src/rt/gui.c`). With
+  `SR_PAUSE_IN_BACKGROUND` on, so does going to another window for 400 ms, but not while the
+  game has an online session open (`sceNetAdhocctlInit` to Term over Online or Local play); the
+  scheduler asks again just before that pause opens (`SrPauseHost.online_session`) and drops the
+  request if one has opened since. On
   Android the system's Back (`SDLK_AC_BACK`) is `Esc`, in the game and in the overlay: the
   runtime traps it, so it never ends `TitleActivity`. On Android 16 and newer,
   `TitleActivity` registers a back callback that sends it to SDL. The
@@ -1374,6 +1387,12 @@ Clock ownership:
   library) with nk_ui (`src/rt/overlay/`,
   [#1159](https://github.com/Jstar269/nakagawa-recomp/issues/1159)); v0.0.1 had no pages, and `Esc`, `F1`,
   Guide or the controller's back button (East) only resumed.
+  The menu and the frozen frame are two layers the GPU puts together. When the layers cannot be
+  shown, or the device has only Vulkan 1.0, the menu is shown as one image instead. When the menu
+  cannot be drawn five times in a row, a plain notice names the keys that resume; when that cannot
+  be shown either, the game goes on, with an `SR_PAUSE:` line and a short message
+  ([#5925](https://github.com/Jstar269/nakagawa-recomp/issues/5925)). A lost graphics device ends
+  the pause, and a window with no pixels is waited for.
 - **libc time/gettimeofday** — seconds/usec since the standard Unix epoch, converted from the RTC
   tick. The PSP timezone is a console setting, not the host process timezone. It lives in the
   virtual system registry (`/CONFIG/DATE/time_zone_offset` and `summer_time`), the same keys

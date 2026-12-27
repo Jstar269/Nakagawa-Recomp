@@ -1859,9 +1859,11 @@ class PlayerUiDesignTokenTests(unittest.TestCase):
                                _c_function_body(widgets, "nk_ui_art_tint") +
                                _c_function_body(widgets, "nk_ui_art_fill"))
         self.assertEqual(len(art_fills), 6, "the four art tints and the two showcase fills")
-        self.assertIn("nk_ui_dialog_begin_scroll(",
-                      _c_function_body(_c_code("src/rt/overlay/nk_overlay.c"), "nk_overlay_page_begin"),
-                      "the overlay's pages sit on the dialog card")
+        for begin in ("nk_ui_dialog_begin_scroll", "nk_ui_dialog_begin_footed"):
+            self.assertIn(f"{begin}(", _c_function_body(_c_code("src/rt/overlay/nk_overlay.c"), "page_begin"),
+                          "the overlay's pages sit on the dialog card")
+            self.assertIn(f"nk_ui_fill(theme->{dialog.group(1)},", _c_function_body(widgets, begin),
+                          "a card with a foot has the same fill")
         sites = [(f"a game card's disc ID (theme->{disc.group(1)})", disc.group(1),
                   [(name, theme[name]) for name in card_fills]),
                  (f"the art placeholder's caption (theme->{caption.group(1)})", caption.group(1),
@@ -6029,10 +6031,11 @@ class NativePlayerUiTests(unittest.TestCase):
         "music_volume_up": str(0x4559),
         "save_backups_down": str(0x45BA), "save_backups_up": str(0x45BB),
         "performance": str(0x45E2), "performance_toggle": str(0x45E3),
+        "pause_in_background": str(0x45C9),
     }
-    # From Resolution, Down passes VSync, fullscreen, scaling, Play mode, Auto save backups and
-    # Performance mode before entering the button row at Third-party notices.
-    TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 7
+    # From Resolution, Down passes VSync, fullscreen, scaling, Play mode, Auto save backups, Performance
+    # mode and Pause in background before entering the button row at Third-party notices.
+    TO_SETTINGS_BUTTONS = ("KEY_DOWN",) * 8
 
     def focus_trail(self, run: dict[str, object]) -> list[str]:
         """The controls the next UI focused, with repeats collapsed."""
@@ -7367,6 +7370,28 @@ class NativePlayerUiTests(unittest.TestCase):
                 assert isinstance(settings, dict)
                 self.assertEqual(settings.get("save_backup_keep"), expected)
 
+    def test_next_ui_settings_pause_in_background_is_saved(self) -> None:
+        """#5865: the row under Performance mode turns the saved setting on and off again, and
+        shows the value it has."""
+        for initial, expected in ((False, True), (True, False)):
+            with self.subTest(initial=initial):
+                run = self.next_ui_run(
+                    "settings",
+                    ("WAIT_MS=100",) + ("KEY_DOWN",) * 7 + ("KEY_RETURN", "WAIT_MS=100"),
+                    settings={"pause_in_background": initial},
+                )
+                self.assertEqual(self.focus_trail(run)[-1],
+                                 self.SETTINGS_FOCUS["pause_in_background"])
+                settings = run["settings"]
+                assert isinstance(settings, dict)
+                self.assertIs(settings.get("pause_in_background"), expected)
+        still = {"reduce_motion_choice": "on", "nickname_asked": True}
+        off, _ = self.bare_screenshot("settings", {**still, "pause_in_background": False})
+        same, _ = self.bare_screenshot("settings", {**still, "pause_in_background": False})
+        on, _ = self.bare_screenshot("settings", {**still, "pause_in_background": True})
+        self.assertTrue(off == same, "two pictures of the same settings differ")
+        self.assertTrue(off != on, "the row draws the same switch for off and on")
+
     def test_next_ui_settings_changes_are_saved_and_done_returns(self) -> None:
         """#1302: Settings in the next UI runs the same handlers and saves each change."""
         focus = self.SETTINGS_FOCUS
@@ -7760,8 +7785,8 @@ class NativePlayerUiTests(unittest.TestCase):
     ACHIEVEMENTS_MOVED_REASON = "Achievements don't work in this game yet."
     # Settings > Online and developer. Tab goes by the order the hub declares its controls in,
     # whatever the window and text size (the arrows go by position, which Larger text moves):
-    # twenty stops from Resolution to Online and developer.
-    TO_ONLINE_PAGE = ("WAIT_MS=100", *(("KEY_TAB", "WAIT_MS=40") * 20), "KEY_RETURN",
+    # twenty-one stops from Resolution to Online and developer.
+    TO_ONLINE_PAGE = ("WAIT_MS=100", *(("KEY_TAB", "WAIT_MS=40") * 21), "KEY_RETURN",
                       "WAIT_MS=100", "WAIT_LAID_OUT=5000")
     OPEN_TITLE = ("WAIT_MS=300", "KEY_RETURN", "WAIT_MS=300")
     # Tab follows declaration order at every text size. Before an Ace package is found,
@@ -8690,7 +8715,8 @@ class NativePlayerUiTests(unittest.TestCase):
                      "enhanced_controls", "enhanced_on_screen", "enhanced_advanced")
     ENHANCED_PART_KEYS = ("af", "text", "readout", "notice", "wide", "smooth", "sas", "tess",
                           "cull", "upscale", "stick", "load", "twin", "ssaa", "mips", "texpack",
-                          "pad", "shadow", "peak", "texscale", "smart2d", "depth", "wideshape", "ffspeed")
+                          "pad", "shadow", "peak", "texscale", "smart2d", "depth",
+                          "wideshape", "ffspeed", "lines")
     OPEN_ENHANCED = ("WAIT_MS=100",) + ("KEY_DOWN",) * 4 + ("KEY_RETURN", "WAIT_MS=150")
 
     def test_next_ui_enhanced_preset_edit_uses_the_displayed_value(self) -> None:
@@ -8761,7 +8787,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 "Sound:sas,peak",
                 "Controls:stick",
                 "On-screen:readout,notice",
-                "Advanced:tess,cull,load,pad,shadow,ffspeed",
+                "Advanced:tess,cull,load,pad,shadow,ffspeed,lines",
             ],
             "every part is under the tab that names it on the strip, in the order shown",
         )
@@ -8869,7 +8895,7 @@ class NativePlayerUiTests(unittest.TestCase):
                 "texscale": "off", "smart2d": "off", "depth": "off", "text": "off",
                 "smooth": "off",
                 "sas": "off", "peak": "off", "stick": "off", "tess": "off",
-                "cull": "off", "load": "off", "pad": "off", "shadow": "off", "ffspeed": "3",
+                "cull": "off", "load": "off", "pad": "off", "shadow": "off", "ffspeed": "3", "lines": "off",
                 "readout": "off", "notice": "off",
             },
         }
@@ -9132,7 +9158,20 @@ class NativePlayerUiTests(unittest.TestCase):
 
     def test_next_ui_performance_mode_holds_a_games_own_render_scale(self) -> None:
         """#5339 with #3391: a game's Enhanced options show its own render scale, or the library's, as
-        held while Performance mode is on, and stepping the row still changes the saved choice."""
+        held while Performance mode is on, and stepping the row still changes the saved choice. The
+        panel says why it is held, in words of its own: the Graphics preset row above it has
+        others, which speak of "this preset's extras"."""
+        held_row = "Performance mode is on. Games stay at 1x, and the extras it holds stay off."
+        held_preset = ("Performance mode is on. It keeps games at 1x and turns off this preset's extras "
+                       "that cost speed.")
+
+        def panel_says(run: dict[str, object], name: str) -> list[tuple[bool, bool]]:
+            """For each panel of the row `name`: whether it has the row's sentence, and the preset's.
+            A line the panel wraps loses the space it broke at, so spaces don't count."""
+            texts = ["".join(panel["text"].replace("^", "").split()) for panel in self.enhanced_panels(run)]
+            return [("".join(held_row.split()) in text, "".join(held_preset.split()) in text)
+                    for text in texts if "FOCUSEDOPTION" + "".join(name.split()) in text]
+
         # Down from Play mode: the Picture tab, its parts, then Render scale.
         to_row = ("KEY_DOWN", "WAIT_MS=50") * (len(self.enhanced_tab_rows(0, False)) + 3)
         cases: tuple[tuple[str, dict[str, object], str, str, int], ...] = (
@@ -9154,6 +9193,15 @@ class NativePlayerUiTests(unittest.TestCase):
                 title_play = settings["title_play"]
                 assert isinstance(title_play, dict)
                 self.assertEqual(title_play["TEST00005"]["render_scale"], stored)
+                said = panel_says(run, "Render scale")
+                self.assertEqual((said[0], said[-1]), ((True, False), (after.endswith("(held)"), False)))
+        run = self.next_ui_run(
+            "library", (*self.OPEN_FIRST, *self.TITLE_TO_PLAY_MODE, "KEY_TAB", "WAIT_MS=80", "KEY_RETURN",
+                        "WAIT_MS=250", "KEY_UP", "WAIT_MS=150"),
+            wait_background=True,
+            settings={"performance_mode": True, "graphics_preset": "ultra",
+                      "title_play": {"TEST00005": {"mode": "enhanced", "render_scale": 3}}})
+        self.assertEqual(panel_says(run, "Graphics preset")[-1], (False, True), self.focus_trail(run)[-3:])
 
     @staticmethod
     def enhanced_panels(run: dict[str, object]) -> list[dict[str, str]]:
