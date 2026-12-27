@@ -31,6 +31,7 @@
 #include "sr_h264.h"
 #include "ge_shared.h"       /* movie provenance (#2111) */
 #include "psmf_producer.h"
+#include "nk_port.h"
 #include "atrac3p_bridge.h"
 /* Outside the SR_SDL3VK guard on purpose: call_guest3() is unconditional, so a
  * declaration that only exists in the SDL3 build is an implicit-declaration
@@ -708,6 +709,7 @@ uint32_t mpeg_finish(void) {
         sr_movie_forget_owner(s_mpeg[i].guestAddr);   /* #2111 */
         ycbcr_reset_mpeg(s_mpeg[i].guestAddr);
         mpeg_audio_close(&s_mpeg[i]);
+        NK_PORT_EVENT(NK_PORT_MOVIE_DELETED, s_mpeg[i].guestAddr, 0u, NULL);
     }
     memset(s_mpeg, 0, sizeof(s_mpeg));
     s_mpegInit = 0;
@@ -769,6 +771,7 @@ static void mpeg_release(Mpeg *ctx, const char *reason) {
     ctx->ycbcrCarry = NULL;
     mpeg_audio_close(ctx);
     ctx->used = 0;
+    NK_PORT_EVENT(NK_PORT_MOVIE_DELETED, ctx->guestAddr, 0u, NULL);
 }
 
 uint32_t mpeg_create(uint32_t mpegAddr, uint32_t dataPtr, uint32_t size, uint32_t ringAddr,
@@ -814,6 +817,7 @@ uint32_t mpeg_create(uint32_t mpegAddr, uint32_t dataPtr, uint32_t size, uint32_
     ctx->lastAuPts = -1;
     ctx->h264 = -1;
     sr_psmf_av_set_pictures_report(mpeg_pictures_report_all);
+    NK_PORT_EVENT(NK_PORT_MOVIE_CREATED, mpegAddr, 0u, NULL);
     return 0;
 }
 
