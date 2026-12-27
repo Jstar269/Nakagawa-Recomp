@@ -9,6 +9,7 @@ pass) when the pinned compiler is not installed.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import io
 import json
@@ -19,9 +20,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 import unittest.mock
-from typing import Any
+from typing import Any, Callable, Iterator
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
@@ -45,17 +47,27 @@ def _code(text: str) -> str:
     return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(";"))
 
 
-_PROBE_BLOCK = re.compile(r"^#ifdef TestProbe\n.*?^#endif\n?", re.MULTILINE | re.DOTALL)
+_PROBE_BLOCK = re.compile(r"^#ifdef TestProbe\n(.*?)(?:^#else\n(.*?))?^#endif\n?",
+                          re.MULTILINE | re.DOTALL)
 
 
 def _release(text: str) -> str:
-    """The script as a release build compiles it: without the test-only ``#ifdef TestProbe`` block."""
-    return _PROBE_BLOCK.sub("", text)
+    """Keep only the release side of each test seam."""
+    return _PROBE_BLOCK.sub(lambda match: match[2] or "", text)
 
 
 def _section(text: str, name: str) -> str:
     match = re.search(rf"^\[{name}\]\n(.*?)(?=^\[|\Z)", text, re.MULTILINE | re.DOTALL)
     return match.group(1) if match else ""
+
+
+def _program_starts(script: str) -> list[str]:
+    """The calls that start a program: Exec, ShellExec and every longer name Inno Setup has for them."""
+    return re.findall(r"(?i)\b(?:Shell)?Exec\w*\s*\(", script)
+
+
+def _files_lines(text: str) -> list[str]:
+    return [line for line in _code(_section(text, "Files")).splitlines() if line.strip()]
 
 
 class InstallerScriptTests(unittest.TestCase):
@@ -107,6 +119,41 @@ class InstallerScriptTests(unittest.TestCase):
         shown = "[Setup]\nAppPublisherURL=https://example.invalid\n[Code]\nbegin\nend;\n"
         self.assertEqual(verify_installer.egress_findings(shown), [])
 
+    def test_the_egress_check_sees_every_function_that_starts_a_program(self):
+        """#5395: ExecAsOriginalUser( was no finding, whatever program it started.
+
+        The names are those of Inno Setup's own help (verify_installer.PROGRAM_START_FUNCTIONS)."""
+        names = ("Exec", "ExecAsOriginalUser", "ExecWithNativeSysDir", "ExecAndLogOutput",
+                 "ExecAndLogOutputWithNativeSysDir", "ExecAndCaptureOutput", "ExecAndCaptureOutputWithNativeSysDir",
+                 "ShellExec", "ShellExecAsOriginalUser", "ExecAndGetFirstLine",
+                 "RegisterServer", "UnregisterServer")  # these two start regsvr32.exe
+        self.assertEqual(sorted(verify_installer.PROGRAM_START_FUNCTIONS), sorted(names))
+        for name in names:
+            with self.subTest(name=name):
+                found = f"INSTALLER_NETWORK_CALL: exec_call({name.lower()}()"
+                start = f"[Code]\nbegin\n  {name}('unknown.exe', '', '', SW_HIDE, ewNoWait, R);\nend;\n"
+                self.assertEqual(verify_installer.egress_findings(start), [found])
+                # Pascal reads a name in any case, and a space or a line break before the bracket.
+                self.assertEqual(len(verify_installer.egress_findings(f"[Code]\n{name.upper()}\n  ('a.exe');\n")), 1)
+                self.assertEqual(verify_installer.egress_findings(_code(self.text) + start), [found])
+                # A download tool among the arguments is named with the function that starts it.
+                tool = f"[Code]\nbegin\n  {name}('wget.exe', '', '', SW_HIDE, ewNoWait, R);\nend;\n"
+                self.assertIn(f"INSTALLER_NETWORK_CALL: {name.lower()}(wget)", verify_installer.egress_findings(tool))
+
+    def test_the_egress_check_leaves_names_that_only_look_alike(self):
+        for snippet in ("NotExec('a.exe');", "MyShellExec('a.exe');", "ExecuteStep(1);", "ExecutableName('a');",
+                        "ExecAsOriginalUserAllowed(1);", "ExecAndLogOutputs(1);", "Last_Exec(1);", "ShellExecute2(1);",
+                        "RegisterServerName('a');", "PreregisterServer(1);",
+                        "Exec := 1;", "Log('ExecAsOriginalUser is not used');", "ExpandConstant('{app}');"):
+            with self.subTest(snippet=snippet):
+                self.assertEqual(verify_installer.egress_findings(f"[Code]\nbegin\n  {snippet}\nend;\n"), [])
+
+    def test_the_program_start_list_is_of_the_pinned_inno_setup(self):
+        self.assertEqual(verify_installer.PROGRAM_START_VERSION, _lock()["version"],
+                         "read the new version's ISHelp/isxfunc.xml and ispp.xml for functions that start a program, "
+                         "and look for CreateProcess in its Projects/Src, "
+                         "then update PROGRAM_START_FUNCTIONS and PROGRAM_START_VERSION")
+
     def test_the_app_id_is_the_one_the_verifier_and_upgrades_rely_on(self):
         # The script takes the AppId from the build's identity (#3395); a default build's is the
         # one every released installer has used, which upgrades in place depend on.
@@ -127,18 +174,30 @@ class InstallerScriptTests(unittest.TestCase):
         self.assertIn("Tasks: desktopicon", icons[1])
         self.assertIn("Flags: unchecked", _section(self.text, "Tasks"))
 
-    def test_the_only_run_entry_is_the_optional_launch_and_never_silent(self):
-        entries = [line for line in _section(self.text, "Run").splitlines() if line.strip()]
-        self.assertEqual(len(entries), 1)
-        self.assertIn("postinstall", entries[0])
-        self.assertIn("skipifsilent", entries[0])
-        self.assertIn("runasoriginaluser", entries[0])
+    def test_setup_never_launches_the_player(self):
+        script = _code(self.text)
+        self.assertIsNone(re.search(r"(?im)^\s*\[run\]", script), "Setup must have no [Run] section")
+        self.assertIsNone(re.search(r"(?i)\bpostinstall\b", script), "Setup must have no postinstall flag")
+        self.assertEqual(_program_starts(script), [], "Setup must start no program from [Code]")
+
+    def test_every_exec_function_of_inno_setup_counts_as_a_program_start(self):
+        # #5395: ExecAsOriginalUser( is not Exec(, so a pattern for the short name alone misses it.
+        for name in ("Exec", "ExecAsOriginalUser", "ExecAndLogOutput", "ExecAndCaptureOutput", "ShellExec",
+                     "ShellExecAsOriginalUser"):
+            with self.subTest(name=name):
+                launch = f"  if CurStep = ssDone then\n    {name}(ExpandConstant('{{app}}\\bin\\{{#AppExe}}'), '');\n"
+                self.assertEqual(_program_starts(_code(self.text) + launch), [f"{name}("])
+        self.assertEqual(_program_starts("ExpandConstant('{app}'); Executable := ''; NotExec('');"), [])
 
     def test_the_files_are_the_package_and_get_deterministic_times(self):
-        files = [line for line in _section(self.text, "Files").splitlines() if line.strip()]
-        self.assertEqual(len(files), 1)
+        files = _files_lines(self.text)
+        self.assertEqual(len(files), 2)
         self.assertTrue(files[0].startswith('Source: "{#PackageDir}\\*"'))
-        self.assertIn("touch", files[0].split("Flags:")[1])
+        # Everything but the list, then the list: an interrupted upgrade keeps the previous install's (#5578).
+        self.assertIn(f'Excludes: "\\{build_installer.SUMS_NAME}"', files[0])
+        self.assertTrue(files[1].startswith(f'Source: "{{#PackageDir}}\\{build_installer.SUMS_NAME}"'))
+        for line in files:
+            self.assertIn("touch", line.split("Flags:")[1])
         self.assertEqual(_directive(self.text, "TouchDate"), "{#TouchDate}")
         self.assertEqual(_directive(self.text, "TouchTime"), "{#TouchTime}")
         self.assertEqual(_directive(self.text, "TimeStampsInUTC"), "yes")
@@ -173,7 +232,9 @@ class InstallerScriptTests(unittest.TestCase):
         self.assertIn("CompareText(LongPathName(RemoveBackslashUnlessRoot(ExpandFileName(A))),", same)
         self.assertIn("LongPathName(RemoveBackslashUnlessRoot(ExpandFileName(B)))) = 0", same)
         self.assertIn("external 'GetLongPathNameW@kernel32.dll stdcall'", self.text)
-        self.assertEqual(re.findall(r"external\s+'([^']*)'", self.text), ["GetLongPathNameW@kernel32.dll stdcall"])
+        self.assertEqual(re.findall(r"external\s+'([^']*)'", self.text),
+                         ["GetLongPathNameW@kernel32.dll stdcall",
+                          "CredDeleteW@advapi32.dll stdcall"])
         located = self.text[self.text.index("function IsSetupInstallIn"):self.text.index("procedure CurStepChanged")]
         self.assertIn("Result := SamePath(Location, Dir);", located)
 
@@ -218,28 +279,65 @@ class UninstallRuleTests(unittest.TestCase):
 
     def test_the_delete_is_reached_only_from_the_unchecked_box_and_never_when_silent(self):
         release = _release(self.text)
-        self.assertEqual(len(re.findall(r"\bRemoveUserData\b", release)), 2)  # the procedure and its one call
-        self.assertEqual(len(re.findall(r"\bRemoveUserDataIn\b", release)), 2)  # its body and the one caller
+        self.assertEqual(len(re.findall(r"\bFinishUninstall\b", release)), 2)
+        self.assertEqual(len(re.findall(r"\bRemoveUserDataIn\b", release)), 2)
         self.assertIn("Box.Checked := False;", self.text)
         call = re.search(r"CurUninstallStepChanged.*?end;\s*\Z", release, re.DOTALL)
-        self.assertIsNotNone(call)
-        self.assertIn("DeleteUserData and (not UninstallSilent)", call.group(0))
+        assert call is not None
+        self.assertIn("FinishUninstall(CurUninstallStep, DeleteUserData, UninstallSilent, UserDataRoot);",
+                      call.group(0))
+        self.assertIn("(Step = usPostUninstall) and Confirmed and (not Silent)", release)
         init = self.text[self.text.index("function InitializeUninstall"):]
         # Silent returns before any form is built, with the flag still False.
         self.assertLess(init.index("if UninstallSilent then"), init.index("CreateCustomForm"))
         self.assertLess(init.index("DeleteUserData := False;"), init.index("if UninstallSilent then"))
 
+    def test_credential_identity_follows_the_build(self):
+        for env, compact in (
+            ({}, "NakagawaRecomp"),
+            ({"NK_APP_NAME": "Probe Player", "NK_APP_ID": "Probe.Player"}, "ProbePlayer"),
+        ):
+            with self.subTest(compact=compact), unittest.mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(build_installer.identity_defines().get("AppCompactId"), compact)
+        self.assertIn("'{#AppCompactId}/RetroAchievements'", self.text)
+
+    def test_credential_delete_failure_is_visible(self):
+        credential = self.text[self.text.index("procedure RemoveAchievementsCredential"):
+                               self.text.index("{ True while the player")]
+        self.assertRegex(credential, r"if ErrorCode <> NK_CRED_ERROR_NOT_FOUND then\s+begin")
+        self.assertIn("MsgBox(Message, mbError, MB_OK)", credential)
+
+    def test_opted_in_uninstall_deletes_the_generic_achievements_credential(self):
+        release = _release(self.text)
+        step = release[release.index("function FinishUninstall"):release.index("procedure CurUninstallStepChanged")]
+        self.assertIn("(Step = usPostUninstall) and Confirmed and (not Silent)", step)
+        self.assertRegex(step, r"begin\s+Result := RemoveUserDataIn\(Root\);\s+RemoveAchievementsCredential;\s+end;")
+        credential = release[release.index("function DeleteCredential"):release.index("{ True while the player")]
+        self.assertIn("DeleteCredential('{#AppCompactId}/RetroAchievements', NK_CRED_TYPE_GENERIC, 0)", credential)
+        self.assertIn("if CredDelete(Target, CredentialType, Flags) then", credential)
+        self.assertIn("Result := DLLGetLastError;", credential)
+        self.assertIn("ErrorCode <> NK_CRED_ERROR_NOT_FOUND", credential)
+        self.assertIn("NK_CRED_TYPE_GENERIC = 1", release)
+        self.assertIn("NK_CRED_ERROR_NOT_FOUND = 1168", release)
+
     def test_the_incomplete_delete_message_is_logged_and_shown_once_after_confirmation(self):
         release = _release(self.text)
+        finish = release[release.index("function FinishUninstall"):
+                         release.index("procedure CurUninstallStepChanged")]
+        self.assertRegex(
+            finish,
+            r"(?s)Result := '';\s+if \(Step = usPostUninstall\) and Confirmed and \(not Silent\) then\s+"
+            r"begin\s+Result := RemoveUserDataIn\(Root\);",
+        )
         callback = release[release.index("procedure CurUninstallStepChanged"):]
         self.assertRegex(
             callback,
-            r"(?s)if \(CurUninstallStep = usPostUninstall\) and DeleteUserData and \(not UninstallSilent\) then\s+"
-            r"begin\s+Message := RemoveUserData;\s+if Message <> '' then\s+begin\s+"
+            r"(?s)Message := FinishUninstall\(CurUninstallStep, DeleteUserData, UninstallSilent, "
+            r"UserDataRoot\);\s+if Message <> '' then\s+begin\s+"
             r"Log\(Message\);\s+MsgBox\(Message, mbInformation, MB_OK\);",
         )
         self.assertEqual(callback.count("MsgBox("), 1)
-        self.assertEqual(release.count("Log(Message)"), 1)
+        self.assertEqual(callback.count("Log(Message)"), 1)
 
     def test_the_delete_follows_no_link_and_names_only_the_per_user_root(self):
         body = self.text[self.text.index("function DeleteTreeNoLinks"):self.text.index("{ True while the player")]
@@ -263,6 +361,13 @@ class UninstallRuleTests(unittest.TestCase):
         self.assertNotIn("Result := False", body)
         self.assertIn("Result := (Found.Attributes and FILE_ATTRIBUTE_REPARSE_POINT) <> 0;", body)
 
+    def test_the_uninstall_page_shows_the_heading_for_this_install(self):
+        # RealProbeTests runs UninstallHeading itself; this pins what the page hands it.
+        init = self.text[self.text.index("function InitializeUninstall"):]
+        self.assertIn("Heading.Caption := UninstallHeading(ExpandConstant('{app}'), UserDataRoot);", init)
+        # Without this a folder named R&D is shown as RD, with the D underlined.
+        self.assertIn("Heading.ShowAccelChar := False;", init)
+
     def test_an_uninstall_while_the_player_runs_changes_nothing(self):
         # Inno's uninstaller does not close programs (measured: a silent uninstall left the locked player behind
         # after removing the shortcut and the uninstall entry), so the script stops it first.
@@ -282,14 +387,16 @@ class TestProbeHookTests(unittest.TestCase):
     def setUpClass(cls):
         cls.text = SCRIPT.read_text(encoding="utf-8")
 
-    def test_the_probe_is_one_ifdef_block_at_the_end_and_the_only_initialize_setup(self):
-        blocks = _PROBE_BLOCK.findall(self.text)
+    def test_the_probe_entry_is_at_the_end_and_the_only_initialize_setup(self):
+        blocks = [match for match in _PROBE_BLOCK.finditer(self.text) if "InitializeSetup" in match[1]]
         self.assertEqual(len(blocks), 1)
-        self.assertTrue(self.text.rstrip().endswith(blocks[0].rstrip()))
-        self.assertIn("function InitializeSetup", blocks[0])
-        self.assertNotIn("InitializeSetup", _release(self.text))
+        self.assertTrue(self.text.rstrip().endswith(blocks[0][0].rstrip()))
+        self.assertIn("function InitializeSetup", blocks[0][1])
+        release = _release(self.text)
+        self.assertNotIn("InitializeSetup", release)
+        self.assertNotIn("ProbeCredential", release)
         # Unknown or missing /PROBE= does nothing and Setup still exits before its wizard.
-        self.assertLess(blocks[0].index("Result := False;"), blocks[0].index("Probe := "))
+        self.assertLess(blocks[0][1].index("Result := False;"), blocks[0][1].index("Probe := "))
 
     def test_a_release_build_never_defines_it(self):
         command = build_installer.compiler_command(Path("ISCC.exe"), Path("p"), "0.0.2", Path("o"), 1793900000)
@@ -380,7 +487,7 @@ class SetupLogReasonTests(unittest.TestCase):
         self.log = Path(temp.name) / "setup.log"
 
     def test_the_prepare_to_install_message_is_named(self):
-        self.log.write_text("﻿2026-11-08 09:00:00.000   Setup version: Inno Setup version 6.7.3\n"
+        self.log.write_text("﻿2026-11-08 09:00:00.000   Setup version: Inno Setup version 7.1.1\n"
                             "2026-11-08 09:00:01.000   PrepareToInstall failed: A shortcut named X already starts "
                             "another copy\n2026-11-08 09:00:01.100   Need to restart Windows? No\n", encoding="utf-8")
         reason = verify_installer.setup_log_reason(self.log)
@@ -478,7 +585,7 @@ def _lock() -> dict[str, Any]:
 class LockTests(unittest.TestCase):
     def test_the_checked_in_lock_is_valid_and_names_the_version_it_documents(self):
         lock = _lock()
-        self.assertEqual(lock["version"], "6.7.3")
+        self.assertEqual(lock["version"], "7.1.1")
         self.assertEqual(lock["license"]["name"], "Inno Setup License")
         self.assertIn("ISCC.exe", lock["files"])
 
@@ -496,7 +603,8 @@ class LockTests(unittest.TestCase):
             "schema": lambda lock: lock.update(schema_version=2),
             "version": lambda lock: lock.update(version="six"),
             "url host": lambda lock: lock["installer"].update(
-                url="https://example.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe"),
+                url="https://example.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe"),
+            "x86 asset": lambda lock: lock["installer"].update(file="innosetup-7.1.1-x86.exe"),
             "installer hash": lambda lock: lock["installer"].update(sha256="ABC"),
             "no compiler": lambda lock: lock["files"].pop("ISCC.exe"),
             "path in files": lambda lock: lock["files"].update({"sub/x.dll": "0" * 64}),
@@ -571,7 +679,7 @@ class BuildToolTests(unittest.TestCase):
                          "/DTouchDate=2026-11-05", "/DTouchTime=17:33:20", "/Onakagawa"[:2]):
             self.assertTrue(any(part.startswith(expected) for part in command), expected)
         self.assertEqual(command[-1], str(build_installer.SCRIPT_PATH))
-        self.assertEqual(summary["inno_setup"], "6.7.3")
+        self.assertEqual(summary["inno_setup"], "7.1.1")
 
     def test_the_time_inside_the_installer_follows_the_epoch_not_the_clock(self):
         self.assertEqual(build_installer.touch_for_epoch(1793900000), ("2026-11-05", "17:33:20"))
@@ -786,16 +894,18 @@ class VerifierPureTests(unittest.TestCase):
         (folder / "unins000.exe").write_bytes(b"u")
         shortcut = self.root / "Nakagawa Recomp.lnk"
         shortcut.write_bytes(b"lnk")
+        own = verify_installer.CheckedShortcut(shortcut, self.root)
         with unittest.mock.patch.object(verify_installer, "_hkcu_key_exists", return_value=True), \
                 unittest.mock.patch.object(verify_installer, "_wait_for", return_value=False), \
                 unittest.mock.patch.object(verify_installer.subprocess, "run", side_effect=OSError("synthetic")), \
-                unittest.mock.patch.object(verify_installer.stage_install, "read_shortcut_app_id",
-                                           side_effect=stage_install.InstallError("SHORTCUT_UNREADABLE: synthetic")):
-            failures = verify_installer._cleanup_installs((folder,), shortcut, ["/VERYSILENT"])
+                unittest.mock.patch.object(verify_installer.stage_install, "read_shortcut_target",
+                                           return_value=str(folder / "bin" / "nakagawa_player.exe")), \
+                unittest.mock.patch.object(Path, "unlink", side_effect=OSError("held open")):
+            failures = verify_installer._cleanup_installs((folder,), (own,), ["/VERYSILENT"])
         self.assertEqual(len(failures), 3, failures)
         self.assertIn("cannot run", failures[0])
         self.assertIn(verify_installer.UNINSTALL_KEY, failures[1])
-        self.assertIn("SHORTCUT_UNREADABLE", failures[2])
+        self.assertEqual(failures[2], f"cannot remove {shortcut}: held open")
 
         # After a PASS the cleanup failure is the result; after an earlier failure it is only printed.
         with unittest.mock.patch("sys.stderr", new=io.StringIO()) as err:
@@ -828,11 +938,659 @@ class VerifierPureTests(unittest.TestCase):
         with self.assertRaisesRegex(build_installer.InstallerError, "INSTALLER_PACKAGE_INVALID"):
             build_installer.read_sums(self.package)
 
+    def _starts(self, answer):
+        """Run ``check_player_starts`` on ``self.installed`` with ``answer(exe, arguments) -> (code, output)`` as
+        the player; return its result (or the InstallerError it raised) and each start's folder and keywords."""
+        (self.installed / "bin" / "nakagawa_player.exe").write_bytes(b"player")
+        (self.installed / "bin" / verify_installer.CONTROL_DLL).write_bytes(b"sdl")
+        disc = self.root / "TEST00007.iso"
+        disc.write_bytes(b"disc")
+        work = self.root / "work"
+        work.mkdir()
+        calls = []
+
+        def run(command, **kwargs):
+            exe = Path(command[0])
+            self.assertTrue(exe.is_file(), exe)
+            self.assertTrue(Path(kwargs["cwd"]).is_dir())
+            calls.append((exe.parent.parent, command[1:], kwargs))
+            code, output = answer(exe, command[1:])
+            return subprocess.CompletedProcess(command, code, output, "")
+
+        with unittest.mock.patch.object(verify_installer.subprocess, "run", side_effect=run):
+            try:
+                result = verify_installer.check_player_starts(self.installed, disc, work)
+            except build_installer.InstallerError as exc:
+                result = exc
+        self.assertEqual(list(work.iterdir()), [], "the check left something behind")
+        self.assertTrue((self.installed / "bin" / verify_installer.CONTROL_DLL).is_file(), "the install lost a DLL")
+        return result, calls
+
+    @staticmethod
+    def _working_player(exe, arguments):
+        """A complete package's player: Windows refuses it without its DLL, and it answers each start."""
+        if not (exe.parent / verify_installer.CONTROL_DLL).is_file():
+            return verify_installer.DLL_NOT_FOUND, ""
+        return 0, {"--version": "Nakagawa Recomp 0.0.0-test", "--help": "Usage: nakagawa_player [options]",
+                   "--stage-only": "STAGING_RESULT status=PASS disc_id=TEST00007"}[arguments[-1]]
+
+    def test_the_player_starts_from_the_install_and_from_an_accented_folder(self):
+        result, calls = self._starts(self._working_player)
+        self.assertEqual(result, ["installed folder", "accented folder", "refused without SDL3.dll"])
+        self.assertEqual([arguments[-1] for _, arguments, _ in calls],
+                         ["--version", "--help", "--stage-only"] * 2 + ["--version"])
+        self.assertEqual({folder for folder, _, _ in calls[:3]}, {self.installed.resolve()})
+        accented = {folder for folder, _, _ in calls[3:]}
+        self.assertEqual(len(accented), 1)
+        self.assertIn(verify_installer.ACCENTED_FOLDER, accented.pop().parts)
+        self.assertRegex(verify_installer.ACCENTED_FOLDER, r"[^\x00-\x7f].* ")
+        # The disc and the data folders of the second start are below the accented name too.
+        self.assertIn(verify_installer.ACCENTED_FOLDER, calls[5][1][0])
+        self.assertIn(verify_installer.ACCENTED_FOLDER, calls[5][2]["env"]["LOCALAPPDATA"])
+
+    def test_a_started_player_sees_only_windows_own_folders(self):
+        with unittest.mock.patch.dict(os.environ, {"SystemRoot": "C:\\Windows", "MSYSTEM": "UCRT64",
+                                                   "SDL3_TTF_DLL": "C:\\msys64\\ucrt64\\bin\\SDL3_ttf.dll"}):
+            _, calls = self._starts(self._working_player)
+        for folder, arguments, kwargs in calls:
+            with self.subTest(folder=folder, arguments=arguments):
+                environment = kwargs["env"]
+                self.assertEqual(environment["PATH"],
+                                 "C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\Wbem;"
+                                 "C:\\Windows\\System32\\WindowsPowerShell\\v1.0")
+                self.assertEqual(set(environment), {
+                    "SystemRoot", "windir", "SystemDrive", "ComSpec", "PATH", "PATHEXT", "USERPROFILE", "APPDATA",
+                    "LOCALAPPDATA", "TEMP", "TMP", "SDL_VIDEODRIVER"})
+                for name in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"):
+                    self.assertTrue(Path(environment[name]).is_relative_to((self.root / "work").resolve()), name)
+                self.assertFalse(Path(kwargs["cwd"]).is_relative_to(folder), "started from its own folder")
+                self.assertEqual(kwargs["timeout"], verify_installer.START_TIMEOUT)
+
+    def test_a_missing_dll_is_named_by_its_code(self):
+        result, _ = self._starts(lambda _exe, _arguments: (0xC0000135, ""))
+        self.assertIsInstance(result, build_installer.InstallerError)
+        self.assertRegex(str(result), r"INSTALLER_PLAYER_DOES_NOT_START: --version in .*: exit code 0xC0000135 "
+                                      r"\(STATUS_DLL_NOT_FOUND: .*\): no output")
+        # The same code as a signed number, and one that is not Windows' own.
+        self.assertIn("0xC0000135 (STATUS_DLL_NOT_FOUND", verify_installer.explain_exit(0xC0000135 - (1 << 32)))
+        self.assertEqual(verify_installer.explain_exit(4), "exit code 0x00000004")
+
+    def test_a_start_that_answers_wrongly_or_never_ends_fails(self):
+        def refuses_staging(exe, arguments):
+            code, output = self._working_player(exe, arguments)
+            return code, output.replace("status=PASS", "status=FAIL")
+        result, _ = self._starts(refuses_staging)
+        self.assertIn("--stage-only in ", str(result))
+        self.assertIn("did not print 'STAGING_RESULT status=PASS'", str(result))
+        shutil.rmtree(self.root / "work")
+
+        def hangs(exe, _arguments):
+            raise subprocess.TimeoutExpired([str(exe)], verify_installer.START_TIMEOUT)
+        result, _ = self._starts(hangs)
+        self.assertIn("did not end in 60 s", str(result))
+
+    def test_a_player_that_starts_without_its_dll_fails_the_control(self):
+        def finds_it_elsewhere(_exe, arguments):
+            return 0, {"--version": "Nakagawa Recomp 0.0.0-test", "--help": "Usage: nakagawa_player [options]",
+                       "--stage-only": "STAGING_RESULT status=PASS"}[arguments[-1]]
+        result, _ = self._starts(finds_it_elsewhere)
+        self.assertRegex(str(result), "INSTALLER_START_CONTROL_FAILED: without SDL3.dll .* but: exit code 0x00000000")
+
+    def test_the_control_accepts_only_the_missing_dll(self):
+        """A player that fails without its DLL for another reason does not show that the DLL was missing."""
+        def crashes(exe, arguments):
+            code, output = self._working_player(exe, arguments)
+            return (0xC0000005 if code else 0), output
+
+        def hangs(exe, arguments):
+            code, output = self._working_player(exe, arguments)
+            if code:
+                raise subprocess.TimeoutExpired([str(exe)], verify_installer.START_TIMEOUT)
+            return code, output
+
+        for answer, ended in ((crashes, r"exit code 0xC0000005 \(STATUS_ACCESS_VIOLATION: .*\)"),
+                              (hangs, "it did not end in time")):
+            with self.subTest(ended=ended):
+                result, _ = self._starts(answer)
+                self.assertRegex(str(result), rf"\AINSTALLER_START_CONTROL_FAILED: .*, but: {ended}\Z")
+            shutil.rmtree(self.root / "work")
+
+    def test_start_only_needs_a_disc_and_no_installer(self):
+        for arguments in (["--start-only", "x"], ["--start-only", "x", "--start-disc", "d", "--installer", "s.exe"],
+                          ["--package-dir", "x"]):
+            with self.subTest(arguments=arguments), unittest.mock.patch("sys.stderr", new=io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                verify_installer.main(arguments)
+
+    def test_the_whole_check_names_the_option_that_is_missing(self):
+        for arguments, named in ((["--package-dir", "x"], "--installer"), (["--installer", "s.exe"], "--package-dir"),
+                                 (["--start-disc", "d"], "--installer and --package-dir"),
+                                 ([], "--installer and --package-dir")):
+            with self.subTest(arguments=arguments), unittest.mock.patch("sys.stderr", new=io.StringIO()) as err, \
+                    unittest.mock.patch.object(verify_installer, "verify_installer") as check:
+                with self.assertRaises(SystemExit) as stopped:
+                    verify_installer.main(arguments)
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn(f"error: {named} missing: the whole check needs both", err.getvalue())
+                check.assert_not_called()
+
+    @staticmethod
+    def _as_on_windows():
+        """``verify_installer`` alone sees Windows, on every host: pathlib and subprocess keep the real ``os``."""
+        return unittest.mock.patch.object(
+            verify_installer, "os", types.SimpleNamespace(name="nt", environ=os.environ))
+
+    def test_the_whole_check_starts_the_player_it_installed(self):
+        """``--start-disc`` goes from the command line through the install to the starts, and a wrong start fails
+        the check. Setup, its uninstaller and the per-user places are stand-ins, so this runs on every host."""
+        disc = self.root / "TEST00007.iso"
+        disc.write_bytes(b"disc")
+        (self.root / "desktop").mkdir()
+        (self.package / "bin" / "nakagawa_player.exe").write_bytes(b"player")
+        stage_install.write_sha256sums(self.package)
+        shortcut = self.root / f"{verify_installer.DEFAULT_SHORTCUT_NAME}.lnk"
+        entry = []  # the uninstall entry: there while the list holds something
+
+        def run(command, **_kwargs):
+            if Path(command[0]).name == "unins000.exe":
+                entry.clear()
+                shortcut.unlink()
+            elif shortcut.exists():  # another copy's: Setup refuses
+                return subprocess.CompletedProcess(command, 1, "", "")
+            elif verify_installer.SELECT_DESKTOP_TASK in command:  # the same on the Desktop
+                return subprocess.CompletedProcess(command, verify_installer.PREPARE_REFUSED, "", "")
+            else:
+                folder = Path(next(part for part in command if part.startswith("/DIR=")).removeprefix("/DIR="))
+                shutil.copytree(self.package, folder)
+                (folder / "unins000.exe").write_bytes(b"u")
+                shortcut.write_bytes(b"lnk")
+                entry.append(folder)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        def wrong_start(folder, start_disc, _temp):
+            self.assertEqual([folder], entry, "the player was not started from the install")
+            self.assertFalse((folder / "bin" / "portable.txt").exists(), "its data would go beside it")
+            self.assertEqual(start_disc, disc.resolve())
+            raise build_installer.InstallerError("INSTALLER_PLAYER_DOES_NOT_START: synthetic")
+
+        patch = unittest.mock.patch.object
+        with self._as_on_windows(), \
+                unittest.mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "local")}), \
+                patch(stage_install, "start_menu_folder", return_value=self.root), \
+                patch(stage_install, "desktop_folder", return_value=self.root / "desktop"), \
+                patch(stage_install, "read_shortcut_target", side_effect=lambda _link: str(entry[0])), \
+                patch(stage_install, "write_shortcut", side_effect=lambda path, _folder: path.write_bytes(b"other")), \
+                patch(stage_install, "read_shortcut_app_id", return_value=stage_install.APP_USER_MODEL_ID), \
+                patch(build_installer, "build_installer", return_value={"installer": "older-setup.exe"}), \
+                patch(verify_installer, "_hkcu_key_exists", side_effect=lambda: bool(entry)), \
+                patch(verify_installer, "_hklm_key_exists", return_value=False), \
+                patch(verify_installer.subprocess, "run", side_effect=run), \
+                patch(verify_installer, "check_player_starts", side_effect=wrong_start) as starts, \
+                unittest.mock.patch("sys.stderr", new=io.StringIO()) as err:
+            code = verify_installer.main(["--installer", "setup.exe", "--package-dir", str(self.package),
+                                          "--start-disc", str(disc)])
+        self.assertEqual(starts.call_count, 1, f"the installed player was never started: {err.getvalue()}")
+        self.assertEqual((code, err.getvalue()), (1, "INSTALLER_PLAYER_DOES_NOT_START: synthetic\n"))
+
+    def test_start_only_names_a_folder_without_the_player(self):
+        disc = self.root / "TEST00007.iso"
+        disc.write_bytes(b"disc")
+        for folder in (self.installed, self.root / "no-such-folder"):
+            with self.subTest(folder=folder.name), self._as_on_windows(), \
+                    unittest.mock.patch.object(verify_installer, "_no_error_boxes", contextlib.nullcontext), \
+                    unittest.mock.patch("sys.stderr", new=io.StringIO()) as err:
+                self.assertEqual(
+                    verify_installer.main(["--start-only", str(folder), "--start-disc", str(disc)]), 1)
+                self.assertRegex(err.getvalue(), r"\AINSTALLER_START_NO_PLAYER: .*nakagawa_player\.exe does not exist\n\Z")
+
     def test_the_check_refuses_to_run_off_windows(self):
         if os.name == "nt":
             self.skipTest("this host is Windows")
         with self.assertRaisesRegex(build_installer.InstallerError, "INSTALLER_VERIFY_UNSUPPORTED"):
             verify_installer.verify_installer(Path("x.exe"), self.package)
+
+
+class _StandInWindows:
+    """Setup, its uninstaller and the per-user places, as files below ``root``: enough for the whole check.
+
+    ``fault`` makes it go wrong in one way, as a changed installer script could. A shortcut is a JSON file with
+    its target and taskbar identity. It shows the check's logic; what a real Setup does, only Windows shows."""
+
+    def __init__(self, root: Path, fault: str = "",
+                 shortcut: str = verify_installer.DEFAULT_SHORTCUT_NAME) -> None:
+        self.fault = fault
+        self.name = shortcut
+        #: What happens at the n-th moment, before and after each call out of the check.
+        self.moment = 0
+        self.at: dict[int, Callable[[], None]] = {}
+        #: The shortcuts that the running Setup or uninstaller is about to delete, wherever they came from.
+        self.deletes: list[Path] = []
+        #: Ctrl+C the next time the uninstaller is started.
+        self.stop_uninstall = False
+        self.temp = root / "temp"
+        self.start_menu, self.desktop, self.local = root / "start-menu", root / "desktop", root / "local"
+        for folder in (self.temp, self.start_menu, self.desktop, self.local):
+            folder.mkdir()
+        self.packages: dict[str, Path] = {}
+        self.entry: Path | None = None
+        self.made_desktop = False
+        self.running = False
+        self.commands: list[list[str]] = []
+
+    def link(self, folder: Path) -> Path:
+        return folder / f"{self.name}.lnk"
+
+    def _now(self) -> None:
+        self.moment += 1
+        self.at.get(self.moment, lambda: None)()
+
+    @contextlib.contextmanager
+    def outside(self) -> Iterator[None]:
+        self._now()
+        yield
+        self._now()
+
+    def write_shortcut(self, shortcut: Path, copy: Path, app_id: str = stage_install.APP_USER_MODEL_ID) -> None:
+        shortcut.write_text(json.dumps({"target": str(copy / "bin" / "nakagawa_player.exe"), "app_id": app_id}),
+                            encoding="utf-8")
+
+    def write_for_the_check(self, shortcut: Path, copy: Path) -> None:
+        with self.outside():
+            self.write_shortcut(shortcut, copy)
+
+    def target_for_the_check(self, shortcut: Path) -> str:
+        with self.outside():
+            return self.read(shortcut, "target")
+
+    @staticmethod
+    def read(shortcut: Path, key: str) -> str:
+        return str(json.loads(shortcut.read_text(encoding="utf-8"))[key])
+
+    def build(self, package: Path, _version: str, _out: Path, **_options: Any) -> dict[str, str]:
+        with self.outside():
+            self.packages["older-setup.exe"] = package
+        return {"installer": "older-setup.exe"}
+
+    def hold_open(self, _path: Path):
+        self.running = True
+        return lambda: setattr(self, "running", False)
+
+    def run(self, command: list[str], **_options: Any) -> subprocess.CompletedProcess[str]:
+        self.commands.append(command)
+        program = Path(command[0])
+        if program.name == "unins000.exe" and not self.running:
+            self.deletes = [self.link(self.start_menu), *([self.link(self.desktop)] if self.made_desktop else [])]
+        with self.outside():
+            code = self._uninstall(program.parent) if program.name == "unins000.exe" else self._setup(
+                self.packages[program.name], command)
+            self.deletes = []
+        return subprocess.CompletedProcess(command, code, "", "")
+
+    def _make_icon(self, shortcut: Path, copy: Path, *app_id: str) -> None:
+        """As Inno's Setup: it deletes the .lnk, .pif and .url of that name, then writes the .lnk."""
+        for ending in (".lnk", ".pif", ".url"):
+            shortcut.with_suffix(ending).unlink(missing_ok=True)
+        self.write_shortcut(shortcut, copy, *app_id)
+
+    def _other_copys(self, shortcut: Path, folder: Path) -> bool:
+        if not shortcut.is_file():
+            return False
+        target = Path(self.read(shortcut, "target"))
+        return target.is_file() and target != folder / "bin" / "nakagawa_player.exe"
+
+    def _setup(self, package: Path, command: list[str]) -> int:
+        folder = Path(next(part for part in command if part.startswith("/DIR=")).removeprefix("/DIR="))
+        task = "/TASKS=desktopicon" in command
+        desktop = self.link(self.desktop)
+        refuse = self._other_copys(self.link(self.start_menu), folder)
+        if task and self.fault != "takes over" and self._other_copys(desktop, folder):
+            refuse = True
+            if self.fault == "deletes, then refuses":
+                desktop.unlink()
+            elif self.fault == "refuses with a shortcut made":
+                self.write_shortcut(self.link(self.start_menu), folder)
+            elif self.fault == "refuses with files there":
+                (folder / "bin").mkdir(parents=True)
+                (folder / "bin" / "left.dll").write_bytes(b"left")
+            elif self.fault == "refuses with an entry there":
+                self.entry = folder
+            elif self.fault == "fails for another reason":
+                return 1
+        if refuse:
+            return 7
+        unasked = self.fault == "unchecked replaces" or (self.fault == "unasked" and not desktop.exists())
+        on_desktop = (task and self.fault != "task ignored") or unasked
+        self.deletes = [self.link(self.start_menu), *([desktop] if on_desktop else [])]
+        self._now()  # Setup has looked for another copy's shortcut and now copies the files, which takes seconds
+        self._copy(package, folder)
+        self.entry = folder
+        self._make_icon(self.link(self.start_menu), folder)
+        if on_desktop:
+            made_for = folder.parent / "other-copy" if self.fault == "wrong target" else folder
+            self._make_icon(desktop, made_for, *([""] if self.fault == "no identity" else []))
+            self.made_desktop = True
+        return 0
+
+    @staticmethod
+    def _copy(package: Path, folder: Path) -> None:
+        """Copy the package, then delete what the previous one alone listed and nobody changed."""
+        before = build_installer.read_sums(folder) if (folder / build_installer.SUMS_NAME).is_file() else {}
+        shutil.copytree(package, folder, dirs_exist_ok=True)
+        for name in set(before) - set(build_installer.read_sums(package)):
+            path = folder / name
+            if build_installer.sha256_file(path) == before[name]:
+                path.unlink()
+                for parent in list(path.relative_to(folder).parents)[:-1]:
+                    if not any((folder / parent).iterdir()):
+                        (folder / parent).rmdir()
+        (folder / "unins000.exe").write_bytes(b"uninstaller")
+
+    def _uninstall(self, folder: Path) -> int:
+        if self.stop_uninstall:
+            self.stop_uninstall = False
+            raise KeyboardInterrupt
+        if self.running:
+            return 1
+        for name in build_installer.read_sums(folder):
+            (folder / name).unlink(missing_ok=True)
+        (folder / build_installer.SUMS_NAME).unlink()
+        (folder / "unins000.exe").unlink()
+        gone = [self.link(self.start_menu)]
+        if (self.made_desktop and self.fault != "uninstall leaves it") or self.fault == "uninstall removes another's":
+            gone.append(self.link(self.desktop))
+        for shortcut in gone:
+            for ending in (".lnk", ".pif"):
+                shortcut.with_suffix(ending).unlink(missing_ok=True)
+        self.made_desktop = False
+        self.entry = None
+        return 0
+
+
+class DesktopShortcutTests(unittest.TestCase):
+    """#5177: the check exercises the optional Desktop shortcut. Runs on every host, with ``_StandInWindows``."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory(prefix="nk-installer-desktop-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.package = self.root / "package"
+        (self.package / "bin").mkdir(parents=True)
+        for name in ("bin/nakagawa_player.exe", "LICENSE", "NOTICE.md", "CREDITS.md"):
+            (self.package / name).write_text(name, encoding="utf-8")
+        stage_install.write_sha256sums(self.package)
+
+    def _check(self, windows: _StandInWindows, *options: str) -> tuple[int, str, str]:
+        """``main`` on the stand-in: its exit code, what it printed and its errors."""
+        windows.packages["setup.exe"] = self.package
+        patch = unittest.mock.patch.object
+        # The verifier alone sees Windows: pathlib and tempfile keep the real ``os``.
+        as_windows = types.SimpleNamespace(name="nt", environ=os.environ, path=os.path)
+        out, err = io.StringIO(), io.StringIO()
+        with patch(verify_installer, "os", as_windows), \
+                unittest.mock.patch.dict(os.environ, {"LOCALAPPDATA": str(windows.local)}), \
+                patch(tempfile, "tempdir", str(windows.temp)), \
+                patch(stage_install, "start_menu_folder", return_value=windows.start_menu), \
+                patch(stage_install, "desktop_folder", return_value=windows.desktop), \
+                patch(stage_install, "write_shortcut", side_effect=windows.write_for_the_check), \
+                patch(stage_install, "read_shortcut_target", side_effect=windows.target_for_the_check), \
+                patch(stage_install, "read_shortcut_app_id", side_effect=lambda link: windows.read(link, "app_id")), \
+                patch(build_installer, "build_installer", side_effect=windows.build), \
+                patch(verify_installer, "_hkcu_key_exists", side_effect=lambda: windows.entry is not None), \
+                patch(verify_installer, "_hklm_key_exists", return_value=False), \
+                patch(verify_installer, "_hold_open", side_effect=windows.hold_open), \
+                patch(verify_installer, "_wait_for", side_effect=lambda condition, _seconds=0.0: condition()), \
+                patch(verify_installer.subprocess, "run", side_effect=windows.run), \
+                unittest.mock.patch("sys.stdout", new=out), unittest.mock.patch("sys.stderr", new=err):
+            code = verify_installer.main(["--installer", "setup.exe", "--package-dir", str(self.package), *options])
+        return code, out.getvalue(), err.getvalue()
+
+    def _left(self, windows: _StandInWindows) -> list[Path]:
+        return [path for folder in (windows.start_menu, windows.desktop, windows.local, windows.temp)
+                for path in folder.rglob("*") if path.is_file()]
+
+    def test_a_right_installer_passes_and_nothing_is_left(self) -> None:
+        windows = _StandInWindows(self.root)
+        code, out, err = self._check(windows)
+        self.assertEqual((code, err), (0, ""))
+        result = json.loads(out)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(len(result["desktop_shortcut"]), 4)
+        self.assertEqual(self._left(windows), [])
+        # The task is selected twice, once to be refused and once to be made, and never otherwise.
+        setups = [command for command in windows.commands if not command[0].endswith("unins000.exe")]
+        self.assertEqual([verify_installer.SELECT_DESKTOP_TASK in command for command in setups],
+                         [False, True, False, False, True])
+
+    def test_the_task_on_the_command_line_is_the_scripts(self) -> None:
+        name = verify_installer.SELECT_DESKTOP_TASK.removeprefix("/TASKS=")
+        script = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn(f'Name: "{name}"', _section(script, "Tasks"))
+        self.assertIn(f"Tasks: {name}", _section(script, "Icons"))
+
+    def test_each_wrong_desktop_shortcut_fails_the_check_by_name(self) -> None:
+        cases = {
+            # Another copy's shortcut, with the task selected.
+            "takes over": ("INSTALLER_TOOK_OVER_DESKTOP_SHORTCUT", "the install that has to refuse"),
+            "deletes, then refuses": ("INSTALLER_TOOK_OVER_DESKTOP_SHORTCUT", "the install that has to refuse"),
+            "refuses with a shortcut made": ("INSTALLER_TOOK_OVER_DESKTOP_SHORTCUT", "Setup exited 7 and installed"),
+            "refuses with files there": ("INSTALLER_TOOK_OVER_DESKTOP_SHORTCUT", "Setup exited 7 and installed"),
+            "refuses with an entry there": ("INSTALLER_TOOK_OVER_DESKTOP_SHORTCUT", "Setup exited 7 and installed"),
+            "fails for another reason": ("INSTALLER_DESKTOP_REFUSAL_UNKNOWN", "Setup exited 1, not 7"),
+            # Another copy's shortcut, with the task unchecked.
+            "unchecked replaces": ("INSTALLER_TOOK_OVER_DESKTOP_SHORTCUT", "removed by an install without"),
+            "uninstall removes another's": ("INSTALLER_TOOK_OVER_DESKTOP_SHORTCUT", "the uninstall of an install"),
+            # Its own.
+            "unasked": ("INSTALLER_UNASKED_DESKTOP_SHORTCUT", "although the task is unchecked"),
+            "task ignored": ("INSTALLER_DESKTOP_SHORTCUT", "was not created"),
+            "wrong target": ("INSTALLER_DESKTOP_SHORTCUT", "other-copy"),
+            "no identity": ("INSTALLER_DESKTOP_SHORTCUT", f"carries '', not '{stage_install.APP_USER_MODEL_ID}'"),
+            "uninstall leaves it": ("INSTALLER_UNINSTALL_LEFT_DESKTOP_SHORTCUT", "is still there"),
+        }
+        for number, (fault, (code, words)) in enumerate(cases.items()):
+            with self.subTest(fault=fault):
+                root = self.root / str(number)
+                root.mkdir()
+                windows = _StandInWindows(root, fault)
+                exit_code, out, err = self._check(windows)
+                self.assertEqual((exit_code, out), (1, ""))
+                self.assertIn(f"{code}: ", err.splitlines()[-1])
+                self.assertIn(words, err)
+                self.assertEqual(self._left(windows), [], "a failed check cleans up too")
+
+    def test_a_desktop_shortcut_that_is_there_before_stops_the_check(self) -> None:
+        windows = _StandInWindows(self.root)
+        mine = windows.link(windows.desktop)
+        mine.write_bytes(b"the person's own shortcut")
+        code, _, err = self._check(windows)
+        self.assertEqual(code, 1)
+        self.assertRegex(err, r"\AINSTALLER_VERIFY_REFUSED: .*desktop")
+        self.assertEqual(mine.read_bytes(), b"the person's own shortcut")
+        self.assertEqual(windows.commands, [], "nothing was started")
+        self.assertEqual(self._left(windows), [mine])
+
+    def test_every_file_that_setup_would_delete_stops_the_check(self) -> None:
+        """Setup deletes a .pif and a .url of the shortcut's name too: a web shortcut that has been there for months."""
+        for place in ("desktop", "start_menu"):
+            for ending in (".lnk", ".pif", ".url"):
+                with self.subTest(place=place, ending=ending):
+                    windows = self._stand_in(f"{place}{ending}")
+                    mine = windows.link(getattr(windows, place)).with_suffix(ending)
+                    mine.write_bytes(b"the person's own")
+                    code, _, err = self._check(windows)
+                    self.assertEqual(code, 1)
+                    self.assertTrue(err.startswith(f"INSTALLER_VERIFY_REFUSED: already on this PC: {mine};"), err)
+                    self.assertEqual((mine.read_bytes(), windows.commands), (b"the person's own", []))
+                    self.assertEqual(self._left(windows), [mine])
+        windows = self._stand_in("other-names")  # what Setup leaves alone is no reason to refuse
+        others = [windows.start_menu / "Nakagawa Recomp.txt", windows.desktop / "Nakagawa Recomp 2.lnk"]
+        for path in others:
+            path.write_bytes(b"other")
+        self.assertEqual(self._check(windows)[0], 0)
+        self.assertEqual(self._left(windows), others)
+
+    def test_an_installed_copy_stops_the_check(self) -> None:
+        windows = self._stand_in("installed")
+        windows.entry = installed = self.root / "Programs" / "Nakagawa"
+        code, _, err = self._check(windows)
+        self.assertEqual((code, windows.commands, windows.entry), (1, [], installed))
+        self.assertTrue(err.startswith("INSTALLER_VERIFY_REFUSED: already on this PC: the installer's uninstall entry;"), err)
+
+    def test_a_shortcut_put_back_never_replaces_a_newer_one(self) -> None:
+        place = self.root / "place"
+        place.mkdir()
+        link = place / "Nakagawa Recomp.lnk"
+        link.write_bytes(b"first")
+        with unittest.mock.patch.object(stage_install, "read_shortcut_target", return_value=""):
+            own = verify_installer.CheckedShortcut(link, self.root / "temp")
+            with verify_installer._others_kept((own,)):
+                link.unlink()
+            self.assertEqual(link.read_bytes(), b"first")
+            with verify_installer._others_kept((own,)):
+                link.write_bytes(b"newer")
+                # Even one that a look just before the write would miss.
+                missed = unittest.mock.patch.object(Path, "exists", return_value=False)
+                missed.start()
+                self.addCleanup(missed.stop)
+            self.assertEqual(link.read_bytes(), b"newer")
+
+    def _stand_in(self, name: str, **options: Any) -> _StandInWindows:
+        root = self.root / name
+        root.mkdir()
+        return _StandInWindows(root, **options)
+
+    def _moments(self) -> int:
+        windows = self._stand_in("count")
+        self.assertEqual(self._check(windows)[0], 0)
+        return windows.moment
+
+    def test_a_persons_shortcut_that_appears_while_the_check_runs_is_kept(self) -> None:
+        """Another real copy's shortcut has the player's taskbar identity too, so the clean-up took it for the check's."""
+        persons_copy = self.root / "Programs" / "Nakagawa"
+        (persons_copy / "bin").mkdir(parents=True)
+        (persons_copy / "bin" / "nakagawa_player.exe").write_bytes(b"player")
+        moments = self._moments()
+        self.assertGreater(moments, 20)
+        # The gap: a shortcut that appears while Setup or its uninstaller runs, which delete that name themselves
+        # before they write or remove their own. No check can prevent it. Counted here, so that it can't grow.
+        gaps = []
+        for place in ("desktop", "start_menu"):
+            for moment in range(1, moments + 1):
+                with self.subTest(place=place, moment=moment):
+                    windows = self._stand_in(f"{place}-{moment}")
+                    theirs = windows.link(getattr(windows, place))
+
+                    def appear(w: _StandInWindows = windows, link: Path = theirs, at: str = place) -> None:
+                        if link in w.deletes:
+                            gaps.append(at)
+                        else:  # also in the place of the check's own one, where that is there at the time
+                            w.write_shortcut(link, persons_copy)
+
+                    before = len(gaps)
+                    windows.at[moment] = appear
+                    code, _, err = self._check(windows)
+                    if len(gaps) > before:
+                        continue
+                    self.assertEqual(code, 1, "a check that was disturbed never passes")
+                    self.assertIn(str(theirs), err)
+                    # Setup is not blamed for a shortcut that it did not make.
+                    self.assertNotIn("INSTALLER_UNASKED_DESKTOP_SHORTCUT", err)
+                    self.assertNotIn("INSTALLER_UNINSTALL_LEFT_DESKTOP_SHORTCUT", err)
+                    self.assertTrue(theirs.is_file(), "the person's shortcut is gone")
+                    self.assertEqual(Path(windows.read(theirs, "target")).parents[1], persons_copy)
+                    self.assertEqual(self._left(windows), [theirs])
+                    self.assertIsNone(windows.entry)
+        # The task's install and its uninstall; in the Start menu all three installs and both uninstalls.
+        self.assertEqual(gaps, ["desktop"] * 2 + ["start_menu"] * 5)
+
+    def test_a_stopped_check_leaves_nothing(self) -> None:
+        def stop() -> None:
+            raise KeyboardInterrupt
+
+        for moment in range(1, self._moments() + 1):
+            with self.subTest(moment=moment):
+                windows = self._stand_in(f"stop-{moment}")
+                windows.at[moment] = stop
+                with self.assertRaises(KeyboardInterrupt):
+                    self._check(windows)
+                self.assertEqual(self._left(windows), [])
+                self.assertIsNone(windows.entry)
+
+    def test_a_check_stopped_again_in_its_uninstall_leaves_no_shortcut(self) -> None:
+        for moment in range(1, self._moments() + 1):
+            with self.subTest(moment=moment):
+                windows = self._stand_in(f"again-{moment}")
+
+                def stop(w: _StandInWindows = windows) -> None:
+                    w.stop_uninstall = True
+                    raise KeyboardInterrupt
+
+                windows.at[moment] = stop
+                with self.assertRaises(KeyboardInterrupt):
+                    self._check(windows)
+                self.assertEqual([path for path in self._left(windows) if path.suffix == ".lnk"], [])
+
+    def test_only_what_the_check_put_there_is_its_own(self) -> None:
+        temp, place = self.root / "temp", self.root / "place"
+        temp.mkdir()
+        place.mkdir()
+        windows = self._stand_in("reader")
+        link = place / "Nakagawa Recomp.lnk"
+        patch = unittest.mock.patch.object
+        with patch(stage_install, "write_shortcut", side_effect=windows.write_shortcut), \
+                patch(stage_install, "read_shortcut_target",
+                      side_effect=lambda path: windows.read(path, "target")) as target:
+            own = verify_installer.CheckedShortcut(link, temp)
+            data = own.put(temp / "other-copy")
+            self.assertEqual(link.read_bytes(), data)
+            target.side_effect = AssertionError("known by its bytes")
+            self.assertTrue(own.is_ours())
+            link.write_bytes(data[:7])  # stopped while it was written
+            self.assertEqual((own.remove(), link.exists()), ("", False))
+            self.assertEqual(own.remove(), "")
+
+            target.side_effect = lambda path: windows.read(path, "target")
+            windows.write_shortcut(link, temp / "install")  # Setup's, which this run made
+            self.assertTrue(verify_installer.CheckedShortcut(link, temp).is_ours())
+            windows.write_shortcut(link, self.root / "temp-of-another" / "install")
+            theirs = link.read_bytes()
+            with self.assertRaisesRegex(build_installer.InstallerError, "INSTALLER_VERIFY_REFUSED: .* appeared while"):
+                own.put(temp / "other-copy")
+            for answer in (lambda path: windows.read(path, "target"), lambda _path: "",
+                           stage_install.InstallError("INSTALL_SHORTCUT_UNREADABLE: synthetic")):
+                target.side_effect = answer
+                self.assertEqual(own.remove(), f"{link} is not this check's and was left as it is")
+            self.assertEqual(link.read_bytes(), theirs)
+
+            def swapped(path: Path) -> str:
+                """The person's takes the place of Setup's while its target is read."""
+                was = windows.read(path, "target")
+                link.write_bytes(theirs)
+                return was
+
+            windows.write_shortcut(link, temp / "install")
+            target.side_effect = swapped
+            self.assertEqual(own.remove(), f"{link} is not this check's and was left as it is")
+            self.assertEqual(link.read_bytes(), theirs)
+
+    def test_another_shortcut_name_is_the_one_that_is_looked_for(self) -> None:
+        name = "Nakagawa Check"
+        windows = self._stand_in("named", shortcut=name)
+        real = windows.desktop / f"{verify_installer.DEFAULT_SHORTCUT_NAME}.lnk"
+        real.write_bytes(b"the real one")
+        code, _, err = self._check(windows, "--shortcut-name", name)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self._left(windows), [real])
+        self.assertEqual(real.read_bytes(), b"the real one")
+
+        for place in ("desktop", "start_menu"):
+            with self.subTest(place=place):
+                windows = self._stand_in(f"named-{place}", shortcut=name)
+                there = windows.link(getattr(windows, place))
+                there.write_bytes(b"one of that name")
+                code, _, err = self._check(windows, "--shortcut-name", name)
+                self.assertEqual(code, 1)
+                self.assertTrue(err.startswith("INSTALLER_VERIFY_REFUSED: "), err)
+                self.assertEqual((windows.commands, there.read_bytes()), ([], b"one of that name"))
 
 
 def _short_path(path: Path) -> str | None:
@@ -901,6 +1659,42 @@ class RealCompilerTests(unittest.TestCase):
             self.assertNotEqual(later["sha256"], digests[0])
 
 
+@unittest.skipUnless(_RUN_COMPILER_TESTS, _NO_COMPILER)
+class RealInterruptedUpgradeTests(unittest.TestCase):
+    """The script's own ``[Files]`` lines in a Setup that only copies: no uninstall entry, shortcut or ``[Code]``."""
+
+    def test_an_interrupted_upgrade_keeps_the_previous_list_until_every_file_is_copied(self):
+        with tempfile.TemporaryDirectory(prefix="nk-installer-interrupt-") as temp:
+            root = Path(temp)
+            package = root / "package"
+            _player_package(package)
+            script = root / "copy-only.iss"
+            script.write_text(
+                "[Setup]\nAppName=Nakagawa copy-only test\nAppVersion=1\nDefaultDirName={autopf}\\" "nakagawa-copy-only-test\n"
+                "PrivilegesRequired=lowest\nUninstallable=no\nCloseApplications=no\nOutputBaseFilename=copy-only\n"
+                "[Files]\n" + "\n".join(_files_lines(SCRIPT.read_text(encoding="utf-8"))) + "\n", encoding="utf-8")
+            compiled = subprocess.run([str(build_installer.find_iscc()), "/Q", f"/DPackageDir={package}", f"/O{root}",
+                                       str(script)], capture_output=True, text=True, timeout=120, check=False)
+            self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+
+            app = root / "app"
+            player = app / "bin" / "nakagawa_player.exe"
+            player.parent.mkdir(parents=True)
+            for path in (player, app / "LICENSE", app / build_installer.SUMS_NAME):
+                path.write_bytes(b"previous")
+            command = [str(root / "copy-only.exe"), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/CURRENTUSER", "/NORESTART",
+                       "/SP-", f"/DIR={app}"]
+            # On Windows an open file cannot be replaced, so Setup stops at the player with other files copied.
+            with player.open("rb"):
+                stopped = subprocess.run(command, timeout=120, check=False)
+            self.assertNotEqual(stopped.returncode, 0)
+            self.assertEqual((app / "LICENSE").read_bytes(), b"licence")
+            self.assertEqual((app / build_installer.SUMS_NAME).read_bytes(), b"previous")
+
+            self.assertEqual(subprocess.run(command, timeout=120, check=False).returncode, 0)
+            self.assertEqual(verify_installer.compare_installed(package, app), [])
+
+
 def _junction(target: Path, link: Path) -> None:
     import _winapi  # Windows only; a junction needs no privilege, unlike a symbolic link
     # The repository's mypy run checks with Linux's stubs, which lack this Windows-only function.
@@ -949,10 +1743,10 @@ class RealProbeTests(unittest.TestCase):
         self.outside = self.root / "outside"
         self.outside.mkdir()
 
-    def run_probe(self, probe: str, **params: Path) -> None:
+    def run_probe(self, probe: str, *, installer: Path | None = None, **params: Path | str) -> None:
         done = self.root / f"done-{probe}.txt"
         done.unlink(missing_ok=True)
-        command = [str(self.probe), f"/PROBE={probe}", *(f"/{name}={value}" for name, value in params.items()),
+        command = [str(installer or self.probe), f"/PROBE={probe}", *(f"/{name}={value}" for name, value in params.items()),
                    f"/DONE={done}"]
         process = subprocess.Popen(command)
         try:
@@ -961,6 +1755,59 @@ class RealProbeTests(unittest.TestCase):
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True, check=False)
             self.fail("the probe did not exit: Setup was built without its TestProbe hook (nothing was installed)")
         self.assertEqual(done.read_text(encoding="utf-8"), probe)  # the routine ran; not a vacuous pass
+
+    def test_uninstall_credential_probe_uses_consent_identity_and_error(self):
+        for name, post, confirmed, silent, code in (
+            ("wrong-step", "0", "1", "0", "0"),
+            ("unchecked", "1", "0", "0", "0"),
+            ("silent", "1", "1", "1", "0"),
+            ("removed", "1", "1", "0", "0"),
+            ("already-absent", "1", "1", "0", "1168"),
+            ("failed", "1", "1", "0", "5"),
+        ):
+            with self.subTest(case=name):
+                root = self.root / name
+                (root / "config").mkdir(parents=True)
+                out = self.root / f"{name}.txt"
+                self.run_probe("credential", ROOT=root, OUT=out, POST=post, CONFIRMED=confirmed,
+                               SILENTCASE=silent, CODE=code)
+                removed = post == confirmed == "1" and silent == "0"
+                self.assertEqual((root / "config").exists(), not removed)
+                self.assertEqual(out.exists(), removed)
+                if removed:
+                    lines = ["NakagawaRecomp/RetroAchievements 1 0"]
+                    if code == "5":
+                        lines.append("Could not remove the RetroAchievements credential (Windows error 5).")
+                    self.assertEqual(out.read_text(encoding="utf-8").splitlines(), lines)
+
+        renamed = self.root / "renamed-package"
+        _player_package(renamed)
+        with unittest.mock.patch.dict(os.environ, {"NK_APP_NAME": "Probe Player", "NK_APP_ID": "Probe.Player"}):
+            summary = build_installer.build_installer(
+                renamed, "0.0.2", self.root / "renamed-out", source_date_epoch=1793900000,
+                verify_runtime=lambda _bin: None, extra_defines={"TestProbe": "1"})
+        data = self.root / "renamed-data"
+        (data / "config").mkdir(parents=True)
+        out = self.root / "renamed.txt"
+        self.run_probe("credential", installer=Path(summary["installer"]), ROOT=data, OUT=out)
+        self.assertFalse((data / "config").exists())
+        self.assertEqual(out.read_text(encoding="utf-8").splitlines(), ["ProbePlayer/RetroAchievements 1 0"])
+
+    def test_the_uninstall_page_names_the_folder_that_stays(self):
+        out = self.root / "heading.txt"
+        app = self.root / "app"
+        root = self.root / "local" / "Nakagawa"
+        (app / "bin").mkdir(parents=True)
+        (app / "bin" / "portable.txt").touch()  # the marker alone: no data was kept there yet
+        self.run_probe("heading", APP=app, ROOT=root, OUT=out)
+        self.assertEqual(out.read_text(encoding="utf-8"),
+                         f"This removes the program. Your imported games, saves and settings stay in {root} unless you "
+                         "tick the box below.")
+        (app / "bin" / "data").mkdir()
+        self.run_probe("heading", APP=app, ROOT=root, OUT=out)
+        self.assertEqual(out.read_text(encoding="utf-8"),
+                         f"This removes the program. Your games, saves and settings in {app / 'bin' / 'data'} stay. "
+                         f"The box below is only about those in {root}.")
 
     def same_path(self, a: str, b: str) -> str:
         out = self.root / "samepath.txt"
@@ -1001,6 +1848,8 @@ class RealProbeTests(unittest.TestCase):
         (base / "data" / "library" / "deep" / "save.bin").write_bytes(b"save")
         (base / "other").mkdir()
         (base / "other" / "untouched.txt").write_text("not a data folder", encoding="utf-8")
+        (base / "saves-backup-20261222-101112").mkdir()  # what a factory reset leaves beside the folder it moved
+        (base / "saves-backup-20261222-101112" / "save.bin").write_bytes(b"backup")
         return base
 
     def test_the_data_delete_removes_junctions_as_links_and_read_only_files(self):
@@ -1014,6 +1863,9 @@ class RealProbeTests(unittest.TestCase):
         read_only = base / "saves" / "slot.bin"
         read_only.write_bytes(b"slot")
         os.chmod(read_only, 0o444)
+        portable = self.root / "local" / "Nakagawa portable" / "bin" / "data" / "saves" / "save.bin"
+        portable.parent.mkdir(parents=True)  # a data root of its own, beside the default one
+        portable.write_bytes(b"portable")
         self.run_probe("userdata", ROOT=base)
         for name in ("config", "data", "logs", "saves"):
             with self.subTest(name):
@@ -1022,6 +1874,8 @@ class RealProbeTests(unittest.TestCase):
         self.assertEqual(cache_kept.read_text(encoding="utf-8"), "keep me")
         self.assertEqual(kept.read_text(encoding="utf-8"), "keep me")
         self.assertEqual((base / "other" / "untouched.txt").read_text(encoding="utf-8"), "not a data folder")
+        self.assertEqual((base / "saves-backup-20261222-101112" / "save.bin").read_bytes(), b"backup")
+        self.assertEqual(portable.read_bytes(), b"portable")
 
     def test_the_data_delete_removes_symbolic_links_as_links(self):
         base = self._data_root()

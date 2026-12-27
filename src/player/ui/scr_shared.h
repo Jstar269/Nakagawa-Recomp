@@ -58,6 +58,15 @@ static inline const char *safe_text(const char *text, const char *fallback) {
     return text != NULL && text[0] != '\0' ? text : fallback;
 }
 
+/* What a screen reader is told of a control whose name stands beside it: the row's name, its
+   value (NULL: none) and what the control does (NULL: the name says it). */
+static inline void access_row(NkUi *ui, NkUiId id, const char *name, const char *value,
+                              const char *does) {
+    nk_ui_access_set(ui, id, name);
+    nk_ui_access_add(ui, id, value);
+    nk_ui_access_add(ui, id, does);
+}
+
 /* A page's body between the top bar and the prompt bar is a scroll container at
    every text size: content taller than that room (a title page with its
    starting card, what to expect and Enhancements in a 1280 x 720 window, say)
@@ -88,6 +97,9 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_TITLE FLOW_ID(0x000023u)
 #define FLOW_ID_LEAD FLOW_ID(0x000024u)
 #define FLOW_ID_BUILD_CONTENT FLOW_ID(0x000025u)
+#define FLOW_ID_FRAME FLOW_ID(0x000026u)  /* the card around FLOW_ID_CARD and its foot */
+#define FLOW_ID_FOOT FLOW_ID(0x000027u)
+#define FLOW_ID_FIT FLOW_ID(0x000028u)
 #define FLOW_ID_STAGES FLOW_ID(0x000030u)
 #define FLOW_ID_STAGES_SPAN 0x10u
 #define FLOW_ID_STAGE_LABELS FLOW_ID(0x000130u)
@@ -100,6 +112,7 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_NOTICE FLOW_ID(0x000044u)
 #define FLOW_ID_SPEED FLOW_ID(0x000045u)          /* the build card's Build speed line */
 #define FLOW_ID_QUEUE_LINE FLOW_ID(0x000046u)  /* the build card's build queue line */
+#define FLOW_ID_COMPILED FLOW_ID(0x000047u)    /* a built card's line in place of the log */
 #define FLOW_ID_LOG FLOW_ID(0x000050u)
 #define FLOW_ID_LOG_SPAN 0x10u
 #define FLOW_ID_ROWS FLOW_ID(0x000060u)
@@ -118,6 +131,7 @@ static inline uint32_t note_rgba(const NkUiTheme *theme, PlayerUiNoteKind kind) 
 #define FLOW_ID_NICKNAME_FIELD FLOW_ID(0x000300u)  /* the nickname editor's box (#2197) */
 #define FLOW_ID_NICKNAME_TEXT FLOW_ID(0x000301u)
 #define FLOW_ID_NICKNAME_NOTE FLOW_ID(0x000302u)   /* why Done was refused */
+#define FLOW_ID_NICKNAME_ENTRY FLOW_ID(0x000304u)  /* the box, its count and that note */
 #define FLOW_ID_NICKNAME_COUNT FLOW_ID(0x000303u)  /* "12 / 32 bytes" */
 #define FLOW_ID_NICKNAME_KEYS FLOW_ID(0x000310u)   /* its keyboard's rows (ui_keyboard.h) */
 #define FLOW_ID_NICKNAME_KEYS_SPAN 0x10u           /* UI_KEYBOARD_PART_COUNT */
@@ -190,6 +204,11 @@ typedef struct {
 /* Frame and box helpers (scr_flow.c). */
 PlayerUiAction scr_cancel_job(NkUi *ui, float width, float height, bool download);
 float scr_flow_begin(NkUi *ui, float width, float height, float card_width);
+float scr_flow_begin_footed(NkUi *ui, float width, float height, float card_width);
+bool scr_flow_foot(NkUi *ui);
+float scr_flow_room(float height);
+bool scr_flow_fit_begin(NkUi *ui, NkUiId text, float height);
+float scr_flow_text_max(NkUi *ui, NkUiId text, float height, NkUiTypeRole role);
 void scr_flow_end(NkUi *ui, const char *hint, const NkUiPromptItem *prompts, size_t count);
 void scr_flow_eyebrow(NkUi *ui, const char *marker, const char *text, uint32_t rgba);
 NkUiStyle scr_flow_box_style(const NkUiTheme *theme, uint32_t fill);

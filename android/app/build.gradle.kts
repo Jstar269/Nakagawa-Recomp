@@ -422,6 +422,20 @@ val generateProjectFonts = tasks.register<Exec>("generateProjectFonts") {
     }
 }
 
+// The licence texts of the components inside the project's own libraries (libchdr, Zstandard, miniz,
+// rcheevos, FFmpeg's ATRAC decoder and the rest), as tools/package_notices.py writes them for the
+// Windows packages, with the index and the source and relink pages. It fails when a text is missing.
+val projectNotices: File = layout.buildDirectory.dir("generated/nk-notices").get().asFile
+val generateProjectNotices = tasks.register<Exec>("generateProjectNotices") {
+    description = "Generates the third-party notices (tools/package_notices.py)"
+    workingDir = repoRoot
+    commandLine(pythonProgram, "tools/package_notices.py", projectNotices.path)
+    doFirst {
+        projectNotices.deleteRecursively()
+        projectNotices.mkdirs()
+    }
+}
+
 // The files the app unpacks on first start (LauncherActivity): the UI fonts, the project's
 // replacement PSP fonts, the launcher music's track (#2207), the bundled Redump PSP list the disc
 // check reads, the runtime's VFPU lookup tables (assets/vfpu, with their PROVENANCE.json), and for
@@ -430,6 +444,7 @@ val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
     // The licence texts below are read from the pinned checkout the native build compiles.
     dependsOn(fetchNativeDeps)
     dependsOn(generateProjectFonts)
+    dependsOn(generateProjectNotices)
     into(bundledAssets)
     from(File(repoRoot, "assets/fonts/ui")) { into("app/assets/fonts/ui") }
     from(projectFontDir) {
@@ -437,14 +452,19 @@ val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
         into("app/font")
     }
     // libSDL3_ttf.so carries SDL_ttf (zlib), FreeType (FTL), HarfBuzz (MIT), plutosvg and plutovg
-    // (MIT); the APK ships their licence texts, the same texts the pinned checkout holds. The fonts'
-    // own OFL texts sit beside them.
+    // (MIT), with FreeType's BDF and PCF drivers and HarfBuzz's ms-use data under texts of their own,
+    // and libSDL3.so carries yuv2rgb (BSD); the APK ships their licence texts, the same texts the
+    // pinned checkout holds. The fonts' own OFL texts sit beside them.
     from(File(depsDir, "SDL_ttf/LICENSE.txt")) { into("app/assets/licenses"); rename { "SDL_ttf-LICENSE.txt" } }
     from(File(depsDir, "SDL_ttf/external/freetype/LICENSE.TXT")) { into("app/assets/licenses"); rename { "FreeType-LICENSE.TXT" } }
     from(File(depsDir, "SDL_ttf/external/freetype/docs/FTL.TXT")) { into("app/assets/licenses"); rename { "FreeType-FTL.TXT" } }
     from(File(depsDir, "SDL_ttf/external/harfbuzz/COPYING")) { into("app/assets/licenses"); rename { "HarfBuzz-COPYING" } }
     from(File(depsDir, "SDL_ttf/external/plutosvg/LICENSE")) { into("app/assets/licenses"); rename { "plutosvg-LICENSE" } }
     from(File(depsDir, "SDL_ttf/external/plutovg/LICENSE")) { into("app/assets/licenses"); rename { "plutovg-LICENSE" } }
+    from(File(depsDir, "SDL/src/video/yuv2rgb/LICENSE")) { into("app/assets/licenses"); rename { "yuv2rgb-LICENSE" } }
+    from(File(depsDir, "SDL_ttf/external/freetype/src/bdf/README")) { into("app/assets/licenses"); rename { "FreeType-bdf-README" } }
+    from(File(depsDir, "SDL_ttf/external/freetype/src/pcf/README")) { into("app/assets/licenses"); rename { "FreeType-pcf-README" } }
+    from(File(depsDir, "SDL_ttf/external/harfbuzz/src/ms-use/COPYING")) { into("app/assets/licenses"); rename { "HarfBuzz-ms-use-COPYING" } }
     // The project's licence text (the GNU GPL version 3, under which the whole program is
     // distributed; the project's own files are GPL-3.0-or-later, NOTICE.md), notices and credits
     // go with every APK, as they go with the Windows ZIP, byte for byte as the repository holds
@@ -452,6 +472,7 @@ val stageBundledAssets = tasks.register<Sync>("stageBundledAssets") {
     from(File(repoRoot, "LICENSE")) { into("app/assets/licenses") }
     from(File(repoRoot, "NOTICE.md")) { into("app/assets/licenses") }
     from(File(repoRoot, "CREDITS.md")) { into("app/assets/licenses") }
+    from(File(projectNotices, "THIRD_PARTY_NOTICES")) { into("app/assets/licenses/THIRD_PARTY_NOTICES") }
     from(File(repoRoot, "assets/music/launcher/ChillLofi.ogg")) { into("app/assets/music/launcher") }
     from(File(repoRoot, "assets/redump")) { into("app/assets/redump") }
     // TitleActivity runs from the app files directory. The runtime loads these

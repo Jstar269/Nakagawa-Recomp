@@ -27,6 +27,8 @@
 #define PSMF_ERR_INVALID_VALUE 0x800001feu
 #define PSMF_ERR_PRIV_REQUIRED 0x80000023u
 /* scePsmfPlayerStart playMode values (PSMF_PLAYER_MODE_*). */
+#define PSMF_PLAY_MODE_SLOW 1u
+#define PSMF_PLAY_MODE_STEP 2u
 #define PSMF_PLAY_MODE_PAUSE 3u
 #define PSMF_PLAY_MODE_FORWARD 4
 #define PSMF_PLAY_MODE_REWIND 5
@@ -426,11 +428,16 @@ static void psmf_media_reset(SrPsmfPlayer *p) {
     p->videoClockValid = p->audioClockValid = 0;
     p->auPtsHead = p->auPtsCount = 0; p->auPtsLost = 0;
     p->displayPts = 0; p->displayPtsValid = 0; p->videoDrained = 0;
+    free(p->heldPicture);
+    p->heldPicture = NULL;
+    p->heldCapacity = 0; p->heldValid = 0;
     p->videoFramesOut = p->audioBlocksOut = p->videoErrors = p->audioErrors = 0;
     p->audioUpmixBlocks = p->audioFormatRejects = 0;
     /* Every caller resets or replaces the producer in the same breath, so the named
      * boundary goes with it: a fresh stream may be rejected, and may say so once. */
     p->rejectNamed = 0;
+    free(p->againPixels);
+    p->againPixels = NULL;
 }
 
 /* Give back everything a player acquired -- queued access units, the producer, the H.264
@@ -533,6 +540,79 @@ static void psmf_video_pump(SrPsmfPlayer *p) {
     }
 }
 
+/* What the video getter owes the guest now.  Play modes 1 and 2 follow the counts of one recorded
+ * movie, not a measured rule (#5801): pspautotests tests/video/psmfplayer/playmode.expected
+ * (49ed32cd, recorded on a PSP; corroborative, not measured by this project) sets the mode of a
+ * playing movie and calls Update and GetVideoData 100 times.  Mode 1 wrote 32 pictures and the
+ * movie's time changed 17 times; mode 2 wrote 3 and changed it once.  Those counts are spread
+ * evenly over each 100 updates; a picture that does not advance the time is the last one again.
+ *
+ * Which updates gave a picture is not recorded, nor whether a PSP counts updates or time, nor what
+ * a call without a picture returns (here NO_DATA, as when the decoder has none).  In mode 2 one
+ * step and then a standstill fits the counts as well, but such a movie never ends.  Setting the
+ * mode it already has does not start the count again.  The recording says nothing about sound: it
+ * is handed out as in mode 0. */
+enum { PSMF_DUE_NOTHING, PSMF_DUE_AGAIN, PSMF_DUE_NEXT };
+static int psmf_mode_picture_due(const SrPsmfPlayer *p) {
+    uint32_t pictures, advances;   /* per 100 updates */
+    if (p->playMode == PSMF_PLAY_MODE_SLOW) { pictures = 32u; advances = 17u; }
+    else if (p->playMode == PSMF_PLAY_MODE_STEP) { pictures = 3u; advances = 1u; }
+    else return PSMF_DUE_NEXT;
+    if (p->modePictures * 100u >= p->modeUpdates * pictures) return PSMF_DUE_NOTHING;
+    if (!p->againPixels || p->modeAdvances * 100u < p->modeUpdates * advances) return PSMF_DUE_NEXT;
+    return PSMF_DUE_AGAIN;
+}
+
+/* Count the picture just written at displaybuf, and keep a copy: the guest may draw over that
+ * buffer or pass another one before the picture is due again. */
+static void psmf_mode_picture_advanced(SrPsmfPlayer *p, uint32_t displaybuf, int bufw, int pixelMode,
+                                       const SrH264FrameInfo *info) {
+    if (p->playMode != PSMF_PLAY_MODE_SLOW && p->playMode != PSMF_PLAY_MODE_STEP) return;
+    p->modePictures++;
+    p->modeAdvances++;
+    free(p->againPixels);
+    p->againPixels = NULL;
+    const uint32_t bpp = info->delivered_format == SR_H264_PIXEL_8888 ? 4u : 2u;
+    const uint32_t width = (uint32_t)(info->width < bufw ? info->width : bufw);
+    const uint32_t height = (uint32_t)info->height, row = width * bpp;
+    SrGuestRectSpan span;
+    if (!sr_guest_rect_geometry(displaybuf, 0u, 0u, (uint32_t)bufw, width, height, bpp, &span)) return;
+    uint8_t *copy = (uint8_t *)malloc((size_t)row * height);
+    if (!copy) return;
+    for (uint32_t y = 0; y < height; y++) {
+        if (!sr_guest_copy_in(copy + (size_t)y * row, displaybuf + y * span.row_pitch, row)) {
+            free(copy);
+            return;
+        }
+    }
+    p->againPixels = copy;
+    p->againWidth = width;
+    p->againHeight = height;
+    p->againBpp = bpp;
+    p->againPixelMode = pixelMode;
+}
+
+/* The last new picture and its time once more.  1 = written, 0 = the copy does not fit this call:
+ * the guest changed the pixel mode since. */
+static int psmf_mode_picture_again(SrPsmfPlayer *p, uint32_t displaybuf, int bufw, int pixelMode,
+                                   int64_t *pts_out) {
+    if (p->againPixelMode != pixelMode) return 0;
+    const uint32_t row = p->againWidth * p->againBpp;
+    const uint32_t width = p->againWidth < (uint32_t)bufw ? p->againWidth : (uint32_t)bufw;
+    SrGuestRectSpan span;
+    if (!sr_guest_rect_geometry(displaybuf, 0u, 0u, (uint32_t)bufw, width, p->againHeight, p->againBpp,
+                                &span) ||
+        !sr_guest_span_writable_any_view(span.first, span.total_bytes)) return 0;
+    for (uint32_t y = 0; y < p->againHeight; y++)
+        sr_guest_copy_out(displaybuf + y * span.row_pitch, p->againPixels + (size_t)y * row,
+                          width * p->againBpp);
+    sr_video_frame_note(span.first, span.total_bytes);
+    sr_movie_note_picture(p->guest, displaybuf, (uint32_t)bufw, (uint32_t)pixelMode, width, p->againHeight);
+    p->modePictures++;
+    *pts_out = p->displayPts;
+    return 1;
+}
+
 /* Parser EOF can precede submission of producer-owned or player-owned tail AUs.  A backend's
  * first EOS call closes the decoder input; allow it only after both queues and the producer's
  * trailing video bytes have been handed to the backend. */
@@ -563,11 +643,72 @@ uint32_t sr_hle_test_psmf_video_submit_limit(int producer_eof) {
 }
 #endif
 
+/* Keep a copy of the picture just written at displaybuf.  The guest may draw over that buffer or
+ * hand in another one, so a paused player cannot go back to it.  The bytes are read where
+ * sr_guest_copy_out() has just put them, so nothing needs to be read back from the GPU. */
+static void psmf_picture_hold(SrPsmfPlayer *p, uint32_t displaybuf, uint32_t bufw, int pixelMode,
+                              const SrH264FrameInfo *info) {
+    const uint32_t bpp = info->delivered_format == SR_H264_PIXEL_8888 ? 4u : 2u;
+    const uint32_t width = (uint32_t)info->width < bufw ? (uint32_t)info->width : bufw;
+    const uint32_t height = (uint32_t)info->height, row = width * bpp;
+    SrGuestRectSpan span;
+    p->heldValid = 0;
+    if (!sr_guest_rect_geometry(displaybuf, 0u, 0u, bufw, width, height, bpp, &span) ||
+        !sr_guest_span_writable_any_view(span.first, span.total_bytes)) return;
+    if (p->heldCapacity < row * height) {
+        uint8_t *grown = (uint8_t *)realloc(p->heldPicture, (size_t)row * height);
+        if (!grown) return;
+        p->heldPicture = grown;
+        p->heldCapacity = row * height;
+    }
+    uint8_t *out = p->heldPicture;
+    for (uint32_t y = 0; y < height; y++) {
+        for (uint32_t at = displaybuf + y * span.row_pitch, left = row; left;) {
+            const uint32_t run = sr_guest_host_run(at, left);
+            memcpy(out, SR_HOST(at), run);
+            out += run; at += run; left -= run;
+        }
+    }
+    p->heldWidth = width;
+    p->heldHeight = height;
+    p->heldBpp = bpp;
+    p->heldPixelMode = pixelMode;
+    p->heldValid = 1;
+}
+
+/* The movie upscaler (#2111, ge_shared.h; a no-op unless SR_MOVIE_UPSCALE is on) and the texture
+ * dump learn that a movie picture sits at [span.first, +total_bytes). */
+static void psmf_picture_note(const SrPsmfPlayer *p, uint32_t displaybuf, uint32_t bufw,
+                              uint32_t width, uint32_t height, uint32_t format, const SrGuestRectSpan *span) {
+    if (span) sr_video_frame_note(span->first, span->total_bytes);
+    sr_movie_note_picture(p->guest, displaybuf, bufw, format, width, height);
+}
+
+/* A paused player's picture: the last one again, with its own time, into the buffer of this call.
+ * Nothing is decoded or taken, so playing on continues with the next picture, in step with the
+ * audio getter, which gives nothing while paused.  1 = written, 0 = no copy to give (the pixel
+ * mode was changed during the pause, or the host had no memory for the copy). */
+static int psmf_picture_again(const SrPsmfPlayer *p, uint32_t displaybuf, uint32_t bufw, int pixelMode) {
+    if (!p->heldValid || p->heldPixelMode != pixelMode) return 0;
+    const uint32_t width = p->heldWidth < bufw ? p->heldWidth : bufw;
+    const uint32_t held_row = p->heldWidth * p->heldBpp;
+    SrGuestRectSpan span;
+    if (!width || !sr_guest_rect_geometry(displaybuf, 0u, 0u, bufw, width, p->heldHeight, p->heldBpp, &span) ||
+        !sr_guest_span_writable_any_view(span.first, span.total_bytes)) return 0;
+    for (uint32_t y = 0; y < p->heldHeight; y++)
+        sr_guest_copy_out(displaybuf + y * span.row_pitch, p->heldPicture + (size_t)y * held_row, width * p->heldBpp);
+    psmf_picture_note(p, displaybuf, bufw, width, p->heldHeight, (uint32_t)pixelMode, &span);
+    return 1;
+}
+
 /* One decoded picture straight into the guest display buffer.  1 = written, 0 = nothing
  * ready yet, -1 = decoder failure. */
 static int psmf_video_take(SrPsmfPlayer *p, uint32_t displaybuf, int bufw,
                            int pixelMode, int64_t *pts_out) {
     if (!p || p->h264 < 0) return 0;
+    const int due = psmf_mode_picture_due(p);
+    if (due == PSMF_DUE_NOTHING) return 0;
+    if (due == PSMF_DUE_AGAIN) return psmf_mode_picture_again(p, displaybuf, bufw, pixelMode, pts_out);
     int eos = psmf_video_eos_ready(p);
     SrH264FrameTarget target;
     SrH264FrameInfo info;
@@ -611,24 +752,25 @@ static int psmf_video_take(SrPsmfPlayer *p, uint32_t displaybuf, int bufw,
     {
         /* Presentation-boundary measurement: remember where this picture now sits in guest
          * memory so the display present that shows it can be matched (diagnostics only). */
-        SrGuestRectSpan span;
+        SrGuestRectSpan span, *picture = NULL;
         if (bufw > 0 && sr_guest_rect_geometry(displaybuf, 0u, 0u, (uint32_t)bufw,
                                                (uint32_t)info.width, (uint32_t)info.height,
                                                info.delivered_format == SR_H264_PIXEL_8888 ? 4u : 2u,
                                                &span)) {
             psmf_av_delivered(PSMF_AV_VIDEO, span.first, span.total_bytes, value, 1);
-            sr_video_frame_note(span.first, span.total_bytes);   /* the texture dump skips a movie picture */
+            picture = &span;
         } else
             psmf_av_delivered(PSMF_AV_VIDEO, displaybuf, 0u, value, 1);
+        /* delivered_format is one of the four SR_H264_PIXEL_* formats from 5650 on (checked
+         * above), so the difference is 0..3. */
+        if (bufw > 0) {
+            psmf_picture_note(p, displaybuf, (uint32_t)bufw, (uint32_t)info.width, (uint32_t)info.height,
+                              (uint32_t)(info.delivered_format - SR_H264_PIXEL_5650), picture);
+            psmf_picture_hold(p, displaybuf, (uint32_t)bufw, pixelMode, &info);
+        }
     }
-    /* Movie provenance (#2111, ge_shared.h): the picture now in the display buffer, for the
-     * movie upscaler. A no-op unless SR_MOVIE_UPSCALE is on. delivered_format is one of the
-     * four SR_H264_PIXEL_* formats from 5650 on (checked above), so the difference is 0..3. */
-    if (bufw > 0)
-        sr_movie_note_picture(p->guest, displaybuf, (uint32_t)bufw,
-                              (uint32_t)(info.delivered_format - SR_H264_PIXEL_5650),
-                              (uint32_t)info.width, (uint32_t)info.height);
     p->videoFramesOut++;
+    psmf_mode_picture_advanced(p, displaybuf, bufw, pixelMode, &info);
     return 1;
 }
 
@@ -912,6 +1054,7 @@ static uint32_t h_PsmfStart(CpuState *s) {
     p->audioCodec = ac;
     p->audioStreamNum = as;
     p->playMode = (uint32_t)mode;
+    p->modeUpdates = p->modePictures = p->modeAdvances = 0;
     p->playSpeed = (uint32_t)speed;
     p->currentPts = pts;
     p->warmup = 0;
@@ -931,7 +1074,7 @@ static uint32_t h_PsmfStart(CpuState *s) {
  * Core/HLE/scePsmf.cpp (3f40ddc8).  A player that is not playing yet answers INVALID_STATUS, a mode outside
  * PLAY..REWIND (0..5) INVALID_CONFIG, and FORWARD or REWIND on a PSMF without entry points (BASIC player)
  * INVALID_STREAM; only FORWARD and REWIND take the new speed.  The mode itself is what the getters read:
- * PAUSE stops the audio getter, as scePsmfPlayerStart's mode does. */
+ * PAUSE stops the audio getter and holds the picture, as scePsmfPlayerStart's mode does. */
 static uint32_t h_PsmfChangePlayMode(CpuState *s){
     SrPsmfPlayer *p = psmf_find(A0, 0);
     if (!p || p->status < PSMF_STATUS_PLAYING) return PSMF_ERR_STATUS;
@@ -944,6 +1087,7 @@ static uint32_t h_PsmfChangePlayMode(CpuState *s){
     if (psmf_log_on())
         fprintf(stderr, "PSMF_PLAY_MODE: player=0x%08x mode %u -> %d speed=%d\n", A0, p->playMode, mode,
                 (int32_t)A2);
+    if (p->playMode != (uint32_t)mode) p->modeUpdates = p->modePictures = p->modeAdvances = 0;
     p->playMode = (uint32_t)mode;
     return 0;
 }
@@ -1041,6 +1185,7 @@ static uint32_t h_PsmfGetPsmfInfo(CpuState *s) {
 static uint32_t h_PsmfUpdate(CpuState *s) {
     SrPsmfPlayer *p = psmf_find(A0, 0);
     if (!p || p->status < PSMF_STATUS_PLAYING) return PSMF_ERR_STATUS;
+    p->modeUpdates++;
     psmf_produce(p);
     psmf_video_pump(p);
     if (p->status == PSMF_STATUS_PLAYING && psmf_reached_end(p)) {
@@ -1060,7 +1205,14 @@ static uint32_t h_PsmfUpdate(CpuState *s) {
  * guest buffer the decoded picture is written into; the call fills d->displaypts and returns
  * 0 only when a decoder really produced a frame.  Field layout and error behaviour follow the
  * public PSP player contract. Its initial NO_DATA gate precedes decode, so no decoded picture
- * enters the warm-up-held disposition on this path. */
+ * enters the warm-up-held disposition on this path.
+ *
+ * Paused, the call succeeds and gives the last picture again (#5639).  pspautotests
+ * tests/video/psmfplayer at 49ed32cd5890d3817d18d253fa7ea95b7faa8279 (recorded on a PSP;
+ * corroborative, not measured by this project): getvideodata.expected "Paused" returns 0 with the
+ * same time and a written buffer, and playmode.expected mode 3 leaves the current time still for
+ * 100 calls after one more picture; that one more picture is not reproduced.  A player paused
+ * before its first picture still gives that one: unmeasured, and there is nothing to repeat. */
 static uint32_t h_PsmfGetVideo(CpuState *s) {
     s_psmf_getvideo++;
     SrPsmfPlayer *p = psmf_find(A0, 0);
@@ -1077,12 +1229,16 @@ static uint32_t h_PsmfGetVideo(CpuState *s) {
     p->warmup = PSMF_WARMUP_FRAMES;
     if (!displaybuf || !sr_guest_span_writable_any_view(displaybuf, 4u))
         return PSMF_ERR_INVALID_POINTER;
-    psmf_produce(p);
-    psmf_video_pump(p);
+    const uint32_t stride = bufw == 0 ? 512u : (uint32_t)bufw & ~1u;
     int64_t pts = 0;
-    int r = psmf_video_take(p, displaybuf, bufw == 0 ? 512 : (int)((uint32_t)bufw & ~1u),
-                            (int)p->pixelMode, &pts);
-    if (r <= 0) return PSMF_ERR_NO_DATA;
+    if (p->playMode == PSMF_PLAY_MODE_PAUSE && p->displayPtsValid) {
+        if (!psmf_picture_again(p, displaybuf, stride, (int)p->pixelMode)) return PSMF_ERR_NO_DATA;
+        pts = p->displayPts;
+    } else {
+        psmf_produce(p);
+        psmf_video_pump(p);
+        if (psmf_video_take(p, displaybuf, (int)stride, (int)p->pixelMode, &pts) <= 0) return PSMF_ERR_NO_DATA;
+    }
     sched_delay_current(PSMF_VIDEO_DATA_DELAY_US);
     MEM_W32(A1 + 4, displaybuf);
     MEM_W32(A1 + 8, (uint32_t)pts);

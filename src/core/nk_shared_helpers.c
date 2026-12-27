@@ -417,17 +417,53 @@ void nk_shared_format_size(char *out, size_t out_capacity, uint64_t bytes) {
     }
 }
 
-static void boot_event_write_line(FILE *stream, const char *format, uint64_t timestamp_ns,
-                                  va_list args) {
+size_t nk_shared_event_line_format(char *out, size_t out_capacity, bool fresh_line,
+                                   uint64_t timestamp_ns, const char *format, va_list args) {
+    static const char prefix[] = "BOOT_EVENT ";
+    const size_t start = fresh_line ? 1u : 0u;
+    char stamp[32] = "";
     va_list copy;
-    va_copy(copy, args);
-    vfprintf(stream, format, copy);
-    va_end(copy);
+    if (!out || out_capacity < NK_EVENT_LINE_BUFFER_BYTES) return 0u;
+    if (fresh_line) out[0] = '\n';
     if (timestamp_ns != 0u) {
-        fprintf(stream, " t_ns=%llu\n", (unsigned long long)timestamp_ns);
-    } else {
-        fputc('\n', stream);
+        snprintf(stamp, sizeof(stamp), " t_ns=%llu", (unsigned long long)timestamp_ns);
     }
+    va_copy(copy, args);
+    int length = vsnprintf(out + start, NK_EVENT_LINE_MAX + 1u, format, copy);
+    va_end(copy);
+    if (length < 0) {
+        length = snprintf(out + start, NK_EVENT_LINE_MAX + 1u,
+                          "BOOT_EVENT phase=event_not_written reason=format");
+    } else if ((size_t)length + strlen(stamp) > NK_EVENT_LINE_MAX) {
+        /* The start of the refused event says which one it was. Its own "BOOT_EVENT " is left
+           out, so no reader takes this line for the event it stands for. */
+        char head[NK_EVENT_LINE_HEAD_BYTES + 1u];
+        const char *text = out + start;
+        if (strncmp(text, prefix, sizeof(prefix) - 1u) == 0) text += sizeof(prefix) - 1u;
+        size_t kept = strcspn(text, "\r\n");
+        if (kept > NK_EVENT_LINE_HEAD_BYTES) kept = NK_EVENT_LINE_HEAD_BYTES;
+        memcpy(head, text, kept);
+        head[kept] = '\0';
+        length = snprintf(out + start, NK_EVENT_LINE_MAX + 1u,
+                          "BOOT_EVENT phase=event_not_written reason=too_long bytes=%llu "
+                          "limit=%u event=%s",
+                          (unsigned long long)((size_t)length + strlen(stamp)),
+                          (unsigned)NK_EVENT_LINE_MAX, head);
+    }
+    size_t used = start + (size_t)length;
+    memcpy(out + used, stamp, strlen(stamp));
+    used += strlen(stamp);
+    out[used++] = '\n';
+    out[used] = '\0';
+    return used;
+}
+
+/* One line, one fwrite. What the stream still holds goes out first, so a buffered stream has
+   room for the whole line and its flush is one write too. */
+static void event_line_put(FILE *stream, const char *line, size_t length) {
+    (void)fflush(stream);
+    (void)fwrite(line, 1u, length, stream);
+    (void)fflush(stream);
 }
 
 static FILE *open_boot_event_file(void) {
@@ -446,12 +482,14 @@ static FILE *open_boot_event_file(void) {
 void nk_shared_boot_event_vwrite(FILE *stderr_stream, uint64_t timestamp_ns,
                                  const char *format,
                                  va_list args) {
-    if (!stderr_stream) stderr_stream = stderr;
-    boot_event_write_line(stderr_stream, format, timestamp_ns, args);
-    fflush(stderr_stream);
+    char line[NK_EVENT_LINE_BUFFER_BYTES];
+    size_t length = nk_shared_event_line_format(line, sizeof(line), false, timestamp_ns, format,
+                                                args);
+    if (length == 0u) return;
+    event_line_put(stderr_stream ? stderr_stream : stderr, line, length);
     FILE *file = open_boot_event_file();
     if (!file) return;
-    boot_event_write_line(file, format, timestamp_ns, args);
+    event_line_put(file, line, length);
     fclose(file);
 }
 
@@ -685,15 +723,18 @@ static int savedata_event_hex(char c) {
     return -1;
 }
 
-static bool local_play_room_event_is(const char *line, const char *event) {
-    const size_t n = strlen(event);
-    if (strncmp(line, event, n) != 0) return false;
-    const char *rest = line + n;
+/* Whether `rest` ends an event line: nothing, or the time suffix alone. */
+static bool event_line_ends(const char *rest) {
     if (!*rest) return true;
     if (strncmp(rest, " t_ns=", 6u) != 0) return false;
     rest += 6u;
     const size_t digits = strspn(rest, "0123456789");
     return digits > 0u && !rest[digits];
+}
+
+static bool local_play_room_event_is(const char *line, const char *event) {
+    const size_t n = strlen(event);
+    return strncmp(line, event, n) == 0 && event_line_ends(line + n);
 }
 
 int nk_local_play_room_event_parse(const char *line) {
@@ -702,6 +743,26 @@ int nk_local_play_room_event_parse(const char *line) {
     if (local_play_room_event_is(line, NK_LOCAL_PLAY_ROOM_CLOSED_EVENT)) return 0;
     return -1;
 }
+
+#define NK_RENDER_SCALE_PREFIX "BOOT_EVENT phase=render_scale scale="
+size_t nk_render_scale_event_format(int scale, char *out, size_t out_size) {
+    if (!out || !out_size) return 0u;
+    out[0] = '\0';
+    if (scale < 1 || scale > NK_RENDER_SCALE_MAX) return 0u;
+    const int n = snprintf(out, out_size, NK_RENDER_SCALE_PREFIX "%d", scale);
+    if (n > 0 && (size_t)n < out_size) return (size_t)n;
+    out[0] = '\0';
+    return 0u;
+}
+
+int nk_render_scale_event_parse(const char *line) {
+    const size_t prefix = sizeof(NK_RENDER_SCALE_PREFIX) - 1u;
+    if (!line || strncmp(line, NK_RENDER_SCALE_PREFIX, prefix) != 0) return 0;
+    const char scale = line[prefix];
+    if (scale < '1' || scale > '0' + NK_RENDER_SCALE_MAX || !event_line_ends(line + prefix + 1u)) return 0;
+    return scale - '0';
+}
+#undef NK_RENDER_SCALE_PREFIX
 
 size_t nk_savedata_event_format(NkSavedataEvent kind, const char *name, unsigned long refused,
                                 char *out, size_t out_size) {
@@ -808,7 +869,7 @@ NkSavedataEvent nk_savedata_event_parse(const char *line, char *name, size_t nam
 
 static const char *const k_render_effect_names[NK_RENDER_EFFECT_COUNT] = {
     "stencil", "color_test", "logic_op", "write_mask", "ram_fb", "wide_stride", "mips", "line",
-    "point"
+    "point", "texture"
 };
 
 const char *nk_render_effect_name(NkRenderEffect effect) {

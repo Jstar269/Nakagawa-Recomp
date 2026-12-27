@@ -134,6 +134,19 @@ bool nk_launch_runtime_reads_cheat_choices(const char *executable_path) {
     return launch_runtime_names(executable_path, "SR_CHEATS_" "CHOICES");
 }
 
+/* The key's own name, in the runtime's table of the line's keys (src/rt/ace.c). */
+bool nk_launch_runtime_reads_wide_shape(const char *executable_path) {
+    return launch_runtime_names(executable_path, "wide" "shape");
+}
+
+/* <user_data_root>/cheats/cheat.db, the cheat database Settings downloads or imports
+   (src/player/cheat_db.h). */
+static bool launch_cheat_database_path(const char *user_data_root, char *out_path, size_t out_size) {
+    char sep = nk_platform_path_separator();
+    int written = snprintf(out_path, out_size, "%s%ccheats%ccheat.db", user_data_root, sep, sep);
+    return written > 0 && (size_t)written < out_size;
+}
+
 /* The cheat file a launch with cheats on names (#2639): the one the session names, else
    <user_data_root>/cheats/<DISC>.ini with the disc ID as the package folders spell it
    (ULUS12345), or, when that file does not exist, <user_data_root>/cheats/cheat.db if that
@@ -161,12 +174,9 @@ static bool launch_cheats_file_for(const char *named, const char *user_data_root
            section of it. The title's own file always wins. */
         if (written >= 0 && (size_t)written < out_size && !nk_platform_file_exists(out_path)) {
             char database[NK_MAX_PATH];
-            int db_written = snprintf(database, sizeof(database), "%s%ccheats%ccheat.db",
-                                      user_data_root, sep, sep);
-            if (db_written > 0 && (size_t)db_written < sizeof(database) &&
-                (size_t)db_written < out_size && nk_platform_file_exists(database)) {
-                memcpy(out_path, database, (size_t)db_written + 1u);
-                written = db_written;
+            if (launch_cheat_database_path(user_data_root, database, sizeof(database)) &&
+                strlen(database) < out_size && nk_platform_file_exists(database)) {
+                written = snprintf(out_path, out_size, "%s", database);
             }
         }
     }
@@ -187,8 +197,9 @@ bool nk_launch_title_cheats_file(const char *user_data_root, const char *disc_id
     return launch_cheats_file_for(NULL, user_data_root, disc_id, out_path, out_size);
 }
 
-bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_id, char *out_path,
-                                  size_t out_size) {
+/* <user_data_root>/cheats/<DISC><suffix>, for the files of saved cheat choices. */
+static bool launch_choices_file(const char *user_data_root, const char *disc_id, const char *suffix,
+                                char *out_path, size_t out_size) {
     char disc[NK_MAX_DISC_ID_LEN + 8];
     char sep = nk_platform_path_separator();
     int written;
@@ -198,12 +209,36 @@ bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_i
         !nk_title_manifest_package_dir_name(disc_id, NULL, disc, sizeof(disc))) {
         return false;
     }
-    written = snprintf(out_path, out_size, "%s%ccheats%c%s.choices", user_data_root, sep, sep, disc);
+    written = snprintf(out_path, out_size, "%s%ccheats%c%s%s", user_data_root, sep, sep, disc, suffix);
     if (written < 0 || (size_t)written >= out_size) {
         out_path[0] = '\0';
         return false;
     }
     return true;
+}
+
+bool nk_launch_cheat_choices_path(const char *user_data_root, const char *disc_id, const char *cheats_file,
+                                  char *out_path, size_t out_size) {
+    char database[NK_MAX_PATH];
+    const bool from_database = cheats_file && user_data_root &&
+                               launch_cheat_database_path(user_data_root, database, sizeof(database)) &&
+                               strcmp(database, cheats_file) == 0;
+    return launch_choices_file(user_data_root, disc_id, from_database ? ".db.choices" : ".own.choices",
+                               out_path, out_size);
+}
+
+bool nk_launch_saved_cheat_choices(const char *user_data_root, const char *disc_id, const char *cheats_file,
+                                   char *out_path, size_t out_size) {
+    if (nk_launch_cheat_choices_path(user_data_root, disc_id, cheats_file, out_path, out_size) &&
+        nk_platform_file_exists(out_path)) {
+        return true;
+    }
+    if (launch_choices_file(user_data_root, disc_id, ".choices", out_path, out_size) &&
+        nk_platform_file_exists(out_path)) {
+        return true;
+    }
+    if (out_path && out_size > 0u) out_path[0] = '\0';
+    return false;
 }
 
 /* The title's code-capture folder (#1933), <user_data_root>/cache/bringup/<DISC>/captures, the
@@ -459,6 +494,14 @@ static const char *launch_memstick_verdict_reason(NkMemstickRootVerdict verdict)
     }
 }
 
+#if defined(NK_LAUNCH_TEST_SEAMS) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+static const char *s_test_memstick_volume_root;
+
+void nk_launch_test_set_memstick_volume_root(const char *path) {
+    s_test_memstick_volume_root = path;
+}
+#endif
+
 /* Applies nk_launch_memstick_root_verdict to a Memory Stick root candidate before anything is
  * created or written through it (#3739). A candidate that does not exist yet is judged by its
  * nearest existing folder, resolved through links, junctions and subst drives. On refusal
@@ -480,6 +523,14 @@ static bool launch_memstick_root_allowed(NkLaunchSession *session, const char *c
         probe[length] = '\0';
     }
     while (probe[0] != '\0') {
+#if defined(NK_LAUNCH_TEST_SEAMS) || defined(NK_PLAYER_STATE_TEST_SEAMS)
+        if (s_test_memstick_volume_root && strcmp(probe, s_test_memstick_volume_root) == 0) {
+            found = is_root = true;
+            kind = NK_VOLUME_FIXED;
+            safe_copy_path(resolved, sizeof(resolved), probe);
+            break;
+        }
+#endif
         if (nk_platform_volume_info(probe, &kind, &is_root, resolved, sizeof(resolved))) {
             found = true;
             break;
@@ -1317,8 +1368,9 @@ bool nk_launch_package_dir_name(const NkGameEntry *game, char *out, size_t out_s
                                               out, out_size);
 }
 
-bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
-                                      const NkGameEntry *game, char *reason, size_t reason_size) {
+static bool launch_android_package(const char *inbox, const char *user_data_root,
+                                   const NkGameEntry *game, bool replace, char *reason,
+                                   size_t reason_size) {
     if (!game || !memchr(game->iso_path, '\0', sizeof(game->iso_path)) ||
         nk_platform_path_is_device(game->iso_path) || game->enhancement_package_id[0] ||
         game->is_sample || game->is_showcase_package) {
@@ -1326,10 +1378,21 @@ bool nk_launch_import_android_package(const char *inbox, const char *user_data_r
             "An Android package requires a stock library disc with a valid source path.");
         return false;
     }
-    return nk_title_manifest_import_android_package(
+    return (replace ? nk_title_manifest_replace_android_package
+                    : nk_title_manifest_import_android_package)(
         inbox, user_data_root, game->disc_id, game->title_id, game->is_experimental,
         game->selected_executable, game->disc_version, game->iso_path,
         SR_CPUSTATE_ABI_VERSION, reason, reason_size);
+}
+
+bool nk_launch_import_android_package(const char *inbox, const char *user_data_root,
+                                      const NkGameEntry *game, char *reason, size_t reason_size) {
+    return launch_android_package(inbox, user_data_root, game, false, reason, reason_size);
+}
+
+bool nk_launch_replace_android_package(const char *inbox, const char *user_data_root,
+                                       const NkGameEntry *game, char *reason, size_t reason_size) {
+    return launch_android_package(inbox, user_data_root, game, true, reason, reason_size);
 }
 
 NkRuntimePackageStatus nk_launch_validate_runtime_package(
@@ -1521,6 +1584,20 @@ void nk_launch_test_set_title_holds_lock(int holds) {
 }
 #endif
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+static NkLaunchSpawnGuardFn s_test_spawn_guard = NULL;
+static void *s_test_spawn_guard_ctx = NULL;
+
+void nk_launch_test_set_spawn_guard(NkLaunchSpawnGuardFn fn, void *ctx) {
+    s_test_spawn_guard = fn;
+    s_test_spawn_guard_ctx = ctx;
+}
+
+bool nk_launch_test_spawn_allowed(const char *executable_path) {
+    return !s_test_spawn_guard || s_test_spawn_guard(executable_path, s_test_spawn_guard_ctx);
+}
+#endif
+
 /* nk_platform_title_holds_launch_lock (#2744); a saves test build can stand in for a platform
    whose game runs in a process of its own (nk_launch_test_set_title_holds_lock). */
 static bool launch_title_holds_stick_lock(void) {
@@ -1619,6 +1696,7 @@ NkResult nk_launch_prepare_session_with_declarations(
     session->config.resolution_scale = 1;
     session->config.present_scaling = NK_PRESENT_SCALING_SHARP;
     session->config.present_upscale = NK_PRESENT_UPSCALE_OFF;
+    session->config.fast_forward_speed = 3;
     session->config.fps_cap = -1;
     session->config.fullscreen = false;
     session->config.vsync = true;
@@ -2621,6 +2699,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     char env_disc_id[NK_MAX_DISC_ID_LEN + 16];
     char env_ace[sizeof(session->config.ace_spec) + 8];
     char env_ace_report[NK_MAX_PATH + 16];
+    char env_ff_speed[32];
     char env_texpack[NK_MAX_PATH + 24];
     char env_ui_root[NK_MAX_PATH + 16];
     char env_launcher_display[96];
@@ -2688,7 +2767,7 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     }
     snprintf(env_tables, sizeof(env_tables), "PSP_VFPU_TABLES=assets%cvfpu", sep);
 
-    const char *envp[64];
+    const char *envp[72];
     int env_count = 0;
     /* An empty value masks an inherited ISO for staged sessions with no ISO. */
     snprintf(env_iso, sizeof(env_iso), "PSP_ISO=%s", session->iso_path);
@@ -2778,6 +2857,12 @@ static NkResult launch_start_child(NkLaunchSession *session) {
     envp[env_count++] = env_vsync;
     envp[env_count++] = env_fs;
     envp[env_count++] = env_fullscreen;
+    /* A game the player starts needs its window: with no presenter to open one, the runtime
+       stops by name before the game starts (#5083) rather than run with nothing on screen. A
+       headless acceptance launch keeps its own refusal. Always exported, so an inherited value
+       cannot change it. */
+    envp[env_count++] = session->config.headless_accept_presented_frames > 0u
+        ? "SR_WINDOW_REQUIRED=0" : "SR_WINDOW_REQUIRED=1";
     /* The display the game window opens on, windowed or fullscreen: the one that
        holds the launcher window. Always exported, so an inherited value cannot
        move the window; empty when the launcher does not know its display. */
@@ -2840,11 +2925,16 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         snprintf(env_local_play_host, sizeof(env_local_play_host), "SR_LOCAL_PLAY_HOST=%s",
                  hosting ? session->config.local_play_host : "");
         envp[env_count++] = env_adhoc_enabled;
+        /* Nakagawa's mark on the name (#5842): never for a game that hosts Local play. */
+        envp[env_count++] = adhoc_ok && session->config.online_play_name_mark && !hosting
+            ? "SR_ADHOC_NAME_MARK=1" : "SR_ADHOC_NAME_MARK=0";
         envp[env_count++] = env_adhoc_server;
         envp[env_count++] = env_adhoc_offset;
         envp[env_count++] = env_adhoc_off_file;
         envp[env_count++] = env_local_play_host;
     }
+    envp[env_count++] = session->config.render_scale_not_kept ? "SR_RENDER_SCALE_NOT_KEPT=1"
+                                                              : "SR_RENDER_SCALE_NOT_KEPT=0";
     /* The overlay resolves Automatic against the system as it draws, just like the launcher. */
     envp[env_count++] = session->config.reduce_motion == NK_REDUCE_MOTION_ON ? "SR_REDUCE_MOTION=on"
         : session->config.reduce_motion == NK_REDUCE_MOTION_OFF ? "SR_REDUCE_MOTION=off"
@@ -2872,6 +2962,10 @@ static NkResult launch_start_child(NkLaunchSession *session) {
         }
         envp[env_count++] = env_ace;
         envp[env_count++] = load_auto ? "SR_ACE_LOAD_AUTO=1" : "SR_ACE_LOAD_AUTO=0";
+        const int ff_speed = session->config.fast_forward_speed;
+        snprintf(env_ff_speed, sizeof(env_ff_speed), "SR_FAST_FORWARD_SPEED=%d",
+                 ace_on && ff_speed >= 2 && ff_speed <= 8 ? ff_speed : 3);
+        envp[env_count++] = env_ff_speed;
         /* Always set too: empty unless this Ace run has a report path, so an inherited path
            can never receive (and replace a file with) the runtime's report. */
         snprintf(env_ace_report, sizeof(env_ace_report), "SR_ACE_REPORT=%s",
@@ -2975,15 +3069,13 @@ static NkResult launch_start_child(NkLaunchSession *session) {
                 return NK_ERROR_GENERIC;
             }
             (void)launch_cheats_file(session, cheats_file, sizeof(cheats_file));
-            /* The Cheats panel's saved choices for the title (nk_cheats.h), when it has any and
-               the file is the title's own or the database's: a file the session names
+            /* The Cheats panel's saved choices for the list this launch reads (nk_cheats.h), when
+               there are any and the file is the title's own or the database's: a file the session names
                (--cheats-file) is read as it is written. A package built before the choices
                existed would read the cheat file and ignore them. It is not started that way. */
-            if (session->config.cheats_file[0] ||
-                !nk_launch_cheat_choices_path(session->user_data_root, session->disc_id, cheats_choices,
-                                              sizeof(cheats_choices)) ||
-                !nk_platform_file_exists(cheats_choices)) {
-                cheats_choices[0] = '\0';
+            if (!session->config.cheats_file[0]) {
+                (void)nk_launch_saved_cheat_choices(session->user_data_root, session->disc_id, cheats_file,
+                                                    cheats_choices, sizeof(cheats_choices));
             }
             if (cheats_choices[0] && !nk_launch_runtime_reads_cheat_choices(session->executable_path)) {
                 snprintf(session->last_error, sizeof(session->last_error),
@@ -3174,6 +3266,15 @@ static NkResult launch_start_child(NkLaunchSession *session) {
 
     const char *cwd = session->working_directory[0] ? session->working_directory : NULL;
     const char *output = boot_event_path && *boot_event_path ? boot_event_path : NULL;
+#if defined(NK_PLAYER_STATE_TEST_SEAMS)
+    if (!nk_launch_test_spawn_allowed(session->executable_path)) {
+        snprintf(session->last_error, sizeof(session->last_error),
+                 "The test's spawn guard refused to start %.*s.",
+                 (int)(sizeof(session->last_error) - 64), session->executable_path);
+        session->is_running = false;
+        return NK_ERROR_PROCESS_SPAWN;
+    }
+#endif
     bool ok = session->shared_stick_lock.held
         ? nk_platform_spawn_locked_process(session->executable_path, argv, envp, cwd, output,
                                            &session->shared_stick_lock, &session->process)
@@ -3313,15 +3414,15 @@ static bool launch_run_log_disc_id_ok(const char *disc_id) {
 #if defined(NK_LAUNCH_TEST_SEAMS)
 static NkLaunchRunLogCheckpointFn s_run_log_checkpoint = NULL;
 static void *s_run_log_checkpoint_ctx = NULL;
-static bool s_run_log_identity_unreadable = false;
+static unsigned s_run_log_identity_failures;
 
 void nk_launch_test_set_run_log_checkpoint(NkLaunchRunLogCheckpointFn fn, void *ctx) {
     s_run_log_checkpoint = fn;
     s_run_log_checkpoint_ctx = ctx;
 }
 
-void nk_launch_test_set_run_log_identity_unreadable(bool unreadable) {
-    s_run_log_identity_unreadable = unreadable;
+void nk_launch_test_fail_run_log_identity_reads(unsigned mask) {
+    s_run_log_identity_failures = mask;
 }
 
 static void launch_run_log_checkpoint(NkLaunchRunLogPoint point, const char *staged_path) {
@@ -3339,7 +3440,9 @@ static void launch_run_log_identity(const char *path, uint64_t *volume, uint64_t
     *volume = 0;
     *file_id = 0;
 #if defined(NK_LAUNCH_TEST_SEAMS)
-    if (s_run_log_identity_unreadable) return; /* as a lookup that fails */
+    bool fail_read = (s_run_log_identity_failures & 1u) != 0;
+    s_run_log_identity_failures >>= 1;
+    if (fail_read) return;
 #endif
     nk_platform_file_change_identity(path, &changed, volume, file_id);
 }

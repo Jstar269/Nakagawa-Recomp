@@ -35,7 +35,8 @@
  * connection and holds no host name. The owner's decision on #1139 (2026-11-06) allows exactly
  * these fields to leave the PC: the disc ID, the nickname, the console profile's random MAC and
  * the group name in the lobby, and the game's own ad hoc packets with their MAC and port
- * addressing in the relay. */
+ * addressing in the relay. Since #5842 (2026-12-23) the nickname carries Nakagawa's mark in Online
+ * play (nk_relay_name_add_mark). */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -97,6 +98,27 @@ bool nk_relay_nickname_ok(const char *nickname);
 /* The same rule for a raw 128-byte field (a packet's, or the guest's parameter), terminated or
  * not: true when its first byte is not zero. Reads field[0] only. */
 bool nk_relay_nickname_field_ok(const uint8_t field[NK_RELAY_NICKNAME_LEN]);
+
+/* Nakagawa's mark (#5842; this project's own, no part of the protocol): two spaces after the name
+ * that Online play sends to the lobby, so that Nakagawa's players can be counted in the servers'
+ * public status lists. It is the same for everyone and holds no ID. A server shows the name up to
+ * its first zero byte, so the mark has to be part of the text. */
+#define NK_RELAY_NAME_MARK_LEN 2u
+/* The longest name with its mark, in bytes: as long as the longest nickname the player's setting
+ * takes (NK_NICKNAME_MAX_BYTES), so the mark never gives another player's game a longer name than
+ * it could meet before. It also leaves the end of the 128-byte field alone. */
+#define NK_RELAY_MARKED_NAME_MAX 32u
+/* Whether a name carries the mark: the len bytes at name, as a server's status list or CONNECT
+ * packet gives them, with XML or JSON escapes decoded and no space trimmed. A name another program's
+ * player ended with two spaces reads the same. */
+bool nk_relay_name_has_mark(const char *name, size_t len);
+/* Writes the name with the mark to out. False, with the name copied as it is, when it is too long
+ * to carry the mark. A name that already ends in spaces gets the mark after them. The name is one
+ * nk_relay_nickname_ok accepts; for any other, out is empty and the answer false. */
+bool nk_relay_name_add_mark(char out[NK_RELAY_NICKNAME_LEN + 1u], const char *name);
+/* Takes one mark off a terminated name, so that what nk_relay_name_add_mark marked reads as it was.
+ * A name with no mark stays as it is. */
+void nk_relay_name_remove_mark(char *name);
 
 /* The LOGIN packet. Returns NK_LOBBY_LOGIN_SIZE, or 0 (out untouched) when any of the three
  * checks above fails. The nickname is zero-padded to the field's 128 bytes; a 128-byte nickname

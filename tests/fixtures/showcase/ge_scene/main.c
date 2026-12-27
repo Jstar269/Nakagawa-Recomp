@@ -30,6 +30,12 @@ PSP_MAIN_THREAD_ATTR(THREAD_ATTR_USER);
 #define FRAME_WIDTH 512
 
 #if defined(NK_LOAD_EXEC_A)
+#if defined(NK_LOAD_EXEC_DISC)
+#define LOAD_EXEC_B_PATH "disc0:/PSP_GAME/USRDIR/LOADEXEC_B.PRX"
+#else
+#define LOAD_EXEC_B_PATH "ms0:/PSP/GAME/NAKAGAWA/LOADEXEC_B.PRX"
+#endif
+
 int main(void) {
     static char args[] = "loadexec-argv=project-built";
     struct SceKernelLoadExecParam param;
@@ -39,7 +45,7 @@ int main(void) {
     param.args = sizeof(args);
     param.argp = args;
     sceKernelPrintf("LOAD_EXEC_A: requesting package program B\n");
-    sceKernelLoadExec("ms0:/PSP/GAME/NAKAGAWA/LOADEXEC_B.PRX", &param);
+    sceKernelLoadExec(LOAD_EXEC_B_PATH, &param);
     sceKernelPrintf("LOAD_EXEC_A_RETURNED: LoadExec did not replace the program\n");
     sceKernelExitThread(1);
     return 1;
