@@ -319,7 +319,7 @@ struct PlayerUiNk {
     char pad_aim_smoothing[32];  /* "Smoothing 0%" */
     char pad_second[40];         /* "Second stick: Off" (#1791) */
     char pad_second_buttons[PLAYER_UI_CONTROLLER_STICK_KEYS][64]; /* "Up: Triangle" */
-    char pad_second_points[2][32];   /* "Dead zone 30%", "Press at 50%" */
+    char pad_second_points[2][32];   /* "Dead zone 30%", "Presses at 50%" */
     char pad_live[PLAYER_UI_CONTROLLER_LIVE_LINES][96];
     PlayerView last_view;   /* the view drawn last, for the focus a Settings page returns to */
     unsigned press_screen;  /* the screen a pointer press can still finish on */

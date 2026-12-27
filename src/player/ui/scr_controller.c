@@ -925,22 +925,25 @@ static void controller_second_stick(NkUi *ui, const PlayerUiControllerModel *mod
         /* The two points share a row: a sixth would not fit a small window at the largest text. */
         row = layout_make(NK_UI_LAYOUT_ROW, sizing_grow(), sizing_fit(), NK_UI_SPACE_3);
         if (nk_ui_begin_container(ui, PAD_ID_SECOND_POINTS, &row, NULL)) {
-            float half = (rows - NK_UI_SPACE_3) / 2.0f;
-            NkUiLayout side = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(half), sizing_fit(), 0.0f);
+            /* "Presses at 50%" is the longer text: at 150 % it needs 12 more than "Dead zone 30%". */
+            float left = (rows - NK_UI_SPACE_3 - 12.0f) / 2.0f;
+            float right = left + 12.0f;
+            NkUiLayout side = layout_make(NK_UI_LAYOUT_COLUMN, sizing_fixed(left), sizing_fit(), 0.0f);
             if (nk_ui_begin_container(ui, PAD_ID_SECOND_POINTS + 1u, &side, NULL)) {
                 controller_aim_stepper(ui, 4u, safe_text(model->second_deadzone, ""),
                                        PLAYER_UI_ID_CONTROLLER_SECOND_DEADZONE_DOWN,
                                        PLAYER_UI_ID_CONTROLLER_SECOND_DEADZONE_UP,
                                        PLAYER_UI_CONTROLLER_SECOND_DEADZONE_DOWN,
-                                       PLAYER_UI_CONTROLLER_SECOND_DEADZONE_UP, cell, half, result);
+                                       PLAYER_UI_CONTROLLER_SECOND_DEADZONE_UP, cell, left, result);
                 nk_ui_end_container(ui);
             }
+            side.width = sizing_fixed(right);
             if (nk_ui_begin_container(ui, PAD_ID_SECOND_POINTS + 2u, &side, NULL)) {
                 controller_aim_stepper(ui, 5u, safe_text(model->second_press, ""),
                                        PLAYER_UI_ID_CONTROLLER_SECOND_PRESS_DOWN,
                                        PLAYER_UI_ID_CONTROLLER_SECOND_PRESS_UP,
                                        PLAYER_UI_CONTROLLER_SECOND_PRESS_DOWN,
-                                       PLAYER_UI_CONTROLLER_SECOND_PRESS_UP, cell, half, result);
+                                       PLAYER_UI_CONTROLLER_SECOND_PRESS_UP, cell, right, result);
                 nk_ui_end_container(ui);
             }
             nk_ui_end_container(ui);

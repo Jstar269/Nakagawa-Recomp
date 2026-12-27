@@ -1364,7 +1364,7 @@ typedef struct {
     bool second_stick_for_mouse;    /* opened from the mouse aiming settings */
     const char *second_buttons[PLAYER_UI_CONTROLLER_STICK_KEYS]; /* "Up: Triangle" */
     const char *second_deadzone;    /* "Dead zone 30%" */
-    const char *second_press;       /* "Press at 50%" */
+    const char *second_press;       /* "Presses at 50%" */
     /* The live input, and on a calibration page its numbers */
     const char *live[PLAYER_UI_CONTROLLER_LIVE_LINES];
     size_t live_count;

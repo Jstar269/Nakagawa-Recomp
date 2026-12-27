@@ -1221,7 +1221,7 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
     pad.second_buttons[2] = "Left: None";
     pad.second_buttons[3] = "Right: None";
     pad.second_deadzone = "Dead zone 30%";
-    pad.second_press = "Press at 50%";
+    pad.second_press = "Presses at 50%";
     pad.live[0] = "Stick  -32768,  32767";
     pad.live[1] = "PSP      0, 255  moving";
     pad.live[2] = "Triggers L 32767  R 0";
@@ -1266,7 +1266,7 @@ static PlayerUiAction draw_controller_case(NkUi *ui, FlowCase which) {
         pad.second_buttons[2] = "Left: D-pad right";
         pad.second_buttons[3] = "Right: R trigger (R1)";
         pad.second_deadzone = "Dead zone 65%";
-        pad.second_press = "Press at 70%";
+        pad.second_press = "Presses at 70%";
     } else if (which == FLOW_CONTROLLER_AIM_ON || which == FLOW_CONTROLLER_AIM_BUTTONS) {
         pad.aim_buttons = which == FLOW_CONTROLLER_AIM_BUTTONS;
         pad.aim_no_buttons = g_flow_aim_no_buttons;
@@ -9296,13 +9296,13 @@ static void test_controller_second_stick(void) {
                                      FLOW_CONTROLLER_SECOND_MOUSE};
     static const char *const words[][8] = {
         {"SECOND STICK \xC2\xB7 GLOBAL MAPPING", "controller's right stick", "Up: None", "Down: None",
-         "Left: None", "Right: None", "Dead zone 30%", "Press at 50%"},
+         "Left: None", "Right: None", "Dead zone 30%", "Presses at 50%"},
         {"SECOND STICK \xC2\xB7 TEST00005 ONLY", "controller's left stick", "Up: L trigger (L1)",
          "Down: R trigger (R1)", "Left: D-pad right", "Right: R trigger (R1)", "Dead zone 65%",
-         "Press at 70%"},
+         "Presses at 70%"},
         {"SECOND STICK \xC2\xB7 TEST00005 ONLY", "The mouse and the", "Up: L trigger (L1)",
          "Down: R trigger (R1)", "Left: D-pad right", "Right: R trigger (R1)", "Dead zone 65%",
-         "Press at 70%"}
+         "Presses at 70%"}
     };
     static const char *const aim_words[] = {
         "In a game, the mouse", "starts.", "Speed 1000%", "Invert up and down", "DONE",
