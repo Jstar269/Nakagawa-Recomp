@@ -13008,13 +13008,10 @@
     },
     {
       "path": "tests/fixtures/psp_oracle/threadman_user_imports.S",
-      "classification": "project_authored_attested",
+      "classification": "synthetic_fixture",
       "evidence": {
-        "source": "docs/provenance/IMPLEMENTATION_PROVENANCE.json",
-        "record_id": "psp-oracle-threadman-user-import-block",
-        "evidence_tier": "S",
-        "authorship": "project-authored-independent record",
-        "upstream_attribution": null
+        "source": "path-reviewed fixture/test census",
+        "statement": "fixture or test data is synthetic and contains no retail bytes"
       }
     },
     {
