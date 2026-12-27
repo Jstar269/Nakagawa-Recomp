@@ -3061,11 +3061,16 @@ static void test_player_library_unload_closes_its_players(void) {
             expect(uid != 0u && (uid & 0x80000000u) == 0u &&
                        rt_lifecycle(sr_hle_test_start_module, uid, 0u, 0u, 0u) == uid, "psmf unload: the module starts");
             const uint32_t made = player_library_create();
-            expect(made == (movie == 0 || CASES[i].closes ? 0u : 0x80618005u), CASES[i].what);
+            const uint32_t expected = movie == 0 || CASES[i].closes ? 0u : 0x80618005u;
+            char create_result[160];
+            snprintf(create_result, sizeof(create_result), "%s, movie %d create returned 0x%08x, expected 0x%08x",
+                     CASES[i].what, movie + 1, made, expected);
+            expect(made == expected, create_result);
             expect(rt_lifecycle(sr_hle_test_stop_module, uid, 0u, 0u, 0u) == 0u &&
                        sr_hle_test_psmf_players_used() == 1u, "psmf unload: a stopped library keeps its player");
-            expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == 0u &&
-                       sr_hle_test_psmf_players_used() == (CASES[i].closes ? 0u : 1u), CASES[i].what);
+            expect(rt_lifecycle(sr_hle_test_unload_module, uid, 0u, 0u, 0u) == uid,
+                   "psmf unload: unloading the stopped module returns its UID");
+            expect(sr_hle_test_psmf_players_used() == (CASES[i].closes ? 0u : 1u), CASES[i].what);
         }
         CpuState cpu;
         memset(&cpu, 0, sizeof(cpu));
