@@ -55,6 +55,7 @@ static NkUiRouteKind nk_ui_route_kind(PlayerUiRoute route) {
         case PLAYER_UI_ROUTE_REMOVE:
         case PLAYER_UI_ROUTE_SAVES:
         case PLAYER_UI_ROUTE_STEAM:
+        case PLAYER_UI_ROUTE_STEAM_ART:
         case PLAYER_UI_ROUTE_QUEUE:
         case PLAYER_UI_ROUTE_LOVE_ALL:
         case PLAYER_UI_ROUTE_CHEATS:

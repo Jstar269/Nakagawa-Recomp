@@ -662,8 +662,8 @@ an installed build never asks, and no setting turns the question off. Prompt bar
 
 Asked once, over the library, after the nickname prompt (#5840; when it opens:
 [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)). The Stop game card's shape: the title "Tell me when a newer
-version is out?", one `BODY_S` line in `paper` ("Nakagawa asks GitHub once each time it starts. You can change this in
-Settings > Updates."), then YES (primary, the first focus) and NO. Back and closing the window are NO. Another view
+version is out?", one `BODY_S` line in `paper` ("Nakagawa checks GitHub when it starts. You can turn this off in
+Settings."), then YES (primary, the first focus) and NO. Back and closing the window are NO. Another view
 over the library takes the question down unanswered, and it comes back with the library. A press made before the card
 was drawn does not answer it. Prompt bar: MOVE, SELECT, NO.
 
@@ -832,7 +832,7 @@ several accounts, WHICH STEAM ACCOUNT? in `LABEL_S` `muted` heads a row of small
 with the account's Steam name (or "Account *ID*" when Steam has no name for it); the chosen one is `PRIMARY` and
 reads "CHOSEN: *name*", so colour is not the only sign. One `BODY_S` `muted` line says "Exit Steam first: it
 rewrites this list when it exits."; a portable copy adds that moving its folder needs Add to Steam again here. Then
-ADD TO STEAM (`PRIMARY`, the first focus: it only adds, after a backup) and BACK.
+ADD TO STEAM (`PRIMARY`, the first focus: it only adds, after a backup), FIND ARTWORK and BACK.
 
 A `BODY_S` line under the buttons says what the last add did and what to do, in `ready` for an added or updated
 shortcut and `warning` for a refusal: added (start Steam to find it; no restart is needed; where the copy of the
@@ -841,6 +841,21 @@ and collections stay), already there (nothing changed), Steam running (nothing c
 Add to Steam again; no restart follows), the list unreadable (left as it was), or no verified backup (nothing
 changed). With no Steam, no signed-in account, or a system where Nakagawa cannot find Steam itself, the card shows
 only that sentence in `warning` and BACK. Back closes the card. Prompt bar: MOVE, SELECT, BACK.
+
+### Find artwork (built)
+
+FIND ARTWORK on Add to Steam opens a flow card, 640 px wide, for one picture from SteamGridDB (#2810). The eyebrow is
+STEAM ARTWORK, then the game's name. The card has one stage at a time, and BACK goes back one:
+
+1. SEARCH FOR over the exact text SEARCH sends, with CHANGE, USE THE TITLE and USE THE DISC ID, then the kind of
+   picture (the chosen one is `PRIMARY` and reads "CHOSEN: *kind*"). SEARCH has the focus.
+2. The games found, one small button a row, with the year when SteamGridDB gives one.
+3. That game's pictures, one a row, by number, size and author. No picture is loaded for this list.
+4. The picked picture, whole, with its size and author, and USE THIS PICTURE. When Steam already has a picture there,
+   a question takes its place, with KEEP IT focused first and REPLACE.
+
+While a request is on its way, the card shows only what it is doing and CANCEL. What is missing or went wrong is one
+`BODY_S` sentence in `warning` above the buttons, and a saved picture one in `ready`.
 
 ### Build for Android (built)
 

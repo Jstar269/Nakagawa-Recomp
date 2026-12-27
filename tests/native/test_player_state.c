@@ -19107,6 +19107,47 @@ static void test_saves_on_a_ready_shared_stick(void) {
            "the title's units, and a held stick lock refuses each write\n");
 }
 
+/* #6008: the copies the game keeps beside a save it replaced unseen (src/rt/savedata.c), the first
+   and the numbered ones, are part of that save: Back up holds them all, and Remove with saves backs
+   them up and deletes them with it. */
+static void test_saves_kept_copies_go_with_their_save(void) {
+    static const char *const copies[] = {".nakagawa-kept-replaced-DATA.BIN",
+                                         ".nakagawa-kept-replaced.2-DATA.BIN",
+                                         ".nakagawa-kept-replaced.5-DATA.BIN"};
+    StickFixture s;
+    StickTestFind find;
+    char error[NK_MAX_PATH * 2 + 512], backup[NK_MAX_PATH * 2], relative[160];
+    stick_fixture_make(&s, "SVS06008");
+    for (size_t i = 0; i < sizeof(copies) / sizeof(copies[0]); ++i) {
+        snprintf(relative, sizeof(relative), "%s/%s", s.own, copies[i]);
+        stick_test_file(s.paths.stick, relative, copies[i]);
+    }
+    assert(player_app_back_up_saves(s.app, 0, "20261225-100000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    for (size_t i = 0; i < sizeof(copies) / sizeof(copies[0]); ++i) {
+        snprintf(relative, sizeof(relative), "%s/%s", s.own, copies[i]);
+        assert(stick_test_zip_text(backup, relative, copies[i]));
+    }
+    assert(player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
+    assert(stick_test_missing(s.paths.stick, s.own));
+    memset(&find, 0, sizeof(find));
+    find.text = "-before-remove";
+    assert(nk_platform_list_dir(s.backups, stick_test_find_named, &find));
+    size_t holding = 0u;
+    for (size_t i = 0; i < find.found; ++i) {
+        removal_test_path(backup, sizeof(backup), s.backups, find.names[i], NULL, NULL);
+        if (stick_test_zip_count(backup, s.own) == 0u) continue;
+        ++holding;
+        for (size_t j = 0; j < sizeof(copies) / sizeof(copies[0]); ++j) {
+            snprintf(relative, sizeof(relative), "%s/%s", s.own, copies[j]);
+            assert(stick_test_zip_text(backup, relative, copies[j]));
+        }
+    }
+    assert(holding >= 1u);
+    stick_fixture_free(&s);
+    printf("PASS: saves: the kept copies beside a save are backed up and removed with it\n");
+}
+
 /* #3511: another game's own save stays even when there are no shared or unclaimed
    saves to report. Use a separate title for each case so its backups start empty. */
 /* #5918: a restore makes the saves it put back the game's by their whole names, and only those
@@ -35274,6 +35315,46 @@ static void test_add_to_steam_outcomes(void) {
         (void)player_steam_outcome_text(&plan, text, sizeof(text));
         assert(strstr(text, "changed nothing") != NULL);
     }
+    /* Find artwork (#2810): each answer of the write has its sentence, and a picture that is
+       there is asked about and stays until yes. */
+    {
+        static const uint8_t png[] = {
+            0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0,
+            1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89, 0, 0, 0, 0, 'I', 'E', 'N', 'D',
+            0xAE, 0x42, 0x60, 0x82};
+        char grid[NK_MAX_PATH * 2], own[NK_MAX_PATH * 2 + 32];
+        char *kept;
+#define SAVE(slot, replace, running) \
+        player_steam_save_picture(&plan, 0u, slot, png, sizeof(png), replace, running, text, sizeof(text))
+        assert(SAVE(NK_STEAM_GRID_SLOT_PORTRAIT, false, steam_test_running_yes) ==
+               PLAYER_STEAM_PICTURE_FAILED);
+        assert(strcmp(text, NK_UI_EN_STEAM_ART_SAVE_STEAM_RUNNING) == 0);
+        assert(SAVE(NK_STEAM_GRID_SLOT_PORTRAIT, false, steam_test_running_no) ==
+               PLAYER_STEAM_PICTURE_SAVED);
+        assert(strcmp(text, NK_UI_EN_STEAM_ART_SAVED) == 0);
+        snprintf(grid, sizeof(grid), "%s/userdata/%s/config/grid", steam, plan.accounts[0].id);
+        snprintf(own, sizeof(own), "%s/%lup.png", grid,
+                 (unsigned long)nk_steam_shortcut_app_id(plan.exe, plan.app_name));
+        write_text_file(own, "the person's own picture");
+        assert(SAVE(NK_STEAM_GRID_SLOT_PORTRAIT, false, steam_test_running_no) ==
+               PLAYER_STEAM_PICTURE_ASK && text[0] == '\0');
+        kept = read_text_file(own);
+        assert(kept && strcmp(kept, "the person's own picture") == 0);
+        free(kept);
+        assert(SAVE(NK_STEAM_GRID_SLOT_PORTRAIT, true, steam_test_running_no) ==
+               PLAYER_STEAM_PICTURE_SAVED);
+        snprintf(own, sizeof(own), "%s/%lu_logo.jpg", grid,
+                 (unsigned long)nk_steam_shortcut_app_id(plan.exe, plan.app_name));
+        write_text_file(own, "the person's own logo");
+        assert(SAVE(NK_STEAM_GRID_SLOT_LOGO, true, steam_test_running_no) ==
+               PLAYER_STEAM_PICTURE_FAILED && strstr(text, "_logo.jpg") != NULL);
+        assert(player_steam_save_picture(&plan, 9u, NK_STEAM_GRID_SLOT_LOGO, png, sizeof(png), true,
+                                         steam_test_running_no, text, sizeof(text)) ==
+               PLAYER_STEAM_PICTURE_FAILED);
+        assert(strcmp(text, NK_UI_EN_STEAM_ART_SAVE_FAILED) == 0);
+#undef SAVE
+    }
+
     /* An account that is gone since the dialog opened. */
     assert(player_steam_add(&plan, 5u, steam_test_running_no, "20261108-090006") ==
            PLAYER_STEAM_NO_ACCOUNT);
@@ -42558,6 +42639,7 @@ static int run_player_state_test(int argc, char **argv) {
 #if !defined(_WIN32) && !defined(_WIN64)
     test_saves_odd_stick_entry();
 #endif
+    test_saves_kept_copies_go_with_their_save();
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);
@@ -48336,6 +48418,37 @@ static int run_player_state_test(int argc, char **argv) {
                    strstr(saved, "session-cheats") == NULL);
             free(saved);
         }
+
+        /* Opt-in Steam artwork (#2810): off by default and off for anything but true in the
+           file; only its page turns it on, and only with a key; the key is in no file. */
+        player_app_init(s_app2);
+        assert(!s_app2->settings.steam_artwork);
+        write_text_file(test_settings_path,
+                        "{\"schema_version\": 2, \"steam_artwork\": \"yes\"}");
+        assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+        assert(!s_app2->settings.steam_artwork);
+        player_app_show_steam_art_settings(s_app2, true);
+        assert(!s_app2->steam_art_settings_open);   /* a page of Settings > Online only */
+        player_app_set_view(s_app2, VIEW_ONLINE_SETTINGS);
+        s_app2->steam_art_key_chars = 32u;
+        assert(!player_app_set_steam_artwork(s_app2, true) && !s_app2->settings.steam_artwork);
+        player_app_show_steam_art_settings(s_app2, true);
+        s_app2->steam_art_key_chars = 0u;
+        assert(!player_app_set_steam_artwork(s_app2, true) && !s_app2->settings.steam_artwork);
+        s_app2->steam_art_key_chars = 32u;
+        assert(player_app_set_steam_artwork(s_app2, true) && s_app2->settings.steam_artwork);
+        assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+        {
+            char *saved = read_text_file(test_settings_path);
+            assert(saved && strstr(saved, "\"steam_artwork\": true") != NULL &&
+                   strstr(saved, "key_chars") == NULL && strstr(saved, "api_key") == NULL);
+            free(saved);
+        }
+        s_app2->steam_art.busy = NK_STEAM_ART_WORK_SEARCH;
+        assert(player_app_set_steam_artwork(s_app2, false) && !s_app2->settings.steam_artwork);
+        assert(s_app2->steam_art.cancel);   /* off drops the request on its way */
+        player_app_set_view(s_app2, VIEW_SETTINGS);
+        assert(!s_app2->steam_art_settings_open);
 
         /* Opt-in cover art (#2632): off by default, persisted cleanly, toggleable, and
            its cache size / clear helpers inspect only the cover-art cache under user data. */
