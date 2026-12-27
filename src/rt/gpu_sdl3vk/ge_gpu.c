@@ -9857,16 +9857,19 @@ static double tex_coord_snap(double c, int linear) {
  * and never beyond its vertices' own coordinates; one with perspective is bounded by those alone.
  * 1x counts at every scale (sprite_nearest_axis, and uv_edge_axis on each axis of its own), and the
  * twin draws at its own. The color test reads whole guest texels at a coordinate that keeps the
- * interpolation's rounding (psp.frag ct_bilinear, ct_snap). */
+ * interpolation's rounding (psp.frag ct_bilinear, ct_snap). The box lies inside the texels the GE
+ * reads of a side declared above 512 (ge_tex_fetch_size, #5675), where psp.frag clamps and wraps. */
 static SnapRect tex_prim_box(const TexPrim *p) {
-    const int size[2] = { s_ge->tex_w, s_ge->tex_h };
+    const int size[2] = { ge_tex_fetch_size(s_ge->tex_w), ge_tex_fetch_size(s_ge->tex_h) };
     const SnapRect whole = { 0, 0, size[0], size[1] };
     if (!p) return whole;
     double pos[3][2], c[3][2], lo[2], hi[2], grad[2][2] = { { 0.0, 0.0 }, { 0.0, 0.0 } };
     int linear_xy = 1;
     for (int i = 0; i < p->n; i++) {
         const GeVtx *v = p->v[i];
-        const double q = p->persp ? v->rw : 1.0;
+        /* A sprite is divided at its corners, a projected one by q (ge_vtx_corner_div); a triangle's
+         * projected coordinate is over q already (tri_project). */
+        const double q = !p->persp ? 1.0 : p->n == 2 ? ge_vtx_corner_div(v) : v->rw;
         if (!(q > 0.0)) return whole;
         pos[i][0] = ge_corner_snap(v->x, (float)q);   /* as put_vert */
         pos[i][1] = ge_corner_snap(v->y, (float)q);
@@ -9879,26 +9882,30 @@ static SnapRect tex_prim_box(const TexPrim *p) {
             hi[a] = i && hi[a] > c[i][a] ? hi[a] : c[i][a];
         }
     }
+    /* On a turned sprite u runs down it and v across it (ge_sprite_turned, #5668): `across` is the
+     * coordinate that runs along x, and the other one runs along y. */
+    const int across = p->n == 2 && ge_sprite_turned(p->v[0], p->v[1]) ? 1 : 0;
     if (p->n == 2) {   /* the covered pixels' edges and the coordinates there, as hook_sprite */
         const GeVtx *v0 = p->v[0], *v1 = p->v[1];
         for (int a = 0; a < 2; a++) {
+            const int t = a ? !across : across;
             int first, end;
             float cf, ce;
             ge_sprite_span(a ? v0->y : v0->x, v0->rw, a ? v1->y : v1->x, v1->rw, p->persp, !a,
-                           (float)c[0][a], (float)c[1][a], &first, &end, &cf, &ce);
+                           (float)c[0][t], (float)c[1][t], &first, &end, &cf, &ce);
             pos[0][a] = first;
             pos[1][a] = end;
-            c[0][a] = cf;
-            c[1][a] = ce;
-            lo[a] = fmin(lo[a], fmin(cf, ce));
-            hi[a] = fmax(hi[a], fmax(cf, ce));
+            c[0][t] = cf;
+            c[1][t] = ce;
+            lo[t] = fmin(lo[t], fmin(cf, ce));
+            hi[t] = fmax(hi[t], fmax(cf, ce));
         }
     }
     const double x1 = pos[1][0] - pos[0][0], y1 = pos[1][1] - pos[0][1];
     if (p->n == 2) {
         if (x1 == 0.0 || y1 == 0.0) return whole;
-        grad[0][0] = (c[1][0] - c[0][0]) / x1;
-        grad[1][1] = (c[1][1] - c[0][1]) / y1;
+        grad[across][0] = (c[1][across] - c[0][across]) / x1;
+        grad[!across][1] = (c[1][!across] - c[0][!across]) / y1;
     } else {
         const double x2 = pos[2][0] - pos[0][0], y2 = pos[2][1] - pos[0][1], det = x1 * y2 - x2 * y1;
         if (det == 0.0) return whole;
@@ -9967,7 +9974,7 @@ static SnapRect tex_prim_box(const TexPrim *p) {
  * inside `src`? Only the rows' own bytes count: the columns between them are often other targets. */
 static int rtt_box_overlaps(const Target *src, const Target *other, SnapRect box, const SnapRect *tex) {
     const uint32_t bpp = src->fmt == 3u ? 4u : 2u;
-    const uint32_t pixel = (vram_off(s_ge->tex_addr) - src->fba) / bpp;
+    const uint32_t pixel = (tgt_key(s_ge->tex_addr) - src->fba) / bpp;   /* a key, as src->fba is (#3286) */
     const uint32_t rows = tgt_rows(src);
     if (pixel / src->stride >= rows) return 0;
     /* psp.frag stops at the image's last column and row. */
@@ -10007,7 +10014,7 @@ static int rtt_newer(const Target *src, const Target *other, const TexPrim *prim
     const int drawn = other->gpu_valid && other->clean_gen != other->render_gen;
     if (!queued && !drawn) return 0;
     if (src->fba >= other->fba + tgt_span_bytes(other) || other->fba >= src->fba + tgt_span_bytes(src)) return 0;
-    const SnapRect whole = { 0, 0, s_ge->tex_w, s_ge->tex_h };
+    const SnapRect whole = { 0, 0, ge_tex_fetch_size(s_ge->tex_w), ge_tex_fetch_size(s_ge->tex_h) };
     const SnapRect queue = queued ? pending_box() : k_snap_rect_empty;
     const SnapRect box = { other->draw_x0, other->draw_y0, other->draw_x1, other->draw_y1 };
     const int hit_queue = queued && rtt_box_overlaps(src, other, queue, &whole);

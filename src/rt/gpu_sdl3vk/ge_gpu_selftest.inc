@@ -26839,7 +26839,9 @@ static int coherence_run_tile_texture_shared_rows(void) {
  *     filtering reads a texel more only off the texel centres; a repeated or clamped coordinate
  *     reads the texels it lands on.
  *   sprites: a sibling owns texels only a sprite's odd mapping reads: under the color test, just off
- *     a 1x pixel centre, at the device pixels' own, across the repeat seam, from corners between pixels.
+ *     a 1x pixel centre, at the device pixels' own, across the repeat seam, from corners between pixels,
+ *     down a sprite turned by 90 degrees (#5668), past the 512 texels the GE reads of a side declared
+ *     as 1024 (#5675), and at a projected coordinate, which a sprite divides by q at its corners (#5673).
  *   perspective: a triangle whose far side is ten times as far away reads its near side's columns
  *     more densely than a linear coordinate would. */
 static int coherence_run_tile_texture_read_box(void) {
@@ -26865,7 +26867,7 @@ static int coherence_run_tile_texture_read_box(void) {
     const int sc = s_scale;
     const uint32_t tap[5] = { 0u, 0u, 2u, 4u, 4u };
     const struct { const char *how; int x, y, w, h; float x0, y0, x1, y1, u0, v0, u1, v1; int persp;
-                   uint32_t filter, wrap; int ctest, px, py; uint32_t want; } sprite[] = {
+                   uint32_t filter, wrap; int ctest, px, py; uint32_t want; int tex_w, proj; } sprite[] = {
         { "color test", 1, 1, 31, 100, 40, 40, 56, 56, 160.125f, 10, 176.125f, 26, 1, 0x101, 0x101, 1, 40, 48,
           255u * tap[sc < 4 ? sc : 4] >> 4 },
         { "left edge just past a pixel centre", 1, 105, 31, 1, 40.5625f, 42.8125f, 41.375f, 43.625f, 150, 99, 151, 107,
@@ -26875,6 +26877,11 @@ static int coherence_run_tile_texture_read_box(void) {
         { "repeat seam", 380, 20, 1, 1, 120, 40, 136, 56, -8, 16, 8, 32, 0, 0, 0, 0, 124, 44, 0xffu },
         { "corners between pixels", sc == 1 ? 24 : sc == 2 ? 20 : 18, 20, 1, 1, 160.9f, 40, 161.9f, 56, 144, 16, 160, 32, 1,
           0, 0, 0, 161, 44, 0xffu },
+        /* One pixel wide and sixteen texels of u down: taken across, u would stay 8 / scale texels inside both ends. */
+        { "turned by 90 degrees", 16, 17, 1, 1, 201, 40, 200, 56, 144, 18, 160, 17, 0, 0, 0, 0, 200, 40, 0xffu, 0, 0 },
+        { "a side declared as 1024 texels", 20, 20, 1, 1, 220, 40, 236, 56, 656, 16, 672, 32, 0, 0, 0, 0, 224, 44, 0xffu,
+          1024, 0 },
+        { "a projected coordinate", 20, 20, 1, 1, 240, 40, 256, 56, 288, 32, 320, 64, 1, 0, 0, 0, 244, 44, 0xffu, 0, 1 },
     };
     GeState saved = *s_ge;
     int bad = 0;
@@ -26971,6 +26978,7 @@ static int coherence_run_tile_texture_read_box(void) {
         ok = tch_fill(a, 1, 1, 100, 100, 0u) && tch_fill(sibling, sprite[e].x, sprite[e].y, sprite[e].w, sprite[e].h, 0xffu) &&
              submit_pending();
         tch_sample_shared_rows(other, a);
+        if (sprite[e].tex_w) s_ge->tex_w = sprite[e].tex_w;
         s_ge->tex_filter = sprite[e].filter;
         s_ge->tex_wrap = sprite[e].wrap;
         s_ge->color_test_enable = sprite[e].ctest;
@@ -26978,7 +26986,9 @@ static int coherence_run_tile_texture_read_box(void) {
         s_ge->color_ref = 0x123456u;
         s_ge->color_test_mask = 0xffffffu;
         ge_state_note_external_write();
-        const GeVtx p0 = { sprite[e].x0, sprite[e].y0, 1.0f, 1.0f, sprite[e].u0, sprite[e].v0, 1.0f, 255, 255, 255, 255 };
+        /* A projected coordinate is s and t over w, and q over w is 2 at both corners. */
+        const GeVtx p0 = { sprite[e].x0, sprite[e].y0, 1.0f, 1.0f, sprite[e].u0, sprite[e].v0, 1.0f, 255, 255, 255, 255,
+                           sprite[e].proj, sprite[e].proj ? 2.0f : 0.0f };
         GeVtx p1 = p0;
         p1.x = sprite[e].x1;
         p1.y = sprite[e].y1;
