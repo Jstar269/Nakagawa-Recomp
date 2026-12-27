@@ -5360,12 +5360,8 @@ def _run_n3ds_export(st: Any) -> int:
     title_manifest.write_text_if_changed(title_file, title_manifest.canonical_json(manifest) + "\n")
 
     environment = n3ds_export.child_environment(toolchain, build_environment)
-    make_name = "mingw32-make" if _windows_host() else "make"
     # The project's own make, looked up before devkitPro's tools go on the child's path.
-    make = shutil.which(make_name, path=build_environment.get("PATH"))
-    if make is None:
-        raise title_codegen_plan.PackageRouteError(
-            "PACKAGE_TOOLCHAIN_MISSING", f"{make_name} is not available on PATH")
+    make = title_codegen_plan.find_make(path=build_environment.get("PATH"))
     plan = title_codegen_plan.package_build_plan(
         cpu_count=os.process_cpu_count(),
         available_bytes=title_codegen_plan.available_physical_memory(),

@@ -410,6 +410,51 @@ class TitleCodegenPlanTests(unittest.TestCase):
             self.assertEqual(title_codegen_plan._largest_generated_unit(build, "g"), 50)
             self.assertEqual(title_codegen_plan._largest_generated_unit(build / "none", "g"), 0)
 
+    def test_a_mac_reads_its_free_memory_from_vm_stat(self) -> None:
+        """macOS has no /proc/meminfo and no SC_AVPHYS_PAGES (#3390)."""
+        report = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+                  "Pages free:                               100.\n"
+                  "Pages active:                            9000.\n"
+                  "Pages inactive:                            20.\n"
+                  "Pages speculative:                          3.\n"
+                  "Pages wired down:                        5000.\n"
+                  "Pages purgeable:                            4.\n")
+        answers = ((subprocess.CompletedProcess(["vm_stat"], 0, report, ""), 127 * 16384),
+                   (subprocess.CompletedProcess(["vm_stat"], 1, "", "no"), None))
+        for answer, expected in answers:
+            with self.subTest(returncode=answer.returncode), \
+                    mock.patch.object(title_codegen_plan.sys, "platform", "darwin"), \
+                    mock.patch("builtins.open", side_effect=FileNotFoundError), \
+                    mock.patch.object(title_codegen_plan.os, "sysconf", create=True,
+                                      side_effect=lambda name: {"SC_PAGE_SIZE": 4096}.get(name) or int(name)), \
+                    mock.patch.object(title_codegen_plan.subprocess, "run", return_value=answer):
+                self.assertEqual(title_codegen_plan.available_physical_memory(), expected)
+
+    def test_a_mac_builds_with_homebrew_make(self) -> None:
+        """macOS ships GNU Make 3.81 as `make`; Homebrew's current one is `gmake` (#3390)."""
+        versions = {"/brew/gmake": "GNU Make 4.4.1", "/usr/make": "GNU Make 3.81"}
+
+        def find(tools: dict[str, str], command: str | None = None) -> str:
+            with mock.patch.object(title_codegen_plan.sys, "platform", "darwin"), \
+                    mock.patch.object(title_codegen_plan.shutil, "which",
+                                      side_effect=lambda name, path=None: tools.get(name)), \
+                    mock.patch.object(title_codegen_plan, "_version_identity",
+                                      side_effect=lambda tool, _label: (tool, versions[tool])):
+                return title_codegen_plan.find_make(command)
+
+        # The name find_make falls back to on the computer that runs this test.
+        own = "mingw32-make" if os.name == "nt" else "make"
+        self.assertEqual(find({"gmake": "/brew/gmake", own: "/usr/make"}), "/brew/gmake")
+        self.assertEqual(find({"make": "/usr/make"}, "make"), "/usr/make")
+        for tools, found in (({own: "/usr/make"}, "found GNU Make 3.81 at /usr/make"),
+                             ({}, "is not available on PATH")):
+            with self.subTest(tools=tools), \
+                    self.assertRaises(title_codegen_plan.PackageRouteError) as refused:
+                find(tools)
+            self.assertEqual(refused.exception.code, "PACKAGE_TOOLCHAIN_MISSING")
+            self.assertIn(found, str(refused.exception))
+            self.assertIn("brew install make", str(refused.exception))
+
     def test_host_package_build_jobs_reads_the_environment(self) -> None:
         with mock.patch.dict(os.environ, {"NK_PACKAGE_JOBS": "3"}):
             self.assertEqual(title_codegen_plan._host_package_build_jobs()[0], 3)
@@ -1142,7 +1187,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
                                       side_effect=generate),                     mock.patch.object(title_codegen_plan, "_cache_key_for_build",
                                       return_value=({"key": "synthetic"}, {}, {})),                     mock.patch.object(title_codegen_plan, "_version_identity",
                                       return_value=("tool", "tool 1")),                     mock.patch.object(title_codegen_plan.shutil, "which",
-                                      side_effect=lambda name: name),                     mock.patch.object(title_codegen_plan, "available_physical_memory",
+                                      side_effect=lambda name, **_kwargs: name),                     mock.patch.object(title_codegen_plan, "available_physical_memory",
                                       return_value=16 * gib),                     mock.patch.object(title_codegen_plan.os, "process_cpu_count",
                                       return_value=24),                     mock.patch.object(title_codegen_plan, "_run_compile_phase",
                                       side_effect=record_compile),                     contextlib.redirect_stdout(captured):
@@ -1212,7 +1257,7 @@ class TitleCodegenPlanTests(unittest.TestCase):
                     mock.patch.object(title_codegen_plan, "_version_identity",
                                       return_value=("tool", "tool 1")), \
                     mock.patch.object(title_codegen_plan.shutil, "which",
-                                      side_effect=lambda name: f"/fake/{name}"), \
+                                      side_effect=lambda name, **_kwargs: f"/fake/{name}"), \
                     mock.patch.object(title_codegen_plan, "_run_compile_phase",
                                       side_effect=fake_compile), \
                     mock.patch.object(package_cache, "cache_metadata",

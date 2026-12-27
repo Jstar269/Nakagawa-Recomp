@@ -5606,9 +5606,10 @@ class LinkerSpellingTests(unittest.TestCase):
             # OS variable, so the Makefile derives a build for the host itself on a POSIX host as
             # it does there; a Mac building for Android links with the NDK's lld, which takes the
             # GNU spelling.
-            cases = (("Darwin", "OS=", "-Wl,-dead_strip"),
-                     ("Linux", "OS=", "-Wl,--gc-sections"),
-                     ("Darwin", "NK_TARGET=android", "-Wl,--gc-sections"))
+            # ld64 spells the link map -map, and a Mac's run path starts at @loader_path (#3390).
+            cases = (("Darwin", "OS=", "-Wl,-dead_strip", "-Wl,-map,probe.map", "@loader_path"),
+                     ("Linux", "OS=", "-Wl,--gc-sections", "-Wl,-Map,probe.map", "$ORIGIN"),
+                     ("Darwin", "NK_TARGET=android", "-Wl,--gc-sections", "-Wl,-Map,probe.map", None))
 
             def probe(index: int, host: str, target: str) -> subprocess.CompletedProcess:
                 root = _job_root(Path(temp), index)
@@ -5616,19 +5617,25 @@ class LinkerSpellingTests(unittest.TestCase):
                     [make, "--no-print-directory", "GAME_NAME=probe",
                      f"BUILD_ROOT={root.as_posix()}",
                      f"BUILD_DIR={root.as_posix()}", f"HOST_KIND={host}", target,
-                     "--eval", "nkprobe: ; @echo LD_GC_SECTIONS=$(LD_GC_SECTIONS)",
+                     "LINK_MAP=probe.map",
+                     "--eval", "nkprobe: ; @echo LD_GC_SECTIONS=$(LD_GC_SECTIONS); "
+                               "echo LINK_MAP_ARG=$(LINK_MAP_ARG); "
+                               "echo RUNPATH=$(PLAYER_RUNPATH_FLAGS)",
                      "nkprobe"],
                     cwd=ROOT, capture_output=True, text=True, check=False,
                 )
 
             runs = _concurrently(
                 lambda case: probe(case[0], case[1][0], case[1][1]), list(enumerate(cases)))
-            for (host, target, expected), run in zip(cases, runs, strict=True):
+            for (host, target, expected, link_map, origin), run in zip(cases, runs, strict=True):
                 with self.subTest(host=host, target=target):
                     completed = run.result()
                     self.assertEqual(completed.returncode, 0,
                                      completed.stdout + completed.stderr)
-                    self.assertIn(f"LD_GC_SECTIONS={expected}", completed.stdout.splitlines())
+                    lines = completed.stdout.splitlines()
+                    self.assertIn(f"LD_GC_SECTIONS={expected}", lines)
+                    self.assertIn(f"LINK_MAP_ARG={link_map}", lines)
+                    self.assertIn(f"RUNPATH=-Wl,-rpath,{origin}" if origin else "RUNPATH=", lines)
 
     def test_the_build_host_is_detected_when_not_given(self) -> None:
         make = shutil.which("mingw32-make") or shutil.which("make")

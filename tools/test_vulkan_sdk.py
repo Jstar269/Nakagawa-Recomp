@@ -159,6 +159,37 @@ class VulkanSdkDiscoveryTests(unittest.TestCase):
                 vulkan_sdk.SOURCE_EXPLICIT,
             )
 
+    def test_a_mac_takes_the_lunarg_folder_then_homebrew(self) -> None:
+        """A LunarG SDK keeps its files in macOS/, and Homebrew's packages come last (#3390)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            installs = root / "VulkanSDK"
+            brew = root / "homebrew"
+            lunarg = root / "lunarg"
+            for prefix, library in ((brew, "libvulkan.dylib"), (lunarg / "macOS", "libvulkan.1.dylib")):
+                (prefix / "include" / "vulkan").mkdir(parents=True)
+                (prefix / "include" / "vulkan" / "vulkan.h").write_text("// fixture\n", encoding="ascii")
+                (prefix / "lib").mkdir()
+                (prefix / "lib" / library).write_bytes(b"synthetic loader")
+            installs.mkdir()
+            self.assertFalse(is_usable_vulkan_sdk(brew))
+            with mock.patch.object(vulkan_sdk.sys, "platform", "darwin"), \
+                    mock.patch.object(vulkan_sdk, "default_ucrt64_prefixes", return_value=[]), \
+                    mock.patch.object(vulkan_sdk, "default_macos_prefixes",
+                                      return_value=[root / "absent", brew]):
+                self.assertEqual(
+                    discover_vulkan_sdk_source(lunarg, environment="", install_root=installs),
+                    ((lunarg / "macOS").resolve(), vulkan_sdk.SOURCE_EXPLICIT))
+                self.assertEqual(
+                    discover_vulkan_sdk_source(environment=str(lunarg), install_root=installs),
+                    ((lunarg / "macOS").resolve(), vulkan_sdk.SOURCE_ENVIRONMENT))
+                self.assertEqual(
+                    discover_vulkan_sdk_source(environment="", install_root=installs),
+                    (brew.resolve(), vulkan_sdk.SOURCE_HOMEBREW))
+                (brew / "lib" / "libvulkan.dylib").unlink()
+                with self.assertRaisesRegex(VulkanSdkError, "brew install vulkan-headers"):
+                    discover_vulkan_sdk(environment="", install_root=installs)
+
     def test_unusable_explicit_or_environment_never_falls_back_to_ucrt64(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
