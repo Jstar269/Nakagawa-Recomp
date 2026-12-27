@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 
 import package_notices
+import stage_runtime_dlls
 from package_notices import PackageRouteError
 
 INVENTORY_IDENTITY = "assets/third_party_components.json"
@@ -600,6 +601,44 @@ def _vendored_directories() -> list[Path]:
     return found
 
 
+#: How each build file names an asset it copies into the package. Gradle can copy through a variable
+#: (``val vfpuTables = File(repoRoot, "assets/vfpu")``), so every asset path it builds from the checkout counts.
+_ASSET_COPIES = {
+    "CMakeLists.txt": re.compile(r'"\$\{CMAKE_CURRENT_SOURCE_DIR\}/(assets(?:/[^"]+)?)"\s+"\$<TARGET_FILE_DIR:'),
+    "android/app/build.gradle.kts": re.compile(r'\brepoRoot(?:, "|\.resolve\("|\}?/)(assets(?:/[^"]+)?)"'),
+}
+_CMAKE_SET = re.compile(r'\bset\((\w+)\s+"([^"]*)"\)')
+#: Copied files the project wrote itself.
+_PROJECT_ASSETS = frozenset({"assets/fonts/ui/manifest.json", "assets/redump/PROVENANCE.md"})
+#: Copied folders whose upstream names no licence, so no SPDX identifier can be recorded, and the
+#: sentence of their PROVENANCE.md that says so. A maintainer decides on a new one.
+_ASSETS_WITHOUT_A_LICENCE = {"assets/redump/": "No page found states a licence for the datfiles."}
+
+
+def _tracked_asset_files() -> list[str]:
+    import subprocess
+
+    return subprocess.run(
+        ["git", "ls-files", "assets"], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+
+
+def _copied_assets(build_file: str, text: str) -> list[str]:
+    """The files and folders under assets/ that *build_file*, whose content is *text*, copies into the package."""
+    if build_file == "CMakeLists.txt":
+        for name, value in _CMAKE_SET.findall(text):
+            text = text.replace("${" + name + "}", value)
+    return _ASSET_COPIES[build_file].findall(text)
+
+
+def _staged_assets() -> list[str]:
+    """The files under assets/ that tools/stage_runtime_dlls.py puts beside the player."""
+    with tempfile.TemporaryDirectory() as temp:
+        target = Path(temp)
+        stage_runtime_dlls._stage_bundled_player_data(target)
+        return sorted(path.relative_to(target).as_posix() for path in target.rglob("*") if path.is_file())
+
+
 class TestEveryUpstreamComponentHasARecord(unittest.TestCase):
     """Vendored or derived code cannot ship without a record in the inventory (and so a package notice).
 
@@ -691,6 +730,57 @@ class TestEveryUpstreamComponentHasARecord(unittest.TestCase):
                     or any(entry["file"].startswith(relative + "/") for record in self.records for entry in record.get("license_texts", [])),
                     f"{relative} is vendored but no component in {INVENTORY_IDENTITY} covers it",
                 )
+
+    def test_every_asset_a_build_copies_into_the_package_has_a_record(self) -> None:
+        """#5060: the UI fonts and the launcher music shipped beside the player with no record."""
+        tracked = _tracked_asset_files()
+        copies = {name: _copied_assets(name, (ROOT / name).read_text(encoding="utf-8")) for name in _ASSET_COPIES}
+        copies["tools/stage_runtime_dlls.py"] = _staged_assets()
+        for build_file, copied in copies.items():
+            self.assertTrue(any(source.startswith("assets/fonts/ui") for source in copied),
+                            f"{build_file}: the scan no longer finds the UI fonts")
+            for source in copied:
+                files = [name for name in tracked if name == source or name.startswith(source + "/")]
+                self.assertTrue(files, f"{build_file} copies {source}, which holds no tracked file")
+                for name in files:
+                    if name in _PROJECT_ASSETS or name.startswith(tuple(_ASSETS_WITHOUT_A_LICENCE)):
+                        continue
+                    with self.subTest(build_file=build_file, asset=name):
+                        self.assertTrue(self.covering(self.records, name),
+                                        f"{build_file} copies {name}, which no record in {INVENTORY_IDENTITY} covers")
+
+    def test_a_copy_through_a_variable_is_found(self) -> None:
+        """The Android build copies assets/vfpu as ``from(vfpuTables)``, which the scan once missed."""
+        gradle = "android/app/build.gradle.kts"
+        self.assertIn("assets/vfpu", _copied_assets(gradle, (ROOT / gradle).read_text(encoding="utf-8")))
+        destination = '"$<TARGET_FILE_DIR:nakagawa_player>/assets/newpack"'
+        cases = {
+            'from(File(repoRoot, "assets/newpack"))': gradle,
+            'val newPack = File(repoRoot, "assets/newpack")\nfrom(newPack)': gradle,
+            'val newPack = repoRoot.resolve("assets/newpack")\nfrom(newPack)': gradle,
+            'from("$repoRoot/assets/newpack")': gradle,
+            'from("${repoRoot}/assets/newpack")': gradle,
+            '"${CMAKE_CURRENT_SOURCE_DIR}/assets/newpack"\n    ' + destination: "CMakeLists.txt",
+            'set(NEW_PACK "${CMAKE_CURRENT_SOURCE_DIR}/assets/newpack")\n"${NEW_PACK}" ' + destination: "CMakeLists.txt",
+        }
+        for text, build_file in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(_copied_assets(build_file, text), ["assets/newpack"])
+        self.assertEqual(_copied_assets(gradle, 'from(fonts) { into("app/assets/newpack") }'), [])
+
+    def test_an_unrecorded_asset_is_a_finding_and_each_exception_still_holds(self) -> None:
+        """Vacuity guard: without its record each font is uncovered, and the exceptions are not stale."""
+        for record in self.records:
+            for prefix in record.get("source_paths", []):
+                if prefix.startswith("assets/"):
+                    others = [other for other in self.records if other is not record]
+                    self.assertEqual(self.covering(others, prefix + "x"), [], f"{prefix} has two records")
+        self.assertEqual(self.covering(self.records, "assets/fonts/ui/new-family/New-Regular.ttf"), [])
+        for prefix, statement in _ASSETS_WITHOUT_A_LICENCE.items():
+            with self.subTest(exception=prefix):
+                manifest = (ROOT / prefix / "PROVENANCE.md").read_text(encoding="utf-8")
+                self.assertIn(statement, " ".join(manifest.split()))
+                self.assertEqual(self.covering(self.records, prefix + "x"), [])
 
     def test_every_source_has_a_record_for_its_licence_and_its_upstream(self) -> None:
         """No file carries a licence other than the project's, or a derivation, that no record names."""
@@ -810,6 +900,27 @@ class TestNativePackageNoticesGate(unittest.TestCase):
                 for extra in entry.get("additional_license_files", []):
                     self.assertTrue((notices / extra).is_file())
                 (self.pkg_dir / dll_name).unlink()
+
+    def test_package_notices_hold_each_shipped_asset_component_once(self) -> None:
+        """#5060: each font family, the launcher music and the VFPU tables have one section, with their licence text."""
+        result = package_notices.generate_package_notices(self.pkg_dir, repo_root=ROOT)
+        combined = (self.pkg_dir / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+        wanted = [record for record in inventory()["native"]["linked_components"]
+                  if any(path.startswith("assets/") for path in record.get("source_paths", []))]
+        self.assertEqual(len(wanted), 6)
+        for record in wanted:
+            with self.subTest(component=record["id"]):
+                self.assertEqual(combined.count(f"Component: {record['name']}\n"), 1)
+                entries = [c for c in result["components"] if c["name"] == record["name"]]
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["copyright_notices"], record["copyright_notices"])
+                text = (self.pkg_dir / "THIRD_PARTY_NOTICES" / entries[0]["license_file"]).read_text(encoding="utf-8")
+                self.assertEqual(text.strip(), (ROOT / record["license_texts"][0]["file"]).read_text(encoding="utf-8").strip())
+                if record["spdx_id"] == "OFL-1.1":
+                    self.assertEqual(record["copyright_notices"], [text.splitlines()[0]])
+        files = [name for c in result["components"]
+                 for name in (c["license_file"], *c.get("additional_license_files", []))]
+        self.assertEqual(len(files), len(set(files)), "two components write the same notice file")
 
     def test_harfbuzz_package_notices_carry_the_ms_use_licence(self) -> None:
         """A package with libharfbuzz-0.dll ships both HarfBuzz texts and names both in the notices."""

@@ -768,6 +768,9 @@
           "Copyright (c) 2012- PPSSPP Project and contributors"
         ],
         "note": "The 15 byte-verified assets/vfpu/*.dat files recorded in assets/vfpu/PROVENANCE.json (licence field GPL-2.0-or-later). They are read by src/rt/vfpu_tables.c as data rather than compiled in; statically_linked_subset is the closest documented disposition for upstream GPL data that ships with the runtime.",
+        "source_paths": [
+          "assets/vfpu/"
+        ],
         "license_texts": [
           {
             "file": "third_party/licenses/GPL-2.0.txt",
@@ -970,6 +973,121 @@
             "file": "third_party/kenney/interface-sounds/License.txt",
             "copied_from": "Interface Sounds pack License.txt, kept unchanged",
             "sha256": "c36200e700dd1f244dc4234dd05aa0ca4d8f44eddd23657998011db728d4db9e"
+          }
+        ]
+      },
+      {
+        "id": "ui-font-chakra-petch",
+        "name": "Chakra Petch (player UI font)",
+        "spdx_id": "OFL-1.1",
+        "upstream_origin": "https://github.com/google/fonts",
+        "upstream_revision": "45e3d5269e4a17d823f6d84470bc084dc5ae46f6",
+        "disposition": "bundled_assets",
+        "notice_file": "Chakra-Petch-OFL.txt",
+        "copyright_notices": [
+          "Copyright 2018 The Chakra Petch Project Authors (https://github.com/m4rc1e/Chakra-Petch.git)"
+        ],
+        "source_paths": [
+          "assets/fonts/ui/chakra-petch/"
+        ],
+        "note": "Font files copied beside the player as assets/fonts/ui/chakra-petch/ (assets/fonts/ui/manifest.json; docs/provenance/FONT_ORIGINS.md). The files are the upstream static fonts, unchanged.",
+        "license_texts": [
+          {
+            "file": "assets/fonts/ui/chakra-petch/OFL.txt",
+            "copied_from": "google/fonts ofl/chakrapetch/OFL.txt at 45e3d5269e4a17d823f6d84470bc084dc5ae46f6, whitespace normalized only",
+            "sha256": "4a1d840eb0b2df8553804d844960a15773ca5af5d5c9803745307db8c617540b"
+          }
+        ]
+      },
+      {
+        "id": "ui-font-geist",
+        "name": "Geist (player UI font)",
+        "spdx_id": "OFL-1.1",
+        "upstream_origin": "https://github.com/google/fonts",
+        "upstream_revision": "45e3d5269e4a17d823f6d84470bc084dc5ae46f6",
+        "disposition": "bundled_assets",
+        "notice_file": "Geist-OFL.txt",
+        "copyright_notices": [
+          "Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font.git)"
+        ],
+        "source_paths": [
+          "assets/fonts/ui/geist/"
+        ],
+        "note": "Font files copied beside the player as assets/fonts/ui/geist/ (assets/fonts/ui/manifest.json; docs/provenance/FONT_ORIGINS.md). The files are static instances of the upstream variable font. The build also makes stand-in PSP fonts from Geist (NOTICE.md).",
+        "license_texts": [
+          {
+            "file": "assets/fonts/ui/geist/OFL.txt",
+            "copied_from": "google/fonts ofl/geist/OFL.txt at 45e3d5269e4a17d823f6d84470bc084dc5ae46f6, whitespace normalized only",
+            "sha256": "f12f59163d92084b0473315ae4566cde0c1233d940ae464f5225a69c347cc691"
+          }
+        ]
+      },
+      {
+        "id": "ui-font-geist-mono",
+        "name": "Geist Mono (player UI font)",
+        "spdx_id": "OFL-1.1",
+        "upstream_origin": "https://github.com/google/fonts",
+        "upstream_revision": "45e3d5269e4a17d823f6d84470bc084dc5ae46f6",
+        "disposition": "bundled_assets",
+        "notice_file": "Geist-Mono-OFL.txt",
+        "copyright_notices": [
+          "Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font.git)"
+        ],
+        "source_paths": [
+          "assets/fonts/ui/geist-mono/"
+        ],
+        "note": "Font files copied beside the player as assets/fonts/ui/geist-mono/ (assets/fonts/ui/manifest.json; docs/provenance/FONT_ORIGINS.md). The files are static instances of the upstream variable font.",
+        "license_texts": [
+          {
+            "file": "assets/fonts/ui/geist-mono/OFL.txt",
+            "copied_from": "google/fonts ofl/geistmono/OFL.txt at 45e3d5269e4a17d823f6d84470bc084dc5ae46f6, whitespace normalized only",
+            "sha256": "f12f59163d92084b0473315ae4566cde0c1233d940ae464f5225a69c347cc691"
+          }
+        ]
+      },
+      {
+        "id": "ui-font-noto-sans-jp",
+        "name": "Noto Sans JP (player UI font)",
+        "spdx_id": "OFL-1.1",
+        "upstream_origin": "https://github.com/google/fonts",
+        "upstream_revision": "45e3d5269e4a17d823f6d84470bc084dc5ae46f6",
+        "disposition": "bundled_assets",
+        "notice_file": "Noto-Sans-JP-OFL.txt",
+        "copyright_notices": [
+          "Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'"
+        ],
+        "source_paths": [
+          "assets/fonts/ui/noto-sans-jp/"
+        ],
+        "note": "Font files copied beside the player as assets/fonts/ui/noto-sans-jp/ (assets/fonts/ui/manifest.json; docs/provenance/FONT_ORIGINS.md). The files are static instances of the upstream variable font. The Reserved Font Name 'Source' is not used. The build also makes a stand-in PSP font from it (NOTICE.md).",
+        "license_texts": [
+          {
+            "file": "assets/fonts/ui/noto-sans-jp/OFL.txt",
+            "copied_from": "google/fonts ofl/notosansjp/OFL.txt at 45e3d5269e4a17d823f6d84470bc084dc5ae46f6, whitespace normalized only",
+            "sha256": "babcfe66c8a098b2fa279bc724a3a342f8124f77ce18941fbcc1bbb39823cded"
+          }
+        ]
+      },
+      {
+        "id": "launcher-music",
+        "name": "Chill lofi inspired (launcher music, ChillLofi.ogg)",
+        "spdx_id": "CC0-1.0",
+        "upstream_origin": "https://opengameart.org/content/chill-lofi-inspired",
+        "upstream_revision": "ChillLofi.ogg, posted 2017-05-29, SHA-256 7ea7fd1b7c95ed1ca5f6ebb796626570137bcb75c7f2ea87b6c61212c7a86694",
+        "disposition": "bundled_assets",
+        "notice_file": "ChillLofi.txt",
+        "copyright_notices": [
+          "omfgdude (public domain dedication, CC0-1.0)"
+        ],
+        "source_paths": [
+          "assets/music/launcher/"
+        ],
+        "note": "The optional launcher music, copied beside the player as assets/music/launcher/ChillLofi.ogg, unchanged; the game runtime does not use it (assets/music/launcher/PROVENANCE.md). The upstream page names CC0 and has no licence file, so the text recorded is the CC0 1.0 text already in the tree.",
+        "license_texts": [
+          {
+            "file": "src/rt/minimp3/LICENSE",
+            "copied_from": "CC0 1.0 Universal legal text, the copy minimp3 ships; the upstream page names the same licence",
+            "sha256": "6a1ee543e5282cd9061881edf462e6fdab181f328da71fc2c9a6950a80e94d01"
           }
         ]
       },

@@ -246,6 +246,13 @@ class TestRouting(unittest.TestCase):
             with self.subTest(refused=path):
                 self.assertNotIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
 
+    def test_a_badge_source_change_selects_the_readme_image_tests(self) -> None:
+        """#5553: tools/gen_badges.py draws the README's badges from these pages, and only
+        tools.test_readme_images compares the committed badges with them."""
+        for path in ("docs/PLATFORMS.md", "docs/RELEASE_NOTES_v0.0.4.md", "docs/RELEASE_NOTES_v9.9.9.md"):
+            with self.subTest(path=path):
+                self.assertIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
+
     def test_a_document_change_selects_the_tests_that_read_it(self) -> None:
         """Failing-before (#3361): hosted CI runs the Python suite for a document a tools
         module names (``ci_paths._is_test_read_doc``), but ``python_test_modules`` selected
