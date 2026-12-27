@@ -34051,6 +34051,7 @@ static void test_texture_pack_portable(void) {
     printf("[PLAYER_STATE_TEST] a pack inside a portable copy NOT_RUN: built without "
            "NK_PLAYER_STATE_TEST_SEAMS\n");
 }
+#endif
 
 static bool test_removal_stops_after_a_file(void *context, PlayerRemovalPhase phase, uint32_t files,
                                             int percent) {
@@ -34059,7 +34060,6 @@ static bool test_removal_stops_after_a_file(void *context, PlayerRemovalPhase ph
     (void)percent;
     return files == 0u;
 }
-#endif
 
 /* Failing before: there was no way to add a .zip. */
 static void test_texture_pack_zip(void) {
