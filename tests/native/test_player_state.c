@@ -17008,7 +17008,7 @@ static void test_add_save_not_written_names_a_step(void) {
     struct rlimit small;
     stick_fixture_make(&s, "SVF14886");
     stick_test_path(pick, sizeof(pick), native_test_get_root(), "full4886/SAVEDATA/SVF14886DATA09");
-    stick_test_file(pick, "PARAM.SFO", "PSF new");
+    stick_test_sfo(pick, "PARAM.SFO");
     memset(big, 'x', sizeof(big));
     big[sizeof(big) - 1u] = '\0';
     stick_test_file(pick, "DATA.BIN", big);
@@ -17418,7 +17418,7 @@ static void test_saves_shared_folder_not_made_names_a_step(void) {
     /* So does Add a save there, which is refused before it copies. */
     char pick[NK_MAX_PATH * 2];
     stick_test_path(pick, sizeof(pick), native_test_get_root(), "pick4886/SAVEDATA/SVF04886DATA00");
-    stick_test_file(pick, "PARAM.SFO", "PSF new");
+    stick_test_sfo(pick, "PARAM.SFO");
     assert(player_app_add_save(s.app, 0, pick, false, false, "20261105-100000", NULL, 0u, error,
                                sizeof(error)) == PLAYER_SAVES_FAILED);
     assert(strstr(error, "could not be read. No save was added. ") != NULL &&
