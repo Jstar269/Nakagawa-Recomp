@@ -531,7 +531,7 @@ The sorts are those three. Find is one
 model for every input: a Find action (a button, and a controller button) opens a find box that filters the library
 as you type, with an on-screen keyboard for controllers, and Esc or B clears and closes it. Typing a letter to open it
 would collide with the letter shortcuts, so "/" and Ctrl+F open it from a hardware keyboard and every letter shortcut stays (#1742). A library holds up to 4096 games; only the page shown reads
-its disc icons and checks its packages, so a page of a large library costs what a small library does. Empty library: one centred 640 px card with a disc icon, `TITLE` "Add your first game", a `BODY`
+its disc icons and checks its packages, so a page of a large library costs what a small library does. Empty library: one centred 640 px card (wider with larger text, up to 960 px) with a disc icon, `TITLE` "Add your first game", a `BODY`
 line, the primary START SETUP WIZARD button (the default focus), CHOOSE A DISC IMAGE, and a caption about dropping a
 disc image onto the window. On a device that is not a desktop computer (`nk_device_is_pc`: Android, or a Steam Deck) the
 card, TEST THIS DEVICE, the setup wizard and the title page say "this device" instead of "this PC". Android's window
