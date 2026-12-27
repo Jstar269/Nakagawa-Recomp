@@ -4137,7 +4137,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                         NK_UI_TYPE_TITLE, theme->paper);
         nk_ui_text_role(ui, FLOW_ID_LEAD, nk_ui_frame_text(ui, lead), NK_UI_TYPE_BODY,
                         theme->muted);
-        {
+        if (scr_flow_foot(ui)) {
             NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(),
                                          NK_UI_SPACE_3);
             row.padding_top = NK_UI_SPACE_1;
@@ -4152,6 +4152,7 @@ static void settings_dialog(NkUi *ui, const PlayerUiSettingsModel *model, float 
                 }
                 nk_ui_end_container(ui);
             }
+            nk_ui_end_container(ui); /* the foot */
         }
         break;
     }
