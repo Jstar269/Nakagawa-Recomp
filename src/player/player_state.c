@@ -16424,7 +16424,7 @@ void player_app_refresh_cover_art(PlayerApp *app) {
         refused = "Turn on Download cover art in Online and developer first.";
     } else if (!player_app_cover_downloads_on(app)) {
         /* Performance mode downloads no covers (#5339), so a refresh would ask for none. */
-        refused = "Turn off Performance mode in Settings first.";
+        refused = NK_UI_STR(SETTINGS_PERFORMANCE_HELD_SENTENCE);
     } else if (!nk_platform_resolve_path(NK_PATH_DATA, data_root, sizeof(data_root))) {
         refused = "Nakagawa's data folder isn't available. No covers were changed.";
     }

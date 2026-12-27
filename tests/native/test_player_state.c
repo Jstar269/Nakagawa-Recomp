@@ -42482,7 +42482,7 @@ int main(int argc, char **argv) {
             player_app_refresh_cover_art(s_app2);
             assert(!s_app2->cover_art_refresh.active);
             if (strcmp(s_app2->settings_result,
-                       "Turn off Performance mode in Settings first.") != 0) {
+                       NK_UI_STR(SETTINGS_PERFORMANCE_HELD_SENTENCE)) != 0) {
                 printf("[PLAYER_STATE_TEST] refresh in Performance mode said: %s\n",
                        s_app2->settings_result);
                 assert(0);
