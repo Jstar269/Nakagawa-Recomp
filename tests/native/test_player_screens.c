@@ -6781,11 +6781,19 @@ static void test_settings_pages(void) {
         g_flow_text_size_pct = saved_pct;
     }
     {
-        /* #5662: whole in the two lines the row has in the smallest window. */
+        /* #5662: whole in the two lines the row has in the smallest window. Go offline (#4959) and the
+           switch for PSP and PPSSPP players (#4952) stand above the row now, so at 960 x 540 it lies
+           below the first screen: it is read in a window as wide and tall enough to draw it, and the
+           smallest window must reach it. */
+        static const char *const row[] = {"LOCAL PLAY: ON"};
         g_local_play_sentence = NK_UI_STR(SETTINGS_LOCAL_PLAY_ADDRESS_GONE);
-        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE, 960, 540, dump, sizeof(dump)) &&
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE, 960, 540, NULL, 0u),
+              "the Online page fits the smallest window while Local play's row says that the address changed");
+        CHECK(dump_flow_case_sized(FLOW_SETTINGS_ONLINE, 960, 1600, dump, sizeof(dump)) &&
                   strstr(dump, "\"LOCAL PLAY: ON\"") != NULL && dump_says(dump, g_local_play_sentence),
               "the Local play row says that this device's address changed, and what to do");
+        CHECK(flow_case_lines_drawn_whole(FLOW_SETTINGS_ONLINE, 960, 540, ONLINE_ROWS_TEST_BOX, row, 1u),
+              "and the row can be reached at 960 x 540");
         g_local_play_sentence = NULL;
     }
     {

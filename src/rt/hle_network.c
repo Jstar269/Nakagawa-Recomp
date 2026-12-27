@@ -1167,7 +1167,9 @@ static void adhoc_note_reopened(void) {
 
 /* Logs in again when the lobby connection was lost (#5661), for the request the game is making.
  * PPSSPP-derived, not PSP-measured: PPSSPP's Scan, Create and Connect ask for a new login the same
- * way (isAdhocctlNeedLogin, Core/HLE/sceNetAdhoc.cpp:2791 and 3269). The game's sockets stay. */
+ * way (isAdhocctlNeedLogin, Core/HLE/sceNetAdhoc.cpp:2791 and 3269). The sockets the game held in
+ * a group ended with the lobby and stay ended (adhoc_end_sockets_with_lobby, #5954); the others
+ * stay as they are. */
 static void adhocctl_reconnect_lobby(void) {
     if (!s_adhoc_relay_client || !nk_relay_client_lobby_dead(s_adhoc_relay_client)) return;
 #ifndef __3DS__

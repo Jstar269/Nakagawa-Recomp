@@ -285,16 +285,6 @@ typedef struct Raw {
     int closed;
 } Raw;
 
-/* The host sees connections from this local port come from addr; with addr 0, from where they are. The
- * system may give a new socket the port of a closed one, so what the port meant before goes. */
-static void map_port(uint16_t port, uint32_t addr) {
-    unsigned kept = 0u;
-    for (unsigned i = 0u; i < g_map_n; i++)
-        if (g_map[i].port != port) g_map[kept++] = g_map[i];
-    g_map_n = kept;
-    if (addr && g_map_n < 64u) g_map[g_map_n++] = (AddrMap){port, addr};
-}
-
 /* Connects to 127.0.0.1:port; with map_to set, the host sees the connection come from map_to. */
 static void raw_open(Raw *r, uint16_t port, uint32_t map_to, int rcvbuf) {
     memset(r, 0, sizeof *r);

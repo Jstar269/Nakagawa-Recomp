@@ -1700,7 +1700,6 @@ static void test_ended_streams_and_lobby_come_back(void) {
     CHECK(ca != NULL && cb != NULL, "come back: clients created");
     if (!ca || !cb) return;
     nk_relay_client_set_name_mark(ca, true);
-    nk_relay_client_set_room_tag(ca, &k_ours, true, true);
     NkAdhocTransport *a = nk_relay_client_transport(ca), *b = nk_relay_client_transport(cb);
     static const uint8_t mac_a[6] = {0x02, 0xc0, 0, 0, 0, 1}, mac_b[6] = {0x02, 0xc0, 0, 0, 0, 2};
     static const uint8_t grp[8] = {'C', 'O', 'M', 'E', 'B', 'A', 'C', 'K'};
@@ -1780,14 +1779,10 @@ static void test_ended_streams_and_lobby_come_back(void) {
     NkLobbyEvent ev[8];
     CHECK(pump_take(&srv, a, b, a, ev, 8) == 1u && ev[0].kind == NK_LOBBY_CONNECT_BSSID,
           "come back: the lobby answers the join after the new login");
-    unsigned marked = 0u, tagged = 0u;
-    for (size_t j = 0u; j < sizeof srv.peers / sizeof srv.peers[0]; j++) {
-        NkRoomTag sent;
-        if (!srv.peers[j].logged_in || memcmp(srv.peers[j].mac, mac_a, 6) != 0) continue;
-        marked += strcmp((const char *)srv.peers[j].nick, "PlayerA  ") == 0;
-        tagged += nk_room_tag_get((const uint8_t *)srv.peers[j].nick, &sent) &&
-                  memcmp(&sent, &k_ours, sizeof sent) == 0;
-    }
+    unsigned marked = 0u;
+    for (size_t j = 0u; j < sizeof srv.peers / sizeof srv.peers[0]; j++)
+        marked += srv.peers[j].logged_in && memcmp(srv.peers[j].mac, mac_a, 6) == 0 &&
+                  strcmp((const char *)srv.peers[j].nick, "PlayerA  ") == 0;
     /* It is lost again at once: no new login before two seconds, so that a game that asks all the
      * time does not hammer someone else's server. */
     for (size_t j = 0u; j < sizeof srv.peers / sizeof srv.peers[0]; j++) {
@@ -1804,9 +1799,6 @@ static void test_ended_streams_and_lobby_come_back(void) {
               pump_take(&srv, a, b, a, ev, 8) == 1u && ev[0].kind == NK_LOBBY_CONNECT_BSSID,
           "come back: two seconds later it goes through");
     CHECK(marked == 1u, "come back: the new login has Nakagawa's mark on the name, like the first (#5842)");
-    /* MUTANT: nk_relay_client_reconnect builds the login without the room tag -- the others, who
-     * compare tags themselves, hide this player after a lost lobby (#4952 with #5661). */
-    CHECK(tagged == 1u, "come back: the new login carries the room tag, like the first (#4952)");
     pump_rounds(&srv, a, b, 20);
     CHECK(pdp_roundtrip(&srv, b, pb, mac_a, 0x1100u, a, pa, "fourth") == NK_NET_OK,
           "come back: A's PDP stream is open again after the lobby");
@@ -1834,6 +1826,54 @@ static void test_ended_streams_and_lobby_come_back(void) {
     nk_relay_client_shutdown(ca, "test end");
     nk_relay_client_advance_clock_for_test(3000u);
     CHECK(nk_relay_client_reconnect(ca) == NK_NET_DEAD, "come back: a client that was shut down stays down");
+    nk_relay_client_destroy(ca);
+    nk_relay_client_destroy(cb);
+    srv_destroy(&srv);
+}
+
+/* #4952 with #5661: the login that follows a lost lobby carries the room tag like the first one, so
+ * the others, who compare tags themselves, go on seeing this player.
+ * MUTANT: nk_relay_client_reconnect builds its login without the tag -- the second count is 0. */
+static void test_new_login_after_a_lost_lobby_keeps_the_room_tag(void) {
+    TestServer srv;
+    srv_init(&srv);
+    NkAdhocRelayConfig cfg = {"127.0.0.1", srv.lobby_port, srv.data_port, NK_RELAY_PORT_OFFSET};
+    NkAdhocRelayClient *ca = nk_relay_client_create(&cfg);
+    NkAdhocRelayClient *cb = nk_relay_client_create(&cfg);
+    CHECK(ca != NULL && cb != NULL, "tag again: clients created");
+    if (!ca || !cb) return;
+    nk_relay_client_set_room_tag(ca, &k_ours, true, true);
+    NkAdhocTransport *a = nk_relay_client_transport(ca), *b = nk_relay_client_transport(cb);
+    static const uint8_t mac_a[6] = {0x02, 0xc1, 0, 0, 0, 1}, mac_b[6] = {0x02, 0xc1, 0, 0, 0, 2};
+    static const uint8_t grp[8] = {'T', 'A', 'G', 'A', 'G', 'A', 'I', 'N'};
+    CHECK(a->ops->login(a, mac_a, "PlayerA", "ULUS10000") == NK_NET_OK &&
+              b->ops->login(b, mac_b, "PlayerB", "ULUS10000") == NK_NET_OK, "tag again: logins queued");
+    pump_rounds(&srv, a, b, 20);
+    unsigned tagged[2] = {0u, 0u};
+    for (int round = 0; round < 2; round++) {
+        for (size_t j = 0u; j < sizeof srv.peers / sizeof srv.peers[0]; j++) {
+            NkRoomTag sent;
+            if (!srv.peers[j].active || !srv.peers[j].logged_in || memcmp(srv.peers[j].mac, mac_a, 6) != 0)
+                continue;
+            tagged[round] += nk_room_tag_get((const uint8_t *)srv.peers[j].nick, &sent) &&
+                             memcmp(&sent, &k_ours, sizeof sent) == 0;
+            if (round == 0) { /* the server ends this lobby connection */
+                t_close(srv.peers[j].fd);
+                srv.peers[j].fd = T_INV;
+                srv.peers[j].active = 0;
+            }
+        }
+        if (round == 1) break;
+        pump_rounds(&srv, a, b, 20);
+        nk_relay_client_advance_clock_for_test(3000u);
+        NkLobbyEvent ev[8];
+        CHECK(nk_relay_client_lobby_dead(ca) && nk_relay_client_reconnect(ca) == NK_NET_OK &&
+                  a->ops->connect(a, grp) == NK_NET_OK &&
+                  pump_take(&srv, a, b, a, ev, 8) == 1u && ev[0].kind == NK_LOBBY_CONNECT_BSSID,
+              "tag again: the lobby is lost, and a new login joins a room");
+    }
+    CHECK(tagged[0] == 1u, "tag again: the first login carries the room tag");
+    CHECK(tagged[1] == 1u, "tag again: the login after the lost lobby carries it too");
     nk_relay_client_destroy(ca);
     nk_relay_client_destroy(cb);
     srv_destroy(&srv);
@@ -2867,6 +2907,7 @@ int main(void) {
     test_login_refusal(true);
     test_shutdown_ends_every_connection();
     test_ended_streams_and_lobby_come_back();
+    test_new_login_after_a_lost_lobby_keeps_the_room_tag();
     test_refused_streams_stay_down_and_uncounted();
     test_ptp_accept_waits_for_free_slot();
     test_lobby_burst_waits_for_queue_room();

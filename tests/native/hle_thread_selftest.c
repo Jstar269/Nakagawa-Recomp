@@ -18855,7 +18855,8 @@ static void back_main_fn(CpuState *cpu) {
     expect(conn >= 0 && (int32_t)child > 0, msg);
 
     /* The lobby and the streams are lost: the game is told once, and its next Connect brings the
-     * lobby back, and the PDP socket with it. */
+     * lobby back. The sockets it held in the group ended with the lobby and stay ended (#5954); a
+     * socket made after the new login works. */
     if (!mr_drop_lobby_mid_session(cpu, s_back_srv, "back")) goto cleanup;
     back_drop_streams(cpu);
     uint32_t lost_rc = 0u;
@@ -18876,8 +18877,14 @@ static void back_main_fn(CpuState *cpu) {
              "state %u)", join_rc, s_adh_events, adh_state());
     expect(join_rc == 0u && s_adh_events == 3u && ADH_AT(2).event == 1 && ADH_AT(2).error == 0u &&
                adh_state() == 1u, msg);
-    expect(back_pdp_works(cpu, peer_pdp, self_mac, pdp, 'c'),
-           "back: the PDP socket made before the loss receives again");
+    const uint32_t old_rc = back_pdp_recv(cpu, pdp);
+    snprintf(msg, sizeof(msg), "back: the PDP socket made before the loss stays DISCONNECTED after the new "
+             "login (PdpRecv 0x%08x), and is deleted", old_rc);
+    expect(old_rc == 0x8041070cu && adh(0x7f27bb5eu /* PdpDelete */, (uint32_t)pdp, 0u, 0u) == 0u, msg);
+    const int32_t pdp2 = (int32_t)adh(0x6f92741bu /* PdpCreate */, ADH_P2_SELF_MAC, 0x5400u, 0x1000u);
+    for (int w = 0; w < 40; w++) back_step(cpu); /* the new stream reaches the server */
+    expect(pdp2 > 0 && back_pdp_works(cpu, peer_pdp, self_mac, pdp2, 'c'),
+           "back: a PDP socket made after the new login receives");
 
     /* Online play turned off in the launcher ends the connections of a paused game too. */
     static const SrPauseHost off_host = {.frame = back_turn_off_frame};

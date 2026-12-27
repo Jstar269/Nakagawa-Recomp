@@ -42834,9 +42834,14 @@ int main(int argc, char **argv) {
                 s_app2->is_game_running = true;
                 /* A file that cannot be written (here its folder is missing) reaches no running
                    game: Local play is off from the next one, and the notice says that this one
-                   keeps its room (#5063). */
+                   keeps its room (#5063). Since #5920 a room is named only for a game that hosts
+                   one and has said it is open, so this game does. */
                 assert(player_app_local_play_card_join(s_app2, "192.168.1.20"));
                 assert(player_app_local_play_turn_on(s_app2));
+                s_app2->running_local_play = true;
+                snprintf(s_app2->launch_session.config.local_play_host,
+                         sizeof(s_app2->launch_session.config.local_play_host), "192.168.1.20/24");
+                s_app2->local_play_room_open = true;
                 snprintf(s_app2->boot_event_file_path, sizeof(s_app2->boot_event_file_path),
                          "%s%cno-such-folder%cboot-events.log", native_test_get_root(),
                          nk_platform_path_separator(), nk_platform_path_separator());
@@ -42846,6 +42851,11 @@ int main(int argc, char **argv) {
                 assert(!s_app2->settings.local_play && !nk_platform_file_exists(off_path));
                 assert(strstr(s_app2->local_play_notice, "keeps its room until it closes") != NULL &&
                        strstr(s_app2->local_play_notice, "left its room") == NULL);
+                /* It was not told, so it still counts as a game with Local play. */
+                assert(s_app2->running_local_play);
+                s_app2->running_local_play = false;
+                s_app2->local_play_room_open = false;
+                s_app2->launch_session.config.local_play_host[0] = '\0';
                 s_app2->is_game_running = false;
             }
         }
