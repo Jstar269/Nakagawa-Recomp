@@ -140,6 +140,7 @@ round constant, MD5's first sine constant). A file that only calls another file'
 | `tools/ppm2png.py` | CRC-32 | PNG chunk checksum | Keep: the format requires it |
 | `tools/ppsspp_ref.py` | CRC-32 | PNG chunk checksum | Keep: the format requires it |
 | `tools/publish_audit.py` | CRC-32 | PNG chunk checksum of a screenshot the local hooks let through before admission ([#5111](https://github.com/Jstar269/Nakagawa-Recomp/issues/5111)); the file's integrity as a PNG, not a security check | Keep: the format requires it |
+| `tools/stage_install.py` | CRC-32 | The public CRC-32 table, computed as data, so that the scan of a release package for original game bytes ([#3907](https://github.com/Jstar269/Nakagawa-Recomp/issues/3907)) does not count it; nothing is hashed with it | Keep: not used as a checksum or a security check |
 | `src/rt/hle_kernel_utils.c` | MD5 | `sceKernelUtilsMd5*`: the digest a game asks the PSP's system library for (RFC 1321) | Keep: the PSP defines it, not a security check |
 | `src/rt/hle_kernel_utils.c` | SHA-1 | `sceKernelUtilsSha1*`: the digest a game asks the PSP's system library for (RFC 3174) | Keep: the PSP defines it, not a security check |
 | `src/rt/fbcap.c` | CRC-32 | PNG chunk checksum of F12 screenshots | Keep: the format requires it |

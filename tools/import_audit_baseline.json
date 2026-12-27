@@ -126,11 +126,17 @@
     "name": "sceIoMkdir",
     "status": "complete"
   },
+  "0x06fb8a63": {
+    "classification": "dedicated",
+    "handler": "h_KernelUtilsMt19937UInt",
+    "name": "sceKernelUtilsMt19937UInt",
+    "status": "partial"
+  },
   "0x07ec321a": {
     "classification": "dedicated",
     "handler": "h_Mp3ReserveMp3Handle",
     "name": "sceMp3ReserveMp3Handle",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x07f58c24": {
     "classification": "dedicated",
@@ -148,7 +154,7 @@
     "classification": "dedicated",
     "handler": "h_Mp3ResetPlayPositionByFrame",
     "name": "sceMp3ResetPlayPositionByFrame",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x08d98894": {
     "classification": "dedicated",
@@ -160,7 +166,7 @@
     "classification": "dedicated",
     "handler": "h_NetAdhocctlScan",
     "name": "sceNetAdhocctlScan",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x090ccb3f": {
     "classification": "dedicated",
@@ -178,13 +184,13 @@
     "classification": "dedicated",
     "handler": "h_FontFindOptimumFont",
     "name": "sceFontFindOptimumFont",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x0ad043ed": {
     "classification": "dedicated",
     "handler": "h_NetAdhocctlConnect",
     "name": "sceNetAdhocctlConnect",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x0afd0d8b": {
     "classification": "dedicated",
@@ -235,7 +241,7 @@
     "classification": "dedicated",
     "handler": "h_WlanGetEtherAddr",
     "name": "sceWlanGetEtherAddr",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x0cae832b": {
     "classification": "dedicated",
@@ -247,7 +253,7 @@
     "classification": "dedicated",
     "handler": "h_UtilityLoadUsbModule",
     "name": "sceUtilityLoadUsbModule",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x0d69bf40": {
     "classification": "dedicated",
@@ -265,7 +271,7 @@
     "classification": "dedicated",
     "handler": "h_FontGetFontInfo",
     "name": "sceFontGetFontInfo",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x0dafa58f": {
     "classification": "dedicated",
@@ -277,7 +283,7 @@
     "classification": "dedicated",
     "handler": "h_Mp3NotifyAddStreamData",
     "name": "sceMp3NotifyAddStreamData",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x0ddcd2c9": {
     "classification": "dedicated",
@@ -295,7 +301,7 @@
     "classification": "dedicated",
     "handler": "h_AtracSetData",
     "name": "sceAtracSetData",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x0e3c2e9d": {
     "classification": "dedicated",
@@ -325,13 +331,13 @@
     "classification": "dedicated",
     "handler": "h_AtracSetHalfwayBufferAndGetID",
     "name": "sceAtracSetHalfwayBufferAndGetID",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x1078c008": {
     "classification": "dedicated",
     "handler": "h_PsmfStop",
     "name": "scePsmfPlayerStop",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x109f50bc": {
     "classification": "dedicated",
@@ -361,7 +367,7 @@
     "classification": "dedicated",
     "handler": "h_DelaySysClockThreadCB",
     "name": "sceKernelDelaySysClockThreadCB",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x12748eb9": {
     "classification": "dedicated",
@@ -373,13 +379,13 @@
     "classification": "dedicated",
     "handler": "h_AtracReinit",
     "name": "sceAtracReinit",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x13407f13": {
     "classification": "dedicated",
     "handler": "h_MpegRingbufferDestruct",
     "name": "sceMpegRingbufferDestruct",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x136caf51": {
     "classification": "dedicated",
@@ -440,7 +446,7 @@
     "classification": "dedicated",
     "handler": "h_MpegInitAu",
     "name": "sceMpegInitAu",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x17099f0a": {
     "classification": "dedicated",
@@ -566,7 +572,7 @@
     "classification": "dedicated",
     "handler": "h_PsmfConfig",
     "name": "scePsmfPlayerConfigPlayer",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x1f0fc3e3": {
     "classification": "dedicated",
@@ -602,7 +608,7 @@
     "classification": "dedicated",
     "handler": "h_LockLwMutexCB",
     "name": "sceKernelLockLwMutexCB",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x1ff89745": {
     "classification": "controlled_unsupported",
@@ -633,7 +639,7 @@
     "classification": "dedicated",
     "handler": "h_NetAdhocctlAddHandler",
     "name": "sceNetAdhocctlAddHandler",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x20fff560": {
     "classification": "dedicated",
@@ -669,7 +675,7 @@
     "classification": "dedicated",
     "handler": "h_MpegQueryStreamOffset",
     "name": "sceMpegQueryStreamOffset",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x224c5f44": {
     "classification": "dedicated",
@@ -688,13 +694,13 @@
     "classification": "dedicated",
     "handler": "h_AtracGetContextAddress",
     "name": "_sceAtracGetContextAddress",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x235d8787": {
     "classification": "dedicated",
     "handler": "h_PsmfCreate",
     "name": "scePsmfPlayerCreate",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x237dbd4f": {
     "classification": "dedicated",
@@ -718,13 +724,13 @@
     "classification": "dedicated",
     "handler": "h_GamedataDialogInit",
     "name": "sceUtilityGamedataInstallInitStart",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x24fd7bcf": {
     "classification": "dedicated",
     "handler": "h_ImposeGetLanguageMode",
     "name": "sceImposeGetLanguageMode",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x24fe91a1": {
     "classification": "dedicated",
@@ -736,7 +742,7 @@
     "classification": "dedicated",
     "handler": "h_SasRevParam",
     "name": "__sceSasRevParam",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x26927d19": {
     "classification": "dedicated",
@@ -772,7 +778,7 @@
     "classification": "dedicated",
     "handler": "h_LibcTime",
     "name": "sceKernelLibcTime",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x27e22ec2": {
     "classification": "dedicated",
@@ -850,7 +856,7 @@
     "classification": "dedicated",
     "handler": "h_Mp3ResetPlayPosition",
     "name": "sceMp3ResetPlayPosition",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x2a3d44ff": {
     "classification": "dedicated",
@@ -862,13 +868,19 @@
     "classification": "dedicated",
     "handler": "h_MsgDialogInit",
     "name": "sceUtilityMsgDialogInitStart",
-    "status": "unreviewed"
+    "status": "partial"
+  },
+  "0x2bcec83e": {
+    "classification": "dedicated",
+    "handler": "h_HprmLatch",
+    "name": "sceHprmPeekLatch",
+    "status": "partial"
   },
   "0x2beb1569": {
     "classification": "dedicated",
     "handler": "h_PsmfBreak",
     "name": "scePsmfPlayerBreak",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x2befdf23": {
     "classification": "dedicated",
@@ -892,13 +904,13 @@
     "classification": "dedicated",
     "handler": "h_SasGetPauseFlag",
     "name": "__sceSasGetPauseFlag",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x2d0e4e0a": {
     "classification": "dedicated",
     "handler": "h_PsmfSetTempBuf",
     "name": "scePsmfPlayerSetTempBuf",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x2d211135": {
     "classification": "dedicated",
@@ -922,13 +934,13 @@
     "classification": "dedicated",
     "handler": "h_AtracGetBufferInfoForResetting",
     "name": "sceAtracGetBufferInfoForResetting",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x2e0911aa": {
     "classification": "dedicated",
     "handler": "h_UnloadModule_Trace",
     "name": "sceKernelUnloadModule",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x304882e1": {
     "classification": "dedicated",
@@ -958,7 +970,7 @@
     "classification": "dedicated",
     "handler": "h_LockLwMutexCB",
     "name": "_sceKernelLockLwMutexCB",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x315ad3a0": {
     "classification": "dedicated",
@@ -970,7 +982,7 @@
     "classification": "dedicated",
     "handler": "h_AtracGetChannel",
     "name": "sceAtracGetChannel",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x31bd0272": {
     "classification": "dedicated",
@@ -995,7 +1007,7 @@
     "classification": "dedicated",
     "handler": "h_WaitEventFlagCB",
     "name": "sceKernelWaitEventFlagCB",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x328f9e52": {
     "classification": "dedicated",
@@ -1031,7 +1043,7 @@
     "classification": "dedicated",
     "handler": "h_SasRevType",
     "name": "__sceSasRevType",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x340b7686": {
     "classification": "dedicated",
@@ -1049,7 +1061,7 @@
     "classification": "dedicated",
     "handler": "h_NetAdhocctlDisconnect",
     "name": "sceNetAdhocctlDisconnect",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x346f6da8": {
     "classification": "dedicated",
@@ -1085,7 +1097,7 @@
     "classification": "dedicated",
     "handler": "h_DcacheWritebackInvalidateRange",
     "name": "sceKernelDcacheWritebackInvalidateRange",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x34f9c463": {
     "classification": "dedicated",
@@ -1097,13 +1109,13 @@
     "classification": "dedicated",
     "handler": "h_Mp3GetFrameNum",
     "name": "sceMp3GetFrameNum",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x354d27ea": {
     "classification": "dedicated",
     "handler": "h_Mp3GetSumDecodedSample",
     "name": "sceMp3GetSumDecodedSample",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x35669d4c": {
     "classification": "dedicated",
@@ -1115,7 +1127,7 @@
     "classification": "dedicated",
     "handler": "h_Mp3InitResource",
     "name": "sceMp3InitResource",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x358ca1bb": {
     "classification": "dedicated",
@@ -1145,7 +1157,7 @@
     "classification": "dedicated",
     "handler": "h_NetAdhocctlGetAdhocId",
     "name": "sceNetAdhocctlGetAdhocId",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x369ed59d": {
     "classification": "dedicated",
@@ -1157,7 +1169,7 @@
     "classification": "dedicated",
     "handler": "h_ImposeSetLanguageMode",
     "name": "sceImposeSetLanguageMode",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x36cdfade": {
     "classification": "dedicated",
@@ -1175,7 +1187,7 @@
     "classification": "dedicated",
     "handler": "h_MpegRingbufferConstruct",
     "name": "sceMpegRingbufferConstruct",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x37431849": {
     "classification": "dedicated",
@@ -1187,7 +1199,7 @@
     "classification": "dedicated",
     "handler": "h_GetGPI",
     "name": "sceKernelGetGPI",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x383f7bcc": {
     "classification": "dedicated",
@@ -1247,7 +1259,7 @@
     "classification": "dedicated",
     "handler": "h_FontClose",
     "name": "sceFontClose",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x3aee7261": {
     "classification": "dedicated",
@@ -1271,7 +1283,7 @@
     "classification": "dedicated",
     "handler": "h_Mp3TermResource",
     "name": "sceMp3TermResource",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x3c4b7e82": {
     "classification": "dedicated",
@@ -1283,19 +1295,19 @@
     "classification": "dedicated",
     "handler": "h_Mp3SetLoopNum",
     "name": "sceMp3SetLoopNum",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x3d6d25a9": {
     "classification": "dedicated",
     "handler": "h_PsmfSetPsmf",
     "name": "scePsmfPlayerSetPsmf",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x3dfaeba9": {
     "classification": "dedicated",
     "handler": "h_OskShutdown",
     "name": "sceUtilityOskShutdownStart",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x3e0271d3": {
     "classification": "dedicated",
@@ -1307,7 +1319,7 @@
     "classification": "dedicated",
     "handler": "h_PsmfAudioOutSize",
     "name": "scePsmfPlayerGetAudioOutSize",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x3eaba285": {
     "classification": "dedicated",
@@ -1337,7 +1349,7 @@
     "classification": "dedicated",
     "handler": "h_AtracSetHalfwayBuffer",
     "name": "sceAtracSetHalfwayBuffer",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x3f7ad767": {
     "classification": "dedicated",
@@ -1357,6 +1369,12 @@
     "name": "sceKernelWaitEventFlag",
     "status": "partial"
   },
+  "0x40d2f9f0": {
+    "classification": "dedicated",
+    "handler": "h_HprmLatch",
+    "name": "sceHprmReadLatch",
+    "status": "partial"
+  },
   "0x40f1469c": {
     "classification": "dedicated",
     "handler": "h_DisplayWaitVblankStartMulti",
@@ -1369,6 +1387,12 @@
     "name": "sceNetAdhocMatchingGetPoolMaxAlloc",
     "status": "partial"
   },
+  "0x41efade7": {
+    "classification": "dedicated",
+    "handler": "h_AudioOneshotOutput",
+    "name": "sceAudioOneshotOutput",
+    "status": "partial"
+  },
   "0x42307a17": {
     "classification": "dedicated",
     "handler": "h_RtcIsLeapYear",
@@ -1379,13 +1403,13 @@
     "classification": "dedicated",
     "handler": "h_MpegRegistStream",
     "name": "sceMpegRegistStream",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x42778a9f": {
     "classification": "dedicated",
     "handler": "h_SasInit",
     "name": "__sceSasInit",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x42842c77": {
     "classification": "dedicated",
@@ -1428,7 +1452,7 @@
     "classification": "dedicated",
     "handler": "h_Mp3Init",
     "name": "sceMp3Init",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x44f45e05": {
     "classification": "dedicated",
@@ -1476,7 +1500,7 @@
     "classification": "dedicated",
     "handler": "h_AtracSetMOutDataAndGetID",
     "name": "sceAtracSetMOutDataAndGetID",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x47347b50": {
     "classification": "dedicated",
@@ -1506,7 +1530,7 @@
     "classification": "dedicated",
     "handler": "h_FontSetResolution",
     "name": "sceFontSetResolution",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x4928bd96": {
     "classification": "dedicated",
@@ -1542,7 +1566,7 @@
     "classification": "dedicated",
     "handler": "h_RegisterExitCallback",
     "name": "sceKernelRegisterExitCallback",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x4aecd179": {
     "classification": "dedicated",
@@ -1614,7 +1638,7 @@
     "classification": "dedicated",
     "handler": "h_NetDialogInit",
     "name": "sceUtilityNetconfInitStart",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x4e3a1105": {
     "classification": "dedicated",
@@ -1656,13 +1680,13 @@
     "classification": "dedicated",
     "handler": "h_SavedataInitStart",
     "name": "sceUtilitySavedataInitStart",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x50f0c1ec": {
     "classification": "dedicated",
     "handler": "h_StartModule",
     "name": "sceKernelStartModule",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x50f61d8a": {
     "classification": "dedicated",
@@ -1735,7 +1759,7 @@
     "classification": "dedicated",
     "handler": "h_AtracSetAA3DataAndGetID",
     "name": "sceAtracSetAA3DataAndGetID",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x56c039b5": {
     "classification": "dedicated",
@@ -1747,7 +1771,7 @@
     "classification": "dedicated",
     "handler": "h_FontDoneLib",
     "name": "sceFontDoneLib",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x57641a81": {
     "classification": "dedicated",
@@ -1761,6 +1785,12 @@
     "name": "sceRtcGetDayOfWeek",
     "status": "partial"
   },
+  "0x57c8945b": {
+    "classification": "dedicated",
+    "handler": "h_GeGetMtx",
+    "name": "sceGeGetMtx",
+    "status": "partial"
+  },
   "0x57cf62dd": {
     "classification": "dedicated",
     "handler": "h_GetThreadmanIdType",
@@ -1771,7 +1801,7 @@
     "classification": "dedicated",
     "handler": "h_FontOpenUserFile",
     "name": "sceFontOpenUserFile",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x585f1c09": {
     "classification": "dedicated",
@@ -1789,7 +1819,7 @@
     "classification": "dedicated",
     "handler": "h_PsmfSetPsmfCB",
     "name": "scePsmfPlayerSetPsmfCB",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x591a4aa2": {
     "classification": "dedicated",
@@ -1838,19 +1868,19 @@
     "classification": "dedicated",
     "handler": "h_AtracSetMOutHalfwayBuffer",
     "name": "sceAtracSetMOutHalfwayBuffer",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x5d268707": {
     "classification": "dedicated",
     "handler": "h_AtracGetStreamDataInfo",
     "name": "sceAtracGetStreamDataInfo",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x5dd66588": {
     "classification": "dedicated",
     "handler": "h_AtracSetAA3HalfwayBufferAndGetID",
     "name": "sceAtracSetAA3HalfwayBufferAndGetID",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x5deac81b": {
     "classification": "dedicated",
@@ -1910,7 +1940,7 @@
     "classification": "dedicated",
     "handler": "h_MpegDelete",
     "name": "sceMpegDelete",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x60b81f86": {
     "classification": "dedicated",
@@ -1922,7 +1952,7 @@
     "classification": "dedicated",
     "handler": "h_MpegQueryStreamSize",
     "name": "sceMpegQueryStreamSize",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x6138194a": {
     "classification": "dedicated",
@@ -1952,7 +1982,7 @@
     "classification": "dedicated",
     "handler": "h_AtracReleaseAtracID",
     "name": "sceAtracReleaseAtracID",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x623ae665": {
     "classification": "dedicated",
@@ -1994,13 +2024,13 @@
     "classification": "dedicated",
     "handler": "h_AudioOutput2ChangeLength",
     "name": "sceAudioOutput2ChangeLength",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x6402490b": {
     "classification": "dedicated",
     "handler": "h_NetAdhocctlDelHandler",
     "name": "sceNetAdhocctlDelHandler",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x644395e2": {
     "classification": "dedicated",
@@ -2060,13 +2090,13 @@
     "classification": "dedicated",
     "handler": "h_FontNewLib",
     "name": "sceFontNewLib",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x682a619b": {
     "classification": "dedicated",
     "handler": "h_MpegInit",
     "name": "sceMpegInit",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x687660fa": {
     "classification": "dedicated",
@@ -2120,7 +2150,7 @@
     "classification": "dedicated",
     "handler": "h_SetGPO",
     "name": "sceKernelSetGPO",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x6af9b50a": {
     "classification": "dedicated",
@@ -2144,13 +2174,13 @@
     "classification": "dedicated",
     "handler": "h_IoUnassign",
     "name": "sceIoUnassign",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x6d212bac": {
     "classification": "dedicated",
     "handler": "h_WaitSemaCB",
     "name": "sceKernelWaitSemaCB",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x6f92741b": {
     "classification": "dedicated",
@@ -2204,7 +2234,7 @@
     "classification": "dedicated",
     "handler": "h_LibcGettimeofday",
     "name": "sceKernelLibcGettimeofday",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x721067f3": {
     "classification": "dedicated",
@@ -2223,7 +2253,7 @@
     "classification": "dedicated",
     "handler": "h_ReferCallbackStatus",
     "name": "sceKernelReferCallbackStatus",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x732b042a": {
     "classification": "controlled_unsupported",
@@ -2248,7 +2278,7 @@
     "classification": "dedicated",
     "handler": "h_MpegAvcDecodeStop",
     "name": "sceMpegAvcDecodeStop",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x745a7b7a": {
     "classification": "dedicated",
@@ -2266,7 +2296,7 @@
     "classification": "dedicated",
     "handler": "h_QueryModuleInfo",
     "name": "sceKernelQueryModuleInfo",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x7497ea85": {
     "classification": "controlled_unsupported",
@@ -2302,13 +2332,13 @@
     "classification": "dedicated",
     "handler": "h_NetAdhocctlGetState",
     "name": "sceNetAdhocctlGetState",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x769bebb6": {
     "classification": "dedicated",
     "handler": "h_MpegRingbufferQueryPackNum",
     "name": "sceMpegRingbufferQueryPackNum",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x76d1363b": {
     "classification": "dedicated",
@@ -2326,7 +2356,7 @@
     "classification": "dedicated",
     "handler": "h_DisplayGetCurrentHcount",
     "name": "sceDisplayGetCurrentHcount",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x779103a0": {
     "classification": "dedicated",
@@ -2350,7 +2380,7 @@
     "classification": "dedicated",
     "handler": "h_AtracGetAtracID",
     "name": "sceAtracGetAtracID",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x7853182d": {
     "classification": "dedicated",
@@ -2362,7 +2392,7 @@
     "classification": "dedicated",
     "handler": "h_SasSetPause",
     "name": "__sceSasSetPause",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x7893f79a": {
     "classification": "dedicated",
@@ -2398,7 +2428,7 @@
     "classification": "dedicated",
     "handler": "h_AtracSetDataAndGetID",
     "name": "sceAtracSetDataAndGetID",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x7a662d6b": {
     "classification": "dedicated",
@@ -2428,7 +2458,7 @@
     "classification": "dedicated",
     "handler": "h_SendMsgPipeCB",
     "name": "sceKernelSendMsgPipeCB",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x7cff8cf3": {
     "classification": "dedicated",
@@ -2446,7 +2476,7 @@
     "classification": "dedicated",
     "handler": "h_RtcFormatRFC2822Local",
     "name": "sceRtcFormatRFC2822LocalTime",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x7e65b999": {
     "classification": "dedicated",
@@ -2482,7 +2512,7 @@
     "classification": "dedicated",
     "handler": "h_Mp3GetMp3ChannelNum",
     "name": "sceMp3GetMp3ChannelNum",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x7f75c338": {
     "classification": "controlled_unsupported",
@@ -2531,7 +2561,7 @@
     "classification": "dedicated",
     "handler": "h_NetAdhocctlGetScanInfo",
     "name": "sceNetAdhocctlGetScanInfo",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x8218b4dd": {
     "classification": "fake_success",
@@ -2543,7 +2573,7 @@
     "classification": "dedicated",
     "handler": "h_SleepThreadCB",
     "name": "sceKernelSleepThreadCB",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x82bc5777": {
     "classification": "dedicated",
@@ -2561,7 +2591,7 @@
     "classification": "dedicated",
     "handler": "h_AtracGetSecondBufferInfo",
     "name": "sceAtracGetSecondBufferInfo",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x840259f1": {
     "classification": "dedicated",
@@ -2573,7 +2603,7 @@
     "classification": "dedicated",
     "handler": "h_WaitThreadEndCB",
     "name": "sceKernelWaitThreadEndCB",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x843fbf43": {
     "classification": "dedicated",
@@ -2591,7 +2621,7 @@
     "classification": "dedicated",
     "handler": "h_AtracSetLoopNum",
     "name": "sceAtracSetLoopNum",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x87440f5e": {
     "classification": "dedicated",
@@ -2609,13 +2639,13 @@
     "classification": "dedicated",
     "handler": "h_UmdReplaceProhibit",
     "name": "sceUmdReplaceProhibit",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x87677e40": {
     "classification": "dedicated",
     "handler": "h_Mp3GetBitRate",
     "name": "sceMp3GetBitRate",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x876dbfad": {
     "classification": "dedicated",
@@ -2639,7 +2669,7 @@
     "classification": "dedicated",
     "handler": "h_Mp3GetMaxOutputSample",
     "name": "sceMp3GetMaxOutputSample",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x87d4dd36": {
     "classification": "dedicated",
@@ -2755,7 +2785,7 @@
     "classification": "dedicated",
     "handler": "h_NetAdhocctlGetPeerInfo",
     "name": "sceNetAdhocctlGetPeerInfo",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x8eb9ec49": {
     "classification": "dedicated",
@@ -2785,13 +2815,13 @@
     "classification": "dedicated",
     "handler": "h_StopUnloadSelfModuleWithStatus",
     "name": "sceKernelStopUnloadSelfModuleWithStatus",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x8f450998": {
     "classification": "dedicated",
     "handler": "h_Mp3GetSamplingRate",
     "name": "sceMp3GetSamplingRate",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x8f58bedf": {
     "classification": "dedicated",
@@ -2827,7 +2857,7 @@
     "classification": "dedicated",
     "handler": "h_LibcClock",
     "name": "sceKernelLibcClock",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x91e70e35": {
     "classification": "dedicated",
@@ -2895,7 +2925,7 @@
     "classification": "dedicated",
     "handler": "h_GetThreadPriority",
     "name": "sceKernelGetThreadCurrentPriority",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x957ecbe2": {
     "classification": "dedicated",
@@ -2919,13 +2949,13 @@
     "classification": "dedicated",
     "handler": "h_AudioChangeChannelConfig",
     "name": "sceAudioChangeChannelConfig",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x977de386": {
     "classification": "dedicated",
     "handler": "h_LoadModule",
     "name": "sceKernelLoadModule",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x9790b33c": {
     "classification": "dedicated",
@@ -2937,7 +2967,7 @@
     "classification": "dedicated",
     "handler": "h_FontGetCharGlyphImage",
     "name": "sceFontGetCharGlyphImage",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x984c27e7": {
     "classification": "dedicated",
@@ -2998,7 +3028,7 @@
     "classification": "dedicated",
     "handler": "h_AtracGetRemainFrame",
     "name": "sceAtracGetRemainFrame",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x9b1f1f36": {
     "classification": "dedicated",
@@ -3010,7 +3040,7 @@
     "classification": "dedicated",
     "handler": "h_PsmfDelete",
     "name": "scePsmfPlayerDelete",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x9b745542": {
     "classification": "dedicated",
@@ -3040,7 +3070,7 @@
     "classification": "dedicated",
     "handler": "h_AtracSetMOutHalfwayBufferAndGetID",
     "name": "sceAtracSetMOutHalfwayBufferAndGetID",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x9d3f790c": {
     "classification": "dedicated",
@@ -3052,7 +3082,7 @@
     "classification": "dedicated",
     "handler": "h_NetAdhocctlTerm",
     "name": "sceNetAdhocctlTerm",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0x9d9a5ba1": {
     "classification": "dedicated",
@@ -3137,13 +3167,13 @@
     "classification": "dedicated",
     "handler": "h_SasSetKeyOff",
     "name": "__sceSasSetKeyOff",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xa11c7026": {
     "classification": "dedicated",
     "handler": "h_MpegAvcDecodeMode",
     "name": "sceMpegAvcDecodeMode",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xa12a0514": {
     "classification": "dedicated",
@@ -3186,7 +3216,7 @@
     "classification": "dedicated",
     "handler": "h_AtracGetSoundSample",
     "name": "sceAtracGetSoundSample",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xa2f0564e": {
     "classification": "dedicated",
@@ -3204,7 +3234,7 @@
     "classification": "dedicated",
     "handler": "h_PsmfChangePlayMode",
     "name": "scePsmfPlayerChangePlayMode",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xa423a21b": {
     "classification": "controlled_unsupported",
@@ -3229,7 +3259,7 @@
     "classification": "dedicated",
     "handler": "h_AtracGetBitrate",
     "name": "sceAtracGetBitrate",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xa569e425": {
     "classification": "dedicated",
@@ -3278,7 +3308,7 @@
     "classification": "dedicated",
     "handler": "h_Mp3GetInfoToAddStreamData",
     "name": "sceMp3GetInfoToAddStreamData",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xa7144800": {
     "classification": "dedicated",
@@ -3290,13 +3320,13 @@
     "classification": "dedicated",
     "handler": "h_MpegMallocAvcEsBuf",
     "name": "sceMpegMallocAvcEsBuf",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xa834319d": {
     "classification": "dedicated",
     "handler": "h_FontOpen",
     "name": "sceFontOpen",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xa85880d0": {
     "classification": "fake_success",
@@ -3386,7 +3416,7 @@
     "classification": "dedicated",
     "handler": "h_Mp3GetMPEGVersion",
     "name": "sceMp3GetMPEGVersion",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xae948fee": {
     "classification": "dedicated",
@@ -3434,7 +3464,7 @@
     "classification": "dedicated",
     "handler": "h_MpegRingbufferPut",
     "name": "sceMpegRingbufferPut",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xb287bd61": {
     "classification": "dedicated",
@@ -3458,7 +3488,7 @@
     "classification": "dedicated",
     "handler": "h_IoAssign",
     "name": "sceIoAssign",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xb3a59970": {
     "classification": "dedicated",
@@ -3470,7 +3500,7 @@
     "classification": "dedicated",
     "handler": "h_AtracGetOutputChannel",
     "name": "sceAtracGetOutputChannel",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xb3edd0ec": {
     "classification": "dedicated",
@@ -3494,7 +3524,7 @@
     "classification": "dedicated",
     "handler": "h_DcacheWritebackInvalidateAll",
     "name": "sceKernelDcacheWritebackInvalidateAll",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xb4432bc8": {
     "classification": "dedicated",
@@ -3548,7 +3578,7 @@
     "classification": "dedicated",
     "handler": "h_MpegRingbufferAvailable",
     "name": "sceMpegRingbufferAvailableSize",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xb6d61d02": {
     "classification": "dedicated",
@@ -3572,7 +3602,7 @@
     "classification": "dedicated",
     "handler": "h_SasSetNoise",
     "name": "__sceSasSetNoise",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xb77905ea": {
     "classification": "dedicated",
@@ -3596,7 +3626,7 @@
     "classification": "dedicated",
     "handler": "h_AudioChangeChannelVolume",
     "name": "sceAudioChangeChannelVolume",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xb7f46618": {
     "classification": "dedicated",
@@ -3656,7 +3686,7 @@
     "classification": "dedicated",
     "handler": "h_FontOpenUserMemory",
     "name": "sceFontOpenUserMemory",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xbc6febc5": {
     "classification": "dedicated",
@@ -3680,13 +3710,13 @@
     "classification": "dedicated",
     "handler": "h_SasGetGrain",
     "name": "__sceSasGetGrain",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xbd123d9e": {
     "classification": "dedicated",
     "handler": "h_DelaySysClockThread",
     "name": "sceKernelDelaySysClockThread",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xbd2bde07": {
     "classification": "dedicated",
@@ -3776,7 +3806,7 @@
     "classification": "dedicated",
     "handler": "h_MpegQueryMemSize",
     "name": "sceMpegQueryMemSize",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xc152080a": {
     "classification": "dedicated",
@@ -3818,7 +3848,7 @@
     "classification": "dedicated",
     "handler": "h_SharingDialogInit",
     "name": "sceUtilityGameSharingInitStart",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xc5768d02": {
     "classification": "dedicated",
@@ -3842,7 +3872,7 @@
     "classification": "dedicated",
     "handler": "h_UtilityLoadAvModule",
     "name": "sceUtilityLoadAvModule",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xc663b3b9": {
     "classification": "dedicated",
@@ -3860,7 +3890,7 @@
     "classification": "dedicated",
     "handler": "h_OpenPSIDGetOpenPSID",
     "name": "sceOpenPSIDGetOpenPSID",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xc7c1fc57": {
     "classification": "dedicated",
@@ -3896,7 +3926,7 @@
     "classification": "dedicated",
     "handler": "h_AtracGetBufferInfoForResetting",
     "name": "sceAtracGetBufferInfoForReseting",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xca5eda6f": {
     "classification": "dedicated",
@@ -3920,7 +3950,7 @@
     "classification": "dedicated",
     "handler": "h_AudioSetChannelDataLen",
     "name": "sceAudioSetChannelDataLen",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xcbcd4f79": {
     "classification": "dedicated",
@@ -3932,7 +3962,7 @@
     "classification": "dedicated",
     "handler": "h_UmdReplacePermit",
     "name": "sceUmdReplacePermit",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xcc393e48": {
     "classification": "controlled_unsupported",
@@ -3975,7 +4005,7 @@
     "classification": "dedicated",
     "handler": "h_MpegFreeAvcEsBuf",
     "name": "sceMpegFreeAvcEsBuf",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xcf3a2ca8": {
     "classification": "dedicated",
@@ -4006,7 +4036,7 @@
     "classification": "dedicated",
     "handler": "h_Mp3Decode",
     "name": "sceMp3Decode",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xd0792666": {
     "classification": "dedicated",
@@ -4018,7 +4048,7 @@
     "classification": "dedicated",
     "handler": "h_Mp3CheckStreamDataNeeded",
     "name": "sceMp3CheckStreamDataNeeded",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xd0aeee87": {
     "classification": "dedicated",
@@ -4042,7 +4072,7 @@
     "classification": "dedicated",
     "handler": "h_SasSetGrain",
     "name": "__sceSasSetGrain",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xd1f59fdb": {
     "classification": "controlled_unsupported",
@@ -4055,7 +4085,7 @@
     "classification": "dedicated",
     "handler": "h_StopModule_Trace",
     "name": "sceKernelStopModule",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xd27961c9": {
     "classification": "dedicated",
@@ -4097,7 +4127,7 @@
     "classification": "dedicated",
     "handler": "h_SasRevEVOL",
     "name": "__sceSasRevEVOL",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xd5c28cc0": {
     "classification": "dedicated",
@@ -4127,7 +4157,7 @@
     "classification": "dedicated",
     "handler": "h_AtracGetMaxSample",
     "name": "sceAtracGetMaxSample",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xd6da4ba1": {
     "classification": "dedicated",
@@ -4145,7 +4175,7 @@
     "classification": "dedicated",
     "handler": "h_MpegRingbufferQueryMemSize",
     "name": "sceMpegRingbufferQueryMemSize",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xd81957b7": {
     "classification": "dedicated",
@@ -4175,19 +4205,19 @@
     "classification": "dedicated",
     "handler": "h_GetModuleIdByAddress",
     "name": "sceKernelGetModuleIdByAddress",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xd8c5f121": {
     "classification": "dedicated",
     "handler": "h_MpegCreate",
     "name": "sceMpegCreate",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xd8f54a51": {
     "classification": "dedicated",
     "handler": "h_Mp3GetLoopNum",
     "name": "sceMp3GetLoopNum",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xd979e9bf": {
     "classification": "dedicated",
@@ -4253,13 +4283,13 @@
     "classification": "dedicated",
     "handler": "h_GeGetCmd",
     "name": "sceGeGetCmd",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xdcc80c2f": {
     "classification": "dedicated",
     "handler": "h_FontGetCharInfo",
     "name": "sceFontGetCharInfo",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xdea197d4": {
     "classification": "dedicated",
@@ -4331,13 +4361,13 @@
     "classification": "dedicated",
     "handler": "h_NetAdhocctlGetPeerList",
     "name": "sceNetAdhocctlGetPeerList",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xe175ef66": {
     "classification": "dedicated",
     "handler": "h_SasGetOutputmode",
     "name": "__sceSasGetOutputmode",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xe1c93e47": {
     "classification": "dedicated",
@@ -4379,7 +4409,7 @@
     "classification": "dedicated",
     "handler": "h_NetAdhocctlInit",
     "name": "sceNetAdhocctlInit",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xe2d56b2d": {
     "classification": "dedicated",
@@ -4445,13 +4475,13 @@
     "classification": "dedicated",
     "handler": "h_AllocateFplCB",
     "name": "sceKernelAllocateFplCB",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xe792cd94": {
     "classification": "dedicated",
     "handler": "h_PsmfRelease",
     "name": "scePsmfPlayerReleasePsmf",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xe7c27d1b": {
     "classification": "dedicated",
@@ -4481,7 +4511,13 @@
     "classification": "dedicated",
     "handler": "h_SasSetOutputmode",
     "name": "__sceSasSetOutputmode",
-    "status": "unreviewed"
+    "status": "partial"
+  },
+  "0xe860e75e": {
+    "classification": "dedicated",
+    "handler": "h_KernelUtilsMt19937Init",
+    "name": "sceKernelUtilsMt19937Init",
+    "status": "partial"
   },
   "0xe88f759b": {
     "classification": "dedicated",
@@ -4553,7 +4589,7 @@
     "classification": "dedicated",
     "handler": "h_NetAdhocctlCreate",
     "name": "sceNetAdhocctlCreate",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xec0a693f": {
     "classification": "dedicated",
@@ -4571,7 +4607,7 @@
     "classification": "dedicated",
     "handler": "h_AtracIsSecondBufferNeeded",
     "name": "sceAtracIsSecondBufferNeeded",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xed1410e0": {
     "classification": "dedicated",
@@ -4615,6 +4651,12 @@
     "name": "sceUtilityGameSharingShutdownStart",
     "status": "partial"
   },
+  "0xefd3c963": {
+    "classification": "dedicated",
+    "handler": "h_PowerTick",
+    "name": "scePowerTick",
+    "status": "partial"
+  },
   "0xf006f264": {
     "classification": "dedicated",
     "handler": "h_RtcSetDosTime",
@@ -4625,7 +4667,7 @@
     "classification": "dedicated",
     "handler": "h_GetModuleId",
     "name": "sceKernelGetModuleId",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xf0b7da1c": {
     "classification": "dedicated",
@@ -4685,7 +4727,7 @@
     "classification": "dedicated",
     "handler": "h_OskGetStatus",
     "name": "sceUtilityOskGetStatus",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xf475845d": {
     "classification": "dedicated",
@@ -4697,7 +4739,7 @@
     "classification": "dedicated",
     "handler": "h_Mp3ReleaseMp3Handle",
     "name": "sceMp3ReleaseMp3Handle",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xf5ce1134": {
     "classification": "dedicated",
@@ -4715,7 +4757,7 @@
     "classification": "dedicated",
     "handler": "h_OskInitStart",
     "name": "sceUtilityOskInitStart",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xf6414a71": {
     "classification": "dedicated",
@@ -4727,13 +4769,13 @@
     "classification": "dedicated",
     "handler": "h_UtilityUnloadUsbModule",
     "name": "sceUtilityUnloadUsbModule",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xf6837a1a": {
     "classification": "dedicated",
     "handler": "h_AtracSetMOutData",
     "name": "sceAtracSetMOutData",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xf77d77cb": {
     "classification": "dedicated",
@@ -4764,13 +4806,13 @@
     "classification": "dedicated",
     "handler": "h_UtilityUnloadAvModule",
     "name": "sceUtilityUnloadAvModule",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xf8170fbe": {
     "classification": "dedicated",
     "handler": "h_DeleteMutex",
     "name": "sceKernelDeleteMutex",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xf88155f6": {
     "classification": "dedicated",
@@ -4782,13 +4824,13 @@
     "classification": "dedicated",
     "handler": "h_MpegQueryAtracEsSize",
     "name": "sceMpegQueryAtracEsSize",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xf8ef08a6": {
     "classification": "dedicated",
     "handler": "h_PsmfStatus",
     "name": "scePsmfPlayerGetCurrentStatus",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xf8f0752e": {
     "classification": "dedicated",
@@ -4819,7 +4861,7 @@
     "classification": "dedicated",
     "handler": "h_SasRevVON",
     "name": "__sceSasRevVON",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xf9d8eb63": {
     "classification": "dedicated",
@@ -4874,7 +4916,7 @@
     "classification": "dedicated",
     "handler": "h_ReceiveMsgPipeCB",
     "name": "sceKernelReceiveMsgPipeCB",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xfc114573": {
     "classification": "dedicated",
@@ -4892,7 +4934,7 @@
     "classification": "dedicated",
     "handler": "h_CancelWakeupThread",
     "name": "sceKernelCancelWakeupThread",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xfcf8c055": {
     "classification": "dedicated",
@@ -4910,7 +4952,7 @@
     "classification": "dedicated",
     "handler": "h_MpegGetAvcAu",
     "name": "sceMpegGetAvcAu",
-    "status": "unreviewed"
+    "status": "partial"
   },
   "0xfe707fdf": {
     "classification": "dedicated",
@@ -4934,6 +4976,6 @@
     "classification": "dedicated",
     "handler": "h_ReferThreadRunStatus",
     "name": "sceKernelReferThreadRunStatus",
-    "status": "unreviewed"
+    "status": "partial"
   }
 }
