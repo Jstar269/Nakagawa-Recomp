@@ -75,6 +75,7 @@ bool nk_overlay_system_choice(const char *choice, bool system);
 #ifdef SR_SDL3VK
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_render.h>     /* the pause without its menu: its notice (#3403) */
+#include <SDL3/SDL_messagebox.h> /* a dialog the window cannot draw (gui_dialog_box_show) */
 #endif
 #include <stdint.h>
 #include <errno.h>
@@ -162,14 +163,18 @@ static int      s_headless_accept_parsed;
 static int      s_headless_accept_invalid;
 static int      s_headless_accept_ace;   /* refused: an Ace Mode run (ace.h) */
 static int      s_headless_accept_timing;   /* refused: a timing package is active (ace.h) */
+/* The framebuffer the guest last had displayed: a pause freezes its current contents. */
+static struct { uint32_t addr; int fmt; uint32_t stride; int valid; } s_shown_fb;
+#endif /* !SR_GUI_PRESENT_SELFTEST */
+/* The GDI window and the frame copy it shows: the selftest opens the window too (hidden), to run
+ * what draws on it and takes its keys. */
 #ifdef _WIN32
 static HWND     s_hwnd;
 static BITMAPINFO s_bmi;
 #endif
+#if !defined(SR_GUI_PRESENT_SELFTEST) || defined(_WIN32)
 static uint32_t *s_px;                 /* PSP_W*PSP_H BGRA for every presenter, including offscreen */
-/* The framebuffer the guest last had displayed: a pause freezes its current contents. */
-static struct { uint32_t addr; int fmt; uint32_t stride; int valid; } s_shown_fb;
-#endif /* !SR_GUI_PRESENT_SELFTEST */
+#endif
 static uint64_t s_present_next_ns;      /* host output cap; never delays guest execution */
 static int      s_present_cap = PRESENT_CAP_ENV_UNRESOLVED;
 
@@ -1005,6 +1010,13 @@ static int render_notice_draw_result(RenderNotice *n, int asked, int drawn, char
 #endif
 
 static int s_dialog_ui_unavailable;
+/* The dialogs are asked in a system message box, because this window cannot draw them
+ * (gui_dialog_box_begin). */
+static int s_dialog_box;
+static int gui_dialog_box_begin(const char *why);
+#ifndef SR_GUI_PRESENT_SELFTEST
+static void gui_dialog_box_step(void);
+#endif
 #if defined(SR_SDL3VK) || defined(SR_GUI_PRESENT_SELFTEST)
 /* A presented frame's UI pass asked to draw a message dialog or save list (`asked`), and this
  * became of it (ace_ui_record; #3507). On a failed draw, mark the dialog UI unavailable so
@@ -1026,6 +1038,8 @@ static void gui_dialog_draw_result(int asked, DialogUiResult result) {
     case DIALOG_UI_FAILED:
         break;
     }
+    /* With a person there the open dialog stays open and is asked in a message box. */
+    if (gui_dialog_box_begin("the in-game UI pass drew no dialog")) return;
     s_dialog_ui_unavailable = 1;
     sr_dialog_ui_drawn(0);
 }
@@ -1197,10 +1211,7 @@ typedef struct {
     int said;                    /* that failure was said (once a run) */
 } GdiNoticeBand;
 
-#ifndef SR_GUI_PRESENT_SELFTEST
-static GdiNoticeBand s_gdi_band;   /* the window's; the selftest draws with its own */
-static int gui_gdi_dialog_take_key(WPARAM key, LPARAM state);
-#endif
+static GdiNoticeBand s_gdi_band;   /* the window's */
 
 static void gdi_notice_band_release(GdiNoticeBand *b) {
     if (b->dc && b->stock_bitmap) SelectObject(b->dc, b->stock_bitmap);
@@ -1610,6 +1621,127 @@ static int gdi_dialog_key(WPARAM key, LPARAM state) {
     default:        return -1;
     }
 }
+
+/* ---- the GDI window itself: its frame, its keys, its class ------------------------------------
+ * Compiled for the selftest as well, which opens the window hidden and runs these as the
+ * runtime does. */
+static GdiDialogPanel s_gdi_dialog;   /* the open dialog's panel as the last frame drew it */
+
+/* While a message dialog or a save list is open, the GDI window's key goes to it (wndproc). */
+static int gui_gdi_dialog_take_key(WPARAM key, LPARAM state) {
+    if (!sr_dialog_ui_active()) return 0;
+    const int dialog_key = gdi_dialog_key(key, state);
+    if (dialog_key >= 0) sr_dialog_ui_key((MsgDialogKey)dialog_key);
+    return dialog_key >= 0;
+}
+
+/* A frame went to the GDI window with the open dialog composed as `dialog` says (`asked`), or
+ * with none. As gui_ace_ui_done for the Vulkan window: a drawn dialog is acknowledged, so a
+ * question may take Yes, and keys pressed before its first picture are dropped; one the window
+ * has no room for is closed alone; a panel GDI could not make turns the dialogs off. */
+static void gdi_dialog_done(int asked, const DialogUiReport *dialog) {
+    if (!asked) {
+        sr_dialog_ui_drawn(1);   /* a dialog that closed is off the window */
+        return;
+    }
+    switch (dialog->result) {
+    case DIALOG_UI_DRAWN:
+        if (sr_dialog_ui_msg_awaiting_draw()) {
+            MSG key;
+            while (PeekMessageW(&key, s_hwnd, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE)) { }
+        }
+        sr_dialog_ui_msg_lines(&dialog->lines);
+        sr_dialog_ui_drawn(1);
+        return;
+    case DIALOG_UI_NO_ROOM:
+    case DIALOG_UI_NO_GLYPH:
+        sr_dialog_ui_unshown("the window is too small to show the whole dialog");
+        return;
+    case DIALOG_UI_FAILED:
+        break;
+    }
+    s_dialog_ui_unavailable = 1;
+    sr_dialog_ui_drawn(0);
+}
+
+/* Blit the converted frame (s_px) into the GDI window. 1 = the frame was drawn. */
+static int gdi_blit(void) {
+    if (!s_hwnd) return 0;
+    HDC dc = GetDC(s_hwnd);
+    if (!dc) return 0;
+    RECT cr;
+    if (!GetClientRect(s_hwnd, &cr)) {
+        ReleaseDC(s_hwnd, dc);
+        return 0;
+    }
+    /* The open message dialog or save list (#5899), on the window only, as the notice is. */
+    DialogUiReport dialog;
+    memset(&dialog, 0, sizeof(dialog));
+    const int asked = sr_dialog_ui_active();
+    if (asked)
+        dialog.result = gdi_dialog_compose(&s_gdi_dialog, dc, (int)cr.right, (int)cr.bottom,
+                                           sr_msgdialog_overlay_active() ? sr_msgdialog_overlay_view() : NULL,
+                                           sr_dialog_ui_msg_top(),
+                                           sr_savelist_overlay_active() ? sr_savelist_overlay_view() : NULL,
+                                           &dialog.lines);
+    else
+        gdi_dialog_panel_release(&s_gdi_dialog);
+    /* The render notice's band (#2151) is on the window only; s_px is never touched. */
+    int band_h = gdi_notice_begin(dc, (int)cr.right, (int)cr.bottom, &s_render_notice, &s_gdi_band);
+    gdi_dialog_begin(dc, &s_gdi_dialog);
+    int scanlines = StretchDIBits(dc, 0, 0, cr.right, cr.bottom, 0, 0, PSP_W, PSP_H,
+                                  s_px, &s_bmi, DIB_RGB_COLORS, SRCCOPY);
+    gdi_notice_end(dc, (int)cr.right, (int)cr.bottom, band_h, &s_gdi_band);
+    if (!gdi_dialog_end(dc, &s_gdi_dialog)) dialog.result = DIALOG_UI_FAILED;
+    ReleaseDC(s_hwnd, dc);
+    if (scanlines > 0) gdi_dialog_done(asked, &dialog);
+    return scanlines > 0;
+}
+
+static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_CLOSE || m == WM_DESTROY) { PostQuitMessage(0); return 0; }
+    /* An open message dialog or save list takes its keys first, Esc among them (#5899). */
+    if (m == WM_KEYDOWN && gui_gdi_dialog_take_key(w, l)) return 0;
+    if (m == WM_KEYDOWN && w == VK_ESCAPE) { PostQuitMessage(0); return 0; }
+    if (m == WM_GETMINMAXINFO) {
+        /* No smaller than a dialog can be read in (dialog_ui.h): the client area's minimum. */
+        RECT r = { 0, 0, DIALOG_UI_WINDOW_MIN_W, DIALOG_UI_WINDOW_MIN_H };
+        if (AdjustWindowRect(&r, (DWORD)GetWindowLongPtrW(h, GWL_STYLE), FALSE)) {
+            MINMAXINFO *limits = (MINMAXINFO *)l;
+            limits->ptMinTrackSize.x = r.right - r.left;
+            limits->ptMinTrackSize.y = r.bottom - r.top;
+        }
+        return 0;
+    }
+    /* F1 hides the render notice (#2151): this window has no pause menu to do it. */
+    if (m == WM_KEYDOWN && w == VK_F1) { gui_render_notice_dismiss(); return 0; }
+    return DefWindowProcW(h, m, w, l);
+}
+
+/* The GDI window is a Unicode one, so its caption keeps the letters outside the PC's code page
+ * (#5636). That takes the W function for the class, the window and the default procedure alike: a
+ * class registered with RegisterClassA makes an ANSI window whatever creates it.
+ * Returns 0, or the Win32 error that refused the class. */
+static DWORD gdi_window_class_register(void) {
+    WNDCLASSW wc = {0};
+    wc.lpfnWndProc = wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"psp_recomp";
+    wc.hCursor = LoadCursor(0, IDC_ARROW);
+    DWORD error = RegisterClassW(&wc) ? 0u : GetLastError();
+    /* A class left by an earlier gui_init is still the one this window needs. */
+    return error == ERROR_CLASS_ALREADY_EXISTS ? 0u : error;
+}
+
+/* `title` is UTF-8, bounded by SR_WINDOW_TITLE_CAP as sr_window_title_format makes it; one that
+ * does not convert leaves the plain SR_APP_TITLE. NULL as CreateWindowW, with its last error. */
+static HWND gdi_window_create(const char *title, DWORD style, int x, int y, int w, int h) {
+    WCHAR caption[SR_WINDOW_TITLE_CAP];   /* UTF-16 never takes more units than UTF-8 takes bytes */
+    const int cap = (int)(sizeof(caption) / sizeof(caption[0]));
+    if (!title || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, title, -1, caption, cap))
+        MultiByteToWideChar(CP_UTF8, 0, SR_APP_TITLE, -1, caption, cap);
+    return CreateWindowW(L"psp_recomp", caption, style, x, y, w, h, 0, 0, GetModuleHandleW(NULL), 0);
+}
 #endif /* _WIN32 */
 
 #ifdef SR_SDL3VK
@@ -1786,50 +1918,6 @@ static uint32_t read_keys(void) {
     return b;
 }
 
-static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    if (m == WM_CLOSE || m == WM_DESTROY) { PostQuitMessage(0); return 0; }
-    /* An open message dialog or save list takes its keys first, Esc among them (#5899). */
-    if (m == WM_KEYDOWN && gui_gdi_dialog_take_key(w, l)) return 0;
-    if (m == WM_KEYDOWN && w == VK_ESCAPE) { PostQuitMessage(0); return 0; }
-    if (m == WM_GETMINMAXINFO) {
-        /* No smaller than a dialog can be read in (dialog_ui.h): the client area's minimum. */
-        RECT r = { 0, 0, DIALOG_UI_WINDOW_MIN_W, DIALOG_UI_WINDOW_MIN_H };
-        if (AdjustWindowRect(&r, (DWORD)GetWindowLongPtrW(h, GWL_STYLE), FALSE)) {
-            MINMAXINFO *limits = (MINMAXINFO *)l;
-            limits->ptMinTrackSize.x = r.right - r.left;
-            limits->ptMinTrackSize.y = r.bottom - r.top;
-        }
-        return 0;
-    }
-    /* F1 hides the render notice (#2151): this window has no pause menu to do it. */
-    if (m == WM_KEYDOWN && w == VK_F1) { gui_render_notice_dismiss(); return 0; }
-    return DefWindowProcW(h, m, w, l);
-}
-
-/* The GDI window is a Unicode one, so its caption keeps the letters outside the PC's code page
- * (#5636). That takes the W function for the class, the window and the default procedure alike: a
- * class registered with RegisterClassA makes an ANSI window whatever creates it.
- * Returns 0, or the Win32 error that refused the class. */
-static DWORD gdi_window_class_register(void) {
-    WNDCLASSW wc = {0};
-    wc.lpfnWndProc = wndproc;
-    wc.hInstance = GetModuleHandleW(NULL);
-    wc.lpszClassName = L"psp_recomp";
-    wc.hCursor = LoadCursor(0, IDC_ARROW);
-    DWORD error = RegisterClassW(&wc) ? 0u : GetLastError();
-    /* A class left by an earlier gui_init is still the one this window needs. */
-    return error == ERROR_CLASS_ALREADY_EXISTS ? 0u : error;
-}
-
-/* `title` is UTF-8, bounded by SR_WINDOW_TITLE_CAP as sr_window_title_format makes it; one that
- * does not convert leaves the plain SR_APP_TITLE. NULL as CreateWindowW, with its last error. */
-static HWND gdi_window_create(const char *title, DWORD style, int x, int y, int w, int h) {
-    WCHAR caption[SR_WINDOW_TITLE_CAP];   /* UTF-16 never takes more units than UTF-8 takes bytes */
-    const int cap = (int)(sizeof(caption) / sizeof(caption[0]));
-    if (!title || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, title, -1, caption, cap))
-        MultiByteToWideChar(CP_UTF8, 0, SR_APP_TITLE, -1, caption, cap);
-    return CreateWindowW(L"psp_recomp", caption, style, x, y, w, h, 0, 0, GetModuleHandleW(NULL), 0);
-}
 #endif /* _WIN32: the keyboard fallback and the window class are Win32-only */
 
 #if defined(SR_SDL3VK) || defined(_WIN32)
@@ -2255,11 +2343,11 @@ static int gui_ace_ui_pass(const Sdl3VkUiPass *p) {
     }
     /* The message dialog and the save list (#3389), in any mode: they are the console's own
      * dialogs, drawn over the frame at the window's resolution, never into it. */
-    if (sr_msgdialog_overlay_active()) {
+    if (!s_dialog_box && sr_msgdialog_overlay_active()) {
         f.dialog = sr_msgdialog_overlay_view();
         f.dialog_top = sr_dialog_ui_msg_top();
     }
-    if (sr_savelist_overlay_active()) f.save_list = sr_savelist_overlay_view();
+    if (!s_dialog_box && sr_savelist_overlay_active()) f.save_list = sr_savelist_overlay_view();
     f.dialog_hits = p->dialog_hits;
     /* The render notice (#2151), in any mode, until the person hides it. */
     const int keyboard_open = sr_osk_overlay_active() || sr_dialog_ui_active();
@@ -2355,6 +2443,7 @@ static void gui_ace_ui_done(int presented, int terminal) {
     }
     s_memory_notice.drawn = 0;
     if (terminal && sr_dialog_ui_active()) {
+        if (gui_dialog_box_begin("the renderer is terminal")) return;
         s_dialog_ui_unavailable = 1;
         sr_dialog_ui_abandon("the renderer is terminal");
     } else if (asked && presented) {
@@ -3423,6 +3512,7 @@ static void gui_pump_sdl3(void) {
 void gui_pump(void) {
     if (!s_on) return;
     if (s_offscreen) return;
+    gui_dialog_box_step();
 #ifdef SR_SDL3VK
     if (s_sdl3) {
         gui_pump_sdl3();
@@ -3440,81 +3530,6 @@ void gui_pump(void) {
     }
 #endif
 }
-
-#ifdef _WIN32
-static GdiDialogPanel s_gdi_dialog;   /* the open dialog's panel as the last frame drew it */
-
-/* While a message dialog or a save list is open, the GDI window's key goes to it (wndproc). */
-static int gui_gdi_dialog_take_key(WPARAM key, LPARAM state) {
-    if (!sr_dialog_ui_active()) return 0;
-    const int dialog_key = gdi_dialog_key(key, state);
-    if (dialog_key >= 0) sr_dialog_ui_key((MsgDialogKey)dialog_key);
-    return dialog_key >= 0;
-}
-
-/* A frame went to the GDI window with the open dialog composed as `dialog` says (`asked`), or
- * with none. As gui_ace_ui_done for the Vulkan window: a drawn dialog is acknowledged, so a
- * question may take Yes, and keys pressed before its first picture are dropped; one the window
- * has no room for is closed alone; a panel GDI could not make turns the dialogs off. */
-static void gdi_dialog_done(int asked, const DialogUiReport *dialog) {
-    if (!asked) {
-        sr_dialog_ui_drawn(1);   /* a dialog that closed is off the window */
-        return;
-    }
-    switch (dialog->result) {
-    case DIALOG_UI_DRAWN:
-        if (sr_dialog_ui_msg_awaiting_draw()) {
-            MSG key;
-            while (PeekMessageW(&key, s_hwnd, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE)) { }
-        }
-        sr_dialog_ui_msg_lines(&dialog->lines);
-        sr_dialog_ui_drawn(1);
-        return;
-    case DIALOG_UI_NO_ROOM:
-    case DIALOG_UI_NO_GLYPH:
-        sr_dialog_ui_unshown("the window is too small to show the whole dialog");
-        return;
-    case DIALOG_UI_FAILED:
-        break;
-    }
-    s_dialog_ui_unavailable = 1;
-    sr_dialog_ui_drawn(0);
-}
-
-/* Blit the converted frame (s_px) into the GDI window. 1 = the frame was drawn. */
-static int gdi_blit(void) {
-    if (!s_hwnd) return 0;
-    HDC dc = GetDC(s_hwnd);
-    if (!dc) return 0;
-    RECT cr;
-    if (!GetClientRect(s_hwnd, &cr)) {
-        ReleaseDC(s_hwnd, dc);
-        return 0;
-    }
-    /* The open message dialog or save list (#5899), on the window only, as the notice is. */
-    DialogUiReport dialog;
-    memset(&dialog, 0, sizeof(dialog));
-    const int asked = sr_dialog_ui_active();
-    if (asked)
-        dialog.result = gdi_dialog_compose(&s_gdi_dialog, dc, (int)cr.right, (int)cr.bottom,
-                                           sr_msgdialog_overlay_active() ? sr_msgdialog_overlay_view() : NULL,
-                                           sr_dialog_ui_msg_top(),
-                                           sr_savelist_overlay_active() ? sr_savelist_overlay_view() : NULL,
-                                           &dialog.lines);
-    else
-        gdi_dialog_panel_release(&s_gdi_dialog);
-    /* The render notice's band (#2151) is on the window only; s_px is never touched. */
-    int band_h = gdi_notice_begin(dc, (int)cr.right, (int)cr.bottom, &s_render_notice, &s_gdi_band);
-    gdi_dialog_begin(dc, &s_gdi_dialog);
-    int scanlines = StretchDIBits(dc, 0, 0, cr.right, cr.bottom, 0, 0, PSP_W, PSP_H,
-                                  s_px, &s_bmi, DIB_RGB_COLORS, SRCCOPY);
-    gdi_notice_end(dc, (int)cr.right, (int)cr.bottom, band_h, &s_gdi_band);
-    if (!gdi_dialog_end(dc, &s_gdi_dialog)) dialog.result = DIALOG_UI_FAILED;
-    ReleaseDC(s_hwnd, dc);
-    if (scanlines > 0) gdi_dialog_done(asked, &dialog);
-    return scanlines > 0;
-}
-#endif
 
 #endif /* !SR_GUI_PRESENT_SELFTEST */
 
@@ -4765,17 +4780,6 @@ static void gui_renderer_lost_check(void) {
 /* What gui_dialog_host asks of the presenter: whether the SDL3/Vulkan window is up, and the
  * in-game UI the dialogs are drawn by (made on the first dialog unless the run made it at
  * start). The present selftest supplies its own, so the decision below is the code it runs. */
-#if defined(SR_GUI_PRESENT_SELFTEST)
-static int s_stub_dialog_presenter, s_stub_dialog_interactive, s_stub_dialog_ui_ok;
-static unsigned s_stub_dialog_ui_makes;
-static int gui_dialog_presenter_on(void) { return s_stub_dialog_presenter; }
-int gui_interactive(void) { return s_stub_dialog_interactive; }
-static int gui_dialog_ui_make(char *error, size_t error_size) {
-    s_stub_dialog_ui_makes++;
-    if (!s_stub_dialog_ui_ok) snprintf(error, error_size, "selftest");
-    return s_stub_dialog_ui_ok;
-}
-#else
 /* The GDI window draws the dialogs itself (gdi_dialog_compose, #5899) and has nothing to make. */
 static int gui_dialog_gdi_on(void) {
 #ifdef _WIN32
@@ -4784,7 +4788,18 @@ static int gui_dialog_gdi_on(void) {
     return 0;
 #endif
 }
-#if defined(SR_SDL3VK)
+#if defined(SR_GUI_PRESENT_SELFTEST)
+static int s_stub_dialog_presenter, s_stub_dialog_interactive, s_stub_dialog_ui_ok;
+static unsigned s_stub_dialog_ui_makes;
+static int gui_dialog_presenter_on(void) { return s_stub_dialog_presenter || gui_dialog_gdi_on(); }
+int gui_interactive(void) { return s_stub_dialog_interactive; }
+static int gui_dialog_ui_make(char *error, size_t error_size) {
+    if (gui_dialog_gdi_on()) return 1;
+    s_stub_dialog_ui_makes++;
+    if (!s_stub_dialog_ui_ok) snprintf(error, error_size, "selftest");
+    return s_stub_dialog_ui_ok;
+}
+#elif defined(SR_SDL3VK)
 static int gui_dialog_presenter_on(void) {
     return gui_dialog_gdi_on() || (s_sdl3 && s_on && !sdl3vk_renderer_terminal());
 }
@@ -4799,21 +4814,220 @@ static int gui_dialog_ui_make(char *error, size_t error_size) {
     return gui_dialog_gdi_on();
 }
 #endif
+
+/* ---- the dialogs in a system message box (#5899) ----------------------------------------------
+ * A Vulkan window whose in-game UI cannot be made (SDL3_ttf, the UI fonts, the Vulkan pass), whose
+ * UI pass failed to draw a dialog, or whose renderer has stopped can still show a system message
+ * box. With a person at it the dialogs are asked there, so none is answered unseen: the same
+ * session (dialog_ui.c) opens the dialog, and the box stands in for the picture and the keys.
+ *
+ * gui_dialog_box_show is the runtime's one way to a message box (tools/test_platform_seam.py).
+ * It refuses in every run that nobody watches (dialog_ui_box_allowed): a hidden window, a headless
+ * or offscreen presenter, a scripted, recorded or replayed run. Those keep the answer they had.
+ *
+ * The box holds this thread until it is answered. It is opened as a held event pump
+ * (sched_host_pump_held), like a window the system holds while it is dragged: guest time, the
+ * display counts, waits and timers stand still for it, the audio device is stopped and started
+ * again, and it counts as a pause. The window keeps its last picture under the box. */
+enum {
+    GUI_DIALOG_BOX_REFUSED = -2,     /* nobody watches this run: no box was opened */
+    GUI_DIALOG_BOX_FAILED = -1,      /* the system opened none */
+    GUI_DIALOG_BOX_CLOSED = 0,       /* closed without a button */
+    GUI_DIALOG_BOX_FIRST = 1,        /* Yes, or OK */
+    GUI_DIALOG_BOX_SECOND = 2        /* No */
+};
+
+static int gui_dialog_box_allowed(void) {
+    return dialog_ui_box_allowed(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
+                                 gui_dialog_automation());
+}
+
+#if defined(SR_GUI_PRESENT_SELFTEST)
+/* The selftest's system: what it was asked to show, and the button it answers with. */
+static int s_stub_dialog_box_window;
+static int s_stub_dialog_box_answer = GUI_DIALOG_BOX_FAILED;
+static unsigned s_stub_dialog_box_opens;
+static char s_stub_dialog_box_title[256], s_stub_dialog_box_text[1024];
+static int s_stub_dialog_box_yesno, s_stub_dialog_box_cursor;
+static int gui_dialog_box_window(void) { return s_stub_dialog_box_window; }
+static int gui_dialog_box_open(const char *title, const char *text, int yesno, int cursor) {
+    s_stub_dialog_box_opens++;
+    snprintf(s_stub_dialog_box_title, sizeof(s_stub_dialog_box_title), "%s", title);
+    snprintf(s_stub_dialog_box_text, sizeof(s_stub_dialog_box_text), "%s", text);
+    s_stub_dialog_box_yesno = yesno;
+    s_stub_dialog_box_cursor = cursor;
+    return s_stub_dialog_box_answer;
+}
+#elif defined(SR_SDL3VK)
+/* A box belongs to the SDL window; the GDI window draws its dialogs itself. */
+static int gui_dialog_box_window(void) { return s_sdl3 && s_on; }
+
+/* Yes beside No, or OK alone. Enter takes the button the game's cursor starts on; Esc and
+ * closing the box are No for a question. */
+static int gui_dialog_box_open(const char *title, const char *text, int yesno, int cursor) {
+    SDL_MessageBoxButtonData buttons[2];
+    SDL_MessageBoxData box;
+    int count = 0, pressed = -1;
+    memset(buttons, 0, sizeof(buttons));
+    memset(&box, 0, sizeof(box));
+    if (yesno) {
+        buttons[0].buttonID = GUI_DIALOG_BOX_FIRST;
+        buttons[0].text = NK_UI_STR(RUNTIME_DIALOG_YES);
+        buttons[0].flags = cursor == 0 ? SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT : 0;
+        buttons[1].buttonID = GUI_DIALOG_BOX_SECOND;
+        buttons[1].text = NK_UI_STR(RUNTIME_DIALOG_NO);
+        buttons[1].flags = SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT |
+                           (cursor == 1 ? SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT : 0);
+    } else {
+        buttons[0].buttonID = GUI_DIALOG_BOX_FIRST;
+        buttons[0].text = NK_UI_STR(RUNTIME_DIALOG_OK);
+        buttons[0].flags = SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT;
+    }
+    SDL_Window **windows = SDL_GetWindows(&count);
+    box.flags = SDL_MESSAGEBOX_INFORMATION | SDL_MESSAGEBOX_BUTTONS_LEFT_TO_RIGHT;
+    box.window = windows && count > 0 ? windows[0] : NULL;
+    box.title = title;
+    box.message = text;
+    box.numbuttons = yesno ? 2 : 1;
+    box.buttons = buttons;
+    sched_host_pump_enter();
+    sched_host_pump_held();
+    const bool opened = SDL_ShowMessageBox(&box, &pressed);
+    sched_host_pump_leave();
+    SDL_free(windows);
+    if (!opened) {
+        fprintf(stderr, "DIALOG_UI: the system message box could not be opened: %s\n", SDL_GetError());
+        return GUI_DIALOG_BOX_FAILED;
+    }
+    return pressed == GUI_DIALOG_BOX_FIRST || pressed == GUI_DIALOG_BOX_SECOND ? pressed : GUI_DIALOG_BOX_CLOSED;
+}
+#else   /* no SDL window in this build */
+static int gui_dialog_box_window(void) { return 0; }
+static int gui_dialog_box_open(const char *title, const char *text, int yesno, int cursor) {
+    (void)title;
+    (void)text;
+    (void)yesno;
+    (void)cursor;
+    return GUI_DIALOG_BOX_FAILED;
+}
 #endif
+
+/* The seam: a box for a person, a refusal for every run that nobody watches. */
+static int gui_dialog_box_show(const char *title, const char *text, int yesno, int cursor) {
+    if (!gui_dialog_box_allowed()) return GUI_DIALOG_BOX_REFUSED;
+    return gui_dialog_box_open(title, text, yesno, cursor);
+}
+
+/* From here on the dialogs are asked in a message box, because of `why`: 1, or 0 where no box
+ * may or can be opened, and the caller keeps the answer it had. Said once. */
+static int gui_dialog_box_begin(const char *why) {
+    if (s_dialog_box) return 1;
+    if (!gui_dialog_box_window() || !gui_dialog_box_allowed()) return 0;
+    s_dialog_box = 1;
+    fprintf(stderr, "DIALOG_UI: %s; dialogs are asked in a system message box\n", why);
+    return 1;
+}
+
+/* A dialog's UTF-16 words as UTF-8, a lone surrogate as U+FFFD. */
+static void gui_dialog_box_words(const uint16_t *units, int count, char *out, size_t cap) {
+    size_t used = 0;
+    for (int i = 0; i < count && units[i] && used + 5u < cap; i++) {
+        uint32_t cp = units[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < count && units[i + 1] >= 0xDC00u &&
+            units[i + 1] <= 0xDFFFu) {
+            cp = 0x10000u + ((cp - 0xD800u) << 10) + (units[i + 1] - 0xDC00u);
+            i++;
+        } else if (cp >= 0xD800u && cp <= 0xDFFFu) {
+            cp = 0xFFFDu;
+        }
+        if (cp < 0x80u) {
+            out[used++] = (char)cp;
+        } else if (cp < 0x800u) {
+            out[used++] = (char)(0xC0u | (cp >> 6));
+            out[used++] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (cp < 0x10000u) {
+            out[used++] = (char)(0xE0u | (cp >> 12));
+            out[used++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[used++] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            out[used++] = (char)(0xF0u | (cp >> 18));
+            out[used++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[used++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[used++] = (char)(0x80u | (cp & 0x3Fu));
+        }
+    }
+    out[used] = '\0';
+}
+
+/* Ask the open dialog in a message box and give the session the answer, once per question;
+ * called where the window's events are pumped. A message or a question shows the game's words
+ * with OK, or Yes and No with Enter on the game's default button; closing the box is No, also
+ * where the game takes no Circle. A save list cannot show its rows in a box, so it asks about
+ * the save its cursor is on, under the list's heading: Yes takes that save (an overwrite or a
+ * delete is then asked about as usual), No cancels the list. A box that cannot be opened gives
+ * the dialogs up: the answer the window had before there was a box. */
+static void gui_dialog_box_step(void) {
+    static int open;
+    if (!s_dialog_box || open || !sr_dialog_ui_active()) return;
+    const SaveListOverlay *list = sr_savelist_overlay_active() ? sr_savelist_overlay_view() : NULL;
+    const MsgDialogOverlay *q = sr_msgdialog_overlay_active() ? sr_msgdialog_overlay_view()
+                              : list && list->status == SAVELIST_OVERLAY_CONFIRM ? &list->confirm : NULL;
+    static const char *const heads[] = { NK_UI_STR(RUNTIME_SAVES_LOAD), NK_UI_STR(RUNTIME_SAVES_SAVE),
+                                         NK_UI_STR(RUNTIME_SAVES_DELETE) };
+    char text[MSGDIALOG_TEXT_MAX * 3 + 4];
+    const char *title = SR_APP_TITLE;
+    const SaveListEntry *save = list ? &list->rows[list->cursor] : NULL;
+    const char *save_words = save ? savelist_entry_words(save, NK_UI_STR(RUNTIME_SAVES_EMPTY),
+                                                         NK_UI_STR(RUNTIME_SAVES_SAVE)) : "";
+    int yesno = 1, cursor = 1;
+    if (q) {
+        if (q->error_mode) snprintf(text, sizeof(text), NK_UI_STR(RUNTIME_DIALOG_ERROR), (unsigned)q->error_code);
+        else gui_dialog_box_words(q->text, q->len, text, sizeof(text));
+        if (list) title = save_words;        /* the save the list's question is about */
+        yesno = q->yesno;
+        cursor = q->cursor;
+    } else if (list) {
+        title = heads[list->mode <= SAVELIST_MODE_DELETE ? list->mode : SAVELIST_MODE_LOAD];
+        snprintf(text, sizeof(text), "%s%s%s", save_words, save->when[0] ? "\n" : "", save->when);
+    } else {
+        return;
+    }
+    open = 1;
+    const int answer = gui_dialog_box_show(title, text, yesno, cursor);
+    open = 0;
+    if (answer < 0) {
+        s_dialog_box = 0;
+        s_dialog_ui_unavailable = 1;
+        sr_dialog_ui_abandon(answer == GUI_DIALOG_BOX_REFUSED ? "nobody is at the window for a message box"
+                                                             : "the system message box could not be opened");
+        return;
+    }
+    /* The person saw it: the session may take a Yes. */
+    sr_dialog_ui_drawn(1);
+    if (q)
+        sr_dialog_ui_tap(sr_dialog_ui_question(),
+                         answer == GUI_DIALOG_BOX_FIRST || !q->yesno ? DIALOG_TAP_YES : DIALOG_TAP_NO);
+    else
+        sr_dialog_ui_key(answer == GUI_DIALOG_BOX_FIRST ? MSGDIALOG_KEY_SELECT : MSGDIALOG_KEY_CANCEL);
+    if (!sr_dialog_ui_active()) sr_dialog_ui_drawn(1);   /* nothing of it is left on the window */
+}
 
 /* Whether the message dialog and the save list wait on a person (recomp.h; the rule is
  * dialog_ui_path). A hidden window, a headless presenter and an automated run answer 0 before
  * anything is made, so their dialogs keep the answer given at once. The Vulkan window draws them
  * in its UI pass and the GDI window with GDI (#5899). A person's window that can draw no dialog
  * (a renderer that has stopped), and failure to make a wanted window UI, report a presenter
- * failure for the dialog's fallback, so both give the same answer. */
+ * failure for the dialog's fallback, so both give the same answer. Before that, with a person at
+ * an SDL window, the dialogs go to a system message box (gui_dialog_box_begin). */
 int gui_dialog_host(void) {
+    if (s_dialog_box) return 1;
     if (s_dialog_ui_unavailable) return 0;
     switch (dialog_ui_path(getenv("SR_DIALOG_UI"), gui_interactive(), gui_window_hidden_env(),
                            gui_dialog_automation(), gui_dialog_presenter_on())) {
     case DIALOG_UI_AT_ONCE:
         return 0;
     case DIALOG_UI_UNSHOWN:
+        if (gui_dialog_box_begin("this window cannot draw dialogs")) return 1;
         s_dialog_ui_unavailable = 1;
         sr_dialog_ui_abandon("this window cannot draw dialogs");
         return 0;
@@ -4822,9 +5036,10 @@ int gui_dialog_host(void) {
     }
     char error[256] = "";
     if (!gui_dialog_ui_make(error, sizeof(error))) {
-        s_dialog_ui_unavailable = 1;
         char reason[320];
         snprintf(reason, sizeof(reason), "the in-game UI is unavailable (%s)", error[0] ? error : "unknown");
+        if (gui_dialog_box_begin(reason)) return 1;
+        s_dialog_ui_unavailable = 1;
         sr_dialog_ui_abandon(reason);
         return 0;
     }
@@ -4834,6 +5049,11 @@ int gui_dialog_host(void) {
 #endif /* !SR_GUI_DIALOG_RENDER_SELFTEST */
 
 #ifdef SR_GUI_DIALOG_RENDER_SELFTEST
+/* The renderer selftest's dialog host is the HLE harness's: no message box. */
+static int gui_dialog_box_begin(const char *why) {
+    (void)why;
+    return 0;
+}
 /* Synthetic window fixture for the HLE test. Use the same pass, completion and key
  * routing as the game window, with a fixed font and an already-created presenter. */
 int gui_dialog_render_test_start(const NkUiTextBackend *text) {
@@ -7682,6 +7902,296 @@ static void selftest_dialog_host_wiring(void) {
 }
 
 #ifdef SR_SDL3VK
+#ifdef _WIN32
+/* The GDI window's wiring (#5899), with the window itself, hidden: gui_dialog_host says a dialog
+ * waits on a person at it and makes no in-game UI; gdi_blit draws the frame with the open
+ * question's panel on the window, tells the session which lines it showed and that the question
+ * was presented, and a window with no room closes that question alone; the window procedure
+ * gives the open dialog its keys, Esc among them, and closes the window on Esc only when none is
+ * open.
+ * MUTANT: gui_dialog_presenter_on without gui_dialog_gdi_on -- the host answers 0.
+ * MUTANT: gdi_blit never calls gdi_dialog_done -- no presentation is acknowledged.
+ * MUTANT: wndproc without gui_gdi_dialog_take_key -- Enter reaches no dialog and Esc quits. */
+static int gdi_test_quit_posted(void) {
+    MSG msg;
+    int quit = 0;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) quit |= msg.message == WM_QUIT;
+    return quit;
+}
+
+static void selftest_gdi_dialog_wiring(void) {
+    static uint32_t px[PSP_W * PSP_H];
+    assert(gdi_window_class_register() == 0u);
+    HWND window = gdi_window_create("Synthetic GDI dialog", WS_OVERLAPPEDWINDOW, 0, 0, 800, 500);
+    assert(window && !IsWindowVisible(window));
+    for (uint32_t i = 0; i < (uint32_t)(PSP_W * PSP_H); i++) px[i] = 0x00404040u | ((i * 2654435761u) >> 8);
+    memset(&s_bmi, 0, sizeof(s_bmi));
+    s_bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    s_bmi.bmiHeader.biWidth = PSP_W;
+    s_bmi.bmiHeader.biHeight = -PSP_H;
+    s_bmi.bmiHeader.biPlanes = 1;
+    s_bmi.bmiHeader.biBitCount = 32;
+    s_bmi.bmiHeader.biCompression = BI_RGB;
+    s_px = px;
+
+    /* The host: a hidden window answers at once; SR_DIALOG_UI=1 shows the dialogs in it, and it
+     * is the GDI window that makes the answer 1, with no in-game UI made. */
+    selftest_dialog_env("SR_WINDOW_HIDDEN", "1");
+    selftest_dialog_env("SR_DIALOG_UI", "1");
+    s_dialog_ui_unavailable = 0;
+    s_dialog_box = 0;
+    s_stub_dialog_presenter = 0;
+    s_stub_dialog_interactive = 1;
+    s_stub_dialog_ui_makes = 0u;
+    assert(gui_dialog_host() == 0);
+    s_hwnd = window;
+    s_on = 1;
+    assert(gui_dialog_host() == 1 && s_stub_dialog_ui_makes == 0u);
+    selftest_dialog_env("SR_DIALOG_UI", NULL);
+    assert(gui_dialog_host() == 0);          /* hidden, and nobody asked for the dialogs */
+    selftest_dialog_env("SR_DIALOG_UI", "1");
+
+    /* A frame with no dialog acknowledges that none is on the window. */
+    s_stub_msg_active = s_stub_list_active = 0;
+    s_stub_dialog_draw_oks = s_stub_dialog_draw_fails = s_stub_dialog_unshown = 0u;
+    assert(gdi_blit() == 1 && !s_gdi_dialog.dc && s_stub_dialog_draw_oks == 1u);
+
+    /* A question: its panel is composed for the window, the session hears the lines and the
+     * presentation, and the panel's place on the window holds the panel, not the frame. */
+    memset(&s_stub_msg_view, 0, sizeof(s_stub_msg_view));
+    gdi_test_text(&s_stub_msg_view, L"Overwrite the save data?", 1, 1);
+    s_stub_msg_active = 1;
+    memset(&s_stub_dialog_lines, 0, sizeof(s_stub_dialog_lines));
+    assert(gdi_blit() == 1 && s_gdi_dialog.dc && s_stub_dialog_draw_oks == 2u &&
+           s_stub_dialog_draw_fails == 0u && s_stub_dialog_unshown == 0u);
+    assert(s_stub_dialog_lines.total == 1 && s_stub_dialog_lines.shown == 1);
+    {
+        HDC dc = GetDC(window);
+        assert(dc);
+        const COLORREF inside = GetPixel(dc, (int)s_gdi_dialog.at.left + 4, (int)s_gdi_dialog.at.top + 4);
+        ReleaseDC(window, dc);
+        /* A hidden window keeps no pixels on some systems (CLR_INVALID): the bitmap is the proof
+         * then, as in selftest_gdi_dialog. */
+        assert(inside == GDI_DIALOG_GROUND || inside == CLR_INVALID);
+    }
+
+    /* Its keys go to the dialog through the window procedure; a repeat does not; Esc answers. */
+    s_stub_keys_expected = 1;
+    s_stub_dialog_key_count = 0;
+    assert(SendMessageW(window, WM_KEYDOWN, VK_RIGHT, 0) == 0 && SendMessageW(window, WM_KEYDOWN, VK_RETURN, 0) == 0 &&
+           SendMessageW(window, WM_KEYDOWN, VK_RETURN, (LPARAM)1 << 30) == 0 &&
+           SendMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0) == 0);
+    assert(s_stub_dialog_key_count == 3 && s_stub_dialog_keys[0] == MSGDIALOG_KEY_RIGHT &&
+           s_stub_dialog_keys[1] == MSGDIALOG_KEY_SELECT && s_stub_dialog_keys[2] == MSGDIALOG_KEY_CANCEL);
+    assert(!gdi_test_quit_posted());
+    s_stub_keys_expected = 0;
+
+    /* Asked to shrink to nothing, the window keeps its minimum size and still shows the question. */
+    assert(SetWindowPos(window, NULL, 0, 0, 1, 1, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    {
+        RECT client;
+        assert(GetClientRect(window, &client));
+        /* The window's minimum size holds: the client area is still 480 x 272 or more. */
+        assert(client.right >= DIALOG_UI_WINDOW_MIN_W && client.bottom >= DIALOG_UI_WINDOW_MIN_H);
+    }
+    assert(gdi_blit() == 1 && s_stub_dialog_unshown == 0u && s_stub_dialog_draw_oks == 3u);
+
+    /* With no dialog open, Enter is the game's and Esc closes the window. */
+    s_stub_msg_active = 0;
+    s_stub_dialog_key_count = 0;
+    (void)SendMessageW(window, WM_KEYDOWN, VK_RETURN, 0);
+    (void)SendMessageW(window, WM_KEYDOWN, VK_ESCAPE, 0);
+    assert(s_stub_dialog_key_count == 0 && gdi_test_quit_posted());
+
+    gdi_dialog_panel_release(&s_gdi_dialog);
+    gdi_notice_band_release(&s_gdi_band);
+    s_hwnd = NULL;
+    s_on = 0;
+    s_px = NULL;
+    DestroyWindow(window);
+    (void)gdi_test_quit_posted();   /* the window's own close posts one more */
+    selftest_dialog_env("SR_WINDOW_HIDDEN", NULL);
+    selftest_dialog_env("SR_DIALOG_UI", NULL);
+    s_dialog_ui_unavailable = 0;
+    s_stub_dialog_presenter = 1;
+    s_stub_dialog_draw_oks = s_stub_dialog_draw_fails = s_stub_dialog_unshown = 0u;
+}
+#endif
+
+/* The dialogs in a system message box (#5899). With a person at an SDL window that cannot draw
+ * them, the host says a dialog waits and the box asks it: the game's words, Enter on the game's
+ * default button, Yes, No or closing it handed to the session, the list's question about the save
+ * under the cursor. In every run that nobody watches the seam opens no box, whatever is asked of
+ * it, and the dialogs keep the answer they had.
+ * MUTANT: gui_dialog_box_show without its refusal -- a hidden run opens a box.
+ * MUTANT: closing the box taps Yes -- the closed question is not answered No. */
+static void selftest_dialog_box(void) {
+    static const char *const automation[] = { "SR_PADSCRIPT", "SR_PAD", "SR_EXIT_AT_VBLANK",
+                                              "SR_PAUSE_SCRIPT", "SR_RECORD", "SR_REPLAY" };
+    selftest_dialog_env("SR_WINDOW_HIDDEN", NULL);
+    selftest_dialog_env("SR_DIALOG_UI", NULL);
+    for (size_t i = 0; i < sizeof(automation) / sizeof(automation[0]); i++)
+        selftest_dialog_env(automation[i], NULL);
+    s_stub_dialog_interactive = 1;
+    s_stub_dialog_box_window = 1;
+    s_stub_dialog_box_opens = 0u;
+    s_stub_dialog_box_answer = GUI_DIALOG_BOX_FIRST;
+
+    /* Each kind of run that nobody watches: the host does not turn to the box (the answer is the
+     * one it had), and the seam refuses a box even when it is asked for one outright. */
+    for (int kind = 0; kind < 4 + (int)(sizeof(automation) / sizeof(automation[0])); kind++) {
+        const char *name = kind == 0 ? "SR_WINDOW_HIDDEN" : kind == 1 ? "SR_DIALOG_UI" : kind >= 4 ? automation[kind - 4]
+                                                                                              : NULL;
+        if (name) selftest_dialog_env(name, kind == 1 ? "0" : "1");
+        if (kind == 2) s_stub_dialog_interactive = 0;            /* a headless or offscreen presenter */
+        if (kind == 3) {                                         /* hidden, with the dialogs asked for */
+            selftest_dialog_env("SR_WINDOW_HIDDEN", "1");
+            selftest_dialog_env("SR_DIALOG_UI", "1");
+        }
+        for (int cannot = 0; cannot < 2; cannot++) {             /* no presenter; the UI cannot be made */
+            s_dialog_ui_unavailable = 0;
+            s_dialog_box = 0;
+            s_stub_dialog_presenter = cannot;
+            s_stub_dialog_ui_ok = 0;
+            assert(gui_dialog_host() == 0 && !s_dialog_box);
+        }
+        assert(!gui_dialog_box_begin("selftest") && !s_dialog_box);
+        assert(gui_dialog_box_show("t", "m", 1, 0) == GUI_DIALOG_BOX_REFUSED && s_stub_dialog_box_opens == 0u);
+        /* Even with the box mode forced on, the step opens none and gives the dialog up. */
+        s_dialog_box = 1;
+        s_stub_msg_active = 1;
+        s_stub_dialog_draw_fails = 0u;
+        gui_dialog_box_step();
+        assert(s_stub_dialog_box_opens == 0u && !s_dialog_box && s_stub_dialog_draw_fails == 1u &&
+               !s_stub_msg_active);
+        if (name) selftest_dialog_env(name, NULL);
+        selftest_dialog_env("SR_WINDOW_HIDDEN", NULL);
+        selftest_dialog_env("SR_DIALOG_UI", NULL);
+        s_stub_dialog_interactive = 1;
+    }
+    /* A recording a person plays is theirs to answer. */
+    selftest_dialog_env("SR_RECORD", "run.nkrec");
+    selftest_dialog_env("SR_RECORD_PLAYED", "1");
+    assert(gui_dialog_box_allowed());
+    selftest_dialog_env("SR_RECORD", NULL);
+    selftest_dialog_env("SR_RECORD_PLAYED", NULL);
+
+    /* A person: a window that draws no dialogs, one whose UI cannot be made, and a draw that
+     * failed all turn to the box, and no failure is reported to the session. */
+    s_stub_dialog_draw_fails = 0u;
+    for (int cannot = 0; cannot < 3; cannot++) {
+        s_dialog_ui_unavailable = 0;
+        s_dialog_box = 0;
+        s_stub_dialog_presenter = cannot != 0;
+        s_stub_dialog_ui_ok = cannot == 2;
+        if (cannot == 2) gui_dialog_draw_result(1, DIALOG_UI_FAILED);
+        assert(gui_dialog_host() == 1 && s_dialog_box && !s_dialog_ui_unavailable &&
+               s_stub_dialog_draw_fails == 0u);
+    }
+    /* Without an SDL window there is no box: the answer it had. */
+    s_dialog_box = 0;
+    s_stub_dialog_box_window = 0;
+    s_stub_dialog_presenter = 0;
+    assert(gui_dialog_host() == 0 && !s_dialog_box && s_stub_dialog_draw_fails == 1u);
+    s_stub_dialog_box_window = 1;
+    s_dialog_ui_unavailable = 0;
+    s_stub_dialog_draw_fails = 0u;
+    assert(gui_dialog_host() == 1 && s_dialog_box);
+
+    /* A question whose cursor starts on No: the game's words, both buttons, Enter on No. */
+    static const struct { int answer, target; } answers[] = {
+        { GUI_DIALOG_BOX_FIRST, DIALOG_TAP_YES }, { GUI_DIALOG_BOX_SECOND, DIALOG_TAP_NO },
+        { GUI_DIALOG_BOX_CLOSED, DIALOG_TAP_NO },
+    };
+    for (size_t a = 0; a < sizeof(answers) / sizeof(answers[0]); a++) {
+        memset(&s_stub_msg_view, 0, sizeof(s_stub_msg_view));
+        s_stub_msg_view.status = MSGDIALOG_OVERLAY_OPEN;
+        {
+            static const uint16_t words[] = { 'S', 'a', 'v', 'e', '?', ' ', 0x30BB, 0 };
+            memcpy(s_stub_msg_view.text, words, sizeof(words));
+            s_stub_msg_view.len = 7;
+        }
+        s_stub_msg_view.yesno = 1;
+        s_stub_msg_view.cursor = 1;
+        s_stub_msg_active = 1;
+        s_stub_list_active = 0;
+        s_stub_dialog_tap = -9;
+        s_stub_dialog_draw_oks = 0u;
+        s_stub_dialog_box_opens = 0u;
+        s_stub_dialog_box_answer = answers[a].answer;
+        gui_dialog_box_step();
+        assert(s_stub_dialog_box_opens == 1u && strcmp(s_stub_dialog_box_text, "Save? \xE3\x82\xBB") == 0 &&
+               strcmp(s_stub_dialog_box_title, SR_APP_TITLE) == 0 && s_stub_dialog_box_yesno == 1 &&
+               s_stub_dialog_box_cursor == 1);
+        assert(s_stub_dialog_tap == answers[a].target && s_stub_dialog_draw_oks >= 1u && s_dialog_box);
+    }
+    /* A notice has OK alone, and closing it is OK; an error dialog shows its code. */
+    s_stub_msg_view.yesno = 0;
+    s_stub_msg_view.cursor = 0;
+    s_stub_msg_view.error_mode = 1;
+    s_stub_msg_view.error_code = 0x80110327u;
+    s_stub_dialog_box_answer = GUI_DIALOG_BOX_CLOSED;
+    s_stub_dialog_tap = -9;
+    gui_dialog_box_step();
+    assert(s_stub_dialog_box_yesno == 0 && strstr(s_stub_dialog_box_text, "80110327") &&
+           s_stub_dialog_tap == DIALOG_TAP_YES);
+    /* With nothing open, no box. */
+    s_stub_msg_active = 0;
+    s_stub_dialog_box_opens = 0u;
+    gui_dialog_box_step();
+    assert(s_stub_dialog_box_opens == 0u);
+
+    /* A save list: one question about the save under the cursor, under the list's heading. Yes
+     * takes the row as Cross does, No cancels the list. */
+    memset(&s_stub_list_view, 0, sizeof(s_stub_list_view));
+    s_stub_list_view.status = SAVELIST_OVERLAY_OPEN;
+    s_stub_list_view.mode = SAVELIST_MODE_LOAD;
+    s_stub_list_view.count = 3;
+    s_stub_list_view.cursor = 1;
+    (void)snprintf(s_stub_list_view.rows[1].title, sizeof(s_stub_list_view.rows[1].title), "Synthetic save 2");
+    (void)snprintf(s_stub_list_view.rows[1].when, sizeof(s_stub_list_view.rows[1].when), "2026-11-02 21:05");
+    s_stub_list_view.rows[1].exists = 1;
+    for (int no = 0; no < 2; no++) {
+        s_stub_list_active = 1;
+        s_stub_keys_expected = 1;
+        s_stub_dialog_key_count = 0;
+        s_stub_dialog_box_answer = no ? GUI_DIALOG_BOX_CLOSED : GUI_DIALOG_BOX_FIRST;
+        gui_dialog_box_step();
+        assert(strcmp(s_stub_dialog_box_title, NK_UI_STR(RUNTIME_SAVES_LOAD)) == 0 &&
+               strcmp(s_stub_dialog_box_text, "Synthetic save 2\n2026-11-02 21:05") == 0 &&
+               s_stub_dialog_box_yesno == 1 && s_stub_dialog_box_cursor == 1);
+        assert(s_stub_dialog_key_count == 1 &&
+               s_stub_dialog_keys[0] == (no ? MSGDIALOG_KEY_CANCEL : MSGDIALOG_KEY_SELECT));
+        s_stub_keys_expected = 0;
+    }
+    /* Its overwrite or delete question names the save in the box's title. */
+    s_stub_list_view.status = SAVELIST_OVERLAY_CONFIRM;
+    s_stub_list_view.confirm.status = MSGDIALOG_OVERLAY_OPEN;
+    s_stub_list_view.confirm.yesno = 1;
+    s_stub_list_view.confirm.cursor = 1;
+    s_stub_list_view.confirm.text[0] = 'D';
+    s_stub_list_view.confirm.len = 1;
+    s_stub_dialog_box_answer = GUI_DIALOG_BOX_SECOND;
+    s_stub_dialog_tap = -9;
+    gui_dialog_box_step();
+    assert(strcmp(s_stub_dialog_box_title, "Synthetic save 2") == 0 && strcmp(s_stub_dialog_box_text, "D") == 0 &&
+           s_stub_dialog_tap == DIALOG_TAP_NO);
+
+    /* A box the system does not open gives the dialogs up: the answer the window had. */
+    s_stub_dialog_box_answer = GUI_DIALOG_BOX_FAILED;
+    s_stub_dialog_draw_fails = 0u;
+    gui_dialog_box_step();
+    assert(!s_dialog_box && s_dialog_ui_unavailable && s_stub_dialog_draw_fails == 1u && gui_dialog_host() == 0);
+
+    s_dialog_ui_unavailable = 0;
+    s_stub_dialog_box_window = 0;
+    s_stub_msg_active = s_stub_list_active = 0;
+    s_stub_dialog_presenter = s_stub_dialog_ui_ok = 1;
+    s_stub_dialog_draw_fails = s_stub_dialog_draw_oks = 0u;
+}
+#endif /* SR_SDL3VK */
+
+#ifdef SR_SDL3VK
 /* #3783: the memory notice. Once the GPU GE could not make a target's image for want of memory,
  * the next accepted present makes it due and the UI pass draws it in the render notice's chip, by
  * name. The start-up render notice keeps the chip while it shows. A pause hides the memory notice
@@ -8290,6 +8800,10 @@ int main(int argc, char **argv) {
     selftest_pump_gives_the_first_keys_to_the_keyboard();
     selftest_memory_notice();
     selftest_runtime_toast();
+    selftest_dialog_box();
+#ifdef _WIN32
+    selftest_gdi_dialog_wiring();
+#endif
 #endif
     return 0;
 }

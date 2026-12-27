@@ -82,23 +82,29 @@ static void test_policy(void) {
         const char *setting;
         int interactive, hidden, automation;
         DialogUiPath draws, cannot_draw;
+        int box;                         /* a system message box may ask instead (dialog_ui_box_allowed) */
         const char *run;
     } runs[] = {
-        { NULL, 1, 0, 0, DIALOG_UI_WINDOW,  DIALOG_UI_UNSHOWN, "path: a person at a visible window" },
-        { "1",  1, 0, 0, DIALOG_UI_WINDOW,  DIALOG_UI_UNSHOWN, "path: a person who asked for the dialogs" },
-        { "0",  1, 0, 0, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, "path: SR_DIALOG_UI=0" },
-        { NULL, 1, 1, 0, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, "path: a hidden window" },
-        { NULL, 0, 0, 0, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, "path: a headless presenter" },
-        { NULL, 1, 0, 1, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, "path: a scripted run" },
-        { "1",  1, 1, 0, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, "path: a hidden window with SR_DIALOG_UI=1" },
-        { "1",  0, 0, 0, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, "path: a headless presenter with SR_DIALOG_UI=1" },
-        { "1",  1, 0, 1, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, "path: a scripted run with SR_DIALOG_UI=1" },
+        { NULL, 1, 0, 0, DIALOG_UI_WINDOW,  DIALOG_UI_UNSHOWN, 1, "path: a person at a visible window" },
+        { "1",  1, 0, 0, DIALOG_UI_WINDOW,  DIALOG_UI_UNSHOWN, 1, "path: a person who asked for the dialogs" },
+        { "0",  1, 0, 0, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, 0, "path: SR_DIALOG_UI=0" },
+        { NULL, 1, 1, 0, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, 0, "path: a hidden window" },
+        { NULL, 0, 0, 0, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, 0, "path: a headless presenter" },
+        { NULL, 1, 0, 1, DIALOG_UI_AT_ONCE, DIALOG_UI_AT_ONCE, 0, "path: a scripted run" },
+        { "1",  1, 1, 0, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, 0, "path: a hidden window with SR_DIALOG_UI=1" },
+        { "1",  0, 0, 0, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, 0, "path: a headless presenter with SR_DIALOG_UI=1" },
+        { "1",  1, 0, 1, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, 0, "path: a scripted run with SR_DIALOG_UI=1" },
+        { "1",  0, 1, 1, DIALOG_UI_WINDOW,  DIALOG_UI_AT_ONCE, 0, "path: a hidden, headless, scripted run with SR_DIALOG_UI=1" },
     };
     for (size_t i = 0; i < sizeof runs / sizeof runs[0]; i++) {
         CHECK(dialog_ui_path(runs[i].setting, runs[i].interactive, runs[i].hidden, runs[i].automation, 1) ==
                   runs[i].draws, runs[i].run);
         CHECK(dialog_ui_path(runs[i].setting, runs[i].interactive, runs[i].hidden, runs[i].automation, 0) ==
                   runs[i].cannot_draw, runs[i].run);
+        /* MUTANT: dialog_ui_box_allowed returns dialog_ui_wanted(setting, ...) -- the runs that
+         * nobody watches get a box with SR_DIALOG_UI=1. */
+        CHECK(dialog_ui_box_allowed(runs[i].setting, runs[i].interactive, runs[i].hidden,
+                                    runs[i].automation) == runs[i].box, runs[i].run);
     }
 }
 

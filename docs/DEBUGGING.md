@@ -1232,14 +1232,31 @@ names a row; one with no save list has `saveName`'s save as its one row, so it d
 save only when `SR_SAVEDATA_LIST_SELECT` names it
 ([#3473](https://github.com/Jstar269/nakagawa-recomp/issues/3473)). `SR_DIALOG_UI=1` shows the dialogs in such a run too, and a route then answers them
 with ordinary `PRESS` steps; `SR_DIALOG_UI=0` never shows them. A Vulkan window that cannot make
-the in-game UI (its fonts or its Vulkan pass) says so once on stderr and answers at once as well.
-With a person at such a window, or at one where creating
-or drawing the UI fails (the device, the pass or the fonts) or the renderer has stopped, the current
+the in-game UI (its fonts or its Vulkan pass) says so once on stderr and, in such a run, answers at
+once as well.
+
+**A system message box, when the window cannot draw.** With a person at a Vulkan window whose
+in-game UI cannot be made, whose UI pass failed to draw a dialog, or whose renderer has stopped,
+the dialogs are asked in a system message box instead
+([#5899](https://github.com/Jstar269/nakagawa-recomp/issues/5899)); stderr says so once
+(`DIALOG_UI: ...; dialogs are asked in a system message box`). The box shows the game's words with
+OK, or Yes and No; Enter is on the game's default button, and Esc or closing the box is No for a
+question, also where the game takes no Circle. A save list cannot show its rows in a box: it asks
+about the save its cursor starts on, under the list's heading ("Load save data", the save's title
+and date, Yes and No). Yes takes that save, and an overwrite or a delete is then asked about as
+usual; No cancels the list. Another row cannot be chosen there. While the box is open the game
+stands still: it is a held event pump, so guest time, waits and timers stop, the sound stops and
+starts again after it, the window keeps its last picture, and stderr has the usual
+`SR_PAUSE: the window system held the event pump` line. No box is ever opened in a run that nobody
+watches (a hidden window, a headless or offscreen presenter, `SR_PADSCRIPT`, `SR_PAD`,
+`SR_EXIT_AT_VBLANK`, `SR_PAUSE_SCRIPT`, `SR_RECORD` without `SR_RECORD_PLAYED=1`, `SR_REPLAY`), also
+with `SR_DIALOG_UI=1`: those keep the answer below. It is the runtime's only message box
+(`gui_dialog_box_show` in `src/rt/gui.c`; `tools/test_platform_seam.py` holds it to that).
+
+Where no box can be opened either (the system refuses it, or there is no SDL window), the current
 and later Yes/No questions answer No, whatever their default button, and the log names each question
 (`the window could not show the question "..."; answered NO`). That host fallback is unmeasured on a
-PSP. OK-only dialogs keep their default answer. A window that draws the dialogs some other way in
-that case does not exist yet
-([#5899](https://github.com/Jstar269/nakagawa-recomp/issues/5899)).
+PSP. OK-only dialogs keep their default answer.
 
 ### Scripted keyboard answers
 

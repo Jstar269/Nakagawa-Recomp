@@ -67,7 +67,8 @@ static inline int dialog_ui_wanted(const char *setting, int interactive, int win
 typedef enum {
     DIALOG_UI_AT_ONCE,   /* nobody is asked: the default answer, at the first Update */
     DIALOG_UI_WINDOW,    /* the window shows it and waits */
-    DIALOG_UI_UNSHOWN    /* a person sits at a window that cannot draw it: a question gets No (#5899) */
+    DIALOG_UI_UNSHOWN    /* a person sits at a window that cannot draw it: a system message box
+                          * asks it, and where none opens a question gets No (#5899) */
 } DialogUiPath;
 
 /* `can_draw`: the presenter draws dialogs: the Vulkan window while its renderer works, and the
@@ -79,6 +80,16 @@ static inline DialogUiPath dialog_ui_path(const char *setting, int interactive, 
     if (can_draw) return DIALOG_UI_WINDOW;
     return dialog_ui_wanted(NULL, interactive, window_hidden, automation) ? DIALOG_UI_UNSHOWN
                                                                           : DIALOG_UI_AT_ONCE;
+}
+
+/* Whether a system message box may ask a dialog the window cannot draw (gui.c,
+ * gui_dialog_box_show): only with a person at a visible window, the default rule. A hidden
+ * window, a headless presenter and an automated run never get one, whatever SR_DIALOG_UI says:
+ * SR_DIALOG_UI=1 asks for the drawn dialogs, and a box nobody sees would wait for ever. */
+static inline int dialog_ui_box_allowed(const char *setting, int interactive, int window_hidden,
+                                        int automation) {
+    if (setting && setting[0] && strcmp(setting, "0") == 0) return 0;
+    return dialog_ui_wanted(NULL, interactive, window_hidden, automation);
 }
 
 /* ---- the save list chooser: instance API, no host dependency ---------------------------- */
