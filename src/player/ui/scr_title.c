@@ -109,7 +109,7 @@
 #define TITLE_ID_COMPAT_ISSUES TITLE_ID(0x00002Eu)
 #define TITLE_ID_COMPAT_CATEGORY TITLE_ID(0x00002Du)
 #define TITLE_ID_COMPAT_UNKNOWN TITLE_ID(0x00002Bu) /* no test results: one line by PLAY */
-#define TITLE_ID_NO_VULKAN TITLE_ID(0x0000D8u)      /* the device has no Vulkan 1.1: one line by PLAY */
+#define TITLE_ID_NO_VULKAN TITLE_ID(0x0000DBu)      /* the device has no Vulkan 1.1: one line by PLAY */
 #define TITLE_ID_REMOVE_ROW TITLE_ID(0x00002Fu)
 #define TITLE_ID_ENH_CARD TITLE_ID(0x000060u)
 #define TITLE_ID_ENH_HEAD TITLE_ID(0x000061u)
