@@ -33,9 +33,23 @@ case-insensitive `true` or `false`; missing or malformed control state is red.
 | Mixed documentation/native changes | classification, hygiene/security, Python tooling, native/translation, Windows, Windows installer, CI required | none of the applicable product gates |
 | Ordinary push to `main` after a validated merge, including one with a path the classifier does not recognise | classification, hygiene/security with its Markdown step when needed and its compact main smoke steps, CI required | expensive platform matrix; the merged PR (or batch) carried it, and an unrecognised path already forced the full matrix there |
 | Workflow push to `main` (a changed workflow, action, CI classifier, aggregate or shard planner), or a push whose change set cannot be read | the full applicable validation above; the main smoke commands run in the `core` part of `native_tools`, so hygiene's main smoke steps skip | none of the substantive public gates |
-| Manual `workflow_dispatch` | the full matrix, Windows installer, full Python tier, C coverage and the release prerequisites route, regardless of paths | none |
-| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage and the release prerequisites route | none |
-| Merge-queue group (`merge_group`, `checks_requested`) | the full matrix, as for a manual dispatch but without C coverage or the release prerequisites route, regardless of paths; every required check reports on the group commit | none |
+| Manual `workflow_dispatch` ([not on a pull request's branch](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit)) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job and the release prerequisites route, regardless of paths | none |
+| Nightly schedule (`17 3 * * *` UTC) | the full matrix, Windows installer, full Python tier, C coverage, the Windows drawing job and the release prerequisites route | none |
+| Merge-queue group (`merge_group`, `checks_requested`) | the full matrix, as for a manual dispatch but without C coverage, the Windows drawing job or the release prerequisites route, regardless of paths; every required check reports on the group commit | none |
+
+### A manual run on a pull request's branch blocks its commit
+
+Do not start `ci.yml` by hand (`gh workflow run ci.yml --ref <branch>`) on a pull request's branch. From
+then on every [Trusted CI verdict](#trusted-ci-verdict) for that commit fails with `FOREIGN_PRODUCER`,
+because the verdict accepts `CI required` and `Hygiene and security` only from a pull-request run.
+GitHub ties the results to the commit, not to the branch, so a second branch at the same commit does the
+same. Cancelling the run or running it again does not clear it; only a new commit on the pull request
+does. To get the full checks on one pull request, use the
+[`ci-full-matrix` label](#quick-and-full-checks). To try a job that runs only at night, start the run on
+a branch with a commit of its own.
+
+This is about `ci.yml` alone. `codeql.yml` is meant to be started by hand for a pull request: it starts
+from `main` and produces neither of those checks.
 
 ### What else starts on a pull request push
 
@@ -64,7 +78,7 @@ beside them), make 23, a fifth and a sixth Python shard (#3166) make 25, and ins
 Windows-runtime changes add one path-gated Windows installer job. The nightly schedule and a manual
 run add the informational C coverage job (`c_coverage`): 27 jobs in all, with the installer job
 they also run. The Linux arm64 canary (`linux_arm64`, [#3444](https://github.com/Jstar269/nakagawa-recomp/issues/3444))
-makes 28. Nothing was dropped and no
+makes 28, and the nightly and manual Windows drawing job (`windows_vulkan`, #5739) 29. Nothing was dropped and no
 command changed; jobs were merged and their steps run one after another. Three things differ in
 when or how a step runs, and none of them skips a step
 where it ran before:
@@ -95,6 +109,7 @@ The jobs:
 | `native_tools` | 3 parts, 7.9-9.2 min | 5 parts since #3166 ([Native gates in parallel parts](#native-gates-in-parallel-parts)): `core`, `translation`, `gpu`, `player`, `routes`, medians 7.0-15.1 min over 12 successful full runs (measured 2026-11-27 to 2026-11-28: core 15.1, translation 9.1, gpu 12.9, player 12.3, routes 7.0), against 6.4-12.9 expected from the step medians |
 | `python_tools` | 6 shards, 4.2-18.2 min | 6 shards since #3166, `test_production_smoke` planned class by class. With the weights of 2026-12-21 each plans to 622 s (about 10.4 min; expected, no hosted run has measured this plan yet). With the weights before those, shard 0 took 0.7-0.9 min and the slowest shard 11.5-19.8 min in three full runs. Before #3166, 4 shards of whole modules: `test_production_smoke` alone, planned at about 16 min, and three planned at about 14 min; medians 16.4-19.7 min a shard over 50 successful full runs (measured 2026-11-26 to 2026-11-28: the `test_production_smoke` shard 18.5, the others 16.4, 19.7 and 18.4) |
 | `windows_runtime` | 6 parts, 4.2-9.7 min (4.5-12.0 in run 42258417250) | 6 groups of parts since #3166, medians 8.9-13.3 min over 21 completed full runs (measured 2026-11-27 to 2026-11-28: smoke-ladder-fuzz 10.9, player 10.0, homebrew 10.2, routes 13.3, cosim 8.9, selftests 11.3), against 9.3-13.6 expected (smoke-ladder-fuzz 13.1, player 10.1, homebrew 10.5, cosim 9.3, selftests 12.4, each the sum of its steps' medians, about half a minute under a whole job; routes at its measured 13.6). Before #3166, 4 groups, 8.1-13.9 min in run 43055225113 (smoke 8.1, routes 13.9, selftests 9.3, ladder-fuzz 9.7), medians 7.3-25.0 min over the 20 full runs of 2026-11-25 to 2026-11-26 (smoke 25.0, selftests 20.1, routes 13.6, ladder-fuzz 7.3) |
+| `windows_vulkan` ("Windows Vulkan on lavapipe (informational)") | not present | 1 `windows-2025` job, added later, on the nightly schedule and a manual run only (not required; [Windows drawing on lavapipe](#windows-drawing-on-lavapipe)) |
 | `windows_installer` | — | 1 `windows-2025` job on installer and Windows-runtime routes; reuses the Windows player package artifact |
 | `android_build` ("Android launcher build") | not present | 1 job, added later |
 | `ci_required` | 1 job | unchanged on a full run; does not run on a quick one |
@@ -184,8 +199,17 @@ The jobs:
   (reproducible builds, and `RealProbeTests`, which run the script's uninstall-data and upgrade
   delete routines on temp folders with junctions, symbolic links and a read-only file, and its path
   compare on the 8.3 short and long spellings of one folder) fail instead of skipping. It then builds
-  `Setup.exe` and runs `tools/verify_installer.py`, which installs, uninstalls and checks an upgrade
-  in place over an older synthetic release, then repeats the build and compares both SHA-256 values.
+  `Setup.exe` and runs `tools/verify_installer.py`, which installs, uninstalls, checks an upgrade
+  in place over an older synthetic release and exercises the optional Desktop shortcut, then repeats
+  the build and compares both SHA-256 values.
+  With `--start-disc` (a synthetic disc from `showcase.py stage-iso`) that tool also starts the player it
+  installed (#5733): `--version`, `--help` and `--stage-only`, without a window, from the install folder and
+  from a copy below a name with a space and accented letters. The player's environment is made from nothing,
+  with only Windows' own folders on `PATH` and its data under a temporary folder. Every other Windows start
+  in CI has MSYS2 on `PATH`, where a DLL missing from the package goes unnoticed; here it ends the player
+  with 0xC0000135, which the tool prints with its meaning. As a control the copy then loses `SDL3.dll` and
+  must end with exactly that code, and the step fails unless the tool's output names that control. These starts open no launcher, so they do not load `SDL3_ttf.dll`, which
+  the package's runtime manifest covers. `--start-only <folder>` runs the starts alone on an unzipped release.
   Each install runs with Setup's `/LOG=`, and a failed one reports Setup's PrepareToInstall message
   (or the log's last lines) beside its exit code. The job requires
   `allow_substantive == true`, so quick runs skip this heavy gate.
@@ -228,8 +252,8 @@ it through `public_export` while it was a step there; the separate `profile_zero
 before that reached it only through the gates that needed it. Each merged job's `timeout-minutes`
 covers its parts: hygiene 35 (15 + 10 + 10), public export 30 (15 + 15) while it held the
 fixture steps, 15 each for it and `guest_fixtures` now, each Windows group 25 per part plus the own
-limit of each step in it (smoke-ladder-fuzz 75, player 25, homebrew 75 with the homebrew import
-routes' 15 and the release prerequisites route's 35, routes 25, cosim 25, selftests 45 with the Windows-only Python tests' 20), and each Python shard 60, twice the former 30 because it
+limit of each step in it (smoke-ladder-fuzz 75, player 25, homebrew 85 with the homebrew import
+routes' 25 and the release prerequisites route's 35, routes 25, cosim 25, selftests 45 with the Windows-only Python tests' 20), and each Python shard 60, twice the former 30 because it
 does about twice the work.
 
 Since #4694 six limits hold more than that, each about twice the slowest successful run among the 60
@@ -305,7 +329,9 @@ merged directly. That rests on the `main-minimal` ruleset requiring `CodeQL` and
 [`PROVENANCE_MERGE_GATE.md`](PROVENANCE_MERGE_GATE.md#maintainer-configuration)).
 
 For an early scan of any open pull request, or before landing one outside a batch, run
-`gh workflow run codeql.yml -f pull_request_number=<n>`. That run is titled
+`gh workflow run codeql.yml -f pull_request_number=<n>`. That is safe for `codeql.yml`, which runs from
+`main`; a manual run of `ci.yml` on the pull request's branch
+[blocks its commit](#a-manual-run-on-a-pull-requests-branch-blocks-its-commit). The CodeQL run is titled
 `Trusted CodeQL (PR #<n>)`, so a dispatch can be matched to its pull request; every other
 run is titled `Trusted CodeQL`. A merge-queue group, a push to
 `main`, the weekly schedule and a dispatch always run `prepare`.
@@ -502,7 +528,15 @@ Pull requests that change the fuzzed code run the pinned ClusterFuzzLite workflo
 `tests/fuzzers/`, `.clusterfuzzlite/` and the workflow file itself (a path filter; the
 check is not a required status, so a pull request that skips it waits on nothing). A nightly
 and a manual run fuzz the whole target for five minutes in `batch` mode, since there is no
-diff for `code-change` mode to follow. Its C target
+diff for `code-change` mode to follow. On a pull request the fuzzing step gets the word `none`
+in place of `GITHUB_TOKEN`, so it starts from the seed corpus. With a token, the action searches the
+repository's artifacts for the saved corpus and, after a reproducible crash, up to three more times
+for an older build this project never uploads. A search that finds nothing ends only after as many
+artifacts as GitHub's `total_count`, which can be higher than the number GitHub lists: on 2026-12-22
+the same loop in the build step spent nearly all of the repository's 5,000 hourly `GITHUB_TOKEN`
+requests in 18 minutes. A reproducible crash still fails the check; the action drops one it can't
+reproduce, with or without a token. The nightly and manual runs keep the token and the
+saved corpus. The C target
 `tests/fuzzers/test_nk_json_fuzzer.c` calls the public `nk_json_parse` API
 with bounded synthetic bytes and exercises nesting at the `NK_JSON_MAX_DEPTH`
 boundary. The project configuration is `.clusterfuzzlite/project.yaml`; the
@@ -644,9 +678,12 @@ native player profile under Xvfb and lavapipe. It checks the refused filename, p
 120 accepted presents, changing cube pixels, and a scripted pause: the guest's clock stops, the
 pause menu is drawn, and the guest's frames continue after it. The environment requires the test to run.
 [Homebrew corpus](COMPATIBILITY.md#homebrew-corpus) gives the local command.
+It then runs `test_build_validates_and_launches_through_the_player` (`tools/test_player_package_route.py`):
+the UI-test player adds a source-owned disc, builds its package, opens it and presses Play, and the test
+checks the frames the guest presented (#4975). A skip fails the step.
 The same part runs the profile-zero production route (`make profile-zero-e2e` with
-`NK_PROFILE_ZERO_REQUIRED=1`). Both build their own player and guest under a scratch build root,
-so neither reads what a `player` step built.
+`NK_PROFILE_ZERO_REQUIRED=1`). All three build their own player and guest under a scratch build root,
+so none reads what a `player` step built.
 
 Steps that read what an earlier step built share its part. `needs.native_tools.result`
 aggregates the parts, so `CI required` fails when any part fails.
@@ -712,7 +749,10 @@ exact 45-degree lines to the on-the-line texel, and pins one unmeasured choice: 
 the coverage alpha. It checks which pixels lines and line strips draw against the
 diamond-exit rule fitted to the same measurements (#3340): a line that ends on a pixel's diamond
 leaves that pixel out, zero-length and sub-pixel lines can draw nothing, and a pixel two strip
-segments both leave is drawn twice. `ge-aa-line-mutants` compiles `src/rt/ge.c`
+segments both leave is drawn twice. A 40-pixel line that runs exactly between two pixels must be drawn,
+1000 strips with their corners on halves of a pixel must have no gap, and the pixel of a line shorter
+than a tenth of a pixel must lie where the line is (#5935; `line-ties` of `gpu_coherence_selftest` holds
+the Vulkan renderer to the same pixels). `ge-aa-line-mutants` compiles `src/rt/ge.c`
 fifteen more times with `SR_GE_AA_LINE_MUTANT` (1: the enable ignored, 2: the vertex alpha kept,
 3: the texel moved the other way, 4: a centre on the line moved +1, 5: bilinear forced, 6: the
 pixel's centre sampled, 7: no size / 512 scale, 8: the texel moved along the line, 9: the coverage
@@ -1030,6 +1070,8 @@ The interlock dst-read, stencil-once and stencil-order cells would SKIP on a dev
 hosted lavapipe check before this step requires `VK_EXT_fragment_shader_interlock` and fails without it. Its scaled-upload case then runs alone at render scales 2 and 4, where
 every device pixel of an uploaded target must hold its guest pixel, and so does its mip-lod case,
 where the shader's per-fragment mip level must not change with the render scale, and so does its
+mip-span case, where a triangle's level must be the software renderer's one value for each 4-pixel
+span of a row (at 1x it also draws random meshes), and so does its
 readback-rows case, where guest memory must get the top-left device pixel of each cell while the
 rows it does not keep stay out of the staging buffer, then once more on the `SR_GPU_READBACK_FULL`
 reference path, and so does its sprite-scaled case (also at scale 3), where a nearest 1:1
@@ -1143,7 +1185,9 @@ builds the CMake player with `BUILD_PLAYER=ON`, runs CTest, and requires the `na
 --help` usage marker. It downloads the PSPDEV archive identified by
 [`pspdev.lock.json`](../assets/upstream/pspdev.lock.json), checking its
 SHA-256 before use. The job runs `make CC=gcc showcase-linux` to build and boot the two
-source-owned showcase packages with dummy SDL video and audio drivers. A failed smoke uploads its
+source-owned showcase packages with dummy SDL video and audio drivers. The target also builds the
+player with Make, and the smoke starts Breakout three times from it to check that a save loads after a
+restart (#5737; [`SHOWCASE.md`](SHOWCASE.md#smoke-evidence-and-limits)). A failed smoke uploads its
 `runtime.log` files and frame captures as the `showcase-smoke-linux-attempt-<n>` artifact. After a
 passing smoke, the job passes the generated
 TEST00007 ISO to the CMake-built player's bounded `--stage-only` route and requires
@@ -1263,6 +1307,42 @@ CI.
   the run without blocking a merge, and the job has no `continue-on-error`.
   `tools/test_public_ci_wiring.py` (`LinuxArm64CanaryWiringTests`) pins this. Making it
   required follows the same criteria as the GCC 16 canary, judged on this job's own runs.
+
+### Windows drawing on lavapipe
+
+The hosted Windows machines have no Vulkan driver, so in `windows_runtime` everything that draws with
+Vulkan skips, though nearly every Windows PC plays that way. The `windows_vulkan` job
+([#5739](https://github.com/Jstar269/nakagawa-recomp/issues/5739)) installs MSYS2's
+`mingw-w64-ucrt-x86_64-mesa`, whose lavapipe is a Vulkan driver in software, and
+`mingw-w64-ucrt-x86_64-vulkan-validation-layers`, and runs what skips there:
+
+- the seven graphics selftests that take `NK_UI_VK_REQUIRE=1`: the launcher's drawing
+  (`nk-ui-vk-selftest`), the pause menu's (`ace-ui-selftest`), smooth motion, Anime4K, FSR 1 and FSR 3's
+  two. Frame generation runs its refusal cell (G-R) alone, as on Linux;
+- `display-smoke-run`, whose log must hold the PASS lines of its three parts that need Vulkan: the shader
+  cache, the cheats marker and the refused display;
+- the test of #4976, which builds a package and shows it in a real window. With
+  `NK_REQUIRE_VULKAN_WINDOW=1` that window must be the Vulkan one, not the GDI fallback.
+
+A skip fails the job. The first test is also the device check: its log must name `llvmpipe` and the
+validation layer before anything else runs.
+
+The job writes the driver and the layer into the registry (`HKLM\SOFTWARE\Khronos\Vulkan`) instead of
+setting `VK_DRIVER_FILES`. A hosted runner is elevated, and the Vulkan loader ignores that variable in an
+elevated process ([the loader's own
+documentation](https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderDriverInterface.md#exception-for-elevated-privileges)).
+On your own PC, use the variable from a terminal that is not elevated and leave the registry alone.
+
+It is a separate job because Mesa also installs an `opengl32.dll`, and a registered driver would change
+what `windows_runtime` tests. Its packages come as that job's do: current MSYS2 packages, kept by
+`setup-msys2`'s own cache. It has no compiler cache.
+
+Not required: `ci_required` neither needs nor reads it. It runs on the nightly schedule and on a manual
+run only, because a pull request's verdict waits for the whole CI run. Its limit is 75 minutes. No hosted
+run has measured the job yet.
+
+It does not run the GE's own GPU selftests (`gpu-coherence-selftest` and the others of the Linux `gpu`
+part) and shows nothing about a real graphics card's driver.
 
 ## Local readiness before opening a pull request
 
@@ -1415,7 +1495,9 @@ first (`git add`); with unstaged edits the refresh refuses with
 `CANDIDATE_INDEX_STALE`. It also refuses a new or removed public path and a
 changed publication profile, except a project test the trusted
 [test-file class rule](PUBLICATION_READINESS.md#the-test-file-class-rule) covers, which it publishes (and drops,
-once the ledger lists it under the rule) with no record and no delta. The others need maintainer authority, so the tool
+once the ledger lists it under the rule) with no record and no delta, and a new page the
+[documentation class rule](PUBLICATION_READINESS.md#the-documentation-class-rule) covers, which it publishes with
+no delta. The others need maintainer authority, so the tool
 reports them as `SKIP` and points at
 [`PUBLICATION_READINESS.md`](PUBLICATION_READINESS.md#step-by-step-a-pull-request-that-adds-a-public-path).
 
@@ -1614,8 +1696,10 @@ in `windows_runtime` and `native_tools` below. Their constituent legal-blocker, 
 fail-closed NID/dispatch, cosimulation, provenance, import-audit, and security
 gates remain in their normal PR jobs and tests. `python_tools` includes a
 one-line summary of skips by `NIGHTLY_TIER`, `WINDOWS_ONLY`, `PRIVATE_INPUT` and
-`TOOLCHAIN_MISSING`. Every python_tools runner has gcc, so a test that skipped with
-`TOOLCHAIN_MISSING:` (no C compiler found) fails the shard: it is a native gate that did not run.
+`TOOLCHAIN_MISSING`. Every python_tools runner has gcc and Make, so a test that skipped with
+`TOOLCHAIN_MISSING:` (no C compiler or no Make found) fails the shard: it is a native gate that did not run.
+A test that needs a tool the runners do not install, such as the `unicorn` package or a MIPS cross
+compiler, says `NOT_RUN:` instead, and hosted CI does not run it.
 
 The nightly `schedule`, manual `workflow_dispatch` and a merge-queue group all force the full CI
 matrix and set `NK_TEST_TIER=full`, so every nightly case runs. The normal local
@@ -2064,6 +2148,29 @@ working directory only: in the same run it read the checkout's 11 workflows and 
 `codeql-source/`. On a pull request it therefore analyses the default branch's workflows, not
 the candidate's. That is not changed here.
 
+### Files the scan reads
+
+GitHub's CodeQL status page compares the files CodeQL read with a count of its own, and that count
+leaves out every file of 1,000,000 bytes or more and every file of 40,000 lines or more (the
+defaults of the `scc` counter in the CodeQL bundle). Such a file is missing from the page, but it is
+analysed. With CodeQL 2.27.7, a bug planted in C and Python files from under 1 KB up to 5 MiB, and in
+copies of `src/player/player_state.c` and `tools/test_psp_oracle.py`, was found every time
+([#5827](https://github.com/Jstar269/Nakagawa-Recomp/issues/5827)). No CodeQL option changes the count,
+and no file needs splitting for the scan.
+
+So the page can't show whether a file was skipped. The step "Require one complete SARIF result for
+this language" compares the candidate's copy with the list of read files in the SARIF result:
+
+- A C, C++, Python or Java source that was not read fails the leg by name.
+- A header or `.inc` fragment is read only through a source that includes it. One that was not read is
+  a warning by name, unless the step lists it as known, with the reason. Add a line there only when
+  nothing the scan should see is lost.
+
+"Read" does not mean that every line was analysed. The C/C++ scan runs on Linux with no build
+settings, so it skips code behind another platform's `#if` or a test build's define. The body of
+`src/core/nk_platform_win32.c` is one example, the GPU self-test fragments are another.
+`tools/test_public_ci_wiring.py` (`CodeqlReadSourcesTests`) runs the step's script on sample results.
+
 ### The Java analysis
 
 The `java-kotlin` leg analyses the Java sources of the Android app (`android/`) and of the
@@ -2084,6 +2191,22 @@ no build tool runs, and the extractor infers the libraries from the package name
 import. The step fails the leg if anything else is still in the working directory, or if no
 source is left to analyse. `tools/test_public_ci_wiring.py` (`CodeqlJavaLegTests`) runs the
 step's script on a sample checkout.
+
+Before that step the leg sets up a JDK (`actions/setup-java`, Temurin) of the Java version that
+`android/app/build.gradle.kts` compiles for; `CodeqlJavaLegTests` keeps the two equal. The self-hosted
+runners have no JDK of their own, and without one CodeQL reads the sources with a small JDK from its
+bundle, which lacks some modules and is another version. The extractor uses the `java` on the `PATH`
+and ignores a lone `JAVA_HOME_17_X64`. A hosted runner already has this JDK; a self-hosted one
+downloads it in each job.
+
+CodeQL's status page can still show "Fetching a dependency jar failed" for
+`org.robolectric:android-all-instrumented`. The app does not use Robolectric. With no build definition,
+the extractor looks up each imported package in an index of Maven Central that ships with CodeQL, and
+that index gives this jar as one source of the `android.*` packages. The jar is 162 MB and is
+downloaded from Maven Central. The fetch failed in five of five runs on the self-hosted pool and in
+none of four hosted ones. The public log does not give the reason. The note needs no action: in a
+local comparison with the pinned CodeQL, a run with the jar and a run where its fetch failed put the
+same four other jars on the class path and found the same alerts (none).
 
 What this costs: the analysis sees no generated code and resolves the Android and library
 types less exactly than a real Gradle build would, so a query that needs a precise type can
@@ -2108,7 +2231,7 @@ as described below.
 
 | Check the verdict judges | Behaviour on a group commit |
 | --- | --- |
-| `CI required` | `ci.yml` runs the complete matrix, as for a manual dispatch, except the informational C coverage job and the release prerequisites route. `hygiene` and `public_export` run ungated. |
+| `CI required` | `ci.yml` runs the complete matrix, as for a manual dispatch, except the informational C coverage and Windows drawing jobs and the release prerequisites route. `hygiene` and `public_export` run ungated. |
 | `Hygiene and security` | Ungated, as on every event. |
 | `OSV Vulnerability Scan` | `osv-scanner.yml` already triggers on `merge_group`. |
 | `dependency-review` | Passes `base-ref` and `head-ref` from the group payload. On a pull request they are empty, which the action reads as unset. |
@@ -2334,7 +2457,7 @@ and each token's remaining budget.
 
 | Code | Fails when |
 | --- | --- |
-| `CI_CHANGE_UNAPPROVED` | the head changes `.github/workflows/**`, `.github/actions/**`, `.pre-commit-config.yaml`, a CI tool (`tools/ci_paths.py`, `tools/ci_required.py`, `tools/ci_test_shards.py`, `tools/ci_test_weights.json`, `tools/requirements-lock.txt`, `tools/ci_trust_verdict.py`, `tools/provenance_mode.py`), the publication gate's code (`.gitattributes`, `tools/publish_audit.py`, `tools/policy_sync.py`, `tools/modified_file_notice_audit.py`, `tools/provenance_record_gap.py`, `tools/history_audit.py` and every module they load or run; `PROTECTED_EXTRA` in the verifier is the list), a `tools/` module named like a standard-library one (it would be imported in place of it), a gate configuration file wherever it stands (`osv-scanner.toml`, whose ignore list would silence the OSV scan; `.betterleaks.toml`, which the Betterleaks hook and history scan load and do not scan themselves, so a filter there would hide a secret; the Betterleaks ignore files `.betterleaksignore` and `.gitleaksignore`; `GATE_CONFIG_NAMES` in the verifier) or any `tools/` file a default-branch workflow names other than a test module (`test_*.py` under `tools/`; "Which `tools/` files are protected" below), without a current approval: the `ci-change-approved` label and a record of this head's protected content written after it |
+| `CI_CHANGE_UNAPPROVED` | the head changes `.github/workflows/**`, `.github/actions/**`, `.github/markdownlint/**`, `.pre-commit-config.yaml`, a CI tool (`tools/ci_paths.py`, `tools/ci_required.py`, `tools/ci_test_shards.py`, `tools/ci_test_weights.json`, `tools/requirements-lock.txt`, `tools/ci_trust_verdict.py`, `tools/provenance_mode.py`), the publication gate's code (`.gitattributes`, `tools/publish_audit.py`, `tools/policy_sync.py`, `tools/modified_file_notice_audit.py`, `tools/provenance_record_gap.py`, `tools/history_audit.py` and every module they load or run; `PROTECTED_EXTRA` in the verifier is the list), a `tools/` module named like a standard-library one (it would be imported in place of it), a gate configuration file wherever it stands (`osv-scanner.toml`, whose ignore list would silence the OSV scan; `.betterleaks.toml`, which the Betterleaks hook and history scan load and do not scan themselves, so a filter there would hide a secret; the Betterleaks ignore files `.betterleaksignore` and `.gitleaksignore`; markdownlint's settings, a file or folder named `.markdownlint-cli2.*` or `.markdownlint.*`, which can turn its rules off; `GATE_CONFIG_NAMES` and `GATE_CONFIG_NAME_PREFIXES` in the verifier) or any `tools/` file a default-branch workflow names other than a test module (`test_*.py` under `tools/`; "Which `tools/` files are protected" below), without a current approval: the `ci-change-approved` label and a record of this head's protected content written after it |
 | `CI_DEFINITION_BEHIND` | `main` changed one of those files after the branch point; the integrator merges `main` when it lands the pull request; the author merges it only for a real conflict in content that is not generated, or when asked (`AGENTS.md` section 10). No label waives it |
 | `CI_CONTEXT_COLLISION` | another workflow names `Trusted CI verdict`, or a check run uses that name |
 | `FOREIGN_PRODUCER` | a check run or status under an intended context is not from the intended workflow path and event at this head |
@@ -2782,8 +2905,12 @@ hosted images, exactly as before.
 the Python shards, hygiene with its Markdown and main smoke steps, the export audit, the guest
 fixture builds, and `CI required`. The native and translation gates use the `ubuntu-24.04` hosted
 fallback. The other pool-routed jobs use `ubuntu-26.04` when hosted. The pool's image is Ubuntu
-24.04 for all of them. The other Linux jobs never read them and stay on
-their fixed hosted images: `classify`, which decides, the quick checks (`quick_checks`, `ci_quick`),
+24.04 for all of them. `classify`, which decides, runs before there is an output to read, so it takes
+the pool by a narrower rule of its own, for a landing batch only
+([below](#the-first-job-of-a-landing-batch)), and `ubuntu-26.04` on every other run. The other
+Linux jobs never read the outputs and stay on
+their fixed hosted images: the quick checks (`quick_checks`, `quick_c_compile`, `quick_python`,
+`quick_player_ui`, `ci_quick`), which a landing batch does not run,
 the GCC 16 and arm64 canaries, `c_coverage`, `coverage_upload` and `android_build`. The Windows gates
 stay on GitHub's Windows runners. The outputs name the pool only for a trusted run, whose code is
 already the maintainer's:
@@ -2811,7 +2938,8 @@ Every other run, a fork's pull request above all, gets the job's hosted image
 (`ubuntu-24.04` or `ubuntu-26.04`, whichever that job names when it is not on the pool). Two
 repository variables, which only the maintainer can set, gate it further:
 `NK_SELF_HOSTED_LINUX` must be `on`, `landing` or `batch`, and `NK_SELF_HOSTED_HEARTBEAT`
-must be a Unix time less than ten minutes old. `on` sends every trusted run above to the
+must be a Unix time less than ten minutes old when the run attempt was created
+([why then](#when-a-run-reads-the-pools-variables)). `on` sends every trusted run above to the
 pool. `landing` sends only the trusted runs that land work: a push to `main`, a merge group,
 a desk batch branch (`batch/`) and a Ready pull request; for Trusted CodeQL, a push to `main`
 and a wake of a merge group or a batch. A Draft pull request's CI then stays hosted, so a
@@ -2820,10 +2948,10 @@ and a desk batch branch, so a Ready pull request's own CI stays hosted as well (
 tests it again in its batch) and the pool runs only the batches; Trusted CodeQL takes the
 same targets as in `landing`. Each value only narrows the trusted runs above, never widens
 them, and any other value is off. The pool's supervisor refreshes the heartbeat every
-two minutes while the pool is healthy, sets the switch to the mode it was started with (`on`,
-`landing` or `batch`), and turns it `off` when it stops or the pool fails, so a sleeping PC or a
-dead pool sends trusted runs back to hosted runners within minutes instead of leaving them
-queued. Only `runs-on` changes: every step, check name, `CI required` and the Trusted CI
+two minutes while the pool is healthy, sets the switch to the mode it was started with (`on`
+or `landing`; the maintainer sets `batch` by hand), and turns it `off` when it stops or the pool fails, so with a sleeping PC or a
+dead pool, trusted runs created from about ten minutes later on go to hosted runners. A run created before
+that keeps asking for the pool ([Stuck jobs](#when-a-run-reads-the-pools-variables)). Only `runs-on` changes: every step, check name, `CI required` and the Trusted CI
 verdict are the same on either runner.
 
 **The routing is not the security boundary.** On a `pull_request` event, `ci.yml` and
@@ -2849,17 +2977,24 @@ keeps this repository's own runs where they belong. What stops a fork is:
 `LandingOnlyPoolRoutingTests`, `BatchOnlyPoolRoutingTests`) fails if a fork or ordinary
 pull request could route to the pool, or a mode took more than it names, and
 `tools/test_public_ci_wiring.py` (`SelfHostedRunnerWiringTests`) fails if any workflow
-names the pool's labels directly or a job other than the listed ones reads
-`linux_runner` or CodeQL's `analyze_runner`.
+names the pool's labels directly, apart from `classify`'s own `runs-on`, or a job other than the
+listed ones reads `linux_runner` or CodeQL's `analyze_runner`.
 
 **Stuck jobs.** A run routed to the pool whose jobs then cannot start (the pool broke
-after `classify` decided) would wait for a self-hosted runner for up to 24 hours, because
+after the run attempt was created) would wait for a self-hosted runner for up to 24 hours, because
 `timeout-minutes` does not count queue time. While the pool is unhealthy, its supervisor
 turns the switch off, cancels every run that has had a job queued for the pool for more
 than five minutes, and re-runs it once cancelled; the re-run classifies again and goes to
-hosted runners. If the whole PC is off, queued jobs wait and start when the pool returns.
-By hand: set `NK_SELF_HOSTED_LINUX` to `off`, then `gh run cancel <run>` and, once it has
-stopped, `gh run rerun <run>`.
+hosted runners. That rescue can fail: a plain cancel does not end a run whose `CI required` has
+`always()`, so that job still waits for a runner, and the supervisor gives up after ten minutes (two when it
+is stopping). While hosted runners are busy, the run can then stay cancelled with no re-run. If
+the whole PC is off, queued jobs wait and start when the pool returns.
+
+By hand, in this order:
+
+1. Set `NK_SELF_HOSTED_LINUX` to `off`.
+2. `gh run cancel --force <run>`. The force is needed: it also ends jobs that have `always()`.
+3. Once the run has stopped, `gh run rerun <run>`.
 
 **The supervisor's GitHub access.** It needs to create one-job runner registrations,
 delete stale ones, set the two variables, and cancel and re-run runs: repository
@@ -2873,6 +3008,55 @@ the CodeQL bundle the pinned CodeQL action uses). Its
 build files and supervisor are kept in the maintainer's workspace, not in this
 repository, because nobody else can run them.
 
+### The first job of a landing batch
+
+Until `classify` has run, nothing is routed. While it was always hosted, a landing batch waited for
+one short hosted job, for up to an hour on a busy day, with the pool idle. `classify` therefore names
+the pool itself when the run is one of the landing desk's batches: a `pull_request` event of a `batch/`
+branch of this repository, opened and sent by the owner, while `NK_SELF_HOSTED_LINUX` is `on`,
+`landing` or `batch`. That is the classifier's rule for a batch, restated as an expression, and
+`tools/test_public_ci_wiring.py` (`FirstJobPoolRoutingTests`) evaluates the expression and fails when
+the two differ. The one difference is that Actions compares strings without letter case, so a branch
+named `Batch/` counts too; it is still the owner's own run.
+
+An expression cannot compute with times, so it cannot check the heartbeat's age. It reads a third
+repository variable instead, `NK_SELF_HOSTED_LEASE`: the UTC time until which the pool is vouched for,
+written like GitHub's own event times (`2026-12-22T01:45:00Z`). `classify` takes the pool only when the
+lease is later than the pull request's `updated_at` in the event, because two such strings compare
+in time order. The supervisor is meant to write now plus ten minutes, the heartbeat's own limit, each time it
+writes the heartbeat. While the variable is unset, out of date or not shaped like such a time (it must
+start with `20`, contain a `T` and end with `Z`), `classify` is hosted, so a pool whose supervisor does not
+write it changes nothing. A re-run's `classify` is always hosted: a re-run repeats the first attempt's
+event, so its `updated_at` is old and even a lease that has run out would beat it.
+
+### When a run reads the pool's variables
+
+A run attempt keeps the repository variables it was created with, however long its jobs wait. GitHub
+documents this only for secrets ("read when a workflow run is queued"); for variables it is measured. On
+2026-12-22 a run created at 01:40 UTC, whose `classify` started at 02:28, still read the switch as `off`
+after it had been `on` for 40 minutes, and a re-run created at 02:29 of an older run read the new values. So:
+
+- **The heartbeat's age is counted at the attempt's creation**, not when `classify` starts. Counted at the
+  start, a healthy pool's heartbeat looked as old as the wait, so every run that queued for more than
+  about eight minutes went to hosted runners, just when the pool was needed. `tools/ci_paths.py`
+  (`attempt_started`) asks GitHub for the attempt's `run_started_at` with the job's read-only token, in
+  `classify` and in Trusted CodeQL's `prepare`, and only for a trusted run while the switch is open. When
+  the time cannot be read, the run is hosted. The run and attempt numbers come from the runner, and the
+  answer from GitHub, so no file in the candidate's tree supplies them.
+- The lease and the event's `updated_at` date from the same moment on a first attempt, so a wait does not
+  change their comparison either.
+- **A run whose pool dies after the run was created no longer falls back to hosted runners by itself.** Before,
+  a long wait made its heartbeat look old. Turning the switch `off` does not move it either, because the
+  attempt does not see the change. Its jobs wait for the pool, or for a cancel and a re-run
+  (**Stuck jobs** above). The re-run is a new attempt, so it reads the switch again.
+
+**A batch whose `classify` waits for a dead pool.** This happens when the pool stops after the attempt was
+created, or when the PC lost power or the supervisor was killed so shortly before that the lease was still
+good. Only the desk creates `batch/` branches, on the same PC as the pool, so a PC that is off starts no
+new batch. If the pool returns, the job starts by itself. Otherwise free the run by hand with the three steps
+above: after a hard stop there is no supervisor to do it, and one that is running can give up. The switch comes
+first, because the re-run's later jobs still follow the switch and the heartbeat.
+
 ## Windows Python and PATH contract
 
 Repository tools in hosted jobs must not depend on which Python happens to be
@@ -2883,6 +3067,7 @@ first on `PATH` (#294). The contract is explicit:
 | Linux jobs (`hygiene`, `public_export`, `guest_fixtures`, `python_tools`, `native_tools`) | `actions/setup-python` CPython 3.15.3 |
 | `classify` and `ci_required` | the runner image's own `python`: these two jobs have no `actions/setup-python` step |
 | `windows_runtime` (MSYS2 UCRT64 shell) | Windows CPython 3.15.3 from `actions/setup-python`, passed through `PYTHON`; MSYS2's UCRT64 Python 3.14.11 is not used for repository tools |
+| `windows_vulkan` (MSYS2 UCRT64 shell) | as `windows_runtime` |
 | Local Windows runs | Windows CPython 3.15.x from the python.org installer; set `PYTHON` explicitly when MSYS2 comes first on `PATH` |
 
 Stages that invoke the repository's PowerShell asset-copy script opt into
@@ -2993,7 +3178,10 @@ developer runs locally, without private inputs:
     checks what the program writes on its Memory Stick: `NAKAGAWA_TEST/HOMEBREW_VIEW.TXT` must
     say it was started as `ms0:/PSP/GAME/NKHBVIEW/EBOOT.PBP`, read `DATA.TXT` beside itself and
     not found `MISSING.TXT`, and the `WRITTEN.TXT` it writes beside itself must be there and
-    nowhere else.
+    nowhere else. The program also saves a score with the PSP's own save function (#5737). The
+    test starts it twice more from the launcher: the second start must load the first one's score,
+    and the third must load the second one's after the save folder, laid out as v0.0.4 left it,
+    was moved to the shared Memory Stick.
   - `test_homebrew_second_folder_stop_keeps_folders_out_of_the_report`: the same program added
     from a second folder stops with `HOMEBREW_ALREADY_ADDED`, and a problem report built from
     that run names neither folder.
@@ -3005,6 +3193,9 @@ developer runs locally, without private inputs:
   list stops there with code 3 (`test_prepare_on_an_uncatalogued_disc_stops_at_the_title_list`); with no
   build tools it may use, it stops with code 3 (`test_prepare_without_build_tools_stops_with_code_3`);
   and a build that fails stops with code 4 (`test_prepare_build_failure_stops_with_code_4`).
+  It also takes a sealed source-owned disc from import to its checked frames as a CSO
+  (`test_sealed_disc_goes_from_cso_to_play_through_the_player`) and as a PSN `EBOOT.PBP`
+  (`test_sealed_disc_goes_from_psn_to_play_through_the_player`) (#4979).
 
   The Windows runner has no PSPDEV, so the homebrew programs come from the `guest_fixtures` job, built
   with the locked PSPDEV from the fixtures' own `main.c` and `Makefile`. That job puts them in
@@ -3016,8 +3207,9 @@ developer runs locally, without private inputs:
   cannot differ today; it is there so that a folder handed over another way (a cache, another
   run) is refused rather than trusted. The step sets `NK_HOMEBREW_E2E_REQUIRED=1`, so a missing
   or unreadable folder, or a tool or player build the route lacks, fails it and never skips
-  (a failed player build reports the build's last lines), and it fails unless the summary is a
-  bare `OK`, so a skipped test does not pass. The tests build the player themselves, so the
+  (a failed player build reports the build's last lines). The two sealed-disc tests don't read that
+  variable and would skip, but the step fails unless the summary is a bare `OK`, so a skipped
+  test does not pass. The tests build the player themselves, so the
   step sets `VULKAN_SDK=/ucrt64`, as the other Windows steps pass it, and `MAKEFLAGS=-j4`.
   Before it was added, the route was checked to fail for the right reason with each half
   broken in turn: with the import keeping no copy of the program's folder, the folder probe
@@ -3028,13 +3220,16 @@ developer runs locally, without private inputs:
   (Windows 11, `-j4`, a shared host, no compiler cache), most of it the player build and the
   two package builds. No compiler-cache saving is assumed: the player and its two test
   programs are each compiled and linked by one command, which the cache does not store, and
-  the builds run under a fresh temporary folder. The step's own limit is 15 minutes. The steps
+  the builds run under a fresh temporary folder. The step's own limit is 25 minutes, 15 until
+  the CSO and PSN discs joined it (#4979). The steps
   ran in `smoke`, measured at 8.1 minutes, rather than in `routes`, measured at 13.9, so that
   the longest Windows group stayed below a Python shard, and the `smoke` group's limit was 40,
   its former 25 plus those 15. Since #3166 they are the `homebrew` part and group, with the
-  same limit of 40, and since #3458 its limit is 75, adding the release prerequisites route's 35.
+  same limit of 40, and since #3458 its limit rose to 75, adding the release
+  prerequisites route's 35; it is 85 with the step's 25.
   Over the 20 full runs of 2026-11-25 to 2026-11-26, in the `smoke`
-  group after its player build, the step took a median of 510 seconds and at most 554. The first
+  group after its player build, the step took a median of 510 seconds and at most 554, without the
+  two sealed-disc tests that joined it later (#4979). The first
   full run of the `homebrew` group, which starts without a restored compiler cache, records
   the figure for the new layout here.
   The `guest_fixtures` job also builds Nakagawa Font Copy (`src/psp_companion/Makefile`), the PSP app

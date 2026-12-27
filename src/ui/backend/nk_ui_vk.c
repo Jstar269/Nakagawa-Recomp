@@ -310,6 +310,7 @@ struct NkUiVk {
        it drew whole, and the verdict render reports from. */
     NkUiVkTrack track;
     bool track_seen[NK_UI_VK_TRACK_MAX];
+    bool track_short[NK_UI_VK_TRACK_MAX];  /* a command of it was clipped away or not whole */
     bool command_tracked;
     bool command_whole;
     bool track_ok;
@@ -1040,6 +1041,7 @@ static void nk_ui_vk_track_begin(NkUiVk *vk, const NkUiVkTrack *track) {
     uint32_t i;
     memset(&vk->track, 0, sizeof(vk->track));
     memset(vk->track_seen, 0, sizeof(vk->track_seen));
+    memset(vk->track_short, 0, sizeof(vk->track_short));
     vk->command_tracked = false;
     vk->track_ok = false;
     if (track == NULL) {
@@ -1628,6 +1630,9 @@ static bool nk_ui_vk_prepare_commands(NkUiVk *vk) {
             ++vk->delta.commands_clipped;
             if (slot >= 0) {
                 vk->track_ok = false;   /* a tracked command clipped away is not seen */
+                if ((uint32_t)slot < vk->track.required_count) {
+                    vk->track_short[slot] = true;
+                }
             }
             continue;
         }
@@ -1670,6 +1675,9 @@ static bool nk_ui_vk_prepare_commands(NkUiVk *vk) {
             }
             if ((uint32_t)slot < vk->track.required_count) {
                 vk->track_seen[slot] = true;
+                if (!vk->command_whole) {
+                    vk->track_short[slot] = true;
+                }
             }
         }
     }
@@ -1836,6 +1844,11 @@ bool nk_ui_vk_render_tracked(NkUiVk *vk, const NkUiDrawList *list,
     if (result) {
         result->any = draws != 0;
         result->tracked = vk->track_ok && tracked_drawn && !tracked_missed;
+        for (i = 0; i < vk->track.required_count; ++i) {
+            if (vk->track_seen[i] && !vk->track_short[i]) {
+                result->required_whole |= 1u << i;
+            }
+        }
     }
     vk->stats.draws_recorded += draws;
     return true;

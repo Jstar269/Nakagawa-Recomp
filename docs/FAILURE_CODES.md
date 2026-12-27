@@ -117,7 +117,9 @@ message and code, and puts both in the developer log.
 | `KEY_REQUIRED` | decrypt, player | The file needs a key the built-in table does not carry; `nk_decrypt` names the entry. |
 | `MALFORMED_INPUT` | decrypt, player | The encrypted container is malformed. |
 | `OUTPUT_EXISTS` | decrypt, player | A file is already where the decrypted copy would go. |
-| `PSAR_FONT_CACHE_CONFLICT` | decrypt, player | The existing cache is invalid or a slot contains different bytes. Check existing imports before retrying. |
+| `PSAR_FONT_CACHE_CONFLICT` | decrypt, player | A slot of the existing cache contains different bytes. Check existing imports before retrying. |
+| `PSAR_FONT_CACHE_DAMAGED` | decrypt, player | The existing cache is damaged: its list is malformed, a listed font is missing or does not match the list, or a font's name in the cache is a folder, a link or a file of an impossible size. Nothing was changed. Remove the imported fonts, then retry. |
+| `PSAR_FONT_CACHE_UNREADABLE` | decrypt, player | A file of the existing cache is there but could not be read. Nothing was changed; try again. |
 | `PSAR_FONT_DECODE` | decrypt, player | An encrypted block failed authentication, uses an unsupported recipe or the font stream is invalid. |
 | `PSAR_FONT_FIRMWARE_CONFLICT` | decrypt, player | A prior firmware folder at this version does not have matching copies of the requested fonts. |
 | `PSAR_FONT_FORMAT` | decrypt, player | A disc directory record, PBP, archive, record or declared size is malformed, truncated or outside the supported bounds. |
@@ -126,7 +128,7 @@ message and code, and puts both in the developer log.
 | `PSAR_FONT_NAME` | decrypt, player | A record name is unsafe, ambiguous, duplicated or resembles a system font without matching it exactly. |
 | `PSAR_FONT_NONE` | decrypt, player | No named font passed both the PGF and script checks. |
 | `PSAR_FONT_NO_UPDATER` | decrypt, player | The disc lookup found no updater file at the required path. |
-| `PSAR_FONT_READ_FAILED` | decrypt, player | The selected file could not be opened or sized. |
+| `PSAR_FONT_READ_FAILED` | decrypt, player | The selected file could not be opened, or a read of it failed part way. |
 | `PSAR_FONT_RECOVERY_REQUIRED` | decrypt, player | No new fonts were committed. Retry the import to recover unlisted files. If recovery still fails, check the cache and its pending record. |
 | `PSAR_FONT_VERSION` | decrypt, player | The archive revision or declared updater version is missing, unsafe or unsupported. The import reads updaters up to version 3.52; try a disc with version 3.52 or older. |
 | `PSAR_FONT_WRITE_FAILED` | decrypt, player | A folder, lock, recovery, staging or publication step failed before the cache manifest was committed. Check the message before retrying. |
@@ -252,6 +254,12 @@ Do not rename, remove or rewrite modules in the original image.
 | `ANDROID_EXPORT_STOCK_ONLY` | player | Build for Android makes the stock package only: the app imports no enhanced or Ace package. |
 | `BUILD_PACKAGE_FAILED` | report | The package could not be assembled. |
 | `ENHANCEMENT_UNAVAILABLE` | player | 60 FPS game logic is on for the game, but its enhancement package is missing or not valid. |
+| `N3DS_CODE_WINDOW_EXCEEDED` | route | Build for 3DS: the compiled game is bigger than the 63 MiB a 3DS program can have. No files are written for the SD card. |
+| `N3DS_DISC_UNREADABLE` | route | Build for 3DS: the disc image has no `PARAM.SFO`, or the game's title file names no disc. |
+| `N3DS_EXPORT_FILE_IN_THE_WAY` | route | Build for 3DS: a file or a link in the last export's folder is not from Nakagawa, and the new export cannot take it along to the same place. The last export stays as it was. Move the file the message names, then build again. |
+| `N3DS_EXPORT_STOCK_ONLY` | route | Build for 3DS: an enhanced or Ace build was asked for. A 3DS build makes the unchanged game only. |
+| `N3DS_MEMORY_BUDGET_EXCEEDED` | route | Build for 3DS: the program, the game's memory and the working memory together are more than a New 3DS gives a program. No files are written for the SD card. |
+| `N3DS_PSP_64M_RAM_REQUIRED` | route | Build for 3DS: the game asks for the 64 MB of memory of a later PSP. A 3DS build has room for 32 MB. Refused before anything is compiled. |
 | `TEXTURE_PACK_REFUSED` | player | The texture pack chosen for the game was not kept or not used: its folder or `textures.ini` cannot be read, its `[games]` section lists other games only or more than 64, its path is not a full UTF-8 path under 512 bytes, or 256 games already have one. A game whose stored pack no longer reads is never started with it: **Play without the pack** starts that run without it and keeps the choice. |
 | `PACKAGE_AMBIENT_ENHANCEMENT` | route | An enhancement setting from the environment would change the package; it must be explicit. |
 | `PACKAGE_BUILD_FAILED` | route, player | The package build failed; the problem report's reason gives the tool's message. |
@@ -444,6 +452,9 @@ Do not rename, remove or rewrite modules in the original image.
 | `LIBRARY_WRITE_FAILED` | player | The library could not be saved. |
 | `LINK_OPEN_FAILED` | player | A web link could not be opened in the browser. |
 | `MANIFEST_INVALID` | player | A prerequisite's pinned download entry (URL, size or SHA-256) is invalid. |
+| `N3DS_DEVKITPRO_INCOMPLETE` | route | Build for 3DS: devkitPro is there, but files of its 3DS Development package are missing. The message names them. |
+| `N3DS_DEVKITPRO_MISSING` | route | Build for 3DS: devkitPro, which compiles the game for the console, was found neither in the folder `DEVKITPRO` names nor where its installer puts it. Nakagawa does not download it. |
+| `N3DS_SDL3_MISSING` | route | Build for 3DS: no SDL3 built for the 3DS was named, or the named folder lacks its header or library. |
 | `NEWS_HTTP_STATUS` | player | The news host answered with an HTTP status other than 200. |
 | `NEWS_INVALID` | player | The news feed is not a valid project news file; nothing was changed. |
 | `NEWS_NOT_REACHED` | player | The news host did not answer. |
@@ -465,8 +476,8 @@ Do not rename, remove or rewrite modules in the original image.
 | `PYTHON_BOOTSTRAP_START_FAILED` | player | The Python bootstrap could not start. |
 | `PYTHON_NOT_FOUND` | player | The verified Python runtime is not in app data. |
 | `REDIRECT_REJECTED` | player | A download was redirected to a host it does not use. |
-| `REMOVE_FAILED` | player | The game could not be removed from the library. |
-| `SAVES_ADD_FAILED` | player | A save folder could not be added to a title's saves. |
+| `REMOVE_FAILED` | player | The game could not be removed from the library. The card says whether anything was removed, and names any saves left outside their folder. |
+| `SAVES_ADD_FAILED` | player | A save folder could not be added to a title's saves. An encrypted PSP save, or one whose `PARAM.SFO` can't be read, is refused before anything is copied. |
 | `SAVES_BACKUP_FAILED` | player | A title's saves could not be backed up. |
 | `SAVES_PICKER_FAILED` | player | The folder picker for adding a save could not open. |
 | `SAVES_RESTORE_FAILED` | player | Nakagawa refused the backup or could not finish restoring it. Read the card before retrying: if the swap could not be undone, the old saves are in the folder it names. On a shared stick the message can report a partial restore. Keep the backup and any copies left aside, and don't save new progress until you have found the expected save. |
@@ -490,6 +501,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_CHECKSUM_WRONG_FILE` | player | The release's checksum file is for another file than this system's download. |
 | `UPDATE_DOWNLOAD_CANCELLED` | player | The update download was cancelled. |
 | `UPDATE_DOWNLOAD_REMOVED` | player | The checked download is no longer in its folder. |
+| `UPDATE_GITHUB_REFUSED` | player | GitHub answered with an error, such as HTTP 403 or 429 after too many requests from one address, or a server error. Try again later. |
 | `UPDATE_HASH_MISMATCH` | player | The download did not match the release's SHA-256, when it arrived or when it was checked again at Install. Nakagawa deletes it; when it cannot, the message does not say so. Nothing is installed. |
 | `UPDATE_INCOMPLETE_DOWNLOAD` | player | The download is not the size the release lists. |
 | `UPDATE_INSTALLED_BY_SETUP` | player | This copy was installed with Setup, so it updates by running the new release's Setup. |
@@ -500,7 +512,7 @@ Do not rename, remove or rewrite modules in the original image.
 | `UPDATE_INSTALL_LEFTOVER_IN_USE` | player | An interrupted install's unpack folder could not be removed; something has it open. |
 | `UPDATE_INSTALL_MOVE_FAILED` | player | The new version could not be moved into place. |
 | `UPDATE_INSTALL_NOT_WRITABLE` | player | The install folder is not writable. |
-| `UPDATE_INSTALL_PATH` | player | The folder for the new version has too long a path. |
+| `UPDATE_INSTALL_PATH` | player | The path of the new version's folder, or of a file in it, is too long. |
 | `UPDATE_NO_RELEASES` | player | GitHub lists no release. |
 | `UPDATE_NO_SIGNING_KEY` | player | This build does not carry both update signing keys, so it fetches no update. |
 | `UPDATE_NO_WINDOWS_ZIP` | player | The release has no download for this system (the Windows ZIP, or the Linux archive; the code keeps its first name). |

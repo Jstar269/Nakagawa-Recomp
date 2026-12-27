@@ -42,7 +42,7 @@ Developer mode switch starts off. Skipping the step keeps developer mode off.
 
 The rows include **Developer mode**, **Discord status** in a build that can show it, **Nickname**, **Online play**,
 **Local play**, **Download cover art**, **Show news** in a build that can load the news, **Cheats**,
-**Achievements** where it can run, and **Cheat database**. The page says "Turn on online features in Settings."
+**Achievements** where it can run, and **Cheat database**. The page says "Turn on each online feature in its row below."
 Where RetroAchievements can run, it instead says "RetroAchievements stays off until you turn it on and agree to
 what is sent." When **Achievements** is on, the page shows the account row and skips the hint.
 
@@ -335,7 +335,10 @@ release date. [RetroAchievements announcement, December 6, 2026](https://retroac
   does not identify its disc for RetroAchievements, asks for no achievement set, evaluates no frame and sends
   nothing, and its page says "Achievements don't work in this game yet."
   ([#5659](https://github.com/Jstar269/nakagawa-recomp/issues/5659)). An unlock that v0.0.4 saved for it while
-  offline is still sent after the next sign-in ([#5693](https://github.com/Jstar269/nakagawa-recomp/issues/5693)).
+  offline was not earned: the player drops it before the queue is sent, and its log says how many it dropped.
+  That needs the game in the library with a readable disc image, because the hash of the disc is what names the
+  game in the queue; until then they may still be sent. The player looks right before each send. Only after a disc image
+  took more than a second to fail does it wait before it looks again: 30 seconds, then longer, up to 10 minutes.
 - **No telemetry.** Nothing else about the player, the PC or play is sent.
 - **Tests** use rcheevos' server callback with canned responses and never touch the internet. The
   egress allowlist permits the player's existing transport as the caller, while the bridge and vendored

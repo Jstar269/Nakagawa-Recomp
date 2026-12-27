@@ -4243,11 +4243,26 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
             {"ENHANCEMENT_PACKAGE": str(path)},
             {"CODEGEN_USER_ARGS": f"--static-verify --enhancement-package={path}"},
             {"MAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"ENHANCEMENT_PACKAGE:={path}"},
+            {"MAKEFLAGS": f"--eval=ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"-EENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"\\ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": f"ENHANCEMENT_PACKAGE\\ =\\ {path}"},
+            {"MAKEFLAGS": "$(HIDDEN)", "HIDDEN": f"ENHANCEMENT_PACKAGE={path}"},
+            {"MAKEFLAGS": "--eval=include\\ hidden.mk"},
+            {"CODEGEN_USER_ARGS": "$(HIDDEN)"},
+            {"MAKEFLAGS": "ENHANCEMENT_PACKAGE!=type\\ package.txt"},
+            {"MAKEFLAGS": f"CODEGEN_USER_ARGS+=--enhancement-package={path}"},
+            {"GNUMAKEFLAGS": f"-j3 ENHANCEMENT_PACKAGE={path}"},
+            {"ENHANCEMENT_PACKAGE": str(path), "MAKEFLAGS": "ENHANCEMENT_PACKAGE="},
         ):
             for explicit in (None, path):
                 with self.subTest(environment=environment, explicit=explicit):
                     with self.assertRaisesRegex(self.nk_cli.PackageBuildError, "environment"):
                         self._select(explicit, environment=environment)
+        # Make's own flags as a build hands them on name none.
+        self.assertEqual(self._select(environment={"MAKEFLAGS": " -j4 --jobserver-auth=3,4 -- CC=gcc A=b$$$$c"}),
+                         (None, self.root / "packages" / self.DISC))
         # Empty values name no package.
         self.assertEqual(
             self._select(environment={"ENHANCEMENT_PACKAGE": " ", "CODEGEN_USER_ARGS": "--static-verify"}),
@@ -4664,6 +4679,8 @@ class TestEnhancementBuildPackageWiring(unittest.TestCase):
         for env, named in (({"ENHANCEMENT_CODE_HOOK_PACKAGE": "x.json"}, "ENHANCEMENT_CODE_HOOK_PACKAGE"),
                            ({"MAKEFLAGS": "-j4 ENHANCEMENT_CODE_HOOK_PACKAGE=x.json"},
                             "MAKEFLAGS ENHANCEMENT_CODE_HOOK_PACKAGE"),
+                           ({"GNUMAKEFLAGS": "ENHANCEMENT_CODE_HOOK_PACKAGE:=x.json", "MAKEFLAGS": "-j4"},
+                            "GNUMAKEFLAGS ENHANCEMENT_CODE_HOOK_PACKAGE"),
                            ({"CODEGEN_USER_ARGS": "--code-hook-package=x.json"},
                             "CODEGEN_USER_ARGS --code-hook-package")):
             with self.subTest(named):
@@ -7641,6 +7658,36 @@ class TestPublishedPackages(_SynthTimingElfFixture):
         # The package schema is not a package.
         schema = {"assets/enhancement_package.schema.json": (SCHEMA_PATH.read_bytes(), None)}
         self.assertEqual(publish_audit.check_enhancement_packages(schema), [])
+
+    def test_publication_gate_names_a_package_it_cannot_decode(self) -> None:
+        """Nesting past the decoder's stack (#4277) and an integer past Python's digit limit (#5473) are a
+        finding on the file, not a traceback, also outside the folder, where the file may still be a package."""
+        import publish_audit
+
+        def package_with(value: str) -> bytes:
+            return ('{"schema_version": 1, "sites": ' + value + "}\n").encode("utf-8")
+
+        def nested(depth: int) -> str:
+            return "[" * depth + "]" * depth
+
+        limit = enhancement_package.MAX_JSON_NESTING
+        in_folder = "assets/enhancements/ulus99999-60hz.json"
+        texts = {
+            "nested 200000 deep": (nested(200000), "deeper than 64 levels"),
+            # The root object is level 1.
+            "nested one past the bound": (nested(limit), "deeper than 64 levels"),
+            "integer of 5000 digits": ("9" * 5000, "integer string conversion"),
+        }
+        for label, (value, reason) in texts.items():
+            for path in (in_folder, "docs/synth-60hz.json"):
+                with self.subTest(label, path=path):
+                    findings = publish_audit.check_enhancement_packages({path: (package_with(value), None)})
+                    self.assertEqual([(f.code, f.path) for f in findings], [("ENHANCEMENT_PACKAGE_UNREADABLE", path)])
+                    self.assertIn(reason, findings[0].detail)
+        # At the bound the file is decoded and judged as before.
+        at_bound = {"docs/synth-60hz.json": (package_with(nested(limit - 1)), None)}
+        self.assertEqual([f.code for f in publish_audit.check_enhancement_packages(at_bound)],
+                         ["ENHANCEMENT_PACKAGE_OUTSIDE_DIR"])
 
     def test_publication_gate_checks_every_string_and_every_file_in_the_folder(self) -> None:
         import publish_audit
@@ -12571,7 +12618,6 @@ class TestPackageRefusalStatus(unittest.TestCase):
             args=SimpleNamespace(no_shared_libraries=True, target="windows"),
             build_environment={},
             command=["planner"],
-            log_command=lambda _command: None,
             reporter=self.nk_cli._BuildProgressReporter(None),
             reuse_source=None,
             reuse_cache_stage=False,
