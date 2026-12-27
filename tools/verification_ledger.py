@@ -85,7 +85,6 @@ CLASS_SOURCES = {
 #: Handlers whose own comment names PPSSPP, but not as the source of what the handler does.
 #: Each entry must match the comment rule; otherwise it is stale and the run fails.
 PPSSPP_MENTIONS_NOT_A_SOURCE = {
-    "h_TotalFreeMemSize": "the comment quotes a figure PPSSPP reports, for comparison; the accounting is the runtime's own",
     "h_ExitGame": "PPSSPP is cited for the NID's argument signature only, not for what the handler does",
 }
 
@@ -1239,8 +1238,7 @@ def render_markdown(ledger: dict) -> str:
         "the dry and wet switches; four-channel output gives the game its effect sends without",
         "reverb. The first request in either mode with an active effect type, wet output on and a",
         "positive wet volume on either side logs `SAS_REVERB_UNMODELED` once per process. The",
-        "synthetic warning test exercises `RevType`, `RevEVOL` and `RevVON` in stereo output and",
-        "`RevType` in four-channel output.",
+        "synthetic warning test exercises `RevType`, `RevEVOL` and `RevVON` in both output modes.",
         "The mixer does not model reverb",
         "([#3413](https://github.com/Jstar269/nakagawa-recomp/issues/3413)).",
         "",

@@ -25,7 +25,7 @@ native-core-objects-player:
 
 # Test-binary recipes, shared by the standalone *-test-bin targets and native-core-tests.
 define PLAYER_STATE_TEST_BIN_CMD
-$(CC) -std=c99 -Wall -Wextra -DNK_TITLE_MANIFEST_TEST_SEAMS -DNK_SAVES_TEST_SEAMS -DNK_PLAYER_STATE_TEST_SEAMS -Isrc/core -Isrc/core/generated -Isrc/rt -Isrc/player -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
+$(CC) -std=c99 -Wall -Wextra -DNK_TITLE_MANIFEST_TEST_SEAMS -DNK_SAVES_TEST_SEAMS -DNK_PLAYER_STATE_TEST_SEAMS -DPYTHON_VERSION_PROBE_TIMEOUT_MS=120000 -Isrc/core -Isrc/core/generated -Isrc/rt -Isrc/player -DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 	$(PLAYER_CORE_SOURCES) $(PLAYER_PLAT_SOURCES) src/player/input_settings.c src/player/player_state.c src/player/discord_presence.c src/player/cover_art.c src/player/iso_reader.c src/player/package_builder.c src/player/setup_staging.c \
 	src/core/nk_adhoc_lan_host.c tests/native/native_test_isolation.c tests/native/test_player_state.c $(PLAYER_EXTRA_LIBS) -o $(BUILD_ROOT)/test_player_state$(EXE_EXT)
 endef
@@ -160,7 +160,7 @@ nk-ui-player-screens-capture:
 		-Isrc/core -Isrc/player -Isrc/ui -Isrc/player/ui -Ithird_party/clay $(SDL3_TTF_CFLAGS) \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" \
 		$(NK_UI_CORE_SRCS) src/ui/nk_ui_ttf.c src/ui/backend/nk_ui_sdlr.c \
-		src/player/ui/ui_router.c src/player/ui/scr_library.c $(NK_UI_PLAYER_TITLE_SRCS) \
+		$(filter-out src/player/ui/player_ui_nk.c,$(NK_UI_PLAYER_C5_SRCS)) \
 		tests/native/test_player_screens.c $(SDL3_TTF_LIBS) -lm \
 		-o $(BUILD_ROOT)/test_player_screens_capture$(EXE_EXT)
 	$(BUILD_ROOT_RUN)/test_player_screens_capture$(EXE_EXT) --capture-dir="$(NK_UI_CAPTURE_DIR)"
@@ -294,11 +294,14 @@ nk-cheats-selftest:
 # The RetroAchievements bridge (src/core/nk_achievements.c, #1316) on the vendored rcheevos
 # rc_client, against an in-process fake server: login, game load, a softcore unlock on synthetic
 # guest memory, the PSP memory map's bounds and the retroachievements.org-only request gate.
-# No socket and no network. Its runtime needs libm (fmod). Strict c99 as the core: rcheevos calls
+# No network: its route test runs a server of its own on 127.0.0.1 (LOOPBACK_TEST_LIBS). Its
+# runtime needs libm (fmod). Strict c99 as the core: rcheevos calls
 # strdup, strcasecmp and strncasecmp, which glibc declares only outside strict ISO mode, so Linux
 # gets _DEFAULT_SOURCE and <strings.h> as CMakeLists.txt gives the player (MinGW declares them).
 # An implicit declaration is an error here on every compiler: one that only warns (GCC 13) would
 # take strdup to return int and cut its pointer on 64-bit hosts.
+# The guest-memory channel exists only on Windows: elsewhere its cases print NOT_RUN and the test
+# exits 77, which this recipe reports as SKIP, never as a pass (#4973).
 ifeq ($(OS),Windows_NT)
 ACHIEVEMENTS_SELFTEST_LIBC_FLAGS :=
 else
@@ -311,12 +314,15 @@ define ACHIEVEMENTS_SELFTEST_CMD
 	$(CC) $(NC_CFLAGS_CORE) -Werror=implicit-function-declaration $(ACHIEVEMENTS_SELFTEST_LIBC_FLAGS) \
 		-Isrc/core -Ithird_party/rcheevos/include -Ithird_party/rcheevos/src \
 		-DSR_SELFTEST_BUILD_ROOT=\"$(BUILD_ROOT)\" $(ACHIEVEMENTS_SELFTEST_SRCS) $(NC_OBJS_CORE) \
-		-lm $(PLAYER_PLATFORM_LIBS) -o $(BUILD_ROOT)/test_nk_achievements$(EXE_EXT)
-	$(BUILD_ROOT_RUN)/test_nk_achievements$(EXE_EXT)
+		-lm $(PLAYER_PLATFORM_LIBS) $(LOOPBACK_TEST_LIBS) -o $(BUILD_ROOT)/test_nk_achievements$(EXE_EXT)
+	rc=0; $(BUILD_ROOT_RUN)/test_nk_achievements$(EXE_EXT) || rc=$$?; \
+	if [ $$rc -eq 77 ]; then echo "SKIP achievements-selftest guest-memory channel cases (exit 77: NOT_RUN on this host; each is named above; every other case passed)"; \
+	elif [ $$rc -ne 0 ]; then echo "FAIL achievements-selftest (exit $$rc)"; exit $$rc; fi
 endef
 
 .PHONY: achievements-selftest
 achievements-selftest: native-core-objects-core
+	$(NK_REQUIRE_POSIX_SHELL)
 	@$(call nk_mkdir,$(BUILD_ROOT))
 	$(call ACHIEVEMENTS_SELFTEST_CMD)
 

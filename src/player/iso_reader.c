@@ -30,7 +30,7 @@ bool iso_inspect_file(const char *iso_path, IsoInspectResult *out_result) {
                  "DISC_NOT_PSP");
         snprintf(out_result->error_message, sizeof(out_result->error_message),
                  "This disc image isn't a PSP game: it has no PSP_GAME folder. "
-                 "Choose the .iso of a PSP game disc.");
+                 "Choose the disc image of a PSP game.");
         out_result->success = false;
         return false;
     }

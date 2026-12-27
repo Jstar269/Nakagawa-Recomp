@@ -761,6 +761,26 @@ def _package_record(item: dict, payload: Path) -> dict | None:
     return record
 
 
+#: The kinds of payload file whose size the per-user record keeps: the player's check of
+#: the build tools (src/player/package_builder.c, prerequisite_files) reads the DLLs a
+#: package record lists, the programs a C build runs and the notices.
+CHECKED_FILE_SUFFIXES = (".dll", ".exe")
+
+
+def _checked_file_sizes(payload: Path, prefix: str) -> dict[str, int]:
+    """The byte size of every DLL and program in an unpacked payload, keyed by its path
+    under the install root (``prefix`` is ``msys64`` or ``python``), so the check can
+    find a file cut short without hashing it (#5224)."""
+    sizes: dict[str, int] = {}
+    for directory, dirnames, filenames in os.walk(payload):
+        dirnames.sort()
+        for filename in sorted(filenames):
+            path = Path(directory) / filename
+            if filename.lower().endswith(CHECKED_FILE_SUFFIXES) and not path.is_symlink() and path.is_file():
+                sizes[f"{prefix}/{path.relative_to(payload).as_posix()}"] = path.stat().st_size
+    return sizes
+
+
 def _install_artifacts(
     manifest: dict,
     install_root: Path,
@@ -775,7 +795,9 @@ def _install_artifacts(
     """Download, verify and unpack every ready artifact into install_root's layout.
 
     record_each rewrites install_root/installed.json after every artifact, so an
-    interrupted per-user install still lists what it finished.
+    interrupted per-user install still lists what it finished, and records the size of
+    each file the player's check reads (``_checked_file_sizes``). A release bundle keeps
+    its sizes in its own inventory instead.
     """
     binary_root = install_root / "msys64"
     python_root = install_root / "python"
@@ -835,6 +857,9 @@ def _install_artifacts(
             # before launching its embedded Python. Replacing that running executable
             # or its loaded OpenSSL DLLs fails on Windows, so verify the cached archive
             # and refresh notices without moving its payload over the live runtime.
+            file_sizes = (_checked_file_sizes(staged_payload,
+                                              target_root.relative_to(install_root).as_posix())
+                          if record_each else None)
             if not running_bootstrap_python:
                 _merge_staged_tree(staged_payload, target_root)
             _merge_staged_tree(staged_notices, notices_root)
@@ -857,6 +882,10 @@ def _install_artifacts(
         }
         if package is not None:
             records[item["id"]]["package"] = package
+        if file_sizes is not None:
+            for notice in notice_paths:
+                file_sizes[notice] = (install_root / notice).stat().st_size
+            records[item["id"]]["file_sizes"] = dict(sorted(file_sizes.items()))
         if record_each:
             _write_install_record(install_root / "installed.json", {
                 "schema_version": 1,

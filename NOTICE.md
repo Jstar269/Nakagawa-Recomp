@@ -165,14 +165,20 @@ We aim to respond promptly and will remove material where appropriate.
   links `src/rt/audio_sdl3.c` instead.
 - **Vulkan** — Apache-2.0 loader/header ecosystem; this repository does not
   redistribute a Vulkan SDK or loader binary.
+- **Windows embedded CPython prerequisites (#1285)** — the optional Windows build-tool
+  bundle stages the official CPython 3.15.3 AMD64 embeddable package (PSF-2.0). It keeps
+  the package's `LICENSE.txt`, including the Microsoft runtime redistribution terms, and
+  copies pinned library notices from the corresponding source archives. The
+  [bundled prerequisite licensing policy](docs/PREVIEW_RELEASE.md#bundled-prerequisite-licensing-policy)
+  lists the CPython build inputs and the files they provide.
 - **Android on-device C toolchain (#360)** — nothing vendored; the repository holds the
   pins, the build tools and their tests ([`android/toolchain/PROVENANCE.md`](android/toolchain/PROVENANCE.md)).
   `tools/android_toolchain.py` builds clang, lld, compiler-rt builtins, libunwind,
-  libc++abi and libc++ from the LLVM 21.1.8 release tarball (Apache-2.0 WITH
+  libc++abi and libc++ from the LLVM 23.1.8 release tarball (Apache-2.0 WITH
   LLVM-exception), and `tools/android_sysroot.py` builds the sysroot from AOSP
-  `android-16.0.0_r4` (bionic: BSD-style and Apache-2.0, its kernel uapi headers
+  `android-17.0.0_r2` (bionic: BSD-style and Apache-2.0, its kernel uapi headers
   GPL-2.0-only WITH Linux-syscall-note; liblog, libandroid and libvulkan symbol files
-  and `android/log.h`: Apache-2.0) and Khronos Vulkan-Headers v1.4.363 (Apache-2.0 OR
+  and `android/log.h`: Apache-2.0) and Khronos Vulkan-Headers v1.4.372 (Apache-2.0 OR
   MIT). Every input is checked by commit or SHA-256. The sysroot archive ships each of
   those licence texts under `NOTICES/`, including the GPL-2.0-only and
   Linux-syscall-note texts. No Android NDK file is shipped. The toolchain assets ship
@@ -185,10 +191,10 @@ We aim to respond promptly and will remove material where appropriate.
   tarball, its SHA-256 and the build scripts' commit; a release that ships the APK
   carries that tarball, and `tools/android_toolchain.py` at the release's revision
   (it holds make's configure and build settings), as make's corresponding source.
-  It also stages the official CPython 3.15.2 Android release unchanged (PSF-2.0,
-  with OpenSSL 3.5.9 under Apache-2.0 and SQLite 3.53.4 in the public domain), with
+  It also stages the official CPython 3.15.3 Android release unchanged (PSF-2.0,
+  with OpenSSL 3.5.10 under Apache-2.0 and SQLite 3.53.4 in the public domain), with
   the release's `LICENSE.txt`, CPython's `Doc/license.rst`, and the licence files
-  of OpenSSL 3.5.9, bzip2 1.0.8, XZ Utils 5.4.6 and Zstandard 1.5.7.
+  of OpenSSL 3.5.10, bzip2 1.0.8, XZ Utils 5.4.6 and Zstandard 1.6.0.
 - **Opt-in LLVM IR backend toolchain (#330)** — nothing vendored, linked or shipped.
   `CODEGEN_BACKEND=llvm` runs the developer's own `clang` and `llvm-link` (MSYS2 UCRT64
   `mingw-w64-ucrt-x86_64-clang` and `mingw-w64-ucrt-x86_64-llvm-tools`, which MSYS2's
@@ -319,7 +325,7 @@ License choices and combination notes:
   three into `libfreetype-6.dll` but installs only `FTL.TXT`, so the package
   ships `src/bdf/README` and `src/pcf/README` from upstream at the packaged tag,
   and its notices repeat `fthash.c`'s copyright lines.
-- **SDL3** is zlib, but `SDL3.dll` also compiles `src/video/yuv2rgb`
+- **SDL3 3.4.22** uses the zlib licence. Its Windows DLL also compiles `src/video/yuv2rgb`
   (BSD-3-Clause, Adrien Descamps) and, on Windows, HIDAPI, which may be used
   under GPL-3.0, a BSD-style licence or its original licence; this distribution
   uses the **BSD-style** option. Both binary clauses ask for the text in the
@@ -328,7 +334,7 @@ License choices and combination notes:
   from upstream at the packaged tag.
 - **Graphite2** is granted under four licenses (LGPL-2.1+, MPL-2.0, GPL-2.0+,
   or MIT) by its upstream `LICENSE`; this distribution uses the **MIT** option.
-- **HarfBuzz**'s `COPYING` refers readers to `COPYING` files in subdirectories.
+- **HarfBuzz 15.2.0**'s `COPYING` refers readers to `COPYING` files in subdirectories.
   At the packaged tag, `src/ms-use/COPYING` (MIT, Microsoft Corporation) is the
   licence of the data from which the Universal Shaping Engine and vowel-constraint
   tables compiled into `libharfbuzz-0.dll` are generated, so the package ships it
@@ -403,11 +409,22 @@ game. Both files are listed with the SHA-256 of their exact bytes in assets/rele
 
 ## Launcher screenshots
 
-The PNG files docs/media/launcher-library.png and docs/media/launcher-building.png are presentation
-screenshots of the Nakagawa player from the v0.0.1 release build. The library shows the disc art of Hot Shots
-Tennis: Get a Grip and LocoRoco, and the build screen names Hot Shots Tennis; those games, their art and
-names belong to their publishers and are shown only to identify them. The repository contains no game data
-files, and users need their own copy of a game. Both files are listed with the SHA-256 of their exact bytes in
+The PNG files docs/media/launcher-library-2.png and docs/media/launcher-building-2.png are presentation screenshots of
+the Nakagawa launcher built from the development line toward v0.1.0. The library shows the disc art of Hot Shots
+Tennis: Get a Grip and God of War: Chains of Olympus. Those games, their art and names belong to their publishers, are
+not licensed under this repository's GPL-3.0-or-later declaration and are shown only to identify the games. The build
+screen is the launcher's own test view with sample progress for the project's Breakout demo, and shows no game. The
+repository contains no game data files, and users need their own copy of each game. Both files are listed with the
+SHA-256 of their exact bytes in assets/release_manifest.json.
+
+## Pictures in the first-game guide
+
+The PNG files docs/media/launcher-first-start.png, docs/media/launcher-game-page.png and docs/media/pause-menu.png are
+presentation screenshots of Nakagawa built from the development line toward v0.1.0. The game page shows the disc art
+of Hot Shots Tennis: Get a Grip, and the pause menu lies over a dimmed match of it. The game, its logo, artwork and
+name belong to its publisher, are not licensed under this repository's GPL-3.0-or-later declaration and are shown only
+to identify the game. The first-start picture shows only the project's own demos. The repository contains no game data
+files, and users need their own copy of the game. Each file is listed with the SHA-256 of its exact bytes in
 assets/release_manifest.json.
 
 ## Presentation screenshots of Hot Shots Tennis
@@ -431,7 +448,7 @@ of its exact bytes in assets/release_manifest.json.
 
 ## Project website share card
 
-The PNG file docs/images/brand/og-card-2.png is the project-authored link-preview image of the project website:
+The PNG file docs/images/brand/og-card-3.png is the project-authored link-preview image of the project website:
 the N1 mark, a short MIPS listing written for the card, and text set in Chakra Petch, Geist and Geist Mono
 (SIL Open Font License 1.1, assets/fonts/ui/chakra-petch/OFL.txt, assets/fonts/ui/geist/OFL.txt and
 assets/fonts/ui/geist-mono/OFL.txt). It shows no game imagery and no game code. It is distributed under GPL-3.0-or-later and

@@ -237,7 +237,7 @@ class TestRouting(unittest.TestCase):
     def test_a_readme_or_docs_image_change_selects_the_readme_image_tests(self) -> None:
         """Failing-before (#3351): README.md and docs/images/ route as documentation only, so a
         remote image added to the README selected no module and contrib-check missed it."""
-        for path in ("README.md", "docs/images/showcase-breakout.gif", "docs/images/brand/og-card-2.png"):
+        for path in ("README.md", "docs/images/showcase-breakout.gif", "docs/images/brand/og-card-3.png"):
             with self.subTest(path=path):
                 self.assertIn("tools.test_readme_images", contrib_check.python_test_modules([path]))
         # The match has edges: tools/README.md, other docs and a sibling directory do not select it.
@@ -2030,50 +2030,68 @@ class TestGateStatusVocabulary(unittest.TestCase):
             self.assertEqual(contrib_check.docs_gate([page]).status, contrib_check.PASS)
         run.assert_called_once()
 
-    def test_markdown_uses_the_hosted_pin_offline(self) -> None:
+    def _markdownlint(self, root: Path, version: object) -> Path:
+        folder: Path = root / contrib_check.MARKDOWNLINT_FOLDER
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "package.json").write_text(
+            json.dumps({"dependencies": {"markdownlint-cli2": version}}), encoding="utf-8")
+        return folder / "node_modules" / "markdownlint-cli2" / "markdownlint-cli2-bin.mjs"
+
+    def test_markdown_runs_the_installed_copy_of_the_version_hosted_ci_installs(self) -> None:
+        """Failing-before (#5979): the gate read an npx line in ci.yml, which fetched the packages
+        below markdownlint-cli2 without a hash."""
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(contrib_check, "ROOT", Path(tmp)), \
-                mock.patch.object(contrib_check, "find_tool", return_value="npx"), \
+                mock.patch.object(contrib_check, "find_tool", side_effect=lambda name: name) as find, \
                 mock.patch.object(contrib_check.subprocess, "run") as run:
-            workflow = Path(tmp) / ".github/workflows/ci.yml"
-            workflow.parent.mkdir(parents=True)
-            for version in ("1.2.3", "4.5.6"):
-                package = f"markdownlint-cli2@{version}"
-                workflow.write_text(f"        run: npx --yes {package}\n", encoding="utf-8")
-                run.return_value = _Completed(0, f"markdownlint-cli2 v{version} (markdownlint v1.0.0)\n")
+            script = self._markdownlint(Path(tmp), "1.2.3")
+            run.return_value = _Completed(0, "markdownlint-cli2 v1.2.3 (markdownlint v1.0.0)\n")
+            # The development container has the program on PATH; an installed folder goes first.
+            for command in (["markdownlint-cli2"], ["node", str(script)]):
                 gate = contrib_check.markdown_gate(["docs/a.md", "tools/b.py", "page.mdx"])
-                self.assertEqual(run.call_args.args[0], [
-                    "npx", "--offline", "--no-install", package, "--no-globs", "docs/a.md", "page.mdx",
-                ])
+                self.assertEqual(run.call_args.args[0], [*command, "--no-globs", "docs/a.md", "page.mdx"])
                 self.assertEqual(gate.status, contrib_check.PASS, gate.detail)
+                script.parent.mkdir(parents=True, exist_ok=True)
+                script.write_text("", encoding="utf-8")
 
-            # A different executable on PATH can still return zero. Check the lint run itself.
-            for banner in ("", "markdownlint-cli2 v4.5.60 (markdownlint v1.0.0)\n"):
+            # Another version still returns zero. Check the lint run itself.
+            for banner in ("", "markdownlint-cli2 v1.2.30 (markdownlint v1.0.0)\n"):
                 run.return_value = _Completed(0, banner)
                 gate = contrib_check.markdown_gate(["docs/a.md"])
                 self.assertEqual(gate.status, contrib_check.FAIL)
-                self.assertIn("4.5.6", gate.detail)
-            run.return_value = _Completed(1, stderr="ENOTCACHED")
+                self.assertIn("expected markdownlint-cli2 v1.2.3", gate.detail)
+                self.assertIn("run npm ci --prefix .github/markdownlint", gate.detail)
+            # A finding is not a wrong version.
+            run.return_value = _Completed(1, "markdownlint-cli2 v1.2.3 (markdownlint v1.0.0)\n", "a.md:1 MD001")
             gate = contrib_check.markdown_gate(["docs/a.md"])
             self.assertEqual(gate.status, contrib_check.FAIL)
-            self.assertIn("markdownlint-cli2@4.5.6", gate.detail)
-            self.assertIn("ENOTCACHED", gate.detail)
+            self.assertNotIn("npm ci", gate.detail)
 
-    def test_markdown_refuses_a_missing_or_ambiguous_pin(self) -> None:
+            # Nothing installed: the gate says how, and fetches nothing.
+            script.unlink()
+            run.reset_mock()
+            find.side_effect = lambda name: name if name == "node" else None
+            gate = contrib_check.markdown_gate(["docs/a.md"])
+            self.assertEqual(gate.status, contrib_check.FAIL)
+            self.assertIn("run npm ci --prefix .github/markdownlint", gate.detail)
+            run.assert_not_called()
+
+    def test_markdown_refuses_a_missing_or_inexact_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(contrib_check, "ROOT", Path(tmp)), \
-                mock.patch.object(contrib_check, "find_tool", return_value="npx"), \
+                mock.patch.object(contrib_check, "find_tool", side_effect=lambda name: name), \
                 mock.patch.object(contrib_check, "_run") as run:
-            workflow = Path(tmp) / ".github/workflows/ci.yml"
-            workflow.parent.mkdir(parents=True)
-            for body in (None, "  run: npx --yes markdownlint-cli2@latest\n",
-                         "  run: npx --yes markdownlint-cli2@1.2.3\n" * 2):
-                if body is not None:
-                    workflow.write_text(body, encoding="utf-8")
-                gate = contrib_check.markdown_gate(["docs/a.md"])
-                self.assertEqual(gate.status, contrib_check.FAIL)
-                self.assertIn("ci.yml", gate.detail)
-                run.assert_not_called()
+            package = Path(tmp) / contrib_check.MARKDOWNLINT_FOLDER / "package.json"
+            for version in (None, "latest", "^1.2.3", "1.2", 1, "text", "[]"):
+                with self.subTest(version=version):
+                    if version is not None:
+                        self._markdownlint(Path(tmp), version)
+                    if version in ("text", "[]"):
+                        package.write_text(str(version), encoding="utf-8")
+                    gate = contrib_check.markdown_gate(["docs/a.md"])
+                    self.assertEqual(gate.status, contrib_check.FAIL)
+                    self.assertIn("package.json", gate.detail)
+            run.assert_not_called()
 
     def test_a_runtime_change_runs_the_core_purity_gate(self) -> None:
         gate = contrib_check.purity_gate(["src/rt/hle.c"])
@@ -2829,12 +2847,17 @@ class TestInterruptStopsTheStep(unittest.TestCase):
     DRIVER = """
         import _thread
         import pathlib
+        import signal
         import sys
         import threading
         import time
 
         sys.path.insert(0, sys.argv[1])
         import contrib_check
+
+        # A shell can start its background jobs (CI's quick test lanes) with SIGINT ignored, and
+        # their children inherit that. A gate started from a terminal has the default handler.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
 
         root = pathlib.Path(sys.argv[2])
         contrib_check.ROOT = root
@@ -3213,10 +3236,11 @@ class TestUnitGateScalesWithSelectedWork(unittest.TestCase):
         ``MODULE.CLASS`` weights.  Failing before: the gate looked up a module-level weight, found
         none and used the 0.5 s default, so the module's limit fell from 6 times its measured
         seconds to the 1800 s floor, and the lane planner packed it as a 0.5 s module."""
-        data = contrib_check.ci_test_shards.load_weight_data()
-        self.assertIn("test_production_smoke", data.split)
-        measured = sum(seconds for unit, seconds in data.weights.items()
-                       if unit.startswith("test_production_smoke."))
+        data = contrib_check.ci_test_shards.parse_weight_data({
+            "default_seconds": 0.5, "separate": [], "split": ["test_production_smoke"],
+            "weights": {"test_production_smoke.TestA": 300.0, "test_production_smoke.TestB": 200.0},
+        })
+        measured = 500.0
         self.assertGreater(6 * measured, contrib_check.UNIT_MIN_TIMEOUT)
         module = "tools.test_production_smoke"
         self.assertAlmostEqual(contrib_check._module_weight(module, data), measured, places=2)
@@ -3860,6 +3884,16 @@ class TestStrictCompileUnavailableInputs(unittest.TestCase):
                 )
                 self.assertEqual(gate.status, contrib_check.SKIP)
                 self.assertIn("PSPSDK", gate.detail)
+                self.assertIn(header, gate.detail)
+
+    def test_only_the_sdl_2_header_of_a_psp_program_is_a_skip(self) -> None:
+        source = "tests/fixtures/homebrew_corpus/sdl-rect/main.c"
+        for header, status in (("SDL.h", contrib_check.SKIP), ("SDL.hpp", contrib_check.FAIL),
+                               ("SDL_rect.h", contrib_check.FAIL), ("sdl.h", contrib_check.FAIL)):
+            with self.subTest(header=header):
+                gate = self._gate_for_output(source, f"{source}:8:10: fatal error: {header}: "
+                                                     "No such file or directory\ncompilation terminated.")
+                self.assertEqual(gate.status, status)
                 self.assertIn(header, gate.detail)
 
     def test_a_missing_project_psp_header_still_fails(self) -> None:
