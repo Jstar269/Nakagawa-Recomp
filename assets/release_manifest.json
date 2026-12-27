@@ -1363,6 +1363,23 @@
       "comment": "Player UI font from google/fonts 45e3d5269e4a17d823f6d84470bc084dc5ae46f6 under the SIL Open Font License 1.1; origin and instancing recorded in docs/provenance/FONT_ORIGINS.md section 8."
     },
     {
+      "id": "ui-font-notosanskr-regular",
+      "name": "UI font: Noto Sans KR Regular (400)",
+      "type": "asset",
+      "relationship": "CONTAINS",
+      "presence": "required",
+      "source_path": "assets/fonts/ui/noto-sans-kr/NotoSansKR-Regular.otf",
+      "license": "OFL-1.1",
+      "notice_path": "assets/fonts/ui/noto-sans-kr/OFL.txt",
+      "disposition": "approved_binary",
+      "public_scope_included": true,
+      "optional": false,
+      "hashes": {
+        "sha256": "69975a0ac8472717870aefeab0a4d52739308d90856b9955313b2ad5e0148d68"
+      },
+      "comment": "Player UI font from notofonts/noto-cjk Sans2.004 (523d033d6cb47f4a80c58a35753646f5c3608a78), Sans/SubsetOTF/KR/NotoSansKR-Regular.otf, byte-identical, under the SIL Open Font License 1.1; origin recorded in docs/provenance/FONT_ORIGINS.md section 8."
+    },
+    {
       "id": "stb-license",
       "name": "stb licence text (MIT or Unlicense)",
       "type": "documentation",
