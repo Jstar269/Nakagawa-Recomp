@@ -180,10 +180,21 @@ class CensusOverSyntheticImages(unittest.TestCase):
         self.assertEqual([m["reason"] for m in rec["missing"]], [census.REASON_OTHER])
         self.assertEqual(rec["reasons"], {census.REASON_OTHER: 1})
 
-    def test_a_guest_module_keeps_stubs_outside_its_named_sections_as_runtime_misses(self):
+    def test_a_guest_modules_stubs_outside_its_named_sections_get_their_bodies(self):
+        # By its import table (#6071). Codegen dropped them before, and each was a runtime miss.
         rec = self._census(self.data, name="guest.prx")
         self.assertEqual(rec["missing"], [])
-        self.assertEqual(sorted(m["addr"] for m in rec["runtime_missing"]), sorted(self.stubs))
+        self.assertEqual(rec["runtime_missing"], [])
+
+    def test_a_stub_the_module_rule_drops_is_a_runtime_miss(self):
+        with mock.patch.object(
+                analyze, "import_stub_placement",
+                side_effect=lambda _elf, stubs, _ranges: ([], [], [(a, "why") for a in stubs])):
+            rec = self._census(self.data, name="guest.prx")
+        self.assertEqual(rec["missing"], [])
+        self.assertEqual({(m["addr"], m["detail"]) for m in rec["runtime_missing"]},
+                         {(a, "why") for a in self.stubs})
+        self.assertEqual(census.check_failures([rec]), [rec])
 
 
 def _point_variable_table_at_modinfo(blob):
