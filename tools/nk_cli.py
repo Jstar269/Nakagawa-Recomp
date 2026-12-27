@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, replace as _dataclass_replace
 import contextlib
 import copy
 import errno
@@ -80,6 +80,7 @@ from nk_core.title_registry import get_default_registry  # noqa: E402
 from nk_core.launcher import psp_boot_path as _psp_boot_path  # noqa: E402
 from nk_core import decrypt_tool  # noqa: E402
 from nk_core import disc_expand_tool  # noqa: E402
+from nk_core import n3ds_export  # noqa: E402
 from nk_core import disc_verify  # noqa: E402
 from nk_core.library import (  # noqa: E402
     MAX_LIBRARY_GAMES,
@@ -1878,6 +1879,11 @@ _ELF_MACHINE_AARCH64 = 183
 _ELF_TYPE_SHARED = 3
 
 
+#: build-package --target n3ds: Build for 3DS (Experimental, #4000), which writes a folder for the
+#: SD card (nk_core/n3ds_export.py) and leaves the PC's own package as it is.
+N3DS_TARGET = "n3ds"
+
+
 def _package_target(args: argparse.Namespace) -> str:
     """The system a build-package run builds for: --target, else the planner's default."""
     from title_codegen_plan import default_package_target
@@ -1920,6 +1926,19 @@ def _refuse_android_export_variants(args: argparse.Namespace) -> None:
             "ANDROID_EXPORT_STOCK_ONLY: a build for Android makes the stock package only. "
             "The Android app imports no enhanced or Ace package; build without "
             "--enhancement-package, --experimental-60hz, --code-hook-package and --ace-cull."
+        )
+
+
+def _refuse_n3ds_export_variants(args: argparse.Namespace) -> None:
+    """A 3DS build is the game as it is: no enhancement has been fitted to the console."""
+    if (getattr(args, "enhancement_package", None) is not None or
+            getattr(args, "experimental_60hz", False) or
+            getattr(args, "code_hook_package", None) is not None or
+            getattr(args, "ace_cull", False)):
+        raise n3ds_export.N3dsExportError(
+            "N3DS_EXPORT_STOCK_ONLY",
+            "a build for 3DS makes the unchanged game only; build without "
+            "--enhancement-package, --experimental-60hz, --code-hook-package and --ace-cull.",
         )
 
 
@@ -3782,6 +3801,7 @@ class _PackageBuild:
     stage_observer: Any
     reporter: Any
     actual_hash: Any = None
+    n3ds_toolchain: Any = None
     aot_stage_dir: Any = None
     build_dir: Any = None
     build_environment: Any = None
@@ -3801,7 +3821,6 @@ class _PackageBuild:
     expected_hash: Any = None
     identity_path: Any = None
     iso_path: Any = None
-    log_command: Any = None
     manifest: Any = None
     manifest_cache_path: Any = None
     manifest_selected: Any = None
@@ -4321,20 +4340,96 @@ def _package_cache_check(st):
     st.target_valid = target_valid
 
 
+def _package_planner_command(st: Any, output_dir: Path) -> list[str]:
+    """The planner call that generates (and, for a package, compiles) this game's code."""
+    args = st.args
+    planner = [
+        sys.executable,
+        str(ROOT / "tools" / "title_codegen_plan.py"),
+        str(st.manifest_cache_path),
+        "--package",
+        "--game-elf",
+        str(st.elf_path),
+        "--output-dir",
+        str(output_dir),
+        "--title-input-identity-file",
+        str(st.identity_path),
+        "--public-safe",
+    ]
+    package_target = getattr(args, "target", None)
+    # A 3DS build shares the PC's generated C; the planner knows no such target.
+    if package_target is not None and package_target != N3DS_TARGET:
+        planner.extend(("--target", package_target))
+    if _linux_host() and _package_target(args) == "host":
+        planner.append(_PLANNER_LIBRARY_CHECK_FLAG)
+    if st.module_dir is not None:
+        planner.extend(("--module-dir", str(st.module_dir)))
+    if st.cached_header is not None:
+        planner.extend(("--psp-header", str(st.cached_header)))
+    planner.extend(_planner_package_args(st.enhancement_package_path, st.code_hook_package_path,
+                                         st.entry.get("prepared_root") or ""))
+    planner.extend(_planner_python_args())
+    return planner
+
+
+def _log_build_command(reporter: Any, command: list[str]) -> None:
+    if os.name == "nt":
+        cmd_line = "COMMAND: " + subprocess.list2cmdline(command)
+    else:
+        import shlex
+        cmd_line = "COMMAND: " + shlex.join(command)
+    reporter.log_output(cmd_line + "\n", sys.stdout)
+
+
+def _generate_aot_stage(st: Any, stage_dir: Path, build_environment: dict[str, str]) -> int:
+    """Generate the game's C into ``stage_dir``; a failure is reported and its status returned."""
+    reporter, stage_observer = st.reporter, st.stage_observer
+    reporter.report("compile", "START", "Translating the game's code")
+    if stage_observer is not None:
+        stage_observer("codegen", "START", 0)
+    stage_command = _package_planner_command(st, stage_dir) + ["--aot-stage"]
+    _log_build_command(reporter, stage_command)
+    stage_started = time.perf_counter()
+    staged = subprocess.run(
+        stage_command,
+        cwd=ROOT,
+        env=build_environment,
+        capture_output=True,
+        text=True,
+        errors="replace",  # Make and binutils do not write UTF-8
+        check=False,
+    )
+    stage_ms = int((time.perf_counter() - stage_started) * 1000)
+    if staged.stdout:
+        reporter.log_output(staged.stdout, sys.stdout)
+    if staged.stderr:
+        reporter.log_output(staged.stderr, sys.stderr)
+    if staged.returncode != 0:
+        if stage_observer is not None:
+            stage_observer("codegen", "FAIL", stage_ms)
+        _report_planner_library_refusal(staged.stderr or "", reporter)
+        reporter.report(
+            "compile", "FAIL",
+            _package_build_failure_message(
+                staged.stderr + staged.stdout,
+                staged.returncode,
+                reporter.log_file,
+            ),
+        )
+        reporter.close()
+        return staged.returncode
+    if stage_observer is not None:
+        stage_observer("codegen", "PASS", stage_ms)
+    return 0
+
+
 def _package_codegen(st):
     """Plan the build command and, for a codegen stage, generate the AOT code."""
-    (args, cached_header, decision, elf_path, enhancement_package_path, entry, entry_package, entry_root, identity_path, manifest_cache_path, module_dir, reporter, stage_observer, target_dir, target_valid) = (
+    (args, decision, entry_package, entry_root, reporter, stage_observer, target_dir, target_valid) = (
         st.args,
-        st.cached_header,
         st.decision,
-        st.elf_path,
-        st.enhancement_package_path,
-        st.entry,
         st.entry_package,
         st.entry_root,
-        st.identity_path,
-        st.manifest_cache_path,
-        st.module_dir,
         st.reporter,
         st.stage_observer,
         st.target_dir,
@@ -4358,49 +4453,13 @@ def _package_codegen(st):
         if _is_link(build_dir):
             raise PackageBuildError("Package build staging directory is a symlink; refusing to replace it.")
         shutil.rmtree(build_dir)
-    def planner_command(output_dir: Path) -> list[str]:
-        planner = [
-            sys.executable,
-            str(ROOT / "tools" / "title_codegen_plan.py"),
-            str(manifest_cache_path),
-            "--package",
-            "--game-elf",
-            str(elf_path),
-            "--output-dir",
-            str(output_dir),
-            "--title-input-identity-file",
-            str(identity_path),
-            "--public-safe",
-        ]
-        package_target = getattr(args, "target", None)
-        if package_target is not None:
-            planner.extend(("--target", package_target))
-        if _linux_host() and _package_target(args) == "host":
-            planner.append(_PLANNER_LIBRARY_CHECK_FLAG)
-        if module_dir is not None:
-            planner.extend(("--module-dir", str(module_dir)))
-        if cached_header is not None:
-            planner.extend(("--psp-header", str(cached_header)))
-        planner.extend(_planner_package_args(enhancement_package_path, st.code_hook_package_path,
-                                             entry.get("prepared_root") or ""))
-        planner.extend(_planner_python_args())
-        return planner
-
-    def log_command(planner: list[str]) -> None:
-        if os.name == "nt":
-            cmd_line = "COMMAND: " + subprocess.list2cmdline(planner)
-        else:
-            import shlex
-            cmd_line = "COMMAND: " + shlex.join(planner)
-        reporter.log_output(cmd_line + "\n", sys.stdout)
-
     build_environment = _runtime_build_environment(
         instruction_trace=bool(getattr(args, "instruction_trace", False))
     )
     speed = getattr(args, "build_speed", None) or _BUILD_SPEED_DEFAULT
     build_environment[_BUILD_SPEED_ENV] = speed
     reporter.log(build_speed_log_line(speed, build_environment.get(_PACKAGE_JOBS_ENV)))
-    command = planner_command(build_dir)
+    command = _package_planner_command(st, build_dir)
     if reuse_source is not None:
         command.extend(("--reuse-aot-from", str(reuse_source)))
     if native_only:
@@ -4416,61 +4475,26 @@ def _package_codegen(st):
         # The codegen stage: the generation phase alone, through the same planner,
         # inputs and environment as the package build below. The package build then
         # compiles this output only if it passes the native-only reuse checks.
-        reporter.report("compile", "START", "Translating the game's code")
-        if stage_observer is not None:
-            stage_observer("codegen", "START", 0)
-        stage_command = planner_command(Path(aot_stage_dir)) + ["--aot-stage"]
-        log_command(stage_command)
-        stage_started = time.perf_counter()
-        staged = subprocess.run(
-            stage_command,
-            cwd=ROOT,
-            env=build_environment,
-            capture_output=True,
-            text=True,
-            errors="replace",  # Make and binutils do not write UTF-8
-            check=False,
-        )
-        stage_ms = int((time.perf_counter() - stage_started) * 1000)
-        if staged.stdout:
-            reporter.log_output(staged.stdout, sys.stdout)
-        if staged.stderr:
-            reporter.log_output(staged.stderr, sys.stderr)
-        if staged.returncode != 0:
-            if stage_observer is not None:
-                stage_observer("codegen", "FAIL", stage_ms)
-            _report_planner_library_refusal(staged.stderr or "", reporter)
-            reporter.report(
-                "compile", "FAIL",
-                _package_build_failure_message(
-                    staged.stderr + staged.stdout,
-                    staged.returncode,
-                    reporter.log_file,
-                ),
-            )
-            reporter.close()
-            return staged.returncode
-        if stage_observer is not None:
-            stage_observer("codegen", "PASS", stage_ms)
+        rc = _generate_aot_stage(st, Path(aot_stage_dir), build_environment)
+        if rc != 0:
+            return rc
         command.extend(("--reuse-aot-stage", str(aot_stage_dir)))
     st.aot_stage_dir = aot_stage_dir
     st.reuse_cache_stage = reuse_cache_stage
     st.build_dir = build_dir
     st.build_environment = build_environment
     st.command = command
-    st.log_command = log_command
     st.native_only = native_only
     st.reuse_source = reuse_source
 
 
 def _package_compile(st):
     """Compile the package."""
-    (aot_stage_dir, args, build_environment, command, log_command, reporter, reuse_source, stage_observer, user_root) = (
+    (aot_stage_dir, args, build_environment, command, reporter, reuse_source, stage_observer, user_root) = (
         st.aot_stage_dir,
         st.args,
         st.build_environment,
         st.command,
-        st.log_command,
         st.reporter,
         st.reuse_source,
         st.stage_observer,
@@ -4479,7 +4503,7 @@ def _package_compile(st):
     reporter.report("compile", "START", "Compiling the translated code")
     if stage_observer is not None:
         stage_observer("compile", "START", 0)
-    log_command(command)
+    _log_build_command(reporter, command)
     compile_started = time.perf_counter()
     with tempfile.TemporaryDirectory(
         prefix="nk-compile-progress-", ignore_cleanup_errors=True
@@ -5141,6 +5165,13 @@ def _build_package(args: argparse.Namespace, stage_observer,
     st.register_local_identity = register_local_identity
     try:
         with contextlib.ExitStack() as stack:
+            if _package_target(args) == N3DS_TARGET:
+                # Asked first: a missing tool is named before the game is unpacked.
+                _refuse_n3ds_export_variants(args)
+                st.n3ds_toolchain = n3ds_export.find_toolchain(
+                    getattr(args, "n3ds_sdl3", None), os.environ, windows=_windows_host())
+                reporter.log(f"N3DS_TOOLCHAIN: {st.n3ds_toolchain.devkitpro}, "
+                             f"SDL3 {st.n3ds_toolchain.sdl3}")
             if _android_export_build(args):
                 _refuse_android_export_variants(args)
                 overrides = _android_export_environment(
@@ -5156,7 +5187,8 @@ def _build_package(args: argparse.Namespace, stage_observer,
         else:
             reporter.report_failure(
                 str(exc),
-                code=exc.code if isinstance(exc, PackageDiskFullError) else None,
+                code=(exc.code if isinstance(
+                    exc, (PackageDiskFullError, n3ds_export.N3dsExportError)) else None),
             )
             stderr_message = str(exc)
         reporter.close()
@@ -5200,8 +5232,194 @@ def _package_code_captures(st: Any, user_root: Path) -> list[Path]:
     return captures
 
 
+def _n3ds_generated_code(st: Any, build_environment: dict[str, str]) -> tuple[int, Path]:
+    """The game's generated C, from the stage cache a PC build of the same game shares."""
+    from title_codegen_plan import _aot_required_outputs, _package_game_name, default_package_target
+
+    cache_key = _current_package_cache_key(
+        st.manifest, st.manifest_cache_path, st.actual_hash, st.module_dir, st.cached_header,
+        st.title_input_identity, target=default_package_target(),
+    )
+    stage_dir = package_cache.aot_stage_root(st.cache_dir, cache_key)
+    _require_package_directory(st.user_root, stage_dir, "Package cache")
+    stage_dir.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    game = _package_game_name(st.manifest, None)
+    if package_cache.evaluate_aot_stage(
+            stage_dir, cache_key, required_paths=_aot_required_outputs(game)).accepted:
+        st.reporter.log("CACHE: generated C reused")
+        return 0, stage_dir
+    with tempfile.TemporaryDirectory(prefix=".n3ds-codegen-", dir=stage_dir.parent) as temporary:
+        generated = Path(temporary) / "stage"
+        rc = _generate_aot_stage(st, generated, build_environment)
+        if rc != 0:
+            return rc, stage_dir
+        kept = _cache_aot_stage(
+            generated, _package_build_output_paths(generated), stage_dir, dict(cache_key),
+            st.title_input_identity, game, planner_accepted=False)
+    if kept is None:
+        raise PackageBuildError("The build did not write every generated-code file.")
+    return 0, kept
+
+
+def _n3ds_plain_name(names: Any, folder: Path) -> Path:
+    """``folder`` by a name that make can read, the same one in every build of this disc.
+
+    The build folder keeps the names in its lists of headers, so a new one would compile all again.
+    """
+    import title_codegen_plan
+    from nk_core import plain_names
+
+    try:
+        named: Path = names.name(folder)
+    except plain_names.PlainNameError as exc:
+        raise title_codegen_plan.PackageRouteError("PACKAGE_UNSUPPORTED_PATH", str(exc)) from exc
+    return named
+
+
+def _n3ds_make_safe_toolchain(toolchain: Any, names: Any) -> Any:
+    """The same tools by folder names that make can carry, or a refusal that names the folder.
+
+    Make reads a space as the end of a name, and would go on without the library.
+    """
+    import title_codegen_plan
+
+    def named(folder: Path, label: str) -> Path:
+        plain: Path = title_codegen_plan._require_make_safe(_n3ds_plain_name(names, folder), label)
+        return plain
+
+    return _dataclass_replace(
+        toolchain, devkitpro=named(toolchain.devkitpro, "The devkitPro folder"),
+        sdl3=named(toolchain.sdl3, "The SDL3 folder"))
+
+
+def _n3ds_export_folder(st: Any, needed: int, places: Collection[str] = ()) -> Path:
+    """The folder the export goes to, if it is a real one and ``needed`` bytes fit beside it.
+
+    ``places`` are the new export's files, once they are known (``n3ds_export.users_own``).
+    """
+    destination = _require_package_directory(
+        st.user_root, n3ds_export.export_root(st.user_root, st.disc_id), "3DS export")
+    needed += n3ds_export.users_own_size(destination, places)
+    free = shutil.disk_usage(st.user_root).free
+    if needed > free:
+        raise PackageDiskFullError(_package_disk_space_message(needed, free))
+    return destination
+
+
+def _n3ds_work_folder(user_root: Path, disc_id: str, names: Any) -> Path:
+    """The disc's 3DS build folder, by a name that make can carry."""
+    import title_codegen_plan
+
+    work: Path = n3ds_export.work_root(user_root, disc_id)
+    _require_package_directory(user_root, work, "3DS build folder")
+    work.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not os.environ.get("NK_BUILD_ROOT"):
+        work = _n3ds_plain_name(names, work)
+    if title_codegen_plan._make_unsafe(work.as_posix()):
+        work = title_codegen_plan._resolve_make_safe_build_root(work) / work.name
+        work.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return work
+
+
+def _run_n3ds_export(st: Any) -> int:
+    """Build for 3DS: generate, compile, check the size, then write the folder for the SD card."""
+    import title_codegen_plan
+    from nk_core import plain_names
+
+    reporter, disc_id = st.reporter, st.disc_id
+    names = plain_names.PlainNames(kept_for=n3ds_export.work_root(st.user_root, disc_id))
+    toolchain = _n3ds_make_safe_toolchain(st.n3ds_toolchain, names)
+    n3ds_export.require_psp_ram(st.iso_path)
+    # Asked before the long build, and again with the finished files.
+    _n3ds_export_folder(st, Path(st.iso_path).stat().st_size)
+    work = _n3ds_work_folder(st.user_root, disc_id, names)
+    manifest = n3ds_export.title_for_disc(st.manifest, st.metadata.disc_id)
+    build_environment = _runtime_build_environment()
+    speed = getattr(st.args, "build_speed", None) or _BUILD_SPEED_DEFAULT
+    build_environment[_BUILD_SPEED_ENV] = speed
+    rc, stage_dir = _n3ds_generated_code(st, build_environment)
+    if rc != 0:
+        return rc
+
+    game = title_codegen_plan._package_game_name(st.manifest, None)
+    generated = work / "generated"
+    n3ds_export.take_generated_code(stage_dir, generated)
+    program = generated / f"{game}_image.bin"
+    # Refuses an image the 3DS start cannot place, before anything is compiled.
+    title_manifest.render_lite_3ds_layout(manifest, program.stat().st_size)
+    title_file = work / "title.json"
+    title_manifest.write_text_if_changed(title_file, title_manifest.canonical_json(manifest) + "\n")
+
+    environment = n3ds_export.child_environment(toolchain, build_environment)
+    make_name = "mingw32-make" if _windows_host() else "make"
+    # The project's own make, looked up before devkitPro's tools go on the child's path.
+    make = shutil.which(make_name, path=build_environment.get("PATH"))
+    if make is None:
+        raise title_codegen_plan.PackageRouteError(
+            "PACKAGE_TOOLCHAIN_MISSING", f"{make_name} is not available on PATH")
+    plan = title_codegen_plan.package_build_plan(
+        cpu_count=os.process_cpu_count(),
+        available_bytes=title_codegen_plan.available_physical_memory(),
+        override=build_environment.get(_PACKAGE_JOBS_ENV),
+        job_bytes=title_codegen_plan.compile_job_bytes(
+            None, title_codegen_plan._largest_generated_unit(generated, game)),
+        speed=speed,
+    )
+    reporter.log(f"JOBS: {plan.jobs} ({plan.reason})")
+    command = n3ds_export.make_command(
+        title_codegen_plan._plain_program(make), toolchain, game=game, work=work,
+        manifest=title_file, python=Path(sys.executable).as_posix(), jobs=plan.jobs,
+        title=n3ds_export.display_title(st.metadata.title, disc_id),
+        inputs=n3ds_export.input_digest(ROOT, toolchain),
+    )
+    reporter.report("compile", "START", "Compiling the game for the 3DS")
+    _log_build_command(reporter, command)
+
+    def compiled(count: int, name: str) -> None:
+        if not reporter.is_json_stdout:
+            print(f"Compiling {count}: {name}")
+
+    rc, output = n3ds_export.build_application(
+        command, root=title_codegen_plan._plain_name(ROOT), environment=environment,
+        log=reporter.log, compiled=compiled)
+    if rc != 0:
+        refusal = n3ds_export.refusal_from_output(output)
+        if refusal is not None:
+            raise refusal
+        raise PackageBuildError(_package_build_failure_message(output, rc, reporter.log_file))
+    reporter.report("compile", "PASS", "The game is compiled for the 3DS")
+
+    reporter.report("package", "START", "Writing the files for the SD card")
+    content = n3ds_export.SdContent(
+        disc_id=disc_id,
+        application=work / "lite-3ds" / game / f"{game}.3dsx",
+        disc_image=Path(st.iso_path),
+        program=program,
+        fonts=work / "project-font",
+        modules=st.module_dir,
+    )
+    destination = _n3ds_export_folder(
+        st, content.size(), [place for _source, place in content.export_files()])
+    size = n3ds_export.write_sd_folder(content, destination, _replace_package_folder,
+                                       lambda line: reporter.log_output(line + "\n", sys.stderr))
+    message = (f"N3DS_EXPORT: {destination / 'sd'} ({size / 1_000_000:.0f} MB): copy the 3ds folder "
+               "in it to the top of your console's SD card")
+    if not reporter.is_json_stdout:
+        print(message)
+    reporter.log(message)
+    reporter.report("package", "PASS", f"Ready for the SD card: {destination / 'sd'}")
+    reporter.close()
+    return 0
+
+
 def _run_package_build_stages(st: Any) -> int:
     """The stages from the cache check on, with the build's codegen arguments in place."""
+    if _package_target(st.args) == N3DS_TARGET:
+        import title_codegen_plan
+        try:
+            return _run_n3ds_export(st)
+        except title_codegen_plan.PackageRouteError as exc:
+            raise PackageBuildError(f"{exc.code}: {exc}") from exc
     rc: int | None = _package_cache_check(st)
     if rc is not None:
         return rc
@@ -8713,14 +8931,16 @@ def main() -> int:
                               "jobs sized to the free memory and the CPUs, at most 8; fastest: "
                               "a job for every logical CPU the free memory allows. "
                               f"{_PACKAGE_JOBS_ENV} overrides the job count")
-    p_build.add_argument("--target", choices=("host", "android"), default=None,
+    p_build.add_argument("--target", choices=("host", "android", N3DS_TARGET), default=None,
                          help="system the package runs on: host, or android for the "
                               "shared library the Android app loads (default: android "
                               "when this runs on Android, else host). Experimental on "
                               "another host: the package is written to "
                               "<user data>/exports/android/<disc id>/, laid out as the "
                               "app's package-import folder, and the PC's own package is "
-                              "left as it is")
+                              "left as it is. n3ds (Experimental) builds the game for a New "
+                              "3DS with your own devkitPro and writes the files for its SD "
+                              "card to <user data>/exports/n3ds/<disc id>/sd/")
     p_build.add_argument("--android-ndk", type=Path, default=None,
                          help="with --target android: the Android NDK folder whose Clang "
                               "compiles the package (default: ANDROID_NDK_HOME, else NDK "
@@ -8728,6 +8948,10 @@ def main() -> int:
     p_build.add_argument("--android-apk", type=Path, default=None,
                          help="with --target android: the arm64 Nakagawa APK installed on the "
                               "device; the package links its libSDL3.so")
+    p_build.add_argument("--n3ds-sdl3", type=Path, default=None,
+                         help="with --target n3ds: the folder of an SDL3 built for the 3DS "
+                              f"(default: {n3ds_export.SDL3_ENV}). devkitPro is found by "
+                              "DEVKITPRO or in its installer's folder")
     p_build.set_defaults(func=cmd_build_package)
 
     p_bringup = subparsers.add_parser(
