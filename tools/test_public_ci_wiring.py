@@ -23,7 +23,7 @@ import textwrap
 import tomllib
 import unittest
 from types import ModuleType
-from typing import ClassVar, NamedTuple, TypeGuard, TypeVar, TypedDict
+from typing import Any, ClassVar, NamedTuple, TypeGuard, TypeVar, TypedDict
 from collections.abc import Callable, Mapping, Sequence
 from unittest import mock
 from xml.etree import ElementTree
@@ -453,6 +453,29 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("SOURCE_DATE_EPOCH", verify_text)
         self.assertNotIn("LOCALAPPDATA:", verify_text)
 
+    def test_windows_installer_starts_the_installed_player(self) -> None:
+        # #5733: --start-disc is what makes verify_installer.py start the installed player, and the
+        # disc must be there first. A renamed path or a dropped option would leave it unstarted.
+        job = _ci_job_blocks()["windows_installer"]
+        disc_name, verify_name = ("Write the synthetic disc for the installed player",
+                                  "Build, verify, and compare the installer")
+        disc = "\n".join(_required(_ci_step(job, disc_name), f"{disc_name!r} is missing"))
+        verify = "\n".join(_required(_ci_step(job, verify_name), f"{verify_name!r} is missing"))
+        self.assertLess(_ci_step_index(job, disc_name), _ci_step_index(job, verify_name))
+        self.assertIn("showcase.py stage-iso --out-dir (Join-Path $env:RUNNER_TEMP 'installed-player-disc')", disc)
+        self.assertIn("if ($LASTEXITCODE -ne 0) { throw", disc)
+        self.assertIn("$startDisc = Join-Path $env:RUNNER_TEMP 'installed-player-disc\\TEST00007.iso'", verify)
+        # The tool's exit code alone would stay 0 if it stopped starting the player, so the step also needs
+        # the last start's name (tools/test_installer.py holds the names) in what the tool printed.
+        self.assertRegex(_uncommented(verify), re.compile(
+            r"""^ +python tools/verify_installer\.py .* --start-disc \$startDisc \| Tee-Object -Variable verified
+ +if \(\$LASTEXITCODE -ne 0\) \{ throw '[^']+' \}
+ +if \(-not \(\$verified -like '\*"refused without SDL3\.dll"\*'\)\) \{ throw '[^']+' \}$""", re.M))
+        for name in (disc_name, verify_name):
+            fields = _step_fields(_named_step("\n".join(job), name))
+            self.assertNotIn("if", fields)
+            self.assertNotIn("continue-on-error", fields)
+
     def test_showcase_guest_build_uses_pspdev_compiler(self) -> None:
         demo = {"id": "synthetic-test", "folder": "ge_scene", "target": "fixture_app"}
         with tempfile.TemporaryDirectory(prefix="showcase_cc_") as tmp:
@@ -506,6 +529,19 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("$(RT_GE_O): src/rt/ge.c", makefile)
         self.assertIn("$(CC) $(GE_CFLAGS)", makefile)
 
+    def test_the_virtual_screen_never_resets_between_two_programs(self) -> None:
+        """Xvfb resets when its last client leaves and refuses one that arrives meanwhile (#6026).
+
+        The GPU steps start several short programs on one screen, so "x11 not available" failed
+        two batches. With -noreset the screen stays as it is.
+        """
+        lines = [line.strip() for path in sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+                 for line in path.read_text(encoding="utf-8").splitlines() if "xvfb-run " in line]
+        self.assertGreaterEqual(len(lines), 12)
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertRegex(line, r'-s "[^"]* -noreset[ "]')
+
     def test_gpu_coherence_selftest_runs_on_lavapipe_in_linux_ci(self) -> None:
         """ge_gpu.c's coherence selftest ran on no hosted job, so a #1481 regression went unseen.
 
@@ -522,7 +558,7 @@ class PublicCiWiringTests(unittest.TestCase):
         text = "\n".join(step)
         self.assertIn("set -euo pipefail", text)
         self.assertIn('export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"', text)
-        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11', text)
+        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11', text)
         # The VRAM viewer identity test (#314) needs the same device and window, so it runs in
         # this step, after the coherence selftest.
         self.assertRegex(text, r"(?m)^\s+make CC=gcc gpu-coherence-selftest vram-view-identity-selftest 2>&1 "
@@ -708,7 +744,7 @@ class PublicCiWiringTests(unittest.TestCase):
         self.assertIn("set -euo pipefail", text)
         # The job's "Select the lavapipe Vulkan ICD" step found the ICD and recorded it.
         self.assertIn('export VK_ICD_FILENAMES="$NK_LAVAPIPE_ICD"', text)
-        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11', text)
+        self.assertIn('xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11', text)
         for target in ("gpu-ace-selftest", "gpu-mips-selftest", "gpu-mips-mutant", "tex-scale-gate-mutant",
                        "gpu-coherence-selftest-movie-mutant"):
             with self.subTest(target=target):
@@ -1620,6 +1656,7 @@ class JobTimeLimitTests(unittest.TestCase):
         "linux_gcc16": 35,
         "linux_arm64": 35,
         "c_coverage": 105,
+        "windows_vulkan": 75,
     }
 
     def test_each_job_holds_its_own_limit(self) -> None:
@@ -2038,7 +2075,7 @@ _NATIVE_SERIAL_GATES = {
     "Run Linux cosimulation mutation corpus":
         "run: python3 tests/fixtures/cosim/mutate.py --build-dir build/cosim --jobs 4",
     "Run Linux GPU snapshot sync selftest":
-        'xvfb-run -a -s "-screen 0 1280x800x24" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest',
+        'xvfb-run -a -s "-screen 0 1280x800x24 -noreset" env SDL_VIDEODRIVER=x11 make CC=gcc -j4 gpu-snapsync-selftest',
     "Run host present pacing selftest (links SDL3)": "run: make CC=gcc gui-present-selftest",
     "Run native player UI regressions headlessly": "run: make CC=gcc player-ui-regressions",
     "Run Linux native player UI tests headlessly":
@@ -3695,7 +3732,10 @@ class PublicExportJobTests(unittest.TestCase):
     )
     MARKDOWN_STEPS = {
         "Set up Node.js": 'node-version: "26.15.1"',
-        "Lint repository Markdown": "run: npx --yes markdownlint-cli2@0.25.0",
+        "Install markdownlint from its lock file":
+            "run: npm ci --prefix .github/markdownlint --ignore-scripts --no-audit --no-fund",
+        "Lint repository Markdown":
+            "run: node .github/markdownlint/node_modules/markdownlint-cli2/markdownlint-cli2-bin.mjs",
     }
     MARKDOWN_CONDITION = "if: ${{ !cancelled() && needs.classify.outputs.run_markdown == 'true' }}"
     # The steps of the former profile_zero_fixture job, in guest_fixtures after its checkout and
@@ -6834,6 +6874,163 @@ class LinuxArm64CanaryWiringTests(unittest.TestCase):
                 self.assertIn(fact, section)
 
 
+class WindowsVulkanWiringTests(unittest.TestCase):
+    """windows_vulkan draws with Vulkan on Windows, on MSYS2's lavapipe, and blocks nothing (#5739)."""
+
+    REGISTER = "Register the lavapipe Vulkan driver and the validation layer"
+    DEVICE = "Check for lavapipe and run the launcher's drawing test on it"
+    SELFTESTS = "Run the graphics selftests on lavapipe"
+    DISPLAY = "Run the display smoke on lavapipe"
+    WINDOW = "Show a built package in a Vulkan window"
+
+    def setUp(self) -> None:
+        self.blocks = _ci_job_blocks()
+        self.block = self.blocks["windows_vulkan"]
+        self.text = "\n".join(self.block)
+
+    def _step_text(self, name: str) -> str:
+        return "\n".join(_required(_ci_step(self.block, name), f"windows_vulkan lost its step {name!r}"))
+
+    def test_is_nightly_hosted_and_read_by_no_gate(self) -> None:
+        self.assertIn("    runs-on: windows-2025", self.text)
+        self.assertIn("    permissions:\n      contents: read\n    needs: [classify]\n", self.text)
+        for event, expected in (("schedule", True), ("workflow_dispatch", True), ("pull_request", False),
+                                ("merge_group", False), ("push", False)):
+            with self.subTest(event=event):
+                context = {"github": {"event_name": event}, "needs": {"classify": {
+                    "result": "success", "outputs": {"allow_substantive": "true", "run_windows": "true"}}}}
+                self.assertEqual(bool(_actions_eval(_job_if(self.block), context)), expected)
+        for name, block in self.blocks.items():
+            if name != "windows_vulkan":
+                self.assertNotIn("windows_vulkan", _uncommented("\n".join(block)), name)
+        self.assertNotIn("windows_vulkan", (ROOT / "tools" / "ci_required.py").read_text(encoding="utf-8"))
+        self.assertNotIn("continue-on-error", self.text)
+
+    def test_installs_the_windows_jobs_packages_with_the_driver_and_the_layer(self) -> None:
+        def packages(job: list[str]) -> set[str]:
+            step = _required(_ci_step(job, "Set up MSYS2 UCRT64"), "no MSYS2 step")
+            return {line.strip().removeprefix("mingw-w64-ucrt-x86_64-") for line in step
+                    if line.strip().startswith("mingw-w64-ucrt-x86_64-")}
+        runtime = self.blocks["windows_runtime"]
+        self.assertEqual(packages(self.block),
+                         (packages(runtime) - {"ccache"}) | {"mesa", "vulkan-validation-layers"})
+        for name in ("Set up Windows CPython 3.15.3", "Pin the Windows Python toolchain (CPython 3.15.3)"):
+            with self.subTest(step=name):
+                self.assertEqual(_uncommented(self._step_text(name)).strip(), _uncommented("\n".join(
+                    _required(_ci_step(runtime, name), f"windows_runtime has no {name!r}"))).strip())
+
+    def test_the_driver_is_registered_where_an_elevated_process_finds_it(self) -> None:
+        # The Vulkan loader ignores these variables in an elevated process, as a hosted runner's is:
+        # a job that relied on one would find no driver.
+        code = _uncommented(self.text)
+        for variable in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_LAYER_PATH", "VK_ADD_DRIVER_FILES"):
+            self.assertNotIn(variable, code)
+        text = self._step_text(self.REGISTER)
+        self.assertIn("driver=/ucrt64/share/vulkan/icd.d/lvp_icd.x86_64.json", text)
+        self.assertIn("reg.exe add 'HKLM\\SOFTWARE\\Khronos\\Vulkan\\Drivers' "
+                      "/v \"$driver\" /t REG_DWORD /d 0 /f", text)
+        self.assertIn("reg.exe add 'HKLM\\SOFTWARE\\Khronos\\Vulkan\\ExplicitLayers' "
+                      "/v \"$layer\" /t REG_DWORD /d 0 /f", text)
+        self.assertLess(text.index("cygpath -w"), text.index("export MSYS2_ARG_CONV_EXCL='*'"))
+        self.assertLess(text.index("export MSYS2_ARG_CONV_EXCL='*'"), text.index("reg.exe add"))
+
+    def test_the_device_check_comes_first_and_every_skip_fails(self) -> None:
+        order = [self.REGISTER, self.DEVICE, self.SELFTESTS, self.DISPLAY, self.WINDOW]
+        indexes = [_ci_step_index(self.block, name) for name in order]
+        self.assertEqual(indexes, sorted(indexes))
+        device = self._step_text(self.DEVICE)
+        self.assertIn("NK_UI_VK_REQUIRE=1 mingw32-make", device)
+        self.assertIn("""grep -E '^nk_ui_vk: device "llvmpipe .*", validation layer on$'""", device)
+        selftests = self._step_text(self.SELFTESTS)
+        self.assertEqual(selftests.count("NK_UI_VK_REQUIRE=1 mingw32-make"), 2)
+        self.assertIn("if grep '^SKIP ' \"$log\"; then", selftests)
+        for name in order:
+            self.assertNotIn("        if:", self._step_text(name), name)
+            self.assertIn("          set -euo pipefail", self._step_text(name), name)
+
+    def test_each_step_fails_on_a_skip_make_calls_green(self) -> None:
+        # Each step's own script, with make replaced by the log it would print: make ends with 0 on a skip,
+        # so only the step's check can fail it.
+        bash, reason = _step_bash()
+        if bash is None:
+            self.skipTest(reason)
+        device = 'nk_ui_vk: device "llvmpipe (LLVM 21.1, 256 bits)", validation layer on\n'
+        smoke = ("DISPLAY_SMOKE_VRAMDUMP status=PASS png_pixels=IDENTICAL pipeline_cache_exit=PASS\n",
+                 "DISPLAY_SMOKE_CHEATS-WINDOWED status=PASS frames=6 gdi=PASS vulkan=PASS\n",
+                 "DISPLAY_SMOKE_DISPLAY_REFUSAL status=PASS reads=8 exit=2\n")
+        no_lavapipe = "the drawing test did not run on lavapipe with the validation layer"
+        cases = (
+            (self.DEVICE, device, ""),
+            (self.DEVICE, "SKIP nk-ui-vk-selftest (no Vulkan device)\n", no_lavapipe),
+            (self.DEVICE, device.replace("llvmpipe", "Another GPU"), no_lavapipe),
+            (self.DEVICE, device.replace("layer on", "layer off"), no_lavapipe),
+            (self.SELFTESTS, "PASS fsr1-selftest\n", ""),
+            (self.SELFTESTS, "PASS fsr1-selftest\nSKIP fsr3-pass-selftest (exit 77)\n",
+             "a graphics selftest skipped on lavapipe"),
+            (self.DISPLAY, "".join(smoke), ""),
+            *((self.DISPLAY, "".join(line for line in smoke if line != missing),
+               f"no line '{missing.split(' ', 1)[0]} ") for missing in smoke),
+        )
+        stubs = ('mingw32-make() { cat "$NK_TEST_MAKE_LOG"; }\n'
+                 'cygpath() { printf "%s\\n" "$2"; }\n'
+                 "pwsh() { :; }\n")
+        for name, log, message in cases:
+            with self.subTest(step=name, log=log), tempfile.TemporaryDirectory(prefix="windows vulkan ") as tmp:
+                make_log = Path(tmp) / "make.log"
+                make_log.write_text(log, encoding="utf-8", newline="\n")
+                script = stubs + _step_script(_named_step(self.text, name))
+                done = subprocess.run(
+                    [bash, "--noprofile", "--norc", "-e", "-c", script], capture_output=True, text=True, timeout=60,
+                    env={**os.environ, "RUNNER_TEMP": _bash_path(tmp), "NK_TEST_MAKE_LOG": _bash_path(make_log)})
+                self.assertEqual(done.returncode, 1 if message else 0, done.stdout + done.stderr)
+                self.assertIn(message, done.stderr)
+
+    def test_runs_every_selftest_that_honours_the_device_switch(self) -> None:
+        # Failing when a new graphics selftest takes NK_UI_VK_REQUIRE and this job does not run it.
+        makefiles = "".join((ROOT / "mk" / name).read_text(encoding="utf-8")
+                            for name in ("native_ui_tests.mk", "selftests.mk"))
+        targets = set(re.findall(r'echo "FAIL ([a-z0-9-]+) \([^"]*NK_UI_VK_REQUIRE=1', makefiles))
+        self.assertEqual(len(targets), 7, targets)
+        ran = self._step_text(self.DEVICE) + self._step_text(self.SELFTESTS)
+        for target in sorted(targets):
+            with self.subTest(target=target):
+                self.assertRegex(ran, rf"(?<![\w-]){target}(?![\w-])")
+
+    def test_the_display_smoke_needs_the_three_parts_that_draw_with_vulkan(self) -> None:
+        text = self._step_text(self.DISPLAY)
+        patterns = re.findall(r"^ +'(DISPLAY_SMOKE_[^']+)'", text, re.M)
+        self.assertEqual(len(patterns), 3)
+        passes = ("DISPLAY_SMOKE_VRAMDUMP status=PASS bounded_sidecars=1..8 first_present_vblank=1 "
+                  "present_bytes=IDENTICAL png_pixels=IDENTICAL pipeline_cache_exit=PASS",
+                  "DISPLAY_SMOKE_CHEATS-WINDOWED status=PASS frames=6 gdi=PASS vulkan=PASS",
+                  "DISPLAY_SMOKE_DISPLAY_REFUSAL status=PASS reads=8 exit=2 event=display-unsupported guest_started=0")
+        skips = (passes[0].replace("exit=PASS", "exit=SKIP"),
+                 passes[1].replace("vulkan=PASS", "vulkan=NOT_RUN(no_vulkan_device_or_window)"),
+                 "DISPLAY_SMOKE_DISPLAY_REFUSAL status=NOT_RUN reason=no_vulkan_device_or_window exit=0")
+        for pattern, passed, skipped in zip(patterns, passes, skips, strict=True):
+            with self.subTest(pattern=pattern):
+                self.assertRegex(passed, "^" + pattern)
+                self.assertNotRegex(skipped, "^" + pattern)
+
+    def test_the_shown_window_must_be_the_vulkan_one(self) -> None:
+        text = self._step_text(self.WINDOW)
+        test = re.search(r"test_player_package_route\.TestPlayerPackageRoute\.(\w+)", text)
+        self.assertIn('          NK_REQUIRE_VULKAN_WINDOW: "1"', text)
+        self.assertIn("grep -qx 'OK'", text)
+        source = (ROOT / "tools" / "test_player_package_route.py").read_text(encoding="utf-8")
+        body = source.split(f"    def {_matched(test).group(1)}(self)", 1)[1].split("\n    def ", 1)[0]
+        self.assertIn('os.environ.get("NK_REQUIRE_VULKAN_WINDOW") == "1"', body)
+        self.assertIn('"BOOT_EVENT phase=window_ready backend=vulkan"', body)
+
+    def test_docs_describe_the_job(self) -> None:
+        section = _markdown_section((ROOT / "docs" / "CI.md").read_text(encoding="utf-8"),
+                                    "### Windows drawing on lavapipe")
+        for fact in ("`windows_vulkan`", "`mingw-w64-ucrt-x86_64-mesa`", "`VK_DRIVER_FILES`", "elevated",
+                     "`NK_REQUIRE_VULKAN_WINDOW=1`", "Not required", "#5739"):
+            with self.subTest(fact=fact):
+                self.assertIn(fact, section)
+
+
 class MergeQueueTriggerWiringTests(unittest.TestCase):
     """``merge_group`` is additive: it adds a trigger and changes no existing event's behaviour."""
 
@@ -7035,8 +7232,9 @@ class CiRunHarness(unittest.TestCase):
     HEAVY = frozenset({"python_tools", "native_tools", "linux_gcc16", "linux_arm64", "android_build",
                        "windows_runtime", "windows_installer", "coverage_upload", "guest_fixtures"})
     #: Routed like a heavy job, but only on the nightly schedule and a manual run, so it never holds
-    #: back a pull request's or a landing batch's verdict (c_coverage, docs/CI.md "Coverage").
-    NIGHTLY = frozenset({"c_coverage"})
+    #: back a pull request's or a landing batch's verdict (c_coverage, docs/CI.md "Coverage";
+    #: windows_vulkan, "Windows drawing on lavapipe").
+    NIGHTLY = frozenset({"c_coverage", "windows_vulkan"})
     NIGHTLY_EVENTS = frozenset({"schedule", "workflow_dispatch"})
     LIGHT = QUICK | LIGHT_ONLY
     FULL = QUICK | FULL_ONLY
@@ -7794,6 +7992,74 @@ class MergeQueueDependencyReviewWiringTests(unittest.TestCase):
         noted = re.search(r"# The pinned (v\S+) reads both refs from the merge_group payload", self.text)
         assert pinned is not None and noted is not None
         self.assertEqual(noted.group(1), pinned.group(1))
+
+
+class MarkdownlintByHashTests(unittest.TestCase):
+    """#5979: what markdownlint is made of comes by hash, and its version stands in one place."""
+
+    FOLDER = ".github/markdownlint"
+
+    def _json(self, name: str) -> dict[str, Any]:
+        loaded: dict[str, Any] = json.loads((ROOT / self.FOLDER / name).read_text(encoding="utf-8"))
+        return loaded
+
+    def test_the_lock_file_holds_a_hash_for_every_package(self) -> None:
+        # npm ci installs a package whose entry has no hash, so npm itself does not check this.
+        package, lock = self._json("package.json"), self._json("package-lock.json")
+        self.assertEqual(lock["lockfileVersion"], 3)
+        entries = dict(lock["packages"])
+        root = entries.pop("")
+        self.assertEqual(list(package["dependencies"]), ["markdownlint-cli2"])
+        self.assertEqual(root["dependencies"], package["dependencies"])
+        self.assertEqual(entries["node_modules/markdownlint-cli2"]["version"],
+                         package["dependencies"]["markdownlint-cli2"])
+        self.assertGreater(len(entries), 1)
+        for name, entry in entries.items():
+            with self.subTest(package=name):
+                self.assertRegex(entry.get("integrity", ""), r"\Asha512-[A-Za-z0-9+/]{86}==\Z")
+                called = name.rpartition("node_modules/")[2]
+                # The entry's own package at its own version, and not another one with that one's hash.
+                self.assertEqual(entry.get("resolved"), f"https://registry.npmjs.org/{called}/-/"
+                                                        f"{called.rpartition('/')[2]}-{entry['version']}.tgz")
+                self.assertNotIn("name", entry)
+                self.assertNotIn("link", entry)
+
+    def test_the_folder_holds_these_two_files_only(self) -> None:
+        # npm would take an npm-shrinkwrap.json in place of the lock file, and settings from an .npmrc.
+        if not (ROOT / ".git").exists():
+            self.skipTest("SKIP: needs this checkout's Git index")
+        tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z", "--", self.FOLDER],
+                                 check=True, capture_output=True, text=True).stdout.split("\0")
+        self.assertEqual(tracked, [f"{self.FOLDER}/package-lock.json", f"{self.FOLDER}/package.json", ""])
+
+    def test_ci_and_the_container_install_from_the_lock_file_only(self) -> None:
+        dockerfile = (ROOT / ".devcontainer" / "Dockerfile").read_text(encoding="utf-8")
+        texts = {path.name: path.read_text(encoding="utf-8")
+                 for path in sorted((ROOT / ".github" / "workflows").glob("*.yml"))}
+        texts["Dockerfile"] = dockerfile
+        fetches = {name: re.findall(r"^[^#\n]*?\b((?:npm|npx|yarn|pnpm|corepack) [\w-].*)$", text, re.MULTILINE)
+                   for name, text in texts.items()}
+        self.assertEqual({name: found for name, found in fetches.items() if found}, {
+            "ci.yml": [f"npm ci --prefix {self.FOLDER} --ignore-scripts --no-audit --no-fund"],
+            "Dockerfile": ["npm ci --prefix /opt/markdownlint --ignore-scripts --no-audit --no-fund"],
+        })
+        self.assertIn(f"COPY {self.FOLDER}/package.json {self.FOLDER}/package-lock.json /opt/markdownlint/\n",
+                      dockerfile)
+
+    def test_a_change_of_either_file_needs_approval_and_runs_the_lint(self) -> None:
+        for name in ("package.json", "package-lock.json"):
+            with self.subTest(file=name):
+                path = f"{self.FOLDER}/{name}"
+                self.assertIn(path, ci_trust_verdict.protected_paths({}, {path: "x"}, []))
+                self.assertEqual(ci_paths.classify([f"{self.FOLDER}/{name}"])["run_markdown"], "true")
+
+    def test_the_version_stands_in_package_json_only(self) -> None:
+        pages = [ROOT / ".devcontainer" / "Dockerfile", ROOT / "Makefile", *ROOT.glob("*.md"),
+                 *(ROOT / ".github").rglob("*.yml"), *(ROOT / ".github").glob("*.md"),
+                 *(ROOT / "docs").glob("*.md"), *(ROOT / "mk").glob("*.mk"), *(ROOT / "tools").glob("*.py")]
+        second = [path.relative_to(ROOT).as_posix() for path in pages
+                  if re.search(r"markdownlint(?:-cli2)?@v?[0-9]", path.read_text(encoding="utf-8"))]
+        self.assertEqual(second, [], f"the version belongs in {self.FOLDER}/package.json alone")
 
 
 class ThirdPartyActionPinTests(unittest.TestCase):

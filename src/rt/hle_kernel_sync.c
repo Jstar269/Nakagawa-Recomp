@@ -2138,19 +2138,13 @@ static uint32_t h_LockLwMutex(CpuState *s) {
     return h_lwmutex_lock_common(s, 0);
 }
 
-/* The callback-capable wait is unmeasured until the callback wait probe has
- * measured it. Keep a distinct registered owner so the measured blocking
- * lock cells cannot implicitly graduate the CB import. PPSSPP-derived, not
- * PSP-measured: hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
- * Core/HLE/sceKernelMutex.cpp, sceKernelLockLwMutexCB waits with callback
- * processing on; logged once per run. */
-static int s_lock_lwmutex_cb_noted;
+/* Keep a distinct registered owner so the measured blocking lock cells cannot
+ * implicitly graduate the CB import. Waiting with callback processing on is
+ * derived from PPSSPP (hrydgard/ppsspp 3bc60270eae3069f13dfbfdb7292a7e1375de6f6,
+ * Core/HLE/sceKernelMutex.cpp, sceKernelLockLwMutexCB); PSPAutotests
+ * tests/threads/lwmutex/callbacks.expected (e37443a6, recorded on a PSP, not
+ * by this project) shows a pending callback run before the lock blocks. */
 static uint32_t h_LockLwMutexCB(CpuState *s) {
-    if (!s_lock_lwmutex_cb_noted) {
-        s_lock_lwmutex_cb_noted = 1;
-        fprintf(stderr, "HLE: PPSSPP-derived, not PSP-measured: sceKernelLockLwMutexCB "
-                        "runs the thread's callbacks while it waits\n");
-    }
     return h_lwmutex_lock_common(s, 1);
 }
 
