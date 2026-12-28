@@ -7660,7 +7660,7 @@ static int sdl3vk_shown_selftest(void) {
                 "a run that measures nothing named a screen");
     s_swap = (VkSwapchainKHR)(uintptr_t)0x5856u;
     s_swap_n = 3u;
-    s_present_ids = 1;
+    s_present_ids = s_shown_wanted = 1;
     s_wait_for_present = shown_test_wait;
     SDL_SetAtomicInt(&s_shown_test_upto, 0);
     shown_start();

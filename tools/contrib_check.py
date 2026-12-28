@@ -583,15 +583,11 @@ TREE_READER_TESTS: dict[str, tuple[str, ...]] = {
              "tools.test_prereq_fetcher.TestNetworkEgressAllowlist", "tools.test_platform_seam",
              "tools.test_third_party_notices", "tools.test_debug"),
     "src/core/": ("tools.test_dispatch_fatal_policy", "tools.test_title_manifest"),
-    "src/player/ui/*.c": ("tools.test_player_ui_numbers",),
-    "src/player/ui/scr_*.h": ("tools.test_player_ui_numbers",),
     "src/rt/": ("tools.test_env_registry", "tools.test_dispatch_c", "tools.test_dispatch_fatal_policy",
                 "tools.test_title_manifest"),
     "src/rt/*.c": ("tools.test_perf_attribution", "tools.test_native_driver_hardening.TestRuntimeSetjmp"),
     "src/rt/*.h": ("tools.test_perf_attribution", "tools.test_native_driver_hardening.TestRuntimeSetjmp"),
     "src/rt/hle*.c": ("tools.test_hle_sources",),
-    "src/rt/overlay/*.c": ("tools.test_player_ui_numbers",),
-    "src/rt/overlay/*.h": ("tools.test_player_ui_numbers",),
     "tests/native/": ("tools.test_debug",),
     "tests/native/*_selftest.c": ("tools.test_env_registry",),
 }
@@ -607,9 +603,6 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
     "build_system_parity": {"ROOT / folder": (("src", "*", True), ("src", "*.[ch]", True))},
     "ci_paths": {"ROOT": (("tests/native", "*.py", True),)},  # ci_paths._NATIVE_DOCS_READER_GLOBS
     "platform_seam": {"root / scope": (("src", "*", True),)},  # tree_sources(): the scopes a caller passes
-    "player_ui_numbers": {"ROOT": (  # PlayerUiIdSourceTests.ID_FILES
-        ("src/player/ui", "*.c", False), ("src/player/ui", "scr_*.h", False),
-        ("src/rt/overlay", "*.c", False), ("src/rt/overlay", "*.h", False))},
     "third_party_notices": {"directory": (("src", "*", True),)},  # the folders above a runtime source
     # No source tree: folders the test makes, builds or unpacks, or the host's own SDK and PATH.
     "admit_paths": {"fixture.authority / admit_paths.ADMISSIONS": ()},
@@ -625,6 +618,7 @@ TREE_READER_DECLARED_SCANS: dict[str, dict[str, tuple[tuple[str, str, bool], ...
     "git_history": {"objects": ()},
     "hst_doctor": {"gpu_dir": ()},
     "installer": {"folder": ()},
+    "library_build": {"mock.patch.object(Path, 'glob', return_value=iter(()))": ()},  # a folder that can't be listed
     "library_sweep": {"manifest_dir": ()},
     "nk_cli_progress": {"Path(folder)": ()},
     "player_package_determinism": {"root": ()},
@@ -3062,6 +3056,13 @@ def python_test_modules(paths: list[str]) -> list[str]:
     return sorted(entry for entry in modules if entry.count(".") == 1 or entry.rpartition(".")[0] not in modules)
 
 
+# The class that compares the screens' and the in-game menu's numbers reads these sources.  It stands among the
+# window tests, so a change here selects the class alone (review of #6145).
+_UI_NUMBER_TESTS = "tests.native.test_player_ui.PlayerUiIdSourceTests"
+_UI_NUMBER_SOURCES = ("src/player/ui/*.c", "src/player/ui/scr_*.h", "src/rt/overlay/*.c", "src/rt/overlay/*.h",
+                      "src/player/player_ui_test.h", "src/player/ui/player_ui_nk.h", "src/ui/nk_ui.h")
+
+
 def _python_test_modules_without_sources(paths: list[str], *, documents: bool = True) -> list[str]:
     """Every rule of ``python_test_modules`` but the ``src/`` and ``tests/native/`` reader scan,
     and without the document readers when *documents* is false (``python_test_selection`` narrows
@@ -3073,6 +3074,8 @@ def _python_test_modules_without_sources(paths: list[str], *, documents: bool = 
         name = PurePosixPath(path).name
         # A shared or differently named module outside tools/ still selects its tests.
         modules.update(SHARED_TOOL_TESTS.get(path, ()))
+        if any(_tree_reader_key_matches(key, path) for key in _UI_NUMBER_SOURCES):
+            modules.add(_UI_NUMBER_TESTS)
         for doc, doc_modules in DOC_TESTS.items():
             if fnmatch.fnmatchcase(path, doc):
                 modules.update(doc_modules)

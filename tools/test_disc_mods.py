@@ -99,27 +99,32 @@ def pattern(seed: int, size: int) -> bytes:
     return bytes((seed * 37 + i * 11 + (i >> 8) * 5) & 0xFF for i in range(size))
 
 
-# A name, its sector and its bytes. SHORT.BIN and TWIN.BIN stand in the same sector.
 DATA = "PSP_GAME/USRDIR"
-FILES = {
-    "PSP_GAME/PARAM.SFO": (30, pattern(1, 300)),
-    "PSP_GAME/SYSDIR/EBOOT.BIN": (31, b"\x7fELF" + pattern(2, 100)),
-    f"{DATA}/ONE.BIN": (32, pattern(3, 5000)),
-    f"{DATA}/TWO.BIN": (35, pattern(4, 2048)),
-    f"{DATA}/EMPTY.BIN": (35, b""),
-    f"{DATA}/SHORT.BIN": (36, pattern(5, 100)),
-    f"{DATA}/TWIN.BIN": (36, pattern(5, 100)),
-    f"{DATA}/CODE.PRX": (37, b"~PSP" + pattern(6, 60)),
-    f"{DATA}/SAFE.EDAT": (38, b"\0PGD" + pattern(7, 60)),
-    f"{DATA}/PARAM.CSV": (39, pattern(8, 60)),
-    f"{DATA}/SUB/DEEP.BIN": (40, pattern(9, 3000)),
-}
 # More small files than the runtime keeps open at a time.
 MANY = [f"{DATA}/MANY/{i:02}.BIN" for i in range(20)]
-FILES.update({path: (45 + i, pattern(100 + i, 50 + i)) for i, path in enumerate(MANY)})
+FILES: dict[str, tuple[int, bytes]] = {}
 FOLDERS = {"": 20, "PSP_GAME": 21, "PSP_GAME/SYSDIR": 22, DATA: 23, f"{DATA}/SUB": 24, f"{DATA}/MANY": 25}
 END = 65         # the disc's sectors
 LONG_ROOT = 26   # the long names (Joliet), only on the disc that asks for them
+
+
+def setUpModule() -> None:
+    """The disc's files: a name, its sector and its bytes. SHORT.BIN and TWIN.BIN stand in the
+    same sector."""
+    FILES.update({
+        "PSP_GAME/PARAM.SFO": (30, pattern(1, 300)),
+        "PSP_GAME/SYSDIR/EBOOT.BIN": (31, b"\x7fELF" + pattern(2, 100)),
+        f"{DATA}/ONE.BIN": (32, pattern(3, 5000)),
+        f"{DATA}/TWO.BIN": (35, pattern(4, 2048)),
+        f"{DATA}/EMPTY.BIN": (35, b""),
+        f"{DATA}/SHORT.BIN": (36, pattern(5, 100)),
+        f"{DATA}/TWIN.BIN": (36, pattern(5, 100)),
+        f"{DATA}/CODE.PRX": (37, b"~PSP" + pattern(6, 60)),
+        f"{DATA}/SAFE.EDAT": (38, b"\0PGD" + pattern(7, 60)),
+        f"{DATA}/PARAM.CSV": (39, pattern(8, 60)),
+        f"{DATA}/SUB/DEEP.BIN": (40, pattern(9, 3000)),
+    })
+    FILES.update({path: (45 + i, pattern(100 + i, 50 + i)) for i, path in enumerate(MANY)})
 
 
 def folder_bytes(path: str, sectors: dict[str, int], entries: list[tuple[bytes, int, int, int]]) -> bytes:

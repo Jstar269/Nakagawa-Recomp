@@ -3801,9 +3801,9 @@ static void test_curl_cancel(const PackageCurlApi *api) {
     fake_curl_answer(OK_HEADERS, "hello")->stall = true;
     assert(!curl_transport_open(&transport, url, UPDATE_HOSTS, &response));
     assert(g_curl.requests == 1 && g_curl.polls == 3 && response.read == NULL);
-    /* Refused, as WinHTTP's transport reports it, not a failure of the network (#5168). */
-    assert(response.refused && strcmp(response.refused, "refused: the request was canceled") == 0);
-    assert(response.failure == NULL && response.http_status == 0);
+    /* Named as WinHTTP's transport names it (#5168). It may have been sent, so it is no refusal. */
+    assert(response.failure && strcmp(response.failure, "the request was cancelled") == 0);
+    assert(response.refused == NULL && response.http_status == 0);
     assert_curl_idle();
     /* Once cancelled, nothing more is sent. */
     fake_curl_reset();
@@ -3832,9 +3832,8 @@ static void test_curl_cancel(const PackageCurlApi *api) {
                                        UPDATE_HOSTS, &response));
         assert(g_curl.requests == 1 && response.read == NULL);
         if (i < 2) {
-            assert(response.refused &&
-                   strcmp(response.refused, "refused: the request was canceled") == 0);
-            assert(response.failure == NULL);
+            assert(response.failure && strcmp(response.failure, "the request was cancelled") == 0);
+            assert(response.refused == NULL);
         } else {
             assert(response.refused == NULL && response.failure &&
                    strcmp(response.failure, "Timeout was reached") == 0);

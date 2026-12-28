@@ -15459,7 +15459,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     app->build_session.build_speed = app->settings.build_speed;
     app->build_session.idle_player =
         !android_apk && !app->is_game_running && !app->launch_pending &&
-        (!from_queue || entry->kind == PLAYER_QUEUE_BUILD);
+        (!from_queue || (entry && entry->kind == PLAYER_QUEUE_BUILD));
     NkResult res = package_builder_start(&app->build_session, python_path, cli_path, user_data_root, log_dir);
     if (res != NK_OK) {
         if (res == NK_ERROR_ALREADY_EXISTS) {

@@ -942,6 +942,7 @@ static void destroy_present_semaphores(void) {
 #define SHOWN_WAIT_NS 20000000ull   /* the longest the presenter can wait for the thread */
 static uint64_t        s_present_id;             /* the newest id given; they run on across swapchains */
 static int             s_shown_fifo;             /* the swapchain waits for the screen's refresh */
+static int             s_shown_wanted;           /* this run asks for the times (shown_wanted) */
 static SDL_Thread     *s_shown_thread;
 static SDL_Mutex      *s_shown_mutex;
 static SDL_Condition  *s_shown_cond;
@@ -1025,7 +1026,7 @@ static void shown_stop(void) {
     s_shown_thread = NULL;
     s_shown_cond = NULL;
     s_shown_mutex = NULL;
-    s_shown_quit = s_shown_fifo = s_present_ids = 0;
+    s_shown_quit = s_shown_fifo = s_shown_wanted = s_present_ids = 0;
     s_wait_for_present = NULL;
     s_present_id = s_shown_newest = s_shown_done = 0;
     s_shown_n = 0;
@@ -1034,7 +1035,7 @@ static void shown_stop(void) {
 
 /* Once the device exists. A thread that cannot start leaves the pace as it is on a PSP. */
 static void shown_start(void) {
-    if (!s_present_ids) return;
+    if (!s_shown_wanted) return;   /* the ids can be Low latency's alone (latency_init) */
     s_shown_mutex = SDL_CreateMutex();
     s_shown_cond = SDL_CreateCondition();
     if (s_shown_mutex && s_shown_cond && s_wait_for_present)
@@ -1643,7 +1644,8 @@ static int create_swapchain(void) {
          * It is destroyed and the renderer is terminal (#1377), except when the surface itself
          * was lost: then the next present replaces it and the renderer goes on (#360). */
         const int surface_lost = cr == VK_ERROR_SURFACE_LOST_KHR;
-        const int sdr_instead = s_hdr_on && !surface_lost;   /* a refused HDR10 pair is not the end */
+        /* A refused HDR10 pair is not the end; a lost device refuses nothing. */
+        const int sdr_instead = s_hdr_on && !surface_lost && cr != VK_ERROR_DEVICE_LOST;
         if (surface_lost)
             fprintf(stderr, "sdl3vk: vkCreateSwapchainKHR found the surface lost\n");
         else if (cr == VK_ERROR_DEVICE_LOST)
@@ -2987,7 +2989,8 @@ static int vulkan_start(void) {
         free(xs);
         latency_init(have_present_id, have_present_wait);
         /* The pace of Smooth motion asks for the same two features (shown_start). */
-        s_present_ids = s_present_ids || shown_wanted(have_present_id, have_present_wait);
+        s_shown_wanted = shown_wanted(have_present_id, have_present_wait);
+        s_present_ids = s_present_ids || s_shown_wanted;
         s_feature_support.extensions_known = extensions_known != 0;
         s_feature_support.float_controls = have != 0;
         s_feature_support.interlock = have_interlock != 0;

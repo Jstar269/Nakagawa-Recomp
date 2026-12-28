@@ -2245,7 +2245,8 @@ memory, no network; ZIP packs through the project's own `src/core/nk_zip.c` and 
     game's texture would take, constant, sloped or automatic, is the level it takes of the image. The levels come
     from the pack (a DDS's own, or the files listed for each level); the ones it does not bring are made from the last
     one it does, on a worker, by area in linear light and weighted by alpha (`nk_tex_mips_halve`), and until they are
-    made the texture is drawn as the game made it. xBRZ still scales only textures with one level.
+    made the texture is drawn as the game made it. A texture whose levels do not each halve the one before is always
+    drawn as the game made it. xBRZ still scales only textures with one level.
 
   An image with every level it needs is finished work, so no worker is involved, and
   it is normally stored in the draw that finds it. Storing goes through the collect step scaled copies use, which

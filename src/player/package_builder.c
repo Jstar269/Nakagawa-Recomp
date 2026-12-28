@@ -1063,6 +1063,8 @@ static bool followed_response(PackageHttpFollowed *followed, PackageHttpResponse
 }
 
 static const char k_request_cancelled[] = "refused: the request was canceled";
+/* A cancel that came after the request may have been sent: no refusal, which means that nothing was. */
+static const char k_request_ended[] = "the request was cancelled";
 static bool http_cancel_requested(PackageHttpCancel *cancel);
 
 /* WinHTTP's error numbers, from Microsoft's "Error Messages (Winhttp.h)" reference: written here
@@ -1114,7 +1116,7 @@ void package_http_winhttp_open_failure(PackageHttpResponse *response, bool cance
                                        int http_status, uint32_t error) {
     if (cancelled) {
         /* The request may already have been sent. */
-        response->failure = "the request was cancelled";
+        response->failure = k_request_ended;
     } else if (http_status != 0) {
         response->http_status = http_status;
     } else {
@@ -1161,7 +1163,9 @@ static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
         /* A redirect or retry is another connection. Recheck the shared off marker and this
            request's cancellation before the transport can contact its next host. */
         if (nk_offline() || http_cancel_requested(options ? options->cancel : NULL)) {
-            response->refused = nk_offline() ? PACKAGE_HTTP_REFUSED_OFFLINE : k_request_cancelled;
+            if (nk_offline()) response->refused = PACKAGE_HTTP_REFUSED_OFFLINE;
+            else if (redirects > 0) response->failure = k_request_ended;   /* the one before it was sent */
+            else response->refused = k_request_cancelled;
             free(followed);
             return false;
         }
@@ -1170,7 +1174,7 @@ static bool http_open_hops(PackageHttpGetOnce get_once, void *get_context,
             failure = hop->failure;
             if (redirects > 0 && refused == k_request_cancelled) {
                 refused = NULL;
-                failure = "the request was cancelled";
+                failure = k_request_ended;
                 failed_status = 0;
             } else if (redirects > 0 && refused) {
                 /* The client did not take the address the redirect named, but the request that
@@ -2431,12 +2435,11 @@ static bool curl_read(void *context, unsigned char *buffer, size_t capacity,
                       size_t *bytes_read);
 static void curl_close(void *context);
 
-/* A request that ended without an answer: refused when a cancel came, as WinHTTP's transport
-   reports it (#5168), else failed in the given words. */
+/* A request that ended without an answer: by a cancel, named as WinHTTP's transport names it
+   (package_http_winhttp_open_failure), else in the given words. */
 static bool curl_request_unanswered(PackageCurlRequest *request, PackageHttpHop *hop,
                                     const char *failure) {
-    if (http_cancel_requested(request->cancel)) hop->refused = k_request_cancelled;
-    else hop->failure = failure;
+    hop->failure = http_cancel_requested(request->cancel) ? k_request_ended : failure;
     curl_request_free(request);
     return false;
 }

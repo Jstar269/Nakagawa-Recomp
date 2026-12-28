@@ -38,7 +38,7 @@
  *   replace-chain    a texture the game mip-maps is replaced (#3397): each level of detail the game
  *                    selects, constant or automatic, shows that level of the pack's image, levels the
  *                    pack does not bring are made from its last one, and new bytes in any level retire
- *                    the copy;
+ *                    the copy; a texture whose levels do not halve is drawn as the game made it;
  *   replace-tiny     1x1 and 2x2 images whose pack lists a file for each of the game's levels, more than
  *                    the image has, are drawn, with their last level for the levels below it;
  *   replace-target   a mip-mapped texture whose level 2 lies in a live render target is drawn as the GE
@@ -1641,6 +1641,32 @@ static int xst_cell_replace_chain(int f) {
              xst_expect_solid(cell, "level 2 once the worker made it", 100, 180, 16, 0xFF808000u);
         if (ok && !waited) {
             fprintf(stderr, "gpu texscale selftest: FAIL %s: a copy was drawn before its levels were made\n", cell);
+            ok = 0;
+        }
+    }
+    /* 4. Levels that do not halve lie side by side in one image, and psp.frag reads there where each one
+     * lies (tex_sheet_upload, #6074). A pack's image says no such thing, so this texture stays as the game
+     * made it. Failing before: the pack's image was read as if it were that one. */
+    nk_texrepl_close(s_repl);
+    s_repl = NULL;
+    nk_tex_scale_set_sync(1);
+    ok = ok && xst_repl_use(cell, dir[0]);
+    if (ok) {
+        uint32_t own[2][64];
+        for (int i = 0; i < 128; i++) own[i / 64][i % 64] = 0xFF3060C0u;
+        xst_upload(tex[0]);
+        memcpy(SR_HOST(XST_TEX + 0x400u), own, sizeof own);
+        xst_wrote(XST_TEX + 0x400u, (uint32_t)sizeof own);
+        xst_chain_state(1u, 1.0f);
+        s_ge->tex_mip_bufw[1] = 8u;
+        s_ge->tex_mip_wlog2[1] = s_ge->tex_mip_hlog2[1] = 3u;   /* level 2 as large as level 1 */
+        ge_state_note_external_write();
+        const uint64_t bound2 = s_cnt_repl_bound;
+        ok = xst_quad(140, 180, 16, 16, 16.0f, 16.0f) &&
+             xst_expect_solid(cell, "a texture whose levels do not halve", 140, 180, 16, 0xFF3060C0u);
+        if (ok && s_cnt_repl_bound != bound2) {
+            fprintf(stderr, "gpu texscale selftest: FAIL %s: a texture whose levels do not halve is drawn from "
+                            "the pack\n", cell);
             ok = 0;
         }
     }

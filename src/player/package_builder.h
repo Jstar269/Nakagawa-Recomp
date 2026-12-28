@@ -562,9 +562,8 @@ typedef struct {
                  size_t *bytes_read);
     void (*close)(void *context);
     int http_status;          /* 0 when no HTTP response arrived */
-    /* Set, with false returned, when the transport refused the request before sending it, or a
-     * cancel ended it before its answer (PackageHttpCancel), and why: sending it again is refused
-     * the same way. NULL otherwise. */
+    /* Set, with false returned, when the transport refused the request before sending it, and
+     * why: nothing was sent, so sending it again is refused the same way. NULL otherwise. */
     const char *refused;
     /* Set, with false returned, when the host's HTTPS client tried the request and got no
      * answer, in the client's own words (a TLS failure, a timeout): text for a log, never for
@@ -588,8 +587,8 @@ typedef bool (*PackageDownloadContinue)(void *context, uint64_t received,
  * timeouts). package_http_cancel sets a flag and closes nothing. The thread that owns the
  * request using it reads the flag between its short waits for the network (100 ms), then closes
  * the request itself, and no later call on it, a read of its response included, starts. A
- * request started after it is refused before anything is opened or sent, and one it ends before
- * the answer is reported the same way (PackageHttpResponse.refused). On Windows the requests
+ * request started after it is refused before anything is opened or sent (PackageHttpResponse.refused);
+ * one it ends before the answer may have been sent, so that is a failure. On Windows the requests
  * are asynchronous for this: Microsoft's page on closing a WinHTTP handle says never to close a
  * synchronous request from another thread, which is how a cancel ended one before (review of
  * the launcher bundle, finding 8). With libcurl a DNS lookup in progress can delay the check
@@ -705,9 +704,9 @@ typedef struct {
     bool (*read)(void *context, unsigned char *buffer, size_t capacity,
                  size_t *bytes_read);
     void (*close)(void *context);
-    /* With false returned, and either may stay NULL: why nothing was sent, or that a cancel
-       ended the request (PackageHttpResponse.refused), or the client's own words for a request
-       that got no answer (PackageHttpResponse.failure). Both must outlive the call. */
+    /* With false returned, and either may stay NULL: why nothing was sent
+       (PackageHttpResponse.refused), or the client's own words for a request that got no
+       answer, by a cancel too (PackageHttpResponse.failure). Both must outlive the call. */
     const char *refused;
     const char *failure;
     char media_type[96];
@@ -743,12 +742,12 @@ typedef bool (*PackageHttpGetOnce)(void *context, const char *url, const char *u
    relative one is refused as outside the hosts. The user agent is options->user_agent
    (NULL options or user agent: "NakagawaRecomp/PrerequisiteBootstrap", as WinHTTP's);
    one of NK_ACH_USER_AGENT_MAX bytes or more is refused (response->refused) before anything
-   is sent. options->cancel is not used: ending a request is the client's own. Every answer
-   that is not handed back is closed. When it fails, response->http_status is the status that
-   failed it (0 when no answer arrived), and refused and failure are the client's. An address
-   from a Location that the client refuses is the redirect's failure: http_status is the
-   redirect's and refused is NULL, as the request before it was sent. A cancel is the exception:
-   it is refused between two hops too. */
+   is sent. options->cancel is looked at before each request; ending one is the client's own.
+   Every answer that is not handed back is closed. When it fails, response->http_status is the
+   status that failed it (0 when no answer arrived), and refused and failure are the client's. An
+   address from a Location that the client refuses is the redirect's failure: http_status is the
+   redirect's and refused is NULL, as the request before it was sent. A cancel between two hops is
+   a failure for the same reason. */
 bool package_http_open_following(PackageHttpGetOnce get_once, void *get_context,
                                  const PackageHttpOptions *options, const char *url,
                                  const char *allowed_hosts, PackageHttpResponse *response);

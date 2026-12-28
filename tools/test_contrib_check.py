@@ -1628,14 +1628,17 @@ class TestSourceFileTestSelection(unittest.TestCase):
                 self.assertLessEqual(set(selected) - naming, cheap)
 
     def test_screen_id_sources_select_the_ui_number_checks(self) -> None:
-        module = "tools.test_player_ui_numbers"
-        for path in ("src/player/ui/new.c", "src/player/ui/scr_new.h",
-                     "src/rt/overlay/new.c", "src/rt/overlay/new.h"):
+        """PlayerUiIdSourceTests stands among the window tests; a change to what it reads selects it alone."""
+        tests = "tests.native.test_player_ui.PlayerUiIdSourceTests"
+        for path in ("src/player/ui/new.c", "src/player/ui/scr_new.h", "src/rt/overlay/new.c", "src/rt/overlay/new.h",
+                     "src/player/player_ui_test.h", "src/player/ui/player_ui_nk.h", "src/ui/nk_ui.h"):
             with self.subTest(path=path):
-                self.assertIn(module, contrib_check.python_test_modules([path]))
+                selected = contrib_check.python_test_modules([path])
+                self.assertIn(tests, selected)
+                self.assertNotIn("tests.native.test_player_ui", selected)
         for path in ("src/player/ui/new.h", "src/player/ui/sub/new.c", "src/rt/overlay/sub/new.h"):
             with self.subTest(path=path):
-                self.assertNotIn(module, contrib_check.python_test_modules([path]))
+                self.assertNotIn(tests, contrib_check.python_test_modules([path]))
 
     def test_a_runtime_change_selects_the_declared_tree_readers(self) -> None:
         """tools/test_env_registry.py names no runtime file: it walks src/rt and globs the native

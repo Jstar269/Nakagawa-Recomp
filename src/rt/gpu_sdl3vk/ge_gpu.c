@@ -7958,13 +7958,14 @@ static void tex_mip_targets_readback(const TexMipKey *mip, const uint32_t *level
 /* Whether entry `e` (with `levels` mip levels) may be drawn from a scaled copy: texture
  * scaling is on, it has one level or its copy is a pack's image (which has the levels the game
  * samples), it is not a render target read back through the cache (s_tex_noscale), and no byte of
- * it lies inside a render target, whose contents stay exactly as the GE drew them. Checked when a
- * copy is offered and again whenever one would be bound. */
+ * it lies inside a render target, whose contents stay exactly as the GE drew them. An entry whose
+ * levels do not halve is a sheet (tex_sheet_upload), which psp.frag reads by its own table: no copy
+ * has one. Checked when a copy is offered and again whenever one would be bound. */
 static int tex_vram_meets_target(uint32_t addr, uint32_t bytes);
 
 static int tex_xs_eligible(const TexEnt *e, uint32_t levels) {
     if (!xs_enabled() || s_tex_noscale || (levels != 1u && (!e->xs.repl_factor || e->xs.soft))) return 0;
-    if (!tex_xs_factor(e)) return 0;
+    if (e->sheet || !tex_xs_factor(e)) return 0;
     if (tex_vram_meets_target(e->addr, e->bytes)) return 0;
     for (uint32_t l = 1; l < levels; l++)
         if (tex_vram_meets_target(e->mip.addr[l - 1u], e->mip_bytes[l - 1u])) return 0;
@@ -8949,7 +8950,7 @@ static void tex_xs_offer(TexEnt *e, uint64_t hash, uint32_t levels) {
     XsRepl repl;
     memset(&repl, 0, sizeof(repl));
     int have_hit = 0, repl_f = 0;
-    if (s_repl && !s_tex_noscale) have_hit = tex_repl_find(e, levels, &chain, &img, &repl);
+    if (s_repl && !s_tex_noscale && !e->sheet) have_hit = tex_repl_find(e, levels, &chain, &img, &repl);
     if (have_hit) repl_f = img.factor;
     /* Without a replacement, a texture the package declares as a shadow takes a softened copy,
      * made here and queued finished, exactly as a replacement is; xBRZ scales what is left. */

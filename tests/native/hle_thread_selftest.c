@@ -25914,8 +25914,9 @@ static void test_msg_dialog_shown_over_still_picture(void) {
     expect(msg_ui_open(&cpu) == 2u, "still picture: the undrawable question opens");
     s_test_gui_again_draw_fails = 1;
     again = s_test_gui_again_calls;
-    expect(msg_ui_still_frame(&cpu, 0u) == 2u && msg_ui_pressed() == 2u && sr_dialog_ui_draw_failed() &&
-               msg_ui_still_frame(&cpu, 0u) == 3u && s_test_gui_again_calls == again + 1u,
+    expect(msg_ui_still_frame(&cpu, 0u) == 2u && sr_dialog_ui_draw_failed() &&
+               msg_ui_still_frame(&cpu, 0u) == 3u && msg_ui_pressed() == 2u &&
+               s_test_gui_again_calls == again + 1u,
            "still picture: a dialog that cannot be drawn answers No and asks for no more presents");
     s_test_gui_again_draw_fails = 0;
     sr_dialog_ui_reset_draw_failed();
@@ -27928,7 +27929,7 @@ static void test_played_recording_dialogs_and_date(void) {
     hle_test_setenv("SR_RECORD_PLAYED", "1");
     sr_replay_test_restart();
     sr_hle_test_reset_rtc_epoch();
-    const uint64_t played_date = sr_savedata_guest_rtc_tick();
+    const uint64_t played_date = rtc_now_tick();
     sr_replay_checkpoint_vblank(0u);
     played_recording_dialogs(&cpu, 0, recorded, &opened);
     expect(opened && recorded[0] == 3u && msg_ui_pressed() == 2u && !strcmp(sdt_loaded(), "TWO"),
@@ -27973,7 +27974,7 @@ static void test_played_recording_dialogs_and_date(void) {
     hle_test_setenv("SR_REPLAY", file);
     sr_replay_test_restart();
     sr_hle_test_reset_rtc_epoch();
-    expect(sr_savedata_guest_rtc_tick() == played_date, "played recording: the replay starts at the recorded date");
+    expect(rtc_now_tick() == played_date, "played recording: the replay starts at the recorded date");
     played_recording_dialogs(&cpu, 1, replayed, &opened);
     expect(!opened && msg_ui_pressed() == 2u && !strcmp(sdt_loaded(), "TWO"),
            "played recording: the replay hands the game the recorded answers and opens no dialog");
@@ -27983,7 +27984,7 @@ static void test_played_recording_dialogs_and_date(void) {
     hle_test_setenv("SR_REPLAY", NULL);
     sr_replay_test_restart();
     sr_hle_test_reset_rtc_epoch();
-    const uint64_t fixed_date = sr_savedata_guest_rtc_tick();
+    const uint64_t fixed_date = rtc_now_tick();
     expect(fixed_date < played_date, "played recording: with none, the deterministic clock keeps its fixed 2012 date");
     s_det_clock = saved_det;
     sched_set_savestate_host_paced(0);
@@ -28093,10 +28094,11 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
         const uint32_t status = msg_ui_open(&cpu);
         log[0] = '\0';
         if (capturing) hle_data_stderr_capture_end(capture, saved_fd, log, sizeof(log));
-        expect(status == 2u && !sr_dialog_ui_active() && msg_ui_pressed() == unseen[i].answer,
+        expect(status == 2u && !sr_dialog_ui_active() && msg_ui_frame(&cpu, 0u) == 3u &&
+                   msg_ui_pressed() == unseen[i].answer,
                "draw-fail: a question nobody saw is answered No, an OK dialog with OK");
         expect(capturing && count_occurrences(log, "the window could not show the question "
-                                                   "\"Overwrite this save?\"; answered NO") ==
+                                                   "\"Overwrite this save?\"; the answer will be NO") ==
                                 (unseen[i].options ? 1 : 0),
                "draw-fail: the log names the question and its answer");
         sr_hle_test_osk_slot_reset();
@@ -28107,7 +28109,7 @@ static void test_dialog_draw_failure_releases_pad_and_pause(void) {
     msg_ui_block(0x2c4u, 0x90u, "Choose.");
     expect(msg_ui_open(&cpu) == 2u && sr_msgdialog_overlay_active(), "draw-fail: a no-cancel question opens");
     sr_dialog_ui_drawn(0);
-    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_pressed() == 2u && msg_ui_frame(&cpu, 0u) == 3u,
+    expect(msg_ui_frame(&cpu, 0u) == 2u && msg_ui_frame(&cpu, 0u) == 3u && msg_ui_pressed() == 2u,
            "draw-fail: a no-cancel question that lost its window is answered No, not its default Yes");
     sr_hle_test_osk_slot_reset();
 
