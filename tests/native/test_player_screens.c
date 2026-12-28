@@ -443,6 +443,9 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_SETTINGS_ONLINE_PLAY_SERVERS,
                /* RetroAchievements (#1316): its consent card and its sign-in form. */
                FLOW_SETTINGS_ACHIEVEMENTS_CARD, FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN,
+               /* Steam artwork (#2810): its page before it is on, and once it is. */
+               FLOW_SETTINGS_STEAM_ART, FLOW_SETTINGS_STEAM_ART_KEY, FLOW_SETTINGS_STEAM_ART_ON,
+               FLOW_SETTINGS_ONLINE_STEAM_ART, /* and the Online page with its row */
                /* The account's row signed in, and Sign out's question (#5595). */
                FLOW_SETTINGS_ONLINE_SIGNED_IN, FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT,
                FLOW_SETTINGS_ONLINE_DISCORD_ON, FLOW_SETTINGS_ONLINE_NO_DISCORD,
@@ -479,6 +482,10 @@ typedef enum { FLOW_NONE = 0, FLOW_BUILD, FLOW_BUILT, FLOW_BUILD_PARTS, FLOW_CON
                FLOW_PAGE_SAVES, FLOW_PAGE_SAVES_RESTORE, FLOW_PAGE_SAVES_REPLACE,
                FLOW_PAGE_TITLE_STEAM, FLOW_PAGE_STEAM, FLOW_PAGE_STEAM_ACCOUNTS,
                FLOW_PAGE_STEAM_BLOCKED, FLOW_PAGE_TITLE_TALL,
+               /* Find artwork (#2810): each stage, a request, a problem and the question. */
+               FLOW_PAGE_STEAM_ART_ASK, FLOW_PAGE_STEAM_ART_NO_KEY, FLOW_PAGE_STEAM_ART_WAIT,
+               FLOW_PAGE_STEAM_ART_GAMES, FLOW_PAGE_STEAM_ART_PICTURES,
+               FLOW_PAGE_STEAM_ART_PICTURE, FLOW_PAGE_STEAM_ART_REPLACE,
                /* Build for Android (#3956): the title page's button, the dialog before an
                   APK is chosen, building, the result card, a failure and the NDK screen. */
                FLOW_PAGE_TITLE_ANDROID, FLOW_PAGE_ANDROID, FLOW_PAGE_ANDROID_BUILDING,
@@ -540,6 +547,12 @@ static float g_flow_width = 1280.0f;
 static float g_flow_height = 800.0f;
 /* The text size flow_case_layout lays a case out at (NkUiViewport.text_size_pct). */
 static int g_flow_text_size_pct = 100;
+/* The display scale the flow cases are laid out at; their window keeps its size in logical px. */
+static float g_flow_display_scale = 1.0f;
+/* Add to Steam: its answer ("" for none) and what the shortcut starts. NULL: the case's own. */
+static const char *g_steam_status = NULL;
+static const char *g_steam_command = NULL;
+static bool g_steam_achievements = false;    /* with g_steam_status: the achievements sentence too */
 /* FLOW_PAGE_TITLE_ACE with Play mode in its ENHANCEMENTS card instead of beside PLAY, as
    main laid it out before the Ace offer (#4263): the card at its fullest, which main's
    switch-place and 60 FPS row tests measure. */
@@ -758,6 +771,7 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     };
     memset(&settings, 0, sizeof(settings));
     settings.page = which == FLOW_SETTINGS_ONLINE || which == FLOW_SETTINGS_ONLINE_DEVICE ||
+                    which == FLOW_SETTINGS_ONLINE_STEAM_ART ||
                     which == FLOW_SETTINGS_ONLINE_DISCORD_ON ||
                     which == FLOW_SETTINGS_ONLINE_NO_DISCORD ||
                     which == FLOW_SETTINGS_ONLINE_SIGNED_IN
@@ -765,6 +779,8 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
         : which == FLOW_SETTINGS_ONLINE_PLAY ? PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY
         : which == FLOW_SETTINGS_ONLINE_PLAY_CARD ? PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_CARD
         : which == FLOW_SETTINGS_ONLINE_PLAY_SERVERS ? PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_SERVERS
+        : which >= FLOW_SETTINGS_STEAM_ART && which <= FLOW_SETTINGS_STEAM_ART_ON
+            ? PLAYER_UI_SETTINGS_PAGE_STEAM_ART
         : which == FLOW_SETTINGS_ACHIEVEMENTS_CARD ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD
         : which == FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN
             ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN
@@ -961,6 +977,12 @@ static PlayerUiAction draw_settings_case(NkUi *ui, FlowCase which) {
     settings.online_play_card_host = "relay-usa.arenaanywhere.site";
     settings.online_play_card_lobby_port = 27312u;
     settings.online_play_card_data_port = 27313u;
+    settings.steam_art_available = which == FLOW_SETTINGS_ONLINE_STEAM_ART;
+    if (which == FLOW_SETTINGS_STEAM_ART_KEY || which == FLOW_SETTINGS_STEAM_ART_ON) {
+        settings.steam_art = which == FLOW_SETTINGS_STEAM_ART_ON;
+        settings.steam_art_key_chars = 32u;
+        settings.steam_art_key_note = NK_UI_STR(SETTINGS_STEAM_ART_KEY_SESSION);
+    }
     if (which == FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN) {
         /* The form as Done leaves it: a username, a password of nine characters (the model
            has its length only), or empty (g_ra_form_empty), and no sign-in on its way. */
@@ -1963,6 +1985,57 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             "the game may run slower. Updating the graphics driver may help.";
         return player_ui_screen_title(ui, &title);
     }
+    if (which >= FLOW_PAGE_STEAM_ART_ASK && which <= FLOW_PAGE_STEAM_ART_REPLACE) {
+        /* #2810: a synthetic title, two games, two pictures and a drawn 40 x 60 picture. */
+        static uint8_t pixels[40u * 60u * 4u];
+        static NkSteamArtPage page;
+        PlayerUiSteamArtModel art;
+        memset(&page, 0, sizeof(page));
+        page.open = true;
+        (void)snprintf(page.title, sizeof(page.title), "Synthetic Untested Fixture");
+        (void)snprintf(page.text, sizeof(page.text), "Synthetic Untested Fixture");
+        page.slot = NK_STEAM_GRID_SLOT_PORTRAIT;
+        page.game_count = 2u;
+        (void)snprintf(page.games[0].name, sizeof(page.games[0].name), "Synthetic Fixture");
+        page.games[0].year = 2007;
+        (void)snprintf(page.games[1].name, sizeof(page.games[1].name),
+                       "Synthetic Fixture: The Quite Unreasonably Long Subtitle of a Second Game");
+        page.picture_count = 2u;
+        page.pictures[0].width = page.pictures[1].width = 600u;
+        page.pictures[0].height = page.pictures[1].height = 900u;
+        (void)snprintf(page.pictures[0].author, sizeof(page.pictures[0].author), "Synthetic Author");
+        page.stage = which == FLOW_PAGE_STEAM_ART_GAMES ? NK_STEAM_ART_STAGE_GAMES
+                     : which == FLOW_PAGE_STEAM_ART_PICTURES ? NK_STEAM_ART_STAGE_PICTURES
+                     : which >= FLOW_PAGE_STEAM_ART_PICTURE ? NK_STEAM_ART_STAGE_PICTURE
+                                                            : NK_STEAM_ART_STAGE_ASK;
+        if (which == FLOW_PAGE_STEAM_ART_WAIT) page.busy = NK_STEAM_ART_WORK_SEARCH;
+        if (page.stage == NK_STEAM_ART_STAGE_PICTURE) {
+            for (size_t i = 0u; i < sizeof(pixels); i += 4u) {
+                pixels[i] = (uint8_t)(i / 4u % 40u * 6u);
+                pixels[i + 1u] = (uint8_t)(i / 160u * 4u);
+                pixels[i + 2u] = 120u;
+                pixels[i + 3u] = 255u;
+            }
+            page.preview.width = 40u;
+            page.preview.height = 60u;
+            page.preview.rgba_pm = pixels;
+            page.preview.serial = 2810u;
+            page.png_width = 600u;
+            page.png_height = 900u;
+        }
+        memset(&art, 0, sizeof(art));
+        art.title = page.title;
+        art.title_index = 3u;
+        art.page = &page;
+        art.ask_replace = which == FLOW_PAGE_STEAM_ART_REPLACE;
+        if (which == FLOW_PAGE_STEAM_ART_NO_KEY) {
+            art.note = NK_UI_STR(STEAM_ART_NO_KEY);
+            art.note_kind = PLAYER_UI_NOTE_WARNING;
+        }
+        art.logical_width = g_flow_width;
+        art.logical_height = g_flow_height;
+        return player_ui_screen_steam_art(ui, &art);
+    }
     if (which == FLOW_PAGE_STEAM || which == FLOW_PAGE_STEAM_ACCOUNTS ||
         which == FLOW_PAGE_STEAM_BLOCKED) {
         /* #2152: one account with the longest result (an update, with its backup, in a
@@ -2002,6 +2075,11 @@ static PlayerUiAction draw_page_case(NkUi *ui, FlowCase which) {
             steam.blocked = "Steam wasn't found for this user, so nothing was "
                             "added. Install Steam and sign in once, then try again.";
         }
+        if (g_steam_status != NULL) {
+            steam.status = g_steam_status[0] != '\0' ? g_steam_status : NULL;
+            steam.achievements = g_steam_achievements;
+        }
+        if (g_steam_command != NULL) steam.command = g_steam_command;
         steam.logical_width = g_flow_width;
         steam.logical_height = g_flow_height;
         return player_ui_screen_steam(ui, &steam);
@@ -3024,6 +3102,101 @@ static bool focused_on_demo(const NkUi *ui, const PlayerUiTitle *titles, size_t 
     return false;
 }
 
+/* Every text 1.6 times as wide, as a language with longer words draws it. */
+static NkUiTextSize screen_wide_measure(void *user, int font, int px, const char *s, size_t n) {
+    const NkUiTextBackend fixed = nk_ui_text_fixed();
+    NkUiTextSize size = fixed.measure(fixed.user, font, px, s, n);
+    (void)user;
+    size.width *= 1.6f;
+    return size;
+}
+
+/* The first-start card at every text size, window shape and host, with the demos, a notice above it or
+   neither: both buttons are as wide as their words, the card stays under the heading and above
+   TEST THIS PC, and that stays above the prompt bar. The player lays no page out narrower than
+   1280 x 720 (PLAYER_UI_DESIGN_WIDTH), so 960 x 540 is that page drawn smaller. With longer words the
+   second button takes a row of its own.
+   MUTANT: keep the card 640 wide at larger text -- at 150% the buttons take two rows, for which a
+     1280 x 720 window has no room above the demos.
+   MUTANT: ask for the icon's room at the design text size -- at 150% the card runs into the demos.
+   MUTANT: keep the buttons in one row -- the longer words leave them. */
+static void test_library_empty_card_holds_its_buttons(bool longer_words) {
+    static const int windows[][2] = {{960, 540}, {1280, 720}, {1280, 800}, {1024, 768}, {1080, 2400}, {1920, 1080}};
+    static const int sizes[] = {90, 100, 125, 150};
+    static const NkHostKind hosts[] = {NK_HOST_WINDOWS, NK_HOST_LINUX, NK_HOST_ANDROID};
+    const uint32_t start = NK_UI_BUTTON_PRIMARY | NK_UI_BUTTON_LARGE;
+    const uint32_t choose = NK_UI_BUTTON_LARGE | NK_UI_BUTTON_NOT_DEFAULT;
+    size_t two_rows = 0u;
+    NkUiTextBackend text = screen_test_text_backend();
+    if (longer_words) text.measure = screen_wide_measure;
+    for (size_t n = 0u; n < 6u * 4u * 3u * 4u; ++n) {
+        const int *window = windows[n % 6u];
+        const int size = sizes[n / 6u % 4u];
+        const NkHostKind host = hosts[n / 24u % 3u];
+        const bool demos = (n / 72u & 1u) != 0u, notice = (n / 72u & 2u) != 0u;
+        const NkUiViewport viewport = {window[0], window[1], 1.0f, 0, size, (float)PLAYER_UI_DESIGN_WIDTH,
+                                       (float)PLAYER_UI_DESIGN_HEIGHT};
+        const NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
+        NkUiConfig config;
+        PlayerUiLibraryModel model;
+        NkUiRect wizard, add, card, body, below;
+        float wizard_need = 0.0f, add_need = 0.0f;
+        NkUi *ui;
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        config.text = &text;
+        ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create a UI for the first-start card");
+        if (ui == NULL) return;
+        nk_ui_set_viewport(ui, &viewport);
+        memset(&model, 0, sizeof(model));
+        model.logical_width = scale.logical_w;
+        model.logical_height = scale.logical_h;
+        model.host = host;
+        if (demos) {
+            model.titles = k_demo_only_titles;
+            model.title_count = sizeof(k_demo_only_titles) / sizeof(k_demo_only_titles[0]);
+        }
+        if (notice) {
+            model.library_notice = "Your library was saved by a newer Nakagawa (format 2; this one reads 1). It is "
+                                   "kept as it is: update Nakagawa to see your games.";
+        }
+        model.page_size = player_ui_library_page_size_with_demos(scale.logical_w, scale.logical_h,
+                                                                 model.title_count, &model.columns);
+        for (int frame = 0; frame < 3; ++frame) {
+            nk_ui_begin(ui, 0.0);
+            (void)player_ui_screen_library(ui, &model);
+            wizard_need = nk_ui_button_width(ui, NK_UI_STR(LIBRARY_START_SETUP), start);
+            add_need = nk_ui_button_width(ui, NK_UI_STR(LIBRARY_CHOOSE_DISC), choose);
+            (void)end_frame(ui);
+        }
+        const bool drawn = nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_EMPTY_WIZARD, &wizard) &&
+                           nk_ui_element_rect(ui, PLAYER_UI_ID_LIBRARY_EMPTY_ADD, &add) &&
+                           nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x05u), &card) &&
+                           nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x61u), &body);
+        const float pixel = 1.0f / scale.density;   /* a box ends on a whole screen pixel */
+        float foot = scale.logical_h - NK_UI_PROMPT_BAR_HEIGHT;
+        if (demos && nk_ui_element_rect(ui, NK_UI_ID(NK_UI_ID_SCREEN_LIBRARY, 0x70u), &below)) {
+            CHECK(below.y + below.h <= foot, "TEST THIS PC stays above the prompt bar");
+            foot = below.y;
+        }
+        if (!drawn || wizard.w + pixel < wizard_need || add.w + pixel < add_need ||
+            add.x + add.w > card.x + card.w || card.x < 0.0f || card.x + card.w > scale.logical_w ||
+            card.y + pixel < body.y || card.y + card.h > foot + pixel) {
+            fprintf(stderr, "FAIL: first-start card%s, %dx%d, %d%% text, host %d, demos %d, notice %d: buttons %.0f of "
+                    "%.0f and %.0f of %.0f, card %.0f to %.0f between %.0f and %.0f\n",
+                    longer_words ? " with longer words" : "", window[0], window[1], size,
+                    (int)host, demos, notice, (double)wizard.w, (double)wizard_need, (double)add.w, (double)add_need,
+                    (double)card.y, (double)(card.y + card.h), (double)body.y, (double)foot);
+            ++failures;
+        }
+        if (add.y >= wizard.y + wizard.h) ++two_rows;
+        nk_ui_destroy(ui);
+    }
+    CHECK(longer_words ? two_rows != 0u : two_rows == 0u,
+          "the first-start card's buttons take two rows for longer words alone");
+}
+
 /* TEST THIS PC: the demos that come with Nakagawa are listed apart from the
    user's games, on the first-start screen and under the grid, and a controller
    reaches them. */
@@ -3502,7 +3675,7 @@ static void test_router(void) {
           !nk_ui_router_push(router, (PlayerUiRoute)0) &&
           !nk_ui_router_replace(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
           !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_REMOVE + 1)) &&
-          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_UPDATE_QUESTION + 1)),
+          !nk_ui_router_push(router, (PlayerUiRoute)(PLAYER_UI_ROUTE_STEAM_ART + 1)),
           "router refuses routes it does not draw");
     CHECK(nk_ui_router_current(router) == PLAYER_UI_ROUTE_ABOUT &&
           nk_ui_router_depth(router) == 1u, "a refused route leaves the stack alone");
@@ -3804,6 +3977,12 @@ static NkUiViewport launcher_viewport(int width, int height, float display_scale
     return viewport;
 }
 
+/* The window of a flow case: `width` x `height` at 100 %, and as much larger as the scale. */
+static NkUiViewport flow_viewport(int width, int height) {
+    return launcher_viewport((int)ceilf((float)width * g_flow_display_scale),
+                             (int)ceilf((float)height * g_flow_display_scale), g_flow_display_scale);
+}
+
 /* Lays a flow case out in a launcher window of width x height pixels with
    glyphs as wide as the mono face, and says whether every box and text run is
    inside the window and no text is painted over. */
@@ -3813,7 +3992,7 @@ static const NkUiDrawList *flow_case_layout(FlowCase which, int width, int heigh
                                             NkUi **out_ui) {
     NkUiConfig config;
     NkUiTextBackend text = screen_test_text_backend();
-    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    NkUiViewport viewport = flow_viewport(width, height);
     NkUiScale scale = nk_ui_scale_for_viewport(&viewport);
     const NkUiDrawList *draw = NULL;
     NkUi *ui;
@@ -5942,6 +6121,16 @@ static void test_settings_pages(void) {
          PLAYER_UI_SETTINGS_REFRESH_ONLINE_PLAY_SERVERS, "Refresh list downloads it again"},
         {FLOW_SETTINGS_ONLINE_PLAY_SERVERS, PLAYER_UI_ID_SETTINGS_BACK, PLAYER_UI_SETTINGS_BACK,
          "Back leaves the picker"},
+        {FLOW_SETTINGS_ONLINE_STEAM_ART, PLAYER_UI_ID_SETTINGS_STEAM_ART, PLAYER_UI_SETTINGS_OPEN_STEAM_ART,
+         "the Steam artwork row opens its page"},
+        {FLOW_SETTINGS_STEAM_ART, PLAYER_UI_ID_STEAM_ART_KEY, PLAYER_UI_SETTINGS_EDIT_STEAM_ART_KEY,
+         "API key opens its editor"},
+        {FLOW_SETTINGS_STEAM_ART, PLAYER_UI_ID_STEAM_ART_NOT_NOW, PLAYER_UI_SETTINGS_BACK,
+         "NOT NOW leaves Steam artwork off"},
+        {FLOW_SETTINGS_STEAM_ART_ON, PLAYER_UI_ID_STEAM_ART_TURN_OFF,
+         PLAYER_UI_SETTINGS_STEAM_ART_TURN_OFF, "TURN OFF turns Steam artwork off"},
+        {FLOW_SETTINGS_STEAM_ART_ON, PLAYER_UI_ID_STEAM_ART_REMOVE_KEY,
+         PLAYER_UI_SETTINGS_STEAM_ART_REMOVE_KEY, "REMOVE KEY removes the key"},
         {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_COVER_ART, PLAYER_UI_SETTINGS_TOGGLE_COVER_ART,
          "the Download cover art switch toggles it"},
         {FLOW_SETTINGS_ONLINE, PLAYER_UI_ID_SETTINGS_CHEATS, PLAYER_UI_SETTINGS_TOGGLE_CHEATS,
@@ -11958,7 +12147,7 @@ static bool flow_case_lines_drawn_whole(FlowCase which, int width, int height, N
 /* Draws `which` again in `ui` at the size flow_case_layout laid it out at, two frames, as a
    scroll or an event takes effect on the next frame. */
 static const NkUiDrawList *flow_case_redraw(NkUi *ui, FlowCase which, int width, int height) {
-    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    NkUiViewport viewport = flow_viewport(width, height);
     NkUiScale scale;
     const NkUiDrawList *draw = NULL;
     viewport.text_size_pct = g_flow_text_size_pct;
@@ -14581,6 +14770,10 @@ static void test_game_page_text_is_never_cut(void) {
         {FLOW_SETTINGS_ONLINE_PLAY, NULL, 0u, "Settings > Online play", 125},
         {FLOW_SETTINGS_ONLINE_PLAY_CARD, NULL, 0u, "the Online play card", 125},
         {FLOW_SETTINGS_ACHIEVEMENTS_CARD, NULL, 0u, "RetroAchievements' consent card", 125},
+        {FLOW_SETTINGS_ONLINE_STEAM_ART, NULL, 0u, "Settings > Online with Steam artwork", 125},
+        {FLOW_SETTINGS_STEAM_ART, NULL, 0u, "Steam artwork's page", 125},
+        {FLOW_SETTINGS_STEAM_ART_KEY, NULL, 0u, "Steam artwork's page with a key", 125},
+        {FLOW_SETTINGS_STEAM_ART_ON, NULL, 0u, "Steam artwork's page once on", 125},
         {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, NULL, 0u, "RetroAchievements' sign-in form", 125},
         {FLOW_SETTINGS_ONLINE_SIGNED_IN, NULL, 0u, "Settings > Online, signed in", 125},
         {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_OUT, NULL, 0u, "RetroAchievements' sign-out question", 125},
@@ -16693,11 +16886,16 @@ static bool ring_is_cut(const NkUiDrawList *draw, NkUiId id) {
 static void test_focus_ring_shows_whole(void) {
     static const FlowCase pages[] = {FLOW_SETTINGS, FLOW_SETTINGS_ACE, FLOW_SETTINGS_ONLINE,
                                      FLOW_SETTINGS_ONLINE_PLAY_SERVERS, FLOW_PAGE_CHEATS};
-    static const struct { int w, h, pct; } sizes[] = {{1280, 720, 100}, {960, 540, 150}, {640, 480, 150}};
+    static const struct { int w, h, pct; float scale; bool contrast; } sizes[] = {
+        {1280, 720, 100, 1.0f, false}, {960, 540, 150, 1.0f, false}, {640, 480, 150, 1.0f, false},
+        /* #6033: between two whole scales a px of the ring can be one more than the list shows. */
+        {1280, 720, 100, 1.1f, false}, {1280, 720, 100, 1.1f, true}, {1280, 720, 100, 1.7f, true},
+        {640, 480, 150, 1.0f, true}};
     const int saved = g_flow_text_size_pct;
     for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
         const int w = sizes[s].w, h = sizes[s].h;
         g_flow_text_size_pct = sizes[s].pct;
+        g_flow_display_scale = sizes[s].scale;
         for (size_t p = 0; p < sizeof(pages) / sizeof(pages[0]); ++p) {
             NkUi *ui = NULL;
             NkUiPrefs prefs = {0};
@@ -16705,6 +16903,7 @@ static void test_focus_ring_shows_whole(void) {
             (void)flow_case_layout(pages[p], w, h, &ui);
             if (ui == NULL) continue;
             prefs.reduce_motion = true;
+            prefs.high_contrast_focus = sizes[s].contrast;
             nk_ui_set_prefs(ui, &prefs);
             for (int step = 0; step < 80; ++step) {
                 const NkUiDrawList *draw = NULL;
@@ -16714,8 +16913,9 @@ static void test_focus_ring_shows_whole(void) {
                 const NkUiId now = nk_ui_focused(ui);
                 if (now != before) ++walked;
                 if (now != 0u && ring_is_cut(draw, now)) {
-                    fprintf(stderr, "FAIL: %dx%d at %d%%, page %d: the ring round 0x%X is cut\n", w, h,
-                            sizes[s].pct, (int)pages[p], (unsigned)now);
+                    fprintf(stderr, "FAIL: %dx%d at %d%% text and %.2fx%s, page %d: the ring round 0x%X "
+                            "is cut\n", w, h, sizes[s].pct, (double)sizes[s].scale,
+                            sizes[s].contrast ? ", high contrast" : "", (int)pages[p], (unsigned)now);
                     ++failures;
                 }
             }
@@ -16724,6 +16924,7 @@ static void test_focus_ring_shows_whole(void) {
         }
     }
     g_flow_text_size_pct = saved;
+    g_flow_display_scale = 1.0f;
     {
         static const struct { int w, h; } windows[] = {{1280, 720}, {1280, 800}, {960, 540}, {640, 480}};
         NkUiTextBackend text = screen_test_text_backend();
@@ -19457,6 +19658,15 @@ static int capture_screens(const char *directory) {
              PLAYER_UI_ID_ONLINE_PLAY_NOT_NOW},
             {FLOW_SETTINGS_ACHIEVEMENTS_CARD, "settings-achievements-card",
              PLAYER_UI_ID_ACHIEVEMENTS_NOT_NOW},
+            {FLOW_SETTINGS_ONLINE_STEAM_ART, "settings-online-steam-art",
+             PLAYER_UI_ID_SETTINGS_STEAM_ART},
+            {FLOW_SETTINGS_STEAM_ART, "settings-steam-art", PLAYER_UI_ID_STEAM_ART_NOT_NOW},
+            {FLOW_SETTINGS_STEAM_ART_ON, "settings-steam-art-on", PLAYER_UI_ID_STEAM_ART_NOT_NOW},
+            {FLOW_PAGE_STEAM_ART_ASK, "steam-art-ask", PLAYER_UI_ID_STEAM_ART_SEARCH},
+            {FLOW_PAGE_STEAM_ART_NO_KEY, "steam-art-no-key", PLAYER_UI_ID_STEAM_ART_SEARCH},
+            {FLOW_PAGE_STEAM_ART_GAMES, "steam-art-games", PLAYER_UI_ID_STEAM_ART_ROW_BASE},
+            {FLOW_PAGE_STEAM_ART_PICTURES, "steam-art-pictures", PLAYER_UI_ID_STEAM_ART_ROW_BASE},
+            {FLOW_PAGE_STEAM_ART_REPLACE, "steam-art-replace", PLAYER_UI_ID_STEAM_ART_KEEP},
             {FLOW_SETTINGS_ACHIEVEMENTS_SIGN_IN, "settings-achievements-sign-in",
              PLAYER_UI_ID_ACHIEVEMENTS_USERNAME},
             {FLOW_SETTINGS_ONLINE_SIGNED_IN, "settings-online-signed-in",
@@ -21481,6 +21691,311 @@ static void test_add_to_steam_dialog(void) {
     }
 }
 
+static bool dump_text_says(const char *dump, const char *text);
+
+/* One press on a control of the flow case `which`, as a Find artwork op, or 0. */
+static unsigned steam_art_press(FlowCase which, NkUiId id) {
+    const PlayerUiAction pressed = activate_flow_button(id, which);
+    return pressed.kind == PLAYER_UI_ACTION_STEAM_ART && pressed.title_index == 3u
+               ? (unsigned)pressed.primary : 0u;
+}
+
+/* #2810: Find artwork, a stage at a time. The text that will be sent is on the page before Search;
+   a list names pictures without loading one; a picture that is there is replaced only by Replace,
+   and the question opens on Keep it. The consent page says both hosts and shows no key. */
+static void test_find_artwork(void) {
+    static char dump[CASE_DUMP_CAP];
+    static const FlowCase cases[] = {
+        FLOW_PAGE_STEAM_ART_ASK, FLOW_PAGE_STEAM_ART_NO_KEY, FLOW_PAGE_STEAM_ART_WAIT,
+        FLOW_PAGE_STEAM_ART_GAMES, FLOW_PAGE_STEAM_ART_PICTURES, FLOW_PAGE_STEAM_ART_PICTURE,
+        FLOW_PAGE_STEAM_ART_REPLACE, FLOW_SETTINGS_STEAM_ART, FLOW_SETTINGS_STEAM_ART_KEY,
+        FLOW_SETTINGS_STEAM_ART_ON};
+    NkSteamArtPage page;
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        CHECK(flow_case_fits(cases[i], 960, 540, dump, sizeof(dump)),
+              "Find artwork and its settings page fit the 960 x 540 minimum window");
+    }
+    CHECK(flow_case_fits(FLOW_PAGE_STEAM_ART_ASK, 1280, 800, dump, sizeof(dump)) &&
+              dump_says(dump, "Synthetic Untested Fixture") &&
+              dump_says(dump, NK_UI_EN_STEAM_ART_TEXT_HINT) &&
+              strstr(dump, "CHOSEN: COVER") != NULL && strstr(dump, "\"SEARCH\"") != NULL,
+          "the first stage shows the text Search sends, where to, and the kind of picture");
+    CHECK(steam_art_press(FLOW_PAGE_STEAM_ART_ASK, PLAYER_UI_ID_STEAM_ART_SEARCH) ==
+                  PLAYER_UI_STEAM_ART_SEARCH &&
+              steam_art_press(FLOW_PAGE_STEAM_ART_ASK, PLAYER_UI_ID_STEAM_ART_TEXT) ==
+                  PLAYER_UI_STEAM_ART_EDIT_TEXT &&
+              steam_art_press(FLOW_PAGE_STEAM_ART_ASK, PLAYER_UI_ID_STEAM_ART_USE_DISC_ID) ==
+                  PLAYER_UI_STEAM_ART_USE_DISC_ID &&
+              steam_art_press(FLOW_PAGE_STEAM_ART_ASK, PLAYER_UI_ID_STEAM_ART_KIND_BASE + 3u) ==
+                  PLAYER_UI_STEAM_ART_KIND_BASE + 3u,
+          "Search, Change, Use the disc ID and a kind each ask for themselves");
+    CHECK(player_ui_steam_art_kind(0u) == NK_STEAM_GRID_SLOT_PORTRAIT &&
+              player_ui_steam_art_kind(3u) == NK_STEAM_GRID_SLOT_LOGO,
+          "a kind's place names its slot");
+    CHECK(flow_case_fits(FLOW_PAGE_STEAM_ART_NO_KEY, 1280, 800, dump, sizeof(dump)) &&
+              dump_says(dump, NK_UI_EN_STEAM_ART_NO_KEY),
+          "a missing key is said in one sentence");
+    CHECK(flow_case_fits(FLOW_PAGE_STEAM_ART_WAIT, 1280, 800, dump, sizeof(dump)) &&
+              strstr(dump, "Searching...") != NULL && strstr(dump, "\"CANCEL\"") != NULL &&
+              strstr(dump, "\"SEARCH\"") == NULL &&
+              activate_flow_button(PLAYER_UI_ID_STEAM_ART_BACK, FLOW_PAGE_STEAM_ART_WAIT).kind ==
+                  PLAYER_UI_ACTION_BACK,
+          "a request on its way offers Cancel and nothing else");
+    CHECK(flow_case_fits(FLOW_PAGE_STEAM_ART_GAMES, 1280, 800, dump, sizeof(dump)) &&
+              strstr(dump, "SYNTHETIC FIXTURE (2007)") != NULL &&
+              steam_art_press(FLOW_PAGE_STEAM_ART_GAMES, PLAYER_UI_ID_STEAM_ART_ROW_BASE + 1u) ==
+                  PLAYER_UI_STEAM_ART_GAME_BASE + 1u,
+          "each game found is a row, with its year when there is one");
+    CHECK(flow_case_fits(FLOW_PAGE_STEAM_ART_PICTURES, 1280, 800, dump, sizeof(dump)) &&
+              strstr(dump, "1. 600 X 900, BY SYNTHETIC AUTHOR") != NULL &&
+              strstr(dump, "\"2. 600 X 900\"") != NULL &&
+              steam_art_press(FLOW_PAGE_STEAM_ART_PICTURES, PLAYER_UI_ID_STEAM_ART_ROW_BASE) ==
+                  PLAYER_UI_STEAM_ART_PICTURE_BASE,
+          "each picture is a row by size and author");
+    CHECK(steam_art_press(FLOW_PAGE_STEAM_ART_PICTURE, PLAYER_UI_ID_STEAM_ART_USE_PICTURE) ==
+              PLAYER_UI_STEAM_ART_USE_PICTURE,
+          "the picked picture has Use this picture");
+    CHECK(flow_case_fits(FLOW_PAGE_STEAM_ART_REPLACE, 1280, 800, dump, sizeof(dump)) &&
+              dump_says(dump, NK_UI_EN_STEAM_ART_REPLACE_QUESTION) &&
+              strstr(dump, "USE THIS PICTURE") == NULL &&
+              steam_art_press(FLOW_PAGE_STEAM_ART_REPLACE, PLAYER_UI_ID_STEAM_ART_KEEP) ==
+                  PLAYER_UI_STEAM_ART_KEEP &&
+              steam_art_press(FLOW_PAGE_STEAM_ART_REPLACE, PLAYER_UI_ID_STEAM_ART_REPLACE) ==
+                  PLAYER_UI_STEAM_ART_REPLACE,
+          "a picture that is there is a question with two answers");
+    memset(&page, 0, sizeof(page));
+    page.stage = NK_STEAM_ART_STAGE_PICTURE;
+    CHECK(player_ui_steam_art_focus(&page, true) == PLAYER_UI_ID_STEAM_ART_KEEP &&
+              player_ui_steam_art_focus(&page, false) == PLAYER_UI_ID_STEAM_ART_USE_PICTURE,
+          "the question opens on Keep it");
+    page.busy = NK_STEAM_ART_WORK_PICTURE;
+    CHECK(player_ui_steam_art_focus(&page, false) == PLAYER_UI_ID_STEAM_ART_BACK,
+          "a request opens on Cancel");
+    CHECK(flow_case_fits(FLOW_SETTINGS_STEAM_ART, 1920, 1080, dump, sizeof(dump)) &&
+              dump_text_says(dump, "To www.steamgriddb.com: your API key") &&
+              dump_text_says(dump, "To cdn2.steamgriddb.com: a request for each picture you pick.") &&
+              strstr(dump, "\"API KEY: ENTER\"") != NULL &&
+              activate_flow_button(PLAYER_UI_ID_STEAM_ART_TURN_ON, FLOW_SETTINGS_STEAM_ART).kind ==
+                  PLAYER_UI_ACTION_NONE,
+          "the consent page names both hosts and what each gets, and needs a key to turn on");
+    CHECK(flow_case_fits(FLOW_SETTINGS_STEAM_ART_ON, 1920, 1080, dump, sizeof(dump)) &&
+              strstr(dump, "\"API KEY: ****************\"") != NULL &&
+              dump_text_says(dump, NK_UI_EN_SETTINGS_STEAM_ART_KEY_SESSION) &&
+              strstr(dump, "\"TURN ON\"") == NULL,
+          "once on, the key is stars and the page says where it is kept");
+    for (int pct = 100; pct <= 150; pct += 50) {
+        const int saved = g_flow_text_size_pct;
+        g_flow_text_size_pct = pct;
+        CHECK(flow_case_shows_whole(FLOW_SETTINGS_STEAM_ART, 960, 540, "TURN ON") &&
+                  flow_case_shows_whole(FLOW_SETTINGS_STEAM_ART, 960, 540, "NOT NOW"),
+              "TURN ON and NOT NOW show whole before any scroll");
+        g_flow_text_size_pct = saved;
+    }
+    /* Once a key is there TURN ON can be pressed, so what is sent shows beside it before any
+       scroll: its heading and the first line, which names the host and the key, with the longest
+       sentence about where the key is kept under it.
+       Failing before: at 150% only the top edge of the list's box showed. */
+    for (int pct = 100; pct <= 150; pct += 25) {
+        static const int sizes[][2] = {{960, 540}, {1280, 720}, {640, 480}};
+        const NkUiId first_sent = NK_UI_ID(NK_UI_ID_SCREEN_SETTINGS, 0x001000u + 0xBD2u);
+        const int saved = g_flow_text_size_pct;
+        g_flow_text_size_pct = pct;
+        for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+            const int w = sizes[i][0], h = sizes[i][1];
+            NkUi *ui = NULL;
+            const NkUiDrawList *draw = flow_case_layout(FLOW_SETTINGS_STEAM_ART_KEY, w, h, &ui);
+            const NkUiDrawCmd *line = NULL;
+            for (uint32_t k = 0u; draw != NULL && line == NULL && k < draw->ncmd; ++k) {
+                const NkUiTextRun *run = (const NkUiTextRun *)draw->cmd[k].custom;
+                if (draw->cmd[k].kind == NK_UI_DRAW_TEXT && draw->cmd[k].element_id == first_sent &&
+                    run != NULL && run->length > 23u &&
+                    memcmp(run->text, "To www.steamgriddb.com:", 23u) == 0) {
+                    line = &draw->cmd[k];
+                }
+            }
+            const bool heading = draw_shows_whole(draw, NK_UI_EN_SETTINGS_STEAM_ART_DATA_HEADING, w, h);
+            const bool first = line != NULL && memcmp(line->clip, line->bounds, sizeof(line->clip)) == 0;
+            const bool turn_on = draw_button_on_screen(draw, PLAYER_UI_ID_STEAM_ART_TURN_ON, w, h);
+            if (!heading || !first || !turn_on) {
+                fprintf(stderr, "FAIL: %dx%d at %d%%: heading %d, the first line of what is sent %d, "
+                        "TURN ON %d in view whole\n", w, h, pct, heading, first, turn_on);
+                ++failures;
+            }
+            if (ui != NULL) nk_ui_destroy(ui);
+        }
+        g_flow_text_size_pct = saved;
+    }
+    {
+        /* Its row on the Online page, after Download cover art and before Show news, where Add
+           to Steam can work; the page without it is every other case's. */
+        NkUi *ui = NULL;
+        CHECK(flow_case_fits(FLOW_SETTINGS_ONLINE, 1280, 800, dump, sizeof(dump)) &&
+                  strstr(dump, "STEAMGRIDDB") == NULL,
+              "a system with no Add to Steam has no Steam artwork row");
+        (void)flow_case_layout(FLOW_SETTINGS_ONLINE_STEAM_ART, 1280, 800, &ui);
+        CHECK(ui != NULL, "lay out the Online page with the Steam artwork row");
+        if (ui == NULL) return;
+        nk_ui_focus(ui, PLAYER_UI_ID_SETTINGS_COVER_ART);
+        for (size_t step = 0u; step < 3u; ++step) {
+            static const NkUiId order[] = {PLAYER_UI_ID_SETTINGS_COVER_ART,
+                                           PLAYER_UI_ID_SETTINGS_STEAM_ART,
+                                           PLAYER_UI_ID_SETTINGS_NEWS};
+            nk_ui_begin(ui, 0.0);
+            (void)draw_flow_case(ui, FLOW_SETTINGS_ONLINE_STEAM_ART);
+            (void)nk_ui_end(ui);
+            CHECK(nk_ui_focused(ui) == order[step], "Down reaches the Steam artwork row in turn");
+            push_nav(ui, NK_UI_DIR_DOWN);
+        }
+        nk_ui_destroy(ui);
+    }
+    {
+        /* The key's editor draws stars only, and no count. */
+        static char typed[NK_STEAM_ART_KEY_MAX + 1u];
+        UiKeyboard keyboard;
+        PlayerUiNicknameModel editor;
+        NkUiConfig config;
+        NkUi *ui;
+        memset(&config, 0, sizeof(config));
+        config.host = NK_UI_HOST_LAUNCHER;
+        ui = screen_ui_create(&config);
+        CHECK(ui != NULL, "create the key editor's UI");
+        if (ui == NULL) return;
+        (void)snprintf(typed, sizeof(typed), "synthetic-key");
+        ui_keyboard_init(&keyboard, typed, NK_STEAM_ART_KEY_MAX, player_ui_steam_key_accepts, NULL);
+        memset(&editor, 0, sizeof(editor));
+        editor.steam_key_mode = true;
+        editor.keyboard = &keyboard;
+        editor.logical_width = 1280.0f;
+        editor.logical_height = 800.0f;
+        set_test_viewport(ui, 1280, 800);
+        nk_ui_begin(ui, 0.0);
+        (void)player_ui_screen_nickname(ui, &editor);
+        (void)end_frame(ui);
+        (void)dump_frame(ui, dump, sizeof(dump));
+        CHECK(strstr(dump, "synthetic-key") == NULL && strstr(dump, "\"*************|\"") != NULL &&
+                  strstr(dump, "bytes") == NULL,
+              "the key's editor shows one star a character, never the key");
+        nk_ui_destroy(ui);
+    }
+}
+
+/* Whether element `id` says `wanted`, but for the spaces a line can end with. */
+static bool draw_words_are(const NkUiDrawList *draw, NkUiId id, const char *wanted) {
+    static char joined[CASE_DUMP_CAP];
+    const char *at = joined;
+    if (draw_text_joined(draw, id, joined, sizeof(joined)) == 0u) return false;
+    for (;; ++at, ++wanted) {
+        while (*at == ' ') ++at;
+        while (*wanted == ' ') ++wanted;
+        if (*at != *wanted) return false;
+        if (*at == '\0') return true;
+    }
+}
+
+/* ... and every line of it is drawn whole: none is cut by the card's edges. */
+static bool text_drawn_whole(const NkUiDrawList *draw, NkUiId id, const char *wanted) {
+    if (draw == NULL || !draw_words_are(draw, id, wanted)) return false;
+    for (uint32_t i = 0u; i < draw->ncmd; ++i) {
+        const NkUiDrawCmd *cmd = &draw->cmd[i];
+        if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != id) continue;
+        if (!command_shows(cmd) || memcmp(cmd->clip, cmd->bounds, sizeof(cmd->clip)) != 0) return false;
+    }
+    return true;
+}
+
+static NkUiScale steam_scale(int width, int height) {
+    NkUiViewport viewport = launcher_viewport(width, height, 1.0f);
+    viewport.text_size_pct = g_flow_text_size_pct;
+    return nk_ui_scale_for_viewport(&viewport);
+}
+
+/* Whether Add to Steam's answer is on screen as soon as it is there, whole and with the button that has
+   the focus, though the card is taller than the window. `focus` is where the launcher puts it for the
+   answer (player_ui_steam_op). */
+static bool steam_answer_in_view(int width, int height, const char *answer, NkUiId focus) {
+    NkUi *ui = NULL;
+    const NkUiScale scale = steam_scale(width, height);
+    const NkUiDrawList *draw = NULL;
+    bool shown;
+    g_steam_status = "";
+    (void)flow_case_layout(FLOW_PAGE_STEAM, width, height, &ui);
+    if (ui == NULL) return false;
+    g_flow_width = scale.logical_w;
+    g_flow_height = scale.logical_h;
+    for (int frame = 0; frame < 12; ++frame) {
+        if (frame == 0) nk_ui_focus(ui, PLAYER_UI_ID_STEAM_ADD);
+        if (frame == 6) {
+            g_steam_status = answer;
+            nk_ui_focus(ui, focus);
+        }
+        nk_ui_begin(ui, (double)frame / 60.0);
+        (void)draw_flow_case(ui, FLOW_PAGE_STEAM);
+        draw = end_frame(ui);
+    }
+    g_flow_width = 1280.0f;
+    g_flow_height = 800.0f;
+    g_steam_status = NULL;
+    shown = text_drawn_whole(draw, FLOW_ID_STATUS, answer) &&
+            draw_shows_whole(draw, focus == PLAYER_UI_ID_STEAM_ADD ? "ADD TO STEAM" : "BACK", width, height);
+    nk_ui_destroy(ui);
+    return shown;
+}
+
+/* #5660: at larger text the answer stood below the card's visible part, and nothing seemed to happen.
+   MUTANT: draw the answer under the buttons -- it is below the card's lower edge at 150 %. */
+static void test_steam_answer_is_in_view(void) {
+    static const char added[] = "Added Synthetic Untested Fixture to Steam. Start Steam to find it in your "
+                                "library; no restart is needed. Steam had no list of non-Steam games yet, so "
+                                "there was nothing to back up.";
+    static const char running[] = "Steam is running, so nothing was changed: Steam rewrites its list of games "
+                                  "when it exits. Exit Steam (Steam menu, Exit), then choose Add to Steam "
+                                  "again. Nakagawa never closes Steam. No restart is needed after that: Steam "
+                                  "reads the shortcut when it starts.";
+    static const struct { int w; int h; } sizes[] = {{1280, 720}, {960, 540}};
+    static const int text_sizes[] = {100, 150};
+    const int saved = g_flow_text_size_pct;
+    for (int note = 0; note < 2; ++note) {
+        g_steam_achievements = note != 0;
+        for (size_t t = 0u; t < sizeof(text_sizes) / sizeof(text_sizes[0]); ++t) {
+            g_flow_text_size_pct = text_sizes[t];
+            for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+                char message[160];
+                (void)snprintf(message, sizeof(message),
+                               "Add to Steam's answer comes into view at %d x %d, %d%% text%s", sizes[z].w,
+                               sizes[z].h, text_sizes[t], note ? ", with the achievements sentence" : "");
+                CHECK(steam_answer_in_view(sizes[z].w, sizes[z].h, added, PLAYER_UI_ID_STEAM_BACK),
+                      message);
+                CHECK(steam_answer_in_view(sizes[z].w, sizes[z].h, running, PLAYER_UI_ID_STEAM_ADD),
+                      message);
+            }
+        }
+    }
+    g_steam_achievements = false;
+
+    /* What the shortcut starts can be one long word: it breaks inside its box, and nothing is lost. */
+    g_steam_command = "nakagawa_player_with_a_very_long_program_name_that_a_user_gave_it_and_never_ends.exe "
+                      "--launch-title=TEST00005";
+    g_flow_text_size_pct = 150;
+    for (size_t z = 0u; z < sizeof(sizes) / sizeof(sizes[0]); ++z) {
+        NkUi *ui = NULL;
+        const NkUiDrawList *draw = flow_case_layout(FLOW_PAGE_STEAM, sizes[z].w, sizes[z].h, &ui);
+        NkUiRect box;
+        const NkUiScale scale = steam_scale(sizes[z].w, sizes[z].h);
+        bool inside = ui != NULL && nk_ui_element_rect(ui, FLOW_ID_ROWS, &box) &&
+                      draw_words_are(draw, FLOW_ID_ITEMS + 1u, g_steam_command);
+        for (uint32_t i = 0u; inside && i < draw->ncmd; ++i) {
+            const NkUiDrawCmd *cmd = &draw->cmd[i];
+            if (cmd->kind == NK_UI_DRAW_TEXT && cmd->element_id == FLOW_ID_ITEMS + 1u)
+                inside = (float)cmd->bounds[2] <= (box.x + box.w) * scale.density + 0.5f;
+        }
+        CHECK(inside,
+              "a long program name stays inside Add to Steam's box, whole");
+        if (ui != NULL) nk_ui_destroy(ui);
+    }
+    g_steam_command = NULL;
+    g_flow_text_size_pct = saved;
+}
+
 static PlayerUiAction activate_android_button(NkUiId id, const PlayerUiAndroidModel *model) {
     NkUiConfig config;
     NkUiEvent activate;
@@ -22710,8 +23225,8 @@ static void test_update_question(void) {
               "only a button answers, Yes with 1 and No with 0");
     }
     CHECK(dump_says(dump, "Tell me when a newer version is out?"), "the question");
-    CHECK(dump_says(dump, "Nakagawa asks GitHub once each time it starts. You can change this in "
-                          "Settings > Updates."), "and what Yes does");
+    CHECK(dump_says(dump, "Nakagawa checks GitHub when it starts. You can turn this off in Settings."),
+          "and what Yes does");
     NkUiRect yes, no;
     CHECK(nk_ui_element_rect(ui, PLAYER_UI_ID_UPDATE_QUESTION_YES, &yes) &&
               nk_ui_element_rect(ui, PLAYER_UI_ID_UPDATE_QUESTION_NO, &no) &&
@@ -22728,7 +23243,21 @@ static void test_update_question(void) {
                                                  labels[b]), "the question's buttons are whole");
         }
         CHECK(flow_case_text_holds(FLOW_PAGE_UPDATE_QUESTION, sizes[i].w, sizes[i].h, FLOW_ID_LEAD,
-                                   "Updates."), "its text is there to the last word");
+                                   "Settings."), "its text is there to the last word");
+        /* Its lines, as first laid out: each a whole run inside the window. */
+        NkUi *page = NULL;
+        const NkUiDrawList *draw = flow_case_layout(FLOW_PAGE_UPDATE_QUESTION, sizes[i].w, sizes[i].h, &page);
+        uint32_t lines = 0u, cut = 0u;
+        for (uint32_t c = 0u; draw != NULL && c < draw->ncmd; ++c) {
+            const NkUiDrawCmd *cmd = &draw->cmd[c];
+            if (cmd->kind != NK_UI_DRAW_TEXT || cmd->element_id != FLOW_ID_LEAD) continue;
+            ++lines;
+            if (!command_shows(cmd) || memcmp(cmd->clip, cmd->bounds, sizeof(cmd->clip)) != 0 ||
+                cmd->bounds[0] < 0 || cmd->bounds[1] < 0 || cmd->bounds[2] > sizes[i].w ||
+                cmd->bounds[3] > sizes[i].h) ++cut;
+        }
+        CHECK(lines > 0u && cut == 0u, "its text is whole without scrolling");
+        if (page != NULL) nk_ui_destroy(page);
     }
     g_flow_text_size_pct = saved;
 }
@@ -26816,6 +27345,8 @@ int main(int argc, char **argv) {
     test_missing_file_name_stays_in_its_box();
     test_update_page_linux_words();
     test_add_to_steam_dialog();
+    test_find_artwork();
+    test_steam_answer_is_in_view();
     test_build_for_android_dialog();
     test_android_ready_card_deep_path_and_widths();
     test_title_shows_build_for_android();
@@ -26869,6 +27400,8 @@ int main(int argc, char **argv) {
     test_pressed_row_stays_in_view_at_larger_text();
     test_download_size_shows_with_its_buttons();
     test_library_demos();
+    test_library_empty_card_holds_its_buttons(false);
+    test_library_empty_card_holds_its_buttons(true);
     test_library_render_notices();
     test_title_render_notice_full_text();
     test_shared_disc_id_image_labels();

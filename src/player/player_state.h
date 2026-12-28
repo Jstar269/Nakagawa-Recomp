@@ -23,6 +23,7 @@
 #include "update_check.h"
 #include "discord_presence.h"
 #include "cover_art.h"
+#include "steam_art.h"
 #include "adhoc_servers.h"
 #include "cheat_db.h"
 #include "news.h"
@@ -670,6 +671,10 @@ typedef struct {
     /* Opt-in cover art (#2632): fetch Redump-matched PSP box art from thumbnails.libretro.com
        to the local cache folder. Off by default. */
     bool download_cover_art;
+    /* Opt-in Steam artwork (#2810): Find artwork on Add to Steam may ask SteamGridDB with the
+       user's own key. False by default; only its consent page turns it on. The key is never in
+       these settings or in this file (steam_art_key in main.c). */
+    bool steam_artwork;
     /* Cheats (#2639): a launch applies the user's CWCheat file for the title,
        cheats/<DISC-ID>.ini in the user data folder, and the game shows a marker while any
        cheat is on (src/rt/cheats.h). Off by default; an optional "cheats" key in the file. */
@@ -1459,10 +1464,11 @@ struct PlayerApp {
     SetupWizardState wizard;
     PlayerPackageBuildPreflight package_build_preflight;
     PackageBuildSession build_session;
-    /* The stretch the system is kept awake for (player_app_update_build_awake), and whether the
-       system took the request, so only one it took is given back. */
+    /* The stretch the system is kept awake for (player_app_update_build_awake), and where its
+       request stands, so only one that holds, or may yet, is given back. */
     bool build_awake;
-    bool build_awake_granted;
+    NkAwake build_awake_request;
+    bool build_awake_refusal_said;  /* the log says once that the PC may sleep */
     bool asking_cancel;  /* the question over the build or build tools progress card */
     /* The build session whose failure or cancellation has been shown, so the
        main loop shows it once and the user can leave the card (#1277). */
@@ -1789,6 +1795,12 @@ struct PlayerApp {
        Settings > Build tools and cache alone (#4762, #4763). Another action or leaving the
        page clears it (player_app_set_view). Includes the folder of moved build tools. */
     char settings_result[NK_MAX_PATH + 128];
+    /* Steam artwork (#2810): the Find artwork page, whether its consent page shows over Settings >
+       Online, and what is known of the key: its length and where it is kept, never the key. */
+    NkSteamArtPage steam_art;
+    bool steam_art_settings_open;
+    size_t steam_art_key_chars;
+    const char *steam_art_key_note;
     /* Cover art cache state (#2632): a refresh bumps the generation, so a batch started
        before it no longer counts, and missing covers are asked for once more; size_label backs
        Settings > Build tools and cache without stat'ing every frame. */
@@ -4379,13 +4391,14 @@ void player_app_cancel_package_build(PlayerApp *app);
 /* Keep the PC awake while it builds (#5855): one request from the first build or tools download
    until nothing builds, a cancelled build's process has ended, and the queue starts no next game
    by itself. The player loop calls it once per pass, after the queue's step, always on the
-   main thread. A refused request is one log line per stretch. */
+   main thread, and it never waits for the system's answer. The first refused request is one log
+   line; the next ones are not said again. */
 void player_app_update_build_awake(PlayerApp *app);
 /* The player closes, or an unattended set-up is over: give the request back whatever runs. */
 void player_app_end_build_awake(PlayerApp *app);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 /* Test seam: the request itself, nk_platform_keep_awake unless a test counts it. */
-extern bool (*g_player_state_test_keep_awake)(bool on);
+extern NkAwake (*g_player_state_test_keep_awake)(bool on);
 #endif
 /* Back and the visible Cancel button on either build flow card. */
 void player_app_back_from_build(PlayerApp *app);
@@ -4617,6 +4630,10 @@ void player_app_cover_art_result(PlayerApp *app, const char *sha1, NkCoverArtSta
    says it when the page opens next. */
 void player_app_finish_cover_art_refresh(PlayerApp *app);
 void player_app_toggle_download_cover_art(PlayerApp *app);
+/* Steam artwork (#2810): opens or closes its page over Settings > Online, and turns it on (only
+   from that page and with a key) or off. Turning it off also drops a request on its way. */
+void player_app_show_steam_art_settings(PlayerApp *app, bool open);
+bool player_app_set_steam_artwork(PlayerApp *app, bool on);
 /* Settings > Online and developer options: the Cheats switch (#2639), stored. */
 void player_app_toggle_cheats(PlayerApp *app);
 /* The card of the build session's own build, which Try again builds again. */
@@ -4679,6 +4696,10 @@ const char *player_app_achievements_status_line(const PlayerApp *app);
 void player_app_achievements_start_over(PlayerApp *app);
 /* Whether the reason is the game itself (#5659), so nothing the user does would load a set. */
 bool player_app_achievements_unsupported(const PlayerApp *app, int game_index);
+/* Whether the running game, started again with the settings as they are now, could track
+   achievements (#6031). False when no game runs, when the launcher can't tell which of the
+   library's games it is, or when player_app_achievements_block has a reason for that game. */
+bool player_app_restart_would_track(const PlayerApp *app);
 /* How long no saved unlock is looked at after a look for such games (#5693). None, so the next
    send is looked at too, unless a disc image took more than a second to fail (failed_read_ms), on
    a drive that does not answer: then 30 seconds, and twice the last wait (last_ms) up to 10
@@ -4874,5 +4895,19 @@ PlayerSteamOutcome player_steam_add(PlayerSteamPlan *plan, size_t account,
 size_t player_steam_outcome_text(const PlayerSteamPlan *plan, char *out, size_t out_size);
 /* Whether the outcome is a success the user can act on (ADDED, UPDATED, ALREADY). */
 bool player_steam_outcome_ok(PlayerSteamOutcome outcome);
+
+/* Writes one picture the player chose (#2810) into Steam's folder for this game's shortcut
+ * (nk_steam_write_grid_picture). ASK: a picture is already there and nothing was written; the
+ * player's yes calls again with replace. `text` gets the sentence for the page ("" for ASK). */
+typedef enum {
+    PLAYER_STEAM_PICTURE_SAVED = 0,
+    PLAYER_STEAM_PICTURE_ASK,
+    PLAYER_STEAM_PICTURE_FAILED
+} PlayerSteamPictureResult;
+PlayerSteamPictureResult player_steam_save_picture(const PlayerSteamPlan *plan, size_t account,
+                                                   NkSteamGridSlot slot, const uint8_t *png,
+                                                   size_t png_size, bool replace,
+                                                   NkSteamRunningFn running, char *text,
+                                                   size_t text_size);
 
 #endif /* NAKAGAWA_PLAYER_STATE_H */

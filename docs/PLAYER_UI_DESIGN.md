@@ -162,15 +162,16 @@ Labels, chips and eyebrows are drawn in caps (`nk_ui_caps`); the words stay sent
   The gap therefore never covers the control's own edge, and a primary button, which has the accent's own colour, never
   joins its ring; at half size, 640x480, the three are 1, 2 and 1 pixels, the whole 8 px. `test_focus_ring_contrast` in
   `tests/native/test_launcher_secret.c` computes the figures from the colours of every launcher theme and checks the
-  edge and the gap round a primary button at eight window sizes, at every width from 640 to 1279 and at every display
-  scale from 100 to 400 %; `test_focus_ring_shows_whole` in
+  edge and the gap round a primary button, in both rings, at eight window sizes, at every width from 640 to 1279 and at
+  every display scale from 100 to 400 %; `test_focus_ring_shows_whole` in
   `tests/native/test_player_screens.c` checks lists' first and last rows and the library's tiles. The game's own
   dialogs, save list and keyboard (`ace_ui.c`) draw no ring: the
   chosen button, row or key has an accent fill and edge on their own panel, at least 4.5:1 over a white picture.
 - The ring is one element whichever control has it, so when focus moves Clay sees it change parent and eases it
   across over `NK_UI_MOTION_FAST`. A control that was not on screen in the last frame, a new page's, gets a new ring
   at once rather than one flying in from the last page (`test_focus_ring_moves`).
-- High-contrast focus (`NkUiPrefs.high_contrast_focus`): a 4 px white ring between 2 px black keylines. The
+- High-contrast focus (`NkUiPrefs.high_contrast_focus`): a 4 px white ring between 2 px black keylines, each a whole number of
+  device pixels counted from the control's drawn edge, as in the standard ring. The
   launcher and the in-game menu draw it when Settings > Accessibility > Contrast is On, or Automatic while
   Windows uses a contrast theme. The launcher passes the choice to the game as `SR_HIGH_CONTRAST_FOCUS`
   (`on`, `off` or `system` for Automatic).
@@ -558,7 +559,7 @@ The sorts are those three. Find is one
 model for every input: a Find action (a button, and a controller button) opens a find box that filters the library
 as you type, with an on-screen keyboard for controllers, and Esc or B clears and closes it. Typing a letter to open it
 would collide with the letter shortcuts, so "/" and Ctrl+F open it from a hardware keyboard and every letter shortcut stays (#1742). A library holds up to 4096 games; only the page shown reads
-its disc icons and checks its packages, so a page of a large library costs what a small library does. Empty library: one centred 640 px card with a disc icon, `TITLE` "Add your first game", a `BODY`
+its disc icons and checks its packages, so a page of a large library costs what a small library does. Empty library: one centred 640 px card (wider with larger text, up to 960 px) with a disc icon, `TITLE` "Add your first game", a `BODY`
 line, the primary START SETUP WIZARD button (the default focus), CHOOSE A DISC IMAGE, and a caption about dropping a
 disc image onto the window. On a device that is not a desktop computer (`nk_device_is_pc`: Android, or a Steam Deck) the
 card, TEST THIS DEVICE, the setup wizard and the title page say "this device" instead of "this PC". Android's window
@@ -691,8 +692,8 @@ an installed build never asks, and no setting turns the question off. Prompt bar
 
 Asked once, over the library, after the nickname prompt (#5840; when it opens:
 [`ONLINE_FEATURES.md`](ONLINE_FEATURES.md#update-check)). The Stop game card's shape: the title "Tell me when a newer
-version is out?", one `BODY_S` line in `paper` ("Nakagawa asks GitHub once each time it starts. You can change this in
-Settings > Updates."), then YES (primary, the first focus) and NO. Back and closing the window are NO. Another view
+version is out?", one `BODY_S` line in `paper` ("Nakagawa checks GitHub when it starts. You can turn this off in
+Settings."), then YES (primary, the first focus) and NO. Back and closing the window are NO. Another view
 over the library takes the question down unanswered, and it comes back with the library. A press made before the card
 was drawn does not answer it. Prompt bar: MOVE, SELECT, NO.
 
@@ -861,7 +862,7 @@ several accounts, WHICH STEAM ACCOUNT? in `LABEL_S` `muted` heads a row of small
 with the account's Steam name (or "Account *ID*" when Steam has no name for it); the chosen one is `PRIMARY` and
 reads "CHOSEN: *name*", so colour is not the only sign. One `BODY_S` `muted` line says "Exit Steam first: it
 rewrites this list when it exits."; a portable copy adds that moving its folder needs Add to Steam again here. Then
-ADD TO STEAM (`PRIMARY`, the first focus: it only adds, after a backup) and BACK.
+ADD TO STEAM (`PRIMARY`, the first focus: it only adds, after a backup), FIND ARTWORK and BACK.
 
 A `BODY_S` line under the buttons says what the last add did and what to do, in `ready` for an added or updated
 shortcut and `warning` for a refusal: added (start Steam to find it; no restart is needed; where the copy of the
@@ -870,6 +871,21 @@ and collections stay), already there (nothing changed), Steam running (nothing c
 Add to Steam again; no restart follows), the list unreadable (left as it was), or no verified backup (nothing
 changed). With no Steam, no signed-in account, or a system where Nakagawa cannot find Steam itself, the card shows
 only that sentence in `warning` and BACK. Back closes the card. Prompt bar: MOVE, SELECT, BACK.
+
+### Find artwork (built)
+
+FIND ARTWORK on Add to Steam opens a flow card, 640 px wide, for one picture from SteamGridDB (#2810). The eyebrow is
+STEAM ARTWORK, then the game's name. The card has one stage at a time, and BACK goes back one:
+
+1. SEARCH FOR over the exact text SEARCH sends, with CHANGE, USE THE TITLE and USE THE DISC ID, then the kind of
+   picture (the chosen one is `PRIMARY` and reads "CHOSEN: *kind*"). SEARCH has the focus.
+2. The games found, one small button a row, with the year when SteamGridDB gives one.
+3. That game's pictures, one a row, by number, size and author. No picture is loaded for this list.
+4. The picked picture, whole, with its size and author, and USE THIS PICTURE. When Steam already has a picture there,
+   a question takes its place, with KEEP IT focused first and REPLACE.
+
+While a request is on its way, the card shows only what it is doing and CANCEL. What is missing or went wrong is one
+`BODY_S` sentence in `warning` above the buttons, and a saved picture one in `ready`.
 
 ### Build for Android (built)
 
@@ -1684,8 +1700,8 @@ The gates:
    `nk_ui_child_id`). Ids follow one scheme (`src/ui/nk_ui.h`): a screen makes its ids with its own macro over
    `NK_UI_ID(screen, offset)`, the screen's byte coming from the table there, so two screens never collide; a run of
    ids made by adding to a base declares `<BASE>_SPAN`, and nothing else may fall inside it; ids that several screens
-   name are `PLAYER_UI_ID_*` in screen 0x00. `PlayerUiIdSourceTests` in `tests/native/test_player_ui.py` checks the
-   table, the ranges and the spans, and the screen tests fail on any id Clay reports twice in one frame.
+   name are `PLAYER_UI_ID_*` in screen 0x00. `tools/test_player_ui_numbers.py` checks the table, the ranges
+   and the spans, and the screen tests fail on any id Clay reports twice in one frame.
 2. `mingw32-make nk-ui-player-screens-selftest` compares the draw-list dumps in `tests/fixtures/nk_ui/*.golden` and runs
    the layout checks (ring outside the focused card, centred labels, grid gaps). After an intended change, run
    `build/test_player_screens --write-goldens` and say in the pull request why each golden changed.

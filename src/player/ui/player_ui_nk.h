@@ -11,6 +11,7 @@
 #include "../../core/nk_platform.h" /* NkHostKind: the words a screen uses for the host */
 #include "../package_builder.h"
 #include "../news.h"
+#include "../steam_art.h"            /* the Find artwork page's stages and lists */
 #include "ui_keyboard.h"             /* its on-screen keyboard */
 
 #include <stdbool.h>
@@ -52,7 +53,8 @@ typedef enum {
     PLAYER_UI_ROUTE_ANDROID = 13,  /* a title's Build for Android (#3956, Experimental) */
     PLAYER_UI_ROUTE_LEAVE = 14,    /* Back at the library: leave full screen or quit (#5343) */
     PLAYER_UI_ROUTE_ADD_BUILD = 15, /* "Add this game build?" before a build from the inbox */
-    PLAYER_UI_ROUTE_UPDATE_QUESTION = 16 /* "Tell me when a newer version is out?" (#5840) */
+    PLAYER_UI_ROUTE_UPDATE_QUESTION = 16, /* "Tell me when a newer version is out?" (#5840) */
+    PLAYER_UI_ROUTE_STEAM_ART = 17 /* Add to Steam's Find artwork (#2810) */
 } PlayerUiRoute;
 
 /* The player's version: the one place it is written. The About page shows
@@ -176,6 +178,8 @@ typedef enum {
     PLAYER_UI_ACTION_ADD_TO_STEAM,      /* the title page's Add to Steam (#2152) */
     PLAYER_UI_ACTION_STEAM,             /* an Add to Steam dialog control; .primary carries
                                            the op (PlayerUiSteamOp) */
+    PLAYER_UI_ACTION_STEAM_ART,         /* a Find artwork control; .primary carries the op
+                                           (PlayerUiSteamArtOp) */
     PLAYER_UI_ACTION_NICKNAME,          /* a nickname editor control; .primary carries the
                                            op (PlayerUiNicknameOp) */
     PLAYER_UI_ACTION_HIDE_RENDER_NOTICE, /* the title page's render notice: Hide (#2151) */
@@ -233,8 +237,28 @@ typedef enum {
 typedef enum {
     PLAYER_UI_STEAM_NONE = 0,
     PLAYER_UI_STEAM_ADD,                 /* Add to Steam: write the shortcut */
+    PLAYER_UI_STEAM_FIND_ART,            /* Find artwork: open its page (#2810) */
     PLAYER_UI_STEAM_ACCOUNT_BASE = 0x100 /* + the account's row: choose that account */
 } PlayerUiSteamOp;
+
+/* What a Find artwork control asks for (PLAYER_UI_ACTION_STEAM_ART, #2810). Back and Cancel
+   are PLAYER_UI_ACTION_BACK. */
+typedef enum {
+    PLAYER_UI_STEAM_ART_NONE = 0,
+    PLAYER_UI_STEAM_ART_EDIT_TEXT,       /* the editor for the text Search sends */
+    PLAYER_UI_STEAM_ART_USE_TITLE,
+    PLAYER_UI_STEAM_ART_USE_DISC_ID,
+    PLAYER_UI_STEAM_ART_SEARCH,
+    PLAYER_UI_STEAM_ART_USE_PICTURE,     /* write it, unless a picture is there: then ask */
+    PLAYER_UI_STEAM_ART_REPLACE,         /* the question's yes */
+    PLAYER_UI_STEAM_ART_KEEP,            /* its no */
+    PLAYER_UI_STEAM_ART_KIND_BASE = 0x100,    /* + the kind's place in the row */
+    PLAYER_UI_STEAM_ART_GAME_BASE = 0x200,    /* + the game's row */
+    PLAYER_UI_STEAM_ART_PICTURE_BASE = 0x300  /* + the picture's row */
+} PlayerUiSteamArtOp;
+#define PLAYER_UI_STEAM_ART_KINDS 5u
+/* The kind at a place in the row: cover, wide cover, background, logo, icon. */
+NkSteamGridSlot player_ui_steam_art_kind(size_t place);
 
 /* What a Build for Android dialog control asks for (PLAYER_UI_ACTION_ANDROID, #3956). Back
    is PLAYER_UI_ACTION_BACK. */
@@ -267,6 +291,8 @@ typedef struct {
     bool ra_username_mode;  /* RetroAchievements' sign-in form: the username (#1316) */
     bool ra_password_mode;  /* its password: shown as one '*' per character, no count */
     bool local_play_mode;   /* with server_mode: Local play's host address (#4085) */
+    bool steam_key_mode;    /* the SteamGridDB API key (#2810): shown as stars, no count */
+    bool steam_text_mode;   /* the text Find artwork searches for */
     UiKeyboard *keyboard;   /* what is typed, its cap and filter, and the letter case */
     const char *current;    /* the nickname or server in use, shown while nothing is typed */
     bool refused;           /* the last Done was refused */
@@ -746,6 +772,8 @@ typedef enum {
     PLAYER_UI_SETTINGS_PAGE_ONLINE_PLAY_SERVERS, /* VIEW_ONLINE_PLAY_SERVERS: the server picker */
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_CARD,   /* VIEW_ACHIEVEMENTS_CARD: the consent card */
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_IN, /* VIEW_ACHIEVEMENTS_SIGN_IN */
+    PLAYER_UI_SETTINGS_PAGE_STEAM_ART,  /* SteamGridDB's consent, key and switch (#2810): a page
+                                           of VIEW_ONLINE_SETTINGS, not a view of its own */
     PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_OUT, /* VIEW_ONLINE_SETTINGS while Sign out asks */
     PLAYER_UI_SETTINGS_PAGE_CHEAT_DB,
     PLAYER_UI_SETTINGS_PAGE_CHEAT_DB_CONFIRM,
@@ -845,6 +873,12 @@ typedef enum {
     PLAYER_UI_SETTINGS_SIGN_OUT_ACHIEVEMENTS, /* asks first while unlocks are not sent yet */
     PLAYER_UI_SETTINGS_TOGGLE_COVER_ART,     /* Settings > Online and developer (#2632) */
     PLAYER_UI_SETTINGS_REFRESH_COVER_ART,    /* Settings > Build tools and cache (#2632) */
+    PLAYER_UI_SETTINGS_OPEN_STEAM_ART,       /* Steam artwork's page (#2810) */
+    PLAYER_UI_SETTINGS_EDIT_STEAM_ART_KEY,   /* its API key: the editor, masked */
+    PLAYER_UI_SETTINGS_TAKE_STEAM_ART_KEY,   /* the editor's Done: the player takes the key */
+    PLAYER_UI_SETTINGS_STEAM_ART_TURN_ON,
+    PLAYER_UI_SETTINGS_STEAM_ART_TURN_OFF,
+    PLAYER_UI_SETTINGS_STEAM_ART_REMOVE_KEY,
     PLAYER_UI_SETTINGS_TOGGLE_CHEATS,        /* Settings > Online and developer (#2639) */
     PLAYER_UI_SETTINGS_OPEN_CHEAT_DB,
     PLAYER_UI_SETTINGS_FETCH_CHEAT_DB_SOURCES,
@@ -1092,6 +1126,11 @@ typedef struct {
     /* Covers can be downloaded here (#5663); without it the row shows only while stored On, so it
        can be turned off, as Show news does. */
     bool cover_art_available;
+    /* Steam artwork from SteamGridDB (#2810): the row shows where Add to Steam can work. */
+    bool steam_art;
+    bool steam_art_available;
+    size_t steam_art_key_chars;      /* the key's length only, never the key; 0: none */
+    const char *steam_art_key_note;  /* where the key is kept, or what went wrong with it */
     const char *shared_cache_size;
     const char *tools_size;
     const char *cover_art_cache_size;
@@ -1673,6 +1712,17 @@ enum {
     PLAYER_UI_ID_STEAM_ADD = 0x4441u,
     PLAYER_UI_ID_STEAM_BACK = 0x4442u,
     PLAYER_UI_ID_STEAM_ACCOUNT_BASE = 0x4450u,      /* + the account's row, up to 16 */
+    PLAYER_UI_ID_STEAM_FIND_ART = 0x4443u,
+    PLAYER_UI_ID_STEAM_ART_BACK = 0x4490u,          /* Find artwork (#2810): Back or Cancel */
+    PLAYER_UI_ID_STEAM_ART_TEXT = 0x4491u,
+    PLAYER_UI_ID_STEAM_ART_USE_TITLE = 0x4492u,
+    PLAYER_UI_ID_STEAM_ART_USE_DISC_ID = 0x4493u,
+    PLAYER_UI_ID_STEAM_ART_SEARCH = 0x4494u,
+    PLAYER_UI_ID_STEAM_ART_USE_PICTURE = 0x4495u,
+    PLAYER_UI_ID_STEAM_ART_REPLACE = 0x4496u,
+    PLAYER_UI_ID_STEAM_ART_KEEP = 0x4497u,
+    PLAYER_UI_ID_STEAM_ART_KIND_BASE = 0x4498u,     /* + the kind's place, 5 */
+    PLAYER_UI_ID_STEAM_ART_ROW_BASE = 0x44A0u,      /* + a game's or a picture's row */
     PLAYER_UI_ID_TITLE_ANDROID = 0x2024u,           /* Build for Android (#3956) */
     PLAYER_UI_ID_TITLE_ANDROID_FILE = 0x2025u,      /* Choose exported file (#4212) */
     PLAYER_UI_ID_TITLE_INBOX_REPLACE = 0x2030u,     /* the inbox notice's Replace and play (#4498) */
@@ -1799,6 +1849,13 @@ enum {
     PLAYER_UI_ID_SETTINGS_COVER_ART = 0x4563u,        /* Settings > Online: Download cover art */
     PLAYER_UI_ID_SETTINGS_REFRESH_COVER_ART = 0x4564u,/* Settings > Build cache: Refresh cover art */
     PLAYER_UI_ID_SETTINGS_CHEATS = 0x4565u,           /* Settings > Online: Cheats */
+    PLAYER_UI_ID_SETTINGS_STEAM_ART = 0x45D0u,        /* Settings > Online: Steam artwork */
+    PLAYER_UI_ID_STEAM_ART_KEY = 0x45D1u,             /* its page: API key */
+    PLAYER_UI_ID_STEAM_ART_TURN_ON = 0x45D2u,
+    PLAYER_UI_ID_STEAM_ART_NOT_NOW = 0x45D3u,         /* Not now, or Back once it is on */
+    PLAYER_UI_ID_STEAM_ART_TURN_OFF = 0x45D4u,
+    PLAYER_UI_ID_STEAM_ART_REMOVE_KEY = 0x45D5u,
+    PLAYER_UI_ID_STEAM_ART_CONSENT_TEXT = 0x45D6u,    /* its scrolling text */
     PLAYER_UI_ID_SETTINGS_CONSOLE_ID = 0x4566u,       /* Online play: New console ID */
     PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT = 0x4567u, /* Online play: Port offset (advanced) */
     PLAYER_UI_ID_ONLINE_PLAY_TURN_ON = 0x4568u,       /* the Online play card's TURN ON */
@@ -1883,9 +1940,20 @@ enum {
 };
 
 /* The shared id families (nk_ui.h's id scheme): each holds every id made from it. */
+#define PLAYER_UI_ID_LIBRARY_FIND_KEY_BASE_SPAN 0x40u  /* UI_KEYBOARD_KEY_COUNT */
+#define PLAYER_UI_ID_SAVES_RESTORE_BASE_SPAN 0x08u     /* a page of backups */
+#define PLAYER_UI_ID_SAVES_ASIDE_BASE_SPAN 0x04u       /* PLAYER_UI_SAVES_UNIT_CAP */
+#define PLAYER_UI_ID_STEAM_ACCOUNT_BASE_SPAN 0x10u     /* NK_STEAM_ACCOUNT_CAP */
+#define PLAYER_UI_ID_STEAM_ART_KIND_BASE_SPAN 0x08u    /* PLAYER_UI_STEAM_ART_KINDS */
+#define PLAYER_UI_ID_STEAM_ART_ROW_BASE_SPAN 0x10u     /* NK_STEAM_ART_PICTURES_MAX */
+#define PLAYER_UI_ID_CHEATS_ROW_BASE_SPAN 0x10u        /* a page of cheats */
+#define PLAYER_UI_ID_QUEUE_UP_BASE_SPAN 0x10u          /* a page of the build queue */
+#define PLAYER_UI_ID_QUEUE_DOWN_BASE_SPAN 0x10u
+#define PLAYER_UI_ID_QUEUE_REMOVE_BASE_SPAN 0x10u
 #define PLAYER_UI_ID_ABOUT_NEWS_LINK_BASE_SPAN 3u /* visible news items */
 #define PLAYER_UI_ID_CONTROLLER_BUTTON_BASE_SPAN 0x20u  /* PLAYER_UI_CONTROLLER_CONTROLS */
 #define PLAYER_UI_ID_CONTROLLER_GLYPH_BASE_SPAN 0x20u
+#define PLAYER_UI_ID_CONTROLLER_SECOND_BUTTONS_SPAN 0x08u  /* two arrows for each direction */
 #define PLAYER_UI_ID_LIBRARY_ITEM_BASE_SPAN 0x1000u    /* NK_MAX_GAMES */
 #define PLAYER_UI_ID_DISC_VERIFY_BASE_SPAN 0x100u      /* progress, cancel, results */
 #define PLAYER_UI_ID_NICKNAME_KEY_BASE_SPAN 0x40u     /* UI_KEYBOARD_KEY_COUNT */
@@ -1910,6 +1978,8 @@ enum {
    range, the rest in the second (player_ui_nk.c checks that both hold every row). */
 #define PLAYER_UI_ENHANCED_FIRST_IDS 13u
 #define PLAYER_UI_ENHANCED_MORE_IDS 32u
+#define PLAYER_UI_ID_SETTINGS_ENHANCED_PART_SPAN PLAYER_UI_ENHANCED_FIRST_IDS
+#define PLAYER_UI_ID_SETTINGS_ENHANCED_PART_MORE_SPAN PLAYER_UI_ENHANCED_MORE_IDS
 #define PLAYER_UI_ID_ENHANCED_PART(part)                                                     \
     ((NkUiId)((uint32_t)(part) < PLAYER_UI_ENHANCED_FIRST_IDS                                  \
                   ? PLAYER_UI_ID_SETTINGS_ENHANCED_PART + (uint32_t)(part)                     \
@@ -2184,6 +2254,25 @@ typedef struct {
 
 PlayerUiAction player_ui_screen_steam(NkUi *ui, const PlayerUiSteamModel *model);
 
+/* Find artwork (#2810), Add to Steam's page for one picture from SteamGridDB: the text Search
+   sends and the kind of picture; the games found; that game's pictures, by size and author (none
+   is loaded until it is picked); the picked one, with Use this picture. When Steam already has a
+   picture there, ask_replace shows the question instead, with Keep it focused first. */
+typedef struct {
+    const char *title;          /* the game */
+    size_t title_index;
+    const NkSteamArtPage *page;
+    bool ask_replace;
+    const char *note;           /* what the last step came to, or NULL */
+    PlayerUiNoteKind note_kind;
+    float logical_width;
+    float logical_height;
+} PlayerUiSteamArtModel;
+
+PlayerUiAction player_ui_screen_steam_art(NkUi *ui, const PlayerUiSteamArtModel *model);
+/* The control a stage opens on. */
+NkUiId player_ui_steam_art_focus(const NkSteamArtPage *page, bool ask_replace);
+
 /* Build for Android (#3956, Experimental): what it makes and that nothing is sent, the
    Nakagawa APK chosen (Choose APK), Build and Back; while it builds, what it is doing and
    Stop build; once built, Open folder, the three steps onto the phone and, behind Show
@@ -2331,6 +2420,8 @@ bool player_ui_port_accepts(uint32_t codepoint, void *user);
 #define PLAYER_UI_RA_PASSWORD_MAX 255u
 bool player_ui_ra_username_accepts(uint32_t codepoint, void *user);
 bool player_ui_ra_password_accepts(uint32_t codepoint, void *user);
+/* The SteamGridDB key's filter: visible ASCII, what one header can carry (#2810). */
+bool player_ui_steam_key_accepts(uint32_t codepoint, void *user);
 typedef struct {
     char username[PLAYER_UI_RA_USERNAME_MAX + 1u];
     char password[PLAYER_UI_RA_PASSWORD_MAX + 1u];
@@ -2425,6 +2516,9 @@ void player_ui_nk_invalidate_cover_art(PlayerUiNk *player);
    inbox) reads files now, which can be in the user data. */
 bool player_ui_nk_reading_files(const PlayerUiNk *player);
 bool player_ui_nk_cover_art_reading(const PlayerUiNk *player);
+/* Copies out the SteamGridDB key the editor's Done left, and wipes it here, so the UI holds it
+   for one frame at most (#2810). False, with "" copied, when there is none. */
+bool player_ui_nk_take_steam_art_key(PlayerUiNk *player, char *key, size_t cap);
 bool player_ui_nk_view_active(const PlayerUiNk *player, const PlayerApp *app);
 /* How long the host's loop may wait for input, at most idle_ms, before it
    draws the next frame (nk_ui_wait_s): one 60 Hz frame while something on
@@ -2525,6 +2619,8 @@ bool player_ui_nk_test_library_notice_fit(const PlayerUiNk *player, float *right
 /* Test only: the next UI's last frame was laid out (nk_ui_laid_out), so the
    next frame takes a move at once; false without a next UI. */
 bool player_ui_nk_test_laid_out(const PlayerUiNk *player);
+/* Whether a disc's icon, picture or cover is still to be read. */
+bool player_ui_nk_test_art_busy(const PlayerUiNk *player);
 /* Test only: how many SDL render device resets the next UI's backend has taken
    (NkUiSdlrStats.device_resets), -1 without a backend. */
 int player_ui_nk_test_device_resets(const PlayerUiNk *player);

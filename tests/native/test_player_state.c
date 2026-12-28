@@ -66,6 +66,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -100,6 +101,7 @@
 #include <pthread.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #define test_rmdir rmdir
@@ -14793,27 +14795,453 @@ static void test_build_card_disk_rule(const char *self_executable) {
            "after the drive is measured PASS\n");
 }
 
+#if defined(NK_PLAYER_STATE_TEST_SEAMS) && !defined(_WIN32) && !defined(__ANDROID__)
+/* #5855 on Linux: a libdbus made of these functions, with the services that `answers` names. Every
+   message and connection made is counted back in. */
+typedef struct {
+    char service[64], method[32], text[4][64];
+    uint32_t number[2];
+    unsigned texts, numbers;
+    bool auto_start;
+} AwakeCall;
+
+static struct {
+    const char *answers;          /* the one service that says yes, or "" */
+    const char *missing;          /* a function this libdbus lacks */
+    AwakeCall call[8];
+    unsigned calls, messages, buses;
+    char opened[256];             /* every address, each with a space behind it */
+    int logind_pipe[2];
+    uint32_t sigpipe;
+} s_awake_bus;
+
+/* A bus that takes the connection and says nothing until the gate opens. */
+static pthread_mutex_t s_awake_gate_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_awake_gate_moved = PTHREAD_COND_INITIALIZER;
+static bool s_awake_gate_shut, s_awake_gate_reached;
+
+static void awake_gate(bool shut) {
+    pthread_mutex_lock(&s_awake_gate_lock);
+    s_awake_gate_shut = shut;
+    if (shut) s_awake_gate_reached = false;
+    pthread_cond_broadcast(&s_awake_gate_moved);
+    pthread_mutex_unlock(&s_awake_gate_lock);
+}
+static void awake_gate_pass(void) {
+    pthread_mutex_lock(&s_awake_gate_lock);
+    s_awake_gate_reached = true;
+    pthread_cond_broadcast(&s_awake_gate_moved);
+    while (s_awake_gate_shut) pthread_cond_wait(&s_awake_gate_moved, &s_awake_gate_lock);
+    pthread_mutex_unlock(&s_awake_gate_lock);
+}
+static void awake_gate_wait(void) {
+    pthread_mutex_lock(&s_awake_gate_lock);
+    while (!s_awake_gate_reached) pthread_cond_wait(&s_awake_gate_moved, &s_awake_gate_lock);
+    pthread_mutex_unlock(&s_awake_gate_lock);
+}
+
+static void awake_bus_error(void *error) { (void)error; }
+static void *awake_bus_open(const char *address, void *error) {
+    (void)error;
+    const size_t used = strlen(s_awake_bus.opened);
+    snprintf(s_awake_bus.opened + used, sizeof(s_awake_bus.opened) - used, "%s ", address);
+    ++s_awake_bus.buses;
+    return &s_awake_bus.buses;
+}
+static uint32_t awake_bus_register(void *bus, void *error) {
+    assert(bus);
+    (void)error;
+    awake_gate_pass();
+    return 1u;
+}
+static void awake_bus_stay(void *bus, uint32_t exits) { assert(bus && !exits); }
+static void awake_bus_sigpipe(uint32_t changes) { s_awake_bus.sigpipe = changes; }
+static void awake_bus_close(void *bus) { assert(bus && s_awake_bus.buses > 0u); --s_awake_bus.buses; }
+static void awake_bus_unref(void *bus) { assert(bus); }
+static void awake_bus_flush(void *bus) { assert(bus); }
+static uint32_t awake_bus_send(void *bus, void *call, uint32_t *serial) {
+    assert(bus && call && !serial);
+    return 1u;
+}
+static void *awake_bus_call(const char *service, const char *path, const char *interface,
+                            const char *method) {
+    assert(s_awake_bus.calls < 8u && path[0] == '/' && interface[0]);
+    AwakeCall *call = &s_awake_bus.call[s_awake_bus.calls++];
+    memset(call, 0, sizeof(*call));
+    snprintf(call->service, sizeof(call->service), "%s", service);
+    snprintf(call->method, sizeof(call->method), "%s", method);
+    call->auto_start = true;
+    ++s_awake_bus.messages;
+    return call;
+}
+static void awake_bus_auto_start(void *call, uint32_t on) { ((AwakeCall *)call)->auto_start = on != 0u; }
+static uint32_t awake_bus_append(void *message, int type, ...) {
+    AwakeCall *call = (AwakeCall *)message;
+    va_list args;
+    va_start(args, type);
+    for (; type != 0; type = va_arg(args, int)) {
+        if (type == 's') {
+            snprintf(call->text[call->texts++], sizeof(call->text[0]), "%s", *va_arg(args, const char **));
+        } else {
+            assert(type == 'u');
+            call->number[call->numbers++] = *va_arg(args, const uint32_t *);
+        }
+    }
+    va_end(args);
+    return 1u;
+}
+static void *awake_bus_ask(void *bus, void *message, int wait_ms, void *error) {
+    const AwakeCall *call = (const AwakeCall *)message;
+    (void)error;
+    assert(bus && wait_ms > 0 && wait_ms <= 2000 && !call->auto_start);
+    if (strcmp(call->service, s_awake_bus.answers) != 0) return NULL;
+    ++s_awake_bus.messages;
+    return message;
+}
+static uint32_t awake_bus_get(void *reply, void *error, int type, ...) {
+    va_list args;
+    (void)reply;
+    (void)error;
+    va_start(args, type);
+    if (type == 'h') {
+        assert(pipe(s_awake_bus.logind_pipe) == 0);
+        *va_arg(args, int *) = s_awake_bus.logind_pipe[1];
+    } else {
+        assert(type == 'u');
+        *va_arg(args, uint32_t *) = 4711u;
+    }
+    va_end(args);
+    return 1u;
+}
+static void awake_bus_message_unref(void *message) {
+    assert(message && s_awake_bus.messages > 0u);
+    --s_awake_bus.messages;
+}
+
+/* macOS: strings are what they were made from, and one assertion can be open. */
+static struct {
+    unsigned strings, open, made;
+    int result;
+    char type[64], name[64];
+} s_awake_assertion;
+
+static const void *awake_mac_string(const void *allocator, const char *text, uint32_t encoding) {
+    assert(!allocator && encoding == 0x08000100u);
+    ++s_awake_assertion.strings;
+    return text;
+}
+static void awake_mac_release(const void *text) {
+    assert(text && s_awake_assertion.strings > 0u);
+    --s_awake_assertion.strings;
+}
+static int awake_mac_create(const void *type, uint32_t level, const void *name, uint32_t *id) {
+    assert(level == 255u);
+    snprintf(s_awake_assertion.type, sizeof(s_awake_assertion.type), "%s", (const char *)type);
+    snprintf(s_awake_assertion.name, sizeof(s_awake_assertion.name), "%s", (const char *)name);
+    if (s_awake_assertion.result != 0) return s_awake_assertion.result;
+    ++s_awake_assertion.open;
+    *id = 40u + ++s_awake_assertion.made;
+    return 0;
+}
+static int awake_mac_give_back(uint32_t id) {
+    assert(id == 40u + s_awake_assertion.made && s_awake_assertion.open == 1u);
+    --s_awake_assertion.open;
+    return 0;
+}
+
+static void *awake_test_symbol(const char *library, const char *name) {
+    typedef void (*Fn)(void);
+    static const struct { const char *library, *name; Fn fn; } symbols[] = {
+        {"libdbus-1.so.3", "dbus_error_init", (Fn)awake_bus_error},
+        {"libdbus-1.so.3", "dbus_error_free", (Fn)awake_bus_error},
+        {"libdbus-1.so.3", "dbus_connection_open_private", (Fn)awake_bus_open},
+        {"libdbus-1.so.3", "dbus_bus_register", (Fn)awake_bus_register},
+        {"libdbus-1.so.3", "dbus_connection_set_exit_on_disconnect", (Fn)awake_bus_stay},
+        {"libdbus-1.so.3", "dbus_connection_set_change_sigpipe", (Fn)awake_bus_sigpipe},
+        {"libdbus-1.so.3", "dbus_connection_close", (Fn)awake_bus_close},
+        {"libdbus-1.so.3", "dbus_connection_unref", (Fn)awake_bus_unref},
+        {"libdbus-1.so.3", "dbus_connection_flush", (Fn)awake_bus_flush},
+        {"libdbus-1.so.3", "dbus_connection_send", (Fn)awake_bus_send},
+        {"libdbus-1.so.3", "dbus_connection_send_with_reply_and_block", (Fn)awake_bus_ask},
+        {"libdbus-1.so.3", "dbus_message_new_method_call", (Fn)awake_bus_call},
+        {"libdbus-1.so.3", "dbus_message_set_auto_start", (Fn)awake_bus_auto_start},
+        {"libdbus-1.so.3", "dbus_message_append_args", (Fn)awake_bus_append},
+        {"libdbus-1.so.3", "dbus_message_get_args", (Fn)awake_bus_get},
+        {"libdbus-1.so.3", "dbus_message_unref", (Fn)awake_bus_message_unref},
+        {"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+         "CFStringCreateWithCString", (Fn)awake_mac_string},
+        {"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", "CFRelease",
+         (Fn)awake_mac_release},
+        {"/System/Library/Frameworks/IOKit.framework/IOKit", "IOPMAssertionCreateWithName",
+         (Fn)awake_mac_create},
+        {"/System/Library/Frameworks/IOKit.framework/IOKit", "IOPMAssertionRelease",
+         (Fn)awake_mac_give_back},
+    };
+    void *found = NULL;
+    if (s_awake_bus.missing && strcmp(name, s_awake_bus.missing) == 0) return NULL;
+    for (size_t i = 0; i < sizeof(symbols) / sizeof(symbols[0]); ++i) {
+        if (strcmp(symbols[i].library, library) == 0 && strcmp(symbols[i].name, name) == 0)
+            memcpy(&found, &symbols[i].fn, sizeof(found));
+    }
+    assert(found);
+    return found;
+}
+
+static void awake_bus_reset(const char *answers) {
+    assert(s_awake_bus.messages == 0u && s_awake_bus.buses == 0u);
+    memset(&s_awake_bus, 0, sizeof(s_awake_bus));
+    s_awake_bus.answers = answers;
+    s_awake_bus.sigpipe = 9u;
+}
+
+/* Whether every copy of logind's lock is closed. */
+static bool awake_logind_released(void) {
+    struct pollfd end = {s_awake_bus.logind_pipe[0], POLLIN, 0};
+    return poll(&end, 1u, 0) == 1 && (end.revents & POLLHUP) != 0;
+}
+
+/* Asks as the launcher does, until there is an answer. */
+static NkAwake awake_linux_on(void) {
+    NkAwake answer = NK_AWAKE_ASKING;
+    for (int tries = 0; tries < 5000 && answer == NK_AWAKE_ASKING; ++tries) {
+        answer = nk_platform_test_keep_awake(false, true);
+        if (answer == NK_AWAKE_ASKING) (void)poll(NULL, 0u, 1);
+    }
+    return answer;
+}
+
+/* Gives it back, and waits until the thread that does so has nothing left. */
+static bool awake_linux_idle(void) {
+    for (int tries = 0; tries < 5000 && nk_platform_test_awake_busy(); ++tries)
+        (void)poll(NULL, 0u, 1);
+    return !nk_platform_test_awake_busy();
+}
+static bool awake_linux_off(void) {
+    return nk_platform_test_keep_awake(false, false) == NK_AWAKE_NO && awake_linux_idle();
+}
+
+/* #5855: the requests themselves. Failing before: there was none on Linux or macOS, so the PC slept
+   in the middle of a build. */
+static void test_keep_awake_asks_the_desktop_or_the_system(void) {
+    bool bus_was_set = false, runtime_was_set = false;
+    char *bus_before = capture_environment_value("DBUS_SESSION_BUS_ADDRESS", &bus_was_set);
+    char *runtime_before = capture_environment_value("XDG_RUNTIME_DIR", &runtime_was_set);
+    bool system_was_set = false;
+    char *system_before = capture_environment_value("DBUS_SYSTEM_BUS_ADDRESS", &system_was_set);
+    native_test_set_env("DBUS_SYSTEM_BUS_ADDRESS", NULL);
+    g_nk_platform_test_awake_symbol = awake_test_symbol;
+    native_test_set_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/test/bus");
+
+    /* GNOME: suspend only (4), so the screen may go dark; asked once, taken back with its cookie. */
+    awake_bus_reset("org.gnome.SessionManager");
+    assert(awake_linux_on() == NK_AWAKE_YES && awake_linux_on() == NK_AWAKE_YES);
+    assert(s_awake_bus.calls == 1u && strcmp(s_awake_bus.call[0].method, "Inhibit") == 0);
+    assert(strcmp(s_awake_bus.call[0].text[0], "Nakagawa Recomp") == 0 &&
+           strcmp(s_awake_bus.call[0].text[1], "Building a game") == 0 &&
+           s_awake_bus.call[0].number[0] == 0u && s_awake_bus.call[0].number[1] == 4u);
+    assert(s_awake_bus.buses == 1u && s_awake_bus.sigpipe == 0u &&
+           strcmp(s_awake_bus.opened, "unix:path=/run/test/bus ") == 0);
+    assert(awake_linux_off() && awake_linux_off());
+    assert(s_awake_bus.calls == 2u && strcmp(s_awake_bus.call[1].method, "Uninhibit") == 0 &&
+           s_awake_bus.call[1].number[0] == 4711u);
+    assert(s_awake_bus.buses == 0u && s_awake_bus.messages == 0u);
+
+    /* Plasma and Xfce, after GNOME's name has no owner; logind is not asked, which would keep
+       Plasma's screen on. */
+    awake_bus_reset("org.freedesktop.PowerManagement");
+    assert(awake_linux_on() == NK_AWAKE_YES);
+    assert(s_awake_bus.calls == 2u && s_awake_bus.call[1].texts == 2u &&
+           s_awake_bus.call[1].numbers == 0u);
+    assert(awake_linux_off());
+    assert(s_awake_bus.calls == 3u && strcmp(s_awake_bus.call[2].method, "UnInhibit") == 0);
+
+    /* No such desktop, or no session at all: logind, and only its idle action. The session's
+       address comes from its folder. An address that could connect over the network or start a
+       program is left alone, also as one of several, and so is such a system bus. */
+#define SYSTEM_BUS "unix:path=/var/run/dbus/system_bus_socket "
+    static const struct { const char *bus, *runtime, *system, *opened; unsigned asked; } sessions[] = {
+        {NULL, "/run/user/77", NULL, "unix:path=/run/user/77/bus " SYSTEM_BUS, 3u},
+        {"", "/run/user/77", "", "unix:path=/run/user/77/bus " SYSTEM_BUS, 3u},
+        {NULL, NULL, NULL, SYSTEM_BUS, 1u},
+        {"autolaunch:", "/run/user/77", NULL, SYSTEM_BUS, 1u},
+        {"tcp:host=127.0.0.1,port=9", "/run/user/77", NULL, SYSTEM_BUS, 1u},
+        {"unixexec:path=/bin/false", "/run/user/77", NULL, SYSTEM_BUS, 1u},
+        {"unix:path=/run/a;tcp:host=127.0.0.1,port=9", NULL, NULL, SYSTEM_BUS, 1u},
+        {"unix:path=/run/a;unix:path=/run/b", NULL, "unix:path=/run/c",
+         "unix:path=/run/a;unix:path=/run/b unix:path=/run/c ", 3u},
+        {NULL, NULL, "tcp:host=127.0.0.1,port=9", "", 0u},
+        {NULL, NULL, "unixexec:path=/bin/false", "", 0u},
+        {NULL, NULL, "unix:path=/run/c;unixexec:path=/bin/false", "", 0u},
+    };
+    for (size_t i = 0; i < sizeof(sessions) / sizeof(sessions[0]); ++i) {
+        native_test_set_env("DBUS_SESSION_BUS_ADDRESS", sessions[i].bus);
+        native_test_set_env("XDG_RUNTIME_DIR", sessions[i].runtime);
+        native_test_set_env("DBUS_SYSTEM_BUS_ADDRESS", sessions[i].system);
+        /* Set to nothing is as good as unset. */
+        if (sessions[i].bus && !sessions[i].bus[0])
+            assert(setenv("DBUS_SESSION_BUS_ADDRESS", "", 1) == 0 &&
+                   setenv("DBUS_SYSTEM_BUS_ADDRESS", "", 1) == 0);
+        awake_bus_reset("org.freedesktop.login1");
+        const NkAwake answer = awake_linux_on();
+        assert(answer == (sessions[i].asked ? NK_AWAKE_YES : NK_AWAKE_NO));
+        assert(s_awake_bus.calls == sessions[i].asked &&
+               strcmp(s_awake_bus.opened, sessions[i].opened) == 0);
+        if (answer == NK_AWAKE_NO) {
+            assert(awake_linux_off());
+            continue;
+        }
+        const AwakeCall *asked = &s_awake_bus.call[s_awake_bus.calls - 1u];
+        assert(strcmp(asked->text[0], "idle") == 0 && strcmp(asked->text[3], "block") == 0);
+        assert(s_awake_bus.buses == 0u && !awake_logind_released());
+        /* A program the build starts does not hold the lock: it ends with the launcher's own. */
+        const char *const sleeper[] = {"/bin/sleep", "30", NULL};
+        NkProcessHandle child;
+        assert(nk_platform_spawn_process("/bin/sleep", sleeper, NULL, NULL, NULL, &child));
+        assert(awake_linux_off() && awake_logind_released());
+        nk_platform_terminate_process(&child);
+        assert(close(s_awake_bus.logind_pipe[0]) == 0);
+    }
+
+    native_test_set_env("DBUS_SYSTEM_BUS_ADDRESS", NULL);
+
+    /* A launcher that is killed: the lock goes with it. */
+    awake_bus_reset("org.freedesktop.login1");
+    int ready[2];
+    assert(pipe(ready) == 0 && pipe(s_awake_bus.logind_pipe) == 0);
+    const int hold[2] = {s_awake_bus.logind_pipe[0], s_awake_bus.logind_pipe[1]};
+    const pid_t launcher = fork();
+    assert(launcher >= 0);
+    if (launcher == 0) {
+        char byte = awake_linux_on() == NK_AWAKE_YES ? 'y' : 'n';
+        /* The lock it got is a pipe of its own; the parent watches this one through it. */
+        const int fd = s_awake_bus.logind_pipe[1];
+        if (dup2(hold[1], fd) < 0 || close(hold[1]) != 0) byte = 'n';
+        if (write(ready[1], &byte, 1u) != 1) _exit(1);
+        for (;;) (void)pause();
+    }
+    char answer = 0;
+    assert(close(hold[1]) == 0 && read(ready[0], &answer, 1u) == 1 && answer == 'y');
+    assert(!awake_logind_released());
+    assert(kill(launcher, SIGKILL) == 0 && waitpid(launcher, NULL, 0) == launcher);
+    assert(awake_logind_released());
+    assert(close(hold[0]) == 0 && close(ready[0]) == 0 && close(ready[1]) == 0);
+
+    /* Nobody answers, or a libdbus without one of the functions: no, and nothing stays open. */
+    native_test_set_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/test/bus");
+    awake_bus_reset("");
+    assert(awake_linux_on() == NK_AWAKE_NO && awake_linux_idle() && s_awake_bus.calls == 3u);
+    /* The next build's request is a new one. */
+    assert(awake_linux_on() == NK_AWAKE_NO && awake_linux_off() && s_awake_bus.calls == 6u);
+    awake_bus_reset("org.gnome.SessionManager");
+    s_awake_bus.missing = "dbus_message_get_args";
+    assert(nk_platform_test_keep_awake(false, true) == NK_AWAKE_NO && s_awake_bus.calls == 0u &&
+           !nk_platform_test_awake_busy());
+
+    /* A bus that doesn't answer holds nobody up. The build ends first: the request is given back as
+       soon as it is granted. Failing before: the launcher stood still until the bus spoke. */
+    awake_bus_reset("org.gnome.SessionManager");
+    awake_gate(true);
+    assert(nk_platform_test_keep_awake(false, true) == NK_AWAKE_ASKING);
+    awake_gate_wait();
+    assert(nk_platform_test_keep_awake(false, true) == NK_AWAKE_ASKING);
+    assert(nk_platform_test_keep_awake(false, false) == NK_AWAKE_NO &&
+           nk_platform_test_awake_busy());
+    awake_gate(false);
+    assert(awake_linux_idle() && s_awake_bus.calls == 2u && s_awake_bus.buses == 0u &&
+           strcmp(s_awake_bus.call[1].method, "Uninhibit") == 0);
+
+    /* A second build starts before the answer: the one request is kept for it. */
+    awake_bus_reset("org.gnome.SessionManager");
+    awake_gate(true);
+    assert(nk_platform_test_keep_awake(false, true) == NK_AWAKE_ASKING);
+    awake_gate_wait();
+    assert(nk_platform_test_keep_awake(false, false) == NK_AWAKE_NO);
+    assert(nk_platform_test_keep_awake(false, true) == NK_AWAKE_ASKING);
+    awake_gate(false);
+    assert(awake_linux_on() == NK_AWAKE_YES && s_awake_bus.calls == 1u && s_awake_bus.buses == 1u);
+    assert(awake_linux_off() && s_awake_bus.calls == 2u);
+
+    /* No answer in time is a no, and an answer after that is given back. */
+    awake_bus_reset("org.gnome.SessionManager");
+    awake_gate(true);
+    g_nk_platform_test_awake_answer_ms = 20;
+    assert(awake_linux_on() == NK_AWAKE_NO && nk_platform_test_awake_busy());
+    g_nk_platform_test_awake_answer_ms = 0;
+    awake_gate(false);
+    assert(awake_linux_idle() && s_awake_bus.calls % 2u == 0u && s_awake_bus.buses == 0u);
+
+    /* The launcher closes meanwhile: it ends without waiting for the bus. */
+    awake_bus_reset("org.gnome.SessionManager");
+    const pid_t closing = fork();
+    assert(closing >= 0);
+    if (closing == 0) {
+        awake_gate(true);
+        const bool asking = nk_platform_test_keep_awake(false, true) == NK_AWAKE_ASKING;
+        awake_gate_wait();
+        _exit(asking && nk_platform_test_keep_awake(false, false) == NK_AWAKE_NO ? 0 : 1);
+    }
+    int ended = 0, status = -1;
+    for (int tries = 0; tries < 10000 && ended == 0; ++tries) {
+        ended = (int)waitpid(closing, &status, WNOHANG);
+        if (ended == 0) (void)poll(NULL, 0u, 1);
+    }
+    assert(ended == (int)closing && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    awake_bus_reset("");
+
+    /* macOS: an assertion against idle sleep, not against a dark display. */
+    assert(nk_platform_test_keep_awake(true, true) == NK_AWAKE_YES &&
+           nk_platform_test_keep_awake(true, true) == NK_AWAKE_YES);
+    assert(s_awake_assertion.made == 1u && s_awake_assertion.strings == 0u &&
+           strcmp(s_awake_assertion.type, "PreventUserIdleSystemSleep") == 0 &&
+           strcmp(s_awake_assertion.name, "Nakagawa Recomp: Building a game") == 0);
+    assert(nk_platform_test_keep_awake(true, false) == NK_AWAKE_NO &&
+           nk_platform_test_keep_awake(true, false) == NK_AWAKE_NO);
+    assert(s_awake_assertion.open == 0u);
+    s_awake_assertion.result = -536870207; /* kIOReturnNotPrivileged */
+    assert(nk_platform_test_keep_awake(true, true) == NK_AWAKE_NO &&
+           nk_platform_test_keep_awake(true, false) == NK_AWAKE_NO);
+    s_awake_bus.missing = "IOPMAssertionCreateWithName";
+    assert(nk_platform_test_keep_awake(true, true) == NK_AWAKE_NO && s_awake_assertion.strings == 0u);
+
+    s_awake_bus.missing = NULL;
+    g_nk_platform_test_awake_symbol = NULL;
+    restore_environment_value("DBUS_SESSION_BUS_ADDRESS", bus_before, bus_was_set);
+    restore_environment_value("XDG_RUNTIME_DIR", runtime_before, runtime_was_set);
+    restore_environment_value("DBUS_SYSTEM_BUS_ADDRESS", system_before, system_was_set);
+    free(bus_before);
+    free(runtime_before);
+    free(system_before);
+    printf("[PLAYER_STATE_TEST] a build asks the desktop or the system to stay awake PASS\n");
+}
+#endif
+
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
 /* #5855: the PC stays awake while it builds. Every request is counted, and an "on" while one
    is open, or an "off" with none open, fails at once. */
 static unsigned s_awake_on, s_awake_off;
 static bool s_awake_refused;
+static NkAwake s_awake_answer;   /* NK_AWAKE_ASKING: nobody answered yet */
+static bool s_awake_asking;      /* the open request had no answer yet: asked again, it is the same */
 
-static bool count_keep_awake(bool on) {
-    if (on) {
-        assert(s_awake_on == s_awake_off);
-        if (s_awake_refused) return false;
-        s_awake_on++;
-    } else {
+static NkAwake count_keep_awake(bool on) {
+    if (!on) {
         assert(s_awake_on == s_awake_off + 1u);
         s_awake_off++;
+        s_awake_asking = false;
+        return NK_AWAKE_NO;
     }
-    return true;
+    assert(s_awake_asking || s_awake_on == s_awake_off);
+    if (s_awake_refused) return NK_AWAKE_NO;
+    if (!s_awake_asking) s_awake_on++;
+    s_awake_asking = s_awake_answer == NK_AWAKE_ASKING;
+    if (s_awake_answer == NK_AWAKE_NO) s_awake_off++;
+    return s_awake_answer;
 }
 
 static void count_keep_awake_from_zero(void) {
     s_awake_on = s_awake_off = 0u;
-    s_awake_refused = false;
+    s_awake_refused = s_awake_asking = false;
+    s_awake_answer = NK_AWAKE_YES;
     g_player_state_test_keep_awake = count_keep_awake;
 }
 
@@ -14884,16 +15312,62 @@ static void test_build_keeps_the_pc_awake(const char *self_executable) {
     player_app_update_build_awake(app);
     assert(awake_counts(1u, 1u));
 
-    /* A refusal is asked once per build and never given back. */
+    /* A refusal is asked once per build and never given back. The log says it once, not for every
+       build. Failing before: each build of a queue had the line. */
     count_keep_awake_from_zero();
     s_awake_refused = true;
     app->build_session.is_building = true;
-    player_app_update_build_awake(app);
+    assert(!app->build_awake_refusal_said);
+    FILE *said = tmpfile();
+    const int console = test_dup(test_fileno(stderr));
+    assert(said && console >= 0 && fflush(stderr) == 0 &&
+           test_dup2(test_fileno(said), test_fileno(stderr)) >= 0);
+    for (int build = 0; build < 2; ++build) {
+        app->build_session.is_building = true;
+        player_app_update_build_awake(app);
+        if (build == 0) app->build_session.is_building = false;
+        player_app_update_build_awake(app);
+    }
+    assert(fflush(stderr) == 0 && test_dup2(console, test_fileno(stderr)) >= 0);
+    (void)test_close(console);
+    char line[512];
+    unsigned lines = 0u;
+    rewind(said);
+    while (fgets(line, sizeof(line), said)) lines += strstr(line, "could not be kept awake") != NULL;
+    (void)fclose(said);
+    assert(lines == 1u && app->build_awake_refusal_said);
     s_awake_refused = false;
     player_app_update_build_awake(app);
     app->build_session.is_building = false;
     player_app_update_build_awake(app);
     assert(awake_counts(0u, 0u));
+
+    /* The answer takes its time. The question stays one: the build ends before it, or the answer
+       is yes, or no, which is said. A yes is not asked for again, and no is not given back. */
+    static const struct { NkAwake answer; bool in_time; } late[] = {
+        {NK_AWAKE_YES, false}, {NK_AWAKE_YES, true}, {NK_AWAKE_NO, true}};
+    for (size_t i = 0; i < sizeof(late) / sizeof(late[0]); ++i) {
+        count_keep_awake_from_zero();
+        s_awake_answer = NK_AWAKE_ASKING;
+        app->build_awake_refusal_said = false;
+        app->build_session.is_building = true;
+        player_app_update_build_awake(app);
+        player_app_update_build_awake(app);
+        assert(awake_counts(1u, 0u) && app->build_awake_request == NK_AWAKE_ASKING);
+        if (late[i].in_time) {
+            s_awake_answer = late[i].answer;
+            player_app_update_build_awake(app);
+            player_app_update_build_awake(app);
+            assert(app->build_awake_request == late[i].answer);
+            assert(app->build_awake_refusal_said == (late[i].answer == NK_AWAKE_NO));
+        } else {
+            assert(!app->build_awake_refusal_said);
+        }
+        app->build_session.is_building = false;
+        player_app_update_build_awake(app);
+        player_app_update_build_awake(app);
+        assert(awake_counts(1u, 1u));
+    }
 
     g_player_state_test_keep_awake = nk_platform_keep_awake;
     restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", mode_before, mode_was_set);
@@ -19906,6 +20380,47 @@ static void test_saves_on_a_ready_shared_stick(void) {
     stick_fixture_free(&s);
     printf("PASS: saves on a READY shared stick: back up, restore, add, open and remove work on "
            "the title's units, and a held stick lock refuses each write\n");
+}
+
+/* #6008: the copies the game keeps beside a save it replaced unseen (src/rt/savedata.c), the first
+   and the numbered ones, are part of that save: Back up holds them all, and Remove with saves backs
+   them up and deletes them with it. */
+static void test_saves_kept_copies_go_with_their_save(void) {
+    static const char *const copies[] = {".nakagawa-kept-replaced-DATA.BIN",
+                                         ".nakagawa-kept-replaced.2-DATA.BIN",
+                                         ".nakagawa-kept-replaced.5-DATA.BIN"};
+    StickFixture s;
+    StickTestFind find;
+    char error[NK_MAX_PATH * 2 + 512], backup[NK_MAX_PATH * 2], relative[160];
+    stick_fixture_make(&s, "SVS06008");
+    for (size_t i = 0; i < sizeof(copies) / sizeof(copies[0]); ++i) {
+        snprintf(relative, sizeof(relative), "%s/%s", s.own, copies[i]);
+        stick_test_file(s.paths.stick, relative, copies[i]);
+    }
+    assert(player_app_back_up_saves(s.app, 0, "20261225-100000", PLAYER_SAVE_BACKUP_MANUAL, backup,
+                                    sizeof(backup), error, sizeof(error)) == PLAYER_SAVES_DONE);
+    for (size_t i = 0; i < sizeof(copies) / sizeof(copies[0]); ++i) {
+        snprintf(relative, sizeof(relative), "%s/%s", s.own, copies[i]);
+        assert(stick_test_zip_text(backup, relative, copies[i]));
+    }
+    assert(player_app_remove_game_and_data(s.app, 0, PLAYER_REMOVE_ALSO_SAVES, error, sizeof(error)));
+    assert(stick_test_missing(s.paths.stick, s.own));
+    memset(&find, 0, sizeof(find));
+    find.text = "-before-remove";
+    assert(nk_platform_list_dir(s.backups, stick_test_find_named, &find));
+    size_t holding = 0u;
+    for (size_t i = 0; i < find.found; ++i) {
+        removal_test_path(backup, sizeof(backup), s.backups, find.names[i], NULL, NULL);
+        if (stick_test_zip_count(backup, s.own) == 0u) continue;
+        ++holding;
+        for (size_t j = 0; j < sizeof(copies) / sizeof(copies[0]); ++j) {
+            snprintf(relative, sizeof(relative), "%s/%s", s.own, copies[j]);
+            assert(stick_test_zip_text(backup, relative, copies[j]));
+        }
+    }
+    assert(holding >= 1u);
+    stick_fixture_free(&s);
+    printf("PASS: saves: the kept copies beside a save are backed up and removed with it\n");
 }
 
 /* #3511: another game's own save stays even when there are no shared or unclaimed
@@ -36805,6 +37320,46 @@ static void test_add_to_steam_outcomes(void) {
         (void)player_steam_outcome_text(&plan, text, sizeof(text));
         assert(strstr(text, "changed nothing") != NULL);
     }
+    /* Find artwork (#2810): each answer of the write has its sentence, and a picture that is
+       there is asked about and stays until yes. */
+    {
+        static const uint8_t png[] = {
+            0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0,
+            1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1F, 0x15, 0xC4, 0x89, 0, 0, 0, 0, 'I', 'E', 'N', 'D',
+            0xAE, 0x42, 0x60, 0x82};
+        char grid[NK_MAX_PATH * 2], own[NK_MAX_PATH * 2 + 32];
+        char *kept;
+#define SAVE(slot, replace, running) \
+        player_steam_save_picture(&plan, 0u, slot, png, sizeof(png), replace, running, text, sizeof(text))
+        assert(SAVE(NK_STEAM_GRID_SLOT_PORTRAIT, false, steam_test_running_yes) ==
+               PLAYER_STEAM_PICTURE_FAILED);
+        assert(strcmp(text, NK_UI_EN_STEAM_ART_SAVE_STEAM_RUNNING) == 0);
+        assert(SAVE(NK_STEAM_GRID_SLOT_PORTRAIT, false, steam_test_running_no) ==
+               PLAYER_STEAM_PICTURE_SAVED);
+        assert(strcmp(text, NK_UI_EN_STEAM_ART_SAVED) == 0);
+        snprintf(grid, sizeof(grid), "%s/userdata/%s/config/grid", steam, plan.accounts[0].id);
+        snprintf(own, sizeof(own), "%s/%lup.png", grid,
+                 (unsigned long)nk_steam_shortcut_app_id(plan.exe, plan.app_name));
+        write_text_file(own, "the person's own picture");
+        assert(SAVE(NK_STEAM_GRID_SLOT_PORTRAIT, false, steam_test_running_no) ==
+               PLAYER_STEAM_PICTURE_ASK && text[0] == '\0');
+        kept = read_text_file(own);
+        assert(kept && strcmp(kept, "the person's own picture") == 0);
+        free(kept);
+        assert(SAVE(NK_STEAM_GRID_SLOT_PORTRAIT, true, steam_test_running_no) ==
+               PLAYER_STEAM_PICTURE_SAVED);
+        snprintf(own, sizeof(own), "%s/%lu_logo.jpg", grid,
+                 (unsigned long)nk_steam_shortcut_app_id(plan.exe, plan.app_name));
+        write_text_file(own, "the person's own logo");
+        assert(SAVE(NK_STEAM_GRID_SLOT_LOGO, true, steam_test_running_no) ==
+               PLAYER_STEAM_PICTURE_FAILED && strstr(text, "_logo.jpg") != NULL);
+        assert(player_steam_save_picture(&plan, 9u, NK_STEAM_GRID_SLOT_LOGO, png, sizeof(png), true,
+                                         steam_test_running_no, text, sizeof(text)) ==
+               PLAYER_STEAM_PICTURE_FAILED);
+        assert(strcmp(text, NK_UI_EN_STEAM_ART_SAVE_FAILED) == 0);
+#undef SAVE
+    }
+
     /* An account that is gone since the dialog opened. */
     assert(player_steam_add(&plan, 5u, steam_test_running_no, "20261108-090006") ==
            PLAYER_STEAM_NO_ACCOUNT);
@@ -44332,6 +44887,7 @@ static int run_player_state_test(int argc, char **argv) {
 #if !defined(_WIN32) && !defined(_WIN64)
     test_saves_odd_stick_entry();
 #endif
+    test_saves_kept_copies_go_with_their_save();
     test_remove_stick_notice("SVS03511", true, false);
     test_remove_stick_notice("SVU03511", false, true);
     test_remove_stick_notice("SVZ03511", false, false);
@@ -44434,6 +44990,9 @@ static int run_player_state_test(int argc, char **argv) {
     test_build_card_disk_rule(self_executable);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
     test_build_keeps_the_pc_awake(self_executable);
+#if !defined(_WIN32) && !defined(__ANDROID__)
+    test_keep_awake_asks_the_desktop_or_the_system();
+#endif
 #else
     puts("[PLAYER_STATE_TEST] NOT_RUN: the keep-awake count needs NK_PLAYER_STATE_TEST_SEAMS");
 #endif
@@ -50175,6 +50734,23 @@ static int run_player_state_test(int argc, char **argv) {
             assert(player_app_achievements_unsupported(s_app2, 0));
             assert(!player_app_achievements_unsupported(s_app2, 1));
             assert(!player_app_achievements_unsupported(s_app2, -1));
+            /* #6031: only a game that would track after a restart is worth one. */
+            snprintf(s_app2->launch_session.disc_id, sizeof(s_app2->launch_session.disc_id),
+                     "TEST00007");
+            assert(!player_app_restart_would_track(s_app2));   /* no game runs */
+            s_app2->is_game_running = true;
+            assert(player_app_restart_would_track(s_app2));
+            s_app2->settings.cheats = true;
+            assert(!player_app_restart_would_track(s_app2));
+            s_app2->settings.cheats = false;
+            snprintf(s_app2->launch_session.disc_id, sizeof(s_app2->launch_session.disc_id),
+                     "UCUS98701");
+            assert(!player_app_restart_would_track(s_app2));
+            snprintf(s_app2->launch_session.disc_id, sizeof(s_app2->launch_session.disc_id),
+                     "TEST00008");
+            assert(!player_app_restart_would_track(s_app2));   /* not in the library */
+            s_app2->launch_session.disc_id[0] = '\0';
+            s_app2->is_game_running = false;
             /* A disc image that is missing fails at once: the next send is looked at too. */
             assert(player_ach_unsupported_wait_ms(0u, 0u) == 0u);
             assert(player_ach_unsupported_wait_ms(30000u, 1000u) == 0u);
@@ -50191,6 +50767,10 @@ static int run_player_state_test(int argc, char **argv) {
                 assert(!player_app_achievements_need_play(s_app2, 0));
                 assert(player_app_achievements_need_play(s_app2, 1));
                 assert(!player_app_achievements_need_play(s_app2, 2));
+                /* Homebrew runs from a disc image Nakagawa made: Play finds no achievements for it. */
+                snprintf(s_app2->games[1].disc_id, sizeof(s_app2->games[1].disc_id), "XABC12345");
+                assert(!player_app_achievements_need_play(s_app2, 1));
+                snprintf(s_app2->games[1].disc_id, sizeof(s_app2->games[1].disc_id), "TEST00007");
                 s_app2->achievements_store_available = false;
                 assert(!player_app_achievements_need_play(s_app2, 1));
                 s_app2->achievements_store_available = store;
@@ -50278,6 +50858,37 @@ static int run_player_state_test(int argc, char **argv) {
                    strstr(saved, "session-cheats") == NULL);
             free(saved);
         }
+
+        /* Opt-in Steam artwork (#2810): off by default and off for anything but true in the
+           file; only its page turns it on, and only with a key; the key is in no file. */
+        player_app_init(s_app2);
+        assert(!s_app2->settings.steam_artwork);
+        write_text_file(test_settings_path,
+                        "{\"schema_version\": 2, \"steam_artwork\": \"yes\"}");
+        assert(player_app_load_settings(s_app2, test_settings_path) == NK_OK);
+        assert(!s_app2->settings.steam_artwork);
+        player_app_show_steam_art_settings(s_app2, true);
+        assert(!s_app2->steam_art_settings_open);   /* a page of Settings > Online only */
+        player_app_set_view(s_app2, VIEW_ONLINE_SETTINGS);
+        s_app2->steam_art_key_chars = 32u;
+        assert(!player_app_set_steam_artwork(s_app2, true) && !s_app2->settings.steam_artwork);
+        player_app_show_steam_art_settings(s_app2, true);
+        s_app2->steam_art_key_chars = 0u;
+        assert(!player_app_set_steam_artwork(s_app2, true) && !s_app2->settings.steam_artwork);
+        s_app2->steam_art_key_chars = 32u;
+        assert(player_app_set_steam_artwork(s_app2, true) && s_app2->settings.steam_artwork);
+        assert(player_app_save_settings(s_app2, test_settings_path) == NK_OK);
+        {
+            char *saved = read_text_file(test_settings_path);
+            assert(saved && strstr(saved, "\"steam_artwork\": true") != NULL &&
+                   strstr(saved, "key_chars") == NULL && strstr(saved, "api_key") == NULL);
+            free(saved);
+        }
+        s_app2->steam_art.busy = NK_STEAM_ART_WORK_SEARCH;
+        assert(player_app_set_steam_artwork(s_app2, false) && !s_app2->settings.steam_artwork);
+        assert(s_app2->steam_art.cancel);   /* off drops the request on its way */
+        player_app_set_view(s_app2, VIEW_SETTINGS);
+        assert(!s_app2->steam_art_settings_open);
 
         /* Opt-in cover art (#2632): off by default, persisted cleanly, toggleable, and
            its cache size / clear helpers inspect only the cover-art cache under user data. */

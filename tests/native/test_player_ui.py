@@ -1287,148 +1287,6 @@ class PlayerRunGuardTests(unittest.TestCase):
         self.assertIn("err \\x81", completed.stderr)
 
 
-class PlayerUiIdSourceTests(unittest.TestCase):
-    """Two controls with one PLAYER_UI_ID value share a layout element, and the second
-    one's screen lays out empty (the title page's Report a problem and Rebuild once did)."""
-
-    def test_every_scripted_step_has_a_number_of_its_own(self) -> None:
-        """Two steps of the UI test script with one number run the first one's action for both.
-        Failing before: "Add this game build?" and "Build already running" shared one."""
-        header = (ROOT / "src" / "player" / "player_ui_test.h").read_text(encoding="utf-8")
-        steps = re.findall(r"(PLAYER_UI_TEST_ACTION_\w+)\s*=\s*(-?\d+)", header)
-        self.assertGreater(len(steps), 10)
-        numbers = [number for _, number in steps]
-        self.assertEqual([step for step in steps if numbers.count(step[1]) > 1], [])
-
-    def test_every_player_ui_id_value_is_unique(self) -> None:
-        header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
-        seen: dict[int, str] = {}
-        for name, value in re.findall(r"\b(PLAYER_UI_ID_\w+)\s*=\s*(0x[0-9A-Fa-f]+)u", header):
-            number = int(value, 16)
-            self.assertNotIn(number, seen, f"{name} reuses {value} from {seen.get(number)}")
-            seen[number] = name
-        self.assertGreater(len(seen), 50)
-
-    # nk_ui.h's id scheme: the files that allocate element ids, each through its
-    # screen's macro.
-    ID_FILES = ("src/player/ui/*.c", "src/player/ui/scr_*.h", "src/rt/overlay/*.c",
-                "src/rt/overlay/*.h")
-
-    @staticmethod
-    def check_families(owner: str, ids: dict[str, int], spans: dict[str, int]) -> list[str]:
-        """Problems with one screen's ids: a value used twice, an id inside a family
-        that is not its own, or two families that overlap."""
-        problems = []
-        by_value: dict[int, str] = {}
-        for name, value in sorted(ids.items()):
-            if value in by_value:
-                problems.append(f"{owner}: {name} and {by_value[value]} are both {value:#x}")
-            by_value[value] = name
-        ranges = sorted((ids[name], ids[name] + span, name) for name, span in spans.items())
-        for (_, end, name), (next_start, _, next_name) in zip(ranges, ranges[1:], strict=False):
-            if next_start < end:
-                problems.append(f"{owner}: families {name} and {next_name} overlap")
-        for start, end, family in ranges:
-            for name, value in ids.items():
-                if name != family and start <= value < end:
-                    problems.append(f"{owner}: {name} ({value:#x}) is inside family {family}")
-        return problems
-
-    def test_every_screen_id_comes_from_the_central_table(self) -> None:
-        """One allocation scheme for every element id (nk_ui.h): a screen's ids are
-        NK_UI_ID(screen, offset) through one macro per screen, with the screen's
-        byte from the table; each id family made by adding to a base declares a
-        _SPAN that holds every id made from it, literal offsets included; no id
-        falls inside another's family, and no screen uses one value twice."""
-        header = (ROOT / "src" / "ui" / "nk_ui.h").read_text(encoding="utf-8")
-        table = {name: int(value, 16) for name, value in
-                 re.findall(r"^#define NK_UI_ID_SCREEN_(\w+) (0x[0-9A-Fa-f]+)u", header, re.M)}
-        self.assertEqual(table.pop("SHARED"), 0, "screen 0x00 is the shared ids'")
-        self.assertEqual(len(set(table.values())), len(table), "two screens share a byte")
-        self.assertTrue(all(0 < byte < 0x80 for byte in table.values()),
-                        "0x80 and up belong to nk_ui_child_id")
-        ids: dict[str, dict[str, int]] = {}
-        spans: dict[str, dict[str, int]] = {}
-        problems: list[str] = []
-        sources: list[tuple[Path, str]] = []
-        for pattern in self.ID_FILES:
-            for path in sorted(ROOT.glob(pattern)):
-                text = path.read_text(encoding="utf-8")
-                sources.append((path, text))
-                where = path.relative_to(ROOT).as_posix()
-                macros = {}
-                for prefix, screen in re.findall(
-                        r"^#define (\w+)_ID\(offset\) NK_UI_ID\(NK_UI_ID_SCREEN_(\w+), \(offset\)\)",
-                        text, re.M):
-                    self.assertIn(screen, table, f"{where}: {prefix}_ID names screen {screen}, "
-                                  "which nk_ui.h's table does not have")
-                    macros[prefix] = screen
-                for name in re.findall(r"^#define (\w+_ID_\w+)\s+0x[0-9A-Fa-f]+u?\b", text, re.M):
-                    if not name.endswith("_SPAN"):
-                        problems.append(f"{where}: {name} is a raw value; make it with its "
-                                        "screen's _ID(offset) macro")
-                for name, prefix, offset in re.findall(
-                        r"^#define (\w+_ID_\w+)\s+(\w+)_ID\(0x([0-9A-Fa-f]{6})u\)", text, re.M):
-                    self.assertIn(prefix, macros, f"{where}: {name} uses {prefix}_ID, which "
-                                  "this file does not define")
-                    screen = macros[prefix]
-                    ids.setdefault(screen, {})[name] = (table[screen] << 24) + int(offset, 16)
-                for name, span in re.findall(r"^#define (\w+_ID_\w+)_SPAN (0x[0-9A-Fa-f]+|\d+)u",
-                                             text, re.M):
-                    owner = next((s for s, named in ids.items() if name in named), None)
-                    self.assertIsNotNone(owner, f"{where}: {name}_SPAN has no id {name}")
-                    spans.setdefault(str(owner), {})[name] = int(span, 0)
-        self.assertGreater(sum(len(named) for named in ids.values()), 200)
-        every = {name: screen for screen, named in ids.items() for name in named}
-        for path, text in sources:
-            where = path.relative_to(ROOT).as_posix()
-            for name, literal in re.findall(r"\b(\w+_ID_\w+)\s*\+\s*(0x[0-9A-Fa-f]+|\d+)?", text):
-                if name not in every or name.endswith("_SPAN"):
-                    continue
-                span = spans.get(every[name], {}).get(name)
-                if span is None:
-                    problems.append(f"{where}: ids are made by adding to {name}, "
-                                    f"which declares no {name}_SPAN")
-                elif literal and int(literal, 0) >= span:
-                    problems.append(f"{where}: {name} + {literal} is past its span {span:#x}")
-        for screen, named in ids.items():
-            problems += self.check_families(screen, named, spans.get(screen, {}))
-
-        shared_header = (ROOT / "src" / "player" / "ui" / "player_ui_nk.h").read_text(encoding="utf-8")
-        shared = {name: int(value, 16) for name, value in
-                  re.findall(r"\b(PLAYER_UI_ID_\w+)\s*=\s*(0x[0-9A-Fa-f]+)u", shared_header)}
-        shared_spans = {name: int(span, 0) for name, span in
-                        re.findall(r"^#define (PLAYER_UI_ID_\w+)_SPAN (0x[0-9A-Fa-f]+)u",
-                                   shared_header, re.M)}
-        self.assertTrue(all(value < 0x01000000 for value in shared.values()),
-                        "the shared ids are screen 0x00's")
-        problems += self.check_families("shared", shared, shared_spans)
-        self.assertEqual(problems, [])
-
-    def test_segmented_rows_declare_the_span_their_options_use(self) -> None:
-        """overlay_quick.c's segmented_row makes one id per option by adding to the id
-        it is given (id + 1 + option), which the literal `NAME + n` scan above cannot
-        see; so each base it is given declares a _SPAN that holds 1 + its option count."""
-        header = (ROOT / "src" / "rt" / "overlay" / "nk_overlay.h").read_text(encoding="utf-8")
-        quick = (ROOT / "src" / "rt" / "overlay" / "overlay_quick.c").read_text(encoding="utf-8")
-        spans = {name: int(span, 0) for name, span in
-                 re.findall(r"^#define (NK_OVERLAY_ID_\w+)_SPAN (0x[0-9A-Fa-f]+|\d+)u", header, re.M)}
-        counts: dict[str, int] = {}
-        for body in re.findall(r"enum \{([^}]*)\}", header):
-            members = re.findall(r"^\s*(NK_OVERLAY_\w+)", body, re.M)
-            for index, member in enumerate(members):
-                if member.endswith("_COUNT"):
-                    counts[member] = index
-        calls = re.findall(r"segmented_row\(ui, (NK_OVERLAY_ID_\w+),.*?,\s*(NK_OVERLAY_\w+_COUNT),",
-                           quick, re.S)
-        self.assertGreaterEqual(len(calls), 2, "the scan found no segmented rows")
-        for base, count in calls:
-            self.assertIn(count, counts, f"{count} is not an enum count in nk_overlay.h")
-            self.assertIn(base, spans, f"segmented_row adds to {base}, which declares no {base}_SPAN")
-            self.assertGreaterEqual(spans[base], 1 + counts[count],
-                                    f"{base}_SPAN {spans[base]:#x} cannot hold 1 + {count}")
-
-
 class ErrorCodeSourceTests(unittest.TestCase):
     """#2007: every code the player raises as a card has a badge, so none falls through to a
     bare "Problem". The codes are read from the source, so a new one fails here until
@@ -6177,8 +6035,8 @@ class NativePlayerUiTests(unittest.TestCase):
         record keeps the hashes and the tier. With no import it is compared with the bundled
         list (assets/redump), where a synthetic disc is not listed: UNKNOWN, never a pass. A
         test build without the bundled list staged beside it leaves the disc unchecked. The
-        worker is held for a moment: the library draws frames meanwhile, with the check
-        running."""
+        worker is held until the library has drawn two frames with the check running: after a
+        fixed 700 ms a busy computer had drawn one."""
         with tempfile.TemporaryDirectory(prefix=".disc-check-", dir=ROOT) as tmp:
             iso_path = Path(tmp) / "synthetic.iso"
             create_test_iso_with_executables(
@@ -6193,14 +6051,14 @@ class NativePlayerUiTests(unittest.TestCase):
                      f"<rom name=\"synthetic.iso\" size=\"{len(iso)}\" crc=\"{crc}\" "
                      f"sha1=\"{sha1}\"/></game>\n</datafile>\n")
         events = ("WAIT_VIEW=experimental|unsupported|supported|error,15000", "WAIT_MS=100",
-                  "KEY_RETURN", "WAIT_MS=2000")
+                  "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_DISC_CHECK=30000")
         bundled = (PLAYER_EXE.parent / "assets" / "redump" / "redump-psp.zip").is_file()
         unlisted = ("UNKNOWN", "bundled") if bundled else ("NOT_CHECKED", "none")
         for listed, (tier, source) in ((True, ("VERIFIED_RETAIL", "imported")), (False, unlisted)):
             with self.subTest(listed=listed):
                 run = self.next_ui_run("library", events, drop_bytes=("source-owned.iso", iso),
                                        disc_list=disc_list if listed else None,
-                                       env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "700"})
+                                       env_extra={"NK_UI_TEST_DISC_CHECK_HOLD_MS": "shown"})
                 frames = run["frames"]
                 stdout = run["stdout"]
                 assert isinstance(frames, list) and isinstance(stdout, str)
@@ -6278,6 +6136,10 @@ class NativePlayerUiTests(unittest.TestCase):
     SETTINGS_DISCORD = str(0x4556)
     DISCORD_ROW_DOWNS = ("KEY_DOWN", "WAIT_MS=50") if sys.platform == "win32" else ()
     DISCORD_ROW_FOCUS = (str(0x4556),) if sys.platform == "win32" else ()
+    # The Steam artwork row (#2810), only where Add to Steam can work.
+    STEAM_ART_HOST = sys.platform == "win32" or sys.platform.startswith("linux")
+    STEAM_ART_ROW_DOWNS = ("KEY_DOWN", "WAIT_MS=50") if STEAM_ART_HOST else ()
+    STEAM_ART_ROW_FOCUS = (str(0x45D0),) if STEAM_ART_HOST else ()
 
     def test_next_ui_first_launch_nickname_prompt(self) -> None:
         """#2197: the first launch asks for a nickname once. Skip (Esc) keeps the neutral
@@ -6648,13 +6510,17 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertIn(f"MOUSE_ON control={cheat_db} outside window", str(run["stderr"]))
         self.assertIn("Invalid synthetic event script", str(run["stderr"]), run["stdout"])
 
-        rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
+        rows_below = ((8 if os.name == "nt" else 7) +
+                      len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS))
         # Inside the window, but behind the page's foot: a click there would land on the foot, as
-        # it did in the Windows runs of the Cancel test below.
-        hidden = self.next_ui_run("online-settings", laid_out + (f"MOUSE_ON={self.SETTINGS_CHEATS}",),
+        # it did in the Windows runs of the Cancel test below. With both the Discord and the Steam
+        # artwork row Cheats is below the window, and Show news, the row before it, is there.
+        behind = (self.SETTINGS_NEWS if self.DISCORD_ROW_FOCUS and self.STEAM_ART_ROW_FOCUS
+                  else self.SETTINGS_CHEATS)
+        hidden = self.next_ui_run("online-settings", laid_out + (f"MOUSE_ON={behind}",),
                                   settings={"reduce_motion": True}, expect_failure=True, timeout=60,
                                   width=1280, height=720)
-        self.assertIn(f"MOUSE_ON control={self.SETTINGS_CHEATS} scrolled out of sight",
+        self.assertIn(f"MOUSE_ON control={behind} scrolled out of sight",
                       str(hidden["stderr"]))
 
         scroll = ("KEY_DOWN", "WAIT_MS=40") * rows_below + laid_out
@@ -6930,19 +6796,20 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(stale_frames[0]["online_play"], "0")
 
         # Focus moves Developer -> (Discord status, on Windows) -> Nickname -> Online play ->
-        # Local play -> Download cover art -> News -> Cheats.
+        # Local play -> Download cover art -> (Steam artwork, on Windows and Linux) -> News -> Cheats.
         order = self.next_ui_run(
             "online-settings",
             ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS +
             ("KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50",
-             "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=100"),
+             "KEY_DOWN", "WAIT_MS=50", "KEY_DOWN", "WAIT_MS=50") + self.STEAM_ART_ROW_DOWNS +
+            ("KEY_DOWN", "WAIT_MS=100"),
             settings={"nickname": "Player", "nickname_asked": True},
         )
         self.assertEqual(
             self.focus_trail(order),
             [focus["developer"], *self.DISCORD_ROW_FOCUS, self.SETTINGS_NICKNAME,
              focus["online_play"], focus["local_play_toggle"], focus["cover_art"],
-             self.SETTINGS_NEWS, self.SETTINGS_CHEATS],
+             *self.STEAM_ART_ROW_FOCUS, self.SETTINGS_NEWS, self.SETTINGS_CHEATS],
         )
 
     # The nickname editor's on-screen keyboard (#2197): its first letter, q, is where it opens.
@@ -7731,7 +7598,7 @@ class NativePlayerUiTests(unittest.TestCase):
         focus = self.SETTINGS_FOCUS
         to_switch = (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
                      ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-                     ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS)) +
+                     ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS)) +
                      ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
         not_now = self.next_ui_run("settings", to_switch + ("KEY_RETURN", "WAIT_MS=200"))
         said = self.achievements_said(not_now)
@@ -7744,9 +7611,10 @@ class NativePlayerUiTests(unittest.TestCase):
             return
         at = trail.index(self.SETTINGS_ACHIEVEMENTS)
         self.assertEqual(
-            trail[at - 7 - len(self.DISCORD_ROW_FOCUS):at + 2],
+            trail[at - 7 - len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS):at + 2],
             [focus["developer"], *self.DISCORD_ROW_FOCUS, self.SETTINGS_NICKNAME,
              focus["online_play"], focus["local_play_toggle"], self.SETTINGS_COVER_ART,
+             *self.STEAM_ART_ROW_FOCUS,
              self.SETTINGS_NEWS, self.SETTINGS_CHEATS, self.SETTINGS_ACHIEVEMENTS,
              self.ACHIEVEMENTS_NOT_NOW],
             "the keyboard reaches the Achievements switch, and the card opens on NOT NOW")
@@ -7850,7 +7718,8 @@ class NativePlayerUiTests(unittest.TestCase):
             "achievements-sign-in",
             ("WAIT_MS=100", "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=100",
              "KEY_ESCAPE", "WAIT_MS=100", "FOCUS_LOST", "WAIT_MS=100", "FOCUS_GAINED",
-             "WAIT_MS=100", *(("KEY_DOWN", "WAIT_MS=100") * 2), "KEY_RETURN", "WAIT_MS=200"))
+             "WAIT_MS=100", *(("KEY_DOWN", "WAIT_MS=100") * 2),
+             "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
         said = self.achievements_said(run)
         self.assertEqual(said, ["Sign in to connect."],
                          "nothing is sent, and no sign-in is even attempted")
@@ -7888,15 +7757,17 @@ class NativePlayerUiTests(unittest.TestCase):
         """Settings, then Online and developer, then a press on the Achievements switch."""
         return (("WAIT_MS=100",) + self.TO_SETTINGS_BUTTONS +
                 ("KEY_LEFT", "KEY_RETURN", "WAIT_MS=100", "WAIT_LAID_OUT=5000") +
-                ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS)) +
+                ("KEY_DOWN",) * (7 + len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS)) +
                 ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200"))
 
     def achievements_sign_in_from_files(self, answer: bytes | None,
                                         final_url: str | None = None,
                                         then: tuple[str, ...] = (),
-                                        unlock_queue: bytes | None = None) -> dict[str, object]:
+                                        unlock_queue: bytes | None = None,
+                                        award: bytes | None = None) -> dict[str, object]:
         """One run (#4760): the Achievements switch, AGREE, then the sign-in form filled in and
-        sent, and the steps in then, if any, with unlock_queue as the unlocks saved before it.
+        sent, and the steps in then, if any, with unlock_queue as the unlocks saved before it and
+        award as the server's answer to each (none: it does not answer).
         The sign-in's answer is the file login2.json holding answer (no file when None);
         final_url, when given, is where the transport says the answer came from. The run sends
         one request, prints neither the password nor the token, and finds no token stored."""
@@ -7910,6 +7781,8 @@ class NativePlayerUiTests(unittest.TestCase):
             folder = Path(tmp)
             if answer is not None:
                 (folder / "login2.json").write_bytes(answer)
+            if award is not None:
+                (folder / "awardachievement.json").write_bytes(award)
             env = {"NK_UI_TEST_ACH_DIR": str(folder)}
             if final_url is not None:
                 env["NK_UI_TEST_ACH_FINAL_URL"] = final_url
@@ -8008,8 +7881,8 @@ class NativePlayerUiTests(unittest.TestCase):
         discards them. With nothing waiting, one press signs out.
 
         Failing before: one press signed out and discarded them."""
-        to_account = (*(("KEY_DOWN", "WAIT_MS=40") * (8 + len(self.DISCORD_ROW_FOCUS))),
-                      "WAIT_MS=100")
+        # The sign-in form goes back to the account's row (#5914).
+        to_account = ("WAIT_MS=100",)
         press = ("KEY_RETURN", "WAIT_MS=200")
         signed_in = ["Sign in to connect.", "Signing in.", "Signed in."]
         run = self.achievements_sign_in_from_files(
@@ -8076,6 +7949,61 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertEqual(self.achievements_statuses(again),
                          ["Sign in to connect.", "Signing in.", "Signed in.",
                           "RetroAchievements is off.", "Signing in.", "Signed in."])
+
+    def test_next_ui_unsent_unlocks_survive_every_way_out_but_sign_out(self) -> None:
+        """#5595: what the saved queue holds after each way out of Sign out's question, and after
+        the other way to stop, the Achievements switch. Only the question's SIGN OUT empties it.
+
+        Failing before: the press on the account's row had emptied it already, whatever came next.
+        The switch kept the unlocks before, too."""
+        def press(control: int | str) -> tuple[str, ...]:
+            return (f"MOUSE_ON={control}", "WAIT_MS=60", "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP",
+                    "WAIT_MS=300")
+
+        # The sign-in form goes back to the account's row (#5914); the switch is over it.
+        asked = ("WAIT_MS=100", "KEY_RETURN", "WAIT_MS=200")
+        waiting = self.saved_unlock_queue("player_one", (11, 12))
+        for way, steps, kept in (
+                ("Stay signed in", (*asked, *press(self.ACHIEVEMENTS_STAY)), True),
+                ("Escape", (*asked, "KEY_ESCAPE", "WAIT_MS=200"), True),
+                ("the mouse's Back button", (*asked, "MOUSE_X1_DOWN", "MOUSE_X1_UP", "WAIT_MS=200"),
+                 True),
+                ("the controller's B", (*asked, "PAD_EAST", "WAIT_MS=200"), True),
+                ("closing Nakagawa", asked, True),
+                ("the Achievements switch", ("WAIT_MS=100", "KEY_UP", "WAIT_MS=100", "KEY_RETURN",
+                                             "WAIT_MS=200"), True),
+                ("Sign out", (*asked, *press(self.ACHIEVEMENTS_SIGN_OUT)), False)):
+            with self.subTest(way=way):
+                run = self.achievements_sign_in_from_files(self.ACH_LOGIN_OK, then=steps,
+                                                           unlock_queue=waiting)
+                self.assertEqual(self.ACHIEVEMENTS_STAY in self.focus_trail(run),
+                                 way != "the Achievements switch", "the question came first")
+                said = self.achievements_statuses(run)[-1]
+                if kept:
+                    self.assertEqual(run["unlock_queue"], waiting)
+                    self.assertNotIn("Signed out", said)
+                else:
+                    self.assertEqual(run["unlock_queue"],
+                                     b"NKRAQ001" + struct.pack("<II", 2, 0) + b"0" * 32)
+                    self.assertEqual(said, "Signed out. 2 unsent unlocks were discarded.")
+
+    def test_next_ui_sign_out_question_follows_the_unlocks_that_are_sent(self) -> None:
+        """#5595: unlocks go on being sent while Sign out's question is open, and it says how many are
+        left, not how many there were when it opened. The unlocks are of one number in many games, so
+        that the one answer the test's server has is right for each, and they are sent one by one."""
+        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\nplayer_one").hexdigest()
+        count = 256
+        waiting = (b"NKRAQ001" + struct.pack("<II", 2, count) + owner.encode() +
+                   b"".join(hashlib.md5(b"synthetic game %d" % game).hexdigest().encode() +
+                            struct.pack("<IQ", 5501, 1_780_000_000) for game in range(count)))
+        run = self.achievements_sign_in_from_files(
+            self.ACH_LOGIN_OK, unlock_queue=waiting,
+            award=json.dumps({"Success": True, "AchievementID": 5501, "Score": 0, "SoftcoreScore": 5,
+                              "AchievementsRemaining": 1}).encode(),
+            then=("KEY_RETURN", "WAIT_MS=1000", "KEY_ESCAPE", "WAIT_MS=100"))
+        said = [int(left) for left in re.findall(r"sign_out_question unsent=(\d+)", str(run["stdout"]))]
+        self.assertGreater(len(said), 1, "the question's number changed while it was open")
+        self.assertEqual(said, sorted(said, reverse=True), "and only went down")
 
     # #1316: why a title earns nothing (player_state.c achievements_block_reason).
     # The page's notice heading says "No achievements this session"; the reason does not repeat it.
@@ -8255,6 +8183,72 @@ class NativePlayerUiTests(unittest.TestCase):
                 else:
                     self.assertEqual(dropped, [], run["stderr"])
                     self.assertEqual(run["unlock_queue"], saved)
+
+    # The sign-in form filled in and sent, from the Achievements switch's card.
+    ACHIEVEMENTS_SIGN_IN_STEPS = (
+        "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=achievements_sign_in,5000",
+        "WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=100", "TEXT=player_one", "KEY_RETURN",
+        "WAIT_MS=100", "KEY_DOWN", "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=100",
+        "TEXT=hunter2", "KEY_RETURN", "WAIT_MS=200", "KEY_RETURN",
+        "WAIT_VIEW=online_settings,10000", "WAIT_MS=300")
+
+    def test_next_ui_sign_in_during_a_game_promises_tracking_only_where_it_comes(self) -> None:
+        """#6031: the sign-in names a restart only for a running game that would track achievements
+        after it. Failing before: it did so for every running game, also for one where achievements
+        don't work yet, with cheats on, and for a game that is not in the library."""
+        restart, plain = "Signed in. Restart this game to start tracking.", "Signed in."
+        for running, cheats, expected in (("TEST00005", False, restart), ("UCUS98701", False, plain),
+                                          ("TEST00005", True, plain), ("TEST00099", False, plain)):
+            with self.subTest(running=running, cheats=cheats), \
+                    tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+                (Path(tmp) / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+                run = self.next_ui_run(
+                    "settings", (*self.achievements_switch_steps(), *self.ACHIEVEMENTS_SIGN_IN_STEPS,
+                                 "WAIT_MS=1000", "GAME_EXIT=0", "WAIT_MS=300"),
+                    library_titles=1, settings={"cheats": cheats},
+                    library_first_disc_id="UCUS98701" if running == "UCUS98701" else "TEST00005",
+                    env_extra={"NK_UI_TEST_ACH_DIR": tmp, "NK_UI_TEST_GAME_RUNNING": running})
+                self.assertIn("game_exit code=0 result=PASS", str(run["stdout"]))
+                statuses = self.achievements_statuses(run)
+                self.assertEqual(statuses[:3], ["Sign in to connect.", "Signing in.", expected])
+                self.assertEqual(restart in statuses, expected == restart, statuses)
+
+    def test_next_ui_a_new_sign_in_looks_for_unsupported_unlocks_at_once(self) -> None:
+        """#6031: a disc image that took more than a second to fail puts off the next look for
+        saved unlocks of a game that achievements don't work in (#5811). A new sign-in does not
+        wait for it, since it sends at once: with the drive back the unlock is dropped, and with
+        the drive still away the wait starts small again.
+
+        Failing before: nothing. Without the first of the two resets at the sign-in's end the
+        second sign-in looks at nothing; without the other its wait is twice as long."""
+        sfo, eboot = b"synthetic PARAM.SFO", b"synthetic EBOOT.BIN"
+        owner = hashlib.md5(b"Nakagawa Recomp unlock queue owner\nplayer_one").hexdigest()
+        saved = (b"NKRAQ001" + struct.pack("<II", 2, 1) + owner.encode() +
+                 hashlib.md5(sfo + eboot).hexdigest().encode() + struct.pack("<IQ", 7001, 1_700_000_000))
+        # With the keys: on Windows the page is a row longer, and the switch can be scrolled out of sight.
+        switch = ("WAIT_LAID_OUT=5000", "KEY_RETURN", "WAIT_MS=300", "WAIT_LAID_OUT=5000")
+        for slow, waits in ((1, ["30000", "0"]), (2, ["30000", "30000"])):
+            with self.subTest(slow=slow), \
+                    tempfile.TemporaryDirectory(prefix=".achievements-", dir=ROOT) as tmp:
+                folder = Path(tmp)
+                (folder / "login2.json").write_bytes(self.ACH_LOGIN_OK)
+                disc = folder / "tennis.iso"
+                synthetic_art_iso(disc, include_picture=False, source_executable=eboot, param_sfo=sfo)
+                run = self.next_ui_run(
+                    "settings", (*self.achievements_switch_steps(), *self.ACHIEVEMENTS_SIGN_IN_STEPS,
+                                 # The form goes back to the account's row (#5914), under the switch.
+                                 "WAIT_MS=1500", "KEY_UP", "WAIT_MS=100",
+                                 *switch,   # off
+                                 *switch, "KEY_LEFT", "WAIT_MS=100", "KEY_RETURN",   # on again
+                                 "WAIT_VIEW=online_settings,10000", "WAIT_MS=2500"),
+                    library_titles=1, library_first_disc_id="UCUS98701",
+                    library_first_fields={"iso_path": str(disc)}, saved_unlocks=saved,
+                    env_extra={"NK_UI_TEST_ACH_DIR": tmp, "NK_UI_TEST_ACH_SLOW_DISCS": str(slow)}, **self.TALL)
+                self.assertEqual(self.achievements_statuses(run).count("RetroAchievements is off."), 1,
+                                 run["stdout"])
+                self.assertEqual(re.findall(r"unsupported_look wait_ms=(\d+)", str(run["stdout"])), waits)
+                self.assertEqual("1 saved unlock of UCUS98701 dropped, not sent" in str(run["stderr"]),
+                                 slow == 1, run["stderr"])
 
     # The smallest window at the largest text size, and the common window at design size.
     ACHIEVEMENTS_WHOLE_WINDOWS = ((960, 540, 150), (1280, 720, 100))
@@ -9836,6 +9830,154 @@ class NativePlayerUiTests(unittest.TestCase):
         self.assertNotIn("=unknown", stdout)
         self.assertIn("next_ui_build_cache shared=0 KB|tools=1 KB|covers=0 KB", stdout)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"),
+                         "the run's own Steam folder is found through $HOME, on Linux")
+    def test_next_ui_steam_artwork_from_the_key_to_steams_folder(self) -> None:
+        """#2810: with no key and the setting off, Find artwork's Search sends nothing. The page in
+        Settings takes the key, shown as stars, and turns the setting on; then each press sends one
+        request, the key goes to the API host only, and the picked picture is written to the
+        portrait slot, where the person's own picture stays until Replace. The key is in no output
+        and no file of the run."""
+        key = "synthetic-steamgriddb-key"
+        picture = png_pixel(10, 20, 30)
+        with tempfile.TemporaryDirectory(prefix=".steam-art-", dir=ROOT) as tmp:
+            scratch = Path(tmp)
+            answers = scratch / "steamgriddb"
+            answers.mkdir()
+            (answers / "search.json").write_text(json.dumps(
+                {"success": True, "data": [{"id": 77, "name": "Synthetic Game"}]}), encoding="utf-8")
+            (answers / "grids.json").write_text(json.dumps(
+                {"success": True, "data": [{"id": 1, "width": 1, "height": 1, "author": {"name": "A"},
+                                            "url": "https://cdn2.steamgriddb.com/grid/one.png"}]}),
+                encoding="utf-8")
+            (answers / "one.png").write_bytes(picture)
+            home = scratch / "home"
+            grid = home / ".local/share/Steam/userdata/20002/config/grid"
+            grid.mkdir(parents=True)
+            env = {"NK_UI_TEST_STEAM_ART_DIR": str(answers), "HOME": str(home)}
+            wait = ("WAIT_MS=150",)
+            def press(*keys: str) -> tuple[str, ...]:
+                return tuple(event for name in keys for event in (name, "WAIT_MS=150"))
+            # From the library: the game's page, Add to Steam (left of Build for Android), Find
+            # artwork (right of Add to Steam), and its Search, which has the focus.
+            to_find = (("WAIT_MS=1000", "KEY_RETURN", "WAIT_MS=300", *self.DOWN_PAST_FONTS) +
+                       press("KEY_DOWN", "KEY_LEFT", "KEY_RETURN", "KEY_RIGHT", "KEY_RETURN"))
+            off = self.run_player("library", to_find + press("KEY_RETURN"), wait_background=True,
+                                  library_titles=1, env_extra=env, timeout=120.0)
+            off_frames = off["frames"]
+            assert isinstance(off_frames, list)
+            self.assertEqual((off_frames[-1]["next_route"], off_frames[-1]["next_focus"]),
+                             ("17", str(0x4494)), "Find artwork is open on Search")
+            self.assertNotIn("steam_art_request", str(off["stdout"]))
+
+            turn_on = (wait + ("KEY_DOWN", "WAIT_MS=50") * 5 +
+                       press("KEY_RETURN", "KEY_UP", "KEY_RETURN", f"TEXT={key}", "KEY_RETURN",
+                             "KEY_RETURN", "KEY_ESCAPE", "KEY_ESCAPE", "KEY_ESCAPE"))
+            use = press("KEY_RETURN", "KEY_RETURN", "KEY_RETURN", "KEY_RETURN")
+            run = self.run_player("online-settings", turn_on + to_find + use, wait_background=True,
+                                  library_titles=1, env_extra=env, timeout=120.0)
+            stdout = str(run["stdout"])
+            requests = re.findall(r"steam_art_request=(\S+) allow=(\S+) key=(\d)", stdout)
+            api = "https://www.steamgriddb.com/api/v2/"
+            self.assertEqual([(host, sent) for _, host, sent in requests],
+                             [("www.steamgriddb.com", "1"), ("www.steamgriddb.com", "1"),
+                              ("cdn2.steamgriddb.com", "0")], stdout[-3000:])
+            self.assertTrue(requests[0][0].startswith(api + "search/autocomplete/"))
+            self.assertTrue(requests[1][0].startswith(api + "grids/game/77?"))
+            self.assertEqual(requests[2][0], "https://cdn2.steamgriddb.com/grid/one.png")
+            saved = list(grid.iterdir())
+            self.assertEqual([path.name.endswith("p.png") for path in saved], [True], saved)
+            self.assertEqual(saved[0].read_bytes(), picture)
+            settings = run["settings"]
+            assert isinstance(settings, dict)
+            self.assertIs(settings.get("steam_artwork"), True)
+            for text in (stdout, str(run.get("stderr", "")), json.dumps(settings)):
+                self.assertNotIn(key, text)
+
+            # The person's own picture there: asked, and kept by Enter (Keep it has the focus).
+            saved[0].write_bytes(b"the person's own picture")
+            self.run_player("online-settings", turn_on + to_find + use + press("KEY_RETURN"),
+                            wait_background=True, library_titles=1, env_extra=env, timeout=120.0)
+            self.assertEqual(saved[0].read_bytes(), b"the person's own picture")
+            self.run_player("online-settings",
+                            turn_on + to_find + use + press("KEY_RIGHT", "KEY_RETURN"),
+                            wait_background=True, library_titles=1, env_extra=env, timeout=120.0)
+            self.assertEqual([path.read_bytes() for path in grid.iterdir()], [picture])
+
+    @unittest.skipUnless(STEAM_ART_HOST, "the Steam artwork row is there only where Add to Steam can work")
+    def test_next_ui_steam_artwork_says_the_key_is_kept_only_when_it_is(self) -> None:
+        """#2810: the page says that the key is in the store only when the store gives it back. The
+        store is a file of the run's own, so that each run after the first is a restart.
+        Failing before: with the setting off, a key that was typed and saved nowhere "is kept", and
+        after a restart it was gone, or the one before it was back."""
+        first, second, third = "synthetic-key-a", "synthetic-key-b2", "synthetic-key-c"
+        kept = "Your key is kept in Windows Credential Manager."
+        refused = "Windows couldn't save your key, so it's kept only until you close Nakagawa."
+        prefix = "[PLAYER_UI_TEST] page_text "
+
+        def press(*keys: str) -> tuple[str, ...]:
+            return tuple(event for name in keys for event in (name, "WAIT_MS=150"))
+        open_page = ("WAIT_MS=150", *self.DISCORD_ROW_DOWNS, *(("KEY_DOWN", "WAIT_MS=50") * 5),
+                     *press("KEY_RETURN"))
+        # The page opens on Not now, or Back; the key's row is above it.
+        def typed(key: str) -> tuple[str, ...]:
+            return press("KEY_UP", "KEY_RETURN", f"TEXT={key}", "KEY_RETURN")
+        with tempfile.TemporaryDirectory(prefix=".steam-art-", dir=ROOT) as tmp:
+            store = Path(tmp) / "store"
+
+            def page(*events: str, on: bool = False, refuses: bool = False) -> str:
+                run = self.run_player(
+                    "online-settings", open_page + events, wait_background=True, timeout=120.0,
+                    settings={"nickname": "Player", "nickname_asked": True, "steam_artwork": on},
+                    env_extra={"NK_UI_TEST_STEAM_ART_STORE": str(store), "NK_UI_TEST_PAGE_TEXT": "1",
+                               "NK_UI_TEST_STEAM_ART_STORE_REFUSES": "1" if refuses else "0"})
+                for text in (str(run["stdout"]), str(run.get("stderr", "")), json.dumps(run["settings"])):
+                    for key in (first, second, third):
+                        self.assertNotIn(key, text)
+                shown = [line for line in str(run["stdout"]).splitlines() if line.startswith(prefix)][-1]
+                self.assertIn("API KEY:", shown)
+                return shown
+
+            # Off, nothing saved yet: the key is the page's, and nothing says otherwise.
+            shown = page(*typed(first))
+            self.assertIn("API KEY: ***", shown)
+            self.assertIn("TURN ON", shown)
+            self.assertNotIn(kept, shown)
+            self.assertNotIn(refused, shown)
+            self.assertFalse(store.exists())
+            # A restart: it is gone, as the page never said otherwise.
+            self.assertIn("API KEY: ENTER", page())
+            # Turn on (it has the focus after the key) saves it, and the page says so.
+            shown = page(*typed(first), *press("KEY_RETURN"))
+            self.assertIn("TURN OFF", shown)
+            self.assertIn(kept, shown)
+            self.assertEqual(store.read_text(encoding="utf-8"), first)
+            # A restart, still on: the store gives it back.
+            self.assertIn(kept, page(on=True))
+            # Turned off, another key is typed: it takes the first one's place in the store, and
+            # after a restart, with the setting still off, it is the one that is there.
+            shown = page(*press("KEY_RIGHT", "KEY_RETURN"), *typed(second), on=True)
+            self.assertIn("TURN ON", shown)
+            self.assertIn(kept, shown)
+            self.assertEqual(store.read_text(encoding="utf-8"), second)
+            shown = page()
+            self.assertIn("API KEY: " + "*" * len(second), shown)
+            self.assertIn(kept, shown)
+            # A store that keeps its old key and takes no new one: never "kept", on or off, and
+            # not when the page is opened again either.
+            again = (*press("KEY_ESCAPE", "KEY_RETURN"),)
+            for on in (False, True):
+                for more in ((), again):
+                    with self.subTest(on=on, opened_again=bool(more)):
+                        shown = page(*typed(third), *more, on=on, refuses=True)
+                        self.assertIn(refused, shown)
+                        self.assertNotIn(kept, shown)
+            self.assertEqual(store.read_text(encoding="utf-8"), second)
+            # Remove key empties the store.
+            shown = page(*press("KEY_RIGHT", "KEY_RETURN"))
+            self.assertIn("API KEY: ENTER", shown)
+            self.assertFalse(store.exists())
+
     def test_next_ui_cover_art_opt_in_and_refresh(self) -> None:
         """#2632: cover art download is off by default, opt-in via Settings > Online and
         developer (naming thumbnails.libretro.com), matched by exact Redump name with
@@ -9899,10 +10041,13 @@ class NativePlayerUiTests(unittest.TestCase):
             )
 
             # 1. Off by default: toggling nothing keeps download_cover_art == False and fetches nothing.
+            # Every step waits until the covers have settled (#6028): after a fixed pause a slow
+            # worker's cover was missing, and one that must not be fetched was not looked for.
             add_events = ("WAIT_VIEW=experimental|unsupported|supported|error,15000",
-                          "WAIT_MS=100", "KEY_RETURN", "WAIT_MS=1500")
+                          "WAIT_MS=100", "KEY_RETURN", "WAIT_VIEW=library,5000", "WAIT_COVER_ART=15000")
             off_run = self.next_ui_run(
-                "library", add_events, drop_bytes=("source-owned.iso", iso),
+                # The second more catches a request that starts later by itself.
+                "library", add_events + ("WAIT_MS=1000",), drop_bytes=("source-owned.iso", iso),
                 disc_list=disc_list, env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)},
             )
             off_settings = off_run["settings"]
@@ -9932,7 +10077,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
             # 3. With opt-in ON, verified disc requests sanitized libretro PNG, caches & renders it.
             on_run = self.next_ui_run(
-                "library", add_events + ("KEY_RETURN", "WAIT_MS=800"),
+                "library", add_events + ("KEY_RETURN", "WAIT_COVER_ART=15000"),
                 drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
                 settings={"download_cover_art": True},
                 env_extra={"NK_UI_TEST_COVER_ART_DIR": str(cover_dir)},
@@ -10004,8 +10149,9 @@ class NativePlayerUiTests(unittest.TestCase):
                             *self.TO_SETTINGS_BUTTONS, "KEY_RIGHT", "KEY_RETURN",
                             "WAIT_VIEW=build_cache,5000", "WAIT_MS=400",
                             "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_TAB", "KEY_RETURN",
-                            "WAIT_MS=1000", "KEY_ESCAPE", "WAIT_VIEW=settings,5000",
-                            "WAIT_MS=200", "KEY_ESCAPE", "WAIT_VIEW=library,5000", "WAIT_MS=800"),
+                            "WAIT_COVER_ART=15000", "KEY_ESCAPE", "WAIT_VIEW=settings,5000",
+                            "WAIT_MS=200", "KEY_ESCAPE", "WAIT_VIEW=library,5000",
+                            "WAIT_COVER_ART=15000"),
                 drop_bytes=("source-owned.iso", iso), disc_list=disc_list,
                 settings={"download_cover_art": True},
                 cover_cache={f"{sha1}.png": old_png, f"{sha1}.png.sha256":
@@ -10195,10 +10341,10 @@ class NativePlayerUiTests(unittest.TestCase):
         if isinstance(untouched["settings"], dict):
             self.assertIsNot(untouched["settings"].get("cheats"), True)
         # Developer -> Discord status (Windows) -> Nickname -> Online play -> Local play
-        # -> Download cover art -> News -> Cheats.
+        # -> Download cover art -> Steam artwork (Windows and Linux) -> News -> Cheats.
         turned_on = self.next_ui_run(
             "online-settings",
-            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS + ("KEY_DOWN",) * 6
+            ("WAIT_MS=100",) + self.DISCORD_ROW_DOWNS + self.STEAM_ART_ROW_DOWNS + ("KEY_DOWN",) * 6
             + ("KEY_RETURN", "WAIT_MS=200", "KEY_ESCAPE", "WAIT_MS=100"),
         )
         saved = turned_on["settings"]
@@ -10220,7 +10366,8 @@ class NativePlayerUiTests(unittest.TestCase):
                       "WAIT_MS=500")
         # The rows under Developer mode; the switch for Achievements is disabled off Windows, and
         # a Windows build has the Discord status row (#4896).
-        rows_below = (8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS)
+        rows_below = ((8 if os.name == "nt" else 7) +
+                      len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS))
         to_last_row = ("KEY_DOWN", "WAIT_MS=40") * rows_below
         for text_size in (100, 150):
             settings = {"text_size": text_size} if text_size != 100 else None
@@ -10282,7 +10429,8 @@ class NativePlayerUiTests(unittest.TestCase):
             # database.
             open_page = (
                 ("WAIT_LAID_OUT=5000",)
-                + ("KEY_DOWN",) * ((8 if os.name == "nt" else 7) + len(self.DISCORD_ROW_FOCUS))
+                + ("KEY_DOWN",) * ((8 if os.name == "nt" else 7) +
+                                    len(self.DISCORD_ROW_FOCUS + self.STEAM_ART_ROW_FOCUS))
                 + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
             )
             first_click = ("KEY_RETURN", "WAIT_VIEW=cheat_db_confirm,5000", "WAIT_LAID_OUT=5000")
@@ -10379,7 +10527,7 @@ class NativePlayerUiTests(unittest.TestCase):
 
         open_page = (
             ("WAIT_LAID_OUT=5000",) + ("KEY_DOWN",) * (8 if os.name == "nt" else 7)
-            + self.DISCORD_ROW_DOWNS
+            + self.DISCORD_ROW_DOWNS + self.STEAM_ART_ROW_DOWNS
             + ("KEY_RETURN", "WAIT_VIEW=cheat_db,5000", "WAIT_LAID_OUT=5000")
         )
         confirm_download = (

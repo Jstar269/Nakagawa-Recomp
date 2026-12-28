@@ -1869,6 +1869,7 @@ void player_app_settings_init_default(PlayerSettings *settings) {
     settings->discord_presence = false;
     settings->achievements_enabled = false;
     settings->download_cover_art = false;
+    settings->steam_artwork = false;
     settings->cheats = false;
     settings->picker_folder[0] = '\0';
     settings->rebuild_prompt_version[0] = '\0';
@@ -2870,6 +2871,14 @@ NkResult player_app_load_settings(PlayerApp *app, const char *file_path) {
         app->settings.achievements_enabled = achievements_val;
     }
 
+    /* Opt-in Steam artwork (#2810): off unless the file says true. */
+    {
+        const NkJsonNode *steam_art_node = nk_json_obj_get(root, "steam_artwork");
+        bool steam_art_val = false;
+        if (steam_art_node && nk_json_get_bool(steam_art_node, &steam_art_val)) {
+            app->settings.steam_artwork = steam_art_val;
+        }
+    }
     /* Opt-in cover art (#2632): off unless the file says true. */
     NkJsonNode *cover_art_node = nk_json_obj_get(root, "download_cover_art");
     bool cover_art_val = false;
@@ -3202,6 +3211,8 @@ NkResult player_app_save_settings(const PlayerApp *app, const char *file_path) {
             app->settings.discord_presence ? "true" : "false");
     fprintf(f, "  \"achievements_enabled\": %s,\n",
             app->settings.achievements_enabled ? "true" : "false");
+    fprintf(f, "  \"steam_artwork\": %s,\n",
+            app->settings.steam_artwork ? "true" : "false");
     fprintf(f, "  \"download_cover_art\": %s,\n",
             app->settings.download_cover_art ? "true" : "false");
     fprintf(f, "  \"cheats\": %s,\n", app->settings.cheats ? "true" : "false");
@@ -5661,9 +5672,20 @@ bool player_app_achievements_unsupported(const PlayerApp *app, int game_index) {
            achievements_game_moved(&app->games[game_index]);
 }
 
+bool player_app_restart_would_track(const PlayerApp *app) {
+    if (!app || !app->is_game_running) return false;
+    const int index = player_app_find_built_game(app, app->launch_session.disc_id,
+                                                 app->running_iso_path);
+    return index >= 0 && !player_app_achievements_block(app, index);
+}
+
+/* An imported homebrew program runs from a disc image Nakagawa made, whose hash names no game to
+   RetroAchievements: Play has nothing for it either. */
+static bool player_homebrew_key_valid(const char *key);
 bool player_app_achievements_need_play(const PlayerApp *app, int game_index) {
     return app && game_index >= 0 && game_index < app->game_count &&
            app->achievements_store_available &&
+           !player_homebrew_key_valid(app->games[game_index].disc_id) &&
            !player_app_achievements_unsupported(app, game_index);
 }
 
@@ -7559,6 +7581,7 @@ void player_app_set_view(PlayerApp *app, PlayerView view) {
     if (player_view_shows_library(app->active_view) && !player_view_shows_library(view))
         app->add_build_ask.visible = false;
     if (!player_view_same_page(app, view)) app->content_flow_serial++;
+    if (view != VIEW_ONLINE_SETTINGS) app->steam_art_settings_open = false;
     if (app->active_view != view) {
         app->asking_cancel = false;
         app->achievements_sign_out_asked = false;
@@ -19171,6 +19194,23 @@ void player_app_toggle_download_cover_art(PlayerApp *app) {
     maybe_persist_settings(app);
 }
 
+void player_app_show_steam_art_settings(PlayerApp *app, bool open) {
+    if (!app || app->active_view != VIEW_ONLINE_SETTINGS) return;
+    app->steam_art_settings_open = open;
+}
+
+bool player_app_set_steam_artwork(PlayerApp *app, bool on) {
+    if (!app || (on && (!app->steam_art_settings_open || app->steam_art_key_chars == 0u))) {
+        return false;
+    }
+    if (!on && app->steam_art.busy != NK_STEAM_ART_WORK_NONE) app->steam_art.cancel = true;
+    if (app->settings.steam_artwork == on) return true;
+    app->settings.steam_artwork = on;
+    player_dev_log_add(app, "settings", "Steam artwork %s", on ? "on" : "off");
+    maybe_persist_settings(app);
+    return true;
+}
+
 void player_app_refresh_cover_art(PlayerApp *app) {
     char data_root[NK_MAX_PATH];
     if (!app) return;
@@ -25514,7 +25554,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
 }
 
 #if defined(NK_PLAYER_STATE_TEST_SEAMS)
-bool (*g_player_state_test_keep_awake)(bool on) = nk_platform_keep_awake;
+NkAwake (*g_player_state_test_keep_awake)(bool on) = nk_platform_keep_awake;
 #define player_keep_awake g_player_state_test_keep_awake
 #else
 #define player_keep_awake nk_platform_keep_awake
@@ -25541,9 +25581,9 @@ static bool player_rebuild_queue_goes_on(const PlayerApp *app) {
 void player_app_end_build_awake(PlayerApp *app) {
     if (!app || !app->build_awake) return;
     app->build_awake = false;
-    if (app->build_awake_granted && !player_keep_awake(false))
+    if (app->build_awake_request != NK_AWAKE_NO && player_keep_awake(false) != NK_AWAKE_NO)
         fprintf(stderr, "[PLAYER] The request to keep this PC awake could not be taken back.\n");
-    app->build_awake_granted = false;
+    app->build_awake_request = NK_AWAKE_NO;
 }
 
 void player_app_update_build_awake(PlayerApp *app) {
@@ -25552,13 +25592,15 @@ void player_app_update_build_awake(PlayerApp *app) {
                     app->prerequisite_job_started;
     if (!building) {
         if (!player_rebuild_queue_goes_on(app)) player_app_end_build_awake(app);
-        return;
+        if (!app->build_awake) return;
     }
-    if (app->build_awake) return;
+    if (app->build_awake && app->build_awake_request != NK_AWAKE_ASKING) return;
     app->build_awake = true;
-    app->build_awake_granted = player_keep_awake(true);
-    if (!app->build_awake_granted)
+    app->build_awake_request = player_keep_awake(true);
+    if (app->build_awake_request == NK_AWAKE_NO && !app->build_awake_refusal_said) {
+        app->build_awake_refusal_said = true;
         fprintf(stderr, "[PLAYER] This PC could not be kept awake; it may sleep during the build.\n");
+    }
 }
 
 bool player_app_rebuild_card(const PlayerApp *app, const GameRecord *game,
@@ -26141,6 +26183,54 @@ PlayerSteamOutcome player_steam_add(PlayerSteamPlan *plan, size_t account,
 bool player_steam_outcome_ok(PlayerSteamOutcome outcome) {
     return outcome == PLAYER_STEAM_ADDED || outcome == PLAYER_STEAM_UPDATED ||
            outcome == PLAYER_STEAM_ALREADY;
+}
+
+PlayerSteamPictureResult player_steam_save_picture(const PlayerSteamPlan *plan, size_t account,
+                                                   NkSteamGridSlot slot, const uint8_t *png,
+                                                   size_t png_size, bool replace,
+                                                   NkSteamRunningFn running, char *text,
+                                                   size_t text_size) {
+    NkSteamGridResult result;
+    NkSteamShortcut shortcut;
+    char shown[MAX_PATH_LEN];
+    if (text == NULL || text_size == 0u) return PLAYER_STEAM_PICTURE_FAILED;
+    (void)snprintf(text, text_size, "%s", NK_UI_STR(STEAM_ART_SAVE_FAILED));
+    if (plan == NULL || !plan->ready || account >= plan->account_count) {
+        return PLAYER_STEAM_PICTURE_FAILED;
+    }
+    shortcut.app_name = plan->app_name;
+    shortcut.exe = plan->exe;
+    shortcut.start_dir = plan->start_dir;
+    shortcut.launch_options = plan->launch_options;
+    memset(&result, 0, sizeof(result));
+    switch (nk_steam_write_grid_picture(
+        plan->root, plan->accounts[account].id, &shortcut, slot, png, png_size, running,
+        replace ? NK_STEAM_GRID_OVERWRITE : NK_STEAM_GRID_FAIL_IF_EXISTS, &result)) {
+    case NK_STEAM_OK:
+        (void)snprintf(text, text_size, "%s", NK_UI_STR(STEAM_ART_SAVED));
+        return PLAYER_STEAM_PICTURE_SAVED;
+    case NK_STEAM_ERR_EXISTS:
+        text[0] = '\0';
+        return PLAYER_STEAM_PICTURE_ASK;
+    case NK_STEAM_ERR_STEAM_RUNNING:
+        (void)snprintf(text, text_size, "%s", NK_UI_STR(STEAM_ART_SAVE_STEAM_RUNNING));
+        break;
+    case NK_STEAM_ERR_UNSUPPORTED:
+        (void)player_display_text(result.failed_path, shown, sizeof(shown));
+        (void)snprintf(text, text_size, NK_UI_STR(STEAM_ART_SAVE_OTHER_FILE_FORMAT), shown);
+        break;
+    case NK_STEAM_ERR_BACKUP:
+        (void)player_display_text(result.failed_path, shown, sizeof(shown));
+        (void)snprintf(text, text_size, NK_UI_STR(STEAM_ART_SAVE_BACKUP_FORMAT), shown);
+        break;
+    case NK_STEAM_ERR_NOT_FOUND:
+        if (slot == NK_STEAM_GRID_SLOT_ICON) {
+            (void)snprintf(text, text_size, "%s", NK_UI_STR(STEAM_ART_SAVE_NO_ICON));
+        }
+        break;
+    default: break;
+    }
+    return PLAYER_STEAM_PICTURE_FAILED;
 }
 
 size_t player_steam_outcome_text(const PlayerSteamPlan *plan, char *out, size_t out_size) {

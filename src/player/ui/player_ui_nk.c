@@ -16,6 +16,7 @@
 #include "nk_adhoc_relay.h"
 #include "nk_cheats.h"
 #include "nk_platform.h"
+#include "nk_psp_keystore.h"   /* nk_secure_zero */
 #include "nk_shared_helpers.h"
 #include "nk_portable.h"
 #include "nk_ui_input.h"
@@ -216,6 +217,9 @@ struct PlayerUiNk {
     bool nickname_is_local_play; /* with nickname_is_server: Local play's host address (#4085) */
     bool nickname_is_ra_user;   /* RetroAchievements' sign-in form: its username (#1316) */
     bool nickname_is_ra_password; /* its password, shown as stars */
+    bool nickname_is_steam_key;   /* the SteamGridDB API key (#2810), shown as stars */
+    bool nickname_is_steam_text;  /* the text Find artwork searches for */
+    char steam_art_key[NK_STEAM_ART_KEY_MAX + 1u]; /* from the editor's Done until main.c takes it */
     bool nickname_refused;
     UiKeyboardPaste nickname_paste; /* the last paste, said until the next edit (#4542) */
     NkUiId nickname_focus;
@@ -452,6 +456,12 @@ struct PlayerUiNk {
     char steam_blocked[640];
     char steam_status[NK_MAX_PATH + 400];
     PlayerUiNoteKind steam_status_kind;
+    /* Find artwork (#2810): the question over a picture that is there, what the last save came to,
+       and the stage focus was last given for. */
+    bool steam_art_ask;
+    char steam_art_note[NK_MAX_PATH + 160];
+    PlayerUiNoteKind steam_art_note_kind;
+    unsigned steam_art_screen;
     /* Build for Android (#3956): the title the dialog is for and the focus to give next
        frame. What it shows comes from app->android_export each frame. */
     NkUiId android_focus;
@@ -902,6 +912,7 @@ void player_ui_nk_destroy(PlayerUiNk *player) {
     player_ui_nk_stop_older_saves(player);
     player_ui_remove_sizes_end(player);
     player_ui_sign_in_wipe(&player->ra_form);
+    nk_secure_zero(player->steam_art_key, sizeof(player->steam_art_key));
     /* The editor's buffer may still hold a password typed into it. */
     {
         volatile char *text = player->nickname_text;
@@ -1782,7 +1793,9 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     switch (app->active_view) {
         case VIEW_ONLINE_SETTINGS:
             model.page = app->achievements_sign_out_asked
-                ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_OUT : PLAYER_UI_SETTINGS_PAGE_ONLINE;
+                ? PLAYER_UI_SETTINGS_PAGE_ACHIEVEMENTS_SIGN_OUT
+                : app->steam_art_settings_open ? PLAYER_UI_SETTINGS_PAGE_STEAM_ART
+                                               : PLAYER_UI_SETTINGS_PAGE_ONLINE;
             break;
         case VIEW_CHEAT_DB:
         case VIEW_CHEAT_DB_BUSY: model.page = PLAYER_UI_SETTINGS_PAGE_CHEAT_DB; break;
@@ -2015,6 +2028,10 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
     }
     model.download_cover_art = app->settings.download_cover_art;
     model.cover_art_available = app->cover_art_available;
+    model.steam_art = app->settings.steam_artwork;
+    model.steam_art_available = nk_steam_host_supported(model.host);
+    model.steam_art_key_chars = app->steam_art_key_chars;
+    model.steam_art_key_note = app->steam_art_key_note;
     /* RetroAchievements (#1316) is on the Online and developer page. */
     model.achievements_enabled = app->settings.achievements_enabled;
     model.achievements_available = app->achievements_store_available;
@@ -3026,7 +3043,9 @@ static unsigned player_ui_flow_screen(const PlayerApp *app) {
                     ? PLAYER_UI_CONTROLLER_AIM_SCREEN
                     : (unsigned)CALIBRATION_STAGE_INACTIVE;
             break;
-        case VIEW_ONLINE_SETTINGS: screen += app->achievements_sign_out_asked ? 1u : 0u; break;
+        case VIEW_ONLINE_SETTINGS:
+            screen += app->achievements_sign_out_asked ? 1u : app->steam_art_settings_open ? 2u : 0u;
+            break;
         case VIEW_SETTINGS: screen += app->performance_page ? 1u : 0u; break;
         case VIEW_UPDATES: screen += (unsigned)app->update.phase; break;
         case VIEW_PROBLEM_REPORT: screen += (unsigned)app->report.phase; break;
@@ -3194,12 +3213,19 @@ static void player_ui_flow_focus(PlayerUiNk *player, const PlayerApp *app) {
                 break;
             case VIEW_ONLINE_SETTINGS:
                 /* The sign-out question starts on its safe answer and returns to the
-                   account's row. */
+                   account's row; Steam artwork's page (#2810) on Not now, or Back once it is
+                   on, and returns to its row. */
                 focus = app->achievements_sign_out_asked ? PLAYER_UI_ID_ACHIEVEMENTS_STAY
+                    : app->steam_art_settings_open ? PLAYER_UI_ID_STEAM_ART_NOT_NOW
                     : player->flow_screen == screen + 1u
                         ? PLAYER_UI_ID_SETTINGS_ACHIEVEMENTS_ACCOUNT
+                    : player->flow_screen == screen + 2u
+                        ? PLAYER_UI_ID_SETTINGS_STEAM_ART
                         : player_ui_online_settings_focus(app, player->last_view);
-                returns = focus != PLAYER_UI_ID_SETTINGS_DEVELOPER;
+                /* The question and that page open at their top; a row of this page is
+                   returned to. */
+                returns = focus != PLAYER_UI_ID_SETTINGS_DEVELOPER &&
+                          !app->achievements_sign_out_asked && !app->steam_art_settings_open;
                 break;
             case VIEW_CHEAT_DB:
                 focus = app->cheat_db.download_available && !app->cheat_db.busy
@@ -3430,8 +3456,8 @@ const char *player_ui_nk_test_nickname(const PlayerUiNk *player, char *count, si
     if (count != NULL && cap > 0u) count[0] = '\0';
     if (player == NULL || !player->nickname_open) return NULL;
     if (count != NULL) (void)ui_keyboard_count_text(&player->nickname_keyboard, count, cap);
-    if (player->nickname_is_ra_password) {
-        /* A password is reported as the editor shows it: one star per character. */
+    if (player->nickname_is_ra_password || player->nickname_is_steam_key) {
+        /* A password or a key is reported as the editor shows it: one star per character. */
         static char stars[PLAYER_UI_RA_PASSWORD_MAX + 1u];
         size_t n = 0u;
         for (const unsigned char *c = (const unsigned char *)player->nickname_text;
@@ -3454,6 +3480,10 @@ bool player_ui_nk_test_touch(const PlayerUiNk *player) {
 
 bool player_ui_nk_test_laid_out(const PlayerUiNk *player) {
     return player != NULL && player->ui != NULL && nk_ui_laid_out(player->ui);
+}
+
+bool player_ui_nk_test_art_busy(const PlayerUiNk *player) {
+    return player != NULL && player_ui_art_busy(player->art);
 }
 
 int player_ui_nk_test_device_resets(const PlayerUiNk *player) {
@@ -3845,7 +3875,7 @@ static void player_ui_open_steam(PlayerUiNk *player, const PlayerApp *app, int i
 }
 
 /* One Add to Steam dialog control: choose an account, or write the shortcut. */
-static void player_ui_steam_op(PlayerUiNk *player, unsigned op) {
+static void player_ui_steam_op(PlayerUiNk *player, PlayerApp *app, unsigned op) {
     PlayerSteamPlan *plan = &player->steam_plan;
     if (!plan->ready) return;
     if (op >= PLAYER_UI_STEAM_ACCOUNT_BASE) {
@@ -3855,6 +3885,16 @@ static void player_ui_steam_op(PlayerUiNk *player, unsigned op) {
             player->steam_status[0] = '\0';
             player->steam_focus = (NkUiId)(PLAYER_UI_ID_STEAM_ACCOUNT_BASE + (NkUiId)row);
         }
+    } else if (op == PLAYER_UI_STEAM_FIND_ART) {
+        nk_steam_art_page_open(&app->steam_art, plan->app_name, plan->disc_id);
+        /* Said at once, not after a press: what is missing. */
+        if (!app->settings.steam_artwork) app->steam_art.status = NK_STEAM_ART_OFF;
+        else if (app->steam_art_key_chars == 0u) app->steam_art.status = NK_STEAM_ART_NO_KEY;
+        player->steam_art_ask = false;
+        player->steam_art_note[0] = '\0';
+        player->steam_art_screen = 0u;
+        nk_ui_router_set_focus(player->router, PLAYER_UI_ID_STEAM_FIND_ART);
+        (void)nk_ui_router_push(player->router, PLAYER_UI_ROUTE_STEAM_ART);
     } else if (op == PLAYER_UI_STEAM_ADD) {
         char stamp[24];
         PlayerSteamOutcome outcome;
@@ -3869,6 +3909,47 @@ static void player_ui_steam_op(PlayerUiNk *player, unsigned op) {
                                                   : PLAYER_UI_NOTE_WARNING;
         player->steam_focus = player_steam_outcome_ok(outcome) ? PLAYER_UI_ID_STEAM_BACK
                                                                : PLAYER_UI_ID_STEAM_ADD;
+    }
+}
+
+static void player_ui_steam_text_open(PlayerUiNk *player, const char *text);
+
+/* One Find artwork control (#2810). What asks SteamGridDB only marks the page; main.c's worker
+   makes the request. A picture is written here, as Add to Steam's shortcut is. */
+static void player_ui_steam_art_op(PlayerUiNk *player, PlayerApp *app, unsigned op) {
+    NkSteamArtPage *page = &app->steam_art;
+    player->steam_art_note[0] = '\0';
+    if (op >= PLAYER_UI_STEAM_ART_PICTURE_BASE) {
+        nk_steam_art_page_pick_picture(page, op - PLAYER_UI_STEAM_ART_PICTURE_BASE);
+    } else if (op >= PLAYER_UI_STEAM_ART_GAME_BASE) {
+        nk_steam_art_page_pick_game(page, op - PLAYER_UI_STEAM_ART_GAME_BASE);
+    } else if (op >= PLAYER_UI_STEAM_ART_KIND_BASE) {
+        nk_steam_art_page_set_slot(page,
+                                   player_ui_steam_art_kind(op - PLAYER_UI_STEAM_ART_KIND_BASE));
+    } else if (op == PLAYER_UI_STEAM_ART_EDIT_TEXT) {
+        player_ui_steam_text_open(player, page->text);
+    } else if (op == PLAYER_UI_STEAM_ART_USE_TITLE) {
+        nk_steam_art_page_set_text(page, page->title);
+    } else if (op == PLAYER_UI_STEAM_ART_USE_DISC_ID) {
+        nk_steam_art_page_set_text(page, page->disc_id);
+    } else if (op == PLAYER_UI_STEAM_ART_SEARCH) {
+        nk_steam_art_page_search(page);
+    } else if (op == PLAYER_UI_STEAM_ART_KEEP) {
+        player->steam_art_ask = false;
+    } else if ((op == PLAYER_UI_STEAM_ART_USE_PICTURE ||
+                (op == PLAYER_UI_STEAM_ART_REPLACE && player->steam_art_ask)) &&
+               page->stage == NK_STEAM_ART_STAGE_PICTURE && page->png != NULL) {
+        const PlayerSteamPictureResult saved = player_steam_save_picture(
+            &player->steam_plan, player->steam_chosen, page->slot, page->png, page->png_size,
+            op == PLAYER_UI_STEAM_ART_REPLACE, NULL, player->steam_art_note,
+            sizeof(player->steam_art_note));
+        player->steam_art_ask = saved == PLAYER_STEAM_PICTURE_ASK;
+        player->steam_art_note_kind = saved == PLAYER_STEAM_PICTURE_SAVED ? PLAYER_UI_NOTE_DONE
+                                                                         : PLAYER_UI_NOTE_WARNING;
+        player_dev_log_add(app, "steam", "artwork slot %u: %s", (unsigned)page->slot,
+                           saved == PLAYER_STEAM_PICTURE_SAVED ? "saved"
+                           : saved == PLAYER_STEAM_PICTURE_ASK ? "a picture is there, asked"
+                                                               : "not saved");
     }
 }
 
@@ -4514,6 +4595,8 @@ static void player_ui_nickname_open(PlayerUiNk *player, bool first_launch, bool 
     player->nickname_is_port = false;
     player->nickname_is_ra_user = false;
     player->nickname_is_ra_password = false;
+    player->nickname_is_steam_key = false;
+    player->nickname_is_steam_text = false;
     player->nickname_refused = false;
     player->nickname_paste = UI_KEYBOARD_PASTE_WHOLE;
     player->nickname_focus = PLAYER_UI_ID_NICKNAME_KEY_BASE + UI_KEYBOARD_KEY_DEFAULT;
@@ -4546,6 +4629,26 @@ static void player_ui_ra_field_open(PlayerUiNk *player, bool password) {
     (void)snprintf(player->nickname_text, sizeof(player->nickname_text), "%s", from);
 }
 
+/* The same editor for the SteamGridDB key (#2810). It opens empty: the key in use is not shown
+   again, not even to be edited. */
+static void player_ui_steam_key_open(PlayerUiNk *player) {
+    player_ui_nickname_open(player, false, false);
+    player->nickname_is_steam_key = true;
+    player->nickname_return_focus = PLAYER_UI_ID_STEAM_ART_KEY;
+    ui_keyboard_init(&player->nickname_keyboard, player->nickname_text, NK_STEAM_ART_KEY_MAX,
+                     player_ui_steam_key_accepts, NULL);
+}
+
+/* And for the text Find artwork searches for, opened on the text it holds. */
+static void player_ui_steam_text_open(PlayerUiNk *player, const char *text) {
+    player_ui_nickname_open(player, false, false);
+    player->nickname_is_steam_text = true;
+    player->nickname_return_focus = PLAYER_UI_ID_STEAM_ART_TEXT;
+    ui_keyboard_init(&player->nickname_keyboard, player->nickname_text, NK_STEAM_ART_TEXT_MAX - 1u,
+                     player_ui_ra_password_accepts, NULL);
+    (void)snprintf(player->nickname_text, sizeof(player->nickname_text), "%s", text);
+}
+
 /* What Done saves: the typed text without the spaces (U+0020) before and after
    it, so "  Kai " is "Kai" and a nickname of spaces alone is empty, which
    nk_nickname_valid refuses. The typed text itself is left as it is. */
@@ -4567,6 +4670,8 @@ static void player_ui_nickname_close(PlayerUiNk *player) {
     player->nickname_is_port = false;
     player->nickname_is_ra_user = false;
     player->nickname_is_ra_password = false;
+    player->nickname_is_steam_key = false;
+    player->nickname_is_steam_text = false;
     player->nickname_refused = false;
     player->nickname_paste = UI_KEYBOARD_PASTE_WHOLE;
     /* The whole buffer: it may have held a password. */
@@ -4603,6 +4708,17 @@ bool player_ui_nk_take_sign_in(PlayerUiNk *player, char *username, size_t userna
                                char *password, size_t password_cap) {
     return player != NULL && player_ui_sign_in_take(&player->ra_form, username, username_cap,
                                                     password, password_cap);
+}
+
+bool player_ui_nk_take_steam_art_key(PlayerUiNk *player, char *key, size_t cap) {
+    bool ok;
+    if (key == NULL || cap == 0u) return false;
+    key[0] = '\0';
+    if (player == NULL) return false;
+    ok = player->steam_art_key[0] != '\0' && strlen(player->steam_art_key) < cap;
+    if (ok) memcpy(key, player->steam_art_key, strlen(player->steam_art_key) + 1u);
+    nk_secure_zero(player->steam_art_key, sizeof(player->steam_art_key));
+    return ok;
 }
 
 bool player_ui_nk_update_question_open(const PlayerUiNk *player) {
@@ -4863,6 +4979,10 @@ static bool player_ui_take_event(PlayerUiNk *player, const SDL_Event *event, boo
                    nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_REMOVE &&
                    player->remove_no_backup != PLAYER_NO_BACKUP_NONE) {
             /* So does the removal's question about a backup that failed. */
+            if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
+        } else if (translated[i].type == NK_UI_EV_BACK &&
+                   nk_ui_router_current(player->router) == PLAYER_UI_ROUTE_STEAM_ART) {
+            /* Find artwork goes back a stage at a time (#2810). */
             if (translated[i].down) nk_ui_push_event(player->ui, &translated[i]);
         } else if (translated[i].type == NK_UI_EV_BACK) {
             nk_ui_router_set_focus(player->router, nk_ui_focused(player->ui));
@@ -6769,6 +6889,11 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         player->ace_offer_disc[0] = '\0';
         player->ace_build.disc_id[0] = '\0';
     }
+    /* Find artwork (#2810) closed, by its Back or because its page went: the answer on its way is
+       dropped, and the picture freed between frames (nk_steam_art_page_tidy). */
+    if (app->steam_art.open && route != PLAYER_UI_ROUTE_STEAM_ART) {
+        nk_steam_art_page_close(&app->steam_art);
+    }
     /* RetroAchievements' sign-in form (#1316) keeps what was typed only while its page or one of
        its fields is open: any other page wipes it. */
     if (app->active_view != VIEW_ACHIEVEMENTS_SIGN_IN && !player->nickname_is_ra_user &&
@@ -6798,8 +6923,12 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
         model.port_mode = player->nickname_is_port;
         model.ra_username_mode = player->nickname_is_ra_user;
         model.ra_password_mode = player->nickname_is_ra_password;
+        model.steam_key_mode = player->nickname_is_steam_key;
+        model.steam_text_mode = player->nickname_is_steam_text;
         model.keyboard = &player->nickname_keyboard;
-        model.current = player->nickname_is_ra_user || player->nickname_is_ra_password ? NULL
+        model.current = player->nickname_is_ra_user || player->nickname_is_ra_password ||
+                                player->nickname_is_steam_key || player->nickname_is_steam_text
+                            ? NULL
                         : player->nickname_is_port ? player->settings_online_play_port
                         : player->nickname_is_local_play
                             ? (app->local_play_card_address[0] &&
@@ -6833,6 +6962,29 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
             player_ui_nickname_paste(player);
             player->nickname_focus = 0u;
             action.kind = PLAYER_UI_ACTION_NONE;
+        } else if (action.kind == PLAYER_UI_ACTION_NICKNAME &&
+                   (player->nickname_is_steam_key || player->nickname_is_steam_text)) {
+            const bool save = (unsigned)action.primary == PLAYER_UI_NICKNAME_SAVE &&
+                              player->nickname_text[0] != '\0';
+            action.kind = PLAYER_UI_ACTION_NONE;
+            if (save && player->nickname_is_steam_text) {
+                nk_steam_art_page_set_text(&app->steam_art, player->nickname_text);
+                player->nickname_return_focus = PLAYER_UI_ID_STEAM_ART_SEARCH;
+            } else if (save && strlen(player->nickname_text) < sizeof(player->steam_art_key)) {
+                /* main.c takes it in this frame (player_ui_nk_take_steam_art_key). */
+                memcpy(player->steam_art_key, player->nickname_text,
+                       strlen(player->nickname_text) + 1u);
+                if (!app->settings.steam_artwork) {
+                    player->nickname_return_focus = PLAYER_UI_ID_STEAM_ART_TURN_ON;
+                }
+                if (out_action != NULL) {
+                    memset(out_action, 0, sizeof(*out_action));
+                    out_action->kind = PLAYER_UI_ACTION_SETTINGS;
+                    out_action->primary =
+                        (PlayerUiPrimaryAction)PLAYER_UI_SETTINGS_TAKE_STEAM_ART_KEY;
+                }
+            }
+            player_ui_nickname_close(player);
         } else if (action.kind == PLAYER_UI_ACTION_NICKNAME &&
                    (player->nickname_is_ra_user || player->nickname_is_ra_password)) {
             const bool save = (unsigned)action.primary == PLAYER_UI_NICKNAME_SAVE;
@@ -6908,6 +7060,10 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                    (unsigned)action.primary == PLAYER_UI_SETTINGS_EDIT_ONLINE_PLAY_PORT) {
             player->nickname_return_focus = PLAYER_UI_ID_SETTINGS_ONLINE_PLAY_PORT;
             player_ui_port_open(player);
+            action.kind = PLAYER_UI_ACTION_NONE;
+        } else if (action.kind == PLAYER_UI_ACTION_SETTINGS &&
+                   (unsigned)action.primary == PLAYER_UI_SETTINGS_EDIT_STEAM_ART_KEY) {
+            player_ui_steam_key_open(player);
             action.kind = PLAYER_UI_ACTION_NONE;
         } else if (action.kind == PLAYER_UI_ACTION_SETTINGS &&
                    ((unsigned)action.primary == PLAYER_UI_SETTINGS_EDIT_ACHIEVEMENTS_USERNAME ||
@@ -7880,7 +8036,50 @@ bool player_ui_nk_render(PlayerUiNk *player, PlayerApp *app,
                 (void)nk_ui_router_pop(player->router);
                 action.kind = PLAYER_UI_ACTION_NONE;
             } else if (action.kind == PLAYER_UI_ACTION_STEAM) {
-                player_ui_steam_op(player, (unsigned)action.primary);
+                player_ui_steam_op(player, app, (unsigned)action.primary);
+                action.kind = PLAYER_UI_ACTION_NONE;
+            }
+        }
+    } else if (route == PLAYER_UI_ROUTE_STEAM_ART) {
+        int index = player_app_resolve_game(app, &player->title_game);
+        if (index < 0) {
+            /* Add to Steam under it closes next, as this one does. */
+            (void)nk_ui_router_pop(player->router);
+        } else {
+            const NkSteamArtPage *page = &app->steam_art;
+            PlayerUiSteamArtModel model;
+            /* A stage, a request and the question each open on their own control. */
+            const unsigned screen = 1u + (unsigned)page->stage * 4u +
+                                    (nk_steam_art_page_waiting(page) ? 1u : 0u) +
+                                    (player->steam_art_ask ? 2u : 0u);
+            memset(&model, 0, sizeof(model));
+            if (screen != player->steam_art_screen) {
+                player->steam_art_screen = screen;
+                nk_ui_focus(player->ui, player_ui_steam_art_focus(page, player->steam_art_ask));
+            }
+            model.title = player->steam_plan.app_name;
+            model.title_index = (size_t)index;
+            model.page = page;
+            model.ask_replace = player->steam_art_ask;
+            if (player->steam_art_note[0] != '\0') {
+                model.note = player->steam_art_note;
+                model.note_kind = player->steam_art_note_kind;
+            } else {
+                model.note = nk_steam_art_status_text(page->status);
+                model.note_kind = PLAYER_UI_NOTE_WARNING;
+            }
+            model.logical_width = scale.logical_w;
+            model.logical_height = scale.logical_h;
+            action = player_ui_screen_steam_art(player->ui, &model);
+            if (action.kind == PLAYER_UI_ACTION_BACK) {
+                player->steam_art_note[0] = '\0';
+                player->steam_art_ask = false;
+                if (!nk_steam_art_page_back(&app->steam_art)) {
+                    (void)nk_ui_router_pop(player->router);
+                }
+                action.kind = PLAYER_UI_ACTION_NONE;
+            } else if (action.kind == PLAYER_UI_ACTION_STEAM_ART) {
+                player_ui_steam_art_op(player, app, (unsigned)action.primary);
                 action.kind = PLAYER_UI_ACTION_NONE;
             }
         }

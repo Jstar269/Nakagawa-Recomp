@@ -36,8 +36,9 @@ typedef uint32_t NkUiId;
      player_ui_nk.h): screen 0x00.
    A run of ids made by adding to a base (a row per control, a part per row) is a
    family: the base's `<NAME>_SPAN` says how many ids it holds, and no other id may
-   fall inside it. test_player_ui.py's PlayerUiIdSourceTests checks the table, the
-   ranges and the spans; the screen tests fail on any duplicate id Clay reports. */
+   fall inside it. A test without a build checks the table, the ranges and the
+   spans (docs/PLAYER_UI_DESIGN.md names it); the screen tests fail on any
+   duplicate id Clay reports. */
 #define NK_UI_ID(screen, offset) ((NkUiId)(((uint32_t)(screen) << 24) + (uint32_t)(offset)))
 #define NK_UI_ID_SCREEN_SHARED 0x00u        /* PLAYER_UI_ID_*: named across screens */
 #define NK_UI_ID_SCREEN_LIBRARY 0x10u
