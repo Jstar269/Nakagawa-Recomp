@@ -232,6 +232,19 @@ static void test_menu(void) {
     CHECK(frame_has_text(ui, &state, &model, "\"Paused\""), "an unnamed game's menu says Paused");
     model.cheat_count = 2;
     model.cheat_info = cheat_row;
+    model.can_mark = true;
+    for (int i = 0; i < 2; ++i) {
+        const NkUiId entry = i ? NK_OVERLAY_ID_MARK : NK_OVERLAY_ID_CHEATS;
+        CHECK(frame_has(ui, &state, &model, entry), "Cheats and the problem mark stand in the menu together");
+        nk_overlay_go(&state, NK_OVERLAY_SCREEN_MENU, entry);
+        (void)settle(ui, &state, &model);
+        (void)frame_with(ui, &state, &model, NK_UI_EV_ACTIVATE, NK_UI_DIR_NONE);
+        CHECK(state.screen == (i ? NK_OVERLAY_SCREEN_MARK : NK_OVERLAY_SCREEN_CHEATS),
+              "each of the two entries opens its own page");
+        nk_overlay_go(&state, NK_OVERLAY_SCREEN_MENU, 0u);
+        (void)settle(ui, &state, &model);
+    }
+    model.can_mark = false;
     CHECK(frame_has(ui, &state, &model, NK_OVERLAY_ID_CHEATS), "a loaded file adds Cheats");
     nk_overlay_go(&state, NK_OVERLAY_SCREEN_MENU, NK_OVERLAY_ID_CHEATS);
     (void)settle(ui, &state, &model);

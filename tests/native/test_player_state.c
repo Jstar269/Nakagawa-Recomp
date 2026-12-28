@@ -46163,6 +46163,7 @@ static const struct { const char *name, *why; } k_authentic_switches[] = {
     {"SR_VBLANK_Q_US", "a log's limit; the clock doesn't use it"},
     {"SR_GE_THREAD", "a paced run can draw display lists on a separate host thread (#4276)"},
     {"SR_GE_TIMING", "the PSP's measured drawing time, closer to the PSP than without"},
+    {"SR_WAIT_TIMING", "the PSP's measured waits, closer to the PSP than without"},
     /* The PC. */
     {"SR_AUDIO_*", "the PC's sound output"}, {"SR_HEADLESS", "no window and no sound"},
     {"NK_ANDROID_*", "Android's own folders and names; the app sets them"},
