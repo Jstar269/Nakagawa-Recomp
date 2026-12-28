@@ -117,8 +117,11 @@ enum {
 #if !defined(SR_GUI_PRESENT_SELFTEST) || defined(SR_SDL3VK)
 #define SR_GUI_INPUT_PATH 1
 #endif
-#ifdef SR_GUI_INPUT_PATH
+#if defined(SR_GUI_INPUT_PATH) || defined(_WIN32)
 static int      s_on = 0;
+static int      s_offscreen = 0;        /* explicit host-memory presenter for headless bring-up */
+#endif
+#ifdef SR_GUI_INPUT_PATH
 #ifdef SR_SDL3VK
 static int      s_sdl3 = 0;            /* SDL3+Vulkan presenter active (src/rt/gpu_sdl3vk) */
 static AceBetween *s_ace_smooth;       /* Ace Mode's in-between frames, when smooth motion is on */
@@ -143,7 +146,6 @@ typedef struct {
 static int s_movie_mode;               /* MOVIE_UPSCALE_* */
 static MovieUpscale s_movie, s_movie_rec;
 #endif
-static int      s_offscreen = 0;        /* explicit host-memory presenter for headless bring-up */
 static uint32_t s_buttons = 0;
 /* The host clock (sched_host_now_ns) at the last poll that set s_buttons and the stick: the
  * input-latency measure's start (ace.h). Host-side only. */
@@ -3526,7 +3528,7 @@ void gui_init(const char *title) {
         gui_window_unavailable_stop();
         return;
     }
-    s_px = (uint32_t *)malloc(PSP_W * PSP_H * 4);
+    s_px = (uint32_t *)calloc(PSP_W * PSP_H, sizeof(*s_px));
     if (!s_px) {
         fprintf(stderr, "gui_init: frame copy allocation failed\n");
         DestroyWindow(s_hwnd);
@@ -3820,6 +3822,10 @@ void gui_pump(void) {
         if (sched_auto_load_enabled())
             sched_auto_load_host_input(read_keys(), 128u, 128u);
     }
+    /* A game can ask before its first framebuffer (#5899). There is no picture for
+     * VBLANK to repeat yet. Draw changes on the blank GDI frame, including dismissal. */
+    if (!s_quit_requested && !s_shown_fb.valid && sr_dialog_ui_awaiting_draw() && !IsIconic(s_hwnd))
+        gdi_blit();
 #endif
 }
 
@@ -5273,6 +5279,7 @@ static void gui_release_presenter(void) {
 #endif
     free(s_px);
     s_px = NULL;
+    s_shown_fb.valid = 0;
     s_on = 0;
 }
 #endif
@@ -6697,7 +6704,6 @@ static int selftest_pacing_bench(void) {
     return 0;
 }
 
-#ifdef SR_SDL3VK
 /* ---- the input and quit hand-off after Ace Mode's held present (gui_ace_vblank) ----------
  * The sdl3vk and runtime calls that path makes, stubbed. Each stub either does what the test
  * expects of it or fails the test: a call nobody expected is a finding, never ignored. The
@@ -6709,6 +6715,18 @@ static void selftest_unexpected(const char *name) {
     abort();
 }
 
+static int s_stub_keys_expected;
+static int s_stub_dialog_keys[8];
+static int s_stub_dialog_key_count;
+void sr_dialog_ui_key(MsgDialogKey key) {
+    if (!s_stub_keys_expected || s_stub_dialog_key_count == 8) selftest_unexpected("sr_dialog_ui_key");
+    s_stub_dialog_keys[s_stub_dialog_key_count++] = (int)key;
+}
+static int s_stub_dialog_tap;
+uint64_t sr_dialog_ui_question(void) { return 91u; }
+void sr_dialog_ui_tap(uint64_t question, int target) { assert(question == 91u); s_stub_dialog_tap = target; }
+
+#ifdef SR_SDL3VK
 int sr_perf_enabled = 0;
 int sr_sched_on = 1;
 uint64_t sr_perf_now_ns_impl(void) { selftest_unexpected("sr_perf_now_ns_impl"); return 0; }
@@ -6752,12 +6770,9 @@ static int      s_stub_text_claim;
 static int      s_stub_text_rows[2];
 static Sdl3VkKeyEvent s_stub_keys[8];
 static int      s_stub_key_count;
-static int      s_stub_keys_expected;
 static int      s_stub_osk_keys[8];
 static int      s_stub_osk_key_count;
 static int      s_stub_osk_cell;
-static int      s_stub_dialog_keys[8];
-static int      s_stub_dialog_key_count;
 void sdl3vk_set_text_claim(int on) {
     if (on && !s_stub_text_claim_expected) selftest_unexpected("sdl3vk_set_text_claim(1)");
     s_stub_text_claim = on != SDL3VK_TEXT_NONE;
@@ -6788,13 +6803,7 @@ int sdl3vk_take_pause_request(void) {
     s_stub_pause_request = SDL3VK_PAUSE_REQUEST_NONE;
     return request;
 }
-void sr_dialog_ui_key(MsgDialogKey key) {
-    if (!s_stub_keys_expected || s_stub_dialog_key_count == 8) selftest_unexpected("sr_dialog_ui_key");
-    s_stub_dialog_keys[s_stub_dialog_key_count++] = (int)key;
-}
-static int s_stub_dialog_tap, s_stub_dialog_scroll;
-uint64_t sr_dialog_ui_question(void) { return 91u; }
-void sr_dialog_ui_tap(uint64_t question, int target) { assert(question == 91u); s_stub_dialog_tap = target; }
+static int s_stub_dialog_scroll;
 void sr_dialog_ui_scroll(uint64_t question, int first) { assert(question == 91u); s_stub_dialog_scroll = first; }
 void sr_osk_overlay_key(OskKey key) {
     if (!s_stub_keys_expected || s_stub_osk_key_count == 8) selftest_unexpected("sr_osk_overlay_key");
@@ -9759,12 +9768,20 @@ void sr_dialog_ui_shown_whole(void) {
     sr_dialog_ui_drawn(1);
 }
 
-#ifdef SR_SDL3VK
 static MsgDialogOverlay s_stub_msg_view;
 static SaveListOverlay s_stub_list_view;
+static DialogUiLines s_stub_dialog_lines;
+int sr_msgdialog_overlay_active(void) { return s_stub_msg_active; }
+int sr_dialog_ui_msg_awaiting_draw(void) { return 0; }
+int sr_dialog_ui_msg_top(void) { return s_stub_dialog_lines.first; }
+void sr_dialog_ui_msg_lines(const DialogUiLines *lines) { s_stub_dialog_lines = *lines; }
+const MsgDialogOverlay *sr_msgdialog_overlay_view(void) { return &s_stub_msg_view; }
+int sr_savelist_overlay_active(void) { return s_stub_list_active; }
+const SaveListOverlay *sr_savelist_overlay_view(void) { return &s_stub_list_view; }
+
+#ifdef SR_SDL3VK
 static int s_stub_ace_ui_record_result = 1;
 static DialogUiResult s_stub_ace_ui_dialog = DIALOG_UI_DRAWN;   /* when the record drew */
-static DialogUiLines s_stub_dialog_lines;
 static int s_stub_ace_ui_last_top;
 static int s_stub_ace_ui_omits_notice;
 static int s_stub_ace_ui_omits_toast;   /* a dialog leaves the message no room */
@@ -9773,17 +9790,9 @@ static int s_stub_ace_ui_last_had_dialog;
 static int s_stub_ace_ui_last_had_list;
 static char s_stub_ace_ui_last_notice_head[64];
 static char s_stub_ace_ui_last_toast_head[64], s_stub_ace_ui_last_toast[256];
-
-int sr_msgdialog_overlay_active(void) { return s_stub_msg_active; }
-int sr_dialog_ui_msg_awaiting_draw(void) { return 0; }
-int sr_dialog_ui_msg_top(void) { return s_stub_dialog_lines.first; }
-void sr_dialog_ui_msg_lines(const DialogUiLines *lines) { s_stub_dialog_lines = *lines; }
 int sdl3vk_app_backgrounded(void) { return 0; }
 int sdl3vk_input_claimed(void) { return s_stub_input_claimed; }
 uint32_t sdl3vk_take_pad_pulses(void) { return 0u; }
-const MsgDialogOverlay *sr_msgdialog_overlay_view(void) { return &s_stub_msg_view; }
-int sr_savelist_overlay_active(void) { return s_stub_list_active; }
-const SaveListOverlay *sr_savelist_overlay_view(void) { return &s_stub_list_view; }
 const OskOverlay *sr_osk_overlay_view(void) { return NULL; }
 static const char *s_stub_cheats_marker;
 static int s_stub_cheats_marker_drawn;
@@ -10289,7 +10298,6 @@ static void selftest_dialog_host_wiring(void) {
     selftest_dialog_env("SR_WINDOW_HIDDEN", "1");   /* as the gate set it */
 }
 
-#ifdef SR_SDL3VK
 #ifdef _WIN32
 /* The GDI window's wiring (#5899), with the window itself, hidden: gui_dialog_host says a dialog
  * waits on a person at it and makes no in-game UI; gdi_blit draws the frame with the open
@@ -10621,7 +10629,6 @@ static void selftest_dialog_box(void) {
     s_stub_dialog_presenter = s_stub_dialog_ui_ok = 1;
     s_stub_dialog_draw_fails = s_stub_dialog_draw_oks = 0u;
 }
-#endif /* SR_SDL3VK */
 
 #ifdef SR_SDL3VK
 /* #3783: the memory notice. Once the GPU GE could not make a target's image for want of memory,
@@ -11833,10 +11840,10 @@ int main(int argc, char **argv) {
     selftest_runtime_toast();
     selftest_pause_menu_fallbacks();
     selftest_pause_pictures_follow_the_cutout();
+#endif
     selftest_dialog_box();
 #ifdef _WIN32
     selftest_gdi_dialog_wiring();
-#endif
 #endif
     return selftest_pacing_bench();
 }

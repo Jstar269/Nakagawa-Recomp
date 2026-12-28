@@ -1256,7 +1256,8 @@ for the drawing), and a person answers them:
   dialog is open, Esc answers it instead of closing the window. The panel is on the window only,
   never in a capture or a recording. This window takes no controller, touch or mouse. Where the
   system's text is too large for the window (a text size of 250 % in a 480 x 272 window), the
-  dialog's letters are made smaller until the question and its buttons fit.
+  dialog's letters are made smaller until the question and its buttons fit. If the game asks
+  before it sets a framebuffer, the window shows the question on black until the first frame.
 - **Save list.** Up and Down choose a row, Cross confirms, Circle cancels the dialog. It shows up
   to six rows, fewer in a small window or under the notes at the top. Saving
   onto a row that already holds a save asks "Overwrite this save data?" first, and a delete
@@ -1329,6 +1330,19 @@ and later Yes/No questions answer No, whatever their default button, and the log
 the player backs out, and nothing is loaded, saved or deleted (`sceUtilitySavedata: the window could
 not show the save list; cancelled`). That host fallback is unmeasured on a
 PSP. OK-only dialogs keep their default answer.
+
+To try the GDI question without Vulkan, run this in a Windows MinGW shell with SDL3 on the
+compiler's search path and its DLL on `PATH`. In the visible window, wait for "Overwrite?",
+press Right to move from Yes to No, then Enter. The other two runs need no input.
+
+```sh
+gcc -O2 -flto -DSR_DIALOG_UI_SELFTEST -DSR_GDI_DIALOG_SELFTEST -Isrc/rt -Isrc/core -Isrc/ui \
+    tests/native/dialog_ui_selftest.c src/rt/gui.c src/rt/dialog_ui.c src/rt/msgdialog_overlay.c \
+    src/core/nk_shared_helpers.c -o build/question.exe -lSDL3 -lgdi32 -luser32
+build/question.exe
+SR_WINDOW_HIDDEN=1 build/question.exe
+SR_PAD=1 build/question.exe
+```
 
 ### Scripted keyboard answers
 
