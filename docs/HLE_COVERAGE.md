@@ -101,7 +101,7 @@ a title that translates none has generated code unchanged.
 
 | NID | Name | Subsystem | Class | Basis |
 | --- | --- | --- | --- | --- |
-| `0x00061e74` | `newlibModuleStreamWrite` | kernel_utils | `synthetic` | HLE selftest dispatch |
+| `0x00061e74` | `moduleLogPrint` | kernel_utils | `synthetic` | HLE selftest dispatch |
 | `0x011f03c1` | `sceRtcGetAccumulativeTime` | rtc | `synthetic` | HLE selftest dispatch |
 | `0x01562ba3` | `sceAudioOutput2Reserve` | audio | `hardware-measured` | PSP oracle PSP-HLE-AUDIO-SRC-001 |
 | `0x01977054` | `sceMpegGetUserdataAu` | mpeg | `ppsspp-derived` | sceMpeg banner: wrappers over the PPSSPP sceMpeg port in src/rt/mpeg.c |
