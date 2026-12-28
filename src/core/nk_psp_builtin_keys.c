@@ -18,6 +18,9 @@
  * (30ac244e064748164c2ea4a135a597761aa1ab63), ext/libkirk/kirk_engine.c: kirk16_key
  * and keyvault row 0x3A, which console-bound DRM BB (MAC and cipher type 2) needs with
  * the user's own Fuse ID. No console value is in this file.
+ * Added 2026-12-25 (#5341) from the same revision, Core/Util/PSARUnpack.cpp (Copyright (c) 2026-
+ * PPSSPP Project, GPL-2.0-or-later): the DES keys and initial vectors of kTableKeys, for the
+ * Experimental updater fonts only.
  * Modified for this project: written as C data in one table, recipes that
  * share a tag merged into one entry, and these entries left out (each named
  * in src/core/PROVENANCE.md):
@@ -606,6 +609,25 @@ static const u8 psar_demangle_key[] = {
     0xE1, 0xC6, 0x5B, 0x22, 0x6B, 0xE1, 0xDA, 0x02, 0xBA, 0x18, 0xFA, 0x21,
     0x34, 0x9E, 0xF9, 0x6D,
 };
+/* The updater file lists' DES-CBC layer, one set per firmware series: the key, then the IV.
+ * PPSSPP v2.0 30ac244e064748164c2ea4a135a597761aa1ab63, Core/Util/PSARUnpack.cpp, kTableKeys,
+ * key words serialized big-endian, high word first. Its sixth set, which no version selects,
+ * is left out. */
+static const u8 psar_list_keys[] = {
+    /* up to 3.7x */
+    0x95, 0x62, 0x0B, 0x49, 0xB7, 0x30, 0xE5, 0xC7, 0x9E, 0xA4, 0x33, 0x81, 0x86, 0x0C, 0x52, 0x85,
+    /* 3.8x, 3.9x */
+    0x5A, 0x7B, 0x3D, 0x9D, 0x45, 0xC9, 0xDC, 0x95, 0xB2, 0xFE, 0xD9, 0x79, 0x8A, 0x02, 0xB1, 0x87,
+    /* 4.xx */
+    0x4C, 0xCE, 0x49, 0x5B, 0x6F, 0x20, 0x58, 0x5A, 0x81, 0x08, 0xC1, 0xF2, 0x35, 0x98, 0x69, 0xB0,
+    /* 5.xx */
+    0x73, 0xF4, 0x52, 0x62, 0x62, 0x0B, 0xF1, 0x5A, 0x6D, 0x52, 0x1B, 0xA3, 0xC2, 0x36, 0xF9, 0x2B,
+    /* 6.xx */
+    0xA6, 0x64, 0xC8, 0xF8, 0xFD, 0x9D, 0x44, 0x98, 0xDB, 0x4E, 0x79, 0x41, 0xF5, 0x97, 0x30, 0xAD,
+};
 
+const uint8_t *nk_psar_list_key(size_t set) {
+    return set < sizeof(psar_list_keys) / 16 ? psar_list_keys + 16 * set : NULL;
+}
 const uint8_t *nk_psar_updater_key(void) { return psar_updater_key; }
 const uint8_t *nk_psar_demangle_key(void) { return psar_demangle_key; }
