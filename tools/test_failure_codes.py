@@ -173,6 +173,8 @@ PLAYER_NOT_CODES = {
     # preflight check names (the bring-up report's preflight_checks[].code)
     "AUDIO_OUTPUT", "DATA_ROOT", "DISC_SFO", "GAME_BUILD", "GUEST_MODULES", "RUNTIME_PACKAGE", "SYSTEM_FONTS",
     "TITLE_PROFILE",
+    # countries that write Traditional Chinese (player_device_language)
+    "HK", "MO", "TW",
     # PARAM.SFO keys, disc folders and placeholders
     "DISC_ID", "DISC_VERSION", "PSP_GAME", "SAVEDATA_PARAMS",
     # the success status of a decrypt (nk_psp_status_name for NK_PSP_OK)
