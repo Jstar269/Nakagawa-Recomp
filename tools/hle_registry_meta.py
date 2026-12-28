@@ -987,7 +987,7 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
             "tests/native/hle_thread_selftest.c:test_utility_dialog_single_slot",
             "tests/native/hle_thread_selftest.c:test_game_sharing_dialog_refused",
         ],
-        "limitation": "the recorded sizes and the busy check before the size check are reproduced; no program is ever shared, so the dialog then finishes with an error, whose value is not measured",
+        "limitation": "the recorded sizes and the busy check before the size check are reproduced; no program is ever shared, so the dialog always finishes as a PSP's did with no receiver, 0x80110703 in both result words (PSP-HLE-UTILITY-DIALOG-004, boot 280)",
     },
     "h_SavedataInitStart": {
         "status": "partial",

@@ -648,9 +648,11 @@ static uint32_t h_SavedataUpdate(CpuState *s) {
  * PSP-3000 captures of 2026-11-12 (PSP-HLE-UTILITY-DIALOG-001, boots 204 and 206, game context;
  * captured, not acceptance-eligible, docs/HARDWARE_ORACLE.md) recorded four ShutdownStarts while
  * RUNNING, two of savedata, one of netconf and one of gamedata install, and each returned
- * 0x80110001. So every type refuses it the same way. Savedata, netconf and gamedata during INIT,
- * and game sharing in any state, are UNMEASURED and follow the message dialog's measured rule: an
- * answer of 0 would let a dialog the PSP keeps running give up the slot. Caller holds dialog_lock. */
+ * 0x80110001. So every type refuses it the same way. Netconf and game sharing at SHUTDOWN and at
+ * NONE refuse it with 0x80110001 and accept it at FINISHED (measured, PSP-HLE-UTILITY-DIALOG-003 and
+ * -004, 2026-12-01). Savedata, netconf, gamedata and game sharing during INIT, and game sharing while
+ * RUNNING, are UNMEASURED and follow the message dialog's measured rule: an answer of 0 would let a
+ * dialog the PSP keeps running give up the slot. Caller holds dialog_lock. */
 static int utility_shutdown_refused(int type, int status, uint32_t generation) {
     if (status == 0 || status == 4) return 1;  /* at NONE, and again once shutdown has begun */
     if (status == 3) return 0;                 /* FINISHED */
@@ -941,6 +943,11 @@ static void netconf_group_text(uint32_t addr, char out[9]) {
     out[n] = '\0';
 }
 
+/* sceUtilityGameSharing's own result word, and what a PSP-3000 wrote there and in the common result
+ * word (+0x1c) when the dialog found no receiver (PSP-HLE-UTILITY-DIALOG-004, 2026-12-01). */
+#define GAMESHARING_RESULT_OFFSET      0x4cu
+#define GAMESHARING_RESULT_NO_RECEIVER 0x80110703u
+
 /* The first Update of a netconf dialog (outside dialog_lock). Returns 1 when an ad hoc action
  * runs on the online tier and later Updates follow it (*action and *group set), 0 when the dialog
  * finishes with *result. Nakagawa has no infrastructure network (docs/ONLINE_FEATURES.md, "Never"),
@@ -948,9 +955,8 @@ static void netconf_group_text(uint32_t addr, char out[9]) {
  * Local play is on, through the ad hoc control library the game started
  * (hle_net_netconf_adhoc_step). Every refusal is named on stderr and finishes the dialog the way a
  * person backing out of it does, CANCEL, never 0, which a caller reads as a connection that was
- * made. A PSP with no access point kept the dialog RUNNING until the person acted
- * (PSP-HLE-UTILITY-DIALOG-001 captures, not acceptance-eligible); the result it then writes is
- * UNMEASURED. */
+ * made. That is what a PSP wrote for an access point action when the person pressed Circle
+ * (PSP-HLE-UTILITY-DIALOG-003, 2026-12-01: result 1). For every other action it is UNMEASURED. */
 static int netconf_begin(uint32_t param, uint32_t *result, int *action_out, uint32_t *group_out) {
     const uint32_t action = MEM_R32(param + NETCONF_ACTION_OFFSET);
     const uint32_t adhoc = MEM_R32(param + NETCONF_ADHOC_OFFSET);
@@ -959,10 +965,10 @@ static int netconf_begin(uint32_t param, uint32_t *result, int *action_out, uint
     if (action != HLE_NETCONF_ADHOC_CONNECT && action != HLE_NETCONF_ADHOC_CREATE &&
         action != HLE_NETCONF_ADHOC_JOIN) {
         fprintf(stderr, "sceUtilityNetconf: %s (action %" PRIu32 ") refused: %s; the dialog "
-                "finishes CANCELLED (result %u, UNMEASURED)\n", what, action,
+                "finishes CANCELLED (result %u%s)\n", what, action,
                 action <= 1u || action == 3u ? "Nakagawa has no infrastructure network"
                                              : "not a PSP netconf action",
-                (unsigned)*result);
+                (unsigned)*result, action == 0u ? "" : ", UNMEASURED");
         return 0;
     }
     const int readable = adhoc && sr_guest_span_readable(adhoc, NETCONF_ADHOC_PARAM_SIZE);
@@ -1074,6 +1080,9 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
     } else if (d->status == 2 && d->work_done) {  /* the work completed: FINISHED */
         d->status = 3;
         if (d->param) MEM_W32(d->param + 0x1c, d->result);
+        /* Inside every version InitStart accepts: the shortest block is 0x50 bytes. */
+        if (d->param && d->kind == UTILITY_GAMESHARING)
+            MEM_W32(d->param + GAMESHARING_RESULT_OFFSET, d->result);
         if (d->param && d->default_answer) MEM_W32(d->param + 0x240, d->default_answer);
     } else if (d->status == 2 && d->adhoc_pending) {
         /* A netconf ad hoc action still running: this Update takes its next step, and another
@@ -1117,17 +1126,16 @@ static uint32_t utility_dialog_update(UtilityDialog *d) {
         }
         /* Game Sharing sends a program from the game disc to another console, and Nakagawa never
          * shares anything built from a user's game (AGENTS.md section 5), so the dialog never
-         * sends: it finishes the way a person backing out of it does, CANCEL in the common result
-         * word, never 0, which a caller reads as a program that was sent. On a PSP the dialog
-         * stayed RUNNING with no receiver (PSP-HLE-UTILITY-DIALOG-002 capture, not
-         * acceptance-eligible); what it writes when a person backs out is UNMEASURED. The
-         * sharing result word at +0x4c is left as the game set it: its values are UNMEASURED,
-         * and Hot Shots Tennis starts its disc file transfer when it reads 1 there (#3365). */
+         * sends. It finishes as a PSP's did with no receiver: the dialog reported a communication
+         * error, and both the common result word and the sharing result word at +0x4c read
+         * 0x80110703 (PSP-HLE-UTILITY-DIALOG-004, 2026-12-01; the person pressed Circle to leave
+         * it). Neither is 0 or 1, so no caller takes it for a program that was sent: Hot Shots
+         * Tennis starts its disc file transfer when it reads 1 at +0x4c (#3365). */
         else if (kind == UTILITY_GAMESHARING) {
-            result = UTILITY_DIALOG_RESULT_CANCEL;
+            result = GAMESHARING_RESULT_NO_RECEIVER;
             fprintf(stderr, "sceUtilityGameSharing: refused: Game Sharing sends a program from the "
                     "game disc to another console, which Nakagawa never does; the dialog finishes "
-                    "CANCELLED (result %u, UNMEASURED)\n", (unsigned)result);
+                    "with 0x%08" PRIx32 ", as a PSP's did with no receiver\n", result);
         }
         else if (kind == UTILITY_NETCONF) {
             if (netconf_begin(param, &result, &adhoc_action, &adhoc_group)) adhoc = 1;
@@ -1189,8 +1197,9 @@ static uint32_t utility_dialog_shutdown(UtilityDialog *d) {
      * ShutdownStart during INIT, while RUNNING and again after it is INVALID_STATUS (PSPAutotests
      * tests/utility/dialog/status.expected); savedata (h_DlgShutdown) and the OSK (#363) refuse it
      * at NONE, and savedata again once the shutdown has begun ("savedata ShutdownStart again:
-     * INVALID_STATUS"). Netconf and gamedata while RUNNING are captured only; their other refusals,
-     * and every game-sharing one, are UNMEASURED. */
+     * INVALID_STATUS"). Netconf and game sharing refuse it at SHUTDOWN and at NONE
+     * (PSP-HLE-UTILITY-DIALOG-003 and -004); while RUNNING they and gamedata are captured only, and
+     * the refusals during INIT, and gamedata's others, are UNMEASURED. */
     if (utility_shutdown_refused((int)d->kind, d->status, d->generation)) {
         dialog_unlock();
         return SCE_ERROR_UTILITY_INVALID_STATUS;

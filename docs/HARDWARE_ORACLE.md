@@ -5731,8 +5731,8 @@ not expected PSP values.
 | `hle-module-nostart` | `PSP-HLE-MODULE-NOSTART-001` | `MEASURED` (2026-12-08, PSP-3000 6.61 measurement, boot 302, XMB context, `ef9efd3df`; 18 records and the done record, all PASS) | #3939: modules with no `module_start` (one with no `module_stop` either, one with a library export, one with only a `module_stop`): the start returns the UID, an unload of a started module is refused with `0x80020138` until it is stopped, a stop returns 0, a second start returns `0x80020001`, and a second load of a loaded module succeeds. |
 | `hle-utility-dialogs` | `PSP-HLE-UTILITY-DIALOG-001` | `NOT_RUN` (captured twice, PSP-3000, game context, 2026-11-12 boots 204 and 206; not acceptance-eligible) | Built #1386 dialog timing and wrong-state cells; no hardware result is claimed. A netconf dialog (boot 204) and a gamedata install dialog (boot 206) stayed RUNNING to the poll cap and the console then needed a power cycle: [captures](#psp-hle-utility-dialog-001-captures-2026-11-12). |
 | `hle-utility-netconf-sharing` | `PSP-HLE-UTILITY-DIALOG-002` | `CAPTURED` (2026-11-13 UTC, PSP-3000, boot 211, game context, `e8b9b0cd5`; game sharing stayed RUNNING to the poll cap, the netconf cells did not run, and the console needed a power cycle; not acceptance-eligible) | See [PSP-HLE-UTILITY-DIALOG-002 capture 2026-11-13](#psp-hle-utility-dialog-002-capture-2026-11-13). Built #1386 game sharing and netconf dialog cells (case 166), game sharing first and netconf last, with no savedata and no gamedata install dialog; no hardware result is claimed. POWER RISK, owner present, one launch per boot: case 161's netconf dialog stuck RUNNING on boot 204 ([captures](#psp-hle-utility-dialog-001-captures-2026-11-12)), so netconf-timing is expected to stick here too and the console to need a power cycle either way (on boot 204 it followed a net teardown that completed; case 166 tears down as case 161 does). Game context, WLAN switch on; the game sharing dialog is expected to use the PSP's ad hoc radio, and nothing is sent to an access point or any server. |
-| `hle-utility-attended-netconf` | `PSP-HLE-UTILITY-DIALOG-003` | `NOT_RUN` | Built #1386 ATTENDED netconf run (case 189): the netconf dialog alone, dismissed by hand by a person at the console within a 90-second window, so the sequence can reach FINISHED and ShutdownStart is made there; no hardware result is claimed. Game context, WLAN switch on, one launch per boot; a dialog still up at the window's end needs a power cycle. |
-| `hle-utility-attended-sharing` | `PSP-HLE-UTILITY-DIALOG-004` | `NOT_RUN` | Built #1386 ATTENDED game sharing run (case 190), dismissed by hand as for case 189; no hardware result is claimed. Game context, WLAN switch on (the dialog starts the ad hoc radio on its own), one launch per boot. |
+| `hle-utility-attended-netconf` | `PSP-HLE-UTILITY-DIALOG-003` | `MEASURED` (2026-12-01 UTC, PSP-3000, boot 278, game context, `52732dfa8`) | See [PSP-HLE-UTILITY-DIALOG-003 and 004 captures 2026-12-01](#psp-hle-utility-dialog-003-and-004-captures-2026-12-01). #1386 ATTENDED netconf run (case 189): the netconf dialog alone, dismissed by hand by a person at the console within a 90-second window, so the sequence reaches FINISHED and ShutdownStart is made there. Game context, WLAN switch on, one launch per boot; a dialog still up at the window's end needs a power cycle. |
+| `hle-utility-attended-sharing` | `PSP-HLE-UTILITY-DIALOG-004` | `MEASURED` (2026-12-01 UTC, PSP-3000, boot 280, game context, `52732dfa8`) | See [PSP-HLE-UTILITY-DIALOG-003 and 004 captures 2026-12-01](#psp-hle-utility-dialog-003-and-004-captures-2026-12-01). #1386 ATTENDED game sharing run (case 190), dismissed by hand as for case 189. Game context, WLAN switch on (the dialog starts the ad hoc radio on its own), one launch per boot. |
 | `hle-utility-attended-gamedata` | `PSP-HLE-UTILITY-DIALOG-005` | `NOT_RUN` | Built #1386 ATTENDED gamedata install run (case 191), after case 161's precheck and with its cleanup, dismissed by hand as for case 189; no hardware result is claimed. Game context, no UMD, one launch per boot. |
 | `hle-adhocctl-switch` | `PSP-HLE-ADHOCCTL-SWITCH-001` | `MEASURED` (WLAN off, `bfbfc20d63b1`; WLAN on, 2026-12-23, boot 354, `da2d039ac`) | #4084, case 204. See the [WLAN-off measurement](#psp-hle-adhocctl-switch-001-wlan-off-measurement) for the exact calls and return codes and the [WLAN-on measurement](#psp-hle-adhocctl-switch-001-wlan-on-measurement) for the events. Each switch position uses a separate boot. |
 | `hle-net-args` | `PSP-HLE-NET-ARGS-001` | `NOT_RUN` | Built #6094 case 230: `sceNetEtherStrton` and `sceNetEtherNtostr` with made-up addresses, and Init, AddHandler, DelHandler and Term of `sceNetAdhocctl` in the wrong and the right order. No connect, scan or socket call is linked. No hardware result is claimed. Game context. |
@@ -5898,8 +5898,10 @@ Every ShutdownStart these captures recorded while RUNNING (four of the six issue
 runtime's utility slot now refuses ShutdownStart during INIT and RUNNING with `0x80110001` for every dialog type, as
 the message dialog's measured rule does (`utility_shutdown_refused` in `src/rt/hle_utility.c`); for savedata, netconf
 and gamedata while RUNNING that agrees with these captures, and for game sharing while RUNNING it agrees with the
-[PSP-HLE-UTILITY-DIALOG-002 capture 2026-11-13](#psp-hle-utility-dialog-002-capture-2026-11-13); the other cells
-stay UNMEASURED. An acceptance-eligible run is needed before any of it is a measured claim (#1386).
+[PSP-HLE-UTILITY-DIALOG-002 capture 2026-11-13](#psp-hle-utility-dialog-002-capture-2026-11-13). The refusals at
+SHUTDOWN and at NONE are measured for netconf and game sharing
+([captures of 2026-12-01](#psp-hle-utility-dialog-003-and-004-captures-2026-12-01)); the other cells stay UNMEASURED.
+An acceptance-eligible run is needed before any of the RUNNING answers is a measured claim (#1386).
 
 ### PSP-HLE-UTILITY-DIALOG-002 capture 2026-11-13
 
@@ -5924,6 +5926,42 @@ campaign directory.
 
 No netconf cell ran: the case runs netconf only if game sharing does not stick, so this capture shows nothing about
 the netconf dialog.
+
+### PSP-HLE-UTILITY-DIALOG-003 and 004 captures 2026-12-01
+
+`hle-utility-attended-netconf` (case 189, records `netconf-*`) and `hle-utility-attended-sharing` (case 190, records
+`sharing-*`), both in `tests/fixtures/psp_oracle/probe_hle_measure.c`, each ran once on 2026-12-01 (UTC) on the
+PSP-3000, one launch per boot, with the owner at the console and the WLAN switch on. Both were built from
+`52732dfa8` (branch `oracle/psp-night-20261130`), whose dialog section of `probe_hle_measure.c` differs from this
+tree's only in that it draws a frame under the dialog. Firmware: system software 6.61 (operator-declared); PSPLink
+v3.2.1, firmware word 0x06060110 in the game context; custom firmware ARK-5 with cIPL, version 5.2.0
+(operator-declared, not read by a tool). Each stream has 4 records and the done record, all
+PASS, and both envelopes are acceptance-eligible. The values below are the ones the owner published on #1386; the raw
+envelopes and host0 logs stay in the private campaign directory. Vblanks are counted from InitStart.
+
+| | Netconf, action 0 (boot 278) | Game sharing (boot 280) |
+| --- | --- | --- |
+| What the person did | Circle (Back) in the dialog | Circle as the dialog appeared; the dialog then showed a communication error |
+| INIT, RUNNING, FINISHED, SHUTDOWN, NONE at vblank | 0, 44, 185, 186, 188 | 0, 44, 150, 151, 153 |
+| Common result word (+0x1c) | 1 | `0x80110703` |
+| Sharing result word (+0x4c) | not part of the block | `0x80110703` |
+| ShutdownStart at FINISHED | 0 | 0 |
+| ShutdownStart at SHUTDOWN and at NONE | `0x80110001` | `0x80110001` |
+
+The calls are `sceUtilityNetconfInitStart`, `sceUtilityNetconfGetStatus`, `sceUtilityNetconfUpdate` and
+`sceUtilityNetconfShutdownStart`, and `sceUtilityGameSharingInitStart`, `sceUtilityGameSharingGetStatus`,
+`sceUtilityGameSharingUpdate` and `sceUtilityGameSharingShutdownStart`.
+
+What they do not show: one console and one run of each; no other netconf action; no access point selected and no
+receiver for the shared program; how long a dialog stays FINISHED before ShutdownStart, because the probe calls it at
+once.
+
+An earlier launch of case 189 (boot 276, `5ee0e15bb`) found two faults in the probe. A utility dialog draws only on
+top of a frame the program scans out, and standalone PSPLink scans none out, so the dialog ran behind a black screen
+where nobody could dismiss it. The probe then called ShutdownStart while the dialog was RUNNING. That call never
+returned, and the console left USB and powered itself off. This tree's probe no longer makes that call. It does not
+draw the frame yet, because the code of `52732dfa8` waits for the GE without a bound; the gamedata install case (191)
+needs that frame before it can run.
 
 ### PSP-HLE-SAVEDATA-NODATA-001 capture 2026-11-10
 
@@ -5983,6 +6021,15 @@ How to read it. Every other dialog went INIT, VISIBLE, QUIT, NONE, with InitStar
 
 Not shown: mode 10 DELETE of a missing save; what mode 2 LOAD returns after a button press; FILES on a directory
 the utility cannot read (the probe does not construct one); any of this in the XMB context.
+
+*Rerun of 2026-12-01 (UTC), boot 286, `fac96bf41` (branch `oracle/psp-night-20261130`), the same console and context.*
+That revision draws a frame at every poll, which this tree's does not do yet, so its last two dialogs show and a
+person can dismiss them. All 35 records were PASS and the envelope is
+acceptance-eligible. LOAD (mode 2) of the missing save said there was no data and offered only Back; after Circle it
+ended with `0x80110307`, INIT, VISIBLE, QUIT, FINISHED, NONE in 1338 polls. DELETE (mode 10) did the same and ended
+with `0x80110347` after 575 polls. Both are the codes the runtime already gives (`src/rt/savedata.c`). The owner
+published these on #1386 together with the statement that every unattended cell matched the shape of the capture above;
+the row stays `CAPTURED` until the rerun's own per-cell values are entered here.
 
 ### PSP-SAS-002 capture 2026-11-10
 

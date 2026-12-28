@@ -3224,7 +3224,7 @@ Semantic handler census: **765** handlers across **33** API families, covering *
   - Evidence: tests/native/hle_thread_selftest.c:test_imports_20261102_measured_contracts
   - Evidence: PSPAutotests tests/utility/dialog/status.expected (1a9e6c31, recorded on a PSP): shot=WRONG_TYPE when no screenshot dialog was started
 - **`h_SharingDialogInit`** (`sceUtility`): `sceUtilityGameSharingInitStart` (0xc492f751)
-  - Limitation: the recorded sizes and the busy check before the size check are reproduced; no program is ever shared, so the dialog then finishes with an error, whose value is not measured
+  - Limitation: the recorded sizes and the busy check before the size check are reproduced; no program is ever shared, so the dialog always finishes as a PSP's did with no receiver, 0x80110703 in both result words (PSP-HLE-UTILITY-DIALOG-004, boot 280)
   - Evidence: PSPAutotests tests/utility/dialog/sizes.expected (e37443a6, recorded on a PSP): only 0x50, 0x54 and 0x64 are accepted from 0 to 0x800, the rest answer INVALID_PARAM_SIZE
   - Evidence: PSPAutotests tests/utility/dialog/status.expected (e37443a6, recorded on a PSP): a bad size answers INVALID_PARAM_SIZE when idle and INVALID_STATUS while a savedata dialog is active
   - Evidence: tests/native/hle_thread_selftest.c:test_storage_dialog_parameter_sizes

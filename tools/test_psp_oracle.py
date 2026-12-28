@@ -5380,6 +5380,8 @@ class PspDmacProbeTests(unittest.TestCase):
                 # The 2026-11-04 acceptance-eligible io-umd-eof (#1380) and hle-utility-none
                 # (#1386) runs of 999f3ce3.
                 "PSP-IO-EOF-002", "PSP-HLE-UTILITY-NONE-001",
+                # #1386: the attended netconf and game sharing dialogs of 2026-12-01 (boots 278 and 280).
+                "PSP-HLE-UTILITY-DIALOG-003", "PSP-HLE-UTILITY-DIALOG-004",
                 # The 2026-10-28 acceptance-eligible ge-sample run of 86e55611 (#282).
                 "PSP-GE-SAMPLE-001",
                 # The 2026-10-29 acceptance-eligible dma-timing runs of 0e40e7d3, 281a21a4 and
@@ -21615,7 +21617,9 @@ class HleUtilityAttendedProbeTests(unittest.TestCase):
     def test_the_attended_drive_waits_for_the_person_and_cancels_nothing_early(self) -> None:
         code = self._code("HLE_CASE_UTILITY_ATTENDED_NETCONF")
         self.assertIn("#define HLE_UD_ATTEND_POLLS 5400u", code)
-        self.assertIn("#define HLE_UD_ATTEND_RUN_PROBE 30u", code)
+        # No ShutdownStart while RUNNING: on boot 276 that call never returned and the console
+        # powered itself off.
+        self.assertIn("#define HLE_UD_ATTEND_RUN_PROBE 0u", code)
         drive = self._body(code, "static void hle_ud_attend_drive(HleUdRun *r)")
         # Bounded: one poll per vblank, at most the attended window.
         self.assertIn("for (uint32_t i = 0; i < HLE_UD_ATTEND_POLLS; i++) {", drive)
@@ -21623,9 +21627,10 @@ class HleUtilityAttendedProbeTests(unittest.TestCase):
         # No cancel bound ends a RUNNING or INIT dialog inside the window.
         for gone in ("HLE_UD_CANCEL_POLLS *", "HLE_UD_INIT_CANCEL_POLLS", "HLE_UD_RUN_SHUTDOWNS"):
             self.assertNotIn(gone, drive)
-        # Update(1) on every RUNNING poll but the one probe poll; every ShutdownStart goes through
-        # the marked helper, once in each status.
-        self.assertIn("running == HLE_UD_ATTEND_RUN_PROBE && !r->accepted", drive)
+        # Update(1) on every RUNNING poll; every ShutdownStart goes through the marked helper, once
+        # in each status.
+        self.assertIn("if (HLE_UD_ATTEND_RUN_PROBE != 0u && running == HLE_UD_ATTEND_RUN_PROBE && "
+                      "!r->accepted) {", drive)
         self.assertEqual(drive.count("r->t->update(1)"), 1)
         self.assertNotIn("r->t->shutdown()", drive)
         self.assertEqual(drive.count("hle_ud_attend_shutdown(r, "), 5)
@@ -21703,10 +21708,24 @@ class HleUtilityAttendedProbeTests(unittest.TestCase):
         rows = {t["id"]: t for t in manifest["tests"]}
         hardware = (self.root / "docs" / "HARDWARE_ORACLE.md").read_text(encoding="utf-8")
         readme = (self.root / "tests" / "fixtures" / "psp_oracle" / "README.md").read_text(encoding="utf-8")
+        # The 2026-12-01 runs: the boot, the commit, the endings, and that an owner pressed the button.
+        anchor = "docs/HARDWARE_ORACLE.md#psp-hle-utility-dialog-003-and-004-captures-2026-12-01"
+        measured = {
+            "netconf": ("Boot 278,", "FINISHED 185, SHUTDOWN 186, NONE 188", "(+0x1c) read 1"),
+            "sharing": ("Boot 280,", "FINISHED 150, SHUTDOWN 151, NONE 153",
+                        "(+0x1c) and the sharing result word (+0x4c) both read 0x80110703"),
+        }
+        start = hardware.index("### PSP-HLE-UTILITY-DIALOG-003 and 004 captures 2026-12-01")
+        captures = " ".join(hardware[start:hardware.index("\n### ", start + 1)].split())
+        for term in ("`netconf-*`", "`sharing-*`", "`52732dfa8`", "both envelopes are acceptance-eligible",
+                     "| 0, 44, 185, 186, 188 | 0, 44, 150, 151, 153 |", "| 1 | `0x80110703` |",
+                     "never returned"):
+            self.assertIn(term, captures)
         for campaign, case_id, _macro, test_id, kind, _calls in self.CASES:
             with self.subTest(campaign=campaign):
                 row = rows[test_id]
-                self.assertEqual(row["hardware_evidence"], "NOT_RUN")
+                ran = kind in measured
+                self.assertEqual(row["hardware_evidence"], "MEASURED" if ran else "NOT_RUN")
                 self.assertEqual(row["diagnostic_case_ids"], [campaign])
                 self.assertEqual(row["case_ids"], [f"{kind}-*"])
                 self.assertEqual(row["prx"], f"{campaign.replace('-', '_')}.prx")
@@ -21723,16 +21742,26 @@ class HleUtilityAttendedProbeTests(unittest.TestCase):
                 self.assertTrue(row["reset"].startswith("game context: standalone PSPLink"))
                 self.assertIn(f"one {campaign} launch per boot", row["reset"])
                 self.assertIn("a person at the console for the whole launch", row["reset"])
-                self.assertIn(f"case {case_id}", row["evidence_note"])
-                self.assertIn("NOT_RUN until measured", row["invariant"])
+                self.assertIn("never returned on boot 276", row["risk"])
+                note = row["measurement_note" if ran else "evidence_note"]
+                self.assertIn(f"case {case_id}", note)
+                if ran:
+                    self.assertEqual(row["evidence_ref"], anchor)
+                    self.assertEqual(row["evidence_cases"], row["case_ids"])
+                    self.assertNotIn("evidence_note", row)
+                    for term in ("2026-12-01 UTC", "52732dfa8", "acceptance-eligible",
+                                 "The owner pressed Circle", *measured[kind]):
+                        self.assertIn(term, note)
+                self.assertEqual("NOT_RUN until measured" in row["invariant"], not ran)
                 doc = next(line for line in hardware.splitlines()
                            if line.startswith(f"| `{campaign}` |"))
-                self.assertIn(f"| `{test_id}` | `NOT_RUN` |", doc)
+                state = "`MEASURED` (2026-12-01 UTC, PSP-3000, " if ran else "`NOT_RUN` |"
+                self.assertIn(f"| `{test_id}` | {state}", doc)
                 self.assertIn("one launch per boot", doc)
                 text = next(line for line in readme.splitlines()
                             if line.startswith(f"| `{campaign}` |"))
                 self.assertIn(f"Built case {case_id} from `probe_hle_measure.c`", text)
-                self.assertIn("**NOT_RUN**", text)
+                self.assertIn("**MEASURED** on 2026-12-01 UTC" if ran else "**NOT_RUN**", text)
 
 
 class HleUtilityDialogsProbeTests(unittest.TestCase):
@@ -25837,8 +25866,8 @@ class Record20261015Tests(unittest.TestCase):
             ("vcodec-words", "PSP-VCODEC-001", "CAPTURED"),
             ("hle-utility-dialogs", "PSP-HLE-UTILITY-DIALOG-001", "NOT_RUN"),
             ("hle-utility-netconf-sharing", "PSP-HLE-UTILITY-DIALOG-002", "CAPTURED"),
-            ("hle-utility-attended-netconf", "PSP-HLE-UTILITY-DIALOG-003", "NOT_RUN"),
-            ("hle-utility-attended-sharing", "PSP-HLE-UTILITY-DIALOG-004", "NOT_RUN"),
+            ("hle-utility-attended-netconf", "PSP-HLE-UTILITY-DIALOG-003", "MEASURED"),
+            ("hle-utility-attended-sharing", "PSP-HLE-UTILITY-DIALOG-004", "MEASURED"),
             ("hle-utility-attended-gamedata", "PSP-HLE-UTILITY-DIALOG-005", "NOT_RUN"),
             ("hle-adhocctl-switch", "PSP-HLE-ADHOCCTL-SWITCH-001", "MEASURED"),
             ("hle-net-args", "PSP-HLE-NET-ARGS-001", "NOT_RUN"),
