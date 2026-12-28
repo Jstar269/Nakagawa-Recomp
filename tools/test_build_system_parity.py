@@ -1059,10 +1059,10 @@ class BuildSystemParityTests(unittest.TestCase):
             make = _find_gnu_make()
             if not make:
                 self.skipTest("GNU Make is required for the build-stop check")
-            python_arg = f"PYTHON={Path(python).as_posix()}"
             proc = subprocess.run(
                 [make, "--no-print-directory", "help", f"NK_UPDATE_KEY_FILE={path.as_posix()}",
-                 python_arg, f"BUILD_DIR={(Path(tmp) / 'help-build').as_posix()}"],
+                 f"PYTHON={Path(python).as_posix()}",
+                 f"BUILD_DIR={(Path(tmp) / 'help-build').as_posix()}"],
                 cwd=ROOT, capture_output=True, text=True, timeout=120,
             )
             self.assertNotEqual(proc.returncode, 0, proc.stdout)
@@ -1072,7 +1072,8 @@ class BuildSystemParityTests(unittest.TestCase):
             missing = Path(tmp) / "absent_pq.pub"
             proc = subprocess.run(
                 [make, "--no-print-directory", "help", f"NK_UPDATE_KEY_FILE={path.as_posix()}",
-                 f"NK_UPDATE_KEY_PQ_FILE={missing.as_posix()}", python_arg,
+                 f"NK_UPDATE_KEY_PQ_FILE={missing.as_posix()}",
+                 f"PYTHON={Path(python).as_posix()}",
                  f"BUILD_DIR={(Path(tmp) / 'help-build').as_posix()}"],
                 cwd=ROOT, capture_output=True, text=True, timeout=120,
             )
@@ -1083,7 +1084,8 @@ class BuildSystemParityTests(unittest.TestCase):
             pq_path.write_bytes(f"{comment}\n{pq_line}\n".encode("ascii"))
             proc = subprocess.run(
                 [make, "--no-print-directory", "help", f"NK_UPDATE_KEY_FILE={path.as_posix()}",
-                 f"NK_UPDATE_KEY_PQ_FILE={pq_path.as_posix()}", python_arg,
+                 f"NK_UPDATE_KEY_PQ_FILE={pq_path.as_posix()}",
+                 f"PYTHON={Path(python).as_posix()}",
                  f"BUILD_DIR={(Path(tmp) / 'help-build').as_posix()}"],
                 cwd=ROOT, capture_output=True, text=True, timeout=120,
             )
