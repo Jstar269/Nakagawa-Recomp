@@ -268,23 +268,19 @@ proposals. Each claim covers only the exact fixture named:
   release rule. The `sceAudioSRC*` handlers (`h_AudioSRCChReserve`, `h_AudioSRCChRelease` and
   `h_AudioSRCOutputBlocking`, #339) share its slot and implement the 2026-10-15 SRC measurements.
 - **DMAC alignment and overlap cells** (issue #303; `CASE=dma-cells`):
-  `NOT_RUN`. The source-owned buffer matrix covers both APIs, unaligned source
+  93 records passed. The source-owned buffer matrix covers both APIs, unaligned source
   and destination residues, paired unaligned addresses, and overlap in both
   directions. It records cache-disciplined copy observations and owned-buffer
   guards; the previously measured size matrix is not repeated. The Tier S
   invalid-tail cells below were measured on 2026-11-03 and the Tier B cells on
   2026-11-06. Both tiers exercise only
   zero-length pointer validation and bounded copies wholly inside owned RAM.
-  Kernel validation of an actually invalid span, including the K3/K4 atomicity
-  distinction, remains in the works under #303.
 
 **DMA invalid-tail cells (issue #303).**
 
 The old destination-tail shape issued a DMA write beyond probe ownership and
 therefore remains `SKIP`. The new `dma-invalid-tail-s0` and four existing
-`dma-invalid-tail-*` launch names use two bounded tiers. Their results are
-`NOT_RUN` until a physical PSP run is recorded. These are oracle measurements,
-not claims about the emulator or runtime.
+`dma-invalid-tail-*` launch names use the two bounded tiers measured below.
 
 Each launch obtains one page-aligned partition-2 block from sysmem's
 HighAligned type (4, alignment `0x1000`) with `sceKernelAllocPartitionMemory`.
@@ -382,8 +378,10 @@ overrun; it cannot distinguish K3 from K4 and does not make the declared
 payload end an invalid physical address. No cell sends a destination tail
 outside ownership, enters VRAM (`0x04000000..0x041FFFFF`), targets kernel/MMIO
 memory, uses an assumed top-of-RAM address, or re-enables the 1 MiB invalid-tail
-variant (`PSP_LARGE_MEMORY=0` remains in force). An actually invalid-span probe
-and its K3/K4 result remain in the works under #303.
+variant (`PSP_LARGE_MEMORY=0` remains in force). On 2026-12-28 the maintainer
+ruled out running a copy past the end of memory on a PSP because it can hang
+the console (#303). K3 versus K4 stays unmeasured. The runtime refuses the
+whole request without copying any bytes or notifying the renderer.
 
 - **Zero-duration thread yield and callback behavior** (scheduler work tracked
   by #340, related to #290; `CASE=delay-zero`; exact cells

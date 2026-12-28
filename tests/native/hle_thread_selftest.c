@@ -66364,7 +66364,25 @@ static unsigned s_dmac_vr_reads;       /* readbacks that covered the rendered sp
 static uint32_t s_dmac_vr_first_ret, s_dmac_vr_main_ret, s_dmac_vr_first_uid;
 static int s_dmac_vr_first_rendered, s_dmac_vr_main_finished;
 
+/* Keep other pixels pending so each read and write preparation reaches the renderer. */
+static int s_dmac_vr_recording;
+static struct {
+    uint32_t addr, bytes;
+    char kind;
+} s_dmac_vr_notices[6];   /* read, prepare and dirty for both head and tail */
+static unsigned s_dmac_vr_count;
+
+static void dmac_vr_notice(char kind, uint32_t addr, uint32_t bytes) {
+    if (!s_dmac_vr_recording) return;
+    unsigned i = s_dmac_vr_count++;
+    if (i >= sizeof s_dmac_vr_notices / sizeof s_dmac_vr_notices[0]) return;
+    s_dmac_vr_notices[i].kind = kind;
+    s_dmac_vr_notices[i].addr = addr;
+    s_dmac_vr_notices[i].bytes = bytes;
+}
+
 static int dmac_vr_vram_read(uint32_t addr, uint32_t bytes) {
+    dmac_vr_notice('R', addr, bytes);
     if (s_dmac_vr_render_pending && bytes != 0u && addr < DMAC_VR_VRAM_SRC + DMAC_VR_SIZE &&
         DMAC_VR_VRAM_SRC < addr + bytes) {
         memset(SR_HOST_LINEAR(DMAC_VR_VRAM_SRC), 0xc3, DMAC_VR_SIZE);
@@ -66374,10 +66392,19 @@ static int dmac_vr_vram_read(uint32_t addr, uint32_t bytes) {
     return 1;
 }
 
-static int dmac_vr_vram_pending(void) { return s_dmac_vr_render_pending; }
+static int dmac_vr_prepare(uint32_t addr, uint32_t bytes) {
+    dmac_vr_notice('P', addr, bytes);
+    return 1;
+}
+
+static void dmac_vr_dirty(uint32_t addr, uint32_t bytes) { dmac_vr_notice('D', addr, bytes); }
+
+static int dmac_vr_vram_pending(void) { return s_dmac_vr_recording || s_dmac_vr_render_pending; }
 
 static const GeGpuHooks s_dmac_vr_gpu_hooks = {
     .vram_read = dmac_vr_vram_read,
+    .vram_write_prepare = dmac_vr_prepare,
+    .vram_dirty = dmac_vr_dirty,
     .vram_pending = dmac_vr_vram_pending,
 };
 
@@ -66642,6 +66669,68 @@ static void test_dmac_transfer_time_follows_the_bus_clock(void) {
            "PSP-DMAC-003: at a 166 MHz bus a 0x10000-byte transfer takes 111/166 of its 583 us");
     expect(s_dch[1].deadline_us == s_dch[1].enter_us + 583u,
            "PSP-DMAC-003: back at 222/111 MHz it takes 583 us again");
+}
+
+static int dmac_vr_has(unsigned i, char kind, uint32_t addr, uint32_t bytes) {
+    return i < s_dmac_vr_count && s_dmac_vr_notices[i].kind == kind &&
+           s_dmac_vr_notices[i].addr == addr && s_dmac_vr_notices[i].bytes == bytes;
+}
+
+static int dmac_vr_piece(unsigned i, uint32_t dst, uint32_t src, uint32_t bytes) {
+    return dmac_vr_has(i, 'R', sr_vram_cpu_address(src), bytes) &&
+           dmac_vr_has(i + 1, 'P', sr_vram_cpu_address(dst), bytes) &&
+           dmac_vr_has(i + 2, 'D', dst, bytes);
+}
+
+static uint32_t dmac_vr_call(uint32_t nid, uint32_t dst, uint32_t src, uint32_t n) {
+    const GeGpuHooks *saved = ge_get_gpu_hooks();
+    const int pending = g_sr_vram_read_pending;
+    s_dmac_vr_count = 0;
+    s_dmac_vr_recording = 1;
+    ge_set_gpu_hooks(&s_dmac_vr_gpu_hooks);
+    sr_vram_mark_renderer_pending();
+    uint32_t ret = dch_call(nid, dst, src, n);
+    ge_set_gpu_hooks(saved);
+    s_dmac_vr_recording = 0;
+    g_sr_vram_read_pending = pending;
+    return ret;
+}
+
+/* PSP-DMAC-001 and PSP-DMAC-002 c4 (docs/HARDWARE_ORACLE.md) give the copied bytes.
+ * The renderer notices and the refusal past the arena are runtime rules. */
+static void dch_scenario_vram_notices(void) {
+    const uint32_t src = 0x44100004u, dst = 0x44000004u, n = 0xc001u;
+    const uint32_t nids[] = {NID_SCE_DMAC_MEMCPY, NID_SCE_DMAC_TRY_MEMCPY};
+    dmac_fill(src, n);
+    for (unsigned i = 0; i < 2; i++) {
+        uint32_t nid = nids[i];
+        dmac_clear(dst, n, 0u);
+        expect(dmac_vr_call(nid, dst, src, n) == 0u && dmac_span_matches(dst, n, 0u),
+               "DMA copies the full VRAM span through both aliases");
+        expect(s_dmac_vr_count == 3 && dmac_vr_piece(0, dst, src, n),
+               "DMA reports the exact VRAM source and destination once");
+        expect(dmac_vr_call(nid, dst, src, 0u) == SCE_DMAC_ILLEGAL_SIZE && !s_dmac_vr_count,
+               "a zero-size DMA sends no renderer notices");
+        expect(dmac_vr_call(nid, SR_GUEST_RAM_END - 16u, src, 17u) == SCE_DMAC_ILLEGAL_ADDR &&
+                   !s_dmac_vr_count, "an invalid destination leaves the VRAM source alone");
+        expect(dmac_vr_call(nid, dst, SR_GUEST_RAM_END - 16u, 17u) == SCE_DMAC_ILLEGAL_ADDR &&
+                   !s_dmac_vr_count, "an invalid source leaves the VRAM destination alone");
+        expect(dmac_vr_call(nid, 0x041ffff0u, src, 17u) == SCE_DMAC_ILLEGAL_ADDR &&
+                   !s_dmac_vr_count, "a refused mirror destination sends no renderer notices");
+    }
+
+    dmac_clear(dst, 0x200u, 0u);
+    dch_job(0, NID_SCE_DMAC_MEMCPY, DCH_DST0, DCH_SRC, 0x10000u);
+    dch_start(0, 0x10u);
+    expect(dmac_vr_call(NID_SCE_DMAC_TRY_MEMCPY, dst, src, 0x200u) == SCE_DMAC_BUSY &&
+               dmac_span_matches(dst, 12u, 0u) && dmac_span_is(dst + 12u, 0x1f0u, 0u) &&
+               dmac_span_matches(dst + 0x1fcu, 4u, 0x1fcu),
+           "a busy VRAM Try copies only the 12-byte head and 4-byte tail");
+    expect(s_dmac_vr_count == 6 && dmac_vr_piece(0, dst, src, 12u) &&
+               dmac_vr_piece(3, dst + 0x1fcu, src + 0x1fcu, 4u),
+           "a busy VRAM Try reports only the head and tail");
+    expect(dmac_vr_call(NID_SCE_DMAC_TRY_MEMCPY, dst, src + 1u, 0x200u) == SCE_DMAC_BUSY &&
+               !s_dmac_vr_count, "a busy Try across phases sends no renderer notices");
 }
 
 static void dch_scenario_busy_bytes(void) {
@@ -109896,6 +109985,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_dmac_copy_after_wait_reads_current_vram();
     test_dmac_small_body_bypasses_the_channel();
     test_dmac_transfer_time_follows_the_bus_clock();
+    dch_setup(dch_scenario_vram_notices);
     test_dmac_refused_try_copies_head_and_tail();
     test_dmac_queued_callers_are_served_in_arrival_order();
     test_dmac_fifo_whatever_the_inherited_clock_phase();

@@ -1200,25 +1200,22 @@ At a PSP import/HLE boundary:
 Do not infer PSP correctness merely because a handler returns zero or because a route advances.
 Behavioral side effects, waits, wakeups, callbacks, outputs, and error values are part of the ABI.
 
-The source-owned PSP DMAC matrix also keeps the copy boundary explicit. Fully valid RAM/VRAM
-requests are copied at their requested size through 1 MiB; the measured `0xC000` prefix is an
-allocator-boundary observation, not an API-wide size cap. A source or destination span that runs
-past the end of the guest arena, or wraps, is refused whole with nothing copied; that is a runtime
-safety boundary, since the PSP's answer past the end of RAM is unmeasured. A guest thread
-that starts a channel transfer stays blocked in the call for the transfer's measured duration
-(a timing table by size and by main-RAM/VRAM source and destination, with surcharges when source
-and destination differ modulo 16); meanwhile another thread's `sceDmacTryMemcpy` returns BUSY
-(`0x80000021`) and its blocking `sceDmacMemcpy` queues, and queued callers get the channel in
-arrival order. A body of at most 0x100 bytes whose source and destination share their phase
-modulo 16 bypasses the channel. A copy into VRAM tells the GPU about every byte it writes: one dirty
-notification covers the whole destination range, whatever the size (the selftest pins this for
-RAM-to-VRAM copies of `0xC001`, `0x10000` and `0x100000` bytes; other directions are pinned at 64
-bytes). A VRAM-source copy that crosses the end of VRAM goes through a 4 KiB bounce buffer and
-dirties its destination one piece at a time instead. All of this was measured on a PSP-3000 (#303,
-`PSP-DMAC-001` and `PSP-DMAC-002`); the unmeasured choices are listed above the DMAC handlers in
-`src/rt/hle_cache_dma.c`. `make dmac-mutants` shows the selftest is load-bearing: it builds
-`hle-thread-selftest` against copies of that file with one defect each (a `0xC000` ceiling, a clamped
-dirty range, a wrong BUSY copy, ...) and requires every one to fail the assertion it names.
+On a PSP-3000 both DMA calls copied valid spans in full through 1 MiB in RAM and VRAM and
+through 8 MiB in main RAM (#303, `PSP-DMAC-001` to `PSP-DMAC-003`). There is no `0xC000` cap.
+The caller blocks for the transfer. The runtime models its duration by size, memory pair,
+alignment and bus clock. Blocking callers queue in arrival order. When the addresses match
+modulo 16, a body of at most `0x100` bytes bypasses the channel. Otherwise a competing
+`sceDmacTryMemcpy` returns BUSY (`0x80000021`). It copies only the head and tail outside
+the whole 16-byte blocks when the addresses match modulo 16, and nothing when they differ.
+
+The runtime checks both spans without asking the renderer for pixels. A span that wraps or
+leaves the arena fails in full. The PSP result there is unmeasured. At copy time, each piece
+reads back pending VRAM and prepares the destination in physical VRAM. The dirty notice keeps
+the destination's guest address. A direct copy sends one dirty notice, a partial BUSY copy
+one per nonempty piece, and a rejected request that moves no bytes sends none. A source
+crossing into a VRAM mirror uses a 4 KiB bounce buffer and reports each piece separately.
+`make dmac-mutants` builds `hle-thread-selftest` against copies of `src/rt/hle_cache_dma.c`
+with one defect each and checks that each fails its named assertion.
 
 ### Scheduler / coroutines
 
