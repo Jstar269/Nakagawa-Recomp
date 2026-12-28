@@ -49,6 +49,24 @@ class EvidenceModelTests(unittest.TestCase):
         validated = replace(bound, claim="pixels validated", content_validated=True)
         self.assertEqual(evidence.grade(validated, expected), evidence.EvidenceGrade.CONTENT_VALIDATED)
 
+    def test_a_tainted_run_earns_no_credit_whatever_else_it_claims(self) -> None:
+        """A library survey run that went on past a gap (#4011) is a lead, never evidence."""
+        expected = identity()
+        clean = evidence.EvidenceRecord("first frame", executed=True, content_validated=True, identity=expected)
+        tainted = replace(clean, tainted=True)
+        self.assertEqual(evidence.grade(clean, expected), evidence.EvidenceGrade.CONTENT_VALIDATED)
+        self.assertEqual(evidence.grade(tainted, expected), evidence.EvidenceGrade.TAINTED)
+        for required in (evidence.EvidenceGrade.EXECUTED, evidence.EvidenceGrade.CONTENT_VALIDATED):
+            self.assertTrue(evidence.satisfies(clean, expected, required))
+            self.assertFalse(evidence.satisfies(tainted, expected, required))
+            self.assertEqual(evidence.completion_units([tainted], expected, required), 0)
+            self.assertFalse(evidence.absence_observed(tainted, expected, route_exercised=True,
+                                                       required_grade=required))
+        read = evidence.EvidenceRecord.from_mapping({"claim": "ran", "executed": True, "tainted": True})
+        self.assertEqual(evidence.grade(read), evidence.EvidenceGrade.TAINTED)
+        with self.assertRaises(evidence.EvidenceError):
+            evidence.EvidenceRecord.from_mapping({"claim": "ran", "executed": True, "tainted": "no"})
+
     def test_stale_identity_is_stale_and_missing_expectation_is_unknown(self) -> None:
         expected = identity()
         stale = evidence.EvidenceRecord(

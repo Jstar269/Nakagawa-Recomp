@@ -314,7 +314,7 @@ PORTABLE_CORE_SRCS := src/rt/recomp.c \
                       src/rt/sched.c
 PORTABLE_CORE_OBJS := $(patsubst src/rt/%.c,$(PORTABLE_CORE_DIR)/%.o,$(PORTABLE_CORE_SRCS))
 PORTABLE_CORE_CFLAGS ?= -D_GNU_SOURCE -std=c11 -O0 -fno-strict-aliasing -Isrc/rt -Isrc/core -Wall -Wextra -Werror=format
-override PORTABLE_CORE_CFLAGS += -DSR_FLIGHT_RECORDER_LINKED
+override PORTABLE_CORE_CFLAGS += -DSR_FLIGHT_RECORDER_LINKED $(FP_CONTRACT_FLAG)
 ifneq ($(strip $(REPRODUCIBLE_COMPILE_FLAG)),)
 ifeq ($(filter $(REPRODUCIBLE_COMPILE_FLAG),$(PORTABLE_CORE_CFLAGS)),)
 override PORTABLE_CORE_CFLAGS += $(REPRODUCIBLE_COMPILE_FLAG)
