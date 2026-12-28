@@ -195,8 +195,8 @@ void sr_replay_checkpoint_vblank(uint32_t vcount);
  *   SAVESTATE_SAVED frame=<f> bytes=<n> path=<file>
  *   SAVESTATE_REFUSED reason=<name> frame=<f> detail=<why>   the run goes on; nothing is written
  *
- * Refusals: not-quiet (a state still loading, or the on-screen keyboard or a dialog in the
- * game window open), user-file-write (the run wrote the Memory Stick or another user file,
+ * Refusals: not-quiet (a state still loading, or the on-screen keyboard, a dialog in the game
+ * window or sceJpeg open), user-file-write (the run wrote the Memory Stick or another user file,
  * sr_savestate_user_write), too-many-threads (the checkpoint does not fit), out-of-memory,
  * io-error, and the nkstate capture's own names.
  *
@@ -235,6 +235,9 @@ void sr_replay_checkpoint_vblank(uint32_t vcount);
 
 #define NKSTATE_RPLY_TAG "RPLY"
 #define NKSTATE_RPLY_VERSION 1u
+
+/* Replay cannot verify the open library's frame limits or slot. */
+int sr_jpeg_initialized(void);
 
 /* Every guest-driven write to the Memory Stick or another user file passes here first, before
  * the host file changes (sceIoOpen with write access, sceIoRemove, sceIoRename, sceIoMkdir,

@@ -100,7 +100,7 @@ endif
 LITE_RT := $(PORTABLE_CORE_SRCS) $(HLE_SRCS) \
 	src/rt/driver.c src/rt/sched.c src/rt/ge_capture.c src/rt/ace.c \
 	src/rt/audio_resample.c src/rt/audio_sdl3.c src/rt/atrac3p_bridge.c $(ATRAC3P_SRCS) \
-	src/rt/mp3_bridge.c src/rt/flash0_font.c src/rt/prx_loader.c src/rt/psmf_producer.c \
+	src/rt/mp3_bridge.c src/rt/nk_jpeg.c src/rt/flash0_font.c src/rt/prx_loader.c src/rt/psmf_producer.c \
 	src/rt/fbcap.c src/rt/fbcap_policy.c src/rt/replay_checkpoint.c src/rt/cheats.c \
 	src/rt/videorec.c src/rt/texrepl.c src/rt/texrepl_dds.c src/rt/osk_win.c src/rt/osk_text_entry.c src/rt/osk_overlay.c \
 	src/rt/nkstate.c src/rt/msgdialog_overlay.c src/rt/dialog_ui.c

@@ -142,7 +142,7 @@ RT_SRCS    := src/rt/recomp.c \
               src/rt/ge_thread.c \
               src/rt/vfpu_interp.c \
               $(HLE_SRCS) src/rt/audio_resample.c src/rt/flash0_font.c \
-              src/rt/mp3_bridge.c \
+              src/rt/mp3_bridge.c src/rt/nk_jpeg.c \
               src/core/nk_xb.c \
               src/core/nk_adhoc_relay.c \
               src/core/nk_adhoc_net.c \

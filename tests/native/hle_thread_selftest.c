@@ -107536,6 +107536,242 @@ extern void sr_hle_test_set_compiled_sdk_version(uint32_t version);
 static uint8_t s_mp3t_file[MP3T_FILE_MAX];
 static int16_t s_mp3t_pcm[2u * MP3_TONE_FRAME_SAMPLES * MP3T_FRAMES];
 
+/* pspautotests 59f23c04 tests/jpeg expected files. One synthetic T.81 MCU.
+ * Quantizer 8, DC codes 0 and 10 for categories 0 and 7, EOB 0.
+ * Four flat Y blocks, then Cb -64 and Cr +64. */
+static uint32_t jpeg_call(uint32_t nid, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e) {
+    CpuState cpu = {0};
+    cpu.r[4] = a;
+    cpu.r[5] = b;
+    cpu.r[6] = c;
+    cpu.r[7] = d;
+    cpu.r[8] = e;
+    return sr_syscall(&cpu, nid);
+}
+
+static void test_jpeg(void) {
+    const uint32_t init = 0xac9e70e6, finish = 0x7d2f3d7f, create = 0x9d47469c, del = 0x48b602b7;
+    const uint32_t info = 0x8f2bb012, rgb = 0x04b93cef, rgbs = 0x64b6f978;
+    const uint32_t yuv = 0x91eed83c, yuvs = 0x227662d7, csc = 0x67f0ed84, mj = 0x04b5ae02;
+    const uint32_t src = 0x08b00000, planes = src + 512, out = src + 4096, end = 0x0bfffffe;
+    const uint32_t size = 0x00100010, state = 0x80650039, bounds = 0x80650020;
+    uint8_t jpg[] = {
+        255,216, 255,219,0,67,0, [71] = 255,192,0,17,8,0,16,0,16,3,1,0x22,0,2,17,0,3,17,0,
+        255,196,0,39,0,1,1, [111] = 0,7, 16,1, [130] = 0,
+        255,218,0,12,3,1,0,2,0,3,0,0,63,0, 0,0x9f,0xa8,0x0f,255,217
+    };
+    memset(jpg + 7, 8, 64);
+    const uint32_t n = sizeof(jpg);
+    sr_guest_copy_out(src, jpg, n);
+    expect(sr_hle_test_is_registered(info), "jpeg: GetOutputInfo is registered");
+    if (!sr_hle_test_is_registered(info)) return;
+
+#define JPEG(id, a, b, c, d, e, result) \
+    expect(jpeg_call(id, a, b, c, d, e) == (uint32_t)(result), "jpeg: " #id "(" #a ", " #b ", " #c ", " #d ", " #e ") -> " #result)
+    JPEG(info, src, n, out, -1, 0, 384);
+    expect(MEM_R32(out) == 0x20202, "jpeg: 4:2:0 colour info");
+    JPEG(info, src, n, 0, 999, 0, 384);
+    MEM_W8(planes + 384, 99);
+    JPEG(yuv, src, n, planes, 384, 1, size);
+    expect(MEM_R8(planes) == 128 && MEM_R8(planes + 255) == 128 &&
+           MEM_R8(planes + 256) == 64 && MEM_R8(planes + 319) == 64 &&
+           MEM_R8(planes + 320) == 192 && MEM_R8(planes + 383) == 192 &&
+           MEM_R8(planes + 384) == 99, "jpeg: Y, Cb, Cr plane boundaries");
+    JPEG(csc, out, planes, size, 16, 0x20202, 0);
+    const uint32_t pixel = MEM_R32(out);
+    expect(abs((int)(pixel & 255) - 218) <= 1 && abs((int)((pixel >> 8) & 255) - 104) <= 1 &&
+           abs((int)(pixel >> 16) - 15) <= 1, "jpeg: full range RGB with zero high byte");
+    JPEG(mj, out, planes, size, 16, 0, 0x80000001);
+    JPEG(rgb, src, n, out, 0, 0, bounds);
+    JPEG(create, 16, 16, 0, 0, 0, state);
+    JPEG(del, 0, 0, 0, 0, 0, state);
+    JPEG(init, 0, 0, 0, 0, 0, 0);
+    expect(sr_jpeg_initialized(), "jpeg: Init blocks a save before Create");
+    JPEG(init, 0, 0, 0, 0, 0, 0x80650042);
+    JPEG(del, 0, 0, 0, 0, 0, state);
+    JPEG(rgb, src, n, out, 0, 0, bounds);
+    JPEG(create, 1025, 16, 0, 0, 0, bounds);
+    JPEG(create, -1, -1, 0, 0, 0, 0);
+    JPEG(rgb, src, n, out, 0, 0, bounds);
+    JPEG(del, 0, 0, 0, 0, 0, 0);
+    JPEG(create, 1024, 15, 0, 0, 0, 0);
+    JPEG(rgb, src, n, out, 0, 0, bounds);
+    JPEG(del, 0, 0, 0, 0, 0, 0);
+    JPEG(create, 20, 16, 0, 0, 0, 0);
+    JPEG(create, 16, 16, 0, 0, 0, state);
+    JPEG(finish, 0, 0, 0, 0, 0, state);
+    MEM_W32(out + 64, 0xcccccccc);
+    JPEG(rgb, src, n, out, 3, 0, size);
+    expect(MEM_R32(out + 64) == 0xcccccccc && MEM_R32(out + 80) == pixel, "jpeg: created pitch");
+    JPEG(del, 0, 0, 0, 0, 0, 0);
+    JPEG(del, 0, 0, 0, 0, 0, state);
+    expect(sr_jpeg_initialized(), "jpeg: Delete leaves the library open");
+    JPEG(rgbs, src, n, out, 2, 0, size);
+    JPEG(rgb, src, n, 0, 0, 0, 0x80000103);
+    JPEG(rgb, src, n, end, 0, 0, 0x80000103);
+    JPEG(yuv, 0, 0, planes, 384, 0, 0x80650051);
+    JPEG(yuvs, 0, 0, planes, 384, 0, 0x80650023);
+    JPEG(yuv, src, n, 0, 383, 0, 0x80650041);
+    JPEG(yuv, src, n, 0, 384, 0, size);
+    JPEG(yuvs, src, n, 0, 384, 0, 0x80650010);
+    JPEG(yuvs, src, n, planes, 384, -1, size);
+    JPEG(yuv, src, n, planes, -1, 0, 0x80000023);
+    JPEG(yuv, src, n, planes, 368, 0, 0x80650041);
+    JPEG(yuv, src, n, end, 384, 0, 0x80000023);
+    JPEG(info, end, n, out, 0, 0, 0x80000023);
+    JPEG(info, src, n, end, 0, 0, 0x80000023);
+    JPEG(info, 0, 0, out, 0, 0, 0x80650023);
+    JPEG(info, src, 0, out, 0, 0, 0x80650004);
+    JPEG(info, src, 1, out, 0, 0, 0x80650023);
+    JPEG(info, src, 0x7fffffff, out, 0, 0, 0x80000023);
+    JPEG(info, src, -1, out, 0, 0, 0x80000023);
+    JPEG(info, src - 1, n + 1, out, 0, 0, 0x80650023);
+    MEM_W32(out, 0xcccccccc);
+    JPEG(rgb, src, n - 1, out, 0, 0, 0x80650004);
+    MEM_W8(src + 82, 0x21);
+    JPEG(info, src, n, out, 0, 0, 0x80650016);
+    MEM_W8(src + 82, 0x22);
+    MEM_W8(src + 80, 1);
+    JPEG(rgb, src, n, out, 0, 0, 0x80650016);
+    MEM_W8(src + 80, 3);
+    MEM_W8(src + 72, 194);
+    JPEG(rgb, src, n, out, 0, 0, 0x80650004);
+    MEM_W8(src + 72, 192);
+    MEM_W8(src + 75, 12);
+    JPEG(rgb, src, n, out, 0, 0, 0x80650004);
+    MEM_W8(src + 75, 8);
+    MEM_W8(src + 95, 2);
+    JPEG(rgb, src, n, out, 0, 0, 0x80650004);
+    expect(MEM_R32(out) == 0xcccccccc, "jpeg: no output on bad input");
+
+    /* A frame header of 65535 by 65535: its planes fit no buffer, so the planar calls refuse it too,
+     * although they know no created frame. The code is runtime policy, no recording has such a file. */
+    sr_guest_copy_out(src, jpg, n);
+    MEM_W32(src + 76, 0xffffffff);
+    MEM_W32(planes, 0xcccccccc);
+    JPEG(yuv, src, n, planes, 0x7fffffff, 0, bounds);
+    JPEG(yuvs, src, n, planes, 0x7fffffff, 0, bounds);
+    JPEG(rgb, src, n, out, 0, 0, bounds);
+    expect(MEM_R32(planes) == 0xcccccccc && MEM_R32(out) == 0xcccccccc, "jpeg: no output of a picture too large");
+
+    /* Add AC code 10 for category four. First Y block has F(1,0) = 64. */
+    uint8_t ac[sizeof(jpg) + 2];
+    memcpy(ac, jpg, 131);
+    ac[93] = 40;
+    ac[115] = 1;
+    ac[131] = 4;
+    memcpy(ac + 132, jpg + 131, 14);
+    memcpy(ac + 146, (uint8_t[]){0x50,2,0x7e,0xa0,0x3f,255,217}, 7);
+    sr_guest_copy_out(src, ac, sizeof(ac));
+    JPEG(yuv, src, sizeof(ac), planes, 384, 0, size);
+    expect(MEM_R8(planes) == 139 && MEM_R8(planes + 7) == 117 && MEM_R8(planes + 8) == 128,
+           "jpeg: horizontal AC stays in the top left block");
+
+    /* Restart after one MCU. The second MCU starts with fresh DC predictors. */
+    uint8_t pair[sizeof(jpg) + 12];
+    memcpy(pair, jpg, 131);
+    pair[79] = 32;
+    memcpy(pair + 131, (uint8_t[]){255,221,0,4,0,1}, 6);
+    memcpy(pair + 137, jpg + 131, 18);
+    pair[155] = 255;
+    pair[156] = 208;
+    memcpy(pair + 157, jpg + 145, 6);
+    sr_guest_copy_out(src, pair, sizeof(pair));
+    JPEG(yuvs, src, sizeof(pair), planes, 768, 0, 0x00200010);
+    expect(MEM_R8(planes + 520) == 64 && MEM_R8(planes + 648) == 192, "jpeg: RST0 resets DC");
+    MEM_W8(src + 156, 209);
+    JPEG(yuv, src, sizeof(pair), planes, 768, 0, 0x80650004);
+    sr_guest_copy_out(src, jpg, n);
+    JPEG(yuv, src, n, planes, 384, 0, size);
+
+    JPEG(csc, 0, planes, size, 16, 0x20202, 0x80650051);
+    JPEG(csc, out, 0, size, 16, 0x20202, 0x80650051);
+    JPEG(csc, out, planes, size, 16, 0x10101, 0x80650013);
+    JPEG(csc, out, planes, size, 16, 0x20102, 0x80650013);
+    JPEG(csc, out, planes, size, 16, 0x20303, 0x80650013);
+    JPEG(csc, out, planes, size, 16, 0x20404, 0x80650013);
+    JPEG(csc, out, planes, size, 16, 0xfffa0202, 0x80650013);
+    JPEG(csc, out, planes, 0x80000, 8, 0x20202, -1);
+    JPEG(mj, 0, planes, size, 16, 0, 0x80000103);
+    JPEG(mj, out, planes, 721 << 16 | 1, 16, 0, bounds);
+    JPEG(mj, out, planes, 8 << 16 | 481, 8, 0, bounds);
+    JPEG(mj, out, planes, size, 1025, 0, bounds);
+    JPEG(mj, out, planes, size, 16, 0, 0);
+    expect(MEM_R32(out) == pixel, "jpeg: MJpegCsc uses 2x2 chroma");
+    JPEG(mj, out, 0, size, 16, 0, 0);
+    expect(MEM_R32(out) == 0x00008600, "jpeg: MJpegCsc null input");
+    MEM_W8(planes, 255);
+    MEM_W8(planes + 256, 0);
+    MEM_W8(planes + 320, 128);
+    JPEG(csc, out, planes, size, 16, 0xfff20202, 0);
+    expect(MEM_R32(out) == 0x001cffff, "jpeg: Csc zero Cb");
+    JPEG(mj, out, planes, size, 16, 0, 0);
+    expect(MEM_R32(out) == 0x001effff, "jpeg: MJpegCsc zero Cb");
+    JPEG(0xa06a75c4, out, planes, size, 16, 0, 0);
+    expect(MEM_R16(out) == 0x1fff, "jpeg: ColorOption RGB565");
+    JPEG(0xa06a75c4, out, planes, size, 16, 3, 0);
+    expect(MEM_R32(out) == 0x001effff, "jpeg: ColorOption RGB8888");
+    JPEG(csc, end, planes, size, 16, 0x20202, 0x80000023);
+    JPEG(csc, out, end, size, 16, 0x20202, 0x80000023);
+    JPEG(csc, out, planes, size, 0x7fffffff, 0x20202, 0x80000023);
+    uint32_t stops = sr_hle_test_unmodelled_stops();
+    JPEG(0xa06a75c4, out, planes, size, 16, 4, 0x80020002);
+    JPEG(0x0425b986, 0, 0, 0, 0, 0, 0x80020002);
+    JPEG(0x9b36444c, 0, 0, 0, 0, 0, 0x80020002);
+    expect(sr_hle_test_unmodelled_stops() == stops + 3, "jpeg: unknown calls stop");
+    JPEG(finish, 0, 0, 0, 0, 0, 0);
+    expect(!sr_jpeg_initialized(), "jpeg: Finish releases the save restriction");
+    JPEG(finish, 0, 0, 0, 0, 0, state);
+    JPEG(mj, out, planes, size, 16, 0, 0x80000001);
+    sr_guest_copy_out(src, jpg, n);
+    JPEG(rgb, src, n, out, 0, 0, 0x80000001);
+
+    /* decode.expected and decodes.expected: a new Create replaces both limits.
+     * One pixel short in either direction must leave the output alone. */
+    JPEG(init, 0, 0, 0, 0, 0, 0);
+    MEM_W32(out, 0xcccccccc);
+    JPEG(create, 15, 16, 0, 0, 0, 0);
+    JPEG(rgb, src, n, out, 0, 0, bounds);
+    JPEG(rgbs, src, n, out, 0, 0, bounds);
+    JPEG(del, 0, 0, 0, 0, 0, 0);
+    JPEG(create, 16, 15, 0, 0, 0, 0);
+    JPEG(rgb, src, n, out, 0, 0, bounds);
+    JPEG(rgbs, src, n, out, 0, 0, bounds);
+    expect(MEM_R32(out) == 0xcccccccc, "jpeg: no write past the frame limits");
+    JPEG(del, 0, 0, 0, 0, 0, 0);
+    JPEG(create, 16, 16, 0, 0, 0, 0);
+    MEM_W32(out + 64, 0xcccccccc);
+    JPEG(rgbs, src, n, out, 0, 0, size);
+    expect(MEM_R32(out + 64) == pixel, "jpeg: second Create replaces the pitch");
+
+    /* init.cpp loads AVCODEC through both APIs. Clearing the old program's
+     * library on unload and LoadExec is runtime policy. */
+    JPEG(NID_SCE_UTILITY_UNLOAD_MODULE, 0x300, 0, 0, 0, 0, SCE_ERROR_MODULE_NOT_LOADED);
+    JPEG(NID_SCE_UTILITY_LOAD_MODULE, 0x301, 0, 0, 0, 0, 0);
+    JPEG(NID_SCE_UTILITY_UNLOAD_MODULE, 0x301, 0, 0, 0, 0, 0);
+    JPEG(rgb, src, n, out, 0, 0, size);
+    JPEG(NID_SCE_UTILITY_LOAD_MODULE, 0x300, 0, 0, 0, 0, 0);
+    JPEG(NID_SCE_UTILITY_UNLOAD_AV_MODULE, 0, 0, 0, 0, 0, 0);
+    expect(!sr_jpeg_initialized(), "jpeg: unload releases the save restriction");
+    JPEG(NID_SCE_UTILITY_LOAD_AV_MODULE, 0, 0, 0, 0, 0, 0);
+    JPEG(rgb, src, n, out, 0, 0, bounds);
+    JPEG(del, 0, 0, 0, 0, 0, state);
+    JPEG(init, 0, 0, 0, 0, 0, 0);
+    JPEG(create, 16, 16, 0, 0, 0, 0);
+    JPEG(NID_SCE_UTILITY_UNLOAD_MODULE, 0x300, 0, 0, 0, 0, 0);
+    JPEG(rgb, src, n, out, 0, 0, bounds);
+    JPEG(init, 0, 0, 0, 0, 0, 0);
+    JPEG(create, 16, 16, 0, 0, 0, 0);
+    sr_hle_loadexec_reset_guest_state();
+    expect(!sr_jpeg_initialized(), "jpeg: LoadExec releases the save restriction");
+    sr_guest_copy_out(src, jpg, n);
+    JPEG(rgb, src, n, out, 0, 0, bounds);
+    JPEG(del, 0, 0, 0, 0, 0, state);
+    JPEG(init, 0, 0, 0, 0, 0, 0);
+    JPEG(finish, 0, 0, 0, 0, 0, 0);
+#undef JPEG
+}
+
 static uint32_t mp3t_call(uint32_t nid, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) {
     CpuState cpu;
     memset(&cpu, 0, sizeof(cpu));
@@ -112544,6 +112780,7 @@ static int hle_selftest_main(int argc, char **argv) {
     test_atrac_stream_ring_wrap();
     test_atrac_reset_refill_stream();
     test_td24c_atrac_info_batch();
+    test_jpeg();
     test_mp3_stream_lifecycle();
     test_mp3_loop_and_mono();
     test_mp3_error_paths();

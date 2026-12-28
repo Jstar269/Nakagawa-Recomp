@@ -37,7 +37,7 @@ does not make this file stale. `--details` prints them to stdout.
 ## Summary
 
 - helpers: **654** (declared in `recomp.h`: 565)
-- reach class: emitter-reached 114, production-runtime-only 499, selftest-only 0, address-only 6, none 35
+- reach class: emitter-reached 114, production-runtime-only 500, selftest-only 0, address-only 6, none 34
 - provenance class of the home definition: declared-only 2, project_authored_attested 99, upstream_derived 553
 
 ## Helpers
@@ -401,7 +401,7 @@ does not make this file stale. `--details` prints them to stdout.
 | `sr_guest_memmove` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_guest_rect_geometry` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_guest_rect_readable` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
-| `sr_guest_rect_writable` | `rt/recomp.h` | yes | none | `rt/recomp.h`: upstream_derived |
+| `sr_guest_rect_writable` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_guest_span_hits_swizzled_vram_mirror` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_guest_span_physical_hull` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |
 | `sr_guest_span_prefix` | `rt/recomp.h` | yes | production-runtime-only | `rt/recomp.h`: upstream_derived |

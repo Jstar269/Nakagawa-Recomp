@@ -166,6 +166,36 @@ HANDLER_METADATA: dict[str, HandlerMetadata] = {
         ],
         "limitation": "PSP-KERNEL-MISC-001 measures by-value 1234567890 us with valid outputs: it returns 0 and writes seconds 1234 and remaining microseconds 567890. PSP-3000 measured, case sysclock-null: one NULL output returns 0 and writes the other. With NULL seconds the microseconds output receives the clock's low 32 bits, measured in boot 292 at 2^32, 0x8000000000000001 and all-ones us; the split at 2^32, 0x8000000000000001 and all-ones us. Other clocks are PPSSPP-derived, not PSP-measured. The Wide both-NULL case was not run after the pointer form hung the PSP. Both outputs NULL stops the run by name. Unwritable outputs are refused by runtime policy. Ordered alias writes are runtime policy.",
     },
+    **{
+        "h_Jpeg" + name + "MJpeg": {
+            "status": "complete",
+            "evidence": [
+                f"pspautotests 59f23c04 tests/jpeg/{name.lower()}.expected",
+                "tests/native/hle_thread_selftest.c:test_jpeg",
+            ],
+        }
+        for name in ("Init", "Finish", "Create", "Delete")
+    },
+    "h_JpegDecode": {
+        "status": "partial",
+        "evidence": [
+            "pspautotests 59f23c04 tests/jpeg getoutputinfo, decode, decodes, decodeycbcr and decodeycbcrs",
+            "ITU-T T.81 Annexes A, B, C and F",
+        ],
+        "limitation": "One interleaved 8-bit baseline 4:2:0 scan with tables. Odd edges, damaged streams and exact RGB rounding are unmeasured. Null YCbCr output does not reproduce stray writes.",
+    },
+    "h_JpegCsc": {
+        "status": "partial",
+        "evidence": [
+            "pspautotests 59f23c04 tests/jpeg csc.expected and mjpegcsc.expected",
+            "xerpi, sceJpegMJpegCscWithColorOption, https://pastebin.com/u846zvbK (signature and formats)",
+        ],
+        "limitation": "Planar full-range conversion. MJpeg edge writes and rounding are approximate. ColorOption formats 0 through 3 are unmeasured. Other options stop by name.",
+    },
+    "h_JpegUnknown": {
+        "status": "controlled_unsupported",
+        "description": "DecompressAllImage and 9B36444C stop by name. Neither has a recorded contract.",
+    },
     # sceMp3 low-level pair (#2640): the second tier of AGENTS.md section 7.
     "h_Mp3LowLevelInit": {
         "status": "partial",
@@ -6407,6 +6437,7 @@ SUBSYSTEM_BY_PREFIX = {
     # --- file I/O ---
     "sceIo": "io",
     # --- video and stream demux ---
+    "sceJpeg": "mpeg",
     "sceMpeg": "mpeg",
     "scePsmf": "mpeg",
     "sceMp4": "mpeg",

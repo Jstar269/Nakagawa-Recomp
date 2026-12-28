@@ -46,15 +46,15 @@ names #341 on every entry and only shrinks: reviewing a handler retires its entr
 <!-- BEGIN GENERATED HLE STATUS CENSUS -->
 ### HLE Semantic Status Census
 
-Registered NIDs: **832** (dedicated **798**, fake_success **2**, controlled_unsupported **32**).
-Semantic handler census: **772** handlers across **33** API families, covering **802** handler-associated NID registrations.
+Registered NIDs: **846** (dedicated **810**, fake_success **2**, controlled_unsupported **34**).
+Semantic handler census: **779** handlers across **34** API families, covering **816** handler-associated NID registrations.
 
 | Semantic Status | Handlers | NID Registrations |
 | :--- | :---: | :---: |
-| `complete` | 14 | 25 |
-| `partial` | 732 | 749 |
+| `complete` | 18 | 29 |
+| `partial` | 734 | 757 |
 | `compatibility` | 1 | 1 |
-| `controlled_unsupported` | 3 | 4 |
+| `controlled_unsupported` | 4 | 6 |
 | `unreviewed` | 22 | 23 |
 
 | API Family | Complete | Partial | Compatibility | Controlled Unsupported | Unreviewed | Total Handlers | NID Registrations |
@@ -73,6 +73,7 @@ Semantic handler census: **772** handlers across **33** API families, covering *
 | `sceHttps` | 0 | 5 | 0 | 0 | 0 | 5 | 5 |
 | `sceImpose` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
 | `sceIo` | 2 | 32 | 0 | 0 | 0 | 34 | 34 |
+| `sceJpeg` | 4 | 2 | 0 | 1 | 0 | 7 | 14 |
 | `sceKernel` | 3 | 199 | 0 | 0 | 6 | 208 | 228 |
 | `sceMp3` | 0 | 22 | 0 | 0 | 0 | 22 | 22 |
 | `sceMp4` | 0 | 2 | 0 | 0 | 0 | 2 | 2 |
@@ -92,7 +93,7 @@ Semantic handler census: **772** handlers across **33** API families, covering *
 | `sceVaudio` | 0 | 3 | 0 | 0 | 0 | 3 | 3 |
 | `sceVideocodec` | 0 | 10 | 0 | 0 | 0 | 10 | 10 |
 | `sceWlan` | 0 | 2 | 0 | 0 | 0 | 2 | 3 |
-| **Total** | **14** | **732** | **1** | **3** | **22** | **772** | **802** |
+| **Total** | **18** | **734** | **1** | **4** | **22** | **779** | **816** |
 
 #### Complete Handlers (Evidence-Backed)
 
@@ -120,6 +121,18 @@ Semantic handler census: **772** handlers across **33** API families, covering *
 - **`h_IoRemove`** (`sceIo`): `sceIoRemove` (0xf27a9c51)
   - Evidence: tests/native/hle_thread_selftest.c:test_ms0_unified_namespace
   - Evidence: src/rt/hle_io.c:h_IoRemove
+- **`h_JpegCreateMJpeg`** (`sceJpeg`): `sceJpegCreateMJpeg` (0x9d47469c)
+  - Evidence: pspautotests 59f23c04 tests/jpeg/create.expected
+  - Evidence: tests/native/hle_thread_selftest.c:test_jpeg
+- **`h_JpegDeleteMJpeg`** (`sceJpeg`): `sceJpegDeleteMJpeg` (0x48b602b7)
+  - Evidence: pspautotests 59f23c04 tests/jpeg/delete.expected
+  - Evidence: tests/native/hle_thread_selftest.c:test_jpeg
+- **`h_JpegFinishMJpeg`** (`sceJpeg`): `sceJpegFinishMJpeg` (0x7d2f3d7f)
+  - Evidence: pspautotests 59f23c04 tests/jpeg/finish.expected
+  - Evidence: tests/native/hle_thread_selftest.c:test_jpeg
+- **`h_JpegInitMJpeg`** (`sceJpeg`): `sceJpegInitMJpeg` (0xac9e70e6)
+  - Evidence: pspautotests 59f23c04 tests/jpeg/init.expected
+  - Evidence: tests/native/hle_thread_selftest.c:test_jpeg
 - **`h_CpuIsIntrEnable`** (`sceKernel`): `sceKernelIsCpuIntrEnable` (0xb55249d2)
   - Evidence: tests/native/hle_thread_selftest.c:test_interrupt_nid_semantics
 - **`h_Memset`** (`sceKernel`): `memset` (0x10f3bb61), `sceKernelMemset` (0xa089eca4)
@@ -1060,6 +1073,14 @@ Semantic handler census: **772** handlers across **33** API families, covering *
   - Evidence: docs/HARDWARE_ORACLE.md (PSP-HLE-IO-OPEN-001: io-write-async-fat)
   - Evidence: tests/native/hle_thread_selftest.c:test_io_async_and_path_imports
   - Evidence: tests/native/hle_thread_selftest.c:test_io_memory_stick_cells_through_syscall
+- **`h_JpegCsc`** (`sceJpeg`): `sceJpegMJpegCsc` (0x04b5ae02), `sceJpegCsc` (0x67f0ed84), `sceJpegMJpegCscWithColorOption` (0xa06a75c4)
+  - Limitation: Planar full-range conversion. MJpeg edge writes and rounding are approximate. ColorOption formats 0 through 3 are unmeasured. Other options stop by name.
+  - Evidence: pspautotests 59f23c04 tests/jpeg csc.expected and mjpegcsc.expected
+  - Evidence: xerpi, sceJpegMJpegCscWithColorOption, https://pastebin.com/u846zvbK (signature and formats)
+- **`h_JpegDecode`** (`sceJpeg`): `sceJpegDecodeMJpeg` (0x04b93cef), `sceJpegDecodeMJpegYCbCrSuccessively` (0x227662d7), `sceJpegDecodeMJpegSuccessively` (0x64b6f978), `sceJpegGetOutputInfo` (0x8f2bb012), `sceJpegDecodeMJpegYCbCr` (0x91eed83c)
+  - Limitation: One interleaved 8-bit baseline 4:2:0 scan with tables. Odd edges, damaged streams and exact RGB rounding are unmeasured. Null YCbCr output does not reproduce stray writes.
+  - Evidence: pspautotests 59f23c04 tests/jpeg getoutputinfo, decode, decodes, decodeycbcr and decodeycbcrs
+  - Evidence: ITU-T T.81 Annexes A, B, C and F
 - **`h_AllocMemoryBlock`** (`sceKernel`): `sceKernelAllocMemoryBlock` (0xfe707fdf)
   - Limitation: types 0 (Low, the partition's bump and free-list path) and 1 (High, from the top of the arena thread stacks share, 0x100 granularity) allocate, and the type, size, option-size and NULL-name codes are pspautotests-recorded; in a partition based below the runtime stacks a High block lies above the bump region, so the free sizes, which measure that region, do not count it (#2640); the code for an unmapped name or option pointer is uOFW's 0x800200D3, not measured; memory-block UIDs are separate from partition-block UIDs here, while the PSP shares them (memblock.expected Partition usage); the runtime records at most 4096 live blocks, and a request past that stops by name because how many blocks a PSP allows is not measured (#4614)
   - Evidence: tests/native/hle_thread_selftest.c:test_kernel_import_sweep_memory_blocks_and_sdk_alias
@@ -3389,6 +3410,7 @@ Semantic handler census: **772** handlers across **33** API families, covering *
 
 #### Controlled Unsupported Dedicated Handlers
 
+- **`h_JpegUnknown`** (`sceJpeg`): `sceJpegDecompressAllImage` (0x0425b986), `sceJpeg_9B36444C` (0x9b36444c)
 - **`h_MpegGetPcmAu`** (`sceMpeg`): `sceMpegGetPcmAu` (0x8c1e027d)
 - **`h_MpegGetUserdataAu`** (`sceMpeg`): `sceMpegGetUserdataAu` (0x01977054)
 - **`h_SasUnsupportedVoice`** (`sceSas`): `__sceSasSetTrianglarWave` (0xa232cbe6), `__sceSasSetSteepWave` (0xd5ebbbcd)

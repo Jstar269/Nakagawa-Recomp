@@ -1782,6 +1782,7 @@ void hle_register_devkit_version_handler(void);
 void hle_register_ctrl_sampling_handlers(void);
 void hle_register_gpi_gpo_handlers(void);
 void hle_register_std_handle_handlers(void);
+void hle_jpeg_guest_reset(void);
 void hle_register_mpeg_shared_handlers(void);
 void hle_mp4_guest_reset(void);
 #ifdef SR_HLE_THREAD_SELFTEST

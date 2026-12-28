@@ -1038,6 +1038,10 @@ static void test_checkpoint_stream(void) {
 #define RR_SCRATCH (DATA_BASE + 0x3000u)
 #define RR_PERTURB (DATA_BASE + 0x2000u)
 
+/* Stand in for the HLE library in the replay child. */
+static int g_jpeg_open;
+int sr_jpeg_initialized(void) { return g_jpeg_open; }
+
 static unsigned g_live_polls, g_live_abandons, g_live_request, g_live_request_polls;
 
 typedef struct {
@@ -1086,6 +1090,7 @@ static int parse_child_options(const char *arg) {
         else if (strncmp(opt, "quit=", 5) == 0) g_child.quit = atoi(opt + 5);
         else if (strncmp(opt, "filemax=", 8) == 0) g_child.file_max = (unsigned)atoi(opt + 8);
         else if (strncmp(opt, "fulldisk=", 9) == 0) g_child.full_disk = atoi(opt + 9);
+        else if (strcmp(opt, "jpeg") == 0) g_jpeg_open = 1;
         else if (strcmp(opt, "extra") == 0) g_child.osk_extra = 1;
         else if (strcmp(opt, "osk-unavailable") == 0) g_child.osk_unavailable = 1;
         else if (strncmp(opt, "pad=", 4) == 0) g_child.pad_seed = (unsigned)atoi(opt + 4);
@@ -2474,6 +2479,18 @@ static void test_save_load(void) {
         free(log);
         (void)remove(SS_FILE);
     }
+
+    /* The replay checkpoint cannot verify an open JPEG library. */
+    rr_env("", "");
+    set_env("SR_SAVESTATE_DIR", SS_DIR);
+    set_env("SR_SAVESTATE_AT", "12");
+    rr_opt("jpeg");
+    log = rr_run(&st);
+    final_state(log, got, sizeof got);
+    CHECK(st == 0 && strstr(log, "SAVESTATE_REFUSED reason=not-quiet frame=12 detail=sceJpeg is open") != NULL &&
+              strstr(log, "SAVESTATE_SAVED") == NULL && strcmp(got, want) == 0,
+          "save with sceJpeg open: exit %d: %.400s", st, log);
+    free(log);
 
     /* A folder that is not there: io-error, named, and the run goes on. */
     rr_env("", "");

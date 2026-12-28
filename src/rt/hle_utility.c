@@ -235,6 +235,7 @@ static uint32_t utility_module_unload(const char *api, uint32_t module, int av_a
     if (module == PSP_AV_MODULE_ATRAC3PLUS) reset_atrac_slots();
     if (module == PSP_AV_MODULE_SASCORE) hle_sas_guest_reset();
     hle_net_module_unloaded(module);
+    if (module == PSP_AV_MODULE_AVCODEC) hle_jpeg_guest_reset();
     fprintf(stderr, "%s: recognized %s (utility module state unloaded)\n", api,
             s_utility_modules[index].name);
     fflush(stderr);
@@ -1982,6 +1983,7 @@ void sr_hle_loadexec_reset_guest_state(void) {
     hle_audio_guest_reset();
     hle_mp3_guest_reset();            /* sceMp3 handles, their decoders and the resource flag */
     hle_sas_guest_reset();
+    hle_jpeg_guest_reset();
     hle_videocodec_guest_reset();     /* sceVideocodec, sceAudiocodec and the ME RAM model */
     hle_mp4_guest_reset();            /* sceMp4 lifecycle state */
 
