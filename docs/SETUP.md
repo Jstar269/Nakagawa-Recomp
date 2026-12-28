@@ -315,8 +315,9 @@ folder. The `saves` folder holds:
 | In `saves/` | What it is |
 | --- | --- |
 | `Memory Stick/` | the shared stick; its `PSP/SAVEDATA` holds saves for games using this stick |
-| `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.4. The first shared-stick copy leaves these originals intact. An older player can still read and write them; changes do not sync between these folders and the shared stick. When an older player saves into one after the copy, Nakagawa says so when it starts and marks the game in the library, with the date of that save, and the game's **Saves** page offers **Bring in** ([#4585](https://github.com/Jstar269/nakagawa-recomp/issues/4585)) |
-| `Kept copies/` | a save Nakagawa set aside rather than overwrite: the other copy when two old folders held different versions of one save, and a save that a restore, **Add a save** or **Bring in** replaced or did not make active |
+| `<DISC_ID>/` and the other per-game folders | the Memory Stick of each game in v0.0.1 to v0.0.4. The first shared-stick copy leaves these originals intact. An older player can still read and write them; changes do not sync between these folders and the shared stick. When an older player saves into one after the copy, or makes a new one for a game it had not played before, Nakagawa says so when it starts and marks the game in the library, with the date of that save, and the game's **Saves** page offers **Bring in** ([#4585](https://github.com/Jstar269/nakagawa-recomp/issues/4585)) |
+| `Kept copies/` | a save Nakagawa set aside rather than overwrite: the other copy when two old folders held different versions of one save, a file whose name is a folder in another old folder, and a save that a restore, **Add a save** or **Bring in** replaced or did not make active, or that you set aside |
+| `.<DISC_ID>-remove-<date>`, which your file manager may hide | what is left of a game's saves when a removal with them stopped or couldn't finish: all of them, or only a part when the deletion had begun. The backup made before the removal has them all, unless you chose to delete without one (from an unpacked disc copy they are in `data/games/.<DISC_ID>-memstick-remove-<date>` instead) |
 | `nakagawa-saves.json` | the layout record: whether the stick is in place, and what happened to each old folder |
 | `.nakagawa-migration/`, `.nakagawa-claims/`, `.nakagawa-stick.lock`, `.nakagawa-stick.owner` | Nakagawa's own bookkeeping: the first move's plan and progress, which saves each game made, and the lock below |
 
@@ -326,10 +327,23 @@ runs out, a game that saves gets the PSP's "no free space" error and shows its o
 longer need from the folder, or free up space on the drive, then save again. A game sees at most 2 GB, because
 some games misread a larger stick as full, so the free space a game shows can be less than there really is.
 
+**A save the game can't use.** A stop in the middle of a save, or files changed by another program, can leave a save
+that Nakagawa can't recover. The game then can't load or save it. Nakagawa keeps every file, and says so in the game
+and again in the library after you quit. The game's **Saves** page then offers **Set this save
+aside** for that save until you close Nakagawa or play the game again without the problem. It moves the save's whole
+folder, unchanged, to `Kept copies/<DISC_ID>-aside-<date>/PSP/SAVEDATA/`, so the game can make a new save. For a game
+that still uses its own folder, as on Android, `<DISC_ID>-aside-<date>` is beside that folder. Nothing is deleted.
+A save that another game uses too can't be set aside. An encrypted save, or one whose `PARAM.SFO` can't be read, is
+also left unchanged, but only a message in the game says so: the library and the **Saves** page don't show it.
+
 **One game at a time.** A game holds the stick while it runs. Starting another game, from this or
 another copy of Nakagawa that uses the same data folder, stops with `STICK_IN_USE` and names the game
 that is running when it can: close it, then start the other. While a game holds the stick, the Saves page does not
-change it either.
+change it either. A stopped game holds the stick until its program has really ended.
+
+**Copying your saves to another computer.** Copy the whole `saves` folder, not only `Memory Stick`. When
+`nakagawa-saves.json` is missing beside it, no game starts and the Saves page changes nothing: both name the
+folder the file belongs in.
 
 **The first start copies your saves.** The first time a built game starts, Nakagawa copies the saves
 from the old per-game folders onto the shared stick before the game starts. The start screen shows
@@ -338,10 +352,14 @@ after the save being copied and goes back to the library; the next start carries
 and so does the next start after a crash. The old folders are only read, and they stay your saves
 until the copy finishes, so when one changed in between (an older player saved into it, say), the
 next start sets the unfinished copy aside in `saves/.nakagawa-migration/set-aside-<date>` and copies
-the saves again from the old folders as they are now (`MIGRATION_RESTARTED` in the log). When the
+the saves again from the old folders as they are now (`MIGRATION_RESTARTED` in the log). A folder
+that can't be read stops that start, but what is already copied stays. A file that isn't part of the
+copy, such as a file manager's `desktop.ini`, goes to a `set-aside-<date>` folder too, and the copy
+goes on. When the
 move finishes, the game starts, and from then on each game's Saves page works on its saves on the
 shared stick. When two old folders held different versions of one save, the library says once which
 copy is on the stick and where the other is kept, and the game's Saves page lists its kept copies.
+Two old folders with the same version share one kept copy, which each game's Saves page lists.
 
 **Start without these saves.** If the first copy stops because old folders cannot be read or have changed,
 the game does not start. If Nakagawa knows which folders to skip, it lists them or shows a count.
@@ -425,8 +443,8 @@ program, holds nothing you create, so installing and removing it never touches y
 `data` folder beside `nakagawa_player.exe`, so deleting the program folder deletes them. Copy that `data` folder
 somewhere safe before you delete or replace a portable copy.
 
-**Install.** Unpack `nakagawa-recomp-<version>-windows-x64.zip` into a folder of your choice (a read-only folder
-works) and start `bin\nakagawa_player.exe`. On the first start the player asks for a nickname (**Skip** keeps
+**Install.** Unpack `nakagawa-recomp-<version>-windows-x64.zip` into a folder of your choice (a folder you can't
+write to works too: games are built in your data folder) and start `bin\nakagawa_player.exe`. On the first start the player asks for a nickname (**Skip** keeps
 **Player**) and whether to tell you when a newer version is out ([Network use](#network-use)), then opens the
 library; [`FIRST_GAME.md`](FIRST_GAME.md) goes on from there with a demo and your first game. For a Start-menu or Desktop entry, right-click the executable and
 choose **Pin to Start**, or send a shortcut to the Desktop. From a source checkout,
@@ -493,8 +511,9 @@ Showing files on the Saves page is not enough.
   program folder if you still want to remove it. Per-user data and shortcuts outside it stay in place.
 - A folder made by `tools/stage_install.py --dest`: run
   `python tools/stage_install.py --uninstall --dest "<folder>"` (add `--dry-run` to see the list first). It removes
-  managed entries such as `bin\`, `source\` and eligible shortcuts and desktop entries from the install
-  record. Move files you added inside managed directories before uninstalling. In a regular `bin` directory
+  managed entries such as `bin\`, `source\`, and the shortcuts and desktop entries from the install
+  record that still start this copy. One that starts another copy, or that it cannot read, stays and is listed
+  under `skipped_integration`. Move files you added inside managed directories before uninstalling. In a regular `bin` directory
   the uninstaller keeps `data` and `portable.txt`, each also without the other. It also keeps entries with those
   names in a regular `bin.old` directory left by an interrupted update. On Windows the names are matched
   without regard to letter case. On Linux the names must match exactly. The install marker stays when any
@@ -509,7 +528,7 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 | --- | --- | --- |
 | `data/` | the library, built games and their build cache, expanded or converted discs and decrypted files (`discs\<DISC_ID>`, `titles\<DISC_ID>`), imported fonts, downloaded build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside instead of deleting them. |
 | `cache/` | the platform cache folder | Close the player and delete the folder |
-| `saves/` | the shared `Memory Stick`, the older per-game folders, `Kept copies` and the layout record ([what each is](#your-saves-the-shared-memory-stick)) | **Remove from library** keeps a game's saves unless you tick them; then it backs them up first and deletes only the game's own saves on the shared stick. Otherwise delete the folder by hand |
+| `saves/` | the shared `Memory Stick`, the older per-game folders, `Kept copies` and the layout record ([what each is](#your-saves-the-shared-memory-stick)) | **Remove from library** keeps a game's saves unless you tick them; then it backs them up first and deletes only the game's own saves on the shared stick. If they can't be backed up, it asks before deleting them. Otherwise delete the folder by hand |
 | `config/` | `settings.json` | **Factory reset**, or delete the folder |
 | `logs/` | the player's, the games' and the builds' logs, in one folder | **Settings** opens it; delete what you like |
 
@@ -595,7 +614,8 @@ distributions have not been tried, so their package names are not listed here.
 You do not need SDL3 from your distribution: when the system has none, the build uses the archive's own. When
 something is missing, BUILD GAME stops before it starts and names it (`BUILD_TOOLCHAIN_MISSING` for the compiler,
 Make or Python; `BUILD_LIBRARIES_MISSING` for Vulkan or SDL3, whose Fedora package is
-`SDL3-devel`). Build tools are downloaded only on Windows; on Linux the build uses the ones your system has. On a
+`SDL3-devel`). When it can't check for Vulkan, the build log says why (`BUILD_LIBRARIES_UNCHECKED`) and the build
+goes on. Build tools are downloaded only on Windows; on Linux the build uses the ones your system has. On a
 system where the usual package install does not work, such as the Steam Deck's, see
 [Build games on a read-only system](#build-games-on-a-read-only-system).
 
@@ -615,8 +635,8 @@ system where the usual package install does not work, such as the Steam Deck's, 
    install folder with a percent sign (GNOME does not start such an entry), a line break or another control
    character other than a tab (an entry cannot hold one), and a symbolic link on the way to the entry or the icon
    ([#4348](https://github.com/Jstar269/nakagawa-recomp/issues/4348) tracks a gap in that link check). It does not
-   replace an entry that has no `TryExec` line, which it did not write, or the entry of another copy whose player is
-   still there. If you move the folder, run it again.
+   replace a menu entry of your own with that file name, or the entry of another copy whose player is
+   still there; it names the file that is in the way. If you move the folder, run it again.
 
 **Where things live.** Your settings, data and saves are in `~/.local/share/Nakagawa` (or
 `$XDG_DATA_HOME/Nakagawa`), the cache in `~/.cache/nakagawa-recomp` and the logs in
@@ -799,7 +819,9 @@ its pinned release commit, as [`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md) sho
 the CMake Linux build there, are what need CMake and Ninja; the showcase route itself runs neither. CI
 verifies the PSPDEV archive against [`pspdev.lock.json`](../assets/upstream/pspdev.lock.json).
 
-Run the showcase from the repository root:
+Run the showcase from the repository root, in the Python environment that
+[`LINUX_DEVELOPMENT.md`](LINUX_DEVELOPMENT.md#prerequisites) sets up. Outside it, add `PYTHON=python3.15`: Make runs
+`python`, a command that Ubuntu 24.04 does not have.
 
 ```bash
 make CC=gcc showcase-linux   # needs PSPDEV at /usr/local/pspdev, as above
@@ -1199,12 +1221,16 @@ nk_decrypt psar-fonts --iso game.iso
 ```
 
 Both commands accept `--user-data-root DIR`. The importer reads the updater's own version and file
-descriptions. It accepts only PSAR revisions 2 and 3 with direct file paths, a declared version in the
-early direct-path range and self-contained blocks. It refuses short names, archives without a declared version and blocks
-that need bytes from the next record. It reads updaters up to version 3.52 for now. A later disc often
-carries a newer updater, which is refused with its version (`PSAR_FONT_VERSION`): try a disc with
-version 3.52 or older. Reading newer updaters is [#5341](https://github.com/Jstar269/nakagawa-recomp/issues/5341).
-Only synthetic archives have been tested. No real updater is confirmed.
+descriptions. It accepts only PSAR revisions 2 and 3 with a declared version and self-contained blocks, and
+reads updaters up to version 6.61 ([#5341](https://github.com/Jstar269/nakagawa-recomp/issues/5341)). It refuses
+a newer one with its version (`PSAR_FONT_VERSION`). Old updaters, up to about 3.52, give each file's path. Newer ones
+number their files and name them in encrypted file lists: `com:00000` and `01g:00000`, or `00001` in the last form.
+The importer opens only those lists, one per group, and then only the files a list names as one of the fonts.
+Every PSP model gets the same fonts, so it never opens another model's list. A font that both groups have is
+taken once; if the two differ, the later one in the archive counts and the log says so. A list that needs a key Nakagawa
+does not carry stops the import with that key's tag (`PSAR_FONT_DECODE`). Please report the tag: it is not
+private. One real updater is confirmed: 6.20, from a game disc (UCUS98701). Others were tested only with synthetic
+archives.
 
 Only `flash0:/font/jpn0.pgf`, `kr0.pgf` and `ltn0.pgf` through `ltn15.pgf` in that same directory qualify.
 The importer skips other payloads, including the boot loader (IPL), without reading or decrypting them.
@@ -1309,7 +1335,7 @@ image (`chdman createcd`) stops as `DISC_IMAGE_CHD_CD_UNSUPPORTED`: make it agai
 read with the vendored libchdr ([`third_party/libchdr/`](../third_party/libchdr/PROVENANCE.md)); CSO and ZSO
 are read by the project's own code in `src/core/nk_disc_expand.c`. `python tools/nk_cli.py bringup` and
 `tools/nk_core/iso_inspect.py` take the same files and expand them through the same C code, with the
-`nk_disc_expand` tool that `tools/nk_core/disc_expand_tool.py` builds.
+`nk_disc_expand` tool that `tools/nk_core/disc_expand_tool.py` builds in `<user data>/cache/build-shared/tools/`.
 
 ### User title manifests (`<user data>/manifests`)
 
@@ -1322,7 +1348,13 @@ For titles requiring a title manifest overlay, place the manifest JSON files in:
 
 At startup, `nakagawa_player.exe` scans `<user data>/manifests` in filename order and loads up to eight valid overlays.
 The player matches the `.json` extension case-insensitively.
+When two files have the same title `id`, the later one replaces the earlier one, and both count toward the eight.
 The stderr report can truncate or omit diagnostics when its buffer fills.
+`python tools/nk_cli.py` follows the same order, limit and same-`id` rule for `inspect`, `prepare`, `bringup` and
+`launch`.
+
+`launch` plans from the `manifest.json` in the prepared game folder. Its `iso_path` must be the disc image's full
+path: a relative one is refused, not resolved. A key may appear only once.
 
 For non-experimental library entries, `python tools/nk_cli.py build-package` searches for `*.json` in
 `assets/titles` before `<user data>/manifests`, with no eight-overlay cap. Use lowercase `.json` so both tools
@@ -1359,7 +1391,7 @@ an entry under Apps & features. It makes no network call.
 - **One copy per shortcut name:** the installer and `tools/stage_install.py` write the same Start-menu shortcut, so
   Setup refuses to install while a shortcut of that name starts another copy (for example one made by
   `stage_install.py`), and `stage_install.py --shortcut`, `--start-menu-shortcut` and `--desktop-shortcut` refuse to
-  replace a shortcut that starts another existing copy (a shortcut whose program is gone is replaced). Uninstall or
+  replace a shortcut that starts another existing copy or that cannot be read (a shortcut whose program is gone is replaced). Uninstall or
   delete that copy and its shortcut first. The two also never share a folder: Setup refuses a folder
   `stage_install.py` set up, and `stage_install.py` refuses a folder with Setup's `unins000.exe`
   (`INSTALL_DESTINATION_INSTALLER_OWNED`).
@@ -1682,7 +1714,7 @@ python tools/nk_doctor.py --scope products `
 
 Doctor reports a missing, incomplete, or stale cache entry and names the changed key component when a current key is available. Cache cleanup protects entries used by installed package variants and retains at most one previous entry and AOT stage per disc.
 
-Builds also share compiled objects. The runtime compiles once for every game, an unchanged rebuild compiles nothing, and the system libraries a disc carries are compiled once for every game that carries the same library. These objects stay in `<user data>/cache/objects/` and `<user data>/cache/shared-libraries/` and are never uploaded or shared. Settings > BUILD TOOLS AND CACHE turns library sharing off and clears its folder. [`RUNTIME_PACKAGING_ARCHITECTURE.md`](RUNTIME_PACKAGING_ARCHITECTURE.md#shared-compiled-objects-1306) has the keys and limits.
+Builds also share compiled objects. The runtime compiles once for every game, an unchanged rebuild compiles nothing, and the system libraries a disc carries are compiled once for every game that carries the same library. These objects stay in `<user data>/cache/objects/` and `<user data>/cache/shared-libraries/` and are never uploaded or shared. Settings > BUILD TOOLS AND CACHE turns library sharing off and clears its folder. The project fonts every built game gets a copy of, the build's SDL3 lookup, and the small tools the Python commands build to decrypt or expand a disc are in `<user data>/cache/build-shared/`, so a game builds when the program's own folder can't be written. You can delete `build-shared` while no build runs; the next build makes it again. (Python keeps compiled copies of the tools in `__pycache__` folders beside them where it can write, and goes on without them where it can't.) [`RUNTIME_PACKAGING_ARCHITECTURE.md`](RUNTIME_PACKAGING_ARCHITECTURE.md#shared-compiled-objects-1306) has the keys and limits.
 
 The GPU renderer keeps a pipeline cache in `<user data>/cache/gegpu/`, one `gegpu-<vendor>-<device>.vkpc` file per graphics card ([#2149](https://github.com/Jstar269/nakagawa-recomp/issues/2149)). It holds the compiled draw states the graphics driver built in earlier runs, so a game's first scenes stutter less on the next start. It changes start-up time only, never a pixel. The file is checked before the driver sees it. A file written for another card, another driver version, another build's shaders, or one that is truncated or damaged is ignored, and the run starts with an empty cache and replaces it at exit. A file that passes the checks is never replaced by less data than it held, so a short run, or a driver that ignores the file, cannot shrink the cache. The log says on one line at start which of these happened. The file is safe to delete at any time, and set `SR_GPU_PIPELINE_CACHE=0` to run without it.
 
@@ -1709,14 +1741,20 @@ Inputs whose paths contain spaces or shell-sensitive characters (common under a 
 directory) are copied into `<output-dir>/staged-inputs/` so the Make recipes can use them. When the
 output directory contains spaces, the route builds in a Make-safe workspace—resolved from
 `NK_BUILD_ROOT` if set, or the parent directory's 8.3 short name on Windows—and atomically promotes
-the finished package to the destination. If neither fallback is available, or if the path contains
-characters that Make recipes cannot quote, the route stops with the named `PACKAGE_UNSUPPORTED_PATH`
-boundary.
+the finished package to the destination. Where there is no short name (Linux, an exFAT stick, most
+Windows drives other than `C:`), it builds in a new private folder `nakagawa-work-<random>`
+([#5707](https://github.com/Jstar269/nakagawa-recomp/issues/5707)): beside the data folder if that path has
+no space, else in the temporary folder, else at the root of the drive with the data folder. A place with too
+little room is passed over. When only full ones are left, the route stops with `PACKAGE_DISK_FULL` and names
+the drive. The folder goes at the end of the build. One that a stopped build left goes when the
+build is stopped on Linux, and with the next build of any game on Windows; until then
+`<data root>/cache/work-folders/` names it. If no place can be used, or if the path contains characters that
+Make recipes cannot quote, the route stops with the named `PACKAGE_UNSUPPORTED_PATH` boundary.
 An enhancement data root is read in place rather than copied. When its path has a space, the route uses
-its 8.3 short form on Windows. A letter or another character Make cannot take gives it a plain name there,
-as for the other folders. The route stops with `PACKAGE_UNSUPPORTED_PATH` naming the data root when a spaced
-path has no short form (a volume with 8.3 names turned off), and on any other platform. `NK_BUILD_ROOT` does
-not help there; move the data root to a location without such characters.
+its 8.3 short form on Windows, or else a link to it (a junction on Windows) in the build's own folder. A
+letter or another character Make cannot take gives it a plain name on Windows, as for the other folders. The
+route stops with `PACKAGE_UNSUPPORTED_PATH` naming the data root when no other name for it can be made.
+`NK_BUILD_ROOT` does not help there; move the data root to a location without such characters.
 On Windows, a folder with a letter outside plain ASCII, or with an apostrophe, a bracket or another character Make
 or cmd.exe takes for something else, gets a plain name for the build: `José`, `O'Brien` or `Łukasz`, for example
 ([#5618](https://github.com/Jstar269/Nakagawa-Recomp/issues/5618)). That is its 8.3 short name where it is plain,
@@ -1964,7 +2002,9 @@ The launcher then starts the game with `SR_CHEATS=1`, `SR_CHEATS_FILE=<the file>
 `SR_CHEATS_CHOICES=<the choices file for that list, when it has one>`. It exports all three for every
 game it starts (`SR_CHEATS=0` and empty names while cheats are off), so a value left in your
 environment never turns cheats on. With cheats off the runtime opens no
-cheat file and writes nothing.
+cheat file and writes nothing. A run in which a cheat applied is not evidence of how the game
+runs: the boot gate and the flight bundle comparison refuse it
+([Stamps and Evidence](ENHANCEMENT_CONTRACT.md#104-stamps-and-evidence)).
 
 **The file.**
 
@@ -2612,7 +2652,8 @@ so tools/title_codegen_plan.py can pick a Make-safe build root.
 
 The default relative `BUILD_DIR` carries no space, so an ordinary checkout is unaffected. Every route
 that accepts an operator-chosen output directory already resolves a Make-safe root through
-`NK_BUILD_ROOT` or the 8.3 short name before it reaches Make, or stops with `PACKAGE_UNSUPPORTED_PATH`.
+`NK_BUILD_ROOT`, the 8.3 short name or a folder of its own before it reaches Make, or stops with
+`PACKAGE_UNSUPPORTED_PATH`.
 
 ## 5. Optional developer quality tools
 

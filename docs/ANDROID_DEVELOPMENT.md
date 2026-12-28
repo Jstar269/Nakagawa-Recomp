@@ -115,7 +115,10 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   activity instead, with the same arguments and environment a desktop child gets
   (`nk_platform_spawn_process`, Android section of `src/core/nk_platform_posix.c`). The activity
   loads the title's runtime library, `libnk_title_<id>.so`, runs the runtime's `main()`, and its
-  process ends when the run ends, as a desktop child's does. The guest sees no difference.
+  process ends when the run ends, as a desktop child's does. The guest sees no difference. A stop
+  that comes before Android has started that process leaves a `title-launch-<pid>-<serial>.stop`
+  file in the app's cache folder; the activity records its process ID, finds the file and ends
+  before it loads the library (#5952).
 - **A title's window** is always fullscreen on Android, whatever Settings > Fullscreen says
   (`sdl3vk_wants_fullscreen` in `src/rt/gpu_sdl3vk/sdl3vk.c`). SDL turns it into sticky
   immersive mode: the status bar and the navigation bar or gesture line are hidden (a swipe from
@@ -140,9 +143,10 @@ title screen measured ran at about 12 frames per second; gameplay speed remains 
   `NK_TARGET=android` ([below](#a-title-library-from-the-package-route)). `TitleActivity` loads a
   library the APK ships by its name, or a built one by its absolute path in the app's files
   folder (`TitleLibrary.java`); it refuses any other library, and its process ends with exit
-  status 126. A library that does not start (SDL cannot load it, or it has no
-  `nk_android_title_main`) ends the process with exit status 127, so the player never waits for
-  a run that did not begin.
+  status 126. A title that does not start ends with exit status 127, so the player never waits for a
+  run that did not begin: SDL cannot load its library, the library has no `nk_android_title_main`,
+  or its process ID could not be recorded, without which the player could not stop it. However long either takes, the card is "Game couldn't start", and its
+  details name both codes (`player_early_exit_details`).
 
 ## Online play (Experimental)
 
@@ -159,14 +163,17 @@ The manifest keeps `usesCleartextTraffic="false"` for components that enforce it
 Command-line tools from the Android SDK are enough; Android Studio is not needed. The versions
 below are the ones this was built and tested with.
 
-- Android SDK with platform `android-37.2`, build-tools 37.0.0, platform-tools, CMake 4.1.2 and
+- Android SDK with platform `android-37.2`, build-tools 37.0.0, platform-tools, CMake 4.4.5 and
   NDK 30.0.16248370 (`android sdk install` from cmdline-tools 23, or the SDK manager).
 - Gradle 9.9.4 (`android/gradle/wrapper/gradle-wrapper.properties` pins it; run
   `gradle -p android wrapper` once to create a local `gradlew`, which stays untracked).
   The root build script pins Android Gradle plugin 9.5.3 and its built-in Kotlin support to
   Kotlin Gradle plugin 2.5.0. The dependency constraints cover AGP's transitive tools
   from #3683 on the buildscript and Android lint classpaths.
-- A JDK 17 or later (Android Studio's bundled JBR works).
+- A JDK from 17 to 27, the versions
+  [Gradle 9.9.4 runs on](https://docs.gradle.org/9.9.4/userguide/compatibility.html) (Android
+  Studio's bundled JBR works). CI runs Gradle on Eclipse Temurin 27.0.1.1+4. The app uses Java 17
+  source and target compatibility.
 - Git, for the pinned SDL3 3.4.22 and SDL3_ttf 3.2.2 sources the build fetches into
   `build/android-deps` (the commits hosted CI builds for Linux; `android/app/deps.cmake`), or
   checks there when they are declared ([Dependency sources](#dependency-sources)).
@@ -551,7 +558,8 @@ copy a picked disc image gets, and unpacks it into `files/package-import/`. Impo
 was unpacked. A disc image picked here (ISO, CSO, ZSO or CHD, told by its content) is refused with a line that
 says it is the disc and that the file comes from **Build for Android** on a computer; nothing is added. If the PC
 cannot write the file (a link or an odd file name in the package), the build says `ANDROID_FILE_SKIPPED` and the two
-folders are still the export. This route is Experimental, like the rest of the Android build route; the picker round
+folders are still the export. A title manifest allows a guest module name of up to 128 characters, but the exported
+file at most 64: the build names such a module before it compiles. This route is Experimental, like the rest of the Android build route; the picker round
 trip on a device is unverified until a device result is recorded here.
 
 The file is read as untrusted input. All integers are little-endian.
@@ -588,7 +596,8 @@ python tools/nk_cli.py build-package <disc-id> --target android --android-apk <N
 
 The package goes to `exports/android/<disc-id>/` in the PC's Nakagawa data folder, which holds
 the two folders above and the exported file. The PC's own
-package for the disc (`packages/<disc-id>/`) is left as it is, and a build for the PC later keeps
+package for the disc (`packages/<disc-id>/`) and its record (`title-input-identities/<disc-id>/`)
+are left as they are, also when the export is of another image with the same disc ID, and a build for the PC later keeps
 the export's cache entry, so building again for either is not a full rebuild.
 
 The PC player runs the same build from a game's page: **Build for Android (Experimental)** opens
@@ -618,9 +627,10 @@ the export after a restart, so then Build replaces the folder without that note.
   takes the NDK `--android-ndk` names, else `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`, else NDK
   `30.0.16248370`, the version the Gradle build pins, in the Android SDK (`ANDROID_HOME`,
   `ANDROID_SDK_ROOT`, or the SDK manager's default folder). Another NDK version is used only
-  when named.
+  when named, and it builds the package again: the cache key carries the version Clang reports.
 - **SDL3's headers** come from the PC's build tools (the player's toolchain, or the
-  distribution's SDL3 development package). The build copies the `SDL3/` and `SDL3_ttf/`
+  distribution's SDL3 development package), found where a build for the PC finds them. In an
+  unpacked Linux release on a system without SDL3 they are the ones beside the player. The build copies the `SDL3/` and `SDL3_ttf/`
   header folders alone into `cache/android-sdl3/`, so the host's own C library headers never
   shadow the NDK's.
 
@@ -1126,7 +1136,7 @@ file and `NK_ANDROID_TEST_DIR`, a folder under `/data/local/tmp`:
 
 ```bash
 cmake -S . -B build/android-arm64-ctest -G Ninja \
-  -DCMAKE_MAKE_PROGRAM=$ANDROID_HOME/cmake/4.1.2/bin/ninja.exe \
+  -DCMAKE_MAKE_PROGRAM=$ANDROID_HOME/cmake/4.4.5/bin/ninja.exe \
   -DCMAKE_TOOLCHAIN_FILE=$ANDROID_HOME/ndk/30.0.16248370/build/cmake/android.toolchain.cmake \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 -DBUILD_PLAYER=OFF \
   -DNK_ANDROID_TEST_DIR=/data/local/tmp/<folder>
@@ -1180,12 +1190,18 @@ section covers building it and putting it in the APK.
      --bionic <bionic clone> --extra <pinned files> \
      --make-tarball <dl>/make-4.4.1.tar.gz \
      --python-tarball <dl>/python-3.15.3-aarch64-linux-android.tar.gz \
-     --sh C:/msys64/usr/bin/sh.exe --cmake <sdk>/cmake/4.1.2/bin/cmake.exe \
-     --ninja <sdk>/cmake/4.1.2/bin/ninja.exe --work <scratch>/tc-work --out <scratch>/tc-out --jobs 3
+     --sh C:/msys64/usr/bin/sh.exe --cmake <sdk>/cmake/4.4.5/bin/cmake.exe \
+     --ninja <sdk>/cmake/4.4.5/bin/ninja.exe --work <scratch>/tc-work --out <scratch>/tc-out --jobs 3
    ```
 
    The first build takes about three hours at `--jobs 3`; each stage keeps a `.done` stamp, so an
-   interrupted build resumes. Two builds give the same bytes.
+   interrupted build resumes. A later build with the same `--work` runs only the stages that a change
+   reaches: a new pin for the sysroot rebuilds the sysroot and what is built against it, not the PC's
+   LLVM tools. An updated compiler, CMake, Ninja, Git or shell counts as a change of the stages that
+   use it. The table at the top of `tools/android_toolchain.py` lists each stage's inputs. If an input
+   changes during a build, a stage that still has to read it stops the build: start it again, finished
+   stages are kept. A change to an input that was already read is built by the next run. A `--work`
+   folder from before that table is built once more. Two builds give the same bytes.
 
 2. Bundle it with `-Pnk.toolchain=<scratch>/tc-out -Pnk.abis=arm64-v8a` on the Gradle command
    line ([Build](#build)). The app gets `libnk_clang.so`, `libnk_lld.so`, `libnk_ld.so`,
@@ -1222,7 +1238,10 @@ that marks the unpack complete is written last; a failed, skipped or interrupted
 no stamp, so the next start unpacks again. The title
 process never unpacks the toolchain: it sets the variables only when a complete unpack is
 already there. The unpacker takes only folders and regular files, and refuses links, paths that
-leave the folder, damaged headers and archives that end early.
+leave the folder, a name that comes twice, damaged headers, archives that end early and data after
+an archive's end. One archive may hold at most 65,536 files and folders, 256 MiB in one file and
+1 GiB in all (`ToolchainArchive`). Each archive is read through and checked once before anything is
+written.
 
 ## Storage
 
@@ -1245,8 +1264,8 @@ no `font/` (`nk_launch_project_font_root`, #4012), a title started straight thro
 `TitleActivity` gets the same folder, and the title page's font check reads it too, so a game the
 user has not imported their PSP's fonts for draws its text with these stand-ins.
 
-The unpack deletes each bundled folder before it copies the new one, and writes its stamp last,
-so an interrupted one is done again on the next start. It is not atomic: until then a demo
+The unpack deletes its old stamp first, then each bundled folder before it copies the new one, and
+writes its stamp last, so an interrupted one is done again on the next start. It is not atomic: until then a demo
 package can be incomplete, never a mix of two builds. The launcher's check of each package (every
 file it lists, by digest) leaves such a package out of the library and logs which file did not
 match. A `demos/` or `titles/` folder an earlier APK unpacked is deleted when the installed APK
@@ -1282,8 +1301,11 @@ checks are host tests of the same code.
 A picked disc stays pending until the library saves the title. Refusing the disc or leaving
 the setup disc flow clears the pending copy. Startup and the next disc import recover an
 interrupted copy. A disc already saved in the library keeps its copy. Title removal lists any
-imported copy it will reclaim and verifies the copy against its write record. Files without a
-matching record stay in place.
+imported copy it will reclaim, by its write record, its identity and its size. Before it deletes the copy, the
+removal's worker reads all of it once and checks it against the record. Files without a matching record stay in
+place. A declined copy is checked and deleted on a worker too; closing the launcher waits at most ten seconds for
+it, and then the next startup recovers it. A removal that deletes an imported copy waits for that worker before it
+deletes anything, and cannot start while a picked disc is still being copied.
 
 SDL can stop the copy between stream reads. It offers no way to interrupt a provider call
 already in progress, so closing the launcher detaches a worker still in such a call and records
@@ -1311,6 +1333,13 @@ sentence shows at a time, and **Not now** (or closing the sentence) holds until 
 (`LauncherActivity.showsSentence`). After that, the launcher shows the sentence again only while Android would still
 show its prompt: after a second refusal Android answers no by itself, and the app does not ask again
 (`LauncherActivity.shouldAsk`). The answer is changed in Android's settings for the app.
+
+Only an answer counts. Android's prompt closed without one, for example with Back, comes back the next time the
+feature needs the permission ([#5903](https://github.com/Jstar269/nakagawa-recomp/issues/5903)). Android reports a
+closed prompt as refused, so the launcher compares `shouldShowRequestPermissionRationale` from before and after:
+false both times means that no choice was made, and an empty result means that the request was interrupted
+(`LauncherActivity.answered`). A permission that Android blocks without a prompt looks the same, so there the
+sentence shows once each time the feature needs it.
 
 **A build on the device.** The build is a child process of the launcher's process (`nk_platform_spawn_tool`). With
 the screen off or another app in front, Android may freeze or end that process, and the processor sleeps. While a
@@ -1367,7 +1396,9 @@ Wi-Fi multicast, which #5103 also names, are not declared: nothing uses them yet
   (`src/rt/gpu_sdl3vk/sdl3vk.c`) and its shaders are SPIR-V 1.3 (`tools/shader_embed.py`), and
   outside Windows `gui_init` (`src/rt/gui.c`) has no other presenter. Without Vulkan 1.1 the
   launcher, drawn by SDL's renderer, still opens, but a game it starts stops before it runs, named
-  `window-unavailable` ([`FAILURE_CODES.md`](FAILURE_CODES.md)); a title started straight through
+  `window-unavailable` ([`FAILURE_CODES.md`](FAILURE_CODES.md)). `LauncherActivity` asks Android for
+  the feature (`NK_ANDROID_VULKAN_1_1`), so the game's page and that stop's card can say that the
+  device has no Vulkan 1.1 (#4872); a title started straight through
   `TitleActivity`, without the launcher's `SR_WINDOW_REQUIRED=1`, runs with no picture. Android does
   not check `uses-feature` when an APK is installed directly; a store that filters by features,
   such as Google Play, does not offer the app to a device without hardware Vulkan 1.1. No

@@ -382,9 +382,13 @@ static uint32_t h_USec2SysClockWide(CpuState *s) {
     s->r[3] = 0u;
     return A0;
 }
+/* sceKernelLibcTime(out) returns the time and writes it to a pointer that is not NULL, an uncached one too.
+ * For an address of the kernel's half it returns 0 and writes nothing (PSP-HLE-LIBC-PTR-001 libcptr-time;
+ * PSPAutotests tests/misc/libc.expected, e37443a6, recorded 0 for 0xDEADBEEF). An address in the lower half
+ * that is no memory is not measured; it gets the same answer. */
 static uint32_t h_LibcTime(CpuState *s) {
     (void)s;
-    if (A0 && !sr_guest_span_writable(A0, 4u)) return RTC_ILLEGAL_ADDR;
+    if (A0 && ((A0 & 0x80000000u) || !sr_guest_span_writable(A0, 4u))) return 0u;
     uint64_t tick = rtc_now_tick();
     uint64_t seconds = tick >= RTC_UNIX_EPOCH_TICK
         ? (tick - RTC_UNIX_EPOCH_TICK) / 1000000u : 0u;
@@ -399,9 +403,11 @@ static uint32_t h_LibcClock(CpuState *s) { (void)s; return (uint32_t)now_usec();
  * Both spans are preflighted before any write. The timezone record carries the
  * system profile's settings in the BSD shape (minutes west of UTC, standard
  * offset only, and the daylight flag); what the PSP itself writes there is
- * unmeasured. */
+ * unmeasured. An address of the kernel's half, in either pointer, is answered with 1 and neither
+ * record is written; uncached addresses work (PSP-HLE-LIBC-PTR-001 libcptr-day, libcptr-zone). */
 static uint32_t h_LibcGettimeofday(CpuState *s) {
     (void)s;
+    if ((A0 | A1) & 0x80000000u) return 1u;
     if (A0 && !sr_guest_span_writable(A0, 8u)) return RTC_ILLEGAL_ADDR;
     if (A1 && !sr_guest_span_writable(A1, 8u)) return RTC_ILLEGAL_ADDR;
     uint64_t tick = rtc_now_tick();

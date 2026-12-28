@@ -2077,6 +2077,18 @@ HLE_MODULE_SELF_LIVE_ROWS = tuple((row, 27) for row in (
     "ml-self-refused", "ml-self-result-0x44", "ml-self-beside", "ml-self-argp-past-ram",
 ))
 _register_campaign_probe("hle-module-self-live", "PSP-HLE-MODULE-SELF-001", HLE_MODULE_SELF_LIVE_ROWS)
+# 246 (#5333): the helper is unloaded while something its module_start armed is still to come.
+HLE_UNLOAD_ARMED_ROWS = tuple((row, 25) for row in (
+    "ua-alarm", "ua-timer", "ua-vblank", "ua-alarm-start-refused", "ua-alarm-own", "ua-timer-own", "ua-vblank-own",
+))
+_register_campaign_probe("hle-unload-armed", "PSP-HLE-UNLOAD-ARMED-001", HLE_UNLOAD_ARMED_ROWS)
+# 247 (#5334): sceRtcRegisterCallback and sceRtcUnregisterCallback.
+HLE_RTC_CALLBACK_ROWS = (
+    ("rc-stubs", 8), ("rc-alarm-state", 2), ("rc-unregister-unknown", 0), ("rc-register", 14), ("rc-slot-form", 5),
+    ("rc-four", 8), ("rc-pending", 14), ("rc-pending-twice", 11), ("rc-wrong-object", 7), ("rc-other-thread", 16),
+    ("rc-deleted", 6),
+)
+_register_campaign_probe("hle-rtc-callback", "PSP-HLE-RTC-CALLBACK-001", HLE_RTC_CALLBACK_ROWS)
 # 244 and 245: the rows of 240 and 241, by a program that declares SDK 6.06 first.
 _register_campaign_probe("hle-thread-time-calls-sdk6", "PSP-HLE-THREAD-TIME-002",
                          (("sdk6-declare", 2), *HLE_THREAD_TIME_ROWS))
@@ -2998,7 +3010,7 @@ VFPU_PREFIX_FORMS = (
     "vrndi-s", "vrndi-q", "vrndf1-s", "vrndf1-q", "vrndf2-q", "vrnds-s", "vmmov-q", "vmidt-q", "vmscl-q",
     "vmmul-q",
 )
-# vfpu-prefix-widths (297): the same rows for the other widths, and for two forms written over an operand (-ds, -dt).
+# vfpu-prefix-widths (298): the same rows for the other widths, and for two forms written over an operand (-ds, -dt).
 VFPU_PREFIX_WIDTHS = (
     "vdiv-t", "vscl-t", "vhdp-p", "vhdp-t", "vdet-t", "vdet-q", "vdot-p", "vdot-t", "vsge-t", "vslt-t",
     "vscmp-t", "vmin-t", "vmax-t", "vsbn-s-word", "vmov-t", "vabs-t", "vneg-t", "vsat0-t", "vsat1-t", "vidt-p",
@@ -3161,6 +3173,34 @@ CPU_COSTS_CELLS = (
 SCRATCH_COSTS_CELLS = (
     "empty", "load-hit", "load-hit-chase", "scratch-chase", "scratch-load", "scratch-store",
 )
+# cpu-loops (248, the same file): each cell in readings of some 1,500 microseconds; the row's last word is the rounds in
+# one reading.
+CPU_LOOPS_CELLS = (
+    "loop", "nop", "addu-row", "addu-chain", "sll-chain", "rotr-chain", "clz-chain", "ext-chain", "ins-chain",
+    "seb-chain", "bitrev-chain", "movz-chain", "min-chain", "mult-row", "mult-mflo", "mult-mflo-chain",
+    "mult-2nop-mflo", "mult-4nop-mflo", "mult-6nop-mflo", "madd-row", "madd-mflo", "div-mflo",
+    "divu-large-mflo", "div-30nop-mflo", "div-36nop-mflo", "div-42nop-mflo", "jump", "call-return",
+    "branch-taken", "branch-not-taken", "branch-alternates", "likely-taken", "likely-not-taken", "addu-branch",
+    "load-branch", "load-row", "load-chain", "load-use", "load-1nop-use", "load-2nop-use", "byte-load-use",
+    "unaligned-load", "store-row", "store-load", "miss-chain", "miss-row", "miss-store-row",
+    "miss-load-store-row", "uncached-load-row", "uncached-load-chain", "uncached-load-words",
+    "uncached-store-row", "uncached-store-words", "uncached-8stores-load", "edram-miss-row", "edram-miss-chain",
+    "edram-uncached-load-row", "edram-uncached-load-chain", "edram-uncached-store-row", "code-near", "code-far",
+    "fpu-add-row", "fpu-add-chain", "fpu-mul-row", "fpu-mul-chain", "fpu-div-row", "fpu-div-chain",
+    "fpu-div-20nop", "fpu-div-30nop", "fpu-sqrt-row", "fpu-sqrt-chain", "fpu-mov-row", "fpu-to-int-row",
+    "fpu-to-int-to-float-chain", "fpu-compare-row", "fpu-compare-branch", "mtc1-row", "mfc1-row", "mfc1-use",
+    "fpu-load-row", "fpu-load-1nop-add", "fpu-store-row", "vnop", "vadd-s-row", "vadd-s-chain", "vadd-t-chain",
+    "vadd-q-row", "vadd-q-chain", "vadd-q-prefixed-row", "vmul-q-row", "vmul-q-chain", "vdot-q-row",
+    "vdot-q-chain", "vhdp-q-chain", "vfad-q-chain", "vscl-q-row", "vscl-q-chain", "vmax-q-row", "vcrsp-t-row",
+    "vcrsp-t-chain", "vqmul-q-row", "vqmul-q-chain", "vtfm3-t-row", "vtfm3-t-chain", "vtfm4-q-row",
+    "vtfm4-q-chain", "vmmul-t-row", "vmmul-q-row", "vmmul-q-chain", "vdiv-s-row", "vdiv-s-chain",
+    "vdiv-s-20nop", "vdiv-q-row", "vsqrt-s-row", "vsqrt-s-chain", "vrcp-s-row", "vrcp-s-chain", "vrcp-q-row",
+    "vrsq-s-row", "vrsq-s-chain", "vsin-s-row", "vsin-s-chain", "vasin-s-row", "vexp2-s-row", "vlog2-s-row",
+    "vrot-q-row", "vi2f-q-row", "vf2in-q-row", "vmov-q-row", "vmov-q-chain", "vmidt-q-row", "viim-s-row",
+    "vcmp-vcmovt-q", "vcmp-branch", "lv-q-row", "lv-q-use", "sv-q-row", "lv-s-row", "sv-s-row", "mtv-row",
+    "mfv-row", "mfv-use", "vadd-s-mfv", "call-thread-id", "call-system-time", "call-signal-poll-sema",
+    "call-writeback-64", "call-writeback-all",
+)
 COSTS_DELAYS_US = (1, 2, 5, 10, 20, 50, 100, 150, 200, 210, 250, 300, 400, 500, 700, 1000)
 THREAD_COSTS_CELLS = (
     "signal-poll", "empty", "thread-life", "switch-sema", "switch-sema-vfpu", "switch-wakeup",
@@ -3195,6 +3235,7 @@ _register_campaign_probe("cpu-costs", "PSP-CPU-COSTS-001", CPU_COSTS_ROWS)
 _register_campaign_probe("thread-costs", "PSP-THREAD-COSTS-001", THREAD_COSTS_ROWS)
 _register_campaign_probe("scratch-costs", "PSP-CPU-COSTS-002", SCRATCH_COSTS_ROWS)
 _register_campaign_probe("wait-kinds", "PSP-WAIT-KINDS-001", WAIT_KINDS_ROWS)
+_register_campaign_probe("cpu-loops", "PSP-CPU-COSTS-003", _costs_rows(CPU_LOOPS_CELLS))
 
 # hle-font-calls (250) and hle-font-faults (251), probe_hle_measure.c: the eight sceLibFont calls of #6094,
 # asked of a game's font library. A row has as many words as its kind: an open 9, a code 6, a font's
@@ -4910,6 +4951,7 @@ HLE_MACHINERY_STATUS_CASES = frozenset({
     "hle-savedata-nodata",
     "hle-io-trunc", "hle-thread-time-calls", "hle-module-calls", "hle-module-calls-edge",
     "hle-thread-time-calls-sdk6", "hle-module-calls-sdk6", "hle-module-self-live",
+    "hle-unload-armed", "hle-rtc-callback",
     # The movie cases: SKIP where a library is not there or a call before did not return.
     "hle-mpeg-lifecycle", "hle-psmf-player", "hle-mpeg-ycbcr",
     # safe-scalar (probe_kernel_semantics.c) follows the same rule: a row is SKIP when a block,
@@ -4927,7 +4969,7 @@ HLE_OBSERVATION_CASES = frozenset({"hle-issues-batch", "vfpu-forms", "intr-cause
                                    "vfpu-funnel", "vfpu-sort", "vfpu-unmodeled", "vfpu-quad-wb", "vfpu-convert", "vfpu-cc-cmov", "vfpu-vus2i", "vfpu-basic-arith",
                                    "hle-io-seek", "hle-io-seek-edges", "hle-nickname-limit", "hle-self-stop-unload",
                                    "hle-io-open-cells", "cpu-edges", "cpu-costs", "thread-costs",
-                                   "scratch-costs", "wait-kinds", "hle-font-calls",
+                                   "scratch-costs", "wait-kinds", "cpu-loops", "hle-font-calls",
                                    "hle-module-nostart", "vfpu-wide-dot-matrix",
                                    "vfpu-mfv-mtv", "vfpu-constants", "vfpu-round-sep",
                                    "vfpu-prefix-state",

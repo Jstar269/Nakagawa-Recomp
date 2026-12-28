@@ -333,10 +333,12 @@ void player_ui_art_invalidate_covers(PlayerUiArt *art) {
     }
 }
 
+bool player_ui_art_reading(const PlayerUiArt *art) {
+    return art != NULL && art->job != NULL && SDL_GetAtomicInt(&art->job->done) == 0;
+}
+
 bool player_ui_art_reading_cover(const PlayerUiArt *art) {
-    return art != NULL && art->job != NULL &&
-           (art->job->wanted & PLAYER_UI_ART_COVER) != 0u &&
-           SDL_GetAtomicInt(&art->job->done) == 0;
+    return player_ui_art_reading(art) && (art->job->wanted & PLAYER_UI_ART_COVER) != 0u;
 }
 
 uint32_t player_ui_art_wait_ms(const PlayerUiArt *art, uint32_t wait_ms) {

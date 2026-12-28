@@ -64,10 +64,13 @@ enum {
     PLAYER_UI_TEST_ACTION_WAIT_PACKAGE_STATUS = -20261009,
     PLAYER_UI_TEST_ACTION_WAIT_REPORT = -20261010,
     PLAYER_UI_TEST_ACTION_GAME_EXIT = -20261011,
+    PLAYER_UI_TEST_ACTION_GAME_STOPPING = -20261252,
     PLAYER_UI_TEST_ACTION_WAIT_UPDATE = -20261012,
     PLAYER_UI_TEST_ACTION_WAIT_LAID_OUT = -20261110,
     PLAYER_UI_TEST_ACTION_WAIT_MUSIC = -20261112,
     PLAYER_UI_TEST_ACTION_PICK_FILE = -20261117,
+    PLAYER_UI_TEST_ACTION_PICK_HOLD = -20261233,
+    PLAYER_UI_TEST_ACTION_PICK_HELD = -20261234,
     PLAYER_UI_TEST_ACTION_ASSERT_DEVICE_RESETS = -20261120,
     PLAYER_UI_TEST_ACTION_WAIT_OUTDATED_SCAN = -20261204,
     PLAYER_UI_TEST_ACTION_MODAL_EXPOSE = -20261208,
@@ -140,7 +143,10 @@ typedef struct PlayerUiTest {
     size_t event_cursor;
     unsigned script_step;    /* the script's steps taken so far, in every frame record */
     int frame;
-    bool waiting_for_time;
+    bool waiting_for_time;       /* WAIT_MS */
+    bool waiting_for_time_only;  /* WAIT_ONLY_MS */
+    int wait_late_frame;         /* the last frame in which a WAIT_MS had late work, or -1 */
+    bool build_check_runs, player_count_runs;   /* player_ui_test_note_work */
     /* WAIT_OUTDATED_SCAN: until the outdated-games scan has been applied, with the time and
        frame it began, for its report */
     bool waiting_for_outdated_scan;
@@ -222,6 +228,8 @@ bool player_ui_test_fail_report_thread_create(void);
 /* One frame's scripted step: the waits, the assertions and the next event. */
 void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app, SDL_Window *window, bool *running,
                                 bool background_pending);
+/* Every frame, before the script's step: the work that a WAIT_MS also waits for. */
+void player_ui_test_note_work(PlayerUiTest *t, bool build_check_runs, bool player_count_runs);
 void player_ui_test_event_handled(PlayerUiTest *t, const SDL_Event *event);
 void player_ui_test_begin_frame(PlayerUiTest *t, SDL_Window *window, PlayerApp *app);
 void player_ui_test_end_frame(PlayerUiTest *t, const PlayerApp *app, SDL_Renderer *renderer,
@@ -235,6 +243,8 @@ bool player_ui_test_drop_worker_event(void);
 
 /* The package-status worker. */
 void player_ui_test_delay_package_status_worker(bool (*closing)(void *user));
+/* Holds the folder-size worker as a large folder would, until it is cancelled. */
+void player_ui_test_delay_storage_worker(SDL_AtomicInt *cancel);
 void player_ui_test_package_gate_wait(const GameRecord *game);
 void player_ui_test_package_gate_release(void);
 void player_ui_test_package_gate_destroy(void);
@@ -253,9 +263,12 @@ void player_ui_test_report_post_build_validation(int status, const char *reason,
 void player_ui_test_report_post_build_transition(PlayerApp *app, const char *disc_id,
                                                  int current_index);
 void player_ui_test_hold_disc_check(void);
+/* The removal worker waits NK_UI_TEST_REMOVE_HOLD_MS before it starts, or until stop is set. */
+void player_ui_test_hold_removal(SDL_AtomicInt *stop);
 /* The host file picker, answered by the script's PICK_FILE=<path> the way SDL answers it: the
    callback runs on a thread of its own, as SDL's dialog thread calls it on Windows. False, and
-   the picker stays open, until the script has picked a file. */
+   the picker stays open, until the script has picked a file. After PICK_HOLD it is true at once:
+   the harness keeps the request open, up to two of them, for a later PICK_HELD to answer. */
 bool player_ui_test_answer_picker(SDL_DialogFileCallback callback, void *userdata);
 /* A picked file reached the player's own handling; says whether that ran on the main thread. */
 void player_ui_test_report_pick_taken(const char *what);
@@ -344,6 +357,10 @@ static inline void player_ui_test_report_update_phase(const PlayerUiTest *t,
 }
 static inline const char *player_ui_test_report_data_root(void) { return NULL; }
 static inline bool player_ui_test_fail_report_thread_create(void) { return false; }
+static inline void player_ui_test_note_work(PlayerUiTest *t, bool build_check_runs,
+                                            bool player_count_runs) {
+    (void)t; (void)build_check_runs; (void)player_count_runs;
+}
 static inline void player_ui_test_step_script(PlayerUiTest *t, PlayerApp *app,
                                               SDL_Window *window, bool *running,
                                               bool background_pending) {
@@ -369,6 +386,7 @@ static inline bool player_ui_test_drop_worker_event(void) { return false; }
 static inline void player_ui_test_delay_package_status_worker(bool (*closing)(void *user)) {
     (void)closing;
 }
+static inline void player_ui_test_delay_storage_worker(SDL_AtomicInt *cancel) { (void)cancel; }
 static inline void player_ui_test_catalog_begin(PlayerUiTestCatalog *c) { (void)c; }
 static inline void player_ui_test_package_gate_wait(const GameRecord *game) { (void)game; }
 static inline void player_ui_test_package_gate_release(void) {}
@@ -407,6 +425,7 @@ static inline void player_ui_test_report_post_build_transition(PlayerApp *app,
     (void)app; (void)disc_id; (void)current_index;
 }
 static inline void player_ui_test_hold_disc_check(void) {}
+static inline void player_ui_test_hold_removal(SDL_AtomicInt *stop) { (void)stop; }
 static inline bool player_ui_test_answer_picker(SDL_DialogFileCallback callback,
                                                 void *userdata) {
     (void)callback; (void)userdata;

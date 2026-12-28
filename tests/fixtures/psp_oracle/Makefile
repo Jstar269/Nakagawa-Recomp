@@ -264,6 +264,12 @@ CASE_ID = 245
 # 292: the helper of case 242 ends its own module while another thread of it is alive (#5656).
 else ifeq ($(CASE),hle-module-self-live)
 CASE_ID = 292
+# 246: the same helper is unloaded with an alarm, a timer or a VBLANK handler armed (#5333).
+else ifeq ($(CASE),hle-unload-armed)
+CASE_ID = 246
+# 247: the clock's callback list (#5334).
+else ifeq ($(CASE),hle-rtc-callback)
+CASE_ID = 247
 # 159: #279's audio channel rest length at each blocking-output return (1024, 2048, 4096).
 else ifeq ($(CASE),hle-audio-rest)
 CASE_ID = 159
@@ -559,10 +565,10 @@ CASE_ID = 184
 # (probe_hle_issues.c), register-only.
 else ifeq ($(CASE),vfpu-prefix-forms)
 CASE_ID = 293
-# 297: the other widths of those forms, and two forms written over an operand (probe_hle_issues.c),
+# 298: the other widths of those forms, and two forms written over an operand (probe_hle_issues.c),
 # register-only.
 else ifeq ($(CASE),vfpu-prefix-widths)
-CASE_ID = 297
+CASE_ID = 298
 else ifeq ($(CASE),thread-k0-block)
 CASE_ID = 116
 else ifeq ($(CASE),sas-init)
@@ -642,6 +648,9 @@ CASE_ID = 287
 # How long the other ways to wait really take, and a semaphore wait without a limit (#6092).
 else ifeq ($(CASE),wait-kinds)
 CASE_ID = 288
+# What each instruction costs, from loops that last one reading of system time (#6092).
+else ifeq ($(CASE),cpu-loops)
+CASE_ID = 248
 # 124: the module_start thread cell (probe_module_start.c): does the kernel delete the thread
 # that ran module_start, and free its stack, once module_start returns.
 else ifeq ($(CASE),module-start)
@@ -696,7 +705,7 @@ else ifeq ($(CASE),hle-module-calls-helper)
 CFLAGS += -DNK_HELPER_MODULE_CALLS=1
 endif
 # These carry an import block in their C source or in probe_hle_harness.h, which includes the SDK's pspimport.s.
-ifneq ($(filter ge-signal-handlers hle-module-calls hle-module-calls-edge hle-module-calls-helper hle-module-calls-sdk6 hle-module-self-live hle-thread-time-calls-sdk6,$(CASE)),)
+ifneq ($(filter ge-signal-handlers hle-module-calls hle-module-calls-edge hle-module-calls-helper hle-module-calls-sdk6 hle-module-self-live hle-rtc-callback hle-thread-time-calls-sdk6 hle-unload-armed,$(CASE)),)
 CFLAGS += -Wa,-I$(shell psp-config --pspsdk-path)/include
 endif
 ifeq ($(CASE),dma-size-matrix-cell)
@@ -953,6 +962,12 @@ OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
 else ifeq ($(CASE),hle-module-self-live)
 TARGET = $(BUILD_DIR)/hle_module_self_live
 OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
+else ifeq ($(CASE),hle-unload-armed)
+TARGET = $(BUILD_DIR)/hle_unload_armed
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
+else ifeq ($(CASE),hle-rtc-callback)
+TARGET = $(BUILD_DIR)/hle_rtc_callback
+OBJS = $(BUILD_DIR)/probe_kernel_semantics.o
 # Their helper PRX: module_start and module_stop are its own, so no crt0_prx.
 else ifeq ($(CASE),hle-module-calls-helper)
 TARGET = $(BUILD_DIR)/hle_module_calls_helper
@@ -1039,7 +1054,7 @@ OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),cpu-edges)
 TARGET = $(BUILD_DIR)/cpu_edges
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
-else ifneq ($(filter cpu-costs thread-costs scratch-costs wait-kinds,$(CASE)),)
+else ifneq ($(filter cpu-costs thread-costs scratch-costs wait-kinds cpu-loops,$(CASE)),)
 TARGET = $(BUILD_DIR)/$(subst -,_,$(CASE))
 OBJS = $(BUILD_DIR)/probe_hle_issues.o $(BUILD_DIR)/threadman_user_imports.o
 else ifeq ($(CASE),vfpu-funnel)
@@ -1462,6 +1477,13 @@ USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0x092968F4,0x5F10D4
 endif
 ifneq ($(filter thread-costs wait-kinds,$(CASE)),)
 USER_MODE_IMPORT_GATE_ARGS += --exact-library Kernel_Library=0xBEA46419,0x15B6446B
+endif
+# cpu-loops: the clock set and its two getters, and nothing in kernel mode.
+ifeq ($(CASE),cpu-loops)
+LIBS += -lpsppower
+USER_MODE_IMPORT_GATE_ARGS += --exact-library scePower=0x737486F2,0xFDB5BFE9,0xBD681969
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library KUBridge --forbid-library InterruptManager --forbid-library SystemCtrlForUser
+USER_MODE_IMPORT_GATE_ARGS += --forbid-library sceReg
 endif
 # hle_utility_imports.S declares the two system-parameter Get calls (the CRT's timezone
 # setup calls the Int one in every PRX) and, for hle-savedata-getsize (case 104) and

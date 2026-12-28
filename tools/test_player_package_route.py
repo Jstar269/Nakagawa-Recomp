@@ -63,6 +63,7 @@ import nk_cli  # noqa: E402
 import nk_powershell  # noqa: E402
 import scratch_dir  # noqa: E402
 from test_build_truth import _class_scratch_build_root  # noqa: E402
+from test_relocated_clone import copy_tracked_tree  # noqa: E402
 from test_nk_core import launcher_c_source, launcher_english_catalog  # noqa: E402
 from nk_core import package_cache  # noqa: E402
 from nk_core import prereq_fetcher  # noqa: E402
@@ -1873,6 +1874,119 @@ def shown_window_frames(events: str, package_dir: Path, frame_count: int) -> lis
     return frames
 
 
+class TestReadOnlyProgram(unittest.TestCase):
+    """#5697: a game builds when the user can't write to the program's own folder."""
+
+    def setUp(self) -> None:
+        if os.name == "nt":
+            self.skipTest("NOT_RUN: the test takes POSIX write permissions away")
+        if os.geteuid() == 0:
+            self.skipTest("NOT_RUN: root writes to a read-only folder; run this as an ordinary user")
+        missing = [name for name in ("make", "gcc", "git") if not shutil.which(name)]
+        if missing:
+            self.skipTest("TOOLCHAIN_MISSING: needs " + ", ".join(missing) + " on PATH")
+        temporary = scratch_dir.TemporaryDirectory(prefix="nk-read-only-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.program = self.root / "program"
+        copy_tracked_tree(ROOT, self.program)
+        # A bare instance of the route's case, for its fixture: the guest, its disc and library.
+        self.route = TestPlayerPackageRoute(
+            "test_homebrew_finds_its_own_files_in_its_memory_stick_folder")
+        self.route.root = self.root
+        self.route.fixture_dir = self.root / "fixture"
+        self.user_root = self.route.user_root = self.root / "user"
+        self.user_root.mkdir()
+        self.manifest = self.route.generate_fixture()
+        self.environment = {name: value for name, value in os.environ.items()
+                            if name not in ("BUILD_ROOT", "BUILD_DIR", "NK_BUILD_ROOT")}
+        self.environment["PYTHON"] = sys.executable
+        self.addCleanup(self._set_writable, True)
+        self._set_writable(False)
+        with self.assertRaises(PermissionError):
+            (self.program / "build").mkdir()
+        self.before = self._program_files()
+
+    def _set_writable(self, writable: bool) -> None:
+        for folder, _folders, names in os.walk(self.program):
+            for path in (Path(folder), *(Path(folder) / name for name in names)):
+                mode = path.stat().st_mode
+                path.chmod(mode | 0o200 if writable else mode & ~0o222)
+
+    def _program_files(self) -> dict[str, tuple[int, int]]:
+        return {path.relative_to(self.program).as_posix():
+                (path.stat().st_size, path.stat().st_mtime_ns) for path in self.program.rglob("*")}
+
+    def test_the_code_is_generated_beside_a_program_that_never_changes(self) -> None:
+        """The generation half, which needs no SDL3: Make stopped here while reading its files."""
+        guest = self.root / "guest.elf"
+        guest.write_bytes(self.route.executable_bytes)
+        modules = self.root / "modules"
+        modules.mkdir()
+        (modules / "fixture.prx").write_bytes(self.route.module_bytes)
+        manifest = self.root / "manifest.json"
+        manifest.write_text(json.dumps(self.manifest), encoding="utf-8")
+        shared = package_cache.shared_build_root(self.user_root, self.program)
+        self.environment["BUILD_ROOT"] = str(shared)
+        stage = self.root / "stage"
+        completed = subprocess.run(
+            [sys.executable, str(self.program / "tools" / "title_codegen_plan.py"), str(manifest),
+             "--package", "--aot-stage", "--game-elf", str(guest), "--module-dir", str(modules),
+             "--output-dir", str(stage), "--python-command", sys.executable],
+            cwd=self.program, env=self.environment, capture_output=True, text=True, timeout=600,
+        )
+        self.assertEqual(completed.returncode, 0, (completed.stdout + completed.stderr)[-4000:])
+        self.assertTrue(list(stage.glob("*_recomp*.c")))
+        self.assertTrue((shared / ".sdl3-discovery.mk").is_file())
+        self.assertEqual(self._program_files(), self.before)
+
+    def test_an_encrypted_compressed_disc_is_read_beside_a_program_that_never_changes(self) -> None:
+        """The Python tools build a small C program each to expand and to decrypt a disc."""
+        plain = self.root / "sealed.iso"
+        create_test_iso_with_executables(
+            plain, seal_with_builtin_table(self.route.executable_bytes), disc_id=DISC_ID)
+        disc = self.root / "sealed.cso"
+        disc.write_bytes(COMPRESSED_BUILDERS["cso"](plain.read_bytes()))
+        completed = subprocess.run(
+            [sys.executable, str(self.program / "tools" / "nk_cli.py"), "inspect", str(disc),
+             "--root", str(self.user_root)],
+            cwd=self.program, env=self.environment, capture_output=True, text=True, timeout=600,
+        )
+        output = (completed.stdout + completed.stderr)[-4000:]
+        # 2: read to the end, and the synthetic disc is not in the title list.
+        self.assertEqual(completed.returncode, 2, output)
+        self.assertIn("The disc check decrypted 1 of 1 encrypted file(s)", output)
+        decrypted = decrypted_module_dir(self.user_root, DISC_ID)
+        assert decrypted is not None
+        self.assertEqual((decrypted / "EBOOT.elf").read_bytes(), self.route.executable_bytes)
+        tools = self.user_root / "cache" / "build-shared" / "tools"
+        self.assertEqual(sorted(path.name for path in tools.rglob("*") if path.is_file()),
+                         ["nk_decrypt", "nk_disc_expand"])
+        self.assertEqual(self._program_files(), self.before)
+
+    def test_a_game_builds_from_a_program_that_never_changes(self) -> None:
+        import nk_doctor_checks
+        check = nk_doctor_checks.linux_build_library_gaps(self.environment, make_command="make")
+        if check.refusal is not None or check.unanswered is not None:
+            self.skipTest("NOT_RUN: a whole build needs SDL3 and Vulkan: "
+                          f"{check.refusal or check.unanswered}")
+        # As most discs are: the program is encrypted, and the build decrypts it.
+        create_test_iso_with_modules(
+            self.route.iso_path, seal_with_builtin_table(self.route.executable_bytes),
+            sysdir_modules={}, usrdir_modules={"fixture.prx": self.route.module_bytes},
+            disc_id=DISC_ID)
+        completed = subprocess.run(
+            [sys.executable, str(self.program / "tools" / "nk_cli.py"), "build-package", DISC_ID,
+             "--user-data-root", str(self.user_root)],
+            cwd=self.program, env=self.environment, capture_output=True, text=True, timeout=1800,
+        )
+        self.assertEqual(completed.returncode, 0, (completed.stdout + completed.stderr)[-4000:])
+        package = self.user_root / "packages" / DISC_ID
+        self.assertTrue((package / "package.json").is_file())
+        self.assertTrue((package / "font" / "nkjpn.pgf").is_file())
+        self.assertEqual(self._program_files(), self.before)
+
+
 class TestShownWindowEvidence(unittest.TestCase):
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
@@ -2230,11 +2344,13 @@ class TestPlayerPackageRoute(unittest.TestCase):
     def run_launch(
         self, perf_csv: Path, *, accept_presented_frames: int | None = None,
         headless_timeout_ms: int | None = None, user_data_root: Path | None = None,
-        extra_environment: dict[str, str] | None = None, own_desktop: bool = False,
+        extra_environment: dict[str, str] | None = None, headless: bool = True,
+        own_desktop: bool = False,
     ) -> subprocess.CompletedProcess:
-        """Launch index 0 through the player, headless. With *own_desktop* (Windows), the player
-        runs on a desktop of its own (run_on_a_desktop_of_its_own) with the game's window shown,
-        and the player's process ID and the visible windows seen there are kept in
+        """Launch index 0 through the player: headless, or by the normal PLAY route when
+        *headless* is false. With *own_desktop* (Windows), the player runs on a desktop of its own
+        (run_on_a_desktop_of_its_own) with the game's window shown, and the player's process ID
+        and the visible windows seen there are kept in
         ``self.desktop_windows``."""
         environment = os.environ.copy()
         environment["LOCALAPPDATA"] = str(self.local_appdata)
@@ -2260,9 +2376,11 @@ class TestPlayerPackageRoute(unittest.TestCase):
         if os.name == "nt" and ucrt_bin.is_dir():
             environment["PATH"] = str(ucrt_bin) + os.pathsep + environment.get("PATH", "")
         arguments = [
-            str(self.player), "--empty", "--launch-index=0", "--headless-launch",
+            str(self.player), "--empty", "--launch-index=0",
             f"--runtime-root={user_data_root or self.user_root}",
         ]
+        if headless:
+            arguments.append("--headless-launch")
         if user_data_root is not None:
             arguments.append(f"--user-data-root={user_data_root}")
         if accept_presented_frames is not None:
@@ -3682,6 +3800,101 @@ class TestPlayerPackageRoute(unittest.TestCase):
             hashlib.sha256(plan_bytes).hexdigest(),
             "9179a38d7fac856165c8f9d27c41b522e06be654480e8d0a644d038e55886f85",
         )
+
+    @unittest.skipUnless(os.environ.get("NK_DISPLAY_SMOKE_PLAYER_CHEATS") == "1",
+                         "the windowed display-smoke-player-cheats gate runs this case")
+    def test_player_cheats_file_choice_reaches_windowed_guest(self):
+        try:
+            self.skip_if_toolchain_unavailable()
+        except unittest.SkipTest as reason:
+            print(f"DISPLAY_SMOKE_PLAYER_CHEATS status=SKIP: {reason}")
+            raise
+        # Let the guest run several seconds so the normal PLAY route keeps its run log.
+        generated = subprocess.run(
+            [sys.executable, str(ROOT / "tests/fixtures/display_smoke/generate.py"),
+             "generate", "--out-dir", str(self.fixture_dir), "--frames", "180"],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(generated.returncode, 0, generated.stdout + generated.stderr)
+        self._bind_fixed_address_main(LOW_FIXED_ADDRESS_BASE)
+        built = self.run_build_action(self.user_root)
+        self.assertEqual(built.returncode, 0, self.build_failure_message(built))
+        self.assertIn("PACKAGE_BUILD_ROUTE status=PASS", built.stdout)
+
+        ui_player = self.player.with_name("nakagawa_player_ui_test" + self.player.suffix)
+        make = "mingw32-make" if os.name == "nt" else "make"
+        ui_built = subprocess.run(
+            [make, "--no-print-directory", f"-j{route_make_jobs()}",
+             f"BUILD_ROOT={self.binary_dir.as_posix()}", ui_player.as_posix()],
+            cwd=ROOT, capture_output=True, text=True, timeout=1200, check=False,
+        )
+        self.assertEqual(ui_built.returncode, 0, ui_built.stdout[-8000:] + ui_built.stderr[-8000:])
+
+        data = self.user_root / "data"
+        data.mkdir(exist_ok=True)
+        shutil.copyfile(self.user_root / "library.json", data / "library.json")
+        config = self.user_root / "config"
+        config.mkdir(exist_ok=True)
+        (config / "settings.json").write_text(
+            json.dumps({"schema_version": 2, "nickname_asked": True, "cheats": False}), encoding="utf-8")
+        cheats = self.user_root / "cheats"
+        cheats.mkdir()
+        # A direct byte write to the end of the guest's data segment, initially off.
+        _, high = self._load_span(self.executable_bytes)
+        code = (f"_S {DISC_ID[:4]}-{DISC_ID[4:]}\n_C0 Display fixture data byte\n"
+                f"_L 0x{high - 1 - 0x08800000:08X} 0x000000A5\n")
+        placed = cheats / f"{DISC_ID}.ini"
+        placed.write_text(code, encoding="ascii")
+        choices = cheats / f"{DISC_ID}.choices"
+        self.assertFalse(choices.exists())
+
+        def click(control: int) -> tuple[str, ...]:
+            return ("WAIT_LAID_OUT=10000", f"MOUSE_ON={control}", "WAIT_MS=60",
+                    "MOUSE_DOWN", "WAIT_MS=60", "MOUSE_UP")
+
+        # The title's Cheats button, then the panel's switch and its first row. The title's page is
+        # laid out again when its package check ends, so a click before that can miss the button.
+        events = (("WAIT_LAID_OUT=10000", "KEY_RETURN", "WAIT_PACKAGE_STATUS=OK,10000")
+                  + click(0x2023) + click(0x4461) + click(0x4470))
+        env = os.environ.copy()
+        env.pop("NK_UI_TEST_GAME_RUNNING", None)
+        env.pop("NK_UI_TEST_BIND_EBOOT", None)
+        panel = subprocess.run(
+            [str(ui_player), "--empty", "--view=library", "--width=1280", "--height=720",
+             "--ui-test-wait-background", f"--ui-test-events={';'.join(events)}",
+             f"--ui-test-screenshot={self.sandbox / 'cheats-panel.bmp'}",
+             f"--user-data-root={self.user_root}", f"--runtime-root={self.user_root}"],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False,
+        )
+        report = panel.stdout[-8000:] + panel.stderr[-8000:]
+        self.assertEqual(panel.returncode, 0, report)
+        self.assertIn("UI_NEXT_ACTIVE", panel.stdout, report)
+        self.assertTrue(choices.is_file(), report)
+        self.assertRegex(choices.read_text(encoding="utf-8"),
+                         r"(?m)^on [0-9a-f]{16} Display fixture data byte$")
+        self.assertEqual(placed.read_text(encoding="ascii"), code)
+        self.assertTrue(json.loads((config / "settings.json").read_text(encoding="utf-8"))["cheats"])
+
+        flight = self.sandbox / "cheats-flight.json"
+        launched = self.run_launch(
+            self.sandbox / "cheats-perf.csv", user_data_root=self.user_root, headless=False,
+            extra_environment={"SR_FLIGHT": "ge,present;128", "SR_FLIGHT_OUTPUT": str(flight)},
+        )
+        self.assertEqual(launched.returncode, 0, launched.stdout + launched.stderr)
+        self.assertIn("Launch argv contains --gui: yes", launched.stdout)
+        log = self.kept_run_log(self.user_root)
+        self.assertIn("BOOT_EVENT phase=window_ready backend=vulkan", log)
+        # The player combines the child's stderr and the explicit event channel.
+        # Both copies of one emission have the same timestamp and contents.
+        lines = set(log.splitlines())
+        for phase in ("first_frame", "cheats_applied", "cheats_marker_drawn"):
+            self.assertEqual(sum(line.startswith(f"BOOT_EVENT phase={phase} ") for line in lines),
+                             1, log)
+        import flight_diff
+        bundle = json.loads(flight.read_text(encoding="utf-8"))
+        flight_diff.validate_bundle(bundle)
+        self.assertTrue(bundle["runtime"]["enhancements"]["cheats_applied"])
+        print("DISPLAY_SMOKE_PLAYER_CHEATS status=PASS listed=1 saved=1 applied=1 marker_drawn=1")
 
     def _assert_linux_scripted_package_route(self) -> None:
         if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):

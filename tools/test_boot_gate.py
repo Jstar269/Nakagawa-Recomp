@@ -158,6 +158,15 @@ class BootGateTests(unittest.TestCase):
         self.assertFalse(events_only["ok"])
         self.assertEqual(events_only["disqualifyingReasons"], ["ace-mode-run"])
 
+    def test_library_survey_run_is_never_boot_evidence(self) -> None:
+        # tools/library_survey.py stamps the first line of its run log (#4011).
+        clean = self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=9)]
+        self.assertTrue(self.parse(clean)["ok"])
+        result = self.parse(["LIBRARY_SURVEY: on (developer survey, never evidence)\n"] + clean)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["librarySurvey"])
+        self.assertEqual(result["disqualifyingReasons"], ["library-survey-run"])
+
     def test_direct_timing_package_run_is_never_boot_evidence(self) -> None:
         # A runtime started with SR_EXPERIMENTAL_60HZ=1 runs a timing package's rewritten game
         # logic with no Ace line (#3946). The generated startup says so in the producer's
@@ -188,6 +197,20 @@ class BootGateTests(unittest.TestCase):
                 result = self.parse(stock + self.ordered_prefix() + clean_tail)
                 self.assertTrue(result["ok"], result["disqualifyingReasons"])
                 self.assertFalse(result["timingPackage"])
+
+    def test_applied_cheats_are_never_boot_evidence(self) -> None:
+        boot = self.ordered_prefix() + [event("first_frame", source="cpu", nonzero_pixels=9)]
+        for prior in ([], ["CHEATS: cheats.ini: 0 on, 1 refused, 0 off, 0 for other discs\n"],
+                      ["CHEATS: cheats.ini: 1 on, 0 refused, 0 off, 0 for other discs\n"],
+                      # A run whose cheats were all refused shows the marker too.
+                      ["CHEATS: cheats.ini: 0 on, 1 refused, 0 off, 0 for other discs\n",
+                       event("cheats_marker_drawn")]):
+            with self.subTest(prior=prior):
+                self.assertTrue(self.parse(prior + boot)["ok"])
+        result = self.parse(boot + [event("cheats_applied")])
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["cheatsApplied"])
+        self.assertEqual(result["disqualifyingReasons"], ["cheats-applied-run"])
 
     def test_present_upscale_run_is_never_boot_evidence(self) -> None:
         # SR_PRESENT_UPSCALE=fsr1 (#1273) enhances the window; src/rt/gui.c stamps the run with

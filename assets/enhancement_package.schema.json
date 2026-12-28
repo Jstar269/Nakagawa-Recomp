@@ -1668,6 +1668,15 @@
             "alternates": {
               "$ref": "#/$defs/version_1/properties/sites/items/properties/alternates"
             },
+            "follows_gate": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/follows_gate"
+            },
+            "runs_on_press": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/runs_on_press"
+            },
+            "press_flag_offset": {
+              "$ref": "#/$defs/version_1/properties/sites/items/properties/press_flag_offset"
+            },
             "stock_value_digests": {
               "$ref": "#/$defs/version_1/properties/sites/items/properties/stock_value_digests"
             },
