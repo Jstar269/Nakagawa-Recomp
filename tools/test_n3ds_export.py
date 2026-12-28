@@ -480,7 +480,9 @@ class RouteCallsTests(TemporaryFolderCase):
         with contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()) as shown:
             self.run_route(user_root, nk_cli._BuildProgressReporter(None))
-        self.assertIn(f"N3DS_EARLIER_EXPORT_KEPT: {kept}\n", shown.getvalue())
+        self.assertIn(f"N3DS_EARLIER_EXPORT_KEPT: An earlier export was kept in {kept} (1 B). "
+                      "Check it for saves or other files you want before deleting it.\n",
+                      shown.getvalue())
 
 
 class SdFolderTests(TemporaryFolderCase):
@@ -547,7 +549,9 @@ class SdFolderTests(TemporaryFolderCase):
         for _build in range(3):
             log: list[str] = []
             n3ds_export.write_sd_folder(content, destination, log=log.append)
-            self.assertEqual(log, [f"N3DS_EARLIER_EXPORT_KEPT: {moved}"])
+            self.assertEqual(len(log), 1)
+            self.assertTrue(log[0].startswith(
+                f"N3DS_EARLIER_EXPORT_KEPT: An earlier export was kept in {moved} ("), log[0])
             self.assertTrue((moved / save).is_file())
             self.assertTrue((destination / "sd/new-save").is_file())
             self.assertEqual({path.name for path in destination.parent.iterdir()},
@@ -706,6 +710,103 @@ class SdFolderTests(TemporaryFolderCase):
         self.assertIn(str(link), str(caught.exception))
         self.assertTrue((elsewhere / "kept").is_file())
         self.assertEqual([path.name for path in destination.parent.iterdir()], ["TEST00001"])
+
+    def test_a_build_stopped_before_its_mark_names_the_kept_export_and_its_size(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        n3ds_export.write_sd_folder(content, destination)
+        (destination / "sd/save").parent.mkdir(parents=True, exist_ok=True)
+        (destination / "sd/save").write_bytes(b"s" * 2041)
+        with mock.patch.object(n3ds_export.Path, "touch", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            n3ds_export.write_sd_folder(content, destination)
+        kept = next(destination.parent.glob(".TEST00001.previous-*"))
+        log: list[str] = []
+        n3ds_export.write_sd_folder(content, destination, log=log.append)
+        # Seven files of one byte, the save and the list the first build wrote: over 2 KiB.
+        size = 7 + 2041 + (kept / n3ds_export.EXPORT_LIST).stat().st_size
+        self.assertEqual(log, [
+            f"N3DS_EARLIER_EXPORT_KEPT: An earlier export was kept in {kept} "
+            f"({size / 1024:.1f} KiB). "
+            "Check it for saves or other files you want before deleting it."])
+        self.assertTrue((kept / "sd/save").is_file())
+
+    def test_the_users_files_are_on_the_drive_before_the_old_export_goes(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        n3ds_export.write_sd_folder(content, destination)
+        write_files(destination, ["sd/3ds/nakagawa-lite/TEST00001/ms0/save"])
+        flushed: set[tuple[int, int]] = set()
+        at_delete: list[set[tuple[int, int]]] = []
+        real_fsync, real_rmtree = os.fsync, shutil.rmtree
+
+        def fsync(descriptor: int) -> None:
+            seen = os.fstat(descriptor)
+            flushed.add((seen.st_dev, seen.st_ino))
+            real_fsync(descriptor)
+
+        def rmtree(folder: Path, *args: object, **options: object) -> None:
+            if ".previous-" in Path(folder).name:
+                at_delete.append(set(flushed))
+            real_rmtree(folder, *args, **options)  # type: ignore[arg-type]
+
+        with mock.patch.object(n3ds_export.os, "fsync", side_effect=fsync), \
+                mock.patch.object(n3ds_export.shutil, "rmtree", side_effect=rmtree):
+            n3ds_export.write_sd_folder(content, destination)
+        self.assertEqual(len(at_delete), 1)
+        for name in ("sd/3ds/nakagawa-lite/TEST00001/ms0/save", n3ds_export.EXPORT_LIST):
+            seen = (destination / name).stat()
+            self.assertIn((seen.st_dev, seen.st_ino), at_delete[0], name)
+        if not WINDOWS:
+            for folder in (destination, destination.parent, destination / "sd/3ds/nakagawa-lite/TEST00001/ms0"):
+                seen = folder.stat()
+                self.assertIn((seen.st_dev, seen.st_ino), at_delete[0], folder)
+
+    def test_a_flush_that_fails_keeps_the_old_export(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        n3ds_export.write_sd_folder(content, destination)
+        write_files(destination, ["sd/save"])
+        with mock.patch.object(n3ds_export, "_flush_folder", side_effect=OSError(5, "I/O error")):
+            n3ds_export.write_sd_folder(content, destination)
+        previous = next(destination.parent.glob(".TEST00001.previous-*"))
+        self.assertTrue((previous / "sd/save").is_file())
+        self.assertTrue((destination / "sd/save").is_file())
+
+    def test_a_link_in_a_leftover_is_not_gone_below(self) -> None:
+        destination = self.work / "exports" / "TEST00001"
+        content = self.content()
+        n3ds_export.write_sd_folder(content, destination)
+        elsewhere = self.work / "elsewhere"
+        write_files(elsewhere, ["read-only"])
+        (elsewhere / "read-only").chmod(0o444)
+        self.addCleanup((elsewhere / "read-only").chmod, 0o644)
+        leftover = destination.with_name(".TEST00001.partial-7")
+        write_files(leftover, ["sd/x"])
+        link = leftover / "sd/link"
+        if WINDOWS:
+            import _winapi
+
+            _winapi.CreateJunction(str(elsewhere), str(link))  # type: ignore[attr-defined,unused-ignore]
+        else:
+            link.symlink_to(elsewhere, target_is_directory=True)
+        n3ds_export.write_sd_folder(content, destination)
+        self.assertFalse((elsewhere / "read-only").stat().st_mode & 0o200)
+        self.assertTrue((elsewhere / "read-only").is_file())
+
+        # A walk that went below a link would clear the mark of what is behind it. A folder that
+        # the link test calls a link stands in for a junction where none can be made.
+        inside = self.work / "leftover"
+        write_files(inside, ["junction/read-only", "own"])
+        for name in ("junction/read-only", "own"):
+            (inside / name).chmod(0o444)
+            self.addCleanup((inside / name).chmod, 0o644)
+        real_is_link = n3ds_export._is_link
+        with mock.patch.object(n3ds_export, "_is_link",
+                               side_effect=lambda path: path.name == "junction" or real_is_link(path)):
+            n3ds_export._make_deletable(inside)
+        self.assertFalse((inside / "junction/read-only").stat().st_mode & 0o200)
+        self.assertTrue((inside / "own").stat().st_mode & 0o200)
 
     def test_a_swap_that_fails_puts_the_last_export_back(self) -> None:
         destination = self.work / "exports" / "TEST00001"

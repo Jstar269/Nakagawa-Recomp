@@ -261,8 +261,14 @@ saves and the log, which the console writes. It is replaced as a whole, and only
 build has passed every check. Files you put in it yourself, such as saves copied back from the
 console, are taken along to the new one; `nakagawa-export.json` beside `sd` lists what the
 build wrote. If the computer went off while the folder was being replaced, the next build puts the
-last one back. If you have made the folder anew by then, the last one stays beside it as
-`.<DISC_ID>.previous-<number>`: the build log names it, and no build deletes it.
+last one back. The last one stays beside the folder as `.<DISC_ID>.previous-<number>` in two
+cases: you made the folder anew before the next build, or a build was stopped after its new
+folder was in place and before it could mark the old one as replaced. No build deletes it. The
+build log names it and its size: "An earlier export was kept in `<folder>` (`<size>`). Check it for
+saves or other files you want before deleting it." Delete it by hand once you have what you want
+from it. Before an old folder is deleted, the files you put in it yourself are written through
+to the drive in the new one, so a power cut seconds after a build does not lose them. A link
+or folder junction in a leftover is deleted as a link; what it points to is not touched.
 Refusals have names ([failure codes](FAILURE_CODES.md)): a missing tool, a game that asks for the 64 MB of a
 later PSP, and a game whose program is too big are all refused before a file is written for
 the card. An enhanced or Ace build is refused too (`N3DS_EXPORT_STOCK_ONLY`).
