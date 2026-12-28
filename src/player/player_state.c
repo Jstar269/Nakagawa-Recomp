@@ -10647,8 +10647,12 @@ bool player_app_launch_game(PlayerApp *app, int game_index) {
     return started;
 }
 
+static bool player_first_age_scan_due(const PlayerApp *app);
+static bool player_play_asks_first(PlayerApp *app, int game_index);
+
 void player_app_discard_launch_request(PlayerApp *app) {
     app->request_launch = false;
+    app->request_launch_waits_for_age = false;
     app->launch_without_pack[0] = '\0';
     app->launch_replace_package[0] = '\0';
     app->launch_add_build[0] = '\0';
@@ -10660,12 +10664,17 @@ void player_app_discard_launch_request(PlayerApp *app) {
 int player_app_take_launch_request(PlayerApp *app, bool launch_job_outstanding) {
     if (!app->request_launch) return -1;
     int index = app->request_launch_index;
-    app->request_launch = false;
     if (launch_job_outstanding || app->launch_pending || app->is_game_running ||
         app->removal.running || index < 0 || index >= app->game_count) {
         player_app_discard_launch_request(app);
         return -1;
     }
+    if (app->request_launch_waits_for_age) {
+        if (player_first_age_scan_due(app)) return -1;      /* asked again in the next frame */
+        app->request_launch_waits_for_age = false;
+        if (player_play_asks_first(app, index)) return -1;
+    }
+    app->request_launch = false;
     /* Leave the choices for launch_begin to copy into the work. */
     return index;
 }
@@ -23394,7 +23403,8 @@ void player_outdated_scan_run(PlayerOutdatedScan *scan) {
 
 /* The same question on the launcher's own thread (PLAY, the build queue), which never waits for
    this player's identity: hashing the source tree can take seconds, so only the scan's worker does
-   it (#4820). Until the first scan has ended the answer is false. */
+   it (#4820). Until the first scan has ended the answer is false, and PLAY and the build queue wait
+   for that scan while it is due (player_first_age_scan_due). */
 static bool player_selected_package_known_outdated(const PlayerApp *app, const GameRecord *game) {
     char root[NK_MAX_PATH];
     return app && game && app->outdated.identity_known &&
@@ -23686,6 +23696,43 @@ static bool player_rebuild_other_package_builds(const PlayerApp *app, const Game
            strcmp(app->build_session.enhancement_package_id, game->enhancement_package_id) != 0;
 }
 
+/* The first scan of the session is asked for or running, so its answer is still to come. With no
+   source tree, or one that cannot be read, it ends without an answer and nothing waits. */
+static bool player_first_age_scan_due(const PlayerApp *app) {
+    return !app->outdated.identity_known &&
+           (app->outdated.scan_running || app->outdated.scan_requested);
+}
+
+/* Whether PLAY asks about the age of this game's package at all: only when a rebuild can follow
+   (its disc is there and it is not already waiting its turn) and Play anyway was not chosen. */
+static bool player_play_minds_age(const PlayerApp *app, const GameRecord *game) {
+    const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, game);
+    bool queued = entry && app->rebuild_queue.active &&
+                  (entry->state == PLAYER_REBUILD_PENDING ||
+                   entry->state == PLAYER_REBUILD_ACTIVE);
+    return !queued && !player_played_anyway(app, game->disc_id) && game->iso_path[0] &&
+           title_page_can_build_here(nk_platform_host_kind()) && player_outdated_scan_game(game) &&
+           nk_platform_file_exists(game->iso_path);
+}
+
+/* Shows the reminder in place of the launch when an older Nakagawa built the package. */
+static bool player_play_asks_first(PlayerApp *app, int game_index) {
+    const GameRecord *game = &app->games[game_index];
+    if (!player_play_minds_age(app, game) || !player_selected_package_known_outdated(app, game)) {
+        return false;
+    }
+    player_app_discard_launch_request(app);
+    app->outdated.reminder_visible = true;
+    app->outdated.reminder_game = player_game_identity(game);
+    return true;
+}
+
+bool player_app_play_waits_for_age(const PlayerApp *app, const GameRecord *game) {
+    if (!app || !game || !app->request_launch || !app->request_launch_waits_for_age) return false;
+    int index = app->request_launch_index;
+    return index >= 0 && index < app->game_count && game == &app->games[index];
+}
+
 bool player_app_request_play(PlayerApp *app, int game_index) {
     if (!app || game_index < 0 || game_index >= app->game_count) return false;
     const GameRecord *game = &app->games[game_index];
@@ -23695,22 +23742,12 @@ bool player_app_request_play(PlayerApp *app, int game_index) {
                            game->disc_id);
         return false;
     }
-    const PlayerRebuildEntry *entry = player_app_rebuild_entry(app, game);
-    bool queued = entry && app->rebuild_queue.active &&
-                  (entry->state == PLAYER_REBUILD_PENDING ||
-                   entry->state == PLAYER_REBUILD_ACTIVE);
-    /* Ask only when a rebuild can follow: its disc is there and it is not
-       already waiting its turn. A PLAY pressed before the first scan has ended
-       starts the game without asking: an older package still runs. */
-    if (!queued && !player_played_anyway(app, game->disc_id) && game->iso_path[0] &&
-        nk_platform_file_exists(game->iso_path) && player_selected_package_known_outdated(app, game)) {
-        player_app_discard_launch_request(app);
-        app->outdated.reminder_visible = true;
-        app->outdated.reminder_game = player_game_identity(game);
-        return false;
-    }
+    if (player_play_asks_first(app, game_index)) return false;
     player_app_request_launch(app, game_index);
-    return app->request_launch && app->request_launch_index == game_index;
+    if (!app->request_launch || app->request_launch_index != game_index) return false;
+    app->request_launch_waits_for_age =
+        player_first_age_scan_due(app) && player_play_minds_age(app, game);
+    return true;
 }
 
 bool player_app_rebuild_reminder_visible(const PlayerApp *app) {
@@ -24698,8 +24735,7 @@ void player_app_rebuild_queue_step(PlayerApp *app) {
             /* A queue the last session left starts beside the first scan; its worker says
                whether this package is still outdated. A game with no package needs no answer. */
             const bool rebuild = entry->kind == PLAYER_QUEUE_REBUILD;
-            if (rebuild && !app->outdated.identity_known &&
-                (app->outdated.scan_running || app->outdated.scan_requested)) return;
+            if (rebuild && player_first_age_scan_due(app)) return;
             if (rebuild && !player_selected_package_known_outdated(app, &target)) {
                 player_dev_log_add(app, "rebuild", "%s: package no longer outdated", entry->disc_id);
                 player_rebuild_queue_drop(queue, i--);

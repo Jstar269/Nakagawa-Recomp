@@ -5323,6 +5323,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     starting = game->disc_id[0] != '\0' &&
         ((app->launch_pending &&
           strcmp(app->launch_pending_disc_id, game->disc_id) == 0) ||
+         player_app_play_waits_for_age(app, game) ||
          (app->is_game_running && !app->child_window_ready && !player_app_game_stopping(app) &&
           strcmp(app->launch_session.disc_id, game->disc_id) == 0));
     running = !starting && game->disc_id[0] != '\0' && app->is_game_running &&
@@ -5556,7 +5557,7 @@ static PlayerUiPrimaryAction player_ui_fill_title(PlayerUiNk *player,
     player_ui_title_ace(player, app, index, out);
     out->primary_action_enabled = false;
     out->primary_action = PLAYER_UI_PRIMARY_NONE;
-    if (app->launch_pending) {
+    if (app->launch_pending || player_app_play_waits_for_age(app, game)) {
         /* The launch worker hands back STOP GAME or an error card. */
         out->primary_action_label = NK_UI_STR(ADAPTER_TITLE_ACTION_STARTING);
     } else if (player_app_game_stopping(app)) {

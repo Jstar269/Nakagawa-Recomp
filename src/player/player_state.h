@@ -1674,6 +1674,9 @@ struct PlayerApp {
     bool request_launch;
     int request_launch_index;
     PlayerGameIdentity request_launch_game;
+    /* PLAY was pressed before the first scan had said which packages an older Nakagawa built: the
+       request waits for that scan, and an older game then asks first (#4820). */
+    bool request_launch_waits_for_age;
     /* Factory reset's Reset button asked for the reset. The event loop runs
        it, because only it knows which background jobs are still working. */
     bool request_factory_reset;
@@ -4111,11 +4114,14 @@ bool player_app_set_nickname(PlayerApp *app, const char *nickname);
 
 /* PLAY for a game. An outdated game whose disc is in place asks first (the
    reminder: Rebuild now or Play anyway) unless Play anyway was chosen for it
-   this session; anything else asks the event loop to launch. Returns true when
-   the launch was asked for. A game never launches while a build of it runs, and a
+   this session; anything else asks the event loop to launch. While the first scan of
+   the session still runs, the launch waits for its answer in take_launch_request, and
+   the window keeps drawing. Returns true when the launch was asked for. A game never launches while a build of it runs, and a
    build of that game starting under its open reminder closes the reminder (the
    next rebuild_queue_step, or Play anyway itself), as its page says it rebuilds. */
 bool player_app_request_play(PlayerApp *app, int game_index);
+/* PLAY for this game waits for the first scan. Its page says the game is starting. */
+bool player_app_play_waits_for_age(const PlayerApp *app, const GameRecord *game);
 /* A build of this game runs: any of its packages (the one PLAY starts or
    another the build queue rebuilds) or its Android export. The game does not
    launch until it ends, so the title page offers no PLAY meanwhile. */

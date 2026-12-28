@@ -20,6 +20,9 @@
 #if !defined(_WIN32) && !defined(_WIN64)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(__linux__)
+#define _GNU_SOURCE   /* RTLD_NEXT and syscall() */
+#endif
 
 #include "nk_font.h"
 #include "nk_iso.h"
@@ -64,6 +67,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #define test_rmdir rmdir
+#endif
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <stdarg.h>
+#include <sys/syscall.h>
 #endif
 
 static const NkTitleEntry *lookup_title_snapshot(
@@ -115,6 +123,83 @@ static int s_path_limit_legs_not_run;
    passes the file-path limit (#3859). The gate in main() names them before any fixture is
    made and the run ends in SKIP (exit 77), never an assert on a scratch folder. */
 static int s_fixture_path_legs_not_run;
+
+/* The legs' own moves of a file that this host could not make with nk_rename_noreplace_utf8, because
+   its file system has neither hard links nor a rename that never replaces (#4718): VirtualBox shared
+   folders and some FUSE and network file systems. Any such move makes the run end in SKIP (exit 77). */
+static int s_file_moves_not_run;
+
+#if defined(__linux__) && defined(SYS_renameat2)
+/* Play such a file system on any other. This program's link() and syscall() come before libc's, for
+   the platform code too (as in test_posix_process.c). */
+static bool s_no_file_move_guard;
+
+int link(const char *from, const char *to) {
+    if (s_no_file_move_guard) {
+        errno = EPERM;
+        return -1;
+    }
+    return linkat(AT_FDCWD, from, AT_FDCWD, to, 0);
+}
+
+/* No call in this program or the platform code passes more than five arguments. */
+long syscall(long number, ...) {
+    static long (*next)(long, ...);
+    long a[5];
+    va_list args;
+    va_start(args, number);
+    for (int i = 0; i < 5; i++) a[i] = va_arg(args, long);
+    va_end(args);
+    if (s_no_file_move_guard && number == SYS_renameat2) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!next) *(void **)&next = dlsym(RTLD_NEXT, "syscall");
+    assert(next);
+    return next(number, a[0], a[1], a[2], a[3], a[4]);
+}
+
+/* Whether the system itself says, for the file `from`, that this file system has neither call. Asked
+   without the code under test, so a fault there is never taken for one of the host. */
+static bool host_cannot_guard_file_moves(const char *from) {
+    char probe[NK_MAX_PATH + 16];
+    struct stat st;
+    int written = snprintf(probe, sizeof(probe), "%s.probe", from);
+    assert(written > 0 && (size_t)written < sizeof(probe));
+    assert(lstat(from, &st) == 0 && S_ISREG(st.st_mode));
+    if (link(from, probe) == 0) {
+        assert(unlink(probe) == 0);
+        return false;
+    }
+    if (errno != EPERM && errno != ENOSYS && errno != EOPNOTSUPP && errno != ENOTSUP) return false;
+    if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, probe, 1u /* RENAME_NOREPLACE */) == 0) {
+        assert(rename(probe, from) == 0);
+        return false;
+    }
+    /* 9p (a Windows drive in WSL), NFS, VirtualBox, Ceph and some FUSE file systems answer any flag
+       with EINVAL (renameat2(2)); most of them have hard links, and then no move is lost. */
+    return errno == EINVAL || errno == ENOSYS || errno == EOPNOTSUPP;
+}
+#endif
+
+/* A leg moves a file of its own fixture out of the way. Where the host has no move that never
+   replaces, the code under test must refuse this one and leave the file; that move is NOT_RUN by
+   name, and the leg goes on with a plain rename in its own scratch folder. */
+static void fixture_move_file(const char *from, const char *to) {
+    int moved = nk_rename_noreplace_utf8(from, to);
+#if defined(__linux__) && defined(SYS_renameat2)
+    if (moved != 0 && host_cannot_guard_file_moves(from)) {
+        assert(moved == -1 && nk_platform_path_missing(to) && nk_platform_file_exists(from));
+        if (s_file_moves_not_run++ == 0 && !s_no_file_move_guard) {
+            printf("[LAUNCH_TEST] NOT_RUN: moving a file with nk_rename_noreplace_utf8: the file "
+                   "system of %s has neither hard links nor renameat2's RENAME_NOREPLACE (#4718)\n",
+                   from);
+        }
+        moved = rename(from, to);
+    }
+#endif
+    assert(moved == 0);
+}
 
 /* A folder link at link_path leading to target: a symlink on POSIX, a junction (which needs
    no rights) on Windows. False where the host cannot make one. */
@@ -5300,6 +5385,33 @@ static int memstick_journal_probe(const char *phase, const char *saves) {
 
 static void memstick_start_journal_probe(const char *saves, const char *phase, int expected);
 
+/* #4718: on a file system with neither hard links nor RENAME_NOREPLACE this whole test aborted at the
+   first of its own file moves. Such a move is now NOT_RUN by name, and still replaces nothing. */
+static void test_fixture_move_names_a_host_without_a_guard(const char *base) {
+#if defined(__linux__) && defined(SYS_renameat2)
+    puts("[LAUNCH_TEST] A file system without a move that never replaces is named (played)");
+    char from[NK_MAX_PATH], to[NK_MAX_PATH];
+    const int not_run = s_file_moves_not_run;
+    memstick_fixture_path(from, base, "fixture-move-from");
+    memstick_fixture_path(to, base, "fixture-move-to");
+    write_file_utf8(from, "moved");
+    s_no_file_move_guard = true;
+    assert(host_cannot_guard_file_moves(from));
+    fixture_move_file(from, to);
+    assert(s_file_moves_not_run == not_run + 1 && nk_platform_path_missing(from));
+    assert_file_text(to, "moved");
+    write_file_utf8(from, "second");
+    assert(nk_rename_noreplace_utf8(from, to) != 0);
+    assert_file_text(to, "moved");
+    assert_file_text(from, "second");
+    s_no_file_move_guard = false;
+    s_file_moves_not_run = not_run;      /* a played one is no leg this host lost */
+    assert(nk_remove_utf8(to) == 0 && nk_remove_utf8(from) == 0);
+#else
+    (void)base;
+#endif
+}
+
 static void test_memstick_full_legacy(const char *base) {
     puts("[LAUNCH_TEST] Full legacy stick, owned program and interrupted promotion");
     char saves[NK_MAX_PATH], source[NK_MAX_PATH], pbp[NK_MAX_PATH], iso[NK_MAX_PATH];
@@ -5371,7 +5483,7 @@ static void test_memstick_full_legacy(const char *base) {
     assert(state.state == NK_MEMSTICK_STATE_MOVING);
     nk_memstick_layout_free(&state);
     memstick_fixture_path(path, saves, "fixture-prior-record");
-    assert(nk_rename_noreplace_utf8(occupied, path) == 0);
+    fixture_move_file(occupied, path);
     nk_platform_file_lock_release(&lock);
     nk_memstick_save_plan_free(&plan);
 
@@ -5862,7 +5974,7 @@ static void test_memstick_loose_occupant_blocks_resume(const char *base) {
     assert(nk_platform_path_missing(paths.stick));
     free(progress);
 
-    assert(nk_rename_noreplace_utf8(next, kept) == 0);
+    fixture_move_file(next, kept);
     memstick_start_journal_probe(saves, "complete", 0);
     assert_file_text(next, legacy_bytes);
     assert_file_text(old_next, legacy_bytes);
@@ -7009,7 +7121,7 @@ static void memstick_stopped_promotion(const char *base, const char *folder, boo
            NK_MEMSTICK_SHARED_REFUSED);
     assert(strstr(error, "MIGRATION_SOURCE_RECORD_IO") && nk_platform_dir_exists(paths.stick));
     nk_memstick_save_plan_free(&plan);
-    assert(nk_rename_noreplace_utf8(occupied, aside) == 0);
+    fixture_move_file(occupied, aside);
 
     char *marker_text = read_text_file(marker);
     assert(marker_text);
@@ -8234,7 +8346,7 @@ static void test_memstick_move_again_after_the_by_hand_steps(const char *base) {
         assert(memstick_start_move(saves, error, sizeof(error)) == NK_MEMSTICK_SHARED_REFUSED);
         assert(strstr(error, "MIGRATION_SOURCE_RECORD_IO"));
         memstick_fixture_path(aside, saves, "fixture-prior-record");
-        assert(nk_rename_noreplace_utf8(second, aside) == 0);
+        fixture_move_file(second, aside);
         char *recorded = read_text_file(first);
         assert(recorded && strstr(recorded, "\"slot\":\"TEST05101\""));
         memstick_write_aged_file(first, recorded, 1600000000u);
@@ -8366,7 +8478,7 @@ static void test_memstick_promotion_verifies_the_whole_stick(const char *base) {
     assert(strstr(error, "MIGRATION_SOURCE_RECORD_IO"));
     assert(nk_platform_path_missing(paths.staging) && nk_platform_dir_exists(paths.stick));
     memstick_fixture_path(aside, saves, "fixture-prior-record");
-    assert(nk_rename_noreplace_utf8(record, aside) == 0);
+    fixture_move_file(record, aside);
 
     /* After the rename: a promoted file no longer holds the planned bytes. */
     memstick_fixture_path(path, paths.stick, "NOTE.BIN");
@@ -10519,6 +10631,7 @@ int main(int argc, char **argv) {
     test_memstick_bring_in_names_a_too_long_path(base);
     test_memstick_bring_in_damaged_journal_is_not_a_long_path(base);
     test_memstick_bring_in_checks_nested_folders(base);
+    test_fixture_move_names_a_host_without_a_guard(base);
     test_memstick_full_legacy(base);
     test_homebrew_new_version_takes_the_folder(base);
     test_homebrew_old_records_follow_the_move(base);
@@ -11541,7 +11654,7 @@ int main(int argc, char **argv) {
            "which Android does through TitleActivity; every other subtest passed\n");
     return 77;
 #else
-    if (s_link_legs_not_run > 0 || s_path_limit_legs_not_run > 0) {
+    if (s_link_legs_not_run > 0 || s_path_limit_legs_not_run > 0 || s_file_moves_not_run > 0) {
         native_test_assert_real_config_untouched();
         if (s_link_legs_not_run > 0)
             printf("SKIP launch_resolution_test (exit 77): %d link-escape leg(s) of the review "
@@ -11551,6 +11664,10 @@ int main(int argc, char **argv) {
             printf("SKIP launch_resolution_test (exit 77): %d Memory Stick path-limit leg(s) "
                    "were NOT_RUN because their paths pass this host's file-path limit; each is "
                    "named above (#3854)\n", s_path_limit_legs_not_run);
+        if (s_file_moves_not_run > 0)
+            printf("SKIP launch_resolution_test (exit 77): %d move(s) of a file with "
+                   "nk_rename_noreplace_utf8 were NOT_RUN because this file system has no move "
+                   "that never replaces; the legs around them ran (#4718)\n", s_file_moves_not_run);
         printf("SKIP launch_resolution_test (exit 77): every other subtest passed\n");
         return 77;
     }

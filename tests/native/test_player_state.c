@@ -11755,6 +11755,31 @@ static void test_outdated_judges_the_selected_package(PlayerApp *app, const char
         app->request_launch = false;
         assert(!player_app_request_play(app, 0) && player_app_rebuild_reminder_visible(app));
     }
+    /* #4820: while that scan is asked for (0) or runs (1), PLAY waits for its answer, frame after
+       frame, and hashes nothing itself. The old package then asks first, as at any other time. A
+       scan that ends without an answer (2) lets the game start. */
+    for (int phase = 0; phase < 3; ++phase) {
+        const bool scan_requested = app->outdated.scan_requested;
+        size_t hashed = files_hashed();
+        app->outdated.reminder_visible = false;
+        app->outdated.identity_known = false;
+        app->outdated.scan_requested = phase == 0;
+        app->outdated.scan_running = phase != 0;
+        assert(player_app_request_play(app, 0) && !player_app_rebuild_reminder_visible(app));
+        for (int frame = 0; frame < 3; ++frame) {
+            assert(player_app_take_launch_request(app, false) == -1);
+            assert(app->request_launch && player_app_play_waits_for_age(app, game));
+        }
+        assert(files_hashed() == hashed && !app->outdated.identity_known);
+        app->outdated.scan_requested = scan_requested;
+        app->outdated.scan_running = false;
+        app->outdated.identity_known = phase != 2;
+        assert(player_app_take_launch_request(app, false) == (phase == 2 ? 0 : -1));
+        assert(player_app_rebuild_reminder_visible(app) == (phase != 2) && !app->request_launch);
+        assert(!player_app_play_waits_for_age(app, game));
+        app->outdated.identity_known = true;
+        app->outdated.reminder_visible = true;
+    }
     {
         /* --prepare keeps or rebuilds each of the two on its own age. */
         assert(player_app_selected_package_outdated(app, game));
