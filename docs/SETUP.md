@@ -507,7 +507,7 @@ can clear the shared library cache at `<data root>/cache/shared-libraries/`.
 
 | Folder | Holds | To remove it |
 | --- | --- | --- |
-| `data/` | the library, built games and their build cache, expanded or converted discs and decrypted files (`discs\<DISC_ID>`, `titles\<DISC_ID>`), imported fonts, downloaded build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside instead of deleting them. |
+| `data/` | the library, built games and their build cache, expanded or converted discs and decrypted files (`discs\<DISC_ID>`, `titles\<DISC_ID>`), imported fonts, downloaded or unpacked build tools | **Remove from library** on a game removes what Nakagawa built for it; its disc copy and decrypted files go only when you tick them, and the size is shown first. **Settings > Factory reset** moves the folders aside instead of deleting them. |
 | `cache/` | the platform cache folder | Close the player and delete the folder |
 | `saves/` | the shared `Memory Stick`, the older per-game folders, `Kept copies` and the layout record ([what each is](#your-saves-the-shared-memory-stick)) | **Remove from library** keeps a game's saves unless you tick them; then it backs them up first and deletes only the game's own saves on the shared stick. Otherwise delete the folder by hand |
 | `config/` | `settings.json` | **Factory reset**, or delete the folder |
@@ -1466,7 +1466,8 @@ with no options it opens the launcher window and your usual library.
   is written, and a `.cso`, `.zso` or `.chd` once it is expanded, after which the expansion is removed again
   (`DISC_IMAGE_WRONG_DISC`). A compressed image that holds no PSP game, or names no disc ID, is refused as well,
   and that also leaves the folder as it was. It then sets up the game's files, and builds the game for your PC with the build tools in
-  the ZIP's `prereqs\` folder, without a window and without asking anything. It prints `progress <0 to 1> <text>`
+  the ZIP (unpacked into `tools\` in the folder given with `--user-data-root` the first time), without a window and
+  without asking anything. It prints `progress <0 to 1> <text>`
   lines as it goes and ends with the reason when it stops. `--game` is the same as `--iso`. The authentic build is
   always made; when the settings choose Ace for the game, its Ace build follows. Run again with nothing to do, it
   says `Already built: the game` (and `Already built: its Ace build` with Ace) and exits 0; after an update of
@@ -2160,7 +2161,8 @@ it needs all of the following:
   entry is skipped, because it names a folder under the one the player started from.
 - On a Windows release install (the player in `bin/` with `source/` beside it, from the
   ZIP or the installer), BUILD GAME and **Report a problem** run only the release's
-  own Python in `prereqs/` or the one the player downloaded into its data folder. They
+  own Python, from `prereqs/` or from the folder the ZIP's tools are unpacked into (below),
+  or the one the player downloaded into its data folder. They
   never start a Python named by `PYTHON`, found in `C:\msys64` or found on `PATH`, not
   even to check its version ([#3749](https://github.com/Jstar269/nakagawa-recomp/issues/3749)).
   Without one of their own, BUILD GAME offers the download and **Report a problem**
@@ -2183,6 +2185,28 @@ does not hash the bundled files, about 730 files and 130 MB, so a build starts a
 packaging verifies them. **Settings → Third-party notices** then lists the
 bundled components; **Open license texts** opens `prereqs/notices`. **Remove build tools** never
 touches `prereqs/`.
+
+The Windows ZIP holds the build tools and the source tree packed, so that unpacking the download
+takes seconds ([#4266](https://github.com/Jstar269/nakagawa-recomp/issues/4266)): `prereqs/build-tools.zip`
+and `source.zip`, with `prereqs/unpack-list.txt` naming every file of the two folders with its size and
+SHA-256. The library and the demos work at once. The first BUILD GAME, `--prepare` or
+**Report a problem** unpacks both archives to `tools\<name>\` in the data folder (`bin\data\tools\` in a
+portable copy), shows **Unpacking the build tools** with a progress bar and **Cancel**, and then goes on by
+itself. `<name>` is the start of the list's own SHA-256.
+
+- The folder gets its name only when every file in it matches the list and is on the disk. A
+  **Cancel**, a full disk, a crash or a power cut leaves nothing a build would use, and the next try
+  starts over. With too little free space the player says so before it writes anything.
+- The ZIP's own folder is only read, so it can be read-only. A file there that differs from the list
+  is refused with `PREREQUISITE_BUNDLE_INVALID`.
+- A second window waits for the first one's unpacking and uses its result.
+- After an update the first build unpacks the new release's tools. The old folder is deleted once the
+  new one is checked, unless a build runs.
+- The tools take about 240 MB there. **Remove build tools** deletes them; the next build unpacks them
+  again.
+
+The installer, the Linux archive and a source checkout hold their folders unpacked and use them in
+place.
 
 When a pinned Windows prerequisite is missing, BUILD GAME opens one consent
 card showing each component's name, version, source host, download size, and

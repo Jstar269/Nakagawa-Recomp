@@ -22,6 +22,7 @@
 #include "nk_launch.h"
 #include "nk_platform.h"
 #include "nk_shared_helpers.h"
+#include "nk_zip.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -279,6 +280,7 @@ static bool prerequisite_needs_package_record(const PackagePrerequisite *item) {
 
 static bool bundle_join(char *out, size_t out_size, const char *root, const char *relative);
 static bool bundle_relative_path_safe(const char *path);
+static bool bundle_is_packed(const char *bundle_root);
 
 #ifdef NK_PLAYER_STATE_TEST_SEAMS
 NkEntryKind (*package_builder_inspect_entry)(const char *, uint64_t *) = nk_platform_inspect_entry;
@@ -489,7 +491,8 @@ bool package_builder_gcc_version_folder(const char *package_version, char *out, 
 static PackageToolsStatus prerequisite_files(PackagePrerequisiteList *list, const char *root,
                                               const PackagePrerequisite *item,
                                               const NkJsonNode *installed,
-                                              const NkJsonNode *record, bool downloaded) {
+                                              const NkJsonNode *record, bool downloaded,
+                                              bool packed) {
     PackageToolsStatus worst = PACKAGE_TOOLS_OK;
 #define PREREQUISITE_FILE_CHECK(relative) do { \
         PackageToolsStatus found_ = prerequisite_file(list, root, (relative), installed); \
@@ -508,7 +511,8 @@ static PackageToolsStatus prerequisite_files(PackagePrerequisiteList *list, cons
             if (n < 0 || (size_t)n >= sizeof(relative))
                 return tools_note(list, PACKAGE_TOOLS_INCOMPLETE,
                                   "installed.json is damaged: a file of %s", item->id);
-            PREREQUISITE_FILE_CHECK(relative);
+            /* Packed (#4266): package_builder_unpack_tools checks each one. */
+            if (!packed) PREREQUISITE_FILE_CHECK(relative);
         }
     }
     const NkJsonNode *notices = nk_json_obj_get(record, "notices");
@@ -567,6 +571,7 @@ static void prerequisite_payload_folder(PackagePrerequisiteList *list, const cha
 
 static void mark_prerequisites(PackagePrerequisiteList *list, const char *root_path,
                                bool downloaded) {
+    const bool packed = !downloaded && bundle_is_packed(root_path);
     list->status = PACKAGE_TOOLS_OK;
     list->problem[0] = '\0';
     list->cause = PACKAGE_TOOLS_CAUSE_NONE;
@@ -657,7 +662,7 @@ static void mark_prerequisites(PackagePrerequisiteList *list, const char *root_p
         PackagePrerequisite *item = &list->items[i];
         NkJsonNode *record = nk_json_obj_get(installed, item->id);
         PackageToolsStatus status = nk_json_is_object(record)
-            ? prerequisite_files(list, root_path, item, installed, record, downloaded)
+            ? prerequisite_files(list, root_path, item, installed, record, downloaded, packed)
             : tools_note(list, PACKAGE_TOOLS_INCOMPLETE, "installed.json has no entry for %s",
                          item->id);
         if (status == PACKAGE_TOOLS_UNCHECKED) break;
@@ -723,6 +728,8 @@ PackageToolsStatus package_builder_per_user_tools_status(const char *cli_path, c
 
 #define PACKAGE_BUNDLE_RECORD "installed.json"
 #define PACKAGE_BUNDLE_INVENTORY "bundle-inventory.txt"
+/* In the prereqs/ of a ZIP that holds its tools packed (#4266): what is packed, file by file. */
+#define UNPACK_LIST "unpack-list.txt"
 #define PACKAGE_BUNDLE_FIX " Extract the release zip again into a short folder path and keep its bin, source and prereqs folders together."
 /* The bundle's MSYS2 UCRT64 prefix, which a bundle build names as its VULKAN_SDK
  * (#4199), and the Vulkan header and loader import library the title build needs
@@ -748,12 +755,13 @@ static bool bundle_join(char *out, size_t out_size, const char *root, const char
                                NK_SHARED_PATH_JOIN_ALWAYS, flags);
 }
 
-/* An inventory path is relative, '/'-separated, inside python/, msys64/ or
- * notices/, and has no empty, "." or ".." segment. */
-static bool bundle_relative_path_safe(const char *path) {
-    if (!path || !path[0] || path[0] == '/') return false;
-    if (strncmp(path, "python/", 7) != 0 && strncmp(path, "msys64/", 7) != 0 &&
-        strncmp(path, "notices/", 8) != 0) return false;
+static bool bundle_is_packed(const char *bundle_root) {
+    char path[NK_MAX_PATH];
+    return bundle_join(path, sizeof(path), bundle_root, UNPACK_LIST) && nk_platform_file_exists(path);
+}
+
+/* Relative, '/'-separated, with no empty, "." or ".." segment. */
+static bool relative_path_plain(const char *path) {
     const char *segment = path;
     for (;;) {
         const char *end = strchr(segment, '/');
@@ -766,6 +774,12 @@ static bool bundle_relative_path_safe(const char *path) {
         if (!end) return true;
         segment = end + 1;
     }
+}
+
+/* An inventory path is a plain one inside python/, msys64/ or notices/. */
+static bool bundle_relative_path_safe(const char *path) {
+    return (strncmp(path, "python/", 7) == 0 || strncmp(path, "msys64/", 7) == 0 ||
+            strncmp(path, "notices/", 8) == 0) && relative_path_plain(path);
 }
 
 static bool bundle_sha256_equal(const char *left, const char *right) {
@@ -952,6 +966,9 @@ PackageBundleStatus package_builder_check_bundled_prerequisites(
     }
     if (root) nk_json_free(root);
     if (status != PACKAGE_BUNDLE_VALID) return status;
+    /* The files of a packed ZIP are checked as they are unpacked (#4266), and again below in the
+       unpacked folder, which holds the inventory. */
+    if (bundle_is_packed(bundle_root)) return PACKAGE_BUNDLE_VALID;
     return bundle_check_inventory(bundle_root, file_count, unpacked_bytes, error, error_size);
 }
 
@@ -2830,6 +2847,632 @@ static bool package_build_lock_visit(const char *name, bool is_dir, void *ctx) {
     return false;
 }
 
+static void package_build_lock_scan(PackageBuildLockScan *scan, const char *data_root,
+                                    char *locks_dir, size_t locks_dir_size) {
+    memset(scan, 0, sizeof(*scan));
+    scan->locks_dir = locks_dir;
+    int n = snprintf(locks_dir, locks_dir_size, "%s%clocks", data_root,
+                     nk_platform_path_separator());
+    if (n < 0 || (size_t)n >= locks_dir_size) {
+        package_build_lock_problem(scan, PACKAGE_LOCK_SCAN_LIST_FAILED, data_root, false);
+    } else if (!nk_platform_list_dir_report_skipped(locks_dir, package_build_lock_visit,
+                                                   package_build_lock_skipped, scan) &&
+               !scan->held && !nk_platform_path_missing(locks_dir)) {
+        /* The strict walk: a listing that stops on a read error, not at its normal end,
+           may have missed a held lock. No locks folder means no build has run. */
+        package_build_lock_problem(scan, PACKAGE_LOCK_SCAN_LIST_FAILED, locks_dir, false);
+    }
+}
+
+/* ---- The packed tools of the Windows ZIP (#4266) ------------------------- */
+
+#define UNPACK_LOCK "unpack-tools.lock"
+#define UNPACK_LIST_HEAD "nakagawa-unpack-list 1 "
+#define UNPACK_LIST_MAX_BYTES (8u * 1024u * 1024u)
+/* The digits of the list's SHA-256 that name its folder: few, since they lengthen every path. */
+#define UNPACK_NAME_DIGITS 12u
+/* Files are put on the disk this many at a time, side by side: one after the other each waits
+   for the drive. */
+#define UNPACK_SYNC_FILES 128u
+#define UNPACK_SYNC_THREADS 8u
+/* What a file takes on the drive beyond its size, at most: the rest of its last cluster. */
+#define UNPACK_CLUSTER_BYTES 4096u
+
+static const char k_unpack_action[] = "unpack the build tools";
+static const char *const k_unpack_archives[] = {"source.zip", "prereqs/build-tools.zip"};
+
+typedef struct {
+    const char *path;   /* "source/..." or "prereqs/...", in the list's text */
+    char *sha256;       /* 64 lowercase hex digits, there too */
+    uint64_t size;
+    bool written;
+} UnpackFile;
+
+/* A folder of the unpacked tree: the first `length` bytes of a file's path. */
+typedef struct {
+    size_t file;
+    size_t length;
+} UnpackFolder;
+
+typedef struct {
+    char *text;
+    UnpackFile *files;              /* in ascending order of their paths */
+    size_t count;
+    UnpackFolder *folders;          /* each once, before the ones in it */
+    size_t folder_count;
+    uint64_t total_bytes;
+    char identity[4][65];
+    char name[UNPACK_NAME_DIGITS + 1u];
+    char package_root[NK_MAX_PATH]; /* the folder that holds bin/, source/ and prereqs/ */
+} UnpackList;
+
+/* The folder that holds bin/, source/ and prereqs/: the bundle's parent. */
+static bool unpack_package_root(const char *install_root, char *out, size_t out_size) {
+    if (!package_builder_bundled_prerequisites_root(install_root, out, out_size)) return false;
+    size_t len = strlen(out);
+    while (len && out[len - 1u] != '/' && out[len - 1u] != '\\') len--;
+    out[len ? len - 1u : 0u] = '\0';
+    return len > 1u;
+}
+
+static void unpack_list_free(UnpackList *list) {
+    free(list->text);
+    free(list->files);
+    free(list->folders);
+    memset(list, 0, sizeof(*list));
+}
+
+bool package_builder_tools_packed(const char *install_root) {
+    char prereqs[NK_MAX_PATH];
+    return package_builder_bundled_prerequisites_root(install_root, prereqs, sizeof(prereqs)) &&
+           bundle_is_packed(prereqs);
+}
+
+/* 64 lowercase hex digits and `end` after them. */
+static bool unpack_digest(const char *text, char end) {
+    for (size_t i = 0; i < 64u; i++) {
+        if (!((text[i] >= '0' && text[i] <= '9') || (text[i] >= 'a' && text[i] <= 'f'))) return false;
+    }
+    return text[64] == end;
+}
+
+static bool unpack_add_folders(UnpackList *list, size_t file) {
+    const char *path = list->files[file].path;
+    const char *before = file ? list->files[file - 1u].path : "";
+    size_t same = 0;
+    while (path[same] && path[same] == before[same]) same++;
+    for (size_t i = same; path[i]; i++) {
+        if (path[i] != '/') continue;
+        if ((list->folder_count & 63u) == 0u) {
+            UnpackFolder *more = (UnpackFolder *)realloc(
+                list->folders, (list->folder_count + 64u) * sizeof(*more));
+            if (!more) return false;
+            list->folders = more;
+        }
+        list->folders[list->folder_count].file = file;
+        list->folders[list->folder_count++].length = i;
+    }
+    return true;
+}
+
+/* The rows of the list: "<sha256> <size> <path>", in ascending order. NULL, or the detail of the
+   refusal. */
+static const char *unpack_list_rows(UnpackList *list, char *text, size_t lines) {
+    list->files = (UnpackFile *)calloc(lines, sizeof(*list->files));
+    if (!list->files) return "there is not enough memory for the unpack list";
+    while (*text) {
+        char *end = strchr(text, '\n');
+        char *stop = NULL;
+        if (!end || end - text < 68 || !unpack_digest(text, ' ') ||
+            !isdigit((unsigned char)text[65])) return "a line of the unpack list is malformed";
+        *end = '\0';
+        UnpackFile *file = &list->files[list->count];
+        errno = 0;
+        file->size = strtoull(text + 65, &stop, 10);
+        file->sha256 = text;
+        file->path = stop + 1;
+        text[64] = '\0';
+        if (errno != 0 || *stop != ' ' || !relative_path_plain(file->path) ||
+            (strncmp(file->path, "source/", 7) != 0 && strncmp(file->path, "prereqs/", 8) != 0) ||
+            (list->count && strcmp(list->files[list->count - 1u].path, file->path) >= 0) ||
+            file->size > UINT64_MAX - list->total_bytes) {
+            return "a line of the unpack list is malformed";
+        }
+        list->total_bytes += file->size;
+        if (!unpack_add_folders(list, list->count++)) {
+            return "there is not enough memory for the unpack list";
+        }
+        text = end + 1;
+    }
+    return list->count ? NULL : "the unpack list names no file";
+}
+
+static bool unpack_list_load(const char *install_root, UnpackList *list, char *error,
+                             size_t error_size) {
+    char path[NK_MAX_PATH];
+    unsigned char *contents = NULL;
+    size_t size = 0;
+    memset(list, 0, sizeof(*list));
+    if (!unpack_package_root(install_root, list->package_root, sizeof(list->package_root)) ||
+        !bundle_join(path, sizeof(path), list->package_root, "prereqs/" UNPACK_LIST) ||
+        nk_read_file_bounded(path, UNPACK_LIST_MAX_BYTES, &contents, &size) != NK_READ_FILE_OK) {
+        (void)bundle_invalid(error, error_size, "the unpack list could not be read", UNPACK_LIST);
+        return false;
+    }
+    list->text = (char *)contents;
+    NkSha256 hash;
+    uint8_t digest[32];
+    nk_sha256_init(&hash);
+    nk_sha256_update(&hash, contents, size);
+    nk_sha256_finish(&hash, digest);
+    for (size_t i = 0; i < UNPACK_NAME_DIGITS; i++) {
+        list->name[i] = "0123456789abcdef"[(digest[i / 2u] >> (i % 2u ? 0 : 4)) & 15u];
+    }
+    const size_t head = sizeof(UNPACK_LIST_HEAD) - 1u;
+    const char *detail = "the unpack list is damaged";
+    if (strlen(list->text) == size && size > head + 4u * 65u &&
+        memcmp(list->text, UNPACK_LIST_HEAD, head) == 0) {
+        size_t lines = 0;
+        bool whole = true;
+        for (size_t i = 0; i < 4u; i++) {
+            const char *part = list->text + head + i * 65u;
+            whole = whole && unpack_digest(part, i < 3u ? ' ' : '\n');
+            memcpy(list->identity[i], part, 64u);
+        }
+        for (const char *at = list->text; (at = strchr(at, '\n')) != NULL; at++) lines++;
+        if (whole) detail = unpack_list_rows(list, list->text + head + 4u * 65u, lines);
+    }
+    if (!detail) return true;
+    (void)bundle_invalid(error, error_size, detail, UNPACK_LIST);
+    unpack_list_free(list);
+    return false;
+}
+
+bool package_builder_packed_build_identity(const char *install_root, char out[4][65]) {
+    UnpackList list;
+    if (!package_builder_tools_packed(install_root) || !unpack_list_load(install_root, &list, NULL, 0u)) {
+        return false;
+    }
+    memcpy(out, list.identity, sizeof(list.identity));
+    unpack_list_free(&list);
+    return true;
+}
+
+/* <data_root>/tools/<name><suffix> */
+static bool unpack_folder(char *out, size_t out_size, const char *data_root, const char *name,
+                          const char *suffix) {
+    char sep = nk_platform_path_separator();
+    int n = snprintf(out, out_size, "%s%ctools%c%s%s", data_root, sep, sep, name, suffix);
+    return n > 0 && (size_t)n < out_size;
+}
+
+/* Whether the unpacked folder has every file with its size. When a file is not there, *gone names it. */
+static bool unpack_whole(const char *folder, const UnpackList *list, const char **gone) {
+    char path[NK_MAX_PATH];
+    if (!nk_platform_dir_exists(folder)) return false;
+    for (size_t i = 0; i < list->count; i++) {
+        const UnpackFile *file = &list->files[i];
+        int64_t size = bundle_join(path, sizeof(path), folder, file->path)
+            ? nk_platform_get_file_size(path) : -1;
+        /* On Windows a folder reports size 0, so only an empty file needs the type check. */
+        if (size < 0 || (uint64_t)size != file->size ||
+            (size == 0 && !nk_platform_file_exists(path))) {
+            if (gone) *gone = file->path;
+            return false;
+        }
+    }
+    return true;
+}
+
+PackageUnpackState package_builder_tools_root(const char *install_root, const char *data_root,
+                                              char *out_root, size_t out_size,
+                                              char *error, size_t error_size) {
+    char folder[NK_MAX_PATH];
+    UnpackList list;
+    if (error && error_size) error[0] = '\0';
+    if (out_root && out_size) out_root[0] = '\0';
+    if (!package_builder_tools_packed(install_root)) {
+        if (install_root) safe_str_copy(out_root, out_size, install_root);
+        return PACKAGE_UNPACK_NONE;
+    }
+    if (!unpack_list_load(install_root, &list, error, error_size)) return PACKAGE_UNPACK_INVALID;
+    PackageUnpackState state = PACKAGE_UNPACK_NEEDED;
+    const char *gone = NULL;
+    if (data_root && data_root[0] && unpack_folder(folder, sizeof(folder), data_root, list.name, "") &&
+        unpack_whole(folder, &list, &gone) && bundle_join(out_root, out_size, folder, "source")) {
+        state = PACKAGE_UNPACK_READY;
+    }
+    if (gone) (void)bundle_invalid(error, error_size, "a file of the unpacked tools is gone", gone);
+    unpack_list_free(&list);
+    return state;
+}
+
+typedef struct {
+    UnpackList *list;
+    PackageUnpackProgress progress;
+    void *context;
+    char part[NK_MAX_PATH];              /* the folder written to, <name>.part */
+    size_t unsynced[UNPACK_SYNC_FILES];  /* files written and not yet put on the disk */
+    size_t unsynced_count;
+    size_t first_folder;                 /* of the folders being put on the disk */
+    int sync_errors[UNPACK_SYNC_FILES];  /* by slot, as sync_failed */
+    bool sync_failed[UNPACK_SYNC_FILES];
+    uint64_t done_bytes;
+    PackageUnpackResult result;
+    char *code;
+    size_t code_size;
+    char *message;
+    size_t message_size;
+} UnpackJob;
+
+static bool unpack_fail(UnpackJob *job, int os_error) {
+    job->result = PACKAGE_UNPACK_FAILED;
+    prereq_storage_failure(os_error, k_unpack_action, "DISK_WRITE_FAILED", job->code,
+                           job->code_size, job->message, job->message_size);
+    return false;
+}
+
+static bool unpack_fail_memory(UnpackJob *job) {
+#if defined(_WIN32) || defined(_WIN64)
+    return unpack_fail(job, ERROR_NOT_ENOUGH_MEMORY);
+#else
+    return unpack_fail(job, ENOMEM);
+#endif
+}
+
+static bool unpack_fail_package(UnpackJob *job, const char *detail, const char *subject) {
+    job->result = PACKAGE_UNPACK_FAILED;
+    if (job->code && job->code_size) snprintf(job->code, job->code_size, "PREREQUISITE_BUNDLE_INVALID");
+    (void)bundle_invalid(job->message, job->message_size, detail, subject);
+    return false;
+}
+
+static bool unpack_go_on(UnpackJob *job) {
+    if (!job->progress || job->progress(job->context, job->done_bytes, job->list->total_bytes)) return true;
+    job->result = PACKAGE_UNPACK_STOPPED;
+    return false;
+}
+
+static void unpack_sync_file(void *ctx, size_t slot) {
+    UnpackJob *job = (UnpackJob *)ctx;
+    char path[NK_MAX_PATH];
+    job->sync_failed[slot] = true;
+    if (!bundle_join(path, sizeof(path), job->part, job->list->files[job->unsynced[slot]].path)) return;
+    nk_platform_clear_stream_error();
+    FILE *file = nk_fopen_utf8(path, "r+b");
+    bool synced = file && nk_platform_sync_file(file);
+    if (file && fclose(file) != 0) synced = false;
+    if (!synced) job->sync_errors[slot] = nk_platform_last_stream_error();
+    job->sync_failed[slot] = !synced;
+}
+
+static bool unpack_sync(UnpackJob *job, size_t count, void (*sync)(void *ctx, size_t slot)) {
+    (void)nk_platform_run_slots(count, UNPACK_SYNC_THREADS, sync, job);
+    for (size_t i = 0; i < count; i++) {
+        if (job->sync_failed[i]) return unpack_fail(job, job->sync_errors[i]);
+    }
+    return true;
+}
+
+static bool unpack_sync_files(UnpackJob *job) {
+    const size_t count = job->unsynced_count;
+    job->unsynced_count = 0;
+    return unpack_sync(job, count, unpack_sync_file);
+}
+
+/* A listed file's bytes, wherever they were read: they go to the disk only when they are the
+   ones the list names. */
+static bool unpack_put(UnpackJob *job, UnpackFile *file, const unsigned char *data, size_t size) {
+    char path[NK_MAX_PATH];
+    char text[65];
+    NkSha256 hash;
+    uint8_t digest[32];
+    if (size != file->size) return unpack_fail_package(job, "a file has the wrong size", file->path);
+    nk_sha256_init(&hash);
+    nk_sha256_update(&hash, data, size);
+    nk_sha256_finish(&hash, digest);
+    for (size_t i = 0; i < sizeof(digest); i++) snprintf(text + i * 2u, 3u, "%02x", digest[i]);
+    if (strcmp(text, file->sha256) != 0) {
+        return unpack_fail_package(job, "a file is not the one the release holds", file->path);
+    }
+    if (!bundle_join(path, sizeof(path), job->part, file->path) ||
+        nk_platform_path_exceeds_limit(path, false)) {
+        job->result = PACKAGE_UNPACK_FAILED;
+        prereq_path_too_long(job->code, job->code_size, job->message, job->message_size);
+        return false;
+    }
+    nk_platform_clear_stream_error();
+    FILE *out = nk_fopen_utf8(path, "wb");
+    bool written = out && fwrite(data, 1u, size, out) == size;
+    if (out && fclose(out) != 0) written = false;
+    if (!written) return unpack_fail(job, nk_platform_last_stream_error());
+    file->written = true;
+    job->done_bytes += size;
+    job->unsynced[job->unsynced_count++] = (size_t)(file - job->list->files);
+    if (job->unsynced_count == UNPACK_SYNC_FILES && !unpack_sync_files(job)) return false;
+    return unpack_go_on(job);
+}
+
+static int unpack_compare(const void *key, const void *entry) {
+    return strcmp((const char *)key, ((const UnpackFile *)entry)->path);
+}
+
+static bool unpack_archive(UnpackJob *job, const char *name) {
+    char path[NK_MAX_PATH];
+    NkZipReadOptions options = {NK_ZIP_READ_MAX_ENTRIES, job->list->total_bytes, true, false};
+    NkZipReader *reader = NULL;
+    NkZipError error;
+    if (!bundle_join(path, sizeof(path), job->list->package_root, name) ||
+        nk_zip_reader_open_file_with(&reader, path, &options, &error) != NK_ZIP_OK) {
+        return unpack_fail_package(job, "an archive could not be opened", name);
+    }
+    bool ok = true;
+    for (size_t i = 0; ok && i < nk_zip_reader_count(reader); i++) {
+        NkZipEntryInfo entry;
+        ok = nk_zip_reader_entry(reader, i, &entry);
+        UnpackFile *file = ok ? (UnpackFile *)bsearch(entry.name, job->list->files, job->list->count,
+                                                      sizeof(UnpackFile), unpack_compare) : NULL;
+        if (!file || file->written) {
+            ok = unpack_fail_package(job, "an archive holds a file the unpack list does not name", name);
+            break;
+        }
+        unsigned char *data = (unsigned char *)malloc((size_t)entry.size + 1u);
+        if (!data) {
+            ok = unpack_fail_memory(job);
+        } else if (nk_zip_reader_read(reader, i, data, entry.size, &error) != NK_ZIP_OK) {
+            ok = unpack_fail_package(job, "an archive is damaged", name);
+        } else {
+            ok = unpack_put(job, file, data, entry.size);
+        }
+        free(data);
+    }
+    nk_zip_reader_close(reader);
+    return ok;
+}
+
+/* The files the ZIP holds outside its archives: the licence texts, the pages a reader can open and
+   what the library reads itself. bin/assets has the player's fonts, music and disc list for
+   source/assets too. */
+static bool unpack_copy(UnpackJob *job, UnpackFile *file) {
+    static const char assets[] = "source/assets/";
+    char relative[NK_MAX_PATH];
+    char path[NK_MAX_PATH];
+    unsigned char *data = NULL;
+    size_t size = 0;
+    if (!bundle_join(path, sizeof(path), job->list->package_root, file->path)) {
+        return unpack_fail_package(job, "a file path is too long", file->path);
+    }
+    if (strncmp(file->path, assets, sizeof(assets) - 1u) == 0 && !nk_platform_file_exists(path)) {
+        int n = snprintf(relative, sizeof(relative), "bin/assets/%s", file->path + sizeof(assets) - 1u);
+        if (n < 0 || (size_t)n >= sizeof(relative) ||
+            !bundle_join(path, sizeof(path), job->list->package_root, relative)) {
+            return unpack_fail_package(job, "a file path is too long", file->path);
+        }
+    }
+    NkReadFileStatus status = file->size < SIZE_MAX
+        ? nk_read_file_bounded(path, (size_t)file->size + 1u, &data, &size) : NK_READ_FILE_TOO_LARGE;
+    if (status == NK_READ_FILE_OUT_OF_MEMORY) return unpack_fail_memory(job);
+    if (status == NK_READ_FILE_OPEN_FAILED || status == NK_READ_FILE_READ_FAILED) {
+        return unpack_fail_package(job, "a file is missing or cannot be read", file->path);
+    }
+    if (status != NK_READ_FILE_OK) return unpack_fail_package(job, "a file has the wrong size", file->path);
+    bool ok = unpack_put(job, file, data, size);
+    free(data);
+    return ok;
+}
+
+static bool unpack_folder_path(const UnpackJob *job, size_t index, char *out, size_t out_size) {
+    const UnpackFolder *folder = &job->list->folders[index];
+    char relative[NK_MAX_PATH];
+    if (folder->length >= sizeof(relative)) return false;
+    memcpy(relative, job->list->files[folder->file].path, folder->length);
+    relative[folder->length] = '\0';
+    return bundle_join(out, out_size, job->part, relative);
+}
+
+static void unpack_sync_folder(void *ctx, size_t slot) {
+    UnpackJob *job = (UnpackJob *)ctx;
+    char path[NK_MAX_PATH];
+    job->sync_failed[slot] = !unpack_folder_path(job, job->first_folder + slot, path, sizeof(path)) ||
+                             !nk_platform_sync_dir(path);
+    if (job->sync_failed[slot]) job->sync_errors[slot] = nk_platform_last_os_error();
+}
+
+/* Every file of the list into the .part folder, checked and on the disk. */
+static bool unpack_tree(UnpackJob *job) {
+    char path[NK_MAX_PATH];
+    if (!nk_platform_mkdir_p(job->part)) return unpack_fail(job, nk_platform_last_os_error());
+    for (size_t i = 0; i < job->list->folder_count; i++) {
+        if (!unpack_folder_path(job, i, path, sizeof(path)) || nk_platform_path_exceeds_limit(path, true)) {
+            job->result = PACKAGE_UNPACK_FAILED;
+            prereq_path_too_long(job->code, job->code_size, job->message, job->message_size);
+            return false;
+        }
+        if (!nk_platform_mkdir_p(path)) return unpack_fail(job, nk_platform_last_os_error());
+    }
+    for (size_t i = 0; i < sizeof(k_unpack_archives) / sizeof(k_unpack_archives[0]); i++) {
+        if (!unpack_archive(job, k_unpack_archives[i])) return false;
+    }
+    for (size_t i = 0; i < job->list->count; i++) {
+        if (!job->list->files[i].written && !unpack_copy(job, &job->list->files[i])) return false;
+    }
+    if (!unpack_sync_files(job)) return false;
+    for (size_t left = job->list->folder_count; left > 0u;) {
+        const size_t count = left < UNPACK_SYNC_FILES ? left : UNPACK_SYNC_FILES;
+        left -= count;
+        job->first_folder = left;
+        if (!unpack_sync(job, count, unpack_sync_folder)) return false;
+    }
+    if (!nk_platform_sync_dir(job->part)) return unpack_fail(job, nk_platform_last_os_error());
+    return unpack_go_on(job);
+}
+
+/* The entries of <data_root>/tools this file made: <name>, <name>.part, <name>.old. */
+typedef struct {
+    char names[64][UNPACK_NAME_DIGITS + 6u];
+    size_t count;
+} UnpackEntries;
+
+static bool unpack_entry(const char *name, bool is_dir, void *ctx) {
+    UnpackEntries *entries = (UnpackEntries *)ctx;
+    size_t digits = strspn(name, "0123456789abcdef");
+    const char *suffix = name + digits;
+    if (is_dir && digits == UNPACK_NAME_DIGITS &&
+        (!suffix[0] || strcmp(suffix, ".part") == 0 || strcmp(suffix, ".old") == 0)) {
+        safe_str_copy(entries->names[entries->count], sizeof(entries->names[0]), name);
+        entries->count++;
+    }
+    return entries->count < sizeof(entries->names) / sizeof(entries->names[0]);
+}
+
+static size_t unpack_entries(const char *data_root, UnpackEntries *entries) {
+    char tools[NK_MAX_PATH];
+    memset(entries, 0, sizeof(*entries));
+    if (bundle_join(tools, sizeof(tools), data_root, "tools")) {
+        (void)nk_platform_list_dir(tools, unpack_entry, entries);
+    }
+    return entries->count;
+}
+
+/* Removes what a stopped or crashed unpack left, and with `others` the folders of other releases
+   than `keep`. Those lose their name first: on Windows a folder in use cannot be renamed and
+   stays whole. False when something is still there; it goes next time. The caller holds the
+   unpack lock. */
+static bool unpack_clean(const char *data_root, const char *keep, bool others) {
+    char path[NK_MAX_PATH];
+    char old[NK_MAX_PATH];
+    UnpackEntries entries;
+    bool clean = true;
+    for (size_t i = 0, count = unpack_entries(data_root, &entries); i < count; i++) {
+        const char *name = entries.names[i];
+        if (!unpack_folder(path, sizeof(path), data_root, name, "")) {
+            clean = false;
+        } else if (name[UNPACK_NAME_DIGITS] != '\0') {
+            clean = bootstrap_remove_tree(path) && clean;
+        } else if (others && strcmp(name, keep) != 0) {
+            clean = unpack_folder(old, sizeof(old), data_root, name, ".old") &&
+                    bootstrap_remove_tree(old) && nk_rename_utf8(path, old) == 0 &&
+                    bootstrap_remove_tree(old) && clean;
+        }
+    }
+    return clean;
+}
+
+static bool unpack_has_room(UnpackJob *job, const char *tools) {
+    uint64_t available = 0;
+    uint64_t needed = job->list->total_bytes +
+        (uint64_t)(job->list->count + job->list->folder_count) * UNPACK_CLUSTER_BYTES;
+    if (!nk_platform_available_disk_bytes(tools, &available) || available >= needed) return true;
+#if defined(_WIN32) || defined(_WIN64)
+    return unpack_fail(job, ERROR_DISK_FULL);
+#else
+    return unpack_fail(job, ENOSPC);
+#endif
+}
+
+static void unpack_locked(UnpackJob *job, const char *data_root, const char *tools) {
+    char folder[NK_MAX_PATH];
+    char locks_dir[NK_MAX_PATH];
+    if (!unpack_folder(folder, sizeof(folder), data_root, job->list->name, "") ||
+        !unpack_folder(job->part, sizeof(job->part), data_root, job->list->name, ".part")) {
+        job->result = PACKAGE_UNPACK_FAILED;
+        prereq_path_too_long(job->code, job->code_size, job->message, job->message_size);
+        return;
+    }
+    /* Another window finished it while this one waited. */
+    if (unpack_whole(folder, job->list, NULL)) return;
+    (void)unpack_clean(data_root, job->list->name, false);
+    if (!unpack_has_room(job, tools)) return;
+    if (!bootstrap_remove_tree(job->part)) {
+        (void)unpack_fail(job, nk_platform_last_os_error());
+        return;
+    }
+    if (unpack_tree(job) && !package_builder_replace_tree(job->part, folder)) {
+        (void)unpack_fail(job, nk_platform_last_os_error());
+    }
+    if (job->result != PACKAGE_UNPACK_DONE) {
+        (void)bootstrap_remove_tree(job->part);
+        return;
+    }
+    (void)nk_platform_sync_dir(tools);
+    PackageBuildLockScan scan;
+    package_build_lock_scan(&scan, data_root, locks_dir, sizeof(locks_dir));
+    if (!scan.held && scan.problem == PACKAGE_LOCK_SCAN_CLEAR) {
+        (void)unpack_clean(data_root, job->list->name, true);
+    }
+}
+
+PackageUnpackResult package_builder_unpack_tools(const char *install_root, const char *data_root,
+                                                 PackageUnpackProgress progress, void *context,
+                                                 char *error_code, size_t error_code_size,
+                                                 char *error_message, size_t error_message_size) {
+    char tools[NK_MAX_PATH];
+    char locks[NK_MAX_PATH];
+    char lock_path[NK_MAX_PATH];
+    UnpackList list;
+    NkFileLock lock;
+    if (error_code && error_code_size) error_code[0] = '\0';
+    if (error_message && error_message_size) error_message[0] = '\0';
+    memset(&lock, 0, sizeof(lock));
+    UnpackJob *job = (UnpackJob *)calloc(1u, sizeof(*job));
+    if (!job) return PACKAGE_UNPACK_FAILED;
+    job->list = &list;
+    job->progress = progress;
+    job->context = context;
+    job->code = error_code;
+    job->code_size = error_code_size;
+    job->message = error_message;
+    job->message_size = error_message_size;
+    if (!unpack_list_load(install_root, &list, error_message, error_message_size)) {
+        if (error_code && error_code_size) snprintf(error_code, error_code_size, "PREREQUISITE_BUNDLE_INVALID");
+        free(job);
+        return PACKAGE_UNPACK_FAILED;
+    }
+    if (!prereq_make_folder(tools, sizeof(tools), data_root, "tools", k_unpack_action, error_code,
+                            error_code_size, error_message, error_message_size) ||
+        !prereq_make_folder(locks, sizeof(locks), data_root, "locks", k_unpack_action, error_code,
+                            error_code_size, error_message, error_message_size)) {
+        job->result = PACKAGE_UNPACK_FAILED;
+    } else if (!bundle_join(lock_path, sizeof(lock_path), locks, UNPACK_LOCK)) {
+        job->result = PACKAGE_UNPACK_FAILED;
+        prereq_path_too_long(error_code, error_code_size, error_message, error_message_size);
+    } else {
+        /* A second window waits here, and its Cancel still works. */
+        while (!nk_platform_file_lock_acquire(&lock, lock_path, 200u)) {
+            if (lock.failure != NK_FILE_LOCK_HELD) {
+                (void)unpack_fail(job, nk_platform_last_os_error());
+                break;
+            }
+            if (!unpack_go_on(job)) break;
+        }
+        if (job->result == PACKAGE_UNPACK_DONE) {
+            unpack_locked(job, data_root, tools);
+            nk_platform_file_lock_release(&lock);
+        }
+    }
+    PackageUnpackResult result = job->result;
+    unpack_list_free(&list);
+    free(job);
+    return result;
+}
+
+/* Every unpacked folder, for Remove build tools. False while another window unpacks. */
+static bool unpack_remove(const char *data_root) {
+    char path[NK_MAX_PATH];
+    UnpackEntries entries;
+    NkFileLock lock;
+    if (unpack_entries(data_root, &entries) == 0u) return true;
+    memset(&lock, 0, sizeof(lock));
+    if (!bundle_join(path, sizeof(path), data_root, "locks/" UNPACK_LOCK) ||
+        !nk_platform_file_lock_acquire(&lock, path, 0u)) return false;
+    bool removed = unpack_clean(data_root, "", true);
+    nk_platform_file_lock_release(&lock);
+    if (removed && bundle_join(path, sizeof(path), data_root, "tools")) {
+        (void)nk_platform_remove_empty_dir(path);
+    }
+    return removed;
+}
+
 bool package_builder_remove_downloaded_tools(const char *data_root,
                                             char *error_code, size_t error_code_size,
                                             char *error_message, size_t error_message_size) {
@@ -2852,9 +3495,11 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
     }
     /* No download folder: nothing to remove, and the player is told so rather than that
        tools were removed (#4798). A link of that name, even one whose folder is gone, is
-       not missing here. */
+       not missing here. The tools a packed ZIP unpacked count too (#4266). */
     uint64_t entry_size = 0;
-    if (nk_platform_inspect_entry(path, &entry_size) == NK_ENTRY_MISSING) {
+    UnpackEntries unpacked;
+    if (nk_platform_inspect_entry(path, &entry_size) == NK_ENTRY_MISSING &&
+        unpack_entries(data_root, &unpacked) == 0u) {
         if (error_code && error_code_size)
             snprintf(error_code, error_code_size, "TOOLS_NOT_DOWNLOADED");
         return true;
@@ -2872,19 +3517,8 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
         }
     }
     char locks_dir[NK_MAX_PATH];
-    n = snprintf(locks_dir, sizeof(locks_dir), "%s%clocks", data_root, sep);
     PackageBuildLockScan scan;
-    memset(&scan, 0, sizeof(scan));
-    scan.locks_dir = locks_dir;
-    if (n < 0 || (size_t)n >= sizeof(locks_dir)) {
-        package_build_lock_problem(&scan, PACKAGE_LOCK_SCAN_LIST_FAILED, data_root, false);
-    } else if (!nk_platform_list_dir_report_skipped(locks_dir, package_build_lock_visit,
-                                                   package_build_lock_skipped, &scan) &&
-               !scan.held && !nk_platform_path_missing(locks_dir)) {
-        /* The strict walk: a listing that stops on a read error, not at its normal end,
-           may have missed a held lock. No locks folder means no build has run. */
-        package_build_lock_problem(&scan, PACKAGE_LOCK_SCAN_LIST_FAILED, locks_dir, false);
-    }
+    package_build_lock_scan(&scan, data_root, locks_dir, sizeof(locks_dir));
     /* What the probe measured is that something holds the lock, not who: a package build
        holds it while it runs, so one may be running, and the card says no more. */
     if (scan.held) {
@@ -2914,7 +3548,7 @@ bool package_builder_remove_downloaded_tools(const char *data_root,
         }
         return false;
     }
-    if (!bootstrap_remove_tree(path)) {
+    if (!bootstrap_remove_tree(path) || !unpack_remove(data_root)) {
         if (error_code && error_code_size) snprintf(error_code, error_code_size, "TOOLS_REMOVE_FAILED");
         if (error_message && error_message_size) snprintf(error_message, error_message_size,
             "Some downloaded tools could not be removed. Close any program that is using them, then try again.");
@@ -3980,6 +4614,14 @@ bool package_builder_find_cli(const char *install_root, char *out_path, size_t o
         }
     }
     return false;
+}
+
+bool package_builder_find_shipped_cli(const char *install_root, char *out_path, size_t out_size) {
+    char package[NK_MAX_PATH];
+    if (package_builder_find_cli(install_root, out_path, out_size)) return true;
+    return out_path && out_size && package_builder_tools_packed(install_root) &&
+           unpack_package_root(install_root, package, sizeof(package)) &&
+           bundle_join(out_path, out_size, package, "source/tools/nk_cli.py");
 }
 
 void package_builder_describe_cli_not_found(const char *install_root,

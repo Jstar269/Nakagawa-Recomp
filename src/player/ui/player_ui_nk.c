@@ -1765,7 +1765,10 @@ static PlayerUiAction player_ui_render_settings(PlayerUiNk *player, PlayerApp *a
                 }
             }
             break;
-        case VIEW_CONFIRM_REMOVE_TOOLS: model.page = PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS; break;
+        case VIEW_CONFIRM_REMOVE_TOOLS:
+            model.page = PLAYER_UI_SETTINGS_PAGE_REMOVE_TOOLS;
+            model.tools_packed = app->tools_packed;
+            break;
         case VIEW_BUILD_CACHE: model.page = PLAYER_UI_SETTINGS_PAGE_BUILD_CACHE; break;
         case VIEW_UPDATES: model.page = PLAYER_UI_SETTINGS_PAGE_UPDATES; break;
         case VIEW_PROBLEM_REPORT: model.page = PLAYER_UI_SETTINGS_PAGE_PROBLEM_REPORT; break;
@@ -2747,6 +2750,8 @@ static PlayerUiAction player_ui_render_flow(PlayerUiNk *player, PlayerApp *app,
         }
         model.in_progress = app->active_view == VIEW_PREREQ_PROGRESS;
         model.asking_cancel = app->asking_cancel;
+        model.unpacking = pre->phase == PLAYER_PREREQ_UNPACK;
+        model.report_only = model.unpacking && pre->disc_id[0] == '\0';
         model.repair = pre->repair;
         model.items = player->prereq_items;
         model.item_count = count;

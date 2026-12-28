@@ -10,6 +10,9 @@
 #include "nk_achievements.h"
 #include "nk_json.h"
 #include "nk_platform.h"
+#include "nk_shared_helpers.h"
+#include "nk_title_manifest.h"
+#include "nk_zip.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -31,6 +34,7 @@
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 #include <stdio.h>
@@ -921,6 +925,53 @@ static void route_pause_ms(int ms) {
 #endif
 }
 
+static bool route_unpack_progress(void *context, uint64_t done, uint64_t total) {
+    (void)context;
+    if (done == total) printf("PACKAGE_UNPACK_ROUTE bytes=%llu\n", (unsigned long long)done);
+    return true;
+}
+
+/* What the player does before a build or a report: the root the finders take, unpacked first when
+   the ZIP holds its tools packed (#4266). */
+static bool route_tools_root(const char *install_root, const char *user_data_root, char *out,
+                             size_t out_size) {
+    char error[512];
+    char code[48];
+    PackageUnpackState state = package_builder_tools_root(install_root, user_data_root, out, out_size,
+                                                          error, sizeof(error));
+    if (state == PACKAGE_UNPACK_NEEDED) {
+        if (package_builder_unpack_tools(install_root, user_data_root, route_unpack_progress, NULL, code,
+                                         sizeof(code), error, sizeof(error)) != PACKAGE_UNPACK_DONE) {
+            printf("PACKAGE_UNPACK_ROUTE status=FAIL code=%s boundary=%s\n", code, error);
+            return false;
+        }
+        state = package_builder_tools_root(install_root, user_data_root, out, out_size, error,
+                                           sizeof(error));
+    }
+    printf("PACKAGE_UNPACK_ROUTE state=%d root=%s\n", (int)state, out);
+    return state == PACKAGE_UNPACK_NONE || state == PACKAGE_UNPACK_READY;
+}
+
+/* Unpacks a packed ZIP's tools and compares the build identity its list names with the one the
+   unpacked source tree has. */
+static int run_unpack_route(const char *install_root, const char *user_data_root) {
+    char root[NK_MAX_PATH];
+    char listed[4][65];
+    NkPackageBuildIdentity tree;
+    if (!package_builder_tools_packed(install_root) ||
+        !route_tools_root(install_root, user_data_root, root, sizeof(root)) ||
+        !package_builder_packed_build_identity(install_root, listed) ||
+        !nk_title_manifest_source_build_identity(root, &tree)) {
+        puts("PACKAGE_UNPACK_ROUTE status=FAIL");
+        return 1;
+    }
+    bool same = strcmp(listed[0], tree.runtime_source_digest) == 0 &&
+                strcmp(listed[1], tree.analyzer_sha256) == 0 &&
+                strcmp(listed[2], tree.codegen_sha256) == 0 && strcmp(listed[3], tree.planner_sha256) == 0;
+    printf("PACKAGE_UNPACK_ROUTE status=%s\n", same ? "PASS" : "FAIL reason=build-identity");
+    return same ? 0 : 1;
+}
+
 /* Drive the BUILD PACKAGE action the way the player does: discover the
  * interpreter and the CLI through the player's own lookups, start the build
  * through the player's own session, and report the state the UI would show.
@@ -928,10 +979,15 @@ static void route_pause_ms(int ms) {
  * analysis, codegen and compile. A release zip's prereqs/ beside install_root
  * outranks PATH and is refused by name when damaged, as in
  * player_app_start_package_build (#3458). */
-static int run_build_package_route(const char *install_root,
+static int run_build_package_route(const char *install_folder,
                                    const char *user_data_root,
                                    const char *disc_id,
                                    const char *log_dir) {
+    char install_root[NK_MAX_PATH];
+    if (!route_tools_root(install_folder, user_data_root, install_root, sizeof(install_root))) {
+        printf("PACKAGE_BUILD_ROUTE status=FAIL reason=unpack\n");
+        return 2;
+    }
     char cli_path[NK_MAX_PATH];
     bool have_cli = package_builder_find_cli(install_root, cli_path, sizeof(cli_path));
     PackageBundledTools bundled;
@@ -2821,6 +2877,668 @@ restore:
     free(saved_python);
     free(saved_isolation);
     free(saved_mode);
+}
+
+/* ---- The packed tools of the Windows ZIP (#4266) ------------------------- */
+
+enum { PACKED_SOURCE = 0, PACKED_TOOLS, PACKED_OUTSIDE, PACKED_BIN_ASSET };
+#define PACKED_GENERATED 300  /* more than two rounds of files put on the disk */
+
+typedef struct {
+    char path[64];
+    char text[64];
+    int place;
+} PackedFile;
+
+typedef struct {
+    char package[NATIVE_TEST_PATH_MAX];
+    char install_root[NATIVE_TEST_PATH_MAX];
+    char whole[NATIVE_TEST_PATH_MAX];   /* what the two folders unpack to */
+    char data[NATIVE_TEST_PATH_MAX];
+    char folder[NATIVE_TEST_PATH_MAX];  /* <data>/tools/<name> */
+    PackedFile files[PACKED_GENERATED + 16];
+    size_t count;
+    char *list;
+} PackedFixture;
+
+static int packed_compare(const void *left, const void *right) {
+    return strcmp(((const PackedFile *)left)->path, ((const PackedFile *)right)->path);
+}
+
+static void packed_sha256(const void *data, size_t size, char out[65]) {
+    NkSha256 hash;
+    uint8_t digest[32];
+    nk_sha256_init(&hash);
+    nk_sha256_update(&hash, (const uint8_t *)data, size);
+    nk_sha256_finish(&hash, digest);
+    for (size_t i = 0; i < sizeof(digest); i++) snprintf(out + i * 2u, 3u, "%02x", digest[i]);
+}
+
+static PackedFile *packed_file(PackedFixture *fx, const char *path) {
+    for (size_t i = 0; i < fx->count; i++) {
+        if (strcmp(fx->files[i].path, path) == 0) return &fx->files[i];
+    }
+    return NULL;
+}
+
+static void packed_folder(const PackedFixture *fx, const char *suffix, char *out, size_t size) {
+    int n = snprintf(out, size, "%s%s", fx->folder, suffix);
+    assert(n > 0 && (size_t)n < size);
+}
+
+static void packed_write_list(PackedFixture *fx, const char *text) {
+    char digest[65];
+    char tools[NATIVE_TEST_PATH_MAX];
+    bundle_test_write(fx->package, "prereqs/unpack-list.txt", text);
+    packed_sha256(text, strlen(text), digest);
+    digest[12] = '\0';
+    bundle_test_path(tools, sizeof(tools), fx->data, "tools");
+    bundle_test_path(fx->folder, sizeof(fx->folder), tools, digest);
+}
+
+static void packed_write_archive(const PackedFixture *fx, int place, const PackedFile *extra) {
+    static const char *const names[] = {"source.zip", "prereqs/build-tools.zip"};
+    char path[NATIVE_TEST_PATH_MAX];
+    NkZipWriter *writer = NULL;
+    bundle_test_path(path, sizeof(path), fx->package, names[place]);
+    assert(nk_zip_writer_open(&writer, path, 0x0021u, 0u, NULL) == NK_ZIP_OK);
+    for (size_t i = 0; i < fx->count; i++) {
+        const PackedFile *file = &fx->files[i];
+        if (file->place != place) continue;
+        assert(nk_zip_writer_add_bytes(writer, file->path, file->text, strlen(file->text), NULL) == NK_ZIP_OK);
+    }
+    if (extra) {
+        assert(nk_zip_writer_add_bytes(writer, extra->path, extra->text, strlen(extra->text), NULL) == NK_ZIP_OK);
+    }
+    assert(nk_zip_writer_finish(writer, NULL) == NK_ZIP_OK);
+}
+
+/* A small release ZIP as unpacked by the reader: <root>/<tag>/{bin,source,prereqs}, with the
+   files of `release`, and a data folder of its own unless `data` names one. */
+static void packed_create(PackedFixture *fx, const char *tag, const char *release, const char *data) {
+    static const PackedFile base[] = {
+        {"prereqs/installed.json", "{}\n", PACKED_OUTSIDE},
+        {"prereqs/notices/gcc/COPYING", "a licence\n", PACKED_OUTSIDE},
+        {"prereqs/python/empty.txt", "", PACKED_TOOLS},
+        {"prereqs/python/python.exe", "synthetic python", PACKED_TOOLS},
+        {"source/assets/enhancements/a.json", "{}\n", PACKED_OUTSIDE},
+        {"source/assets/music/m.ogg", "synthetic music", PACKED_BIN_ASSET},
+        {"source/docs/SETUP.md", "# Setup\n", PACKED_OUTSIDE},
+        {"source/src/rt.c", "int beside_the_folder;\n", PACKED_SOURCE},
+        {"source/src/rt/a.c", "int a;\n", PACKED_SOURCE},
+        {"source/tools/nk_cli.py", "# synthetic CLI\n", PACKED_SOURCE},
+    };
+    char digest[65];
+    memset(fx, 0, sizeof(*fx));
+    bundle_test_path(fx->package, sizeof(fx->package), native_test_get_root(), tag);
+    if (nk_platform_dir_exists(fx->package)) assert(native_test_remove_tree(fx->package));
+    bundle_test_path(fx->install_root, sizeof(fx->install_root), fx->package, "bin");
+    bundle_test_path(fx->whole, sizeof(fx->whole), fx->package, "whole");
+    bundle_test_path(fx->data, sizeof(fx->data), fx->package, "bin/data");
+    if (data) snprintf(fx->data, sizeof(fx->data), "%s", data);
+    assert(nk_platform_mkdir_p(fx->install_root) && nk_platform_mkdir_p(fx->data));
+    memcpy(fx->files, base, sizeof(base));
+    fx->count = sizeof(base) / sizeof(base[0]);
+    for (int i = 0; i < PACKED_GENERATED; i++) {
+        PackedFile *file = &fx->files[fx->count++];
+        snprintf(file->path, sizeof(file->path), "source/src/gen/f%03d.c", i);
+        snprintf(file->text, sizeof(file->text), "int f%03d_%s;\n", i, release);
+        file->place = PACKED_SOURCE;
+    }
+    qsort(fx->files, fx->count, sizeof(fx->files[0]), packed_compare);
+    fx->list = (char *)malloc(fx->count * 160u + 300u);
+    assert(fx->list != NULL);
+    size_t at = (size_t)sprintf(fx->list, "nakagawa-unpack-list 1 %064d %064d %064d %064d\n", 1, 2, 3, 4);
+    for (size_t i = 0; i < fx->count; i++) {
+        const PackedFile *file = &fx->files[i];
+        packed_sha256(file->text, strlen(file->text), digest);
+        at += (size_t)sprintf(fx->list + at, "%s %u %s\n", digest, (unsigned)strlen(file->text), file->path);
+        bundle_test_write(fx->whole, file->path, file->text);
+        if (file->place == PACKED_OUTSIDE) bundle_test_write(fx->package, file->path, file->text);
+        if (file->place == PACKED_BIN_ASSET) {
+            char path[80];
+            snprintf(path, sizeof(path), "bin/%s", file->path + strlen("source/"));
+            bundle_test_write(fx->package, path, file->text);
+        }
+    }
+    packed_write_list(fx, fx->list);
+    packed_write_archive(fx, PACKED_SOURCE, NULL);
+    packed_write_archive(fx, PACKED_TOOLS, NULL);
+}
+
+/* What the test does between two files. */
+typedef struct {
+    PackedFixture *fx;
+    int calls;
+    int stop_at;             /* false at this call; 0: never */
+    const char *must_exist;  /* the folder of the release before */
+    const char *full_from;   /* Linux: the disk is full from this file on */
+    NkFileLock *held;        /* another window's lock, let go at the third call */
+    const char *finished;    /* the folder that window puts in place just before */
+    uint64_t last_done;
+    uint64_t total;
+} PackedWatch;
+
+static bool packed_progress(void *context, uint64_t done, uint64_t total) {
+    PackedWatch *watch = (PackedWatch *)context;
+    watch->calls++;
+    assert(done >= watch->last_done && done <= total);
+    watch->last_done = done;
+    watch->total = total;
+    /* The folder has no name before every file in it is checked and on the disk. */
+    if (!watch->finished) assert(nk_platform_path_missing(watch->fx->folder));
+    if (watch->must_exist) assert(nk_platform_dir_exists(watch->must_exist));
+    if (watch->held && watch->calls == 3) {
+        if (watch->finished) assert(nk_rename_utf8(watch->finished, watch->fx->folder) == 0);
+        nk_platform_file_lock_release(watch->held);
+    }
+#if defined(__linux__)
+    if (watch->full_from) {
+        char part[NATIVE_TEST_PATH_MAX];
+        char path[NATIVE_TEST_PATH_MAX];
+        packed_folder(watch->fx, ".part", part, sizeof(part));
+        bundle_test_path(path, sizeof(path), part, watch->full_from);
+        if (nk_platform_path_missing(path)) assert(symlink("/dev/full", path) == 0);
+    }
+#endif
+    return watch->stop_at == 0 || watch->calls < watch->stop_at;
+}
+
+static PackageUnpackResult packed_unpack(PackedFixture *fx, PackedWatch *watch, char code[48],
+                                         char message[512]) {
+    watch->fx = fx;
+    PackageUnpackResult result = package_builder_unpack_tools(
+        fx->install_root, fx->data, packed_progress, watch, code, 48u, message, 512u);
+    printf("[PACKAGE_BUILDER_UNPACK] result=%d calls=%d code=%s message=%s\n", (int)result,
+           watch->calls, code, message);
+    fflush(stdout);
+    return result;
+}
+
+static PackageUnpackState packed_state(const PackedFixture *fx, char *root, size_t size) {
+    char error[512];
+    PackageUnpackState state = package_builder_tools_root(fx->install_root, fx->data, root, size,
+                                                          error, sizeof(error));
+    assert((state == PACKAGE_UNPACK_READY) == (root[0] != '\0'));
+    /* Damage is named: the list's, or the file that has gone from the unpacked folder. */
+    assert((state == PACKAGE_UNPACK_INVALID || (state == PACKAGE_UNPACK_NEEDED &&
+                                                nk_platform_dir_exists(fx->folder))) == (error[0] != '\0'));
+    return state;
+}
+
+static void assert_packed_nothing_left(const PackedFixture *fx) {
+    char part[NATIVE_TEST_PATH_MAX];
+    char root[NK_MAX_PATH];
+    packed_folder(fx, ".part", part, sizeof(part));
+    assert(nk_platform_path_missing(fx->folder) && nk_platform_path_missing(part));
+    assert(packed_state(fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+}
+
+static void assert_packed_whole(const PackedFixture *fx) {
+    uint8_t want[32];
+    uint8_t got[32];
+    char part[NATIVE_TEST_PATH_MAX];
+    char root[NK_MAX_PATH];
+    char source[NATIVE_TEST_PATH_MAX];
+    assert(nk_zip_folder_digest(fx->whole, want, NULL) == NK_ZIP_OK);
+    assert(nk_zip_folder_digest(fx->folder, got, NULL) == NK_ZIP_OK);
+    assert(memcmp(want, got, sizeof(want)) == 0);
+    packed_folder(fx, ".part", part, sizeof(part));
+    assert(nk_platform_path_missing(part));
+    assert(packed_state(fx, root, sizeof(root)) == PACKAGE_UNPACK_READY);
+    bundle_test_path(source, sizeof(source), fx->folder, "source");
+    assert(strcmp(root, source) == 0);
+}
+
+static void packed_unpacks(PackedFixture *fx) {
+    char code[48];
+    char message[512];
+    PackedWatch watch = {0};
+    assert(packed_unpack(fx, &watch, code, message) == PACKAGE_UNPACK_DONE);
+    assert(code[0] == '\0' && message[0] == '\0');
+    assert_packed_whole(fx);
+}
+
+static void packed_refused(PackedFixture *fx, const char *expected) {
+    char code[48];
+    char message[512];
+    PackedWatch watch = {0};
+    assert(packed_unpack(fx, &watch, code, message) == PACKAGE_UNPACK_FAILED);
+    assert(strcmp(code, "PREREQUISITE_BUNDLE_INVALID") == 0);
+    assert(strstr(message, expected) != NULL && strstr(message, "Extract the release zip again") != NULL);
+}
+
+static void test_packed_tools_unpack_once_and_the_finders_use_them(void) {
+    PackedFixture fx;
+    char root[NK_MAX_PATH];
+    char path[NK_MAX_PATH];
+    char want[NATIVE_TEST_PATH_MAX];
+    char identity[4][65];
+    char code[48];
+    char message[512];
+    uint8_t before[32];
+    uint8_t after[32];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: unpacked once, then found\n");
+    /* The data folder is <package>/bin/data: a portable copy. Its folder comes on top of the
+       package, so the package without it is what must not change. */
+    packed_create(&fx, "packed-once", "one", NULL);
+    char other_data[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(other_data, sizeof(other_data), native_test_get_root(), "packed-data");
+    assert(nk_platform_mkdir_p(other_data));
+    assert(package_builder_tools_packed(fx.install_root));
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+    assert(package_builder_packed_build_identity(fx.install_root, identity));
+    for (int i = 0; i < 4; i++) assert(atoi(identity[i] + 55) == i + 1 && strlen(identity[i]) == 64u);
+
+    PackedWatch watch = {0};
+    assert(packed_unpack(&fx, &watch, code, message) == PACKAGE_UNPACK_DONE);
+    assert_packed_whole(&fx);
+    assert(watch.calls > (int)fx.count && watch.last_done == watch.total && watch.total > 0u);
+
+    /* A second call finds them ready and writes nothing. */
+    bundle_test_write(fx.folder, "source/mark", "still here");
+    PackedWatch again = {0};
+    again.finished = fx.folder;
+    assert(packed_unpack(&fx, &again, code, message) == PACKAGE_UNPACK_DONE && again.calls == 0);
+    bundle_test_path(want, sizeof(want), fx.folder, "source/mark");
+    assert(nk_platform_file_exists(want));
+
+    /* The finders take the unpacked source folder as they take bin/. */
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_READY);
+    bundle_test_path(want, sizeof(want), fx.folder, "source/tools/nk_cli.py");
+    assert(package_builder_find_cli(root, path, sizeof(path)) && strcmp(path, want) == 0);
+    assert(!package_builder_find_cli(fx.install_root, path, sizeof(path)));
+    bundle_test_path(want, sizeof(want), fx.package, "source/tools/nk_cli.py");
+    assert(package_builder_find_shipped_cli(fx.install_root, path, sizeof(path)) && strcmp(path, want) == 0);
+    assert(!nk_platform_file_exists(want));
+    bundle_test_path(want, sizeof(want), fx.folder, "prereqs");
+    assert(package_builder_bundled_prerequisites_root(root, path, sizeof(path)) && strcmp(path, want) == 0);
+
+    /* The program folder is only read, so it can be read-only. */
+    snprintf(fx.data, sizeof(fx.data), "%s", other_data);
+    packed_write_list(&fx, fx.list);
+    assert(nk_zip_folder_digest(fx.package, before, NULL) == NK_ZIP_OK);
+    packed_unpacks(&fx);
+    assert(nk_zip_folder_digest(fx.package, after, NULL) == NK_ZIP_OK);
+    assert(memcmp(before, after, sizeof(before)) == 0);
+
+    /* A folder without a list is used as it is: the installer, the Linux archive, a checkout. */
+    bundle_test_path(want, sizeof(want), fx.package, "prereqs/unpack-list.txt");
+    assert(nk_remove_utf8(want) == 0);
+    assert(!package_builder_tools_packed(fx.install_root));
+    assert(!package_builder_packed_build_identity(fx.install_root, identity));
+    assert(package_builder_tools_root(fx.install_root, fx.data, root, sizeof(root), message,
+                                      sizeof(message)) == PACKAGE_UNPACK_NONE);
+    assert(strcmp(root, fx.install_root) == 0 && message[0] == '\0');
+    free(fx.list);
+}
+
+static void test_packed_tools_stopped_anywhere_leave_nothing(void) {
+    static const int stops[] = {1, 2, 5, 127, 128, 129, 200, PACKED_GENERATED + 9, PACKED_GENERATED + 10,
+                                PACKED_GENERATED + 11};
+    PackedFixture fx;
+    char part[NATIVE_TEST_PATH_MAX];
+    char code[48];
+    char message[512];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: canceled, crashed and full disk at each step\n");
+    packed_create(&fx, "packed-stop", "one", NULL);
+    for (size_t i = 0; i < sizeof(stops) / sizeof(stops[0]); i++) {
+        PackedWatch watch = {0};
+        watch.stop_at = stops[i];
+        assert(packed_unpack(&fx, &watch, code, message) == PACKAGE_UNPACK_STOPPED);
+        assert(watch.calls == stops[i] && code[0] == '\0' && message[0] == '\0');
+        assert_packed_nothing_left(&fx);
+    }
+    /* A crash or a power cut leaves the .part folder, whole or not. It is never used, and nothing
+       of it reaches the next unpack. */
+    packed_folder(&fx, ".part", part, sizeof(part));
+    bundle_test_write(part, "source/tools/nk_cli.py", "half");
+    bundle_test_write(part, "source/tools/not-in-the-list.py", "left over");
+    char root[NK_MAX_PATH];
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+    packed_unpacks(&fx);
+
+    /* A file the player's virus scanner took, or one cut short: unpacked again, not used. */
+    char path[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(path, sizeof(path), fx.folder, "source/src/rt/a.c");
+    assert(nk_remove_utf8(path) == 0);
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+    PackedWatch repair = {0};
+    repair.finished = fx.folder;  /* the damaged folder keeps the name until the new one is whole */
+    assert(packed_unpack(&fx, &repair, code, message) == PACKAGE_UNPACK_DONE);
+    assert_packed_whole(&fx);
+    bundle_test_write(fx.folder, "source/src/rt/a.c", "int");
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+    bundle_test_path(path, sizeof(path), fx.folder, "prereqs/python/empty.txt");
+    bundle_test_write(fx.folder, "source/src/rt/a.c", "int a;\n");
+    assert(nk_remove_utf8(path) == 0 && nk_platform_mkdir_p(path));  /* a folder is no empty file */
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+    assert(native_test_remove_tree(fx.folder));
+
+    /* Too little room: said before anything is written. */
+    char *big = (char *)malloc(strlen(fx.list) + 64u);
+    assert(big != NULL);
+    char *row = strstr(fx.list, " prereqs/installed.json\n");
+    assert(row != NULL && row[-1] == '3' && row[-2] == ' ');
+    sprintf(big, "%.*s1000000000000000000%s", (int)(row - 1 - fx.list), fx.list, row);
+    packed_write_list(&fx, big);
+    PackedWatch room = {0};
+    assert(packed_unpack(&fx, &room, code, message) == PACKAGE_UNPACK_FAILED);
+    assert(room.calls == 0 && strcmp(code, "DISK_FULL") == 0);
+    assert(strcmp(message, "The disk is full, so Nakagawa couldn't unpack the build tools. Free some disk "
+                           "space, then try again.") == 0);
+    assert_packed_nothing_left(&fx);
+    free(big);
+    packed_write_list(&fx, fx.list);
+#if defined(__linux__)
+    /* Full in the middle: the write fails, and what was written goes. */
+    static const char *const full[] = {"prereqs/python/python.exe", "source/src/gen/f150.c", "source/docs/SETUP.md"};
+    for (size_t i = 0; i < sizeof(full) / sizeof(full[0]); i++) {
+        PackedWatch watch = {0};
+        watch.full_from = full[i];
+        assert(packed_unpack(&fx, &watch, code, message) == PACKAGE_UNPACK_FAILED);
+        assert(strcmp(code, "DISK_FULL") == 0 && strstr(message, "unpack the build tools") != NULL);
+        assert_packed_nothing_left(&fx);
+    }
+#else
+    puts("[PACKAGE_BUILDER_TEST] SKIP a disk that fills in the middle: needs Linux's /dev/full");
+#endif
+    /* The next try works. */
+    packed_unpacks(&fx);
+
+    /* A data folder that cannot be written: refused with the reason. */
+    assert(native_test_remove_tree(fx.folder));
+    bundle_test_path(path, sizeof(path), fx.data, "tools");
+    assert(nk_platform_remove_empty_dir(path));
+    bundle_test_write(fx.data, "tools", "a file where the folder goes");
+    PackedWatch blocked = {0};
+    assert(packed_unpack(&fx, &blocked, code, message) == PACKAGE_UNPACK_FAILED);
+    assert(strcmp(code, "DISK_WRITE_FAILED") == 0);
+    assert(strstr(message, "Nakagawa couldn't unpack the build tools") == message);
+    /* One whose path leaves no room for the longest file. */
+    memset(fx.data, 'd', 500u);
+    fx.data[500] = '\0';
+    assert(packed_unpack(&fx, &blocked, code, message) == PACKAGE_UNPACK_FAILED);
+    assert(strcmp(code, "PATH_TOO_LONG") == 0);
+    free(fx.list);
+}
+
+static void test_packed_tools_changed_files_are_refused(void) {
+    static const PackedFile extra = {"source/extra.txt", "not in the list", 0};
+    static const PackedFile twice = {"source/docs/SETUP.md", "# Setup\n", 0};
+    PackedFixture fx;
+    char path[NATIVE_TEST_PATH_MAX];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: changed and missing files\n");
+    packed_create(&fx, "packed-changed", "one", NULL);
+
+    /* The same size, and a checksum that fits the ZIP: only the list tells. */
+    PackedFile *file = packed_file(&fx, "source/src/rt/a.c");
+    snprintf(file->text, sizeof(file->text), "int b;\n");
+    packed_write_archive(&fx, PACKED_SOURCE, NULL);
+    packed_refused(&fx, "a file is not the one the release holds: source/src/rt/a.c");
+    assert_packed_nothing_left(&fx);
+    snprintf(file->text, sizeof(file->text), "int abc;\n");
+    packed_write_archive(&fx, PACKED_SOURCE, NULL);
+    packed_refused(&fx, "a file has the wrong size: source/src/rt/a.c");
+    /* Left out of the archive, and nowhere else either. */
+    file->place = PACKED_OUTSIDE;
+    packed_write_archive(&fx, PACKED_SOURCE, NULL);
+    packed_refused(&fx, "a file is missing or cannot be read: source/src/rt/a.c");
+    assert_packed_nothing_left(&fx);
+    snprintf(file->text, sizeof(file->text), "int a;\n");
+    file->place = PACKED_SOURCE;
+    packed_write_archive(&fx, PACKED_SOURCE, &extra);
+    packed_refused(&fx, "an archive holds a file the unpack list does not name: source.zip");
+
+    /* A changed byte inside the archive, and an archive that is gone. */
+    packed_write_archive(&fx, PACKED_SOURCE, NULL);
+    bundle_test_path(path, sizeof(path), fx.package, "prereqs/build-tools.zip");
+    FILE *archive = nk_fopen_utf8(path, "r+b");
+    assert(archive != NULL && fseek(archive, 30L + (long)strlen("prereqs/python/empty.txt") + 30L +
+                                    (long)strlen("prereqs/python/python.exe") + 2L, SEEK_SET) == 0);
+    assert(fputc('X', archive) == 'X' && fclose(archive) == 0);
+    packed_refused(&fx, "an archive is damaged: prereqs/build-tools.zip");
+    assert_packed_nothing_left(&fx);
+    assert(nk_remove_utf8(path) == 0);
+    packed_refused(&fx, "an archive could not be opened: prereqs/build-tools.zip");
+    packed_write_archive(&fx, PACKED_TOOLS, NULL);
+
+    /* The files beside the archives are checked too, wherever they come from. */
+    bundle_test_write(fx.package, "source/docs/SETUP.md", "# setup\n");
+    packed_refused(&fx, "a file is not the one the release holds: source/docs/SETUP.md");
+    bundle_test_write(fx.package, "source/docs/SETUP.md", "# Setup, longer\n");
+    packed_refused(&fx, "a file has the wrong size: source/docs/SETUP.md");
+    bundle_test_write(fx.package, "source/docs/SETUP.md", "# Setup\n");
+    bundle_test_write(fx.package, "bin/assets/music/m.ogg", "another music..");
+    packed_refused(&fx, "a file is not the one the release holds: source/assets/music/m.ogg");
+    bundle_test_write(fx.package, "bin/assets/music/m.ogg", "synthetic music");
+    assert_packed_nothing_left(&fx);
+    /* A file held twice is taken once, from the archive. */
+    packed_write_archive(&fx, PACKED_SOURCE, &twice);
+    packed_unpacks(&fx);
+    free(fx.list);
+}
+
+static void test_packed_tools_damaged_list_is_refused(void) {
+    static const char digest[] = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    static const struct { const char *name; const char *rows; } bad[] = {
+        {"no file", ""},
+        {"no line end", "%s 0 source/a"},
+        {"short digest", "%.63s 0 source/a\n"},
+        {"negative size", "%s -1 source/a\n"},
+        {"no size", "%s  source/a\n"},
+        {"size too large", "%s 99999999999999999999999 source/a\n"},
+        {"sizes add up too far", "%1$s 18446744073709551615 source/a\n%1$s 1 source/b\n"},
+        {"no path", "%s 0 \n"},
+        {"text after the size", "%s 0x source/a\n"},
+        {"parent folder", "%s 0 source/../bin/a\n"},
+        {"empty folder name", "%s 0 source//a\n"},
+        {"absolute", "%s 0 /source/a\n"},
+        {"backslash", "%s 0 source\x5c" "a\n"},
+        {"drive", "%s 0 source/c:a\n"},
+        {"another folder", "%s 0 bin/a\n"},
+        {"twice", "%1$s 0 source/a\n%1$s 0 source/a\n"},
+        {"not sorted", "%1$s 0 source/b\n%1$s 0 source/a\n"},
+    };
+    PackedFixture fx;
+    char text[1024];
+    char root[NK_MAX_PATH];
+    char identity[4][65];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: a damaged list\n");
+    packed_create(&fx, "packed-list", "one", NULL);
+    size_t head = (size_t)(strchr(fx.list, '\n') + 1 - fx.list);
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        memcpy(text, fx.list, head);
+        const char *from = bad[i].rows;
+        size_t at = head;
+        /* "%s" and "%1$s" are the digest; "%.63s" is one digit short. */
+        while (*from) {
+            if (*from == '%') {
+                bool cut = strncmp(from, "%.63s", 5) == 0;
+                at += (size_t)snprintf(text + at, sizeof(text) - at, "%.*s", cut ? 63 : 64, digest);
+                from = strchr(from, 's') + 1;
+            } else {
+                text[at++] = *from++;
+            }
+        }
+        text[at] = '\0';
+        packed_write_list(&fx, text);
+        printf("[PACKAGE_BUILDER_UNPACK] list=%s\n", bad[i].name);
+        fflush(stdout);
+        assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_INVALID);
+        assert(!package_builder_packed_build_identity(fx.install_root, identity));
+        packed_refused(&fx, "the unpack list");
+    }
+    /* Another head line: a later form of the list, or none. */
+    static const char *const heads[] = {"", "\n", "nakagawa-unpack-list 1 short\n"};
+    for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        packed_write_list(&fx, heads[i]);
+        assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_INVALID);
+    }
+    char *version = fx.list + strlen("nakagawa-unpack-list ");
+    assert(*version == '1');
+    *version = '2';
+    packed_write_list(&fx, fx.list);
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_INVALID);
+    *version = '1';
+    packed_write_list(&fx, fx.list);
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_NEEDED);
+    char *upper = strstr(fx.list, " prereqs/installed.json\n") - 3;
+    while (*upper < 'a' || *upper > 'f') upper--;
+    *upper = (char)(*upper - 'a' + 'A');
+    packed_write_list(&fx, fx.list);
+    assert(packed_state(&fx, root, sizeof(root)) == PACKAGE_UNPACK_INVALID);
+    char tools[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(tools, sizeof(tools), fx.data, "tools");
+    assert(nk_platform_path_missing(tools));
+    free(fx.list);
+}
+
+static void packed_lock_path(const PackedFixture *fx, const char *name, char *out, size_t size) {
+    char locks[NATIVE_TEST_PATH_MAX];
+    bundle_test_path(locks, sizeof(locks), fx->data, "locks");
+    assert(nk_platform_mkdir_p(locks));
+    bundle_test_path(out, size, locks, name);
+}
+
+static void test_packed_tools_two_windows_at_once(void) {
+    PackedFixture fx;
+    NkFileLock lock;
+    char path[NATIVE_TEST_PATH_MAX];
+    char aside[NATIVE_TEST_PATH_MAX];
+    char code[48];
+    char message[512];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: two windows at once\n");
+    packed_create(&fx, "packed-two", "one", NULL);
+    packed_lock_path(&fx, "unpack-tools.lock", path, sizeof(path));
+    /* The other window is stopped: this one waits for it, then does the work. */
+    memset(&lock, 0, sizeof(lock));
+    assert(nk_platform_file_lock_acquire(&lock, path, 0u));
+    PackedWatch waits = {0};
+    waits.held = &lock;
+    assert(packed_unpack(&fx, &waits, code, message) == PACKAGE_UNPACK_DONE);
+    assert_packed_whole(&fx);
+    /* The other window finishes: its folder is used as it is. */
+    packed_folder(&fx, ".aside", aside, sizeof(aside));
+    bundle_test_write(fx.folder, "source/mark", "the other window's");
+    assert(nk_rename_utf8(fx.folder, aside) == 0);
+    assert(nk_platform_file_lock_acquire(&lock, path, 0u));
+    PackedWatch late = {0};
+    late.held = &lock;
+    late.finished = aside;
+    assert(packed_unpack(&fx, &late, code, message) == PACKAGE_UNPACK_DONE && late.last_done == 0u);
+    bundle_test_path(aside, sizeof(aside), fx.folder, "source/mark");
+    assert(nk_platform_file_exists(aside));
+    /* Cancel works while it waits. */
+    assert(native_test_remove_tree(fx.folder));
+    assert(nk_platform_file_lock_acquire(&lock, path, 0u));
+    PackedWatch stopped = {0};
+    stopped.stop_at = 2;
+    assert(packed_unpack(&fx, &stopped, code, message) == PACKAGE_UNPACK_STOPPED);
+    nk_platform_file_lock_release(&lock);
+    assert_packed_nothing_left(&fx);
+#if !defined(_WIN32) && !defined(_WIN64) && !defined(__ANDROID__)
+    pid_t children[4];
+    fflush(stdout);
+    for (size_t i = 0; i < 4u; i++) {
+        children[i] = fork();
+        assert(children[i] >= 0);
+        if (children[i] == 0) {
+            _exit(package_builder_unpack_tools(fx.install_root, fx.data, NULL, NULL, code, sizeof(code),
+                                               message, sizeof(message)) == PACKAGE_UNPACK_DONE ? 0 : 1);
+        }
+    }
+    for (size_t i = 0; i < 4u; i++) {
+        int status = -1;
+        assert(waitpid(children[i], &status, 0) == children[i] && status == 0);
+    }
+    assert_packed_whole(&fx);
+#else
+    puts("[PACKAGE_BUILDER_TEST] SKIP four processes at once: needs fork");
+#endif
+    free(fx.list);
+}
+
+static void test_packed_tools_update_and_older_data_folder(void) {
+    PackedFixture old;
+    PackedFixture next;
+    PackedFixture last;
+    NkFileLock build;
+    char data[NATIVE_TEST_PATH_MAX];
+    char path[NATIVE_TEST_PATH_MAX];
+    char code[48];
+    char message[512];
+    printf("[PACKAGE_BUILDER_TEST] packed tools: an update over an older data folder\n");
+    bundle_test_path(data, sizeof(data), native_test_get_root(), "packed-older-data");
+    if (nk_platform_dir_exists(data)) assert(native_test_remove_tree(data));
+    /* An older Nakagawa's download, and folders of the person's own. */
+    bundle_test_write(data, "prerequisites/installed.json", "{}");
+    bundle_test_write(data, "tools/my tools/a.txt", "mine");
+    bundle_test_write(data, "tools/0123456789ab-mine/a.txt", "mine");
+    bundle_test_write(data, "tools/0123456789ab.part/a.txt", "an unpack that crashed");
+    packed_create(&old, "packed-old", "old", data);
+    packed_unpacks(&old);
+    packed_create(&next, "packed-next", "next", data);
+    assert(strcmp(old.folder, next.folder) != 0);
+
+    /* The old folder stays until the new one is checked: a failed or stopped update costs nothing. */
+    PackedWatch stopped = {0};
+    stopped.must_exist = old.folder;
+    stopped.stop_at = PACKED_GENERATED;
+    assert(packed_unpack(&next, &stopped, code, message) == PACKAGE_UNPACK_STOPPED);
+    assert_packed_nothing_left(&next);
+    assert_packed_whole(&old);
+    PackedWatch update = {0};
+    update.must_exist = old.folder;
+    assert(packed_unpack(&next, &update, code, message) == PACKAGE_UNPACK_DONE);
+    assert_packed_whole(&next);
+    assert(nk_platform_path_missing(old.folder));
+
+    /* A build of another window may run from the folder in use: it stays. */
+    packed_lock_path(&next, "build-package-UCUS00001.lock", path, sizeof(path));
+    memset(&build, 0, sizeof(build));
+    assert(nk_platform_file_lock_acquire(&build, path, 0u));
+    packed_create(&last, "packed-last", "last", data);
+    packed_unpacks(&last);
+    assert_packed_whole(&next);
+    nk_platform_file_lock_release(&build);
+    packed_unpacks(&old);
+    assert(nk_platform_path_missing(next.folder) && nk_platform_path_missing(last.folder));
+
+    bundle_test_path(path, sizeof(path), data, "prerequisites/installed.json");
+    assert(nk_platform_file_exists(path));
+    bundle_test_path(path, sizeof(path), data, "tools/my tools/a.txt");
+    assert(nk_platform_file_exists(path));
+    bundle_test_path(path, sizeof(path), data, "tools/0123456789ab-mine/a.txt");
+    assert(nk_platform_file_exists(path));
+    bundle_test_path(path, sizeof(path), data, "tools/0123456789ab.part");
+    assert(nk_platform_path_missing(path));
+
+    /* Remove build tools: the download and the unpacked folders, and nothing of the person's.
+       Not while a build or another window's unpack runs. */
+    packed_lock_path(&old, "unpack-tools.lock", path, sizeof(path));
+    assert(nk_platform_file_lock_acquire(&build, path, 0u));
+    assert(!package_builder_remove_downloaded_tools(data, code, sizeof(code), message, sizeof(message)));
+    assert(strcmp(code, "TOOLS_REMOVE_FAILED") == 0);
+    nk_platform_file_lock_release(&build);
+    assert_packed_whole(&old);
+    assert(package_builder_remove_downloaded_tools(data, code, sizeof(code), message, sizeof(message)));
+    assert(code[0] == '\0' && nk_platform_path_missing(old.folder));
+    bundle_test_path(path, sizeof(path), data, "tools/my tools/a.txt");
+    assert(nk_platform_file_exists(path));
+    assert(package_builder_remove_downloaded_tools(data, code, sizeof(code), message, sizeof(message)));
+    assert(strcmp(code, "TOOLS_NOT_DOWNLOADED") == 0);
+    /* Only unpacked tools, no download: they go, and so does the empty folder. */
+    assert(native_test_remove_tree(data));
+    packed_create(&next, "packed-next", "next", data);
+    packed_unpacks(&next);
+    assert(package_builder_remove_downloaded_tools(data, code, sizeof(code), message, sizeof(message)));
+    assert(code[0] == '\0');
+    bundle_test_path(path, sizeof(path), data, "tools");
+    assert(nk_platform_path_missing(path));
+    free(old.list);
+    free(next.list);
+    free(last.list);
 }
 
 #if !defined(__ANDROID__)
@@ -5517,6 +6235,9 @@ int main(int argc, char *argv[]) {
         printf("PACKAGE_BUILDER_CLI status=PASS path=%s\n", cli_path);
         return 0;
     }
+    if (argc == 4 && strcmp(argv[1], "--unpack-tools") == 0) {
+        return run_unpack_route(argv[2], argv[3]);
+    }
     if (argc == 6 && strcmp(argv[1], "--build-package") == 0) {
         return run_build_package_route(argv[2], argv[3], argv[4], argv[5]);
     }
@@ -5596,6 +6317,12 @@ int main(int argc, char *argv[]) {
     test_remove_tools_lock_scan_sees_every_entry();
     test_clear_shared_library_cache_keeps_other_caches();
     test_bundled_prerequisites();
+    test_packed_tools_unpack_once_and_the_finders_use_them();
+    test_packed_tools_stopped_anywhere_leave_nothing();
+    test_packed_tools_changed_files_are_refused();
+    test_packed_tools_damaged_list_is_refused();
+    test_packed_tools_two_windows_at_once();
+    test_packed_tools_update_and_older_data_folder();
 #if !defined(__ANDROID__)
     test_replacing_a_tree_never_leaves_none();
     test_release_install_runs_only_its_own_python();

@@ -260,6 +260,7 @@ void player_app_set_runtime_root(PlayerApp *app, const char *root) {
 void player_app_set_install_root(PlayerApp *app, const char *root) {
     if (!app) return;
     snprintf(app->install_root, sizeof(app->install_root), "%s", root ? root : "");
+    app->tools_packed = package_builder_tools_packed(app->install_root);
     /* player_app_init has already synchronized the library with no install root, so a title
        whose only package is a shipped one was read as having none unless NK_INSTALL_ROOT or
        the working directory named the source tree. Which package a title launches can change
@@ -7617,6 +7618,8 @@ static const struct { const char *code; const char *badge; } k_error_badges[] = 
     {"TITLE_SETTINGS_FULL", "Settings full"},
     /* The build tools download's own codes (tools/nk_core/prereq_fetcher.py). */
     {"DISK_FULL", "Disk full"},
+    /* Also from the ZIP's own packed tools (#4266), whose card goes back to the library. */
+    {"DISK_WRITE_FAILED", "Install failed"},
     {"OFFLINE_OR_NETWORK_ERROR", "Download failed"},
     {"HASH_MISMATCH", "Download failed"},
     {"SIZE_MISMATCH", "Download failed"},
@@ -11420,6 +11423,36 @@ static bool player_tools_bundle_invalid(PlayerApp *app, const char *details, boo
     return false;
 }
 
+/* What the tools' installation resumes: this game's build, the queue's or the one for Android. */
+static void player_prereq_resume_as(PlayerApp *app, const PlayerRebuildEntry *queued, bool android) {
+    app->prerequisites.from_queue = queued != NULL;
+    app->prerequisites.pinned = queued && queued->pinned;
+    if (app->prerequisites.pinned) {
+        snprintf(app->prerequisites.variant, sizeof(app->prerequisites.variant), "%s",
+                 queued->variant);
+    }
+    app->android_export.resume_after_tools = android;
+}
+
+/* The unpacking of a packed ZIP's tools (#4266), for games[game_index] or, with -1, for the
+   report alone. */
+static void player_unpack_begin(PlayerApp *app, int game_index) {
+    app->asking_cancel = false;
+    memset(&app->prerequisites, 0, sizeof(app->prerequisites));
+    app->prerequisites.phase = PLAYER_PREREQ_UNPACK;
+    app->prerequisite_job_started = false;
+    app->prerequisite_fetcher_started = false;
+    app->prerequisite_bootstrap_ready = false;
+    app->prerequisite_cancel_sent = false;
+    if (game_index < 0) return;
+    snprintf(app->prerequisites.disc_id, sizeof(app->prerequisites.disc_id), "%s",
+             app->games[game_index].disc_id);
+    snprintf(app->prerequisites.iso_path, sizeof(app->prerequisites.iso_path), "%s",
+             app->games[game_index].iso_path);
+    /* As with a download: the session made for this build has not started one. */
+    app->prerequisite_session_generation = app->build_session.session_generation;
+}
+
 /* BUILD PACKAGE shows the build card; a Rebuild all build (show_build_view
    false) runs behind whatever the user looks at. A build that needs the tool
    download still opens its consent card: only the user can agree to it. */
@@ -11449,6 +11482,14 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
             app, "PACKAGE_BUILD_IN_PROGRESS", "Package build still stopping",
             "A package build you canceled has not stopped yet. Wait a moment, then start "
             "the build again.",
+            "Back to library", VIEW_LIBRARY);
+        return false;
+    }
+    /* The queue's build that unpacks its tools behind the library (#4266). */
+    if (app->prerequisites.phase == PLAYER_PREREQ_UNPACK) {
+        player_app_set_error(
+            app, "PACKAGE_BUILD_IN_PROGRESS", "Build already running",
+            "A build is already running. Wait for it to finish before starting another.",
             "Back to library", VIEW_LIBRARY);
         return false;
     }
@@ -11502,7 +11543,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
     }
 
     char cli_path[NK_MAX_PATH];
-    if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {
+    if (!package_builder_find_shipped_cli(app->install_root, cli_path, sizeof(cli_path))) {
         player_app_set_cli_not_found_error(app, "Back to library",
                                            VIEW_LIBRARY);
         return false;
@@ -11523,6 +11564,28 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         return false;
     }
 
+    /* A ZIP that holds its tools packed (#4266): unpacked once, then this build starts again by
+       itself. From here on install_root is where they are. */
+    char install_root[NK_MAX_PATH];
+    char unpack_error[512];
+    PackageUnpackState unpack = package_builder_tools_root(app->install_root, user_data_root,
+                                                           install_root, sizeof(install_root),
+                                                           unpack_error, sizeof(unpack_error));
+    if (unpack == PACKAGE_UNPACK_NEEDED && !app->prerequisites.unpacked) {
+        player_unpack_begin(app, game_index);
+        player_prereq_resume_as(app, queued, android_apk != NULL);
+        if (!queued) app->active_view = VIEW_PREREQ_PROGRESS;
+        return true;
+    }
+    if (unpack == PACKAGE_UNPACK_NEEDED || unpack == PACKAGE_UNPACK_INVALID) {
+        return player_tools_bundle_invalid(app, unpack_error, false);
+    }
+    if (unpack == PACKAGE_UNPACK_READY &&
+        !package_builder_find_cli(install_root, cli_path, sizeof(cli_path))) {
+        player_app_set_cli_not_found_error(app, "Back to library", VIEW_LIBRARY);
+        return false;
+    }
+
     /* Toolchain preflight: fail here with the missing tool named instead of
      * deep inside the build when gcc or make (mingw32-make on Windows) is not
      * on PATH. */
@@ -11534,7 +11597,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
        no network, and a damaged one is refused by name rather than replaced. */
     PackageBundledTools bundled;
     PackageBundleStatus bundle_status =
-        package_builder_resolve_bundled_tools(app->install_root, cli_path, &bundled);
+        package_builder_resolve_bundled_tools(install_root, cli_path, &bundled);
     if (bundle_status == PACKAGE_BUNDLE_INVALID)
         return player_tools_bundle_invalid(app, bundled.error, false);
     PackageToolsStatus tools = PACKAGE_TOOLS_OK;
@@ -11562,7 +11625,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
                  sizeof(app->build_session.prerequisites_root), "%s", bundled.root);
         have_python = have_gcc = have_make = true;
     } else {
-        have_python = package_builder_find_python_in_root(app->install_root, user_data_root,
+        have_python = package_builder_find_python_in_root(install_root, user_data_root,
                                                           python_path, sizeof(python_path));
         have_gcc = package_builder_find_tool_in_root("gcc", user_data_root,
                                                      gcc_path, sizeof(gcc_path));
@@ -11621,13 +11684,7 @@ static bool player_app_start_package_build_view(PlayerApp *app, int game_index,
         }
         if (!player_app_prereq_begin(app, game_index, !have_python,
                                      missing_toolchain)) return false;
-        app->prerequisites.from_queue = queued != NULL;
-        app->prerequisites.pinned = pinned;
-        if (pinned) {
-            snprintf(app->prerequisites.variant, sizeof(app->prerequisites.variant), "%s",
-                     queued->variant);
-        }
-        app->android_export.resume_after_tools = android_apk != NULL;
+        player_prereq_resume_as(app, queued, android_apk != NULL);
         app->prerequisites.repair = tools == PACKAGE_TOOLS_INCOMPLETE;
         app->prerequisites.items = list;
         app->prerequisites.item_count = (int)list.count;
@@ -11937,6 +11994,10 @@ void player_app_back_from_build(PlayerApp *app) {
         player_app_answer_cancel_job(app, false);
     } else if (app->active_view == VIEW_PREREQ_CONSENT) {
         player_app_prereq_cancel(app);
+    } else if (app->active_view == VIEW_PREREQ_PROGRESS &&
+               app->prerequisites.phase == PLAYER_PREREQ_UNPACK) {
+        /* No question: the next build unpacks again, in seconds and with no download. */
+        app->prerequisites.cancel_requested = true;
     } else if (app->active_view == VIEW_PREREQ_PROGRESS) {
         app->asking_cancel = player_job_can_cancel(app);
     } else if (app->active_view == VIEW_BUILDING_PACKAGE) {
@@ -12157,7 +12218,8 @@ void player_app_prereq_update_progress(PlayerApp *app, const char *item,
                                        uint64_t total_received,
                                        uint64_t total_bytes) {
     if (!app || (app->prerequisites.phase != PLAYER_PREREQ_BOOTSTRAP &&
-                 app->prerequisites.phase != PLAYER_PREREQ_DOWNLOAD)) return;
+                 app->prerequisites.phase != PLAYER_PREREQ_DOWNLOAD &&
+                 app->prerequisites.phase != PLAYER_PREREQ_UNPACK)) return;
     snprintf(app->prerequisites.current_item, sizeof(app->prerequisites.current_item),
              "%s", item ? item : "");
     app->prerequisites.item_total_bytes = item_total;
@@ -12241,6 +12303,98 @@ bool player_app_prereq_start_fetch(PlayerApp *app, const char *python_path,
     return true;
 }
 
+/* The progress card is left only when it is the one in front: a build of the queue unpacks behind
+   whatever the person has open. */
+static void player_unpack_end(PlayerApp *app, PlayerPrerequisitePhase phase, PlayerView next) {
+    app->asking_cancel = false;
+    app->prerequisites.cancel_requested = false;
+    app->prerequisites.phase = phase;
+    if (app->active_view == VIEW_PREREQ_PROGRESS) app->active_view = next;
+}
+
+static void player_unpack_failed(PlayerApp *app, const char *code, const char *message) {
+    const bool report = app->prerequisites.open_report;
+    const bool build = app->prerequisites.disc_id[0] != '\0' && !app->prerequisites.from_queue &&
+                       !app->android_export.resume_after_tools;
+    const bool background = app->active_view != VIEW_PREREQ_PROGRESS;
+    const bool ask_visible = app->add_build_ask.visible;
+    const PlayerView view = app->active_view;
+    ErrorState *open_card = background ? (ErrorState *)malloc(sizeof(*open_card)) : NULL;
+    if (open_card) *open_card = app->last_error;
+    player_unpack_end(app, PLAYER_PREREQ_IDLE, VIEW_LIBRARY);
+    app->prerequisites.open_report = false;
+    if (strcmp(code, "PREREQUISITE_BUNDLE_INVALID") == 0) {
+        (void)player_tools_bundle_invalid(app, message, report);
+    } else {
+        player_app_set_error(app, code, strcmp(code, "DISK_FULL") == 0
+                                 ? "Not enough disk space" : "Build tools could not be installed",
+                             message, report ? "Back to settings" : "Back to library",
+                             report ? VIEW_SETTINGS : VIEW_LIBRARY);
+    }
+    if (build && !report) {
+        snprintf(app->last_error.subject_disc_id, sizeof(app->last_error.subject_disc_id), "%s",
+                 app->prerequisites.disc_id);
+        snprintf(app->last_error.subject_iso_path, sizeof(app->last_error.subject_iso_path), "%s",
+                 app->prerequisites.iso_path);
+        app->last_error.retry = PLAYER_ERROR_RETRY_BUILD;
+    }
+    if (!open_card) return;
+    /* Never over what is open. The queue pauses, and its next step in front of the library shows
+       this card (player_app_rebuild_queue_step). */
+    app->rebuild_queue.deferred_start_error = app->last_error;
+    app->last_error = *open_card;
+    app->active_view = view;
+    app->add_build_ask.visible = ask_visible;
+    free(open_card);
+}
+
+void player_app_unpack_finished(PlayerApp *app, PackageUnpackResult result, const char *code,
+                                const char *message) {
+    if (!app || app->prerequisites.phase != PLAYER_PREREQ_UNPACK) return;
+    if (result == PACKAGE_UNPACK_STOPPED || app->prerequisites.cancel_requested) {
+        const bool report = app->prerequisites.open_report;
+        app->prerequisites.open_report = false;
+        player_unpack_end(app, PLAYER_PREREQ_IDLE, report ? VIEW_SETTINGS : VIEW_LIBRARY);
+        if (!report) player_app_note_cancel(app, NK_UI_STR(LIBRARY_BUILD_CANCELED));
+    } else if (result == PACKAGE_UNPACK_DONE) {
+        app->prerequisites.resume_build_pending = app->prerequisites.disc_id[0] != '\0';
+        app->prerequisites.unpacked = app->prerequisites.resume_build_pending;
+        player_unpack_end(app, PLAYER_PREREQ_INSTALLED, VIEW_LIBRARY);
+    } else {
+        player_unpack_failed(app, code && code[0] ? code : "PREREQUISITE_INSTALL_FAILED",
+                             message ? message : "");
+    }
+}
+
+bool player_app_unpack_for_report(PlayerApp *app) {
+    char data_root[NK_MAX_PATH];
+    char root[NK_MAX_PATH];
+    if (!app) return false;
+    if (app->prerequisites.phase != PLAYER_PREREQ_UNPACK) {
+        if (!player_app_data_root(app, data_root, sizeof(data_root)) ||
+            package_builder_tools_root(app->install_root, data_root, root, sizeof(root), NULL, 0u) !=
+                PACKAGE_UNPACK_NEEDED) return false;
+        player_unpack_begin(app, -1);
+    }
+    app->prerequisites.open_report = true;
+    app->active_view = VIEW_PREREQ_PROGRESS;
+    return true;
+}
+
+bool player_app_unpack_take_report(PlayerApp *app) {
+    if (!app || !app->prerequisites.open_report ||
+        app->prerequisites.phase == PLAYER_PREREQ_UNPACK) return false;
+    app->prerequisites.open_report = false;
+    return true;
+}
+
+void player_app_tools_install_root(const PlayerApp *app, char *out, size_t out_size) {
+    char data_root[NK_MAX_PATH];
+    if (!app || !out || !out_size) return;
+    if (!player_app_data_root(app, data_root, sizeof(data_root))) data_root[0] = '\0';
+    (void)package_builder_tools_root(app->install_root, data_root, out, out_size, NULL, 0u);
+}
+
 static void player_rebuild_queue_retry_tools(PlayerApp *app);
 
 void player_app_prereq_retry(PlayerApp *app) {
@@ -12291,8 +12445,7 @@ int player_app_prereq_resume_game(const PlayerApp *app) {
                                       app->prerequisites.iso_path);
 }
 
-bool player_app_prereq_resume_build(PlayerApp *app) {
-    if (!app) return false;
+static bool player_prereq_resume_build(PlayerApp *app) {
     int game_index = player_app_prereq_resume_game(app);
     if (game_index < 0) {
         char message[256];
@@ -12335,6 +12488,13 @@ bool player_app_prereq_resume_build(PlayerApp *app) {
     return started;
 }
 
+bool player_app_prereq_resume_build(PlayerApp *app) {
+    if (!app) return false;
+    bool started = player_prereq_resume_build(app);
+    app->prerequisites.unpacked = false;
+    return started;
+}
+
 bool player_app_build_session_is_prerequisite_fetch(const PlayerApp *app) {
     return app && app->build_session.session_generation ==
                       app->prerequisite_session_generation;
@@ -12363,7 +12523,7 @@ bool player_app_open_prerequisite_about(PlayerApp *app) {
         player_app_set_view(app, VIEW_PREREQ_ABOUT);
         return true;
     }
-    if (!package_builder_find_cli(app->install_root, cli_path, sizeof(cli_path))) {
+    if (!package_builder_find_shipped_cli(app->install_root, cli_path, sizeof(cli_path))) {
         player_app_set_cli_not_found_error(app, "Back to settings",
                                            VIEW_SETTINGS);
         return false;
@@ -12715,7 +12875,8 @@ void player_app_remove_prerequisites(PlayerApp *app) {
        set while it downloads too (#4457). */
     if (app->prerequisite_job_started || app->prerequisite_fetcher_started ||
         app->prerequisites.phase == PLAYER_PREREQ_BOOTSTRAP ||
-        app->prerequisites.phase == PLAYER_PREREQ_DOWNLOAD) {
+        app->prerequisites.phase == PLAYER_PREREQ_DOWNLOAD ||
+        app->prerequisites.phase == PLAYER_PREREQ_UNPACK) {
         player_app_set_error(app, "TOOLS_IN_USE", "Build tools are in use",
                              "The build tools are being downloaded or installed. Wait for that to "
                              "finish, or cancel it, then remove them.",
@@ -12794,6 +12955,8 @@ void player_app_remove_prerequisites(PlayerApp *app) {
                  message[0] ? message
                  : strcmp(code, "TOOLS_NOT_DOWNLOADED") == 0
                      ? "There are no downloaded build tools to remove."
+                 : package_builder_tools_packed(app->install_root)
+                     ? NK_UI_STR(SETTINGS_REMOVE_TOOLS_UNPACKED_DONE)
                  : queue_pending && package_builder_toolchain_download_available()
                      ? "Build tools removed. The queue's next build looks for tools again and "
                        "may ask to download them."
@@ -20718,7 +20881,7 @@ bool player_app_build_source_root(const PlayerApp *app, char *out, size_t out_si
     char cli[NK_MAX_PATH];
     if (!out || out_size == 0) return false;
     out[0] = '\0';
-    if (!app || !package_builder_find_cli(app->install_root, cli, sizeof(cli))) return false;
+    if (!app || !package_builder_find_shipped_cli(app->install_root, cli, sizeof(cli))) return false;
     return player_source_root_from_cli(cli, out, out_size);
 }
 
@@ -20754,6 +20917,21 @@ bool player_source_root_from_cli(const char *cli, char *out, size_t out_size) {
     return true;
 }
 
+/* This player's build identity from the list of a ZIP that holds its source tree packed (#4266):
+   nothing is hashed, so it can be asked on any thread. A build runs that same tree once unpacked. */
+static bool player_packed_build_identity(const PlayerApp *app, NkPackageBuildIdentity *out) {
+    char digests[4][65];
+    char cli[NK_MAX_PATH];
+    /* A tree NK_INSTALL_ROOT names comes first, as in package_builder_find_cli. */
+    if (package_builder_find_cli(app->install_root, cli, sizeof(cli)) ||
+        !package_builder_packed_build_identity(app->install_root, digests)) return false;
+    memcpy(out->runtime_source_digest, digests[0], sizeof(digests[0]));
+    memcpy(out->analyzer_sha256, digests[1], sizeof(digests[1]));
+    memcpy(out->codegen_sha256, digests[2], sizeof(digests[2]));
+    memcpy(out->planner_sha256, digests[3], sizeof(digests[3]));
+    return true;
+}
+
 static bool player_outdated_package_root(const PlayerApp *app, char *out, size_t out_size) {
     if (!app->runtime_root[0]) return nk_platform_resolve_app_data_dir(out, out_size);
     int written = snprintf(out, out_size, "%s", app->runtime_root);
@@ -20785,6 +20963,7 @@ bool player_app_outdated_scan_begin(PlayerApp *app, PlayerOutdatedScan *scan) {
     }
     scan->identity_known = app->outdated.identity_known;
     scan->identity = app->outdated.identity;
+    if (!scan->identity_known) scan->identity_known = player_packed_build_identity(app, &scan->identity);
     if (!scan->identity_known &&
         !player_app_build_source_root(app, scan->source_root, sizeof(scan->source_root))) {
         /* No source tree, so nothing can be rebuilt here: nothing is called
@@ -20863,14 +21042,15 @@ static bool player_selected_package_known_outdated(const PlayerApp *app, const G
 bool player_app_selected_package_outdated(PlayerApp *app, const GameRecord *game) {
     if (!app || !game || !title_page_can_build_here(nk_platform_host_kind()) ||
         !player_outdated_scan_game(game)) return false;
-    if (!app->outdated.identity_known) {
+    if (!app->outdated.identity_known &&
+        !player_packed_build_identity(app, &app->outdated.identity)) {
         char source_root[NK_MAX_PATH];
         if (!player_app_build_source_root(app, source_root, sizeof(source_root)) ||
             !nk_title_manifest_source_build_identity(source_root, &app->outdated.identity)) {
             return false;
         }
-        app->outdated.identity_known = true;
     }
+    app->outdated.identity_known = true;
     return player_selected_package_known_outdated(app, game);
 }
 
@@ -21890,7 +22070,8 @@ static void player_rebuild_queue_retry_tools(PlayerApp *app) {
 static bool player_prerequisite_flow_active(const PlayerApp *app) {
     PlayerPrerequisitePhase phase = app->prerequisites.phase;
     return phase == PLAYER_PREREQ_CONSENT || phase == PLAYER_PREREQ_BOOTSTRAP ||
-           phase == PLAYER_PREREQ_DOWNLOAD || app->prerequisites.resume_build_pending;
+           phase == PLAYER_PREREQ_DOWNLOAD || phase == PLAYER_PREREQ_UNPACK ||
+           app->prerequisites.resume_build_pending;
 }
 
 void player_app_rebuild_queue_step(PlayerApp *app) {

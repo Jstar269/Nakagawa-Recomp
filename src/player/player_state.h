@@ -717,6 +717,7 @@ typedef enum {
     PLAYER_PREREQ_CONSENT,
     PLAYER_PREREQ_BOOTSTRAP,
     PLAYER_PREREQ_DOWNLOAD,
+    PLAYER_PREREQ_UNPACK,      /* the ZIP's own packed tools (#4266): no consent, no download */
     PLAYER_PREREQ_INSTALLED,
     PLAYER_PREREQ_FAILED,
     PLAYER_PREREQ_CANCELLED
@@ -749,6 +750,11 @@ typedef struct {
     bool from_queue;
     bool pinned;
     char variant[NK_MAX_ENHANCEMENT_PACKAGE_ID];
+    /* The problem report page waits for the unpacking, with a build or alone (#4266). */
+    bool open_report;
+    /* The unpacking just ended well, for the build that resumes: a file that is gone again by
+       then is taken by another program, and unpacking once more would not end. */
+    bool unpacked;
     /* The verified release bundle (#1285) the About screen listed, or empty
        when it listed the per-user download; licence texts open from here. */
     char bundle_root[NK_MAX_PATH];
@@ -1424,6 +1430,7 @@ struct PlayerApp {
     /* Directory holding the player executable; the package builder finds
        tools/nk_cli.py relative to it. Empty when unknown. */
     char install_root[MAX_PATH_LEN];
+    bool tools_packed;      /* this ZIP holds its build tools packed (#4266); set with install_root */
     /* The folder this process was started with --user-data-root, absolute, or empty
        for the default (or portable) folder. A Steam shortcut passes it on (#2152). */
     char user_data_root[MAX_PATH_LEN];
@@ -3930,6 +3937,20 @@ void player_app_build_check_reported(PlayerApp *app);
 /* Per-build consent and progress state. Consent is never persisted. */
 bool player_app_prereq_begin(PlayerApp *app, int game_index,
                              bool python_missing, bool toolchain_missing);
+/* A ZIP that holds its tools packed (#4266): a build that needs them starts the unpacking (phase
+   PLAYER_PREREQ_UNPACK) and resumes by itself; the launcher's loop does the work
+   (package_builder_unpack_tools) and hands its result to player_app_unpack_finished. A build of the
+   queue unpacks behind whatever is open, and a card for it waits until the library is in front.
+   player_app_unpack_for_report: true when the report page has to wait for the tools, whose progress
+   card is then open; false when it can open now. */
+bool player_app_unpack_for_report(PlayerApp *app);
+void player_app_unpack_finished(PlayerApp *app, PackageUnpackResult result, const char *code,
+                                const char *message);
+/* Once, after an unpacking the report page waited for: open that page now. */
+bool player_app_unpack_take_report(PlayerApp *app);
+/* The install root for the report's Python and nk_cli.py: the unpacked source folder for a packed
+   ZIP (empty when its tools are not there), else install_root. */
+void player_app_tools_install_root(const PlayerApp *app, char *out, size_t out_size);
 void player_app_prereq_accept(PlayerApp *app, bool bootstrap_python);
 void player_app_prereq_update_progress(PlayerApp *app, const char *item,
                                        uint64_t item_received,

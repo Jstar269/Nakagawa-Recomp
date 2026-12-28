@@ -2,7 +2,8 @@
 /* Copyright (C) 2026 the Nakagawa Recomp authors */
 
 /* The build tool download: consent (or, for installed tools found incomplete, the offer to
-   download them again), then progress. */
+   download them again), then progress. The progress card also serves a ZIP that unpacks its own
+   tools (#4266). */
 
 #include "player_ui_nk.h"
 #include "nk_ui_text.h"
@@ -99,8 +100,12 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
     scr_flow_eyebrow(ui, FLOW_MARK_DIAMOND, NK_UI_STR(PREREQ_INSTALLING_HEADING), theme->accent_dark);
     nk_ui_text_role(ui, FLOW_ID_TITLE, NK_UI_STR(PREREQ_INSTALLING_NOTE),
                     NK_UI_TYPE_TITLE, theme->paper);
-    (void)snprintf(text, sizeof(text), NK_UI_STR(PREREQ_CURRENT_ITEM_FORMAT),
-                   safe_text(model->current_item, NK_UI_STR(PREREQ_STARTING_DOWNLOAD)));
+    if (model->unpacking) {
+        (void)snprintf(text, sizeof(text), "%s", NK_UI_STR(PREREQ_UNPACKING));
+    } else {
+        (void)snprintf(text, sizeof(text), NK_UI_STR(PREREQ_CURRENT_ITEM_FORMAT),
+                       safe_text(model->current_item, NK_UI_STR(PREREQ_STARTING_DOWNLOAD)));
+    }
     nk_ui_text_role(ui, FLOW_ID_LEAD, text, NK_UI_TYPE_BODY_S, theme->paper);
     nk_ui_progress_bar(ui, FLOW_ID_BAR, inner,
                        model->total_bytes > 0ull
@@ -110,10 +115,12 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
     scr_flow_bytes(b, sizeof(b), model->total_bytes);
     (void)snprintf(text, sizeof(text), NK_UI_STR(PREREQ_PROGRESS_TOTAL_FORMAT), a, b);
     nk_ui_text_role(ui, FLOW_ID_TOTAL, text, NK_UI_TYPE_DATA, theme->muted);
-    scr_flow_bytes(a, sizeof(a), model->item_received_bytes);
-    scr_flow_bytes(b, sizeof(b), model->item_total_bytes);
-    (void)snprintf(text, sizeof(text), NK_UI_STR(PREREQ_PROGRESS_ITEM_FORMAT), a, b);
-    nk_ui_text_role(ui, FLOW_ID_DETAILS, text, NK_UI_TYPE_DATA, theme->dim);
+    if (!model->unpacking) {
+        scr_flow_bytes(a, sizeof(a), model->item_received_bytes);
+        scr_flow_bytes(b, sizeof(b), model->item_total_bytes);
+        (void)snprintf(text, sizeof(text), NK_UI_STR(PREREQ_PROGRESS_ITEM_FORMAT), a, b);
+        nk_ui_text_role(ui, FLOW_ID_DETAILS, text, NK_UI_TYPE_DATA, theme->dim);
+    }
     if (scr_flow_foot(ui)) {
         NkUiLayout row = layout_make(NK_UI_LAYOUT_ROW, sizing_fit(), sizing_fit(), NK_UI_SPACE_3);
         if (nk_ui_begin_container(ui, FLOW_ID_ACTIONS, &row, NULL)) {
@@ -124,6 +131,7 @@ PlayerUiAction player_ui_screen_prereq(NkUi *ui, const PlayerUiPrereqModel *mode
         }
         nk_ui_end_container(ui); /* the foot */
     }
-    scr_flow_end(ui, NK_UI_STR(PREREQ_INSTALLING_FOOTER), prompts_progress, 2u);
+    scr_flow_end(ui, model->report_only ? "" : NK_UI_STR(PREREQ_INSTALLING_FOOTER),
+                 prompts_progress, 2u);
     return result;
 }

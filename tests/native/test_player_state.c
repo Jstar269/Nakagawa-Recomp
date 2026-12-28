@@ -18757,6 +18757,414 @@ static void test_bundled_prerequisite_build(const char *self_executable) {
 #endif
 }
 
+/* ---- A ZIP that holds its tools packed (#4266) ---------------------------------------- */
+
+#if !defined(__ANDROID__)
+#if defined(_WIN32) || defined(_WIN64)
+#define PACKED_TOOL(name) name ".exe"
+#else
+#define PACKED_TOOL(name) name
+#endif
+
+typedef struct {
+    char release[NATIVE_TEST_PATH_MAX];
+    char user_root[NATIVE_TEST_PATH_MAX];
+    char iso_path[NATIVE_TEST_PATH_MAX];
+    char folder[NATIVE_TEST_PATH_MAX]; /* <user root>/tools/<name> */
+    char list[8192];
+    size_t list_size;
+} PackedRelease;
+
+static void packed_path(char *out, size_t size, const char *base, const char *relative) {
+    int n = snprintf(out, size, "%s%c%s", base, nk_platform_path_separator(), relative);
+    assert(n > 0 && (size_t)n < size);
+    for (char *p = out + strlen(base); *p; p++) if (*p == '/') *p = nk_platform_path_separator();
+}
+
+/* One row of the list, for the file at `from`, and the file itself into `zip` when it is packed. */
+static void packed_add(PackedRelease *packed, NkZipWriter *zip, const char *name, const char *from) {
+    uint8_t digest[32];
+    uint8_t block[16384];
+    NkSha256 hash;
+    size_t count;
+    FILE *file = nk_fopen_utf8(from, "rb");
+    assert(file != NULL);
+    nk_sha256_init(&hash);
+    while ((count = fread(block, 1, sizeof(block), file)) != 0) nk_sha256_update(&hash, block, count);
+    assert(fclose(file) == 0);
+    nk_sha256_finish(&hash, digest);
+    for (size_t i = 0; i < sizeof(digest); i++) {
+        packed->list_size += (size_t)sprintf(packed->list + packed->list_size, "%02x", digest[i]);
+    }
+    packed->list_size += (size_t)sprintf(packed->list + packed->list_size, " %lld %s\n",
+                                         (long long)nk_platform_get_file_size(from), name);
+    assert(packed->list_size < sizeof(packed->list));
+    if (zip) assert(nk_zip_writer_add_file(zip, name, from, NULL) == NK_ZIP_OK);
+}
+
+/* <root>/release as a packed ZIP unpacks: bin/, the two archives and the list, and outside them the
+   pinned manifest, an enhancement, the bundle's record and a licence text. The bundle's Python is
+   this test binary, as in test_bundled_prerequisite_build. */
+static void packed_release_create(PackedRelease *packed, const char *self_executable) {
+    static const char *const small[][2] = {
+        {"prereqs/msys64/ucrt64/bin/" PACKED_TOOL("gcc"), "gcc\n"},
+        {"prereqs/msys64/ucrt64/bin/" PACKED_TOOL("mingw32-make"), "make\n"},
+        {"prereqs/msys64/ucrt64/include/vulkan/vulkan.h", "vk\n"},
+        {"prereqs/msys64/ucrt64/lib/libvulkan-1.dll.a", "lib\n"},
+    };
+    char root[NK_MAX_PATH];
+    char stage[NATIVE_TEST_PATH_MAX];
+    char path[NATIVE_TEST_PATH_MAX];
+    char text[2048];
+    NkZipWriter *tools = NULL;
+    NkZipWriter *source = NULL;
+    memset(packed, 0, sizeof(*packed));
+    assert(nk_platform_get_path(NK_PATH_CACHE, root, sizeof(root)));
+    packed_path(stage, sizeof(stage), root, "packed-state");
+    if (nk_platform_dir_exists(stage)) assert(native_test_remove_tree(stage));
+    packed_path(packed->release, sizeof(packed->release), root, "packed-state/release");
+    packed_path(packed->user_root, sizeof(packed->user_root), root, "packed-state/user");
+    packed_path(packed->iso_path, sizeof(packed->iso_path), root, "packed-state/packed.iso");
+    packed_path(stage, sizeof(stage), root, "packed-state/stage");
+    packed_path(path, sizeof(path), packed->release, "bin");
+    assert(nk_platform_mkdir_p(path) && nk_platform_mkdir_p(packed->user_root));
+
+    write_bundle_state_file(packed->release, "source/assets/prereq_manifest.json",
+        "{\"schema_version\": 1, \"total_download_bytes\": 100, \"artifacts\": [\n"
+        " {\"id\": \"cpython-embed-amd64\", \"name\": \"Synthetic CPython\", \"version\": \"3.15.1\",\n"
+        "  \"url\": \"https://www.python.org/ftp/synthetic.zip\", \"allowed_hosts\": [\"www.python.org\"],\n"
+        "  \"filename\": \"synthetic.zip\", \"size_bytes\": 100,\n"
+        "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
+        "  \"license\": \"PSF-2.0\", \"status\": \"ready\"}]}\n");
+    write_bundle_state_file(packed->release, "source/assets/enhancements/README.md", "shipped\n");
+    write_bundle_state_file(packed->release, "prereqs/notices/cpython-embed-amd64/LICENSE.txt", "PSF\n");
+    write_bundle_state_file(stage, "source/tools/nk_cli.py", "# synthetic CLI\n");
+    write_bundle_state_file(stage, "prereqs/python/" PACKED_TOOL("python"), "");
+    packed_path(path, sizeof(path), stage, "prereqs/python/" PACKED_TOOL("python"));
+    copy_executable_file(self_executable, path);
+    const long long python_size = (long long)nk_platform_get_file_size(path);
+    for (size_t i = 0; i < 4u; i++) write_bundle_state_file(stage, small[i][0], small[i][1]);
+    snprintf(text, sizeof(text), "%064d 4 %s\n%064d 5 %s\n%064d 3 %s\n%064d 4 %s\n%064d %lld %s\n",
+             0, small[0][0] + 8, 0, small[1][0] + 8, 0, small[2][0] + 8, 0, small[3][0] + 8, 0,
+             python_size, "python/" PACKED_TOOL("python"));
+    write_bundle_state_file(stage, "prereqs/bundle-inventory.txt", text);
+    snprintf(text, sizeof(text),
+             "{\"schema_version\": 1, \"bundle\": {\"schema_version\": 1, "
+             "\"inventory\": \"bundle-inventory.txt\", \"file_count\": 5, \"unpacked_bytes\": %lld},\n"
+             " \"installed\": {\"cpython-embed-amd64\": {\"version\": \"3.15.1\", \"size_bytes\": 100,\n"
+             "  \"sha256\": \"1111111111111111111111111111111111111111111111111111111111111111\",\n"
+             "  \"license\": \"PSF-2.0\", \"notices\": [\"notices/cpython-embed-amd64/LICENSE.txt\"],\n"
+             "  \"package\": {\"name\": \"python\", \"version\": \"3.15.1\", "
+             "\"dlls\": {\"ucrt64/bin/" PACKED_TOOL("gcc") "\": \"%064d\"}}}}}\n", python_size + 16, 0);
+    write_bundle_state_file(packed->release, "prereqs/installed.json", text);
+
+    packed_path(path, sizeof(path), packed->release, "prereqs/build-tools.zip");
+    assert(nk_zip_writer_open(&tools, path, 0x0021u, 0u, NULL) == NK_ZIP_OK);
+    packed_path(path, sizeof(path), packed->release, "source.zip");
+    assert(nk_zip_writer_open(&source, path, 0x0021u, 0u, NULL) == NK_ZIP_OK);
+    packed->list_size = (size_t)sprintf(packed->list, "nakagawa-unpack-list 1 %064d %064d %064d %064d\n",
+                                        5, 6, 7, 8);
+    static const char *const rows[] = {
+        "prereqs/bundle-inventory.txt", "prereqs/installed.json",
+        "prereqs/msys64/ucrt64/bin/" PACKED_TOOL("gcc"),
+        "prereqs/msys64/ucrt64/bin/" PACKED_TOOL("mingw32-make"),
+        "prereqs/msys64/ucrt64/include/vulkan/vulkan.h", "prereqs/msys64/ucrt64/lib/libvulkan-1.dll.a",
+        "prereqs/notices/cpython-embed-amd64/LICENSE.txt", "prereqs/python/" PACKED_TOOL("python"),
+        "source/assets/enhancements/README.md", "source/assets/prereq_manifest.json",
+        "source/tools/nk_cli.py"
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        packed_path(path, sizeof(path), packed->release, rows[i]);
+        bool outside = nk_platform_file_exists(path);
+        if (!outside) packed_path(path, sizeof(path), stage, rows[i]);
+        packed_add(packed, outside ? NULL : strncmp(rows[i], "source/", 7) == 0 ? source : tools,
+                   rows[i], path);
+    }
+    assert(nk_zip_writer_finish(tools, NULL) == NK_ZIP_OK && nk_zip_writer_finish(source, NULL) == NK_ZIP_OK);
+    write_bundle_state_file(packed->release, "prereqs/unpack-list.txt", packed->list);
+    assert(native_test_remove_tree(stage));
+    uint8_t digest[32];
+    char name[32] = "tools/";
+    NkSha256 hash;
+    nk_sha256_init(&hash);
+    nk_sha256_update(&hash, (const uint8_t *)packed->list, packed->list_size);
+    nk_sha256_finish(&hash, digest);
+    for (size_t i = 0; i < 6u; i++) sprintf(name + 6u + i * 2u, "%02x", digest[i]);
+    packed_path(packed->folder, sizeof(packed->folder), packed->user_root, name);
+}
+
+/* What the launcher's loop does with the phase (main.c, player_unpack_poll), on this thread. */
+static void packed_unpack(PlayerApp *app, const PackedRelease *packed) {
+    char code[48];
+    char message[512];
+    assert(app->prerequisites.phase == PLAYER_PREREQ_UNPACK);
+    PackageUnpackResult result = package_builder_unpack_tools(
+        app->install_root, packed->user_root, NULL, NULL, code, sizeof(code), message, sizeof(message));
+    if (result != PACKAGE_UNPACK_DONE) fprintf(stderr, "unpack: %s: %s\n", code, message);
+    assert(result == PACKAGE_UNPACK_DONE);
+#if !defined(_WIN32) && !defined(_WIN64)
+    /* The real ones are Windows programs, which need no execute bit. */
+    char python[NATIVE_TEST_PATH_MAX];
+    packed_path(python, sizeof(python), packed->folder, "prereqs/python/python");
+    assert(chmod(python, 0755) == 0);
+#endif
+    player_app_unpack_finished(app, result, code, message);
+}
+
+static bool packed_resume(PlayerApp *app) {
+    return player_app_prereq_take_resume(app) && player_app_prereq_resume_build(app);
+}
+
+static void test_packed_tools_build(const char *self_executable) {
+    printf("[PLAYER_STATE_TEST] packed tools: a build, the queue and the report unpack them and go on\n");
+    fflush(stdout);
+    PackedRelease *packed = (PackedRelease *)calloc(1, sizeof(*packed));
+    PlayerApp *app = (PlayerApp *)calloc(1, sizeof(PlayerApp));
+    char path[NATIVE_TEST_PATH_MAX];
+    char want[NATIVE_TEST_PATH_MAX];
+    char root[NK_MAX_PATH];
+    assert(packed != NULL && app != NULL);
+    packed_release_create(packed, self_executable);
+    nk_library_init(&app->library);
+    app->game_count = 1;
+    app->selected_game_index = 0;
+    GameRecord *game = &app->games[0];
+    write_player_package_preflight_iso(packed->iso_path, "TEST00012", "Packed fixture", false);
+    snprintf(game->disc_id, sizeof(game->disc_id), "TEST00012");
+    snprintf(game->title_id, sizeof(game->title_id), "experimental-test00012");
+    snprintf(game->title_name, sizeof(game->title_name), "Packed fixture");
+    snprintf(game->disc_version, sizeof(game->disc_version), "1.00");
+    snprintf(game->selected_executable, sizeof(game->selected_executable), "EBOOT.BIN");
+    assert(strlen(packed->iso_path) < sizeof(game->iso_path));
+    memcpy(game->iso_path, packed->iso_path, strlen(packed->iso_path) + 1u);
+    game->iso_size_bytes = (uint64_t)nk_platform_get_file_size(packed->iso_path);
+    game->is_experimental = true;
+    game->executable_eboot_kind = NK_ISO_EXEC_MIPS_ELF32;
+    game->executable_selection = NK_ISO_EXEC_SELECTION_EBOOT;
+    assert(strlen(packed->user_root) < sizeof(app->runtime_root));
+    memcpy(app->runtime_root, packed->user_root, strlen(packed->user_root) + 1u);
+    write_experimental_profile_fixture(packed->user_root, game->disc_id, game->title_id,
+                                       game->selected_executable, FIXTURE_SHA256);
+    bool had_path = false;
+    bool had_python = false;
+    bool had_override = false;
+    bool had_mode = false;
+    char *saved_path = capture_environment_value("PATH", &had_path);
+    char *saved_python = capture_environment_value("PYTHON", &had_python);
+    char *saved_override = capture_environment_value("NK_INSTALL_ROOT", &had_override);
+    char *saved_mode = capture_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", &had_mode);
+    nk_ps_set_env("PATH", "");
+#if defined(_WIN32) || defined(_WIN64)
+    nk_ps_set_env("PYTHON", "C:/Windows/System32/where.exe");
+#else
+    nk_ps_set_env("PYTHON", "/bin/sh");
+#endif
+    nk_ps_set_env("NK_INSTALL_ROOT", NULL);
+    nk_ps_set_env("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", "reuse");
+    packed_path(path, sizeof(path), packed->release, "bin");
+    assert(!app->tools_packed);
+    player_app_set_install_root(app, path);
+    assert(app->tools_packed);
+
+    /* Before anything is unpacked: the library's enhancements, the notices page and this version's
+       build identity, which says after an update which games are older builds. */
+    assert(player_app_shipped_enhancements_root(app, root, sizeof(root)));
+    packed_path(want, sizeof(want), packed->release, "source/assets/enhancements");
+    assert(strcmp(root, want) == 0 && nk_platform_dir_exists(root));
+    assert(player_app_open_prerequisite_about(app));
+    assert(app->active_view == VIEW_PREREQ_ABOUT && app->prerequisites.item_count == 1);
+    assert(player_app_request_license_folder(app));
+    packed_path(want, sizeof(want), packed->release, "prereqs/notices");
+    assert(strcmp(app->requested_open_path, want) == 0);
+    PlayerOutdatedScan *scan = (PlayerOutdatedScan *)calloc(1, sizeof(*scan));
+    assert(scan != NULL && player_app_outdated_scan_begin(app, scan));
+    assert(scan->identity_known && atoi(scan->identity.runtime_source_digest + 56) == 5 &&
+           atoi(scan->identity.analyzer_sha256 + 56) == 6 &&
+           atoi(scan->identity.codegen_sha256 + 56) == 7 && atoi(scan->identity.planner_sha256 + 56) == 8);
+    app->outdated.scan_running = false;
+    free(scan);
+    assert(nk_platform_path_missing(packed->folder));
+    player_app_tools_install_root(app, root, sizeof(root));
+    assert(root[0] == '\0');
+
+    /* BUILD GAME: the progress card at once, with no question, and nothing built yet. */
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(player_app_start_package_build(app, 0));
+    assert(app->active_view == VIEW_PREREQ_PROGRESS && app->prerequisites.phase == PLAYER_PREREQ_UNPACK);
+    assert(!app->build_session.is_building && !app->prerequisites.resume_build_pending);
+    player_app_prereq_update_progress(app, "", 0, 0, 40, 100);
+    assert(app->prerequisites.total_received_bytes == 40 && app->prerequisites.total_bytes == 100);
+    player_app_remove_prerequisites(app);
+    assert(app->active_view == VIEW_ERROR && strcmp(app->last_error.error_code, "TOOLS_IN_USE") == 0);
+
+    /* Cancel needs no question, and wins over a result that came in the same moment. */
+    static const PackageUnpackResult ends[] = {PACKAGE_UNPACK_STOPPED, PACKAGE_UNPACK_DONE, PACKAGE_UNPACK_FAILED};
+    for (size_t i = 0; i < sizeof(ends) / sizeof(ends[0]); i++) {
+        app->active_view = VIEW_PREREQ_PROGRESS;
+        app->prerequisites.phase = PLAYER_PREREQ_UNPACK;
+        app->cancel_notice[0] = '\0';
+        player_app_back_from_build(app);
+        assert(!app->asking_cancel && app->prerequisites.cancel_requested);
+        player_app_unpack_finished(app, ends[i], "DISK_FULL", "not shown");
+        assert(app->active_view == VIEW_LIBRARY && !player_app_prereq_take_resume(app));
+        assert(strcmp(app->cancel_notice, "Build canceled. You can start it again from the game's page.") == 0);
+        assert(app->cancel_notice_visible && app->prerequisites.phase == PLAYER_PREREQ_IDLE);
+    }
+
+    /* A full disk: a card with Try again, which unpacks again. */
+    assert(player_app_start_package_build(app, 0));
+    player_app_unpack_finished(app, PACKAGE_UNPACK_FAILED, "DISK_FULL", "The disk is full.");
+    assert(app->active_view == VIEW_ERROR && strcmp(app->last_error.error_code, "DISK_FULL") == 0);
+    assert(strcmp(app->last_error.title, "Not enough disk space") == 0);
+    assert(strcmp(app->last_error.message, "The disk is full.") == 0);
+    assert(app->last_error.return_view == VIEW_LIBRARY && player_error_retry_label(&app->last_error) != NULL);
+    assert(player_app_retry_from_error(app));
+    assert(app->active_view == VIEW_PREREQ_PROGRESS && app->prerequisites.phase == PLAYER_PREREQ_UNPACK);
+    player_app_unpack_finished(app, PACKAGE_UNPACK_FAILED, "PREREQUISITE_BUNDLE_INVALID", "which file");
+    assert(strcmp(app->last_error.title, "Bundled build tools are damaged") == 0);
+    assert(strcmp(app->last_error.details, "which file") == 0 && app->active_view == VIEW_ERROR);
+
+    /* A file that another program takes at once: said, not unpacked for ever. */
+    assert(player_app_start_package_build(app, 0));
+    packed_unpack(app, packed);
+    assert(app->active_view == VIEW_LIBRARY && app->prerequisites.phase == PLAYER_PREREQ_INSTALLED);
+    packed_path(path, sizeof(path), packed->folder, "source/tools/nk_cli.py");
+    assert(nk_remove_utf8(path) == 0);
+    assert(!packed_resume(app));
+    assert(app->active_view == VIEW_ERROR && app->prerequisites.phase != PLAYER_PREREQ_UNPACK);
+    assert(strcmp(app->last_error.error_code, "PREREQUISITE_BUNDLE_INVALID") == 0);
+    assert(strstr(app->last_error.details, "source/tools/nk_cli.py") != NULL);
+
+    /* The next try unpacks again and goes on by itself, with the unpacked tools. */
+    assert(player_app_start_package_build(app, 0));
+    assert(app->prerequisites.phase == PLAYER_PREREQ_UNPACK);
+    packed_unpack(app, packed);
+    bool resumed = packed_resume(app);
+    if (!resumed) fprintf(stderr, "resume: %s: %s: %s\n", app->last_error.error_code,
+                          app->last_error.message, app->last_error.details);
+    assert(resumed && app->active_view == VIEW_BUILDING_PACKAGE && app->build_session.is_building);
+    packed_path(want, sizeof(want), packed->folder, "prereqs");
+    assert(strcmp(app->build_session.prerequisites_root, want) == 0);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete);
+    player_app_tools_install_root(app, root, sizeof(root));
+    packed_path(want, sizeof(want), packed->folder, "source");
+    assert(strcmp(root, want) == 0);
+    /* Later builds and the report start at once. */
+    player_app_set_view(app, VIEW_LIBRARY);
+    assert(player_app_start_package_build(app, 0) && app->active_view == VIEW_BUILDING_PACKAGE);
+    poll_player_package_build_to_terminal(app);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(!player_app_unpack_for_report(app) && app->active_view == VIEW_SETTINGS);
+
+    /* Remove build tools takes the unpacked ones, and says what comes next. */
+    app->settings_notice[0] = app->settings_result[0] = '\0';
+    player_app_set_view(app, VIEW_CONFIRM_REMOVE_TOOLS);
+    player_app_remove_prerequisites(app);
+    assert_tools_removed_notice_shown(app, "Build tools removed. The next build unpacks them again.");
+    assert(nk_platform_path_missing(packed->folder));
+
+    /* The report alone: the same card, then its page once, and no build. Cancel goes back to Settings. */
+    assert(player_app_unpack_for_report(app));
+    assert(app->active_view == VIEW_PREREQ_PROGRESS && app->prerequisites.disc_id[0] == '\0');
+    assert(!player_app_unpack_take_report(app));
+    app->cancel_notice[0] = '\0';
+    player_app_back_from_build(app);
+    player_app_unpack_finished(app, PACKAGE_UNPACK_STOPPED, "", "");
+    assert(app->active_view == VIEW_SETTINGS && !app->cancel_notice[0] && !player_app_unpack_take_report(app));
+    assert(player_app_unpack_for_report(app));
+    player_app_unpack_finished(app, PACKAGE_UNPACK_FAILED, "DISK_WRITE_FAILED", "why");
+    assert(strcmp(app->last_error.title, "Build tools could not be installed") == 0);
+    assert(strcmp(player_error_badge(&app->last_error), "Install failed") == 0);
+    assert(app->last_error.return_view == VIEW_SETTINGS && player_error_retry_label(&app->last_error) == NULL);
+    assert(!player_app_unpack_take_report(app));
+    assert(player_app_unpack_for_report(app));
+    packed_unpack(app, packed);
+    assert(player_app_unpack_take_report(app) && !player_app_unpack_take_report(app));
+    assert(!player_app_prereq_take_resume(app));
+    assert(native_test_remove_tree(packed->folder));
+
+    /* The build queue unpacks behind whatever is open. */
+    PlayerRebuildQueue *queue = &app->rebuild_queue;
+    memset(queue, 0, sizeof(*queue));
+    queue->active = true;
+    queue->count = 1;
+    snprintf(queue->entries[0].disc_id, sizeof(queue->entries[0].disc_id), "%s", game->disc_id);
+    queue->entries[0].state = PLAYER_REBUILD_PENDING;
+    queue->entries[0].kind = PLAYER_QUEUE_BUILD;
+    memset(app->runtime_package_cache, 0, sizeof(app->runtime_package_cache));
+    player_app_set_error(app, "OPEN_CARD", "An open card", "Its text.", "Back to settings", VIEW_SETTINGS);
+    player_app_rebuild_queue_step(app);
+    assert(app->prerequisites.phase == PLAYER_PREREQ_UNPACK && app->prerequisites.from_queue);
+    assert(app->active_view == VIEW_ERROR && strcmp(app->last_error.error_code, "OPEN_CARD") == 0);
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE);
+    player_app_rebuild_queue_step(app);
+    assert(queue->entries[0].state == PLAYER_REBUILD_ACTIVE && !queue->paused);
+    /* The disk fills: the open card stays, and this one follows once the library is in front. */
+    player_app_unpack_finished(app, PACKAGE_UNPACK_FAILED, "DISK_FULL", "The disk is full.");
+    assert(app->active_view == VIEW_ERROR && strcmp(app->last_error.error_code, "OPEN_CARD") == 0);
+    player_app_rebuild_queue_step(app);
+    assert(queue->paused && queue->entries[0].state == PLAYER_REBUILD_PENDING);
+    player_app_rebuild_queue_step(app);
+    assert(strcmp(app->last_error.error_code, "OPEN_CARD") == 0);
+    player_app_set_view(app, VIEW_LIBRARY);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_ERROR && strcmp(app->last_error.error_code, "DISK_FULL") == 0);
+    player_app_set_view(app, VIEW_LIBRARY);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_LIBRARY);
+
+    /* Resumed: the game builds, and the page that is open stays. */
+    queue->paused = false;
+    player_app_set_view(app, VIEW_SETTINGS);
+    player_app_rebuild_queue_step(app);
+    packed_unpack(app, packed);
+    assert(app->active_view == VIEW_SETTINGS && packed_resume(app));
+    assert(app->active_view == VIEW_SETTINGS && app->build_session.is_building);
+    assert(queue->build_generation == app->build_session.session_generation);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete);
+    assert(native_test_remove_tree(packed->folder));
+
+    /* Once more: a build asked for meanwhile waits, the report page joins, and both go on. */
+    memset(queue, 0, sizeof(*queue));
+    queue->active = true;
+    queue->count = 1;
+    snprintf(queue->entries[0].disc_id, sizeof(queue->entries[0].disc_id), "%s", game->disc_id);
+    queue->entries[0].state = PLAYER_REBUILD_PENDING;
+    queue->entries[0].kind = PLAYER_QUEUE_BUILD;
+    app->build_check_outstanding_generation = 0;
+    player_app_set_view(app, VIEW_SETTINGS);
+    player_app_rebuild_queue_step(app);
+    assert(app->active_view == VIEW_SETTINGS && app->prerequisites.phase == PLAYER_PREREQ_UNPACK);
+    assert(!player_app_start_package_build(app, 0));
+    assert(strcmp(app->last_error.error_code, "PACKAGE_BUILD_IN_PROGRESS") == 0);
+    assert(app->last_error.return_view == VIEW_LIBRARY && app->prerequisites.from_queue);
+    player_app_set_view(app, VIEW_SETTINGS);
+    assert(player_app_unpack_for_report(app) && app->active_view == VIEW_PREREQ_PROGRESS);
+    packed_unpack(app, packed);
+    assert(player_app_unpack_take_report(app));
+    player_app_set_view(app, VIEW_PROBLEM_REPORT);
+    assert(packed_resume(app));
+    assert(app->active_view == VIEW_PROBLEM_REPORT && app->build_session.is_building);
+    assert(queue->build_generation == app->build_session.session_generation);
+    poll_player_package_build_to_terminal(app);
+    assert(app->build_session.is_complete);
+
+    restore_environment_value("PATH", saved_path, had_path);
+    restore_environment_value("PYTHON", saved_python, had_python);
+    restore_environment_value("NK_INSTALL_ROOT", saved_override, had_override);
+    restore_environment_value("NAKAGAWA_TEST_PACKAGE_REBUILD_MODE", saved_mode, had_mode);
+    free(saved_path);
+    free(saved_python);
+    free(saved_override);
+    free(saved_mode);
+    free(app);
+    free(packed);
+    printf("[PLAYER_STATE_TEST] packed tools PASS\n");
+}
+#endif
+
 #if defined(NK_PLAYER_STATE_TEST_SEAMS) && (defined(_WIN32) || defined(_WIN64))
 static const char *unreadable_tool;
 static NkEntryKind fail_tool_inspection(const char *path, uint64_t *size) {
@@ -35568,6 +35976,9 @@ int main(int argc, char **argv) {
         test_build_cache_notices_have_one_owner();
         test_tools_cards_lead_with_cause_from_settings();
         test_bundled_prerequisite_build(self);
+#if !defined(__ANDROID__)
+        test_packed_tools_build(self);
+#endif
         test_release_install_build_starts_no_outside_python(self);
         test_semicolon_data_folder_downloaded_tools_refused(self);
         return 0;
@@ -35883,6 +36294,9 @@ int main(int argc, char **argv) {
     test_build_cache_notices_have_one_owner();
     test_tools_cards_lead_with_cause_from_settings();
     test_bundled_prerequisite_build(self_executable);
+#if !defined(__ANDROID__)
+    test_packed_tools_build(self_executable);
+#endif
     test_release_install_build_starts_no_outside_python(self_executable);
 #if defined(NK_PLAYER_STATE_TEST_SEAMS) && !defined(__ANDROID__)
     test_build_tools_cards_name_only_their_buttons();
