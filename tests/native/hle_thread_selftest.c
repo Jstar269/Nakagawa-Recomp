@@ -42478,19 +42478,19 @@ static void folder_test_parents(const char *root, const char *outside, const cha
     } else {
         fprintf(stderr, "SKIP: #5619 this host makes no folder link\n");
     }
-    expect(names_call(NAMES_MKDIR, "ms0:/NO/../TMP", 0777u, 0u) == 0u &&
-               names_write("ms0:/TMP/OLD", "moved") &&
-               names_rename("ms0:/NO/../TMP/OLD", "ms0:/PSP_GAME/NO/../NEW") == 0u &&
-               names_read_is("ms0:/TMP/NEW", "moved") && names_stat("ms0:/PSP_GAME/NEW") == 0x80010002u,
+    expect(names_call(NAMES_MKDIR, "ms0:/NO/../DIR", 0777u, 0u) == 0u &&
+               names_write("ms0:/DIR/OLD", "moved") &&
+               names_rename("ms0:/NO/../DIR/OLD", "ms0:/PSP_GAME/NO/../NEW") == 0u &&
+               names_read_is("ms0:/DIR/NEW", "moved") && names_stat("ms0:/PSP_GAME/NEW") == 0x80010002u,
            "#5619 mkdir and both rename paths resolve .., and the file stays in its folder (#5620)");
 #ifndef _WIN32
-    expect(names_rename("ms0:/TMP", "NO/../MOVED") == 0u && names_read_is("ms0:/MOVED/NEW", "moved") &&
-               names_rename("ms0:/MOVED", "TMP") == 0u, "#5619 a relative folder rename resolves ..");
+    expect(names_rename("ms0:/DIR", "NO/../MOVED") == 0u && names_read_is("ms0:/MOVED/NEW", "moved") &&
+               names_rename("ms0:/MOVED", "DIR") == 0u, "#5619 a relative folder rename resolves ..");
 #endif
     MEM_W32(NAMES_STAT, 0x2000u | 0777u);
-    expect(names_call(NAMES_CHSTAT, "ms0:/NO/../TMP/NEW", NAMES_STAT, 1u) == 0u &&
-               names_call(NAMES_REMOVE, "ms0:/NO/../TMP/NEW", 0u, 0u) == 0u &&
-               names_call(NAMES_RMDIR, "ms0:/NO/../TMP", 0u, 0u) == 0u,
+    expect(names_call(NAMES_CHSTAT, "ms0:/NO/../DIR/NEW", NAMES_STAT, 1u) == 0u &&
+               names_call(NAMES_REMOVE, "ms0:/NO/../DIR/NEW", 0u, 0u) == 0u &&
+               names_call(NAMES_RMDIR, "ms0:/NO/../DIR", 0u, 0u) == 0u,
            "#5619 chstat, remove and rmdir resolve ..");
     expect(names_call(NAMES_REMOVE, "ms0:/FILE", 0u, 0u) == 0u, "#5619 the file at the top is still there to remove");
     nk_remove_utf8(disc);
